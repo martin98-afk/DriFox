@@ -1574,7 +1574,7 @@ def _render_think_block(content: str, completed: bool = True, compact: bool = Fa
             return (
                 f'<div class="think-compact" data-block-key="{block_key}"{_flip_attr}>'
                 f'{_get_think_icon_html(scale_icon_size(14))}'
-                f'<span class="think-preview-text" title="{escape(preview)}">{label}</span></div>'
+                f'<span class="think-preview-text">{label}</span></div>'
             )
 
         # ── 非简洁模式：完整折叠框UI（图标标签 + 预览 + 可展开全文）──

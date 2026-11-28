@@ -114,7 +114,8 @@ def test_compact_preview_fallback_for_punctuation_and_code():
     assert _get_think_preview("```python\nreturn value\n```") == "return value"
 
 
-def test_compact_preview_escapes_title_sample_and_tooltip():
+def test_compact_preview_escapes_title_sample_and_drops_tooltip():
     html = _render_think_block('**<Plan>**\nUse "a" & "b".', compact=True)
     assert "<strong>&lt;Plan&gt;</strong> · Use &quot;a&quot; &amp; &quot;b&quot;." in html
-    assert 'title="&lt;Plan&gt; · Use &quot;a&quot; &amp; &quot;b&quot;."' in html
+    # 预览行不再挂 title：悬停不弹全文 tooltip
+    assert "title=" not in html
