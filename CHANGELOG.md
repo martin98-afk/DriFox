@@ -4,9 +4,9 @@
 - 助手记忆工具按作用域校验写入模式。项目笔记支持追加和整体替换，全局条目支持按 ID 阅读、修改和删除。批量整理先依次验证全部操作，再一次提交。
 - 会话开始时，全局记忆在分区内优先展示置顶和最近更新的条目，项目笔记按完整章节或自然段取舍。日常写入只追加事件日志，显式压缩支持按设备归档。
 
-## [v0.7.7] - 2026-11-28 (重新发布 #4)
+## [v0.7.7] - 2026-11-28 (重新发布 #5)
 
-自 v0.7.6 以来的变更 | 提交数：53 · 文件变更：692 · +38402/-18474 | 贡献者：dingma, martin98-afk, drifox-bot
+自 v0.7.6 以来的变更 | 提交数：58 · 文件变更：731 · +41125/-19122 | 贡献者：dingma, martin98-afk, drifox-bot
 
 ### ✨ 新功能 (New Features)
 
@@ -118,6 +118,26 @@
 ### 🔧 其他 (Chores & Build) (重新发布 #4 追加)
 
 - 重新发布 #4：纳入 2026-11-27 15:58~2026-11-28 20:31 的 5 个提交（28 文件 / +936-447），重建 tag 与 Release。
+
+### ✨ 新功能 (New Features) (重新发布 #5 追加)
+
+- **团队任务板工作台页** (`plugins/team-board/` · `app/widgets/workspace_page_host.py` · `app/plugins/capabilities/facets.py`): 新增团队任务列表与成员消息泳道图，只读 `team.read` 邮箱快照渲染；工作台页 metadata 支持 `primary_entry` / `hide_sidebar` / `team_only`，成员身份变化时刷新顶部入口。回归 `tests/plugins/test_team_board.py`。
+- **共享任务清单与增量消息时间线** (`plugins/team-board/ui/board.py` · `flow.py` · `app/core/team/team_manager.py`): 任务读写、版本化快照与邮件关联任务校验落地；消息泳道改为增量变更 + 分页加载 + 团队边界过滤，工作区视图缓存与团队标签同步更新。
+- **跨团队消息路由** (`app/core/team/team_manager.py` · `plugins/system-team/tools/team_tools.py`): 角色名与 `*` 只投本团队，跨团队需显式 `角色@窗口ID`；`join_team` 记录 run_id/team_label，新增 `update_member_team`，邮件携带 from_run_id/to_run_id。回归 `tests/core/test_team_external_route.py`。
+
+### 🐛 问题修复 (Bug Fixes) (重新发布 #5 追加)
+
+- **思考块预览悬停 tooltip** (`app/widgets/card_render_core.py` · `tests/widgets/test_think_title_render.py`): 紧凑思考块预览行不再挂 `title` 属性，悬停不弹整段思考全文；标题样本仍统一转义。
+
+### ♻️ 代码重构 (Refactoring) (重新发布 #5 追加)
+
+- **问题刻度导航交互** (`app/widgets/question_edge_navigator.py` · `app/main_widget.py`): 刻度轨按固定区段导航，预览面板拆分 excerpt/排版与命中检测，新增书签标记与阅读位同步；滚动锁定与重新对齐链路补测试。
+- **测试可读性与稳定性** (`tests/core/test_team_mail_real_message.py` · `tests/ui/test_history_first_paint.py` · `tests/widgets/test_question_edge_navigator.py`): 直接断言行标题，补充长历史轨与窄屏预览、滚动锁定、占位高度与问题导航用例。
+
+### 🔧 其他 (Chores & Build) (重新发布 #5 追加)
+
+- 插件市场清单自动重生成（`marketplace.json`，GitHub Actions bot）。
+- 重新发布 #5：纳入 2026-11-28 21:47~22:51 的 5 个提交（39 文件 / +2723-648），重建 tag 与 Release。
 
 ## [v0.7.6] - 2026-11-27 (重新发布 #2)
 
