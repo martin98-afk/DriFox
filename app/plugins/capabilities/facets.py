@@ -97,6 +97,8 @@ _TEAM_READ = FacetSpec(
         "get_member_run_id",
         "get_member_capability",
         "get_member_busy_status",
+        "get_member_task_summary",
+        "get_task_board_snapshot",
         "get_running_tasks",
         "get_pending_tasks",
         "get_mailbox_mails",

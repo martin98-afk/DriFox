@@ -196,7 +196,7 @@ class TestTeamListMembersMultiTeam:
         assert "review@win_04" in content
         # 跨团队沟通提示
         assert "团队间沟通" in content
-        assert "只通过各自 leader" in content
+        assert "指定 角色@窗口ID" in content
 
     def test_multi_team_other_side_view(self, monkeypatch, tmp_path):
         """站在 team-b 视角 → team-a 成为「其他团队」。"""
@@ -264,7 +264,7 @@ class TestInjectTeamContextMultiTeam:
         out = hook_mod.hook("SessionStart", {"is_team_member": True, "window_id": "win_01"})
         assert "团队「team-a」" in out
         assert "多团队并存" in out
-        assert "只通过各自 leader 传递团队间消息" in out
+        assert "指定 角色@窗口ID" in out
 
     def test_single_team_no_communication_rule(self, monkeypatch, tmp_path):
         """单团队 → 不注入多团队并存提示（避免噪音）。"""

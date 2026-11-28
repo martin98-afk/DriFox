@@ -1,0 +1,25 @@
+{
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
+  "name": "team-board",
+  "display_name": {
+    "zh": "团队任务板"
+  },
+  "description": "查看团队任务、处理状态与成员间的消息泳道图",
+  "version": "1.0.0",
+  "author": {
+    "name": "DriFoxx Team"
+  },
+  "homepage": "https://github.com/martin98-afk/DriFox",
+  "license": "GPL-3.0-or-later",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "ui": true
+  },
+  "capabilities": [
+    "team.read"
+  ]
+}

@@ -1,0 +1,170 @@
+"""看板的浅深色表面、成员标识与状态色。"""
+
+from PyQt5.QtCore import QPointF, QRectF, Qt
+from PyQt5.QtGui import QColor, QFontMetrics, QPainter, QPen, QPolygonF
+from PyQt5.QtWidgets import QHeaderView, QStyle, QStyledItemDelegate
+
+from .flow import clock_text
+
+
+class BoardColors:
+    def __init__(self, dark):
+        self.canvas, self.surface, self.tint = (
+            ("#171b22", "#202530", "#292f3c") if dark else ("#f4f6fa", "#ffffff", "#edf1f7")
+        )
+        self.ink, self.muted, self.line = (
+            ("#edf1fa", "#a5b1c4", "#353d4c") if dark else ("#202b41", "#5d6b82", "#dfe5ef")
+        )
+        self.selected = "#303951" if dark else "#edf2ff"
+        self.roles = (
+            ("#a5a7ff", "#59d8be", "#f0b574", "#e89bc7") if dark else ("#575bc1", "#087c70", "#a75e25", "#a64779")
+        )
+        self.status = dict(
+            zip(
+                ("派单", "待处理", "重新排队", "处理中", "已完成", "失败", "回复"),
+                (self.roles[0], self.muted, self.roles[2], self.roles[0], self.roles[1], self.roles[3], self.roles[1]),
+            )
+        )
+
+
+def pen_text(p, rect, text, color, size, bold=False, align=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter):
+    font = p.font()
+    font.setPixelSize(size)
+    font.setBold(bold)
+    p.setFont(font)
+    p.setPen(QColor(color))
+    display = QFontMetrics(font).elidedText(
+        " ".join(str(text).split()), Qt.TextElideMode.ElideRight, max(0, int(rect.width()) - 1)
+    )
+    p.drawText(rect, align, display)
+
+
+def pill(p, x, y, text, color, height=22):
+    font = p.font()
+    font.setPixelSize(11)
+    font.setBold(True)
+    width = QFontMetrics(font).horizontalAdvance(text) + 16
+    box = QRectF(x - width / 2, y - height / 2, width, height)
+    wash = QColor(color)
+    wash.setAlpha(25)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(wash)
+    p.drawRoundedRect(box, height / 2, height / 2)
+    pen_text(p, box, text, color, 11, True, Qt.AlignmentFlag.AlignCenter)
+    return width
+
+
+class BoardHeader(QHeaderView):
+    def __init__(self, board, view, lanes=False):
+        super().__init__(Qt.Orientation.Horizontal, view)
+        self.board = board
+        self.lanes = lanes
+        self.setFixedHeight(52 if lanes else 38)
+        self.setMinimumSectionSize(56)
+
+    def paintSection(self, painter, rect, logicalIndex):
+        p, col = painter, logicalIndex
+        if p is None or not rect.isValid():
+            return
+        c = self.board.colors
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setClipRect(rect)
+        p.fillRect(rect, QColor(c.surface))
+        model = self.model()
+        label = (model.headerData(col, Qt.Orientation.Horizontal) or "") if model is not None else ""
+        box = QRectF(rect)
+        if self.lanes and col >= 2:
+            role, _, window = label.partition("\n")
+            color = c.roles[(col - 2) % len(c.roles)]
+            pen_text(p, box.adjusted(3, 4, -3, -18), role, color, 13, True, Qt.AlignmentFlag.AlignCenter)
+            pen_text(p, box.adjusted(3, 25, -3, -3), window, c.muted, 10, align=Qt.AlignmentFlag.AlignCenter)
+        else:
+            pen_text(p, box.adjusted(12, 0, -4, 0), label, c.muted, 11, True)
+        p.setPen(QColor(c.line))
+        p.drawLine(rect.bottomLeft(), rect.bottomRight())
+        p.restore()
+
+
+class BoardDelegate(QStyledItemDelegate):
+    def __init__(self, board, view, lanes=False):
+        super().__init__(view)
+        self.board = board
+        self.lanes = lanes
+
+    def paint(self, painter, option, index):
+        p = painter
+        if p is None:
+            return
+        c = self.board.colors
+        box = QRectF(option.rect)
+        col = index.column()
+        p.save()
+        p.setClipRect(option.rect)
+        p.setRenderHint(QPainter.Antialiasing)
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        p.fillRect(box, QColor(c.selected if selected else c.surface))
+        if selected and col == 0:
+            p.fillRect(box.adjusted(0, 5, 3 - box.width(), -5), QColor(c.roles[0]))
+        if self.lanes:
+            self._flow_cell(p, box, index, c)
+        else:
+            value = index.data() or ""
+            if col == 1:
+                pill(p, box.left() + 35, box.center().y(), value, c.status.get(value, c.muted))
+            else:
+                pen_text(
+                    p,
+                    box.adjusted(12, 0, -5, 0),
+                    value,
+                    c.ink if col == 0 else c.muted,
+                    13 if col == 0 else 12,
+                    col == 0,
+                )
+        p.restore()
+
+    def _flow_cell(self, p, box, index, c):
+        model, col = index.model(), index.column()
+        e = model.events[index.row()]
+        if col == 0:
+            pen_text(p, box.adjusted(12, 0, -3, 0), clock_text(e.at)[-8:], c.muted, 11)
+            return
+        if col == 1:
+            tag = model.task_tags[e.task_id]
+            sending = e.label in ("派单", "回复")
+            y = box.center().y()
+            pill(p, box.left() + 27, y, tag, c.roles[0], 19)
+            if sending:
+                pen_text(p, box.adjusted(55, 0, -5, 0), e.subject, c.ink, 12)
+            return
+        start, end = model.columns[e.source], model.columns[e.target]
+        x, mid = box.center().x(), box.center().y()
+        p.setPen(QPen(QColor(c.line), 1))
+        p.drawLine(QPointF(x, box.top()), QPointF(x, box.bottom()))
+        if not min(start, end) <= col <= max(start, end):
+            return
+        if start == end:
+            pill(p, x, mid, e.label, c.status.get(e.label, c.muted))
+            return
+        color = QColor(c.roles[(start - 2) % len(c.roles)])
+        direction = 1 if start < end else -1
+        y = mid - 4
+        entry, exit_x = (box.left(), box.right()) if direction == 1 else (box.right(), box.left())
+        p.setPen(QPen(color, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(x if col == start else entry, y), QPointF(x if col == end else exit_x, y))
+        if col == start:
+            p.setBrush(QColor(c.surface))
+            p.drawEllipse(QPointF(x, y), 3.5, 3.5)
+        if col == end:
+            p.setBrush(color)
+            p.drawPolygon(
+                QPolygonF([QPointF(x, y), QPointF(x - 5 * direction, y - 3), QPointF(x - 5 * direction, y + 3)])
+            )
+            pen_text(
+                p,
+                box.adjusted(2, box.height() / 2, -2, 0),
+                e.label,
+                color.name(),
+                10,
+                align=Qt.AlignmentFlag.AlignCenter,
+            )

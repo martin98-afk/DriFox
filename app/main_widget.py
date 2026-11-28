@@ -17178,9 +17178,16 @@ class OpenAIChatToolWindow(ToolWindow):
                 except Exception:
                     _existing = None
                 if _existing is None or _existing.get("agent_name") != self._team_agent_name:
-                    tm.join_team(window_id=self._window_id, agent_name=self._team_agent_name)
+                    tm.join_team(
+                        window_id=self._window_id,
+                        agent_name=self._team_agent_name,
+                        run_id=self._team_run_id,
+                        team_label=self._team_name,
+                    )
                     self._start_team_watcher()
                     self._sync_active_windows_to_team_manager()
+                elif not _existing.get("run_id"):
+                    tm.update_member_team(self._window_id, self._team_run_id, self._team_name)
                 # 🛡️ 权限/角色对齐（幂等）：标记恢复不代表权限生效——apply_agent
                 # 只发生在延迟 join 与 /agent 命令路径，窗口存活期加载团队会话
                 # 两条路径都错过，controller 停在用户模式（执行层直接放行、

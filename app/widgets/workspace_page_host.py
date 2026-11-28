@@ -14,8 +14,8 @@ from loguru import logger
 class WorkspacePageHost:
     def __init__(self):
         self._tab_window: Optional[Any] = None
+        self._team_views: dict[str, tuple[str, str, dict]] = {}
         self._loaded: Dict[str, Tuple[Any, Any, dict]] = {}  # page_id -> (info, widget, context)
-        self._page_indexes: Dict[str, int] = {}  # page_id -> content_area index
         self._sidebar_item_ids: List[str] = []
         self._derived_tab_ids: List[Tuple[str, str]] = []  # (plugin_name, tab_id) primary_entry 派生
         self._command_names: List[str] = []  # 已注册的 FUNCTION 命令名（用于卸载清理）
@@ -54,6 +54,7 @@ class WorkspacePageHost:
         #    身份不同）的页。插件热重载 = 卸载旧注册 + 重新注册同一 page_id，
         #    仅按 page_id 集合对比发现不了 → 旧 widget 实例永不重建（热重载失效）。
         current_pages = {i.page_id: i for i in reg.get_workspace_pages()}
+        self._team_views = {wid: view for wid, view in self._team_views.items() if view[0] in current_pages}
         for page_id in list(self._loaded.keys()):
             info = current_pages.get(page_id)
             if info is None or info is not self._loaded[page_id][0]:
@@ -101,11 +102,56 @@ class WorkspacePageHost:
                     label=entry.get("label") or info.title,
                     icon_path=entry.get("icon_path", ""),
                     priority=int(entry.get("priority", 0)),
+                    metadata={"team_only": bool(info.metadata.get("team_only"))},
                     on_click=lambda pid=info.page_id: self.show_page(pid),
                 )
                 self._derived_tab_ids.append((info.plugin_name, tab_id))
             except Exception as e:
                 logger.warning(f"[WorkspacePageHost] titlebar tab register failed ({tab_id}): {e}")
+
+    def team_scope(self) -> Optional[str]:
+        """None 表示普通会话，空串是仍可使用任务板的旧版无 run 团队。"""
+        from app.core.team.team_manager import TeamManager
+
+        window = self._tab_window.get_current_window() if self._tab_window else None
+        wid = getattr(window, "_window_id", "")
+        if wid:
+            tm = TeamManager.get_instance()
+            if tm.is_team_member(wid):
+                return tm.get_member_run_id(wid)
+        return None
+
+    def remember_team_view(self):
+        """切换会话前保存可见页面的轻量状态，控件与邮箱数据不进入记忆。"""
+        for pid, (info, widget, context) in self._loaded.items():
+            wid = context.get("window_id")
+            if wid in self._team_views and info.metadata.get("team_only") and self._tab_window._content_area.currentWidget() is widget:
+                capture = getattr(widget, "view_state", None)
+                self._team_views[wid] = (pid, context["team_run_id"], capture() if capture else {})
+
+    def forget_team_view(self, window_id):
+        self._team_views.pop(window_id, None)
+
+    def restore_team_view(self, window_id):
+        saved = self._team_views.get(window_id)
+        if saved is None:
+            return
+        pid, run_id, _ = saved
+        if run_id != self.team_scope():
+            self.forget_team_view(window_id)
+            return
+        self.show_page(pid)
+
+    def sync_team_pages(self, run_id: Optional[str]) -> None:
+        """离开当前团队立即清理其页面，避免切到其他会话时复用上一团队的数据。"""
+        wid = getattr(self._tab_window.get_current_window(), "_window_id", None)
+        for pid, (info, widget, context) in list(self._loaded.items()):
+            if info.metadata.get("team_only") and (context.get("team_run_id") != run_id or context.get("window_id") != wid):
+                if self._tab_window._content_area.currentWidget() is widget:
+                    active = self._tab_window.get_current_window()
+                    if active:
+                        self._tab_window._content_area.setCurrentWidget(active)
+                self._destroy_page(pid)
 
     def show_page(self, page_id: str) -> None:
         """激活页面（首访懒创建）"""
@@ -117,13 +163,30 @@ class WorkspacePageHost:
         if info is None:
             logger.warning(f"[WorkspacePageHost] unknown page {page_id}")
             return
+        team_only = info.metadata.get("team_only")
+        run_id = self.team_scope() if team_only else None
+        if team_only:
+            self.sync_team_pages(run_id)
+            if run_id is None:
+                return
+            wid = self._tab_window.get_current_window()._window_id
+            saved = self._team_views.get(wid)
+            state = saved[2] if saved and saved[:2] == (page_id, run_id) else {}
+            self._tab_window._show_conversation_view()
+            self._team_views[wid] = (page_id, run_id, state)
+        elif self._team_views:
+            active = self._tab_window.get_current_window()
+            self.forget_team_view(getattr(active, "_window_id", None))
         if page_id not in self._loaded:
             context = self._tab_window._build_ui_context()
+            if team_only:
+                context.update(team_run_id=run_id, window_id=wid, view_state=state)
             widget = info.widget_class(parent=self._tab_window._content_area, context=context)
-            idx = self._tab_window._content_area.addWidget(widget)
-            self._page_indexes[page_id] = idx
+            self._tab_window._content_area.addWidget(widget)
             self._loaded[page_id] = (info, widget, context)
-        self._tab_window._content_area.setCurrentIndex(self._page_indexes[page_id])
+        self._tab_window._content_area.setCurrentWidget(self._loaded[page_id][1])
+        if team_only:
+            self._tab_window.titleBar.set_active_tab(f"wp-tab:{page_id}")
         # 切页补刷外观：工作区页不在 WorkbenchPanel 的派发范围内（独立宿主），
         # 主题切换期间它不可见 → 只置脏，这里补到当前纪元。
         try:
@@ -192,7 +255,6 @@ class WorkspacePageHost:
             widget.deleteLater()
         except Exception:
             pass
-        self._page_indexes.pop(page_id, None)
 
     def _register_page_commands(self, reg: Any) -> None:
         """把工作区页命令登记进 UIPluginRegistry 命令账本

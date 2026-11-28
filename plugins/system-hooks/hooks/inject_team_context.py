@@ -135,8 +135,8 @@ def hook(event: str, context: dict) -> str:
         labels_text = "、".join(f"「{l}」" for l in labels)
         parts.append(
             f"⚠ 多团队并存：本系统有 {len(run_ids)} 个团队同时运行（{labels_text}）。"
-            f"团队间沟通规则：你只能向本团队成员发送任务；"
-            f"如需联系其他团队，只通过各自 leader 传递团队间消息。"
+            f"团队间沟通规则：角色名和 * 仅投本团队；"
+            f"跨团队请指定 角色@窗口ID，建议经各自 leader 协调。"
         )
 
     return "\n".join(parts)

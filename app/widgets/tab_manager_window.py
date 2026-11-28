@@ -1206,6 +1206,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     _TOP_RESIZE_BAND = 5
 
     tabCountChanged = pyqtSignal(int)
+    teamMembershipChanged = pyqtSignal(str)
     activeTabChanged = pyqtSignal(int)
 
     @classmethod
@@ -3414,6 +3415,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
         # 订阅 full 卡片显隐事件，同步标题栏 tab open 集合与显隐
         UIEventBus.get_instance().subscribe(EV_CARD_VISIBILITY_CHANGED, self._on_card_visibility_changed)
+        from app.core.infra.ui_event_bus import EV_TEAM_MEMBERSHIP_CHANGED
+
+        self.teamMembershipChanged.connect(self._on_team_membership_changed)
+        UIEventBus.get_instance().subscribe(EV_TEAM_MEMBERSHIP_CHANGED, self._queue_team_membership_changed)
 
         chat_frame_layout.addWidget(self._dock_splitter, 1)
 
@@ -3469,6 +3474,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
         self._workspace_page_host = WorkspacePageHost()
         self._workspace_page_host.attach_to(self)
+        self._sync_plugin_titlebar_tabs()
 
     def _setup_signals(self):
         self._tab_panel.tabSelected.connect(self._on_tab_selected)
@@ -4561,6 +4567,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
         cur_wid = self._current_window_id()
         if visible:
+            pages = getattr(self, "_workspace_page_host", None)
+            if pages and not self._suppress_replace_close:
+                pages.forget_team_view(cur_wid)
             # 取消该卡片的关闭计时（若是互斥切换后的恢复）
             self._cancel_replace_timer(card_id)
             # 卡片按「事件到达时的当前活跃对话」归属到对应窗口的 open 集合
@@ -4800,10 +4809,22 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 self.titleBar.add_tab(cid, title, closable=True)
         self.titleBar.set_active_tab(active or CHAT_TAB_ID)
 
+    def _queue_team_membership_changed(self, payload: dict) -> None:
+        # 工具线程增删成员时由 Qt 投递到 UI 线程。
+        self.teamMembershipChanged.emit(payload["window_id"])
+
+    def _on_team_membership_changed(self, window_id: str) -> None:
+        pages = getattr(self, "_workspace_page_host", None)
+        if pages:
+            pages.forget_team_view(window_id)
+        if window_id == self._current_window_id():
+            self._sync_plugin_titlebar_tabs()
+
     def _on_active_tab_changed(self, index: int) -> None:
         """切换对话标签页 → 同步覆盖层卡片显隐 + 重建标题栏 full 卡片 tab"""
         self._sync_overlay_cards_to_active_window()
         self._refresh_titlebar_cards()
+        self._sync_plugin_titlebar_tabs()
 
     def _sync_overlay_cards_to_active_window(self) -> None:
         """覆盖层全局卡按目标对话标签页恢复显隐
@@ -4947,6 +4968,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 抑制 hide_card 触发的 visible=False 事件（对话视图下隐藏 replace 卡片是预期行为，open 保留）
         self._suppress_replace_close = True
         cur_wid = self._current_window_id()
+        pages = getattr(self, "_workspace_page_host", None)
+        if pages:
+            pages.forget_team_view(cur_wid)
+        active_window = self.get_current_window()
+        if active_window is not None and self._content_area.currentWidget() is not active_window:
+            self._content_area.setCurrentWidget(active_window)
         # 长条模型方向：回对话（tab 栏最左端），按当前激活卡位置差缓存
         self._cache_slide_direction(self._replace_active.get(cur_wid), CHAT_TAB_ID)
         try:
@@ -5641,6 +5668,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if not (0 <= idx < len(self._windows)):
             return
         window = self._windows[idx]
+        pages = getattr(self, "_workspace_page_host", None)
+        if pages:
+            pages.forget_team_view(getattr(window, "_window_id", None))
         # 先从列表中移除，避免后续操作访问到已销毁的窗口
         self._windows.pop(idx)
         self._window_to_index.pop(id(window), None)
@@ -5679,6 +5709,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             logger.error(f"[TabManager] 释放窗口对象树失败: {e}")
         # 如果所有窗口都被移除，显示空状态页
         if not self._windows:
+            self._sync_plugin_titlebar_tabs()
             try:
                 self._content_area.widget(0).show()
             except Exception:
@@ -5803,6 +5834,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             win = self._windows[index]
             # [ANIM #A4] 用户点击页签走淡出过渡；程序化/启动恢复仍走
             # setCurrentWidget（豁免动画），见 DeferredPaintStack 文档。
+            pages = getattr(self, "_workspace_page_host", None)
+            if pages:
+                pages.remember_team_view()
             self._content_area.set_current_widget_faded(win)
             self.activeTabChanged.emit(index)
             # UI 插件浮动卡片按标签页投影显隐（per-tab 隔离）：
@@ -5815,6 +5849,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     UIPluginRegistry.get_instance().sync_floating_cards_to_tab(_wid)
             except Exception:
                 pass
+            if pages:
+                pages.restore_team_view(getattr(win, "_window_id", None))
             # Phase E：发布 Tab 切换事件
             try:
                 from app.core.infra.ui_event_bus import EV_TAB_SWITCHED, UIEventBus
@@ -6509,6 +6545,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
             infos = UIPluginRegistry.get_instance().get_titlebar_tabs()
+            team_tabs = [info for info in infos if getattr(info, "metadata", {}).get("team_only")]
+            if team_tabs:
+                pages = getattr(self, "_workspace_page_host", None)
+                scope = pages.team_scope() if pages else None
+                if pages:
+                    pages.sync_team_pages(scope)
+                if scope is None:
+                    infos = [info for info in infos if info not in team_tabs]
         except Exception:
             infos = []
         # 容压分流：溢出集每次全量重建，「更多」tab 闭包经 self._more_tab_infos 取最新
@@ -6584,11 +6628,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     def _update_shared_launcher(self) -> None:
         """兼容旧调用方（main_widget.py 热重载和模式切换）并刷新内嵌列表"""
         self._tab_panel.refresh_ui_plugins()
-        self._sync_plugin_titlebar_tabs()
         self._sync_replace_tab_titles()
         # 工作区页面刷新（Phase G）：注册集变化后重建 sidebar 入口 + 销毁被卸载页面
         if hasattr(self, "_workspace_page_host"):
             self._workspace_page_host.refresh_pages()
+        self._sync_plugin_titlebar_tabs()
 
     def _sync_replace_tab_titles(self) -> None:
         """把注册表里最新的卡片标题同步到已挂的标题栏 tab
