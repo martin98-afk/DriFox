@@ -10,6 +10,8 @@
 
 import types
 
+import pytest
+
 from app.main_widget import OpenAIChatToolWindow
 
 _SAVED = {
@@ -127,3 +129,18 @@ def test_anchor_set_after_resolve():
     stub = _make_load_stub("", "", {}, selected="cid-b", anchor=("cid-b", dict(_SAVED)))
     stub._load_model_configs()
     assert stub._model_selection_anchored is True
+
+
+@pytest.mark.parametrize(("provider", "model"), [("cid-a", "model-a"), ("cid-b", "model-b")])
+def test_sync_keeps_team_selection_and_reloads_provider_settings(provider, model):
+    """另一实例同步默认值时，团队成员保留继承的选择，同时拿到最新服务商参数。"""
+    builder = _make_load_stub(provider, model, _SAVED)
+    builder._user_manually_selected_model = False
+    synced = {cid: dict(info, name="同步后的配置名") for cid, info in _SAVED.items()}
+    member = _make_load_stub("", "", {}, saved=synced, selected="cid-a")
+    builder._apply_model_selection_to_window(member)
+
+    member._apply_synced_model_selection()
+
+    assert (member._current_provider_name, member._current_model_name) == (provider, model)
+    assert member._valid_configs[provider]["display_name"] == "同步后的配置名"

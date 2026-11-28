@@ -1776,7 +1776,7 @@ def _model_set(host: Any):
     解析复用宿主 ``_resolve_history_model_target``（config_id 直查 → provider
     反查 → 模型名唯一匹配；多匹配不明确返回 None），该函数是纯解析，复用安全。
     成功后刷新模型按钮与上下文用量；不置 ``_user_manually_selected_model``
-    （插件选择不视为用户偏好，云端同步仍可覆盖）、不写 ``cfg.llm_selected_model``。
+    （插件选择不视为手动选择）、不写 ``cfg.llm_selected_model``。
     流式中调用允许：本轮 worker 已持有 llm_config，下一轮生效。
     """
 

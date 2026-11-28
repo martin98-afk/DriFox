@@ -3467,7 +3467,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # 监听技能配置变更（启用/禁用），确保多窗口同步
         self._reg_sig(self.cfg.llm_enabled_skills.valueChanged, self._on_skills_config_changed)
 
-        # gitee 配置同步完成 → 本窗口按云端 llm_selected_model 刷新模型选择。
+        # Gitee 配置同步完成后刷新服务商配置，尚无选择的窗口可取得同步后的默认模型。
         # 不用 valueChanged 监听（llm_selected_model 全项目无监听器，且直接监听会破坏
         # 多窗口各自选择独立模型），改为同步服务在配置全部写回内存后一次性通知。
         # ★ 关键：PyQt 不会自动断开 singleton → window 的跨对象连接（widget 销毁
@@ -7923,7 +7923,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # 关键修复：先转 config_id，避免后续 _valid_configs[display_name] 创建新条目
         display_to_config = getattr(self, "_display_to_config_id", {})
         config_id = display_to_config.get(provider_name, provider_name)
-        # #4 语义：用户在本窗口手动选过模型 → 置位，后续 gitee 同步不再覆盖本窗口选择
+        # 用户已在本窗口明确选择模型，优先于延迟应用的历史会话模型。
         self._user_manually_selected_model = True
         self._current_provider_name = config_id
         self._current_model_name = model_name
@@ -8005,7 +8005,7 @@ class OpenAIChatToolWindow(ToolWindow):
         if target == (self._current_provider_name, self._current_model_name):
             return  # 已经是该模型，不重复刷新（余额/套餐/圆环刷新的副作用不必要）
         self._current_provider_name, self._current_model_name = target
-        # 会话自带的模型选择不应被云端配置同步覆盖（与团队恢复路径同语义）
+        # 已恢复会话的模型，后续延迟恢复以此为准。
         self._user_manually_selected_model = True
         self._update_model_selector_btn()
         self._refresh_context_usage_indicator()
@@ -11925,25 +11925,11 @@ class OpenAIChatToolWindow(ToolWindow):
         # 插件卡主题/字体刷新由 EV_THEME_CHANGED → UIPluginRegistry 全量派发承接（依赖 batched 无条件 publish，勿加 scope 过滤）
 
     def _apply_synced_model_selection(self):
-        """gitee 配置同步完成后：把本窗口模型选择刷新为云端 llm_selected_model。
-
-        仅在同步恢复路径调用（由 ConfigSyncService.settingsRestored 信号驱动），
-        满足"模型选择跟随同步"；不影响多窗口各自的独立切换（正常切换走
-        _on_model_selected_from_popup，不改 _current_provider_name 的窗口隔离语义）。
-
-        语义（#4 修正）：仅"本窗口用户从未手动选过模型"的窗口在同步时跟随云端；
-        手动选过模型的窗口保持自身选择，不被覆盖（见 _user_manually_selected_model）。
-        """
+        """刷新同步后的服务商配置，仅用全局默认值初始化尚无选择的窗口。"""
         if getattr(self, "_is_destroyed", False):
             return
-        if getattr(self, "_user_manually_selected_model", False):
-            # 本窗口用户已手动选过模型 → 保持自身选择：仅重建 _valid_configs
-            # （"窗口自身优先"分支会保留 old_provider），不跟随云端 SelectedModel。
-            self._load_model_configs()
-        else:
-            # 本窗口从未手动选过模型 → 跟随云端：force_global 跳过"窗口自身优先"，
-            # 改从云端 llm_selected_model 取默认（无效则由 _load_model_configs 回退列表第一项）。
-            self._load_model_configs(force_global=True)
+        # 团队继承和启动时取得的默认模型也属于本窗口，即使用户从未手动选择。
+        self._load_model_configs(force_global=not self._current_provider_name)
         # ★ 去重：上方 _load_model_configs 末尾已调 _update_model_selector_btn，
         # 再调一次会经 _update_balance_display → _refresh_coding_plan 重复触发
         # request_coding_plan（缓存命中立即 emit），造成 [CodingPlan] 日志刷屏。
