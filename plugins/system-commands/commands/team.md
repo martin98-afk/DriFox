@@ -316,4 +316,4 @@ question: 缺失智能体 "<role>"，是否在 user-custom/agents/ 新建？
 > ⚠️ 新建智能体的加载时机说明见上方「子智能体创建规范」第 5 节。
 <!-- end -->
 
-团队交付项通过 `team_task(action="create"|"list"|"update")` 登记和跟踪。成员共享当前团队的任务编号和状态。通知负责人时可在 `team_send_message` 传入 `task_id`，日常交流直接发消息。
+团队交付项使用 `team_task`。创建（create）或改派（update）会自动通知新负责人。成员用 list 查看共享清单，用 claim 认领待办，用 update 上报 progress 或标为 completed。完成后锁定并记为 100%；delete 按编号删除。后续讨论可用 `team_send_message(task_id=...)` 关联任务。

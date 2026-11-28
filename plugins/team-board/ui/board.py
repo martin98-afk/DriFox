@@ -17,7 +17,6 @@ from PyQt5.QtWidgets import (
     QTextBrowser,
     QSplitter,
     QScrollBar,
-    QTableView,
     QTableWidget,
     QTableWidgetItem,
     QStackedWidget,
@@ -27,7 +26,7 @@ from PyQt5.QtWidgets import (
 
 from app.plugins.sdk import Colors, caps_for
 
-from .appearance import BoardColors, BoardDelegate, BoardHeader
+from .appearance import BoardColors, BoardDelegate, BoardHeader, LaneView
 from .flow import MAIL_STATES, STATES, FlowModel, TimelineReader, clock_text
 
 
@@ -101,9 +100,9 @@ class TeamBoard(QWidget):
         self.filter_buttons[self.filter_keys.index(self._state)].setChecked(True)
         layout.addLayout(controls)
 
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["团队任务", "状态", "负责人", "更新时间"])
-        self.flow = QTableView()
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["团队任务", "状态", "进度", "负责人", "更新时间"])
+        self.flow = LaneView(self)
         self.flow_model = FlowModel(self.flow)
         self.flow.setModel(self.flow_model)
         self.empty_labels = []
@@ -129,7 +128,7 @@ class TeamBoard(QWidget):
             vertical.setDefaultSectionSize(42)
             self.tabs.addWidget(view)
         cast(BoardHeader, self.table.horizontalHeader()).setSectionResizeMode(0, QHeaderView.Stretch)
-        for col, width in enumerate((90, 110, 80), 1):
+        for col, width in enumerate((90, 64, 100, 122), 1):
             self.table.setColumnWidth(col, width)
         self.tabs.setCurrentIndex(self._restore.get("tab", 0))
         self.nav_buttons[self.tabs.currentIndex()].setChecked(True)
@@ -336,6 +335,7 @@ class TeamBoard(QWidget):
             values = (
                 f"{key}　{t['title']}",
                 STATES.get(t["status"], t["status"]),
+                f"{t['progress']}%" if t.get("progress") is not None else "—",
                 t["owner"] or "待认领",
                 clock_text(t["updated_at"]),
             )
@@ -377,7 +377,11 @@ class TeamBoard(QWidget):
                 heading = f"{task['id']}　{task['title']}"
                 owner = f"{task['owner']}@{task['window']}" if task["window"] else "待认领"
                 meta = f"{STATES.get(task['status'], task['status'])}　·　{owner}　·　{task['created_by']} 创建"
+                if task.get("progress") is not None:
+                    meta += f"　·　{task['progress']}%"
                 body = f"创建于 {clock_text(task['created_at'])}　·　更新于 {clock_text(task['updated_at'])}"
+                if task.get("completed_at"):
+                    body += f"\n{task['completed_by']}@{task['completed_by_window']} 完成于 {clock_text(task['completed_at'])}"
         elif self._event_key:
             mail = self.flow_model.mails.get(self._event_key[0])
             if mail:

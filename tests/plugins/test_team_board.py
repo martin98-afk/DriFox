@@ -24,7 +24,8 @@ def test_board_tracks_transfers_and_retries(qtbot, tmp_path, monkeypatch):
     tm.join_team("b1", "leader", run_id="b", team_label="乙")
     private = tm.send_task("b1", "leader", "leader", "乙队私有任务")
     shared = tm.save_team_task("a1", title="验证发布包", assignee="build")
-    task = tm.send_task("a1", "leader", "build", "验证发布包", task_id=shared["id"])
+    task = tm.get_pending_tasks("a2")[0]["id"]
+    assert task == shared["assignment_mail_id"]
     greeting = tm.send_task("a1", "leader", "build", "团队问候 · 无需行动")
     tm.mark_mail_done(greeting, "a2", "收到")
     tm.mark_mail_running(task, "a2")
@@ -77,6 +78,8 @@ def test_board_tracks_transfers_and_retries(qtbot, tmp_path, monkeypatch):
         board.flow.selectRow(board.flow_model.rowCount() - 1)
         assert "已确认" in board.detail.toPlainText()
         assert shared["id"] in board.detail.toPlainText()
+        tm.save_team_task("a2", task_id=shared["id"], progress=60)
+        qtbot.waitUntil(lambda: board.table.item(0, 2).text() == "60%", timeout=7000)
         board.set_state("completed")
         assert board.table.rowCount() == 0 and board.flow_model.events
         tm.save_team_task("a2", task_id=shared["id"], status="completed")
@@ -256,3 +259,133 @@ def test_timeline_pages_older_mail_and_tracks_new_mail(tmp_path, monkeypatch):
     update = reader.poll(load_more=True)
     model.apply(*update[:4])
     assert not update[-1] and len(model.mails) == 80
+
+
+def test_lane_spans_cover_processing_rows():
+    """时段条按「开始处理 → 结束」的行区间计算，重排后行号同步更新。"""
+    flow = import_module("plugins.team-board.ui.flow")
+
+    def mail(mid, created, history):
+        return {"id": mid, "type": "task", "to_window": "w2", "created_at": created, "status_history": history}
+
+    model = flow.FlowModel()
+    lanes = {"w1": "leader", "w2": "build"}
+    mails = [
+        mail("m1", 1.0, [{"status": "running", "at": 2.0}, {"status": "done", "at": 9.0}]),
+        mail("m2", 3.0, [{"status": "running", "at": 4.0}]),
+    ]
+    model.apply(lanes, True, [], {"w2": mails})
+    assert [e.label for e in model.events] == ["发送", "开始处理", "发送", "开始处理", "已处理"]
+    ended, ongoing = model.spans
+    assert (ended.first, ended.last, ended.rows, ended.ended) == (1, 4, 4, 9.0)
+    assert (ongoing.first, ongoing.rows, ongoing.ended) == (3, 2, 0)
+    assert model.span_at(2, "w2") is ended and model.span_at(2, "w1") is None
+    assert model.span_at(3, "w2") is ongoing
+
+    # 新事件插到最前面后，已结束时段的行号必须跟着下移
+    model.apply(lanes, False, [], {"w2": [mail("m0", 0.0, [{"status": "running", "at": 0.5}])]})
+    moved = next(s for s in model.spans if s.ended)
+    assert (moved.first, moved.last, moved.rows) == (3, 6, 4)
+
+    # 末尾新增一条无状态邮件：已结束时段区间不变，未结束时段延伸到末行
+    model.apply(lanes, False, [], {"w2": [mail("m9", 20.0, [])]})
+    assert next(s for s in model.spans if s.ended).rows == 4
+    tail = next(s for s in model.spans if not s.ended and s.started == 0.5)
+    assert tail.last == model.rowCount() - 1
+
+
+def test_shared_task_lifecycle_through_tool(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    api = import_module("plugins.system-team.tools.team_tools")
+    monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
+    tm = TeamManager()
+    monkeypatch.setattr(api, "_get_team_manage", lambda: tm)
+    monkeypatch.setattr(api, "_get_team_manager", lambda: tm)
+    for wid in ("leader", "build", "review"):
+        tm.join_team(wid, wid, run_id="release")
+
+    def call(wid, action, **kwargs):
+        return api._team_task_impl({"team_window_id": wid}, action=action, **kwargs)
+
+    tid = json.loads(call("leader", "create", title="验证发布包").content)["id"]
+    barrier = Barrier(2)
+
+    def claim(wid):
+        barrier.wait(timeout=5)
+        return call(wid, "claim", task_id=tid)
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(claim, ("build", "review")))
+    assert sum(not r.error for r in results) == 1
+    task = json.loads(next(r.content for r in results if not r.error))
+    owner = task["window"]
+    assert task["status"] == "in_progress"
+    assert json.loads(call(owner, "claim", task_id=tid).content) == task
+    assert not tm.get_mailbox_mails(owner)
+    for bad in (-1, 101, True, 1.5, "60", 100):
+        assert call(owner, "update", task_id=tid, progress=bad).error
+    assert json.loads(call(owner, "update", task_id=tid, progress=60).content)["progress"] == 60
+    done = json.loads(call(owner, "update", task_id=tid, status="completed").content)
+    assert done["progress"] == 100 and done["completed_by_window"] == owner and done["completed_at"]
+    for fields in ({"title": "改名"}, {"status": "pending"}, {"assignee": "leader"}, {"progress": 90}):
+        assert call("leader", "update", task_id=tid, **fields).error
+    assert json.loads(call(owner, "update", task_id=tid, status="completed").content) == done
+    assert json.loads(call("leader", "delete", task_id=tid).content)["deleted"]
+    assert json.loads(call(owner, "list").content) == []
+    assert TeamManager().save_team_task(owner, title="下一项")["id"] == "T-002"
+
+
+def test_assignment_mail_recovers_and_stale_assignments_stop(tmp_path, monkeypatch):
+    monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
+    tm = TeamManager()
+    for wid in ("lead", "build", "review"):
+        tm.join_team(wid, wid, run_id="one")
+    with monkeypatch.context() as patch:
+
+        def unavailable(*args):
+            raise OSError("邮箱暂时无法写入")
+
+        patch.setattr(tm, "_write_mail", unavailable)
+        queued = tm.save_team_task("lead", title="验证构建", assignee="build")
+        assert queued["notification"] == "queued"
+    tm = TeamManager()
+    tid = queued["id"]
+    assert len(tm.get_team_tasks("lead")["items"]) == 1
+    # 模拟邮件投递成功、发件箱清理写盘失败后重启。
+    with monkeypatch.context() as patch:
+        patch.setattr(tm, "_commit_task_list", unavailable)
+        with pytest.raises(OSError):
+            tm.retry_assignment_notifications("build")
+    (mail,) = tm.get_pending_tasks("build")
+    assert mail["team_task_id"] == tid
+    tm.mark_mail_running(mail["id"], "build")
+    tm = TeamManager()
+    tm.retry_assignment_notifications("build")
+    (mail,) = tm.get_mailbox_mails("build")
+    assert mail["status"] == "running" and mail["id"] == queued["assignment_mail_id"]
+    tm.mark_mail_pending(mail["id"], "build")
+    tm.save_team_task("lead", task_id=tid, assignee="review")
+    tm.save_team_task("lead", task_id=tid, assignee="review", progress=60)
+    assert not tm.get_pending_tasks("build")
+    (mail,) = tm.get_pending_tasks("review")
+    assert mail["team_task_id"] == tid and len(tm.get_mailbox_mails("review")) == 1
+    tm.save_team_task("lead", action="delete", task_id=tid)
+    assert not tm.get_pending_tasks("review")
+    assert len(tm.get_mailbox_mails("review")) == 1
+
+
+def test_legacy_completed_task_is_locked(tmp_path, monkeypatch):
+    monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
+    tm = TeamManager()
+    tm.join_team("build", "build", run_id="one")
+    _, path, _ = tm._task_list("build", "default")
+    old = {"id": "T-007", "status": "completed", "title": "旧交付", "owner": "", "window": ""}
+    tm._write_json(path, {"version": 12, "items": {old["id"]: old}})
+    tm = TeamManager()
+    assert tm.get_team_tasks("build")["items"][0]["progress"] == 100
+    with pytest.raises(ValueError):
+        tm.save_team_task("build", task_id=old["id"], status="pending")
+    tm.save_team_task("build", action="delete", task_id=old["id"])
+    assert tm.save_team_task("build", title="下一项")["id"] == "T-008"

@@ -2,11 +2,10 @@
 
 from PyQt5.QtCore import QPointF, QRectF, Qt
 from PyQt5.QtGui import QColor, QFontMetrics, QPainter, QPen, QPolygonF
-from PyQt5.QtWidgets import QHeaderView, QStyle, QStyledItemDelegate, QToolTip
+from PyQt5.QtWidgets import QHeaderView, QStyle, QStyledItemDelegate, QTableView, QToolTip
 from html import escape
 
-from .flow import clock_text
-
+from .flow import FlowModel, clock_text
 
 class BoardColors:
     def __init__(self, dark):
@@ -27,7 +26,6 @@ class BoardColors:
             )
         )
 
-
 def pen_text(p, rect, text, color, size, bold=False, align=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter):
     font = p.font()
     font.setPixelSize(size)
@@ -38,7 +36,6 @@ def pen_text(p, rect, text, color, size, bold=False, align=Qt.AlignmentFlag.Alig
         " ".join(str(text).split()), Qt.TextElideMode.ElideRight, max(0, int(rect.width()) - 1)
     )
     p.drawText(rect, align, display)
-
 
 def pill(p, x, y, text, color, height=22):
     font = p.font()
@@ -53,7 +50,6 @@ def pill(p, x, y, text, color, height=22):
     p.drawRoundedRect(box, height / 2, height / 2)
     pen_text(p, box, text, color, 11, True, Qt.AlignmentFlag.AlignCenter)
     return width
-
 
 class BoardHeader(QHeaderView):
     def __init__(self, board, view, lanes=False):
@@ -86,6 +82,93 @@ class BoardHeader(QHeaderView):
         p.drawLine(rect.bottomLeft(), rect.bottomRight())
         p.restore()
 
+class LaneView(QTableView):
+    """泳道视图：单元格逐格裁剪，画不出跨行图形，处理时段条在这里叠加绘制。
+
+    每条时段是一条罩住「开始处理 → 结束」行的竖向胶囊，长度即这段占用的消息行数；
+    未结束的时段延伸到可见最后一行并用虚线表示。
+    """
+
+    SLOTS = 3
+
+    def __init__(self, board, parent=None):
+        super().__init__(parent)
+        self.board = board
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        model = self.model()
+        spans = model.spans if isinstance(model, FlowModel) else ()
+        header, viewport = self.horizontalHeader(), self.viewport()
+        assert header is not None and viewport is not None
+        if not spans:
+            return
+        bands = self._bands(model, spans, header, viewport)
+        if not bands:
+            return
+        c = self.board.colors
+        p = QPainter(viewport)
+        p.setRenderHint(QPainter.Antialiasing)
+        for span, col, left, size, top, bottom, slot in bands:
+            color = QColor(c.roles[(col - 2) % len(c.roles)])
+            wash, edge = QColor(color), QColor(color)
+            wash.setAlpha(9)
+            edge.setAlpha(150 if span.ended else 120)
+            inset = 6 + slot * 10
+            box = QRectF(left + inset, top + 2, size - inset * 2, bottom - top - 4)
+            if box.width() < 20 or box.height() < 8:
+                continue
+            p.setBrush(wash)
+            p.setPen(QPen(edge, 1.2, Qt.PenStyle.SolidLine if span.ended else Qt.PenStyle.DashLine))
+            p.drawRoundedRect(box, 9, 9)
+            p.setBrush(edge)
+            p.setPen(Qt.PenStyle.NoPen)
+            for y in (box.top(), box.bottom()):
+                p.drawEllipse(QPointF(box.center().x(), y), 2.4, 2.4)
+            if box.height() >= 30:
+                pen_text(
+                    p,
+                    QRectF(box.left(), box.top() + 2, box.width(), 11),
+                    f"{span.rows} 行",
+                    color.name(),
+                    9,
+                    align=Qt.AlignmentFlag.AlignCenter,
+                )
+        p.end()
+
+    def _bands(self, model, spans, header, viewport):
+        """折算成屏幕坐标与横向槽位；滚出视口的部分裁掉，完全不可见则跳过。"""
+        height, width = viewport.height(), viewport.width()
+        last_row = model.rowCount() - 1
+        if last_row < 0:
+            return []
+        raw = []
+        for span in spans:
+            col = model.columns.get(span.window)
+            if col is None or header.isSectionHidden(col):
+                continue
+            left, size = header.sectionViewportPosition(col), header.sectionSize(col)
+            if left + size <= 0 or left >= width or size < 16:
+                continue
+            last = min(span.last, last_row)
+            top = self.rowViewportPosition(span.first)
+            bottom = self.rowViewportPosition(last) + self.rowHeight(last)
+            top, bottom = max(top, 0), min(bottom, height)
+            if bottom - top < 10:
+                continue
+            raw.append((span, col, left, size, top, bottom))
+        # 同一泳道内纵向重叠的时段占不同横向槽位，避免叠在一条轨道上看不清
+        taken = {}
+        bands = []
+        for span, col, left, size, top, bottom in sorted(raw, key=lambda it: (it[1], it[4], it[5])):
+            used = taken.setdefault(col, [])
+            slot = next(
+                (i for i in range(3) if all(not (top < end and start < bottom) for start, end, s in used if s == i)),
+                0,
+            )
+            used.append((top, bottom, slot))
+            bands.append((span, col, left, size, top, bottom, slot))
+        return bands
 
 class BoardDelegate(QStyledItemDelegate):
     def __init__(self, board, view, lanes=False):
@@ -96,6 +179,19 @@ class BoardDelegate(QStyledItemDelegate):
     def helpEvent(self, event, view, option, index):
         if event is None or not index.isValid():
             return False
+        if self.lanes and index.column() >= 2:
+            model = index.model()
+            span = model.span_at(index.row(), model.events[index.row()].target) if isinstance(model, FlowModel) else None
+            if span is not None:
+                ended = clock_text(span.ended) if span.ended else "进行中"
+                QToolTip.showText(
+                    event.globalPos(),
+                    f"处理时段 {clock_text(span.started)} → {ended}　·　跨 {span.rows} 行",
+                    view.viewport(),
+                    option.rect,
+                    2800,
+                )
+                return True
         # 只有实际画不下的标题才显示单行摘要，正文保留在详情栏。
         if index.column() == (1 if self.lanes else 0):
             raw = str(index.data() or "")

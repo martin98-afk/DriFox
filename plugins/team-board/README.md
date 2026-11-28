@@ -10,12 +10,17 @@
 
 ```text
 team_task(action="create", title="验证发布包", assignee="build")
-team_send_message(to_agent="build", task_id="T-001", message="请验证 Windows 安装包并回复结果")
-team_task(action="update", task_id="T-001", status="in_progress")
+team_task(action="update", task_id="T-001", status="in_progress", progress=60)
 team_task(action="update", task_id="T-001", status="completed")
 ```
 
-示例假定创建操作返回了 `T-001`。通过 `team_task(action="list")` 可读取全队当前清单。指派只更新负责人；需要立即唤起成员时使用关联消息。
+示例假定创建操作返回了 `T-001`。通过 `team_task(action="list")` 可读取全队当前清单。创建或改派给其他成员时，系统自动向新负责人投递一封关联任务的邮件。后续讨论可继续用 `team_send_message(task_id="T-001", ...)`。返回 `notification="queued"` 表示任务已保存，成员的邮箱监听器会自动重试。
+
+留空负责人可创建待认领任务。成员调用 `team_task(action="claim", task_id="T-001")` 即可认领，待处理项进入进行中。多人同时认领时只有第一位成功。成员通过 `progress` 上报整数百分比，新任务从 0% 开始，旧任务未知进度显示为 “—”。显式标为 `completed` 后自动记为 100%，记录完成人和时间，锁定标题、负责人、状态和进度。
+
+本团队成员可用 `team_task(action="delete", task_id="T-001")` 删除指定任务，包括已完成的测试任务。编号永久保留给原任务，关联邮件仍能按原编号查看。
+
+内置 leader 通过共享清单分派和跟进工作。团队会话启动时会收到认领、进度更新和交付指引；有交付物或阻塞时，再用关联邮件与协调方沟通。
 
 ## 派单规则
 

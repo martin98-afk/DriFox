@@ -24,6 +24,22 @@ class FlowEvent:
     target: str
     subject: str
 
+@dataclass(frozen=True, slots=True)
+class LaneSpan:
+    """泳道内一次处理的持续状态：从「开始处理」到结束事件跨过的行区间。
+
+    ended 为 0 表示仍在处理（时段延伸到可见的最后一行）。
+    """
+    window: str
+    first: int
+    last: int
+    started: float
+    ended: float = 0.0
+
+    @property
+    def rows(self):
+        return self.last - self.first + 1
+
 
 def mail_events(mail):
     source = mail.get("from_window") or "?"
@@ -96,6 +112,9 @@ class FlowModel(QAbstractTableModel):
         self.events = []
         self.mails = {}
         self.box_ids = {}
+        self.spans = []
+        self._rows = {}
+        self._span_map = {}
 
     def apply(self, lanes, reset, replace, changed):
         old_ids = set()
@@ -128,6 +147,7 @@ class FlowModel(QAbstractTableModel):
             self.lanes = lanes
             self.columns = {wid: col for col, wid in enumerate(lanes, 2)}
             self.events = sorted(event for mail in self.mails.values() for event in mail_events(mail))
+            self._rebuild_spans()
             self.endResetModel()
         else:
             for mid, mail in updates.items():
@@ -144,7 +164,41 @@ class FlowModel(QAbstractTableModel):
                     self.beginInsertRows(QModelIndex(), row, row)
                     self.events.insert(row, event)
                     self.endInsertRows()
+            self._rebuild_spans()
         return True
+
+    def _rebuild_spans(self):
+        """把每封邮件的处理时段折算成收件人泳道上的行区间，行号随事件增删重算。"""
+        self._rows = {(event.mail_id, event.step): row for row, event in enumerate(self.events)}
+        last_row = len(self.events) - 1
+        spans = []
+        for mail in self.mails.values():
+            window, mid = mail.get("to_window") or "", mail.get("id")
+            if not window:
+                continue
+            opened = None
+            for step, item in enumerate(mail.get("status_history") or (), 1):
+                status = item.get("status")
+                if status == "running":
+                    opened = (step, item.get("at") or 0)
+                    continue
+                if status not in ("pending", "done", "failed") or opened is None:
+                    continue
+                first = self._rows.get((mid, opened[0]))
+                last = self._rows.get((mid, step))
+                if first is not None and last is not None and last > first:
+                    spans.append(LaneSpan(window, first, last, opened[1], item.get("at") or 0))
+                opened = None
+            if opened:
+                first = self._rows.get((mid, opened[0]))
+                if first is not None and last_row > first:
+                    spans.append(LaneSpan(window, first, last_row, opened[1]))
+        self.spans = spans
+        self._span_map = {(span.window, row): span for span in spans for row in range(span.first, span.last + 1)}
+
+    def span_at(self, row, window):
+        """取某行在某成员泳道上的处理时段，无时段返回 None。"""
+        return self._span_map.get((window, row))
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.events)

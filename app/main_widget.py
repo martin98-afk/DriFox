@@ -6527,6 +6527,7 @@ class OpenAIChatToolWindow(ToolWindow):
                     self._check_and_process_pending()
                 else:
                     self._known_mail_ids = current_ids
+            tm.retry_assignment_notifications(self._window_id)
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[TeamWatcher] 重挂邮箱监听失败: {e}")
 

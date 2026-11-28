@@ -1127,17 +1127,17 @@ def _team_manage_impl(tool_ctx, **kwargs):
     return ToolResult(False, error=f'未知 action: {action!r}。可用: list / create / add / remove / leave')
 
 
-def _team_task_impl(tool_ctx, action="", task_id=None, title=None, assignee=None, status=None):
+def _team_task_impl(tool_ctx, action="", task_id=None, title=None, assignee=None, status=None, progress=None):
     wid = _resolve_window_id(tool_ctx)
     try:
         if action == "list":
             data = _get_team_manager().get_team_tasks(wid)["items"]
-        elif action in ("create", "update"):
-            if (action == "update") != bool(task_id):
-                raise ValueError("更新需要 task_id，创建时由团队分配编号")
-            data = _get_team_manage().save_team_task(wid, task_id=task_id, title=title, assignee=assignee, status=status)
+        elif action in ("create", "update", "claim", "delete"):
+            data = _get_team_manage().save_team_task(
+                wid, action=action, task_id=task_id, title=title, assignee=assignee, status=status, progress=progress
+            )
         else:
-            raise ValueError("action 应为 list / create / update")
+            raise ValueError("action 应为 list / create / update / claim / delete")
     except (ValueError, OSError) as exc:
         return ToolResult(False, error=str(exc))
     return ToolResult(True, content=json.dumps(data, ensure_ascii=False))
@@ -1146,19 +1146,40 @@ def _team_task_impl(tool_ctx, action="", task_id=None, title=None, assignee=None
 def register(registry):
     registry.register(
         "team_task",
-        {"type": "function", "function": {
-            "name": "team_task",
-            "description": "维护全队共享任务清单。先登记团队交付项，指派或认领后显式更新进度。用 team_send_message(task_id=...) 通知成员或讨论。",
-            "parameters": {"type": "object", "required": ["action"], "properties": {
-                "action": {"type": "string", "enum": ["list", "create", "update"]},
-                "task_id": {"type": "string", "description": "update 时必填，如 T-001"},
-                "title": {"type": "string", "description": "创建必填，更新时可改名"},
-                "assignee": {"type": "string", "description": "本团队角色或 角色@窗口ID，空字符串为待认领"},
-                "status": {"type": "string", "enum": ["pending", "in_progress", "blocked", "completed"]},
-            }},
-        }},
-        impl=_team_task_impl, danger="safe", icon="todo", cn_name="团队任务清单", group=GROUP_TEAM,
-        description="查看、创建或更新全队共享的任务", team_only=True,
+        {
+            "type": "function",
+            "function": {
+                "name": "team_task",
+                "description": "维护全队共享任务清单。创建或改派给他人会自动通知。空闲成员用 claim 认领；用 update 报进度。completed 锁定任务，delete 按编号清理。",
+                "parameters": {
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": {"type": "string", "enum": ["list", "create", "update", "claim", "delete"]},
+                        "task_id": {
+                            "type": "string",
+                            "description": "update / claim / delete 必填，如 T-001。claim 由认领人自己调用",
+                        },
+                        "title": {"type": "string", "description": "创建必填，更新时可改名"},
+                        "assignee": {"type": "string", "description": "本团队角色或 角色@窗口ID，空字符串为待认领"},
+                        "status": {"type": "string", "enum": ["pending", "in_progress", "blocked", "completed"]},
+                        "progress": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 100,
+                            "description": "实际进度百分比。显式提交 completed 自动记 100%",
+                        },
+                    },
+                },
+            },
+        },
+        impl=_team_task_impl,
+        danger="safe",
+        icon="todo",
+        cn_name="团队任务清单",
+        group=GROUP_TEAM,
+        description="查看、创建或更新全队共享的任务",
+        team_only=True,
     )
 
     # team_manage：team_only=False —— 非团队窗口（主窗口）可 action=create/list
