@@ -1,13 +1,8 @@
 ## 未发布
 
-- 修复双实例同步配置时，已打开的聊天标签页和团队成员意外切换服务商或模型的问题。
-- 历史问题刻度贴齐对话面板左边界，宽屏利用左侧留白，窄屏收为贴边浮层，正文沿用完整可用宽度。长会话按固定区段导航，滚轮可在区段内逐问预览。悬停时，短线平滑伸展，旁边显示该问题和本轮回复摘要。点击可跳回原文，预览右上角的书签可标记常回看的问题。
-- 助手记忆工具按作用域校验写入模式。项目笔记支持追加和整体替换，全局条目支持按 ID 阅读、修改和删除。批量整理先依次验证全部操作，再一次提交。
-- 会话开始时，全局记忆在分区内优先展示置顶和最近更新的条目，项目笔记按完整章节或自然段取舍。日常写入只追加事件日志，显式压缩支持按设备归档。
+## [v0.7.7] - 2026-11-28 (重新发布 #7)
 
-## [v0.7.7] - 2026-11-28 (重新发布 #6)
-
-自 v0.7.6 以来的变更 | 提交数：71 · 文件变更：667 · +42718/-20481 | 贡献者：dingma, martin98-afk, drifox-bot
+自 v0.7.6 以来的变更 | 提交数：85 · 文件变更：675 · +42867/-19635 | 贡献者：dingma, martin98-afk, drifox-bot
 
 ### ✨ 新功能 (New Features)
 
@@ -162,6 +157,38 @@
 ### 🔧 其他 (Chores & Build) (重新发布 #6 追加)
 
 - 重新发布 #6：纳入 2026-11-28 22:55~2026-11-29 00:44 的 7 个提交（26 文件 / +1447-412），重建 tag 与 Release。
+
+### ✨ 新功能 (New Features) (重新发布 #7 追加)
+
+- **问题刻度导航** (`app/widgets/question_edge_navigator.py`): 刻度贴齐对话面板左边界，宽屏利用左侧留白、窄屏收为贴边浮层，正文沿用完整可用宽度；长会话按固定区段导航，滚轮可在区段内逐问预览，悬停时短线平滑伸展并显示该问题与本轮回复摘要；点击跳回原文，预览右上角书签可标记常回看的问题。
+- **记忆工具作用域校验** (`app/core/conversation/memory_manager.py` · `app/core/infra/memory_governor.py`): 写入按作用域校验模式——项目笔记支持追加与整体替换，全局条目支持按 ID 阅读、修改与删除，批量整理先全量校验再一次提交。
+- **全局记忆展示顺序** (`app/core/conversation/memory_manager.py`): 会话开始时全局记忆在分区内优先展示置顶与最近更新条目，项目笔记按完整章节或自然段取舍；日常写入只追加事件日志，显式压缩支持按设备归档。
+- **问题刻度点击与日志** (`app/widgets/question_edge_navigator.py` · `tests/widgets/test_question_edge_jump_recovery.py`): 点击处理补交互日志，新增问题批量导航与结构同步的鲁棒性用例。
+- **README 团队任务板** (`README.md`): 团队任务板章节重写，明确任务指派、认领与进度上报的操作方式。
+
+### 🐛 问题修复 (Bug Fixes) (重新发布 #7 追加)
+
+- **多实例同步模型串味** (`app/main_widget.py` · `app/plugins/capabilities/providers/ui_core.py` · `app/widgets/modules/bottom_toolbar_module.py` · `tests/widgets/test_model_selection_isolation.py`): 双实例同步配置时，已打开的聊天标签页与团队成员不再意外切换服务商或模型；新增选择隔离回归用例，模型跟随语义用例同步修正。
+
+### ♻️ 代码重构 (Refactoring) (重新发布 #7 追加)
+
+- **对话区宽度下限统一** (`app/main_widget.py` · `app/widgets/modules/chat_area_module.py` · `app/widgets/tab_manager_window.py` · `app/widgets/workbench_panel.py`): 对话滚动区改为 `setMinimumSize(1, 1)`，与 ChatAreaModule 同口径；移除按「窗口总宽 − 左 dock 最小需求」在 320/0 之间切换的 resizeEvent 逻辑与 `dockSplitter` 查找缓存，中间窗格锁 1px，拖动分割条不再出现下限跳变与回弹。
+- **侧栏面板宽度常量** (`app/widgets/tab_manager_window.py`): 左边栏宽度常量与 docstring 对齐。
+
+### ⚡ 性能优化 (Performance) (重新发布 #7 追加)
+
+- **首屏批次默认开启** (`app/main_widget.py`): `DRIFOX_FIRST_PAINT_BATCHES` 默认 0 → 2，首屏只建最近 2 个批次、其余占位撑高并逐帧补建。实测切换同步中位数 97.4ms → 43.1ms（-55.7%），滚动条不再先缩后涨；`=0` 可回退。
+- **渲染配额硬上限** (`app/main_widget.py` · `tests/widgets/test_render_quota_enforcement.py`): 新增 `_enforce_render_quota()`，按距视口远近保留配额内批次、强制卸载更远批次（含已持有渲染器的部分渲染批次），历史批次加载完成后重新触发配额检查。24 批次实测 QWebEngineView 22 → 8，主进程 RSS 630.6 → 560.3MB，web 子进程 501.0 → 303.7MB；`DRIFOX_RENDER_QUOTA_HARD=0` 回退。
+- **后台任务输出落盘** (`app/tools/bg_manager.py`): 内存窗口从 10000 块降到 500 块 deque，每块无损追加到 `<app_data>/cache/bg_output/<task_id>.jsonl`；`get_logs(lines)` 不足时从磁盘补读，返回内容不变，任务回收时关闭并删除文件。
+- **撤销快照落盘** (`app/main_widget.py` · `app/widgets/cards/floating/undo_delete_store.py`): 文件快照改存 `<app_data>/cache/undo_snapshots/<sid>/<uuid>.bin`，恢复时读回，pop/evict/clear 释放文件，超过 48h 惰性清理；写入失败回退内存。20×5MB 快照 RSS 357.1MB，与无撤销基线持平（原常驻约 100MB）。
+- **subagent 日志上限** (`app/core/workers/subagent_worker.py`): `_logs` 改为 200 条 deque，长任务不再无界增长。
+- **消息卡高度提交批处理（默认关闭）** (`app/widgets/message_card.py`): 同帧多次高度上报合并为一次 `setFixedHeight`（3 卡 × 10 次实测 10:1 合并），静默 150ms 自动结束；`DRIFOX_HEIGHT_COMMIT_BATCH` 默认 0。
+- **会话切换延迟销毁（默认关闭）** (`app/main_widget.py`): `_clear_chat_area` 支持把 `setParent(None)` + `deleteLater()` 推迟到下一 tick，cleanup/hide/removeWidget 仍留在切换帧内；`DRIFOX_SWITCH_DEFER_DESTROY=1` 启用。
+
+### 🔧 其他 (Chores & Build) (重新发布 #7 追加)
+
+- **启动预算门跨平台** (`tests/perf/test_startup_budget.py`): 祖先链与入口实例检测改用 psutil（原 `ps`/`pgrep` 在 Windows 直接 FileNotFoundError，预算从未真正执行），阈值分平台：macOS/Linux 1500ms、Windows 2200ms（本机实测 1727/1739/1713ms）。
+- 重新发布 #7：纳入 2026-11-29 00:45~03:12 的 13 个提交（21 文件 / +1223-251），并把「未发布」中的刻度导航、记忆工具作用域校验等条目一并归档，重建 tag 与 Release。
 
 ## [v0.7.6] - 2026-11-27 (重新发布 #2)
 
