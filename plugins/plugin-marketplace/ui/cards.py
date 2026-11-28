@@ -1615,6 +1615,9 @@ class _PluginRow(QFrame):
         self._title_label.setTextInteractionFlags(Qt.NoTextInteraction)
         self._title_label.setObjectName("pluginRowTitle")
         head.addWidget(self._title_label, 1)
+        # 下载量放右上角（与标题同行，不再挤在 footer 元信息里）
+        self._down_label = _DownloadCount(self._meta.get("downloads"), self)
+        head.addWidget(self._down_label, 0, Qt.AlignRight | Qt.AlignVCenter)
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setAccessibleName(f"{name}，查看详情")
@@ -1646,8 +1649,6 @@ class _PluginRow(QFrame):
         self._meta_label.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
         self._meta_label.setMinimumWidth(1)
         footer.addWidget(self._meta_label)
-        self._down_label = _DownloadCount(self._meta.get("downloads"), self)
-        footer.addWidget(self._down_label)
         footer.addStretch(1)
         self._apply_child_fonts()
         self._refresh_title()
@@ -2210,6 +2211,9 @@ class _ExploreCard(QFrame):
             self._author_label = _ElidedLabel(str(author), self, elide_mode=Qt.ElideRight)
             identity.addWidget(self._author_label)
         head.addLayout(identity, 1)
+        # 下载量放右上角（原在 footer 与版本号同行，窄卡片里易被挤掉）
+        self._down_label = _DownloadCount(self._meta.get("downloads"), self)
+        head.addWidget(self._down_label, 0, Qt.AlignTop | Qt.AlignRight)
         lay.addLayout(head)
 
         desc = self._meta.get("description") or ""
@@ -2228,8 +2232,6 @@ class _ExploreCard(QFrame):
             self._ver_label.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
             self._ver_label.setMinimumWidth(1)
             footer.addWidget(self._ver_label)
-        self._down_label = _DownloadCount(self._meta.get("downloads"), self)
-        footer.addWidget(self._down_label)
         footer.addStretch(1)
 
         # 下载进度条（默认隐藏，与列表行同语义）
@@ -2271,7 +2273,7 @@ class _ExploreCard(QFrame):
             self._avatar.installEventFilter(self)
             if self._desc_label is not None:
                 self._desc_label.installEventFilter(self)
-            for w in (self._name_label, self):
+            for w in (self._name_label, self._down_label, self):
                 w.installEventFilter(self)
         except RuntimeError:
             pass

@@ -1332,6 +1332,8 @@ def _split_think_title(content: str) -> tuple:
 
 # 按句评估；英文句点后需有空白，保留文件名和版本号中的点。
 _THINK_SENTENCE_BREAK = re.compile(r"(?<=[。！？])(?=[^。！？])|(?<=[!?])[^\S\n]+|(?<=\.)[^\S\n]+(?=[A-Z])|\n+")
+_THINK_LIST_PREFIX = re.compile(r"^[^\S\n]*(?:[-*+]|\d{1,9}[.)])(?:[^\S\n]+|$)", re.M)
+_THINK_WORD = re.compile(r"[^\W_]")
 _THINK_FINDING = re.compile(
     r"根因(?:是|在|为|[：:])|原因(?:是|在于|[：:])|已(?:经)?(?:确认|定位|验证|修复)|"
     r"结论(?:是|为|[：:])|答案(?:是|为|[：:])|问题(?:出在|在于)|结果(?:显示|表明)|"
@@ -1368,9 +1370,12 @@ def _get_think_preview(content: str, max_length: int = 160) -> str:
     best = ""
     best_rank = -2
     prose = _CODE_BLOCK_REMOVE_PATTERN.sub("\n", content) if "```" in content else content
-    for raw in _THINK_SENTENCE_BREAK.split(prose.strip() or content):
+    # 纯代码块仍可摘出一行代码，跳过围栏和语言名；列表编号不能成为单独的句子。
+    if not prose.strip():
+        prose = "\n".join(line for line in content.splitlines() if not line.lstrip().startswith("```"))
+    for raw in _THINK_SENTENCE_BREAK.split(_THINK_LIST_PREFIX.sub("", prose)):
         sentence = " ".join(raw.split())
-        if not sentence:
+        if not _THINK_WORD.search(sentence):
             continue
         rank = _think_sentence_rank(sentence)
         # 多次修订时取较晚的发现或决定；无明确信号时保留首个陈述。
@@ -1554,34 +1559,29 @@ def _render_think_block(content: str, completed: bool = True, compact: bool = Fa
         # Responses 摘要自带小节标题（首行 **标题**）：标题进 summary 行、正文去掉该行，
         # 避免展开后重复一行带星号的标题。无标题时回到旧行为（预览采样）。
         think_title, think_body = _split_think_title(content)
+
+        # ── 简洁模式：纯文本行，不走折叠框（避免 save/restore 导致的消失→重现闪烁）──
+        # 带标题的摘要同时显示正文摘句。
+        if compact:
+            title = think_title if _THINK_WORD.search(think_title) else ""
+            sample = _get_think_preview(think_body)
+            preview = " · ".join(part for part in (title, sample) if part) or "思考已结束"
+            label = escape(sample or preview)
+            if title:
+                label = f"<strong>{escape(title)}</strong>" + (f" · {escape(sample)}" if sample else "")
+            block_seed = f"{content}|1"
+            block_key = "think-" + hashlib.sha1(block_seed.encode("utf-8")).hexdigest()[:12]
+            return (
+                f'<div class="think-compact" data-block-key="{block_key}"{_flip_attr}>'
+                f'{_get_think_icon_html(scale_icon_size(14))}'
+                f'<span class="think-preview-text">{label}</span></div>'
+            )
+
+        # ── 非简洁模式：完整折叠框UI（图标标签 + 预览 + 可展开全文）──
         body_source = think_body or content
         think_icon = _get_think_icon_html()
         status_text = f'<span class="think-bulb">{think_icon}</span>'
         font_style = _get_think_block_styles()
-
-        # ── 简洁模式：纯文本行，不走折叠框（避免 save/restore 导致的消失→重现闪烁）──
-        # 带标题特例（Responses API）必须拼「标题 · 正文片段」：单行形态正文无处可见，
-        # 只显示标题会让思考内容彻底不可见（088c365e 回归）。无标题保持原预览采样。
-        if compact:
-            if think_title:
-                body_sample = _get_think_preview(think_body) if think_body.strip() else ""
-                preview = f"{think_title} · {body_sample}" if body_sample else think_title
-            else:
-                preview = _get_think_preview(content)
-            preview_weight = "500" if think_title else "normal"
-            block_seed = f"{content}|1"
-            block_key = "think-" + hashlib.sha1(block_seed.encode("utf-8")).hexdigest()[:12]
-            preview_right = (
-                f'<span style="color: var(--text-secondary); font-weight: {preview_weight}; margin-left: 8px; font-size: {scale_font_size(11)}px; '
-                'min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">'
-                f"{escape(preview)}</span>"
-            )
-            return f"""<div class="think-compact" data-block-key="{block_key}"{_flip_attr} style="margin: 2px 0; padding: 4px 8px; {font_style} display: flex; align-items: baseline; gap: 6px; border-radius: 4px;">
-    <span style="white-space: nowrap; flex-shrink: 0;">{status_text}</span>
-    {preview_right}
-</div>"""
-
-        # ── 非简洁模式：完整折叠框UI（图标标签 + 预览 + 可展开全文）──
         # 标题进 summary 行、正文在展开区完整可见，preview 用标题（无标题退回采样）。
         preview = think_title or _get_think_preview(body_source)
         preview_weight = '500' if think_title else 'normal'
@@ -1607,16 +1607,11 @@ def _render_think_block(content: str, completed: bool = True, compact: bool = Fa
     </div>
 </div>"""
 
-    # ── 流式态：无 spinner 头部行，直接展示实时思考文字（live 区）──
-    # live 区由 append_reasoning 节流推送增量文本（textNode append，不重建 DOM），
-    # 高度封顶不撑卡片，不触发外部滚动。文字为空时 CSS :empty 占位提示。
-    # 样式见 card_viewers.py 骨架 CSS。
-    font_style_inline = f"{get_font_family_css()} font-size: {scale_font_size(13)}px;"
-    return f"""<div class="think-streaming"{_flip_attr} data-streaming="true" style="margin: 4px 0; padding: 6px 10px; border: none; border-radius: 6px;">
-    <div class="think-streaming-live" style="{font_style_inline}">
-        <div class="think-streaming-live-text"></div>
-    </div>
-</div>"""
+    # 首帧及重新挂载时直接使用当前快照，HTML 中只插入转义后的文本。
+    return (
+        f'<div class="think-streaming"{_flip_attr} data-streaming="true">'
+        f'<div class="think-streaming-live"><div class="think-streaming-live-text">{escape(content)}</div></div></div>'
+    )
 
 
 def _render_think_block_lightweight(content: str, completed: bool = True) -> str:
@@ -1655,13 +1650,7 @@ def _render_think_block_lightweight(content: str, completed: bool = True) -> str
     </div>
 </div>"""
 
-    # ── 流式态：同 _render_think_block，直接展示实时思考文字 ──
-    font_style_inline = f"{get_font_family_css()} font-size: {scale_font_size(13)}px;"
-    return f"""<div class="think-streaming" data-streaming="true" style="margin: 4px 0; padding: 6px 10px; border: none; border-radius: 6px;">
-    <div class="think-streaming-live" style="{font_style_inline}">
-        <div class="think-streaming-live-text"></div>
-    </div>
-</div>"""
+    return _render_think_block(content, completed=False)
 
 
 def _has_unclosed_think(text: str) -> bool:
@@ -3868,7 +3857,9 @@ _SKELETON_CACHE_MAX = 48
 # v102：分组流式工具栏的跟随态加固——程序置底改深度令牌识别（_followGroupTail /
 # _progDepth，替代 _lastFollowTop 等值比较），scroll 判定容差 4px→24px，新一轮
 # 流式重置 _followTail，搬移/重排后补一次置底。修「没动滚轮，工具栏自己就不置底」。
-_SKELETON_CACHE_VERSION = 102
+# v103：简洁思考预览按内容宽度排版，最多两行；原位更新保留图标和文字样式。
+# v104：两种思考流共用预览样式，移除空预览提示。
+_SKELETON_CACHE_VERSION = 104
 
 
 def _js_literal(value) -> str:
@@ -3987,8 +3978,7 @@ def _has_unclosed_think_or_tool(md: str) -> bool:
     """md 中是否存在未闭合的 ``<think>`` / ``<tool>`` / 插件注册 tag 块（开标签数 > 闭合标签数）。
 
     用途：全量渲染应用后决定是否推进差量基线 `_stable_md_len`。
-    首次流式迭代的 `append_reasoning` 首 chunk 会触发全量渲染（显示
-    "深度思考中" spinner），此时 md 是**部分**的思考内容（未闭合 think）。
+    首次渲染思考预览时，md 可能只包含尚未闭合的部分思考内容。
     若基线照常推进到该位置（think 块内部），后续差量扫描的切片会以
     `内容</think>` 开头（无 `<think>` 配对）→ 配对守卫不触发 →
     残段被当普通正文渲染 → 思考内容泄漏到正文。

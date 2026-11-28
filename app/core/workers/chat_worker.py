@@ -3,6 +3,8 @@
 Chat Worker - OpenAI 对话执行器
 """
 
+from collections import Counter
+
 import concurrent.futures
 import gc
 import hashlib
@@ -121,7 +123,7 @@ def _get_openai_errors() -> Dict[str, type]:
                 }
     return _OPENAI_ERRORS
 
-from app.core.context.budget import resolve_context_budget
+from app.core.context.budget import check_request_budget, resolve_context_budget
 from app.core.conversation.config import HookPolicy, PermissionCache
 from app.core.conversation.message_content import append_text_block, consolidate_messages
 
@@ -981,6 +983,8 @@ class OpenAIChatWorker(QThread):
                     from app.core.conversation.backend import _format_hook_output
 
                     task_desc = mail.get("body", mail.get("subject", ""))
+                    if mail.get("team_task_id"):
+                        task_desc = f"[团队任务 {mail['team_task_id']}]\n{task_desc}"
                     from_agent = mail.get("from_agent", "?")
                     from_window = mail.get("from_window", "?")
                     sender_id = f"{from_agent}@{from_window}"
@@ -3054,6 +3058,8 @@ class OpenAIChatWorker(QThread):
                     "echarts": item.get("echarts"),
                     "lsp_diagnostic": item.get("lsp_diagnostic"),
                 }
+                if item.get("_context_ingested"):
+                    tool_result_map[tc_id]["_context_ingested"] = True
                 # 成果条目：与 ts_ms 同理，重建 dict 时漏掉 → 重开会话成果栏丢失
                 if item.get("artifacts"):
                     tool_result_map[tc_id]["artifacts"] = item["artifacts"]
@@ -3933,6 +3939,7 @@ class OpenAIChatWorker(QThread):
                 self._api_messages_built = True
             api_messages = self._materialize_for_send(fresh)
         model = str(self.llm_config.get("模型名称", "gpt-4o") or "gpt-4o")
+        check_request_budget(api_messages if api_messages is not None else messages, self.tools, self.llm_config)
         # 认证头（bce / 服务商伪装头）：由 worker 统一算出后交给 transport/原生通道
         auth_headers = self._build_auth_headers()
 
@@ -4317,21 +4324,19 @@ class OpenAIChatWorker(QThread):
         # 检查是否有交互式工具（需要用户交互，不能并行）
         # T11-3a：registry.is_interactive() 驱动（插件注册 metadata["interactive"] 声明，
         # 如 question），主程序不写死工具名
+        names = [tc["function"]["name"] for tc in tool_calls]
         try:
             from app.tools.registry import ToolRegistry
 
-            _reg = ToolRegistry.get_instance()
-            _interactive_set = frozenset(n for n in _reg.names() if _reg.is_interactive(n))
+            registry = ToolRegistry.get_instance()
+            serial = any(
+                registry.is_interactive(name)
+                or (count > 1 and (reg := registry.get(name)) is not None and reg.metadata.get("ordered_calls"))
+                for name, count in Counter(names).items()
+            )
         except Exception:
-            # T21：registry 不可用时保守回退（保护优先，与 agent._subagent_forbidden_tools
-            # / history_compactor.is_protected 的"保护优先"风格一致），保持 question 串行语义
-            _interactive_set = frozenset({"question"})
-        for tc in tool_calls:
-            if tc["function"]["name"] in _interactive_set:
-                return self._execute_tools_sequential(tool_calls)
-
-        # ⏩ 并行执行
-        return self._execute_tools_parallel(tool_calls)
+            serial = "question" in names
+        return self._execute_tools_sequential(tool_calls) if serial else self._execute_tools_parallel(tool_calls)
 
     def _emit_cancelled_tool_result(self, tc):
         """发射单个工具被取消的结果信号"""

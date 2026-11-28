@@ -105,6 +105,8 @@ def register_ui(registry):
     )
 ```
 
+选择顶部入口时可声明 `metadata={"primary_entry": "titlebar", "hide_sidebar": True, "team_only": True}`。成员身份变化会同步更新顶部页签，宿主通过 `team_run_id` 提供团队归属，通过 `team_label` 提供展示名称。团队成员打开工作区页面时，截图等命令快捷键通过当前会话执行。[团队任务板](../../plugins/team-board/README.md)
+
 ### Widget 构造约定
 
 ```python

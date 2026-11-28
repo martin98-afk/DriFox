@@ -17,6 +17,7 @@ from loguru import logger
 
 # ── 事件常量（payload 字段在注释中约定）──
 EV_THEME_CHANGED = "theme_changed"  # payload: theme_id, theme_name, is_dark
+EV_TEAM_MEMBERSHIP_CHANGED = "team.membership_changed"  # payload: window_id
 EV_TAB_SWITCHED = "tab_switched"  # payload: tab_index, window_id
 EV_CARD_VISIBILITY_CHANGED = "card_visibility_changed"  # payload: card_id, window_id, visible
 EV_WELCOME_TAB_REFRESHED = "welcome_tab_refreshed"

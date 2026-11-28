@@ -9,12 +9,15 @@ TeamManager — 多窗口团队协作管理（任务邮件版）
   mailboxes/{window_id}/ — 每个成员的消息邮箱（JSON 文件）
 """
 
+from copy import deepcopy
+import hashlib
 import json
 import os
 import shutil
 import threading
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -63,6 +66,9 @@ class TeamManager:
         # 🛡️ T26（U3）：延迟保存挂起集合（_save_team_data(save_now=False) 标记，
         # flush_pending_saves() 批量落盘）
         self._pending_saves: set = set()
+        self._mailbox_versions: dict[tuple[str, str], int] = {}
+        self._task_lists: dict[tuple[str, str], dict] = {}
+        self._mail_changes: dict[tuple[str, str], deque[str]] = {}
         self._init_team(self.DEFAULT_TEAM)
 
     # ── 单例 ─────────────────────────────────────────
@@ -346,6 +352,8 @@ class TeamManager:
 
             for wid in stale_ids:
                 members.pop(wid, None)
+                self._mailbox_versions.pop((team_name, wid), None)
+                self._mail_changes.pop((team_name, wid), None)
                 self._remove_mailbox_dir(team_name, wid)
 
             # 清理孤立邮箱目录：必须同时满足「无 member 记录」且「窗口不活跃」。
@@ -463,6 +471,12 @@ class TeamManager:
             "members": self.get_members(run_id=run_id),
         }
 
+    @staticmethod
+    def _notify_membership_changed(window_id: str):
+        from app.core.infra.ui_event_bus import EV_TEAM_MEMBERSHIP_CHANGED, UIEventBus
+
+        UIEventBus.get_instance().publish(EV_TEAM_MEMBERSHIP_CHANGED, window_id=window_id)
+
     def join_team(
         self,
         window_id: str,
@@ -536,6 +550,7 @@ class TeamManager:
             data["team_members"][window_id] = snap_entry
             self._save_team_data(team_name)
         self._mailbox_dir(team_name, window_id).mkdir(parents=True, exist_ok=True)
+        self._notify_membership_changed(window_id)
 
     def leave_team(self, window_id: str, team_name: str = DEFAULT_TEAM, save_now: bool = True):
         """窗口离开团队（同时清理邮箱目录）
@@ -567,6 +582,8 @@ class TeamManager:
             data.setdefault("members", {})
             if window_id in data["members"]:
                 data["members"].pop(window_id, None)
+                self._mailbox_versions.pop((team_name, window_id), None)
+                self._mail_changes.pop((team_name, window_id), None)
                 # 🛡️ T18：同步清理该窗口的顶层 team_members 快照记录。
                 # T3 将快照 key 改为 window_id 后只增不删（leave/_cleanup 只清
                 # members）→ 恢复路径每次 join 新窗口 wid 累积旧记录 → 快照
@@ -595,6 +612,7 @@ class TeamManager:
         mailbox_dir = self._mailbox_dir(team_name, window_id)
         if mailbox_dir.exists():
             self._rmtree_async(mailbox_dir)
+        self._notify_membership_changed(window_id)
 
     def remove_member(
         self,
@@ -738,15 +756,17 @@ class TeamManager:
         # 多个同名时，返回第一个
         return matches[0]
 
-    def find_member(self, identifier: str, team_name: str = DEFAULT_TEAM) -> Optional[Dict[str, Any]]:
+    def find_member(
+        self, identifier: str, team_name: str = DEFAULT_TEAM, *, run_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
         """通过标识符查找成员。
 
         支持格式：
         - agent_name：按 agent 名查找（单匹配直接返回，多匹配返回第一个）
         - agent_name@window_id：精确匹配某个窗口的成员
         """
-        members = self.get_members(team_name)
         if "@" in identifier:
+            members = self.get_members(team_name)
             # 精确匹配：agent@window_id
             parts = identifier.rsplit("@", 1)
             agent = parts[0]
@@ -757,7 +777,7 @@ class TeamManager:
             return None
 
         # 按 agent 名匹配
-        return self.get_member_by_agent(identifier, team_name)
+        return next((m for m in self.get_members(team_name, run_id=run_id) if m.get("agent_name") == identifier), None)
 
     def is_team_member(self, window_id: str, team_name: str = DEFAULT_TEAM) -> bool:
         data = self._get_team_data(team_name)
@@ -1134,16 +1154,15 @@ class TeamManager:
             return ""
         with self._data_lock:
             data = self._get_team_data(team_name)
-            for entry in (data.get("team_members") or {}).values():
-                if isinstance(entry, dict) and entry.get("run_id") == run_id:
-                    label = entry.get("team_label")
-                    if label:
-                        return str(label)
-            for member in (data.get("members") or {}).values():
-                if isinstance(member, dict) and member.get("run_id") == run_id:
-                    label = member.get("team_label")
-                    if label:
-                        return str(label)
+            for records in ("members", "team_members"):
+                for entry in (data.get(records) or {}).values():
+                    if isinstance(entry, dict) and entry.get("run_id") == run_id:
+                        label = str(entry.get("team_label") or "").strip()
+                        if label and label != run_id:
+                            return label
+            template = (data.get("templates_by_run_id") or {}).get(run_id) or {}
+            if template.get("name"):
+                return template["name"]
         return run_id
 
     def update_member_team(
@@ -1184,6 +1203,7 @@ class TeamManager:
                     snap["team_label"] = team_label
                 tm_snap[wid] = snap
             self._save_team_data(team_name)
+        self._notify_membership_changed(wid)
         return True
 
     # ── 团队运行标识（run_id，方案 A 团队会话恢复）──
@@ -1458,6 +1478,271 @@ class TeamManager:
 
     # ── 邮件系统 ─────────────────────────────────────
 
+    def _task_list(self, window_id, team_name):
+        member = self._get_team_data(team_name).get("members", {}).get(window_id)
+        if not member:
+            raise ValueError("仅团队成员可访问团队任务清单")
+        scope = member.get("run_id", "")
+        key = (team_name, scope)
+        digest = hashlib.sha256(scope.encode()).hexdigest()
+        path = self._team_dir(team_name) / "tasks" / f"{digest}.json"
+        if key not in self._task_lists:
+            # 有损坏的任务文件时上报错误，避免下一次写入覆盖整份清单。
+            board = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"version": 0, "items": {}}
+            if "last_id" not in board:
+                board["last_id"] = max((int(t.removeprefix("T-")) for t in board["items"]), default=0)
+            for task in board["items"].values():
+                task.setdefault("progress", 100 if task["status"] == "completed" else None)
+            self._task_lists[key] = board
+        return key, path, self._task_lists[key]
+
+    def get_team_tasks(self, window_id: str, known_version=None, team_name: str = DEFAULT_TEAM):
+        with self._data_lock:
+            key, _, board = self._task_list(window_id, team_name)
+            version = board["version"]
+            return {
+                "run_id": key[1],
+                "label": self.get_team_label_by_run(key[1], team_name),
+                "members": len(self.get_members(team_name, run_id=key[1])),
+                "version": version,
+                "items": None
+                if version == known_version
+                else [deepcopy(board["items"][tid]) for tid in sorted(board["items"], key=lambda tid: int(tid[2:]))],
+            }
+
+    def _commit_task_list(self, key, path, board):
+        self._write_json(path, board)
+        self._task_lists[key] = board
+
+    def _deliver_assignment(self, key, path, board, delivery_key):
+        # 发件箱随任务原子落盘。重试使用相同的邮件 ID，保留已消费邮件的状态。
+        mail = board["outbox"][delivery_key]
+        if not any(m["window_id"] == mail["to_window"] for m in self.get_members(key[0], run_id=key[1])):
+            raise OSError("收件人当前不在此团队")
+        dest = self._mailbox_dir(key[0], mail["to_window"]) / f"{mail['id']}.json"
+        if not dest.exists():
+            self._write_mail(key[0], mail["to_window"], mail)
+        remaining = dict(board["outbox"])
+        del remaining[delivery_key]
+        self._commit_task_list(key, path, {**board, "outbox": remaining})
+
+    def retry_assignment_notifications(self, window_id, team_name=DEFAULT_TEAM):
+        """由成员现有的邮箱监听定时器补投，包括进程重启前已提交的指派。"""
+        with self._data_lock:
+            if not self.is_team_member(window_id, team_name):
+                return
+            key, path, board = self._task_list(window_id, team_name)
+            for tid, mail in board.get("outbox", {}).items():
+                if mail["to_window"] == window_id:
+                    self._deliver_assignment(key, path, self._task_lists[key], tid)
+
+    def _record_assignment(self, task, previous, window_id, actor, now, key, outbox):
+        """一次负责人变更对应一条记录。两个收件人的通知可独立补投。"""
+        tid = task["id"]
+        old = previous or {}
+        prior_wid = old.get("window", "")
+        next_wid = task["window"]
+        mid = self._next_mail_id()
+        event = {
+            "id": mid,
+            "at": now,
+            "by": actor,
+            "by_window": window_id,
+            "from_owner": old.get("owner", ""),
+            "from_window": prior_wid,
+            "to_owner": task["owner"],
+            "to_window": next_wid,
+        }
+        task["assignment_history"] = [*task.get("assignment_history", []), event]
+        common = {
+            "type": "task",
+            "team_name": key[0],
+            "team_task_id": tid,
+            "from_run_id": key[1],
+            "to_run_id": key[1],
+            "from_window": window_id,
+            "from_agent": actor,
+            "status": "pending",
+            "created_at": now,
+            "result": "",
+        }
+        outbox.pop(tid, None)
+        task.pop("assignment_mail_id", None)
+        if next_wid:
+            outbox.pop(f"{tid}:release:{next_wid}", None)
+            if next_wid != window_id and task["status"] != "completed":
+                task["assignment_mail_id"] = mid
+                outbox[tid] = dict(
+                    common,
+                    id=mid,
+                    assignment=True,
+                    to_window=next_wid,
+                    to_agent=task["owner"],
+                    subject=f"任务指派 · {tid} · {task['title']}"[:80],
+                    body=task["title"],
+                )
+        if prior_wid and any(m["window_id"] == prior_wid for m in self.get_members(key[0], run_id=key[1])):
+            target = f"{task['owner']}@{next_wid}" if next_wid else "待认领"
+            outbox[f"{tid}:release:{prior_wid}"] = dict(
+                common,
+                id=self._next_mail_id(),
+                release_event=mid,
+                to_window=prior_wid,
+                to_agent=old["owner"],
+                subject=f"负责人变更 · {tid}",
+                body=f"{actor} 已将「{task['title']}」的负责人从 {old['owner']}@{prior_wid} 改为 {target}。请停止按原指派继续执行。",
+            )
+
+    def save_team_task(
+        self,
+        window_id: str,
+        *,
+        task_id=None,
+        title=None,
+        assignee=None,
+        status=None,
+        progress=None,
+        action=None,
+        team_name: str = DEFAULT_TEAM,
+    ):
+        """在团队锁内认领、验证并提交变更，返回负责人的实际投递结果。"""
+        with self._data_lock:
+            key, path, board = self._task_list(window_id, team_name)
+            items = dict(board["items"])
+            last_id = board["last_id"]
+            outbox = dict(board.get("outbox", {}))
+            now = time.time()
+            actor = self.get_member_agent_name(window_id, team_name)
+            action = action or ("create" if task_id is None else "update")
+            if action not in ("create", "update", "claim", "delete"):
+                raise ValueError("未知团队任务操作")
+            previous = None
+            if action == "create":
+                if task_id is not None or not isinstance(title, str) or not title.strip():
+                    raise ValueError("创建任务需要标题，编号由团队分配")
+                last_id += 1
+                task_id = f"T-{last_id:03d}"
+                task = {
+                    "id": task_id,
+                    "status": "pending",
+                    "progress": 0,
+                    "owner": "",
+                    "window": "",
+                    "created_at": now,
+                    "created_by": actor,
+                }
+            else:
+                if not isinstance(task_id, str) or task_id not in items:
+                    raise ValueError("请指定本团队已有的任务编号")
+                previous = items[task_id]
+                task = dict(previous)
+            if action in ("claim", "delete") and any(v is not None for v in (title, assignee, status, progress)):
+                raise ValueError("认领和删除仅需 task_id")
+            if action == "delete":
+                del items[task_id]
+                outbox = {k: m for k, m in outbox.items() if m["team_task_id"] != task_id}
+                self._commit_task_list(
+                    key, path, {**board, "items": items, "outbox": outbox, "version": board["version"] + 1}
+                )
+                return {"id": task_id, "deleted": True, "changed": True, "outcome": "deleted"}
+            if action == "claim":
+                if task["status"] == "completed":
+                    raise ValueError("任务已完成并锁定")
+                if task["window"] and task["window"] != window_id:
+                    if any(m["window_id"] == task["window"] for m in self.get_members(team_name, run_id=key[1])):
+                        raise ValueError(f"任务已由 {task['owner']}@{task['window']} 负责")
+                task.update(owner=actor, window=window_id)
+                if task["status"] == "pending":
+                    task["status"] = "in_progress"
+            if title is not None:
+                if not isinstance(title, str) or not title.strip():
+                    raise ValueError("任务标题不能为空")
+                task["title"] = title.strip()
+            if status is not None:
+                if status not in ("pending", "in_progress", "completed", "blocked"):
+                    raise ValueError("状态应为 pending / in_progress / completed / blocked")
+                task["status"] = status
+            if progress is not None:
+                if type(progress) is not int or not 0 <= progress <= 100:
+                    raise ValueError("进度必须是 0 到 100 的整数")
+                if (progress == 100) != (task["status"] == "completed"):
+                    raise ValueError("100% 对应 completed 状态，请同时设置完成状态")
+                task["progress"] = progress
+                if progress and status is None and task["status"] == "pending":
+                    task["status"] = "in_progress"
+            if task["status"] == "completed":
+                task["progress"] = 100
+            if assignee is not None:
+                if assignee:
+                    matches = [
+                        m
+                        for m in self.get_members(team_name, run_id=key[1])
+                        if assignee in (m["window_id"], m["agent_name"], f"{m['agent_name']}@{m['window_id']}")
+                    ]
+                    if len(matches) != 1:
+                        raise ValueError("请选择唯一的本团队负责人，可用 角色@窗口ID 指定")
+                    task.update(owner=matches[0]["agent_name"], window=matches[0]["window_id"])
+                else:
+                    task.update(owner="", window="")
+            if task == previous:
+                receipt = deepcopy(task)
+                receipt.update(changed=False, outcome="already_completed" if status == "completed" else "unchanged")
+                if any(m["team_task_id"] == task_id for m in outbox.values()):
+                    receipt["notification"] = "queued"
+                return receipt
+            if previous and previous["status"] == "completed":
+                raise ValueError("任务已完成并锁定")
+            if task["status"] == "completed":
+                task.update(completed_by=actor, completed_by_window=window_id, completed_at=now)
+            if task["window"] != (previous or {}).get("window", ""):
+                self._record_assignment(task, previous, window_id, actor, now, key, outbox)
+            if task["status"] == "completed":
+                outbox.pop(task_id, None)
+                task.pop("assignment_mail_id", None)
+            task["updated_at"] = now
+            items[task_id] = task
+            updated = {**board, "version": board["version"] + 1, "items": items, "last_id": last_id, "outbox": outbox}
+            self._commit_task_list(key, path, updated)
+            receipt = deepcopy(task)
+            receipt.update(
+                changed=True,
+                outcome="completed"
+                if task["status"] == "completed"
+                else {"create": "created", "claim": "claimed", "update": "updated"}[action],
+            )
+            for delivery_key, mail in outbox.items():
+                if mail["team_task_id"] != task_id:
+                    continue
+                try:
+                    self._deliver_assignment(key, path, self._task_lists[key], delivery_key)
+                except OSError as exc:
+                    logger.warning(f"[TeamTask] {task_id} 的通知等待重试: {exc}")
+                    receipt["notification"] = "queued"
+            return receipt
+
+    def _is_current_assignment(self, mail, window_id, team_name):
+        if not mail.get("assignment") and not mail.get("release_event"):
+            return True
+        with self._data_lock:
+            if not self.is_team_member(window_id, team_name):
+                return False
+            key, _, board = self._task_list(window_id, team_name)
+            task = board["items"].get(mail["team_task_id"], {})
+            if key[1] != mail["to_run_id"] or not task:
+                return False
+            if mail.get("release_event"):
+                latest = next(
+                    (e for e in reversed(task.get("assignment_history", [])) if e["from_window"] == window_id), None
+                )
+                return bool(latest and task["window"] != window_id and latest["id"] == mail["release_event"])
+            return task.get("assignment_mail_id") == mail["id"]
+
+    def _check_mail_task(self, task_id, from_window, team_name):
+        with self._data_lock:
+            _, _, board = self._task_list(from_window, team_name)
+            if task_id not in board["items"]:
+                raise ValueError("关联任务必须属于发件人所在团队")
+
     def _next_mail_id(self) -> str:
         return f"mail_{int(time.time() * 1000)}_{os.urandom(3).hex()}"
 
@@ -1470,6 +1755,7 @@ class TeamManager:
         team_name: str = DEFAULT_TEAM,
         from_run_id: str = "",
         to_run_id: str = "",
+        task_id: str = "",
     ) -> Optional[str]:
         """发送任务邮件给队友
 
@@ -1479,7 +1765,9 @@ class TeamManager:
         Returns:
             邮件 ID，失败返回 None
         """
-        target = self.find_member(to_identifier, team_name)
+        member_sender = self.is_team_member(from_window, team_name)
+        sender_run = self.get_member_run_id(from_window, team_name) if member_sender else None
+        target = self.find_member(to_identifier, team_name, run_id=sender_run)
         if not target:
             return None
 
@@ -1494,8 +1782,8 @@ class TeamManager:
             "to_agent": target["agent_name"],
             # 🛡️ M1：跨团队消息追溯字段——非空时写 mail dict，便于历史面板
             # / 接收方 UI 展示「⚠ 跨团队消息」标识。
-            "from_run_id": from_run_id,
-            "to_run_id": to_run_id,
+            "from_run_id": sender_run if member_sender else from_run_id,
+            "to_run_id": target.get("run_id", to_run_id),
             "subject": task_description[:80],
             "body": task_description,
             "status": "pending",
@@ -1503,9 +1791,10 @@ class TeamManager:
             "created_at": time.time(),
         }
 
-        mailbox_dir = self._mailbox_dir(team_name, target["window_id"])
-        mailbox_dir.mkdir(parents=True, exist_ok=True)
-        self._write_json(mailbox_dir / f"{mail_id}.json", mail)
+        if task_id:
+            self._check_mail_task(task_id, from_window, team_name)
+            mail["team_task_id"] = task_id
+        self._write_mail(team_name, target["window_id"], mail)
         return mail_id
 
     def send_task_broadcast(
@@ -1516,6 +1805,7 @@ class TeamManager:
         exclude_self: bool = True,
         team_name: str = DEFAULT_TEAM,
         from_window: str = "",
+        task_id: str = "",
     ) -> Dict[str, Any]:
         """群发任务邮件（任意成员/外部窗口可发）——逐目标独立 mail_id
 
@@ -1544,7 +1834,10 @@ class TeamManager:
         from_agent = self.get_member_agent_name(sender_wid, team_name) or "user"
         from_run_id = self.get_member_run_id(sender_wid, team_name)
 
-        members = self.get_members(team_name)
+        if task_id:
+            self._check_mail_task(task_id, sender_wid, team_name)
+        scope = from_run_id if self.is_team_member(sender_wid, team_name) else None
+        members = self.get_members(team_name, run_id=scope)
 
         # ── 展开目标（agent_name 展开为全部同名成员）──
         resolved: List[Dict[str, Any]] = []
@@ -1599,9 +1892,9 @@ class TeamManager:
                 "result": "",
                 "created_at": time.time(),
             }
-            mailbox_dir = self._mailbox_dir(team_name, wid)
-            mailbox_dir.mkdir(parents=True, exist_ok=True)
-            self._write_json(mailbox_dir / f"{this_mail_id}.json", mail)
+            if task_id:
+                mail["team_task_id"] = task_id
+            self._write_mail(team_name, wid, mail)
             sent.append(
                 {
                     "identifier": f"{mail['to_agent']}@{wid}",
@@ -1631,6 +1924,8 @@ class TeamManager:
             "type": "reply",
             "team_name": team_name,  # 🛡️ F5（T4 Bug12）：邮件归属团队，多团队场景可追溯
             "reply_to": original_mail_id,
+            "from_run_id": self.get_member_run_id(from_window, team_name),
+            "to_run_id": self.get_member_run_id(to_window, team_name),
             "from_window": from_window,
             "from_agent": from_agent,
             "to_window": to_window,
@@ -1643,10 +1938,72 @@ class TeamManager:
             "created_at": time.time(),
         }
 
-        mailbox_dir = self._mailbox_dir(team_name, to_window)
-        mailbox_dir.mkdir(parents=True, exist_ok=True)
-        self._write_json(mailbox_dir / f"{mail_id}.json", mail)
+        # 自动回复可能晚于原邮件离开泳道的当前页，独立保留团队任务归属。
+        if original_mail_id.startswith("mail_") and Path(original_mail_id).name == original_mail_id:
+            original = self._read_json(self._mailbox_dir(team_name, from_window) / f"{original_mail_id}.json")
+            if original.get("team_task_id"):
+                mail["team_task_id"] = original["team_task_id"]
+                mail["task_run_id"] = original.get("from_run_id", "")
+        self._write_mail(team_name, to_window, mail)
         return mail_id
+
+    def _write_mail(self, team_name: str, window_id: str, mail: dict):
+        with self._data_lock:
+            self._write_json(self._mailbox_dir(team_name, window_id) / f"{mail['id']}.json", mail)
+            key = (team_name, window_id)
+            self._mailbox_versions[key] = self._mailbox_versions.get(key, 0) + 1
+
+            if key not in self._mail_changes:
+                self._mail_changes[key] = deque(maxlen=256)
+            self._mail_changes[key].append(mail["id"])
+
+    def get_task_board_snapshot(
+        self, known: dict, team_name: str = DEFAULT_TEAM, *, incremental: bool = False, defer_full: bool = False
+    ) -> dict:
+        """返回活跃成员与有变动的收件箱。先取版本再读盘，并发更新会在下一次刷新补齐。"""
+        with self._data_lock:
+            members = [dict(m) for m in self.get_members(team_name)]
+            versions = {
+                m["window_id"]: (m.get("joined_at"), self._mailbox_versions.get((team_name, m["window_id"]), 0))
+                for m in members
+            }
+            full = []
+            patches = {}
+            for wid, version in versions.items():
+                previous = known.get(wid)
+                if previous == version:
+                    continue
+                changes = self._mail_changes.get((team_name, wid))
+                if incremental and previous and previous[0] == version[0] and changes:
+                    count = version[1] - previous[1]
+                    if 0 < count <= len(changes):
+                        patches[wid] = dict.fromkeys(list(changes)[-count:])
+                        continue
+                full.append(wid)
+        files = {}
+        if defer_full:
+            for wid in full:
+                files[wid] = [p.stem for p in self._mailbox_dir(team_name, wid).glob("mail_*.json")]
+        changed = {} if defer_full else {wid: self.get_mailbox_mails(wid, team_name) for wid in full}
+        for wid, ids in patches.items():
+            directory = self._mailbox_dir(team_name, wid)
+            changed[wid] = [mail for mid in ids if (mail := self._read_json(directory / f"{mid}.json"))]
+        return {"members": members, "versions": versions, "mailboxes": changed, "replace": full, "files": files}
+
+    def read_board_mail_page(self, files: dict, team_name: str = DEFAULT_TEAM) -> dict:
+        """只打开索引中的指定页；窗口与文件名均限制为单个路径组件。"""
+        with self._data_lock:
+            active = {m["window_id"] for m in self.get_members(team_name)}
+        result = {}
+        for wid, ids in files.items():
+            if wid not in active or Path(wid).name != wid:
+                continue
+            directory = self._mailbox_dir(team_name, wid)
+            result[wid] = [
+                mail for mid in ids if mid.startswith("mail_") and Path(mid).name == mid
+                and (mail := self._read_json(directory / f"{mid}.json"))
+            ]
+        return result
 
     def get_mailbox_mails(self, window_id: str, team_name: str = DEFAULT_TEAM) -> List[Dict[str, Any]]:
         """获取窗口邮箱中的所有邮件（按创建时间排序）"""
@@ -1664,25 +2021,34 @@ class TeamManager:
     def get_pending_tasks(self, window_id: str, team_name: str = DEFAULT_TEAM) -> List[Dict[str, Any]]:
         """获取该成员待处理的任务邮件（串行：只取最早的一个 pending）"""
         mails = self.get_mailbox_mails(window_id, team_name)
-        pending = [m for m in mails if m.get("type") == "task" and m.get("status") == "pending"]
-        return pending[:1]  # 串行处理
+        for mail in mails:
+            if mail.get("type") == "task" and mail.get("status") == "pending":
+                if self._is_current_assignment(mail, window_id, team_name):
+                    return [mail]
+        return []
 
     def get_running_tasks(self, window_id: str, team_name: str = DEFAULT_TEAM) -> List[Dict[str, Any]]:
         """获取该成员正在运行的任务邮件"""
         mails = self.get_mailbox_mails(window_id, team_name)
         return [m for m in mails if m.get("type") == "task" and m.get("status") == "running"]
 
-    def get_member_busy_status(self, window_id: str, team_name: str = DEFAULT_TEAM) -> str:
-        """返回成员的工作状态: 'busy'（有 running/pending 任务或实时忙碌）| 'idle'（空闲）
+    def get_member_task_summary(self, window_id: str, team_name: str = DEFAULT_TEAM) -> dict:
+        """一次读取邮箱，运行中任务优先于待处理任务，空邮箱沿用窗口实时状态。"""
+        pending = None
+        for mail in self.get_mailbox_mails(window_id, team_name):
+            if mail.get("type") != "task":
+                continue
+            if mail.get("status") == "running":
+                return {"status": "running", "subject": mail.get("subject", "")}
+            if pending is None and mail.get("status") == "pending" and self._is_current_assignment(mail, window_id, team_name):
+                pending = mail
+        if pending is not None:
+            return {"status": "pending", "subject": pending.get("subject", "")}
+        return {"status": self.get_member_runtime_status(window_id, team_name), "subject": ""}
 
-        查询合并：邮件派生状态为「空闲」时追加查 runtime 状态（流式输出/思考/提问
-        不落邮件，由 main_widget._set_ai_state 实时同步），保证忙碌成员不被误报为空闲。
-        """
-        mails = self.get_mailbox_mails(window_id, team_name)
-        for m in mails:
-            if m.get("type") == "task" and m.get("status") in ("running", "pending"):
-                return "busy"
-        return self.get_member_runtime_status(window_id, team_name)
+    def get_member_busy_status(self, window_id: str, team_name: str = DEFAULT_TEAM) -> str:
+        status = self.get_member_task_summary(window_id, team_name)["status"]
+        return "busy" if status in ("running", "pending") else status
 
     # ── 成员实时工作状态（runtime status，流式输出/思考同步）──
 
@@ -1742,15 +2108,7 @@ class TeamManager:
         mark_mail_done / mark_mail_running 互相覆盖（lost update 导致
         T23 回滚失效、邮件永久丢失）。
         """
-        with self._data_lock:
-            mailbox_dir = self._mailbox_dir(team_name, window_id)
-            mail_file = mailbox_dir / f"{mail_id}.json"
-            if mail_file.exists():
-                mail = self._read_json(mail_file)
-                if mail:
-                    mail["status"] = "pending"
-                    mail["result"] = ""
-                    self._write_json(mail_file, mail)
+        self._update_mail_status(mail_id, window_id, "pending", team_name)
 
     def _update_mail_status(
         self,
@@ -1771,7 +2129,9 @@ class TeamManager:
             if mail_file.exists():
                 mail = self._read_json(mail_file)
                 if mail:
+                    if mail.get("status") != status:
+                        mail.setdefault("status_history", []).append({"status": status, "at": time.time()})
                     mail["status"] = status
-                    if result:
+                    if result or status == "pending":
                         mail["result"] = result
-                    self._write_json(mail_file, mail)
+                    self._write_mail(team_name, window_id, mail)

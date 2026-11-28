@@ -19,8 +19,10 @@ import hashlib
 import json
 import os
 import re
+import sys
 import time
 from collections import OrderedDict
+from collections.abc import MutableMapping
 from typing import Any, Dict, List, Optional, Tuple
 
 from PyQt5.QtCore import QFile, QEasingCurve, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtSignal
@@ -386,16 +388,64 @@ class _ThinkingSpinner(QWidget):
 
 # ── 通用标记段切分 ────────────────────────────────────────────────
 # [PERF] 增量 HTML 转换（_md_to_html_incremental）的缓存与合并判定。
-# 上限：单条 HTML 长数百至数千字符，按 128 条 × 1-4 KB/条 计约数百 KB，内存可控。
-# ⚠️ 上限必须显著大于真实回复的段数：一条长回复可切出上百段，上限过小会频繁
-# 触顶；触顶后用真 LRU 淘汰最久未用项（move_to_end + popitem(last=False)），
-# 平滑退化而不是整体 clear（clear 会让所有稳定段同时失效 → 周期性全量重算）。
+# 普通短段保留原条数上限；流式长段的历史版本按实际对象大小提前淘汰。
+def _render_payload_size(value) -> int:
+    """统计缓存持有的字符串、块字典和表格行/单元格；共享子对象保守重复计费。"""
+    size = sys.getsizeof(value)
+    if isinstance(value, dict):
+        return size + sum(_render_payload_size(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return size + sum(_render_payload_size(item) for item in value)
+    return size
+
+
+class _RenderCache(MutableMapping):
+    def __init__(self, max_entries: int, max_bytes: int):
+        self._entries = OrderedDict()
+        self._max_entries = max_entries
+        self._max_bytes = max_bytes
+        self._used_bytes = 0
+
+    def __len__(self):
+        return len(self._entries)
+
+    def __iter__(self):
+        return iter(self._entries)
+
+    def __getitem__(self, key):
+        return self._entries[key][0]
+
+    def get(self, key, default=None):
+        entry = self._entries.get(key)
+        if entry is None:
+            return default
+        self._entries.move_to_end(key)
+        return entry[0]
+
+    def __delitem__(self, key):
+        _, size = self._entries.pop(key)
+        self._used_bytes -= size
+
+    def __setitem__(self, key, value):
+        if key in self._entries:
+            del self[key]
+        size = _render_payload_size(key) + _render_payload_size(value)
+        if size > self._max_bytes:
+            return
+        while len(self) >= self._max_entries or self._used_bytes + size > self._max_bytes:
+            del self[next(iter(self._entries))]
+        self._entries[key] = (value, size)
+        self._used_bytes += size
+
+    def clear(self):
+        self._entries.clear()
+        self._used_bytes = 0
+
+
 _HTML_PREFIX_CACHE_MAX = 128
-_HTML_PREFIX_CACHE: "OrderedDict[str, str]" = OrderedDict()
-# [PERF] 段级块列表缓存（_plain_text_blocks）：key = 配置指纹 + 文本段原文，
-# value = 块列表。上限/LRU 策略同上。
+_HTML_PREFIX_CACHE = _RenderCache(_HTML_PREFIX_CACHE_MAX, 2 * 1024 * 1024)
 _TEXT_BLOCK_CACHE_MAX = 512
-_TEXT_BLOCK_CACHE: "OrderedDict[str, List[Dict[str, Any]]]" = OrderedDict()
+_TEXT_BLOCK_CACHE = _RenderCache(_TEXT_BLOCK_CACHE_MAX, 4 * 1024 * 1024)
 # [PERF] 代码块 Pygments 高亮结果缓存：key = (code, lang, style, 字号档位 key)，
 # value = <pre> inner HTML。虚拟滚动把 CodeBlockWidget 卸载/重建当常态（批次
 # 回收 → 滚动回看 → 原位重建），实例级缓存随实例死亡、重建路径命中率恒为 0，
@@ -515,7 +565,7 @@ def _config_fingerprint() -> str:
         return "default"
 
 
-def _text_block_cache_key(text: str) -> str:
+def _text_block_cache_key(text: str) -> tuple[str, str]:
     """段级缓存的 key：配置指纹 + 段原文。
 
     ⚠️ 必须带配置指纹：`_md_to_html` 产出的 inline style 内嵌**当前主题色**与
@@ -523,7 +573,7 @@ def _text_block_cache_key(text: str) -> str:
     命中旧配置的 HTML（实测 b1==b2 stale 复现）。带上指纹即可根治任何漏掉的
     刷新入口（配置一变 key 就变）。
     """
-    return f"{_config_fingerprint()}\x00{text}"
+    return _config_fingerprint(), text
 
 
 def _last_top_block_opens_mergeable(prefix: str) -> bool:
@@ -986,8 +1036,7 @@ def _md_to_html_incremental(text: str) -> str:
        prefix 末块合并（列表延续 / 相邻 blockquote 合并），分转会改变结构。
     3. 无空行边界时退化为整段转换。
 
-    缓存：`OrderedDict` LRU（上限 _HTML_PREFIX_CACHE_MAX，逾顶走真 LRU 淘汰
-    ——popitem(last=False) 逐条丢弃最久未用项，与 _cache_put 实际行为对齐）。
+    缓存按条数和字节数淘汰最久未用前缀。
     只缓存「以空行结尾的已闭合前缀」，不含变动中的尾部，故命中率随会话
     长度单调上升。
     """
@@ -1027,10 +1076,10 @@ def _md_to_html_incremental(text: str) -> str:
     try:
         # prefix 缓存也带配置指纹：其 HTML 同样内嵌主题色与字号
         pkey = _text_block_cache_key(prefix)
-        pre_html = _cache_get(_HTML_PREFIX_CACHE, pkey)
+        pre_html = _HTML_PREFIX_CACHE.get(pkey)
         if pre_html is None:
             pre_html = _md_to_html(prefix)
-            _cache_put(_HTML_PREFIX_CACHE, pkey, pre_html, _HTML_PREFIX_CACHE_MAX)
+            _HTML_PREFIX_CACHE[pkey] = pre_html
         if tail.endswith("\n\n"):
             return pre_html + _md_to_html(tail)
         return pre_html + "\n" + _md_to_html(tail)
@@ -1056,11 +1105,11 @@ def _plain_text_blocks(text: str) -> List[Dict[str, Any]]:
     if not text.strip():
         return []
     key = _text_block_cache_key(text)
-    cached = _cache_get(_TEXT_BLOCK_CACHE, key)
+    cached = _TEXT_BLOCK_CACHE.get(key)
     if cached is not None:
         return [dict(b) for b in cached]
     blocks = _plain_text_blocks_uncached(text)
-    _cache_put(_TEXT_BLOCK_CACHE, key, [dict(b) for b in blocks], _TEXT_BLOCK_CACHE_MAX)
+    _TEXT_BLOCK_CACHE[key] = [dict(b) for b in blocks]
     return blocks
 
 
@@ -1680,6 +1729,7 @@ class ThinkCard(_CollapsibleHeightAnimMixin, QFrame):
             f" font-size:{scale_font_size(13)}px; font-weight:600; background:transparent;"
         )
         self._preview_label = QLabel("", header)
+        self._preview_label.setTextFormat(Qt.PlainText)
         self._preview_label.setStyleSheet(
             f"{get_font_family_css()} color:{Colors.ASSISTANT_CARD_MUTED};"
             f" font-size:{scale_font_size(11)}px; background:transparent;"
@@ -1710,8 +1760,7 @@ class ThinkCard(_CollapsibleHeightAnimMixin, QFrame):
         )
         bw.addWidget(self._body_label)
         root.addWidget(self._body_wrap)
-        if completed:
-            self._refresh_title()
+        self.apply_streaming(not completed)
 
     def set_streaming(self) -> None:
         """流式态：单行提示，无折叠。"""
@@ -1727,18 +1776,22 @@ class ThinkCard(_CollapsibleHeightAnimMixin, QFrame):
             return
         self._streaming_active = active
         if active:
-            self._title_label.setText("深度思考中...")
-            self._preview_label.setText("")
+            self._title_label.hide()
+            self._refresh_live_preview()
             self._chevron.hide()
             self._icon_label.hide()
             self._spinner.start()
             self._spinner.show()
         else:
+            self._title_label.show()
             self._spinner.stop()
             self._spinner.hide()
             self._icon_label.show()
             self._chevron.show()
             self._refresh_title()
+
+    def _refresh_live_preview(self) -> None:
+        self._preview_label.setText(" ".join(self._content[-160:].split()))
 
     def _refresh_title(self) -> None:
         """完成态标题/预览：图标标题 + 结论优先预览（与 WebEngine 版一致）。"""
@@ -1755,8 +1808,10 @@ class ThinkCard(_CollapsibleHeightAnimMixin, QFrame):
         self._content = b.get("content") or ""
         plain = self._content.replace("```", "").strip()
         self._body_label.setText(plain)
-        if b.get("completed", True):
-            self.apply_streaming(False)
+        if not b.get("completed", True) and self._streaming_active:
+            self._refresh_live_preview()
+        else:
+            self.apply_streaming(not b.get("completed", True))
 
     def toggle(self) -> None:
         self._toggle_expanded()
@@ -2275,13 +2330,12 @@ def reconcile_widgets(
         layout.addWidget(w)
     # 统一校正流式态标记：复用控件的内容指纹不变但闭合状态可能已翻转
     # （think/tool 在流式期间闭合且内容不再变化时，需原地恢复正常态）
-    if streaming:
-        for i, (_, _, b) in enumerate(new_pairs[: len(widgets)]):
-            w = widgets[i]
-            if isinstance(w, ThinkCard):
-                w.apply_streaming(not b.get("completed", True))
-            elif isinstance(w, ToolCardWidget):
-                w.apply_streaming(not b.get("closed", True))
+    for i, (_, _, b) in enumerate(new_pairs[: len(widgets)]):
+        w = widgets[i]
+        if isinstance(w, ThinkCard):
+            w.apply_streaming(streaming and not b.get("completed", True))
+        elif streaming and isinstance(w, ToolCardWidget):
+            w.apply_streaming(not b.get("closed", True))
     return widgets, keys
 
 
@@ -2597,7 +2651,7 @@ class MarkdownBlockViewer(QWidget):
             self._sync_streaming_dock(False)
         # [X1] 收尾后挂起拍不得再触发（终态由本次 force reconcile 落定）
         self._render_timer.stop()
-        self._reconcile(force=True)
+        self._perform_update()
 
     def get_plain_text(self) -> str:
         return self._md
@@ -2833,6 +2887,8 @@ class MarkdownBlockViewer(QWidget):
     def _reconcile(self, force: bool = False) -> None:
 
         md = self._md
+        if self._streaming and self._reasoning_streaming_started and not self._thinking_finalized:
+            md = md.removesuffix("</think>")
         prev_md, prev_segs = self._parse_cache
         if prev_md is None or not md.startswith(prev_md):
             # 内容替换 / 首帧：全量解析（同时产顶层段元数据供后续增量）

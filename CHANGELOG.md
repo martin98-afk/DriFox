@@ -1,11 +1,12 @@
 ## 未发布
 
+- 历史问题刻度贴齐对话面板左边界，宽屏利用左侧留白，窄屏收为贴边浮层，正文沿用完整可用宽度。长会话按固定区段导航，滚轮可在区段内逐问预览。悬停时，短线平滑伸展，旁边显示该问题和本轮回复摘要。点击可跳回原文，预览右上角的书签可标记常回看的问题。
 - 助手记忆工具按作用域校验写入模式。项目笔记支持追加和整体替换，全局条目支持按 ID 阅读、修改和删除。批量整理先依次验证全部操作，再一次提交。
 - 会话开始时，全局记忆在分区内优先展示置顶和最近更新的条目，项目笔记按完整章节或自然段取舍。日常写入只追加事件日志，显式压缩支持按设备归档。
 
-## [v0.7.7] - 2026-11-28 (重新发布 #2)
+## [v0.7.7] - 2026-11-28 (重新发布 #6)
 
-自 v0.7.6 以来的变更 | 提交数：41 · 文件变更：579 · +35749/-17964 | 贡献者：dingma, drifox-bot
+自 v0.7.6 以来的变更 | 提交数：71 · 文件变更：667 · +42718/-20481 | 贡献者：dingma, martin98-afk, drifox-bot
 
 ### ✨ 新功能 (New Features)
 
@@ -67,6 +68,99 @@
 ### 🔧 其他 (Chores & Build)
 
 - 重新发布 #2：纳入 2026-11-28 17:05~17:42 的 7 个提交，重建 tag 与 Release。
+
+### ✨ 新功能 (New Features) (重新发布 #3 追加)
+
+- **主题切换原地刷新** (`app/utils/theme_refresh.py` · `theme_manager.py` · `theme_mode.py` · `theme_style.py` · `design_tokens.py` · `app/widgets/tab_panel.py` · `workbench_panel.py` · `workspace_page_host.py` · `plugins/*/ui/`): 切换主题不再重建窗口，已打开的工作台、标签页与插件卡片就地重绘；YAML 未声明的主题 token 回落到类默认值，不再沿用上一主题的覆盖色。回归 `tests/ui/test_theme_mode_switch.py` · `tests/plugins/test_theme_batched_plugin_card_single_refresh.py`。
+- **紧凑模式思考预览限两行** (`app/widgets/card_render_core.py` · `card_viewers.py`): 思考预览固定两行，超出部分折叠。
+
+### 🐛 问题修复 (Bug Fixes) (重新发布 #3 追加)
+
+- **插件事务化重载** (`app/plugins/managers/plugin_manager.py` · `loaders/runtime_component_loader.py` · `builtin_reloaders.py` · `registries/*`): 同组件目录的多个模块先在临时注册表导入并执行入口，全部成功后一次替换注册项；任一模块失败则返回失败状态、原注册对象继续可用。修改清单会刷新该插件全部现存组件并卸载已删除组件，同名插件按系统 / Claude / 用户来源与覆盖设置重新选择生效版本。回归 `tests/plugins/test_runtime_reload_transaction.py` · `tests/perf/test_plugin_reload_real.py`。
+- **历史工具结果按消息投影** (`app/core/context/pipeline.py` · `plugins/system-context/context_tiers/`): 旧格式工具结果按所属消息投影，不再跨消息串位。
+- **工具结果入库定型与路径守卫** (`app/core/tools/tool_result_persister.py` · `context/budget.py` · `workers/chat_worker.py` · `subagent_worker.py`): 工具结果写入即定型，会话 ID 含路径分隔符时转哈希，避免越级落盘；发送前预算估算只写本地诊断，不中断请求也不改写前缀。回归 `tests/core/test_context_prefix_cache.py`。
+- **上下文层只作用于摄入阶段** (`plugins/system-context/context_tiers/tool_normalize.py` · `tool_shape.py` · `tool_prune.py`): 归一化、整形与裁剪限定在摄入阶段生效，重复处理不再逐步改写历史消息。
+- **样式方法优先级与插件兼容** (`app/utils/theme_style.py` · `plugins/*/ui/cards.py`): 样式方法按优先级解析，插件卡片沿用自身样式不再被宿主覆盖。
+- **欢迎态与标签管理器判断** (`app/widgets/message_card.py` · `tab_manager_window.py`): 欢迎模式条件收敛，标签管理器类型判断修正。
+- **BOM 配置解析** (`tests/widgets/test_dock_card_display_contract.py`): 带 BOM 的文件按 `utf-8-sig` 解析。
+
+### ⚡ 性能优化 (Performance) (重新发布 #3 追加)
+
+- **渲染缓存按字节预算与图片流式落盘** (`app/widgets/markdown_block_viewer.py` · `app/core/store/session_repository.py` · `app/widgets/anim_background.py` · `app/utils/image_utils.py`): Markdown HTML 前缀缓存 2 MiB、段落块缓存 4 MiB 执行 LRU 淘汰，主题与字号仍参与匹配；图片边解码边写盘，同批重复图片只解码一次；动画背景按上一帧及缩放成品估算预读深度，目标 24 MiB、保留 1~3 帧。实测：约 3 万字回复追加 180 段，Qt 控件 RSS 增量 65.88 → 33.28 MiB、Python 堆 39.99 → 5.96 MiB；保存 24 个 1 MiB 图片块堆峰值 26.68 → 2.69 MiB；3840×2160 背景预读 94.92 → 31.64 MiB。基线见 `docs/perf/perf-ledger.md`，复测 `tests/perf/test_render_attachment_memory.py`。
+
+### 📚 文档 (Docs) (重新发布 #3 追加)
+
+- `docs/architecture/plugin-architecture.md` 明确工具消息处理与 JSON 归一化边界；`docs/plugins/runtime-engines.md` 补热更新失败恢复语义与重载性能测量方法。
+
+### 🔧 其他 (Chores & Build) (重新发布 #3 追加)
+
+- 重新发布 #3：纳入 2026-11-28 19:24~19:32 的 7 个提交（85 文件 / +1717-985），重建 tag 与 Release。
+
+### 🐛 问题修复 (Bug Fixes) (重新发布 #4 追加)
+
+- **会话切换后渲染卡超配额** (`app/widgets/message_card.py` · `card_viewers.py` · `app/main_widget.py`): 淘汰早于 viewer 落高时保留该卡并置等待标记，改由滚动空闲定时器合并复核，160 ms 节流的单次 `singleShot` 退场。两个各 20 轮的历史会话（含 4K PNG）交替切换 10 次，修复前留下 16–17 张卡片（配额 12），修复后两个独立进程均回到 12/12。复测 `tests/ui/test_ui_virtmem.py::test_session_switch_memory_rebounds`。
+- **滚动期高度提交延后** (`app/widgets/message_card.py` · `tests/widgets/test_stream_height_noise_guard.py`): 滚动补偿期跳过流式高度提交，避免与 QWebEngine 高度调整争抢主线程；目标值保留，滚动活跃窗口结束后下一拍继续收敛。
+
+### ♻️ 代码重构 (Refactoring) (重新发布 #4 追加)
+
+- **上下文文本投影有界缓存** (`app/core/context/text_memo.py` · `plugins/system-context/context_tiers/tool_shape.py` · `tool_normalize.py`): 新增 `TextTransformMemo`，按对象同一性校验命中，每条目计入字符串驻留字节，每层上限 512 项、4 MiB，超预算结果直接返回不缓存；替换原先无上限的 `OrderedDict` 骨架缓存。回归 `tests/core/test_tier_memo.py`。
+- **会话差异写入按行指纹比对** (`app/core/store/session_repository.py`): extras 基线改存行指纹，短于 32 字节的值直接比较、其余用 SHA-256，基线只保留最近 32 个会话；全部 SQL 成功后才发布新基线，任一步失败清空该会话基线与内容哈希，下次保存重新同步。数据格式与读回结果保持兼容，回归 `tests/core/test_session_extras_upsert.py`。
+- **思考预览渲染统一** (`app/widgets/message_card.py` · `card_viewers.py` · `card_render_core.py`): 独立 reasoning 块与正文思考标签共用同一限高预览窗口，首段直接写入转义快照、后续合并到活动块刷新，标题行在流式态隐藏；骨架缓存版本升至 104。
+
+### ⚡ 性能优化 (Performance) (重新发布 #4 追加)
+
+- **token 估算与治理缓存即时释放** (`app/core/infra/token_estimator.py` · `memory_governor.py`): 估算完成即清空临时原文槽，新增 `clear_session_token_caches()` 一并清理调用线程的消息列表、前缀游标与进程级文本估算，修正内存治理清理调错对象导致的缓存常驻。实测 512 条约 40 KiB 工具日志走完四层 `ingest_tool_results`，RSS 增量中位数 39.36 → 2.90 MiB；四份 2 MiB 消息估算后执行会话清理，tracemalloc 驻留 8.00 → <0.01 MiB；32 会话各写约 256 KiB 压缩差异，8.27 → 0.02 MiB。基线见 `docs/perf/perf-ledger.md`，复测 `tests/perf/test_context_memory.py`。
+
+### 📚 文档 (Docs) (重新发布 #4 追加)
+
+- `docs/superpowers/specs/2026-11-27-stream-height-coalesce-design.md` 与 `plans/2026-11-27-stream-height-coalesce.md`：记录滚动期流式高度提交合并的设计与实施计划。
+
+### 🔧 其他 (Chores & Build) (重新发布 #4 追加)
+
+- 重新发布 #4：纳入 2026-11-27 15:58~2026-11-28 20:31 的 5 个提交（28 文件 / +936-447），重建 tag 与 Release。
+
+### ✨ 新功能 (New Features) (重新发布 #5 追加)
+
+- **团队任务板工作台页** (`plugins/team-board/` · `app/widgets/workspace_page_host.py` · `app/plugins/capabilities/facets.py`): 新增团队任务列表与成员消息泳道图，只读 `team.read` 邮箱快照渲染；工作台页 metadata 支持 `primary_entry` / `hide_sidebar` / `team_only`，成员身份变化时刷新顶部入口。回归 `tests/plugins/test_team_board.py`。
+- **共享任务清单与增量消息时间线** (`plugins/team-board/ui/board.py` · `flow.py` · `app/core/team/team_manager.py`): 任务读写、版本化快照与邮件关联任务校验落地；消息泳道改为增量变更 + 分页加载 + 团队边界过滤，工作区视图缓存与团队标签同步更新。
+- **跨团队消息路由** (`app/core/team/team_manager.py` · `plugins/system-team/tools/team_tools.py`): 角色名与 `*` 只投本团队，跨团队需显式 `角色@窗口ID`；`join_team` 记录 run_id/team_label，新增 `update_member_team`，邮件携带 from_run_id/to_run_id。回归 `tests/core/test_team_external_route.py`。
+
+### 🐛 问题修复 (Bug Fixes) (重新发布 #5 追加)
+
+- **思考块预览悬停 tooltip** (`app/widgets/card_render_core.py` · `tests/widgets/test_think_title_render.py`): 紧凑思考块预览行不再挂 `title` 属性，悬停不弹整段思考全文；标题样本仍统一转义。
+
+### ♻️ 代码重构 (Refactoring) (重新发布 #5 追加)
+
+- **问题刻度导航交互** (`app/widgets/question_edge_navigator.py` · `app/main_widget.py`): 刻度轨按固定区段导航，预览面板拆分 excerpt/排版与命中检测，新增书签标记与阅读位同步；滚动锁定与重新对齐链路补测试。
+- **测试可读性与稳定性** (`tests/core/test_team_mail_real_message.py` · `tests/ui/test_history_first_paint.py` · `tests/widgets/test_question_edge_navigator.py`): 直接断言行标题，补充长历史轨与窄屏预览、滚动锁定、占位高度与问题导航用例。
+
+### 🔧 其他 (Chores & Build) (重新发布 #5 追加)
+
+- 插件市场清单自动重生成（`marketplace.json`，GitHub Actions bot）。
+- 重新发布 #5：纳入 2026-11-28 21:47~22:51 的 5 个提交（39 文件 / +2723-648），重建 tag 与 Release。
+
+### ✨ 新功能 (New Features) (重新发布 #6 追加)
+
+- **任务指派闭环与补投** (`app/core/team/team_manager.py` · `plugins/system-team/tools/team_tools.py`): 指派邮件随任务清单原子落盘到发件箱，重试复用同一邮件 ID 以保留已消费邮件状态；新增 `retry_assignment_notifications`，由成员邮箱监听定时器补投（含进程重启前已提交的指派）。负责人每次变更写入 `assignment_history`，旧负责人另收解除指派通知，避免按旧分工继续执行。回归 `tests/core/test_team_mail_lost_recovery.py`。
+- **任务认领与进度上报** (`plugins/system-team/tools/team_tools.py` · `plugins/system-commands/commands/team.md` · `plugins/system-hooks/hooks/hooks.json`): `team_task` 支持 claim 认领待认领项、更新整数 progress、completed 锁定并记为 100%、按编号 delete；旧清单加载时按状态回填 progress 与 `last_id`。`already_completed` 回执需读原 `completed_by`/`completed_at`，避免重复认领与重复发报。
+- **看板泳道处理时段** (`plugins/team-board/ui/flow.py` · `board.py`): 新增 `LaneSpan`，记录从「开始处理」到结束事件跨过的行区间；未结束的时段延伸到可见末行，多行处理在泳道上连续可见。
+- **团队协作指引改版** (`plugins/system-agents/agents/leader.md` · `plugins/system-hooks/hooks/hooks.json` · `stop_guidance.py`): 按任务编号组织协作，明确指派、认领、进度、完成锁定的操作顺序与 P0/P1/P2 打断级别响应；Stop 阶段指引改为核对本任务状态与进度是否已更新。
+
+### 🐛 问题修复 (Bug Fixes) (重新发布 #6 追加)
+
+- **多窗口模型选择串味** (`app/main_widget.py` · `app/widgets/tab_manager_window.py` · `tests/widgets/test_model_selection_isolation.py`): 窗口创建时锚定模型选择快照，已解析过选择的窗口不再跟随全局 `llm_selected_model`（其语义是「最近一次在任意标签页选中」）；配置视图未就绪时收到其他标签页广播，保留本窗口已定选择而不回退全局。空模型名改为从源视图补全具体模型名，消除长期跟随全局配置模型名称的隐性通道，并新增重载改写选择的诊断日志。
+- **团队邮件 round 口径漂移** (`app/core/conversation/message_content.py` · `app/widgets/question_edge_navigator.py` · `app/widgets/ui_helpers.py` · `tests/core/test_team_mail_display.py`): 按内容是否被 `<team-mail-hook>` 包裹区分两种 TeamMail——流式 hook 注入形态不渲染卡片、不进刻度、不占 user round，且其触发的回复不再挂到上一个真实提问的预览；非流式的普通任务邮件是真实用户消息，照常渲染并占 round。此前单一 `_hook_event` 判据让渲染、撤回与差异统计三处口径漂移，表现为撤回静默失败与 `cannot determine valid round_index`。
+- **工具块标题重复 tooltip** (`app/widgets/render_helpers.py` · `tests/widgets/test_tool_block_desc_title.py`): 标题位不再挂 `title` 属性，悬停不再把可见文案重复弹一遍。
+- **同名工具多调用串行** (`app/core/workers/chat_worker.py`): 串行判据在「交互型工具」之外补上 `ordered_calls` 元数据——同一工具名在一轮里出现多次且声明了顺序依赖时也串行执行，避免并发乱序。
+- **看板字号缩放** (`plugins/team-board/ui/appearance.py` · `board.py`): 表头高度、状态 pill、成员标识与列宽按全局字号缩放，切换字号后重算行高列宽而非沿用固定像素；成员名被列宽截断时悬停显示完整名字与窗口 id。
+
+### 🎨 样式改进 (Style) (重新发布 #6 追加)
+
+- **插件市场卡片下载量位置** (`plugins/plugin-marketplace/ui/cards.py`): 下载量从 footer 元信息行移到卡片右上角与标题同行，窄卡片下不再被版本号挤掉。
+
+### 🔧 其他 (Chores & Build) (重新发布 #6 追加)
+
+- 重新发布 #6：纳入 2026-11-28 22:55~2026-11-29 00:44 的 7 个提交（26 文件 / +1447-412），重建 tag 与 Release。
 
 ## [v0.7.6] - 2026-11-27 (重新发布 #2)
 

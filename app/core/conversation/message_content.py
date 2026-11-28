@@ -107,6 +107,7 @@ def _msg_feature(msg: Any):
             msg.get("provider_name", ""),
             msg.get("config_id", ""),
             msg.get("elapsed"),
+            msg.get("_context_ingested", False),
             content_len,
         )
     return None
@@ -965,6 +966,8 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         if "arguments" in message:
             normalized["arguments"] = message.get("arguments")
         normalized["success"] = bool(message.get("success", True))
+        if message.get("_context_ingested"):
+            normalized["_context_ingested"] = True
         if message.get("round_id"):
             normalized["round_id"] = str(message.get("round_id"))
         if message.get("diff"):
@@ -1199,15 +1202,12 @@ def get_user_round_ranges(messages: List[Dict[str, Any]]) -> List[tuple[int, int
     # 跳过 hook 合成消息（如 Stop block 续命注入的 user 消息），
     # 不作为 round 起点。续命回复纳入前一个真实 user round 范围，
     # 与 build_node_preview_data 的节点过滤保持一致。
-    # 🆕 例外：TeamMail（_hook_event="TeamMail"）视为独立 user round 起点——
-    # 与 UI 渲染 batch（_is_hook_message 放行 TeamMail 独立成卡）和卡片
-    # round_index（_get_user_round_index_for_batch_index 计入 TeamMail）口径一致。
-    # 此前此处排除 TeamMail 导致三者口径漂移：会话 [A, X(TeamMail), B] 时
-    # B 卡片 round_index=2 但 round_ranges 只有 2 个 → 撤回静默失败 +
-    # 差异统计 cannot determine valid round_index（TeamMail 撤回/统计双杀）。
+    # TeamMail 分两种形态：流式 hook 注入的邮件不渲染也不占 round（口径与
+    # 渲染 batch 一致，否则撤回/删除按 round_index 定位会错删）；非流式的
+    # 普通任务邮件是真实用户消息，照常占 round。判据见 _is_hook_message。
     user_indices = [
         idx for idx, msg in enumerate(canonical_messages)
-        if msg.get("role") == "user" and (not msg.get("_hook_event") or msg.get("_hook_event") == "TeamMail")
+        if msg.get("role") == "user" and not _is_hook_message(msg)
     ]
 
     # 第一遍：计算每个 round 的 start
@@ -1251,6 +1251,11 @@ _SYSTEM_REMINDER_BLOCK_PATTERN = re.compile(
     re.DOTALL,
 )
 
+# 流式 hook 注入的团队邮件标签：_format_hook_output("TeamMail", ..., 
+# wrap_system_reminder=False) 生成 `<team-mail-hook>…</team-mail-hook>`。
+# 非流式的普通任务邮件是纯文本 `📨 …`，不带该标签（仍应渲染）。
+_TEAM_MAIL_HOOK_TAG = re.compile(r"<team-mail-hook>", re.IGNORECASE)
+
 
 def strip_system_reminder(text: str) -> str:
     """剥除文本中混入的 <system-reminder>...</system-reminder> 注入段
@@ -1266,8 +1271,9 @@ def _is_team_mail_text(text: str) -> bool:
     """判断文本是否为 TeamMail 消息内容（Bug11 迁移识别特征）。
 
     新消息注入路径已带 `_hook_event="TeamMail"` 标记（F1 相关），此处仅用于
-    迁移**无标记的历史 TeamMail 消息**（恢复/加载旧数据时），使其 round 口径
-    与 F2/F4 统一（TeamMail 计入 user round）。
+    迁移**无标记的历史 TeamMail 消息**（恢复/加载旧数据时），让其 round 口径
+    与显示/保存判定一致：非流式普通邮件计入 user round；流式注入形态另由
+    内容里的 `<team-mail-hook>` 标签识别为 hook（不渲染、不占 round）。
 
     实际消息格式（两种已知变体均以 📨 开头 + 含"任务邮件"）：
     - main_widget._process_team_task（非流式）：`📨 **来自 [build@win_01] 的任务邮件：**`
@@ -1318,28 +1324,58 @@ def _check_hook_content(content: Any, include_team_mail: bool = False) -> Option
     return None
 
 
+def _is_hook_injected_team_mail(msg: Dict[str, Any]) -> bool:
+    """是否为流式 hook 注入的团队邮件（内容带 <team-mail-hook> 包裹）。
+
+    TeamMail 标记同时用于两种形态，显示语义相反：
+    - _inject_team_mail_as_hook（流式中）：_format_hook_output 生成
+      `<team-mail-hook>…</team-mail-hook>`，系统投递的任务输入——不渲染卡片、
+      不进提问刻度/时间线、不占 user round；
+    - _process_team_task（非流式）：纯文本 `📨 **来自 […] 的任务邮件：**`，
+      作为真实用户消息正常渲染。
+
+    只按 _hook_event 判断无法区分两者，必须看内容是否被 hook 标签包裹。
+    """
+    if msg.get("_hook_event") != "TeamMail":
+        return False
+    content = msg.get("content", "")
+    if isinstance(content, str):
+        return bool(_TEAM_MAIL_HOOK_TAG.search(content))
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                if _TEAM_MAIL_HOOK_TAG.search(str(block.get("text", ""))):
+                    return True
+    return False
+
 def _is_hook_message(msg: Dict[str, Any]) -> bool:
     """判断消息是否为 hook 内部通知消息
 
     两层判断：
-    1. 首选 _hook_event 字段（精确标记，新消息都有）
+    1. 首选 _hook_event 字段（精确标记，新消息都有）；TeamMail 例外：
+       仅流式 hook 注入形态算 hook（不渲染），非流式的普通任务邮件仍渲染
     2. 兜底内容格式匹配（<system-reminder><xxx-hook>...</xxx-hook></system-reminder>）
        用于旧数据或字段丢失的极端情况
 
     Returns:
         True 表示是 hook 消息，应跳过渲染
     """
-    if msg.get("_hook_event") and msg.get("_hook_event") != "TeamMail":
+    event = msg.get("_hook_event")
+    if event == "TeamMail":
+        return _is_hook_injected_team_mail(msg)
+    if event:
         return True
-    # 兜底：检查内容格式
+    # 兜底：检查内容格式（双标签 hook 包裹，或无标记的 <team-mail-hook> 裸标签）
     content = msg.get("content", "")
-    if isinstance(content, str) and _HOOK_CONTENT_PATTERN.search(content):
+    if isinstance(content, str) and (
+        _HOOK_CONTENT_PATTERN.search(content) or _TEAM_MAIL_HOOK_TAG.search(content)
+    ):
         return True
     if isinstance(content, list):
         for block in content:
             if isinstance(block, dict) and block.get("type") == "text":
                 text = str(block.get("text", ""))
-                if _HOOK_CONTENT_PATTERN.search(text):
+                if _HOOK_CONTENT_PATTERN.search(text) or _TEAM_MAIL_HOOK_TAG.search(text):
                     return True
     return False
 
@@ -1354,6 +1390,15 @@ def group_messages_for_display(
     for msg in canonical_messages:
         role = msg.get("role")
         if role == "system":
+            continue
+        if _is_hook_injected_team_mail(msg):
+            # 流式 hook 注入的团队邮件不显示为卡片，但仍作为回复批次边界：
+            # 否则多轮邮件触发的 assistant 回复会被合并进同一张卡片
+            # （模型/耗时/操作全混在一起）。非流式的普通任务邮件不在此列，
+            # 会走下面的 user 分支正常渲染。
+            if current_batch:
+                batches.append(current_batch)
+                current_batch = []
             continue
         # 跳过 hook 内部通知消息（如 SessionStart、PostToolUse 等），
         # 不显示为消息卡片。

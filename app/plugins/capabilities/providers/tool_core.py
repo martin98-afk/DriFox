@@ -497,7 +497,7 @@ def register(registry) -> None:
                     "submitted": True,
                     "queued": len(names),
                     "pending_window": list(names),
-                    "note": "窗口正在实时创建（本轮对话期间拉起）",
+                    "note": "窗口正在实时创建，请用 team_manage(action=list) 确认目标已登记后派单",
                 }
             queue = get_action_queue()
             ok = queue.enqueue(target, "team_spawn", payload)
@@ -512,7 +512,7 @@ def register(registry) -> None:
                 "submitted": True,
                 "queued": len(names),
                 "pending_window": [a for sub in pending for a in sub],
-                "note": "成员窗口在本轮对话结束后拉起；无需等待，可立即用 team_send_message 派单（消息排队投递）并继续当前任务",
+                "note": "成员窗口在本轮对话结束后拉起。请在下一轮用 team_manage(action=list) 确认目标已登记后派单",
             }
 
         def ensure_leader_watch(window_id: str = "", run_id: str = "", team_label: str = "", team_name: str = ""):

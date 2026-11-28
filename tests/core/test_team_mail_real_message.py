@@ -263,7 +263,7 @@ class TestConsistencyAcrossAllFourSites:
         host = SimpleNamespace(_question_edge=edge, session_manager=Mock())
         host.session_manager.get_current_session.return_value = session
         OpenAIChatToolWindow._update_history_questions_badge(host)
-        assert edge.rows == ["第一问", "团队邮件"]
+        assert [row.title for row in edge.rows] == ["第一问", "团队邮件"]
         before = edge.rows
         OpenAIChatToolWindow._update_history_questions_badge(host)
         assert edge.rows is before
@@ -274,35 +274,22 @@ class TestConsistencyAcrossAllFourSites:
         host._scroll_to_target_node_index.assert_called_once_with(1, 1)
 
     def test_no_bare_hook_event_filter_remains(self):
-        """main_widget.py 不应再残留裸 `not msg.get("_hook_event")`（不含 TeamMail 例外）的 **user 消息** 过滤
+        """main_widget.py 不应残留裸 `not msg.get("_hook_event")` 的 **user 消息** 过滤
 
-        允许保留的例外：
-        - assistant 消息过滤（`role == "assistant" and not _hook_event`）：TeamMail 是 user 角色，
-          与 assistant 过滤无关
-        - `_get_current_user_round_index`（round_index 语义 = 渲染的 user 卡片数；TeamMail 不渲染
-          卡片（_is_hook_message 跳过），故维持原过滤——见子任务 #10 判定理由）
+        显示/round 侧统一用 `_is_hook_message`（区分流式注入邮件与非流式普通邮件）；
+        保存/标题侧的 4 处 `not _hook_event or _hook_event == "TeamMail"` 是数据
+        语义（邮件触发的对话要保存/触发标题），不属于显示过滤，允许保留。
         """
         import re
         from pathlib import Path
 
         src = Path("app/main_widget.py").read_text(encoding="utf-8")
-        # 找裸 user 过滤（role == "user" + not _hook_event，无 TeamMail 例外）
+        # 裸 user 过滤（role == "user" + not _hook_event，无 TeamMail 例外）
         bare_user_patterns = re.findall(r'msg\.get\("role"\) == "user" and not msg\.get\("_hook_event"\)', src)
-        # 含 TeamMail 例外的正向模式（R6/R7 修复后）
-        with_exception = re.findall(r'not msg\.get\("_hook_event"\) or msg\.get\("_hook_event"\) == "TeamMail"', src)
-        # 裸 user 过滤只剩 round_index 1 处（判定保留，见 docstring）；其余必须全部含 TeamMail 例外
-        assert len(bare_user_patterns) <= 1, (
-            f"存在未修复的裸 user 过滤：{len(bare_user_patterns)} 处（允许最多 1 处 = "
-            f"_get_current_user_round_index 判定保留），含 TeamMail 例外 {len(with_exception)} 处"
+        assert len(bare_user_patterns) == 0, (
+            f"存在裸 user 过滤：{len(bare_user_patterns)} 处；"
+            "显示/round 路径应改用 _is_hook_message（区分注入邮件与普通邮件）"
         )
-        if bare_user_patterns:
-            # 确认这 1 处确实是 _get_current_user_round_index（L9366 附近）
-            idx = src.find(bare_user_patterns[0])
-            line = src[:idx].count("\n") + 1
-            assert 9360 <= line <= 9390, (
-                f"裸 user 过滤出现在 L{line}（应为 L9375 的 _get_current_user_round_index，"
-                f"该处判定保留：round 语义 = 渲染的 user 卡片数，TeamMail 不渲染卡片）"
-            )
 
     def test_all_four_sites_agree_on_mail_session(self):
         """mail-only session：所有过滤点一致认为有 1 个真实用户问题"""

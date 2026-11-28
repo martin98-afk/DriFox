@@ -170,5 +170,5 @@ def hook(event: str, context: dict) -> str:
     if len(str(ctx.get("last_assistant_message") or "")) >= _ASK_MIN_CHARS:
         parts.append("追问预测：按契约在回复末尾输出（或「无需追问」）。")
     if ctx.get("is_team_member") and not ctx.get("is_team_leader"):
-        parts.append("回报告：按团队指引 team_send_message 发完整结果，正文 1 行进度。")
+        parts.append("本轮若推进了团队任务，检查该 task_id 的状态和进度是否已用 team_task 更新。需要交付或协调时，用 team_send_message 关联该编号发送尚未汇报的结果。")
     return "\n".join(parts)

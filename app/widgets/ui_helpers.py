@@ -683,16 +683,18 @@ def build_node_preview_data(messages: list, content_getter: Optional[Callable] =
     if content_getter is None:
         content_getter = _get_content_to_text()
 
+    from app.core.conversation.message_content import _is_hook_message
+
     node_data = []
     current_user_msg = None
 
     for msg in messages:
         if msg.get("role") == "user":
-            # 跳过 hook 合成消息（如 Stop block 续命注入的 user 消息），
-            # 不在时间线显示为节点。与 group_messages_for_display 的
-            # _is_hook_message 过滤保持一致，避免节点数与批次映射错位。
-            # TeamMail 是团队邮件消息（R7 标记），须放行与问题列表 index 对齐。
-            if msg.get("_hook_event") and msg.get("_hook_event") != "TeamMail":
+            # 跳过 hook 合成消息（如 Stop block 续命注入的 user 消息）与流式
+            # hook 注入的团队邮件，不在时间线显示为节点。与
+            # group_messages_for_display 的 _is_hook_message 过滤保持一致，
+            # 避免节点数与批次映射错位；非流式普通任务邮件仍生成节点。
+            if _is_hook_message(msg):
                 continue
             content = content_getter(msg.get("content", ""))[:max_len]
             current_user_msg = content
@@ -1475,9 +1477,10 @@ _HOOK_CONTENT_PATTERN = re.compile(
 def _is_hook_message_ui(msg: dict) -> bool:
     """判断消息是否为 hook 内部通知消息（UI 层兜底检查）
 
-    与 message_content._is_hook_message 保持逻辑一致，
-    用于渲染路径的防御性检查（正常情况下 batch 已被 group_messages_for_display 过滤）。
-    TeamMail 标记放行（团队邮件是用户可见消息，非 hook 内部通知）。
+    仅服务 assistant/tool 批次的渲染兜底；user 侧的 hook 过滤（含 TeamMail
+    两种形态的区分）统一由 message_content._is_hook_message /
+    group_messages_for_display 完成。此处 TeamMail 放行不会让注入邮件显示：
+    TeamMail 是 user 角色，进不了 assistant 批次。
     """
     if msg.get("_hook_event") and msg.get("_hook_event") != "TeamMail":
         return True
@@ -1708,16 +1711,17 @@ def find_user_round_index(
         return -1
 
     from app.core import consolidate_messages
+    from app.core.conversation.message_content import _is_hook_message
 
     canonical = consolidate_messages(session.messages or [])
 
     rounds: List[Tuple[int, dict]] = []
     round_index = 0
     for msg in canonical:
-        # 口径与全仓统一（Bug1）：TeamMail 算作 user round（渲染为卡片），
-        # 其他 hook（SessionStart 等）不算——与 _get_current_user_round_index 对齐。
-        hook_event = msg.get("_hook_event")
-        if hook_event and hook_event != "TeamMail":
+        # 口径与 _is_hook_message 一致：流式 hook 注入的团队邮件与其他 hook
+        # （SessionStart 等）都不渲染卡片/刻度，不占 round；非流式的普通任务
+        # 邮件是真实用户消息，照常占 round。
+        if _is_hook_message(msg):
             continue
         if msg.get("role") != "user":
             continue

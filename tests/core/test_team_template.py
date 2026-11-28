@@ -1055,14 +1055,8 @@ class TestTeamListMembersRoleDesc:
             def get_members(self):
                 return self._members
 
-            def get_member_busy_status(self, window_id):
-                return "idle"
-
-            def get_running_tasks(self, window_id):
-                return []
-
-            def get_pending_tasks(self, window_id):
-                return []
+            def get_member_task_summary(self, window_id):
+                return {"status": "idle", "subject": ""}
 
         tm_mod.TeamManager.get_instance = staticmethod(lambda: _FakeTM(template, members))
         return tm_mod.TeamManager.get_instance()
