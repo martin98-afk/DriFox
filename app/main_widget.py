@@ -13286,12 +13286,12 @@ class OpenAIChatToolWindow(ToolWindow):
         QTimer.singleShot(500, lambda: gc.collect(1))
 
     def _first_paint_batch_count(self) -> int:
-        """[T-011 §3] 首屏保留的 tail 批次数；0 = 关闭（默认，行为不变）。"""
+        """[T-011 §3] 首屏保留的 tail 批次数；2 = 默认（explore T-019 实测 -55.7%），0 = 关闭（旧行为）。"""
         try:
-            v = int(os.environ.get("DRIFOX_FIRST_PAINT_BATCHES", "0"))
+            v = int(os.environ.get("DRIFOX_FIRST_PAINT_BATCHES", "2"))
             return v if v > 0 else 0
         except (TypeError, ValueError):
-            return 0
+            return 2
 
     def _estimate_batch_height(self, batch) -> int:
         """[T-011 §3] 估算一个批次在布局中的高度（刻意偏大 15%，避免偏小导致
