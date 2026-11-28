@@ -49,7 +49,6 @@ from PyQt5.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
-    QSplitter,
     QVBoxLayout,
     QWidget,
 )
@@ -1170,12 +1169,6 @@ class OpenAIChatToolWindow(ToolWindow):
         # update_branch，不再阻塞主线程）。
         self._is_duplicate_window = source_window is not None
         self._source_window = source_window
-        # [PERF/N4] dockSplitter 查找缓存 (id(宿主窗口), QSplitter|None)：
-        # resizeEvent 每帧 findChild 全树遍历纯浪费。id(宿主) 键控天然覆盖
-        # Tab 切换/窗口重 parent（宿主变化即重查回填），无需手动失效。
-        # 纯 Python 属性，先于 super().__init__() 设置：setup_ui 期间
-        # resizeEvent 就会被触发，晚初始化会在首帧 AttributeError。
-        self._cached_dock_splitter: tuple = (0, None)
         # 临时对话页标记：页内新建会话不落盘、不进历史，工作目录指向独立临时目录，
         # 关闭时整页目录删除（由 TabManagerWindow.spawn_tab(temp_scope=True) 置位）
         self._is_temp_scope: bool = False
@@ -1503,6 +1496,8 @@ class OpenAIChatToolWindow(ToolWindow):
         self._quota_waiting_for_height = False
         # [T-006] 配额硬约束：批次 -> 最近一次卸载时刻（2s 冷却，防卸载-重建抖动）
         self._recent_unload_at: Dict[int, float] = {}
+        # [T-011 §3] 首屏只建视口内批次：待补建的批次索引（逐帧 2 批，占位撑高）
+        self._pending_first_paint: List[int] = []
         # 滚动停止后延迟回收
         self._virtual_scroll_timer = QTimer(self)
         self._virtual_scroll_timer.setSingleShot(True)
@@ -3534,8 +3529,8 @@ class OpenAIChatToolWindow(ToolWindow):
                 layout.addWidget(self._top_card_container)
 
                 self.chat_scroll_area = SingleDirectionScrollArea(self)
-                self.chat_scroll_area.setMinimumHeight(0)
-                self.chat_scroll_area.setMinimumWidth(320)
+                # 与 ChatAreaModule 同口径：1px 下限，宽度随视口收缩
+                self.chat_scroll_area.setMinimumSize(1, 1)
                 self.chat_scroll_area.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
                 self.chat_scroll_area.setStyleSheet(CHAT_SCROLL_STYLE)
                 self.chat_scroll_area.setWidgetResizable(True)
@@ -9808,45 +9803,16 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        # 极小窗口时对话区让出横向空间给左 dock：
-        # 卡片渲染下限 320 由 sync_width(target_width=max(320, ...)) 兜底，
-        # 对话区被压窄/遮挡没关系。判据：
-        # - Tab 模式（宿主窗口有 dockSplitter）：用窗口总宽 - 左 dock 最小
-        #   需求（含 handle），剩余不足 320 时让位为 0。不能只看 self.width()
-        #   ——溢出时对话区窗格会被 clamp 在 min 320，永远 ≥320 造成死锁。
-        #   ★ 右侧 dock 停靠区已移除（container="right" 的卡片改道工作台），
-        #   dockSplitter 只有 [左停靠区, 内容区] 两格，不能再取 widget(2)。
-        # - 无 dock（多窗口模式）：按自身可用宽判断。
+        # 对话区横向下限恒 1px：宽度跟随所在窗格，内容随视口收缩。
+        # 旧实现按「窗口总宽 - 左 dock 最小需求」在 320/0 之间切换，
+        # 拖动中间 splitter 时下限反复跳变（320↔0）造成把手卡顿/回弹；
+        # 现在 TabManagerWindow 已把中间窗格锁 1px，这里不再设可读宽保底。
         if hasattr(self, "chat_scroll_area"):
-            target_min_w = 320
-            host = self.window()
-            # [PERF/N4] findChild 按宿主缓存：id(宿主) 未变直接复用，变化重查回填。
-            # [note2] 约定：host 为 None 时 host_id 记 0，与 __init__ 初值
-            # (0, None) 撞键短路——无宿主即无 splitter，直接复用不空跑
-            # findChild；改键值或初值时两处必须一起改。
-            host_id = id(host) if host is not None else 0
-            cached_id, sp = self._cached_dock_splitter
-            if cached_id != host_id:
-                sp = host.findChild(QSplitter, "dockSplitter") if host is not None else None
-                self._cached_dock_splitter = (host_id, sp)
-            elif sp is not None:
-                # [note1] 兜底：宿主单例销毁重建 + id() 地址复用时，缓存可能
-                # 命中已销毁的 C++ 对象（访问抛 RuntimeError）。触发窗口极窄，
-                # 探测失败置 (0, None) 失效缓存并重查一次封死。
-                try:
-                    sp.count()
-                except RuntimeError:
-                    sp = host.findChild(QSplitter, "dockSplitter") if host is not None else None
-                    self._cached_dock_splitter = (host_id, sp)
-            if sp is not None and sp.count() >= 2:
-                win_w = host.width()
-                dock_min = sp.widget(0).minimumWidth() + sp.handleWidth()
-                if win_w - dock_min < 320:
-                    target_min_w = 0
-            elif self.width() < 320:
-                target_min_w = 0
-            if self.chat_scroll_area.minimumWidth() != target_min_w:
-                self.chat_scroll_area.setMinimumWidth(target_min_w)
+            if (
+                self.chat_scroll_area.minimumWidth() != 1
+                or self.chat_scroll_area.minimumHeight() != 1
+            ):
+                self.chat_scroll_area.setMinimumSize(1, 1)
         if getattr(self, "_sidebar_drag_live", False):
             if not self._sidebar_drag_resized:
                 self._sidebar_drag_resized = True
@@ -9956,8 +9922,10 @@ class OpenAIChatToolWindow(ToolWindow):
             else:
                 margin = 20
 
-            # 从视口宽度直接推算目标宽度，绕过循环依赖
-            card.sync_width(target_width=max(320, viewport_width - margin))
+            # 从视口宽度直接推算目标宽度，绕过循环依赖。
+            # 4px = 量化后的最小可行宽（sync_width 内部按 4 对齐），
+            # 不再保 320：对话区被拖窄时卡片跟随视口收缩，不溢出可视区。
+            card.sync_width(target_width=max(4, viewport_width - margin))
 
     def _sync_all_cards_width(self):
         """resize 完成后恢复卡片：宽度同步分帧摊平 + 分批 GPU 恢复。
@@ -10064,7 +10032,7 @@ class OpenAIChatToolWindow(ToolWindow):
                     if card.role == "user":
                         card.sync_width(force=True, target_width=user_target_width)
                     else:
-                        card.sync_width(force=True, target_width=max(320, viewport_width - 20))
+                        card.sync_width(force=True, target_width=max(4, viewport_width - 20))
                 else:
                     card.sync_width(force=True)
             except RuntimeError:
@@ -10305,7 +10273,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 if card.role == "user":
                     card.sync_width(force=force, target_width=user_bubble_target_width(viewport_width))
                 else:
-                    card.sync_width(force=force, target_width=max(320, viewport_width - 20))
+                    card.sync_width(force=force, target_width=max(4, viewport_width - 20))
             else:
                 card.sync_width(force=force)
         except RuntimeError:
@@ -13280,11 +13248,33 @@ class OpenAIChatToolWindow(ToolWindow):
         # True，于是加载完成的强制滚底被守卫拦下 → 新会话停在历史中间而不是底部。
         self._reset_bottom_follow()
         self._initial_scroll_to_bottom = False  # 重置滚底标记，让首次懒渲染强制滚底
+        # [T-011 §3] 首屏只建视口内的 tail 批，其余批次用等高占位撑住总高，
+        # 揭示后逐帧补建（每帧 2 批）。DRIFOX_FIRST_PAINT_BATCHES=0（默认）关闭，
+        # 行为与旧实现逐字节等价。
+        tail_n = self._first_paint_batch_count() if initial else 0
+        head_count = max(0, len(visible_batches) - tail_n) if tail_n else 0
         try:
-            self._render_message_to_card(
-                visible_batches,
-                batch_offset=self._visible_batch_start,
-            )
+            if head_count > 0:
+                head = visible_batches[:head_count]
+                for i, batch in enumerate(head):
+                    self._install_batch_placeholder(
+                        self._visible_batch_start + i,
+                        self._estimate_batch_height(batch),
+                        layout_index=i,
+                    )
+                self._pending_first_paint = list(
+                    range(self._visible_batch_start, self._visible_batch_start + head_count)
+                )
+                self._render_message_to_card(
+                    visible_batches[head_count:],
+                    batch_offset=self._visible_batch_start + head_count,
+                )
+                QTimer.singleShot(0, self._drain_first_paint_batches)
+            else:
+                self._render_message_to_card(
+                    visible_batches,
+                    batch_offset=self._visible_batch_start,
+                )
         finally:
             self._suspend_auto_scroll = False
 
@@ -13294,6 +13284,67 @@ class OpenAIChatToolWindow(ToolWindow):
         # gc.collect(1)：仅扫年轻代（微秒级）。全代 collect 会 stop-the-world 20~80ms，
         # 是切会话/翻历史顿挫的根因（与 chat_worker MEM_DIAG 先例同源）
         QTimer.singleShot(500, lambda: gc.collect(1))
+
+    def _first_paint_batch_count(self) -> int:
+        """[T-011 §3] 首屏保留的 tail 批次数；0 = 关闭（默认，行为不变）。"""
+        try:
+            v = int(os.environ.get("DRIFOX_FIRST_PAINT_BATCHES", "0"))
+            return v if v > 0 else 0
+        except (TypeError, ValueError):
+            return 0
+
+    def _estimate_batch_height(self, batch) -> int:
+        """[T-011 §3] 估算一个批次在布局中的高度（刻意偏大 15%，避免偏小导致
+        总高不足、滚动条范围缩水）。口径 = 卡高 + 槽内间距，与占位/还原一致。"""
+        try:
+            from app.utils.design_tokens import get_ui_font_size, scale_font_size
+
+            viewport_w = max(320, int(self.chat_scroll_area.viewport().width()) - 40)
+            px = max(8, int(scale_font_size(get_ui_font_size())))
+            cols = max(8, viewport_w // px)
+            total = 0
+            for msg in batch or []:
+                try:
+                    text = msg.get("content") if isinstance(msg, dict) else None
+                except Exception:
+                    text = None
+                if not isinstance(text, str):
+                    text = str(text or "")
+                lines = sum(max(1, -(-len(seg) // cols)) for seg in text.split("\n"))
+                total += 150 + lines * int(px * 1.65)
+            return int(total * 1.15) + self._batch_slot_gap(len(batch or []))
+        except Exception:  # noqa: BLE001 - 估算失败退回保守值
+            return 600 * max(1, len(batch or [])) + self._batch_slot_gap(len(batch or []))
+
+    def _drain_first_paint_batches(self) -> None:
+        """[T-011 §3] 揭示后逐帧补建首屏占位批次（每帧 2 批）。
+
+        占位取回与高度还原由 `_render_message_to_card` 内部完成（复用既有
+        `_take_batch_placeholder` / `_apply_placeholder_height` 体系）。
+        """
+        pending = self.__dict__.get("_pending_first_paint") or []
+        if not pending:
+            return
+        if self.__dict__.get("_is_destroyed"):
+            pending.clear()
+            return
+        try:
+            self._suspend_auto_scroll = True
+            for _ in range(2):
+                if not pending:
+                    break
+                idx = pending.pop(0)
+                if idx < 0 or idx >= len(self._message_batch):
+                    continue
+                if self._batch_cards[idx]:
+                    continue
+                self._render_message_to_card([self._message_batch[idx]], batch_offset=idx)
+        except Exception as exc:  # noqa: BLE001 - 补建失败不得影响主链
+            logger.warning(f"[first-paint] 补建批次失败: {exc}")
+        finally:
+            self._suspend_auto_scroll = False
+        if pending:
+            QTimer.singleShot(0, self._drain_first_paint_batches)
 
     def _has_more_history_batches(self) -> bool:
         return self._visible_batch_start > 0
@@ -15401,7 +15452,14 @@ class OpenAIChatToolWindow(ToolWindow):
                 try:
                     from PyQt5.QtCore import QCoreApplication
 
-                    gc.collect()
+                    # [T-011 §1] 全代 gc.collect() 在对象图大时 p50 19.6ms / max 41.6ms，
+                    # 是切会话 EL 阻塞（103.8ms 中约 25ms）的主因。改走既有堆回收
+                    # 节流：默认 gen1（毫秒级），全代仅 8 次/120s 一次。
+                    # sendPostedEvents 必须保留——renderer 退出依赖它。
+                    try:
+                        _compact_process_heap_after_cleanup()
+                    except Exception:
+                        gc.collect(1)
                     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
                 except Exception:
                     pass

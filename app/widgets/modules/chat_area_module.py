@@ -133,8 +133,10 @@ class ChatAreaModule(UIModule):
 
         # ── 对话滚动区 ──
         host.chat_scroll_area = SingleDirectionScrollArea(host)
-        host.chat_scroll_area.setMinimumHeight(0)
-        host.chat_scroll_area.setMinimumWidth(320)
+        # 宽高下限都锁 1px：minimumSize 有效时布局直接采用它，
+        # 不再回落 minimumSizeHint——对话区被拖到任意窄时内容跟随视口收缩，
+        # 而不是表面卡在 320 把整块右边挤出可视区。
+        host.chat_scroll_area.setMinimumSize(1, 1)
         host.chat_scroll_area.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
         host.chat_scroll_area.setStyleSheet(CHAT_SCROLL_STYLE)
         host.chat_scroll_area.setWidgetResizable(True)

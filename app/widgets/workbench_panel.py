@@ -183,6 +183,12 @@ class WorkbenchPanel(QWidget):
 
         # 内容栈：索引 = _page_order 顺序（全部由插件注册），卡片 tab 追加在后
         self._stack = QStackedWidget(self._bottom)
+        # 内容页最小宽不向宿主演播（见 _ContentStack 同类处理）：
+        # QStackedWidget 的 minimumSizeHint 取**所有页**最大值，单个内容宽的插件页
+        # （如团队任务板按钮行 minHint=624）会把工作台窗格下限整体顶大，
+        # 拖窄中间对话区时被它卡住，且与当前显示哪一页无关。
+        # Ignored 让布局最小宽回到 0，页面内容由自身滚动/裁剪吸收。
+        self._stack.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._bottom_layout.addWidget(self._stack, 1)
         # 页签切换滑动（长条模型两段式，与标题栏顶栏 tab 同款体验）
         self._slide = SlideTabAnimator(self._stack, self._bottom_layout, self)

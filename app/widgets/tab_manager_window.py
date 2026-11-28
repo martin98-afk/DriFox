@@ -187,6 +187,11 @@ _LEFT_CARD_MIN_VISIBLE_WIDTH = 240
 # （低于 _MIN_CHAT_WIDTH 但保对话基本可读）。
 _CHAT_ABSOLUTE_MIN_WIDTH = 300
 
+# ── Qt 无上限宽度（= QWIDGETSIZE_MAX）──
+# 侧栏手动拖拽不再设静态宽度上限：中间对话区要能被拖到任意窄，
+# 唯一办法是让左侧栏吃掉空间（旧 400px 上限会把把手卡在 404）。
+_PANEL_WIDTH_UNBOUNDED = 16777215
+
 
 def _tab_frame_max_expanded(card_w: int = 0) -> int:
     """#tabFrame 的最大宽度（frame 域）
@@ -1510,7 +1515,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # QSplitter 直接子项是 frame，宽约束必须设在 frame 上：
         #   min = panel min(320) + margins(12) + border(2) = 334
         #   max = panel max(820) + margins(12) + border(2) = 834
-        self._workbench_frame.setMinimumWidth(PANEL_WIDTH_MIN + 14)
+        # 显式 minimumSize（高度 1 使 QSize 非空）→ QSplitter 采用 334 作为下限，
+        # 不再回落内容 minimumSizeHint；否则单个内容宽的插件页（团队任务板
+        # 按钮行 minHint=624）会把工作台窗格下限顶大，中间对话区跟着被卡住。
+        self._workbench_frame.setMinimumSize(PANEL_WIDTH_MIN + 14, 1)
         self._workbench_frame.setMaximumWidth(PANEL_WIDTH_MAX + 14)
         _wb_frame_layout = QVBoxLayout(self._workbench_frame)
         # 工作台页内容贴边（用户要求无缝填充）：不再留 6px 内边距。
@@ -3174,8 +3182,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._tab_panel.setObjectName("tabPanel")
         # 最小宽度取收起状态的窄宽度(46px)，展开时由 splitter 控制实际宽度
         self._tab_panel.setMinimumWidth(self._tab_panel._collapsed_min_width)
-        # ★ 与 _tab_frame.setMaximumWidth 同源（此前硬编码 400，两处真源易漂移）
-        self._tab_panel.setMaximumWidth(_TAB_PANEL_MAX_CONTENT_WIDTH)
+        # 手动拖拽不设宽度上限（见 _PANEL_WIDTH_UNBOUNDED）：
+        # 旧 400px 上限会让「左栏 | 对话区」把手停在 404，中间再也压不下去。
+        self._tab_panel.setMaximumWidth(_PANEL_WIDTH_UNBOUNDED)
 
         # ── 左侧 Tab 区域圆角矩形包裹框架（与右侧 #chatFrame 对称，提升呼吸感） ──
         # 在 splitter 里直接给 #tabPanel 设 border 会被 splitter handle 子控件
@@ -3183,12 +3192,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._tab_frame = _ThemedPanel(content_widget, radius=8)
         self._tab_frame.setObjectName("tabFrame")
         # QSplitter 控制的 child 是 _tab_frame 而非 _tab_panel，因此
-        # _tab_frame 必须显式设最大/最小宽度，否则 splitter 拖拽会绕过
-        # _tab_panel 的约束：
+        # _tab_frame 必须显式设最小宽度，否则 splitter 拖拽会绕过 panel 约束：
         #   frame min = 收起宽(46) + _FRAME_PADDING_X(4) = 50
-        #   frame max = panel max(400) + _FRAME_PADDING_X(4) = 404
+        # 最大宽度不设限：让左把手能把对话区压到任意窄（卡片态由
+        # _on_left_card_area_toggled 另行动态放宽，见 _tab_frame_max_expanded）。
         self._tab_frame.setMinimumWidth(_COLLAPSED_PANEL_WIDTH + _FRAME_PADDING_X)
-        self._tab_frame.setMaximumWidth(_TAB_PANEL_MAX_CONTENT_WIDTH + _FRAME_PADDING_X)
+        self._tab_frame.setMaximumWidth(_PANEL_WIDTH_UNBOUNDED)
         tab_frame_layout = QVBoxLayout(self._tab_frame)
         # 与 #chatFrame 内边距完全对齐：两侧容器内容均贴边（用户要求「填充」）
         tab_frame_layout.setContentsMargins(0, 0, 0, 0)
@@ -3235,6 +3244,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # ── 右侧对话区域圆角矩形包裹框架 ──
         self._chat_frame = _ThemedPanel(content_widget, radius=8)
         self._chat_frame.setObjectName("chatFrame")
+        # 中间窗格下限锁 1px：QSplitter 在 minimumSize 有效 (w,h>0) 时直接采用，
+        # 不再回落 minimumSizeHint → 页面内容的最小宽（会话页 320 / 插件页动辄
+        # 600+）无法再把把手顶住，对话区可拖到任意窄，内容由布局自行裁剪。
+        self._chat_frame.setMinimumSize(1, 1)
         # 工作台默认隐藏：对话区先按“右侧无边距”以外的隐藏态样式渲染，
         # 首次展开时由 set_workbench_visible 切回三窗格 margin
         self._chat_frame.setProperty("wbHidden", True)
@@ -3671,8 +3684,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 #   无卡宽兜底（saved 缺省时保持旧回落行为）。
                 if int(getattr(self, "_saved_panel_frame_width", 0) or 0) > 0:
                     target = max(_EXPANDED_MIN_FRAME_WIDTH, int(self._saved_panel_frame_width))
-            # 2) 收回 frame max（回到无卡片时的静态上限）后逐帧收窄
-            self._tab_frame.setMaximumWidth(_TAB_PANEL_MAX_CONTENT_WIDTH + _FRAME_PADDING_X)
+            # 2) 收回 frame max（回到无卡片时的无上限）后逐帧收窄
+            self._tab_frame.setMaximumWidth(_PANEL_WIDTH_UNBOUNDED)
             # 卡片关闭空间回收：卡片打开时挤压协调收的工作台，放得下则重开
             # （规则 2 反向；growth_required=False：布局性恢复，窗口总宽未变）。
             # ★ 先记账再动画：瞬时路径（无动效）会在动画调用内同步走完收尾。
@@ -3845,7 +3858,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if frame is None:
             return
         if not self._left_card_area_active():
-            frame.setMaximumWidth(_TAB_PANEL_MAX_CONTENT_WIDTH + _FRAME_PADDING_X)
+            # 无卡片：不设上限（手动拖拽可自由拉宽，把对话区压到任意窄）
+            frame.setMaximumWidth(_PANEL_WIDTH_UNBOUNDED)
             return
         card_w = self._left_card_frame_extra() or _DockSideWrapper.DEFAULT_EXPANDED_WIDTH
         frame.setMaximumWidth(_tab_frame_max_expanded(card_w))
