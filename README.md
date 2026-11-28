@@ -21,7 +21,7 @@
 
 <p align="center">
   <b>不是聊天框，是一间只有你一个员工的 AI 公司。</b><br>
-  Leader 派单 · 多页多实例 · 多团队并存 · 跨团队协同 · 任意 OpenAI 兼容模型
+  Leader 派单 · 多页多实例 · 团队任务板 · 多团队并存 · 跨团队协同 · 任意 OpenAI 兼容模型
 </p>
 
 ---
@@ -30,13 +30,13 @@
 
 DriFox 是一个桌面 AI 智能体工作台。它把「一支 AI 团队」装进了你的电脑。
 
-在这里，软件不是传统的「单页多会话」对话列表，而是**多页多实例**：每个标签页都是一个完整的独立 Agent 窗口实例——独立会话、独立模型、独立工具权限，可以单独绑定智能体身份。一支团队，就是由这样的多个页实例搭建起来的：Leader 拆需求、按 P0/P1/P2 三级协议派单；成员在各自页实例里并行推进，通过文件邮箱回报结果；你只负责定方向、做验收。同一台机器上可以并行跑多支团队，跨团队消息带来源与去向标记，随时一键恢复任何一次团队协作的完整对话现场。
+在这里，软件不是传统的「单页多会话」对话列表，而是**多页多实例**：每个标签页都是一个完整的独立 Agent 窗口实例——独立会话、独立模型、独立工具权限，可以单独绑定智能体身份。一支团队，就是由这样的多个页实例搭建起来的：Leader 拆需求、按 P0/P1/P2 三级协议派单；成员在各自页实例里并行推进，通过文件邮箱回报结果；你只负责定方向、做验收。整场协作摊在一块任务板上：共享任务清单记录谁领了什么、做到哪一步，消息泳道按时间画出每一次派单、处理与回报。同一台机器上可以并行跑多支团队，跨团队消息带来源与去向标记，随时一键恢复任何一次团队协作的完整对话现场。
 
 这个项目的出发点很朴素：把工程团队真实协作中那些被验证有效的实践——派单、并行、评审、交接、断点恢复——整套搬进 AI 智能体场景，而不只是做一个「能聊天的框」。
 
 「分工」在 DriFox 里是动词：每个成员的工具权限都透明可见、实时可调。团队靠分工明细的工具权限释放不同身份智能体的能力——测试成员不该碰部署命令、探索成员拿不到写权限——而你在任何时候都能看到谁握着哪些工具、随时收紧或放开。权限调整即时生效，不重启、不重建会话。
 
-作为工具，它是完备的：多智能体编排、工具权限实时控制、Git worktree 管理、定时任务、文件树与成果栏、多平台 IM 接入、27 个内置插件、17 套主题、MCP 协议与任意 OpenAI 兼容端点。
+作为工具，它是完备的：多智能体编排、团队任务板、工具权限实时控制、Git worktree 管理、定时任务、文件树与成果栏、多平台 IM 接入、40 个内置插件、13 套主题、MCP 协议与任意 OpenAI 兼容端点。
 
 作为搭档，它是顺手的：工具权限随时可见、随手可调；消息卡片自带审查 / 分支 / 复制，待办与计划内嵌；长对话自动交接，换会话不断档，旧会话原始转录可随时回查。
 
@@ -44,7 +44,9 @@ DriFox 是一个桌面 AI 智能体工作台。它把「一支 AI 团队」装�
 
 **对话操作** · 点击对话页右上角的「···」可重命名、置顶或取消置顶、分享、创建聊天分支、归档或删除当前对话。归档后可在「历史会话」的「归档」页恢复；永久删除需要再次确认。
 
-**团队编排** — 多页多实例即多成员，文件邮箱通信，Leader 按 P0/P1/P2 三级协议派单（紧急打断 / 任务变更 / 普通补充）。支持多团队并存（run_id / team_label）、跨团队邮件放行与打标、一键恢复团队 + 每个成员的历史消息。
+**团队编排** — 多页多实例即多成员，文件邮箱通信，Leader 按 P0/P1/P2 三级协议派单（紧急打断 / 任务变更 / 普通补充）。团队共享一份任务清单：任何成员都能建任务、指派或认领、上报进度、标记完成，改派留下交接记录。支持多团队并存（run_id / team_label）、跨团队邮件放行与打标、一键恢复团队 + 每个成员的历史消息。
+
+**团队任务板** — 以团队成员身份从顶部打开。**团队任务**视图是全队共享清单：负责人、进度、完成人、改派与交接记录都在一处，待认领任务可被任意成员领走，多人同时认领只有第一个成功。**消息泳道**视图按时间还原本次团队运行：谁发给谁、何时回复、收件人从开始处理到结束的时段、失败重试。派单时带上任务编号，点开泳道中的邮件即可跳到对应任务。看板只读邮箱快照，不影响成员收件；打开先取最近 64 封，可继续向前翻页；字号跟随全局设置。入口只在当前窗口确实是团队成员时出现，每个会话独立记住视图、筛选、选中任务和滚动位置。
 
 **多智能体系统** — 9 个内置智能体：build（编码）/ plan（规划）/ explore（探索）/ review（审查）/ code-reviewer / leader（团队领导）/ task-executor / compaction / title。支持并行派发、DAG 工作流编排（失败级联跳过）、per-agent 工具白名单与模型隔离，可自定义、可插件扩展。
 
@@ -58,13 +60,13 @@ DriFox 是一个桌面 AI 智能体工作台。它把「一支 AI 团队」装�
 
 **MCP 系统** — 完整 Model Context Protocol 支持，含 OAuth 2.1 授权流（元数据发现 / PKCE / 动态客户端注册 / token 自动刷新），Notion 等需授权的服务一次登录即可使用；MCP 工具自动并入工具池。
 
-**插件系统** — 27 个内置插件（18 个系统组件插件 + 9 个功能插件）。插件可贡献：工具、命令、智能体、技能、主题、Hook、MCP、模型适配器、存储引擎、网关平台、UI 组件（浮动卡片 / 内容渲染器 / 消息工厂 / 独立窗口 / 设置卡 / 侧栏入口 / 输入区按钮）。官方市场一键安装，watchfiles 热更新，即改即生效。
+**插件系统** — 40 个内置插件（29 个系统组件插件 + 11 个功能插件）。插件可贡献：工具、命令、智能体、技能、主题、Hook、MCP、模型适配器、存储引擎、网关平台、UI 组件（浮动卡片 / 内容渲染器 / 消息工厂 / 独立窗口 / 设置卡 / 侧栏入口 / 输入区按钮）。官方市场一键安装，watchfiles 热更新，即改即生效。
 
 **安全** — API Key 三档保存：系统钥匙串（本机绑定）/ 密码加密（密文随配置云同步，换机输同一密码即可解出）/ 明文；OAuth token 走系统凭证库。安全中心提供命令解壳判定、路径白黑名单、网络外传检测、删除审批（删除类命令强制审批）、垃圾桶软删除（删除文件自动移入垃圾箱，误删可找回）、进程资源配额，全部可视化配置；企业网络的 TLS 拦截场景自动委托系统信任链校验。审批策略可配（审核处理）：人工审批（可设超时与超时处理：拒绝 / 允许 / AI 审核）或 AI 审批（由所选审核模型自动判定放行 / 拒绝，失败回落人工审批）。
 
 **首次使用** — 引导页可添加服务商、选择聊天模型，也可先绑定 Gitee、选择 API Key 保存方式、调整工具安全设置或切换插件启动模式。在「系统设置 → 外观」可选择浅色、深色或跟随系统。切换后，已打开的侧栏、设置页和插件窗口同步换色，后台对话在切回时更新。界面字体和对话字体可分别设置。首次安装时两项均使用系统界面字体，升级后原有字体保留为对话字体。
 
-**界面与交互** — 点击标题栏分支名可在左侧边栏查看当前工作树，分享记录在右侧工作台打开。无边框窗口 + 自定义标题栏，系统托盘常驻，全局热键（`ALT+Z`，可自定义）全局唤起 / 隐藏；工作台挤压折叠（拖拽落定智能让位、压穿自动折叠、按原宽恢复、per-tab 宽度记忆）；消息卡片支持审查（diff 统计）/ 分支 / 复制 / 内嵌待办与计划卡；ECharts 交互图表、词云生成、Markdown / HTML / 图片原生渲染；17 套主题、深浅自动适配。
+**界面与交互** — 点击标题栏分支名可在左侧边栏查看当前工作树，分享记录在右侧工作台打开。无边框窗口 + 自定义标题栏，系统托盘常驻，全局热键（`ALT+Z`，可自定义）全局唤起 / 隐藏；工作台挤压折叠（拖拽落定智能让位、压穿自动折叠、按原宽恢复、per-tab 宽度记忆）；消息卡片支持审查（diff 统计）/ 分支 / 复制 / 内嵌待办与计划卡；ECharts 交互图表、词云生成、Markdown / HTML / 图片原生渲染；13 套主题、深浅自动适配。
 
 **截图标注** — 双击输入框正文或附件栏中的图片即可预览。预览与聊天图片共用窗口内的看图模式，支持滚轮缩放和拖动平移。点「标注」可用画笔、矩形或箭头标记位置，或选「文字」后直接在图上输入注释。点「应用到输入框」后，草稿会引用按原始分辨率保存的标注副本；按 Esc 可取消。
 
@@ -80,7 +82,7 @@ DriFox 是一个桌面 AI 智能体工作台。它把「一支 AI 团队」装�
 
 ## 与 Claude Code / DeepSeek Harness 的核心差异
 
-> **比较时点**：2026-08-17（竞品列）；DriFox 列已更新至 v0.7.3。
+> **比较时点**：2026-08-17（竞品列）；DriFox 列已更新至 v0.7.7。
 > Claude Code Agent Teams 为 **research preview / experimental**（需 `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` 启用）。
 > DeepSeek Harness 为 **developer preview**（2026-08-13 发布）。
 
@@ -89,6 +91,7 @@ DriFox 是一个桌面 AI 智能体工作台。它把「一支 AI 团队」装�
 | **核心定位** | 多团队并存 + Leader 派单 | 单团队多 worker + 1 orchestrator | 插件编排 + 可调用 Claude Code / Codex 作 subagent |
 | **多团队并存** | ✅ **run_id / team_label**（M1，同进程跑多个团队） | ❌ 单会话单团队 | ⚠️ plugin-based，无显式多团队概念 |
 | **跨团队互通** | ✅ **跨团队邮件放行 + from_run_id/to_run_id 打标** | ❌ | ❌ |
+| **协作过程可视化** | ✅ **团队任务板**：共享任务清单 + 消息泳道，任务与邮件互相跳转 | ⚠️ CLI 任务列表，无泳道视图 | ❌ |
 | **团队模型** | 多页多实例 + 文件邮箱（原子 JSON 写） | `.claude/teams/<id>/inbox/`（`<teammate-message>` 注入） | Cordis plugin + `@deepseek-ai/dsh-tool-subagent*` |
 | **子智能体↔子智能体通信** | ✅ 邮件 peer-to-peer（leader 通过话术协议兜底） | ✅ sendMessage（agent↔agent 直发 + 广播） | ✅ continuable activation + `relay` form |
 | **可继续子智能体** | ❌ 一次性（leader 可用 P0 中断重派） | ⚠️ cold resume 支持 partial | ✅ continuable activation（FIFO inbox + cold-resume） |
@@ -102,14 +105,15 @@ DriFox 是一个桌面 AI 智能体工作台。它把「一支 AI 团队」装�
 | **多模型后端** | ✅ **原生 OpenAI 兼容**：DeepSeek / 智谱 / DashScope / 千帆 / 火山方舟 / MiniMax / SiliconFlow / Gemini / GitHub Copilot / CodeBuddy / OpenCode Zen / OpenCode Go 共 12 家内置 + 自定义端点 | ⚠️ 需 proxy（claude-code-proxy / claude-code-openai-wrapper / Bifrost gateway） | ✅ plugin-based，可接入任意 LLM 适配器 |
 | **开源协议** | GPL-3.0-or-later | 闭源（商业） | MIT |
 | **技术栈** | Python 3.14+ / PyQt5 | TypeScript / Node | TypeScript + Cordis 插件框架 |
-| **开发成熟度** | v0.7.3（持续迭代） | 研究预览（v2.1.32+） | 开发者预览（2026-08-13） |
+| **开发成熟度** | v0.7.7（持续迭代） | 研究预览（v2.1.32+） | 开发者预览（2026-08-13） |
 
-### DriFox 真正独有的四件事
+### DriFox 最值得说的五件事
 
 1. **多团队并存（M1）**——同一进程跑产品 / 后端 / 前端 / 测试等多个团队，跨团队消息放行 + `from_run_id/to_run_id` 打标可追溯。Claude Code / Harness 都不支持。
 2. **协议层 P0/P1/P2 打断**——通过 `plugins/system-agents/agents/leader.md` 的话术协议实现，不需要平台 API 改造，加 P3/P4 改一行字就全员生效。Claude Code / Harness 都用平台 API（更结构化但扩展成本高）。
 3. **会话内容级恢复**——`_on_team_restore_requested` 按 run_id 查 SQLite 收集成员会话，逐 agent 建页实例并注入历史消息，恢复的不是空页而是**完整对话上下文**。
 4. **工具权限实时控制**——UI 面板逐工具开关（deny / ask 双策略），改动即时作用于运行中的会话；团队分工通过角色权限模板落地，不同成员按岗位获得不同工具能力，用户手动调整始终优先于模板。
+5. **协作过程可视化**——一次团队运行在任务板上摊成两个视图：共享任务清单记录任务、负责人、进度与每次改派，消息泳道画出派单、对方处理时段与重试。复盘时不必逐个翻成员对话。
 
 ---
 
@@ -121,6 +125,7 @@ DriFox 是一个桌面 AI 智能体工作台。它把「一支 AI 团队」装�
 ~/.drifox/teams/
 ├── default/                     ← 团队目录（每个团队一个目录）
 │   ├── team.json                ← 团队元信息 + 成员列表
+│   ├── tasks/                   ← 共享任务清单（每任务一个 JSON，编号固定）
 │   └── mailboxes/{window_id}/   ← 每个成员的消息邮箱（JSON 文件）
 │       ├── {mail_id}.json
 │       └── ...
@@ -150,6 +155,18 @@ DriFox 是一个桌面 AI 智能体工作台。它把「一支 AI 团队」装�
 - `TeamManager.get_member_run_id(window_id)` 反查成员所属团队
 - **跨团队邮件放行 + 打标**：`mail dict` 写入 `from_run_id` / `to_run_id`，历史面板可追溯
 - 顶层 `team_members` 快照与 `members` 双写，恢复时优先快照
+
+### 团队任务板：把协作摊开
+
+![团队任务板](images/团队任务板.png)
+
+同一块看板两个视图，数据来自团队邮箱与共享清单的只读快照，看板不参与收发：
+
+- **团队任务**：全队一份清单。`team_task(action="create", title=..., assignee=...)` 建任务并指派；负责人留空即进入待认领池，成员用 `action="claim"` 领取，多人同时认领只有第一个成功。`progress` 上报整数百分比，标为 `completed` 时自动记下完成人与时间。任务编号在团队内固定且永久保留，删除后也不再复用；改派记录操作人、时间与交接双方，完成后锁定标题、负责人、状态和进度。
+- **消息泳道**：横轴是成员，纵轴是时间。每条邮件画出从发送到对方处理的区间，处理中的时段连续可见，未结束的区间延伸到当前末行，重试单独标记。打开先加载最近 64 封，可点击「加载更早消息」继续向前翻。标题被截断时悬停看摘要，点击行读正文。
+- **任务与邮件的关联**：派单时带 `task_id`，在泳道里选中这封邮件即可跳到对应任务；日常沟通只留在泳道，成员各自的 `todowrite` 仍归个人会话。
+
+入口只对当前窗口的真实团队成员显示，退出团队或切到普通会话即收起；换成另一团队再打开，看到的是那个团队的任务与邮件。每个会话独立记住选中的视图、状态筛选、选中任务和滚动位置。看板字号跟随全局缩放，成员名被列宽截断时悬停可看完整名字与窗口 id。
 
 ### 一键恢复团队 + 历史会话
 
@@ -225,6 +242,8 @@ flowchart TD
 ## 截图
 
 ![软件界面](images/软件界面.png)
+
+![团队任务板](images/团队任务板.png)
 
 ![软件介绍](images/软件介绍.png)
 
@@ -329,25 +348,25 @@ python main.py
 ## 插件系统
 
 ```
-plugins/system-*/         # 18 个系统组件插件（随应用打包）
-plugins/<功能插件>/        # 10 个内置功能插件
+plugins/system-*/         # 29 个系统组件插件（随应用打包）
+plugins/<功能插件>/        # 11 个内置功能插件
 ~/.drifox/plugins/        # 用户安装的社区插件（watchfiles 热扫描，热更新）
 ```
 
-**27 个内置插件**：
+**40 个内置插件**：
 
 | 类别 | 插件 |
 |---|---|
-| 系统组件（18） | agents / commands / context / hooks / hook-policies / loop-policies / mcp / model-adapters / providers / serializers / skills / storages / stream-sinks / team-templates / themes / tools / transports / cleaner |
-| 功能插件（9） | assistant_hub（助手中心）· plugin-marketplace（插件市场）· worktree-manager（工作树）· file-tree（文件树）· history-manager（历史）· artifacts-manager（成果栏）· agent_trace（轨迹）· share-history（分享记录）· shortcut-manager（快捷键）· welcome_changelog（更新日志）|
+| 系统组件（29） | agents / cleaner / commands / context / core / diagnostics / handoff / hook-policies / hooks / im / interact / loop-policies / mcp / message-output / model-adapters / providers / question / serializers / skills / storages / stream-sinks / subagent / team / team-templates / themes / timer / title-generator / transports / web |
+| 功能插件（11） | assistant_hub（助手中心）· plugin-marketplace（插件市场）· worktree-manager（工作树）· file-tree（文件树）· history-manager（历史）· artifacts-manager（成果栏）· agent_trace（轨迹）· share-history（分享记录）· shortcut-manager（快捷键）· team-board（团队任务板）· welcome_changelog（更新日志）|
 
 **扩展点**：tools / commands / agents / skills / themes / hooks / mcp / gateways / model_adapters / storages / serializers / loop_policies / context_tiers / budget_resolvers / stream_sinks / transports / team_templates / ui（浮动卡片、内容渲染器、消息工厂、独立窗口、设置卡、侧栏入口、输入区按钮、右键菜单、页脚信息项）。
 
-**17 套主题**：amber, azure, bordeaux, crema, fallout, forest, graphite, jade, laven, lumia, midnight, minta, obsidian, ocean, rosee, sakura, slate
+**13 套主题**：azure, bordeaux, crema, fallout, graphite, laven, lumia, minta, obsidian, ocean, rosee, sakura, true-black
 
-**20 个内置技能**：brainstorming / diagnose / tdd / writing-plans / plugin-creator / ui-plugin-creator / skill-creator / drifox-dev / github-ops / find-skills / grill-me / visualization 等
+**21 个内置技能**：brainstorming / diagnose / tdd / writing-plans / executing-plans / to-prd / to-issues / plugin-creator / ui-plugin-creator / skill-creator / drifox-dev / github-ops / find-skills / grill-me / visualization 等
 
-**33 个内置命令**：`/team`、`/theme`、`/compact`、`/branch`、`/worktree`、`/subagents`、`/subagent_dag`、`/wordcloud`、`/webresearch`、`/release`、`/verify`、`/remember`、`/todos`、`/share`、`/lsp-install`、`/receive-review` 等
+**33 个内置命令**：`/team`、`/theme`、`/compact`、`/branch`、`/worktree`、`/subagent_dag`、`/wordcloud`、`/webresearch`、`/release`、`/verify`、`/remember`、`/todos`、`/share`、`/lsp-install`、`/receive-review` 等
 
 ---
 
@@ -358,9 +377,10 @@ plugins/<功能插件>/        # 10 个内置功能插件
 | **文件** | read, write, edit, multi_edit, grep, list, glob, scan_repo, stage_files |
 | **终端** | bash, background_task |
 | **交互 / 技能 / MCP** | question, skill, manage_skill, mcp_manage, upload_file |
-| **子智能体 / 团队** | subagent_para, subagent_status, team_send_message, team_list_members |
+| **子智能体 / 团队** | subagent_para, subagent_status, team_send_message, team_manage, team_task |
 | **诊断** | get_diagnostics, lsp |
-| **任务** | todowrite, todoread |
+| **任务与计划** | todowrite, todoread, update_handoff |
+| **定时** | timer |
 | **网络** | websearch, webfetch |
 | **MCP** | `mcp__server__tool`（常驻开启的 MCP Server 自动注入）；`mcp_manage`（列出全部服务器含已关闭的 / 临时开启 / 关闭临时开启）|
 
@@ -388,14 +408,16 @@ Windows 上，`bash` 可直接运行 Git 和构建程序，管道与重定向采
 | **v0.4.x** | ✅ 已发 | Gitee 云同步、性能优化 |
 | **v0.5.x** | ✅ 已发 | 多团队并存（M1）、跨团队邮件放行、P0/P1/P2 协议、会话内容级恢复 |
 | **v0.6.x** | ✅ 已发 | 上下文 tier cascade、MCP OAuth、TLS 信任链、12 家服务商、工作台挤压折叠、消息级分支、助手中心双层记忆 |
-| **v0.7** | 📋 规划 | 可继续子智能体、委派深度限制（`max_depth`）、协作 interrupt（按 P0 协议优雅退出）、SessionEvent 可重放 timeline、meta-leader 模板 |
+| **v0.7.x** | ✅ 已发（v0.7.7） | 团队任务板（共享任务清单 + 消息泳道）、系统消息输出插件、消息内联分组、插件按需加载、Windows 原生回复通知 |
+| **v0.8** | 📋 规划 | 可继续子智能体、委派深度限制（`max_depth`）、协作 interrupt（按 P0 协议优雅退出）、SessionEvent 可重放 timeline、meta-leader 模板 |
 
 ---
 
-## 更新日志（v0.6.x 亮点）
+## 更新日志（近版本亮点）
 
 | 版本 | 亮点 |
 |------|------|
+| **v0.7.7** | 团队任务板（共享任务清单 + 消息泳道）、系统消息输出插件与内联分组、插件按需加载、设置页检索、Windows 原生回复通知 |
 | **v0.6.8** | TLS 信任系统（企业网自签证书链全链路修复）、MCP OAuth 2.1 登录、移除预览打字机提效 |
 | **v0.6.7** | 工作台挤压折叠 + per-tab 宽度记忆、共享线程池（关窗提速）、per-model 能力 |
 | **v0.6.6** | 助手中心双层记忆重做、侧边栏卡片区、工作区树 v2、移除 OpenCode 免费链路 |
