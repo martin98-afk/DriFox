@@ -2471,7 +2471,11 @@ class OpenAIChatToolWindow(ToolWindow):
                     and self._current_provider_name
                 ):
                     new_instance._current_provider_name = self._current_provider_name
-                    new_instance._current_model_name = self._current_model_name
+                    # 空模型名会让新窗口长期跟随全局配置模型名称（其他标签页
+                    # 改模型时本窗口实际模型跟着变）→ 从源视图补全具体模型名
+                    new_instance._current_model_name = self._current_model_name or (
+                        self._valid_configs.get(self._current_provider_name, {}) or {}
+                    ).get("模型名称", "")
                     # #4 语义：分支/新窗口继承源窗口的"是否手动选过"标志，
                     # 保持会话状态一致（手动选过的分支窗口同步时同样不被云端覆盖）
                     new_instance._user_manually_selected_model = getattr(self, "_user_manually_selected_model", False)
@@ -5558,10 +5562,19 @@ class OpenAIChatToolWindow(ToolWindow):
                 win._display_to_config_id = dict(getattr(self, "_display_to_config_id", {}))
 
             def _inherit_builder_selection():
-                """回退/构建路径：继承构建者标签页当前选中的模型"""
+                """回退/构建路径：继承构建者标签页当前选中的模型
+
+                模型名必须落成具体值：空模型名会让窗口长期以「跟随全局配置
+                模型名称」的方式运行，其他标签页改模型时本窗口实际请求模型
+                跟着变（团队成员窗口复现路径）。构建者字段为空时从其配置视图
+                取该服务商的「模型名称」补全。
+                """
                 if getattr(self, "_current_provider_name", ""):
                     win._current_provider_name = self._current_provider_name
-                    win._current_model_name = getattr(self, "_current_model_name", "")
+                    _model = getattr(self, "_current_model_name", "") or ""
+                    if not _model:
+                        _model = (self._valid_configs.get(self._current_provider_name, {}) or {}).get("模型名称", "")
+                    win._current_model_name = _model
                     win._user_manually_selected_model = getattr(self, "_user_manually_selected_model", False)
 
             if model_name:
@@ -12053,12 +12066,24 @@ class OpenAIChatToolWindow(ToolWindow):
         if old_provider and old_provider in self._valid_configs and not force_global:
             # 优先保持当前窗口已有的选择（多窗口独立）
             self._current_provider_name = old_provider
-            self._current_model_name = old_model
+            # 模型名缺失时用该服务商当前配置补全（一次性）。否则窗口会长期
+            # 以空模型名运行，请求时回落到全局「模型名称」——其他标签页改
+            # 模型时，本窗口实际使用的模型跟着变（团队窗口串味路径）。
+            self._current_model_name = old_model or self._valid_configs.get(old_provider, {}).get("模型名称", "")
         else:
             # 当前选择无效：可能是服务商被删除，也可能是 config_id 漂移
             saved_model = self.cfg.llm_selected_model.value
             drifted = "" if force_global else self._resolve_drifted_provider_config(old_provider_info)
-            if drifted:
+            keep_old_selection = False
+            if old_provider and not force_global and not self._valid_configs:
+                # 配置视图尚未就绪（窗口初始化期收到其他标签页的配置广播）：
+                # 保留本窗口已确定的选择，绝不回退到全局 SelectedModel ——
+                # 那是「其他标签页最后使用的模型」，回退会把本窗口串成别人的
+                # 选择，且此后因 old_provider 恢复有效而永久固化。
+                self._current_provider_name = old_provider
+                self._current_model_name = old_model
+                keep_old_selection = True
+            elif drifted:
                 # id 漂移治愈：改 API_KEY（hash id 变）、密钥解锁后的配置迁移、云同步
                 # 重写条目都会换 id，但服务商还是同一个 → 跟随新 id 并保留原模型，
                 # 否则整窗回退到列表第一项（用户看到“模型被重置”）。
@@ -12073,7 +12098,9 @@ class OpenAIChatToolWindow(ToolWindow):
                 self._current_provider_name = chat_fallback_candidate(self._valid_configs)
 
             # 回退时从配置中获取默认模型名称
-            if self._current_provider_name:
+            if keep_old_selection:
+                pass
+            elif self._current_provider_name:
                 if drifted:
                     # 漂移治愈：保留用户原模型；旧模型名为空时用配置默认值
                     self._current_model_name = old_model or self._valid_configs.get(drifted, {}).get("模型名称", "")

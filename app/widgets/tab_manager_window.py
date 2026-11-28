@@ -6183,8 +6183,15 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         try:
             src_provider = getattr(source_window, "_current_provider_name", None)
             if src_provider:
+                # 模型名补全：空模型名会让新窗口长期以「跟随全局配置模型名称」
+                # 的方式运行，其他标签页改模型时本窗口实际请求模型跟着变。
+                src_model = getattr(source_window, "_current_model_name", "") or ""
+                if not src_model:
+                    src_model = (getattr(source_window, "_valid_configs", {}) or {}).get(src_provider, {}).get(
+                        "模型名称", ""
+                    )
                 new_instance._current_provider_name = src_provider
-                new_instance._current_model_name = getattr(source_window, "_current_model_name", None)
+                new_instance._current_model_name = src_model
                 new_instance._user_manually_selected_model = getattr(
                     source_window, "_user_manually_selected_model", False
                 )
