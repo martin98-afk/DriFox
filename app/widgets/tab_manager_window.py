@@ -164,8 +164,9 @@ _MIN_CHAT_WIDTH = 400
 # 仅容纳图标条的宽度（TabPanel._collapsed_min_width 同源引用）。
 _COLLAPSED_PANEL_WIDTH = 46
 
-# ── 侧边栏拖拽最大宽度（px，content 宽；frame = 该值 + 14 = 414）──
-# TabPanel 内容区的拖拽上限（splitter 实际约束的是 #tabFrame）。
+# ── 侧边栏卡片态编排基准宽（px，content 宽）──
+# 无卡片时手动拖拽已不设上限（见 _PANEL_WIDTH_UNBOUNDED）；本常量仅作
+# 卡片打开/关闭时 frame 目标宽的编排基准（_tab_frame_max_expanded）。
 _TAB_PANEL_MAX_CONTENT_WIDTH = 400
 
 # ── 折叠/展开滞回区宽度（px，★ content 宽）──
@@ -194,11 +195,13 @@ _PANEL_WIDTH_UNBOUNDED = 16777215
 
 
 def _tab_frame_max_expanded(card_w: int = 0) -> int:
-    """#tabFrame 的最大宽度（frame 域）
+    """卡片态 #tabFrame 的最大宽度（frame 域）
 
-    卡片区未展开（card_w=0）：静态上限 = TabPanel 最大内容宽 + padding。
-    卡片区展开：上限额外叠加卡片宽，使拖主 splitter 时 frame 能被拖宽
-    （增量全部落到卡片区，TabPanel 锁定收起宽，见 _on_left_card_area_toggled）。
+    仅用于 left 卡片打开/关闭的宽度编排；无卡片时上限为
+    _PANEL_WIDTH_UNBOUNDED（手动拖拽可把对话区压到任意窄）。
+    卡片区展开：上限 = TabPanel 基准宽 + 卡片宽，使拖主 splitter 时 frame
+    能被拖宽（增量全部落到卡片区，TabPanel 锁定收起宽，见
+    _on_left_card_area_toggled）。
     """
     return _TAB_PANEL_MAX_CONTENT_WIDTH + _FRAME_PADDING_X + max(0, card_w)
 
