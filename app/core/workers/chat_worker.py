@@ -3,6 +3,8 @@
 Chat Worker - OpenAI 对话执行器
 """
 
+from collections import Counter
+
 import concurrent.futures
 import gc
 import hashlib
@@ -4322,21 +4324,19 @@ class OpenAIChatWorker(QThread):
         # 检查是否有交互式工具（需要用户交互，不能并行）
         # T11-3a：registry.is_interactive() 驱动（插件注册 metadata["interactive"] 声明，
         # 如 question），主程序不写死工具名
+        names = [tc["function"]["name"] for tc in tool_calls]
         try:
             from app.tools.registry import ToolRegistry
 
-            _reg = ToolRegistry.get_instance()
-            _interactive_set = frozenset(n for n in _reg.names() if _reg.is_interactive(n))
+            registry = ToolRegistry.get_instance()
+            serial = any(
+                registry.is_interactive(name)
+                or (count > 1 and (reg := registry.get(name)) is not None and reg.metadata.get("ordered_calls"))
+                for name, count in Counter(names).items()
+            )
         except Exception:
-            # T21：registry 不可用时保守回退（保护优先，与 agent._subagent_forbidden_tools
-            # / history_compactor.is_protected 的"保护优先"风格一致），保持 question 串行语义
-            _interactive_set = frozenset({"question"})
-        for tc in tool_calls:
-            if tc["function"]["name"] in _interactive_set:
-                return self._execute_tools_sequential(tool_calls)
-
-        # ⏩ 并行执行
-        return self._execute_tools_parallel(tool_calls)
+            serial = "question" in names
+        return self._execute_tools_sequential(tool_calls) if serial else self._execute_tools_parallel(tool_calls)
 
     def _emit_cancelled_tool_result(self, tc):
         """发射单个工具被取消的结果信号"""

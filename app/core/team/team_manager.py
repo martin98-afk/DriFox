@@ -9,6 +9,7 @@ TeamManager — 多窗口团队协作管理（任务邮件版）
   mailboxes/{window_id}/ — 每个成员的消息邮箱（JSON 文件）
 """
 
+from copy import deepcopy
 import hashlib
 import json
 import os
@@ -1504,21 +1505,25 @@ class TeamManager:
                 "label": self.get_team_label_by_run(key[1], team_name),
                 "members": len(self.get_members(team_name, run_id=key[1])),
                 "version": version,
-                "items": None if version == known_version else [dict(t) for t in board["items"].values()],
+                "items": None
+                if version == known_version
+                else [deepcopy(board["items"][tid]) for tid in sorted(board["items"], key=lambda tid: int(tid[2:]))],
             }
 
     def _commit_task_list(self, key, path, board):
         self._write_json(path, board)
         self._task_lists[key] = board
 
-    def _deliver_assignment(self, key, path, board, task_id):
+    def _deliver_assignment(self, key, path, board, delivery_key):
         # 发件箱随任务原子落盘。重试使用相同的邮件 ID，保留已消费邮件的状态。
-        mail = board["outbox"][task_id]
+        mail = board["outbox"][delivery_key]
+        if not any(m["window_id"] == mail["to_window"] for m in self.get_members(key[0], run_id=key[1])):
+            raise OSError("收件人当前不在此团队")
         dest = self._mailbox_dir(key[0], mail["to_window"]) / f"{mail['id']}.json"
         if not dest.exists():
             self._write_mail(key[0], mail["to_window"], mail)
         remaining = dict(board["outbox"])
-        del remaining[task_id]
+        del remaining[delivery_key]
         self._commit_task_list(key, path, {**board, "outbox": remaining})
 
     def retry_assignment_notifications(self, window_id, team_name=DEFAULT_TEAM):
@@ -1530,6 +1535,63 @@ class TeamManager:
             for tid, mail in board.get("outbox", {}).items():
                 if mail["to_window"] == window_id:
                     self._deliver_assignment(key, path, self._task_lists[key], tid)
+
+    def _record_assignment(self, task, previous, window_id, actor, now, key, outbox):
+        """一次负责人变更对应一条记录。两个收件人的通知可独立补投。"""
+        tid = task["id"]
+        old = previous or {}
+        prior_wid = old.get("window", "")
+        next_wid = task["window"]
+        mid = self._next_mail_id()
+        event = {
+            "id": mid,
+            "at": now,
+            "by": actor,
+            "by_window": window_id,
+            "from_owner": old.get("owner", ""),
+            "from_window": prior_wid,
+            "to_owner": task["owner"],
+            "to_window": next_wid,
+        }
+        task["assignment_history"] = [*task.get("assignment_history", []), event]
+        common = {
+            "type": "task",
+            "team_name": key[0],
+            "team_task_id": tid,
+            "from_run_id": key[1],
+            "to_run_id": key[1],
+            "from_window": window_id,
+            "from_agent": actor,
+            "status": "pending",
+            "created_at": now,
+            "result": "",
+        }
+        outbox.pop(tid, None)
+        task.pop("assignment_mail_id", None)
+        if next_wid:
+            outbox.pop(f"{tid}:release:{next_wid}", None)
+            if next_wid != window_id and task["status"] != "completed":
+                task["assignment_mail_id"] = mid
+                outbox[tid] = dict(
+                    common,
+                    id=mid,
+                    assignment=True,
+                    to_window=next_wid,
+                    to_agent=task["owner"],
+                    subject=f"任务指派 · {tid} · {task['title']}"[:80],
+                    body=task["title"],
+                )
+        if prior_wid and any(m["window_id"] == prior_wid for m in self.get_members(key[0], run_id=key[1])):
+            target = f"{task['owner']}@{next_wid}" if next_wid else "待认领"
+            outbox[f"{tid}:release:{prior_wid}"] = dict(
+                common,
+                id=self._next_mail_id(),
+                release_event=mid,
+                to_window=prior_wid,
+                to_agent=old["owner"],
+                subject=f"负责人变更 · {tid}",
+                body=f"{actor} 已将「{task['title']}」的负责人从 {old['owner']}@{prior_wid} 改为 {target}。请停止按原指派继续执行。",
+            )
 
     def save_team_task(
         self,
@@ -1578,11 +1640,11 @@ class TeamManager:
                 raise ValueError("认领和删除仅需 task_id")
             if action == "delete":
                 del items[task_id]
-                outbox.pop(task_id, None)
+                outbox = {k: m for k, m in outbox.items() if m["team_task_id"] != task_id}
                 self._commit_task_list(
                     key, path, {**board, "items": items, "outbox": outbox, "version": board["version"] + 1}
                 )
-                return {"id": task_id, "deleted": True}
+                return {"id": task_id, "deleted": True, "changed": True, "outcome": "deleted"}
             if action == "claim":
                 if task["status"] == "completed":
                     raise ValueError("任务已完成并锁定")
@@ -1623,56 +1685,57 @@ class TeamManager:
                 else:
                     task.update(owner="", window="")
             if task == previous:
-                return {**task, "notification": "queued"} if task_id in outbox else dict(task)
+                receipt = deepcopy(task)
+                receipt.update(changed=False, outcome="already_completed" if status == "completed" else "unchanged")
+                if any(m["team_task_id"] == task_id for m in outbox.values()):
+                    receipt["notification"] = "queued"
+                return receipt
             if previous and previous["status"] == "completed":
                 raise ValueError("任务已完成并锁定")
             if task["status"] == "completed":
                 task.update(completed_by=actor, completed_by_window=window_id, completed_at=now)
-            if task["window"] != (previous or {}).get("window", "") or task["status"] == "completed":
+            if task["window"] != (previous or {}).get("window", ""):
+                self._record_assignment(task, previous, window_id, actor, now, key, outbox)
+            if task["status"] == "completed":
                 outbox.pop(task_id, None)
                 task.pop("assignment_mail_id", None)
-                if task["window"] and task["window"] != window_id and task["status"] != "completed":
-                    mid = self._next_mail_id()
-                    task["assignment_mail_id"] = mid
-                    outbox[task_id] = {
-                        "id": mid,
-                        "type": "task",
-                        "team_name": team_name,
-                        "team_task_id": task_id,
-                        "assignment": True,
-                        "from_run_id": key[1],
-                        "to_run_id": key[1],
-                        "from_window": window_id,
-                        "from_agent": actor,
-                        "to_window": task["window"],
-                        "to_agent": task["owner"],
-                        "subject": f"任务指派 · {task_id} · {task['title']}"[:80],
-                        "body": task["title"],
-                        "status": "pending",
-                        "created_at": now,
-                        "result": "",
-                    }
             task["updated_at"] = now
             items[task_id] = task
             updated = {**board, "version": board["version"] + 1, "items": items, "last_id": last_id, "outbox": outbox}
             self._commit_task_list(key, path, updated)
-            if task_id in outbox:
+            receipt = deepcopy(task)
+            receipt.update(
+                changed=True,
+                outcome="completed"
+                if task["status"] == "completed"
+                else {"create": "created", "claim": "claimed", "update": "updated"}[action],
+            )
+            for delivery_key, mail in outbox.items():
+                if mail["team_task_id"] != task_id:
+                    continue
                 try:
-                    self._deliver_assignment(key, path, updated, task_id)
+                    self._deliver_assignment(key, path, self._task_lists[key], delivery_key)
                 except OSError as exc:
-                    logger.warning(f"[TeamTask] {task_id} 指派已保存，通知等待重试: {exc}")
-                    return {**task, "notification": "queued"}
-            return dict(task)
+                    logger.warning(f"[TeamTask] {task_id} 的通知等待重试: {exc}")
+                    receipt["notification"] = "queued"
+            return receipt
 
     def _is_current_assignment(self, mail, window_id, team_name):
-        if not mail.get("assignment"):
+        if not mail.get("assignment") and not mail.get("release_event"):
             return True
         with self._data_lock:
             if not self.is_team_member(window_id, team_name):
                 return False
             key, _, board = self._task_list(window_id, team_name)
             task = board["items"].get(mail["team_task_id"], {})
-            return key[1] == mail["to_run_id"] and task.get("assignment_mail_id") == mail["id"]
+            if key[1] != mail["to_run_id"] or not task:
+                return False
+            if mail.get("release_event"):
+                latest = next(
+                    (e for e in reversed(task.get("assignment_history", [])) if e["from_window"] == window_id), None
+                )
+                return bool(latest and task["window"] != window_id and latest["id"] == mail["release_event"])
+            return task.get("assignment_mail_id") == mail["id"]
 
     def _check_mail_task(self, task_id, from_window, team_name):
         with self._data_lock:

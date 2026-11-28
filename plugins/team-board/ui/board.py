@@ -100,8 +100,8 @@ class TeamBoard(QWidget):
         self.filter_buttons[self.filter_keys.index(self._state)].setChecked(True)
         layout.addLayout(controls)
 
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["团队任务", "状态", "进度", "负责人", "更新时间"])
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["团队任务", "状态", "进度", "负责人", "完成人", "更新时间"])
         self.flow = LaneView(self)
         self.flow_model = FlowModel(self.flow)
         self.flow.setModel(self.flow_model)
@@ -128,7 +128,7 @@ class TeamBoard(QWidget):
             vertical.setDefaultSectionSize(42)
             self.tabs.addWidget(view)
         cast(BoardHeader, self.table.horizontalHeader()).setSectionResizeMode(0, QHeaderView.Stretch)
-        for col, width in enumerate((90, 64, 100, 122), 1):
+        for col, width in enumerate((90, 64, 88, 88, 122), 1):
             self.table.setColumnWidth(col, width)
         self.tabs.setCurrentIndex(self._restore.get("tab", 0))
         self.nav_buttons[self.tabs.currentIndex()].setChecked(True)
@@ -337,6 +337,7 @@ class TeamBoard(QWidget):
                 STATES.get(t["status"], t["status"]),
                 f"{t['progress']}%" if t.get("progress") is not None else "—",
                 t["owner"] or "待认领",
+                t.get("completed_by") or "—",
                 clock_text(t["updated_at"]),
             )
             for col, value in enumerate(values):
@@ -380,6 +381,10 @@ class TeamBoard(QWidget):
                 if task.get("progress") is not None:
                     meta += f"　·　{task['progress']}%"
                 body = f"创建于 {clock_text(task['created_at'])}　·　更新于 {clock_text(task['updated_at'])}"
+                for change in task.get("assignment_history", ()):
+                    old = f"{change['from_owner']}@{change['from_window']}" if change["from_window"] else "待认领"
+                    new = f"{change['to_owner']}@{change['to_window']}" if change["to_window"] else "待认领"
+                    body += f"\n{clock_text(change['at'])}　{change['by']}@{change['by_window']}　{old} → {new}"
                 if task.get("completed_at"):
                     body += f"\n{task['completed_by']}@{task['completed_by_window']} 完成于 {clock_text(task['completed_at'])}"
         elif self._event_key:

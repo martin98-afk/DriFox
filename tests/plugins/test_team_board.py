@@ -139,6 +139,7 @@ def test_shared_task_tool_and_incremental_mail(tmp_path, monkeypatch):
         tm.join_team(wid, name, run_id=run)
     ctx = {"team_window_id": "a", "team_agent_name": "leader"}
     item = json.loads(api._team_task_impl(ctx, action="create", title="交付物").content)
+    assert item.pop("changed") and item.pop("outcome") == "created"
     assert tm.get_team_tasks("b")["items"] == [item] and tm.get_team_tasks("c")["items"] == []
     assert api._team_send_impl(ctx, to_agent="b", message="无效", task_id="missing").error
     assert not api._team_send_impl(ctx, to_agent="build", message="请验证", task_id=item["id"]).error
@@ -322,7 +323,7 @@ def test_shared_task_lifecycle_through_tool(tmp_path, monkeypatch):
     task = json.loads(next(r.content for r in results if not r.error))
     owner = task["window"]
     assert task["status"] == "in_progress"
-    assert json.loads(call(owner, "claim", task_id=tid).content) == task
+    assert json.loads(call(owner, "claim", task_id=tid).content) == {**task, "changed": False, "outcome": "unchanged"}
     assert not tm.get_mailbox_mails(owner)
     for bad in (-1, 101, True, 1.5, "60", 100):
         assert call(owner, "update", task_id=tid, progress=bad).error
@@ -331,7 +332,9 @@ def test_shared_task_lifecycle_through_tool(tmp_path, monkeypatch):
     assert done["progress"] == 100 and done["completed_by_window"] == owner and done["completed_at"]
     for fields in ({"title": "改名"}, {"status": "pending"}, {"assignee": "leader"}, {"progress": 90}):
         assert call("leader", "update", task_id=tid, **fields).error
-    assert json.loads(call(owner, "update", task_id=tid, status="completed").content) == done
+    assert json.loads(call(owner, "update", task_id=tid, status="completed").content) == {
+        **done, "changed": False, "outcome": "already_completed"
+    }
     assert json.loads(call("leader", "delete", task_id=tid).content)["deleted"]
     assert json.loads(call(owner, "list").content) == []
     assert TeamManager().save_team_task(owner, title="下一项")["id"] == "T-002"
@@ -368,7 +371,8 @@ def test_assignment_mail_recovers_and_stale_assignments_stop(tmp_path, monkeypat
     tm.mark_mail_pending(mail["id"], "build")
     tm.save_team_task("lead", task_id=tid, assignee="review")
     tm.save_team_task("lead", task_id=tid, assignee="review", progress=60)
-    assert not tm.get_pending_tasks("build")
+    released, = tm.get_pending_tasks("build")
+    assert released["release_event"] and "review@review" in released["body"]
     (mail,) = tm.get_pending_tasks("review")
     assert mail["team_task_id"] == tid and len(tm.get_mailbox_mails("review")) == 1
     tm.save_team_task("lead", action="delete", task_id=tid)
@@ -389,3 +393,87 @@ def test_legacy_completed_task_is_locked(tmp_path, monkeypatch):
         tm.save_team_task("build", task_id=old["id"], status="pending")
     tm.save_team_task("build", action="delete", task_id=old["id"])
     assert tm.save_team_task("build", title="下一项")["id"] == "T-008"
+
+def test_reassignment_ledger_and_duplicate_completion(qtbot, tmp_path, monkeypatch):
+    monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
+    tm = TeamManager()
+    for who in ("lead", "plan", "review"):
+        tm.join_team(who, who, run_id="one")
+    tid = tm.save_team_task("lead", title="回归验证", assignee="plan")["id"]
+    original = tm._write_mail
+
+    def fail_release(team_name, wid, mail):
+        if wid == "plan":
+            raise OSError("原负责人邮箱暂不可用")
+        original(team_name, wid, mail)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tm, "_write_mail", fail_release)
+        moved = tm.save_team_task("lead", task_id=tid, assignee="review")
+        assert moved["notification"] == "queued"
+    tm = TeamManager()
+    tm.retry_assignment_notifications("plan")
+    assert tm.get_pending_tasks("plan")[0]["release_event"]
+    assert len(tm.get_mailbox_mails("review")) == 1
+    done = tm.save_team_task("plan", task_id=tid, status="completed")
+    before = tm.get_team_tasks("lead")
+    repeat = tm.save_team_task("review", task_id=tid, status="completed")
+    assert done["changed"] and done["outcome"] == "completed"
+    assert repeat == {**done, "changed": False, "outcome": "already_completed"}
+    assert tm.get_team_tasks("lead") == before
+    assert repeat["owner"] == "review" and repeat["completed_by"] == "plan"
+    view = import_module("plugins.team-board.ui.board").TeamBoard()
+    qtbot.addWidget(view)
+    view._tasks = {tid: before["items"][0]}
+    view._render_tasks()
+    assert (view.table.item(0, 3).text(), view.table.item(0, 4).text()) == ("review", "plan")
+    assert "plan@plan → review@review" in view.detail.toPlainText()
+    assert [(e["from_window"], e["to_window"], e["by"]) for e in repeat["assignment_history"]] == [
+        ("", "plan", "lead"),
+        ("plan", "review", "lead"),
+    ]
+    with pytest.raises(ValueError):
+        tm.save_team_task("review", task_id=tid, status="pending")
+
+
+def test_team_tool_batch_numbers_follow_call_order(tmp_path, monkeypatch):
+    from app.core.workers.chat_worker import OpenAIChatWorker
+    from app.tools.registry import ToolRegistry
+
+    monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
+    tm = TeamManager()
+    tm.join_team("lead", "lead", run_id="one")
+    api = import_module("plugins.system-team.tools.team_tools")
+    reg = ToolRegistry()
+    from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
+
+    api.register(_PluginRegistryProxy(reg, "system-team"))
+    monkeypatch.setattr(ToolRegistry, "get_instance", classmethod(lambda cls: reg))
+    monkeypatch.setattr(api, "_get_team_manage", lambda: tm)
+
+    def execute(calls):
+        return [
+            json.loads(api._team_task_impl({"team_window_id": "lead"}, **tc["function"]["arguments"]).content)
+            for tc in calls
+        ]
+
+    worker = SimpleNamespace(
+        tool_executor=True,
+        _is_cancelled=False,
+        _current_tool_calls={
+            n: {"function": {"name": "team_task", "arguments": {"action": "create", "title": n}}}
+            for n in ("甲", "乙", "丙", "丁")
+        },
+        _execute_tools_sequential=execute,
+        _execute_tools_parallel=lambda _: pytest.fail("并发派号会乱序"),
+    )
+    result = OpenAIChatWorker._execute_all_tools(worker)
+    assert [(t["title"], t["id"]) for t in result] == [
+        ("甲", "T-001"),
+        ("乙", "T-002"),
+        ("丙", "T-003"),
+        ("丁", "T-004"),
+    ]
+    _, path, board = tm._task_list("lead", "default")
+    tm._write_json(path, {**board, "items": dict(reversed(board["items"].items()))})
+    assert [t["id"] for t in TeamManager().get_team_tasks("lead")["items"]] == [t["id"] for t in result]

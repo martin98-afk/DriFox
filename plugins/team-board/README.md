@@ -14,9 +14,11 @@ team_task(action="update", task_id="T-001", status="in_progress", progress=60)
 team_task(action="update", task_id="T-001", status="completed")
 ```
 
-示例假定创建操作返回了 `T-001`。通过 `team_task(action="list")` 可读取全队当前清单。创建或改派给其他成员时，系统自动向新负责人投递一封关联任务的邮件。后续讨论可继续用 `team_send_message(task_id="T-001", ...)`。返回 `notification="queued"` 表示任务已保存，成员的邮箱监听器会自动重试。
+示例假定创建操作返回了 `T-001`。通过 `team_task(action="list")` 可读取全队当前清单。指派会通知新负责人。改派时，仍在本团队的原负责人也会收到解除指派邮件。每次负责人变更会在任务详情中记录变更时间、操作人和交接双方，列表分别显示负责人和提交完成的成员。后续讨论可继续用 `team_send_message(task_id="T-001", ...)`。返回 `notification="queued"` 表示任务已保存，成员的邮箱监听器会自动重试。
 
 留空负责人可创建待认领任务。成员调用 `team_task(action="claim", task_id="T-001")` 即可认领，待处理项进入进行中。多人同时认领时只有第一位成功。成员通过 `progress` 上报整数百分比，新任务从 0% 开始，旧任务未知进度显示为 “—”。显式标为 `completed` 后自动记为 100%，记录完成人和时间，锁定标题、负责人、状态和进度。
+
+完成回执中，`changed=true, outcome="completed"` 表示本次提交完成；`changed=false, outcome="already_completed"` 表示此前已完成，完成人和时间取自首次完成记录。同批重复调用团队任务工具按调用顺序执行，清单和看板按编号的数值升序展示。旧任务从升级后的第一次变更开始积累交接记录。
 
 本团队成员可用 `team_task(action="delete", task_id="T-001")` 删除指定任务，包括已完成的测试任务。编号永久保留给原任务，关联邮件仍能按原编号查看。
 

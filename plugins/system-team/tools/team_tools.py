@@ -1150,7 +1150,7 @@ def register(registry):
             "type": "function",
             "function": {
                 "name": "team_task",
-                "description": "维护全队共享任务清单。创建或改派给他人会自动通知。空闲成员用 claim 认领；用 update 报进度。completed 锁定任务，delete 按编号清理。",
+                "description": "维护全队共享任务清单。创建或改派给他人会自动通知。空闲成员用 claim 认领；用 update 报进度。改派会通知原负责人并记录 assignment_history。完成回执 outcome=completed 表示本次完成；already_completed 表示此前已完成，按 completed_by 和 completed_at 汇报。completed 锁定任务，delete 按编号清理。",
                 "parameters": {
                     "type": "object",
                     "required": ["action"],
@@ -1179,6 +1179,7 @@ def register(registry):
         cn_name="团队任务清单",
         group=GROUP_TEAM,
         description="查看、创建或更新全队共享的任务",
+        metadata={"ordered_calls": True},
         team_only=True,
     )
 
