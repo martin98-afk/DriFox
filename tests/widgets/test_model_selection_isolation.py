@@ -13,8 +13,18 @@ import types
 from app.main_widget import OpenAIChatToolWindow
 
 _SAVED = {
-    "cid-a": {"provider_name": "Alpha", "模型名称": "model-a2", "模型列表": ["model-a", "model-a2"]},
-    "cid-b": {"provider_name": "Beta", "模型名称": "model-b", "模型列表": ["model-b"]},
+    "cid-a": {
+        "provider_name": "Alpha",
+        "模型名称": "model-a2",
+        "模型列表": ["model-a", "model-a2"],
+        "capability_type": "chat",
+    },
+    "cid-b": {
+        "provider_name": "Beta",
+        "模型名称": "model-b",
+        "模型列表": ["model-b"],
+        "capability_type": "chat",
+    },
 }
 
 
@@ -29,7 +39,7 @@ class _FakeCfg:
         self.llm_selected_model = _Item(selected)
 
 
-def _make_load_stub(provider, model, valid, saved=None, selected=""):
+def _make_load_stub(provider, model, valid, saved=None, selected="", anchor=None, anchored=False):
     inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     inst._is_destroyed = False
     inst._model_configs_waiting_provider = False
@@ -40,6 +50,8 @@ def _make_load_stub(provider, model, valid, saved=None, selected=""):
     inst._current_model_name = model
     inst._user_manually_selected_model = True
     inst._pending_model_restore = None
+    inst._model_selection_anchor = anchor if anchor is not None else (selected, dict(saved or _SAVED))
+    inst._model_selection_anchored = anchored
     inst.cfg = _FakeCfg(saved if saved is not None else _SAVED, selected)
     inst._update_model_selector_btn = lambda: None
     inst._refresh_context_usage_indicator = lambda: None
@@ -89,3 +101,29 @@ def test_team_window_inherits_concrete_model_name():
     src._apply_model_selection_to_window(win)
 
     assert (win._current_provider_name, win._current_model_name) == ("cid-a", "model-a2")
+
+
+def test_first_resolve_uses_creation_snapshot():
+    """首次解析用建窗时刻快照的服务商，不跟实时全局（其他标签页可能已切走）"""
+    stub = _make_load_stub("", "", {}, selected="cid-a", anchor=("cid-b", dict(_SAVED)))
+    stub._load_model_configs()
+    assert (stub._current_provider_name, stub._current_model_name) == ("cid-b", "model-b")
+
+
+def test_anchored_window_ignores_live_global_selected():
+    """已锚定的窗口即使 provider 失效，也不被实时全局 SelectedModel 定型"""
+    # 配置顺序刻意让首项(cid-b) != 实时全局(cid-a)，才能区分「跟全局」与「首项兜底」
+    saved = {"cid-b": dict(_SAVED["cid-b"]), "cid-a": dict(_SAVED["cid-a"])}
+    stub = _make_load_stub(
+        "gone-id", "model-old", {}, saved=saved, selected="cid-a", anchor=("cid-a", dict(saved)), anchored=True
+    )
+    stub._load_model_configs()
+    # 不能变成实时全局 cid-a；失效且治愈无门 → 列表首项兜底
+    assert stub._current_provider_name == "cid-b"
+
+
+def test_anchor_set_after_resolve():
+    """解析出选择后置锚定，后续广播重载不再跟随全局"""
+    stub = _make_load_stub("", "", {}, selected="cid-b", anchor=("cid-b", dict(_SAVED)))
+    stub._load_model_configs()
+    assert stub._model_selection_anchored is True

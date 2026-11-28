@@ -74,6 +74,18 @@ class TestDescAsTitle:
         assert _title(html) == "抽离缓存"
 
 
+class TestNoTitleTooltip:
+    """标题位不再挂 title：可见文字与 tooltip 同文，hover 只是重复弹一遍。"""
+
+    def test_no_title_attr_without_desc(self):
+        head = _header(_render(path="a.py"))
+        assert "title=" not in head
+
+    def test_no_title_attr_with_desc(self):
+        head = _header(_render(path="a.py", description="抽离缓存"))
+        assert "title=" not in head
+
+
 class TestTitleColorToken:
     """标题色必须来自主题 token（写死会让换主题失效）。"""
 

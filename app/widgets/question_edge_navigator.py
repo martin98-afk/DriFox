@@ -11,7 +11,7 @@ from PyQt5.QtCore import QEasingCurve, QEvent, QPoint, QRect, QRectF, Qt, QTimer
 from PyQt5.QtGui import QColor, QCursor, QFontMetrics, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import QAbstractButton, QWidget
 
-from app.core.conversation.message_content import _is_hook_message, content_to_text
+from app.core.conversation.message_content import _is_hook_injected_team_mail, _is_hook_message, content_to_text
 from app.utils import app_state
 from app.utils.color_parse import parse_color
 from app.utils.design_tokens import Colors
@@ -38,9 +38,18 @@ class QuestionPreview:
 def question_previews(messages):
     rows = []
     occurrences = Counter()
+    orphan = False
     for msg in messages:
         role = msg.get("role")
-        if role == "user" and not _is_hook_message(msg):
+        if role == "user":
+            if _is_hook_message(msg):
+                # 流式 hook 注入的团队邮件不进刻度；它触发的回复也不得挂到
+                # 上一个真实提问的预览里（否则预览显示的是邮件轮次的回复）。
+                # 非流式的普通任务邮件不走此分支，照常生成刻度行。
+                if _is_hook_injected_team_mail(msg):
+                    orphan = True
+                continue
+            orphan = False
             text = content_to_text(msg.get("content"))
             title = " ".join(text[:180].split()) + ("…" if len(text) > 180 else "")
             stamp = msg.get("ts_ms") or msg.get("timestamp", "")
@@ -48,7 +57,7 @@ def question_previews(messages):
             identity = f"{stamp}/{digest}"
             occurrences[identity] += 1
             rows.append(QuestionPreview(title or "附件", f"{identity}/{occurrences[identity]}"))
-        elif role == "assistant" and rows and msg.get("content"):
+        elif role == "assistant" and rows and not orphan and msg.get("content"):
             rows[-1].replies.append(msg["content"])
     return rows
 

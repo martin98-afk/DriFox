@@ -1208,6 +1208,20 @@ class OpenAIChatToolWindow(ToolWindow):
         # 需要在 super().__init__() 之前初始化所有依赖项
         self.homepage = homepage  # 必须在 super() 之前设置，供 backend.initialize 使用
         self.cfg = Settings.get_instance()
+        # 多窗口隔离：窗口创建时刻的模型选择快照。
+        # 回退链只能用这份快照，不能读实时全局 —— llm_selected_model 的语义是
+        # 「最近一次在任意标签页选中的服务商」，实时读取会把本窗口串成其他
+        # 标签页的选择（团队成员窗口在别处切模型后集体跳变）。
+        # _model_selection_anchored：本窗口完成过一次选择解析后置位，此后广播
+        # 重载不再跟随全局，只保持/治愈自身选择。
+        try:
+            self._model_selection_anchor = (
+                str(self.cfg.llm_selected_model.value or ""),
+                dict(self.cfg.llm_saved_providers.value or {}),
+            )
+        except Exception:
+            self._model_selection_anchor = ("", {})
+        self._model_selection_anchored = False
         # 初始化当前项目（在 backend.initialize 之前）
         self._current_project = _state_get("current_project") or "默认项目"  # 当前项目
         # 上次广播的项目上下文 (project, workdir)：EV_PROJECT_CHANGED 去重用
@@ -12072,7 +12086,15 @@ class OpenAIChatToolWindow(ToolWindow):
             self._current_model_name = old_model or self._valid_configs.get(old_provider, {}).get("模型名称", "")
         else:
             # 当前选择无效：可能是服务商被删除，也可能是 config_id 漂移
-            saved_model = self.cfg.llm_selected_model.value
+            # 已锚定的窗口不再跟随全局 SelectedModel（实时值 = 最近一次在任意
+            # 标签页选中的模型）；首次解析用建窗时刻快照；force_global（云端
+            # 同步）仍按实时全局，与既有语义一致。
+            if force_global:
+                saved_model = self.cfg.llm_selected_model.value
+            elif getattr(self, "_model_selection_anchored", False):
+                saved_model = ""
+            else:
+                saved_model = str(getattr(self, "_model_selection_anchor", ("", {}))[0] or "")
             drifted = "" if force_global else self._resolve_drifted_provider_config(old_provider_info)
             keep_old_selection = False
             if old_provider and not force_global and not self._valid_configs:
@@ -12109,6 +12131,18 @@ class OpenAIChatToolWindow(ToolWindow):
                     self._current_model_name = provider_config.get("模型名称", "")
             else:
                 self._current_model_name = ""
+
+        # 诊断：重载改写选择的唯一出口。正常保留路径 old == new，只有回退/
+        # 漂移治愈/全局跟随会变化；复发时据此定位是哪个窗口、哪条路径。
+        if (old_provider or "", old_model or "") != (self._current_provider_name or "", self._current_model_name or ""):
+            logger.info(
+                f"[_load_model_configs] 模型选择变更 win={self.__dict__.get('_window_id', '?')!r} "
+                f"{(old_provider, old_model)!r} -> {(self._current_provider_name, self._current_model_name)!r} "
+                f"force_global={force_global}"
+            )
+        # 本窗口已解析出选择 → 锚定：后续广播重载不再跟随全局 SelectedModel
+        if self._current_provider_name:
+            self._model_selection_anchored = True
 
         self._update_model_selector_btn()
         self._refresh_context_usage_indicator()
@@ -12844,12 +12878,12 @@ class OpenAIChatToolWindow(ToolWindow):
             logger.debug(f"[OpenAIChatToolWindow] _show_initial_welcome: 流式中跳过（wid={self._window_id}）")
             return
         _cur = self.session_manager.get_current_session() if getattr(self, "session_manager", None) else None
-        # 🛡️ hook 注入消息（_hook_event 标记，如 SessionStart/插话）不算「用户已发言」，
-        # 否则团队成员窗口 create_session 同步注入 SessionStart hook 消息 → 欢迎卡永不渲染。
-        # TeamMail 例外：任务邮件是真实用户问题（R6/R7 既定语义），mail-only 会话须渲染对话。
+        # 🛡️ hook 注入消息（_hook_event 标记，如 SessionStart/插话/流式注入的
+        # 团队邮件）不算「用户已发言」，否则团队成员窗口 create_session 同步注入
+        # hook 消息 → 欢迎卡永不渲染。非流式的普通任务邮件是真实用户消息，
+        # 照常触发对话渲染。
         if _cur is not None and any(
-            m.get("role") in ("user", "assistant")
-            and (not m.get("_hook_event") or m.get("_hook_event") == "TeamMail")
+            m.get("role") in ("user", "assistant") and not _is_hook_message(m)
             for m in (getattr(_cur, "messages", None) or [])
         ):
             logger.debug(f"[OpenAIChatToolWindow] _show_initial_welcome: 会话已有消息，跳过（wid={self._window_id}）")
@@ -16497,15 +16531,16 @@ class OpenAIChatToolWindow(ToolWindow):
         """获取当前 user message 应该是第几个 user（从 0 开始）
         基于session消息计算，而非布局中渲染的卡片数量，避免动态加载导致索引错误
 
-        口径（与全仓统一，Bug1）：TeamMail 算作 user round（渲染为卡片），
-        其他 hook（SessionStart 等）不算。
+        口径：与 _is_hook_message 一致——流式 hook 注入的团队邮件不算 round（
+        它不渲染卡片/刻度）；非流式的普通任务邮件是真实用户消息，照常占 round。
+        必须与 get_user_round_ranges / _message_batch 的 user 批次数严格一致。
         """
         session = self.session_manager.get_current_session()
         if session:
             return sum(
                 1
                 for msg in session.messages
-                if msg.get("role") == "user" and (not msg.get("_hook_event") or msg.get("_hook_event") == "TeamMail")
+                if msg.get("role") == "user" and not _is_hook_message(msg)
             )
         # fallback: 从布局计数
         return count_user_cards_in_layout(self.chat_layout)
