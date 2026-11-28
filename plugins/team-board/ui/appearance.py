@@ -1,9 +1,11 @@
 """看板的浅深色表面、成员标识与状态色。"""
 
-from PyQt5.QtCore import QPointF, QRectF, Qt
+from PyQt5.QtCore import QEvent, QPointF, QRectF, Qt
 from PyQt5.QtGui import QColor, QFontMetrics, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import QHeaderView, QStyle, QStyledItemDelegate, QTableView, QToolTip
 from html import escape
+
+from app.plugins.sdk import scale_font_size
 
 from .flow import FlowModel, clock_text
 
@@ -28,7 +30,7 @@ class BoardColors:
 
 def pen_text(p, rect, text, color, size, bold=False, align=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter):
     font = p.font()
-    font.setPixelSize(size)
+    font.setPixelSize(scale_font_size(size))
     font.setBold(bold)
     p.setFont(font)
     p.setPen(QColor(color))
@@ -39,9 +41,10 @@ def pen_text(p, rect, text, color, size, bold=False, align=Qt.AlignmentFlag.Alig
 
 def pill(p, x, y, text, color, height=22):
     font = p.font()
-    font.setPixelSize(11)
+    font.setPixelSize(scale_font_size(11))
     font.setBold(True)
-    width = QFontMetrics(font).horizontalAdvance(text) + 16
+    height = scale_font_size(height)
+    width = QFontMetrics(font).horizontalAdvance(text) + scale_font_size(16)
     box = QRectF(x - width / 2, y - height / 2, width, height)
     wash = QColor(color)
     wash.setAlpha(25)
@@ -56,8 +59,25 @@ class BoardHeader(QHeaderView):
         super().__init__(Qt.Orientation.Horizontal, view)
         self.board = board
         self.lanes = lanes
-        self.setFixedHeight(52 if lanes else 38)
-        self.setMinimumSectionSize(56)
+        self.refresh_font_size()
+
+    def refresh_font_size(self):
+        """表头高度随全局字号缩放（refresh_theme 里字号变化时重调）。"""
+        height = scale_font_size(52 if self.lanes else 38)
+        if self.minimumHeight() != height or self.maximumHeight() != height:
+            self.setFixedHeight(height)
+        self.setMinimumSectionSize(scale_font_size(56))
+
+    def event(self, e):
+        """成员名被列宽截断时，悬停显示完整名字与窗口 id。"""
+        if e.type() == QEvent.ToolTip and self.lanes:
+            col = self.logicalIndexAt(e.pos())
+            model = self.model()
+            label = (model.headerData(col, Qt.Orientation.Horizontal) or "") if model is not None and col >= 2 else ""
+            if label:
+                QToolTip.showText(e.globalPos(), label.replace("\n", " · "), self)
+                return True
+        return super().event(e)
 
     def paintSection(self, painter, rect, logicalIndex):
         p, col = painter, logicalIndex
@@ -74,10 +94,26 @@ class BoardHeader(QHeaderView):
         if self.lanes and col >= 2:
             role, _, window = label.partition("\n")
             color = c.roles[(col - 2) % len(c.roles)]
-            pen_text(p, box.adjusted(3, 4, -3, -18), role, color, 13, True, Qt.AlignmentFlag.AlignCenter)
-            pen_text(p, box.adjusted(3, 25, -3, -3), window, c.muted, 10, align=Qt.AlignmentFlag.AlignCenter)
+            half = box.height() / 2
+            pen_text(
+                p,
+                QRectF(box.left(), box.top(), box.width(), half),
+                role,
+                color,
+                13,
+                True,
+                Qt.AlignmentFlag.AlignCenter,
+            )
+            pen_text(
+                p,
+                QRectF(box.left(), box.top() + half, box.width(), half),
+                window,
+                c.muted,
+                10,
+                align=Qt.AlignmentFlag.AlignCenter,
+            )
         else:
-            pen_text(p, box.adjusted(12, 0, -4, 0), label, c.muted, 11, True)
+            pen_text(p, box.adjusted(scale_font_size(12), 0, -4, 0), label, c.muted, 11, True)
         p.setPen(QColor(c.line))
         p.drawLine(rect.bottomLeft(), rect.bottomRight())
         p.restore()
@@ -108,7 +144,7 @@ class LaneView(QTableView):
         c = self.board.colors
         p = QPainter(viewport)
         p.setRenderHint(QPainter.Antialiasing)
-        for col, left, size, top, bottom, rows, ended in bands:
+        for col, left, size, top, bottom, _rows, ended in bands:
             color = QColor(c.roles[(col - 2) % len(c.roles)])
             wash, edge = QColor(color), QColor(color)
             wash.setAlpha(9)
@@ -123,15 +159,6 @@ class LaneView(QTableView):
             p.setPen(Qt.PenStyle.NoPen)
             for y in (box.top(), box.bottom()):
                 p.drawEllipse(QPointF(box.center().x(), y), 2.4, 2.4)
-            if box.height() >= 30:
-                pen_text(
-                    p,
-                    QRectF(box.left(), box.top() + 2, box.width(), 11),
-                    f"{rows} 行",
-                    color.name(),
-                    9,
-                    align=Qt.AlignmentFlag.AlignCenter,
-                )
         p.end()
 
     def _bands(self, model, spans, header, viewport):
@@ -201,7 +228,7 @@ class BoardDelegate(QStyledItemDelegate):
             raw = str(index.data() or "")
             title = " ".join(raw[:160].split())
             font = option.font
-            font.setPixelSize(12 if self.lanes else 13)
+            font.setPixelSize(scale_font_size(12 if self.lanes else 13))
             font.setBold(not self.lanes)
             metrics = QFontMetrics(font)
             if metrics.horizontalAdvance(title) > option.rect.width() - 17 or len(raw) > 160:
@@ -231,12 +258,13 @@ class BoardDelegate(QStyledItemDelegate):
             self._flow_cell(p, box, index, c)
         else:
             value = index.data() or ""
+            pad = scale_font_size(35)
             if col == 1:
-                pill(p, box.left() + 35, box.center().y(), value, c.status.get(value, c.muted))
+                pill(p, box.left() + pad, box.center().y(), value, c.status.get(value, c.muted))
             else:
                 pen_text(
                     p,
-                    box.adjusted(12, 0, -5, 0),
+                    box.adjusted(scale_font_size(12), 0, -scale_font_size(5), 0),
                     value,
                     c.ink if col == 0 else c.muted,
                     13 if col == 0 else 12,
@@ -248,10 +276,16 @@ class BoardDelegate(QStyledItemDelegate):
         model, col = index.model(), index.column()
         e = model.events[index.row()]
         if col == 0:
-            pen_text(p, box.adjusted(12, 0, -3, 0), clock_text(e.at)[-8:], c.muted, 11)
+            pen_text(p, box.adjusted(scale_font_size(12), 0, -3, 0), clock_text(e.at)[-8:], c.muted, 11)
             return
         if col == 1:
-            pen_text(p, box.adjusted(12, 0, -5, 0), e.subject, c.ink if e.step == 0 else c.muted, 12)
+            pen_text(
+                p,
+                box.adjusted(scale_font_size(12), 0, -scale_font_size(5), 0),
+                e.subject,
+                c.ink if e.step == 0 else c.muted,
+                12,
+            )
             return
         start, end = model.columns[e.source], model.columns[e.target]
         x, mid = box.center().x(), box.center().y()

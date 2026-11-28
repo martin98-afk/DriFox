@@ -3,10 +3,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from html import escape
 from typing import cast
-import sys
 
 from PyQt5.QtCore import Qt, QTimer
-from PyQt5.QtGui import QColor, QFont, QPalette
+from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPalette
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -24,7 +23,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from app.plugins.sdk import Colors, caps_for
+from app.plugins.sdk import Colors, caps_for, font_size_css, global_font_family, scale_font_size
 
 from .appearance import BoardColors, BoardDelegate, BoardHeader, LaneView
 from .flow import MAIL_STATES, STATES, FlowModel, TimelineReader, clock_text
@@ -58,9 +57,9 @@ class TeamBoard(QWidget):
         self._event_key = self._restore.get("event")
         self.setObjectName("teamBoard")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        if sys.platform == "win32":
-            self.setFont(QFont("Microsoft YaHei UI"))
         self.colors = BoardColors(False)
+        self._font_px = 0  # 已应用的基础字号；只有它变化才重算行高与列宽
+        self._lane_layout = None  # 泳道列宽缓存 (n, avail, time, subject)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 16, 20, 12)
@@ -125,11 +124,8 @@ class TeamBoard(QWidget):
             vertical = view.verticalHeader()
             assert vertical is not None
             vertical.hide()
-            vertical.setDefaultSectionSize(42)
             self.tabs.addWidget(view)
         cast(BoardHeader, self.table.horizontalHeader()).setSectionResizeMode(0, QHeaderView.Stretch)
-        for col, width in enumerate((90, 64, 88, 88, 122), 1):
-            self.table.setColumnWidth(col, width)
         self.tabs.setCurrentIndex(self._restore.get("tab", 0))
         self.nav_buttons[self.tabs.currentIndex()].setChecked(True)
         self.detail = QTextBrowser()
@@ -151,8 +147,6 @@ class TeamBoard(QWidget):
         selection = self.flow.selectionModel()
         assert selection is not None
         selection.currentRowChanged.connect(self._pick_event)
-        self.flow.setColumnWidth(0, 86)
-        self.flow.setColumnWidth(1, 218)
         self._sync_filters()
         self.refresh_theme()
 
@@ -205,24 +199,102 @@ class TeamBoard(QWidget):
             ),
         }
 
+    _COLUMN_WIDTHS = (90, 64, 88, 88, 122)
+    _LANE_WIDTHS = (76, 200)
+    _LANE_MIN = 120  # 成员再多也不把泳道压到读不出名字，塞不下就横向滚动
+
+    def _apply_font(self):
+        """跟随全局界面字体族与字号：先设字体再重建 QSS，QSS 才能拿到新 font 作基准。"""
+        font = QFont(global_font_family())
+        font.setPixelSize(scale_font_size(13))
+        self.setFont(font)
+
+    def _apply_metrics(self):
+        """行高 / 列宽 / 表头高度随字号缩放；字号未变时跳过，不覆盖用户拖过的列宽。"""
+        px = scale_font_size(14)
+        if px == self._font_px:
+            return
+        self._font_px = px
+        for view in (self.table, self.flow):
+            vertical = view.verticalHeader()
+            if vertical is not None:
+                vertical.setDefaultSectionSize(scale_font_size(42))
+            header = view.horizontalHeader()
+            if isinstance(header, BoardHeader):
+                header.refresh_font_size()
+        for col, width in enumerate(self._COLUMN_WIDTHS, 1):
+            self.table.setColumnWidth(col, scale_font_size(width))
+        for col, width in enumerate(self._LANE_WIDTHS):
+            self.flow.setColumnWidth(col, scale_font_size(width))
+        self._layout_lanes()
+
+    def _layout_lanes(self):
+        """泳道列宽：空间够就铺满；不够按最长名字放宽，再挤就横向滚动而不是把名字截成缩写。"""
+        n = len(self.flow_model.columns)
+        header = self.flow.horizontalHeader()
+        if header is None:
+            return
+        time_width = self.flow.columnWidth(0)
+        subject_width = self.flow.columnWidth(1)
+        font = header.font()
+        viewport = self.flow.viewport()
+        if viewport is None:
+            return
+        # 预留 8px 给垂直滚动条，避免刚好卡在临界时多出一条横向滚动条
+        avail = viewport.width() - time_width - subject_width - 8
+        key = (n, avail, time_width, subject_width, font.pixelSize(), tuple(self.flow_model.lanes.values()))
+        if n <= 0 or avail <= 0 or key == self._lane_layout:
+            return
+        self._lane_layout = key
+        metrics = QFontMetrics(font)
+        needed = max((metrics.horizontalAdvance(name) for name in self.flow_model.lanes.values()), default=0)
+        room = avail // n
+        if room >= scale_font_size(self._LANE_MIN):
+            each = room  # 空间够：铺满，避免右侧留空
+        else:
+            # 空间不够：按最长名字放宽（封顶 150），再挤就横向滚动，不去压名字
+            each = max(scale_font_size(self._LANE_MIN), min(needed + scale_font_size(16), scale_font_size(150)))
+        for col in range(2, n + 2):
+            header.setSectionResizeMode(col, QHeaderView.Interactive)
+            self.flow.setColumnWidth(col, each)
+
+    def _near_bottom(self):
+        """滚轮停在底部附近（一行以内）就算贴底，后续更新继续跟随。"""
+        bar = self.flow.verticalScrollBar()
+        return bar is not None and bar.value() >= bar.maximum() - max(24, scale_font_size(42))
+
+    def _scroll_to_bottom(self):
+        try:
+            bar = self.flow.verticalScrollBar()
+            if bar is None:
+                return
+            bar.setValue(bar.maximum())
+        except RuntimeError:
+            pass  # 控件已销毁
+
     def refresh_theme(self):
         c = self.colors = BoardColors(QColor(Colors.CONTENT_BG).lightness() < 128)
         palette = self.palette()
         palette.setColor(QPalette.Base, QColor(c.surface))
         palette.setColor(QPalette.Text, QColor(c.ink))
         self.setPalette(palette)
+        self._apply_font()
+        self._apply_metrics()
+        font = f"font-family: '{global_font_family()}';"
         self.setStyleSheet(
-            f"QWidget#teamBoard {{ background: {c.canvas}; }}"
-            f"QLabel#teamName {{ font-size: 21px; font-weight: 650; color: {c.ink}; }}"
-            f"QLabel#summary, QLabel#empty {{ font-size: 12px; color: {c.muted}; }}"
-            f"QPushButton {{ font-size: 12px; border: none; border-radius: 8px; padding: 6px 10px;"
+            f"QWidget#teamBoard {{ background: {c.canvas}; {font} }}"
+            f"QLabel#teamName {{ {font_size_css(21)} {font} font-weight: 650; color: {c.ink}; }}"
+            f"QLabel#summary, QLabel#empty {{ {font_size_css(12)} {font} color: {c.muted}; }}"
+            f"QPushButton {{ {font_size_css(12)} {font} border: none; border-radius: 8px;"
+            f"padding: {scale_font_size(6)}px {scale_font_size(10)}px;"
             f"color: {c.muted}; background: transparent; }}"
             f"QPushButton:hover {{ background: {c.tint}; color: {c.ink}; }}"
             f"QPushButton#nav:checked {{ background: {c.ink}; color: {c.surface}; font-weight: 600; }}"
             f"QPushButton#filter:checked {{ color: {c.roles[0]}; background: {c.selected}; font-weight: 600; }}"
-            f"QTableView, QTextBrowser {{ background: {c.surface}; color: {c.ink}; border: 1px solid {c.line};"
+            f"QTableView, QTextBrowser {{ background: {c.surface}; color: {c.ink}; {font} border: 1px solid {c.line};"
             "border-radius: 10px; padding: 4px; }"
-            f"QToolTip {{ background: {c.ink}; color: {c.surface}; border: 0; padding: 4px 8px; font-size: 12px; }}"
+            f"QToolTip {{ background: {c.ink}; color: {c.surface}; border: 0; padding: 4px 8px;"
+            f"{font_size_css(12)} {font} }}"
             f"QHeaderView, QHeaderView::section {{ background: {c.surface}; border: none; }}"
             f"QScrollBar:vertical {{ background: transparent; width: 8px; margin: 2px; }}"
             f"QScrollBar:horizontal {{ background: transparent; height: 8px; margin: 2px; }}"
@@ -238,6 +310,10 @@ class TeamBoard(QWidget):
         super().showEvent(a0)
         self._poll()
         self._timer.start()
+
+    def resizeEvent(self, a0):
+        super().resizeEvent(a0)
+        self._layout_lanes()
 
     def hideEvent(self, a0):
         self._timer.stop()
@@ -294,28 +370,30 @@ class TeamBoard(QWidget):
 
     def _restore_scroll(self):
         if self.tabs.currentIndex() != self._restore.get("tab", 0):
-            return
+            return False
         scroll = self._restore.pop("scroll", None)
-        if scroll:
-            view = self.tabs.currentWidget()
-            view.horizontalScrollBar().setValue(scroll[0])
-            view.verticalScrollBar().setValue(scroll[1])
+        if not scroll:
+            return False
+        view = self.tabs.currentWidget()
+        view.horizontalScrollBar().setValue(scroll[0])
+        view.verticalScrollBar().setValue(scroll[1])
+        return True
 
     def _accept(self, update):
+        follow = self._near_bottom()
         lanes, reset, replace, changed, self._has_older = update
         self.older_button.setEnabled(True)
         self.older_button.setVisible(bool(self.tabs.currentIndex()) and self._has_older)
-        old_columns = self.flow_model.columnCount()
         key = self._event_key
         if self.flow_model.apply(lanes, reset, replace, changed):
-            header = cast(BoardHeader, self.flow.horizontalHeader())
-            for col in range(old_columns, self.flow_model.columnCount()):
-                header.setSectionResizeMode(col, QHeaderView.Stretch)
+            self._layout_lanes()
             if not self.flow.currentIndex().isValid() and self.flow_model.events:
                 row = next((i for i, e in enumerate(self.flow_model.events) if (e.mail_id, e.step) == key), 0)
                 self.flow.selectRow(row)
             self._show_detail()
-            self._restore_scroll()
+            restored = self._restore_scroll()
+            if follow and not restored:
+                QTimer.singleShot(0, self._scroll_to_bottom)
         self.empty_labels[1].setText("成员之间的消息会显示在这里")
         self.empty_labels[1].setVisible(not self.flow_model.events)
         if self._has_older and not any(changed.values()) and (reset or replace or not self.flow_model.mails):
@@ -415,12 +493,17 @@ class TeamBoard(QWidget):
             self.detail.clear()
             return
         c = self.colors
+        family = global_font_family()
         parts = [
-            f'<div style="font-size:15px;font-weight:600;color:{c.ink}">{escape(heading)}</div>',
-            f'<p style="color:{c.muted};font-size:12px">{escape(meta)}</p>',
+            f'<div style="font-size:{scale_font_size(15)}px;font-weight:600;color:{c.ink}">{escape(heading)}</div>',
+            f'<p style="color:{c.muted};font-size:{scale_font_size(12)}px">{escape(meta)}</p>',
         ]
         if body and body != heading:
             parts.append(escape(body).replace("\n", "<br>"))
         if result and result != body:
             parts.append("<p><b>处理结果</b><br>" + escape(result).replace("\n", "<br>") + "</p>")
-        self.detail.setHtml(f'<body style="color:{c.ink};font-size:13px">' + "".join(parts) + "</body>")
+        self.detail.setHtml(
+            f"<body style=\"color:{c.ink};font-size:{scale_font_size(13)}px;font-family:'{family}'\">"
+            + "".join(parts)
+            + "</body>"
+        )
