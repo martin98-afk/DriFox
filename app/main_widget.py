@@ -15350,6 +15350,48 @@ class OpenAIChatToolWindow(ToolWindow):
         memory_governor._gc_hook_pending = True
         QTimer.singleShot(150, memory_governor._run_gc_hook)
 
+    def _defer_destroy_enabled(self) -> bool:
+        """[T-018] 销毁链延后开关：**默认关**（=1 启用）。
+
+        默认关的原因：收益（setParent 24.4ms/12 卡）只在真实历史面板切换路径上
+        可测，当前 driver 构造不出「大会话 + 滚动 + 切换 + 池命中率」的对照场景，
+        未经实测的销毁时机变化不应默认生效。explore/review 用真实路径验证
+        pool acquire/hit/miss 与白块时长后再决定是否翻转默认值。
+        """
+        try:
+            return str(os.environ.get("DRIFOX_SWITCH_DEFER_DESTROY", "0")).strip() == "1"
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _finish_destroy_after_reveal(self, items: list) -> None:
+        """[T-018] 下一帧完成脱树 + deleteLater + DeferredDelete 消费。
+
+        这些 widget 已被 cleanup/hide/removeWidget，只等销毁；延后一帧不影响
+        视觉（它们已不在布局里），但把 setParent 的原生 HWND 操作挪出了切换帧。
+        sendPostedEvents 仍在这里调用：renderer 退出依赖它，切完一帧内完成
+        与旧行为在时间上只差一帧。
+        """
+        if not items:
+            return
+
+        def _run() -> None:
+            from PyQt5.QtCore import QCoreApplication
+
+            for w in items:
+                try:
+                    if sip.isdeleted(w):
+                        continue
+                    w.setParent(None)
+                    w.deleteLater()
+                except (RuntimeError, AttributeError):
+                    continue
+            try:
+                QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+            except Exception:  # noqa: BLE001
+                pass
+
+        QTimer.singleShot(0, _run)
+
     def _clear_chat_area(self, delete_widgets: bool = True):
         # [首屏一次显示] 聊天区整体清空 = 当前等待已无意义（会话删除/清空/切换），
         # 立刻撤罩，避免残留一轮等待在空聊天区上超时后才揭开。
@@ -15403,6 +15445,11 @@ class OpenAIChatToolWindow(ToolWindow):
         # 焦点链自动转移 + 滚动区 scrollContentsBy 自动滚动（视口瞬跳，见
         # ui_helpers._detach_focus_from_widgets 注释）
         _detach_focus_from_widgets(widgets)
+        # [T-018] 销毁链延后：setParent(None) 在 QWebEngineView 上是 1.11ms/卡
+        # （plan 实测 12 卡 24.4ms），是清空段真正主头。cleanup 必须留在切换帧
+        # （内含 detach_viewer 池化归还，延后会让新卡 miss 池 → 新建 Chromium
+        # 100-500ms）；只有 setParent + deleteLater 推迟到下一帧。
+        deferred_destroy: list = []
         for widget in widgets:
             if delete_widgets:
                 # cleanup 释放 WebEngine renderer（viewer.cleanup → setHtml("")）；
@@ -15417,13 +15464,19 @@ class OpenAIChatToolWindow(ToolWindow):
                         pass
                 widget.hide()
                 self.chat_layout.removeWidget(widget)
-                try:
-                    widget.setParent(None)
-                except Exception:
-                    pass
-                widget.deleteLater()
+                if self._defer_destroy_enabled():
+                    # 已 hide + 摘布局，视觉上已不可见；脱树/销毁推迟一帧
+                    deferred_destroy.append(widget)
+                else:
+                    try:
+                        widget.setParent(None)
+                    except Exception:
+                        pass
+                    widget.deleteLater()
             else:
                 widget.hide()
+        if deferred_destroy:
+            self._finish_destroy_after_reveal(deferred_destroy)
         # 清理全局 LRU 渲染缓存
         if delete_widgets:
             clear_global_render_cache()
@@ -18795,21 +18848,48 @@ class OpenAIChatToolWindow(ToolWindow):
         self._last_question_edge_key = key
 
     def _jump_to_history_question(self, index: int):
-        # 时间线会合并连续提问，但列表逐条展示；定位使用真实用户批次。
-        users = (i for i, batch in enumerate(self._message_batch) if batch and batch[0].get("role") == "user")
-        for row, batch_idx in enumerate(users):
-            if row == index:
-                if not self._locate_and_scroll_to_batch(batch_idx):
-                    self._scroll_to_target_node_index(index, batch_idx)
-                return
+        """刻度点击 → 定位到第 index 个真实用户批次。
 
-        # 新发送的用户卡先入布局，再由消息回调补齐批次；空槽不能当历史批次跳转。
-        for pos in range(self.chat_layout.count() - 1, -1, -1):
-            card = self.chat_layout.itemAt(pos).widget()
-            if (getattr(card, "_question_live_round", None) == index
-                    and getattr(card, "role", None) == "user" and not card.isHidden()):
-                self._start_question_card_jump(card)
-                return
+        🐛 旧实现两段查找落空后直接 return，无日志无兜底 —— 用户表现为
+        「点击刻度没反应」。刻度按 session.messages 计行，批次由
+        `_sync_batch_structures` 在发送/流式完成时同步，两条序列一旦有一拍
+        不同步，index 就越界。未命中时先按 session 重建批次结构再试一次，
+        仍失败则留下 warning，不再是无日志黑洞。
+
+        ⚠️ 查找逻辑用局部函数而不是拆成新方法：本方法被大量
+        ``SimpleNamespace`` / ``__new__`` 桩实例直接调用（只挂了少数方法），
+        新增 self 方法会 AttributeError。
+        """
+
+        def locate() -> bool:
+            # 时间线会合并连续提问，但列表逐条展示；定位使用真实用户批次。
+            users = (i for i, batch in enumerate(self._message_batch) if batch and batch[0].get("role") == "user")
+            for row, batch_idx in enumerate(users):
+                if row == index:
+                    if not self._locate_and_scroll_to_batch(batch_idx):
+                        self._scroll_to_target_node_index(index, batch_idx)
+                    return True
+
+            # 新发送的用户卡先入布局，再由消息回调补齐批次；空槽不能当历史批次跳转。
+            for pos in range(self.chat_layout.count() - 1, -1, -1):
+                card = self.chat_layout.itemAt(pos).widget()
+                if (getattr(card, "_question_live_round", None) == index
+                        and getattr(card, "role", None) == "user" and not card.isHidden()):
+                    self._start_question_card_jump(card)
+                    return True
+            return False
+
+        if locate():
+            return
+        self._sync_batch_structures()
+        if locate():
+            logger.info(f"[QuestionEdge] jump row={index} 在重建批次结构后命中")
+            return
+        logger.warning(
+            f"[QuestionEdge] jump row={index} 未命中任何批次："
+            f"batches={len(self._message_batch)}, "
+            f"rows={len(getattr(getattr(self, '_question_edge', None), 'rows', None) or ())}"
+        )
 
     def _on_node_preview_clicked(self, index: int):
         """
