@@ -125,6 +125,19 @@ from app.utils.session_preview import format_relative_time
 from app.utils.scroll_tuning import is_scroll_active, scroll_wheel_to
 from app.widgets.simple_hover_tooltip import install_hover_tooltip
 
+# [T-010] 高度提交合并开关：1 = 流式/落高期走 HeightCommitBatch 帧级合并
+# （同帧多次上报收敛为每帧最多一次 setFixedHeight）；**默认 0（关闭）**，
+# 因为端到端收益未证实：单卡流式上报间隔通常 > 1 帧，合并不减少次数，
+# 反而多一帧延迟。开启后可显式验证「同帧多卡上报」场景的收益。
+def _height_commit_batch_enabled() -> bool:
+    import os
+
+    try:
+        return str(os.environ.get("DRIFOX_HEIGHT_COMMIT_BATCH", "0")).strip() == "1"
+    except Exception:  # noqa: BLE001
+        return False
+
+
 # 渲染管线与查看器已拆分至独立模块；此处 re-export 保持既有 import 路径兼容。
 from app.widgets.card_render_core import (
     AUTO_SCROLL_THRESHOLD,
@@ -258,7 +271,9 @@ def user_bubble_target_width(container_width: int) -> int:
     ``setFixedHeight`` → 宿主锚定补偿，一整套二次收敛，即用户报告的
     「松手后跳一下才稳定」。现收敛到本函数，调用点不得再自行算 margin。
     """
-    return max(320, int(container_width) - max(24, int(container_width * 0.25)))
+    # 4px = sync_width 的 4px 量化粒度最小可行宽；不再保 320，
+    # 对话区被拖窄时气泡跟随视口收缩而不是溢出可视区。
+    return max(4, int(container_width) - max(24, int(container_width * 0.25)))
 
 
 def _stream_boundary_tail(block: dict, limit: int = 128) -> str:
@@ -3684,6 +3699,13 @@ class MessageCard(SimpleCardWidget):
         batch = getattr(self, "_height_batch", None)
         if batch is None:
             batch = self._resolve_height_batch()
+        if batch is not None and not batch.active:
+            # [T-010] 流式/落高期真正走合并批：首次上报即开批，随后的高频上报
+            # 由 flush 合并为「每帧最多一次 setFixedHeight」；150ms 无新上报时
+            # 空闲计时器自动 end，回到直写路径（非流式离散事件不受影响）。
+            # 开关 DRIFOX_HEIGHT_COMMIT_BATCH=0 恢复旧行为（逐拍直写）。
+            if _height_commit_batch_enabled():
+                batch.begin()
         if batch is not None and batch.active:
             batch.submit(self, height)
             return
@@ -3799,7 +3821,7 @@ class MessageCard(SimpleCardWidget):
                 # 与 main_widget 共用唯一口径（见 user_bubble_target_width 注释）
                 target_width = user_bubble_target_width(parent_width)
             else:
-                target_width = max(320, parent_width - 20)
+                target_width = max(4, parent_width - 20)
 
         # [UX] 宽度量化到 4px 网格：连续拖拽时目标宽度几乎每帧变化，
         # 量化后 Chromium 重排次数约减半（视觉差异不可见），并让
