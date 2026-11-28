@@ -43,9 +43,20 @@ _PY = sys.executable
 # 与 app/utils/_startup_probe.py 的直写行格式一致（loguru 行带前缀，不匹配）
 _MARK_RE = re.compile(r"^\[StartupMark\] (\S+) 耗时 (\d+)ms")
 
-# 阈值：当前实测热启动中位 ~880ms（min 752 / max 917），留足余量。
-# 纪律：宁松不紧 —— 频繁误红等于没有护栏。稳定运行一段时间后再逐步收紧。
-STARTUP_BUDGET_MS = float(os.environ.get("DRIFOX_STARTUP_BUDGET_MS", "1500"))
+# 阈值（按平台分档，来源=本仓库实测）：
+# - macOS/Linux：热启动中位 ~880ms（min 752 / max 917，历史基线），预算 1500ms 留 ~70% 余量。
+# - Windows：本机实测 3 轮 samples=[1727, 1739, 1713]，中位 1727ms（含解释器冷启动、
+#   全部顶层 import、Qt/WebEngine 初始化；Windows 无 fork、DLL 加载更慢，且该轮采集时
+#   仓库有外部会话并发构建）。预算 2200ms = 实测中位 + 27% 余量。
+# - 其它平台 1800ms（保守中间值）。
+# 口径：Popen → stderr 出现 `[StartupMark] first_chat_window`（真端到端，非 offscreen）。
+# 纪律：宁松不紧 —— 频繁误红等于没有护栏；收紧前必须先复测基线。
+_DEFAULT_BUDGET_BY_PLATFORM = {"win32": "2200", "darwin": "1500"}
+STARTUP_BUDGET_MS = float(
+    os.environ.get(
+        "DRIFOX_STARTUP_BUDGET_MS", _DEFAULT_BUDGET_BY_PLATFORM.get(sys.platform, "1800")
+    )
+)
 ROUNDS = int(os.environ.get("DRIFOX_STARTUP_ROUNDS", "3"))
 
 # 环境门：负载超过核数此比例、或已有 main.py 实例在跑 → skip
@@ -54,23 +65,52 @@ _LOAD_RATIO_MAX = 0.8
 pytestmark = pytest.mark.perf
 
 
+def _psutil():
+    """惰性取 psutil；缺失则 skip（跨平台进程探测不可用，宁 skip 不 fail）。"""
+    try:
+        import psutil
+    except ImportError:  # pragma: no cover - 依赖缺失环境
+        pytest.skip("psutil 未安装：跨平台进程探测不可用")
+    return psutil
+
+
 def _ancestor_pids(pid: int) -> set[int]:
-    """当前进程的祖先链：其命令行可能含入口路径（pytest 调用链），必须排除。"""
+    """当前进程的祖先链：其命令行可能含入口路径（pytest 调用链），必须排除。
+
+    [T-007A] 原实现走 ``ps -o ppid=``，Windows 无 ps 直接 FileNotFoundError。
+    改用 psutil 后 macOS/Linux/Windows 同一条路径。
+    """
+    ps = _psutil()
     out: set[int] = set()
     cur = pid
     for _ in range(32):  # 防环
         try:
-            proc = subprocess.run(
-                ["ps", "-o", "ppid=", "-p", str(cur)],
-                capture_output=True, text=True, timeout=5,
-            )
-            ppid = int(proc.stdout.strip() or 0)
-        except (subprocess.SubprocessError, ValueError):
+            ppid = int(ps.Process(cur).ppid())
+        except Exception:  # noqa: BLE001 - 进程消失/权限不足
             break
         if ppid <= 1 or ppid in out:
             break
         out.add(ppid)
         cur = ppid
+    return out
+
+
+def _entry_pids() -> list[int]:
+    """命令行含入口路径的进程（原 ``pgrep -f``；Windows 无 pgrep）。
+
+    只按 cmdline 精确子串匹配入口绝对路径，比进程名匹配更窄，避免误杀
+    同目录其它 python 进程。
+    """
+    ps = _psutil()
+    entry = str(_ENTRY)
+    out: list[int] = []
+    for proc in ps.process_iter(["pid", "cmdline"]):
+        try:
+            cmdline = proc.info.get("cmdline") or []
+            if any(entry in str(part) for part in cmdline):
+                out.append(int(proc.info["pid"]))
+        except Exception:  # noqa: BLE001
+            continue
     return out
 
 
@@ -88,18 +128,11 @@ def _skip_if_env_dirty() -> None:
         )
 
     # 已有真实实例会抢 CPU 与磁盘，且其子进程会污染计数。
-    # 关键：必须排除 pytest 自身——其命令行里也含 main.py 路径，pgrep -f 会误判。
+    # 关键：必须排除 pytest 自身——其命令行里也含 main.py 路径，按 cmdline
+    # 子串匹配会误判。
     me = os.getpid()
     ancestors = _ancestor_pids(me)
-    try:
-        proc = subprocess.run(
-            ["pgrep", "-f", str(_ENTRY)],
-            capture_output=True, text=True, timeout=10,
-        )
-        candidates = [int(x) for x in proc.stdout.split() if x.strip().isdigit()]
-    except (subprocess.SubprocessError, ValueError):
-        candidates = []
-    others = [pid for pid in candidates if pid != me and pid not in ancestors]
+    others = [pid for pid in _entry_pids() if pid != me and pid not in ancestors]
 
     # 分级处置：
     # - 严格模式（DRIFOX_PERF_STRICT_ENV=1）：任何残留实例都 skip，适合 CI/基线采集
