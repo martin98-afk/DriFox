@@ -85,11 +85,10 @@ class BoardHeader(QHeaderView):
 class LaneView(QTableView):
     """泳道视图：单元格逐格裁剪，画不出跨行图形，处理时段条在这里叠加绘制。
 
-    每条时段是一条罩住「开始处理 → 结束」行的竖向胶囊，长度即这段占用的消息行数；
-    未结束的时段延伸到可见最后一行并用虚线表示。
+    每个泳道画一条罩住处理区间的竖框，长度即这段占用的消息行数。同一泳道里
+    并发处理的几封邮件没有先后之分、最终都会结束，所以按行区间取并集画一条，
+    不横向叠成多层。未结束的时段用虚线表示。
     """
-
-    SLOTS = 3
 
     def __init__(self, board, parent=None):
         super().__init__(parent)
@@ -109,17 +108,16 @@ class LaneView(QTableView):
         c = self.board.colors
         p = QPainter(viewport)
         p.setRenderHint(QPainter.Antialiasing)
-        for span, col, left, size, top, bottom, slot in bands:
+        for col, left, size, top, bottom, rows, ended in bands:
             color = QColor(c.roles[(col - 2) % len(c.roles)])
             wash, edge = QColor(color), QColor(color)
             wash.setAlpha(9)
-            edge.setAlpha(150 if span.ended else 120)
-            inset = 6 + slot * 10
-            box = QRectF(left + inset, top + 2, size - inset * 2, bottom - top - 4)
+            edge.setAlpha(150 if ended else 120)
+            box = QRectF(left + 6, top + 2, size - 12, bottom - top - 4)
             if box.width() < 20 or box.height() < 8:
                 continue
             p.setBrush(wash)
-            p.setPen(QPen(edge, 1.2, Qt.PenStyle.SolidLine if span.ended else Qt.PenStyle.DashLine))
+            p.setPen(QPen(edge, 1.2, Qt.PenStyle.SolidLine if ended else Qt.PenStyle.DashLine))
             p.drawRoundedRect(box, 9, 9)
             p.setBrush(edge)
             p.setPen(Qt.PenStyle.NoPen)
@@ -129,7 +127,7 @@ class LaneView(QTableView):
                 pen_text(
                     p,
                     QRectF(box.left(), box.top() + 2, box.width(), 11),
-                    f"{span.rows} 行",
+                    f"{rows} 行",
                     color.name(),
                     9,
                     align=Qt.AlignmentFlag.AlignCenter,
@@ -137,12 +135,12 @@ class LaneView(QTableView):
         p.end()
 
     def _bands(self, model, spans, header, viewport):
-        """折算成屏幕坐标与横向槽位；滚出视口的部分裁掉，完全不可见则跳过。"""
+        """按泳道把处理时段合并成行区间，再折算屏幕坐标；完全滚出视口则跳过。"""
         height, width = viewport.height(), viewport.width()
         last_row = model.rowCount() - 1
         if last_row < 0:
             return []
-        raw = []
+        groups = {}
         for span in spans:
             col = model.columns.get(span.window)
             if col is None or header.isSectionHidden(col):
@@ -150,25 +148,31 @@ class LaneView(QTableView):
             left, size = header.sectionViewportPosition(col), header.sectionSize(col)
             if left + size <= 0 or left >= width or size < 16:
                 continue
-            last = min(span.last, last_row)
-            top = self.rowViewportPosition(span.first)
-            bottom = self.rowViewportPosition(last) + self.rowHeight(last)
-            top, bottom = max(top, 0), min(bottom, height)
-            if bottom - top < 10:
-                continue
-            raw.append((span, col, left, size, top, bottom))
-        # 同一泳道内纵向重叠的时段占不同横向槽位，避免叠在一条轨道上看不清
-        taken = {}
-        bands = []
-        for span, col, left, size, top, bottom in sorted(raw, key=lambda it: (it[1], it[4], it[5])):
-            used = taken.setdefault(col, [])
-            slot = next(
-                (i for i in range(3) if all(not (top < end and start < bottom) for start, end, s in used if s == i)),
-                0,
+            groups.setdefault(col, (left, size, []))[2].append(
+                (span.first, min(span.last, last_row), bool(span.ended))
             )
-            used.append((top, bottom, slot))
-            bands.append((span, col, left, size, top, bottom, slot))
-        return bands
+        bands = []
+        for col, (left, size, items) in groups.items():
+            for first, last, ended in self._merge(items):
+                top = self.rowViewportPosition(first)
+                bottom = self.rowViewportPosition(last) + self.rowHeight(last)
+                top, bottom = max(top, 0), min(bottom, height)
+                if bottom - top < 10:
+                    continue
+                bands.append((col, left, size, top, bottom, last - first + 1, ended))
+        return sorted(bands, key=lambda band: band[0])
+
+    @staticmethod
+    def _merge(items):
+        """行区间取并集：重叠或首尾相接的时段算同一段，全部结束才算已结束。"""
+        merged = []
+        for first, last, ended in sorted(items):
+            if merged and first <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], last)
+                merged[-1][2] = merged[-1][2] and ended
+            else:
+                merged.append([first, last, ended])
+        return merged
 
 class BoardDelegate(QStyledItemDelegate):
     def __init__(self, board, view, lanes=False):
