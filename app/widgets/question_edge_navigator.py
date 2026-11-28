@@ -132,7 +132,17 @@ class _Rail(_Surface):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self.nav.choose(self.row_at(event.pos()))
+            row = self.row_at(event.pos())
+            logger.debug(
+                f"[QuestionEdge] click pos={event.pos().x()},{event.pos().y()} row={row} "
+                f"rows={len(self.nav.rows)} slots={self.nav.count_visible()} "
+                f"opened={self.nav.opened} progress={self.nav.progress:.2f} rail={self.width()}x{self.height()}"
+            )
+            # 消费点击：默认实现 ignore 会把事件继续冒泡给主窗口
+            event.accept()
+            self.nav.choose(row)
+            return
+        super().mousePressEvent(event)
 
     def wheelEvent(self, event):
         nav = self.nav
@@ -499,13 +509,22 @@ class QuestionEdgeNavigator(QWidget):
             self._slide(0.0)
 
     def _leave(self):
-        if not any(w.isVisible() and w.geometry().contains(QCursor.pos()) for w in (self.surface, self.preview)):
+        # ⚠️ geometry() 是父窗口坐标，QCursor.pos() 是全局坐标：两者直接比较时
+        # 只有主窗口恰好在屏幕 (0,0) 才成立，其余情况恒判「在外部」而提前收起。
+        cursor = QCursor.pos()
+        if not any(
+            w.isVisible() and QRect(w.mapToGlobal(QPoint()), w.size()).contains(cursor)
+            for w in (self.surface, self.preview)
+        ):
             self.collapse()
 
     def choose(self, idx):
         if 0 <= idx < len(self.rows):
+            logger.debug(f"[QuestionEdge] choose row={idx} rows={len(self.rows)}")
             self.collapse()
             self.questionClicked.emit(idx)
+        else:
+            logger.warning(f"[QuestionEdge] choose ignored row={idx} rows={len(self.rows)}")
 
     def keyPressEvent(self, event):
         key = event.key()
