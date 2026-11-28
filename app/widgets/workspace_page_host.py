@@ -15,6 +15,7 @@ class WorkspacePageHost:
     def __init__(self):
         self._tab_window: Optional[Any] = None
         self._team_views: dict[str, tuple[str, str, dict]] = {}
+        self._parked: dict[tuple[str, str, str], tuple] = {}
         self._loaded: Dict[str, Tuple[Any, Any, dict]] = {}  # page_id -> (info, widget, context)
         self._sidebar_item_ids: List[str] = []
         self._derived_tab_ids: List[Tuple[str, str]] = []  # (plugin_name, tab_id) primary_entry 派生
@@ -59,6 +60,9 @@ class WorkspacePageHost:
             info = current_pages.get(page_id)
             if info is None or info is not self._loaded[page_id][0]:
                 self._destroy_page(page_id)
+        for key, (info, _, _) in list(self._parked.items()):
+            if current_pages.get(key[0]) is not info:
+                self._discard_widget(self._parked.pop(key)[1])
         # 3. 注销旧命令（避免被卸载页面残留命令可调用）
         self._unregister_page_commands()
         # 4. 注册新 sidebar 入口（hide_sidebar=True 不进入口）
@@ -151,7 +155,16 @@ class WorkspacePageHost:
                     active = self._tab_window.get_current_window()
                     if active:
                         self._tab_window._content_area.setCurrentWidget(active)
-                self._destroy_page(pid)
+                if context.get("window_id") == wid:
+                    self._destroy_page(pid)
+                else:
+                    key = (pid, context["window_id"], context["team_run_id"])
+                    self._parked[key] = self._loaded.pop(pid)
+                    if len(self._parked) > 2:
+                        self._discard_widget(self._parked.pop(next(iter(self._parked)))[1])
+        for key in list(self._parked):
+            if key[1] == wid and key[2] != run_id:
+                self._discard_widget(self._parked.pop(key)[1])
 
     def show_page(self, page_id: str) -> None:
         """激活页面（首访懒创建）"""
@@ -174,13 +187,21 @@ class WorkspacePageHost:
             state = saved[2] if saved and saved[:2] == (page_id, run_id) else {}
             self._tab_window._show_conversation_view()
             self._team_views[wid] = (page_id, run_id, state)
+            parked = self._parked.pop((page_id, wid, run_id), None)
+            if parked:
+                self._loaded[page_id] = parked
         elif self._team_views:
             active = self._tab_window.get_current_window()
             self.forget_team_view(getattr(active, "_window_id", None))
         if page_id not in self._loaded:
             context = self._tab_window._build_ui_context()
             if team_only:
-                context.update(team_run_id=run_id, window_id=wid, view_state=state)
+                from app.core.team.team_manager import TeamManager
+
+                label = TeamManager.get_instance().get_team_label_by_run(run_id) if run_id else ""
+                if not label or label == run_id:
+                    label = getattr(self._tab_window.get_current_window(), "_team_name", "")
+                context.update(team_run_id=run_id, team_label=label if label != run_id else "", window_id=wid, view_state=state)
             widget = info.widget_class(parent=self._tab_window._content_area, context=context)
             self._tab_window._content_area.addWidget(widget)
             self._loaded[page_id] = (info, widget, context)
@@ -198,14 +219,14 @@ class WorkspacePageHost:
 
     def refresh_theme(self) -> None:
         """保留页面创建时的会话上下文，仅更新外观字段和已加载的控件。"""
-        if not self._loaded or self._tab_window is None:
+        if not (self._loaded or self._parked) or self._tab_window is None:
             return
         from app.utils.theme_style import refresh_page_theme
 
         current = self._tab_window._build_ui_context()
         keys = ("theme_id", "theme_name", "is_dark", "font_family", "font_size", "colors")
         appearance = {key: current[key] for key in keys if key in current}
-        for _info, widget, context in list(self._loaded.values()):
+        for _info, widget, context in [*self._loaded.values(), *self._parked.values()]:
             context.update(appearance)
             refresh_page_theme(widget)
 
@@ -217,6 +238,9 @@ class WorkspacePageHost:
             if info.plugin_name != plugin_name:
                 continue
             self._destroy_page(page_id)
+        for key, (info, _, _) in list(self._parked.items()):
+            if info.plugin_name == plugin_name:
+                self._discard_widget(self._parked.pop(key)[1])
         self.refresh_pages()
 
     # ── 查询（测试/诊断）──
@@ -249,7 +273,9 @@ class WorkspacePageHost:
         pair = self._loaded.pop(page_id, None)
         if pair is None:
             return
-        _info, widget, _ctx = pair
+        self._discard_widget(pair[1])
+
+    def _discard_widget(self, widget):
         try:
             self._tab_window._content_area.removeWidget(widget)
             widget.deleteLater()

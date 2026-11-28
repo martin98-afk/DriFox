@@ -4697,7 +4697,7 @@ class OpenAIChatToolWindow(ToolWindow):
         无参数的 FUNCTION 命令：有处理器时直接执行，无处理器时回退到插入文本。
         无参数的 PROMPT/AGENT 命令：回退到插入 /command 文本，用户按 Enter 后走正常发送流程。
 
-        handler 在运行时解析当前激活的 MainWidget（Tab 模式取 _content_area 当前页），
+        handler 在运行时解析当前激活的 MainWidget（Tab 模式取选中的会话），
         不捕获 self，避免命中被隐藏或已关闭的标签页。
         """
         from PyQt5.QtGui import QKeySequence
@@ -4706,16 +4706,11 @@ class OpenAIChatToolWindow(ToolWindow):
         from app.core.commands.command_manager import CommandManager
 
         def _resolve_target(parent):
-            # 运行时解析当前激活的 MainWidget：Tab 模式取 _content_area 当前页；
-            # 单窗口模式 parent 自身即 MainWidget。不捕获 self，避免命中被隐藏/已关闭标签页。
-            content = getattr(parent, "_content_area", None)
-            if content is not None:
-                w = content.currentWidget()
-                if w is not None:
-                    return w
-            if hasattr(parent, "_execute_command"):
-                return parent
-            return None
+            # 工作区页面与对话共用内容栈，命令始终由当前会话执行。
+            current = getattr(parent, "get_current_window", None)
+            if callable(current):
+                return current()
+            return parent if hasattr(parent, "_execute_command") else None
 
         # 顶层窗口在覆盖层打开时仍可见，确保快捷键持续可触发
         shortcut_parent = self.window() or self
@@ -6622,6 +6617,8 @@ class OpenAIChatToolWindow(ToolWindow):
         tm.mark_mail_running(mail["id"], self._window_id)
 
         task_desc = mail.get("body", mail.get("subject", ""))
+        if mail.get("team_task_id"):
+            task_desc = f"[团队任务 {mail['team_task_id']}]\n{task_desc}"
         from_agent = mail.get("from_agent", "?")
         from_window = mail.get("from_window", "?")
         sender_id = f"{from_agent}@{from_window}"
@@ -6660,6 +6657,8 @@ class OpenAIChatToolWindow(ToolWindow):
         tm.mark_mail_running(mail["id"], self._window_id)
 
         task_desc = mail.get("body", mail.get("subject", ""))
+        if mail.get("team_task_id"):
+            task_desc = f"[团队任务 {mail['team_task_id']}]\n{task_desc}"
         from_agent = mail.get("from_agent", "?")
 
         # 保存邮件上下文（供流完成时清理用）

@@ -276,7 +276,7 @@ def _team_list_members(tool_ctx) -> ToolResult:
     return ToolResult(True, content="\n".join(lines))
 
 
-def _team_send_message(tool_ctx, to_agent, message: str) -> ToolResult:
+def _team_send_message(tool_ctx, to_agent, message: str, task_id: str = "") -> ToolResult:
     """向团队成员发送任务邮件（to_agent: str | list[str]；"*"/["*"]=全队群发）
 
     单目标路径行为不变（向后兼容）；群发走 team.manage.send_task_broadcast
@@ -318,6 +318,9 @@ def _team_send_message(tool_ctx, to_agent, message: str) -> ToolResult:
         is_member = bool(tm.is_team_member(window_id))
     except Exception:
         is_member = False
+    if task_id and not is_member:
+        return ToolResult(False, error="只有团队成员可以关联团队任务")
+    link = {"task_id": task_id} if task_id else {}
     if not is_member:
         from_agent = "user"
 
@@ -431,7 +434,7 @@ def _team_send_message(tool_ctx, to_agent, message: str) -> ToolResult:
             return ToolResult(False, error="团队管理能力不可用（缺少 team.manage 能力声明）")
         targets = [str(t) for t in to_agent] if isinstance(to_agent, list) else None
         text = str(message or "")
-        result = mg.send_task_broadcast(subject=text[:80], body=text, targets=targets, from_window=window_id)
+        result = mg.send_task_broadcast(subject=text[:80], body=text, targets=targets, from_window=window_id, **link)
         sent = result.get("sent", []) or []
         skipped = result.get("skipped", []) or []
         lines = [f"群发完成：成功 {len(sent)} 封，跳过 {len(skipped)} 个目标。"]
@@ -485,6 +488,7 @@ def _team_send_message(tool_ctx, to_agent, message: str) -> ToolResult:
         task_description=message,
         from_run_id=from_run_id,
         to_run_id=to_run_id,
+        **link,
     )
     if mail_id:
         cap_hint = ""
@@ -1017,6 +1021,7 @@ _TEAM_SEND_SCHEMA = {
                     "description": "目标成员。单个成员名为私聊(成员间自由直发；非成员发出时自动经 leader 转交)；数组/[\"*\"] 为群发(* 仅本团队并跳过自己，跨团队请写 角色@窗口ID；非成员群发整体改投目标团队 leader)。单个支持 agent_name 或 agent_name@window_id，用 team_manage(list) 查",
                 },
                 "message": {"type": "string", "description": "消息内容"},
+                "task_id": {"type": "string", "description": "可选，关联本团队已有任务编号。普通沟通省略。"},
             },
             "required": ["to_agent", "message"],
         },
@@ -1073,7 +1078,10 @@ _TEAM_MANAGE_SCHEMA = {
 
 
 def _team_send_impl(tool_ctx, **kwargs):
-    return _team_send_message(tool_ctx, kwargs.get("to_agent", ""), kwargs.get("message", ""))
+    try:
+        return _team_send_message(tool_ctx, kwargs.get("to_agent", ""), kwargs.get("message", ""), kwargs.get("task_id", ""))
+    except ValueError as exc:
+        return ToolResult(False, error=str(exc))
 
 
 def _team_manage_list(tool_ctx):
@@ -1119,7 +1127,40 @@ def _team_manage_impl(tool_ctx, **kwargs):
     return ToolResult(False, error=f'未知 action: {action!r}。可用: list / create / add / remove / leave')
 
 
+def _team_task_impl(tool_ctx, action="", task_id=None, title=None, assignee=None, status=None):
+    wid = _resolve_window_id(tool_ctx)
+    try:
+        if action == "list":
+            data = _get_team_manager().get_team_tasks(wid)["items"]
+        elif action in ("create", "update"):
+            if (action == "update") != bool(task_id):
+                raise ValueError("更新需要 task_id，创建时由团队分配编号")
+            data = _get_team_manage().save_team_task(wid, task_id=task_id, title=title, assignee=assignee, status=status)
+        else:
+            raise ValueError("action 应为 list / create / update")
+    except (ValueError, OSError) as exc:
+        return ToolResult(False, error=str(exc))
+    return ToolResult(True, content=json.dumps(data, ensure_ascii=False))
+
+
 def register(registry):
+    registry.register(
+        "team_task",
+        {"type": "function", "function": {
+            "name": "team_task",
+            "description": "维护全队共享任务清单。先登记团队交付项，指派或认领后显式更新进度。用 team_send_message(task_id=...) 通知成员或讨论。",
+            "parameters": {"type": "object", "required": ["action"], "properties": {
+                "action": {"type": "string", "enum": ["list", "create", "update"]},
+                "task_id": {"type": "string", "description": "update 时必填，如 T-001"},
+                "title": {"type": "string", "description": "创建必填，更新时可改名"},
+                "assignee": {"type": "string", "description": "本团队角色或 角色@窗口ID，空字符串为待认领"},
+                "status": {"type": "string", "enum": ["pending", "in_progress", "blocked", "completed"]},
+            }},
+        }},
+        impl=_team_task_impl, danger="safe", icon="todo", cn_name="团队任务清单", group=GROUP_TEAM,
+        description="查看、创建或更新全队共享的任务", team_only=True,
+    )
+
     # team_manage：team_only=False —— 非团队窗口（主窗口）可 action=create/list
     # 发起「一句话组队」，否则会被 agent.py 的 team_only schema 过滤拦在第一步；
     # 权限按 action 在 impl 内分层（add 须成员、remove 须成员、leave 须成员）

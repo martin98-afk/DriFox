@@ -1,110 +1,175 @@
-"""按邮件身份和实际时间投影团队任务与成员泳道。"""
+"""成员通信的时间线。每封邮件独立定位，邮件状态只在收件人的泳道内展示。"""
 
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime
 
 from PyQt5.QtCore import QAbstractTableModel, QModelIndex, Qt
 
-STATES = {"pending": "待处理", "running": "处理中", "done": "已完成", "failed": "失败"}
+STATES = {"pending": "待处理", "in_progress": "进行中", "completed": "已完成", "blocked": "受阻"}
+MAIL_STATES = {"pending": "重新排队", "running": "开始处理", "done": "已处理", "failed": "处理失败"}
 
 
 def clock_text(timestamp):
     return datetime.fromtimestamp(timestamp).strftime("%m-%d %H:%M:%S") if timestamp else "—"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, order=True, slots=True)
 class FlowEvent:
     at: float
-    task_id: str
+    mail_id: str
+    step: int
     label: str
     source: str
     target: str
     subject: str
-    mail_id: str
 
 
-def project(members, mailboxes, run_id):
-    """投递是有向边，状态变化是收件人泳道内的点。旧邮件只展示已记录的时间。"""
-    by_window = {m["window_id"]: m for m in members}
-    lanes = {wid: m["agent_name"] for wid, m in by_window.items() if m.get("run_id", "") == run_id}
-    mails = {}
-    for mailbox in mailboxes.values():
-        for mail in mailbox:
-            if mail.get("id") and mail.get("type") in ("task", "reply"):
-                mails[mail["id"]] = mail
+def mail_events(mail):
+    source = mail.get("from_window") or "?"
+    target = mail.get("to_window") or "?"
+    reply = mail.get("type") == "reply"
+    subject = mail.get("body" if reply else "subject") or mail.get("subject") or "消息"
+    subject = " ".join(subject[:100].split())
+    if mail.get("team_task_id"):
+        subject = f"{mail['team_task_id']}  {subject}"
+    mid = mail["id"]
+    yield FlowEvent(mail.get("created_at") or 0, mid, 0, "回复" if reply else "发送", source, target, subject)
+    for step, item in enumerate(mail.get("status_history", ()), 1):
+        if item.get("at") and item.get("status") in MAIL_STATES:
+            yield FlowEvent(item["at"], mid, step, MAIL_STATES[item["status"]], target, target, subject)
 
-    def belongs(mail):
-        for side in ("from", "to"):
-            wid = mail.get(side + "_window")
-            # 新邮件使用发送时归属，旧邮件回退到当前窗口归属。
-            rid = mail.get(side + "_run_id") or by_window.get(wid, {}).get("run_id", "")
-            if rid == run_id and (rid or wid in by_window):
-                return True
-        return False
 
-    tasks = {mid: mail for mid, mail in mails.items() if mail["type"] == "task" and belongs(mail)}
-    events = []
-    replies = {}
-    for mid, mail in mails.items():
-        reply = mail["type"] == "reply"
-        task_id = mail.get("reply_to") if reply else mid
-        if task_id not in tasks:
-            continue
-        source, target = (mail.get(side + "_window") or "?" for side in ("from", "to"))
-        for side, wid in (("from", source), ("to", target)):
-            lanes.setdefault(wid, mail.get(side + "_agent") or wid)
-        subject = tasks[task_id].get("subject") or "无标题任务"
-        events.append(
-            FlowEvent(mail.get("created_at") or 0, task_id, "回复" if reply else "派单", source, target, subject, mid)
-        )
-        if reply:
-            replies.setdefault(task_id, []).append(mail)
-            continue
-        for item in mail.get("status_history", ()):
-            status = item.get("status")
-            label = "重新排队" if status == "pending" else STATES.get(status, status)
-            if label and item.get("at"):
-                events.append(FlowEvent(item["at"], task_id, label, target, target, subject, mid))
-    events.sort(key=lambda e: e.at)
-    return lanes, tasks, events, replies
+class TimelineReader:
+    """在工作线程过滤团队边界，仅把当前团队的变化送入视图。"""
+
+    def __init__(self, reader, run_id):
+        self.reader = reader
+        self.run_id = run_id
+        self.versions = {}
+        self.members = None
+        self.older = []
+
+    def poll(self, load_more=False):
+        snapshot = self.reader.get_task_board_snapshot(self.versions, incremental=True, defer_full=True)
+        members = {m["window_id"]: (m.get("run_id", ""), m["agent_name"]) for m in snapshot["members"]}
+        reset = self.members != members
+        if reset and self.versions:
+            snapshot = self.reader.get_task_board_snapshot({}, incremental=True, defer_full=True)
+            members = {m["window_id"]: (m.get("run_id", ""), m["agent_name"]) for m in snapshot["members"]}
+        self.members = members
+        self.versions = snapshot["versions"]
+        records = snapshot["mailboxes"]
+        files = snapshot["files"]
+        if files or reset:
+            self.older = [(mid, wid) for mid, wid in self.older if wid not in files and wid in members]
+            self.older.extend((mid, wid) for wid, ids in files.items() for mid in ids)
+            self.older.sort()
+        if files or load_more:
+            page = {}
+            for mid, wid in self.older[-64:]:
+                page.setdefault(wid, []).append(mid)
+            del self.older[-64:]
+            for wid, mails in self.reader.read_board_mail_page(page).items():
+                records.setdefault(wid, []).extend(mails)
+        changed = {}
+        for wid, mails in records.items():
+            changed[wid] = [
+                m
+                for m in mails
+                if m.get("type") in ("task", "reply")
+                and m.get("id")
+                and any(
+                    (m.get(side + "_run_id") or members.get(m.get(side + "_window"), (None,))[0]) == self.run_id
+                    for side in ("from", "to")
+                )
+            ]
+        lanes = {wid: name for wid, (rid, name) in members.items() if rid == self.run_id}
+        return lanes, reset, snapshot["replace"], changed, bool(self.older)
 
 
 class FlowModel(QAbstractTableModel):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.headers = []
+        self.lanes = {}
         self.columns = {}
         self.events = []
-        self.task_tags = {}
+        self.mails = {}
+        self.box_ids = {}
 
-    def replace(self, lanes, events, tags):
-        self.beginResetModel()
-        self.headers = ["时间", "任务"] + [f"{name}\n{wid}" for wid, name in lanes.items()]
-        self.columns = {wid: col for col, wid in enumerate(lanes, 2)}
-        self.events = events
-        self.task_tags = tags
-        self.endResetModel()
+    def apply(self, lanes, reset, replace, changed):
+        old_ids = set()
+        if reset:
+            self.box_ids.clear()
+        for wid in replace:
+            old_ids.update(self.box_ids.pop(wid, ()))
+        updates = {}
+        for wid, mails in changed.items():
+            ids = self.box_ids.setdefault(wid, set())
+            for mail in mails:
+                mid = mail["id"]
+                ids.add(mid)
+                updates[mid] = mail
+                for side in ("from", "to"):
+                    member = mail.get(side + "_window") or "?"
+                    lanes.setdefault(member, mail.get(side + "_agent") or member)
+        if not reset:
+            lanes = self.lanes | lanes
+        if not (reset or old_ids or updates or lanes != self.lanes):
+            return False
+        rebuild = reset or bool(old_ids) or len(updates) > 32 or lanes != self.lanes
+        if rebuild:
+            self.beginResetModel()
+            if reset:
+                self.mails.clear()
+            for mid in old_ids:
+                self.mails.pop(mid, None)
+            self.mails.update(updates)
+            self.lanes = lanes
+            self.columns = {wid: col for col, wid in enumerate(lanes, 2)}
+            self.events = sorted(event for mail in self.mails.values() for event in mail_events(mail))
+            self.endResetModel()
+        else:
+            for mid, mail in updates.items():
+                old = set(mail_events(self.mails[mid])) if mid in self.mails else set()
+                new = set(mail_events(mail))
+                self.mails[mid] = mail
+                for event in sorted(old - new, reverse=True):
+                    row = bisect_left(self.events, event)
+                    self.beginRemoveRows(QModelIndex(), row, row)
+                    self.events.pop(row)
+                    self.endRemoveRows()
+                for event in sorted(new - old):
+                    row = bisect_left(self.events, event)
+                    self.beginInsertRows(QModelIndex(), row, row)
+                    self.events.insert(row, event)
+                    self.endInsertRows()
+        return True
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.events)
 
     def columnCount(self, parent=QModelIndex()):
-        return 0 if parent.isValid() else len(self.headers)
+        return 0 if parent.isValid() else 2 + len(self.lanes)
 
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
-            return self.headers[section]
+            if section < 2:
+                return ("时间", "消息")[section]
+            wid = next((wid for wid, col in self.columns.items() if col == section), None)
+            if wid in self.lanes:
+                return f"{self.lanes[wid]}\n{wid}"
         return None
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid():
             return None
-        e = self.events[index.row()]
-        if role in (Qt.ItemDataRole.AccessibleTextRole, Qt.ItemDataRole.ToolTipRole):
-            return f"{clock_text(e.at)} · {e.label} · {e.source} → {e.target}\n{e.subject}"
+        event = self.events[index.row()]
+        if role == Qt.ItemDataRole.AccessibleTextRole:
+            return f"{clock_text(event.at)} · {event.label} · {self.lanes[event.source]} → {self.lanes[event.target]} · {event.subject}"
         if role == Qt.ItemDataRole.DisplayRole:
             if index.column() == 0:
-                return clock_text(e.at)
+                return clock_text(event.at)
             if index.column() == 1:
-                return e.subject
+                return event.subject
         return None

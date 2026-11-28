@@ -2,7 +2,8 @@
 
 from PyQt5.QtCore import QPointF, QRectF, Qt
 from PyQt5.QtGui import QColor, QFontMetrics, QPainter, QPen, QPolygonF
-from PyQt5.QtWidgets import QHeaderView, QStyle, QStyledItemDelegate
+from PyQt5.QtWidgets import QHeaderView, QStyle, QStyledItemDelegate, QToolTip
+from html import escape
 
 from .flow import clock_text
 
@@ -21,7 +22,7 @@ class BoardColors:
         )
         self.status = dict(
             zip(
-                ("派单", "待处理", "重新排队", "处理中", "已完成", "失败", "回复"),
+                ("发送", "待处理", "重新排队", "进行中", "已完成", "受阻", "回复"),
                 (self.roles[0], self.muted, self.roles[2], self.roles[0], self.roles[1], self.roles[3], self.roles[1]),
             )
         )
@@ -92,6 +93,26 @@ class BoardDelegate(QStyledItemDelegate):
         self.board = board
         self.lanes = lanes
 
+    def helpEvent(self, event, view, option, index):
+        if event is None or not index.isValid():
+            return False
+        # 只有实际画不下的标题才显示单行摘要，正文保留在详情栏。
+        if index.column() == (1 if self.lanes else 0):
+            raw = str(index.data() or "")
+            title = " ".join(raw[:160].split())
+            font = option.font
+            font.setPixelSize(12 if self.lanes else 13)
+            font.setBold(not self.lanes)
+            metrics = QFontMetrics(font)
+            if metrics.horizontalAdvance(title) > option.rect.width() - 17 or len(raw) > 160:
+                preview = metrics.elidedText(title, Qt.TextElideMode.ElideRight, 280)
+                QToolTip.showText(
+                    event.globalPos(), f"<span>{escape(preview)}</span>", view.viewport(), option.rect, 2800
+                )
+                return True
+        QToolTip.hideText()
+        return True
+
     def paint(self, painter, option, index):
         p = painter
         if p is None:
@@ -130,12 +151,7 @@ class BoardDelegate(QStyledItemDelegate):
             pen_text(p, box.adjusted(12, 0, -3, 0), clock_text(e.at)[-8:], c.muted, 11)
             return
         if col == 1:
-            tag = model.task_tags[e.task_id]
-            sending = e.label in ("派单", "回复")
-            y = box.center().y()
-            pill(p, box.left() + 27, y, tag, c.roles[0], 19)
-            if sending:
-                pen_text(p, box.adjusted(55, 0, -5, 0), e.subject, c.ink, 12)
+            pen_text(p, box.adjusted(12, 0, -5, 0), e.subject, c.ink if e.step == 0 else c.muted, 12)
             return
         start, end = model.columns[e.source], model.columns[e.target]
         x, mid = box.center().x(), box.center().y()

@@ -981,6 +981,8 @@ class OpenAIChatWorker(QThread):
                     from app.core.conversation.backend import _format_hook_output
 
                     task_desc = mail.get("body", mail.get("subject", ""))
+                    if mail.get("team_task_id"):
+                        task_desc = f"[团队任务 {mail['team_task_id']}]\n{task_desc}"
                     from_agent = mail.get("from_agent", "?")
                     from_window = mail.get("from_window", "?")
                     sender_id = f"{from_agent}@{from_window}"

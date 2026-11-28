@@ -99,6 +99,8 @@ _TEAM_READ = FacetSpec(
         "get_member_busy_status",
         "get_member_task_summary",
         "get_task_board_snapshot",
+        "read_board_mail_page",
+        "get_team_tasks",
         "get_running_tasks",
         "get_pending_tasks",
         "get_mailbox_mails",
@@ -130,6 +132,7 @@ FACETS: Dict[str, FacetSpec] = {
             "leave_team",
             "remove_member",
             "send_task_broadcast",
+            "save_team_task",
         ),
     ),
     # #4 动作队列只读面：工具层 pending 开窗回执（peek 返回只读副本）

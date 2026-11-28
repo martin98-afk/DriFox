@@ -653,6 +653,7 @@ class PluginManager:
         "question": "system-question",
         "team_send_message": "system-team",
         "team_manage": "system-team",
+        "team_task": "system-team",
         "get_diagnostics": "system-diagnostics",
         "lsp": "system-diagnostics",
         # 拆分时留守在 system-tools（2026-11-12 更名 system-interact）的工具：

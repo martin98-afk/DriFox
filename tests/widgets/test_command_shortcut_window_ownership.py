@@ -186,3 +186,25 @@ def test_non_holder_closed_then_new_register_no_duplicate(isolated_env):
         f"同一窗口键序列 {TEST_SEQ} 同时存在 {total} 条 QShortcut"
         " —— Qt 行为 undefined，开关型命令将被执行两次（H2 复现）"
     )
+
+def test_shortcut_on_workspace_page_uses_selected_chat(isolated_env, qtbot):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtTest import QTest
+    from PyQt5.QtWidgets import QStackedWidget
+
+    host = QWidget()
+    qtbot.addWidget(host)
+    first, second = _make_stub_tab(host), _make_stub_tab(host)
+    stack = host._content_area = QStackedWidget(host)
+    board = QWidget()
+    for w in (first, second, board):
+        stack.addWidget(w)
+    stack.setCurrentWidget(board)
+    host.get_current_window = lambda: second
+    _register(first)
+    host.show()
+    host.activateWindow()
+    QApplication.processEvents()
+    QTest.keyClick(board, Qt.Key_9, Qt.ControlModifier | Qt.AltModifier)
+    assert second.fired_log == [(id(second), TEST_CMD)]
+    assert not first.fired_log and stack.currentWidget() is board

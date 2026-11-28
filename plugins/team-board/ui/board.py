@@ -28,20 +28,21 @@ from PyQt5.QtWidgets import (
 from app.plugins.sdk import Colors, caps_for
 
 from .appearance import BoardColors, BoardDelegate, BoardHeader
-from .flow import STATES, FlowModel, clock_text, project
+from .flow import MAIL_STATES, STATES, FlowModel, TimelineReader, clock_text
 
 
 class TeamBoard(QWidget):
     def __init__(self, parent=None, context=None):
         super().__init__(parent)
         self._run_id = (context or {}).get("team_run_id")
-        self._versions = {}
-        self._members = []
-        self._mailboxes = {}
+        self._window_id = (context or {}).get("window_id", "")
+        self._task_version = None
+        self._member_count = 0
+        self._api = None
+        self._load_more = False
+        self._has_older = False
         self._tasks = {}
-        self._replies = {}
-        self._selected = ""
-        self._loaded = False
+        self._detail_data = None
         self._reader = None
         self._future = None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="team-board")
@@ -53,6 +54,8 @@ class TeamBoard(QWidget):
         self._restore = dict((context or {}).get("view_state") or {})
         self._state = self._restore.get("state", "")
         self._selected = self._restore.get("task", "")
+        if self._state not in STATES:
+            self._state = ""
         self._event_key = self._restore.get("event")
         self.setObjectName("teamBoard")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
@@ -64,7 +67,7 @@ class TeamBoard(QWidget):
         layout.setContentsMargins(20, 16, 20, 12)
         layout.setSpacing(10)
         heading = QHBoxLayout()
-        self.team = QLabel("团队任务板")
+        self.team = QLabel((context or {}).get("team_label") or "团队任务板")
         self.team.setObjectName("teamName")
         self.team.setTextFormat(Qt.TextFormat.PlainText)
         self.summary = QLabel("正在读取团队…")
@@ -80,11 +83,15 @@ class TeamBoard(QWidget):
         self.filter_buttons = []
         self.nav = QButtonGroup(self)
         self.filters = QButtonGroup(self)
-        for i, name in enumerate(("任务列表", "消息泳道")):
+        for i, name in enumerate(("团队任务", "消息泳道")):
             button = self._choice(name, "nav", self.nav, i)
             self.nav_buttons.append(button)
             controls.addWidget(button)
         controls.addStretch()
+        self.older_button = QPushButton("加载更早消息")
+        self.older_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.older_button.clicked.connect(self._older_clicked)
+        controls.addWidget(self.older_button)
         self.filter_keys = ["", *STATES]
         for i, state in enumerate(self.filter_keys):
             button = self._choice(STATES.get(state, "全部"), "filter", self.filters, i)
@@ -94,14 +101,14 @@ class TeamBoard(QWidget):
         self.filter_buttons[self.filter_keys.index(self._state)].setChecked(True)
         layout.addLayout(controls)
 
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["任务", "状态", "发送者", "负责人", "派单时间"])
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["团队任务", "状态", "负责人", "更新时间"])
         self.flow = QTableView()
         self.flow_model = FlowModel(self.flow)
         self.flow.setModel(self.flow_model)
         self.empty_labels = []
         for view in (self.table, self.flow):
-            empty = QLabel("正在读取任务…", view.viewport())
+            empty = QLabel("正在读取消息…" if view is self.flow else "正在读取团队任务…", view.viewport())
             empty.setObjectName("empty")
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             empty.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -122,14 +129,14 @@ class TeamBoard(QWidget):
             vertical.setDefaultSectionSize(42)
             self.tabs.addWidget(view)
         cast(BoardHeader, self.table.horizontalHeader()).setSectionResizeMode(0, QHeaderView.Stretch)
-        for col, width in enumerate((80, 90, 90, 136), 1):
+        for col, width in enumerate((90, 110, 80), 1):
             self.table.setColumnWidth(col, width)
         self.tabs.setCurrentIndex(self._restore.get("tab", 0))
         self.nav_buttons[self.tabs.currentIndex()].setChecked(True)
         self.detail = QTextBrowser()
         self.detail.setOpenLinks(False)
         self.detail.setAccessibleName("任务详情")
-        self.detail.setPlaceholderText("选择一个任务查看详情")
+        self.detail.setPlaceholderText("选择一行查看详情")
         self.splitter = QSplitter(Qt.Orientation.Vertical)
         self.splitter.setChildrenCollapsible(False)
         self.splitter.setHandleWidth(8)
@@ -145,6 +152,9 @@ class TeamBoard(QWidget):
         selection = self.flow.selectionModel()
         assert selection is not None
         selection.currentRowChanged.connect(self._pick_event)
+        self.flow.setColumnWidth(0, 86)
+        self.flow.setColumnWidth(1, 218)
+        self._sync_filters()
         self.refresh_theme()
 
     @staticmethod
@@ -158,12 +168,29 @@ class TeamBoard(QWidget):
 
     def _tab_changed(self, index):
         self.nav_buttons[index].setChecked(True)
-        self._restore_selection()
+        self._sync_filters()
+        self._detail_data = None
+        self._show_detail()
+        if self.isVisible():
+            self._poll()
+
+    def _older_clicked(self):
+        self._load_more = True
+        self.older_button.setEnabled(False)
+        self._poll()
+
+    def _sync_filters(self):
+        self.older_button.setVisible(bool(self.tabs.currentIndex()) and self._has_older)
+        for key, button in zip(self.filter_keys, self.filter_buttons):
+            visible = not self.tabs.currentIndex()
+            if key == "blocked":
+                visible = visible and (self._state == key or any(t["status"] == key for t in self._tasks.values()))
+            button.setVisible(visible)
 
     def set_state(self, state):
         self._state = state
         self.filter_buttons[self.filter_keys.index(state)].setChecked(True)
-        self._render()
+        self._render_tasks()
 
     def view_state(self):
         view = self.flow if self.tabs.currentIndex() else self.table
@@ -196,6 +223,7 @@ class TeamBoard(QWidget):
             f"QPushButton#filter:checked {{ color: {c.roles[0]}; background: {c.selected}; font-weight: 600; }}"
             f"QTableView, QTextBrowser {{ background: {c.surface}; color: {c.ink}; border: 1px solid {c.line};"
             "border-radius: 10px; padding: 4px; }"
+            f"QToolTip {{ background: {c.ink}; color: {c.surface}; border: 0; padding: 4px 8px; font-size: 12px; }}"
             f"QHeaderView, QHeaderView::section {{ background: {c.surface}; border: none; }}"
             f"QScrollBar:vertical {{ background: transparent; width: 8px; margin: 2px; }}"
             f"QScrollBar:horizontal {{ background: transparent; height: 8px; margin: 2px; }}"
@@ -203,6 +231,7 @@ class TeamBoard(QWidget):
             "QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }"
             "QScrollBar::add-page, QScrollBar::sub-page, QSplitter::handle { background: transparent; }"
         )
+        self._detail_data = None
         self._show_detail()
         self.update()
 
@@ -216,145 +245,173 @@ class TeamBoard(QWidget):
         super().hideEvent(a0)
 
     def _poll(self):
-        # 线程只读邮箱。UI 线程消费完成的快照，窗口销毁后没有跨线程回调。
         try:
             if self._future is not None:
                 if not self._future.done():
                     return
                 future, self._future = self._future, None
-                self._accept(future.result())
-            if self._reader is None:
+                tasks, timeline = future.result()
+                if tasks["run_id"] != self._run_id:
+                    return
+                if tasks["label"] and tasks["label"] != self._run_id:
+                    self.team.setText(tasks["label"])
+                self._member_count = tasks["members"]
+                if tasks["items"] is not None:
+                    self._tasks = {t["id"]: t for t in tasks["items"]}
+                    self._task_version = tasks["version"]
+                    self._render_tasks()
+                if timeline is not None:
+                    self._accept(timeline)
+                self._update_summary()
+                self._timer.setInterval(1000)
+                return
+            if self._api is None:
                 factory = caps_for("team.read", plugin="team-board", surface="ui")
                 if factory is None:
                     self.summary.setText("团队读取能力不可用")
                     return
-                self._reader = factory()
-            self._future = self._executor.submit(self._reader.get_task_board_snapshot, self._versions.copy())
+                self._api = factory()
+                self._reader = TimelineReader(self._api, self._run_id)
+            include_mail = bool(self.tabs.currentIndex())
+            self._future = self._executor.submit(self._read, self._task_version, include_mail, self._load_more)
+            if include_mail:
+                self._load_more = False
+            self._timer.setInterval(50)
         except Exception as exc:
             self.summary.setText(f"读取失败：{exc}")
-            self._versions = {}
-            self._reader = None
-            self._loaded = False
+            self._api = None
+            self._timer.setInterval(1000)
 
-    def _accept(self, snapshot):
-        members, versions = snapshot["members"], snapshot["versions"]
-        if self._loaded and members == self._members and versions == self._versions:
+    def _read(self, version, include_mail, load_more):
+        tasks = self._api.get_team_tasks(self._window_id, version)
+        timeline = self._reader.poll(load_more) if include_mail and tasks["run_id"] == self._run_id else None
+        return tasks, timeline
+
+    def _update_summary(self):
+        text = f"{self._member_count} 位成员  ·  {len(self._tasks)} 项团队任务"
+        if self.tabs.currentIndex():
+            text += f"  ·  {len(self.flow_model.mails)} 条已载入消息"
+        self.summary.setText(text)
+
+    def _restore_scroll(self):
+        if self.tabs.currentIndex() != self._restore.get("tab", 0):
             return
-        self._loaded = True
-        self._members, self._versions = members, versions
-        self._mailboxes.update(snapshot["mailboxes"])
-        self._mailboxes = {wid: self._mailboxes[wid] for wid in versions}
-        label = next((m.get("team_label") for m in members if m.get("run_id", "") == self._run_id), "")
-        self.team.setTextFormat(Qt.TextFormat.PlainText)
-        self.team.setText(label or self._run_id or "未归属")
-        self._render()
+        scroll = self._restore.pop("scroll", None)
+        if scroll:
+            view = self.tabs.currentWidget()
+            view.horizontalScrollBar().setValue(scroll[0])
+            view.verticalScrollBar().setValue(scroll[1])
 
-    def _render(self):
-        lanes, tasks, events, self._replies = project(self._members, self._mailboxes, self._run_id)
-        counts = {state: sum(task.get("status") == state for task in tasks.values()) for state in STATES}
-        for i, state in enumerate(self.filter_keys):
-            count = counts[state] if state else len(tasks)
-            self.filter_buttons[i].setText(f"{STATES.get(state, '全部')}  {count}")
-        self._tasks = {mid: mail for mid, mail in tasks.items() if not self._state or mail.get("status") == self._state}
-        tag_order = sorted(tasks, key=lambda mid: (tasks[mid].get("created_at") or 0, mid))
-        tags = {mid: f"#{i:02d}" for i, mid in enumerate(tag_order, 1)}
-        events = [event for event in events if event.task_id in self._tasks]
-        selected = self._selected
-        for label in self.empty_labels:
-            label.setText(f"没有{STATES[self._state]}的任务" if self._state else "团队收到的第一份任务会显示在这里")
-            label.setVisible(not self._tasks)
-        self.table.blockSignals(True)
-        self.table.setRowCount(len(self._tasks))
-        ordered = sorted(self._tasks.values(), key=lambda m: (m.get("created_at") or 0, m["id"]), reverse=True)
-        for row, m in enumerate(ordered):
-            status = m.get("status", "")
-            values = [
-                m.get("subject") or "无标题任务",
-                STATES.get(status, status),
-                m.get("from_agent", ""),
-                m.get("to_agent", ""),
-                clock_text(m.get("created_at")),
-            ]
-            for col, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                item.setData(Qt.ItemDataRole.UserRole, m["id"])
-                tooltip = m.get("from_window") if col == 2 else m.get("to_window") if col == 3 else value
-                item.setToolTip(tooltip or "")
-                self.table.setItem(row, col, item)
-        self.table.blockSignals(False)
-        self.flow_model.replace(lanes, events, tags)
-        self.flow.setColumnWidth(0, 78)
-        self.flow.setColumnWidth(1, 218)
-        header = cast(BoardHeader, self.flow.horizontalHeader())
-        header.setMinimumSectionSize(86)
-        for col in range(2, self.flow_model.columnCount()):
-            header.setSectionResizeMode(col, QHeaderView.Stretch)
-        self.filter_buttons[self.filter_keys.index("failed")].setVisible(
-            self._state == "failed" or bool(counts["failed"])
-        )
-        self._selected = selected if selected in self._tasks else (ordered[0]["id"] if ordered else "")
-        member_count = sum(m.get("run_id", "") == self._run_id for m in self._members)
-        self.summary.setText(f"{member_count} 位成员  ·  {len(ordered)} 个任务  ·  {len(events)} 条事件")
-        self._restore_selection()
-        if self._restore:
-            scroll = self._restore.pop("scroll", None)
-            if scroll:
-                view = self.flow if self.tabs.currentIndex() else self.table
-                cast(QScrollBar, view.horizontalScrollBar()).setValue(scroll[0])
-                cast(QScrollBar, view.verticalScrollBar()).setValue(scroll[1])
-            self._restore.clear()
-
-    def _restore_selection(self):
-        if self.tabs.currentIndex() == 0:
-            for row in range(self.table.rowCount()):
-                item = self.table.item(row, 0)
-                if item and item.data(Qt.ItemDataRole.UserRole) == self._selected:
-                    self.table.selectRow(row)
-                    break
-        else:
-            rows = [(row, e) for row, e in enumerate(self.flow_model.events) if e.task_id == self._selected]
-            if rows:
-                row = next((r for r, e in rows if (e.at, e.mail_id, e.label) == self._event_key), rows[0][0])
+    def _accept(self, update):
+        lanes, reset, replace, changed, self._has_older = update
+        self.older_button.setEnabled(True)
+        self.older_button.setVisible(bool(self.tabs.currentIndex()) and self._has_older)
+        old_columns = self.flow_model.columnCount()
+        key = self._event_key
+        if self.flow_model.apply(lanes, reset, replace, changed):
+            header = cast(BoardHeader, self.flow.horizontalHeader())
+            for col in range(old_columns, self.flow_model.columnCount()):
+                header.setSectionResizeMode(col, QHeaderView.Stretch)
+            if not self.flow.currentIndex().isValid() and self.flow_model.events:
+                row = next((i for i, e in enumerate(self.flow_model.events) if (e.mail_id, e.step) == key), 0)
                 self.flow.selectRow(row)
+            self._show_detail()
+            self._restore_scroll()
+        self.empty_labels[1].setText("成员之间的消息会显示在这里")
+        self.empty_labels[1].setVisible(not self.flow_model.events)
+        if self._has_older and not any(changed.values()) and (reset or replace or not self.flow_model.mails):
+            self._load_more = True
+        self._update_summary()
+
+    def _render_tasks(self):
+        for key, button in zip(self.filter_keys, self.filter_buttons):
+            count = sum(not key or t["status"] == key for t in self._tasks.values())
+            button.setText(f"{STATES.get(key, '全部')}  {count}")
+        self._sync_filters()
+        self._visible_tasks = [k for k, t in self._tasks.items() if not self._state or t["status"] == self._state]
+        self.table.blockSignals(True)
+        self.table.setRowCount(len(self._visible_tasks))
+        for row, key in enumerate(self._visible_tasks):
+            t = self._tasks[key]
+            values = (
+                f"{key}　{t['title']}",
+                STATES.get(t["status"], t["status"]),
+                t["owner"] or "待认领",
+                clock_text(t["updated_at"]),
+            )
+            for col, value in enumerate(values):
+                self.table.setItem(row, col, QTableWidgetItem(value))
+        self.table.blockSignals(False)
+        self.empty_labels[0].setText(
+            "暂无团队任务，成员可通过 team_task 创建" if not self._state else "当前状态下没有团队任务"
+        )
+        self.empty_labels[0].setVisible(not self._visible_tasks)
+        if self._visible_tasks:
+            row = self._visible_tasks.index(self._selected) if self._selected in self._visible_tasks else 0
+            self.table.selectRow(row)
+            self._selected = self._visible_tasks[row]
+        else:
+            self._selected = ""
+        self._update_summary()
         self._show_detail()
+        if not self.tabs.currentIndex():
+            self._restore_scroll()
 
     def _pick_task(self):
-        item = self.table.currentItem()
-        if item:
-            self._selected = item.data(Qt.ItemDataRole.UserRole)
+        row = self.table.currentRow()
+        if 0 <= row < len(self._visible_tasks):
+            self._selected = self._visible_tasks[row]
             self._show_detail()
 
     def _pick_event(self, index, previous):
         if index.isValid():
             event = self.flow_model.events[index.row()]
-            self._event_key = (event.at, event.mail_id, event.label)
-            self._selected = event.task_id
-            self._show_detail()
+            self._event_key = (event.mail_id, event.step)
+        self._show_detail()
 
     def _show_detail(self):
-        m = self._tasks.get(self._selected)
-        if not m:
+        heading = meta = body = result = ""
+        if self.tabs.currentIndex() == 0:
+            task = self._tasks.get(self._selected)
+            if task:
+                heading = f"{task['id']}　{task['title']}"
+                owner = f"{task['owner']}@{task['window']}" if task["window"] else "待认领"
+                meta = f"{STATES.get(task['status'], task['status'])}　·　{owner}　·　{task['created_by']} 创建"
+                body = f"创建于 {clock_text(task['created_at'])}　·　更新于 {clock_text(task['updated_at'])}"
+        elif self._event_key:
+            mail = self.flow_model.mails.get(self._event_key[0])
+            if mail:
+                heading = mail.get("subject") or "消息"
+                meta = f"{mail.get('from_agent') or '外部'} → {mail.get('to_agent') or '外部'}　·　{clock_text(mail.get('created_at'))}"
+                if mail.get("status") in MAIL_STATES:
+                    meta += "　·　" + {"pending": "待处理", "running": "处理中"}.get(
+                        mail["status"], MAIL_STATES[mail["status"]]
+                    )
+                body = mail.get("body") or ""
+                result = mail.get("result") or ""
+                linked = self.flow_model.mails.get(mail.get("reply_to"), mail)
+                if linked.get("team_task_id"):
+                    tid = linked["team_task_id"]
+                    scope = linked.get("task_run_id", linked.get("from_run_id", ""))
+                    task = self._tasks.get(tid) if scope == self._run_id else None
+                    meta += f"　·　{tid} " + (task["title"] if task else "（关联团队任务）")
+                if mail.get("reply_to"):
+                    parent = self.flow_model.mails.get(mail["reply_to"], {})
+                    meta += "　·　回复 " + (parent.get("subject") or mail["reply_to"])
+        data = (heading, meta, body, result)
+        if data == self._detail_data:
+            return
+        self._detail_data = data
+        if not heading:
             self.detail.clear()
             return
         c = self.colors
-
-        def safe(value):
-            return escape(str(value or "")).replace("\n", "<br>")
-
-        subject = " ".join((m.get("subject") or "无标题任务").split())
-        meta = (
-            f"{m.get('from_agent', '')}@{m.get('from_window', '')}  →  {m.get('to_agent', '')}@{m.get('to_window', '')}"
-        )
-        status = STATES.get(m.get("status"), m.get("status", ""))
         parts = [
-            f'<div style="font-size:15px;font-weight:600;color:{c.ink}">{safe(subject)}</div>',
-            f'<p style="color:{c.muted};font-size:11px">{safe(status)}　·　{safe(meta)}　·　{clock_text(m.get("created_at"))}</p>',
+            f'<div style="font-size:15px;font-weight:600;color:{c.ink}">{escape(heading)}</div>',
+            f'<p style="color:{c.muted};font-size:12px">{escape(meta)}</p>',
         ]
-        if m.get("body") and m["body"] != m.get("subject"):
-            parts.append(safe(m["body"]))
-        if m.get("result"):
-            parts.append(f"<p><b>处理结果</b><br>{safe(m['result'])}</p>")
-        for reply in self._replies.get(m["id"], []):
-            parts.append(f"<p><b>回复 · {clock_text(reply.get('created_at'))}</b><br>{safe(reply.get('body'))}</p>")
-        self.detail.setToolTip(str(m["id"]))
+        if body and body != heading:
+            parts.append(escape(body).replace("\n", "<br>"))
+        if result and result != body:
+            parts.append("<p><b>处理结果</b><br>" + escape(result).replace("\n", "<br>") + "</p>")
         self.detail.setHtml(f'<body style="color:{c.ink};font-size:13px">' + "".join(parts) + "</body>")
