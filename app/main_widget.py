@@ -1501,6 +1501,8 @@ class OpenAIChatToolWindow(ToolWindow):
         self._is_loading_history_batches = False
         self._is_virtual_recycling = False
         self._quota_waiting_for_height = False
+        # [T-006] 配额硬约束：批次 -> 最近一次卸载时刻（2s 冷却，防卸载-重建抖动）
+        self._recent_unload_at: Dict[int, float] = {}
         # 滚动停止后延迟回收
         self._virtual_scroll_timer = QTimer(self)
         self._virtual_scroll_timer.setSingleShot(True)
@@ -13331,6 +13333,10 @@ class OpenAIChatToolWindow(ToolWindow):
                     scroll_bar.setValue(previous_value + max(0, new_height - previous_height))
             finally:
                 self._is_loading_history_batches = False
+                # [T-006] 加载结束后补一次配额检查：滚动防抖定时器可能在加载期间
+                # 到期并 early return（加载中禁止卸载），之后若无新滚动事件，
+                # 超配额批次就会常驻（实测快速滚到顶后 22 页不回落）。
+                QTimer.singleShot(0, self._recycle_lru_batches)
 
         QTimer.singleShot(0, restore_anchor)
 
@@ -13747,6 +13753,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 # 三者叠加使整趟回收→重建的几何**恒等**，无需任何滚动补偿。
                 # 卡片真实高度与占位的差值由 `_on_message_card_height_changed`
                 # 的单卡增量补偿处理（那条路径读的是稳定几何，语义也不同）。
+                _restore_t0 = time.perf_counter()
                 for batch_idx, anchor in pending_restore:
                     self._render_message_to_card(
                         self._message_batch[batch_idx : batch_idx + 1],
@@ -13759,7 +13766,10 @@ class OpenAIChatToolWindow(ToolWindow):
                     # _batch_cards 实况重算并同步，差值只含漏记量，幂等不重复。
                     # （evidence-scout 实测：重建渲染 6 张只记 3 张。）
                     self._recount_rendered_cards()
-                logger.debug(f"[virtual-scroll] 原位重建 {len(pending_restore)} 个视口附近占位批次")
+                logger.info(
+                    f"[virtual-scroll] 原位重建 {len(pending_restore)} 个视口附近占位批次 "
+                    f"cost={(time.perf_counter() - _restore_t0) * 1000:.1f}ms"
+                )
 
             # 第二步：回收超出缓冲区的批次
             recycled_count = 0
@@ -14049,7 +14059,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 return False
         return True
 
-    def _unload_batch(self, batch_idx: int) -> int:
+    def _unload_batch(self, batch_idx: int, force: bool = False) -> int:
         """卸载一个批次的 UI（释放 WebEngine renderer），保留 _message_batch 数据。
 
         B4 强回收层：卸载前收集本批 renderer PID 入 _unloaded_pids 队列
@@ -14067,8 +14077,11 @@ class OpenAIChatToolWindow(ToolWindow):
         cards = self._batch_cards[batch_idx]
         if not cards:
             return 0
-        # 含未渲染卡的批次整批跳过：高度失真 + 不占配额（见 _batch_fully_rendered）
-        if not self._batch_fully_rendered(cards):
+        # 含未渲染卡的批次默认整批跳过：高度失真 + 不占配额（见 _batch_fully_rendered）。
+        # [T-006] force=True 用于「远离视口的超配额批次」：部分渲染的卡同样持有
+        # renderer（占内存），不卸则配额永远收敛不了；占位按当前实高建，重建时
+        # 由 _on_message_card_height_changed 的 delta 补偿吸收差额。
+        if not force and not self._batch_fully_rendered(cards):
             return 0
         # [MEM] 计数入口态：detach 前先记下本批已渲染卡数。detach 会把池化
         # 成功的卡置 _lazy_rendered=False（message_card 侧正确语义），若在
@@ -14484,6 +14497,183 @@ class OpenAIChatToolWindow(ToolWindow):
         if after > self._effective_max_rendered_cards():
             QTimer.singleShot(0, lambda: self._recycle_lru_batches())
 
+    def _hard_quota_active(self) -> bool:
+        """[T-006] 是否启用配额硬约束。
+
+        只在真实窗口启用（有 chat_scroll_area 几何）；测试桩实例（``__new__``
+        构造、未注入滚动区）自动回退旧策略，保持既有单测语义。
+        环境变量 ``DRIFOX_RENDER_QUOTA_HARD=0`` 可一键回退。
+        """
+        try:
+            if str(os.environ.get("DRIFOX_RENDER_QUOTA_HARD", "1")).strip() == "0":
+                return False
+        except Exception:  # noqa: BLE001
+            pass
+        return self.__dict__.get("chat_scroll_area") is not None
+
+    def _enforce_render_quota(self, quota: int) -> bool:
+        """[T-006] 渲染配额硬约束：按「距视口由近到远」保留，超出配额一律卸载。
+
+        与旧 LRU 链的差别：**不再把保留缓冲当卸载下限**。旧实现的降级循环有
+        `if dist <= _buffer(16): break`，会话批次数 ≲ 视口批次 + 16 时最远批次
+        距离恒 ≤16 → 淘汰永不执行（实测 24 批会话活跃页 22-27，配额仅 6）。
+
+        规则：
+        1. 视口内批次（dist=0）永不卸载；
+        2. 含流式卡 / 欢迎卡 / 未完全渲染的批次不卸载（后者由懒队列补完后再进候选）；
+        3. 其余批次按 dist 升序（近→远）累计，前 N 个留在配额内，超出全卸；
+        4. 2 秒内卸载过的批次跳过（防「卸了立刻被滚回重建」的抖动）；
+           若所有候选都在冷却期，本轮放弃，等下一拍。
+
+        Returns:
+            True = 新策略已处理（无论是否卸载）；False = 应回退旧策略。
+        """
+        if self._is_virtual_recycling or not self._batch_cards:
+            return True
+        # 滚动中 / 加载中 / 跳转中不卸载（用户可能正看着这些批次）
+        if self.__dict__.get("_is_loading_history_batches"):
+            return True
+        try:
+            if self._is_jump_in_flight():
+                return True
+        except (AttributeError, RuntimeError, TypeError):
+            return True
+        try:
+            if self._virtual_scroll_timer.isActive():
+                return True
+        except (AttributeError, RuntimeError):
+            pass  # 无定时器（测试桩）：视为未在滚动，继续
+
+        vp_range = self._resolve_viewport_range()
+        # [T42 护栏] 重建窗口内的批次不卸：它们卸了会被第 1.5 步立刻建回，
+        # 形成 0.5s 一轮的对拆自激。保护范围必须精确等于重建窗口。
+        try:
+            restore_win = int(self._restore_window_batches())
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            restore_win = 0
+        now = time.time()
+        recent = self.__dict__.get("_recent_unload_at")
+        if recent is None:
+            recent = {}
+            self.__dict__["_recent_unload_at"] = recent
+
+        protected_cards = 0
+        candidates = []  # (dist, batch_idx, rendered_n)
+        waiting_for_height = False
+        for idx, cards in enumerate(self._batch_cards):
+            if not cards:
+                continue
+            try:
+                rendered_n = sum(
+                    1
+                    for c in cards
+                    if getattr(c, "_lazy_rendered", False) and self._is_widget_alive(c)
+                )
+            except (RuntimeError, TypeError):
+                rendered_n = 0
+            if rendered_n <= 0:
+                continue
+            try:
+                fully = self._batch_fully_rendered(cards)
+            except (RuntimeError, TypeError):
+                fully = False
+            if not fully:
+                # 未渲染完：近处不卸（高度失真可见）；**远离视口**的允许强制卸载——
+                # 部分渲染的卡同样持有 renderer，不卸则配额永远收敛不了（实测快速
+                # 滚到顶时 22 页卡在此分支）。占位按当前实高建，重建差额由
+                # _on_message_card_height_changed 的 delta 补偿吸收。
+                waiting_for_height = True
+                dist_nf = self._batch_distance(idx, vp_range)
+                if dist_nf > restore_win:
+                    candidates.append((dist_nf, idx, rendered_n, True))
+                else:
+                    protected_cards += rendered_n
+                continue
+            dist = self._batch_distance(idx, vp_range)
+            if dist <= restore_win:
+                # 视口内 + 重建窗口内：永不卸载（避免与视口回收器对拆）
+                protected_cards += rendered_n
+                continue
+            try:
+                if self._batch_is_streaming_or_welcome(idx):
+                    protected_cards += rendered_n
+                    continue
+            except (RuntimeError, TypeError):
+                protected_cards += rendered_n
+                continue
+            if now - float(recent.get(idx, 0.0)) < 2.0:
+                # 冷却期内：视为保留（避免卸了立刻建回），但也要计入底数
+                protected_cards += rendered_n
+                continue
+            candidates.append((dist, idx, rendered_n, False))
+
+        self._quota_waiting_for_height = waiting_for_height
+        budget = quota - protected_cards
+        if budget < 0:
+            budget = 0
+        candidates.sort(key=lambda x: x[0])  # 近的先保留
+        to_unload = []
+        kept = 0
+        for dist, idx, rendered_n, force in candidates:
+            if kept + rendered_n <= budget:
+                kept += rendered_n
+                continue
+            to_unload.append((dist, idx, force))
+        logger.debug(
+            f"[render-quota] hard-scan batches={len(self._batch_cards)} rendered={self._rendered_card_count}"
+            f" quota={quota} protected={protected_cards} cand={len(candidates)}"
+            f" unload={len(to_unload)} restore_win={restore_win} vp={vp_range}"
+        )
+        if not to_unload:
+            return True
+
+        self._is_virtual_recycling = True
+        removed_total = 0
+        unloaded = 0
+        started = time.perf_counter()
+        try:
+            for _dist, idx, force in to_unload:
+                if self._rendered_card_count <= quota:
+                    break
+                # [T-006 护栏] 视口内批次绝不卸载（理论上已进 protected，此处运行时证伪）
+                if vp_range and vp_range[0] <= idx <= vp_range[1]:
+                    logger.error(
+                        f"[render-quota] BUG 卸载视口批次 idx={idx} vp={vp_range}，已跳过"
+                    )
+                    continue
+                prev_unload = recent.get(idx)
+                if prev_unload is not None and now - float(prev_unload) < 2.0:
+                    logger.warning(
+                        f"[render-quota] 重复卸载同批 idx={idx} <2s（{now - float(prev_unload):.2f}s）"
+                    )
+                    continue
+                try:
+                    removed_total += self._unload_batch(idx, force=force)
+                    recent[idx] = time.time()
+                    unloaded += 1
+                except (RuntimeError, IndexError):
+                    continue
+            if removed_total > 0:
+                try:
+                    scroll_bar = self.chat_scroll_area.verticalScrollBar()
+                    with self._programmatic_scroll():
+                        scroll_bar.setValue(max(0, scroll_bar.value() - removed_total))
+                except (RuntimeError, AttributeError):
+                    pass
+        finally:
+            self._is_virtual_recycling = False
+        if unloaded:
+            cost_ms = (time.perf_counter() - started) * 1000.0
+            logger.info(
+                f"[render-quota] hard-enforce unloaded={unloaded} "
+                f"rendered={self._rendered_card_count}/{quota} cost={cost_ms:.1f}ms"
+            )
+            # 冷却表只保留仍在批次范围内的键，避免长期累积
+            stale = [k for k in recent if k >= len(self._batch_cards)]
+            for k in stale:
+                recent.pop(k, None)
+        return True
+
     def _recycle_lru_batches(self):
         """B4 温和层：并发页超限时按「距可视区最远优先」淘汰批次 UI。
 
@@ -14513,6 +14703,16 @@ class OpenAIChatToolWindow(ToolWindow):
         quota = self._effective_max_rendered_cards()
         if self._rendered_card_count <= quota:
             return
+
+        # [T-006] 配额硬约束分支：真实窗口启用（桩实例自动回退旧策略）。
+        # 与旧链的关键差别：不把保留缓冲当卸载下限，按距离就近保留到配额。
+        # 开关 DRIFOX_RENDER_QUOTA_HARD=0 可一键回退到下面的旧逻辑。
+        try:
+            if self._hard_quota_active() and self._enforce_render_quota(quota):
+                self._maybe_strong_recycle()
+                return
+        except Exception as exc:  # noqa: BLE001 - 新策略异常不得阻断旧链
+            logger.warning(f"[render-quota] hard-enforce 失败，回退旧策略: {exc}")
 
         # 可视区几何只解析一次，保护判定与距离计算共用（避免逐批反复扫布局）
         vp_range = self._resolve_viewport_range()

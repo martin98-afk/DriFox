@@ -218,7 +218,7 @@ def test_stale_zero_count_recovers_before_quota_check():
         _virtual_buffer_batches=lambda: 2,
     )
 
-    def _fake_unload(idx):
+    def _fake_unload(idx, force=False):
         win._batch_cards[idx] = None
         unloaded.append(idx)
         win._rendered_card_count -= 1
@@ -328,7 +328,7 @@ def test_streaming_and_welcome_batches_never_eligible():
     assert win._batch_is_streaming_or_welcome(2) is False
 
 
-def test_lru_recycle_degrades_when_all_batches_protected():
+def test_lru_recycle_degrades_when_all_batches_protected(monkeypatch):
     """全部批次落在可视区 ±1 内时，仍要按距离降级淘汰到配额内。
 
     修复前：candidates 为空 → 循环不执行 → 计数永久停在超配额状态。
@@ -336,7 +336,11 @@ def test_lru_recycle_degrades_when_all_batches_protected():
     T42 语义收紧后：降级候选只有 dist > _virtual_buffer_batches()（桩上回退 1）
     才会被真的卸载，dist ≤ buffer 的仍被「卸了立刻被建回」护栏挡住。故视口取
     (3,4)：dist(0)=2 > 1 是唯一可降级批次，dist(5)=0 在视口邻域守住。
+
+    [T-006] 本用例锁定的是**旧策略**的护栏语义（DRIFOX_RENDER_QUOTA_HARD=0）；
+    新策略（默认开）按距离就近保留到配额，由 test_hard_quota_converges_to_quota 覆盖。
     """
+    monkeypatch.setenv("DRIFOX_RENDER_QUOTA_HARD", "0")
     win = _make_window()
     win._batch_cards = [[_card()] for _ in range(6)]
     win._rendered_card_count = 6
@@ -348,7 +352,7 @@ def test_lru_recycle_degrades_when_all_batches_protected():
         batch[0].height.return_value = 3000
     unloaded = []
 
-    def _fake_unload(idx):
+    def _fake_unload(idx, force=False):
         win._batch_cards[idx] = None
         unloaded.append(idx)
         win._rendered_card_count -= 1
@@ -373,7 +377,7 @@ def test_lru_recycle_never_unloads_viewport_batches():
     win._viewport_batch_range = lambda: (1, 1)
     unloaded = []
 
-    def _fake_unload(idx):
+    def _fake_unload(idx, force=False):
         win._batch_cards[idx] = None
         unloaded.append(idx)
         win._rendered_card_count -= 1
@@ -691,3 +695,114 @@ def test_restore_step_counts_new_cards(monkeypatch):
     win._recount_rendered_cards()
     post = win._rendered_card_count
     assert pre == post, f"记账与实况漂移：pre={pre} post={post}"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# [T-006] 配额硬约束：按「距视口由近到远」保留到配额，不再受缓冲下限约束
+# ══════════════════════════════════════════════════════════════════════
+
+
+def test_hard_quota_converges_to_quota():
+    """40 批会话：活跃页必须收敛到配额内（旧策略因 dist<=buffer 恒 break 不收敛）。
+
+    复现 T-002 实测场景：24-40 批会话、配额 6、视口 8 批；旧链降级循环的
+    `if dist <= _buffer(16): break` 使淘汰一次都不执行（日志 rendered=26 quota=6）。
+    """
+    win = _make_window()
+    win._batch_cards = [[_card()] for _ in range(40)]
+    win._rendered_card_count = 40
+    win._effective_max_rendered_cards = lambda: 6
+    # 视口 3 批（0-2）：配额 6 必须装得下视口，否则物理上不可能收敛
+    win._resolve_viewport_range = lambda vp=None: (0, 2)
+    win._batch_fully_rendered = lambda cards: True
+    win._batch_is_streaming_or_welcome = lambda idx: False
+    unloaded = []
+
+    def _fake_unload(idx, force=False):
+        win._batch_cards[idx] = None
+        unloaded.append(idx)
+        win._rendered_card_count -= 1
+        return 0
+
+    win._unload_batch = _fake_unload
+    win._recycle_lru_batches()
+
+    assert win._rendered_card_count <= 6, (
+        f"活跃页未收敛到配额：rendered={win._rendered_card_count} quota=6"
+    )
+    assert all(i > 3 for i in unloaded), f"视口及近邻批次不得卸载，实际卸载 {unloaded}"
+    # 最近优先：被卸的都是远端的批（20-39），近端应保留
+    assert min(unloaded) >= 5, f"应优先保留近视口批次，实际卸载 {sorted(unloaded)[:5]}"
+
+
+def test_hard_quota_keeps_viewport_and_streaming():
+    """视口内批次与流式卡批次永不卸载（即使超配额）。"""
+    win = _make_window()
+    win._batch_cards = [[_card()] for _ in range(10)]
+    win._rendered_card_count = 10
+    win._effective_max_rendered_cards = lambda: 2
+    win._resolve_viewport_range = lambda vp=None: (0, 1)
+    win._batch_fully_rendered = lambda cards: True
+    # 批 5 是流式卡所在批次 → 必须守住
+    win._batch_is_streaming_or_welcome = lambda idx: idx == 5
+    unloaded = []
+
+    def _fake_unload(idx, force=False):
+        win._batch_cards[idx] = None
+        unloaded.append(idx)
+        win._rendered_card_count -= 1
+        return 0
+
+    win._unload_batch = _fake_unload
+    win._recycle_lru_batches()
+    assert 0 not in unloaded and 1 not in unloaded, "视口内批次不得卸载"
+    assert 5 not in unloaded, "流式卡批次不得卸载"
+
+
+def test_hard_quota_respects_recent_unload_cooldown():
+    """2 秒内卸载过的批次不再重复卸载（防卸载-重建抖动）。"""
+    import time as _t
+
+    win = _make_window()
+    win._batch_cards = [[_card()] for _ in range(8)]
+    win._rendered_card_count = 8
+    win._effective_max_rendered_cards = lambda: 4
+    win._resolve_viewport_range = lambda vp=None: (0, 1)
+    win._batch_fully_rendered = lambda cards: True
+    win._batch_is_streaming_or_welcome = lambda idx: False
+    win._recent_unload_at = {7: _t.time(), 6: _t.time()}
+    unloaded = []
+
+    def _fake_unload(idx, force=False):
+        win._batch_cards[idx] = None
+        unloaded.append(idx)
+        win._rendered_card_count -= 1
+        return 0
+
+    win._unload_batch = _fake_unload
+    win._recycle_lru_batches()
+    assert 6 not in unloaded and 7 not in unloaded, f"冷却期批次不得重复卸载：{unloaded}"
+
+
+def test_hard_quota_switch_off_falls_back_to_legacy(monkeypatch):
+    """DRIFOX_RENDER_QUOTA_HARD=0 时回退旧策略（可用旧降级语义）。"""
+    monkeypatch.setenv("DRIFOX_RENDER_QUOTA_HARD", "0")
+    win = _make_window()
+    assert win._hard_quota_active() is False
+    win._batch_cards = [[_card()] for _ in range(6)]
+    win._rendered_card_count = 6
+    win._effective_max_rendered_cards = lambda: 3
+    win._viewport_batch_range = lambda: (3, 4)
+    for batch in win._batch_cards:
+        batch[0].height.return_value = 3000
+    unloaded = []
+
+    def _fake_unload(idx, force=False):
+        win._batch_cards[idx] = None
+        unloaded.append(idx)
+        win._rendered_card_count -= 1
+        return 0
+
+    win._unload_batch = _fake_unload
+    win._recycle_lru_batches()
+    assert unloaded == [0], f"开关关闭应回到旧降级语义，实际 {unloaded}"
