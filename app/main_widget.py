@@ -18834,6 +18834,15 @@ class OpenAIChatToolWindow(ToolWindow):
         if store is None:
             store = UndoDeleteStore()
             self._undo_delete_store = store
+            # 启动时清一次崩溃残留的旧快照（内存治理：快照已落盘）
+            try:
+                from app.widgets.cards.floating.undo_delete_store import (
+                    cleanup_stale_snapshots,
+                )
+
+                cleanup_stale_snapshots()
+            except Exception:  # noqa: BLE001 - 清理失败不影响功能
+                pass
         return store
 
     def _build_undo_entry(
@@ -19219,10 +19228,12 @@ class OpenAIChatToolWindow(ToolWindow):
         ops = entry.file_restore_ops or []
         if not ops:
             return
+        from app.widgets.cards.floating.undo_delete_store import load_op_content
+
         restored = 0
         for op in ops:
             file_path = op.get("file_path")
-            content = op.get("content")
+            content = load_op_content(op)
             if not file_path or content is None:
                 continue
             try:
@@ -19250,9 +19261,20 @@ class OpenAIChatToolWindow(ToolWindow):
 
         读原始字节而非文本：写回走 ``write_bytes``，避免 Windows 文本模式
         ``open(p, "w")`` 把 \\n 静默转成 \\r\\n、翻转整文件行尾（AGENTS.md 行尾纪律）。
+
+        [MEM] 内存治理：内容直接落盘（cache/undo_snapshots），内存只留路径 + 大小；
+        撤销时由 ``load_op_content`` 读回。落盘失败自动退回内存 bytes（功能不受影响）。
         """
+        from app.widgets.cards.floating.undo_delete_store import spill_snapshot_op
+
         snapshots: List[Dict[str, Any]] = []
         seen = set()
+        session_id = ""
+        try:
+            cur = self.session_manager.get_current_session() if self.session_manager else None
+            session_id = str(getattr(cur, "session_id", "") or "")
+        except Exception:  # noqa: BLE001
+            session_id = ""
         for op in operations or []:
             file_path = op.get("file_path")
             if not file_path or file_path in seen:
@@ -19265,7 +19287,9 @@ class OpenAIChatToolWindow(ToolWindow):
                 if target.stat().st_size > self.FILE_SNAPSHOT_MAX_BYTES:
                     logger.warning(f"[UNDO] 文件超过快照上限，恢复消息时不会写回: {file_path}")
                     continue
-                snapshots.append({"file_path": file_path, "content": target.read_bytes()})
+                snapshots.append(
+                    spill_snapshot_op({"file_path": file_path, "content": target.read_bytes()}, session_id)
+                )
             except Exception as e:
                 logger.warning(f"[UNDO] 文件快照失败: {file_path} - {e}")
         return snapshots
