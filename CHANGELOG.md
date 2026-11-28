@@ -4,9 +4,9 @@
 - 助手记忆工具按作用域校验写入模式。项目笔记支持追加和整体替换，全局条目支持按 ID 阅读、修改和删除。批量整理先依次验证全部操作，再一次提交。
 - 会话开始时，全局记忆在分区内优先展示置顶和最近更新的条目，项目笔记按完整章节或自然段取舍。日常写入只追加事件日志，显式压缩支持按设备归档。
 
-## [v0.7.7] - 2026-11-28 (重新发布 #5)
+## [v0.7.7] - 2026-11-28 (重新发布 #6)
 
-自 v0.7.6 以来的变更 | 提交数：58 · 文件变更：731 · +41125/-19122 | 贡献者：dingma, martin98-afk, drifox-bot
+自 v0.7.6 以来的变更 | 提交数：71 · 文件变更：667 · +42718/-20481 | 贡献者：dingma, martin98-afk, drifox-bot
 
 ### ✨ 新功能 (New Features)
 
@@ -138,6 +138,29 @@
 
 - 插件市场清单自动重生成（`marketplace.json`，GitHub Actions bot）。
 - 重新发布 #5：纳入 2026-11-28 21:47~22:51 的 5 个提交（39 文件 / +2723-648），重建 tag 与 Release。
+
+### ✨ 新功能 (New Features) (重新发布 #6 追加)
+
+- **任务指派闭环与补投** (`app/core/team/team_manager.py` · `plugins/system-team/tools/team_tools.py`): 指派邮件随任务清单原子落盘到发件箱，重试复用同一邮件 ID 以保留已消费邮件状态；新增 `retry_assignment_notifications`，由成员邮箱监听定时器补投（含进程重启前已提交的指派）。负责人每次变更写入 `assignment_history`，旧负责人另收解除指派通知，避免按旧分工继续执行。回归 `tests/core/test_team_mail_lost_recovery.py`。
+- **任务认领与进度上报** (`plugins/system-team/tools/team_tools.py` · `plugins/system-commands/commands/team.md` · `plugins/system-hooks/hooks/hooks.json`): `team_task` 支持 claim 认领待认领项、更新整数 progress、completed 锁定并记为 100%、按编号 delete；旧清单加载时按状态回填 progress 与 `last_id`。`already_completed` 回执需读原 `completed_by`/`completed_at`，避免重复认领与重复发报。
+- **看板泳道处理时段** (`plugins/team-board/ui/flow.py` · `board.py`): 新增 `LaneSpan`，记录从「开始处理」到结束事件跨过的行区间；未结束的时段延伸到可见末行，多行处理在泳道上连续可见。
+- **团队协作指引改版** (`plugins/system-agents/agents/leader.md` · `plugins/system-hooks/hooks/hooks.json` · `stop_guidance.py`): 按任务编号组织协作，明确指派、认领、进度、完成锁定的操作顺序与 P0/P1/P2 打断级别响应；Stop 阶段指引改为核对本任务状态与进度是否已更新。
+
+### 🐛 问题修复 (Bug Fixes) (重新发布 #6 追加)
+
+- **多窗口模型选择串味** (`app/main_widget.py` · `app/widgets/tab_manager_window.py` · `tests/widgets/test_model_selection_isolation.py`): 窗口创建时锚定模型选择快照，已解析过选择的窗口不再跟随全局 `llm_selected_model`（其语义是「最近一次在任意标签页选中」）；配置视图未就绪时收到其他标签页广播，保留本窗口已定选择而不回退全局。空模型名改为从源视图补全具体模型名，消除长期跟随全局配置模型名称的隐性通道，并新增重载改写选择的诊断日志。
+- **团队邮件 round 口径漂移** (`app/core/conversation/message_content.py` · `app/widgets/question_edge_navigator.py` · `app/widgets/ui_helpers.py` · `tests/core/test_team_mail_display.py`): 按内容是否被 `<team-mail-hook>` 包裹区分两种 TeamMail——流式 hook 注入形态不渲染卡片、不进刻度、不占 user round，且其触发的回复不再挂到上一个真实提问的预览；非流式的普通任务邮件是真实用户消息，照常渲染并占 round。此前单一 `_hook_event` 判据让渲染、撤回与差异统计三处口径漂移，表现为撤回静默失败与 `cannot determine valid round_index`。
+- **工具块标题重复 tooltip** (`app/widgets/render_helpers.py` · `tests/widgets/test_tool_block_desc_title.py`): 标题位不再挂 `title` 属性，悬停不再把可见文案重复弹一遍。
+- **同名工具多调用串行** (`app/core/workers/chat_worker.py`): 串行判据在「交互型工具」之外补上 `ordered_calls` 元数据——同一工具名在一轮里出现多次且声明了顺序依赖时也串行执行，避免并发乱序。
+- **看板字号缩放** (`plugins/team-board/ui/appearance.py` · `board.py`): 表头高度、状态 pill、成员标识与列宽按全局字号缩放，切换字号后重算行高列宽而非沿用固定像素；成员名被列宽截断时悬停显示完整名字与窗口 id。
+
+### 🎨 样式改进 (Style) (重新发布 #6 追加)
+
+- **插件市场卡片下载量位置** (`plugins/plugin-marketplace/ui/cards.py`): 下载量从 footer 元信息行移到卡片右上角与标题同行，窄卡片下不再被版本号挤掉。
+
+### 🔧 其他 (Chores & Build) (重新发布 #6 追加)
+
+- 重新发布 #6：纳入 2026-11-28 22:55~2026-11-29 00:44 的 7 个提交（26 文件 / +1447-412），重建 tag 与 Release。
 
 ## [v0.7.6] - 2026-11-27 (重新发布 #2)
 
