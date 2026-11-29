@@ -4304,11 +4304,8 @@ class MessageCard(SimpleCardWidget):
             from app.widgets.ui_helpers import _detach_focus_from_widgets
 
             _detach_focus_from_widgets([viewer])
-            # 🛡️ 必须先 hide() 再 setParent(None)：CodeWebViewer 持有原生 HWND，
-            # 可见状态下脱离父窗口树会让 Chromium 弹出独立原生窗口（白窗一闪），
-            # 与 main_widget 里其它 detach 点（_clear_chat_area / ui_helpers）同一护栏。
+            # 隐藏后由池直接接管。省去临时顶层窗口，入池失败则由下方排队销毁。
             viewer.hide()
-            viewer.setParent(None)
         except RuntimeError:
             return False
         self.viewer = None

@@ -3,17 +3,8 @@
 
 背景：关 tab 后 viewer 入 WebViewPool 保活，池内 renderer 进程（单个
 65~217MB）原本只有关闭最后一个 tab 才清池 → 「关闭对话后内存不回落」。
-修复：release 入池挂 60s 单发 QTimer（DRIFOX_WEBVIEW_POOL_IDLE_GC 可关，
-import 期固化），acquire 命中取消；到点有新鲜成员（<60s）重排下一窗，
-全过期 clear() 清池。与 T31（memory_governor kill pid）正交：清池销毁
-viewer 对象，T31 kill 进程，互不引用对方状态。
-
-覆盖（QTimer 不等真实 60s：直接调 _idle_gc 驱动逻辑）：
-1. env 开关两态：默认开（release 挂调度）/ 关（完全回现状不挂 timer）
-2. release 挂调度：单发、interval 正确、多次 release 合并同一 timer
-3. acquire 命中 → cancel
-4. _idle_gc 新鲜度重排：有 <60s 成员 → 不清池且重排
-5. _idle_gc 全过期 → clear() 清池
+每页按归还时间独立计时，保留尚在复用窗口内的页面。测试直接驱动
+单发定时器的回调，验证回收、复用和 PID 移交，不等待真实的 180 秒。
 """
 
 import os
@@ -73,7 +64,7 @@ def pool(qapp):
 
 class TestEnvSwitch:
     def test_enabled_by_default_releases_schedule_gc(self, pool):
-        """默认开：release 成功入池后挂出单发 timer 且 interval=60s"""
+        """默认开：release 成功入池后挂出单发 timer 且 interval=180s"""
         assert pool.release(_StubViewer()) is True
         timer = pool._idle_gc_timer
         assert timer is not None
@@ -90,7 +81,7 @@ class TestEnvSwitch:
 
 class TestScheduleAndCancel:
     def test_multiple_releases_merge_into_one_timer(self, pool):
-        """多次 release：start() 重启合并为同一 timer 实例"""
+        """多次 release 共用同一 timer 实例"""
         pool.release(_StubViewer())
         t1 = pool._idle_gc_timer
         pool.release(_StubViewer())
@@ -98,7 +89,7 @@ class TestScheduleAndCancel:
         assert t1.isActive()
 
     def test_acquire_hit_cancels_pending_gc(self, pool):
-        """60s 内重开 tab：acquire 命中 → 取消待执行清池"""
+        """180s 内重开 tab：acquire 命中 → 取消待执行清池"""
         v = _StubViewer()
         pool.release(v)
         assert pool._idle_gc_timer.isActive()
@@ -127,7 +118,7 @@ class TestScheduleAndCancel:
 
 class TestIdleGc:
     def test_fresh_member_reschedules_and_keeps(self, pool):
-        """GC 到点有 <60s 新鲜成员 → 不清池、重排下一窗"""
+        """GC 提前唤醒时保留新鲜成员，再等剩余时间"""
         v = _StubViewer()
         pool.release(v)
         v._pool_idle_since = time.time()  # 强制新鲜
@@ -151,3 +142,22 @@ class TestIdleGc:
         v._pool_idle_since = 0
         pool._idle_gc()
         assert pool.size() == 0
+
+    def test_expired_page_released_while_other_bucket_remains_reusable(self, pool, monkeypatch):
+        old = _StubViewer(pid=431)
+        recent = _StubViewer(pid=432)
+        assert pool.release(old)
+        timer = pool._idle_gc_timer
+        timer.start(50)
+        assert pool.release(recent, light=True)
+        assert timer.interval() == 50
+        now = time.time()
+        old._pool_idle_since = now - _IDLE_GC_DELAY_MS / 1000 - 1
+        recent._pool_idle_since = now - _IDLE_GC_DELAY_MS / 1000 + 12
+        handed_over = []
+        monkeypatch.setattr(pool, "_handover_pids_to_ledger", handed_over.extend)
+        pool._idle_gc()
+        assert pool.size() == 0 and handed_over == [431]
+        assert timer.isActive() and 11_000 <= timer.interval() <= 12_000
+        assert pool.acquire(light=True) is recent
+        assert not timer.isActive()

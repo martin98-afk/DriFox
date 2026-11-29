@@ -187,18 +187,30 @@ def test_remove_placeholder_hides_before_reparent(qapp):
     assert layout.indexOf(ph) < 0
 
 
-def test_detach_viewer_hides_before_reparent_in_source():
-    """源码断言：CodeWebViewer detach 先 hide() 再 setParent(None)。
+def test_detach_viewer_is_hidden_before_pool_takes_ownership(qapp, monkeypatch):
+    from app.widgets import message_card
+    from app.widgets.webview_pool import WebViewPool
 
-    构造真实 QWebEngineView 代价高（需 Chromium 初始化），且不可见时行为与
-    实机不一致，故锁源码顺序而非行为。
-    """
-    with open("app/widgets/message_card.py", encoding="utf-8") as f:
-        src = f.read()
-    start = src.index("def detach_viewer(")
-    body = src[start : src.index("self.viewer = None", start)]
-    assert "viewer.hide()" in body, "detach 前必须隐藏 viewer"
-    assert body.index("viewer.hide()") < body.index("viewer.setParent(None)"), "hide 必须在断父之前"
+    container = QWidget()
+    layout = QVBoxLayout(container)
+    viewer = QWidget(container)
+    layout.addWidget(viewer)
+    container.show()
+    card = MagicMock(viewer=viewer, role="assistant", _streaming=False, _viewer_layout=layout)
+    monkeypatch.setattr(message_card, "CodeWebViewer", QWidget)
+
+    def accept_return(widget, light):
+        assert widget is viewer and widget.isHidden()
+        assert widget.parentWidget() is container
+        return True
+
+    monkeypatch.setattr(WebViewPool.get_instance(), "release", accept_return)
+    try:
+        assert MessageCard.detach_viewer(card)
+        assert card.viewer is None and layout.indexOf(viewer) == -1
+    finally:
+        container.close()
+        container.deleteLater()
 
 
 def _make_scroll_win():

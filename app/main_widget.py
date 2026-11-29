@@ -22140,11 +22140,29 @@ class OpenAIChatToolWindow(ToolWindow):
             InfoBar.warning(title="无法预览图片", content=reader.errorString(), parent=self)
             return
         edited = _show_image_preview(
-            QPixmap.fromImage(image), self, annotation_dir=(get_app_data_dir() / "screenshots" / "annotated").resolve()
+            QPixmap.fromImage(image),
+            self,
+            annotation_dir=(get_app_data_dir() / "screenshots" / "annotated").resolve(),
+            inject=False,
         )
         if edited and path in self._attachments:
             self.input_area.replace_image_reference(path, os.path.normpath(edited), self._attachments)
             self.input_area.setFocus()
+
+    def inject_image_to_input(self, path: str):
+        """把一张图片作为新附件加入输入框（预览「注入输入框」的统一入口）
+
+        附件栏与正文胶囊同时登记，与拖放/粘贴走同一条通道；
+        附件栏是唯一真相源，重重建芯片由 :meth:`_rebuild_attachment_chips` 负责。
+        """
+        if not path or not os.path.exists(path):
+            return
+        if path in self._attachments:
+            self.input_area.setFocus()
+            return
+        self._on_files_dropped([path])
+        self.input_area.insert_file_mention(path)
+        self.input_area.setFocus()
 
     def _replace_image_attachment(self, old: str, new: str):
         if old in self._attachments:

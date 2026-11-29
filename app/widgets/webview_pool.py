@@ -28,6 +28,7 @@
 """
 
 import contextlib
+import math
 import os
 import time
 from typing import Dict, List, Optional, Set
@@ -89,7 +90,7 @@ _IDLE_GC_ENABLED = _load_idle_gc_enabled()
 def _idle_gc_enabled() -> bool:
     return _IDLE_GC_ENABLED
 
-# 延迟清池窗口：最后一次 release 后 180s 内无 acquire 命中才清。
+# 页面复用窗口：每个 viewer 自归还起可等待 180s。
 # [#R3/#11c] 30s → 180s：池心跳实测 94% 采样两桶皆空，命中率 9% 不是取不到
 # 而是没货——30s 比实测 acquire 间隔（60~120s）还短，归还的 viewer 在下次
 # 取用前就被 _idle_gc → clear() 清掉（67 次归还中 22 次如此）。180s 覆盖
@@ -233,7 +234,7 @@ class WebViewPool:
             self._stats["evicted"] += 1
             self._safe_delete(oldest)
         bucket.append(viewer)
-        # perf: #26 入池即挂延迟清池（多次 release 经 start() 重启天然合并）
+        # 为首个空闲页面启动计时，其他页面沿用同一计时器。
         self._schedule_idle_gc()
         self._stats["release"] += 1
         self._failures = 0
@@ -251,17 +252,22 @@ class WebViewPool:
         复用安全性：移交 pid 若被新卡片共享复用，T31/闸门 kill 前的
         _pid_still_in_use 卡片护栏命中跳过，不会误杀在用 renderer。
         """
-        handover = []
+        self._cancel_idle_gc()
+        viewers = [viewer for bucket in self._idle.values() for viewer in bucket]
         for bucket in self._idle.values():
-            while bucket:
-                viewer = bucket.pop(0)
-                try:
-                    pid = int(viewer.__dict__.get("_renderer_pid", 0) or 0)
-                except Exception:
-                    pid = 0
-                if pid > 0:
-                    handover.append(pid)
-                self._safe_delete(viewer)
+            bucket.clear()
+        self._dispose_idle(viewers)
+
+    def _dispose_idle(self, viewers) -> None:
+        handover = []
+        for viewer in viewers:
+            try:
+                pid = int(viewer.__dict__.get("_renderer_pid", 0) or 0)
+            except Exception:
+                pid = 0
+            if pid > 0:
+                handover.append(pid)
+            self._safe_delete(viewer)
         if handover:
             self._handover_pids_to_ledger(handover)
 
@@ -292,13 +298,8 @@ class WebViewPool:
 
     # ── [MEM #26] 池内 idle 延迟清池 ────────────────────────────
 
-    def _schedule_idle_gc(self) -> None:
-        """挂/重启延迟清池单发 QTimer（最后一次 release 后 180s 无复用即清）。
-
-        QTimer 挂 _ensure_host() 的 host：本类非 QObject，self 挂不了；
-        host 与池同生命周期，timer 随 host 销毁，无泄漏。已存在则 start()
-        重启 —— 多次关 tab 天然合并成一窗。
-        """
+    def _schedule_idle_gc(self, delay_ms: int = _IDLE_GC_DELAY_MS) -> None:
+        """单个定时器守候最早到期的页面，新归还的视图不延长已有等待。"""
         if not _idle_gc_enabled():
             return
         host = self._ensure_host()
@@ -310,7 +311,8 @@ class WebViewPool:
             timer.setSingleShot(True)
             timer.timeout.connect(self._idle_gc)
             self._idle_gc_timer = timer
-        timer.start(_IDLE_GC_DELAY_MS)
+        if not timer.isActive():
+            timer.start(delay_ms)
 
     def _cancel_idle_gc(self) -> None:
         """acquire 命中池时取消待执行的清池（180s 内重开 tab 的场景）。"""
@@ -319,21 +321,25 @@ class WebViewPool:
             timer.stop()
 
     def _idle_gc(self) -> None:
-        """到点检查：有任何池内成员未满 180s → 重排下一窗；全过期 → clear()。
-
-        重排防御 GC pending 期间归还的实例：release 会重启 timer，但
-        timeout 与事件队列的交错顺序不可依赖，这里按新鲜度兜底重排。
-        与 T31 正交自洽：清池先行则 _idle_pool_pids 候选消失；同拍竞态
-        无害（clear 销毁 viewer 对象，T31 kill pid，互不引用对方状态）。
-        """
+        """按各页面的归还时间释放，到最早剩余期限时再检查。"""
+        self._cancel_idle_gc()
         now = time.time()
+        expired = []
+        next_delay = None
         for bucket in self._idle.values():
+            keep = []
             for viewer in bucket:
-                ts = float(getattr(viewer, "_pool_idle_since", 0) or 0)
-                if now - ts < _IDLE_GC_DELAY_S:
-                    self._schedule_idle_gc()
-                    return
-        self.clear()
+                since = getattr(viewer, "_pool_idle_since", 0) or 0
+                remaining = _IDLE_GC_DELAY_S - (now - since)
+                if remaining <= 0:
+                    expired.append(viewer)
+                else:
+                    keep.append(viewer)
+                    next_delay = remaining if next_delay is None else min(next_delay, remaining)
+            bucket[:] = keep
+        self._dispose_idle(expired)
+        if next_delay is not None:
+            self._schedule_idle_gc(max(1, min(_IDLE_GC_DELAY_MS, math.ceil(next_delay * 1000))))
 
     # ── [O4] 池命中率周期日志 ──────────────────────────────────
 
@@ -464,8 +470,7 @@ class WebViewPool:
 
     @staticmethod
     def _safe_delete(viewer) -> None:
-        with contextlib.suppress(Exception):
-            viewer.setParent(None)
+        # 已归还的视图在隐藏宿主下等待析构，移出桶即可，无需另建顶层窗口。
         with contextlib.suppress(Exception):
             viewer.deleteLater()
 

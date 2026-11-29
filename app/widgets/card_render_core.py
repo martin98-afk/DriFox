@@ -16,7 +16,10 @@ import threading
 from collections import OrderedDict
 from functools import lru_cache
 from html import escape, unescape
-from typing import Any, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
+
+if TYPE_CHECKING:
+    from app.widgets.render.web_skeleton import WebSkeleton
 import orjson as json
 from loguru import logger
 from markdown import Markdown
@@ -3596,7 +3599,7 @@ def _dispatch_final_render_done(seq: int, fut, wself, md_len: int = 0) -> None:
 # 多张卡片间共享，避免每张卡片独立构造大段 CSS/JS 模板。
 # 缓存键：(is_light, theme_fingerprint, font_family, ...)
 # OrderedDict LRU：超限时淘汰最久未用条目（骨架 ~54KB/条，48 条 ≈ 2.6MB 上限）
-_skeleton_cache: "OrderedDict[tuple, str]" = OrderedDict()
+_skeleton_cache: "OrderedDict[tuple, WebSkeleton]" = OrderedDict()
 _SKELETON_CACHE_MAX = 48
 # 🆕 方案 A（#33）：骨架缓存版本号——骨架 JS/DOM 结构变更时必须递增，
 # 强制旧缓存失效。教训：#26 data-order 修复依赖骨架 JS 的 getPos 逻辑，

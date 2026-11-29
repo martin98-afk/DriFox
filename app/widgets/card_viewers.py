@@ -100,6 +100,7 @@ from app.widgets.render import (
     render_message,
 )
 from app.widgets.render.group_dom import GROUP_CSS, GROUP_JS
+from app.widgets.render.web_skeleton import WebSkeleton
 from app.plugins.contracts.message_layout import ORIGINAL, describe_group
 from app.widgets.render_crash_queue import RenderCrashQueue
 from app.widgets.card_render_core import (
@@ -351,6 +352,7 @@ class ConsoleMonitorPage(QWebEnginePage):
     # 表现为"工具与思考折叠框内部滚不动"（2026-10-14 修）。
     bodyInnerScrollableChanged = pyqtSignal(bool)
     contentReady = pyqtSignal()
+    skeletonScriptFailed = pyqtSignal(str)
     toolDiffRequested = pyqtSignal(str)  # tool_call_id
     toolBodyRequested = pyqtSignal(str)  # tool_call_id：懒注入块展开时请求 body 内容
     subAgentLogRequested = pyqtSignal(str)  # task_ids (comma-separated)
@@ -467,6 +469,9 @@ class ConsoleMonitorPage(QWebEnginePage):
                     self.bodyInnerScrollableChanged.emit(inner_scrollable)
         elif msg == "pywebview_action:group_toggle":
             self.groupToggleRequested.emit()
+        elif msg.startswith("pywebview_script_failed:"):
+            url = msg.removeprefix("pywebview_script_failed:")
+            _defer_emit(self, lambda: self.skeletonScriptFailed.emit(url))
         elif msg == "pywebview_ready":
             self.contentReady.emit()
         elif msg.startswith("pywebview_action:"):
@@ -1255,6 +1260,7 @@ class CodeWebViewer(QWebEngineView):
         self._page.bodyInnerScrollableChanged.connect(self._on_inner_scrollable_reported)
         self._page.cardReadingChanged.connect(self._on_card_reading_changed)
         self._page.contentReady.connect(self._on_js_ready)
+        self._page.skeletonScriptFailed.connect(self._retry_skeleton_inline)
         self._page.toolDiffRequested.connect(self.toolDiffRequested)
         self._page.toolBodyRequested.connect(self._serve_tool_body)
         self._page.subAgentLogRequested.connect(self.subAgentLogRequested)
@@ -2665,6 +2671,7 @@ class CodeWebViewer(QWebEngineView):
         self._webgl_ctx_lost_count = 0
 
     def _on_js_ready(self):
+        self._loading_skeleton = None
         self._is_js_ready = True
         # 崩溃/上下文丢失自愈成功的唯一确认点（contentReady 已到）。
         self._mark_self_heal_success()
@@ -2741,6 +2748,16 @@ class CodeWebViewer(QWebEngineView):
                     )
             except Exception:  # noqa: BLE001 - 观测不得反噬主流程
                 pass
+
+    def _show_skeleton(self, document: WebSkeleton):
+        self._loading_skeleton = document
+        self.setHtml(document.page_html, QUrl.fromLocalFile(_PROJECT_ROOT + "/"))
+
+    def _retry_skeleton_inline(self, url: str):
+        document = self.__dict__.get("_loading_skeleton")
+        if document is not None and QUrl(document.script_url) == QUrl(url):
+            self._loading_skeleton = None
+            self.setHtml(document.inline_html, QUrl.fromLocalFile(_PROJECT_ROOT + "/"))
 
     def _load_skeleton(self):
         # 🛡️ 透明合成必须在导航前重申（2026-11-13）：Chromium 合成面一旦丢失
@@ -2826,7 +2843,7 @@ class CodeWebViewer(QWebEngineView):
             _skeleton_cache.move_to_end(cache_key)  # LRU：命中提升为最新
             # [MEM] 池化复用的 view 可能仍处于 Frozen：导航前先恢复 Active
             self._thaw_page_if_frozen()
-            self.setHtml(cached, QUrl.fromLocalFile(_PROJECT_ROOT + "/"))
+            self._show_skeleton(cached)
             # 🛡️ 透明合成重申：page 的 backgroundColor 只在「下一次导航」才生效，
             # 而白底固化（Chromium 合成属性丢失后回退默认白底）一旦发生，
             # 仅 setHtml 之外的重申都无法恢复。这里紧跟导航之后重申，覆盖
@@ -7975,14 +7992,15 @@ class CodeWebViewer(QWebEngineView):
         </html>
         """
         # 存入全局骨架缓存，避免后续卡片重复构造同一 HTML 模板
-        _skeleton_cache[cache_key] = html
+        document = WebSkeleton(html)
+        _skeleton_cache[cache_key] = document
         _skeleton_cache.move_to_end(cache_key)
         if len(_skeleton_cache) > _SKELETON_CACHE_MAX:
             _skeleton_cache.popitem(last=False)  # LRU：淘汰最久未用
         # 以项目根目录为基础 URL，使相对路径图片（如 images/xxx.png）可正确解析
         # [MEM] 离屏冻结过的页先恢复 Active，否则导航会被挂起
         self._thaw_page_if_frozen()
-        self.setHtml(html, QUrl.fromLocalFile(_PROJECT_ROOT + "/"))
+        self._show_skeleton(document)
         # 🛡️ 同上（缓存命中分支）：导航后重申透明合成，防 HTML 区白底固化。
         self.ensure_transparent_composition()
 
@@ -13024,11 +13042,48 @@ def _fence_assets_for_skeleton() -> tuple:
     return (assets_js, perms_js, tuple(sig))
 
 
-def _show_image_preview(pixmap, parent=None, *, annotation_dir=None) -> str | None:
+def _inject_image_to_input(path: str, parent=None) -> None:
+    """预览产物 → 会话输入框（附件栏 + 正文胶囊）。
+
+    优先用预览的宿主窗口（消息卡向上找主窗口），拿不到再回退窗口登记表；
+    多窗口下按活跃窗口选，避免注到别的会话。
+    """
+    if not path:
+        return
+    try:
+        host = parent.window() if parent is not None else None
+        if host is not None and hasattr(host, "inject_image_to_input"):
+            host.inject_image_to_input(path)
+            return
+        from app.core.infra.window_registry import alive_window_instances
+
+        windows = [w for w in alive_window_instances() if hasattr(w, "inject_image_to_input")]
+        if not windows:
+            return
+        target = next((w for w in windows if w.isActiveWindow()), None)
+        if target is None:
+            visible = [w for w in windows if w.isVisible()]
+            target = visible[-1] if visible else windows[-1]
+        target.inject_image_to_input(path)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[ImagePreview] 注入输入框失败: {exc}")
+
+def _show_image_preview(pixmap, parent=None, *, annotation_dir=None, inject=True) -> str | None:
+    """图片预览。annotation_dir 缺省即启用标注（所有预览都可标注）；
+    inject=True 时工具栏提供「注入输入框」，交给宿主会话。"""
     from app.widgets.image_lightbox import ImageLightbox
 
     if pixmap is not None and not pixmap.isNull():
-        preview = ImageLightbox(pixmap, parent, annotation_dir=annotation_dir)
+        if annotation_dir is None:
+            from app.utils.utils import get_app_data_dir
+
+            annotation_dir = (get_app_data_dir() / "screenshots" / "annotated").resolve()
+        preview = ImageLightbox(
+            pixmap,
+            parent,
+            annotation_dir=annotation_dir,
+            on_inject=(lambda p: _inject_image_to_input(p, parent)) if inject else None,
+        )
         try:
             if preview.exec_() and preview.annotations is not None:
                 return preview.annotations.output_path

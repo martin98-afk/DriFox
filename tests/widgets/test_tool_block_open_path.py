@@ -112,7 +112,7 @@ class TestSkeletonWiring:
         v._dock_sync_requested = False
         v._streaming = True
         captured = {}
-        v.setHtml = lambda html, base=None: captured.setdefault("html", html)
+        v._show_skeleton = lambda document: captured.setdefault("html", document.inline_html)
         v.ensure_transparent_composition = lambda: None
         CodeWebViewer._load_skeleton(v)
         return captured.get("html", "")
