@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
 """#A4 页签切换淡出回归：过渡触发/同页豁免/程序切换豁免/收敛清理（环境无关断言）。"""
+
 import time
 
+from PyQt5.QtGui import QColor, QPalette
 from PyQt5.QtWidgets import QLabel, QWidget
 
 import app.utils.motion as motion
+from app.utils.design_tokens import Animations
 from app.widgets.deferred_paint_stack import DeferredPaintStack
 
 
@@ -50,6 +53,43 @@ def test_faded_switch_triggers_fade(qapp, monkeypatch):
     else:
         # 直通态（系统减少动态效果）：遮罩层同步清理
         assert getattr(stack, "_fade_overlay", None) is None, "直通态遮罩层同步清理"
+    host.close()
+
+
+def test_fade_preserves_scene_background_and_page_content(qapp, monkeypatch):
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    host, stack = _make_stack(qapp)
+    scene_color = QColor("#231a36")
+    marker_color = QColor("#ae3752")
+    host.setObjectName("scene")
+    host.setStyleSheet(f"QWidget#scene {{ background: {scene_color.name()}; }}")
+    old = stack.currentWidget()
+    palette = old.palette()
+    palette.setColor(QPalette.Window, QColor("white"))
+    old.setPalette(palette)
+    marker = QLabel(old)
+    marker.setGeometry(0, 0, 40, 40)
+    marker.setStyleSheet(f"background: {marker_color.name()};")
+    marker.show()
+    qapp.processEvents()
+
+    def color_at(pix, x, y):
+        dpr = pix.devicePixelRatioF()
+        return pix.toImage().pixelColor(int(x * dpr), int(y * dpr))
+
+    assert color_at(host.grab(), 80, 20) == scene_color
+    stack.set_current_widget_faded(stack.widget(1))
+    overlay = stack._fade_overlay
+    assert overlay is not None
+    overlay._fade_anim.pause()
+    overlay.graphicsEffect().setOpacity(0.5)
+    qapp.processEvents()
+    snapshot = overlay.pixmap()
+    assert color_at(snapshot, 80, 20).alpha() == 0
+    assert color_at(snapshot, 20, 20) == marker_color
+    frame = host.grab()
+    assert color_at(frame, 80, 20) == scene_color
+    assert scene_color.red() < color_at(frame, 20, 20).red() < marker_color.red()
     host.close()
 
 
@@ -99,6 +139,7 @@ def test_overlay_converges_clean(qapp, monkeypatch):
 
 def test_fade_failure_falls_back_to_target(qapp, monkeypatch):
     """fade 异常时兜底直达目标页（切换功能不受影响）"""
+
     def boom(widget, target, **kw):
         raise RuntimeError("inject")
 
