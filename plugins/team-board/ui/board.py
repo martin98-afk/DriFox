@@ -312,8 +312,8 @@ class TeamBoard(QWidget):
             f"{font_size_css(12)} {font} }}"
             f"QHeaderView, QHeaderView::section {{ background: {c.surface}; border: none; }}"
             f"QScrollBar:vertical {{ background: transparent; width: 8px; margin: 2px; }}"
-            f"QScrollBar:horizontal {{ background: transparent; height: 8px; margin: 2px; }}"
-            f"QScrollBar::handle {{ background: {c.muted}; border-radius: 2px; min-height: 24px; min-width: 24px; }}"
+            f"QScrollBar:horizontal {{ background: transparent; height: {scale_font_size(12)}px; margin: 2px; }}"
+            f"QScrollBar::handle {{ background: {c.muted}; border-radius: 3px; min-height: 24px; min-width: {scale_font_size(40)}px; }}"
             "QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }"
             "QScrollBar::add-page, QScrollBar::sub-page, QSplitter::handle { background: transparent; }"
         )

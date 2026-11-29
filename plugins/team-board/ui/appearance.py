@@ -118,6 +118,22 @@ class LaneView(QTableView):
         super().__init__(parent)
         self.board = board
 
+    def wheelEvent(self, event):
+        """Shift+滚轮或横向滚轮平移泳道，不必去瞄横滚动条。"""
+        bar = self.horizontalScrollBar()
+        delta = event.angleDelta()
+        if bar is None:
+            super().wheelEvent(event)
+            return
+        if delta.x() and abs(delta.x()) >= abs(delta.y()):
+            bar.setValue(bar.value() + delta.x())
+        elif delta.y() and event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            bar.setValue(bar.value() - delta.y())
+        else:
+            super().wheelEvent(event)
+            return
+        event.accept()
+
     def paintEvent(self, e):
         super().paintEvent(e)
         model = self.model()
@@ -133,7 +149,8 @@ class LaneView(QTableView):
         p = QPainter(viewport)
         p.setRenderHint(QPainter.Antialiasing)
         for col, left, size, top, bottom, _rows, ended in bands:
-            color = member_color(model.name_at(col))
+            name = model.name_at(col) if isinstance(model, FlowModel) else ""
+            color = member_color(name)
             wash, edge = QColor(color), QColor(color)
             wash.setAlpha(9)
             edge.setAlpha(150 if ended else 120)
