@@ -6,6 +6,7 @@ from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
+    QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
@@ -36,7 +37,9 @@ class _ProjectMenu(QWidget):
     """独立浮层。项目过滤及窗口尺寸都不会改变输入区几何。"""
 
     def __init__(self, tray):
-        super().__init__(tray, Qt.Popup | Qt.FramelessWindowHint)
+        # Windows 为 Qt.Popup 绘制矩形系统阴影，圆角表面由子面板独立绘制。
+        super().__init__(tray, Qt.Popup | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+        self.setObjectName("projectMenuPopup")
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.setAttribute(Qt.WA_NoMouseReplay)
@@ -46,14 +49,20 @@ class _ProjectMenu(QWidget):
         panel = QFrame(self)
         panel.setObjectName("projectMenuSurface")
         outer.addWidget(panel)
-        layout = QVBoxLayout(panel)
+        layout = self.panel_layout = QVBoxLayout(panel)
         layout.setContentsMargins(7, 7, 7, 7)
         layout.setSpacing(3)
         self.search = QLineEdit(panel)
         self.search.setPlaceholderText("搜索项目")
         self.search.setAccessibleName("搜索项目")
-        self.search.addAction(get_icon("Search"), QLineEdit.LeadingPosition)
-        layout.addWidget(self.search)
+        search_row = QHBoxLayout()
+        search_row.setContentsMargins(8, 0, 0, 0)
+        search_icon = QLabel(panel)
+        search_icon.setPixmap(get_icon("Search").pixmap(14, 14))
+        search_row.addWidget(search_icon)
+        search_row.addWidget(self.search)
+        layout.addLayout(search_row)
+        layout.addWidget(self._divider(panel))
         self.projects = QListWidget(panel)
         self.projects.setAccessibleName("项目")
         self.projects.setFrameShape(QFrame.NoFrame)
@@ -64,42 +73,65 @@ class _ProjectMenu(QWidget):
         self.projects.setMouseTracking(True)
         self.projects.setIconSize(QSize(15, 15))
         layout.addWidget(self.projects)
+        self.empty = QLabel("没有匹配的项目", panel)
+        self.empty.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.empty)
         for name in dict.fromkeys([tray.project, *tray.list_projects()]):
             item = QListWidgetItem(get_icon("folder"), name, self.projects)
-            item.setData(Qt.UserRole, name == tray.project)
+            item.setData(Qt.UserRole, not tray.temporary and name == tray.project)
             item.setToolTip(name)
+        layout.addWidget(self._divider(panel))
         for text, icon, signal in (
+            ("临时会话", "新建会话_temp", tray.temporarySelected),
             ("新建项目", "folder-plus", tray.createRequested),
             ("管理项目", "folder", tray.manageRequested),
         ):
             action = QPushButton(get_icon(icon), text, panel)
+            action.setIconSize(QSize(15, 15))
             action.setCursor(Qt.PointingHandCursor)
             action.clicked.connect(self.close)
             action.clicked.connect(signal)
             layout.addWidget(action)
+            if text == "临时会话":
+                self.temporary_action = action
+                action.setToolTip("在独立标签页中开始临时会话，对话不进入历史")
+            elif tray.temporary:
+                action.hide()
         self.search.textChanged.connect(self._filter)
         self.search.returnPressed.connect(self._choose_current)
         self.search.installEventFilter(self)
         self.projects.itemClicked.connect(self._choose)
         self.projects.itemActivated.connect(self._choose)
         self.setStyleSheet(f"""
+            QWidget#projectMenuPopup {{ background: transparent; border: none; }}
             QFrame#projectMenuSurface {{ background: {Colors.CARD_BG.format(alpha=255)};
                 border: 1px solid {Colors.BORDER}; border-radius: 12px; }}
-            QLineEdit, QListWidget, QPushButton {{ {get_font_family_css()} {font_size_css(13)}
+            QLabel, QLineEdit, QListWidget, QPushButton {{ {get_font_family_css()} {font_size_css(13)}
                 color: {Colors.TEXT_PRIMARY}; background: transparent; border: none; }}
-            QLineEdit {{ padding: 5px 4px; border-bottom: 1px solid {Colors.DIVIDER_COLOR}; }}
+            QLineEdit {{ padding: 5px 4px; }}
             QListWidget {{ outline: none; }}
+            QLabel {{ color: {Colors.TEXT_SECONDARY}; {get_font_family_css()} {font_size_css(12)} }}
             QListWidget::item {{ padding: 5px 30px 5px 8px; border-radius: 7px; }}
             QListWidget::item:selected, QListWidget::item:hover, QPushButton:hover, QPushButton:focus {{
                 background: {Colors.HOVER_BG}; color: {Colors.TEXT_PRIMARY}; }}
             QPushButton {{ text-align: left; border-radius: 7px; padding: 5px 8px; }}
         """)
         self.projects.verticalScrollBar().setStyleSheet(get_unified_scrollbar_style(4))
+        self.ensurePolished()
+        self._row_height = self.projects.sizeHintForRow(0)
+        self.empty.setFixedHeight(self._row_height)
         self._filter("")
+
+    @staticmethod
+    def _divider(parent):
+        line = QFrame(parent)
+        line.setFixedHeight(1)
+        line.setStyleSheet(f"background-color: {Colors.BORDER}; border: none;")
+        return line
 
     def _filter(self, query):
         needle = query.strip().casefold()
-        first = None
+        current = None
         count = 0
         for i in range(self.projects.count()):
             item = self.projects.item(i)
@@ -107,12 +139,12 @@ class _ProjectMenu(QWidget):
             item.setHidden(not match)
             if match:
                 count += 1
-                if first is None:
-                    first = item
-        self.projects.setCurrentItem(first)
-        self.projects.setVisible(bool(count))
-        row_height = self.projects.sizeHintForRow(self.projects.row(first)) if first else 0
-        self.projects.setFixedHeight(row_height * min(count, 7))
+                if current is None or item.data(Qt.UserRole):
+                    current = item
+        self.projects.setCurrentItem(current)
+        self.projects.setVisible(count > 0)
+        self.empty.setVisible(count == 0)
+        self.projects.setFixedHeight(self._row_height * max(1, min(count, 7)))
         self._position()
 
     def _position(self):
@@ -120,7 +152,8 @@ class _ProjectMenu(QWidget):
         screen = QApplication.screenAt(anchor) or self.tray.screen()
         bounds = screen.availableGeometry()
         self.setFixedWidth(min(284, bounds.width()))
-        self.adjustSize()
+        self.panel_layout.invalidate()
+        self.setFixedHeight(self.panel_layout.totalSizeHint().height())
         x = min(max(anchor.x(), bounds.left()), bounds.right() - self.width() + 1)
         y = max(bounds.top(), anchor.y() - self.height() - 4)
         self.move(x, min(y, bounds.bottom() - self.height() + 1))
@@ -147,7 +180,9 @@ class _ProjectMenu(QWidget):
 
 
 class ProjectTray(QFrame):
+    overlap = 8
     projectSelected = pyqtSignal(str)
+    temporarySelected = pyqtSignal()
     manageRequested = pyqtSignal()
     createRequested = pyqtSignal()
 
@@ -158,9 +193,10 @@ class ProjectTray(QFrame):
         self.setMinimumWidth(1)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         row = QHBoxLayout(self)
-        row.setContentsMargins(10, 2, 10, 2)
-        row.setSpacing(6)
+        row.setContentsMargins(8, 3, 8, 3 + self.overlap)
+        row.setSpacing(4)
         self.handle = QPushButton(self)
+        self.handle.setObjectName("projectTrayHandle")
         self.handle.setCursor(Qt.PointingHandCursor)
         self.handle.setIconSize(QSize(15, 15))
         self.handle.clicked.connect(self._open_menu)
@@ -168,21 +204,23 @@ class ProjectTray(QFrame):
         row.addStretch()
         self.refresh(project)
 
-    def refresh(self, project):
+    def refresh(self, project, temporary=False):
         self.project = project
-        self.handle.setToolTip(f"切换项目 · {project}")
-        self.handle.setAccessibleName(f"切换项目，当前为 {project}")
+        self.temporary = temporary
+        label = "临时会话" if temporary else project
+        self.handle.setToolTip(f"切换项目 · {label}")
+        self.handle.setAccessibleName(f"切换项目，当前为 {label}")
         self.setStyleSheet(f"""
-            QFrame#projectTray {{ background: {Colors.TOOLBAR_BG}; border-top-left-radius: 14px;
-                border-top-right-radius: 14px; }}
-            QPushButton {{ {get_font_family_css()} {font_size_css(12)} color: {Colors.TEXT_PRIMARY};
+            QFrame#projectTray {{ background: {Colors.HOVER_BG}; border: none; border-top-left-radius: 12px;
+                border-top-right-radius: 12px; }}
+            QPushButton#projectTrayHandle {{ {get_font_family_css()} {font_size_css(12)} color: {Colors.TEXT_PRIMARY};
                 background: transparent; border: 1px solid transparent; border-radius: 9px; padding: 3px 8px; }}
-            QPushButton:hover, QPushButton:pressed {{ background: {Colors.HOVER_BG}; }}
-            QPushButton:focus {{ border-color: {Colors.INPUT_BORDER}; }}
+            QPushButton#projectTrayHandle:hover, QPushButton#projectTrayHandle:pressed {{ background: {Colors.HOVER_BG}; }}
+            QPushButton#projectTrayHandle:focus {{ border-color: {Colors.INPUT_BORDER}; }}
         """)
-        self.handle.setIcon(get_icon("folder"))
+        self.handle.setIcon(get_icon("新建会话_temp" if temporary else "folder"))
         self.handle.ensurePolished()
-        text = self.handle.fontMetrics().elidedText(project, Qt.ElideMiddle, 170)
+        text = self.handle.fontMetrics().elidedText(label, Qt.ElideMiddle, 170)
         self.handle.setText(text.replace("&", "&&"))
 
     def _open_menu(self):

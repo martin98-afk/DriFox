@@ -3066,18 +3066,23 @@ class CodeWebViewer(QWebEngineView):
                     display: flex;
                     flex-direction: column;
                     max-height: none;
-                    padding: 2px 0 12px;
+                    padding: 2px 6px 4px;
                     --accent-soft: var(--panel-soft);
                     --accent-soft-strong: var(--row-hover);
                     overflow-y: auto;
                 }}
-                /* 短页在视口中居中，长页自动从顶部开始滚动。插件内部仍按自身规则排版。 */
+                /* 顶部自动外边距只吸收剩余高度，长页顶部仍可滚动到达。 */
                 .welcome-page #content-placeholder {{
                     flex: 0 0 auto;
-                    margin: auto 0;
+                    margin: auto 0 0;
+                    min-width: 0;
+                    overflow-x: auto;
                     overflow-wrap: anywhere;
                 }}
-                .welcome-page img {{ max-width: 100%; }}
+                .welcome-page img, .welcome-page video, .welcome-page iframe, .welcome-page .echarts-container {{
+                    box-sizing: border-box;
+                    max-width: 100%;
+                }}
                 @media (max-width: 540px) {{
                     .welcome-page .session-list {{ grid-template-columns: minmax(0, 1fr); }}
                 }}
@@ -5342,6 +5347,16 @@ class CodeWebViewer(QWebEngineView):
                             // _disposeChartNode）。
                             _ro.observe(el);
                             el._chartRO = _ro;
+                        }}
+                        // 欢迎插槽中的横轴常贴近画布边界，端点文字向内排，保留插件显式对齐。
+                        if (document.body.classList.contains('welcome-page') && option.xAxis) {{
+                            [].concat(option.xAxis).forEach(function(axis) {{
+                                if (!axis || (axis.type && axis.type !== 'value') || axis.data) return;
+                                var label = axis.axisLabel || (axis.axisLabel = {{}});
+                                if (label.align || label.rotate) return;
+                                if (!label.alignMaxLabel) label.alignMaxLabel = axis.inverse ? 'left' : 'right';
+                                if (!label.alignMinLabel) label.alignMinLabel = axis.inverse ? 'right' : 'left';
+                            }});
                         }}
                         chart.setOption(option, true);   // notMerge：避免残留上一轮 series
                         el._echartInited = true;

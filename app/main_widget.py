@@ -44,6 +44,7 @@ from PyQt5.QtGui import QColor, QDesktopServices, QIcon, QPainter
 from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -3135,6 +3136,14 @@ class OpenAIChatToolWindow(ToolWindow):
         if event.type() == QEvent.Wheel:
             self._mark_user_scroll_input_if_scroll_bar(obj)
         elif event.type() == QEvent.MouseButtonPress:
+            if obj is self.__dict__.get("_branch_widget") and event.button() == Qt.LeftButton:
+                from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+                registry = UIPluginRegistry.get_instance()
+                page = registry.get_floating_card_widget("worktree-manager", main_widget=self)
+                if page is not None and page.isVisible():
+                    registry.toggle_floating_card("worktree-manager", main_widget=self)
+                    return True
             # 点击只认滚动条本体（拖滑块 / 点页槽）；viewport 上的普通点击
             # 不标记，否则“点空白处”会被当成滚动输入。
             self._mark_user_scroll_input_if_scroll_bar(obj, include_viewport=False)
@@ -3676,9 +3685,22 @@ class OpenAIChatToolWindow(ToolWindow):
             self._current_project, lambda: self.history_manager.get_projects(), self._bottom_input_container
         )
         self._project_tray.projectSelected.connect(self._select_welcome_project)
-        self._project_tray.manageRequested.connect(self._open_project_selector_panel)
+        self._project_tray.temporarySelected.connect(self._select_welcome_temporary)
+        self._project_tray.manageRequested.connect(self._toggle_project_selector_panel)
         self._project_tray.createRequested.connect(self._on_project_open_folder_btn)
-        self._bottom_input_container.layout().insertWidget(0, self._project_tray)
+        # 两侧各缩进 12px，中间一行由托盘与输入卡共享；输入卡在前景盖住托盘底边。
+        stack = QGridLayout()
+        stack.setSpacing(0)
+        stack.setColumnMinimumWidth(0, 12)
+        stack.setColumnMinimumWidth(2, 12)
+        stack.setColumnStretch(1, 1)
+        stack.setRowStretch(2, 1)
+        self._bottom_input_layout.removeWidget(self._input_card_wrapper)
+        self._bottom_input_layout.insertLayout(0, stack)
+        stack.addWidget(self._project_tray, 0, 1, 2, 1)
+        stack.addWidget(self._input_card_wrapper, 1, 0, 2, 3)
+        self._project_tray.stackUnder(self._input_card_wrapper)
+        self._composer_stack = stack
         self._set_welcome_layout(True)
 
     def _build_settings_popup(self):
@@ -13106,10 +13128,19 @@ class OpenAIChatToolWindow(ToolWindow):
     def _place_branch_widget(self) -> None:
         """欢迎页和会话标题栏共用插件提供的分支标签及其检测状态。"""
         branch = self.__dict__.get("_branch_widget")
-        container = self.__dict__.get("_project_tray" if self._welcome_layout_active else "_project_branch_container")
+        in_tray = self._welcome_layout_active and not self._is_temp_scope
+        container = self.__dict__.get("_project_tray" if in_tray else "_project_branch_container")
         if branch is not None and container is not None and branch.parentWidget() is not container:
+            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+            slot = UIPluginRegistry.get_instance().get_titlebar_widget("branch")
+            if slot is not None and slot.plugin_name == "worktree-manager":
+                branch.installEventFilter(self)
             hidden = branch.isHidden()
-            container.layout().addWidget(branch)
+            if in_tray:
+                container.layout().insertWidget(1, branch)
+            else:
+                container.layout().addWidget(branch)
             branch.setVisible(not hidden)
 
     def _set_welcome_layout(self, active: bool) -> None:
@@ -13123,14 +13154,23 @@ class OpenAIChatToolWindow(ToolWindow):
         session_bar = self.__dict__.get("_session_bar")
         if session_bar is not None:
             session_bar.setVisible(not active)
-        self._project_tray.setVisible(active and not self.__dict__.get("_is_temp_scope", False))
+        self._composer_stack.setRowMinimumHeight(1, self._project_tray.overlap if active else 0)
+        self._project_tray.setVisible(active)
         if active:
-            self._project_tray.refresh(self._current_project)
+            self._project_tray.refresh(self._current_project, self._is_temp_scope)
 
     def _select_welcome_project(self, project: str) -> None:
+        if self._is_temp_scope:
+            tm = TabManagerWindow.get_instance() or TabManagerWindow.create_instance()
+            tm.spawn_tab(self, new_session=True, project=project)
+            return
         if project != self._current_project:
             self._on_project_selected(project)
         self.input_area.setFocus()
+
+    def _select_welcome_temporary(self) -> None:
+        tm = TabManagerWindow.get_instance() or TabManagerWindow.create_instance()
+        tm.spawn_tab(self, new_session=True, temp_scope=True)
 
     def _hide_welcome_cards(self):
         """从布局中移除所有欢迎卡片（widget 不删除，由 _welcome_card_cache 管理）"""
@@ -17161,7 +17201,10 @@ class OpenAIChatToolWindow(ToolWindow):
             return
         self._hide_first_run_guide()
         if isinstance(widget, MessageCard):
-            self._set_welcome_layout(widget.role == "welcome")
+            if widget.role == "welcome":
+                self._set_welcome_layout(True)
+            elif self._welcome_layout_active:
+                self._hide_welcome_cards()
         if insert_index is None:
             add_message_to_layout(widget, self.chat_layout, is_widget_alive)
         else:
@@ -17796,24 +17839,11 @@ class OpenAIChatToolWindow(ToolWindow):
         # [E14] 读链后台化：内存命中（[I8] 同语义，公开 API 判定）同步走原路径；
         # 冷打开（blob 读 + extras 首屏载 ~62ms@16K）移后台线程，gen/sid 双校验
         # 回主线程建卡——连切时旧回包被 gen 校验丢弃（对齐 _reload_ctx 先例）。
-        cached_msgs = self._peek_in_memory_history_messages(session_id)
+        cached_msgs = self.history_manager.peek_session_messages(session_id)
         if cached_msgs is not None:
             self._apply_loaded_history(session_record, session_id, cached_msgs)
             return
         self._kick_load_history_messages(session_record, session_id)
-
-    def _peek_in_memory_history_messages(self, session_id: str):
-        """[E14] 内存命中判定（公开 API）：目标会话在本窗 _history_sessions 内
-        且持有非空 messages → 返回该全量列表（[I8] 语义：只信任内存列表内的
-        记录）；未命中 → None（调用方走后台读链）。sync_db=False 免跨进程
-        重载探测（打开链前置刚 auto_save，本进程内存即权威）。"""
-        try:
-            for s in self.history_manager.get_history_list(with_messages=True, sync_db=False):
-                if s.get("session_id") == session_id and s.get("messages"):
-                    return s["messages"]
-        except Exception:
-            logger.warning("[MainWidget] 内存命中判定失败，按冷打开处理", exc_info=True)
-        return None
 
     def _kick_load_history_messages(self, session_record: Dict, session_id: str) -> None:
         """[E14] 冷打开读链后台化：blob + 首屏 extras（懒 merge）后台载，回包建卡。
@@ -22131,9 +22161,9 @@ class OpenAIChatToolWindow(ToolWindow):
 
         # 始终从 history_manager/SQLite 加载最新数据（保证跨窗口一致性）
         # 即便 session_id 在当前 SessionManager 中存在，其他窗口可能已更新该会话
-        session_record = self.history_manager.get_session_by_session_id(session_id)
+        session_record = self.history_manager.get_session_by_session_id(session_id, cache_messages=False)
         if session_record:
-            messages = self.history_manager.get_session_messages(session_id)
+            messages = session_record.get("messages") or []
             title = session_record.get("title") or session_record.get("name") or "历史对话"
             from app.widgets.ui_helpers import (
                 create_session_from_record,
@@ -26211,13 +26241,13 @@ class OpenAIChatToolWindow(ToolWindow):
         # 项目标签 — 面包屑第一级（粗体 + 项目专属色）
         # 临时对话页：隐藏整个「项目 avatar + 分支 chip」容器（tmp 目录无项目语义，
         # 后续任何刷新路径进入本函数都不得重显）
+        if tray := self.__dict__.get("_project_tray"):
+            tray.refresh(self._current_project, self._is_temp_scope)
         if self.__dict__.get("_is_temp_scope", False):
             container = getattr(self, "_project_branch_container", None)
             if container is not None:
                 container.setVisible(False)
             return
-        if tray := self.__dict__.get("_project_tray"):
-            tray.refresh(self._current_project)
         project_color = get_project_color(self._current_project)
         # 同步更新方形 avatar
         if hasattr(self, "_project_avatar"):
@@ -26302,6 +26332,16 @@ class OpenAIChatToolWindow(ToolWindow):
         if not workdir and self.backend and self.backend.tool_executor:
             workdir = getattr(self.backend.tool_executor, "_workdir", None)
         return str(workdir) if workdir else None
+
+    def _toggle_project_selector_panel(self):
+        svc = self._history_service()
+        page = svc.page if svc is not None else None
+        # 历史列表和项目管理共用一张卡，只有已经展开项目管理时才关闭。
+        if page is not None and page.isVisible() and getattr(page, "_project_panel_open", False):
+            svc.collapse_project_selector()
+            self._close_history_panel()
+        else:
+            self._open_project_selector_panel()
 
     def _open_project_selector_panel(self):
         """打开历史会话插件卡并展开项目选择面板（标题栏项目 icon / 命令入口）

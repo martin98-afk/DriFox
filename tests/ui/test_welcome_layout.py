@@ -1,10 +1,12 @@
 """空会话欢迎插槽、项目选择器与普通会话之间的布局切换。"""
 
+from pathlib import Path
+
 import pytest
 from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QLabel, QPushButton
 
 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
@@ -22,6 +24,7 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
         "get_projects",
         lambda: ["DriFox", "AI弹幕软件", "DriFoxPlugins", "canvas_mind", "codegraph", "drifox-plugins"],
     )
+    fallback_branch = False
     try:
         window._create_new_session()
         window._show_initial_welcome()
@@ -30,6 +33,18 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
         viewport = window.chat_scroll_area.viewport()
         qtbot.waitUntil(lambda: card.isVisible() and tray.handle.isVisible())
         assert not window.title_edit.isVisible()
+        branch = window._branch_widget
+        fallback_branch = branch is None
+        if fallback_branch:
+            branch = QLabel("dev", window._project_branch_container)
+            monkeypatch.setattr(window, "_branch_widget", branch)
+        branch.show()
+        window._place_branch_widget()
+        qtbot.waitUntil(lambda: branch.isVisible() and branch.x() > tray.handle.geometry().right())
+        assert branch.x() - tray.handle.geometry().right() <= 9
+        front = window._input_card_wrapper.geometry()
+        assert tray.x() > front.left() and tray.geometry().right() < front.right()
+        assert tray.geometry().bottom() - front.top() + 1 == tray.overlap
         composer_y = window.input_area.mapTo(window, QPoint()).y()
         tabs_y = card._welcome_tab_host.mapTo(window, QPoint()).y()
         QTest.mouseClick(tray.handle, Qt.LeftButton)
@@ -37,7 +52,19 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
         assert menu is not None and menu.search.hasFocus()
         assert window.input_area.mapTo(window, QPoint()).y() == composer_y
         assert card._welcome_tab_host.mapTo(window, QPoint()).y() == tabs_y
+        assert menu.windowFlags() & Qt.NoDropShadowWindowHint
+        popup_pixels = menu.grab().toImage()
+        rect = popup_pixels.rect()
+        assert all(
+            popup_pixels.pixelColor(point).alpha() == 0
+            for point in (rect.topLeft(), rect.topRight(), rect.bottomLeft(), rect.bottomRight())
+        )
+        full_height = menu.height()
+        popup_bottom = menu.geometry().bottom()
+        menu.search.setText("no-such-project")
+        assert menu.empty.isVisible() and menu.height() < full_height
         menu.search.setText("CANVAS")
+        assert menu.geometry().bottom() == popup_bottom
         assert menu.projects.currentItem().text() == "canvas_mind"
         QTest.keyClick(menu.search, Qt.Key_Return)
         qtbot.waitUntil(lambda: window._current_project == "canvas_mind" and QApplication.activePopupWidget() is None)
@@ -72,9 +99,91 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
         window._display_current_session()
         assert window.title_edit.isVisible() and window._share_btn.isVisible()
         assert window._project_branch_container.isVisible() and tray.isHidden()
+        assert branch.parentWidget() is window._project_branch_container
         assert not window._project_label.isVisible()
 
         window._create_new_session()
         qtbot.waitUntil(lambda: tray.isVisible() and window._session_bar.isHidden(), timeout=10000)
     finally:
         registry.unload_plugin(owner)
+        if fallback_branch:
+            branch.hide()
+            branch.deleteLater()
+
+
+@pytest.mark.ui
+def test_welcome_temporary_scope_round_trip(ui_app, qtbot):
+    window = ui_app["chat_window"]
+    manager = ui_app["tm"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
+    window._create_new_session()
+    window._show_initial_welcome()
+    original_project = window._current_project
+    original_tabs = set(manager._windows)
+
+    def open_menu(tray):
+        qtbot.waitUntil(tray.handle.isVisible)
+        QTest.mouseClick(tray.handle, Qt.LeftButton)
+        return QApplication.activePopupWidget()
+
+    try:
+        menu = open_menu(window._project_tray)
+        assert menu.temporary_action.y() > menu.projects.geometry().bottom()
+        QTest.mouseClick(menu.temporary_action, Qt.LeftButton)
+        qtbot.waitUntil(lambda: manager.get_current_window() is not window)
+        temporary = manager.get_current_window()
+        qtbot.waitUntil(lambda: not temporary._initialization_in_progress, timeout=30000)
+        assert temporary._is_temp_scope and temporary.session_manager.get_current_session().is_temp
+        assert temporary._project_tray.handle.text() == "临时会话"
+        assert temporary._project_branch_container.isHidden()
+        menu = open_menu(temporary._project_tray)
+        item = menu.projects.item(0)
+        QTest.mouseClick(menu.projects.viewport(), Qt.LeftButton, pos=menu.projects.visualItemRect(item).center())
+        regular = manager.get_current_window()
+        qtbot.waitUntil(lambda: not regular._initialization_in_progress, timeout=30000)
+        assert regular is not temporary and regular is not window
+        assert regular._current_project == original_project
+        assert not regular.session_manager.get_current_session().is_temp
+        assert temporary.session_manager.get_current_session().is_temp
+    finally:
+        for opened in reversed(manager._windows.copy()):
+            if opened not in original_tabs:
+                manager.remove_window(opened)
+
+
+@pytest.mark.ui
+def test_welcome_panel_triggers_toggle(ui_app, qtbot):
+    window = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
+    registry = UIPluginRegistry.get_instance()
+    loaded_here = []
+    try:
+        for name in ("history-manager", "worktree-manager"):
+            if not registry.is_loaded(name):
+                assert registry.load_plugin(name, Path(__file__).resolve().parents[2] / "plugins" / name)
+                loaded_here.append(name)
+        window._create_new_session()
+        window._show_initial_welcome()
+        window._install_titlebar_widgets()
+        branch = window._branch_widget
+        branch.show()
+        for expected in (True, False, True, False):
+            QTest.mouseClick(branch, Qt.LeftButton)
+            page = registry.get_floating_card_widget("worktree-manager", main_widget=window)
+            assert page is not None
+            qtbot.waitUntil(lambda: page.isVisible() == expected)
+
+        # 历史列表已打开时，第一次点管理应展开项目；再次点击才关闭整张卡。
+        window._open_project_selector_panel()
+        service = window._history_service()
+        service.collapse_project_selector()
+        for expected in (True, False, True):
+            QTest.mouseClick(window._project_tray.handle, Qt.LeftButton)
+            menu = QApplication.activePopupWidget()
+            action = next(button for button in menu.findChildren(QPushButton) if button.text() == "管理项目")
+            QTest.mouseClick(action, Qt.LeftButton)
+            qtbot.waitUntil(lambda: service.page.isVisible() == expected)
+            assert service.page._project_panel_open == expected
+    finally:
+        for name in reversed(loaded_here):
+            registry.unload_plugin(name)

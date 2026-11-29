@@ -1917,42 +1917,47 @@ class HistoryManager:
                     return i
         return None
 
-    def get_session_by_session_id(self, session_id: str) -> Optional[Dict]:
-        """根据 session_id 获取会话（内存优先，SQLite 兜底）
+    def _cached_session_record(self, session_id: str) -> Optional[Dict]:
+        with self._history_lock:
+            return next((s for s in self._history_sessions if s.get("session_id") == session_id), None)
 
-        💡 内存优化：如果内存缓存的 messages 为空（轻量模式），
-        自动从 SQLite 按需加载并回填，避免启动时一次性反序列化所有消息。
-        """
+    def peek_session_messages(self, session_id: str) -> Optional[List[Dict]]:
+        """仅查当前内存记录，未命中交由聊天窗口的后台读取路径处理。"""
+        record = self._cached_session_record(session_id)
+        return (record.get("messages") or None) if record is not None else None
+
+    def get_session_by_session_id(self, session_id: str, *, cache_messages: bool = True) -> Optional[Dict]:
+        """内存优先读取记录。打开聊天时由调用方持有从磁盘读取的正文，列表可继续只持有元数据。"""
         if not session_id:
             return None
-        # 1. 先从内存缓存查找（快速路径）
-        for session in self._history_sessions:
-            if session.get("session_id") == session_id:
-                # 如果 messages 为空（轻量模式），从 SQLite 懒加载
-                if not session.get("messages") and self._session_store and self._session_store.is_initialized:
-                    full = self._session_store.get_session(session_id)
-                    if full:
-                        messages = full.get("messages", [])
-                        # [T2f 修复 a] 懒回填改全量物化：主 blob 是轻量消息
-                        # （剥离字段在 session_msg_extras 表），必须按 _x_idx
-                        # 合并回填；轻量消息进保存链会丢历史 extras（2026-09-12
-                        # 根因的读取侧一半）。
-                        extras = self._session_store.load_msg_extras(session_id)
-                        if extras:
-                            from app.core.store.session_repository import merge_extras_into
+        record = self._cached_session_record(session_id)
+        if record is not None and record.get("messages"):
+            return record
+        store = self._session_store
+        if not store or not store.is_initialized:
+            return record
+        full = store.get_session(session_id)
+        if not full:
+            return record
+        if record is None:
+            if not cache_messages and self._use_sqlite:
+                # 列表外的老会话沿用深读入口，保留旧版内嵌图片的落盘迁移。
+                messages = store.get_full_messages(session_id)
+                if messages:
+                    full["messages"] = messages
+            return full
+        messages = full.get("messages", [])
+        extras = store.load_msg_extras(session_id)
+        if extras:
+            from app.core.store.session_repository import merge_extras_into
 
-                            merge_extras_into(messages, extras)
-                        session["messages"] = messages
-                        session["message_count"] = full.get("message_count", len(messages))
-                        # system_prompt 轻量列表不再加载，借这次全量查询回填
-                        # （full 已含该字段，零额外 I/O）
-                        if session.get("system_prompt") is None:
-                            session["system_prompt"] = full.get("system_prompt", "")
-                return session
-        # 2. 内存没有则直接查 SQLite（跨窗口同步最新数据）
-        if self._session_store and self._session_store.is_initialized:
-            return self._session_store.get_session(session_id)
-        return None
+            merge_extras_into(messages, extras)
+        target = record if cache_messages else dict(record)
+        target["messages"] = messages
+        target["message_count"] = full.get("message_count", len(messages))
+        if target.get("system_prompt") is None:
+            target["system_prompt"] = full.get("system_prompt", "")
+        return target
 
     def get_session_messages(self, session_id: str) -> Optional[List[Dict]]:
         """根据 session_id 获取会话的消息列表
@@ -1982,9 +1987,9 @@ class HistoryManager:
             return None
         if self._use_sqlite and self._session_store and self._session_store.is_initialized:
             # [I8] 内存命中复用（懒回填/保存链写入的全量形态）
-            for session in self._history_sessions:
-                if session.get("session_id") == session_id and session.get("messages"):
-                    return session["messages"]
+            messages = self.peek_session_messages(session_id)
+            if messages is not None:
+                return messages
             full = self._session_store.get_full_messages(session_id)
             if full:
                 return full
