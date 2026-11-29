@@ -151,6 +151,34 @@ awk 'NR<=<行号> && /^## /{h=$0} END{print h}' CHANGELOG.md
 
 **分发约定（2026-11 起）**：插件仓库里不放 `deps/` 目录，只声明 manifest。市场 CI 打包时按 `dependencies.pip` 从 PyPI 现场构建，把依赖打进按平台分发的单插件 tarball（GitHub Release 直链 + sha256），安装端优先走 tarball 通道。本地开发要把依赖装进插件 `deps/<platform>/` 自测可以，但不要提交进市场 PR。
 
+**运行环境二进制走另一条通道（`deps.prepare`）**：pip 通道只能装 Python 包；
+若要分发可执行文件（解释器、命令行工具、动态库闭包，如随包 git / Python），
+在 manifest 里按平台声明准备脚本：
+
+```json
+"deps": {
+  "prepare": {
+    "win32":  { "script": "opsprep/win_minigit.py" },
+    "linux":  { "script": "opsprep/unix_system.py" },
+    "darwin": { "script": "opsprep/unix_system.py" }
+  }
+}
+```
+
+CI 会以 `--platform <plat> --dest <plugin>/deps/<plat> [--check]` 调用脚本，
+产物同样不入库。运行期由插件自己的 `tools/*.py` 在 `register()` 里把该目录
+注入 `os.environ["PATH"]`，宿主子进程自动继承。
+
+三条硬约定：系统已有该运行时不覆盖；只有系统完全没有时才前置，仅缺配套工具
+（如已有 python 但没 uv）必须追加到末尾；注入要幂等（热重载会重复调用）。
+
+Windows 准备脚本三个坑：stdout 是 cp1252（入口必须 reconfigure utf-8）、
+workflow 默认 PowerShell 不认反斜杠续行、`api-ms-win-*`/`ext-ms-win-*` 是
+API Set 虚拟名须当系统库排除。
+
+完整约定与故障定位见 drifox-plugins 仓库 `docs/runtime-plugins.md`；
+参考实现 `plugins/git-runtime/`、`plugins/python-runtime/`。
+
 ---
 
 ## 能力声明（capabilities + api_version）

@@ -104,6 +104,13 @@ your-plugin/
 
 > 第三方 pip 依赖一律写在 manifest `dependencies.pip`，仓库不放 `deps/` 目录：市场 CI 打包时按声明自动构建进按平台分发的 tarball（详见 references/manifest.md、publishing.md）。本地开发装依赖到 `deps/<platform>/` 仅用于自测。
 
+> 若插件要分发的是**可执行运行时**（解释器、命令行工具、动态库闭包）而非 pip 包，
+> 走另一条通道：manifest 声明 `deps.prepare.<platform>.script`，CI 在对应平台 runner
+> 上执行该脚本产出 `deps/<platform>/`，运行期由插件的 `tools/*.py` 把它注入进程 PATH。
+> 两条通道互不干扰（`--deps-source pip` 只影响 pip 通道）。约定与三个 Windows 坑
+> （cp1252 stdout、PowerShell 无续行、API Set 虚拟 DLL）见 drifox-plugins 仓库
+> `docs/runtime-plugins.md`，参考实现 `plugins/git-runtime/`、`plugins/python-runtime/`。
+
 18 类组件速查（字段细节、代码模板 → references/components.md）：
 
 | 组件 | manifest flag | 触发方式 |
