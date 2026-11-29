@@ -5,7 +5,7 @@ from html import escape
 from typing import cast
 
 from PyQt5.QtCore import Qt, QTimer
-from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPalette
+from PyQt5.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QPalette
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -16,6 +16,7 @@ from PyQt5.QtWidgets import (
     QTextBrowser,
     QSplitter,
     QScrollBar,
+    QShortcut,
     QTableWidget,
     QTableWidgetItem,
     QStackedWidget,
@@ -157,6 +158,8 @@ class TeamBoard(QWidget):
         self.splitter.addWidget(self.detail)
         self.splitter.setSizes(self._restore.get("sizes", [420, 145]))
         layout.addWidget(self.splitter)
+        self._detail_open = not self.tabs.currentIndex()
+        self.detail.setVisible(self._detail_open)
 
         self.filters.idClicked.connect(lambda i: self.set_state(self.filter_keys[i]))
         self.nav.idClicked.connect(self.tabs.setCurrentIndex)
@@ -165,6 +168,10 @@ class TeamBoard(QWidget):
         selection = self.flow.selectionModel()
         assert selection is not None
         selection.currentRowChanged.connect(self._pick_event)
+        self.flow.doubleClicked.connect(self._toggle_event_detail)
+        esc = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        esc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        esc.activated.connect(self._close_event_detail)
         self._sync_filters()
         self.refresh_theme()
 
@@ -181,6 +188,8 @@ class TeamBoard(QWidget):
         self.nav_buttons[index].setChecked(True)
         if index:
             self._auto_pages = 0
+        # 任务页始终带详情栏；泳道页默认全高展示，详情由双击行临时弹出
+        self._set_detail_open(not index)
         self._sync_filters()
         self._detail_data = None
         self._show_detail()
@@ -487,6 +496,34 @@ class TeamBoard(QWidget):
         if 0 <= row < len(self._visible_tasks):
             self._selected = self._visible_tasks[row]
             self._show_detail()
+
+    def _set_detail_open(self, open_: bool):
+        """泳道页详情默认收起；展开时按 7:3 分上下，不抢泳道的横向空间。"""
+        open_ = bool(open_)
+        if open_ == self._detail_open and self.detail.isVisible() == open_:
+            return
+        self._detail_open = open_
+        self.detail.setVisible(open_)
+        if open_:
+            total = max(self.splitter.height(), 260)
+            self.splitter.setSizes([total - max(120, total // 4), max(120, total // 4)])
+
+    def _close_event_detail(self):
+        if self.tabs.currentIndex():
+            self._set_detail_open(False)
+
+    def _toggle_event_detail(self, index):
+        """双击行：展开详情；已展开且就是这一行时收起。"""
+        if index is None or not index.isValid() or not self.tabs.currentIndex():
+            return
+        event = self.flow_model.events[index.row()]
+        key = (event.mail_id, event.step)
+        if self._detail_open and self._event_key == key:
+            self._set_detail_open(False)
+            return
+        self._event_key = key
+        self._show_detail()
+        self._set_detail_open(True)
 
     def _pick_event(self, index, previous):
         if index.isValid():
