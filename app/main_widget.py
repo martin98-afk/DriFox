@@ -168,7 +168,7 @@ from app.widgets.cards import (
     ContainerType,
     TopCardContainer,
 )
-from app.widgets.question_edge_navigator import QuestionEdgeNavigator, question_previews
+from app.widgets.question_edge_navigator import QuestionEdgeNavigator, locate_question_batch, question_previews
 from app.widgets.cards.floating.share_card import ShareCardContent
 
 # [PERF] 设置卡导入纪律：顶层仅保留 __init__/setup_ui 直线构造的卡片；
@@ -19170,7 +19170,28 @@ class OpenAIChatToolWindow(ToolWindow):
         新增 self 方法会 AttributeError。
         """
 
+        edge = getattr(self, "_question_edge", None)
+        rows = getattr(edge, "rows", None) or ()
+        target_key = getattr(rows[index], "key", None) if 0 <= index < len(rows) else None
+
         def locate() -> bool:
+            # 先按刻度行 key 反查真实消息：刻度（session.messages）与展示批次
+            # （_message_batch）刷新差一拍时，按序号会稳定地跳到相邻提问。
+            if target_key is not None:
+                keyed_batch = locate_question_batch(self._message_batch, target_key)
+                if keyed_batch is not None and self._locate_and_scroll_to_batch(keyed_batch):
+                    ordinal = sum(
+                        1 for batch in self._message_batch[:keyed_batch]
+                        if batch and batch[0].get("role") == "user"
+                    )
+                    if ordinal != index:
+                        logger.info(
+                            f"[QuestionEdge] row {index} 内容命中 batch {keyed_batch}，"
+                            f"序号定位会落在 batch 序 {index}（已按内容跳转）"
+                        )
+                    return True
+                logger.debug(f"[QuestionEdge] row {index} 未按内容命中，回退序号定位")
+
             # 时间线会合并连续提问，但列表逐条展示；定位使用真实用户批次。
             users = (i for i, batch in enumerate(self._message_batch) if batch and batch[0].get("role") == "user")
             for row, batch_idx in enumerate(users):

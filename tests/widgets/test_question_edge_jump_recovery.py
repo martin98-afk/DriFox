@@ -8,7 +8,8 @@
 
 这里的用例锁定修复后的契约：
 1. 结构同步时直接定位，不触发批次重建；
-2. 结构落后时先重建再定位（而不是静默放弃）。
+2. 结构落后时先重建再定位（而不是静默放弃）；
+3. 批次序列与刻度行错位时按行 key 命中内容，不按序号跳到相邻提问。
 """
 
 import types
@@ -109,3 +110,46 @@ def test_jump_warns_when_row_cannot_be_resolved(qapp, caplog=None):
 
     assert located == []
     assert any("[QuestionEdge]" in text and "未命中" in text for text in records)
+
+def test_jump_matches_row_key_when_batch_sequence_drifted(qapp):
+    """批次里残留一条 user 批次使序号整体后移：按序号会跳到上一问。"""
+    from app.widgets.question_edge_navigator import question_previews
+
+    messages = _messages(3)
+    host, located = _host(messages, [[messages[0]], [messages[1]], [messages[2]], [messages[3]]])
+    host._question_edge.rows = question_previews(messages)
+    stray = {"role": "user", "content": "已删除但残留的提问"}
+    host._message_batch = [
+        [stray],
+        [messages[0]],
+        [messages[1]],
+        [messages[2]],
+        [messages[3]],
+        [messages[4]],
+        [messages[5]],
+    ]
+    host._locate_and_scroll_to_batch = lambda idx: (located.append(idx), True)[1]
+
+    OpenAIChatToolWindow._jump_to_history_question(host, 1)
+
+    assert located == [3], "第 2 问必须落在内容对应的 batch 3，而不是序号 batch 1"
+
+def test_jump_distinguishes_duplicate_questions_by_occurrence(qapp):
+    """相同内容重复提问按出现序号区分，不能都落在第一处。"""
+    from app.widgets.question_edge_navigator import question_previews
+
+    messages = [
+        {"role": "user", "content": "同一个问题"},
+        {"role": "assistant", "content": "答 1"},
+        {"role": "user", "content": "同一个问题"},
+        {"role": "assistant", "content": "答 2"},
+    ]
+    host, located = _host(messages, [
+        [messages[0]], [messages[1]], [messages[2]], [messages[3]],
+    ])
+    host._question_edge.rows = question_previews(messages)
+    host._locate_and_scroll_to_batch = lambda idx: (located.append(idx), True)[1]
+
+    OpenAIChatToolWindow._jump_to_history_question(host, 1)
+
+    assert located == [2], "重复提问的第 2 次必须落在第二个用户批次"

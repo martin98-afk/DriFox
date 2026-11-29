@@ -7,7 +7,7 @@ from hashlib import blake2s
 from loguru import logger
 from PyQt5.QtCore import QEasingCurve, QEvent, QPoint, QRect, QRectF, Qt, QTimer, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QColor, QCursor, QFontMetrics, QPainter, QPainterPath, QPen
-from PyQt5.QtWidgets import QAbstractButton, QWidget
+from PyQt5.QtWidgets import QAbstractButton, QApplication, QWidget
 
 from app.core.conversation.message_content import _is_hook_injected_team_mail, _is_hook_message, content_to_text
 from app.utils import app_state
@@ -50,6 +50,41 @@ class QuestionPreview:
         return self._excerpt
 
 
+def question_identity(msg):
+    """刻度行的内容指纹与规范化文本（不含出现序号）。
+
+    跳转与刻度共用同一口径：行 key = ``指纹/第几次``。点击时据此反查真实
+    消息，避免刻度（session.messages）与展示批次（_message_batch）刷新差一拍
+    时按序号跳到相邻提问。
+    """
+    content = msg.get("content")
+    text = content_to_text(content)
+    stamp = msg.get("ts_ms") or msg.get("timestamp", "")
+    digest = blake2s(text.encode("utf-8", errors="replace"), digest_size=12).hexdigest()
+    return f"{stamp}/{digest}", text
+
+def locate_question_batch(batches, key):
+    """按刻度行 key 在展示批次里定位 user 批次下标；找不到返回 None。
+
+    计数口径与 ``question_previews`` 完全一致（跳过 hook 消息、按
+    ``指纹/出现序号`` 区分重复提问），但不依赖两条序列的序号对齐。
+    """
+    occurrences = Counter()
+    for index, batch in enumerate(batches):
+        if not batch or batch[0].get("role") != "user":
+            continue
+        message = batch[0]
+        if _is_hook_message(message):
+            continue
+        # 指纹带时间戳前缀：先按前缀排除，避免为整段历史重算内容哈希。
+        if not key.startswith(f"{message.get('ts_ms') or message.get('timestamp', '')}/"):
+            continue
+        identity, _ = question_identity(message)
+        occurrences[identity] += 1
+        if f"{identity}/{occurrences[identity]}" == key:
+            return index
+    return None
+
 def question_previews(messages):
     rows = []
     occurrences = Counter()
@@ -66,10 +101,7 @@ def question_previews(messages):
                 continue
             orphan = False
             content = msg.get("content")
-            text = content_to_text(content)
-            stamp = msg.get("ts_ms") or msg.get("timestamp", "")
-            digest = blake2s(text.encode("utf-8", errors="replace"), digest_size=12).hexdigest()
-            identity = f"{stamp}/{digest}"
+            identity, text = question_identity(msg)
             occurrences[identity] += 1
             # 纯文本沿用消息中的字符串；多模态转换出的临时长文本只保留标题所需前缀。
             source = text if isinstance(content, str) else text[:181]
@@ -311,6 +343,10 @@ class QuestionEdgeNavigator(QWidget):
         self.resize(1, 1)
         self.enter_timer = QTimer(self, singleShot=True, interval=65)
         self.leave_timer = QTimer(self, singleShot=True, interval=150)
+        # 遮挡解除未必伴随激活/焦点事件（真窗探针：dialog.close() 后
+        # activeWindow 可为 None），隐藏期间靠它把浮层拉回来。
+        self.occlusion_timer = QTimer(self, singleShot=True, interval=300)
+        self.occlusion_timer.timeout.connect(self._recheck_occlusion)
         self.enter_timer.timeout.connect(self.expand)
         self.leave_timer.timeout.connect(self._leave)
         self.anim = QVariantAnimation(self)
@@ -325,6 +361,9 @@ class QuestionEdgeNavigator(QWidget):
         self._watch_ancestors()
         self.refresh_style()
         self.hide()
+        app = QApplication.instance()
+        if app is not None:
+            app.focusChanged.connect(self._on_app_focus_changed)
 
     def _watch_ancestors(self):
         for widget in self._ancestors:
@@ -459,6 +498,40 @@ class QuestionEdgeNavigator(QWidget):
                 self.lens = target
         self._sync()
 
+    def _occluded(self):
+        """应用内是否有盖在本窗口之上的对话框（模态或非模态）。
+
+        浮层是 owned 的 ``Qt.Tool`` 原生窗口，z-order 恒在 owner 之上：
+        owner 自己弹出对话框时，不主动 hide 就会压在弹窗上面。
+        只认 ``Qt.Dialog``：下拉 popup、Qt.Tool 提示浮层、仍属主窗口的
+        WebEngine 子窗口都不算弹窗，不能因此隐藏刻度。
+        应用整体失焦（activeWindow() 为 None）也不在此列，浮层随 owner
+        一起被其他应用遮挡。
+        """
+        app = QApplication.instance()
+        if app is None:
+            return False
+        active = app.activeWindow()
+        if active is None or active is self.window():
+            return False
+        return bool(active.windowFlags() & Qt.Dialog)
+
+    def _on_app_focus_changed(self, _old, _new):
+        """对话框关闭未必让主窗口收到 WindowActivate（真窗探针实测
+        activeWindow 可为 None），焦点落回本窗口时补一次同步，避免刻度
+        停在隐藏态等用户再挪鼠标。
+        """
+        if self.surface is None or not self.surface.isHidden() or self._occluded():
+            return
+        self._sync()
+
+    def _recheck_occlusion(self):
+        """遮挡轮询：弹窗关闭后无激活事件时也能恢复刻度。"""
+        if self._occluded():
+            self.occlusion_timer.start()
+            return
+        self._sync()
+
     def _sync(self):
         if not self.surface:
             return
@@ -466,6 +539,9 @@ class QuestionEdgeNavigator(QWidget):
             self.surface.hide()
             self.preview.hide()
             return
+        # 遮挡时也要算完几何：判据可能因弹窗/应用切换短暂成立，恢复那一刻
+        # 必须立即可用，不能把尺寸与内容留在上一次的状态。
+        occluded = self._occluded()
         bounds = self.viewport.rect()
         height = min(bounds.height(), 2 * _PAD + self.count_visible() * _PITCH)
         left = self.panel.mapToGlobal(QPoint()).x() - self.viewport.mapToGlobal(QPoint()).x()
@@ -475,8 +551,14 @@ class QuestionEdgeNavigator(QWidget):
         idle_width = min(_RAIL_WIDTH, max(12, -left))
         width = min(bounds.width(), round(idle_width + (_RAIL_WIDTH - idle_width) * self.progress))
         self.surface.setGeometry(origin.x() + left, origin.y() + top, width, height)
-        self.surface.show()
-        self.surface.update()
+        if occluded:
+            self.surface.hide()
+            if not self.occlusion_timer.isActive():
+                self.occlusion_timer.start()
+        else:
+            self.occlusion_timer.stop()
+            self.surface.show()
+            self.surface.update()
         x = left + width
         width = min(374, bounds.width() - left - _RAIL_WIDTH)
         if self.progress <= 0 or width < 84 or bounds.height() < 58:
@@ -485,6 +567,9 @@ class QuestionEdgeNavigator(QWidget):
         self.preview.prepare(self.rows[self.current], width, bounds.height())
         y = round(top + _PAD + (self.lens + 0.5) * _PITCH - self.preview.height() / 2)
         self.preview.move(origin + QPoint(x, max(0, min(y, bounds.height() - self.preview.height()))))
+        if occluded:
+            self.preview.hide()
+            return
         self.preview.show()
         self.preview.update()
         self.preview.bookmark.update()
@@ -588,6 +673,9 @@ class QuestionEdgeNavigator(QWidget):
 
     def eventFilter(self, obj, event):
         typ = event.type()
+        if typ in (QEvent.WindowActivate, QEvent.WindowDeactivate) and obj is self.window():
+            # 弹窗抢到激活 → 收起；弹窗关闭/主窗口重新激活 → 恢复刻度。
+            self._sync()
         if typ in (QEvent.Resize, QEvent.Move, QEvent.WindowStateChange, QEvent.Show):
             if typ == QEvent.Resize and obj is self.viewport:
                 self._sync_lens()
