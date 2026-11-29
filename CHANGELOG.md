@@ -1,9 +1,9 @@
 ## 未发布
 
 
-## [v0.7.8] - 2026-11-29 (重新发布 #3)
+## [v0.7.8] - 2026-11-29 (重新发布 #4)
 
-自 v0.7.7 以来的变更 | 提交数：66 · 文件变更：366 · +22361/-7348 | 贡献者：dingma, drifox-bot, martin98-afk
+自 v0.7.7 以来的变更 | 提交数：67 · 文件变更：367 · +22470/-7369 | 贡献者：dingma, drifox-bot, martin98-afk
 
 ### ✨ 新功能 (New Features)
 
@@ -82,6 +82,14 @@
 ### ⚡ 性能优化 (Performance) · 重新发布 #3 追加
 
 - **折叠工具块懒构造** (`app/widgets/render_helpers.py` · `card_viewers.py` · `card_render_core.py`): 折叠态 body 在所有模式下改为展开时经 tool_body 通道反查注入（骨架 v116），不再随整页重排重算；开合动画分档——超过 1200px 或刚注入的大 body（>60KB）直接落终态，小块 160ms 只动 height、opacity 交 CSS，`will-change` 只保留 opacity。
+
+### ✨ 新功能 (New Features) · 重新发布 #4 追加
+
+- **插件重启宿主能力** (`app/plugins/capabilities/catalog.py` · `app/plugins/capabilities/providers/ui_core.py`): catalog 登记 `app.restart`（HIGH / ui surface），插件首次可以重启宿主；`ui_core` 实现 `_app_restart`，主线程直接调用，后台线程拒绝并记日志（`restart_application` 要取 QApplication 并走 `app.quit()`，跨线程不安全）。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #4 追加
+
+- **非 git 目录探测开销与负缓存不自愈** (`app/utils/git_worktree.py`): 新增 `_find_repo_ex` 返回 `(found, definitive)`，区分「一路向上都没有 .git」与「.git 布局解析失败」，`find_repo` 转调它、4 处既有调用零影响；`detect_git` 对确定非 git 直接返回不再起子进程（冷探测 294ms → 0.29ms），负结果 TTL 由 300s 收到 2s，`assistant_hub` 自动 `git init` 后 2s 内自愈。
 
 ## [v0.7.7] - 2026-11-28 (重新发布 #7)
 
