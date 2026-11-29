@@ -389,15 +389,9 @@ class TestChatWrapperWheelForward:
 
 
 class TestSidebarAutoExpandAfterSqueeze:
-    """回归：折叠态拉宽窗口应退出折叠（含手动按钮折叠来源）
+    """窗口或卡片改变布局后，保留用户手动折叠的左栏。"""
 
-    原 bug：手动拖窄自动折叠可退出，但点击折叠按钮(_collapsed_by_squeeze=False)
-    后拉宽退不出——窗口拉宽路径(_maybe_auto_expand_after_squeeze,
-    growth_required=True) 的 _collapsed_by_squeeze 守卫把手动折叠挡掉。
-    """
-
-    def test_button_collapse_then_window_widen_expands(self, qtbot):
-        """点击折叠按钮后主动拉宽窗口应退出折叠（修复核心场景）"""
+    def test_button_collapse_then_window_widen_stays_collapsed(self, qtbot):
         from unittest.mock import MagicMock, patch
 
         tm = TabManagerWindow.create_instance()
@@ -417,10 +411,8 @@ class TestSidebarAutoExpandAfterSqueeze:
 
         with patch.object(tm, "_on_sidebar_toggled") as m_toggle:
             tm._maybe_auto_expand_after_squeeze(growth_required=True)
-            qtbot.wait(20)
-
-        assert panel._collapsed is False, "点击折叠按钮后拉宽窗口应自动退出折叠"
-        m_toggle.assert_called_once_with(False)
+        assert panel._collapsed is True
+        m_toggle.assert_not_called()
 
     def test_button_collapse_then_overlay_close_keeps_collapsed(self, qtbot):
         """手动折叠 + 关闭卡片 relayout(growth_required=False) 不应被动撑开

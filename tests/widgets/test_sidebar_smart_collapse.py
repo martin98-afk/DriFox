@@ -314,6 +314,17 @@ class _Win:
     def set_workbench_visible(self, visible, animate=True, persist=False):
         self._wb_visible_target = visible
 
+    _apply_workbench_visible = set_workbench_visible
+    _left_card_anim = None
+
+    def isVisible(self):
+        return True
+
+    def _workbench_fits(self):
+        from app.widgets.tab_manager_window import TabManagerWindow
+
+        return TabManagerWindow._workbench_fits(self)
+
     def _maybe_restore_workbench_after_squeeze(self, growth_required=True):
         # 委托真实现：恢复逻辑依赖 splitter/panel/frame，stub 已全部提供
         from app.widgets.tab_manager_window import TabManagerWindow
@@ -393,7 +404,7 @@ def test_maybe_expand_left_first_then_workbench(qapp):
 
     wb_min = PANEL_WIDTH_MIN + 14  # 334
     # 空间够左栏展开（250+400=650）但不够再容工作台：左栏优先，工作台保持折叠
-    win = _Win(left=60, total=984, wb_visible=True, wb_width=0)
+    win = _Win(left=60, total=250 + 400 + wb_min - 1, wb_visible=True, wb_width=0)
     win._tab_panel._collapsed = True
     win._tab_panel._collapsed_by_squeeze = True
     win._wb_collapsed_by_squeeze = True
@@ -454,7 +465,7 @@ def test_wb_stays_collapsed_when_space_not_enough(qapp):
     win._workbench_frame = _StubFrame(minimum_width=250, visible=False)
     win.workbench_panel = _StubWorkbenchPanel()
     win._wb_collapsed_by_squeeze = True
-    win._squeeze_total_width = 1100
+    win._wb_squeeze_width = 1100
     TabManagerWindow._maybe_restore_workbench_after_squeeze(win)
     assert win._wb_visible_target is False
     assert win._wb_collapsed_by_squeeze is True

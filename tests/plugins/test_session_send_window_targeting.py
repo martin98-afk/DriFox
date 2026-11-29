@@ -71,6 +71,29 @@ def test_tool_surface_send_without_window_id_keeps_old_behavior(monkeypatch):
     assert q.peek("w1")[0]["payload"]["text"] == "hello"
 
 
+@pytest.mark.parametrize("mode", ["hook", "skip"])
+def test_timer_host_uses_its_target_engine_state(monkeypatch, mode):
+    from app.core.conversation import action_queue
+    from app.plugins.capabilities.providers import tool_core, ui_core
+    from app.widgets.question_edge_navigator import question_previews
+
+    actions = action_queue.WindowActionQueue()
+    monkeypatch.setattr(action_queue, "get_action_queue", lambda: actions)
+    backend = SimpleNamespace(chat_engine=SimpleNamespace(is_streaming=True), _hook_message_queue=queue.Queue())
+    monkeypatch.setattr(ui_core, "_resolve_window_by_id", lambda wid: SimpleNamespace(backend=backend) if wid == "w1" else None)
+    send = _tool_session_send(tool_core, SimpleNamespace(_window_id="w1"))
+
+    assert send("提醒", mode=mode) is (mode == "hook")
+    assert actions.peek("w1") == []
+    if mode == "hook":
+        injected = backend._hook_message_queue.get_nowait()
+        assert "_turn_id" not in injected and question_previews([injected]) == []
+
+    backend.chat_engine.is_streaming = False
+    assert send("提醒", mode=mode)
+    assert actions.peek("w1")[0]["payload"] == {"text": "提醒", "hook_event": "SessionSend", "ephemeral": False}
+
+
 def test_chat_worker_hook_context_carries_window_id(monkeypatch):
     """_trigger_worker_hook 的 ctx 必须带 backend 的 window_id（hook 定向依据）"""
     from app.core.hooks.hook_manager import HookManager

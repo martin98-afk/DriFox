@@ -838,6 +838,13 @@ def user_turn_id(message) -> str | None:
     return None
 
 
+def counts_as_session_input(msg: dict) -> bool:
+    """保存和历史计数沿用旧 TeamMail 规则，同时接纳能力池独立发送的轮次。"""
+    return msg.get("role") == "user" and (
+        not msg.get("_hook_event") or msg.get("_hook_event") == "TeamMail" or user_turn_id(msg) is not None
+    )
+
+
 def find_turn_index(messages, turn_id: str) -> int | None:
     """在规范消息中解析当前轮号；失效或重复的标识都无法唯一定位。"""
     found = None
@@ -1349,7 +1356,7 @@ def _is_hook_injected_team_mail(msg: Dict[str, Any]) -> bool:
 
     只按 _hook_event 判断无法区分两者，必须看内容是否被 hook 标签包裹。
     """
-    if msg.get("_hook_event") != "TeamMail":
+    if msg.get("_hook_event") != "TeamMail" or user_turn_id(msg):
         return False
     content = msg.get("content", "")
     if isinstance(content, str):
@@ -1368,8 +1375,8 @@ def _has_hook_markup(text: str) -> bool:
 def _is_hook_message(msg: Dict[str, Any]) -> bool:
     """判断消息是否为 hook 内部通知消息
 
-    两层判断：
-    1. 首选 _hook_event 字段（精确标记，新消息都有）；TeamMail 例外：
+    带轮次 ID 的用户消息属于独立发送。其余消息沿用两层判断：
+    1. 首选 _hook_event 字段；TeamMail 例外：
        仅流式 hook 注入形态算 hook（不渲染），非流式的普通任务邮件仍渲染
     2. 兜底内容格式匹配（<system-reminder><xxx-hook>...</xxx-hook></system-reminder>）
        用于旧数据或字段丢失的极端情况
@@ -1377,6 +1384,9 @@ def _is_hook_message(msg: Dict[str, Any]) -> bool:
     Returns:
         True 表示是 hook 消息，应跳过渲染
     """
+    # 独立发送的提问有持久 ID；能力池的事件名只记录来源。流式注入直接追加到上下文。
+    if user_turn_id(msg):
+        return False
     event = msg.get("_hook_event")
     if event == "TeamMail":
         return _is_hook_injected_team_mail(msg)

@@ -16,7 +16,7 @@
   完成（_SLIDE_MS）再看 reparent 回挂结果；
 - hover 超时离开 → 浮层滑出 → frame 以 0 宽 hide 回挂 splitter index2、
   回到收起、记忆保持 False；
-- 预览态点击 → 浮层滑出 → frame 回挂后走 set_workbench_visible(True) 转
+- 预览态点击 → frame 立即回挂后走 set_workbench_visible(True) 转
   常驻展开、is_workbench_visible True、记忆 True；
 - eventFilter 把浮层自身 HoverEnter/Leave 转给控制器，驱动缓收计时取消。
 
@@ -80,7 +80,7 @@ class TestAssembly:
 
     def test_flags_initialized(self, tm_window):
         assert tm_window._wb_in_preview is False
-        assert tm_window._wb_promote_on_leave is False
+        assert tm_window._wb_preview_ctrl.is_previewing() is False
 
 
 class TestGeometryFollowsWindow:
@@ -188,7 +188,7 @@ class TestClickPromotesToEmbeddedOpen:
 
         # 预览态点标题栏按钮 → 转常驻嵌入展开
         tm_window.toggle_workbench()
-        qtbot.wait(_SLIDE_MS)  # 等 slide_out 的 _done（promote 回挂 + 展开）
+        qtbot.wait(_SLIDE_MS)  # 等嵌入展开动画完成
 
         assert tm_window._wb_in_preview is False
         assert tm_window.is_workbench_visible() is True  # spec：转常驻打开
@@ -284,3 +284,114 @@ class TestNonPreviewToggleUnchanged:
         assert tm_window.is_workbench_visible() is False
         assert cur._workbench_visible_memory is False
         tm_window._wb_anim.stop() if tm_window._wb_anim else None
+
+
+@pytest.fixture
+def add_chat(tm_window, monkeypatch):
+    from PyQt5.QtCore import pyqtSignal
+    from PyQt5.QtWidgets import QWidget
+
+    from app.utils.config import Settings
+
+    class Chat(QWidget):
+        ai_state_changed = pyqtSignal(str)
+
+    monkeypatch.setattr(Settings.get_instance().ui_workbench_visible, "value", False)
+    tm_window.resize(1500, 800)
+    tm_window.show()
+
+    def add(name):
+        chat = Chat()
+        chat._window_id = name
+        tm_window.add_window(chat)
+        return chat
+
+    return add
+
+
+def test_conversation_defaults_and_independent_choices(tm_window, add_chat, qtbot):
+    a = add_chat("A")
+    b = add_chat("B")
+    select = tm_window._tab_panel.set_active_index
+    select(0)
+    tm_window.toggle_workbench()
+    c = add_chat("C")
+    assert c._workbench_visible_memory is True
+    for idx, visible in [(1, False), (2, True), (0, True), (1, False)]:
+        select(idx)
+        assert tm_window.is_workbench_visible() is visible
+    qtbot.wait(_SLIDE_MS)
+    assert a._workbench_visible_memory and not b._workbench_visible_memory
+    assert tm_window._workbench_frame.isHidden()
+    tm_window._on_tab_close_requested(1)
+    assert tm_window.get_current_window() is c
+    assert tm_window.is_workbench_visible()
+
+
+def test_resize_restores_only_current_conversation(tm_window, add_chat, qtbot):
+    a = add_chat("A")
+    b = add_chat("B")
+    select = tm_window._tab_panel.set_active_index
+    select(0)
+    tm_window.set_workbench_visible(True, animate=False)
+    tm_window.resize(680, 800)
+    qtbot.waitUntil(lambda: not tm_window.is_workbench_visible())
+    assert a._workbench_visible_memory is True
+    select(1)
+    select(0)
+    assert not tm_window.is_workbench_visible()
+    select(1)
+    tm_window.resize(1500, 800)
+    qtbot.wait(_SLIDE_MS)
+    assert not b._workbench_visible_memory and not tm_window.is_workbench_visible()
+    select(0)
+    assert tm_window.is_workbench_visible()
+    tm_window.resize(680, 800)
+    qtbot.waitUntil(lambda: not tm_window.is_workbench_visible())
+    tm_window.resize(1500, 800)
+    qtbot.waitUntil(tm_window.is_workbench_visible)
+
+
+def test_switch_during_preview_leave_keeps_target_docked(tm_window, add_chat, qtbot):
+    add_chat("A")
+    add_chat("B")
+    select = tm_window._tab_panel.set_active_index
+    tm_window.set_workbench_visible(True, animate=False)
+    select(0)
+    ctrl = tm_window._wb_preview_ctrl
+    ctrl.on_button_hover(True)
+    ctrl._show_timer.timeout.emit()
+    qtbot.waitUntil(lambda: tm_window._wb_overlay.width() > 10)
+    ctrl.on_button_hover(False)
+    ctrl._hide_timer.timeout.emit()
+    select(1)
+    qtbot.wait(_SLIDE_MS)
+    assert tm_window.is_workbench_visible()
+    assert tm_window._splitter.widget(2) is tm_window._workbench_frame
+    assert tm_window.workbench_panel.isVisible()
+
+
+def test_reopen_and_rapid_switch_use_latest_page_choice(tm_window, add_chat, qtbot):
+    from PyQt5.QtWidgets import QWidget
+
+    add_chat("A")
+    add_chat("B")
+    select = tm_window._tab_panel.set_active_index
+    panel = tm_window.workbench_panel
+    select(0)
+    tm_window.set_workbench_visible(True, animate=False)
+    panel.open_card_tab("first", "第一页", QWidget())
+    panel.open_card_tab("second", "第二页", QWidget())
+    tm_window.set_workbench_visible(False, animate=False)
+    select(1)
+    tm_window.set_workbench_visible(True, animate=False)
+    panel.set_current_tab_by_id("first", user=True)
+    select(0)
+    tm_window.toggle_workbench()
+    qtbot.waitUntil(lambda: panel.current_tab_id() == "second")
+    select(1)
+    select(0)
+    panel.set_current_tab_by_id("first", user=True)
+    qtbot.wait(_SLIDE_MS)
+    assert panel.current_tab_id() == "first"
+    assert tm_window.get_current_window()._workbench_tab_memory == "first"

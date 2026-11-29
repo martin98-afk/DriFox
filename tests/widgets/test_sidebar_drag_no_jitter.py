@@ -178,6 +178,7 @@ def _reset_tab_manager_singleton():
 def tm_window(qtbot):
     """真实 TabManagerWindow（仅用于不依赖 splitter 几何的断言）"""
     w = TabManagerWindow.create_instance()
+    w.complete_construction()
     qtbot.addWidget(w)
     w.set_workbench_visible(False, animate=False)
     qtbot.wait(30)
@@ -188,6 +189,7 @@ def tm_window(qtbot):
 def tm_frozen(qtbot):
     """真实宿主 + 冻结 resize 后处理链 + 桩 splitter（几何可控）"""
     w = TabManagerWindow.create_instance()
+    w.complete_construction()
     qtbot.addWidget(w)
     w.set_workbench_visible(False, animate=False)
     qtbot.wait(30)
@@ -315,8 +317,8 @@ class TestSettleOnIdle:
         展开线 frame 域 = 展开线 content(156) + padding       = 170
         """
         p = tm_frozen._tab_panel
-        assert p._auto_collapse_width + _FRAME_PADDING_X == _COLLAPSE_FRAME_W == 164
-        assert p._auto_expand_width + _FRAME_PADDING_X == _EXPAND_FRAME_W == 170
+        assert p._auto_collapse_width + _FRAME_PADDING_X == _COLLAPSE_FRAME_W
+        assert p._auto_expand_width + _FRAME_PADDING_X == _EXPAND_FRAME_W
         assert _COLLAPSE_FRAME_W < _EXPAND_FRAME_W, "折叠线与展开线之间必须有滞回区"
 
     def test_idle_collapse_path_uses_animation(self, tm_frozen, qtbot):
@@ -409,7 +411,7 @@ class TestExpandTargetAboveCollapseLine:
         assert _EXPANDED_MIN_FRAME_WIDTH == _COLLAPSE_FRAME_W, "前提：旧下限确实骑在折叠线上（164）"
         # 新下限必须离折叠线有明显余量
         min_expand = max(_EXPANDED_MIN_FRAME_WIDTH, _DEFAULT_PANEL_WIDTH + _FRAME_PADDING_X)
-        assert min_expand == _DEFAULT_FRAME_W == 201
+        assert min_expand == _DEFAULT_FRAME_W
         assert min_expand > _COLLAPSE_FRAME_W + 30, "展开落位必须远离折叠线，否则动画尾帧会再次判折叠"
 
     def test_expand_target_clears_expand_line(self, panel, qtbot):

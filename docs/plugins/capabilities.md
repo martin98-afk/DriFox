@@ -191,6 +191,8 @@ cfg = caps.legacy("get_provider_config", "model.config")(
 > `session.interrupt` / `session.new` / `session.send` 是**入队语义**：插件在工具执行期调用只登记动作，主程序在本轮结束（`stream_finished`）后按登记顺序执行。原因：工具跑在 worker 线程，同步停流会杀掉自己所在的 worker。队列按 `window_id` 隔离，拿不到 id 一律拒绝（写操作回退「活跃窗口」会在多窗口同时交接时串窗）。
 >
 > `session.send` 的 `mode` 参数改变流式中的行为：`queue`（默认）本轮结束后发送并开新轮；`skip` 流式中直接拒绝（返回 False，调用方感知被忽略）；`hook` 流式中经 `_hook_message_queue` 静默注入当前对话上下文（worker 下一轮消费，不建卡不打断，同 SubAgentFinished 通道），空闲时降级为普通发送。三模式判忙均以 `chat_engine.is_streaming` 为准。
+
+能力池消息实际开启新一轮并写入会话时，会分配持久的 `_turn_id`。子智能体完成通知和定时器触发的消息同样可以在历史刻度定位、撤销和查看本轮文件更改。流式中的 hook 投递归入正在进行的轮次。
 >
 > `session.read` / `session.write` / `session.send` / `model.set` 的 `window_id` 参数支持**定向到其他窗口**（空 = 当前宿主窗口，向后兼容）。用途：全局监听插件（如报错自动换模型）收到任意窗口事件后，按事件里的 `window_id` 操作目标窗口。定向失败返回 `window_not_found`（model.set）/ 空快照 / 0。
 

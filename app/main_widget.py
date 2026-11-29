@@ -85,7 +85,13 @@ from app.core import (
     get_user_round_ranges,
     group_messages_for_display,
 )
-from app.core.conversation.message_content import _is_hook_message, find_turn_index, strip_system_reminder, user_turn_id
+from app.core.conversation.message_content import (
+    _is_hook_message,
+    counts_as_session_input,
+    find_turn_index,
+    strip_system_reminder,
+    user_turn_id,
+)
 from app.core.commands.builtin_commands import FunctionCommandHandlers
 from app.core.commands.command_manager import CommandManager, CommandType
 from app.core.modelmeta.model_capabilities import (
@@ -23212,8 +23218,7 @@ class OpenAIChatToolWindow(ToolWindow):
             config_id=self._current_provider_name,
         )
 
-        if turn_id and not _is_hook_message({"content": user_text, "_hook_event": hook_event}):
-            assistant_card._turn_id = turn_id
+        assistant_card._turn_id = turn_id
 
         # 先设置当前卡片（必须在 send_message 之前，否则回调触发时 _current_assistant_card 为 None）
         self._current_assistant_card = assistant_card
@@ -23809,8 +23814,7 @@ class OpenAIChatToolWindow(ToolWindow):
             model_name=self._current_model_name,
             config_id=self._current_provider_name,
         )
-        if turn_id and not _is_hook_message({"content": user_text, "_hook_event": hook_event}):
-            assistant_card._turn_id = turn_id
+        assistant_card._turn_id = turn_id
         self._current_assistant_card = assistant_card
         self._response_start_time = time.time()
         assistant_card.start_elapsed_tracking()
@@ -25130,10 +25134,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # [E8-机2] 会话级布尔态（与 _auto_save_current_session 同口径）：首扫确认
         # 后置 True（挂 session 对象，切会话自然重置），置 True 后跳过全量 any 扫。
         if not getattr(session, "_has_user_message_cached", False):
-            if any(
-                msg.get("role") == "user" and (not msg.get("_hook_event") or msg.get("_hook_event") == "TeamMail")
-                for msg in saved_messages
-            ):
+            if any(map(counts_as_session_input, saved_messages)):
                 session._has_user_message_cached = True
         # 只有 ephemeral 消息的会话（系统驱动）也放行
         if not getattr(session, "_has_user_message_cached", False) and not (
@@ -25254,11 +25255,7 @@ class OpenAIChatToolWindow(ToolWindow):
         🛡️ R7 修复：team 邮件（_hook_event="TeamMail"）视为真实用户消息
         → worker 截断后新旧消息识别不再错位（mail 计入比对基数）
         """
-        return sum(
-            1
-            for m in messages
-            if m.get("role") == "user" and (not m.get("_hook_event") or m.get("_hook_event") == "TeamMail")
-        )
+        return sum(map(counts_as_session_input, messages))
 
     @staticmethod
     def _contains_user_text(messages: List[Dict], text: str) -> bool:
@@ -25267,9 +25264,7 @@ class OpenAIChatToolWindow(ToolWindow):
         🛡️ R7 修复：team 邮件（_hook_event="TeamMail"）参与文本指纹比对
         """
         for msg in messages:
-            if msg.get("role") != "user":
-                continue
-            if msg.get("_hook_event") and msg.get("_hook_event") != "TeamMail":
+            if not counts_as_session_input(msg):
                 continue
             content = msg.get("content", "")
             if isinstance(content, str) and content == text:
@@ -28319,10 +28314,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # 用户消息只增不减，置 True 后跳过全量 any 扫；扫到 False 不置位（每轮重扫，
         # 与原行为等价——后来出现的用户消息仍能放行）。
         if not getattr(session, "_has_user_message_cached", False):
-            if any(
-                msg.get("role") == "user" and (not msg.get("_hook_event") or msg.get("_hook_event") == "TeamMail")
-                for msg in session.messages
-            ):
+            if any(map(counts_as_session_input, session.messages)):
                 session._has_user_message_cached = True
         # 只有 ephemeral 消息的会话（系统驱动）也放行
         if not getattr(session, "_has_user_message_cached", False) and not (
@@ -29387,10 +29379,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
         # 确保 user 消息存在（第一条 user 消息，排除 hook 消息）
         # team 邮件（_hook_event="TeamMail"）视为真实用户问题 → 避免重复插入
-        has_user = any(
-            msg.get("role") == "user" and (not msg.get("_hook_event") or msg.get("_hook_event") == "TeamMail")
-            for msg in auto_loop_messages
-        )
+        has_user = any(map(counts_as_session_input, auto_loop_messages))
         if not has_user and task_prompt:
             from datetime import datetime
 
