@@ -23,6 +23,12 @@ class BoardColors:
         self.canvas, self.surface, self.tint = (
             ("#171b22", "#202530", "#292f3c") if dark else ("#f4f6fa", "#ffffff", "#edf1f7")
         )
+        # 表格盘面半透明：壁纸从外层透进来，单元格文字仍靠不透明填充保证可读
+        self.surface_wash = QColor(self.surface)
+        self.surface_wash.setAlpha(205)
+        self.surface_rgba = (
+            f"rgba({self.surface_wash.red()}, {self.surface_wash.green()}, {self.surface_wash.blue()}, 205)"
+        )
         self.ink, self.muted, self.line = (
             ("#edf1fa", "#a5b1c4", "#353d4c") if dark else ("#202b41", "#5d6b82", "#dfe5ef")
         )
@@ -101,7 +107,7 @@ class BoardHeader(QHeaderView):
         p.save()
         p.setRenderHint(QPainter.Antialiasing)
         p.setClipRect(rect)
-        p.fillRect(rect, QColor(c.surface))
+        p.fillRect(rect, c.surface_wash)
         model = self.model()
         label = (model.headerData(col, Qt.Orientation.Horizontal) or "") if model is not None else ""
         box = QRectF(rect)
@@ -141,7 +147,7 @@ class ThinScrollBar(QScrollBar):
         c = self.board.colors
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.fillRect(self.rect(), QColor(c.surface))
+        p.fillRect(self.rect(), c.surface_wash)
         opt = QStyleOptionSlider()
         self.initStyleOption(opt)
         slider = self.style().subControlRect(QStyle.CC_ScrollBar, opt, QStyle.SC_ScrollBarSlider, self)
@@ -307,7 +313,11 @@ class BoardDelegate(QStyledItemDelegate):
         p.setClipRect(option.rect)
         p.setRenderHint(QPainter.Antialiasing)
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
-        p.fillRect(box, QColor(c.selected if selected else c.surface))
+        if selected:
+            # 单元格不再铺满底色，半透明盘面由 viewport 背景提供；选中行叠一层淡高亮
+            highlight = QColor(c.selected)
+            highlight.setAlpha(170)
+            p.fillRect(box, highlight)
         if selected and col == 0:
             p.fillRect(box.adjusted(0, 5, 3 - box.width(), -5), QColor(c.roles[0]))
         if self.lanes:

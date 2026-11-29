@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from html import escape
 from typing import cast
 
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import QEvent, Qt, QTimer
 from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPainter, QPalette
 from PyQt5.QtWidgets import (
     QAbstractItemView,
@@ -133,6 +133,10 @@ class TeamBoard(QWidget):
             assert vertical is not None
             vertical.hide()
             self.tabs.addWidget(view)
+        self._wash_viewports = tuple(v.viewport() for v in (self.table, self.flow))
+        for viewport in self._wash_viewports:
+            if viewport is not None:
+                viewport.installEventFilter(self)
         cast(BoardHeader, self.table.horizontalHeader()).setSectionResizeMode(0, QHeaderView.Stretch)
         self.tabs.setCurrentIndex(self._restore.get("tab", 0))
         self.nav_buttons[self.tabs.currentIndex()].setChecked(True)
@@ -293,7 +297,7 @@ class TeamBoard(QWidget):
     def refresh_theme(self):
         c = self.colors = BoardColors(QColor(Colors.CONTENT_BG).lightness() < 128)
         palette = self.palette()
-        palette.setColor(QPalette.Base, QColor(c.surface))
+        palette.setColor(QPalette.Base, c.surface_wash)
         palette.setColor(QPalette.Text, QColor(c.ink))
         self.setPalette(palette)
         self._apply_font()
@@ -309,7 +313,9 @@ class TeamBoard(QWidget):
             f"QPushButton:hover {{ background: {c.tint}; color: {c.ink}; }}"
             f"QPushButton#nav:checked {{ background: {c.ink}; color: {c.surface}; font-weight: 600; }}"
             f"QPushButton#filter:checked {{ color: {c.roles[0]}; background: {c.selected}; font-weight: 600; }}"
-            f"QTableView, QTextBrowser {{ background: {c.surface}; color: {c.ink}; {font} border: 1px solid {c.line};"
+            f"QTableView {{ color: {c.ink}; {font} border: 1px solid {c.line};"
+            "border-radius: 10px; padding: 4px; }"
+            f"QTextBrowser {{ background: {c.surface_rgba}; color: {c.ink}; {font} border: 1px solid {c.line};"
             "border-radius: 10px; padding: 4px; }"
             f"QToolTip {{ background: {c.ink}; color: {c.surface}; border: 0; padding: 4px 8px;"
             f"{font_size_css(12)} {font} }}"
@@ -330,13 +336,13 @@ class TeamBoard(QWidget):
                     bar.update()
         self.update()
 
-    def paintEvent(self, event):
-        """半透明底色：壁纸从内容区透出，卡片仍是不透明的深色块。"""
-        p = QPainter(self)
-        wash = QColor(self.colors.canvas)
-        wash.setAlpha(205)
-        p.fillRect(self.rect(), wash)
-        p.end()
+    def eventFilter(self, obj, event):
+        """视口绘制前铺一层半透明底色：QSS 的 rgba 背景在 QTableView 上不落地。"""
+        if event is not None and event.type() == QEvent.Type.Paint and obj in getattr(self, "_wash_viewports", ()):
+            p = QPainter(obj)
+            p.fillRect(obj.rect(), self.colors.surface_wash)
+            p.end()
+        return super().eventFilter(obj, event)
 
     def showEvent(self, a0):
         super().showEvent(a0)
