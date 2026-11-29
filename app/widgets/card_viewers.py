@@ -450,10 +450,12 @@ class ConsoleMonitorPage(QWebEnginePage):
             if reading is not None and reading != getattr(self, "_last_card_reading", False):
                 self._last_card_reading = reading
                 self.cardReadingChanged.emit(reading)
-            if msg.startswith("pywebview_group_height:"):
-                self.groupHeightReported.emit(h)
-            else:
-                self.heightReported.emit(h)
+            # 未挂载正文的低骨架不能把仍有摘录的正文区收成一条空白。
+            if not (self.__dict__.get("_history_excerpt") is not None and h < 40 and dom_text_len == 0):
+                if msg.startswith("pywebview_group_height:"):
+                    self.groupHeightReported.emit(h)
+                else:
+                    self.heightReported.emit(h)
             # 旧格式（仅高度，无几何字段）不发几何信号：wheelEvent 回退保守策略
             if dom_text_len is not None or reading is not None:
                 # ⚠️ bodyGeometryReported 必须**无条件**发：_body_geom_valid 是
@@ -472,6 +474,12 @@ class ConsoleMonitorPage(QWebEnginePage):
         elif msg.startswith("pywebview_script_failed:"):
             url = msg.removeprefix("pywebview_script_failed:")
             _defer_emit(self, lambda: self.skeletonScriptFailed.emit(url))
+        elif msg.startswith("pywebview_history_painted:"):
+            excerpt = self.__dict__.get("_history_excerpt")
+            if excerpt is not None and msg.removeprefix("pywebview_history_painted:") == excerpt.token:
+                self.__dict__.pop("_history_excerpt")
+                if not sip.isdeleted(excerpt):
+                    excerpt.dismiss()
         elif msg == "pywebview_ready":
             self.contentReady.emit()
         elif msg.startswith("pywebview_action:"):
@@ -1899,6 +1907,10 @@ class CodeWebViewer(QWebEngineView):
         self._live_probe_timer.stop()
         self._live_probe_gen += 1
         self._live_watch_attempts = 0
+        page = self.page()
+        excerpt = page.__dict__.pop("_history_excerpt", None) if page is not None else None
+        if excerpt is not None and not sip.isdeleted(excerpt):
+            excerpt.dismiss()
         self._last_render_output_bytes = -1
         self._render_inflight = False
         self._render_pending = None
@@ -2081,7 +2093,10 @@ class CodeWebViewer(QWebEngineView):
         final_h = h + 2
         if group_motion:
             self.groupHeightChanged.emit(final_h)
-        elif abs(self.height() - final_h) > 2:
+        elif abs(self.height() - final_h) > 2 or (
+            (page := self.__dict__.get("_page")) is not None and page.__dict__.get("_history_excerpt") is not None
+        ):
+            # 正文恰与估高相同也要通知卡片解除固定高度。
             self.contentHeightChanged.emit(final_h)
 
     def _rdiag_hit(self, key: str) -> None:
@@ -8823,6 +8838,16 @@ class CodeWebViewer(QWebEngineView):
         ):
             self._has_charts = True
 
+    def _history_content_script(self, script):
+        excerpt = self.page().__dict__.get("_history_excerpt")
+        if excerpt is None:
+            return script
+        # DOM 写入回调可能早于首个合成帧。跨两次绘制机会后再移除原摘录。
+        return script + (
+            "\n;requestAnimationFrame(() => { reportHeight(); requestAnimationFrame(() => "
+            f"{{ console.log('pywebview_history_painted:{excerpt.token}'); reportHeight(); }}); }});"
+        )
+
     def _perform_update(self):
         # ⚠️ 必须无条件取时间：此前写成 `perf_counter() if FINISH_TIMING_ENABLED else 0.0`，
         # 未开打点时 _t_enter=0，render 会被算成 perf_counter()*1000（千万毫秒级假数据）。
@@ -9004,7 +9029,9 @@ class CodeWebViewer(QWebEngineView):
                             f"md={len(self._markdown_text)} "
                             f"html={len(html_content)} render={_render_ms:.1f}ms dumps={_ser_ms:.1f}ms"
                         )
-                    self.page().runJavaScript(_js_code, lambda _r, _g=_gen: self._clear_tool_dom_dirty_guarded(_g))
+                    self.page().runJavaScript(
+                        self._history_content_script(_js_code), lambda _r, _g=_gen: self._clear_tool_dom_dirty_guarded(_g)
+                    )
                 else:
                     _payload = json.dumps(html_content).decode("utf-8")
                     _ser_ms = (time.perf_counter() - _t_ser) * 1000
@@ -9015,10 +9042,7 @@ class CodeWebViewer(QWebEngineView):
                             f"md={len(self._markdown_text)} "
                             f"html={len(html_content)} render={_render_ms:.1f}ms dumps={_ser_ms:.1f}ms"
                         )
-                    self.page().runJavaScript(
-                        f"updateContent({_payload});",
-                        lambda _result: None,
-                    )
+                    self.page().runJavaScript(self._history_content_script(f"updateContent({_payload});"))
                 # 🐛 修复（编辑工具框运行中消失）：不再同步清除 _tool_dom_dirty——
                 # runJavaScript 异步，JS 未执行完时 DOM 中运行框仍在；若立即清 dirty，
                 # 紧随其后的渲染（正文流式/兜底/finish_streaming）判定 _needs_save_restore=False
@@ -10073,7 +10097,8 @@ class CodeWebViewer(QWebEngineView):
         # 纯文字追加由逐帧揭示负责滚动和高度上报，结构补丁及富文本替换才需要整卡收尾。
         if _has_patch_ops or force_full or groups_js is not None or _pending_tail is not None:
             js.append(f"if(typeof window._v2AfterPatch==='function')window._v2AfterPatch({str(self._streaming).lower()},{str(ctx.inline_groups).lower()});")
-        page.runJavaScript("".join(js))
+        script = "".join(js)
+        page.runJavaScript(self._history_content_script(script) if not self._streaming else script)
         return True
 
     def _render_tail_inline(self):
@@ -10347,7 +10372,9 @@ class CodeWebViewer(QWebEngineView):
                     f"[finish-render] kind={_kind} path=save_restore async "
                     f"md={md_len} html={len(html)} dumps={_ser_ms:.1f}ms"
                 )
-            self.page().runJavaScript(_js_code, lambda _r, _g=_gen: self._clear_tool_dom_dirty_guarded(_g))
+            self.page().runJavaScript(
+                self._history_content_script(_js_code), lambda _r, _g=_gen: self._clear_tool_dom_dirty_guarded(_g)
+            )
         else:
             _payload = json.dumps(html).decode("utf-8")
             _ser_ms = (time.perf_counter() - _t_ser) * 1000
@@ -10356,10 +10383,7 @@ class CodeWebViewer(QWebEngineView):
                     f"[finish-render] kind={_kind} path=bare async "
                     f"md={md_len} html={len(html)} dumps={_ser_ms:.1f}ms"
                 )
-            self.page().runJavaScript(
-                f"updateContent({_payload});",
-                lambda _result: None,
-            )
+            self.page().runJavaScript(self._history_content_script(f"updateContent({_payload});"))
         self._last_rendered_html = None
         # [MEM] 终渲染落地后释放差量基线副本：_stable_html（最终全文 HTML，
         # 已交付 DOM）与 _last_rendered_markdown（流式差量基线，终态不再走

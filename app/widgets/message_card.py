@@ -411,6 +411,7 @@ class MessageCard(SimpleCardWidget):
         config_id: str = None,
         identity: Optional[Any] = None,
         source_message: Optional[dict] = None,
+        animate_entry: bool = True,
     ):
         super().__init__(parent)
         self._parent = parent
@@ -646,6 +647,8 @@ class MessageCard(SimpleCardWidget):
         self._viewer_layout = QVBoxLayout(self._viewer_container)
         self._viewer_layout.setContentsMargins(0, 0, 0, 0)
         self._setup_ui()
+        if animate_entry:
+            fade_in_widget(self, 200)
         # 订阅欢迎卡片插件 tab 异步刷新事件（通用机制，与具体 mode_key 解耦）；
         # fetcher / 数据源完成时插件通过 UIEventBus 通知，订阅者对当前 mode 重渲染。
         # 仅 welcome 角色启用订阅，其他角色不必白订阅。
@@ -2507,8 +2510,6 @@ class MessageCard(SimpleCardWidget):
         # 卡片背景/圆角：user 简洁气泡 12px 圆角无边框，其余 10px
         self._apply_card_style()
 
-        # 淡入动画：新消息微妙出现（200ms，仅透明度）
-        fade_in_widget(self, 200)
 
     @cached_property
     def resize_placeholder(self) -> QFrame:
@@ -3230,7 +3231,7 @@ class MessageCard(SimpleCardWidget):
         # 「应用 → 重测 → 反向噪声」会形成持续振荡 = 静态卡片底边忽高忽低
         # （2026-10-09 用户报告「卡片高度跳变」）。真实 ≤2px 变化（如图片
         # 加载完 +1px）被忽略也无感知。
-        if abs(target_height - current_height) <= 2:
+        if abs(target_height - current_height) <= 2 and not self.__dict__.get("_layout_height_pinned"):
             return
 
         # 非流式小变化（<10px）→ 立即跳转避免闪烁
@@ -4292,6 +4293,16 @@ class MessageCard(SimpleCardWidget):
             pass
         return False
 
+    def show_history_excerpt(self, text):
+        if self.viewer is not None or self.role != "assistant" or not text:
+            return
+        from app.widgets.history_span import HistoryExcerpt
+
+        placeholder = self._viewer_layout.itemAt(0)
+        if placeholder and placeholder.widget():
+            placeholder.widget().hide()
+        self._history_excerpt = HistoryExcerpt(text, self._viewer_container)
+
     def ensure_rendered(self, delay_ms: int = 0):
         """如果还没渲染，懒加载创建QWebViewer并渲染内容
 
@@ -4369,6 +4380,9 @@ class MessageCard(SimpleCardWidget):
                     self._pending_welcome_md = None
                 # 原生正文已可布局，此时归还占位高度，避免下一帧把余高分给相邻卡片。
                 self.viewer.show()
+                excerpt = self.__dict__.pop("_history_excerpt", None)
+                if excerpt is not None:
+                    excerpt.dismiss()
                 self._unpin_layout_height()
                 self.layout().activate()
                 self.lazyRenderCompleted.emit()
@@ -4464,6 +4478,12 @@ class MessageCard(SimpleCardWidget):
             self._connect_viewer_signals()
 
             self._viewer_layout.addWidget(self.viewer)
+            excerpt = self.__dict__.pop("_history_excerpt", None)
+            if excerpt is not None:
+                # 首次合成就使用摘录所在正文区的尺寸，避免从 40px 空页再拉伸一次。
+                self.viewer.setFixedHeight(self.viewer.clamp_surface_height(max(1, self._viewer_container.height())))
+                excerpt.raise_()
+                self.viewer.page()._history_excerpt = excerpt
             self._lazy_rendered = True
             # 创建 viewer 完成（不可见门控已放行），清除"推迟渲染"标记；
             # 若下方 set_content 因 JS 未就绪再次 deferred，由 _on_js_ready 兜底补渲。

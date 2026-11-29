@@ -247,43 +247,19 @@ def test_webgl_count_does_not_promote_render_crash(monkeypatch):
     assert v.needRecreate.emit.call_count == 1  # 崩溃路径未额外触发重建
 
 
-def test_counters_reset_independently_on_reuse(monkeypatch):
+def test_counters_reset_independently_on_reuse(monkeypatch, qtbot, qapp):
     """两路径计数在 reset_for_reuse 中独立清零（T11 变更指令 ④）"""
     from app.widgets.message_card import CodeWebViewer
 
-    v = _make_viewer()
+    from PyQt5.QtWebEngineWidgets import QWebEngineProfile
+
+    profile = QWebEngineProfile(qapp)
+    monkeypatch.setattr("app.widgets.card_viewers.get_shared_web_profile", lambda: profile)
+    monkeypatch.setattr(CodeWebViewer, "_load_skeleton", lambda self: None)
+    v = CodeWebViewer()
+    qtbot.addWidget(v)
     discard = MagicMock()
     monkeypatch.setattr(RenderCrashQueue, "get_instance", classmethod(lambda cls: MagicMock(discard=discard)))
-    # reset_for_reuse 会清大量字段与页面状态，用最小替身屏蔽页面调用
-    v.page = MagicMock(return_value=None)
-    v._is_js_ready = False
-    v.setMinimumHeight = MagicMock()
-    v.setFixedHeight = MagicMock()
-    v._streaming = False
-    v._is_history = False
-    v._stable_html = ""
-    v._stable_md_len = 0
-    v._needs_full_render = True
-    v._tail_html_hash = 0
-    v._lazy_markdown_cb = None
-    v._restore_finished_ids = None
-    v._resize_locked = False
-    v._height_report_pending = False
-    v._document_height = 0
-    v._body_client_height = 0
-    v._body_scroll_top = 0
-    v._body_geom_valid = False
-    v._markdown_text = ""
-    v._last_rendered_markdown = ""
-    v._cached_streaming_html = None
-    v._processed_md_hash = 0
-    v._cached_raw_md_hash = 0
-    v._last_rendered_html = None
-    v._render_deferred = False
-    v._pending_todos = None
-    v._tool_md_cache = {}  # hasattr 对裸 __new__ 实例访问未定义属性抛 RuntimeError，须预置
-    v._geom_poll_timer = MagicMock()  # [WHEEL-ARM] reset_for_reuse 会 start 轮询定时器
-    v._render_seq = 0  # reset_for_reuse 里 `_render_seq += 1` 需读旧值（裸实例读属性即触发未初始化检查）
     v._render_crash_count = 3
     v._webgl_ctx_lost_count = 2
     v._context_lost = True

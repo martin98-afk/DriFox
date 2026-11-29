@@ -2103,6 +2103,7 @@ def create_assistant_card_widget(
     immediate_render: bool = False,
     identity=None,
     source_message: Optional[dict] = None,
+    animate_entry: bool = True,
 ) -> Any:
     """
     创建助手消息卡片（带标准配置）
@@ -2136,6 +2137,7 @@ def create_assistant_card_widget(
         config_id=config_id,
         identity=identity,
         source_message=source_message,
+        animate_entry=animate_entry,
     )
     card._round_index = round_index
     if immediate_render:

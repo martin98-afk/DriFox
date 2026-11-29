@@ -1,6 +1,8 @@
 """长会话滑块经过未挂载的消息时，直接绘制视口内的文字摘录。"""
 
-from PyQt5.QtCore import QRect, Qt
+from itertools import count
+
+from PyQt5.QtCore import QEvent, QRect, Qt
 from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWidgets import QWidget
 
@@ -17,7 +19,7 @@ class HistorySpan(QWidget):
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.setFocusPolicy(Qt.NoFocus)
 
-    def _preview(self, index):
+    def excerpt(self, index):
         if index not in self._previews:
             batch = self.batches[index]
             preview = ""
@@ -45,8 +47,12 @@ class HistorySpan(QWidget):
                     if excerpt:
                         preview = excerpt
                         break
-            self._previews[index] = (user, preview or ("用户消息" if user else "消息详情"))
+            self._previews[index] = (user, preview)
         return self._previews[index]
+
+    def _preview(self, index):
+        user, text = self.excerpt(index)
+        return user, text or ("用户消息" if user else "消息详情")
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -60,3 +66,35 @@ class HistorySpan(QWidget):
             box = QRect(18, top + 12, max(1, self.width() - 36), max(1, row_top + self.step - top - 24))
             align = Qt.AlignRight if user else Qt.AlignLeft
             painter.drawText(box, Qt.TextWordWrap | Qt.AlignTop | align, text)
+
+
+class HistoryExcerpt(QWidget):
+    """网页首次排版期间，沿用滑块经过该消息时的纯文本摘录。"""
+
+    _tokens = count(1)
+
+    def __init__(self, text, parent):
+        super().__init__(parent)
+        self.token = str(next(self._tokens))
+        self.text = text
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setGeometry(parent.rect())
+        parent.installEventFilter(self)
+        self.show()
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Resize:
+            self.setGeometry(obj.rect())
+        return False
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setPen(QColor(Colors.TEXT_PRIMARY))
+        visible = self.visibleRegion().boundingRect()
+        box = self.rect().adjusted(8, visible.top() + 2, -8, 0)
+        painter.drawText(box, Qt.TextWordWrap | Qt.AlignTop | Qt.AlignLeft, self.text)
+
+    def dismiss(self):
+        self.hide()
+        self.deleteLater()

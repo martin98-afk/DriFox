@@ -16667,6 +16667,12 @@ class OpenAIChatToolWindow(ToolWindow):
             ph_overhead = None
             placeholder = self.__dict__.get("_batch_placeholders", {}).get(global_batch_index)
             reading_offset = self._remember_reading_offset(placeholder) if placeholder is not None else None
+            excerpt = None
+            if role in ("assistant", "tool") and placeholder is not None and self._has_recent_user_scroll_input():
+                from app.widgets.history_span import HistorySpan
+
+                if isinstance(placeholder, HistorySpan) and not sip.isdeleted(placeholder) and placeholder.batches:
+                    _, excerpt = placeholder.excerpt(0)
             ph = self._take_batch_placeholder(global_batch_index)
             if ph is not None:
                 insert_index, ph_height = ph
@@ -16729,6 +16735,8 @@ class OpenAIChatToolWindow(ToolWindow):
                     # 从内容前缀解析发送者（详见 message_identity.resolve_for_message）
                     assistant_card._source_message = batch[0]
                     cards.append(assistant_card)
+                    if excerpt and type(assistant_card) is MessageCard:
+                        assistant_card.show_history_excerpt(excerpt)
                     # 使用辅助函数渲染消息
                     # [T11] 错峰：历史加载时不立即派发全量渲染，避免 N 卡
                     # 同帧重渲压垮 renderer；末尾由 _flush_batch_immediate_renders
@@ -18159,6 +18167,7 @@ class OpenAIChatToolWindow(ToolWindow):
             timestamp=timestamp,
             identity=identity,
             source_message=source_message,
+            animate_entry=live,
         )
         card._round_index = user_round_index
         if live:
@@ -18262,6 +18271,7 @@ class OpenAIChatToolWindow(ToolWindow):
             on_save_file=self._on_save_file_requested,
             on_review=self._on_review_requested,
             on_branch=self._on_branch_from_card_requested,
+            animate_entry=round_index is None,
             immediate_render=scroll,  # 流式(scroll=True)立即渲染，加载(scroll=False)走懒渲染队列
             source_message=source_message,
         )

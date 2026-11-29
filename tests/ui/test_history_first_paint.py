@@ -606,10 +606,13 @@ def test_delete_round_in_virtual_history_keeps_neighbors(ui_app, qtbot):
         assert card.get_plain_text().strip() == messages[idx if idx < index else idx + 2]["content"]
 
 
-def test_drag_back_into_recycled_tall_reply(ui_app, qtbot):
+def test_drag_back_into_recycled_tall_reply(ui_app, qtbot, monkeypatch):
+    from PyQt5 import sip
     from PyQt5.QtCore import QEvent, Qt
     from PyQt5.QtGui import QImage, QRegion
     from PyQt5.QtWidgets import QWidget
+
+    from app.widgets.card_viewers import CodeWebViewer
 
     win, mw = ui_app["tm"], ui_app["chat_window"]
     win.showNormal()
@@ -654,7 +657,35 @@ def test_drag_back_into_recycled_tall_reply(ui_app, qtbot):
     ph.render(image, QPoint(), QRegion(visible), QWidget.DrawChildren)
     pixels = image.constBits().asstring(image.byteCount())
     assert any(pixels[3::4]), "拖回已回收的长回复时应有可见摘录"
-    _slider_event(bar, QEvent.MouseButtonRelease, end, Qt.LeftButton, Qt.NoButton)
+    # 将目标网页暂停在首次提交之前，验证可见摘录覆盖真实的冷页面等待期。
+    blocked = []
+    render = CodeWebViewer._perform_update
+
+    def hold_target(viewer):
+        cards = mw._batch_cards[idx]
+        if cards and cards[0].viewer is viewer and viewer.page().__dict__.get("_history_excerpt"):
+            if viewer not in blocked:
+                blocked.append(viewer)
+        else:
+            render(viewer)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CodeWebViewer, "_perform_update", hold_target)
+        _slider_event(bar, QEvent.MouseButtonRelease, end, Qt.LeftButton, Qt.NoButton)
+        qtbot.waitUntil(lambda: bool(blocked), timeout=10000)
+        card = mw._batch_cards[idx][0]
+        excerpt = blocked[0].page()._history_excerpt
+        assert "再次阅读这一段文字" in excerpt.text and excerpt.isVisible()
+        assert card.graphicsEffect() is None
+        box = excerpt.visibleRegion().boundingRect()
+        assert box.height() > 0
+        image = QImage(box.size(), QImage.Format_ARGB32)
+        image.fill(Qt.transparent)
+        excerpt.render(image, QPoint(), QRegion(box), QWidget.DrawChildren)
+        assert any(image.constBits().asstring(image.byteCount())[3::4])
+        assert abs(bar.value() - card.y() - offset) <= 2
+    render(blocked[0])
+    qtbot.waitUntil(lambda: sip.isdeleted(excerpt), timeout=10000)
     qtbot.waitUntil(lambda: bool(mw._batch_cards[idx] and mw._batch_cards[idx][0].is_layout_height_settled()))
     qtbot.wait(800)
     card = mw._batch_cards[idx][0]
