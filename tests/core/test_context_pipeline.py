@@ -301,3 +301,29 @@ class TestToolPruneErrorKeep:
         tier = self._tier()
         view = self._view([{"role": "tool", "name": "bash", "content": "o" * 9000}])
         assert tier.should_apply(view)
+
+def test_empty_stage_chain_with_loaded_plugin_is_silent(registry, monkeypatch):
+    """插件已加载、只是该 stage 无适用 tier（P0-1 后 send/ui 常态）→ 不得告警"""
+    import app.core.context.pipeline as pipeline_mod
+
+    registry.register_tier(_FakeTier("ingest_only", 10, stages={STAGE_INGEST}), "test")
+    warnings: list = []
+    monkeypatch.setattr(pipeline_mod.logger, "warning", warnings.append)
+    assert ContextPipeline(registry)._chain(STAGE_SEND) == []
+    assert warnings == []
+
+def test_empty_chain_without_tiers_warns_once(monkeypatch):
+    """不注入 registry 且 tiers 为空（真·未加载插件）→ 告警且只一次"""
+    import app.core.context.pipeline as pipeline_mod
+
+    empty = ContextPolicyRegistry()
+    monkeypatch.setattr(pipeline_mod, "_resolve_registry", lambda: empty)
+    monkeypatch.setattr(pipeline_mod, "_EMPTY_CHAIN_WARNED", False)
+    warnings: list = []
+    monkeypatch.setattr(pipeline_mod.logger, "warning", warnings.append)
+
+    pipeline = ContextPipeline()  # 不注入 → 生产路径（self._registry is None）
+    assert pipeline._chain(STAGE_SEND) == []
+    assert pipeline._chain(STAGE_UI) == []
+    assert len(warnings) == 1
+    assert "未加载 system-context 插件" in warnings[0]

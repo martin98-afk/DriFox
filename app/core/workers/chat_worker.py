@@ -246,6 +246,25 @@ def _normalize_json_whitespace(s: str) -> str:
         return re.sub(r"\s+", "", s)
 
 
+def _build_token_usage(last_usage: Dict[str, Any], cache_stats=None) -> Dict[str, Any]:
+    """API usage + 本轮缓存统计 → 落库 token_usage（Phase 7 注入形态）。
+
+    cache 四键必须与 input 同批落库：OpenAI 的 input 已含 cached，Anthropic 的
+    input 与缓存三段并列，缺 input_includes_cache 就分不清该按哪种语义算未命中，
+    命中率会算错。抽成模块级便于单测双语义。
+    """
+    usage = {
+        "input": last_usage.get("prompt_tokens", 0),
+        "output": last_usage.get("completion_tokens", 0),
+        "total": last_usage.get("total_tokens", 0),
+    }
+    if cache_stats is not None:
+        usage["cache_read"] = cache_stats.cache_read_tokens
+        usage["cache_write_5m"] = cache_stats.cache_creation_5m_tokens
+        usage["cache_write_1h"] = cache_stats.cache_creation_1h_tokens
+        usage["input_includes_cache"] = cache_stats.input_includes_cache
+    return usage
+
 class OpenAIChatWorker(QThread):
     content_received = pyqtSignal(str)
     reasoning_content_received = pyqtSignal(str)  # DeepSeek thinking mode
@@ -3207,11 +3226,7 @@ class OpenAIChatWorker(QThread):
         # ---- Phase 7: token_usage 注入 ----
         usage = None
         if self._last_usage:
-            usage = {
-                "input": self._last_usage.get("prompt_tokens", 0),
-                "output": self._last_usage.get("completion_tokens", 0),
-                "total": self._last_usage.get("total_tokens", 0),
-            }
+            usage = _build_token_usage(self._last_usage, self._cache_tracker.get_last_stats())
         elif self._last_context_token_count > 0:
             # API 未返回 usage：按用户可见口径，仅回退显示本地估算的输入上下文。
             usage = {

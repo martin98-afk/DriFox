@@ -342,17 +342,17 @@ def get_builtin_tools_schema(agent_manager=None, builtin_tools=None, session_id:
         except Exception as e:
             logger.warning(f"[BuiltinTools] 读取动态描述构造器失败: {e}")
 
-    # 动态生成 subagent_para 工具描述
+    # subagent_para 固定描述（不拼子智能体清单：清单增删会改 tools 前缀）
     # 委托消息自包含纪律（源自 WorkBuddy A2A 协议）：子智能体默认看不到主对话，
     # 委托方必须在 description 里写全背景/目标/约束/期望产出，否则任务必然跑偏。
+    # 可用子智能体清单已在会话首条 SessionStart 消息里，此处固定指向，不丢信息。
     subagent_para_desc = (
         "批量分发子智能体任务(并行执行)。调完不可等，继续调其他工具或结束本轮；"
         "完成后系统发[后台任务状态]，届时用 subagent_status 查。"
         "\n委托消息自包含：子智能体看不到当前对话。description 须写全背景/目标/约束/期望产出，"
         "大段资料放 context，含糊指代换成具体名称/路径/结论。"
+        "\n\n可用子智能体见系统提示 ## Available Subagents。"
     )
-    if subagent_names:
-        subagent_para_desc += "\n\n可用子智能体见系统提示 ## Available Subagents。"
 
     for schema in schemas:
         name = schema.get("function", {}).get("name", "")
@@ -360,6 +360,9 @@ def get_builtin_tools_schema(agent_manager=None, builtin_tools=None, session_id:
             schema["function"]["description"] = subagent_para_desc
         elif name == "bash":
             schema["function"]["description"] += f"\n\n当前平台: {platform.system()}。"
+        elif name == "lsp":
+            # 静态文案：不拼已启动 LSP 清单（启停会改 tools 前缀）
+            schema["function"]["description"] += "\n\n用 lsp 工具查询当前 LSP 状态。"
         else:
             builder = description_builders.get(name)
             if callable(builder):
@@ -375,22 +378,6 @@ def get_builtin_tools_schema(agent_manager=None, builtin_tools=None, session_id:
                 logger.debug(f"[BuiltinTools] 注入 {len(mcp_schemas)} 个 MCP 工具 schema")
         except Exception:
             pass
-
-    # 动态注入 LSP 服务器状态到 lsp 工具描述
-    try:
-        from app.core.lsp.lsp_manager import get_lsp_manager
-
-        lsp_mgr = get_lsp_manager()
-        clients = lsp_mgr._clients
-        if clients:
-            running = [n for n, c in clients.items() if c.is_running]
-            status_text = f"已启动LSP: {', '.join(running) if running else '(无)'}。"
-            for schema in schemas:
-                if schema.get("function", {}).get("name", "") == "lsp":
-                    schema["function"]["description"] += f"\n\n{status_text}"
-                    break
-    except Exception:
-        pass
 
     # 写入缓存
     _CACHE_RESULT = schemas

@@ -10,6 +10,7 @@ from app.core.context.budget import check_request_budget
 from app.core.context.pipeline import ContextPipeline
 from app.core.conversation.message_content import consolidate_messages
 from app.core.tools import tool_result_persister
+from app.plugins.contracts.context_policy import CACHE_INVALIDATE, STAGE_SEND, TierOutcome
 from app.plugins.contracts.message_serializer import SerializeContext
 from app.plugins.contracts.model_adapter import ProtocolFlags
 from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
@@ -137,3 +138,45 @@ def test_shell_process_status_beats_command_output(tmp_path):
         result = terminal._bash_impl(ctx, command=f'"{sys.executable}" "{script}"')
         assert result.success == (code == 0) and result.data == {"exit_code": code}
         assert f"exit {code}," in terminal._summarize_bash("bash", {}, str(result))
+
+class _LossySendTier:
+    """防腐样件：stages=send 且 cache_impact=invalidate 的有损层。
+
+    P0-1 后真实链里已无 send 阶段改写历史的层，这类回归再没有用例能抓。
+    本样件只用于验证「若有人把有损层加回 send，前缀字节变化必须被检出」。
+    """
+
+    id = "stub_lossy_send"
+    label = "测试用有损 send 层"
+    order = 1
+    stages = frozenset({STAGE_SEND})
+    cache_impact = CACHE_INVALIDATE
+    per_message = False
+
+    def should_apply(self, view):
+        return True
+
+    def apply(self, view):
+        msgs = list(view.messages)
+        if msgs:
+            msgs[0] = {**msgs[0], "content": "REWRITTEN-BY-LOSSY-TIER"}
+        return TierOutcome(messages=msgs, saved_tokens=0, note="stub lossy")
+
+def test_lossy_send_tier_prefix_change_is_detectable():
+    """有损 send 层生效 → 序列化前缀字节必然变化（防止 ALL_STAGES 回归无人发现）"""
+    registry = ContextPolicyRegistry()
+    registry.register(_LossySendTier())
+    pipeline = ContextPipeline(registry)
+    serializer = import_module("plugins.system-serializers.serializers.openai").OpenAIChatSerializer()
+    ctx = SerializeContext(flags=ProtocolFlags())
+    history = [
+        {"role": "system", "content": "固定指令"},
+        {"role": "user", "content": "长上下文" * 4000},  # 超 budget，_allow 放行有损层
+    ]
+    before = serializer.serialize(history, ctx)
+    projected = pipeline.project_for_send(history, {"context_limit": 8000}).messages
+    after = serializer.serialize(projected, ctx)
+    assert projected[0]["content"] == "REWRITTEN-BY-LOSSY-TIER"
+    assert orjson.dumps(after.messages) != orjson.dumps(before.messages), (
+        "有损层改写历史后前缀必须变化，否则该回归无法被检出"
+    )

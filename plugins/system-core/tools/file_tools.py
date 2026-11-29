@@ -148,10 +148,14 @@ def _looks_like_image(data: bytes, ext: str) -> bool:
     return any(data[off : off + len(m)] == m for off, m in magics)
 _MAX_GREP_CONTENT_LENGTH = 15000
 
+# 无命中上限的 grep 是否走线程池并行扫描。实测并行 72.55ms vs 串行 59.28ms
+# （4 线程 + GIL 下 pool.map 开销高于预期），默认关闭；置 True 可回退到并行分支。
+_GREP_PARALLEL = False
+
 _GREP_EXCLUDE_DIRS = frozenset(
     {
-        ".drifox", ".mypy_cache", ".git", "node_modules", "__pycache__",
-        "venv", ".venv", "dist", "build", ".idea", ".vscode",
+        ".drifox*", ".mypy_cache", ".git", "node_modules", "__pycache__",
+        "venv", ".venv", "dist", "build", ".idea", ".vscode", "logs",
     }
 )
 
@@ -293,12 +297,24 @@ def _is_binary(file_path: Path) -> bool:
         return True
 
 
-def _excluded_dir(name: str, patterns: frozenset) -> bool:
-    """目录排除判断（fnmatch 通配符）"""
+@lru_cache(maxsize=8)
+def _exclude_matchers(patterns: frozenset) -> tuple[frozenset, tuple]:
+    """拆分排除模式：无通配项归入 normcase 归一集合，其余保留通配元组。"""
+    exact, globs = set(), []
     for pat in patterns:
-        if fnmatch.fnmatch(name, pat):
-            return True
-    return False
+        if any(ch in pat for ch in "*?["):
+            globs.append(pat)
+        else:
+            exact.add(os.path.normcase(pat))
+    return frozenset(exact), tuple(globs)
+
+
+def _excluded_dir(name: str, patterns: frozenset) -> bool:
+    """目录排除判断：精确集合先短路，剩余模式再走 fnmatch。"""
+    exact, globs = _exclude_matchers(patterns)
+    if os.path.normcase(name) in exact:
+        return True
+    return any(fnmatch.fnmatch(name, pat) for pat in globs)
 
 
 def _compile_grep_pattern(pattern: str) -> re.Pattern:
@@ -730,7 +746,7 @@ _GREP_SCHEMA = {
     "type": "function",
     "function": {
         "name": "grep",
-        "description": "正则搜索文件内容。看实现用 context，找引用文件用 files_only，宽泛搜索用 max_matches 提前结束。",
+        "description": "正则搜索文件内容。看实现用 context，找引用文件用 files_only，宽泛搜索用 max_matches 提前结束。默认跳过 .drifox*/logs 等目录，需要时显式指定 path。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -828,7 +844,7 @@ def _grep_impl(tool_ctx, **kwargs):
             return _grep_file(fp, display, pattern, context, files_only, remaining)
 
         def results():
-            if limit is None and not single_file:
+            if limit is None and not single_file and _GREP_PARALLEL:
                 # 无命中上限时保留并行扫描和精确的命中文件总数。
                 with ThreadPoolExecutor(max_workers=4) as pool:
                     yield from pool.map(search_file, candidates(), buffersize=16)
@@ -964,10 +980,14 @@ def _glob_paths(root: Path, pattern: str):
 
     @lru_cache(maxsize=8)
     def entries_of(folder):
+        # scandir 一次拿目录项，is_dir/is_symlink 走 DirEntry 的 stat 缓存；
+        # 返回 DirEntry 而非 Path，命中判定与递归判断都不再重复 stat。
         try:
-            return sorted(folder.iterdir(), key=lambda p: (p.name.casefold(), p.name))
+            with os.scandir(folder) as it:
+                items = list(it)
         except OSError:
             return ()
+        return sorted(items, key=lambda e: (e.name.casefold(), e.name))
 
     def visit(folder, index):
         if seen is not None:
@@ -985,11 +1005,13 @@ def _glob_paths(root: Path, pattern: str):
             if not fnmatch.fnmatch(entry.name, part):
                 continue
             if last and (not dirs_only or entry.is_dir()):
-                yield entry
+                yield Path(entry.path)
             if (not last or part == "**") and entry.is_dir():
                 if part == "**" and (entry.is_symlink() or entry.is_junction()):
                     continue
-                yield from visit(entry, index if part == "**" else index + 1)
+                # 递归入参必须是 Path：seen 去重与 entries_of 缓存都以路径值
+                # 为键，DirEntry 按对象身份比较，多 ** 模式会去重失效并重复遍历。
+                yield from visit(Path(entry.path), index if part == "**" else index + 1)
 
     yield from visit(root, 0)
 

@@ -233,24 +233,43 @@ def create_quota_job():
     return ProcessJob(memory_mb=memory_mb, active_process=active_process, cpu_time_ms=cpu_time_ms)
 
 
-def _prepare_windows_encoding(command: str, workdir: Optional[Path] = None) -> str:
-    """Windows 上设置 UTF-8 编码前缀（仅当需要 shell=True 路径时使用）
+_UTF8_PREFIX_ENV = "DRIFOX_CMD_UTF8_PREFIX"
 
-    通过 chcp 65001 将 cmd.exe 代码页切换为 UTF-8，确保内置命令（dir/type 等）
-    输出 UTF-8 而非 GBK。如果项目有 .venv，将其 Scripts 目录加入 PATH 前缀。
+
+def _utf8_prefix_mode() -> str:
+    """UTF-8 代码页前缀策略：auto（默认）/ always / never。"""
+    return (os.environ.get(_UTF8_PREFIX_ENV) or "auto").strip().lower()
+
+
+def _windows_utf8_prefix(command: str, workdir: Optional[Path] = None) -> str:
+    """Windows cmd.exe 前置：UTF-8 代码页（按需）+ venv Scripts 的 PATH。
+
+    chcp 65001 是额外的 cmd 内建调用，纯 ASCII 命令的输出与代码页无关，
+    默认 auto 只在命令含非 ASCII 时添加；DRIFOX_CMD_UTF8_PREFIX=always
+    强制始终添加（排障用），=never 关闭。venv PATH 前缀与代码页无关，始终保留。
     """
     if sys.platform != "win32":
         return command
 
-    prefix = "chcp 65001 >nul"
+    mode = _utf8_prefix_mode()
+    parts = []
+    if mode == "always" or (mode != "never" and not command.isascii()):
+        parts.append("chcp 65001 >nul")
 
     if workdir:
         venv_scripts = workdir / ".venv" / "Scripts"
         if venv_scripts.is_dir():
             vs = str(venv_scripts).replace("\\", "/")
-            prefix += f' && set "PATH={vs};%PATH%"'
+            parts.append(f'set "PATH={vs};%PATH%"')
 
-    return f"{prefix} && {command}"
+    if not parts:
+        return command
+    return " && ".join([*parts, command])
+
+
+def _prepare_windows_encoding(command: str, workdir: Optional[Path] = None) -> str:
+    """旧入口（terminal_tools 导入）→ 委托 _windows_utf8_prefix。"""
+    return _windows_utf8_prefix(command, workdir)
 
 
 class BackgroundTaskManager:

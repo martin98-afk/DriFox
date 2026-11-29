@@ -964,7 +964,7 @@ class ToolExecutor:
         _reg = ToolRegistry.get_instance().get(tool_name)
         executor = None
         if _reg is not None and _reg.impl is not None:
-            executor = self._execute_registered_tool(_reg, args, local_session_id)
+            executor = self._execute_registered_tool(_reg, args, local_session_id, hook_context)
 
         if executor:
             try:
@@ -1019,7 +1019,32 @@ class ToolExecutor:
             pass
         return []
 
-    def _execute_registered_tool(self, reg, args: dict, session_id: str) -> Callable:
+    def _current_agent_name(self, hook_context: Optional[Dict] = None) -> str:
+        """当前执行角色名：调用方显式传入优先，否则读引擎当前 agent。"""
+        name = str((hook_context or {}).get("agent_name") or "")
+        if name:
+            return name
+        try:
+            return str(getattr(self._backend.chat_engine, "_current_agent", "") or "")
+        except Exception:
+            return ""
+
+    def _denied_tools_for_call(self, hook_context: Optional[Dict] = None) -> frozenset:
+        """当前角色明确 deny 的工具名（schema 层已裁，插件搜索层同口径过滤）。"""
+        agent_name = self._current_agent_name(hook_context)
+        if not agent_name:
+            return frozenset()
+        try:
+            from app.core.conversation.agent import resolve_denied_tools
+
+            return resolve_denied_tools(getattr(self._backend, "_agent_manager", None), agent_name)
+        except Exception as e:
+            logger.warning(f"[ToolExecutor] denied_tools 计算失败，退化为不过滤: {e}")
+            return frozenset()
+
+    def _execute_registered_tool(
+        self, reg, args: dict, session_id: str, hook_context: Optional[Dict] = None
+    ) -> Callable:
         """构造注册工具（插件）的执行闭包。
 
         工具插件 impl 签名：
@@ -1113,6 +1138,9 @@ class ToolExecutor:
             "env": env,
             "services": services,
             "capabilities": pool,
+            # schema 层已按角色裁过；tool_search 的搜索/名录/精确三条路径
+            # 用同一集合过滤，避免「搜到但调不动」的误导。
+            "denied_tools": self._denied_tools_for_call(hook_context),
         }
 
         # 签名检测：是否接受 tool_ctx（无法检测时尝试注入）

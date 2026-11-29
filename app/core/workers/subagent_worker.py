@@ -1669,6 +1669,7 @@ class SubAgentExecutor(QThread):
                     hook_context={
                         "current_role": "subagent",
                         "is_subagent_call": True,
+                        "agent_name": self.agent_name,
                     },
                 )
             result_content = str(result) if result else ""

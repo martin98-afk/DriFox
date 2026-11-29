@@ -202,6 +202,8 @@ class UIEngine(BaseEngine):
         # 团队工具在 schema 层已按 is_in_team 过滤（get_agent_tools_schema），
         # 仅团队成员可见。因此到执行层的工具调用必然来自团队成员，
         # 无需再经过工具开关和 Agent 权限检查，直接放行。
+        # 与角色裁剪互补：schema 层还按 agent 静态 permission/tools 裁 deny
+        # （resolve_denied_tools），运行态权限仍由本函数实时拦，两层不重叠。
         from app.tools.registry import ToolRegistry
 
         if tool_name in ToolRegistry.get_instance().team_only_tools():
@@ -447,6 +449,8 @@ class UIEngine(BaseEngine):
         插件工具增删改、热重载、MCP 启停均不影响快照——新工具经 PluginChanged
         hook 注入 schema 后用 tool_execute 中转调用，调用时按注入的最新 schema 传参。
         唯一例外：切会话 / 切 agent / 进出团队（_tools_snapshot_key）。
+        角色裁剪（agent.permission/tools → denied）只读静态配置，同一 key 下
+        结果确定，不会让同一会话的快照内容漂移。
         """
         snap = self._get_tools_snapshot(session_id)
         return copy.deepcopy(snap["tools"])

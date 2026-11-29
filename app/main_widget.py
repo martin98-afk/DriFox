@@ -325,6 +325,36 @@ _TITLE_TRIGGER_HOOK_EVENTS = frozenset({"TeamMail", "SessionSend"})
 # 模块级而非类属性：热重载新方法会被应用到旧实例上（见上面 _SYNC_WIDTH_BATCH）。
 _HANDOFF_CONTINUE_PREFIX = "继续完成「"
 
+# ── 团队邮件正文注入上限 ──
+# 单封邮件正文（含团队任务前缀）超过上限即截断：保留头 _TEAM_MAIL_HEAD_KEEP +
+# 尾 _TEAM_MAIL_TAIL_KEEP，中间标注全文落盘路径。模型要查证时可 read 该 json。
+# 0 = 不截断（回退开关）。实测 709 条邮件：限 4000 省 19.9%，限 3000 省 28.6%。
+_TEAM_MAIL_INJECT_MAX = 4000
+_TEAM_MAIL_HEAD_KEEP = 3200
+_TEAM_MAIL_TAIL_KEEP = 800
+
+
+def _clip_team_mail_desc(task_desc: str, mail: dict, tm, window_id: str) -> str:
+    """按 _TEAM_MAIL_INJECT_MAX 截断邮件正文，保留头尾并给出全文可读回路径。
+
+    截断必须带路径（mailboxes/<team>/<window>/<mail_id>.json，写读同源见
+    team_manager._write_mail / _update_mail_status），否则模型无法查证被截部分。
+    """
+    limit = _TEAM_MAIL_INJECT_MAX
+    if not limit or len(task_desc) <= limit:
+        return task_desc
+    try:
+        team_name = mail.get("team_name") or "default"
+        path = tm._mailbox_dir(team_name, window_id) / f"{mail['id']}.json"
+    except Exception as e:  # noqa: BLE001 - 路径拿不到就不截断，宁可多花 token
+        logger.debug(f"[TeamMail] 截断路径解析失败，保留全文: {e}")
+        return task_desc
+    head = task_desc[: _TEAM_MAIL_HEAD_KEEP]
+    tail = task_desc[-_TEAM_MAIL_TAIL_KEEP :]
+    return (
+        f"{head}\n\n...[邮件正文已截断，全文见 {path}，可用 read 工具读取]...\n\n{tail}"
+    )
+
 
 class _ProjectUrlImportThread(QThread):
     """后台线程：从 URL 下载 .drifox_project 项目压缩包，避免 UI 冻结。
@@ -6705,6 +6735,7 @@ class OpenAIChatToolWindow(ToolWindow):
         task_desc = mail.get("body", mail.get("subject", ""))
         if mail.get("team_task_id"):
             task_desc = f"[团队任务 {mail['team_task_id']}]\n{task_desc}"
+        task_desc = _clip_team_mail_desc(task_desc, mail, tm, self._window_id)
         from_agent = mail.get("from_agent", "?")
         from_window = mail.get("from_window", "?")
         sender_id = f"{from_agent}@{from_window}"
@@ -6745,6 +6776,7 @@ class OpenAIChatToolWindow(ToolWindow):
         task_desc = mail.get("body", mail.get("subject", ""))
         if mail.get("team_task_id"):
             task_desc = f"[团队任务 {mail['team_task_id']}]\n{task_desc}"
+        task_desc = _clip_team_mail_desc(task_desc, mail, tm, self._window_id)
         from_agent = mail.get("from_agent", "?")
 
         # 保存邮件上下文（供流完成时清理用）
@@ -24707,9 +24739,9 @@ class OpenAIChatToolWindow(ToolWindow):
         try:
             # 首屏等默认优先级任务先于尚未开始的页脚统计。
             self._gen_thread_pool.start(_CtxUsageSnapshotTask(compute, ready), -1)
-        except RuntimeError:
+        except Exception as e:
             self._pending_round_diff_cards.pop(card_key, None)
-            raise
+            logger.warning(f"[DiffStats] 后台整轮统计未能调度: {e}")
 
     def _apply_round_diff_stats_sync(self, card, session_id: str, call_ids):
         """同步计算并落地整轮 diff 统计（原 _update_card_diff_stats 主体）"""

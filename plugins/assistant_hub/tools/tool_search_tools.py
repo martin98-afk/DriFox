@@ -21,6 +21,7 @@ from app.plugins.sdk import ToolResult
 from app.plugins.sdk import tool_registry_api
 # 模块级符号：测试注入点（tool_registry_api 会优先用它）
 from app.tools.registry import ToolRegistry  # noqa: E402
+from app.tools.tool_name_mapper import ToolNameMapper
 
 GROUP_TOOL_SEARCH = "工具搜索"
 
@@ -103,12 +104,22 @@ def _best_score(fields: list, queries: list) -> int:
     return best
 
 
-def _search_registry(queries: list) -> list:
+def _denied_hit(name: str, denied: frozenset) -> bool:
+    """工具是否被当前角色 deny（原生小写；MCP 以 "mcp" 代表全体）。"""
+    if not denied:
+        return False
+    native = ToolNameMapper.to_native(name).lower()
+    return native in denied or ("mcp" in denied and native.startswith("mcp__"))
+
+
+def _search_registry(queries: list, denied: frozenset = frozenset()) -> list:
     """搜索 registry 工具，返回 [(score, schema)] 按 score 降序。"""
     scored = []
     _api = _tool_api("read")
     for r in (_api["list"]() if _api else []):
         if r.name in (_SELF_NAME, "tool_execute"):
+            continue
+        if _denied_hit(r.name, denied):
             continue
         fields = [
             ("name", r.name),
@@ -200,13 +211,15 @@ def _mcp_server_of(name: str) -> str:
     return name.split("__", 2)[1] if name.startswith("mcp__") else "mcp"
 
 
-def _list_impl(services: dict) -> str:
+def _list_impl(services: dict, denied: frozenset = frozenset()) -> str:
     """mode=list：列出全部可用工具名录（分组 + 名称 + 一句话描述，不含参数）。"""
     _api = _tool_api("read")
     entries = [
-        r for r in (_api["list"]() if _api else []) if r.name not in (_SELF_NAME, "tool_execute")
+        r
+        for r in (_api["list"]() if _api else [])
+        if r.name not in (_SELF_NAME, "tool_execute") and not _denied_hit(r.name, denied)
     ]
-    mcp_schemas = [s for s in _mcp_schemas(services) if _fname(s)]
+    mcp_schemas = [] if "mcp" in denied else [s for s in _mcp_schemas(services) if _fname(s)]
     total = len(entries) + len(mcp_schemas)
     header = f"共 {total} 个可用工具（名录；完整定义用 tool_search 的 tool_names 获取）："
 
@@ -239,9 +252,12 @@ def _list_impl(services: dict) -> str:
 
 
 def _search_impl(tool_ctx=None, **kw):
+    # schema 层已按角色裁过：搜索/名录/精确三条路径同口径过滤，
+    # 避免「搜到但调不动」的误导（MCP 以 "mcp" 代表全体）。
+    denied = frozenset((tool_ctx or {}).get("denied_tools") or ())
     mode = str(kw.get("mode") or "search").strip().lower()
     if mode == "list":
-        return ToolResult(True, content=_list_impl((tool_ctx or {}).get("services") or {}))
+        return ToolResult(True, content=_list_impl((tool_ctx or {}).get("services") or {}, denied))
     queries = _as_str_list(kw.get("queries"))
     tool_names = _as_str_list(kw.get("tool_names"))
     top_k = _clamp_top_k(kw.get("top_k"))
@@ -254,7 +270,7 @@ def _search_impl(tool_ctx=None, **kw):
             ),
         )
     services = (tool_ctx or {}).get("services") or {}
-    mcp_schemas = _mcp_schemas(services)
+    mcp_schemas = [] if "mcp" in denied else _mcp_schemas(services)
     results: list = []
     candidates: list = []
 
@@ -267,11 +283,13 @@ def _search_impl(tool_ctx=None, **kw):
             if not name:
                 continue
             hit = None
-            if name != _SELF_NAME and reg.has(name):
+            if not _denied_hit(name, denied) and name != _SELF_NAME and reg.has(name):
                 entry = reg.get(name)
                 hit = entry.schema if entry is not None else None
-            else:
+            elif not _denied_hit(name, denied):
                 for target in reg.list():
+                    if _denied_hit(target.name, denied):
+                        continue
                     if name.lower() in [a.lower() for a in (target.aliases or [])]:
                         hit = target.schema
                         break
@@ -282,7 +300,10 @@ def _search_impl(tool_ctx=None, **kw):
                     results.append(hit)
                 continue
             # 精确未命中 → 单条搜索兜底
-            fallback = sorted(_search_registry([name]) + _search_mcp(mcp_schemas, [name]), key=lambda item: -item[0])[:1]
+            fallback = sorted(
+                _search_registry([name], denied) + _search_mcp(mcp_schemas, [name]),
+                key=lambda item: -item[0],
+            )[:1]
             if fallback and _fname(fallback[0][1]) not in {_fname(x) for x in results}:
                 results.append(fallback[0][1])
             else:
@@ -291,7 +312,10 @@ def _search_impl(tool_ctx=None, **kw):
     detail_count = len(results)
     # 关键词搜索
     if queries:
-        scored = sorted(_search_registry(queries) + _search_mcp(mcp_schemas, queries), key=lambda item: -item[0])
+        scored = sorted(
+            _search_registry(queries, denied) + _search_mcp(mcp_schemas, queries),
+            key=lambda item: -item[0],
+        )
         have = {_fname(x) for x in results}
         matched = []
         for _s, schema in scored:

@@ -1917,7 +1917,11 @@ class TestSelfContained:
         reg = ToolRegistry.get_instance()
         assert reg.get_danger("team_send_message") == "safe"
         assert reg.get_danger("stage_files") == "safe"
-        assert reg.is_team_only("team_send_message")
+        # team_manage / team_send_message 设计上允许非团队窗口使用（发起组队/向成员派单），
+        # 故 team_only=False；team_task 才是仅团队成员可见的 team_only 工具。
+        assert reg.is_team_only("team_task")
+        assert not reg.is_team_only("team_send_message")
+        assert not reg.is_team_only("team_manage")
 
     def test_services_injected(self):
         """平台服务工具：services 缺失优雅降级；todo 自包含（不依赖 services）"""
