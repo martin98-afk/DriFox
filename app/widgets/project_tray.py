@@ -80,7 +80,6 @@ class _ProjectMenu(QWidget):
         for name in dict.fromkeys([tray.project, *tray.list_projects()]):
             item = QListWidgetItem(get_icon("folder"), name, self.projects)
             item.setData(Qt.UserRole, not tray.temporary and name == tray.project)
-            item.setToolTip(name)
         layout.addWidget(self._divider(panel))
         for text, icon, signal in (
             ("临时会话", "新建会话_temp", tray.temporarySelected),
