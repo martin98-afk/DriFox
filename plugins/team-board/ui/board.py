@@ -25,7 +25,7 @@ from PyQt5.QtWidgets import (
 
 from app.plugins.sdk import Colors, caps_for, font_size_css, global_font_family, scale_font_size
 
-from .appearance import BoardColors, BoardDelegate, BoardHeader, LaneView
+from .appearance import BoardColors, BoardDelegate, BoardHeader, LaneView, ThinScrollBar
 from .flow import MAIL_STATES, STATES, FlowModel, TimelineReader, clock_text
 
 
@@ -109,6 +109,9 @@ class TeamBoard(QWidget):
         self.flow = LaneView(self)
         self.flow_model = FlowModel(self.flow)
         self.flow.setModel(self.flow_model)
+        for view in (self.table, self.flow):
+            view.setHorizontalScrollBar(ThinScrollBar(self, Qt.Orientation.Horizontal, view))
+            view.setVerticalScrollBar(ThinScrollBar(self, Qt.Orientation.Vertical, view))
         self.empty_labels = []
         for view in (self.table, self.flow):
             empty = QLabel("正在读取消息…" if view is self.flow else "正在读取团队任务…", view.viewport())
@@ -311,14 +314,20 @@ class TeamBoard(QWidget):
             f"QToolTip {{ background: {c.ink}; color: {c.surface}; border: 0; padding: 4px 8px;"
             f"{font_size_css(12)} {font} }}"
             f"QHeaderView, QHeaderView::section {{ background: {c.surface}; border: none; }}"
-            f"QScrollBar:vertical {{ background: transparent; width: 8px; margin: 2px; }}"
-            f"QScrollBar:horizontal {{ background: transparent; height: {scale_font_size(12)}px; margin: 2px; }}"
-            f"QScrollBar::handle {{ background: {c.muted}; border-radius: 3px; min-height: 24px; min-width: {scale_font_size(40)}px; }}"
+            f"QScrollBar:vertical {{ background: transparent; width: 8px; margin: 0; }}"
+            f"QScrollBar:horizontal {{ background: transparent; height: {scale_font_size(10)}px; margin: 0; }}"
+            f"QScrollBar::handle:vertical {{ background: {c.muted}; border-radius: 3px; min-height: 24px; }}"
+            f"QScrollBar::handle:horizontal {{ background: {c.muted}; border-radius: 3px;"
+            f"min-width: {scale_font_size(40)}px; }}"
             "QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }"
             "QScrollBar::add-page, QScrollBar::sub-page, QSplitter::handle { background: transparent; }"
         )
         self._detail_data = None
         self._show_detail()
+        for view in (self.table, self.flow):
+            for bar in (view.horizontalScrollBar(), view.verticalScrollBar()):
+                if bar is not None:
+                    bar.update()
         self.update()
 
     def showEvent(self, a0):

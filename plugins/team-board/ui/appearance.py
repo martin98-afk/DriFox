@@ -2,7 +2,15 @@
 
 from PyQt5.QtCore import QEvent, QPointF, QRectF, Qt
 from PyQt5.QtGui import QColor, QFontMetrics, QPainter, QPen, QPolygonF
-from PyQt5.QtWidgets import QHeaderView, QStyle, QStyledItemDelegate, QTableView, QToolTip
+from PyQt5.QtWidgets import (
+    QHeaderView,
+    QScrollBar,
+    QStyle,
+    QStyleOptionSlider,
+    QStyledItemDelegate,
+    QTableView,
+    QToolTip,
+)
 from html import escape
 from hashlib import md5
 
@@ -105,6 +113,49 @@ class BoardHeader(QHeaderView):
         p.setPen(QColor(c.line))
         p.drawLine(rect.bottomLeft(), rect.bottomRight())
         p.restore()
+
+class ThinScrollBar(QScrollBar):
+    """细轨滚动条：平时一条细线，鼠标进入或拖动滑块时加粗变深。
+
+    完全自绘（不调父类 paintEvent）：QSS 的 :hover 改不了滑块厚度，
+    实测悬停前后像素完全一致。命中区域仍按 subControlRect 的整条宽/高算，
+    所以视觉细、点击不必精准对准。
+    """
+
+    def __init__(self, board, orientation, parent=None):
+        super().__init__(orientation, parent)
+        self.board = board
+        self._hovered = False
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        c = self.board.colors
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), QColor(c.surface))
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        slider = self.style().subControlRect(QStyle.CC_ScrollBar, opt, QStyle.SC_ScrollBarSlider, self)
+        active = self._hovered or self.isSliderDown()
+        thick = 8 if active else 4
+        horizontal = self.orientation() == Qt.Orientation.Horizontal
+        if horizontal:
+            box = QRectF(slider.left(), (self.height() - thick) / 2, slider.width(), thick)
+        else:
+            box = QRectF((self.width() - thick) / 2, slider.top(), thick, slider.height())
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(c.muted if active else c.line))
+        p.drawRoundedRect(box, thick / 2, thick / 2)
+        p.end()
 
 class LaneView(QTableView):
     """泳道视图：单元格逐格裁剪，画不出跨行图形，处理时段条在这里叠加绘制。
