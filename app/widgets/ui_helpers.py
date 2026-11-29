@@ -499,6 +499,9 @@ def truncate_text(text: str, max_length: int = 300) -> str:
     return text[:max_length] + "..."
 
 
+_BULK_JSON_ITEMS = 256
+
+
 class RestoredHistoryBatches(list):
     """批次只读引用已恢复的会话消息，随布局保留，建卡时才交付私有副本。"""
 
@@ -511,8 +514,16 @@ class RestoredHistoryBatches(list):
     def prepare_tool_copies(self, indices):
         for idx in indices:
             batch = self[idx]
-            if any(msg.get("arguments") for msg in batch) and _is_bulk_json_tree(batch):
-                self.bulk_json_batches[idx] = batch
+            for msg in batch:
+                args = msg.get("arguments")
+                if type(args) not in (dict, list):
+                    continue
+                values = args.values() if type(args) is dict else args
+                if len(args) < _BULK_JSON_ITEMS and not any(type(v) in (dict, list) for v in values):
+                    continue
+                if _is_bulk_json_tree(batch):
+                    self.bulk_json_batches[idx] = batch
+                break
         if self.bulk_json_batches:
             # 仅含大参数的后台恢复任务加载复制器，首次建卡时不在 GUI 线程导入扩展。
             from msgspec import to_builtins
@@ -542,7 +553,7 @@ def _is_bulk_json_tree(root):
         if identity in seen:
             return False
         seen.add(identity)
-        bulk = bulk or len(container) >= 256
+        bulk = bulk or len(container) >= _BULK_JSON_ITEMS
         if type(container) is dict:
             if any(type(key) is not str for key in container):
                 return False
@@ -592,7 +603,7 @@ def prepare_history_display(session, *, consolidated=False):
         # 同一用户轮可被隐藏的团队邮件分成多张卡。按首条消息在规范序列中的身份定位，
         # 所有属于这轮的卡共用同一列表；虚拟滚动重建布局不会改变批次序号。
         cards = {id(batch[0]): idx for idx, batch in enumerate(batches) if batch[0]["role"] != "user"}
-        if consolidated:
+        if isinstance(batches, RestoredHistoryBatches):
             batches.prepare_tool_copies(cards.values())
         for row, (start, end) in enumerate(get_user_round_ranges(messages, consolidated=True)):
             ids = collect_tool_call_ids(messages, start, end)

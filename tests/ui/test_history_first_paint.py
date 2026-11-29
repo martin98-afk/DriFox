@@ -386,13 +386,16 @@ def test_history_plugin_receives_detached_card_messages(ui_app, qtbot):
     chat = ui_app["chat_window"]
     qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
     _reset_to_empty_session(chat)
-    paths = [f"历史路径-{i}" for i in range(512)]
+    rows = [{"name": str(i), "qty": i} for i in range(50000)]
     sid = _seed_history(
         chat,
         [
             {"role": "user", "content": "历史问题"},
             {"role": "assistant", "content": "历史正文", "reasoning_content": "历史思考"},
-            {"role": "tool", "tool_call_id": "probe", "content": "结果", "arguments": {"paths": paths}},
+            {
+                "role": "tool", "name": "bulk", "tool_call_id": "probe",
+                "content": "结果", "arguments": {"payload": {"rows": rows}},
+            },
         ],
         "plugin-owned-copy",
     )
@@ -402,8 +405,9 @@ def test_history_plugin_receives_detached_card_messages(ui_app, qtbot):
     def load_panel(batch, host):
         for message in batch:
             if message.get("tool_call_id") == "probe":
-                seen.append(message["arguments"]["paths"].copy())
-                message["arguments"]["paths"].append("仅面板使用")
+                payload = message["arguments"]["payload"]["rows"]
+                seen.append((len(payload), payload[-1]["qty"]))
+                payload[-1]["qty"] = -1
                 batch[0]["reasoning_content"] = "仅卡片使用"
         return []
 
@@ -413,13 +417,16 @@ def test_history_plugin_receives_detached_card_messages(ui_app, qtbot):
     try:
         chat._load_session_from_record({"session_id": sid})
         qtbot.waitUntil(lambda: bool(seen), timeout=10000)
-        assert seen[0] == paths
+        assert seen[0] == (50000, 49999)
         assert 1 in chat._message_batch.bulk_json_batches
         session = chat.session_manager.get_current_session()
         assert session.session_id == sid
         assert session.messages[1]["reasoning_content"] == "历史思考"
-        assert session.messages[2]["arguments"] == {"paths": paths}
-        assert chat._message_batch[-1][1]["arguments"] == {"paths": paths}
+        assert session.messages[2]["arguments"]["payload"]["rows"][-1]["qty"] == 49999
+        assert chat._message_batch[-1][1]["arguments"]["payload"]["rows"][-1]["qty"] == 49999
+        card = chat._batch_cards[-1][-1]
+        block = next(block for block in card._content_data if block.get("tool_call_id") == "probe")
+        assert block["arguments"]["payload"]["rows"] == rows
     finally:
         registry.unload_plugin(owner)
         _reset_to_empty_session(chat)

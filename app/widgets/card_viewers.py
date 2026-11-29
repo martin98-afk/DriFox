@@ -2858,11 +2858,22 @@ class CodeWebViewer(QWebEngineView):
         mmd_line_color = Colors.TEXT_SECONDARY
         mmd_node_bg = Colors.CONTENT_BG
         mmd_border = Colors.BORDER
+        # 检测浅色/深色模式：滚动条、行内差异框、骨架内嵌的高亮 CSS 都按它取色
+        # （必须先于 cache_key 求值——高亮风格进 key）。
+        try:
+            from app.utils.theme_manager import theme_manager
+
+            _is_light = theme_manager.is_light_theme()
+        except Exception:
+            _is_light = False
         cache_key = (
             # 🆕 方案 A（#33）：骨架缓存版本号——骨架 JS/DOM 结构变更时递增，
             # 防止旧版骨架缓存与新代码混合导致 JS 行为不一致（卡片空白根因之一）。
             _SKELETON_CACHE_VERSION,
             self._light_skeleton,
+            # 高亮风格进 key：骨架内嵌的 #hl-css 按构建期主题生成，
+            # 不进 key 会让「深色期建好的骨架」在浅色期直接命中复用。
+            _is_light,
             theme_fp,
             font_family,
             body_font_size,
@@ -2909,14 +2920,6 @@ class CodeWebViewer(QWebEngineView):
         # _katexEnsure），欢迎卡片等 light 骨架场景同样走这条路径（_initEchartsIn
         # 内部会先 ensure 再扫描，不依赖 window.echarts 预先存在）。
         cdn_libs = ""
-
-        # 检测浅色/深色模式，用于滚动条和行内差异框主题适配
-        try:
-            from app.utils.theme_manager import theme_manager
-
-            _is_light = theme_manager.is_light_theme()
-        except Exception:
-            _is_light = False
 
         if _is_light:
             # 浅色模式滚动条 — 半透明灰色，在不同浅色主題背景上都自然
@@ -4695,7 +4698,7 @@ class CodeWebViewer(QWebEngineView):
             </style>
             <!-- 代码高亮主题（Pygments class 化）：单独一个 style 便于运行时
                  整段替换；内容 HTML 与主题无关，切主题不再重渲正文 -->
-            <style id="hl-css">{get_pygments_css()}</style>
+            <style id="hl-css">{get_pygments_css("friendly" if _is_light else "dracula")}</style>
         </head>
         <body class="{'welcome-page' if self._light_skeleton else ''}">
             <div id="tool-section" style="display: none;" data-collapsed="false">
