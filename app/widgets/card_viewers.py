@@ -3117,11 +3117,14 @@ class CodeWebViewer(QWebEngineView):
                     margin: 8px 0;
                     object-fit: contain;
                 }}
-                /* 工具/思考块内的图标小图不应用圆角裁剪，保持原样显示 */
-                #content-placeholder .tool-block img,
-                #content-placeholder .think-block img,
-                #content-placeholder .think-compact img,
-                #content-placeholder .think-streaming img {{
+                /* 工具/思考块内的图标小图不应用圆角裁剪，保持原样显示。
+                   必须带 body:not(.welcome-page) 前缀：上方正文图规则是
+                   (1,1,2)，本条原本只有 (1,1,1)，被压过后 18px 图标仍吃到
+                   margin:8px 与 border-radius:8px，四角被容器裁掉。 */
+                body:not(.welcome-page) #content-placeholder .tool-block img,
+                body:not(.welcome-page) #content-placeholder .think-block img,
+                body:not(.welcome-page) #content-placeholder .think-compact img,
+                body:not(.welcome-page) #content-placeholder .think-streaming img {{
                     border-radius: 0;
                     display: inline;
                     margin: 0;
@@ -4453,11 +4456,12 @@ class CodeWebViewer(QWebEngineView):
                 #content-placeholder img {{
                     cursor: pointer;
                 }}
-                /* 工具/思考块内的图标小图不应用圆角裁剪和指针样式 */
-                #content-placeholder .tool-block img,
-                #content-placeholder .think-block img,
-                #content-placeholder .think-compact img,
-                #content-placeholder .think-streaming img {{
+                /* 工具/思考块内的图标小图不应用圆角裁剪和指针样式。
+                   同样需要 body:not(.welcome-page) 前缀，否则被正文图规则 (1,1,2) 压过。 */
+                body:not(.welcome-page) #content-placeholder .tool-block img,
+                body:not(.welcome-page) #content-placeholder .think-block img,
+                body:not(.welcome-page) #content-placeholder .think-compact img,
+                body:not(.welcome-page) #content-placeholder .think-streaming img {{
                     border-radius: 0;
                     display: inline;
                     margin: 0;
