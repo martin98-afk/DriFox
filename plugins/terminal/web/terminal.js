@@ -92,8 +92,9 @@ new QWebChannel(qt.webChannelTransport, function (channel) {
             theme.brightYellow = "#805a00";
         }
         term.options.theme = theme;
+        // PSReadLine 会分别为命令、参数、数字等指定颜色，按实际背景统一保证可读性。
+        term.options.minimumContrastRatio = style.dark ? 1 : 7;
         document.body.classList.toggle("light", !style.dark);
-        document.body.style.background = style.background;
     }
     applyAppearance();
     bridge.appearanceChanged.connect(() => {

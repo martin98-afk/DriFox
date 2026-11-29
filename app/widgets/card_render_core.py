@@ -2281,6 +2281,10 @@ def _iter_think_segments(md_text: str) -> list[tuple[int, str, bool]]:
 
 
 def _inject_think_cards(md_text: str, completed: bool = True, compact: bool = False) -> str:
+    return _inject_numbered_think_cards(md_text, completed, compact, 0)[0]
+
+
+def _inject_numbered_think_cards(md_text: str, completed: bool, compact: bool, first_ordinal: int) -> tuple[str, int]:
     """注入思考框HTML。
 
     关键逻辑：<think> 匹配到下一个 <think> 之前的最后一个 </think>，
@@ -2290,7 +2294,7 @@ def _inject_think_cards(md_text: str, completed: bool = True, compact: bool = Fa
     i = 0
     # 消息内思考块序号：作为 FLIP 位置键（data-flip-key），流式态与完成态共用，
     # 结束态重排时 FLIP 才能把"第 N 个思考块"的位移补间成动画。
-    think_ordinal = 0
+    think_ordinal = first_ordinal
     while i < len(md_text):
         start_idx = md_text.find("<think>", i)
         if start_idx == -1:
@@ -2331,7 +2335,7 @@ def _inject_think_cards(md_text: str, completed: bool = True, compact: bool = Fa
                 think_ordinal += 1
             # 空且未闭合也跳过
             i = search_end
-    return "".join(parts)
+    return "".join(parts), think_ordinal - first_ordinal
 
 
 def _render_tag_block(tag: str, content: str, completed: bool, compact: bool = False) -> str:

@@ -105,7 +105,8 @@ def make_terminal(shell, cwd, appearance):
     view = QWebEngineView()
     view.setAcceptDrops(False)
     page = LocalPage(view)
-    page.setBackgroundColor(QColor(appearance["background"]))
+    view.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+    page.setBackgroundColor(QColor(Qt.GlobalColor.transparent))
     view.setPage(page)
     channel = QWebChannel(page)
     bridge = TerminalBridge(channel, shell, cwd, appearance)
@@ -184,7 +185,7 @@ class TerminalGroup(QWidget):
             return
         self.appearance = appearance
         dark = appearance["dark"]
-        surface, ink = appearance["background"], appearance["foreground"]
+        ink = appearance["foreground"]
         header = "#202428" if dark else "#f5f6f8"
         muted = "#a0a7af" if dark else "#616a74"
         edge = "#33393f" if dark else "#dce0e5"
@@ -204,8 +205,8 @@ class TerminalGroup(QWidget):
             button.setIconSize(QSize(15, 15))
             button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setStyleSheet(f"""
-            QWidget#terminalGroup {{ background: {surface}; }}
-            QFrame#terminalHeader {{ background: {header}; border-bottom: 1px solid {edge}; }}
+            QWidget#terminalGroup {{ background: transparent; }}
+            QFrame#terminalHeader {{ background: transparent; border-bottom: 1px solid {edge}; }}
             QLabel#terminalDirectory, QToolButton#shellSelector, QMenu {{
                 font-family: {json.dumps(font.family(), ensure_ascii=False)};
                 font-size: {font.pixelSize()}px;
@@ -213,7 +214,7 @@ class TerminalGroup(QWidget):
             QLabel#terminalDirectory {{ color: {muted}; background: transparent; }}
             QToolButton {{ border: 1px solid transparent; background: transparent; color: {ink};
                            padding: 5px; border-radius: 5px; }}
-            QToolButton#shellSelector {{ padding: 4px 16px 4px 7px; background: {surface}; border-color: {edge}; }}
+            QToolButton#shellSelector {{ padding: 4px 16px 4px 7px; background: transparent; border-color: {edge}; }}
             QToolButton::menu-indicator {{ subcontrol-position: right center; subcontrol-origin: padding; }}
             QToolButton:hover, QToolButton:pressed, QToolButton#shellSelector:hover {{ background: {hover}; }}
             QToolButton:focus {{ border-color: {muted}; }}
@@ -268,7 +269,8 @@ class TerminalPage(QWidget):
         self._context: dict[str, Any] = context or {}
         self._groups = {}
         self._stack = QStackedLayout(self)
-        self._stack.setContentsMargins(0, 0, 0, 0)
+        # 工作台外框自行绘制 1px 描边，页面及其 WebEngine 子控件留在描边内。
+        self._stack.setContentsMargins(1, 0, 1, 1)
 
     def showEvent(self, a0):
         super().showEvent(a0)

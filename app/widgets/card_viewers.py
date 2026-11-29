@@ -9326,29 +9326,24 @@ class CodeWebViewer(QWebEngineView):
         """
         from app.widgets.render.block_render import _render_text_block
 
+        # 切片只改现有活动节点。同期有结构变化时，让常规补丁一并提交。
+        # diff 只比较节点身份，此处无需为整段累计文本生成 HTML。
+        mr = render_message(
+            blocks, ctx, active_index=-1, cache=self._block_cache, live_index=live_index, previous=self._v2_last
+        )
+        content_ops, tool_ops = diff_message(self._v2_last, mr)
+        if not content_ops.is_empty or not tool_ops.is_empty:
+            return False
         base = self._v2_live_formalized_len
         seg_md = live_text[base:slice_to]
         seg_html = ""
         if seg_md.strip():
             try:
-                # flip_offset：让本段的 think 序号接着消息前面已有的 think 块，
-                # 否则不同段的思考块共用 data-flip-key，FLIP 配对错乱。
-                seg_html, _ = _render_text_block(seg_md, ctx, True, self._v2_flip_offset(blocks, live_index))
+                # _v2_live_active 已把含思考协议的正文交回完整块渲染；纯文本切片无须遍历历史。
+                seg_html, _ = _render_text_block(seg_md, ctx, True, 0)
             except Exception:  # noqa: BLE001
                 logger.exception("[render-v2] 前缀切片渲染失败，本批保持纯文本")
                 return False
-        # 渲染基线必须与 _v2_last 对齐：本批不动活动块的 patch（key 恒定），
-        # 只把该块的 html 更新成「前缀 markdown + 尾巴纯文本」，供下一批 diff 比对。
-        mr = render_message(
-            blocks,
-            ctx,
-            active_index=-1,
-            char_count=False,
-            cache=self._block_cache,
-            live_index=live_index,
-            live_html=self._v2_live_html(live_text, reasoning=live_reasoning),
-        )
-        self._v2_last = mr
         self._v2_live_key = live_key_now
         self._v2_live_sent = live_text
         self._v2_live_formalized_len = slice_to
@@ -9390,24 +9385,6 @@ class CodeWebViewer(QWebEngineView):
         except RuntimeError:
             return True
         return True
-
-    def _v2_flip_offset(self, blocks, live_index: int) -> int:
-        """活动块之前已出现的 think 块数（FLIP 序号起点）。
-
-        与 ``render_blocks`` 的记账口径一致：reasoning 块恒贡献 1 个，
-        text 块按其 markdown 里的 ``<think>`` 开标签数贡献。
-        """
-        n = 0
-        for i, b in enumerate(blocks):
-            if i >= live_index:
-                break
-            if not isinstance(b, dict):
-                continue
-            if b.get("type") == "reasoning":
-                n += 1
-            elif b.get("type") == "text":
-                n += str(b.get("text", "") or "").count("<think>")
-        return n
 
     def _v2_reset_live(self) -> None:
         """清空 live 尾态（force_full / 流式结束 / 文本回退时调用）。"""
@@ -9639,7 +9616,7 @@ class CodeWebViewer(QWebEngineView):
         """
         # 活动块是该容器的末块；历史上可能有文本完全相同的块，不能从头改名。
         def stable(items):
-            if not items or items[-1].key not in (formal_key, formal_key + ":cc"):
+            if not items or items[-1].key.removesuffix(":cc").partition("@")[0] != formal_key:
                 return items
             it = items[-1]
             return (*items[:-1], BlockRender(kind=it.kind, key=lk, html=it.html, home=it.home))
@@ -9787,7 +9764,9 @@ class CodeWebViewer(QWebEngineView):
             # 正式化：整块走正常 markdown（活动块 key 变化 → diff 自然生成替换 op）。
             # active_index=-1：活动块按「已完成」渲染（与 _v2_live_stabilize 的
             # formal_key 口径一致；未定型语义只影响流式守卫，正式化就是要定型产物）。
-            mr = render_message(blocks, ctx, active_index=-1, char_count=True, cache=self._block_cache)
+            mr = render_message(
+                blocks, ctx, active_index=-1, char_count=True, cache=self._block_cache, previous=self._v2_last
+            )
             content_ops, tool_ops = diff_message(self._v2_last, mr)
             from app.widgets.render.block_render import block_key
 
@@ -9825,6 +9804,7 @@ class CodeWebViewer(QWebEngineView):
                 cache=self._block_cache,
                 live_index=live_index,
                 live_html=self._v2_live_html(initial_text, reasoning=live_reasoning),
+                previous=None if force_full else self._v2_last,
             )
             content_ops, tool_ops = diff_message(None if force_full else self._v2_last, mr)
             self._v2_last = mr
@@ -9864,7 +9844,10 @@ class CodeWebViewer(QWebEngineView):
                     live_delta = ""
                     self._v2_live_tail_html_pending = _tail_html
         else:
-            mr = render_message(blocks, ctx, active_index=active, char_count=self._streaming, cache=self._block_cache)
+            mr = render_message(
+                blocks, ctx, active_index=active, char_count=self._streaming, cache=self._block_cache,
+                previous=self._v2_last if self._streaming and not force_full else None,
+            )
             content_ops, tool_ops = diff_message(None if force_full else self._v2_last, mr)
             self._v2_last = mr
             if not self._streaming:

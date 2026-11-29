@@ -6,9 +6,11 @@
   <title>终端</title>
   <link rel="stylesheet" href="vendor/xterm.css">
   <style>
-    html, body { height: 100%; margin: 0; background: #16191d; overflow: hidden; }
+    html, body { height: 100%; margin: 0; background: transparent; overflow: hidden; }
     body { --scroll-thumb: rgba(192, 201, 212, .4); --scroll-active: rgba(192, 201, 212, .72); }
     body.light { --scroll-thumb: rgba(67, 80, 95, .35); --scroll-active: rgba(67, 80, 95, .62); }
+    /* xterm 会内联设置 viewport 底色，仅让默认底层透出工作台，保留 ANSI 单元格背景。 */
+    #terminal .xterm-viewport { background-color: transparent !important; }
     .xterm-viewport::-webkit-scrollbar { display: none; }
     #terminal { box-sizing: border-box; height: 100%; padding: 6px 14px 4px 8px; }
     #history { position: absolute; top: 6px; bottom: 4px; right: 0; width: 14px; touch-action: none; }

@@ -14,13 +14,11 @@
 - 工具块仍走 ``content_to_markdown([block])`` → 协议文本 → ``_render_tool_block_content``
   的往返，保持与既有产物逐字等价；该往返会把结果截断到 300 字符
   （``message_content.py`` 的 ``result_escaped[:300]``），是存量缺陷，不在本步修。
-- ``<think>`` 的 ``data-flip-key`` 序号按 block 局部计数，渲染后统一平移到
-  消息级序号（见 ``_renumber_flip_keys``），保证与整串渲染一致。
+- 思考块按消息顺序分配动画序号，定型块一并缓存其实际思考数。
 """
 
 from __future__ import annotations
 
-import re
 import threading
 from typing import Any, Dict, List, Sequence
 
@@ -30,8 +28,8 @@ from app.widgets.card_render_core import (
     _extract_formulas,
     _inject_context_links,
     _inject_hook_blocks,
+    _inject_numbered_think_cards,
     _inject_tag_cards,
-    _inject_think_cards,
     _inject_tool_blocks,
     _protect_inline_svg_blocks,
     _render_think_block,
@@ -60,8 +58,6 @@ from app.widgets.render.blocks import (
 CHAR_COUNT_HTML = _CHAR_COUNT_HTML
 
 _tls = threading.local()
-
-_FLIP_KEY_RE = re.compile(r'data-flip-key="think-(\d+)"')
 
 
 def _thread_markdown():
@@ -110,7 +106,7 @@ def _convert(md_text: str, ctx: RenderCtx) -> str:
     return _resolve_image_src(html)
 
 
-def _prepare_text(md_text: str, ctx: RenderCtx, completed: bool) -> str:
+def _prepare_text(md_text: str, ctx: RenderCtx, completed: bool, flip_offset: int = 0) -> tuple[str, int]:
     """8 道预处理（作用域限定在单个 text block 内）。
 
     顺序与 ``_render_markdown_to_html_cached_impl`` 严格一致：sanitize →
@@ -123,7 +119,7 @@ def _prepare_text(md_text: str, ctx: RenderCtx, completed: bool) -> str:
     safe_md = _unwrap_code_blocks_with_context_links(safe_md)
     safe_md = _inject_context_links(safe_md)
     fences, safe_md = _extract_fenced_code(safe_md)
-    safe_md = _inject_think_cards(safe_md, completed, compact=ctx.compact)
+    safe_md, think_count = _inject_numbered_think_cards(safe_md, completed, ctx.compact, flip_offset)
     safe_md = _inject_tool_blocks(
         safe_md,
         completed,
@@ -134,30 +130,13 @@ def _prepare_text(md_text: str, ctx: RenderCtx, completed: bool) -> str:
     )
     safe_md = _inject_hook_blocks(safe_md, completed)
     safe_md = _inject_tag_cards(safe_md, completed, compact=ctx.compact)
-    return _restore_fenced_code(safe_md, fences)
-
-
-def _renumber_flip_keys(html: str, offset: int) -> str:
-    """把 block 局部的 think 序号平移到消息级序号。
-
-    ``_inject_think_cards`` 每次都从 0 开始计数；按 block 分片渲染时若不纠正，
-    不同 block 里的思考块会共用同一个 ``data-flip-key``，FLIP 动画配对会错乱。
-    """
-    if offset <= 0 or "data-flip-key" not in html:
-        return html
-    return _FLIP_KEY_RE.sub(lambda m: f'data-flip-key="think-{int(m.group(1)) + offset}"', html)
-
-
-def _count_think_blocks(html: str) -> int:
-    return html.count("data-flip-key=")
+    return _restore_fenced_code(safe_md, fences), think_count
 
 
 def _render_text_block(text: str, ctx: RenderCtx, completed: bool, flip_offset: int) -> tuple[str, int]:
     """文本块渲染，返回 (html, 本块消耗的 think 序号数)。"""
-    processed = _prepare_text(text, ctx, completed)
-    html = _convert(processed, ctx)
-    html = _renumber_flip_keys(html, flip_offset)
-    return html, _count_think_blocks(html)
+    processed, count = _prepare_text(text, ctx, completed, flip_offset)
+    return _convert(processed, ctx), count
 
 
 def _render_reasoning_block(block: Dict[str, Any], ctx: RenderCtx, completed: bool, flip_offset: int) -> str:
@@ -203,7 +182,8 @@ def _render_image_block(block: Dict[str, Any], ctx: RenderCtx) -> str:
     md_ref = content_to_markdown([block])
     if not md_ref.strip():
         return ""
-    return _convert(_prepare_text(md_ref, ctx, True), ctx)
+    processed, _ = _prepare_text(md_ref, ctx, True)
+    return _convert(processed, ctx)
 
 
 def _render_custom_block(block: Dict[str, Any]) -> str:
@@ -247,6 +227,12 @@ def block_key(block: Dict[str, Any], ctx: RenderCtx, completed: bool) -> tuple[s
     # 不驻留照旧直算；其余类型 sig 均严格覆盖全部指纹输入。
     if block.get("type") == "custom":
         return _block_key_uncached(block, ctx, completed)
+
+    if block.get("type") == "tool_result" and not block.get("tool_call_id"):
+        # 旧会话可能缺调用 ID。以实际显示的协议内容区分结果，也识别就地编辑的参数。
+        from app.core.conversation.message_content import content_to_markdown
+
+        return KIND_TOOL, fingerprint("tool", content_to_markdown([block]), ctx.compact)
 
     sig = _bk_sig(block, ctx)
     cached = block.get("_bk")
@@ -384,7 +370,9 @@ def render_block(block: Dict[str, Any], ctx: RenderCtx, completed: bool, flip_of
 
     if btype == "reasoning":
         html = _render_reasoning_block(block, ctx, completed, flip_offset)
-        return BlockRender(kind=kind, key=key, html=html, home=_reasoning_home(ctx))
+        if html and flip_offset:
+            key = f"{key}@{flip_offset}"
+        return BlockRender(kind=kind, key=key, html=html, home=_reasoning_home(ctx), think_count=int(bool(html)))
 
     if btype == "tool_result":
         html = _render_tool_block(block, ctx)
@@ -416,8 +404,10 @@ def render_block(block: Dict[str, Any], ctx: RenderCtx, completed: bool, flip_of
     text = str(block.get("text", "") or "")
     if not text:
         return BlockRender(kind=kind, key=key, html="", home=HOME_CONTENT)
-    html, _ = _render_text_block(text, ctx, completed, flip_offset)
-    return BlockRender(kind=kind, key=key, html=html, home=HOME_CONTENT)
+    html, count = _render_text_block(text, ctx, completed, flip_offset)
+    if count and flip_offset:
+        key = f"{key}@{flip_offset}"
+    return BlockRender(kind=kind, key=key, html=html, home=HOME_CONTENT, think_count=count)
 
 
 def render_blocks(
@@ -427,6 +417,7 @@ def render_blocks(
     cache=None,
     live_index: int | None = None,
     live_html: str = "",
+    previous: Sequence[BlockRender] = (),
 ) -> List[BlockRender]:
     """把一条消息的 block 列表渲染为 BlockRender 列表。
 
@@ -460,14 +451,25 @@ def render_blocks(
                 )
             else:
                 out.append(BlockRender(kind=KIND_TEXT, key=live_key(idx), html=live_html, home=HOME_CONTENT))
-            flip_offset += _count_think_blocks(live_html)
             continue
         completed = not (ctx.streaming and active_index == idx)
         kind, key = block_key(block, ctx, completed)
+        # 已挂载的块仍在上一批快照中，即使其 HTML 已从 LRU 淘汰也可以直接复用。
+        if completed and idx < len(previous):
+            prior = previous[idx]
+            expected = f"{key}@{flip_offset}" if prior.think_count and flip_offset else key
+            if prior.kind == kind and prior.key == expected:
+                out.append(prior)
+                flip_offset += prior.think_count
+                continue
         # 同一调用的参数预览只会被下一版或正式结果取代。复用缓存位置，DOM 仍按内容指纹更新。
         call_id = block.get("tool_call_id") if kind == KIND_TOOL else None
         cache_key = f"call:{call_id}" if call_id else key
-        cached = cache.get(cache_key, expected_key=key) if cache is not None else None
+        if flip_offset and (
+            kind == KIND_REASONING or (kind == KIND_TEXT and "<think>" in str(block.get("text") or ""))
+        ):
+            cache_key = f"{key}@{flip_offset}"
+        cached = cache.get(cache_key, expected_key=key if call_id else None) if cache is not None else None
         if cached is not None:
             item = cached
         else:
@@ -475,6 +477,6 @@ def render_blocks(
             if cache is not None and completed:
                 # 只缓存已定型块：活动块每批都变，缓存它只会挤掉真正稳定的条目
                 cache.put(cache_key, item)
-        flip_offset += _count_think_blocks(item.html)
+        flip_offset += item.think_count
         out.append(item)
     return out

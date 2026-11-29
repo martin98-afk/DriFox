@@ -92,6 +92,7 @@ class BlockRender:
     key: str
     html: str
     home: str = HOME_CONTENT
+    think_count: int = 0
 
     @property
     def identity(self) -> tuple[str, str, str]:
