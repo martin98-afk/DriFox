@@ -39,7 +39,7 @@ class TitleBarModule(UIModule):
 
     def build(self, host) -> None:
         from PyQt5.QtCore import Qt
-        from PyQt5.QtWidgets import QFrame, QLabel, QHBoxLayout
+        from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QWidget
         from qfluentwidgets import (
             TransparentToolButton,
         )
@@ -77,7 +77,9 @@ class TitleBarModule(UIModule):
             div.setStyleSheet(f"color: {Colors.DIVIDER_COLOR}; background: {Colors.DIVIDER_COLOR}; border: none;")
             return div
 
-        session_bar_layout = QHBoxLayout()
+        host._session_bar = QWidget(host)
+        session_bar_layout = QHBoxLayout(host._session_bar)
+        session_bar_layout.setContentsMargins(0, 0, 0, 0)
 
         # ===== 项目+分支组合控件（一体感布局） =====
         # 极简风格：项目 avatar 与分支文字之间靠 8px 留白分组，不再画三角连接符。
@@ -199,7 +201,7 @@ class TitleBarModule(UIModule):
         right_layout.addSpacing(8)  # 右侧留白
 
         session_bar_layout.addLayout(right_layout)
-        layout.addLayout(session_bar_layout)
+        layout.addWidget(host._session_bar)
 
     @staticmethod
     def _show_session_menu(host):

@@ -482,3 +482,15 @@ def test_skeleton_scripts_compile(tmp_path):
         r = subprocess.run([_node_available(), str(f)], capture_output=True, text=True, timeout=60)
         assert r.returncode == 0, f"骨架脚本块 {i} 语法错误: {r.stdout[:300]} {r.stderr[:300]}"
         assert r.stdout.strip() == "OK", r.stdout
+
+def test_skeleton_stays_inline_when_script_cannot_be_cached(monkeypatch):
+    from app.widgets.render import web_skeleton
+
+    def unwritable_directory(*args, **kwargs):
+        raise OSError("read-only")
+
+    monkeypatch.setattr(web_skeleton, "TemporaryDirectory", unwritable_directory)
+    html = '<div id="content-placeholder"></div><script>window.ready = true;</script>'
+    document = web_skeleton.WebSkeleton(html)
+    assert document.page_html == html
+    assert document.script_url == ""

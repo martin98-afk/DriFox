@@ -3595,10 +3595,8 @@ def _dispatch_final_render_done(seq: int, fut, wself, md_len: int = 0) -> None:
         pass  # viewer C++ 对象已销毁（sip deleted），丢弃
 
 
-# ── Skeleton 全局缓存：_load_skeleton 返回的 HTML 字符串（~54KB）在
-# 多张卡片间共享，避免每张卡片独立构造大段 CSS/JS 模板。
-# 缓存键：(is_light, theme_fingerprint, font_family, ...)
-# OrderedDict LRU：超限时淘汰最久未用条目（骨架 ~54KB/条，48 条 ≈ 2.6MB 上限）
+# 骨架模板按主题、字体、显示模式及插件资源缓存。视图保留当前模板引用，
+# 确保条目即使从 LRU 淘汰，在途导航仍能读取其脚本。
 _skeleton_cache: "OrderedDict[tuple, WebSkeleton]" = OrderedDict()
 _SKELETON_CACHE_MAX = 48
 # 🆕 方案 A（#33）：骨架缓存版本号——骨架 JS/DOM 结构变更时必须递增，

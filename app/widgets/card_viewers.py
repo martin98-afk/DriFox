@@ -2671,7 +2671,6 @@ class CodeWebViewer(QWebEngineView):
         self._webgl_ctx_lost_count = 0
 
     def _on_js_ready(self):
-        self._loading_skeleton = None
         self._is_js_ready = True
         # 崩溃/上下文丢失自愈成功的唯一确认点（contentReady 已到）。
         self._mark_self_heal_success()
@@ -2750,13 +2749,16 @@ class CodeWebViewer(QWebEngineView):
                 pass
 
     def _show_skeleton(self, document: WebSkeleton):
-        self._loading_skeleton = document
+        self._page_skeleton = document
         self.setHtml(document.page_html, QUrl.fromLocalFile(_PROJECT_ROOT + "/"))
 
     def _retry_skeleton_inline(self, url: str):
-        document = self.__dict__.get("_loading_skeleton")
-        if document is not None and QUrl(document.script_url) == QUrl(url):
-            self._loading_skeleton = None
+        document = self.__dict__.get("_page_skeleton")
+        if document is not None and document.script_url and QUrl(document.script_url) == QUrl(url):
+            self._page_skeleton = None
+            self._is_js_ready = False
+            self._needs_full_render = True
+            self._v2_last = None
             self.setHtml(document.inline_html, QUrl.fromLocalFile(_PROJECT_ROOT + "/"))
 
     def _load_skeleton(self):
@@ -3058,6 +3060,27 @@ class CodeWebViewer(QWebEngineView):
                     overflow-x: hidden;
                     overflow-anchor: auto;
                 }}
+                body.welcome-page {{
+                    box-sizing: border-box;
+                    height: 100vh;
+                    display: flex;
+                    flex-direction: column;
+                    max-height: none;
+                    padding: 2px 0 12px;
+                    --accent-soft: var(--panel-soft);
+                    --accent-soft-strong: var(--row-hover);
+                    overflow-y: auto;
+                }}
+                /* 短页在视口中居中，长页自动从顶部开始滚动。插件内部仍按自身规则排版。 */
+                .welcome-page #content-placeholder {{
+                    flex: 0 0 auto;
+                    margin: auto 0;
+                    overflow-wrap: anywhere;
+                }}
+                .welcome-page img {{ max-width: 100%; }}
+                @media (max-width: 540px) {{
+                    .welcome-page .session-list {{ grid-template-columns: minmax(0, 1fr); }}
+                }}
                 /* body 滚动轨道常驻但视觉隐形（覆盖全局 6px 滚动条样式的 track 底色） */
                 body::-webkit-scrollbar-track {{
                     background: transparent;
@@ -3077,9 +3100,10 @@ class CodeWebViewer(QWebEngineView):
                     transition: opacity 150ms ease;
                     will-change: opacity;
                 }}
-                #content-placeholder * {{ color: inherit; }}
-                /* 图片自适应卡片宽度 */
-                #content-placeholder img {{
+                body:not(.welcome-page) #content-placeholder * {{ color: inherit; }}
+                /* 插件页面的头像、图标使用插件自身的尺寸和圆角。 */
+                .welcome-page .context-tag > :first-child:not(:last-child) {{ margin-inline-end: 8px; }}
+                body:not(.welcome-page) #content-placeholder img {{
                     max-width: 100%;
                     height: auto;
                     border-radius: var(--r-md);
@@ -3284,7 +3308,7 @@ class CodeWebViewer(QWebEngineView):
                     border: 1px solid transparent;
                     border-radius: 999px;
                     font-size: {tag_font_size}px;
-                    font-weight: 700;
+                    font-weight: {400 if self._light_skeleton else 700};
                     cursor: pointer;
                     transition: 0.18s ease;
                     vertical-align: middle;
@@ -4634,7 +4658,7 @@ class CodeWebViewer(QWebEngineView):
                  整段替换；内容 HTML 与主题无关，切主题不再重渲正文 -->
             <style id="hl-css">{get_pygments_css()}</style>
         </head>
-        <body>
+        <body class="{'welcome-page' if self._light_skeleton else ''}">
             <div id="tool-section" style="display: none;" data-collapsed="false">
               <div id="tool-separator" role="button" tabindex="0" aria-expanded="true">
                 <span class="chevron">▾</span>
@@ -12018,7 +12042,7 @@ class CodeWebViewer(QWebEngineView):
         # delegate 侧 wheel 抢断：与 wheelEvent() 共用同一裁决函数，两路语义一致
         # （filter 放行后 Chromium 不消费时事件仍会上抛进 wheelEvent，二次裁决
         # 结果相同，不会双重滚动）。
-        if obj is not getattr(self, "_wheel_filter_target", None):
+        if obj is not getattr(self, "_wheel_filter_target", None) or self._light_skeleton:
             return super().eventFilter(obj, ev)
         et = ev.type()
         # [WHEEL-ARM] 点击正文 = 用户显式表达"我要滚这块内容" → 进入卡内滚态。
@@ -12081,6 +12105,7 @@ class CodeWebViewer(QWebEngineView):
         # 🔧 内存修复：从全局单例过滤器注销，防止注册表持有对已销毁
         # CodeWebViewer 实例的引用，导致 GC 无法回收且事件循环误调用已释放对象
         _dialog_event_filter.unregister(self)
+        self._page_skeleton = None
 
         # [B3] 视口销毁：递增渲染序号使在途线程池任务过期（weakref 判活兜底下，
         # 序号守卫提供第二道防线，防止旧任务结果应用到已释放的 DOM）。
@@ -12118,6 +12143,7 @@ class CodeWebViewer(QWebEngineView):
                 self._page.groupHeightReported.disconnect()
             if hasattr(self._page, "contentReady"):
                 self._page.contentReady.disconnect()
+                self._page.skeletonScriptFailed.disconnect()
             if hasattr(self._page, "toolDiffRequested"):
                 self._page.toolDiffRequested.disconnect()
             if hasattr(self._page, "subAgentLogRequested"):

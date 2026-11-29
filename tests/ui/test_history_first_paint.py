@@ -447,3 +447,131 @@ def test_narrow_history_preview_preserves_message_width(ui_app, qtbot):
     assert edge.preview.isVisible() and widths() == initial
     edge.collapse(immediate=True)
     assert widths() == initial
+
+
+def _slider_rect(bar):
+    from PyQt5.QtWidgets import QStyle, QStyleOptionSlider
+
+    option = QStyleOptionSlider()
+    bar.initStyleOption(option)
+    return bar.style().subControlRect(QStyle.CC_ScrollBar, option, QStyle.SC_ScrollBarSlider, bar)
+
+
+def _slider_event(bar, event, pos, button, buttons):
+    from PyQt5.QtCore import QPointF, Qt
+    from PyQt5.QtGui import QMouseEvent
+    from PyQt5.QtWidgets import QApplication
+
+    mouse_event = QMouseEvent(event, QPointF(pos), QPointF(bar.mapToGlobal(pos)), button, buttons, Qt.NoModifier)
+    QApplication.sendEvent(bar, mouse_event)
+
+
+def test_long_history_scrollbar_drag_reaches_first_round(ui_app, qtbot):
+    from PyQt5.QtCore import QEvent, Qt
+
+    mw = ui_app["chat_window"]
+    win = ui_app["tm"]
+    win.showNormal()
+    win.resize(1120, 760)
+    _reset_to_empty_session(mw)
+    sid = _seed_history(mw, _make_messages(600, True), "scrollbar-drag")
+    mw._switch_to_session_by_id(sid)
+    bar = mw.chat_scroll_area.verticalScrollBar()
+
+    qtbot.waitUntil(lambda: not mw._loading_session and not mw._pending_lazy_cards and bar.maximum() > 0)
+    qtbot.wait(700)
+    for fraction in (0.5, 0.0):
+        start = _slider_rect(bar).center()
+        end = round(bar.height() * fraction)
+        _slider_event(bar, QEvent.MouseButtonPress, start, Qt.LeftButton, Qt.LeftButton)
+        assert bar.isSliderDown()
+        for step in range(1, 33):
+            pos = QPoint(start.x(), round(start.y() + (end - start.y()) * step / 32))
+            _slider_event(bar, QEvent.MouseMove, pos, Qt.NoButton, Qt.LeftButton)
+            qtbot.wait(10)
+            if pos.y() > _slider_rect(bar).height():
+                assert abs(_slider_rect(bar).center().y() - pos.y()) <= 3
+        _slider_event(bar, QEvent.MouseButtonRelease, pos, Qt.LeftButton, Qt.NoButton)
+        qtbot.wait(800)
+        visible = [c for c in _card_state(mw, mw.chat_scroll_area.viewport()) if c["in_view"]]
+        assert any(c["role"] == "assistant" and c["js_ready"] for c in visible)
+        if fraction:
+            assert any(500 <= c["idx"] <= 700 for c in visible)
+        else:
+            assert bar.value() == 0 and visible[0]["idx"] == 0
+
+
+def test_delete_round_in_virtual_history_keeps_neighbors(ui_app, qtbot):
+    mw = ui_app["chat_window"]
+    _reset_to_empty_session(mw)
+    messages = _make_messages(100, False)
+    sid = _seed_history(mw, messages, "delete-mid-history")
+    mw._switch_to_session_by_id(sid)
+    qtbot.waitUntil(lambda: not mw._loading_session and not mw._pending_lazy_cards)
+    index = 92
+    assert mw._restore_batch_ui(index)
+    mw._delete_user_round(mw._batch_cards[index][0])
+    assert len(mw._message_batch) == len(messages) - 2
+    assert sum(bool(batch) for batch in mw._batch_cards) < 30
+    for idx in (0, index - 2, index, len(mw._message_batch) - 2):
+        if not mw._batch_cards[idx]:
+            assert mw._restore_batch_ui(idx)
+        card = mw._batch_cards[idx][0]
+        assert card._message_index == idx
+        assert card.get_plain_text().strip() == messages[idx if idx < index else idx + 2]["content"]
+
+
+def test_drag_back_into_recycled_tall_reply(ui_app, qtbot):
+    from PyQt5.QtCore import QEvent, Qt
+    from PyQt5.QtGui import QImage, QRegion
+    from PyQt5.QtWidgets import QWidget
+
+    win, mw = ui_app["tm"], ui_app["chat_window"]
+    win.showNormal()
+    win.resize(1120, 760)
+    _reset_to_empty_session(mw)
+    messages = _make_messages(100, False)
+    idx = 121
+    messages[idx]["content"] = "## 长回复\n\n" + "再次阅读这一段文字。\n\n" * 180
+    sid = _seed_history(mw, messages, "recycled-tall-reply")
+    mw._switch_to_session_by_id(sid)
+    qtbot.waitUntil(lambda: not mw._loading_session and not mw._pending_lazy_cards)
+    bar = mw.chat_scroll_area.verticalScrollBar()
+    assert mw._restore_batch_ui(idx)
+    mw.chat_layout.activate()
+    mw._mark_user_scroll_input()
+    bar.setValue(mw._batch_cards[idx][0].y())
+    def tall_reply_ready():
+        cards = mw._batch_cards[idx]
+        return bool(cards and cards[0].height() > 2 * bar.pageStep() and cards[0].is_layout_height_settled())
+
+    qtbot.waitUntil(tall_reply_ready, timeout=10000)
+    bar.setValue(bar.maximum())
+    if mw._batch_cards[idx]:
+        mw._unload_batch(idx, force=True)
+    ph = mw._batch_placeholders[idx]
+    qtbot.waitUntil(lambda: ph.isVisible() and ph.height() > 2 * bar.pageStep())
+
+    handle = _slider_rect(bar)
+    start = handle.center()
+    travel = bar.height() - handle.height()
+    desired = ph.y() + bar.pageStep()
+    end = QPoint(start.x(), start.y() + round((desired - bar.value()) * travel / bar.maximum()))
+    _slider_event(bar, QEvent.MouseButtonPress, start, Qt.LeftButton, Qt.LeftButton)
+    assert bar.isSliderDown()
+    _slider_event(bar, QEvent.MouseMove, end, Qt.NoButton, Qt.LeftButton)
+    qtbot.wait(20)
+    offset = bar.value() - ph.y()
+    assert 0 < offset < ph.height() - bar.pageStep()
+    visible = ph.visibleRegion().boundingRect()
+    image = QImage(visible.size(), QImage.Format_ARGB32)
+    image.fill(Qt.transparent)
+    ph.render(image, QPoint(), QRegion(visible), QWidget.DrawChildren)
+    pixels = image.constBits().asstring(image.byteCount())
+    assert any(pixels[3::4]), "拖回已回收的长回复时应有可见摘录"
+    _slider_event(bar, QEvent.MouseButtonRelease, end, Qt.LeftButton, Qt.NoButton)
+    qtbot.waitUntil(lambda: bool(mw._batch_cards[idx] and mw._batch_cards[idx][0].is_layout_height_settled()))
+    qtbot.wait(800)
+    card = mw._batch_cards[idx][0]
+    assert card.get_plain_text().strip() == messages[idx]["content"].strip()
+    assert abs(bar.value() - card.y() - offset) <= 2

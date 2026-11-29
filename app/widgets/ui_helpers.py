@@ -2170,7 +2170,9 @@ def add_message_to_layout(widget, chat_layout, is_alive_func=None) -> None:
         return
     widget.show()
     if hasattr(widget, "role"):
-        if widget.role == "user":
+        if widget.role == "welcome":
+            chat_layout.addWidget(widget, 1)
+        elif widget.role == "user":
             chat_layout.addWidget(widget, 0, Qt.AlignRight)
         else:
             chat_layout.addWidget(widget, 0, Qt.AlignLeft)

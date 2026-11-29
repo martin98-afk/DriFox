@@ -331,6 +331,7 @@ class _EmptyWelcomeViewer(QLabel):
         super().__init__(card)
         self.setWordWrap(True)
         self.setTextFormat(Qt.RichText)
+        self.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
         self.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
         self.setContentsMargins(8, 4, 8, 8)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
@@ -1697,8 +1698,7 @@ class MessageCard(SimpleCardWidget):
         # （见 _sync_welcome_tab_host_height）。
         _sp = QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         host.setSizePolicy(_sp)
-        # margins：上留白 4，左右 4（居中时对称即可）
-        bar = FlowLayout(host, spacing=2, alignment=Qt.AlignHCenter, margins=(4, 4, 4, 0))
+        bar = FlowLayout(host, spacing=4, alignment=Qt.AlignHCenter, margins=(4, 4, 4, 0))
         self._welcome_tabs_bar_layout = bar
         parent_layout.addWidget(host)
 
@@ -1946,8 +1946,9 @@ class MessageCard(SimpleCardWidget):
         软刷新（refresh_welcome_data）也经此入口，复用首次渲染的固定问候语，
         避免其他标签页会话变更广播到本窗口时欢迎卡片问候语无谓跳变。
         """
-        greeting = self._welcome_greeting or get_random_greeting()
-        welcome_md = f"### 👋 {greeting}\n\n{body_html}\n"
+        welcome_md = body_html
+        if self._welcome_mode == "sessions" and body_html == _EMPTY_WELCOME_HTML:
+            welcome_md = f"### 👋 {self._welcome_greeting}\n\n{body_html}\n"
         if self.viewer is not None and self._lazy_rendered:
             self.set_content(welcome_md)
         else:
@@ -2505,7 +2506,10 @@ class MessageCard(SimpleCardWidget):
             placeholder.setStyleSheet(_placeholder_qss())
             placeholder.setAlignment(Qt.AlignCenter)
             self._viewer_layout.addWidget(placeholder)
-            main.addWidget(self._viewer_container)
+            main.setContentsMargins(8, 8, 8, 6)
+            main.setSpacing(10)
+            self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            main.addWidget(self._viewer_container, 1)
             self._lazy_rendered = False
             self.viewer = None  # 懒加载，延后创建
         elif self.role != "user":  # user 已在 _setup_user_bubble 创建，不再进入懒渲染
@@ -2534,9 +2538,7 @@ class MessageCard(SimpleCardWidget):
         self._details_anchor = main.itemAt(main.count() - 1).widget()
         self._retry_status_widget = None
 
-        if self.role == "welcome":  # 全减：assistant 无底部装饰线；user 简洁气泡本就不带
-            # 欢迎卡片：tab 条落在卡片**底部**（内容下方），切换区不占用
-            # 头部首位；顶部头部与底部区分隔线均已去掉（2026-09-17 用户要求）。
+        if self.role == "welcome":
             self._build_welcome_mode_tabs(main)
 
         # ===== 助手卡片底部元信息栏（分割线下方） =====
@@ -2690,7 +2692,7 @@ class MessageCard(SimpleCardWidget):
                 bubble.set_bubble_color(bg or self._base_bg)
                 bubble.set_border_color(Colors.BORDER)
             return
-        if self.role == "assistant" and not self.error:
+        if self.role in ("assistant", "welcome") and not self.error:
             # 半透明气泡只覆盖回答正文，身份行和页脚保留外层背景。
             self.setStyleSheet(
                 """
@@ -2961,7 +2963,7 @@ class MessageCard(SimpleCardWidget):
                 w.deleteLater()
 
         # 灰度：Qt 渲染器无 context lost，不应进入此方法；防御性回退到 WebEngine
-        self.viewer = CodeWebViewer(self)
+        self.viewer = CodeWebViewer(self, light=self.role == "welcome")
         self.viewer._lazy_markdown_cb = self._build_incremental_md
         # 统一走成对维护的 connect（与 _disconnect_viewer_signals 同一份清单，
         # 避免两处信号列表漂移）
@@ -2982,7 +2984,8 @@ class MessageCard(SimpleCardWidget):
         self._viewer_layout.addWidget(self.viewer)
         # 钉住重建前高度；首个真实高度上报时由 _commit_viewer_height 里的
         # _unpin_layout_height 解除（与 T42 占位重建同一机制）。
-        self.pin_layout_height(old_h, content_overhead)
+        if self.role != "welcome":
+            self.pin_layout_height(old_h, content_overhead)
 
         # 恢复内容
         if markdown_text:
@@ -3001,8 +3004,8 @@ class MessageCard(SimpleCardWidget):
         self.sync_width(force=True)
 
     def paintEvent(self, event):
-        # 普通消息由子容器绘制；错误与欢迎卡保留 Fluent 卡片外观。
-        if self.error or self.role not in ("user", "assistant"):
+        # 欢迎页面直接使用聊天区背景，普通消息的气泡由子容器绘制。
+        if self.error or self.role not in ("user", "assistant", "welcome"):
             super().paintEvent(event)
 
     def set_error_state(self, is_error: bool, error_message: str = ""):
@@ -3738,8 +3741,6 @@ class MessageCard(SimpleCardWidget):
         setFixedHeight；批内贴底由 flush 的 follow_bottom_fn 统一保证，用户
         滚离时 follow=False 不强制拉回，粘底语义不变）。
         """
-        # viewer 真实高度到达 → T42 起步钉死完成使命，解除（幂等，未钉死零开销）
-        self._unpin_layout_height()
         batch = getattr(self, "_height_batch", None)
         if batch is None:
             batch = self._resolve_height_batch()
@@ -3753,6 +3754,8 @@ class MessageCard(SimpleCardWidget):
         if batch is not None and batch.active:
             batch.submit(self, height)
             return
+        # 批量路径由 flush 在写入真实高度时解除占位，两次布局之间保持卡高。
+        self._unpin_layout_height()
         self.viewer.setFixedHeight(height)
         self.heightChanged.emit(height)
 
@@ -3856,6 +3859,8 @@ class MessageCard(SimpleCardWidget):
             target_width: 显式指定目标宽度（用于 resize 期间绕过循环依赖）。
                           传入时直接使用此宽度，不再从 parent 推算。
         """
+        if self.role == "welcome":
+            return  # 欢迎页宽度由视口布局分配。
         if target_width is None:
             parent = self.parentWidget()
             if not parent:
@@ -3924,7 +3929,7 @@ class MessageCard(SimpleCardWidget):
             return
 
         # user 卡片使用 PlainTextViewer，weight 很轻，不需要 placeholder
-        if self.role == "user":
+        if self.role in ("user", "welcome"):
             return
 
         # 懒渲染还没创建viewer，跳过（welcome 卡已创建 viewer 时同样走占位逻辑）
@@ -4224,8 +4229,14 @@ class MessageCard(SimpleCardWidget):
             return
         v.codeActionRequested.connect(self.actionRequested)
         v.contextActionRequested.connect(self.contextActionRequested)
-        v.contentHeightChanged.connect(self._update_height)
-        v.groupHeightChanged.connect(self._apply_group_height)
+        if self.role == "welcome":
+            # 复用池中的 viewer 可能仍锁在 40px。欢迎页由布局定高，滚动留给正文。
+            v.setMinimumHeight(1)
+            v.setMaximumHeight(_QWIDGETSIZE_MAX)
+            v.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        else:
+            v.contentHeightChanged.connect(self._update_height)
+            v.groupHeightChanged.connect(self._apply_group_height)
         v.groupToggleRequested.connect(self.groupToggleRequested)
         v.toolDiffRequested.connect(self.toolDiffRequested)
         v.openFileRequested.connect(self.openFileRequested)

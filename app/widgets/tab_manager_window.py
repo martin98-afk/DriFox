@@ -6274,6 +6274,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             # （构造期已创建；首次 show 前置为不可见，后续
             # _refresh_project_branch_style 会保持隐藏）
             if temp_scope:
+                if tray := getattr(new, "_project_tray", None):
+                    tray.hide()
                 container = getattr(new, "_project_branch_container", None)
                 if container is not None:
                     container.setVisible(False)
@@ -6499,6 +6501,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             fake_page = self._create_fake_page()
             new_window = OpenAIChatToolWindow(fake_page)
             new_window._is_temp_scope = temp_scope
+            if temp_scope:
+                new_window._project_tray.hide()
             self.add_window(new_window)
             if not self.isVisible():
                 self.show()

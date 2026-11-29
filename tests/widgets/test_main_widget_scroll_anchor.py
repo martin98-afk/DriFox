@@ -308,6 +308,17 @@ def test_install_batch_placeholder_keeps_height(qapp):
     assert layout.count() == 1  # 占位还在 → 容器总高度没塌
 
 
+def test_recycled_batch_preview_respects_folded_tool_and_thought(qapp):
+    win, _container, _layout = _make_placeholder_window()
+    win._message_batch = [[
+        {"role": "assistant", "content": "<think>折叠思考</think>"},
+        {"role": "tool", "content": "折叠工具详情"},
+        {"role": "assistant", "content": "可见回复"},
+    ]]
+    assert win._install_batch_placeholder(0, 3000, 0)
+    assert win._batch_placeholders[0]._preview(0) == (False, "可见回复")
+
+
 def test_take_batch_placeholder_returns_index_and_removes(qapp):
     """取回占位要还回原索引与高度 —— 否则重建的卡片会被追加到末尾（顺序错乱）
     且从最小高度起步（容器塌陷，T42）"""

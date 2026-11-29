@@ -302,18 +302,11 @@ def test_scroll_into_deferred_history_restores_message(ui_session, qtbot):
     mw = ui_session
     bar = mw.chat_scroll_area.verticalScrollBar()
     qtbot.waitUntil(lambda: not mw._loading_session and not mw._pending_lazy_cards, timeout=15000)
-    old_start = mw._visible_batch_start
+    idx = 1
+    assert mw._batch_cards[idx] is None
+    expected = mw._message_batch[idx][0]["content"]
     mw._mark_user_scroll_input()
     bar.setValue(0)
-    qtbot.waitUntil(lambda: mw._visible_batch_start < old_start and not mw._is_loading_history_batches)
-    idx = next(
-        i for i in range(mw._visible_batch_start + 1, old_start)
-        if i in mw._batch_placeholders and mw._message_batch[i][0]["role"] == "assistant"
-    )
-    expected = mw._message_batch[idx][0]["content"]
-    ph = mw._batch_placeholders[idx]
-    mw._mark_user_scroll_input()
-    bar.setValue(ph.y() + min(20, ph.height() // 2))
 
     def restored():
         cards = mw._batch_cards[idx]

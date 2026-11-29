@@ -998,6 +998,7 @@ class OpenAIChatToolWindow(ToolWindow):
     _current_session_id: Optional[str] = None
     _settings_popup = None
     _is_welcome = False
+    _welcome_layout_active = False
     _first_run_enabled = False
     _first_run_guide = None
     _is_searching: bool = False
@@ -3669,6 +3670,16 @@ class OpenAIChatToolWindow(ToolWindow):
         # 是为了让插件 override chat_area 时该层同样存在。
         layout.addWidget(self._completion_container)
         layout.addWidget(self._bottom_input_container)
+        from app.widgets.project_tray import ProjectTray
+
+        self._project_tray = ProjectTray(
+            self._current_project, lambda: self.history_manager.get_projects(), self._bottom_input_container
+        )
+        self._project_tray.projectSelected.connect(self._select_welcome_project)
+        self._project_tray.manageRequested.connect(self._open_project_selector_panel)
+        self._project_tray.createRequested.connect(self._on_project_open_folder_btn)
+        self._bottom_input_container.layout().insertWidget(0, self._project_tray)
+        self._set_welcome_layout(True)
 
     def _build_settings_popup(self):
         """（委托全局卡片控制器 GlobalCardController）
@@ -4304,9 +4315,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 return
             widget = info.widget_factory(self)
             self._branch_widget = widget
-            container = getattr(self, "_project_branch_container", None)
-            if container is not None:
-                container.layout().addWidget(widget)
+            self._place_branch_widget()
             # 立即触发一次分支检测（workdir 未就绪时保持隐藏，后续变更事件再刷）
             self._update_branch()
         except Exception as e:
@@ -10419,6 +10428,7 @@ class OpenAIChatToolWindow(ToolWindow):
         供同拍内嵌套调用（`_restore_placeholders_in_viewport`）复用，拍结束
         即置 None——拍外消费方（timer 路径、回收链）一律走实时遍历兜底。
         """
+        self._expand_history_at_viewport()
         scan = self._scan_chat_layout_once()
         if scan is None:
             return
@@ -12559,6 +12569,11 @@ class OpenAIChatToolWindow(ToolWindow):
         # 关键修复：同步 _current_session_id 与实际显示的会话
         self._current_session_id = session.session_id
 
+        if self._welcome_layout_active and any(
+            m.get("role") in ("user", "assistant") and not _is_hook_message(m) for m in session.messages
+        ):
+            self._hide_welcome_cards()
+
         if self._restore_cached_session_cards(session):
             self._update_node_preview()
             self._refresh_context_usage_indicator()
@@ -12582,6 +12597,11 @@ class OpenAIChatToolWindow(ToolWindow):
         if not self._keep_previous_session_tab():
             self._clear_chat_area()
         self._message_batch = group_messages_for_display(session.messages)
+        # 新会话的布局已清空。先前的占位可能已析构，或属于保留中的另一会话。
+        self._batch_placeholders = {}
+        self._batch_placeholder_overhead = {}
+        self._history_drag_full = False
+        self._thumb_dragging = False
         # 初始化 batch_cards：每个batch对应一个卡片列表，None表示已回收
         self._batch_cards = [None for _ in self._message_batch]
         # 重建 user 前缀和缓存（用于 O(1) 的 round_index 计算）
@@ -12782,6 +12802,7 @@ class OpenAIChatToolWindow(ToolWindow):
     def _show_first_run_guide(self):
         from app.widgets.first_run_guide import FirstRunGuide
 
+        self._set_welcome_layout(True)
         guide = self._first_run_guide
         if guide is None:
             guide = FirstRunGuide(self)
@@ -13082,8 +13103,38 @@ class OpenAIChatToolWindow(ToolWindow):
         except (AttributeError, RuntimeError, TypeError):
             pass
 
+    def _place_branch_widget(self) -> None:
+        """欢迎页和会话标题栏共用插件提供的分支标签及其检测状态。"""
+        branch = self.__dict__.get("_branch_widget")
+        container = self.__dict__.get("_project_tray" if self._welcome_layout_active else "_project_branch_container")
+        if branch is not None and container is not None and branch.parentWidget() is not container:
+            hidden = branch.isHidden()
+            container.layout().addWidget(branch)
+            branch.setVisible(not hidden)
+
+    def _set_welcome_layout(self, active: bool) -> None:
+        """空会话的项目选择器紧贴输入框，欢迎页占据整个聊天视口。"""
+        if self._welcome_layout_active == active:
+            return
+        self._welcome_layout_active = active
+        self._place_branch_widget()
+        bar = self.chat_scroll_area.verticalScrollBar()
+        self._align_chat_messages(bar.minimum(), bar.maximum())
+        session_bar = self.__dict__.get("_session_bar")
+        if session_bar is not None:
+            session_bar.setVisible(not active)
+        self._project_tray.setVisible(active and not self.__dict__.get("_is_temp_scope", False))
+        if active:
+            self._project_tray.refresh(self._current_project)
+
+    def _select_welcome_project(self, project: str) -> None:
+        if project != self._current_project:
+            self._on_project_selected(project)
+        self.input_area.setFocus()
+
     def _hide_welcome_cards(self):
         """从布局中移除所有欢迎卡片（widget 不删除，由 _welcome_card_cache 管理）"""
+        self._set_welcome_layout(False)
         for i in range(self.chat_layout.count() - 1, -1, -1):
             item = self.chat_layout.itemAt(i)
             if item and item.widget():
@@ -13275,6 +13326,10 @@ class OpenAIChatToolWindow(ToolWindow):
         finally:
             self._suspend_auto_scroll = False
 
+        # 长历史在首次显示前确定滑块长度，按下和移动时使用同一条轨道。
+        if initial and self._visible_batch_start:
+            self._prepare_history_drag_range()
+
         # 节点预览在懒渲染完成后处理（时间线 widget 已不显示，仅维持数据）
         self._update_node_preview()
         self._refresh_context_usage_indicator()
@@ -13426,10 +13481,11 @@ class OpenAIChatToolWindow(ToolWindow):
         if height <= 0 or layout_index < 0:
             return False
         try:
-            spacer = QWidget(self.chat_container)
+            from app.widgets.history_span import HistorySpan
+
+            batches = self.__dict__.get("_message_batch", ())
+            spacer = HistorySpan(batches[batch_idx : batch_idx + 1], height, self.chat_container)
             spacer.setFixedHeight(height)
-            spacer.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-            spacer.setFocusPolicy(Qt.NoFocus)
             self.chat_layout.insertWidget(min(layout_index, self.chat_layout.count()), spacer)
             old = self._batch_placeholders.get(batch_idx)
             if old is not None:
@@ -13596,6 +13652,7 @@ class OpenAIChatToolWindow(ToolWindow):
             remove_from_layout: 是否同时从 chat_layout 摘除并销毁。
                 布局本身马上要被整体清空时传 False，省一轮开销。
         """
+        self._history_drag_full = False
         widgets = list(self._batch_placeholders.values())
         self._batch_placeholders.clear()
         try:
@@ -15375,6 +15432,7 @@ class OpenAIChatToolWindow(ToolWindow):
     def _clear_chat_area(self, delete_widgets: bool = True):
         # [首屏一次显示] 聊天区整体清空 = 当前等待已无意义（会话删除/清空/切换），
         # 立刻撤罩，避免残留一轮等待在空聊天区上超时后才揭开。
+        self._history_drag_full = False
         self._cancel_history_first_paint()
         self._current_assistant_card = None
         self._displayed_session_id = None
@@ -15542,7 +15600,13 @@ class OpenAIChatToolWindow(ToolWindow):
         timer.setSingleShot(True)
         timer.timeout.connect(self._expire_kept_session)
         timer.start(keep * 1000)
-        self._kept_session_tab = {"sid": sid, "widgets": widgets, "snap": snap, "timer": timer}
+        self._kept_session_tab = {
+            "sid": sid, "widgets": widgets, "snap": snap, "timer": timer,
+            "placeholders": self.__dict__.get("_batch_placeholders", {}),
+            "overheads": self.__dict__.get("_batch_placeholder_overhead", {}),
+            "full_range": self.__dict__.get("_history_drag_full", False),
+            "window": (self._visible_batch_start, self._visible_batch_end),
+        }
         # 状态重置段：与 _clear_chat_area 头部语义保持同步（widget 已由
         # _take_chat_widgets 摘出，这里只复位窗口状态，供新会话干净重建）
         self._visible_batch_start = 0
@@ -15573,6 +15637,10 @@ class OpenAIChatToolWindow(ToolWindow):
         self._message_batch = _message_batch
         self._user_prefix_cache = prefix
         self._node_batch_map_cache = node_cache
+        self._batch_placeholders = kept["placeholders"]
+        self._batch_placeholder_overhead = kept["overheads"]
+        self._history_drag_full = kept["full_range"]
+        self._visible_batch_start, self._visible_batch_end = kept["window"]
         self._displayed_session_id = session_id
         self._kept_session_tab = None
         return True
@@ -15642,6 +15710,7 @@ class OpenAIChatToolWindow(ToolWindow):
         全局渲染缓存清理 / 进程堆压缩也推到 singleShot(0) 下一帧，避免同步阻塞主线程。
         """
         # 从布局中取出所有 widgets
+        self._history_drag_full = False
         widgets = self._take_chat_widgets()
         self._pending_lazy_cards.clear()
         self._lazy_batch_timer_active = False
@@ -16128,7 +16197,63 @@ class OpenAIChatToolWindow(ToolWindow):
         底部新卡片仍在窗口内，不会被误删。
         """
         self._visible_batch_end = len(self._message_batch)
+        if self.__dict__.get("_history_drag_full"):
+            self._visible_batch_start = 0
+            return
         self._visible_batch_start = max(0, self._visible_batch_end - self._initial_visible_batch_count)
+
+    def _prepare_round_removal(self, card):
+        """只展开删除区间后的第一张用户卡，让布局扫描在正确的位置停止。"""
+        if not self.__dict__.get("_history_drag_full"):
+            self._materialize_placeholder_batches_for_rebuild()
+            return
+        owners = {widget: idx for idx, widget in self._batch_placeholders.items()}
+        for pos in range(self.chat_layout.indexOf(card) + 1, self.chat_layout.count()):
+            widget = self.chat_layout.itemAt(pos).widget()
+            if isinstance(widget, MessageCard) and widget.role == "user":
+                return
+            first = owners.get(widget)
+            if first is None:
+                continue
+            count = widget.__dict__.get("_history_span", (1,))[0]
+            for idx in range(first, first + count):
+                batch = self._message_batch[idx]
+                if batch and batch[0].get("role") == "user":
+                    self._restore_batch_ui(idx)
+                    return
+
+    def _reindex_history_layout(self):
+        """结构编辑后，按布局顺序为仍存活的卡片和整段占位重新编号。"""
+        slots = [None] * len(self._message_batch)
+        owners = {widget: idx for idx, widget in self._batch_placeholders.items()}
+        placeholders = {}
+        overheads = {}
+        index = 0
+        last_batch = None
+        for pos in range(self.chat_layout.count()):
+            widget = self.chat_layout.itemAt(pos).widget()
+            first = owners.get(widget)
+            if first is not None:
+                placeholders[index] = widget
+                if first in self._batch_placeholder_overhead:
+                    overheads[index] = self._batch_placeholder_overhead[first]
+                index += widget.__dict__.get("_history_span", (1,))[0]
+                last_batch = None
+            elif isinstance(widget, MessageCard) and not getattr(widget, "_is_welcome", False):
+                old_idx = getattr(widget, "_message_index", None)
+                if old_idx is not None and old_idx == last_batch:
+                    slots[index - 1].append(widget)
+                elif index < len(slots):
+                    slots[index] = [widget]
+                    index += 1
+                else:
+                    continue
+                widget._message_index = index - 1
+                last_batch = old_idx
+        self._batch_cards = slots
+        self._batch_placeholders = placeholders
+        self._batch_placeholder_overhead = overheads
+        self._clamp_visible_batch_window()
 
     def _rebuild_batch_cards_from_layout(self) -> None:
         """
@@ -16146,6 +16271,9 @@ class OpenAIChatToolWindow(ToolWindow):
         2. 遍历 chat_layout 中所有存活的非 welcome MessageCard（按 layout 顺序）
         3. 按顺序分配到 _batch_cards，同步更新每个 card 的 _message_index
         """
+        if self.__dict__.get("_history_drag_full"):
+            self._reindex_history_layout()
+            return
         new_len = len(self._message_batch)
         # 🛡️ 布局即将按存活卡片重建，占位必须一并摘掉：否则它们会留在
         # chat_layout 里占位，且与重建后的 _batch_cards 索引错位。
@@ -16451,6 +16579,7 @@ class OpenAIChatToolWindow(ToolWindow):
             timestamp = batch[0].get("timestamp") or get_default_timestamp()
             model_name = batch[0].get("model_name")
             global_batch_index = batch_offset + local_index
+            self._expand_history_at(global_batch_index)
             round_index = self._get_user_round_index_for_batch_index(global_batch_index, batch_offset)
 
             # 检查该batch是否已经渲染过并且被回收了
@@ -16504,8 +16633,8 @@ class OpenAIChatToolWindow(ToolWindow):
             # 统一还原（`_apply_placeholder_height`）。
             ph_height = 0
             ph_overhead = None
-            if global_batch_index in self.__dict__.get("_batch_placeholders", {}):
-                self._remember_reading_offset()
+            placeholder = self.__dict__.get("_batch_placeholders", {}).get(global_batch_index)
+            reading_offset = self._remember_reading_offset(placeholder) if placeholder is not None else None
             ph = self._take_batch_placeholder(global_batch_index)
             if ph is not None:
                 insert_index, ph_height = ph
@@ -16593,6 +16722,13 @@ class OpenAIChatToolWindow(ToolWindow):
             # 放在卡片全部建完之后：多卡批次要按总高均摊，得先知道张数。
             if ph_height > 0 and cards:
                 self._apply_placeholder_height(cards, ph_height, content_overhead=ph_overhead)
+                if self.chat_container.isVisible():
+                    for card in cards:
+                        card.show()
+                if reading_offset is not None and len(cards) == 1:
+                    # 视口可能整屏落在一个高占位内，此时附近没有旧卡可作锚点。
+                    self._viewport_reading_anchor = (cards[0], reading_offset)
+                    cards[0].installEventFilter(self)
                 replaced_placeholder = True
 
         if replaced_placeholder and self.chat_container.isVisible() and (
@@ -17024,6 +17160,8 @@ class OpenAIChatToolWindow(ToolWindow):
         if getattr(self, "_is_destroyed", False):
             return
         self._hide_first_run_guide()
+        if isinstance(widget, MessageCard):
+            self._set_welcome_layout(widget.role == "welcome")
         if insert_index is None:
             add_message_to_layout(widget, self.chat_layout, is_widget_alive)
         else:
@@ -18364,6 +18502,7 @@ class OpenAIChatToolWindow(ToolWindow):
         message_batch = getattr(self, "_message_batch", None) or []
         if batch_idx >= len(message_batch) or not message_batch[batch_idx]:
             return False
+        self._expand_history_at(batch_idx)
         ph = self._batch_placeholders.get(batch_idx)
         if ph is None:
             return False
@@ -18472,10 +18611,11 @@ class OpenAIChatToolWindow(ToolWindow):
         self._apply_jump_target_now()
         self._schedule_jump_settle()
 
-    def _remember_reading_offset(self) -> None:
-        """在屏外占位换卡前，记住读者眼前第一张消息与视口上沿的距离。"""
+    def _remember_reading_offset(self, placeholder) -> int | None:
+        """保留当前阅读锚点。视口上沿落在待替换的占位内时，将偏移交给新卡。"""
         if (
             self.__dict__.get("_viewport_reading_anchor")
+            or self.__dict__.get("_thumb_dragging")
             or not self.__dict__.get("_user_intentionally_away_from_bottom")
             or self.__dict__.get("_jump_token") is not None
             or not self.chat_container.isVisible()
@@ -18483,6 +18623,12 @@ class OpenAIChatToolWindow(ToolWindow):
             return
         bar = self.chat_scroll_area.verticalScrollBar()
         top = bar.value()
+        if top == 0:
+            return
+        if self._is_widget_alive(placeholder) and placeholder.isVisible():
+            offset = placeholder.y() - top
+            if -placeholder.height() < offset <= 0:
+                return offset
         bottom = top + self.chat_scroll_area.viewport().height()
         for i in range(self.chat_layout.count()):
             card = self.chat_layout.itemAt(i).widget()
@@ -18978,7 +19124,10 @@ class OpenAIChatToolWindow(ToolWindow):
         if value <= self._history_load_threshold and not self.__dict__.get("_jump_token"):
             self._load_more_history_batches()
         # 合并一拍内的滚动事件。连续滚轮输入也要定期恢复进入视口的占位卡。
-        if not self._scroll_sync_timer.isActive():
+        if self.__dict__.get("_thumb_dragging"):
+            # 拖过的批次已绘出文字，停手或松开后才为落点构建完整消息卡。
+            self._scroll_sync_timer.start(90)
+        elif not self._scroll_sync_timer.isActive():
             self._scroll_sync_timer.start(32 if self._has_recent_user_scroll_input() else 100)
         self._scroll_diag("scroll-changed", throttle=0.2)
 
@@ -19058,6 +19207,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # 但 idx >= new_len 的占位已无对应数据 —— 留着只会在
         # `_viewport_batch_range` 里制造幽灵批次映射（同一 idx 既无卡也无数据，
         # 却仍被算进可视区间，进而把回收范围算错）。
+        self._expand_history_at(new_len)
         try:
             stale_placeholders = [i for i in self._batch_placeholders if i >= new_len]
         except (AttributeError, RuntimeError):
@@ -19445,6 +19595,7 @@ class OpenAIChatToolWindow(ToolWindow):
         batch_index = max(0, min(batch_index, len(self._batch_cards)))
         restored_batches = all_batches[batch_index : batch_index + restored_count]
 
+        self._expand_history_at(batch_index)
         # _batch_cards 原位插入占位，其后存活卡片整体后移并同步 _message_index
         old_cards = list(self._batch_cards)
         new_cards: List[Optional[List[MessageCard]]] = (
@@ -19648,11 +19799,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
         logger.info(f"[DELETE] Starting deletion for card at round_index={card._round_index}")
 
-        # 🛡️ 结构重排前实化所有占位批次：_rebuild_batch_cards_from_layout 按
-        # 「布局存活卡」重排批次表，卸载批次一旦只剩占位（无卡），重排摘占位后
-        # 就永久失去重建入口（气泡丢失）+ 存活卡错位登记（后续回收销毁别人的卡）。
-        # 详见 _materialize_placeholder_batches_for_rebuild。
-        self._materialize_placeholder_batches_for_rebuild()
+        self._prepare_round_removal(card)
 
         # [DEBUG-diagnose-welcome] 记录删除前状态
         logger.info(
@@ -21161,7 +21308,7 @@ class OpenAIChatToolWindow(ToolWindow):
         复用（测试载体只挂几个方法），方法调用会 AttributeError，而字段读取
         经 getattr 兜底天然安全。
         """
-        if self.__dict__.get("_jump_reading_card") is not None:
+        if self.__dict__.get("_thumb_dragging") or self.__dict__.get("_jump_reading_card") is not None:
             return False
         try:
             until = self._jump_scroll_lock_until
@@ -21460,6 +21607,8 @@ class OpenAIChatToolWindow(ToolWindow):
     def _align_chat_messages(self, minimum: int, maximum: int) -> None:
         # 长列表收起一张卡后，容器要晚一拍才缩短。顶对齐把这段临时空白留在末尾。
         alignment = Qt.AlignTop if maximum > minimum else Qt.AlignBottom
+        if self._welcome_layout_active:
+            alignment = Qt.Alignment()
         if self.chat_layout.alignment() != alignment:
             self.chat_layout.setAlignment(alignment)
 
@@ -21489,6 +21638,8 @@ class OpenAIChatToolWindow(ToolWindow):
             # 转发路径（卡片转外层）不经事件过滤器，单独挂输入回调
             set_wheel_input_hook(self.chat_scroll_area, self._mark_user_scroll_input)
             bar.actionTriggered.connect(self._on_scroll_action_triggered)
+            bar.sliderPressed.connect(self._on_scroll_slider_pressed)
+            bar.sliderReleased.connect(self._on_scroll_slider_released)
             # viewport 也要装：高精度滚轮（触控板 / delta 非 120 倍数）在 qfw
             # 里走 QAbstractScrollArea.wheelEvent 直接落到内置条，**不经**内置条
             # 的事件过滤器（探针实测 filter 命中 0），只有发给 viewport 的那次
@@ -21545,10 +21696,108 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def _on_scroll_slider_pressed(self) -> None:
         # 拖动期间 value 持续变化且时长不可控，按长窗口续期（松手后收回 600ms）
+        self._thumb_dragging = True
         self._mark_user_scroll_input(hold_ms=10_000)
+        self._prepare_history_drag_range()
+
+    def _prepare_history_drag_range(self):
+        """把尚未分页的前缀纳入滑块行程，跨越的消息共用占位，不逐条建卡。"""
+        end = self._visible_batch_start
+        if end <= 0 or self.__dict__.get("_history_drag_full"):
+            return
+        bar = self.chat_scroll_area.verticalScrollBar()
+        previous_max, previous_value = bar.maximum(), bar.value()
+        # 从最近批次采样估高，未测量的前缀使用同一刻度。
+        sample = self._message_batch[end : end + 8]
+        step = max(48, sum(self._estimate_batch_height(batch) for batch in sample) // max(1, len(sample)))
+        # 摘录只占视口的一部分；样本中有超长代码块时仍能读到经过的消息。
+        step = min(step, max(96, self.chat_scroll_area.viewport().height() // 2), max(1, 8_000_000 // end))
+        # 发新消息后可见窗口可能已推进，先排除布局里实际存在的批次。
+        occupied = [i for i in range(end) if self._batch_cards[i] or i in self._batch_placeholders]
+        runs = []
+        first = 0
+        for idx in occupied:
+            if first < idx:
+                runs.append((first, idx))
+            first = idx + 1
+        if first < end:
+            runs.append((first, end))
+        for first, stop in reversed(runs):
+            after = self._batch_placeholders.get(stop)
+            if after is None and stop < len(self._batch_cards) and self._batch_cards[stop]:
+                after = self._batch_cards[stop][0]
+            layout_index = max(0, self.chat_layout.indexOf(after)) if after is not None else 0
+            # 控制单个绘图区域的坐标范围；每段只在进入视口时绘制其可见行。
+            chunk = max(1, 24_000 // step)
+            for start in reversed(range(first, stop, chunk)):
+                self._insert_history_span(start, min(stop, start + chunk), step, layout_index)
+        self._visible_batch_start = 0
+        self._history_drag_full = True
+        self.chat_layout.activate()
+        self._scroll_max_cache = None
+        maximum = self._sync_scroll_maximum()
+        with self._programmatic_scroll():
+            bar.setValue(previous_value + maximum - previous_max)
+
+    def _insert_history_span(self, first, stop, step, layout_index):
+        """一段连续批次共用一个布局槽，切开之后总高度含间距守恒。"""
+        if first >= stop:
+            return
+        gap = max(0, self.chat_layout.spacing())
+        height = max(1, (stop - first) * step - gap)
+        from app.widgets.history_span import HistorySpan
+
+        widget = HistorySpan(self._message_batch[first:stop], step, self.chat_container)
+        widget.setFixedHeight(height)
+        self.chat_layout.insertWidget(layout_index, widget)
+        if self.chat_container.isVisible():
+            widget.show()
+        self._batch_placeholders[first] = widget
+        if stop > first + 1:
+            widget._history_span = (stop - first, step)
+
+    def _split_history_span(self, first, widget, start, stop):
+        count, step = widget._history_span
+        layout_index = self.chat_layout.indexOf(widget)
+        self._batch_placeholders.pop(first)
+        self._remove_placeholder_widget(widget)
+        self._insert_history_span(stop, first + count, step, layout_index)
+        for idx in range(stop - 1, start - 1, -1):
+            self._insert_history_span(idx, idx + 1, step, layout_index)
+        self._insert_history_span(first, start, step, layout_index)
+
+    def _expand_history_at(self, idx):
+        if self.__dict__.get("_history_drag_full"):
+            for first, widget in self._batch_placeholders.items():
+                span = widget.__dict__.get("_history_span")
+                if span and first <= idx < first + span[0]:
+                    self._split_history_span(first, widget, idx, idx + 1)
+                    return
+
+    def _expand_history_at_viewport(self):
+        if not self.__dict__.get("_history_drag_full"):
+            return
+        top = self.chat_scroll_area.verticalScrollBar().value()
+        bottom = top + self.chat_scroll_area.viewport().height()
+        changed = False
+        for first, widget in tuple(self._batch_placeholders.items()):
+            span = widget.__dict__.get("_history_span")
+            if span is None:
+                continue
+            y = widget.y()
+            if y <= bottom and y + widget.height() >= top:
+                count, step = span
+                start = max(0, min(count - 1, (top - y) // step) - 1)
+                stop = min(count, (bottom - y) // step + 2)
+                self._split_history_span(first, widget, first + start, first + stop)
+                changed = True
+        if changed:
+            self.chat_layout.activate()
 
     def _on_scroll_slider_released(self) -> None:
+        self._thumb_dragging = False
         self._mark_user_scroll_input()
+        self._scroll_sync_timer.start(0)
 
     def _on_scroll_range_changed(self, _mn: int, _mx: int):
         """rangeChanged 事件驱动的贴底跟随（P1 步骤6）。
@@ -21672,6 +21921,9 @@ class OpenAIChatToolWindow(ToolWindow):
             # 增量是一次性令牌：读取即清零。否则后续任何一次 heightChanged
             # （如动画结束回调）都会把同一个 delta 再补偿一遍 → 视口累加漂移。
             sender._last_height_delta = 0
+            if self.__dict__.get("_thumb_dragging"):
+                self._scroll_max_cache = None
+                return
             # [T23 改动1b] 高度真变化 → 主动失效滚动上界缓存。delta 非零才走到这里
             # （卡片等值上报在 message_card._apply_viewer_height 已被挡），
             # 因此不会引入高频写。TTL 放宽到 0.12s 后，这是「不读到陈旧上界」的保证。
@@ -21916,7 +22168,6 @@ class OpenAIChatToolWindow(ToolWindow):
                 _wt_svc.on_session_loaded(self, session_record)
             self._display_current_session(history_first_paint=True)
             self._release_inactive_session_messages()
-            self._hide_welcome_cards()
         else:
             # fallback: session_id 不在 history_manager 中，尝试 SessionManager
             for i, session in enumerate(self.session_manager.get_all_sessions()):
@@ -21924,7 +22175,6 @@ class OpenAIChatToolWindow(ToolWindow):
                     self.backend.switch_session(i)
                     self._display_current_session(history_first_paint=True)
                     self._release_inactive_session_messages()
-                    self._hide_welcome_cards()
                     return
             logger.warning(f"未找到 session_id: {session_id}")
 
@@ -23064,7 +23314,9 @@ class OpenAIChatToolWindow(ToolWindow):
             return False
 
         # 删除该卡片及其后到下一 user 卡为止的 widgets（对齐 _delete_user_round 口径）
-        widgets_to_remove = [self.chat_layout.itemAt(target_idx).widget()]
+        target = self.chat_layout.itemAt(target_idx).widget()
+        self._prepare_round_removal(target)
+        widgets_to_remove = [target]
         for i in range(target_idx + 1, self.chat_layout.count()):
             item = self.chat_layout.itemAt(i)
             w = item.widget() if item else None
@@ -23073,10 +23325,6 @@ class OpenAIChatToolWindow(ToolWindow):
             if hasattr(w, "role") and w.role == "user" and not getattr(w, "_is_welcome", False):
                 break
             widgets_to_remove.append(w)
-        # 🛡️ 结构重排前实化所有占位批次（同 _delete_user_round 的守卫）：
-        # 下面的删除 + _rebuild_batch_cards_from_layout 会摘占位并按存活卡重排，
-        # 卸载批次必须先原位建卡，否则永久失去重建入口。
-        self._materialize_placeholder_batches_for_rebuild()
         delete_widgets_from_layout(widgets_to_remove, self.chat_layout)
         # 🛡️ 队列里的同一插话必须一并摘除：中止时 worker 可能仍卡在工具执行，
         # 主循环退出不经过取消排空 → 残留条目会被下一个 worker 当新插话消费，
@@ -25952,11 +26200,10 @@ class OpenAIChatToolWindow(ToolWindow):
         # 批2：样式串缓存守卫（重复刷新链——build 期与 _build_new_window 复制后
         # 各调一次本方法，串未变时跳过 setStyleSheet）
         container_sheet = """
-            QFrame#projectBranchContainer {{
+            QFrame#projectBranchContainer {
                 background: transparent;
-                border: 1px solid transparent;
-                border-radius: 6px;
-            }}
+                border: none;
+            }
         """
         if getattr(self, "_last_pb_container_sheet", None) != container_sheet:
             self._last_pb_container_sheet = container_sheet
@@ -25969,16 +26216,18 @@ class OpenAIChatToolWindow(ToolWindow):
             if container is not None:
                 container.setVisible(False)
             return
+        if tray := self.__dict__.get("_project_tray"):
+            tray.refresh(self._current_project)
         project_color = get_project_color(self._current_project)
         # 同步更新方形 avatar
         if hasattr(self, "_project_avatar"):
             self._project_avatar.set_project(self._current_project, project_color)
         label_sheet = f"""
             QLabel {{
-                color: {project_color};
+                color: {Colors.TEXT_PRIMARY};
                 {get_font_family_css()}
                 {font_size_css(13)}
-                font-weight: bold;
+                font-weight: 500;
                 padding: 0px 2px 0px 2px;
                 background: transparent;
                 border: none;
@@ -26338,7 +26587,8 @@ class OpenAIChatToolWindow(ToolWindow):
         self._sync_working_directory()
         # 刷新历史面板（切换项目过滤）
         self._current_history_project = project
-        self._history_popup_card.set_current_project(project)
+        if self._history_popup_card is not None:
+            self._history_popup_card.set_current_project(project)
         self._notify_history_data_changed()
         # 自动触发新建会话，避免原会话与切换后的项目不匹配
         # （close_history=True：切项目 + 新建会话 = 真切换，历史页签让位）

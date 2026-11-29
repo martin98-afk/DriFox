@@ -103,6 +103,7 @@ class TestSkeletonWiring:
         v = CodeWebViewer.__new__(CodeWebViewer)
         v._light_skeleton = True
         v._is_js_ready = False
+        v._doc_resize_quiet_timer = None
         v._v2_last = None
         v._history_collapse_applied = False
         v._v2_live_key = ""
