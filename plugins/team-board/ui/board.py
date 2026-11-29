@@ -91,6 +91,11 @@ class TeamBoard(QWidget):
         self.controls = QWidget()
         controls = QHBoxLayout(self.controls)
         controls.setContentsMargins(0, 0, 0, 0)
+        controls.addStretch()
+        self.older_button = QPushButton("加载更早消息")
+        self.older_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.older_button.clicked.connect(self._older_clicked)
+        controls.addWidget(self.older_button)
         self.filter_keys = ["", *STATES]
         for i, state in enumerate(self.filter_keys):
             button = self._choice(STATES.get(state, "全部"), "filter", self.filters, i)
@@ -98,11 +103,6 @@ class TeamBoard(QWidget):
             button.setAccessibleName("筛选" + button.text())
             controls.addWidget(button)
         self.filter_buttons[self.filter_keys.index(self._state)].setChecked(True)
-        controls.addStretch()
-        self.older_button = QPushButton("加载更早消息")
-        self.older_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.older_button.clicked.connect(self._older_clicked)
-        controls.addWidget(self.older_button)
         layout.addWidget(self.controls)
 
         self.table = QTableWidget(0, 6)
