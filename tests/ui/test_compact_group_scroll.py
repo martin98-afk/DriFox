@@ -7,6 +7,9 @@ from tests.perf.conftest import compact_output_plugin  # noqa: F401
 @pytest.mark.ui
 @pytest.mark.usefixtures("compact_output_plugin")
 def test_upper_group_keeps_reading_position(ui_app, qtbot):
+    from PyQt5 import sip
+
+    from app.widgets.ui_helpers import delete_widgets_from_layout
     from tests.ui.test_history_first_paint import _reset_to_empty_session
 
     mw = ui_app["chat_window"]
@@ -79,6 +82,5 @@ def test_upper_group_keeps_reading_position(ui_app, qtbot):
                 widget.removeEventFilter(watch)
             bar.valueChanged.disconnect(positions.append)
     finally:
-        mw.chat_layout.removeWidget(card)
-        card.hide()
-        card.deleteLater()
+        delete_widgets_from_layout([card], mw.chat_layout)
+        qtbot.waitUntil(lambda: sip.isdeleted(card))

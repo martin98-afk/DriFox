@@ -50,7 +50,7 @@ PRUNE_SKIP_TOOLS = _load_prune_skip()
 
 # read 工具输出头: #File: {path} (Lines {a}-{b} of {N})
 _FILE_HEADER_RE = re.compile(
-    r"^#File: (.+?) \(Lines (\d+)-(\d+) of (\d+\+?)\)(?: has_more=(?:false|true next_startline=\d+))?[ \t]*$",
+    r"^#File: (.+?) \(Lines (\d+)-(\d+) of (\d+\+?)\)(?: has_more=(?:false|true next_startline=\d+))?[ \t\r]*$",
     re.MULTILINE,
 )
 

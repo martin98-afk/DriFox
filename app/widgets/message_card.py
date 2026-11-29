@@ -415,7 +415,7 @@ class MessageCard(SimpleCardWidget):
         chat_host=None,
     ):
         super().__init__(parent)
-        # Qt 布局持有卡片；滚轮转发、身份信息和插件回调仍使用聊天窗口。
+        # Qt 父控件负责布局与销毁；滚轮转发和消息身份需要聊天窗口的上下文。
         self._parent = parent if chat_host is None else chat_host
         self.role = role
         from app.plugins.contracts.message_layout import ORIGINAL, selected_mode

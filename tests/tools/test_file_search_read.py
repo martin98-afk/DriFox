@@ -93,3 +93,13 @@ def test_paginated_read_retains_line_recovery_after_pruning(tmp_path):
     page = ft._read_impl(ctx, path="a").content
     pruned = prune_tool_result(page, max_len=800, head_keep=400, tail_keep=200)
     assert "next_startline=501" in pruned and "read a startline=" in pruned
+
+
+def test_grep_file_list_drops_partial_path_at_character_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(ft, "_MAX_GREP_CONTENT_LENGTH", 60)
+    names = ["a.py", "b" * 45 + ".py", "c" * 45 + ".py"]
+    for name in names:
+        (tmp_path / name).write_bytes(b"hit\n")
+    result = ft._grep_impl({"workdir": str(tmp_path)}, pattern="hit", files_only=True)
+    header, *paths, marker = result.content.splitlines()
+    assert header == "搜索到 3 个文件:" and paths == ["a.py"] and "结果未全部展示" in marker

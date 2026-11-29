@@ -792,6 +792,7 @@ def _collect_all_git(cwd: str) -> dict[str, Any]:
     def _branch_and_status() -> str:
         out, _, code = _run_git(
             cwd,
+            "--no-optional-locks",  # 后台采集不可刷新 index 的 mtime，否则会使自己的工作树缓存失效
             "-c",
             "core.quotepath=false",
             "status",
@@ -803,7 +804,7 @@ def _collect_all_git(cwd: str) -> dict[str, Any]:
         return out if code == 0 else ""
 
     def _diff() -> str:
-        out, _, code = _run_git(cwd, "-c", "core.quotepath=false", "diff", "--numstat")
+        out, _, code = _run_git(cwd, "--no-optional-locks", "-c", "core.quotepath=false", "diff", "--numstat")
         return out if code == 0 else ""
 
     def _log() -> tuple[str, int]:

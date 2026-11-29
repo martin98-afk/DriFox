@@ -860,7 +860,11 @@ def _grep_impl(tool_ctx, **kwargs):
         preview = "".join(chunks)
         if truncated:
             marker = "\n…（结果未全部展示，请缩小 path 或 pattern）"
-            preview = preview[:max(0, _MAX_GREP_CONTENT_LENGTH - len(marker))] + marker[:_MAX_GREP_CONTENT_LENGTH]
+            available = max(0, _MAX_GREP_CONTENT_LENGTH - len(marker))
+            if files_only and len(preview) > available:
+                # 路径要能直接用于下一次 read，保留整条。
+                preview = preview[: available + 1].rpartition("\n")[0]
+            preview = preview[:available] + marker[:_MAX_GREP_CONTENT_LENGTH]
         if not single_file and not (limit is not None and truncated):
             preview = f"搜索到 {count} 个文件:\n" + preview
         return ToolResult(True, content=preview)

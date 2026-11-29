@@ -43,6 +43,7 @@ docs/plugins/*
 !docs/plugins/ui-workspace.md
 !docs/plugins/mcp-oauth.md
 !docs/plugins/capabilities.md
+!docs/plugins/coding-tools.md
 
 # Build artifacts
 dist/

@@ -180,4 +180,6 @@ stats.print_stats("_render_message_to_card|_recount_rendered_cards")
 
 比较卡片插入耗时时，把总耗时和调用次数一起记下。异步排版可能让两次轨迹分别预建 7、8 张卡，可以换算每张成本。分析用例包含 profiler 开销，输入排队和合成帧间隔另跑未插桩的 WGC 基准。
 
+若普通组件测试在 `init_shared_web_profile` 内发生 Windows 原生访问异常，检查同一 pytest 进程中是否有纯 Qt 用例在收集期设置 `QT_QPA_PLATFORM=offscreen`。`test_long_text_send_no_hang.py` 在环境变量未指定时就会这样做。和 WebEngine 组件合跑时，应在这个测试进程启动前显式设 `$env:QT_QPA_PLATFORM = 'windows'`，或让两种平台配置分别启动进程。
+
 如用例在 Windows 报原生访问异常，先独立重跑该节点并定位 **第一次 Python 断言或异常**。Qt 控件销毁期的 AV 可能遮住更早的测试桩缺失方法。纯状态逻辑用普通对象或 mock 隔离原生 I/O；必须验证真实合成和回收时用 `ui_app` 的初始化顺序，硬件和软件各起独立进程。
