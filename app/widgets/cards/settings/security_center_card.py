@@ -417,7 +417,9 @@ class SecurityCenterCard(QWidget):
             layout.addWidget(section)
 
         execution = self._sections["execution"].layout()
-        if sys.platform != "win32":
+        if sys.platform == "win32":
+            execution.addWidget(self._build_windows_file_access())
+        else:
             execution.addWidget(self._build_permission_modes())
         self._quota_group = self._build_job_limits_row()
         execution.addWidget(self._quota_group)
@@ -542,6 +544,37 @@ class SecurityCenterCard(QWidget):
         self._net_group = card
         self._net_proc_group = card  # 旧名别名：原先该组合并了域名与配额
         return card
+
+    def _build_windows_file_access(self) -> QWidget:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 12)
+        layout.setSpacing(4)
+        row = QHBoxLayout()
+        heading = QLabel("内置文件工具")
+        heading.setObjectName("permissionHeading")
+        row.addWidget(heading, 1)
+        combo = self.file_access_combo = ComboBox()
+        combo.setAccessibleName("内置文件工具写入权限")
+        combo.setMinimumWidth(138)
+        for value, label in (("read-only", "只读"), ("write", "仅工作区可写"), ("off", "当前用户权限")):
+            combo.addItem(label, userData=value)
+        level = self._cfg.get("windows_file_access")
+        if combo.findData(level) < 0:
+            combo.setPlaceholderText("请选择权限")
+        combo.setCurrentIndex(combo.findData(level))
+        combo.currentIndexChanged.connect(self._on_file_access_changed)
+        row.addWidget(combo)
+        layout.addLayout(row)
+        detail = QLabel("控制新建和编辑文件的范围。终端命令可在「审批规则」中单独设置。")
+        detail.setObjectName("permissionDetail")
+        detail.setWordWrap(True)
+        layout.addWidget(detail)
+        return panel
+
+    def _on_file_access_changed(self, index: int):
+        self._cfg.set("windows_file_access", self.file_access_combo.itemData(index))
+        self._cfg.save()
 
     def _build_permission_modes(self) -> QWidget:
         panel = QWidget()
@@ -844,9 +877,9 @@ class SecurityCenterCard(QWidget):
 
         self.job_spins = {}
         spec = (
-            ("memory_mb", "内存上限", " MB", 0, 65536, 256),
+            ("memory_mb", "单进程内存上限", " MB", 0, 65536, 256),
             ("active_process", "进程数上限", " 个", 0, 1024, 8),
-            ("cpu_time_ms", "CPU 时间上限", " 毫秒", 0, 3600000, 1000),
+            ("cpu_time_ms", "进程树 CPU 时间上限", " 毫秒", 0, 3600000, 1000),
         )
         grid = QGridLayout()
         grid.setColumnStretch(0, 1)
@@ -868,8 +901,6 @@ class SecurityCenterCard(QWidget):
             grid.addWidget(spin, row, 1)
             self.job_spins[key] = spin
         lay.addLayout(grid)
-
-
         return w
 
     @staticmethod

@@ -673,3 +673,18 @@ def test_checks_gate_rules_independently_of_execution_settings(isolated_cfg):
     card.mode_buttons["off"].click()
     assert isolated_cfg.get("os_sandbox.enabled") is False
     assert card.trash_switch.isEnabled()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 文件工具权限")
+def test_windows_execution_controls_persist_without_os_sandbox(isolated_cfg):
+    from app.tools.sandbox import SandboxConfig
+
+    card = _make_card()
+    combo = card.file_access_combo
+    assert card._sections["execution"].isAncestorOf(combo)
+    assert combo.currentData() == "off"
+    card.sandbox_switch.setChecked(False)
+    combo.setCurrentIndex(combo.findData("write"))
+    assert SandboxConfig(isolated_cfg._path).get("windows_file_access") == "write"
+    assert not isolated_cfg.get("os_sandbox.enabled")
+    assert card._quota_group.isEnabled()

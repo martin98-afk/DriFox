@@ -100,7 +100,7 @@ from app.widgets.render import (
     render_message,
 )
 from app.widgets.render.group_dom import GROUP_CSS, GROUP_JS
-from app.plugins.contracts.message_layout import ORIGINAL, summary_items
+from app.plugins.contracts.message_layout import ORIGINAL, describe_group
 from app.widgets.render_crash_queue import RenderCrashQueue
 from app.widgets.card_render_core import (
     ACTION_COLOR_MAP,
@@ -9878,16 +9878,7 @@ class CodeWebViewer(QWebEngineView):
                 groups = self._output_mode.layout(kinds, streaming=self._streaming)
                 rows = []
                 for start, stop, opened in groups:
-                    items = summary_items(kinds[start:stop], blocks[start:stop])
-                    failed = sum(item.state == 'failed' for item in items)
-                    label = self._output_mode.describe(items)
-                    if failed and self._output_mode.summary:
-                        tools = [item for item in items if item.kind == 'tool']
-                        unique_targets = {item.target for item in tools}
-                        unit = '个' if None not in unique_targets and len(unique_targets) == len(tools) else '次'
-                        suffix = f'，{failed} {unit}失败'
-                    else:
-                        suffix = f' · 失败 {failed} 次' if failed else ''
+                    label, suffix = describe_group(self._output_mode, kinds[start:stop], blocks[start:stop])
                     rows.append((start, stop, opened, label, suffix))
                 groups_js = json.dumps(rows).decode('utf-8')
                 self._layout_sig = group_sig

@@ -4642,6 +4642,9 @@ class MessageCard(SimpleCardWidget):
 
         cache = getattr(self.viewer, "_tool_md_cache", {}) if self.viewer else {}
         parts: List[str] = []
+        # 临时工具框不进入导出文本。仅原生排版需要记录它位于哪两个 Markdown 片段之间。
+        positions = []
+        capture = getattr(self.viewer, "set_tool_progress_positions", None)
 
         for block in content:
             if not isinstance(block, dict):
@@ -4712,11 +4715,15 @@ class MessageCard(SimpleCardWidget):
                     parts.append("[图片]")
 
             elif bt == "tool_streaming":
-                continue  # 与 content_to_markdown 相同，临时预览不进入导出正文。
+                if capture is not None:
+                    positions.append((len(parts), block))
+                continue
             else:
                 # 自定义或未知块交给完整转换器。
                 return content_to_markdown(content)
 
+        if positions:
+            capture(parts, positions)
         return "\n\n".join(part for part in parts if part).strip()
 
     def append_history_blocks(self, blocks: list) -> None:

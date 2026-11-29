@@ -156,8 +156,10 @@ def test_background_cwd_cannot_expand_workspace(os_sb_enabled, tmp_path, monkeyp
     assert not (tmp_path / "marker").exists()
 
 
-def test_file_tools_apply_write_mode_at_execution(os_sb_enabled, tmp_path, monkeypatch):
-    monkeypatch.setattr(sandbox_mod.sys, "platform", "darwin")
+@pytest.mark.parametrize(("platform", "key"), [("win32", "windows_file_access"), ("darwin", "os_sandbox.level")])
+def test_file_tools_apply_write_mode_at_execution(os_sb_enabled, tmp_path, monkeypatch, platform, key):
+    monkeypatch.setattr(sandbox_mod.sys, "platform", platform)
+    os_sb_enabled.set(key, "write")
     from importlib import import_module
 
     files = import_module("plugins.system-core.tools.file_tools")
@@ -167,7 +169,19 @@ def test_file_tools_apply_write_mode_at_execution(os_sb_enabled, tmp_path, monke
     assert files._write_impl(ctx, path="ok", content="a").success
     assert not files._write_impl(ctx, path="../outside", content="a").success
     assert not (tmp_path / "outside").exists()
-    os_sb_enabled.set("os_sandbox.level", "read-only")
+    assert not files._write_impl({}, path=str(workspace / "missing-root"), content="a").success
+    os_sb_enabled.set(key, "read-only")
+    assert not files._write_impl(ctx, path="new", content="a").success
+    assert not (workspace / "new").exists()
     assert not files._edit_impl(ctx, path="ok", oldString="a", newString="b").success
     assert not files._multi_edit_impl(ctx, path="ok", edits=[{"oldString": "a", "newString": "b"}]).success
     assert (workspace / "ok").read_bytes() == b"a"
+
+
+def test_windows_file_access_rejects_invalid_setting(os_sb_enabled, monkeypatch, tmp_path):
+    monkeypatch.setattr(sandbox_mod.sys, "platform", "win32")
+    target = tmp_path / "file"
+    assert sandbox_mod.check_restricted_write(None, target) == target
+    os_sb_enabled.set("windows_file_access", "unknown")
+    with pytest.raises(PermissionError, match="权限无效"):
+        sandbox_mod.check_restricted_write(tmp_path, target)

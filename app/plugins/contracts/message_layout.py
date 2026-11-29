@@ -32,6 +32,20 @@ def summary_items(kinds, blocks):
     return tuple(items)
 
 
+def describe_group(mode, kinds, blocks):
+    items = summary_items(kinds, blocks)
+    label = mode.describe(items)
+    tools = [item for item in items if item.kind == "tool"]
+    failed = sum(item.state == "failed" for item in tools)
+    if not failed:
+        return label, ""
+    if not mode.summary:
+        return label, f" · 失败 {failed} 次"
+    targets = {item.target for item in tools}
+    unit = "个" if None not in targets and len(targets) == len(tools) else "次"
+    return label, f"，{failed} {unit}失败"
+
+
 @dataclass(frozen=True)
 class OutputMode:
     id: str

@@ -2330,6 +2330,9 @@ def _slot_items(blocks: List[Dict[str, Any]]) -> List[Tuple[str, Dict[str, Any]]
     out: List[Tuple[str, Dict[str, Any]]] = []
     for b in blocks:
         t = b["type"]
+        if t == "tool_streaming":
+            out.append((f"progress#{b['tool_call_id']}", b))
+            continue
         seq = counters.get(t, 0)
         counters[t] = seq + 1
         out.append((f"{t}#{seq}", b))
@@ -2583,6 +2586,104 @@ class ToolSectionWidget(QWidget):
             self._content_wrap.setVisible(False)
 
 
+class CompactActivityGroup(QWidget):
+    """简洁排版中的独立活动组。首次展开才创建子卡，正文追加时保留手动选择。"""
+
+    def __init__(self, block):
+        super().__init__()
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(2)
+        self.header = QPushButton(self)
+        self.header.setCursor(Qt.PointingHandCursor)
+        self.header.setStyleSheet(
+            f"QPushButton {{ text-align:left; border:0; background:transparent; padding:4px 0;"
+            f" {get_font_family_css()} color:{Colors.ASSISTANT_CARD_MUTED}; font-size:{scale_font_size(13)}px; }}"
+            "QPushButton:focus { text-decoration:underline; }"
+        )
+        self.header.clicked.connect(self._toggle)
+        self._layout.addWidget(self.header)
+        self.panel = None
+        self._manual = None
+        self._follow = True
+        self._widgets = []
+        self._keys = []
+        self._anim = None
+        self.update_content(block)
+
+    def _make_panel(self):
+        self.panel = _ToolActivityScroll(self)
+        self.panel.setWidgetResizable(True)
+        self.panel.setFocusPolicy(Qt.NoFocus)
+        self.panel.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.panel.setFrameShape(QFrame.NoFrame)
+        self.panel.setStyleSheet("QScrollArea { background:transparent; border:none; }" + get_unified_scrollbar_style(6))
+        install_fast_wheel(self.panel)
+        host = QWidget()
+        self._cards = QVBoxLayout(host)
+        self._cards.setContentsMargins(0, 0, 0, 0)
+        self._cards.setSpacing(2)
+        self._cards.addStretch(1)
+        self.panel.setWidget(host)
+        bar = self.panel.verticalScrollBar()
+        bar.rangeChanged.connect(self._range_changed)
+        bar.valueChanged.connect(self._scrolled)
+        self._layout.addWidget(self.panel)
+
+    def _scrolled(self, value):
+        self._follow = self.panel.verticalScrollBar().maximum() - value <= 24
+
+    def _range_changed(self, _low, high):
+        if self._block["streaming"] and self._follow:
+            self.panel.verticalScrollBar().setValue(high)
+
+    def _toggle(self):
+        self._manual = not self.opened
+        self._apply(animate=self._manual)
+
+    def update_content(self, block):
+        self._block = block
+        self._apply(animate=False)
+
+    def _apply(self, *, animate):
+        b = self._block
+        self.opened = b["opened"] if self._manual is None else self._manual
+        arrow = "⌄" if self.opened else "›"
+        text = b["label"] + b["suffix"]
+        self.header.setAccessibleName(text)
+        self.header.setText(f"{arrow}  {text}" if b["opened"] else f"{text}  {arrow}")
+        if not self.opened:
+            if self.panel is not None:
+                if self._anim is not None:
+                    self._anim.stop()
+                self.panel.hide()
+            return
+        if self.panel is None:
+            self._make_panel()
+        self._widgets, self._keys = reconcile_widgets(
+            self._cards, self._widgets, self._keys, _slot_items(b["members"]),
+            MarkdownBlockViewer._build_block_widget, b["streaming"],
+        )
+        limit = _DOCK_LOG_MAX if b["streaming"] else _QWIDGETSIZE_MAX
+        if animate and Animations.motion_enabled():
+            if self._anim is None:
+                self._anim = QPropertyAnimation(self.panel, b"maximumHeight", self)
+                self._anim.setDuration(180)
+                self._anim.setEasingCurve(QEasingCurve.OutCubic)
+                self._anim.finished.connect(self._finish_open)
+            self.panel.setMaximumHeight(0)
+            self.panel.show()
+            self._anim.setStartValue(0)
+            self._anim.setEndValue(min(limit, self.panel.sizeHint().height()))
+            self._anim.start()
+        elif self._anim is None or self._anim.state() != QPropertyAnimation.Running:
+            self.panel.setMaximumHeight(limit)
+            self.panel.show()
+
+    def _finish_open(self):
+        self.panel.setMaximumHeight(_DOCK_LOG_MAX if self._block["streaming"] else _QWIDGETSIZE_MAX)
+
+
 # ── 主渲染器 ──────────────────────────────────────────────────────
 class _NullPage:
     """CodeWebViewer.page() 的 no-op 替身：吞掉所有 JS 调用（灰度兼容层）。"""
@@ -2663,6 +2764,8 @@ class MarkdownBlockViewer(QWidget):
         # None 表示尚未进入过活动坞，迟到的首个工具块需区分初始状态与已收起状态。
         self._dock_active: Optional[bool] = None
         self._tool_progress: tuple = ()
+        self._progress_runs = ()
+        self._output_mode = getattr(parent, "_output_mode", None)
         # ── CodeWebViewer 兼容属性（MessageCard 动态读写） ──
         self._is_js_ready = True  # Qt 渲染器无 JS 层，恒为就绪态
         self._tool_compact_mode = True  # 简洁模式：工具卡默认折叠（坞态仅此模式启用）
@@ -2783,7 +2886,18 @@ class MarkdownBlockViewer(QWidget):
 
     def set_tool_progress_blocks(self, blocks) -> None:
         source = blocks if isinstance(blocks, list) else ()
+        self._progress_runs = ()
         self._tool_progress = tuple(b for b in source if isinstance(b, dict) and b.get("type") == "tool_streaming")
+
+    def set_tool_progress_positions(self, parts, positions):
+        # 文本统一走原有解析器；运行块夹在两段正文之间时保留真实的切分边界。
+        runs = []
+        start = 0
+        for stop, block in positions:
+            runs.append(("\n\n".join(parts[start:stop]), block))
+            start = stop
+        runs.append(("\n\n".join(parts[start:]), None))
+        self._progress_runs = runs
 
     def _sync_streaming_dock(self, active: bool) -> None:
         """流式活动坞（对齐 WebEngine 版 _setStreamingDock）：
@@ -2951,6 +3065,10 @@ class MarkdownBlockViewer(QWidget):
         md = self._md
         if self._streaming and self._reasoning_streaming_started and not self._thinking_finalized:
             md = md.removesuffix("</think>")
+        # 首段复用历史解析缓存，其后为运行框和它后面新到的短正文。
+        runs = self._progress_runs
+        if runs:
+            md = runs[0][0].strip()
         prev_md, prev_segs = self._parse_cache
         if prev_md is None or not md.startswith(prev_md):
             # 内容替换 / 首帧：全量解析（同时产顶层段元数据供后续增量）
@@ -2961,40 +3079,36 @@ class MarkdownBlockViewer(QWidget):
             # 增量路径自然退化为全复用+空尾，正确。
             blocks, segs = _parse_blocks_incremental(md, prev_md, prev_segs)
         self._parse_cache = (md, segs)
+        if runs:
+            for i, (segment, preview) in enumerate(runs):
+                if i and segment.strip():
+                    blocks.extend(parse_blocks(segment.strip()))
+                if preview is not None:
+                    blocks.append(preview)
+        elif self._tool_progress:
+            blocks.extend(self._tool_progress)
         # 指纹驻留：复用块引用稳定，首帧算过 "_fp" 后直读（见 _block_key）
         for b in blocks:
-            if "_fp" not in b:
+            if "_fp" not in b and b["type"] != "tool_streaming":
                 b["_fp"] = _block_key(b)
 
-        # 分区规则对齐 WebEngine 版：think + 非编辑工具进「工具与思考」折叠区；
+        if self._output_mode is not None and self._output_mode.groups is not None:
+            items = self._grouped_items(blocks)
+            self._widgets, self._keys = reconcile_widgets(
+                self._body_lay, self._widgets, self._keys, items, self._build_block_widget, self._streaming
+            )
+            return
 
-        # 编辑类工具结果始终展示在正文之中（按文档位置）
-
-        side_items = _slot_items(
-
-            [b for b in blocks if b["type"] == "think" or (b["type"] == "tool" and not b.get("is_edit"))]
-
-        )
-
-        body_items = _slot_items(
-
-            [
-
-                b
-
-                for b in blocks
-
-                if b["type"] in ("html", "code", "tag", "quote", "table", "hr")
-
-                or (b["type"] == "tool" and b.get("is_edit"))
-
-            ]
-
-        )
-
-        for preview in self._tool_progress:
-            items = body_items if _is_edit_tool_name(preview["name"]) else side_items
-            items.append((f"progress#{preview['tool_call_id']}", preview))
+        side = []
+        body = []
+        for block in blocks:
+            kind = block["type"]
+            side_tool = kind == "tool" and not block.get("is_edit")
+            if kind == "tool_streaming":
+                side_tool = not _is_edit_tool_name(block["name"])
+            (side if kind == "think" or side_tool else body).append(block)
+        side_items = _slot_items(side)
+        body_items = _slot_items(body)
 
         self._widgets, self._keys = reconcile_widgets(
 
@@ -3011,9 +3125,50 @@ class MarkdownBlockViewer(QWidget):
             self._tool_section.reconcile(side_items, self._streaming)
 
 
+    def _grouped_items(self, blocks):
+        from app.plugins.contracts.message_layout import describe_group
+        from app.widgets.render_helpers import _keep_in_content_tools
+
+        if not any(b["type"] in ("think", "tool", "tool_streaming") for b in blocks):
+            return _slot_items(blocks)
+        keep = _keep_in_content_tools()
+        kinds = []
+        for block in blocks:
+            if block["type"] == "think":
+                kind = "reasoning"
+            elif block["type"] in ("tool", "tool_streaming") and block.get("name") not in keep:
+                kind = "tool"
+            else:
+                kind = "body"
+            kinds.append(kind)
+
+        result = []
+        last = 0
+        for start, stop, opened in self._output_mode.layout(tuple(kinds), streaming=self._streaming):
+            result.extend(blocks[last:start])
+            members = blocks[start:stop]
+            sources = []
+            for block in members:
+                if block["type"] == "tool":
+                    sources.append({"name": block["name"], "success": block["success"],
+                                    "arguments": _tool_args_from_block(block)})
+                else:
+                    sources.append(block)
+            label, suffix = describe_group(self._output_mode, kinds[start:stop], sources)
+            result.append({"type": "group", "members": members, "streaming": self._streaming,
+                           "label": label, "suffix": suffix, "opened": opened,
+                           "_fp": (opened, self._streaming, label, suffix, tuple(_block_key(b) for b in members))})
+            last = stop
+        result.extend(blocks[last:])
+        return _slot_items(result)
+
     @staticmethod
 
     def _build_block_widget(b: Dict[str, Any]) -> QWidget:
+        if b["type"] == "group":
+            return CompactActivityGroup(b)
+        if b["type"] == "think":
+            return ThinkCard(b["content"], b["completed"])
 
         if b["type"] == "tool_streaming":
             return ToolProgressRow(b)

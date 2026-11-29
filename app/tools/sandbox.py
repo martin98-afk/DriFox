@@ -48,6 +48,7 @@ DEFAULT_CONFIG = {
     # enabled 默认 False：新机制完善期不默认开启（与 sandbox_enabled 同理，跨平台默认行为一致）；
     # level: "write"=工作区+/tmp 外禁写（放行网络）| "write+net"=禁写且禁网
     "os_sandbox": {"enabled": False, "level": "write"},
+    "windows_file_access": "off",
     "delete_protection": False,
     "delete": {"exempt_paths": [], "trash_enabled": False},
     "job_limits": {"memory_mb": 2048, "active_process": 64, "cpu_time_ms": 0},
@@ -1881,9 +1882,19 @@ def restricted_level() -> str | None:
 
 def check_restricted_write(workspace: Path | None, target: Path) -> Path:
     """内置文件工具的写入边界，以展开变量、链接后的实际目标为准。"""
-    level = restricted_level()
-    if level is None:
-        return target
+    if sys.platform == "win32":
+        cfg = SandboxConfig.get_instance()
+        if cfg.load_error:
+            raise PermissionError(f"安全中心配置读取失败: {cfg.load_error}")
+        level = cfg.get("windows_file_access")
+        if level == "off":
+            return target
+        if level not in ("read-only", "write"):
+            raise PermissionError("文件写入权限无效，请在安全中心重新选择")
+    else:
+        level = restricted_level()
+        if level is None:
+            return target
     target = target.resolve()
     if level == "read-only" or workspace is None or not target.is_relative_to(workspace.resolve(strict=True)):
         raise PermissionError(f"安全中心禁止写入 {target}")
