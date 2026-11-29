@@ -1674,6 +1674,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # 合并为单队列 + 时间片批量消费（见 _drain_pending_diff_stats）。
         self._pending_diff_stats_queue: List[tuple[str, MessageCard]] = []
         self._pending_diff_stats_ids: set = set()
+        self._pending_round_diff_cards: dict[int, str] = {}
         self._diff_stats_timer_active = False
         # resize 防抖定时器 - 性能优化：32ms（~30fps）已足够覆盖感知刷新率
         # 每帧比 16ms 少一次布局重算，在慢速 resize 拖拽场景下人眼不会感知差异
@@ -24645,12 +24646,8 @@ class OpenAIChatToolWindow(ToolWindow):
 
         Args:
             card: 可选，指定要更新的卡片；不传则使用 _current_assistant_card
-            background: True 时把 collect+compute 挪到 daemon 线程，结果经
-                _round_diff_stats_ready 信号回主线程落数字。落定收尾路径
-                （_do_post_stream_cleanup）必须传 True：collect_operations_for_round
-                要读备份文件+当前文件再跑 difflib，>200KB 文件上会突破单帧预算
-                （同 _schedule_card_diff_stats_for_call 注释自证）。批量时间片
-                队列路径保持同步（自身已有 16ms 预算切片）。
+            background: 将文件读取和行数计算提交给共享线程池，结果回主线程更新页脚。
+                历史队列每个窗口只派发一张卡，流式收尾也异步执行。
         """
         if card is None:
             card = getattr(self, "_current_assistant_card", None)
@@ -24689,42 +24686,30 @@ class OpenAIChatToolWindow(ToolWindow):
             self._apply_round_diff_stats_sync(card, session.session_id, call_ids)
             return
 
-        # ---- 后台路径：防同卡堆积 → daemon 线程 → 信号回主线程 ----
-        pending = getattr(self, "_pending_round_diff_cards", None)
-        if pending is None:
-            pending = set()
-            self._pending_round_diff_cards = pending
         card_key = id(card)
-        if card_key in pending:
-            return  # 上一次还没算完，跳过（防线程堆积）
-        pending.add(card_key)
+        if card_key in self._pending_round_diff_cards:
+            return
         recorder = self.backend.file_recorder
         session_id = session.session_id
+        self._pending_round_diff_cards[card_key] = session_id
 
-        def _worker():
-            stats = None
-            try:
-                from app.widgets.ui_helpers import (
-                    collect_operations_for_round,
-                    compute_diff_stats,
-                )
+        def compute():
+            from app.widgets.ui_helpers import collect_operations_for_round, compute_diff_stats
 
-                operations = collect_operations_for_round(recorder, session_id, call_ids)
-                if operations:
-                    stats = compute_diff_stats(operations)
-            except Exception as e:
-                logger.warning(f"[DiffStats] 后台整轮统计失败: {e}")
-                stats = None
-            try:
-                self._round_diff_stats_ready.emit(card, stats)
-            except RuntimeError:
-                # 窗口已销毁：跨线程信号投递失败，槽不会执行，此处兜底清标记
-                # （正常路径**必须**留到槽里清——worker 里清会在主线程槽执行前
-                # 就把标记摘掉，同一张卡的第二次请求又能起一个新线程，
-                # 防堆积机制形同虚设）
-                pending.discard(card_key)
+            operations = collect_operations_for_round(recorder, session_id, call_ids)
+            return compute_diff_stats(operations) if operations else None
 
-        threading.Thread(target=_worker, daemon=True, name="round-diff-stats").start()
+        def ready(stats, error):
+            if error:
+                logger.warning(f"[DiffStats] 后台整轮统计失败: {error}")
+            self._round_diff_stats_ready.emit(card, stats)
+
+        try:
+            # 首屏等默认优先级任务先于尚未开始的页脚统计。
+            self._gen_thread_pool.start(_CtxUsageSnapshotTask(compute, ready), -1)
+        except RuntimeError:
+            self._pending_round_diff_cards.pop(card_key, None)
+            raise
 
     def _apply_round_diff_stats_sync(self, card, session_id: str, call_ids):
         """同步计算并落地整轮 diff 统计（原 _update_card_diff_stats 主体）"""
@@ -24750,10 +24735,11 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def _on_round_diff_stats_ready(self, card, stats) -> None:
         """[PERF] 后台整轮 diff 统计落地：校验卡片存活后覆盖式设置（原语义）"""
-        pending = getattr(self, "_pending_round_diff_cards", None)
-        if pending is not None:
-            pending.discard(id(card))
-        if not stats:
+        session_id = self._pending_round_diff_cards.pop(id(card), None)
+        if self._is_destroyed:
+            return
+        self._schedule_pending_diff_stats()
+        if not stats or session_id != self._current_session_id_for_extras():
             return
         if not (stats.get("files") or stats.get("additions") or stats.get("deletions")):
             return
@@ -24770,8 +24756,7 @@ class OpenAIChatToolWindow(ToolWindow):
         except Exception as e:
             logger.warning(f"[DiffStats] 应用后台整轮统计失败: {e}")
 
-    # 差异统计批量消费：单时间片预算（毫秒）。每张卡要读备份文件 + 当前文件
-    # + difflib，单卡实测受文件大小影响，取与懒渲染同级的 16ms 预算。
+    # 主线程预算只覆盖卡片校验与消息定位。文件 I/O 与 diff 在后台完成。
     _DIFF_STATS_SLICE_MS = 16
     # 懒渲染队列未排空时的重试间隔：先把主线程让给卡片构造/渲染，全排空再算。
     _DIFF_STATS_DEFER_MS = 120
@@ -24795,11 +24780,14 @@ class OpenAIChatToolWindow(ToolWindow):
                 return
             self._pending_diff_stats_ids.add(card_id)
             self._pending_diff_stats_queue.append((session_id, card))
-            if not self._diff_stats_timer_active:
-                self._diff_stats_timer_active = True
-                QTimer.singleShot(0, self._drain_pending_diff_stats)
+            self._schedule_pending_diff_stats()
         except Exception as e:
             logger.debug(f"[DiffStats] 入队失败（不影响渲染）: {e}")
+
+    def _schedule_pending_diff_stats(self, delay=0):
+        if self._pending_diff_stats_queue and not self._pending_round_diff_cards and not self._diff_stats_timer_active:
+            self._diff_stats_timer_active = True
+            QTimer.singleShot(delay, self._drain_pending_diff_stats)
 
     def _drain_pending_diff_stats(self):
         """批量消费差异统计队列（时间片 + 懒渲染优先 + 会话/存活双重校验）。
@@ -24818,7 +24806,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 QTimer.singleShot(self._DIFF_STATS_DEFER_MS, self._drain_pending_diff_stats)
                 return
             deadline = time.monotonic() + self._DIFF_STATS_SLICE_MS / 1000.0
-            while self._pending_diff_stats_queue:
+            while self._pending_diff_stats_queue and not self._pending_round_diff_cards:
                 if time.monotonic() >= deadline:
                     break
                 try:
@@ -24831,14 +24819,12 @@ class OpenAIChatToolWindow(ToolWindow):
                 if self._current_session_id_for_extras() != session_id:
                     continue  # 已切会话：丢弃（避免给旧卡写错数字）
                 try:
-                    self._update_card_diff_stats(card)
+                    self._update_card_diff_stats(card, background=True)
                 except Exception as e:
                     logger.debug(f"[DiffStats] 单卡统计失败（跳过）: {e}")
-            if self._pending_diff_stats_queue:
-                # 未排空：下一拍继续（间隔与懒渲染同级，给事件循环呼吸空间）
-                QTimer.singleShot(self._DIFF_STATS_SLICE_MS, self._drain_pending_diff_stats)
-            else:
-                self._diff_stats_timer_active = False
+            # 有在途统计时等结果回主线程再取下一张，避免每张历史卡都堆一个后台任务。
+            self._diff_stats_timer_active = False
+            self._schedule_pending_diff_stats(self._DIFF_STATS_SLICE_MS)
         except Exception as e:
             # 任何异常都不打断：清标志退场（队列残留不会洩漏主线程）
             self._diff_stats_timer_active = False

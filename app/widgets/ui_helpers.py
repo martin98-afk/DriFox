@@ -1184,26 +1184,22 @@ def compute_diff_stats(operations: list) -> dict:
                 with open(resolved, "r", encoding="utf-8", errors="replace") as f:
                     new_content = f.read()
 
-            old_lines = old_content.splitlines(True) if old_content else []
-            new_lines = new_content.splitlines(True) if new_content else []
-
-            diff = list(
-                difflib.unified_diff(
-                    old_lines,
-                    new_lines,
-                    fromfile="a",
-                    tofile="b",
-                    n=0,  # 不显示上下文
-                )
-            )
-
-            additions = sum(1 for line in diff if line.startswith("+") and not line.startswith("+++"))
-            deletions = sum(1 for line in diff if line.startswith("-") and not line.startswith("---"))
-
-            if additions > 0 or deletions > 0:
-                total_files += 1
-                total_additions += additions
-                total_deletions += deletions
+            if old_content == new_content:
+                continue
+            if not old_content:
+                total_additions += len(new_content.splitlines())
+            elif not new_content:
+                total_deletions += len(old_content.splitlines())
+            else:
+                # 复用 unified_diff 的行匹配规则，直接从区间取数量，省去构造整份补丁。
+                changes = difflib.SequenceMatcher(
+                    None, old_content.splitlines(True), new_content.splitlines(True)
+                ).get_opcodes()
+                for tag, old_start, old_end, new_start, new_end in changes:
+                    if tag != "equal":
+                        total_deletions += old_end - old_start
+                        total_additions += new_end - new_start
+            total_files += 1
 
         except Exception:
             continue

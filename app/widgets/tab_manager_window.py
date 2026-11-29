@@ -7715,6 +7715,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._windows.clear()
         self._window_to_index.clear()
         self.close()
+        # 应用退出也会直接走 cleanup，绕过移除最后一个标签页的分支。共享 profile
+        # 仍存活时安排销毁池中页面，交给 Qt 的最后一轮 DeferredDelete。
+        from app.widgets.webview_pool import WebViewPool
+
+        WebViewPool.get_instance().clear()
 
 
 class _AutoGeometryLabel(QLabel):

@@ -70,6 +70,7 @@ def _make_window(**overrides):
     # diff stats 队列
     win._pending_diff_stats_queue = []
     win._pending_diff_stats_ids = set()
+    win._pending_round_diff_cards = {}
     win._diff_stats_timer_active = False
     win._update_card_diff_stats = MagicMock()
     for key, value in overrides.items():
@@ -191,9 +192,34 @@ class TestDiffStatsBatchQueue:
         card = MagicMock()
         win._enqueue_card_diff_stats(card)
         win._drain_pending_diff_stats()
-        win._update_card_diff_stats.assert_called_once_with(card)
+        win._update_card_diff_stats.assert_called_once_with(card, background=True)
         assert win._pending_diff_stats_queue == []
         assert win._diff_stats_timer_active is False
+
+    def test_waits_for_worker_before_starting_another_history_card(self, no_qt_timer):
+        win = _make_window()
+        first, second = MagicMock(), MagicMock()
+        win._enqueue_card_diff_stats(first)
+        win._enqueue_card_diff_stats(second)
+
+        def submit(card, background):
+            assert background
+            win._pending_round_diff_cards[id(card)] = "sid-test"
+
+        win._update_card_diff_stats.side_effect = submit
+        no_qt_timer.clear()
+        win._drain_pending_diff_stats()
+        win._update_card_diff_stats.assert_called_once_with(first, background=True)
+        assert not no_qt_timer
+
+        # 等待期间切走：结果不写旧卡，当前队列仍能被唤醒。
+        win._current_session_id_for_extras = lambda: "sid-other"
+        win._on_round_diff_stats_ready(first, {"files": 1, "additions": 2, "deletions": 0})
+        first.set_diff_stats.assert_not_called()
+        assert len(no_qt_timer) == 1
+        win._drain_pending_diff_stats()
+        assert not win._pending_diff_stats_queue
+        assert not win._pending_round_diff_cards
 
     def test_drain_discards_on_session_mismatch(self, no_qt_timer):
         """切会话后旧卡片队列项丢弃（不写错数字）"""
@@ -213,7 +239,7 @@ class TestDiffStatsBatchQueue:
         win._enqueue_card_diff_stats(alive)
         win._is_widget_alive = lambda c: c is alive
         win._drain_pending_diff_stats()
-        win._update_card_diff_stats.assert_called_once_with(alive)
+        win._update_card_diff_stats.assert_called_once_with(alive, background=True)
 
     def test_drain_destroyed_window_clears(self, no_qt_timer):
         """窗口已销毁 → drain 自清退场"""
@@ -237,7 +263,7 @@ class TestDiffStatsBatchQueue:
         win = _make_window()
         bad, good = MagicMock(), MagicMock()
 
-        def _side_effect(card):
+        def _side_effect(card, background):
             if card is bad:
                 raise RuntimeError("boom")
 

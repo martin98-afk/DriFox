@@ -66,6 +66,16 @@ $node = 'tests/ui/test_history_first_paint.py::test_long_history_scrollbar_drag_
 & $py -m pytest -q tests/widgets/test_message_card_compact_perf.py::test_compact_tool_block_uses_collapsed_default tests/widgets/test_tool_section_split_counts.py::test_first_tool_after_finish_uses_collapsed_section tests/widgets/test_main_widget_scroll_anchor.py::test_recycled_batch_preview_respects_folded_tool_and_thought
 ```
 
+### 编辑工具页脚卡顿
+
+若滑块已经松开、正文已出现，窗口随后仍停顿，单独看编辑工具的页脚。它需要查询这轮的文件操作、读取备份和当前文件、比对行数。测试时给这些阶段分别计时，并记录线程；只测建卡耗时会漏掉稍后才发生的停顿。
+
+```powershell
+& $py -m pytest -q tests/ui/test_history_first_paint.py::test_history_edit_diff_keeps_scrollbar_interactive
+```
+
+该用例冷开 60 轮历史，末轮有一条合成编辑记录，编辑前后各 24,000 行。它先让后台计算等待，在等待期间按住真实滑块、移动两个逻辑像素、拖回并释放，再放行并核对页脚行数与工具 ID。比较实际延迟时另跑无等待门控的场景，记录从松手至目标回复完成排版的时间，以及 GUI 线程处理页脚所用的时间。
+
 ## 操作与静态截屏
 
 在接收 `ui_app, qtbot, tmp_path` 的用例里，`ui_app["tm"]` 是顶层窗口，`ui_app["chat_window"]` 是聊天窗口。已有的 `tools.ui_driver` 由 fixture 启用。用 `tree(root, depth=2)` 找控件，再用 `find({"objectName": ...}, root)` 缩小查找范围。普通按钮可用 `click(widget)`，输入框可用 `type_text(widget, text)`。页面内点击可参考简洁折叠用例对 `viewer.focusProxy()` 发送鼠标事件。设置数值的 `scroll(widget, value)` 适合布置起点。复现拖滑块时要用 `_slider_rect` 和 `_slider_event` 走按住、移动、释放的完整路径。

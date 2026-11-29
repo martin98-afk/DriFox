@@ -799,6 +799,82 @@ def test_recycle_during_history_excerpt_handoff(ui_app, qtbot):
         _reset_to_empty_session(mw)
 
 
+def test_history_edit_diff_keeps_scrollbar_interactive(ui_app, qtbot, monkeypatch, tmp_path):
+    """大文件差异统计在途时，用户能正常握住滑块；完成后页脚按实际增删行数显示。"""
+    from threading import Event, get_ident
+
+    from PyQt5.QtCore import QEvent, Qt
+
+    from app.core.store.session_store import SessionStore
+    from app.tools.registry import ToolRegistry
+    from app.widgets import ui_helpers
+    from tools.eol_guard import write_text_keep_eol
+
+    mw = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
+    _reset_to_empty_session(mw)
+    name = "ui_history_edit_probe"
+    registry = ToolRegistry.get_instance()
+    assert registry.register(name, {}, source="plugin:ui-history-diff", danger="safe", group="文件写入")
+    entered, release = Event(), Event()
+    gui_thread = get_ident()
+    worker_threads = []
+    compute = ui_helpers.compute_diff_stats
+
+    def hold_diff(operations):
+        worker_threads.append(get_ident())
+        entered.set()
+        if get_ident() == gui_thread or not release.wait(10):
+            raise AssertionError("文件差异计算必须在后台执行")
+        return compute(operations)
+
+    try:
+        old, new = tmp_path / "old.txt", tmp_path / "new.txt"
+        rows = 24000
+        # 行首的 -- / ++ 是实际正文，计数时仍须包含这些行。
+        write_text_keep_eol(old, "".join(f"-- before {i}\n" for i in range(rows)))
+        write_text_keep_eol(new, "".join(f"++ after {i}\n" for i in range(rows)))
+        messages = _make_messages(60, True)
+        call_id = "edit-last-round"
+        messages[-1:-1] = [
+            {
+                "role": "assistant", "reasoning_content": "编辑前检查",
+                "tool_calls": [{"id": call_id, "type": "function", "function": {"name": name, "arguments": "{}"}}],
+            },
+            {"role": "tool", "name": name, "tool_call_id": call_id, "content": "完成"},
+        ]
+        sid = _seed_history(mw, messages, "edit-diff")
+        assert SessionStore.get_instance().record_file_operation(sid, call_id, name, str(new), str(old))
+        mw.history_manager.peek_session_record(sid).pop("messages")
+        monkeypatch.setattr(ui_helpers, "compute_diff_stats", hold_diff)
+        mw._load_session_from_record({"session_id": sid})
+        qtbot.waitUntil(entered.is_set, timeout=10000)
+        assert worker_threads and gui_thread not in worker_threads
+        bar = mw.chat_scroll_area.verticalScrollBar()
+        assert bar.maximum() > 0
+        pos = _slider_rect(bar).center()
+        initial = bar.value()
+        toward_middle = QPoint(0, -2 if pos.y() > bar.height() // 2 else 2)
+        _slider_event(bar, QEvent.MouseButtonPress, pos, Qt.LeftButton, Qt.LeftButton)
+        try:
+            _slider_event(bar, QEvent.MouseMove, pos + toward_middle, Qt.NoButton, Qt.LeftButton)
+            assert bar.value() != initial and bar.isSliderDown() and not release.is_set()
+            _slider_event(bar, QEvent.MouseMove, pos, Qt.NoButton, Qt.LeftButton)
+        finally:
+            _slider_event(bar, QEvent.MouseButtonRelease, pos, Qt.LeftButton, Qt.NoButton)
+        release.set()
+        card = mw._batch_cards[-1][0]
+        qtbot.waitUntil(lambda: card._footer_diff_stats_label is not None and bool(card._footer_diff_stats_label.text()))
+        assert card._footer_diff_stats_label.text().strip() == "1 文件"
+        assert card._footer_diff_add_label.text() == f"+{rows}"
+        assert card._footer_diff_del_label.text() == f"-{rows}"
+        assert any(block.get("tool_call_id") == call_id for block in card._content_data)
+    finally:
+        release.set()
+        registry.unregister(name)
+        _reset_to_empty_session(mw)
+
+
 def test_short_thumb_drag_into_prebuilt_history_reply(ui_app, qtbot):
     """冷开富文本长历史，静置后小幅上拖。记录真实进程内存，核对近邻页已可读。"""
     from statistics import median

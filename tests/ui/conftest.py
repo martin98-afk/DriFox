@@ -146,6 +146,11 @@ def ui_app(request):
         tm.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
+    from app.widgets.webview_pool import WebViewPool
+
+    pool = WebViewPool.get_instance()
+    assert pool.size() == pool.size(light=True) == 0, "窗口退出后仍持有池化 WebView"
+
 
 @pytest.fixture()
 def ui_session(ui_app, qtbot):
