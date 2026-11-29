@@ -3915,6 +3915,13 @@ class CodeWebViewer(QWebEngineView):
                 .tool-expanded-content {{
                     padding: 0;
                 }}
+                /* 展开后的内容区补一层浅底：标题行保持透明，只让真正展开出来的
+                   参数表/diff/结果与正文有底色区分（原先全透明，内容与正文混在一起）。 */
+                .tool-block[data-expanded="true"] > .cm-collapsible__body > .tool-expanded-content,
+                .think-block[data-expanded="true"] > .cm-collapsible__body > .think-content {{
+                    background: {"rgba(15, 23, 42, 0.045)" if _is_light_diff else "rgba(255, 255, 255, 0.05)"};
+                    border-radius: 6px;
+                }}
                 .tool-diff-stats {{
                     display: inline-flex;
                     align-items: center;

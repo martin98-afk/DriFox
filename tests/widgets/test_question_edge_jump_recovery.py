@@ -55,7 +55,7 @@ def _host(messages, batch):
         OpenAIChatToolWindow._clamp_visible_batch_window, host
     )
     located = []
-    host._locate_and_scroll_to_batch = lambda idx: located.append(idx) or False
+    host._locate_and_scroll_to_batch = lambda idx: located.append(idx) or True
     host._scroll_to_target_node_index = Mock()
     host._start_question_card_jump = Mock()
     return host, located
@@ -153,3 +153,73 @@ def test_jump_distinguishes_duplicate_questions_by_occurrence(qapp):
     OpenAIChatToolWindow._jump_to_history_question(host, 1)
 
     assert located == [2], "重复提问的第 2 次必须落在第二个用户批次"
+
+def test_keyed_jump_loads_matched_batch_even_when_row_order_drifted(qapp):
+    from app.widgets.question_edge_navigator import question_previews
+
+    messages = _messages(2)
+    messages[2]["_turn_id"] = "second"
+    host, located = _host(messages, [[{"role": "user", "content": "旧卡"}], *([m] for m in messages)])
+    host._question_edge.rows = question_previews(messages)
+    host._visible_batch_start = 4
+    host._locate_and_scroll_to_batch = lambda idx: located.append(idx) or False
+
+    OpenAIChatToolWindow._jump_to_history_question(host, 1)
+
+    assert located == [3]
+    host._scroll_to_target_node_index.assert_called_once_with(1, 3, question_key="turn:second")
+
+
+def test_missing_key_never_selects_replacement_at_same_row(qapp):
+    from app.widgets.question_edge_navigator import question_previews
+
+    messages = _messages(1)
+    host, located = _host(messages, [[m] for m in messages])
+    host._question_edge.rows = question_previews([{"role": "user", "content": "已撤回", "_turn_id": "gone"}])
+
+    OpenAIChatToolWindow._jump_to_history_question(host, 0)
+    assert located == []
+    host._start_question_card_jump.assert_not_called()
+
+
+def test_same_text_turn_survives_reload_and_previous_turn_removal():
+    from app.core.conversation.chat_session import ChatSession
+    from app.core.conversation.message_content import find_turn_index, group_messages_for_display, to_api_message
+    from app.widgets.question_edge_navigator import locate_question_batch, question_previews
+
+    session = ChatSession()
+    session.add_user_message("继续")
+    session.add_user_message("继续")
+    restored = ChatSession.from_dict(session.to_dict())
+    first, second = restored.messages
+    assert first["_turn_id"] != second["_turn_id"]
+    assert second["_turn_id"] == session.messages[1]["_turn_id"]
+    assert "_turn_id" not in to_api_message(second)
+    key = question_previews(restored.messages)[1].key
+    card = SimpleNamespace(_round_index=1, _turn_id=second["_turn_id"])
+    restored.set_messages([second])
+    assert locate_question_batch(group_messages_for_display(restored.messages), key) == 0
+    assert find_turn_index(restored.messages, first["_turn_id"]) is None
+    assert OpenAIChatToolWindow._find_round_index_from_card_source(None, restored, card) == 0
+
+
+def test_undo_with_removed_turn_id_leaves_replacement_intact():
+    session = SimpleNamespace(session_id="s", messages=[{"role": "user", "content": "继续", "_turn_id": "new"}])
+    host = SimpleNamespace(session_manager=Mock(), _current_session_id="s", _truncate_session_from_user_round=Mock())
+    host.session_manager.get_current_session.return_value = session
+    card = SimpleNamespace(role="user", _turn_id="removed", _round_index=0)
+    OpenAIChatToolWindow._undo_from_message(host, card)
+    host._truncate_session_from_user_round.assert_not_called()
+    assert session.messages[0]["_turn_id"] == "new"
+
+
+def test_clicked_diff_resolves_current_index_from_original_turn():
+    session = SimpleNamespace(messages=[
+        {"role": "user", "content": "继续", "_turn_id": "remaining"},
+        {"role": "user", "content": "继续", "_turn_id": "next"},
+    ])
+    host = SimpleNamespace(session_manager=Mock(), sender=Mock(), _on_card_diff_requested=Mock())
+    host.session_manager.get_current_session.return_value = session
+    host.sender.return_value = SimpleNamespace(_turn_id="remaining")
+    OpenAIChatToolWindow._on_card_diff_clicked(host, 1, 3)
+    host._on_card_diff_requested.assert_called_once_with(0, 3)

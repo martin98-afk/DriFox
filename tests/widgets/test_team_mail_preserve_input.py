@@ -37,6 +37,7 @@ def _make_main_widget_instance():
     inst._window_id = "win_test"
     inst._exclusive_ui_modes = set()
     inst._attachments = []
+    inst._session_start_hook_ready = None
     inst._session_switched = False
     inst._is_streaming = False
     inst._deferred_send_pending = 0
@@ -133,6 +134,8 @@ def test_on_send_clicked_preserve_input_keeps_input_area(qapp):
     # 消息仍正常进入对话流
     inst._append_user_message.assert_called_once()
     inst._append_assistant_message.assert_called_once()
+    turn_id = inst._append_user_message.return_value._turn_id
+    assert isinstance(turn_id, str) and inst._append_assistant_message.return_value._turn_id == turn_id
 
 
 def test_on_send_clicked_preserve_input_skips_attachment_merge(qapp):

@@ -3875,7 +3875,9 @@ _SKELETON_CACHE_MAX = 48
 # v106：仅在有注入工具框时去重，覆盖已折叠分组中的正式块。
 # +1（v110）：欢迎卡片会话列表摘除进入动画（session-item-in keyframes +
 # 逐条 animation-delay 内联；列表项插入即定态）。CSS 资产变更，旧骨架缓存须失效。
-_SKELETON_CACHE_VERSION = 110
+# +1（v111）：简洁模式/原始模式的工具与思考折叠框，展开后的内容区
+# （.tool-expanded-content / .think-content）补浅色底与圆角，标题行保持透明。
+_SKELETON_CACHE_VERSION = 111
 
 
 def _js_literal(value) -> str:

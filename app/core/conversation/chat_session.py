@@ -235,6 +235,7 @@ class ChatSession:
         """添加用户消息，支持 str 和 list（multimodal content）"""
         msg = {
             "role": "user",
+            "_turn_id": kwargs.get("_turn_id") or uuid.uuid4().hex,
             "content": content,
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "ts_ms": int(time.time() * 1000),  # 毫秒级，同秒连发时用于排序（见上）

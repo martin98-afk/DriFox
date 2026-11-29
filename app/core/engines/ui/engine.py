@@ -560,6 +560,7 @@ class UIEngine(BaseEngine):
             hook_event=hook_event,
             image_attachments=_image_attachments,
             input_attachments=_input_attachments,
+            turn_id=kwargs.pop("_turn_id", None),
             raw_input_text=_raw_input_text,
             ephemeral=_ephemeral,
         )
@@ -1172,6 +1173,7 @@ class _PreSendWorker(QThread):
         hook_event: str | None = None,
         image_attachments: list | None = None,
         input_attachments: list | None = None,
+        turn_id: str | None = None,
         raw_input_text: str | None = None,
         ephemeral: bool = False,
     ):
@@ -1195,6 +1197,7 @@ class _PreSendWorker(QThread):
         self._hook_event = hook_event
         self._image_attachments = image_attachments
         self._input_attachments = input_attachments
+        self._turn_id = turn_id
         self._raw_input_text = raw_input_text
         self._ephemeral = ephemeral
 
@@ -1259,6 +1262,8 @@ class _PreSendWorker(QThread):
         # ---- 3. 添加用户消息 ----
         with self._lock:
             _add_kwargs = {}
+            if self._turn_id:
+                _add_kwargs["_turn_id"] = self._turn_id
             if self._hook_event:
                 _add_kwargs["_hook_event"] = self._hook_event
             if self._image_attachments:

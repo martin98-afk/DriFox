@@ -102,6 +102,7 @@ def _msg_feature(msg: Any):
             content_len = None
         return (
             msg.get("role", ""),
+            user_turn_id(msg),
             msg.get("_hook_event", ""),
             msg.get("model_name", ""),
             msg.get("provider_name", ""),
@@ -828,6 +829,30 @@ def normalize_artifact_items(raw: Any) -> List[Dict[str, Any]]:
     return out
 
 
+def user_turn_id(message) -> str | None:
+    """读取用户提问的持久标识，兼容没有标识的历史消息。"""
+    if isinstance(message, dict) and message.get("role") == "user":
+        value = message.get("_turn_id")
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def find_turn_index(messages, turn_id: str) -> int | None:
+    """在规范消息中解析当前轮号；失效或重复的标识都无法唯一定位。"""
+    found = None
+    index = 0
+    for message in messages:
+        if message.get("role") != "user" or _is_hook_message(message):
+            continue
+        if user_turn_id(message) == turn_id:
+            if found is not None:
+                return None
+            found = index
+        index += 1
+    return found
+
+
 def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(message, dict):
         return None
@@ -837,6 +862,8 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         return None
 
     normalized: Dict[str, Any] = {"role": role}
+    if turn_id := user_turn_id(message):
+        normalized["_turn_id"] = turn_id
 
     if message.get("timestamp"):
         normalized["timestamp"] = str(message.get("timestamp"))

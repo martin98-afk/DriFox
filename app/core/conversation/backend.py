@@ -1183,7 +1183,7 @@ class ChatBackend(QObject):
         if self._chat_engine:
             self._chat_engine.provide_question_answer(answer)
 
-    def withdraw_interject(self, text: str) -> int:
+    def withdraw_interject(self, text: str, *, turn_id: str | None = None) -> int:
         """从 hook 队列摘除尚未被 worker 消费的插话（撤回/删除幽灵插话卡）
 
         插话入队即出用户卡片（``_interject_entry``），worker 消费前消息不在
@@ -1217,6 +1217,7 @@ class ChatBackend(QObject):
                 and isinstance(item, dict)
                 and item.get("_interject") is True
                 and item.get("_interject_text") == text
+                and (turn_id is None or item.get("_turn_id") == turn_id)
             ):
                 removed = 1
                 continue

@@ -1,0 +1,727 @@
+"""可嵌入插件视口的刻度导航与预览卡。"""
+
+from bisect import bisect_left
+from dataclasses import dataclass
+from typing import cast
+
+from loguru import logger
+from PyQt5.QtCore import (
+    QAbstractAnimation,
+    QEasingCurve,
+    QEvent,
+    QPoint,
+    QRect,
+    QRectF,
+    Qt,
+    QTimer,
+    QVariantAnimation,
+    pyqtBoundSignal,
+    pyqtSignal,
+)
+from PyQt5.QtGui import QColor, QCursor, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap
+from PyQt5.QtWidgets import QAbstractButton, QAbstractScrollArea, QApplication, QWidget
+
+from app.utils.color_parse import parse_color
+from app.utils.design_tokens import Colors
+from app.utils.utils import get_unified_font
+
+
+@dataclass(frozen=True, slots=True)
+class _EdgeItem:
+    key: str
+    title: str
+    excerpt: str = ""
+
+    def __post_init__(self):
+        if not all(isinstance(field, str) for field in (self.key, self.title, self.excerpt)):
+            raise TypeError("刻度条目的 key、title 和 excerpt 必须为字符串")
+
+
+_RAIL_WIDTH = 44
+_PITCH = 12
+_PAD = 5
+_WINDOW_FLAGS = (
+    Qt.WindowFlags(Qt.WindowType.Tool)
+    | Qt.WindowType.FramelessWindowHint
+    | Qt.WindowType.NoDropShadowWindowHint
+    | Qt.WindowType.WindowDoesNotAcceptFocus
+)
+
+
+class _Surface(QWidget):
+    """无焦点原生浮层，保持在聊天内嵌网页之上。"""
+
+    def __init__(self, nav):
+        if nav.native_overlay:
+            super().__init__(nav.window(), _WINDOW_FLAGS)
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        else:
+            super().__init__(nav.layer_parent)
+        self.nav = nav
+        nav.destroyed.connect(self.deleteLater)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def enterEvent(self, a0):
+        self.nav.leave_timer.stop()
+
+    def leaveEvent(self, a0):
+        self.nav.enter_timer.stop()
+        if self.nav.opened and not self.nav.keyboard:
+            self.nav.leave_timer.start()
+
+
+class _Rail(_Surface):
+    def paintEvent(self, a0):
+        nav = self.nav
+        painter = QPainter(self)
+        # Windows 层叠窗口的零透明像素会穿透，刻度之间也要能命中。
+        painter.fillRect(self.rect(), QColor(0, 0, 0, 1))
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        reading_slot = nav.slot_for_row(nav.reading)
+        dirty = a0.rect() if a0 is not None else self.rect()
+        first = max(0, (dirty.top() - _PAD) // _PITCH)
+        stop = min(nav.count_visible(), (dirty.bottom() - _PAD) // _PITCH + 1)
+        max_length = max(1, self.width() - 5)
+        color = QColor(nav.ink)
+        for slot in range(first, stop):
+            distance = abs(slot - nav.lens)
+            weight = max(0.0, 1 - distance / 4) ** 1.5
+            emphasis = weight * nav.progress
+            reading = slot == reading_slot
+            length = 7 + (8 * reading) * (1 - nav.progress) + 23 * emphasis
+            length = min(length, max_length)
+            color.setAlpha(round(64 + 110 * reading * (1 - nav.progress) + 185 * emphasis**3))
+            painter.setBrush(color)
+            y = _PAD + (slot + 0.5) * _PITCH
+            painter.drawRoundedRect(QRectF(0, y - 1.1, length, 2.2), 0.5, 0.5)
+            if nav.bookmark_in_slot(slot) is not None:
+                painter.drawEllipse(QRectF(2 + length, y - 1.25, 2.5, 2.5))
+
+    def row_at(self, pos):
+        slot = min(self.nav.count_visible() - 1, max(0, (pos.y() - _PAD) // _PITCH))
+        return self.nav.row_for_slot(slot)
+
+    def _point(self, pos):
+        nav = self.nav
+        if not nav.rows:
+            return
+        nav.keyboard = False
+        nav.select(self.row_at(pos))
+        if not nav.opened and not nav.enter_timer.isActive():
+            nav.enter_timer.start()
+
+    def enterEvent(self, a0):
+        super().enterEvent(a0)
+        self._point(self.mapFromGlobal(QCursor.pos()))
+
+    def mouseMoveEvent(self, a0):
+        if a0 is None:
+            return
+        event = a0
+        self._point(event.pos())
+
+    def mousePressEvent(self, a0):
+        if a0 is None:
+            return
+        event = a0
+        if event.button() == Qt.MouseButton.LeftButton:
+            if not self.nav.rows:
+                return
+            row = self.row_at(event.pos())
+            logger.debug(
+                f"[EdgeNavigator] click pos={event.pos().x()},{event.pos().y()} row={row} "
+                f"rows={len(self.nav.rows)} slots={self.nav.count_visible()} "
+                f"opened={self.nav.opened} progress={self.nav.progress:.2f} rail={self.width()}x{self.height()}"
+            )
+            # 消费点击：默认实现 ignore 会把事件继续冒泡给主窗口
+            event.accept()
+            self.nav.choose(row)
+            return
+        super().mousePressEvent(event)
+
+    def wheelEvent(self, a0):
+        if a0 is None:
+            return
+        event = a0
+        nav = self.nav
+        if not nav.rows:
+            return
+        delta = event.pixelDelta().y() / _PITCH or event.angleDelta().y() / 120
+        nav.wheel_remainder += delta
+        steps = int(nav.wheel_remainder)
+        nav.wheel_remainder -= steps
+        row = self.row_at(event.pos())
+        slot = nav.slot_for_row(row)
+        start, end = nav.slot_bounds(slot)
+        nav.select(max(start, min(end - 1, row - steps)))
+        nav.expand()
+        event.accept()
+
+
+class _BookmarkButton(QAbstractButton):
+    def __init__(self, preview: "_Preview"):
+        super().__init__(preview)
+        self.nav = preview.nav
+        self.setFixedSize(26, 26)
+        self.setCheckable(True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAccessibleName("书签")
+        self.setToolTip("切换书签")
+
+    def paintEvent(self, e):
+        nav = self.nav
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setOpacity(nav.progress)
+        if self.underMouse():
+            tint = QColor(nav.ink)
+            tint.setAlpha(18)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(tint)
+            painter.drawRoundedRect(QRectF(0, 0, 26, 26), 7, 7)
+        path = QPainterPath()
+        path.moveTo(7.5, 8)
+        path.quadTo(7.5, 6, 9.5, 6)
+        path.lineTo(16.5, 6)
+        path.quadTo(18.5, 6, 18.5, 8)
+        path.lineTo(18.5, 20)
+        path.lineTo(13, 17)
+        path.lineTo(7.5, 20)
+        path.closeSubpath()
+        painter.setPen(QPen(nav.ink if self.isChecked() else nav.secondary, 1.4))
+        painter.setBrush(nav.ink if self.isChecked() else Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+
+
+class _Preview(_Surface):
+    _wrap = (
+        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap | Qt.TextFlag.TextWrapAnywhere
+    )
+
+    def __init__(self, nav):
+        super().__init__(nav)
+        self.bookmark = _BookmarkButton(self)
+        self.bookmark.clicked.connect(nav.toggle_bookmark)
+        self.layout_key = None
+        self.title = self.body = ""
+        self._card_image = None
+
+    def prepare(self, row, width, max_height):
+        nav = self.nav
+        key = (id(row), width, max_height, nav.count_visible())
+        if key == self.layout_key:
+            return
+        self.layout_key = key
+        self._card_image = None
+        fm = QFontMetrics(nav.font())
+        title_metrics = QFontMetrics(nav.title_font)
+        self.title_height = max(26, title_metrics.height())
+        self.title = title_metrics.elidedText(row.title, Qt.TextElideMode.ElideRight, max(0, width - 64))
+        start, end = nav.slot_bounds(nav.slot_for_row(nav.current))
+        self.caption = (
+            f"第 {nav.current + 1} / {len(nav.rows)} {nav.item_unit} · 滚轮逐{nav.item_unit}浏览"
+            if end - start > 1
+            else ""
+        )
+        self.caption_height = fm.height() + 3 if self.caption else 0
+        # 预览最多三行，限制插件提供的任意长正文进入 Qt 排版的长度。
+        excerpt = row.excerpt
+        self.body = excerpt[:1024] + "…" if len(excerpt) > 1024 else excerpt
+        body_width = max(1, width - 36)
+        bounds = QRect(0, 0, body_width, 10000)
+
+        def height(text):
+            return fm.boundingRect(bounds, self._wrap, text).height() if text else 0
+
+        limit = min(fm.height() + 2 * fm.lineSpacing(), max_height - self.title_height - self.caption_height - 38)
+        if limit < fm.height():
+            self.body = ""
+        elif height(self.body) > limit:
+            lo, hi = 0, len(self.body)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if height(self.body[:mid] + "…") <= limit:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            self.body = self.body[:lo].rstrip() + "…"
+        self.resize(
+            width,
+            min(max_height, 32 + self.title_height + self.caption_height + (4 + height(self.body) if self.body else 0)),
+        )
+        self.bookmark.move(width - 42, 15)
+        self.bookmark.setChecked(row.key in nav.bookmarks)
+        self.setAccessibleName(row.title)
+        self.setAccessibleDescription(self.body)
+
+    def paintEvent(self, a0):
+        nav = self.nav
+        # 缓存当前卡片的高 DPI 栅格。移动和透明度动画只合成这一张图。
+        dpr = self.devicePixelRatioF()
+        if self._card_image is None or self._card_image.devicePixelRatioF() != dpr:
+            image = QPixmap(round(self.width() * dpr), round(self.height() * dpr))
+            image.setDevicePixelRatio(dpr)
+            image.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(image)
+            self._paint_card(painter)
+            painter.end()
+            self._card_image = image
+        painter = QPainter(self)
+        painter.setOpacity(nav.progress)
+        painter.drawPixmap(0, 0, self._card_image)
+
+    def _paint_card(self, painter):
+        nav = self.nav
+        painter.setRenderHint(QPainter.Antialiasing)
+        card = QRectF(self.rect()).adjusted(6.5, 4.5, -6.5, -8.5)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 4))
+        for spread in range(5, 0, -1):
+            painter.drawRoundedRect(card.adjusted(-spread, 2 - spread, spread, 2 + spread), 13 + spread, 13 + spread)
+        painter.setPen(nav.border)
+        painter.setBrush(nav.background)
+        painter.drawRoundedRect(card, 13, 13)
+        painter.setPen(nav.ink)
+        painter.setFont(nav.title_font)
+        painter.drawText(QRect(18, 15, self.width() - 64, self.title_height), Qt.AlignmentFlag.AlignVCenter, self.title)
+        painter.setPen(nav.secondary)
+        painter.setFont(nav.font())
+        y = 19 + self.title_height
+        if self.caption:
+            caption = QFontMetrics(nav.font()).elidedText(self.caption, Qt.TextElideMode.ElideRight, self.width() - 36)
+            painter.drawText(
+                QRect(18, y, self.width() - 36, self.caption_height), Qt.AlignmentFlag.AlignVCenter, caption
+            )
+        painter.drawText(QRect(18, y + self.caption_height, self.width() - 36, self.height()), self._wrap, self.body)
+
+    def mousePressEvent(self, a0):
+        if a0 is None:
+            return
+        event = a0
+        if event.button() == Qt.MouseButton.LeftButton and self.nav.opened:
+            self.nav.choose(self.nav.current)
+
+
+class EdgeNavigator(QWidget):
+    """附着在视口左侧的刻度导航，按可用高度分组，悬停可预览和收藏条目。"""
+
+    itemActivated = pyqtSignal(int)
+    bookmarkToggled = pyqtSignal(str, bool)
+
+    def __init__(self, viewport, *, native_overlay=False, item_unit="项", accessible_name="条目刻度"):
+        super().__init__(viewport)
+        self.viewport = viewport
+        self.native_overlay = native_overlay
+        self.item_unit = item_unit
+        self.rows = []
+        self.current = self.reading = 0
+        self.progress = self.lens = self.wheel_remainder = 0.0
+        self.opened = self.keyboard = False
+        self.surface = self.preview = None
+        self.bookmarks = set()
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName(accessible_name)
+        self.setAccessibleDescription("回车展开，方向键选择，B 切换书签")
+        self.resize(1, 1)
+        self.enter_timer = self._delay_timer(65)
+        self.leave_timer = self._delay_timer(150)
+        # 遮挡解除未必伴随激活/焦点事件（真窗探针：dialog.close() 后
+        # activeWindow 可为 None），隐藏期间靠它把浮层拉回来。
+        self.occlusion_timer = self._delay_timer(300)
+        self.occlusion_timer.timeout.connect(self._recheck_occlusion)
+        self.enter_timer.timeout.connect(self.expand)
+        self.leave_timer.timeout.connect(self._leave)
+        self.anim = QVariantAnimation(self)
+        self.anim.setEasingCurve(QEasingCurve.OutCubic)
+        self.anim.valueChanged.connect(self._frame)
+        self.anim.finished.connect(self._settled)
+        self.track = QVariantAnimation(self)
+        self.track.setDuration(115)
+        self.track.setEasingCurve(QEasingCurve.OutCubic)
+        self.track.valueChanged.connect(self._track_frame)
+        self._ancestors = []
+        self._watch_ancestors()
+        self.refresh_style()
+        self.hide()
+        app = QApplication.instance()
+        if native_overlay and isinstance(app, QApplication):
+            app.focusChanged.connect(self._on_app_focus_changed)
+
+    def _delay_timer(self, interval):
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.setInterval(interval)
+        return timer
+
+    def _watch_ancestors(self):
+        for widget in self._ancestors:
+            widget.removeEventFilter(self)
+        self._ancestors = []
+        widget = self.viewport
+        while widget is not None:
+            widget.installEventFilter(self)
+            self._ancestors.append(widget)
+            widget = widget.parentWidget() if self.native_overlay else None
+        self.panel = self._anchor_panel()
+        # QListView 等会物理移动 viewport 的所有子控件。用其同级浮层锚定可视区域。
+        area = self.viewport.parentWidget()
+        self.layer_parent = (
+            area if isinstance(area, QAbstractScrollArea) and area.viewport() is self.viewport else self.viewport
+        )
+
+    def _anchor_panel(self):
+        return self.viewport
+
+    def refresh_style(self):
+        self.setFont(get_unified_font(11))
+        self.title_font = get_unified_font(11, bold=True)
+        self.background = parse_color(Colors.CARD_BG.format(alpha=255))
+        self.ink = parse_color(Colors.TEXT_PRIMARY)
+        self.secondary = parse_color(Colors.TEXT_SECONDARY)
+        self.border = parse_color(Colors.DIVIDER_COLOR)
+        if self.preview:
+            self.preview.layout_key = None
+        self._sync()
+
+    refresh_theme = refresh_style
+
+    def set_items(self, items):
+        """替换插件条目；key、title 为字符串，excerpt 可省略。"""
+        rows = [_EdgeItem(**item) for item in items]
+        if len({row.key for row in rows}) != len(rows):
+            raise ValueError("刻度条目的 key 必须唯一")
+        self._set_rows(rows)
+
+    def _set_rows(self, previews, *, reset=False):
+        if reset or not previews:
+            self.collapse(immediate=True)
+            self.current = self.reading = 0
+            self.lens = self.wheel_remainder = 0.0
+        self.rows = previews
+        self._index_bookmarks()
+        self.reading = min(self.reading, max(0, len(previews) - 1))
+        self.current = min(self.current, max(0, len(previews) - 1))
+        if previews and self.surface is None:
+            self.surface = _Rail(self)
+            self.surface.setAccessibleName(self.accessibleName())
+            self.preview = _Preview(self)
+        if self.preview:
+            self.preview.layout_key = None
+        self._sync_lens()
+        self.setVisible(bool(previews))
+        self._sync()
+
+    def set_bookmarks(self, keys):
+        self.bookmarks = set(keys)
+        self._index_bookmarks()
+        if self.rows and self.preview and self.surface:
+            self.preview.bookmark.setChecked(self.rows[self.current].key in self.bookmarks)
+            self.surface.update()
+
+    def toggle_bookmark(self):
+        if self.opened and self.rows and self.preview and self.surface:
+            key = self.rows[self.current].key
+            self.bookmarks.symmetric_difference_update({key})
+            self._index_bookmarks()
+            checked = key in self.bookmarks
+            self.preview.bookmark.setChecked(checked)
+            self.surface.update()
+            cast(pyqtBoundSignal, self.bookmarkToggled).emit(key, checked)
+
+    def _index_bookmarks(self):
+        if not self.bookmarks:
+            self.marked_rows = []
+            return
+        self.marked_rows = [i for i, row in enumerate(self.rows) if row.key in self.bookmarks]
+
+    def bookmark_in_slot(self, slot):
+        if self.marked_rows:
+            start, end = self.slot_bounds(slot)
+            pos = bisect_left(self.marked_rows, start)
+            if pos < len(self.marked_rows) and self.marked_rows[pos] < end:
+                return self.marked_rows[pos]
+        return None
+
+    def count_visible(self):
+        # 短会话一问一线；超出可用高度才合并。区段只取决于问题数和视口高度。
+        capacity = max(1, (self.viewport.height() * 2 // 3 - 2 * _PAD) // _PITCH)
+        return min(len(self.rows), capacity)
+
+    def slot_for_row(self, row):
+        return row * self.count_visible() // max(1, len(self.rows))
+
+    def slot_bounds(self, slot):
+        count = self.count_visible()
+        n = len(self.rows)
+        return (slot * n + count - 1) // count, ((slot + 1) * n + count - 1) // count
+
+    def row_for_slot(self, slot):
+        if (self.opened or self.enter_timer.isActive()) and self.slot_for_row(self.current) == slot:
+            return self.current
+        marked = self.bookmark_in_slot(slot)
+        if marked is not None:
+            return marked
+        start, end = self.slot_bounds(slot)
+        return end - 1 if end == len(self.rows) else start
+
+    def _sync_lens(self):
+        self.track.stop()
+        self.lens = float(self.slot_for_row(self.current))
+
+    def set_reading(self, row):
+        if 0 <= row < len(self.rows) and self.reading != row:
+            old_slot = self.slot_for_row(self.reading)
+            self.reading = row
+            if not self.opened and not self.enter_timer.isActive() and self.progress == 0:
+                self._follow_reading()
+            slot = self.slot_for_row(row)
+            if self.progress < 1 and slot != old_slot and self.surface:
+                for changed in (old_slot, slot):
+                    self.surface.update(0, _PAD + changed * _PITCH, self.surface.width(), _PITCH)
+
+    def _follow_reading(self):
+        self.current = self.reading
+        self._sync_lens()
+
+    def select(self, row):
+        if not 0 <= row < len(self.rows):
+            return
+        target = float(self.slot_for_row(row))
+        tracking_target = self.track.state() == QAbstractAnimation.State.Running and self.track.endValue() == target
+        if self.current == row and (self.lens == target or tracking_target):
+            return
+        self.current = row
+        if not tracking_target:
+            self.track.stop()
+            if self.progress and target != self.lens:
+                self.track.setStartValue(self.lens)
+                self.track.setEndValue(target)
+                self.track.start()
+            else:
+                self.lens = target
+        self._sync()
+
+    def _occluded(self):
+        """应用内是否有盖在本窗口之上的对话框（模态或非模态）。
+
+        浮层是 owned 的 ``Qt.WindowType.Tool`` 原生窗口，z-order 恒在 owner 之上：
+        owner 自己弹出对话框时，不主动 hide 就会压在弹窗上面。
+        只认 ``Qt.WindowType.Dialog``：下拉 popup、Qt.WindowType.Tool 提示浮层、仍属主窗口的
+        WebEngine 子窗口都不算弹窗，不能因此隐藏刻度。
+        应用整体失焦（activeWindow() 为 None）也不在此列，浮层随 owner
+        一起被其他应用遮挡。
+        """
+        app = QApplication.instance()
+        if not isinstance(app, QApplication):
+            return False
+        active = app.activeWindow()
+        if active is None or active is self.window():
+            return False
+        return bool(active.windowFlags() & Qt.WindowType.Dialog)
+
+    def _on_app_focus_changed(self, _old, _new):
+        """对话框关闭未必让主窗口收到 WindowActivate（真窗探针实测
+        activeWindow 可为 None），焦点落回本窗口时补一次同步，避免刻度
+        停在隐藏态等用户再挪鼠标。
+        """
+        if self.surface is None or not self.surface.isHidden() or self._occluded():
+            return
+        self._sync()
+
+    def _recheck_occlusion(self):
+        """遮挡轮询：弹窗关闭后无激活事件时也能恢复刻度。"""
+        self._sync()
+
+    def _sync(self):
+        if self.surface is None or self.preview is None:
+            return
+        window = self.window()
+        if not self.isVisible() or not self.rows or window is None or window.isMinimized():
+            self.occlusion_timer.stop()
+            self.surface.hide()
+            self.preview.hide()
+            return
+        # 遮挡时也要算完几何：判据可能因弹窗/应用切换短暂成立，恢复那一刻
+        # 必须立即可用，不能把尺寸与内容留在上一次的状态。
+        occluded = self.native_overlay and self._occluded()
+        bounds = self.viewport.rect()
+        height = min(bounds.height(), 2 * _PAD + self.count_visible() * _PITCH)
+        if self.native_overlay:
+            origin = self.viewport.mapToGlobal(QPoint())
+            left = self.panel.mapToGlobal(QPoint()).x() - origin.x()
+        else:
+            origin = self.viewport.mapTo(self.layer_parent, QPoint())
+            left = 0
+        top = (bounds.height() - height) // 2
+        # 只使用面板已有留白；窄屏热区收为细条，悬停后在原位浮出。
+        idle_width = min(_RAIL_WIDTH, max(12, -left))
+        width = min(bounds.width(), round(idle_width + (_RAIL_WIDTH - idle_width) * self.progress))
+        self.surface.setGeometry(origin.x() + left, origin.y() + top, width, height)
+        if occluded:
+            self.surface.hide()
+            if not self.occlusion_timer.isActive():
+                self.occlusion_timer.start()
+        else:
+            self.occlusion_timer.stop()
+            self.surface.show()
+            self.surface.update()
+        width = min(374, bounds.width() - left - _RAIL_WIDTH)
+        if self.progress <= 0 or width < 84 or bounds.height() < 58:
+            self.preview.hide()
+            return
+        self.preview.prepare(self.rows[self.current], width, bounds.height())
+        self._move_preview()
+        if occluded:
+            self.preview.hide()
+            return
+        self.preview.show()
+        self.preview.update()
+        self.preview.bookmark.update()
+
+    def _move_preview(self):
+        if self.surface is None or self.preview is None:
+            return
+        rail = self.surface.geometry()
+        viewport_height = self.viewport.height()
+        top = (viewport_height - rail.height()) // 2
+        y = round(top + _PAD + (self.lens + 0.5) * _PITCH - self.preview.height() / 2)
+        y = max(0, min(y, viewport_height - self.preview.height()))
+        self.preview.move(rail.right() + 1, rail.top() - top + y)
+
+    def _track_frame(self, value):
+        previous = self.lens
+        self.lens = float(value)
+        if not self.surface or not self.surface.isVisible():
+            return
+        # 光标只影响前后四格，预览内容已在选中条目变化时准备好。
+        first = max(0, int(min(previous, self.lens)) - 4)
+        last = int(max(previous, self.lens)) + 4
+        self.surface.update(0, _PAD + first * _PITCH, self.surface.width(), (last - first + 1) * _PITCH)
+        if self.preview and self.preview.isVisible():
+            self._move_preview()
+
+    def _frame(self, value):
+        self.progress = float(value)
+        self._sync()
+
+    def _settled(self):
+        if not self.opened and not self.enter_timer.isActive():
+            self._follow_reading()
+            self._sync()
+
+    def _slide(self, target):
+        self.anim.stop()
+        self.anim.setStartValue(self.progress)
+        self.anim.setEndValue(target)
+        self.anim.setDuration(max(1, round(165 * abs(target - self.progress))))
+        self.anim.start()
+
+    def expand(self, keyboard=False):
+        if self.rows and self.isVisible():
+            self.keyboard = keyboard
+            self.leave_timer.stop()
+            if not self.opened:
+                self.opened = True
+                self._slide(1.0)
+
+    def collapse(self, immediate=False):
+        self.enter_timer.stop()
+        self.leave_timer.stop()
+        self.keyboard = False
+        self.opened = False
+        if immediate:
+            self.track.stop()
+            self.anim.stop()
+            self._frame(0.0)
+        elif self.progress or self.anim.state() == QAbstractAnimation.State.Running:
+            self._slide(0.0)
+
+    def _leave(self):
+        # ⚠️ geometry() 是父窗口坐标，QCursor.pos() 是全局坐标：两者直接比较时
+        # 只有主窗口恰好在屏幕 (0,0) 才成立，其余情况恒判「在外部」而提前收起。
+        cursor = QCursor.pos()
+        if not any(
+            w and w.isVisible() and QRect(w.mapToGlobal(QPoint()), w.size()).contains(cursor)
+            for w in (self.surface, self.preview)
+        ):
+            self.collapse()
+
+    def choose(self, idx):
+        if 0 <= idx < len(self.rows):
+            logger.debug(f"[EdgeNavigator] choose row={idx} rows={len(self.rows)}")
+            self.collapse()
+            cast(pyqtBoundSignal, self.itemActivated).emit(idx)
+        else:
+            logger.warning(f"[EdgeNavigator] choose ignored row={idx} rows={len(self.rows)}")
+
+    def keyPressEvent(self, a0):
+        if a0 is None:
+            return
+        event = a0
+        key = event.key()
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            if self.opened:
+                self.choose(self.current)
+            else:
+                self.select(self.reading)
+                self.expand(keyboard=True)
+        elif key == Qt.Key.Key_Escape:
+            self.collapse()
+        elif self.opened and key == Qt.Key.Key_B:
+            self.toggle_bookmark()
+        elif self.opened and key in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Home, Qt.Key.Key_End):
+            self.keyboard = True
+            self.leave_timer.stop()
+            destinations: dict[int, int] = {
+                Qt.Key.Key_Up: self.current - 1,
+                Qt.Key.Key_Down: self.current + 1,
+                Qt.Key.Key_Home: 0,
+                Qt.Key.Key_End: len(self.rows) - 1,
+            }
+            self.select(destinations[key])
+        else:
+            super().keyPressEvent(event)
+
+    def focusOutEvent(self, a0):
+        if self.keyboard:
+            self.collapse()
+        super().focusOutEvent(a0)
+
+    def showEvent(self, a0):
+        self._sync()
+
+    def hideEvent(self, a0):
+        self.collapse(immediate=True)
+        if self.surface and self.preview:
+            self.preview.hide()
+            self.surface.hide()
+
+    def eventFilter(self, a0, a1):
+        if a1 is None:
+            return False
+        obj, event = a0, a1
+        typ = event.type()
+        if typ in (QEvent.Type.WindowActivate, QEvent.Type.WindowDeactivate) and obj is self.window():
+            # 弹窗抢到激活 → 收起；弹窗关闭/主窗口重新激活 → 恢复刻度。
+            self._sync()
+        if typ in (QEvent.Type.Resize, QEvent.Type.Move, QEvent.Type.WindowStateChange, QEvent.Type.Show):
+            if typ == QEvent.Type.Resize and obj is self.viewport:
+                self._sync_lens()
+            self._sync()
+        elif typ == QEvent.Type.ParentChange:
+            self._watch_ancestors()
+            parent = self.window() if self.native_overlay else self.layer_parent
+            if self.surface and self.preview and self.surface.parentWidget() is not parent:
+                for layer in (self.surface, self.preview):
+                    if self.native_overlay:
+                        layer.setParent(parent, _WINDOW_FLAGS)
+                    else:
+                        layer.setParent(parent)
+            self._sync()
+        elif typ == QEvent.Type.Hide and self.surface and self.preview:
+            self.preview.hide()
+            self.surface.hide()
+        return False

@@ -16,6 +16,7 @@ import threading
 import time
 import uuid
 import weakref
+from bisect import bisect_left
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -84,7 +85,7 @@ from app.core import (
     get_user_round_ranges,
     group_messages_for_display,
 )
-from app.core.conversation.message_content import _is_hook_message, strip_system_reminder
+from app.core.conversation.message_content import _is_hook_message, find_turn_index, strip_system_reminder, user_turn_id
 from app.core.commands.builtin_commands import FunctionCommandHandlers
 from app.core.commands.command_manager import CommandManager, CommandType
 from app.core.modelmeta.model_capabilities import (
@@ -16507,11 +16508,14 @@ class OpenAIChatToolWindow(ToolWindow):
         appended_any = False
         for widget in unassigned:
             target_batch_idx = -1
+            turn_id = getattr(widget, "_turn_id", None) if widget.role == "user" else None
             for batch_idx in range(len(self._message_batch) - 1, -1, -1):
                 if batch_idx in assigned_batch_indices:
                     break
                 batch = self._message_batch[batch_idx]
                 if not batch:
+                    continue
+                if turn_id and user_turn_id(batch[0]) != turn_id:
                     continue
                 if batch[0].get("role") == widget.role:
                     target_batch_idx = batch_idx
@@ -16792,6 +16796,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 )
                 if user_card:
                     # 设置 message_index 用于卡片差异功能
+                    user_card._turn_id = user_turn_id(batch[0])
                     user_card._message_index = global_batch_index
                     cards.append(user_card)
                 if insert_index is not None and user_card:
@@ -16832,6 +16837,11 @@ class OpenAIChatToolWindow(ToolWindow):
                     # 消息源注入：历史消息的身份优先取自带快照，TeamMail 老数据
                     # 从内容前缀解析发送者（详见 message_identity.resolve_for_message）
                     assistant_card._source_message = batch[0]
+                    # 前缀和首次达到本轮用户数的位置紧邻所属提问。
+                    prefix = self._user_prefix_cache
+                    owner = bisect_left(prefix, round_index + 1) - 1
+                    if 0 <= owner < min(global_batch_index, len(self._message_batch)) and self._message_batch[owner]:
+                        assistant_card._turn_id = user_turn_id(self._message_batch[owner][0])
                     cards.append(assistant_card)
                     if excerpt and type(assistant_card) is MessageCard:
                         assistant_card.show_history_excerpt(excerpt)
@@ -18293,7 +18303,7 @@ class OpenAIChatToolWindow(ToolWindow):
             on_context_action=self._on_assistant_context_action,
             on_tool_diff=self._on_tool_diff_requested,
             on_open_file=self._on_open_file_requested,
-            on_card_diff=self._on_card_diff_requested,
+            on_card_diff=self._on_card_diff_clicked,
             on_save_file=self._on_save_file_requested,
             on_review=self._on_review_requested,
             on_branch=self._on_branch_from_card_requested,
@@ -18452,7 +18462,7 @@ class OpenAIChatToolWindow(ToolWindow):
         preview.update_nodes(build_node_preview_from_session(session, content_to_text, max_len=30))
         preview._session_version = version
 
-    def _scroll_to_target_node_index(self, target_index: int, target_batch_index=None):
+    def _scroll_to_target_node_index(self, target_index: int, target_batch_index=None, *, question_key=None):
         """
         滚动到指定节点索引的位置。如果目标卡片未渲染，先加载历史批次。
 
@@ -18490,6 +18500,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # 标记要滚动的目标索引，以便加载完成后使用
         self._pending_scroll_to_index = target_index
         self._pending_scroll_to_batch = target_batch_index
+        self._pending_question_key = question_key
 
         # 加载历史批次到目标位置
         self._load_history_to_index(new_start)
@@ -18553,8 +18564,15 @@ class OpenAIChatToolWindow(ToolWindow):
         self._pending_scroll_to_index = None
         self._pending_scroll_to_batch = None
 
-        # 如果 target_batch_index 未提供，从 _message_batch 查找
-        if target_batch_index is None:
+        question_key = self.__dict__.pop("_pending_question_key", None)
+        if question_key is not None:
+            target_batch_index = locate_question_batch(self._message_batch, question_key)
+            if target_batch_index is None:
+                return
+            if target_batch_index < self._visible_batch_start:
+                self._scroll_to_target_node_index(target_index, target_batch_index, question_key=question_key)
+                return
+        elif target_batch_index is None:
             target_batch_index = self._get_batch_index_from_node_index(target_index)
 
         if target_batch_index < 0:
@@ -18668,14 +18686,40 @@ class OpenAIChatToolWindow(ToolWindow):
         # 于是静默失败（真机日志 `[NodePreview] Card not found after history
         # load, index=0`：跳最前面的消息永远失败）。
         # 收进公共出口后，所有调用点自动获得重建能力。
-        self._restore_batch_ui(batch_index)
-
         card = self._find_jump_target_card(batch_index)
+        if card is None and self._restore_batch_ui(batch_index):
+            card = self._find_jump_target_card(batch_index)
+        if card is None and batch_index >= self._visible_batch_start:
+            card = self._rebuild_missing_question_card(batch_index)
         if card is None:
             return False
 
         self._start_question_card_jump(card)
         return True
+
+    def _rebuild_missing_question_card(self, batch_index):
+        """窗口内出现空洞时，在后继卡片或占位之前补回目标提问。"""
+        batch = self._message_batch[batch_index]
+        if not batch or batch[0].get("role") != "user" or self.__dict__.get("_is_virtual_recycling"):
+            return None
+        if any(
+            self._is_widget_alive(w) and self.chat_layout.indexOf(w) >= 0
+            for w in self._batch_cards[batch_index] or ()
+        ):
+            # 存活卡由回收器管理。不能覆盖其登记，否则会生成重复气泡。
+            return None
+        owners = {w: i for i, w in self._batch_placeholders.items()}
+        anchor = self.chat_layout.count()
+        for pos in range(anchor):
+            widget = self.chat_layout.itemAt(pos).widget()
+            owner = owners.get(widget, getattr(widget, "_message_index", None))
+            if isinstance(owner, int) and owner >= batch_index:
+                anchor = pos
+                break
+        # 查找已排除本轮全部存活用户卡。清除过期登记，渲染器才能按原位置建卡。
+        self._batch_cards[batch_index] = None
+        self._render_message_to_card([batch], batch_offset=batch_index, anchor_layout_index=anchor)
+        return self._find_jump_target_card(batch_index)
 
     @staticmethod
     def _reading_message_key(message):
@@ -18835,27 +18879,40 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def _find_jump_target_card(self, batch_index: int):
         """找出批次对应的 user 卡片（`_batch_cards` 优先，布局遍历兜底）。"""
-        cards = self._batch_cards[batch_index] if 0 <= batch_index < len(self._batch_cards) else None
-        if cards:
-            for candidate in cards:
-                if (
-                    self._is_widget_alive(candidate)
-                    and isinstance(candidate, MessageCard)
-                    and candidate.role == "user"
-                    and getattr(candidate, "_message_index", None) == batch_index
-                ):
-                    return candidate
+        batches = self.__dict__.get("_message_batch", ())
+        target = batches[batch_index][0] if 0 <= batch_index < len(batches) and batches[batch_index] else None
+        turn_id = user_turn_id(target)
 
-        # 回退：遍历布局（处理刚创建但尚未登记进 _batch_cards 的边界）
+        def matches(card):
+            if not isinstance(card, MessageCard) or card.role != "user" or card.isHidden():
+                return False
+            if getattr(card, "_is_welcome", False):
+                return False
+            if turn_id:
+                return getattr(card, "_turn_id", None) == turn_id
+            if getattr(card, "_turn_id", None):
+                return False
+            if getattr(card, "_message_index", None) != batch_index:
+                # 旧会话中，实时提问可能先出现，之后才同步批次。核对轮号和正文。
+                live_round = getattr(card, "_question_live_round", None)
+                return (
+                    target is not None and live_round is not None
+                    and live_round == self._get_user_round_index_for_batch_index(batch_index)
+                    and card.get_plain_text() == content_to_text(target.get("content"))
+                )
+            source = getattr(card, "_source_message", None)
+            return not source or not target or (
+                source.get("timestamp") == target.get("timestamp") and source.get("content") == target.get("content")
+            )
+
+        cards = self._batch_cards[batch_index] if 0 <= batch_index < len(self._batch_cards) else None
+        for card in cards or ():
+            if self._is_widget_alive(card) and matches(card) and self.chat_layout.indexOf(card) >= 0:
+                return card
         for i in range(self.chat_layout.count()):
             item = self.chat_layout.itemAt(i)
-            widget = item.widget() if item else None
-            if not isinstance(widget, MessageCard):
-                continue
-            if getattr(widget, "_is_welcome", False):
-                continue
-            if widget.role == "user" and getattr(widget, "_message_index", None) == batch_index:
-                return widget
+            if item and matches(card := item.widget()):
+                return card
         return None
 
     def _apply_jump_target_now(self) -> bool:
@@ -19157,56 +19214,34 @@ class OpenAIChatToolWindow(ToolWindow):
         self._last_question_edge_key = key
 
     def _jump_to_history_question(self, index: int):
-        """刻度点击 → 定位到第 index 个真实用户批次。
-
-        🐛 旧实现两段查找落空后直接 return，无日志无兜底 —— 用户表现为
-        「点击刻度没反应」。刻度按 session.messages 计行，批次由
-        `_sync_batch_structures` 在发送/流式完成时同步，两条序列一旦有一拍
-        不同步，index 就越界。未命中时先按 session 重建批次结构再试一次，
-        仍失败则留下 warning，不再是无日志黑洞。
-
-        ⚠️ 查找逻辑用局部函数而不是拆成新方法：本方法被大量
-        ``SimpleNamespace`` / ``__new__`` 桩实例直接调用（只挂了少数方法），
-        新增 self 方法会 AttributeError。
-        """
-
-        edge = getattr(self, "_question_edge", None)
+        """按提问身份定位；有分页需求时保留命中的批次。"""
+        edge = self.__dict__.get("_question_edge")
         rows = getattr(edge, "rows", None) or ()
         target_key = getattr(rows[index], "key", None) if 0 <= index < len(rows) else None
 
         def locate() -> bool:
-            # 先按刻度行 key 反查真实消息：刻度（session.messages）与展示批次
-            # （_message_batch）刷新差一拍时，按序号会稳定地跳到相邻提问。
             if target_key is not None:
-                keyed_batch = locate_question_batch(self._message_batch, target_key)
-                if keyed_batch is not None and self._locate_and_scroll_to_batch(keyed_batch):
-                    ordinal = sum(
-                        1 for batch in self._message_batch[:keyed_batch]
-                        if batch and batch[0].get("role") == "user"
-                    )
-                    if ordinal != index:
-                        logger.info(
-                            f"[QuestionEdge] row {index} 内容命中 batch {keyed_batch}，"
-                            f"序号定位会落在 batch 序 {index}（已按内容跳转）"
-                        )
-                    return True
-                logger.debug(f"[QuestionEdge] row {index} 未按内容命中，回退序号定位")
+                batch_idx = locate_question_batch(self._message_batch, target_key)
+            else:
+                users = (i for i, b in enumerate(self._message_batch) if b and b[0].get("role") == "user")
+                batch_idx = next((i for row, i in enumerate(users) if row == index), None)
+            if batch_idx is not None and self._locate_and_scroll_to_batch(batch_idx):
+                return True
 
-            # 时间线会合并连续提问，但列表逐条展示；定位使用真实用户批次。
-            users = (i for i, batch in enumerate(self._message_batch) if batch and batch[0].get("role") == "user")
-            for row, batch_idx in enumerate(users):
-                if row == index:
-                    if not self._locate_and_scroll_to_batch(batch_idx):
-                        self._scroll_to_target_node_index(index, batch_idx)
-                    return True
-
-            # 新发送的用户卡先入布局，再由消息回调补齐批次；空槽不能当历史批次跳转。
-            for pos in range(self.chat_layout.count() - 1, -1, -1):
-                card = self.chat_layout.itemAt(pos).widget()
-                if (getattr(card, "_question_live_round", None) == index
-                        and getattr(card, "role", None) == "user" and not card.isHidden()):
-                    self._start_question_card_jump(card)
-                    return True
+            # 尚未生成刻度键的实时提问，可以直接定位到布局中刚出现的用户卡。
+            if target_key is None:
+                for pos in range(self.chat_layout.count() - 1, -1, -1):
+                    card = self.chat_layout.itemAt(pos).widget()
+                    if (
+                        getattr(card, "role", None) == "user"
+                        and getattr(card, "_question_live_round", None) == index
+                        and not card.isHidden()
+                    ):
+                        self._start_question_card_jump(card)
+                        return True
+            if batch_idx is not None and batch_idx < self._visible_batch_start:
+                self._scroll_to_target_node_index(index, batch_idx, question_key=target_key)
+                return True
             return False
 
         if locate():
@@ -20119,12 +20154,24 @@ class OpenAIChatToolWindow(ToolWindow):
         # 编号必然整体偏小 → 反算出的 round_index 偏小 → 撤销删错轮、diff 统计带上更早
         # 轮次的文件改动。session.messages 是唯一权威数据源，不依赖任何 UI 簿记。
         # 两路不一致时以 session 为准并告警（保留告警以便定位簿记继续腐化的点）。
-        session_round = self._find_user_round_index_from_session(
-            session,
-            card.get_plain_text(),
-            card.timestamp,
-            getattr(card, "_source_message", None),
-        )
+        turn_id = getattr(card, "_turn_id", None)
+        if isinstance(turn_id, str) and turn_id:
+            session_round = find_turn_index(canonical_now, turn_id)
+            if session_round is None:
+                if getattr(card, "_interject_pending", False) and self._remove_interject_ghost_card(
+                    card.get_plain_text(), turn_id=turn_id
+                ):
+                    self._withdraw_interject_to_input(card)
+                    return
+                logger.warning("[UNDO] 提问已失效，无法定位撤销起点")
+                return
+        else:
+            session_round = self._find_user_round_index_from_session(
+                session,
+                card.get_plain_text(),
+                card.timestamp,
+                getattr(card, "_source_message", None),
+            )
         if session_round is not None and (session_round < 0 or session_round >= len(round_ranges_now)):
             session_round = None
 
@@ -20134,7 +20181,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
         if session_round is not None and batch_round is not None and session_round != batch_round:
             logger.warning(
-                "[UNDO] 定位分歧，以 session 文本/时间戳为准: "
+                "[UNDO] 定位分歧，以会话消息为准: "
                 f"session={session_round}, batch={batch_round}, "
                 f"message_index={card._message_index}, round_index={card._round_index}, "
                 f"rounds={len(round_ranges_now)}"
@@ -20224,6 +20271,14 @@ class OpenAIChatToolWindow(ToolWindow):
                     self._truncation_sentinel = None
                     return  # 取消撤销，什么都不做
 
+                current = self.session_manager.get_current_session()
+                if current is not session or (
+                    isinstance(turn_id, str)
+                    and find_turn_index(consolidate_messages(current.messages), turn_id) != round_index
+                ):
+                    self._truncation_sentinel = None
+                    logger.warning("[UNDO] 确认期间目标轮次发生变化，请重新选择")
+                    return
                 # 执行回滚 - 只还原选中的操作
                 selected_ops = dialog.get_selected_operations()
                 if selected_ops:
@@ -20388,6 +20443,9 @@ class OpenAIChatToolWindow(ToolWindow):
         Returns:
             round_index；无法唯一确定返回 None
         """
+        turn_id = getattr(card, "_turn_id", None)
+        if isinstance(turn_id, str) and turn_id:
+            return find_turn_index(consolidate_messages(session.messages), turn_id)
         src = getattr(card, "_source_message", None)
         if not isinstance(src, dict):
             return None
@@ -20693,6 +20751,17 @@ class OpenAIChatToolWindow(ToolWindow):
             logger.error(f"[LLMChatter] 消息内嵌 diff（round 范围）显示失败: {e}")
             return False
 
+    def _on_card_diff_clicked(self, round_index: int, message_index: int):
+        card = self.sender()
+        turn_id = getattr(card, "_turn_id", None)
+        if turn_id:
+            session = self.session_manager.get_current_session()
+            resolved = find_turn_index(consolidate_messages(session.messages), turn_id) if session else None
+            if resolved is None:
+                return
+            round_index = resolved
+        self._on_card_diff_requested(round_index, message_index)
+
     def _on_card_diff_requested(self, round_index: int, message_index: int = -1):
         """
         处理卡片级差异对比请求，汇总一次对话中所有工具调用的文件修改。
@@ -20715,19 +20784,8 @@ class OpenAIChatToolWindow(ToolWindow):
             logger.debug(f"[card-diff] round_index={round_index} out of range ({len(round_ranges)}), recomputing")
             round_index = -1
 
-        if round_index < 0 and message_index >= 0:
-            # 从 _message_batch 中的位置计算 round_index
-            computed = 0
-            for idx in range(message_index):
-                if (
-                    idx < len(self._message_batch)
-                    and self._message_batch[idx]
-                    and self._message_batch[idx][0].get("role") == "user"
-                ):
-                    computed += 1
-            if computed < len(round_ranges):
-                round_index = computed
-                logger.debug(f"[card-diff] recomputed round_index={round_index} from message_index={message_index}")
+        if round_index < 0 and 0 <= message_index < len(self._message_batch):
+            round_index = self._get_user_round_index_for_batch_index(message_index)
 
         if round_index < 0 or round_index >= len(round_ranges):
             logger.warning("[card-diff] cannot determine valid round_index")
@@ -21604,6 +21662,7 @@ class OpenAIChatToolWindow(ToolWindow):
         self._jump_token = None
         self._jump_target_card = self._jump_reading_card = None
         self._pending_scroll_to_index = self._pending_scroll_to_batch = None
+        self.__dict__.pop("_pending_question_key", None)
         self._jump_settle_left = 0
         self._jump_scroll_lock_until = 0.0
 
@@ -23135,12 +23194,14 @@ class OpenAIChatToolWindow(ToolWindow):
             self._clear_attachments()
         # 视觉模型时图片以 multimodal 注入：卡片同步预览 + session 消息打标记（恢复会话可回显）
         # hook_event 透传：TeamMail 等系统注入消息的身份按消息源解析（显示成员名而非用户名）
+        turn_id = uuid.uuid4().hex if not ephemeral else None
         user_card = self._append_user_message(
             user_text,
             scroll=not ephemeral,
             image_attachments=_image_paths or None,
             source_message={"role": "user", "content": user_text, "_hook_event": hook_event} if hook_event else None,
         )
+        user_card._turn_id = turn_id
         if ephemeral:
             # 交接自动继续：卡片占位保持 batch 结构一致，但用户不可见
             # （session 里也没有这条消息，切走再切回重建时自然消失）
@@ -23150,6 +23211,9 @@ class OpenAIChatToolWindow(ToolWindow):
             model_name=self._current_model_name,
             config_id=self._current_provider_name,
         )
+
+        if turn_id and not _is_hook_message({"content": user_text, "_hook_event": hook_event}):
+            assistant_card._turn_id = turn_id
 
         # 先设置当前卡片（必须在 send_message 之前，否则回调触发时 _current_assistant_card 为 None）
         self._current_assistant_card = assistant_card
@@ -23339,6 +23403,9 @@ class OpenAIChatToolWindow(ToolWindow):
         # 图片附件路径透传给引擎：session 消息打 _image_attachments 标记，
         # 恢复会话时渲染缩略图预览条（此前漏传导致历史加载不显示图片预览）
         engine_kwargs = {}
+        turn_id = getattr(user_card, "_turn_id", None)
+        if isinstance(turn_id, str):
+            engine_kwargs["_turn_id"] = turn_id
         if user_content is not None:
             engine_kwargs["_user_content"] = user_content
         # hook_event 透传给引擎：消息写入 session.messages 时带 _hook_event 标记
@@ -23518,6 +23585,7 @@ class OpenAIChatToolWindow(ToolWindow):
             "content": _user_content if _user_content is not None else user_text,
             "_interject": True,
             "_interject_text": user_text,
+            "_turn_id": uuid.uuid4().hex,
             "_interject_image_paths": list(image_paths),
         }
         _pending_ctx: dict = {}
@@ -23550,10 +23618,11 @@ class OpenAIChatToolWindow(ToolWindow):
                 # 取消时回收该插话（_cancel_with_stop_hook 排空队列），finalize
                 # 后可凭此标记定位并删除幽灵卡片（session 中无对应消息的卡片）。
                 card._interject_pending = True
+                card._turn_id = msg["_turn_id"]
             if self._should_follow_bottom():
                 self._scroll_to_bottom()
 
-    def _remove_interject_ghost_card(self, text: str) -> bool:
+    def _remove_interject_ghost_card(self, text: str, *, turn_id: str | None = None) -> bool:
         """删除插话被回收后遗留的幽灵用户卡片
 
         插话消息仅在 hook 队列中（尚未落库），worker 取消时被回收回填输入框；
@@ -23574,7 +23643,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 continue
             if not getattr(w, "_interject_pending", False):
                 continue
-            if w.get_plain_text() == text:
+            if w.get_plain_text() == text and (turn_id is None or getattr(w, "_turn_id", None) == turn_id):
                 target_idx = i
                 break
         if target_idx < 0:
@@ -23600,7 +23669,10 @@ class OpenAIChatToolWindow(ToolWindow):
         withdraw = getattr(backend, "withdraw_interject", None)
         if callable(withdraw):
             try:
-                withdraw(text)
+                if turn_id is None:
+                    withdraw(text)
+                else:
+                    withdraw(text, turn_id=turn_id)
             except Exception as e:
                 logger.warning(f"[Interject] 摘除队列插话失败: {e}")
         self._rebuild_batch_cards_from_layout()
@@ -23724,17 +23796,21 @@ class OpenAIChatToolWindow(ToolWindow):
                 model_name=str(llm_config.get("模型名称", "") or ""),
             )
         # 用户气泡在实际发送时才进入消息列表（排队时未显示）
-        self._append_user_message(
+        turn_id = uuid.uuid4().hex
+        user_card = self._append_user_message(
             user_text,
             image_attachments=image_paths or None,
             source_message={"role": "user", "content": user_text, "_hook_event": hook_event} if hook_event else None,
         )
+        user_card._turn_id = turn_id
         if self._should_follow_bottom():
             self._scroll_to_bottom()
         assistant_card = self._append_assistant_message(
             model_name=self._current_model_name,
             config_id=self._current_provider_name,
         )
+        if turn_id and not _is_hook_message({"content": user_text, "_hook_event": hook_event}):
+            assistant_card._turn_id = turn_id
         self._current_assistant_card = assistant_card
         self._response_start_time = time.time()
         assistant_card.start_elapsed_tracking()
@@ -23760,7 +23836,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 return
             if session and self.backend.tool_executor:
                 self.backend.set_session_context(session.session_id)
-            engine_kwargs = {}
+            engine_kwargs = {"_turn_id": turn_id}
             if _user_content is not None:
                 engine_kwargs["_user_content"] = _user_content
             # 系统注入消息（SubAgentFinished / TeamMail 等）保留身份标记，
@@ -24775,7 +24851,7 @@ class OpenAIChatToolWindow(ToolWindow):
             if call_ids is None:
                 # 流式卡、已编辑会话或布局重新归属的卡片仍从消息源定位整轮。
                 round_index = self._find_round_index_from_card_source(session, card)
-                if round_index is None:
+                if round_index is None and not isinstance(getattr(card, "_turn_id", None), str):
                     round_index = getattr(card, "_round_index", None)
                 if round_index is None or round_index < 0:
                     return
