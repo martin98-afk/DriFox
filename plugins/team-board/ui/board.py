@@ -321,7 +321,7 @@ class TeamBoard(QWidget):
             f"QPushButton#filter:checked {{ color: {c.roles[0]}; background: {c.selected}; font-weight: 600; }}"
             f"QWidget#viewFrame {{ background: {c.surface_rgba}; border: 1px solid {c.line};"
             "border-radius: 10px; }"
-            f"QTableView, QTextBrowser {{ color: {c.ink}; {font} border: none; border-radius: 10px;"
+            f"QTableView, QTextBrowser {{ background: transparent; color: {c.ink}; {font} border: none; border-radius: 10px;"
             "padding: 4px; }"
             f"QTextBrowser {{ background: {c.surface_rgba}; border: 1px solid {c.line}; }}"
             f"QToolTip {{ background: {c.ink}; color: {c.surface}; border: 0; padding: 4px 8px;"
