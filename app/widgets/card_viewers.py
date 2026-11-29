@@ -1520,6 +1520,10 @@ class CodeWebViewer(QWebEngineView):
         2. 历史卡：工具区整体折叠（#tool-section[data-collapsed=true]），
            区内所有块（含 render_mode="expand" 的无折叠态块）全不可见。
         展开对应容器时 JS 经 tool_body 通道逐块请求（见 _serve_tool_body）。
+
+        注：逐个折叠的块（场景 1）已由 ``render_tool_block`` 内部统一懒化
+        （折叠态即空壳，任何模式生效）；本属性现在只额外覆盖「整体不可见的
+        容器里的常展开块」（场景 2，render_mode="expand"）。
         """
         return self._tool_compact_mode or bool(getattr(self, "_is_history", False))
 
@@ -3758,7 +3762,9 @@ class CodeWebViewer(QWebEngineView):
                     height: 0;
                     opacity: 0;
                     overflow: hidden;
-                    will-change: height, opacity;
+                    /* height 不可合成，will-change: height 只会提示起层、每帧重绘整层；
+                       动画期间 height 由 JS 逐帧写，只有 opacity 真正走合成。 */
+                    will-change: opacity;
                     transition: height 250ms cubic-bezier(0.4, 0, 0.2, 1), opacity 200ms ease;
                 }}
                 .cm-collapsible[data-expanded="true"] .cm-collapsible__body {{
@@ -4862,21 +4868,38 @@ class CodeWebViewer(QWebEngineView):
                     const body = block.querySelector('.cm-collapsible__body');
                     if (!body) return;
 
-                    const ANIM_DURATION = 220;
+                    const ANIM_DURATION = 160;
                     const startTime = performance.now();
                     const startHeight = body.getBoundingClientRect().height;
-                    const startOpacity = expand ? 0 : 1;
-                    const endHeight = expand ? body.scrollHeight : 0;
-                    const endOpacity = expand ? 1 : 0;
+                    // 刚注入的大 body（见 _fillToolBody 的 data-body-bytes）：直接落终态，
+                    // 展开前测 scrollHeight 会为这份新内容多付一次完整布局。
+                    const bigInjected = expand && (parseInt(body.dataset.bodyBytes || '0', 10) > 60000);
+                    const endHeight = (expand && !bigInjected) ? body.scrollHeight : 0;
 
                     // 立即更新展开状态
                     syncExpandedAttrs(block, expand);
 
-                    // 阻止 CSS transition 干扰
+                    // 大块瞬时开合：height 逐帧变化会让整块内容重排（实测含 8k span
+                    // 的 diff 块展开掉到 30fps、峰值 66ms），超阈值直接落终态，
+                    // 只付一次布局（30~50ms），不做 220ms 的连续掉帧。
+                    if (bigInjected || Math.max(startHeight, endHeight) > 1200) {{
+                        body.style.transition = 'none';
+                        body.style.height = expand ? 'auto' : '0px';
+                        body.style.opacity = expand ? '1' : '0';
+                        body.style.overflow = expand ? '' : 'hidden';
+                        void body.offsetHeight;
+                        reportHeight();
+                        _collapsibleHeightReporting = false;
+                        return;
+                    }}
+
+                    // height 由下面逐帧写，CSS 的 height transition 必须让位；
+                    // opacity 交给 CSS transition：逐帧写半透明整块文本的重绘成本
+                    // 白给，视觉上也看不出差别。
                     const isCollapsing = !expand;
-                    body.style.transition = 'none';
+                    body.style.transition = 'opacity ' + ANIM_DURATION + 'ms ease';
                     body.style.height = startHeight + 'px';
-                    body.style.opacity = startOpacity;
+                    body.style.opacity = expand ? '1' : '0';
                     // 立即设置 overflow 防止内容泄漏
                     body.style.overflow = 'hidden';
 
@@ -4897,17 +4920,15 @@ class CodeWebViewer(QWebEngineView):
                         const currentHeight = isCollapsing 
                             ? startHeight * (1 - eased)  // 从 startHeight 减少到 0
                             : startHeight + (endHeight - startHeight) * eased;
-                        const currentOpacity = startOpacity + (endOpacity - startOpacity) * eased;
-
                         body.style.height = currentHeight + 'px';
-                        body.style.opacity = currentOpacity;
 
                         if (progress < 1) {{
                             window._collapsibleAnimId = requestAnimationFrame(tick);
                         }} else {{
                             // 动画结束：设置最终状态
                             body.style.height = expand ? 'auto' : '0px';
-                            body.style.opacity = endOpacity;
+                            // 交还 CSS 管辖（.cm-collapsible__body 自带 opacity transition）
+                            body.style.transition = '';
                             // 折叠后保持 overflow hidden，防止内容溢出导致文档高度波动
                             if (!expand) body.style.overflow = 'hidden';
                             else body.style.overflow = '';
@@ -4997,6 +5018,8 @@ class CodeWebViewer(QWebEngineView):
                                block.querySelector('.tool-block__body');
                     if (!body) return;
                     body.innerHTML = html;
+                    // 大 body 标记：展开前不必再测 scrollHeight（一次完整布局）。
+                    body.dataset.bodyBytes = String(html.length);
                     // 注入内容的后处理：表格滚动包裹 / 图表初始化 / svg 工具栏
                     try {{ if (window._wrapTablesIn) window._wrapTablesIn([body]); }} catch (err) {{}}
                     try {{ if (window._initEchartsIn) window._initEchartsIn([body]); }} catch (err) {{}}
