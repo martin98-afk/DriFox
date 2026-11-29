@@ -464,6 +464,14 @@ def main():
 
     _install_scrollbar_guard()
 
+    # 🖱️ 按钮点击夺焦守卫：QPushButton/QToolButton 默认带 ClickFocus，鼠标点过
+    # 就留下焦点环（浅色主题下的一圈浅蓝描边，2026-11-15 标题栏、2026-11-29
+    # 项目托盘二次复发）。应用级剥掉 ClickFocus 位，保留 TabFocus。详见
+    # app/utils/click_focus_guard.py。
+    from app.utils.click_focus_guard import install_guard as _install_click_focus_guard
+
+    _install_click_focus_guard(app)
+
     # [T24] openai 资源预导入**不**在此处启动：预热线程会与主线程随后的
     # main_widget 级联 import 争 Python import 锁，实测拖慢主线程 26%
     # （首窗就绪 1948ms → 1433ms）。现推迟到首窗就绪之后启动，见 _show_popup
