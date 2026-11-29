@@ -6176,7 +6176,7 @@ class CodeWebViewer(QWebEngineView):
                     window._prevScrollTop = document.body.scrollTop;
                     window._autoScrollTime = performance.now();
                     window._suppressScrollEvent = false;
-                    if (now - (st.reportedAt || 0) >= st.REPORT_MS) {{
+                    if (!st.buf || now - (st.reportedAt || 0) >= st.REPORT_MS) {{
                         st.reportedAt = now;
                         if (typeof reportHeightDebounced === 'function') reportHeightDebounced();
                     }}
@@ -6222,7 +6222,12 @@ class CodeWebViewer(QWebEngineView):
                     st.proseCharsPerMs = st.buf.length / st.CATCHUP_MS;
                     // 异常保险：正常指数追赶下缓冲稳态几百字符；超 2000 = 揭示链
                     // 被闸门/rAF 饥饿卡死，此时瞬时全显优于继续追。
-                    if (st.buf.length > 2000 && (!window._toolCompactMode || st.reasoning)) {{ window._v2LiveFlush(); return true; }}
+                    if (st.buf.length > 2000 && (!window._toolCompactMode || st.reasoning)) {{
+                        window._v2LiveFlush();
+                        _autoScrollStreamingBody();
+                        reportHeightDebounced();
+                        return true;
+                    }}
                     if (!st.raf) {{
                         st.last = performance.now();
                         st.raf = requestAnimationFrame(window._v2LiveStep);
@@ -9354,6 +9359,10 @@ class CodeWebViewer(QWebEngineView):
             return True
         tail = live_text[slice_to:]
         tail_html = self._v2_live_tail_html(tail, reasoning=live_reasoning)
+        if not self.__dict__.get("_has_charts", False):
+            self._mark_has_charts(seg_html)
+            if tail_html:
+                self._mark_has_charts(tail_html)
         # 降载记账对齐 DOM：本批已把 live 尾重置为 tail 的渲染结果，下一批的
         # grown 基准必须从 tail 长度起算，否则按旧全量长度算出的增长恒为负，
         # 尾部格式化会白白多等一个时间窗口。
@@ -9886,12 +9895,14 @@ class CodeWebViewer(QWebEngineView):
             return True
 
         self._height_report_pending = True
-        # [T28] 入图检测逐块短路：任一块命中标记即置位，不再 join 全量产物
-        if any(
-            "echarts-container" in b.html or "mermaid-block" in b.html or "chart-streaming" in b.html
-            for b in (*mr.content, *mr.tool)
-        ):
-            self._has_charts = True
+        # 图表标志在本卡内只置不清。历史块首次插入时已经检查，纯文字追加无需重扫。
+        if not self.__dict__.get("_has_charts", False):
+            for item in (*content_ops.items, *tool_ops.items):
+                self._mark_has_charts(item.html)
+                if self.__dict__.get("_has_charts", False):
+                    break
+            if _pending_tail:
+                self._mark_has_charts(_pending_tail)
 
         page = self.page()
         if page is None:
@@ -10015,7 +10026,9 @@ class CodeWebViewer(QWebEngineView):
         # v2 专属收尾：流式运行框去重 / 工具区显隐与 header / 工具区滚底
         if groups_js is not None:
             js.append(f"window._applyMessageGroups({groups_js},{str(self._streaming).lower()});")
-        js.append(f"if(typeof window._v2AfterPatch==='function')window._v2AfterPatch({str(self._streaming).lower()},{str(ctx.inline_groups).lower()});")
+        # 纯文字追加由逐帧揭示负责滚动和高度上报，结构补丁及富文本替换才需要整卡收尾。
+        if _has_patch_ops or force_full or groups_js is not None or _pending_tail is not None:
+            js.append(f"if(typeof window._v2AfterPatch==='function')window._v2AfterPatch({str(self._streaming).lower()},{str(ctx.inline_groups).lower()});")
         page.runJavaScript("".join(js))
         return True
 

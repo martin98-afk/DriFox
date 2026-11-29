@@ -464,14 +464,17 @@ def render_blocks(
             continue
         completed = not (ctx.streaming and active_index == idx)
         kind, key = block_key(block, ctx, completed)
-        cached = cache.get(key) if cache is not None else None
+        # 同一调用的参数预览只会被下一版或正式结果取代。复用缓存位置，DOM 仍按内容指纹更新。
+        call_id = block.get("tool_call_id") if kind == KIND_TOOL else None
+        cache_key = f"call:{call_id}" if call_id else key
+        cached = cache.get(cache_key, expected_key=key) if cache is not None else None
         if cached is not None:
             item = cached
         else:
             item = render_block(block, ctx, completed, flip_offset)
             if cache is not None and completed:
                 # 只缓存已定型块：活动块每批都变，缓存它只会挤掉真正稳定的条目
-                cache.put(key, item)
+                cache.put(cache_key, item)
         flip_offset += _count_think_blocks(item.html)
         out.append(item)
     return out

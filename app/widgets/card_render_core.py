@@ -3868,7 +3868,7 @@ _SKELETON_CACHE_MAX = 48
 # v104：两种思考流共用预览样式，移除空预览提示。
 # v105：分组只忽略与程序写入位置相同的滚动事件，同帧手动上翻可以退出跟随。
 # v106：仅在有注入工具框时去重，覆盖已折叠分组中的正式块。
-_SKELETON_CACHE_VERSION = 107
+_SKELETON_CACHE_VERSION = 108
 
 
 def _js_literal(value) -> str:

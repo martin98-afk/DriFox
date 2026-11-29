@@ -148,7 +148,8 @@ def test_compact_first_burst_reveals_only_new_message(monkeypatch):
     v._page.js_calls.clear()
     blocks[0]['text'] += '续写'
     assert v._perform_update_v2()
-    assert f'''window._v2LiveAppend('content-placeholder',"live:0","续写",false)''' in ''.join(v._page.js_calls)
+    assert '''window._v2LiveAppend('content-placeholder',"live:0","续写",false)''' in ''.join(v._page.js_calls)
+    assert "_v2AfterPatch" not in "".join(v._page.js_calls)
 
     v._page.js_calls.clear()
     v._needs_full_render = True

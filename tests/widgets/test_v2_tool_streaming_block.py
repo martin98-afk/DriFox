@@ -191,3 +191,29 @@ def test_pending_preview_keeps_result_cache_and_custom_fallback(qapp, monkeypatc
     card._content_data.append({"type": "custom", "custom_type": "test"})
     assert card._build_incremental_md() == convert(card._content_data)
     assert calls == [card._content_data]
+
+
+def test_parallel_previews_replace_cache_entries_until_results_arrive(qapp):
+    from app.widgets.render import BlockCache, RenderCtx
+    from app.widgets.render.message_render import render_message
+
+    cache = BlockCache()
+    ctx = RenderCtx(streaming=True)
+    blocks = [
+        {"type": "tool_streaming", "name": "read", "tool_call_id": cid, "preview": cid}
+        for cid in ("first", "second")
+    ]
+    first = render_message(blocks, ctx, cache=cache).content
+    for n in range(12):
+        blocks[1]["preview"] = f"更新 {n}"
+        current = render_message(blocks, ctx, cache=cache).content
+        assert current[0] is first[0] and blocks[1]["preview"] in current[1].html
+        assert len(cache) == 2
+    for i in (1, 0):
+        blocks[i] = dict(type="tool_result", name="read", tool_call_id=blocks[i]["tool_call_id"],
+                         arguments={"path": "notes.txt"}, content="ok", success=True)
+        updated = render_message(blocks, ctx, cache=cache).content
+        assert updated[i].key != current[i].key
+        assert "tool-streaming-block" not in updated[i].html
+        assert render_message(blocks, ctx, cache=cache).content[i] is updated[i]
+        assert len(cache) == 2
