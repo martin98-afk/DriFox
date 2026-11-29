@@ -268,7 +268,8 @@ def _search_impl(tool_ctx=None, **kw):
                 continue
             hit = None
             if name != _SELF_NAME and reg.has(name):
-                hit = reg.get(name).schema
+                entry = reg.get(name)
+                hit = entry.schema if entry is not None else None
             else:
                 for target in reg.list():
                     if name.lower() in [a.lower() for a in (target.aliases or [])]:

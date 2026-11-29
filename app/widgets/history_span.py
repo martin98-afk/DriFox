@@ -91,10 +91,12 @@ class HistorySpan(QWidget):
         painter.translate(0, origin)
         first = max(0, origin // self.step)
         last = min(len(self.batches), event.rect().bottom() // self.step + 1)
+        # 首行可能只露出下半段。与拆开的单条占位保持同一阅读位置。
+        visible_top = self.visibleRegion().boundingRect().top()
         for index in range(first, last):
             user, text = self._preview(index)
             row_top = index * self.step
-            top = max(row_top, self.visibleRegion().boundingRect().top()) if len(self.batches) == 1 else row_top
+            top = max(row_top, visible_top)
             box = QRect(18, top - origin + 12, max(1, self.width() - 36), max(1, row_top + self.step - top - 24))
             align = Qt.AlignRight if user else Qt.AlignLeft
             painter.drawText(box, Qt.TextWordWrap | Qt.AlignTop | align, text)

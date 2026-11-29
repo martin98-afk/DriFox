@@ -543,7 +543,8 @@ def test_drag_excerpt_cache_follows_visible_history(qtbot):
     spans.clear()
     assert cached() is None
 
-def test_history_span_paints_the_same_excerpt_far_from_its_origin(qtbot):
+@pytest.mark.parametrize("offset", [0, 108], ids=["row-start", "partially-visible-row"])
+def test_history_span_paints_the_same_excerpt_far_from_its_origin(qtbot, offset):
     from PyQt5.QtGui import QColor, QPalette
     from PyQt5.QtWidgets import QScrollArea
     from app.widgets.history_span import HistorySpan
@@ -560,7 +561,7 @@ def test_history_span_paints_the_same_excerpt_far_from_its_origin(qtbot):
         span.setPalette(palette)
         area.setWidget(span)
         area.show()
-        area.verticalScrollBar().setValue(row * 200)
+        area.verticalScrollBar().setValue(row * 200 + offset)
         return area.viewport().grab().toImage()
 
     rows = [[{"role": "assistant", "content": f"第 {i} 行：经过这里的历史摘录。"}] for i in range(2048)]

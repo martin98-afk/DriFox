@@ -52,6 +52,8 @@ def _get_shell_compressor():
         loguru.logger.warning(f"[TerminalTools] 压缩模块缺失: {plugin_path}")
         return lambda command, output: output
     spec = importlib.util.spec_from_file_location("_plugin_shell_compressor", plugin_path)
+    if spec is None or spec.loader is None:
+        return lambda command, output: output
     mod = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(mod)
@@ -82,6 +84,8 @@ def _tool_desc_loader():
         _tool_desc_module = False
         return _tool_desc_module
     spec = importlib.util.spec_from_file_location("_plugin_tool_desc", plugin_path)
+    if spec is None or spec.loader is None:
+        return None
     mod = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(mod)
@@ -399,8 +403,8 @@ class TerminalTools:
           - Git/npm 等现代工具: 输出 UTF-8
           - 使用智能解码自动选择正确编码
         """
+        tmp_script = None
         try:
-            tmp_script = None
 
             # 安全分类
             classification = classify_command(command)
@@ -441,16 +445,17 @@ class TerminalTools:
             start_time = time.time()
 
             # 使用子线程执行 communicate，避免阻塞主线程
-            result_holder = {"stdout": None, "stderr": None, "error": None}
+            stdout_bytes = b""
+            stderr_bytes = b""
+            comm_error = ""
 
             def communicate_in_thread():
                 """在子线程中执行 communicate，同时读取 stdout 和 stderr"""
+                nonlocal stdout_bytes, stderr_bytes, comm_error
                 try:
-                    stdout, stderr = process.communicate()
-                    result_holder["stdout"] = stdout
-                    result_holder["stderr"] = stderr
+                    stdout_bytes, stderr_bytes = process.communicate()
                 except Exception as e:
-                    result_holder["error"] = str(e)
+                    comm_error = str(e)
 
             comm_thread = threading.Thread(target=communicate_in_thread, daemon=True)
             comm_thread.start()
@@ -471,12 +476,8 @@ class TerminalTools:
                 return ToolResult(False, error=f"Command timeout after {elapsed:.1f}s (killed)")
 
             # 检查是否有错误
-            if result_holder["error"]:
-                return ToolResult(False, error=f"Execution error: {result_holder['error']}")
-
-            # 进程正常完成：使用智能解码
-            stdout_bytes = result_holder["stdout"] or b""
-            stderr_bytes = result_holder["stderr"] or b""
+            if comm_error:
+                return ToolResult(False, error=f"Execution error: {comm_error}")
 
             # 智能解码（自动选择 UTF-8 或 GBK）
             stdout = _smart_decode(stdout_bytes, command).rstrip("\r\n")
@@ -514,7 +515,7 @@ class TerminalTools:
         finally:
             _cleanup_script_temp(tmp_script)
 
-    def bg_start(self, command: str, cwd: str = None) -> ToolResult:
+    def bg_start(self, command: str, cwd: Optional[str] = None) -> ToolResult:
         """启动后台命令
 
         参数:
@@ -524,7 +525,7 @@ class TerminalTools:
             ToolResult
         """
         manager = BackgroundTaskManager()
-        task_id, message = manager.start(command, cwd, workspace=self.workdir)
+        task_id, message = manager.start(command, cwd or ".", workspace=self.workdir)
         if message.startswith("❌"):
             return ToolResult(False, error=message)
         return ToolResult(True, content=message)

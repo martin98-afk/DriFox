@@ -252,7 +252,7 @@ def _web_page(text, offset, size, scope, requested, cached=False):
     if offset > len(text):
         return ToolResult(False, error=f"offset 超出正文长度 {len(text)}")
     if end < len(text):
-        if len(text) <= _CACHE_CHARS:
+        if scope[0] and len(text) <= _CACHE_CHARS:
             with _pages_lock:
                 key = (*scope, digest)
                 _pages[key] = text
@@ -268,7 +268,7 @@ def _web_page(text, offset, size, scope, requested, cached=False):
 def _tinyfish_fetch(tool_ctx, url: str, fmt: str):
     """TinyFish Fetch API 抓取（真浏览器渲染，JS 动态页面可抓）。
 
-    成功返回 ToolResult；未配置 key、请求失败或结果为空返回 None（调用方回退本地实现）。
+    成功返回完整正文；未配置 key、请求失败或结果为空返回 None（调用方回退本地实现）。
     """
     key = _api_key(tool_ctx, "TINYFISH_API_KEY")
     if not key:
@@ -317,7 +317,7 @@ def _webfetch_impl(tool_ctx, **kwargs):
     if requested:
         with _pages_lock:
             cached = _pages.get((*scope, requested))
-        if cached is not None:
+        if scope[0] and cached is not None:
             return _web_page(cached, offset, max_chars, scope, requested, cached=True)
 
     # TinyFish 优先；text 无对应输出格式，直接走本地实现

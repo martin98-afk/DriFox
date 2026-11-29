@@ -27,10 +27,11 @@ $env:DRIFOX_DATA_DIR = Join-Path $env:TEMP ("drifox-manual-" + [guid]::NewGuid()
 & .\.venv\Scripts\python.exe main.py
 ```
 
-要让故障反复出现，直接跑真实窗口测试。每个 pytest 进程由 `tests/ui/conftest.py` 在导入应用前设置临时数据目录和渲染后端，初始化 QtWebEngine、共享 profile 和真实主窗口。系统组件按夹具与测试节点加载；复现特定插件时，在测试中核对它的注册项。测试窗口默认移出屏幕并保持显示。逐帧录制和帧间隔测试会把目标窗口移回可见桌面。
+要让故障反复出现，直接跑真实窗口测试。每个 pytest 进程由 `tests/ui/conftest.py` 在导入应用前设置临时数据目录和渲染后端，初始化 QtWebEngine、共享 profile 和真实主窗口。系统组件按夹具与测试节点加载；复现特定插件时，在测试中核对它的注册项。测试窗口默认移出屏幕并保持显示。测用户等待了多久，请在交互桌面设置 `DRIFOX_UI_VISIBLE=1`，让同一节点里的 WebView 真正出现在屏幕上。Qt 的 `isVisible()` 在屏外也可以是 True。一次 6,000 轮长拖实测，屏外约 160–190 ms 才观察到目标页高度就绪，移回可见桌面约 41 ms。测量时记录后端、窗口位置和是否开启了捕获。逐帧录制脚本和帧间隔测试会自行把窗口移回可见桌面。
 
 ```powershell
 $env:DRIFOX_UI_RENDER_BACKEND = 'hardware'
+$env:DRIFOX_UI_VISIBLE = '1'
 $node = 'tests/ui/test_history_first_paint.py::test_long_history_scrollbar_drag_reaches_first_round[opening]'
 & $py -m pytest -q $node
 & $py -m pytest -q tests/ui/test_history_first_paint.py::test_drag_back_into_recycled_tall_reply

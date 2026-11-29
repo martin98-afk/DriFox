@@ -20,6 +20,7 @@ import re
 from uuid import uuid4
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from itertools import islice
 from pathlib import Path
 from typing import Dict, Optional
@@ -951,32 +952,43 @@ def _glob_paths(root: Path, pattern: str):
         except ValueError:
             return
     parts = pat.parts
-    dirs_only = pattern.endswith(("/", "\\\\"))
-    if not parts or ".." in parts:
+    dirs_only = pattern.replace("\\", "/").endswith("/")
+    if not parts:
+        if pattern:
+            yield root
         return
-    seen = set()
+    if ".." in parts:
+        return
+    # 多个 ** 才可能重复到达同一状态；普通递归只缓存最近读取的目录。
+    seen = set() if parts.count("**") > 1 else None
+
+    @lru_cache(maxsize=8)
+    def entries_of(folder):
+        try:
+            return sorted(folder.iterdir(), key=lambda p: (p.name.casefold(), p.name))
+        except OSError:
+            return ()
 
     def visit(folder, index):
-        state = (folder, index)
-        if state in seen:
-            return
-        seen.add(state)
+        if seen is not None:
+            state = (folder, index)
+            if state in seen:
+                return
+            seen.add(state)
         part = parts[index]
         last = index + 1 == len(parts)
         if part == "**" and not last:
             yield from visit(folder, index + 1)
-        try:
-            entries = sorted(folder.iterdir(), key=lambda p: (p.name.casefold(), p.name))
-        except OSError:
-            return
-        for entry in entries:
+        for entry in entries_of(folder):
             if _excluded_dir(entry.name, _GREP_EXCLUDE_DIRS) or (entry.name.startswith(".") and not part.startswith(".")):
                 continue
             if not fnmatch.fnmatch(entry.name, part):
                 continue
             if last and (not dirs_only or entry.is_dir()):
                 yield entry
-            if (not last or part == "**") and entry.is_dir() and not entry.is_symlink() and not entry.is_junction():
+            if (not last or part == "**") and entry.is_dir():
+                if part == "**" and (entry.is_symlink() or entry.is_junction()):
+                    continue
                 yield from visit(entry, index if part == "**" else index + 1)
 
     yield from visit(root, 0)

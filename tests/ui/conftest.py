@@ -3,7 +3,7 @@
 
 S2 硬约束（全部融入，见各 fixture/docstring）：
 - QtWebEngineWidgets 先于 QApplication import（本模块顶部即 import）
-- 窗口一律 ``place_offscreen``（禁 showMinimized）
+- 窗口默认 ``place_offscreen``；DRIFOX_UI_VISIBLE=1 时移到可见桌面
 - 全程零 runJavaScript（渲染证据用高度回报信号 + grab 像素）
 - DRIFOX_DATA_DIR 指向临时目录（不碰用户 ~/.drifox，也不碰仓库 .drifox）
 
@@ -130,7 +130,11 @@ def ui_app(request):
     chat_window = OpenAIChatToolWindow(page)
     tm.add_window(chat_window)
     tm.show()
-    place_offscreen(tm)  # A 档：真实可见但物理出屏（禁 showMinimized）
+    if os.environ.get("DRIFOX_UI_VISIBLE") == "1":
+        tm.move(app.primaryScreen().availableGeometry().topLeft())
+        tm.raise_()
+    else:
+        place_offscreen(tm)
 
     yield {"tm": tm, "chat_window": chat_window, "app": app, "data_dir": _UI_DATA_DIR}
 
