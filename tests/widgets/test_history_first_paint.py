@@ -512,3 +512,33 @@ def test_wiring_on_uninitialized_window_does_not_raise():
     win._cancel_history_first_paint()
     win._history_first_paint_theme_changed()
     win._reveal_history_first_paint(True)
+
+
+def test_drag_excerpt_cache_follows_visible_history(qtbot):
+    from PyQt5 import sip
+    from PyQt5.QtWidgets import QWidget
+
+    from app.widgets import history_span
+
+    holder = QWidget()
+    qtbot.addWidget(holder)
+    spans = [
+        history_span.HistorySpan([[{"role": "assistant", "content": f"<think>内部</think>回复 {i}"}]], 90, holder)
+        for i in range(history_span.HistorySpan._cache_limit + 1)
+    ]
+    with mock.patch.object(history_span, "get_reply_preview", wraps=history_span.get_reply_preview) as clean:
+        for i, span in enumerate(spans):
+            assert span.excerpt(0) == (False, f"回复 {i}")
+        written = clean.call_count
+        assert spans[-1].excerpt(0) == (False, f"回复 {len(spans) - 1}")
+        assert clean.call_count == written
+        assert spans[0].excerpt(0) == (False, "回复 0")
+        assert clean.call_count == written + 1
+
+    # 聊天容器仍存活时，销毁全部占位也应归还缓存。
+    cached = holder._history_previews_ref
+    for span in spans:
+        sip.delete(span)
+    del span
+    spans.clear()
+    assert cached() is None

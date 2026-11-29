@@ -1,6 +1,8 @@
 """长会话滑块经过未挂载的消息时，直接绘制视口内的文字摘录。"""
 
+from collections import OrderedDict
 from itertools import count
+from weakref import ref
 
 from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QRect, Qt
@@ -18,45 +20,63 @@ def _excerpt_font():
 
 
 class HistorySpan(QWidget):
+    # 保存最近经过的消息，覆盖在边界往返拖动；旧行离开后可重新从 batch 提取。
+    _cache_limit = 64
+    _ids = count()
+
     def __init__(self, batches, step, parent):
         super().__init__(parent)
         self.batches = batches
         self.step = step
-        self._previews = {}
+        self._span_id = next(self._ids)
+        # 同一聊天区的占位共享上限。容器只留弱引用，最后一段释放即回收摘录。
+        previous = getattr(parent, "_history_previews_ref", None)
+        self._previews = previous() if previous is not None else None
+        if self._previews is None:
+            self._previews = OrderedDict()
+            if parent is not None:
+                parent._history_previews_ref = ref(self._previews)
         self._text_font = _excerpt_font()
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.setFocusPolicy(Qt.NoFocus)
 
     def excerpt(self, index):
-        if index not in self._previews:
-            batch = self.batches[index]
-            preview = ""
-            user = False
-            for message in batch or ():
-                role = message.get("role")
-                if role not in ("user", "assistant") or message.get("_hook_event"):
-                    continue
-                user = role == "user"
-                content = message.get("content", "")
-                if isinstance(content, list):
-                    content = next(
-                        (
-                            b["text"]
-                            for b in content
-                            if isinstance(b, dict)
-                            and b.get("type") == "text"
-                            and isinstance(b.get("text"), str)
-                            and b["text"]
-                        ),
-                        "",
-                    )
-                if isinstance(content, str) and content:
-                    excerpt = content[:480] if user else get_reply_preview(content[:1024], 480)
-                    if excerpt:
-                        preview = excerpt
-                        break
-            self._previews[index] = (user, preview)
-        return self._previews[index]
+        key = (self._span_id, index)
+        cached = self._previews.get(key)
+        if cached is not None:
+            self._previews.move_to_end(key)
+            return cached
+        batch = self.batches[index]
+        preview = ""
+        user = False
+        for message in batch or ():
+            role = message.get("role")
+            if role not in ("user", "assistant") or message.get("_hook_event"):
+                continue
+            user = role == "user"
+            content = message.get("content", "")
+            if isinstance(content, list):
+                content = next(
+                    (
+                        b["text"]
+                        for b in content
+                        if isinstance(b, dict)
+                        and b.get("type") == "text"
+                        and isinstance(b.get("text"), str)
+                        and b["text"]
+                    ),
+                    "",
+                )
+            if isinstance(content, str) and content:
+                excerpt = content[:480] if user else get_reply_preview(content[:1024], 480)
+                if excerpt:
+                    preview = excerpt
+                    break
+        result = (user, preview)
+        if len(self._previews) >= self._cache_limit:
+            self._previews.popitem(last=False)
+        self._previews[key] = result
+        return result
 
     def _preview(self, index):
         user, text = self.excerpt(index)

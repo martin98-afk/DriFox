@@ -56,7 +56,7 @@ DriFox 是一个桌面 AI 智能体工作台。它把「一支 AI 团队」装�
 
 开启助手的「项目笔记」后，从 Git 仓库子目录开始聊天会按工作树根到工作目录加载项目指令。每层优先读取 `AGENTS.override.md`，其次读取 `AGENTS.md`。正文合计最多 32 KiB。
 
-安装后可直接在聊天框问「DriFox 怎么按需使用 MCP 工具？」，助手可按需查阅随软件分发的使用手册。工作树管理页的「回合改动」支持记录、预览和按文件恢复。操作步骤见[查看和恢复回合改动](plugins/system-skills/skills/drifox-help/references/harness.md)。
+安装后可以直接在聊天框问「怎么接入自己的模型？」「如何从上次的回答分支？」或「为什么看不到团队任务板？」。也可输入 `/drifox-help` 调出随软件分发的[DriFox 使用指南](plugins/system-skills/skills/drifox-help/SKILL.md)。工作树管理页的「回合改动」支持记录、预览和按文件恢复。操作步骤见[查看和恢复回合改动](plugins/system-skills/skills/drifox-help/references/harness.md)。
 
 **上下文管理** — 8 层 tier cascade 降级链：图片剥离 → 去重 → 工具结果截断 → 超限落盘 → 参数截断 → 摘要化 → 尾保留 → LLM 压缩。阈值与开关全部可视化配置，Token 预算环形图实时反馈。
 
@@ -174,16 +174,7 @@ DriFox 是一个桌面 AI 智能体工作台。它把「一支 AI 团队」装�
 
 ### 一键恢复团队 + 历史会话
 
-`main_widget._on_team_restore_requested(run_id)`：
-
-1. 查 SQLite 收集该 run_id 全部成员会话（绕开 `_history_limit=500` 截断）
-2. 解散当前团队、关闭团队标签页
-3. 按 `agent_name` 去重（同角色多页实例各保留一条）
-4. **逐 agent 新建标签页实例 + 注入历史消息**（`history_manager.get_session_messages(session_id)`）
-5. 复用当前 `run_id`（用户期望恢复后归属原团队会话）
-6. Tab 分组按 run_id 同组
-
-恢复语义：内容恢复 + 新 `session_id`（不覆盖原历史记录）。
+在「历史会话」里找到团队条目，悬停后点「恢复团队」。DriFox 根据成员记录打开新的标签页，载入对应成员的历史消息。这次恢复拥有独立的团队运行 ID（`run_id`），每个成员页也获得新的会话 ID（`session_id`），可与其他团队并行工作。
 
 ### 派单最佳实践（来自 leader.md）
 

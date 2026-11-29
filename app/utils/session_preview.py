@@ -45,7 +45,7 @@ _REPLY_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 # 行内代码遮罩：先挖成占位符，避免代码里字面写出的 <plan>/<tool> 被当成协议块
 # 起点（会一路吞到文末，后面的正文全部丢失）。剥完再还原。
 _REPLY_TOKEN_RE = re.compile(r"\x00(\d+)\x00")
-_REPLY_TABLE_PIPE_RE = re.compile(r"\s*\|\s*")
+_REPLY_INLINE_MARKER_RE = re.compile(r"[\[*~`<]")
 _CLIP_BOUNDARY_CHARS = "。！？!?；;…"
 
 
@@ -63,14 +63,16 @@ def _flatten_markdown(text: str) -> str:
         lines.append(s)
 
     flat = " ".join(lines)
-    flat = _REPLY_IMAGE_RE.sub(" ", flat)
-    flat = _REPLY_LINK_RE.sub(r"\1", flat)
-    flat = _REPLY_BOLD_RE.sub(r"\1", flat)
-    flat = _REPLY_ITALIC_RE.sub(r"\1", flat)
-    flat = _REPLY_STRIKE_RE.sub(r"\1", flat)
-    flat = _REPLY_INLINE_CODE_RE.sub(r"\1", flat)
-    flat = _REPLY_ANY_TAG_RE.sub(" ", flat)
-    flat = _REPLY_TABLE_PIPE_RE.sub(" ", flat)
+    if _REPLY_INLINE_MARKER_RE.search(flat):
+        flat = _REPLY_IMAGE_RE.sub(" ", flat)
+        flat = _REPLY_LINK_RE.sub(r"\1", flat)
+        flat = _REPLY_BOLD_RE.sub(r"\1", flat)
+        flat = _REPLY_ITALIC_RE.sub(r"\1", flat)
+        flat = _REPLY_STRIKE_RE.sub(r"\1", flat)
+        flat = _REPLY_INLINE_CODE_RE.sub(r"\1", flat)
+        flat = _REPLY_ANY_TAG_RE.sub(" ", flat)
+    # 最后一次 split 已折叠两侧空白；逐字符替换即可保留单元格间隔。
+    flat = flat.replace("|", " ")
     return " ".join(flat.split())
 
 
@@ -106,12 +108,15 @@ def get_reply_preview(content: Any, max_len: int = 100) -> str:
         stash.append(match.group(1))
         return f"\x00{len(stash) - 1}\x00"
 
-    body = _REPLY_INLINE_CODE_RE.sub(_stash, raw)
-    # 2) 剥围栏代码块与协议块
-    body = _REPLY_FENCE_RE.sub(" ", body)
-    body = _REPLY_TILDE_FENCE_RE.sub(" ", body)
-    body = _REPLY_PROTO_BLOCK_RE.sub(" ", body)
-    body = _REPLY_ASK_BLOCK_RE.sub(" ", body)
+    body = raw
+    if "`" in body:
+        body = _REPLY_INLINE_CODE_RE.sub(_stash, body)
+        body = _REPLY_FENCE_RE.sub(" ", body)
+    if "~~~" in body:
+        body = _REPLY_TILDE_FENCE_RE.sub(" ", body)
+    if "<" in body:
+        body = _REPLY_PROTO_BLOCK_RE.sub(" ", body)
+        body = _REPLY_ASK_BLOCK_RE.sub(" ", body)
     # 3) 压平 markdown 后还原行内代码
     plain = _flatten_markdown(body)
     if stash:
