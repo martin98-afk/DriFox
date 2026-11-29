@@ -940,3 +940,18 @@ def test_concurrent_session_updates_do_not_cross_write(monkeypatch, tmp_path):
     assert a["messages"][0]["content"].startswith("A")
     assert b["messages"][0]["content"].startswith("B")
     assert a["title"] == "会话A" and b["title"] == "会话B"
+
+
+def test_open_from_storage_get_without_sqlite_helpers(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    manager = _make_manager(monkeypatch, tmp_path)
+    manager._history_loaded = True
+    sid = "session-0"
+    full = {"session_id": sid, "messages": [{"role": "user", "content": "旧记录"}]}
+    manager._session_store = SimpleNamespace(is_initialized=True, get=lambda key: full if key == sid else None)
+    manager._use_sqlite = True
+    for index in ([], [_lightweight_session(0)]):
+        manager._history_sessions = index
+        assert manager.get_session_by_session_id(sid, cache_messages=False)["messages"] == full["messages"]
+        assert manager.peek_session_messages(sid) is None

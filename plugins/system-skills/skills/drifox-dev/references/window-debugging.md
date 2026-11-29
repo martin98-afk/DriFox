@@ -39,6 +39,12 @@ $node = 'tests/ui/test_history_first_paint.py::test_long_history_scrollbar_drag_
 
 长历史用例在临时会话写入 600 轮合成问答，切入会话后向 Qt 滑块发左键按下、32 次移动和松开事件，分别停在中段和第 1 轮。`opening` 从开场拖动，`reading` 先等起始回复排版。其他参数化节点用 `& $py -m pytest --collect-only -q tests/ui/test_history_first_paint.py` 查。长回复回收用例临时拦住目标页面首次提交，先断言摘录可读，再放行页面并断言阅读偏移保持。这样即使机器很快，也能测出等待期的错误。
 
+测从磁盘首次打开时，写入并 flush 后，要用 `history.peek_session_messages(sid) is None` 确认内存里只有索引。现成的真实窗口用例延迟第一段历史的后台读取，随后点第二段，再放行第一段，分别测冷→冷和冷→缓存。用例同时核对最终活动会话、旧工具参数、思考正文及压缩状态。测打开时延要分开记录点击处理返回、目标会话实际切入和正文首次可读三个时刻。
+
+```powershell
+& $py -m pytest -q tests/ui/test_history_first_paint.py::test_cold_history_switch_keeps_last_selection
+```
+
 ## 操作与静态截屏
 
 在接收 `ui_app, qtbot, tmp_path` 的用例里，`ui_app["tm"]` 是顶层窗口，`ui_app["chat_window"]` 是聊天窗口。已有的 `tools.ui_driver` 由 fixture 启用。用 `tree(root, depth=2)` 找控件，再用 `find({"objectName": ...}, root)` 缩小查找范围。普通按钮可用 `click(widget)`，输入框可用 `type_text(widget, text)`。页面内点击可参考简洁折叠用例对 `viewer.focusProxy()` 发送鼠标事件。设置数值的 `scroll(widget, value)` 适合布置起点。复现拖滑块时要用 `_slider_rect` 和 `_slider_event` 走按住、移动、释放的完整路径。

@@ -247,3 +247,41 @@ class TestDiffStatsBatchQueue:
         win._drain_pending_diff_stats()
         assert win._update_card_diff_stats.call_count == 2
         assert win._pending_diff_stats_queue == []
+
+def test_prepared_diff_calls_follow_the_data_round_and_expire_after_edit():
+    from types import SimpleNamespace
+
+    from app.core.conversation.chat_session import ChatSession
+    from app.widgets.ui_helpers import prepare_history_display
+
+    def tool(call_id):
+        return {"role": "tool", "tool_call_id": call_id, "content": "result"}
+
+    session = ChatSession(messages=[
+        {"role": "user", "content": "q"},
+        tool("first"),
+        {"role": "user", "_hook_event": "TeamMail", "content": "<team-mail-hook>mail</team-mail-hook>"},
+        tool("second"),
+        tool("first"),
+        {"role": "user", "content": "new question"},
+        {"role": "assistant", "content": "plain reply"},
+    ])
+    prepared = prepare_history_display(session)
+    assert prepared.calls_by_batch == {1: ["first", "second"], 2: ["first", "second"]}
+    card = SimpleNamespace(role="assistant", _message_index=2, _round_index=99)
+    host = SimpleNamespace(
+        session_manager=SimpleNamespace(get_current_session=lambda: session),
+        backend=SimpleNamespace(tool_executor=True, file_recorder=True),
+        _prepared_history=prepared, _message_batch=prepared.batches,
+        _batch_cards=[None, None, [card], None, None],
+        _apply_round_diff_stats_sync=MagicMock(),
+        _find_round_index_from_card_source=MagicMock(return_value=0),
+        _get_tool_call_ids_in_round=MagicMock(return_value=["changed"]),
+    )
+    OpenAIChatToolWindow._update_card_diff_stats(host, card)
+    host._find_round_index_from_card_source.assert_not_called()
+    host._apply_round_diff_stats_sync.assert_called_with(card, session.session_id, ["first", "second"])
+    session.bump_messages_version()
+    OpenAIChatToolWindow._update_card_diff_stats(host, card)
+    host._get_tool_call_ids_in_round.assert_called_once_with(0)
+    host._apply_round_diff_stats_sync.assert_called_with(card, session.session_id, ["changed"])

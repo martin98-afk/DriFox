@@ -542,3 +542,29 @@ def test_drag_excerpt_cache_follows_visible_history(qtbot):
     del span
     spans.clear()
     assert cached() is None
+
+def test_history_span_paints_the_same_excerpt_far_from_its_origin(qtbot):
+    from PyQt5.QtGui import QColor, QPalette
+    from PyQt5.QtWidgets import QScrollArea
+    from app.widgets.history_span import HistorySpan
+
+    def grab(rows, row):
+        area = QScrollArea()
+        qtbot.addWidget(area)
+        area.resize(650, 300)
+        span = HistorySpan(rows, 200, None)
+        span.setFixedSize(600, 200 * len(rows))
+        span.setAutoFillBackground(True)
+        palette = span.palette()
+        palette.setColor(QPalette.Window, QColor("#52828c"))
+        span.setPalette(palette)
+        area.setWidget(span)
+        area.show()
+        area.verticalScrollBar().setValue(row * 200)
+        return area.viewport().grab().toImage()
+
+    rows = [[{"role": "assistant", "content": f"第 {i} 行：经过这里的历史摘录。"}] for i in range(2048)]
+    near = grab(rows[1599:1604], 1)
+    far = grab(rows, 1600)
+    assert far == near
+    assert any(near.pixel(x, y) != near.pixel(0, 0) for x in range(18, 350) for y in range(12, 52))

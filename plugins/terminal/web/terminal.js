@@ -84,6 +84,24 @@ new QWebChannel(qt.webChannelTransport, function (channel) {
     });
     const fit = new FitAddon.FitAddon();
     term.loadAddon(fit);
+    // fit 只读父元素的 border-box 宽，会把 #terminal 的左右 padding 算进可用宽，
+    // 每次推算多出半列，右端字符被 .xterm 裁掉；这里按内容区实际宽重算。
+    function fitToHost() {
+        const cell = term._core && term._core._renderService
+            ? term._core._renderService.dimensions.css.cell : null;
+        if (!cell || !cell.width || !cell.height) {
+            fit.fit();
+            return;
+        }
+        const style = getComputedStyle(host);
+        const width = host.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+        const height = host.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+        const cols = Math.max(2, Math.floor(width / cell.width));
+        const rows = Math.max(1, Math.floor(height / cell.height));
+        if (cols === term.cols && rows === term.rows) return;
+        term._core._renderService.clear();
+        term.resize(cols, rows);
+    }
     function applyAppearance() {
         const style = bridge.appearance;
         // 宿主字体可能是比例字体（macOS 系统 UI 字体），xterm 需要等宽字格。
@@ -105,18 +123,23 @@ new QWebChannel(qt.webChannelTransport, function (channel) {
     applyAppearance();
     bridge.appearanceChanged.connect(() => {
         applyAppearance();
-        fit.fit();
+        fitToHost();
     });
     term.open(host);
     attachScrollbar(term);
-    fit.fit();
+    fitToHost();
     bridge.copyRequested.connect(() => bridge.copySelection(term.getSelection()));
     bridge.pasteRequested.connect(text => term.paste(text));
     term.onData(text => bridge.input(text));
     term.onResize(size => bridge.resize(size.cols, size.rows));
     bridge.resize(term.cols, term.rows);
+    let fitTimer = 0;
     new ResizeObserver(() => {
-        if (host.clientWidth && host.clientHeight) fit.fit();
+        if (!host.clientWidth || !host.clientHeight) return;
+        // 拖动分隔条时尺寸连续变化，逐帧 resize 会让 shell 反复中断重排，
+        // 正在输出的行会按旧宽度排好后被硬折；合并成一次变更可以避开。
+        clearTimeout(fitTimer);
+        fitTimer = setTimeout(fitToHost, 120);
     }).observe(host);
     term.focus();
 

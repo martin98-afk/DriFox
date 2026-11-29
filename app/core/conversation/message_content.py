@@ -1183,7 +1183,9 @@ def truncate_messages_at(messages: List[Dict[str, Any]], index: int) -> List[Dic
     return out
 
 
-def get_user_round_ranges(messages: List[Dict[str, Any]]) -> List[tuple[int, int]]:
+def get_user_round_ranges(
+    messages: List[Dict[str, Any]], *, consolidated: bool = False
+) -> List[tuple[int, int]]:
     """
     计算每个 user round 的起止索引。
 
@@ -1198,7 +1200,7 @@ def get_user_round_ranges(messages: List[Dict[str, Any]]) -> List[tuple[int, int
     再用下一个 round 的 start 作为本 round 的 end，
     避免 hook 消息同时属于两个 round。
     """
-    canonical_messages = consolidate_messages(messages or [])
+    canonical_messages = messages if consolidated else consolidate_messages(messages or [])
     # 跳过 hook 合成消息（如 Stop block 续命注入的 user 消息），
     # 不作为 round 起点。续命回复纳入前一个真实 user round 范围，
     # 与 build_node_preview_data 的节点过滤保持一致。
@@ -1383,9 +1385,9 @@ def _is_hook_message(msg: Dict[str, Any]) -> bool:
 
 
 def group_messages_for_display(
-        messages: List[Dict[str, Any]],
+    messages: List[Dict[str, Any]], *, consolidated: bool = False
 ) -> List[List[Dict[str, Any]]]:
-    canonical_messages = consolidate_messages(messages or [])
+    canonical_messages = messages if consolidated else consolidate_messages(messages or [])
     batches: List[List[Dict[str, Any]]] = []
     current_batch: List[Dict[str, Any]] = []
 

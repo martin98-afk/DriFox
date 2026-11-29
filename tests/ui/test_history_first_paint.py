@@ -332,10 +332,17 @@ def test_cold_history_switch_keeps_last_selection(ui_app, qtbot, monkeypatch, ne
         "arguments": {"path": "历史.txt"}, "diff": "旧差异", "content": "工具结果",
     })
     first = _seed_history(chat, _make_messages(4, False), "delayed-read")
-    newer = _seed_history(chat, messages, "selected-read")
-    history._cached_session_record(first).pop("messages")
+    newer = "ui-selected-read"
+    history.save_session(
+        messages=messages, title="selected-read", session_id=newer,
+        compaction_state={"note": "已压缩"}, compaction_cache={"kept_count": 8},
+        system_prompt="历史提示",
+    )
+    history.flush()
+    history.peek_session_record(first).pop("messages")
     if not newer_is_cached:
-        history._cached_session_record(newer).pop("messages")
+        light = history.peek_session_record(newer)
+        light.update(messages=[], system_prompt=None, compaction_state={}, compaction_cache={})
     assert history.peek_session_messages(first) is None
     assert bool(history.peek_session_messages(newer)) == newer_is_cached
 
@@ -359,6 +366,9 @@ def test_cold_history_switch_keeps_last_selection(ui_app, qtbot, monkeypatch, ne
             release.set()
         current = chat.session_manager.get_current_session()
         assert current.session_id == newer
+        assert current.system_prompt == "历史提示"
+        assert current.compaction_state["note"] == "已压缩"
+        assert current.compaction_cache["kept_count"] == 8
         assert current.messages[1]["reasoning_content"] == "历史思考"
         assert current.messages[2]["arguments"] == {"path": "历史.txt"}
         assert current.messages[2]["diff"] == "旧差异"
@@ -424,6 +434,31 @@ def test_mixed_history_uses_native_text_and_renders_plugin_markup(ui_app, qtbot,
 def test_first_paint_welcome_recent_session(ui_app, qtbot):
     """欢迎卡片的最近会话经 session 动作按 ID 打开，不走历史列表入口。"""
     _run_case(ui_app, qtbot, rounds=6, long_text=False, name="welcome_recent", welcome=True)
+
+
+def test_detached_welcome_refreshes_recent_sessions_once_on_return(ui_app, qtbot, monkeypatch):
+    mw = ui_app["chat_window"]
+    _reset_to_empty_session(mw)
+    welcome = mw._get_or_create_welcome_card()
+    sid = _seed_history(mw, _make_messages(6, False), "detached-welcome")
+    mw._load_session_from_record(mw.history_manager.get_session_by_session_id(sid))
+    qtbot.waitUntil(lambda: mw._displayed_session_id == sid and welcome.isHidden())
+
+    title = "改名前"
+    calls = []
+
+    def collect():
+        calls.append(title)
+        return [{"session_id": sid, "title": title}], []
+
+    monkeypatch.setattr(mw, "_collect_welcome_sessions", collect)
+    mw._notify_history_data_changed(broadcast=False)
+    title = "改名后"
+    mw._notify_history_data_changed(broadcast=False)
+    assert calls == []
+    _reset_to_empty_session(mw)
+    shown = mw._get_or_create_welcome_card()
+    assert calls == ["改名后"] and shown._welcome_recent[0]["title"] == "改名后"
 
 
 def test_long_history_rail_latest_click_stays_on_question(ui_app, qtbot):

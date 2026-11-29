@@ -1917,41 +1917,49 @@ class HistoryManager:
                     return i
         return None
 
-    def _cached_session_record(self, session_id: str) -> Optional[Dict]:
+    def peek_session_record(self, session_id: str) -> Optional[Dict]:
+        """读取内存索引，可含完整消息；缺失时不补读正文。"""
         with self._history_lock:
             return next((s for s in self._history_sessions if s.get("session_id") == session_id), None)
 
     def peek_session_messages(self, session_id: str) -> Optional[List[Dict]]:
         """仅查当前内存记录，未命中交由聊天窗口的后台读取路径处理。"""
-        record = self._cached_session_record(session_id)
+        record = self.peek_session_record(session_id)
         return (record.get("messages") or None) if record is not None else None
 
     def get_session_by_session_id(self, session_id: str, *, cache_messages: bool = True) -> Optional[Dict]:
         """内存优先读取记录。打开聊天时由调用方持有从磁盘读取的正文，列表可继续只持有元数据。"""
         if not session_id:
             return None
-        record = self._cached_session_record(session_id)
+        record = self.peek_session_record(session_id)
         if record is not None and record.get("messages"):
             return record
         store = self._session_store
         if not store or not store.is_initialized:
             return record
-        full = store.get_session(session_id)
+        get_record = getattr(store, "get_session", None) or store.get
+        full = get_record(session_id)
         if not full:
             return record
         if record is None:
-            if not cache_messages and self._use_sqlite:
+            deep_read = getattr(store, "get_full_messages", None)
+            if not cache_messages and self._use_sqlite and callable(deep_read):
                 # 列表外的老会话沿用深读入口，保留旧版内嵌图片的落盘迁移。
-                messages = store.get_full_messages(session_id)
+                messages = deep_read(session_id)
                 if messages:
                     full["messages"] = messages
-            return full
+                return full
+            if cache_messages:
+                return full
         messages = full.get("messages", [])
-        extras = store.load_msg_extras(session_id)
+        load_extras = getattr(store, "load_msg_extras", None)
+        extras = load_extras(session_id) if callable(load_extras) else None
         if extras:
             from app.core.store.session_repository import merge_extras_into
 
             merge_extras_into(messages, extras)
+        if record is None:
+            return full
         target = record if cache_messages else dict(record)
         target["messages"] = messages
         target["message_count"] = full.get("message_count", len(messages))

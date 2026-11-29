@@ -86,13 +86,16 @@ class HistorySpan(QWidget):
         painter = QPainter(self)
         painter.setFont(self._text_font)
         painter.setPen(QColor(Colors.TEXT_PRIMARY))
-        first = max(0, event.rect().top() // self.step)
+        # 远距离拖动时行号可对应数十万像素，使用损伤区域附近的局部绘图坐标。
+        origin = event.rect().top()
+        painter.translate(0, origin)
+        first = max(0, origin // self.step)
         last = min(len(self.batches), event.rect().bottom() // self.step + 1)
         for index in range(first, last):
             user, text = self._preview(index)
             row_top = index * self.step
             top = max(row_top, self.visibleRegion().boundingRect().top()) if len(self.batches) == 1 else row_top
-            box = QRect(18, top + 12, max(1, self.width() - 36), max(1, row_top + self.step - top - 24))
+            box = QRect(18, top - origin + 12, max(1, self.width() - 36), max(1, row_top + self.step - top - 24))
             align = Qt.AlignRight if user else Qt.AlignLeft
             painter.drawText(box, Qt.TextWordWrap | Qt.AlignTop | align, text)
 

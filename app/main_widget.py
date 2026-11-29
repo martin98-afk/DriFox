@@ -12572,7 +12572,7 @@ class OpenAIChatToolWindow(ToolWindow):
         if released:
             logger.debug(f"[Memory] 已释放 {released} 个非活跃会话的消息数据")
 
-    def _display_current_session(self, *, history_first_paint: bool = False):
+    def _display_current_session(self, *, history_first_paint: bool = False, prepared_history=None):
         self._pending_history_load = None
         # 会话切换：撤销条目绑定在具体 session 上，跨会话一律失效
         # （本方法是所有会话加载路径的汇聚点，在此兜底即可覆盖全部调用方）
@@ -12629,7 +12629,14 @@ class OpenAIChatToolWindow(ToolWindow):
         # 返回 False = 未保留（keep=0 或无可保留内容）→ 走原销毁链，逐字节等价。
         if not self._keep_previous_session_tab():
             self._clear_chat_area()
-        self._message_batch = group_messages_for_display(session.messages)
+        # 项目/团队切换回调可能已替换会话或更新消息，只接收同一快照的结果。
+        if prepared_history is not None and prepared_history.matches(session):
+            self._message_batch = prepared_history.batches
+            self._prepared_history = prepared_history
+            self._update_history_questions_badge(previews=prepared_history.previews)
+        else:
+            self._prepared_history = None
+            self._message_batch = group_messages_for_display(session.messages)
         # 新会话的布局已清空。先前的占位可能已析构，或属于保留中的另一会话。
         self._batch_placeholders = {}
         self._batch_placeholder_overhead = {}
@@ -15921,7 +15928,7 @@ class OpenAIChatToolWindow(ToolWindow):
             )
         return recent_sessions, top_by_count
 
-    def _refresh_welcome_card_data(self) -> bool:
+    def _refresh_welcome_card_data(self, *, before_show=False) -> bool:
         """软更新欢迎卡片会话列表数据（缓存命中时，不销毁 QWebEngineView）
 
         会话数据变更（如其他标签页对话完成 → 广播）时，欢迎卡片 recent/top
@@ -15937,9 +15944,14 @@ class OpenAIChatToolWindow(ToolWindow):
             return False
         if not OpenAIChatToolWindow._qt_widget_alive(cached):
             return False
+        if not before_show and self._displayed_session_id is not None and cached.isHidden():
+            # 已从聊天布局摘除，等欢迎卡再次取用时再读最新列表，避免为隐藏卡创建网页。
+            cached._welcome_history_dirty = True
+            return True
         try:
             recent_sessions, top_by_count = self._collect_welcome_sessions()
             cached.refresh_welcome_data(recent_sessions, top_by_count)
+            cached._welcome_history_dirty = False
             return True
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[_refresh_welcome_card_data] soft refresh failed: {e}")
@@ -15953,7 +15965,9 @@ class OpenAIChatToolWindow(ToolWindow):
         if cached is not None:
             # 🛡️ 同上：父链存活探测，避免把悬垂 widget 重新插回布局
             if OpenAIChatToolWindow._qt_widget_alive(cached):
-                return cached
+                if not cached.__dict__.get("_welcome_history_dirty") or self._refresh_welcome_card_data(before_show=True):
+                    return cached
+                self._invalidate_welcome_card()
             self._welcome_card_cache.pop(self._window_id, None)
 
         agent = self.backend.get_agent(self._current_agent)
@@ -16090,6 +16104,9 @@ class OpenAIChatToolWindow(ToolWindow):
         prefix[0] = 0（表示"前 0 个 batch 中的 user 数量"）
         prefix 长度 = len(_message_batch) + 1
         """
+        prepared = self.__dict__.get("_prepared_history")
+        if prepared is not None and prepared.batches is not self._message_batch:
+            self._prepared_history = None
         self._user_prefix_cache = [0]
         for batch in self._message_batch:
             is_user = batch and batch[0].get("role") == "user"
@@ -17864,11 +17881,12 @@ class OpenAIChatToolWindow(ToolWindow):
 
         # 通过 session_id 获取会话消息，确保即使列表顺序变化也能加载正确的会话
         # 短会话内存命中可即时显示。上千轮即使已经在内存，规范化也会阻塞输入。
-        cached_msgs = self.history_manager.peek_session_messages(session_id)
-        if cached_msgs is not None and len(cached_msgs) < 2000:
-            title = session_record.get("title") or session_record.get("name") or "历史对话"
-            restored = create_session_from_record(session_record, cached_msgs, title)
-            self._apply_loaded_history(session_record, restored)
+        cached = self.history_manager.peek_session_record(session_id)
+        if cached and cached.get("messages") and len(cached["messages"]) < 2000:
+            record = {**session_record, **cached}
+            title = record.get("title") or record.get("name") or "历史对话"
+            restored = create_session_from_record(record, cached["messages"], title)
+            self._apply_loaded_history(record, restored)
             return
         self._kick_load_history_messages(session_record, session_id)
 
@@ -17881,10 +17899,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
         def read():
             # 历史列表只持元数据；完整记录由此次打开持有，工具参数和思考一并恢复。
-            try:
-                record = history.get_session_by_session_id(session_id, cache_messages=False)
-            except AttributeError:
-                record = None
+            record = history.get_session_by_session_id(session_id, cache_messages=False)
             if not record or not record.get("messages"):
                 # 只实现基础存储契约的插件通过 get 提供完整记录。
                 record = get_session_storage().get(session_id)
@@ -17893,7 +17908,10 @@ class OpenAIChatToolWindow(ToolWindow):
             metadata = {**session_record, **record}
             messages = metadata.pop("messages")
             title = metadata.get("title") or metadata.get("name") or "历史对话"
-            return metadata, create_session_from_record(metadata, messages, title)
+            restored = create_session_from_record(metadata, messages, title)
+            from app.widgets.ui_helpers import prepare_history_display
+
+            return metadata, restored, prepare_history_display(restored)
 
         def ready(result, error):
             if error:
@@ -17909,7 +17927,7 @@ class OpenAIChatToolWindow(ToolWindow):
         if result is not None:
             self._apply_loaded_history(*result)
 
-    def _apply_loaded_history(self, session_record: Dict, restored):
+    def _apply_loaded_history(self, session_record: Dict, restored, prepared_history=None):
         """在主线程切换会话并恢复首屏。"""
         session_id, title = restored.session_id, restored.name
         messages = restored.messages
@@ -17958,7 +17976,7 @@ class OpenAIChatToolWindow(ToolWindow):
         if _wt_svc is not None:
             _wt_svc.on_session_loaded(self, session_record)
 
-        self._display_current_session(history_first_paint=True)
+        self._display_current_session(history_first_paint=True, prepared_history=prepared_history)
         self._release_inactive_session_messages()
 
         # 会话数据变更统一通知：加载历史会话后当前会话高亮/最近列表变化
@@ -19028,7 +19046,7 @@ class OpenAIChatToolWindow(ToolWindow):
             "context_usage": getattr(session, "context_usage", 0) or 0,
         }
 
-    def _update_history_questions_badge(self):
+    def _update_history_questions_badge(self, *, previews=None):
         """按会话消息版本更新导航，悬停和动画均不扫描会话。"""
         edge = getattr(self, "_question_edge", None)
         if edge is None or _is_sip_deleted(edge):
@@ -19040,8 +19058,10 @@ class OpenAIChatToolWindow(ToolWindow):
         key = (getattr(session, "session_id", None), id(session), getattr(session, "_messages_version", None))
         if key == getattr(self, "_last_question_edge_key", None):
             return
-        messages = consolidate_messages(session.messages, owner=session) if session else []
-        edge.set_questions(question_previews(messages), key[0])
+        if previews is None:
+            messages = consolidate_messages(session.messages, owner=session) if session else []
+            previews = question_previews(messages)
+        edge.set_questions(previews, key[0])
         self._last_question_edge_key = key
 
     def _jump_to_history_question(self, index: int):
@@ -20281,7 +20301,7 @@ class OpenAIChatToolWindow(ToolWindow):
         if msg_idx is None:
             return None
 
-        for round_idx, (start, end) in enumerate(get_user_round_ranges(canonical)):
+        for round_idx, (start, end) in enumerate(get_user_round_ranges(canonical, consolidated=True)):
             if start <= msg_idx < end:
                 return round_idx
         return None
@@ -21779,8 +21799,8 @@ class OpenAIChatToolWindow(ToolWindow):
             if after is None and stop < len(self._batch_cards) and self._batch_cards[stop]:
                 after = self._batch_cards[stop][0]
             layout_index = max(0, self.chat_layout.indexOf(after)) if after is not None else 0
-            # 控制单个绘图区域的坐标范围；每段只在进入视口时绘制其可见行。
-            chunk = max(1, 24_000 // step)
+            # 每段只画损伤区域的行。按批次数分段，限制松手拆段时复制的批次引用数。
+            chunk = 2048
             for start in reversed(range(first, stop, chunk)):
                 self._insert_history_span(start, min(stop, start + chunk), step, layout_index)
         self._visible_batch_start = 0
@@ -24565,20 +24585,25 @@ class OpenAIChatToolWindow(ToolWindow):
         if not session:
             return
 
-        # 定位口径：消息源反查 > card._round_index（后者可能被虚拟滚动重编号污染，
-        # 会把撤销点之前的轮次改动算进本卡统计）
-        round_index = self._find_round_index_from_card_source(session, card)
-        if round_index is None:
-            round_index = getattr(card, "_round_index", None)
-        if round_index is None or round_index < 0:
-            return
-
-        # 检查 file_recorder 是否可用
         if not self.backend.tool_executor or not self.backend.file_recorder:
             return
-
         try:
-            call_ids = self._get_tool_call_ids_in_round(round_index)
+            prepared = self.__dict__.get("_prepared_history")
+            call_ids = None
+            if prepared is not None:
+                idx = getattr(card, "_message_index", -1)
+                if not prepared.matches(session) or prepared.batches is not self._message_batch:
+                    self._prepared_history = None
+                elif isinstance(idx, int) and 0 <= idx < len(self._batch_cards) and card in (self._batch_cards[idx] or ()):
+                    call_ids = prepared.calls_by_batch.get(idx, ())
+            if call_ids is None:
+                # 流式卡、已编辑会话或布局重新归属的卡片仍从消息源定位整轮。
+                round_index = self._find_round_index_from_card_source(session, card)
+                if round_index is None:
+                    round_index = getattr(card, "_round_index", None)
+                if round_index is None or round_index < 0:
+                    return
+                call_ids = self._get_tool_call_ids_in_round(round_index)
             if not call_ids:
                 return
         except Exception as e:
@@ -24746,6 +24771,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def _clear_pending_diff_stats(self) -> None:
         """清空待算差异统计队列（会话切换/清空聊天区/关窗时调用）。"""
+        self._prepared_history = None
         self._pending_diff_stats_queue.clear()
         self._pending_diff_stats_ids.clear()
         self._diff_stats_timer_active = False

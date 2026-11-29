@@ -16,6 +16,7 @@ UI 辅助模块 - 从 main_widget.py 提取的 UI 辅助方法
 
 import re
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, List, Optional, Tuple
 
@@ -495,6 +496,50 @@ def truncate_text(text: str, max_length: int = 300) -> str:
     if len(text) <= max_length:
         return text
     return text[:max_length] + "..."
+
+
+@dataclass(slots=True)
+class PreparedHistory:
+    session: Any
+    version: int
+    message_count: int
+    batches: list
+    previews: list
+    calls_by_batch: dict[int, list]
+
+    def matches(self, session):
+        return (
+            session is self.session
+            and session._messages_version == self.version
+            and len(session.messages) == self.message_count
+        )
+
+
+def prepare_history_display(session):
+    """从同一规范快照分组，为历史回复索引它所属整轮的工具调用。"""
+    from app.core.conversation.message_content import (
+        consolidate_messages, get_user_round_ranges, group_messages_for_display,
+    )
+    from app.widgets.question_edge_navigator import question_previews
+
+    messages = consolidate_messages(session.messages, owner=session)
+    batches = group_messages_for_display(messages, consolidated=True)
+    by_batch = {}
+    if any(msg.get("tool_calls") or msg.get("tool_call_id") for msg in messages):
+        # 同一用户轮可被隐藏的团队邮件分成多张卡。按首条消息在规范序列中的身份定位，
+        # 所有属于这轮的卡共用同一列表；虚拟滚动重建布局不会改变批次序号。
+        cards = {id(batch[0]): idx for idx, batch in enumerate(batches) if batch[0]["role"] != "user"}
+        for row, (start, end) in enumerate(get_user_round_ranges(messages, consolidated=True)):
+            ids = collect_tool_call_ids(messages, start, end)
+            if ids:
+                # 首问之前的无主回复沿用卡片原有的第 0 轮兜底。
+                for i in range(start if row else 0, end):
+                    idx = cards.get(id(messages[i]))
+                    if idx is not None:
+                        by_batch[idx] = ids
+    return PreparedHistory(
+        session, session._messages_version, len(session.messages), batches, question_previews(messages), by_batch
+    )
 
 
 def collect_tool_call_ids(messages: list, start_idx: int, end_idx: int) -> list:
@@ -1105,10 +1150,9 @@ def get_round_message_indices(session, round_index: int) -> tuple:
     Returns:
         (start_idx, end_idx) 或 (None, None)
     """
-    from app.core import consolidate_messages, get_user_round_ranges
+    from app.core import get_user_round_ranges
 
-    canonical_messages = consolidate_messages(session.messages)
-    round_ranges = get_user_round_ranges(canonical_messages)
+    round_ranges = get_user_round_ranges(session.messages)
 
     if round_index < 0 or round_index >= len(round_ranges):
         return None, None
