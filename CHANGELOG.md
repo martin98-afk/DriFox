@@ -1,9 +1,9 @@
 ## 未发布
 
 
-## [v0.7.8] - 2026-11-29 (重新发布 #2)
+## [v0.7.8] - 2026-11-29 (重新发布 #3)
 
-自 v0.7.7 以来的变更 | 提交数：60 · 文件变更：321 · +19539/-6313 | 贡献者：dingma, drifox-bot, martin98-afk
+自 v0.7.7 以来的变更 | 提交数：66 · 文件变更：366 · +22361/-7348 | 贡献者：dingma, drifox-bot, martin98-afk
 
 ### ✨ 新功能 (New Features)
 
@@ -64,6 +64,24 @@
 ### 🐛 问题修复 (Bug Fixes) · 重新发布 #2 追加
 
 - **Windows 发行版终端缺少运行时二进制** (`Drifox-release.spec` · `plugins/terminal/README.md`): 发行打包 spec 补入终端依赖的可执行文件，安装版工作台终端在 Windows 下不再因缺少二进制而启动失败；README 同步写明依赖项。
+
+### ✨ 新功能 (New Features) · 重新发布 #3 追加
+
+- **边缘导航器插件能力** (`app/widgets/edge_navigator.py` · `app/plugins/capabilities/`): 新增 `ui.widgets.edge_navigator`，插件可在消息区右缘创建带预览与书签的历史刻度；`EngineFactory` 为用户消息补 `_turn_id`，重复插话消息在队列中不再重复入列。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #3 追加
+
+- **问题刻度跳到相邻提问** (`app/widgets/question_edge_navigator.py` · `app/main_widget.py`): 点击刻度改为按「时间戳/内容指纹/出现序号」反查真实批次，刻度与展示批次刷新差一拍时不再跳到相邻提问，重复提问也能各自命中；按内容未命中时保留序号定位回退。
+- **工作台宽度丢失** (`app/widgets/tab_manager_window.py`): 工作台宽度改为按会话记忆，拖拽宽度在收起、悬停预览与窄窗口临时压缩后仍能还原；宽度未变时不再重复 `setSizes`。
+- **侧栏与工作台交互** (`app/widgets/sidebar_hover_preview.py` · `custom_title_bar.py` · `history_manager.py`): 会话列表状态、工作台可见性与侧栏折叠偏好跨窗口缩放保留，拖拽分隔条不再抖动；插件事件后输入内容与可导航回合保持不丢。
+
+### 🎨 样式改进 (Style) · 重新发布 #3 追加
+
+- **简洁模式分组对齐** (`plugins/system-message-output/ui/compact.py` · `app/widgets/render/group_dom.py` · `render_helpers.py`): 失败消息前导标点归还摘要色、只给计数与「失败」标红；工具行与思考行统一行高、内边距与竖线；展开后的分组整块补浅底，思考行不再叠出更深一档。
+
+### ⚡ 性能优化 (Performance) · 重新发布 #3 追加
+
+- **折叠工具块懒构造** (`app/widgets/render_helpers.py` · `card_viewers.py` · `card_render_core.py`): 折叠态 body 在所有模式下改为展开时经 tool_body 通道反查注入（骨架 v116），不再随整页重排重算；开合动画分档——超过 1200px 或刚注入的大 body（>60KB）直接落终态，小块 160ms 只动 height、opacity 交 CSS，`will-change` 只保留 opacity。
 
 ## [v0.7.7] - 2026-11-28 (重新发布 #7)
 
