@@ -1,9 +1,9 @@
 ## 未发布
 
 
-## [v0.7.8] - 2026-11-29 (重新发布 #4)
+## [v0.7.8] - 2026-11-29 (重新发布 #5)
 
-自 v0.7.7 以来的变更 | 提交数：67 · 文件变更：367 · +22470/-7369 | 贡献者：dingma, drifox-bot, martin98-afk
+自 v0.7.7 以来的变更 | 提交数：69 · 文件变更：371 · +22857/-7382 | 贡献者：dingma, drifox-bot, martin98-afk
 
 ### ✨ 新功能 (New Features)
 
@@ -91,6 +91,9 @@
 
 - **非 git 目录探测开销与负缓存不自愈** (`app/utils/git_worktree.py`): 新增 `_find_repo_ex` 返回 `(found, definitive)`，区分「一路向上都没有 .git」与「.git 布局解析失败」，`find_repo` 转调它、4 处既有调用零影响；`detect_git` 对确定非 git 直接返回不再起子进程（冷探测 294ms → 0.29ms），负结果 TTL 由 300s 收到 2s，`assistant_hub` 自动 `git init` 后 2s 内自愈。
 
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #5 追加
+- **WebEngine 回调内信号分发闪退** (`app/widgets/card_viewers.py`): 打包版 ACCESS_VIOLATION（RIP=QtCore.pyd+0x14C342，QMetaObject::activate → PyQt 槽代理 → READ 0x0）根因是 Chromium `javaScriptConsoleMessage` 回调栈内同步 emit 几何信号、走 Qt 连接表派发到失效 receiver。height / group_height / body_geom / inner_scrollable / card_reading 五个高频信号改为弱引用 + `sip.isdeleted` 直投 viewer（语义等同 DirectConnection、帧时序不变），Qt 信号仅保留给外部观察者；销毁前注销直投目标。新增 `tests/widgets/test_geometry_direct_dispatch.py` 锁定「page 几何信号零 Qt receiver」。
+- **底部上滚又被拽回底部** (`app/main_widget.py`): 卡片收高（`[dock-blank]` / 占位回收）会让滚动上界落到当前 value 以下，Qt 把视口钳到新上界。`_on_scroll_range_changed` 在钳位前量出收缩量，非跟随态且为单卡级收缩时用容器最小高度垫在列表尾部保住阅读位置，滚到底 / 发消息 / 切会话自动释放；新增 `[scroll-yank]` / `[scroll-shrink]` 现场日志与 `tests/widgets/test_scroll_shrink_hold.py`。
 ## [v0.7.7] - 2026-11-28 (重新发布 #7)
 
 自 v0.7.6 以来的变更 | 提交数：85 · 文件变更：675 · +42867/-19635 | 贡献者：dingma, martin98-afk, drifox-bot
@@ -485,7 +488,7 @@
 
 - **历史会话反序列化原生崩溃（orjson 兼容快赢）** (`app/core/infra/perf_jsonl.py` · `app/utils/config.py`): 读取旧会话时新版 orjson 反序列化直接触发原生崩溃；升级 orjson 3.13.0 并新增 `DRIFOX_SERDE_STDLIB` 兜底开关，一行环境变量即可退回标准库序列化路径，崩溃即时止血。
 - **壁纸内存观测读数恒 0** (`app/core/infra/rss_sampler.py`): GDI/USER 句柄读取零 ctypes 声明，伪句柄按 32 位传 64 位 API 恒失败，失败 0 被当合法读数落盘；补齐签名并增加失败判定（失败退化为不采样，不再写 0 污染判据），真实 GUI 进程读数恢复数百级。
-- **Responses API 插件化（Phase 3）**: \`/v1/responses\` 从 worker 原生通道迁入 \`system-transports/transports/openai_responses.py\`（id=\`openai_responses\`）：请求组装（input/instructions/tools/reasoning.summary/max_output_tokens）、SDK 流事件归一（reasoning/content/tool_call 三段/usage/finish）、错误映射全在插件内；worker 与子智能体统一按 \`protocol_dispatch.resolve_transport_target\` 解析 transport id，删除 \`_build_responses_kwargs\` / \`_process_responses_stream\` 与子智能体非流式 responses 实现（主程序净减约 400 行）。adapter \`protocol\` 字段补 \`responses\` 声明；SDK 新增 \`messages_to_responses_input\` / \`tools_to_responses\` 两个稳定符号。子智能体改走同一 transport + StreamEvent 聚合，不再有独立 responses 分支。
+- **Responses API 插件化（Phase 3）**: `/v1/responses` 从 worker 原生通道迁入 `system-transports/transports/openai_responses.py`（id=`openai_responses`）：请求组装（input/instructions/tools/reasoning.summary/max_output_tokens）、SDK 流事件归一（reasoning/content/tool_call 三段/usage/finish）、错误映射全在插件内；worker 与子智能体统一按 `protocol_dispatch.resolve_transport_target` 解析 transport id，删除 `_build_responses_kwargs` / `_process_responses_stream` 与子智能体非流式 responses 实现（主程序净减约 400 行）。adapter `protocol` 字段补 `responses` 声明；SDK 新增 `messages_to_responses_input` / `tools_to_responses` 两个稳定符号。子智能体改走同一 transport + StreamEvent 聚合，不再有独立 responses 分支。
 
 ### ⚡ 性能优化 (Performance)
 
