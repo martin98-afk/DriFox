@@ -63,7 +63,7 @@ $devScripts = 'plugins/system-skills/skills/drifox-dev/scripts'
 |------|--------|
 | `architecture.md` | 看架构 / 目录 / 插件化契约 / 定位文件 |
 | `rendering-pipeline.md` | 消息渲染、流式、滚动、WebView、骨架屏、图表 |
-| [window-debugging.md](references/window-debugging.md) | 隔离启动 / 窗口截图与录像 / 手势回放 / 输入与合成帧 / 内存对照 |
+| [window-debugging.md](references/window-debugging.md) | 隔离启动 / 窗口截图与录像 / 手势回放 / 输入与合成帧 / 静置 CPU 与内存对照 |
 | `perf-playbook.md` | 卡顿 / 内存 / 崩溃 / 线程与 Qt 生命周期 / 性能基线 |
 | `known-pitfalls.md` | 开工前扫一眼同类坑；收工后往里加 |
 | `dev-ui.md` | 通用 UI / 卡片 / 主题 / 设置项 |

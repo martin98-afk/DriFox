@@ -7,7 +7,7 @@ from weakref import ref
 from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QRect, Qt
 from PyQt5.QtGui import QColor, QFont, QPainter, QPalette
-from PyQt5.QtWidgets import QWidget
+from PyQt5.QtWidgets import QAbstractScrollArea, QWidget
 
 from app.utils.design_tokens import Colors, _rgba_to_qcolor, chat_font_family, opaque_surface_color, scale_font_size
 from app.utils.session_preview import get_reply_preview
@@ -29,6 +29,8 @@ class HistorySpan(QWidget):
         self.batches = batches
         self.step = step
         self._span_id = next(self._ids)
+        self._scroll_bar = None
+        self._visible_top = 0
         # 同一聊天区的占位共享上限。容器只留弱引用，最后一段释放即回收摘录。
         previous = getattr(parent, "_history_previews_ref", None)
         self._previews = previous() if previous is not None else None
@@ -82,7 +84,32 @@ class HistorySpan(QWidget):
         user, text = self.excerpt(index)
         return user, text or ("用户消息" if user else "消息详情")
 
+    def _refresh_clipped_row(self):
+        visible = self.visibleRegion().boundingRect()
+        if visible.isEmpty():
+            self._scroll_bar.valueChanged.disconnect(self._refresh_clipped_row)
+            self._scroll_bar = None
+            return
+        previous, self._visible_top = self._visible_top, visible.top()
+        if previous == self._visible_top or abs(previous - self._visible_top) >= self._scroll_bar.pageStep():
+            return
+        # 小步滚动时 Qt 会平移旧像素。只使旧、新上沿所在行的可见部分失效。
+        for row in {previous // self.step, self._visible_top // self.step}:
+            damage = QRect(0, row * self.step, self.width(), self.step).intersected(visible)
+            if not damage.isEmpty():
+                self.update(damage)
+
     def paintEvent(self, event):
+        visible_top = self.visibleRegion().boundingRect().top()
+        if self._scroll_bar is None:
+            ancestor = self.parentWidget()
+            while ancestor is not None and not isinstance(ancestor, QAbstractScrollArea):
+                ancestor = ancestor.parentWidget()
+            if ancestor is not None:
+                # 仅已绘制的占位监听滚动，离屏时解除，数量随视口而非历史轮数增长。
+                self._scroll_bar = ancestor.verticalScrollBar()
+                self._visible_top = visible_top
+                self._scroll_bar.valueChanged.connect(self._refresh_clipped_row)
         painter = QPainter(self)
         painter.setFont(self._text_font)
         painter.setPen(QColor(Colors.TEXT_PRIMARY))
@@ -92,7 +119,6 @@ class HistorySpan(QWidget):
         first = max(0, origin // self.step)
         last = min(len(self.batches), event.rect().bottom() // self.step + 1)
         # 首行可能只露出下半段。与拆开的单条占位保持同一阅读位置。
-        visible_top = self.visibleRegion().boundingRect().top()
         for index in range(first, last):
             user, text = self._preview(index)
             row_top = index * self.step

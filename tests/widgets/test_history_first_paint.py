@@ -571,6 +571,34 @@ def test_history_span_paints_the_same_excerpt_far_from_its_origin(qtbot, offset)
     assert any(near.pixel(x, y) != near.pixel(0, 0) for x in range(18, 350) for y in range(12, 52))
 
 
+def test_small_scroll_repaints_clipped_preview_in_the_visible_row(qtbot):
+    from PyQt5.QtWidgets import QScrollArea
+    from app.widgets.history_span import HistorySpan
+
+    painted = []
+
+    class ObservedSpan(HistorySpan):
+        def paintEvent(self, event):
+            painted.append(event.rect())
+            super().paintEvent(event)
+
+    area = QScrollArea()
+    qtbot.addWidget(area)
+    area.resize(650, 300)
+    span = ObservedSpan([[{"role": "assistant", "content": "仍在阅读的回复"}]] * 12, 200, None)
+    span.setAutoFillBackground(True)  # 复现 Qt 小步滚动时平移旧像素、只画新露出区域。
+    span.setFixedSize(600, 2400)
+    area.setWidget(span)
+    area.show()
+    bar = area.verticalScrollBar()
+    bar.setValue(800)
+    qtbot.waitUntil(lambda: any(rect.contains(24, 820) for rect in painted))
+    for value in (816, 848, 908, 880):
+        painted.clear()
+        bar.setValue(value)
+        qtbot.waitUntil(lambda: any(rect.contains(24, value + 20) for rect in painted))
+
+
 def test_settled_bottom_reveal_requires_two_matching_complete_samples(qtbot, clock):
     host = _Host()
     gate = _make_gate(qtbot, host)

@@ -48,6 +48,7 @@ from .trace_models import (
     is_real_user_message,
     message_label,
     message_source,
+    preview_text,
     tool_arg_summary,
     truncate,
 )
@@ -703,7 +704,7 @@ class TraceCollector(QObject):
                 # 没有 elapsed_ms 的历史消息宁可无耗时（— / span 语义），
                 # 也不展示必然错误的值。_streams 仍保留给 tail 防重入用。
                 remember_calls(msg)
-                preview = truncate(raw_text, 140) if raw_text.strip() else ""
+                preview = preview_text(raw_text, 140) if raw_text.strip() else ""
                 if not preview and msg.get("tool_calls"):
                     names = []
                     try:
@@ -717,7 +718,7 @@ class TraceCollector(QObject):
                 if not preview:
                     preview = "（空）"
             else:
-                preview = truncate(raw_text, 140)
+                preview = preview_text(raw_text, 140)
 
             # 轮次号取预计算结果（前置 hook 已归入其后的 user 那一轮）
             rec_turn = turn_of[i] if i < len(turn_of) else turn
@@ -776,7 +777,7 @@ class TraceCollector(QObject):
                 TraceRecord(
                     kind=EntryKind.SYSTEM,
                     label="System Prompt",
-                    preview=truncate(system_prompt, 140) if system_prompt else "（无系统提示词 · 可查看 Tools Schema）",
+                    preview=preview_text(system_prompt, 140) if system_prompt else "（无系统提示词 · 可查看 Tools Schema）",
                     raw=system_prompt,
                     source="session.system_prompt",
                     start_ts=head_ts,

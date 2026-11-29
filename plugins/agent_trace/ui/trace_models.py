@@ -470,6 +470,34 @@ def truncate(text: str, max_chars: int = 120) -> str:
     return head[: max_chars - 1] + "…"
 
 
+# 预览里剥掉的 XML 包裹标签（``<coding_contract>`` / ``<system-reminder>``）。
+# 只认合法标签形态：字母/下划线开头的 tag 名、属性不跨行 —— 正文里的比较
+# 运算（``a < b``）与数学表达式不含空格后的 tag 名，不会被误剥。
+_PREVIEW_TAG_RE = re.compile(r"</?[A-Za-z_][\w\-:.]*(?:\s[^<>\n]*)?/?>")
+
+
+def preview_text(text: str, max_chars: int = 140) -> str:
+    """列表预览文案：剥掉 XML 标签后取首个非空行。
+
+    SYSTEM / HOOK 消息首行往往就是 ``<coding_contract>`` / ``<system-reminder>``
+    这类包裹标签，直接截首行等于整行只有标签，正文一个字都看不到。这里只处理
+    **预览层**（``raw`` 保持原文，详情面板照旧展示全文）。剥完没有正文时回退
+    原文首行，避免预览整个变空。
+    """
+    if not text:
+        return "（空）"
+    cleaned = _PREVIEW_TAG_RE.sub("", text)
+    head = ""
+    for line in cleaned.splitlines():
+        candidate = line.strip()
+        if candidate:
+            head = candidate
+            break
+    if not head:
+        return truncate(text, max_chars)
+    return truncate(head, max_chars)
+
+
 # 主参数优先级：工具名 → 依次尝试的键。取第一个命中的键作为行内摘要。
 # 目的：列表 Name 列现在直接甩整段 JSON（``bash {"command": "cd /d ...``），
 # 关键信息（命令 / 文件路径 / 检索式）被参数名和引号挤到右边看不见。

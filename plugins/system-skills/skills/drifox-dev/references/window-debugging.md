@@ -8,6 +8,7 @@
 | 思考分组折叠时是否挪动阅读位置 | `tests/ui/test_compact_group_scroll.py` | 点击真实网页标题后，它在视口中的位置 |
 | 用户实际看到白帧、旧正文或叠字 | 本技能的 `scripts/record_ui.py` | 目标窗口 HWND 的 PNG 序列及时间轴 |
 | 拖动时输入堵了还是画面跟不上 | `tests/ui/test_scroll_frame_pacing.py` | 输入排队分位数、正文变化帧间隔、位移 |
+| 停在一条回复上时，主程序和网页分别占了多少 CPU | `tests/ui/test_history_idle_cpu.py` | 两段静置区间内各 PID 消耗的 CPU 时间 |
 | 内存涨在哪里 | `tools.ui_driver.memory()`、`scripts/mem_track.py` | 主进程私有提交、工作集、WebEngine 子进程 RSS 和进程数分别记录 |
 
 ## 启动和造数据
@@ -20,7 +21,7 @@ $env:PYTHONIOENCODING = 'utf-8'
 & $py -V
 ```
 
-手动试界面时，在独立的 PowerShell 窗口执行下列两行，关闭测试应用后退出该终端。配置、合成历史以及自动创建的默认项目工作区随这次启动隔离。手动选择已有项目根目录时，文件操作仍指向所选目录。如果启用了单实例，二次启动可能唤起已有窗口，源码入口见 `main.py` 的 `SingleInstanceGuard`。
+手动试界面时，在独立的 PowerShell 窗口执行下列两行，关闭测试应用后退出该终端。配置、合成历史以及自动创建的默认项目工作区随这次启动隔离。手动选择已有项目根目录时，文件操作仍指向所选目录。新数据目录的 `General.EnableSingleInstance` 默认关闭，可以与日常使用的窗口并存。复用已有测试配置时先核对这个值，开启后再次启动可能唤起已有窗口。
 
 ```powershell
 $env:DRIFOX_DATA_DIR = Join-Path $env:TEMP ("drifox-manual-" + [guid]::NewGuid())
@@ -57,6 +58,12 @@ $node = 'tests/ui/test_history_first_paint.py::test_long_history_scrollbar_drag_
 
 ```powershell
 & $py -m pytest -q tests/widgets/test_message_card_streaming_line_stats.py tests/widgets/test_message_card_think_streaming_leak.py tests/widgets/test_stream_diff_pending_tool_gate.py
+```
+
+复查工具折叠时，还要走工具消息自己的入口。以下三个节点分别覆盖简洁模式的默认折叠、流式结束后首次出现工具，以及回收历史卡时摘录是否泄漏折叠的工具和思考内容。上面的实窗录像覆盖思考标题的位置变化；要比对工具动画的画面，在实窗用例中送入同一组工具消息并点击工具标题，再用录制脚本回放。
+
+```powershell
+& $py -m pytest -q tests/widgets/test_message_card_compact_perf.py::test_compact_tool_block_uses_collapsed_default tests/widgets/test_tool_section_split_counts.py::test_first_tool_after_finish_uses_collapsed_section tests/widgets/test_main_widget_scroll_anchor.py::test_recycled_batch_preview_respects_folded_tool_and_thought
 ```
 
 ## 操作与静态截屏
@@ -139,13 +146,27 @@ if ($traceExit -ne 0) { throw "回放失败，退出码 $traceExit，完整日�
 
 确认输出含 6,000 轮、非零位移、正文变化帧数及 pytest 的通过摘要。缺少捕获依赖或没有交互桌面时 pytest 可报告 skipped 并返回 0。只看到输入延迟或帧统计时，继续查测试退出阶段。临时计时探针应在采样后撤销方法替换、断开信号。真实窗口夹具在 QApplication 和共享 WebEngine profile 存活时执行窗口清理并派发延迟删除事件。保存完整日志后再筛选计时行，便于分辨打开时断言失败与关闭窗口期间的原生异常。
 
-验证超长占位控件的绘制时，在近端和远端放入相同文字、配色与视口。先确认参考截图确实有文字像素，再比较两帧。本仓库的远坐标守卫可单独运行：
+验证超长占位控件的绘制时，在近端和远端放入相同文字、配色与视口。先确认参考截图确实有文字像素，再比较两帧。还要在同一行内多次小幅上下滚动，用 WGC 核对视口上沿。Qt 的 `grab()` 会触发重绘，而桌面可能仍在平移上一次留下的像素。第二条用例等待实际 Paint 事件覆盖摘录所在区域。
 
 ```powershell
 & $py -m pytest -q tests/widgets/test_history_first_paint.py::test_history_span_paints_the_same_excerpt_far_from_its_origin
+& $py -m pytest -q tests/widgets/test_history_first_paint.py::test_small_scroll_repaints_clipped_preview_in_the_visible_row
 ```
 
 比较修改前后时固定会话内容、窗口大小、DPI、主题、手势和是否已完成首屏排版。可用两个版本或已有功能开关，按旧、新、新、旧交错启动独立进程，冷页和池命中分别记录。对读者最有意义的结果通常是滑块到哪一轮、松手后偏移多少像素、多久能读到文字、正文出现前有没有闪过别的轮次。记录到 `docs/perf/perf-ledger.md` 时附上样本、口径、复现节点和未验证的平台或主题。
+
+### 静置 CPU 与内存
+
+在交互桌面的新进程打开 600 轮合成富文本历史，等末条回复的 WebView 和高度都就绪。以下用例先测空会话，打开历史后再测连续两个 6.5 秒区间。采样期间 Qt 事件循环自然等待，保持窗口可见，鼠标停在窗外。
+
+```powershell
+$env:QT_QPA_PLATFORM = 'windows'
+$env:DRIFOX_UI_VISIBLE = '1'
+$env:DRIFOX_UI_RENDER_BACKEND = 'hardware'
+& $py -m pytest -q -s tests/ui/test_history_idle_cpu.py
+```
+
+日志中 `[idle-cpu]` 按 PID 列出主进程及其 WebEngine 子进程。每个百分比用用户态与内核态 CPU 秒数增量除以实际经过的秒数计算，一个逻辑核满载为 100%。期间新建或退出的进程单独标记。短窗口显示 0.00% 时，结合采样分辨率解读。第一段可包含启动后延迟任务；若后续区间仍有持续占用，再查对应进程。窗口对象树的活动 QTimer 周期只覆盖 Qt 子对象，网页脚本和后台线程要分别观测。做 CPU 基线时单独跑这个节点，录像与 profiler 留给另一次复现。
 
 内存可在同一测试场景的「打开」「连续拖动」「静置回收」各调用一次 `tools.ui_driver.memory()`，分别比较 `main_private_mb`、`main_ws_mb`、`webengine_rss_mb` 与 `webengine_count`。查指定进程的曲线，传入实际 PID，例如 `& $py scripts/mem_track.py --pid 12345 --duration 30 --output "$clip/memory.json"`。不传 PID 时测量的是采样脚本自身。`scripts/measure_perf.py --scenario memory` 使用 Python 字典代理负载，衡量真实聊天内存需保留 WebEngine 子进程数据。
 
