@@ -498,6 +498,12 @@ def truncate_text(text: str, max_length: int = 300) -> str:
     return text[:max_length] + "..."
 
 
+class RestoredHistoryBatches(list):
+    """批次只读引用已恢复的会话消息，随布局保留，建卡时才交付私有副本。"""
+
+    __slots__ = ()
+
+
 @dataclass(slots=True)
 class PreparedHistory:
     session: Any
@@ -525,6 +531,8 @@ def prepare_history_display(session, *, consolidated=False):
     # 刚从记录恢复的会话由 ChatSession.from_dict 完成规范化，此时尚未发布给窗口。
     messages = session.messages if consolidated else consolidate_messages(session.messages, owner=session)
     batches = group_messages_for_display(messages, consolidated=True)
+    if consolidated:
+        batches = RestoredHistoryBatches(batches)
     by_batch = {}
     if any(msg.get("tool_calls") or msg.get("tool_call_id") for msg in messages):
         # 同一用户轮可被隐藏的团队邮件分成多张卡。按首条消息在规范序列中的身份定位，
