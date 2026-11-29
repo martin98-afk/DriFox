@@ -1912,6 +1912,13 @@ def _content_needs_webengine(content: Any) -> bool:
         # 空内容没有可降级的东西（仅 str 路径能到这里）
         return False
 
+    # 旧历史也会把思考和工具作为协议文本保存。简洁模式的分组、摘要和展开态由网页插件绘制。
+    if "<think>" in text or "<tool>" in text:
+        _, outside_fences = _extract_fenced_code(text)
+        if "<think>" in outside_fences or "<tool>" in outside_fences:
+            _log_render_reason("activity_markup")
+            return True
+
     # 插件注册的 fence lang：拿不到表 → 保守
     plugin_langs = _registered_fence_langs()
     if plugin_langs is None:
@@ -3859,7 +3866,8 @@ _SKELETON_CACHE_MAX = 48
 # 流式重置 _followTail，搬移/重排后补一次置底。修「没动滚轮，工具栏自己就不置底」。
 # v103：简洁思考预览按内容宽度排版，最多两行；原位更新保留图标和文字样式。
 # v104：两种思考流共用预览样式，移除空预览提示。
-_SKELETON_CACHE_VERSION = 104
+# v105：分组只忽略与程序写入位置相同的滚动事件，同帧手动上翻可以退出跟随。
+_SKELETON_CACHE_VERSION = 105
 
 
 def _js_literal(value) -> str:

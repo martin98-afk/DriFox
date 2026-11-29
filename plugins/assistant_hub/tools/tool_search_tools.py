@@ -326,72 +326,21 @@ def _search_impl(tool_ctx=None, **kw):
     return ToolResult(True, content=content)
 
 
-def _truncate(content: str) -> str:
-    if len(content) <= _MAX_OUTPUT_CHARS:
-        return content
-    return content[:_MAX_OUTPUT_CHARS] + "\n... [输出超长已截断]"
+def _resolve_execute(arguments: dict):
+    """仅解析调用意图。宿主审批、调度并执行目标工具。"""
+    name = arguments.get("tool_name")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("需要精确的 tool_name")
+    args = arguments.get("arguments")
+    if isinstance(args, str):
+        args = json.loads(args) if args.strip() else {}
+    if args is not None and not isinstance(args, dict):
+        raise ValueError("arguments 必须是 JSON 对象")
+    return name.strip(), args or {}
 
 
 def _execute_impl(tool_ctx=None, **kw):
-    """中转执行：调用 tool_search 搜到但未注入 schema 的工具。"""
-    import inspect
-
-    name = str(kw.get("tool_name") or "").strip()
-    args = kw.get("arguments")
-    if args is None or args == "":
-        args = {}
-    if isinstance(args, str):
-        try:
-            args = json.loads(args) if args.strip() else {}
-        except Exception:
-            return ToolResult(False, error="arguments 必须是 JSON 对象（或对象字符串）")
-    if not isinstance(args, dict):
-        return ToolResult(False, error="arguments 必须是对象（键值对形式）")
-    if not name:
-        return ToolResult(True, content="请提供 tool_name（精确工具名）与 arguments（参数对象，无参传 {}）。")
-    if name in (_SELF_NAME, "tool_execute"):
-        return ToolResult(True, content="不能中转调用元工具自身。")
-
-    services = (tool_ctx or {}).get("services") or {}
-
-    # 安全网：用户在权限卡片显式关掉的工具（toggles=False 且 deny 策略），中转也拒绝
-    try:
-        api = _tool_api("read")
-        policy = api["policy"]() if api is not None and "policy" in api else None
-        if policy is not None and policy["off_policy"](name) == "deny":
-            return ToolResult(True, content=f"工具 {name} 已被用户禁用（deny 策略），不能中转执行。")
-    except Exception:
-        pass  # 检查失败不阻塞执行（与执行层兜底口径一致）
-
-    reg = ToolRegistry.get_instance()
-    if reg.has(name):
-        entry = reg.get(name)
-        impl = entry.impl
-        if impl is None:
-            return ToolResult(False, error=f"工具 {name} 没有可执行的实现。")
-        try:
-            has_ctx = "tool_ctx" in inspect.signature(impl).parameters
-            result = impl(tool_ctx=tool_ctx, **args) if has_ctx else impl(**args)
-        except TypeError as e:
-            return ToolResult(False, error=f"参数不匹配：{e}。请用 tool_search 核对该工具的 Parameters 定义。")
-        except Exception as e:
-            return ToolResult(False, error=f"工具 {name} 执行失败: {e}")
-    elif name.startswith("mcp__"):
-        mcp = services.get("mcp")
-        if mcp is None:
-            return ToolResult(False, error="MCP 服务不可用，无法中转执行 MCP 工具。")
-        result = mcp.call_tool_sync(name, args)
-    else:
-        return ToolResult(
-            True,
-            content=f"没有找到工具 {name}。先用 tool_search 搜索（queries 关键词或 tool_names 精确名）确认工具存在及参数。",
-        )
-
-    if isinstance(result, ToolResult):
-        if result.success and isinstance(result.content, str):
-            result.content = _truncate(result.content)
-        return result
-    return ToolResult(True, content=_truncate(str(result)))
+    return ToolResult(False, error="中转调用需要经宿主审批。请核对目标名称和参数。")
 
 
 _EXECUTE_SCHEMA = {
@@ -471,6 +420,7 @@ def register(registry):
         "tool_execute",
         _EXECUTE_SCHEMA,
         impl=_execute_impl,
+        metadata={"resolve_call": _resolve_execute},
         danger="safe",
         icon="工具",
         cn_name="调用工具",

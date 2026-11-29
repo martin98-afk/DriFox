@@ -17,6 +17,7 @@
 
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -25,7 +26,7 @@ from collections import OrderedDict
 from collections.abc import MutableMapping
 from typing import Any, Dict, List, Optional, Tuple
 
-from PyQt5.QtCore import QFile, QEasingCurve, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QFile, QEasingCurve, QPoint, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtSignal
 
 # [X1] 四级派发间隔：常量权威定义在 card_render_core（模块级导出）。
 # 本模块由 message_card 懒导入，彼时 card_render_core 已在 sys.modules，零额外成本。
@@ -36,7 +37,7 @@ from app.widgets.card_render_core import (
     ADAPTIVE_SLOW_MS,
     SOFT_BOUNDARY_MERGE_MS,
 )
-from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap, QTextOption
+from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap, QTextCursor, QTextOption
 from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
@@ -442,7 +443,7 @@ _HTML_PREFIX_CACHE_MAX = 128
 _HTML_PREFIX_CACHE = _RenderCache(_HTML_PREFIX_CACHE_MAX, 2 * 1024 * 1024)
 _TEXT_BLOCK_CACHE_MAX = 512
 _TEXT_BLOCK_CACHE = _RenderCache(_TEXT_BLOCK_CACHE_MAX, 4 * 1024 * 1024)
-# [PERF] 代码块 Pygments 高亮结果缓存：key = (code, lang, style, 字号档位 key)，
+# [PERF] 代码块 Pygments 高亮结果缓存：key = (code, lang, style)，
 # value = <pre> inner HTML。虚拟滚动把 CodeBlockWidget 卸载/重建当常态（批次
 # 回收 → 滚动回看 → 原位重建），实例级缓存随实例死亡、重建路径命中率恒为 0，
 # 必须模块级才能跨重建命中（#9 cProfile 实证 highlight 占导出耗时 46%）。
@@ -480,43 +481,11 @@ def _cache_get(cache: "OrderedDict", key) -> Any:
 
 
 def _highlight_inner_cached(code: str, lang: str) -> Optional[str]:
-    """代码块 Pygments 高亮（带模块级 LRU memo），返回 <pre> inner HTML。
-
-    Pygments 不可用 / lexer 或高亮失败时返回 None，调用方走 escape 兜底。
-
-    key 四元组 = (code, lang, style, 字号档位 key)，逐一唯一决定输出：
-    - style：浅色 friendly / 深色 dracula（与 WebEngine 版同步，见 _apply_highlight
-      原注释）。主题切换经 style 维度自动失效，HTML 本身 theme-agnostic
-      （noclasses=False，token 色由 CSS 注入，test_code_block_icon_theme 固化契约）。
-    - 字号：formatter 的 prestyles 内联 font-size（card_render_core._get_formatter_cached），
-      字号档位一变 HTML 即过期。必须用 `get_ui_font_size_key()`（档位唯一区分），
-      不能用 scale_font_size 的 base 值（FONT_SIZE_OPTIONS 全档 base=14，维度空转，
-      见 _config_fingerprint 的教训注释）。
-
-    ⚠️ key 维度 = formatter 输入的函数：未来给 HtmlFormatter 加任何影响输出的
-    参数（如 noclasses 切换），必须同步扩 key，否则输出脏命中。
-    """
-    style = "friendly" if _is_light_theme() else "dracula"
-    # [T3-A] 超长块降级：跳过 pygments，调用方走 escape/setPlainText 纯文本
-    #（与 I1 同口径）。首次高亮无缓存可命中（文本首次出现），大块 36ms 直接
-    # 转化为构造帧尾刺。
+    """缓存 QTextDocument 使用的内联 token 色，字号由外层 pre 控制。"""
     if len(code) > _QT_CODE_HIGHLIGHT_MAX_CHARS:
         return None
-    try:
-        # 与 WebEngine 版同步：按主题切换 Pygments 风格，否则浅色主题下
-        # dracula 浅灰文字在浅色底上不可见（原 _apply_highlight 逻辑上移）
-        from app.widgets.message_card import set_pygments_style
-
-        set_pygments_style(style)
-    except Exception:
-        pass
-    try:
-        from app.utils.design_tokens import get_ui_font_size_key
-
-        fs_key = get_ui_font_size_key()
-    except Exception:
-        fs_key = "default"
-    key = (code, lang, style, fs_key)
+    style = "friendly" if _is_light_theme() else "dracula"
+    key = (code, lang, style)
     cached = _cache_get(_CODE_HIGHLIGHT_CACHE, key)
     if cached is not None:
         return cached
@@ -1264,8 +1233,8 @@ def _rich_styles() -> Dict[str, str]:
         "h6": f"font-size:{max(8, body - 2)}px; font-weight:700; color:{t['text_muted']};"
         f" margin:8px 0 3px; line-height:1.3;",
         "p": f"margin:8px 0; line-height:{round(body * 1.7)}px; color:{t['text']};",
-        "ul": "margin:8px 0; line-height:1.75; -qt-list-indent:1;",
-        "ol": "margin:8px 0; line-height:1.75; -qt-list-indent:1;",
+        "ul": "margin:8px 0; line-height:1.75; margin-left:-16px;",
+        "ol": "margin:8px 0; line-height:1.75; margin-left:-16px;",
         "li": f"margin:4px 0; line-height:{round(body * 1.7)}px; color:{t['text']};",
         "a": f"color:{t['accent']}; text-decoration:none;",
         "strong": f"color:{t['text']}; font-weight:600;",
@@ -1486,6 +1455,30 @@ class HRSeparator(QFrame):
         """分隔线无内容，reconcile 复用时无需动作。"""
 
 
+class _CodeLineNumbers(QFrame):
+    """按正文里可见行的实际位置绘制行号，包括长代码块内部滚动后的行号。"""
+
+    def __init__(self, editor: QTextEdit, parent: QWidget):
+        super().__init__(parent)
+        self._editor = editor
+        editor.verticalScrollBar().valueChanged.connect(self.update)
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setPen(self.palette().windowText().color())
+        block = self._editor.cursorForPosition(QPoint(0, 0)).block()
+        while block.isValid():
+            rect = self._editor.cursorRect(QTextCursor(block))
+            if rect.top() >= self._editor.viewport().height():
+                break
+            rect.setLeft(0)
+            rect.setRight(self.width() - 14)
+            painter.drawText(rect, Qt.AlignRight | Qt.AlignVCenter, str(block.blockNumber() + 1))
+            block = block.next()
+
+
 class CodeBlockWidget(QFrame):
     """代码块：语言标签栏 + 行号列(主题色) + Pygments 高亮正文 + 复制按钮。"""
 
@@ -1501,106 +1494,108 @@ class CodeBlockWidget(QFrame):
         super().__init__(parent)
         self._raw_code = code
         self._lang = lang
-        theme = _qt_theme()
-        border = theme["border"] if theme["light"] else "#2a3447"
-        toolbar = "rgba(0,0,0,0.03)" if theme["light"] else "rgba(255,255,255,0.03)"
+        self._highlight_style = None
         self.setObjectName("codeBlock")
-        # 高度自适应定时器（先于 _apply_highlight 创建）
         self._height_timer = QTimer(self)
         self._height_timer.setSingleShot(True)
         self._height_timer.setInterval(0)
         self._height_timer.timeout.connect(self._update_height)
-        self.setObjectName("codeBlock")
-        self.setStyleSheet(
-            f"""
-            QFrame#codeBlock {{
-                background: {CodeBlockWidget._code_bg()};
-                border: 1px solid {border};
-                border-radius: 10px;
-            }}
-            """
-        )
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
         # ── 顶部工具栏 ──
-        bar = QFrame(self)
-        bar.setStyleSheet(
-            f"QFrame {{ background: {toolbar}; border:none;"
-            f" border-bottom:1px solid {border}; border-top-left-radius:10px; border-top-right-radius:10px; }}"
-        )
-        bar.setFixedHeight(43)
-        bl = QHBoxLayout(bar)
-        bl.setContentsMargins(10, 0, 10, 0)
-        bl.setSpacing(4)
-        lang_label = QLabel(lang if lang else "Plain Text", bar)
-        lang_label.setStyleSheet(
-            f"{get_font_family_css()} color:{theme['accent'] if lang else theme['text_muted']};"
-            f" font-size:{_CODE_FONT_SIZE}px; font-weight:bold; background:transparent; border:none;"
-        )
-        bl.addWidget(lang_label)
+        self._bar = QFrame(self)
+        self._bar.setFixedHeight(43)
+        bl = QHBoxLayout(self._bar)
+        bl.setContentsMargins(10, 0, 14, 0)
+        bl.setSpacing(12)
+        self._lang_label = QLabel(lang or "Plain Text", self._bar)
+        bl.addWidget(self._lang_label)
         bl.addStretch()
-        save_btn = QToolButton(bar)
-        save_btn.setIcon(get_icon("导入"))
-        save_btn.setAutoRaise(True)
-        save_btn.setToolTip("保存本地文件")
-        save_btn.setCursor(Qt.PointingHandCursor)
-        save_btn.clicked.connect(lambda: self.saveFileRequested.emit(self._raw_code, self._lang))
-        copy_btn = QToolButton(bar)
-        copy_btn.setIcon(get_icon("复制"))
-        copy_btn.setAutoRaise(True)
-        copy_btn.setToolTip("复制代码")
-        copy_btn.setCursor(Qt.PointingHandCursor)
-        copy_btn.clicked.connect(self._copy_code)
-        bl.addWidget(save_btn)
-        bl.addWidget(copy_btn)
-        for button in (save_btn, copy_btn):
+        self._save = QToolButton(self._bar)
+        self._save.setToolTip("保存本地文件")
+        self._save.clicked.connect(lambda: self.saveFileRequested.emit(self._raw_code, self._lang))
+        self._copy = QToolButton(self._bar)
+        self._copy.setToolTip("复制代码")
+        self._copy.clicked.connect(self._copy_code)
+        for button in (self._save, self._copy):
+            button.setAutoRaise(True)
+            button.setCursor(Qt.PointingHandCursor)
             button.setFixedSize(30, 30)
             button.setIconSize(QSize(22, 22))
-        root.addWidget(bar)
+            bl.addWidget(button)
+        root.addWidget(self._bar)
 
-        # ── 正文区：行号列 + 代码 ──
         body = QHBoxLayout()
-        body.setContentsMargins(0, 6, 0, 6)
-        body.setSpacing(0)
-        self._line_numbers = QLabel("", self)
-        self._line_numbers.setAlignment(Qt.AlignTop | Qt.AlignRight)
-        # 行号列必须限高：QLabel 默认随父容器垂直拉伸，而代码正文（QTextEdit）
-        # 按文档高度定高。不限高时行号列会被拉到卡片全高（实测 2 行代码 →
-        # 行号列 820px vs 正文 62px），整个代码块被撑成巨型。
-        self._line_numbers.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        self._line_numbers.setStyleSheet(
-            f"QLabel {{ color:{self._line_color()}; background:transparent; border:none;"
-            f" font-family:'Consolas',monospace; font-size:{_CODE_FONT_SIZE}px;"
-            " padding:0 8px 0 12px; }"
-        )
-        body.addWidget(self._line_numbers, 0, Qt.AlignTop)
-
+        body.setContentsMargins(0, 8, 10, 8)
+        body.setSpacing(12)
         self.text_edit = QTextEdit(self)
         self.text_edit.setReadOnly(True)
+        self.text_edit.setUndoRedoEnabled(False)
         self.text_edit.setFrameShape(QTextEdit.NoFrame)
         self.text_edit.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self.text_edit.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.text_edit.setWordWrapMode(QTextOption.NoWrap)
-        self.text_edit.setStyleSheet(
-            "QTextEdit { background:" + self._code_bg() + "; border:none;"
-            f" font-family:'Consolas',monospace; font-size:{_CODE_FONT_SIZE}px; }}\n"
-            + ("" if os.environ.get("AB_NOSCROLLBAR") else get_unified_scrollbar_style(6))
-        )
+        self.text_edit.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.text_edit.setLineWrapMode(QTextEdit.NoWrap)
+        self.text_edit.document().setDocumentMargin(0)
+        self._line_numbers = _CodeLineNumbers(self.text_edit, self)
+        body.addWidget(self._line_numbers)
         body.addWidget(self.text_edit, 1)
         root.addLayout(body)
+        self.text_edit.horizontalScrollBar().rangeChanged.connect(lambda: self._height_timer.start())
+        self.refresh_theme()
 
-        self._apply_highlight(code)
-
-    @staticmethod
-    def _line_color() -> str:
-        """行号颜色跟随主题：深色主题白系半透明，浅色主题黑系半透明。"""
-        return "rgba(0,0,0,0.38)" if _is_light_theme() else "rgba(255,255,255,0.35)"
+    def refresh_theme(self) -> None:
+        theme = _qt_theme()
+        border = theme["border"] if theme["light"] else "#2a3447"
+        toolbar = "rgba(0,0,0,0.03)" if theme["light"] else "rgba(255,255,255,0.03)"
+        size = scale_font_size(13)
+        mono = f"font-family:'Consolas',monospace; font-size:{size}px;"
+        bg = self._code_bg()
+        set_style_sheet_if_changed(
+            self, f"QFrame#codeBlock {{ background:{bg}; border:1px solid {border}; border-radius:10px; }}"
+        )
+        set_style_sheet_if_changed(
+            self._bar,
+            f"QFrame {{ background:{toolbar}; border:none; border-bottom:1px solid {border};"
+            " border-top-left-radius:10px; border-top-right-radius:10px; }",
+        )
+        color = theme["accent_warm"] if self._lang else theme["text_muted"]
+        set_style_sheet_if_changed(
+            self._lang_label,
+            f"{get_font_family_css()} color:{color}; font-size:{size}px;"
+            " font-weight:bold; background:transparent; border:none;",
+        )
+        set_style_sheet_if_changed(
+            self._line_numbers,
+            f"QFrame {{ {mono} color:{theme['text_muted']}; background:transparent;"
+            f" border:none; border-right:1px solid {border}; }}",
+        )
+        scroll_style = "" if os.environ.get("AB_NOSCROLLBAR") else get_unified_scrollbar_style(6)
+        set_style_sheet_if_changed(
+            self.text_edit, f"QTextEdit {{ {mono} color:{theme['text']}; background:{bg}; border:none; }}\n" + scroll_style
+        )
+        self._save.setIcon(get_icon("导入"))
+        self._copy.setIcon(get_icon("复制"))
+        highlight_style = (theme["light"], size)
+        if self._highlight_style != highlight_style:
+            self._highlight_style = highlight_style
+            cursor = self.text_edit.textCursor()
+            anchor, position = cursor.anchor(), cursor.position()
+            horizontal = self.text_edit.horizontalScrollBar()
+            vertical = self.text_edit.verticalScrollBar()
+            x, y = horizontal.value(), vertical.value()
+            self._apply_highlight(self._raw_code)
+            cursor = self.text_edit.textCursor()
+            cursor.setPosition(anchor)
+            cursor.setPosition(position, QTextCursor.KeepAnchor)
+            self.text_edit.setTextCursor(cursor)
+            horizontal.setValue(x)
+            vertical.setValue(y)
 
     def _apply_highlight(self, code: str) -> None:
         # [PERF] 高亮结果 memo（_highlight_inner_cached）：虚拟滚动反复重建时
-        # 同 (code, lang, style, 字号) 直接命中缓存，跳过全量 Pygments highlight。
+        # 同 (code, lang, style) 直接命中缓存，跳过全量 Pygments highlight。
         inner = _highlight_inner_cached(code, self._lang)
         if inner is None:
             # [T3-A] 降级路径（pygments 不可用/失败/超长块）：setPlainText 替代
@@ -1608,12 +1603,16 @@ class CodeBlockWidget(QFrame):
             # 继承，视觉与 escape 后 <pre> 一致。
             self.text_edit.setPlainText(code)
         else:
-            self.text_edit.document().setDefaultStyleSheet("pre { margin:0; padding:0 0 0 4px; }")
+            size = scale_font_size(13)
             self.text_edit.setHtml(
-                f'<pre style="margin:0; white-space:pre; font-family:Consolas; font-size:{_CODE_FONT_SIZE}px;">'
+                f'<pre style="margin:0; white-space:pre; font-family:Consolas;'
+                f' font-size:{size}px; line-height:{size * 1.5}px;">'
                 f"{inner}</pre>"
             )
-        self._line_numbers.setText("\n".join(str(i + 1) for i in range(max(1, len(code.splitlines())))))
+        doc = self.text_edit.document()
+        width = self._line_numbers.fontMetrics().horizontalAdvance(str(doc.blockCount())) + 13
+        self._line_numbers.setFixedWidth(max(45, width))
+        self._line_numbers.update()
         self._height_timer.start()
 
     def update_content(self, b: Dict[str, Any]) -> None:
@@ -1621,6 +1620,7 @@ class CodeBlockWidget(QFrame):
         code = b.get("code") or ""
         self._raw_code = code
         self._lang = b.get("lang") or ""
+        self._lang_label.setText(self._lang or "Plain Text")
         self._apply_highlight(code)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
@@ -1629,21 +1629,14 @@ class CodeBlockWidget(QFrame):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
-        QTimer.singleShot(0, self._update_height)
+        self._height_timer.start()
 
     def _update_height(self) -> None:
-        if self.text_edit.viewport().width() <= 0:
-            return
-        doc_h = int(self.text_edit.document().size().height()) + 12
-        eff = min(doc_h, _BODY_MAX_HEIGHT)
-        self.text_edit.setFixedHeight(eff)
-        # 行号列与正文同高（Fixed 策略下不会自动跟随，必须显式同步）
-        self._line_numbers.setFixedHeight(eff)
-
-    def sizeHint(self) -> QSize:  # noqa: N802
-        hint = super().sizeHint()
-        doc_h = min(int(self.text_edit.document().size().height()) + 44, _BODY_MAX_HEIGHT + 44)
-        return QSize(hint.width(), max(doc_h, 64))
+        bar = self.text_edit.horizontalScrollBar()
+        scrollbar_height = bar.sizeHint().height() if bar.maximum() > 0 else 0
+        height = min(math.ceil(self.text_edit.document().size().height()) + scrollbar_height, _BODY_MAX_HEIGHT)
+        if self.text_edit.minimumHeight() != height:
+            self.text_edit.setFixedHeight(height)
 
     def _copy_code(self) -> None:
         QApplication.clipboard().setText(self._raw_code)
@@ -2580,6 +2573,9 @@ class MarkdownBlockViewer(QWidget):
     def __init__(self, parent: Optional[QWidget] = None, light: bool = False):
         super().__init__(parent)
         self._light = light
+        policy = self.sizePolicy()
+        policy.setVerticalPolicy(QSizePolicy.Maximum)
+        self.setSizePolicy(policy)
         self._md = ""
         self._streaming = True
         # [P0] 顶层段解析缓存：(prev_md, top_segs)，_reconcile 增量复用用
@@ -2685,7 +2681,10 @@ class MarkdownBlockViewer(QWidget):
         Colors.refresh()
         _HTML_PREFIX_CACHE.clear()
         _TEXT_BLOCK_CACHE.clear()
+        self._parse_cache = (None, None)
         self._reconcile(force=True)
+        for code in self.findChildren(CodeBlockWidget):
+            code.refresh_theme()
 
     def cleanup(self) -> None:  # 兼容 MessageCard 调用签名
         pass
@@ -2809,42 +2808,20 @@ class MarkdownBlockViewer(QWidget):
 
 
     def _append_text_incremental(self, text: str) -> None:
-
-        """兼容 CodeWebViewer 流式差量注入：Qt 渲染器无 DOM 注入层，
-
-        用 80ms 节流的全量刷新代替（key 指纹 reconcile 只重建尾部变化块）。"""
-
+        """正文已到达时，按上一拍落地时间合并刷新，避免每批额外等待完整周期。"""
         if not hasattr(self, "_incr_timer"):
-
             self._incr_timer = QTimer(self)
-
             self._incr_timer.setSingleShot(True)
-
-            self._incr_timer.setInterval(80)
-
             self._incr_timer.timeout.connect(self._do_incremental_render)
 
         if not self._incr_timer.isActive():
-
-            self._incr_timer.start()
-
+            elapsed_ms = (time.monotonic() - self._last_render_ts) * 1000
+            self._incr_timer.start(max(0, math.ceil(80 - elapsed_ms)))
 
     def _do_incremental_render(self) -> None:
-
-        # [X1] 双向防双全量：80ms 兑底出字前停掉派发拍，一次 chunk 只闪一次
-
-        self._render_timer.stop()
-
-        cb = getattr(self, "_lazy_markdown_cb", None)
-
-        if cb is not None:
-
-            self._lazy_markdown_cb = None
-
-            self._md = cb()
-
-            self._reconcile(force=True)
-
+        if getattr(self, "_lazy_markdown_cb", None) is not None:
+            self._render_timer.stop()
+            self._perform_update()
 
     @staticmethod
 

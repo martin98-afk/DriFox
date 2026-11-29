@@ -124,7 +124,8 @@ class ContextBudgetAllocator:
         # 复用缓存的 system prompt：避免每次 tool iteration 都重新触发 BuildSystemPrompt hooks
         # 仅在 agent 切换或首次调用时重建
         cached_prompt = getattr(session, "system_prompt", None)
-        if cached_prompt:
+        workdir = str(extra_context.get("project_root") or "")
+        if cached_prompt and getattr(session, "_system_prompt_workdir", None) == workdir:
             # 直接复用缓存的 system prompt
             full_system_content = cached_prompt
         else:
@@ -135,6 +136,7 @@ class ContextBudgetAllocator:
             full_system_content = full_system_prompt
             # 缓存起来，后续 tool iteration 直接复用
             session.system_prompt = full_system_content
+            session._system_prompt_workdir = workdir
             session._system_prompt_agent = current_agent
 
         messages.append(

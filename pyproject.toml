@@ -45,6 +45,7 @@ dependencies = [
     "keyboard>=0.13.5",
     # MCP (Model Context Protocol)
     "mcp>=1.0.0",
+    "jsonschema>=4.18",
     # 插件热更新
     "watchfiles>=1.0.0",
     # LSP 集成 (Language Server Protocol)

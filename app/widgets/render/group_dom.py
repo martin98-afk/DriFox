@@ -13,19 +13,12 @@ var _groupHeightSync = false;
 // 任何恢复路径 —— 表现为「没动滚轮，工具栏自己就不置底了」。24px 与主程序
 // AT_BOTTOM_TOLERANCE 同口径。
 var _GROUP_FOLLOW_TOL = 24;
-// 程序置底令牌：panel.scrollTop = scrollHeight 会派发 scroll，必须与用户滚动
-// 区分。旧实现用 _lastFollowTop 等值比较，内容在同一帧继续增长时基准立即失效
-// → 自身事件被当成用户滚动 → 跟随被误关。改为深度令牌 + 下一帧清零
-// （同 app/main_widget._programmatic_scroll、骨架 _progScroll 语义）。
+// 只记录实际写入的滚动位置。同一帧里拖动滚动条或按键上翻仍须立刻退出跟随。
 function _followGroupTail(panel) {
-    panel._progDepth = (panel._progDepth || 0) + 1;
-    if (!panel._progRaf) {
-        panel._progRaf = requestAnimationFrame(function() {
-            panel._progRaf = 0;
-            panel._progDepth = 0;
-        });
-    }
-    panel.scrollTop = panel.scrollHeight;
+    var bottom = panel.scrollHeight - panel.clientHeight;
+    if (Math.abs(panel.scrollTop - bottom) < 1) return;
+    panel.scrollTop = bottom;
+    panel._followWriteTop = panel.scrollTop;
 }
 // 观察内容的自然高度。外层限高后，继续追加工具或异步展开结果仍能收到通知。
 var _groupResize = new ResizeObserver(function(entries) {
@@ -44,8 +37,9 @@ function _createGroupPanel() {
     panel._followTail = true;
     panel.onscroll = function() {
         if (!panel.hasAttribute('data-live') || !panel.clientHeight) return;
-        // 程序置底引起的 scroll 不改变跟随态（rAF 兜底清零，无需逐个配平）
-        if (panel._progDepth > 0) return;
+        var ownWrite = panel._followWriteTop === panel.scrollTop;
+        panel._followWriteTop = null;
+        if (ownWrite) return;
         panel._followTail = panel.scrollHeight - panel.clientHeight - panel.scrollTop <= _GROUP_FOLLOW_TOL;
     };
     // 上滚意图同步置位（scroll 事件异步派发，抢不过同一帧的 RO 补滚）。
@@ -127,7 +121,7 @@ window._applyMessageGroups = function(groups, streaming) {
             if (streaming) {
                 // 新一轮流式从跟随态起步：上一轮用户上滚留下的 false 不能继承
                 panel._followTail = true;
-                panel._progDepth = 0;
+                panel._followWriteTop = null;
                 _groupResize.observe(items);
             } else {
                 _groupResize.unobserve(items);
@@ -178,8 +172,7 @@ window._applyMessageGroups = function(groups, streaming) {
         _groupResize.unobserve(b._panel.firstElementChild);
         b._panel.remove(); b.remove(); manual.delete(k);
     });
-    // 搬移/重排后补一次置底：令牌同步置位，顺带吞掉重排引起的 scroll 事件
-    // （否则它会被当成用户滚动把跟随关掉，之后再没有补滚路径）。
+    // 搬移或重排后，把仍在跟随的可见分组置底。
     root.querySelectorAll('.dfx-group-body[data-live]').forEach(function(panel) {
         if (panel._followTail && panel.clientHeight) _followGroupTail(panel);
     });

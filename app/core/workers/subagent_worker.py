@@ -1561,7 +1561,19 @@ class SubAgentExecutor(QThread):
 
         tool_results = []
         hook_messages = []
+        from app.tools.registry import ToolRegistry
+
         for tc in tool_calls:
+            resolved = ToolRegistry.get_instance().resolve_forwarded_call(tc)
+            if resolved is not tc:
+                wrapper = tc["function"]["name"]
+                outer = tc["function"]["arguments"]
+                outer = json.loads(outer) if isinstance(outer, str) else outer
+                policy = self._check_ui_tool_permission(wrapper, outer)
+                if policy == "deny" or (policy == "ask" and not self._ask_permission(wrapper, outer)):
+                    tool_results.append({"role": "tool", "tool_call_id": tc["id"], "content": "工具中转权限被拒绝"})
+                    continue
+                tc = resolved
             tool_name = tc["function"]["name"]
             arguments = tc["function"]["arguments"]
 

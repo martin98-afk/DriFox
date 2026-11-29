@@ -134,7 +134,7 @@ else:
                     try:
                         if os.getsid(process.pid) == self.proc.pid:
                             process.kill()
-                    except (ProcessLookupError, PermissionError, psutil.NoSuchProcess, psutil.AccessDenied):
+                    except ProcessLookupError, PermissionError, psutil.NoSuchProcess, psutil.AccessDenied:
                         continue
             finally:
                 os.close(self.fd)

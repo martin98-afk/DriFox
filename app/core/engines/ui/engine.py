@@ -724,6 +724,7 @@ class UIEngine(BaseEngine):
                     # 缓存回 session，与 context_builder.build_messages 行为一致
                     if system_prompt and not getattr(session, "system_prompt", ""):
                         try:
+                            session._system_prompt_workdir = str(extra_context.get("project_root") or "")
                             session.system_prompt = system_prompt
                         except Exception:
                             pass

@@ -3,8 +3,7 @@
 
 三个 hook（替代原 system 插件的 read_project_notes / format_memory_context:hook_git）：
 
-1. ``hook_notes``（BuildSystemPrompt）：读取 {workdir}/AGENTS.md 项目笔记注入
-   （不存在时用默认模板创建）。
+1. ``hook_notes``（BuildSystemPrompt）：读取仓库根到工作目录的分层项目笔记（同层 override 优先）。
 2. ``hook_context``（PreUserMessage）：注入项目根目录路径规则 + git 仓库状态
    （自动 git init / .gitignore 生成等副作用逻辑自原 system hook 原样迁移）。
    主智能体同会话内上下文实质未变时不重复注入（按内容指纹去重，相对时间
@@ -105,6 +104,8 @@ def _enabled_for_primary(context: Dict[str, Any], attr: str) -> bool:
 # ============================================================
 # 项目笔记 hook（原 system 插件 read_project_notes.py 迁移）
 # ============================================================
+
+_PROJECT_NOTES_BYTES = 32 * 1024
 
 INITIAL_TEMPLATE = """# 项目开发规范
 
@@ -220,33 +221,57 @@ def hook_notes(event: str, context: dict) -> str:
         logger.debug(f"[assistant_hub.project_notes] 无项目工作目录，跳过项目笔记: project_name={project_name}")
         return ""
 
-    agents_path = Path(workdir) / "AGENTS.md"
-    notes_content = ""
-
-    if agents_path.exists():
-        try:
-            notes_content = agents_path.read_text(encoding="utf-8")
-            # 兜底修复：文件存在但内容为空/纯空白时，按"未初始化"处理
-            if not notes_content.strip():
-                logger.warning(f"[assistant_hub.project_notes] AGENTS.md 存在但内容为空，重新初始化: {agents_path}")
-                agents_path.write_text(INITIAL_TEMPLATE, encoding="utf-8")
-                notes_content = INITIAL_TEMPLATE
-        except Exception as e:
-            logger.error(f"[assistant_hub.project_notes] 读取 {agents_path} 失败: {e}")
-            notes_content = ""
+    cwd = Path(workdir).resolve()
+    # worktree / submodule 的 .git 是文件；外层仓库的规则不属于当前工作树。
+    chain = []
+    for directory in (cwd, *cwd.parents):
+        chain.append(directory)
+        if (directory / ".git").exists():
+            chain.reverse()
+            break
     else:
-        # 文件不存在 → 用默认模板创建（新建项目首次运行此路径）
-        try:
-            agents_path.parent.mkdir(parents=True, exist_ok=True)
-            agents_path.write_text(INITIAL_TEMPLATE, encoding="utf-8")
-            logger.info(f"[assistant_hub.project_notes] 已创建项目笔记文件: {agents_path}")
-            notes_content = INITIAL_TEMPLATE
-        except Exception as e:
-            logger.error(f"[assistant_hub.project_notes] 创建 {agents_path} 失败: {e}")
+        chain = [cwd]
+    root = chain[0]
+    remaining = _PROJECT_NOTES_BYTES
+    sections = []
+    for directory in chain:
+        for filename in ("AGENTS.override.md", "AGENTS.md"):
+            path = directory / filename
+            try:
+                if not path.is_file() or not path.resolve().is_relative_to(root):
+                    continue
+                with path.open("rb") as stream:
+                    data = stream.read(remaining + 1)
+            except (OSError, RuntimeError) as e:
+                logger.warning(f"[assistant_hub.project_notes] 读取 {path} 失败: {e}")
+                continue
+            truncated = len(data) > remaining
+            # 预算按原始字节计算，避免把末尾半个 UTF-8 字符注入 prompt。
+            body = data[:remaining].decode("utf-8-sig", errors="ignore").strip()
+            if not body and not truncated:
+                continue
+            sections.append(f"[{path.relative_to(root).as_posix()}]\n{body}")
+            remaining -= min(len(data), remaining)
+            if truncated:
+                sections.append("（项目指令已达 32 KiB 上限，其余内容请按需读取。）")
+            break
+        if not remaining:
+            break
 
-    if notes_content:
-        return f"<project_notes>\n[当前项目: {project_name}]\n{notes_content}\n</project_notes>"
-    return f"<project_notes>\n[当前项目: {project_name}]\n（项目笔记为空）\n</project_notes>"
+    if not sections and root == cwd:
+        # 保留首次打开项目的模板；只创建缺失文件，尊重用户保留的空文件。
+        path = cwd / "AGENTS.md"
+        try:
+            with path.open("x", encoding="utf-8", newline="") as stream:
+                stream.write(INITIAL_TEMPLATE)
+            sections.append(f"[AGENTS.md]\n{INITIAL_TEMPLATE}")
+        except FileExistsError:
+            pass
+        except OSError as e:
+            logger.warning(f"[assistant_hub.project_notes] 初始化 {path} 失败: {e}")
+
+    notes = "\n\n".join(sections) or "（项目笔记为空）"
+    return f"<project_notes>\n[当前项目: {project_name}]\n项目指令按目录从外到内排列，冲突时采用较近目录的规则。\n{notes}\n</project_notes>"
 
 
 # ============================================================

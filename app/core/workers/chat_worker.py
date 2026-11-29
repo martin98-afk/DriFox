@@ -2343,6 +2343,10 @@ class OpenAIChatWorker(QThread):
             )
 
     def run(self):
+        from app.core.tools.turn_snapshot import TurnSnapshots
+
+        get_workdir = getattr(self.tool_executor, "get_workdir", None)
+        snapshot = TurnSnapshots.start(get_workdir()) if callable(get_workdir) else None
         try:
             current_messages = self.messages.copy()
             current_session_messages = list(self.session_messages)
@@ -2941,6 +2945,12 @@ class OpenAIChatWorker(QThread):
             # HTTP 客户端在本线程关闭（放最前：后面步骤若抛异常，finally 中断
             # 就再没有机会把连接池交给本线程释放，只能等主线程 gc 析构）
             self._close_http_client()
+            if snapshot:
+                store, before = snapshot
+                try:
+                    store.finish(before, self.session_id)
+                except Exception as exc:
+                    logger.warning(f"回合快照保存失败：{exc}")
             # 工具执行完成后，清理 round 缓存（为下一轮 API 调用做准备）
             self._permission_cache.clear_round()
             # 🛡️ 取消退出兜底：主循环 `while not self._is_cancelled` 直接退出时
@@ -4324,11 +4334,26 @@ class OpenAIChatWorker(QThread):
         # 检查是否有交互式工具（需要用户交互，不能并行）
         # T11-3a：registry.is_interactive() 驱动（插件注册 metadata["interactive"] 声明，
         # 如 question），主程序不写死工具名
+        from app.tools.registry import ToolRegistry
+
+        registry = ToolRegistry.get_instance()
+        approved_calls = []
+        denied = []
+        for call in tool_calls:
+            resolved = registry.resolve_forwarded_call(call)
+            if resolved is not call:
+                fn = call["function"]
+                args = fn["arguments"]
+                if isinstance(args, str):
+                    args = json.loads(args)
+                if not self._check_permission(fn["name"], args, call["id"], f"round_{id(call)}", denied):
+                    return None
+                if denied and denied[-1].get("tool_call_id") == call["id"]:
+                    continue
+            approved_calls.append(resolved)
+        tool_calls = approved_calls
         names = [tc["function"]["name"] for tc in tool_calls]
         try:
-            from app.tools.registry import ToolRegistry
-
-            registry = ToolRegistry.get_instance()
             serial = any(
                 registry.is_interactive(name)
                 or (count > 1 and (reg := registry.get(name)) is not None and reg.metadata.get("ordered_calls"))
@@ -4336,7 +4361,8 @@ class OpenAIChatWorker(QThread):
             )
         except Exception:
             serial = "question" in names
-        return self._execute_tools_sequential(tool_calls) if serial else self._execute_tools_parallel(tool_calls)
+        results = self._execute_tools_sequential(tool_calls) if serial else self._execute_tools_parallel(tool_calls)
+        return denied + results if denied and results is not None else results
 
     def _emit_cancelled_tool_result(self, tc):
         """发射单个工具被取消的结果信号"""
@@ -4796,18 +4822,11 @@ class OpenAIChatWorker(QThread):
             # 串行化用户交互：同一时间只有一个工具需要用户确认
             with self._permission_serializer:
                 # 再次检查缓存（可能已被其他线程处理）
-                if self._permission_cache.is_allowed(tool_name):
+                if sandbox_verdict != "confirm" and self._permission_cache.is_allowed(tool_name):
                     return True
                 # 审核上下文（供 AI 审批 prompt 使用）：构造放在 emit 前、锁内，
                 # 保证宿主读到的上下文与本次请求匹配；失败不阻断（返回 None）
                 self._approval_context = self._build_approval_context(tool_name, tool_call_id)
-                self._emit_with_callback(
-                    "permission_approval_requested",
-                    self.permission_approval_requested,
-                    tool_call_id,
-                    tool_name,
-                    arguments,
-                )
                 self._permission_pending = {
                     "tool_call_id": tool_call_id,
                     "tool_name": tool_name,
@@ -4815,56 +4834,55 @@ class OpenAIChatWorker(QThread):
                 }
                 self._permission_approved = False
                 self._permission_deny_reason = ""
-            # 锁在 while 循环前释放，避免阻塞主线程调用 approve_permission/deny_permission
-            # 性能优化：移除后台线程中的 processEvents()
-            # processEvents() 在非主线程调用会导致信号丢失、死锁等问题
-            # UI 响应应通过信号-槽机制自然处理
-            # P5：授权等待 Event 化（对齐上方 question 等待的既有 Event 模式）——
-            # 旧实现 100ms sleep 轮询每秒无谓唤醒 worker 线程 10 次。clear 必须在
-            # emit 之后（此刻才进入等待），竞态由循环条件兜底：即使决策在 clear
-            # 前已置位 pending=None，wait 超时后条件不成立即退出，不丢决策。
-            self._permission_event.clear()
-            # [ThreadGuard] 等用户审批期间无活动是预期行为：置豁免，不打活动点
-            #（打了会把「人还在看弹窗」当成干活），出等待立即复位。
-            _guard_exempt_prev = getattr(self, "_guard_exempt", False)
-            self._guard_exempt = True
-            try:
-                while (
-                    self._permission_pending is not None and not self._is_cancelled and not self._tool_execution_cancelled
-                ):
-                    if self._permission_event.wait(timeout=1.0):
-                        break
-                    self._permission_event.clear()
-            finally:
-                self._guard_exempt = _guard_exempt_prev
-
-            if self._is_cancelled or self._tool_execution_cancelled:
-                self._emit_cancelled_tool_result(
-                    {"id": tool_call_id, "function": {"name": tool_name, "arguments": "{}"}}
-                )
-                return False
-
-            if not self._permission_approved:
-                deny_reason = self._permission_deny_reason
-                self._permission_deny_reason = ""
-                deny_msg = _build_deny_message(deny_reason)
+                self._permission_event.clear()
                 self._emit_with_callback(
-                    "tool_result_received",
-                    self.tool_result_received,
+                    "permission_approval_requested",
+                    self.permission_approval_requested,
                     tool_call_id,
                     tool_name,
                     arguments,
-                    type("ToolResult", (), {"success": False, "error": deny_msg})(),
                 )
-                results.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_call_id,
-                        "content": deny_msg,
-                        "round_id": round_id,
-                    }
-                )
-                return True  # 已处理，继续（但不会执行工具）
+                # [ThreadGuard] 等用户审批期间无活动是预期行为：置豁免，不打活动点
+                #（打了会把「人还在看弹窗」当成干活），出等待立即复位。
+                _guard_exempt_prev = getattr(self, "_guard_exempt", False)
+                self._guard_exempt = True
+                try:
+                    while (
+                        self._permission_pending is not None and not self._is_cancelled and not self._tool_execution_cancelled
+                    ):
+                        if self._permission_event.wait(timeout=1.0):
+                            break
+                        self._permission_event.clear()
+                finally:
+                    self._guard_exempt = _guard_exempt_prev
+
+                if self._is_cancelled or self._tool_execution_cancelled:
+                    self._emit_cancelled_tool_result(
+                        {"id": tool_call_id, "function": {"name": tool_name, "arguments": "{}"}}
+                    )
+                    return False
+
+                if not self._permission_approved:
+                    deny_reason = self._permission_deny_reason
+                    self._permission_deny_reason = ""
+                    deny_msg = _build_deny_message(deny_reason)
+                    self._emit_with_callback(
+                        "tool_result_received",
+                        self.tool_result_received,
+                        tool_call_id,
+                        tool_name,
+                        arguments,
+                        type("ToolResult", (), {"success": False, "error": deny_msg})(),
+                    )
+                    results.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tool_call_id,
+                            "content": deny_msg,
+                            "round_id": round_id,
+                        }
+                    )
+                    return True  # 已处理，继续（但不会执行工具）
 
         return True  # 允许执行
 

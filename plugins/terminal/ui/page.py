@@ -1,5 +1,6 @@
 """终端工作台页：按当前聊天窗口和工作目录保存终端标签。"""
 
+import json
 from pathlib import Path
 import queue
 from typing import Any
@@ -26,6 +27,8 @@ from .shell import ShellSession, default_shell
 
 class TerminalBridge(QObject):
     outputReady = pyqtSignal()
+    copyRequested = pyqtSignal()
+    pasteRequested = pyqtSignal(str)
 
     appearanceChanged = pyqtSignal()
 
@@ -61,6 +64,17 @@ class TerminalBridge(QObject):
     def input(self, text):
         if self.session and not self.finished:
             self.session.write(text)
+
+    @pyqtSlot(str)
+    def copySelection(self, text):
+        clipboard = QApplication.clipboard()
+        if clipboard is not None and text:
+            clipboard.setText(text)
+
+    def paste(self):
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            self.pasteRequested.emit(clipboard.text())
 
     @pyqtSlot(result="QVariantMap")
     def takeOutput(self):
@@ -101,21 +115,18 @@ def make_terminal(shell, cwd, appearance):
 
     def context_menu(point):
         menu = QMenu(view)
-        copy = QAction("复制", menu)
-        menu.addAction(copy)
-        copy.setEnabled(page.hasSelection())
-        copy.triggered.connect(lambda: page.triggerAction(QWebEnginePage.WebAction.Copy))
-        menu.addAction("粘贴", lambda: page.triggerAction(QWebEnginePage.WebAction.Paste))
+        menu.addAction("复制", bridge.copyRequested.emit)
+        menu.addAction("粘贴", bridge.paste)
         menu.exec_(view.mapToGlobal(point))
         menu.deleteLater()
 
     view.customContextMenuRequested.connect(context_menu)
     for keys, action in (
-        ("Ctrl+Shift+C", QWebEnginePage.WebAction.Copy),
-        ("Ctrl+Shift+V", QWebEnginePage.WebAction.Paste),
+        ("Ctrl+Shift+C", bridge.copyRequested.emit),
+        ("Ctrl+Shift+V", bridge.paste),
     ):
         shortcut = QShortcut(QKeySequence(keys), view, context=Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        shortcut.activated.connect(lambda act=action: page.triggerAction(act))
+        shortcut.activated.connect(action)
     view.setUrl(document_url)
     return view
 
@@ -149,6 +160,7 @@ class TerminalGroup(QWidget):
         self.selector.setMenu(self.menu)
         bar.addWidget(self.selector)
         directory = ElidedLabel(Path(cwd).name or cwd)
+        directory.setObjectName("terminalDirectory")
         directory.setToolTip(f"启动目录：{cwd}")
         bar.addSpacing(4)
         bar.addWidget(directory, 1)
@@ -194,7 +206,11 @@ class TerminalGroup(QWidget):
         self.setStyleSheet(f"""
             QWidget#terminalGroup {{ background: {surface}; }}
             QFrame#terminalHeader {{ background: {header}; border-bottom: 1px solid {edge}; }}
-            QFrame#terminalHeader QLabel {{ color: {muted}; background: transparent; }}
+            QLabel#terminalDirectory, QToolButton#shellSelector, QMenu {{
+                font-family: {json.dumps(font.family(), ensure_ascii=False)};
+                font-size: {font.pixelSize()}px;
+            }}
+            QLabel#terminalDirectory {{ color: {muted}; background: transparent; }}
             QToolButton {{ border: 1px solid transparent; background: transparent; color: {ink};
                            padding: 5px; border-radius: 5px; }}
             QToolButton#shellSelector {{ padding: 4px 16px 4px 7px; background: {surface}; border-color: {edge}; }}

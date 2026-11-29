@@ -7,6 +7,71 @@ if (!Element.prototype.replaceChildren) {
     };
 }
 
+// 滚动条放在 xterm 选区事件范围外，按历史行数定位。
+function attachScrollbar(term) {
+    const rail = document.getElementById("history");
+    const thumb = document.getElementById("thumb");
+    let travel = 0;
+    let grip = 0;
+    let scrollTimer;
+
+    function sync() {
+        const { baseY, viewportY } = term.buffer.active;
+        rail.hidden = baseY === 0;
+        if (!baseY) return;
+        const height = rail.clientHeight;
+        const size = Math.min(height, Math.max(24, height * term.rows / (baseY + term.rows)));
+        travel = height - size;
+        thumb.style.height = size + "px";
+        thumb.style.top = travel * viewportY / baseY + "px";
+        rail.setAttribute("aria-valuemax", baseY);
+        rail.setAttribute("aria-valuenow", viewportY);
+    }
+    function seek(event) {
+        if (!travel) return;
+        const top = event.clientY - rail.getBoundingClientRect().top - grip;
+        term.scrollToLine(Math.round(top / travel * term.buffer.active.baseY));
+    }
+    rail.onpointerdown = event => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        const rect = thumb.getBoundingClientRect();
+        const offset = event.clientY - rect.top;
+        grip = offset >= 0 && offset <= rect.height ? offset : rect.height / 2;
+        term.focus();
+        rail.setPointerCapture(event.pointerId);
+        rail.classList.add("dragging");
+        seek(event);
+    };
+    rail.onpointermove = event => {
+        if (rail.hasPointerCapture(event.pointerId)) seek(event);
+    };
+    rail.onlostpointercapture = () => rail.classList.remove("dragging");
+    rail.addEventListener("wheel", event => {
+        event.preventDefault();
+        const lineHeight = rail.clientHeight / term.rows;
+        const lines = event.deltaMode === 1 ? event.deltaY :
+            event.deltaMode === 2 ? event.deltaY * term.rows : event.deltaY / lineHeight;
+        term.scrollLines(Math.sign(lines) * Math.ceil(Math.abs(lines)));
+    }, { passive: false });
+    rail.onkeydown = event => {
+        const delta = { ArrowUp: -1, ArrowDown: 1, PageUp: -term.rows, PageDown: term.rows,
+                        Home: -term.buffer.active.baseY, End: term.buffer.active.baseY }[event.key];
+        if (delta === undefined) return;
+        event.preventDefault();
+        term.scrollLines(delta);
+    };
+    term.onScroll(() => {
+        sync();
+        rail.classList.add("scrolling");
+        clearTimeout(scrollTimer);
+        scrollTimer = setTimeout(() => rail.classList.remove("scrolling"), 700);
+    });
+    term.onRender(sync);
+    term.onResize(sync);
+    new ResizeObserver(sync).observe(rail);
+}
+
 new QWebChannel(qt.webChannelTransport, function (channel) {
     const bridge = channel.objects.terminal;
     const host = document.getElementById("terminal");
@@ -20,7 +85,13 @@ new QWebChannel(qt.webChannelTransport, function (channel) {
         const style = bridge.appearance;
         term.options.fontFamily = JSON.stringify(style.family);
         term.options.fontSize = style.size;
-        term.options.theme = { background: style.background, foreground: style.foreground, cursor: style.foreground };
+        const theme = { background: style.background, foreground: style.foreground, cursor: style.foreground };
+        if (!style.dark) {
+            // PowerShell 的命令高亮使用 ANSI 亮黄，白底下改用深琥珀色。
+            theme.yellow = "#715000";
+            theme.brightYellow = "#805a00";
+        }
+        term.options.theme = theme;
         document.body.classList.toggle("light", !style.dark);
         document.body.style.background = style.background;
     }
@@ -30,13 +101,10 @@ new QWebChannel(qt.webChannelTransport, function (channel) {
         fit.fit();
     });
     term.open(host);
-    let scrollTimer;
-    host.addEventListener("scroll", () => {
-        host.classList.add("scrolling");
-        clearTimeout(scrollTimer);
-        scrollTimer = setTimeout(() => host.classList.remove("scrolling"), 700);
-    }, true);
+    attachScrollbar(term);
     fit.fit();
+    bridge.copyRequested.connect(() => bridge.copySelection(term.getSelection()));
+    bridge.pasteRequested.connect(text => term.paste(text));
     term.onData(text => bridge.input(text));
     term.onResize(size => bridge.resize(size.cols, size.rows));
     bridge.resize(term.cols, term.rows);

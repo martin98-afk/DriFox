@@ -261,13 +261,14 @@ wheels = [
 
 [[package]]
 name = "drifox"
-version = "0.7.6"
+version = "0.7.7"
 source = { editable = "." }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "fastapi" },
     { name = "html2text" },
     { name = "httpx" },
+    { name = "jsonschema" },
     { name = "keyboard" },
     { name = "keyring" },
     { name = "loguru" },
@@ -337,6 +338,7 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.100.0" },
     { name = "html2text", specifier = ">=2020.1.16" },
     { name = "httpx", specifier = ">=0.25.0" },
+    { name = "jsonschema", specifier = ">=4.18" },
     { name = "keyboard", specifier = ">=0.13.5" },
     { name = "keyring", specifier = ">=25.0.0" },
     { name = "loguru", specifier = ">=0.7.0" },
