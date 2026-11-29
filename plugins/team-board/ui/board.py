@@ -5,7 +5,7 @@ from html import escape
 from typing import cast
 
 from PyQt5.QtCore import Qt, QTimer
-from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPalette
+from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPainter, QPalette
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -300,7 +300,7 @@ class TeamBoard(QWidget):
         self._apply_metrics()
         font = f"font-family: '{global_font_family()}';"
         self.setStyleSheet(
-            f"QWidget#teamBoard {{ background: {c.canvas}; {font} }}"
+            f"QWidget#teamBoard {{ {font} }}"
             f"QLabel#teamName {{ {font_size_css(21)} {font} font-weight: 650; color: {c.ink}; }}"
             f"QLabel#summary, QLabel#empty {{ {font_size_css(12)} {font} color: {c.muted}; }}"
             f"QPushButton {{ {font_size_css(12)} {font} border: none; border-radius: 8px;"
@@ -329,6 +329,14 @@ class TeamBoard(QWidget):
                 if bar is not None:
                     bar.update()
         self.update()
+
+    def paintEvent(self, event):
+        """半透明底色：壁纸从内容区透出，卡片仍是不透明的深色块。"""
+        p = QPainter(self)
+        wash = QColor(self.colors.canvas)
+        wash.setAlpha(205)
+        p.fillRect(self.rect(), wash)
+        p.end()
 
     def showEvent(self, a0):
         super().showEvent(a0)
