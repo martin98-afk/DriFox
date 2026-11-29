@@ -52,6 +52,8 @@ _REAL_METHODS = (
     "_sync_scroll_maximum",
     "_install_batch_placeholder",
     "_take_batch_placeholder",
+    "_expand_history_at",
+    "_has_recent_user_scroll_input",
     "_pop_batch_overhead",
     "_apply_placeholder_height",
     "_layout_offset_before",
@@ -154,6 +156,8 @@ def host(qapp):
         "_sync_single_card_width",
         "_schedule_bottom_snap",
         "_scroll_diag",
+        # 本组单测隔离首报高度补偿；拖动阅读锚点由真实窗口回归覆盖。
+        "_remember_reading_offset",
         "_scroll_to_bottom",
         "_maybe_schedule_lazy_process",
         "_enqueue_card_diff_stats",

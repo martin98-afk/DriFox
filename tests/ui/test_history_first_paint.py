@@ -677,18 +677,22 @@ def test_drag_back_into_recycled_tall_reply(ui_app, qtbot, monkeypatch):
         excerpt = blocked[0].page()._history_excerpt
         assert "再次阅读这一段文字" in excerpt.text and excerpt.isVisible()
         assert card.graphicsEffect() is None
+        surface = blocked[0].focusProxy()
+        if surface is not None:
+            assert not surface.testAttribute(Qt.WA_AlwaysStackOnTop), "旧网页合成面不能覆盖摘录"
+        restore_stacking = excerpt._web_surface is not None
         box = excerpt.visibleRegion().boundingRect()
         assert box.height() > 0
         image = QImage(box.size(), QImage.Format_ARGB32)
         image.fill(Qt.transparent)
         excerpt.render(image, QPoint(), QRegion(box), QWidget.DrawChildren)
         pixels = image.constBits().asstring(image.byteCount())
-        assert any(pixels[3::4]) and not all(pixels[3::4])
-        assert not blocked[0].mask().isEmpty()
+        assert max(pixels[2::4]) - min(pixels[2::4]) > 48
         assert abs(bar.value() - card.y() - offset) <= 2
     render(blocked[0])
     qtbot.waitUntil(lambda: sip.isdeleted(excerpt), timeout=10000)
-    assert blocked[0].mask().isEmpty()
+    if restore_stacking:
+        assert surface.testAttribute(Qt.WA_AlwaysStackOnTop)
     qtbot.waitUntil(lambda: bool(mw._batch_cards[idx] and mw._batch_cards[idx][0].is_layout_height_settled()))
     qtbot.wait(800)
     card = mw._batch_cards[idx][0]

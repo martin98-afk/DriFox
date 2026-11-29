@@ -43,7 +43,7 @@
 ## 四、性能 / 卡顿 / 崩溃
 
 ```
-1. 建基线：snapshot_project.py + scripts/measure_perf.py（量化毫秒数）
+1. 记录版本与复现条件。界面卡顿按[真实窗口调试手册](window-debugging.md)回放操作并采集基线；纯 Python 热点可用对应的微基准。
 2. 确认能否在子进程复现；不能 = 主程序环境固有成本
 3. 按 perf-playbook.md §二 二分定位
 4. 修完对比数字 + 加 -m perf 防回归

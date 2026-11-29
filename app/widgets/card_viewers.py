@@ -8830,10 +8830,10 @@ class CodeWebViewer(QWebEngineView):
         excerpt = self.page().__dict__.get("_history_excerpt")
         if excerpt is None:
             return script
-        # DOM 写入回调可能早于首个合成帧。跨两次绘制机会后再移除原摘录。
+        # 先上报正文高度，再给宿主布局和 Chromium 合成新尺寸的机会。
         return script + (
             "\n;requestAnimationFrame(() => { reportHeight(); requestAnimationFrame(() => "
-            f"{{ console.log('pywebview_history_painted:{excerpt.token}'); reportHeight(); }}); }});"
+            f"requestAnimationFrame(() => console.log('pywebview_history_painted:{excerpt.token}'))); }});"
         )
 
     def _perform_update(self):

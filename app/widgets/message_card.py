@@ -4301,7 +4301,7 @@ class MessageCard(SimpleCardWidget):
         placeholder = self._viewer_layout.itemAt(0)
         if placeholder and placeholder.widget():
             placeholder.widget().hide()
-        self._history_excerpt = HistoryExcerpt(text, self._viewer_container)
+        self._history_excerpt = HistoryExcerpt(text, self)
 
     def ensure_rendered(self, delay_ms: int = 0):
         """如果还没渲染，懒加载创建QWebViewer并渲染内容

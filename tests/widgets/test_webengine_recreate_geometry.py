@@ -50,7 +50,7 @@ def test_recreate_removes_old_layout_item_and_pins_height():
     try:
         from app.widgets.history_span import HistoryExcerpt
 
-        excerpt = HistoryExcerpt("等待完整回复", card._viewer_container)
+        excerpt = HistoryExcerpt("等待完整回复", card)
         excerpt.attach_viewer(old)
         count_before = card._viewer_layout.count()
         height_before = card.height()

@@ -1,0 +1,93 @@
+# 真实窗口调试、录制与回放
+
+从仓库根目录运行。以下命令使用 Windows PowerShell。先选要验证的现象，再选观测方式。
+
+| 想知道什么 | 运行入口 | 读哪个结果 |
+| --- | --- | --- |
+| 滑块是否跟手、松手后是否跳到别的消息 | `tests/ui/test_history_first_paint.py` | 滑块中心、消息批次、卡片相对视口上沿的偏移 |
+| 思考分组折叠时是否挪动阅读位置 | `tests/ui/test_compact_group_scroll.py` | 点击真实网页标题后，它在视口中的位置 |
+| 用户实际看到白帧、旧正文或叠字 | 本技能的 `scripts/record_ui.py` | 目标窗口 HWND 的 PNG 序列及时间轴 |
+| 拖动时输入堵了还是画面跟不上 | `tests/ui/test_scroll_frame_pacing.py` | 输入排队分位数、正文变化帧间隔、位移 |
+| 内存涨在哪里 | `tools.ui_driver.memory()`、`scripts/mem_track.py` | 主进程私有提交、工作集、WebEngine 子进程 RSS 和进程数分别记录 |
+
+## 启动和造数据
+
+```powershell
+$py = '.\.venv\Scripts\python.exe'
+$skill = 'plugins/system-skills/skills/drifox-dev'
+$env:PYTHONIOENCODING = 'utf-8'
+# 新克隆在 Windows 上先执行 uv sync --all-groups
+& $py -V
+```
+
+手动试界面时，在独立的 PowerShell 窗口执行下列两行，关闭测试应用后退出该终端。数据路径随此次启动生成。如果启用了单实例，二次启动可能唤起已有窗口，源码入口见 `main.py` 的 `SingleInstanceGuard`。
+
+```powershell
+$env:DRIFOX_DATA_DIR = Join-Path $env:TEMP ("drifox-manual-" + [guid]::NewGuid())
+& .\.venv\Scripts\python.exe main.py
+```
+
+要让故障反复出现，直接跑真实窗口测试。每个 pytest 进程由 `tests/ui/conftest.py` 在导入应用前设置临时数据目录和渲染后端，初始化 QtWebEngine、共享 profile、插件和主窗口。测试窗口默认移出屏幕并保持显示。逐帧录制和帧间隔测试会把目标窗口移回可见桌面。
+
+```powershell
+$env:DRIFOX_UI_RENDER_BACKEND = 'hardware'
+$node = 'tests/ui/test_history_first_paint.py::test_long_history_scrollbar_drag_reaches_first_round[opening]'
+& $py -m pytest -q $node
+& $py -m pytest -q tests/ui/test_history_first_paint.py::test_drag_back_into_recycled_tall_reply
+& $py -m pytest -q tests/ui/test_compact_group_scroll.py
+```
+
+长历史用例在临时会话写入 600 轮合成问答，切入会话后向 Qt 滑块发左键按下、32 次移动和松开事件，分别停在中段和第 1 轮。`opening` 从开场拖动，`reading` 先等起始回复排版。其他参数化节点用 `& $py -m pytest --collect-only -q tests/ui/test_history_first_paint.py` 查。长回复回收用例临时拦住目标页面首次提交，先断言摘录可读，再放行页面并断言阅读偏移保持。这样即使机器很快，也能测出等待期的错误。
+
+## 操作与静态截屏
+
+在接收 `ui_app, qtbot, tmp_path` 的用例里，`ui_app["tm"]` 是顶层窗口，`ui_app["chat_window"]` 是聊天窗口。已有的 `tools.ui_driver` 由 fixture 启用。用 `tree(root, depth=2)` 找控件，再用 `find({"objectName": ...}, root)` 缩小查找范围。普通按钮可用 `click(widget)`，输入框可用 `type_text(widget, text)`。页面内点击可参考简洁折叠用例对 `viewer.focusProxy()` 发送鼠标事件。设置数值的 `scroll(widget, value)` 适合布置起点。复现拖滑块时要用 `_slider_rect` 和 `_slider_event` 走按住、移动、释放的完整路径。
+
+```python
+from tools.ui_driver import screenshot
+
+chat = ui_app["chat_window"]
+qtbot.waitUntil(lambda: not chat._loading_session and not chat._pending_lazy_cards)
+png = screenshot(chat.chat_scroll_area.viewport())
+assert png
+(tmp_path / "viewport.png").write_bytes(png)
+```
+
+布局检查记录 `card.mapTo(viewport, QPoint()).y()`、`bar.value()`、`bar.maximum()` 和目标轮次。等待正文排版可读卡片的 `is_layout_height_settled()`。排查页面内容时可单独记录测试回复的唯一文本标记和 DOM 回调时间。Qt 控件抓图、DOM 可读、Windows 已合成画面是三个不同的时刻。出现一帧白闪、字体重叠或上个会话的内容时，查看实际窗口序列。
+
+## 录制、截取一帧与播放
+
+在 Windows 交互桌面上运行。录制脚本只选一个使用 `ui_app` 的测试节点，并只采集其主窗口。需要测试解释器中有支持 `window_hwnd` 参数的 `windows-capture`。如缺失，可执行 `uv pip install --python $py windows-capture`。MP4 转码另需 PATH 上的 FFmpeg；查看原始 PNG 不依赖 FFmpeg。
+
+```powershell
+$env:QT_QPA_PLATFORM = 'windows'
+$clip = Join-Path $env:TEMP ("drifox-replay-" + [guid]::NewGuid())
+& $py "$skill/scripts/record_ui.py" $node --out $clip
+if ($LASTEXITCODE -ne 0) { throw "UI 用例或录制失败，检查 pytest 输出和已保存的帧" }
+Import-Csv "$clip/frames.csv" | Select-Object -First 5
+ffmpeg -hide_banner -loglevel error -f concat -safe 0 -i "$clip/frames.ffconcat" -vf "scale=1120:760:force_original_aspect_ratio=decrease,pad=1120:760:(ow-iw)/2:(oh-ih)/2" -fps_mode vfr -c:v libx264 -pix_fmt yuv420p "$clip/replay.mp4"
+if ($LASTEXITCODE -ne 0) { throw "MP4 转码失败" }
+Invoke-Item "$clip/replay.mp4"
+```
+
+`frames.csv` 的 `elapsed_ms` 来自 WGC 的帧时间戳，从第一张捕获帧起算。聊天区滑块的按下、松手及当时位置另存于 `actions.csv`。用两表的 `received_ms` 找松手附近的 PNG，这一列采用同一进程的单调时钟，窗口帧的回调到达会有投递延迟。打开同名 PNG 可以放大看某一帧。MP4 沿用源帧间隔，适合交流，判读单帧文字用原始 PNG。默认请求的最小采样间隔为 33 ms；查短闪时另开一次录制，给新目录加 `--interval-ms 0`。用例通过后继续采集 300 ms，让最后一次松手后的合成帧进入录像；用 `--tail-ms 1000` 可以观察更长的动画收尾。PNG 编码、磁盘速度和系统合成都影响可取得的帧数。重放手势时重新运行同一个 pytest 节点；播放视频用于检查已经采到的画面。
+
+如果要量化某条回复的白帧，先在 GUI 线程取正文容器相对窗口的位置，用窗口宽高归一化，再按捕获帧实际宽高裁 ROI，兼容 DPI 与窗口尺寸变化。仅从目标卡进入视口并且 ROI 可定位时计数，报告区域、采样窗口和捕获总帧数。本次长历史对照用了正文左上角最多 320 × 110 逻辑像素，逐帧核对文字；暗色、壁纸、代码高亮等场景需要重新选背景与判据。用 HWND 捕获能避免截到遮挡窗口。模态弹窗若有独立 HWND，需要明确改采那个窗口。
+
+## 性能对照与回归
+
+```powershell
+$env:DRIFOX_SCROLL_CAPTURE = '1'
+$env:DRIFOX_UI_RENDER_BACKEND = 'hardware'
+& $py -m pytest -q -s 'tests/ui/test_scroll_frame_pacing.py::test_history_scroll_frame_pacing[thumb]'
+$env:DRIFOX_UI_RENDER_BACKEND = 'software'
+& $py -m pytest -q -s 'tests/ui/test_scroll_frame_pacing.py::test_history_scroll_frame_pacing[thumb]'
+```
+
+每次命令启动独立进程，分别加载硬件和软件 **WebView**。上述基准在 600 轮会话按 120 Hz 投递 960 次滑块输入，记录计划投递至 GUI 线程处理的延迟和正文区域变化帧的间隔。需要测滚轮时把参数换成 `[wheel]`。录 PNG 的运行单独做，帧间隔基准只取样计算校验值。核对输出里的后端、位移、样本数、p95/p99/最大值和超过 33.4 ms 的间隔数。输入排队数据不包含物理鼠标和显示器扫描的延迟。
+
+比较修改前后时固定会话内容、窗口大小、DPI、主题、手势和是否已完成首屏排版。可用两个版本或已有功能开关，按旧、新、新、旧交错启动独立进程，冷页和池命中分别记录。对读者最有意义的结果通常是滑块到哪一轮、松手后偏移多少像素、多久能读到文字、正文出现前有没有闪过别的轮次。记录到 `docs/perf/perf-ledger.md` 时附上样本、口径、复现节点和未验证的平台或主题。
+
+内存可在同一测试场景的「打开」「连续拖动」「静置回收」各调用一次 `tools.ui_driver.memory()`，分别比较 `main_private_mb`、`main_ws_mb`、`webengine_rss_mb` 与 `webengine_count`。查指定进程的曲线，传入实际 PID，例如 `& $py scripts/mem_track.py --pid 12345 --duration 30 --output "$clip/memory.json"`。不传 PID 时测量的是采样脚本自身。`scripts/measure_perf.py --scenario memory` 使用 Python 字典代理负载，衡量真实聊天内存需保留 WebEngine 子进程数据。
+
+如用例在 Windows 报原生访问异常，先独立重跑该节点并定位 **第一次 Python 断言或异常**。Qt 控件销毁期的 AV 可能遮住更早的测试桩缺失方法。纯状态逻辑用普通对象或 mock 隔离原生 I/O；必须验证真实合成和回收时用 `ui_app` 的初始化顺序，硬件和软件各起独立进程。

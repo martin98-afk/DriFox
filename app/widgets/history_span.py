@@ -1,15 +1,20 @@
 """长会话滑块经过未挂载的消息时，直接绘制视口内的文字摘录。"""
 
-import weakref
 from itertools import count
 
-from PyQt5.QtCore import QEvent, QRect, Qt
 from PyQt5 import sip
-from PyQt5.QtGui import QColor, QPainter, QRegion
+from PyQt5.QtCore import QEvent, QRect, Qt
+from PyQt5.QtGui import QColor, QFont, QPainter, QPalette
 from PyQt5.QtWidgets import QWidget
 
-from app.utils.design_tokens import Colors
+from app.utils.design_tokens import Colors, _rgba_to_qcolor, chat_font_family, opaque_surface_color, scale_font_size
 from app.utils.session_preview import get_reply_preview
+
+
+def _excerpt_font():
+    font = QFont(chat_font_family())
+    font.setPixelSize(scale_font_size(14))
+    return font
 
 
 class HistorySpan(QWidget):
@@ -18,6 +23,7 @@ class HistorySpan(QWidget):
         self.batches = batches
         self.step = step
         self._previews = {}
+        self._text_font = _excerpt_font()
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.setFocusPolicy(Qt.NoFocus)
 
@@ -58,6 +64,7 @@ class HistorySpan(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
+        painter.setFont(self._text_font)
         painter.setPen(QColor(Colors.TEXT_PRIMARY))
         first = max(0, event.rect().top() // self.step)
         last = min(len(self.batches), event.rect().bottom() // self.step + 1)
@@ -75,9 +82,19 @@ class HistoryExcerpt(QWidget):
 
     _tokens = count(1)
 
-    def __init__(self, text, parent):
+    def __init__(self, text, card):
+        parent = card._viewer_container
         super().__init__(parent)
-        self._viewer = None
+        surface = card.parentWidget()
+        backdrop = (
+            surface.palette().color(QPalette.Window).name()
+            if surface is not None and surface.autoFillBackground()
+            else Colors.CONTENT_BG
+        )
+        tint = card._base_bg
+        self.background = opaque_surface_color(tint, _rgba_to_qcolor(tint).alpha(), backdrop)
+        self._text_font = _excerpt_font()
+        self._web_surface = None
         self.token = str(next(self._tokens))
         self.text = text
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
@@ -93,7 +110,9 @@ class HistoryExcerpt(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
+        painter.setFont(self._text_font)
         painter.setPen(QColor(Colors.TEXT_PRIMARY))
+        painter.fillRect(event.rect(), self.background)
         visible = self.visibleRegion().boundingRect()
         box = self.rect().adjusted(8, visible.top() + 2, -8, 0)
         painter.drawText(box, Qt.TextWordWrap | Qt.AlignTop | Qt.AlignLeft, self.text)
@@ -101,15 +120,17 @@ class HistoryExcerpt(QWidget):
     def attach_viewer(self, viewer):
         # 首次合成就使用摘录所在正文区的尺寸，避免从 40px 空页再拉伸一次。
         viewer.setFixedHeight(viewer.clamp_surface_height(max(1, self.parentWidget().height())))
-        # WebEngine 的合成层可能盖过普通 Qt 子控件。只裁掉绘制，页面仍然可见并正常排版。
-        self._viewer = weakref.ref(viewer)
-        viewer.setMask(QRegion(0, 0, 1, 1))
+        # 透明 WebEngine 的合成子控件默认盖过 Qt 兄弟控件，普通 raise_ 无法盖住池中旧帧。
+        surface = viewer.focusProxy()
+        self._web_surface = surface if surface is not None and surface.testAttribute(Qt.WA_AlwaysStackOnTop) else None
+        if self._web_surface is not None:
+            self._web_surface.setAttribute(Qt.WA_AlwaysStackOnTop, False)
         viewer.page()._history_excerpt = self
         self.raise_()
 
     def dismiss(self):
-        viewer = self._viewer() if self._viewer is not None else None
-        if viewer is not None and not sip.isdeleted(viewer):
-            viewer.clearMask()
+        if self._web_surface is not None and not sip.isdeleted(self._web_surface):
+            self._web_surface.setAttribute(Qt.WA_AlwaysStackOnTop, True)
+        self._web_surface = None
         self.hide()
         self.deleteLater()

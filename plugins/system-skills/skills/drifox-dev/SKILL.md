@@ -1,6 +1,6 @@
 ---
 name: drifox-dev
-description: "DriFox 项目专用开发技能（有状态 · 渐进式披露）。在 DriFox 仓库里做任何开发工作前必须首先加载：功能开发、Bug 修复、UI/卡片/渲染管线改动、流式输出、滚动与卡顿调优、崩溃诊断、插件与 Skill/Agent 开发、代码审查、重构优化、测试与打包。技能把固定规范放在 references/ 子文件按需加载，按任务类型分派（新功能→brainstorming，Bug/崩溃/性能→diagnose，插件→plugin-creator/ui-plugin-creator），并把项目实时状态（git 快照 + GitHub open issues + 已踩坑点库）缓存到 state.json 跨会话复用。即使看起来简单的改动也应该加载本技能——DriFox 架构复杂、模块依赖多，不加载容易违反项目约定。"
+description: "DriFox 仓库开发与调试。用于主程序、插件、真实窗口测试、渲染与性能排查、构建和代码维护。支持隔离启动、Qt 手势回放、Windows 窗口逐帧录制，以及内存和滚动前后对照。"
 ---
 
 # DriFox 开发技能（drifox-dev · 有状态 · 渐进式披露）
@@ -41,6 +41,7 @@ Step 3  推进中持续回写 state（focus / pitfall / decision / question）�
 | **卡 / 慢 / 卡死 / 内存涨 / 白屏** | 性能 | `diagnose` + **先建基线** | `perf-playbook.md` |
 | **崩溃 / 闪退 / 黑屏 / 0xC0000005** | 崩溃 | `diagnose` + 先取 dmp | `perf-playbook.md` §四 |
 | **渲染 / 流式输出 / 滚动跳变 / 空白卡片 / 骨架屏 / WebView** | 渲染 | 直读 | `rendering-pipeline.md` |
+| 启动测试窗口 / 操作 / 截屏 / 录制 / 回放 / 拖动卡顿 | 真窗口调试 | 复现同一手势 | [window-debugging.md](references/window-debugging.md) |
 | 加 UI / 卡片 / 主题 / 设置项 | UI | 直读 | `dev-ui.md` |
 | 写插件 / 加工具 / 加命令 / 加 provider | 插件 | `plugin-creator` 技能 | `dev-tools-hooks.md` |
 | UI 插件（浮动卡 / 渲染器 / 消息元素 / 欢迎 tab） | UI 插件 | `ui-plugin-creator` 技能 | — |
@@ -75,6 +76,7 @@ Step 3  推进中持续回写 state（focus / pitfall / decision / question）�
 |------|--------|
 | `architecture.md` | 看架构 / 目录 / 插件化契约 / 定位文件 |
 | `rendering-pipeline.md` | 消息渲染、流式、滚动、WebView、骨架屏、图表 |
+| [window-debugging.md](references/window-debugging.md) | 隔离启动 / 窗口截图与录像 / 手势回放 / 输入与合成帧 / 内存对照 |
 | `perf-playbook.md` | 卡顿 / 内存 / 崩溃 / 线程与 Qt 生命周期 / 性能基线 |
 | `known-pitfalls.md` | 开工前扫一眼同类坑；收工后往里加 |
 | `dev-ui.md` | 通用 UI / 卡片 / 主题 / 设置项 |
@@ -97,7 +99,7 @@ Step 3  推进中持续回写 state（focus / pitfall / decision / question）�
 | 包管理 | uv（`uv sync --all-groups`）；也有 pyproject + pip 兜底 |
 | 入口 | `main.py`（GUI）/ `cli.py` |
 | 主分支 | `dev`（发布分支 `main`） |
-| 工作目录 | `D:/work/DriFox`（根目录内一律相对路径） |
+| 工作目录 | 当前 DriFox 仓库根目录（示例命令从这里执行） |
 | 关键文档 | `AGENTS.md`、`README.md`、`CHANGELOG.md`、`CONTRIBUTING.md` |
 
 > 会变的事实（关键文件行数、最近 commit、未提交变更、GitHub issues、版本号）**一律从 `state.json.auto_snapshot` 读**，绝不手抄。
