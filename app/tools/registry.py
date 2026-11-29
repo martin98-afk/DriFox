@@ -331,6 +331,34 @@ class ToolRegistry:
         with self._lock:
             return self._tools.get(name)
 
+    def resolve_forwarded_call(self, call: dict) -> dict:
+        """解析注册的中转工具，保留原始消息和 call ID。无效调用交给中转入口报错。"""
+        import json
+
+        from app.tools.tool_name_mapper import ToolNameMapper
+
+        fn = call["function"]
+        entry = self.get(ToolNameMapper.to_native(fn["name"]))
+        resolver = (entry.metadata or {}).get("resolve_call") if entry else None
+        if not callable(resolver):
+            return call
+        try:
+            payload = fn.get("arguments", {})
+            if isinstance(payload, str):
+                payload = json.loads(payload)
+            if not isinstance(payload, dict):
+                return call
+            name, args = resolver(payload)
+            name = ToolNameMapper.to_native(name)
+            target = self.get(name)
+            if target is None and not name.startswith("mcp__"):
+                return call
+            if target and (target.metadata or {}).get("resolve_call"):
+                return call
+            return {**call, "function": {**fn, "name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+        except (ValueError, TypeError, KeyError):
+            return call
+
     def has(self, name: str) -> bool:
         with self._lock:
             return name in self._tools

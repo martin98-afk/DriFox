@@ -36,6 +36,7 @@ import sys
 from unittest.mock import MagicMock
 
 import pytest
+from PyQt5.QtCore import QCoreApplication, QEvent
 from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
 
 from app.main_widget import OpenAIChatToolWindow
@@ -147,21 +148,38 @@ def _make_window(qapp, per=2):
     return win
 
 
-def test_batch_slot_gap_counts_inner_spacing(qapp):
+@pytest.fixture
+def make_window(qapp, request):
+    def create(per):
+        win = _make_window(qapp, per)
+
+        def dispose():
+            # 持有窗口到用例结束，在 GUI 线程显式销毁，避免下一例布局时析构上例的卡片。
+            win.chat_scroll_area.close()
+            win.chat_scroll_area.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+        request.addfinalizer(dispose)
+        return win
+
+    return create
+
+
+def test_batch_slot_gap_counts_inner_spacing(make_window):
     """槽内间距 = (n-1) × spacing；单卡批次为 0。"""
-    win = _make_window(qapp, per=1)
+    win = make_window(per=1)
     assert win._batch_slot_gap(1) == 0, "单卡批次无内部间距"
     assert win._batch_slot_gap(2) == SPACING
     assert win._batch_slot_gap(3) == 2 * SPACING
 
 
 @pytest.mark.parametrize("per", [1, 2, 3])
-def test_recycle_multi_card_batch_preserves_total_height(qapp, per):
+def test_recycle_multi_card_batch_preserves_total_height(qapp, make_window, per):
     """回收多卡批次后容器总高必须守恒（漏账 = (n-1)×spacing×批次数）。
 
     未修复实测：per=2 → -184px，per=3 → -368px。
     """
-    win = _make_window(qapp, per=per)
+    win = make_window(per=per)
     sb = win.chat_scroll_area.verticalScrollBar()
     sb.setValue(20 * (per * CARD_H + (per - 1) * SPACING + SPACING))
     qapp.processEvents()
@@ -179,9 +197,9 @@ def test_recycle_multi_card_batch_preserves_total_height(qapp, per):
     )
 
 
-def test_apply_placeholder_height_excludes_gap(qapp):
+def test_apply_placeholder_height_excludes_gap(make_window):
     """还原高度必须先扣槽内间距：插回布局后 Qt 自动补回，不扣会让总高虚增。"""
-    win = _make_window(qapp, per=1)
+    win = make_window(per=1)
 
     def _mk():
         card = MessageCard(role="assistant", parent=win.chat_container)
@@ -195,9 +213,9 @@ def test_apply_placeholder_height_excludes_gap(qapp):
     assert c2.height() == CARD_H, f"还原高度不应含 gap：{c2.height()} ≠ {CARD_H}"
 
 
-def test_scroll_does_not_drift_on_repeated_recycle(qapp):
+def test_scroll_does_not_drift_on_repeated_recycle(qapp, make_window):
     """连续上滚 + 每步一轮回收：滚动值零漂移（用户视角的「滚轮乱跳」）。"""
-    win = _make_window(qapp, per=2)
+    win = make_window(per=2)
     sb = win.chat_scroll_area.verticalScrollBar()
     sb.setValue(sb.maximum())
     qapp.processEvents()

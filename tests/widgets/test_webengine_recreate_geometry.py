@@ -48,6 +48,10 @@ def test_recreate_removes_old_layout_item_and_pins_height():
     """重建后 layout 只有新 viewer（无 +1 残留），卡片高度不塌陷。"""
     card, old = _make_card()
     try:
+        from app.widgets.history_span import HistoryExcerpt
+
+        excerpt = HistoryExcerpt("等待完整回复", card)
+        excerpt.attach_viewer(old)
         count_before = card._viewer_layout.count()
         height_before = card.height()
         assert count_before >= 1
@@ -59,6 +63,19 @@ def test_recreate_removes_old_layout_item_and_pins_height():
         assert card._viewer_layout.count() == 1
         assert card._viewer_layout.itemAt(0).widget() is card.viewer
         assert card.viewer is not old
+        assert card.viewer.page()._history_excerpt is excerpt
+        old.page().javaScriptConsoleMessage(0, f"pywebview_history_painted:{excerpt.token}", 1, "")
+        assert not excerpt.isHidden()
+        page = card.viewer.page()
+        page.javaScriptConsoleMessage(0, f"pywebview_history_painted:{excerpt.token}", 1, "")
+        if excerpt._web_surface is not None:
+            # 正文合成时保留底下的摘录；旧页面的延迟回执不能把新页面的摘录摘掉。
+            assert not excerpt.isHidden() and excerpt._web_surface.testAttribute(Qt.WA_AlwaysStackOnTop)
+            old.page().javaScriptConsoleMessage(0, f"pywebview_history_presented:{excerpt.token}", 1, "")
+            assert not excerpt.isHidden()
+            page.javaScriptConsoleMessage(0, f"pywebview_history_presented:{excerpt.token}", 1, "")
+        assert excerpt.isHidden()
+        assert "_history_excerpt" not in page.__dict__
         assert count_before == 2  # QLabel 占位 + 旧 viewer
         assert abs(card.height() - height_before) < 2, (
             f"重建瞬间高度塌陷：{height_before} → {card.height()}"

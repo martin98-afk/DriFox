@@ -44,18 +44,20 @@ def test_reloaders_dispatch_runtime_components(monkeypatch):
         reg.register(comp, _fake_reloader)
     monkeypatch.setattr(kernel, "get_reloader_registry", lambda: reg)
 
-    backend_cls = pytest.importorskip("app.core.conversation.backend").ChatBackend
-    backend = backend_cls.__new__(backend_cls)
+    from app.core.services.plugin_host_service import PluginHostService
+
+    host = PluginHostService()
     fake_pm = MagicMock()
     fake_pm.is_initialized.return_value = True
     fake_pm.get_plugin.return_value.components = {"model_adapters": True}
     fake_pm.get_plugin.return_value.has_component = lambda c: c == "model_adapters"
+    fake_pm.get_plugin.return_value.manifest = {}
     fake_pm.rescan_plugin = MagicMock()
     monkeypatch.setattr(
         "app.plugins.managers.plugin_manager.PluginManager.get_instance",
         staticmethod(lambda: fake_pm),
     )
-    result = backend._reload_single_plugin("demo-plugin", "model_adapters")
+    result = host._reload_single_plugin("demo-plugin", "model_adapters")
     assert result["model_adapters"] is True
     assert ("model_adapters", "demo-plugin") in calls
 

@@ -66,8 +66,8 @@ def dev_instance(tmp_path_factory):
     env["DRIFOX_UI_TEST_SERVER"] = f"127.0.0.1:{_PORT}"
     env.pop("QT_QPA_PLATFORM", None)  # A 档：真实平台
     proc = subprocess.Popen(
-        [sys.executable, str(Path(r"D:/work/DriFox/main.py"))],
-        cwd=r"D:/work/DriFox",
+        [sys.executable, str(Path(__file__).resolve().parents[2] / "main.py")],
+        cwd=data_dir,
         env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -92,7 +92,7 @@ def test_mcp_e2e_full_chain(dev_instance, tmp_path):
     out = _rpc("initialize", {}, msg_id=1)
     assert out["result"]["serverInfo"]["name"] == "drifox-ui-test-server"
 
-    # 2) tools/list：9 工具（M2 7 个 + 二批 ui_session + 补注册 ui_memory）
+    # 2) tools/list：启用测试服务后的工具清单
     out = _rpc("tools/list", {}, msg_id=2)
     names = [t["name"] for t in out["result"]["tools"]]
     expected = {
@@ -105,6 +105,7 @@ def test_mcp_e2e_full_chain(dev_instance, tmp_path):
         "ui_wait",
         "ui_screenshot",
         "ui_session",
+        "ui_send",
     }
     assert set(names) == expected, f"工具清单不符: {sorted(names)}"
 
@@ -112,26 +113,23 @@ def test_mcp_e2e_full_chain(dev_instance, tmp_path):
     tree_data = _call_tool("ui_inspect", {"mode": "tree", "depth": 2}, msg_id=3)
     assert tree_data.get("cls"), "tree 快照为空"
 
-    # 4) ui_inspect mode=find 命中可点按钮 → 领 token
-    find_res = _call_tool(
-        "ui_inspect",
-        {"mode": "find", "selector": {"cls": "QPushButton"}},
-        msg_id=4,
-    )
-    assert find_res.get("found") is True, f"未命中 QPushButton: {find_res}"
-    token = find_res.get("confirm_token")
-    target_name = find_res.get("objectName")
-    assert token, f"未下发 confirm_token: {find_res}"
+    # 明确点击对话区的滚到底部按钮。按类取首个 QPushButton 会随构建
+    # 顺序命中文件选择等模态操作，测试服务随即等待人工输入。
+    selector = {"objectName": "scrollToBottomButton"}
+    deadline = time.monotonic() + 15
+    while True:
+        found = _call_tool("ui_inspect", {"mode": "find", "selector": selector}, msg_id=4)
+        if found.get("found") or time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    assert found.get("found") and found["objectName"] == selector["objectName"], found
+    token = found.get("confirm_token")
+    assert token, found
 
-    # 5) ui_click 无 token → 拒
-    denied = _call_tool("ui_click", {"cls": "QPushButton"}, msg_id=5)
+    denied = _call_tool("ui_click", selector, msg_id=5)
     assert denied.get("clicked") is False and denied.get("blocked_by") == "missing_token"
-
-    # 6) ui_click 带 token → 成功（cls 定位首个 QPushButton）
-    clicked = _call_tool(
-        "ui_click", {"cls": "QPushButton", "confirm_token": token}, msg_id=6
-    )
-    assert clicked.get("clicked") is True, f"带 token 点击失败: {clicked}"
+    clicked = _call_tool("ui_click", {**selector, "confirm_token": token}, msg_id=6)
+    assert clicked.get("clicked") is True, clicked
 
     # 7) ui_screenshot：PNG 非空
     shot = _call_tool("ui_screenshot", {"max_width": 960}, msg_id=7)

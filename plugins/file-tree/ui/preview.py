@@ -732,7 +732,7 @@ class _ImageView(QWidget):
         self._emit_zoom()
 
     def _clamp_offset(self) -> None:
-        """图大于视口时按边界滑动；图完整放得下时不动（松手回中）"""
+        """逐轴限制偏移；放得下的方向保持居中，小图拖动过程由调用方单独处理。"""
         if self._pixmap.isNull():
             self._offset = QPointF(0.0, 0.0)
             return
@@ -741,10 +741,8 @@ class _ImageView(QWidget):
         draw_h = self._pixmap.height() * scale
         limit_x = max(0.0, (draw_w - self.width()) / 2.0)
         limit_y = max(0.0, (draw_h - self.height()) / 2.0)
-        if limit_x > 0:
-            self._offset.setX(max(-limit_x, min(limit_x, self._offset.x())))
-        if limit_y > 0:
-            self._offset.setY(max(-limit_y, min(limit_y, self._offset.y())))
+        self._offset.setX(max(-limit_x, min(limit_x, self._offset.x())))
+        self._offset.setY(max(-limit_y, min(limit_y, self._offset.y())))
 
     # ── 绘制 ──
 
@@ -765,21 +763,24 @@ class _ImageView(QWidget):
     # ── 交互 ──
 
     def wheelEvent(self, event):  # noqa: N802
-        steps = event.angleDelta().y() / 120.0
-        if not steps:
-            steps = event.angleDelta().x() / 120.0
-        if not steps:
+        pixels = event.pixelDelta()
+        delta = pixels if not pixels.isNull() else event.angleDelta()
+        distance = delta.y() or delta.x()
+        if not distance:
             event.accept()
             return
         if event.modifiers() & Qt.ShiftModifier:
             # Shift+滚轮：横向平移（放大后左右查看）
-            self._offset = QPointF(self._offset.x() + steps * 60.0, self._offset.y())
+            dx = distance if not pixels.isNull() else distance / 2.0
+            self._offset = QPointF(self._offset.x() + dx, self._offset.y())
             self._clamp_offset()
             self.update()
             event.accept()
             return
         # 滚轮直接缩放：看图时不必先按住 Ctrl，手感与主流看图器一致
-        self._apply_zoom(self._zoom * (1.2**steps), QPointF(event.pos()))
+        # 触控板按连续逻辑像素计量，与每格滚轮平移 60 px 的现有灵敏度一致。
+        steps = distance / (60.0 if not pixels.isNull() else 120.0)
+        self._apply_zoom(self._zoom * 1.2 ** max(-32.0, min(32.0, steps)), event.posF())
         event.accept()
 
     def mousePressEvent(self, event):  # noqa: N802
@@ -900,8 +901,14 @@ class FilePreviewPage(QWidget):
     def current_kind(self) -> str:
         return self._kind
 
+    def release_image(self) -> None:
+        """文件被替换或预览关闭时释放解码像素。普通窗口隐藏仍保留当前画面。"""
+        if self._image_view.has_image():
+            self._image_view.set_pixmap(QPixmap())
+
     def load(self, path: str) -> bool:
         """载入文件并进入对应视图；返回是否载入成功（失败时显示错误提示页）"""
+        self.release_image()
         self._path = path
         self._kind = detect_kind(path)
         self._md_mode = "render"
@@ -947,7 +954,9 @@ class FilePreviewPage(QWidget):
                 self._md_text = text
                 self._content.setCurrentIndex(_PAGE_MD)
                 self._wrap_btn.setVisible(False)
-                self._md_view.setDocument(QTextDocument(self._md_view))
+                current = self._md_view.document()
+                if current is not None and not current.isEmpty():
+                    self._replace_md_document(QTextDocument(self._md_view))
                 self._refresh_control_icons()
                 self._md_token += 1
                 QTimer.singleShot(0, lambda t=self._md_token: self._render_md_async(t))
@@ -1427,8 +1436,15 @@ class FilePreviewPage(QWidget):
         doc.setBaseUrl(QUrl.fromLocalFile(os.path.dirname(path) + os.sep))
         doc.setMarkdown(text)
         self._apply_md_block_style(doc)
-        self._md_view.setDocument(doc)
+        self._replace_md_document(doc)
         self._md_render_key = self._theme_key()
+
+    def _replace_md_document(self, document: QTextDocument) -> None:
+        # QTextBrowser 只负责销毁内部默认文档；以视图为 parent 的自建文档由本页释放。
+        previous = self._md_view.document()
+        if previous is not None and previous.parent() is self._md_view:
+            previous.deleteLater()
+        self._md_view.setDocument(document)
 
     def _apply_md_block_style(self, doc: QTextDocument) -> None:
         """给等宽块（代码）与缩进块（引用）加底色
@@ -1531,10 +1547,8 @@ class QuickPreviewPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        self._page = FilePreviewPage(self)
-        # 顶栏在快捷预览里没有意义（返回 / 打开方式 / 视图开关都属于全屏预览页）
-        self._page.set_header_visible(False)
-        self._page.context_menu_requested.connect(self.context_menu_requested.emit)
+        self._page: Optional[FilePreviewPage] = None
+        self._page_theme = None
 
         self._tip = QLabel("", self)
         self._tip.setObjectName("file-tree-quick-tip")
@@ -1542,8 +1556,7 @@ class QuickPreviewPanel(QWidget):
         self._tip.setWordWrap(True)
 
         self._stack = QStackedWidget(self)
-        self._stack.addWidget(self._page)  # 0: 内容
-        self._stack.addWidget(self._tip)  # 1: 提示
+        self._stack.addWidget(self._tip)
         layout.addWidget(self._stack, 1)
 
         self._path = ""
@@ -1554,7 +1567,15 @@ class QuickPreviewPanel(QWidget):
         return self._path
 
     def page(self) -> FilePreviewPage:
-        """内容页实例（右键菜单取引用 payload 用）"""
+        """首次访问时构建内容页，目录与空选区只需要提示标签。"""
+        if self._page is None:
+            page = FilePreviewPage(self)
+            page.set_header_visible(False)
+            page.context_menu_requested.connect(self.context_menu_requested.emit)
+            if self._page_theme is not None:
+                page.set_colors(*self._page_theme)
+            self._stack.insertWidget(0, page)
+            self._page = page
         return self._page
 
     def show_path(self, path: str) -> bool:
@@ -1566,8 +1587,9 @@ class QuickPreviewPanel(QWidget):
         if not detect_kind(self._path):
             self.show_hint("该文件类型不支持预览，双击可用系统程序打开")
             return False
-        self._stack.setCurrentIndex(0)
-        ok = self._page.load(self._path)
+        page = self.page()
+        self._stack.setCurrentWidget(page)
+        ok = page.load(self._path)
         if not ok:
             self._path = ""  # 读失败（超大/损坏/二进制）：不留下过期路径
         return ok
@@ -1575,7 +1597,9 @@ class QuickPreviewPanel(QWidget):
     def show_hint(self, text: str) -> None:
         self._path = ""
         self._tip.setText(text or "")
-        self._stack.setCurrentIndex(1)
+        self._stack.setCurrentWidget(self._tip)
+        if self._page is not None:
+            self._page.release_image()
 
     def clear(self) -> None:
         self.show_hint("")
@@ -1600,12 +1624,9 @@ class QuickPreviewPanel(QWidget):
     ) -> None:
         """应用卡片主题色（内容区转发给预览页；顶部分隔线由 splitter handle 绘制）"""
         colors = colors or {}
-        self._page.set_colors(
-            colors,
-            font_family=font_family,
-            font_size=font_size,
-            scrollbar_qss=scrollbar_qss,
-        )
+        self._page_theme = (colors, font_family, font_size, scrollbar_qss)
+        if self._page is not None:
+            self._page.set_colors(*self._page_theme)
         family = font_family or colors.get("font_family", "Microsoft YaHei")
         size = int(font_size or colors.get("font_size", 14))
         secondary = colors.get("text_secondary", QColor(150, 150, 150))

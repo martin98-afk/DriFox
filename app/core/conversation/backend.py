@@ -222,6 +222,7 @@ class ChatBackend(QObject):
     # 参数不透传（arity=0）：消费者需要消息时自己从 session 读，避免跨线程
     # 传递大列表；与 _hook_messages_updated 同风格的空信号。
     messages_updated = pyqtSignal()
+    model_input_captured = pyqtSignal(str, str, object)  # 会话、协议、发送前的输入字段
     stream_started = pyqtSignal()
     stream_chunk = pyqtSignal(str)  # 流式内容片段
     # ⚠️ 签名与引擎侧一致（response: str），不再是旧的 dict —— 见 _TRACE_SIGNAL_ARITY
@@ -800,6 +801,7 @@ class ChatBackend(QObject):
     # 在注册时统一包一层：先跑原回调，再把事件原样 emit 到 Qt 信号供插件订阅。
     _TRACE_SIGNAL_ARITY: Dict[str, int] = {
         "stream_started": 0,
+        "content_received": 1,
         "stream_finished": 1,  # (response,)
         "tool_call_started": 3,  # (tool_call_id, tool_name, arguments)；引擎第 4 参 round_id 不透传
         "tool_result_received": 4,  # (tool_call_id, name, arguments, result)
@@ -817,6 +819,7 @@ class ChatBackend(QObject):
     # 就永远收不到"这一轮结束了"的兜底通知 —— 表现为 in-flight 计时永不停。
     _TRACE_SIGNAL_ALIAS: Dict[str, str] = {
         "error": "error_occurred",
+        "content_received": "stream_chunk",
     }
 
     def _wrap_trace_callback(self, name: str, callback: Callable) -> Callable:
@@ -858,6 +861,31 @@ class ChatBackend(QObject):
                         logger.debug(f"[ChatBackend] conversation_error emit 失败: {e}")
 
         return wrapped
+
+    def capture_model_input(self, session_id: str, protocol: str, body: dict) -> None:
+        """在 transport 线程取输入快照。无人订阅时跳过遍历，采集失败不影响发送。"""
+        try:
+            if not session_id or not self.receivers(self.model_input_captured):
+                return
+            # SDK 的 extra_body 可覆盖同名字段。只取模型输入，认证头和客户端配置留在传输层。
+            extra = body.get("extra_body") or {}
+            keys = ("model", "instructions", "system", "messages", "input", "tools")
+            fields = {key: extra.get(key, body.get(key)) for key in keys if key in extra or key in body}
+
+            def snapshot(value):
+                if isinstance(value, dict):
+                    if value.get("type") == "base64" and isinstance(value.get("data"), str):
+                        return {**value, "data": f"（已省略 Base64 数据，{len(value['data']):,} 字符）"}
+                    return {k: snapshot(v) for k, v in value.items()}
+                if isinstance(value, list):
+                    return [snapshot(v) for v in value]
+                if isinstance(value, str) and value.startswith("data:") and ";base64," in value[:128]:
+                    return f"（已省略 {value[5:value.index(';')]} 数据，{len(value):,} 字符）"
+                return value
+
+            self.model_input_captured.emit(session_id, protocol, snapshot(fields))
+        except Exception as exc:
+            logger.debug(f"[ChatBackend] 模型输入采集失败: {type(exc).__name__}")
 
     def _build_conversation_error_payload(self, message: str) -> dict:
         """组装结构化报错上下文（纯取值，不发信号）。

@@ -265,6 +265,7 @@ class TraceRecord:
     # message_extras：轻量消息的 reasoning 懒读钩子（collector 注入，
     # detail_panel Thinking tab 展开时调用）。无剥离时为 None。
     reasoning_loader: Optional[Callable[[], str]] = None
+    message: Optional[Dict[str, Any]] = None  # 会话消息字段，供结构检查器按需展开
 
     @property
     def lane(self) -> Lane:
@@ -467,6 +468,34 @@ def truncate(text: str, max_chars: int = 120) -> str:
     if len(head) <= max_chars:
         return head
     return head[: max_chars - 1] + "…"
+
+
+# 预览里剥掉的 XML 包裹标签（``<coding_contract>`` / ``<system-reminder>``）。
+# 只认合法标签形态：字母/下划线开头的 tag 名、属性不跨行 —— 正文里的比较
+# 运算（``a < b``）与数学表达式不含空格后的 tag 名，不会被误剥。
+_PREVIEW_TAG_RE = re.compile(r"</?[A-Za-z_][\w\-:.]*(?:\s[^<>\n]*)?/?>")
+
+
+def preview_text(text: str, max_chars: int = 140) -> str:
+    """列表预览文案：剥掉 XML 标签后取首个非空行。
+
+    SYSTEM / HOOK 消息首行往往就是 ``<coding_contract>`` / ``<system-reminder>``
+    这类包裹标签，直接截首行等于整行只有标签，正文一个字都看不到。这里只处理
+    **预览层**（``raw`` 保持原文，详情面板照旧展示全文）。剥完没有正文时回退
+    原文首行，避免预览整个变空。
+    """
+    if not text:
+        return "（空）"
+    cleaned = _PREVIEW_TAG_RE.sub("", text)
+    head = ""
+    for line in cleaned.splitlines():
+        candidate = line.strip()
+        if candidate:
+            head = candidate
+            break
+    if not head:
+        return truncate(text, max_chars)
+    return truncate(head, max_chars)
 
 
 # 主参数优先级：工具名 → 依次尝试的键。取第一个命中的键作为行内摘要。

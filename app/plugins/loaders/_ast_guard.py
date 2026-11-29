@@ -157,9 +157,18 @@ def find_sys_modules_writes(source: str) -> List[SysModulesWrite]:
 
 def _find_sys_modules_writes_in_tree(tree: "ast.Module") -> List[SysModulesWrite]:
     """find_sys_modules_writes 的 tree 内核（parse-once 聚合门复用）。"""
+    writes, _ = _scan_module_tree(tree, set())
+    return writes
+
+
+def _scan_module_tree(tree: ast.Module, entry_names: Set[str]) -> Tuple[List[SysModulesWrite], bool]:
+    """同一遍遍历覆盖所有嵌套作用域，记录入口及写入，保留原先的广度优先顺序。"""
     consts = _module_level_str_constants(tree)
     writes: List[SysModulesWrite] = []
+    has_register = False
     for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name in entry_names:
+            has_register = True
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             if node.func.attr == "update" and _is_sys_modules_attr(node.func.value):
                 writes.append(
@@ -173,7 +182,7 @@ def _find_sys_modules_writes_in_tree(tree: "ast.Module") -> List[SysModulesWrite
                     writes.append(
                         SysModulesWrite(getattr(node, "lineno", 0), "subscript", None if key is None else (key,))
                     )
-    return writes
+    return writes, has_register
 
 
 def _is_dotted_identifier(name: str) -> bool:
@@ -644,30 +653,32 @@ def flush_disk_cache() -> None:
             pass
 
 
-def _analyze_source(source: str, entry_names: Iterable[str]) -> Tuple[str, "_SourceAnalysis"]:
-    """返回 (disk_key, analysis)。disk_key 覆盖全部影响分析产物的输入。"""
+def _analyze_source(source: str, entry_names: Iterable[str]) -> Tuple[str | ast.Module, "_SourceAnalysis"]:
+    """冷解析同时返回本次语法树供编译；命中磁盘缓存时直接编译原文。"""
     digest = hashlib.sha256(source.encode("utf-8", "surrogatepass")).hexdigest()[:32]
-    names_key = ",".join(sorted(set(entry_names)))
+    wanted = set(entry_names)
+    names_key = ",".join(sorted(wanted))
     disk_key = f"{_SCHEMA_VERSION}:{digest}:{names_key}"
     cached = _disk_cache_load().get(disk_key)
     if cached is not None:
         analysis = _SourceAnalysis.from_json(cached)
         if analysis is not None:
-            return disk_key, analysis
+            return source, analysis
     try:
         tree = ast.parse(source)
     except SyntaxError:
         analysis = _SourceAnalysis([], False, [], True)
         _disk_cache_store(disk_key, analysis)
-        return disk_key, analysis
+        return source, analysis
+    writes, has_register = _scan_module_tree(tree, wanted)
     analysis = _SourceAnalysis(
-        writes=_find_sys_modules_writes_in_tree(tree),
-        has_register=_has_register_in_tree(tree, set(entry_names)),
+        writes=writes,
+        has_register=has_register,
         dangerous_imports=_audit_dangerous_imports_in_tree(tree),
         syntax_error=False,
     )
     _disk_cache_store(disk_key, analysis)
-    return disk_key, analysis
+    return tree, analysis
 
 
 def _schedule_flush(delay: float = 1.5) -> None:
@@ -694,15 +705,30 @@ def guard_plugin_module_once(
     allowed_sys_modules: Iterable[str] = (),
     plugin_dir: Optional[Path] = None,
 ) -> GuardResult:
-    """P1b：插件模块加载前的 parse-once 聚合门。
+    """仅获取检查结论，供已有独立编译缓存的加载器使用。"""
+    result, _ = guard_plugin_source(
+        source,
+        path,
+        require_register=require_register,
+        component=component,
+        entry_names=entry_names,
+        allowed_sys_modules=allowed_sys_modules,
+        plugin_dir=plugin_dir,
+    )
+    return result
 
-    与 guard_plugin_module 同判定语义（sys.modules 声明式放行 + 入口检查），
-    额外聚合模块级危险 import 审计；全部判定共享单次 ast.parse
-    （热重载全量重扫时原三独立调用为 3 次 parse，此处收敛为 1 次）。
 
-    Returns:
-        GuardResult — ok=False 时调用方拒载；dangerous_imports 仅告警不拒载。
-    """
+def guard_plugin_source(
+    source: str,
+    path: Path,
+    *,
+    require_register: bool = True,
+    component: str = "",
+    entry_names: Iterable[str] = ("register",),
+    allowed_sys_modules: Iterable[str] = (),
+    plugin_dir: Optional[Path] = None,
+) -> Tuple[GuardResult, str | ast.Module]:
+    """返回当前环境的检查结论及编译输入；AST 仅在本次加载期间存活。"""
     tag = f"[{component}] " if component else ""
     # 入参可能是生成器：本函数内要多次迭代（缓存键 / 分析 / 日志），先固化
     entry_names = tuple(entry_names)
@@ -718,10 +744,11 @@ def guard_plugin_module_once(
     if isinstance(cached, _SourceAnalysis):
         analysis = cached
 
+    compile_input: str | ast.Module = source
     cached_hit = analysis is not None
     if analysis is None:
         # 纯源码分析（writes/has_register/dangerous/syntax_error）可跨进程复用。
-        _disk_key, analysis = _analyze_source(source, entry_names)
+        compile_input, analysis = _analyze_source(source, entry_names)
         if not analysis.syntax_error:
             if len(_guard_cache) >= _GUARD_CACHE_MAX:
                 # 键里已无 path（k[0] 是 sha256），无法再「只淘汰本文件的旧键」。
@@ -746,7 +773,7 @@ def guard_plugin_module_once(
     # 有新条目就排一次延时落盘（daemon Timer，不阻塞调用方）；命中时 dirty=False 直接返回
     if _disk_cache_state["dirty"]:
         _schedule_flush()
-    return result
+    return result, compile_input
 
 
 def _evaluate_analysis(
@@ -813,6 +840,7 @@ __all__ = [
     "has_register_function",
     "guard_plugin_module",
     "guard_plugin_module_once",
+    "guard_plugin_source",
     "GuardResult",
     "audit_dangerous_imports",
     "audit_blocking_calls",

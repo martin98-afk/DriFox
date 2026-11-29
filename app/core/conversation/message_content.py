@@ -225,6 +225,8 @@ def _sanitize_rendering_string(text: str) -> str:
     if not text or not isinstance(text, str):
         return str(text) if text is not None else ""
 
+    if "<" not in text and "```" not in text:
+        return text
     return _SANITIZE_PATTERN.sub("", text)
 
 
@@ -336,82 +338,57 @@ def _safe_truncate_json_array_or_object(serialized: str, max_len: int = 50000) -
     if len(serialized) <= max_len:
         return serialized
 
-    # 判断是数组还是对象
-    is_array = serialized.startswith("[")
-    closer = "]" if is_array else "}"
+    if max_len < 2:
+        raise ValueError("JSON 容器至少需要两个字符")
 
-    # 从 max_len 往前找，找到完整的元素边界
-    # 遍历到 max_len 位置，用状态机找到深度为 1 的第一个逗号
-    depth = 0
-    in_string = False
-    escape_next = False
-    last_comma_at_depth1 = -1
-
-    for pos in range(len(serialized)):
-        if pos > max_len - len(closer) - 1:
-            break
-        c = serialized[pos]
-        if escape_next:
-            escape_next = False
-            continue
-        if c == "\\":
-            escape_next = True
-            continue
-        if c == '"':
-            in_string = not in_string
-            continue
+    # 每个未闭合容器保留最后一个能与祖先一起闭合的位置。优先保留完整的顶层
+    # 成员；第一项本身太大时，可保留其内部已完成的成员。只扫描显示预算内的字符。
+    closers = []
+    cuts = []
+    starts = []
+    in_string = escaped = False
+    for pos, char in enumerate(serialized[:max_len]):
         if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
             continue
-        if c in ("{", "["):
-            depth += 1
-        elif c in ("}", "]"):
-            depth -= 1
-            if depth == 0:
-                # 到达顶层闭合，说明整个 JSON 恰好在这个范围内完整
+        if char == '"':
+            in_string = True
+        elif char in "[{":
+            # 当前容器若连空壳都容不下，祖先已记录可用的截断点。
+            if pos + 2 + len(closers) > max_len:
+                break
+            closers.append("]" if char == "[" else "}")
+            cuts.append(pos + 1)
+            starts.append(pos + 1)
+        elif char == "," and closers:
+            if pos + len(closers) <= max_len:
+                cuts[-1] = pos
+        elif char in "]}":
+            if not closers or char != closers[-1]:
+                break
+            closers.pop()
+            cuts.pop()
+            starts.pop()
+            if not closers:
                 return serialized[: pos + 1]
-        elif c == "," and depth == 1:
-            last_comma_at_depth1 = pos
+            # 完整的子容器也是一个完整值，不必等到后续的逗号才记录。
+            if pos + 1 + len(closers) <= max_len:
+                cuts[-1] = pos + 1
 
-    if last_comma_at_depth1 > 0:
-        truncated = serialized[:last_comma_at_depth1] + closer
-        return truncated
-
-    # 兜底：在目标位置截断并补闭合括号，必须验证合法性
-    fallback = serialized[: max_len - len(closer)] + closer
-    if not _is_json_balanced(fallback):
-        # 再兜底：从末尾反向找最近的开括号，补闭合括号后重建
-        for pos in range(len(serialized) - 1, 0, -1):
-            if serialized[pos] in ("{", "["):
-                fallback = serialized[:pos] + closer
-                if _is_json_balanced(fallback):
-                    return fallback
-    return fallback
-
-
-def _is_json_balanced(text: str) -> bool:
-    """检查 JSON 文本的括号是否平衡"""
-    depth = 0
-    in_string = False
-    escape_next = False
-    for c in text:
-        if escape_next:
-            escape_next = False
-            continue
-        if c == "\\":
-            escape_next = True
-            continue
-        if c == '"':
-            in_string = not in_string
-            continue
-        if in_string:
-            continue
-        if c in ("{", "["):
-            depth += 1
-        elif c in ("}", "]"):
-            depth -= 1
-            if depth < 0:
-                return False
-    return depth == 0
+    if not closers:
+        return "{}"
+    depth = 1
+    for i, cut in enumerate(cuts):
+        # 数组中的行必须完整；连第一行都装不下时只显示空数组。
+        if cut > starts[i] or closers[i] == "]":
+            depth = i + 1
+            break
+    return serialized[:cuts[depth - 1]] + "".join(reversed(closers[:depth]))
 
 
 def _sanitize_tool_args(args: Any) -> Any:
@@ -679,9 +656,16 @@ def content_to_markdown(content: Any) -> str:
             if isinstance(args, dict) and args:
                 # 按 value 类型排序：字符串优先显示（如 path），复杂类型（list/dict）放后面
                 # 这样即使 JSON 被截断，关键短字段如 path 也不会丢失
-                sorted_items = sorted(args.items(), key=lambda x: (0 if isinstance(x[1], str) else 1, len(str(x[1]))))
+                strings = []
+                others = []
+                for item in args.items():
+                    (strings if isinstance(item[1], str) else others).append(item)
+                strings.sort(key=lambda item: len(item[1]))
+                # path + 大型 payload 很常见。仅在多个非字符串字段之间需要比较长度。
+                if len(others) > 1:
+                    others.sort(key=lambda item: len(str(item[1])))
                 args_parts = []
-                for k, v in sorted_items:
+                for k, v in (*strings, *others):
                     if isinstance(v, str):
                         if len(v) > 200:
                             # 截断长字符串但保留 JSON 合法性
@@ -1183,7 +1167,9 @@ def truncate_messages_at(messages: List[Dict[str, Any]], index: int) -> List[Dic
     return out
 
 
-def get_user_round_ranges(messages: List[Dict[str, Any]]) -> List[tuple[int, int]]:
+def get_user_round_ranges(
+    messages: List[Dict[str, Any]], *, consolidated: bool = False
+) -> List[tuple[int, int]]:
     """
     计算每个 user round 的起止索引。
 
@@ -1198,7 +1184,7 @@ def get_user_round_ranges(messages: List[Dict[str, Any]]) -> List[tuple[int, int
     再用下一个 round 的 start 作为本 round 的 end，
     避免 hook 消息同时属于两个 round。
     """
-    canonical_messages = consolidate_messages(messages or [])
+    canonical_messages = messages if consolidated else consolidate_messages(messages or [])
     # 跳过 hook 合成消息（如 Stop block 续命注入的 user 消息），
     # 不作为 round 起点。续命回复纳入前一个真实 user round 范围，
     # 与 build_node_preview_data 的节点过滤保持一致。
@@ -1303,7 +1289,7 @@ def _check_hook_content(content: Any, include_team_mail: bool = False) -> Option
         或 None（不匹配 hook 格式）
     """
     if isinstance(content, str):
-        m = _HOOK_CONTENT_PATTERN.search(content)
+        m = _HOOK_CONTENT_PATTERN.search(content) if "<" in content else None
         if m:
             tag = m.group(1)  # e.g., "pre-user-message-hook"
             return tag
@@ -1314,7 +1300,7 @@ def _check_hook_content(content: Any, include_team_mail: bool = False) -> Option
         for block in content:
             if isinstance(block, dict) and block.get("type") == "text":
                 text = str(block.get("text", ""))
-                m = _HOOK_CONTENT_PATTERN.search(text)
+                m = _HOOK_CONTENT_PATTERN.search(text) if "<" in text else None
                 if m:
                     tag = m.group(1)  # e.g., "pre-user-message-hook"
                     return tag
@@ -1348,6 +1334,10 @@ def _is_hook_injected_team_mail(msg: Dict[str, Any]) -> bool:
                     return True
     return False
 
+def _has_hook_markup(text: str) -> bool:
+    return "<" in text and bool(_HOOK_CONTENT_PATTERN.search(text) or _TEAM_MAIL_HOOK_TAG.search(text))
+
+
 def _is_hook_message(msg: Dict[str, Any]) -> bool:
     """判断消息是否为 hook 内部通知消息
 
@@ -1367,23 +1357,21 @@ def _is_hook_message(msg: Dict[str, Any]) -> bool:
         return True
     # 兜底：检查内容格式（双标签 hook 包裹，或无标记的 <team-mail-hook> 裸标签）
     content = msg.get("content", "")
-    if isinstance(content, str) and (
-        _HOOK_CONTENT_PATTERN.search(content) or _TEAM_MAIL_HOOK_TAG.search(content)
-    ):
-        return True
+    if isinstance(content, str):
+        return _has_hook_markup(content)
     if isinstance(content, list):
         for block in content:
             if isinstance(block, dict) and block.get("type") == "text":
                 text = str(block.get("text", ""))
-                if _HOOK_CONTENT_PATTERN.search(text) or _TEAM_MAIL_HOOK_TAG.search(text):
+                if _has_hook_markup(text):
                     return True
     return False
 
 
 def group_messages_for_display(
-        messages: List[Dict[str, Any]],
+    messages: List[Dict[str, Any]], *, consolidated: bool = False
 ) -> List[List[Dict[str, Any]]]:
-    canonical_messages = consolidate_messages(messages or [])
+    canonical_messages = messages if consolidated else consolidate_messages(messages or [])
     batches: List[List[Dict[str, Any]]] = []
     current_batch: List[Dict[str, Any]] = []
 

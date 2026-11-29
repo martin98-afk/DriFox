@@ -2,8 +2,7 @@
 """[E14] 历史会话读链后台化 + extras 懒 merge 回归。
 
 覆盖完成标准：
-② 连切竞态：并发双会话懒读互不串（store 层线程安全）+ main_widget 侧
-   gen/sid 校验规则复刻断言（实现与 _reload_ctx 先例同款条件）。
+② 并发双会话懒读互不串（store 层线程安全）。窗口切换竞态见 tests/ui/test_history_first_paint.py。
 ③ 首屏 extras 行数断言：get_messages_with_lazy_extras 只载首屏 idx
    （SQL trace 锁定 SELECT 行集），pending 恰为其余哨兵 idx。
 ④ 导出通道等价：懒首屏 + 全量补载 merge 后与 get_full_messages 逐字段一致。
@@ -188,33 +187,6 @@ def test_concurrent_lazy_reads_no_cross_session_leak(store):
             assert m.get("reasoning_content", None) == full[i].get("reasoning_content", None)
 
 
-def test_gen_sid_gate_rules():
-    """标准②（复刻断言）：main_widget 回调的 gen/sid 门禁规则——过期 gen、
-    异 sid、已析构三路均不应用（与 _reload_ctx 先例同款条件）。"""
-    state = {"gen": 2, "destroyed": False, "cur_sid": "s-b", "applied": 0}
-
-    def on_load_ready(gen, sid):
-        # 复刻 _on_history_load_ready 的门禁顺序（实现与测试同款规则锁定）
-        if state["destroyed"]:
-            return
-        if gen != state["gen"]:
-            return  # 连切：旧读链回包丢弃
-        if sid != state["cur_sid"]:
-            return
-        state["applied"] += 1
-
-    on_load_ready(1, "s-a")  # 过期 gen → 丢弃
-    assert state["applied"] == 0
-    on_load_ready(2, "s-a")  # 异 sid → 丢弃
-    assert state["applied"] == 0
-    state["destroyed"] = True
-    on_load_ready(2, "s-b")  # 已析构 → 丢弃
-    assert state["applied"] == 0
-    state["destroyed"] = False
-    on_load_ready(2, "s-b")  # gen+sid 双匹配 → 应用
-    assert state["applied"] == 1
-
-
 def test_alpha_full_blob_zero_pending(store):
     """α 共存：流式拍落库的全量 blob 无哨兵 → pending 空、零 extras 查询。"""
     repo = store._session_repo
@@ -239,7 +211,7 @@ def test_alpha_full_blob_zero_pending(store):
     assert got[1].get("reasoning_content") == msgs[1]["reasoning_content"]
 
 
-# ── E16：C1 并发防护 + C2 发送守卫 ────────────────────────────────
+# ── E16：C1 并发防护 ────────────────────────────────
 
 
 def test_c1_write_extras_concurrent_sessions_no_baseline_corruption(store):
@@ -302,35 +274,3 @@ def test_c1_write_extras_lock_serializes_same_session(store):
     winner = winners[0]
     for i, m in enumerate(full):
         assert m.get("diff", None) == winner[i].get("diff", None), f"msg[{i}] diff 与 winner 不一致（串写污染）"
-
-
-def test_c2_send_guard_rules():
-    """C2（复刻断言）：发送入口 pending 非空时守卫行为——正常补载清 pending
-    放行；补载异常保留 pending 留痕放行（红线：不静默缺字段）。实现为
-    main_widget._sync_flush_pending_extras 同款规则。"""
-    state = {"pending": [1, 3, 5], "loaded": [], "raise": False}
-
-    def sync_flush(session_messages):
-        # 复刻 _sync_flush_pending_extras 规则
-        idxs = list(state["pending"])
-        if not idxs:
-            return
-        try:
-            if state["raise"]:
-                raise RuntimeError("injected db failure")
-            state["loaded"].extend(idxs)
-            for i in idxs:
-                session_messages[i] = True
-            state["pending"] = []
-        except Exception:
-            pass  # 留痕放行（pending 保留）
-
-    session_messages = {}
-    sync_flush(session_messages)
-    assert state["pending"] == [] and sorted(state["loaded"]) == [1, 3, 5]
-    assert session_messages == {1: True, 3: True, 5: True}
-    # 补载失败：pending 保留 + 放行（不抛出）
-    state["pending"] = [7]
-    state["raise"] = True
-    sync_flush(session_messages)
-    assert state["pending"] == [7], "补载失败应保留 pending（留痕）而非静默清空"

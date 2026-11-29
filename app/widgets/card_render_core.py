@@ -16,7 +16,10 @@ import threading
 from collections import OrderedDict
 from functools import lru_cache
 from html import escape, unescape
-from typing import Any, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
+
+if TYPE_CHECKING:
+    from app.widgets.render.web_skeleton import WebSkeleton
 import orjson as json
 from loguru import logger
 from markdown import Markdown
@@ -1722,7 +1725,7 @@ def _has_unclosed_registered_tag(text: str) -> bool:
 # 由全量渲染分发为图表/卡片。半截 fence 的代码若以生肉形式增量注入 DOM，
 # 观感是"代码流式打出来、fence 闭合后被替换消失"（与 think/mood 泄漏同族）。
 # 未闭合期间静默累积，闭合后由全量渲染落地（chart-streaming 骨架/真图）。
-_CHART_FENCE_OPEN_RE = re.compile(r"^\s*(```|~~~)\s*(\w+)")
+_CHART_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*([\w+.-]+)", re.MULTILINE)
 # 只枚举行首围栏；正文行交给 C 层跳过，不再逐行切片、strip 和匹配。
 _CHART_FENCE_LINE_RE = re.compile(r"^[^\S\n]*(?:`{3}|~{3})[^\n]*", re.MULTILINE)
 _CHART_FENCE_LANGS = frozenset({"echarts", "mermaid", "html", "widget", "svg"})
@@ -1911,6 +1914,13 @@ def _content_needs_webengine(content: Any) -> bool:
     if not text:
         # 空内容没有可降级的东西（仅 str 路径能到这里）
         return False
+
+    # 旧历史也会把思考和工具作为协议文本保存。简洁模式的分组、摘要和展开态由网页插件绘制。
+    if "<think>" in text or "<tool>" in text:
+        _, outside_fences = _extract_fenced_code(text)
+        if "<think>" in outside_fences or "<tool>" in outside_fences:
+            _log_render_reason("activity_markup")
+            return True
 
     # 插件注册的 fence lang：拿不到表 → 保守
     plugin_langs = _registered_fence_langs()
@@ -2274,6 +2284,10 @@ def _iter_think_segments(md_text: str) -> list[tuple[int, str, bool]]:
 
 
 def _inject_think_cards(md_text: str, completed: bool = True, compact: bool = False) -> str:
+    return _inject_numbered_think_cards(md_text, completed, compact, 0)[0]
+
+
+def _inject_numbered_think_cards(md_text: str, completed: bool, compact: bool, first_ordinal: int) -> tuple[str, int]:
     """注入思考框HTML。
 
     关键逻辑：<think> 匹配到下一个 <think> 之前的最后一个 </think>，
@@ -2283,7 +2297,7 @@ def _inject_think_cards(md_text: str, completed: bool = True, compact: bool = Fa
     i = 0
     # 消息内思考块序号：作为 FLIP 位置键（data-flip-key），流式态与完成态共用，
     # 结束态重排时 FLIP 才能把"第 N 个思考块"的位移补间成动画。
-    think_ordinal = 0
+    think_ordinal = first_ordinal
     while i < len(md_text):
         start_idx = md_text.find("<think>", i)
         if start_idx == -1:
@@ -2324,7 +2338,7 @@ def _inject_think_cards(md_text: str, completed: bool = True, compact: bool = Fa
                 think_ordinal += 1
             # 空且未闭合也跳过
             i = search_end
-    return "".join(parts)
+    return "".join(parts), think_ordinal - first_ordinal
 
 
 def _render_tag_block(tag: str, content: str, completed: bool, compact: bool = False) -> str:
@@ -3581,11 +3595,9 @@ def _dispatch_final_render_done(seq: int, fut, wself, md_len: int = 0) -> None:
         pass  # viewer C++ 对象已销毁（sip deleted），丢弃
 
 
-# ── Skeleton 全局缓存：_load_skeleton 返回的 HTML 字符串（~54KB）在
-# 多张卡片间共享，避免每张卡片独立构造大段 CSS/JS 模板。
-# 缓存键：(is_light, theme_fingerprint, font_family, ...)
-# OrderedDict LRU：超限时淘汰最久未用条目（骨架 ~54KB/条，48 条 ≈ 2.6MB 上限）
-_skeleton_cache: "OrderedDict[tuple, str]" = OrderedDict()
+# 骨架模板按主题、字体、显示模式及插件资源缓存。视图保留当前模板引用，
+# 确保条目即使从 LRU 淘汰，在途导航仍能读取其脚本。
+_skeleton_cache: "OrderedDict[tuple, WebSkeleton]" = OrderedDict()
 _SKELETON_CACHE_MAX = 48
 # 🆕 方案 A（#33）：骨架缓存版本号——骨架 JS/DOM 结构变更时必须递增，
 # 强制旧缓存失效。教训：#26 data-order 修复依赖骨架 JS 的 getPos 逻辑，
@@ -3859,7 +3871,11 @@ _SKELETON_CACHE_MAX = 48
 # 流式重置 _followTail，搬移/重排后补一次置底。修「没动滚轮，工具栏自己就不置底」。
 # v103：简洁思考预览按内容宽度排版，最多两行；原位更新保留图标和文字样式。
 # v104：两种思考流共用预览样式，移除空预览提示。
-_SKELETON_CACHE_VERSION = 104
+# v105：分组只忽略与程序写入位置相同的滚动事件，同帧手动上翻可以退出跟随。
+# v106：仅在有注入工具框时去重，覆盖已折叠分组中的正式块。
+# +1（v110）：欢迎卡片会话列表摘除进入动画（session-item-in keyframes +
+# 逐条 animation-delay 内联；列表项插入即定态）。CSS 资产变更，旧骨架缓存须失效。
+_SKELETON_CACHE_VERSION = 110
 
 
 def _js_literal(value) -> str:
@@ -4457,9 +4473,11 @@ _STREAMING_DOCK_JS = """
 # 内存与 CPU 成本显著下降。
 _RESET_CONTENT_FOR_REUSE_JS = """
                 (function () {
+                    // 摘录控件可能先于复用页面销毁，清掉随正文提交的交接底色。
+                    document.head.querySelector('style[id^="dfx-history-backdrop-"]')?.remove();
                     var c = document.getElementById('content-placeholder');
                     if (c) { c.innerHTML = ''; c.removeAttribute('data-pending-break'); c.scrollTop = 0;
-                        delete c._groupOverrides; delete c._currentGroups; }
+                        delete c._groupOverrides; }
                     document.body.classList.remove('dfx-grouped');
                     var t = document.getElementById('tool-content');
                     if (t) { t.innerHTML = ''; t.scrollTop = 0; }

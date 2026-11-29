@@ -1,37 +1,25 @@
 ---
 name: drifox-dev
-description: "DriFox 项目专用开发技能（有状态 · 渐进式披露）。在 DriFox 仓库里做任何开发工作前必须首先加载：功能开发、Bug 修复、UI/卡片/渲染管线改动、流式输出、滚动与卡顿调优、崩溃诊断、插件与 Skill/Agent 开发、代码审查、重构优化、测试与打包。技能把固定规范放在 references/ 子文件按需加载，按任务类型分派（新功能→brainstorming，Bug/崩溃/性能→diagnose，插件→plugin-creator/ui-plugin-creator），并把项目实时状态（git 快照 + GitHub open issues + 已踩坑点库）缓存到 state.json 跨会话复用。即使看起来简单的改动也应该加载本技能——DriFox 架构复杂、模块依赖多，不加载容易违反项目约定。"
+description: "DriFox 仓库开发与调试。用于主程序、插件、真实窗口测试、渲染与性能排查、构建和代码维护。支持隔离启动、Qt 手势回放、Windows 窗口逐帧录制，以及内存和滚动前后对照。"
 ---
 
 # DriFox 开发技能（drifox-dev · 有状态 · 渐进式披露）
 
-> 本技能**有状态**。加载时先取 state 摘要，再按任务类型分派到 `references/` 下对应文件。
-> 目的：首屏只吃骨架，把 1000+ 行规范按需加载。
+要启动独立测试窗口、复现鼠标操作、保存截图、录制或回放，直接从[真实窗口调试手册](references/window-debugging.md)选一个 pytest 节点。每次运行由夹具创建临时数据目录。手测用 `main.py`，回归用例由 pytest 构建真实窗口。
 
----
+## 0. 工作区状态
 
-## 0. 加载流程（开局必做，3 步）
+已有任务需要接续时，在仓库根目录执行下列命令读上次焦点与决策。要核对当前分支、提交和未提交内容，直接查看 Git；需要保留本次状态时再刷新快照。
 
-```
-Step 1  取状态摘要
-        python scripts/state_manager.py show --summary
-        → 焦点 / 偏好 / 决策 / 坑点 Top5 / 阻塞问题 / 快照(分支·commit·未提交·GitHub issues)
-        ⚠️ auto_snapshot.last_updated 为空或超过 1 天 → 先跑
-           python scripts/snapshot_project.py   （--no-network 可跳过 GitHub）
-
-Step 2  按 §1 决策树分派，只读这一步真正需要的 references 文件，不要全读
-
-Step 3  推进中持续回写 state（focus / pitfall / decision / question），任务结束 focus --clear
+```powershell
+$devScripts = 'plugins/system-skills/skills/drifox-dev/scripts'
+& .\.venv\Scripts\python.exe "$devScripts/state_manager.py" show --summary
+& .\.venv\Scripts\python.exe "$devScripts/snapshot_project.py" --no-network
 ```
 
-`scripts/` 相对路径：`plugins/system-skills/skills/drifox-dev/scripts/`
+## 1. 按任务选择资料
 
----
-
-## 1. 任务分派决策树（**强制**）
-
-先判类型再动手。任务同时含新增 + 修 Bug：先 brainstorming 定边界，再 diagnose 定位。
-**就高不就低**：拿不准按更重的流程走。
+涉及多个现象时，先从能重现用户操作的入口着手。
 
 | 用户说 | 类型 | 第一步 | 必读 references |
 |--------|------|--------|-----------------|
@@ -41,6 +29,7 @@ Step 3  推进中持续回写 state（focus / pitfall / decision / question）�
 | **卡 / 慢 / 卡死 / 内存涨 / 白屏** | 性能 | `diagnose` + **先建基线** | `perf-playbook.md` |
 | **崩溃 / 闪退 / 黑屏 / 0xC0000005** | 崩溃 | `diagnose` + 先取 dmp | `perf-playbook.md` §四 |
 | **渲染 / 流式输出 / 滚动跳变 / 空白卡片 / 骨架屏 / WebView** | 渲染 | 直读 | `rendering-pipeline.md` |
+| 启动测试窗口 / 操作 / 截屏 / 录制 / 回放 / 拖动卡顿 | 真窗口调试 | 复现同一手势 | [window-debugging.md](references/window-debugging.md) |
 | 加 UI / 卡片 / 主题 / 设置项 | UI | 直读 | `dev-ui.md` |
 | 写插件 / 加工具 / 加命令 / 加 provider | 插件 | `plugin-creator` 技能 | `dev-tools-hooks.md` |
 | UI 插件（浮动卡 / 渲染器 / 消息元素 / 欢迎 tab） | UI 插件 | `ui-plugin-creator` 技能 | — |
@@ -53,7 +42,6 @@ Step 3  推进中持续回写 state（focus / pitfall / decision / question）�
 | 查 state / 改偏好 / 录决策 | 元操作 | 直读 | `state-reference.md` |
 
 > ⚠️ **Bug 不走 brainstorming**。`diagnose` 的第一阶段是构造能跑能验证的反馈循环，没复现前不要碰代码。
-> ⚠️ **新功能优先 brainstorm**。即使用户说「很简单加个字段」，也走 1 问 → 2-3 方案 → 拿到批准。
 > ⚠️ **改渲染/滚动前先读 `known-pitfalls.md`**：这条链路的坑已踩过 20+ 次，重复踩是纯浪费。
 
 ---
@@ -75,6 +63,7 @@ Step 3  推进中持续回写 state（focus / pitfall / decision / question）�
 |------|--------|
 | `architecture.md` | 看架构 / 目录 / 插件化契约 / 定位文件 |
 | `rendering-pipeline.md` | 消息渲染、流式、滚动、WebView、骨架屏、图表 |
+| [window-debugging.md](references/window-debugging.md) | 隔离启动 / 窗口截图与录像 / 手势回放 / 输入与合成帧 / 静置 CPU 与内存对照 |
 | `perf-playbook.md` | 卡顿 / 内存 / 崩溃 / 线程与 Qt 生命周期 / 性能基线 |
 | `known-pitfalls.md` | 开工前扫一眼同类坑；收工后往里加 |
 | `dev-ui.md` | 通用 UI / 卡片 / 主题 / 设置项 |
@@ -97,13 +86,10 @@ Step 3  推进中持续回写 state（focus / pitfall / decision / question）�
 | 包管理 | uv（`uv sync --all-groups`）；也有 pyproject + pip 兜底 |
 | 入口 | `main.py`（GUI）/ `cli.py` |
 | 主分支 | `dev`（发布分支 `main`） |
-| 工作目录 | `D:/work/DriFox`（根目录内一律相对路径） |
+| 工作目录 | 当前 DriFox 仓库根目录（示例命令从这里执行） |
 | 关键文档 | `AGENTS.md`、`README.md`、`CHANGELOG.md`、`CONTRIBUTING.md` |
 
-> 会变的事实（关键文件行数、最近 commit、未提交变更、GitHub issues、版本号）**一律从 `state.json.auto_snapshot` 读**，绝不手抄。
-
-**巨型文件预警**（改动前先想清楚，别再往上堆）：
-`app/main_widget.py` 21000+ 行、`app/core/workers/chat_worker.py` 5000+ 行、`app/core/hook_manager.py` 3000+ 行、`app/widgets/message_card.py`。往这些文件加东西前先确认没有更合适的落点（`app/widgets/modules/`、`app/core/` 子模块）。
+文件行数、版本和工作区状态会随开发变化。查看当前源码或 Git；需要跨会话追踪时记录到快照。大型窗口组件已有 `app/widgets/modules/` 和 `app/core/` 协作模块，可先检索现有职责归属。
 
 ---
 
@@ -119,15 +105,16 @@ drifox-dev（本技能 = 项目约定 + 状态 + 分派）
 
 ---
 
-## 6. 状态保鲜（每次有意义的步骤后）
+## 6. 接续或移交任务
 
-```bash
-python scripts/state_manager.py focus --task "..." --module <module>
-python scripts/state_manager.py pitfall --module X --symptom "..." --cause "..." --fix "..."
-python scripts/state_manager.py decision --scope X --decision "..." --rationale "..."
-python scripts/state_manager.py question --question "..." [--blocking]
-python scripts/state_manager.py focus --clear            # 任务结束
-python scripts/snapshot_project.py                       # 刷新快照
+从仓库根目录运行。按需保存焦点、实测坑点或技术决定；临时调试窗口的输出放在本次录制目录。
+
+```powershell
+$devScripts = 'plugins/system-skills/skills/drifox-dev/scripts'
+$py = '.\.venv\Scripts\python.exe'
+& $py "$devScripts/state_manager.py" focus --task "定位长历史拖动" --module main_widget
+& $py "$devScripts/state_manager.py" show --summary
+& $py "$devScripts/state_manager.py" --help
 ```
 
 坑点库 50 条上限，**满了先归档**：把最老的、已沉淀进 `known-pitfalls.md` 的条目删掉再写新的。

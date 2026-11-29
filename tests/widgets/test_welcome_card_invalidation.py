@@ -20,6 +20,8 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
+from PyQt5.QtWidgets import QWidget
+
 import pytest
 
 
@@ -212,11 +214,11 @@ class TestInvalidationBehavior:
         widget._invalidate_welcome_card()
         assert widget._welcome_card_cache == {}
 
-    def test_pops_cache_entry(self):
+    def test_pops_cache_entry(self, qapp):
         """缓存有值时必须被 pop 出去"""
         widget = self._make_widget()
-        cached = MagicMock()
-        cached.parent.return_value = None
+        cached = QWidget()
+        cached.deleteLater = MagicMock(wraps=cached.deleteLater)
         widget._welcome_card_cache[widget._window_id] = cached
 
         widget._invalidate_welcome_card()
@@ -224,7 +226,7 @@ class TestInvalidationBehavior:
         assert widget._window_id not in widget._welcome_card_cache
         assert cached.deleteLater.called, "应调用 cached.deleteLater()"
 
-    def test_handles_sip_deleted_widget(self, _qt_app):
+    def test_handles_sip_deleted_widget(self, qapp):
         """sip.isdeleted 返回 True 时不应再操作 widget"""
         from PyQt5.QtCore import QObject
 
@@ -239,7 +241,7 @@ class TestInvalidationBehavior:
         # 缓存必然被 pop
         assert widget._window_id not in widget._welcome_card_cache
 
-    def test_display_empty_session_pops_stale_cache(self):
+    def test_display_empty_session_pops_stale_cache(self, qapp):
         """切到空会话时，_display_current_session 必须 pop 旧欢迎卡片缓存。
 
         回归背景（2026-08-19）：修复前 _display_current_session 空会话分支
@@ -251,8 +253,8 @@ class TestInvalidationBehavior:
         """
         widget = self._make_widget()
         # 预置一个"陈旧"欢迎卡片（模拟上一个会话留下的旧快照）
-        stale = MagicMock()
-        stale.parent.return_value = None
+        stale = QWidget()
+        stale.deleteLater = MagicMock(wraps=stale.deleteLater)
         widget._welcome_card_cache[widget._window_id] = stale
 
         # 构造一个空会话（无消息），让 _display_current_session 走空会话分支
@@ -267,6 +269,9 @@ class TestInvalidationBehavior:
         widget.title_edit = MagicMock()
         widget._sync_dialog_title = MagicMock()
         widget._restore_cached_session_cards = MagicMock(return_value=False)
+        widget._restore_kept_session = MagicMock(return_value=False)
+        widget._keep_previous_session_tab = MagicMock(return_value=False)
+        widget._push_workbench_updates = MagicMock()
         widget._clear_chat_area = MagicMock()
         widget._build_user_prefix_cache = MagicMock()
         widget._initial_visible_batch_count = 20
@@ -322,10 +327,11 @@ class TestRerenderWelcomeCard:
         widget = self._make_widget()
         widget._rerender_welcome_card()  # 不抛异常即通过
 
-    def test_rerenders_same_mode(self):
+    def test_rerenders_same_mode(self, qapp):
         """缓存有卡片时以同 mode 重渲染（set_welcome_mode 同 mode 也会刷新 body）"""
         widget = self._make_widget()
-        card = MagicMock()
+        card = QWidget()
+        card.set_welcome_mode = MagicMock()
         card._welcome_mode = "project-dashboard"
         widget._welcome_card_cache[widget._window_id] = card
 

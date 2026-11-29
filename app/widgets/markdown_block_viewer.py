@@ -17,6 +17,7 @@
 
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -25,7 +26,7 @@ from collections import OrderedDict
 from collections.abc import MutableMapping
 from typing import Any, Dict, List, Optional, Tuple
 
-from PyQt5.QtCore import QFile, QEasingCurve, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QFile, QEasingCurve, QPoint, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtSignal
 
 # [X1] 四级派发间隔：常量权威定义在 card_render_core（模块级导出）。
 # 本模块由 message_card 懒导入，彼时 card_render_core 已在 sys.modules，零额外成本。
@@ -35,8 +36,12 @@ from app.widgets.card_render_core import (
     ADAPTIVE_SAFETY_MS,
     ADAPTIVE_SLOW_MS,
     SOFT_BOUNDARY_MERGE_MS,
+    _escape_bare_hash_headers,
+    _get_lexer_cached,
+    _format_tool_progress_badge,
+    get_markdown_instance,
 )
-from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap, QTextOption
+from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap, QTextCursor, QTextOption
 from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
@@ -79,18 +84,6 @@ try:  # pygments 独立包，顶层安全导入
 except Exception:  # pragma: no cover - demo 环境兜底
     _HAS_PYGMENTS = False
     highlight = None  # 保持名字绑定，调用方必须以 _HAS_PYGMENTS 守卫
-
-
-def _md_components():
-    """延迟获取 message_card 的 markdown/Pygments 共享组件。
-
-    必须延迟：message_card 顶层 import 本模块（灰度接入），顶层反向导入会
-    形成循环，导致拿到未初始化的半成品模块（组件缺失被 except 吞掉，
-    正文退化为纯文本渲染——曾致 `##`/`**` 字面显示）。
-    """
-    from app.widgets.message_card import _get_formatter_cached, _get_lexer_cached, get_markdown_instance
-
-    return get_markdown_instance, _get_lexer_cached, _get_formatter_cached
 
 
 def _tool_cn_name_safe(name: str) -> str:
@@ -163,8 +156,6 @@ _THINK_CLOSE = "</think>"
 _TOOL_OPEN = "<tool>"
 _TOOL_CLOSE = "</tool>"
 _CODE_FONT_SIZE = scale_font_size(13)
-_CODE_BORDER = "rgba(58, 63, 71, 0.6)"
-_LANG_COLOR = "#FFA500"
 _BODY_MAX_HEIGHT = 400  # 代码区内部滚动上限(px)
 
 _FENCE_RE = re.compile(r"^([ \t]*)```([\w+#.-]*)[ \t]*\n", re.M)
@@ -348,18 +339,16 @@ class _ThinkingSpinner(QWidget):
         self._timer.setInterval(40)
         self._timer.timeout.connect(self._tick)
 
-    def start(self) -> None:
-        if not self._timer.isActive():
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if Animations.motion_enabled():
             self._timer.start()
 
-    def stop(self) -> None:
+    def hideEvent(self, event) -> None:
         self._timer.stop()
+        super().hideEvent(event)
 
     def _tick(self) -> None:
-        # [PERF] 可见性门控：隐藏 tab / 滚出视口时空转不重绘（相位照常推进，
-        # 恢复可见后从原相位继续，无视觉跳变）。
-        if not self.isVisible():
-            return
         self._angle = (self._angle + 12) % 360
         self.update()
 
@@ -446,7 +435,7 @@ _HTML_PREFIX_CACHE_MAX = 128
 _HTML_PREFIX_CACHE = _RenderCache(_HTML_PREFIX_CACHE_MAX, 2 * 1024 * 1024)
 _TEXT_BLOCK_CACHE_MAX = 512
 _TEXT_BLOCK_CACHE = _RenderCache(_TEXT_BLOCK_CACHE_MAX, 4 * 1024 * 1024)
-# [PERF] 代码块 Pygments 高亮结果缓存：key = (code, lang, style, 字号档位 key)，
+# [PERF] 代码块 Pygments 高亮结果缓存：key = (code, lang, style)，
 # value = <pre> inner HTML。虚拟滚动把 CodeBlockWidget 卸载/重建当常态（批次
 # 回收 → 滚动回看 → 原位重建），实例级缓存随实例死亡、重建路径命中率恒为 0，
 # 必须模块级才能跨重建命中（#9 cProfile 实证 highlight 占导出耗时 46%）。
@@ -484,55 +473,23 @@ def _cache_get(cache: "OrderedDict", key) -> Any:
 
 
 def _highlight_inner_cached(code: str, lang: str) -> Optional[str]:
-    """代码块 Pygments 高亮（带模块级 LRU memo），返回 <pre> inner HTML。
-
-    Pygments 不可用 / lexer 或高亮失败时返回 None，调用方走 escape 兜底。
-
-    key 四元组 = (code, lang, style, 字号档位 key)，逐一唯一决定输出：
-    - style：浅色 friendly / 深色 dracula（与 WebEngine 版同步，见 _apply_highlight
-      原注释）。主题切换经 style 维度自动失效，HTML 本身 theme-agnostic
-      （noclasses=False，token 色由 CSS 注入，test_code_block_icon_theme 固化契约）。
-    - 字号：formatter 的 prestyles 内联 font-size（card_render_core._get_formatter_cached），
-      字号档位一变 HTML 即过期。必须用 `get_ui_font_size_key()`（档位唯一区分），
-      不能用 scale_font_size 的 base 值（FONT_SIZE_OPTIONS 全档 base=14，维度空转，
-      见 _config_fingerprint 的教训注释）。
-
-    ⚠️ key 维度 = formatter 输入的函数：未来给 HtmlFormatter 加任何影响输出的
-    参数（如 noclasses 切换），必须同步扩 key，否则输出脏命中。
-    """
-    style = "friendly" if _is_light_theme() else "dracula"
-    # [T3-A] 超长块降级：跳过 pygments，调用方走 escape/setPlainText 纯文本
-    #（与 I1 同口径）。首次高亮无缓存可命中（文本首次出现），大块 36ms 直接
-    # 转化为构造帧尾刺。
+    """缓存 QTextDocument 使用的内联 token 色，字号由外层 pre 控制。"""
     if len(code) > _QT_CODE_HIGHLIGHT_MAX_CHARS:
         return None
-    try:
-        # 与 WebEngine 版同步：按主题切换 Pygments 风格，否则浅色主题下
-        # dracula 浅灰文字在浅色底上不可见（原 _apply_highlight 逻辑上移）
-        from app.widgets.message_card import set_pygments_style
-
-        set_pygments_style(style)
-    except Exception:
-        pass
-    try:
-        from app.utils.design_tokens import get_ui_font_size_key
-
-        fs_key = get_ui_font_size_key()
-    except Exception:
-        fs_key = "default"
-    key = (code, lang, style, fs_key)
+    style = "friendly" if _is_light_theme() else "dracula"
+    key = (code, lang, style)
     cached = _cache_get(_CODE_HIGHLIGHT_CACHE, key)
     if cached is not None:
         return cached
     if not _HAS_PYGMENTS or highlight is None:
         return None
     try:
-        _, get_lexer_cached, get_formatter_cached = _md_components()
-        lexer = get_lexer_cached(lang)
-        fmt = get_formatter_cached()
-        highlighted = highlight(code, lexer, fmt)
-        m = re.search(r"<pre[^>]*>(.*?)</pre>", highlighted, re.S)
-        inner = m.group(1) if m else None
+        from pygments.formatters import HtmlFormatter
+
+        lexer = _get_lexer_cached(lang)
+        # QTextDocument 没有网页的 Pygments 样式表。缓存带主题颜色的 token，
+        # 才能让原生代码块显示与简洁模式相同的语法高亮。
+        inner = highlight(code, lexer, HtmlFormatter(style=style, noclasses=True, nowrap=True)).removesuffix("\n")
     except Exception:
         inner = None
     if inner is not None and len(inner) <= _CODE_HIGHLIGHT_CACHE_MAX_ITEM_CHARS:
@@ -1211,7 +1168,9 @@ def _block_key(b: Dict[str, Any]) -> str:
     if fp:
         return fp
     if b["type"] == "tool":
-        raw = "tool:" + b.get("name", "") + "|" + b.get("args_raw", "") + "|" + b.get("result", "")
+        raw = repr((b.get("name"), b.get("args_raw"), b.get("result"), b.get("diff"), b.get("success")))
+    elif b["type"] == "tool_streaming":
+        raw = repr((b["tool_call_id"], b["name"], b["preview"], b["char_count"], b["add_lines"], b["del_lines"]))
     elif b["type"] == "table":
         # [FIX] table 块 dict 只含 header/rows（无 html/code/content），旧实现
         # raw 恒为空串 → 全部表格恒定同一指纹（#16 实测 table:3eb416223e9e）：
@@ -1229,9 +1188,6 @@ def _block_key(b: Dict[str, Any]) -> str:
 def _md_to_html(md_fragment: str) -> str:
     """markdown 片段 → 注入行内样式的 HTML（Qt 富文本兼容）。"""
     try:
-        get_markdown_instance, _, _ = _md_components()
-        from app.widgets.card_render_core import _escape_bare_hash_headers
-
         md = get_markdown_instance()
         md.reset()
         # 裸井号编号（`#56 …`）会被 Python-Markdown 当成 ATX 标题：字号暴涨、
@@ -1266,10 +1222,10 @@ def _rich_styles() -> Dict[str, str]:
         "h5": f"font-size:{max(8, body - 1)}px; font-weight:700; color:{t['text']}; margin:8px 0 3px; line-height:1.3;",
         "h6": f"font-size:{max(8, body - 2)}px; font-weight:700; color:{t['text_muted']};"
         f" margin:8px 0 3px; line-height:1.3;",
-        "p": f"margin:8px 0; line-height:1.75; color:{t['text']};",
-        "ul": "margin:8px 0; line-height:1.75; -qt-list-indent:1;",
-        "ol": "margin:8px 0; line-height:1.75; -qt-list-indent:1;",
-        "li": f"margin:3px 0; color:{t['text']};",
+        "p": f"margin:8px 0; line-height:{round(body * 1.7)}px; color:{t['text']};",
+        "ul": "margin:8px 0; line-height:1.75; margin-left:-16px;",
+        "ol": "margin:8px 0; line-height:1.75; margin-left:-16px;",
+        "li": f"margin:4px 0; line-height:{round(body * 1.7)}px; color:{t['text']};",
         "a": f"color:{t['accent']}; text-decoration:none;",
         "strong": f"color:{t['text']}; font-weight:600;",
         "em": f"color:{t['text_secondary']}; font-style:italic;",
@@ -1489,6 +1445,30 @@ class HRSeparator(QFrame):
         """分隔线无内容，reconcile 复用时无需动作。"""
 
 
+class _CodeLineNumbers(QFrame):
+    """按正文里可见行的实际位置绘制行号，包括长代码块内部滚动后的行号。"""
+
+    def __init__(self, editor: QTextEdit, parent: QWidget):
+        super().__init__(parent)
+        self._editor = editor
+        editor.verticalScrollBar().valueChanged.connect(self.update)
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setPen(self.palette().windowText().color())
+        block = self._editor.cursorForPosition(QPoint(0, 0)).block()
+        while block.isValid():
+            rect = self._editor.cursorRect(QTextCursor(block))
+            if rect.top() >= self._editor.viewport().height():
+                break
+            rect.setLeft(0)
+            rect.setRight(self.width() - 14)
+            painter.drawText(rect, Qt.AlignRight | Qt.AlignVCenter, str(block.blockNumber() + 1))
+            block = block.next()
+
+
 class CodeBlockWidget(QFrame):
     """代码块：语言标签栏 + 行号列(主题色) + Pygments 高亮正文 + 复制按钮。"""
 
@@ -1504,99 +1484,108 @@ class CodeBlockWidget(QFrame):
         super().__init__(parent)
         self._raw_code = code
         self._lang = lang
+        self._highlight_style = None
         self.setObjectName("codeBlock")
-        # 高度自适应定时器（先于 _apply_highlight 创建）
         self._height_timer = QTimer(self)
         self._height_timer.setSingleShot(True)
         self._height_timer.setInterval(0)
         self._height_timer.timeout.connect(self._update_height)
-        self.setObjectName("codeBlock")
-        self.setStyleSheet(
-            f"""
-            QFrame#codeBlock {{
-                background: {CodeBlockWidget._code_bg()};
-                border: 1px solid {_CODE_BORDER};
-                border-radius: 10px;
-            }}
-            """
-        )
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
         # ── 顶部工具栏 ──
-        bar = QFrame(self)
-        bar.setStyleSheet(
-            "QFrame { background: rgba(255,255,255,0.03); border:none;"
-            f" border-bottom:1px solid {_CODE_BORDER}; border-top-left-radius:10px; border-top-right-radius:10px; }}"
-        )
-        bar.setFixedHeight(30)
-        bl = QHBoxLayout(bar)
-        bl.setContentsMargins(10, 0, 6, 0)
-        lang_label = QLabel(lang if lang else "Plain Text", bar)
-        lang_label.setStyleSheet(
-            f"{get_font_family_css()} color:{_LANG_COLOR if lang else '#888888'};"
-            f" font-size:{_CODE_FONT_SIZE}px; font-weight:bold; background:transparent; border:none;"
-        )
-        bl.addWidget(lang_label)
+        self._bar = QFrame(self)
+        self._bar.setFixedHeight(43)
+        bl = QHBoxLayout(self._bar)
+        bl.setContentsMargins(10, 0, 14, 0)
+        bl.setSpacing(12)
+        self._lang_label = QLabel(lang or "Plain Text", self._bar)
+        bl.addWidget(self._lang_label)
         bl.addStretch()
-        save_btn = QToolButton(bar)
-        save_btn.setIcon(get_icon("导入"))
-        save_btn.setAutoRaise(True)
-        save_btn.setToolTip("保存本地文件")
-        save_btn.setCursor(Qt.PointingHandCursor)
-        save_btn.clicked.connect(lambda: self.saveFileRequested.emit(self._raw_code, self._lang))
-        copy_btn = QToolButton(bar)
-        copy_btn.setIcon(get_icon("复制"))
-        copy_btn.setAutoRaise(True)
-        copy_btn.setToolTip("复制代码")
-        copy_btn.setCursor(Qt.PointingHandCursor)
-        copy_btn.clicked.connect(self._copy_code)
-        bl.addWidget(save_btn)
-        bl.addWidget(copy_btn)
-        root.addWidget(bar)
+        self._save = QToolButton(self._bar)
+        self._save.setToolTip("保存本地文件")
+        self._save.clicked.connect(lambda: self.saveFileRequested.emit(self._raw_code, self._lang))
+        self._copy = QToolButton(self._bar)
+        self._copy.setToolTip("复制代码")
+        self._copy.clicked.connect(self._copy_code)
+        for button in (self._save, self._copy):
+            button.setAutoRaise(True)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setFixedSize(30, 30)
+            button.setIconSize(QSize(22, 22))
+            bl.addWidget(button)
+        root.addWidget(self._bar)
 
-        # ── 正文区：行号列 + 代码 ──
         body = QHBoxLayout()
-        body.setContentsMargins(0, 6, 0, 6)
-        body.setSpacing(0)
-        self._line_numbers = QLabel("", self)
-        self._line_numbers.setAlignment(Qt.AlignTop | Qt.AlignRight)
-        # 行号列必须限高：QLabel 默认随父容器垂直拉伸，而代码正文（QTextEdit）
-        # 按文档高度定高。不限高时行号列会被拉到卡片全高（实测 2 行代码 →
-        # 行号列 820px vs 正文 62px），整个代码块被撑成巨型。
-        self._line_numbers.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        self._line_numbers.setStyleSheet(
-            f"QLabel {{ color:{self._line_color()}; background:transparent; border:none;"
-            f" font-family:'Consolas',monospace; font-size:{_CODE_FONT_SIZE}px;"
-            " padding:0 8px 0 12px; }"
-        )
-        body.addWidget(self._line_numbers, 0, Qt.AlignTop)
-
+        body.setContentsMargins(0, 8, 10, 8)
+        body.setSpacing(12)
         self.text_edit = QTextEdit(self)
         self.text_edit.setReadOnly(True)
+        self.text_edit.setUndoRedoEnabled(False)
         self.text_edit.setFrameShape(QTextEdit.NoFrame)
         self.text_edit.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self.text_edit.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.text_edit.setWordWrapMode(QTextOption.NoWrap)
-        self.text_edit.setStyleSheet(
-            "QTextEdit { background:" + self._code_bg() + "; border:none;"
-            f" font-family:'Consolas',monospace; font-size:{_CODE_FONT_SIZE}px; }}\n"
-            + ("" if os.environ.get("AB_NOSCROLLBAR") else get_unified_scrollbar_style(6))
-        )
+        self.text_edit.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.text_edit.setLineWrapMode(QTextEdit.NoWrap)
+        self.text_edit.document().setDocumentMargin(0)
+        self._line_numbers = _CodeLineNumbers(self.text_edit, self)
+        body.addWidget(self._line_numbers)
         body.addWidget(self.text_edit, 1)
         root.addLayout(body)
+        self.text_edit.horizontalScrollBar().rangeChanged.connect(lambda: self._height_timer.start())
+        self.refresh_theme()
 
-        self._apply_highlight(code)
-
-    @staticmethod
-    def _line_color() -> str:
-        """行号颜色跟随主题：深色主题白系半透明，浅色主题黑系半透明。"""
-        return "rgba(0,0,0,0.38)" if _is_light_theme() else "rgba(255,255,255,0.35)"
+    def refresh_theme(self) -> None:
+        theme = _qt_theme()
+        border = theme["border"] if theme["light"] else "#2a3447"
+        toolbar = "rgba(0,0,0,0.03)" if theme["light"] else "rgba(255,255,255,0.03)"
+        size = scale_font_size(13)
+        mono = f"font-family:'Consolas',monospace; font-size:{size}px;"
+        bg = self._code_bg()
+        set_style_sheet_if_changed(
+            self, f"QFrame#codeBlock {{ background:{bg}; border:1px solid {border}; border-radius:10px; }}"
+        )
+        set_style_sheet_if_changed(
+            self._bar,
+            f"QFrame {{ background:{toolbar}; border:none; border-bottom:1px solid {border};"
+            " border-top-left-radius:10px; border-top-right-radius:10px; }",
+        )
+        color = theme["accent_warm"] if self._lang else theme["text_muted"]
+        set_style_sheet_if_changed(
+            self._lang_label,
+            f"{get_font_family_css()} color:{color}; font-size:{size}px;"
+            " font-weight:bold; background:transparent; border:none;",
+        )
+        set_style_sheet_if_changed(
+            self._line_numbers,
+            f"QFrame {{ {mono} color:{theme['text_muted']}; background:transparent;"
+            f" border:none; border-right:1px solid {border}; }}",
+        )
+        scroll_style = "" if os.environ.get("AB_NOSCROLLBAR") else get_unified_scrollbar_style(6)
+        set_style_sheet_if_changed(
+            self.text_edit, f"QTextEdit {{ {mono} color:{theme['text']}; background:{bg}; border:none; }}\n" + scroll_style
+        )
+        self._save.setIcon(get_icon("导入"))
+        self._copy.setIcon(get_icon("复制"))
+        highlight_style = (theme["light"], size)
+        if self._highlight_style != highlight_style:
+            self._highlight_style = highlight_style
+            cursor = self.text_edit.textCursor()
+            anchor, position = cursor.anchor(), cursor.position()
+            horizontal = self.text_edit.horizontalScrollBar()
+            vertical = self.text_edit.verticalScrollBar()
+            x, y = horizontal.value(), vertical.value()
+            self._apply_highlight(self._raw_code)
+            cursor = self.text_edit.textCursor()
+            cursor.setPosition(anchor)
+            cursor.setPosition(position, QTextCursor.KeepAnchor)
+            self.text_edit.setTextCursor(cursor)
+            horizontal.setValue(x)
+            vertical.setValue(y)
 
     def _apply_highlight(self, code: str) -> None:
         # [PERF] 高亮结果 memo（_highlight_inner_cached）：虚拟滚动反复重建时
-        # 同 (code, lang, style, 字号) 直接命中缓存，跳过全量 Pygments highlight。
+        # 同 (code, lang, style) 直接命中缓存，跳过全量 Pygments highlight。
         inner = _highlight_inner_cached(code, self._lang)
         if inner is None:
             # [T3-A] 降级路径（pygments 不可用/失败/超长块）：setPlainText 替代
@@ -1604,9 +1593,16 @@ class CodeBlockWidget(QFrame):
             # 继承，视觉与 escape 后 <pre> 一致。
             self.text_edit.setPlainText(code)
         else:
-            self.text_edit.document().setDefaultStyleSheet("pre { margin:0; padding:0 0 0 4px; }")
-            self.text_edit.setHtml(f"<pre style='margin:0; white-space:pre;'>{inner}</pre>")
-        self._line_numbers.setText("\n".join(str(i + 1) for i in range(max(1, len(code.splitlines())))))
+            size = scale_font_size(13)
+            self.text_edit.setHtml(
+                f'<pre style="margin:0; white-space:pre; font-family:Consolas;'
+                f' font-size:{size}px; line-height:{size * 1.5}px;">'
+                f"{inner}</pre>"
+            )
+        doc = self.text_edit.document()
+        width = self._line_numbers.fontMetrics().horizontalAdvance(str(doc.blockCount())) + 13
+        self._line_numbers.setFixedWidth(max(45, width))
+        self._line_numbers.update()
         self._height_timer.start()
 
     def update_content(self, b: Dict[str, Any]) -> None:
@@ -1614,6 +1610,7 @@ class CodeBlockWidget(QFrame):
         code = b.get("code") or ""
         self._raw_code = code
         self._lang = b.get("lang") or ""
+        self._lang_label.setText(self._lang or "Plain Text")
         self._apply_highlight(code)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
@@ -1622,21 +1619,14 @@ class CodeBlockWidget(QFrame):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
-        QTimer.singleShot(0, self._update_height)
+        self._height_timer.start()
 
     def _update_height(self) -> None:
-        if self.text_edit.viewport().width() <= 0:
-            return
-        doc_h = int(self.text_edit.document().size().height()) + 12
-        eff = min(doc_h, _BODY_MAX_HEIGHT)
-        self.text_edit.setFixedHeight(eff)
-        # 行号列与正文同高（Fixed 策略下不会自动跟随，必须显式同步）
-        self._line_numbers.setFixedHeight(eff)
-
-    def sizeHint(self) -> QSize:  # noqa: N802
-        hint = super().sizeHint()
-        doc_h = min(int(self.text_edit.document().size().height()) + 44, _BODY_MAX_HEIGHT + 44)
-        return QSize(hint.width(), max(doc_h, 64))
+        bar = self.text_edit.horizontalScrollBar()
+        scrollbar_height = bar.sizeHint().height() if bar.maximum() > 0 else 0
+        height = min(math.ceil(self.text_edit.document().size().height()) + scrollbar_height, _BODY_MAX_HEIGHT)
+        if self.text_edit.minimumHeight() != height:
+            self.text_edit.setFixedHeight(height)
 
     def _copy_code(self) -> None:
         QApplication.clipboard().setText(self._raw_code)
@@ -1665,21 +1655,22 @@ class _CollapsibleHeightAnimMixin:
             target = 0
             self._expanded = False
         self._chevron.setText(self.CHEVRON_DOWN if self._expanded else self.CHEVRON_RIGHT)
+        if self._anim is not None:
+            self._anim.stop()
         if not Animations.motion_enabled():
             # reduced-motion：跳过补间，直接落终值（收尾回调幂等）
             self._body_wrap.setMaximumHeight(_QWIDGETSIZE_MAX if self._expanded else 0)
             self._on_anim_done()
             return
-        if self._anim is not None:
-            self._anim.stop()
-        self._anim = QPropertyAnimation(self._body_wrap, b"maximumHeight", self)
+        if self._anim is None:
+            self._anim = QPropertyAnimation(self._body_wrap, b"maximumHeight", self)
+            self._anim.finished.connect(self._on_anim_done)
         # 时长/曲线按方向分离（走全局 token）：展开 ENTER_MS + EASE_ENTER，
         # 收起 EXIT_MS + EASE_EXIT（OutCubic 在收起的尾段拖尾明显）
         self._anim.setDuration(Animations.ENTER_MS if self._expanded else Animations.EXIT_MS)
         self._anim.setEasingCurve(QEasingCurve(Animations.EASE_ENTER if self._expanded else Animations.EASE_EXIT))
         self._anim.setStartValue(start)
         self._anim.setEndValue(target)
-        self._anim.finished.connect(self._on_anim_done)
         self._anim.start()
 
     def _on_anim_done(self) -> None:
@@ -1721,8 +1712,8 @@ class ThinkCard(_CollapsibleHeightAnimMixin, QFrame):
             self._icon_label.setText("💡")
         self._icon_label.setFixedSize(18, 18)
         self._icon_label.setAlignment(Qt.AlignCenter)
-        self._spinner = _ThinkingSpinner(header)
-        self._spinner.hide()
+        self._spinner: Optional[_ThinkingSpinner] = None
+        self._header_layout = hl
         self._title_label = QLabel("深度思考", header)
         self._title_label.setStyleSheet(
             f"{get_font_family_css()} color:{Colors.ASSISTANT_CARD_MUTED};"
@@ -1738,7 +1729,7 @@ class ThinkCard(_CollapsibleHeightAnimMixin, QFrame):
         self._chevron.setStyleSheet(
             f"color:{Colors.ASSISTANT_CARD_MUTED}; font-size:{scale_font_size(12)}px; background:transparent;"
         )
-        for w in (self._icon_label, self._spinner, self._title_label, self._preview_label):
+        for w in (self._icon_label, self._title_label, self._preview_label):
             hl.addWidget(w)
         hl.addStretch()
         hl.addWidget(self._chevron)
@@ -1750,8 +1741,7 @@ class ThinkCard(_CollapsibleHeightAnimMixin, QFrame):
         self._body_wrap.setMaximumHeight(0)
         bw = QVBoxLayout(self._body_wrap)
         bw.setContentsMargins(12, 8, 8, 4)
-        plain = content.replace("```", "").strip()
-        self._body_label = QLabel(plain, self._body_wrap)
+        self._body_label = QLabel(self._body_wrap)
         self._body_label.setWordWrap(True)
         self._body_label.setTextFormat(Qt.PlainText)
         self._body_label.setStyleSheet(
@@ -1780,12 +1770,14 @@ class ThinkCard(_CollapsibleHeightAnimMixin, QFrame):
             self._refresh_live_preview()
             self._chevron.hide()
             self._icon_label.hide()
-            self._spinner.start()
+            if self._spinner is None:
+                self._spinner = _ThinkingSpinner(self._header_layout.parentWidget())
+                self._header_layout.insertWidget(0, self._spinner)
             self._spinner.show()
         else:
             self._title_label.show()
-            self._spinner.stop()
-            self._spinner.hide()
+            if self._spinner is not None:
+                self._spinner.hide()
             self._icon_label.show()
             self._chevron.show()
             self._refresh_title()
@@ -1806,14 +1798,16 @@ class ThinkCard(_CollapsibleHeightAnimMixin, QFrame):
     def update_content(self, b: Dict[str, Any]) -> None:
         """流式原位更新（不重建控件）：正文文本 + 完成态标题/预览。"""
         self._content = b.get("content") or ""
-        plain = self._content.replace("```", "").strip()
-        self._body_label.setText(plain)
+        if self._expanded:
+            self._body_label.setText(self._content.replace("```", "").strip())
         if not b.get("completed", True) and self._streaming_active:
             self._refresh_live_preview()
         else:
             self.apply_streaming(not b.get("completed", True))
 
     def toggle(self) -> None:
+        if not self._expanded:
+            self._body_label.setText(self._content.replace("```", "").strip())
         self._toggle_expanded()
 
 
@@ -1956,6 +1950,56 @@ def _format_args_preview_safe(args_raw: str, max_len: int = 80) -> str:
         return ""
 
 
+class ToolProgressRow(QFrame):
+    """与网页共用工具名称、文件预览和进度徽标，参数流期间原位更新。"""
+
+    def __init__(self, block: Dict[str, Any], parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 4, 10, 4)
+        layout.setSpacing(6)
+        self._icon = QLabel(self)
+        self._icon.setFixedSize(18, 18)
+        self._name = QLabel(self)
+        self._name.setTextFormat(Qt.PlainText)
+        self._preview = QLabel(self)
+        self._preview.setTextFormat(Qt.PlainText)
+        self._preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._badge = QLabel(self)
+        self._spinner = _ThinkingSpinner(self)
+        layout.addWidget(self._icon)
+        layout.addWidget(self._name)
+        layout.addWidget(self._spinner)
+        layout.addWidget(self._preview, 1)
+        layout.addWidget(self._badge)
+        self.update_content(block)
+
+    def update_content(self, block: Dict[str, Any]) -> None:
+        name = block["name"]
+        icon = _tool_icon_pixmap(name, "")
+        if icon is not None:
+            self._icon.setPixmap(icon)
+        else:
+            self._icon.setText("⚙")
+        self._name.setText(_tool_cn_name_safe(name) or name)
+        font = get_font_family_css()
+        set_style_sheet_if_changed(
+            self._name, f"{font} color:{_tool_title_color(name)}; font-size:{scale_font_size(13)}px; font-weight:500;"
+        )
+        set_style_sheet_if_changed(
+            self._preview, f"{font} color:{_qt_theme()['text_secondary']}; font-size:{scale_font_size(11)}px;"
+        )
+        preview = block["preview"] or "准备中..."
+        self._preview.setText(preview)
+        self._preview.setToolTip(f"<qt>{_html_mod.escape(preview)}</qt>")
+        badge = "" if block["completed"] else _format_tool_progress_badge(
+            block["char_count"], block["add_lines"], block["del_lines"]
+        )
+        self._badge.setText(badge)
+        self._badge.setVisible(bool(badge))
+        self._spinner.setVisible(not block["completed"])
+
+
 class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
     """工具调用卡：头部(名称+状态徽章+chevron)，展开显示 args/result。"""
 
@@ -1995,7 +2039,8 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
             f" font-size:{_CODE_FONT_SIZE}px; font-weight:600; background:transparent;"
         )
         # 参数单行预览（对齐 WebEngine 版 _format_args_preview：k=v; k2=v2 截断）
-        self._preview_label = QLabel(_format_args_preview_safe(block.get("args_raw") or ""), header)
+        self._preview_label = QLabel(header)
+        self._preview_label.setTextFormat(Qt.PlainText)
         self._preview_label.setStyleSheet(
             f"{get_font_family_css()} color:{Colors.ASSISTANT_CARD_MUTED};"
             f" font-size:{scale_font_size(11)}px; background:transparent;"
@@ -2014,12 +2059,13 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
         )
         self._name_label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
         self._preview_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        for w in (gear, self._name_label, self._preview_label, self._status_label):
-            hl.addWidget(w)
+        hl.addWidget(gear)
+        hl.addWidget(self._name_label)
+        hl.addWidget(self._preview_label, 1)
+        hl.addWidget(self._status_label)
         self._apply_title(block)
         self._update_diff_stats()
-        hl.addStretch()
-        # diff 统计靠右（stretch 之后），避免与长工具名挤压重叠
+        # 参数预览占余宽，徽章保持可见。
         hl.addWidget(self._diff_stats_label)
         hl.addWidget(self._chevron)
         header.clicked.connect(self.toggle)
@@ -2031,7 +2077,7 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
         self._body_lay = QVBoxLayout(self._body_wrap)
         self._body_lay.setContentsMargins(20, 4, 8, 6)
         self._body_lay.setSpacing(6)
-        self._build_body(block)
+        self._body_kind = None  # 首次展开时再构建表格或差异视图。
         root.addWidget(self._body_wrap)
 
         self._apply_status()
@@ -2105,7 +2151,12 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
             return
         self._name_label.setText(block.get("cn_name") or block.get("name") or "工具调用")
         self._preview_label.setVisible(True)
-        self._preview_label.setText(_format_args_preview_safe(block.get("args_raw") or ""))
+        from app.widgets.render_helpers import _format_natural_preview
+
+        name = block.get("name") or ""
+        natural = _format_natural_preview(name, _tool_args_from_block(block))
+        preview = natural.removeprefix(self._name_label.text()).lstrip() if natural else ""
+        self._preview_label.setText(preview or _format_args_preview_safe(block.get("args_raw") or ""))
 
     def update_content(self, b: Dict[str, Any]) -> None:
         """流式原位更新：头部预览/徽章/diff 统计 + body 分支原位或重建（不重建卡片，
@@ -2117,6 +2168,9 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
         if self._icon_is_pixmap and new_icon_pm is not None:
             self._gear_label.setPixmap(new_icon_pm)
         self._update_diff_stats()
+        if self._body_kind is None:
+            self._apply_status()
+            return
         new_kind = "diff" if (b.get("diff") or "") else ""
         if not new_kind:
             has_result = bool((b.get("result") or "").strip())
@@ -2208,6 +2262,8 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
             )
 
     def toggle(self) -> None:
+        if not self._expanded and self._body_kind is None:
+            self._build_body(self._block)
         self._toggle_expanded()
 
 
@@ -2274,6 +2330,9 @@ def _slot_items(blocks: List[Dict[str, Any]]) -> List[Tuple[str, Dict[str, Any]]
     out: List[Tuple[str, Dict[str, Any]]] = []
     for b in blocks:
         t = b["type"]
+        if t == "tool_streaming":
+            out.append((f"progress#{b['tool_call_id']}", b))
+            continue
         seq = counters.get(t, 0)
         counters[t] = seq + 1
         out.append((f"{t}#{seq}", b))
@@ -2321,13 +2380,15 @@ def reconcile_widgets(
     while len(widgets) > common:
         w = widgets.pop()
         layout.removeWidget(w)
+        w.hide()
         w.deleteLater()
     del keys[common:]
     for slot, fp, b in new_pairs[common:]:
         w = builder(b)
+        # 布局末尾可能已有弹性空白。正文插在它前面，避免卡片顶部多出留白。
+        layout.insertWidget(len(widgets), w)
         widgets.append(w)
         keys.append((slot, fp))
-        layout.addWidget(w)
     # 统一校正流式态标记：复用控件的内容指纹不变但闭合状态可能已翻转
     # （think/tool 在流式期间闭合且内容不再变化时，需原地恢复正常态）
     for i, (_, _, b) in enumerate(new_pairs[: len(widgets)]):
@@ -2337,6 +2398,23 @@ def reconcile_widgets(
         elif streaming and isinstance(w, ToolCardWidget):
             w.apply_streaming(not b.get("closed", True))
     return widgets, keys
+
+
+class _ToolActivityScroll(ScrollArea):
+    """内容增高时同步更新外层布局所见的自然高度。"""
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        hint = super().sizeHint()
+        host = self.widget()
+        if host is not None and host.layout() is not None:
+            hint.setHeight(host.sizeHint().height() + 2 * self.frameWidth())
+        return hint
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        handled = super().eventFilter(obj, event)
+        if event.type() == QEvent.LayoutRequest and obj is self.widget():
+            self.updateGeometry()
+        return handled
 
 
 class ToolSectionWidget(QWidget):
@@ -2352,6 +2430,9 @@ class ToolSectionWidget(QWidget):
         # 旧值为 True —— 加载即收起，用户每次都要手动点开才能看到工具/思考内容，
         # 与研究 AI 执行过程的场景相悖。改为展开，需要收起时点分隔条即可。
         self._collapsed = False
+        self._manual_toggle = False
+        self._follow_tail = True
+        self._streaming = False
         self._anim: Optional[QPropertyAnimation] = None
         self._keys: List[Tuple[str, str]] = []
         self._widgets: List[QWidget] = []
@@ -2373,7 +2454,7 @@ class ToolSectionWidget(QWidget):
         cv.setContentsMargins(7, 0, 0, 0)  # 左侧留出竖线位置（对齐 web #tool-content margin-left）
         cv.setSpacing(2)
         # ── 卡片内滚容器：坞态限高的载体 ──
-        self._cards_scroll = ScrollArea(self)
+        self._cards_scroll = _ToolActivityScroll(self)
         self._cards_scroll.setWidgetResizable(True)
         install_fast_wheel(self._cards_scroll)
         self._cards_scroll.setFocusPolicy(Qt.NoFocus)
@@ -2386,6 +2467,9 @@ class ToolSectionWidget(QWidget):
         self._cards_host = QWidget()
         self._cards_host.setStyleSheet("background:transparent;")
         self._cards_scroll.setWidget(self._cards_host)
+        bar = self._cards_scroll.verticalScrollBar()
+        bar.valueChanged.connect(self._track_scroll)
+        bar.rangeChanged.connect(self._follow_scroll_range)
         cv.addWidget(self._cards_scroll)
         # cards_layout 挂到 scroll 内部 host 上
         ch = QVBoxLayout(self._cards_host)
@@ -2406,12 +2490,13 @@ class ToolSectionWidget(QWidget):
         #（widgets 非空），删除路径照常清理。
         if not items and not self._widgets:
             return
+        self._streaming = streaming
         self._widgets, self._keys = reconcile_widgets(
             self._cards_layout, self._widgets, self._keys, items, self._build, streaming
         )
         # 分项计数（对齐 WebEngine 版 .ts-count）：思考 / 操作 / 失败操作
         think_n = sum(1 for _, b in items if b.get("type") == "think")
-        tool_items = [b for _, b in items if b.get("type") == "tool"]
+        tool_items = [b for _, b in items if b["type"] in ("tool", "tool_streaming")]
         fail_n = sum(1 for b in tool_items if b.get("success") is False)
         parts = []
         if think_n:
@@ -2424,45 +2509,36 @@ class ToolSectionWidget(QWidget):
         if not self._collapsed and not self._content_wrap.isVisible():
             self._apply_expand_state()
         self.setVisible(bool(items))
-        # 坞态实时日志：新条目到达自动滚到底（web 版 _scrollToolContentToBottom 语义）
-        if streaming:
-            QTimer.singleShot(0, self._scroll_cards_to_bottom)
 
-    def _scroll_cards_to_bottom(self) -> None:
-        sb = self._cards_scroll.verticalScrollBar()
-        if sb is not None:
-            sb.setValue(sb.maximum())
+    def _track_scroll(self, value: int) -> None:
+        self._follow_tail = self._cards_scroll.verticalScrollBar().maximum() - value <= 2
+
+    def _follow_scroll_range(self, _low: int, high: int) -> None:
+        if self._streaming and self._follow_tail:
+            self._cards_scroll.verticalScrollBar().setValue(high)
 
     @staticmethod
     def _build(b: Dict[str, Any]) -> QWidget:
         if b["type"] == "think":
             return ThinkCard(b["content"], b["completed"])
+        if b["type"] == "tool_streaming":
+            return ToolProgressRow(b)
         return ToolCardWidget(b)
 
     # ── 坞态接口（对齐 WebEngine 版 body.streaming-dock） ──
-    def enter_dock(self) -> None:
-        """进入坞态：直接展开（无动画）+ 卡片区限高内滚。"""
-        self._cards_scroll.setMaximumHeight(_DOCK_LOG_MAX)
-        if self._collapsed:
-            self._set_collapsed_instant(False)
-
-    def exit_dock(self) -> None:
-        """退出坞态：解除限高并折叠（对齐 WebEngine 版简洁模式行为）。
-
-        简洁模式语义：流式结束后工具与思考区收起为「工具与思考 · 分项计数」
-        标题栏（WebEngine 版 MessageCard._auto_collapse_tool_section 同行为）。
-        本渲染器 _tool_compact_mode 恒为 True（坞态仅简洁模式启用），
-        结束即折叠；流式期间由 enter_dock 保持展开可见。
-        """
-        self._cards_scroll.setMaximumHeight(_QWIDGETSIZE_MAX)
-        if not self._collapsed:
-            self._set_collapsed_instant(True)
+    def set_dock_active(self, active: bool) -> None:
+        """生成时展开并限制内滚高度，退出时收起整个分区。"""
+        self._cards_scroll.setMaximumHeight(_DOCK_LOG_MAX if active else _QWIDGETSIZE_MAX)
+        if active:
+            self._manual_toggle = False
+            self._follow_tail = True
+        if not self._manual_toggle and self._collapsed == active:
+            self._set_collapsed_instant(not active)
 
     def _set_collapsed_instant(self, collapsed: bool) -> None:
         """无动画切换折叠态（坞态进出用，避免与限高变化叠加抖动）。"""
         if self._anim is not None:
             self._anim.stop()
-            self._anim = None
         self._collapsed = collapsed
         self._separator.set_collapsed(collapsed)
         self._content_wrap.setMaximumHeight(0 if collapsed else _QWIDGETSIZE_MAX)
@@ -2473,9 +2549,9 @@ class ToolSectionWidget(QWidget):
         self._content_wrap.setVisible(not self._collapsed)
 
     def toggle(self) -> None:
+        self._manual_toggle = True
         if self._anim is not None:
             self._anim.stop()
-            self._anim = None
         if not self._collapsed:
             start = max(self._content_wrap.height(), 1)
             self._content_wrap.setMaximumHeight(start)
@@ -2493,13 +2569,14 @@ class ToolSectionWidget(QWidget):
             self._content_wrap.setMaximumHeight(0 if self._collapsed else _QWIDGETSIZE_MAX)
             self._on_done()
             return
-        self._anim = QPropertyAnimation(self._content_wrap, b"maximumHeight", self)
+        if self._anim is None:
+            self._anim = QPropertyAnimation(self._content_wrap, b"maximumHeight", self)
+            self._anim.finished.connect(self._on_done)
         # 时长/曲线按方向分离（走全局 token）
         self._anim.setDuration(Animations.EXIT_MS if self._collapsed else Animations.ENTER_MS)
         self._anim.setEasingCurve(QEasingCurve(Animations.EASE_EXIT if self._collapsed else Animations.EASE_ENTER))
         self._anim.setStartValue(start)
         self._anim.setEndValue(target)
-        self._anim.finished.connect(self._on_done)
         self._anim.start()
 
     def _on_done(self) -> None:
@@ -2507,6 +2584,104 @@ class ToolSectionWidget(QWidget):
             self._content_wrap.setMaximumHeight(_QWIDGETSIZE_MAX)
         else:
             self._content_wrap.setVisible(False)
+
+
+class CompactActivityGroup(QWidget):
+    """简洁排版中的独立活动组。首次展开才创建子卡，正文追加时保留手动选择。"""
+
+    def __init__(self, block):
+        super().__init__()
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(2)
+        self.header = QPushButton(self)
+        self.header.setCursor(Qt.PointingHandCursor)
+        self.header.setStyleSheet(
+            f"QPushButton {{ text-align:left; border:0; background:transparent; padding:4px 0;"
+            f" {get_font_family_css()} color:{Colors.ASSISTANT_CARD_MUTED}; font-size:{scale_font_size(13)}px; }}"
+            "QPushButton:focus { text-decoration:underline; }"
+        )
+        self.header.clicked.connect(self._toggle)
+        self._layout.addWidget(self.header)
+        self.panel = None
+        self._manual = None
+        self._follow = True
+        self._widgets = []
+        self._keys = []
+        self._anim = None
+        self.update_content(block)
+
+    def _make_panel(self):
+        self.panel = _ToolActivityScroll(self)
+        self.panel.setWidgetResizable(True)
+        self.panel.setFocusPolicy(Qt.NoFocus)
+        self.panel.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.panel.setFrameShape(QFrame.NoFrame)
+        self.panel.setStyleSheet("QScrollArea { background:transparent; border:none; }" + get_unified_scrollbar_style(6))
+        install_fast_wheel(self.panel)
+        host = QWidget()
+        self._cards = QVBoxLayout(host)
+        self._cards.setContentsMargins(0, 0, 0, 0)
+        self._cards.setSpacing(2)
+        self._cards.addStretch(1)
+        self.panel.setWidget(host)
+        bar = self.panel.verticalScrollBar()
+        bar.rangeChanged.connect(self._range_changed)
+        bar.valueChanged.connect(self._scrolled)
+        self._layout.addWidget(self.panel)
+
+    def _scrolled(self, value):
+        self._follow = self.panel.verticalScrollBar().maximum() - value <= 24
+
+    def _range_changed(self, _low, high):
+        if self._block["streaming"] and self._follow:
+            self.panel.verticalScrollBar().setValue(high)
+
+    def _toggle(self):
+        self._manual = not self.opened
+        self._apply(animate=self._manual)
+
+    def update_content(self, block):
+        self._block = block
+        self._apply(animate=False)
+
+    def _apply(self, *, animate):
+        b = self._block
+        self.opened = b["opened"] if self._manual is None else self._manual
+        arrow = "⌄" if self.opened else "›"
+        text = b["label"] + b["suffix"]
+        self.header.setAccessibleName(text)
+        self.header.setText(f"{arrow}  {text}" if b["opened"] else f"{text}  {arrow}")
+        if not self.opened:
+            if self.panel is not None:
+                if self._anim is not None:
+                    self._anim.stop()
+                self.panel.hide()
+            return
+        if self.panel is None:
+            self._make_panel()
+        self._widgets, self._keys = reconcile_widgets(
+            self._cards, self._widgets, self._keys, _slot_items(b["members"]),
+            MarkdownBlockViewer._build_block_widget, b["streaming"],
+        )
+        limit = _DOCK_LOG_MAX if b["streaming"] else _QWIDGETSIZE_MAX
+        if animate and Animations.motion_enabled():
+            if self._anim is None:
+                self._anim = QPropertyAnimation(self.panel, b"maximumHeight", self)
+                self._anim.setDuration(180)
+                self._anim.setEasingCurve(QEasingCurve.OutCubic)
+                self._anim.finished.connect(self._finish_open)
+            self.panel.setMaximumHeight(0)
+            self.panel.show()
+            self._anim.setStartValue(0)
+            self._anim.setEndValue(min(limit, self.panel.sizeHint().height()))
+            self._anim.start()
+        elif self._anim is None or self._anim.state() != QPropertyAnimation.Running:
+            self.panel.setMaximumHeight(limit)
+            self.panel.show()
+
+    def _finish_open(self):
+        self.panel.setMaximumHeight(_DOCK_LOG_MAX if self._block["streaming"] else _QWIDGETSIZE_MAX)
 
 
 # ── 主渲染器 ──────────────────────────────────────────────────────
@@ -2569,6 +2744,9 @@ class MarkdownBlockViewer(QWidget):
     def __init__(self, parent: Optional[QWidget] = None, light: bool = False):
         super().__init__(parent)
         self._light = light
+        policy = self.sizePolicy()
+        policy.setVerticalPolicy(QSizePolicy.Maximum)
+        self.setSizePolicy(policy)
         self._md = ""
         self._streaming = True
         # [P0] 顶层段解析缓存：(prev_md, top_segs)，_reconcile 增量复用用
@@ -2583,7 +2761,11 @@ class MarkdownBlockViewer(QWidget):
         self._keys: List[Tuple[str, str]] = []
         self._widgets: List[QWidget] = []
         # ── 坞态（Streaming Dock）状态 ──
-        self._dock_active = False
+        # None 表示尚未进入过活动坞，迟到的首个工具块需区分初始状态与已收起状态。
+        self._dock_active: Optional[bool] = None
+        self._tool_progress: tuple = ()
+        self._progress_runs = ()
+        self._output_mode = getattr(parent, "_output_mode", None)
         # ── CodeWebViewer 兼容属性（MessageCard 动态读写） ──
         self._is_js_ready = True  # Qt 渲染器无 JS 层，恒为就绪态
         self._tool_compact_mode = True  # 简洁模式：工具卡默认折叠（坞态仅此模式启用）
@@ -2596,12 +2778,12 @@ class MarkdownBlockViewer(QWidget):
         self._think_text_streaming_started = False
         self._reasoning_streaming_started = False
         self._vbox = QVBoxLayout(self)
-        self._vbox.setContentsMargins(4, 4, 8, 4)
+        self._vbox.setContentsMargins(14, 6, 14, 8)
         self._vbox.setSpacing(2)
         Colors.refresh()
 
         # 「工具与思考」区在正文之上（对齐 WebEngine 版 DOM 顺序）
-        self._tool_section = ToolSectionWidget(self)
+        self._tool_section: Optional[ToolSectionWidget] = None
         # 正文块统一挂独立容器：tool_section 常驻顶部、不做位置搬移（[T44]），
         # 独立容器只用于统一管理正文块层级
         self._body_box = QWidget()
@@ -2612,7 +2794,6 @@ class MarkdownBlockViewer(QWidget):
         # 尾部 stretch：无它时最后一个块会被拉满剩余空间（实测代码块被撑到
         # 582px，实际内容仅 113px）。内容顶齐、多余空间留在底部。
         self._body_lay.addStretch(1)
-        self._vbox.addWidget(self._tool_section)
         self._vbox.addWidget(self._body_box)
 
     # ── 公开接口 ──
@@ -2674,7 +2855,10 @@ class MarkdownBlockViewer(QWidget):
         Colors.refresh()
         _HTML_PREFIX_CACHE.clear()
         _TEXT_BLOCK_CACHE.clear()
+        self._parse_cache = (None, None)
         self._reconcile(force=True)
+        for code in self.findChildren(CodeBlockWidget):
+            code.refresh_theme()
 
     def cleanup(self) -> None:  # 兼容 MessageCard 调用签名
         pass
@@ -2700,6 +2884,21 @@ class MarkdownBlockViewer(QWidget):
     def _refresh_viewer_font(self) -> None:
         """no-op：Qt 控件字体由 QSS 统一管理（refresh_theme 时自动生效）。"""
 
+    def set_tool_progress_blocks(self, blocks) -> None:
+        source = blocks if isinstance(blocks, list) else ()
+        self._progress_runs = ()
+        self._tool_progress = tuple(b for b in source if isinstance(b, dict) and b.get("type") == "tool_streaming")
+
+    def set_tool_progress_positions(self, parts, positions):
+        # 文本统一走原有解析器；运行块夹在两段正文之间时保留真实的切分边界。
+        runs = []
+        start = 0
+        for stop, block in positions:
+            runs.append(("\n\n".join(parts[start:stop]), block))
+            start = stop
+        runs.append(("\n\n".join(parts[start:]), None))
+        self._progress_runs = runs
+
     def _sync_streaming_dock(self, active: bool) -> None:
         """流式活动坞（对齐 WebEngine 版 _setStreamingDock）：
 
@@ -2710,13 +2909,12 @@ class MarkdownBlockViewer(QWidget):
         """
         # 仅简洁模式启用坞态；欢迎卡片（light 骨架语义）不进坞态
         on = bool(active) and bool(self._tool_compact_mode) and not self._light
-        if on == self._dock_active:
+        if on == bool(self._dock_active):
             return
         self._dock_active = on
-        if on:
-            self._tool_section.enter_dock()
-        else:
-            self._tool_section.exit_dock()
+        if self._tool_section is None:
+            return
+        self._tool_section.set_dock_active(on)
         QTimer.singleShot(0, lambda: self.contentHeightChanged.emit(self.height()))
 
     def _copy_to_clipboard(self, copy_selection: bool = False) -> None:
@@ -2798,42 +2996,20 @@ class MarkdownBlockViewer(QWidget):
 
 
     def _append_text_incremental(self, text: str) -> None:
-
-        """兼容 CodeWebViewer 流式差量注入：Qt 渲染器无 DOM 注入层，
-
-        用 80ms 节流的全量刷新代替（key 指纹 reconcile 只重建尾部变化块）。"""
-
+        """正文已到达时，按上一拍落地时间合并刷新，避免每批额外等待完整周期。"""
         if not hasattr(self, "_incr_timer"):
-
             self._incr_timer = QTimer(self)
-
             self._incr_timer.setSingleShot(True)
-
-            self._incr_timer.setInterval(80)
-
             self._incr_timer.timeout.connect(self._do_incremental_render)
 
         if not self._incr_timer.isActive():
-
-            self._incr_timer.start()
-
+            elapsed_ms = (time.monotonic() - self._last_render_ts) * 1000
+            self._incr_timer.start(max(0, math.ceil(80 - elapsed_ms)))
 
     def _do_incremental_render(self) -> None:
-
-        # [X1] 双向防双全量：80ms 兑底出字前停掉派发拍，一次 chunk 只闪一次
-
-        self._render_timer.stop()
-
-        cb = getattr(self, "_lazy_markdown_cb", None)
-
-        if cb is not None:
-
-            self._lazy_markdown_cb = None
-
-            self._md = cb()
-
-            self._reconcile(force=True)
-
+        if getattr(self, "_lazy_markdown_cb", None) is not None:
+            self._render_timer.stop()
+            self._perform_update()
 
     @staticmethod
 
@@ -2889,6 +3065,10 @@ class MarkdownBlockViewer(QWidget):
         md = self._md
         if self._streaming and self._reasoning_streaming_started and not self._thinking_finalized:
             md = md.removesuffix("</think>")
+        # 首段复用历史解析缓存，其后为运行框和它后面新到的短正文。
+        runs = self._progress_runs
+        if runs:
+            md = runs[0][0].strip()
         prev_md, prev_segs = self._parse_cache
         if prev_md is None or not md.startswith(prev_md):
             # 内容替换 / 首帧：全量解析（同时产顶层段元数据供后续增量）
@@ -2899,36 +3079,36 @@ class MarkdownBlockViewer(QWidget):
             # 增量路径自然退化为全复用+空尾，正确。
             blocks, segs = _parse_blocks_incremental(md, prev_md, prev_segs)
         self._parse_cache = (md, segs)
+        if runs:
+            for i, (segment, preview) in enumerate(runs):
+                if i and segment.strip():
+                    blocks.extend(parse_blocks(segment.strip()))
+                if preview is not None:
+                    blocks.append(preview)
+        elif self._tool_progress:
+            blocks.extend(self._tool_progress)
         # 指纹驻留：复用块引用稳定，首帧算过 "_fp" 后直读（见 _block_key）
         for b in blocks:
-            if "_fp" not in b:
+            if "_fp" not in b and b["type"] != "tool_streaming":
                 b["_fp"] = _block_key(b)
 
-        # 分区规则对齐 WebEngine 版：think + 非编辑工具进「工具与思考」折叠区；
+        if self._output_mode is not None and self._output_mode.groups is not None:
+            items = self._grouped_items(blocks)
+            self._widgets, self._keys = reconcile_widgets(
+                self._body_lay, self._widgets, self._keys, items, self._build_block_widget, self._streaming
+            )
+            return
 
-        # 编辑类工具结果始终展示在正文之中（按文档位置）
-
-        side_items = _slot_items(
-
-            [b for b in blocks if b["type"] == "think" or (b["type"] == "tool" and not b.get("is_edit"))]
-
-        )
-
-        body_items = _slot_items(
-
-            [
-
-                b
-
-                for b in blocks
-
-                if b["type"] in ("html", "code", "tag", "quote", "table", "hr")
-
-                or (b["type"] == "tool" and b.get("is_edit"))
-
-            ]
-
-        )
+        side = []
+        body = []
+        for block in blocks:
+            kind = block["type"]
+            side_tool = kind == "tool" and not block.get("is_edit")
+            if kind == "tool_streaming":
+                side_tool = not _is_edit_tool_name(block["name"])
+            (side if kind == "think" or side_tool else body).append(block)
+        side_items = _slot_items(side)
+        body_items = _slot_items(body)
 
         self._widgets, self._keys = reconcile_widgets(
 
@@ -2936,12 +3116,62 @@ class MarkdownBlockViewer(QWidget):
 
         )
 
-        self._tool_section.reconcile(side_items, self._streaming)
+        if side_items and self._tool_section is None:
+            self._tool_section = ToolSectionWidget(self)
+            self._vbox.insertWidget(0, self._tool_section)
+            if self._dock_active is not None:
+                self._tool_section.set_dock_active(self._dock_active)
+        if self._tool_section is not None:
+            self._tool_section.reconcile(side_items, self._streaming)
 
+
+    def _grouped_items(self, blocks):
+        from app.plugins.contracts.message_layout import describe_group
+        from app.widgets.render_helpers import _keep_in_content_tools
+
+        if not any(b["type"] in ("think", "tool", "tool_streaming") for b in blocks):
+            return _slot_items(blocks)
+        keep = _keep_in_content_tools()
+        kinds = []
+        for block in blocks:
+            if block["type"] == "think":
+                kind = "reasoning"
+            elif block["type"] in ("tool", "tool_streaming") and block.get("name") not in keep:
+                kind = "tool"
+            else:
+                kind = "body"
+            kinds.append(kind)
+
+        result = []
+        last = 0
+        for start, stop, opened in self._output_mode.layout(tuple(kinds), streaming=self._streaming):
+            result.extend(blocks[last:start])
+            members = blocks[start:stop]
+            sources = []
+            for block in members:
+                if block["type"] == "tool":
+                    sources.append({"name": block["name"], "success": block["success"],
+                                    "arguments": _tool_args_from_block(block)})
+                else:
+                    sources.append(block)
+            label, suffix = describe_group(self._output_mode, kinds[start:stop], sources)
+            result.append({"type": "group", "members": members, "streaming": self._streaming,
+                           "label": label, "suffix": suffix, "opened": opened,
+                           "_fp": (opened, self._streaming, label, suffix, tuple(_block_key(b) for b in members))})
+            last = stop
+        result.extend(blocks[last:])
+        return _slot_items(result)
 
     @staticmethod
 
     def _build_block_widget(b: Dict[str, Any]) -> QWidget:
+        if b["type"] == "group":
+            return CompactActivityGroup(b)
+        if b["type"] == "think":
+            return ThinkCard(b["content"], b["completed"])
+
+        if b["type"] == "tool_streaming":
+            return ToolProgressRow(b)
 
         if b["type"] == "code":
 

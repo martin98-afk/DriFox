@@ -3,6 +3,10 @@
 DriFox 主程序的 MCP 客户端支持 OAuth 2.1 授权码流程（含 PKCE 与动态客户端注册），
 用于连接 Notion、Figma、Linear 这类只接受 OAuth 的远程 MCP 服务器。
 
+聊天中可用 `skill(name="drifox-help", reference="mcp.md")` 查询连接状态、临时开启和工具发现的用法。
+[编码档](coding-tools.md)提供常用文件与终端工具，并通过搜索发现 MCP 工具。
+助手中心的「预置工具 → 仅搜索」在初始请求中只提供搜索和中转入口，并在搜索说明里列出最多 16 个 MCP 服务名。
+
 ## 一、能力范围
 
 | 能力 | 状态 | 说明 |

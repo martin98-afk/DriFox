@@ -220,3 +220,41 @@ def test_behavior_color_switch_updates_visible_and_dirties_hidden():
     finally:
         Colors.CARD_BG = real_card_bg
         Colors.BORDER = "#456DEF" if not hasattr(real_card_bg, "format") else Colors.BORDER
+
+
+@pytest.mark.parametrize("dpr", [1.0, 1.25, 1.875, 2.0])
+@pytest.mark.parametrize("background", ["rgba(38, 52, 70, {alpha})", "rgba(244, 240, 232, {alpha})"])
+def test_panel_partial_paints_match_full_rounded_path(qtbot, monkeypatch, dpr, background):
+    from PyQt5.QtCore import QPoint, QRect, QRectF
+    from PyQt5.QtGui import QColor, QImage, QPainter, QPen, QRegion
+    from PyQt5.QtWidgets import QWidget
+
+    from app.utils.design_tokens import qcolor_from_token
+
+    monkeypatch.setattr(Colors, "CARD_BG", background)
+
+    class Reference(_ThemedPanel):
+        def paintEvent(self, event):
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setBrush(qcolor_from_token(background.format(alpha=150)))
+            painter.setPen(QPen(qcolor_from_token(Colors.BORDER), 1))
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+
+    def render(panel, region):
+        image = QImage(256, 216, QImage.Format_ARGB32_Premultiplied)
+        image.setDevicePixelRatio(dpr)
+        image.fill(QColor(193, 70, 127, 91))
+        panel.render(image, region.boundingRect().topLeft(), region, QWidget.DrawChildren)
+        return image
+
+    actual, ref = _ThemedPanel(), Reference()
+    for panel in (actual, ref):
+        qtbot.addWidget(panel)
+        panel.resize(104, 80)
+    for region in (
+        QRegion(actual.rect()),
+        QRegion(QRect(2, 15, 100, 46)),
+        QRegion(QRect(0, 0, 24, 17)) + QRegion(QRect(QPoint(70, 52), QPoint(90, 72))),
+    ):
+        assert render(actual, region) == render(ref, region)

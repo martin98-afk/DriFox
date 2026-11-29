@@ -82,6 +82,7 @@ class OpenAIResponsesTransport:
     """Responses API 传输器（请求组装 + SDK 流 + 事件归一）"""
 
     id = "openai_responses"
+    supports_input_capture = True
     supports_streaming = True
     display_name = "Responses API"
 
@@ -95,6 +96,7 @@ class OpenAIResponsesTransport:
         api_messages: Optional[List[Dict[str, Any]]] = None,
         client: Any = None,
         cap_max_tokens: Any = None,
+        request_observer=None,
     ) -> Any:
         """序列化 → responses.create(stream=True) → 事件流。
 
@@ -115,6 +117,8 @@ class OpenAIResponsesTransport:
             llm_config, input_items, instructions, tools, auth_headers, cap_max_tokens
         )
         try:
+            if request_observer is not None:
+                request_observer(kwargs)
             response = client.responses.create(**kwargs)
         except Exception as exc:
             # 第三方网关可能不认 reasoning.summary：去掉该可选参数重发一次
@@ -123,6 +127,8 @@ class OpenAIResponsesTransport:
             reasoning = kwargs.get("reasoning") or {}
             if reasoning.get("summary") and ("summary" in lowered or "reasoning" in lowered):
                 reasoning.pop("summary", None)
+                if request_observer is not None:
+                    request_observer(kwargs)
                 response = client.responses.create(**kwargs)
             else:
                 raise

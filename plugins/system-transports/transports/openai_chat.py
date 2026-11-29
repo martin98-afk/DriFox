@@ -160,6 +160,7 @@ class OpenAIChatTransport:
     """
 
     id = "openai_chat"
+    supports_input_capture = True
     # 默认支持流式；模型级例外由 supports_streaming_for 按 llm_config 判定
     supports_streaming = True
 
@@ -367,6 +368,7 @@ class OpenAIChatTransport:
         api_messages: Optional[List[Dict[str, Any]]] = None,
         client: Any = None,
         cap_max_tokens: Any = None,
+        request_observer=None,
     ) -> Any:
         """返回产出 StreamEvent 的迭代器（惰性：调用时立即发请求，迭代时拉取 chunk）。
 
@@ -397,6 +399,8 @@ class OpenAIChatTransport:
             req_kwargs["extra_headers"] = dict(auth_headers)
         if tools:
             req_kwargs["tools"] = tools
+        if request_observer is not None:
+            request_observer(req_kwargs)
         response = client.chat.completions.create(**req_kwargs)
         return _EventStream(self.to_events(response), response)
 

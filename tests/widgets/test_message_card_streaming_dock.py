@@ -151,6 +151,8 @@ class _ViewerStub:
 
     _sync_streaming_dock = CodeWebViewer._sync_streaming_dock
     finish_streaming = CodeWebViewer.finish_streaming
+    _should_incremental_finalize = CodeWebViewer._should_incremental_finalize
+    _will_collapse_tool_section = CodeWebViewer._will_collapse_tool_section
     _auto_collapse_tool_section = CodeWebViewer._auto_collapse_tool_section
 
     def __init__(self):
@@ -161,6 +163,8 @@ class _ViewerStub:
         # 与 CodeWebViewer._init_render_state 同语义：渲染序号，finish_streaming
         # 递增使在途线程池任务过期（9c76d04f 新增，stub 需同步）
         self._render_seq: int = 0
+        self._final_render_seq = 0
+        self._tool_compact_mode = False
         # 同步 CodeWebViewer 后续演进新增的属性（缺失会 AttributeError）：
         self.viewer = None  # finish_streaming 的 hasattr 守卫分支
         self._light_skeleton = False  # 欢迎卡片不进坞态守卫
@@ -209,7 +213,7 @@ def test_finish_streaming_turns_dock_off():
     stub = _ViewerStub()
     stub.finish_streaming()
     assert stub._streaming is False
-    assert any("_setStreamingDock(false)" in js for js in stub._page.js_calls)
+    assert any("_setStreamingDock(false,true)" in js for js in stub._page.js_calls)
     assert stub.render_calls >= 1
 
 
@@ -265,7 +269,7 @@ def test_finish_streaming_keep_dock_skips_dock_off():
     stub = _ViewerStub()
     stub.finish_streaming(keep_dock=True)
     assert stub._streaming is False
-    assert not any("_setStreamingDock(false)" in js for js in stub._page.js_calls), (
+    assert not any("_setStreamingDock(false,true)" in js for js in stub._page.js_calls), (
         "keep_dock=True 时不应注入 _setStreamingDock(false)"
     )
 
@@ -274,7 +278,7 @@ def test_finish_streaming_default_keep_dock_false():
     """finish_streaming() 无参调用（keep_dock 默认 False）必须关闭坞态（向后兼容）。"""
     stub = _ViewerStub()
     stub.finish_streaming()
-    assert any("_setStreamingDock(false)" in js for js in stub._page.js_calls), (
+    assert any("_setStreamingDock(false,true)" in js for js in stub._page.js_calls), (
         "无参调用默认 keep_dock=False，必须注入 _setStreamingDock(false)"
     )
 
@@ -363,7 +367,7 @@ def test_s1_dock_returns_after_last_tool_result():
     card._tool_call_order["s1_tool"] = 0
     # 流式结束：MessageCard.finish_streaming 传 keep_dock=_has_active_tools()=True
     # （这里直接模拟状态，不调真实 finish_streaming 以免依赖 anim timer）
-    card._streaming = False  # 等价于 stop_streaming_anim 后的状态
+    card.stop_streaming_anim()
     # 最后一个工具完成 → 归位兜底应注册 QTimer → 事件循环推进后 dock off
     card.append_tool_result(
         tool_name="read_file",
@@ -485,7 +489,7 @@ class _ForceDockViewer:
     def _sync_streaming_dock(self, active):
         self.dock_calls.append(active)
 
-    def finish_streaming(self, keep_dock=False):
+    def finish_streaming(self, keep_dock=False, immediate=True):
         self.finish_keep_dock = keep_dock
         if not keep_dock:
             self._sync_streaming_dock(False)

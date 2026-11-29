@@ -27,6 +27,7 @@ from typing import Any, Dict, List
 
 from app.plugins.contracts.context_policy import CACHE_NONE, STAGE_INGEST, TierOutcome
 from app.plugins.sdk import cfg_int, offload_skip_tools, tool_registry_api
+from loguru import logger
 
 _CHARS_PER_TOKEN = 4  # 节省字符 → token 的粗算口径（仅用于 stats 统计）
 
@@ -51,15 +52,33 @@ class ToolOffloadTier:
         # 能力面在循环外取一次：_tool_api 每次都要经能力池 + 调用方插件名
         # 推断，按条调用时长会话累积成主线程数百 ms 阻塞。
         api = _tool_api("read")
+        from app.core.tools.tool_result_persister import (
+            _HARD_PERSIST_LIMIT,
+            is_command_failure,
+            needs_persist,
+        )
+
+        error_threshold = cfg_int("command_error_threshold", 4000)
         acc = 0
         for r in view.messages:
-            if r.get("_context_ingested") or self._skip(r.get("name", ""), skip, api):
+            if r.get("_context_ingested"):
                 continue
             c = r.get("content", "")
             if not isinstance(c, str):
                 c = str(c) if c is not None else ""
+            if self._skip(r.get("name", ""), skip, api):
+                # 声明 no_offload（或名单内）却输出超硬上限：属工具自身缺陷，不兜底但要留痕。
+                # 同一批消息每轮只被 should_apply 看一次；重试会重新 ingest，再告警一次是对的。
+                if len(c) > _HARD_PERSIST_LIMIT:
+                    logger.warning(
+                        f"[Offload] 豁免工具返回超大结果: {r.get('name', '')} {len(c)} 字符"
+                        f"（> {_HARD_PERSIST_LIMIT}），tier 不兜底"
+                    )
+                continue
             acc += len(c)
-            if len(c) > single:
+            # 与 persister.process 同源判定，避免「触发 apply 但什么都不做」的空转
+            hit_cf = is_command_failure(r) and len(c) > error_threshold
+            if needs_persist(len(c), r.get("success", True), single, hit_cf):
                 return True
         return acc > total
 
@@ -78,7 +97,8 @@ class ToolOffloadTier:
         ]
         batch = [dict(results[i]) for i in indices]
         processed, stats = ToolResultPersister(view.session_id).process(
-            batch, single_threshold=single, total_threshold=total
+            batch, single_threshold=single, total_threshold=total,
+            command_error_threshold=cfg_int("command_error_threshold", 4000),
         )
         for i, msg in zip(indices, processed):
             results[i] = msg
@@ -98,6 +118,9 @@ class ToolOffloadTier:
 
         api: 已取到的工具注册表只读面。批量判定时由调用方在循环外取一次传入，
         避免按条重建能力池；省略则就地取（单条调用 / 测试路径）。
+
+        ⚠️ 声明 no_offload 却返回 >_HARD_PERSIST_LIMIT 属工具自身缺陷，tier 不兜底；
+        这类情况由 should_apply 侧的告警留痕（apply 不会跑，不负责告警）。
         """
         if not name:
             return False

@@ -14,8 +14,10 @@ UI 辅助模块 - 从 main_widget.py 提取的 UI 辅助方法
 - 循环导入通过延迟导入解决
 """
 
+import copy
 import re
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, List, Optional, Tuple
 
@@ -497,6 +499,125 @@ def truncate_text(text: str, max_length: int = 300) -> str:
     return text[:max_length] + "..."
 
 
+_BULK_JSON_ITEMS = 256
+
+
+class RestoredHistoryBatches(list):
+    """批次只读引用已恢复的会话消息，随布局保留，建卡时才交付私有副本。"""
+
+    __slots__ = ("bulk_json_batches", "_copy_json")
+
+    def __init__(self, batches):
+        super().__init__(batches)
+        self.bulk_json_batches = {}
+
+    def prepare_tool_copies(self, indices):
+        for idx in indices:
+            batch = self[idx]
+            for msg in batch:
+                args = msg.get("arguments")
+                if type(args) not in (dict, list):
+                    continue
+                values = args.values() if type(args) is dict else args
+                if len(args) < _BULK_JSON_ITEMS and not any(type(v) in (dict, list) for v in values):
+                    continue
+                if _is_bulk_json_tree(batch):
+                    self.bulk_json_batches[idx] = batch
+                break
+        if self.bulk_json_batches:
+            # 仅含大参数的后台恢复任务加载复制器，首次建卡时不在 GUI 线程导入扩展。
+            from msgspec import to_builtins
+
+            self._copy_json = to_builtins
+
+    def copy_for_card(self, batch, index, prepared, session):
+        if (
+            self.bulk_json_batches.get(index) is batch
+            and prepared is not None
+            and prepared.batches is self
+            and prepared.matches(session)
+        ):
+            # JSON 原生容器在 C 层重建；字符串仍共享，插件可独立修改任意嵌套列表。
+            return self._copy_json(batch)
+        return copy.deepcopy(batch)
+
+
+def _is_bulk_json_tree(root):
+    """后台识别大 JSON 树。自定义类型、循环和共享容器沿用 deepcopy 的对象语义。"""
+    pending = [root]
+    seen = set()
+    bulk = False
+    while pending:
+        container = pending.pop()
+        identity = id(container)
+        if identity in seen:
+            return False
+        seen.add(identity)
+        bulk = bulk or len(container) >= _BULK_JSON_ITEMS
+        if type(container) is dict:
+            if any(type(key) is not str for key in container):
+                return False
+            children = container.values()
+        else:
+            children = container
+        for child in children:
+            kind = type(child)
+            if kind is dict or kind is list:
+                pending.append(child)
+            elif child is not None and kind not in (str, int, float, bool):
+                return False
+    return bulk
+
+
+@dataclass(slots=True)
+class PreparedHistory:
+    session: Any
+    version: int
+    message_count: int
+    batches: list
+    previews: list
+    calls_by_batch: dict[int, list]
+
+    def matches(self, session):
+        return (
+            session is self.session
+            and session._messages_version == self.version
+            and len(session.messages) == self.message_count
+        )
+
+
+def prepare_history_display(session, *, consolidated=False):
+    """从同一规范快照分组，为历史回复索引它所属整轮的工具调用。"""
+    from app.core.conversation.message_content import (
+        consolidate_messages, get_user_round_ranges, group_messages_for_display,
+    )
+    from app.widgets.question_edge_navigator import question_previews
+
+    # 刚从记录恢复的会话由 ChatSession.from_dict 完成规范化，此时尚未发布给窗口。
+    messages = session.messages if consolidated else consolidate_messages(session.messages, owner=session)
+    batches = group_messages_for_display(messages, consolidated=True)
+    if consolidated:
+        batches = RestoredHistoryBatches(batches)
+    by_batch = {}
+    if any(msg.get("tool_calls") or msg.get("tool_call_id") for msg in messages):
+        # 同一用户轮可被隐藏的团队邮件分成多张卡。按首条消息在规范序列中的身份定位，
+        # 所有属于这轮的卡共用同一列表；虚拟滚动重建布局不会改变批次序号。
+        cards = {id(batch[0]): idx for idx, batch in enumerate(batches) if batch[0]["role"] != "user"}
+        if isinstance(batches, RestoredHistoryBatches):
+            batches.prepare_tool_copies(cards.values())
+        for row, (start, end) in enumerate(get_user_round_ranges(messages, consolidated=True)):
+            ids = collect_tool_call_ids(messages, start, end)
+            if ids:
+                # 首问之前的无主回复沿用卡片原有的第 0 轮兜底。
+                for i in range(start if row else 0, end):
+                    idx = cards.get(id(messages[i]))
+                    if idx is not None:
+                        by_batch[idx] = ids
+    return PreparedHistory(
+        session, session._messages_version, len(session.messages), batches, question_previews(messages), by_batch
+    )
+
+
 def collect_tool_call_ids(messages: list, start_idx: int, end_idx: int) -> list:
     """
     收集指定范围内的 tool_call_id
@@ -598,7 +719,7 @@ def read_backup_files(backup_path: str) -> tuple:
     return old_content, new_content, backup_file
 
 
-def generate_diff_html(old_content: str, new_content: str, backup_file) -> str:
+def generate_diff_html(old_content: str, new_content: str, backup_file, *, file_path=None) -> str:
     """
     生成 diff HTML 报告
 
@@ -617,17 +738,18 @@ def generate_diff_html(old_content: str, new_content: str, backup_file) -> str:
     old_lines = normalize_lines(old_content)
     new_lines = normalize_lines(new_content)
 
+    path = str(file_path or backup_file.name)
     diff = difflib.unified_diff(
-        old_lines, new_lines, fromfile=backup_file.name, tofile=backup_file.name, lineterm="\n", n=10
+        old_lines, new_lines, fromfile=path, tofile=path, lineterm="\n", n=10
     )
 
     diff_output = "".join(diff)
     return DiffHtmlGenerator.generate_html_report(diff_output, "")
 
 
-def generate_multi_file_diff_html(operations: list) -> str:
+def generate_multi_file_diff_html(operations: list, *, working_tree: bool = False) -> str:
     """
-    为多个文件生成合并的 diff HTML 报告
+    为多个文件生成合并的 diff HTML 报告；working_tree 使用当前磁盘内容作为新版
 
     Args:
         operations: 文件操作列表，每个元素包含 backup_path
@@ -637,29 +759,36 @@ def generate_multi_file_diff_html(operations: list) -> str:
     """
     import difflib
 
+    from pathlib import Path
+
     from app.utils.diff_html import DiffHtmlGenerator
 
-    diff_parts = []
-
+    # 同一文件多次修改时，用首次编辑前与末次编辑后的快照保留回合净差异。
+    snapshots = {}
     for op in operations:
-        backup_path = op.get("backup_path", "")
-        if not backup_path:
-            continue
+        if backup := op.get("backup_path"):
+            before = Path(backup)
+            path = str(op.get("file_path") or before.name)
+            first = snapshots.get(path, (before, None))[0]
+            snapshots[path] = (first, before.with_suffix(".after.bak"))
 
+    diff_parts = []
+    for path, (before, after) in snapshots.items():
         try:
-            old_content, new_content, backup_file = read_backup_files(backup_path)
-        except Exception:
+            old = before.read_text(encoding="utf-8", errors="replace")
+            target = Path(path) if working_tree else after
+            destination = path
+            try:
+                new = target.read_text(encoding="utf-8", errors="replace")
+            except FileNotFoundError:
+                if not working_tree:
+                    raise
+                new, destination = "", "/dev/null"
+        except OSError as exc:
+            logger.warning(f"[DiffViewer] 无法读取 {path} 的回合快照: {exc}")
             continue
-
-        old_lines = normalize_lines(old_content)
-        new_lines = normalize_lines(new_content)
-
-        diff = difflib.unified_diff(
-            old_lines, new_lines, fromfile=f"a/{backup_file.name}", tofile=f"b/{backup_file.name}", lineterm="\n", n=10
-        )
-        diff_output = "".join(diff)
-        if diff_output:
-            diff_parts.append(diff_output)
+        diff = difflib.unified_diff(normalize_lines(old), normalize_lines(new), fromfile=path, tofile=destination, n=10)
+        diff_parts.extend(diff)
 
     combined_diff = "".join(diff_parts)
     return DiffHtmlGenerator.generate_html_report(combined_diff, "")
@@ -1055,26 +1184,22 @@ def compute_diff_stats(operations: list) -> dict:
                 with open(resolved, "r", encoding="utf-8", errors="replace") as f:
                     new_content = f.read()
 
-            old_lines = old_content.splitlines(True) if old_content else []
-            new_lines = new_content.splitlines(True) if new_content else []
-
-            diff = list(
-                difflib.unified_diff(
-                    old_lines,
-                    new_lines,
-                    fromfile="a",
-                    tofile="b",
-                    n=0,  # 不显示上下文
-                )
-            )
-
-            additions = sum(1 for line in diff if line.startswith("+") and not line.startswith("+++"))
-            deletions = sum(1 for line in diff if line.startswith("-") and not line.startswith("---"))
-
-            if additions > 0 or deletions > 0:
-                total_files += 1
-                total_additions += additions
-                total_deletions += deletions
+            if old_content == new_content:
+                continue
+            if not old_content:
+                total_additions += len(new_content.splitlines())
+            elif not new_content:
+                total_deletions += len(old_content.splitlines())
+            else:
+                # 复用 unified_diff 的行匹配规则，直接从区间取数量，省去构造整份补丁。
+                changes = difflib.SequenceMatcher(
+                    None, old_content.splitlines(True), new_content.splitlines(True)
+                ).get_opcodes()
+                for tag, old_start, old_end, new_start, new_end in changes:
+                    if tag != "equal":
+                        total_deletions += old_end - old_start
+                        total_additions += new_end - new_start
+            total_files += 1
 
         except Exception:
             continue
@@ -1097,10 +1222,9 @@ def get_round_message_indices(session, round_index: int) -> tuple:
     Returns:
         (start_idx, end_idx) 或 (None, None)
     """
-    from app.core import consolidate_messages, get_user_round_ranges
+    from app.core import get_user_round_ranges
 
-    canonical_messages = consolidate_messages(session.messages)
-    round_ranges = get_user_round_ranges(canonical_messages)
+    round_ranges = get_user_round_ranges(session.messages)
 
     if round_index < 0 or round_index >= len(round_ranges):
         return None, None
@@ -1294,18 +1418,20 @@ def truncate_and_remove_round(session, round_index, round_ranges, remove_cards_f
     return True, old_count, new_count
 
 
-def show_diff_viewer(parent, html, title: str = "文件差异对比") -> Any:
-    """
-    显示差异查看器（内嵌卡片模式，覆盖右侧对话区域；无全局卡片容器时回退弹窗）
+def show_diff_viewer(parent, html, title: str = "差异审阅", *, project_root=None) -> Any:
+    """聊天差异优先在右侧工作台打开。"""
+    from app.widgets.tab_manager_window import TabManagerWindow
 
-    Args:
-        parent: 父控件
-        html: HTML 内容
-        title: 窗口标题
+    host = TabManagerWindow.get_instance()
+    if host is not None and getattr(host, "workbench_panel", None) is not None:
+        from app.widgets.diff_review_tab import DiffReviewTab
 
-    Returns:
-        DiffViewerWindow 实例 或 GlobalCardController 实例
-    """
+        return DiffReviewTab.open_report(host, parent, html, title, project_root or parent._get_current_workdir())
+    return show_html_preview(parent, html, title)
+
+
+def show_html_preview(parent, html, title: str) -> Any:
+    """在全局预览卡中显示 HTML，独立窗口回退为弹窗。"""
     logger.debug(f"[DiffViewer] show_diff_viewer title={title}, html_len={len(html or '')}")
 
     # 内嵌卡片模式：与系统设置一致，覆盖右侧对话区域
@@ -1568,7 +1694,10 @@ def render_batch_to_assistant_card(assistant_card, batch: list, immediate_render
                 assistant_card.append_reasoning(
                     reasoning_content, defer_render=True, force_new_block=True
                 )
-            if content:
+            if isinstance(content, list):
+                # 历史消息可直接存储结构化块，保留自定义类型供插件渲染。
+                assistant_card.append_history_blocks(content)
+            elif content:
                 assistant_card.append_text(content, immediate_render=immediate_render)
         elif msg.get("role") == "tool":
             if msg.get("content", ""):
@@ -2090,12 +2219,15 @@ def create_assistant_card_widget(
     immediate_render: bool = False,
     identity=None,
     source_message: Optional[dict] = None,
+    animate_entry: bool = True,
+    chat_host=None,
 ) -> Any:
     """
     创建助手消息卡片（带标准配置）
 
     Args:
-        parent: 父控件
+        parent: 布局父控件
+        chat_host: 承载消息操作的聊天窗口，省略时使用 parent
         timestamp: 时间戳
         round_index: 轮次索引
         model_name: 模型名称（显示在卡片头部）
@@ -2116,6 +2248,7 @@ def create_assistant_card_widget(
     """
     card = MessageCard(
         parent=parent,
+        chat_host=chat_host,
         role="assistant",
         timestamp=timestamp,
         model_name=model_name,
@@ -2123,6 +2256,7 @@ def create_assistant_card_widget(
         config_id=config_id,
         identity=identity,
         source_message=source_message,
+        animate_entry=animate_entry,
     )
     card._round_index = round_index
     if immediate_render:
@@ -2167,7 +2301,9 @@ def add_message_to_layout(widget, chat_layout, is_alive_func=None) -> None:
         return
     widget.show()
     if hasattr(widget, "role"):
-        if widget.role == "user":
+        if widget.role == "welcome":
+            chat_layout.addWidget(widget, 1)
+        elif widget.role == "user":
             chat_layout.addWidget(widget, 0, Qt.AlignRight)
         else:
             chat_layout.addWidget(widget, 0, Qt.AlignLeft)

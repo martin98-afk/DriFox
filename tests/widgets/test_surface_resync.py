@@ -55,6 +55,38 @@ def test_resync_shrinks_then_restores_across_event_loop(qapp):
     assert (w.width(), w.height()) == (880, 600), "复原后几何不得漂移"
 
 
+def test_resync_keeps_layout_resize_between_ticks(qapp):
+    w = QWidget()
+    w.resize(880, 600)
+    _spy(w)
+    CodeWebViewer._schedule_surface_resync(w)
+    w.resize(740, 360)
+    qapp.processEvents()
+    assert (w.width(), w.height()) == (740, 360)
+
+
+def test_resync_twice_before_restore_preserves_height(qapp):
+    w = QWidget()
+    w.resize(880, 600)
+    calls = _spy(w)
+    CodeWebViewer._schedule_surface_resync(w)
+    CodeWebViewer._schedule_surface_resync(w)
+    qapp.processEvents()
+    assert calls == [(880, 599), (880, 600)]
+
+
+def test_resync_fixed_height_leaves_next_layout_in_control(qapp):
+    w = QWidget()
+    w.setFixedHeight(600)
+    w.resize(880, 600)
+    calls = _spy(w)
+    CodeWebViewer._schedule_surface_resync(w)
+    w.resize(740, 600)
+    qapp.processEvents()
+    assert calls == [(740, 600)]
+    assert w.width() == 740
+
+
 def test_resync_skips_tiny_widget(qapp):
     w = QWidget()
     w.resize(4, 4)

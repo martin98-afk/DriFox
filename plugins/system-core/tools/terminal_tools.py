@@ -52,10 +52,12 @@ def _get_shell_compressor():
         loguru.logger.warning(f"[TerminalTools] 压缩模块缺失: {plugin_path}")
         return lambda command, output: output
     spec = importlib.util.spec_from_file_location("_plugin_shell_compressor", plugin_path)
+    if spec is None or spec.loader is None:
+        return lambda command, output: output
     mod = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(mod)
-        _shell_compressor_module = mod.compress
+        _shell_compressor_module = lambda command, output: mod.compress(command, output, include_stats=False)
         return _shell_compressor_module
     except Exception as e:
         import loguru
@@ -82,6 +84,8 @@ def _tool_desc_loader():
         _tool_desc_module = False
         return _tool_desc_module
     spec = importlib.util.spec_from_file_location("_plugin_tool_desc", plugin_path)
+    if spec is None or spec.loader is None:
+        return None
     mod = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(mod)
@@ -380,18 +384,6 @@ _CMD_MISSING_UNIX_TOOL = re.compile(
 class TerminalTools:
     def __init__(self, owner):
         self._owner = owner
-        # 注册动态获取 workdir 的回调给 BackgroundTaskManager
-        BackgroundTaskManager(lambda: self.workdir)
-
-    def cleanup(self):
-        """窗口关闭时解除 BackgroundTaskManager 单例对 workdir getter 的持有（泄漏修复 6c）。
-
-        BackgroundTaskManager 是全局单例，__init__ 注册的 lambda 捕获 self
-        （TerminalTools），单例强引用它 → 窗口对象树无法回收。窗口关闭链
-        （backend.cleanup → tool_executor.cleanup）调用本方法后，getter 置空，
-        _effective_workdir 回退静态缓存，功能不中断。
-        """
-        BackgroundTaskManager.clear_workdir_getter()
 
     @property
     def workdir(self) -> Path:
@@ -411,8 +403,8 @@ class TerminalTools:
           - Git/npm 等现代工具: 输出 UTF-8
           - 使用智能解码自动选择正确编码
         """
+        tmp_script = None
         try:
-            tmp_script = None
 
             # 安全分类
             classification = classify_command(command)
@@ -453,16 +445,17 @@ class TerminalTools:
             start_time = time.time()
 
             # 使用子线程执行 communicate，避免阻塞主线程
-            result_holder = {"stdout": None, "stderr": None, "error": None}
+            stdout_bytes = b""
+            stderr_bytes = b""
+            comm_error = ""
 
             def communicate_in_thread():
                 """在子线程中执行 communicate，同时读取 stdout 和 stderr"""
+                nonlocal stdout_bytes, stderr_bytes, comm_error
                 try:
-                    stdout, stderr = process.communicate()
-                    result_holder["stdout"] = stdout
-                    result_holder["stderr"] = stderr
+                    stdout_bytes, stderr_bytes = process.communicate()
                 except Exception as e:
-                    result_holder["error"] = str(e)
+                    comm_error = str(e)
 
             comm_thread = threading.Thread(target=communicate_in_thread, daemon=True)
             comm_thread.start()
@@ -483,16 +476,12 @@ class TerminalTools:
                 return ToolResult(False, error=f"Command timeout after {elapsed:.1f}s (killed)")
 
             # 检查是否有错误
-            if result_holder["error"]:
-                return ToolResult(False, error=f"Execution error: {result_holder['error']}")
-
-            # 进程正常完成：使用智能解码
-            stdout_bytes = result_holder["stdout"] or b""
-            stderr_bytes = result_holder["stderr"] or b""
+            if comm_error:
+                return ToolResult(False, error=f"Execution error: {comm_error}")
 
             # 智能解码（自动选择 UTF-8 或 GBK）
-            stdout = _smart_decode(stdout_bytes, command).strip()
-            stderr = _smart_decode(stderr_bytes, command).strip()
+            stdout = _smart_decode(stdout_bytes, command).rstrip("\r\n")
+            stderr = _smart_decode(stderr_bytes, command).rstrip("\r\n")
 
             combined = "\n".join(filter(None, [stdout, stderr]))
 
@@ -504,21 +493,29 @@ class TerminalTools:
                 return ToolResult(
                     False,
                     error=f"Command exited with code {process.returncode}:\n{detail}",
+                    data={"exit_code": process.returncode},
                 )
 
             # Shell 输出压缩（减少 token 消耗）— 压缩模块随工具插件走
             # （plugins/system/tools/_shell_compressor.py，bash 工具实现的一部分）
             compress = _get_shell_compressor()
-            compressed = compress(command, combined if combined else "(command completed with no output)")
-
-            return ToolResult(True, content=compressed)
+            # Git porcelain 的首列空格表示暂存区状态，保留机器可读格式。
+            short_status = re.match(r"^\s*git(?:\.exe)?\s+status\b", command, re.I) and re.search(
+                r"(?:--short|--porcelain|-s)\b", command
+            )
+            if short_status:
+                compressed = combined
+            else:
+                compressed = compress(command, combined) if combined else ""
+            content = "Exit code: 0" + (f"\n{compressed}" if compressed else "")
+            return ToolResult(True, content=content, data={"exit_code": process.returncode})
 
         except Exception as e:
             return ToolResult(False, error=f"Execution error: {str(e)}")
         finally:
             _cleanup_script_temp(tmp_script)
 
-    def bg_start(self, command: str, cwd: str = None) -> ToolResult:
+    def bg_start(self, command: str, cwd: Optional[str] = None) -> ToolResult:
         """启动后台命令
 
         参数:
@@ -528,7 +525,9 @@ class TerminalTools:
             ToolResult
         """
         manager = BackgroundTaskManager()
-        task_id, message = manager.start(command, cwd)
+        task_id, message = manager.start(command, cwd or ".", workspace=self.workdir)
+        if message.startswith("❌"):
+            return ToolResult(False, error=message)
         return ToolResult(True, content=message)
 
     def bg_stop(self, task_id: str) -> ToolResult:
@@ -579,17 +578,9 @@ class _OwnerShim:
         self.workdir = Path(workdir)
 
 
-_terminal_instance = None
-
-
 def _get_terminal(workdir):
-    """获取 TerminalTools 单例并更新当前 workdir（跨窗口安全）"""
-    global _terminal_instance
-    if _terminal_instance is None:
-        _terminal_instance = TerminalTools(_OwnerShim(workdir))
-    else:
-        _terminal_instance._owner.workdir = Path(workdir)
-    return _terminal_instance
+    """每次调用绑定自己的工作区；后台任务列表仍由管理器共享。"""
+    return TerminalTools(_OwnerShim(workdir))
 
 
 def _bash_impl(tool_ctx, **kwargs):
@@ -766,8 +757,21 @@ def _summarize_bash(tool_name, tool_args, tool_content):
     cmd = args.get("command", "")
     if len(cmd) > 80:
         cmd = cmd[:77] + "..."
-    exit_match = _re.search(r'"exit_code"\s*:\s*(-?\d+)', content)
-    exit_code = exit_match.group(1) if exit_match else "?"
+    # 只识别宿主写入的首行，命令输出本身也可能包含 exit_code 字段。
+    status = content.removeprefix("[Error] ")
+    if status.startswith("<persisted-output>\n"):
+        status = status.split("\n", 1)[1].removeprefix("[Error] ")
+    match = _re.match(r"(?:Exit code: |Command exited with code )(-?\d+)\b", status)
+    if not match and status.startswith("{"):
+        try:
+            import json
+            legacy = json.loads(status)
+            code = legacy.get("exit_code") if isinstance(legacy, dict) else None
+        except ValueError:
+            code = None
+    else:
+        code = int(match.group(1)) if match else None
+    exit_code = code if isinstance(code, int) else "?"
     line_count = content.count("\n") + 1 if content.strip() else 0
     # 有自然语言描述时以描述为主，命令作为事实留档（压缩后仍需知道到底跑了什么）
     _desc_mod = _tool_desc_loader()

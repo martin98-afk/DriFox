@@ -68,6 +68,7 @@ def render_message(
     cache=None,
     live_index: int | None = None,
     live_html: str = "",
+    previous: MessageRender | None = None,
 ) -> MessageRender:
     """渲染一条消息。
 
@@ -79,11 +80,16 @@ def render_message(
         cache: 可选的 ``BlockCache``（按 viewer 独享）。
         live_index: 流式纯文本尾态的活动块下标（见 ``render_blocks``）。
         live_html: 活动块首帧纯文本 HTML。
+        previous: 同一视图、相同渲染设置的上一批快照。整体替换内容或主题时传 None。
     """
     if live_index is None and active_index is None and ctx.streaming:
         active_index = active_block_index(blocks, True)
 
-    rendered = render_blocks(blocks, ctx, active_index, cache, live_index=live_index, live_html=live_html)
+    # 两个独立容器的旧布局不保留原始下标；原始模式及插件分组的正文序列才可逐位比对。
+    prior = previous.content if previous is not None and (ctx.inline_groups or not ctx.compact) else ()
+    rendered = render_blocks(
+        blocks, ctx, active_index, cache, live_index=live_index, live_html=live_html, previous=prior
+    )
     # 有序布局只更改物理容器，home 仍用于辨识应保留在正文的编辑工具。
     content = rendered if ctx.inline_groups else [it for it in rendered if it.home == HOME_CONTENT]
     tool = [] if ctx.inline_groups else [it for it in rendered if it.home == HOME_TOOL]
@@ -98,6 +104,7 @@ def render_message(
             key=last.key + ":cc",
             html=last.html + CHAR_COUNT_HTML,
             home=last.home,
+            think_count=last.think_count,
         )
     return MessageRender(content=tuple(content), tool=tuple(tool))
 

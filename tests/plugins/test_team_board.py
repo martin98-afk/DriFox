@@ -276,6 +276,7 @@ def test_lane_spans_cover_processing_rows():
         mail("m2", 3.0, [{"status": "running", "at": 4.0}]),
     ]
     model.apply(lanes, True, [], {"w2": mails})
+    assert [model.headerData(col, flow.Qt.Orientation.Horizontal) for col in (2, 3)] == ["leader", "build"]
     assert [e.label for e in model.events] == ["发送", "开始处理", "发送", "开始处理", "已处理"]
     ended, ongoing = model.spans
     assert (ended.first, ended.last, ended.rows, ended.ended) == (1, 4, 4, 9.0)

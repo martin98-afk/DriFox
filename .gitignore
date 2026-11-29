@@ -43,6 +43,7 @@ docs/plugins/*
 !docs/plugins/ui-workspace.md
 !docs/plugins/mcp-oauth.md
 !docs/plugins/capabilities.md
+!docs/plugins/coding-tools.md
 
 # Build artifacts
 dist/
@@ -51,6 +52,7 @@ dist/
 !dist/ChineseSimplified.isl
 !dist/drifox.ico
 *.spec
+!/Drifox-release.spec
 debug_*.py
 _diag*.py
 _spec*

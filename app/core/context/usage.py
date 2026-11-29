@@ -3,8 +3,9 @@
 
 背景 bug（2026-08-24）：auto-compact hook 的 token_count 走
 count_messages_tokens(session.messages)（原始未截断全量、不含 tools/system），
-而圆环走 engine.get_context_usage_snapshot（工具结果截断投影 + API 精确值
-优先 + tools schema）。重度工具会话下 hook 估算可达圆环实际值的 2~3 倍，
+而圆环走 engine.get_context_usage_snapshot（API 精确值优先 + tools schema；
+P0-1 起 tool_prune 只在 ingest 生效，send/ui 投影不再裁剪历史工具结果）。
+重度工具会话下 hook 估算可达圆环实际值的 2~3 倍，
 导致圆环显示 50% 时 hook 已判 80%+，自动压缩提前触发。
 
 统一口径：hook 注入一律走 backend.get_context_usage_snapshot（与圆环同函数

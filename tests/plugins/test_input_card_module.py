@@ -76,6 +76,8 @@ def test_compose_builds_input_card(fresh_registry, qapp):
                 "_on_at_triggered",
                 "_on_at_dismissed",
                 "_on_files_dropped",
+                "_preview_input_image",
+                "_replace_image_attachment",
                 "_on_file_mention_confirmed",
                 "_on_entering_history_mode",
                 "_on_history_attachments_restored",
@@ -126,10 +128,10 @@ def test_compose_builds_input_card(fresh_registry, qapp):
 
     assert host._completion_container.container_type is ContainerType.COMPLETION
     assert set(host._completion_container._cards) == {"command", "file_mention"}
-    assert {c.args[0] for c in host._bottom_card_container.add_card.call_args_list} == {
-        "undo_delete",
-        "message_queue",
-    }
+    # 状态卡由 CardManager 管理，视觉上挂入输入托盘。
+    host._bottom_card_container.add_card.assert_not_called()
+    assert {"undo_delete", "message_queue"} <= {c.args[2] for c in host._card_manager.register_card.call_args_list}
+
 
 def test_lazy_cards_registered_after_install(fresh_registry, qapp):
     """P1-1 懒实例化：装配后两卡进 L1 补全容器，构造段不注册"""
@@ -163,6 +165,8 @@ def test_lazy_cards_registered_after_install(fresh_registry, qapp):
                 "_on_at_triggered",
                 "_on_at_dismissed",
                 "_on_files_dropped",
+                "_preview_input_image",
+                "_replace_image_attachment",
                 "_on_file_mention_confirmed",
                 "_on_entering_history_mode",
                 "_on_history_attachments_restored",

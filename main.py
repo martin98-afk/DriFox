@@ -51,7 +51,18 @@ if os.name == "nt" and any(arg.startswith("--configure-auto-start=") for arg in 
 
     sys.exit(maybe_handle_startup_helper(sys.argv[1:]) or 0)
 
-from qfluentwidgets import setFontFamilies
+# Windows 版 Fluent 控件加载 NumPy 作图像处理。OpenBLAS 默认给每个工作线程
+# 提交约 32 MiB 工作区；聊天界面不做大矩阵乘法。只在宿主首次导入期间给出默认值，
+# 显式配置优先，外部工具和插件子进程仍继承用户原有环境。
+_blas_thread_options = ("OPENBLAS_NUM_THREADS", "OPENBLAS_DEFAULT_NUM_THREADS", "GOTO_NUM_THREADS", "OMP_NUM_THREADS")
+_limit_ui_blas = sys.platform == "win32" and not any(key in os.environ for key in _blas_thread_options)
+if _limit_ui_blas:
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+try:
+    from qfluentwidgets import setFontFamilies
+finally:
+    if _limit_ui_blas:
+        del os.environ["OPENBLAS_NUM_THREADS"]
 
 warnings.filterwarnings("ignore")
 _startup_mark_stderr("shell_qfluentwidgets_import")
@@ -452,6 +463,14 @@ def main():
     from app.utils.scrollbar_guard import install_guard as _install_scrollbar_guard
 
     _install_scrollbar_guard()
+
+    # 🖱️ 按钮点击夺焦守卫：QPushButton/QToolButton 默认带 ClickFocus，鼠标点过
+    # 就留下焦点环（浅色主题下的一圈浅蓝描边，2026-11-15 标题栏、2026-11-29
+    # 项目托盘二次复发）。FocusIn 时按 reason 释放鼠标/弹层回填的焦点，键盘
+    # Tab 焦点照常保留。详见 app/utils/click_focus_guard.py。
+    from app.utils.click_focus_guard import install_guard as _install_click_focus_guard
+
+    _install_click_focus_guard(app)
 
     # [T24] openai 资源预导入**不**在此处启动：预热线程会与主线程随后的
     # main_widget 级联 import 争 Python import 锁，实测拖慢主线程 26%
@@ -933,21 +952,14 @@ def main():
             except Exception:
                 logger.exception("[Startup] openai resources 预导入失败（非致命）")
 
-        QTimer.singleShot(0, _preload_openai_resources)
+        # 已配置模型的窗口保留首条消息预热。空配置时由首次构造客户端的
+        # worker 通过同一把锁加载 SDK，浏览历史无需常驻端点模型。
+        if Settings.get_instance().llm_saved_providers.value:
+            QTimer.singleShot(0, _preload_openai_resources)
 
-        # [PERF] 重依赖预导入后台化：启动期主线程 deferred 任务会冷导入的重模块
-        # 提前在后台线程填充缓存，主线程届时 import/扫盘均为命中。
-        # MainThreadWatchdog 实证（2026-10-30）：不预热时启动后 6-10s 处有两次
-        # ≥500ms 主线程阻塞——①BuiltinTools.__init__ 冷导入 mcp SDK（~500ms，
-        # Windows+杀软下文件系统开销为主）；②get_local_skills 首调缓存 miss
-        # 全量读 SKILL.md+YAML（~506ms）。预热只填缓存不改任何后续行为；
-        # 与 openai 预热同样的权衡：导入窗口内主线程若也要 import 会在锁上
-        # 等待（时序上预热先跑，实测 deferred 任务在其后 ~4s）。
+        # 首窗就绪后在后台准备插件和技能索引，首次展示直接复用结果。
+        # MCP 传输 SDK 由连接线程按需加载，未启用服务器时无需预热。
         def _preload_heavy_imports():
-            try:
-                import app.tools.mcp_tools  # noqa: F401
-            except Exception:
-                logger.exception("[Startup] mcp SDK 预导入失败（非致命）")
             # provider 插件 warmup：plugin_host 的 register_async 通道 delay 2s，
             # 窗口 deferred 段的 _load_model_configs 更早消费 provider_default_config
             # → ensure_loaded 首调落在主线程，冷加载全部 provider 插件 ~500ms
@@ -1055,6 +1067,9 @@ def main():
             _tm = TabManagerWindow.get_instance()
             if _tm is not None:
                 _tm.cleanup()
+                # 正式退出时 close() 仍遵循托盘隐藏语义。让 Qt 最后一轮 DeferredDelete
+                # 按父子顺序销毁主窗口，避免把整棵窗口树留到 PyQt 的 atexit 遍历。
+                _tm.deleteLater()
         except Exception:
             logger.warning("[M2] 退出时驱动 TabManagerWindow.cleanup 失败", exc_info=True)
 

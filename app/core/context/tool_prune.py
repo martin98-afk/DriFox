@@ -49,7 +49,10 @@ def _load_prune_skip() -> frozenset:
 PRUNE_SKIP_TOOLS = _load_prune_skip()
 
 # read 工具输出头: #File: {path} (Lines {a}-{b} of {N})
-_FILE_HEADER_RE = re.compile(r"^#File: (.+?) \(Lines (\d+)-(\d+) of (\d+)\)\s*$", re.MULTILINE)
+_FILE_HEADER_RE = re.compile(
+    r"^#File: (.+?) \(Lines (\d+)-(\d+) of (\d+\+?)\)(?: has_more=(?:false|true next_startline=\d+))?[ \t\r]*$",
+    re.MULTILINE,
+)
 
 # 行式条目结果标记（grep/list/glob 输出首行）
 _LINE_INDEXED_MARKERS = ("匹配文件: ", "目录: ")
@@ -127,7 +130,7 @@ def _prune_read_result(content: str, head_keep: int, tail_keep: int) -> Optional
     if not m:
         return None
     display = m.group(1)
-    start_line, end_line, total_lines = int(m.group(2)), int(m.group(3)), int(m.group(4))
+    start_line, end_line, total_lines = int(m.group(2)), int(m.group(3)), m.group(4)
     dropped = len(content) - head_keep - tail_keep
     if dropped <= 0:
         return content[:head_keep]

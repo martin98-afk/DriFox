@@ -26,37 +26,30 @@ try:
 except NameError:
     pass
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
 from loguru import logger
 
 # 全局服务实例
 _llm_api_service: Optional["LLMAPIService"] = None
-_api_starting = False
-_api_start_lock = threading.Lock()
+_last_shutdown: threading.Event | None = None
+_api_start_lock = threading.RLock()
 
 
 def get_llm_api_service() -> "LLMAPIService":
     """获取 LLM API 服务实例（单例）"""
-    global _llm_api_service, _api_starting
-    if _llm_api_service is None:
-        with _api_start_lock:
-            if _llm_api_service is None:
-                _llm_api_service = LLMAPIService()
-    return _llm_api_service
+    global _llm_api_service
+    with _api_start_lock:
+        if _llm_api_service is None:
+            _llm_api_service = LLMAPIService()
+            _llm_api_service._last_run = _last_shutdown
+        return _llm_api_service
 
 
 def ensure_service_running() -> "LLMAPIService":
     """确保服务正在运行，自动启动"""
-    global _api_starting
-    service = get_llm_api_service()
-    if not service._running:
-        with _api_start_lock:
-            if not service._running and not _api_starting:
-                _api_starting = True
-                service.start(background=True)
-                _api_starting = False
-    return service
+    with _api_start_lock:
+        service = get_llm_api_service()
+        service.start(background=True)
+        return service
 
 
 class LLMAPIService:
@@ -83,6 +76,8 @@ class LLMAPIService:
         return cls._session_handler
 
     def __init__(self, host: str = "0.0.0.0", port: int = 8765):
+        from fastapi import FastAPI
+
         self.host = host
         self.port = port
         self.app = FastAPI(
@@ -90,12 +85,16 @@ class LLMAPIService:
             description="复用 UI 对话逻辑的远程 API 接口",
             version="2.0.0",
         )
+        self._state_lock = threading.Lock()
+        self._last_run: threading.Event | None = None
         self.server = None
         self._running = False
         self._setup_routes()
 
     def _setup_routes(self):
         """设置所有路由"""
+        from fastapi import HTTPException
+        from fastapi.responses import StreamingResponse
 
         # ==================== 健康检查 ====================
         @self.app.get("/health")
@@ -281,70 +280,87 @@ class LLMAPIService:
 
     def start(self, background: bool = True):
         """启动服务"""
-        if self._running:
-            logger.info("[GatewayLocal] 服务已在运行")
-            return
+        with self._state_lock:
+            if self._running:
+                return
+            previous = self._last_run
+            done = threading.Event()
+            self._last_run = done
+            self._running = True
+            args = previous, done, self.host, self.port
 
         if background:
-            self._running = True
-            thread = threading.Thread(target=self._run_server, daemon=True)
-            thread.start()
-            logger.info(f"[GatewayLocal] 服务已启动: http://{self.host}:{self.port}")
-            logger.info("[GatewayLocal] API 文档: http://localhost:{}/docs".format(self.port))
+            try:
+                threading.Thread(target=self._run_server, args=args, daemon=True, name="local-api").start()
+            except RuntimeError:
+                with self._state_lock:
+                    if self._last_run is done:
+                        self._running = False
+                        self._last_run = previous
+                done.set()
+                raise
         else:
-            self._run_server()
+            self._run_server(*args)
 
-    def _run_server(self):
-        """运行服务器"""
-        import uvicorn
-
-        config = uvicorn.Config(
-            self.app,
-            host=self.host,
-            port=self.port,
-            log_level="info",
-            workers=1,
-            loop="asyncio",
-            lifespan="off",
-        )
-        config.autoreload = False
-        config.reload = False
-        config.use_colors = False
-
-        server = uvicorn.Server(config)
-        self._running = True
-
+    def _run_server(self, previous, done, host, port):
+        """同端口重启在服务线程中等上一次退出，设置窗口仍可响应。"""
         try:
+            if previous is not None:
+                previous.wait()
             import asyncio
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            loop.run_until_complete(server.serve())
-        except Exception as e:
-            logger.error(f"[GatewayLocal] Server error: {e}")
+
+            import uvicorn
+
+            config = uvicorn.Config(
+                self.app,
+                host=host,
+                port=port,
+                log_level="info",
+                workers=1,
+                loop="asyncio",
+                lifespan="off",
+                use_colors=False,
+            )
+            with self._state_lock:
+                if not self._running or self._last_run is not done:
+                    return
+                self.server = server = uvicorn.Server(config)
+            asyncio.run(server.serve())
+        except (Exception, SystemExit) as exc:
+            logger.error(f"[GatewayLocal] Server error: {exc}")
         finally:
-            self._running = False
+            with self._state_lock:
+                if self._last_run is done:
+                    self.server = None
+                    self._running = False
+            done.set()
 
     def stop(self):
-        """停止服务"""
-        self._running = False
-        logger.info("[GatewayLocal] 服务已停止")
+        """通知 uvicorn 关闭监听并清理连接，调用方无需阻塞等待。"""
+        with self._state_lock:
+            self._running = False
+            if self.server is not None:
+                self.server.should_exit = True
 
 
 def start_llm_api_service(host: str = "0.0.0.0", port: int = 8765):
     """启动 LLM API 服务（确保单例）"""
-    service = get_llm_api_service()
-    service.host = host
-    service.port = port
-    service.start(background=True)
-    return service
+    with _api_start_lock:
+        service = get_llm_api_service()
+        service.host = host
+        service.port = port
+        service.start(background=True)
+        return service
 
 
 def stop_llm_api_service():
     """停止 LLM API 服务"""
-    global _llm_api_service
-    if _llm_api_service:
-        _llm_api_service.stop()
-        _llm_api_service = None
+    global _llm_api_service, _last_shutdown
+    with _api_start_lock:
+        if _llm_api_service:
+            _llm_api_service.stop()
+            _last_shutdown = _llm_api_service._last_run
+            _llm_api_service = None
 
 
 def is_service_running() -> bool:

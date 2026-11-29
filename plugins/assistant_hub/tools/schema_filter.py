@@ -3,6 +3,7 @@
 
 按当前会话归属助手的 tool_access 档位，控制初始注入的工具 schema（不影响可用性，未注入的可经 tool_search 找回）：
 - full    不过滤（默认）
+- coding  常用文件与终端工具直接调用，其余可搜索后中转
 - readonly 仅保留安全类工具（registry danger 分类驱动，动态，MCP 工具走启发式兜底）
 - minimal 仅保留 bash / write / edit（无元工具，其余不可调用）
 - search  仅保留 tool_search / tool_execute（其余搜索后中转调用）
@@ -22,26 +23,7 @@ from loguru import logger
 from app.plugins.sdk import tool_registry_api
 
 _MANAGER_MODULE_NAME = "assistant_hub_manager"
-
-
-def _tool_api(kind: str = "read"):
-    """工具注册表只读面 / 注入面。
-
-    优先用本模块的 ``ToolRegistry`` 符号（若存在：插件可注入替身，测试常用），
-    否则经能力池（tool.read / tool.inject）。两者都不可用时返回 None。
-    """
-    cap = "tool.inject" if kind == "inject" else "tool.read"
-    reg = globals().get("ToolRegistry")
-    if reg is not None:
-        try:
-            inst = reg.get_instance()
-            return _registry_api(inst, kind)
-        except Exception:
-            pass
-    from app.plugins.sdk import caps_for
-
-    api = caps_for(cap)
-    return api() if api is not None else None
+_CODING_TOOLS = frozenset({"read", "grep", "glob", "list", "write", "edit", "multi_edit", "bash"})
 
 
 def _tool_api(kind: str = "read"):
@@ -71,9 +53,28 @@ def filter_tools_schema(schemas: List[Dict[str, Any]], ctx: Dict[str, Any]) -> L
     if mode == "minimal":
         # bash 万能执行 + 写入/编辑；无元工具，未注入的其余工具不可调用
         return [s for s in schemas if s.get("function", {}).get("name", "") in ("bash", "write", "edit")]
-    if mode == "search":
-        # 仅两个元工具：搜索找回 schema / 中转执行，懒加载闭环
-        return [s for s in schemas if s.get("function", {}).get("name", "") in ("tool_search", "tool_execute")]
+    if mode in ("coding", "search"):
+        # 快照仅列服务名，让模型知道应搜什么；具体工具和参数按需取。
+        servers = sorted({
+            name.split("__", 2)[1]
+            for schema in schemas
+            if (name := schema.get("function", {}).get("name", "")).startswith("mcp__")
+        })
+        kept = []
+        for schema in schemas:
+            fn = schema.get("function", {})
+            name = fn.get("name")
+            if name == "tool_execute" or (mode == "coding" and name in _CODING_TOOLS):
+                kept.append(schema)
+            elif name == "tool_search":
+                if servers:
+                    summary = "、".join(servers[:16])
+                    if len(servers) > 16:
+                        summary += f" 等 {len(servers)} 个"
+                    desc = fn.get("description", "") + f"\n当前工具快照的 MCP 服务：{summary}。"
+                    schema = {**schema, "function": {**fn, "description": desc}}
+                kept.append(schema)
+        return kept
     if mode == "none":
         return []
     # readonly：仅安全类工具（registry danger 驱动；mcp__ 工具按启发式兜底）

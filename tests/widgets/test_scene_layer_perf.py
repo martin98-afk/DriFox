@@ -35,6 +35,9 @@ class _FakeSource:
         self.geometries = {}
         self.unregistered = []
 
+    def changed_rect_since(self, previous):
+        return None
+
     def register_geometry(self, key, geo):
         self.geometries[key] = geo
 

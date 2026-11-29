@@ -25,7 +25,7 @@ from typing import Dict, List, Optional, Tuple
 
 from PyQt5.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer
 from PyQt5.QtGui import QCursor
-from PyQt5.QtWidgets import QApplication, QSplitter, QSplitterHandle, QWidget
+from PyQt5.QtWidgets import QApplication, QScrollBar, QSplitter, QSplitterHandle, QWidget
 
 # 点亮判定的样式表属性名（样式表作者用 QSplitterHandle[splitterHot="true"]）
 PROP_HOT = "splitterHot"
@@ -123,6 +123,12 @@ class SplitterCornerController(QObject):
             return False
 
         if not isinstance(obj, QWidget):
+            return False
+
+        if isinstance(obj, QScrollBar) and et in (QEvent.MouseMove, QEvent.MouseButtonPress):
+            # 滚动条即使与分栏角点重叠，也应接收自己的按下与拖动。
+            if self._cursor_widget is not None:
+                self._restore_cursor()
             return False
 
         if et == QEvent.Enter and isinstance(obj, QSplitterHandle):

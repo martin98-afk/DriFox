@@ -113,6 +113,24 @@ class TestWelcomeCardTeamFilter:
             "_refresh_welcome_card_data 必须经 _collect_welcome_sessions 收集推荐列表。"
         )
 
+    def test_team_leave_saves_before_clearing_markers(self):
+        """_handle_team_leave 必须先保存会话再清团队标记
+
+        2026-11-29 实证：模板团队新建窗口以分支方式复制会话（新 session_id，
+        尚未入库），解散团队时 _handle_team_leave 先清 _team_run_id，随后关窗
+        的 _auto_save 走「新会话首次入库」，team_* 全空 → 成员会话副本混进
+        欢迎卡片「最近会话」（5 个窗口一次解散产出 5 条）。
+        """
+        tree = _load_module_ast()
+        cls = _get_class(tree, "OpenAIChatToolWindow")
+        method = _get_method(cls, "_handle_team_leave")
+        src = ast.unparse(method)
+        save_pos = src.find("_auto_save_current_session")
+        clear_pos = src.find("self._team_run_id")
+        assert save_pos != -1, "_handle_team_leave 必须在离队前落盘当前会话（否则团队元数据丢失）"
+        assert clear_pos != -1
+        assert save_pos < clear_pos, "离队前保存必须早于清空 _team_run_id，否则落库时团队字段已丢"
+
     def test_switch_to_session_syncs_team_markers(self):
         """_switch_to_session_by_id 加载会话后必须同步团队标记（F4）"""
         tree = _load_module_ast()

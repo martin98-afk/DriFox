@@ -112,6 +112,7 @@ class TestTaskEventBroadcast:
         events = []
         manager.on_task_event(lambda e, tid, s, d="": events.append((e, s)))
         task_id, _ = manager.start("ping -n 8 127.0.0.1")
+        task = manager._tasks[task_id]
         time.sleep(0.8)
         manager.stop(task_id)
         time.sleep(0.5)
@@ -119,7 +120,8 @@ class TestTaskEventBroadcast:
         completed = [e for e in events if e[0] == "completed"]
         assert stopped, f"应收到 stopped 事件: {events}"
         assert not completed, f"stop 后不应再发 completed 事件: {events}"
-        assert manager._tasks[task_id].status == "stopped", "stop 后任务状态应为 stopped"
+        assert task.status == "stopped", "stop 后任务状态应为 stopped"
+        assert task_id not in manager._tasks, "成功停止后应回收条目"
 
     def test_callback_error_isolated(self, manager):
         """回调抛异常不影响任务本身"""

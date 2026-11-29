@@ -35,6 +35,7 @@ def _make_chat_card(tm, mw, qtbot):
     tm.activateWindow()
     qtbot.wait(400)
     card = MessageCard(role="assistant")
+    qtbot.addWidget(card)
     mw.chat_layout.addWidget(card)
     card.set_content("\n\n".join(["<span style='color:#f00883'>█████████████████████████████████</span>"] * 6))
     card.ensure_rendered()
@@ -74,12 +75,15 @@ def _toggle_left_card(tm, card_id, open_it):
 
 @pytest.mark.ui
 @pytest.mark.parametrize("opening", [True, False])
-def test_left_card_toggle_keeps_chat_text(ui_app, qtbot, opening):
+def test_left_card_toggle_keeps_chat_text(ui_app, qtbot, opening, request):
     """插件开/关全程聊天正文保持可见：不得切占位框、不得整片闪空。"""
     tm, mw = ui_app["tm"], ui_app["chat_window"]
     screen = QApplication.primaryScreen()
     card = _make_chat_card(tm, mw, qtbot)
     card_id = "t-left-toggle-open" if opening else "t-left-toggle-close"
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+    request.addfinalizer(lambda: UIPluginRegistry.get_instance().unload_plugin("t-left-toggle"))
     if not opening:
         _toggle_left_card(tm, card_id, True)
         qtbot.wait(600)

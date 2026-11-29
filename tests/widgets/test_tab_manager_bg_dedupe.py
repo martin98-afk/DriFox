@@ -204,3 +204,51 @@ class TestAreaBgPremult:
         finally:
             scene_pixmap_cache._users = 0
             scene_pixmap_cache.clear()
+
+
+def test_window_wallpaper_toggle_and_empty_region(tm):
+    cfg = {"color": "#cc2030"}
+    tm._apply_area_bg("window", tm, cfg)
+    first = tm._window_bg_label
+    assert tm._bg_label is first
+    tm._apply_area_bg("window", tm, dict(cfg, enabled=False))
+    assert first.isHidden()
+    assert tm._window_bg_label is None and tm._bg_label is None
+
+    tm._apply_area_bg("window", tm, cfg)
+    assert tm._bg_label is not None and tm._bg_label is not first
+    tm._apply_area_bg("chat_area", tm._chat_frame, {"animation": dict(ANIM)})
+    assert tm._chat_area_bg_label is None
+
+
+@pytest.mark.parametrize("disable_region", [False, True])
+def test_disabling_live_animation_releases_source(tm, tmp_path, disable_region):
+    from PyQt5.QtGui import QImage
+
+    path = str(tmp_path / "animation.png")
+    frame = QImage(12, 12, QImage.Format_ARGB32)
+    frame.fill(0xFF224466)
+    assert frame.save(path)
+    anim = {**ANIM, "src": path}
+    tm._apply_region_animation("sidebar", tm._tab_frame, {"animation": anim})
+    layer = tm._sidebar_anim_layer
+    source = layer._anim_source
+    assert source.has_subscribers()
+
+    tm._apply_region_animation("sidebar", tm._tab_frame, {
+        "enabled": not disable_region,
+        "animation": {**anim, "enabled": disable_region},
+    })
+    assert tm._sidebar_anim_layer is None
+    assert not source.has_subscribers()
+    assert layer.isHidden()
+
+
+def test_animation_fit_change_with_same_file(tm, monkeypatch):
+    from app.widgets import scene_layer
+
+    monkeypatch.setattr(scene_layer, "SceneLayer", _FakeSceneLayer)
+    for fit, pos in (("cover", "center"), ("contain", "bottom")):
+        tm._apply_region_animation("window", tm, {"animation": {**ANIM, "fit": fit, "position": pos}})
+        assert tm._window_anim_layer.cfg["animation"]["fit"] == fit
+        assert tm._window_anim_layer.cfg["animation"]["position"] == pos

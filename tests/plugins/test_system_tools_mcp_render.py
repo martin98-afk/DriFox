@@ -69,3 +69,31 @@ def test_auth_expired_rendered_with_reauth_hint():
     assert "授权失效" in out
     assert "重新授权" in out
     assert "auth_expired" not in out
+
+
+def test_bundled_help_loads_index_and_selected_reference(monkeypatch):
+    from app.plugins.managers.plugin_manager import PluginManager
+    from app.utils.utils import get_local_skills, invalidate_skills_cache
+
+    class BundledSkills:
+        def is_initialized(self):
+            return True
+
+        def get_skills_with_plugin(self):
+            return [{"path": _ROOT / "plugins/system-skills/skills", "plugin_name": "system-skills", "is_system": True}]
+
+    monkeypatch.setattr(PluginManager, "get_instance", staticmethod(BundledSkills))
+    invalidate_skills_cache()
+    try:
+        assert any(s["name"] == "drifox-help" for s in get_local_skills())
+        index = m._skill_impl({}, name="drifox-help")
+        assert index.success and "mcp.md" in index.content
+        for topic in ("mcp", "customization"):
+            page = m._skill_impl({}, name="drifox-help", reference=f"{topic}.md")
+            path = _ROOT / f"plugins/system-skills/skills/drifox-help/references/{topic}.md"
+            assert page.success and page.content == path.read_text(encoding="utf-8")
+            assert page.content not in index.content
+        for invalid in ("../SKILL.md", str(_ROOT / "AGENTS.md"), "missing.md", "test.py"):
+            assert not m._skill_impl({}, name="drifox-help", reference=invalid).success
+    finally:
+        invalidate_skills_cache()

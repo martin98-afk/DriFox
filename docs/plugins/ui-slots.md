@@ -164,6 +164,8 @@ def register_ui(registry):
 > - **常驻**（`register_titlebar_tab`）：始终显示在标题栏 tab 区（「聊天」右侧），不可关闭，点击触发插件回调。
 > - **非常驻**（`register_floating_card(container="full")`）：卡片打开时动态出现在标题栏（带 × 关闭钮），关闭即从标题栏移除；点击 tab 切换覆盖层显示。
 
+空会话中，欢迎卡片占满输入区上方的聊天视口，输入框上沿的内缩托盘靠左依次显示项目名和当前 Git 分支。点击项目名向上打开搜索菜单，项目列表上下各有一条分隔线。列表下方依次是临时会话、新建项目和管理项目。再次点击分支标签或「管理项目」会关闭对应面板。临时会话在独立标签页中打开，不进入历史；在临时页选择项目会打开普通项目标签页。通过 `register_welcome_tab` 注册的页面共用该视口，短内容贴近底部页签，长内容从顶部开始独立滚动，图表随可用宽度伸缩。开始对话或打开已有消息的会话后，项目选择器回到会话标题行。撤销提示和消息队列共用输入框上沿的托盘，可同时显示。队列超过四条时可在托盘内滚动。
+
 切换深浅主题时，工作台、工作区和设置中已经打开的插件页会就地刷新，后台页在下次显示时补刷。Qt 页面可实现无参 `refresh_style()`，或通过 SDK 的 `bind_theme_qss` 为控件登记样式。工作台页需要宿主颜色时，可调用 `context["context_provider"]()` 获取当前配色。欢迎页插件的 HTML 会用新的 `is_dark` 重新渲染。
 
 > **工作台 tab（`register_workbench_tab`）**：注册到右侧工作台（WorkbenchPanel）的页签条。★ 面板**零保留槽位、零 page_id 语义**：页序 = `(metadata["order_hint"], 注册序)`，默认落点 = `metadata["default_landing"]` 标记页（缺省顺序第一页），一个页都没注册时空态页。宿主在 `refresh_workbench` 时调 `panel.sync_plugin_pages(tabs)` reconcile；页签一律按 **tab_id** 定位（`set_current_tab_by_id` / `current_tab_id`），宿主不得假设 index。**注册即联动注册 `/{page_id}` 命令**。数据由页面**自拉**：面板只发无参 `refresh_current_page_data()`，页面实现可选协议 `refresh_data()`（从 `context` / 活跃窗口取数）。参考实现：`plugins/artifacts-manager/ui/artifacts_page.py`、`plugins/worktree-manager/ui/worktree_page.py`、`plugins/history-manager/ui/history_page.py`。
@@ -194,13 +196,14 @@ def register_ui(registry):
         priority=0, metadata=None,
     )  # widget_factory: (宿主) -> QWidget
 
-    # 消息卡片页脚左区信息项（provider 在卡片构建/回合落定/流式节拍时回调，主线程）
+    # 助手页脚左侧依次显示模型、耗时、插件统计。插件决定统计文本、文字颜色和悬停提示。
+    # provider 在卡片构建/回合落定/流式节拍时回调，主线程。
     registry.register_footer_stat(
         plugin_name, stat_id, provider,
         priority=0, metadata=None,
     )  # provider: (ctx) -> Optional[{"text","color","tooltip"}]；须纯内存快速计算，不得阻塞或弹 UI
 
-    # 消息卡片页脚右区 hover 按钮（与内置分支/复制同排）
+    # 助手页脚右侧操作组常显，与内置分支/复制同排。用户气泡的操作行在悬停时显示。
     registry.register_footer_action(
         plugin_name, action_id, icon_path="", icon_light_path="", tooltip="",
         on_click=None, priority=0, role="assistant", metadata=None,

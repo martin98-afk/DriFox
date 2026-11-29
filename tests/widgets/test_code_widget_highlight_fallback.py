@@ -57,3 +57,40 @@ def test_tool_section_empty_guard_short_circuits(qapp):
     assert sec._widgets == [] and sec._keys == []
     lay.addWidget(sec)
     host.deleteLater()
+
+
+def test_native_theme_switch_keeps_code_selection_and_scroll(qtbot, monkeypatch):
+    from PyQt5.QtGui import QTextCursor
+
+    from app.widgets import markdown_block_viewer as mbv
+
+    light = True
+    monkeypatch.setattr(mbv, "_is_light_theme", lambda: light)
+    viewer = mbv.MarkdownBlockViewer()
+    qtbot.addWidget(viewer)
+    viewer.resize(360, 680)
+    viewer.show()
+    code = "print('abcdefghijklmnopqrstuvwxyz' * 1234567890)\n" * 48
+    viewer.set_markdown("```python\n" + code + "```")
+    block = viewer.findChild(mbv.CodeBlockWidget)
+    edit = block.text_edit
+    horizontal, vertical = edit.horizontalScrollBar(), edit.verticalScrollBar()
+    qtbot.waitUntil(lambda: horizontal.maximum() > 0 and vertical.maximum() > 0)
+    cursor = edit.textCursor()
+    cursor.setPosition(50)
+    cursor.setPosition(6, QTextCursor.KeepAnchor)
+    edit.setTextCursor(cursor)
+    horizontal.setValue(12)
+    vertical.setValue(30)
+    edit.setFocus()
+    light_color = edit.document().firstBlock().begin().fragment().charFormat().foreground().color()
+    for light in (False, True):
+        viewer.refresh_theme()
+        assert viewer.findChild(mbv.CodeBlockWidget) is block
+        actual = edit.document().firstBlock().begin().fragment().charFormat().foreground().color()
+        assert (actual == light_color) == light
+        assert (edit.textCursor().anchor(), edit.textCursor().position()) == (50, 6)
+        assert (horizontal.value(), vertical.value()) == (12, 30)
+        revision = edit.document().revision()
+        viewer.refresh_theme()
+        assert edit.document().revision() == revision

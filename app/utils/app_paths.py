@@ -45,3 +45,9 @@ def get_app_data_dir() -> Path:
             return app_support / ".drifox"
     # Windows/Linux 打包: 使用 ~/.drifox（用户 home，不受安装位置限制）
     return Path.home() / ".drifox"
+
+
+def get_default_workspaces_dir() -> Path:
+    """未指定项目根目录时，隔离实例使用自己的数据目录，普通实例沿用用户工作区。"""
+    root = os.environ.get("DRIFOX_DATA_DIR")
+    return (Path(root).resolve() if root else Path.home() / ".drifox") / "workspaces"

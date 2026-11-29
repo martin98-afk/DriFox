@@ -148,6 +148,7 @@ class HistoryFirstPaintGate(QObject):
         self._last_layout_height: Any = None
         self._layout_quiet_since = 0.0
         self._visible_stable_samples = 0
+        self._settled_bottom_viewport = False
         self._hint_visible = False
 
     # ── 观测（测试 / 诊断用） ──────────────────────────────
@@ -198,6 +199,7 @@ class HistoryFirstPaintGate(QObject):
         self._last_visible_sig = None
         self._last_layout_height = None
         self._layout_quiet_since = self._started_at
+        self._settled_bottom_viewport = False
         self._visible_stable_samples = 0
         self._hint_visible = False
         if not ENABLED:
@@ -298,6 +300,7 @@ class HistoryFirstPaintGate(QObject):
         elapsed = self._elapsed_ms()
         state = self._read_state()
         if state is None:
+            self._settled_bottom_viewport = False
             # 几何不可用（窗口未布局/最小化/宿主属性缺失）：只等硬超时
             if elapsed >= MAX_WAIT_MS:
                 self.reveal(stick_bottom=True)
@@ -326,20 +329,25 @@ class HistoryFirstPaintGate(QObject):
         # 浏览器启动期间的占位高度也会静止；从屏内页面就绪后才累计静止拍数。
         self._visible_stable_samples = self._visible_stable_samples + 1 if visible_stable and not unrendered else 0
 
-        settled = visible > 0 and bool(state.get("at_bottom")) and pending == 0
+        at_reading_position = bool(state.get("at_reading_position"))
+        settled = visible > 0 and (bool(state.get("at_bottom")) or at_reading_position) and pending == 0
         quiet_ms = (now - self._layout_quiet_since) * 1000.0
         hold_ms = LAYOUT_QUIET_HOLD_MS
         if state.get("offscreen_pending"):
             # 屏外 viewer 分批上报，实测两次提交之间可间隔约 300ms；
             # 只延长安静窗口，不等待每张屏外卡就绪（卡片失败仍会揭示）。
             hold_ms = 450
-        if settled and visible_stable and quiet_ms >= hold_ms:
-            self.reveal(stick_bottom=True)
+        bottom_viewport = settled and not at_reading_position and bool(state.get("settled_bottom_viewport"))
+        # 两拍均为完整尾屏且屏幕坐标未变，屏外布局可以在既有贴底跟随下继续。
+        bottom_ready = bottom_viewport and self._settled_bottom_viewport
+        self._settled_bottom_viewport = bottom_viewport
+        if settled and visible_stable and (bottom_ready or quiet_ms >= hold_ms):
+            self.reveal(stick_bottom=not at_reading_position)
             return
 
         stagnant = pending > 0 and unrendered == 0 and self._visible_stable_samples >= _QUIET_TICKS
         if stagnant or elapsed >= MAX_WAIT_MS:
-            self.reveal(stick_bottom=True)
+            self.reveal(stick_bottom=not at_reading_position)
             return
 
         if not self._hint_visible and elapsed >= HINT_TEXT_DELAY_MS:

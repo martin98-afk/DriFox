@@ -192,3 +192,48 @@ def test_history_batch_reasoning_independent_blocks():
     assert card.viewer.render_calls == 0, f"defer_render 触发了渲染: {card.viewer.render_calls}"
     assert card.viewer.js_calls == [], f"defer_render 触发了 JS: {card.viewer.js_calls!r}"
     assert not card._streaming_live_timer.isActive(), "defer_render 启动了节流 timer"
+
+
+def test_native_think_spinner_follows_visibility(qtbot, monkeypatch):
+    from app.utils.design_tokens import Animations
+    from app.widgets.markdown_block_viewer import ThinkCard
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    card = ThinkCard("思考内容")
+    qtbot.addWidget(card)
+    assert card._spinner is None
+    card.set_streaming()
+    timer = card._spinner._timer
+    assert not timer.isActive()
+    card.show()
+    assert timer.isActive()
+    card.hide()
+    assert not timer.isActive()
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    card.show()
+    assert card._spinner.isVisible()
+    assert not timer.isActive()
+
+
+def test_native_think_body_on_expand_and_retarget(qtbot, monkeypatch):
+    from PyQt5.QtCore import QPropertyAnimation
+    from app.utils.design_tokens import Animations
+    from app.widgets.markdown_block_viewer import ThinkCard
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    card = ThinkCard("第一段", completed=False)
+    qtbot.addWidget(card)
+    card.show()
+    card.update_content({"content": "第二段", "completed": False})
+    assert card._body_label.text() == ""
+    card.toggle()
+    assert card._body_label.text() == "第二段"
+    card.update_content({"content": "最终内容", "completed": True})
+    assert card._body_label.text() == "最终内容"
+    for _ in range(20):
+        card.toggle()
+    assert len(card.findChildren(QPropertyAnimation)) == 1
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    card.toggle()
+    assert card._anim.state() == QPropertyAnimation.Stopped
+    assert card._body_wrap.maximumHeight() == 0

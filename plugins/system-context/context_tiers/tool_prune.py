@@ -11,7 +11,7 @@
 错误栈与纠错轨迹优先保留；超大错误仍会截断（防失控），
 超长全文走 tool_offload 落盘可回读。
 
-stage=all：ingest 也要截断，否则落盘判定会基于未截断内容（阈值失真）。
+stage=ingest：只在入口裁新增 tool 结果。send 阶段会按运行时模型窗口重裁历史 tool 结果，切模型/改窗口即整段前缀失效。
 
 cache_impact=none：截断发生在入口，同一条 tool 结果每次投影的字节完全一致，
 前缀稳定 —— 这是本层与其他层的关键区别。
@@ -25,7 +25,7 @@ from typing import Any, Dict, List
 
 from app.plugins.sdk import cfg_int, prune_skip_tools, prune_tool_result
 from app.plugins.sdk import resolve_tool_result_max_len, tool_registry_api
-from app.plugins.contracts.context_policy import ALL_STAGES, CACHE_NONE, TierOutcome, needs_tool_projection
+from app.plugins.contracts.context_policy import CACHE_NONE, STAGE_INGEST, TierOutcome, needs_tool_projection
 
 _ERROR_KEEP_MULTIPLIER_DEFAULT = 4  # 错误结果保留倍数默认值（与 plugin.json default 同步）
 
@@ -79,7 +79,7 @@ class ToolPruneTier:
     order = 20
     # 设置页细项行副标题（component_items 走 AST 静态读取，仅支持字面量）
     description = "超阈值工具结果保留头尾、省略中段并附重查指引；报错结果阈值×4 优先保留错误栈；阈值为 0 时按模型上下文容量自动定"
-    stages = frozenset(ALL_STAGES)
+    stages = frozenset({STAGE_INGEST})
     cache_impact = CACHE_NONE
     per_message = True
 

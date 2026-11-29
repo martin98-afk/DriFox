@@ -44,6 +44,8 @@ def _make_win(**overrides):
     win._scroll_sync_timer = MagicMock()
     win._load_more_history_batches = MagicMock()
     win._history_load_threshold = 48
+    win._visible_batch_start = 0
+    win._batch_placeholders = {}
     scroll_bar = MagicMock()
     scroll_bar.maximum.return_value = 1000
     scroll_bar.value.return_value = 400  # 离底 600px
@@ -138,6 +140,12 @@ def test_wheel_on_other_widget_ignored():
 
 
 # ─── 3. 各输入通道 ──────────────────────────────────────────────
+
+
+def test_next_scroll_action_discards_pending_thumb_landing():
+    win = _make_win(_thumb_release_position=([], (17, -24)))
+    win._on_scroll_action_triggered(0)
+    assert "_thumb_release_position" not in win.__dict__
 
 
 def test_action_triggered_marks_input():

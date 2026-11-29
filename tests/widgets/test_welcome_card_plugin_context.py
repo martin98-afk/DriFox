@@ -141,7 +141,7 @@ class TestCreateWelcomeCardContextProvider:
                 return
         raise AssertionError("未找到 create_welcome_card 函数")
 
-    def test_card_stores_and_uses_provider(self, _qt_app):
+    def test_card_stores_and_uses_provider(self, qapp):
         """卡片存储 provider，渲染时调用并拿到窗口上下文"""
         _register_stub_tab(seen=None)
         provider = MagicMock(
@@ -189,7 +189,7 @@ class TestWelcomeRefreshDebounce:
         reg._welcome_refresh_pending = False
         return reg
 
-    def test_schedule_merges_multiple_calls(self, _qt_app):
+    def test_schedule_merges_multiple_calls(self, qapp):
         """同一事件批次多次 schedule 只触发一次 flush"""
         reg = self._make_registry()
         reg._window_main_widgets = {}  # 显式隔离：不受其他测试残留窗口影响
@@ -204,7 +204,7 @@ class TestWelcomeRefreshDebounce:
         reg._flush_welcome_refresh.assert_not_called()
 
         # 处理事件循环后恰好执行一次
-        _qt_app.processEvents()
+        qapp.processEvents()
         reg._flush_welcome_refresh.assert_called_once()
 
     def test_flush_resets_pending(self):

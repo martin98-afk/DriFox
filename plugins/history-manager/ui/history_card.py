@@ -13,7 +13,7 @@ import os
 from typing import Dict, List, Optional
 
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QThread, pyqtSlot
-from PyQt5.QtGui import QColor, QDragEnterEvent
+from PyQt5.QtGui import QColor, QDragEnterEvent, QFontMetrics
 from PyQt5.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -176,6 +176,18 @@ def _matches_search(session: Dict, search_text: str, pinyin_cache: dict = None) 
     return False
 
 
+def _style_history_title(label, selected, size, family):
+    weight = "font-weight: bold;" if selected else ""
+    label.setStyleSheet(
+        f"color: {Colors.TEXT_PRIMARY}; font-size: {size}px; {weight} background: transparent; {family}"
+    )
+    # 同一字号的粗体与常规字体可能相差一个像素，选择状态切换时保持行高。
+    label.ensurePolished()
+    font = label.font()
+    font.setBold(not selected)
+    label.setMinimumHeight(max(label.fontMetrics().height(), QFontMetrics(font, label).height()))
+
+
 class _HistoryItemCard(QFrame):
     """历史会话条目（行式）：双行文本 + 右侧时间，hover 时时间换操作按钮"""
 
@@ -306,16 +318,7 @@ class _HistoryItemCard(QFrame):
 
     def _apply_title_style(self):
         """标题样式（当前会话加粗；构造与主题刷新共用）"""
-        if self._is_current:
-            self.title_label.setStyleSheet(
-                f"color: {Colors.TEXT_PRIMARY}; font-weight: bold; font-size: {self._font_size}px;"
-                f" background: transparent; {self._font_family}"
-            )
-        else:
-            self.title_label.setStyleSheet(
-                f"color: {Colors.TEXT_PRIMARY}; font-size: {self._font_size}px;"
-                f" background: transparent; {self._font_family}"
-            )
+        _style_history_title(self.title_label, self._is_current, self._font_size, self._font_family)
 
     def refresh_style(self):
         """主题切换后重刷行样式（颜色在构造时已固化为 f-string，需在此重建）"""
@@ -773,16 +776,7 @@ class _TeamGroupCard(QFrame):
 
     def _apply_title_style(self):
         """标题样式（当前会话加粗；与普通会话行 _apply_title_style 同语义）"""
-        if self._is_current:
-            self.title_label.setStyleSheet(
-                f"color: {Colors.TEXT_PRIMARY}; font-weight: bold; font-size: {self._font_size}px;"
-                f" background: transparent; {self._font_family}"
-            )
-        else:
-            self.title_label.setStyleSheet(
-                f"color: {Colors.TEXT_PRIMARY}; font-size: {self._font_size}px;"
-                f" background: transparent; {self._font_family}"
-            )
+        _style_history_title(self.title_label, self._is_current, self._font_size, self._font_family)
 
     def set_current(self, is_current: bool) -> bool:
         """就地切换当前会话标识，返回是否发生实质变化"""

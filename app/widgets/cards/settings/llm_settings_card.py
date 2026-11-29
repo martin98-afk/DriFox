@@ -1623,48 +1623,38 @@ class LLMSettingsCard(SystemCardFrame):
             if nav is None:
                 return
             full_w = getattr(self, "_nav_full_width", 0) or nav.width() or 160
-            old_anim = getattr(self, "_nav_anim", None)
-            if old_anim is not None:
-                old_anim.stop()
+            anim = getattr(self, "_nav_anim", None)
+            target = 0 if collapsed else full_w
             if not animate or not Animations.motion_enabled():
+                if anim is not None:
+                    anim.stop()
+                nav.setFixedWidth(full_w)
                 nav.setVisible(not collapsed)
                 return
-            # 动画路径幂等守卫：目标状态已达成时不重放。普通 tab 之间切换也会
-            # 走展开分支，无守卫时导航每次都被置 0 再撑开，肉眼可见闪一下
-            if collapsed and not nav.isVisible():
+            if anim is not None and anim.state() == QPropertyAnimation.Running:
+                if anim.endValue() == target:
+                    return
+                anim.stop()
+            elif collapsed == nav.isHidden():
                 return
-            if not collapsed and nav.isVisible() and nav.maximumWidth() >= full_w:
-                return
-            if collapsed:
-                start = nav.width() or full_w
-                nav.setMinimumWidth(0)
-                nav.setMaximumWidth(start)
+            start = 0 if nav.isHidden() else nav.width()
+            nav.setMinimumWidth(0)
+            nav.setMaximumWidth(start)
+            nav.show()
+            if anim is None:
                 anim = QPropertyAnimation(nav, b"maximumWidth", nav)
-                anim.setDuration(Animations.NORMAL_MS)
-                anim.setStartValue(start)
-                anim.setEndValue(0)
-                anim.setEasingCurve(Animations.EASE_EXIT)
+                self._nav_anim = anim
 
-                def _on_hide_done():
-                    nav.setVisible(False)
-                    nav.setFixedWidth(full_w)
+                def finish():
+                    if anim.endValue() == 0:
+                        nav.hide()
+                    nav.setFixedWidth(self._nav_full_width)
 
-                anim.finished.connect(_on_hide_done)
-            else:
-                nav.setMinimumWidth(0)
-                nav.setMaximumWidth(0)
-                nav.setVisible(True)
-                anim = QPropertyAnimation(nav, b"maximumWidth", nav)
-                anim.setDuration(Animations.NORMAL_MS)
-                anim.setStartValue(0)
-                anim.setEndValue(full_w)
-                anim.setEasingCurve(Animations.EASE_ENTER)
-
-                def _on_show_done():
-                    nav.setFixedWidth(full_w)
-
-                anim.finished.connect(_on_show_done)
-            self._nav_anim = anim
+                anim.finished.connect(finish)
+            anim.setDuration(max(1, round(Animations.NORMAL_MS * abs(target - start) / full_w)))
+            anim.setStartValue(start)
+            anim.setEndValue(target)
+            anim.setEasingCurve(Animations.EASE_EXIT if collapsed else Animations.EASE_ENTER)
             anim.start()
         except RuntimeError:
             pass  # __new__ 桩：跳过动画

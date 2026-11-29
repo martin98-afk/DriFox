@@ -534,12 +534,12 @@ def test_hidden_welcome_releases_and_restores_viewer(tab_env, qtbot, monkeypatch
     assert _wait_new_tab_ready(second)
     card = second._get_or_create_welcome_card()
     editor = second.findChild(SendableTextEdit)
-    qtbot.waitUntil(lambda: card.viewer is not None and card.viewer._is_js_ready)
     session_id = first._current_session_id
     recent = [{"session_id": session_id, "title": "后台更新的会话"}]
     monkeypatch.setattr(second, "_collect_welcome_sessions", lambda: (recent, []))
     second._refresh_welcome_card_data()
-    qtbot.waitUntil(lambda: card.viewer.height() > 80)
+    # 空历史欢迎页使用 QLabel，写入最近会话后才创建 WebView。
+    qtbot.waitUntil(lambda: getattr(card.viewer, "_is_js_ready", False) and card.viewer.height() > 80)
     _drain(400)
     original = card.viewer
     first_index, second_index = tm._windows.index(first), tm._windows.index(second)

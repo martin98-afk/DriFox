@@ -993,6 +993,12 @@ class GlobalCardController:
         on_finished(result, selected)
 
     def _show_file_undo_diff(self, html, title):
+        host = self._tab_manager
+        if getattr(host, "workbench_panel", None) is not None and (owner := host.get_current_window()) is not None:
+            from app.widgets.ui_helpers import show_diff_viewer
+
+            show_diff_viewer(owner, html, title)
+            return
         self.show_diff_viewer(html, title)
         # ★ 不能用 type=Qt.UniqueConnection：diff 卡是 ensure_diff_viewer 懒建的复用
         #   单例，本方法每次进入都执行到 connect，重复连接时 UniqueConnection 会抛
@@ -1112,6 +1118,8 @@ class GlobalCardController:
         from PyQt5.QtWidgets import QWidget, QHBoxLayout
         from qfluentwidgets import InfoBar, InfoBarIcon, InfoBarPosition, PrimaryPushButton, PushButton
 
+        from app.widgets.cards.reminder_icon import ReminderIcon
+
         infobar = InfoBar(
             icon=InfoBarIcon.INFORMATION,
             title="绑定 Gitee 账号",
@@ -1122,6 +1130,7 @@ class GlobalCardController:
             position=InfoBarPosition.BOTTOM,
             parent=self._tab_manager,
         )
+        infobar.iconWidget.icon = ReminderIcon()
 
         btn_container = QWidget()
         btn_layout = QHBoxLayout(btn_container)

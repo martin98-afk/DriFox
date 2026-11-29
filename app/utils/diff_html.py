@@ -13,10 +13,12 @@ Diff 纯 HTML 生成面（自 app/utils/diff_viewer.py 拆出，零 Qt 依赖）
 临时文件加载）仍留在 diff_viewer.py。本模块禁止 import 任何 Qt 符号。
 """
 
+import ast
 import difflib
 import re
 from pathlib import Path
 from typing import Dict, List, Optional
+from urllib.parse import quote
 
 import orjson as json
 from loguru import logger
@@ -233,7 +235,7 @@ __ROOT_VARS__
 
     /* ---- Sidebar ---- */
     .sidebar {
-        width:260px; min-width:260px;
+        width:180px; min-width:180px;
         background:var(--bg2); border-right:1px solid var(--border);
         display:flex; flex-direction:column; overflow:hidden;
         transition:width 0.15s ease, min-width 0.15s ease;
@@ -258,6 +260,11 @@ __ROOT_VARS__
         padding:6px 10px; background:var(--bg3); border-bottom:1px solid var(--border);
         display:flex; align-items:center; gap:8px; font-size:11px; flex-shrink:0;
     }
+    #toggle-fold-btn { padding:3px 7px; font:11px var(--sans); border:1px solid var(--border);
+        border-radius:4px; background:var(--bg2); color:var(--text2); cursor:pointer; }
+    .review-summary { margin-left:8px; }
+    .file-hdr .fh-del, .file-hdr .fh-add { margin-left:7px; }
+    .file-block[data-placeholder] { min-height:96px; }
     .sb-stats .add { color:var(--green); font-weight:600; }
     .sb-stats .del { color:var(--red); font-weight:600; }
     .tree-list { flex:1; overflow-y:auto; padding:2px 0; }
@@ -326,26 +333,44 @@ __ROOT_VARS__
     }
 
     /* ---- Diff scroll area ---- */
-    .diff-scroll { flex:1; overflow:auto; }
+    .diff-scroll { flex:1; overflow:auto; padding:10px; }
+    .review-summary { font-size:12px; font-weight:600; white-space:nowrap; }
+    .review-summary b { margin-left:4px; font:500 11px var(--mono); }
+    .fh-add { color:var(--green); } .fh-del { color:var(--red); }
+    .collapse-file { border:0; border-radius:4px; background:transparent; color:var(--text2);
+        width:24px; height:24px; cursor:pointer; font-size:17px; }
+    .collapse-file:hover { background:var(--hover-bg2); }
+    .file-folded .collapse-file { transform:rotate(-90deg); }
+    .file-folded [data-view] { display:none !important; }
+    .file-folded .file-hdr { border-bottom:0; }
+    @media(max-width:679px) {
+        .sidebar:not(.collapsed) { position:absolute; top:42px; bottom:0; left:0; z-index:20;
+            box-shadow:3px 3px 12px var(--border); }
+        .diff-scroll { padding:6px; }
+    }
 
     /* 横向滚动通过 JS 同步各行的滚动位置，实现容器级一致的滚动体验 */
 
     /* ---- File block ---- */
-    .file-block { border-bottom:1px solid var(--border); }
-    .file-block:last-child { border-bottom:none; }
+    .file-block { border:1px solid var(--border); border-radius:7px; margin-bottom:10px; }
+    .file-hdr { border-radius:7px 7px 0 0; }
 
     .file-hdr {
         position:sticky; top:0; z-index:10;
-        background:var(--bg3); padding:6px 12px;
+        background:var(--bg2); padding:7px 9px;
         border-bottom:1px solid var(--border);
         display:flex; align-items:center; gap:8px;
     }
     .file-hdr .fh-icon { font-size:14px; }
     .file-hdr .fh-path {
-        color:var(--accent); font-family:var(--mono); font-size:12px;
+        color:var(--text); font-family:var(--mono); font-size:12px;
         flex:1; min-width:0; white-space:nowrap; overflow:hidden;
         text-overflow:ellipsis; cursor:pointer; text-decoration:none;
     }
+    .file-hdr .fh-path { display:flex; align-items:baseline; }
+    .fh-name { font-weight:600; overflow:hidden; text-overflow:ellipsis; flex-shrink:0; max-width:100%; }
+    .fh-dir { font:11px var(--sans); color:var(--text2); margin-left:7px;
+        overflow:hidden; text-overflow:ellipsis; }
     .file-hdr .fh-path:hover { text-decoration:underline; }
     .file-hdr .fh-add { color:var(--green); font-family:var(--mono); font-size:11px; }
     .file-hdr .fh-del { color:var(--red); font-family:var(--mono); font-size:11px; }
@@ -395,12 +420,12 @@ __ROOT_VARS__
     }
     .du-row.hh .du-num { color:transparent; }
     .du-row.hh .du-sign { color:var(--accent); }
-    .du-row.hh .du-code { color:var(--accent); font-size:11px; }
+    .du-row.hh .du-code { color:var(--text2); font-size:11px; }
 
     /* Unified: delete block */
     .du-row.del-s { background:var(--red-bg); }
     .du-row.del-m { background:var(--red-bg); }
-    .du-row.del-e { background:var(--red-bg); border-bottom:2px solid var(--red-border); }
+    .du-row.del-e { background:var(--red-bg); }
     .du-row.del-s .du-num, .du-row.del-m .du-num, .du-row.del-e .du-num { color:var(--text3); }
     .du-row.del-s .du-sign, .du-row.del-m .du-sign, .du-row.del-e .du-sign { color:var(--red); }
     .du-row.del-s .du-code, .du-row.del-m .du-code, .du-row.del-e .du-code { color:var(--code-fg); }
@@ -408,7 +433,7 @@ __ROOT_VARS__
     /* Unified: add block */
     .du-row.add-s { background:var(--green-bg); }
     .du-row.add-m { background:var(--green-bg); }
-    .du-row.add-e { background:var(--green-bg); border-bottom:2px solid var(--green-border); }
+    .du-row.add-e { background:var(--green-bg); }
     .du-row.add-s .du-num, .du-row.add-m .du-num, .du-row.add-e .du-num { color:var(--text3); }
     .du-row.add-s .du-sign, .du-row.add-m .du-sign, .du-row.add-e .du-sign { color:var(--green); }
     .du-row.add-s .du-code, .du-row.add-m .du-code, .du-row.add-e .du-code { color:var(--code-fg); }
@@ -747,7 +772,7 @@ function _inferLang(block){
   var p=block.getAttribute('data-lang')||'';
   if(p && p!=='other') return p;
   var a=block.querySelector('.fh-path');
-  if(a){ var t=(a.textContent||''); var d=t.lastIndexOf('.'); if(d>=0) return _extToLang(t.slice(d+1)); }
+  if(a){ var name=a.querySelector('.fh-name'); var t=(name||a).textContent||''; var d=t.lastIndexOf('.'); if(d>=0) return _extToLang(t.slice(d+1)); }
   return 'other';
 }
 function postHighlight(block){
@@ -818,36 +843,32 @@ class DiffHtmlGenerator:
 
         tree_html = ""
         blocks_html = ""
-        preload_n = total_files
+        preload_n = min(2, total_files) if lazy_load else total_files
         files_meta = cls._gen_files_meta(files)
 
         for i, fi in enumerate(files):
             fid = f"file-{i}"
             tree_html += cls._tree_item(fi, fid)
-            # 将每文件的 lines 单独序列化，避免一个巨大 JSON 导致解析卡死
-            # 转义 "</"，防止 diff 内容中的 </script> 提前终止 ld- 数据标签、
-            # 破坏后续 HTML/JS 解析（与 _gen_files_meta 的处理保持一致）
-            lines_json = json.dumps(fi["lines"]).decode("utf-8").replace("</", "\\u003C/")
             if i < preload_n:
                 blocks_html += cls._file_block(fi, fid, default_view)
-                blocks_html += f'\n<script type="application/json" id="ld-{fid}">{lines_json}</script>'
-            elif lazy_load:
+            else:
                 blocks_html += (
-                    f'<div class="file-block" id="{fid}" data-lang="{cls._lang_for_path(fi["path"])}" data-placeholder="true"></div>'
-                    f'\n<script type="application/json" id="ld-{fid}">{lines_json}</script>'
+                    f'<div class="file-block" id="{fid}" data-lang="{cls._lang_for_path(fi["path"])}" '
+                    'data-placeholder="true"></div>'
                 )
+            lines_json = json.dumps(fi["lines"]).decode("utf-8").replace("</", "\\u003C/")
+            blocks_html += f'\n<script type="application/json" id="ld-{fid}">{lines_json}</script>'
 
         if not files:
             blocks_html = """<div class="empty-state"><div class="icon">&#10003;</div>
-                <h2>没有检测到文件差异</h2>
-                <p>当前会话没有修改任何文件</p></div>"""
+                <h2>没有可显示的文件差异</h2></div>"""
 
         split_on = "active" if default_view == "split" else ""
         unified_on = "active" if default_view == "unified" else ""
         dv = json.dumps(default_view).decode("utf-8")
 
         return f"""<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="{'light' if light else 'dark'}">
 <head><meta charset="UTF-8"><title>文件差异对比</title>{theme_css}</head>
 <body>
 <div class="app">
@@ -855,21 +876,20 @@ class DiffHtmlGenerator:
     <div class="sb-hdr">已修改的文件 <span style="font-weight:400;color:var(--text3)">({total_files})</span></div>
     <div class="sb-search"><input placeholder="搜索文件..." oninput="filterFiles(this.value)"></div>
     <div class="sb-stats">
-        <span class="add">+{total_adds}</span> <span class="del">-{total_dels}</span>
-        <span style="flex:1"></span>
-        <button class="fh-open" id="toggle-fold-btn" onclick="toggleFold()">全部展开</button>
+        <button class="fh-open" id="toggle-fold-btn" onclick="toggleFold()">展开上下文</button>
     </div>
     <div class="tree-list">{tree_html}</div>
 </div>
 <div class="content">
     <div class="view-bar">
         <button class="side-btn" id="sidebar-toggle" onclick="toggleSidebar()" data-tip="折叠/展开文件列表">&#171;</button>
-        <div class="view-tgl">
-            <button class="{split_on}" id="btn-split" onclick="switchView('split')">并排对比</button>
-            <button class="{unified_on}" id="btn-unified" onclick="switchView('unified')">统一直列</button>
-        </div>
+        <span class="review-summary">{total_files} 个文件 <b class="fh-add">+{total_adds}</b> <b class="fh-del">−{total_dels}</b></span>
         <span class="spacer"></span>
-        <span style="font-size:9px;color:var(--text3)">点击文件路径可在编辑器中打开</span>
+        <div class="view-tgl">
+            <button class="{split_on}" id="btn-split" onclick="switchView('split')">并排</button>
+            <button class="{unified_on}" id="btn-unified" onclick="switchView('unified')">单栏</button>
+        </div>
+
     </div>
     <div class="diff-scroll" id="diff-scroll">{blocks_html}</div>
 </div>
@@ -921,19 +941,19 @@ function genRows(ls){{
             var m=ln.match(/@@ -(\\d+),?\\d* \\+(\\d+),?\\d* @@/);
             if(m){{oln=parseInt(m[1]);nln=parseInt(m[2]);}}
             uh+=uRow('hh','','','',esc(ln),'hunk-header');
-            sh+=sPair('hh','','','','','hunk-header');
+            sh+=sPair('hh','','',esc(ln),'','hunk-header');
             i++;
-        }}else if(ln.indexOf('-')===0&&ln.indexOf('---')!==0){{
+        }}else if(ln.indexOf('-')===0){{
             // Collect delete block
             var ds=i,delLines=[],delNums=[];
-            while(i<ls.length&&ls[i].indexOf('-')===0&&ls[i].indexOf('---')!==0){{
+            while(i<ls.length&&ls[i].indexOf('-')===0){{
                 delLines.push(ls[i].substring(1)); delNums.push(oln++); i++;
             }}
             var dc=delLines.length;
             // Collect add block (if immediately follows)
             var addLines=[],addNums=[];
-            if(i<ls.length&&ls[i].indexOf('+')===0&&ls[i].indexOf('+++')!==0){{
-                while(i<ls.length&&ls[i].indexOf('+')===0&&ls[i].indexOf('+++')!==0){{
+            if(i<ls.length&&ls[i].indexOf('+')===0){{
+                while(i<ls.length&&ls[i].indexOf('+')===0){{
                     addLines.push(ls[i].substring(1)); addNums.push(nln++); i++;
                 }}
             }}
@@ -966,7 +986,7 @@ function genRows(ls){{
             for(var k=pc;k<ac;k++){{
                 sh+=sPair('add','',addNums[k],'',esc(addLines[k]),'added');
             }}
-        }}else if(ln.indexOf('+')===0&&ln.indexOf('+++')!==0){{
+        }}else if(ln.indexOf('+')===0){{
             // Standalone added (no preceding delete block) — no border
             uh+=uRow('add-m','',nln,'+',esc(ln.substring(1)),'added');
             sh+=sPair('add','',nln,'',esc(ln.substring(1)),'added');
@@ -978,7 +998,7 @@ function genRows(ls){{
             oln++;nln++;i++;
         }}else{{
             uh+=uRow('ctx','','','',esc(ln),'context');
-            sh+=sPair('ctx','','','','','context');
+            sh+=sPair('ctx','','',esc(ln),'','context');
             i++;
         }}
     }}
@@ -989,11 +1009,13 @@ function genBlock(fi,lines){{
     var as=fi.additions>0?'<span class="fh-add">+'+fi.additions+'</span>':'';
     var ds=fi.deletions>0?'<span class="fh-del">-'+fi.deletions+'</span>':'';
     var ep=encodeURIComponent(fi.path);
+    var parts=fi.path.replace(/\\\\/g,'/').split('/');
+    var name=parts.pop(),dir=parts.join('/');
     var h='<div class="file-hdr">'+
-        '<span class="fh-icon">'+fi.icon+'</span>'+
-        '<a class="fh-path" href="drifox://open-file?path='+ep+'" data-tip="点击打开">'+esc(fi.path)+'</a>'+
-        as+ds+
-        '<button class="fh-open" data-path="'+ep+'" onclick="openFile(decodeURIComponent(this.dataset.path))">打开</button></div>';
+        '<button class="collapse-file" aria-label="折叠文件" aria-expanded="true" onclick="foldFile(this)">⌄</button>'+
+        '<a class="fh-path" href="drifox://open-file?path='+ep+'" data-tip="点击打开"><span class="fh-name">'+esc(name)+'</span>'+
+        (dir?'<span class="fh-dir">'+esc(dir)+'</span>':'')+'</a>'+
+        as+ds+'</div>';
     var r=genRows(lines);
     // 🐛 修复：懒加载块首帧即按当前视图渲染（与 Python 端 _file_block 一致），
     // 避免先显示 split 再被 applyView 纠正的闪帧。
@@ -1016,7 +1038,7 @@ function loadFile(id,idx){{
         el.removeAttribute('data-placeholder');
         postHighlight(el);
         applyFold(el);applyView(el);
-        if(window._do)window._do.observe(el);
+        el.dispatchEvent(new CustomEvent("diff-file-loaded", {{bubbles:true}}));
     }}
 }}
 
@@ -1025,6 +1047,11 @@ function applyView(c){{
     c.querySelectorAll('[data-view]').forEach(function(t){{t.style.display=t.getAttribute('data-view')===v?'':'none';}});
 }}
 
+function foldFile(button){{
+    var folded=button.closest('.file-block').classList.toggle('file-folded');
+    button.setAttribute('aria-expanded', String(!folded));
+    button.setAttribute('aria-label', folded?'展开文件':'折叠文件');
+}}
 function switchView(v){{
     window._cv=v;
     document.querySelectorAll('.view-tgl button').forEach(function(b){{b.classList.remove('active');}});
@@ -1048,7 +1075,7 @@ function toggleSidebar(){{
 }}
 function autoSidebar(){{
     if(_sbUser)return;
-    setSidebar(window.innerWidth<900);
+    setSidebar(window.innerWidth<680);
 }}
 window.addEventListener('resize',autoSidebar);
 
@@ -1104,7 +1131,8 @@ function applyFold(c){{
         var isSplit=t.classList.contains('diff-split');
         var sel=isSplit?'.ds-pair':'.du-row';
         var rows=t.querySelectorAll(sel);
-        if(!rows.length)return;
+        if(!rows.length||t.dataset.foldReady)return;
+        t.dataset.foldReady='1';
         var ranges=[],start=-1;
         for(var i=0;i<rows.length;i++){{
             var dt=rows[i].getAttribute('data-type');
@@ -1119,7 +1147,7 @@ function applyFold(c){{
             var rg=ranges[r],cnt=rg.e-rg.s+1;
             var kh=(rg.prev==='hunk-header'||rg.prev===null)?0:HD;
             var kt=(rg.next==='hunk-header'||rg.next===null)?0:TL;
-            var fc=cnt-kh-kt;if(fc<=0)continue;
+            var fc=cnt-kh-kt;if(cnt<TH||fc<=0)continue;
             var fs=rg.s+kh,fe=rg.e-kt,hidden=[];
             for(var i=fs;i<=fe;i++){{rows[i].style.display='none';hidden.push(rows[i]);}}
             var btn=document.createElement('div');btn.className='fold-btn';
@@ -1140,7 +1168,7 @@ function toggleFold(){{
         if(window._ae){{h.forEach(function(r){{r.style.display='';}});btn.style.display='none';}}
         else{{h.forEach(function(r){{r.style.display='none';}});btn.style.display='';}}
     }});
-    if(tb)tb.textContent=window._ae?'全部收缩':'全部展开';
+    if(tb)tb.textContent=window._ae?'折叠上下文':'展开上下文';
 }}
 
 function openFile(p){{
@@ -1159,11 +1187,13 @@ document.querySelectorAll('.tree-item').forEach(function(item){{
         document.querySelectorAll('.tree-item').forEach(function(el){{el.classList.remove('active');}});
         this.classList.add('active');
         var t=document.getElementById(tid);
+        if(window.innerWidth<680)setSidebar(true);
         if(t)t.scrollIntoView({{behavior:'smooth',block:'start'}});
     }});
 }});
 
 document.addEventListener('keydown',function(e){{
+    if(e.target.closest('textarea,input,button,[contenteditable=true]'))return;
     if(['j','k','ArrowDown','ArrowUp'].indexOf(e.key)===-1)return;
     var items=Array.from(document.querySelectorAll('.tree-item:not([style*="display: none"])'));
     if(!items.length)return;
@@ -1185,7 +1215,6 @@ function filterFiles(q){{
             var tl=(item.getAttribute('title')||'').toLowerCase();
             item.style.display=(tl+nm+dr).indexOf(q)===-1&&nm.indexOf(q)===-1&&dr.indexOf(q)===-1?'none':'';
         }});
-        if(q&&!window._ae)toggleFold();
     }},q?150:0);
 }}
 
@@ -1194,13 +1223,22 @@ window._do=new IntersectionObserver(function(es){{
         if(e.isIntersecting){{
             var id=e.target.id,idx=parseInt(id.replace('file-',''));
             loadFile(id,idx);
-            var ti=document.querySelector('.tree-item[data-target="'+id+'"]');
-            if(ti){{document.querySelectorAll('.tree-item').forEach(function(el){{el.classList.remove('active');}});ti.classList.add('active');}}
+
         }}
     }});
 }},{{threshold:0.1,rootMargin:'200px'}});
 
 document.querySelectorAll('.file-block').forEach(function(b){{window._do.observe(b);}});
+var diffScroll=document.getElementById('diff-scroll');
+diffScroll.addEventListener('scroll', function(){{
+    var rect=diffScroll.getBoundingClientRect();
+    var hit=document.elementFromPoint(rect.left+rect.width/2, rect.top+22);
+    var block=hit && hit.closest('.file-block');
+    if(!block)return;
+    var active=document.querySelector('.tree-item.active');
+    var next=document.querySelector('.tree-item[data-target="'+block.id+'"]');
+    if(next && next!==active){{if(active)active.classList.remove('active');next.classList.add('active');}}
+}});
 
 requestAnimationFrame(function(){{
     document.querySelectorAll('.file-block').forEach(function(b){{ try{{postHighlight(b);}}catch(e){{}} try{{applyFold(b);}}catch(e){{}} try{{applyView(b);}}catch(e){{}} }});
@@ -1231,16 +1269,9 @@ requestAnimationFrame(function(){{
         syncCodeCells(block,'.ds-pair','.ds-code');
     }});
     // 懒加载新文件时自动绑定
-    var _origLoad=loadFile;
-    window.loadFile=function(id,idx){{
-        _origLoad(id,idx);
-        requestAnimationFrame(function(){{
-            var block=document.getElementById(id);
-            if(block){{
-                syncCodeCells(block,'.ds-pair','.ds-code');
-            }}
-        }});
-    }};
+    document.addEventListener('diff-file-loaded', function(e){{
+        syncCodeCells(e.target,'.ds-pair','.ds-code');
+    }});
 }})();
 {highlight_js}
 // 立即对预渲染文件块做高亮（脚本解析完即执行，不依赖 rAF 时序）
@@ -1253,60 +1284,78 @@ try{{ document.querySelectorAll('.file-block').forEach(function(b){{ postHighlig
     # ======================================================================
     @classmethod
     def _parse_diff(cls, diff_output: str) -> List[Dict]:
-        if not diff_output:
-            return []
         files = []
-        cur_file = None
-        cur_lines = []
-        cur_stats = {"additions": 0, "deletions": 0}
-        cur_status = "modified"
-        for line in diff_output.split("\n"):
-            if line.startswith("--- "):
-                if cur_file and cur_lines:
-                    merged = DiffHunkMerger.merge_file_hunks(cur_lines)
-                    files.append(
-                        {
-                            "path": cur_file,
-                            "additions": cur_stats["additions"],
-                            "deletions": cur_stats["deletions"],
-                            "status": cur_status,
-                            "lang": cls._lang_for_path(cur_file),
-                            "lines": merged,
-                        }
-                    )
-                parts = line[4:].strip()
-                cur_status = "added" if parts == "/dev/null" else "modified"
-                if parts.startswith("a/") or parts.startswith("b/"):
-                    cur_file = parts[2:]
+        lines = diff_output.rstrip("\n").split("\n")
+        current = None
+        old_left = new_left = 0
+        git_path = None
+        i = 0
+        while i < len(lines):
+            line = lines[i].removesuffix("\r")
+            i += 1
+            if line.startswith("diff --git "):
+                # 无文本 hunk 的文件（二进制、权限变更）也有独立文件头。
+                match = re.match(r'diff --git (?:"(?:\\.|[^"])*"|.*?) ("b/.*"|b/.*)$', line)
+                git_path = cls._patch_path(match[1]) if match else None
+                current = None
+                old_left = new_left = 0
+                continue
+            pair = line.startswith("--- ") and i < len(lines) and lines[i].startswith("+++ ")
+            if pair and old_left <= 0 and new_left <= 0:
+                old_path = cls._patch_path(line[4:])
+                new_path = cls._patch_path(lines[i][4:])
+                i += 1
+                path = old_path if new_path == "/dev/null" else new_path
+                if old_path == "/dev/null":
+                    status = "added"
+                elif new_path == "/dev/null":
+                    status = "deleted"
                 else:
-                    cur_file = parts
-                cur_lines = []
-                cur_stats = {"additions": 0, "deletions": 0}
+                    status = "modified"
+                if current is not None and git_path:
+                    files.pop()  # mode 行已经创建了这个 Git 文件块。
+                current = {"path": path, "status": status, "additions": 0, "deletions": 0, "lines": []}
+                files.append(current)
+                git_path = None
                 continue
-            if line.startswith("+++ "):
-                if line[4:].strip() == "/dev/null" and cur_status != "added":
-                    cur_status = "deleted"
+            if current is None and git_path:
+                if line.startswith("new file mode "):
+                    status = "added"
+                elif line.startswith("deleted file mode "):
+                    status = "deleted"
+                elif line.startswith(("Binary files ", "old mode ")):
+                    status = "modified"
+                else:
+                    continue
+                current = {"path": git_path, "status": status, "additions": 0, "deletions": 0, "lines": []}
+                files.append(current)
+            if current is None:
                 continue
-            if cur_file is None:
-                continue
-            if line.startswith("+") and not line.startswith("+++"):
-                cur_stats["additions"] += 1
-            elif line.startswith("-") and not line.startswith("---"):
-                cur_stats["deletions"] += 1
-            cur_lines.append(line)
-        if cur_file and cur_lines:
-            merged = DiffHunkMerger.merge_file_hunks(cur_lines)
-            files.append(
-                {
-                    "path": cur_file,
-                    "additions": cur_stats["additions"],
-                    "deletions": cur_stats["deletions"],
-                    "status": cur_status,
-                    "lang": cls._lang_for_path(cur_file),
-                    "lines": merged,
-                }
-            )
+            if line.startswith("@@"):
+                header = re.match(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", line)
+                if header:
+                    old_left, new_left = (int(n or 1) for n in header.groups())
+            elif line.startswith("-"):
+                current["deletions"] += 1
+                old_left -= 1
+            elif line.startswith("+"):
+                current["additions"] += 1
+                new_left -= 1
+            elif line.startswith(" "):
+                old_left -= 1
+                new_left -= 1
+            current["lines"].append(line)
         return files
+
+    @staticmethod
+    def _patch_path(field: str) -> str:
+        path = field.removesuffix("\r").split("\t", 1)[0]
+        if path.startswith('"') and path.endswith('"'):
+            try:
+                path = ast.literal_eval("b" + path).decode("utf-8", "replace")
+            except (SyntaxError, ValueError):
+                pass
+        return path[2:] if path.startswith(("a/", "b/")) else path
 
     # ---- Tree item ----
     @classmethod
@@ -1346,13 +1395,14 @@ try{{ document.querySelectorAll('.file-block').forEach(function(b){{ postHighlig
         add_s = f'<span class="fh-add">+{adds}</span>' if adds > 0 else ""
         del_s = f'<span class="fh-del">-{dels}</span>' if dels > 0 else ""
         ep = cls.escape_html(p)
-        ep_js = p.replace("\\", "\\\\").replace("'", "\\'")
-
+        directory, _, filename = p.replace("\\\\", "/").rpartition("/")
+        name = cls.escape_html(filename)
+        dir_html = f'<span class="fh-dir">{cls.escape_html(directory)}</span>' if directory else ""
+        url = quote(p, safe="")
         header = f"""<div class="file-hdr">
-            <span class="fh-icon">{icon}</span>
-            <a class="fh-path" href="drifox://open-file?path={ep}" data-tip="点击打开">{ep}</a>
-            {add_s}{del_s}
-            <button class="fh-open" onclick="openFile('{ep_js}')">打开</button></div>"""
+            <button class="collapse-file" aria-label="折叠文件" aria-expanded="true" onclick="foldFile(this)">⌄</button>
+            <a class="fh-path" href="drifox://open-file?path={url}" data-tip="{ep}"><span class="fh-name">{name}</span>{dir_html}</a>
+            {add_s}{del_s}</div>"""
 
         rows = cls._gen_rows(fi)
         # 🐛 修复：预加载块不走 JS loadFile → applyView 路径，之前 unified 写死
@@ -1411,16 +1461,16 @@ try{{ document.querySelectorAll('.file-block').forEach(function(b){{ postHighlig
                 )
                 s.append(
                     '<div class="ds-pair hh" data-type="hunk-header">'
-                    '<div class="ds-side"><span class="ds-num"></span><span class="ds-code"></span></div>'
+                    f'<div class="ds-side"><span class="ds-num"></span><span class="ds-code">{esc}</span></div>'
                     '<div class="ds-side"><span class="ds-num"></span><span class="ds-code"></span></div></div>'
                 )
                 i += 1
 
-            elif ln.startswith("-") and not ln.startswith("---"):
+            elif ln.startswith("-"):
                 # 收集删除块
                 del_texts = []
                 del_nums = []
-                while i < len(lines) and lines[i].startswith("-") and not lines[i].startswith("---"):
+                while i < len(lines) and lines[i].startswith("-"):
                     del_texts.append(lines[i][1:])
                     del_nums.append(oln)
                     oln += 1
@@ -1430,7 +1480,7 @@ try{{ document.querySelectorAll('.file-block').forEach(function(b){{ postHighlig
                 # 收集紧随的新增块
                 add_texts = []
                 add_nums = []
-                while i < len(lines) and lines[i].startswith("+") and not lines[i].startswith("+++"):
+                while i < len(lines) and lines[i].startswith("+"):
                     add_texts.append(lines[i][1:])
                     add_nums.append(nln)
                     nln += 1
@@ -1497,7 +1547,7 @@ try{{ document.querySelectorAll('.file-block').forEach(function(b){{ postHighlig
                         f'<div class="ds-side"><span class="ds-num">{add_nums[k]}</span><span class="ds-code">{_h(add_texts[k])}</span></div></div>'
                     )
 
-            elif ln.startswith("+") and not ln.startswith("+++"):
+            elif ln.startswith("+"):
                 # 孤立新增（前面没有删除行）— 无底部边框
                 u.append(
                     f'<div class="du-row add-m" data-type="added">'
@@ -1537,7 +1587,7 @@ try{{ document.querySelectorAll('.file-block').forEach(function(b){{ postHighlig
                 )
                 s.append(
                     '<div class="ds-pair ctx" data-type="context">'
-                    '<div class="ds-side"><span class="ds-num"></span><span class="ds-code"></span></div>'
+                    f'<div class="ds-side"><span class="ds-num"></span><span class="ds-code">{esc}</span></div>'
                     '<div class="ds-side"><span class="ds-num"></span><span class="ds-code"></span></div></div>'
                 )
                 i += 1
@@ -1577,7 +1627,7 @@ try{{ document.querySelectorAll('.file-block').forEach(function(b){{ postHighlig
                     "additions": fi["additions"],
                     "deletions": fi["deletions"],
                     "status": fi.get("status", "modified"),
-                    "lang": fi.get("lang", "other"),
+                    "lang": cls._lang_for_path(fi["path"]),
                 }
             )
         r = json.dumps(data).decode("utf-8")

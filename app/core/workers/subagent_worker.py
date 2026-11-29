@@ -3,6 +3,7 @@
 子智能体执行器 - 独立运行子智能体任务，避免共享超长上下文
 """
 
+import collections
 import functools
 import re
 import threading
@@ -199,7 +200,10 @@ class SubAgentExecutor(QThread):
         self._start_time: Optional[float] = None  # Unix timestamp, 访问用 @property
         self._last_activity_time: float = time.time()  # 最后活跃时间戳（日志/API/工具），供外部 stall 检测
         # 日志存储: [{"type": "progress"|"thinking"|"ai_response"|"tool_call"|"tool_result"|"finish", "content": str, "timestamp": float}]
-        self._logs: List[Dict] = []
+        # [T-005C] 有界窗口：原实现无上限 append（长任务 1000+ 条 × ≤2KB 常驻）。
+        # _logs 目前只被 get_logs()（当前无调用方）与 _log_store_callback（无注入点）
+        # 消费，属纯内存累积；保留尾部 200 条供未来 UI 读取。
+        self._logs: "collections.deque[Dict[str, Any]]" = collections.deque(maxlen=200)
         self._tool_call_count = 0
         self._log_store_callback = None  # 日志存储回调
         self._get_history_messages = None  # 获取主智能体历史消息的回调
@@ -401,8 +405,8 @@ class SubAgentExecutor(QThread):
                 logger.warning(f"[SubAgentExecutor] 实时保存日志失败: {e}")
 
     def get_logs(self) -> List[Dict]:
-        """获取所有日志"""
-        return self._logs.copy()
+        """获取日志（有界窗口：最多尾部 200 条，见 _logs 初始化注释）。"""
+        return list(self._logs)
 
     def get_summary(self) -> dict:
         """获取任务摘要"""
@@ -1557,7 +1561,19 @@ class SubAgentExecutor(QThread):
 
         tool_results = []
         hook_messages = []
+        from app.tools.registry import ToolRegistry
+
         for tc in tool_calls:
+            resolved = ToolRegistry.get_instance().resolve_forwarded_call(tc)
+            if resolved is not tc:
+                wrapper = tc["function"]["name"]
+                outer = tc["function"]["arguments"]
+                outer = json.loads(outer) if isinstance(outer, str) else outer
+                policy = self._check_ui_tool_permission(wrapper, outer)
+                if policy == "deny" or (policy == "ask" and not self._ask_permission(wrapper, outer)):
+                    tool_results.append({"role": "tool", "tool_call_id": tc["id"], "content": "工具中转权限被拒绝"})
+                    continue
+                tc = resolved
             tool_name = tc["function"]["name"]
             arguments = tc["function"]["arguments"]
 
@@ -1596,21 +1612,12 @@ class SubAgentExecutor(QThread):
             # 沙箱关闭（默认）时 sandbox_check_tool 早返回 ALLOW → 零行为变化。
             _sandbox_verdict = None
             try:
-                from pathlib import Path
+                from app.tools.sandbox import executor_sandbox_verdict
 
-                from app.tools.sandbox import sandbox_check_tool
-
-                _wd = None
-                if self.tool_executor and hasattr(self.tool_executor, "get_workdir"):
-                    _wd = self.tool_executor.get_workdir()
-                # 显式传 workdir：避免 _current_workdir() 读全局单例导致多窗口串味
-                _sandbox_verdict = sandbox_check_tool(
-                    tool_name,
-                    dict(arguments or {}),
-                    workdir=Path(_wd) if _wd else None,
-                )
-            except Exception as e:  # noqa: BLE001 - 安全增强不可阻断正常使用（fail-open）
-                logger.warning(f"[SubAgent] 沙箱检查失败放行: {e}")
+                _sandbox_verdict = executor_sandbox_verdict(self.tool_executor, tool_name, arguments)
+            except Exception as e:  # noqa: BLE001
+                _sandbox_verdict = "deny"
+                logger.warning(f"[SubAgent] 沙箱检查失败，已拒绝工具 {tool_name}: {e}")
             if _sandbox_verdict in ("deny", "confirm"):
                 logger.info(f"[SubAgent] tool={tool_name} 被沙箱拦截（{_sandbox_verdict}），跳过执行")
 
@@ -1662,6 +1669,7 @@ class SubAgentExecutor(QThread):
                     hook_context={
                         "current_role": "subagent",
                         "is_subagent_call": True,
+                        "agent_name": self.agent_name,
                     },
                 )
             result_content = str(result) if result else ""

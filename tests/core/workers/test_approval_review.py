@@ -123,3 +123,52 @@ def test_format_context_ignores_malformed_steps():
     assert "read\n" in out  # 缺 args 时渲染为裸工具名，不带空括号
     assert _format_context({}) == ""
     assert _format_context(None) == ""
+
+
+def _run_review_with_fake_client(monkeypatch, session_id):
+    """跑一次 ApprovalReviewTask.run，返回传给 build_openai_client 的 extra_headers"""
+    from app.core.workers import approval_review as ar
+
+    captured = {}
+
+    class _FakeClient:
+        pass
+
+    def fake_build(api_key, base_url, timeout=None, extra_headers=None):
+        captured["extra_headers"] = extra_headers
+        return _FakeClient()
+
+    def fake_chat(client, *, model, messages, temperature=None, max_tokens=None, top_p=None):
+        return '{"decision": "allow", "reason": "ok"}'
+
+    monkeypatch.setattr("app.utils.http_client.build_openai_client", fake_build)
+    monkeypatch.setattr("app.utils.http_client.chat_completion_text", fake_chat)
+    monkeypatch.setattr(
+        "app.core.modelmeta.provider_profile.get_provider_profile",
+        lambda cfg: {"family": "opencode", "session_header": "x-opencode-session"},
+    )
+
+    results = []
+    task = ar.ApprovalReviewTask(
+        tool_name="write",
+        arguments={"path": "a.py"},
+        workdir="D:/w",
+        llm_config={"API_KEY": "k", "API_URL": "https://opencode.ai/zen/v1", "模型名称": "m"},
+        callback=lambda result, error=None: results.append((result, error)),
+        session_id=session_id,
+    )
+    task.run()
+    assert results and results[0][0] == {"decision": "allow", "reason": "ok"}
+    return captured.get("extra_headers")
+
+
+def test_run_injects_session_header(monkeypatch):
+    """审核自建 client 必须注入网关会话头（OpenCode 缺头 400 MissingSessionID）"""
+    headers = _run_review_with_fake_client(monkeypatch, "sess-abc")
+    assert headers == {"x-opencode-session": "sess-abc"}
+
+
+def test_run_without_session_id_sends_no_gateway_header(monkeypatch):
+    """会话 ID 缺失时不构造空会话头（网关空值同样会拒），但审核流程照常走通"""
+    headers = _run_review_with_fake_client(monkeypatch, "")
+    assert not headers or "x-opencode-session" not in headers

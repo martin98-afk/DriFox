@@ -80,11 +80,13 @@ def test_fast_wheel_single_step_no_interpolation():
     assert flt.eventFilter(area.viewport(), wheel(2)) is True
     assert bar.value() == v_before + step_value * 2, "两格位移必须等于两倍单步（线性无插值残留）"
 
-    # 高精度触控板 delta（非 120 整数倍）：过滤器放行，交给原生像素滚动
+    # 触控板按像素立即滚动，沿用同一个视口输入入口。
+    before_pixel = bar.value()
     hi_res = QWheelEvent(
         QPointF(10, 10), QPointF(10, 10), QPoint(0, -6), QPoint(0, -6),
         Qt.NoButton, Qt.NoModifier, Qt.ScrollUpdate, False,
     )
-    assert flt.eventFilter(area.viewport(), hi_res) is False
+    assert flt.eventFilter(area.viewport(), hi_res) is True
+    assert bar.value() == before_pixel + 6
 
     area.deleteLater()

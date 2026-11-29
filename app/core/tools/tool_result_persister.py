@@ -21,6 +21,7 @@
 
 import hashlib
 import json as stdjson
+import re
 import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -38,6 +39,64 @@ from app.utils.utils import get_app_data_dir
 SINGLE_RESULT_THRESHOLD = 50_000  # 单结果 > 50K 字符 -> 持久化
 MESSAGE_TOTAL_THRESHOLD = 200_000  # 单条消息合计 > 200K -> 按大小截断
 PREVIEW_BYTES = 2_000  # 预览字节数
+# meta.json 里 arguments 的单项字符串上限：write/edit 的正文可能有数百 KB，
+# 元信息只需可追溯，不需要全文（全文本来就在 .txt 结果文件里）。
+_META_ARGS_MAX_CHARS = 200
+# 绝对上限：任意结果超过此值无条件落盘（不看 success / SKIP_TOOLS / 失败文案）。
+# 兜底原因：is_command_failure 是 bash 格式白名单，非 bash 失败结果（powershell
+# 「退出码 1」等）不被识别，叠上「失败结果直接跳过」后会原样顶进历史。
+_HARD_PERSIST_LIMIT = 200_000
+# 失败兜底：失败结果超此值即落盘（覆盖 50K~200K 的失败漏网结果，如 168,583）。
+_FAILURE_PERSIST_LIMIT = 50_000
+# 四个阈值语义（勿混用）：
+#   SINGLE_RESULT_THRESHOLD   成功结果的常规落盘阈值（用户可配 single_result_threshold）
+#   MESSAGE_TOTAL_THRESHOLD   整批消息合计预算，超了才按大小补落盘
+#   _FAILURE_PERSIST_LIMIT    失败结果兜底（本函数新增，不随用户配置变）
+#   _HARD_PERSIST_LIMIT       单条绝对上限（凌驾于一切豁免之上）
+
+def needs_persist(
+    content_len: int,
+    success: bool,
+    single_threshold: int,
+    command_error: bool,
+    hard_limit: int = _HARD_PERSIST_LIMIT,
+    failure_limit: int = _FAILURE_PERSIST_LIMIT,
+) -> bool:
+    """单条工具结果是否应落盘（process 与 tool_offload.should_apply 同源判定）。
+
+    command_error: 调用方已判定的「失败结果命中 command_error_threshold」（含
+    threshold is not None 前置），本函数不重复判 None，避免阈值被当成 0。
+
+    三档与现状对齐：bash 类失败 >4K 仍落（保住已修好的 820 条）、非 bash 失败
+    >50K 新增落盘、任意结果 >200K 无条件落盘、成功结果仍走单结果阈值。
+    """
+    if content_len > hard_limit:
+        return True
+    if not success:
+        if command_error:
+            return True
+        return content_len > failure_limit
+    return content_len > single_threshold
+
+def is_command_failure(result: Dict[str, Any]) -> bool:
+    content = result.get("content")
+    return result.get("success") is False and isinstance(content, str) and content.removeprefix("[Error] ").startswith(
+        "Command exited with code "
+    )
+
+
+def _command_failure_preview(content: str, file_path: str) -> str:
+    lines = content.splitlines()
+    # 末尾通常有测试汇总；首个错误附近通常有断言、具体值或编译器定位。
+    diagnostic = re.compile(r"^(?:E\s+|FAILED\b|ERROR\b|Traceback\b)|\b(?:AssertionError|error CS\d+|error\[E\d+\])", re.I)
+    selected = next((i for i, line in enumerate(lines[1:], 1) if diagnostic.search(line)), None)
+    middle = ""
+    if selected is not None:
+        middle = "\n".join(lines[max(1, selected - 2):selected + 7])[:1100]
+    tail = "\n".join(lines[-12:])[-1000:]
+    excerpt = "\n".join(part for part in (middle if middle not in tail else "", tail) if part)
+    return f"<persisted-output>\n{lines[0]}\n完整日志（用 read 分段读取）：{file_path}\n{excerpt}\n</persisted-output>"
+
 
 def _load_skip_tools() -> frozenset:
     """免落盘工具名单：系统插件 config_schema 声明（主程序不写死工具名）。
@@ -55,6 +114,19 @@ def _load_skip_tools() -> frozenset:
 
 # 应被跳过的工具结果 (返回小、结构化、不能被截断)
 SKIP_TOOLS = _load_skip_tools()
+
+
+def _clip_meta_args(value: Any, limit: int = _META_ARGS_MAX_CHARS) -> Any:
+    """把 arguments 里的长字符串裁到 limit 字符，容器结构保持不变。"""
+    if isinstance(value, str):
+        if len(value) <= limit:
+            return value
+        return f"{value[:limit]}…（原文 {len(value)} 字符已省略）"
+    if isinstance(value, dict):
+        return {k: _clip_meta_args(v, limit) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clip_meta_args(v, limit) for v in value]
+    return value
 
 
 def _shorten_value(val: Any, max_len: int = 120) -> str:
@@ -119,6 +191,7 @@ class ToolResultPersister:
         tool_results: List[Dict[str, Any]],
         single_threshold: int = SINGLE_RESULT_THRESHOLD,
         total_threshold: int = MESSAGE_TOTAL_THRESHOLD,
+        command_error_threshold: int | None = None,
     ) -> Tuple[List[Dict[str, Any]], PersistStats]:
         """
         入口: 处理一批 tool_result, 返回 (处理后结果, 统计)
@@ -157,58 +230,56 @@ class ToolResultPersister:
         for r in tool_results:
             name = r.get("name", "")
             content = r.get("content", "") or ""
+
+            # 跳过规则: 失败结果 / 跳过工具 / 空内容（兜底阈值例外，见 needs_persist）
+            success = r.get("success", True)
             content_len = len(content)
             stats.total_chars_after += content_len
 
-            # 跳过规则: 失败结果 / 跳过工具 / 空内容
-            if not r.get("success", True):
-                stats.kept_count += 1
-                continue
-            if name in SKIP_TOOLS:
-                stats.kept_count += 1
-                continue
-            if content_len == 0:
-                stats.kept_count += 1
-                continue
-            # 🔒 防递归: 内容已经是 <persisted-output> 块, 不再重复固化
-            # 避免: 读取→超长结果→又固化结果 的死循环
+            # 1) 防递归：已是固化块的内容不再套一层（异常超长块也不例外）
             if content.lstrip().startswith("<persisted-output>"):
                 stats.kept_count += 1
                 continue
 
-            tc_id = r.get("tool_call_id", "")
-            # 已被冻结的 tool_call_id (后续轮次也用同样预览)
-            if tc_id in self._frozen:
-                persisted_path = self._frozen[tc_id]
-                new_content = self._render_persisted_block(
-                    original_len=content_len,
-                    file_path=persisted_path,
-                    preview_text=content,
-                )
-                stats.saved_chars += content_len - len(new_content)
-                r["content"] = new_content
-                stats.total_chars_after = stats.total_chars_after - content_len + len(new_content)
-                stats.persisted_count += 1
-                stats.file_paths.append(persisted_path)
-                continue
+            is_cf = command_error_threshold is not None and is_command_failure(r)
+            hit_cf = is_cf and content_len > command_error_threshold
+            # 2) 兜底：>200K 任意结果 / 失败结果 >50K —— 绕过 SKIP_TOOLS 与失败跳过。
+            #    适用范围：完整链路上 SKIP_TOOLS 已由 tool_offload.apply 的 indices
+            #    前置排除（同源集合，实测 same set），此处的绕过只在直接调 process
+            #    的路径（测试/脚本/其他调用方）生效；保留是为了表达「>200K 优先于名单」。
+            forced = content_len > _HARD_PERSIST_LIMIT or (
+                success is False and content_len > _FAILURE_PERSIST_LIMIT
+            )
+            if not forced:
+                # 3/4/5) 跳过工具 / 空内容 / 非 bash 格式的失败结果
+                if name in SKIP_TOOLS or content_len == 0:
+                    stats.kept_count += 1
+                    continue
+                if not success and not is_cf:
+                    stats.kept_count += 1
+                    continue
 
-            # 单结果超阈值 -> 持久化
-            if content_len > single_threshold:
+            tc_id = r.get("tool_call_id", "")
+            # 已冻结的结果复用路径和预览。
+            if tc_id in self._frozen or needs_persist(
+                content_len, success, single_threshold, hit_cf
+            ):
                 try:
-                    persisted_path = self._persist(r, content)
+                    persisted_path = self._frozen.get(tc_id) or self._persist(r, content)
                 except Exception as e:
                     logger.exception(f"[Persist] 持久化失败, 保留原结果: {e}")
                     stats.kept_count += 1
                     continue
-                new_content = self._render_persisted_block(
-                    original_len=content_len,
-                    file_path=persisted_path,
-                    preview_text=content,
+                new_content = (
+                    _command_failure_preview(content, persisted_path)
+                    if is_cf or (forced and success is False)
+                    else self._render_persisted_block(content_len, persisted_path, content)
                 )
-                self._frozen[tc_id] = persisted_path
+                if tc_id:
+                    self._frozen[tc_id] = persisted_path
                 stats.saved_chars += content_len - len(new_content)
                 r["content"] = new_content
-                stats.total_chars_after = stats.total_chars_after - content_len + len(new_content)
+                stats.total_chars_after += len(new_content) - content_len
                 stats.persisted_count += 1
                 stats.file_paths.append(persisted_path)
                 continue
@@ -332,7 +403,7 @@ class ToolResultPersister:
         meta = {
             "tool_call_id": tc_id,
             "tool_name": name,
-            "arguments": r.get("arguments", {}),
+            "arguments": _clip_meta_args(r.get("arguments", {})),
             "original_chars": len(content),
             "formatted_chars": len(formatted),
             "was_formatted": formatted != content,

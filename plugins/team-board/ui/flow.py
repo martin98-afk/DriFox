@@ -206,13 +206,17 @@ class FlowModel(QAbstractTableModel):
     def columnCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else 2 + len(self.lanes)
 
+    def name_at(self, col):
+        """列号 → 成员名；泳道配色按名字派生，与 Tab 栏成员头像同源。"""
+        wid = next((wid for wid, c in self.columns.items() if c == col), None)
+        return self.lanes.get(wid, "")
+
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
             if section < 2:
                 return ("时间", "消息")[section]
             wid = next((wid for wid, col in self.columns.items() if col == section), None)
-            if wid in self.lanes:
-                return f"{self.lanes[wid]}\n{wid}"
+            return self.lanes.get(wid)
         return None
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):

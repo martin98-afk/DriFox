@@ -4,8 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 from html import escape
 from typing import cast
 
-from PyQt5.QtCore import Qt, QTimer
-from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPalette
+from PyQt5.QtCore import QEvent, QPoint, Qt, QTimer
+from PyQt5.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QPalette
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -16,6 +16,7 @@ from PyQt5.QtWidgets import (
     QTextBrowser,
     QSplitter,
     QScrollBar,
+    QShortcut,
     QTableWidget,
     QTableWidgetItem,
     QStackedWidget,
@@ -25,7 +26,7 @@ from PyQt5.QtWidgets import (
 
 from app.plugins.sdk import Colors, caps_for, font_size_css, global_font_family, scale_font_size
 
-from .appearance import BoardColors, BoardDelegate, BoardHeader, LaneView
+from .appearance import BoardColors, BoardDelegate, BoardHeader, LaneView, ThinScrollBar
 from .flow import MAIL_STATES, STATES, FlowModel, TimelineReader, clock_text
 
 
@@ -35,10 +36,10 @@ class TeamBoard(QWidget):
         self._run_id = (context or {}).get("team_run_id")
         self._window_id = (context or {}).get("window_id", "")
         self._task_version = None
-        self._member_count = 0
         self._api = None
         self._load_more = False
         self._has_older = False
+        self._auto_pages = 0  # 自动补齐历史的页数（每页 64 封），达上限后留给手动按钮
         self._tasks = {}
         self._detail_data = None
         self._reader = None
@@ -68,14 +69,13 @@ class TeamBoard(QWidget):
         self.team = QLabel((context or {}).get("team_label") or "团队任务板")
         self.team.setObjectName("teamName")
         self.team.setTextFormat(Qt.TextFormat.PlainText)
-        self.summary = QLabel("正在读取团队…")
+        self.summary = QLabel()
         self.summary.setObjectName("summary")
         heading.addWidget(self.team)
-        heading.addStretch()
         heading.addWidget(self.summary)
-        layout.addLayout(heading)
+        heading.addStretch()
 
-        controls = QHBoxLayout()
+        # 视图切换与标题同排：顶部不再为 tab 单占一行
         self.tabs = QStackedWidget()
         self.nav_buttons = []
         self.filter_buttons = []
@@ -84,7 +84,13 @@ class TeamBoard(QWidget):
         for i, name in enumerate(("团队任务", "消息泳道")):
             button = self._choice(name, "nav", self.nav, i)
             self.nav_buttons.append(button)
-            controls.addWidget(button)
+            heading.addWidget(button)
+        layout.addLayout(heading)
+
+        # 筛选行只服务任务列表；消息泳道下筛选全隐时整行收起，不留空白
+        self.controls = QWidget()
+        controls = QHBoxLayout(self.controls)
+        controls.setContentsMargins(0, 0, 0, 0)
         controls.addStretch()
         self.older_button = QPushButton("加载更早消息")
         self.older_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -97,13 +103,16 @@ class TeamBoard(QWidget):
             button.setAccessibleName("筛选" + button.text())
             controls.addWidget(button)
         self.filter_buttons[self.filter_keys.index(self._state)].setChecked(True)
-        layout.addLayout(controls)
+        layout.addWidget(self.controls)
 
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["团队任务", "状态", "进度", "负责人", "完成人", "更新时间"])
         self.flow = LaneView(self)
         self.flow_model = FlowModel(self.flow)
         self.flow.setModel(self.flow_model)
+        for view in (self.table, self.flow):
+            view.setHorizontalScrollBar(ThinScrollBar(self, Qt.Orientation.Horizontal, view))
+            view.setVerticalScrollBar(ThinScrollBar(self, Qt.Orientation.Vertical, view))
         self.empty_labels = []
         for view in (self.table, self.flow):
             empty = QLabel("正在读取消息…" if view is self.flow else "正在读取团队任务…", view.viewport())
@@ -132,21 +141,45 @@ class TeamBoard(QWidget):
         self.detail.setOpenLinks(False)
         self.detail.setAccessibleName("任务详情")
         self.detail.setPlaceholderText("选择一行查看详情")
+        self.detail.setVerticalScrollBar(ThinScrollBar(self, Qt.Orientation.Vertical, self.detail))
+        self.detail.setHorizontalScrollBar(ThinScrollBar(self, Qt.Orientation.Horizontal, self.detail))
+        self.detail.installEventFilter(self)
+        self.detail_close = QPushButton("×", self)
+        self.detail_close.setObjectName("detailClose")
+        self.detail_close.setAccessibleName("关闭详情")
+        self.detail_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.detail_close.setFixedSize(scale_font_size(22), scale_font_size(22))
+        self.detail_close.setVisible(False)
+        self.detail_close.clicked.connect(lambda: self._set_detail_open(False))
         self.splitter = QSplitter(Qt.Orientation.Vertical)
         self.splitter.setChildrenCollapsible(False)
-        self.splitter.setHandleWidth(8)
+        self.splitter.setHandleWidth(2)
         self.splitter.addWidget(self.tabs)
         self.splitter.addWidget(self.detail)
         self.splitter.setSizes(self._restore.get("sizes", [420, 145]))
-        layout.addWidget(self.splitter)
+        # 表格与详情合成一张卡片：外壳统一画圆角半透明底，内部只留一条分隔线
+        self.shell = QWidget(self)
+        self.shell.setObjectName("viewFrame")
+        self.shell.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        shell_layout = QVBoxLayout(self.shell)
+        shell_layout.setContentsMargins(0, 0, 0, 0)
+        shell_layout.addWidget(self.splitter)
+        layout.addWidget(self.shell)
+        self._detail_open = not self.tabs.currentIndex()
+        self.detail.setVisible(self._detail_open)
 
         self.filters.idClicked.connect(lambda i: self.set_state(self.filter_keys[i]))
         self.nav.idClicked.connect(self.tabs.setCurrentIndex)
         self.tabs.currentChanged.connect(self._tab_changed)
         self.table.itemSelectionChanged.connect(self._pick_task)
+        self.table.clicked.connect(lambda *_: self._set_detail_open(True))
         selection = self.flow.selectionModel()
         assert selection is not None
         selection.currentRowChanged.connect(self._pick_event)
+        self.flow.doubleClicked.connect(self._toggle_event_detail)
+        esc = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        esc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        esc.activated.connect(self._close_event_detail)
         self._sync_filters()
         self.refresh_theme()
 
@@ -161,6 +194,10 @@ class TeamBoard(QWidget):
 
     def _tab_changed(self, index):
         self.nav_buttons[index].setChecked(True)
+        if index:
+            self._auto_pages = 0
+        # 任务页始终带详情栏；泳道页默认全高展示，详情由双击行临时弹出
+        self._set_detail_open(not index)
         self._sync_filters()
         self._detail_data = None
         self._show_detail()
@@ -173,12 +210,15 @@ class TeamBoard(QWidget):
         self._poll()
 
     def _sync_filters(self):
-        self.older_button.setVisible(bool(self.tabs.currentIndex()) and self._has_older)
+        task_view = not self.tabs.currentIndex()
+        show_older = not task_view and self._has_older
+        self.older_button.setVisible(show_older)
         for key, button in zip(self.filter_keys, self.filter_buttons):
-            visible = not self.tabs.currentIndex()
+            visible = task_view
             if key == "blocked":
                 visible = visible and (self._state == key or any(t["status"] == key for t in self._tasks.values()))
             button.setVisible(visible)
+        self.controls.setVisible(task_view or show_older)
 
     def set_state(self, state):
         self._state = state
@@ -246,6 +286,8 @@ class TeamBoard(QWidget):
         if n <= 0 or avail <= 0 or key == self._lane_layout:
             return
         self._lane_layout = key
+        bar = self.flow.horizontalScrollBar()
+        pos = bar.value() if bar is not None else 0
         metrics = QFontMetrics(font)
         needed = max((metrics.horizontalAdvance(name) for name in self.flow_model.lanes.values()), default=0)
         room = avail // n
@@ -257,6 +299,9 @@ class TeamBoard(QWidget):
         for col in range(2, n + 2):
             header.setSectionResizeMode(col, QHeaderView.Interactive)
             self.flow.setColumnWidth(col, each)
+        # 重设列宽会按变化中的总宽钳制横向滚动值，逐列设完后恢复用户位置
+        if bar is not None and pos:
+            bar.setValue(pos)
 
     def _near_bottom(self):
         """滚轮停在底部附近（一行以内）就算贴底，后续更新继续跟随。"""
@@ -275,14 +320,14 @@ class TeamBoard(QWidget):
     def refresh_theme(self):
         c = self.colors = BoardColors(QColor(Colors.CONTENT_BG).lightness() < 128)
         palette = self.palette()
-        palette.setColor(QPalette.Base, QColor(c.surface))
+        palette.setColor(QPalette.Base, QColor(0, 0, 0, 0))
         palette.setColor(QPalette.Text, QColor(c.ink))
         self.setPalette(palette)
         self._apply_font()
         self._apply_metrics()
         font = f"font-family: '{global_font_family()}';"
         self.setStyleSheet(
-            f"QWidget#teamBoard {{ background: {c.canvas}; {font} }}"
+            f"QWidget#teamBoard {{ {font} }}"
             f"QLabel#teamName {{ {font_size_css(21)} {font} font-weight: 650; color: {c.ink}; }}"
             f"QLabel#summary, QLabel#empty {{ {font_size_css(12)} {font} color: {c.muted}; }}"
             f"QPushButton {{ {font_size_css(12)} {font} border: none; border-radius: 8px;"
@@ -291,29 +336,50 @@ class TeamBoard(QWidget):
             f"QPushButton:hover {{ background: {c.tint}; color: {c.ink}; }}"
             f"QPushButton#nav:checked {{ background: {c.ink}; color: {c.surface}; font-weight: 600; }}"
             f"QPushButton#filter:checked {{ color: {c.roles[0]}; background: {c.selected}; font-weight: 600; }}"
-            f"QTableView, QTextBrowser {{ background: {c.surface}; color: {c.ink}; {font} border: 1px solid {c.line};"
-            "border-radius: 10px; padding: 4px; }"
+            f"QWidget#viewFrame {{ background: {c.surface_rgba}; border: 1px solid {c.line};"
+            "border-radius: 10px; }"
+            f"QTableView, QTextBrowser {{ background: transparent; color: {c.ink}; {font} border: none;"
+            "padding: 4px; }"
+            f"QTextBrowser {{ padding: 8px {scale_font_size(34)}px 8px 8px; }}"
+            f"QStackedWidget {{ background: transparent; }}"
+            f"QPushButton#detailClose {{ padding: 0; border: none; border-radius: {scale_font_size(11)}px;"
+            f"{font_size_css(15)} color: {c.muted}; background: transparent; }}"
+            f"QPushButton#detailClose:hover {{ background: {c.tint}; color: {c.ink}; }}"
             f"QToolTip {{ background: {c.ink}; color: {c.surface}; border: 0; padding: 4px 8px;"
             f"{font_size_css(12)} {font} }}"
-            f"QHeaderView, QHeaderView::section {{ background: {c.surface}; border: none; }}"
-            f"QScrollBar:vertical {{ background: transparent; width: 8px; margin: 2px; }}"
-            f"QScrollBar:horizontal {{ background: transparent; height: 8px; margin: 2px; }}"
-            f"QScrollBar::handle {{ background: {c.muted}; border-radius: 2px; min-height: 24px; min-width: 24px; }}"
+            f"QHeaderView, QHeaderView::section {{ background: transparent; border: none; }}"
+            f"QScrollBar:vertical {{ background: transparent; width: 8px; margin: 0; }}"
+            f"QScrollBar:horizontal {{ background: transparent; height: {scale_font_size(10)}px; margin: 0; }}"
+            f"QScrollBar::handle:vertical {{ background: {c.muted}; border-radius: 3px; min-height: 24px; }}"
+            f"QScrollBar::handle:horizontal {{ background: {c.muted}; border-radius: 3px;"
+            f"min-width: {scale_font_size(40)}px; }}"
             "QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }"
-            "QScrollBar::add-page, QScrollBar::sub-page, QSplitter::handle { background: transparent; }"
+            "QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }"
+            f"QSplitter::handle {{ background: {c.line}; }}"
         )
         self._detail_data = None
         self._show_detail()
+        for view in (self.table, self.flow):
+            for bar in (view.horizontalScrollBar(), view.verticalScrollBar()):
+                if bar is not None:
+                    bar.update()
+        # 容器在样式表应用前创建：重设 QSS 后需重新 polish，否则圆角半透明背不生效
+        for widget in (self.shell,):
+            widget.style().unpolish(widget)
+            widget.style().polish(widget)
+            widget.update()
         self.update()
 
     def showEvent(self, a0):
         super().showEvent(a0)
         self._poll()
         self._timer.start()
+        self._place_detail_close()
 
     def resizeEvent(self, a0):
         super().resizeEvent(a0)
         self._layout_lanes()
+        self._place_detail_close()
 
     def hideEvent(self, a0):
         self._timer.stop()
@@ -330,15 +396,14 @@ class TeamBoard(QWidget):
                     return
                 if tasks["label"] and tasks["label"] != self._run_id:
                     self.team.setText(tasks["label"])
-                self._member_count = tasks["members"]
                 if tasks["items"] is not None:
                     self._tasks = {t["id"]: t for t in tasks["items"]}
                     self._task_version = tasks["version"]
                     self._render_tasks()
                 if timeline is not None:
                     self._accept(timeline)
-                self._update_summary()
-                self._timer.setInterval(1000)
+                self._clear_summary()
+                self._timer.setInterval(50 if self._load_more else 1000)
                 return
             if self._api is None:
                 factory = caps_for("team.read", plugin="team-board", surface="ui")
@@ -362,11 +427,9 @@ class TeamBoard(QWidget):
         timeline = self._reader.poll(load_more) if include_mail and tasks["run_id"] == self._run_id else None
         return tasks, timeline
 
-    def _update_summary(self):
-        text = f"{self._member_count} 位成员  ·  {len(self._tasks)} 项团队任务"
-        if self.tabs.currentIndex():
-            text += f"  ·  {len(self.flow_model.mails)} 条已载入消息"
-        self.summary.setText(text)
+    def _clear_summary(self):
+        """成员与任务数已体现在筛选按钮和泳道表头上，这行只给读取异常用。"""
+        self.summary.clear()
 
     def _restore_scroll(self):
         if self.tabs.currentIndex() != self._restore.get("tab", 0):
@@ -387,18 +450,25 @@ class TeamBoard(QWidget):
         key = self._event_key
         if self.flow_model.apply(lanes, reset, replace, changed):
             self._layout_lanes()
-            if not self.flow.currentIndex().isValid() and self.flow_model.events:
+            bar = self.flow.horizontalScrollBar()
+            pos = bar.value() if bar is not None else 0
+            selection = self.flow.selectionModel()
+            if self.flow_model.events and not (selection is not None and selection.hasSelection()):
                 row = next((i for i, e in enumerate(self.flow_model.events) if (e.mail_id, e.step) == key), 0)
                 self.flow.selectRow(row)
+            # selectRow 会把视图横移去露出选中行首列，刷新时以用户当前横向位置为准
+            if bar is not None and pos:
+                bar.setValue(pos)
             self._show_detail()
             restored = self._restore_scroll()
             if follow and not restored:
                 QTimer.singleShot(0, self._scroll_to_bottom)
         self.empty_labels[1].setText("成员之间的消息会显示在这里")
         self.empty_labels[1].setVisible(not self.flow_model.events)
-        if self._has_older and not any(changed.values()) and (reset or replace or not self.flow_model.mails):
+        if self._has_older and self._auto_pages < 8:
+            self._auto_pages += 1
             self._load_more = True
-        self._update_summary()
+        self._clear_summary()
 
     def _render_tasks(self):
         for key, button in zip(self.filter_keys, self.filter_buttons):
@@ -431,7 +501,7 @@ class TeamBoard(QWidget):
             self._selected = self._visible_tasks[row]
         else:
             self._selected = ""
-        self._update_summary()
+        self._clear_summary()
         self._show_detail()
         if not self.tabs.currentIndex():
             self._restore_scroll()
@@ -441,6 +511,53 @@ class TeamBoard(QWidget):
         if 0 <= row < len(self._visible_tasks):
             self._selected = self._visible_tasks[row]
             self._show_detail()
+
+    def _set_detail_open(self, open_: bool):
+        """详情默认收起；展开时按约 3:1 分上下，随卡片外框分隔线贴合。"""
+        open_ = bool(open_)
+        if open_ == self._detail_open and self.detail.isVisible() == open_:
+            return
+        self._detail_open = open_
+        self.detail.setVisible(open_)
+        self.detail_close.setVisible(open_)
+        if open_:
+            total = max(self.splitter.height(), 260)
+            self.splitter.setSizes([total - max(120, total // 4), max(120, total // 4)])
+            self._place_detail_close()
+            QTimer.singleShot(0, self._place_detail_close)
+
+    def _place_detail_close(self):
+        if not self.detail.isVisible():
+            self.detail_close.setVisible(False)
+            return
+        bar = self.detail.verticalScrollBar()
+        inset = (bar.width() if bar is not None else 0) + 8
+        local = QPoint(self.detail.width() - self.detail_close.width() - inset, 8)
+        self.detail_close.move(self.detail.mapTo(self, local))
+        self.detail_close.setVisible(True)
+        self.detail_close.raise_()
+
+    def eventFilter(self, obj, event):
+        if obj is self.detail and event is not None and event.type() == QEvent.Type.Resize:
+            self._place_detail_close()
+        return super().eventFilter(obj, event)
+
+    def _close_event_detail(self):
+        if self.tabs.currentIndex():
+            self._set_detail_open(False)
+
+    def _toggle_event_detail(self, index):
+        """双击行：展开详情；已展开且就是这一行时收起。"""
+        if index is None or not index.isValid() or not self.tabs.currentIndex():
+            return
+        event = self.flow_model.events[index.row()]
+        key = (event.mail_id, event.step)
+        if self._detail_open and self._event_key == key:
+            self._set_detail_open(False)
+            return
+        self._event_key = key
+        self._show_detail()
+        self._set_detail_open(True)
 
     def _pick_event(self, index, previous):
         if index.isValid():

@@ -457,3 +457,63 @@ def test_clear_on_solid_theme_releases_groups(cache, wallpaper, tmp_path):
     p3 = cache.get_pixmap("source", wallpaper, load=_load)
     assert not p3.isNull()
     assert cache.stats()["groups"] >= 1
+
+
+def test_opacity_edits_evict_cold_variants_across_layers(cache, wallpaper):
+    def get(kind, alpha):
+        return cache.get_pixmap(kind, wallpaper, load=_load, opacity_255=alpha)
+
+    source = get("source", 255)
+    hot = get("area_premult", 20)
+    cold = get("premult", 10)
+    get("fg_premult", 30)
+    get("area_premult", 40)
+    assert get("area_premult", 20) is hot
+    get("area_premult", 50)
+    assert get("premult", 10) is not cold
+    assert get("area_premult", 20) is hot
+    assert get("source", 255) is source
+    assert cache.stats()["entries"] == 5
+
+
+@pytest.mark.parametrize("kind", ["baked", "area_premult"])
+def test_mixed_size_cache_budget(cache, wallpaper, monkeypatch, kind):
+    from app.core.infra import scene_pixmap_cache as module
+
+    monkeypatch.setattr(module, "_VARIANT_BUDGET_BYTES", 6000)
+
+    def insert(size):
+        return cache.get_pixmap(kind, wallpaper, load=_baked_load(size, size), width=size, height=size)
+
+    large = insert(36)
+    recent = insert(12)
+    insert(10)
+    assert cache.stats()["entries"] == 2
+    assert insert(12) is recent
+    assert insert(36) is not large
+
+
+def test_nested_source_load_keeps_original(cache, wallpaper):
+    def derive(path):
+        return cache.get_pixmap("source", path, load=_load).copy()
+
+    cache.get_pixmap("premult", wallpaper, load=derive)
+    assert cache.stats()["entries"] == 2
+    cache.get_pixmap("source", wallpaper, load=lambda _: pytest.fail("原图被派生图覆盖"))
+
+
+def test_reused_blur_skips_source_scale(cache, wallpaper, qapp, monkeypatch):
+    from app.widgets.scene_layer import SceneLayer
+
+    layer = SceneLayer()
+    try:
+        layer.apply_config({"image": wallpaper, "blur": 4}, lambda p: p)
+        first = layer._image_label.pixmap()
+        assert first and not first.isNull()
+        # 模拟另一宿主请求相同几何：已有成品时无需读取或缩放源图。
+        monkeypatch.setattr(QPixmap, "scaled", lambda *args: pytest.fail("缓存命中仍在缩放原图"))
+        layer._image_bake_key = None
+        layer._bake_image_now()
+        assert layer._image_label.pixmap().cacheKey() == first.cacheKey()
+    finally:
+        layer.deleteLater()

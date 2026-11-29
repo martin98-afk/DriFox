@@ -7,16 +7,23 @@ from tests.perf.conftest import compact_output_plugin  # noqa: F401
 @pytest.mark.ui
 @pytest.mark.usefixtures("compact_output_plugin")
 def test_upper_group_keeps_reading_position(ui_app, qtbot):
-    from app.widgets.message_card import MessageCard
+    from PyQt5 import sip
+
+    from app.widgets.ui_helpers import delete_widgets_from_layout
+    from tests.ui.test_history_first_paint import _reset_to_empty_session
 
     mw = ui_app["chat_window"]
     area = mw.chat_scroll_area
     bar = area.verticalScrollBar()
+    _reset_to_empty_session(mw)
     qtbot.wait(900)
-    card = MessageCard("assistant")
+    card = mw._append_assistant_message()
     try:
-        mw._add_chat_widget(card)
-        card.ensure_rendered()
+        assert card._footer_stat_context()["main_widget"] is mw
+        assert not any(
+            getattr(mw.chat_layout.itemAt(i).widget(), "_is_welcome", False)
+            for i in range(mw.chat_layout.count())
+        )
         assert card._output_mode.id == "compact"
         qtbot.waitUntil(lambda: card.viewer._is_js_ready)
         card.start_streaming_anim()
@@ -75,6 +82,5 @@ def test_upper_group_keeps_reading_position(ui_app, qtbot):
                 widget.removeEventFilter(watch)
             bar.valueChanged.disconnect(positions.append)
     finally:
-        mw.chat_layout.removeWidget(card)
-        card.hide()
-        card.deleteLater()
+        delete_widgets_from_layout([card], mw.chat_layout)
+        qtbot.waitUntil(lambda: sip.isdeleted(card))

@@ -385,6 +385,31 @@ class TestFullwidthMode:
         assert not card._nav_frame.isHidden()
         assert card._nav_frame.maximumWidth() == 160
 
+    def test_reverse_plugin_nav_from_current_width(self, qtbot, monkeypatch):
+        from PyQt5.QtCore import QPropertyAnimation
+        from app.utils.design_tokens import Animations
+
+        card = self._make_fullwidth_stub(qtbot, monkeypatch)
+        monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+        nav = card._nav_frame
+        nav.setFixedWidth(160)
+        nav.show()
+        card._set_nav_collapsed(True)
+        anim = card._nav_anim
+        anim.setCurrentTime(anim.duration() // 2)
+        w = nav.width()
+        assert 0 < w < 160
+        card._set_nav_collapsed(False)
+        assert nav.width() == w
+        assert anim.startValue() == w
+        for _ in range(5):
+            card._set_nav_collapsed(True)
+            card._set_nav_collapsed(False)
+        assert len(nav.findChildren(QPropertyAnimation)) == 1
+        card._set_nav_collapsed(False, animate=False)
+        assert nav.width() == 160
+
+
 if __name__ == "__main__":
     import sys
 

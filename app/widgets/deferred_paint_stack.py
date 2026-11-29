@@ -70,7 +70,7 @@ class DeferredPaintStack(QStackedWidget):
     def set_current_widget_faded(self, widget) -> None:
         """[ANIM #A4] 带淡出过渡的切页（用户点击页签路径专用）。
 
-        时序与 #25 一拍合并协同：先 grab 旧页（此刻仍可见，拿到旧视觉缓存），
+        时序与 #25 一拍合并协同：先绘制保留透明背景的旧页快照，
         再走 setCurrentWidget 的冻结+下一拍合并首绘，快照遮罩叠栈顶遮住当拍
         视觉；淡出时长（EXIT_MS）远大于 singleShot(0) 的首绘拍，揭底时首绘
         已就绪，不露白。程序化/启动恢复批量切换走原 setCurrentWidget 豁免。
@@ -79,16 +79,23 @@ class DeferredPaintStack(QStackedWidget):
         """
         try:
             from PyQt5.QtCore import Qt
-            from PyQt5.QtWidgets import QLabel
+            from PyQt5.QtGui import QPixmap
+            from PyQt5.QtWidgets import QLabel, QWidget
 
             from app.utils.design_tokens import Animations
             from app.utils.motion import fade_widget
 
             old = self.currentWidget()
-            if old is widget or not Animations.motion_enabled():
+            if old is None or old is widget or not Animations.motion_enabled():
                 self.setCurrentWidget(widget)
                 return
-            pix = old.grab()  # 旧页仍在当前可见态，grab 拿旧视觉
+            # grab() 会用 Window 调色板填满透明页。只绘制页面自身内容与子控件，
+            # 让底层主题背景在整个淡出过程中持续透出。
+            dpr = old.devicePixelRatioF()
+            pix = QPixmap(old.size() * dpr)
+            pix.setDevicePixelRatio(dpr)
+            pix.fill(Qt.transparent)
+            old.render(pix, flags=QWidget.DrawChildren)
             self.setCurrentWidget(widget)  # 冻结 + 下一拍合并首绘
             overlay = QLabel(self)
             overlay.setPixmap(pix)

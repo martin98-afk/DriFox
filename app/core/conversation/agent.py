@@ -347,6 +347,68 @@ class PermissionResolver:
         return fnmatch.fnmatch(text, pattern)
 
 
+# ========== P1-2：schema 按角色裁剪 ==========
+# 只读 agent 的静态 permission/tools，同 (agent, 注册表版本) 内输出确定；
+# 运行态权限仍由执行层实时拦截，UI 开关不参与本层。
+_SCHEMA_PRUNE_BY_ROLE = True  # 回退开关：False 时 denied 恒空（schema 全量）
+_DENIED_CACHE: Dict[tuple, frozenset] = {}
+_DENIED_CACHE_MAX = 64
+
+
+def _perm_fingerprint(obj) -> str:
+    """权限/工具配置的内容指纹（缓存键用；值可能是嵌套 dict，不能直接 hash）。"""
+    try:
+        import orjson
+
+        return orjson.dumps(obj, option=orjson.OPT_SORT_KEYS).decode()
+    except Exception:
+        return repr(obj)
+
+
+def resolve_denied_tools(
+    agent_manager, agent_name: str, global_permission: Optional[Dict] = None
+) -> frozenset:
+    """当前 agent 明确 deny 的工具名集合（原生小写；MCP 以 "mcp" 代表全体）。
+
+    MCP 仅 schema 层保守探测：probe="mcp"；执行层仍按全名判定 → 少给但可调。
+    key 禁用 id()（会被复用），用内容指纹 + registry version。
+    """
+    if not _SCHEMA_PRUNE_BY_ROLE:
+        return frozenset()
+    agent = agent_manager.get_agent(agent_name) if agent_manager else None
+    if agent is None:
+        return frozenset()
+    permission = getattr(agent, "permission", None) or {}
+    tools_cfg = getattr(agent, "tools", None) or {}
+    if not isinstance(permission, dict) or not isinstance(tools_cfg, dict):
+        return frozenset()
+    from app.tools.registry import ToolRegistry
+    from app.tools.tool_name_mapper import ToolNameMapper
+
+    registry = ToolRegistry.get_instance()
+    key = (
+        agent_name,
+        registry.version(),
+        _perm_fingerprint(permission),
+        _perm_fingerprint(tools_cfg),
+    )
+    hit = _DENIED_CACHE.get(key)
+    if hit is not None:
+        return hit
+    resolver = PermissionResolver(permission, global_permission or {}, tools_cfg)
+    denied = set()
+    for reg in registry.list():
+        native = ToolNameMapper.to_native(reg.name).lower()
+        probe = "mcp" if native.startswith("mcp__") else native
+        if resolver.resolve(probe) == "deny":
+            denied.add(probe)
+    val = frozenset(denied)
+    if len(_DENIED_CACHE) >= _DENIED_CACHE_MAX:
+        _DENIED_CACHE.clear()
+    _DENIED_CACHE[key] = val
+    return val
+
+
 class AgentManager:
     """Agent/Skill 管理器（全局单例，跨窗口共享）"""
 
@@ -924,18 +986,28 @@ class AgentManager:
         team_only_tools = set(ToolRegistry.get_instance().team_only_tools())
         team_only_norm = {ToolNameMapper.to_native(n).lower() for n in team_only_tools}
 
+        # 按静态角色裁：角色明确 deny 的工具不进 schema（省 token）。
+        # 运行态权限仍由执行层（engine/subagent_worker 的 _check_ui_tool_permission）
+        # 实时拦截；本层只读 agent.permission / agent.tools，同一 (agent, 注册表版本)
+        # 内输出确定，不随 UI 开关抖动（会话级快照见 engine._get_tools_snapshot）。
+        denied: frozenset = frozenset()
+        try:
+            denied = resolve_denied_tools(self, agent_name, global_permission)
+        except Exception as e:
+            logger.warning(f"[SchemaPrune] 计算 denied 失败，保持全量: {e}")
+
         filtered_tools = []
         for tool in all_tools:
             tool_name = ToolNameMapper.to_native(tool["function"]["name"]).lower()
-            # 团队专用工具：仅团队成员可见
+            # 团队专用工具：仅团队成员可见。顺序必须在 denied 之前——白名单语义下
+            # P({}, {}, {"read": True}).resolve("team_manage") == "deny"，先判 denied
+            # 会把团队工具误裁掉。
             if tool_name in team_only_norm:
                 if is_in_team:
                     filtered_tools.append(tool)
                 continue
-            # ★ T24（按产品指示）：schema 保持静态完整——**不过滤 deny 工具**。
-            # 工具定义在请求开头一次性给全（prompt 缓存稳定，不因 UI/运行态
-            # 变化导致 tools 参数漂移），deny 由执行层（engine/subagent_worker
-            # 的 _check_ui_tool_permission）实时拦截。UI 调整立即生效且缓存不丢。
+            if tool_name in denied:
+                continue
             filtered_tools.append(tool)
 
         return filtered_tools

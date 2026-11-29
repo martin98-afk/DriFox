@@ -148,7 +148,8 @@ def test_compact_first_burst_reveals_only_new_message(monkeypatch):
     v._page.js_calls.clear()
     blocks[0]['text'] += '续写'
     assert v._perform_update_v2()
-    assert f'''window._v2LiveAppend('content-placeholder',"live:0","续写",false)''' in ''.join(v._page.js_calls)
+    assert '''window._v2LiveAppend('content-placeholder',"live:0","续写",false)''' in ''.join(v._page.js_calls)
+    assert "_v2AfterPatch" not in "".join(v._page.js_calls)
 
     v._page.js_calls.clear()
     v._needs_full_render = True
@@ -448,7 +449,7 @@ def _build_skeleton_html() -> str:
     v._streaming = False
     v._v2_last = None
     v.page = lambda: page
-    v.setHtml = lambda html, url=None: captured.setdefault("html", html)
+    v._show_skeleton = lambda document: captured.setdefault("html", document.inline_html)
     v._doc_resize_quiet_timer = None
     v.ensure_transparent_composition = lambda: None
     v._load_skeleton()
@@ -481,3 +482,15 @@ def test_skeleton_scripts_compile(tmp_path):
         r = subprocess.run([_node_available(), str(f)], capture_output=True, text=True, timeout=60)
         assert r.returncode == 0, f"骨架脚本块 {i} 语法错误: {r.stdout[:300]} {r.stderr[:300]}"
         assert r.stdout.strip() == "OK", r.stdout
+
+def test_skeleton_stays_inline_when_script_cannot_be_cached(monkeypatch):
+    from app.widgets.render import web_skeleton
+
+    def unwritable_directory(*args, **kwargs):
+        raise OSError("read-only")
+
+    monkeypatch.setattr(web_skeleton, "TemporaryDirectory", unwritable_directory)
+    html = '<div id="content-placeholder"></div><script>window.ready = true;</script>'
+    document = web_skeleton.WebSkeleton(html)
+    assert document.page_html == html
+    assert document.script_url == ""

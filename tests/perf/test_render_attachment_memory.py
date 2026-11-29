@@ -88,10 +88,11 @@ def test_4k_prefetch_queue(tmp_path, monkeypatch):
     monkeypatch.setattr(AnimationSource, "_start_prefetch", observed_start)
     source = AnimationSource(str(path))
     try:
+        source._start_prefetch()
         assert full.wait(10)
         with source._prefetch_lock:
             count = len(source._prefetch)
-            pixel_bytes = sum(frame.sizeInBytes() for frame, _, _ in source._prefetch)
+            pixel_bytes = sum(frame.image.sizeInBytes() for frame in source._prefetch)
         print(f"4K 预读 {count} 帧，像素缓冲 {pixel_bytes / MIB:.2f} MiB")
         assert count == 1
         assert source.advance(1_000_000)

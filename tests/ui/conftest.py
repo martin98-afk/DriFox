@@ -3,7 +3,7 @@
 
 S2 硬约束（全部融入，见各 fixture/docstring）：
 - QtWebEngineWidgets 先于 QApplication import（本模块顶部即 import）
-- 窗口一律 ``place_offscreen``（禁 showMinimized）
+- 窗口默认 ``place_offscreen``；DRIFOX_UI_VISIBLE=1 时移到可见桌面
 - 全程零 runJavaScript（渲染证据用高度回报信号 + grab 像素）
 - DRIFOX_DATA_DIR 指向临时目录（不碰用户 ~/.drifox，也不碰仓库 .drifox）
 
@@ -12,6 +12,7 @@ S2 硬约束（全部融入，见各 fixture/docstring）：
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 from pathlib import Path
@@ -21,6 +22,13 @@ import pytest
 # ── 会话开始前完成环境隔离：必须先于任何 app 模块 import ──
 _UI_DATA_DIR = Path(tempfile.mkdtemp(prefix="drifox_ui_tests_"))
 os.environ["DRIFOX_DATA_DIR"] = str(_UI_DATA_DIR)
+# 两种后端各启一个独立测试进程；Qt 在初始化时读取配置。
+if backend := os.environ.get("DRIFOX_UI_RENDER_BACKEND"):
+    from tools.eol_guard import write_text_keep_eol
+
+    if backend not in {"hardware", "software"}:
+        raise ValueError("DRIFOX_UI_RENDER_BACKEND 仅支持 hardware / software")
+    write_text_keep_eol(_UI_DATA_DIR / "app.config", json.dumps({"Render": {"RenderBackend": backend}}))
 
 # 渲染前置链（与 main.py 同源）：QtWebEngine 首次初始化前必须换算好
 # QT_OPENGL / QT_ANGLE_PLATFORM / QTWEBENGINE_CHROMIUM_FLAGS——S2 POC 与
@@ -55,7 +63,7 @@ def ui_app(request):
     OpenAIChatToolWindow → add_window。数据目录已被顶部 DRIFOX_DATA_DIR
     隔离，网关无配置自动跳过（S2 P7 验证）。
     """
-    from PyQt5.QtCore import QCoreApplication, Qt
+    from PyQt5.QtCore import QCoreApplication, QEvent, Qt
 
     # AA 属性必须在 QApplication 创建前设置（main.py 同款双属性）
     if _RENDER_SETTINGS.get("use_open_gles", True):
@@ -122,21 +130,33 @@ def ui_app(request):
     chat_window = OpenAIChatToolWindow(page)
     tm.add_window(chat_window)
     tm.show()
-    place_offscreen(tm)  # A 档：真实可见但物理出屏（禁 showMinimized）
+    if os.environ.get("DRIFOX_UI_VISIBLE") == "1":
+        tm.move(app.primaryScreen().availableGeometry().topLeft())
+        tm.raise_()
+    else:
+        place_offscreen(tm)
 
     yield {"tm": tm, "chat_window": chat_window, "app": app, "data_dir": _UI_DATA_DIR}
 
     # 会话收尾：走 TabManager 完整清理（保存/网关停机）
     try:
         tm.cleanup()
-    except Exception:  # noqa: BLE001
-        pass
+    finally:
+        # 在 QApplication 和共享 profile 存活时销毁窗口，处理 WebView 的延迟删除。
+        tm.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+    from app.widgets.webview_pool import WebViewPool
+
+    pool = WebViewPool.get_instance()
+    assert pool.size() == pool.size(light=True) == 0, "窗口退出后仍持有池化 WebView"
 
 
 @pytest.fixture()
 def ui_session(ui_app, qtbot):
     """function 级：预置 20 轮（≥20 批）文本大会话并切为当前，返回主窗口。"""
     mw = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
     sm = mw.session_manager
     session = sm.create_new_session()
     sm.set_current_session(session) if hasattr(sm, "set_current_session") else None

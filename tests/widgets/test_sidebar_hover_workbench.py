@@ -51,6 +51,7 @@ def _reset_tab_manager_singleton():
 @pytest.fixture
 def tm_window(qtbot):
     w = TabManagerWindow.create_instance()
+    w.complete_construction()
     qtbot.addWidget(w)
     w.set_workbench_visible(False, animate=False)
     return w

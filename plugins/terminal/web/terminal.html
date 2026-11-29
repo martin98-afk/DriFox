@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' qrc:; style-src 'self' 'unsafe-inline'">
+  <title>终端</title>
+  <link rel="stylesheet" href="vendor/xterm.css">
+  <style>
+    html, body { height: 100%; margin: 0; background: transparent; overflow: hidden; }
+    body { --scroll-thumb: rgba(192, 201, 212, .4); --scroll-active: rgba(192, 201, 212, .72); }
+    body.light { --scroll-thumb: rgba(67, 80, 95, .35); --scroll-active: rgba(67, 80, 95, .62); }
+    /* xterm 会内联设置 viewport 底色，仅让默认底层透出工作台，保留 ANSI 单元格背景。 */
+    #terminal .xterm-viewport { background-color: transparent !important; }
+    .xterm-viewport::-webkit-scrollbar { display: none; }
+    /* xterm 仅对 block/underline 光标实现了闪烁，竖线靠 box-shadow 绘制，
+       自带 keyframes 只改 border 样式，所以这里让竖线直接收起阴影。 */
+    @keyframes cursor-bar-blink { 50% { box-shadow: none; } }
+    #terminal .xterm-cursor.xterm-cursor-blink.xterm-cursor-bar {
+      animation: cursor-bar-blink 1s step-end infinite;
+    }
+    #terminal { box-sizing: border-box; height: 100%; padding: 6px 14px 4px 8px; }
+    #history { position: absolute; top: 6px; bottom: 4px; right: 0; width: 14px; touch-action: none; }
+    #thumb { position: absolute; left: 5px; width: 4px; background: var(--scroll-thumb);
+             border-radius: 4px; opacity: 0; pointer-events: none; }
+    body:hover #thumb, #history.scrolling #thumb, #history:focus #thumb { opacity: 1; }
+    #history:hover #thumb, #history.dragging #thumb { opacity: 1; background: var(--scroll-active); }
+  </style>
+</head>
+<body>
+  <div id="terminal"></div>
+  <div id="history" role="scrollbar" aria-label="终端历史输出" aria-controls="terminal"
+       aria-orientation="vertical" aria-valuemin="0" tabindex="0" hidden><div id="thumb"></div></div>
+  <script src="vendor/xterm.js"></script>
+  <script src="vendor/fit.js"></script>
+  <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+  <script src="terminal.js"></script>
+</body>
+</html>

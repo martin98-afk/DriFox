@@ -106,6 +106,14 @@ def test_markdown_image_needs_webengine(text):
     assert crc._content_needs_webengine(text) is True
 
 
+@pytest.mark.parametrize("tag", ["think", "tool"])
+def test_serialized_activity_uses_web_layout_except_inside_code(tag):
+    activity = f"<{tag}>\nname: read\n</{tag}>"
+    assert crc._content_needs_webengine(f"第一段\n{activity}\n第二段")
+    assert crc._content_needs_webengine([{"type": "text", "text": activity}])
+    assert not crc._content_needs_webengine(f"```text\n{activity}\n```")
+
+
 def test_none_content_is_conservative():
     """内容不可解析（None）→ 保守返回 True。"""
     assert crc._content_needs_webengine(None) is True

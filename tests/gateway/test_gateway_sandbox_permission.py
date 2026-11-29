@@ -47,10 +47,10 @@ def test_gateway_has_approve_and_deny_branches():
     assert "ctx.engine.deny_tool_permission(tool_call_id)" in src
 
 
-def test_gateway_config_read_failure_falls_back_to_approve():
-    """读配置异常 → 保持原行为（fail-open，与 sandbox 设计一致）"""
+def test_gateway_config_read_failure_denies():
+    """读配置异常立即拒绝本次调用"""
     src = _src()
-    assert "读取 gateway_auto_approve 失败，按自动放行" in src
+    assert "审批配置读取失败，已拒绝调用" in src
 
 
 def test_gateway_sandbox_verdict_defaults_conservative():

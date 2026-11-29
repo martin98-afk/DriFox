@@ -22,7 +22,7 @@ refresh_workbench 时调用），页面自行实现可选协议 ``refresh_data()
 ``context`` / 活跃窗口取数 —— 面板不承载任何页面专属逻辑、不持有 backend 引用。
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QCursor
@@ -117,6 +117,9 @@ class WorkbenchPanel(QWidget):
         # ★ 面板不认任何 page_id 语义、不保留槽位：worktree / artifacts / history
         #   与其它插件页一视同仁，顺序由 metadata["order_hint"] 决定。
         self._page_order: List[str] = []
+        # 动态卡片 tab（right 容器 UI 插件卡片，见 open_card_tab）
+        # {card_id: {"label": str, "widget": QWidget}}；widget 生命周期归 registry 管
+        self._card_tabs: Dict[str, Dict[str, Any]] = {}
         self._default_page_id: Optional[str] = None
         # 空态页（未注册任何插件页时占位，无对应页签）
         self._empty_page = _PagePlaceholder(parent=None)
@@ -183,6 +186,12 @@ class WorkbenchPanel(QWidget):
 
         # 内容栈：索引 = _page_order 顺序（全部由插件注册），卡片 tab 追加在后
         self._stack = QStackedWidget(self._bottom)
+        # 内容页最小宽不向宿主演播（见 _ContentStack 同类处理）：
+        # QStackedWidget 的 minimumSizeHint 取**所有页**最大值，单个内容宽的插件页
+        # （如团队任务板按钮行 minHint=624）会把工作台窗格下限整体顶大，
+        # 拖窄中间对话区时被它卡住，且与当前显示哪一页无关。
+        # Ignored 让布局最小宽回到 0，页面内容由自身滚动/裁剪吸收。
+        self._stack.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._bottom_layout.addWidget(self._stack, 1)
         # 页签切换滑动（长条模型两段式，与标题栏顶栏 tab 同款体验）
         self._slide = SlideTabAnimator(self._stack, self._bottom_layout, self)
@@ -198,9 +207,6 @@ class WorkbenchPanel(QWidget):
         self._page_owner: Dict[str, str] = {}
         self._plugin_infos: Dict[str, Any] = {}
         self._plugin_sig: Optional[tuple] = None
-        # 动态卡片 tab（right 容器 UI 插件卡片，见 open_card_tab）
-        # {card_id: {"label": str, "widget": QWidget}}；widget 生命周期归 registry 管
-        self._card_tabs: Dict[str, Dict[str, Any]] = {}
 
         self._rebuild_tab_bar()
         # 初始默认选中第一个页签（非「默认工作树」特判；当前首个页签恰为工作树）
@@ -245,7 +251,8 @@ class WorkbenchPanel(QWidget):
     # ── 动态卡片 tab（right 容器 UI 插件卡片） ──
 
     def open_card_tab(
-        self, card_id: str, label: str, widget: QWidget, *, activate: bool = True
+        self, card_id: str, label: str, widget: QWidget, *,
+        activate: bool = True, on_close: Optional[Callable[[], None]] = None
     ) -> None:
         """打开/激活一张卡片 tab（已存在则仅激活；同 id 换新实例则替换页内容）
 
@@ -254,6 +261,7 @@ class WorkbenchPanel(QWidget):
         本面板只负责挂载/摘除（摘除不销毁，重复打开零重建）。
 
         Args:
+            on_close: 临时页可提供自己的关闭回调；插件卡默认通知 registry。
             activate: True（默认）= 挂载并激活为当前页，且走用户路径写入
                 per-window 页签记忆（用户主动打开卡片 = 切页，切走再切回应
                 停留在此）。False = 仅挂载/重建页签条，不改变当前页签也不
@@ -278,6 +286,8 @@ class WorkbenchPanel(QWidget):
         else:
             self._card_tabs[card_id] = {"label": label, "widget": widget}
             self._stack.addWidget(widget)
+            self._sync_empty_page()
+        self._card_tabs[card_id]["on_close"] = on_close
         self._rebuild_tab_bar()
         if not activate:
             return
@@ -322,11 +332,19 @@ class WorkbenchPanel(QWidget):
             except RuntimeError:
                 # wrapper 已被并发析构：Qt 侧条目自清，只走下方簿记收尾
                 pass
+        self._sync_empty_page()
         self._rebuild_tab_bar()
         # 当前页被移除时 QStackedWidget 已自动切到邻近页，这里同步按钮高亮；
         # 极端情况（空栈）回落第一页
         self.set_current_tab(max(0, self._stack.currentIndex()))
         return True
+
+    def _on_card_tab_close(self, card_id: str) -> None:
+        callback = self._card_tabs.get(card_id, {}).get("on_close")
+        if callback is None:
+            self.card_tab_close_requested.emit(card_id)
+        else:
+            callback()
 
     def has_card_tab(self, card_id: str) -> bool:
         return card_id in self._card_tabs
@@ -387,7 +405,7 @@ class WorkbenchPanel(QWidget):
             btn = CustomTabButton(tab_id, label, self, closable=closable, indicator_managed=True)
             btn.clicked.connect(self._on_tab_clicked)
             if closable:
-                btn.close_clicked.connect(self.card_tab_close_requested.emit)
+                btn.close_clicked.connect(self._on_card_tab_close)
             self._tab_bar_layout.addWidget(btn)
             self._tab_buttons.append(btn)
             self._tab_ids.append(tab_id)
@@ -738,7 +756,7 @@ class WorkbenchPanel(QWidget):
     def _sync_empty_page(self) -> None:
         """页集合为空时挂上空态页（无页签），非空时移除"""
         empty = self._empty_page
-        has_pages = bool(self._page_order)
+        has_pages = bool(self._page_order or self._card_tabs)
         if not has_pages:
             if self._stack.indexOf(empty) < 0:
                 self._stack.addWidget(empty)

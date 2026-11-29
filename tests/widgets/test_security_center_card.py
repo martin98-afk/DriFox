@@ -371,7 +371,7 @@ def test_whitelist_copy_clarifies_write_only(isolated_cfg):
     """
     src = _security_card_source()
     assert "写入白名单" in src, "白名单标题未改为「写入白名单」"
-    assert "读操作不受此限制" in src, "白名单文案未点明读操作不受限"
+    assert "仅约束写入" in src, "白名单文案未点明读操作不受限"
 
 
 def test_blacklist_copy_mentions_both_modes(isolated_cfg):
@@ -480,7 +480,7 @@ def test_c2_backup_card_no_duplicate_title(isolated_cfg):
     旧实现组头叫「编辑类备份」、组内第一行也叫「编辑类备份」，同屏两遍纯噪声。
     """
     card = _make_card()
-    group_title = card._backup_group.titleLabel.text()
+    group_title = card._backup_group.card.titleLabel.text()
     row_title = card.backup_dir_card.titleLabel.text()
     assert row_title != group_title, f"组头与行标题重复：{group_title}"
 
@@ -565,42 +565,15 @@ def test_trash_switch_roundtrip(isolated_cfg):
     assert isolated_cfg.get("delete.trash_enabled") is False
 
 
-def test_delete_switch_outside_group(isolated_cfg):
-    """重要开关外提：删除保护直属页面布局，不在任何折叠组内"""
+def test_settings_navigation_keeps_related_controls_together(isolated_cfg):
     card = _make_card()
-    assert card.delete_switch not in card._data_group.widgets
-    assert card.delete_switch not in card._rules_group.widgets
-
-
-def test_all_switches_outside_groups(isolated_cfg):
-    """开关类一律最外层：五个开关均不属于任何折叠组"""
-    card = _make_card()
-    groups = (
-        card._files_group,
-        card._command_group,
-        card._delete_group,
-        card._net_group,
-        card._quota_group,
-        card._backup_group,
-    )
-    for switch in (card.sandbox_switch, card.delete_switch, card.trash_switch, card.net_switch, card.sys_switch):
-        for g in groups:
-            assert switch not in g.widgets, f"{type(switch).__name__} 应在开关区，不应进折叠组 {g.titleLabel.text()}"
-
-
-def test_approval_card_built_once(isolated_cfg):
-    """审核处理卡全页仅一份（回归：两次 _build_approval_card 致页面出现两份）"""
-    card = _make_card()
-    # 构建方法只产出一份实例：属性指向的卡与组内一致
-    assert card._approval_card is not None
-    # 审核处理不在任何开关/名单容器里重复（approval 控件只绑一份信号源）
-    import app.widgets.cards.settings.security_center_card as mod
-    from pathlib import Path
-
-    src = (Path(__file__).resolve().parent.parent.parent / "app" / "widgets" / "cards" / "settings" / "security_center_card.py").read_text(
-        encoding="utf-8"
-    )
-    assert src.count("layout.addWidget(self._build_approval_card())") == 1, "审核处理卡只允许挂载一次"
+    card.navigation.setCurrentItem("approval")
+    assert not card._sections["approval"].isHidden()
+    assert card._sections["execution"].isHidden()
+    assert card.sys_switch in card._command_group.widgets
+    assert card.net_switch in card._net_group.widgets
+    assert card._sections["approval"].isAncestorOf(card._approval_card)
+    assert card._sections["recovery"].isAncestorOf(card.trash_switch)
 
 
 def test_backup_group_separate_from_delete(isolated_cfg):
@@ -661,10 +634,10 @@ def test_domain_blacklist_and_quota_are_separate_groups(isolated_cfg):
     毫无关系却同组，是用户反馈"眼花缭乱"的主要来源。
     """
     card = _make_card()
-    assert card._net_domains not in card._quota_group.widgets
+    assert not card._quota_group.isAncestorOf(card._net_domains)
     assert any(w is card._net_domains for w in card._net_group.widgets)
     assert card.job_spins["memory_mb"].parent() is not None
-    assert card.job_spins["memory_mb"] not in card._net_group.widgets
+    assert not card._net_group.isAncestorOf(card.job_spins["memory_mb"])
 
 
 def test_path_rules_and_command_rules_separate(isolated_cfg):
@@ -679,30 +652,39 @@ def test_path_rules_and_command_rules_separate(isolated_cfg):
 # ══════════════ 生效状态条 ══════════════
 
 
-def test_status_row_tracks_sandbox_master_switch(isolated_cfg):
-    """总开关关闭 → 标题变「已关闭」，文件/命令/删除/网络四层全变 ✗
-
-    这是本页最大的认知陷阱：4 个开关在总开关关闭时全部无效，
-    旧 UI 把这个依赖藏在 tooltip 里，用户配完名单发现不生效无处可查。
-    """
+def test_checks_gate_rules_independently_of_execution_settings(isolated_cfg):
     card = _make_card()
-    assert "已开启" in card._status_title.text()
-    assert card._status_chips["files"].text().endswith("✓")
-
     card.sandbox_switch.setChecked(False)
-    assert "已关闭" in card._status_title.text()
-    for key in ("files", "command", "delete", "network"):
-        assert card._status_chips[key].text().endswith("✗"), key
-    assert "需先开启" in card._status_chips["files"].toolTip()
+    assert not card._files_group.isEnabled()
+    assert not card.delete_switch.isEnabled()
+    assert card._approval_card.isEnabled()
+    card.sandbox_switch.setChecked(True)
+    assert card._files_group.isEnabled()
+    card.net_switch.setChecked(False)
+    assert not card._net_domains.isEnabled()
+    if sys.platform == "win32":
+        assert not hasattr(card, "mode_buttons")
+        assert card.trash_switch.isEnabled()
+        return
+    card.mode_buttons["read-only"].click()
+    assert not card.trash_switch.isEnabled()
+    assert isolated_cfg.get("os_sandbox.level") == "read-only"
+    assert isolated_cfg.get("os_sandbox.enabled") is True
+    card.mode_buttons["off"].click()
+    assert isolated_cfg.get("os_sandbox.enabled") is False
+    assert card.trash_switch.isEnabled()
 
 
-def test_status_row_tracks_layer_switch(isolated_cfg):
-    """总开关开着但层开关关闭 → 该层单独显示 ✗，其余层不受影响"""
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 文件工具权限")
+def test_windows_execution_controls_persist_without_os_sandbox(isolated_cfg):
+    from app.tools.sandbox import SandboxConfig
+
     card = _make_card()
-    isolated_cfg.set("delete_protection", True)
-    isolated_cfg.set("network.enabled", True)
-    card.delete_switch.setChecked(False)
-    assert card._status_chips["delete"].text().endswith("✗")
-    assert card._status_chips["files"].text().endswith("✓")
-    card.delete_switch.setChecked(True)
-    assert card._status_chips["delete"].text().endswith("✓")
+    combo = card.file_access_combo
+    assert card._sections["execution"].isAncestorOf(combo)
+    assert combo.currentData() == "off"
+    card.sandbox_switch.setChecked(False)
+    combo.setCurrentIndex(combo.findData("write"))
+    assert SandboxConfig(isolated_cfg._path).get("windows_file_access") == "write"
+    assert not isolated_cfg.get("os_sandbox.enabled")
+    assert card._quota_group.isEnabled()

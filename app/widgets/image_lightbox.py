@@ -10,7 +10,7 @@ from app.utils.utils import get_unified_font
 
 
 class ImageLightbox(QDialog):
-    def __init__(self, pixmap, parent=None, *, annotation_dir=None):
+    def __init__(self, pixmap, parent=None, *, annotation_dir=None, on_inject=None):
         owner = parent.window() if parent is not None else QApplication.activeWindow()
         super().__init__(owner, Qt.Dialog | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
         self.annotations = None
@@ -33,7 +33,7 @@ class ImageLightbox(QDialog):
         if annotation_dir is not None:
             from app.widgets.image_annotations import ImageAnnotations
 
-            self.annotations = ImageAnnotations(self, annotation_dir)
+            self.annotations = ImageAnnotations(self, annotation_dir, on_inject=on_inject)
 
     def _sync_window(self):
         if self.owner:
@@ -94,7 +94,7 @@ class ImageLightbox(QDialog):
                     self.annotations.position_entry()
         p.setFont(self.font())
         p.setPen(Qt.white)
-        text = f'{self.scale * 100:.0f}%   ·   滚轮缩放   ·   拖动平移   ·   双击适应 / 原图   ·   Esc 关闭'
+        text = f'{self.scale * 100:.0f}%   ·   点「标注」可圈画   ·   滚轮缩放   ·   拖动平移   ·   双击适应 / 原图   ·   Esc 关闭'
         if self.annotations is not None and self.annotations.tool:
             gesture = "点击图片输入文字" if self.annotations.tool == "text" else "在图片上拖动标记"
             text = f"{self.scale * 100:.0f}%   ·   {gesture}   ·   滚轮缩放   ·   Esc 关闭"

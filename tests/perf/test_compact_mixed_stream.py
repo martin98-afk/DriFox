@@ -119,3 +119,43 @@ def test_compact_mixed_stream(qapp, qtbot, long_intro, compact_output_plugin):
                            duration=[180] * (len(frames) - 1) + [1600], loop=0)
     finally:
         cfg.set(cfg.ui_compact_tool_area, old, save=False)
+
+@pytest.mark.parametrize("missing_script", [False, True], ids=["shared", "missing"])
+def test_shared_script_keeps_links_and_streaming(qapp, qtbot, compact_output_plugin, monkeypatch, missing_script):
+    if os.environ.get("DRIFOX_VISIBLE_CADENCE") != "1" or qapp.platformName() == "offscreen":
+        pytest.skip("需要真实 WebEngine 窗口")
+    from PyQt5.QtCore import QUrl
+    from app.core.infra.webengine_profile import init_shared_web_profile
+    from app.widgets.card_viewers import CodeWebViewer, _PROJECT_ROOT
+    from app.widgets.message_card import MessageCard
+    from app.widgets.render.web_skeleton import WebSkeleton
+
+    from app.widgets.webview_pool import WebViewPool
+
+    # 覆盖首次导航；池中已有的页面会跳过加载。
+    monkeypatch.setattr(WebViewPool.get_instance(), "acquire", lambda light=False: None)
+    if missing_script:
+        show = CodeWebViewer._show_skeleton
+
+        def remove_before_load(viewer, document):
+            # 独立模板避免影响共用全局缓存的其他页面。
+            isolated = WebSkeleton(document.inline_html)
+            Path(QUrl(isolated.script_url).toLocalFile()).unlink()
+            show(viewer, isolated)
+
+        monkeypatch.setattr(CodeWebViewer, "_show_skeleton", remove_before_load)
+    init_shared_web_profile()
+    card = MessageCard("assistant")
+    qtbot.addWidget(card)
+    card.resize(640, 400)
+    card.show()
+    card.start_streaming_anim()
+    card.append_text("shared-script **ready**")
+    card.ensure_rendered()
+    qtbot.waitUntil(lambda: bool(card.viewer and card.viewer._is_js_ready), timeout=15000)
+    js = card.viewer._run_js_sync
+    card.finish_streaming()
+    qtbot.waitUntil(lambda: js("document.querySelector('#content-placeholder strong')?.textContent") == "ready")
+    assert QUrl(js("document.baseURI")) == QUrl.fromLocalFile(_PROJECT_ROOT + "/")
+    mode = js("Array.from(document.scripts).some(s => s.src.endsWith('/chat.js')) ? 'shared' : 'inline'")
+    assert mode == ("inline" if missing_script else "shared")

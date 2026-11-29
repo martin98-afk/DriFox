@@ -7,13 +7,15 @@ pytestmark = pytest.mark.perf
 
 
 @pytest.mark.parametrize('collapsed', [False, True], ids=['expanded', 'collapsed'])
-def test_tool_separator_stays_at_landed_bottom(qapp, qtbot, collapsed):
+def test_tool_separator_stays_at_landed_bottom(qapp, qtbot, collapsed, compact_output_plugin, monkeypatch):
     if os.environ.get('DRIFOX_VISIBLE_CADENCE') != '1' or qapp.platformName() == 'offscreen':
         pytest.skip('需要前台真窗')
     from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
     from app.core.infra.webengine_profile import init_shared_web_profile
     from app.widgets.message_card import MessageCard
 
+    # 旧版简洁渲染器使用底部工具栏；当前分组渲染器使用正文中的分组按钮。
+    monkeypatch.setattr("app.widgets.card_viewers._render_v2_enabled", lambda: False)
     init_shared_web_profile()
     area = QScrollArea()
     qtbot.addWidget(area)
@@ -44,7 +46,7 @@ def test_tool_separator_stays_at_landed_bottom(qapp, qtbot, collapsed):
     want = str(collapsed).lower()
     js(f"var s=document.querySelector('#tool-section');if(s.dataset.collapsed!=='{want}')document.querySelector('#tool-separator').click();")
     qtbot.wait(450)
-    assert js(f"s.dataset.collapsed==='{want}' && s.previousElementSibling.id==='content-placeholder'")
+    assert js(f"s.dataset.collapsed==='{want}' && document.querySelector('#content-placeholder').nextElementSibling===s")
     # 在真实标题行上画测试色条：只改背景，不改元素尺寸。Qt 截图坐标包含外层滚动。
     js("var sep=document.querySelector('#tool-separator');sep.style.background='rgb(247,19,173)'")
     def screen_y():

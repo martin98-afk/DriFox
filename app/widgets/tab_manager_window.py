@@ -164,8 +164,9 @@ _MIN_CHAT_WIDTH = 400
 # 仅容纳图标条的宽度（TabPanel._collapsed_min_width 同源引用）。
 _COLLAPSED_PANEL_WIDTH = 46
 
-# ── 侧边栏拖拽最大宽度（px，content 宽；frame = 该值 + 14 = 414）──
-# TabPanel 内容区的拖拽上限（splitter 实际约束的是 #tabFrame）。
+# ── 侧边栏卡片态编排基准宽（px，content 宽）──
+# 无卡片时手动拖拽已不设上限（见 _PANEL_WIDTH_UNBOUNDED）；本常量仅作
+# 卡片打开/关闭时 frame 目标宽的编排基准（_tab_frame_max_expanded）。
 _TAB_PANEL_MAX_CONTENT_WIDTH = 400
 
 # ── 折叠/展开滞回区宽度（px，★ content 宽）──
@@ -187,13 +188,20 @@ _LEFT_CARD_MIN_VISIBLE_WIDTH = 240
 # （低于 _MIN_CHAT_WIDTH 但保对话基本可读）。
 _CHAT_ABSOLUTE_MIN_WIDTH = 300
 
+# ── Qt 无上限宽度（= QWIDGETSIZE_MAX）──
+# 侧栏手动拖拽不再设静态宽度上限：中间对话区要能被拖到任意窄，
+# 唯一办法是让左侧栏吃掉空间（旧 400px 上限会把把手卡在 404）。
+_PANEL_WIDTH_UNBOUNDED = 16777215
+
 
 def _tab_frame_max_expanded(card_w: int = 0) -> int:
-    """#tabFrame 的最大宽度（frame 域）
+    """卡片态 #tabFrame 的最大宽度（frame 域）
 
-    卡片区未展开（card_w=0）：静态上限 = TabPanel 最大内容宽 + padding。
-    卡片区展开：上限额外叠加卡片宽，使拖主 splitter 时 frame 能被拖宽
-    （增量全部落到卡片区，TabPanel 锁定收起宽，见 _on_left_card_area_toggled）。
+    仅用于 left 卡片打开/关闭的宽度编排；无卡片时上限为
+    _PANEL_WIDTH_UNBOUNDED（手动拖拽可把对话区压到任意窄）。
+    卡片区展开：上限 = TabPanel 基准宽 + 卡片宽，使拖主 splitter 时 frame
+    能被拖宽（增量全部落到卡片区，TabPanel 锁定收起宽，见
+    _on_left_card_area_toggled）。
     """
     return _TAB_PANEL_MAX_CONTENT_WIDTH + _FRAME_PADDING_X + max(0, card_w)
 
@@ -781,10 +789,17 @@ class _ThemedPanel(QFrame):
         from app.utils.design_tokens import Colors, _rgba_to_qcolor
 
         painter = QPainter(self)
+        background = _rgba_to_qcolor(Colors.CARD_BG.format(alpha=self._panel_bg_alpha))
+        bounds = self.rect()
+        inset = self._panel_radius + 2
+        if bounds.adjusted(2, inset, -2, -inset).contains(event.rect()):
+            # Qt 的系统裁剪已限制到脏区。滚动只露出内区时可跳过圆角和描边。
+            painter.fillRect(bounds, background)
+            return
         painter.setRenderHint(QPainter.Antialiasing, True)
         # 内缩 0.5px：1px 描边落在像素中心，避免抗锯齿把边框糊成 2px 虚边
-        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        painter.setBrush(_rgba_to_qcolor(Colors.CARD_BG.format(alpha=self._panel_bg_alpha)))
+        rect = QRectF(bounds).adjusted(0.5, 0.5, -0.5, -0.5)
+        painter.setBrush(background)
         if self._panel_border:
             painter.setPen(QPen(_rgba_to_qcolor(Colors.BORDER), 1))
         else:
@@ -1510,7 +1525,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # QSplitter 直接子项是 frame，宽约束必须设在 frame 上：
         #   min = panel min(320) + margins(12) + border(2) = 334
         #   max = panel max(820) + margins(12) + border(2) = 834
-        self._workbench_frame.setMinimumWidth(PANEL_WIDTH_MIN + 14)
+        # 显式 minimumSize（高度 1 使 QSize 非空）→ QSplitter 采用 334 作为下限，
+        # 不再回落内容 minimumSizeHint；否则单个内容宽的插件页（团队任务板
+        # 按钮行 minHint=624）会把工作台窗格下限顶大，中间对话区跟着被卡住。
+        self._workbench_frame.setMinimumSize(PANEL_WIDTH_MIN + 14, 1)
         self._workbench_frame.setMaximumWidth(PANEL_WIDTH_MAX + 14)
         _wb_frame_layout = QVBoxLayout(self._workbench_frame)
         # 工作台页内容贴边（用户要求无缝填充）：不再留 6px 内边距。
@@ -2811,22 +2829,24 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
         静态图/纯色仍由 _apply_area_bg 的 QLabel 负责（路径不变、开销更低），
         动画另叠一个透明 SceneLayer：素材是动画 WebP，Qt 内置解码，
-        不依赖系统媒体栈。同一区域重复应用时按 src+fps 去重。
+        不依赖系统媒体栈。素材、播放与布局参数相同时复用图层。
         """
         if parent_widget is None:
             return
-        anim = (cfg or {}).get("animation")
-        src = (anim or {}).get("src") or "__none__"
-        # 去重键必须用解析后的绝对路径：各主题普遍写相同的相对路径
-        # （../../assets/chat.webp），用原串会让不同插件的不同素材命中同一
-        # key，切换主题时直接 return，动画背景停在旧素材上。
-        if src != "__none__":
-            src = self._resolve_theme_image(src)
-        key = (
-            f"{src}:{(anim or {}).get('fps', 12)}:"
-            f"{(anim or {}).get('canvas') or 'independent'}:"
-            f"{(anim or {}).get('opacity', 1.0)}"
-        )
+        cfg = cfg or {}
+        anim = cfg.get("animation") or {}
+        active = cfg.get("enabled", True) and anim.get("enabled", True) and anim.get("src")
+        key = None
+        if active:
+            # 使用已解析的路径：插件主题的同名相对路径可能指向不同素材。
+            key = (
+                self._resolve_theme_image(anim["src"]),
+                anim.get("fps", 12),
+                anim.get("canvas") or "independent",
+                anim.get("opacity", 1.0),
+                anim.get("fit", "cover"),
+                anim.get("position", "center"),
+            )
         attr = f"_{area}_anim_layer"
         key_attr = f"_last_{area}_anim_key"
         old = getattr(self, attr, None)
@@ -2843,7 +2863,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 pass
             setattr(self, attr, None)
 
-        if not anim or not anim.get("enabled", True) or not anim.get("src"):
+        if not active:
             return
 
         try:
@@ -2990,26 +3010,23 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         image = bg_cfg.get("image")
         opacity = bg_cfg.get("opacity", 1.0)
         color = bg_cfg.get("color")
-        # 先解析成绝对路径：不同主题常用同名相对路径（sidebar.jpg），用原串
-        # 作缓存键会跨主题误命中，切主题后背景图不换。
-        resolved_image = self._resolve_theme_image(image) if image else None
-
-        # 缓存键：image + opacity + color 共同决定唯一性
-        bg_key = f"{(resolved_image or '__none__')}:{opacity:.3f}:{(color or '__none__')}"
-        if getattr(self, key_attr, None) == bg_key and getattr(self, label_attr, None) is not None:
+        visible = bg_cfg.get("enabled", True) and (image or color)
+        resolved_image = self._resolve_theme_image(image) if visible and image else None
+        bg_key = (resolved_image, opacity, color) if visible else None
+        old = getattr(self, label_attr, None)
+        if old is not None and _sip.isdeleted(old):
+            old = None
+        if old is not None and bg_key is not None and getattr(self, key_attr, None) == bg_key:
             return
         setattr(self, key_attr, bg_key)
 
-        # 清除旧 label
-        old = getattr(self, label_attr, None)
         if old is not None:
-            try:
-                old.deleteLater()
-            except Exception:
-                pass
-            setattr(self, label_attr, None)
-
-        if not bg_cfg.get("enabled", True):
+            old.hide()
+            old.deleteLater()
+        setattr(self, label_attr, None)
+        if area == "window":
+            self._bg_label = None
+        if not visible:
             return
 
         label = _AutoGeometryLabel(parent_widget)
@@ -3174,8 +3191,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._tab_panel.setObjectName("tabPanel")
         # 最小宽度取收起状态的窄宽度(46px)，展开时由 splitter 控制实际宽度
         self._tab_panel.setMinimumWidth(self._tab_panel._collapsed_min_width)
-        # ★ 与 _tab_frame.setMaximumWidth 同源（此前硬编码 400，两处真源易漂移）
-        self._tab_panel.setMaximumWidth(_TAB_PANEL_MAX_CONTENT_WIDTH)
+        # 手动拖拽不设宽度上限（见 _PANEL_WIDTH_UNBOUNDED）：
+        # 旧 400px 上限会让「左栏 | 对话区」把手停在 404，中间再也压不下去。
+        self._tab_panel.setMaximumWidth(_PANEL_WIDTH_UNBOUNDED)
 
         # ── 左侧 Tab 区域圆角矩形包裹框架（与右侧 #chatFrame 对称，提升呼吸感） ──
         # 在 splitter 里直接给 #tabPanel 设 border 会被 splitter handle 子控件
@@ -3183,12 +3201,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._tab_frame = _ThemedPanel(content_widget, radius=8)
         self._tab_frame.setObjectName("tabFrame")
         # QSplitter 控制的 child 是 _tab_frame 而非 _tab_panel，因此
-        # _tab_frame 必须显式设最大/最小宽度，否则 splitter 拖拽会绕过
-        # _tab_panel 的约束：
+        # _tab_frame 必须显式设最小宽度，否则 splitter 拖拽会绕过 panel 约束：
         #   frame min = 收起宽(46) + _FRAME_PADDING_X(4) = 50
-        #   frame max = panel max(400) + _FRAME_PADDING_X(4) = 404
+        # 最大宽度不设限：让左把手能把对话区压到任意窄（卡片态由
+        # _on_left_card_area_toggled 另行动态放宽，见 _tab_frame_max_expanded）。
         self._tab_frame.setMinimumWidth(_COLLAPSED_PANEL_WIDTH + _FRAME_PADDING_X)
-        self._tab_frame.setMaximumWidth(_TAB_PANEL_MAX_CONTENT_WIDTH + _FRAME_PADDING_X)
+        self._tab_frame.setMaximumWidth(_PANEL_WIDTH_UNBOUNDED)
         tab_frame_layout = QVBoxLayout(self._tab_frame)
         # 与 #chatFrame 内边距完全对齐：两侧容器内容均贴边（用户要求「填充」）
         tab_frame_layout.setContentsMargins(0, 0, 0, 0)
@@ -3235,6 +3253,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # ── 右侧对话区域圆角矩形包裹框架 ──
         self._chat_frame = _ThemedPanel(content_widget, radius=8)
         self._chat_frame.setObjectName("chatFrame")
+        # 中间窗格下限锁 1px：QSplitter 在 minimumSize 有效 (w,h>0) 时直接采用，
+        # 不再回落 minimumSizeHint → 页面内容的最小宽（会话页 320 / 插件页动辄
+        # 600+）无法再把把手顶住，对话区可拖到任意窄，内容由布局自行裁剪。
+        self._chat_frame.setMinimumSize(1, 1)
         # 工作台默认隐藏：对话区先按“右侧无边距”以外的隐藏态样式渲染，
         # 首次展开时由 set_workbench_visible 切回三窗格 margin
         self._chat_frame.setProperty("wbHidden", True)
@@ -3671,8 +3693,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 #   无卡宽兜底（saved 缺省时保持旧回落行为）。
                 if int(getattr(self, "_saved_panel_frame_width", 0) or 0) > 0:
                     target = max(_EXPANDED_MIN_FRAME_WIDTH, int(self._saved_panel_frame_width))
-            # 2) 收回 frame max（回到无卡片时的静态上限）后逐帧收窄
-            self._tab_frame.setMaximumWidth(_TAB_PANEL_MAX_CONTENT_WIDTH + _FRAME_PADDING_X)
+            # 2) 收回 frame max（回到无卡片时的无上限）后逐帧收窄
+            self._tab_frame.setMaximumWidth(_PANEL_WIDTH_UNBOUNDED)
             # 卡片关闭空间回收：卡片打开时挤压协调收的工作台，放得下则重开
             # （规则 2 反向；growth_required=False：布局性恢复，窗口总宽未变）。
             # ★ 先记账再动画：瞬时路径（无动效）会在动画调用内同步走完收尾。
@@ -3845,7 +3867,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if frame is None:
             return
         if not self._left_card_area_active():
-            frame.setMaximumWidth(_TAB_PANEL_MAX_CONTENT_WIDTH + _FRAME_PADDING_X)
+            # 无卡片：不设上限（手动拖拽可自由拉宽，把对话区压到任意窄）
+            frame.setMaximumWidth(_PANEL_WIDTH_UNBOUNDED)
             return
         card_w = self._left_card_frame_extra() or _DockSideWrapper.DEFAULT_EXPANDED_WIDTH
         frame.setMaximumWidth(_tab_frame_max_expanded(card_w))
@@ -4232,6 +4255,21 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             panel.set_auto_collapse_suppressed(False)
         except Exception:
             pass
+        # ★ 启动期快照守卫：快照可能拍在启动恢复折叠之前（当时面板是默认
+        #   展开态），迟到执行会把刚恢复的折叠态翻成展开（实测启动日志：
+        #   「restore 执行 prev=191 collapsed=False 50->191」）。判据 = 当前
+        #   折叠态正是启动恢复目标、而快照折叠态与之相反 → 快照早于启动恢复，
+        #   作废。用户运行期手动操作后当前态已偏离目标，不拦。
+        _startup_target = getattr(self, "_startup_sidebar_target", None)
+        if (
+            _startup_target is not None
+            and bool(panel._collapsed) == bool(_startup_target)
+            and prev_collapsed != bool(_startup_target)
+        ):
+            logger.debug(
+                f"[TSW] restore 放弃 prev={prev_left_w} 启动恢复目标={_startup_target} 快照折叠态={prev_collapsed}"
+            )
+            return
         _snapshot = getattr(self, "_tab_switch_saved_snapshot", None)
         if _snapshot is not None:
             _val = _snapshot[1]
@@ -4458,6 +4496,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 实时读 cfg：补射跟随用户最新折叠意图（启动后用户已操作的，
         # 按最新值落位；不用启动快照——它会把 0.7s 内的新操作静默翻回）
         saved_collapsed = bool(Settings.get_instance().ui_sidebar_collapsed.value)
+        # 留档启动恢复目标态：切页保宽的快照可能拍在本方法生效之前（启动期
+        # 面板还是默认展开态），迟到执行会把手动折叠态翻回展开。守卫见
+        # _restore_tab_frame_after_tab_switch。
+        self._startup_sidebar_target = saved_collapsed
         # ★ 先对齐存档折叠态再动 splitter（顺序不可对调）：setSizes 会同步
         #   触发 TabPanel.resizeEvent，若此刻 _collapsed 仍是展开态而宽度跌到
         #   折叠线以下（且抑制已解除），会走自动折叠分支误置
@@ -6251,6 +6293,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             # （构造期已创建；首次 show 前置为不可见，后续
             # _refresh_project_branch_style 会保持隐藏）
             if temp_scope:
+                new._place_branch_widget()
+                new._project_tray.refresh(new._current_project, temporary=True)
                 container = getattr(new, "_project_branch_container", None)
                 if container is not None:
                     container.setVisible(False)
@@ -6476,6 +6520,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             fake_page = self._create_fake_page()
             new_window = OpenAIChatToolWindow(fake_page)
             new_window._is_temp_scope = temp_scope
+            if temp_scope:
+                new_window._place_branch_widget()
+                new_window._refresh_project_branch_style()
             self.add_window(new_window)
             if not self.isVisible():
                 self.show()
@@ -7047,6 +7094,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             try:
                 msg = _MSG_CAST(int(message))[0]
                 msg_id = msg.message
+                if msg_id == 0x001A:  # WM_SETTINGCHANGE，辅助功能开关可在窗口可见时更改
+                    Animations.refresh_reduce_motion()
                 # ── 切窗白框闪的抑制点（2026-09-12 像素级实测）──
                 # 实测：焦点切换后第一帧，窗口最外圈出现纯白 #FFFFFF ——
                 # 左 / 上各 13px、右 / 下各 1px（合计 14px 一圈，本机 150% DPI），
@@ -7159,6 +7208,16 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 诊断：延迟 1.5s 停止采样，覆盖"松手瞬间卡顿"窗口期
         drag_profiler.stop_deferred()
 
+    def showMaximized(self):
+        if not self.isMaximized():
+            self._begin_window_state_guard()
+        super().showMaximized()
+
+    def showNormal(self):
+        if self.isMaximized() or self.isMinimized() or self.isFullScreen():
+            self._begin_window_state_guard()
+        super().showNormal()
+
     def changeEvent(self, event):
         """窗口状态变化：标准系统窗口的最大化/还原由 OS 处理，无需自定义逻辑"""
         if event.type() == QEvent.WindowStateChange:
@@ -7228,6 +7287,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
         只在状态真正切换时同步音量，避免每次焦点变化都写一次 setVolume。
         """
+        if state == Qt.ApplicationActive:
+            Animations.refresh_reduce_motion()
         try:
             from app.widgets.theme_music_player import ThemeMusicPlayer
 
@@ -7654,6 +7715,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._windows.clear()
         self._window_to_index.clear()
         self.close()
+        # 应用退出也会直接走 cleanup，绕过移除最后一个标签页的分支。共享 profile
+        # 仍存活时安排销毁池中页面，交给 Qt 的最后一轮 DeferredDelete。
+        from app.widgets.webview_pool import WebViewPool
+
+        WebViewPool.get_instance().clear()
 
 
 class _AutoGeometryLabel(QLabel):

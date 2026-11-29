@@ -227,6 +227,9 @@ def test_tool_access_for_session_override(tmp_path):
     mgr.set_session_override("s1", a2.id)
     assert mgr.tool_access_for("s1") == "readonly"  # override 助手档生效
     assert mgr.tool_access_for("s2") == "full"  # 其他会话不受影响
+    a2.tool_access = "coding"
+    mgr.update(a2)
+    assert mgr.tool_access_for("s1") == "coding"
 
 
 def test_prompt_stats_counts_chars(tmp_path):

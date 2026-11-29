@@ -160,3 +160,12 @@ def test_scale_off_flag_semantics(qapp):
     with src._geo_lock:
         snapshot = {} if src._scale_off else dict(src._geometries)
     assert snapshot == {101: (64, 48, "cover", "center")}
+
+
+def test_cover_at_native_size_shares_frame_pixels(qapp):
+    img = make_frame(64, 48)
+    view = _Probe("cover")
+    view.set_frame(img)
+    for out in (_scale_frame_for(img, 64, 48, "cover", "center"), view._scaled_frame(view._target)):
+        assert out == img
+        assert int(out.constBits()) == int(img.constBits())

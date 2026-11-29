@@ -50,6 +50,17 @@ def _records_path() -> Path:
     """获取分享记录文件路径"""
     return _drifox_dir() / "share" / "records.json"
 
+def records_signature() -> Optional[tuple]:
+    """records.json 的变更签名（mtime_ns, size）；文件不存在返回 None。
+
+    UI 侧用来判断「切回页面时要不要重新加载」，避免每次 show 都全量重建列表。
+    """
+    try:
+        st = _records_path().stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
 
 # ── 内部读写 ──────────────────────────────────────────────
 

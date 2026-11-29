@@ -91,6 +91,27 @@ def test_retarget_interrupt_resumes_without_jump(qapp):
     assert abs(float(anim.startValue()) - mid) < 0.5, "反向起点必须续接当前值"
 
 
+def test_fade_can_reverse_and_snap_during_playback(qapp, monkeypatch):
+    from PyQt5.QtCore import QAbstractAnimation
+    from PyQt5.QtWidgets import QWidget
+
+    from app.utils.motion import fade_widget
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    widget = QWidget()
+    finished = []
+    assert fade_widget(widget, 0.0, duration=200, on_finished=lambda: finished.append("out"))
+    anim = widget._fade_anim
+    anim.setCurrentTime(80)
+    mid = widget._fade_effect.opacity()
+    assert 0 < mid < 1
+    assert fade_widget(widget, 1.0, duration=200, on_finished=lambda: finished.append("in"))
+    assert widget._fade_effect.opacity() == pytest.approx(mid)
+    assert not fade_widget(widget, mid, duration=0, on_finished=lambda: finished.append("snap"))
+    assert anim.state() == QAbstractAnimation.Stopped
+    assert finished == ["snap"]
+
+
 def test_retarget_skips_subpixel_change(qapp):
     """<1px 的变化不值得一次完整动画（否则是无意义的抖动）"""
     from PyQt5.QtCore import QVariantAnimation

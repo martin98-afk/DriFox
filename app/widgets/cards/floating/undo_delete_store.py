@@ -22,9 +22,109 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 import time
+import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+# ── 文件快照落盘（内存治理）─────────────────────────────────────────
+# 动机：撤销条目原本把「AI 编辑后的文件内容」整份 bytes 持在内存里，
+# 单文件上限 5MB、栈深 20、每轮可含多个文件 → 峰值可达 100MB+。
+# 现在改为写临时文件，内存只留路径 + 大小；撤销时读回。
+# 存储位置：<app_data>/cache/undo_snapshots/<session_sha1[:12]>/<uuid>.bin
+# 生命周期：条目 pop / clear / 溢出丢弃时删文件；启动时清超过 48h 的孤儿。
+_SNAPSHOT_MAX_AGE_S = 48 * 3600
+
+
+def _snapshot_root() -> Path:
+    from app.utils.app_paths import get_app_data_dir
+
+    return Path(get_app_data_dir()) / "cache" / "undo_snapshots"
+
+
+def _session_dir(session_id: str) -> Path:
+    safe = hashlib.sha1((session_id or "").encode("utf-8", "surrogatepass")).hexdigest()[:12]
+    d = _snapshot_root() / safe
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def spill_snapshot_op(op: Dict[str, Any], session_id: str) -> Dict[str, Any]:
+    """把 file_restore_ops 的 content 落到磁盘，返回可入栈的轻量 op。
+
+    失败（磁盘不可写等）时原样返回（保留内存 content）—— 撤销功能不受影响。
+    """
+    content = op.get("content")
+    if not isinstance(content, (bytes, bytearray)) or not content:
+        return op
+    try:
+        path = _session_dir(session_id) / (uuid.uuid4().hex + ".bin")
+        path.write_bytes(bytes(content))
+        return {
+            "file_path": op.get("file_path"),
+            "content": None,
+            "snapshot_path": str(path),
+            "size": len(content),
+        }
+    except OSError:
+        return op
+
+
+def load_op_content(op: Dict[str, Any]) -> Optional[bytes]:
+    """取 op 的文件内容：内存字段优先，否则读回落盘快照。"""
+    content = op.get("content")
+    if content is not None:
+        return content
+    path = op.get("snapshot_path")
+    if not path:
+        return None
+    try:
+        return Path(path).read_bytes()
+    except OSError:
+        return None
+
+
+def release_ops(ops: Optional[List[Dict[str, Any]]]) -> None:
+    """删除落盘快照（条目失效/被逐出时调用）。"""
+    for op in ops or []:
+        path = op.get("snapshot_path")
+        if not path:
+            continue
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def cleanup_stale_snapshots(max_age_s: int = _SNAPSHOT_MAX_AGE_S) -> int:
+    """清理崩溃残留的旧快照目录，返回删除的文件数（启动时调一次）。"""
+    root = _snapshot_root()
+    if not root.is_dir():
+        return 0
+    now = time.time()
+    removed = 0
+    try:
+        for sub in root.iterdir():
+            if not sub.is_dir():
+                continue
+            for f in sub.iterdir():
+                try:
+                    if f.is_file() and now - f.stat().st_mtime > max_age_s:
+                        f.unlink()
+                        removed += 1
+                except OSError:
+                    continue
+            try:
+                if not any(sub.iterdir()):
+                    sub.rmdir()
+            except OSError:
+                pass
+    except OSError:
+        return removed
+    return removed
 
 # 条目来源：删除单轮（删除的是中间一段）
 KIND_DELETE_ROUND = "delete_round"
@@ -67,6 +167,10 @@ class UndoEntry:
     note: str = ""
     created_at: float = field(default_factory=time.time)
 
+    def release_snapshots(self) -> None:
+        """释放该条目的落盘快照（条目失效时调用）。"""
+        release_ops(self.file_restore_ops)
+
     @property
     def label(self) -> str:
         """卡片主文案（单一数据源，避免卡片与主程序各写一套）"""
@@ -93,10 +197,15 @@ class UndoDeleteStore:
     # ── 写 ──────────────────────────────────────────────
 
     def push(self, entry: UndoEntry) -> None:
-        """记录一次新操作；超上限时丢弃最旧条目"""
+        """记录一次新操作；超上限时丢弃最旧条目（连带释放其落盘快照）"""
         self._entries.append(entry)
         overflow = len(self._entries) - self._max_entries
         if overflow > 0:
+            for dropped in self._entries[:overflow]:
+                try:
+                    dropped.release_snapshots()
+                except Exception:  # noqa: BLE001 - 清理失败不阻断入栈
+                    pass
             del self._entries[:overflow]
 
     def pop(self) -> Optional[UndoEntry]:
@@ -109,6 +218,11 @@ class UndoDeleteStore:
         """整体失效（TTL 到期 / 用户关闭 / 会话切换），返回被丢弃的条目数"""
         dropped = len(self._entries)
         if dropped:
+            for entry in self._entries:
+                try:
+                    entry.release_snapshots()
+                except Exception:  # noqa: BLE001
+                    pass
             self._entries.clear()
             from loguru import logger
 

@@ -31,6 +31,10 @@ def _resolve_registry():
 
     return ContextPolicyRegistry.get_instance()
 
+# 「tier 链为空」在 P0-1 后是 send/ui 的常态（历史不裁剪），只有真·插件未加载才告警。
+# 模块级 once：真故障时也只告警一次，避免每次投影刷屏。
+_EMPTY_CHAIN_WARNED = False
+
 
 class ContextPipeline:
     """上下文 cascade 编排器（无状态，可随时实例化）"""
@@ -195,12 +199,21 @@ class ContextPipeline:
         return budget, max(1, int(budget * 0.6))
 
     def _chain(self, stage: str) -> List[ContextTier]:
+        global _EMPTY_CHAIN_WARNED
         try:
             chain = self._reg.resolve_chain(stage)
         except Exception as e:
             logger.warning(f"[Context] 注册解析失败，按空链处理: {e}")
             return []
-        if not chain and self._registry is None:
+        # 空链分两种：某 stage 无适用 tier（P0-1 后 send/ui 的常态）vs 真·插件未加载。
+        # 只有后者告警，且模块级 once 防刷屏（每次投影都会走这里）。
+        if (
+            not chain
+            and self._registry is None
+            and not _EMPTY_CHAIN_WARNED
+            and not self._reg.tiers()
+        ):
+            _EMPTY_CHAIN_WARNED = True
             logger.warning("[Context] 未加载 system-context 插件，上下文降级链为空（全量发送）")
         return chain
 

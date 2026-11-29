@@ -61,6 +61,7 @@ def _prepare(ui_app, qtbot, width=1400):
     tm.set_workbench_visible(True, animate=False)
     qtbot.wait(600)
     card = MessageCard(role="assistant")
+    qtbot.addWidget(card)
     mw.chat_layout.insertWidget(0, card)
     card.set_content(_BODY_TEXT)
     card.ensure_rendered()
@@ -77,7 +78,7 @@ def _prepare(ui_app, qtbot, width=1400):
 
 @pytest.mark.ui
 @pytest.mark.parametrize("mode", ["fast", "slow_pause", "release", "preview_cycle", "many", "capped"])
-def test_right_handle_drag_keeps_card_painted(ui_app, qtbot, mode):
+def test_right_handle_drag_keeps_card_painted(ui_app, qtbot, monkeypatch, mode):
     gap = QApplication.primaryScreen().availableGeometry().width() - 40
     tm, mw, card, region = _prepare(ui_app, qtbot, min(2000, gap) if mode == "capped" else 1400)
     grab_w, grab_h = region.width(), region.height()
@@ -86,14 +87,17 @@ def test_right_handle_drag_keeps_card_painted(ui_app, qtbot, mode):
         # 真实会话规模：视口上下各摆几张大卡片，拖拽期每拍都要同步多张卡宽度
         from app.widgets.message_card import MessageCard
 
+        extras = []
         for _ in range(8):
             extra = MessageCard(role="assistant")
+            qtbot.addWidget(extra)
             mw.chat_layout.addWidget(extra)
             extra.set_content(_BODY_TEXT)
             extra.ensure_rendered()
+            extras.append(extra)
         qtbot.waitUntil(
             lambda: all(
-                getattr(w, "viewer", None) is not None and w.viewer._is_js_ready for w in mw.findChildren(MessageCard)
+                w.viewer is not None and w.viewer._is_js_ready for w in extras
             ),
             timeout=60000,
         )
@@ -125,7 +129,7 @@ def test_right_handle_drag_keeps_card_painted(ui_app, qtbot, mode):
             events.append((round((t_start - t0) * 1000), tag, duration, vals))
             return result
 
-        setattr(obj, name, wrapper)
+        monkeypatch.setattr(obj, name, wrapper)
 
     for obj, name, tag in (
         (mw, "_set_sidebar_drag_live", "drag_live"),
@@ -244,7 +248,12 @@ def test_right_handle_drag_keeps_card_painted(ui_app, qtbot, mode):
     widths = [s["card_w"] for s in samples]
     width_flips = sum(1 for a, b, c in zip(widths, widths[1:], widths[2:]) if a == c != b)
 
-    gaps = [b["t"] - a["t"] for a, b in zip(samples, samples[1:])]
+    # 只比较同一采样阶段的相邻点；final 前专门等待 500ms 让布局收敛。
+    gaps = [
+        b["t"] - a["t"]
+        for a, b in zip(samples, samples[1:])
+        if a["tag"] == b["tag"] or (a["tag"].startswith("post") and b["tag"].startswith("post"))
+    ]
     durations = {}
     for _t, tag, dur, _vals in events:
         durations.setdefault(tag, []).append(dur)
@@ -263,18 +272,11 @@ def test_right_handle_drag_keeps_card_painted(ui_app, qtbot, mode):
 
 
 @pytest.mark.ui
-@pytest.mark.xfail(
-    strict=False,
-    reason="已复现：松手 ~100ms 后对话区任何一次布局 resize 都会重新切占位（宿主窗口尺寸没变也算）；修复后去掉 xfail",
-)
-def test_post_release_layout_resize_does_not_blank_cards(ui_app, qtbot):
+def test_post_release_layout_resize_does_not_blank_cards(ui_app, qtbot, monkeypatch):
     """松手后由布局排入的对话区 resize 不得把正文重新切成占位。
 
-    真实链路：拖拽结束 → `_guard_workbench_relayout()` 只保护到
-    `_sync_all_cards_width`（100ms）并把 `_workbench_relayout_host_size` 清空；
-    之后对话区任何一次 resize（异步 LayoutRequest / 居中留白变化 / 滚动条级联）
-    都会重新走 `resizeEvent` 的 preview 分支。本用例用一次直接的对话区宽度变化
-    模拟这次异步布局（宿主窗口尺寸不变），检查卡片是否被切成占位。
+    把手松开且宽度同步完成后，只改变聊天区宽度，模拟延迟到达的内部布局事件。
+    宿主窗口宽度恒定，真实正文应持续可见。
     """
     tm, mw, card, region = _prepare(ui_app, qtbot)
     grab_w, grab_h = region.width(), region.height()
@@ -286,7 +288,7 @@ def test_post_release_layout_resize_does_not_blank_cards(ui_app, qtbot):
         preview_calls.append(bool(enabled))
         return orig_preview(enabled)
 
-    mw._set_cards_resize_preview_mode = spy_preview
+    monkeypatch.setattr(mw, "_set_cards_resize_preview_mode", spy_preview)
 
     def state(tag):
         text, _mean, _bbox = _analyze(card.grab(region), grab_w, grab_h)
@@ -324,7 +326,7 @@ def test_post_release_layout_resize_does_not_blank_cards(ui_app, qtbot):
     finally:
         qtbot.mouseRelease(handle, Qt.LeftButton)
 
-    # 等到 _sync_all_cards_width 跑完（100ms）并把 workbench 保护清掉
+    # 等到松手后的宽度同步跑完，再触发新的内部布局。
     qtbot.wait(400)
     settled = state("settled")
     w, h = mw.size().width(), mw.size().height()

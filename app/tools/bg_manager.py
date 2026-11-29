@@ -10,6 +10,9 @@
 放在 app/tools/（主程序包）后，插件重载不影响后台任务状态。
 """
 
+import collections
+import json
+import os
 import subprocess
 import sys
 import threading
@@ -122,18 +125,91 @@ class BackgroundTask:
     command: str
     process: subprocess.Popen
     start_time: float
-    output_buffer: list = field(default_factory=list)
+    output_buffer: "collections.deque[str]" = field(
+        default_factory=lambda: collections.deque(maxlen=_MEM_WINDOW)
+    )
+    # [T-005C] 输出落盘：内存只留尾部窗口，全量 JSONL 写盘（每块一行，可逆）
+    log_path: str = ""
+    _log_fh: object = None
+    _spill_count: int = 0
     status: str = "running"  # running, stopped, completed
     pid: int = 0
     job: object = None  # S4: Windows Job Object（kill-on-close 杀树），非 Windows 为 None
     finished_at: float = 0.0  # 进入 stopped/completed 终态的单调时刻（惰性回收用，0=运行中）
 
     def append_output(self, text: str):
-        """追加输出到缓冲区"""
+        """追加输出：内存尾部窗口（deque maxlen）+ 全量落盘。"""
         self.output_buffer.append(text)
-        # 限制缓冲区大小，最多保留 10000 行
-        if len(self.output_buffer) > 10000:
-            self.output_buffer = self.output_buffer[-5000:]
+        self._spill_output(text)
+
+    def _spill_output(self, text: str) -> None:
+        """把一块输出追加到磁盘 JSONL；失败则退化为纯内存（功能不受影响）。"""
+        try:
+            if not self.log_path:
+                self.log_path = str(_bg_log_dir() / f"{self.task_id}.jsonl")
+            if self._log_fh is None:
+                self._log_fh = open(self.log_path, "a", encoding="utf-8", newline="\n")
+            self._log_fh.write(json.dumps(text, ensure_ascii=False) + "\n")
+            self._spill_count += 1
+            if self._spill_count % 16 == 0:
+                self._log_fh.flush()
+        except Exception:  # noqa: BLE001 - 落盘失败不得影响命令执行
+            self._log_fh = None
+            self.log_path = ""
+
+    def flush_log(self) -> None:
+        try:
+            if self._log_fh is not None:
+                self._log_fh.flush()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def read_tail_from_disk(self, limit: int) -> list:
+        """从落盘文件读尾部 limit 块（返回原始字符串块）。"""
+        if not self.log_path:
+            return []
+        self.flush_log()
+        try:
+            with open(self.log_path, "r", encoding="utf-8") as fh:
+                rows = fh.readlines()[-max(1, int(limit)) :]
+        except OSError:
+            return []
+        out = []
+        for row in rows:
+            try:
+                out.append(json.loads(row))
+            except Exception:  # noqa: BLE001
+                out.append(row.rstrip("\n"))
+        return out
+
+    def close_log(self) -> None:
+        """关闭并删除落盘文件（任务被回收时调用）。"""
+        try:
+            if self._log_fh is not None:
+                self._log_fh.close()
+        except Exception:  # noqa: BLE001
+            pass
+        self._log_fh = None
+        if self.log_path:
+            try:
+                os.unlink(self.log_path)
+            except OSError:
+                pass
+            self.log_path = ""
+
+
+# [T-005C] 后台输出内存窗口：内存只留尾部 _MEM_WINDOW 块（约 2MB 级），
+# 全量写盘到 <app_data>/cache/bg_output/<task_id>.jsonl，读取时按需回读。
+# 原实现内存留 10000 块（单块可达数 KB → 最坏 40MB/任务）。
+_MEM_WINDOW = 500
+
+
+def _bg_log_dir() -> Path:
+    from app.utils.app_paths import get_app_data_dir
+
+    d = Path(get_app_data_dir()) / "cache" / "bg_output"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
 def create_quota_job():
@@ -157,24 +233,43 @@ def create_quota_job():
     return ProcessJob(memory_mb=memory_mb, active_process=active_process, cpu_time_ms=cpu_time_ms)
 
 
-def _prepare_windows_encoding(command: str, workdir: Optional[Path] = None) -> str:
-    """Windows 上设置 UTF-8 编码前缀（仅当需要 shell=True 路径时使用）
+_UTF8_PREFIX_ENV = "DRIFOX_CMD_UTF8_PREFIX"
 
-    通过 chcp 65001 将 cmd.exe 代码页切换为 UTF-8，确保内置命令（dir/type 等）
-    输出 UTF-8 而非 GBK。如果项目有 .venv，将其 Scripts 目录加入 PATH 前缀。
+
+def _utf8_prefix_mode() -> str:
+    """UTF-8 代码页前缀策略：auto（默认）/ always / never。"""
+    return (os.environ.get(_UTF8_PREFIX_ENV) or "auto").strip().lower()
+
+
+def _windows_utf8_prefix(command: str, workdir: Optional[Path] = None) -> str:
+    """Windows cmd.exe 前置：UTF-8 代码页（按需）+ venv Scripts 的 PATH。
+
+    chcp 65001 是额外的 cmd 内建调用，纯 ASCII 命令的输出与代码页无关，
+    默认 auto 只在命令含非 ASCII 时添加；DRIFOX_CMD_UTF8_PREFIX=always
+    强制始终添加（排障用），=never 关闭。venv PATH 前缀与代码页无关，始终保留。
     """
     if sys.platform != "win32":
         return command
 
-    prefix = "chcp 65001 >nul"
+    mode = _utf8_prefix_mode()
+    parts = []
+    if mode == "always" or (mode != "never" and not command.isascii()):
+        parts.append("chcp 65001 >nul")
 
     if workdir:
         venv_scripts = workdir / ".venv" / "Scripts"
         if venv_scripts.is_dir():
             vs = str(venv_scripts).replace("\\", "/")
-            prefix += f' && set "PATH={vs};%PATH%"'
+            parts.append(f'set "PATH={vs};%PATH%"')
 
-    return f"{prefix} && {command}"
+    if not parts:
+        return command
+    return " && ".join([*parts, command])
+
+
+def _prepare_windows_encoding(command: str, workdir: Optional[Path] = None) -> str:
+    """旧入口（terminal_tools 导入）→ 委托 _windows_utf8_prefix。"""
+    return _windows_utf8_prefix(command, workdir)
 
 
 class BackgroundTaskManager:
@@ -264,10 +359,11 @@ class BackgroundTaskManager:
                 pass
         return self._workdir
 
-    def start(self, command: str, cwd: str = None) -> tuple[str, str]:
+    def start(self, command: str, cwd: str = None, *, workspace: Optional[Path] = None) -> tuple[str, str]:
         """启动后台任务，返回 (task_id, message)"""
         task_id = f"bg_{uuid.uuid4().hex[:8]}"
-        workdir = Path(cwd) if cwd else self._effective_workdir()
+        root = workspace if workspace is not None else self._effective_workdir()
+        workdir = root / cwd if cwd else root
 
         classification = classify_command(command)
         if classification == "block":
@@ -286,6 +382,7 @@ class BackgroundTaskManager:
                 process = run_with_shell(
                     cmd,
                     job=job,
+                    workspace=root,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     stdin=subprocess.PIPE,
@@ -296,6 +393,7 @@ class BackgroundTaskManager:
                 process = run_safe(
                     command,
                     job=job,
+                    workspace=root,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     stdin=subprocess.PIPE,
@@ -373,7 +471,9 @@ class BackgroundTaskManager:
             and now - t.finished_at > self._FINISHED_TTL_S
         ]
         for tid in stale:
-            self._tasks.pop(tid, None)
+            _t_done = self._tasks.pop(tid, None)
+            if _t_done is not None:
+                _t_done.close_log()
         if stale:
             logger.debug(f"[BackgroundTaskManager] 惰性回收 {len(stale)} 条已结束任务")
 
@@ -404,7 +504,9 @@ class BackgroundTaskManager:
                     self._emit("stopped", task_id, "stopped", "job-kill")
                     # 成功终止即回收条目（日志已随事件广播，get_logs 随进程死亡失效）
                     with self._manager_lock:
-                        self._tasks.pop(task_id, None)
+                        _t_done = self._tasks.pop(task_id, None)
+                        if _t_done is not None:
+                            _t_done.close_log()
                     return True, f"✅ 已终止任务: {task_id} (PID: {task.pid}, Job 杀进程树)"
 
             # Windows: 使用 taskkill /T 杀死进程树（包括子进程）— 降级路径
@@ -418,7 +520,9 @@ class BackgroundTaskManager:
                 if result.returncode == 0:
                     self._emit("stopped", task_id, "stopped", "taskkill")
                     with self._manager_lock:
-                        self._tasks.pop(task_id, None)
+                        _t_done = self._tasks.pop(task_id, None)
+                        if _t_done is not None:
+                            _t_done.close_log()
                     return True, f"✅ 已终止任务: {task_id} (PID: {task.pid}, 含子进程)"
                 else:
                     # taskkill 失败，尝试直接 terminate + wait
@@ -430,7 +534,9 @@ class BackgroundTaskManager:
                         task.process.wait(timeout=1)
                     self._emit("stopped", task_id, "stopped", "terminate")
                     with self._manager_lock:
-                        self._tasks.pop(task_id, None)
+                        _t_done = self._tasks.pop(task_id, None)
+                        if _t_done is not None:
+                            _t_done.close_log()
                     return True, f"✅ 已终止任务: {task_id} (使用 terminate/kill)"
             else:
                 # Unix: 使用 terminate 和 SIGTERM
@@ -441,7 +547,9 @@ class BackgroundTaskManager:
                     task.process.kill()
                 self._emit("stopped", task_id, "stopped", "terminate")
                 with self._manager_lock:
-                    self._tasks.pop(task_id, None)
+                    _t_done = self._tasks.pop(task_id, None)
+                    if _t_done is not None:
+                        _t_done.close_log()
                 return True, f"✅ 已终止任务: {task_id}"
 
         except Exception as e:
@@ -455,7 +563,13 @@ class BackgroundTaskManager:
         if not task:
             return f"❌ 任务不存在: {task_id}"
 
-        output = task.output_buffer[-lines:] if task.output_buffer else []
+        lines = max(1, int(lines or 100))
+        output = list(task.output_buffer)[-lines:] if task.output_buffer else []
+        # [T-005C] 内存窗口不足时回读落盘文件，保证「任意 lines」内容不变。
+        if len(output) < lines and task.log_path:
+            disk_tail = task.read_tail_from_disk(lines)
+            if disk_tail:
+                output = disk_tail
         output_text = "\n".join(output) if output else "(暂无输出)"
 
         status_icon = "🟢" if task.status == "running" else ("⏹️ " if task.status == "stopped" else "✅")

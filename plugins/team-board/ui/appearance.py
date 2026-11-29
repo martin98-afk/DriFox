@@ -2,8 +2,17 @@
 
 from PyQt5.QtCore import QEvent, QPointF, QRectF, Qt
 from PyQt5.QtGui import QColor, QFontMetrics, QPainter, QPen, QPolygonF
-from PyQt5.QtWidgets import QHeaderView, QStyle, QStyledItemDelegate, QTableView, QToolTip
+from PyQt5.QtWidgets import (
+    QHeaderView,
+    QScrollBar,
+    QStyle,
+    QStyleOptionSlider,
+    QStyledItemDelegate,
+    QTableView,
+    QToolTip,
+)
 from html import escape
+from hashlib import md5
 
 from app.plugins.sdk import scale_font_size
 
@@ -13,6 +22,12 @@ class BoardColors:
     def __init__(self, dark):
         self.canvas, self.surface, self.tint = (
             ("#171b22", "#202530", "#292f3c") if dark else ("#f4f6fa", "#ffffff", "#edf1f7")
+        )
+        # 表格盘面半透明：壁纸从外层透进来，单元格文字仍靠不透明填充保证可读
+        self.surface_wash = QColor(self.surface)
+        self.surface_wash.setAlpha(205)
+        self.surface_rgba = (
+            f"rgba({self.surface_wash.red()}, {self.surface_wash.green()}, {self.surface_wash.blue()}, 205)"
         )
         self.ink, self.muted, self.line = (
             ("#edf1fa", "#a5b1c4", "#353d4c") if dark else ("#202b41", "#5d6b82", "#dfe5ef")
@@ -27,6 +42,11 @@ class BoardColors:
                 (self.roles[0], self.muted, self.roles[2], self.roles[0], self.roles[1], self.roles[3], self.roles[1]),
             )
         )
+
+def member_color(name):
+    """成员色与 Tab 栏成员头像同源：md5 稳定色相 + 固定饱和度/亮度。"""
+    hue = int(md5(str(name).encode("utf-8")).hexdigest(), 16) % 360
+    return QColor.fromHsl(hue, 166, 128)
 
 def pen_text(p, rect, text, color, size, bold=False, align=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter):
     font = p.font()
@@ -63,19 +83,19 @@ class BoardHeader(QHeaderView):
 
     def refresh_font_size(self):
         """表头高度随全局字号缩放（refresh_theme 里字号变化时重调）。"""
-        height = scale_font_size(52 if self.lanes else 38)
+        height = scale_font_size(38)
         if self.minimumHeight() != height or self.maximumHeight() != height:
             self.setFixedHeight(height)
         self.setMinimumSectionSize(scale_font_size(56))
 
     def event(self, e):
-        """成员名被列宽截断时，悬停显示完整名字与窗口 id。"""
+        """成员名被列宽截断时，悬停显示完整名字。"""
         if e.type() == QEvent.ToolTip and self.lanes:
             col = self.logicalIndexAt(e.pos())
             model = self.model()
             label = (model.headerData(col, Qt.Orientation.Horizontal) or "") if model is not None and col >= 2 else ""
             if label:
-                QToolTip.showText(e.globalPos(), label.replace("\n", " · "), self)
+                QToolTip.showText(e.globalPos(), label, self)
                 return True
         return super().event(e)
 
@@ -87,36 +107,60 @@ class BoardHeader(QHeaderView):
         p.save()
         p.setRenderHint(QPainter.Antialiasing)
         p.setClipRect(rect)
-        p.fillRect(rect, QColor(c.surface))
         model = self.model()
         label = (model.headerData(col, Qt.Orientation.Horizontal) or "") if model is not None else ""
         box = QRectF(rect)
         if self.lanes and col >= 2:
-            role, _, window = label.partition("\n")
-            color = c.roles[(col - 2) % len(c.roles)]
-            half = box.height() / 2
-            pen_text(
-                p,
-                QRectF(box.left(), box.top(), box.width(), half),
-                role,
-                color,
-                13,
-                True,
-                Qt.AlignmentFlag.AlignCenter,
-            )
-            pen_text(
-                p,
-                QRectF(box.left(), box.top() + half, box.width(), half),
-                window,
-                c.muted,
-                10,
-                align=Qt.AlignmentFlag.AlignCenter,
-            )
+            color = member_color(label).name()
+            pen_text(p, box, label, color, 13, True, Qt.AlignmentFlag.AlignCenter)
         else:
             pen_text(p, box.adjusted(scale_font_size(12), 0, -4, 0), label, c.muted, 11, True)
         p.setPen(QColor(c.line))
         p.drawLine(rect.bottomLeft(), rect.bottomRight())
         p.restore()
+
+class ThinScrollBar(QScrollBar):
+    """细轨滚动条：平时一条细线，鼠标进入或拖动滑块时加粗变深。
+
+    完全自绘（不调父类 paintEvent）：QSS 的 :hover 改不了滑块厚度，
+    实测悬停前后像素完全一致。命中区域仍按 subControlRect 的整条宽/高算，
+    所以视觉细、点击不必精准对准。
+    """
+
+    def __init__(self, board, orientation, parent=None):
+        super().__init__(orientation, parent)
+        self.board = board
+        self._hovered = False
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        c = self.board.colors
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), c.surface_wash)
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        slider = self.style().subControlRect(QStyle.CC_ScrollBar, opt, QStyle.SC_ScrollBarSlider, self)
+        active = self._hovered or self.isSliderDown()
+        thick = 8 if active else 4
+        horizontal = self.orientation() == Qt.Orientation.Horizontal
+        if horizontal:
+            box = QRectF(slider.left(), (self.height() - thick) / 2, slider.width(), thick)
+        else:
+            box = QRectF((self.width() - thick) / 2, slider.top(), thick, slider.height())
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(c.muted if active else c.line))
+        p.drawRoundedRect(box, thick / 2, thick / 2)
+        p.end()
 
 class LaneView(QTableView):
     """泳道视图：单元格逐格裁剪，画不出跨行图形，处理时段条在这里叠加绘制。
@@ -129,6 +173,22 @@ class LaneView(QTableView):
     def __init__(self, board, parent=None):
         super().__init__(parent)
         self.board = board
+
+    def wheelEvent(self, event):
+        """Shift+滚轮或横向滚轮平移泳道，不必去瞄横滚动条。"""
+        bar = self.horizontalScrollBar()
+        delta = event.angleDelta()
+        if bar is None:
+            super().wheelEvent(event)
+            return
+        if delta.x() and abs(delta.x()) >= abs(delta.y()):
+            bar.setValue(bar.value() + delta.x())
+        elif delta.y() and event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            bar.setValue(bar.value() - delta.y())
+        else:
+            super().wheelEvent(event)
+            return
+        event.accept()
 
     def paintEvent(self, e):
         super().paintEvent(e)
@@ -145,7 +205,8 @@ class LaneView(QTableView):
         p = QPainter(viewport)
         p.setRenderHint(QPainter.Antialiasing)
         for col, left, size, top, bottom, _rows, ended in bands:
-            color = QColor(c.roles[(col - 2) % len(c.roles)])
+            name = model.name_at(col) if isinstance(model, FlowModel) else ""
+            color = member_color(name)
             wash, edge = QColor(color), QColor(color)
             wash.setAlpha(9)
             edge.setAlpha(150 if ended else 120)
@@ -251,7 +312,11 @@ class BoardDelegate(QStyledItemDelegate):
         p.setClipRect(option.rect)
         p.setRenderHint(QPainter.Antialiasing)
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
-        p.fillRect(box, QColor(c.selected if selected else c.surface))
+        if selected:
+            # 单元格不再铺满底色，半透明盘面由 viewport 背景提供；选中行叠一层淡高亮
+            highlight = QColor(c.selected)
+            highlight.setAlpha(170)
+            p.fillRect(box, highlight)
         if selected and col == 0:
             p.fillRect(box.adjusted(0, 5, 3 - box.width(), -5), QColor(c.roles[0]))
         if self.lanes:
@@ -296,7 +361,7 @@ class BoardDelegate(QStyledItemDelegate):
         if start == end:
             pill(p, x, mid, e.label, c.status.get(e.label, c.muted))
             return
-        color = QColor(c.roles[(start - 2) % len(c.roles)])
+        color = member_color(model.name_at(start))
         direction = 1 if start < end else -1
         y = mid - 4
         entry, exit_x = (box.left(), box.right()) if direction == 1 else (box.right(), box.left())

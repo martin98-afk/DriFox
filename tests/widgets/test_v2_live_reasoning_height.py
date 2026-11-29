@@ -62,7 +62,7 @@ def _build_skeleton_html() -> str:
     v._streaming = False
     v._v2_last = None
     v.page = lambda: page
-    v.setHtml = lambda html, url=None: captured.setdefault("html", html)
+    v._show_skeleton = lambda document: captured.setdefault("html", document.inline_html)
     v._doc_resize_quiet_timer = None
     v.ensure_transparent_composition = lambda: None
     v._load_skeleton()
@@ -157,6 +157,9 @@ def test_slice_reasoning_goes_to_tool_container_with_flag(monkeypatch):
     """
     v = _make_slice_viewer(monkeypatch, compact=True)
     blocks = [{"type": "reasoning", "content": "第一段思考。\n\n第二段思考。"}]
+    from app.widgets.render import render_message
+
+    v._v2_last = render_message(blocks, v._v2_render_ctx(), live_index=0)
     ok = v._emit_v2_live_slice(blocks, v._v2_render_ctx(), 0, "live:0", blocks[0]["content"], 8, True)
     assert ok is True
     assert v._page.js_calls, "切片未下发 JS"

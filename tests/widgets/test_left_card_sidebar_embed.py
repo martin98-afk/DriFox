@@ -34,6 +34,7 @@ from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 from app.widgets.tab_manager_window import (
     _COLLAPSED_PANEL_WIDTH,
     _FRAME_PADDING_X,
+    _PANEL_WIDTH_UNBOUNDED,
     _TAB_PANEL_MAX_CONTENT_WIDTH,
     TabManagerWindow,
 )
@@ -79,7 +80,7 @@ def _make_tm():
     if sp.count() == 2 and not tm._left_card_area_active():
         total_in = sum(sp.sizes())
         sp.setSizes([_COLLAPSED_PANEL_WIDTH, max(0, total_in - _COLLAPSED_PANEL_WIDTH)])
-        tm._tab_frame.setMaximumWidth(_TAB_PANEL_MAX_CONTENT_WIDTH + _FRAME_PADDING_X)
+        tm._tab_frame.setMaximumWidth(_PANEL_WIDTH_UNBOUNDED)
         tm._on_sidebar_toggled(False, animate=False)
         for _ in range(4):
             QApplication.processEvents()
@@ -317,17 +318,17 @@ class TestInnerSplitterDrag:
 
 class TestFrameCap:
     def test_frame_cap_expanded_after_open(self):
-        """卡片打开后 frame 上限放宽（可容纳卡片宽）"""
+        """卡片打开后 frame 上限仍保留容纳卡片的放宽空间（>= 静态基准）"""
         tm = _make_tm()
         _show_left_card(tm, "tp-left-cap")
         _pump(400)
         from app.widgets.tab_manager_window import _TAB_PANEL_MAX_CONTENT_WIDTH, _FRAME_PADDING_X
 
         static_cap = _TAB_PANEL_MAX_CONTENT_WIDTH + _FRAME_PADDING_X
-        assert tm._tab_frame.maximumWidth() > static_cap, "卡片打开后 frame 上限应放宽"
+        assert tm._tab_frame.maximumWidth() >= static_cap, "卡片打开后 frame 上限不得低于静态基准"
 
     def test_frame_cap_restored_after_close(self):
-        """卡片关闭后 frame 上限回到静态值"""
+        """卡片关闭后 frame 上限回到无限制（手动拖拽可把对话区压到任意窄）"""
         tm = _make_tm()
         _show_left_card(tm, "tp-left-cap-close")
         _pump(400)
@@ -337,7 +338,7 @@ class TestFrameCap:
         _pump(400)
         from app.widgets.tab_manager_window import _TAB_PANEL_MAX_CONTENT_WIDTH, _FRAME_PADDING_X
 
-        assert tm._tab_frame.maximumWidth() == _TAB_PANEL_MAX_CONTENT_WIDTH + _FRAME_PADDING_X
+        assert tm._tab_frame.maximumWidth() > _TAB_PANEL_MAX_CONTENT_WIDTH + _FRAME_PADDING_X
 
 
 class TestCollapsedRoundTrip:

@@ -66,3 +66,20 @@ def test_adaptive_dispatch_not_starved_on_boundaryless_stream(qapp):
     assert perform_calls["n"] >= 1, (
         "无边界快速流式 2s 内 _perform_update 零触发：自适应派发拍被 chunk 重启饿死"
     )
+
+
+def test_spaced_chunks_do_not_wait_an_extra_coalescing_interval(qtbot):
+    from app.widgets.markdown_block_viewer import MarkdownBlockViewer
+
+    viewer = MarkdownBlockViewer()
+    qtbot.addWidget(viewer)
+    viewer._last_render_ts = time.monotonic() - 1
+    viewer._lazy_markdown_cb = lambda: "第一批"
+    viewer._append_text_incremental("第一批")
+    assert viewer._incr_timer.interval() == 0
+    qtbot.waitUntil(lambda: viewer._md == "第一批")
+
+    viewer._lazy_markdown_cb = lambda: "第一批和第二批"
+    viewer._append_text_incremental("和第二批")
+    assert 0 < viewer._incr_timer.interval() <= 80
+    qtbot.waitUntil(lambda: viewer._md == "第一批和第二批")

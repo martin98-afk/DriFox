@@ -17,16 +17,35 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from loguru import logger
-from mcp import types as mcp_types
-from mcp.client.session import ClientSession
-from mcp.client.sse import sse_client
-from mcp.client.stdio import StdioServerParameters, stdio_client
-from mcp.client.streamable_http import streamablehttp_client
 
 from app.tools.result import ToolResult
+
+if TYPE_CHECKING:
+    from mcp import types as mcp_types
+    from mcp.client.session import ClientSession
+
+
+def __getattr__(name: str):
+    """兼容插件显式导入旧版透出的 SDK 名称，访问时才加载传输模块。"""
+    from importlib import import_module
+
+    modules = {
+        "mcp_types": ("mcp", "types"),
+        "ClientSession": ("mcp.client.session", "ClientSession"),
+        "StdioServerParameters": ("mcp.client.stdio", "StdioServerParameters"),
+        "stdio_client": ("mcp.client.stdio", "stdio_client"),
+        "sse_client": ("mcp.client.sse", "sse_client"),
+        "streamablehttp_client": ("mcp.client.streamable_http", "streamablehttp_client"),
+    }
+    if name not in modules:
+        raise AttributeError(name)
+    module, attr = modules[name]
+    value = getattr(import_module(module), attr)
+    globals()[name] = value
+    return value
 
 
 class MCPState:
@@ -427,9 +446,14 @@ def _resolve_plugin_paths(config: dict) -> dict:
         if p.parent.exists():
             plugin_root = p.parent
 
+    url = config.get("url", "")
+    if plugin_root is None and not (isinstance(url, str) and "${LOCAL_MCP}" in url):
+        fields = (url, *config.get("headers", {}).values())
+        if not any(isinstance(value, str) and "${env." in value for value in fields):
+            return config
+
     cfg = copy.deepcopy(config)
     # ${LOCAL_MCP}：宿主进程内 gateway 地址，端口 :0 运行时分配，连接前才确定
-    url = cfg.get("url", "")
     if isinstance(url, str) and "${LOCAL_MCP}" in url:
         from app.core.services.local_mcp_gateway import get_gateway
 
@@ -983,6 +1007,9 @@ class MCPClientManager:
             conn._ready_event.set()
             return
 
+        from mcp.client.session import ClientSession
+        from mcp.client.stdio import StdioServerParameters, stdio_client
+
         # 显式继承完整父进程环境（代理/证书/镜像源），否则 npx、uvx 常拉包失败
         params = StdioServerParameters(command=command, args=args, env=_build_stdio_env(env))
 
@@ -1015,6 +1042,9 @@ class MCPClientManager:
                     pass
 
     async def _lifespan_sse(self, conn: MCPServerConnection) -> None:
+        from mcp.client.session import ClientSession
+        from mcp.client.sse import sse_client
+
         url = conn.config.get("url", "")
         headers = conn.config.get("headers")
 
@@ -1028,6 +1058,9 @@ class MCPClientManager:
                 await conn._disconnect_event.wait()
 
     async def _lifespan_http(self, conn: MCPServerConnection) -> None:
+        from mcp.client.session import ClientSession
+        from mcp.client.streamable_http import streamablehttp_client
+
         url = conn.config.get("url", "")
         headers = conn.config.get("headers")
         # OAuth 型服务器：provider 内部持 token 并按需刷新/重授权，
@@ -1061,6 +1094,9 @@ class MCPClientManager:
         适用场景：服务器使用 --transport http 参数，启动后输出 URL 到 stdout
         （如 @brave/brave-search-mcp-server --transport http）
         """
+        from mcp.client.session import ClientSession
+        from mcp.client.streamable_http import streamablehttp_client
+
         command = conn.config.get("command", "")
         args = conn.config.get("args", [])
         env = conn.config.get("env")

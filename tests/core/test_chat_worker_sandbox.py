@@ -59,15 +59,19 @@ def test_command_tool_network_escalates():
     assert sandbox_check_tool("bash", {"command": "curl http://evil.com"}, _cfg()) == "confirm"
 
 
-def test_tools_in_returns_empty_on_registry_failure(monkeypatch):
-    # registry 不可用 → fail-open（空集 → 不拦）
+def test_worker_denies_on_registry_failure(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.core.workers.chat_worker import OpenAIChatWorker
     from app.tools import registry as registry_mod
 
     def _boom():
         raise RuntimeError("registry unavailable")
 
     monkeypatch.setattr(registry_mod.ToolRegistry, "get_instance", staticmethod(_boom))
-    assert sandbox._tools_in("文件写入") == frozenset()
+    monkeypatch.setattr(SandboxConfig, "_instance", _cfg())
+    worker = SimpleNamespace(tool_executor=SimpleNamespace(get_workdir=lambda: "."))
+    assert OpenAIChatWorker._sandbox_verdict(worker, "write", {"path": "x"}) == "deny"
 
 
 # ── 删除垃圾箱钩子（_backup_delete_targets：只看垃圾桶开关，与沙箱/删除审批无关）──
@@ -91,7 +95,7 @@ def _make_cfg(tmp_path, trash_enabled, sandbox=False, delete_approval=False):
 
 def test_backup_moves_target_when_trash_enabled(tmp_path, monkeypatch):
     """垃圾桶开启：删除目标 move 进垃圾箱（与沙箱/删除审批开关无关）"""
-    from app.utils import utils as utils_mod
+    from app.utils import app_paths as utils_mod
 
     victim = tmp_path / "gone.txt"
     victim.write_text("precious", encoding="utf-8")
@@ -111,7 +115,7 @@ def test_backup_moves_target_when_trash_enabled(tmp_path, monkeypatch):
 
 def test_backup_noop_when_trash_disabled(tmp_path, monkeypatch):
     """垃圾桶关闭：不保留，删除即真删（不产生垃圾箱目录）"""
-    from app.utils import utils as utils_mod
+    from app.utils import app_paths as utils_mod
 
     victim = tmp_path / "gone.txt"
     victim.write_text("precious", encoding="utf-8")
@@ -129,7 +133,7 @@ def test_backup_noop_when_trash_disabled(tmp_path, monkeypatch):
 
 def test_backup_ignores_exempt_paths(tmp_path, monkeypatch):
     """删除豁免路径内的目标不进垃圾箱（豁免 = 完全不干预）"""
-    from app.utils import utils as utils_mod
+    from app.utils import app_paths as utils_mod
 
     data_dir = tmp_path / "appdata"
     monkeypatch.setattr(utils_mod, "get_app_data_dir", lambda: data_dir)
@@ -147,7 +151,7 @@ def test_backup_ignores_exempt_paths(tmp_path, monkeypatch):
 
 
 def test_backup_ignores_non_command_tools(tmp_path, monkeypatch):
-    from app.utils import utils as utils_mod
+    from app.utils import app_paths as utils_mod
 
     data_dir = tmp_path / "appdata"
     monkeypatch.setattr(utils_mod, "get_app_data_dir", lambda: data_dir)

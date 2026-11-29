@@ -45,8 +45,25 @@ _MARK_RE = re.compile(r"^\[StartupMark\] (\S+) 耗时 (\d+)ms")
 
 # 阈值：当前实测（空载稳态）主进程 ~351MB、全树 ~406MB。
 # 留足余量 —— 宁松不紧，先立起来再收紧。可用环境变量覆盖。
-MAIN_BUDGET_MB = float(os.environ.get("DRIFOX_MEM_MAIN_BUDGET_MB", "800"))
-TREE_BUDGET_MB = float(os.environ.get("DRIFOX_MEM_TREE_BUDGET_MB", "1200"))
+# 阈值（按平台分档，来源=本仓库实测；口径见 footprint_mb 的 docstring）：
+# - macOS：主干 phys_footprint，历史基线 800MB/1200MB（保留原值）。
+# - Windows：主进程 private（psutil memory_full_info().private，Windows 的私有提交
+#   内存，不含共享 DLL 页）。本机空载实测基线约 714MB（leader 采集）/ 本轮驱动
+#   实测约 560-620MB（隔离数据目录、无外部实例），取 900MB 主进程（余量 ~26%）、
+#   1600MB 全树（含 QtWebEngineProcess 子进程）。直接套 macOS 的 800MB 会误红。
+# - 其它平台 1000MB/1500MB。
+_MAIN_DEFAULT_BY_PLATFORM = {"darwin": "800", "win32": "900"}
+_TREE_DEFAULT_BY_PLATFORM = {"darwin": "1200", "win32": "1600"}
+MAIN_BUDGET_MB = float(
+    os.environ.get(
+        "DRIFOX_MEM_MAIN_BUDGET_MB", _MAIN_DEFAULT_BY_PLATFORM.get(sys.platform, "1000")
+    )
+)
+TREE_BUDGET_MB = float(
+    os.environ.get(
+        "DRIFOX_MEM_TREE_BUDGET_MB", _TREE_DEFAULT_BY_PLATFORM.get(sys.platform, "1500")
+    )
+)
 
 STEADY_WAIT_S = float(os.environ.get("DRIFOX_MEM_STEADY_WAIT_S", "6"))
 TAIL_WINDOW_S = 1.5
@@ -74,26 +91,44 @@ def _load_libc():
 
 
 def footprint_mb(pid: int) -> float:
-    """指定进程的 phys_footprint（MB）；读取失败返回 0.0。"""
-    if sys.platform != "darwin":
-        return 0.0
+    """指定进程的内存占用（MB）；读取失败返回 0.0。
+
+    口径（跨平台，[T-007B]）：
+    - macOS：phys_footprint（proc_pid_rusage，原有口径，含压缩页）。
+    - Windows：psutil ``memory_full_info().private``（私有提交内存，不含共享
+      DLL 页；与进程管理器「提交大小」同族，比 RSS 更接近「本进程实际占用」）。
+    - 其它平台：``uss``，退化时用 ``rss``。
+    读取失败（进程消失/权限）返回 0.0，由调用方按样本有效性过滤。
+    """
+    if sys.platform == "darwin":
+        try:
+            lib = _load_libc()
+        except OSError:
+            return 0.0
+        buf = ctypes.create_string_buffer(_FP_BUF)
+        if lib.proc_pid_rusage(pid, _FP_FLAVOR, buf) != 0:
+            return 0.0
+        return ctypes.c_uint64.from_buffer(buf, _FP_OFFSET).value / 1048576.0
     try:
-        lib = _load_libc()
-    except OSError:
+        import psutil
+
+        info = psutil.Process(pid).memory_full_info()
+    except Exception:  # noqa: BLE001 - 进程消失/权限不足/psutil 缺失
         return 0.0
-    buf = ctypes.create_string_buffer(_FP_BUF)
-    if lib.proc_pid_rusage(pid, _FP_FLAVOR, buf) != 0:
-        return 0.0
-    return ctypes.c_uint64.from_buffer(buf, _FP_OFFSET).value / 1048576.0
+    for attr in ("private", "uss", "rss"):
+        value = getattr(info, attr, 0)
+        if value:
+            return float(value) / 1048576.0
+    return 0.0
 
 
 def _child_pids(pid: int) -> list[int]:
+    """直接子进程（原 ``pgrep -P``；Windows 无 pgrep）。"""
     try:
-        out = subprocess.run(
-            ["pgrep", "-P", str(pid)], capture_output=True, text=True, timeout=5
-        ).stdout
-        return [int(x) for x in out.split() if x.strip().isdigit()]
-    except (subprocess.SubprocessError, ValueError):
+        import psutil
+
+        return [c.pid for c in psutil.Process(pid).children(recursive=False)]
+    except Exception:  # noqa: BLE001
         return []
 
 
@@ -118,21 +153,40 @@ def tree_footprint_mb(pid: int) -> float:
 
 
 def _ancestor_pids(pid: int) -> set[int]:
+    """祖先链（原 ``ps -o ppid=``；Windows 无 ps）。"""
+    try:
+        import psutil
+    except ImportError:  # pragma: no cover
+        return set()
     out: set[int] = set()
     cur = pid
     for _ in range(32):
         try:
-            proc = subprocess.run(
-                ["ps", "-o", "ppid=", "-p", str(cur)],
-                capture_output=True, text=True, timeout=5,
-            )
-            ppid = int(proc.stdout.strip() or 0)
-        except (subprocess.SubprocessError, ValueError):
+            ppid = int(psutil.Process(cur).ppid())
+        except Exception:  # noqa: BLE001
             break
         if ppid <= 1 or ppid in out:
             break
         out.add(ppid)
         cur = ppid
+    return out
+
+
+def _entry_pids() -> list[int]:
+    """命令行含入口路径的进程（原 ``pgrep -f``；Windows 无 pgrep）。"""
+    try:
+        import psutil
+    except ImportError:  # pragma: no cover
+        return []
+    entry = str(_ENTRY)
+    out: list[int] = []
+    for proc in psutil.process_iter(["pid", "cmdline"]):
+        try:
+            cmdline = proc.info.get("cmdline") or []
+            if any(entry in str(part) for part in cmdline):
+                out.append(int(proc.info["pid"]))
+        except Exception:  # noqa: BLE001
+            continue
     return out
 
 
@@ -148,14 +202,7 @@ def _skip_if_env_dirty() -> None:
         )
     me = os.getpid()
     ancestors = _ancestor_pids(me)
-    try:
-        proc = subprocess.run(
-            ["pgrep", "-f", str(_ENTRY)], capture_output=True, text=True, timeout=10
-        )
-        candidates = [int(x) for x in proc.stdout.split() if x.strip().isdigit()]
-    except (subprocess.SubprocessError, ValueError):
-        candidates = []
-    others = [p for p in candidates if p != me and p not in ancestors]
+    others = [p for p in _entry_pids() if p != me and p not in ancestors]
     if others:
         msg = f"{len(others)} 个 main.py 实例残留: {others[:5]}"
         if os.environ.get("DRIFOX_PERF_STRICT_ENV") == "1":
@@ -167,11 +214,9 @@ def _stop_child(proc: "subprocess.Popen[str]") -> None:
     """收尾被测子进程；失败静默（不让测试因清理失败而报错）。"""
     if proc.poll() is not None:
         return
-    import signal as _signal
-
-    for sig in (_signal.SIGTERM, _signal.SIGKILL):
+    for stop in (proc.terminate, proc.kill):
         try:
-            proc.send_signal(sig)
+            stop()
         except (ProcessLookupError, OSError):
             return
         try:
@@ -179,6 +224,20 @@ def _stop_child(proc: "subprocess.Popen[str]") -> None:
             return
         except subprocess.TimeoutExpired:
             continue
+
+
+def _require_footprint_backend() -> None:
+    """测量后端可用性检查：macOS 走 libSystem，其它平台走 psutil。"""
+    if sys.platform == "darwin":
+        try:
+            _load_libc()
+        except OSError:
+            pytest.skip("macOS libSystem 不可用：无法读取 phys_footprint")
+        return
+    try:
+        import psutil  # noqa: F401
+    except ImportError:  # pragma: no cover
+        pytest.skip("psutil 未安装：跨平台内存测量不可用")
 
 
 class _Sampler(threading.Thread):
@@ -266,8 +325,7 @@ def _measure_idle() -> tuple[float, float, list[tuple[float, float, float]]]:
 
 def test_idle_main_process_within_budget() -> None:
     """空载启动稳态：主进程 phys_footprint 必须低于上限（默认 800MB）。"""
-    if sys.platform != "darwin":
-        pytest.skip("phys_footprint 仅 macOS 可用")
+    _require_footprint_backend()
     _skip_if_env_dirty()
 
     main_steady, tree_steady, samples = _measure_idle()
@@ -288,8 +346,7 @@ def test_idle_main_process_within_budget() -> None:
 
 def test_idle_tree_within_budget() -> None:
     """空载启动稳态：主进程 + 全部子进程（renderer 等）合计必须低于上限（默认 1200MB）。"""
-    if sys.platform != "darwin":
-        pytest.skip("phys_footprint 仅 macOS 可用")
+    _require_footprint_backend()
     _skip_if_env_dirty()
 
     main_steady, tree_steady, samples = _measure_idle()

@@ -137,3 +137,38 @@ def test_glob_double_star_cross_level(glob_impl, tree_env):
     r = _exec(glob_impl, root, "**/*.txt", ".")
     got = _norm_result(r, root)
     assert "sub/c.txt" in got, f"** 未跨层级匹配: {got}"
+
+
+def test_glob_and_list_round_trip_all_pages(glob_impl, tmp_path):
+    from importlib import import_module
+    ft = import_module("plugins.system-core.tools.file_tools")
+    for name in ["b.py", "A.py", "a1.py", "c.py"]:
+        (tmp_path / name).touch()
+    (tmp_path / "node_modules").mkdir()
+    (tmp_path / "node_modules" / "ignored.py").touch()
+    ctx = {"workdir": str(tmp_path)}
+    for tool, args, expected in [
+        (glob_impl, {"pattern": "**/*.py"}, ["A.py", "a1.py", "b.py", "c.py"]),
+        (ft._list_impl, {}, ["[DIR] node_modules", "A.py", "a1.py", "b.py", "c.py"]),
+    ]:
+        seen = []
+        while True:
+            result = tool(ctx, **args, offset=len(seen), limit=2)
+            header, *rows = result.content.splitlines()
+            seen.extend(rows)
+            if "has_more=false" in header:
+                break
+            assert f"next_offset={len(seen)}" in header
+        assert seen == expected
+        assert not tool(ctx, **args, offset=-1).success
+
+
+def test_scan_repo_honors_depth_and_overflow(tree_env):
+    from importlib import import_module
+    ft = import_module("plugins.system-core.tools.file_tools")
+    ctx = {"workdir": str(tree_env)}
+    assert "sub/deep/d.py" not in ft._scan_repo_impl(ctx, max_depth=2).content
+    assert "sub/deep/d.py" in ft._scan_repo_impl(ctx, max_depth=3).content
+    assert len(ft._scan_repo_impl(ctx, max_depth=0).content.splitlines()) == 1
+    page = ft._scan_repo_impl(ctx, max_entries=2).content.splitlines()
+    assert len(page) == 4 and "max_entries" in page[-1]

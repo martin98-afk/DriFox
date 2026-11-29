@@ -377,3 +377,27 @@ def test_tail_refresh_renders_only_unsliced_tail(monkeypatch):
     tail_arg = js[js.index("_v2LiveTailHtml") :]
     assert "第一段标记内容" not in tail_arg, "已切片前缀不得进入 live 尾"
     assert "echart-" not in tail_arg, "已渲染图表不得在 live 尾重复"
+
+
+def test_tool_completion_and_live_slice_arrive_together(monkeypatch):
+    text = _long_paragraph(900)
+    blocks = [
+        {"type": "tool_streaming", "name": "read", "tool_call_id": "t1", "preview": "old"},
+        {"type": "text", "text": text},
+    ]
+    viewer = _make_viewer(monkeypatch, blocks)
+    assert viewer._perform_update_v2()
+    viewer._page.js_calls.clear()
+    blocks[0] = {
+        "type": "tool_result", "name": "read", "tool_call_id": "t1",
+        "arguments": {"file_path": "finished-result.py"}, "result": "ok",
+    }
+    blocks[1]["text"] += "\n\n next"
+    assert viewer._perform_update_v2()
+    js = _all_js(viewer)
+    assert "patchBlocks" in js and "finished-result" in js
+    assert "_v2LiveSplit(" not in js
+    viewer._page.js_calls.clear()
+    blocks[1]["text"] += "\n\n last"
+    assert viewer._perform_update_v2()
+    assert "_v2LiveSplit(" in _all_js(viewer)

@@ -1,14 +1,22 @@
 """消息卡片在首次差异、重试及切换可见状态时的行为。"""
 
-from PyQt5.QtCore import Qt
+import pytest
+from PyQt5.QtCore import QCoreApplication, QEvent, Qt
 from PyQt5.QtWidgets import QLabel
 
 from app.widgets.message_card import MessageCard, _stream_boundary_tail
 
 
-def test_file_diff_controls_created_once(qtbot):
-    card = MessageCard("assistant")
-    qtbot.addWidget(card)
+@pytest.fixture
+def card(qtbot):
+    widget = MessageCard("assistant")
+    qtbot.addWidget(widget)
+    yield widget
+    # qtbot 已请求 deleteLater，保留 Python 包装对象到该卡的原生控件完成销毁。
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
+def test_file_diff_controls_created_once(card):
     card.set_diff_stats()
     assert card._footer_diff_stats_label is None
 
@@ -26,9 +34,7 @@ def test_file_diff_controls_created_once(qtbot):
     assert [p.text() for p in parts] == ["1 文件 ", "", "", "-7"]
 
 
-def test_retry_and_error_share_one_status_bar(qtbot):
-    card = MessageCard("assistant")
-    qtbot.addWidget(card)
+def test_retry_and_error_share_one_status_bar(card):
     card.set_error_state(False)
     assert card._retry_status_widget is None
     card.set_error_state(True, "连接失败")
@@ -42,9 +48,7 @@ def test_retry_and_error_share_one_status_bar(qtbot):
     assert bar.isHidden()
 
 
-def test_stream_animation_tracks_visibility(qtbot):
-    card = MessageCard("assistant")
-    qtbot.addWidget(card)
+def test_stream_animation_tracks_visibility(card):
     card.start_streaming_anim()
     assert not card._anim_timer.isActive()
     card.show()
@@ -67,9 +71,7 @@ def test_boundary_tail_spans_committed_text_and_fragments():
         assert _stream_boundary_tail({"text": text, "_pend": parts}) == (text + "".join(parts))[-128:]
 
 
-def test_options_and_resize_placeholder_follow_body_after_retry(qtbot):
-    card = MessageCard("assistant")
-    qtbot.addWidget(card)
+def test_options_and_resize_placeholder_follow_body_after_retry(qtbot, card):
     card.set_error_state(True, "连接失败")
     assert "resize_placeholder" not in vars(card)
     assert "options_widget" not in vars(card)

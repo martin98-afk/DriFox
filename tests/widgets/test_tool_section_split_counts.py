@@ -148,3 +148,93 @@ def test_qt_renderer_empty_hides_pill(qapp):
     section = ToolSectionWidget()
     section.reconcile([], streaming=False)
     assert section._separator._extra.text() == ""
+
+
+def test_plain_viewer_creates_section_when_first_activity_arrives(qtbot):
+    from app.widgets.markdown_block_viewer import MarkdownBlockViewer, ToolSectionWidget, _DOCK_LOG_MAX
+
+    viewer = MarkdownBlockViewer()
+    qtbot.addWidget(viewer)
+    viewer.set_markdown("正文先到。")
+    viewer._sync_streaming_dock(True)
+    assert viewer.findChild(ToolSectionWidget) is None
+    viewer.set_markdown("正文先到。\n\n<think>再检查文件</think>")
+    section = viewer.findChild(ToolSectionWidget)
+    assert section is not None and viewer.layout().indexOf(section) == 0
+    assert section._cards_scroll.maximumHeight() == _DOCK_LOG_MAX
+    assert not section._collapsed
+    viewer.finish_streaming()
+    assert section._collapsed
+    viewer.set_markdown("只有正文。")
+    assert section.isHidden()
+
+
+def test_first_tool_after_finish_uses_collapsed_section(qtbot):
+    from app.widgets.markdown_block_viewer import MarkdownBlockViewer, ToolSectionWidget
+
+    viewer = MarkdownBlockViewer()
+    qtbot.addWidget(viewer)
+    viewer._sync_streaming_dock(True)
+    viewer.finish_streaming()
+    assert viewer.findChild(ToolSectionWidget) is None
+    viewer.set_markdown("正文\n\n<tool>\nname: read\nresult: ok\n</tool>")
+    section = viewer.findChild(ToolSectionWidget)
+    assert section is not None and section._collapsed
+    assert section._separator._extra.text() == "1 次操作"
+
+
+def test_native_progress_is_visible_and_retains_reading_position(qtbot):
+    from app.widgets.markdown_block_viewer import MarkdownBlockViewer, ToolProgressRow
+
+    viewer = MarkdownBlockViewer()
+    qtbot.addWidget(viewer)
+    viewer.resize(640, 580)
+    viewer.show()
+    viewer._sync_streaming_dock(True)
+    rows = [
+        dict(type="tool_streaming", name="read", tool_call_id=str(i), preview=f"读取 {i}.txt 中",
+             completed=False, char_count=12, add_lines=0, del_lines=0)
+        for i in range(22)
+    ]
+
+    def render(count):
+        viewer.set_tool_progress_blocks(rows[:count])
+        viewer.set_markdown("<think>检查</think>")
+
+    render(1)
+    first = viewer.findChild(ToolProgressRow)
+    qtbot.waitUntil(lambda: not first.visibleRegion().isEmpty())
+    section = viewer._tool_section
+    bar = section._cards_scroll.verticalScrollBar()
+    assert bar.maximum() == 0
+    render(20)
+    qtbot.waitUntil(lambda: bar.maximum() > 50 and bar.value() == bar.maximum())
+    bar.setValue(16)
+    render(21)
+    previous = bar.maximum()
+    render(22)
+    qtbot.waitUntil(lambda: bar.maximum() > previous)
+    assert bar.value() == 16
+    section.toggle()
+    section.toggle()
+    viewer.finish_streaming()
+    assert not section._collapsed
+
+
+def test_collapsed_diff_builds_latest_details_on_first_open(qtbot):
+    from app.widgets.markdown_block_viewer import DiffViewWidget, ToolCardWidget, _block_key
+
+    block = dict(type="tool", name="edit", cn_name="编辑", args_raw='{"path":"note.txt"}',
+                 result="ok", diff="+first", closed=True, success=True)
+    card = ToolCardWidget(block)
+    qtbot.addWidget(card)
+    updated = dict(block, diff="+second", success=False)
+    assert _block_key(block) != _block_key(updated)
+    card.update_content(updated)
+    assert card.findChild(DiffViewWidget) is None
+    card.toggle()
+    detail = card.findChild(DiffViewWidget)
+    assert detail.toPlainText() == "+second"
+    card.toggle()
+    card.toggle()
+    assert card.findChildren(DiffViewWidget) == [detail]

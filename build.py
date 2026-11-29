@@ -4,9 +4,6 @@ import platform
 import shutil
 from pathlib import Path
 
-import PyInstaller.__main__
-from PyInstaller.utils.hooks import collect_submodules
-
 # 1. 基础路径配置
 base_dir = os.path.dirname(os.path.abspath(__file__))
 extra_modules = [
@@ -162,27 +159,8 @@ elif platform.system() == "Linux":
     to_remove = to_remove_common + to_remove_linux
 else:
     to_remove = to_remove_common + to_remove_windows
-# 2. 图标选择 (跨平台)
-icon_arg = None
-if platform.system() == "Windows":
-    icon_path = Path(base_dir) / "icons" / "drifox.ico"
-    if icon_path.exists():
-        icon_arg = f"--icon={icon_path}"
-elif platform.system() == "Darwin":
-    icon_path = Path(base_dir) / "icons" / "drifox.ico"
-    if icon_path.exists():
-        icon_arg = f"--icon={icon_path}"
-# Linux: PyInstaller 默认无图标，也可使用 PNG 图标；当前跳过
-
 # 需显式声明的隐藏导入（因 importlib.import_module() 动态加载而无法被 PyInstaller 自动检测）
 _hidden_imports = [
-    # app.core 全量子模块：PEP 562 懒加载（__getattr__ + importlib.import_module 动态字符串导入），
-    # PyInstaller 静态分析无法发现。collect_submodules 一次性收集，后续新增懒加载模块也自动覆盖。
-    *collect_submodules("app.core"),
-    # app.plugins 全量子模块：sdk.py 懒加载映射（如 sdk_tool_registry）为字符串引用，
-    # PyInstaller 分析不到，漏打会导致 agent_trace UI / assistant_hub 工具注册 /
-    # system-context tier 加载失败（No module named 'app.plugins.sdk_tool_registry'）
-    *collect_submodules("app.plugins"),
     # gateway adapter 模块（也是 importlib.import_module 动态加载）
     "app.gateway.adapters.wecom",
     "app.gateway.adapters.dingtalk",
@@ -197,6 +175,9 @@ _hidden_imports = [
     # 插件 SDK（app/plugins/sdk.py）：仅被插件源文件 import，主代码零静态引用，
     # PyInstaller 分析不到，漏打会导致 system-transports/stream-sinks 加载失败
     "app.plugins.sdk",
+    # 工作台终端插件动态加载 Qt 通道和平台 PTY。
+    "PyQt5.QtWebChannel",
+    *(["winpty"] if platform.system() == "Windows" else ["pty", "termios"]),
     # system 插件引用的第三方包
     "html2text",
     "bs4",
@@ -223,11 +204,9 @@ _hidden_imports = [
 # 不打进主程序，运行时靠插件 sys.path 注入加载
 _exclude_modules = [
     "codegraph",
-    "click",
     "pynput",
     "mss",
     "six",
-    "colorama",
     # 开发/测试工具：仅 dev 依赖组安装，运行时零引用（诊断工具走系统 PATH 的
     # 外部可执行文件，不走这些包）。不排会被 PyInstaller 收进 _internal，
     # 实测曾把 mypy（0.74MB，black 经 mypy_extensions 连带）打进发行包。
@@ -250,48 +229,21 @@ if platform.system() == "Windows":
     # pywin32 的 COM 浏览器会带入 PythonWin 及其 MFC 依赖。
     _exclude_modules.append("win32ui")
 
-# 3. 构造参数列表
-params = [
-    "main.py",
-    "--onedir",
-    "--windowed",
-    "--name=Drifox",  # 直接指定名称，省去后期改名麻烦
-    # 数据文件包含
-    f"--add-data=plugins{os.pathsep}plugins",
-    # mermaid vendor：polyfill 无 CDN 降级（Chromium 83 必需），mermaid 降级 jsdelivr 国内不稳
-    f"--add-data=app/resources/web/vendor/chromium83-polyfill.js{os.pathsep}app/resources/web/vendor",
-    f"--add-data=app/resources/web/vendor/mermaid.min.js{os.pathsep}app/resources/web/vendor",
-    # ECharts vendor：懒加载本地优先、缺失才降级 CDN。macOS 打包版漏打这两个文件
-    # → 离线/网络受限时容器永久停在 400px 空框（wordcloud 须随本体一起进包）。
-    f"--add-data=app/resources/web/vendor/echarts.min.js{os.pathsep}app/resources/web/vendor",
-    f"--add-data=app/resources/web/vendor/echarts-wordcloud.min.js{os.pathsep}app/resources/web/vendor",
-    # KaTeX 公式渲染 vendor：整目录收集（js + css + fonts/，css 相对路径引字体）
-    f"--add-data=app/resources/web/vendor/katex{os.pathsep}app/resources/web/vendor/katex",
-    # 隐藏导入：gateway adapter 模块（importlib.import_module 动态加载，PyInstaller 无法自动发现）
-    *[f"--hidden-import={m}" for m in _hidden_imports],
-    # 排除插件自包含依赖（由插件 deps/ 目录运行时提供）
-    *[f"--exclude-module={m}" for m in _exclude_modules],
+def hidden_imports():
+    # 收集由插件和核心懒加载的子模块。
+    from PyInstaller.utils.hooks import collect_submodules
+
+    return collect_submodules("app.core") + collect_submodules("app.plugins") + _hidden_imports
+
+
+vendor_dir = "app/resources/web/vendor"
+bundle_data = [
+    ("plugins", "plugins"),
+    *((f"{vendor_dir}/{name}", vendor_dir) for name in (
+        "chromium83-polyfill.js", "mermaid.min.js", "echarts.min.js", "echarts-wordcloud.min.js",
+    )),
+    (f"{vendor_dir}/katex", f"{vendor_dir}/katex"),
 ]
-
-if icon_arg:
-    params.append(icon_arg)
-
-# macOS: 指定单一架构，避免 universal2 体积膨胀
-if platform.system() == "Darwin":
-    arch = os.environ.get("PYINSTALLER_ARCH", "").strip() or platform.machine()
-    # PyInstaller 期望的值一般是 "arm64" 或 "x86_64"
-    if arch not in ("arm64", "x86_64"):
-        arch = "arm64"
-    params.append(f"--target-arch={arch}")
-
-
-# 运行时配置
-params.extend(
-    [
-        "--clean",
-        "--noconfirm",
-    ]
-)
 
 
 def _cleanup_targets(dist_path):
@@ -446,10 +398,12 @@ def post_build_cleanup(dist_path):
 
 
 if __name__ == "__main__":
+    import PyInstaller.__main__
+
     print("[Build] Starting PyInstaller build for Drifox...")
 
     # 执行打包
-    PyInstaller.__main__.run(params)
+    PyInstaller.__main__.run([str(Path(base_dir) / "Drifox-release.spec"), "--clean", "--noconfirm"])
 
     # 4. 后置处理
     dist_final = os.path.join("dist", "Drifox")

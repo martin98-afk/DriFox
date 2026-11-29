@@ -36,9 +36,10 @@ class BlockCache:
         self.hits = 0
         self.misses = 0
 
-    def get(self, key: str) -> BlockRender | None:
+    def get(self, key: str, *, expected_key: str | None = None) -> BlockRender | None:
+        """同一个工具调用可替换旧版本，只有渲染指纹一致才能复用。"""
         item = self._items.get(key)
-        if item is None:
+        if item is None or (expected_key is not None and item.key != expected_key):
             self.misses += 1
             return None
         self._items.move_to_end(key)

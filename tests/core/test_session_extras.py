@@ -443,7 +443,8 @@ def test_reload_then_group_preserves_tool_args_for_render(store):
         )
 
 
-def test_reload_then_append_save_preserves_tool_args(store):
+@pytest.mark.parametrize("source", ["messages", "indexed", "unindexed"])
+def test_reload_then_append_save_preserves_tool_args(store, source):
     """回归（2026-09-12 工具完成框描述全空且不可逆）：
 
     get_session_messages 返回轻量 blob（_x_idx、无 arguments）→ 加载历史
@@ -478,12 +479,15 @@ def test_reload_then_append_save_preserves_tool_args(store):
 
     # 模拟加载历史会话：get_session_messages 返回轻量形态（修复前）或全量（修复后）
     hm = HistoryManager()
-    try:
-        hm._session_store = store
-        hm._use_sqlite = True
+    hm._session_store = store
+    hm._use_sqlite = True
+    hm._history_sessions = store.get_sessions_lightweight() if source == "indexed" else []
+    if source == "messages":
         loaded = hm.get_session_messages("sa")
-    finally:
-        pass
+    else:
+        loaded = hm.get_session_by_session_id("sa", cache_messages=False)["messages"]
+        assert all(not row.get("messages") for row in hm._history_sessions)
+        assert loaded[0]["content"] == "q0"
 
     # 断言 1：加载进内存的消息必须是全量（历史 tool 消息带 arguments）
     tool_args = [m.get("arguments") for m in loaded if m.get("role") == "tool"]

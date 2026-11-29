@@ -1,12 +1,69 @@
 ## 未发布
 
-- 历史问题刻度贴齐对话面板左边界，宽屏利用左侧留白，窄屏收为贴边浮层，正文沿用完整可用宽度。长会话按固定区段导航，滚轮可在区段内逐问预览。悬停时，短线平滑伸展，旁边显示该问题和本轮回复摘要。点击可跳回原文，预览右上角的书签可标记常回看的问题。
-- 助手记忆工具按作用域校验写入模式。项目笔记支持追加和整体替换，全局条目支持按 ID 阅读、修改和删除。批量整理先依次验证全部操作，再一次提交。
-- 会话开始时，全局记忆在分区内优先展示置顶和最近更新的条目，项目笔记按完整章节或自然段取舍。日常写入只追加事件日志，显式压缩支持按设备归档。
 
-## [v0.7.7] - 2026-11-28 (重新发布 #6)
+## [v0.7.8] - 2026-11-29
 
-自 v0.7.6 以来的变更 | 提交数：71 · 文件变更：667 · +42718/-20481 | 贡献者：dingma, martin98-afk, drifox-bot
+自 v0.7.7 以来的变更 | 提交数：58 · 文件变更：320 · +19468/-6312 | 贡献者：dingma, drifox-bot, martin98-afk
+
+### ✨ 新功能 (New Features)
+
+- **工作台终端插件** (`plugins/terminal/`): 内置终端，工作台「终端」页签或 `/terminal` 打开，首个终端从项目工作目录启动（Windows 优先 PowerShell 7，其次 Windows PowerShell / cmd；macOS/Linux 用 `$SHELL`）。多终端并存，各自保留当前目录、环境变量与滚动记录；右键复制粘贴、点右侧轨道跳转历史、切页签或收起工作台不中断命令；shell 名称可展开会话菜单；页面与 xterm.js 5.3.0 / fit 0.8.0 离线随包（MIT 许可附于 `web/vendor/`）。
+- **回合快照与回合变更** (`app/core/tools/turn_snapshot.py` · `plugins/worktree-manager/ui/turn_changes.py`): 用独立 git index 记录每个回合的工作树改动，工作目录卡新增「回合变更」入口，可预览并恢复选中文件。
+- **差异审阅页** (`app/widgets/diff_review_tab.py` · `app/utils/diff_review_html.py`): 聊天会话内的临时差异审阅页，草稿与会话切换时正确回收。
+- **Agent Trace 输入检查器** (`plugins/agent_trace/ui/request_inspector.py` · `field_inspector.py` · `inspector_tabs.py`): 发送前查看模型输入的目录与字段正文；三套 transport 增加 `supports_input_capture`，经 `request_observer` 上报请求数据。
+- **单轮 CLI** (`app/cli_oneshot.py` · `app/cli.py`): 复用桌面聊天引擎的工具与会话格式，支持 `--output-schema` 做 JSON Schema 校验。
+- **项目托盘** (`app/widgets/project_tray.py` · `app/widgets/render/web_skeleton.py`): 空会话输入框上沿的项目/分支栏，支持过滤与面板展开；标题栏、输入卡与托盘改由同一套布局管理。
+- **点击焦点守卫** (`app/utils/click_focus_guard.py`): 统一接管按钮的鼠标焦点（FocusIn 释放鼠标焦点、保留 Tab 焦点），不再逐控件打补丁。
+- **Windows 文件访问权限** (`app/widgets/cards/settings/security_center_card.py` · `app/tools/sandbox.py`): 安全中心新增内置文件工具写入权限（只读 / 仅工作区可写 / 当前用户权限）；沙箱在注册表读取失败时改为拒绝操作。
+- **团队任务板** (`plugins/team-board/ui/board.py`): 表格与详情合并为一张圆角卡片，详情默认折叠、双击行展开、可关闭；视口透明让半透明底板透出；细滚动条悬停加粗，Shift+滚轮 / 横向滚轮平移泳道；泳道配色统一、隐藏窗口 id、邮件历史自动加载、刷新后保留横向滚动；任务状态筛选右对齐。
+
+### 🐛 问题修复 (Bug Fixes)
+
+- **切换会话标签闪白** (`app/main_widget.py` · `app/widgets/anim_background.py`): 淡出过程保留页面透明区域，主题背景图持续可见。
+- **安全中心标签配色** (`app/widgets/cards/settings/security_center_card.py`): `sciTitle` / `sciEntry` / `sciHint` 配色提到卡级 QSS，进程限额三行与审批四行不再依赖行容器逐个套 `_row_qss`；此前深色主题下这些标签是黑字，几乎不可读。
+- **附件与正文之间多一截空白** (`app/widgets/flow_layout.py`): `sizeHint` 宽度改为上次布局宽度，与按该宽度算出的高度自洽。此前上报「最宽单项」，外层 `QWidget::sizeHint` 用窄宽重算 `heightForWidth`，每多一个附件就算成多一行。
+- **附件栏闪烁** (`app/main_widget.py` · `app/widgets/bottom_input_area.py`): 附件栏改为增量渲染，已有 chip 是目标序列前缀时只追加尾部；超过渲染上限后复用同一枚溢出 chip 就地 `set_counts`，不再每次全删全建。
+- **长会话滚动白块** (`app/widgets/history_span.py` · `message_card.py` · `card_viewers.py`): 滑块经过未挂载消息时直接绘制视口内文字摘录；摘录背景与字体随即时状态更新，切换 web 内容后正确还原。
+- **WebView 复用闪烁** (`app/widgets/message_card.py` · WebViewPool): 释放前先隐藏 viewer，空闲超时延长到 180 秒并清理过期实例。
+- **终端首屏 fit** (`plugins/terminal/ui/page.py` · `web/terminal.js`): 按含内边距的内容盒计算网格，替代 FitAddon；`ResizeObserver` 的 fit 去抖，拖动分隔条不再反复回流。
+- **工具结果持久化** (`ToolResultPersister`): 命令失败时按阈值记日志并生成预览，不再静默丢弃。
+- **分享历史重复加载** (`plugins/share-history/ui/cards.py`): `records.json` 加签名比对，避免无谓重载。
+
+### ⚡ 性能优化 (Performance)
+
+- **历史首屏** (`app/main_widget.py` · `HistoryManager`): `get_user_round_ranges` / `group_messages_for_display` 合并快路径，显示会话时复用已备好的历史快照；滚动条按 damage 局部坐标绘制，避免巨大 damage rect。
+- **历史恢复批处理** (`app/widgets/ui_helpers.py` · `RestoredHistoryBatches`): 历史消息分批恢复，减少一次性构建开销。
+- **主题检测与批量 JSON** (`app/widgets/ui_helpers.py` · `CodeWebViewer`): 主题探测与 JSON 批处理合并到一次扫描。
+- **动画背景** (`app/widgets/anim_background.py`): 只拷贝必要像素，显隐切换时立即停止预取。
+- **diff 统计后台化**：统计移出主线程，退出时清理 WebViewPool。
+- **模型目录同步**：滚动期间降低内存占用与 HTTP 响应开销。
+- 新增 `benchmarks/bench_tool_exec.py`、`tests/ui/test_history_first_paint.py`、`tests/ui/test_history_idle_cpu.py`、`tests/ui/test_scroll_frame_pacing.py` 与 `docs/perf/perf-ledger.md` 基线。
+
+### ♻️ 代码重构 (Refactoring)
+
+- **消息布局** (`app/widgets/modules/chat_area_module.py` · `ChatMessageLayout`): 消息与输入区布局契约统一。
+- **文件工具** (`plugins/system-core/tools/file_tools.py` · `plugins/assistant_hub/tools/tool_search_tools.py`): `list` / `glob` 支持 offset/limit 分页，`webfetch` 支持页面缓存与 offset 续读，工具检索同步优化。
+- **输入区容器** (`app/widgets/project_tray.py` · `ComposerTray`): 项目、队列消息与撤销提示收进同一容器；队列消息卡改用滚动区，撤销删除卡交互对齐。
+- **标题栏与工作台** (`app/widgets/`): 标题栏会话栏改为 QWidget；`WorkbenchPanel.open_card_tab` 支持自定义页签关闭回调。
+- **Web 骨架** (`app/widgets/render/web_skeleton.py`): 骨架脚本随模板缓存与使用它的页面共用生命周期。
+- **沙箱与 CLI** (`app/tools/sandbox.py` · `app/cli.py`): 错误处理与提示统一。
+
+### 📚 文档 (Documentation)
+
+- **drifox-help 技能** (`plugins/system-skills/skills/drifox-help/`): 新增 SKILL 正文与 cli / customization / harness / mcp / models / sessions / teams 七篇参考。
+- **drifox-dev 技能** (`plugins/system-skills/skills/drifox-dev/`): 新增窗口调试指南与 `scripts/record_ui.py` 帧采集脚本。
+- **插件开发文档** (`docs/plugins/coding-tools.md`): 新增编码类工具接入说明。
+
+### 🔧 其他 (Chores & Build)
+
+- 构建：新增 `Drifox-release.spec` 发行打包 spec。
+- 依赖：msgspec 0.23.0、jsonschema 进包。
+- 测试：新增 schema 角色裁剪、团队邮件裁剪、token 用量缓存字段、工具结果硬上限、`glob` 多模式去重、diff 审阅页生命周期、终端工作台、欢迎页布局、点击焦点守卫、FlowLayout 尺寸自洽等用例。
+- 插件市场索引自动重生成（`marketplace.json`，CI）。
+
+## [v0.7.7] - 2026-11-28 (重新发布 #7)
+
+自 v0.7.6 以来的变更 | 提交数：85 · 文件变更：675 · +42867/-19635 | 贡献者：dingma, martin98-afk, drifox-bot
 
 ### ✨ 新功能 (New Features)
 
@@ -161,6 +218,38 @@
 ### 🔧 其他 (Chores & Build) (重新发布 #6 追加)
 
 - 重新发布 #6：纳入 2026-11-28 22:55~2026-11-29 00:44 的 7 个提交（26 文件 / +1447-412），重建 tag 与 Release。
+
+### ✨ 新功能 (New Features) (重新发布 #7 追加)
+
+- **问题刻度导航** (`app/widgets/question_edge_navigator.py`): 刻度贴齐对话面板左边界，宽屏利用左侧留白、窄屏收为贴边浮层，正文沿用完整可用宽度；长会话按固定区段导航，滚轮可在区段内逐问预览，悬停时短线平滑伸展并显示该问题与本轮回复摘要；点击跳回原文，预览右上角书签可标记常回看的问题。
+- **记忆工具作用域校验** (`app/core/conversation/memory_manager.py` · `app/core/infra/memory_governor.py`): 写入按作用域校验模式——项目笔记支持追加与整体替换，全局条目支持按 ID 阅读、修改与删除，批量整理先全量校验再一次提交。
+- **全局记忆展示顺序** (`app/core/conversation/memory_manager.py`): 会话开始时全局记忆在分区内优先展示置顶与最近更新条目，项目笔记按完整章节或自然段取舍；日常写入只追加事件日志，显式压缩支持按设备归档。
+- **问题刻度点击与日志** (`app/widgets/question_edge_navigator.py` · `tests/widgets/test_question_edge_jump_recovery.py`): 点击处理补交互日志，新增问题批量导航与结构同步的鲁棒性用例。
+- **README 团队任务板** (`README.md`): 团队任务板章节重写，明确任务指派、认领与进度上报的操作方式。
+
+### 🐛 问题修复 (Bug Fixes) (重新发布 #7 追加)
+
+- **多实例同步模型串味** (`app/main_widget.py` · `app/plugins/capabilities/providers/ui_core.py` · `app/widgets/modules/bottom_toolbar_module.py` · `tests/widgets/test_model_selection_isolation.py`): 双实例同步配置时，已打开的聊天标签页与团队成员不再意外切换服务商或模型；新增选择隔离回归用例，模型跟随语义用例同步修正。
+
+### ♻️ 代码重构 (Refactoring) (重新发布 #7 追加)
+
+- **对话区宽度下限统一** (`app/main_widget.py` · `app/widgets/modules/chat_area_module.py` · `app/widgets/tab_manager_window.py` · `app/widgets/workbench_panel.py`): 对话滚动区改为 `setMinimumSize(1, 1)`，与 ChatAreaModule 同口径；移除按「窗口总宽 − 左 dock 最小需求」在 320/0 之间切换的 resizeEvent 逻辑与 `dockSplitter` 查找缓存，中间窗格锁 1px，拖动分割条不再出现下限跳变与回弹。
+- **侧栏面板宽度常量** (`app/widgets/tab_manager_window.py`): 左边栏宽度常量与 docstring 对齐。
+
+### ⚡ 性能优化 (Performance) (重新发布 #7 追加)
+
+- **首屏批次默认开启** (`app/main_widget.py`): `DRIFOX_FIRST_PAINT_BATCHES` 默认 0 → 2，首屏只建最近 2 个批次、其余占位撑高并逐帧补建。实测切换同步中位数 97.4ms → 43.1ms（-55.7%），滚动条不再先缩后涨；`=0` 可回退。
+- **渲染配额硬上限** (`app/main_widget.py` · `tests/widgets/test_render_quota_enforcement.py`): 新增 `_enforce_render_quota()`，按距视口远近保留配额内批次、强制卸载更远批次（含已持有渲染器的部分渲染批次），历史批次加载完成后重新触发配额检查。24 批次实测 QWebEngineView 22 → 8，主进程 RSS 630.6 → 560.3MB，web 子进程 501.0 → 303.7MB；`DRIFOX_RENDER_QUOTA_HARD=0` 回退。
+- **后台任务输出落盘** (`app/tools/bg_manager.py`): 内存窗口从 10000 块降到 500 块 deque，每块无损追加到 `<app_data>/cache/bg_output/<task_id>.jsonl`；`get_logs(lines)` 不足时从磁盘补读，返回内容不变，任务回收时关闭并删除文件。
+- **撤销快照落盘** (`app/main_widget.py` · `app/widgets/cards/floating/undo_delete_store.py`): 文件快照改存 `<app_data>/cache/undo_snapshots/<sid>/<uuid>.bin`，恢复时读回，pop/evict/clear 释放文件，超过 48h 惰性清理；写入失败回退内存。20×5MB 快照 RSS 357.1MB，与无撤销基线持平（原常驻约 100MB）。
+- **subagent 日志上限** (`app/core/workers/subagent_worker.py`): `_logs` 改为 200 条 deque，长任务不再无界增长。
+- **消息卡高度提交批处理（默认关闭）** (`app/widgets/message_card.py`): 同帧多次高度上报合并为一次 `setFixedHeight`（3 卡 × 10 次实测 10:1 合并），静默 150ms 自动结束；`DRIFOX_HEIGHT_COMMIT_BATCH` 默认 0。
+- **会话切换延迟销毁（默认关闭）** (`app/main_widget.py`): `_clear_chat_area` 支持把 `setParent(None)` + `deleteLater()` 推迟到下一 tick，cleanup/hide/removeWidget 仍留在切换帧内；`DRIFOX_SWITCH_DEFER_DESTROY=1` 启用。
+
+### 🔧 其他 (Chores & Build) (重新发布 #7 追加)
+
+- **启动预算门跨平台** (`tests/perf/test_startup_budget.py`): 祖先链与入口实例检测改用 psutil（原 `ps`/`pgrep` 在 Windows 直接 FileNotFoundError，预算从未真正执行），阈值分平台：macOS/Linux 1500ms、Windows 2200ms（本机实测 1727/1739/1713ms）。
+- 重新发布 #7：纳入 2026-11-29 00:45~03:12 的 13 个提交（21 文件 / +1223-251），并把「未发布」中的刻度导航、记忆工具作用域校验等条目一并归档，重建 tag 与 Release。
 
 ## [v0.7.6] - 2026-11-27 (重新发布 #2)
 

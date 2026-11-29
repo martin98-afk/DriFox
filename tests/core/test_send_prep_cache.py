@@ -327,3 +327,25 @@ def test_cache_payload_shape(field):
     session = _session_with(_history())
     alloc.build_messages(session, {"model": "m1"}, current_agent="build")
     assert field in session._send_prep_cache
+
+
+def test_same_session_rebuilds_prompt_on_workdir_change(tmp_path):
+    from types import SimpleNamespace
+
+    class ProjectPrompt:
+        def get_agent_system_prompt(self, agent, *, is_subagent_call, extra_context):
+            calls.append(extra_context["project_root"])
+            return f"rules for {calls[-1]}"
+
+    cwd = str(tmp_path / "first")
+    calls = []
+    alloc = _allocator(_CountingCompactor())
+    alloc._agent_manager = ProjectPrompt()
+    alloc.backend = SimpleNamespace(tool_executor=SimpleNamespace(get_workdir=lambda: cwd), current_project="")
+    session = _session_with(_history())
+    config = {"model": "m1", "max_tokens": 8000}
+    for _ in range(2):
+        assert alloc.build_messages(session, config)[0]["content"] == f"rules for {cwd}"
+    cwd = str(tmp_path / "second")
+    assert alloc.build_messages(session, config)[0]["content"] == f"rules for {cwd}"
+    assert calls == [str(tmp_path / "first"), cwd]

@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from app.core.conversation.message_content import content_to_markdown
@@ -22,6 +24,7 @@ from app.widgets.card_render_core import _render_markdown_to_html_cached
 from app.widgets.render import (
     HOME_CONTENT,
     HOME_TOOL,
+    BlockCache,
     RenderCtx,
     active_block_index,
     diff_renders,
@@ -221,3 +224,52 @@ def test_active_block_key_changes_between_completed_and_streaming():
     streaming = render_message(blocks, ctx_stream)
     done = render_message(blocks, CTX)
     assert streaming.content[0].key != done.content[0].key
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_cached_think_ordinals_follow_visible_blocks(compact):
+    ctx = RenderCtx(compact=compact, inline_groups=compact)
+    cache = BlockCache()
+    think = {"type": "reasoning", "content": "repeated"}
+    inline = {"type": "text", "text": "<think>repeated inline</think>"}
+    literal = {"type": "text", "text": '```html\ndata-flip-key="think-75"\n```\n\n<think> </think>'}
+    blocks = [think.copy(), literal, think.copy(), inline.copy(), inline.copy()]
+    previous = None
+    for sequence, count in [(blocks, 4), ([think, *blocks], 5), (blocks, 4)]:
+        current = render_message(sequence, ctx, cache=cache, previous=previous)
+        assert current == render_message(sequence, ctx)
+        keys = [
+            key
+            for item in current.content if item.think_count
+            for key in re.findall(r'data-flip-key="think-(\d+)"', item.html)
+        ]
+        assert keys == [str(i) for i in range(count)]
+        previous = current
+
+
+def test_previous_snapshot_reuses_blocks_beyond_lru_and_detects_edits():
+    ctx = RenderCtx(streaming=True)
+    cache = BlockCache(max_entries=2)
+    blocks = [{"type": "text", "text": f"**paragraph {i}**"} for i in range(7)]
+    previous = render_message(blocks, ctx, cache=cache)
+    blocks[-1]["text"] += " tail"
+    current = render_message(blocks, ctx, cache=cache, previous=previous)
+    assert all(a is b for a, b in zip(previous.content[:-1], current.content[:-1], strict=True))
+    assert current == render_message(blocks, ctx)
+    blocks[1]["text"] = "edited"
+    blocks[2], blocks[3] = blocks[3], blocks[2]
+    assert render_message(blocks, ctx, cache=cache, previous=current) == render_message(blocks, ctx)
+
+
+def test_tool_results_without_call_ids_follow_the_displayed_payload():
+    ctx = RenderCtx()
+    cache = BlockCache()
+    blocks = [
+        {"type": "tool_result", "name": "read", "arguments": {"path": path}, "result": path}
+        for path in ("one.py", "two.py")
+    ]
+    current = render_message(blocks, ctx, cache=cache)
+    assert current == render_message(blocks, ctx)
+    blocks[0]["arguments"]["path"] = "edited.py"
+    blocks[1]["result"] = "changed"
+    assert render_message(blocks, ctx, cache=cache, previous=current) == render_message(blocks, ctx)

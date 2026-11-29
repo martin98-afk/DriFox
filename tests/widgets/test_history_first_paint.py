@@ -512,3 +512,135 @@ def test_wiring_on_uninitialized_window_does_not_raise():
     win._cancel_history_first_paint()
     win._history_first_paint_theme_changed()
     win._reveal_history_first_paint(True)
+
+
+def test_drag_excerpt_cache_follows_visible_history(qtbot):
+    from PyQt5 import sip
+    from PyQt5.QtWidgets import QWidget
+
+    from app.widgets import history_span
+
+    holder = QWidget()
+    qtbot.addWidget(holder)
+    spans = [
+        history_span.HistorySpan([[{"role": "assistant", "content": f"<think>内部</think>回复 {i}"}]], 90, holder)
+        for i in range(history_span.HistorySpan._cache_limit + 1)
+    ]
+    with mock.patch.object(history_span, "get_reply_preview", wraps=history_span.get_reply_preview) as clean:
+        for i, span in enumerate(spans):
+            assert span.excerpt(0) == (False, f"回复 {i}")
+        written = clean.call_count
+        assert spans[-1].excerpt(0) == (False, f"回复 {len(spans) - 1}")
+        assert clean.call_count == written
+        assert spans[0].excerpt(0) == (False, "回复 0")
+        assert clean.call_count == written + 1
+
+    # 聊天容器仍存活时，销毁全部占位也应归还缓存。
+    cached = holder._history_previews_ref
+    for span in spans:
+        sip.delete(span)
+    del span
+    spans.clear()
+    assert cached() is None
+
+@pytest.mark.parametrize("offset", [0, 108], ids=["row-start", "partially-visible-row"])
+def test_history_span_paints_the_same_excerpt_far_from_its_origin(qtbot, offset):
+    from PyQt5.QtGui import QColor, QPalette
+    from PyQt5.QtWidgets import QScrollArea
+    from app.widgets.history_span import HistorySpan
+
+    def grab(rows, row):
+        area = QScrollArea()
+        qtbot.addWidget(area)
+        area.resize(650, 300)
+        span = HistorySpan(rows, 200, None)
+        span.setFixedSize(600, 200 * len(rows))
+        span.setAutoFillBackground(True)
+        palette = span.palette()
+        palette.setColor(QPalette.Window, QColor("#52828c"))
+        span.setPalette(palette)
+        area.setWidget(span)
+        area.show()
+        area.verticalScrollBar().setValue(row * 200 + offset)
+        return area.viewport().grab().toImage()
+
+    rows = [[{"role": "assistant", "content": f"第 {i} 行：经过这里的历史摘录。"}] for i in range(2048)]
+    near = grab(rows[1599:1604], 1)
+    far = grab(rows, 1600)
+    assert far == near
+    assert any(near.pixel(x, y) != near.pixel(0, 0) for x in range(18, 350) for y in range(12, 52))
+
+
+def test_small_scroll_repaints_clipped_preview_in_the_visible_row(qtbot):
+    from PyQt5.QtWidgets import QScrollArea
+    from app.widgets.history_span import HistorySpan
+
+    painted = []
+
+    class ObservedSpan(HistorySpan):
+        def paintEvent(self, event):
+            painted.append(event.rect())
+            super().paintEvent(event)
+
+    area = QScrollArea()
+    qtbot.addWidget(area)
+    area.resize(650, 300)
+    span = ObservedSpan([[{"role": "assistant", "content": "仍在阅读的回复"}]] * 12, 200, None)
+    span.setAutoFillBackground(True)  # 复现 Qt 小步滚动时平移旧像素、只画新露出区域。
+    span.setFixedSize(600, 2400)
+    area.setWidget(span)
+    area.show()
+    bar = area.verticalScrollBar()
+    bar.setValue(800)
+    qtbot.waitUntil(lambda: any(rect.contains(24, 820) for rect in painted))
+    for value in (816, 848, 908, 880):
+        painted.clear()
+        bar.setValue(value)
+        qtbot.waitUntil(lambda: any(rect.contains(24, value + 20) for rect in painted))
+
+
+def test_settled_bottom_reveal_requires_two_matching_complete_samples(qtbot, clock):
+    host = _Host()
+    gate = _make_gate(qtbot, host)
+    gate.begin("s1")
+    host.state = {**_state(), "settled_bottom_viewport": True, "offscreen_pending": True}
+    _tick(gate, clock, host)
+    host.state["settled_bottom_viewport"] = False
+    _tick(gate, clock, host)
+    host.state["settled_bottom_viewport"] = True
+    _tick(gate, clock, host)
+    assert gate.cover_visible()
+    host.state["layout_height"] += 200
+    _tick(gate, clock, host)
+    assert host.reveals == [True]
+
+
+def test_growing_history_lays_out_tail_against_the_new_container_height(qtbot):
+    from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
+
+    from app.widgets.modules.chat_area_module import ChatMessageLayout
+
+    area = QScrollArea()
+    qtbot.addWidget(area)
+    area.setWidgetResizable(True)
+    area.resize(300, 240)
+    container = QWidget()
+    layout = ChatMessageLayout(container, area)
+    top = QWidget()
+    top.setFixedHeight(400)
+    layout.addWidget(top)
+    tail = QWidget()
+    body_layout = QVBoxLayout(tail)
+    body = QWidget()
+    body.setFixedHeight(185)
+    body_layout.addWidget(body)
+    layout.addWidget(tail)
+    area.setWidget(container)
+    area.show()
+    qtbot.waitUntil(lambda: container.height() >= layout.minimumSize().height())
+    bottom_gap = container.height() - tail.geometry().bottom()
+    before = container.height()
+    top.setFixedHeight(600)
+    layout.activate()
+    assert container.height() == before + 200
+    assert container.height() - tail.geometry().bottom() == bottom_gap
