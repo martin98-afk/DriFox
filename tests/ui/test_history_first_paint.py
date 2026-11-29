@@ -378,6 +378,51 @@ def test_cold_history_switch_keeps_last_selection(ui_app, qtbot, monkeypatch, ne
         release.set()
 
 
+def test_history_plugin_receives_detached_card_messages(ui_app, qtbot):
+    from PyQt5.QtWidgets import QWidget
+
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+    chat = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    _reset_to_empty_session(chat)
+    sid = _seed_history(
+        chat,
+        [
+            {"role": "user", "content": "历史问题"},
+            {"role": "assistant", "content": "历史正文", "reasoning_content": "历史思考"},
+            {"role": "tool", "tool_call_id": "probe", "content": "结果", "arguments": {"paths": ["原路径"]}},
+        ],
+        "plugin-owned-copy",
+    )
+    chat.history_manager.peek_session_record(sid).pop("messages")
+    seen = []
+
+    def load_panel(batch, host):
+        for message in batch:
+            if message.get("tool_call_id") == "probe":
+                seen.append(message["arguments"]["paths"].copy())
+                message["arguments"]["paths"].append("仅面板使用")
+                batch[0]["reasoning_content"] = "仅卡片使用"
+        return []
+
+    registry = UIPluginRegistry.get_instance()
+    owner = "history-copy-test"
+    registry.register_card_inline_panel(owner, owner, QWidget, history_loader=load_panel)
+    try:
+        chat._load_session_from_record({"session_id": sid})
+        qtbot.waitUntil(lambda: bool(seen), timeout=10000)
+        assert seen[0] == ["原路径"]
+        session = chat.session_manager.get_current_session()
+        assert session.session_id == sid
+        assert session.messages[1]["reasoning_content"] == "历史思考"
+        assert session.messages[2]["arguments"] == {"paths": ["原路径"]}
+        assert chat._message_batch[-1][1]["arguments"] == {"paths": ["原路径"]}
+    finally:
+        registry.unload_plugin(owner)
+        _reset_to_empty_session(chat)
+
+
 def test_first_paint_long_session(ui_app, qtbot):
     """长会话：24 轮长回复，屏外卡片落高不得带动可见区跳动。"""
     _run_case(ui_app, qtbot, rounds=24, long_text=True, name="long")

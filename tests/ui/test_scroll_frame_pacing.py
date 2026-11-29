@@ -32,8 +32,15 @@ def _percentiles(samples):
     return [round(ordered[round(q * (len(ordered) - 1))], 2) for q in (0.5, 0.95, 0.99, 1.0)]
 
 
-@pytest.mark.parametrize("gesture", ["wheel", "thumb"])
-def test_history_scroll_frame_pacing(ui_app, qtbot, gesture):
+@pytest.mark.parametrize(
+    ("gesture", "rounds"),
+    [
+        pytest.param("wheel", 80, id="wheel"),
+        pytest.param("thumb", 600, id="thumb"),
+        pytest.param("thumb", 6000, id="thumb-6000"),
+    ],
+)
+def test_history_scroll_frame_pacing(ui_app, qtbot, gesture, rounds):
     screen = QApplication.primaryScreen()
     if screen is None or QApplication.platformName() != "windows":
         pytest.skip("窗口合成采样需要 Windows 原生 Qt 平台")
@@ -43,7 +50,7 @@ def test_history_scroll_frame_pacing(ui_app, qtbot, gesture):
     qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
     manager = chat.session_manager
     session = manager.create_new_session()
-    for i in range(600 if gesture == "thumb" else 80):
+    for i in range(rounds):
         session.messages.extend(
             [
                 {"role": "user", "content": f"Question {i}: explain section {i}."},
@@ -65,6 +72,7 @@ def test_history_scroll_frame_pacing(ui_app, qtbot, gesture):
         window.raise_()
         qtbot.waitUntil(lambda: not chat._loading_session and not chat._pending_lazy_cards, timeout=30000)
         qtbot.wait(3000)
+        print(f"回放历史 {rounds} 轮")
         _capture_scroll(window, chat, capture_module.WindowsCapture, qtbot, gesture)
     finally:
         window.restoreGeometry(old_geometry)

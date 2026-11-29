@@ -16664,7 +16664,9 @@ class OpenAIChatToolWindow(ToolWindow):
                         insert_index += 1
                 continue
 
-            # 需要重新创建
+            # 展示索引可直接引用会话中的规范消息。只给真正建卡的批次复制可变数据，
+            # 使卡片和插件的 history_loader 可以处理自己的副本，包括嵌套工具参数。
+            batch = copy.deepcopy(batch)
             # 🐛 等高占位归还：卸载时留过占位的批次必须在其原位重建，
             # 否则新卡片会被追加到末尾 → 消息顺序错乱。
             # 同时取回占位高度：新建卡片从最小高度（40px）起步，若不先把
@@ -17911,7 +17913,7 @@ class OpenAIChatToolWindow(ToolWindow):
             restored = create_session_from_record(metadata, messages, title)
             from app.widgets.ui_helpers import prepare_history_display
 
-            return metadata, restored, prepare_history_display(restored)
+            return metadata, restored, prepare_history_display(restored, consolidated=True)
 
         def ready(result, error):
             if error:

@@ -151,6 +151,26 @@ def test_preview_pairs_consecutive_questions_and_skips_internal_content():
     assert rows[0].key != rows[1].key
 
 
+def test_history_question_titles_keep_text_boundaries_and_persisted_keys():
+    from hashlib import blake2s
+
+    question = "  第一行\n第二行\t" + "问" * 180
+    rows = question_previews(
+        [
+            {"role": "user", "content": question, "ts_ms": 47},
+            {"role": "user", "content": [{"type": "text", "text": question}], "ts_ms": 47},
+            {"role": "user", "content": ""},
+            {"role": "user", "content": "问" * 180},
+        ]
+    )
+    # 复合内容的文本提取会 strip，两个输出分别按各自的完整原文生成持久化书签。
+    for row, text in zip(rows[:2], (question, question.strip()), strict=True):
+        assert row.title == " ".join(text[:180].split()) + "…"
+        assert row.key == f"47/{blake2s(text.encode(), digest_size=12).hexdigest()}/1"
+    assert rows[2].title == "附件" and rows[3].title == "问" * 180
+    assert QuestionPreview(title=" 已排版\n标题 ", key="custom").title == " 已排版\n标题 "
+
+
 def test_scroll_does_not_reassign_long_history_ticks(qapp):
     panel = QWidget()
     panel.setObjectName("chatWrapper")

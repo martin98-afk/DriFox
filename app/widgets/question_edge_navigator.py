@@ -2,8 +2,6 @@
 
 from bisect import bisect_left
 from collections import Counter
-from dataclasses import dataclass, field
-from functools import cached_property
 from hashlib import blake2s
 
 from loguru import logger
@@ -19,20 +17,37 @@ from app.utils.session_preview import get_reply_preview
 from app.utils.utils import get_unified_font
 
 
-@dataclass
 class QuestionPreview:
-    title: str
-    key: str
-    replies: list = field(default_factory=list, repr=False)
+    __slots__ = ("_excerpt", "_format_title", "_title", "key", "replies")
 
-    @cached_property
+    def __init__(self, title, key, replies=None, *, format_title=False):
+        self._title = title
+        self._format_title = format_title
+        self.key = key
+        self.replies = [] if replies is None else replies
+        self._excerpt = None
+
+    @property
+    def title(self):
+        if self._format_title:
+            # 刻度只绘制线段；第一次打开这一问的预览才生成显示标题。
+            text = self._title
+            title = " ".join(text[:180].split()) + ("…" if len(text) > 180 else "")
+            self._title = title or "附件"
+            self._format_title = False
+        return self._title
+
+    @property
     def excerpt(self):
         # 有工具调用的轮次可能有多条 assistant 消息。只在首次预览时提取最后一段可读回复。
-        for content in reversed(self.replies):
-            text = get_reply_preview(content_to_text(content), max_len=220)
-            if text:
-                return text
-        return ""
+        if self._excerpt is None:
+            text = ""
+            for content in reversed(self.replies):
+                text = get_reply_preview(content_to_text(content), max_len=220)
+                if text:
+                    break
+            self._excerpt = text or ""
+        return self._excerpt
 
 
 def question_previews(messages):
@@ -50,13 +65,15 @@ def question_previews(messages):
                     orphan = True
                 continue
             orphan = False
-            text = content_to_text(msg.get("content"))
-            title = " ".join(text[:180].split()) + ("…" if len(text) > 180 else "")
+            content = msg.get("content")
+            text = content_to_text(content)
             stamp = msg.get("ts_ms") or msg.get("timestamp", "")
             digest = blake2s(text.encode("utf-8", errors="replace"), digest_size=12).hexdigest()
             identity = f"{stamp}/{digest}"
             occurrences[identity] += 1
-            rows.append(QuestionPreview(title or "附件", f"{identity}/{occurrences[identity]}"))
+            # 纯文本沿用消息中的字符串；多模态转换出的临时长文本只保留标题所需前缀。
+            source = text if isinstance(content, str) else text[:181]
+            rows.append(QuestionPreview(source, f"{identity}/{occurrences[identity]}", format_title=True))
         elif role == "assistant" and rows and not orphan and msg.get("content"):
             rows[-1].replies.append(msg["content"])
     return rows
@@ -97,11 +114,12 @@ class _Rail(_Surface):
         painter.fillRect(self.rect(), QColor(0, 0, 0, 1))
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setPen(Qt.NoPen)
+        reading_slot = nav.slot_for_row(nav.reading)
         for slot in range(nav.count_visible()):
             distance = abs(slot - nav.lens)
             weight = max(0.0, 1 - distance / 4) ** 1.5
             emphasis = weight * nav.progress
-            reading = slot == nav.slot_for_row(nav.reading)
+            reading = slot == reading_slot
             length = 7 + (8 * reading) * (1 - nav.progress) + 23 * emphasis
             length = min(length, max(1, self.width() - 5))
             color = QColor(nav.ink)
@@ -374,6 +392,9 @@ class QuestionEdgeNavigator(QWidget):
             self.surface.update()
 
     def _index_bookmarks(self):
+        if not self.bookmarks:
+            self.marked_rows = []
+            return
         self.marked_rows = [i for i, row in enumerate(self.rows) if row.key in self.bookmarks]
 
     def bookmark_in_slot(self, slot):

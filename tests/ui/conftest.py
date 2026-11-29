@@ -63,7 +63,7 @@ def ui_app(request):
     OpenAIChatToolWindow → add_window。数据目录已被顶部 DRIFOX_DATA_DIR
     隔离，网关无配置自动跳过（S2 P7 验证）。
     """
-    from PyQt5.QtCore import QCoreApplication, Qt
+    from PyQt5.QtCore import QCoreApplication, QEvent, Qt
 
     # AA 属性必须在 QApplication 创建前设置（main.py 同款双属性）
     if _RENDER_SETTINGS.get("use_open_gles", True):
@@ -137,8 +137,10 @@ def ui_app(request):
     # 会话收尾：走 TabManager 完整清理（保存/网关停机）
     try:
         tm.cleanup()
-    except Exception:  # noqa: BLE001
-        pass
+    finally:
+        # 在 QApplication 和共享 profile 存活时销毁窗口，处理 WebView 的延迟删除。
+        tm.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
 @pytest.fixture()

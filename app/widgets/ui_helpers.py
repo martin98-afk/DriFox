@@ -515,14 +515,15 @@ class PreparedHistory:
         )
 
 
-def prepare_history_display(session):
+def prepare_history_display(session, *, consolidated=False):
     """从同一规范快照分组，为历史回复索引它所属整轮的工具调用。"""
     from app.core.conversation.message_content import (
         consolidate_messages, get_user_round_ranges, group_messages_for_display,
     )
     from app.widgets.question_edge_navigator import question_previews
 
-    messages = consolidate_messages(session.messages, owner=session)
+    # 刚从记录恢复的会话由 ChatSession.from_dict 完成规范化，此时尚未发布给窗口。
+    messages = session.messages if consolidated else consolidate_messages(session.messages, owner=session)
     batches = group_messages_for_display(messages, consolidated=True)
     by_batch = {}
     if any(msg.get("tool_calls") or msg.get("tool_call_id") for msg in messages):

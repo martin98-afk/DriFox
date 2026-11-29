@@ -92,6 +92,27 @@ $env:DRIFOX_UI_RENDER_BACKEND = 'software'
 
 每次命令启动独立进程，分别加载硬件和软件 **WebView**。上述基准在 600 轮会话按 120 Hz 投递 960 次滑块输入，记录计划投递至 GUI 线程处理的延迟和正文区域变化帧的间隔。需要测滚轮时把参数换成 `[wheel]`。录 PNG 的运行单独做，帧间隔基准只取样计算校验值。核对输出里的后端、位移、样本数、p95/p99/最大值和超过 33.4 ms 的间隔数。输入排队数据不包含物理鼠标和显示器扫描的延迟。
 
+复测超长历史，直接选择 6,000 轮节点。它沿用 600 轮的窗口尺寸、回复格式和五趟拖动轨迹，在自己的临时数据目录启动。两个规模分进程运行，保存完整输出及退出码。以下命令在交互式 Windows 桌面运行。
+
+```powershell
+$env:QT_QPA_PLATFORM = 'windows'
+$env:DRIFOX_UI_RENDER_BACKEND = 'hardware'
+$env:DRIFOX_SCROLL_CAPTURE = '1'
+$trace = Join-Path $env:TEMP ("drifox-thumb-" + [guid]::NewGuid() + ".log")
+& $py -X faulthandler -u -m pytest -q -s 'tests/ui/test_scroll_frame_pacing.py::test_history_scroll_frame_pacing[thumb-6000]' *> $trace
+$traceExit = $LASTEXITCODE
+Select-String -LiteralPath $trace -Pattern '回放历史|输入排队|合成帧间隔|passed|failed|skipped|fatal exception'
+if ($traceExit -ne 0) { throw "回放失败，退出码 $traceExit，完整日志 $trace" }
+```
+
+确认输出含 6,000 轮、非零位移、正文变化帧数及 pytest 的通过摘要。缺少捕获依赖或没有交互桌面时 pytest 可报告 skipped 并返回 0。只看到输入延迟或帧统计时，继续查测试退出阶段。临时计时探针应在采样后撤销方法替换、断开信号。真实窗口夹具在 QApplication 和共享 WebEngine profile 存活时执行窗口清理并派发延迟删除事件。保存完整日志后再筛选计时行，便于分辨打开时断言失败与关闭窗口期间的原生异常。
+
+验证超长占位控件的绘制时，在近端和远端放入相同文字、配色与视口。先确认参考截图确实有文字像素，再比较两帧。本仓库的远坐标守卫可单独运行：
+
+```powershell
+& $py -m pytest -q tests/widgets/test_history_first_paint.py::test_history_span_paints_the_same_excerpt_far_from_its_origin
+```
+
 比较修改前后时固定会话内容、窗口大小、DPI、主题、手势和是否已完成首屏排版。可用两个版本或已有功能开关，按旧、新、新、旧交错启动独立进程，冷页和池命中分别记录。对读者最有意义的结果通常是滑块到哪一轮、松手后偏移多少像素、多久能读到文字、正文出现前有没有闪过别的轮次。记录到 `docs/perf/perf-ledger.md` 时附上样本、口径、复现节点和未验证的平台或主题。
 
 内存可在同一测试场景的「打开」「连续拖动」「静置回收」各调用一次 `tools.ui_driver.memory()`，分别比较 `main_private_mb`、`main_ws_mb`、`webengine_rss_mb` 与 `webengine_count`。查指定进程的曲线，传入实际 PID，例如 `& $py scripts/mem_track.py --pid 12345 --duration 30 --output "$clip/memory.json"`。不传 PID 时测量的是采样脚本自身。`scripts/measure_perf.py --scenario memory` 使用 Python 字典代理负载，衡量真实聊天内存需保留 WebEngine 子进程数据。
