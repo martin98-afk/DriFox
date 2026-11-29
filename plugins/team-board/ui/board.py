@@ -35,10 +35,10 @@ class TeamBoard(QWidget):
         self._run_id = (context or {}).get("team_run_id")
         self._window_id = (context or {}).get("window_id", "")
         self._task_version = None
-        self._member_count = 0
         self._api = None
         self._load_more = False
         self._has_older = False
+        self._auto_pages = 0  # 自动补齐历史的页数（每页 64 封），达上限后留给手动按钮
         self._tasks = {}
         self._detail_data = None
         self._reader = None
@@ -68,14 +68,13 @@ class TeamBoard(QWidget):
         self.team = QLabel((context or {}).get("team_label") or "团队任务板")
         self.team.setObjectName("teamName")
         self.team.setTextFormat(Qt.TextFormat.PlainText)
-        self.summary = QLabel("正在读取团队…")
+        self.summary = QLabel()
         self.summary.setObjectName("summary")
         heading.addWidget(self.team)
-        heading.addStretch()
         heading.addWidget(self.summary)
-        layout.addLayout(heading)
+        heading.addStretch()
 
-        controls = QHBoxLayout()
+        # 视图切换与标题同排：顶部不再为 tab 单占一行
         self.tabs = QStackedWidget()
         self.nav_buttons = []
         self.filter_buttons = []
@@ -84,12 +83,13 @@ class TeamBoard(QWidget):
         for i, name in enumerate(("团队任务", "消息泳道")):
             button = self._choice(name, "nav", self.nav, i)
             self.nav_buttons.append(button)
-            controls.addWidget(button)
-        controls.addStretch()
-        self.older_button = QPushButton("加载更早消息")
-        self.older_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.older_button.clicked.connect(self._older_clicked)
-        controls.addWidget(self.older_button)
+            heading.addWidget(button)
+        layout.addLayout(heading)
+
+        # 筛选行只服务任务列表；消息泳道下筛选全隐时整行收起，不留空白
+        self.controls = QWidget()
+        controls = QHBoxLayout(self.controls)
+        controls.setContentsMargins(0, 0, 0, 0)
         self.filter_keys = ["", *STATES]
         for i, state in enumerate(self.filter_keys):
             button = self._choice(STATES.get(state, "全部"), "filter", self.filters, i)
@@ -97,7 +97,12 @@ class TeamBoard(QWidget):
             button.setAccessibleName("筛选" + button.text())
             controls.addWidget(button)
         self.filter_buttons[self.filter_keys.index(self._state)].setChecked(True)
-        layout.addLayout(controls)
+        controls.addStretch()
+        self.older_button = QPushButton("加载更早消息")
+        self.older_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.older_button.clicked.connect(self._older_clicked)
+        controls.addWidget(self.older_button)
+        layout.addWidget(self.controls)
 
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["团队任务", "状态", "进度", "负责人", "完成人", "更新时间"])
@@ -161,6 +166,8 @@ class TeamBoard(QWidget):
 
     def _tab_changed(self, index):
         self.nav_buttons[index].setChecked(True)
+        if index:
+            self._auto_pages = 0
         self._sync_filters()
         self._detail_data = None
         self._show_detail()
@@ -173,12 +180,15 @@ class TeamBoard(QWidget):
         self._poll()
 
     def _sync_filters(self):
-        self.older_button.setVisible(bool(self.tabs.currentIndex()) and self._has_older)
+        task_view = not self.tabs.currentIndex()
+        show_older = not task_view and self._has_older
+        self.older_button.setVisible(show_older)
         for key, button in zip(self.filter_keys, self.filter_buttons):
-            visible = not self.tabs.currentIndex()
+            visible = task_view
             if key == "blocked":
                 visible = visible and (self._state == key or any(t["status"] == key for t in self._tasks.values()))
             button.setVisible(visible)
+        self.controls.setVisible(task_view or show_older)
 
     def set_state(self, state):
         self._state = state
@@ -246,6 +256,8 @@ class TeamBoard(QWidget):
         if n <= 0 or avail <= 0 or key == self._lane_layout:
             return
         self._lane_layout = key
+        bar = self.flow.horizontalScrollBar()
+        pos = bar.value() if bar is not None else 0
         metrics = QFontMetrics(font)
         needed = max((metrics.horizontalAdvance(name) for name in self.flow_model.lanes.values()), default=0)
         room = avail // n
@@ -257,6 +269,9 @@ class TeamBoard(QWidget):
         for col in range(2, n + 2):
             header.setSectionResizeMode(col, QHeaderView.Interactive)
             self.flow.setColumnWidth(col, each)
+        # 重设列宽会按变化中的总宽钳制横向滚动值，逐列设完后恢复用户位置
+        if bar is not None and pos:
+            bar.setValue(pos)
 
     def _near_bottom(self):
         """滚轮停在底部附近（一行以内）就算贴底，后续更新继续跟随。"""
@@ -330,15 +345,14 @@ class TeamBoard(QWidget):
                     return
                 if tasks["label"] and tasks["label"] != self._run_id:
                     self.team.setText(tasks["label"])
-                self._member_count = tasks["members"]
                 if tasks["items"] is not None:
                     self._tasks = {t["id"]: t for t in tasks["items"]}
                     self._task_version = tasks["version"]
                     self._render_tasks()
                 if timeline is not None:
                     self._accept(timeline)
-                self._update_summary()
-                self._timer.setInterval(1000)
+                self._clear_summary()
+                self._timer.setInterval(50 if self._load_more else 1000)
                 return
             if self._api is None:
                 factory = caps_for("team.read", plugin="team-board", surface="ui")
@@ -362,11 +376,9 @@ class TeamBoard(QWidget):
         timeline = self._reader.poll(load_more) if include_mail and tasks["run_id"] == self._run_id else None
         return tasks, timeline
 
-    def _update_summary(self):
-        text = f"{self._member_count} 位成员  ·  {len(self._tasks)} 项团队任务"
-        if self.tabs.currentIndex():
-            text += f"  ·  {len(self.flow_model.mails)} 条已载入消息"
-        self.summary.setText(text)
+    def _clear_summary(self):
+        """成员与任务数已体现在筛选按钮和泳道表头上，这行只给读取异常用。"""
+        self.summary.clear()
 
     def _restore_scroll(self):
         if self.tabs.currentIndex() != self._restore.get("tab", 0):
@@ -387,18 +399,25 @@ class TeamBoard(QWidget):
         key = self._event_key
         if self.flow_model.apply(lanes, reset, replace, changed):
             self._layout_lanes()
-            if not self.flow.currentIndex().isValid() and self.flow_model.events:
+            bar = self.flow.horizontalScrollBar()
+            pos = bar.value() if bar is not None else 0
+            selection = self.flow.selectionModel()
+            if self.flow_model.events and not (selection is not None and selection.hasSelection()):
                 row = next((i for i, e in enumerate(self.flow_model.events) if (e.mail_id, e.step) == key), 0)
                 self.flow.selectRow(row)
+            # selectRow 会把视图横移去露出选中行首列，刷新时以用户当前横向位置为准
+            if bar is not None and pos:
+                bar.setValue(pos)
             self._show_detail()
             restored = self._restore_scroll()
             if follow and not restored:
                 QTimer.singleShot(0, self._scroll_to_bottom)
         self.empty_labels[1].setText("成员之间的消息会显示在这里")
         self.empty_labels[1].setVisible(not self.flow_model.events)
-        if self._has_older and not any(changed.values()) and (reset or replace or not self.flow_model.mails):
+        if self._has_older and self._auto_pages < 8:
+            self._auto_pages += 1
             self._load_more = True
-        self._update_summary()
+        self._clear_summary()
 
     def _render_tasks(self):
         for key, button in zip(self.filter_keys, self.filter_buttons):
@@ -431,7 +450,7 @@ class TeamBoard(QWidget):
             self._selected = self._visible_tasks[row]
         else:
             self._selected = ""
-        self._update_summary()
+        self._clear_summary()
         self._show_detail()
         if not self.tabs.currentIndex():
             self._restore_scroll()
