@@ -105,18 +105,16 @@ class _DiffWebPage(QWebEnginePage):
 
     def acceptNavigationRequest(self, url: QUrl, _type, is_main_frame):
         if url.scheme() == "drifox" and url.host() == "open-file":
-            from urllib.parse import parse_qs, unquote
+            from urllib.parse import parse_qs
 
-            qs = parse_qs(url.query())
+            qs = parse_qs(url.query(QUrl.FullyEncoded))
             path = qs.get("path", [None])[0]
             if path:
-                path = unquote(path)
                 self._open_file(path)
             return False
         return super().acceptNavigationRequest(url, _type, is_main_frame)
 
-    @staticmethod
-    def _open_file(path: str):
+    def _open_file(self, path: str):
         try:
             p = Path(path)
             if not p.exists():

@@ -22,7 +22,7 @@ refresh_workbench 时调用），页面自行实现可选协议 ``refresh_data()
 ``context`` / 活跃窗口取数 —— 面板不承载任何页面专属逻辑、不持有 backend 引用。
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QCursor
@@ -251,7 +251,8 @@ class WorkbenchPanel(QWidget):
     # ── 动态卡片 tab（right 容器 UI 插件卡片） ──
 
     def open_card_tab(
-        self, card_id: str, label: str, widget: QWidget, *, activate: bool = True
+        self, card_id: str, label: str, widget: QWidget, *,
+        activate: bool = True, on_close: Optional[Callable[[], None]] = None
     ) -> None:
         """打开/激活一张卡片 tab（已存在则仅激活；同 id 换新实例则替换页内容）
 
@@ -260,6 +261,7 @@ class WorkbenchPanel(QWidget):
         本面板只负责挂载/摘除（摘除不销毁，重复打开零重建）。
 
         Args:
+            on_close: 临时页可提供自己的关闭回调；插件卡默认通知 registry。
             activate: True（默认）= 挂载并激活为当前页，且走用户路径写入
                 per-window 页签记忆（用户主动打开卡片 = 切页，切走再切回应
                 停留在此）。False = 仅挂载/重建页签条，不改变当前页签也不
@@ -285,6 +287,7 @@ class WorkbenchPanel(QWidget):
             self._card_tabs[card_id] = {"label": label, "widget": widget}
             self._stack.addWidget(widget)
             self._sync_empty_page()
+        self._card_tabs[card_id]["on_close"] = on_close
         self._rebuild_tab_bar()
         if not activate:
             return
@@ -335,6 +338,13 @@ class WorkbenchPanel(QWidget):
         # 极端情况（空栈）回落第一页
         self.set_current_tab(max(0, self._stack.currentIndex()))
         return True
+
+    def _on_card_tab_close(self, card_id: str) -> None:
+        callback = self._card_tabs.get(card_id, {}).get("on_close")
+        if callback is None:
+            self.card_tab_close_requested.emit(card_id)
+        else:
+            callback()
 
     def has_card_tab(self, card_id: str) -> bool:
         return card_id in self._card_tabs
@@ -395,7 +405,7 @@ class WorkbenchPanel(QWidget):
             btn = CustomTabButton(tab_id, label, self, closable=closable, indicator_managed=True)
             btn.clicked.connect(self._on_tab_clicked)
             if closable:
-                btn.close_clicked.connect(self.card_tab_close_requested.emit)
+                btn.close_clicked.connect(self._on_card_tab_close)
             self._tab_bar_layout.addWidget(btn)
             self._tab_buttons.append(btn)
             self._tab_ids.append(tab_id)

@@ -421,9 +421,38 @@ def test_long_history_rail_latest_click_stays_on_question(ui_app, qtbot):
     assert abs(bar.value() - min(target.y(), bar.maximum())) <= 2
     # 总高度维持不变时只有卡片 Move，没有容器 Resize/LayoutRequest。
     target.move(target.x(), target.y() + 24)
-    qtbot.waitUntil(lambda: abs(bar.value() - min(target.y(), bar.maximum())) <= 2)
+    assert abs(bar.value() - min(target.y(), bar.maximum())) <= 2
     mw._mark_user_scroll_input()
     assert mw._jump_reading_card is None
+
+
+def test_hidden_timeline_builds_current_session_when_shown(ui_app, qtbot, monkeypatch):
+    from app import main_widget
+
+    mw = ui_app["chat_window"]
+    preview = mw.node_preview
+    preview.hide()
+    built = []
+    build = main_widget.build_node_preview_from_session
+
+    def record_build(session, *args, **kwargs):
+        built.append(session.session_id)
+        return build(session, *args, **kwargs)
+
+    monkeypatch.setattr(main_widget, "build_node_preview_from_session", record_build)
+    try:
+        for rounds in (4, 7):
+            sid = _seed_history(mw, _make_messages(rounds, False), f"timeline-{rounds}")
+            mw._switch_to_session_by_id(sid)
+            qtbot.waitUntil(lambda: len(mw._question_edge.rows) == rounds and not mw._loading_session)
+            assert sid not in built
+            preview.show()
+            qtbot.waitUntil(lambda: len(preview._nodes) == rounds)
+            mw._update_node_preview()
+            assert built.count(sid) == 1
+            preview.hide()
+    finally:
+        preview.hide()
 
 
 def test_narrow_history_preview_preserves_message_width(ui_app, qtbot):

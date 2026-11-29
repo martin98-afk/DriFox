@@ -993,6 +993,12 @@ class GlobalCardController:
         on_finished(result, selected)
 
     def _show_file_undo_diff(self, html, title):
+        host = self._tab_manager
+        if getattr(host, "workbench_panel", None) is not None and (owner := host.get_current_window()) is not None:
+            from app.widgets.ui_helpers import show_diff_viewer
+
+            show_diff_viewer(owner, html, title)
+            return
         self.show_diff_viewer(html, title)
         # ★ 不能用 type=Qt.UniqueConnection：diff 卡是 ensure_diff_viewer 懒建的复用
         #   单例，本方法每次进入都执行到 connect，重复连接时 UniqueConnection 会抛

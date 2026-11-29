@@ -598,7 +598,7 @@ def read_backup_files(backup_path: str) -> tuple:
     return old_content, new_content, backup_file
 
 
-def generate_diff_html(old_content: str, new_content: str, backup_file) -> str:
+def generate_diff_html(old_content: str, new_content: str, backup_file, *, file_path=None) -> str:
     """
     生成 diff HTML 报告
 
@@ -617,17 +617,18 @@ def generate_diff_html(old_content: str, new_content: str, backup_file) -> str:
     old_lines = normalize_lines(old_content)
     new_lines = normalize_lines(new_content)
 
+    path = str(file_path or backup_file.name)
     diff = difflib.unified_diff(
-        old_lines, new_lines, fromfile=backup_file.name, tofile=backup_file.name, lineterm="\n", n=10
+        old_lines, new_lines, fromfile=path, tofile=path, lineterm="\n", n=10
     )
 
     diff_output = "".join(diff)
     return DiffHtmlGenerator.generate_html_report(diff_output, "")
 
 
-def generate_multi_file_diff_html(operations: list) -> str:
+def generate_multi_file_diff_html(operations: list, *, working_tree: bool = False) -> str:
     """
-    为多个文件生成合并的 diff HTML 报告
+    为多个文件生成合并的 diff HTML 报告；working_tree 使用当前磁盘内容作为新版
 
     Args:
         operations: 文件操作列表，每个元素包含 backup_path
@@ -637,29 +638,36 @@ def generate_multi_file_diff_html(operations: list) -> str:
     """
     import difflib
 
+    from pathlib import Path
+
     from app.utils.diff_html import DiffHtmlGenerator
 
-    diff_parts = []
-
+    # 同一文件多次修改时，用首次编辑前与末次编辑后的快照保留回合净差异。
+    snapshots = {}
     for op in operations:
-        backup_path = op.get("backup_path", "")
-        if not backup_path:
-            continue
+        if backup := op.get("backup_path"):
+            before = Path(backup)
+            path = str(op.get("file_path") or before.name)
+            first = snapshots.get(path, (before, None))[0]
+            snapshots[path] = (first, before.with_suffix(".after.bak"))
 
+    diff_parts = []
+    for path, (before, after) in snapshots.items():
         try:
-            old_content, new_content, backup_file = read_backup_files(backup_path)
-        except Exception:
+            old = before.read_text(encoding="utf-8", errors="replace")
+            target = Path(path) if working_tree else after
+            destination = path
+            try:
+                new = target.read_text(encoding="utf-8", errors="replace")
+            except FileNotFoundError:
+                if not working_tree:
+                    raise
+                new, destination = "", "/dev/null"
+        except OSError as exc:
+            logger.warning(f"[DiffViewer] 无法读取 {path} 的回合快照: {exc}")
             continue
-
-        old_lines = normalize_lines(old_content)
-        new_lines = normalize_lines(new_content)
-
-        diff = difflib.unified_diff(
-            old_lines, new_lines, fromfile=f"a/{backup_file.name}", tofile=f"b/{backup_file.name}", lineterm="\n", n=10
-        )
-        diff_output = "".join(diff)
-        if diff_output:
-            diff_parts.append(diff_output)
+        diff = difflib.unified_diff(normalize_lines(old), normalize_lines(new), fromfile=path, tofile=destination, n=10)
+        diff_parts.extend(diff)
 
     combined_diff = "".join(diff_parts)
     return DiffHtmlGenerator.generate_html_report(combined_diff, "")
@@ -1294,18 +1302,20 @@ def truncate_and_remove_round(session, round_index, round_ranges, remove_cards_f
     return True, old_count, new_count
 
 
-def show_diff_viewer(parent, html, title: str = "文件差异对比") -> Any:
-    """
-    显示差异查看器（内嵌卡片模式，覆盖右侧对话区域；无全局卡片容器时回退弹窗）
+def show_diff_viewer(parent, html, title: str = "差异审阅", *, project_root=None) -> Any:
+    """聊天差异优先在右侧工作台打开。"""
+    from app.widgets.tab_manager_window import TabManagerWindow
 
-    Args:
-        parent: 父控件
-        html: HTML 内容
-        title: 窗口标题
+    host = TabManagerWindow.get_instance()
+    if host is not None and getattr(host, "workbench_panel", None) is not None:
+        from app.widgets.diff_review_tab import DiffReviewTab
 
-    Returns:
-        DiffViewerWindow 实例 或 GlobalCardController 实例
-    """
+        return DiffReviewTab.open_report(host, parent, html, title, project_root or parent._get_current_workdir())
+    return show_html_preview(parent, html, title)
+
+
+def show_html_preview(parent, html, title: str) -> Any:
+    """在全局预览卡中显示 HTML，独立窗口回退为弹窗。"""
     logger.debug(f"[DiffViewer] show_diff_viewer title={title}, html_len={len(html or '')}")
 
     # 内嵌卡片模式：与系统设置一致，覆盖右侧对话区域

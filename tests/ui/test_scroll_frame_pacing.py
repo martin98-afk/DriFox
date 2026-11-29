@@ -10,7 +10,7 @@ import time
 import zlib
 
 import pytest
-from PyQt5.QtCore import QEventLoop, QObject, QPoint, QPointF, Qt, QThread, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QEventLoop, QObject, QPoint, QPointF, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtWidgets import QApplication
 
@@ -23,7 +23,7 @@ pytestmark = [
 ]
 
 
-class _WheelInput(QObject):
+class _ScrollInput(QObject):
     tick = pyqtSignal(float, int)
 
 
@@ -32,7 +32,8 @@ def _percentiles(samples):
     return [round(ordered[round(q * (len(ordered) - 1))], 2) for q in (0.5, 0.95, 0.99, 1.0)]
 
 
-def test_history_scroll_frame_pacing(ui_app, qtbot):
+@pytest.mark.parametrize("gesture", ["wheel", "thumb"])
+def test_history_scroll_frame_pacing(ui_app, qtbot, gesture):
     screen = QApplication.primaryScreen()
     if screen is None or QApplication.platformName() != "windows":
         pytest.skip("窗口合成采样需要 Windows 原生 Qt 平台")
@@ -42,7 +43,7 @@ def test_history_scroll_frame_pacing(ui_app, qtbot):
     qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
     manager = chat.session_manager
     session = manager.create_new_session()
-    for i in range(80):
+    for i in range(600 if gesture == "thumb" else 80):
         session.messages.extend(
             [
                 {"role": "user", "content": f"Question {i}: explain section {i}."},
@@ -64,12 +65,12 @@ def test_history_scroll_frame_pacing(ui_app, qtbot):
         window.raise_()
         qtbot.waitUntil(lambda: not chat._loading_session and not chat._pending_lazy_cards, timeout=30000)
         qtbot.wait(3000)
-        _capture_scroll(window, chat, capture_module.WindowsCapture, qtbot)
+        _capture_scroll(window, chat, capture_module.WindowsCapture, qtbot, gesture)
     finally:
         window.restoreGeometry(old_geometry)
 
 
-def _capture_scroll(window, chat, capture_type, qtbot):
+def _capture_scroll(window, chat, capture_type, qtbot, gesture):
     viewport = chat.chat_scroll_area.viewport()
     center = QPointF(viewport.rect().center())
     global_center = QPointF(viewport.mapToGlobal(center.toPoint()))
@@ -95,7 +96,7 @@ def _capture_scroll(window, chat, capture_type, qtbot):
     def on_closed():
         pass
 
-    source = _WheelInput()
+    source = _ScrollInput()
     latencies = []
     distance = 0
     bar = chat.chat_scroll_area.verticalScrollBar()
@@ -103,11 +104,7 @@ def _capture_scroll(window, chat, capture_type, qtbot):
     # 在 GUI 线程连接槽，后台投递通过 Qt 的自动队列连接到达此线程。
     loop = QEventLoop()
 
-    def wheel(due, index):
-        nonlocal distance
-        if index == 0:
-            assert QThread.currentThread() == viewport.thread()
-        latencies.append((time.perf_counter() - due) * 1000)
+    def wheel(index):
         delta = 25 if index < 470 or index > 720 else -25
         event = QWheelEvent(
             center,
@@ -119,13 +116,40 @@ def _capture_scroll(window, chat, capture_type, qtbot):
             Qt.ScrollPhase.ScrollUpdate,
             False,
         )
-        old = bar.value()
         QApplication.sendEvent(viewport, event)
+
+    from tests.ui.test_history_first_paint import _slider_event, _slider_rect
+
+    if gesture == "thumb":
+        assert bar.value() == bar.maximum() > 0
+    handle = _slider_rect(bar)
+    thumb_start = handle.center()
+    thumb_travel = bar.height() - handle.height()
+
+    def drag(index):
+        if index == 0:
+            _slider_event(bar, QEvent.MouseButtonPress, thumb_start, Qt.LeftButton, Qt.LeftButton)
+        # 每 1.6 秒走完一趟，移动点均处于滑块可用行程内。
+        progress = 1 - abs(1 - (index / 192) % 2)
+        point = thumb_start - QPoint(0, round(thumb_travel * progress))
+        _slider_event(bar, QEvent.MouseMove, point, Qt.NoButton, Qt.LeftButton)
+        if index == 959:
+            _slider_event(bar, QEvent.MouseButtonRelease, point, Qt.LeftButton, Qt.NoButton)
+
+    send = drag if gesture == "thumb" else wheel
+
+    def deliver(due, index):
+        nonlocal distance
+        if index == 0:
+            assert QThread.currentThread() == viewport.thread()
+        latencies.append((time.perf_counter() - due) * 1000)
+        old = bar.value()
+        send(index)
         distance += abs(bar.value() - old)
         if index == 959:
             loop.quit()
 
-    source.tick.connect(wheel)
+    source.tick.connect(deliver)
     stopped = threading.Event()
     controller = capture.start_free_threaded()
     start = time.perf_counter() + 0.8
@@ -156,6 +180,8 @@ def _capture_scroll(window, chat, capture_type, qtbot):
         controller.stop()
 
     assert len(latencies) == 960 and distance > 0
+    if gesture == "thumb":
+        assert distance > 4 * bar.maximum() and not bar.isSliderDown()
     samples = [(stamp, checksum) for received, stamp, checksum in frames if start + 0.1 < received < start + 7.95]
     changed = [stamp for i, (stamp, checksum) in enumerate(samples) if i == 0 or checksum != samples[i - 1][1]]
     assert len(changed) >= 2, "未采到正文画面的连续变化"
@@ -163,7 +189,7 @@ def _capture_scroll(window, chat, capture_type, qtbot):
     from app.utils.render_env import describe_applied
 
     print(
-        f"渲染后端 {describe_applied()['backend']}，输入排队 ms (p50/p95/p99/max) {_percentiles(latencies)}，位移 {distance} px"
+        f"{gesture} 渲染后端 {describe_applied()['backend']}，输入排队 ms (p50/p95/p99/max) {_percentiles(latencies)}，位移 {distance} px"
     )
     print(
         f"合成帧间隔 ms {_percentiles(intervals)}, >33.4 ms {sum(ms > 33.4 for ms in intervals)}, "

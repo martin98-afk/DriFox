@@ -1303,7 +1303,7 @@ def _check_hook_content(content: Any, include_team_mail: bool = False) -> Option
         或 None（不匹配 hook 格式）
     """
     if isinstance(content, str):
-        m = _HOOK_CONTENT_PATTERN.search(content)
+        m = _HOOK_CONTENT_PATTERN.search(content) if "<" in content else None
         if m:
             tag = m.group(1)  # e.g., "pre-user-message-hook"
             return tag
@@ -1314,7 +1314,7 @@ def _check_hook_content(content: Any, include_team_mail: bool = False) -> Option
         for block in content:
             if isinstance(block, dict) and block.get("type") == "text":
                 text = str(block.get("text", ""))
-                m = _HOOK_CONTENT_PATTERN.search(text)
+                m = _HOOK_CONTENT_PATTERN.search(text) if "<" in text else None
                 if m:
                     tag = m.group(1)  # e.g., "pre-user-message-hook"
                     return tag
@@ -1348,6 +1348,10 @@ def _is_hook_injected_team_mail(msg: Dict[str, Any]) -> bool:
                     return True
     return False
 
+def _has_hook_markup(text: str) -> bool:
+    return "<" in text and bool(_HOOK_CONTENT_PATTERN.search(text) or _TEAM_MAIL_HOOK_TAG.search(text))
+
+
 def _is_hook_message(msg: Dict[str, Any]) -> bool:
     """判断消息是否为 hook 内部通知消息
 
@@ -1367,15 +1371,13 @@ def _is_hook_message(msg: Dict[str, Any]) -> bool:
         return True
     # 兜底：检查内容格式（双标签 hook 包裹，或无标记的 <team-mail-hook> 裸标签）
     content = msg.get("content", "")
-    if isinstance(content, str) and (
-        _HOOK_CONTENT_PATTERN.search(content) or _TEAM_MAIL_HOOK_TAG.search(content)
-    ):
-        return True
+    if isinstance(content, str):
+        return _has_hook_markup(content)
     if isinstance(content, list):
         for block in content:
             if isinstance(block, dict) and block.get("type") == "text":
                 text = str(block.get("text", ""))
-                if _HOOK_CONTENT_PATTERN.search(text) or _TEAM_MAIL_HOOK_TAG.search(text):
+                if _has_hook_markup(text):
                     return True
     return False
 

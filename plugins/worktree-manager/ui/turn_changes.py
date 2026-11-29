@@ -38,6 +38,8 @@ class _PatchColors(QSyntaxHighlighter):
 
 
 class TurnChangesPage(QWidget):
+    reviewRequested = pyqtSignal(str, object)
+
     def __init__(self, workdir, parent=None):
         super().__init__(parent)
         Colors.refresh()
@@ -131,6 +133,11 @@ class TurnChangesPage(QWidget):
         self.status.setTextFormat(Qt.PlainText)
         self.status.setWordWrap(True)
         footer.addWidget(self.status, 1)
+        self.review = PushButton("在右侧审阅")
+        self.review.setEnabled(False)
+        self.review.clicked.connect(self._open_review)
+        footer.addWidget(self.review)
+        self._patch = b""
         self.restore = PushButton("恢复所选文件…")
         self.restore.setAutoDefault(False)
         self.restore.setEnabled(False)
@@ -161,6 +168,7 @@ class TurnChangesPage(QWidget):
         self.turns.setEnabled(False)
         self.files.setEnabled(False)
         self.restore.setEnabled(False)
+        self.review.setEnabled(False)
         self.status.setText("正在读取工作树…")
         signal = _Result()
         signal.ready.connect(self._finished)
@@ -181,6 +189,7 @@ class TurnChangesPage(QWidget):
         self.turns.setEnabled(True)
         self.files.setEnabled(True)
         self.restore.setEnabled(bool(self.files.selectedItems()))
+        self.review.setEnabled(bool(self._patch))
         self.status.setText(error or "")
         if error is None:
             self._receive(value)
@@ -215,6 +224,7 @@ class TurnChangesPage(QWidget):
         self._job(lambda: marker.touch() if enabled else marker.unlink(missing_ok=True), lambda _: self._show_turns([]) if self.turns.count() == 0 else None)
 
     def _select_turn(self, *_):
+        self._patch = b""
         turn = self.turns.currentData()
         self._job(lambda: self.store.files(turn), self._show_files)
 
@@ -238,6 +248,8 @@ class TurnChangesPage(QWidget):
         return self.turns.currentData(), [item.text() for item in self.files.selectedItems()]
 
     def _preview(self):
+        self._patch = b""
+        self.review.setEnabled(False)
         turn, paths = self._selection()
         self.change_counts.clear()
         self.restore.setEnabled(bool(paths))
@@ -248,7 +260,13 @@ class TurnChangesPage(QWidget):
         else:
             self.diff.clear()
 
+    def _open_review(self):
+        if self._patch:
+            self.reviewRequested.emit(self._patch.decode("utf-8", "replace"), self.store.root)
+
     def _show_patch(self, patch):
+        self._patch = patch
+        self.review.setEnabled(bool(patch))
         lines = patch[:200000].decode("utf-8", "replace").splitlines()
         visible = []
         added = removed = 0
@@ -281,6 +299,7 @@ class TurnChangesPage(QWidget):
         for control in (self.files, self.turns, self.record):
             control.setEnabled(False)
         self.restore.hide()
+        self.review.hide()
         self.cancel_restore.show()
         self.confirm_restore.show()
         self.cancel_restore.setFocus()
@@ -290,6 +309,7 @@ class TurnChangesPage(QWidget):
         self.cancel_restore.hide()
         self.status.clear()
         self.restore.show()
+        self.review.show()
         for control in (self.files, self.turns, self.record):
             control.setEnabled(True)
 

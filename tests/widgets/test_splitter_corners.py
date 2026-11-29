@@ -12,7 +12,7 @@ import sys
 
 from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication, QSplitter, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QApplication, QScrollBar, QSplitter, QVBoxLayout, QWidget
 
 _QAPP = QApplication.instance() or QApplication(sys.argv)
 
@@ -173,3 +173,29 @@ def test_hover_hot_property_toggles():
     finally:
         controller.stop()
         window.deleteLater()
+
+
+def test_scrollbar_thumb_wins_at_splitter_corner(qtbot):
+    window, outer, vertical = _build_window()
+    qtbot.addWidget(window)
+    controller = SplitterCornerController()
+    try:
+        corner = QPoint(
+            outer.handle(1).mapToGlobal(QPoint(2, 0)).x(),
+            vertical.handle(1).mapToGlobal(QPoint(0, vertical.handle(1).height() // 2)).y(),
+        )
+        assert controller._find_corner(window, corner) is not None
+        bar = QScrollBar(Qt.Vertical, window)
+        bar.setRange(0, 1000)
+        bar.setValue(500)
+        bar.resize(18, 160)
+        bar.move(window.mapFromGlobal(corner) - bar.rect().center())
+        bar.show()
+        sizes = (outer.sizes(), vertical.sizes())
+        center = bar.rect().center()
+        QTest.mousePress(bar, Qt.LeftButton, pos=center)
+        assert bar.isSliderDown() and controller._drag is None
+        QTest.mouseRelease(bar, Qt.LeftButton, pos=center)
+        assert sizes == (outer.sizes(), vertical.sizes())
+    finally:
+        controller.stop()

@@ -3106,7 +3106,6 @@ class CodeWebViewer(QWebEngineView):
                     transition: opacity 150ms ease;
                     will-change: opacity;
                 }}
-                body:not(.welcome-page) #content-placeholder * {{ color: inherit; }}
                 /* 插件页面的头像、图标使用插件自身的尺寸和圆角。 */
                 .welcome-page .context-tag > :first-child:not(:last-child) {{ margin-inline-end: 8px; }}
                 body:not(.welcome-page) #content-placeholder img {{
@@ -3174,7 +3173,7 @@ class CodeWebViewer(QWebEngineView):
                     white-space: pre-wrap;
                     word-break: break-word;
                     margin: 0;
-                    color: var(--text-secondary);
+                    color: var(--text);
                     line-height: 1.65;
                 }}
                 /* 独立 reasoning 块和正文中的思考标签使用同一个限高预览窗口。 */

@@ -58,6 +58,13 @@ def test_desktop_page_previews_and_restores_selected_file(qtbot, tmp_path):
     assert not page.isWindow() and QApplication.activeModalWidget() is None
     qtbot.waitUntil(lambda: "+changed" in page.diff.toPlainText(), timeout=10000)
     assert page.files.selectedItems()[0].text() == "draft.txt" and page.record.isChecked()
+    from unittest.mock import Mock
+
+    chat = Mock()
+    host.set_context_provider(lambda: {"main_widget": chat})
+    page.review.click()
+    patch, root = chat.open_worktree_diff.call_args.args
+    assert root == tmp_path and "-previous" in patch and "+changed" in patch
     page.restore.click()
     page.cancel_restore.click()
     assert (tmp_path / "draft.txt").read_bytes() == b"changed\n"

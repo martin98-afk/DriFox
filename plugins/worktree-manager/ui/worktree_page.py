@@ -394,12 +394,18 @@ class SystemWorktreePage(QWidget):
 
         self._leave_turns()
         self._turn_page = TurnChangesPage(workdir, self._pages)
+        self._turn_page.reviewRequested.connect(self._review_turn_patch)
         self._pages.addWidget(self._turn_page)
         self._pages.setCurrentWidget(self._turn_page)
         self._header_icon.hide()
         self._title.setText("回合改动")
         self._back.show()
         self._back.setFocus()
+
+    def _review_turn_patch(self, patch, project_root):
+        host = self._context_provider().get("main_widget")
+        if host is not None:
+            host.open_worktree_diff(patch, project_root)
 
     def _leave_turns(self):
         if self._turn_page is None:

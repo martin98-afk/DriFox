@@ -219,6 +219,7 @@ from app.widgets.ui_helpers import (
     save_or_archive_session,
     setup_user_card_signals,
     show_diff_viewer,
+    show_html_preview,
     truncate_and_remove_round,
 )
 
@@ -1785,7 +1786,9 @@ class OpenAIChatToolWindow(ToolWindow):
         self._jump_target_card = None
         self._jump_reading_card = None
         self._jump_token = None
-        self._jump_realign_queued = False
+        self._jump_realign_timer = QTimer(self)
+        self._jump_realign_timer.setSingleShot(True)
+        self._jump_realign_timer.timeout.connect(self._realign_history_question)
         self._jump_settle_left: int = 0
         self._jump_settle_last_geom: Optional[tuple] = None
         # 撤销删除功能：回退条目栈由 input_card_module 创建（_undo_delete_store），
@@ -3116,12 +3119,14 @@ class OpenAIChatToolWindow(ToolWindow):
             elif event.type() in (QEvent.Hide, QEvent.ParentChange, QEvent.DeferredDelete):
                 self._forget_reading_offset()
         pinned = self.__dict__.get("_jump_reading_card")
-        if pinned is not None and not self._jump_realign_queued and (
-            (obj is pinned and event.type() == QEvent.Move)
-            or (obj is self.chat_container and event.type() in (QEvent.LayoutRequest, QEvent.Resize))
-        ):
-            self._jump_realign_queued = True
-            QTimer.singleShot(0, self._realign_history_question)
+        if pinned is not None:
+            if obj is pinned and event.type() == QEvent.Move:
+                # 卡片已经移动，绘制前在同一事件内补回其阅读位置。
+                self._realign_history_question()
+            elif obj is self.chat_container and event.type() in (QEvent.LayoutRequest, QEvent.Resize):
+                # 等 QScrollArea 更新可滚动范围，再复核被旧上界钳住的目标。
+                if not self._jump_realign_timer.isActive():
+                    self._jump_realign_timer.start(0)
         if (
             event.type() == QEvent.Resize
             and obj is self.__dict__.get("chat_container")
@@ -3476,9 +3481,10 @@ class OpenAIChatToolWindow(ToolWindow):
 
         compose(host=self, module_ids=["title_bar"], root_layout_factory=lambda h: None)
 
-        # 时间线节点不再显示为 UI 元素，但保留 widget 及其内部逻辑供历史问题弹窗使用
+        # 默认使用右侧提问刻度。旧时间线被显式显示时再生成节点。
         self.node_preview = ConversationNodePreview(self)
         self.node_preview.nodeClicked.connect(self._on_node_preview_clicked)
+        self.node_preview.refreshRequested.connect(self._update_node_preview)
         self.node_preview.setVisible(False)
 
         # 监听服务商配置变更，确保多窗口同步（全局监听，需尽早连接）
@@ -3930,6 +3936,7 @@ class OpenAIChatToolWindow(ToolWindow):
         _SYSTEM_CARD_COMMANDS = {
             "settings": ("打开设置面板", self._toggle_settings_card),
             "history": ("打开对话历史", self._open_workbench_history),
+            "diff": ("审阅当前会话修改的文件", self._open_diff_viewer),
             "memory": ("打开工作树管理", self._open_workbench_memory),
             "model_selector": ("选择模型", self._toggle_model_selector_card),
             "tool_control": ("打开工具控制面板", self._toggle_tool_control_card),
@@ -12648,8 +12655,6 @@ class OpenAIChatToolWindow(ToolWindow):
         if history_first_paint:
             self._begin_history_first_paint(session.session_id)
         self._load_message_batch(initial=True)
-        # 同步 batch 结构：确保 _batch_cards 和 _message_index 与布局一致
-        self._sync_batch_structures()
         self._restore_session_reading_position(position)
         # 🐛 修复（工作台刷新不及时）：会话显示完成的统一出口，按新 session_id
         # 重拉工作台数据（_load_session_from_record / _create_new_session /
@@ -15313,8 +15318,15 @@ class OpenAIChatToolWindow(ToolWindow):
                 pass
         return killed
 
+    def open_worktree_diff(self, patch: str, project_root) -> None:
+        """在当前会话审阅工作树快照。"""
+        from app.utils.diff_html import DiffHtmlGenerator
+
+        html = DiffHtmlGenerator.generate_html_report(patch)
+        show_diff_viewer(self, html, project_root=project_root)
+
     def _open_diff_viewer(self):
-        """打开差异查看窗口，显示当前会话修改文件的 git diff"""
+        """对比当前会话首次修改前的备份与工作目录中的文件。"""
         try:
             # 获取当前会话 ID
             session_id = self._current_session_id
@@ -15353,45 +15365,8 @@ class OpenAIChatToolWindow(ToolWindow):
                 )
                 return
 
-            # 提取文件路径列表（去重）
-            file_paths = list({op.get("file_path") for op in operations if op.get("file_path")})
-
-            if not file_paths:
-                InfoBar.warning(
-                    "提示",
-                    "未找到修改的文件",
-                    parent=TabManagerWindow.get_instance() or self.window(),
-                    position=InfoBarPosition.TOP_RIGHT,
-                )
-                return
-
-            # 生成 git diff
-            try:
-                from app.utils.diff_html import DiffHtmlGenerator
-
-                diff_output = DiffHtmlGenerator.get_diff_for_files(file_paths, session_id)
-            except Exception as e:
-                logger.warning(f"[DiffViewer] 获取 git diff 失败: {e}")
-                diff_output = ""
-
-            # 生成 HTML 报告
-            html = DiffHtmlGenerator.generate_html_report(diff_output or "", session_id)
-
-            # 内嵌显示差异（覆盖右侧对话区域，类似系统设置）
-            from app.widgets.cards.global_card_controller import get_global_card_controller
-
-            controller = get_global_card_controller()
-            if controller is not None:
-                controller.show_diff_viewer(html)
-                logger.info(f"[DiffViewer] 已内嵌显示差异面板，文件数: {len(file_paths)}")
-            else:
-                # 回退：弹窗模式
-                from app.utils.diff_viewer import DiffViewerWindow
-
-                viewer = DiffViewerWindow(parent=self)
-                viewer.load_html(html)
-                viewer.show()
-                logger.info(f"[DiffViewer] 已打开差异查看窗口，文件数: {len(file_paths)}")
+            html = generate_multi_file_diff_html(operations, working_tree=True)
+            show_diff_viewer(self, html)
 
         except ImportError as e:
             logger.error(f"[DiffViewer] 导入模块失败: {e}")
@@ -15848,12 +15823,8 @@ class OpenAIChatToolWindow(ToolWindow):
                         pass
             self._session_card_cache.pop(session.session_id, None)
             return False
-        batch_count = len(group_messages_for_display(session.messages))
-        if cache_entry.get("batch_count") != batch_count:
-            self._session_card_cache.pop(session.session_id, None)
-            return False
-
-        # 轻量快照只保留元信息，实际恢复仍由 session.messages 重建
+        # 元信息无法恢复 UI；消费掉记录，随后用当前会话消息分组一次。
+        self._session_card_cache.pop(session.session_id, None)
         return False
 
     def _welcome_history_list(self) -> list:
@@ -18376,38 +18347,26 @@ class OpenAIChatToolWindow(ToolWindow):
             logger.debug(f"[PartialFlush] 周期落盘失败（不影响流式）: {e}")
 
     def _update_node_preview(self):
+        preview = self.__dict__.get("node_preview")
+        if preview is None or _is_sip_deleted(preview):
+            return
+        if QThread.currentThread() != preview.thread():
+            # 后台保存完成也会经过这里。读取视图状态和刷新导航都交回主线程。
+            preview.refreshRequested.emit()
+            return
+
+        self._update_history_questions_badge()
+        if preview.isHidden():
+            return
         session = self.session_manager.get_current_session()
         if not session:
+            preview.clear_nodes()
             return
-
-        # 🛡️ Bug1 守卫：_save_current_session_to_history 可能由后台 finalize 线程
-        # （_launch_background_finalize）调用——窗口关闭后 node_preview 的 C++
-        # 对象随窗口树销毁，后台线程再访问抛 RuntimeError
-        # （wrapped C/C++ object of type ConversationNodePreview has been deleted）。
-        # 与项目既有 _is_sip_deleted 守卫模式一致：已销毁则跳过 UI 更新
-        # （node_preview 仅是时间线展示，后台持久化路径无需刷新 UI）。
-        if not hasattr(self, "node_preview") or _is_sip_deleted(self.node_preview):
+        version = (session.session_id, id(session), session._messages_version)
+        if preview._session_version == version:
             return
-
-        # [PERF] 版本守卫：一轮落定链（save 尾部 / _do_post_stream_cleanup /
-        # 引擎错误路径）会对本方法触发 2~3 次，每次都全量遍历 session.messages
-        # 重建节点。消息版本未变 = 内容未变 = 预览必然相同，直接跳过。
-        # 版本由 session 写入口（set_messages/append 等）bump，切换会话后
-        # 新 session 的 version 可能相同，键里带上 session id。
-        _ver_key = (
-            getattr(session, "session_id", ""),
-            getattr(session, "_messages_version", 0),
-        )
-        if getattr(self, "_last_node_preview_ver", None) == _ver_key:
-            return
-        self._last_node_preview_ver = _ver_key
-
-        # 使用辅助函数构建 node preview 数据
-        node_data = build_node_preview_from_session(session, content_to_text, max_len=30)
-
-        self.node_preview.update_nodes(node_data)
-        # 同步更新历史问题徽章
-        self._update_history_questions_badge()
+        preview.update_nodes(build_node_preview_from_session(session, content_to_text, max_len=30))
+        preview._session_version = version
 
     def _scroll_to_target_node_index(self, target_index: int, target_batch_index=None):
         """
@@ -18769,7 +18728,6 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def _realign_history_question(self):
         """历史卡片异步落高后，按已经排版的目标卡补正阅读位置。"""
-        self._jump_realign_queued = False
         card = self._jump_reading_card
         if card is None:
             return
@@ -19773,7 +19731,6 @@ class OpenAIChatToolWindow(ToolWindow):
                 self._visible_batch_end = len(self._message_batch)
                 self._visible_batch_start = max(0, self._visible_batch_end - self._initial_visible_batch_count)
                 self._load_message_batch(initial=True)
-                self._sync_batch_structures()
         except Exception as e:
             logger.error(f"[RESTORE] 全量重建失败: {e}")
 
@@ -20452,7 +20409,7 @@ class OpenAIChatToolWindow(ToolWindow):
             )
 
             # 使用辅助函数获取第一个文件操作
-            success, backup_path, _ = get_first_file_operation(operations)
+            success, backup_path, operation = get_first_file_operation(operations)
             if not success:
                 # 🛡️ Fallback：备份文件缺失时，从会话消息中提取内嵌 diff
                 logger.info(
@@ -20463,7 +20420,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
             # 使用辅助函数读取备份文件和生成 diff
             old_content, new_content, backup_file = read_backup_files(backup_path)
-            html = generate_diff_html(old_content, new_content, backup_file)
+            html = generate_diff_html(old_content, new_content, backup_file, file_path=operation.get("file_path"))
 
             # 显示差异
             show_diff_viewer(self, html)
@@ -25677,7 +25634,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 tool_call_id=payload.get("tool_call_id", ""),
                 arguments=payload.get("arguments") or {},
             )
-            show_diff_viewer(self, html, title="工具调用参数预览")
+            show_html_preview(self, html, title="工具调用参数预览")
         except Exception as e:
             logger.error(f"[Permission] Preview error: {e}")
             InfoBar.error(
@@ -27606,6 +27563,8 @@ class OpenAIChatToolWindow(ToolWindow):
             # 标签页隔离：仅活跃窗口可推送 UI 更新
             if tm.get_current_window() is not self:
                 return
+            for view in tuple(self.__dict__.get("_diff_review_tabs", {}).values()):
+                view.sync_owner()
             tm.refresh_workbench()
         except Exception:
             pass
