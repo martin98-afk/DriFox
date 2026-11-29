@@ -11,6 +11,8 @@
 修复后：reset 递增 seq + 复位 inflight/pending → 落地时 seq 守卫直接丢弃。
 """
 
+from unittest.mock import MagicMock
+
 from app.widgets import card_viewers as cv
 from app.widgets.card_viewers import CodeWebViewer
 
@@ -38,30 +40,30 @@ class _FakePool:
         return fut
 
 
-def test_reset_for_reuse_invalidates_inflight(monkeypatch, qtbot, qapp):
+def test_reset_for_reuse_invalidates_inflight(monkeypatch):
     """提交不落地 → reset_for_reuse → seq 递增/inflight False/pending None → 旧结果被丢弃。"""
-    monkeypatch.setattr(cv, "_RENDER_POOL", _FakePool())
-    from PyQt5.QtWebEngineWidgets import QWebEngineProfile
-
-    profile = QWebEngineProfile(qapp)
-    monkeypatch.setattr("app.widgets.card_viewers.get_shared_web_profile", lambda: profile)
-    monkeypatch.setattr(CodeWebViewer, "_load_skeleton", lambda self: None)
-    viewer = CodeWebViewer()
-    qtbot.addWidget(viewer)
+    pool = _FakePool()
+    monkeypatch.setattr(cv, "_RENDER_POOL", pool)
+    viewer = MagicMock()
+    viewer._render_seq = viewer._final_render_seq = viewer._live_probe_gen = 0
+    viewer._render_inflight = False
+    viewer._is_js_ready = False
+    viewer._collect_render_snapshot.return_value = {}
 
     # 1) 提交不落地：假池只登记不执行，在途状态真实产生
-    viewer._sequence_render("<p>很长的一段消息内容</p>", False)
+    CodeWebViewer._sequence_render(viewer, "<p>很长的一段消息内容</p>", False)
     assert viewer._render_inflight is True, "FakePool 下提交应处于在途态"
+    assert len(pool.jobs) == 1
     old_seq = viewer._render_seq
     assert old_seq >= 1
 
     # 2) 归还复用：必须作废在途渲染
-    viewer.reset_for_reuse()
+    CodeWebViewer.reset_for_reuse(viewer)
     assert viewer._render_seq == old_seq + 1, "reset 必须递增 seq 使在途结果过期"
     assert viewer._render_inflight is False, "reset 必须复位在途标志"
     assert viewer._render_pending is None, "reset 必须清空积压快照"
 
     # 3) 旧任务结果落地：seq 守卫丢弃，不得应用到复用后的新卡
-    viewer._apply_render_result(old_seq, "<p>old content</p>")
+    CodeWebViewer._apply_render_result(viewer, old_seq, "<p>old content</p>")
     assert viewer._last_rendered_html != "<p>old content</p>", "旧渲染结果不得落到新卡片"
     assert viewer._last_rendered_html is None, "落地被丢弃后不应有任何 HTML 应用（reset 清理基线为 None）"

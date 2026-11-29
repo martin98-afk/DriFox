@@ -1,9 +1,11 @@
 """长会话滑块经过未挂载的消息时，直接绘制视口内的文字摘录。"""
 
+import weakref
 from itertools import count
 
 from PyQt5.QtCore import QEvent, QRect, Qt
-from PyQt5.QtGui import QColor, QPainter
+from PyQt5 import sip
+from PyQt5.QtGui import QColor, QPainter, QRegion
 from PyQt5.QtWidgets import QWidget
 
 from app.utils.design_tokens import Colors
@@ -75,6 +77,7 @@ class HistoryExcerpt(QWidget):
 
     def __init__(self, text, parent):
         super().__init__(parent)
+        self._viewer = None
         self.token = str(next(self._tokens))
         self.text = text
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
@@ -95,6 +98,18 @@ class HistoryExcerpt(QWidget):
         box = self.rect().adjusted(8, visible.top() + 2, -8, 0)
         painter.drawText(box, Qt.TextWordWrap | Qt.AlignTop | Qt.AlignLeft, self.text)
 
+    def attach_viewer(self, viewer):
+        # 首次合成就使用摘录所在正文区的尺寸，避免从 40px 空页再拉伸一次。
+        viewer.setFixedHeight(viewer.clamp_surface_height(max(1, self.parentWidget().height())))
+        # WebEngine 的合成层可能盖过普通 Qt 子控件。只裁掉绘制，页面仍然可见并正常排版。
+        self._viewer = weakref.ref(viewer)
+        viewer.setMask(QRegion(0, 0, 1, 1))
+        viewer.page()._history_excerpt = self
+        self.raise_()
+
     def dismiss(self):
+        viewer = self._viewer() if self._viewer is not None else None
+        if viewer is not None and not sip.isdeleted(viewer):
+            viewer.clearMask()
         self.hide()
         self.deleteLater()

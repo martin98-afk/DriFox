@@ -3541,18 +3541,6 @@ class CodeWebViewer(QWebEngineView):
                     opacity: 1;
                     transform: translateX(0);
                 }}
-                /* 卡片进入动画：逐行 stagger fade-in（backwards 保证延迟期隐藏，
-                   播完恢复自然样式，不锁死 transform，hover 位移不受影响） */
-                @keyframes session-item-in {{
-                    from {{ opacity: 0; transform: translateY(6px); }}
-                    to {{ opacity: 1; transform: translateY(0); }}
-                }}
-                .session-item.context-tag {{
-                    animation: session-item-in 0.32s ease backwards;
-                }}
-                @media (prefers-reduced-motion: reduce) {{
-                    .session-item.context-tag {{ animation: none; }}
-                }}
                 .welcome-empty {{
                     opacity: 0.55;
                     font-size: {tag_font_size}px;

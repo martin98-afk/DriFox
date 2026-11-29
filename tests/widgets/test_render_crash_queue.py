@@ -247,17 +247,14 @@ def test_webgl_count_does_not_promote_render_crash(monkeypatch):
     assert v.needRecreate.emit.call_count == 1  # 崩溃路径未额外触发重建
 
 
-def test_counters_reset_independently_on_reuse(monkeypatch, qtbot, qapp):
+def test_counters_reset_independently_on_reuse(monkeypatch):
     """两路径计数在 reset_for_reuse 中独立清零（T11 变更指令 ④）"""
     from app.widgets.message_card import CodeWebViewer
 
-    from PyQt5.QtWebEngineWidgets import QWebEngineProfile
-
-    profile = QWebEngineProfile(qapp)
-    monkeypatch.setattr("app.widgets.card_viewers.get_shared_web_profile", lambda: profile)
-    monkeypatch.setattr(CodeWebViewer, "_load_skeleton", lambda self: None)
-    v = CodeWebViewer()
-    qtbot.addWidget(v)
+    v = MagicMock()
+    v.page.return_value = None
+    v._is_js_ready = False
+    v._render_seq = v._final_render_seq = v._live_probe_gen = 0
     discard = MagicMock()
     monkeypatch.setattr(RenderCrashQueue, "get_instance", classmethod(lambda cls: MagicMock(discard=discard)))
     v._render_crash_count = 3

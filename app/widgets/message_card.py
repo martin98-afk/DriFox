@@ -1968,22 +1968,18 @@ class MessageCard(SimpleCardWidget):
         new_top = list(top_by_count or [])
         # 数据无变化时跳过重渲染：其他标签页对话完成广播到本窗口时，
         # 若新会话不在本窗口当前项目下（按项目过滤），recent/top 完全不变，
-        # 重渲染会白播一遍 stagger fade-in 动画。
+        # 重渲染只是白白重建 DOM。
         if new_recent == old_recent and new_top == old_top:
             return
         self._welcome_recent = new_recent
         self._welcome_top = new_top
         if self._welcome_mode != "sessions":
             return
-        # 软刷新：数据更新导致的重渲染，抑制 session-item 进入动画（仅首次
-        # 进入播放），避免其他标签页对话完成广播到本窗口时所有列表项重播
-        # stagger fade-in（见 _render_sessions_body / _render_item 的 suppress_anim）。
         body_html = _render_welcome_body(
             self._welcome_mode,
             self._welcome_recent,
             self._welcome_top,
             self._get_welcome_window_context(),
-            suppress_anim=True,
         )
         # 增量替换优先：可见窗口只换 #welcome-sessions-root 的 innerHTML，
         # 问候语/欢迎 tab 栏原地保留，零整页重排闪动；viewer 未就绪或窗口
@@ -2911,6 +2907,8 @@ class MessageCard(SimpleCardWidget):
 
         # 故意不入池：旧 viewer 已 _context_lost 或崩溃 >2 次，_is_usable 必然
         # 拒绝；复用会污染池的可复用口径，直接销毁。
+        old_page = self.viewer.__dict__.get("_page")
+        excerpt = old_page.__dict__.pop("_history_excerpt", None) if old_page is not None else None
         self._viewer_layout.removeWidget(self.viewer)
         self.viewer.deleteLater()
 
@@ -2943,6 +2941,8 @@ class MessageCard(SimpleCardWidget):
             setattr(self.viewer, "_restore_finished_ids", self._finished_streaming_ids)
 
         self._viewer_layout.addWidget(self.viewer)
+        if excerpt is not None:
+            excerpt.attach_viewer(self.viewer)
         # 钉住重建前高度；首个真实高度上报时由 _commit_viewer_height 里的
         # _unpin_layout_height 解除（与 T42 占位重建同一机制）。
         if self.role != "welcome":
@@ -4032,7 +4032,7 @@ class MessageCard(SimpleCardWidget):
         self.detach_viewer()
         if self.viewer is None:
             # 软刷新可能只更新过 DOM，必须用最新会话列表恢复。
-            body = _render_sessions_body(self._welcome_recent, self._welcome_top, suppress_anim=True)
+            body = _render_sessions_body(self._welcome_recent, self._welcome_top)
             self._render_welcome_with_body(body)
             self._render_deferred = True
 
@@ -4480,10 +4480,7 @@ class MessageCard(SimpleCardWidget):
             self._viewer_layout.addWidget(self.viewer)
             excerpt = self.__dict__.pop("_history_excerpt", None)
             if excerpt is not None:
-                # 首次合成就使用摘录所在正文区的尺寸，避免从 40px 空页再拉伸一次。
-                self.viewer.setFixedHeight(self.viewer.clamp_surface_height(max(1, self._viewer_container.height())))
-                excerpt.raise_()
-                self.viewer.page()._history_excerpt = excerpt
+                excerpt.attach_viewer(self.viewer)
             self._lazy_rendered = True
             # 创建 viewer 完成（不可见门控已放行），清除"推迟渲染"标记；
             # 若下方 set_content 因 JS 未就绪再次 deferred，由 _on_js_ready 兜底补渲。
@@ -6763,7 +6760,6 @@ def _render_welcome_body(
     recent_sessions: list,
     top_by_count: list,
     window_context: Optional[dict] = None,
-    suppress_anim: bool = False,
 ) -> str:
     """渲染欢迎卡片 body（不含标题和 tabs）；按 mode 分发
 
@@ -6802,7 +6798,7 @@ def _render_welcome_body(
             return tab.render_func(ctx) or ""
     except Exception:
         pass
-    return _render_sessions_body(recent_sessions, top_by_count, suppress_anim=suppress_anim)
+    return _render_sessions_body(recent_sessions, top_by_count)
 
 
 _SESSION_ROWS = 3  # 双列网格行数（每分类显示 3×2 = 6 张）
@@ -6827,21 +6823,17 @@ def _session_duration_days(created_at: str) -> int:
     return max((datetime.now() - start).days, 0)
 
 
-def _render_sessions_body(recent_sessions: list, top_by_count: list, suppress_anim: bool = False) -> str:
+def _render_sessions_body(recent_sessions: list, top_by_count: list) -> str:
     """渲染会话导览 body：最近 / 最活跃两个卡片双列网格（每分类 3 行）
 
     每张卡片：标题/副标题 + 右侧标签 + hover 滑入箭头（无图钉徽章：彩色 emoji
     贴片与卡片内线性图标体系混排显脏，信息量也不增，故移除）。
     复用 .context-tag 点击事件链（data-type="session" + data-session-id），
-    仅替换视觉外观，JS 拦截逻辑不变。
+    仅替换视觉外观，JS 拦截逻辑不变。列表项插入即定态，不做进入动画。
     """
 
-    def _render_item(s: dict, count_mode: bool, idx: int, suppress_anim: bool = False) -> str:
-        """渲染单个会话卡片；idx 用于 stagger 动画延迟
-
-        suppress_anim=True（软刷新：其他标签页会话变更广播到本窗口）时用内联
-        `animation:none` 覆盖 CSS 进入动画，避免列表项重播 stagger fade-in。
-        """
+    def _render_item(s: dict, count_mode: bool) -> str:
+        """渲染单个会话卡片"""
         t = escape(s.get("title", "未命名会话"))
         sid = escape(s.get("session_id", ""))
         if count_mode:
@@ -6853,7 +6845,6 @@ def _render_sessions_body(recent_sessions: list, top_by_count: list, suppress_an
             meta = f"{date_str}{days_part}"
         else:
             meta = escape(s.get("last_time") or "")
-        anim_style = "animation: none;" if suppress_anim else f"animation-delay:{idx * 55}ms"
         # 右侧 tag：最近 = 相对时间，最活跃 = 消息数（同一套中性色，仅文案不同）
         if count_mode:
             mc = s.get("message_count", 0)
@@ -6863,8 +6854,7 @@ def _render_sessions_body(recent_sessions: list, top_by_count: list, suppress_an
             tag_html = f'<span class="session-item-tag">{escape(rel_label)}</span>'
         return (
             f'<div class="context-tag session-item" data-type="session" '
-            f'data-session-id="{sid}" data-action="session" '
-            f'style="{anim_style}">'
+            f'data-session-id="{sid}" data-action="session">'
             f'<span class="session-item-body">'
             f'<span class="session-item-title">{t}</span>'
             f'<span class="session-item-meta">{meta}</span>'
@@ -6878,20 +6868,16 @@ def _render_sessions_body(recent_sessions: list, top_by_count: list, suppress_an
         title: str,
         items: list,
         count_mode: bool = False,
-        start_idx: int = 0,
-        suppress_anim: bool = False,
         more_btn: str = "",
     ) -> str:
         """渲染单个分类 section；items 为空则返回空串
 
-        start_idx: 全局连续卡片序号起点，保证跨分区的 stagger 动画连贯
-        （否则两个分区各自从 0 开始，动画同时播放显得凌乱）。
         more_btn: 非空时在分区 header 右侧渲染快捷按钮，值为 data-type（action 名）。
         """
         if not items:
             return ""
         shown = items[: _SESSION_ROWS * _SESSION_COLS]
-        rows = "".join(_render_item(s, count_mode, start_idx + i, suppress_anim) for i, s in enumerate(shown))
+        rows = "".join(_render_item(s, count_mode) for s in shown)
         more = ""
         if more_btn:
             more = (
@@ -6912,14 +6898,9 @@ def _render_sessions_body(recent_sessions: list, top_by_count: list, suppress_an
         "最近会话",
         recent_sessions,
         count_mode=False,
-        start_idx=0,
-        suppress_anim=suppress_anim,
         more_btn="workbench_history",
     )
-    top_start = len(recent_sessions[: _SESSION_ROWS * _SESSION_COLS])
-    top_block = _render_section(
-        "最活跃会话", top_by_count, count_mode=True, start_idx=top_start, suppress_anim=suppress_anim
-    )
+    top_block = _render_section("最活跃会话", top_by_count, count_mode=True)
     # 包根元素：软刷新增量替换的稳定锚点（refresh_welcome_data →
     # _refresh_welcome_body_incremental 只换本容器 innerHTML，不整页重建）
     if not (recent_block or top_block):

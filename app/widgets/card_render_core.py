@@ -3873,7 +3873,9 @@ _SKELETON_CACHE_MAX = 48
 # v104：两种思考流共用预览样式，移除空预览提示。
 # v105：分组只忽略与程序写入位置相同的滚动事件，同帧手动上翻可以退出跟随。
 # v106：仅在有注入工具框时去重，覆盖已折叠分组中的正式块。
-_SKELETON_CACHE_VERSION = 109
+# +1（v110）：欢迎卡片会话列表摘除进入动画（session-item-in keyframes +
+# 逐条 animation-delay 内联；列表项插入即定态）。CSS 资产变更，旧骨架缓存须失效。
+_SKELETON_CACHE_VERSION = 110
 
 
 def _js_literal(value) -> str:

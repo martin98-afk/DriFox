@@ -682,10 +682,13 @@ def test_drag_back_into_recycled_tall_reply(ui_app, qtbot, monkeypatch):
         image = QImage(box.size(), QImage.Format_ARGB32)
         image.fill(Qt.transparent)
         excerpt.render(image, QPoint(), QRegion(box), QWidget.DrawChildren)
-        assert any(image.constBits().asstring(image.byteCount())[3::4])
+        pixels = image.constBits().asstring(image.byteCount())
+        assert any(pixels[3::4]) and not all(pixels[3::4])
+        assert not blocked[0].mask().isEmpty()
         assert abs(bar.value() - card.y() - offset) <= 2
     render(blocked[0])
     qtbot.waitUntil(lambda: sip.isdeleted(excerpt), timeout=10000)
+    assert blocked[0].mask().isEmpty()
     qtbot.waitUntil(lambda: bool(mw._batch_cards[idx] and mw._batch_cards[idx][0].is_layout_height_settled()))
     qtbot.wait(800)
     card = mw._batch_cards[idx][0]
