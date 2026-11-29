@@ -466,8 +466,8 @@ def main():
 
     # 🖱️ 按钮点击夺焦守卫：QPushButton/QToolButton 默认带 ClickFocus，鼠标点过
     # 就留下焦点环（浅色主题下的一圈浅蓝描边，2026-11-15 标题栏、2026-11-29
-    # 项目托盘二次复发）。应用级剥掉 ClickFocus 位，保留 TabFocus。详见
-    # app/utils/click_focus_guard.py。
+    # 项目托盘二次复发）。FocusIn 时按 reason 释放鼠标/弹层回填的焦点，键盘
+    # Tab 焦点照常保留。详见 app/utils/click_focus_guard.py。
     from app.utils.click_focus_guard import install_guard as _install_click_focus_guard
 
     _install_click_focus_guard(app)
