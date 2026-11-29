@@ -3208,6 +3208,9 @@ class MarketplaceCard(QWidget):
         self._content_layout.setSpacing(_CARD_GAP)
         self._content_layout.setAlignment(Qt.AlignTop)
         self._grid_items = None
+        # 尾部拉伸空行（_sync_content_size 维护）：顶层布局的 setAlignment
+        # 不生效，多余高度会摊给各行 → 单卡片被撑满整页
+        self._grid_stretch_row = -1
         self._scroll.setWidget(self._content)
         # 平滑滚动：qfluentwidgets SmoothScrollDelegate（与主程序对话区同款引擎）
         # 400ms 插值 60fps + 连滚加速；自绘悬浮滚动条接管原生条（同主程序视觉）
@@ -4243,8 +4246,18 @@ class MarketplaceCard(QWidget):
                 row, col = divmod(i, columns)
                 span = columns if i == len(cards) - 1 and col == 0 else 1
                 grid.addWidget(card, row, col, 1, span)
+            rows = (len(cards) + columns - 1) // columns
             if footer is not None:
-                grid.addWidget(footer, (len(cards) + columns - 1) // columns, 0, 1, columns)
+                grid.addWidget(footer, rows, 0, 1, columns)
+                rows += 1
+            # 多余高度交给尾部空行：QGridLayout 作为 QWidget 顶层布局时
+            # setAlignment(AlignTop) 不生效（只对作为子项的 layout 有效），
+            # 内容不足视口高度时剩余空间会被平均摊给各行 → 单卡片被撑满
+            # 整页。旧拉伸行必须清零，否则行数变少后它会落在真实卡片行上。
+            if self._grid_stretch_row >= 0:
+                grid.setRowStretch(self._grid_stretch_row, 0)
+            grid.setRowStretch(rows, 1)
+            self._grid_stretch_row = rows
             self._grid_items = items
         height = max(viewport.height(), grid.sizeHint().height())
         self._content.resize(viewport.width(), height)
