@@ -12,21 +12,32 @@ def grouped_runs(kinds, *, streaming):
 
 
 CSS = '''
-#content-placeholder > .dfx-group-button { appearance:none; display:flex; align-items:center; width:100%; gap:.45em;
+#content-placeholder > .dfx-group-button { appearance:none; display:flex; align-items:center; width:100%;
  background:transparent; border:0; outline:none; text-align:left; font:inherit; font-size:.82em;
- line-height:1.5; color:var(--text-muted); cursor:pointer; padding:4px 0; margin:2px 0; }
+ /* 行高与组内内容行同一度量：padding 4px×2 + 22px 图标槽 = 30px 行高，
+   标题行与工具/思考行等高，展开时行距才不会一紧一松。 */
+ line-height:22px; color:var(--text-muted); cursor:pointer;
+ /* 与组内内容行同度量：左右 padding 10px、首槽 22px、槽到文字 6px，
+    标题行文字与下方工具/思考行文字落在同一竖线。
+    间距一律用 margin：Qt WebEngine 5.15(Chromium 83) 布局层不支持 flex gap。 */
+ padding:4px 10px; margin:2px 0; }
+/* 首槽固定 22px：箭头/图标无论多大都占同一格，后面文字左缘才稳定。
+   箭头/图标自身宽 .38em / 1em，两侧 margin 各补一半余量 → 总占位恒为 22px。 */
 .dfx-group-button:not([data-group-complete])::before, .dfx-group-button[data-group-complete]::after {
- content:''; flex:0 0 auto; width:.38em; height:.38em; margin:0 .4em 0 .2em;
+ content:''; flex:0 0 auto; width:.38em; height:.38em; margin:0 calc((22px - .38em) / 2);
  border-right:1.3px solid currentColor; border-bottom:1.3px solid currentColor; opacity:.76;
  transform:rotate(-45deg); transition:transform 120ms ease; }
 .dfx-group-button:not([data-group-complete])[aria-expanded=true]::before,
 .dfx-group-button[data-group-complete][aria-expanded=true]::after { transform:rotate(45deg); }
 .dfx-group-button[data-group-complete]::before {
- content:''; flex:0 0 1em; height:1em; background:currentColor;
+ content:''; flex:0 0 auto; width:1em; height:1em; margin:0 calc((22px - 1em) / 2);
+ background:currentColor;
  -webkit-mask:var(--dfx-group-icon, url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round'%3E%3Cpath d='M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8v.5z'/%3E%3C/svg%3E")) center / contain no-repeat;
 }
-.dfx-group-button[data-group-complete] .dfx-group-label {
- min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis;
+/* 摘要按内容宽，失败计数紧跟其后；不设 flex:1 —— 撑满会把「N 次失败」推到行尾。 */
+.dfx-group-button .dfx-group-label {
+ min-width:0; margin:0 6px; overflow:hidden; white-space:nowrap;
+ text-overflow:ellipsis;
 }
 .dfx-group-button[data-group-complete]:hover .dfx-group-label,
 body.dfx-key-focus .dfx-group-button[data-group-complete]:focus .dfx-group-label { color:var(--text); }

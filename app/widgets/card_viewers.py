@@ -3233,7 +3233,9 @@ class CodeWebViewer(QWebEngineView):
                     white-space: pre-wrap;
                     word-break: break-word;
                     margin: 0;
-                    padding: 0;
+                    /* 原先 padding:0，文字直接贴到面板左右边缘，与上下工具行/思考行
+                       的 10px 内边距对不上。取与内容行同规格的 4px 10px。 */
+                    padding: 4px 10px;
                     color: var(--text-secondary);
                     background: {"rgba(15, 23, 42, 0.03)" if _is_light_diff else "rgba(255, 255, 255, 0.03)"};
                     border-radius: 4px;
@@ -3246,6 +3248,40 @@ class CodeWebViewer(QWebEngineView):
                     overflow-x: hidden;
                     -webkit-mask-image: linear-gradient(180deg, transparent 0, #000 30%);
                     mask-image: linear-gradient(180deg, transparent 0, #000 30%);
+                }}
+                /* 分组内的流式思考正文：文字与组内各行同一竖线
+                   （行 padding 10px + 图标槽 22px + 槽到文字 6px = 38px）。
+                   必须带 #content-placeholder / #tool-content 前缀：上方基础规则是
+                   (1,2,0)，纯 class 选择器（0,3,0）特异性不够会被压过。
+                   图标用 ::before 绝对定位，不进文本流 —— 流式期 JS 会持续
+                   `tailNode.appendData()`，插入子元素会打断纯文本追加。 */
+                #content-placeholder .dfx-group-items .think-streaming-live,
+                #tool-content .dfx-group-items .think-streaming-live,
+                #content-placeholder .dfx-group-items .v2-live-text.think-compact,
+                #tool-content .dfx-group-items .v2-live-text.think-compact {{
+                    position: relative;
+                    padding-left: 38px;
+                }}
+                #content-placeholder .dfx-group-items .think-streaming-live::before,
+                #tool-content .dfx-group-items .think-streaming-live::before,
+                #content-placeholder .dfx-group-items .v2-live-text.think-compact::before,
+                #tool-content .dfx-group-items .v2-live-text.think-compact::before {{
+                    content: '';
+                    position: absolute;
+                    left: 14px;
+                    top: 50%;
+                    width: {scale_icon_size(14)}px;
+                    height: {scale_icon_size(14)}px;
+                    margin-top: {-scale_icon_size(14) // 2}px;
+                    background-color: var(--text-muted, #8b949e);
+                    {_ci_mask_think}
+                    -webkit-mask-repeat: no-repeat;
+                    -webkit-mask-position: center;
+                    -webkit-mask-size: contain;
+                    mask-repeat: no-repeat;
+                    mask-position: center;
+                    mask-size: contain;
+                    pointer-events: none;
                 }}
                 /* v2 前缀切片产物：已闭合段落的 markdown 正式渲染结果。
                    与相邻的 .v2-live-text 之间要留出正常段落间距（tail 是续写段落） */
@@ -3742,21 +3778,39 @@ class CodeWebViewer(QWebEngineView):
                 .think-compact[data-block-key] {{
                     display: flex;
                     align-items: flex-start;
-                    gap: 6px;
                     box-sizing: border-box;
                     /* 预览行是整行条：背景铺满可用宽度，不随文字长短收缩 */
                     width: 100%;
                     max-width: 100%;
                     margin: 2px 0;
-                    padding: 3px 8px;
+                    /* 与 .tool-block__summary 同度量：padding 4px 10px + 22px 图标框 +
+                       22px 行高 → 行高 30px，图标右缘到文字 6px，文字左缘与工具行同一竖线。
+                       间距不能用 flex gap：Qt WebEngine 5.15(Chromium 83) 布局层不支持，
+                       gap 声明生效但不产生间距（实测盒宽不变）。 */
+                    padding: 4px 10px;
                     color: var(--text-secondary);
                     font-family: var(--dfx-font-family);
                     font-size: {tag_font_size}px;
-                    line-height: 1.5;
+                    line-height: 22px;
                 }}
+                /* 固定宽图标框：图标无论多大都占同一格，文字左缘才稳定在同一竖线。
+                   14px 图标居中在 22px 框内，与工具行 18px 图标同框宽。 */
+                .think-compact__icon {{
+                    flex: 0 0 22px;
+                    width: 22px;
+                    height: 22px;
+                    display: flex;
+                    align-items: center;
+                    justify-content: center;
+                }}
+                .think-compact__icon > .ci-think {{
+                    flex: none;
+                }}
+                /* 历史 DOM 兜底：旧渲染没有 .think-compact__icon 包裹，
+                   图标是直系子节点，仍按旧规则贴首行（重渲染后走上面的框）。 */
                 .think-compact > .ci-think {{
                     flex: none;
-                    margin-top: calc(0.75em - {scale_icon_size(14) / 2}px);
+                    margin-top: calc(0.5em - {scale_icon_size(14) / 2}px);
                 }}
                 .think-preview-text {{
                     display: -webkit-box;
@@ -3764,6 +3818,7 @@ class CodeWebViewer(QWebEngineView):
                     -webkit-line-clamp: 2;
                     flex: 1 1 auto;
                     min-width: 0;
+                    margin-left: 6px;
                     overflow: hidden;
                     white-space: normal;
                     overflow-wrap: anywhere;

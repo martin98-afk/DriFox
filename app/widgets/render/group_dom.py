@@ -155,6 +155,15 @@ window._applyMessageGroups = function(groups, streaming) {
         }
         var opened = manual.has(key) ? manual.get(key) : g[2];
         var label = g[3], failed = g[4] || '';
+        // 失败文案自带前导标点（describe_group 返回 "，1 次失败"）。整串塞进
+        // .dfx-group-fail 会把逗号一起染红，读起来像"逗号也是失败信息"。
+        // 标点归摘要、数字与「失败」留红字。
+        var lead = '';
+        if (failed && '，,、· '.indexOf(failed.charAt(0)) >= 0) {
+            lead = failed.charAt(0);
+            failed = failed.slice(1);
+            label += lead;
+        }
         if (b.textContent !== label + failed) {
             var summary = document.createElement('span'); summary.className = 'dfx-group-label';
             summary.textContent = label; b.textContent = ''; b.appendChild(summary);

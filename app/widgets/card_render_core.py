@@ -1574,9 +1574,13 @@ def _render_think_block(content: str, completed: bool = True, compact: bool = Fa
                 label = f"<strong>{escape(title)}</strong>" + (f" · {escape(sample)}" if sample else "")
             block_seed = f"{content}|1"
             block_key = "think-" + hashlib.sha1(block_seed.encode("utf-8")).hexdigest()[:12]
+            # 图标与文字用固定宽图标框 + margin 对齐：Qt WebEngine 5.15(Chromium 83)
+            # 布局层不支持 flex gap（CSS.supports 报 true 但盒宽不变），靠 gap 撑的
+            # 间距全部失效 → 思考行文字贴图标右缘，比工具行少 14px。
+            _icon_box = scale_icon_size(14)
             return (
                 f'<div class="think-compact" data-block-key="{block_key}"{_flip_attr}>'
-                f'{_get_think_icon_html(scale_icon_size(14))}'
+                f'<span class="think-compact__icon">{_get_think_icon_html(_icon_box)}</span>'
                 f'<span class="think-preview-text">{label}</span></div>'
             )
 
@@ -3879,7 +3883,12 @@ _SKELETON_CACHE_MAX = 48
 # （.tool-expanded-content / .think-content）补浅色底与圆角，标题行保持透明。
 # +1（v112）：简洁模式展开后的分组栏（.dfx-group-body）整体补浅底与圆角，
 # 组内思考行改透明避免叠第二层底；分组标题行（.dfx-group-button）保持透明。
-_SKELETON_CACHE_VERSION = 112
+# +1（v113）：简洁模式组内各行统一到同一竖线——思考行改用 22px 固定图标框 +
+# margin 间距（Qt WebEngine 5.15 布局层不支持 flex gap，靠 gap 撑的间距全失效），
+# padding / 行高 / 字号与工具行对齐。
+# +1（v114）：简洁模式分组的失败计数，前导逗号归还摘要色，只给计数与「失败」标红。
+# +1（v115）：思考流式预览补左右内边距（原 padding:0 贴边），分组内与各行文字同竖线。
+_SKELETON_CACHE_VERSION = 115
 
 
 def _js_literal(value) -> str:
