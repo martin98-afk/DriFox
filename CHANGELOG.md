@@ -1,9 +1,9 @@
 ## 未发布
 
 
-## [v0.7.8] - 2026-11-29
+## [v0.7.8] - 2026-11-29 (重新发布 #2)
 
-自 v0.7.7 以来的变更 | 提交数：58 · 文件变更：320 · +19468/-6312 | 贡献者：dingma, drifox-bot, martin98-afk
+自 v0.7.7 以来的变更 | 提交数：60 · 文件变更：321 · +19539/-6313 | 贡献者：dingma, drifox-bot, martin98-afk
 
 ### ✨ 新功能 (New Features)
 
@@ -60,6 +60,10 @@
 - 依赖：msgspec 0.23.0、jsonschema 进包。
 - 测试：新增 schema 角色裁剪、团队邮件裁剪、token 用量缓存字段、工具结果硬上限、`glob` 多模式去重、diff 审阅页生命周期、终端工作台、欢迎页布局、点击焦点守卫、FlowLayout 尺寸自洽等用例。
 - 插件市场索引自动重生成（`marketplace.json`，CI）。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #2 追加
+
+- **Windows 发行版终端缺少运行时二进制** (`Drifox-release.spec` · `plugins/terminal/README.md`): 发行打包 spec 补入终端依赖的可执行文件，安装版工作台终端在 Windows 下不再因缺少二进制而启动失败；README 同步写明依赖项。
 
 ## [v0.7.7] - 2026-11-28 (重新发布 #7)
 
