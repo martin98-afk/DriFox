@@ -1,9 +1,9 @@
 ## 未发布
 
 
-## [v0.7.8] - 2026-11-29 (重新发布 #5)
+## [v0.7.8] - 2026-11-29 (重新发布 #6)
 
-自 v0.7.7 以来的变更 | 提交数：69 · 文件变更：371 · +22857/-7382 | 贡献者：dingma, drifox-bot, martin98-afk
+自 v0.7.7 以来的变更 | 提交数：71 · 文件变更：374 · +22906/-7383 | 贡献者：dingma, drifox-bot, martin98-afk
 
 ### ✨ 新功能 (New Features)
 
@@ -94,6 +94,13 @@
 ### 🐛 问题修复 (Bug Fixes) · 重新发布 #5 追加
 - **WebEngine 回调内信号分发闪退** (`app/widgets/card_viewers.py`): 打包版 ACCESS_VIOLATION（RIP=QtCore.pyd+0x14C342，QMetaObject::activate → PyQt 槽代理 → READ 0x0）根因是 Chromium `javaScriptConsoleMessage` 回调栈内同步 emit 几何信号、走 Qt 连接表派发到失效 receiver。height / group_height / body_geom / inner_scrollable / card_reading 五个高频信号改为弱引用 + `sip.isdeleted` 直投 viewer（语义等同 DirectConnection、帧时序不变），Qt 信号仅保留给外部观察者；销毁前注销直投目标。新增 `tests/widgets/test_geometry_direct_dispatch.py` 锁定「page 几何信号零 Qt receiver」。
 - **底部上滚又被拽回底部** (`app/main_widget.py`): 卡片收高（`[dock-blank]` / 占位回收）会让滚动上界落到当前 value 以下，Qt 把视口钳到新上界。`_on_scroll_range_changed` 在钳位前量出收缩量，非跟随态且为单卡级收缩时用容器最小高度垫在列表尾部保住阅读位置，滚到底 / 发消息 / 切会话自动释放；新增 `[scroll-yank]` / `[scroll-shrink]` 现场日志与 `tests/widgets/test_scroll_shrink_hold.py`。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #6 追加
+- **插件市场单卡被撑满整页** (`plugins/plugin-marketplace/ui/cards.py`): `QGridLayout` 作为 QWidget 顶层布局时 `setAlignment(AlignTop)` 不生效（只对作为子项的 layout 有效），内容不足视口高度时剩余空间被平均摊给各行，单行卡片被拉满整页。改在卡片与 footer 之后再占一行并 `setRowStretch(rows, 1)`，多余高度落到尾部空行；旧拉伸行先清零，否则行数变少后它会落在真实卡片行上。
+
+### 📚 文档 (Documentation) · 重新发布 #6 追加
+- **plugin-creator 补齐运行时依赖通道** (`plugins/system-skills/skills/plugin-creator/`): 技能此前只讲 `dependencies.pip`（PyPI 包），没有 `deps.prepare`（可执行运行时）通道，后续加 git-runtime / python-runtime 这类插件只能翻源码反推。SKILL.md 补两条通道并存的引用，`references/manifest.md` 补完整段落（`--platform/--dest/--check` 准备脚本协议、不覆盖 / 前置 vs 追加 / 幂等三条运行期约定、Windows 三个坑），细则指向 drifox-plugins 仓库 `docs/runtime-plugins.md` 只留指针防漂移。
+
 ## [v0.7.7] - 2026-11-28 (重新发布 #7)
 
 自 v0.7.6 以来的变更 | 提交数：85 · 文件变更：675 · +42867/-19635 | 贡献者：dingma, martin98-afk, drifox-bot
