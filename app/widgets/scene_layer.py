@@ -42,7 +42,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from app.widgets.anim_background import AnimationRegistry, BackgroundClock
+from app.widgets.anim_background import AnimationRegistry, BackgroundClock, _contain_size, _cover_source_rect, _scale_frame_for
 
 # 适配 _chat_frame 的 8px 圆角；SceneLayer 自身和内部图片标签都按此设置
 _CHAT_FRAME_RADIUS = 8
@@ -182,11 +182,33 @@ class _AnimRenderMixin:
         self._scaled_key = None
         self.update()
 
-    def set_frame(self, image: Optional[QImage]) -> None:
+    def set_frame(self, image: Optional[QImage], dirty: Optional[QRect] = None) -> None:
         if image is not self._frame:
             self._scaled = self._scaled_key = None
         self._frame = image
-        self.update()
+        if dirty is None or image is None or self._fit == "tile" or image.devicePixelRatio() != 1:
+            self.update()
+            return
+        target = self.rect()
+        if target.isEmpty():
+            return
+        if self._fit == "contain":
+            src = image.rect()
+            w, h = _contain_size(src.width(), src.height(), target.width(), target.height())
+            target = QRect((target.width() - w) // 2, (target.height() - h) // 2, w, h)
+        else:
+            src = self.source_rect((image.width(), image.height()), (target.width(), target.height()))
+        # 平滑缩放会采样相邻像素，源端和目标端都留边，并向外取整。
+        visible = dirty.adjusted(-2, -2, 2, 2).intersected(src)
+        if not visible.isEmpty():
+            sx, sy = target.width() / src.width(), target.height() / src.height()
+            mapped = QRectF(
+                target.x() + (visible.x() - src.x()) * sx,
+                target.y() + (visible.y() - src.y()) * sy,
+                visible.width() * sx,
+                visible.height() * sy,
+            ).toAlignedRect()
+            self.update(mapped.adjusted(-1, -1, 1, 1).intersected(target))
 
     def set_opacity(self, opacity: float) -> None:
         """动画层透明度（QGraphicsOpacityEffect 的 painter 等价物）。
@@ -227,23 +249,7 @@ class _AnimRenderMixin:
         key = (id(img), iw, ih, target.width(), target.height(), self._fit, self._position)
         if self._scaled is not None and self._scaled_key == key:
             return self._scaled
-        if self._fit == "contain":
-            scale = min(target.width() / iw, target.height() / ih)
-            w = max(1, int(iw * scale))
-            h = max(1, int(ih * scale))
-            # perf: O2 回退（2026-11-15 实测裁决）：该 upscale 场景 Fast 反比
-            # Smooth 慢 ~45%，O1 挪后台后 O2 性能动机不再成立；与线程预缩放
-            # 同口径统一 Smooth
-            scaled = img.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-        else:
-            # cover：先按可见段裁切，再缩放到目标尺寸（先裁后缩，省掉不可见
-            # 区域的重采样；与 drawImage(target, img, src) 的最终像素一致）
-            src = self.source_rect((iw, ih), (target.width(), target.height()))
-            # perf: O2 回退同上（Fast 实测反慢，统一 Smooth 口径）
-            visible = img if src == img.rect() else img.copy(src)
-            scaled = visible.scaled(
-                target.width(), target.height(), Qt.IgnoreAspectRatio, Qt.SmoothTransformation
-            )
+        scaled = _scale_frame_for(img, target.width(), target.height(), self._fit, self._position)
         self._scaled = scaled
         self._scaled_key = key
         return scaled
@@ -281,18 +287,7 @@ class _AnimRenderMixin:
         """cover 模式下从源帧取的矩形（只取可见那段，不做整帧缩放）"""
         iw, ih = int(image_size[0]), int(image_size[1])
         tw, th = int(target_size[0]), int(target_size[1])
-        if iw <= 0 or ih <= 0 or tw <= 0 or th <= 0:
-            return QRect(0, 0, max(1, iw), max(1, ih))
-        scale = max(tw / iw, th / ih)
-        sw, sh = tw / scale, th / scale
-        sx = (iw - sw) / 2
-        if self._position == "top":
-            sy = 0.0
-        elif self._position == "bottom":
-            sy = ih - sh
-        else:
-            sy = (ih - sh) / 2
-        return QRect(int(sx), int(sy), max(1, int(sw)), max(1, int(sh)))
+        return _cover_source_rect(iw, ih, tw, th, self._position)
 
 
 class _AnimView(_AnimRenderMixin, QWidget):
@@ -656,7 +651,9 @@ class SceneLayer(QWidget):
             return
         # 新帧没有预缩放结果时也要清掉上一帧，否则同尺寸下会画出旧画面。
         view._pending_scaled = pending
-        view.set_frame(image)
+        source = self._anim_source
+        dirty = source.changed_rect_since(view._frame) if source is not None and source.current is image else None
+        view.set_frame(image, dirty)
 
     def clear(self) -> None:
         """清除所有内容层（公开入口，供宿主主题切换时释放动画订阅）"""

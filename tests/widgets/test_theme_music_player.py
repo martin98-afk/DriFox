@@ -14,6 +14,7 @@ def player(qapp, monkeypatch):
     # 隔离单例，避免测试间串状态
     monkeypatch.setattr(mod.ThemeMusicPlayer, "_instance", None, raising=False)
     p = mod.ThemeMusicPlayer()
+    p._ensure_backend()
     p._player.play = lambda: p._calls.append("play")
     p._player.pause = lambda: p._calls.append("pause")
     p._player.stop = lambda: p._calls.append("stop")
@@ -222,3 +223,37 @@ def test_all_disabled_invalid_media_keeps_identity_and_no_recursive_stop(
     assert player.current_tracks() == tuple(a)
     # clear 只应由 _rebuild_enabled_playlist 调用一次，回调不得再触发（递归）
     assert calls["clear"] == 1
+
+def test_silent_theme_defers_media_backend(qapp, tmp_path):
+    from app.widgets.theme_music_player import ThemeMusicPlayer
+
+    p = ThemeMusicPlayer()
+    tracks = _mk(tmp_path, ["silent.mp3"])
+    changed = []
+    p.trackChanged.connect(changed.append)
+    p.set_volume(0.2)
+    p.set_app_active(False)
+    for _ in range(3):
+        p.apply_config(None, str)
+    assert not changed
+    p.apply_config({"tracks": tracks, "loop": False}, str, disabled=tracks)
+    assert p.current_tracks() == tuple(tracks)
+    assert p._player is None and p._playlist is None
+    p.apply_config({"tracks": tracks, "loop": False}, str)
+    assert p.current_track() == tracks[0]
+    assert p.playlist_mode_name() == "CurrentItemOnce"
+    assert p._player.volume() == 20
+    assert p._paused_by_focus
+    p.stop()
+
+
+def test_reconfigure_while_inactive_resumes_only_on_focus(player, tmp_path):
+    a, b = _mk(tmp_path, ["first.mp3", "second.mp3"])
+    player.set_app_active(False)
+    player.apply_config({"tracks": [a, b], "fade_ms": 0}, str)
+    player._on_media_status(8)
+    player.set_disabled_tracks([a])
+    player.apply_config({"tracks": [b], "fade_ms": 100}, str)
+    assert "play" not in player._calls
+    player.set_app_active(True)
+    assert player._calls.count("play") == 1

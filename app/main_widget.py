@@ -5342,6 +5342,19 @@ class OpenAIChatToolWindow(ToolWindow):
         if batch_disband:
             self._batch_disband_in_progress = True
 
+        # 0.5) 🛡️ 离队前先把当前会话落盘（必须早于清团队标记）
+        # 离队后成员窗口随即关闭，closeEvent 的 _auto_save 此时 _team_run_id
+        # 已被清空；若该会话尚未入库（模板团队新建窗口复制的分支会话就是这种），
+        # 首次保存会落成 team_* 全空的普通会话，混进欢迎卡片「最近会话」。
+        # 此处提前保存，使记录落在本 run 分组下；随后关窗的二次保存走 update
+        # 路径（不传团队字段 = 保留现值），不会清空元数据。
+        try:
+            # async：与关窗路径同口径（非 daemon 后台写盘，退出 join 兜底），
+            # 解散循环里避免 n 次同步 flush 阻塞主线程。
+            self._auto_save_current_session(flush_mode="async")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[_handle_team_leave] 离队前保存会话失败: {e}")
+
         # 1) 先停 watcher，避免后续 rmtree 触发 watcher 事件重建目录
         self._stop_team_watcher()
 

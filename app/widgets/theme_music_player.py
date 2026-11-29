@@ -50,11 +50,9 @@ class ThemeMusicPlayer(QObject):
 
     def __init__(self, parent: Optional[QObject] = None):
         super().__init__(parent)
-        self._player = QMediaPlayer(self)
-        self._playlist = QMediaPlaylist(self)
-        self._player.setPlaylist(self._playlist)
-        self._player.mediaStatusChanged.connect(self._on_media_status)
-        self._playlist.currentIndexChanged.connect(self._on_playlist_index_changed)
+        self._player: Optional[QMediaPlayer] = None
+        self._playlist: Optional[QMediaPlaylist] = None
+        self._playback_mode = QMediaPlaylist.Sequential
         self._tracks: tuple = ()  # 主题全量曲目（列表身份）
         self._enabled: tuple = ()  # 实际进 playlist 的启用曲目
         self._disabled: frozenset = frozenset()  # 用户关掉的曲目绝对路径
@@ -64,7 +62,16 @@ class ThemeMusicPlayer(QObject):
         self._paused_by_focus = False
         # 调用记录：生产代码不读，测试用于断言「播放器被怎么调用了」
         self._calls: list = []
-        self._apply_volume()
+
+    def _ensure_backend(self) -> None:
+        """首次有启用曲目时才创建多媒体后端；设置卡和焦点事件只需访问播放状态。"""
+        if self._player is not None:
+            return
+        self._player = QMediaPlayer(self)
+        self._playlist = QMediaPlaylist(self)
+        self._player.setPlaylist(self._playlist)
+        self._player.mediaStatusChanged.connect(self._on_media_status)
+        self._playlist.currentIndexChanged.connect(self._on_playlist_index_changed)
 
     # ── 对外接口 ─────────────────────────────────────
 
@@ -90,23 +97,21 @@ class ThemeMusicPlayer(QObject):
             return
 
         fade_ms = max(0, int(cfg.get("fade_ms", _DEFAULT_FADE_MS)))
-        loop = bool(cfg.get("loop", True))
+        self._playback_mode = QMediaPlaylist.Loop if cfg.get("loop", True) else QMediaPlaylist.CurrentItemOnce
         self._theme_volume = max(0.0, min(float(cfg.get("volume", _DEFAULT_VOLUME)), 1.0))
         new_disabled = frozenset(str(p) for p in (disabled or ())) & set(tracks)
 
         if tracks == self._tracks:
             # 同列表：只同步可能在变的部分，不重启播放
-            self._playlist_set_loop(loop)
-            self._apply_volume()
             if new_disabled != self._disabled:
-                self._disabled = new_disabled
-                self._rebuild_enabled_playlist()
-                if self._enabled and not self._paused_by_focus:
-                    self._player.play()
+                self.set_disabled_tracks(new_disabled)
+            else:
+                self._playlist_set_loop()
+                self._apply_volume()
             return
 
         self._disabled = new_disabled
-        self._switch_tracks(tracks, loop, fade_ms)
+        self._switch_tracks(tracks, fade_ms)
 
     def set_volume(self, volume: float) -> None:
         """用户音量设置（0.0~1.0），调用后恒优先于主题推荐音量"""
@@ -122,13 +127,12 @@ class ThemeMusicPlayer(QObject):
         if not self._tracks:
             return
         self._rebuild_enabled_playlist()
-        if self._enabled and not self._paused_by_focus:
-            self._player.play()
         self._apply_volume()
+        self._play_if_active()
 
     def current_track(self) -> str:
         """当前正在播放/待播的曲目绝对路径（无则空串）"""
-        if not self._enabled:
+        if not self._enabled or self._playlist is None:
             return ""
         index = self._playlist.currentIndex()
         if 0 <= index < len(self._enabled):
@@ -145,7 +149,7 @@ class ThemeMusicPlayer(QObject):
         if active == self._app_active:
             return
         self._app_active = active
-        if not self._enabled:
+        if not self._enabled or self._player is None:
             return
         if not active:
             self._player.pause()
@@ -157,21 +161,24 @@ class ThemeMusicPlayer(QObject):
 
     def stop(self) -> None:
         """停止播放并清空当前列表身份"""
+        if not self._tracks:
+            return
         # 先清状态再碰后端：DirectShow 在 stop()/clear() 期间会同步上报
         # InvalidMedia，状态未清时 _on_media_status 会再次调 stop() 无限递归。
         self._tracks = ()
         self._enabled = ()
         self._disabled = frozenset()
         self._paused_by_focus = False
-        self._player.stop()
-        self._playlist.clear()
+        if self._player is not None and self._playlist is not None:
+            self._player.stop()
+            self._playlist.clear()
         self.trackChanged.emit("")
 
     def current_tracks(self) -> tuple:
         return self._tracks
 
     def playlist_mode_name(self) -> str:
-        mode = self._playlist.playbackMode()
+        mode = self._playlist.playbackMode() if self._playlist is not None else self._playback_mode
         if mode == QMediaPlaylist.Loop:
             return "Loop"
         if mode == QMediaPlaylist.CurrentItemOnce:
@@ -212,27 +219,25 @@ class ThemeMusicPlayer(QObject):
                 uniq.append(p)
         return tuple(uniq)
 
-    def _switch_tracks(self, tracks: tuple, loop: bool, fade_ms: int) -> None:
+    def _switch_tracks(self, tracks: tuple, fade_ms: int) -> None:
         """淡出 → 换列表 → 淡入"""
         half = max(1, fade_ms // 2) if fade_ms > 0 else 0
-        if fade_ms > 0 and self._tracks:
+        if fade_ms > 0 and self._enabled and self._app_active:
             self._fade_to(0.0, half)
         self._tracks = tracks
         self._paused_by_focus = False
         # 从第一条启用曲开始（保持「换主题从头听」的既有行为）
         first = next((p for p in tracks if p not in self._disabled), "")
         self._rebuild_enabled_playlist(keep_path=first)
-        self._playlist_set_loop(loop)
         self.tracksChanged.emit()
-        if not self._enabled:
+        if not self._enabled or self._player is None:
             # 主题曲目被用户全部关掉：保留列表身份，静默不播
             return
-        self._player.setVolume(0 if fade_ms > 0 else self._effective_volume())
-        self._player.play()
-        if fade_ms > 0:
+        fade_in = fade_ms > 0 and self._app_active
+        self._player.setVolume(0 if fade_in else self._effective_volume())
+        self._play_if_active()
+        if fade_in:
             self._fade_to(self._effective_volume() / 100.0, half)
-        else:
-            self._apply_volume()
 
     def _rebuild_enabled_playlist(self, keep_path: str = "") -> None:
         """按禁用集重建 playlist 内容（不负责 play，由调用方决定）
@@ -241,12 +246,19 @@ class ThemeMusicPlayer(QObject):
         """
         previous = keep_path or self.current_track()
         enabled = tuple(p for p in self._tracks if p not in self._disabled)
-        self._enabled = enabled
+        if enabled:
+            self._ensure_backend()
+        if self._player is None or self._playlist is None:
+            self.trackChanged.emit("")
+            return
+        # 后端在 stop/clear 时可能同步上报旧曲失效，此时尚未安装新列表。
+        self._enabled = ()
         self._player.stop()
         self._playlist.clear()
-        for p in enabled:
-            self._playlist.addMedia(QMediaContent(QUrl.fromLocalFile(p)))
+        self._playlist_set_loop()
+        self._enabled = enabled
         if enabled:
+            self._playlist.addMedia([QMediaContent(QUrl.fromLocalFile(p)) for p in enabled])
             index = enabled.index(previous) if previous in enabled else 0
             if index == self._playlist.currentIndex():
                 self.trackChanged.emit(enabled[index])
@@ -261,10 +273,15 @@ class ThemeMusicPlayer(QObject):
         if 0 <= index < len(self._enabled):
             self.trackChanged.emit(self._enabled[index])
 
-    def _playlist_set_loop(self, loop: bool) -> None:
-        self._playlist.setPlaybackMode(
-            QMediaPlaylist.Loop if loop else QMediaPlaylist.CurrentItemOnce
-        )
+    def _play_if_active(self) -> None:
+        if self._enabled and self._player is not None:
+            self._paused_by_focus = not self._app_active
+            if self._app_active:
+                self._player.play()
+
+    def _playlist_set_loop(self) -> None:
+        if self._playlist is not None:
+            self._playlist.setPlaybackMode(self._playback_mode)
 
     def _effective_volume(self) -> int:
         """有效音量（0~100 int，QMediaPlayer 只收 int）"""
@@ -272,7 +289,8 @@ class ThemeMusicPlayer(QObject):
         return max(0, min(100, int(round(v * 100))))
 
     def _apply_volume(self) -> None:
-        self._player.setVolume(self._effective_volume())
+        if self._player is not None:
+            self._player.setVolume(self._effective_volume())
 
     def _fade_to(self, target: float, duration_ms: int) -> None:
         """阶梯式音量渐变（target 为 0.0~1.0 比例，内部换算成 0~100 int）
@@ -280,6 +298,8 @@ class ThemeMusicPlayer(QObject):
         duration_ms 很小（半程 ≤150ms），分 5 步同步 setVolume 已足够听感自然。
         不用 QPropertyAnimation：异步动画在窗口销毁时更容易留下悬挂引用。
         """
+        if self._player is None:
+            return
         target_i = max(0, min(100, int(round(target * 100))))
         if duration_ms <= 0:
             self._player.setVolume(target_i)
@@ -295,7 +315,7 @@ class ThemeMusicPlayer(QObject):
             return
         # 全禁用态（有列表身份但无启用曲目）不属于「播放失败」：clear() 期间
         # 后端同步上报 InvalidMedia 时直接早退，保留身份供重新勾选恢复。
-        if not self._tracks or not self._enabled:
+        if not self._tracks or not self._enabled or self._playlist is None:
             return
         # currentIndex 在播放开始前可能为 -1，用 max(0, ...) 归一；
         # 只要还有下一首就前进，最后一首失效则停止
@@ -305,4 +325,4 @@ class ThemeMusicPlayer(QObject):
             self.stop()
             return
         self._playlist.setCurrentIndex(nxt)
-        self._player.play()
+        self._play_if_active()

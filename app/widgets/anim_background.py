@@ -31,7 +31,7 @@ import math
 import threading
 import time
 import weakref
-from typing import Dict, List, Optional
+from typing import Dict, List, NamedTuple, Optional
 
 from PyQt5 import sip
 from PyQt5.QtCore import QObject, Qt, QRect, QTimer
@@ -66,6 +66,34 @@ UNFOCUSED_TICK_MS = _TICK_MS * _UNFOCUSED_FACTOR
 _PREFETCH_MAX = 3
 _PREFETCH_TARGET_BYTES = 24 * 1024 * 1024
 
+
+class _DecodedFrame(NamedTuple):
+    image: QImage
+    scaled: dict[tuple, QImage]
+    dirty: QRect | None
+
+
+def _cover_source_rect(iw: int, ih: int, tw: int, th: int, position: str) -> QRect:
+    """cover 绘制、预缩放与局部重绘共用同一整数裁切范围。"""
+    if iw <= 0 or ih <= 0 or tw <= 0 or th <= 0:
+        return QRect(0, 0, max(1, iw), max(1, ih))
+    scale = max(tw / iw, th / ih)
+    sw, sh = tw / scale, th / scale
+    sx = (iw - sw) / 2
+    if position == "top":
+        sy = 0.0
+    elif position == "bottom":
+        sy = ih - sh
+    else:
+        sy = (ih - sh) / 2
+    return QRect(int(sx), int(sy), max(1, int(sw)), max(1, int(sh)))
+
+
+def _contain_size(iw: int, ih: int, tw: int, th: int) -> tuple[int, int]:
+    scale = min(tw / iw, th / ih)
+    return max(1, int(iw * scale)), max(1, int(ih * scale))
+
+
 def _scale_frame_for(
     img: QImage, tw: int, th: int, fit: str, position: str
 ) -> Optional[QImage]:
@@ -83,21 +111,9 @@ def _scale_frame_for(
     if fit == "tile":
         return None
     if fit == "contain":
-        scale = min(tw / iw, th / ih)
-        w = max(1, int(iw * scale))
-        h = max(1, int(ih * scale))
+        w, h = _contain_size(iw, ih, tw, th)
         return img.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-    # cover：先按可见段裁切，再缩放到目标尺寸（与同步路径同一裁切数学）
-    scale = max(tw / iw, th / ih)
-    sw, sh = tw / scale, th / scale
-    sx = (iw - sw) / 2
-    if position == "top":
-        sy = 0.0
-    elif position == "bottom":
-        sy = ih - sh
-    else:
-        sy = (ih - sh) / 2
-    src = QRect(int(sx), int(sy), max(1, int(sw)), max(1, int(sh)))
+    src = _cover_source_rect(iw, ih, tw, th, position)
     visible = img if src == img.rect() else img.copy(src)
     return visible.scaled(tw, th, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
 
@@ -115,13 +131,15 @@ class AnimationSource:
         except (TypeError, ValueError):
             self.fps = 12
         self.current: Optional[QImage] = None
+        self._previous_frame_key: int | None = None
+        self._dirty: QRect | None = None
         self.frame_count = 0
         self.failed = False
         self._subscribers: Dict[int, weakref.ref] = {}
         self.next_frame_ms = 0.0  # 首次进入可见区域时可立即推进
         # 预解码队列 + 线程原语。只用 threading（不依赖 Qt 线程）：这里纯计算，
         # 不需要事件循环/信号槽；跟线程只传 QImage（Qt 隐式共享，只读安全）。
-        self._prefetch: collections.deque = collections.deque()
+        self._prefetch: collections.deque[_DecodedFrame] = collections.deque()
         self._prefetch_lock = threading.Lock()
         self._prefetch_space = threading.Condition(self._prefetch_lock)
         # None 供独立使用的帧源；时钟接管后仅为可见订阅者预缩放，空集时暂停。
@@ -176,6 +194,7 @@ class AnimationSource:
         reader.setAutoTransform(True)
         # 首帧已显示。后台 reader 从同一位置续播，后续循环仍从首帧开始。
         reader.read()
+        previous_rect = QRect()  # 第一张预读帧与独立 reader 读取的首图之间完整重绘
         depth = _PREFETCH_MAX
         while not self._prefetch_stop.is_set():
             with self._prefetch_lock:
@@ -192,13 +211,30 @@ class AnimationSource:
                 reader = QImageReader(self.path)
                 reader.setAutoTransform(True)
                 img = reader.read()
+                previous_rect = QRect()  # 新一轮的首帧必须覆盖上一轮的整个画面
                 if img.isNull():
                     self.failed = True
                     logger.warning(f"[AnimBackground] 动画解码失败: {self.path}")
                     return
-            # detach：跨线程共享的大图若不立刻深拷贝，后续 reader 复用可能
-            # 改写同一块数据（QImage 写时复制只在写方可见）
-            img = img.copy()
+            dirty = None
+            # WebP 的 currentImageRect 是本帧的编码区域。旋转过的图像坐标系不同。
+            if reader.format().toLower() == b"webp" and not reader.transformation():
+                rect = reader.currentImageRect()
+                bounds = img.rect()
+                # 上一帧可能在换帧时清除自己的区域，两个区域都需要重绘。
+                if (
+                    previous_rect.isValid()
+                    and rect.isValid()
+                    and bounds.contains(previous_rect)
+                    and bounds.contains(rect)
+                ):
+                    changed = previous_rect.united(rect)
+                    if changed != bounds:
+                        dirty = changed
+                previous_rect = rect
+            # Qt 已交付独占缓冲时直接入队；共享解码画布仍先复制，避免后续读帧改写。
+            if not img.isDetached():
+                img = img.copy()
             scaled_map = self._prescale(img, active)
             # 以最近一帧估算下一帧开销。4K 或多个视图同时预缩放时仍保留一帧前瞻。
             frame_bytes = img.sizeInBytes() + sum(frame.sizeInBytes() for frame in scaled_map.values())
@@ -209,7 +245,7 @@ class AnimationSource:
                 # 解码途中可能刚暂停。留下原帧以保持顺序，释放屏外成品。
                 if self._playback_layers == frozenset():
                     scaled_map.clear()
-                self._prefetch.append((img, scaled_map))
+                self._prefetch.append(_DecodedFrame(img, scaled_map, dirty))
 
     def _prescale(self, img: QImage, active: frozenset[int] | None) -> dict[tuple, QImage]:
         with self._geo_lock:
@@ -223,7 +259,7 @@ class AnimationSource:
                 scaled_map[img.width(), img.height(), tw, th, fit, pos] = scaled
         return scaled_map
 
-    def _take_prefetched(self) -> Optional[tuple[QImage, dict[tuple, QImage]]]:
+    def _take_prefetched(self) -> Optional[_DecodedFrame]:
         """取一帧预解码结果；无可用帧返回 None。"""
         with self._prefetch_lock:
             if not self._prefetch:
@@ -240,8 +276,8 @@ class AnimationSource:
             self._playback_layers = active
             if not active:
                 # 不消费队列，恢复后继续下一帧；隐藏期间不需要预缩放的像素。
-                for _, scaled in self._prefetch:
-                    scaled.clear()
+                for frame in self._prefetch:
+                    frame.scaled.clear()
                 self._pending_map = None
             self._prefetch_space.notify()
 
@@ -261,8 +297,15 @@ class AnimationSource:
         item = self._take_prefetched()
         if item is None:
             return False
-        self.current, self._pending_map = item
+        self._previous_frame_key = self.current.cacheKey() if self.current is not None else None
+        self.current, self._pending_map, self._dirty = item
         return True
+
+    def changed_rect_since(self, previous: Optional[QImage]) -> QRect | None:
+        """仅连续展示的两帧可局部更新，初挂或漏帧的视图需完整重绘。"""
+        if self._dirty is not None and previous is not None and previous.cacheKey() == self._previous_frame_key:
+            return self._dirty
+        return None
 
     # ── 订阅 ─────────────────────────────────────────
 

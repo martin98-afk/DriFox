@@ -190,7 +190,7 @@ class TestClockLifecycle:
         assert clock._timer.interval() == IDLE_TICK_MS
         with source._prefetch_lock:
             assert not source._playback_layers
-            assert all(not products for _, products in source._prefetch)
+            assert all(not frame.scaled for frame in source._prefetch)
 
     def test_shared_source_only_prescales_visible_geometry(self, png):
         source = AnimationRegistry.instance().acquire(png)
@@ -435,3 +435,31 @@ class TestPrefetchDecode:
         src = AnimationSource(str(tmp_path / "nope.webp"), 12)
         assert src.failed is True
         assert src._prefetch_thread is None, "素材不可读时不得起解码线程"
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_prefetch_copies_only_shared_decoder_pixels(png, monkeypatch, shared):
+    from app.widgets import anim_background
+
+    buffers = []
+    owners = []
+
+    class Reader(anim_background.QImageReader):
+        def read(self):
+            image = super().read()
+            if not image.isNull():
+                if shared:
+                    owners.append(QImage(image))
+                buffers.append(int(image.constBits()))
+            return image
+
+    source = AnimationSource(png)
+    monkeypatch.setattr(anim_background, "QImageReader", Reader)
+    source._start_prefetch()
+    try:
+        _wait_for_frame(source)
+        assert source.advance(1000)
+        # 后台的第一次 read 跳过首图，第二张有效图才交付界面。
+        assert (int(source.current.constBits()) == buffers[1]) == (not shared)
+    finally:
+        source.stop_prefetch()
+        source._prefetch_thread.join(2)
