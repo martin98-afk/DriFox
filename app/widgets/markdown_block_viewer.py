@@ -163,8 +163,6 @@ _THINK_CLOSE = "</think>"
 _TOOL_OPEN = "<tool>"
 _TOOL_CLOSE = "</tool>"
 _CODE_FONT_SIZE = scale_font_size(13)
-_CODE_BORDER = "rgba(58, 63, 71, 0.6)"
-_LANG_COLOR = "#FFA500"
 _BODY_MAX_HEIGHT = 400  # 代码区内部滚动上限(px)
 
 _FENCE_RE = re.compile(r"^([ \t]*)```([\w+#.-]*)[ \t]*\n", re.M)
@@ -525,12 +523,13 @@ def _highlight_inner_cached(code: str, lang: str) -> Optional[str]:
     if not _HAS_PYGMENTS or highlight is None:
         return None
     try:
-        _, get_lexer_cached, get_formatter_cached = _md_components()
+        from pygments.formatters import HtmlFormatter
+
+        _, get_lexer_cached, _ = _md_components()
         lexer = get_lexer_cached(lang)
-        fmt = get_formatter_cached()
-        highlighted = highlight(code, lexer, fmt)
-        m = re.search(r"<pre[^>]*>(.*?)</pre>", highlighted, re.S)
-        inner = m.group(1) if m else None
+        # QTextDocument 没有网页的 Pygments 样式表。缓存带主题颜色的 token，
+        # 才能让原生代码块显示与简洁模式相同的语法高亮。
+        inner = highlight(code, lexer, HtmlFormatter(style=style, noclasses=True, nowrap=True)).removesuffix("\n")
     except Exception:
         inner = None
     if inner is not None and len(inner) <= _CODE_HIGHLIGHT_CACHE_MAX_ITEM_CHARS:
@@ -1264,10 +1263,10 @@ def _rich_styles() -> Dict[str, str]:
         "h5": f"font-size:{max(8, body - 1)}px; font-weight:700; color:{t['text']}; margin:8px 0 3px; line-height:1.3;",
         "h6": f"font-size:{max(8, body - 2)}px; font-weight:700; color:{t['text_muted']};"
         f" margin:8px 0 3px; line-height:1.3;",
-        "p": f"margin:8px 0; line-height:1.75; color:{t['text']};",
+        "p": f"margin:8px 0; line-height:{round(body * 1.7)}px; color:{t['text']};",
         "ul": "margin:8px 0; line-height:1.75; -qt-list-indent:1;",
         "ol": "margin:8px 0; line-height:1.75; -qt-list-indent:1;",
-        "li": f"margin:3px 0; color:{t['text']};",
+        "li": f"margin:4px 0; line-height:{round(body * 1.7)}px; color:{t['text']};",
         "a": f"color:{t['accent']}; text-decoration:none;",
         "strong": f"color:{t['text']}; font-weight:600;",
         "em": f"color:{t['text_secondary']}; font-style:italic;",
@@ -1502,6 +1501,9 @@ class CodeBlockWidget(QFrame):
         super().__init__(parent)
         self._raw_code = code
         self._lang = lang
+        theme = _qt_theme()
+        border = theme["border"] if theme["light"] else "#2a3447"
+        toolbar = "rgba(0,0,0,0.03)" if theme["light"] else "rgba(255,255,255,0.03)"
         self.setObjectName("codeBlock")
         # 高度自适应定时器（先于 _apply_highlight 创建）
         self._height_timer = QTimer(self)
@@ -1513,7 +1515,7 @@ class CodeBlockWidget(QFrame):
             f"""
             QFrame#codeBlock {{
                 background: {CodeBlockWidget._code_bg()};
-                border: 1px solid {_CODE_BORDER};
+                border: 1px solid {border};
                 border-radius: 10px;
             }}
             """
@@ -1525,15 +1527,16 @@ class CodeBlockWidget(QFrame):
         # ── 顶部工具栏 ──
         bar = QFrame(self)
         bar.setStyleSheet(
-            "QFrame { background: rgba(255,255,255,0.03); border:none;"
-            f" border-bottom:1px solid {_CODE_BORDER}; border-top-left-radius:10px; border-top-right-radius:10px; }}"
+            f"QFrame {{ background: {toolbar}; border:none;"
+            f" border-bottom:1px solid {border}; border-top-left-radius:10px; border-top-right-radius:10px; }}"
         )
-        bar.setFixedHeight(30)
+        bar.setFixedHeight(43)
         bl = QHBoxLayout(bar)
-        bl.setContentsMargins(10, 0, 6, 0)
+        bl.setContentsMargins(10, 0, 10, 0)
+        bl.setSpacing(4)
         lang_label = QLabel(lang if lang else "Plain Text", bar)
         lang_label.setStyleSheet(
-            f"{get_font_family_css()} color:{_LANG_COLOR if lang else '#888888'};"
+            f"{get_font_family_css()} color:{theme['accent'] if lang else theme['text_muted']};"
             f" font-size:{_CODE_FONT_SIZE}px; font-weight:bold; background:transparent; border:none;"
         )
         bl.addWidget(lang_label)
@@ -1552,6 +1555,9 @@ class CodeBlockWidget(QFrame):
         copy_btn.clicked.connect(self._copy_code)
         bl.addWidget(save_btn)
         bl.addWidget(copy_btn)
+        for button in (save_btn, copy_btn):
+            button.setFixedSize(30, 30)
+            button.setIconSize(QSize(22, 22))
         root.addWidget(bar)
 
         # ── 正文区：行号列 + 代码 ──
@@ -1603,7 +1609,10 @@ class CodeBlockWidget(QFrame):
             self.text_edit.setPlainText(code)
         else:
             self.text_edit.document().setDefaultStyleSheet("pre { margin:0; padding:0 0 0 4px; }")
-            self.text_edit.setHtml(f"<pre style='margin:0; white-space:pre;'>{inner}</pre>")
+            self.text_edit.setHtml(
+                f'<pre style="margin:0; white-space:pre; font-family:Consolas; font-size:{_CODE_FONT_SIZE}px;">'
+                f"{inner}</pre>"
+            )
         self._line_numbers.setText("\n".join(str(i + 1) for i in range(max(1, len(code.splitlines())))))
         self._height_timer.start()
 
@@ -2327,9 +2336,10 @@ def reconcile_widgets(
     del keys[common:]
     for slot, fp, b in new_pairs[common:]:
         w = builder(b)
+        # 布局末尾可能已有弹性空白。正文插在它前面，避免卡片顶部多出留白。
+        layout.insertWidget(len(widgets), w)
         widgets.append(w)
         keys.append((slot, fp))
-        layout.addWidget(w)
     # 统一校正流式态标记：复用控件的内容指纹不变但闭合状态可能已翻转
     # （think/tool 在流式期间闭合且内容不再变化时，需原地恢复正常态）
     for i, (_, _, b) in enumerate(new_pairs[: len(widgets)]):
@@ -2597,7 +2607,7 @@ class MarkdownBlockViewer(QWidget):
         self._think_text_streaming_started = False
         self._reasoning_streaming_started = False
         self._vbox = QVBoxLayout(self)
-        self._vbox.setContentsMargins(4, 4, 8, 4)
+        self._vbox.setContentsMargins(14, 6, 14, 8)
         self._vbox.setSpacing(2)
         Colors.refresh()
 

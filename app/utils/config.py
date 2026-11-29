@@ -894,6 +894,7 @@ class Settings(QConfig):
             "visualization",
             "writing-plans",
             "find-skills",
+            "drifox-help",
             "skill-creator",
             "git-commit",
             "plugin-creator",

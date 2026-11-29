@@ -37,6 +37,9 @@ includes = [
     "markdown.extensions.nl2br",
     "markdown.extensions.tables",
     "markdown.extensions.codehilite",
+    # 工作台终端插件动态加载 Qt 通道和平台 PTY。
+    "PyQt5.QtWebChannel",
+    *(["winpty"] if platform.system() == "Windows" else ["pty", "termios"]),
     # 插件代码（plugins/*.py 运行时加载）引用的第三方包
     "html2text",
     "bs4",

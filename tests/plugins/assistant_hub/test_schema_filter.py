@@ -104,3 +104,14 @@ def test_register_wires_registry(monkeypatch):
     out = reg.apply_schema_filters(_schemas(), {"session_id": "s1"})
     assert len(out) == 6
     _RealRegistry.reset_instance()
+
+
+def test_search_snapshot_advertises_servers_only(monkeypatch):
+    _patch_manager(monkeypatch, "search")
+    names = ["tool_search", "tool_execute", "mcp__wiki__read_page", "mcp__wiki__find"]
+    schemas = [{"function": {"name": name, "description": name}} for name in names]
+    result = m.filter_tools_schema(schemas, {})
+    assert [s["function"]["name"] for s in result] == names[:2]
+    description = result[0]["function"]["description"]
+    assert description.count("wiki") == 1 and "read_page" not in description
+    assert schemas[0]["function"]["description"] == "tool_search"

@@ -127,6 +127,7 @@ _SYMBOLS: dict[str, tuple[str, str]] = {
     "classify_tool_danger": ("app.tools.tool_classifier", "classify_tool_danger"),
     "classify_command": ("app.tools.command_safety", "classify_command"),
     "needs_shell": ("app.tools.command_safety", "needs_shell"),
+    "ProcessJob": ("app.tools.process_job", "ProcessJob"),
     "run_safe": ("app.tools.command_safety", "run_safe"),
     "run_with_shell": ("app.tools.command_safety", "run_with_shell"),
     "DANGER_SAFE": ("app.tools.tool_classifier", "DANGER_SAFE"),

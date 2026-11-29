@@ -197,6 +197,9 @@ _hidden_imports = [
     # 插件 SDK（app/plugins/sdk.py）：仅被插件源文件 import，主代码零静态引用，
     # PyInstaller 分析不到，漏打会导致 system-transports/stream-sinks 加载失败
     "app.plugins.sdk",
+    # 工作台终端插件动态加载 Qt 通道和平台 PTY。
+    "PyQt5.QtWebChannel",
+    *(["winpty"] if platform.system() == "Windows" else ["pty", "termios"]),
     # system 插件引用的第三方包
     "html2text",
     "bs4",

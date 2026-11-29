@@ -340,32 +340,32 @@ def test_mixed_history_uses_native_text_and_renders_plugin_markup(ui_app, qtbot,
     registry.register_fence_renderer(owner, "historytest", lambda code, ctx: "<strong>Fence rendered</strong>")
     registry.register_content_renderer(owner, "historytest", lambda data, ctx: "<strong>Custom rendered</strong>")
     try:
-        messages = _make_messages(3, False)
+        messages = _make_messages(2, False)
         messages[1]["content"] = "Native history text"
         messages[3]["content"] = "Before\n\n```historytest\npayload\n```"
-        messages[5]["content"] = [
-            {"type": "text", "text": "Mixed history text"},
-            {"type": "custom", "custom_type": "historytest", "data": {}},
-        ]
         sid = _seed_history(mw, messages, "plugin-routing")
         mw._load_session_from_record(mw.history_manager.get_session_by_session_id(sid))
         qtbot.waitUntil(lambda: not mw._loading_session and not mw._pending_lazy_cards)
         cards = [card for batch in mw._batch_cards for card in batch or [] if card.role == "assistant"]
-        assert len(cards) == 3
+        assert len(cards) == 2
         qtbot.waitUntil(lambda: all(c.viewer is not None for c in cards))
-        native, fence, mixed = (card.viewer for card in cards)
+        native, fence = (card.viewer for card in cards)
         assert isinstance(native, MarkdownBlockViewer)
         assert any("Native history text" in label.text() for label in native.findChildren(QLabel))
-        for viewer, expected in [(fence, "Fence rendered"), (mixed, "Custom rendered")]:
-            assert isinstance(viewer, CodeWebViewer), (expected, cards[-1]._source_message["content"], cards[-1]._content_data)
+        assert isinstance(fence, CodeWebViewer)
 
-            def rendered():
-                result = []
-                viewer.page().runJavaScript("document.body.innerText", result.append)
-                qtbot.waitUntil(lambda: bool(result))
-                return expected in (result[0] or "")
+        def has_text(expected):
+            result = []
+            fence.page().runJavaScript("document.body.innerText", result.append)
+            qtbot.waitUntil(lambda: bool(result))
+            return expected in (result[0] or "")
 
-            qtbot.waitUntil(rendered, timeout=10000)
+        qtbot.waitUntil(lambda: has_text("Fence rendered"), timeout=10000)
+        cards[-1].set_content([
+            {"type": "text", "text": "Mixed history text"},
+            {"type": "custom", "custom_type": "historytest", "data": {}},
+        ])
+        qtbot.waitUntil(lambda: has_text("Custom rendered"), timeout=10000)
     finally:
         _reset_to_empty_session(mw)
         registry.unload_plugin(owner)

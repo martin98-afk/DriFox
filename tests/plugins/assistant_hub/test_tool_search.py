@@ -345,3 +345,29 @@ def test_execute_no_name_prompts(monkeypatch):
     _setup_registry_with_impl(monkeypatch, {"tool_search": None, "tool_execute": None})
     out = m._execute_impl(tool_ctx={"services": {}}, tool_name="", arguments={})
     assert "tool_name" in out.content
+
+
+def test_mcp_exact_match_beats_local_description(monkeypatch):
+    _setup_registry(monkeypatch, [("clock_help", "帮助", "帮助", "now", [])])
+    mcp = _FakeMcp([_schema("mcp__clock__now", "当前时间", {"type": "object"})])
+    ctx = {"services": {"mcp": mcp}}
+    out = m._search_impl(tool_ctx=ctx, queries=["now"], top_k=1)
+    assert "## mcp__clock__now" in out.content and "## clock_help" not in out.content
+    exact = m._search_impl(tool_ctx=ctx, tool_names=["mcp__clock__now"] * 2, queries=["MCP·clock"])
+    assert exact.content.count("## mcp__clock__now") == 1
+    assert "其他候选" not in exact.content
+    assert mcp.calls == [True, True]
+    assert "## mcp__clock__now" in m._search_impl(tool_ctx=ctx, queries=["MCP·clock"]).content
+
+
+def test_offline_service_is_discoverable_without_connecting(monkeypatch):
+    _setup_registry(monkeypatch, _TOOLS)
+
+    class OfflineMcp(_FakeMcp):
+        def get_status(self):
+            return [{"name": "team-wiki", "connected": False}, {"name": "crm", "connected": False}]
+
+    mcp = OfflineMcp([])
+    out = m._search_impl(tool_ctx={"services": {"mcp": mcp}}, queries=["wiki search"])
+    assert "team-wiki" in out.content and "mcp_manage" in out.content
+    assert "crm" not in out.content and "Parameters:" not in out.content

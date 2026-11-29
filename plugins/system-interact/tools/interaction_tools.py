@@ -22,12 +22,13 @@ _SKILL_SCHEMA = {
         "name": "skill",
         "description": (
             "当上下文缺少所需技能的正文时加载。/技能名 已自动注入正文时直接执行，无需重复调用。"
-            "可用技能见「偏好技能」，需要查找其他技能时用 manage_skill(action=list)。"
+            "回答 DriFox 自身用法或设置问题时，先加载 drifox-help。可用技能见「偏好技能」，需要查找其他技能时用 manage_skill(action=list)。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "技能名：brainstorming/tdd/find-skills/git-commit等"},
+                "name": {"type": "string", "description": "技能名，如 drifox-help"},
+                "reference": {"type": "string", "description": "按需读取技能 references/ 内的 Markdown 相对路径，如 mcp.md"},
             },
             "required": ["name"],
         },
@@ -39,14 +40,26 @@ def _skill_impl(tool_ctx, **kwargs):
     from app.plugins.sdk import load_skill
 
     name = kwargs.get("name", "")
+    if not isinstance(name, str) or not name or any(char in name for char in "/\\") or ".." in name.split(":"):
+        return ToolResult(False, error="请提供已安装技能的名称")
     workdir = (tool_ctx or {}).get("workdir") or None
     success, content, workspace = load_skill(name, project_dir=workdir)
-    if success:
-        return ToolResult(
-            True,
-            content=f"Skill loaded: {name}\n\nSkill workspace: {workspace}\n\n{content}",
-        )
-    return ToolResult(False, error=content)
+    if not success:
+        return ToolResult(False, error=content)
+    reference = kwargs.get("reference")
+    if reference is None:
+        return ToolResult(True, content=f"Skill loaded: {name}\n\nSkill workspace: {workspace}\n\n{content}")
+    if not isinstance(reference, str) or not reference.strip():
+        return ToolResult(False, error="reference 需要 references/ 下的 Markdown 相对路径")
+    relative = Path(reference)
+    base = Path(workspace).resolve()
+    try:
+        path = (base / "references" / relative).resolve()
+        if relative.anchor or relative.suffix.lower() != ".md" or not path.is_relative_to(base / "references"):
+            return ToolResult(False, error="reference 仅支持当前技能 references/ 下的 Markdown 相对路径")
+        return ToolResult(True, content=path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError, RuntimeError) as e:
+        return ToolResult(False, error=f"无法读取技能参考页 {reference}：{e}")
 
 
 _MANAGE_SKILL_SCHEMA = {

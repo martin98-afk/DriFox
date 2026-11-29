@@ -124,23 +124,21 @@ def _search_registry(queries: list) -> list:
     return scored
 
 
-def _search_mcp(services: dict, queries: list) -> list:
-    """搜索 MCP 工具 schema（services["mcp"] 不可用时静默为空）。
-
-    含临时开启（ephemeral）的服务器：它们的定义不进常驻列表（省 token），
-    若上下文压缩后 schema 丢失，搜索是模型找回定义的唯一入口——搜不到
-    等于白开。旧宿主无 include_ephemeral 参数时回退原行为。
-    """
-    mcp = services.get("mcp") if isinstance(services, dict) else None
+def _mcp_schemas(services: dict) -> list:
+    """查询当前连接（含临时开启）的工具快照，兼容旧 MCP 服务接口。"""
+    mcp = services.get("mcp")
     if mcp is None:
         return []
     try:
         try:
-            schemas = mcp.get_tool_schemas(include_ephemeral=True) or []
+            return mcp.get_tool_schemas(include_ephemeral=True) or []
         except TypeError:
-            schemas = mcp.get_tool_schemas() or []
+            return mcp.get_tool_schemas() or []
     except Exception:
         return []
+
+
+def _search_mcp(schemas: list, queries: list) -> list:
     scored = []
     for schema in schemas:
         fn = schema.get("function", {}) or {}
@@ -148,12 +146,33 @@ def _search_mcp(services: dict, queries: list) -> list:
         if not name:
             continue
         bare = name.split("__", 2)[-1] if name.startswith("mcp__") else name
-        fields = [("name", name), ("name", bare), ("desc", fn.get("description", ""))]
+        fields = [
+            ("name", name),
+            ("name", bare),
+            ("group", f"MCP·{_mcp_server_of(name)}"),
+            ("desc", fn.get("description", "")),
+        ]
         s = _best_score(fields, queries)
         if s > 0:
             scored.append((s, schema))
     scored.sort(key=lambda t: -t[0])
     return scored
+
+
+def _offline_hint(services: dict, terms: list) -> str:
+    """未命中工具时提示匹配的已配置服务；只读状态，不触发连接。"""
+    mcp = services.get("mcp")
+    if mcp is None:
+        return ""
+    try:
+        offline = [row["name"] for row in mcp.get_status() if not row.get("connected") and row.get("name")]
+    except Exception:
+        return ""
+    tokens = [token.casefold() for term in terms for token in term.split()]
+    matches = sorted(name for name in offline if any(token in name.casefold() for token in tokens))
+    if not matches:
+        return ""
+    return " 匹配到尚未连接的 MCP 服务：" + "、".join(matches[:8]) + "。可查 mcp_manage 的 list 操作了解状态。"
 
 
 def _fname(schema: dict) -> str:
@@ -187,17 +206,7 @@ def _list_impl(services: dict) -> str:
     entries = [
         r for r in (_api["list"]() if _api else []) if r.name not in (_SELF_NAME, "tool_execute")
     ]
-    mcp_schemas: list = []
-    mcp = services.get("mcp") if isinstance(services, dict) else None
-    if mcp is not None:
-        try:
-            try:
-                schemas = mcp.get_tool_schemas(include_ephemeral=True) or []
-            except TypeError:
-                schemas = mcp.get_tool_schemas() or []
-            mcp_schemas = [s for s in schemas if _fname(s)]
-        except Exception:
-            mcp_schemas = []
+    mcp_schemas = [s for s in _mcp_schemas(services) if _fname(s)]
     total = len(entries) + len(mcp_schemas)
     header = f"共 {total} 个可用工具（名录；完整定义用 tool_search 的 tool_names 获取）："
 
@@ -245,14 +254,14 @@ def _search_impl(tool_ctx=None, **kw):
             ),
         )
     services = (tool_ctx or {}).get("services") or {}
+    mcp_schemas = _mcp_schemas(services)
     results: list = []
     candidates: list = []
 
     # 精确查找优先（registry → 别名 → MCP）
     if tool_names:
         reg = ToolRegistry.get_instance()
-        mcp_all = _search_mcp(services, [""])
-        mcp_by_name = {_fname(s): s for s in mcp_all}
+        mcp_by_name = {_fname(s): s for s in mcp_schemas}
         for raw in tool_names:
             name = raw.strip()
             if not name:
@@ -267,11 +276,12 @@ def _search_impl(tool_ctx=None, **kw):
                         break
             if hit is None:
                 hit = mcp_by_name.get(name)
-            if hit is not None and _fname(hit) not in {_fname(x) for x in results}:
-                results.append(hit)
+            if hit is not None:
+                if _fname(hit) not in {_fname(x) for x in results}:
+                    results.append(hit)
                 continue
             # 精确未命中 → 单条搜索兜底
-            fallback = (_search_registry([name]) + _search_mcp(services, [name]))[:1]
+            fallback = sorted(_search_registry([name]) + _search_mcp(mcp_schemas, [name]), key=lambda item: -item[0])[:1]
             if fallback and _fname(fallback[0][1]) not in {_fname(x) for x in results}:
                 results.append(fallback[0][1])
             else:
@@ -279,7 +289,7 @@ def _search_impl(tool_ctx=None, **kw):
 
     # 关键词搜索
     if queries:
-        scored = _search_registry(queries) + _search_mcp(services, queries)
+        scored = sorted(_search_registry(queries) + _search_mcp(mcp_schemas, queries), key=lambda item: -item[0])
         have = {_fname(x) for x in results}
         matched = []
         for _s, schema in scored:
@@ -294,11 +304,12 @@ def _search_impl(tool_ctx=None, **kw):
     if not results:
         return ToolResult(
             True,
-            content="没有找到匹配的工具。换关键词试试（中英文各写一份效果更好），或改用 tool_names 精确查找。",
+            content="没有找到匹配的工具。可换中英文关键词或用 tool_names 精确查找。"
+            + _offline_hint(services, queries + tool_names),
         )
 
     lines: list = [
-        f"找到 {len(results)} 个工具（完整定义如下；当前工具列表里没有它们，请用 tool_execute(tool_name=工具名, arguments=参数对象) 中转调用）："
+        f"找到 {len(results)} 个工具（完整定义如下；已列在当前请求中的工具可直接调用，其余用 tool_execute(tool_name=工具名, arguments=参数对象) 中转调用）："
     ]
     for schema in results:
         lines += ["", *_format_entry(schema)]
@@ -415,7 +426,8 @@ _SCHEMA = {
         "description": (
             "按名称或描述搜工具，返回完整定义(schema)。搜到后用 tool_execute(tool_name, arguments) 调用。"
             "需要的能力不在当前工具列表(被权限档位裁剪或 MCP 未列出)时先用它：queries 给中英文关键词，tool_names 给精确名。"
-            "不确定有哪些工具时 mode=list 先列名录。"
+            "任务涉及外部服务时，先按服务名和动作搜索；未命中可查 mcp_manage 查看连接状态。"
+            "回答 DriFox 用法或设置问题时，搜索 skill 并加载 drifox-help。mode=list 可列工具名录。"
         ),
         "parameters": {
             "type": "object",
