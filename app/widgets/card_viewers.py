@@ -3066,17 +3066,18 @@ class CodeWebViewer(QWebEngineView):
                     display: flex;
                     flex-direction: column;
                     max-height: none;
-                    padding: 2px 6px 4px;
+                    padding: 2px 16px 4px;
                     --accent-soft: var(--panel-soft);
                     --accent-soft-strong: var(--row-hover);
-                    overflow-y: auto;
+                    overflow: auto;
                 }}
                 /* 顶部自动外边距只吸收剩余高度，长页顶部仍可滚动到达。 */
                 .welcome-page #content-placeholder {{
                     flex: 0 0 auto;
                     margin: auto 0 0;
                     min-width: 0;
-                    overflow-x: auto;
+                    /* 悬停位移与阴影可画入 body 留白，滚动统一由 body 承担。 */
+                    display: flow-root;
                     overflow-wrap: anywhere;
                 }}
                 .welcome-page img, .welcome-page video, .welcome-page iframe, .welcome-page .echarts-container {{

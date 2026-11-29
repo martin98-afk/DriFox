@@ -43,8 +43,9 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
         qtbot.waitUntil(lambda: branch.isVisible() and branch.x() > tray.handle.geometry().right())
         assert branch.x() - tray.handle.geometry().right() <= 9
         front = window._input_card_wrapper.geometry()
-        assert tray.x() > front.left() and tray.geometry().right() < front.right()
-        assert tray.geometry().bottom() - front.top() + 1 == tray.overlap
+        surface = window._composer_tray
+        assert surface.x() > front.left() and surface.geometry().right() < front.right()
+        assert surface.geometry().bottom() - front.top() + 1 == surface.overlap
         composer_y = window.input_area.mapTo(window, QPoint()).y()
         tabs_y = card._welcome_tab_host.mapTo(window, QPoint()).y()
         QTest.mouseClick(tray.handle, Qt.LeftButton)
@@ -187,3 +188,34 @@ def test_welcome_panel_triggers_toggle(ui_app, qtbot):
     finally:
         for name in reversed(loaded_here):
             registry.unload_plugin(name)
+
+
+@pytest.mark.ui
+def test_conversation_status_shares_composer_tray(ui_app, qtbot, monkeypatch):
+    window = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
+    window._set_welcome_layout(False)
+    tray = window._composer_tray
+    queue = window._queue_message_card
+    undo = window._undo_delete_card
+    monkeypatch.setattr(window, "_pending_message_queue", [{"id": str(i), "text": f"排队消息 {i}"} for i in range(8)])
+    try:
+        window._refresh_queue_card()
+        qtbot.waitUntil(lambda: queue.isVisible() and queue._scroll.verticalScrollBar().maximum() > 0)
+        assert queue.parentWidget() is tray
+        undo.set_entry("已撤销 11 条消息")
+        undo.show_card()
+        qtbot.waitUntil(lambda: undo.isVisible() and undo.geometry().top() > queue.geometry().bottom())
+        assert undo.parentWidget() is tray
+        assert tray.geometry().bottom() + 1 == window._input_card_wrapper.y() + tray.overlap
+        window._pending_message_queue.clear()
+        window._refresh_queue_card()
+        qtbot.waitUntil(queue.isHidden)
+        assert tray.isVisible() and undo.isVisible()
+        undo.hide_card()
+        qtbot.waitUntil(tray.isHidden)
+    finally:
+        window._pending_message_queue.clear()
+        window._refresh_queue_card()
+        undo.hide_card()
+        window._set_welcome_layout(True)

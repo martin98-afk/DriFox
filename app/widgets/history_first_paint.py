@@ -326,7 +326,8 @@ class HistoryFirstPaintGate(QObject):
         # 浏览器启动期间的占位高度也会静止；从屏内页面就绪后才累计静止拍数。
         self._visible_stable_samples = self._visible_stable_samples + 1 if visible_stable and not unrendered else 0
 
-        settled = visible > 0 and bool(state.get("at_bottom")) and pending == 0
+        at_reading_position = bool(state.get("at_reading_position"))
+        settled = visible > 0 and (bool(state.get("at_bottom")) or at_reading_position) and pending == 0
         quiet_ms = (now - self._layout_quiet_since) * 1000.0
         hold_ms = LAYOUT_QUIET_HOLD_MS
         if state.get("offscreen_pending"):
@@ -334,12 +335,12 @@ class HistoryFirstPaintGate(QObject):
             # 只延长安静窗口，不等待每张屏外卡就绪（卡片失败仍会揭示）。
             hold_ms = 450
         if settled and visible_stable and quiet_ms >= hold_ms:
-            self.reveal(stick_bottom=True)
+            self.reveal(stick_bottom=not at_reading_position)
             return
 
         stagnant = pending > 0 and unrendered == 0 and self._visible_stable_samples >= _QUIET_TICKS
         if stagnant or elapsed >= MAX_WAIT_MS:
-            self.reveal(stick_bottom=True)
+            self.reveal(stick_bottom=not at_reading_position)
             return
 
         if not self._hint_visible and elapsed >= HINT_TEXT_DELAY_MS:

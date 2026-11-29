@@ -497,6 +497,23 @@ def test_long_history_scrollbar_drag_reaches_first_round(ui_app, qtbot):
         assert any(c["role"] == "assistant" and c["js_ready"] for c in visible)
         if fraction:
             assert any(500 <= c["idx"] <= 700 for c in visible)
+            anchor = visible[0]
+            other = _seed_history(mw, _make_messages(8, False), "scrollbar-other")
+            mw._switch_to_session_by_id(other)
+            qtbot.waitUntil(lambda: mw._displayed_session_id == other and not mw._loading_session)
+            mw._switch_to_session_by_id(sid)
+
+            def restored():
+                cards = mw._batch_cards[anchor["idx"]]
+                return bool(
+                    cards
+                    and cards[0].isVisible()
+                    and cards[0].is_layout_height_settled()
+                    and abs(cards[0].y() - bar.value() - anchor["viewport_y"]) <= 1
+                    and not mw._history_first_paint_gate().is_waiting
+                )
+
+            qtbot.waitUntil(restored, timeout=10000)
         else:
             assert bar.value() == 0 and visible[0]["idx"] == 0
 

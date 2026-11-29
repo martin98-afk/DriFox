@@ -12,14 +12,7 @@
 - TTL 固定 :data:`UndoDeleteCard.TTL_SECONDS`（60s）自动消失，鼠标悬停时暂停，
   移开后按剩余时间续跑，避免用户正在读文案时卡片突然消失。
 
-设计说明（2026-09-12 视觉重做）
-------------------------------
-旧版 32px 单行：``REALTIME_BG`` 底（浅色主题下与对话区同色 → 卡片不可见）
-+ 纯文字「撤销」按钮，观感就是"一行悬浮的文字"。
-
-重做后：卡片自绘表面 + 左侧警示色圆点 + 「撤销」改为描边 pill 按钮 +
-关闭按钮 icon-only + 底部 2px TTL 进度条（让"还剩多久"可感知，
-避免用户错过撤销窗口）。视觉家族与 :class:`QueueMessageCard` 对齐。
+撤销提示作为输入托盘的一行显示，底部细线表示剩余撤销时间。
 """
 
 from __future__ import annotations
@@ -70,7 +63,6 @@ class UndoDeleteCard(QWidget):
     TTL_SECONDS = 60
 
     # ── 视觉常量（与 QueueMessageCard 同族）──
-    RADIUS = 10
     CARD_H = 36
     BAR_H = 2
 
@@ -107,13 +99,7 @@ class UndoDeleteCard(QWidget):
     def refresh_style(self):
         """刷新样式（主题切换 / 字号变更时调用）"""
         Colors.refresh()
-        self.setStyleSheet(f"""
-            UndoDeleteCard {{
-                background-color: {Colors.CARD_BG.format(alpha=250)};
-                border: 1px solid {Colors.BORDER};
-                border-radius: {self.RADIUS}px;
-            }}
-        """)
+        self.setStyleSheet("UndoDeleteCard { background: transparent; border: none; }")
         self._dot.setStyleSheet(f"""
             QLabel#undoDot {{
                 background: {Colors.REALTIME_ACCENT_WARM};
@@ -134,20 +120,20 @@ class UndoDeleteCard(QWidget):
                 background: transparent;
             }}
         """)
-        # 「撤销」：描边 pill 按钮（旧版纯文字按钮，无按键感）
+        # 托盘主操作使用主题强调色，悬停时显示底色。
         self._restore_btn.setStyleSheet(f"""
             QPushButton {{
                 color: {Colors.TAG_ACCENT_TEXT};
                 {get_font_family_css()} {font_size_css(12)};
                 font-weight: 600;
-                background: {Colors.REALTIME_TAG_BG};
-                border: 1px solid {Colors.REALTIME_TAG_BORDER};
+                background: transparent;
+                border: 1px solid transparent;
                 border-radius: 11px;
                 padding: 0px 10px;
             }}
             QPushButton:hover {{
-                background: {Colors.REALTIME_TAG_BORDER};
-                border: 1px solid {Colors.TAG_ACCENT};
+                background: {Colors.HOVER_BG};
+                border: 1px solid transparent;
             }}
             QPushButton:pressed {{
                 background: {Colors.HOVER_BG_STRONG};
@@ -223,7 +209,7 @@ class UndoDeleteCard(QWidget):
         self._close_btn.clicked.connect(self.dismissRequested.emit)
         layout.addWidget(self._close_btn)
 
-        # TTL 进度条：绝对定位在卡片底部（左右内缩 3px 避开圆角）
+        # TTL 进度条：绝对定位在卡片底部（与状态文案区域对齐）
         self._ttl_bar = _TtlBar(self)
         self._ttl_bar.setFixedHeight(self.BAR_H)
 
@@ -232,7 +218,7 @@ class UndoDeleteCard(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        inset = 3
+        inset = 12
         self._ttl_bar.setGeometry(
             inset,
             max(0, self.height() - self.BAR_H - 2),

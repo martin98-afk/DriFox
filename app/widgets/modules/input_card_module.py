@@ -236,7 +236,6 @@ class InputCardModule(UIModule):
             # 条目清空即窗口关闭；被系统模态卡压制时条目保留 → 关闭后自动恢复。
             visible_when=lambda: bool(host._undo_store().peek()),
         )
-        host._bottom_card_container.add_card("undo_delete", host._undo_delete_card)
 
         # 排队消息卡片（繁忙时排队发送；无 TTL，队列空时由 main_widget 隐藏）
         from app.widgets.cards.floating.queue_message_card import QueueMessageCard
@@ -258,7 +257,6 @@ class InputCardModule(UIModule):
             # 不再手写 show/hide 组合。
             visible_when=lambda: bool(host._pending_message_queue),
         )
-        host._bottom_card_container.add_card("message_queue", host._queue_message_card)
 
         # 撤销删除条目栈（替代原单步裸 dict `_undo_delete_cache` 与死代码
         # `_undo_delete_stack`；支持连续删除逐步回退，上限见 UndoDeleteStore.MAX_ENTRIES）

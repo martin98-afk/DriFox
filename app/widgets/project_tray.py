@@ -5,6 +5,7 @@ from PyQt5.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -179,8 +180,56 @@ class _ProjectMenu(QWidget):
             super().keyPressEvent(event)
 
 
-class ProjectTray(QFrame):
+class ComposerTray(QFrame):
+    """项目、排队消息和撤销提示共用输入框背后的托盘。"""
+
     overlap = 8
+
+    def __init__(self, input_layout, input_wrapper, sections):
+        super().__init__(input_wrapper.parentWidget())
+        self.setObjectName("composerTray")
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        rows = QVBoxLayout(self)
+        rows.setContentsMargins(0, 0, 0, self.overlap)
+        rows.setSpacing(0)
+        self._sections = sections
+        for section in sections:
+            rows.addWidget(section)
+
+        self._stack = QGridLayout()
+        self._stack.setSpacing(0)
+        self._stack.setColumnMinimumWidth(0, 12)
+        self._stack.setColumnMinimumWidth(2, 12)
+        self._stack.setColumnStretch(1, 1)
+        self._stack.setRowStretch(2, 1)
+        input_layout.removeWidget(input_wrapper)
+        input_layout.insertLayout(0, self._stack)
+        self._stack.addWidget(self, 0, 1, 2, 1)
+        self._stack.addWidget(input_wrapper, 1, 0, 2, 3)
+        self.stackUnder(input_wrapper)
+        for section in sections:
+            section.installEventFilter(self)
+        self.refresh_style()
+        self._sync_visibility()
+
+    def refresh_style(self):
+        self.setStyleSheet(f"""
+            QFrame#composerTray {{ background: {Colors.HOVER_BG}; border: none;
+                border-top-left-radius: 12px; border-top-right-radius: 12px; }}
+        """)
+
+    def _sync_visibility(self):
+        visible = any(not section.isHidden() for section in self._sections)
+        self._stack.setRowMinimumHeight(1, self.overlap if visible else 0)
+        self.setVisible(visible)
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.ShowToParent, QEvent.HideToParent):
+            self._sync_visibility()
+        return super().eventFilter(watched, event)
+
+
+class ProjectTray(QFrame):
     projectSelected = pyqtSignal(str)
     temporarySelected = pyqtSignal()
     manageRequested = pyqtSignal()
@@ -193,7 +242,7 @@ class ProjectTray(QFrame):
         self.setMinimumWidth(1)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         row = QHBoxLayout(self)
-        row.setContentsMargins(8, 3, 8, 3 + self.overlap)
+        row.setContentsMargins(8, 3, 8, 3)
         row.setSpacing(4)
         self.handle = QPushButton(self)
         self.handle.setObjectName("projectTrayHandle")
@@ -211,8 +260,7 @@ class ProjectTray(QFrame):
         self.handle.setToolTip(f"切换项目 · {label}")
         self.handle.setAccessibleName(f"切换项目，当前为 {label}")
         self.setStyleSheet(f"""
-            QFrame#projectTray {{ background: {Colors.HOVER_BG}; border: none; border-top-left-radius: 12px;
-                border-top-right-radius: 12px; }}
+            QFrame#projectTray {{ background: transparent; border: none; }}
             QPushButton#projectTrayHandle {{ {get_font_family_css()} {font_size_css(12)} color: {Colors.TEXT_PRIMARY};
                 background: transparent; border: 1px solid transparent; border-radius: 9px; padding: 3px 8px; }}
             QPushButton#projectTrayHandle:hover, QPushButton#projectTrayHandle:pressed {{ background: {Colors.HOVER_BG}; }}

@@ -970,24 +970,23 @@ class CardManager:
         if len(widgets) < 2:
             return
         try:
-            container = widgets[0].parentWidget()
-            layout = container.layout() if container is not None else None
-            if layout is None:
-                return
-            indices = [
-                i
-                for i in range(layout.count())
-                if layout.itemAt(i) is not None and layout.itemAt(i).widget() in widgets
-            ]
-            if len(indices) < 2:
-                return
-            base = min(indices)
-            if [layout.itemAt(i).widget() for i in sorted(indices)] == widgets:
-                return
-            for w in widgets:
-                layout.removeWidget(w)
-            for idx, w in enumerate(widgets):
-                layout.insertWidget(base + idx, w)
+            # 同一逻辑层可以分布在输入框托盘和底部停靠区，只在各自的布局中排序。
+            groups = {}
+            for widget in widgets:
+                groups.setdefault(widget.parentWidget(), []).append(widget)
+            for parent, group in groups.items():
+                if parent is None or len(group) < 2:
+                    continue
+                layout = parent.layout()
+                if layout is None:
+                    continue
+                positions = [layout.indexOf(w) for w in group]
+                if min(positions) < 0 or positions == sorted(positions):
+                    continue
+                for widget in group:
+                    layout.removeWidget(widget)
+                for index, widget in zip(sorted(positions), group):
+                    layout.insertWidget(index, widget)
         except (RuntimeError, AttributeError, TypeError):
             pass
 

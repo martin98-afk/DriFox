@@ -44,7 +44,6 @@ from PyQt5.QtGui import QColor, QDesktopServices, QIcon, QPainter
 from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -3679,7 +3678,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # 是为了让插件 override chat_area 时该层同样存在。
         layout.addWidget(self._completion_container)
         layout.addWidget(self._bottom_input_container)
-        from app.widgets.project_tray import ProjectTray
+        from app.widgets.project_tray import ComposerTray, ProjectTray
 
         self._project_tray = ProjectTray(
             self._current_project, lambda: self.history_manager.get_projects(), self._bottom_input_container
@@ -3688,19 +3687,11 @@ class OpenAIChatToolWindow(ToolWindow):
         self._project_tray.temporarySelected.connect(self._select_welcome_temporary)
         self._project_tray.manageRequested.connect(self._toggle_project_selector_panel)
         self._project_tray.createRequested.connect(self._on_project_open_folder_btn)
-        # 两侧各缩进 12px，中间一行由托盘与输入卡共享；输入卡在前景盖住托盘底边。
-        stack = QGridLayout()
-        stack.setSpacing(0)
-        stack.setColumnMinimumWidth(0, 12)
-        stack.setColumnMinimumWidth(2, 12)
-        stack.setColumnStretch(1, 1)
-        stack.setRowStretch(2, 1)
-        self._bottom_input_layout.removeWidget(self._input_card_wrapper)
-        self._bottom_input_layout.insertLayout(0, stack)
-        stack.addWidget(self._project_tray, 0, 1, 2, 1)
-        stack.addWidget(self._input_card_wrapper, 1, 0, 2, 3)
-        self._project_tray.stackUnder(self._input_card_wrapper)
-        self._composer_stack = stack
+        self._composer_tray = ComposerTray(
+            self._bottom_input_layout,
+            self._input_card_wrapper,
+            (self._queue_message_card, self._undo_delete_card, self._project_tray),
+        )
         self._set_welcome_layout(True)
 
     def _build_settings_popup(self):
@@ -11866,6 +11857,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 self._permission_floating_widget,
                 self._share_card_content,
                 getattr(self, "_question_edge", None),
+                getattr(self, "_composer_tray", None),
                 self._undo_delete_card,
                 # 排队消息卡（input_card_module 装配）：漏刷会导致切主题后
                 # 卡片停在构造时主题（浅→深仍是白底白页眉）
@@ -12596,6 +12588,8 @@ class OpenAIChatToolWindow(ToolWindow):
         ):
             self._hide_welcome_cards()
 
+        if self.__dict__.get("_displayed_session_id") != session.session_id:
+            self._save_session_reading_position()
         if self._restore_cached_session_cards(session):
             self._update_node_preview()
             self._refresh_context_usage_indicator()
@@ -12609,6 +12603,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
         # [A3-C] 方案 C：切回保留期未过期的会话 → 零重建恢复
         if self._restore_kept_session(session.session_id):
+            self._restore_session_reading_position(self._saved_session_reading_position(session.session_id))
             self._update_node_preview()
             self._refresh_context_usage_indicator()
             self._push_workbench_updates()
@@ -12646,11 +12641,16 @@ class OpenAIChatToolWindow(ToolWindow):
 
         # [首屏一次显示] 历史重建：先在聊天区上罩，等屏内正文落地 + 几何稳定 +
         # 贴底后一次揭示（缓存恢复 / 空会话 / 保留会话在上面已早退，不受影响）。
+        position = self._saved_session_reading_position(session.session_id) if history_first_paint else None
+        if position is not None and position[0] < self._visible_batch_start:
+            # 阅读点在远处：整段先占位，首批网页预算留给真正要显示的内容。
+            self._visible_batch_start = self._visible_batch_end
         if history_first_paint:
             self._begin_history_first_paint(session.session_id)
         self._load_message_batch(initial=True)
         # 同步 batch 结构：确保 _batch_cards 和 _message_index 与布局一致
         self._sync_batch_structures()
+        self._restore_session_reading_position(position)
         # 🐛 修复（工作台刷新不及时）：会话显示完成的统一出口，按新 session_id
         # 重拉工作台数据（_load_session_from_record / _create_new_session /
         # _switch_to_session_by_id 等所有加载路径都经过本方法，无需逐处补刷）
@@ -12799,8 +12799,15 @@ class OpenAIChatToolWindow(ToolWindow):
                     unrendered_cards += 1
         except (AttributeError, RuntimeError, TypeError):
             return None
+        pinned = self.__dict__.get("_jump_reading_card")
+        at_reading_position = (
+            pinned is not None
+            and self._is_widget_alive(pinned)
+            and viewport_top == max(0, min(bar.maximum(), pinned.y() - self.__dict__.get("_jump_reading_offset", 0)))
+        )
         return {
             "session_id": session_id,
+            "at_reading_position": at_reading_position,
             "visible_cards": visible_cards,
             "pending_cards": pending_cards,
             "offscreen_pending": offscreen_pending,
@@ -13154,7 +13161,6 @@ class OpenAIChatToolWindow(ToolWindow):
         session_bar = self.__dict__.get("_session_bar")
         if session_bar is not None:
             session_bar.setVisible(not active)
-        self._composer_stack.setRowMinimumHeight(1, self._project_tray.overlap if active else 0)
         self._project_tray.setVisible(active)
         if active:
             self._project_tray.refresh(self._current_project, self._is_temp_scope)
@@ -15750,6 +15756,7 @@ class OpenAIChatToolWindow(ToolWindow):
         全局渲染缓存清理 / 进程堆压缩也推到 singleShot(0) 下一帧，避免同步阻塞主线程。
         """
         # 从布局中取出所有 widgets
+        self._save_session_reading_position()
         self._history_drag_full = False
         widgets = self._take_chat_widgets()
         self._pending_lazy_cards.clear()
@@ -18627,9 +18634,78 @@ class OpenAIChatToolWindow(ToolWindow):
         self._start_question_card_jump(card)
         return True
 
-    def _start_question_card_jump(self, card):
+    @staticmethod
+    def _reading_message_key(message):
+        content = message.get("content")
+        if isinstance(content, list):
+            content = tuple(
+                block["text"] for block in content if isinstance(block, dict) and isinstance(block.get("text"), str)
+            )
+        return (message.get("role"), message.get("ts_ms"), hash(content) if isinstance(content, (str, tuple)) else None)
+
+    def _save_session_reading_position(self):
+        sid = self.__dict__.get("_displayed_session_id")
+        if not sid:
+            return
+        positions = self.__dict__.setdefault("_session_reading_positions", {})
+        if self._should_follow_bottom() or self._is_view_at_bottom():
+            positions.pop(sid, None)
+            return
+        top = self.chat_scroll_area.verticalScrollBar().value()
+        bottom = top + self.chat_scroll_area.viewport().height()
+        placeholders = {w: idx for idx, w in self._batch_placeholders.items()}
+        for i in range(self.chat_layout.count()):
+            widget = self.chat_layout.itemAt(i).widget()
+            if widget is None or not widget.isVisible():
+                continue
+            y = widget.y()
+            if y + widget.height() <= top or y >= bottom:
+                continue
+            if isinstance(widget, MessageCard):
+                idx = getattr(widget, "_message_index", None)
+            else:
+                idx = placeholders.get(widget)
+                span = widget.__dict__.get("_history_span")
+                if idx is not None and span:
+                    count, step = span
+                    row = min(count - 1, max(0, (top - y) // step))
+                    idx += row
+                    y += row * step
+            if isinstance(idx, int) and 0 <= idx < len(self._message_batch) and self._message_batch[idx]:
+                from app.constants import MAX_SESSION_CARD_CACHE_SIZE
+
+                positions.pop(sid, None)
+                positions[sid] = (idx, self._reading_message_key(self._message_batch[idx][0]), y - top)
+                if len(positions) > MAX_SESSION_CARD_CACHE_SIZE:
+                    del positions[next(iter(positions))]
+                return
+
+    def _saved_session_reading_position(self, sid):
+        position = self.__dict__.get("_session_reading_positions", {}).get(sid)
+        if position is None:
+            return
+        idx, key, offset = position
+        if idx >= len(self._message_batch):
+            return
+        batch = self._message_batch[idx]
+        if not batch or self._reading_message_key(batch[0]) != key:
+            return None
+        return idx, offset
+
+    def _restore_session_reading_position(self, position):
+        if position is None:
+            return
+        idx, offset = position
+        self._restore_batch_ui(idx)
+        cards = self._batch_cards[idx]
+        if cards and self._is_widget_alive(cards[0]):
+            self.chat_layout.activate()
+            self._start_question_card_jump(cards[0], offset)
+
+    def _start_question_card_jump(self, card, offset=0):
         self._lock_scroll_after_jump()
         self._jump_reading_card = card
+        self._jump_reading_offset = offset
         # 上下两批高度互相抵消时容器尺寸可保持不变，目标卡的 Move 才是实际落点。
         if card.parentWidget() is self.chat_container:
             card.installEventFilter(self)
@@ -18701,7 +18777,7 @@ class OpenAIChatToolWindow(ToolWindow):
             self._unlock_scroll_after_jump()
             return
         bar = self.chat_scroll_area.verticalScrollBar()
-        target = min(max(0, card.y()), bar.maximum())
+        target = min(max(0, card.y() - self.__dict__.get("_jump_reading_offset", 0)), bar.maximum())
         if bar.value() != target:
             with self._programmatic_scroll():
                 bar.setValue(target)
@@ -18766,7 +18842,7 @@ class OpenAIChatToolWindow(ToolWindow):
         """
         try:
             self._sync_scroll_maximum()
-            raw = int(card.y())
+            raw = int(card.y()) - self.__dict__.get("_jump_reading_offset", 0)
             upper = int(self.chat_scroll_area.verticalScrollBar().maximum())
         except (RuntimeError, TypeError, ValueError):
             return None
@@ -21738,7 +21814,7 @@ class OpenAIChatToolWindow(ToolWindow):
         bar = self.chat_scroll_area.verticalScrollBar()
         previous_max, previous_value = bar.maximum(), bar.value()
         # 从最近批次采样估高，未测量的前缀使用同一刻度。
-        sample = self._message_batch[end : end + 8]
+        sample = self._message_batch[end : end + 8] or self._message_batch[max(0, end - 8) : end]
         step = max(48, sum(self._estimate_batch_height(batch) for batch in sample) // max(1, len(sample)))
         # 摘录只占视口的一部分；样本中有超长代码块时仍能读到经过的消息。
         step = min(step, max(96, self.chat_scroll_area.viewport().height() // 2), max(1, 8_000_000 // end))
