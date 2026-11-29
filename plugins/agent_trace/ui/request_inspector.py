@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import time
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QSignalBlocker, Qt
 from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
@@ -57,6 +58,8 @@ class RequestInspector(QWidget):
         self.setObjectName("requestWorkspace")
         self.setAttribute(Qt.WA_StyledBackground)
         self._sample = None
+        self._source_key = None
+        self._history_item = None
         self._active = None
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -182,23 +185,27 @@ class RequestInspector(QWidget):
         )
         self._fields.set_palette(pal)
 
-    def set_sample(self, sample):
-        if sample is self._sample:
+    def set_sample(self, sample, source_key=None):
+        if sample is self._sample and source_key == self._source_key:
             return
+        reset = sample is None or self._source_key != source_key
+        self._source_key = source_key
         self._sample = sample
-        self._active = None
-        self._nav.clear()
-        self._text.clear()
-        self._fields.set_fields(None, "")
+        if reset:
+            self._active = self._history_item = None
+            self._nav.clear()
+            self._text.clear()
+            self._fields.set_fields(None, "")
+            self._source.clear()
+            self._title.clear()
         self._empty.setVisible(sample is None)
         self._split.setVisible(sample is not None)
-        if not sample:
+        if sample is None:
             self._model.setText("等待模型请求")
             self._counts.clear()
             self._protocol.clear()
             self._time.clear()
             return
-        import time
 
         protocol, ts, body = sample
         self._model.setText(str(body.get("model") or "模型输入"))
@@ -211,57 +218,140 @@ class RequestInspector(QWidget):
         self._counts.setText("   ·   ".join(counts))
         self._protocol.setText(_PROTOCOLS.get(protocol, protocol))
         self._time.setText(time.strftime("%H:%M:%S", time.localtime(ts)))
-        focus = None
-        first = None
-        for key, value in body.items():
-            if key == "model":
-                continue
-            group = QTreeWidgetItem(self._nav, [_SECTIONS.get(key, key)])
-            group.path, group.value = key, value
-            if isinstance(value, list) and value:
-                group.setText(0, f"{group.text(0)}    {len(value)}")
-                group.next_index = 0
-                group.setChildIndicatorPolicy(QTreeWidgetItem.ShowIndicator)
-                if key in ("messages", "input") or first is None and key != "tools":
-                    group.setExpanded(True)
-                    for i in range(group.childCount()):
-                        child = group.child(i)
-                        obj = getattr(child, "value", None)
-                        if isinstance(obj, dict) and obj.get("role") == "user":
-                            focus = child
-                    first = first or group.child(0)
+        # 请求中的位置可能因上下文裁剪而移动。先保存读者看到的值，再更新目录节点。
+        previous = self._active
+        selection = None
+        if previous is not None:
+            selection = (previous.section, previous.index, previous.value, previous.protocol, previous.title)
+        bar = self._nav.verticalScrollBar()
+        scroll = bar.value()
+        with QSignalBlocker(self._nav):
+            groups = self._sync_groups(body, protocol)
+            target = self._restore_entry(selection, groups, protocol) if selection else None
+            if target is None:
+                target = self._initial_entry(groups)
+            if target is not None:
+                self._nav.setCurrentItem(target)
+        self._active = target
+        if target is not None:
+            self._source.setText(target.path)
+            self._title.setText(target.title)
+            if selection:
+                # 仍在阅读同一值：保留正文文档和字段节点，只校正它们的路径。
+                if self._tabs.currentIndex() == 1:
+                    self._fields.rebase_source(target.path)
+                bar.setValue(scroll)
             else:
-                first = first or group
-        target = focus or first or self._nav.topLevelItem(0)
-        if target:
-            self._nav.setCurrentItem(target)
-        elif "model" in body:
-            item = QTreeWidgetItem(self._nav, ["模型"])
-            item.path, item.value = "model", body["model"]
-            self._nav.setCurrentItem(item)
+                self._render()
 
-    def _expand(self, item):
-        if not hasattr(item, "next_index") or item.childCount():
-            return
-        entries = item.value
-        start = item.next_index
-        for idx in range(start, min(start + self.PAGE, len(entries))):
+    def _sync_groups(self, body, protocol):
+        root = self._nav.invisibleRootItem()
+        groups = {item.section: item for i in range(root.childCount()) if (item := root.child(i)) is not self._history_item}
+        sections = [key for key in body if key != "model"] or (["model"] if "model" in body else [])
+        for key in groups.keys() - set(sections):
+            root.removeChild(groups.pop(key))
+        for pos, key in enumerate(sections):
+            value = body[key]
+            group = groups.get(key)
+            if group is None:
+                group = groups[key] = QTreeWidgetItem()
+                root.insertChild(pos, group)
+                group.section, group.index, group.path = key, None, key
+                group.limit = self.PAGE if key in ("messages", "input") else 0
+                group.more = None
+                group.setExpanded(bool(group.limit))
+            group.protocol, group.value = protocol, value
+            group.title = _SECTIONS.get(key, "模型" if key == "model" else key)
+            group.setText(0, f"{group.title}    {len(value)}" if isinstance(value, list) else group.title)
+            group.setChildIndicatorPolicy(
+                QTreeWidgetItem.ShowIndicator if isinstance(value, list) and value else QTreeWidgetItem.DontShowIndicator
+            )
+            self._sync_children(group)
+        return {key: groups[key] for key in sections}
+
+    def _sync_children(self, group):
+        entries = group.value if isinstance(group.value, list) else []
+        count = min(group.limit, len(entries))
+        loaded = group.childCount() - int(group.more is not None)
+        for idx in range(loaded - 1, count - 1, -1):
+            group.takeChild(idx)
+        for idx in range(count):
             value = entries[idx]
-            title = self._entry_title(value, item.path)
+            if idx < loaded:
+                child = group.child(idx)
+                if child.value == value and child.protocol == group.protocol:
+                    continue
+            else:
+                child = QTreeWidgetItem()
+                group.insertChild(idx, child)
+            child.section, child.index, child.protocol = group.section, idx, group.protocol
+            child.path, child.value = f"{group.section}[{idx}]", value
+            child.title = self._entry_title(value, group.section)
             hint = ""
             if isinstance(value, dict):
                 content = value.get("content")
                 if isinstance(content, list) and content and isinstance(content[0], dict):
                     content = content[0].get("text")
-                if isinstance(content, str):
-                    hint = "  ·  " + content[:48].strip().replace("\n", " ") if content.strip() else ""
-            child = QTreeWidgetItem(item, [f"{idx + 1:02d}    {title}{hint}"])
+                if isinstance(content, str) and content.strip():
+                    hint = "  ·  " + content[:48].strip().replace("\n", " ")
+            child.setText(0, f"{idx + 1:02d}    {child.title}{hint}")
             child.setToolTip(0, child.text(0))
-            child.path, child.value, child.title = f"{item.path}[{idx}]", value, title
-        if start + self.PAGE < len(entries):
-            more = QTreeWidgetItem(item, ["展开更多"])
-            more.path, more.value, more.next_index = item.path, entries, start + self.PAGE
-            more.setChildIndicatorPolicy(QTreeWidgetItem.ShowIndicator)
+        if 0 < count < len(entries) and group.more is None:
+            group.more = QTreeWidgetItem(group, ["展开更多"])
+        elif count == len(entries) and group.more is not None:
+            group.removeChild(group.more)
+            group.more = None
+
+    def _restore_entry(self, selection, groups, protocol):
+        section, index, value, original_protocol, title = selection
+        group = groups.get(section)
+        target = None
+        if group is not None and protocol == original_protocol:
+            if index is None and group.value == value:
+                target = group
+            elif index is not None and isinstance(group.value, list):
+                entries = group.value
+                if index >= len(entries) or entries[index] != value:
+                    index = next((i for i, entry in enumerate(entries) if entry == value), None)
+                if index is not None:
+                    if index >= group.limit:
+                        group.limit = (index // self.PAGE + 1) * self.PAGE
+                        self._sync_children(group)
+                    target = group.child(index)
+        if target is not None:
+            self._discard_history()
+            return target
+        if self._history_item is None:
+            item = self._history_item = QTreeWidgetItem(self._nav, [f"历史选中项  ·  {title}"])
+            item.section, item.index, item.value, item.protocol, item.title = selection
+            origin = section if item.index is None else f"{section}[{item.index}]"
+            item.path = f"历史请求 · {origin}"
+        return self._history_item
+
+    def _discard_history(self):
+        if self._history_item is not None:
+            self._nav.invisibleRootItem().removeChild(self._history_item)
+            self._history_item = None
+
+    def _initial_entry(self, groups):
+        for key in ("messages", "input"):
+            group = groups.get(key)
+            if group is not None and isinstance(group.value, list):
+                for idx in reversed(range(min(group.limit, len(group.value)))):
+                    value = group.value[idx]
+                    if isinstance(value, dict) and value.get("role") == "user":
+                        return group.child(idx)
+        first = next(iter(groups.values()), None)
+        if first is not None and isinstance(first.value, list) and first.value:
+            first.setExpanded(True)
+            self._expand(first)
+            return first.child(0)
+        return first
+
+    def _expand(self, item):
+        if getattr(item, "limit", None) == 0:
+            item.limit = self.PAGE
+            self._sync_children(item)
 
     @staticmethod
     def _entry_title(value, key):
@@ -276,11 +366,23 @@ class RequestInspector(QWidget):
     def _selected(self, item, _previous):
         if item is None:
             return
-        if hasattr(item, "next_index") and item.value:
-            item.setExpanded(True)
-            if item.childCount():
-                self._nav.setCurrentItem(item.child(0))
+        parent = item.parent()
+        if parent is not None and item is parent.more:
+            start = parent.limit
+            parent.limit += self.PAGE
+            with QSignalBlocker(self._nav):
+                self._sync_children(parent)
+                child = parent.child(start)
+                self._nav.setCurrentItem(child)
+            self._selected(child, None)
             return
+        if hasattr(item, "limit") and isinstance(item.value, list) and item.value:
+            item.setExpanded(True)
+            self._expand(item)
+            self._nav.setCurrentItem(item.child(0))
+            return
+        if item is not self._history_item:
+            self._discard_history()
         self._active = item
         self._source.setText(item.path)
         self._title.setText(getattr(item, "title", item.text(0)))

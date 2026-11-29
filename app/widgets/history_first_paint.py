@@ -300,6 +300,7 @@ class HistoryFirstPaintGate(QObject):
         elapsed = self._elapsed_ms()
         state = self._read_state()
         if state is None:
+            self._settled_bottom_viewport = False
             # 几何不可用（窗口未布局/最小化/宿主属性缺失）：只等硬超时
             if elapsed >= MAX_WAIT_MS:
                 self.reveal(stick_bottom=True)

@@ -568,3 +568,50 @@ def test_history_span_paints_the_same_excerpt_far_from_its_origin(qtbot):
     far = grab(rows, 1600)
     assert far == near
     assert any(near.pixel(x, y) != near.pixel(0, 0) for x in range(18, 350) for y in range(12, 52))
+
+
+def test_settled_bottom_reveal_requires_two_matching_complete_samples(qtbot, clock):
+    host = _Host()
+    gate = _make_gate(qtbot, host)
+    gate.begin("s1")
+    host.state = {**_state(), "settled_bottom_viewport": True, "offscreen_pending": True}
+    _tick(gate, clock, host)
+    host.state["settled_bottom_viewport"] = False
+    _tick(gate, clock, host)
+    host.state["settled_bottom_viewport"] = True
+    _tick(gate, clock, host)
+    assert gate.cover_visible()
+    host.state["layout_height"] += 200
+    _tick(gate, clock, host)
+    assert host.reveals == [True]
+
+
+def test_growing_history_lays_out_tail_against_the_new_container_height(qtbot):
+    from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
+
+    from app.widgets.modules.chat_area_module import ChatMessageLayout
+
+    area = QScrollArea()
+    qtbot.addWidget(area)
+    area.setWidgetResizable(True)
+    area.resize(300, 240)
+    container = QWidget()
+    layout = ChatMessageLayout(container, area)
+    top = QWidget()
+    top.setFixedHeight(400)
+    layout.addWidget(top)
+    tail = QWidget()
+    body_layout = QVBoxLayout(tail)
+    body = QWidget()
+    body.setFixedHeight(185)
+    body_layout.addWidget(body)
+    layout.addWidget(tail)
+    area.setWidget(container)
+    area.show()
+    qtbot.waitUntil(lambda: container.height() >= layout.minimumSize().height())
+    bottom_gap = container.height() - tail.geometry().bottom()
+    before = container.height()
+    top.setFixedHeight(600)
+    layout.activate()
+    assert container.height() == before + 200
+    assert container.height() - tail.geometry().bottom() == bottom_gap

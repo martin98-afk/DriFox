@@ -101,6 +101,24 @@ class FieldInspector(QWidget):
                     node.setExpanded(isinstance(node.value, (dict, list)))
                     break
 
+    def rebase_source(self, source):
+        """同一值在新请求内移动时更新已展开节点的路径，保留编辑器与文字选区。"""
+        old = getattr(self, "_source", None)
+        if old is None or old == source:
+            return
+        self._source = source
+        stack = [self._tree.invisibleRootItem()]
+        while stack:
+            parent = stack.pop()
+            for i in range(parent.childCount()):
+                item = parent.child(i)
+                item.path = source + item.path[len(old):]
+                stack.append(item)
+        current = self._tree.currentItem()
+        path = current.path if current else source
+        self._path.setText(path)
+        self._path.setToolTip(path)
+
     def _populate(self, parent, entries, path):
         for key, value in islice(entries, _PAGE_SIZE):
             nested = isinstance(value, (list, dict))

@@ -323,7 +323,8 @@ class TraceCardWidget(QWidget):
         if self._input_view is None:
             return
         sample = self._collector.latest_input if self._collector else None
-        self._input_view.set_sample(sample if self._input_btn.isChecked() else None)
+        source_key = (self._active_wid, self._collector._active_session_id) if self._collector else None
+        self._input_view.set_sample(sample if self._input_btn.isChecked() else None, source_key)
 
     def _build_bottom_bar(self) -> QWidget:
         bar = QFrame(self)

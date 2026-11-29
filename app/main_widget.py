@@ -3557,7 +3557,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # 在 _ensure_xxx_card() 中按需添加至容器，此处跳过避免访问 None。
 
         # ── 对话区装配（Phase F：已迁移到 ChatAreaModule，由 compose 驱动）──
-        from app.widgets.modules.chat_area_module import ChatAreaModule
+        from app.widgets.modules.chat_area_module import ChatAreaModule, ChatMessageLayout
         from app.widgets.ui_composition import compose
 
         chat_area_module = UIPluginRegistry.get_instance().get_ui_module("chat_area")
@@ -3588,7 +3588,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 self.chat_container.setStyleSheet("background: transparent;")
                 self.chat_container.setAcceptDrops(True)
                 self.chat_container.installEventFilter(self)
-                self.chat_layout = QVBoxLayout(self.chat_container)
+                self.chat_layout = ChatMessageLayout(self.chat_container, self.chat_scroll_area)
                 self.chat_layout.setContentsMargins(6, 6, 6, 6)
                 self.chat_layout.setSpacing(8)
                 self.chat_layout.setAlignment(Qt.AlignBottom)
@@ -12845,20 +12845,30 @@ class OpenAIChatToolWindow(ToolWindow):
             return None
         # 尾部真实卡片连续铺满视口时，上方旧卡落高只改变文档坐标。
         # 要求滚动值、Qt 上界和容器实际高度同时贴底，排除预抬上界与未落地布局。
+        from app.widgets.modules.chat_area_module import ChatMessageLayout
+
         batches = self.__dict__.get("_batch_cards")
         fills_bottom = False
         if (
-            signature and pending_cards == 0 and not self.__dict__.get("_loading_session")
-            and batches and batches[-1] and signature[-1][0] == id(batches[-1][-1])
-            and viewport_top > 0 and viewport_top == bar.maximum() == layout_height - viewport_height
+            isinstance(layout, ChatMessageLayout)
+            and signature
+            and pending_cards == 0
+            and not self.__dict__.get("_loading_session")
+            and batches
+            and batches[-1]
+            and signature[-1][0] == id(batches[-1][-1])
+            and viewport_top > 0
+            and viewport_top == bar.maximum() == layout_height - viewport_height
         ):
             gap = max(0, layout.spacing())
             _, last_height, last_top = signature[-1]
             fills_bottom = (
                 signature[0][2] <= gap
                 and last_top + last_height == viewport_height - layout.contentsMargins().bottom()
-                and all(top == prev_top + prev_height + gap
-                        for (_, prev_height, prev_top), (_, _, top) in zip(signature, signature[1:]))
+                and all(
+                    top == prev_top + prev_height + gap
+                    for (_, prev_height, prev_top), (_, _, top) in zip(signature, signature[1:])
+                )
             )
         pinned = self.__dict__.get("_jump_reading_card")
         at_reading_position = (

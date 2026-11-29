@@ -225,3 +225,87 @@ def test_navigation_opens_tool_schema_and_clears_on_switch(qapp, qtbot):
     view.set_sample(None)
     assert view._nav.topLevelItemCount() == 0
     assert view._text.toPlainText() == ""
+
+
+@pytest.mark.parametrize("tab", [0, 1], ids=["content", "fields"])
+def test_new_requests_leave_open_reader_in_place(qapp, qtbot, tab):
+    from PyQt5.QtGui import QTextCursor
+
+    backend = Backend([])
+    mw = SimpleNamespace(backend=backend, _window_id=f"inspect-stream-{tab}")
+    card = TraceCardWidget()
+    qtbot.addWidget(card)
+    card.show()
+    card.set_context({"main_widget": mw, "capabilities": subscribe(backend)})
+    card._input_btn.click()
+    view = card._input_view
+    messages = [{"role": "system", "content": "keep this line\n" * 200}, {"role": "user", "content": "first"}]
+    backend.capture_model_input("s", "openai_chat", {"messages": messages})
+    group = view._nav.topLevelItem(0)
+    system = group.child(0)
+    view._nav.setCurrentItem(system)
+    view._tabs.setCurrentIndex(tab)
+    editor = view._fields._value if tab else view._text
+    field = view._fields._tree.currentItem()
+    cursor = editor.textCursor()
+    cursor.setPosition(0)
+    cursor.setPosition(4, QTextCursor.KeepAnchor)
+    editor.setTextCursor(cursor)
+    scroll = editor.verticalScrollBar()
+    scroll.setValue(scroll.maximum() // 2)
+    pos = scroll.value()
+
+    for content in ("intermediate", "latest"):
+        backend.capture_model_input("s", "openai_chat", {"messages": [{"role": "user", "content": content}]})
+        card._refresh_input()
+        qapp.processEvents()
+        assert view._nav.currentItem() is system
+        assert group.isExpanded()
+        assert editor.textCursor().selectedText() == "keep"
+        assert scroll.value() == pos
+        if tab:
+            assert view._fields._tree.currentItem() is field
+
+    assert view._latest_btn.isVisible()
+    qtbot.mouseClick(view._latest_btn, Qt.LeftButton)
+    assert view._tabs.currentIndex() == tab
+    assert editor.toPlainText() == "latest"
+    assert not view._latest_btn.isVisible()
+
+
+def test_switch_window_or_reopen_releases_pinned_request(qapp, qtbot):
+    card = TraceCardWidget()
+    qtbot.addWidget(card)
+    card.show()
+
+    def context(name):
+        backend = Backend([])
+        mw = SimpleNamespace(backend=backend, _window_id=name)
+        return backend, {"main_widget": mw, "capabilities": subscribe(backend)}
+
+    def capture(backend, content):
+        backend.capture_model_input("s", "openai_chat", {"messages": [{"role": "user", "content": content}]})
+
+    a, ctx_a = context("inspect-pin-a")
+    b, ctx_b = context("inspect-pin-b")
+    card.set_context(ctx_a)
+    card._input_btn.click()
+    view = card._input_view
+    capture(a, "A1")
+    card.set_context(ctx_b)
+    capture(b, "B1")
+    capture(b, "B2")
+    assert view._text.toPlainText() == "B1"
+    card.set_context(ctx_a)
+    assert view._text.toPlainText() == "A1"
+    assert not view._latest_btn.isVisible()
+    capture(a, "A2")
+    card._list_btn.click()
+    assert view._sample is None and view._pending_sample is None
+    card._input_btn.click()
+    assert view._text.toPlainText() == "A2"
+    capture(a, "A3")
+    a.session.session_id = "next-session"
+    card._collector.refresh()
+    assert view._empty.isVisible()
+    assert view._sample is None and view._pending_sample is None

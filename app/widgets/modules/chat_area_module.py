@@ -21,6 +21,9 @@ PR3 扩展（多区域主题插件基础设施）：
 
 import os
 
+from PyQt5.QtCore import QEvent
+from PyQt5.QtWidgets import QApplication, QVBoxLayout
+
 from app.plugins.contracts.ui_module import UIModule
 from app.utils.scroll_tuning import install_fast_wheel
 
@@ -114,6 +117,27 @@ def apply_chat_surface_opaque(host) -> None:
         pass  # 宿主析构期（窗口关闭 / 插件热重载）
 
 
+class ChatMessageLayout(QVBoxLayout):
+    """消息增长时先同步滚动区高度，避免在旧容器尺寸里把屏内卡片临时压矮。"""
+
+    def __init__(self, container, area):
+        self._area = area
+        self._resizing_area = False
+        super().__init__(container)
+
+    def setGeometry(self, rect):
+        if not self._resizing_area and rect.height() < self.minimumSize().height():
+            container = self.parentWidget()
+            if container is not None and self._area.widget() is container and self._area.widgetResizable():
+                self._resizing_area = True
+                try:
+                    QApplication.sendEvent(self._area, QEvent(QEvent.LayoutRequest))
+                    rect = container.contentsRect()
+                finally:
+                    self._resizing_area = False
+        super().setGeometry(rect)
+
+
 class ChatAreaModule(UIModule):
     """对话区模块：top/bottom 卡容器间嵌入 chat scroll 区域"""
 
@@ -121,7 +145,7 @@ class ChatAreaModule(UIModule):
 
     def build(self, host) -> None:
         from PyQt5.QtCore import Qt, QTimer
-        from PyQt5.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
+        from PyQt5.QtWidgets import QSizePolicy, QWidget
         from qfluentwidgets import SingleDirectionScrollArea
 
         # CHAT_SCROLL_STYLE 单一数据源在 ui_helpers（2026-09-29 断反向 import）
@@ -155,7 +179,7 @@ class ChatAreaModule(UIModule):
             host.chat_container.installEventFilter(host)
         except Exception:
             pass
-        host.chat_layout = QVBoxLayout(host.chat_container)
+        host.chat_layout = ChatMessageLayout(host.chat_container, host.chat_scroll_area)
         # 底 2：贴底滚动时与输入区顶部留白（容器 top 3 + 主 margin 1）合计 ≈8，
         # 原 6 使 footer 行上贴卡 10 / 下离输入框 23 明显失衡
         host.chat_layout.setContentsMargins(6, 6, 6, 2)
