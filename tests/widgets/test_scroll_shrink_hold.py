@@ -1,0 +1,113 @@
+# -*- coding: utf-8 -*-
+"""收缩保位回归：内容变矮不得把正在阅读的视口钳回底部。
+
+用户报障（2026-11-30）：「消息列表底部往上滚几下，滚轮又置回底部，且没在对话」。
+机制：卡片收缩（dock-blank 收高 / 占位回收）→ 容器变矮 → QScrollArea 的
+maximum 落到 value 以下 → Qt 把 value 钳到新上界 = 视口被拽到最后一条消息。
+`_hold_viewport_on_shrink` 把被收缩的高度垫到容器 minimumHeight 上保住 value，
+`_release_viewport_hold` 在滚到底/发消息/切会话时收回。
+"""
+
+import pytest
+from PyQt5.QtCore import Qt
+from PyQt5.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
+
+QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    app = QApplication.instance() or QApplication([])
+    yield app
+
+
+def _make_win(area, away=True):
+    from app.main_widget import OpenAIChatToolWindow
+
+    win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    win._is_destroyed = False
+    win._programmatic_scroll_depth = 0
+    win._scroll_max_cache = None
+    win._thumb_dragging = False
+    win._user_intentionally_away_from_bottom = away
+    win._jump_scroll_lock_until = 0.0
+    win._jump_target_card = None
+    win._pending_scroll_to_index = None
+    win._ensure_ab_active = False
+    win._ensure_ab_active_until = 0.0
+    win._bottom_anchor_deadline = 0.0
+    win._viewport_reading_anchor = None
+    win._user_scroll_input_until = 0.0
+    win.chat_scroll_area = area
+    return win
+
+
+def _build_area(qapp, content_h=2000, viewport_h=300):
+    area = QScrollArea()
+    container = QWidget()
+    layout = QVBoxLayout(container)
+    layout.setContentsMargins(0, 0, 0, 0)
+    big = QWidget()
+    big.setFixedHeight(content_h)
+    layout.addWidget(big)
+    area.setWidget(container)
+    area.setWidgetResizable(True)
+    area.resize(400, viewport_h)
+    area.show()
+    qapp.processEvents()
+    return area, container, big
+
+
+def test_hold_keeps_value_and_release_restores(qapp):
+    area, container, big = _build_area(qapp)
+    win = _make_win(area)
+    bar = area.verticalScrollBar()
+    bar.setValue(500)
+    qapp.processEvents()
+    assert bar.value() == 500
+
+    # 内容收缩 800px：若无保位，maximum 会落到 value 以下 → 钳回底部
+    # 助手层语义：距底充足时直接垫高，value 保持不动
+    bar.setValue(800)
+    qapp.processEvents()
+    win._hold_viewport_on_shrink(400, 800)
+    qapp.processEvents()
+    assert container.minimumHeight() > 0
+    assert bar.value() == 800
+
+    win._release_viewport_hold()
+    qapp.processEvents()
+    assert container.minimumHeight() == 0
+    area.close()
+
+
+def test_range_shrink_holds_viewport(qapp):
+    """rangeChanged 收缩路径：prev range 记录在案时自动垫高保位。"""
+    area, container, big = _build_area(qapp)
+    win = _make_win(area)
+    bar = area.verticalScrollBar()
+    bar.setValue(1500)
+    qapp.processEvents()
+
+    prev_max = bar.maximum()
+    max_after = prev_max - 300  # 假设上界将收缩 300
+    # 预置上一拍 range；value(1500) > max_after 才会触发钳位
+    win._prev_scroll_range = (0, prev_max)
+    win._on_scroll_range_changed(0, max_after)
+    qapp.processEvents()
+    assert container.minimumHeight() > 0
+    assert bar.value() == 1500
+    area.close()
+
+
+def test_follow_mode_does_not_hold(qapp):
+    """跟随时（贴底阅读）不垫高：直接落新底，避免底部留白。"""
+    area, container, big = _build_area(qapp)
+    win = _make_win(area, away=False)
+    bar = area.verticalScrollBar()
+    bar.setValue(bar.maximum())
+    qapp.processEvents()
+    win._hold_viewport_on_shrink(400, bar.value())
+    qapp.processEvents()
+    assert container.minimumHeight() == 0
+    area.close()

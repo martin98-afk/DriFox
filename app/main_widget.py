@@ -19325,6 +19325,15 @@ class OpenAIChatToolWindow(ToolWindow):
         # 静默失效（加载停在消息列表中间的根因），故只允许复位不允许置位。
         if self._is_view_at_bottom() or self._loading_session:
             self._user_intentionally_away_from_bottom = False
+            # 用户真滚到（含保位垫高的）底端 → 释放收缩保位，回到真实底。
+            # 仅限用户本人输入 / 非程序滚动：程序置底路径由 _do_scroll_to_bottom
+            # 自行释放，避免每次贴底都重算。
+            if (
+                not self._loading_session
+                and self.__dict__.get("_programmatic_scroll_depth", 0) <= 0
+                and self._has_recent_user_scroll_input()
+            ):
+                self._release_viewport_hold()
         elif (
             not self._loading_session
             and self._programmatic_scroll_depth <= 0
@@ -21683,6 +21692,9 @@ class OpenAIChatToolWindow(ToolWindow):
         停留阅读位置的意图相反。跳转锁只该拦「跳转后自发触发的自动置底」。
         """
         self._user_intentionally_away_from_bottom = False
+        _release = getattr(self, "_release_viewport_hold", None)
+        if callable(_release):  # 测试桩（只挂部分方法的 __new__ 实例）没有该方法
+            _release()
         self._unlock_scroll_after_jump()
 
     def _update_scroll_to_bottom_button(self):
@@ -21752,6 +21764,57 @@ class OpenAIChatToolWindow(ToolWindow):
         self._sync_scroll_maximum()
         self._scroll_to_bottom(sticky_ms=900)
 
+    def _hold_viewport_on_shrink(self, over_px: int, keep_value: int) -> None:
+        """上界收缩时保住阅读位置：把被收缩的高度垫到容器最小高度上。
+
+        Qt 会在 setRange 后把超界的 value 钳到新上界（= 视口被拽到列表底）。
+        收缩来源（卡片矮化/占位回收）发生在视口下方时，这段高度对用户本就不
+        可见——垫到容器尾部（视觉上等价于把卡内空白挪到列表底）就能让 value
+        保持不动。释放点：`_release_viewport_hold`（滚到底/发消息/切会话）。
+        """
+        if self.__dict__.get("_thumb_dragging"):
+            return
+        if self.__dict__.get("_programmatic_scroll_depth", 0) > 0:
+            return
+        # 跟随时（视口本就在底）直接让 Qt 钳到新底即可：垫高反而会在底部留白。
+        if self._should_follow_bottom():
+            return
+        try:
+            container = self.chat_scroll_area.widget()
+        except (AttributeError, RuntimeError):
+            return
+        if container is None:
+            return
+        try:
+            natural = int(container.sizeHint().height())
+            viewport_h = int(self.chat_scroll_area.viewport().height())
+            # 恢复收缩前的总高：当前自然高 + 被收缩量（多次收缩累加在 minimumHeight 上）
+            base = max(natural, int(container.minimumHeight())) + int(over_px)
+            # 同时保证上界≥原 value（视图顶不动 = 阅读位置不动）
+            target_min = max(base, int(keep_value) + viewport_h + 2)
+            container.setMinimumHeight(target_min)
+            self._scroll_max_cache = None
+            bar = self.chat_scroll_area.verticalScrollBar()
+            with self._programmatic_scroll():
+                bar.setValue(keep_value)
+        except Exception:  # noqa: BLE001 — 滚动保位不得反噬主链（测试桩/析构窗口）
+            pass
+
+    def _release_viewport_hold(self) -> None:
+        """释放 `_hold_viewport_on_shrink` 垫出的高度（幂等）。"""
+        try:
+            container = self.chat_scroll_area.widget()
+        except (AttributeError, RuntimeError):
+            return
+        if container is None:
+            return
+        try:
+            if int(container.minimumHeight()) > 0:
+                container.setMinimumHeight(0)
+                self._scroll_max_cache = None
+        except Exception:  # noqa: BLE001 — 同垫高：测试桩/析构窗口不得反噬
+            pass
+
     def _do_scroll_to_bottom(self):
         # 窗口已销毁时跳过：避免 QTimer 回调在 closeEvent 之后访问已释放的 chat_scroll_area
         if getattr(self, "_is_destroyed", False):
@@ -21766,6 +21829,8 @@ class OpenAIChatToolWindow(ToolWindow):
         if not self._should_follow_bottom():
             self._pending_scroll_to_bottom = False
             return
+        # 显式置底 = 用户要看到真正底部：先收回收缩期间的保位空白。
+        self._release_viewport_hold()
         scroll_bar = self.chat_scroll_area.verticalScrollBar()
         # sizeHint 校正保留（滚动条 range 需反映真实内容高），但贴底 value
         # 只贴已落地底：布局未落地的余量由下方锚定/重试链追平，不在本拍
@@ -22088,6 +22153,39 @@ class OpenAIChatToolWindow(ToolWindow):
         时不空跑。程序预抬 setMaximum 同样触发本 handler，靠 follow 守卫 +
         landed setValue 幂等兑底；实测空转显著则再加节流。
         """
+        # [scroll-yank 诊断] 记录上一拍 range，用于识别「上界收缩把视口钳回底部」。
+        # QAbstractSlider::setRange 先发 rangeChanged、后钳 value，本回调内读到的
+        # bar.value() 还是钳位前的旧值，正好能量出「会被钳掉多少 px」。
+        prev_range = self.__dict__.get("_prev_scroll_range")
+        self._prev_scroll_range = (_mn, _mx)
+        if prev_range is not None and _mx < prev_range[1]:
+            try:
+                bar_now = self.chat_scroll_area.verticalScrollBar()
+                over = bar_now.value() - _mx
+            except RuntimeError:
+                over = 0
+            if over > 0:
+                # 内容收缩（卡片矮化/占位回收）会让 maximum 落到 value 以下，Qt 把
+                # value 钳到新上界 = 视口直接被拽到最后一条消息（用户报障：
+                # 「底部往上滚几下又置回底部」）。非跟随态先把被收缩的高度垫到
+                # 容器最小高度上（视觉上只是把卡内原本的空白挪到列表尾部），
+                # 视口保持不动；滚到底/发消息/切会话时由 _release_viewport_hold
+                # 收回收。
+                # 仅处理「单卡级」收缩量：窗口 / 分栏重排会让整列卡片重测高，
+                # 总量可达数千 px，那类收缩保位反而会留下大片死白。
+                try:
+                    viewport_h = int(self.chat_scroll_area.viewport().height())
+                except (AttributeError, RuntimeError):
+                    viewport_h = 0
+                if over <= max(600, viewport_h):
+                    self._hold_viewport_on_shrink(over, bar_now.value())
+                logger.warning(
+                    f"[scroll-yank] 上界收缩 max {prev_range[1]}→{_mx} "
+                    f"钳位 {over}px hold={over <= max(600, viewport_h)} "
+                    f"follow={self._should_follow_bottom()} "
+                    f"away={self.__dict__.get('_user_intentionally_away_from_bottom')} "
+                    f"depth={self.__dict__.get('_programmatic_scroll_depth')}"
+                )
         if self.__dict__.get("_thumb_dragging"):
             previous = self.__dict__.get("_thumb_drag_range")
             if previous is not None:
@@ -22269,6 +22367,21 @@ class OpenAIChatToolWindow(ToolWindow):
                     card_top = sender.mapTo(container, sender.rect().topLeft()).y()
                 card_bottom = card_top + sender.height()
                 follow = self._should_follow_bottom()
+                if not follow and delta < 0:
+                    # [scroll-yank 诊断] 非跟随态下卡片收缩：若距底不足收缩量，
+                    # Qt 会把 value 钳到新上界（= 视口被拽回底部，用户报障
+                    # 「滚几下又置回底部」）。只留现场，不改变行为。
+                    try:
+                        sb_now = self.chat_scroll_area.verticalScrollBar()
+                        gap = sb_now.maximum() - sb_now.value()
+                    except RuntimeError:
+                        gap = -1
+                    if gap >= 0 and -delta > gap:
+                        logger.warning(
+                            f"[scroll-shrink] 卡片收缩 delta={delta}px 距底={gap}px "
+                            f"card_top={card_top} card_bottom={card_bottom} value={value} "
+                            f"→ 将钳位回底（away={self.__dict__.get('_user_intentionally_away_from_bottom')}）"
+                        )
                 if follow:
                     # [T32] 跟随态直接贴底，不用「value + delta」累加。
                     # 累加有两个系统性偏差 Qt 永不纠正：
