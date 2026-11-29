@@ -117,6 +117,9 @@ class WorkbenchPanel(QWidget):
         # ★ 面板不认任何 page_id 语义、不保留槽位：worktree / artifacts / history
         #   与其它插件页一视同仁，顺序由 metadata["order_hint"] 决定。
         self._page_order: List[str] = []
+        # 动态卡片 tab（right 容器 UI 插件卡片，见 open_card_tab）
+        # {card_id: {"label": str, "widget": QWidget}}；widget 生命周期归 registry 管
+        self._card_tabs: Dict[str, Dict[str, Any]] = {}
         self._default_page_id: Optional[str] = None
         # 空态页（未注册任何插件页时占位，无对应页签）
         self._empty_page = _PagePlaceholder(parent=None)
@@ -204,9 +207,6 @@ class WorkbenchPanel(QWidget):
         self._page_owner: Dict[str, str] = {}
         self._plugin_infos: Dict[str, Any] = {}
         self._plugin_sig: Optional[tuple] = None
-        # 动态卡片 tab（right 容器 UI 插件卡片，见 open_card_tab）
-        # {card_id: {"label": str, "widget": QWidget}}；widget 生命周期归 registry 管
-        self._card_tabs: Dict[str, Dict[str, Any]] = {}
 
         self._rebuild_tab_bar()
         # 初始默认选中第一个页签（非「默认工作树」特判；当前首个页签恰为工作树）
@@ -284,6 +284,7 @@ class WorkbenchPanel(QWidget):
         else:
             self._card_tabs[card_id] = {"label": label, "widget": widget}
             self._stack.addWidget(widget)
+            self._sync_empty_page()
         self._rebuild_tab_bar()
         if not activate:
             return
@@ -328,6 +329,7 @@ class WorkbenchPanel(QWidget):
             except RuntimeError:
                 # wrapper 已被并发析构：Qt 侧条目自清，只走下方簿记收尾
                 pass
+        self._sync_empty_page()
         self._rebuild_tab_bar()
         # 当前页被移除时 QStackedWidget 已自动切到邻近页，这里同步按钮高亮；
         # 极端情况（空栈）回落第一页
@@ -744,7 +746,7 @@ class WorkbenchPanel(QWidget):
     def _sync_empty_page(self) -> None:
         """页集合为空时挂上空态页（无页签），非空时移除"""
         empty = self._empty_page
-        has_pages = bool(self._page_order)
+        has_pages = bool(self._page_order or self._card_tabs)
         if not has_pages:
             if self._stack.indexOf(empty) < 0:
                 self._stack.addWidget(empty)

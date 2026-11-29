@@ -246,3 +246,22 @@ def test_scroll_activity_window(qapp, monkeypatch):
     assert scroll_tuning.is_scroll_active() is True
     _FakeTime.now += (scroll_tuning._SCROLL_ACTIVE_MS / 1000.0) + 0.01
     assert scroll_tuning.is_scroll_active() is False
+
+
+def test_fine_angle_can_continue_in_outer_scroll_area(flt):
+    bar = flt._area.vbar
+    bar.setValue(bar.maximum())
+    ev = _wheel(angle=-15)
+    ev.ignore()
+    assert not flt.handle_wheel(ev)
+    assert not ev.isAccepted()
+
+
+def test_default_wheel_needs_no_acceleration_history(flt):
+    assert flt.handle_wheel(_wheel(angle=-120))
+    assert flt._stamps is None
+    flt._accel = True
+    flt._stamp_cap = 3
+    for _ in range(5):
+        assert flt.handle_wheel(_wheel(angle=-120))
+    assert len(flt._stamps) == 3

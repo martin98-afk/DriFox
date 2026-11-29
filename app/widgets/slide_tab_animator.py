@@ -59,7 +59,7 @@ class SlideTabAnimator(QObject):
         self._layout_index = -1
         self._target = -1
         self._dir = 0
-        self._pending_dir = 0  # 段2 反向时暂存新方向，倒放仍用旧方向
+        self._pending_dir = 0  # 最后一次选择的进场方向，当前可见帧仍沿原方向移动
         self._phase = ""  # out 滑出 / in 滑入 / back 倒放回原位 / back_in 倒放到画外
         self._on_switched: Optional[Callable[[], None]] = None
 
@@ -87,36 +87,30 @@ class SlideTabAnimator(QObject):
         stack = self._stack
         if not (0 <= index < stack.count()):
             return False
+        if direction == 0 or not Animations.motion_enabled():
+            return False
         if self._phase:
             if index == self._target:
                 return True
-            if index == stack.currentIndex() and self._phase == "out":
-                # 离场途中点回仍显示的旧页：倒放离场动画平滑归位，不换页、
-                # 不重建动画。直接 _finish 会让画面从画外瞬间跳回原位。
-                self._target = -1
-                self._on_switched = None
-                self._phase = "back"
-                self._anim.setDirection(QAbstractAnimation.Backward)
-                if self._anim.state() != QVariantAnimation.Running:
-                    self._anim.start()
-                return True
-            if self._phase == "in":
-                # 滑入途中改目标：先倒放把当前页送回进场侧画外，再换页从
-                # 新方向进场。画外瞬移不可见，避免中途归位造成可见跳回。
-                self._target = index
-                self._pending_dir = 1 if direction > 0 else -1
-                self._on_switched = on_switched
-                self._phase = "back_in"
-                self._anim.setDirection(QAbstractAnimation.Backward)
-                if self._anim.state() != QVariantAnimation.Running:
-                    self._anim.start()
-                return True
-            # 新选择取代旧目标（段2 已换页时旧目标已显示，需重新离场）。
-            self._finish(interrupted=False)
-        if index == stack.currentIndex() or direction == 0 or not Animations.motion_enabled():
+            current = index == stack.currentIndex()
+            outgoing = self._phase in ("out", "back")
+            self._target = index
+            self._on_switched = None if current else on_switched
+            self._pending_dir = 1 if direction > 0 else -1
+            if outgoing:
+                self._phase = "back" if current else "out"
+            else:
+                self._phase = "in" if current else "back_in"
+            reverse = self._phase in ("back", "back_in")
+            self._anim.setDirection(QAbstractAnimation.Backward if reverse else QAbstractAnimation.Forward)
+            if self._anim.state() != QVariantAnimation.Running:
+                self._anim.start()
+            return True
+        if index == stack.currentIndex():
             return False
         self._target = index
         self._dir = 1 if direction > 0 else -1
+        self._pending_dir = self._dir
         self._on_switched = on_switched
         self._phase = "out"
         self._detach()
@@ -176,20 +170,9 @@ class SlideTabAnimator(QObject):
             # 倒放归位完成：全程未换页，直接收尾（不触发 on_switched）
             self._finish(interrupted=False)
             return
-        if self._phase == "back_in":
-            # 进场倒放到画外完成：换页并从新方向滑入
+        if self._phase in ("out", "back_in"):
+            # 栈已完全出画，此时才采用最后一次选择的进场方向。
             self._dir = self._pending_dir
-            self._phase = "in"
-            self._swap_page()
-            if self._phase != "in":  # 刷新回调可能已经取消或替换此次切页
-                return
-            if not self.isVisible_stack():
-                self._finish(interrupted=True)
-                return
-            self._stack.move(self._geo.x() + self._geo.width() * self._dir, self._geo.y())
-            self._start_anim()
-            return
-        if self._phase == "out":
             self._phase = "in"
             self._swap_page()
             if self._phase != "in":  # 刷新回调可能已经取消或替换此次切页
@@ -226,7 +209,7 @@ class SlideTabAnimator(QObject):
         self._anim.stop()
         self._anim.setDirection(QAbstractAnimation.Forward)
         # 主动收尾才补换页；被新目标取代的旧页不该再刷新。
-        need_swap = interrupted and self._phase == "out" and self._target >= 0
+        need_swap = interrupted and self._phase in ("out", "back_in") and self._target >= 0
         target = self._target
         cb = self._on_switched
         self._phase = ""

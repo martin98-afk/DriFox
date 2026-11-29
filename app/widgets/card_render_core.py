@@ -1722,7 +1722,7 @@ def _has_unclosed_registered_tag(text: str) -> bool:
 # 由全量渲染分发为图表/卡片。半截 fence 的代码若以生肉形式增量注入 DOM，
 # 观感是"代码流式打出来、fence 闭合后被替换消失"（与 think/mood 泄漏同族）。
 # 未闭合期间静默累积，闭合后由全量渲染落地（chart-streaming 骨架/真图）。
-_CHART_FENCE_OPEN_RE = re.compile(r"^\s*(```|~~~)\s*(\w+)")
+_CHART_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*([\w+.-]+)", re.MULTILINE)
 # 只枚举行首围栏；正文行交给 C 层跳过，不再逐行切片、strip 和匹配。
 _CHART_FENCE_LINE_RE = re.compile(r"^[^\S\n]*(?:`{3}|~{3})[^\n]*", re.MULTILINE)
 _CHART_FENCE_LANGS = frozenset({"echarts", "mermaid", "html", "widget", "svg"})

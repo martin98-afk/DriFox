@@ -145,6 +145,36 @@ class TestLazyDrainRecount:
         assert "rendered=30" in lines[-1], f"rendered= 应校准为 30，实际日志: {lines[-1]}"
 
 
+def test_scroll_render_yields_with_work_still_queued(qapp, monkeypatch, scheduled):
+    first, second = _card(False), _card(False)
+    win = _make_window([[first], [second]])
+    win._pending_lazy_cards = [first, second]
+    win._has_recent_user_scroll_input = lambda: True
+    elapsed = 0.0
+    monkeypatch.setattr(mw_mod.time, "perf_counter", lambda: elapsed)
+
+    def render_first():
+        nonlocal elapsed
+        elapsed += 0.005
+        first._lazy_rendered = True
+
+    first.ensure_rendered.side_effect = render_first
+    second.ensure_rendered.side_effect = lambda: setattr(second, "_lazy_rendered", True)
+    monkeypatch.setattr(mw_mod.memory_governor, "_global_rendered_pages", 0)
+    win._process_next_lazy_batch()
+
+    assert win._pending_lazy_cards == [second]
+    assert win._rendered_card_count == 1
+    assert win._lazy_batch_timer_active
+    second.ensure_rendered.assert_not_called()
+    [(delay, resume)] = scheduled
+    assert delay > 0
+    resume()
+    second.ensure_rendered.assert_called_once_with()
+    assert win._rendered_card_count == 2
+    assert not win._lazy_batch_timer_active
+
+
 class TestEarlyReturnRecount:
     """早退分支的条件自愈（切会话最常走「队列已空」入口）。"""
 

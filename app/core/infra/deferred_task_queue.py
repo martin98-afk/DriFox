@@ -299,7 +299,14 @@ class DeferredTaskQueue(QObject):
             logger.exception(f"[DeferredTaskQueue] 后台任务 {task.name} 执行异常（继续后续任务）")
         finally:
             logger.debug(f"[DeferredTaskQueue] 后台任务 {task.name} 耗时 {(time.perf_counter() - t0) * 1000:.0f}ms")
-            self._async_task_done.emit(task.name)
+            try:
+                self._async_task_done.emit(task.name)
+            except RuntimeError:
+                # 应用退出可能先销毁 Qt 接收者；此时已没有队列需要回填。
+                from PyQt5 import sip
+
+                if not sip.isdeleted(self):
+                    raise
 
     def _on_async_task_done(self, name: str):
         """主线程回填：标记完成并重新泵一轮（保序约束据此放行后续任务）"""

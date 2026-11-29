@@ -88,6 +88,21 @@ class TestAnimationMount:
         layer.on_animation_frame(img)
         assert layer._anim_view._frame is img
 
+    def test_new_frame_without_prescale_replaces_previous_pixels(self, harness):
+        _host, layer, _source, _clock = harness
+        layer.apply_config({"animation": _anim()}, image_resolver=lambda p: p)
+        view = layer._anim_view
+        target = view.rect()
+        first = QImage(8, 8, QImage.Format_ARGB32)
+        first.fill(0xFFA02020)
+        second = first.copy()
+        second.fill(0xFF20A020)
+        key = (8, 8, target.width(), target.height(), view._fit, view._position)
+        layer.on_animation_frame(first, {key: first.scaled(target.size())})
+        assert view._scaled_frame(target).pixel(0, 0) == first.pixel(0, 0)
+        layer.on_animation_frame(second)
+        assert view._scaled_frame(target).pixel(0, 0) == second.pixel(0, 0)
+
     def test_reapply_without_animation_unsubscribes(self, harness):
         _host, layer, source, _clock = harness
         layer.apply_config({"animation": _anim()}, image_resolver=lambda p: p)

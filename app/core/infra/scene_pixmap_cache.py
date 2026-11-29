@@ -17,45 +17,32 @@ key 设计（七元组，见 get_pixmap）：
 淘汰策略：按「壁纸组」整体 LRU（path+mtime 为组键），_MAX_SETS=2 组封顶
 （I4：scene 层与 window/sidebar 层接入后允许「场景图 + 区块图」两组共存，
 共图主题仍合为 1 组；_MAX_SETS=1 时 scene 层 resize 烘焙热路径会被
-area 冷组挤掉反复重解码）。一套 ~103MB → 缓存上界 ~206MB（仅异图双壁纸
-主题触顶）；切主题时旧组淘汰、新组重解码。
+area 冷组挤掉反复重解码）。原图按路径共享；每组的透明度变体、模糊变体分别限量，单份超预算时仅保留该份。
 不提供显式 invalidate：换壁纸 = path/mtime 变化 → 新组进、旧组出；
 同壁纸换主题但渲染参数未变时命中缓存恰是正确行为（显示本就该一致）。
 
 生命周期（引用计数）：每个活跃 SceneLayer 在构造时 acquire、析构时 release。
 计数归零（全部窗口关闭）立即 clear，不等宽限：托盘驻留（setQuitOnLastWindow-
 Closed(False)，关全部窗进程仍在）下缓存 103-127MB 不再滞留；代价是重开窗
-需重解码一次。窗口仍打开时计数 >0，任何路径都不会提前淘汰。
+需重解码一次。切换到纯色主题时也会清理缓存；已显示的位图仍由各窗口持有。
 """
 
 from __future__ import annotations
 
 import os
 from collections import OrderedDict
-from typing import Callable, Optional
+from typing import Callable
 
-# 缓存组数上界：2（I4 放开；T8 曾收紧为 1=仅当前壁纸，但 window/sidebar
-# 区块层接入共享缓存后，异图双壁纸主题会形成「场景图 + 区块图」两组，
-# 1 组封顶会让 scene 层 resize 烘焙热路径被 area 冷组反复挤掉重解码。
-# 共图主题两组 key 相同仍合为 1 组；一套全副本 ≈ 103-127MB（T40 核算），
-# 4K baked 由 _BAKED_BUDGET_BYTES 降为 1 份（31.64 MiB）；上界 ~254MB
-# 仅在「异图双壁纸 + 4K」极端主题触顶，实际内置主题均为共图或区块小图。
+# 区块图和场景图可共存。一个组内的模糊结果与透明度结果分开限额，
+# 防止窗口拖动挤出常用透明度，同时避免连续调参留下所有历史位图。
 _MAX_SETS = 2
-
-# 每组 baked 条目上限（M2）：blur 壁纸拖拽 resize 按 (w,h,blur,pad) 逐帧写入，
-# 实测 40 步拖拽堆 40 份/330MB（1080p）且相邻几何命中率 0/39。取 4 = 覆盖
-# ≤3 窗活跃几何 + 1 份回弹缓冲。
-_MAX_BAKED_PER_GROUP = 4
-
-# baked 组内驻留字节预算（M-1c）：硬上限 4 份只对 1080p 合理（31.6 MiB），
-# 4K 全幅单份 31.64 MiB × 4 = 126.6 MiB。按单份实际像素面积反算条数：
-# 1080p→4（现状零变化）/ 1440p→3（42.2 MiB）/ 4K→1（31.64 MiB）。
-# 不用 dpr 判据：baked 尺寸取逻辑像素，4K 物理屏 dpr=1 才是 +131MB 那档，
-# dpr 越高逻辑尺寸越小、单份越小，按 dpr 降档恰好放过真凶。
-_BAKED_BUDGET_BYTES = 48 * 1024 * 1024
+_MAX_VARIANTS_PER_GROUP = 4
+_VARIANT_BUDGET_BYTES = 48 * 1024 * 1024
+_OPACITY_KINDS = frozenset(("premult", "fg_premult", "area_premult"))
+_BAKED_KINDS = frozenset(("baked",))
 
 
-def baked_cap(width: int, height: int, budget: int = _BAKED_BUDGET_BYTES) -> int:
+def baked_cap(width: int, height: int, budget: int = _VARIANT_BUDGET_BYTES) -> int:
     """按单份 baked 像素面积反算组内条目上限（纯函数，便于单测）。
 
     ARGB32 单份字节 = w×h×4；非法/非正尺寸按硬上限处理（不因脏参数缩容）。
@@ -63,10 +50,10 @@ def baked_cap(width: int, height: int, budget: int = _BAKED_BUDGET_BYTES) -> int
     try:
         per = int(width) * int(height) * 4
     except (TypeError, ValueError):
-        return _MAX_BAKED_PER_GROUP
+        return _MAX_VARIANTS_PER_GROUP
     if per <= 0:
-        return _MAX_BAKED_PER_GROUP
-    return max(1, min(_MAX_BAKED_PER_GROUP, int(budget // per)))
+        return _MAX_VARIANTS_PER_GROUP
+    return max(1, min(_MAX_VARIANTS_PER_GROUP, int(budget // per)))
 
 
 class _ScenePixmapCache:
@@ -145,8 +132,7 @@ class _ScenePixmapCache:
         bucket = self._groups.get(group)
         if bucket is not None and sub in bucket:
             self._groups.move_to_end(group)  # LRU 触碰
-            if sub[0] == "baked":
-                bucket.move_to_end(sub)  # baked 子键触碰：热几何不被淘汰（M2）
+            bucket.move_to_end(sub)
             return bucket[sub]
         pix = load(resolved_path)
         try:
@@ -154,31 +140,33 @@ class _ScenePixmapCache:
                 return pix  # 加载失败不缓存（下次重试）
         except AttributeError:
             return pix
-        if bucket is None:
-            bucket = OrderedDict()
-            self._groups[group] = bucket
-            # 超 _MAX_SETS：整体淘汰最旧组
-            while len(self._groups) > self._max_sets:
-                self._groups.popitem(last=False)
-        elif sub[0] == "baked":
-            # baked 组内上限（M2 + M-1c 面积预算）：只淘汰最旧 baked，跳过非
-            # baked 条目（source/premult 每组固定 ≤5 份，不能被 baked 挤掉）
-            cap = baked_cap(width, height)
-            baked_count = 0
-            for k in bucket:
-                if k[0] == "baked":
-                    baked_count += 1
-            while baked_count >= cap:
-                for k in bucket:
-                    if k[0] == "baked":
-                        del bucket[k]
-                        break
-                baked_count -= 1
+        # 派生图的 load 可以递归装入原图，必须在构建完成后再取当前组。
+        bucket = self._groups.setdefault(group, OrderedDict())
+        self._groups.move_to_end(group)
+        while len(self._groups) > self._max_sets:
+            self._groups.popitem(last=False)
         bucket[sub] = pix
+        if kind == "baked":
+            self._trim_variants(bucket, _BAKED_KINDS, baked_cap(width, height))
+        elif kind in _OPACITY_KINDS:
+            self._trim_variants(bucket, _OPACITY_KINDS, _MAX_VARIANTS_PER_GROUP)
         return pix
 
+    @staticmethod
+    def _trim_variants(bucket, kinds, limit: int) -> None:
+        # 按最近使用顺序保留；最新结果自身超预算时也可供第二个窗口复用。
+        keys = [k for k in reversed(bucket) if k[0] in kinds]
+        used = 0
+        for i, key in enumerate(keys):
+            pix = bucket[key]
+            used += pix.width() * pix.height() * 4
+            if i and (i >= limit or used > _VARIANT_BUDGET_BYTES):
+                for stale in keys[i:]:
+                    del bucket[stale]
+                break
+
     def clear(self) -> None:
-        """清空全部缓存（当前无调用方：失效靠 key 语义；保留供调试/未来挂 EV）。"""
+        """清理不再使用的壁纸组。"""
         self._groups.clear()
 
     def stats(self) -> dict:

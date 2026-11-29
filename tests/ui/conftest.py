@@ -12,6 +12,7 @@ S2 硬约束（全部融入，见各 fixture/docstring）：
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 from pathlib import Path
@@ -21,6 +22,13 @@ import pytest
 # ── 会话开始前完成环境隔离：必须先于任何 app 模块 import ──
 _UI_DATA_DIR = Path(tempfile.mkdtemp(prefix="drifox_ui_tests_"))
 os.environ["DRIFOX_DATA_DIR"] = str(_UI_DATA_DIR)
+# 两种后端各启一个独立测试进程；Qt 在初始化时读取配置。
+if backend := os.environ.get("DRIFOX_UI_RENDER_BACKEND"):
+    from tools.eol_guard import write_text_keep_eol
+
+    if backend not in {"hardware", "software"}:
+        raise ValueError("DRIFOX_UI_RENDER_BACKEND 仅支持 hardware / software")
+    write_text_keep_eol(_UI_DATA_DIR / "app.config", json.dumps({"Render": {"RenderBackend": backend}}))
 
 # 渲染前置链（与 main.py 同源）：QtWebEngine 首次初始化前必须换算好
 # QT_OPENGL / QT_ANGLE_PLATFORM / QTWEBENGINE_CHROMIUM_FLAGS——S2 POC 与
@@ -137,6 +145,7 @@ def ui_app(request):
 def ui_session(ui_app, qtbot):
     """function 级：预置 20 轮（≥20 批）文本大会话并切为当前，返回主窗口。"""
     mw = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
     sm = mw.session_manager
     session = sm.create_new_session()
     sm.set_current_session(session) if hasattr(sm, "set_current_session") else None

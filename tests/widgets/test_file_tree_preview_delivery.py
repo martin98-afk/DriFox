@@ -17,6 +17,7 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
 from PyQt5.QtGui import QImage
 from PyQt5.QtWidgets import QApplication
 
@@ -123,6 +124,68 @@ def _cleanup(card):
 
 
 class TestPreviewPathKinds:
+    def test_previews_are_created_separately_on_demand(self, tmp_path, monkeypatch):
+        target = tmp_path / "test.txt"
+        target.write_bytes(b"quick preview")
+        card = _make_card(tmp_path, monkeypatch)
+        try:
+            quick = card._quick_panel
+            quick.set_colors({}, font_size=17)
+            quick.show_hint("请选择文件")
+            assert card._stack.currentIndex() == cards_mod._PAGE_PLACEHOLDER
+            assert card._preview_page is None and quick._page is None
+
+            assert quick.show_path(str(target))
+            assert quick.page()._font_size == 17
+            assert quick.page().current_path() == str(target)
+            assert card._preview_page is None
+
+            assert card.preview_path(str(target))
+            assert card._preview_page is not quick.page()
+            first = card._preview_page
+            card._context_provider = lambda: {"project_root": str(tmp_path), "font_size": 19}
+            card.refresh_style()
+            assert first._font_size == 19 and quick.page()._font_size == 19
+            monkeypatch.setattr(first, "set_colors", lambda *a, **kw: pytest.fail("重复预览重设了主题"))
+            card._close_preview()
+            assert card.preview_path(str(target)) and card._preview_page is first
+        finally:
+            _cleanup(card)
+
+    def test_image_pixels_follow_active_preview(self, tmp_path, monkeypatch):
+        image = tmp_path / "desk.png"
+        assert QImage(80, 60, QImage.Format_RGB32).save(str(image))
+        text = tmp_path / "note.txt"
+        text.write_bytes(b"note")
+        card = _make_card(tmp_path, monkeypatch)
+        try:
+            card._quick_btn.setChecked(True)
+            quick = card._quick_panel
+            assert quick.show_path(str(image))
+            quick.show_hint("目录")
+            assert not quick.page()._image_view.has_image()
+            assert quick.show_path(str(image))
+            card._quick_timer.start()
+
+            assert card.preview_path(str(image))
+            full = card._preview_page
+            assert full._image_view.has_image()
+            assert not quick.page()._image_view.has_image() and not card._quick_timer.isActive()
+            assert card.preview_path(str(text)) and not full._image_view.has_image()
+            assert card.preview_path(str(image)) and full._image_view.has_image()
+            card._close_preview()
+            assert not full._image_view.has_image()
+            assert quick.show_path(str(image))
+            card._quick_btn.setChecked(False)
+            assert not quick.page()._image_view.has_image() and not quick.current_path()
+
+            assert card.preview_path(str(image))
+            image.write_bytes(b"corrupt")
+            assert full.reload_current()
+            assert not full._image_view.has_image() and full._msg_label.text()
+        finally:
+            _cleanup(card)
+
     def test_text_file_opens_preview(self, tmp_path, monkeypatch):
         root = tmp_path / "proj"
         root.mkdir()
@@ -356,31 +419,24 @@ class TestPluginOpenHook:
 
     def test_open_file_degrades_when_page_missing(self, monkeypatch):
         ui_mod = sys.modules["file_tree_deliver_ui"]
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        import app.plugins.sdk as sdk
 
-        reg = UIPluginRegistry()
-        monkeypatch.setattr(UIPluginRegistry, "_instance", reg)
-        monkeypatch.setattr(UIPluginRegistry, "get_instance", classmethod(lambda cls: reg))
-        monkeypatch.setattr(reg, "open_workbench_page", lambda page_id: None)
+        monkeypatch.setitem(vars(sdk), "caps_for", lambda *a, **kw: {"page": lambda page_id: None})
         assert ui_mod._open_file("whatever.py") is False
 
     def test_open_file_degrades_on_exception(self, monkeypatch):
         ui_mod = sys.modules["file_tree_deliver_ui"]
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-        reg = UIPluginRegistry()
-        monkeypatch.setattr(UIPluginRegistry, "_instance", reg)
-        monkeypatch.setattr(UIPluginRegistry, "get_instance", classmethod(lambda cls: reg))
+        import app.plugins.sdk as sdk
 
         def _boom(page_id):
             raise RuntimeError("宿主没就绪")
 
-        monkeypatch.setattr(reg, "open_workbench_page", _boom)
+        monkeypatch.setitem(vars(sdk), "caps_for", lambda *a, **kw: {"page": _boom})
         assert ui_mod._open_file("whatever.py") is False
 
     def test_open_file_calls_page_preview(self, monkeypatch):
         ui_mod = sys.modules["file_tree_deliver_ui"]
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        import app.plugins.sdk as sdk
 
         seen = []
 
@@ -389,9 +445,6 @@ class TestPluginOpenHook:
                 seen.append(path)
                 return True
 
-        reg = UIPluginRegistry()
-        monkeypatch.setattr(UIPluginRegistry, "_instance", reg)
-        monkeypatch.setattr(UIPluginRegistry, "get_instance", classmethod(lambda cls: reg))
-        monkeypatch.setattr(reg, "open_workbench_page", lambda page_id: _Page())
+        monkeypatch.setitem(vars(sdk), "caps_for", lambda *a, **kw: {"page": lambda page_id: _Page()})
         assert ui_mod._open_file("D:/x/a.py") is True
         assert seen == ["D:/x/a.py"]

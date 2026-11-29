@@ -189,3 +189,21 @@ def test_rapid_burst_no_animation_growth(qtbot, anim):
     assert layout.count() == 1
     assert stack.x() == 0
     assert len(a.findChildren(QVariantAnimation)) <= 1
+
+
+def test_retarget_continues_from_visible_position(anim):
+    a, stack, layout, _host = anim
+    swaps = []
+    assert a.switch(1, 1, lambda: swaps.append(1))
+    a._anim.setCurrentTime(a.SLIDE_OUT_MS // 2)
+    before = stack.pos()
+    assert a.switch(2, 1, lambda: swaps.append(2))
+    assert stack.pos() == before
+    a._anim.setCurrentTime(a.SLIDE_OUT_MS)
+    assert swaps == [2]
+    a._anim.setCurrentTime(a.SLIDE_IN_MS // 2)
+    assert a.switch(1, -1, lambda: swaps.append(1))
+    a.finish_now()
+    assert stack.currentIndex() == 1
+    assert layout.indexOf(stack) == 0
+    assert swaps == [2, 1]

@@ -166,6 +166,23 @@ class TestPreviewControls:
         )
         return page
 
+    def test_repeated_markdown_load_releases_old_documents(self, tmp_path):
+        from PyQt5.QtCore import QCoreApplication, QEvent
+        from PyQt5.QtGui import QTextDocument
+
+        path = tmp_path / "note.md"
+        page = self._page()
+        try:
+            for i in range(8):
+                path.write_bytes(f"# Revision {i}".encode())
+                assert page.load(str(path))
+                QApplication.processEvents()
+                QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+                assert page._md_view.toPlainText() == f"Revision {i}"
+                assert len(page._md_view.findChildren(QTextDocument)) == 1
+        finally:
+            page.deleteLater()
+
     def test_text_shows_view_controls(self, tmp_path):
         p = tmp_path / "c.txt"
         p.write_text("hello\n", encoding="utf-8")

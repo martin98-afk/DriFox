@@ -75,6 +75,7 @@ def _make_editor(counter):
     ed._adjust_height_to_content = _adjust
     ed._history_index = -1
     ed._history_list = []
+    ed._image_revisions = {}
     ed._setting_history_text = False
     ed._reset_calls = []
 

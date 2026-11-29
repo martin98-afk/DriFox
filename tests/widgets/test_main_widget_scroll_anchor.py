@@ -508,6 +508,18 @@ def _make_anchor_window(card_top, card_height, value, maximum=5000, streaming=Fa
     return win, card, bar
 
 
+def test_settled_height_resumes_quota_without_rebuilding_neighbors(qapp):
+    win, card, _ = _make_anchor_window(card_top=0, card_height=1200, value=300, away=True)
+    win._quota_waiting_for_height = True
+    win._schedule_quota_recheck = MagicMock()
+    win._virtual_scroll_timer = MagicMock()
+    win._virtual_scroll_timer.isActive.return_value = False
+    card.heightChanged.emit(1200)
+    card.heightChanged.emit(1200)
+    win._schedule_quota_recheck.assert_called_once_with(16)
+    win._virtual_scroll_timer.start.assert_not_called()
+
+
 def test_streaming_card_not_compensated_when_user_scrolled_away(qapp):
     """回归核心：用户上滚阅读 + 卡片跨视口顶部（折叠框展开的典型形态）→ 不补偿
 
@@ -1024,3 +1036,57 @@ def test_flush_without_programmatic_ctx_still_works(qapp):
     batch.flush()
 
     bar.setValue.assert_called_once_with(1000)
+
+
+def test_scroll_button_fade_is_continuous_and_ends_hidden(qtbot, monkeypatch):
+    from PyQt5.QtWidgets import QScrollArea, QWidget
+    from app.utils.design_tokens import Animations
+    from app.widgets.scroll_to_bottom_button import ScrollToBottomButton
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    host = QWidget()
+    qtbot.addWidget(host)
+    scroll = QScrollArea(host)
+    button = ScrollToBottomButton(host, anchor=scroll)
+    host.show()
+    scroll.verticalScrollBar().setRange(0, 100)
+    button.set_visible_pref(False)
+    assert button.graphicsEffect() is None
+    button.set_visible_pref(True)
+    anim = button._fade_anim
+    anim.setCurrentTime(anim.duration() // 2)
+    opacity = button.graphicsEffect().opacity()
+    assert 0 < opacity < 1
+    button.set_visible_pref(False)
+    assert button.graphicsEffect().opacity() == opacity
+    anim.setCurrentTime(anim.duration() // 2)
+    elapsed = anim.currentTime()
+    button.set_visible_pref(False)
+    assert anim.currentTime() == elapsed
+    button.set_visible_pref(True)
+    anim.setCurrentTime(anim.duration())
+    assert button.graphicsEffect().opacity() == 1
+    scroll.verticalScrollBar().setRange(0, 0)
+    button.set_visible_pref(True)
+    anim.setCurrentTime(anim.duration())
+    assert button.isHidden()
+
+def test_continuous_scroll_keeps_pending_viewport_update(qtbot):
+    from PyQt5.QtCore import QTimer
+
+    timer = QTimer()
+    timer.setSingleShot(True)
+    timer.setInterval(60)
+    win = _make_window(_scroll_sync_timer=timer)
+    updates = []
+    timer.timeout.connect(lambda: updates.append(True))
+    # 确保在松手之前也能看到更新；真定时器测滚动信号对排期的影响。
+    wheel = QTimer()
+    wheel.setInterval(10)
+    wheel.timeout.connect(lambda: win._on_scroll_changed(150))
+    wheel.start()
+    try:
+        qtbot.waitUntil(lambda: len(updates) >= 2, timeout=1000)
+    finally:
+        wheel.stop()
+        timer.stop()

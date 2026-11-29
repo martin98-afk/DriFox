@@ -467,3 +467,25 @@ class TestWelcomeTabHoverResidue:
             assert calls and not host._hover_resync_pending, "重算未被事件循环消费"
         finally:
             holder.deleteLater()
+
+
+def test_hidden_empty_welcome_restores_latest_mode(_qt_app):
+    registry = UIPluginRegistry.get_instance()
+    registry.register_welcome_tab("test", "report", "报告", lambda ctx: "<b>插件正文</b>")
+    card = mc.create_welcome_card(recent_sessions=[], top_by_count=[])
+    try:
+        card.show()
+        card.ensure_rendered()
+        assert isinstance(card.viewer, mc._EmptyWelcomeViewer)
+        assert mc._EMPTY_WELCOME_TEXT in card.viewer.text()
+        card.hide()
+        card.set_welcome_mode("report")
+        assert card.viewer is None
+        card.set_welcome_mode("sessions")
+        card.show()
+        card.ensure_rendered()
+        assert isinstance(card.viewer, mc._EmptyWelcomeViewer)
+        assert mc._EMPTY_WELCOME_TEXT in card.viewer.text()
+    finally:
+        card.close()
+        card.deleteLater()

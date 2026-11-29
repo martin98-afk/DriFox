@@ -1112,6 +1112,8 @@ class GlobalCardController:
         from PyQt5.QtWidgets import QWidget, QHBoxLayout
         from qfluentwidgets import InfoBar, InfoBarIcon, InfoBarPosition, PrimaryPushButton, PushButton
 
+        from app.widgets.cards.reminder_icon import ReminderIcon
+
         infobar = InfoBar(
             icon=InfoBarIcon.INFORMATION,
             title="绑定 Gitee 账号",
@@ -1122,6 +1124,7 @@ class GlobalCardController:
             position=InfoBarPosition.BOTTOM,
             parent=self._tab_manager,
         )
+        infobar.iconWidget.icon = ReminderIcon()
 
         btn_container = QWidget()
         btn_layout = QHBoxLayout(btn_container)

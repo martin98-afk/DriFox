@@ -159,16 +159,15 @@ class ScrollToBottomButton(QPushButton):
         self._on_click_cb = on_click
         self._visible_pref = False  # 宿主要求的显示状态（实际显示还要看有无可滚内容）
         self._style_sig = None  # 已应用样式的主题签名（用于跳过重复刷新）
-        # 淡入淡出状态：_opacity_value 跟随动画实时值，retarget 时从它续接
         self._fade_anim: Optional[QPropertyAnimation] = None
         self._fade_effect: Optional[QGraphicsOpacityEffect] = None
-        self._fade_target = 1.0
-        self._opacity_value = 1.0
+        self._fade_target = 0.0
 
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.NoFocus)
         self.setObjectName("scrollToBottomButton")
         self.setToolTip("回到底部")
+        self.setAccessibleName("回到底部")
         self.setFixedSize(_BUTTON_SIZE, _BUTTON_SIZE)
         self.setIconSize(QSize(_ICON_SIZE, _ICON_SIZE))
         if on_click is not None:
@@ -241,7 +240,7 @@ class ScrollToBottomButton(QPushButton):
 
     # ── 定位 ──────────────────────────────────────────────────
     def eventFilter(self, obj, event):
-        if event.type() in (QEvent.Resize, QEvent.Move, QEvent.Show):
+        if not self.isHidden() and event.type() in (QEvent.Resize, QEvent.Move, QEvent.Show):
             self._reposition()
         return False  # 不消费事件，宿主自身的 eventFilter 照常工作
 
@@ -281,55 +280,44 @@ class ScrollToBottomButton(QPushButton):
     def _sync_visibility(self):
         should_show = self._visible_pref and self._has_scrollable_content()
         target = 1.0 if should_show else 0.0
-        settled = should_show == self.isVisible() and self._fade_target == target
-        if settled:
-            if should_show:
-                self._reposition()
+        if self._fade_target == target:
             return
         if should_show:
             self._reposition()
-            self.raise_()
-            if not self.isVisible():
-                self.show()
+            self.show()
             self._fade_to(1.0, _FADE_IN_MS)
         else:
             self._fade_to(0.0, _FADE_OUT_MS)
 
     def _fade_to(self, target: float, duration: int):
         """淡入/淡出到目标透明度（复用动画对象；中途反向时从当前值续接）"""
+        previous = self._fade_target
         self._fade_target = target
-        # effect 与动画分开惰性创建：减少动态效果分支也要能**真正**把透明度
-        # 写到 effect 上（旧实现只改 _opacity_value，控件其实没变淡/变实）。
-        if self._fade_effect is None:
-            effect = QGraphicsOpacityEffect(self)
-            effect.setOpacity(self._opacity_value)
-            self.setGraphicsEffect(effect)
-            self._fade_effect = effect
-        if self._fade_anim is None:
-            anim = QPropertyAnimation(self._fade_effect, b"opacity", self)
-            anim.setEasingCurve(QEasingCurve(Animations.EASE_OUT))
-            anim.valueChanged.connect(self._set_opacity)
-            anim.finished.connect(self._on_fade_done)
-            self._fade_anim = anim
-        anim = self._fade_anim
-        anim.stop()
+        if self._fade_anim is not None:
+            self._fade_anim.stop()
         if not Animations.motion_enabled():
-            self._fade_effect.setOpacity(target)
-            self._set_opacity(target)
-            if target <= 0.0:
-                self.hide()
+            if self._fade_effect is not None:
+                self._fade_effect.setOpacity(target)
+            self.setVisible(target > 0.0)
             return
-        anim.setDuration(int(duration))
-        anim.setStartValue(self._opacity_value)
+        if self._fade_effect is None:
+            self._fade_effect = QGraphicsOpacityEffect(self)
+            self._fade_effect.setOpacity(previous)
+            self.setGraphicsEffect(self._fade_effect)
+        if self._fade_anim is None:
+            self._fade_anim = QPropertyAnimation(self._fade_effect, b"opacity", self)
+            self._fade_anim.setEasingCurve(QEasingCurve(Animations.EASE_OUT))
+            self._fade_anim.finished.connect(self._on_fade_done)
+        anim = self._fade_anim
+        start = self._fade_effect.opacity()
+        anim.setDuration(max(1, round(duration * abs(target - start))))
+        anim.setStartValue(start)
         anim.setEndValue(target)
         anim.start()
 
-    def _set_opacity(self, value: float):
-        self._opacity_value = float(value)
-
     def _on_fade_done(self):
         # 淡出完成才真正隐藏；若动画期间宿主又请求显示（_fade_target 反向），跳过
-        if self._fade_target <= 0.0 and self.isVisible() and not self._visible_pref:
+        if self._fade_target <= 0.0:
             self.hide()
 
     def _has_scrollable_content(self) -> bool:

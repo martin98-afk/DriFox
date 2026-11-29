@@ -58,6 +58,7 @@ def retarget(
     target: float,
     *,
     duration: Optional[int] = None,
+    epsilon: float = _EPSILON,
     curve: Optional[QEasingCurve.Type] = None,
     on_finished: Optional[Callable[[], None]] = None,
 ) -> bool:
@@ -77,6 +78,7 @@ def retarget(
         anim: 复用的动画对象（构造时已挂 parent）
         current: 当前实际值（务必实测，不要用 ``anim.currentValue()``）
         target: 目标值
+        epsilon: 属性最小可见差值（默认按像素；透明度按 1/255）。
         duration: 时长（ms），None → ``Animations.ENTER_MS``
         curve: 缓动曲线，None → ``Animations.EASE_OUT``
         on_finished: 结束回调（重定向前会先断开上一次的回调，避免叠加）
@@ -85,8 +87,6 @@ def retarget(
         True = 已启动动画；False = 无需动画，调用方应直接置终值
     """
     d = Animations.ENTER_MS if duration is None else duration
-    if not Animations.motion_enabled() or d <= 0 or abs(float(target) - float(current)) < _EPSILON:
-        return False
     try:
         # ★ finished 必须无条件先断开：上一次重定向挂的回调（典型是「收起完
         # 成后回收/reparent」）若留着，本次打断后会误触发，把还在用的控件
@@ -95,9 +95,11 @@ def retarget(
             anim.finished.disconnect()
         except (TypeError, RuntimeError):
             pass
+        anim.stop()
+        if not Animations.motion_enabled() or d <= 0 or abs(float(target) - float(current)) < epsilon:
+            return False
         if on_finished is not None:
             anim.finished.connect(on_finished)
-        anim.stop()
         anim.setDuration(int(d))
         anim.setEasingCurve(QEasingCurve(Animations.EASE_OUT if curve is None else curve))
         anim.setStartValue(float(current))
@@ -277,7 +279,7 @@ def fade_widget(
         if on_finished is not None:
             on_finished()
 
-    if not retarget(anim, current, float(target), duration=duration, curve=curve, on_finished=_finish):
+    if not retarget(anim, current, float(target), duration=duration, curve=curve, epsilon=1 / 255, on_finished=_finish):
         effect.setOpacity(float(target))
         if on_finished is not None:
             on_finished()

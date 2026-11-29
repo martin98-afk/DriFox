@@ -789,10 +789,17 @@ class _ThemedPanel(QFrame):
         from app.utils.design_tokens import Colors, _rgba_to_qcolor
 
         painter = QPainter(self)
+        background = _rgba_to_qcolor(Colors.CARD_BG.format(alpha=self._panel_bg_alpha))
+        bounds = self.rect()
+        inset = self._panel_radius + 2
+        if bounds.adjusted(2, inset, -2, -inset).contains(event.rect()):
+            # Qt 的系统裁剪已限制到脏区。滚动只露出内区时可跳过圆角和描边。
+            painter.fillRect(bounds, background)
+            return
         painter.setRenderHint(QPainter.Antialiasing, True)
         # 内缩 0.5px：1px 描边落在像素中心，避免抗锯齿把边框糊成 2px 虚边
-        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        painter.setBrush(_rgba_to_qcolor(Colors.CARD_BG.format(alpha=self._panel_bg_alpha)))
+        rect = QRectF(bounds).adjusted(0.5, 0.5, -0.5, -0.5)
+        painter.setBrush(background)
         if self._panel_border:
             painter.setPen(QPen(_rgba_to_qcolor(Colors.BORDER), 1))
         else:
@@ -2822,22 +2829,24 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
         静态图/纯色仍由 _apply_area_bg 的 QLabel 负责（路径不变、开销更低），
         动画另叠一个透明 SceneLayer：素材是动画 WebP，Qt 内置解码，
-        不依赖系统媒体栈。同一区域重复应用时按 src+fps 去重。
+        不依赖系统媒体栈。素材、播放与布局参数相同时复用图层。
         """
         if parent_widget is None:
             return
-        anim = (cfg or {}).get("animation")
-        src = (anim or {}).get("src") or "__none__"
-        # 去重键必须用解析后的绝对路径：各主题普遍写相同的相对路径
-        # （../../assets/chat.webp），用原串会让不同插件的不同素材命中同一
-        # key，切换主题时直接 return，动画背景停在旧素材上。
-        if src != "__none__":
-            src = self._resolve_theme_image(src)
-        key = (
-            f"{src}:{(anim or {}).get('fps', 12)}:"
-            f"{(anim or {}).get('canvas') or 'independent'}:"
-            f"{(anim or {}).get('opacity', 1.0)}"
-        )
+        cfg = cfg or {}
+        anim = cfg.get("animation") or {}
+        active = cfg.get("enabled", True) and anim.get("enabled", True) and anim.get("src")
+        key = None
+        if active:
+            # 使用已解析的路径：插件主题的同名相对路径可能指向不同素材。
+            key = (
+                self._resolve_theme_image(anim["src"]),
+                anim.get("fps", 12),
+                anim.get("canvas") or "independent",
+                anim.get("opacity", 1.0),
+                anim.get("fit", "cover"),
+                anim.get("position", "center"),
+            )
         attr = f"_{area}_anim_layer"
         key_attr = f"_last_{area}_anim_key"
         old = getattr(self, attr, None)
@@ -2854,7 +2863,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 pass
             setattr(self, attr, None)
 
-        if not anim or not anim.get("enabled", True) or not anim.get("src"):
+        if not active:
             return
 
         try:
@@ -3001,26 +3010,23 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         image = bg_cfg.get("image")
         opacity = bg_cfg.get("opacity", 1.0)
         color = bg_cfg.get("color")
-        # 先解析成绝对路径：不同主题常用同名相对路径（sidebar.jpg），用原串
-        # 作缓存键会跨主题误命中，切主题后背景图不换。
-        resolved_image = self._resolve_theme_image(image) if image else None
-
-        # 缓存键：image + opacity + color 共同决定唯一性
-        bg_key = f"{(resolved_image or '__none__')}:{opacity:.3f}:{(color or '__none__')}"
-        if getattr(self, key_attr, None) == bg_key and getattr(self, label_attr, None) is not None:
+        visible = bg_cfg.get("enabled", True) and (image or color)
+        resolved_image = self._resolve_theme_image(image) if visible and image else None
+        bg_key = (resolved_image, opacity, color) if visible else None
+        old = getattr(self, label_attr, None)
+        if old is not None and _sip.isdeleted(old):
+            old = None
+        if old is not None and bg_key is not None and getattr(self, key_attr, None) == bg_key:
             return
         setattr(self, key_attr, bg_key)
 
-        # 清除旧 label
-        old = getattr(self, label_attr, None)
         if old is not None:
-            try:
-                old.deleteLater()
-            except Exception:
-                pass
-            setattr(self, label_attr, None)
-
-        if not bg_cfg.get("enabled", True):
+            old.hide()
+            old.deleteLater()
+        setattr(self, label_attr, None)
+        if area == "window":
+            self._bg_label = None
+        if not visible:
             return
 
         label = _AutoGeometryLabel(parent_widget)
@@ -7064,6 +7070,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             try:
                 msg = _MSG_CAST(int(message))[0]
                 msg_id = msg.message
+                if msg_id == 0x001A:  # WM_SETTINGCHANGE，辅助功能开关可在窗口可见时更改
+                    Animations.refresh_reduce_motion()
                 # ── 切窗白框闪的抑制点（2026-09-12 像素级实测）──
                 # 实测：焦点切换后第一帧，窗口最外圈出现纯白 #FFFFFF ——
                 # 左 / 上各 13px、右 / 下各 1px（合计 14px 一圈，本机 150% DPI），
@@ -7176,6 +7184,16 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 诊断：延迟 1.5s 停止采样，覆盖"松手瞬间卡顿"窗口期
         drag_profiler.stop_deferred()
 
+    def showMaximized(self):
+        if not self.isMaximized():
+            self._begin_window_state_guard()
+        super().showMaximized()
+
+    def showNormal(self):
+        if self.isMaximized() or self.isMinimized() or self.isFullScreen():
+            self._begin_window_state_guard()
+        super().showNormal()
+
     def changeEvent(self, event):
         """窗口状态变化：标准系统窗口的最大化/还原由 OS 处理，无需自定义逻辑"""
         if event.type() == QEvent.WindowStateChange:
@@ -7245,6 +7263,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
         只在状态真正切换时同步音量，避免每次焦点变化都写一次 setVolume。
         """
+        if state == Qt.ApplicationActive:
+            Animations.refresh_reduce_motion()
         try:
             from app.widgets.theme_music_player import ThemeMusicPlayer
 

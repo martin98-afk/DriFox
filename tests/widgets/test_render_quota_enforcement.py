@@ -497,6 +497,7 @@ def test_unload_batch_counts_before_detach_pooled_success(monkeypatch):
             return self._height
 
     monkeypatch.setattr(mw, "MessageCard", _PoolableCard)
+    monkeypatch.setattr(mw, "delete_widgets_from_layout", MagicMock())
     cards = [_PoolableCard(idx=i) for i in range(4)]
     win = _make_window(
         _batch_cards=[cards],
@@ -566,6 +567,7 @@ def test_above_batches_decrement_on_recycle(monkeypatch):
             return self._height
 
     monkeypatch.setattr(mw, "MessageCard", _FakeMessageCard)
+    monkeypatch.setattr(mw, "delete_widgets_from_layout", MagicMock())
     cards_by_batch = [
         [_FakeMessageCard(0)],
         [_FakeMessageCard(1)],
@@ -639,6 +641,7 @@ def test_restore_step_counts_new_cards(monkeypatch):
             return True  # 已落定（缺此探针 _batch_fully_rendered 判 False 整批跳过）
 
     monkeypatch.setattr(mw, "MessageCard", _FakeLazyCard)
+    monkeypatch.setattr(mw, "delete_widgets_from_layout", MagicMock())
     cards_by_batch = [
         [_FakeLazyCard(0)],
         [_FakeLazyCard(1)],
@@ -771,6 +774,7 @@ def test_hard_quota_respects_recent_unload_cooldown():
     win._batch_fully_rendered = lambda cards: True
     win._batch_is_streaming_or_welcome = lambda idx: False
     win._recent_unload_at = {7: _t.time(), 6: _t.time()}
+    win._schedule_quota_recheck = MagicMock()
     unloaded = []
 
     def _fake_unload(idx, force=False):
@@ -781,6 +785,8 @@ def test_hard_quota_respects_recent_unload_cooldown():
 
     win._unload_batch = _fake_unload
     win._recycle_lru_batches()
+    win._schedule_quota_recheck.assert_called_once()
+    assert 0 < win._schedule_quota_recheck.call_args.args[0] <= 2001
     assert 6 not in unloaded and 7 not in unloaded, f"冷却期批次不得重复卸载：{unloaded}"
 
 
@@ -806,3 +812,81 @@ def test_hard_quota_switch_off_falls_back_to_legacy(monkeypatch):
     win._unload_batch = _fake_unload
     win._recycle_lru_batches()
     assert unloaded == [0], f"开关关闭应回到旧降级语义，实际 {unloaded}"
+
+
+def test_quota_slice_rechecks_current_viewport(monkeypatch):
+    import app.main_widget as main_widget
+
+    win = _make_window()
+    win._batch_cards = [[_card()] for _ in range(10)]
+    win._rendered_card_count = 10
+    viewport = [0, 0]
+    win._resolve_viewport_range = lambda vp=None: vp if vp is not None else tuple(viewport)
+    win._restore_window_batches = lambda: 0
+    win._batch_fully_rendered = lambda cards: True
+    win._batch_is_streaming_or_welcome = lambda idx: False
+    win._schedule_quota_recheck = MagicMock()
+    elapsed = 0.0
+    monkeypatch.setattr(main_widget.time, "perf_counter", lambda: elapsed)
+
+    def unload(idx, force=False):
+        nonlocal elapsed
+        elapsed += 0.010
+        win._batch_cards[idx] = None
+        win._rendered_card_count -= 1
+        return 0
+
+    win._unload_batch = unload
+    win._enforce_render_quota(3)
+    assert win._rendered_card_count == 9
+    assert win._batch_cards[9] is None
+    win._schedule_quota_recheck.assert_called_once_with(16)
+    viewport[:] = [8, 8]
+    for _ in range(6):
+        win._enforce_render_quota(3)
+    assert win._rendered_card_count == 3
+    assert win._batch_cards[8] is not None
+
+@pytest.mark.parametrize("scroll_during_prepend", [False, True])
+def test_prepend_creates_one_screen_and_keeps_original_batch_indices(qapp, monkeypatch, scroll_during_prepend):
+    from PyQt5.QtCore import QTimer
+    from PyQt5.QtWidgets import QScrollBar
+
+    win = _make_window(_visible_batch_start=8, _incremental_visible_batch_count=8, _extras_pending_idxs=set())
+    win.chat_container = MagicMock()
+    win.chat_container.sizeHint.return_value.height.side_effect = [1500, 3600]
+    win._message_batch = [[{"role": "user", "content": str(i)}] for i in range(8)]
+    win._message_batch[3] = None
+    win._batch_cards = [None] * 8
+    win._estimate_batch_height = lambda batch: 300
+    bar = QScrollBar()
+    bar.setRange(0, 4000)
+    bar.setValue(80)
+    bar.setSingleStep(25)
+    win.chat_scroll_area.verticalScrollBar.return_value = bar
+    slots = []
+    callbacks = []
+    monkeypatch.setattr(QTimer, "singleShot", lambda delay, callback: callbacks.append(callback))
+
+    def install(idx, height, at):
+        if idx == 4:
+            return False
+        slots.insert(at, (idx, "placeholder"))
+        return True
+
+    def render(batches, *, insert_at_top, batch_offset):
+        assert insert_at_top and batches == [win._message_batch[batch_offset]]
+        slots.insert(0, (batch_offset, "card"))
+
+    win._install_batch_placeholder = install
+    win._render_message_to_card = render
+    win._load_more_history_batches()
+    assert win._visible_batch_start == 0
+    assert slots == [(0, "placeholder"), (1, "placeholder"), (2, "placeholder"), (4, "card"),
+                     (5, "placeholder"), (6, "card"), (7, "card")]
+    if scroll_during_prepend:
+        bar.triggerAction(QScrollBar.SliderSingleStepSub)
+    before_restore = bar.value()
+    callbacks.pop(0)()
+    assert bar.value() == before_restore + 2100
+    assert not win._is_loading_history_batches

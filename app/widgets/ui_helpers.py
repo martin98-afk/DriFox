@@ -1568,7 +1568,10 @@ def render_batch_to_assistant_card(assistant_card, batch: list, immediate_render
                 assistant_card.append_reasoning(
                     reasoning_content, defer_render=True, force_new_block=True
                 )
-            if content:
+            if isinstance(content, list):
+                # 历史消息可直接存储结构化块，保留自定义类型供插件渲染。
+                assistant_card.append_history_blocks(content)
+            elif content:
                 assistant_card.append_text(content, immediate_render=immediate_render)
         elif msg.get("role") == "tool":
             if msg.get("content", ""):

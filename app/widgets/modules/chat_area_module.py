@@ -204,22 +204,20 @@ class ChatAreaModule(UIModule):
         # 滚动守卫变强后用户上滚不会被拽回，靠它补上「新内容到了」的感知与一键归位。
         from app.widgets.scroll_to_bottom_button import ScrollToBottomButton
 
-        host._scroll_to_bottom_button = ScrollToBottomButton(
-            host,
-            anchor=host.chat_scroll_area,
-            on_click=lambda: host._on_scroll_to_bottom_clicked(),
-        )
-        # 位置变化（valueChanged）与内容高度变化（rangeChanged）都要刷新显隐：
-        # 后者覆盖「内容撑高把用户推离底部」这一场景 —— 此时 value 并没变。
-        try:
-            _bar = host.chat_scroll_area.verticalScrollBar()
-            _bar.valueChanged.connect(lambda *_: host._update_scroll_to_bottom_button())
-            _bar.rangeChanged.connect(lambda *_: host._update_scroll_to_bottom_button())
-        except Exception:
-            pass
+        on_click = getattr(host, "_on_scroll_to_bottom_clicked", None)
+        update_button = getattr(host, "_update_scroll_to_bottom_button", None)
+        if callable(on_click) and callable(update_button):
+            host._scroll_to_bottom_button = ScrollToBottomButton(
+                host, anchor=host.chat_scroll_area, on_click=on_click
+            )
+            bar = host.chat_scroll_area.verticalScrollBar()
+            bar.valueChanged.connect(lambda *_: update_button())
+            bar.rangeChanged.connect(lambda *_: update_button())
 
-        # [P1 步骤6] chat_scroll_area 就绪后接 rangeChanged 事件驱动贴底
-        host._wire_scroll_range_changed()
+        # 轻量插件宿主可以单独使用对话布局，主窗才提供自动贴底行为。
+        wire_range = getattr(host, "_wire_scroll_range_changed", None)
+        if callable(wire_range):
+            wire_range()
 
         # 视口尺寸/滚动变化 → 重算装饰件
         # 装饰件现在按滚动区 viewport 定位（不随内容高度跳动），但视口本身的

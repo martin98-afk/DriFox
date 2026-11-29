@@ -543,7 +543,6 @@ class FileTreeCard(QWidget):
         # 滚动拦截，且预览页需要自己填满高度。
         self._stack = QStackedWidget(self)
         self._stack.setObjectName("file-tree-stack")
-        self._stack.addWidget(self._scroll_area)  # index 0: 文件树视图
 
         self._placeholder = QLabel("正在加载文件树...")
         self._placeholder.setAlignment(Qt.AlignCenter)
@@ -552,18 +551,10 @@ class FileTreeCard(QWidget):
         _ph_layout = QVBoxLayout(self._ph_page)
         _ph_layout.setAlignment(Qt.AlignCenter)
         _ph_layout.addWidget(self._placeholder)
-        self._stack.addWidget(self._ph_page)  # index 1: 居中占位页
-
-        self._preview_page = FilePreviewPage(self)
-        self._preview_page.back_requested.connect(self._close_preview)
-        self._preview_page.open_with_requested.connect(self._show_open_with_menu)
-        self._preview_page.open_default_requested.connect(self._open_file)
-        self._preview_page.context_menu_requested.connect(
-            lambda pos: self._on_preview_context_menu(self._preview_page, pos)
-        )
-        self._stack.addWidget(self._preview_page)  # index 2: 文件预览页
-        # 初始显示占位页，等待扫描完成
-        self._stack.setCurrentIndex(1)
+        # 先挂初始页。Qt 会保留当前 widget，避免启动时切页触发布局与字体计算。
+        self._stack.addWidget(self._ph_page)
+        self._stack.insertWidget(_PAGE_TREE, self._scroll_area)
+        self._preview_page: Optional[FilePreviewPage] = None
         # 预览页自带顶栏（返回 + 文件名 + 视图开关）；切页时树顶栏让位。
         # 用 currentChanged 统一控制可见性，所有切页入口（预览 / 返回 / 占位）都覆盖。
         self._stack.currentChanged.connect(self._on_page_changed)
@@ -638,6 +629,8 @@ class FileTreeCard(QWidget):
         并补一次渲染（预览期间选中项可能已经变了）。
         """
         self._tree_header.setVisible(index != _PAGE_PREVIEW)
+        if index != _PAGE_PREVIEW and self._preview_page is not None:
+            self._preview_page.release_image()
         panel = getattr(self, "_quick_panel", None)
         if panel is None:
             return
@@ -648,7 +641,9 @@ class FileTreeCard(QWidget):
         else:
             if panel.isVisible():
                 self._quick_sizes = self._split.sizes()  # 全屏预览后返回时还原高度
+            self._quick_timer.stop()
             panel.hide()
+            panel.clear()
 
     def _setup_model(self):
         """创建 Model → Proxy → View 链路"""
@@ -1026,12 +1021,13 @@ class FileTreeCard(QWidget):
         # 通知 delegate 更新主题色
         self._rename_delegate.set_colors(self._colors)
         self._sticky.apply_colors(self._colors)
-        self._preview_page.set_colors(
-            self._colors,
-            font_family=font_family,
-            font_size=font_size,
-            scrollbar_qss=scrollbar_style,
-        )
+        if self._preview_page is not None:
+            self._preview_page.set_colors(
+                self._colors,
+                font_family=font_family,
+                font_size=font_size,
+                scrollbar_qss=scrollbar_style,
+            )
         self._quick_panel.set_colors(
             self._colors,
             font_family=font_family,
@@ -1875,7 +1871,7 @@ class FileTreeCard(QWidget):
 
     def _on_refresh(self):
         # 预览态：刷新当前预览文件（文件被外部改动可即时看），不动目录树
-        if self._stack.currentIndex() == _PAGE_PREVIEW:
+        if self._preview_page is not None and self._stack.currentIndex() == _PAGE_PREVIEW:
             if not self._preview_page.reload_current():
                 self._close_preview()
             return
@@ -1961,7 +1957,7 @@ class FileTreeCard(QWidget):
         if not os.path.exists(path):
             self._show_error(f"文件不存在: {path}")
             return
-        if anchor is None and self._stack.currentIndex() == _PAGE_PREVIEW:
+        if anchor is None and self._preview_page is not None and self._stack.currentIndex() == _PAGE_PREVIEW:
             anchor = self._preview_page.open_with_anchor()
         menu = QMenu(self)
         self._style_menu(menu)
@@ -2259,12 +2255,22 @@ class FileTreeCard(QWidget):
 
     def _render_preview(self, path: str) -> bool:
         """把文件渲染进预览页并切到预览态；返回是否成功（不含任何降级动作）"""
-        self._preview_page.set_colors(
-            self._colors,
-            font_family=self._colors.get("font_family", ""),
-            font_size=self._colors.get("font_size", 0),
-            scrollbar_qss=self._scrollbar_qss,
-        )
+        if self._preview_page is None:
+            self._preview_page = FilePreviewPage(self)
+            self._preview_page.back_requested.connect(self._close_preview)
+            self._preview_page.open_with_requested.connect(self._show_open_with_menu)
+            self._preview_page.open_default_requested.connect(self._open_file)
+            self._preview_page.context_menu_requested.connect(
+                lambda pos: self._on_preview_context_menu(self._preview_page, pos)
+            )
+            self._stack.addWidget(self._preview_page)  # index 2: 文件预览页
+            # 此后主题变更由 refresh_style 投递，连续切文件复用已应用的样式。
+            self._preview_page.set_colors(
+                self._colors,
+                font_family=self._colors.get("font_family", ""),
+                font_size=self._colors.get("font_size", 0),
+                scrollbar_qss=self._scrollbar_qss,
+            )
         if not self._preview_page.load(path):
             return False
         self._stack.setCurrentIndex(_PAGE_PREVIEW)
@@ -2395,6 +2401,7 @@ class FileTreeCard(QWidget):
             if self._quick_panel.isVisible():
                 self._quick_sizes = self._split.sizes()  # 记住用户拖过的高度
             self._quick_panel.hide()
+            self._quick_panel.clear()
             return
         self._quick_panel.show()
         self._split.setSizes(self._quick_sizes or [600, 260])

@@ -97,8 +97,9 @@ class TestDupOnDoneOutsideLock:
         mgr.connect_server_background("srv", _server("srv"), on_done=on_done)
         assert lock_acquired == [True]
 
-    def test_normal_connect_still_registers(self, mgr):
-        """非防重路径：连接请求登记 _busy_names 并预登记 CONNECTING"""
+    def test_normal_connect_still_registers(self, mgr, monkeypatch):
+        """非防重路径：启动连接线程前已登记 _busy_names 和 CONNECTING。"""
+        monkeypatch.setattr(threading.Thread, "start", lambda _thread: None)
         mgr.connect_server_background("srv", _server("srv"))
         assert "srv" in mgr._busy_names
         conn = mgr._connections.get("srv")

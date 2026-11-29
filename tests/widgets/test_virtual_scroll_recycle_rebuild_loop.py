@@ -48,6 +48,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from PyQt5.QtCore import QCoreApplication, QEvent
 from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
 
 from app.main_widget import AT_BOTTOM_TOLERANCE, OpenAIChatToolWindow
@@ -64,7 +65,8 @@ VIEWPORT_H = 400
 # ─── 组装：能跑「回收 + 第 1.5 步重建」全链的最小窗口 ───────────────
 
 
-def _make_window(qapp):
+@pytest.fixture
+def win(qapp):
     """`__new__` 构造最小实例（与 test_render_quota_enforcement.py 同法）。
 
     关键点：滚动区必须真正 show + 布局跑一轮，否则 `container.height()==0`、
@@ -165,7 +167,11 @@ def _make_window(qapp):
     container.adjustSize()
     for _ in range(3):
         qapp.processEvents()
-    return win
+    yield win
+    # 每个用例在仍持有宿主时处理窗口与已摘卡片的延迟销毁。
+    scroll_area.close()
+    scroll_area.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
 def _run_one_cycle(win, qapp):
@@ -196,13 +202,12 @@ def _run_one_cycle(win, qapp):
 # ─── 断言 1：回收阶段本身是好的（等高占位生效） ─────────────────────
 
 
-def test_recycle_preserves_total_height(qapp):
+def test_recycle_preserves_total_height(qapp, win):
     """回收视口外批次必须装等高占位，容器总高不变。
 
     这条是**前置校验**：说明「高度守恒」的机制本身存在且在回收侧生效。
     塌陷发生在下一轮重建，不在回收。
     """
-    win = _make_window(qapp)
     sb = win.chat_scroll_area.verticalScrollBar()
     sb.setValue(sb.maximum())
     qapp.processEvents()
@@ -219,14 +224,13 @@ def test_recycle_preserves_total_height(qapp):
 # ─── 断言 2：环的根 —— 重建后容器高度不得塌陷 ──────────────────────
 
 
-def test_rebuild_preserves_total_height(qapp):
+def test_rebuild_preserves_total_height(qapp, win):
     """回收 → 重建一轮后，容器总高必须守恒。
 
     当前实现 `_take_batch_placeholder` 只返回布局索引、**丢掉高度**，重建的
     卡片从 MessageCard 最小高度起步 → 容器骤降 Σ(H - 40)。实测（30 批）：
     9000 → 6335，塌 2665px。这条断言直接锁死该行为。
     """
-    win = _make_window(qapp)
     before_total, after_total, _, _ = _run_one_cycle(win, qapp)
 
     assert after_total == pytest.approx(before_total, abs=1), (
@@ -238,14 +242,13 @@ def test_rebuild_preserves_total_height(qapp):
 # ─── 断言 3：用户可见症状 —— 滚动值不得漂移 ─────────────────────────
 
 
-def test_rebuild_does_not_drift_scroll(qapp):
+def test_rebuild_does_not_drift_scroll(qapp, win):
     """回收 → 重建一轮后，滚动值漂移必须 ≤ AT_BOTTOM_TOLERANCE。
 
     实测（未修复）drift +923px，远超 24px 容差 —— 用户看到的就是「滚到底
     被弹走」。高度守恒后 `_restore_anchor_after_placeholder` 的 `_delta`
     归零，drift 自然收敛。
     """
-    win = _make_window(qapp)
     _, _, before_value, after_value = _run_one_cycle(win, qapp)
 
     drift = abs(after_value - before_value)
@@ -258,13 +261,12 @@ def test_rebuild_does_not_drift_scroll(qapp):
 # ─── 断言 4：占位高度必须交回调用方 ─────────────────────────────────
 
 
-def test_take_batch_placeholder_returns_height(qapp):
+def test_take_batch_placeholder_returns_height(qapp, win):
     """`_take_batch_placeholder` 必须把已记录的高度一并交回。
 
     占位高度是「高度守恒」的唯一凭据；只返回 index 就等于把 H 丢掉，
     重建方无从恢复起步高度。
     """
-    win = _make_window(qapp)
     assert win._install_batch_placeholder(batch_idx=1, height=777, layout_index=0), "前置条件：占位应安装成功"
 
     result = win._take_batch_placeholder(1)
@@ -305,7 +307,7 @@ def test_no_transient_geometry_anchor_compensation():
     assert "_take_batch_placeholder" in src and "_install_batch_placeholder" in src, "占位安装/归还两侧必须成对存在"
 
 
-def test_recycle_containers_no_stale_growth(qapp):
+def test_recycle_containers_no_stale_growth(qapp, win):
     """[A3-2] 占位/懒队列/可见集的断引用守卫（#22）。
 
     行为级：可直驱的清理点语义正确（占位成对清空、懒队列剔回收+剔死卡、
@@ -314,8 +316,6 @@ def test_recycle_containers_no_stale_growth(qapp):
     from unittest.mock import MagicMock
 
     from PyQt5.QtWidgets import QWidget
-
-    win = _make_window(qapp)
 
     # 占位与 overhead：_clear_batch_placeholders 必须成对清空
     win._batch_placeholders = {0: QWidget(), 1: QWidget()}
@@ -328,8 +328,6 @@ def test_recycle_containers_no_stale_growth(qapp):
     # 回收尾部「从懒渲染队列中移除已回收的卡片」段）。
     # 最小实例的 _is_widget_alive 是恒真 mock，此处换回生产级 sip 判定；
     # deleteLater 是延迟删除，须 sendPostedEvents 强投后 sip 才视作已删。
-    from PyQt5.QtCore import QCoreApplication, QEvent
-
     import sip as _sip
 
     win._is_widget_alive = lambda w: not _sip.isdeleted(w)

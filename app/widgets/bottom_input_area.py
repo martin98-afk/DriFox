@@ -770,10 +770,16 @@ class SendableTextEdit(TextEdit):
         文件胶囊 → ``[[basename]]``；助手胶囊 → ``@名字``（保留 @ 前缀，
         发送链路的 @提及检测依赖它）。
         """
-        parts: list[str] = []
-        block = self.document().begin()
-        while block.isValid():
-            it = block.begin()
+        # 原始正文保留不换行空格、软换行。Qt 用 U+2029 分段，表格和
+        # 文本框边界也各占一个块分隔符。只有含对象的块需要跨 Qt 读取格式。
+        doc = self.document()
+        raw = doc.toRawText().replace("\ufdd0", "\u2029").replace("\ufdd1", "\u2029")
+        blocks = raw.split("\u2029")
+        for index, text in enumerate(blocks):
+            if _OBJECT_REPLACEMENT not in text:
+                continue
+            parts: list[str] = []
+            it = doc.findBlockByNumber(index).begin()
             while not it.atEnd():
                 frag = it.fragment()
                 if frag.isValid():
@@ -795,11 +801,8 @@ class SendableTextEdit(TextEdit):
                     else:
                         parts.append(frag.text())
                 it += 1
-            parts.append("\n")
-            block = block.next()
-        text = "".join(parts)
-        # 末位换行是块分隔符，不是文档内容
-        return text[:-1] if text.endswith("\n") else text
+            blocks[index] = "".join(parts)
+        return "\n".join(blocks)
 
     @staticmethod
     def _make_mention_format(file_path: str) -> QTextCharFormat:

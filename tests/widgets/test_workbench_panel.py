@@ -274,7 +274,9 @@ def test_card_tab_close_signal(panel):
     panel.card_tab_close_requested.connect(seen.append)
     # 关闭钮点击 → 面板发信号（清理归 registry）
     assert panel.has_card_tab("my-card")
+    assert panel._stack.currentWidget() is card and panel.current_tab() == 0
     panel.close_card_tab("my-card")
+    assert panel._tab_ids == [] and panel._stack.currentWidget() is panel._empty_page
     assert not panel.has_card_tab("my-card")
     assert seen == []
 

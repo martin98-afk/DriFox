@@ -198,7 +198,7 @@ def _visible_jump(frames: list[dict], tag: str) -> tuple[int, float]:
     return count, worst
 
 
-def _open_history_and_sample(mw, qtbot, sid: str, max_frames: int = 240, *, welcome=False) -> tuple[list[dict], list]:
+def _open_history_and_sample(mw, qtbot, sid: str, max_frames: int = 240, *, welcome=False, min_ms=0) -> tuple[list[dict], list]:
     """从历史入口打开会话，逐帧采样到画面静止（贴底 + 懒队列空 + 高度稳定）。"""
     import time
 
@@ -237,7 +237,7 @@ def _open_history_and_sample(mw, qtbot, sid: str, max_frames: int = 240, *, welc
             and at_bottom
         )
         still = still + 1 if idle else 0
-        if still >= 12:
+        if still >= 12 and t_ms >= min_ms:
             break
     return frames, images
 
@@ -279,19 +279,96 @@ def _run_case(ui_app, qtbot, *, rounds: int, long_text: bool, name: str, welcome
     _reset_to_empty_session(mw)
     qtbot.wait(300)
     sid = _seed_history(mw, _make_messages(rounds, long_text), name)
-    frames, images = _open_history_and_sample(mw, qtbot, sid, welcome=welcome)
+    # 短历史的邻近占位在首屏显示后仍会分批重建，覆盖这段时间的实际绘制。
+    frames, images = _open_history_and_sample(mw, qtbot, sid, welcome=welcome, min_ms=3700 if name == "short" else 0)
     _save_evidence(name, frames, images)
     _assert_first_paint(frames, name)
 
 
 def test_first_paint_short_session(ui_app, qtbot):
-    """短会话：6 轮问答应一次显示在最新消息处。"""
+    """短会话首屏贴底，翻页阅读后底部落高仍保留阅读位置。"""
+    from PyQt5.QtWidgets import QAbstractSlider
+
     _run_case(ui_app, qtbot, rounds=6, long_text=False, name="short")
+    mw = ui_app["chat_window"]
+    bar = mw.chat_scroll_area.verticalScrollBar()
+    previous_maximum = bar.maximum()
+    mw._scroll_to_bottom(sticky_ms=600)
+    bar.triggerAction(QAbstractSlider.SliderPageStepSub)
+    reading_position = bar.value()
+    assert mw._user_intentionally_away_from_bottom and reading_position < previous_maximum
+
+    viewport = mw.chat_scroll_area.viewport()
+    visible = [c for c in _card_state(mw, viewport) if c["in_view"] and isinstance(c["idx"], int)]
+    anchor = visible[0]
+
+    # 用户正在阅读上文，此时最后一条消息才报告更大的布局高度。
+    last = mw._batch_cards[-1][-1]
+    last.setFixedHeight(last.height() + 90)
+    qtbot.waitUntil(lambda: bar.maximum() > previous_maximum)
+    for _ in range(50):
+        qtbot.wait(16)
+        current = next(c for c in _card_state(mw, viewport) if c["idx"] == anchor["idx"])
+        assert current["in_view"] and abs(current["viewport_y"] - anchor["viewport_y"]) <= 2
+
+    # 继续向下翻一页应到达新位置，此后异步布局也不能把读者带回前一页。
+    previous = bar.value()
+    bar.triggerAction(QAbstractSlider.SliderPageStepAdd)
+    qtbot.wait(300)
+    assert bar.value() > previous + 100
 
 
 def test_first_paint_long_session(ui_app, qtbot):
     """长会话：24 轮长回复，屏外卡片落高不得带动可见区跳动。"""
     _run_case(ui_app, qtbot, rounds=24, long_text=True, name="long")
+
+
+def test_mixed_history_uses_native_text_and_renders_plugin_markup(ui_app, qtbot, monkeypatch):
+    from PyQt5.QtWidgets import QLabel
+
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from app.widgets.card_viewers import CodeWebViewer
+    from app.widgets.markdown_block_viewer import MarkdownBlockViewer
+
+    monkeypatch.setenv("DRIFOX_RENDER_CHANNEL_AUTO", "1")
+    monkeypatch.delenv("DRIFOX_QT_RENDERER", raising=False)
+    monkeypatch.setenv("DRIFOX_FIRST_PAINT_BATCHES", "0")
+    mw = ui_app["chat_window"]
+    _reset_to_empty_session(mw)
+    registry = UIPluginRegistry.get_instance()
+    owner = "ui-history-render-test"
+    registry.register_fence_renderer(owner, "historytest", lambda code, ctx: "<strong>Fence rendered</strong>")
+    registry.register_content_renderer(owner, "historytest", lambda data, ctx: "<strong>Custom rendered</strong>")
+    try:
+        messages = _make_messages(3, False)
+        messages[1]["content"] = "Native history text"
+        messages[3]["content"] = "Before\n\n```historytest\npayload\n```"
+        messages[5]["content"] = [
+            {"type": "text", "text": "Mixed history text"},
+            {"type": "custom", "custom_type": "historytest", "data": {}},
+        ]
+        sid = _seed_history(mw, messages, "plugin-routing")
+        mw._load_session_from_record(mw.history_manager.get_session_by_session_id(sid))
+        qtbot.waitUntil(lambda: not mw._loading_session and not mw._pending_lazy_cards)
+        cards = [card for batch in mw._batch_cards for card in batch or [] if card.role == "assistant"]
+        assert len(cards) == 3
+        qtbot.waitUntil(lambda: all(c.viewer is not None for c in cards))
+        native, fence, mixed = (card.viewer for card in cards)
+        assert isinstance(native, MarkdownBlockViewer)
+        assert any("Native history text" in label.text() for label in native.findChildren(QLabel))
+        for viewer, expected in [(fence, "Fence rendered"), (mixed, "Custom rendered")]:
+            assert isinstance(viewer, CodeWebViewer), (expected, cards[-1]._source_message["content"], cards[-1]._content_data)
+
+            def rendered():
+                result = []
+                viewer.page().runJavaScript("document.body.innerText", result.append)
+                qtbot.waitUntil(lambda: bool(result))
+                return expected in (result[0] or "")
+
+            qtbot.waitUntil(rendered, timeout=10000)
+    finally:
+        _reset_to_empty_session(mw)
+        registry.unload_plugin(owner)
 
 
 def test_first_paint_welcome_recent_session(ui_app, qtbot):
@@ -328,6 +405,13 @@ def test_long_history_rail_latest_click_stays_on_question(ui_app, qtbot):
     qtbot.wait(1600)
     assert abs(bar.value() - min(target.y(), bar.maximum())) <= 2
 
+    # 跳转期间只补途经批次的位置，目标下方的回复仍应在视口内完成网页渲染。
+    viewport = mw.chat_scroll_area.viewport()
+    qtbot.waitUntil(
+        lambda: any(c["idx"] == 2 * expected + 1 and c["in_view"] and c["js_ready"] for c in _card_state(mw, viewport)),
+        timeout=5000,
+    )
+
     # 模拟一个迟到的上方卡片高度变化，已经结束的首次定位仍能守住目标。
     idx = mw.chat_layout.indexOf(target)
     assert idx > 0
@@ -335,9 +419,11 @@ def test_long_history_rail_latest_click_stays_on_question(ui_app, qtbot):
     above.setFixedHeight(above.height() + 180)
     qtbot.wait(200)
     assert abs(bar.value() - min(target.y(), bar.maximum())) <= 2
+    # 总高度维持不变时只有卡片 Move，没有容器 Resize/LayoutRequest。
+    target.move(target.x(), target.y() + 24)
+    qtbot.waitUntil(lambda: abs(bar.value() - min(target.y(), bar.maximum())) <= 2)
     mw._mark_user_scroll_input()
     assert mw._jump_reading_card is None
-
 
 
 def test_narrow_history_preview_preserves_message_width(ui_app, qtbot):

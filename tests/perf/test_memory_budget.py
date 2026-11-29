@@ -214,11 +214,9 @@ def _stop_child(proc: "subprocess.Popen[str]") -> None:
     """收尾被测子进程；失败静默（不让测试因清理失败而报错）。"""
     if proc.poll() is not None:
         return
-    import signal as _signal
-
-    for sig in (_signal.SIGTERM, _signal.SIGKILL):
+    for stop in (proc.terminate, proc.kill):
         try:
-            proc.send_signal(sig)
+            stop()
         except (ProcessLookupError, OSError):
             return
         try:

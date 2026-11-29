@@ -233,6 +233,31 @@ def test_event_window_not_closed_when_already_at_bottom():
         assert win._ensure_ab_active is True, "贴底后窗口被关闭，后续落高会失去贴底通道"
 
 
+def test_sticky_follows_landed_height_before_next_timer():
+    win, bar = _make_window()
+    container = mock.Mock()
+    win.chat_scroll_area.widget.return_value = container
+    container.height.return_value = 1000 + VIEWPORT_H
+    win._scroll_to_bottom(sticky_ms=600)
+
+    # 先上报滚动范围，随后同一轮事件中容器才真正长高。
+    bar.setMaximum(1037)
+    assert bar.value() == 1000
+    container.height.return_value += 37
+    win._follow_landed_bottom()
+    assert bar.value() == 1037
+    assert not win._ensure_ab_active
+
+    # 用户离底阅读时，下一次范围更新和几何落地均须保持阅读位置。
+    win._mark_user_scroll_input()
+    bar.setValue(400)
+    assert win._user_intentionally_away_from_bottom
+    container.height.return_value += 37
+    bar.setMaximum(1074)
+    win._follow_landed_bottom()
+    assert bar.value() == 400
+
+
 def test_event_window_fuse_renewed_by_layout_height_change():
     """仍有落高时必须续期保险丝，不能按固定时长永久关窗
 

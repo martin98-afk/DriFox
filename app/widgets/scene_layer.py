@@ -183,6 +183,8 @@ class _AnimRenderMixin:
         self.update()
 
     def set_frame(self, image: Optional[QImage]) -> None:
+        if image is not self._frame:
+            self._scaled = self._scaled_key = None
         self._frame = image
         self.update()
 
@@ -238,7 +240,8 @@ class _AnimRenderMixin:
             # 区域的重采样；与 drawImage(target, img, src) 的最终像素一致）
             src = self.source_rect((iw, ih), (target.width(), target.height()))
             # perf: O2 回退同上（Fast 实测反慢，统一 Smooth 口径）
-            scaled = img.copy(src).scaled(
+            visible = img if src == img.rect() else img.copy(src)
+            scaled = visible.scaled(
                 target.width(), target.height(), Qt.IgnoreAspectRatio, Qt.SmoothTransformation
             )
         self._scaled = scaled
@@ -651,8 +654,8 @@ class SceneLayer(QWidget):
         view = self._anim_view
         if view is None or image is None:
             return
-        if pending is not None:
-            view._pending_scaled = pending  # perf: O1 预缩放成品与帧同批下发
+        # 新帧没有预缩放结果时也要清掉上一帧，否则同尺寸下会画出旧画面。
+        view._pending_scaled = pending
         view.set_frame(image)
 
     def clear(self) -> None:
@@ -774,7 +777,8 @@ class SceneLayer(QWidget):
         """
         if self._image_label is None or self._image_blur_radius <= 0:
             return
-        if self._image_source_pixmap is None:
+        source = self._image_source_pixmap
+        if source is None:
             return
         geo = self._image_label.geometry()
         if geo.width() <= 0 or geo.height() <= 0:
@@ -782,21 +786,19 @@ class SceneLayer(QWidget):
         key = (geo.width(), geo.height(), self._image_blur_radius)
         if key == self._image_bake_key:
             return
-        scaled = self._image_source_pixmap.scaled(
-            geo.width(), geo.height(),
-            Qt.IgnoreAspectRatio, Qt.SmoothTransformation,
-        )
-        # [T43] baked（blur+预乘）副本走共享缓存：同壁纸同几何同 blur 同 opacity
-        # 的窗口（共享画布下两栏几何一致）全进程只烘一份。
+
+        def bake(_path):
+            scaled = source.scaled(
+                geo.width(), geo.height(), Qt.IgnoreAspectRatio, Qt.SmoothTransformation
+            )
+            blurred = _bake_blur(scaled, self._image_blur_radius)
+            return QPixmap.fromImage(_premultiply_opacity(blurred.toImage(), self._layer_opacity))
+
+        # 跨窗或拖回旧尺寸命中时，连缩放所需的临时全幅位图也无需分配。
         baked = scene_pixmap_cache.get_pixmap(
             "baked",
             self._image_source_path or "",
-            load=lambda p: QPixmap.fromImage(
-                _premultiply_opacity(
-                    _bake_blur(scaled, self._image_blur_radius).toImage(),
-                    self._layer_opacity,
-                )
-            ),
+            load=bake,
             width=geo.width(),
             height=geo.height(),
             opacity_255=int(round(self._layer_opacity * 255)),
@@ -820,6 +822,19 @@ class SceneLayer(QWidget):
         if event.type() == QEvent.Resize and watched is self.parent():
             self._sync_geometry()
         return super().eventFilter(watched, event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._anim_source is not None:
+            # 从隐藏恢复时立即预热，免等空闲时钟的 500 ms 下一拍。
+            self.on_animation_frame(self._anim_source.current)
+            BackgroundClock.instance().track(self._anim_source)
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        view = self._anim_view
+        if view is not None:
+            view._scaled = view._scaled_key = view._pending_scaled = None
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

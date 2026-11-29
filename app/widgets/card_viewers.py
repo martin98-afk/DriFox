@@ -2615,16 +2615,25 @@ class CodeWebViewer(QWebEngineView):
         ):
             return
         w, h = self.width(), self.height()
-        if w < 8 or h < 8:
+        if w < 8 or h < 8 or h <= self.minimumHeight():
             return
+        pending = getattr(self, "_surface_resync_origin", None)
+        if pending is not None and (w, h + 1) == pending:
+            return
+        origin = (w, h)
+        self._surface_resync_origin = origin
         try:
             self.resize(w, h - 1)
+            if self.height() != h - 1:
+                # 固定高度的卡片没有产生临时尺寸，无需排入还原回调。
+                self._surface_resync_origin = None
+                return
         except RuntimeError:
             return
-        QTimer.singleShot(0, lambda: self._restore_surface_geometry_after_resync(w, h))
+        QTimer.singleShot(0, lambda: self._restore_surface_geometry_after_resync(origin))
 
-    def _restore_surface_geometry_after_resync(self, w: int, h: int) -> None:
-        """``_schedule_surface_resync`` 第二拍：把高度复原。"""
+    def _restore_surface_geometry_after_resync(self, origin: tuple[int, int]) -> None:
+        """只还原本次产生的临时尺寸，期间的新布局优先。"""
         try:
             from PyQt5 import sip
 
@@ -2632,12 +2641,12 @@ class CodeWebViewer(QWebEngineView):
                 return
         except Exception:
             return
-        if w < 8 or h < 1:
+        if self._surface_resync_origin is not origin:
             return
-        try:
+        self._surface_resync_origin = None
+        w, h = origin
+        if self.width() == w and self.height() == h - 1:
             self.resize(w, h)
-        except RuntimeError:
-            pass
 
     def _mark_self_heal_success(self) -> None:
         """自愈成功的确认点：骨架重新就绪 = 页面已恢复健康，清零两条计数。

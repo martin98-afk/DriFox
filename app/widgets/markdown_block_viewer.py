@@ -348,18 +348,16 @@ class _ThinkingSpinner(QWidget):
         self._timer.setInterval(40)
         self._timer.timeout.connect(self._tick)
 
-    def start(self) -> None:
-        if not self._timer.isActive():
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if Animations.motion_enabled():
             self._timer.start()
 
-    def stop(self) -> None:
+    def hideEvent(self, event) -> None:
         self._timer.stop()
+        super().hideEvent(event)
 
     def _tick(self) -> None:
-        # [PERF] 可见性门控：隐藏 tab / 滚出视口时空转不重绘（相位照常推进，
-        # 恢复可见后从原相位继续，无视觉跳变）。
-        if not self.isVisible():
-            return
         self._angle = (self._angle + 12) % 360
         self.update()
 
@@ -1665,21 +1663,22 @@ class _CollapsibleHeightAnimMixin:
             target = 0
             self._expanded = False
         self._chevron.setText(self.CHEVRON_DOWN if self._expanded else self.CHEVRON_RIGHT)
+        if self._anim is not None:
+            self._anim.stop()
         if not Animations.motion_enabled():
             # reduced-motion：跳过补间，直接落终值（收尾回调幂等）
             self._body_wrap.setMaximumHeight(_QWIDGETSIZE_MAX if self._expanded else 0)
             self._on_anim_done()
             return
-        if self._anim is not None:
-            self._anim.stop()
-        self._anim = QPropertyAnimation(self._body_wrap, b"maximumHeight", self)
+        if self._anim is None:
+            self._anim = QPropertyAnimation(self._body_wrap, b"maximumHeight", self)
+            self._anim.finished.connect(self._on_anim_done)
         # 时长/曲线按方向分离（走全局 token）：展开 ENTER_MS + EASE_ENTER，
         # 收起 EXIT_MS + EASE_EXIT（OutCubic 在收起的尾段拖尾明显）
         self._anim.setDuration(Animations.ENTER_MS if self._expanded else Animations.EXIT_MS)
         self._anim.setEasingCurve(QEasingCurve(Animations.EASE_ENTER if self._expanded else Animations.EASE_EXIT))
         self._anim.setStartValue(start)
         self._anim.setEndValue(target)
-        self._anim.finished.connect(self._on_anim_done)
         self._anim.start()
 
     def _on_anim_done(self) -> None:
@@ -1721,8 +1720,8 @@ class ThinkCard(_CollapsibleHeightAnimMixin, QFrame):
             self._icon_label.setText("💡")
         self._icon_label.setFixedSize(18, 18)
         self._icon_label.setAlignment(Qt.AlignCenter)
-        self._spinner = _ThinkingSpinner(header)
-        self._spinner.hide()
+        self._spinner: Optional[_ThinkingSpinner] = None
+        self._header_layout = hl
         self._title_label = QLabel("深度思考", header)
         self._title_label.setStyleSheet(
             f"{get_font_family_css()} color:{Colors.ASSISTANT_CARD_MUTED};"
@@ -1738,7 +1737,7 @@ class ThinkCard(_CollapsibleHeightAnimMixin, QFrame):
         self._chevron.setStyleSheet(
             f"color:{Colors.ASSISTANT_CARD_MUTED}; font-size:{scale_font_size(12)}px; background:transparent;"
         )
-        for w in (self._icon_label, self._spinner, self._title_label, self._preview_label):
+        for w in (self._icon_label, self._title_label, self._preview_label):
             hl.addWidget(w)
         hl.addStretch()
         hl.addWidget(self._chevron)
@@ -1750,8 +1749,7 @@ class ThinkCard(_CollapsibleHeightAnimMixin, QFrame):
         self._body_wrap.setMaximumHeight(0)
         bw = QVBoxLayout(self._body_wrap)
         bw.setContentsMargins(12, 8, 8, 4)
-        plain = content.replace("```", "").strip()
-        self._body_label = QLabel(plain, self._body_wrap)
+        self._body_label = QLabel(self._body_wrap)
         self._body_label.setWordWrap(True)
         self._body_label.setTextFormat(Qt.PlainText)
         self._body_label.setStyleSheet(
@@ -1780,12 +1778,14 @@ class ThinkCard(_CollapsibleHeightAnimMixin, QFrame):
             self._refresh_live_preview()
             self._chevron.hide()
             self._icon_label.hide()
-            self._spinner.start()
+            if self._spinner is None:
+                self._spinner = _ThinkingSpinner(self._header_layout.parentWidget())
+                self._header_layout.insertWidget(0, self._spinner)
             self._spinner.show()
         else:
             self._title_label.show()
-            self._spinner.stop()
-            self._spinner.hide()
+            if self._spinner is not None:
+                self._spinner.hide()
             self._icon_label.show()
             self._chevron.show()
             self._refresh_title()
@@ -1806,14 +1806,16 @@ class ThinkCard(_CollapsibleHeightAnimMixin, QFrame):
     def update_content(self, b: Dict[str, Any]) -> None:
         """流式原位更新（不重建控件）：正文文本 + 完成态标题/预览。"""
         self._content = b.get("content") or ""
-        plain = self._content.replace("```", "").strip()
-        self._body_label.setText(plain)
+        if self._expanded:
+            self._body_label.setText(self._content.replace("```", "").strip())
         if not b.get("completed", True) and self._streaming_active:
             self._refresh_live_preview()
         else:
             self.apply_streaming(not b.get("completed", True))
 
     def toggle(self) -> None:
+        if not self._expanded:
+            self._body_label.setText(self._content.replace("```", "").strip())
         self._toggle_expanded()
 
 
@@ -2462,7 +2464,6 @@ class ToolSectionWidget(QWidget):
         """无动画切换折叠态（坞态进出用，避免与限高变化叠加抖动）。"""
         if self._anim is not None:
             self._anim.stop()
-            self._anim = None
         self._collapsed = collapsed
         self._separator.set_collapsed(collapsed)
         self._content_wrap.setMaximumHeight(0 if collapsed else _QWIDGETSIZE_MAX)
@@ -2475,7 +2476,6 @@ class ToolSectionWidget(QWidget):
     def toggle(self) -> None:
         if self._anim is not None:
             self._anim.stop()
-            self._anim = None
         if not self._collapsed:
             start = max(self._content_wrap.height(), 1)
             self._content_wrap.setMaximumHeight(start)
@@ -2493,13 +2493,14 @@ class ToolSectionWidget(QWidget):
             self._content_wrap.setMaximumHeight(0 if self._collapsed else _QWIDGETSIZE_MAX)
             self._on_done()
             return
-        self._anim = QPropertyAnimation(self._content_wrap, b"maximumHeight", self)
+        if self._anim is None:
+            self._anim = QPropertyAnimation(self._content_wrap, b"maximumHeight", self)
+            self._anim.finished.connect(self._on_done)
         # 时长/曲线按方向分离（走全局 token）
         self._anim.setDuration(Animations.EXIT_MS if self._collapsed else Animations.ENTER_MS)
         self._anim.setEasingCurve(QEasingCurve(Animations.EASE_EXIT if self._collapsed else Animations.EASE_ENTER))
         self._anim.setStartValue(start)
         self._anim.setEndValue(target)
-        self._anim.finished.connect(self._on_done)
         self._anim.start()
 
     def _on_done(self) -> None:

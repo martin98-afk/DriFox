@@ -320,7 +320,34 @@ class LiteIconButton(QToolButton):
                 pass
 
 
+_EMPTY_WELCOME_TEXT = "还没有历史会话，开始第一次对话吧 ✨"
+_EMPTY_WELCOME_HTML = f'<div id="welcome-sessions-root"><div class="welcome-empty">{_EMPTY_WELCOME_TEXT}</div></div>'
+
+
+class _EmptyWelcomeViewer(QLabel):
+    """内置欢迎页只有问候语和提示时，直接用可选中的原生文本显示。"""
+
+    def __init__(self, card):
+        super().__init__(card)
+        self.setWordWrap(True)
+        self.setTextFormat(Qt.RichText)
+        self.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
+        self.setContentsMargins(8, 4, 8, 8)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.apply_style(card)
+
+    def apply_style(self, card):
+        self.setStyleSheet(f"background: transparent; {get_font_family_css()}")
+        self.setText(
+            f'<p style="font-size:{scale_font_size(16)}px;color:{card._theme["text"]};font-weight:600">'
+            f'👋 {escape(card._welcome_greeting)}</p>'
+            f'<p style="font-size:{scale_font_size(12)}px;color:{card._theme["muted"]}">{_EMPTY_WELCOME_TEXT}</p>'
+        )
+
+
 class MessageCard(SimpleCardWidget):
+    IMAGE_STRIP_MIN_HEIGHT = 86
+
     heightChanged = pyqtSignal(int)
     groupToggleRequested = pyqtSignal()
     deleteRequested = pyqtSignal()
@@ -766,6 +793,8 @@ class MessageCard(SimpleCardWidget):
                 self._identity_header.apply_text_color(self._theme["muted"])
             except RuntimeError:
                 self._identity_header = None
+        if isinstance(self.viewer, _EmptyWelcomeViewer):
+            self.viewer.apply_style(self)
         # 刷新 viewer 主题（注入 CSS 变量 + 失效实例渲染缓存）
         # ⚠️ 顺序必须在 _refresh_viewer_font() 之前：主题变化时先让
         # refresh_theme 清掉 _cached_streaming_html 等实例缓存并注入新 CSS
@@ -1796,6 +1825,8 @@ class MessageCard(SimpleCardWidget):
         走 ``apply_font_size_to_widget`` 的 setFont 覆盖不到；这里显式按当前
         delta 重设（首次构建 + _apply_runtime_ui_settings 字体块都会调用）。
         """
+        if isinstance(getattr(self, "viewer", None), _EmptyWelcomeViewer):
+            self.viewer.apply_style(self)
         fs = scale_font_size(self._WELCOME_TAB_FONT)
         for btn in self._welcome_tab_buttons:
             try:
@@ -1900,6 +1931,15 @@ class MessageCard(SimpleCardWidget):
         # destroyed signal 在 widget 销毁时 emit，释放 UIEventBus 中的悬挂 callback
         self.destroyed.connect(lambda: UIEventBus.get_instance().unsubscribe(EV_WELCOME_TAB_REFRESHED, _on_refresh))
 
+    def _is_builtin_empty_welcome(self, content) -> bool:
+        if self._welcome_mode != "sessions" or not self._welcome_greeting:
+            return False
+        if content != f"### 👋 {self._welcome_greeting}\n\n{_EMPTY_WELCOME_HTML}\n":
+            return False
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        return "sessions" not in UIPluginRegistry.get_instance().get_welcome_tabs()
+
     def _render_welcome_with_body(self, body_html: str):
         """统一的 body 渲染入口：拼接 greeting + 写入 viewer（markdown 路径）
 
@@ -1911,6 +1951,7 @@ class MessageCard(SimpleCardWidget):
         if self.viewer is not None and self._lazy_rendered:
             self.set_content(welcome_md)
         else:
+            self._pending_content = None
             self._pending_welcome_md = welcome_md
 
     def set_welcome_content(
@@ -1944,9 +1985,8 @@ class MessageCard(SimpleCardWidget):
             self._welcome_top,
             self._get_welcome_window_context(),
         )
-        greeting = get_random_greeting()
-        self._welcome_greeting = greeting
-        self._pending_welcome_md = f"### 👋 {greeting}\n\n{body_html}\n"
+        self._welcome_greeting = get_random_greeting()
+        self._render_welcome_with_body(body_html)
 
     def refresh_welcome_data(self, recent_sessions: list, top_by_count: list) -> None:
         """会话数据变更后的轻量刷新：更新列表数据并重渲染 body（保留卡片实例）。
@@ -2007,6 +2047,8 @@ class MessageCard(SimpleCardWidget):
             # stub（__new__ 绕过 __init__）实例：sip 未初始化，getattr 即抛错
             return False
         if viewer is None or not getattr(self, "_lazy_rendered", False):
+            return False
+        if isinstance(viewer, _EmptyWelcomeViewer):
             return False
         if not viewer.isVisible():
             # 后台 tab：与 viewer 可见性门控同语义，切回时整页补渲拿新数据
@@ -2383,7 +2425,7 @@ class MessageCard(SimpleCardWidget):
             self._image_strip_lay.addStretch()
             main = self.layout()
             main.insertWidget(main.indexOf(self._footer_wrap), self._image_strip, 0, Qt.AlignRight)
-        self._image_strip.setMinimumHeight(86)  # 预留图片与布局边距，解码完成时不推移消息
+        self._image_strip.setMinimumHeight(self.IMAGE_STRIP_MIN_HEIGHT)  # 预留图片与布局边距，解码完成时不推移消息
         self._image_strip.show()
         job = AttachmentThumbnails(paths, fallback_content, self._image_strip.devicePixelRatioF() or 1.0)
         self._thumbnail_jobs.add(job)
@@ -2606,6 +2648,8 @@ class MessageCard(SimpleCardWidget):
         if self._streaming:
             return
         self._streaming = True
+        if self.role == "assistant" and getattr(self, "_stream_text_parts", None) is None:
+            self._stream_text_clear()
         # 新一轮开始：清除上一轮的"已完成流式"标记，使本轮重新按流式语义
         # 走展开路径（同 _is_history 的修正，见下方）。
         self._streaming_finished = False
@@ -4003,7 +4047,12 @@ class MessageCard(SimpleCardWidget):
 
     def hideEvent(self, event):
         self._anim_timer.stop()
-        if self._welcome_idle_timer is not None and self.viewer is not None and self._welcome_mode == "sessions":
+        if (
+            self._welcome_idle_timer is not None
+            and self._viewer_async_height
+            and self.viewer is not None
+            and self._welcome_mode == "sessions"
+        ):
             self._welcome_idle_timer.start()
         super().hideEvent(event)
 
@@ -4297,14 +4346,25 @@ class MessageCard(SimpleCardWidget):
             if not self._is_effectively_visible():
                 self._render_deferred = True
                 return
-            # 移除占位符，创建真正的viewer
+            # 本拍移除占位；延迟销毁期间，它的高度不能再计入正文布局。
             for i in reversed(range(self._viewer_layout.count())):
-                item = self._viewer_layout.itemAt(i)
-                if item and item.widget():
-                    item.widget().deleteLater()
+                item = self._viewer_layout.takeAt(i)
+                if item and (placeholder := item.widget()):
+                    placeholder.hide()
+                    placeholder.deleteLater()
 
             # welcome 卡片使用轻量骨架（无 echarts CDN）
             is_welcome = self.role == "welcome"
+            if is_welcome and self._pending_content is None and self._is_builtin_empty_welcome(self._pending_welcome_md):
+                self.viewer = _EmptyWelcomeViewer(self)
+                self._viewer_layout.addWidget(self.viewer)
+                self._content_data = self._pending_welcome_md
+                self._pending_welcome_md = None
+                self._viewer_async_height = False
+                self._lazy_rendered = True
+                self._render_deferred = False
+                self.lazyRenderCompleted.emit()
+                return
             # R2：按内容类型自动选渲染通道 —— 普通对话卡走纯 Qt 渲染器（约 3 MB/卡），
             # 只有内容真需要 WebEngine（echarts / mermaid / 公式 / 图片 / 插件
             # fence）才付 ~40 MB。保守原则：判定不确定 / 流式期间内容不全 →
@@ -4337,6 +4397,10 @@ class MessageCard(SimpleCardWidget):
                 elif self._pending_welcome_md is not None:
                     self.set_content(self._pending_welcome_md)
                     self._pending_welcome_md = None
+                # 原生正文已可布局，此时归还占位高度，避免下一帧把余高分给相邻卡片。
+                self.viewer.show()
+                self._unpin_layout_height()
+                self.layout().activate()
                 self.lazyRenderCompleted.emit()
                 return
             # [池化] 优先复用池中实例：省掉一次 Chromium renderer/上下文初始化
@@ -4348,7 +4412,8 @@ class MessageCard(SimpleCardWidget):
             if pooled is not None:
                 try:
                     pooled._output_mode = self._output_mode
-                    pooled.setParent(self)
+                    # 直接挂到最终布局宿主，避免 WebEngine 先在卡片上显示，再隐藏换父。
+                    pooled.setParent(self._viewer_layout.parentWidget())
                     pooled.setUpdatesEnabled(True)
                     # [白卡修复] 第二次跨顶层 reparent（隐藏宿主 → 本卡）已完成：
                     # 重申透明合成，防 Windows 原生 HWND 迁移后 Chromium 透明丢失
@@ -4357,11 +4422,10 @@ class MessageCard(SimpleCardWidget):
                     # 🛡️ 与 detach_viewer 的 hide() 成对：显式隐藏过的 widget 不会
                     # 随父控件 show() 自动恢复可见，复用时必须显式 show()，
                     # 否则卡片区域是一片空白（viewer 存在但不可见）。
-                    pooled.show()
                     # 高度兜底复位：丢弃上一张卡片钉死的高度（长消息可达数千 px），
                     # 避免骨架就绪前的窗口期显示成"巨高空白卡片"。
-                    pooled.setMinimumHeight(40)
                     pooled.setFixedHeight(40)
+                    pooled.show()
                     # 🐛 复用卡片空白防护：正常路径下 reset_for_reuse 会**保留骨架**
                     # （只清空内容），JS 仍是就绪的，这里无需任何重载 —— 复用成本
                     # 因此只剩一次轻量 DOM 清理（大会话加载时的内存/CPU 关键）。
@@ -4475,6 +4539,18 @@ class MessageCard(SimpleCardWidget):
         if not self._lazy_rendered:
             # 懒渲染阶段，保存内容等待进入可视区域
             self._pending_content = content
+            return
+
+        if self.role == "welcome" and isinstance(self.viewer, _EmptyWelcomeViewer):
+            if self._is_builtin_empty_welcome(rendered):
+                self.viewer.apply_style(self)
+            else:
+                # 会话列表、插件 HTML 和直接设置的自定义正文交回完整网页渲染。
+                # 旧标签留在布局内，等可见时由 ensure_rendered 一并替换。
+                self.viewer = None
+                self._lazy_rendered = False
+                self._pending_content = content
+                self.ensure_rendered()
             return
 
         # 修 #2：用户气泡 viewer 懒加载，首次 set_content 时创建（set_text 前确保存在）
@@ -4636,6 +4712,10 @@ class MessageCard(SimpleCardWidget):
                 return content_to_markdown(content)
 
         return "\n\n".join(part for part in parts if part).strip()
+
+    def append_history_blocks(self, blocks: list) -> None:
+        self._solidify_text_blocks()
+        self.set_content([*ensure_content_blocks(self._content_data), *blocks])
 
     def append_text(self, text: str, immediate_render: bool = True):
         """追加文本内容。
@@ -6834,7 +6914,5 @@ def _render_sessions_body(recent_sessions: list, top_by_count: list, suppress_an
     # 包根元素：软刷新增量替换的稳定锚点（refresh_welcome_data →
     # _refresh_welcome_body_incremental 只换本容器 innerHTML，不整页重建）
     if not (recent_block or top_block):
-        return (
-            '<div id="welcome-sessions-root"><div class="welcome-empty">还没有历史会话，开始第一次对话吧 ✨</div></div>'
-        )
+        return _EMPTY_WELCOME_HTML
     return f'<div id="welcome-sessions-root">{recent_block}{top_block}</div>'

@@ -1,0 +1,171 @@
+"""Windows 真窗口滚动回放。设置 DRIFOX_SCROLL_CAPTURE=1 并显式运行本文件。
+
+可用 DRIFOX_UI_RENDER_BACKEND=hardware / software 选择隔离进程的渲染配置。
+"""
+
+import os
+import sys
+import threading
+import time
+import zlib
+
+import pytest
+from PyQt5.QtCore import QEventLoop, QObject, QPoint, QPointF, Qt, QThread, QTimer, pyqtSignal
+from PyQt5.QtGui import QWheelEvent
+from PyQt5.QtWidgets import QApplication
+
+pytestmark = [
+    pytest.mark.perf,
+    pytest.mark.skipif(
+        sys.platform != "win32" or os.environ.get("DRIFOX_SCROLL_CAPTURE") != "1",
+        reason="需要手动启用 Windows 桌面窗口合成采样",
+    ),
+]
+
+
+class _WheelInput(QObject):
+    tick = pyqtSignal(float, int)
+
+
+def _percentiles(samples):
+    ordered = sorted(samples)
+    return [round(ordered[round(q * (len(ordered) - 1))], 2) for q in (0.5, 0.95, 0.99, 1.0)]
+
+
+def test_history_scroll_frame_pacing(ui_app, qtbot):
+    screen = QApplication.primaryScreen()
+    if screen is None or QApplication.platformName() != "windows":
+        pytest.skip("窗口合成采样需要 Windows 原生 Qt 平台")
+    capture_module = pytest.importorskip("windows_capture")
+    window = ui_app["tm"]
+    chat = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    manager = chat.session_manager
+    session = manager.create_new_session()
+    for i in range(80):
+        session.messages.extend(
+            [
+                {"role": "user", "content": f"Question {i}: explain section {i}."},
+                {
+                    "role": "assistant",
+                    "content": f"## Section {i}\n\n"
+                    + "Continuous scrolling / 渲染、布局与滚动距离。 " * 18
+                    + f"\n\n- Entry {i}\n- End",
+                },
+            ]
+        )
+    manager.set_current_session(session)
+    chat._display_current_session()
+    old_geometry = window.saveGeometry()
+    try:
+        window.showNormal()
+        window.resize(1180, 760)
+        window.move(screen.availableGeometry().topLeft())
+        window.raise_()
+        qtbot.waitUntil(lambda: not chat._loading_session and not chat._pending_lazy_cards, timeout=30000)
+        qtbot.wait(3000)
+        _capture_scroll(window, chat, capture_module.WindowsCapture, qtbot)
+    finally:
+        window.restoreGeometry(old_geometry)
+
+
+def _capture_scroll(window, chat, capture_type, qtbot):
+    viewport = chat.chat_scroll_area.viewport()
+    center = QPointF(viewport.rect().center())
+    global_center = QPointF(viewport.mapToGlobal(center.toPoint()))
+    corner = viewport.mapTo(window, QPoint())
+    # 只取本测试窗口正文内部，归一化坐标适配实际捕获像素的 DPI。
+    left = (corner.x() + viewport.width() * 0.05) / window.width()
+    right = (corner.x() + viewport.width() * 0.95) / window.width()
+    top = (corner.y() + viewport.height() * 0.06) / window.height()
+    bottom = (corner.y() + viewport.height() * 0.94) / window.height()
+    frames = []
+    capture = capture_type(window_hwnd=int(window.winId()), cursor_capture=False, minimum_update_interval=0)
+
+    @capture.event
+    def on_frame_arrived(frame, control):
+        pixels = frame.frame_buffer[
+            int(top * frame.height) : int(bottom * frame.height) : 8,
+            int(left * frame.width) : int(right * frame.width) : 8,
+            :3,
+        ]
+        frames.append((time.perf_counter(), frame.timespan, zlib.crc32(pixels.tobytes())))
+
+    @capture.event
+    def on_closed():
+        pass
+
+    source = _WheelInput()
+    latencies = []
+    distance = 0
+    bar = chat.chat_scroll_area.verticalScrollBar()
+
+    # 在 GUI 线程连接槽，后台投递通过 Qt 的自动队列连接到达此线程。
+    loop = QEventLoop()
+
+    def wheel(due, index):
+        nonlocal distance
+        if index == 0:
+            assert QThread.currentThread() == viewport.thread()
+        latencies.append((time.perf_counter() - due) * 1000)
+        delta = 25 if index < 470 or index > 720 else -25
+        event = QWheelEvent(
+            center,
+            global_center,
+            QPoint(0, delta),
+            QPoint(),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.ScrollUpdate,
+            False,
+        )
+        old = bar.value()
+        QApplication.sendEvent(viewport, event)
+        distance += abs(bar.value() - old)
+        if index == 959:
+            loop.quit()
+
+    source.tick.connect(wheel)
+    stopped = threading.Event()
+    controller = capture.start_free_threaded()
+    start = time.perf_counter() + 0.8
+
+    def replay():
+        for index in range(960):
+            due = start + index / 120
+            time.sleep(max(0, due - time.perf_counter()))
+            if stopped.is_set():
+                return
+            source.tick.emit(due, index)
+
+    worker = threading.Thread(target=replay)
+    # 用真实事件循环等待输入，避免测试框架的轮询间隔进入帧时间。
+    timeout = QTimer()
+    timeout.setSingleShot(True)
+    timeout.timeout.connect(loop.quit)
+    try:
+        worker.start()
+        timeout.start(30000)
+        loop.exec_()
+        qtbot.wait(400)
+    finally:
+        timeout.stop()
+        stopped.set()
+        if worker.ident is not None:
+            worker.join()
+        controller.stop()
+
+    assert len(latencies) == 960 and distance > 0
+    samples = [(stamp, checksum) for received, stamp, checksum in frames if start + 0.1 < received < start + 7.95]
+    changed = [stamp for i, (stamp, checksum) in enumerate(samples) if i == 0 or checksum != samples[i - 1][1]]
+    assert len(changed) >= 2, "未采到正文画面的连续变化"
+    intervals = [(b - a) / 10000 for a, b in zip(changed, changed[1:])]
+    from app.utils.render_env import describe_applied
+
+    print(
+        f"渲染后端 {describe_applied()['backend']}，输入排队 ms (p50/p95/p99/max) {_percentiles(latencies)}，位移 {distance} px"
+    )
+    print(
+        f"合成帧间隔 ms {_percentiles(intervals)}, >33.4 ms {sum(ms > 33.4 for ms in intervals)}, "
+        f"正文变化帧 {len(changed)}/{len(samples)}"
+    )

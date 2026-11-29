@@ -210,7 +210,7 @@ class _FastWheelFilter(QObject):
         # 宿主注册的输入回调：install_fast_wheel 可能晚于注册（两处构建分支
         # 装配顺序不同），故安装时也要从 area 上回读一次。
         self._input_hook = getattr(area, _INPUT_HOOK_ATTR, None)
-        self._stamps: deque = deque()
+        self._stamps: deque | None = None
         self._step_ratio = _DEFAULT_STEP_RATIO
         self._window_ms = _DEFAULT_ACCEL_WINDOW_MS
         self._stamp_cap = _DEFAULT_ACCEL_STAMP_CAP
@@ -230,6 +230,7 @@ class _FastWheelFilter(QObject):
         self._last_set: int | None = None
         # 细分 angleDelta（无 pixelDelta 的平台）的像素折算残差
         self._frac = 0.0
+        self._frac_vertical = True
 
     def eventFilter(self, obj, event):  # noqa: N802 - Qt 回调
         if event.type() != QEvent.Wheel:
@@ -278,32 +279,37 @@ class _FastWheelFilter(QObject):
         if not delta:
             return False
 
+        bar = vbar if dy else hbar
+        if not _can_step(bar, -delta):
+            self._frac = 0.0
+            return False
+
         # ② 无 pixelDelta 的细分滚轮：按角度折算像素并保留小数残差，
         #    不交给 Qt 的整格累积量化（那正是「滚了没反应」的源头）。
         if abs(delta) % _WHEEL_NOTCH != 0:
-            bar = vbar if dy else hbar
+            if self._frac_vertical != bool(dy):
+                self._frac = 0.0
+                self._frac_vertical = bool(dy)
             lines = QApplication.wheelScrollLines()
             if lines <= 0:
                 lines = 3
             step_px = max(1, bar.singleStep()) * lines
             move = -self._accumulate_angle(delta, step_px)
-            if move and _can_step(bar, move):
+            if move:
                 mark_scroll_activity()
                 bar.setValue(bar.value() + move)
             event.accept()  # 本区接管（含残差不足 1px 的拍），不再外溢
             return True
 
-        bar = vbar if dy else hbar
-        if not _can_step(bar, -delta):
-            return False
-
-        now = time.monotonic() * 1000.0
-        stamps = self._stamps
-        stamps.append(now)
-        while stamps and now - stamps[0] > self._window_ms:
-            stamps.popleft()
-        # 与 qfw 同构：窗口内滚轮越密，越接近 2 倍距离（默认关，见 _accel）
-        accel_ratio = min(len(stamps) / self._stamp_cap, 1.0) if self._accel else 0.0
+        accel_ratio = 0.0
+        if self._accel:
+            if self._stamps is None:
+                self._stamps = deque(maxlen=self._stamp_cap)
+            now = time.monotonic() * 1000.0
+            self._stamps.append(now)
+            while self._stamps and now - self._stamps[0] > self._window_ms:
+                self._stamps.popleft()
+            accel_ratio = len(self._stamps) / self._stamp_cap
 
         lines = QApplication.wheelScrollLines()
         if lines <= 0:  # -1 = 系统未设，取 Windows 默认 3 行

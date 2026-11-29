@@ -223,7 +223,6 @@ _hidden_imports = [
 # 不打进主程序，运行时靠插件 sys.path 注入加载
 _exclude_modules = [
     "codegraph",
-    "click",
     "pynput",
     "mss",
     "six",
