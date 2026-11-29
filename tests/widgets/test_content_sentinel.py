@@ -168,6 +168,7 @@ class TestContentSentinel:
     """白屏自愈触发逻辑（读 page 的 _dom_text_len）"""
 
     def _arm(self, viewer):
+        viewer.isVisible = MagicMock(return_value=True)
         viewer._streaming = True
         viewer._is_js_ready = True
         viewer._markdown_text = "x" * 5000
@@ -182,6 +183,13 @@ class TestContentSentinel:
         assert viewer._schedule_render.called
         kwargs = viewer._schedule_render.call_args.kwargs or viewer._schedule_render.call_args[1]
         assert kwargs.get("immediate") is True
+
+    def test_hidden_blank_content_defers_full_render(self, viewer):
+        self._arm(viewer)
+        viewer.isVisible.return_value = False
+        viewer._content_sentinel_check()
+        assert viewer._render_deferred
+        viewer._schedule_render.assert_not_called()
 
     def test_cooldown_suppresses_repeat(self, viewer):
         self._arm(viewer)

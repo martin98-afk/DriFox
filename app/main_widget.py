@@ -1132,11 +1132,8 @@ class OpenAIChatToolWindow(ToolWindow):
     # [PERF] 重载上下文快照后台化桥接（P1）：_restore_meta_from_batch 首算
     # 移出主线程，gen/sid 双校验回填缓存后补刷可见 assistant 卡
     _reload_ctx_ready = pyqtSignal(int, str, object, str)
-    # [E14] 历史会话读链后台化桥接：gen, sid, messages, pending_idxs, error。
-    # 首帧回包（blob + 首屏 extras 已 merge）；pending 为未补载哨兵消息 idx。
-    _history_load_ready = pyqtSignal(int, str, object, object, str)
-    # [E14] 剩余 extras 批次后台补载完成：gen, sid（校验后清 pending 渲染守卫）
-    _extras_batch_ready = pyqtSignal(int, str)
+    # 冷打开在后台读完正文和工具附加字段，一次交给主线程。
+    _history_load_ready = pyqtSignal(object, object)
     _interrupt_complete = pyqtSignal(object)  # 中断完成后主线程回调
     # [T4-4] diff 统计后台计算结果回主线程：tool_call_id, stats(dict|None)
     _diff_stats_ready = pyqtSignal(str, object)
@@ -1518,11 +1515,9 @@ class OpenAIChatToolWindow(ToolWindow):
         # 上下文占用快照桥接：快照后台线程 → 主线程画圆环（A 优化）
         self._ctx_usage_ready.connect(self._on_ctx_usage_ready)
         self._reload_ctx_ready.connect(self._on_reload_ctx_ready)
-        # [E14] 历史会话读链后台化桥接：首帧回包建卡 + 批次补载完成清守卫
+
         self._history_load_ready.connect(self._on_history_load_ready)
-        self._extras_batch_ready.connect(self._on_extras_batch_ready)
-        self._history_load_gen = 0  # [E14] 连切代际：递增使旧读链回包失效
-        self._extras_pending_idxs: list = []  # [E14] 未补载哨兵消息 idx（非空时推迟向上翻页）
+        self._pending_history_load = None
         # 线程安全桥接：中断完成后回到主线程保存会话
         self._interrupt_complete.connect(self._on_finalize_complete)
         # [T4-4] diff 统计后台计算完成 → 主线程校验卡片存活后落数字
@@ -12414,6 +12409,7 @@ class OpenAIChatToolWindow(ToolWindow):
                     return
             # TabManagerWindow 未就绪则降级原行为（原地停流新建）
 
+        self._pending_history_load = None
         # 🛡️ 失效欢迎卡片缓存（必须在 _clear_chat_area 之前同步执行，
         # 避免 sip.isdeleted 竞态导致 _show_initial_welcome 命中旧缓存）。
         # 缓存内容依赖 _current_project/_current_agent，新建会话时这两个字段
@@ -12577,6 +12573,7 @@ class OpenAIChatToolWindow(ToolWindow):
             logger.debug(f"[Memory] 已释放 {released} 个非活跃会话的消息数据")
 
     def _display_current_session(self, *, history_first_paint: bool = False):
+        self._pending_history_load = None
         # 会话切换：撤销条目绑定在具体 session 上，跨会话一律失效
         # （本方法是所有会话加载路径的汇聚点，在此兜底即可覆盖全部调用方）
         self._clear_undo_store_for_session_switch()
@@ -13436,11 +13433,6 @@ class OpenAIChatToolWindow(ToolWindow):
     def _load_more_history_batches(self):
         if self._is_loading_history_batches or not self._has_more_history_batches():
             return
-        # [E14] extras 批次补载未完成：推迟本次翻页（后台毫秒级完成，滚轮继续
-        # 触发自愈）——防止渲染到未补载字段的历史批（R1 红线：不静默丢字段渲染）。
-        if getattr(self, "_extras_pending_idxs", None):
-            return
-
         scroll_bar = self.chat_scroll_area.verticalScrollBar()
         previous_height = self.chat_container.sizeHint().height()
 
@@ -17814,6 +17806,7 @@ class OpenAIChatToolWindow(ToolWindow):
         if not session_id:
             return
 
+        self._pending_history_load = None
         # [首屏一次显示] 用户已点开别的会话：上一轮等待（遮罩）立即作废。
         # 冷打开读链是异步的（_kick_load_history_messages），若等它回包后的
         # _display_current_session 才取消，旧遮罩会多挂一段且可能揭示错会话。
@@ -17870,133 +17863,56 @@ class OpenAIChatToolWindow(ToolWindow):
         _cleanup_global_lru_caches()
 
         # 通过 session_id 获取会话消息，确保即使列表顺序变化也能加载正确的会话
-        # [E14] 读链后台化：内存命中（[I8] 同语义，公开 API 判定）同步走原路径；
-        # 冷打开（blob 读 + extras 首屏载 ~62ms@16K）移后台线程，gen/sid 双校验
-        # 回主线程建卡——连切时旧回包被 gen 校验丢弃（对齐 _reload_ctx 先例）。
+        # 短会话内存命中可即时显示。上千轮即使已经在内存，规范化也会阻塞输入。
         cached_msgs = self.history_manager.peek_session_messages(session_id)
-        if cached_msgs is not None:
-            self._apply_loaded_history(session_record, session_id, cached_msgs)
+        if cached_msgs is not None and len(cached_msgs) < 2000:
+            title = session_record.get("title") or session_record.get("name") or "历史对话"
+            restored = create_session_from_record(session_record, cached_msgs, title)
+            self._apply_loaded_history(session_record, restored)
             return
         self._kick_load_history_messages(session_record, session_id)
 
     def _kick_load_history_messages(self, session_record: Dict, session_id: str) -> None:
-        """[E14] 冷打开读链后台化：blob + 首屏 extras（懒 merge）后台载，回包建卡。
+        """后台读取完整快照，规范化后回主线程创建控件。"""
+        from app.core.conversation.backend import get_session_storage
 
-        gen 递增使旧回包失效（连切竞态防线，对齐 _reload_ctx 先例）；后台只读
-        存储与纯函数，禁碰 UI 对象；首屏 = 尾部 48 条内的哨兵消息（近似首屏
-        12 批所需，向上翻页守卫兜底精确性）；剩余哨兵 idx 分批补载完成后发
-        _extras_batch_ready 清守卫。record 经 _pending_history_record 暂存，
-        回调 gen 校验通过后消费（连切覆盖语义已论证安全）。
-        """
-        self._history_load_gen = getattr(self, "_history_load_gen", 0) + 1
-        gen = self._history_load_gen
-        self._extras_pending_idxs = []
-        self._pending_history_record = session_record
-        from app.core.conversation.backend import get_session_storage as _gss
+        request = self._pending_history_load = object()
+        history = self.history_manager
 
-        def _task():
+        def read():
+            # 历史列表只持元数据；完整记录由此次打开持有，工具参数和思考一并恢复。
             try:
-                store = _gss()
-                msgs, pending = store.get_messages_with_lazy_extras(session_id, [])
-                tail = max(0, len(msgs) - 48)
-                first = [i for i in pending if i >= tail]
-                if first:
-                    extras = store.load_msg_extras(session_id, first)
-                    if extras:
-                        from app.core.store.session_repository import merge_extras_into
+                record = history.get_session_by_session_id(session_id, cache_messages=False)
+            except AttributeError:
+                record = None
+            if not record or not record.get("messages"):
+                # 只实现基础存储契约的插件通过 get 提供完整记录。
+                record = get_session_storage().get(session_id)
+                if not record or not record.get("messages"):
+                    return None
+            metadata = {**session_record, **record}
+            messages = metadata.pop("messages")
+            title = metadata.get("title") or metadata.get("name") or "历史对话"
+            return metadata, create_session_from_record(metadata, messages, title)
 
-                        merge_extras_into(msgs, extras)
-                    pending = [i for i in pending if i not in set(first)]
-            except Exception as e:  # noqa: BLE001 — 后台异常回主线程统一降级
-                try:
-                    self._history_load_ready.emit(gen, session_id, None, [], str(e))
-                except RuntimeError:
-                    pass
-                return
-            try:
-                self._history_load_ready.emit(gen, session_id, msgs, pending, "")
-            except RuntimeError:
-                pass
-            # 剩余哨兵 idx 后台分批补载（每批 200）：完成后清渲染守卫
-            while pending:
-                batch = pending[:200]
-                pending = pending[200:]
-                try:
-                    extras = store.load_msg_extras(session_id, batch)
-                    if extras:
-                        from app.core.store.session_repository import merge_extras_into
+        def ready(result, error):
+            if error:
+                logger.warning(f"[History] 后台读取会话失败 {session_id}: {error}")
+            self._history_load_ready.emit(request, result)
 
-                        merge_extras_into(msgs, extras)
-                except Exception:  # noqa: BLE001 — 单批失败不拖垮后续批次
-                    break
-            try:
-                self._extras_batch_ready.emit(gen, session_id)
-            except RuntimeError:
-                pass
+        self._gen_thread_pool.start(_CtxUsageSnapshotTask(read, ready))
 
-        self._gen_thread_pool.start(_CtxUsageSnapshotTask(_task, lambda result, error="": None))
-
-    def _on_history_load_ready(self, gen: int, sid: str, messages, pending, error: str):
-        """[E14] 后台读链首帧落地：gen/sid 双校验 → 建卡（原同步路径逻辑原样）。"""
-        if getattr(self, "_is_destroyed", False):
+    def _on_history_load_ready(self, request, result):
+        if self._is_destroyed or request is not self._pending_history_load:
             return
-        self._extras_pending_idxs = list(pending or [])
-        if gen != getattr(self, "_history_load_gen", 0):
-            return  # 连切：旧读链回包丢弃
-        session = self.session_manager.get_current_session() if self.session_manager else None
-        cur_sid = getattr(session, "session_id", None) if session else None
-        if sid != cur_sid:
-            return
-        session_record = getattr(self, "_pending_history_record", None) or {}
-        if error or not messages:
-            # 降级：读链失败回退 history_manager 同步路径（与旧行为等价）
-            fallback = self.history_manager.get_session_messages(sid) if self.history_manager else None
-            if not fallback:
-                return
-            messages = fallback
-        self._apply_loaded_history(session_record, sid, messages)
+        self._pending_history_load = None
+        if result is not None:
+            self._apply_loaded_history(*result)
 
-    def _on_extras_batch_ready(self, gen: int, sid: str):
-        """[E14] 剩余 extras 批次补载完成：校验后清渲染守卫（恢复向上翻页）。"""
-        if getattr(self, "_is_destroyed", False):
-            return
-        if gen != getattr(self, "_history_load_gen", 0):
-            return
-        self._extras_pending_idxs = []
-
-    def _sync_flush_pending_extras(self) -> None:
-        """[E16 C2] 发送前同步补载剩余 extras 哨兵行（pending 毫秒级，宁等勿缺）。
-
-        E14 后台分批补载的兜底同步路径：pending 非空时按 idxs 定向查询并
-        merge 进当前会话消息（主线程一次小查询），随后清 pending。补载失败
-        （DB 异常）保留 pending 并告警——放行发送但留痕，不静默。"""
-        idxs = list(getattr(self, "_extras_pending_idxs", None) or [])
-        if not idxs:
-            return
-        session = self.session_manager.get_current_session() if self.session_manager else None
-        sid = getattr(session, "session_id", None) if session else None
-        if not sid:
-            return
-        try:
-            from app.core.conversation.backend import get_session_storage
-
-            extras = get_session_storage().load_msg_extras(sid, idxs)
-            if extras:
-                from app.core.store.session_repository import merge_extras_into
-
-                merge_extras_into(session.messages, extras)
-            self._extras_pending_idxs = []
-        except Exception:
-            logger.warning("[MainWidget] 发送前 extras 同步补载失败（放行发送，pending 保留）", exc_info=True)
-
-    def _apply_loaded_history(self, session_record: Dict, session_id: str, messages):
-        """[E14] 历史会话建卡（自原 _load_session_from_record 尾段原样提取）。"""
-        if not messages:
-            return
-        title = session_record.get("title") or session_record.get("name") or "历史对话"
-
-        # 使用辅助函数创建会话
-        restored = create_session_from_record(session_record, messages, title)
+    def _apply_loaded_history(self, session_record: Dict, restored):
+        """在主线程切换会话并恢复首屏。"""
+        session_id, title = restored.session_id, restored.name
+        messages = restored.messages
 
         # 使用辅助函数初始化
         init_after_loading_session(self, restored, session_id, title, self.backend)
@@ -21828,9 +21744,13 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def _on_scroll_slider_pressed(self) -> None:
         # 拖动期间 value 持续变化且时长不可控，按长窗口续期（松手后收回 600ms）
+        self.__dict__.pop("_thumb_drag_range", None)
         self._thumb_dragging = True
         self._mark_user_scroll_input(hold_ms=10_000)
         self._prepare_history_drag_range()
+        if self.__dict__.get("_history_drag_full"):
+            bar = self.chat_scroll_area.verticalScrollBar()
+            self._thumb_drag_range = (bar.minimum(), bar.maximum())
 
     def _prepare_history_drag_range(self):
         """把尚未分页的前缀纳入滑块行程，跨越的消息共用占位，不逐条建卡。"""
@@ -21928,6 +21848,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def _on_scroll_slider_released(self) -> None:
         self._thumb_dragging = False
+        self.__dict__.pop("_thumb_drag_range", None)
         self._mark_user_scroll_input()
         bar = self.chat_scroll_area.verticalScrollBar()
         if self._batch_placeholders and 0 < bar.value() and not self._is_view_at_bottom():
@@ -21944,6 +21865,18 @@ class OpenAIChatToolWindow(ToolWindow):
         时不空跑。程序预抬 setMaximum 同样触发本 handler，靠 follow 守卫 +
         landed setValue 幂等兑底；实测空转显著则再加节流。
         """
+        if self.__dict__.get("_thumb_dragging"):
+            previous = self.__dict__.get("_thumb_drag_range")
+            if previous is not None:
+                self._thumb_drag_range = (_mn, _mx)
+                old_min, old_max = previous
+                if old_max > old_min:
+                    # Qt 先发 rangeChanged 再钳 value。按住长历史的滑块时保持轨道位置。
+                    bar = self.chat_scroll_area.verticalScrollBar()
+                    fraction = (bar.sliderPosition() - old_min) / (old_max - old_min)
+                    with self._programmatic_scroll():
+                        bar.setValue(round(_mn + fraction * (_mx - _mn)))
+            return
         if self.__dict__.get("_viewport_reading_anchor"):
             self._restore_reading_offset()
         else:
@@ -22763,12 +22696,8 @@ class OpenAIChatToolWindow(ToolWindow):
         if _hook_ev is not None and not _hook_ev.wait(15):
             logger.warning("[R5] SessionStart hook 注入超时 15s，放行发送（本次可能缺注入上下文）")
 
-        # [E16 C2] extras 批次补载未完成的毫秒窗口内发送：上下文投影会缺字段
-        # （向上翻页有 _extras_pending_idxs 守卫，发送链没有）。同步补载剩余
-        # 哨兵行（毫秒级小查询，对齐上方 R5 同步等待先例）——红线：发送不得
-        # 静默缺字段；补载失败放行发送但留痕告警。
-        if getattr(self, "_extras_pending_idxs", None):
-            self._sync_flush_pending_extras()
+        # 用户已选择在当前会话发送，迟到的历史读取不得再切走。
+        self._pending_history_load = None
 
         from PyQt5.QtCore import QTimer  # 推迟 send_message 用
 

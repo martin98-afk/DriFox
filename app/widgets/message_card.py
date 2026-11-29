@@ -4409,6 +4409,7 @@ class MessageCard(SimpleCardWidget):
                     # 高度兜底复位：丢弃上一张卡片钉死的高度（长消息可达数千 px），
                     # 避免骨架就绪前的窗口期显示成"巨高空白卡片"。
                     pooled.setFixedHeight(40)
+                    pooled.resume_geometry_after_reuse()
                     pooled.show()
                     # 🐛 复用卡片空白防护：正常路径下 reset_for_reuse 会**保留骨架**
                     # （只清空内容），JS 仍是就绪的，这里无需任何重载 —— 复用成本

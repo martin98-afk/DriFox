@@ -1193,6 +1193,7 @@ class CodeWebViewer(QWebEngineView):
         # 在几何未达期间用 runJavaScript 直读 body 几何（不经 console 链），
         # 拿到一次即停；20 次上限防极端死循环。流式卡 console 链活跃时轮询
         # 首拍即命中，成本可忽略。
+        self._geom_cycle = object()
         self._geom_poll_count = 0
         self._geom_poll_timer = QTimer(self)
         self._geom_poll_timer.setInterval(300)
@@ -1886,10 +1887,13 @@ class CodeWebViewer(QWebEngineView):
         self._body_scroll_top = 0
         self._body_geom_valid = False
         self._inner_scrollable = None
-        # [WHEEL-ARM] 几何轮询随新内容周期重启：console 回报链对新内容可能
-        # 再次不达（历史 bare 路径），不能沿用上一周期"到达即停"的旧状态。
+        # 新卡取用时再启动兜底测量，避免空页的边界数据进入新卡。
+        self._geom_cycle = None
         self._geom_poll_count = 0
-        self._geom_poll_timer.start()
+        self._geom_poll_timer.stop()
+        self._geom_sync_last_ts = 0.0
+        self._wheel_inner_armed = False
+        self._user_reading_inside = False
         # 🐛 内容态必须一并清：_markdown_text / _cached_streaming_html 若残留，
         # 复用后 _on_js_ready 会拿旧文本立即渲染一次（与新卡片内容无关），
         # 多一次全量渲染 = 多一份内存与主线程开销（大会话加载时逐卡叠加）。
@@ -2026,7 +2030,8 @@ class CodeWebViewer(QWebEngineView):
 
         宿主（MessageCard / main_widget）经 is_user_reading_inside() 查询。
         """
-        self._user_reading_inside = reading
+        if self._geom_cycle is not None:
+            self._user_reading_inside = reading
 
     def _on_group_height_reported(self, h):
         self._on_height_reported(h, group_motion=True)
@@ -2425,6 +2430,8 @@ class CodeWebViewer(QWebEngineView):
         而 Qt 侧的 page().scrollPosition()/contentsSize() 是文档级指标，
         在 body-scroller 架构下恒为 0 / 不含 body 内部溢出，不能作为判据。
         """
+        if self._geom_cycle is None:
+            return
         self._document_height = scroll_height
         self._body_scroll_top = scroll_top
         self._body_client_height = client_height
@@ -2448,11 +2455,7 @@ class CodeWebViewer(QWebEngineView):
         if self._geom_poll_count > 20:
             self._geom_poll_timer.stop()
             return
-        try:
-            self.page().runJavaScript(_BODY_GEOM_READ_JS, self._on_geom_poll_result)
-        except RuntimeError:
-            # page 已销毁（viewer 回收/关闭）：停止轮询
-            self._geom_poll_timer.stop()
+        self._request_body_geometry()
 
     def _schedule_geometry_sync(self):
         """[WHEEL-ARM] 事件驱动几何校准：armed 放行前异步拉一次真实几何。
@@ -2467,10 +2470,27 @@ class CodeWebViewer(QWebEngineView):
         if now - self._geom_sync_last_ts < 0.15:
             return
         self._geom_sync_last_ts = now
+        self._request_body_geometry()
+
+    def resume_geometry_after_reuse(self):
+        self._geom_cycle = object()
+        self.page()._last_card_reading = False
+        self._geom_poll_timer.start()
+
+    def _request_body_geometry(self):
+        cycle = self._geom_cycle
+        if cycle is None:
+            return
+
+        def received(result):
+            if not sip.isdeleted(self) and cycle is self._geom_cycle:
+                self._on_geom_poll_result(result)
+
         try:
-            self.page().runJavaScript(_BODY_GEOM_READ_JS, self._on_geom_poll_result)
+            self.page().runJavaScript(_BODY_GEOM_READ_JS, received)
         except RuntimeError:
-            pass
+            if not sip.isdeleted(self):
+                self._geom_poll_timer.stop()
 
     def _on_geom_poll_result(self, result):
         if not result:
@@ -2495,7 +2515,7 @@ class CodeWebViewer(QWebEngineView):
 
         只在翻转时写，避免高频回传里重复赋值（reportHeight 流式期间每周期多次）。
         """
-        if self._inner_scrollable is not scrollable:
+        if self._geom_cycle is not None and self._inner_scrollable is not scrollable:
             self._inner_scrollable = scrollable
 
     def _inner_scroll_range(self) -> tuple:
@@ -2538,9 +2558,13 @@ class CodeWebViewer(QWebEngineView):
         try:
             if getattr(self, "_streaming", False):
                 return
-            from PyQt5.QtCore import QTimer
-
-            QTimer.singleShot(self._PAGE_FREEZE_DELAY_MS, self._freeze_page_if_hidden)
+            timer = self.__dict__.get("_page_freeze_timer")
+            if timer is None:
+                timer = self._page_freeze_timer = QTimer(self)
+                timer.setSingleShot(True)
+                timer.setTimerType(Qt.PreciseTimer)
+                timer.timeout.connect(self._freeze_page_if_hidden)
+            timer.start(self._PAGE_FREEZE_DELAY_MS)
         except Exception:
             pass
 
@@ -2577,6 +2601,9 @@ class CodeWebViewer(QWebEngineView):
         调度机制补渲，保证流式输出/工具结果的最终完整性。
         """
         super().showEvent(event)
+        timer = self.__dict__.get("_page_freeze_timer")
+        if timer is not None:
+            timer.stop()
         # [MEM] 先解冻再补渲：Frozen 页面上 runJavaScript 会被挂起
         self._thaw_page_if_frozen()
         # 🛡️ 首帧透明（2026-11-13 白底卡）：池化复用 / tab 切回 / 隐藏期尺寸
@@ -12148,11 +12175,15 @@ class CodeWebViewer(QWebEngineView):
         self._render_inflight = False
 
         # 停止所有定时器
+        self._geom_cycle = None
         timers_to_stop = [
             self._render_timer,
             self._resize_unlock_timer,
             self._geom_poll_timer,
         ]
+        freeze = self.__dict__.get("_page_freeze_timer")
+        if freeze is not None:
+            freeze.stop()
         _tail_settle = self.__dict__.get("_v2_tail_settle_timer")
         if _tail_settle is not None:
             timers_to_stop.append(_tail_settle)

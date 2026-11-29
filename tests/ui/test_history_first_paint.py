@@ -318,6 +318,56 @@ def test_first_paint_short_session(ui_app, qtbot):
     assert bar.value() > previous + 100
 
 
+@pytest.mark.parametrize("newer_is_cached", [False, True])
+def test_cold_history_switch_keeps_last_selection(ui_app, qtbot, monkeypatch, newer_is_cached):
+    from threading import Event, get_ident
+
+    chat = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    history = chat.history_manager
+    messages = _make_messages(60, False)
+    messages[1]["reasoning_content"] = "历史思考"
+    messages.insert(2, {
+        "role": "tool", "tool_call_id": "archived", "name": "read",
+        "arguments": {"path": "历史.txt"}, "diff": "旧差异", "content": "工具结果",
+    })
+    first = _seed_history(chat, _make_messages(4, False), "delayed-read")
+    newer = _seed_history(chat, messages, "selected-read")
+    history._cached_session_record(first).pop("messages")
+    if not newer_is_cached:
+        history._cached_session_record(newer).pop("messages")
+    assert history.peek_session_messages(first) is None
+    assert bool(history.peek_session_messages(newer)) == newer_is_cached
+
+    entered, release = Event(), Event()
+    read = history.get_session_by_session_id
+    main_thread = get_ident()
+
+    def delayed(sid, **kwargs):
+        if sid == first and get_ident() != main_thread:
+            entered.set()
+            assert release.wait(10)
+        return read(sid, **kwargs)
+
+    monkeypatch.setattr(history, "get_session_by_session_id", delayed)
+    try:
+        chat._load_session_from_record({"session_id": first})
+        qtbot.waitUntil(entered.is_set, timeout=5000)
+        chat._load_session_from_record({"session_id": newer, "title": "selected-read"})
+        qtbot.waitUntil(lambda: chat.session_manager.get_current_session().session_id == newer, timeout=8000)
+        with qtbot.waitSignal(chat._history_load_ready, timeout=5000):
+            release.set()
+        current = chat.session_manager.get_current_session()
+        assert current.session_id == newer
+        assert current.messages[1]["reasoning_content"] == "历史思考"
+        assert current.messages[2]["arguments"] == {"path": "历史.txt"}
+        assert current.messages[2]["diff"] == "旧差异"
+        if not newer_is_cached:
+            assert history.peek_session_messages(newer) is None
+    finally:
+        release.set()
+
+
 def test_first_paint_long_session(ui_app, qtbot):
     """长会话：24 轮长回复，屏外卡片落高不得带动可见区跳动。"""
     _run_case(ui_app, qtbot, rounds=24, long_text=True, name="long")
@@ -584,6 +634,45 @@ def test_long_history_scrollbar_drag_reaches_first_round(ui_app, qtbot, settled_
             qtbot.waitUntil(restored, timeout=10000)
         else:
             assert bar.value() == 0 and visible[0]["idx"] == 0
+
+
+def test_held_history_thumb_stays_under_pointer_on_relayout(ui_app, qtbot):
+    from PyQt5.QtCore import QEvent, Qt
+
+    mw = ui_app["chat_window"]
+    _reset_to_empty_session(mw)
+    sid = _seed_history(mw, _make_messages(600, True), "thumb-range-change")
+    mw._switch_to_session_by_id(sid)
+    bar = mw.chat_scroll_area.verticalScrollBar()
+    qtbot.waitUntil(lambda: not mw._loading_session and mw._history_drag_full and bar.maximum() > 0)
+    old_card = mw._batch_cards[-1][0]
+    qtbot.waitUntil(old_card.is_layout_height_settled, timeout=10000)
+    limits = old_card.minimumHeight(), old_card.maximumHeight()
+    start = _slider_rect(bar).center()
+    grip = QPoint(start.x(), bar.height() * 3 // 4)
+    _slider_event(bar, QEvent.MouseButtonPress, start, Qt.LeftButton, Qt.LeftButton)
+    try:
+        _slider_event(bar, QEvent.MouseMove, grip, Qt.NoButton, Qt.LeftButton)
+        assert bar.isSliderDown() and abs(_slider_rect(bar).center().y() - grip.y()) <= 3
+        before = bar.maximum()
+        # 屏外长回复异步落高/折叠；期间不再移动鼠标，增长和收缩都要保持握点。
+        old_card.setFixedHeight(old_card.height() + 12000)
+        qtbot.waitUntil(lambda: bar.maximum() > before + 10000)
+        assert abs(_slider_rect(bar).center().y() - grip.y()) <= 3
+        old_card.setMinimumHeight(limits[0])
+        old_card.setMaximumHeight(limits[1])
+        qtbot.waitUntil(lambda: bar.maximum() < before + 2000)
+        assert abs(_slider_rect(bar).center().y() - grip.y()) <= 3
+    finally:
+        _slider_event(bar, QEvent.MouseButtonRelease, grip, Qt.LeftButton, Qt.NoButton)
+    qtbot.waitUntil(
+        lambda: any(
+            c["in_view"] and c["role"] == "assistant" and c["js_ready"]
+            and mw._batch_cards[c["idx"]][0].is_layout_height_settled()
+            for c in _card_state(mw, mw.chat_scroll_area.viewport())
+        ),
+        timeout=10000,
+    )
 
 
 def test_delete_round_in_virtual_history_keeps_neighbors(ui_app, qtbot):

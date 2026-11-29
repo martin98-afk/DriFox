@@ -103,8 +103,6 @@ def test_filter_installed_on_focus_proxy_and_idempotent(viewer, qtbot):
     outer = _mount_with_scroll_area(viewer, 100, 0, 500)
     viewer._ensure_wheel_filter_installed()
     viewer._ensure_wheel_filter_installed()
-    from PyQt5.QtCore import QEvent
-
     ev = _wheel(-120)
     QApplication.sendEvent(fp, ev)
     assert outer._got == [True]
@@ -125,11 +123,23 @@ def test_delegate_filter_intercepts_and_forwards_outer(viewer):
 
 def test_delegate_filter_passes_at_outer_bottom(viewer):
     fp = _ready_filter_target(viewer)
-    outer = _mount_with_scroll_area(viewer, 500, 0, 500)
+    from PyQt5.QtWidgets import QScrollArea
+
+    from app.utils.scroll_tuning import install_fast_wheel
+
+    host = QWidget()
+    outer = QScrollArea(host)
+    host._parent = SimpleNamespace(chat_scroll_area=outer)
+    viewer._test_host = host
+    viewer.setParent(host)
+    bar = outer.verticalScrollBar()
+    bar.setRange(0, 500)
+    bar.setValue(500)
+    install_fast_wheel(outer, native_scrollbar=True, smooth_ms=0)
     ev = _wheel(-120)
     # 外层已到底还往下滚 → 放行（False），卡内 body 内滚安全网
     assert viewer.eventFilter(fp, ev) is False
-    assert outer._got == []
+    assert bar.value() == 500
 
 
 def test_delegate_filter_ignores_non_target(viewer):
@@ -252,6 +262,51 @@ def test_inner_scrollable_reset_on_reuse(viewer):
     viewer.reset_for_reuse()
     assert viewer._inner_scrollable is None
     assert viewer._body_geom_valid is False
+
+
+def test_geometry_from_returned_page_cannot_set_new_wheel_bounds(viewer, monkeypatch):
+    callbacks = []
+    page = viewer.page()
+    monkeypatch.setattr(page, "runJavaScript", lambda script, *cb: callbacks.extend(cb))
+    viewer._request_body_geometry()
+    (old_result,) = callbacks
+    viewer._wheel_inner_armed = True
+    viewer._on_card_reading_changed(True)
+    viewer.reset_for_reuse()
+    assert not viewer._geom_poll_timer.isActive()
+    page.javaScriptConsoleMessage(0, "pywebview_height:1200|300|400|1|4567|1", 0, "")
+    assert not viewer._body_geom_valid and viewer._inner_scrollable is None
+    assert not viewer._wheel_inner_armed and not viewer._user_reading_inside
+
+    viewer.resume_geometry_after_reuse()
+    assert viewer._geom_poll_timer.isActive()
+    old_result("1200|300|400|1")
+    assert not viewer._body_geom_valid and viewer._inner_scrollable is None
+    viewer._poll_body_geometry()
+    callbacks[-1]("900|50|400|0")
+    assert viewer._inner_scroll_range() == (50, 500)
+    assert not viewer._geom_poll_timer.isActive()
+
+
+def test_page_freeze_only_checks_the_last_hide(viewer, qtbot, monkeypatch):
+    calls = []
+    viewer._streaming = False
+    monkeypatch.setattr(viewer, "_freeze_page_if_hidden", lambda: calls.append(viewer.isVisible()))
+    monkeypatch.setattr(viewer, "_PAGE_FREEZE_DELAY_MS", 100)
+    viewer.show()
+    for _ in range(4):
+        viewer.hide()
+        assert viewer._page_freeze_timer.isActive()
+        viewer.show()
+        assert not viewer._page_freeze_timer.isActive()
+    viewer.hide()
+    qtbot.waitUntil(lambda: bool(calls))
+    assert calls == [False]
+    viewer.show()
+    viewer._streaming = True
+    viewer.hide()
+    assert not viewer._page_freeze_timer.isActive()
+
 
 def test_height_payload_parses_inner_scrollable_field():
     """[WHEEL-ARM] 第 6 字段解析：'1'/'0'/缺失 三态。"""

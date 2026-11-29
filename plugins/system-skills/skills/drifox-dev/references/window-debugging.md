@@ -90,4 +90,10 @@ $env:DRIFOX_UI_RENDER_BACKEND = 'software'
 
 内存可在同一测试场景的「打开」「连续拖动」「静置回收」各调用一次 `tools.ui_driver.memory()`，分别比较 `main_private_mb`、`main_ws_mb`、`webengine_rss_mb` 与 `webengine_count`。查指定进程的曲线，传入实际 PID，例如 `& $py scripts/mem_track.py --pid 12345 --duration 30 --output "$clip/memory.json"`。不传 PID 时测量的是采样脚本自身。`scripts/measure_perf.py --scenario memory` 使用 Python 字典代理负载，衡量真实聊天内存需保留 WebEngine 子进程数据。
 
+排查快速切页和历史卡回收时，把同一页面的「显示、隐藏、进入复用池、分给新卡」分开观测。用单调时钟记录最后一次隐藏、冻结回调和再次显示的时刻，并在 Qt 线程读取 `viewer.page().lifecycleState()`。本次连续隐藏和显示 12 次才暴露出旧定时器提前触发，单次切页复现不了。查回收后的滚动边界时，先确认页面进入池，再留出至少一个几何轮询周期，记录 `_geom_poll_count` 与 `_body_geom_valid`。新卡取用后，再用实际正文高度和边界核对。继续运行这两条组件回归可检查旧回调是否跨卡生效。
+
+```powershell
+& $py -m pytest -q tests/widgets/test_wheel_delegate_intercept.py -k 'returned_page or last_hide'
+```
+
 如用例在 Windows 报原生访问异常，先独立重跑该节点并定位 **第一次 Python 断言或异常**。Qt 控件销毁期的 AV 可能遮住更早的测试桩缺失方法。纯状态逻辑用普通对象或 mock 隔离原生 I/O；必须验证真实合成和回收时用 `ui_app` 的初始化顺序，硬件和软件各起独立进程。

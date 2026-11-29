@@ -1955,6 +1955,10 @@ class HistoryManager:
         target = record if cache_messages else dict(record)
         target["messages"] = messages
         target["message_count"] = full.get("message_count", len(messages))
+        # 轻量索引的压缩状态和摘要缓存都是空占位，真正打开时跟随完整记录。
+        for key in ("compaction_state", "compaction_cache"):
+            if key in full:
+                target[key] = full[key]
         if target.get("system_prompt") is None:
             target["system_prompt"] = full.get("system_prompt", "")
         return target

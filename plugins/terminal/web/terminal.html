@@ -12,6 +12,12 @@
     /* xterm 会内联设置 viewport 底色，仅让默认底层透出工作台，保留 ANSI 单元格背景。 */
     #terminal .xterm-viewport { background-color: transparent !important; }
     .xterm-viewport::-webkit-scrollbar { display: none; }
+    /* xterm 仅对 block/underline 光标实现了闪烁，竖线靠 box-shadow 绘制，
+       自带 keyframes 只改 border 样式，所以这里让竖线直接收起阴影。 */
+    @keyframes cursor-bar-blink { 50% { box-shadow: none; } }
+    #terminal .xterm-cursor.xterm-cursor-blink.xterm-cursor-bar {
+      animation: cursor-bar-blink 1s step-end infinite;
+    }
     #terminal { box-sizing: border-box; height: 100%; padding: 6px 14px 4px 8px; }
     #history { position: absolute; top: 6px; bottom: 4px; right: 0; width: 14px; touch-action: none; }
     #thumb { position: absolute; left: 5px; width: 4px; background: var(--scroll-thumb);

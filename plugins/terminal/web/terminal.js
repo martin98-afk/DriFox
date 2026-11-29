@@ -77,6 +77,9 @@ new QWebChannel(qt.webChannelTransport, function (channel) {
     const host = document.getElementById("terminal");
     const term = new Terminal({
         cursorBlink: true,
+        cursorStyle: "bar",
+        // 失焦后保持竖线，默认的 outline 会画成空心方块。
+        cursorInactiveStyle: "bar",
         scrollback: 5000
     });
     const fit = new FitAddon.FitAddon();
@@ -86,7 +89,8 @@ new QWebChannel(qt.webChannelTransport, function (channel) {
         // 宿主字体可能是比例字体（macOS 系统 UI 字体），xterm 需要等宽字格。
         const names = style.monospace && style.monospace.length ? style.monospace : [style.family];
         term.options.fontFamily = names.map(name => JSON.stringify(name)).concat("monospace").join(", ");
-        term.options.fontSize = style.size;
+        // 终端正文比宿主字号收一档，命令行密度更高；下限 10px 保证可读。
+        term.options.fontSize = Math.max(10, style.size - 1);
         const theme = { background: style.background, foreground: style.foreground, cursor: style.foreground };
         if (!style.dark) {
             // PowerShell 的命令高亮使用 ANSI 亮黄，白底下改用深琥珀色。
