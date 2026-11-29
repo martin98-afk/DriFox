@@ -474,11 +474,15 @@ class ConsoleMonitorPage(QWebEnginePage):
         elif msg.startswith("pywebview_script_failed:"):
             url = msg.removeprefix("pywebview_script_failed:")
             _defer_emit(self, lambda: self.skeletonScriptFailed.emit(url))
-        elif msg.startswith("pywebview_history_painted:"):
+        elif msg.startswith(("pywebview_history_painted:", "pywebview_history_presented:")):
             excerpt = self.__dict__.get("_history_excerpt")
-            if excerpt is not None and msg.removeprefix("pywebview_history_painted:") == excerpt.token:
-                self.__dict__.pop("_history_excerpt")
-                if not sip.isdeleted(excerpt):
+            phase, token = msg.split(":", 1)
+            if excerpt is not None and token == excerpt.token:
+                if sip.isdeleted(excerpt):
+                    self.__dict__.pop("_history_excerpt")
+                elif phase == "pywebview_history_painted":
+                    excerpt.reveal_web_content(self)
+                else:
                     excerpt.dismiss()
         elif msg == "pywebview_ready":
             self.contentReady.emit()
@@ -8861,7 +8865,7 @@ class CodeWebViewer(QWebEngineView):
         if excerpt is None:
             return script
         # 先上报正文高度，再给宿主布局和 Chromium 合成新尺寸的机会。
-        return script + (
+        return excerpt.prepare_web_content(script) + (
             "\n;requestAnimationFrame(() => { reportHeight(); requestAnimationFrame(() => "
             f"requestAnimationFrame(() => console.log('pywebview_history_painted:{excerpt.token}'))); }});"
         )

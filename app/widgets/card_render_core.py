@@ -4473,6 +4473,8 @@ _STREAMING_DOCK_JS = """
 # 内存与 CPU 成本显著下降。
 _RESET_CONTENT_FOR_REUSE_JS = """
                 (function () {
+                    // 摘录控件可能先于复用页面销毁，清掉随正文提交的交接底色。
+                    document.head.querySelector('style[id^="dfx-history-backdrop-"]')?.remove();
                     var c = document.getElementById('content-placeholder');
                     if (c) { c.innerHTML = ''; c.removeAttribute('data-pending-break'); c.scrollTop = 0;
                         delete c._groupOverrides; }

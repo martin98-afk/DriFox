@@ -26114,6 +26114,9 @@ class OpenAIChatToolWindow(ToolWindow):
             impact=impact,
             timeout=APPROVAL_REVIEW_TIMEOUT_SEC,
             context=approval_context,
+            # 会话标识随任务锁定：OpenCode 网关缺 x-opencode-session 报
+            # 400 MissingSessionID（审核自建 client 依赖它注入会话头）
+            session_id=self._current_session_id or "",
         )
         self._gen_thread_pool.start(task)
         logger.info(f"[Permission] AI 审核已发起 id={tool_call_id} tool={tool_name}")

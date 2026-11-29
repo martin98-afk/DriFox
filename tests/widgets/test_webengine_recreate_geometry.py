@@ -66,8 +66,16 @@ def test_recreate_removes_old_layout_item_and_pins_height():
         assert card.viewer.page()._history_excerpt is excerpt
         old.page().javaScriptConsoleMessage(0, f"pywebview_history_painted:{excerpt.token}", 1, "")
         assert not excerpt.isHidden()
-        card.viewer.page().javaScriptConsoleMessage(0, f"pywebview_history_painted:{excerpt.token}", 1, "")
+        page = card.viewer.page()
+        page.javaScriptConsoleMessage(0, f"pywebview_history_painted:{excerpt.token}", 1, "")
+        if excerpt._web_surface is not None:
+            # 正文合成时保留底下的摘录；旧页面的延迟回执不能把新页面的摘录摘掉。
+            assert not excerpt.isHidden() and excerpt._web_surface.testAttribute(Qt.WA_AlwaysStackOnTop)
+            old.page().javaScriptConsoleMessage(0, f"pywebview_history_presented:{excerpt.token}", 1, "")
+            assert not excerpt.isHidden()
+            page.javaScriptConsoleMessage(0, f"pywebview_history_presented:{excerpt.token}", 1, "")
         assert excerpt.isHidden()
+        assert "_history_excerpt" not in page.__dict__
         assert count_before == 2  # QLabel 占位 + 旧 viewer
         assert abs(card.height() - height_before) < 2, (
             f"重建瞬间高度塌陷：{height_before} → {card.height()}"

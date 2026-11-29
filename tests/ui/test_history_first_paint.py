@@ -1005,6 +1005,13 @@ def test_drag_back_into_recycled_tall_reply(ui_app, qtbot, monkeypatch):
     qtbot.waitUntil(lambda: sip.isdeleted(excerpt), timeout=10000)
     if restore_stacking:
         assert surface.testAttribute(Qt.WA_AlwaysStackOnTop)
+        remaining_styles = []
+        blocked[0].page().runJavaScript(
+            """document.head.querySelectorAll('style[id^="dfx-history-backdrop-"]').length""",
+            remaining_styles.append,
+        )
+        qtbot.waitUntil(lambda: bool(remaining_styles))
+        assert remaining_styles == [0]
     qtbot.waitUntil(lambda: bool(mw._batch_cards[idx] and mw._batch_cards[idx][0].is_layout_height_settled()))
     qtbot.wait(800)
     card = mw._batch_cards[idx][0]
