@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from html import escape
 from typing import cast
 
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import QEvent, QPoint, Qt, QTimer
 from PyQt5.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QPalette
 from PyQt5.QtWidgets import (
     QAbstractItemView,
@@ -114,7 +114,6 @@ class TeamBoard(QWidget):
             view.setHorizontalScrollBar(ThinScrollBar(self, Qt.Orientation.Horizontal, view))
             view.setVerticalScrollBar(ThinScrollBar(self, Qt.Orientation.Vertical, view))
         self.empty_labels = []
-        self._view_frames = []
         for view in (self.table, self.flow):
             empty = QLabel("正在读取消息…" if view is self.flow else "正在读取团队任务…", view.viewport())
             empty.setObjectName("empty")
@@ -134,16 +133,7 @@ class TeamBoard(QWidget):
             vertical = view.verticalHeader()
             assert vertical is not None
             vertical.hide()
-            # 圆角半透明底由外层容器画：QTableView 自己画不出带圆角的半透明背，
-            # 在视口 eventFilter 里刷的矩形会盖成直角且与下层透明度不一致。
-            frame = QWidget(view.parent())
-            frame.setObjectName("viewFrame")
-            frame.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-            frame_layout = QVBoxLayout(frame)
-            frame_layout.setContentsMargins(0, 0, 0, 0)
-            frame_layout.addWidget(view)
-            self._view_frames.append(frame)
-            self.tabs.addWidget(frame)
+            self.tabs.addWidget(view)
         cast(BoardHeader, self.table.horizontalHeader()).setSectionResizeMode(0, QHeaderView.Stretch)
         self.tabs.setCurrentIndex(self._restore.get("tab", 0))
         self.nav_buttons[self.tabs.currentIndex()].setChecked(True)
@@ -151,13 +141,30 @@ class TeamBoard(QWidget):
         self.detail.setOpenLinks(False)
         self.detail.setAccessibleName("任务详情")
         self.detail.setPlaceholderText("选择一行查看详情")
+        self.detail.setVerticalScrollBar(ThinScrollBar(self, Qt.Orientation.Vertical, self.detail))
+        self.detail.setHorizontalScrollBar(ThinScrollBar(self, Qt.Orientation.Horizontal, self.detail))
+        self.detail.installEventFilter(self)
+        self.detail_close = QPushButton("×", self)
+        self.detail_close.setObjectName("detailClose")
+        self.detail_close.setAccessibleName("关闭详情")
+        self.detail_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.detail_close.setFixedSize(scale_font_size(22), scale_font_size(22))
+        self.detail_close.setVisible(False)
+        self.detail_close.clicked.connect(lambda: self._set_detail_open(False))
         self.splitter = QSplitter(Qt.Orientation.Vertical)
         self.splitter.setChildrenCollapsible(False)
-        self.splitter.setHandleWidth(8)
+        self.splitter.setHandleWidth(2)
         self.splitter.addWidget(self.tabs)
         self.splitter.addWidget(self.detail)
         self.splitter.setSizes(self._restore.get("sizes", [420, 145]))
-        layout.addWidget(self.splitter)
+        # 表格与详情合成一张卡片：外壳统一画圆角半透明底，内部只留一条分隔线
+        self.shell = QWidget(self)
+        self.shell.setObjectName("viewFrame")
+        self.shell.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        shell_layout = QVBoxLayout(self.shell)
+        shell_layout.setContentsMargins(0, 0, 0, 0)
+        shell_layout.addWidget(self.splitter)
+        layout.addWidget(self.shell)
         self._detail_open = not self.tabs.currentIndex()
         self.detail.setVisible(self._detail_open)
 
@@ -165,6 +172,7 @@ class TeamBoard(QWidget):
         self.nav.idClicked.connect(self.tabs.setCurrentIndex)
         self.tabs.currentChanged.connect(self._tab_changed)
         self.table.itemSelectionChanged.connect(self._pick_task)
+        self.table.clicked.connect(lambda *_: self._set_detail_open(True))
         selection = self.flow.selectionModel()
         assert selection is not None
         selection.currentRowChanged.connect(self._pick_event)
@@ -330,9 +338,13 @@ class TeamBoard(QWidget):
             f"QPushButton#filter:checked {{ color: {c.roles[0]}; background: {c.selected}; font-weight: 600; }}"
             f"QWidget#viewFrame {{ background: {c.surface_rgba}; border: 1px solid {c.line};"
             "border-radius: 10px; }"
-            f"QTableView, QTextBrowser {{ background: transparent; color: {c.ink}; {font} border: none; border-radius: 10px;"
+            f"QTableView, QTextBrowser {{ background: transparent; color: {c.ink}; {font} border: none;"
             "padding: 4px; }"
-            f"QTextBrowser {{ background: {c.surface_rgba}; border: 1px solid {c.line}; }}"
+            f"QTextBrowser {{ padding: 8px {scale_font_size(34)}px 8px 8px; }}"
+            f"QStackedWidget {{ background: transparent; }}"
+            f"QPushButton#detailClose {{ padding: 0; border: none; border-radius: {scale_font_size(11)}px;"
+            f"{font_size_css(15)} color: {c.muted}; background: transparent; }}"
+            f"QPushButton#detailClose:hover {{ background: {c.tint}; color: {c.ink}; }}"
             f"QToolTip {{ background: {c.ink}; color: {c.surface}; border: 0; padding: 4px 8px;"
             f"{font_size_css(12)} {font} }}"
             f"QHeaderView, QHeaderView::section {{ background: transparent; border: none; }}"
@@ -342,7 +354,8 @@ class TeamBoard(QWidget):
             f"QScrollBar::handle:horizontal {{ background: {c.muted}; border-radius: 3px;"
             f"min-width: {scale_font_size(40)}px; }}"
             "QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }"
-            "QScrollBar::add-page, QScrollBar::sub-page, QSplitter::handle { background: transparent; }"
+            "QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }"
+            f"QSplitter::handle {{ background: {c.line}; }}"
         )
         self._detail_data = None
         self._show_detail()
@@ -351,20 +364,22 @@ class TeamBoard(QWidget):
                 if bar is not None:
                     bar.update()
         # 容器在样式表应用前创建：重设 QSS 后需重新 polish，否则圆角半透明背不生效
-        for frame in self._view_frames:
-            frame.style().unpolish(frame)
-            frame.style().polish(frame)
-            frame.update()
+        for widget in (self.shell,):
+            widget.style().unpolish(widget)
+            widget.style().polish(widget)
+            widget.update()
         self.update()
 
     def showEvent(self, a0):
         super().showEvent(a0)
         self._poll()
         self._timer.start()
+        self._place_detail_close()
 
     def resizeEvent(self, a0):
         super().resizeEvent(a0)
         self._layout_lanes()
+        self._place_detail_close()
 
     def hideEvent(self, a0):
         self._timer.stop()
@@ -498,15 +513,34 @@ class TeamBoard(QWidget):
             self._show_detail()
 
     def _set_detail_open(self, open_: bool):
-        """泳道页详情默认收起；展开时按 7:3 分上下，不抢泳道的横向空间。"""
+        """详情默认收起；展开时按约 3:1 分上下，随卡片外框分隔线贴合。"""
         open_ = bool(open_)
         if open_ == self._detail_open and self.detail.isVisible() == open_:
             return
         self._detail_open = open_
         self.detail.setVisible(open_)
+        self.detail_close.setVisible(open_)
         if open_:
             total = max(self.splitter.height(), 260)
             self.splitter.setSizes([total - max(120, total // 4), max(120, total // 4)])
+            self._place_detail_close()
+            QTimer.singleShot(0, self._place_detail_close)
+
+    def _place_detail_close(self):
+        if not self.detail.isVisible():
+            self.detail_close.setVisible(False)
+            return
+        bar = self.detail.verticalScrollBar()
+        inset = (bar.width() if bar is not None else 0) + 8
+        local = QPoint(self.detail.width() - self.detail_close.width() - inset, 8)
+        self.detail_close.move(self.detail.mapTo(self, local))
+        self.detail_close.setVisible(True)
+        self.detail_close.raise_()
+
+    def eventFilter(self, obj, event):
+        if obj is self.detail and event is not None and event.type() == QEvent.Type.Resize:
+            self._place_detail_close()
+        return super().eventFilter(obj, event)
 
     def _close_event_detail(self):
         if self.tabs.currentIndex():
