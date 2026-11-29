@@ -7,7 +7,7 @@ from typing import Any
 
 from PyQt5.QtCore import QObject, QSize, Qt, QUrl, pyqtSignal, pyqtSlot
 from PyQt5.QtCore import pyqtProperty  # pyright: ignore[reportAttributeAccessIssue]
-from PyQt5.QtGui import QColor, QFont, QFontInfo, QKeySequence
+from PyQt5.QtGui import QColor, QFont, QFontDatabase, QFontInfo, QKeySequence
 from PyQt5.QtWidgets import (
     QAction,
     QApplication,
@@ -90,6 +90,15 @@ class TerminalBridge(QObject):
                     break
         return {"text": "".join(chunks), "finished": self.finished}
 
+
+def monospace_stack(family):
+    """xterm 按单宽字格排版，比例字体（macOS 的 .AppleSystemUIFont）会把字符撑开错位。"""
+    resolved = QFontInfo(QFont(family))
+    stack = [resolved.family()] if resolved.fixedPitch() else []
+    fixed = QFontDatabase.systemFont(QFontDatabase.FixedFont).family()
+    if fixed and fixed not in stack:
+        stack.append(fixed)
+    return stack
 
 def make_terminal(shell, cwd, appearance):
     # 工作台会预先挂载所有插件页，只在真正打开终端时加载 WebEngine。
@@ -289,6 +298,7 @@ class TerminalPage(QWidget):
         fallback = QFontInfo(QApplication.font())
         appearance = {
             "family": ctx.get("font_family") or fallback.family(),
+            "monospace": monospace_stack(ctx.get("font_family") or fallback.family()),
             "size": ctx.get("font_size") or fallback.pixelSize(),
             "dark": dark,
             "background": "#16191d" if dark else "#ffffff",

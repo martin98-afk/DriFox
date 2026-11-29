@@ -83,7 +83,9 @@ new QWebChannel(qt.webChannelTransport, function (channel) {
     term.loadAddon(fit);
     function applyAppearance() {
         const style = bridge.appearance;
-        term.options.fontFamily = JSON.stringify(style.family);
+        // 宿主字体可能是比例字体（macOS 系统 UI 字体），xterm 需要等宽字格。
+        const names = style.monospace && style.monospace.length ? style.monospace : [style.family];
+        term.options.fontFamily = names.map(name => JSON.stringify(name)).concat("monospace").join(", ");
         term.options.fontSize = style.size;
         const theme = { background: style.background, foreground: style.foreground, cursor: style.foreground };
         if (!style.dark) {

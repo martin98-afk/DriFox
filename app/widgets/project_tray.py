@@ -273,6 +273,9 @@ class ProjectTray(QFrame):
     def _open_menu(self):
         menu = _ProjectMenu(self)
         menu.show()
+        # macOS 上 setFixedSize 的 popup 首次 show 会被 Cocoa 上移约 20px（Windows 无此行为），
+        # 显示后按同一锚点重定位一次，菜单底边才真正贴住项目按钮。
+        menu._position()
         menu.search.setFocus(Qt.PopupFocusReason)
 
     def hideEvent(self, event):

@@ -43,6 +43,10 @@ def test_project_shell_keyboard_appearance_and_close(qtbot, tmp_path):
     assert directory.font().family() == group.selector.font().family() == "Arial"
     assert directory.font().pixelSize() == group.selector.font().pixelSize() == 15
     view = group.tabs.currentWidget()
+    # 宿主字体是比例字体时 xterm 必须退回系统等宽字体，否则字符被撑开错位。
+    from PyQt5.QtGui import QFontDatabase, QFontInfo
+    fixed = QFontInfo(QFontDatabase.systemFont(QFontDatabase.FixedFont)).family()
+    assert group.appearance["monospace"][-1] == fixed
     # 文件内容不出现在输入行，只有 shell 确实在目标目录执行命令才会命中。
     (tmp_path / "marker.txt").write_bytes(b"WORKBENCH-READY\n")
     qtbot.waitUntil(lambda: bool(terminal_text(view).strip()), timeout=15000)
