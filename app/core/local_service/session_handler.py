@@ -612,13 +612,15 @@ class APISessionHandler:
                 # False = 遵循沙箱判定，deny/confirm 一律拒绝。
                 # 理由：gateway 是无人值守场景（平台侧消息），等不到人工审批，
                 # 故不能像 UI 那样弹窗，只能"按沙箱结论决定放不放"。
-                _auto_approve = True
                 try:
                     from app.tools.sandbox import SandboxConfig
 
-                    _auto_approve = bool(SandboxConfig.get_instance().get("gateway_auto_approve"))
-                except Exception as e:  # noqa: BLE001 - 读配置失败保持原行为（fail-open）
-                    logger.debug(f"[GatewayLocal] 读取 gateway_auto_approve 失败，按自动放行: {e}")
+                    cfg = SandboxConfig.get_instance()
+                    _auto_approve = not cfg.load_error and cfg.get("gateway_auto_approve") is True
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"[GatewayLocal] 审批配置读取失败，已拒绝调用: {e}")
+                    ctx.engine.deny_tool_permission(tool_call_id)
+                    return
 
                 if _auto_approve:
                     ctx.engine.approve_tool_permission(tool_call_id, True)

@@ -113,7 +113,7 @@ def _resolve_model_info() -> str:
 def build_arg_parser() -> argparse.ArgumentParser:
     """构建 CLI 参数解析器"""
     parser = argparse.ArgumentParser(
-        prog="drifox",
+        prog="drifox-cli" if getattr(sys, "frozen", False) else "drifox",
         description="DriFox 飘狐 — 轻量化 AI 桌面对话助手（命令行模式）",
     )
     parser.add_argument(
@@ -320,6 +320,8 @@ def _run_chat(args):
         api_key_override=args.api_key,
     )
     if not backend:
+        if args.jsonl:
+            print(stdjson.dumps({"type": "turn.failed", "error": "后端初始化失败"}), file=args.output, flush=True)
         print("错误: 后端初始化失败", file=sys.stderr)
         sys.exit(1)
 
@@ -368,7 +370,7 @@ def _init_headless_backend(
         if not pm.is_initialized():
             pm.initialize(get_app_data_dir())
         warmup_runtime_components()
-        cwd = workdir or os.getcwd()
+        cwd = os.path.abspath(workdir or os.getcwd())
 
         backend = ChatBackend()
 
@@ -420,8 +422,8 @@ def _init_headless_backend(
                 "API_KEY": api_key,
                 # NOTE: chat_worker 读取的是 "API_URL" 而非 "APIBase"
                 "API_URL": base_url,
-                "最大Token": cfg.get("最大Token", cfg.get("max_tokens", 4096 or 4096)),
-                "温度": cfg.get("温度", cfg.get("temperature", 0.7 or 0.7)),
+                "最大Token": cfg.get("最大Token", cfg.get("max_tokens", 4096)),
+                "温度": cfg.get("温度", cfg.get("temperature", 0.7)),
                 "认证方式": cfg.get("认证方式", "bearer"),
                 "思考模式": cfg.get("思考模式"),
                 "思考预算": cfg.get("思考预算"),
@@ -432,6 +434,7 @@ def _init_headless_backend(
             get_model_config=get_model_config,
             workdir=cwd,
         )
+        backend.tool_executor.set_workdir(cwd)
         return backend
     except Exception as e:
         print(f"后端初始化失败: {e}", file=sys.stderr)

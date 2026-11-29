@@ -18,7 +18,19 @@ def test_cli_stream_resume_fork_and_schema(tmp_path):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            for delta, reason in [({"role": "assistant", "content": '{"answer":42}'}, None), ({}, "stop")]:
+            chunks = [({"role": "assistant", "content": '{"answer":42}'}, None), ({}, "stop")]
+            if len(requests) in (1, 2):
+                if len(requests) == 1:
+                    tool, args = "read", {"path": "sample.txt"}
+                else:
+                    tool, args = "skill", {"name": "drifox-help", "reference": "harness.md"}
+                function = {"name": "tool_execute", "arguments": json.dumps(
+                    {"tool_name": tool, "arguments": args}
+                )}
+                chunks = [({"role": "assistant", "tool_calls": [
+                    {"index": 0, "id": f"call_{tool}", "type": "function", "function": function}
+                ]}, None), ({}, "tool_calls")]
+            for delta, reason in chunks:
                 chunk = {"id": "test", "model": "local-test", "object": "chat.completion.chunk", "created": 1,
                          "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
                 self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
@@ -30,12 +42,15 @@ def test_cli_stream_resume_fork_and_schema(tmp_path):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     root = Path(__file__).resolve().parents[2]
+    packed = os.environ.get("DRIFOX_TEST_CLI_EXE")
+    executable = [str(Path(packed).resolve(strict=True))] if packed else [sys.executable, str(root / "cli.py")]
     project = tmp_path / "project"
     project.mkdir()
+    (project / "sample.txt").write_bytes(b"content from target tool")
 
     def run(prompt, *args, code=0):
         proc = subprocess.run(
-            [sys.executable, str(root / "cli.py"), "chat", "-w", str(project), "-z", "-", "--jsonl",
+            [*executable, "chat", "-w", str(project), "-z", "-", "--jsonl",
              "--model", "local-test", "--api-base", f"http://127.0.0.1:{server.server_port}/v1",
              "--api-key", "local-test", *args],
             input=prompt, capture_output=True, text=True, encoding="utf-8", cwd=project, timeout=40,
@@ -51,6 +66,11 @@ def test_cli_stream_resume_fork_and_schema(tmp_path):
         assert first[0]["type"] == "turn.started"
         assert first[-1]["type"] == "turn.completed" and first[-1]["content"] == '{"answer":42}'
         assert any(event["type"] == "text.delta" for event in first)
+        assert any(e["type"] == "tool.finished" and e["name"] == "read" and e["success"] for e in first), [msg.get("content") for msg in requests[2]["messages"] if msg.get("role") == "tool"]
+        assert any("content from target tool" in str(msg.get("content")) for msg in requests[1]["messages"]
+                   if msg.get("role") == "tool")
+        assert any("drifox-cli.exe" in str(msg.get("content")) for msg in requests[2]["messages"]
+                   if msg.get("role") == "tool")
         sid = first[-1]["session_id"]
         second = run("new question", "--resume", sid)
         assert second[-1]["session_id"] == sid

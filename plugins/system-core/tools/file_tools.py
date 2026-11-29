@@ -23,7 +23,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Dict, Optional
 
-from app.plugins.sdk import ToolResult
+from app.plugins.sdk import ToolResult, check_restricted_write
 
 # ========== 共享路径工具（同目录 _path_utils.py，下划线前缀 → loader 跳过） ==========
 _path_utils_module = None
@@ -402,7 +402,7 @@ def _write_impl(tool_ctx, **kwargs):
     path = kwargs.get("path", "")
     content = kwargs.get("content", "")
     try:
-        full_path = _resolve(workdir, path)
+        full_path = check_restricted_write(workdir, _resolve(workdir, path))
         # 外部修改检测 + 旧内容（diff 计算用）
         check = _check_modified(tool_ctx, workdir, full_path, path)
         if check:
@@ -485,7 +485,7 @@ def _edit_impl(tool_ctx, **kwargs):
     new_string = kwargs.get("newString", "")
     replace_all = kwargs.get("replaceAll", False)
     try:
-        full_path = _resolve(workdir, path)
+        full_path = check_restricted_write(workdir, _resolve(workdir, path))
         if not full_path.exists():
             return ToolResult(False, error=f"File not found: {path}")
         check = _check_modified(tool_ctx, workdir, full_path, path)
@@ -580,7 +580,7 @@ def _multi_edit_impl(tool_ctx, **kwargs):
     cleanup_note = ""  # tmp 清理结果说明；必须在 try 之前初始化——try 前段
     # （_resolve/read/_check_modified/定位/自校验）任何异常都会走 except 并引用它
     try:
-        full_path = _resolve(workdir, path)
+        full_path = check_restricted_write(workdir, _resolve(workdir, path))
         if not full_path.exists():
             return ToolResult(False, error=f"File not found: {path}")
         check = _check_modified(tool_ctx, workdir, full_path, path)

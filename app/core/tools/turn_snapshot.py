@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
+from contextlib import contextmanager
 import subprocess
 import tempfile
 import uuid
@@ -32,14 +32,35 @@ class TurnSnapshots:
         # refs/worktree/ 是 Git 规定的每工作树独立命名空间。
         self.prefix = "refs/worktree/drifox-turns/"
 
-    def tree(self):
+    @contextmanager
+    def raw_worktree(self):
+        """私有 Git 目录以最高优先级禁用内容转换，按磁盘字节捕获并恢复。"""
         with tempfile.TemporaryDirectory(dir=self.gitdir) as tmp:
-            index = Path(tmp) / "index"
-            original = self.gitdir / "index"
-            if original.exists():
-                shutil.copyfile(original, index)
-            env = {**os.environ, "GIT_INDEX_FILE": str(index)}
-            _git(self.root, "add", "-A", "--", ".", env=env)
+            private = Path(tmp)
+            fmt = _git(self.root, "rev-parse", "--show-object-format").decode().strip()
+            _git(self.root, "init", "--bare", "--template=", f"--object-format={fmt}", tmp)
+            info = private / "info"
+            info.mkdir(exist_ok=True)
+            (info / "attributes").write_bytes(b"* -text -crlf !eol -ident -filter !working-tree-encoding\n")
+            objects = _git(self.root, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+            yield {
+                **os.environ,
+                "GIT_DIR": tmp,
+                "GIT_WORK_TREE": str(self.root),
+                "GIT_OBJECT_DIRECTORY": os.fsdecode(objects.rstrip(b"\r\n")),
+                "GIT_INDEX_FILE": str(private / "index"),
+            }
+
+    def tree(self):
+        listed = _git(self.root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+        files = []
+        for raw in set(listed.split(b"\0")) - {b""}:
+            path = self.root / os.fsdecode(raw)
+            if path.is_symlink() or path.is_file():
+                files.append(raw)
+        with self.raw_worktree() as env:
+            if files:
+                _git(self.root, "update-index", "--add", "-z", "--stdin", env=env, data=b"\0".join(files) + b"\0")
             return _git(self.root, "write-tree", env=env).decode().strip()
 
     @classmethod
@@ -79,12 +100,16 @@ class TurnSnapshots:
         refs = _git(self.root, "for-each-ref", "--format=%(refname)", self.prefix).decode().splitlines()
         return sorted((ref[len(self.prefix):-6] for ref in refs if ref.endswith("/after")), reverse=True)
 
-    def changes(self, turn, paths=(), restore=False):
+    def files(self, turn):
         if turn not in self.list():
             raise ValueError("当前工作树没有这个回合")
         before, after = (self.prefix + turn + suffix for suffix in ("/before", "/after"))
         names = _git(self.root, "diff", "--no-renames", "--name-only", "-z", before, after).split(b"\0")
-        changed = {os.fsdecode(name) for name in names if name}
+        return [os.fsdecode(name) for name in names if name]
+
+    def changes(self, turn, paths=(), restore=False):
+        changed = set(self.files(turn))
+        before, after = (self.prefix + turn + suffix for suffix in ("/before", "/after"))
         if any(path not in changed for path in paths):
             raise ValueError("请选择该回合实际变动的文件，使用仓库根相对路径")
         if not restore:
@@ -102,5 +127,6 @@ class TurnSnapshots:
                 raise ValueError(f"目标位置已被占用：{name}")
         patch = _git(self.root, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary",
                      "--full-index", "--src-prefix=a/", "--dst-prefix=b/", before, after, "--", *paths)
-        _git(self.root, "apply", "--reverse", "--whitespace=nowarn", "-", data=patch)
+        with self.raw_worktree() as env:
+            _git(self.root, "apply", "--reverse", "--whitespace=nowarn", "-", data=patch, env=env)
         return b""

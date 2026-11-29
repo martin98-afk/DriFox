@@ -380,18 +380,6 @@ _CMD_MISSING_UNIX_TOOL = re.compile(
 class TerminalTools:
     def __init__(self, owner):
         self._owner = owner
-        # 注册动态获取 workdir 的回调给 BackgroundTaskManager
-        BackgroundTaskManager(lambda: self.workdir)
-
-    def cleanup(self):
-        """窗口关闭时解除 BackgroundTaskManager 单例对 workdir getter 的持有（泄漏修复 6c）。
-
-        BackgroundTaskManager 是全局单例，__init__ 注册的 lambda 捕获 self
-        （TerminalTools），单例强引用它 → 窗口对象树无法回收。窗口关闭链
-        （backend.cleanup → tool_executor.cleanup）调用本方法后，getter 置空，
-        _effective_workdir 回退静态缓存，功能不中断。
-        """
-        BackgroundTaskManager.clear_workdir_getter()
 
     @property
     def workdir(self) -> Path:
@@ -528,7 +516,9 @@ class TerminalTools:
             ToolResult
         """
         manager = BackgroundTaskManager()
-        task_id, message = manager.start(command, cwd)
+        task_id, message = manager.start(command, cwd, workspace=self.workdir)
+        if message.startswith("❌"):
+            return ToolResult(False, error=message)
         return ToolResult(True, content=message)
 
     def bg_stop(self, task_id: str) -> ToolResult:
@@ -579,17 +569,9 @@ class _OwnerShim:
         self.workdir = Path(workdir)
 
 
-_terminal_instance = None
-
-
 def _get_terminal(workdir):
-    """获取 TerminalTools 单例并更新当前 workdir（跨窗口安全）"""
-    global _terminal_instance
-    if _terminal_instance is None:
-        _terminal_instance = TerminalTools(_OwnerShim(workdir))
-    else:
-        _terminal_instance._owner.workdir = Path(workdir)
-    return _terminal_instance
+    """每次调用绑定自己的工作区；后台任务列表仍由管理器共享。"""
+    return TerminalTools(_OwnerShim(workdir))
 
 
 def _bash_impl(tool_ctx, **kwargs):

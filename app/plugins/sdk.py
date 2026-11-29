@@ -95,6 +95,7 @@ _SYMBOLS: dict[str, tuple[str, str]] = {
     "BorderRadius": ("app.utils.design_tokens", "BorderRadius"),
     # ── 数据契约 / 纯工具 ──
     "ToolResult": ("app.tools.result", "ToolResult"),
+    "TurnSnapshots": ("app.core.tools.turn_snapshot", "TurnSnapshots"),
     "GitWorktreeDetector": ("app.utils.git_worktree", "GitWorktreeDetector"),
     "WorktreeInfo": ("app.utils.git_worktree", "WorktreeInfo"),
     "get_project_color": ("app.utils.project_meta", "get_project_color"),
@@ -125,6 +126,7 @@ _SYMBOLS: dict[str, tuple[str, str]] = {
     "make_summarize_from_preview": ("app.tools.registry", "make_summarize_from_preview"),
     # ── 工具危险分级（纯函数 + 常量，无宿主依赖） ──
     "classify_tool_danger": ("app.tools.tool_classifier", "classify_tool_danger"),
+    "check_restricted_write": ("app.tools.sandbox", "check_restricted_write"),
     "classify_command": ("app.tools.command_safety", "classify_command"),
     "needs_shell": ("app.tools.command_safety", "needs_shell"),
     "ProcessJob": ("app.tools.process_job", "ProcessJob"),
@@ -234,6 +236,7 @@ _STABLE: frozenset[str] = frozenset(
         # 智能体工厂（单例，签名稳定）
         "create_agent_manager",
         # 命令安全（纯函数）
+        "check_restricted_write",
         "classify_command",
         "needs_shell",
         "run_safe",
@@ -243,6 +246,7 @@ _STABLE: frozenset[str] = frozenset(
         "apply_font_size_to_widget",
         "replay_theme_qss",
         "GitWorktreeDetector",
+        "TurnSnapshots",
         "WorktreeInfo",
         "get_message_preview",
         "extract_project_initials",

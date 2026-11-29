@@ -34,3 +34,30 @@ def test_turn_preserves_staging_and_rejects_later_edits(tmp_path):
     store.changes(turn, ["note.txt"], restore=True)
     assert note.read_bytes() == b"user draft\n"
     assert git("show", ":note.txt") == b"staged\n"
+
+
+def test_desktop_dialog_previews_and_restores_selected_file(qtbot, tmp_path, monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    from PyQt5.QtWidgets import QMessageBox
+
+    module_path = Path(__file__).resolve().parents[2] / "plugins/worktree-manager/ui/turn_dialog.py"
+    spec = importlib.util.spec_from_file_location("turn_dialog_test", module_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    store = TurnSnapshots(tmp_path)
+    store.marker.touch()
+    (tmp_path / "draft.txt").write_bytes(b"previous\n")
+    before = store.tree()
+    (tmp_path / "draft.txt").write_bytes(b"changed\n")
+    store.finish(before, "test")
+    dialog = module.TurnDialog(str(tmp_path))
+    qtbot.addWidget(dialog)
+    dialog.show()
+    qtbot.waitUntil(lambda: "+changed" in dialog.diff.toPlainText(), timeout=10000)
+    assert dialog.files.selectedItems()[0].text() == "draft.txt" and dialog.record.isChecked()
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.Yes)
+    dialog.restore.click()
+    qtbot.waitUntil(lambda: dialog.status.text() == "已恢复所选文件。", timeout=10000)
+    assert (tmp_path / "draft.txt").read_bytes() == b"previous\n"

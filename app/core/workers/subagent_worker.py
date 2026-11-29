@@ -1612,21 +1612,12 @@ class SubAgentExecutor(QThread):
             # 沙箱关闭（默认）时 sandbox_check_tool 早返回 ALLOW → 零行为变化。
             _sandbox_verdict = None
             try:
-                from pathlib import Path
+                from app.tools.sandbox import executor_sandbox_verdict
 
-                from app.tools.sandbox import sandbox_check_tool
-
-                _wd = None
-                if self.tool_executor and hasattr(self.tool_executor, "get_workdir"):
-                    _wd = self.tool_executor.get_workdir()
-                # 显式传 workdir：避免 _current_workdir() 读全局单例导致多窗口串味
-                _sandbox_verdict = sandbox_check_tool(
-                    tool_name,
-                    dict(arguments or {}),
-                    workdir=Path(_wd) if _wd else None,
-                )
-            except Exception as e:  # noqa: BLE001 - 安全增强不可阻断正常使用（fail-open）
-                logger.warning(f"[SubAgent] 沙箱检查失败放行: {e}")
+                _sandbox_verdict = executor_sandbox_verdict(self.tool_executor, tool_name, arguments)
+            except Exception as e:  # noqa: BLE001
+                _sandbox_verdict = "deny"
+                logger.warning(f"[SubAgent] 沙箱检查失败，已拒绝工具 {tool_name}: {e}")
             if _sandbox_verdict in ("deny", "confirm"):
                 logger.info(f"[SubAgent] tool={tool_name} 被沙箱拦截（{_sandbox_verdict}），跳过执行")
 

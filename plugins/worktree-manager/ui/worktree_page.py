@@ -23,7 +23,7 @@ from loguru import logger
 
 from PyQt5.QtCore import QObject, QRunnable, QThreadPool, Qt, pyqtSignal
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
-from qfluentwidgets import BodyLabel, IconWidget, TransparentToolButton, isDarkTheme
+from qfluentwidgets import BodyLabel, FluentIcon, IconWidget, TransparentPushButton, TransparentToolButton, isDarkTheme
 
 from app.plugins.sdk import Colors, font_size_css
 from app.plugins.sdk import GitWorktreeDetector
@@ -165,6 +165,11 @@ class WorkdirCard(QWidget):
         )
         change.setToolTip("选择其它文件夹作为工作目录")
         change.mousePressEvent = lambda e: self._on_change()
+        self._turns = TransparentPushButton(FluentIcon.HISTORY, "回合改动", self)
+        self._turns.setFixedHeight(28)
+        self._turns.setVisible(self._is_git)
+        self._turns.clicked.connect(self._open_turns)
+        head.addWidget(self._turns)
         head.addWidget(change)
         layout.addLayout(head)
 
@@ -176,6 +181,11 @@ class WorkdirCard(QWidget):
             f" {get_font_family_css()} {font_size_css(11)}"
         )
         layout.addWidget(self._path_label)
+
+    def _open_turns(self):
+        from .turn_dialog import TurnDialog
+
+        TurnDialog(self._workdir, self).exec_()
 
     def _on_change(self):
         from PyQt5.QtWidgets import QFileDialog
@@ -191,6 +201,7 @@ class WorkdirCard(QWidget):
 
     def set_is_git(self, is_git: bool):
         """更新 git 归属标记（探测结果回来后调用）"""
+        self._turns.setVisible(is_git)
         self._is_git = bool(is_git)
         self._git_tag.setVisible(not self._is_git)
 

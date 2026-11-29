@@ -179,7 +179,7 @@ def test_forwarding_preserves_wire_call_and_uses_native_target(monkeypatch):
     reg = ToolRegistry()
     monkeypatch.setattr(ToolNameMapper, "to_native", staticmethod(lambda n: {"lookup": "docs"}.get(n, n)))
     from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
-    m.register(_PluginRegistryProxy(reg, "plugin:assistant_hub"))
+    m.register(_PluginRegistryProxy(reg, "assistant_hub"))
     reg.register("docs", _schema("docs"), source="plugin:docs", danger="safe")
     for name, native in [("lookup", "docs"), ("mcp__docs__search", "mcp__docs__search")]:
         call = {"id": "123", "function": {"name": "tool_execute", "arguments": json.dumps(
@@ -197,7 +197,7 @@ def test_forwarding_fails_closed_without_host_or_valid_target():
 
     reg = ToolRegistry()
     from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
-    m.register(_PluginRegistryProxy(reg, "plugin:assistant_hub"))
+    m.register(_PluginRegistryProxy(reg, "assistant_hub"))
     for payload in ({"tool_name": "tool_execute"}, {"tool_name": "absent"}, {"arguments": 5}, "invalid"):
         call = {"id": "123", "function": {"name": "tool_execute", "arguments": payload}}
         assert reg.resolve_forwarded_call(call) is call

@@ -340,10 +340,11 @@ class BackgroundTaskManager:
                 pass
         return self._workdir
 
-    def start(self, command: str, cwd: str = None) -> tuple[str, str]:
+    def start(self, command: str, cwd: str = None, *, workspace: Optional[Path] = None) -> tuple[str, str]:
         """启动后台任务，返回 (task_id, message)"""
         task_id = f"bg_{uuid.uuid4().hex[:8]}"
-        workdir = Path(cwd) if cwd else self._effective_workdir()
+        root = workspace if workspace is not None else self._effective_workdir()
+        workdir = root / cwd if cwd else root
 
         classification = classify_command(command)
         if classification == "block":
@@ -362,6 +363,7 @@ class BackgroundTaskManager:
                 process = run_with_shell(
                     cmd,
                     job=job,
+                    workspace=root,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     stdin=subprocess.PIPE,
@@ -372,6 +374,7 @@ class BackgroundTaskManager:
                 process = run_safe(
                     command,
                     job=job,
+                    workspace=root,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     stdin=subprocess.PIPE,

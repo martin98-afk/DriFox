@@ -148,3 +148,36 @@ def test_qt_renderer_empty_hides_pill(qapp):
     section = ToolSectionWidget()
     section.reconcile([], streaming=False)
     assert section._separator._extra.text() == ""
+
+
+def test_plain_viewer_creates_section_when_first_activity_arrives(qtbot):
+    from app.widgets.markdown_block_viewer import MarkdownBlockViewer, ToolSectionWidget, _DOCK_LOG_MAX
+
+    viewer = MarkdownBlockViewer()
+    qtbot.addWidget(viewer)
+    viewer.set_markdown("正文先到。")
+    viewer._sync_streaming_dock(True)
+    assert viewer.findChild(ToolSectionWidget) is None
+    viewer.set_markdown("正文先到。\n\n<think>再检查文件</think>")
+    section = viewer.findChild(ToolSectionWidget)
+    assert section is not None and viewer.layout().indexOf(section) == 0
+    assert section._cards_scroll.maximumHeight() == _DOCK_LOG_MAX
+    assert not section._collapsed
+    viewer.finish_streaming()
+    assert section._collapsed
+    viewer.set_markdown("只有正文。")
+    assert section.isHidden()
+
+
+def test_first_tool_after_finish_uses_collapsed_section(qtbot):
+    from app.widgets.markdown_block_viewer import MarkdownBlockViewer, ToolSectionWidget
+
+    viewer = MarkdownBlockViewer()
+    qtbot.addWidget(viewer)
+    viewer._sync_streaming_dock(True)
+    viewer.finish_streaming()
+    assert viewer.findChild(ToolSectionWidget) is None
+    viewer.set_markdown("正文\n\n<tool>\nname: read\nresult: ok\n</tool>")
+    section = viewer.findChild(ToolSectionWidget)
+    assert section is not None and section._collapsed
+    assert section._separator._extra.text() == "1 次操作"

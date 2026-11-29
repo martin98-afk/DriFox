@@ -20,4 +20,7 @@ sys.path.insert(0, project_root)
 from app.cli import main
 
 if __name__ == "__main__":
+    import multiprocessing
+
+    multiprocessing.freeze_support()
     main()

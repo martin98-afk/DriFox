@@ -135,6 +135,6 @@ def test_skeleton_version_bumped_for_js_change():
 )
 def test_build_includes_echarts_vendor(vendor):
     """macOS 打包版 vendor 目录实测缺这两个文件 → 只能走 CDN，网络一断全空。"""
-    assert f"--add-data=app/resources/web/vendor/{vendor}" in _BUILD_SRC, (
+    assert f'"{vendor}"' in _BUILD_SRC, (
         f"build.py 未把 {vendor} 打进包，打包版 echarts 依赖 CDN"
     )

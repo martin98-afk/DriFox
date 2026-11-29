@@ -6456,35 +6456,28 @@ class CodeWebViewer(QWebEngineView):
                         for (var ci = 0; ci < _cids.length; ci++) {{
                             var c = document.getElementById(_cids[ci]);
                             if (!c) continue;
-                            var kids = [];
-                            for (var i = 0; i < c.children.length; i++) kids.push(c.children[i]);
-                            var ids = {{}};
-                            for (var a = 0; a < kids.length; a++) {{
-                                var kb = kids[a];
-                                // 【只认包装层】正式块是 <div data-block-wrapper>（patchBlocks
-                                // 产物）；JS 注入的完成框也带 data-block-key（render_tool_block
-                                // 内层指纹 tool-xxxx）——按 key 判定会把注入块误当正式块 → 下方
-                                // 删除段跳过它 → 流式结束后编辑类工具完成框沉底残留。
-                                if (!(kb.hasAttribute && kb.hasAttribute('data-block-wrapper'))) continue;
-                                // 正式块自身/后代都可能有 data-tool-call-id（render_tool_block
-                                // 写在外层 div 上）；querySelector 不含自身，两者都要登记。
-                                var _selfTid = kb.getAttribute ? kb.getAttribute('data-tool-call-id') : null;
-                                if (_selfTid) ids[_selfTid] = true;
-                                if (kb.querySelectorAll) {{
-                                    var _inners = kb.querySelectorAll('[data-tool-call-id]');
-                                    for (var _ii = 0; _ii < _inners.length; _ii++) {{
-                                        var _it = _inners[_ii].getAttribute
-                                            ? _inners[_ii].getAttribute('data-tool-call-id') : null;
-                                        if (_it) ids[_it] = true;
-                                    }}
+                            // 通常只有正式块。仅当 JS 另外插入了工具框，才扫描正式块里的调用 ID。
+                            var injected = [];
+                            for (var child = c.firstElementChild; child; child = child.nextElementSibling) {{
+                                if (!child.hasAttribute('data-block-wrapper') && child.hasAttribute('data-tool-call-id')) {{
+                                    injected.push(child);
                                 }}
                             }}
-                            for (var b = 0; b < kids.length; b++) {{
-                                var k2 = kids[b];
-                                if (k2.hasAttribute && k2.hasAttribute('data-block-wrapper')) continue;
-                                var tid = k2.getAttribute ? k2.getAttribute('data-tool-call-id') : null;
-                                if (tid && ids[tid] && k2.parentNode) k2.parentNode.removeChild(k2);
-                            }}
+                            if (!injected.length) continue;
+                            var ids = new Set();
+                            // _blockNodes 与 patchBlocks 共用分组顺序，包括已经收进折叠面板的正式块。
+                            window._blockNodes(c).forEach(function(block) {{
+                                if (!block.hasAttribute('data-block-wrapper')) return;
+                                var id = block.getAttribute('data-tool-call-id');
+                                if (id) ids.add(id);
+                                block.querySelectorAll('[data-tool-call-id]').forEach(function(tool) {{
+                                    var toolId = tool.getAttribute('data-tool-call-id');
+                                    if (toolId) ids.add(toolId);
+                                }});
+                            }});
+                            injected.forEach(function(tool) {{
+                                if (ids.has(tool.getAttribute('data-tool-call-id'))) tool.remove();
+                            }});
                         }}
                         var tc = document.getElementById('tool-content');
                         var ts = document.getElementById('tool-section');

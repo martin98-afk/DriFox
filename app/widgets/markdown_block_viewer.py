@@ -36,6 +36,9 @@ from app.widgets.card_render_core import (
     ADAPTIVE_SAFETY_MS,
     ADAPTIVE_SLOW_MS,
     SOFT_BOUNDARY_MERGE_MS,
+    _escape_bare_hash_headers,
+    _get_lexer_cached,
+    get_markdown_instance,
 )
 from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap, QTextCursor, QTextOption
 from PyQt5.QtWidgets import (
@@ -80,18 +83,6 @@ try:  # pygments 独立包，顶层安全导入
 except Exception:  # pragma: no cover - demo 环境兜底
     _HAS_PYGMENTS = False
     highlight = None  # 保持名字绑定，调用方必须以 _HAS_PYGMENTS 守卫
-
-
-def _md_components():
-    """延迟获取 message_card 的 markdown/Pygments 共享组件。
-
-    必须延迟：message_card 顶层 import 本模块（灰度接入），顶层反向导入会
-    形成循环，导致拿到未初始化的半成品模块（组件缺失被 except 吞掉，
-    正文退化为纯文本渲染——曾致 `##`/`**` 字面显示）。
-    """
-    from app.widgets.message_card import _get_formatter_cached, _get_lexer_cached, get_markdown_instance
-
-    return get_markdown_instance, _get_lexer_cached, _get_formatter_cached
 
 
 def _tool_cn_name_safe(name: str) -> str:
@@ -494,8 +485,7 @@ def _highlight_inner_cached(code: str, lang: str) -> Optional[str]:
     try:
         from pygments.formatters import HtmlFormatter
 
-        _, get_lexer_cached, _ = _md_components()
-        lexer = get_lexer_cached(lang)
+        lexer = _get_lexer_cached(lang)
         # QTextDocument 没有网页的 Pygments 样式表。缓存带主题颜色的 token，
         # 才能让原生代码块显示与简洁模式相同的语法高亮。
         inner = highlight(code, lexer, HtmlFormatter(style=style, noclasses=True, nowrap=True)).removesuffix("\n")
@@ -1195,9 +1185,6 @@ def _block_key(b: Dict[str, Any]) -> str:
 def _md_to_html(md_fragment: str) -> str:
     """markdown 片段 → 注入行内样式的 HTML（Qt 富文本兼容）。"""
     try:
-        get_markdown_instance, _, _ = _md_components()
-        from app.widgets.card_render_core import _escape_bare_hash_headers
-
         md = get_markdown_instance()
         md.reset()
         # 裸井号编号（`#56 …`）会被 Python-Markdown 当成 ATX 标题：字号暴涨、
@@ -2445,23 +2432,11 @@ class ToolSectionWidget(QWidget):
         return ToolCardWidget(b)
 
     # ── 坞态接口（对齐 WebEngine 版 body.streaming-dock） ──
-    def enter_dock(self) -> None:
-        """进入坞态：直接展开（无动画）+ 卡片区限高内滚。"""
-        self._cards_scroll.setMaximumHeight(_DOCK_LOG_MAX)
-        if self._collapsed:
-            self._set_collapsed_instant(False)
-
-    def exit_dock(self) -> None:
-        """退出坞态：解除限高并折叠（对齐 WebEngine 版简洁模式行为）。
-
-        简洁模式语义：流式结束后工具与思考区收起为「工具与思考 · 分项计数」
-        标题栏（WebEngine 版 MessageCard._auto_collapse_tool_section 同行为）。
-        本渲染器 _tool_compact_mode 恒为 True（坞态仅简洁模式启用），
-        结束即折叠；流式期间由 enter_dock 保持展开可见。
-        """
-        self._cards_scroll.setMaximumHeight(_QWIDGETSIZE_MAX)
-        if not self._collapsed:
-            self._set_collapsed_instant(True)
+    def set_dock_active(self, active: bool) -> None:
+        """生成时展开并限制内滚高度，退出时收起整个分区。"""
+        self._cards_scroll.setMaximumHeight(_DOCK_LOG_MAX if active else _QWIDGETSIZE_MAX)
+        if self._collapsed == active:
+            self._set_collapsed_instant(not active)
 
     def _set_collapsed_instant(self, collapsed: bool) -> None:
         """无动画切换折叠态（坞态进出用，避免与限高变化叠加抖动）。"""
@@ -2590,7 +2565,8 @@ class MarkdownBlockViewer(QWidget):
         self._keys: List[Tuple[str, str]] = []
         self._widgets: List[QWidget] = []
         # ── 坞态（Streaming Dock）状态 ──
-        self._dock_active = False
+        # None 表示尚未进入过活动坞，迟到的首个工具块需区分初始状态与已收起状态。
+        self._dock_active: Optional[bool] = None
         # ── CodeWebViewer 兼容属性（MessageCard 动态读写） ──
         self._is_js_ready = True  # Qt 渲染器无 JS 层，恒为就绪态
         self._tool_compact_mode = True  # 简洁模式：工具卡默认折叠（坞态仅此模式启用）
@@ -2608,7 +2584,7 @@ class MarkdownBlockViewer(QWidget):
         Colors.refresh()
 
         # 「工具与思考」区在正文之上（对齐 WebEngine 版 DOM 顺序）
-        self._tool_section = ToolSectionWidget(self)
+        self._tool_section: Optional[ToolSectionWidget] = None
         # 正文块统一挂独立容器：tool_section 常驻顶部、不做位置搬移（[T44]），
         # 独立容器只用于统一管理正文块层级
         self._body_box = QWidget()
@@ -2619,7 +2595,6 @@ class MarkdownBlockViewer(QWidget):
         # 尾部 stretch：无它时最后一个块会被拉满剩余空间（实测代码块被撑到
         # 582px，实际内容仅 113px）。内容顶齐、多余空间留在底部。
         self._body_lay.addStretch(1)
-        self._vbox.addWidget(self._tool_section)
         self._vbox.addWidget(self._body_box)
 
     # ── 公开接口 ──
@@ -2720,13 +2695,12 @@ class MarkdownBlockViewer(QWidget):
         """
         # 仅简洁模式启用坞态；欢迎卡片（light 骨架语义）不进坞态
         on = bool(active) and bool(self._tool_compact_mode) and not self._light
-        if on == self._dock_active:
+        if on == bool(self._dock_active):
             return
         self._dock_active = on
-        if on:
-            self._tool_section.enter_dock()
-        else:
-            self._tool_section.exit_dock()
+        if self._tool_section is None:
+            return
+        self._tool_section.set_dock_active(on)
         QTimer.singleShot(0, lambda: self.contentHeightChanged.emit(self.height()))
 
     def _copy_to_clipboard(self, copy_selection: bool = False) -> None:
@@ -2924,7 +2898,13 @@ class MarkdownBlockViewer(QWidget):
 
         )
 
-        self._tool_section.reconcile(side_items, self._streaming)
+        if side_items and self._tool_section is None:
+            self._tool_section = ToolSectionWidget(self)
+            self._vbox.insertWidget(0, self._tool_section)
+            if self._dock_active is not None:
+                self._tool_section.set_dock_active(self._dock_active)
+        if self._tool_section is not None:
+            self._tool_section.reconcile(side_items, self._streaming)
 
 
     @staticmethod

@@ -28,11 +28,6 @@ def _block_nodes_body() -> str:
     return SRC[i : i + 900]
 
 
-def _after_patch_body() -> str:
-    i = SRC.index("window._v2AfterPatch = function (streaming)")
-    return SRC[i : i + 4000]
-
-
 def test_block_nodes_only_counts_wrappers():
     """块序列只认 patchBlocks 包装层，注入的完成框不得参与 splice 索引。"""
     body = _block_nodes_body()
@@ -42,18 +37,37 @@ def test_block_nodes_only_counts_wrappers():
     )
 
 
-def test_after_patch_dedup_uses_wrapper_identity():
-    """去重：正式块身份用包装层判定，删除段跳过包装层。"""
-    body = _after_patch_body()
-    assert "kb.hasAttribute('data-block-wrapper')" in body, "id 收集必须只认包装层"
-    assert "k2.hasAttribute('data-block-wrapper')) continue" in body, "删除段必须跳过包装层"
+def test_after_patch_deduplicates_only_matching_injected_nodes(qtbot):
+    """同一真实页面覆盖分组、自身/后代 ID、合法但与 Object 原型重名的 ID。"""
+    from app.core.infra.webengine_profile import init_shared_web_profile
+    from app.widgets.card_viewers import CodeWebViewer
 
-
-def test_after_patch_collects_self_and_descendant_ids():
-    """正式块的 data-tool-call-id 可能在外层自身，也可能在 wrapper 内层。"""
-    body = _after_patch_body()
-    assert "_selfTid" in body, "块自身携带的 data-tool-call-id 必须登记"
-    assert "querySelectorAll('[data-tool-call-id]')" in body, "wrapper 内层的 id 也必须登记"
+    init_shared_web_profile()
+    viewer = CodeWebViewer()
+    qtbot.addWidget(viewer)
+    viewer.show()
+    qtbot.waitUntil(lambda: viewer._is_js_ready)
+    state = viewer._run_js_sync("""
+        (function() {
+            const root = document.getElementById('content-placeholder');
+            root.innerHTML = '<div data-block-wrapper data-tool-call-id="top"></div>' +
+                '<div class="dfx-group-body" data-group-hidden><div class="dfx-group-items">' +
+                '<div data-block-wrapper data-tool-call-id="self"><span data-tool-call-id="child"></span></div>' +
+                '</div></div>';
+            const wrappers = window._blockNodes(root);
+            const ids = ['top', 'self', 'child', 'new', 'constructor', ''];
+            const injected = ids.map(id => {
+                const tool = document.createElement('div');
+                tool.dataset.blockKey = 'temporary';
+                tool.dataset.toolCallId = id;
+                root.appendChild(tool);
+                return tool;
+            });
+            window._v2AfterPatch(true, true);
+            return [injected.map(tool => tool.isConnected), wrappers.map(block => block.isConnected)];
+        })()
+    """)
+    assert state == [[False, False, False, True, True, True], [True, True]]
 
 
 def test_skeleton_version_bumped():

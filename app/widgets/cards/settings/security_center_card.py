@@ -12,11 +12,12 @@
 内部兜底，不阻断 UI。
 """
 
+import sys
 import threading
 
 from loguru import logger
 
-from app.tools.sandbox import SandboxConfig, read_approval_policy
+from app.tools.sandbox import SandboxConfig, read_approval_policy, sandbox_backend
 from app.utils.design_tokens import Colors, font_size_css
 from app.utils.utils import get_font_family_css
 
@@ -26,6 +27,7 @@ try:
         ComboBox,
         ExpandGroupSettingCard,
         PushSettingCard,
+        SegmentedWidget,
         SpinBox,
         SwitchSettingCard,
     )
@@ -263,6 +265,10 @@ class SecurityCenterCard(QWidget):
         主题刷新遍历调用；子编辑区样式全部来自容器级 QSS，重设即可。
         """
         Colors.refresh()
+        self.setStyleSheet(f"""
+            QLabel#securityHeading {{ color: {Colors.TEXT_PRIMARY}; {font_size_css(22)} font-weight: 600; }}
+            QLabel#securityNote {{ color: {Colors.TEXT_MUTED}; {font_size_css(12)} padding: 5px 1px; }}
+        """)
         for editor in self.findChildren(_ListEditorCard):
             try:
                 editor.refresh_style()
@@ -280,23 +286,22 @@ class SecurityCenterCard(QWidget):
         # ── 沙箱安全卡 ──
         self.sandbox_switch = SwitchSettingCard(
             FIF.CERTIFICATE if FIF else None,
-            "沙箱安全（默认关闭）",
-            "命令与文件操作经检查",
+            "工具执行前检查",
+            "检查文件路径、命令、删除和网络请求。",
         )
         self.sandbox_switch.setToolTip(
-            "AI 执行命令与文件操作经本沙箱检查；关闭后文件、命令、删除审批、网络四层全部失效。"
+            "工具执行前检查默认关闭，需手动开启后才会拦截。"
             "进程配额与垃圾桶不受本开关影响，始终按各自设置生效。"
         )
         self.sandbox_switch.setChecked(bool(self._cfg.get("sandbox_enabled")))
         self.sandbox_switch.checkedChanged.connect(self._on_sandbox_toggled)
-        layout.addWidget(self.sandbox_switch)
 
         # 名单编辑区（挂入下方三大分组卡，不再各自折叠）
         self._path_white = _ListEditorCard(
             "写入白名单（放行 workdir 外写入）",
             "whitelist",
             "如 D:\\other_proj 或 %USERPROFILE%\\docs",
-            tip="读操作不受此限制；相对路径按工作目录解析。",
+            tip="读操作除黑名单外不受路径约束；白名单与 workdir 边界仅约束写入。相对路径按工作目录解析。",
         )
         self._path_black = _ListEditorCard(
             "文件黑名单（读写均拦截）",
@@ -331,7 +336,7 @@ class SecurityCenterCard(QWidget):
             "开启后：删除类命令强制审批（放行/拒绝由你决定）。关闭后删除类命令不再审批。\n"
             "是否保留被删文件看「垃圾桶」开关（独立生效）。\n"
             "命令黑名单（如 cacls）、网络外传、文件黑名单与手动加严的前缀仍会拦。\n"
-            "⚠ 需先开启最上方的「沙箱安全」，否则本开关不生效。"
+            "⚠ 需先开启「工具执行前检查」，否则本开关不生效。"
         )
         self.delete_switch.setChecked(bool(self._cfg.get("delete_protection")))
         self.delete_switch.checkedChanged.connect(self._on_delete_toggled)
@@ -378,7 +383,7 @@ class SecurityCenterCard(QWidget):
             "对具备网络能力的命令生效：curl/wget/nc/scp/ftp 等、git 远程子命令（clone/fetch/pull/push）、"
             "以及代码里的 requests/urllib/Invoke-WebRequest 调用。\n"
             "普通命令里的 URL 只当文本（如 commit message 里的链接），不会触发审批。\n"
-            "⚠ 需先开启最上方的「沙箱安全」。"
+            "⚠ 需先开启「工具执行前检查」。"
         )
         self.net_switch.setChecked(bool(self._cfg.get("network.enabled")))
         self.net_switch.checkedChanged.connect(self._on_network_toggled)
@@ -392,173 +397,83 @@ class SecurityCenterCard(QWidget):
         self.sys_switch.setToolTip(
             "wsl/wmic/sc/reg/schtasks/diskpart/bcdedit 等命令绕过沙箱审批，含其删除类操作，请谨慎启用。\n"
             "不影响 deny 类危险命令（如 cacls，仍硬拦）。\n"
-            "⚠ 需先开启最上方的「沙箱安全」。"
+            "⚠ 需先开启「工具执行前检查」。"
         )
         self.sys_switch.setChecked(bool(self._cfg.get("sys_tools_bypass")))
         self.sys_switch.checkedChanged.connect(self._on_sys_toggled)
 
-        # ── OS 级沙箱开关（macOS Seatbelt；独立于上方沙箱总开关，非 darwin 平台自动无效）──
-        self.os_sandbox_switch = SwitchSettingCard(
-            FIF.TILES if FIF else None,
-            "OS 级沙箱（macOS）",
-            "命令进程包进 sandbox-exec，内核层拦截越界",
-        )
-        self.os_sandbox_switch.setToolTip(
-            "开启后 agent 命令在 macOS Seatbelt 沙箱内执行：工作区与系统临时目录外禁止写入，"
-            "可选禁网。与上方「沙箱安全」审批层正交：审批层决定要不要问你，本层决定进程实际能碰什么。\n"
-            "仅 macOS 生效（sandbox-exec）；Windows/Linux 下开启无效果。\n"
-            "档位：挡写入 = 工作区+/tmp 外禁写、放行网络；挡写入+禁网 = 再拦全部网络。"
-        )
+        self.os_sandbox_switch = SwitchSettingCard(FIF.TILES if FIF else None, "OS 级沙箱", "")
+        self.os_sandbox_switch.setToolTip("隔离内置终端及后台命令，并约束内置文件编辑工具。")
         self.os_sandbox_switch.setChecked(bool(self._cfg.get("os_sandbox.enabled")))
         self.os_sandbox_switch.checkedChanged.connect(self._on_os_sandbox_toggled)
+        self._refresh_os_status()
 
-        # ── 首屏结构：生效状态 + 开关区（全部最外层）+ 折叠明细区 + 说明 ──
-        layout.addWidget(self._build_status_row())
-        layout.addWidget(self.sandbox_switch)
-        layout.addWidget(self.delete_switch)
-        layout.addWidget(self.trash_switch)
-        layout.addWidget(self.net_switch)
-        layout.addWidget(self.sys_switch)
-        layout.addWidget(self.os_sandbox_switch)
-        # ── 审核处理卡（处理方法/审核模型/超时/超时处理，全页仅此一份）──
-        layout.addWidget(self._build_approval_card())
-        # 折叠明细区按「作用对象」分组，不再把无关配置拼进同一组
-        layout.addWidget(self._build_files_group())
-        layout.addWidget(self._build_command_group())
-        layout.addWidget(self._build_delete_group())
-        layout.addWidget(self._build_network_group())
-        layout.addWidget(self._build_quota_group())
-        layout.addWidget(self._build_os_group())
-        layout.addWidget(self._build_backup_group())
+        title = QLabel("安全中心")
+        title.setObjectName("securityHeading")
+        layout.addWidget(title)
+        self.navigation = SegmentedWidget()
+        layout.addWidget(self.navigation, 0, Qt.AlignLeft)
+        self._sections = {}
+        for key, label in (("execution", "执行限制"), ("approval", "审批规则"), ("recovery", "备份与恢复")):
+            self.navigation.addItem(key, label)
+            section = QWidget()
+            section_layout = QVBoxLayout(section)
+            section_layout.setContentsMargins(0, 4, 0, 0)
+            section_layout.setSpacing(8)
+            self._sections[key] = section
+            layout.addWidget(section)
 
-        # ── 底部说明 ──
-        # N1：默认值提示（沙箱与删除审批默认关闭，用户需手动开启）
-        # MCP / upload_file 说明：三类不受本页约束的操作，避免虚假安全感
-        _note_text = (
-            "说明：沙箱安全为应用层拦截；「OS 级沙箱（macOS）」为内核层隔离（Seatbelt），仅 macOS 生效。\n"
-            "沙箱安全与删除审批默认关闭，需手动开启后才会拦截；"
-            "读操作除黑名单外不受路径约束，白名单与 workdir 边界仅约束写入。\n"
-            "进程配额、垃圾桶与 OS 级沙箱不受沙箱开关影响，按各自设置生效。\n"
-            "MCP 工具与 upload_file / webfetch 不受本页约束。"
-        )
-        note = BodyLabel(_note_text) if BodyLabel else QLabel(_note_text)
-        note.setWordWrap(True)
-        note.setToolTip(
-            "MCP 工具（mcp__*）由外部服务提供，其读写/外传行为不在本页检查范围内；"
-            "upload_file（上传到 Gitee）与 webfetch（抓取网页）不受域名黑名单约束。"
-            "如需拦截，请在「工具」页关闭对应工具（关闭后会走审批确认）。"
-        )
-        layout.addWidget(note)
+        execution = self._sections["execution"].layout()
+        execution.addWidget(self.os_sandbox_switch)
+        execution.addWidget(self._build_os_group())
+        execution.addWidget(self._build_quota_group())
+        scope = QLabel("这些限制适用于内置终端和后台命令。文件编辑遵循所选写入权限。")
+        scope.setObjectName("securityNote")
+        scope.setWordWrap(True)
+        scope.setToolTip("第三方插件和外部 MCP 工具（mcp__*）有各自的执行环境。"
+                         "域名检查不覆盖 upload_file 和 webfetch。")
+        execution.addWidget(scope)
 
-        layout.addStretch(1)
+        approval = self._sections["approval"].layout()
+        approval.addWidget(self._build_approval_card())
+        approval.addWidget(self.sandbox_switch)
+        approval.addWidget(self._build_files_group())
+        approval.addWidget(self._build_command_group())
+        approval.addWidget(self.delete_switch)
+        approval.addWidget(self._build_network_group())
 
-    # ══════════════════ 分组收纳 ══════════════════
-
-    def _build_status_row(self) -> QWidget:
-        """生效状态条：一眼看出哪几层规则真正在跑
-
-        存在的理由：本页 5 个开关里有 4 个依赖「沙箱安全」总开关，
-        开关看着是开的但总开关关掉时全部无效。原界面把这个依赖藏在 tooltip 里，
-        用户配完白名单发现不生效，无处可查。
-        """
-        w = QWidget()
-        w.setObjectName("sciStatus")
-        w.setAttribute(Qt.WA_StyledBackground, True)
-        lay = QHBoxLayout(w)
-        lay.setContentsMargins(14, 10, 14, 10)
-        lay.setSpacing(8)
-
-        self._status_title = QLabel("")
-        self._status_title.setObjectName("sciStatusTitle")
-        lay.addWidget(self._status_title)
-
-        self._status_chips: dict = {}
-        self._status_layout = QHBoxLayout()
-        self._status_layout.setSpacing(6)
-        for key, text in (
-            ("files", "文件"),
-            ("command", "命令"),
-            ("delete", "删除"),
-            ("network", "网络"),
-        ):
-            chip = QLabel(text)
-            chip.setObjectName("sciChip")
-            chip.setAttribute(Qt.WA_StyledBackground, True)
-            self._status_chips[key] = chip
-            self._status_layout.addWidget(chip)
-        lay.addLayout(self._status_layout)
-        lay.addStretch(1)
-
-        w.setStyleSheet(self._status_qss())
+        recovery = self._sections["recovery"].layout()
+        recovery.addWidget(self.trash_switch)
+        recovery.addWidget(self._build_delete_group())
+        recovery.addWidget(self._build_backup_group())
         self._refresh_status()
-        return w
+        self.navigation.currentItemChanged.connect(self._select_section)
+        self.navigation.setCurrentItem("execution")
+        self._select_section("execution")
+        layout.addStretch(1)
+        self.refresh_style()
 
-    def _status_qss(self) -> str:
-        Colors.refresh()
-        return f"""
-            QWidget#sciStatus {{
-                background-color: {Colors.CONTENT_BG};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 8px;
-            }}
-            QLabel#sciStatusTitle {{
-                color: {Colors.TEXT_PRIMARY};
-                background: transparent;
-                {font_size_css(12)}
-                font-weight: bold;
-                {get_font_family_css()}
-            }}
-            QLabel#sciChip {{
-                border-radius: 9px;
-                padding: 1px 9px;
-                {font_size_css(11)}
-                {get_font_family_css()}
-            }}
-        """
+    def _select_section(self, selected):
+        for key, section in self._sections.items():
+            section.setVisible(key == selected)
 
-    def _refresh_status(self) -> None:
-        """按配置刷新状态条（总开关/各层开关任一变化时调用）"""
-        if not hasattr(self, "_status_title"):
-            return
-        sandbox_on = bool(self._cfg.get("sandbox_enabled"))
-        # 每层的真实生效条件：沙箱总开关 && 该层自身开关
-        # 「删除」层的自身开关是 delete_protection（垃圾桶独立，另在提示行说明）
-        layers = {
-            "files": True,  # 路径规则无独立开关，随总开关
-            "command": True,  # 命令规则同理
-            "delete": bool(self._cfg.get("delete_protection")),
-            "network": bool(self._cfg.get("network.enabled")),
-        }
-        active = [k for k, own in layers.items() if sandbox_on and own]
-        if sandbox_on:
-            self._status_title.setText("安全中心已开启")
-        else:
-            self._status_title.setText("安全中心已关闭")
-        Colors.refresh()
-        on_qss = (
-            f"background-color: {Colors.SELECTED_BG}; color: {Colors.TEXT_PRIMARY}; "
-            f"border: 1px solid {Colors.BORDER};"
+    def _refresh_status(self):
+        checks = self._cfg.get("sandbox_enabled") is True
+        os_enabled = bool(self._cfg.get("os_sandbox.enabled"))
+        self.sandbox_switch.setContent("文件与命令按下方规则检查。" if checks else "开启后应用下方规则，已有规则会保留。")
+        for control in (self._files_group, self._command_group, self._net_group, self.delete_switch):
+            control.setEnabled(checks)
+        self._net_domains.setEnabled(checks and bool(self._cfg.get("network.enabled")))
+        self._delete_exempt.setEnabled(
+            (checks and bool(self._cfg.get("delete_protection")))
+            or (not os_enabled and bool(self._cfg.get("delete.trash_enabled")))
         )
-        off_qss = (
-            f"background-color: transparent; color: {Colors.TEXT_MUTED}; "
-            f"border: 1px solid {Colors.BORDER};"
+        self._os_group.setEnabled(os_enabled)
+        self.trash_switch.setEnabled(not os_enabled)
+        self.trash_switch.setContent(
+            "OS 沙箱已开启，删除由受限进程执行。"
+            if os_enabled else "运行删除命令前，将可识别的目标移入垃圾桶。"
         )
-        labels = {"files": "文件", "command": "命令", "delete": "删除", "network": "网络"}
-        for key, chip in self._status_chips.items():
-            on = key in active
-            chip.setText(f"{labels[key]} {'✓' if on else '✗'}")
-            chip.setStyleSheet(on_qss if on else off_qss)
-            chip.setToolTip(
-                self._status_tip(key, sandbox_on, layers[key])
-            )
-    def _status_tip(self, key: str, sandbox_on: bool, own_on: bool) -> str:
-        """状态条 chip 的悬停解释（说明为何无效）"""
-        names = {"files": "文件规则", "command": "命令规则", "delete": "删除审批", "network": "网络外传"}
-        if not sandbox_on:
-            return f"{names[key]}未生效：需先开启最上方的「沙箱安全」。"
-        if not own_on:
-            return f"{names[key]}未生效：该层开关已关闭。"
-        return f"{names[key]}生效中。"
 
     def _bind_editor_growth(self, card: "ExpandGroupSettingCard", *editors: "_ListEditorCard") -> None:
         """名单编辑区行数变化 → 冒泡重算分组卡展开高度（延迟一拍等布局落定）
@@ -589,7 +504,7 @@ class SecurityCenterCard(QWidget):
         card = ExpandGroupSettingCard(
             FIF.FOLDER_ADD if FIF else None,
             "文件写入",
-            "改哪些路径要问过你 · 读操作只受黑名单约束",
+            "设置可写目录和需要审批的路径",
         )
         for editor in (self._path_white, self._path_black):
             card.addGroupWidget(editor)
@@ -603,8 +518,9 @@ class SecurityCenterCard(QWidget):
         card = ExpandGroupSettingCard(
             FIF.COMMAND_PROMPT if FIF else None,
             "命令审批",
-            "跑哪些命令要问过你 · 按词边界匹配",
+            "设置命令前缀和系统工具豁免",
         )
+        card.addGroupWidget(self.sys_switch)
         for editor in (self._cmd_allow, self._cmd_confirm):
             card.addGroupWidget(editor)
         self._bind_editor_growth(card, self._cmd_allow, self._cmd_confirm)
@@ -630,8 +546,9 @@ class SecurityCenterCard(QWidget):
         card = ExpandGroupSettingCard(
             FIF.GLOBE if FIF else None,
             "网络外传",
-            "连哪些地址要问过你 · 仅对具备网络能力的命令生效",
+            "配置联网命令检测和域名名单",
         )
+        card.addGroupWidget(self.net_switch)
         card.addGroupWidget(self._net_domains)
         self._bind_editor_growth(card, self._net_domains)
         self._net_group = card
@@ -643,7 +560,7 @@ class SecurityCenterCard(QWidget):
         card = ExpandGroupSettingCard(
             FIF.SPEED_HIGH if FIF else None,
             "进程配额",
-            "内存与进程数上限 · 不受上面任何开关影响",
+            "Windows 命令进程的内存、数量和 CPU 时间上限",
         )
         card.addGroupWidget(self._build_job_limits_row())
         self._quota_group = card
@@ -653,8 +570,8 @@ class SecurityCenterCard(QWidget):
         """OS 级沙箱：档位选择（macOS Seatbelt；开关在上方外层）"""
         card = ExpandGroupSettingCard(
             FIF.TILES if FIF else None,
-            "OS 级沙箱（macOS）",
-            "内核层拦截越界写入/联网 · 仅 macOS 生效",
+            "OS 级沙箱档位",
+            "终端进程与内置文件编辑的写入范围",
         )
         body = QWidget()
         lay = QVBoxLayout(body)
@@ -662,13 +579,10 @@ class SecurityCenterCard(QWidget):
         lay.setSpacing(6)
 
         self.os_level_combo = ComboBox()
-        self.os_level_combo.addItem("挡写入（工作区+/tmp 外禁写，放行网络）", userData="write")
-        self.os_level_combo.addItem("挡写入+禁网（跑不可信脚本用）", userData="write+net")
-        tip = (
-            "挡写入：git push / pip install 等正常用，但改工作区与临时目录外的文件会被内核拒绝。\n"
-            "挡写入+禁网：再拦全部网络（DNS 也不可用），适合跑不可信脚本。\n"
-            "需同时开启上方「OS 级沙箱（macOS）」开关。"
-        )
+        self.os_level_combo.addItem("工作区可写", userData="write")
+        self.os_level_combo.addItem("只读", userData="read-only")
+        self.os_level_combo.addItem("工作区可写并禁网（仅 macOS）", userData="write+net")
+        tip = "macOS 工作区可写档位允许写系统临时目录。Windows 完全禁网档位会阻止命令启动。"
         self.os_level_combo.setToolTip(tip)
         lay.addLayout(self._approval_row("档位", self.os_level_combo, tip))
         card.addGroupWidget(body)
@@ -807,8 +721,10 @@ class SecurityCenterCard(QWidget):
         """联动：AI 审批模式禁用超时两行；摘要行跟随配置"""
         mode = self.approval_mode_combo.currentData() or "manual"
         is_ai = mode == "ai"
-        for w in (self.approval_timeout_spin, self.approval_timeout_action_combo):
-            w.setEnabled(not is_ai)
+        timeout_enabled = not is_ai and self.approval_timeout_spin.value() > 0
+        self.approval_timeout_spin.setEnabled(not is_ai)
+        self.approval_timeout_action_combo.setEnabled(timeout_enabled)
+        self.approval_model_combo.setEnabled(is_ai or (timeout_enabled and self.approval_timeout_action_combo.currentData() == "ai"))
         self.approval_timeout_spin.setToolTip(
             "AI审批模式下无人工等待，不适用超时。" if is_ai else "人工审批等待超时；0 = 不超时。"
         )
@@ -1209,6 +1125,7 @@ class SecurityCenterCard(QWidget):
     def _on_trash_toggled(self, checked: bool):
         self._cfg.set("delete.trash_enabled", bool(checked))
         self._cfg.save()
+        self._refresh_status()
         logger.info(f"[SecurityCenter] 垃圾桶软删除 → {checked}")
 
     def _on_sys_toggled(self, checked: bool):
@@ -1221,15 +1138,33 @@ class SecurityCenterCard(QWidget):
         self._cfg.save()
         self._refresh_status()
 
+    def _refresh_os_status(self):
+        if self._cfg.load_error:
+            status = "安全配置读取失败，已阻止执行"
+        elif not self._cfg.get("os_sandbox.enabled"):
+            status = "已关闭"
+        elif not sandbox_backend():
+            status = "后端不可用，命令将被阻止（Windows 需要 Codex CLI）"
+        elif sys.platform == "win32" and self._cfg.get("os_sandbox.level") == "write+net":
+            status = "Windows 后端无法完全禁网，命令将被阻止"
+        else:
+            name = "Windows Codex CLI" if sys.platform == "win32" else "macOS Seatbelt"
+            mode = {"read-only": "只读", "write": "工作区可写", "write+net": "工作区可写并禁网"}
+            status = f"{name} · {mode.get(self._cfg.get('os_sandbox.level'), '无效配置，命令将被阻止')}"
+        self.os_sandbox_switch.setContent(status)
+
     def _on_os_sandbox_toggled(self, checked: bool):
         self._cfg.set("os_sandbox.enabled", bool(checked))
         self._cfg.save()
+        self._refresh_os_status()
+        self._refresh_status()
         logger.warning(f"[SecurityCenter] OS 级沙箱 → {checked}")
 
     def _on_os_level_changed(self, *_):
         level = self.os_level_combo.currentData() or "write"
         self._cfg.set("os_sandbox.level", level)
         self._cfg.save()
+        self._refresh_os_status()
         logger.info(f"[SecurityCenter] OS 级沙箱档位 → {level}")
 
     def _open_backup_dir(self):

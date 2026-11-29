@@ -7,7 +7,7 @@
 - check_path / check_command / check_network：三分法判定，返回 "allow"|"confirm"|"deny"
 - sandbox_check_tool：工具名 + 参数 → 判定（worker 层唯一入口）
 - stash_delete_targets_to_trash：垃圾桶开启时，删除类命令执行前把目标移入垃圾箱
-- OS 级沙箱（macOS Seatbelt）：build/wrap 把命令包进 sandbox-exec，内核层兑底
+- OS 级沙箱：为终端进程构建独立于审批的执行边界
 
 本模块不弹 UI；审批呈现由 chat_worker 既有弹窗链负责。
 L1 三分法负责「要不要拦截/审批」，OS 级沙箱负责「放行进程实际能碰什么」，两层正交。
@@ -23,10 +23,10 @@ import re
 import shlex
 import shutil
 import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import Optional, Union
+from uuid import uuid4
 
 from loguru import logger
 
@@ -45,7 +45,7 @@ DEFAULT_CONFIG = {
     "command": {"allow_prefixes": [], "confirm_prefixes": []},
     "network": {"enabled": True, "blacklist_domains": []},
     "sys_tools_bypass": False,
-    # OS 级沙箱（macOS Seatbelt/sandbox-exec；非 darwin 平台自动直通）。
+    # OS 级沙箱开启后后端不可用即拒绝命令。
     # enabled 默认 False：新机制完善期不默认开启（与 sandbox_enabled 同理，跨平台默认行为一致）；
     # level: "write"=工作区+/tmp 外禁写（放行网络）| "write+net"=禁写且禁网
     "os_sandbox": {"enabled": False, "level": "write"},
@@ -90,6 +90,7 @@ class SandboxConfig:
             from app.utils.utils import get_app_data_dir
 
             self._path = Path(config_path) if config_path else get_app_data_dir() / "sandbox_config.json"
+        self.load_error = None
         self._data: dict = copy.deepcopy(DEFAULT_CONFIG)
         self.load()
 
@@ -109,9 +110,13 @@ class SandboxConfig:
             return
         try:
             disk = json.loads(self._path.read_text(encoding="utf-8"))
-            self._data = _deep_merge(DEFAULT_CONFIG, disk if isinstance(disk, dict) else {})
-        except Exception as e:  # noqa: BLE001 - 配置损坏回落默认，不阻断启动
-            logger.warning(f"[Sandbox] 配置加载失败，使用默认值: {e}")
+            if not isinstance(disk, dict):
+                raise ValueError("配置根节点必须是对象")
+            self._data = _deep_merge(DEFAULT_CONFIG, disk)
+            self.load_error = None
+        except Exception as e:  # noqa: BLE001
+            self.load_error = str(e)
+            logger.warning(f"[Sandbox] 配置加载失败，已阻止工具执行: {e}")
 
     def save(self) -> None:
         if self._path is None:
@@ -120,6 +125,7 @@ class SandboxConfig:
         tmp = self._path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, self._path)
+        self.load_error = None
 
     def get(self, dotted: str, default=None):
         """点路径读取：get("path.whitelist")"""
@@ -734,14 +740,10 @@ GROUP_READ_NAME = "文件读取"
 
 
 def _tools_in(group_name: str) -> frozenset:
-    """registry 分组成员查询；registry 不可用时返回空集（fail-open）"""
-    try:
-        from app.tools.registry import ToolRegistry
+    """注册表异常交给调用方拒绝，避免把未知工具误作无需检查。"""
+    from app.tools.registry import ToolRegistry
 
-        return ToolRegistry.get_instance().tools_in_group(group_name)
-    except Exception as e:  # noqa: BLE001
-        logger.warning(f"[Sandbox] registry 分组查询失败({group_name}): {e}")
-        return frozenset()
+    return ToolRegistry.get_instance().tools_in_group(group_name)
 
 
 def _current_workdir() -> Path:
@@ -757,6 +759,19 @@ def _current_workdir() -> Path:
     except Exception:  # noqa: BLE001
         pass
     return Path.cwd()
+
+
+def executor_sandbox_verdict(executor, tool_name: str, arguments: dict) -> Verdict:
+    """工作线程用自己的执行目录检查。未配置工作区时仍允许关闭检查的普通会话。"""
+    cfg = SandboxConfig.get_instance()
+    if cfg.load_error:
+        return DENY
+    if cfg.get("sandbox_enabled") is False and cfg.get("os_sandbox.enabled") is False:
+        return ALLOW
+    workdir = executor.get_workdir()
+    if not workdir:
+        return DENY
+    return sandbox_check_tool(tool_name, arguments, cfg, workdir=Path(workdir))
 
 
 def sandbox_check_tool(
@@ -779,6 +794,8 @@ def sandbox_check_tool(
     需要确定性基准的调用方应显式传 workdir。
     """
     cfg = cfg or SandboxConfig.get_instance()
+    if cfg.load_error or not isinstance(cfg.get("sandbox_enabled"), bool):
+        return DENY
     if not cfg.get("sandbox_enabled"):
         return ALLOW
     args = dict(arguments or {})
@@ -1834,29 +1851,50 @@ def read_approval_policy(cfg: Optional[SandboxConfig] = None) -> dict:
 
 
 # ============================================================
-# OS 级沙箱（macOS Seatbelt / sandbox-exec）
+# 终端进程隔离
 # ============================================================
-# L1 三分法（本文件上半部）是执行前软判定；进程放行后无内核围栏。
-# 本节把 agent 命令包进 sandbox-exec：白名单外的写入与（可选）网络在内核层被拒。
-# 仅 darwin 生效；sandbox-exec 缺失 / 未启用 / 包装异常一律原样直通，绝不阻断执行。
 
 _SEATBELT_BIN = "/usr/bin/sandbox-exec"
-_os_sb_profile_cache: dict = {}  # (workdir_real, level) -> profile 文件路径
 
 
-def os_sandbox_active() -> bool:
-    """OS 级沙箱是否生效：darwin + 已启用 + sandbox-exec 存在"""
-    if sys.platform != "darwin":
-        return False
-    try:
-        if not bool(SandboxConfig.get_instance().get("os_sandbox.enabled")):
-            return False
-    except Exception:  # noqa: BLE001 - 配置异常视为关闭
-        return False
-    return Path(_SEATBELT_BIN).exists()
+def sandbox_backend(workspace: Path | None = None) -> str | None:
+    if sys.platform == "darwin":
+        return _SEATBELT_BIN if Path(_SEATBELT_BIN).is_file() else None
+    if sys.platform == "win32":
+        # 仅查找 PATH 的绝对目录，避免从工作区加载同名程序。
+        for entry in os.get_exec_path():
+            directory = Path(entry)
+            if directory.is_absolute():
+                exe = (directory / "codex.exe").resolve()
+                if (workspace is None or not exe.is_relative_to(workspace)) and exe.is_file():
+                    return str(exe)
+    return None
 
 
-def _seatbelt_profile_text(workdir: Path, allow_network: bool) -> str:
+def restricted_level() -> str | None:
+    cfg = SandboxConfig.get_instance()
+    if cfg.load_error:
+        raise PermissionError(f"安全中心配置读取失败: {cfg.load_error}")
+    if cfg.get("os_sandbox.enabled") is False:
+        return None
+    level = cfg.get("os_sandbox.level")
+    if cfg.get("os_sandbox.enabled") is not True or level not in ("read-only", "write", "write+net"):
+        raise PermissionError("OS 沙箱配置无效，请在安全中心重新选择档位")
+    return level
+
+
+def check_restricted_write(workspace: Path | None, target: Path) -> Path:
+    """内置文件工具的写入边界，以展开变量、链接后的实际目标为准。"""
+    level = restricted_level()
+    if level is None:
+        return target
+    target = target.resolve()
+    if level == "read-only" or workspace is None or not target.is_relative_to(workspace.resolve(strict=True)):
+        raise PermissionError(f"安全中心禁止写入 {target}")
+    return target
+
+
+def _seatbelt_profile_text(workdir: Path, allow_network: bool, read_only: bool = False) -> str:
     """生成 SBPL profile（deny default + 白名单 allow 模式）。
 
     ⚠ 实测（macOS 26.6）两个坑，改 profile 结构前先看：
@@ -1873,7 +1911,9 @@ def _seatbelt_profile_text(workdir: Path, allow_network: bool) -> str:
     workdir_raw = str(workdir)
     workdir_real = str(workdir.resolve())
     write_paths = [workdir_raw, workdir_real, "/tmp", "/private/tmp", "/var/folders", "/private/var/folders", "/dev"]
-    write_rule = " ".join(f'(subpath "{p}")' for p in dict.fromkeys(write_paths))
+    if read_only:
+        write_paths = ["/dev/null"]
+    write_rule = " ".join(f"(subpath {json.dumps(p, ensure_ascii=False)})" for p in dict.fromkeys(write_paths))
     lines = [
         "(version 1)",
         "(deny default)",
@@ -1893,44 +1933,24 @@ def _seatbelt_profile_text(workdir: Path, allow_network: bool) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _ensure_profile_file(workdir: Path, level: str) -> Path:
-    """按 (工作区真实路径, 档位) 进程级缓存 profile 文件，temp 下落盘"""
-    import hashlib
-
-    workdir_real = workdir.resolve()
-    key = (str(workdir_real), level)
-    cached = _os_sb_profile_cache.get(key)
-    if cached and Path(cached).exists():
-        return Path(cached)
-    text = _seatbelt_profile_text(workdir, allow_network=(level != "write+net"))
-    digest = hashlib.md5(key[0].encode() + level.encode()).hexdigest()[:12]
-    profile_path = Path(tempfile.gettempdir()) / f"drifox-os-sbx-{digest}.sb"
-    profile_path.write_text(text, encoding="utf-8")
-    _os_sb_profile_cache[key] = str(profile_path)
-    return profile_path
-
-
-def wrap_os_sandbox(command: str, cwd: Optional[Union[str, Path]] = None, use_shell: bool = False) -> str:
-    """把命令包装进 sandbox-exec；未启用/非 darwin/异常时原样返回。
-
-    use_shell 与调用方分流一致：run_safe 传 False（argv 直执行），run_with_shell 传 True。
-    Path A：sandbox-exec -f profile <argv...>（shlex.quote 重组，不引入 shell 解释）
-    Path B：sandbox-exec -f profile /bin/bash -c <command>（quote 防二次解释）
-    """
-    if not os_sandbox_active() or not command.strip():
-        return command
-    try:
-        cfg = SandboxConfig.get_instance()
-        level = str(cfg.get("os_sandbox.level") or "write")
-        if level not in ("write", "write+net"):
-            level = "write"
-        workdir = Path(cwd).expanduser().resolve() if cwd else Path.cwd()
-        profile = _ensure_profile_file(workdir, level)
-        prefix = [_SEATBELT_BIN, "-f", str(profile)]
-        if use_shell:
-            return " ".join(shlex.quote(p) for p in prefix) + f" /bin/bash -c {shlex.quote(command)}"
-        argv = shlex.split(command)
-        return " ".join(shlex.quote(p) for p in [*prefix, *argv])
-    except Exception as e:  # noqa: BLE001 - 包装失败绝不阻断命令执行
-        logger.warning(f"[OS sandbox] 包装失败，直通执行: {e}")
-        return command
+def sandbox_argv(argv: list[str], cwd: Path, workspace: Path, level: str) -> list[str]:
+    """以 argv 启动后端，所有 shell 解释均在受限进程内发生。"""
+    root = workspace.resolve(strict=True)
+    cwd = cwd.resolve(strict=True)
+    if not cwd.is_relative_to(root):
+        raise PermissionError(f"命令工作目录超出工作区 {root}")
+    backend = sandbox_backend(root)
+    if backend is None:
+        raise PermissionError("OS 沙箱后端不可用，已阻止命令。Windows 需在 PATH 中安装 Codex CLI")
+    if sys.platform == "darwin":
+        profile = _seatbelt_profile_text(root, allow_network=level != "write+net", read_only=level == "read-only")
+        return [backend, "-p", profile, *argv]
+    if level == "write+net":
+        raise PermissionError("当前 Windows 后端无法保证完全禁网，已阻止命令")
+    # 使用独立配置名，避免继承用户配置中同名权限组的额外可写目录。
+    name = f"drifox_{uuid4().hex}"
+    filesystem = '":root"="read"'
+    if level == "write":
+        filesystem += f',{json.dumps(root.as_posix(), ensure_ascii=False)}="write"'
+    config = f"permissions.{name}={{filesystem={{{filesystem}}},network={{enabled=true}}}}"
+    return [backend, "sandbox", "-C", str(cwd), "-c", config, "-P", name, "--", *argv]

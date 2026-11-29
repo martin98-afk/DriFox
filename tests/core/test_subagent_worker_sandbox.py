@@ -44,17 +44,23 @@ def test_subagent_blocks_on_confirm_and_deny():
     assert "_ui_denied = True" in src
 
 
-def test_subagent_passes_explicit_workdir():
+def test_subagent_passes_explicit_workdir(monkeypatch):
     """必须显式传 workdir（消除 _current_workdir() 的全局串味）"""
-    src = _src()
-    assert "workdir=Path(_wd) if _wd else None" in src, "未显式传 workdir"
-    assert "get_workdir" in src, "应从 tool_executor 取自身 workdir"
+    from types import SimpleNamespace
+    from app.tools.sandbox import SandboxConfig, executor_sandbox_verdict
+
+    cfg = SandboxConfig(":memory:")
+    executor = SimpleNamespace(get_workdir=lambda: None)
+    monkeypatch.setattr(SandboxConfig, "_instance", cfg)
+    assert executor_sandbox_verdict(executor, "read", {}) == "allow"
+    cfg.set("sandbox_enabled", True)
+    assert executor_sandbox_verdict(executor, "read", {}) == "deny"
 
 
-def test_subagent_sandbox_check_is_fail_open_on_error():
-    """沙箱检查异常 → 放行（安全增强不可阻断正常使用，与主链路同款 fail-open）"""
+def test_subagent_sandbox_check_denies_on_error():
+    """检查失败必须产生拒绝判定。"""
     src = _src()
-    assert "沙箱检查失败放行" in src
+    assert '_sandbox_verdict = "deny"' in src
 
 
 def test_subagent_blocked_result_guides_to_primary_chat():
@@ -67,7 +73,7 @@ def test_subagent_blocked_result_guides_to_primary_chat():
 def test_sandbox_check_runs_before_ui_permission():
     """沙箱判定必须在 UI 权限检查之前（先安全后策略）"""
     src = _src()
-    sandbox_idx = src.find("from app.tools.sandbox import sandbox_check_tool")
+    sandbox_idx = src.find("from app.tools.sandbox import executor_sandbox_verdict")
     ui_idx = src.find("_ui_permission = self._check_ui_tool_permission")
     assert sandbox_idx > 0 and ui_idx > 0
     assert sandbox_idx < ui_idx, "沙箱判定应先于 UI 权限检查"

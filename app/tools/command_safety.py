@@ -8,15 +8,17 @@
   Path C — 拒绝: 黑名单命令直接拦截
 """
 
+import os
 import re
 import shlex
 import subprocess
 import sys
+from pathlib import Path
 from typing import Optional
 
 from loguru import logger
 
-from app.tools.sandbox import wrap_os_sandbox
+from app.tools.sandbox import restricted_level, sandbox_argv
 
 # ============================================================
 # Shell 元字符检测
@@ -584,65 +586,41 @@ def _ensure_no_window(kwargs: dict) -> dict:
     return kwargs
 
 
-def run_safe(command: str, job=None, **kwargs) -> "subprocess.Popen":
-    """Path A: 使用 shell=False 执行安全命令
-
-    参数与 subprocess.Popen 一致。
-    返回 Popen 对象，调用方负责 communicate/wait。
-
-    job: 可选 ProcessJob，创建成功后自动把进程加入 Job
-    （kill-on-close 时连同子进程树一起杀灭）。非 Windows / assign 失败
-    不阻断执行，仅记日志。
-
-    OS 级沙箱：macOS 且安全中心启用 OS 沙箱时，命令包进 sandbox-exec
-    （use_shell=False：argv 直执行，不引入 shell 解释）。
-
-    Windows 特殊处理：如果命令找不到（FileNotFoundError），自动回退到
-    cmd /c 包装，以支持 PATHEXT 解析（如 pip → pip.exe、tsc → tsc.cmd）。
-    """
-    # OS 级沙箱注入（非 darwin / 未启用时原样返回）
-    command = wrap_os_sandbox(command, kwargs.get("cwd"), use_shell=False)
+def run_safe(command: str, job=None, *, workspace=None, **kwargs) -> "subprocess.Popen":
+    """无 shell 元字符的命令直接使用 argv。"""
     args = split_command(command)
     if not args:
         raise ValueError(f"Cannot split command: {command}")
-
-    no_window_kwargs = _ensure_no_window(kwargs)
-    try:
-        proc = subprocess.Popen(args, shell=False, **no_window_kwargs)
-    except FileNotFoundError:
-        # Windows 上 shell=False 不会解析 PATHEXT（.exe/.cmd/.bat 扩展名），
-        # 导致 pip/npm/tsc 等命令找不到。回退到 cmd /c 包装。
-        if sys.platform == "win32" and args:
-            logger.info(f"run_safe: '{args[0]}' not found as executable, retrying with cmd /c")
-            proc = subprocess.Popen(
-                ["cmd", "/c"] + args,
-                shell=False,
-                **no_window_kwargs,
-            )
-        else:
-            raise
-    _assign_to_job(proc, job)
-    return proc
+    return _launch(command, args, job, workspace, kwargs)
 
 
-def run_with_shell(command: str, job=None, **kwargs) -> "subprocess.Popen":
-    """Path B: 使用 shell=True 执行复杂命令（需外部审批保障）
+def run_with_shell(command: str, job=None, *, workspace=None, **kwargs) -> "subprocess.Popen":
+    """重定向、管道等由沙箱内的 shell 解释。"""
+    return _launch(command, None, job, workspace, kwargs)
 
-    此路径仅在命令包含 shell 元字符时使用。
-    调用方必须确保命令已通过用户审批。
 
-    job: 可选 ProcessJob，同 run_safe。
-
-    OS 级沙箱：macOS 且安全中心启用 OS 沙箱时，命令包进
-    sandbox-exec ... /bin/bash -c（use_shell=True，quote 防二次解释）。
-    """
-    # OS 级沙箱注入（非 darwin / 未启用时原样返回）
-    command = wrap_os_sandbox(command, kwargs.get("cwd"), use_shell=True)
-    proc = subprocess.Popen(
-        command,
-        shell=True,
-        **_ensure_no_window(kwargs),
-    )
+def _launch(command, args, job, workspace, kwargs):
+    kwargs = _ensure_no_window(kwargs)
+    level = restricted_level()
+    if level is not None:
+        cwd = Path(kwargs.get("cwd") or Path.cwd()).resolve(strict=True)
+        if args is None:
+            if sys.platform == "win32":
+                cmd = Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"
+                args = [str(cmd), "/d", "/c", command]
+            else:
+                args = ["/bin/bash", "-c", command]
+        argv = sandbox_argv(args, cwd, Path(workspace) if workspace is not None else cwd, level)
+        proc = subprocess.Popen(argv, shell=False, **kwargs)
+    elif args is None:
+        proc = subprocess.Popen(command, shell=True, **kwargs)
+    else:
+        try:
+            proc = subprocess.Popen(args, shell=False, **kwargs)
+        except FileNotFoundError:
+            if sys.platform != "win32":
+                raise
+            proc = subprocess.Popen(["cmd", "/c", *args], shell=False, **kwargs)
     _assign_to_job(proc, job)
     return proc
 

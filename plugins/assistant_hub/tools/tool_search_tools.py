@@ -8,8 +8,8 @@ MCP 工具），返回完整定义（name + description + parameters）；mode=l
 
 tool_execute：中转执行搜到的工具。为什么需要：API 层只允许模型调用本次
 请求 tools 列表里的工具，未注入 schema 的工具模型发不出调用（实测确认），
-必须经本工具中转。执行时走 registry impl / MCP call_tool_sync，与直接
-调用同一条分发链；全局 deny 策略的工具中转也拒绝（安全网保留）。
+必须经本工具中转。宿主将其解析成目标工具调用，
+经同一套权限、沙箱、插件上下文和执行器分发。
 
 对齐 CodeBuddy ToolSearchTool（queries 全文搜索 + tool_names 精确查找 +
 top_k 截断）；其中转执行即 CodeBuddy 的 DeferExecuteTool。

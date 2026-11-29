@@ -327,6 +327,7 @@ class OpenAIChatWorker(QThread):
         self.tools = tools or []
         self.stream = stream
         self.tool_executor = tool_executor
+        self._permission_serializer = threading.Lock()
         self.tool_start_callback = tool_start_callback
         self.get_stage_prompt = get_stage_prompt
         self.stage_changed_callback = stage_changed_callback
@@ -1613,6 +1614,8 @@ class OpenAIChatWorker(QThread):
             *args: 传递给回调/信号的参数
         """
         try:
+            if signal_name in ("finished_with_content", "error_occurred"):
+                self._finish_turn_snapshot()
             # 映射 signal_name 到 WorkerEvent
             event = self._signal_name_to_event(signal_name)
             if event:
@@ -2345,8 +2348,8 @@ class OpenAIChatWorker(QThread):
     def run(self):
         from app.core.tools.turn_snapshot import TurnSnapshots
 
-        get_workdir = getattr(self.tool_executor, "get_workdir", None)
-        snapshot = TurnSnapshots.start(get_workdir()) if callable(get_workdir) else None
+        get_workdir = getattr(getattr(self, "tool_executor", None), "get_workdir", None)
+        self._turn_snapshot = TurnSnapshots.start(get_workdir()) if callable(get_workdir) else None
         try:
             current_messages = self.messages.copy()
             current_session_messages = list(self.session_messages)
@@ -2945,12 +2948,7 @@ class OpenAIChatWorker(QThread):
             # HTTP 客户端在本线程关闭（放最前：后面步骤若抛异常，finally 中断
             # 就再没有机会把连接池交给本线程释放，只能等主线程 gc 析构）
             self._close_http_client()
-            if snapshot:
-                store, before = snapshot
-                try:
-                    store.finish(before, self.session_id)
-                except Exception as exc:
-                    logger.warning(f"回合快照保存失败：{exc}")
+            self._finish_turn_snapshot()
             # 工具执行完成后，清理 round 缓存（为下一轮 API 调用做准备）
             self._permission_cache.clear_round()
             # 🛡️ 取消退出兜底：主循环 `while not self._is_cancelled` 直接退出时
@@ -2961,6 +2959,16 @@ class OpenAIChatWorker(QThread):
             # 注入落点只在本轮有效：清空防跨轮悬挂已失效的列表对象
             self._live_messages = None
             self._live_session_messages = None
+
+    def _finish_turn_snapshot(self):
+        snapshot = getattr(self, "_turn_snapshot", None)
+        if snapshot:
+            self._turn_snapshot = None
+            store, before = snapshot
+            try:
+                store.finish(before, self.session_id)
+            except Exception as exc:
+                logger.warning(f"回合快照保存失败：{exc}")
 
     def _make_assistant_msg(self, content, model_name, reasoning_content, timestamp):
         """构建 assistant 消息 dict（消除 3 处重复构造）"""
@@ -4306,7 +4314,6 @@ class OpenAIChatWorker(QThread):
 
     # ========== 并行工具执行 ==========
     # 用户交互类工具的串行化锁：确保同一时间只有一个工具等待用户响应（权限审批、提问）
-    _permission_serializer = threading.Lock()
     # 取消哨兵：与普通 None 返回值区分
     _TOOL_CANCELLED = object()
 
@@ -4887,25 +4894,18 @@ class OpenAIChatWorker(QThread):
         return True  # 允许执行
 
     def _sandbox_verdict(self, tool_name, arguments):
-        """沙箱判定；失败放行（fail-open：安全增强不可阻断正常使用）
+        """沙箱判定；检查异常时拒绝本次调用。
 
         显式传本执行器的 workdir：`_current_workdir()` 回退源是全局单例，
         多窗口并发时会拿到"最后一次调用者"的 workdir（串味）。
         """
         try:
-            from pathlib import Path
+            from app.tools.sandbox import executor_sandbox_verdict
 
-            from app.tools.sandbox import sandbox_check_tool
-
-            wd = None
-            try:
-                wd = self.tool_executor.get_workdir()
-            except Exception:  # noqa: BLE001 - 取不到基准时回退内部默认
-                wd = None
-            return sandbox_check_tool(tool_name, dict(arguments or {}), workdir=Path(wd) if wd else None)
+            return executor_sandbox_verdict(self.tool_executor, tool_name, arguments)
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"[Sandbox] 检查失败放行: {e}")
-            return None
+            logger.warning(f"[Sandbox] 检查失败，已拒绝工具 {tool_name}: {e}")
+            return "deny"
 
     def _backup_delete_targets(self, arguments):
         """删除类命令执行前，垃圾桶开启时把目标移入垃圾箱（软删除，可找回）
@@ -4940,7 +4940,8 @@ class OpenAIChatWorker(QThread):
             if not is_trash_delete_command(command):
                 return
             cfg = SandboxConfig.get_instance()
-            if not cfg.get("delete.trash_enabled"):
+            if not cfg.get("delete.trash_enabled") or cfg.get("os_sandbox.enabled"):
+                # 受限命令由沙箱内的进程操作文件，宿主不能预先移动目标。
                 return
             wd = None
             try:
@@ -5141,7 +5142,7 @@ class OpenAIChatWorker(QThread):
                 )
             except Exception as e:
                 logger.warning(f"[ToolCall] 权限检查失败: {e}")
-                should_continue = True  # 权限检查失败时默认放行
+                return {"role": "tool", "tool_call_id": tool_call_id, "content": "权限检查失败，本次调用已停止"}
             finally:
                 # ⚠️ finally：权限检查抛异常也要记下这一段的耗时
                 self._mark_tool_phase(tool_call_id, "perm")
