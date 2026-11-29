@@ -656,9 +656,16 @@ def content_to_markdown(content: Any) -> str:
             if isinstance(args, dict) and args:
                 # 按 value 类型排序：字符串优先显示（如 path），复杂类型（list/dict）放后面
                 # 这样即使 JSON 被截断，关键短字段如 path 也不会丢失
-                sorted_items = sorted(args.items(), key=lambda x: (0 if isinstance(x[1], str) else 1, len(str(x[1]))))
+                strings = []
+                others = []
+                for item in args.items():
+                    (strings if isinstance(item[1], str) else others).append(item)
+                strings.sort(key=lambda item: len(item[1]))
+                # path + 大型 payload 很常见。仅在多个非字符串字段之间需要比较长度。
+                if len(others) > 1:
+                    others.sort(key=lambda item: len(str(item[1])))
                 args_parts = []
-                for k, v in sorted_items:
+                for k, v in (*strings, *others):
                     if isinstance(v, str):
                         if len(v) > 200:
                             # 截断长字符串但保留 JSON 合法性

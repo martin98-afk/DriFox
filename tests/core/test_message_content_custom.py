@@ -115,3 +115,18 @@ def test_large_tool_preview_preserves_complete_json_values_inside_first_field():
     assert 0 < len(visible) < len(data["rows"])
     assert visible == data["rows"][:len(visible)] and len(data["rows"]) == 5000
     assert _safe_truncate_json_array_or_object('[1,2,333]', 5) == '[1,2]'
+
+
+def test_tool_preview_orders_short_fields_without_formatting_the_only_container():
+    import orjson
+
+    class Rows(list):
+        def __str__(self):
+            raise AssertionError("单一结构化参数无需转换为 Python 字符串")
+
+    args = {"rows": Rows([{"qty": 3}]), "description": "long text", "path": "x"}
+    block = {"type": "tool_result", "name": "bulk", "arguments": args}
+    line = next(line for line in content_to_markdown([block]).splitlines() if line.startswith("args: "))
+    decoded = orjson.loads(line[6:])
+    assert list(decoded) == ["path", "description", "rows"]
+    assert decoded["rows"] == [{"qty": 3}]

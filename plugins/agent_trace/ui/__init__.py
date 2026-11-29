@@ -278,7 +278,7 @@ def _tps_color(tps: float) -> str:
     return _COLOR_FAST
 
 
-# 页脚平均吞吐量专用 hub（与轨迹卡实例解耦的模块级单例；
+# 页脚与轨迹卡共享的窗口采集器 hub（模块级单例；
 # 轨迹卡未打开也能对任意窗口惰性建 collector 并重投影落盘消息）
 _FOOTER_HUB = None
 
@@ -295,6 +295,11 @@ def _footer_hub(hub_cls):
 def register_ui(registry) -> None:
     """注册 agent_trace 的 UI 组件。"""
     # 热重载兼容：清理旧子模块缓存（避免 Python 用旧 sys.modules 引用）
+    global _FOOTER_HUB
+    if _FOOTER_HUB is not None:
+        _FOOTER_HUB.dispose()
+        _FOOTER_HUB.deleteLater()
+        _FOOTER_HUB = None
     prefix = "ui_plugin_agent_trace."
     stale = [k for k in sys.modules if k.startswith(prefix)]
     for k in stale:

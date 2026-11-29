@@ -608,6 +608,7 @@ class AnthropicMessagesTransport:
     """Anthropic Messages 协议传输器（无状态，进程级共享实例）。"""
 
     id = "anthropic_messages"
+    supports_input_capture = True
     supports_streaming = True
 
     # ---------- 组装 ----------
@@ -673,6 +674,7 @@ class AnthropicMessagesTransport:
         api_messages: Optional[List[Dict[str, Any]]] = None,
         client: Any = None,
         cap_max_tokens: Any = None,
+        request_observer=None,
     ) -> Any:
         """发请求并返回产出 StreamEvent 的流（惰性迭代，调用即发请求）。
 
@@ -751,6 +753,8 @@ class AnthropicMessagesTransport:
         # 重试一次即可，不叠加到 worker 的重试链（那会整轮重发消息）
         for attempt in range(2):
             try:
+                if request_observer is not None:
+                    request_observer(body)
                 resp = requests.post(
                     url,
                     headers=headers,
@@ -790,6 +794,8 @@ class AnthropicMessagesTransport:
                     f"{detail[:160]}"
                 )
                 try:
+                    if request_observer is not None:
+                        request_observer(body)
                     resp = requests.post(
                         url,
                         headers=headers,

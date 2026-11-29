@@ -148,6 +148,7 @@ class HistoryFirstPaintGate(QObject):
         self._last_layout_height: Any = None
         self._layout_quiet_since = 0.0
         self._visible_stable_samples = 0
+        self._settled_bottom_viewport = False
         self._hint_visible = False
 
     # ── 观测（测试 / 诊断用） ──────────────────────────────
@@ -198,6 +199,7 @@ class HistoryFirstPaintGate(QObject):
         self._last_visible_sig = None
         self._last_layout_height = None
         self._layout_quiet_since = self._started_at
+        self._settled_bottom_viewport = False
         self._visible_stable_samples = 0
         self._hint_visible = False
         if not ENABLED:
@@ -334,7 +336,11 @@ class HistoryFirstPaintGate(QObject):
             # 屏外 viewer 分批上报，实测两次提交之间可间隔约 300ms；
             # 只延长安静窗口，不等待每张屏外卡就绪（卡片失败仍会揭示）。
             hold_ms = 450
-        if settled and visible_stable and quiet_ms >= hold_ms:
+        bottom_viewport = settled and not at_reading_position and bool(state.get("settled_bottom_viewport"))
+        # 两拍均为完整尾屏且屏幕坐标未变，屏外布局可以在既有贴底跟随下继续。
+        bottom_ready = bottom_viewport and self._settled_bottom_viewport
+        self._settled_bottom_viewport = bottom_viewport
+        if settled and visible_stable and (bottom_ready or quiet_ms >= hold_ms):
             self.reveal(stick_bottom=not at_reading_position)
             return
 

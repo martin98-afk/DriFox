@@ -637,7 +637,7 @@ class MessageCard(SimpleCardWidget):
         self._active_thinking_block: Optional[dict] = None
         # [E6] 流式协议状态机增量检测状态（append_text 首批懒建；流重置/finish/cleanup 置 None）
         self._proto_state: Optional[dict] = None
-        self._pending_content: Optional[str] = None
+        self._pending_content: str | list | None = None
         # 首段直接渲染，后续从活动块合并刷新。
         self._streaming_live_timer = QTimer(self)
         self._streaming_live_timer.setSingleShot(True)
@@ -4509,8 +4509,10 @@ class MessageCard(SimpleCardWidget):
         # [L3] 内容整体替换：此前的「宽度→高度」预测全部失效
         self._height_cache.clear()
         if self.role == "assistant":
-            self._content_data = ensure_content_blocks(content)
-            rendered = content_to_markdown(self._content_data)
+            # 卡片自己构造的待渲染块已经规范化。首次挂载只需生成展示内容。
+            owns_pending = isinstance(content, list) and content is self._content_data and content is self._pending_content
+            if not owns_pending:
+                self._content_data = ensure_content_blocks(content)
             # [PERF] 內容已整體替換，失效舊工具塊 markdown 緩存
             if self.viewer and hasattr(self.viewer, "_tool_md_cache"):
                 self.viewer._tool_md_cache.clear()
@@ -4519,16 +4521,19 @@ class MessageCard(SimpleCardWidget):
             if isinstance(content, list):
                 # 使用 content_to_text 正确提取文本，图片块转为 [图片] 占位符
                 self._content_data = content
-                rendered = content_to_text(content)
             else:
                 self._content_data = str(content or "")
-                rendered = self._content_data
 
         if not self._lazy_rendered:
-            # 懒渲染阶段，保存内容等待进入可视区域
-            self._pending_content = content
+            self._pending_content = self._content_data
             return
 
+        if self.role == "assistant":
+            rendered = content_to_markdown(self._content_data)
+        elif isinstance(self._content_data, list):
+            rendered = content_to_text(self._content_data)
+        else:
+            rendered = self._content_data
         if self.role == "welcome" and isinstance(self.viewer, _EmptyWelcomeViewer):
             if self._is_builtin_empty_welcome(rendered):
                 self.viewer.apply_style(self)

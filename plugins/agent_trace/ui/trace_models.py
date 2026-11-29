@@ -265,6 +265,7 @@ class TraceRecord:
     # message_extras：轻量消息的 reasoning 懒读钩子（collector 注入，
     # detail_panel Thinking tab 展开时调用）。无剥离时为 None。
     reasoning_loader: Optional[Callable[[], str]] = None
+    message: Optional[Dict[str, Any]] = None  # 会话消息字段，供结构检查器按需展开
 
     @property
     def lane(self) -> Lane:

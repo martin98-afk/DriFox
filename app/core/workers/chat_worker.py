@@ -2197,6 +2197,12 @@ class OpenAIChatWorker(QThread):
                 impl = self._impl
                 if _accepts_per_request_client(impl.create_stream):
                     # 首选路径：资源逐请求传入，与共享实例无关，零竞态窗口
+                    options = {}
+                    backend = getattr(getattr(self._worker, "tool_executor", None), "_backend", None)
+                    observe = getattr(backend, "capture_model_input", None)
+                    if getattr(impl, "supports_input_capture", False) and callable(observe):
+                        sid = self._worker.session_id
+                        options["request_observer"] = lambda body: observe(sid, self.id, body)
                     return impl.create_stream(
                         llm_config,
                         messages,
@@ -2205,6 +2211,7 @@ class OpenAIChatWorker(QThread):
                         api_messages=api_messages,
                         client=self._worker._get_http_client(),
                         cap_max_tokens=self._worker._cap_max_output_tokens,
+                        **options,
                     )
                 # 兼容路径：仅支持 set_* 注入的旧实现。浅拷贝出本请求私有实例再注入，
                 # 写入不外溢到共享单例（浅拷贝安全：transport 只持有标量回调属性）。

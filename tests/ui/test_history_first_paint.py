@@ -729,6 +729,7 @@ def test_held_history_thumb_stays_under_pointer_on_relayout(ui_app, qtbot):
     from PyQt5.QtCore import QEvent, Qt
 
     mw = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
     _reset_to_empty_session(mw)
     sid = _seed_history(mw, _make_messages(600, True), "thumb-range-change")
     mw._switch_to_session_by_id(sid)
@@ -737,23 +738,40 @@ def test_held_history_thumb_stays_under_pointer_on_relayout(ui_app, qtbot):
     old_card = mw._batch_cards[-1][0]
     qtbot.waitUntil(old_card.is_layout_height_settled, timeout=10000)
     limits = old_card.minimumHeight(), old_card.maximumHeight()
-    start = _slider_rect(bar).center()
+    window = ui_app["tm"]
+    window_size = window.size()
+    # 握住中心下方，确保重排后保留实际按住的点。
+    offset = QPoint(0, 5)
+    start = _slider_rect(bar).center() + offset
     grip = QPoint(start.x(), bar.height() * 3 // 4)
+    global_grip = bar.mapToGlobal(grip)
     _slider_event(bar, QEvent.MouseButtonPress, start, Qt.LeftButton, Qt.LeftButton)
     try:
         _slider_event(bar, QEvent.MouseMove, grip, Qt.NoButton, Qt.LeftButton)
-        assert bar.isSliderDown() and abs(_slider_rect(bar).center().y() - grip.y()) <= 3
+        assert bar.isSliderDown() and abs((_slider_rect(bar).center() + offset).y() - grip.y()) <= 3
         before = bar.maximum()
         # 屏外长回复异步落高/折叠；期间不再移动鼠标，增长和收缩都要保持握点。
         old_card.setFixedHeight(old_card.height() + 12000)
         qtbot.waitUntil(lambda: bar.maximum() > before + 10000)
-        assert abs(_slider_rect(bar).center().y() - grip.y()) <= 3
+        assert abs((_slider_rect(bar).center() + offset).y() - grip.y()) <= 3
+        expanded_value = bar.value()
         old_card.setMinimumHeight(limits[0])
         old_card.setMaximumHeight(limits[1])
         qtbot.waitUntil(lambda: bar.maximum() < before + 2000)
-        assert abs(_slider_rect(bar).center().y() - grip.y()) <= 3
+        assert abs((_slider_rect(bar).center() + offset).y() - grip.y()) <= 3
+        # 模拟晚于 rangeChanged 到达的旧滚动值，鼠标仍然按住且没有下一次 move。
+        bar.setValue(expanded_value)
+        assert abs((_slider_rect(bar).center() + offset).y() - grip.y()) <= 3
+        track_height = bar.height()
+        window.resize(window.width(), window.height() + 80)
+        qtbot.waitUntil(lambda: bar.height() >= track_height + 40)
+        assert abs(bar.mapToGlobal(_slider_rect(bar).center() + offset).y() - global_grip.y()) <= 3
+        global_grip -= QPoint(0, 40)
+        _slider_event(bar, QEvent.MouseMove, bar.mapFromGlobal(global_grip), Qt.NoButton, Qt.LeftButton)
+        assert abs(bar.mapToGlobal(_slider_rect(bar).center() + offset).y() - global_grip.y()) <= 3
     finally:
-        _slider_event(bar, QEvent.MouseButtonRelease, grip, Qt.LeftButton, Qt.NoButton)
+        _slider_event(bar, QEvent.MouseButtonRelease, bar.mapFromGlobal(global_grip), Qt.LeftButton, Qt.NoButton)
+        window.resize(window_size)
     qtbot.waitUntil(
         lambda: any(
             c["in_view"] and c["role"] == "assistant" and c["js_ready"]

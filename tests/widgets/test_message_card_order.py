@@ -685,3 +685,27 @@ def test_skeleton_cache_version_bumped_for_v34():
     src = _extract_src()
     m = re.search(r"_SKELETON_CACHE_VERSION = (\d+)", src)
     assert m and int(m.group(1)) >= 34, f"v34 改动骨架 JS 后必须 >= 34，实际 {m.group(1) if m else 'None'}"
+
+
+def test_lazy_card_keeps_detached_blocks_and_renders_only_on_mount(qapp, monkeypatch):
+    from unittest.mock import Mock
+
+    import app.widgets.message_card as mc
+
+    card = mc.MessageCard(role="assistant")
+    card._lazy_rendered = False
+    render = Mock(wraps=mc.content_to_markdown)
+    monkeypatch.setattr(mc, "content_to_markdown", render)
+    source = [{"type": "tool_result", "name": "bulk", "arguments": {"rows": ["<tool>visible"]}}]
+    card.set_content(source)
+    source[0]["arguments"]["rows"][0] = "caller mutation"
+    owned = card._content_data[0]
+    assert owned["arguments"]["rows"] == ["visible"]
+    render.assert_not_called()
+
+    card.viewer = Mock()
+    card._lazy_rendered = True
+    card.set_content(card._pending_content)
+    assert card._content_data[0] is owned
+    render.assert_called_once_with(card._content_data)
+    assert "visible" in card.viewer._markdown_text

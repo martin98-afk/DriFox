@@ -39,10 +39,23 @@ $node = 'tests/ui/test_history_first_paint.py::test_long_history_scrollbar_drag_
 
 长历史用例在临时会话写入 600 轮合成问答，切入会话后向 Qt 滑块发左键按下、32 次移动和松开事件，分别停在中段和第 1 轮。`opening` 从开场拖动，`reading` 先等起始回复排版。其他参数化节点用 `& $py -m pytest --collect-only -q tests/ui/test_history_first_paint.py` 查。长回复回收用例临时拦住目标页面首次提交，先断言摘录可读，再放行页面并断言阅读偏移保持。这样即使机器很快，也能测出等待期的错误。
 
-测从磁盘首次打开时，写入并 flush 后，要用 `history.peek_session_messages(sid) is None` 确认内存里只有索引。现成的真实窗口用例延迟第一段历史的后台读取，随后点第二段，再放行第一段，分别测冷→冷和冷→缓存。用例同时核对最终活动会话、旧工具参数、思考正文及压缩状态。测打开时延要分开记录点击处理返回、目标会话实际切入和正文首次可读三个时刻。
+测从磁盘首次打开时，写入并 flush 后，要用 `history.peek_session_messages(sid) is None` 确认内存里只有索引。现成的真实窗口用例延迟第一段历史的后台读取，随后点第二段，再放行第一段，分别测冷→冷和冷→缓存。用例同时核对最终活动会话、旧工具参数、思考正文及压缩状态。测打开时延要分开记录点击处理返回、目标会话实际切入和正文首次可读三个时刻。在测试数据的最后一段放一个唯一标记。页面 JS 就绪后用 DOM Range 取标记文字的矩形，将页面位置映射到 Qt 聊天视口，并记录首屏加载遮罩撤下的时刻。页面内已经排好的文字有时还会被遮罩挡住数百毫秒。分别保留这些时间戳，需要逐帧判读时用 WGC 核对桌面实际画面。
 
 ```powershell
 & $py -m pytest -q tests/ui/test_history_first_paint.py::test_cold_history_switch_keeps_last_selection
+```
+
+加载带巨型工具参数的历史时，可复用下面的窗口用例。它给工具参数放入 50,000 条记录，让插件在建卡时修改嵌套字段，再核对会话、卡片和思考正文。要测开卡慢在哪里，在同一轮分别给数据库读取、展示数据准备、插件副本、正文预览截断计时。固定字符预算，把首个嵌套数组的条数翻倍，既看耗时也用 JSON 解析器检查截断结果。最后回到真窗口测点击至可读的时间。
+
+```powershell
+& $py -m pytest -q tests/ui/test_history_first_paint.py::test_history_plugin_receives_detached_card_messages
+& $py -m pytest -q tests/core/test_message_content_custom.py
+```
+
+验证流式正文与思考折叠衔接时，`test_compact_group_scroll.py` 在简洁 WebView 里依次送入两段思考和正文、结束流式输出，再点击第一组标题。给录制脚本传入 `tests/ui/test_compact_group_scroll.py::test_upper_group_keeps_reading_position` 就能回看这个过程。复测编辑工具的行数徽标、思考文本泄漏和流式增量更新，用以下组件用例核对内容，再用窗口画面核对外观。
+
+```powershell
+& $py -m pytest -q tests/widgets/test_message_card_streaming_line_stats.py tests/widgets/test_message_card_think_streaming_leak.py tests/widgets/test_stream_diff_pending_tool_gate.py
 ```
 
 ## 操作与静态截屏
@@ -61,6 +74,12 @@ assert png
 
 布局检查记录 `card.mapTo(viewport, QPoint()).y()`、`bar.value()`、`bar.maximum()` 和目标轮次。等待正文排版可读卡片的 `is_layout_height_settled()`。排查页面内容时可单独记录测试回复的唯一文本标记和 DOM 回调时间。Qt 控件抓图、DOM 可读、Windows 已合成画面是三个不同的时刻。出现一帧白闪、字体重叠或上个会话的内容时，查看实际窗口序列。
 
+复现「左键按住右侧滑块，向上拖」时，先确认事件送到聊天区实际显示的 `verticalScrollBar()`。具体握点问题可运行以下节点。它以 600 轮会话为起点，鼠标按在中心下方 5 像素，拖到轨道四分之三处后保持静止。接着让屏外卡片增长 12,000 像素、收回并改变轨道高度，每一步核对屏幕坐标中的握点，允许 3 个逻辑像素的误差。发生偏移时先记鼠标全局坐标、滑块矩形、轨道高度、滚动范围与当前值，再追踪最近一次写滚动值的调用栈。
+
+```powershell
+& $py -m pytest -q tests/ui/test_history_first_paint.py::test_held_history_thumb_stays_under_pointer_on_relayout
+```
+
 ## 录制、截取一帧与播放
 
 在 Windows 交互桌面上运行。录制脚本只选一个使用 `ui_app` 的测试节点，并只采集其主窗口。需要测试解释器中有支持 `window_hwnd` 参数的 `windows-capture`。如缺失，可执行 `uv pip install --python $py windows-capture`。MP4 转码另需 PATH 上的 FFmpeg；查看原始 PNG 不依赖 FFmpeg。
@@ -77,6 +96,8 @@ Invoke-Item "$clip/replay.mp4"
 ```
 
 `frames.csv` 的 `elapsed_ms` 来自 WGC 的帧时间戳，从第一张捕获帧起算。聊天区滑块的按下、松手及当时位置另存于 `actions.csv`。用两表的 `received_ms` 找松手附近的 PNG，这一列采用同一进程的单调时钟，窗口帧的回调到达会有投递延迟。打开同名 PNG 可以放大看某一帧。MP4 沿用源帧间隔，适合交流，判读单帧文字用原始 PNG。默认请求的最小采样间隔为 33 ms；查短闪时另开一次录制，给新目录加 `--interval-ms 0`。用例通过后继续采集 300 ms，让最后一次松手后的合成帧进入录像；用 `--tail-ms 1000` 可以观察更长的动画收尾。PNG 编码、磁盘速度和系统合成都影响可取得的帧数。重放手势时重新运行同一个 pytest 节点；播放视频用于检查已经采到的画面。
+
+窗口停止变化后，相邻两次正文变化可以相隔很久。分析掉帧时只统计持续运动的区间，并给出动作起止与变化帧数。测冷打开则记录点选、首次捕获到目标文字以及最终布局三个时刻，保留静止尾段供人工核对。
 
 如果要量化某条回复的白帧，先在 GUI 线程取正文容器相对窗口的位置，用窗口宽高归一化，再按捕获帧实际宽高裁 ROI，兼容 DPI 与窗口尺寸变化。仅从目标卡进入视口并且 ROI 可定位时计数，报告区域、采样窗口和捕获总帧数。本次长历史对照用了正文左上角最多 320 × 110 逻辑像素，逐帧核对文字；暗色、壁纸、代码高亮等场景需要重新选背景与判据。用 HWND 捕获能避免截到遮挡窗口。模态弹窗若有独立 HWND，需要明确改采那个窗口。
 

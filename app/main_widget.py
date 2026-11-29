@@ -49,6 +49,8 @@ from PyQt5.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QStyle,
+    QStyleOptionSlider,
     QVBoxLayout,
     QWidget,
 )
@@ -3147,6 +3149,24 @@ class OpenAIChatToolWindow(ToolWindow):
             # 点击只认滚动条本体（拖滑块 / 点页槽）；viewport 上的普通点击
             # 不标记，否则“点空白处”会被当成滚动输入。
             self._mark_user_scroll_input_if_scroll_bar(obj, include_viewport=False)
+            if event.button() == Qt.LeftButton and self.__dict__.get("_user_scroll_input_wired"):
+                bar = self.chat_scroll_area.verticalScrollBar()
+                if obj is bar:
+                    option = QStyleOptionSlider()
+                    bar.initStyleOption(option)
+                    handle = bar.style().subControlRect(QStyle.CC_ScrollBar, option, QStyle.SC_ScrollBarSlider, bar)
+                    if handle.contains(event.pos()):
+                        self._history_thumb_grip = (bar, event.globalPos(), event.pos().y() - handle.top())
+                    else:
+                        self.__dict__.pop("_history_thumb_grip", None)
+        elif event.type() in (QEvent.MouseMove, QEvent.Resize, QEvent.Move):
+            grip = self.__dict__.get("_history_thumb_grip")
+            if grip and obj is grip[0] and self.__dict__.get("_thumb_dragging"):
+                if event.type() == QEvent.MouseMove:
+                    self.__dict__.pop("_held_thumb_value", None)
+                    self._history_thumb_grip = (obj, event.globalPos(), grip[2])
+                elif self.__dict__.get("_thumb_drag_range") is not None:
+                    self._align_held_history_thumb(obj, grip)
         # 输入卡 wrapper / 容器尺寸变化 → 同步胶囊光晕底层几何，
         # 否则输入框高度自适应（输入多行内容时）会让光晕"卡"在旧位置
         if event.type() == event.Type.Resize and obj in (
@@ -12643,6 +12663,8 @@ class OpenAIChatToolWindow(ToolWindow):
         self._batch_placeholder_overhead = {}
         self._history_drag_full = False
         self._thumb_dragging = False
+        self.__dict__.pop("_history_thumb_grip", None)
+        self.__dict__.pop("_held_thumb_value", None)
         # 初始化 batch_cards：每个batch对应一个卡片列表，None表示已回收
         self._batch_cards = [None for _ in self._message_batch]
         # 重建 user 前缀和缓存（用于 O(1) 的 round_index 计算）
@@ -12821,6 +12843,23 @@ class OpenAIChatToolWindow(ToolWindow):
                     unrendered_cards += 1
         except (AttributeError, RuntimeError, TypeError):
             return None
+        # 尾部真实卡片连续铺满视口时，上方旧卡落高只改变文档坐标。
+        # 要求滚动值、Qt 上界和容器实际高度同时贴底，排除预抬上界与未落地布局。
+        batches = self.__dict__.get("_batch_cards")
+        fills_bottom = False
+        if (
+            signature and pending_cards == 0 and not self.__dict__.get("_loading_session")
+            and batches and batches[-1] and signature[-1][0] == id(batches[-1][-1])
+            and viewport_top > 0 and viewport_top == bar.maximum() == layout_height - viewport_height
+        ):
+            gap = max(0, layout.spacing())
+            _, last_height, last_top = signature[-1]
+            fills_bottom = (
+                signature[0][2] <= gap
+                and last_top + last_height == viewport_height - layout.contentsMargins().bottom()
+                and all(top == prev_top + prev_height + gap
+                        for (_, prev_height, prev_top), (_, _, top) in zip(signature, signature[1:]))
+            )
         pinned = self.__dict__.get("_jump_reading_card")
         at_reading_position = (
             pinned is not None
@@ -12833,6 +12872,7 @@ class OpenAIChatToolWindow(ToolWindow):
             "visible_cards": visible_cards,
             "pending_cards": pending_cards,
             "offscreen_pending": offscreen_pending,
+            "settled_bottom_viewport": fills_bottom,
             "unrendered_cards": unrendered_cards,
             "at_bottom": at_bottom,
             "away": away,
@@ -19136,6 +19176,13 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def _on_scroll_changed(self, value):
         scroll_bar = self.chat_scroll_area.verticalScrollBar()
+        held = self.__dict__.get("_held_thumb_value")
+        if held is not None and value != held and scroll_bar.minimum() <= held <= scroll_bar.maximum():
+            # 重排后仍握住同一点，忽略迟到的旧 value。下一次真实 move 会先解除保护。
+            if scroll_bar.value() != held:
+                with self._programmatic_scroll():
+                    scroll_bar.setValue(held)
+            return
         # 滑块拖动、平滑滚动的后续拍、外部直接定位均应释放前一次重建的阅读位置。
         if self.__dict__.get("_viewport_reading_anchor") and self._programmatic_scroll_depth <= 0:
             self._forget_reading_offset()
@@ -21721,7 +21768,7 @@ class OpenAIChatToolWindow(ToolWindow):
             vbar = getattr(self.chat_scroll_area, "vScrollBar", None)
             if vbar is not None:
                 vbar.installEventFilter(self)
-                vbar.actionTriggered.connect(self._on_scroll_action_triggered)
+                # qfluentwidgets 的 ScrollBar 是 QWidget，只提供滑块信号。
                 vbar.sliderPressed.connect(self._on_scroll_slider_pressed)
                 vbar.sliderReleased.connect(self._on_scroll_slider_released)
             self._user_scroll_input_wired = True
@@ -21872,7 +21919,25 @@ class OpenAIChatToolWindow(ToolWindow):
         if changed:
             self.chat_layout.activate()
 
+    def _align_held_history_thumb(self, bar, grip) -> None:
+        """重排时用鼠标握点和当前轨道几何恢复位置，保留偏心按住的距离。"""
+        option = QStyleOptionSlider()
+        bar.initStyleOption(option)
+        style = bar.style()
+        groove = style.subControlRect(QStyle.CC_ScrollBar, option, QStyle.SC_ScrollBarGroove, bar)
+        handle = style.subControlRect(QStyle.CC_ScrollBar, option, QStyle.SC_ScrollBarSlider, bar)
+        top = bar.mapFromGlobal(grip[1]).y() - min(grip[2], handle.height() - 1)
+        value = QStyle.sliderValueFromPosition(
+            bar.minimum(), bar.maximum(), top - groove.top(), groove.height() - handle.height(), option.upsideDown
+        )
+        self._held_thumb_value = value
+        if bar.value() != value:
+            with self._programmatic_scroll():
+                bar.setValue(value)
+
     def _on_scroll_slider_released(self) -> None:
+        self.__dict__.pop("_history_thumb_grip", None)
+        self.__dict__.pop("_held_thumb_value", None)
         self._thumb_dragging = False
         self.__dict__.pop("_thumb_drag_range", None)
         self._mark_user_scroll_input()
@@ -21895,6 +21960,10 @@ class OpenAIChatToolWindow(ToolWindow):
             previous = self.__dict__.get("_thumb_drag_range")
             if previous is not None:
                 self._thumb_drag_range = (_mn, _mx)
+                grip = self.__dict__.get("_history_thumb_grip")
+                if grip:
+                    self._align_held_history_thumb(grip[0], grip)
+                    return
                 old_min, old_max = previous
                 if old_max > old_min:
                     # Qt 先发 rangeChanged 再钳 value。按住长历史的滑块时保持轨道位置。

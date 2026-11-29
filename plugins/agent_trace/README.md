@@ -1,13 +1,19 @@
 # agent_trace — 智能体轨迹查看器（v2）
 
-仿照 DeepSeek Harness 的「轨迹」面板。常驻标题栏 `轨迹` tab，点击进入 full 覆盖层。
+从标题栏打开「轨迹」。点左侧消息，右侧按类型显示正文、思考、工具入参、结果或统计。点「字段」可逐层展开该条会话消息，选中叶节点可查看和复制完整值。纯工具调用默认打开字段树。
 
-## 功能（v2 重写）
+## 检查模型输入
+
+顶栏「最近模型输入」展示当前会话最后一次采集到的请求输入。左侧按顺序列出消息和工具，右侧打开正文或调用字段，可直接复制。模型名称、协议、输入数量与采集时间随请求刷新。展开 OpenAI Chat 的 `messages`、Responses 的 `input` / `instructions`、Anthropic 的 `messages` / `system`，或查看同次提交的 `tools`。采集发生在协议转换后、调用 SDK 或 HTTP 客户端前，重试会更新快照。点击「消息轨迹」返回消息列表。
+
+每个窗口只保留当前会话最近的一份输入，历史会话仍可检查已保存的消息字段。采集器订阅前的请求无法回溯。认证头不进入快照，内嵌图片数据以类型和长度代替。大数组按每批 100 项展开。
+
+## 功能
 
 - **三泳道甘特图**：`Input` / `Model` / `Tools` 三条泳道，hover 显示 tooltip、
   点击选中记录。顶栏两个互斥开关切换宽度语义：
-  - `Duration`：条带宽度 ∝ 真实耗时；
-  - `Token`：条带宽度 ∝ token 占比（顺序仍是时间序），顶部刻度换画**累积 token**。
+  - 「按耗时」：条带宽度 ∝ 真实耗时；
+  - 「按 Token」：条带宽度 ∝ token 占比（顺序仍是时间序），顶部刻度换画**累积 token**。
   
   两个都不开 = 等宽铺满（默认）。三者共用同一条时间视口：滚轮以鼠标所在
   时刻为锚点缩放，等宽 / Token 下只铺视口内记录并在窗内重新归一化。
@@ -20,8 +26,7 @@
   同时泳道图自动放大到该轮的实际时间跨度（点同一徽章取消）。
   ⚠️ 轮次归属对齐主程序 `get_user_round_ranges`：user 之前的 hook
   （PreUserMessage 等）归入**紧随其后**那一轮，`SessionStart` 属会话级不归任何轮。
-- **完整内容**：右侧详情按条目类型给 tab（System Prompt / Tools Schema /
-  Request / Response / Thinking / Preview / Raw / Info / 统计），自动换行、可复制。
+- **完整内容**：工具入参与结果独立展示；历史工具消息缺少参数时按调用 ID 查找先前的工具调用。估算 token 带 `≈` 前缀。
 - **右键菜单**：列表右键可复制名称 / 摘要 / 入参 / 结果 / 完整内容，
   **从这里分支**（以**选中的那一条消息**为界复制成新会话）、跳该轮、只看失败。
   分支会自动修补工具调用配对（丢弃孤立 tool 结果、剥掉结果落在截断点之后的
@@ -36,20 +41,20 @@
 |---|---|
 | messages 唯一事实源 | `TraceCollector` 把 `session.messages` 1:1 投影成 records，实时信号**不再**另建记录 → 无重复、无错位 |
 | 实时信号只写 timing 表 | `tool_call_started/result` → `_timing[tool_call_id]`；`stream_started/finished` → `_streams[k]`；投影时按 id/序号回填精确起止 |
-| 增量 diff 信号 | 全量重建后与旧列表比对，只发 `recordsReset` / `recordsAppended(start,count)` / `recordsUpdated(start,count)`；UI 不再无脑全量刷新 → 滚动/选中稳定 |
+| 增量 diff 信号 | 尾部增量投影后比对变更字段，只发 `recordsReset` / `recordsAppended(start,count)` / `recordsUpdated(start,count)`；UI 不再无脑全量刷新 → 滚动/选中稳定 |
 
 时长语义（修 v1「持续时长一直增长」）：
 
-- 消息类条目 duration = 下一条消息 timestamp − 本条 timestamp（存续间隔）；
-- TOOL / ASSISTANT 优先用实时信号精确起止；
+- 消息写入是瞬时事件；时间线按相邻时间戳绘制间距，已保存的执行耗时单独显示；
+- TOOL 使用执行信号或持久化的分阶段耗时，ASSISTANT 使用消息记录的 `elapsed_ms`；
 - 已完成记录的 `duration_ms` 是**固定值**（不再回退 `time.time()`）；
-- in-flight（流式生成中 / 工具执行中）在列表尾部单独展示，落盘后自动被正式记录取代。
+- in-flight（流式生成中（滚动显示最近 140 字符）/ 工具执行中）在列表尾部单独展示，落盘后自动被正式记录取代。
 
 ## 设计要点
 
 | 项 | 说明 |
 |---|---|
-| 字体 | UI 文字走系统字体（`ctx.font_family`）；代码/JSON/数字列用 `Cascadia Mono, Consolas, Menlo, monospace`（DevTools 观感） |
+| 字体 | 检查器采用平台界面字体（Windows 为 Microsoft YaHei UI）；代码/JSON/数字列用 `Cascadia Mono, Consolas, Menlo, monospace`（DevTools 观感） |
 | 配色 | 全部经 `ctx["colors"]` 注入；透明度一律 `with_alpha(QColor(hex), a)` 派生。**禁止** `QColor("rgba(...)")` 字符串 —— Qt 解析失败静默返回黑色（v1 黑块根因） |
 | 工具行摘要 | `tool_arg_summary` 从入参 JSON 里挑可读主参数（`bash cd /d ...`、`read x.py:420-470`、`grep _eq_order in plugins/`），不再直接甩原始 JSON |
 | 列表实现 | `QListWidget` + `QStyledItemDelegate` 自绘；过滤/搜索走「可见索引映射」（`Qt.UserRole+1` 存 record 索引） |
@@ -59,7 +64,7 @@
 
 ## 数据范围
 
-仅当前会话；切换/新建会话自动清空（不持跨会话历史，零磁盘开销）。
+仅当前会话。切换或新建会话会清空请求快照。页脚和面板共用每窗口一份采集器，流式预览只刷新列表，连续落盘事件按 100 ms 合并投影。
 
 ## 已知约束
 
@@ -79,5 +84,5 @@
 ## 手工验证
 
 ```bash
-uv run python -X utf8 tests/_smoke_agent_trace.py        # 结构/注册/实例化/联动
+uv run pytest tests/plugins/test_agent_trace_inspector.py tests/plugins/test_agent_trace_refresh_latency.py
 ```
