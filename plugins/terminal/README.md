@@ -9,3 +9,5 @@
 终端和文件树共用工作台底色，内容显示在面板边框内。顶部的 shell 名称可展开会话菜单。工具栏和菜单跟随 DriFox 的系统字体与字号，终端正文在其基础上收一档，颜色跟随深浅色设置。浅色模式按实际背景自动加深低对比度的文字，命令名、路径、参数和数字都保留语法高亮。
 
 终端页面随插件离线分发，使用 xterm.js 5.3.0 与 xterm-addon-fit 0.8.0。两者的 MIT 许可随附于插件的 `web/vendor/` 目录。
+
+Windows 发行包的 `_internal/winpty/` 目录须保留 pywinpty 随附的 `OpenConsole.exe` 和 `winpty-agent.exe`。缺少 `OpenConsole.exe` 时，打开终端可能立即显示「进程已退出，退出码 3221225786」。

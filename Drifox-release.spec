@@ -8,10 +8,19 @@ from pathlib import Path
 sys.path.insert(0, SPECPATH)
 from build import _exclude_modules, bundle_data, hidden_imports
 
+# pywinpty 的两个后端会从 DLL 所在目录启动各自的控制台宿主。
+binaries = []
+if sys.platform == "win32":
+    from PyInstaller.utils.hooks import get_package_paths
+
+    _, winpty_dir = get_package_paths("winpty")
+    binaries = [(str(Path(winpty_dir) / name), "winpty") for name in ("OpenConsole.exe", "winpty-agent.exe")]
+
 root = Path(SPECPATH)
 a = Analysis(
     [str(root / "main.py")],
     pathex=[SPECPATH],
+    binaries=binaries,
     datas=bundle_data,
     hiddenimports=hidden_imports(),
     excludes=_exclude_modules,
