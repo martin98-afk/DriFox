@@ -112,7 +112,7 @@ class FieldInspector(QWidget):
             parent = stack.pop()
             for i in range(parent.childCount()):
                 item = parent.child(i)
-                item.path = source + item.path[len(old):]
+                item.path = source + item.path[len(old) :]
                 stack.append(item)
         current = self._tree.currentItem()
         path = current.path if current else source

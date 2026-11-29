@@ -657,6 +657,9 @@ def test_restore_step_counts_new_cards(monkeypatch):
         _incremental_visible_batch_count=0,
         _virtual_scroll_buffer=0,
         _resolve_viewport_range=lambda: (3, 3),
+        _is_view_at_bottom=lambda: True,
+        _should_follow_bottom=lambda: True,
+        _has_recent_user_scroll_input=lambda: False,
         _message_batch=[None, None, None, [{"role": "assistant", "content": "重建批次的消息"}]],
         _current_assistant_card=None,
         _last_visible_card_ids=set(),
@@ -890,3 +893,27 @@ def test_prepend_creates_one_screen_and_keeps_original_batch_indices(qapp, monke
     callbacks.pop(0)()
     assert bar.value() == before_restore + 2100
     assert not win._is_loading_history_batches
+
+
+@pytest.mark.parametrize("recent_input", [False, True])
+def test_tail_only_prebuilds_offscreen_placeholder_after_scroll_input(recent_input):
+    placeholder = MagicMock()
+    win = _make_window(
+        _batch_cards=[None, [_card(idx=1)]],
+        _batch_placeholders={0: placeholder},
+        _message_batch=[[{"role": "assistant", "content": "屏外旧回复"}], [{"role": "user", "content": "尾屏"}]],
+        _rendered_card_count=1,
+        _resolve_viewport_range=lambda: (1, 1),
+        _restore_window_batches=lambda: 1,
+        _is_view_at_bottom=lambda: True,
+        _should_follow_bottom=lambda: True,
+        _has_recent_user_scroll_input=lambda: recent_input,
+        _render_message_to_card=MagicMock(),
+        _is_widget_alive=lambda widget: True,
+    )
+    win.chat_layout.indexOf.return_value = 0
+    win._recycle_out_of_view_batches()
+    if recent_input:
+        win._render_message_to_card.assert_called_once_with(win._message_batch[:1], batch_offset=0, anchor_layout_index=0)
+    else:
+        win._render_message_to_card.assert_not_called()

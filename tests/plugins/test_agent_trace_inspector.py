@@ -256,9 +256,12 @@ def test_new_requests_leave_open_reader_in_place(qapp, qtbot, tab):
     pos = scroll.value()
 
     for content in ("intermediate", "latest"):
-        backend.capture_model_input("s", "openai_chat", {"messages": [{"role": "user", "content": content}]})
+        messages = [*messages, {"role": "user", "content": content}]
+        backend.capture_model_input("s", "openai_chat", {"messages": messages})
         card._refresh_input()
         qapp.processEvents()
+        assert group.childCount() == len(messages)
+        assert group.child(len(messages) - 1).value["content"] == content
         assert view._nav.currentItem() is system
         assert group.isExpanded()
         assert editor.textCursor().selectedText() == "keep"
@@ -266,11 +269,20 @@ def test_new_requests_leave_open_reader_in_place(qapp, qtbot, tab):
         if tab:
             assert view._fields._tree.currentItem() is field
 
-    assert view._latest_btn.isVisible()
-    qtbot.mouseClick(view._latest_btn, Qt.LeftButton)
+    # 裁剪前缀后，仍保留正在读的不可变条目，并明确标记它来自旧请求。
+    backend.capture_model_input("s", "openai_chat", {"messages": messages[1:]})
+    assert group.childCount() == len(messages) - 1
+    assert view._active is view._history_item
+    assert "历史请求" in view._source.text()
+    assert editor.textCursor().selectedText() == "keep"
+    assert scroll.value() == pos
+    if tab:
+        assert view._fields._tree.currentItem() is field
+        assert view._fields._path.text() == "历史请求 · messages[0].content"
+    view._nav.setCurrentItem(group.child(group.childCount() - 1))
+    assert view._history_item is None
     assert view._tabs.currentIndex() == tab
     assert editor.toPlainText() == "latest"
-    assert not view._latest_btn.isVisible()
 
 
 def test_switch_window_or_reopen_releases_pinned_request(qapp, qtbot):
@@ -298,14 +310,41 @@ def test_switch_window_or_reopen_releases_pinned_request(qapp, qtbot):
     assert view._text.toPlainText() == "B1"
     card.set_context(ctx_a)
     assert view._text.toPlainText() == "A1"
-    assert not view._latest_btn.isVisible()
+    assert view._history_item is None
     capture(a, "A2")
     card._list_btn.click()
-    assert view._sample is None and view._pending_sample is None
+    assert view._sample is None and view._history_item is None
     card._input_btn.click()
     assert view._text.toPlainText() == "A2"
     capture(a, "A3")
     a.session.session_id = "next-session"
     card._collector.refresh()
     assert view._empty.isVisible()
-    assert view._sample is None and view._pending_sample is None
+    assert view._sample is None and view._history_item is None
+
+
+def test_request_reorder_keeps_fields_and_lazy_pages_live(qapp, qtbot):
+    from plugins.agent_trace.ui.request_inspector import RequestInspector
+
+    view = RequestInspector()
+    view.PAGE = 2
+    qtbot.addWidget(view)
+    tools = [{"type": "function", "function": {"name": f"t{i}", "parameters": {"type": "object"}}} for i in range(5)]
+    view.set_sample(("openai_chat", 1, {"tools": tools}))
+    group = view._nav.topLevelItem(0)
+    view._nav.setCurrentItem(group.more)
+    chosen = group.child(3)
+    view._nav.setCurrentItem(chosen)
+    view._tabs.setCurrentIndex(1)
+    fn = view._fields._tree.topLevelItem(1)
+    fn.setExpanded(True)
+    name = fn.child(0)
+    view._fields._tree.setCurrentItem(name)
+    view.set_sample(("openai_chat", 2, {"tools": [*tools[:2], tools[4], tools[2], tools[3], {"name": "new"}]}))
+    assert view._source.text() == "tools[4]"
+    assert group.isExpanded()
+    assert view._fields._tree.currentItem() is name
+    assert view._fields._path.text() == "tools[4].function.name"
+    assert view._fields._value.toPlainText() == "t3"
+    assert group.child(5).value["name"] == "new"
+    assert view._history_item is None

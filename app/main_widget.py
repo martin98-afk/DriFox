@@ -12850,7 +12850,9 @@ class OpenAIChatToolWindow(ToolWindow):
         batches = self.__dict__.get("_batch_cards")
         fills_bottom = False
         if (
-            isinstance(layout, ChatMessageLayout)
+            STREAM_BOTTOM_EVENT_DRIVEN
+            and isinstance(layout, ChatMessageLayout)
+            and self._should_follow_bottom()
             and signature
             and pending_cards == 0
             and not self.__dict__.get("_loading_session")
@@ -13917,7 +13919,15 @@ class OpenAIChatToolWindow(ToolWindow):
             # 会被「第二步卸载 → 本步重建」无限对拆（T42）。窄窗口保证只有视口
             # 真正邻域立即有内容，圈内其余批次保持占位（视口移动时才被唤醒），
             # 从而让 LRU 淘汰器留有候选、内存上限不被架空。
-            _restore_win = self._restore_window_batches()
+            # 静止贴底时只补视口内占位，保留已建好的近邻页。开始滚动后按原窗口预建。
+            idle_at_end = (
+                self._batch_placeholders
+                and vp_end == len(self._batch_cards) - 1
+                and self._is_view_at_bottom()
+                and self._should_follow_bottom()
+                and not self._has_recent_user_scroll_input()
+            )
+            _restore_win = self._restore_window_batches() if self._batch_placeholders and not idle_at_end else 0
             _restore_start = max(0, vp_start - _restore_win)
             _restore_end = vp_end + 1 + _restore_win
             pending_restore = []

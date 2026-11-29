@@ -246,7 +246,11 @@ class RequestInspector(QWidget):
 
     def _sync_groups(self, body, protocol):
         root = self._nav.invisibleRootItem()
-        groups = {item.section: item for i in range(root.childCount()) if (item := root.child(i)) is not self._history_item}
+        groups = {}
+        for i in range(root.childCount()):
+            item = root.child(i)
+            if item is not self._history_item:
+                groups[item.section] = item
         sections = [key for key in body if key != "model"] or (["model"] if "model" in body else [])
         for key in groups.keys() - set(sections):
             root.removeChild(groups.pop(key))
@@ -264,7 +268,9 @@ class RequestInspector(QWidget):
             group.title = _SECTIONS.get(key, "模型" if key == "model" else key)
             group.setText(0, f"{group.title}    {len(value)}" if isinstance(value, list) else group.title)
             group.setChildIndicatorPolicy(
-                QTreeWidgetItem.ShowIndicator if isinstance(value, list) and value else QTreeWidgetItem.DontShowIndicator
+                QTreeWidgetItem.ShowIndicator
+                if isinstance(value, list) and value
+                else QTreeWidgetItem.DontShowIndicator
             )
             self._sync_children(group)
         return {key: groups[key] for key in sections}
