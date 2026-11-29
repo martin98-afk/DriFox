@@ -1583,6 +1583,55 @@ def _cache_purge(host: Any):
     return purge
 
 
+def _app_restart(host: Any, ctx: Any = None):
+    """重启宿主程序：拉起新进程并退出当前实例。
+
+    返回 ``restart(message="") -> bool``：
+
+    - 成功：当前实例随后退出，返回值一般来不及被插件读取
+    - 失败：返回 False，调用方应恢复 UI 并自己提示用户
+
+    必须**在主线程**调用（``restart_application`` 内部要拿 QApplication 并
+    走 ``app.quit()``）。插件从后台线程请求时走 ui_bridge 的 ``run_on_main``
+    投递，这里直接拒绝并记日志，避免 Qt 对象跨线程访问。
+    """
+
+    def restart(message: str = "") -> bool:
+        from PyQt5.QtCore import QThread
+
+        app = None
+        try:
+            from PyQt5.QtWidgets import QApplication
+
+            app = QApplication.instance()
+        except Exception:
+            app = None
+
+        if app is not None and QThread.currentThread() is not app.thread():
+            logger.warning(
+                f"[Capability:app.restart] plugin={getattr(ctx, 'plugin', '?')} "
+                "在非主线程请求重启，已拒绝（需经 ui_bridge.run_on_main 投递）"
+            )
+            return False
+
+        try:
+            from app.utils.app_restart import restart_application
+
+            ok = restart_application()
+        except Exception as e:
+            logger.error(f"[Capability:app.restart] 重启失败: {e}")
+            return False
+
+        if ok:
+            logger.info(
+                f"[Capability:app.restart] plugin={getattr(ctx, 'plugin', '?')} "
+                f"已重启{('：' + message) if message else ''}"
+            )
+        return ok
+
+    return restart
+
+
 def _config_read(host: Any):
     """按 key 读主程序配置项（非敏感标量）。
 
@@ -2214,6 +2263,7 @@ def register(registry) -> None:
     # 进程级
     reg.register("cache.purge", _cache_purge, surface="ui", owner="core:ui")
     reg.register("process.start", process_core.process_start, surface="ui", owner="core:ui")
+    reg.register("app.restart", _app_restart, surface="ui", owner="core:ui")
     # process.start 首启确认框从插件后台线程走 _dispatch：_Dispatcher 单例必须
     # 在此（主线程）预热，否则由后台线程首建 QObject 再 moveToThread 会损坏
     # Qt 同步状态（实测确认框模态循环内堆崩溃，magpie 0.5.2/0.5.3）。

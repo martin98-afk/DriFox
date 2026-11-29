@@ -364,6 +364,12 @@ CATALOG: Dict[str, CapabilitySpec] = {
             _BOTH,
         ),
         _spec("process.start", _H, "启动后台进程（argv 数组、无 shell；独立于宿主生命周期）", _BOTH),
+        _spec(
+            "app.restart",
+            _H,
+            "重启宿主程序（拉起新进程并退出当前实例；销毁性，会丢弃未保存的界面状态）",
+            _UI,
+        ),
         # ── 配置（按 key 读非敏感标量，不给整个 Settings 对象） ──
         _spec(
             "config.read",
