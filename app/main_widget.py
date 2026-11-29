@@ -22560,27 +22560,65 @@ class OpenAIChatToolWindow(ToolWindow):
                 pass
             widget.deleteLater()
 
+    def _render_attachment_chip(self, path: str):
+        """按路径创建一个 chip 并接到附件栏末尾"""
+        chip = AttachmentChip(path, self._attach_container)
+        # 直连槽而非 lambda：removed 自带 path 参数，语义等价，
+        # 且不会像循环内的 lambda 那样因闭包迟绑定捕获到错误的变量。
+        chip.removed.connect(self._remove_attachment)
+        chip.imagePreviewRequested.connect(self._preview_input_image, Qt.QueuedConnection)
+        self._attach_layout.addWidget(chip)
+
+    def _rendered_chips(self):
+        """当前已渲染的（路径序列, 溢出 chip）
+
+        溢出 chip 是布局里唯一的非 AttachmentChip 组件，没有则返回 None。
+        """
+        paths: list[str] = []
+        overflow_chip = None
+        for i in range(self._attach_layout.count()):
+            item = self._attach_layout.itemAt(i)
+            widget = item.widget() if item else None
+            if widget is None:
+                continue
+            if isinstance(widget, AttachmentChip):
+                paths.append(widget.filepath)
+            else:
+                overflow_chip = widget
+        return paths, overflow_chip
+
     def _rebuild_attachment_chips(self):
-        """按 self._attachments 全量重建附件栏
+        """按 self._attachments 重建附件栏
 
         渲染上限 :attr:`_MAX_VISIBLE_CHIPS`：附件栏没有滚动条，靠限制渲染数量
         控制高度，避免几十个附件时把输入框挤到看不见。超限的附件 **仍然会随消息
         一起发送**，只是不再单独渲染 chip，末尾用一枚「+N」提示还有多少。
+
+        连续添加附件走增量快路径：已有 chip 是目标序列的前缀时只追加尾部
+        （溢出 chip 就地改文案）。全删全建会让整行 chip 先消失再出现，
+        附件多时逐个新建的开销也更大 —— 表现为每加一个附件附件栏闪一下。
         """
-        self._clear_attachment_chips()
         visible = self._attachments[: self._MAX_VISIBLE_CHIPS]
         overflow = len(self._attachments) - len(visible)
-        for path in visible:
-            chip = AttachmentChip(path, self._attach_container)
-            # 直连槽而非 lambda：removed 自带 path 参数，语义等价，
-            # 且不会像循环内的 lambda 那样因闭包迟绑定捕获到错误的变量。
-            chip.removed.connect(self._remove_attachment)
-            chip.imagePreviewRequested.connect(self._preview_input_image, Qt.QueuedConnection)
-            self._attach_layout.addWidget(chip)
-        if overflow > 0:
-            self._attach_layout.addWidget(
-                AttachmentOverflowChip(overflow, len(self._attachments), self._attach_container)
-            )
+        rendered, overflow_chip = self._rendered_chips()
+        if rendered == visible[: len(rendered)]:
+            for path in visible[len(rendered):]:
+                self._render_attachment_chip(path)
+            if overflow > 0:
+                if overflow_chip is not None:
+                    overflow_chip.set_counts(overflow, len(self._attachments))
+                else:
+                    self._attach_layout.addWidget(
+                        AttachmentOverflowChip(overflow, len(self._attachments), self._attach_container)
+                    )
+        else:
+            self._clear_attachment_chips()
+            for path in visible:
+                self._render_attachment_chip(path)
+            if overflow > 0:
+                self._attach_layout.addWidget(
+                    AttachmentOverflowChip(overflow, len(self._attachments), self._attach_container)
+                )
         self._attach_container.setVisible(bool(self._attachments))
 
     def _preview_input_image(self, path: str):

@@ -3548,5 +3548,9 @@ class AttachmentOverflowChip(QLabel):
             f" background: transparent; border: 1px dashed {Colors.BORDER};"
             f" border-radius: {self._CHIP_HEIGHT // 2}px; padding: 0 8px;"
         )
+        self.set_counts(count, total)
+
+    def set_counts(self, count: int, total: int):
+        """就地更新溢出数量（增量重建路径复用同一个 chip，避免整行闪烁）"""
         self.setText(f"+{count}")
         self.setToolTip(f"还有 {count} 个附件未显示（共 {total} 个）\n全部附件都会随消息一起发送")
