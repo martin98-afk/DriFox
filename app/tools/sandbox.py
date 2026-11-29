@@ -26,7 +26,6 @@ import sys
 import time
 from pathlib import Path
 from typing import Optional, Union
-from uuid import uuid4
 
 from loguru import logger
 
@@ -766,7 +765,7 @@ def executor_sandbox_verdict(executor, tool_name: str, arguments: dict) -> Verdi
     cfg = SandboxConfig.get_instance()
     if cfg.load_error:
         return DENY
-    if cfg.get("sandbox_enabled") is False and cfg.get("os_sandbox.enabled") is False:
+    if cfg.get("sandbox_enabled") is False and not os_sandbox_requested(cfg):
         return ALLOW
     workdir = executor.get_workdir()
     if not workdir:
@@ -1857,17 +1856,14 @@ def read_approval_policy(cfg: Optional[SandboxConfig] = None) -> dict:
 _SEATBELT_BIN = "/usr/bin/sandbox-exec"
 
 
-def sandbox_backend(workspace: Path | None = None) -> str | None:
-    if sys.platform == "darwin":
-        return _SEATBELT_BIN if Path(_SEATBELT_BIN).is_file() else None
-    if sys.platform == "win32":
-        # 仅查找 PATH 的绝对目录，避免从工作区加载同名程序。
-        for entry in os.get_exec_path():
-            directory = Path(entry)
-            if directory.is_absolute():
-                exe = (directory / "codex.exe").resolve()
-                if (workspace is None or not exe.is_relative_to(workspace)) and exe.is_file():
-                    return str(exe)
+def os_sandbox_requested(cfg: SandboxConfig) -> bool:
+    """旧版 Windows 沙箱配置不参与本平台的执行和备份决策。"""
+    return sys.platform != "win32" and cfg.get("os_sandbox.enabled") is not False
+
+
+def sandbox_backend() -> str | None:
+    if sys.platform == "darwin" and Path(_SEATBELT_BIN).is_file():
+        return _SEATBELT_BIN
     return None
 
 
@@ -1875,7 +1871,7 @@ def restricted_level() -> str | None:
     cfg = SandboxConfig.get_instance()
     if cfg.load_error:
         raise PermissionError(f"安全中心配置读取失败: {cfg.load_error}")
-    if cfg.get("os_sandbox.enabled") is False:
+    if not os_sandbox_requested(cfg):
         return None
     level = cfg.get("os_sandbox.level")
     if cfg.get("os_sandbox.enabled") is not True or level not in ("read-only", "write", "write+net"):
@@ -1939,18 +1935,8 @@ def sandbox_argv(argv: list[str], cwd: Path, workspace: Path, level: str) -> lis
     cwd = cwd.resolve(strict=True)
     if not cwd.is_relative_to(root):
         raise PermissionError(f"命令工作目录超出工作区 {root}")
-    backend = sandbox_backend(root)
+    backend = sandbox_backend()
     if backend is None:
-        raise PermissionError("OS 沙箱后端不可用，已阻止命令。Windows 需在 PATH 中安装 Codex CLI")
-    if sys.platform == "darwin":
-        profile = _seatbelt_profile_text(root, allow_network=level != "write+net", read_only=level == "read-only")
-        return [backend, "-p", profile, *argv]
-    if level == "write+net":
-        raise PermissionError("当前 Windows 后端无法保证完全禁网，已阻止命令")
-    # 使用独立配置名，避免继承用户配置中同名权限组的额外可写目录。
-    name = f"drifox_{uuid4().hex}"
-    filesystem = '":root"="read"'
-    if level == "write":
-        filesystem += f',{json.dumps(root.as_posix(), ensure_ascii=False)}="write"'
-    config = f"permissions.{name}={{filesystem={{{filesystem}}},network={{enabled=true}}}}"
-    return [backend, "sandbox", "-C", str(cwd), "-c", config, "-P", name, "--", *argv]
+        raise PermissionError("OS 沙箱后端不可用，已阻止命令")
+    profile = _seatbelt_profile_text(root, allow_network=level != "write+net", read_only=level == "read-only")
+    return [backend, "-p", profile, *argv]

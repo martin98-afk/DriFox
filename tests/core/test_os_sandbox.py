@@ -11,7 +11,6 @@ from app.tools.sandbox import (
     SandboxConfig,
     _seatbelt_profile_text,
     restricted_level,
-    sandbox_backend,
 )
 
 SEATBELT = Path("/usr/bin/sandbox-exec")
@@ -33,7 +32,8 @@ def test_default_config_has_os_sandbox():
 def test_unavailable_backend_never_starts_shell(os_sb_enabled, monkeypatch, tmp_path):
     from app.tools.command_safety import run_with_shell
 
-    monkeypatch.setattr(sandbox_mod, "sandbox_backend", lambda workspace: None)
+    monkeypatch.setattr(sandbox_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(sandbox_mod, "sandbox_backend", lambda: None)
     with pytest.raises(PermissionError, match="后端不可用"):
         run_with_shell("echo ok > marker", cwd=tmp_path)
     assert not (tmp_path / "marker").exists()
@@ -135,26 +135,18 @@ class TestOsSandboxIntegration:
         rc, out = _run("python3 -c 'print(6*7)'", tmp_path)
         assert rc == 0 and out == "42", out
 
-@pytest.mark.skipif(sys.platform != "win32" or not sandbox_backend(), reason="需要 Windows Codex CLI")
-def test_windows_child_write_boundary(os_sb_enabled, tmp_path):
-    workspace = tmp_path / "项目 space"
-    workspace.mkdir()
-    rc, out = _run("echo ok > inside.txt", workspace, shell=True)
-    assert rc == 0, out
-    assert (workspace / "inside.txt").is_file()
-    rc, _ = _run("echo ok > ../outside.txt", workspace, shell=True)
-    assert rc != 0
-    assert not (tmp_path / "outside.txt").exists()
-    os_sb_enabled.set("os_sandbox.level", "read-only")
-    rc, _ = _run("echo ok > readonly.txt", workspace, shell=True)
-    assert rc != 0
-    assert not (workspace / "readonly.txt").exists()
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 旧配置兼容")
+def test_windows_runs_without_sandbox_backend(os_sb_enabled, monkeypatch, tmp_path):
     os_sb_enabled.set("os_sandbox.level", "write+net")
-    with pytest.raises(PermissionError, match="禁网"):
-        _run("cmd /c ver", workspace)
+    monkeypatch.setattr(sandbox_mod, "sandbox_backend", lambda: pytest.fail("Windows 不应探测沙箱"))
+    assert restricted_level() is None
+    rc, output = _run("echo ok > marker", tmp_path, shell=True)
+    assert rc == 0, output
+    assert (tmp_path / "marker").exists()
 
 
-def test_background_cwd_cannot_expand_workspace(os_sb_enabled, tmp_path):
+def test_background_cwd_cannot_expand_workspace(os_sb_enabled, tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox_mod.sys, "platform", "darwin")
     from app.tools.bg_manager import BackgroundTaskManager
 
     workspace = tmp_path / "project"
@@ -164,7 +156,8 @@ def test_background_cwd_cannot_expand_workspace(os_sb_enabled, tmp_path):
     assert not (tmp_path / "marker").exists()
 
 
-def test_file_tools_apply_write_mode_at_execution(os_sb_enabled, tmp_path):
+def test_file_tools_apply_write_mode_at_execution(os_sb_enabled, tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox_mod.sys, "platform", "darwin")
     from importlib import import_module
 
     files = import_module("plugins.system-core.tools.file_tools")

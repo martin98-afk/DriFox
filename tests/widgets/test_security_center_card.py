@@ -634,10 +634,10 @@ def test_domain_blacklist_and_quota_are_separate_groups(isolated_cfg):
     毫无关系却同组，是用户反馈"眼花缭乱"的主要来源。
     """
     card = _make_card()
-    assert card._net_domains not in card._quota_group.widgets
+    assert not card._quota_group.isAncestorOf(card._net_domains)
     assert any(w is card._net_domains for w in card._net_group.widgets)
     assert card.job_spins["memory_mb"].parent() is not None
-    assert card.job_spins["memory_mb"] not in card._net_group.widgets
+    assert not card._net_group.isAncestorOf(card.job_spins["memory_mb"])
 
 
 def test_path_rules_and_command_rules_separate(isolated_cfg):
@@ -658,13 +658,18 @@ def test_checks_gate_rules_independently_of_execution_settings(isolated_cfg):
     assert not card._files_group.isEnabled()
     assert not card.delete_switch.isEnabled()
     assert card._approval_card.isEnabled()
-    assert card.os_sandbox_switch.isEnabled()
     card.sandbox_switch.setChecked(True)
     assert card._files_group.isEnabled()
     card.net_switch.setChecked(False)
     assert not card._net_domains.isEnabled()
-    card.os_sandbox_switch.setChecked(True)
+    if sys.platform == "win32":
+        assert not hasattr(card, "mode_buttons")
+        assert card.trash_switch.isEnabled()
+        return
+    card.mode_buttons["read-only"].click()
     assert not card.trash_switch.isEnabled()
-    assert card._os_group.isEnabled()
-    card.os_sandbox_switch.setChecked(False)
+    assert isolated_cfg.get("os_sandbox.level") == "read-only"
+    assert isolated_cfg.get("os_sandbox.enabled") is True
+    card.mode_buttons["off"].click()
+    assert isolated_cfg.get("os_sandbox.enabled") is False
     assert card.trash_switch.isEnabled()

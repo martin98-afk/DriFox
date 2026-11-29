@@ -21,11 +21,9 @@ import pytest
 
 from app.widgets import card_render_core, card_viewers
 from app.widgets.card_render_core import _render_render_fence
+from build import bundle_data
 
 _CARD_VIEWERS_SRC = Path(card_viewers.__file__).read_text(encoding="utf-8")
-_BUILD_SRC = (
-    Path(__file__).resolve().parents[2] / "build.py"
-).read_text(encoding="utf-8")
 
 
 # ============ 一、SVG 围栏：style 前置仍应透传 ============
@@ -135,6 +133,7 @@ def test_skeleton_version_bumped_for_js_change():
 )
 def test_build_includes_echarts_vendor(vendor):
     """macOS 打包版 vendor 目录实测缺这两个文件 → 只能走 CDN，网络一断全空。"""
-    assert f'"{vendor}"' in _BUILD_SRC, (
+    vendor_dir = "app/resources/web/vendor"
+    assert (f"{vendor_dir}/{vendor}", vendor_dir) in bundle_data, (
         f"build.py 未把 {vendor} 打进包，打包版 echarts 依赖 CDN"
     )

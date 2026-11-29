@@ -4386,7 +4386,9 @@ class MessageCard(SimpleCardWidget):
                 self.viewer._is_history = not (self._streaming or self._streaming_finished)
                 # 🐛 流式态同步必须覆盖「已结束的本轮对话」：_is_history=False 只代表
                 # 保持展开，不代表还在流式。Qt 渲染器同规则保持一致。
-                if not self._streaming:
+                if self._streaming:
+                    self.viewer._sync_streaming_dock(True)
+                else:
                     self.viewer._streaming = False
                 self._viewer_layout.addWidget(self.viewer)
                 self._lazy_rendered = True
@@ -4556,6 +4558,8 @@ class MessageCard(SimpleCardWidget):
         # 修 #2：用户气泡 viewer 懒加载，首次 set_content 时创建（set_text 前确保存在）
         if self.role == "user" and self.viewer is None:
             self._ensure_user_viewer()
+        if hasattr(self.viewer, "set_tool_progress_blocks"):
+            self.viewer.set_tool_progress_blocks(self._content_data)
         if hasattr(self.viewer, "_markdown_text"):
             self.viewer._markdown_text = rendered
             # [B1] 内容整体替换：使差量渲染缓存失效（_stable_md_len 指向旧内容偏移，
@@ -4627,7 +4631,7 @@ class MessageCard(SimpleCardWidget):
         - 5 個工具結果: 319 μs → 首次 ~64 μs/塊，之後每次渲染 0 μs
         - 30 個工具結果: 2,428 μs → 首次 ~81 μs/塊，之後每次渲染 0 μs
 
-        對 tool_streaming / custom 等未知類型自動回退 content_to_markdown。
+        工具运行框仅用于界面预览，正文与缓存中的工具结果仍可直接拼接。
         """
         # [E6] 读权威方固化：块内 "_pend" 片段先 join 进正式字段，保证转换口径
         # 与逐 chunk 直拼一致（幂等；所有 _lazy_markdown_cb 消费点经此固化）。
@@ -4707,8 +4711,10 @@ class MessageCard(SimpleCardWidget):
                 else:
                     parts.append("[图片]")
 
+            elif bt == "tool_streaming":
+                continue  # 与 content_to_markdown 相同，临时预览不进入导出正文。
             else:
-                # 未知類型（含 tool_streaming / custom）→ 全量回退
+                # 自定义或未知块交给完整转换器。
                 return content_to_markdown(content)
 
         return "\n\n".join(part for part in parts if part).strip()
@@ -4909,34 +4915,29 @@ class MessageCard(SimpleCardWidget):
         # int 索引在"其他工具结果插入 + 思考/正文追加"后偏移，导致工具结果插到
         # 错误位置 → _content_data 顺序错 → finish 完整重渲染时思考/工具错乱。
         # v2：运行框块在这里被换成 tool_result 块（一次 diff 替换，同帧完成）。
-        # 先移走同 id 的 tool_streaming 块，避免与完成块并存（重复/顺序错乱）。
-        _v2_mode = bool(getattr(getattr(self, "viewer", None), "_render_v2", False))
-        if _v2_mode and isinstance(self._content_data, list):
-            self._content_data = [
-                _b
-                for _b in self._content_data
-                if not (
-                    isinstance(_b, dict)
-                    and _b.get("type") == "tool_streaming"
-                    and _b.get("tool_call_id") == tool_call_id
-                )
-            ]
-        anchor = self._tool_anchor_pos(tool_call_id) if isinstance(self._content_data, list) else None
-        if anchor is not None and isinstance(self._content_data, list) and 0 <= anchor <= len(self._content_data):
-            my_order = self._tool_call_order.get(tool_call_id, 0)
-            insert_at = anchor
-            _n = len(self._content_data)
-            while insert_at < _n:
-                _blk = self._content_data[insert_at]
-                if isinstance(_blk, dict) and _blk.get("type") == "tool_result":
-                    _tid = _blk.get("tool_call_id", "")
-                    if self._tool_call_order.get(_tid, 0) < my_order:
-                        insert_at += 1
-                        continue
-                break
-            self._content_data.insert(insert_at, block)
+        uses_blocks = self._uses_tool_progress_blocks()
+        running = self._find_tool_progress(tool_call_id) if uses_blocks else None
+        if running is not None:
+            # 结果沿用运行框的位置。并行调用保存的块引用也继续指向这里。
+            running.clear()
+            running.update(block)
         else:
-            self._content_data.append(block)
+            anchor = self._tool_anchor_pos(tool_call_id) if isinstance(self._content_data, list) else None
+            if anchor is not None and isinstance(self._content_data, list) and 0 <= anchor <= len(self._content_data):
+                my_order = self._tool_call_order.get(tool_call_id, 0)
+                insert_at = anchor
+                _n = len(self._content_data)
+                while insert_at < _n:
+                    _blk = self._content_data[insert_at]
+                    if isinstance(_blk, dict) and _blk.get("type") == "tool_result":
+                        _tid = _blk.get("tool_call_id", "")
+                        if self._tool_call_order.get(_tid, 0) < my_order:
+                            insert_at += 1
+                            continue
+                    break
+                self._content_data.insert(insert_at, block)
+            else:
+                self._content_data.append(block)
         # 标记为已完成：后续 streaming 更新直接跳过，避免在完成态工具块上
         # 错误挂载 data-streaming 属性导致样式混乱
         if tool_call_id:
@@ -4974,9 +4975,8 @@ class MessageCard(SimpleCardWidget):
             pass
         # v2：块已入列表，直接调度渲染即可（位置/内容由 patch 保证）；
         # JS 注入通道（就地转换运行框）不再参与，从根上消除双体系混排。
-        if _v2_mode:
-            self.viewer._lazy_markdown_cb = self._build_incremental_md
-            self.viewer._schedule_render(immediate=True)
+        if uses_blocks:
+            self._render_tool_progress(immediate=True)
             return
         # 增量注入：直接通过 JS 追加工具块 HTML，跳过全量 markdown 重建
         # 避免 content_to_markdown() 遍历全部 content_data 持有 GIL 导致拖动卡顿
@@ -5408,20 +5408,40 @@ class MessageCard(SimpleCardWidget):
 
     # ── 工具流式调用块 ──────────────────────────────────
 
+    def _find_tool_progress(self, tool_call_id: str) -> Optional[Dict[str, Any]]:
+        if isinstance(self._content_data, list):
+            for block in self._content_data:
+                if (
+                    isinstance(block, dict)
+                    and block.get("type") == "tool_streaming"
+                    and block.get("tool_call_id") == tool_call_id
+                ):
+                    return block
+        return None
+
+    def _uses_tool_progress_blocks(self) -> bool:
+        return bool(getattr(self.viewer, "_render_v2", False) or hasattr(self.viewer, "set_tool_progress_blocks"))
+
+    def _render_tool_progress(self, *, immediate: bool) -> None:
+        if hasattr(self.viewer, "set_tool_progress_blocks"):
+            self.viewer.set_tool_progress_blocks(self._content_data)
+        self.viewer._lazy_markdown_cb = self._build_incremental_md
+        self.viewer._schedule_render(immediate=immediate)
+
     def _upsert_tool_streaming_block(
         self,
         tool_call_id: str,
         tool_name: str,
-        preview: str,
+        preview: Optional[str],
         char_count: int = 0,
         completed: bool = False,
         add_lines: int = 0,
         del_lines: int = 0,
     ) -> None:
-        """v2：把运行框写进 ``_content_data`` 的 ``tool_streaming`` 块（同 id 原地替换）
+        """把运行框写进 ``_content_data`` 的 ``tool_streaming`` 块（同 id 原地更新）
 
         首次按工具调用锚点插入（与 ``append_tool_result`` 同口径），后续同 id 原地
-        替换块对象 —— 块级 diff 只替换该块节点，工具区顺序由补丁保证，不再有
+        更新字段 —— 块级 diff 只替换该块节点，工具区顺序由补丁保证，不再有
         「JS 注入裸节点 + wrapper 正式块」两套体系混排导致的顺序跳与去重删除。
 
         ``preview is None`` 表示仅切换完成态（placeholder 阶段的 finish 调用），
@@ -5430,14 +5450,13 @@ class MessageCard(SimpleCardWidget):
         blocks = self._content_data
         if not isinstance(blocks, list):
             return
-        created = False
+        current = self._find_tool_progress(tool_call_id)
         if preview is None:
-            for b in blocks:
-                if isinstance(b, dict) and b.get("type") == "tool_streaming" and b.get("tool_call_id") == tool_call_id:
-                    b["completed"] = completed
-                    break
+            if current is None or current.get("completed") == completed:
+                return
+            current["completed"] = completed
         else:
-            block = {
+            fields = {
                 "type": "tool_streaming",
                 "tool_call_id": tool_call_id,
                 "name": tool_name,
@@ -5447,28 +5466,22 @@ class MessageCard(SimpleCardWidget):
                 "add_lines": add_lines,
                 "del_lines": del_lines,
             }
-            for i, b in enumerate(blocks):
-                if isinstance(b, dict) and b.get("type") == "tool_streaming" and b.get("tool_call_id") == tool_call_id:
-                    blocks[i] = block
-                    break
-            else:
+            if current is None:
                 anchor = self._tool_anchor_pos(tool_call_id)
-                if anchor is not None and 0 <= anchor <= len(blocks):
-                    blocks.insert(anchor, block)
-                else:
-                    blocks.append(block)
-                created = True
+                blocks.insert(anchor if anchor is not None else len(blocks), fields)
+            elif all(current.get(k) == v for k, v in fields.items()):
+                return
+            else:
+                # 后续并行调用可能以本块为位置锚点，更新时保留对象身份。
+                current.update(fields)
         if self.viewer:
-            # 维护 markdown 书账（v2 只作反查源，不影响 DOM）；首次出现立即渲染，
-            # 后续进度更新合并派发（高频参数流不打断正文节拍）
-            self.viewer._lazy_markdown_cb = self._build_incremental_md
-            self.viewer._schedule_render(immediate=created)
+            self._render_tool_progress(immediate=current is None)
 
     def _inject_tool_streaming_html(
         self,
         tool_call_id: str,
         tool_name: str,
-        preview: str,
+        preview: Optional[str],
         char_count: int = 0,
         completed: bool = False,
         add_lines: int = 0,
@@ -5489,7 +5502,7 @@ class MessageCard(SimpleCardWidget):
         # 两套节点体系混排逼出一堆补丁（每批去重删除、插入位置要绕开裸节点、dirty
         # 保护）。纳入块系统后：位置由 diff/insert 保证，完成时同 id 块原地换成
         # tool_result（一次替换同帧完成），不再需要 JS 注入与去重。
-        if getattr(self.viewer, "_render_v2", False) and isinstance(self._content_data, list):
+        if self._uses_tool_progress_blocks() and isinstance(self._content_data, list):
             self._upsert_tool_streaming_block(
                 tool_call_id,
                 tool_name,
@@ -6223,6 +6236,8 @@ class MessageCard(SimpleCardWidget):
             tool_name: 工具名
             arguments: 完整参数
         """
+        if tool_call_id in self._finished_streaming_ids:
+            return
         preview = ""
         char_count = 0
         if arguments:
@@ -6254,7 +6269,7 @@ class MessageCard(SimpleCardWidget):
         if not hasattr(self, "viewer") or not self.viewer:
             return
         # v2：运行框是块系统里的 tool_streaming 块，移出列表即由补丁删除 DOM
-        if getattr(self.viewer, "_render_v2", False) and isinstance(self._content_data, list):
+        if self._uses_tool_progress_blocks() and isinstance(self._content_data, list):
             before = len(self._content_data)
             self._content_data = [
                 _b
@@ -6266,8 +6281,7 @@ class MessageCard(SimpleCardWidget):
                 )
             ]
             if len(self._content_data) != before:
-                self.viewer._lazy_markdown_cb = self._build_incremental_md
-                self.viewer._schedule_render(immediate=False)
+                self._render_tool_progress(immediate=False)
             return
         # 块从 DOM 移除 → 该工具不再需要 save/restore 保护（pending 移除）
         try:

@@ -7,7 +7,7 @@ description: 回答 DriFox 桌面应用自身的用法与设置问题，包括 M
 
 根据用户的问题，用同一个 `skill` 工具读取对应专题。参考页随内置技能库分发，切换工作目录后仍然可读。
 
-- 脚本运行、续跑、会话分叉、回合差异或恢复文件，读取 `skill(name="drifox-help", reference="harness.md")`。
+- 查看回合差异或恢复文件，读取 `skill(name="drifox-help", reference="harness.md")`。
 - 连接器、工具太多、模型找不到工具、授权或断线，调用 `skill(name="drifox-help", reference="mcp.md")`。
 - 如何教助手遵守项目约定、复用操作步骤、选择助手或技能，调用 `skill(name="drifox-help", reference="customization.md")`。
 

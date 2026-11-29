@@ -63,7 +63,6 @@ executables = [
         target_name=target_name,
         icon=icon_arg,
     ),
-    Executable("cli.py", base="console", target_name="drifox-cli", icon=icon_arg),
 ]
 
 # 打包排除：以下包由插件自包含 deps/ 提供（codegraph-tools / desktop-automation），

@@ -4931,6 +4931,7 @@ class OpenAIChatWorker(QThread):
                 SandboxConfig,
                 delete_exempt,
                 is_trash_delete_command,
+                os_sandbox_requested,
                 stash_delete_targets_to_trash,
             )
 
@@ -4940,7 +4941,7 @@ class OpenAIChatWorker(QThread):
             if not is_trash_delete_command(command):
                 return
             cfg = SandboxConfig.get_instance()
-            if not cfg.get("delete.trash_enabled") or cfg.get("os_sandbox.enabled"):
+            if not cfg.get("delete.trash_enabled") or os_sandbox_requested(cfg):
                 # 受限命令由沙箱内的进程操作文件，宿主不能预先移动目标。
                 return
             wd = None

@@ -36,15 +36,11 @@ def test_turn_preserves_staging_and_rejects_later_edits(tmp_path):
     assert git("show", ":note.txt") == b"staged\n"
 
 
-def test_desktop_dialog_previews_and_restores_selected_file(qtbot, tmp_path, monkeypatch):
-    import importlib.util
-    from pathlib import Path
-    from PyQt5.QtWidgets import QMessageBox
+def test_desktop_page_previews_and_restores_selected_file(qtbot, tmp_path):
+    from importlib import import_module
+    from PyQt5.QtWidgets import QApplication
 
-    module_path = Path(__file__).resolve().parents[2] / "plugins/worktree-manager/ui/turn_dialog.py"
-    spec = importlib.util.spec_from_file_location("turn_dialog_test", module_path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = import_module("plugins.worktree-manager.ui.worktree_page")
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     store = TurnSnapshots(tmp_path)
     store.marker.touch()
@@ -52,12 +48,25 @@ def test_desktop_dialog_previews_and_restores_selected_file(qtbot, tmp_path, mon
     before = store.tree()
     (tmp_path / "draft.txt").write_bytes(b"changed\n")
     store.finish(before, "test")
-    dialog = module.TurnDialog(str(tmp_path))
-    qtbot.addWidget(dialog)
-    dialog.show()
-    qtbot.waitUntil(lambda: "+changed" in dialog.diff.toPlainText(), timeout=10000)
-    assert dialog.files.selectedItems()[0].text() == "draft.txt" and dialog.record.isChecked()
-    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.Yes)
-    dialog.restore.click()
-    qtbot.waitUntil(lambda: dialog.status.text() == "已恢复所选文件。", timeout=10000)
+    host = module.SystemWorktreePage()
+    qtbot.addWidget(host)
+    host._mount_workdir_card(str(tmp_path), is_git=True)
+    host.show()
+    host._workdir_card._turns.click()
+    page = host._turn_page
+    assert host._pages.currentWidget() is page
+    assert not page.isWindow() and QApplication.activeModalWidget() is None
+    qtbot.waitUntil(lambda: "+changed" in page.diff.toPlainText(), timeout=10000)
+    assert page.files.selectedItems()[0].text() == "draft.txt" and page.record.isChecked()
+    page.restore.click()
+    page.cancel_restore.click()
+    assert (tmp_path / "draft.txt").read_bytes() == b"changed\n"
+    page.restore.click()
+    page.confirm_restore.click()
+    qtbot.waitUntil(lambda: page.status.text() == "已恢复所选文件。", timeout=10000)
     assert (tmp_path / "draft.txt").read_bytes() == b"previous\n"
+    host._back.click()
+    assert host._turn_page is None and host._pages.currentIndex() == 0
+    host._workdir_card._turns.click()
+    host.set_project("other", "")
+    assert host._turn_page is None and host._pages.currentIndex() == 0

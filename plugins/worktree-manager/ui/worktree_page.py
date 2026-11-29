@@ -22,7 +22,7 @@ from typing import Callable, Dict, Optional
 from loguru import logger
 
 from PyQt5.QtCore import QObject, QRunnable, QThreadPool, Qt, pyqtSignal
-from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget
 from qfluentwidgets import BodyLabel, FluentIcon, IconWidget, TransparentPushButton, TransparentToolButton, isDarkTheme
 
 from app.plugins.sdk import Colors, font_size_css
@@ -115,6 +115,7 @@ class WorkdirCard(QWidget):
     """
 
     changed = pyqtSignal(str)  # 新的工作目录（空串=未选择）
+    turnsRequested = pyqtSignal(str)
 
     def __init__(self, workdir: str, is_git: bool, parent=None):
         super().__init__(parent)
@@ -168,7 +169,7 @@ class WorkdirCard(QWidget):
         self._turns = TransparentPushButton(FluentIcon.HISTORY, "回合改动", self)
         self._turns.setFixedHeight(28)
         self._turns.setVisible(self._is_git)
-        self._turns.clicked.connect(self._open_turns)
+        self._turns.clicked.connect(lambda: self.turnsRequested.emit(self._workdir))
         head.addWidget(self._turns)
         head.addWidget(change)
         layout.addLayout(head)
@@ -181,11 +182,6 @@ class WorkdirCard(QWidget):
             f" {get_font_family_css()} {font_size_css(11)}"
         )
         layout.addWidget(self._path_label)
-
-    def _open_turns(self):
-        from .turn_dialog import TurnDialog
-
-        TurnDialog(self._workdir, self).exec_()
 
     def _on_change(self):
         from PyQt5.QtWidgets import QFileDialog
@@ -289,6 +285,8 @@ class SystemWorktreePage(QWidget):
         """设置当前项目与工作目录并刷新"""
         if workdir is not None:
             self._instance_workdir[project] = workdir or ""
+        if self._current_project != (project or "默认项目"):
+            self._leave_turns()
         self._current_project = project or "默认项目"
         self._rebuild()
 
@@ -336,6 +334,12 @@ class SystemWorktreePage(QWidget):
         # 头部图标：插件目录自带的 icon.svg / icon_dark.svg
         self._header_icon = IconWidget(self)
         self._header_icon.setFixedSize(22, 22)
+        self._back = TransparentToolButton(FluentIcon.RETURN, self)
+        self._back.setToolTip("返回工作树")
+        self._back.setAccessibleName("返回工作树")
+        self._back.clicked.connect(self._leave_turns)
+        self._back.hide()
+        header.addWidget(self._back)
         header.addWidget(self._header_icon)
         self._title = QLabel("工作树", self)
         self._title.setStyleSheet(self._title_qss())
@@ -353,7 +357,10 @@ class SystemWorktreePage(QWidget):
         scroll = QScrollArea(self)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setWidgetResizable(True)
-        root.addWidget(scroll)
+        self._pages = QStackedWidget()
+        self._pages.addWidget(scroll)
+        self._turn_page = None
+        root.addWidget(self._pages, 1)
         self._apply_plugin_icon()
         self._body = QWidget(scroll)
         self._body_layout = QVBoxLayout(self._body)
@@ -382,6 +389,31 @@ class SystemWorktreePage(QWidget):
         # 删除进行中行/section 可能被重建销毁（其完成回调发不出信号），兜底刷新
         _DELETE_DONE.done.connect(lambda _p: self.refresh_data())
 
+    def _open_turns(self, workdir):
+        from .turn_changes import TurnChangesPage
+
+        self._leave_turns()
+        self._turn_page = TurnChangesPage(workdir, self._pages)
+        self._pages.addWidget(self._turn_page)
+        self._pages.setCurrentWidget(self._turn_page)
+        self._header_icon.hide()
+        self._title.setText("回合改动")
+        self._back.show()
+        self._back.setFocus()
+
+    def _leave_turns(self):
+        if self._turn_page is None:
+            return
+        self._pages.setCurrentIndex(0)
+        self._pages.removeWidget(self._turn_page)
+        self._turn_page.deleteLater()
+        self._turn_page = None
+        self._title.setText("工作树")
+        self._header_icon.show()
+        self._back.hide()
+        if self._workdir_card is not None:
+            self._workdir_card._turns.setFocus()
+
     def _clear_body(self):
         for attr in ("_section", "_workdir_card"):
             w = getattr(self, attr, None)
@@ -399,6 +431,8 @@ class SystemWorktreePage(QWidget):
 
         project = self._current_project
         workdir = self._get_effective_workdir(project)
+        if self._turn_page is not None and self._turn_page.workdir != workdir:
+            self._leave_turns()
 
         if not workdir:
             self._mount_workdir_card("", is_git=False)
@@ -411,7 +445,7 @@ class SystemWorktreePage(QWidget):
             return
 
         # 目录有效但 git 归属未知：先挂卡片（is_git 待探测结果修正），再后台探测
-        self._mount_workdir_card(workdir, is_git=True)
+        self._mount_workdir_card(workdir, is_git=False)
 
         # 探测中：占位提示（避免空白页误以为没数据）
         req = self._request_id
@@ -482,6 +516,7 @@ class SystemWorktreePage(QWidget):
         """在 body 顶部挂工作目录卡片（索引 0，始终最上）"""
         card = WorkdirCard(workdir, is_git, parent=self._body)
         card.changed.connect(self._on_workdir_changed)
+        card.turnsRequested.connect(self._open_turns)
         self._body_layout.insertWidget(0, card)
         self._workdir_card = card
 
@@ -566,6 +601,7 @@ class SystemWorktreePage(QWidget):
         if self._repo_info is None or self._workdir_card is None:
             self.refresh_data()
             return
+        self._leave_turns()
         self._workdir_card.set_workdir(worktree_path)
         self._workdir_card.set_is_git(True)
         self._empty_hint.setVisible(False)
@@ -573,6 +609,7 @@ class SystemWorktreePage(QWidget):
 
     def _on_workdir_restored(self, path: str):
         """工作目录被外部删除后回退（不重建工作树）"""
+        self._leave_turns()
         self._instance_workdir[self._current_project] = path
         self._emit_working_dir(path)
 

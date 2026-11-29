@@ -434,6 +434,7 @@ def _init_headless_backend(
             get_model_config=get_model_config,
             workdir=cwd,
         )
+        backend.ensure_deferred_components()
         backend.tool_executor.set_workdir(cwd)
         return backend
     except Exception as e:

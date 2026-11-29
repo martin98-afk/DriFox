@@ -136,3 +136,58 @@ def test_remove_tool_streaming_drops_block():
     card.remove_tool_streaming("call_1")
     assert _streaming_blocks(card) == [], "移除后不得残留运行框块"
     assert card.viewer.js_calls == []
+
+
+def test_repeated_progress_and_late_finish_do_not_requeue(qapp):
+    from app.widgets.render.block_render import block_key
+    from app.widgets.render.blocks import RenderCtx
+
+    card = _make_card()
+    card.update_tool_streaming("a", "read", {"_path": "a.txt", "_args_len": 18})
+    preview = _streaming_blocks(card)[0]
+    ctx = RenderCtx(streaming=True)
+    before = block_key(preview, ctx, completed=False)
+    card.viewer._schedule_render_calls.clear()
+    card.update_tool_streaming("a", "read", {"_path": "a.txt", "_args_len": 18})
+    assert not card.viewer._schedule_render_calls
+    card.finish_tool_streaming("a", "read", {"_args_len": 18})
+    assert block_key(preview, ctx, completed=False) != before
+    card.append_tool_result("read", {"path": "a.txt"}, "ok", True, "a")
+    card.viewer._schedule_render_calls.clear()
+    card.finish_tool_streaming("a", "read", {"path": "a.txt"})
+    assert not card.viewer._schedule_render_calls and not _streaming_blocks(card)
+
+
+def test_running_blocks_preserve_parallel_call_order(qapp):
+    card = _make_card()
+    card.update_tool_streaming("a", "read", {"path": "a"})
+    card.update_tool_streaming("b", "read", {"path": "b"})
+    card.update_tool_streaming("a", "read", {"path": "updated"})
+    card._content_data.append({"type": "text", "text": "后续正文"})
+    card.append_tool_result("read", {"path": "b"}, "b", True, "b")
+    card.append_tool_result("read", {"path": "updated"}, "a", False, "a")
+    assert [b.get("tool_call_id") for b in card._content_data if b.get("type") == "tool_result"] == ["a", "b"]
+    assert card._content_data[-1]["text"] == "后续正文"
+
+
+def test_pending_preview_keeps_result_cache_and_custom_fallback(qapp, monkeypatch):
+    from app.widgets import message_card
+
+    card = _make_card()
+    card.viewer._tool_md_cache = {}
+    card.append_tool_result("read", {"path": "a.txt"}, "ok", True, "a")
+    expected = card._build_incremental_md()
+    calls = []
+    convert = message_card.content_to_markdown
+
+    def tracked(blocks):
+        calls.append(blocks)
+        return convert(blocks)
+
+    monkeypatch.setattr(message_card, "content_to_markdown", tracked)
+    card.update_tool_streaming("b", "read", {"path": "b.txt"})
+    assert card._build_incremental_md() == expected
+    assert not calls
+    card._content_data.append({"type": "custom", "custom_type": "test"})
+    assert card._build_incremental_md() == convert(card._content_data)
+    assert calls == [card._content_data]

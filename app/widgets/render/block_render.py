@@ -287,6 +287,7 @@ def _bk_sig(block: Dict[str, Any], ctx: RenderCtx) -> tuple:
             id(tcid), tcid,
             id(name), name,
             id(preview), preview,
+            bool(block.get("completed", False)),
             int(block.get("char_count", 0) or 0),
             int(block.get("add_lines", 0) or 0),
             int(block.get("del_lines", 0) or 0),

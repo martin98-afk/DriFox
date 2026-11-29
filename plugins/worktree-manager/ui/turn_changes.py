@@ -6,8 +6,8 @@ from pathlib import Path
 from PyQt5.QtCore import QObject, QSize, Qt, QThreadPool, pyqtSignal
 from PyQt5.QtGui import QColor, QFontDatabase, QSyntaxHighlighter, QTextCharFormat
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QDialog, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
-    QMessageBox, QPlainTextEdit, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
+    QAbstractItemView, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
+    QPlainTextEdit, QSizePolicy, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import CheckBox, ComboBox, FluentIcon, PushButton
 
@@ -37,49 +37,43 @@ class _PatchColors(QSyntaxHighlighter):
         self.setFormat(0, len(line), fmt)
 
 
-class TurnDialog(QDialog):
+class TurnChangesPage(QWidget):
     def __init__(self, workdir, parent=None):
         super().__init__(parent)
         Colors.refresh()
-        self.setWindowTitle("回合改动")
-        self.resize(920, 584)
-        self.setMinimumSize(620, 400)
+        self.workdir = workdir
         self.setObjectName("turnReview")
         self.setStyleSheet(f"""
-            QDialog#turnReview {{ background: {Colors.CONTENT_BG}; {get_font_family_css()} }}
-            QLabel, QCheckBox, QPushButton {{ color: {Colors.TEXT_PRIMARY}; }}
-            QLabel#heading {{ font-size: 22px; font-weight: 600; }}
+            QWidget#turnReview {{ background: transparent; {get_font_family_css()} }}
+            QLabel, QCheckBox, QPushButton {{ color: {Colors.TEXT_PRIMARY}; font-size: 13px; }}
             QLabel#muted {{ color: {Colors.TEXT_MUTED}; }}
             QFrame#pane {{ background: {Colors.CARD_BG_SOLID}; border: 1px solid {Colors.BORDER}; border-radius: 8px; }}
-            QLabel#paneTitle {{ font-weight: 600; }}
+            QLabel#paneTitle {{ font-size: 14px; font-weight: 600; }}
             QListWidget, QPlainTextEdit {{ background: transparent; border: none; color: {Colors.TEXT_PRIMARY}; }}
-            QListWidget::item {{ padding: 6px; border-radius: 4px; }}
+            QPlainTextEdit {{ font-family: Consolas, monospace; font-size: 14px; }}
+            QListWidget {{ font-size: 13px; }}
+            QListWidget::item {{ padding: 4px; border-radius: 4px; }}
             QListWidget::item:selected {{ background: {Colors.SELECTED_BG}; color: {Colors.TEXT_PRIMARY}; }}
             QSplitter::handle {{ background: transparent; }}
         """)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 18, 22, 16)
-        layout.setSpacing(12)
-        header = QHBoxLayout()
-        title = QLabel("回合改动")
-        title.setObjectName("heading")
-        header.addWidget(title)
-        header.addStretch()
-        self.record = CheckBox("记录后续回合")
-        self.record.setToolTip("记录此工作树的后续回合")
-        header.addWidget(self.record)
-        layout.addLayout(header)
+        layout.setContentsMargins(12, 8, 12, 12)
+        layout.setSpacing(8)
         directory = QLabel(str(workdir))
         directory.setTextFormat(Qt.PlainText)
         directory.setObjectName("muted")
+        directory.setWordWrap(True)
         directory.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(directory)
-
+        self.record = CheckBox("记录后续回合")
+        self.record.setToolTip("记录此工作树的后续回合")
+        layout.addWidget(self.record)
         self.turns = ComboBox()
         self.turns.setAccessibleName("选择回合")
         self.turns.setMinimumWidth(218)
         self.stack = QStackedWidget()
         self.empty = QLabel("正在读取工作树…")
+        self.empty.setWordWrap(True)
         self.empty.setAlignment(Qt.AlignCenter)
         self.empty.setObjectName("muted")
         self.stack.addWidget(self.empty)
@@ -88,10 +82,11 @@ class TurnDialog(QDialog):
         body = QVBoxLayout(content)
         body.setContentsMargins(0, 0, 0, 0)
         body.addWidget(self.turns, 0, Qt.AlignLeft)
-        split = QSplitter(Qt.Horizontal)
+        self.split = split = QSplitter(Qt.Horizontal)
         split.setHandleWidth(8)
         split.setChildrenCollapsible(False)
         self.files = QListWidget()
+        self.files.setIconSize(QSize(16, 16))
         self.files.setAccessibleName("改动文件")
         self.files.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.files.setTextElideMode(Qt.ElideMiddle)
@@ -104,23 +99,36 @@ class TurnDialog(QDialog):
         self.diff.document().setDocumentMargin(8)
         self._highlight = _PatchColors(self.diff.document())
         self.preview_title = QLabel("差异预览")
+        self.preview_title.setTextFormat(Qt.PlainText)
+        self.change_counts = QLabel()
+        self.change_counts.setTextFormat(Qt.RichText)
+        self.change_counts.setMinimumWidth(112)
+        self.change_counts.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         for label, view in ((self.file_count, self.files), (self.preview_title, self.diff)):
             panel = QFrame()
             panel.setObjectName("pane")
             col = QVBoxLayout(panel)
             col.setContentsMargins(10, 12, 10, 8)
             label.setObjectName("paneTitle")
-            col.addWidget(label)
+            row = QHBoxLayout()
+            row.addWidget(label, 1)
+            if view is self.diff:
+                row.addWidget(self.change_counts)
+            col.addLayout(row)
             col.addWidget(view, 1)
             split.addWidget(panel)
+        split.setStretchFactor(0, 0)
         split.setSizes([245, 625])
         split.setStretchFactor(1, 1)
+        self.preview_title.setMinimumWidth(0)
+        self.preview_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         body.addWidget(split, 1)
         self.stack.addWidget(content)
         layout.addWidget(self.stack, 1)
         footer = QHBoxLayout()
         self.status = QLabel()
         self.status.setObjectName("muted")
+        self.status.setTextFormat(Qt.PlainText)
         self.status.setWordWrap(True)
         footer.addWidget(self.status, 1)
         self.restore = PushButton("恢复所选文件…")
@@ -131,8 +139,22 @@ class TurnDialog(QDialog):
         self.record.clicked.connect(self._toggle)
         self.turns.currentIndexChanged.connect(self._select_turn)
         self.files.itemSelectionChanged.connect(self._preview)
-        self.restore.clicked.connect(self._restore)
+        self.cancel_restore = PushButton("取消")
+        self.confirm_restore = PushButton("确认恢复")
+        for button in (self.cancel_restore, self.confirm_restore):
+            footer.addWidget(button)
+            button.hide()
+        self.restore.clicked.connect(self._ask_restore)
+        self.cancel_restore.clicked.connect(self._cancel_restore)
+        self.confirm_restore.clicked.connect(self._restore)
         self._job(lambda: TurnSnapshots(workdir), self._opened)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        orientation = Qt.Vertical if event.size().width() < 560 else Qt.Horizontal
+        if self.split.orientation() != orientation:
+            self.split.setOrientation(orientation)
+            self.split.setSizes([100, 270] if orientation == Qt.Vertical else [210, 460])
 
     def _job(self, fn, receive):
         self.record.setEnabled(False)
@@ -207,6 +229,7 @@ class TurnDialog(QDialog):
         self.file_count.setText(f"改动文件   {len(paths)}")
         self.files.blockSignals(False)
         self.diff.clear()
+        self.change_counts.clear()
         self.restore.setEnabled(False)
         if paths:
             self.files.setCurrentRow(0)
@@ -216,6 +239,7 @@ class TurnDialog(QDialog):
 
     def _preview(self):
         turn, paths = self._selection()
+        self.change_counts.clear()
         self.restore.setEnabled(bool(paths))
         self.preview_title.setText(Path(paths[0]).name if len(paths) == 1 else f"差异预览 · {len(paths)} 个文件")
         self.preview_title.setToolTip("\n".join(paths))
@@ -227,6 +251,7 @@ class TurnDialog(QDialog):
     def _show_patch(self, patch):
         lines = patch[:200000].decode("utf-8", "replace").splitlines()
         visible = []
+        added = removed = 0
         in_hunk = False
         multiple = len(self.files.selectedItems()) > 1
         for line in lines:
@@ -239,11 +264,39 @@ class TurnDialog(QDialog):
                 visible.append(line)
             elif in_hunk or not line.startswith(("index ", "--- ", "+++ ")):
                 visible.append(line)
+                added += int(in_hunk and line.startswith("+"))
+                removed += int(in_hunk and line.startswith("-"))
         self.diff.setPlainText("\n".join(visible))
+        if len(patch) <= 200000:
+            self.change_counts.setText(f'<span style="color:{Colors.SUCCESS}">+{added}</span>'
+                                       f' &nbsp; <span style="color:{Colors.ERROR}">−{removed}</span>')
         if len(patch) > 200000:
-            self.status.setText("预览已截断，可用 turns show 查看完整差异。")
+            self.status.setText("差异较大，仅显示前 200 KB。")
+
+    def _ask_restore(self):
+        _, paths = self._selection()
+        if not paths:
+            return
+        self.status.setText(f"将 {len(paths)} 个文件恢复到回合开始时？")
+        for control in (self.files, self.turns, self.record):
+            control.setEnabled(False)
+        self.restore.hide()
+        self.cancel_restore.show()
+        self.confirm_restore.show()
+        self.cancel_restore.setFocus()
+
+    def _cancel_restore(self):
+        self.confirm_restore.hide()
+        self.cancel_restore.hide()
+        self.status.clear()
+        self.restore.show()
+        for control in (self.files, self.turns, self.record):
+            control.setEnabled(True)
 
     def _restore(self):
         turn, paths = self._selection()
-        if paths and QMessageBox.question(self, "恢复文件", f"将所选 {len(paths)} 个文件恢复到回合开始时？") == QMessageBox.Yes:
-            self._job(lambda: self.store.changes(turn, paths, restore=True), lambda _: self.status.setText("已恢复所选文件。"))
+        self._cancel_restore()
+        if paths:
+            store = self.store
+            self._job(lambda: store.changes(turn, paths, restore=True),
+                      lambda _: self.status.setText("已恢复所选文件。"))

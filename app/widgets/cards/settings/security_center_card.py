@@ -2,14 +2,7 @@
 """
 安全中心设置页（LLMSettingsCard 内嵌分页）
 
-布局（对齐 WorkBuddy 截图）：
-- 沙箱安全卡：总开关 + 文件安全/命令安全/网络安全三个名单编辑区
-- 数据安全卡：删除审批开关 + 垃圾桶 + 备份入口（容量上限展示）
-- 系统级工具卡：豁免开关
-- 底部说明：能力边界（应用层拦截，非 OS 级沙箱）
-
-所有开关/名单变更实时写回 SandboxConfig 并落盘；读取失败由 SandboxConfig
-内部兜底，不阻断 UI。
+执行权限、审批与备份分别配置，页标题由系统设置容器绘制。
 """
 
 import sys
@@ -17,7 +10,7 @@ import threading
 
 from loguru import logger
 
-from app.tools.sandbox import SandboxConfig, read_approval_policy, sandbox_backend
+from app.tools.sandbox import SandboxConfig, os_sandbox_requested, read_approval_policy, sandbox_backend
 from app.utils.design_tokens import Colors, font_size_css
 from app.utils.utils import get_font_family_css
 
@@ -27,7 +20,8 @@ try:
         ComboBox,
         ExpandGroupSettingCard,
         PushSettingCard,
-        SegmentedWidget,
+        Pivot,
+        RadioButton,
         SpinBox,
         SwitchSettingCard,
     )
@@ -43,6 +37,8 @@ except ImportError:  # 兜底：qfluentwidgets 缺失时用 Qt 原生，保功�
 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (
+    QButtonGroup,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -266,8 +262,8 @@ class SecurityCenterCard(QWidget):
         """
         Colors.refresh()
         self.setStyleSheet(f"""
-            QLabel#securityHeading {{ color: {Colors.TEXT_PRIMARY}; {font_size_css(22)} font-weight: 600; }}
-            QLabel#securityNote {{ color: {Colors.TEXT_MUTED}; {font_size_css(12)} padding: 5px 1px; }}
+            QLabel#permissionHeading {{ color: {Colors.TEXT_PRIMARY}; {font_size_css(14)} font-weight: 600; }}
+            QLabel#permissionDetail {{ color: {Colors.TEXT_SECONDARY}; {font_size_css(12)} }}
         """)
         for editor in self.findChildren(_ListEditorCard):
             try:
@@ -277,11 +273,13 @@ class SecurityCenterCard(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setObjectName("securityCenter")
         self._cfg = SandboxConfig.get_instance()
         self._snapshot_cache = None  # (count, size_bytes) 最近一次后台统计结果
         self._snapshot_stats_ready.connect(self._on_snapshot_stats_ready)
         layout = QVBoxLayout(self)
-        layout.setSpacing(12)
+        layout.setContentsMargins(6, 0, 6, 8)
+        layout.setSpacing(14)
 
         # ── 沙箱安全卡 ──
         self.sandbox_switch = SwitchSettingCard(
@@ -402,16 +400,11 @@ class SecurityCenterCard(QWidget):
         self.sys_switch.setChecked(bool(self._cfg.get("sys_tools_bypass")))
         self.sys_switch.checkedChanged.connect(self._on_sys_toggled)
 
-        self.os_sandbox_switch = SwitchSettingCard(FIF.TILES if FIF else None, "OS 级沙箱", "")
-        self.os_sandbox_switch.setToolTip("隔离内置终端及后台命令，并约束内置文件编辑工具。")
-        self.os_sandbox_switch.setChecked(bool(self._cfg.get("os_sandbox.enabled")))
-        self.os_sandbox_switch.checkedChanged.connect(self._on_os_sandbox_toggled)
-        self._refresh_os_status()
+        for switch in (self.sandbox_switch, self.trash_switch, self.net_switch, self.delete_switch, self.sys_switch):
+            switch.switchButton.label.hide()
+            switch.switchButton.setAccessibleName(switch.titleLabel.text())
 
-        title = QLabel("安全中心")
-        title.setObjectName("securityHeading")
-        layout.addWidget(title)
-        self.navigation = SegmentedWidget()
+        self.navigation = Pivot()
         layout.addWidget(self.navigation, 0, Qt.AlignLeft)
         self._sections = {}
         for key, label in (("execution", "执行限制"), ("approval", "审批规则"), ("recovery", "备份与恢复")):
@@ -424,15 +417,11 @@ class SecurityCenterCard(QWidget):
             layout.addWidget(section)
 
         execution = self._sections["execution"].layout()
-        execution.addWidget(self.os_sandbox_switch)
-        execution.addWidget(self._build_os_group())
-        execution.addWidget(self._build_quota_group())
-        scope = QLabel("这些限制适用于内置终端和后台命令。文件编辑遵循所选写入权限。")
-        scope.setObjectName("securityNote")
-        scope.setWordWrap(True)
-        scope.setToolTip("第三方插件和外部 MCP 工具（mcp__*）有各自的执行环境。"
-                         "域名检查不覆盖 upload_file 和 webfetch。")
-        execution.addWidget(scope)
+        if sys.platform != "win32":
+            execution.addWidget(self._build_permission_modes())
+        self._quota_group = self._build_job_limits_row()
+        execution.addWidget(self._quota_group)
+        self._quota_group.setVisible(sys.platform == "win32")
 
         approval = self._sections["approval"].layout()
         approval.addWidget(self._build_approval_card())
@@ -459,7 +448,7 @@ class SecurityCenterCard(QWidget):
 
     def _refresh_status(self):
         checks = self._cfg.get("sandbox_enabled") is True
-        os_enabled = bool(self._cfg.get("os_sandbox.enabled"))
+        os_enabled = os_sandbox_requested(self._cfg)
         self.sandbox_switch.setContent("文件与命令按下方规则检查。" if checks else "开启后应用下方规则，已有规则会保留。")
         for control in (self._files_group, self._command_group, self._net_group, self.delete_switch):
             control.setEnabled(checks)
@@ -468,7 +457,6 @@ class SecurityCenterCard(QWidget):
             (checks and bool(self._cfg.get("delete_protection")))
             or (not os_enabled and bool(self._cfg.get("delete.trash_enabled")))
         )
-        self._os_group.setEnabled(os_enabled)
         self.trash_switch.setEnabled(not os_enabled)
         self.trash_switch.setContent(
             "OS 沙箱已开启，删除由受限进程执行。"
@@ -555,42 +543,49 @@ class SecurityCenterCard(QWidget):
         self._net_proc_group = card  # 旧名别名：原先该组合并了域名与配额
         return card
 
-    def _build_quota_group(self) -> "ExpandGroupSettingCard":
-        """进程配额：Job Object 三限额（不受沙箱总开关影响，独立生效）"""
-        card = ExpandGroupSettingCard(
-            FIF.SPEED_HIGH if FIF else None,
-            "进程配额",
-            "Windows 命令进程的内存、数量和 CPU 时间上限",
-        )
-        card.addGroupWidget(self._build_job_limits_row())
-        self._quota_group = card
-        return card
+    def _build_permission_modes(self) -> QWidget:
+        panel = QWidget()
+        rows = QVBoxLayout(panel)
+        rows.setContentsMargins(0, 0, 0, 0)
+        rows.setSpacing(6)
+        heading = QLabel("文件访问权限")
+        heading.setObjectName("permissionHeading")
+        heading.setToolTip("作用于内置终端、后台命令和文件编辑。第三方插件和外部 MCP 工具（mcp__*）有各自的执行环境。"
+                           "域名检查不覆盖 upload_file 和 webfetch。")
+        rows.addWidget(heading)
+        rows.addSpacing(5)
+        modes = [
+            ("read-only", "只读", "允许查看文件，禁止写入。"),
+            ("write", "工作区可写", "允许编辑当前项目，限制项目外写入。"),
+        ]
+        if sys.platform == "darwin" or self._cfg.get("os_sandbox.level") == "write+net":
+            modes.append(("write+net", "工作区可写并禁网", "macOS 同时限制命令进程的网络访问。"))
+        modes.append(("off", "当前用户权限", "命令可访问当前系统账户有权读写的文件。"))
+        active = self._cfg.get("os_sandbox.level") if self._cfg.get("os_sandbox.enabled") else "off"
+        self.mode_buttons = {}
+        self._mode_group = QButtonGroup(panel)
+        for key, title, description in modes:
+            button = RadioButton(title)
+            button.setStyleSheet(f"RadioButton {{ {get_font_family_css()} {font_size_css(14)} }}")
+            button.setChecked(key == active)
+            button.setAccessibleDescription(description)
+            self._mode_group.addButton(button)
+            self.mode_buttons[key] = button
+            button.clicked.connect(lambda _, mode=key: self._set_execution_mode(mode))
+            rows.addWidget(button)
+            detail = QLabel(description)
+            detail.setIndent(30)
+            detail.setObjectName("permissionDetail")
+            detail.setWordWrap(True)
+            rows.addWidget(detail)
+            rows.addSpacing(5)
 
-    def _build_os_group(self) -> "ExpandGroupSettingCard":
-        """OS 级沙箱：档位选择（macOS Seatbelt；开关在上方外层）"""
-        card = ExpandGroupSettingCard(
-            FIF.TILES if FIF else None,
-            "OS 级沙箱档位",
-            "终端进程与内置文件编辑的写入范围",
-        )
-        body = QWidget()
-        lay = QVBoxLayout(body)
-        lay.setContentsMargins(16, 8, 16, 8)
-        lay.setSpacing(6)
-
-        self.os_level_combo = ComboBox()
-        self.os_level_combo.addItem("工作区可写", userData="write")
-        self.os_level_combo.addItem("只读", userData="read-only")
-        self.os_level_combo.addItem("工作区可写并禁网（仅 macOS）", userData="write+net")
-        tip = "macOS 工作区可写档位允许写系统临时目录。Windows 完全禁网档位会阻止命令启动。"
-        self.os_level_combo.setToolTip(tip)
-        lay.addLayout(self._approval_row("档位", self.os_level_combo, tip))
-        card.addGroupWidget(body)
-
-        self._set_combo_by_data(self.os_level_combo, str(self._cfg.get("os_sandbox.level") or "write"))
-        self.os_level_combo.currentIndexChanged.connect(self._on_os_level_changed)
-        self._os_group = card
-        return card
+        self.backend_status = QLabel()
+        self.backend_status.setObjectName("permissionDetail")
+        self.backend_status.setWordWrap(True)
+        rows.addWidget(self.backend_status)
+        self._refresh_os_status()
+        return panel
 
     def _build_backup_group(self) -> "ExpandGroupSettingCard":
         """编辑类备份（独立于删除类备份）：备份卡 + 容量上限 + 清理"""
@@ -837,26 +832,15 @@ class SecurityCenterCard(QWidget):
         """受管进程资源配额（Job Object）：三限额，0 = 不限"""
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(16, 4, 16, 4)
-        lay.setSpacing(4)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
 
-        title = QLabel("受管进程资源配额")
-        title.setObjectName("sciTitle")
-        title.setWordWrap(True)
-        title.setToolTip(
-            "0 = 不限。仅约束 AI 通过 bash / background_task 与持久 shell 会话启动的进程；"
-            "DriFox 自身界面进程与用户手动启动的程序不受约束。"
-        )
+        title = QLabel("进程限额")
+        title.setObjectName("permissionHeading")
+        title.setToolTip("内存上限按单个进程计，不是进程树总和。仅约束 bash、后台命令与持久 shell；"
+                         "不受沙箱开关影响，始终生效。")
         lay.addWidget(title)
-
-        # 口径说明：内存按单进程计，不是整棵进程树总和（用户最容易误解的一点）
-        hint = QLabel(
-            "内存上限按单个进程计，不是进程树总和。仅约束 bash、后台命令与持久 shell；"
-            "不受沙箱开关影响，始终生效。"
-        )
-        hint.setObjectName("sciHint")
-        hint.setWordWrap(True)
-        lay.addWidget(hint)
+        lay.addSpacing(4)
 
         self.job_spins = {}
         spec = (
@@ -864,25 +848,28 @@ class SecurityCenterCard(QWidget):
             ("active_process", "进程数上限", " 个", 0, 1024, 8),
             ("cpu_time_ms", "CPU 时间上限", " 毫秒", 0, 3600000, 1000),
         )
-        for key, text, suffix, lo, hi, step in spec:
-            row = QHBoxLayout()
-            row.setSpacing(8)
+        grid = QGridLayout()
+        grid.setColumnStretch(0, 1)
+        grid.setVerticalSpacing(8)
+        for row, (key, text, suffix, lo, hi, step) in enumerate(spec):
             lbl = QLabel(text)
             lbl.setObjectName("sciEntry")
             lbl.setWordWrap(True)
-            row.addWidget(lbl, 1)
+            grid.addWidget(lbl, row, 0)
             spin = SpinBox()
             spin.setRange(lo, hi)
             spin.setSingleStep(step)
             spin.setSuffix(suffix)
-            cur = (self._cfg.get("job_limits") or {}).get(key)
+            spin.setSpecialValueText("不限")
+            spin.setMinimumWidth(138)
+            spin.setAccessibleName(text)
             spin.setValue(self._int_cfg(f"job_limits.{key}"))
             spin.valueChanged.connect(lambda val, k=key: self._on_job_limit_changed(k, val))
-            row.addWidget(spin)
+            grid.addWidget(spin, row, 1)
             self.job_spins[key] = spin
-            lay.addLayout(row)
+        lay.addLayout(grid)
 
-        w.setStyleSheet(self._row_qss())
+
         return w
 
     @staticmethod
@@ -1141,31 +1128,24 @@ class SecurityCenterCard(QWidget):
     def _refresh_os_status(self):
         if self._cfg.load_error:
             status = "安全配置读取失败，已阻止执行"
-        elif not self._cfg.get("os_sandbox.enabled"):
-            status = "已关闭"
+        elif self._cfg.get("os_sandbox.enabled") is False:
+            status = ""
         elif not sandbox_backend():
-            status = "后端不可用，命令将被阻止（Windows 需要 Codex CLI）"
-        elif sys.platform == "win32" and self._cfg.get("os_sandbox.level") == "write+net":
-            status = "Windows 后端无法完全禁网，命令将被阻止"
+            status = "系统沙箱不可用，受限命令已阻止。"
+        elif not any(button.isChecked() for button in self.mode_buttons.values()):
+            status = "权限配置无效，请重新选择。"
         else:
-            name = "Windows Codex CLI" if sys.platform == "win32" else "macOS Seatbelt"
-            mode = {"read-only": "只读", "write": "工作区可写", "write+net": "工作区可写并禁网"}
-            status = f"{name} · {mode.get(self._cfg.get('os_sandbox.level'), '无效配置，命令将被阻止')}"
-        self.os_sandbox_switch.setContent(status)
+            status = "执行后端 · macOS Seatbelt"
+        self.backend_status.setText(status)
+        self.backend_status.setVisible(bool(status))
 
-    def _on_os_sandbox_toggled(self, checked: bool):
-        self._cfg.set("os_sandbox.enabled", bool(checked))
+    def _set_execution_mode(self, mode):
+        if mode != "off":
+            self._cfg.set("os_sandbox.level", mode)
+        self._cfg.set("os_sandbox.enabled", mode != "off")
         self._cfg.save()
         self._refresh_os_status()
         self._refresh_status()
-        logger.warning(f"[SecurityCenter] OS 级沙箱 → {checked}")
-
-    def _on_os_level_changed(self, *_):
-        level = self.os_level_combo.currentData() or "write"
-        self._cfg.set("os_sandbox.level", level)
-        self._cfg.save()
-        self._refresh_os_status()
-        logger.info(f"[SecurityCenter] OS 级沙箱档位 → {level}")
 
     def _open_backup_dir(self):
         """打开编辑类备份目录（复用跨平台实现，避免两套 explorer 调用漂移）"""

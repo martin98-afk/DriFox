@@ -8,7 +8,6 @@
   Path C — 拒绝: 黑名单命令直接拦截
 """
 
-import os
 import re
 import shlex
 import subprocess
@@ -605,11 +604,7 @@ def _launch(command, args, job, workspace, kwargs):
     if level is not None:
         cwd = Path(kwargs.get("cwd") or Path.cwd()).resolve(strict=True)
         if args is None:
-            if sys.platform == "win32":
-                cmd = Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"
-                args = [str(cmd), "/d", "/c", command]
-            else:
-                args = ["/bin/bash", "-c", command]
+            args = ["/bin/bash", "-c", command]
         argv = sandbox_argv(args, cwd, Path(workspace) if workspace is not None else cwd, level)
         proc = subprocess.Popen(argv, shell=False, **kwargs)
     elif args is None:

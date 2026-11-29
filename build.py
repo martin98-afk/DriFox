@@ -4,9 +4,6 @@ import platform
 import shutil
 from pathlib import Path
 
-import PyInstaller.__main__
-from PyInstaller.utils.hooks import collect_submodules
-
 # 1. 基础路径配置
 base_dir = os.path.dirname(os.path.abspath(__file__))
 extra_modules = [
@@ -233,7 +230,9 @@ if platform.system() == "Windows":
     _exclude_modules.append("win32ui")
 
 def hidden_imports():
-    # 插件与核心子模块通过懒加载导入，两个入口共用同一份依赖。
+    # 收集由插件和核心懒加载的子模块。
+    from PyInstaller.utils.hooks import collect_submodules
+
     return collect_submodules("app.core") + collect_submodules("app.plugins") + _hidden_imports
 
 
@@ -399,6 +398,8 @@ def post_build_cleanup(dist_path):
 
 
 if __name__ == "__main__":
+    import PyInstaller.__main__
+
     print("[Build] Starting PyInstaller build for Drifox...")
 
     # 执行打包

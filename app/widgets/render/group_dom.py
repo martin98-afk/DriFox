@@ -95,8 +95,6 @@ window._applyMessageGroups = function(groups, streaming) {
     root.querySelectorAll(':scope > .dfx-group-button').forEach(function(b) {
         buttons.set(b.dataset.groupStart, b);
     });
-    if (streaming === undefined) streaming = root._groupsStreaming;
-    root._groupsStreaming = streaming;
     var slots = [], assigned = new Set();
     groups.forEach(function(g) {
         var first = nodes[g[0]], key = String(g[0]);
@@ -107,8 +105,14 @@ window._applyMessageGroups = function(groups, streaming) {
             b.className = 'dfx-group-button'; b.dataset.groupStart = key;
             b.onclick = function() {
                 console.log('pywebview_action:group_toggle');
-                manual.set(key, b.getAttribute('aria-expanded') !== 'true');
-                window._applyMessageGroups(root._currentGroups);
+                var opened = b.getAttribute('aria-expanded') !== 'true';
+                manual.set(key, opened);
+                b.setAttribute('aria-expanded', String(opened));
+                var panel = b._panel;
+                _setGroupVisibility(panel, !opened, true);
+                if (opened && panel.hasAttribute('data-live') && panel._followTail && panel.clientHeight) {
+                    _followGroupTail(panel);
+                }
                 reportHeight();
             };
         }
@@ -176,6 +180,5 @@ window._applyMessageGroups = function(groups, streaming) {
     root.querySelectorAll('.dfx-group-body[data-live]').forEach(function(panel) {
         if (panel._followTail && panel.clientHeight) _followGroupTail(panel);
     });
-    root._currentGroups = groups;
 };
 """

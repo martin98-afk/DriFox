@@ -26,7 +26,7 @@ from collections import OrderedDict
 from collections.abc import MutableMapping
 from typing import Any, Dict, List, Optional, Tuple
 
-from PyQt5.QtCore import QFile, QEasingCurve, QPoint, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QFile, QEasingCurve, QPoint, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtSignal
 
 # [X1] 四级派发间隔：常量权威定义在 card_render_core（模块级导出）。
 # 本模块由 message_card 懒导入，彼时 card_render_core 已在 sys.modules，零额外成本。
@@ -38,6 +38,7 @@ from app.widgets.card_render_core import (
     SOFT_BOUNDARY_MERGE_MS,
     _escape_bare_hash_headers,
     _get_lexer_cached,
+    _format_tool_progress_badge,
     get_markdown_instance,
 )
 from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap, QTextCursor, QTextOption
@@ -1167,7 +1168,9 @@ def _block_key(b: Dict[str, Any]) -> str:
     if fp:
         return fp
     if b["type"] == "tool":
-        raw = "tool:" + b.get("name", "") + "|" + b.get("args_raw", "") + "|" + b.get("result", "")
+        raw = repr((b.get("name"), b.get("args_raw"), b.get("result"), b.get("diff"), b.get("success")))
+    elif b["type"] == "tool_streaming":
+        raw = repr((b["tool_call_id"], b["name"], b["preview"], b["char_count"], b["add_lines"], b["del_lines"]))
     elif b["type"] == "table":
         # [FIX] table 块 dict 只含 header/rows（无 html/code/content），旧实现
         # raw 恒为空串 → 全部表格恒定同一指纹（#16 实测 table:3eb416223e9e）：
@@ -1947,6 +1950,56 @@ def _format_args_preview_safe(args_raw: str, max_len: int = 80) -> str:
         return ""
 
 
+class ToolProgressRow(QFrame):
+    """与网页共用工具名称、文件预览和进度徽标，参数流期间原位更新。"""
+
+    def __init__(self, block: Dict[str, Any], parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 4, 10, 4)
+        layout.setSpacing(6)
+        self._icon = QLabel(self)
+        self._icon.setFixedSize(18, 18)
+        self._name = QLabel(self)
+        self._name.setTextFormat(Qt.PlainText)
+        self._preview = QLabel(self)
+        self._preview.setTextFormat(Qt.PlainText)
+        self._preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._badge = QLabel(self)
+        self._spinner = _ThinkingSpinner(self)
+        layout.addWidget(self._icon)
+        layout.addWidget(self._name)
+        layout.addWidget(self._spinner)
+        layout.addWidget(self._preview, 1)
+        layout.addWidget(self._badge)
+        self.update_content(block)
+
+    def update_content(self, block: Dict[str, Any]) -> None:
+        name = block["name"]
+        icon = _tool_icon_pixmap(name, "")
+        if icon is not None:
+            self._icon.setPixmap(icon)
+        else:
+            self._icon.setText("⚙")
+        self._name.setText(_tool_cn_name_safe(name) or name)
+        font = get_font_family_css()
+        set_style_sheet_if_changed(
+            self._name, f"{font} color:{_tool_title_color(name)}; font-size:{scale_font_size(13)}px; font-weight:500;"
+        )
+        set_style_sheet_if_changed(
+            self._preview, f"{font} color:{_qt_theme()['text_secondary']}; font-size:{scale_font_size(11)}px;"
+        )
+        preview = block["preview"] or "准备中..."
+        self._preview.setText(preview)
+        self._preview.setToolTip(f"<qt>{_html_mod.escape(preview)}</qt>")
+        badge = "" if block["completed"] else _format_tool_progress_badge(
+            block["char_count"], block["add_lines"], block["del_lines"]
+        )
+        self._badge.setText(badge)
+        self._badge.setVisible(bool(badge))
+        self._spinner.setVisible(not block["completed"])
+
+
 class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
     """工具调用卡：头部(名称+状态徽章+chevron)，展开显示 args/result。"""
 
@@ -1986,7 +2039,8 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
             f" font-size:{_CODE_FONT_SIZE}px; font-weight:600; background:transparent;"
         )
         # 参数单行预览（对齐 WebEngine 版 _format_args_preview：k=v; k2=v2 截断）
-        self._preview_label = QLabel(_format_args_preview_safe(block.get("args_raw") or ""), header)
+        self._preview_label = QLabel(header)
+        self._preview_label.setTextFormat(Qt.PlainText)
         self._preview_label.setStyleSheet(
             f"{get_font_family_css()} color:{Colors.ASSISTANT_CARD_MUTED};"
             f" font-size:{scale_font_size(11)}px; background:transparent;"
@@ -2005,12 +2059,13 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
         )
         self._name_label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
         self._preview_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        for w in (gear, self._name_label, self._preview_label, self._status_label):
-            hl.addWidget(w)
+        hl.addWidget(gear)
+        hl.addWidget(self._name_label)
+        hl.addWidget(self._preview_label, 1)
+        hl.addWidget(self._status_label)
         self._apply_title(block)
         self._update_diff_stats()
-        hl.addStretch()
-        # diff 统计靠右（stretch 之后），避免与长工具名挤压重叠
+        # 参数预览占余宽，徽章保持可见。
         hl.addWidget(self._diff_stats_label)
         hl.addWidget(self._chevron)
         header.clicked.connect(self.toggle)
@@ -2022,7 +2077,7 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
         self._body_lay = QVBoxLayout(self._body_wrap)
         self._body_lay.setContentsMargins(20, 4, 8, 6)
         self._body_lay.setSpacing(6)
-        self._build_body(block)
+        self._body_kind = None  # 首次展开时再构建表格或差异视图。
         root.addWidget(self._body_wrap)
 
         self._apply_status()
@@ -2096,7 +2151,12 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
             return
         self._name_label.setText(block.get("cn_name") or block.get("name") or "工具调用")
         self._preview_label.setVisible(True)
-        self._preview_label.setText(_format_args_preview_safe(block.get("args_raw") or ""))
+        from app.widgets.render_helpers import _format_natural_preview
+
+        name = block.get("name") or ""
+        natural = _format_natural_preview(name, _tool_args_from_block(block))
+        preview = natural.removeprefix(self._name_label.text()).lstrip() if natural else ""
+        self._preview_label.setText(preview or _format_args_preview_safe(block.get("args_raw") or ""))
 
     def update_content(self, b: Dict[str, Any]) -> None:
         """流式原位更新：头部预览/徽章/diff 统计 + body 分支原位或重建（不重建卡片，
@@ -2108,6 +2168,9 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
         if self._icon_is_pixmap and new_icon_pm is not None:
             self._gear_label.setPixmap(new_icon_pm)
         self._update_diff_stats()
+        if self._body_kind is None:
+            self._apply_status()
+            return
         new_kind = "diff" if (b.get("diff") or "") else ""
         if not new_kind:
             has_result = bool((b.get("result") or "").strip())
@@ -2199,6 +2262,8 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
             )
 
     def toggle(self) -> None:
+        if not self._expanded and self._body_kind is None:
+            self._build_body(self._block)
         self._toggle_expanded()
 
 
@@ -2312,6 +2377,7 @@ def reconcile_widgets(
     while len(widgets) > common:
         w = widgets.pop()
         layout.removeWidget(w)
+        w.hide()
         w.deleteLater()
     del keys[common:]
     for slot, fp, b in new_pairs[common:]:
@@ -2331,6 +2397,23 @@ def reconcile_widgets(
     return widgets, keys
 
 
+class _ToolActivityScroll(ScrollArea):
+    """内容增高时同步更新外层布局所见的自然高度。"""
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        hint = super().sizeHint()
+        host = self.widget()
+        if host is not None and host.layout() is not None:
+            hint.setHeight(host.sizeHint().height() + 2 * self.frameWidth())
+        return hint
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        handled = super().eventFilter(obj, event)
+        if event.type() == QEvent.LayoutRequest and obj is self.widget():
+            self.updateGeometry()
+        return handled
+
+
 class ToolSectionWidget(QWidget):
     """「工具与思考」折叠分区：think/tool 卡统一收纳，分隔条可整体折叠。
 
@@ -2344,6 +2427,9 @@ class ToolSectionWidget(QWidget):
         # 旧值为 True —— 加载即收起，用户每次都要手动点开才能看到工具/思考内容，
         # 与研究 AI 执行过程的场景相悖。改为展开，需要收起时点分隔条即可。
         self._collapsed = False
+        self._manual_toggle = False
+        self._follow_tail = True
+        self._streaming = False
         self._anim: Optional[QPropertyAnimation] = None
         self._keys: List[Tuple[str, str]] = []
         self._widgets: List[QWidget] = []
@@ -2365,7 +2451,7 @@ class ToolSectionWidget(QWidget):
         cv.setContentsMargins(7, 0, 0, 0)  # 左侧留出竖线位置（对齐 web #tool-content margin-left）
         cv.setSpacing(2)
         # ── 卡片内滚容器：坞态限高的载体 ──
-        self._cards_scroll = ScrollArea(self)
+        self._cards_scroll = _ToolActivityScroll(self)
         self._cards_scroll.setWidgetResizable(True)
         install_fast_wheel(self._cards_scroll)
         self._cards_scroll.setFocusPolicy(Qt.NoFocus)
@@ -2378,6 +2464,9 @@ class ToolSectionWidget(QWidget):
         self._cards_host = QWidget()
         self._cards_host.setStyleSheet("background:transparent;")
         self._cards_scroll.setWidget(self._cards_host)
+        bar = self._cards_scroll.verticalScrollBar()
+        bar.valueChanged.connect(self._track_scroll)
+        bar.rangeChanged.connect(self._follow_scroll_range)
         cv.addWidget(self._cards_scroll)
         # cards_layout 挂到 scroll 内部 host 上
         ch = QVBoxLayout(self._cards_host)
@@ -2398,12 +2487,13 @@ class ToolSectionWidget(QWidget):
         #（widgets 非空），删除路径照常清理。
         if not items and not self._widgets:
             return
+        self._streaming = streaming
         self._widgets, self._keys = reconcile_widgets(
             self._cards_layout, self._widgets, self._keys, items, self._build, streaming
         )
         # 分项计数（对齐 WebEngine 版 .ts-count）：思考 / 操作 / 失败操作
         think_n = sum(1 for _, b in items if b.get("type") == "think")
-        tool_items = [b for _, b in items if b.get("type") == "tool"]
+        tool_items = [b for _, b in items if b["type"] in ("tool", "tool_streaming")]
         fail_n = sum(1 for b in tool_items if b.get("success") is False)
         parts = []
         if think_n:
@@ -2416,26 +2506,30 @@ class ToolSectionWidget(QWidget):
         if not self._collapsed and not self._content_wrap.isVisible():
             self._apply_expand_state()
         self.setVisible(bool(items))
-        # 坞态实时日志：新条目到达自动滚到底（web 版 _scrollToolContentToBottom 语义）
-        if streaming:
-            QTimer.singleShot(0, self._scroll_cards_to_bottom)
 
-    def _scroll_cards_to_bottom(self) -> None:
-        sb = self._cards_scroll.verticalScrollBar()
-        if sb is not None:
-            sb.setValue(sb.maximum())
+    def _track_scroll(self, value: int) -> None:
+        self._follow_tail = self._cards_scroll.verticalScrollBar().maximum() - value <= 2
+
+    def _follow_scroll_range(self, _low: int, high: int) -> None:
+        if self._streaming and self._follow_tail:
+            self._cards_scroll.verticalScrollBar().setValue(high)
 
     @staticmethod
     def _build(b: Dict[str, Any]) -> QWidget:
         if b["type"] == "think":
             return ThinkCard(b["content"], b["completed"])
+        if b["type"] == "tool_streaming":
+            return ToolProgressRow(b)
         return ToolCardWidget(b)
 
     # ── 坞态接口（对齐 WebEngine 版 body.streaming-dock） ──
     def set_dock_active(self, active: bool) -> None:
         """生成时展开并限制内滚高度，退出时收起整个分区。"""
         self._cards_scroll.setMaximumHeight(_DOCK_LOG_MAX if active else _QWIDGETSIZE_MAX)
-        if self._collapsed == active:
+        if active:
+            self._manual_toggle = False
+            self._follow_tail = True
+        if not self._manual_toggle and self._collapsed == active:
             self._set_collapsed_instant(not active)
 
     def _set_collapsed_instant(self, collapsed: bool) -> None:
@@ -2452,6 +2546,7 @@ class ToolSectionWidget(QWidget):
         self._content_wrap.setVisible(not self._collapsed)
 
     def toggle(self) -> None:
+        self._manual_toggle = True
         if self._anim is not None:
             self._anim.stop()
         if not self._collapsed:
@@ -2567,6 +2662,7 @@ class MarkdownBlockViewer(QWidget):
         # ── 坞态（Streaming Dock）状态 ──
         # None 表示尚未进入过活动坞，迟到的首个工具块需区分初始状态与已收起状态。
         self._dock_active: Optional[bool] = None
+        self._tool_progress: tuple = ()
         # ── CodeWebViewer 兼容属性（MessageCard 动态读写） ──
         self._is_js_ready = True  # Qt 渲染器无 JS 层，恒为就绪态
         self._tool_compact_mode = True  # 简洁模式：工具卡默认折叠（坞态仅此模式启用）
@@ -2684,6 +2780,10 @@ class MarkdownBlockViewer(QWidget):
 
     def _refresh_viewer_font(self) -> None:
         """no-op：Qt 控件字体由 QSS 统一管理（refresh_theme 时自动生效）。"""
+
+    def set_tool_progress_blocks(self, blocks) -> None:
+        source = blocks if isinstance(blocks, list) else ()
+        self._tool_progress = tuple(b for b in source if isinstance(b, dict) and b.get("type") == "tool_streaming")
 
     def _sync_streaming_dock(self, active: bool) -> None:
         """流式活动坞（对齐 WebEngine 版 _setStreamingDock）：
@@ -2892,6 +2992,10 @@ class MarkdownBlockViewer(QWidget):
 
         )
 
+        for preview in self._tool_progress:
+            items = body_items if _is_edit_tool_name(preview["name"]) else side_items
+            items.append((f"progress#{preview['tool_call_id']}", preview))
+
         self._widgets, self._keys = reconcile_widgets(
 
             self._body_lay, self._widgets, self._keys, body_items, self._build_block_widget, self._streaming
@@ -2910,6 +3014,9 @@ class MarkdownBlockViewer(QWidget):
     @staticmethod
 
     def _build_block_widget(b: Dict[str, Any]) -> QWidget:
+
+        if b["type"] == "tool_streaming":
+            return ToolProgressRow(b)
 
         if b["type"] == "code":
 
