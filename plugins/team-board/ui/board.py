@@ -4,8 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 from html import escape
 from typing import cast
 
-from PyQt5.QtCore import QEvent, Qt, QTimer
-from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPainter, QPalette
+from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPalette
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -113,6 +113,7 @@ class TeamBoard(QWidget):
             view.setHorizontalScrollBar(ThinScrollBar(self, Qt.Orientation.Horizontal, view))
             view.setVerticalScrollBar(ThinScrollBar(self, Qt.Orientation.Vertical, view))
         self.empty_labels = []
+        self._view_frames = []
         for view in (self.table, self.flow):
             empty = QLabel("正在读取消息…" if view is self.flow else "正在读取团队任务…", view.viewport())
             empty.setObjectName("empty")
@@ -132,11 +133,16 @@ class TeamBoard(QWidget):
             vertical = view.verticalHeader()
             assert vertical is not None
             vertical.hide()
-            self.tabs.addWidget(view)
-        self._wash_viewports = tuple(v.viewport() for v in (self.table, self.flow))
-        for viewport in self._wash_viewports:
-            if viewport is not None:
-                viewport.installEventFilter(self)
+            # 圆角半透明底由外层容器画：QTableView 自己画不出带圆角的半透明背，
+            # 在视口 eventFilter 里刷的矩形会盖成直角且与下层透明度不一致。
+            frame = QWidget(view.parent())
+            frame.setObjectName("viewFrame")
+            frame.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+            frame_layout = QVBoxLayout(frame)
+            frame_layout.setContentsMargins(0, 0, 0, 0)
+            frame_layout.addWidget(view)
+            self._view_frames.append(frame)
+            self.tabs.addWidget(frame)
         cast(BoardHeader, self.table.horizontalHeader()).setSectionResizeMode(0, QHeaderView.Stretch)
         self.tabs.setCurrentIndex(self._restore.get("tab", 0))
         self.nav_buttons[self.tabs.currentIndex()].setChecked(True)
@@ -297,7 +303,7 @@ class TeamBoard(QWidget):
     def refresh_theme(self):
         c = self.colors = BoardColors(QColor(Colors.CONTENT_BG).lightness() < 128)
         palette = self.palette()
-        palette.setColor(QPalette.Base, c.surface_wash)
+        palette.setColor(QPalette.Base, QColor(0, 0, 0, 0))
         palette.setColor(QPalette.Text, QColor(c.ink))
         self.setPalette(palette)
         self._apply_font()
@@ -313,13 +319,14 @@ class TeamBoard(QWidget):
             f"QPushButton:hover {{ background: {c.tint}; color: {c.ink}; }}"
             f"QPushButton#nav:checked {{ background: {c.ink}; color: {c.surface}; font-weight: 600; }}"
             f"QPushButton#filter:checked {{ color: {c.roles[0]}; background: {c.selected}; font-weight: 600; }}"
-            f"QTableView {{ color: {c.ink}; {font} border: 1px solid {c.line};"
-            "border-radius: 10px; padding: 4px; }"
-            f"QTextBrowser {{ background: {c.surface_rgba}; color: {c.ink}; {font} border: 1px solid {c.line};"
-            "border-radius: 10px; padding: 4px; }"
+            f"QWidget#viewFrame {{ background: {c.surface_rgba}; border: 1px solid {c.line};"
+            "border-radius: 10px; }"
+            f"QTableView, QTextBrowser {{ color: {c.ink}; {font} border: none; border-radius: 10px;"
+            "padding: 4px; }"
+            f"QTextBrowser {{ background: {c.surface_rgba}; border: 1px solid {c.line}; }}"
             f"QToolTip {{ background: {c.ink}; color: {c.surface}; border: 0; padding: 4px 8px;"
             f"{font_size_css(12)} {font} }}"
-            f"QHeaderView, QHeaderView::section {{ background: {c.surface}; border: none; }}"
+            f"QHeaderView, QHeaderView::section {{ background: transparent; border: none; }}"
             f"QScrollBar:vertical {{ background: transparent; width: 8px; margin: 0; }}"
             f"QScrollBar:horizontal {{ background: transparent; height: {scale_font_size(10)}px; margin: 0; }}"
             f"QScrollBar::handle:vertical {{ background: {c.muted}; border-radius: 3px; min-height: 24px; }}"
@@ -334,15 +341,12 @@ class TeamBoard(QWidget):
             for bar in (view.horizontalScrollBar(), view.verticalScrollBar()):
                 if bar is not None:
                     bar.update()
+        # 容器在样式表应用前创建：重设 QSS 后需重新 polish，否则圆角半透明背不生效
+        for frame in self._view_frames:
+            frame.style().unpolish(frame)
+            frame.style().polish(frame)
+            frame.update()
         self.update()
-
-    def eventFilter(self, obj, event):
-        """视口绘制前铺一层半透明底色：QSS 的 rgba 背景在 QTableView 上不落地。"""
-        if event is not None and event.type() == QEvent.Type.Paint and obj in getattr(self, "_wash_viewports", ()):
-            p = QPainter(obj)
-            p.fillRect(obj.rect(), self.colors.surface_wash)
-            p.end()
-        return super().eventFilter(obj, event)
 
     def showEvent(self, a0):
         super().showEvent(a0)

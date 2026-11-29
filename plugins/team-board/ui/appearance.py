@@ -107,7 +107,6 @@ class BoardHeader(QHeaderView):
         p.save()
         p.setRenderHint(QPainter.Antialiasing)
         p.setClipRect(rect)
-        p.fillRect(rect, c.surface_wash)
         model = self.model()
         label = (model.headerData(col, Qt.Orientation.Horizontal) or "") if model is not None else ""
         box = QRectF(rect)
