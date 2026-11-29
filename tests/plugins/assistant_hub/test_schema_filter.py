@@ -115,3 +115,13 @@ def test_search_snapshot_advertises_servers_only(monkeypatch):
     description = result[0]["function"]["description"]
     assert description.count("wiki") == 1 and "read_page" not in description
     assert schemas[0]["function"]["description"] == "tool_search"
+
+
+def test_coding_exposes_registered_core_tools_and_discovery_in_snapshot_order(monkeypatch):
+    _patch_manager(monkeypatch, "coding")
+    names = ["mcp__docs__find", "bash", "tool_search", "multi_edit", "webfetch", "read", "tool_execute", "grep"]
+    schemas = [{"function": {"name": name, "description": name}} for name in names]
+    result = m.filter_tools_schema(schemas, {"session_id": "coding-session"})
+    assert [s["function"]["name"] for s in result] == ["bash", "tool_search", "multi_edit", "read", "tool_execute", "grep"]
+    assert "docs" in result[1]["function"]["description"]
+    assert schemas[2]["function"]["description"] == "tool_search"

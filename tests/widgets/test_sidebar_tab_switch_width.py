@@ -438,3 +438,24 @@ def test_restore_keeps_collapsed_when_workbench_blocks_space(qapp):
     assert win._tab_panel._collapsed is True
     assert win._tab_panel._collapsed_by_squeeze is True  # 空间恢复后仍需自动展开
     assert win._tab_panel.sync_calls == 0
+
+def test_restore_aborts_stale_startup_snapshot(qapp):
+    """启动期快照作废：快照拍在启动恢复折叠之前，迟到执行不得翻回展开
+
+    实测启动日志：「restore 执行 prev=191 collapsed=False 50->191」——
+    折叠已按存档恢复（50），切页保宽携默认展开态快照把它翻回 191。
+    """
+    win = _StubWindow([60, 1040, 0])
+    win._tab_panel._collapsed = True  # 启动恢复已落位折叠
+    win._startup_sidebar_target = True  # 存档要求折叠
+    TabManagerWindow._restore_tab_frame_after_tab_switch(win, 191, False)
+    assert win._splitter.sizes()[0] == 60  # 不被拉到展开宽
+    assert win._tab_panel._collapsed is True
+
+def test_restore_not_blocked_after_user_expand(qapp):
+    """守卫不误拦运行期：当前态已偏离启动目标（用户手动展开）时照常恢复"""
+    win = _StubWindow([160, 1040, 0])
+    win._tab_panel._collapsed = False
+    win._startup_sidebar_target = True  # 启动时存档是折叠，用户已手动展开
+    TabManagerWindow._restore_tab_frame_after_tab_switch(win, 414, False)
+    assert win._splitter.sizes()[0] == 414

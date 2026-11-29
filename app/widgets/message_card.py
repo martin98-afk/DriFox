@@ -412,9 +412,11 @@ class MessageCard(SimpleCardWidget):
         identity: Optional[Any] = None,
         source_message: Optional[dict] = None,
         animate_entry: bool = True,
+        chat_host=None,
     ):
         super().__init__(parent)
-        self._parent = parent
+        # Qt 布局持有卡片；滚轮转发、身份信息和插件回调仍使用聊天窗口。
+        self._parent = parent if chat_host is None else chat_host
         self.role = role
         from app.plugins.contracts.message_layout import ORIGINAL, selected_mode
         self._output_mode = selected_mode() if role == 'assistant' else ORIGINAL

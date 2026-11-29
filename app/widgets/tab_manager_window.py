@@ -4255,6 +4255,21 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             panel.set_auto_collapse_suppressed(False)
         except Exception:
             pass
+        # ★ 启动期快照守卫：快照可能拍在启动恢复折叠之前（当时面板是默认
+        #   展开态），迟到执行会把刚恢复的折叠态翻成展开（实测启动日志：
+        #   「restore 执行 prev=191 collapsed=False 50->191」）。判据 = 当前
+        #   折叠态正是启动恢复目标、而快照折叠态与之相反 → 快照早于启动恢复，
+        #   作废。用户运行期手动操作后当前态已偏离目标，不拦。
+        _startup_target = getattr(self, "_startup_sidebar_target", None)
+        if (
+            _startup_target is not None
+            and bool(panel._collapsed) == bool(_startup_target)
+            and prev_collapsed != bool(_startup_target)
+        ):
+            logger.debug(
+                f"[TSW] restore 放弃 prev={prev_left_w} 启动恢复目标={_startup_target} 快照折叠态={prev_collapsed}"
+            )
+            return
         _snapshot = getattr(self, "_tab_switch_saved_snapshot", None)
         if _snapshot is not None:
             _val = _snapshot[1]
@@ -4481,6 +4496,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 实时读 cfg：补射跟随用户最新折叠意图（启动后用户已操作的，
         # 按最新值落位；不用启动快照——它会把 0.7s 内的新操作静默翻回）
         saved_collapsed = bool(Settings.get_instance().ui_sidebar_collapsed.value)
+        # 留档启动恢复目标态：切页保宽的快照可能拍在本方法生效之前（启动期
+        # 面板还是默认展开态），迟到执行会把手动折叠态翻回展开。守卫见
+        # _restore_tab_frame_after_tab_switch。
+        self._startup_sidebar_target = saved_collapsed
         # ★ 先对齐存档折叠态再动 splitter（顺序不可对调）：setSizes 会同步
         #   触发 TabPanel.resizeEvent，若此刻 _collapsed 仍是展开态而宽度跌到
         #   折叠线以下（且抑制已解除），会走自动折叠分支误置

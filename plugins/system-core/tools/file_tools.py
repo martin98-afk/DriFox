@@ -18,6 +18,7 @@ import fnmatch
 import os
 import re
 from uuid import uuid4
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from itertools import islice
 from pathlib import Path
@@ -37,12 +38,12 @@ def _to_rel_path_loader():
     import importlib.util
 
     plugin_path = Path(__file__).resolve().parent / "_path_utils.py"
-    if not plugin_path.exists():
+    spec = importlib.util.spec_from_file_location("_plugin_path_utils", plugin_path)
+    if spec is None or spec.loader is None or not plugin_path.exists():
         def _fallback(path: str) -> str:
             return path
         _path_utils_module = _fallback
         return _path_utils_module
-    spec = importlib.util.spec_from_file_location("_plugin_path_utils", plugin_path)
     mod = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(mod)
@@ -66,10 +67,10 @@ def _tool_desc_loader():
     import importlib.util
 
     plugin_path = Path(__file__).resolve().parent / "_tool_desc.py"
-    if not plugin_path.exists():
+    spec = importlib.util.spec_from_file_location("_plugin_tool_desc", plugin_path)
+    if spec is None or spec.loader is None or not plugin_path.exists():
         _tool_desc_module = False
         return _tool_desc_module
-    spec = importlib.util.spec_from_file_location("_plugin_tool_desc", plugin_path)
     mod = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(mod)
@@ -312,13 +313,13 @@ _READ_SCHEMA = {
     "type": "function",
     "function": {
         "name": "read",
-        "description": "读文件原文，可选行号。默认读 500 行，大文件给 endline 分段。支持文本与图片(png/jpg/jpeg/gif/webp/bmp，转 base64 供视觉模型看)。只读文件，列目录用 list。改文件前必先 read 取原文；多个独立文件同轮并行读。",
+        "description": "读文件原文，可选行号。默认读 500 行，按 next_startline 续读。支持文本与图片(png/jpg/jpeg/gif/webp/bmp，转 base64 供视觉模型看)。只读文件，列目录用 list。改文件前必先 read 取原文；多个独立文件同轮并行读。",
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "文件路径"},
                 "startline": {"type": "integer", "description": "起始行号 (从1开始)", "default": 1},
-                "endline": {"type": "integer", "description": "结束行号(从1起,含)。缺省 startline+500"},
+                "endline": {"type": "integer", "description": "结束行号(从1起,含)。默认读取从 startline 起的 500 行"},
                 "show_line_numbers": {"type": "boolean", "description": "是否显示行号，默认 False", "default": False},
             },
             "required": ["path"],
@@ -330,8 +331,6 @@ _READ_SCHEMA = {
 def _read_impl(tool_ctx, **kwargs):
     workdir = Path(tool_ctx["workdir"]) if tool_ctx.get("workdir") else None
     path = kwargs.get("path", "")
-    startline = int(kwargs.get("startline") or 1)
-    endline = kwargs.get("endline")
     show_line_numbers = kwargs.get("show_line_numbers", False)
     try:
         full_path = _resolve(workdir, path)
@@ -358,17 +357,24 @@ def _read_impl(tool_ctx, **kwargs):
                 return ToolResult(True, content=preview, image_data={"mime": mime, "data": img_b64})
             # 内容与扩展名不符（伪装图，如 HTML 存成 .png）：按文本读取，避免污染视觉注入链路
 
+        startline = max(1, int(kwargs.get("startline") or 1))
+        endline = kwargs.get("endline")
+        read_end = startline + 499 if endline is None else int(endline)
+        if read_end < startline:
+            return ToolResult(False, error="endline 必须大于或等于 startline")
         _record_mtime(tool_ctx, full_path)
-        start_idx = max(0, startline - 1)
-        read_end = endline if endline is not None else start_idx + 500
         with open(full_path, "r", encoding="utf-8", errors="replace") as f:
-            content_slice = list(islice(f, start_idx, read_end))
-        end_idx = start_idx + len(content_slice)
-        total_lines = end_idx if len(content_slice) < (read_end - start_idx) else f"{end_idx}+"
-        header = f"#File: {display} (Lines {startline}-{end_idx} of {total_lines})"
+            content_slice = list(islice(f, startline - 1, read_end))
+            has_more = bool(f.read(1))
+        if not content_slice:
+            return ToolResult(True, content=f"#File: {display} (EOF, startline={startline}) has_more=false")
+        end_idx = startline + len(content_slice) - 1
+        total_lines = f"{end_idx}+" if has_more else str(end_idx)
+        page = f"has_more=true next_startline={end_idx + 1}" if has_more else "has_more=false"
+        header = f"#File: {display} (Lines {startline}-{end_idx} of {total_lines}) {page}"
         if show_line_numbers:
             body = "\n".join(
-                f"{lineno}:{line.rstrip(chr(10))}" for lineno, line in enumerate(content_slice, start_idx + 1)
+                f"{lineno}:{line.rstrip(chr(10))}" for lineno, line in enumerate(content_slice, startline)
             )
         else:
             body = "".join(content_slice).rstrip(chr(10))
@@ -723,13 +729,16 @@ _GREP_SCHEMA = {
     "type": "function",
     "function": {
         "name": "grep",
-        "description": "递归正则搜索内容，返回命中行。找文件名用 glob，列目录用 list。include 过滤文件(如 '*.py')，path 默认当前目录。不知位置先 grep 关键标识符再 read。",
+        "description": "正则搜索文件内容。看实现用 context，找引用文件用 files_only，宽泛搜索用 max_matches 提前结束。",
         "parameters": {
             "type": "object",
             "properties": {
                 "pattern": {"type": "string", "description": "正则表达式"},
                 "path": {"type": "string", "description": "起始搜索目录 (默认当前目录)", "default": "."},
                 "include": {"type": "string", "description": "文件过滤模式 (如 '*.py')"},
+                "context": {"type": "integer", "minimum": 0, "maximum": 50, "description": "每处匹配前后各取几行，默认 0"},
+                "files_only": {"type": "boolean", "description": "仅返回命中文件的路径"},
+                "max_matches": {"type": "integer", "minimum": 1, "description": "最多返回的命中行数，files_only 时按文件计"},
             },
             "required": ["pattern"],
         },
@@ -737,25 +746,49 @@ _GREP_SCHEMA = {
 }
 
 
-def _grep_single(workdir: Optional[Path], file_path: Path, pattern: re.Pattern, original: str) -> Optional[ToolResult]:
-    """单文件 grep（含行号匹配）"""
+def _grep_file(file_path: Path, display: str, pattern: re.Pattern, context: int, files_only: bool, limit: int | None):
+    """逐行扫描，返回已取命中数、文本和是否还有未展示的结果。"""
     if _is_binary(file_path):
-        return None
+        return 0, "", False
+    before = deque(maxlen=context)
+    lines = [f"匹配文件: {display}"]
+    size = len(lines[0])
+    hits = 0
+    trailing_end = 0
+    omitted = False
     try:
-        lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        with file_path.open(encoding="utf-8", errors="replace") as stream:
+            for number, raw in enumerate(stream, 1):
+                line = raw.rstrip("\n")
+                match = pattern.search(line) is not None
+                if match and files_only:
+                    return (0, "", True) if limit == 0 else (1, display, False)
+                if match and limit is not None and hits >= limit:
+                    omitted = True
+                    match = False
+                if match:
+                    hits += 1
+                    trailing_end = number + context
+                    lines.extend(before)
+                    size += sum(len(entry) + 1 for entry in before)
+                    before.clear()
+                    entry = f"{number}:{line[:200]}"
+                elif number <= trailing_end:
+                    entry = f"{number}-{line[:200]}"
+                elif omitted:
+                    break
+                else:
+                    if context:
+                        before.append(f"{number}-{line[:200]}")
+                    continue
+                lines.append(entry)
+                size += len(entry) + 1
+                if size > _MAX_GREP_CONTENT_LENGTH or (omitted and number >= trailing_end):
+                    omitted = True
+                    break
     except OSError:
-        return None
-    matches = []
-    for i, line in enumerate(lines, 1):
-        if pattern.search(line):
-            matches.append(f"{i}:{line[:200]}")
-    if not matches:
-        return None
-    display = _display_path(workdir, file_path, original)
-    content = "\n".join(matches)
-    if len(content) > _MAX_GREP_CONTENT_LENGTH:
-        content = content[:_MAX_GREP_CONTENT_LENGTH] + "\n...(截断)"
-    return ToolResult(True, content=f"匹配文件: {display}\n{content}")
+        return 0, "", False
+    return hits, "\n".join(lines) if hits else "", omitted
 
 
 def _grep_impl(tool_ctx, **kwargs):
@@ -764,39 +797,73 @@ def _grep_impl(tool_ctx, **kwargs):
     path = kwargs.get("path", "") or "."
     include = kwargs.get("include")
     try:
+        context = int(kwargs.get("context", 0))
+        if not 0 <= context <= 50:
+            return ToolResult(False, error="context 必须在 0 到 50 之间")
+        limit = kwargs.get("max_matches")
+        if limit is not None:
+            limit = int(limit)
+            if limit < 1:
+                return ToolResult(False, error="max_matches 至少为 1")
+        files_only = kwargs.get("files_only", False)
         search_root = _resolve(workdir, path)
         if not search_root.exists():
             return ToolResult(False, error=f"Path not found: {path}")
         pattern = _compile_grep_pattern(pattern_str)
-        if search_root.is_file():
-            result = _grep_single(workdir, search_root, pattern, path)
-            return result or ToolResult(True, content="无匹配")
+        single_file = search_root.is_file()
 
-        # 先按文件名筛选，再有界提交读取，避免大仓库为每个文件都创建 Future。
         def candidates():
+            if single_file:
+                yield search_root
+                return
             for root, dirs, names in os.walk(search_root):
-                dirs[:] = [d for d in dirs if not _excluded_dir(d, _GREP_EXCLUDE_DIRS)]
-                for name in names:
+                dirs[:] = sorted(d for d in dirs if not _excluded_dir(d, _GREP_EXCLUDE_DIRS))
+                for name in sorted(names):
                     if not include or fnmatch.fnmatch(name, include):
                         yield Path(root) / name
 
-        def search_file(fp: Path):
-            return _grep_single(workdir, fp, pattern, str(fp))
+        def search_file(fp, remaining=None):
+            display = _display_path(workdir, fp, path if single_file else str(fp))
+            return _grep_file(fp, display, pattern, context, files_only, remaining)
+
+        def results():
+            if limit is None and not single_file:
+                # 无命中上限时保留并行扫描和精确的命中文件总数。
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    yield from pool.map(search_file, candidates(), buffersize=16)
+                return
+            remaining = limit
+            for fp in candidates():
+                result = search_file(fp, remaining)
+                yield result
+                if remaining is not None:
+                    remaining -= result[0]
 
         count = 0
-        preview = []
-        remaining = _MAX_GREP_CONTENT_LENGTH
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            for result in pool.map(search_file, candidates(), buffersize=16):
-                if result:
-                    count += 1
-                    if remaining > 0:
-                        chunk = ("\n" if preview else "") + str(result.content)
-                        preview.append(chunk[:remaining])
-                        remaining -= len(chunk)
+        chunks = []
+        room = _MAX_GREP_CONTENT_LENGTH
+        truncated = False
+        for hits, block, omitted in results():
+            if hits:
+                count += 1
+                chunk = ("\n" if chunks else "") + block
+                if len(chunk) > room:
+                    truncated = True
+                if room:
+                    chunks.append(chunk[:room])
+                    room -= len(chunks[-1])
+            truncated |= omitted
+            if limit is not None and truncated:
+                break
         if not count:
-            return ToolResult(True, content=f"无匹配（pattern: {pattern_str}）")
-        return ToolResult(True, content=f"搜索到 {count} 个文件:\n" + "".join(preview))
+            return ToolResult(True, content="无匹配" if single_file else f"无匹配（pattern: {pattern_str}）")
+        preview = "".join(chunks)
+        if truncated:
+            marker = "\n…（结果未全部展示，请缩小 path 或 pattern）"
+            preview = preview[:max(0, _MAX_GREP_CONTENT_LENGTH - len(marker))] + marker[:_MAX_GREP_CONTENT_LENGTH]
+        if not single_file and not (limit is not None and truncated):
+            preview = f"搜索到 {count} 个文件:\n" + preview
+        return ToolResult(True, content=preview)
     except re.error as e:
         return ToolResult(False, error=f"无效正则: {e}")
     except Exception as e:

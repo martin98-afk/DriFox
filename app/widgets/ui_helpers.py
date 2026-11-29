@@ -2224,12 +2224,14 @@ def create_assistant_card_widget(
     identity=None,
     source_message: Optional[dict] = None,
     animate_entry: bool = True,
+    chat_host=None,
 ) -> Any:
     """
     创建助手消息卡片（带标准配置）
 
     Args:
-        parent: 父控件
+        parent: 布局父控件
+        chat_host: 承载消息操作的聊天窗口，省略时使用 parent
         timestamp: 时间戳
         round_index: 轮次索引
         model_name: 模型名称（显示在卡片头部）
@@ -2250,6 +2252,7 @@ def create_assistant_card_widget(
     """
     card = MessageCard(
         parent=parent,
+        chat_host=chat_host,
         role="assistant",
         timestamp=timestamp,
         model_name=model_name,

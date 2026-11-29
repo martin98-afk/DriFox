@@ -725,6 +725,122 @@ def test_long_history_scrollbar_drag_reaches_first_round(ui_app, qtbot, settled_
             assert bar.value() == 0 and visible[0]["idx"] == 0
 
 
+def test_history_cards_forward_wheel_to_chat_host(ui_session, qtbot):
+    """历史卡直接由消息列持有，用户与助手卡的页脚和滚轮仍能找到聊天宿主。"""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtGui import QWheelEvent
+
+    mw = ui_session
+    bar = mw.chat_scroll_area.verticalScrollBar()
+    qtbot.waitUntil(lambda: not mw._loading_session and not mw._history_first_paint_gate().is_waiting)
+    by_role = {card.role: card for batch in mw._batch_cards if batch for card in batch}
+    for role in ("assistant", "user"):
+        card = by_role[role]
+        assert card.parentWidget() is mw.chat_container
+        ctx = card._footer_stat_context()
+        assert ctx["main_widget"] is mw and ctx["window_id"] == mw._window_id
+        start = bar.value()
+        pos = card.rect().center()
+        wheel = QWheelEvent(
+            pos, card.mapToGlobal(pos), QPoint(), QPoint(0, 120), Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False
+        )
+        wheel.ignore()
+        card.wheelEvent(wheel)
+        assert wheel.isAccepted() and bar.value() < start
+
+
+def test_short_thumb_drag_into_prebuilt_history_reply(ui_app, qtbot):
+    """冷开富文本长历史，静置后小幅上拖。记录真实进程内存，核对近邻页已可读。"""
+    from statistics import median
+    from time import perf_counter
+
+    from PyQt5.QtCore import QEvent, Qt
+
+    from app.widgets.card_viewers import CodeWebViewer
+    from tools.ui_driver import memory
+
+    mw = ui_app["chat_window"]
+    win = ui_app["tm"]
+    old_geometry = win.saveGeometry()
+    qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
+
+    def sample(label):
+        observations = []
+        for _ in range(5):
+            observations.append(memory())
+            qtbot.wait(20)
+        keys = ("main_private_mb", "main_ws_mb", "webengine_rss_mb", "webengine_count")
+        stats = {}
+        for key in keys:
+            values = [row[key] for row in observations if row[key] is not None]
+            stats[key] = median(values) if values else None
+        print(f"[history-memory] {label} {stats}")
+
+    try:
+        win.showNormal()
+        win.resize(1120, 760)
+        _reset_to_empty_session(mw)
+        messages = _make_messages(600, True)
+        for msg in messages[1::2]:
+            msg["content"] += "\n\n**格式化正文**\n\n`函数()`"
+        sid = _seed_history(mw, messages, "short-thumb-drag")
+        record = mw.history_manager.peek_session_record(sid)
+        assert record is not None
+        record.pop("messages")
+        assert mw.history_manager.peek_session_messages(sid) is None
+        sample("empty")
+        mw._load_session_from_record({"session_id": sid})
+        qtbot.waitUntil(
+            lambda: (
+                mw._displayed_session_id == sid
+                and not mw._loading_session
+                and not mw._history_first_paint_gate().is_waiting
+            ),
+            timeout=10000,
+        )
+        workspace = Path(mw._current_workdir["UI测试项目"])
+        assert workspace.is_dir() and workspace.is_relative_to(ui_app["data_dir"])
+        qtbot.wait(2800)
+        sample("idle")
+        viewport = mw.chat_scroll_area.viewport()
+
+        def ready_replies():
+            return {
+                idx
+                for idx, batch in enumerate(mw._batch_cards)
+                if batch
+                and isinstance(batch[0].viewer, CodeWebViewer)
+                and batch[0].viewer._is_js_ready
+                and batch[0].is_layout_height_settled()
+            }
+
+        before = ready_replies()
+        visible_before = {c["idx"] for c in _card_state(mw, viewport) if c["in_view"]}
+        bar = mw.chat_scroll_area.verticalScrollBar()
+        start = _slider_rect(bar).center()
+        end = start - QPoint(0, 2)
+        _slider_event(bar, QEvent.MouseButtonPress, start, Qt.LeftButton, Qt.LeftButton)
+        assert bar.isSliderDown()
+        try:
+            for step in range(1, 33):
+                pos = start - QPoint(0, round(2 * step / 32))
+                _slider_event(bar, QEvent.MouseMove, pos, Qt.NoButton, Qt.LeftButton)
+                qtbot.wait(4)
+        finally:
+            _slider_event(bar, QEvent.MouseButtonRelease, end, Qt.LeftButton, Qt.NoButton)
+        released = perf_counter()
+        visible = {c["idx"] for c in _card_state(mw, viewport) if c["in_view"] and c["role"] == "assistant"}
+        landed = visible - visible_before
+        assert landed and landed <= before and landed <= ready_replies(), (landed, before)
+        checked_ms = (perf_counter() - released) * 1000
+        print(f"[history-memory] landed={sorted(landed)} checked_after_release_ms={checked_ms:.2f}")
+        qtbot.wait(1500)
+        sample("after_drag")
+    finally:
+        _reset_to_empty_session(mw)
+        win.restoreGeometry(old_geometry)
+
+
 def test_held_history_thumb_stays_under_pointer_on_relayout(ui_app, qtbot):
     from PyQt5.QtCore import QEvent, Qt
 

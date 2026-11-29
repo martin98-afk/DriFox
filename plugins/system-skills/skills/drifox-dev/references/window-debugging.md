@@ -20,14 +20,14 @@ $env:PYTHONIOENCODING = 'utf-8'
 & $py -V
 ```
 
-手动试界面时，在独立的 PowerShell 窗口执行下列两行，关闭测试应用后退出该终端。数据路径随此次启动生成。如果启用了单实例，二次启动可能唤起已有窗口，源码入口见 `main.py` 的 `SingleInstanceGuard`。
+手动试界面时，在独立的 PowerShell 窗口执行下列两行，关闭测试应用后退出该终端。配置、合成历史以及自动创建的默认项目工作区随这次启动隔离。手动选择已有项目根目录时，文件操作仍指向所选目录。如果启用了单实例，二次启动可能唤起已有窗口，源码入口见 `main.py` 的 `SingleInstanceGuard`。
 
 ```powershell
 $env:DRIFOX_DATA_DIR = Join-Path $env:TEMP ("drifox-manual-" + [guid]::NewGuid())
 & .\.venv\Scripts\python.exe main.py
 ```
 
-要让故障反复出现，直接跑真实窗口测试。每个 pytest 进程由 `tests/ui/conftest.py` 在导入应用前设置临时数据目录和渲染后端，初始化 QtWebEngine、共享 profile、插件和主窗口。测试窗口默认移出屏幕并保持显示。逐帧录制和帧间隔测试会把目标窗口移回可见桌面。
+要让故障反复出现，直接跑真实窗口测试。每个 pytest 进程由 `tests/ui/conftest.py` 在导入应用前设置临时数据目录和渲染后端，初始化 QtWebEngine、共享 profile 和真实主窗口。系统组件按夹具与测试节点加载；复现特定插件时，在测试中核对它的注册项。测试窗口默认移出屏幕并保持显示。逐帧录制和帧间隔测试会把目标窗口移回可见桌面。
 
 ```powershell
 $env:DRIFOX_UI_RENDER_BACKEND = 'hardware'
@@ -97,6 +97,16 @@ Invoke-Item "$clip/replay.mp4"
 
 `frames.csv` 的 `elapsed_ms` 来自 WGC 的帧时间戳，从第一张捕获帧起算。聊天区滑块的按下、松手及当时位置另存于 `actions.csv`。用两表的 `received_ms` 找松手附近的 PNG，这一列采用同一进程的单调时钟，窗口帧的回调到达会有投递延迟。打开同名 PNG 可以放大看某一帧。MP4 沿用源帧间隔，适合交流，判读单帧文字用原始 PNG。默认请求的最小采样间隔为 33 ms；查短闪时另开一次录制，给新目录加 `--interval-ms 0`。用例通过后继续采集 300 ms，让最后一次松手后的合成帧进入录像；用 `--tail-ms 1000` 可以观察更长的动画收尾。PNG 编码、磁盘速度和系统合成都影响可取得的帧数。重放手势时重新运行同一个 pytest 节点；播放视频用于检查已经采到的画面。
 
+要找第一次松手后收到的第一张原始截图，用同一录制目录运行下列命令。查看相邻几帧可以分辨内容是否在松手前就已出现。
+
+```powershell
+$release = Import-Csv "$clip/actions.csv" | Where-Object slider_event -eq 'release' | Select-Object -First 1
+if ($null -eq $release) { throw "本次用例没有聊天滑块松手事件" }
+$frame = Import-Csv "$clip/frames.csv" | Where-Object { [double]$_.received_ms -ge [double]$release.received_ms } | Select-Object -First 1
+if ($null -eq $frame) { throw "松手后没有收到新帧，请查看动作前的最后一帧" }
+Invoke-Item (Join-Path $clip $frame.file)
+```
+
 窗口停止变化后，相邻两次正文变化可以相隔很久。分析掉帧时只统计持续运动的区间，并给出动作起止与变化帧数。测冷打开则记录点选、首次捕获到目标文字以及最终布局三个时刻，保留静止尾段供人工核对。
 
 如果要量化某条回复的白帧，先在 GUI 线程取正文容器相对窗口的位置，用窗口宽高归一化，再按捕获帧实际宽高裁 ROI，兼容 DPI 与窗口尺寸变化。仅从目标卡进入视口并且 ROI 可定位时计数，报告区域、采样窗口和捕获总帧数。本次长历史对照用了正文左上角最多 320 × 110 逻辑像素，逐帧核对文字；暗色、壁纸、代码高亮等场景需要重新选背景与判据。用 HWND 捕获能避免截到遮挡窗口。模态弹窗若有独立 HWND，需要明确改采那个窗口。
@@ -138,10 +148,36 @@ if ($traceExit -ne 0) { throw "回放失败，退出码 $traceExit，完整日�
 
 内存可在同一测试场景的「打开」「连续拖动」「静置回收」各调用一次 `tools.ui_driver.memory()`，分别比较 `main_private_mb`、`main_ws_mb`、`webengine_rss_mb` 与 `webengine_count`。查指定进程的曲线，传入实际 PID，例如 `& $py scripts/mem_track.py --pid 12345 --duration 30 --output "$clip/memory.json"`。不传 PID 时测量的是采样脚本自身。`scripts/measure_perf.py --scenario memory` 使用 Python 字典代理负载，衡量真实聊天内存需保留 WebEngine 子进程数据。
 
+测「少建一张网页」的收益时，配对记录底部静置内存和短拖落点。以下独立节点使用 600 轮富文本历史，确认从磁盘冷读，静置 2.8 秒后把滑块向上拖 2 个逻辑像素。它检查新进入视口的回复在按下前已排好版、松手时仍可读。每阶段取 5 次内存采样的中位数，筛选日志中的 `[history-memory]`。跨版本比较时，单独启动这个节点，避免前一个用例留下的页面池影响基线。
+
+```powershell
+& $py -m pytest -q -s tests/ui/test_history_first_paint.py::test_short_thumb_drag_into_prebuilt_history_reply
+```
+
+长历史中轨道移动 2 像素可以跨过整轮回复。一次去掉近邻预建的实验中，空闲 WebEngine 子进程 RSS 合计从约 230 MiB 降到 163 MiB，但松手后要再等约 176 ms 才能读到排版完整的回复。比较候选实现时同时报告这两项。RSS 合计可能重复计入共享页；松手到排版检查的时间也不包含显示器扫描。需要判断这一小段等待是否在画面上可见时，用同一节点再录一次窗口。
+
 排查快速切页和历史卡回收时，把同一页面的「显示、隐藏、进入复用池、分给新卡」分开观测。用单调时钟记录最后一次隐藏、冻结回调和再次显示的时刻，并在 Qt 线程读取 `viewer.page().lifecycleState()`。本次连续隐藏和显示 12 次才暴露出旧定时器提前触发，单次切页复现不了。查回收后的滚动边界时，先确认页面进入池，再留出至少一个几何轮询周期，记录 `_geom_poll_count` 与 `_body_geom_valid`。新卡取用后，再用实际正文高度和边界核对。继续运行这两条组件回归可检查旧回调是否跨卡生效。
 
 ```powershell
 & $py -m pytest -q tests/widgets/test_wheel_delegate_intercept.py -k 'returned_page or last_hide'
 ```
+
+要拆开拖动松手后的主线程开销，在同一实窗用例里只对松手到落点稳定的区间开启 cProfile。Qt 定时器、建卡、换父控件与 `show()` 的耗时都可从调用者展开。以下片段复用本手册前面的滑块事件和“目标回复已落定”判据；若关心邻域预建，可在计时区间内继续泵事件，覆盖 500 ms 空闲回收。保持各版本采样区间相同。
+
+```python
+import cProfile
+import pstats
+
+with cProfile.Profile() as profile:
+    _slider_event(bar, QEvent.MouseButtonRelease, end, Qt.LeftButton, Qt.NoButton)
+    qtbot.waitUntil(settled_reply_visible, timeout=10000)
+    qtbot.wait(1500)
+
+stats = pstats.Stats(profile).strip_dirs().sort_stats("cumulative")
+stats.print_callees("_add_chat_widget")
+stats.print_stats("_render_message_to_card|_recount_rendered_cards")
+```
+
+比较卡片插入耗时时，把总耗时和调用次数一起记下。异步排版可能让两次轨迹分别预建 7、8 张卡，可以换算每张成本。分析用例包含 profiler 开销，输入排队和合成帧间隔另跑未插桩的 WGC 基准。
 
 如用例在 Windows 报原生访问异常，先独立重跑该节点并定位 **第一次 Python 断言或异常**。Qt 控件销毁期的 AV 可能遮住更早的测试桩缺失方法。纯状态逻辑用普通对象或 mock 隔离原生 I/O；必须验证真实合成和回收时用 `ui_app` 的初始化顺序，硬件和软件各起独立进程。

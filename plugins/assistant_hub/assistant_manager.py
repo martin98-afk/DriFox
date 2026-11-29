@@ -105,7 +105,7 @@ class Assistant:
     project_context_enabled: bool = True
     # 项目技能（<项目根>/.drifox/skills/ 自动发现与注入）开关
     project_skills_enabled: bool = True
-    # 预置工具档位（控制初始注入的 schema，不影响可用性）：full=全量 / readonly=仅安全类 / minimal=bash+write+edit / search=仅搜索+中转 / none=无工具
+    # 预置工具档位（控制初始注入的 schema，不影响可用性）：full=全量 / coding=编码 / readonly=仅安全类 / minimal=bash+write+edit / search=仅搜索+中转 / none=无工具
     tool_access: str = "full"
     # 记忆字符上限（UI 可配；<=0 时回落内置默认）
     global_memory_max_chars: int = 4000
@@ -794,7 +794,7 @@ class AssistantManager:
 
     # ── 预置工具档位（初始注入 schema，hooks 与 UI 统计共用归属逻辑）──
 
-    _TOOL_ACCESS_MODES = ("full", "readonly", "minimal", "search", "none")
+    _TOOL_ACCESS_MODES = ("full", "coding", "readonly", "minimal", "search", "none")
 
     @classmethod
     def tool_access_for(cls, session_id: str) -> str:

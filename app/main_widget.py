@@ -140,6 +140,7 @@ from app.utils.design_tokens import (
 from app.utils.theme_manager import theme_manager
 from app.utils.provider_icons import get_provider_icon
 from app.utils.scroll_tuning import install_fast_wheel, set_wheel_input_hook
+from app.utils.app_paths import get_default_workspaces_dir
 from app.utils.utils import get_app_data_dir, get_font_family_css, get_icon
 
 # ── App Widget 导入 ──
@@ -13919,17 +13920,10 @@ class OpenAIChatToolWindow(ToolWindow):
             # 会被「第二步卸载 → 本步重建」无限对拆（T42）。窄窗口保证只有视口
             # 真正邻域立即有内容，圈内其余批次保持占位（视口移动时才被唤醒），
             # 从而让 LRU 淘汰器留有候选、内存上限不被架空。
-            # 静止贴底时只补视口内占位，保留已建好的近邻页。开始滚动后按原窗口预建。
-            idle_at_end = (
-                self._batch_placeholders
-                and vp_end == len(self._batch_cards) - 1
-                and self._is_view_at_bottom()
-                and self._should_follow_bottom()
-                and not self._has_recent_user_scroll_input()
-            )
-            _restore_win = self._restore_window_batches() if self._batch_placeholders and not idle_at_end else 0
-            _restore_start = max(0, vp_start - _restore_win)
-            _restore_end = vp_end + 1 + _restore_win
+            # 两侧按各自的卡片高度预建，短消息一侧的批数不扩张到长回复一侧。
+            above, below = self._restore_batch_margins(vp_start, vp_end) if self._batch_placeholders else (0, 0)
+            _restore_start = max(0, vp_start - above)
+            _restore_end = vp_end + 1 + below
             pending_restore = []
             for batch_idx in range(_restore_start, _restore_end):
                 if batch_idx >= len(self._batch_cards) or self._batch_cards[batch_idx] is not None:
@@ -14454,28 +14448,11 @@ class OpenAIChatToolWindow(ToolWindow):
         return value if value > 0 else 1
 
     def _restore_window_batches(self) -> int:
-        """重建窗口：距视口多近之内的**占位**批次必须立即重建（第 1.5 步口径）。
+        """回收保护用较宽的一侧，避免预建的页面被同一轮卸载。"""
+        return max(1, *self._restore_batch_margins(*self._resolve_viewport_range()))
 
-        🐛 T42 自激修复的关键：这个窗口必须**明显窄于** `_virtual_buffer_batches`。
-
-        历史实现让两者同宽（都是 ±8），于是第 1.5 步无条件重建整个保留圈内的
-        占位批次，而第二步又卸载保留圈外的批次 —— 落在「保留圈内但视口外」
-        （±3~±8）的批次被反复卸载→重建：实机日志 `原位重建 6` 与 `回收 11`
-        出现在同一次调用里，`batches=50/9 ↔ 50/14` 波动、`rendered` 单调超配额，
-        全程无用户操作。
-
-        🐛 按**批数**算窗口注定不够：卡片高度差一个数量级（一行消息 60px，
-        带工具输出的回复 3000px+）。固定 ±4 批对矮批次是几屏缓冲、对高批次
-        不足半屏 —— 用户滚一格就穿过整个窗口，看到的正是「相邻卡片也丢了、
-        要等重新加载」。这里改为**按像素**取窗口名下界：
-
-        - 至少覆盖 1.5 个视口高（`viewport.height()`）：滚轮一格约半屏，
-          1.5 屏保证「下一屏必定已有内容」
-        - 同时不超过保留圈上限 `_virtual_buffer_batches()`（否则对拆自激 T42）
-
-        换算：从视口边缘向外累加批次高度，直到覆盖目标像素或触顶。批次高度
-        用占位/卡片实高，读不到就按 300px 估。
-        """
+    def _restore_batch_margins(self, vp_start: int, vp_end: int) -> tuple[int, int]:
+        """分别覆盖视口上下各 1.5 屏，同时在回收缓冲区内留出淘汰余量。"""
         limit = max(1, self._virtual_buffer_batches())
         # ⚠️ 必须严格小于保留圈：窗口 == 保留圈会重启 T42 对拆自激
         # （第二步卸载圈外 → 第 1.5 步重建圈内 → 圈内圈外边界每 0.5s 互殴）。
@@ -14484,12 +14461,12 @@ class OpenAIChatToolWindow(ToolWindow):
         try:
             viewport_h = int(self.chat_scroll_area.viewport().height())
         except (AttributeError, RuntimeError, TypeError, ValueError):
-            return max(1, limit // 2)
+            viewport_h = 0
         if viewport_h <= 0:
-            return max(1, limit // 2)
+            fallback = max(1, limit // 2)
+            return fallback, fallback
         need_px = int(viewport_h * 1.5)
 
-        vp_start, vp_end = self._resolve_viewport_range()
         # 上方：从 vp_start 向上累加
         span_up = 0
         acc = 0
@@ -14508,7 +14485,7 @@ class OpenAIChatToolWindow(ToolWindow):
             span_down += 1
             idx += 1
 
-        return max(1, min(limit, max(span_up, span_down)))
+        return span_up, span_down
 
     def _batch_height_estimate(self, batch_idx: int) -> int:
         """估一批占多少像素（重建窗口换算用）：卡片实高优先，占位次之，兜底 300。"""
@@ -17318,7 +17295,8 @@ class OpenAIChatToolWindow(ToolWindow):
             add_message_to_layout(widget, self.chat_layout, is_widget_alive)
         else:
             if is_widget_alive(widget):
-                widget.setParent(self.chat_container)
+                if widget.parentWidget() is not self.chat_container:
+                    widget.setParent(self.chat_container)
                 if isinstance(widget, MessageCard) and widget.role == "user":
                     self.chat_layout.insertWidget(insert_index, widget, 0, Qt.AlignRight)
                 elif isinstance(widget, MessageCard):
@@ -18162,7 +18140,8 @@ class OpenAIChatToolWindow(ToolWindow):
             user_round_index = self._get_current_user_round_index()
 
         card = MessageCard(
-            parent=self,
+            parent=self.chat_container,
+            chat_host=self,
             role="user",
             timestamp=timestamp,
             identity=identity,
@@ -18257,7 +18236,8 @@ class OpenAIChatToolWindow(ToolWindow):
             return custom_widget
 
         card = create_assistant_card_widget(
-            parent=self,
+            parent=self.chat_container,
+            chat_host=self,
             timestamp=timestamp,
             round_index=(round_index if round_index is not None else self._current_assistant_round_index),
             model_name=model_name,
@@ -27389,7 +27369,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
         优先级：
         1. 原路径存在且合法（不含 .. 遍历） → 恢复回原路径，尊重用户已有配置
-        2. 否则 → 默认恢复到 ~/.drifox/workspaces/<project_name>/
+        2. 否则 → 使用当前实例的默认工作区根目录
         """
         if original_root:
             resolved = os.path.abspath(original_root)
@@ -27403,11 +27383,11 @@ class OpenAIChatToolWindow(ToolWindow):
             else:
                 logger.info(f"[MainWidget] 原始路径不存在，将使用默认路径: {original_root}")
 
-        # 默认恢复路径：与 _ensure_temp_workdir 一致，使用 ~/.drifox/workspaces/<project_name>/
+        # 与自动创建工作区使用同一根目录，包括显式隔离的测试实例。
         safe_name = re.sub(r'[<>:"/\\|?*]', "_", (project_name or "imported_project")[:40]).strip()
         if not safe_name:
             safe_name = "imported_project"
-        default_dir = Path.home() / ".drifox" / "workspaces" / safe_name
+        default_dir = get_default_workspaces_dir() / safe_name
         logger.info(f"[MainWidget] 使用默认路径恢复: {default_dir}")
         return str(default_dir)
 
@@ -27842,20 +27822,10 @@ class OpenAIChatToolWindow(ToolWindow):
     def _ensure_temp_workdir(self, project: str) -> str:
         """确保项目有临时工作目录
 
-        当项目未设置根目录时，在 ~/.drifox/workspaces/{project}/ 下创建
-        临时工作目录，确保文件操作总有安全的基础目录。
-
-        使用 Path.home() / '.drifox'（用户家目录）而非 resource_path("")，原因：
-        - 用户数据归属：工作区数据应归属用户数据目录而非项目目录
-        - 持久性：~/.drifox 在开发和打包环境下始终可写、路径固定
-        - 多窗口隔离：所有窗口统一使用同一基准，避免进程 cwd 飘移导致混乱
-        - 稳定性：os.getcwd() 可能被外部工具/IDE 改变，家目录是固定路径
+        默认位于用户家目录下的 .drifox/workspaces；指定 DRIFOX_DATA_DIR 时随该实例隔离。
         """
         try:
-            from pathlib import Path
-
-            base_dir = str(Path.home() / ".drifox")
-            temp_dir = os.path.join(base_dir, "workspaces", project)
+            temp_dir = str(get_default_workspaces_dir() / project)
             os.makedirs(temp_dir, exist_ok=True)
             self._current_workdir[project] = temp_dir
 

@@ -52,8 +52,19 @@ drifox-dev/
 
 ## 快速开始
 
+从仓库根目录复现「左键拖长会话滑块」。Windows PowerShell 中运行以下命令，测试会自己启动窗口、造历史、拖动并检查落点。
+
+```powershell
+$py = '.\.venv\Scripts\python.exe'
+$env:QT_QPA_PLATFORM = 'windows'
+$env:DRIFOX_UI_RENDER_BACKEND = 'hardware'
+& $py -m pytest -q 'tests/ui/test_history_first_paint.py::test_long_history_scrollbar_drag_reaches_first_round[opening]'
+```
+
+要看用户在拖动时看到的画面，按[真实窗口调试手册](references/window-debugging.md)把同一节点交给 `scripts/record_ui.py`。要接续上次开发任务，可读取技能状态。
+
+
 ```bash
-cd D:/work/DriFox
 S=plugins/system-skills/skills/drifox-dev/scripts
 
 python $S/state_manager.py init                 # 首次

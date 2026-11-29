@@ -2208,6 +2208,7 @@ class ExperienceSection(_Section):
 # 工具 schema，不影响可用性（未注入的可经 tool_search 搜索后照常调用）
 _TOOL_MODES = (
     ("full", "全量", "初始注入全部工具", "[FULL]"),
+    ("coding", "编码", "文件和终端直接调用，其余按需搜索", "[CODE]"),
     ("readonly", "只读", "初始只注入安全类工具", "[READ-ONLY]"),
     ("minimal", "极简", "bash+write+edit，其余不可用", "[MINIMAL]"),
     ("search", "仅搜索", "仅搜索+中转执行，其余搜索后调用", "[SEARCH]"),
@@ -2289,7 +2290,7 @@ class _ToolModeChip(QFrame):
 
 
 class ToolAccessSection(_Section):
-    """预置工具：三档 chips 卡快捷切换（控制初始注入的工具 schema，不影响可用性）。"""
+    """预置工具：档位卡快捷切换（控制初始注入的工具 schema，不影响可用性）。"""
 
     modeChangeRequested = pyqtSignal(str)
 

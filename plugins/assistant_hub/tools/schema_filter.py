@@ -3,6 +3,7 @@
 
 按当前会话归属助手的 tool_access 档位，控制初始注入的工具 schema（不影响可用性，未注入的可经 tool_search 找回）：
 - full    不过滤（默认）
+- coding  常用文件与终端工具直接调用，其余可搜索后中转
 - readonly 仅保留安全类工具（registry danger 分类驱动，动态，MCP 工具走启发式兜底）
 - minimal 仅保留 bash / write / edit（无元工具，其余不可调用）
 - search  仅保留 tool_search / tool_execute（其余搜索后中转调用）
@@ -22,6 +23,7 @@ from loguru import logger
 from app.plugins.sdk import tool_registry_api
 
 _MANAGER_MODULE_NAME = "assistant_hub_manager"
+_CODING_TOOLS = frozenset({"read", "grep", "glob", "list", "write", "edit", "multi_edit", "bash"})
 
 
 def _tool_api(kind: str = "read"):
@@ -51,7 +53,7 @@ def filter_tools_schema(schemas: List[Dict[str, Any]], ctx: Dict[str, Any]) -> L
     if mode == "minimal":
         # bash 万能执行 + 写入/编辑；无元工具，未注入的其余工具不可调用
         return [s for s in schemas if s.get("function", {}).get("name", "") in ("bash", "write", "edit")]
-    if mode == "search":
+    if mode in ("coding", "search"):
         # 快照仅列服务名，让模型知道应搜什么；具体工具和参数按需取。
         servers = sorted({
             name.split("__", 2)[1]
@@ -61,9 +63,10 @@ def filter_tools_schema(schemas: List[Dict[str, Any]], ctx: Dict[str, Any]) -> L
         kept = []
         for schema in schemas:
             fn = schema.get("function", {})
-            if fn.get("name") == "tool_execute":
+            name = fn.get("name")
+            if name == "tool_execute" or (mode == "coding" and name in _CODING_TOOLS):
                 kept.append(schema)
-            elif fn.get("name") == "tool_search":
+            elif name == "tool_search":
                 if servers:
                     summary = "、".join(servers[:16])
                     if len(servers) > 16:
