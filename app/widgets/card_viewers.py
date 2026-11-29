@@ -483,7 +483,7 @@ class ConsoleMonitorPage(QWebEnginePage):
                 elif phase == "pywebview_history_painted":
                     excerpt.reveal_web_content(self)
                 else:
-                    excerpt.dismiss()
+                    excerpt.dismiss(self)
         elif msg == "pywebview_ready":
             self.contentReady.emit()
         elif msg.startswith("pywebview_action:"):
@@ -1918,7 +1918,7 @@ class CodeWebViewer(QWebEngineView):
         page = self.page()
         excerpt = page.__dict__.pop("_history_excerpt", None) if page is not None else None
         if excerpt is not None and not sip.isdeleted(excerpt):
-            excerpt.dismiss()
+            excerpt.dismiss(page)
         self._last_render_output_bytes = -1
         self._render_inflight = False
         self._render_pending = None

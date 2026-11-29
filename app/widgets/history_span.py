@@ -146,7 +146,6 @@ class HistoryExcerpt(QWidget):
         self.background = opaque_surface_color(tint, _rgba_to_qcolor(tint).alpha(), backdrop)
         self._text_font = _excerpt_font()
         self._web_surface = None
-        self._page_ref = None
         self.token = str(next(self._tokens))
         self.text = text
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
@@ -178,7 +177,7 @@ class HistoryExcerpt(QWidget):
         if self._web_surface is not None:
             self._web_surface.setAttribute(Qt.WA_AlwaysStackOnTop, False)
         page = viewer.page()
-        self._page_ref = ref(page)
+        self._waiting_for_web_frame = False
         page._history_excerpt = self
         self.raise_()
 
@@ -197,10 +196,11 @@ class HistoryExcerpt(QWidget):
 
     def reveal_web_content(self, page):
         if self._web_surface is None or sip.isdeleted(self._web_surface):
-            self.dismiss()
+            self.dismiss(page)
             return
-        if self._web_surface.testAttribute(Qt.WA_AlwaysStackOnTop):
+        if self._waiting_for_web_frame:
             return
+        self._waiting_for_web_frame = True
         self._web_surface.setAttribute(Qt.WA_AlwaysStackOnTop, True)
         # 网页先覆盖摘录。恢复合成顺序之后再向该页面请求帧，确认后撤掉下层和临时底色。
         page.runJavaScript(
@@ -208,16 +208,14 @@ class HistoryExcerpt(QWidget):
             f"console.log('pywebview_history_presented:{self.token}')));"
         )
 
-    def dismiss(self):
+    def dismiss(self, page=None):
         if self._web_surface is not None and not sip.isdeleted(self._web_surface):
             self._web_surface.setAttribute(Qt.WA_AlwaysStackOnTop, True)
-        page = self._page_ref() if self._page_ref is not None else None
         if page is not None and not sip.isdeleted(page):
             if page.__dict__.get("_history_excerpt") is self:
                 page.__dict__.pop("_history_excerpt")
             if self._web_surface is not None:
                 page.runJavaScript(f"document.getElementById('dfx-history-backdrop-{self.token}')?.remove();")
-        self._page_ref = None
         self._web_surface = None
         self.hide()
         self.deleteLater()

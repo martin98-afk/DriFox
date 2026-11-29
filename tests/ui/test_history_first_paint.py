@@ -749,6 +749,56 @@ def test_history_cards_forward_wheel_to_chat_host(ui_session, qtbot):
         assert wheel.isAccepted() and bar.value() < start
 
 
+def test_recycle_during_history_excerpt_handoff(ui_app, qtbot):
+    """网页已盖住摘录时切走，复用的骨架必须恢复原背景。"""
+    from PyQt5 import sip
+
+    from app.widgets.card_viewers import CodeWebViewer
+    from app.widgets.history_span import HistoryExcerpt
+
+    mw = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
+    _reset_to_empty_session(mw)
+    try:
+        messages = _make_messages(2, True)
+        messages[-1]["content"] += "\n\n**格式化正文**"
+        sid = _seed_history(mw, messages, "recycle-handoff")
+        mw._load_session_from_record({"session_id": sid})
+        qtbot.waitUntil(
+            lambda: (
+                mw._displayed_session_id == sid
+                and not mw._loading_session
+                and not mw._history_first_paint_gate().is_waiting
+            ),
+            timeout=10000,
+        )
+        card = mw._batch_cards[-1][0]
+        viewer = card.viewer
+        assert isinstance(viewer, CodeWebViewer)
+        qtbot.waitUntil(lambda: viewer._is_js_ready and card.is_layout_height_settled(), timeout=10000)
+        page = viewer.page()
+        excerpt = HistoryExcerpt("归还期间的摘录", card)
+        excerpt.attach_viewer(viewer)
+        if excerpt._web_surface is None:
+            excerpt.dismiss(page)
+            pytest.skip("该平台使用普通 Qt 叠放，不需要网页交接底色")
+
+        style = f"document.getElementById('dfx-history-backdrop-{excerpt.token}') !== null"
+        installed = []
+        page.runJavaScript(excerpt.prepare_web_content("") + style, installed.append)
+        qtbot.waitUntil(lambda: bool(installed))
+        assert installed == [True]
+        excerpt.reveal_web_content(page)
+        assert card.detach_viewer()
+        assert "_history_excerpt" not in page.__dict__
+        remaining = []
+        page.runJavaScript(style, remaining.append)
+        qtbot.waitUntil(lambda: bool(remaining) and sip.isdeleted(excerpt))
+        assert remaining == [False]
+    finally:
+        _reset_to_empty_session(mw)
+
+
 def test_short_thumb_drag_into_prebuilt_history_reply(ui_app, qtbot):
     """冷开富文本长历史，静置后小幅上拖。记录真实进程内存，核对近邻页已可读。"""
     from statistics import median
