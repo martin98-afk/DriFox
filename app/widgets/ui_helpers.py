@@ -14,6 +14,7 @@ UI 辅助模块 - 从 main_widget.py 提取的 UI 辅助方法
 - 循环导入通过延迟导入解决
 """
 
+import copy
 import re
 import time
 from dataclasses import dataclass
@@ -501,7 +502,60 @@ def truncate_text(text: str, max_length: int = 300) -> str:
 class RestoredHistoryBatches(list):
     """批次只读引用已恢复的会话消息，随布局保留，建卡时才交付私有副本。"""
 
-    __slots__ = ()
+    __slots__ = ("bulk_json_batches", "_copy_json")
+
+    def __init__(self, batches):
+        super().__init__(batches)
+        self.bulk_json_batches = {}
+
+    def prepare_tool_copies(self, indices):
+        for idx in indices:
+            batch = self[idx]
+            if any(msg.get("arguments") for msg in batch) and _is_bulk_json_tree(batch):
+                self.bulk_json_batches[idx] = batch
+        if self.bulk_json_batches:
+            # 仅含大参数的后台恢复任务加载复制器，首次建卡时不在 GUI 线程导入扩展。
+            from msgspec import to_builtins
+
+            self._copy_json = to_builtins
+
+    def copy_for_card(self, batch, index, prepared, session):
+        if (
+            self.bulk_json_batches.get(index) is batch
+            and prepared is not None
+            and prepared.batches is self
+            and prepared.matches(session)
+        ):
+            # JSON 原生容器在 C 层重建；字符串仍共享，插件可独立修改任意嵌套列表。
+            return self._copy_json(batch)
+        return copy.deepcopy(batch)
+
+
+def _is_bulk_json_tree(root):
+    """后台识别大 JSON 树。自定义类型、循环和共享容器沿用 deepcopy 的对象语义。"""
+    pending = [root]
+    seen = set()
+    bulk = False
+    while pending:
+        container = pending.pop()
+        identity = id(container)
+        if identity in seen:
+            return False
+        seen.add(identity)
+        bulk = bulk or len(container) >= 256
+        if type(container) is dict:
+            if any(type(key) is not str for key in container):
+                return False
+            children = container.values()
+        else:
+            children = container
+        for child in children:
+            kind = type(child)
+            if kind is dict or kind is list:
+                pending.append(child)
+            elif child is not None and kind not in (str, int, float, bool):
+                return False
+    return bulk
 
 
 @dataclass(slots=True)
@@ -538,6 +592,8 @@ def prepare_history_display(session, *, consolidated=False):
         # 同一用户轮可被隐藏的团队邮件分成多张卡。按首条消息在规范序列中的身份定位，
         # 所有属于这轮的卡共用同一列表；虚拟滚动重建布局不会改变批次序号。
         cards = {id(batch[0]): idx for idx, batch in enumerate(batches) if batch[0]["role"] != "user"}
+        if consolidated:
+            batches.prepare_tool_copies(cards.values())
         for row, (start, end) in enumerate(get_user_round_ranges(messages, consolidated=True)):
             ids = collect_tool_call_ids(messages, start, end)
             if ids:

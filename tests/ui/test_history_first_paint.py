@@ -386,12 +386,13 @@ def test_history_plugin_receives_detached_card_messages(ui_app, qtbot):
     chat = ui_app["chat_window"]
     qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
     _reset_to_empty_session(chat)
+    paths = [f"历史路径-{i}" for i in range(512)]
     sid = _seed_history(
         chat,
         [
             {"role": "user", "content": "历史问题"},
             {"role": "assistant", "content": "历史正文", "reasoning_content": "历史思考"},
-            {"role": "tool", "tool_call_id": "probe", "content": "结果", "arguments": {"paths": ["原路径"]}},
+            {"role": "tool", "tool_call_id": "probe", "content": "结果", "arguments": {"paths": paths}},
         ],
         "plugin-owned-copy",
     )
@@ -412,12 +413,13 @@ def test_history_plugin_receives_detached_card_messages(ui_app, qtbot):
     try:
         chat._load_session_from_record({"session_id": sid})
         qtbot.waitUntil(lambda: bool(seen), timeout=10000)
-        assert seen[0] == ["原路径"]
+        assert seen[0] == paths
+        assert 1 in chat._message_batch.bulk_json_batches
         session = chat.session_manager.get_current_session()
         assert session.session_id == sid
         assert session.messages[1]["reasoning_content"] == "历史思考"
-        assert session.messages[2]["arguments"] == {"paths": ["原路径"]}
-        assert chat._message_batch[-1][1]["arguments"] == {"paths": ["原路径"]}
+        assert session.messages[2]["arguments"] == {"paths": paths}
+        assert chat._message_batch[-1][1]["arguments"] == {"paths": paths}
     finally:
         registry.unload_plugin(owner)
         _reset_to_empty_session(chat)

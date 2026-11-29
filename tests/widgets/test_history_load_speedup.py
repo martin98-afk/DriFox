@@ -285,3 +285,31 @@ def test_prepared_diff_calls_follow_the_data_round_and_expire_after_edit():
     OpenAIChatToolWindow._update_card_diff_stats(host, card)
     host._get_tool_call_ids_in_round.assert_called_once_with(0)
     host._apply_round_diff_stats_sync.assert_called_with(card, session.session_id, ["changed"])
+
+def test_restored_bulk_tool_copies_preserve_plugin_types_and_aliases():
+    from types import SimpleNamespace
+
+    from app.widgets.ui_helpers import prepare_history_display
+
+    data = [{"n": 2**90, "path": str(i)} for i in range(300)]
+    message = {"role": "tool", "tool_call_id": "bulk", "content": "ok", "arguments": {"rows": data}}
+    session = SimpleNamespace(messages=[{"role": "user", "content": "q"}, message], _messages_version=0)
+    prepared = prepare_history_display(session, consolidated=True)
+    batches = prepared.batches
+    assert 1 in batches.bulk_json_batches
+    cloned = batches.copy_for_card(batches[1], 1, prepared, session)
+    assert cloned == batches[1]
+    cloned[0]["arguments"]["rows"][0]["path"] = "edited"
+    assert data[0]["path"] == "0"
+
+    # 版本更新后，旧索引里的数据也可能带插件专用类型，必须走保真的复制路径。
+    session._messages_version += 1
+    data[0]["extra"] = {"set"}
+    cloned = batches.copy_for_card(batches[1], 1, prepared, session)
+    assert type(cloned[0]["arguments"]["rows"][0]["extra"]) is set
+    data[0].pop("extra")
+    data.append(data[0])
+    prepared = prepare_history_display(session, consolidated=True)
+    assert 1 not in prepared.batches.bulk_json_batches
+    rows = prepared.batches.copy_for_card(prepared.batches[1], 1, prepared, session)[0]["arguments"]["rows"]
+    assert rows[-1] is rows[0] and rows[0] is not data[0]

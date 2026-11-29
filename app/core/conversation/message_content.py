@@ -225,6 +225,8 @@ def _sanitize_rendering_string(text: str) -> str:
     if not text or not isinstance(text, str):
         return str(text) if text is not None else ""
 
+    if "<" not in text and "```" not in text:
+        return text
     return _SANITIZE_PATTERN.sub("", text)
 
 
@@ -336,82 +338,57 @@ def _safe_truncate_json_array_or_object(serialized: str, max_len: int = 50000) -
     if len(serialized) <= max_len:
         return serialized
 
-    # 判断是数组还是对象
-    is_array = serialized.startswith("[")
-    closer = "]" if is_array else "}"
+    if max_len < 2:
+        raise ValueError("JSON 容器至少需要两个字符")
 
-    # 从 max_len 往前找，找到完整的元素边界
-    # 遍历到 max_len 位置，用状态机找到深度为 1 的第一个逗号
-    depth = 0
-    in_string = False
-    escape_next = False
-    last_comma_at_depth1 = -1
-
-    for pos in range(len(serialized)):
-        if pos > max_len - len(closer) - 1:
-            break
-        c = serialized[pos]
-        if escape_next:
-            escape_next = False
-            continue
-        if c == "\\":
-            escape_next = True
-            continue
-        if c == '"':
-            in_string = not in_string
-            continue
+    # 每个未闭合容器保留最后一个能与祖先一起闭合的位置。优先保留完整的顶层
+    # 成员；第一项本身太大时，可保留其内部已完成的成员。只扫描显示预算内的字符。
+    closers = []
+    cuts = []
+    starts = []
+    in_string = escaped = False
+    for pos, char in enumerate(serialized[:max_len]):
         if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
             continue
-        if c in ("{", "["):
-            depth += 1
-        elif c in ("}", "]"):
-            depth -= 1
-            if depth == 0:
-                # 到达顶层闭合，说明整个 JSON 恰好在这个范围内完整
+        if char == '"':
+            in_string = True
+        elif char in "[{":
+            # 当前容器若连空壳都容不下，祖先已记录可用的截断点。
+            if pos + 2 + len(closers) > max_len:
+                break
+            closers.append("]" if char == "[" else "}")
+            cuts.append(pos + 1)
+            starts.append(pos + 1)
+        elif char == "," and closers:
+            if pos + len(closers) <= max_len:
+                cuts[-1] = pos
+        elif char in "]}":
+            if not closers or char != closers[-1]:
+                break
+            closers.pop()
+            cuts.pop()
+            starts.pop()
+            if not closers:
                 return serialized[: pos + 1]
-        elif c == "," and depth == 1:
-            last_comma_at_depth1 = pos
+            # 完整的子容器也是一个完整值，不必等到后续的逗号才记录。
+            if pos + 1 + len(closers) <= max_len:
+                cuts[-1] = pos + 1
 
-    if last_comma_at_depth1 > 0:
-        truncated = serialized[:last_comma_at_depth1] + closer
-        return truncated
-
-    # 兜底：在目标位置截断并补闭合括号，必须验证合法性
-    fallback = serialized[: max_len - len(closer)] + closer
-    if not _is_json_balanced(fallback):
-        # 再兜底：从末尾反向找最近的开括号，补闭合括号后重建
-        for pos in range(len(serialized) - 1, 0, -1):
-            if serialized[pos] in ("{", "["):
-                fallback = serialized[:pos] + closer
-                if _is_json_balanced(fallback):
-                    return fallback
-    return fallback
-
-
-def _is_json_balanced(text: str) -> bool:
-    """检查 JSON 文本的括号是否平衡"""
-    depth = 0
-    in_string = False
-    escape_next = False
-    for c in text:
-        if escape_next:
-            escape_next = False
-            continue
-        if c == "\\":
-            escape_next = True
-            continue
-        if c == '"':
-            in_string = not in_string
-            continue
-        if in_string:
-            continue
-        if c in ("{", "["):
-            depth += 1
-        elif c in ("}", "]"):
-            depth -= 1
-            if depth < 0:
-                return False
-    return depth == 0
+    if not closers:
+        return "{}"
+    depth = 1
+    for i, cut in enumerate(cuts):
+        # 数组中的行必须完整；连第一行都装不下时只显示空数组。
+        if cut > starts[i] or closers[i] == "]":
+            depth = i + 1
+            break
+    return serialized[:cuts[depth - 1]] + "".join(reversed(closers[:depth]))
 
 
 def _sanitize_tool_args(args: Any) -> Any:
