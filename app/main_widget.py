@@ -10449,6 +10449,18 @@ class OpenAIChatToolWindow(ToolWindow):
         即置 None——拍外消费方（timer 路径、回收链）一律走实时遍历兜底。
         """
         self._expand_history_at_viewport()
+        landing = self.__dict__.pop("_thumb_release_position", None)
+        if landing is not None and landing[0] is self._message_batch:
+            idx, offset = landing[1]
+            self._restore_batch_ui(idx)
+            cards = self._batch_cards[idx] if idx < len(self._batch_cards) else None
+            if cards and self._is_widget_alive(cards[0]):
+                self._forget_reading_offset()
+                card = cards[0]
+                self.chat_layout.activate()
+                self._viewport_reading_anchor = (card, offset)
+                card.installEventFilter(self)
+                self._restore_reading_offset()
         scan = self._scan_chat_layout_once()
         if scan is None:
             return
@@ -13739,8 +13751,10 @@ class OpenAIChatToolWindow(ToolWindow):
         restored = 0
         scrolling = self._has_recent_user_scroll_input()
         deadline = time.perf_counter() + _SCROLL_RENDER_BUDGET_S
-        for batch_idx, ph in list(self._batch_placeholders.items()):
-            if not (vp_start <= batch_idx <= vp_end):
+        # 先恢复视口上沿的阅读位置。合并占位切开时倒序插入，字典顺序会先锁住下方卡片。
+        for batch_idx in range(vp_start, vp_end + 1):
+            ph = self._batch_placeholders.get(batch_idx)
+            if ph is None:
                 continue
             if batch_idx >= len(self._batch_cards) or self._batch_cards[batch_idx] is not None:
                 continue
@@ -16879,6 +16893,38 @@ class OpenAIChatToolWindow(ToolWindow):
             except Exception:
                 continue
 
+    def _reuse_distant_history_page(self, card):
+        """拖到历史远端时，将保留区外已落定的网页交给即将显示的回复。"""
+        from app.widgets.card_render_core import _qt_renderer_enabled
+        from app.widgets.webview_pool import WebViewPool
+
+        pool = WebViewPool.get_instance()
+        if not pool.enabled or pool.size() or _qt_renderer_enabled() or card.role != "assistant":
+            return
+        viewport = self._viewport_batch_range()
+        idx = getattr(card, "_message_index", None)
+        if viewport is None or idx is None or not viewport[0] <= idx <= viewport[1]:
+            return
+        buffer = self._virtual_buffer_batches()
+        for i in range(self.chat_layout.count()):
+            candidate = self.chat_layout.itemAt(i).widget()
+            if not isinstance(candidate, MessageCard) or candidate.role != "assistant":
+                continue
+            source = getattr(candidate, "_message_index", None)
+            if source is None or self._batch_is_protected(source, viewport, buffer):
+                continue
+            cards = self._batch_cards[source]
+            if (
+                cards
+                and len(cards) == 1
+                and cards[0] is candidate
+                and not candidate._streaming
+                and getattr(candidate.viewer, "_is_js_ready", False)
+                and self._batch_fully_rendered(cards)
+            ):
+                self._unload_batch(source)
+                return
+
     def _process_next_lazy_batch(self):
         """滚动期间给输入与绘制留出时间，首屏加载沿用较大的渲染预算。"""
         # 🐛 懒渲染每拍都续期跳转锁：大卡片（单条 3000px+、几十张）建 viewer 的
@@ -16903,6 +16949,8 @@ class OpenAIChatToolWindow(ToolWindow):
             card = self._pending_lazy_cards.pop(0)
             if self._is_widget_alive(card) and not getattr(card, "_lazy_rendered", False):
                 attempted = True
+                if scrolling and self.__dict__.get("_history_drag_full") and not self.__dict__.get("_thumb_dragging"):
+                    self._reuse_distant_history_page(card)
                 card.ensure_rendered()
                 if getattr(card, "_lazy_rendered", False):
                     new_count += 1
@@ -18610,6 +18658,18 @@ class OpenAIChatToolWindow(ToolWindow):
         if self._should_follow_bottom() or self._is_view_at_bottom():
             positions.pop(sid, None)
             return
+        position = self._viewport_reading_position()
+        if position is not None:
+            idx, offset = position
+            from app.constants import MAX_SESSION_CARD_CACHE_SIZE
+
+            positions.pop(sid, None)
+            positions[sid] = (idx, self._reading_message_key(self._message_batch[idx][0]), offset)
+            if len(positions) > MAX_SESSION_CARD_CACHE_SIZE:
+                del positions[next(iter(positions))]
+
+    def _viewport_reading_position(self):
+        """按当前布局读取视口第一条消息及其相对上沿的偏移，含未拆开的占位。"""
         top = self.chat_scroll_area.verticalScrollBar().value()
         bottom = top + self.chat_scroll_area.viewport().height()
         placeholders = {w: idx for idx, w in self._batch_placeholders.items()}
@@ -18627,17 +18687,13 @@ class OpenAIChatToolWindow(ToolWindow):
                 span = widget.__dict__.get("_history_span")
                 if idx is not None and span:
                     count, step = span
-                    row = min(count - 1, max(0, (top - y) // step))
+                    # 上沿落在行尾间距时，下一条消息才是首个可见批次。
+                    gap = max(0, self.chat_layout.spacing())
+                    row = min(count - 1, max(0, (top - y + gap) // step))
                     idx += row
                     y += row * step
             if isinstance(idx, int) and 0 <= idx < len(self._message_batch) and self._message_batch[idx]:
-                from app.constants import MAX_SESSION_CARD_CACHE_SIZE
-
-                positions.pop(sid, None)
-                positions[sid] = (idx, self._reading_message_key(self._message_batch[idx][0]), y - top)
-                if len(positions) > MAX_SESSION_CARD_CACHE_SIZE:
-                    del positions[next(iter(positions))]
-                return
+                return idx, y - top
 
     def _saved_session_reading_position(self, sid):
         position = self.__dict__.get("_session_reading_positions", {}).get(sid)
@@ -18692,7 +18748,8 @@ class OpenAIChatToolWindow(ToolWindow):
             return
         if self._is_widget_alive(placeholder) and placeholder.isVisible():
             offset = placeholder.y() - top
-            if -placeholder.height() < offset <= 0:
+            # 上沿也可能正好落在两行之间，保留下一个占位到上沿的间距。
+            if -placeholder.height() < offset <= max(0, self.chat_layout.spacing()):
                 return offset
         bottom = top + self.chat_scroll_area.viewport().height()
         for i in range(self.chat_layout.count()):
@@ -21469,6 +21526,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def _unlock_scroll_after_jump(self) -> None:
         """解除跳转置底压制（用户显式要求回到底部 / 用户真实滚动时调用）。"""
+        self.__dict__.pop("_thumb_release_position", None)
         if self.__dict__.get("_viewport_reading_anchor"):
             self._forget_reading_offset()
         pinned = self.__dict__.get("_jump_reading_card")
@@ -21740,6 +21798,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
         600ms 覆盖平滑滚动的 400ms 尾段；连续滚轮会逐拍续期。
         """
+        self.__dict__.pop("_thumb_release_position", None)
         if self.__dict__.get("_viewport_reading_anchor"):
             self._forget_reading_offset()
         if self.__dict__.get("_jump_token") is not None:
@@ -21860,6 +21919,12 @@ class OpenAIChatToolWindow(ToolWindow):
     def _on_scroll_slider_released(self) -> None:
         self._thumb_dragging = False
         self._mark_user_scroll_input()
+        bar = self.chat_scroll_area.verticalScrollBar()
+        if self._batch_placeholders and 0 < bar.value() and not self._is_view_at_bottom():
+            # 下一拍布局可能已受屏外卡片落高影响，松手这一拍的消息位置才是用户落点。
+            position = self._viewport_reading_position()
+            if position is not None:
+                self._thumb_release_position = (self._message_batch, position)
         self._scroll_sync_timer.start(0)
 
     def _on_scroll_range_changed(self, _mn: int, _mx: int):

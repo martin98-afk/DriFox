@@ -191,6 +191,13 @@ def test_guard_disk_cache_does_not_change_verdicts(isolated_app_data, loader, mo
 
 def test_smoke_does_not_write_repo_drifox(isolated_app_data, loader, monkeypatch):
     """冒烟加载不得在仓库内写入真实 .drifox（隔离有效性自检）。"""
+    repo_cache = _REPO_ROOT / ".drifox" / "cache"
+    paths = [repo_cache / name for name in ("ast_guard_cache.json", "plugin_tool_code_cache.json")]
+
+    def state(path):
+        return (path.stat().st_mtime_ns, path.read_bytes()) if path.exists() else None
+
+    before = [state(path) for path in paths]
     _set_disk_guard(monkeypatch, True)
     _load_all(loader)
 
@@ -203,11 +210,10 @@ def test_smoke_does_not_write_repo_drifox(isolated_app_data, loader, monkeypatch
     assert guard_path is not None and str(isolated_app_data) in str(guard_path), guard_path
     assert code_path is not None and str(isolated_app_data) in str(code_path), code_path
 
-    # 仓库根下的 .drifox 不应因本用例新增缓存文件（存在即为写穿）
-    repo_cache = _REPO_ROOT / ".drifox" / "cache"
-    for name in ("ast_guard_cache.json", "plugin_tool_code_cache.json"):
-        candidate = repo_cache / name
-        assert not candidate.exists(), f"测试写穿了真实数据目录：{candidate}"
+    # 主动落盘后复核仓库中的缓存，覆盖本地开发时已经存在缓存的情形。
+    guard.flush_disk_cache()
+    code_cache.flush()
+    assert [state(path) for path in paths] == before
 
 
 def _modules_writing_sys_modules() -> List[Tuple[str, Path]]:
@@ -226,7 +232,7 @@ def _modules_writing_sys_modules() -> List[Tuple[str, Path]]:
         if "sys.modules" not in source:
             continue
         try:
-            _key, analysis = guard._analyze_source(source, ("register",))
+            _, analysis = guard._analyze_source(source, ("register",))
         except Exception:
             continue
         if analysis.writes:

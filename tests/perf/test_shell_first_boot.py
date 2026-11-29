@@ -37,7 +37,7 @@ def shell_env(qapp):
     from app.core.store.session_store import SessionStore
 
     orig_repair = SessionStore._check_and_repair_database
-    orig_find = _guard_mod._find_sys_modules_writes_in_tree
+    orig_find = _guard_mod._scan_module_tree
 
     def wrap_repair(self, *a, **k):
         calls["repair"] += 1
@@ -48,12 +48,12 @@ def shell_env(qapp):
         return orig_find(*a, **k)
 
     SessionStore._check_and_repair_database = wrap_repair
-    _guard_mod._find_sys_modules_writes_in_tree = wrap_find
+    _guard_mod._scan_module_tree = wrap_find
 
     yield {"tm": tm, "calls": calls}
 
     SessionStore._check_and_repair_database = orig_repair
-    _guard_mod._find_sys_modules_writes_in_tree = orig_find
+    _guard_mod._scan_module_tree = orig_find
 
 
 def test_shell_to_ctor_start_under_budget(shell_env):
@@ -102,7 +102,7 @@ def test_first_ctor_stack_clean_after_preheat(shell_env):
     SessionStore.get_instance()
     assert calls["repair"] == before, "SessionStore 单例未命中（repair 在构造栈重复执行）"
     # AST 审计守卫存在性（符号可引用即证明 wrap 生效）
-    assert callable(_guard_mod._find_sys_modules_writes_in_tree)
+    assert callable(_guard_mod._scan_module_tree)
 
 
 def test_new_tab_guard_queues_once(shell_env, monkeypatch):

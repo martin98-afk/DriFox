@@ -196,13 +196,14 @@ def register_ui(registry):
         priority=0, metadata=None,
     )  # widget_factory: (宿主) -> QWidget
 
-    # 消息卡片页脚左区信息项（provider 在卡片构建/回合落定/流式节拍时回调，主线程）
+    # 助手页脚左侧依次显示模型、耗时、插件统计。插件决定统计文本、文字颜色和悬停提示。
+    # provider 在卡片构建/回合落定/流式节拍时回调，主线程。
     registry.register_footer_stat(
         plugin_name, stat_id, provider,
         priority=0, metadata=None,
     )  # provider: (ctx) -> Optional[{"text","color","tooltip"}]；须纯内存快速计算，不得阻塞或弹 UI
 
-    # 消息卡片页脚右区 hover 按钮（与内置分支/复制同排）
+    # 助手页脚右侧操作组常显，与内置分支/复制同排。用户气泡的操作行在悬停时显示。
     registry.register_footer_action(
         plugin_name, action_id, icon_path="", icon_light_path="", tooltip="",
         on_click=None, priority=0, role="assistant", metadata=None,

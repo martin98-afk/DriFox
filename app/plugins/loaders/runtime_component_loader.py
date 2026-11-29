@@ -424,14 +424,14 @@ class RuntimeComponentLoader:
         except (OSError, UnicodeDecodeError) as e:
             logger.warning(f"[RuntimeLoader] 读取 {py} 失败: {e}")
             return False
-        from app.plugins.loaders._ast_guard import guard_plugin_module_once
+        from app.plugins.loaders._ast_guard import guard_plugin_source
 
         # 声明式放行：与 ui loader（ui_plugin_registry）同口径——插件在 plugin.json
         # 声明的 module_prefixes 允许注册自有共享模块；历史缺口：此处漏传 →
         # 摘除（热重载 purge 按声明）与放行不对称，重载后共享模块进不了 sys.modules。
         from app.plugins.contracts.manifest_schema import read_manifest_module_prefixes
 
-        guard = guard_plugin_module_once(
+        guard, compile_input = guard_plugin_source(
             source,
             py,
             require_register=True,
@@ -456,7 +456,9 @@ class RuntimeComponentLoader:
                 return False
             mod = importlib.util.module_from_spec(spec)
             sys.modules[mod_name] = mod
-            exec(compile(source, str(py), "exec"), mod.__dict__)
+            code = compile(compile_input, str(py), "exec")
+            del compile_input
+            exec(code, mod.__dict__)
             register = getattr(mod, "register", None)
             if not callable(register):
                 logger.warning(f"[RuntimeLoader] {py} 缺少 register(registry)，跳过")

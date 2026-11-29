@@ -110,6 +110,7 @@ from app.utils.design_tokens import (
 
 from app.utils.utils import get_font_family_css, get_icon
 from app.widgets.custom_title_bar import CustomTabButton, TabHoverSyncHost, TabIndicatorController
+from app.widgets.elided_label import _ElidedLabel
 from app.widgets.flow_layout import FlowLayout
 from app.widgets.modules.message_bubble import MessageBubble, ensure_bubble_contrast
 from app.widgets.render_helpers import (
@@ -473,10 +474,8 @@ class MessageCard(SimpleCardWidget):
         # 差异统计分段（N 文件 / +N / / / -N）：多段纯文本而非单个 RichText
         # （富文本 sizeHint 与基线同纯文本不同，与左区并排会垂直错位）
         self._footer_diff_parts: List[QLabel] = []
-        # 左区成员表 [(分隔点或None, label)]：耗时 + 插件 stat，· 分隔动态管理
+        # 左区成员表 [(标记或 None, label)]：模型、耗时、插件统计
         self._footer_left_items: List[Tuple[Optional[QLabel], QLabel]] = []
-        # 右区成员表：模型名 + 差异统计，· 分隔动态管理
-        self._footer_right_items: List[Tuple[Optional[QLabel], QLabel]] = []
         # 插件注册的页脚信息项（footer_stat 槽位）：{stat_id: QLabel}
         self._footer_stat_labels: Dict[str, QLabel] = {}
         # footer_stat provider 映射缓存：200ms 节拍下仅插件注册变更时重建
@@ -749,6 +748,8 @@ class MessageCard(SimpleCardWidget):
         self._base_bg = self._theme["bg"]
         self._base_border = self._theme["border"]
         self._apply_card_style()
+        if self._footer_bar is not None:
+            self._apply_footer_style()
         # 更新头像
         if hasattr(self, "_av_label"):
             set_style_sheet_if_changed(self._av_label, self._build_avatar_style())
@@ -913,45 +914,56 @@ class MessageCard(SimpleCardWidget):
         # 同步到底部元信息栏
         if self._footer_model_label:
             self._footer_model_label.setText(footer_text)
+            self._footer_model_label.setToolTip(f"{footer_text}\n点击切换到目标模型配置")
             self._footer_model_label.setVisible(True)
             self._refresh_footer_separators()
 
-    def _build_footer_bar(self, main: QVBoxLayout):
-        """构建助手卡片底部极简元信息栏
+    def _apply_footer_style(self):
+        set_style_sheet_if_changed(
+            self._footer_bar,
+            "QWidget#messageFooter { background: transparent; }"
+            f"QLabel {{ {get_font_family_css()} font-size: {scale_font_size(9)}px; "
+            f"color: {self._theme['muted']}; background: transparent; border: none; padding: 0; }}"
+            f"QLabel#footerModel:hover {{ color: {self._theme['text']}; }}",
+        )
 
-        布局：左侧纯文本（耗时 + 插件注册信息项），右侧纯文本信息
-        （模型名 / 差异统计，· 分隔）+ 常显按钮组（审查 / 分支 / 复制 / 插件按钮）。
-        token 总量与吞吐量的展示已移除，由插件经 footer_stat 槽位注入。
-        """
+    def _build_footer_bar(self, main: QVBoxLayout):
+        """助手页脚左侧展示模型与性能数据，右侧展示文件差异与常显操作组。"""
         bar = QWidget(self)
         self._footer_bar = bar
-        bar.setStyleSheet("background: transparent;")
+        bar.setObjectName("messageFooter")
+        bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._apply_footer_style()
         layout = QHBoxLayout(bar)
-        # 水平 8 让两端对称，垂直 0 配合统一字号后整体更紧凑
-        layout.setContentsMargins(8, 0, 8, 0)
+        layout.setContentsMargins(8, 0, 6, 0)
         layout.setSpacing(0)
+        meta = QHBoxLayout()
+        meta.setSpacing(4)
+        layout.addLayout(meta)
 
-        font_css = get_font_family_css()
-        # 统一所有 footer 元素字号为 10px；信息区 muted 降噪（accent 留给正文强调）
-        label_style = (
-            f"{font_css} font-size: {scale_font_size(10)}px; "
-            f"color: {self._theme['muted']}; font-weight: 400; padding: 0px; margin: 0px;"
-        )
-        # 插件 stat 的基准样式：配色时只在它后面追加 color，保证与耗时 label
-        # 同字号、同内边距（两者并排，样式来源必须一致才不会错行）
-        self._footer_stat_base_style = label_style
+        footer_text = self._get_footer_model_text()
+        model_l = _ElidedLabel(footer_text, bar)
+        model_l.setObjectName("footerModel")
+        model_l.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        model_l.setMinimumWidth(18)
+        model_l.setVisible(bool(footer_text))
+        model_l.setCursor(Qt.PointingHandCursor)
+        model_l.mousePressEvent = self._on_footer_model_clicked
+        model_l.setToolTip(f"{footer_text}\n点击切换到目标模型配置")
+        install_hover_tooltip(model_l)
+        self._footer_model_label = model_l
+        meta.addWidget(model_l)
+        self._footer_left_items.append((None, model_l))
 
-        # 耗时
-        elapsed_l = QLabel("", self)
-        elapsed_l.setStyleSheet(label_style)
-        elapsed_l.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
-        elapsed_l.setVisible(False)
+        sep = QLabel("·", bar)
+        sep.hide()
+        elapsed_l = QLabel("", bar)
+        elapsed_l.hide()
         self._footer_elapsed_label = elapsed_l
-        layout.addWidget(elapsed_l)
-        self._footer_left_items.append((None, elapsed_l))
+        meta.addWidget(sep)
+        meta.addWidget(elapsed_l)
+        self._footer_left_items.append((sep, elapsed_l))
 
-        # 插件注册信息项（footer_stat 槽位）：耗时右侧依次排布，· 分隔动态管理
-        footer_stats = []
         try:
             from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
@@ -959,56 +971,31 @@ class MessageCard(SimpleCardWidget):
         except Exception:
             footer_stats = []
         for info in footer_stats:
-            sep = QLabel("·", self)
-            sep.setStyleSheet(label_style)
-            sep.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
-            sep.setVisible(False)
-            stat_l = QLabel("", self)
-            stat_l.setStyleSheet(label_style)
-            stat_l.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
-            stat_l.setVisible(False)
+            marker = QLabel("·", bar)
+            marker.hide()
+            stat_l = QLabel("", bar)
+            stat_l.setTextFormat(Qt.PlainText)
+            stat_l.hide()
             self._footer_stat_labels[info.stat_id] = stat_l
-            layout.addWidget(sep)
-            layout.addWidget(stat_l)
-            self._footer_left_items.append((sep, stat_l))
+            meta.addWidget(marker)
+            meta.addWidget(stat_l)
+            self._footer_left_items.append((marker, stat_l))
 
-        # 弹性分隔：左侧纯文本信息区 | 右侧信息 + 操作区
         layout.addStretch()
-
-        # 右区纯文本信息（· 分隔，与左区同款；原胶囊边框已去除）
-        # 模型名（可点击跳目标配置；仅显示模型名，服务商名隐藏但保留用于跳转）
-        footer_text = self._get_footer_model_text()
-        model_l = QLabel(footer_text, self)
-        model_l.setStyleSheet(label_style)
-        model_l.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
-        model_l.setVisible(bool(footer_text))
-        model_l.setCursor(Qt.PointingHandCursor)
-        model_l.mousePressEvent = lambda e: self._on_footer_model_clicked(e)
-        install_hover_tooltip(model_l, "点击切换到目标模型配置")
-        self._footer_model_label = model_l
-        layout.addWidget(model_l)
-        self._footer_right_items.append((None, model_l))
-
-        # 右侧操作区：常显操作组（审查 / 分支 / 复制 / 插件按钮）。
-        # 固定尺寸占位：按钮显隐切换时 footer 尺寸不变，卡片不跳动、不重排。
-        hover_btns = QWidget(self)
+        layout.addSpacing(8)
+        hover_btns = QWidget(bar)
         self._assistant_action_btns = hover_btns
         hb = QHBoxLayout(hover_btns)
-        hb.setContentsMargins(6, 0, 0, 0)
-        hb.setSpacing(2)
-
+        hb.setContentsMargins(0, 0, 0, 0)
+        hb.setSpacing(1)
         for ic, tp, cb in [
             (get_icon("分支"), "从此条分支新对话", lambda: self._emit_branch_requested()),
             (get_icon("复制"), "复制", lambda: self.actionRequested.emit(self.get_plain_text(), "copy")),
         ]:
-            b = LiteIconButton(ic, self)
-            b.setToolTip(tp)
+            b = self._make_footer_button(ic, tp)
             b.clicked.connect(cb)
-            b.setFixedSize(20, 20)  # 弱化处理：比原顶部按钮 32px 更小
-            install_hover_tooltip(b, delay_ms=200)
             hb.addWidget(b)
-        # 插件注册按钮（footer_action 槽位）：与内置按钮同排同风格。
-        # 只渲染 assistant/both 角色（user 角色走用户气泡底部操作行）。
+
         footer_actions = []
         try:
             from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
@@ -1031,31 +1018,24 @@ class MessageCard(SimpleCardWidget):
                 except Exception:
                     is_light = False
                 path = info.icon_light_path if (is_light and info.icon_light_path) else info.icon_path
-                b = LiteIconButton(QIcon(str(path)) if path else QIcon(), self)
-                if info.tooltip:
-                    b.setToolTip(info.tooltip)
-                    install_hover_tooltip(b, delay_ms=200)
-                b.setFixedSize(20, 20)
+                b = self._make_footer_button(QIcon(str(path)) if path else QIcon(), info.tooltip)
                 b.clicked.connect(lambda _c=False, _info=info: self._on_footer_plugin_action(_info))
                 hb.addWidget(b)
             except Exception as e:
                 logger.warning(f"[MessageCard] 页脚插件按钮 {getattr(info, 'action_id', '?')} 构建失败: {e}")
-        # 容器整体显隐（assistant 卡片为定宽布局，显隐只引起 footer 内部横移，
-        # 不会撑宽卡片）。非 hover 时容器退出布局 = 不占宽度；行高恒定改由
-        # bar.setFixedHeight 保证（见下），否则 Qt 布局跳过隐藏控件的 sizeHint，
-        # 行高在文本高度（≈14px）与按钮高度（20px）间跳变 → 卡片高度抖动。
-        # 常显（2026-10-10 需求）：助手卡片操作按钮不再走 hover 浮现，始终可见。
-        # user 卡片维持 hover 显隐（见 enterEvent/leaveEvent 的 role=user 分支）。
-        hover_btns.setVisible(True)
-        layout.addWidget(hover_btns)
-
-        # 行高下界 = 按钮高度：非 hover 时按钮容器退出布局，行高会由文本元素
-        # （耗时 15px / 模型胶囊 19px）决定 → hover 时被 20px 按钮抬高，卡片轻微
-        # 抖动。约束 bar 最小高度为按钮高度，两种状态下行高恒定。
-        # 用 setMinimumHeight 而非 setFixedHeight：内容更高时仍可撑开，不裁剪。
-        bar.setMinimumHeight(hb.sizeHint().height())
-
+        layout.addWidget(hover_btns, 0, Qt.AlignVCenter)
         main.addWidget(bar)
+
+    def _make_footer_button(self, icon, tooltip):
+        button = LiteIconButton(icon, self._assistant_action_btns)
+        glyph = scale_icon_size(11)
+        side = max(20, glyph + 6)
+        button.setFixedSize(side, side)
+        button.setIconSize(QSize(glyph, glyph))
+        if tooltip:
+            button.setToolTip(tooltip)
+            install_hover_tooltip(button, delay_ms=200)
+        return button
 
     def set_meta_info(self, elapsed: float = None, token_usage: dict = None):
         """设置助手卡片的元信息（耗时；token 总量与速度展示已移除，由插件经 footer_stat 注入）
@@ -1119,44 +1099,33 @@ class MessageCard(SimpleCardWidget):
     def _build_diff_controls(self):
         layout = self._footer_bar.layout()
         actions = self._assistant_action_btns
-        index = layout.indexOf(actions)
-        label_style = self._footer_stat_base_style
-        # 差异统计文本（点击弹差异弹窗），前置 · 分隔，有 diff 才显示。
-        # ⚠️ 拆成多段纯文本 label（N 文件 / +N / / / -N）而非单个 RichText：
-        # 富文本的 sizeHint 与基线同纯文本 label 不同（实测 sh 17 vs 15），
-        # 与左区标签并排会垂直错位（同 _refresh_footer_stats 的既有教训）。
-        diff_sep = QLabel("·", self)
-        diff_sep.setStyleSheet(label_style)
-        diff_sep.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
-        diff_sep.setVisible(False)
-        layout.insertWidget(index, diff_sep)
+        index = layout.indexOf(actions) - 1  # 放在操作按钮组的留白之前
+        # 多段纯文本共享页脚基线，保留 +/- 配色。
         diff_parts: List[QLabel] = []
         for _color in (None, "#2ea043", None, "#f85149"):
             p = QLabel("", self)
-            p.setStyleSheet(label_style if _color is None else f"{label_style} color: {_color};")
+            if _color:
+                p.setStyleSheet(f"color: {_color};")
             p.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
             p.setTextFormat(Qt.PlainText)
             p.setVisible(False)
             p.setCursor(Qt.PointingHandCursor)
             p.mousePressEvent = lambda e: self._emit_card_diff_requested()
             install_hover_tooltip(p, "点击查看当条消息的文件差异详情")
-            layout.insertWidget(index + 1 + len(diff_parts), p)
+            layout.insertWidget(index + len(diff_parts), p)
             diff_parts.append(p)
         self._footer_diff_stats_label = diff_parts[0]
         self._footer_diff_add_label = diff_parts[1]
         self._footer_diff_slash_label = diff_parts[2]
         self._footer_diff_del_label = diff_parts[3]
         self._footer_diff_parts = diff_parts
-        self._footer_right_items.append((diff_sep, diff_parts[0]))
+        self._footer_diff_stats_label.setContentsMargins(8, 0, 0, 0)
 
         # 审查按钮：与分支/复制同排；仅在有 diff 时显示（set_diff_stats 控制），
         # 点击触发 code-reviewer 子智能体快速审查本次修改
-        review_icon = LiteIconButton(get_icon("Search"), self)
+        review_icon = self._make_footer_button(get_icon("Search"), "用 code-reviewer 子智能体快速审查本次修改")
         review_icon.setObjectName("footer_review_icon")
-        review_icon.setFixedSize(20, 20)
         review_icon.clicked.connect(lambda: self._emit_review_requested())
-        review_icon.setToolTip("用 code-reviewer 子智能体快速审查本次修改")
-        install_hover_tooltip(review_icon, delay_ms=200)
         review_icon.setVisible(False)
         self._footer_review_icon = review_icon
         actions.layout().insertWidget(0, review_icon)
@@ -1174,13 +1143,12 @@ class MessageCard(SimpleCardWidget):
         if files_count == 0 and additions == 0 and deletions == 0:
             if self._footer_diff_stats_label is None:
                 return
-            # 无 diff：清空差异文本（驱动 · 分隔收敛）与审查按钮
+            # 无 diff：收起差异文本与审查按钮
             for p in getattr(self, "_footer_diff_parts", []):
                 p.setText("")
                 p.setVisible(False)
             if getattr(self, "_footer_review_icon", None):
                 self._footer_review_icon.setVisible(False)
-            self._refresh_footer_separators()
             return
 
         if self._footer_diff_stats_label is None:
@@ -1195,10 +1163,9 @@ class MessageCard(SimpleCardWidget):
         for p in self._footer_diff_parts:
             p.setVisible(bool(p.text()))
 
-        # 审查按钮随 diff 出现（· 分隔联动刷新）
+        # 审查按钮随 diff 出现
         if getattr(self, "_footer_review_icon", None):
             self._footer_review_icon.setVisible(True)
-        self._refresh_footer_separators()
 
     def add_diff_stats(self, files_count: int = 0, additions: int = 0, deletions: int = 0, seen_files: set = None):
         """增量累加差异统计（工具执行时实时调用，文件级去重避免多次编辑同一文件重复计数）
@@ -1247,22 +1214,17 @@ class MessageCard(SimpleCardWidget):
             )
 
     def _refresh_footer_separators(self):
-        """左/右区 · 分隔点可见性：前段有可见成员且当前成员非空才显示（比 isVisible 更可靠）"""
-        for items in (
-            getattr(self, "_footer_left_items", []),
-            getattr(self, "_footer_right_items", []),
-        ):
+        """仅在相邻元信息之间展示分隔符。"""
+        seen_visible = False
+        for marker, label in self._footer_left_items:
             try:
-                seen_visible = False
-                for sep, label in items:
-                    label_ok = bool(label and label.text())
-                    if sep is not None:
-                        sep.setVisible(seen_visible and label_ok)
-                    seen_visible = seen_visible or label_ok
+                visible = not label.isHidden()
+                if marker is not None:
+                    marker.setVisible(visible and seen_visible)
+                seen_visible |= visible
             except RuntimeError:
-                # 🛡️ 防御：footer label / separator 可能已被 C++ 侧销毁（deleteLater 排队中），
-                # 访问已删除 QLabel 会抛 wrapped C/C++ object ... has been deleted。静默忽略。
-                pass
+                # 延迟回调可能遇到已由 Qt 销毁的 label。
+                continue
 
     def _resolve_footer_host(self):
         """沿父链查找宿主窗口（带 _window_id 的祖先），插件回调 context 用"""
@@ -1475,7 +1437,10 @@ class MessageCard(SimpleCardWidget):
         self, streaming: bool = False, elapsed: float = None, token_usage: dict = None
     ):
         """回调全部 footer_stat provider 并刷新对应 label（主线程节拍调用）"""
-        if self.role != "assistant" or not self._footer_stat_labels:
+        if self.role != "assistant":
+            return
+        if not self._footer_stat_labels:
+            self._refresh_footer_separators()
             return
         try:
             from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
@@ -1537,16 +1502,11 @@ class MessageCard(SimpleCardWidget):
                         text = str(val.get("text") or "")
                         color = val.get("color")
                         tip = val.get("tooltip")
-                        # ⚠️ 纯文本 + QSS 上色，不用 RichText：富文本 QLabel 的基线
-                        # 与 sizeHint 和耗时 label（纯文本）不同，两者并排会垂直错位；
-                        # 顺带避免插件文本里的 < & 被当标记解析。
-                        label.setTextFormat(Qt.PlainText)
                         if label.text() != text:
                             label.setText(text)
                         if getattr(label, "_stat_color", None) != color:
                             label._stat_color = color
-                            base = getattr(self, "_footer_stat_base_style", "")
-                            label.setStyleSheet(f"{base} color: {color};" if color else base)
+                            label.setStyleSheet(f"color: {color};" if color else "")
                         if tip:
                             install_hover_tooltip(label, str(tip))
                 if not text:

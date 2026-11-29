@@ -18,6 +18,7 @@
 """
 from __future__ import annotations
 
+import ast
 import os
 import sys
 import tempfile
@@ -245,3 +246,15 @@ def test_same_mtime_same_size_edit_is_detected():
         "放行说明进程内缓存键未覆盖源码内容"
     )
     assert second.rejected_writes, "应记录被拒的 sys.modules 写入"
+
+
+def test_cold_and_cached_compile_inputs_match(tmp_path):
+    source = "from __future__ import annotations\ndef register(r: list[int]):\n    r.append(7)\n"
+    path = tmp_path / "provider.py"
+    first, tree = g.guard_plugin_source(source, path)
+    second, text = g.guard_plugin_source(source, path)
+    assert first == second and first.ok
+    assert isinstance(tree, ast.Module) and text is source
+    compiled = compile(tree, str(path), "exec")
+    assert compiled == compile(text, str(path), "exec")
+    assert compiled.co_filename == str(path)

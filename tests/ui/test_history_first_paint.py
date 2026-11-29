@@ -495,7 +495,8 @@ def _slider_event(bar, event, pos, button, buttons):
     QApplication.sendEvent(bar, mouse_event)
 
 
-def test_long_history_scrollbar_drag_reaches_first_round(ui_app, qtbot):
+@pytest.mark.parametrize("settled_start", [False, True], ids=["opening", "reading"])
+def test_long_history_scrollbar_drag_reaches_first_round(ui_app, qtbot, settled_start):
     from PyQt5.QtCore import QEvent, Qt
 
     mw = ui_app["chat_window"]
@@ -508,6 +509,15 @@ def test_long_history_scrollbar_drag_reaches_first_round(ui_app, qtbot):
     bar = mw.chat_scroll_area.verticalScrollBar()
 
     qtbot.waitUntil(lambda: not mw._loading_session and not mw._pending_lazy_cards and bar.maximum() > 0)
+    # 先让当前回复完成排版，再拖离，确保真实网页可以交给远端落点。
+    if settled_start:
+        qtbot.waitUntil(
+            lambda: any(
+                cards and cards[0].role == "assistant" and cards[0].is_layout_height_settled()
+                for cards in mw._batch_cards
+            ),
+            timeout=10000,
+        )
     qtbot.wait(700)
     for fraction in (0.5, 0.0):
         start = _slider_rect(bar).center()
@@ -520,10 +530,39 @@ def test_long_history_scrollbar_drag_reaches_first_round(ui_app, qtbot):
             qtbot.wait(10)
             if pos.y() > _slider_rect(bar).height():
                 assert abs(_slider_rect(bar).center().y() - pos.y()) <= 3
+        # 滑块松开前保存屏幕上沿的占位和行内偏移，覆盖卡片重建的中间帧。
+        landing = None
+        if fraction:
+            gap = mw.chat_layout.spacing()
+            for first, ph in mw._batch_placeholders.items():
+                depth = bar.value() - ph.y()
+                if ph.isVisible() and -gap <= depth < ph.height():
+                    row = (depth + gap) // ph.step
+                    landing = first + row, row * ph.step - depth
+                    break
+            assert landing is not None
         _slider_event(bar, QEvent.MouseButtonRelease, pos, Qt.LeftButton, Qt.NoButton)
-        qtbot.wait(800)
-        visible = [c for c in _card_state(mw, mw.chat_scroll_area.viewport()) if c["in_view"]]
-        assert any(c["role"] == "assistant" and c["js_ready"] for c in visible)
+        viewport = mw.chat_scroll_area.viewport()
+        if landing is not None:
+            idx, expected_y = landing
+            qtbot.waitUntil(lambda: bool(mw._batch_cards[idx] and mw._batch_cards[idx][0].isVisible()))
+            card = mw._batch_cards[idx][0]
+            for _ in range(50):
+                assert abs(card.mapTo(viewport, QPoint()).y() - expected_y) <= 2
+                qtbot.wait(16)
+
+        def settled_reply_visible():
+            if landing is not None:
+                assert abs(card.mapTo(viewport, QPoint()).y() - expected_y) <= 2
+            return any(
+                c["in_view"] and c["role"] == "assistant" and c["js_ready"]
+                and mw._batch_cards[c["idx"]][0].is_layout_height_settled()
+                for c in _card_state(mw, viewport)
+            )
+
+        # 冷网页的加载时长随机器负载变化；采到排版落定的回复才检查最终位置。
+        qtbot.waitUntil(settled_reply_visible, timeout=10000)
+        visible = [c for c in _card_state(mw, viewport) if c["in_view"]]
         if fraction:
             assert any(500 <= c["idx"] <= 700 for c in visible)
             anchor = visible[0]
