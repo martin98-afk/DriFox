@@ -1031,6 +1031,15 @@ def _input_write(host: Any):
     return write
 
 
+def _ui_edge_navigator(host: Any):
+    def create(viewport, *, item_unit="项", accessible_name="条目刻度"):
+        from app.widgets.edge_navigator import EdgeNavigator
+
+        return EdgeNavigator(viewport, item_unit=item_unit, accessible_name=accessible_name)
+
+    return create
+
+
 def _ui_dialog(host: Any):
     """标准对话框（跟随主题，parent 由主程序解析）。
 
@@ -2173,6 +2182,7 @@ def register(registry) -> None:
     reg.register("input.read", _input_read, surface="ui", owner="core:ui")
     reg.register("input.write", _input_write, surface="ui", owner="core:ui")
     reg.register("ui.notify", _ui_notify, surface="ui", owner="core:ui")
+    reg.register("ui.widgets.edge_navigator", _ui_edge_navigator, surface="ui", owner="core:ui")
     reg.register("ui.dialog", _ui_dialog, surface="ui", owner="core:ui")
     reg.register("ui.card.show", _ui_card_show, surface="ui", owner="core:ui")
     reg.register("ui.card.hide", _ui_card_hide, surface="ui", owner="core:ui")

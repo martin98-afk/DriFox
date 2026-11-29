@@ -268,10 +268,13 @@ class TestConsistencyAcrossAllFourSites:
         OpenAIChatToolWindow._update_history_questions_badge(host)
         assert edge.rows is before
         host._message_batch = [[session.messages[0]], [session.messages[2]]]
+        host.chat_layout = Mock()
+        host.chat_layout.count.return_value = 0
+        host._visible_batch_start = len(host._message_batch)
         host._locate_and_scroll_to_batch = Mock(return_value=False)
         host._scroll_to_target_node_index = Mock()
         OpenAIChatToolWindow._jump_to_history_question(host, 1)
-        host._scroll_to_target_node_index.assert_called_once_with(1, 1)
+        host._scroll_to_target_node_index.assert_called_once_with(1, 1, question_key=edge.rows[1].key)
 
     def test_no_bare_hook_event_filter_remains(self):
         """main_widget.py 不应残留裸 `not msg.get("_hook_event")` 的 **user 消息** 过滤

@@ -15,8 +15,7 @@ def test_workbench_drag_after_hover_preview(ui_app, qtbot):
     qtbot.wait(400)
     tm._wb_preview_enter()
     qtbot.wait(350)
-    tm._wb_promote_on_leave = True
-    tm._wb_preview_leave()
+    tm.toggle_workbench()
     qtbot.wait(650)
     card = MessageCard(role='assistant')
     mw.chat_layout.addWidget(card)
@@ -36,3 +35,4 @@ def test_workbench_drag_after_hover_preview(ui_app, qtbot):
     finally:
         qtbot.mouseRelease(h, Qt.LeftButton)
     assert not mw._sidebar_drag_live
+    assert mw._workbench_width_memory == tm._splitter.sizes()[2]

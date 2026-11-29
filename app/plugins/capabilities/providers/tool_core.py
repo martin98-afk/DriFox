@@ -303,7 +303,8 @@ def register(registry) -> None:
 
             target_wid = str(window_id or "").strip() or wid
             target_backend = backend
-            if target_wid != wid:
+            if target_wid != wid or (backend is None and str(mode).strip().lower() in ("hook", "skip")):
+                # 定时器仅提供 window_id；按目标窗口的引擎状态决定是否开新轮。
                 target_win = _resolve_window_by_id(target_wid)
                 target_backend = getattr(target_win, "backend", None) if target_win is not None else None
 

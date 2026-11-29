@@ -429,6 +429,7 @@ class MessageCard(SimpleCardWidget):
         # 消息源数据（可选）：历史加载 / TeamMail 等场景由调用方注入，用于解析
         # 消息级身份（如从邮件内容取发送者名）。必须早于 _setup_ui 赋值——
         # 身份行在 __init__ 内构建，晚赋值会拿到未注入的源。
+        self._turn_id: str | None = None
         self._source_message = source_message
         self.timestamp = timestamp or datetime.now().strftime("%m-%d %H:%M")
         # 历史数据 timestamp 格式为 %Y-%m-%d %H:%M:%S，转为 %m-%d %H:%M

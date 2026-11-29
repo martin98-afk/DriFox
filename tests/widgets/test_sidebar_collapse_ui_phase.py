@@ -52,6 +52,7 @@ class _StubWindow(QObject):
         super().__init__()
         self._tab_panel = _StubPanel()
         self._sidebar_anim = None
+        self._left_card_anim = None
         self._saved_panel_frame_width = _DEFAULT_PANEL_WIDTH + _FRAME_PADDING_X
         self._maybe_expand_calls = 0
         self.applied_left_widths = []

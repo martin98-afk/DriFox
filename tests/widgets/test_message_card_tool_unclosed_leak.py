@@ -198,4 +198,4 @@ def test_fence_guard_tool_block_after_fence_still_extracted():
     out = _fence_guard_pipeline(md, True)
     assert "<tool>" not in out, f"fence 外完整块应被抽出: {out[:400]!r}"
     assert 'data-tool-name="bash"' in out, f"fence 外完整块应渲染工具卡: {out[:400]!r}"
-    assert "<pre" in out, f"fence 代码块应保留: {out[:400]!r}"
+    assert "code = 1" in out, f"fence 代码块应保留: {out[:400]!r}"

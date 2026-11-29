@@ -191,6 +191,8 @@ cfg = caps.legacy("get_provider_config", "model.config")(
 > `session.interrupt` / `session.new` / `session.send` 是**入队语义**：插件在工具执行期调用只登记动作，主程序在本轮结束（`stream_finished`）后按登记顺序执行。原因：工具跑在 worker 线程，同步停流会杀掉自己所在的 worker。队列按 `window_id` 隔离，拿不到 id 一律拒绝（写操作回退「活跃窗口」会在多窗口同时交接时串窗）。
 >
 > `session.send` 的 `mode` 参数改变流式中的行为：`queue`（默认）本轮结束后发送并开新轮；`skip` 流式中直接拒绝（返回 False，调用方感知被忽略）；`hook` 流式中经 `_hook_message_queue` 静默注入当前对话上下文（worker 下一轮消费，不建卡不打断，同 SubAgentFinished 通道），空闲时降级为普通发送。三模式判忙均以 `chat_engine.is_streaming` 为准。
+
+能力池消息实际开启新一轮并写入会话时，会分配持久的 `_turn_id`。子智能体完成通知和定时器触发的消息同样可以在历史刻度定位、撤销和查看本轮文件更改。流式中的 hook 投递归入正在进行的轮次。
 >
 > `session.read` / `session.write` / `session.send` / `model.set` 的 `window_id` 参数支持**定向到其他窗口**（空 = 当前宿主窗口，向后兼容）。用途：全局监听插件（如报错自动换模型）收到任意窗口事件后，按事件里的 `window_id` 操作目标窗口。定向失败返回 `window_not_found`（model.set）/ 空快照 / 0。
 
@@ -310,9 +312,35 @@ register_mcp("browser", mcp_handle, tools=MCP_TOOLS)
 | `ui.card.hide` | low | 隐藏浮动卡 |
 | `ui.artifacts.show` | medium | 向消息卡片成果栏推送成果条目（image/video/html/text/file 五类分控件；`show(items, target="latest", call_id="")`，返回投递条目数；多次调用按 `path` 累积不覆盖；`ToolResult.artifacts` 字段是工具插件的免声明通道，随消息落库可在重开会话后恢复） |
 | `ui.exclusive` | medium | 独占 UI 模式 |
+| `ui.widgets.edge_navigator` | low | 在插件自己的 QWidget 视口左侧创建带预览、滚轮导航和书签的历史刻度 |
 | `ui.dialog` | low | 文件 / 目录选择、确认框、单行输入（跟随主题） |
 | `ui.events` | low | 订阅 / 发布 UI 事件总线（主题切换 / 欢迎页刷新 / 全局对话报错 `conversation_error` 等） |
 
+
+**复用历史消息刻度**
+
+在 `plugin.json` 的 `capabilities` 数组中加入 `"ui.widgets.edge_navigator"`。例如，在插件的列表页创建刻度，并让列表选中行与刻度联动：
+
+```python
+def attach_history_rail(ctx, list_widget):
+    # list_widget 是已经填好内容的 QListWidget，每项的 UserRole 存放稳定的字符串 ID。
+    from PyQt5.QtCore import Qt
+
+    create = ctx["capabilities"]["ui.widgets.edge_navigator"]
+    rail = create(list_widget.viewport(), accessible_name="运行记录刻度")
+    rail.set_items([
+        {"key": item.data(Qt.UserRole), "title": item.text(), "excerpt": item.toolTip()}
+        for item in (list_widget.item(i) for i in range(list_widget.count()))
+    ])
+    rail.itemActivated.connect(list_widget.setCurrentRow)
+    list_widget.currentRowChanged.connect(rail.set_reading)
+    rail.set_reading(list_widget.currentRow())
+    return rail
+```
+
+在 Qt UI 线程创建控件。刻度由传入的视口持有，随视口缩放、隐藏和销毁。条目顺序与从零开始的索引对应，`key` 在列表内唯一并跨刷新稳定，`title` 和可选的 `excerpt` 都是纯文本。列表内容变化时重新调用 `set_items`，传空列表可收起刻度。长列表按可用高度自动合并，每组可用滚轮逐项预览。键盘聚焦刻度后，回车展开，方向键选择，再按回车跳转。
+
+书签默认保存在控件实例中。插件可用 `set_bookmarks(keys)` 恢复已保存的 key，并监听 `bookmarkToggled(key, checked)` 写回自己的存储。主题或字号变化时，可在插件的样式刷新回调中调用 `rail.refresh_style()`。
 
 页签徽标（任意元素挂到工作台页签，走 slot region 而非能力池）：
 

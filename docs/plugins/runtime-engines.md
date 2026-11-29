@@ -60,6 +60,8 @@ class EngineFactory(Protocol):
 | `ENGINE_SLOT_UI` | `"ui"` | 主程序 `ChatEngine`（app/core/engines/ui/engine.py） |
 | `ENGINE_SLOT_GATEWAY` | `"gateway"` | 主程序 `GatewayEngine`（app/core/engines/gateway/engine.py），平台网关侧对话引擎 |
 
+UI 引擎处理用户发送时，将 `send_message` 收到的 `_turn_id` 透传给 `ChatSession.add_user_message`。该字段随用户消息保存，供历史刻度、撤销和文件更改统计定位提问。没有传入标识时，会话会为新提问分配 UUID。旧消息和书签继续使用原有定位方式。
+
 **便捷工厂 `ClassEngineFactory(slot, cls)`**：直接包装引擎类，
 `create(**kwargs) == cls(**kwargs)`。绝大多数场景用它就够了。
 

@@ -218,9 +218,8 @@ def _make_scroll_win():
     win = _make_win(batch_count=6, visible_start=0)
     win._is_virtual_recycling = False
     win._is_widget_alive = lambda w: True
-    win.chat_layout = MagicMock()
-    win.chat_layout.count.return_value = 0
-    win.chat_layout.itemAt.return_value = None
+    win._test_parent = QWidget()
+    win.chat_layout = QVBoxLayout(win._test_parent)
     sb = MagicMock()
     area = MagicMock()
     area.verticalScrollBar.return_value = sb
@@ -231,20 +230,22 @@ def _make_scroll_win():
 def test_restore_unloaded_batch_before_scroll():
     """目标批次只剩占位时先原位重建再定位（点最后一个历史问题的静默失败）。"""
     win, sb = _make_scroll_win()
-    card = MessageCard(role="user")
+    card = MessageCard(role="user", parent=win._test_parent)
     card._message_index = 5
-    win._batch_placeholders[5] = MagicMock()
-    win.chat_layout.indexOf.return_value = 4
+    ph = QWidget(win._test_parent)
+    win._batch_placeholders[5] = ph
+    win.chat_layout.addWidget(ph)
     rendered = []
 
     def _render(batches, insert_at_top=False, batch_offset=0, anchor_layout_index=None):
+        win.chat_layout.insertWidget(anchor_layout_index, card)
         win._batch_cards[batch_offset] = [card]
         rendered.append((batch_offset, anchor_layout_index))
 
     win._render_message_to_card = _render
     win._scroll_to_batch_index(5, node_index=3)
 
-    assert rendered == [(5, 4)], "按占位所在布局位原位重建，不得追加到末尾"
+    assert rendered == [(5, 0)], "按占位所在布局位原位重建，不得追加到末尾"
     assert sb.setValue.called, "重建后必须定位到目标卡片"
 
 
@@ -257,15 +258,17 @@ def test_pending_target_restores_unloaded_batch():
     回收后，两条查找路径全落空，跳最前面的消息永远失败。
     """
     win, sb = _make_scroll_win()
-    card = MessageCard(role="user")
+    card = MessageCard(role="user", parent=win._test_parent)
     card._message_index = 0
-    win._batch_placeholders[0] = MagicMock()
-    win.chat_layout.indexOf.return_value = 0
+    ph = QWidget(win._test_parent)
+    win._batch_placeholders[0] = ph
+    win.chat_layout.addWidget(ph)
     win._pending_scroll_to_index = 0
     win._pending_scroll_to_batch = 0
     rendered = []
 
     def _render(batches, insert_at_top=False, batch_offset=0, anchor_layout_index=None):
+        win.chat_layout.insertWidget(anchor_layout_index, card)
         win._batch_cards[batch_offset] = [card]
         rendered.append((batch_offset, anchor_layout_index))
 
@@ -279,8 +282,9 @@ def test_pending_target_restores_unloaded_batch():
 def test_scroll_skips_restore_when_cards_alive():
     """卡片仍在时直接定位，不做多余重建。"""
     win, sb = _make_scroll_win()
-    card = MessageCard(role="user")
+    card = MessageCard(role="user", parent=win._test_parent)
     card._message_index = 2
+    win.chat_layout.addWidget(card)
     win._batch_cards[2] = [card]
     win._render_message_to_card = MagicMock()
 
@@ -288,6 +292,32 @@ def test_scroll_skips_restore_when_cards_alive():
 
     win._render_message_to_card.assert_not_called()
     assert sb.setValue.called
+
+
+def test_jump_repairs_first_batch_without_card_or_placeholder(qapp):
+    win, _ = _make_scroll_win()
+    target = win._message_batch[0][0]
+    target["_turn_id"] = "first"
+    after = MessageCard(role="assistant", parent=win._test_parent)
+    after._message_index = 1
+    win.chat_layout.addWidget(after)
+    win._batch_cards[1] = [after]
+
+    def render(batches, *, batch_offset, anchor_layout_index):
+        assert batches == [[target]] and batch_offset == 0
+        card = MessageCard(role="user", parent=win._test_parent)
+        card._turn_id = target["_turn_id"]
+        card._message_index = batch_offset
+        win.chat_layout.insertWidget(anchor_layout_index, card)
+        win._batch_cards[batch_offset] = [card]
+
+    win._render_message_to_card = MagicMock(side_effect=render)
+    win._start_question_card_jump = MagicMock()
+    for _ in range(2):
+        assert win._locate_and_scroll_to_batch(0)
+    win._render_message_to_card.assert_called_once()
+    assert win.chat_layout.indexOf(after) == 1
+    win._start_question_card_jump.assert_called_with(win.chat_layout.itemAt(0).widget())
 
 
 def test_restore_batch_ui_noop_without_placeholder():
@@ -300,7 +330,6 @@ def test_restore_batch_ui_noop_without_placeholder():
     assert win._restore_batch_ui(1) is False, "已渲染批次不重复重建"
     win._message_batch[2] = []
     win._batch_placeholders[2] = MagicMock()
-    win.chat_layout.indexOf.return_value = 1
     assert win._restore_batch_ui(2) is False, "空数据批次不重建"
     win._render_message_to_card.assert_not_called()
 

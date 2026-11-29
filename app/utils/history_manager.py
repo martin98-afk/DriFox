@@ -26,7 +26,7 @@ import orjson as json
 from loguru import logger
 from PyQt5.QtCore import QObject, QRunnable, QThreadPool, QTimer, pyqtSignal
 
-from app.core.conversation.message_content import consolidate_messages, content_to_text
+from app.core.conversation.message_content import consolidate_messages, content_to_text, counts_as_session_input
 from app.core.infra.token_estimator import count_messages_tokens
 from app.plugins.contracts.storage import SessionBulkGetCapability
 from app.utils.utils import deserialize_from_json, get_app_data_dir, serialize_for_json
@@ -387,13 +387,7 @@ class _ArchiveScanTask(QRunnable):
         messages = data.get("messages", []) or []
         msg_count = data.get(
             "message_count",
-            len(
-                [
-                    m
-                    for m in messages
-                    if m.get("role") == "user" and (not m.get("_hook_event") or m.get("_hook_event") == "TeamMail")
-                ]
-            ),
+            sum(map(counts_as_session_input, messages)),
         )
         last_time = data.get("last_time") or data.get("saved_at", "")
         return {
@@ -886,16 +880,7 @@ class HistoryManager:
 
 
     def _count_conversation_pairs(self, messages: List[Dict]) -> int:
-        count = 0
-        for msg in messages:
-            # 🛡️ P1 修复（T2）：TeamMail（_hook_event="TeamMail"）视为真实用户轮次，
-            # 与 group_messages_for_display / get_user_round_ranges / batch 前缀计数
-            # 口径一致——此前排除 TeamMail 导致团队会话 message_count 少计（邮件轮次
-            # 不计入），合并条目 message_count 累加也随之偏小。普通会话无 TeamMail
-            # 行为不变；其他 hook（SessionStart 等）仍被排除。
-            if msg.get("role") == "user" and (not msg.get("_hook_event") or msg.get("_hook_event") == "TeamMail"):
-                count += 1
-        return count
+        return sum(map(counts_as_session_input, messages))
 
 
 

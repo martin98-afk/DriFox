@@ -1520,6 +1520,10 @@ class CodeWebViewer(QWebEngineView):
         2. 历史卡：工具区整体折叠（#tool-section[data-collapsed=true]），
            区内所有块（含 render_mode="expand" 的无折叠态块）全不可见。
         展开对应容器时 JS 经 tool_body 通道逐块请求（见 _serve_tool_body）。
+
+        注：逐个折叠的块（场景 1）已由 ``render_tool_block`` 内部统一懒化
+        （折叠态即空壳，任何模式生效）；本属性现在只额外覆盖「整体不可见的
+        容器里的常展开块」（场景 2，render_mode="expand"）。
         """
         return self._tool_compact_mode or bool(getattr(self, "_is_history", False))
 
@@ -3233,7 +3237,9 @@ class CodeWebViewer(QWebEngineView):
                     white-space: pre-wrap;
                     word-break: break-word;
                     margin: 0;
-                    padding: 0;
+                    /* 原先 padding:0，文字直接贴到面板左右边缘，与上下工具行/思考行
+                       的 10px 内边距对不上。取与内容行同规格的 4px 10px。 */
+                    padding: 4px 10px;
                     color: var(--text-secondary);
                     background: {"rgba(15, 23, 42, 0.03)" if _is_light_diff else "rgba(255, 255, 255, 0.03)"};
                     border-radius: 4px;
@@ -3246,6 +3252,40 @@ class CodeWebViewer(QWebEngineView):
                     overflow-x: hidden;
                     -webkit-mask-image: linear-gradient(180deg, transparent 0, #000 30%);
                     mask-image: linear-gradient(180deg, transparent 0, #000 30%);
+                }}
+                /* 分组内的流式思考正文：文字与组内各行同一竖线
+                   （行 padding 10px + 图标槽 22px + 槽到文字 6px = 38px）。
+                   必须带 #content-placeholder / #tool-content 前缀：上方基础规则是
+                   (1,2,0)，纯 class 选择器（0,3,0）特异性不够会被压过。
+                   图标用 ::before 绝对定位，不进文本流 —— 流式期 JS 会持续
+                   `tailNode.appendData()`，插入子元素会打断纯文本追加。 */
+                #content-placeholder .dfx-group-items .think-streaming-live,
+                #tool-content .dfx-group-items .think-streaming-live,
+                #content-placeholder .dfx-group-items .v2-live-text.think-compact,
+                #tool-content .dfx-group-items .v2-live-text.think-compact {{
+                    position: relative;
+                    padding-left: 38px;
+                }}
+                #content-placeholder .dfx-group-items .think-streaming-live::before,
+                #tool-content .dfx-group-items .think-streaming-live::before,
+                #content-placeholder .dfx-group-items .v2-live-text.think-compact::before,
+                #tool-content .dfx-group-items .v2-live-text.think-compact::before {{
+                    content: '';
+                    position: absolute;
+                    left: 14px;
+                    top: 50%;
+                    width: {scale_icon_size(14)}px;
+                    height: {scale_icon_size(14)}px;
+                    margin-top: {-scale_icon_size(14) // 2}px;
+                    background-color: var(--text-muted, #8b949e);
+                    {_ci_mask_think}
+                    -webkit-mask-repeat: no-repeat;
+                    -webkit-mask-position: center;
+                    -webkit-mask-size: contain;
+                    mask-repeat: no-repeat;
+                    mask-position: center;
+                    mask-size: contain;
+                    pointer-events: none;
                 }}
                 /* v2 前缀切片产物：已闭合段落的 markdown 正式渲染结果。
                    与相邻的 .v2-live-text 之间要留出正常段落间距（tail 是续写段落） */
@@ -3722,7 +3762,9 @@ class CodeWebViewer(QWebEngineView):
                     height: 0;
                     opacity: 0;
                     overflow: hidden;
-                    will-change: height, opacity;
+                    /* height 不可合成，will-change: height 只会提示起层、每帧重绘整层；
+                       动画期间 height 由 JS 逐帧写，只有 opacity 真正走合成。 */
+                    will-change: opacity;
                     transition: height 250ms cubic-bezier(0.4, 0, 0.2, 1), opacity 200ms ease;
                 }}
                 .cm-collapsible[data-expanded="true"] .cm-collapsible__body {{
@@ -3742,21 +3784,39 @@ class CodeWebViewer(QWebEngineView):
                 .think-compact[data-block-key] {{
                     display: flex;
                     align-items: flex-start;
-                    gap: 6px;
                     box-sizing: border-box;
                     /* 预览行是整行条：背景铺满可用宽度，不随文字长短收缩 */
                     width: 100%;
                     max-width: 100%;
                     margin: 2px 0;
-                    padding: 3px 8px;
+                    /* 与 .tool-block__summary 同度量：padding 4px 10px + 22px 图标框 +
+                       22px 行高 → 行高 30px，图标右缘到文字 6px，文字左缘与工具行同一竖线。
+                       间距不能用 flex gap：Qt WebEngine 5.15(Chromium 83) 布局层不支持，
+                       gap 声明生效但不产生间距（实测盒宽不变）。 */
+                    padding: 4px 10px;
                     color: var(--text-secondary);
                     font-family: var(--dfx-font-family);
                     font-size: {tag_font_size}px;
-                    line-height: 1.5;
+                    line-height: 22px;
                 }}
+                /* 固定宽图标框：图标无论多大都占同一格，文字左缘才稳定在同一竖线。
+                   14px 图标居中在 22px 框内，与工具行 18px 图标同框宽。 */
+                .think-compact__icon {{
+                    flex: 0 0 22px;
+                    width: 22px;
+                    height: 22px;
+                    display: flex;
+                    align-items: center;
+                    justify-content: center;
+                }}
+                .think-compact__icon > .ci-think {{
+                    flex: none;
+                }}
+                /* 历史 DOM 兜底：旧渲染没有 .think-compact__icon 包裹，
+                   图标是直系子节点，仍按旧规则贴首行（重渲染后走上面的框）。 */
                 .think-compact > .ci-think {{
                     flex: none;
-                    margin-top: calc(0.75em - {scale_icon_size(14) / 2}px);
+                    margin-top: calc(0.5em - {scale_icon_size(14) / 2}px);
                 }}
                 .think-preview-text {{
                     display: -webkit-box;
@@ -3764,6 +3824,7 @@ class CodeWebViewer(QWebEngineView):
                     -webkit-line-clamp: 2;
                     flex: 1 1 auto;
                     min-width: 0;
+                    margin-left: 6px;
                     overflow: hidden;
                     white-space: normal;
                     overflow-wrap: anywhere;
@@ -3914,6 +3975,13 @@ class CodeWebViewer(QWebEngineView):
                 }}
                 .tool-expanded-content {{
                     padding: 0;
+                }}
+                /* 展开后的内容区补一层浅底：标题行保持透明，只让真正展开出来的
+                   参数表/diff/结果与正文有底色区分（原先全透明，内容与正文混在一起）。 */
+                .tool-block[data-expanded="true"] > .cm-collapsible__body > .tool-expanded-content,
+                .think-block[data-expanded="true"] > .cm-collapsible__body > .think-content {{
+                    background: {"rgba(15, 23, 42, 0.045)" if _is_light_diff else "rgba(255, 255, 255, 0.05)"};
+                    border-radius: 6px;
                 }}
                 .tool-diff-stats {{
                     display: inline-flex;
@@ -4800,21 +4868,38 @@ class CodeWebViewer(QWebEngineView):
                     const body = block.querySelector('.cm-collapsible__body');
                     if (!body) return;
 
-                    const ANIM_DURATION = 220;
+                    const ANIM_DURATION = 160;
                     const startTime = performance.now();
                     const startHeight = body.getBoundingClientRect().height;
-                    const startOpacity = expand ? 0 : 1;
-                    const endHeight = expand ? body.scrollHeight : 0;
-                    const endOpacity = expand ? 1 : 0;
+                    // 刚注入的大 body（见 _fillToolBody 的 data-body-bytes）：直接落终态，
+                    // 展开前测 scrollHeight 会为这份新内容多付一次完整布局。
+                    const bigInjected = expand && (parseInt(body.dataset.bodyBytes || '0', 10) > 60000);
+                    const endHeight = (expand && !bigInjected) ? body.scrollHeight : 0;
 
                     // 立即更新展开状态
                     syncExpandedAttrs(block, expand);
 
-                    // 阻止 CSS transition 干扰
+                    // 大块瞬时开合：height 逐帧变化会让整块内容重排（实测含 8k span
+                    // 的 diff 块展开掉到 30fps、峰值 66ms），超阈值直接落终态，
+                    // 只付一次布局（30~50ms），不做 220ms 的连续掉帧。
+                    if (bigInjected || Math.max(startHeight, endHeight) > 1200) {{
+                        body.style.transition = 'none';
+                        body.style.height = expand ? 'auto' : '0px';
+                        body.style.opacity = expand ? '1' : '0';
+                        body.style.overflow = expand ? '' : 'hidden';
+                        void body.offsetHeight;
+                        reportHeight();
+                        _collapsibleHeightReporting = false;
+                        return;
+                    }}
+
+                    // height 由下面逐帧写，CSS 的 height transition 必须让位；
+                    // opacity 交给 CSS transition：逐帧写半透明整块文本的重绘成本
+                    // 白给，视觉上也看不出差别。
                     const isCollapsing = !expand;
-                    body.style.transition = 'none';
+                    body.style.transition = 'opacity ' + ANIM_DURATION + 'ms ease';
                     body.style.height = startHeight + 'px';
-                    body.style.opacity = startOpacity;
+                    body.style.opacity = expand ? '1' : '0';
                     // 立即设置 overflow 防止内容泄漏
                     body.style.overflow = 'hidden';
 
@@ -4835,17 +4920,15 @@ class CodeWebViewer(QWebEngineView):
                         const currentHeight = isCollapsing 
                             ? startHeight * (1 - eased)  // 从 startHeight 减少到 0
                             : startHeight + (endHeight - startHeight) * eased;
-                        const currentOpacity = startOpacity + (endOpacity - startOpacity) * eased;
-
                         body.style.height = currentHeight + 'px';
-                        body.style.opacity = currentOpacity;
 
                         if (progress < 1) {{
                             window._collapsibleAnimId = requestAnimationFrame(tick);
                         }} else {{
                             // 动画结束：设置最终状态
                             body.style.height = expand ? 'auto' : '0px';
-                            body.style.opacity = endOpacity;
+                            // 交还 CSS 管辖（.cm-collapsible__body 自带 opacity transition）
+                            body.style.transition = '';
                             // 折叠后保持 overflow hidden，防止内容溢出导致文档高度波动
                             if (!expand) body.style.overflow = 'hidden';
                             else body.style.overflow = '';
@@ -4935,6 +5018,8 @@ class CodeWebViewer(QWebEngineView):
                                block.querySelector('.tool-block__body');
                     if (!body) return;
                     body.innerHTML = html;
+                    // 大 body 标记：展开前不必再测 scrollHeight（一次完整布局）。
+                    body.dataset.bodyBytes = String(html.length);
                     // 注入内容的后处理：表格滚动包裹 / 图表初始化 / svg 工具栏
                     try {{ if (window._wrapTablesIn) window._wrapTablesIn([body]); }} catch (err) {{}}
                     try {{ if (window._initEchartsIn) window._initEchartsIn([body]); }} catch (err) {{}}

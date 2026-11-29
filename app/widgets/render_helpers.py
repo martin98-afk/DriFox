@@ -877,8 +877,8 @@ def _render_inline_tool(
     # 编辑/子智能体/提问类工具标记 data-keep-in-content：JS 正文分区据此保留在正文（registry 派生）
     _keep_attr = ' data-keep-in-content="true"' if tool_name in _keep_in_content_tools() else ""
     _succ_attr = _tool_success_attr(success)
-    return f"""<div class="tool-block" data-tool-name="{escape(tool_name)}"{tc_id_attr}{_keep_attr}{_succ_attr} style="margin: 4px 0; background: transparent; border: none; border-radius: 6px; box-shadow: none; display: flex; align-items: center; padding: 5px 10px; {get_font_family_css()}">
-        <span style="display: inline-flex; align-items: center; gap: 14px; flex: 0 0 auto;">
+    return f"""<div class="tool-block" data-tool-name="{escape(tool_name)}"{tc_id_attr}{_keep_attr}{_succ_attr} style="margin: 4px 0; background: transparent; border: none; border-radius: 6px; box-shadow: none; display: flex; align-items: center; padding: 4px 10px; {get_font_family_css()}">
+        <span style="display: inline-flex; align-items: center; flex: 0 0 auto;">
             <span style="position:relative;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex:0 0 auto;">
                 {icon_html}
                 {badge_html}
@@ -1141,7 +1141,8 @@ def render_tool_block(
     #   无折叠态（render_mode="expand"，body 本应常展开）→ 工具区整体折叠时
     #     用户同样看不到，展开工具区时批量注入（历史卡典型场景）。
     # 无 tool_call_id 的块无法反查源文本，不懒化（否则展开后永久空白）。
-    if lazy_body and tool_call_id and (collapsed or no_collapse):
+    def _lazy_body_shell() -> str:
+        """body 内容不构造的空占位骨架（折叠态 / 不可见态共用一份模板）。"""
         _keep_attr = ' data-keep-in-content="true"' if tool_name in _keep_in_content_tools() else ""
         _head_spans = f"""<span style="display: inline-flex; align-items: center; gap: 14px; flex: 0 0 auto;">
             <span style="position:relative;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex:0 0 auto;">
@@ -1167,6 +1168,9 @@ def render_tool_block(
     </button>
     <div class="cm-collapsible__body" style="height:0;opacity:0;overflow:hidden;"></div>
 </div>"""
+
+    if lazy_body and tool_call_id and (collapsed or no_collapse):
+        return _lazy_body_shell()
 
     # ── inline diff 预览区（编辑类工具：全部由插件 render 闭包渲染） ──
     # 主程序不做任何 diff 渲染兜底：工具有 diff 时插件闭包负责输出（如 edit/
@@ -1230,24 +1234,39 @@ def render_tool_block(
     if echarts:
         if not collapsed:  # 非简洁模式下图表默认展开
             collapsed = False
+    elif diff and (diff_html or diff_line_count > 0):
+        # 编辑类工具：diff 优先于文本输出（diff 是核心结果）。
+        # 闭包成功（diff_html 非空）或主程序兜底（diff_line_count > 0）都走此分支
+        if not collapsed:  # 非简洁模式下按行数自动判断
+            collapsed = diff_line_count > DIFF_AUTO_COLLAPSE_LINES
+    elif raw_output_html:
+        # 文本输出始终折叠（内容通常很长），简洁/非简洁均保持
+        collapsed = True
+
+    # ── 折叠态 body 一律懒构造（任何模式，不限简洁/历史） ──
+    # 折叠只是 .cm-collapsible__body{height:0} 的视觉隐藏：节点照样进 DOM，
+    # 且每次整页重排都要重算这批内容。工具块 body 是 DOM 大头（pygments
+    # 膨胀 12.7 倍，实测一条含 6 个工具块的回复 12k 节点、8k span，展开
+    # 动画掉到 30fps、峰值 66ms）。折叠块的内容改为展开时经 tool_body 通道
+    # 反查 markdown 重渲染注入（与历史/简洁模式同一条通道），点击即构造。
+    # 无 tool_call_id 的块无法反查源文本，保持构造（否则展开永久空白）。
+    if tool_call_id and collapsed and not no_collapse and not body_only:
+        return _lazy_body_shell()
+
+    # ── body 内容组装（collapsed 已定，懒构造已在上面返回） ──
+    if echarts:
         expanded_content = f"""
         <div class="tool-expanded-content">
             {echarts_html}
             {diff_html}
         </div>"""
     elif diff and (diff_html or diff_line_count > 0):
-        # 编辑类工具：diff 优先于文本输出（diff 是核心结果）。
-        # 闭包成功（diff_html 非空）或主程序兜底（diff_line_count > 0）都走此分支
-        if not collapsed:  # 非简洁模式下按行数自动判断
-            collapsed = diff_line_count > DIFF_AUTO_COLLAPSE_LINES
         expanded_content = f"""
         <div class="tool-expanded-content">
             {echarts_html}
             {diff_html}
         </div>"""
     elif raw_output_html:
-        # 文本输出始终折叠（内容通常很长），简洁/非简洁均保持
-        collapsed = True
         expanded_content = f"""
         <div class="tool-expanded-content">
             {raw_output_html}

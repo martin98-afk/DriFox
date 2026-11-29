@@ -123,6 +123,9 @@ class HoverPreviewOverlay(QWidget):
         ★ 只清引用、不动 parent：宿主滑出回调里是「clear_content → frame.hide()
         → reparent 回 splitter」的顺序，若此处 setParent(None)，可见的 frame 会
         闪现成独立顶层窗口一帧。parent 交调用方 reparent。"""
+        if self._slide is not None:
+            self._slide.stop()
+        self._current_w = 0
         self._content = None
 
     # ── 显隐（fade 语义保留为直切，动画走 slide_in/slide_out 几何滑入滑出） ──
@@ -229,6 +232,12 @@ class HoverPreviewController:
             self._cancel_hide()
         else:
             self._start_hide_if_previewing()
+
+    def reset(self) -> None:
+        """宿主切换会话或显式开关时，取消预览及其待执行的计时。"""
+        self._cancel_show()
+        self._cancel_hide()
+        self._previewing = False
 
     def on_clicked(self) -> None:
         self._cancel_hide()

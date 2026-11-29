@@ -940,7 +940,8 @@ class CustomTitleBar(TitleBarBase):
         self._sidebar_btn.setFixedSize(30, 28)
         self._sidebar_btn.setIconSize(QSize(17, 17))
         self._sidebar_btn.setCursor(Qt.PointingHandCursor)
-        self._sidebar_btn.setToolTip("收起/展开侧边栏")
+        self._sidebar_btn.setToolTip("展开或收起会话列表")
+        self._sidebar_btn.setAccessibleName("会话列表开关")
         self._sidebar_btn.clicked.connect(self.sidebar_toggle_requested.emit)
         # 点击不夺键盘焦点：原生 QPushButton 聚焦后由样式层补画焦点框（深色主题下
         # 是浅蓝描边，见 2026-11-15 反馈），标题栏控件不需要键盘焦点。
@@ -955,7 +956,7 @@ class CustomTitleBar(TitleBarBase):
         self._workbench_btn.setFixedSize(30, 28)
         self._workbench_btn.setIconSize(QSize(17, 17))
         self._workbench_btn.setCursor(Qt.PointingHandCursor)
-        self._workbench_btn.setToolTip("打开/关闭工作台")
+        self.set_workbench_expanded(False)
         self._workbench_btn.clicked.connect(self.workbench_toggle_requested.emit)
         self._workbench_btn.setFocusPolicy(Qt.NoFocus)  # 同上，避免点击后残留焦点框
         self._workbench_btn.setAttribute(Qt.WA_Hover, True)
@@ -1061,6 +1062,11 @@ class CustomTitleBar(TitleBarBase):
     def _emit_sidebar_hover(self, on: bool) -> None:
         """侧栏开关按钮 hover 状态变化：True=进入 False=离开"""
         self.sidebar_hover_changed.emit(bool(on))
+
+    def set_workbench_expanded(self, expanded: bool) -> None:
+        action = "收起当前会话的工作台" if expanded else "展开当前会话的工作台"
+        self._workbench_btn.setAccessibleName(action)
+        self._workbench_btn.setToolTip(action if expanded else f"{action}（悬停可预览）")
 
     def _emit_workbench_hover(self, on: bool) -> None:
         """工作台开关按钮 hover 状态变化：True=进入 False=离开"""
