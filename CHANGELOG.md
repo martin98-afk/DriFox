@@ -1,6 +1,65 @@
 ## 未发布
 
-- 修复切换会话标签时内容区闪白的问题。淡出过程中会保留页面的透明区域，主题背景图持续可见。
+
+## [v0.7.8] - 2026-11-29
+
+自 v0.7.7 以来的变更 | 提交数：58 · 文件变更：320 · +19468/-6312 | 贡献者：dingma, drifox-bot, martin98-afk
+
+### ✨ 新功能 (New Features)
+
+- **工作台终端插件** (`plugins/terminal/`): 内置终端，工作台「终端」页签或 `/terminal` 打开，首个终端从项目工作目录启动（Windows 优先 PowerShell 7，其次 Windows PowerShell / cmd；macOS/Linux 用 `$SHELL`）。多终端并存，各自保留当前目录、环境变量与滚动记录；右键复制粘贴、点右侧轨道跳转历史、切页签或收起工作台不中断命令；shell 名称可展开会话菜单；页面与 xterm.js 5.3.0 / fit 0.8.0 离线随包（MIT 许可附于 `web/vendor/`）。
+- **回合快照与回合变更** (`app/core/tools/turn_snapshot.py` · `plugins/worktree-manager/ui/turn_changes.py`): 用独立 git index 记录每个回合的工作树改动，工作目录卡新增「回合变更」入口，可预览并恢复选中文件。
+- **差异审阅页** (`app/widgets/diff_review_tab.py` · `app/utils/diff_review_html.py`): 聊天会话内的临时差异审阅页，草稿与会话切换时正确回收。
+- **Agent Trace 输入检查器** (`plugins/agent_trace/ui/request_inspector.py` · `field_inspector.py` · `inspector_tabs.py`): 发送前查看模型输入的目录与字段正文；三套 transport 增加 `supports_input_capture`，经 `request_observer` 上报请求数据。
+- **单轮 CLI** (`app/cli_oneshot.py` · `app/cli.py`): 复用桌面聊天引擎的工具与会话格式，支持 `--output-schema` 做 JSON Schema 校验。
+- **项目托盘** (`app/widgets/project_tray.py` · `app/widgets/render/web_skeleton.py`): 空会话输入框上沿的项目/分支栏，支持过滤与面板展开；标题栏、输入卡与托盘改由同一套布局管理。
+- **点击焦点守卫** (`app/utils/click_focus_guard.py`): 统一接管按钮的鼠标焦点（FocusIn 释放鼠标焦点、保留 Tab 焦点），不再逐控件打补丁。
+- **Windows 文件访问权限** (`app/widgets/cards/settings/security_center_card.py` · `app/tools/sandbox.py`): 安全中心新增内置文件工具写入权限（只读 / 仅工作区可写 / 当前用户权限）；沙箱在注册表读取失败时改为拒绝操作。
+- **团队任务板** (`plugins/team-board/ui/board.py`): 表格与详情合并为一张圆角卡片，详情默认折叠、双击行展开、可关闭；视口透明让半透明底板透出；细滚动条悬停加粗，Shift+滚轮 / 横向滚轮平移泳道；泳道配色统一、隐藏窗口 id、邮件历史自动加载、刷新后保留横向滚动；任务状态筛选右对齐。
+
+### 🐛 问题修复 (Bug Fixes)
+
+- **切换会话标签闪白** (`app/main_widget.py` · `app/widgets/anim_background.py`): 淡出过程保留页面透明区域，主题背景图持续可见。
+- **安全中心标签配色** (`app/widgets/cards/settings/security_center_card.py`): `sciTitle` / `sciEntry` / `sciHint` 配色提到卡级 QSS，进程限额三行与审批四行不再依赖行容器逐个套 `_row_qss`；此前深色主题下这些标签是黑字，几乎不可读。
+- **附件与正文之间多一截空白** (`app/widgets/flow_layout.py`): `sizeHint` 宽度改为上次布局宽度，与按该宽度算出的高度自洽。此前上报「最宽单项」，外层 `QWidget::sizeHint` 用窄宽重算 `heightForWidth`，每多一个附件就算成多一行。
+- **附件栏闪烁** (`app/main_widget.py` · `app/widgets/bottom_input_area.py`): 附件栏改为增量渲染，已有 chip 是目标序列前缀时只追加尾部；超过渲染上限后复用同一枚溢出 chip 就地 `set_counts`，不再每次全删全建。
+- **长会话滚动白块** (`app/widgets/history_span.py` · `message_card.py` · `card_viewers.py`): 滑块经过未挂载消息时直接绘制视口内文字摘录；摘录背景与字体随即时状态更新，切换 web 内容后正确还原。
+- **WebView 复用闪烁** (`app/widgets/message_card.py` · WebViewPool): 释放前先隐藏 viewer，空闲超时延长到 180 秒并清理过期实例。
+- **终端首屏 fit** (`plugins/terminal/ui/page.py` · `web/terminal.js`): 按含内边距的内容盒计算网格，替代 FitAddon；`ResizeObserver` 的 fit 去抖，拖动分隔条不再反复回流。
+- **工具结果持久化** (`ToolResultPersister`): 命令失败时按阈值记日志并生成预览，不再静默丢弃。
+- **分享历史重复加载** (`plugins/share-history/ui/cards.py`): `records.json` 加签名比对，避免无谓重载。
+
+### ⚡ 性能优化 (Performance)
+
+- **历史首屏** (`app/main_widget.py` · `HistoryManager`): `get_user_round_ranges` / `group_messages_for_display` 合并快路径，显示会话时复用已备好的历史快照；滚动条按 damage 局部坐标绘制，避免巨大 damage rect。
+- **历史恢复批处理** (`app/widgets/ui_helpers.py` · `RestoredHistoryBatches`): 历史消息分批恢复，减少一次性构建开销。
+- **主题检测与批量 JSON** (`app/widgets/ui_helpers.py` · `CodeWebViewer`): 主题探测与 JSON 批处理合并到一次扫描。
+- **动画背景** (`app/widgets/anim_background.py`): 只拷贝必要像素，显隐切换时立即停止预取。
+- **diff 统计后台化**：统计移出主线程，退出时清理 WebViewPool。
+- **模型目录同步**：滚动期间降低内存占用与 HTTP 响应开销。
+- 新增 `benchmarks/bench_tool_exec.py`、`tests/ui/test_history_first_paint.py`、`tests/ui/test_history_idle_cpu.py`、`tests/ui/test_scroll_frame_pacing.py` 与 `docs/perf/perf-ledger.md` 基线。
+
+### ♻️ 代码重构 (Refactoring)
+
+- **消息布局** (`app/widgets/modules/chat_area_module.py` · `ChatMessageLayout`): 消息与输入区布局契约统一。
+- **文件工具** (`plugins/system-core/tools/file_tools.py` · `plugins/assistant_hub/tools/tool_search_tools.py`): `list` / `glob` 支持 offset/limit 分页，`webfetch` 支持页面缓存与 offset 续读，工具检索同步优化。
+- **输入区容器** (`app/widgets/project_tray.py` · `ComposerTray`): 项目、队列消息与撤销提示收进同一容器；队列消息卡改用滚动区，撤销删除卡交互对齐。
+- **标题栏与工作台** (`app/widgets/`): 标题栏会话栏改为 QWidget；`WorkbenchPanel.open_card_tab` 支持自定义页签关闭回调。
+- **Web 骨架** (`app/widgets/render/web_skeleton.py`): 骨架脚本随模板缓存与使用它的页面共用生命周期。
+- **沙箱与 CLI** (`app/tools/sandbox.py` · `app/cli.py`): 错误处理与提示统一。
+
+### 📚 文档 (Documentation)
+
+- **drifox-help 技能** (`plugins/system-skills/skills/drifox-help/`): 新增 SKILL 正文与 cli / customization / harness / mcp / models / sessions / teams 七篇参考。
+- **drifox-dev 技能** (`plugins/system-skills/skills/drifox-dev/`): 新增窗口调试指南与 `scripts/record_ui.py` 帧采集脚本。
+- **插件开发文档** (`docs/plugins/coding-tools.md`): 新增编码类工具接入说明。
+
+### 🔧 其他 (Chores & Build)
+
+- 构建：新增 `Drifox-release.spec` 发行打包 spec。
+- 依赖：msgspec 0.23.0、jsonschema 进包。
+- 测试：新增 schema 角色裁剪、团队邮件裁剪、token 用量缓存字段、工具结果硬上限、`glob` 多模式去重、diff 审阅页生命周期、终端工作台、欢迎页布局、点击焦点守卫、FlowLayout 尺寸自洽等用例。
+- 插件市场索引自动重生成（`marketplace.json`，CI）。
 
 ## [v0.7.7] - 2026-11-28 (重新发布 #7)
 
