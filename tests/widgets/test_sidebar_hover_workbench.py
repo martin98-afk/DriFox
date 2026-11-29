@@ -395,3 +395,43 @@ def test_reopen_and_rapid_switch_use_latest_page_choice(tm_window, add_chat, qtb
     qtbot.wait(_SLIDE_MS)
     assert panel.current_tab_id() == "first"
     assert tm_window.get_current_window()._workbench_tab_memory == "first"
+
+
+def test_workbench_drag_width_follows_conversation(tm_window, add_chat, qtbot):
+    from app.widgets.workbench_panel import PANEL_WIDTH_DEFAULT
+
+    a = add_chat("A")
+    tm_window.set_workbench_visible(True, animate=False, persist=True)
+    splitter = tm_window._splitter
+
+    tm_window.resize(1550, 850)  # showEvent 已应用启动几何，再设置宽窗口
+    qtbot.waitUntil(lambda: splitter.width() > 1400)
+
+    def drag_to(width):
+        index = splitter.indexOf(tm_window._workbench_frame)
+        splitter.moveSplitter(splitter.contentsRect().width() - splitter.handleWidth() - width, index)
+        return splitter.sizes()[index]
+
+    wide = drag_to(690)
+    assert a._workbench_width_memory == wide
+    b = add_chat("B")
+    assert abs(splitter.sizes()[2] - (PANEL_WIDTH_DEFAULT + 14)) <= 1
+    narrow = drag_to(365)
+    assert wide - narrow > 300
+    select = tm_window._tab_panel.set_active_index
+    for idx, chat, width in [(0, a, wide), (1, b, narrow), (0, a, wide)]:
+        select(idx)
+        assert abs(splitter.sizes()[2] - width) <= 1
+        assert abs(chat._workbench_width_memory - width) <= 1
+
+    tm_window.resize(1000, 800)
+    qtbot.waitUntil(lambda: tm_window.is_workbench_visible() and splitter.sizes()[2] < 600)
+    assert abs(a._workbench_width_memory - wide) <= 1
+    tm_window.resize(1500, 800)
+    qtbot.waitUntil(lambda: abs(splitter.sizes()[2] - wide) <= 1)
+
+    tm_window.set_workbench_visible(False, animate=False)
+    tm_window._wb_preview_enter()
+    assert tm_window._wb_overlay._target_w == a._workbench_width_memory
+    tm_window.set_workbench_visible(True, animate=False)
+    assert abs(splitter.sizes()[2] - wide) <= 1

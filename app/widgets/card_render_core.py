@@ -3877,7 +3877,9 @@ _SKELETON_CACHE_MAX = 48
 # 逐条 animation-delay 内联；列表项插入即定态）。CSS 资产变更，旧骨架缓存须失效。
 # +1（v111）：简洁模式/原始模式的工具与思考折叠框，展开后的内容区
 # （.tool-expanded-content / .think-content）补浅色底与圆角，标题行保持透明。
-_SKELETON_CACHE_VERSION = 111
+# +1（v112）：简洁模式展开后的分组栏（.dfx-group-body）整体补浅底与圆角，
+# 组内思考行改透明避免叠第二层底；分组标题行（.dfx-group-button）保持透明。
+_SKELETON_CACHE_VERSION = 112
 
 
 def _js_literal(value) -> str:

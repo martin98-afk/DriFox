@@ -35,3 +35,4 @@ def test_workbench_drag_after_hover_preview(ui_app, qtbot):
     finally:
         qtbot.mouseRelease(h, Qt.LeftButton)
     assert not mw._sidebar_drag_live
+    assert mw._workbench_width_memory == tm._splitter.sizes()[2]

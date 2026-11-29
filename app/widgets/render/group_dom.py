@@ -1,6 +1,11 @@
 """就地插入标题，不包裹或重建 patchBlocks 的子节点。"""
 GROUP_CSS = """
 .dfx-group-body, .dfx-group-items { display:flow-root; }
+/* 展开后的整条栏补浅底：标题行保持透明，只有真正展开出来的这块内容带底色，
+   与正文区分（原先容器全透明，工具/思考行看着和正文连成一片）。 */
+.dfx-group-body { background:rgba(127,127,127,.08); border-radius:6px; }
+/* 组内思考行原本自带 0.03 底，叠在分组底上会比其他行深一档；统一交给容器底色。 */
+.dfx-group-body .think-compact { background:transparent; }
 .dfx-group-body[data-live] { max-height:264px; overflow-y:auto; overflow-anchor:none; }
 .dfx-group-body[data-group-hidden] { display:none !important; }
 body.dfx-grouped #tool-section { display:none !important; }

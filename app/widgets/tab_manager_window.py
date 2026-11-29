@@ -1501,7 +1501,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # （child 盖不住 / WA_NativeWindow 吞主窗口边缘 resize / Tool 窗口跟随延迟）。
         # 嵌入式与对话区并列不重叠，从根上无遮挡，也不需要任何 HWND 技巧。
         from app.widgets.workbench_panel import (
-            PANEL_WIDTH_DEFAULT,
             PANEL_WIDTH_MAX,
             PANEL_WIDTH_MIN,
             WorkbenchPanel,
@@ -1542,8 +1541,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._splitter.addWidget(self._workbench_frame)
         self._bind_workbench_splitter_handle()
         self._splitter.setStretchFactor(2, 0)
-        # 初始宽度（隐藏态不占空间，展开时生效）
-        self._workbench_frame_w = PANEL_WIDTH_DEFAULT + 14
 
         # ── 侧边栏 hover 悬浮预览（见 sidebar_hover_preview）──
         # 标题栏 workbench 按钮 hover → 控制器 → 浮层 fade_in/out；
@@ -1866,6 +1863,21 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except Exception:
             pass
 
+    def _workbench_preferred_width(self) -> int:
+        from app.widgets.workbench_panel import PANEL_WIDTH_DEFAULT
+
+        return getattr(self.get_current_window(), "_workbench_width_memory", PANEL_WIDTH_DEFAULT + 14)
+
+    def _workbench_target_width(self) -> int:
+        """窄窗口临时压缩工作台，同时保留会话记住的拖拽宽度。"""
+        from app.widgets.workbench_panel import PANEL_WIDTH_MIN
+
+        target = min(self._workbench_preferred_width(), self._workbench_frame.maximumWidth())
+        sizes = self._splitter.sizes()
+        if self.isVisible() and sizes and sum(sizes) > 0:
+            target = min(target, sum(sizes) - sizes[0] - _MIN_CHAT_WIDTH)
+        return max(PANEL_WIDTH_MIN + 14, target)
+
     def _set_wb_width_now(self, w: int) -> None:
         """无动画直接落位工作台窗格宽度（per-tab 显隐瞬切路径专用）
 
@@ -1875,7 +1887,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return
         try:
             sizes = self._splitter.sizes()
-            if len(sizes) < 3:
+            if len(sizes) < 3 or sizes[2] == w:
                 return
             wb = max(0, min(int(w), frame.maximumWidth()))
             total = sum(sizes)
@@ -2002,7 +2014,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
         ★ 全程不调 set_workbench_visible：预览是浮层盖在**已稳定**的对话区上，
         frame 关闭态在 splitter 里本就 0 宽、摘出后 chatFrame 仍占满不 resize，
-        也就不切 chatFrame margin、不写 _workbench_frame_w → 消除消息卡闪 + 宽度重置。
+        也就不切 chatFrame margin、不写会话宽度记忆 → 消除消息卡闪 + 宽度重置。
         """
         from app.widgets.workbench_panel import PANEL_WIDTH_MIN
 
@@ -2010,7 +2022,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         panel = self.workbench_panel
         self._wb_in_preview = True
         self._wb_visible_target = False  # 预览≠打开：is_workbench_visible() 保持 False，不污染
-        w = int(getattr(self, "_workbench_frame_w", PANEL_WIDTH_MIN + 14))
+        w = self._workbench_preferred_width()
         frame.setParent(self._wb_overlay)
         self._wb_overlay.set_content(frame)
         # ★ reparent 后 frame 脱离本窗口 QSS 作用域，#workbenchFrame 规则失效
@@ -2020,7 +2032,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         panel.set_panel_visible(True)
         panel.setMinimumWidth(0)  # 滑入期放开下限，避免 panel 最小宽顶住浮层展开
         panel.setUpdatesEnabled(False)  # 滑入期冻结内容重绘（对齐嵌入展开"先滑后显"观感）
-        target = max(w, PANEL_WIDTH_MIN + 14)
+        target = min(w, self.width())
 
         def _shown() -> None:
             panel.setUpdatesEnabled(True)
@@ -2032,8 +2044,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     def _wb_preview_leave(self) -> None:
         """控制器 on_leave：浮层滑出后把 frame 以 0 宽 hide 回挂 splitter 第三窗格。
 
-        非点击路径不复用 set_workbench_visible(False)——那会把 reparent 残值写进
-        _workbench_frame_w（宽度重置）并切 chatFrame margin（消息闪）。回挂后 frame
+        非点击路径不复用 set_workbench_visible(False)——那会切 chatFrame margin（消息闪）。回挂后 frame
         保持隐藏 0 宽，chatFrame 宽度自始至终不变。仅点击转常驻才走嵌入展开动画。
         """
         if self._wb_in_preview:
@@ -2114,7 +2125,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             # frame.show() 不会连带显示它）
             panel.set_panel_visible(visible)
             return
-        from app.widgets.workbench_panel import PANEL_WIDTH_DEFAULT, PANEL_WIDTH_MIN
+        from app.widgets.workbench_panel import PANEL_WIDTH_MIN
 
         if animate and cur is not None and hasattr(cur, "_guard_workbench_relayout"):
             cur._guard_workbench_relayout()
@@ -2144,9 +2155,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             self._set_chat_frame_wb_hidden(False)
             # 动画期间放开最小宽度约束，QSplitter 才允许窗格拉到中间值
             frame.setMinimumWidth(0)
-            target_w = max(0, min(getattr(self, "_workbench_frame_w", PANEL_WIDTH_DEFAULT + 14), frame.maximumWidth()))
-            if self.isVisible() and sizes and sum(sizes) > 0:
-                target_w = min(target_w, max(PANEL_WIDTH_MIN + 14, sum(sizes) - sizes[0] - _MIN_CHAT_WIDTH))
+            target_w = self._workbench_target_width()
             if animate:
                 # ★ 动画期冻结工作台内容渲染：新暴露区域显示背景色（空面板展开），
                 # 内部页（历史列表/树等大量子控件）不再逐帧重绘重排 —— 开关卡顿主因。
@@ -2178,8 +2187,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 self._set_wb_width_now(target_w)
                 self.refresh_workbench()
         else:
-            if start_w > 0 and not animating and not self._wb_collapsed_by_squeeze:
-                self._workbench_frame_w = start_w
             frame.setMinimumWidth(0)
             if animate:
                 # ★ 收起同样冻结内容渲染：面板显示最后一帧静态内容被逐渐裁剪，
@@ -5178,6 +5185,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         """
         if not hasattr(self, "_tab_panel") or not hasattr(self, "_splitter"):
             return
+        if index > 0 and self._splitter.widget(index) is getattr(self, "_workbench_frame", None):
+            # Qt 仅在移动把手时发 splitterMoved，动画及布局 setSizes 不写记忆。
+            cur = self.get_current_window()
+            if cur is not None and self.is_workbench_visible():
+                cur._workbench_width_memory = self._splitter.sizes()[index]
+            return
         # ★ 门控按「把手位置」判定，不硬编码 index：splitterMoved 上报的 index
         #   是**被移动把手右侧**窗格索引（实测 [tabFrame|chatFrame] 两窗格时
         #   左把手 index=1）。旧实现写 index != 0 直接 return，导致本条路径
@@ -5905,6 +5918,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 ):
                     self._apply_workbench_visible(visible, animate=False)
                 elif visible:
+                    self._set_wb_width_now(self._workbench_target_width())
                     QTimer.singleShot(0, lambda: self.refresh_workbench() if seq == self._tab_switch_seq else None)
             # 切页完成：下一事件循环恢复切前左栏宽度并解除折叠抑制（等
             # QSplitter 重分配与工作台瞬切落位稳定后统一还原）
@@ -7495,8 +7509,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 侧边栏误折叠（折叠后窗口总宽不增反减，自动展开条件永不满足）。
         if hasattr(self, "_tab_panel"):
             self._tab_panel.set_auto_collapse_suppressed(False)
-        if self.is_workbench_visible() and not self._workbench_fits():
-            self._collapse_workbench_by_squeeze()
+        if self.is_workbench_visible():
+            if not self._workbench_fits():
+                self._collapse_workbench_by_squeeze()
+            elif self._wb_anim is None or self._wb_anim.state() != QVariantAnimation.Running:
+                self._set_wb_width_now(self._workbench_target_width())
         if not self._evaluate_squeeze_collapse():
             # 窗口 resize 结束：若左面板因挤压已自动折叠且空间已恢复，自动展开
             self._maybe_auto_expand_after_squeeze()
