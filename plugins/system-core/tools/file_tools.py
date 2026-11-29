@@ -885,10 +885,23 @@ _LIST_SCHEMA = {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "目录路径", "default": "."},
+                "offset": {"type": "integer", "minimum": 0, "description": "跳过条数，续页用 next_offset"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "每页条数，默认 100"},
             },
         },
     },
 }
+
+
+def _path_page(entries, label, kwargs):
+    offset = int(kwargs.get("offset", 0))
+    limit = int(kwargs.get("limit", 100))
+    if offset < 0 or not 1 <= limit <= 500:
+        return ToolResult(False, error="offset ≥ 0，limit 范围为 1–500")
+    page = list(islice(entries, offset, offset + limit + 1))
+    more = len(page) > limit
+    marker = f"next_offset={offset + limit}" if more else "has_more=false"
+    return ToolResult(True, content="\n".join([f"{label} ({marker})", *page[:limit]]))
 
 
 def _list_impl(tool_ctx, **kwargs):
@@ -901,12 +914,9 @@ def _list_impl(tool_ctx, **kwargs):
         if not target.is_dir():
             return ToolResult(False, error=f"Not a directory: {path}")
         display = _display_path(workdir, target, path)
-        items = sorted(target.iterdir(), key=lambda p: (p.is_file(), p.name.lower()))
-        lines = []
-        for item in items:
-            marker = "[DIR] " if item.is_dir() else ""
-            lines.append(f"{marker}{item.name}")
-        return ToolResult(True, content=f"目录: {display}\n" + "\n".join(lines))
+        items = sorted(target.iterdir(), key=lambda p: (p.is_file(), p.name.casefold(), p.name))
+        entries = (("[DIR] " if p.is_dir() else "") + p.name for p in items)
+        return _path_page(entries, f"目录: {display}", kwargs)
     except Exception as e:
         return ToolResult(False, error=f"List error: {str(e)}")
 
@@ -923,11 +933,53 @@ _GLOB_SCHEMA = {
             "properties": {
                 "pattern": {"type": "string", "description": "匹配模式，如 *.py、src/**/*.ts"},
                 "path": {"type": "string", "description": "搜索起始路径 (默认当前目录)", "default": "."},
+                "offset": {"type": "integer", "minimum": 0, "description": "跳过条数，续页用 next_offset"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "每页条数，默认 100"},
             },
             "required": ["pattern"],
         },
     },
 }
+
+
+def _glob_paths(root: Path, pattern: str):
+    """按路径段遍历，排除目录在进入前剪枝；同一路径只返回一次。"""
+    pat = Path(pattern.replace("\\", "/"))
+    if pat.is_absolute():
+        try:
+            pat = pat.relative_to(root)
+        except ValueError:
+            return
+    parts = pat.parts
+    dirs_only = pattern.endswith(("/", "\\\\"))
+    if not parts or ".." in parts:
+        return
+    seen = set()
+
+    def visit(folder, index):
+        state = (folder, index)
+        if state in seen:
+            return
+        seen.add(state)
+        part = parts[index]
+        last = index + 1 == len(parts)
+        if part == "**" and not last:
+            yield from visit(folder, index + 1)
+        try:
+            entries = sorted(folder.iterdir(), key=lambda p: (p.name.casefold(), p.name))
+        except OSError:
+            return
+        for entry in entries:
+            if _excluded_dir(entry.name, _GREP_EXCLUDE_DIRS) or (entry.name.startswith(".") and not part.startswith(".")):
+                continue
+            if not fnmatch.fnmatch(entry.name, part):
+                continue
+            if last and (not dirs_only or entry.is_dir()):
+                yield entry
+            if (not last or part == "**") and entry.is_dir() and not entry.is_symlink() and not entry.is_junction():
+                yield from visit(entry, index if part == "**" else index + 1)
+
+    yield from visit(root, 0)
 
 
 def _glob_impl(tool_ctx, **kwargs):
@@ -940,34 +992,11 @@ def _glob_impl(tool_ctx, **kwargs):
             return ToolResult(False, error=f"Path not found: {path}")
         if not search_path.is_dir():
             return ToolResult(False, error=f"Not a directory: {path}")
-        # 标准 glob 语义（glob.glob recursive=True）：
-        # - '*' 只匹配单个目录层级（不跨路径分隔符）
-        # - '**' 匹配零或多个目录层级（recursive=True 时）
-        # - '?' 匹配单字符
-        # - Windows 反斜杠模式（sub\*.txt）兼容：转正斜杠
-        import glob as _std_glob
-
-        norm_pattern = pattern.replace("\\", "/")
-        full_pattern = str(search_path / norm_pattern)
-        raw_matches = _std_glob.iglob(full_pattern, recursive=True)
-        matches = []
-        for fp_str in raw_matches:
-            fp = Path(fp_str)
-            try:
-                rel = fp.relative_to(search_path)
-            except ValueError:
-                continue
-            # 排除目录过滤（逐级检查相对路径）
-            if any(_excluded_dir(part, _GREP_EXCLUDE_DIRS) for part in rel.parts[:-1]):
-                continue
-            if _excluded_dir(fp.name, _GREP_EXCLUDE_DIRS):
-                continue
-            matches.append(fp_str.replace("\\", "/"))
-            if len(matches) >= 100:
-                break
-        if not matches:
+        paths = (_display_path(workdir, p, str(p)).replace("\\", "/") for p in _glob_paths(search_path, pattern))
+        page = _path_page(paths, "匹配路径:", kwargs)
+        if page.success and "\n" not in page.content and not kwargs.get("offset"):
             return ToolResult(True, content=f"未找到匹配: {pattern}")
-        return ToolResult(True, content=f"找到 {len(matches)} 个文件:\n" + "\n".join(matches))
+        return page
     except Exception as e:
         return ToolResult(False, error=f"Glob error: {str(e)}")
 
@@ -982,7 +1011,8 @@ _SCAN_REPO_SCHEMA = {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "扫描路径"},
-                "max_depth": {"type": "integer", "description": "最大扫描深度"},
+                "max_depth": {"type": "integer", "minimum": 0, "maximum": 32, "description": "深度，根为 0，默认 2"},
+                "max_entries": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "总条数，默认 150"},
             },
         },
     },
@@ -992,51 +1022,39 @@ _SCAN_REPO_SCHEMA = {
 def _scan_repo_impl(tool_ctx, **kwargs):
     workdir = Path(tool_ctx["workdir"]) if tool_ctx.get("workdir") else None
     path = kwargs.get("path") or ""
-    max_depth = int(kwargs.get("max_depth") or 2)
     try:
         target = _resolve(workdir, path) if path else (workdir or Path.cwd())
         if not target.exists():
             return ToolResult(False, error=f"Path not found: {target}")
         display = _display_path(workdir, target, path or str(target))
 
-        def _walk(dirp: Path, depth: int):
-            """返回 (dirs, files) 摘要"""
-            dirs, files = [], []
+        if not target.is_dir():
+            return ToolResult(False, error=f"Not a directory: {path}")
+        depth_limit = int(kwargs.get("max_depth", 2))
+        budget = int(kwargs.get("max_entries", 150))
+        if not 0 <= depth_limit <= 32 or not 1 <= budget <= 1000:
+            return ToolResult(False, error="max_depth 范围为 0–32，max_entries 范围为 1–1000")
+        # 广度优先，先展示根层；限制整个扫描的返回量。
+        pending = deque([(target, 0)])
+        lines = [f"# {display}"]
+        while pending:
+            folder, depth = pending.popleft()
+            if depth == depth_limit:
+                continue
             try:
-                entries = sorted(dirp.iterdir(), key=lambda p: p.name.lower())
+                entries = sorted(folder.iterdir(), key=lambda p: (p.name.casefold(), p.name))
             except OSError:
-                return dirs, files
+                continue
             for entry in entries:
-                if entry.is_dir():
-                    if not _excluded_dir(entry.name, _SCAN_EXCLUDE_DIRS):
-                        dirs.append(entry)
-                else:
-                    files.append(entry)
-            return dirs, files
-
-        dirs, files = _walk(target, 0)
-        lines = [f"# {display}", ""]
-        if dirs:
-            lines.append("## 目录")
-            for d in dirs:
-                lines.append(f"- {d.name}/")
-                if max_depth > 1:
-                    sub_dirs, sub_files = _walk(d, 1)
-                    for sd in sub_dirs[:30]:
-                        lines.append(f"  - {sd.name}/")
-                    if len(sub_dirs) > 30:
-                        lines.append(f"  - ... 等 {len(sub_dirs)} 个子目录")
-        lines.append("")
-        if files:
-            lines.append(f"## 文件 ({len(files)})")
-            for f in files[:100]:
-                try:
-                    size = f.stat().st_size
-                except OSError:
-                    size = 0
-                lines.append(f"- {f.name} ({size} B)")
-            if len(files) > 100:
-                lines.append(f"- ... 等 {len(files)} 个文件")
+                directory = entry.is_dir()
+                if directory and _excluded_dir(entry.name, _SCAN_EXCLUDE_DIRS):
+                    continue
+                if len(lines) > budget:
+                    lines.append("… 达到 max_entries，请指定子目录继续扫描")
+                    return ToolResult(True, content="\n".join(lines))
+                lines.append(entry.relative_to(target).as_posix() + ("/" if directory else ""))
+                if directory and depth + 1 < depth_limit and not entry.is_symlink() and not entry.is_junction():
+                    pending.append((entry, depth + 1))
         return ToolResult(True, content="\n".join(lines))
     except Exception as e:
         return ToolResult(False, error=f"ScanRepo error: {str(e)}")

@@ -228,3 +228,20 @@ def test_offline_service_is_discoverable_without_connecting(monkeypatch):
     out = m._search_impl(tool_ctx={"services": {"mcp": mcp}}, queries=["wiki search"])
     assert "team-wiki" in out.content and "mcp_manage" in out.content
     assert "crm" not in out.content and "Parameters:" not in out.content
+
+
+def test_search_preserves_complete_best_definition_and_large_exact_lookup(monkeypatch):
+    import json
+    _setup_registry(monkeypatch, [])
+    schemas = [_schema("mcp__wiki__" + n, "wiki docs " + n,
+                       {"type": "object", "properties": {"entry": {"description": n * 150}}}) for n in ["find", "list"]]
+    ctx = {"services": {"mcp": _FakeMcp(schemas)}}
+    compact = m._search_impl(ctx, queries=["wiki"]).content
+    assert compact.count("Parameters:") == 1 and "## mcp__wiki__list" in compact
+    params = json.loads(compact.split("```json\n")[1].split("\n```")[0])
+    assert params == schemas[0]["function"]["parameters"]
+    monkeypatch.setattr(m, "_MAX_OUTPUT_CHARS", 200)
+    deferred = m._search_impl(ctx, tool_names=[s["function"]["name"] for s in schemas]).content
+    assert "```" not in deferred and all(s["function"]["name"] in deferred for s in schemas)
+    exact = m._search_impl(ctx, tool_names=["mcp__wiki__find"]).content
+    assert json.loads(exact.split("```json\n")[1].split("\n```")[0]) == params

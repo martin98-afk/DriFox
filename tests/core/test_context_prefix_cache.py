@@ -111,3 +111,29 @@ def test_legacy_json_keeps_first_sent_representation(pipeline, responses):
         actual = serializer.serialize(projected.messages[:1], ctx)
         assert orjson.dumps(actual.messages) == orjson.dumps(expected.messages)
         assert orjson.dumps(actual.input_items) == orjson.dumps(expected.input_items)
+
+
+def test_failed_command_offloads_and_remains_actionable(pipeline, tmp_path):
+    terminal = import_module("plugins.system-core.tools.terminal_tools")
+    content = "[Error] Command exited with code 7:\n" + "step complete\n" * 420
+    content += "E   AssertionError: expected 2 got 3\n" + "more output\n" * 50 + "FAILED test_total"
+    raw = {**tool_message(content), "name": "bash", "success": False}
+    item = pipeline.ingest_tool_results([raw], {}, "failed-shell")[0]
+    path, = (tmp_path / "projects" / "failed-shell" / "tool-results").glob("*.txt")
+    assert path.read_text(encoding="utf-8") == content
+    assert item["success"] is False and str(path) in item["content"]
+    assert "AssertionError: expected 2 got 3" in item["content"] and "FAILED test_total" in item["content"]
+    assert "exit 7," in terminal._summarize_bash("bash", {}, item["content"])
+    assert pipeline.ingest_tool_results([raw], {}, "failed-shell")[0]["content"] == item["content"]
+
+
+def test_shell_process_status_beats_command_output(tmp_path):
+    import sys
+    terminal = import_module("plugins.system-core.tools.terminal_tools")
+    ctx = {"workdir": str(tmp_path)}
+    for code in (0, 7):
+        script = tmp_path / "run.py"
+        script.write_bytes(f'print(\'{{"exit_code": 42}}\')\nraise SystemExit({code})\n'.encode())
+        result = terminal._bash_impl(ctx, command=f'"{sys.executable}" "{script}"')
+        assert result.success == (code == 0) and result.data == {"exit_code": code}
+        assert f"exit {code}," in terminal._summarize_bash("bash", {}, str(result))

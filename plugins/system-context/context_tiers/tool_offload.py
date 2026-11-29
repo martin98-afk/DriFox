@@ -51,6 +51,9 @@ class ToolOffloadTier:
         # 能力面在循环外取一次：_tool_api 每次都要经能力池 + 调用方插件名
         # 推断，按条调用时长会话累积成主线程数百 ms 阻塞。
         api = _tool_api("read")
+        from app.core.tools.tool_result_persister import is_command_failure
+
+        error_threshold = cfg_int("command_error_threshold", 4000)
         acc = 0
         for r in view.messages:
             if r.get("_context_ingested") or self._skip(r.get("name", ""), skip, api):
@@ -59,7 +62,7 @@ class ToolOffloadTier:
             if not isinstance(c, str):
                 c = str(c) if c is not None else ""
             acc += len(c)
-            if len(c) > single:
+            if len(c) > (error_threshold if is_command_failure(r) else single):
                 return True
         return acc > total
 
@@ -78,7 +81,8 @@ class ToolOffloadTier:
         ]
         batch = [dict(results[i]) for i in indices]
         processed, stats = ToolResultPersister(view.session_id).process(
-            batch, single_threshold=single, total_threshold=total
+            batch, single_threshold=single, total_threshold=total,
+            command_error_threshold=cfg_int("command_error_threshold", 4000),
         )
         for i, msg in zip(indices, processed):
             results[i] = msg

@@ -184,7 +184,7 @@ def _format_entry(schema: dict) -> list:
     lines = [f"## {fn.get('name', '?')}", (fn.get("description") or "（无描述）").strip()]
     params = fn.get("parameters")
     if params:
-        lines += ["", "Parameters:", "```json", json.dumps(params, ensure_ascii=False, indent=2), "```"]
+        lines += ["", "Parameters:", "```json", json.dumps(params, ensure_ascii=False, separators=(",", ":")), "```"]
     return lines
 
 
@@ -287,6 +287,7 @@ def _search_impl(tool_ctx=None, **kw):
             else:
                 candidates.append(name)
 
+    detail_count = len(results)
     # 关键词搜索
     if queries:
         scored = sorted(_search_registry(queries) + _search_mcp(mcp_schemas, queries), key=lambda item: -item[0])
@@ -299,7 +300,8 @@ def _search_impl(tool_ctx=None, **kw):
             have.add(fname)
             matched.append(schema)
         results.extend(matched[:top_k])
-        candidates.extend(_fname(x) for x in matched[top_k:])
+        if matched:
+            detail_count += 1
 
     if not results:
         return ToolResult(
@@ -308,22 +310,27 @@ def _search_impl(tool_ctx=None, **kw):
             + _offline_hint(services, queries + tool_names),
         )
 
-    lines: list = [
-        f"找到 {len(results)} 个工具（完整定义如下；已列在当前请求中的工具可直接调用，其余用 tool_execute(tool_name=工具名, arguments=参数对象) 中转调用）："
-    ]
-    for schema in results:
-        lines += ["", *_format_entry(schema)]
-    shown = [c for c in candidates if c][:10]
-    if shown:
-        lines += [
-            "",
-            f"其他候选（共 {len(candidates)} 个，可用 tool_names 获取完整定义）：",
-            *[f"- {c}" for c in shown],
-        ]
-    content = "\n".join(lines)
-    if len(content) > _MAX_OUTPUT_CHARS:
-        content = content[:_MAX_OUTPUT_CHARS] + "\n... [输出超长已截断，请用更精确的 queries 或 tool_names 缩小范围]"
-    return ToolResult(True, content=content)
+    header = "已列工具直接调用，其余用 tool_execute。只列名称的候选可用 tool_names 获取完整参数。"
+    sections = [header]
+    used = len(header)
+    deferred = []
+    for index, schema in enumerate(results):
+        fn = schema["function"]
+        name = fn["name"]
+        brief = f"## {name}\n{_brief_desc(fn.get('description', ''))}"
+        entry = "\n".join(_format_entry(schema)) if index < detail_count else brief
+        # 精确单查必须能取回超大定义；多项按完整条目装入，不切断参数 JSON。
+        exact_single = len(tool_names) == 1 and not queries and len(results) == 1
+        if not exact_single and used + len(entry) + 2 > _MAX_OUTPUT_CHARS:
+            deferred.append(name)
+            continue
+        sections.append(entry)
+        used += len(entry) + 2
+    if deferred:
+        sections.append("用 tool_names 单独获取：" + "、".join(deferred[:10]))
+    if candidates:
+        sections.append("未找到：" + "、".join(candidates[:10]))
+    return ToolResult(True, content="\n\n".join(sections))
 
 
 def _resolve_execute(arguments: dict):
@@ -373,7 +380,7 @@ _SCHEMA = {
     "function": {
         "name": _SELF_NAME,
         "description": (
-            "按名称或描述搜工具，返回完整定义(schema)。搜到后用 tool_execute(tool_name, arguments) 调用。"
+            "按精确名取完整参数；关键词搜索展开最佳匹配并简列其他候选。搜到后用 tool_execute(tool_name, arguments) 调用。"
             "需要的能力不在当前工具列表(被权限档位裁剪或 MCP 未列出)时先用它：queries 给中英文关键词，tool_names 给精确名。"
             "任务涉及外部服务时，先按服务名和动作搜索；未命中可查 mcp_manage 查看连接状态。"
             "回答 DriFox 用法或设置问题时，搜索 skill 并加载 drifox-help。mode=list 可列工具名录。"
@@ -384,7 +391,7 @@ _SCHEMA = {
                 "mode": {
                     "type": "string",
                     "enum": ["search", "list"],
-                    "description": "search=按条件搜并返回完整定义(默认)；list=列全部工具名录(分组+名称+一句话描述)",
+                    "description": "search=按名称或关键词查找(默认)；list=列全部工具名录(分组+名称+一句话描述)",
                 },
                 "queries": {
                     "type": "array",
@@ -396,7 +403,7 @@ _SCHEMA = {
                     "items": {"type": "string"},
                     "description": "精确工具名数组(含别名；MCP 用全名 mcp__服务__工具)",
                 },
-                "top_k": {"type": "integer", "description": "返回完整定义的数量上限(默认 5，最大 20)"},
+                "top_k": {"type": "integer", "description": "关键词候选数量上限(默认 5，最大 20)"},
             },
         },
     },
@@ -415,6 +422,7 @@ def register(registry):
         group=GROUP_TOOL_SEARCH,
         description="搜索可用工具并返回完整 schema（含被档位裁剪的与 MCP 工具）",
         aliases=["工具搜索", "搜索工具", "tool search"],
+        metadata={"no_prune": True},
     )
     registry.register(
         "tool_execute",

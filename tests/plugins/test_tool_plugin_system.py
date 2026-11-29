@@ -1710,6 +1710,36 @@ class TestWebFetchTinyFishFallback:
         assert client.post_calls == []
 
 
+    @pytest.mark.parametrize("fmt", ["html", "markdown", "text"])
+    def test_web_pages_reuse_snapshot_and_detect_changed_content(self, monkeypatch, fmt):
+        import re
+
+        mod = self._load()
+        content = "甲乙丙丁戊己"
+        client = self._make_client(
+            post_resp=self._make_resp(payload={"results": [{"text": content}]}),
+            get_resp=self._make_resp(text=content),
+        )
+        monkeypatch.setattr(mod, "_api_key", lambda ctx, name: "tf")
+        monkeypatch.setattr(mod, "_get_client", lambda: client)
+        ctx = {"session_id": "reader"}
+        args = {"url": "https://example.com", "format": fmt, "max_chars": 3}
+        first = mod._webfetch_impl(ctx, **args).content
+        assert "next_offset=3" in first and first.endswith(content[:3])
+        digest = re.search(r"snapshot=([0-9a-f]+)", first).group(1)
+        second = mod._webfetch_impl(ctx, **args, offset=3, snapshot=digest)
+        assert second.content == "[has_more=false]\n" + content[3:]
+        assert len(client.post_calls) + len(client.get_calls) == 1
+        # 模拟快照已淘汰，重新抓取的内容与上次不一致。
+        mod._pages.clear()
+        changed = self._make_client(
+            post_resp=self._make_resp(payload={"results": [{"text": "new"}]}),
+            get_resp=self._make_resp(text="new"),
+        )
+        monkeypatch.setattr(mod, "_get_client", lambda: changed)
+        assert not mod._webfetch_impl(ctx, **args, offset=3, snapshot=digest).success
+
+
 class TestSelfContained:
     """自包含验证：纯逻辑工具 impl 不依赖主程序工具模块"""
 

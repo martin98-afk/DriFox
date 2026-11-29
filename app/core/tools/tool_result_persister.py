@@ -21,6 +21,7 @@
 
 import hashlib
 import json as stdjson
+import re
 import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -38,6 +39,26 @@ from app.utils.utils import get_app_data_dir
 SINGLE_RESULT_THRESHOLD = 50_000  # 单结果 > 50K 字符 -> 持久化
 MESSAGE_TOTAL_THRESHOLD = 200_000  # 单条消息合计 > 200K -> 按大小截断
 PREVIEW_BYTES = 2_000  # 预览字节数
+
+def is_command_failure(result: Dict[str, Any]) -> bool:
+    content = result.get("content")
+    return result.get("success") is False and isinstance(content, str) and content.removeprefix("[Error] ").startswith(
+        "Command exited with code "
+    )
+
+
+def _command_failure_preview(content: str, file_path: str) -> str:
+    lines = content.splitlines()
+    # 末尾通常有测试汇总；首个错误附近通常有断言、具体值或编译器定位。
+    diagnostic = re.compile(r"^(?:E\s+|FAILED\b|ERROR\b|Traceback\b)|\b(?:AssertionError|error CS\d+|error\[E\d+\])", re.I)
+    selected = next((i for i, line in enumerate(lines[1:], 1) if diagnostic.search(line)), None)
+    middle = ""
+    if selected is not None:
+        middle = "\n".join(lines[max(1, selected - 2):selected + 7])[:1100]
+    tail = "\n".join(lines[-12:])[-1000:]
+    excerpt = "\n".join(part for part in (middle if middle not in tail else "", tail) if part)
+    return f"<persisted-output>\n{lines[0]}\n完整日志（用 read 分段读取）：{file_path}\n{excerpt}\n</persisted-output>"
+
 
 def _load_skip_tools() -> frozenset:
     """免落盘工具名单：系统插件 config_schema 声明（主程序不写死工具名）。
@@ -119,6 +140,7 @@ class ToolResultPersister:
         tool_results: List[Dict[str, Any]],
         single_threshold: int = SINGLE_RESULT_THRESHOLD,
         total_threshold: int = MESSAGE_TOTAL_THRESHOLD,
+        command_error_threshold: int | None = None,
     ) -> Tuple[List[Dict[str, Any]], PersistStats]:
         """
         入口: 处理一批 tool_result, 返回 (处理后结果, 统计)
@@ -161,7 +183,8 @@ class ToolResultPersister:
             stats.total_chars_after += content_len
 
             # 跳过规则: 失败结果 / 跳过工具 / 空内容
-            if not r.get("success", True):
+            command_error = command_error_threshold is not None and is_command_failure(r)
+            if not r.get("success", True) and not command_error:
                 stats.kept_count += 1
                 continue
             if name in SKIP_TOOLS:
@@ -177,38 +200,24 @@ class ToolResultPersister:
                 continue
 
             tc_id = r.get("tool_call_id", "")
-            # 已被冻结的 tool_call_id (后续轮次也用同样预览)
-            if tc_id in self._frozen:
-                persisted_path = self._frozen[tc_id]
-                new_content = self._render_persisted_block(
-                    original_len=content_len,
-                    file_path=persisted_path,
-                    preview_text=content,
-                )
-                stats.saved_chars += content_len - len(new_content)
-                r["content"] = new_content
-                stats.total_chars_after = stats.total_chars_after - content_len + len(new_content)
-                stats.persisted_count += 1
-                stats.file_paths.append(persisted_path)
-                continue
-
-            # 单结果超阈值 -> 持久化
-            if content_len > single_threshold:
+            # 已冻结的结果复用路径和预览。
+            threshold = command_error_threshold if command_error else single_threshold
+            if tc_id in self._frozen or (threshold is not None and content_len > threshold):
                 try:
-                    persisted_path = self._persist(r, content)
+                    persisted_path = self._frozen.get(tc_id) or self._persist(r, content)
                 except Exception as e:
                     logger.exception(f"[Persist] 持久化失败, 保留原结果: {e}")
                     stats.kept_count += 1
                     continue
-                new_content = self._render_persisted_block(
-                    original_len=content_len,
-                    file_path=persisted_path,
-                    preview_text=content,
+                new_content = (
+                    _command_failure_preview(content, persisted_path) if command_error
+                    else self._render_persisted_block(content_len, persisted_path, content)
                 )
-                self._frozen[tc_id] = persisted_path
+                if tc_id:
+                    self._frozen[tc_id] = persisted_path
                 stats.saved_chars += content_len - len(new_content)
                 r["content"] = new_content
-                stats.total_chars_after = stats.total_chars_after - content_len + len(new_content)
+                stats.total_chars_after += len(new_content) - content_len
                 stats.persisted_count += 1
                 stats.file_paths.append(persisted_path)
                 continue

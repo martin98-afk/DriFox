@@ -55,7 +55,7 @@ def _get_shell_compressor():
     mod = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(mod)
-        _shell_compressor_module = mod.compress
+        _shell_compressor_module = lambda command, output: mod.compress(command, output, include_stats=False)
         return _shell_compressor_module
     except Exception as e:
         import loguru
@@ -479,8 +479,8 @@ class TerminalTools:
             stderr_bytes = result_holder["stderr"] or b""
 
             # 智能解码（自动选择 UTF-8 或 GBK）
-            stdout = _smart_decode(stdout_bytes, command).strip()
-            stderr = _smart_decode(stderr_bytes, command).strip()
+            stdout = _smart_decode(stdout_bytes, command).rstrip("\r\n")
+            stderr = _smart_decode(stderr_bytes, command).rstrip("\r\n")
 
             combined = "\n".join(filter(None, [stdout, stderr]))
 
@@ -492,14 +492,22 @@ class TerminalTools:
                 return ToolResult(
                     False,
                     error=f"Command exited with code {process.returncode}:\n{detail}",
+                    data={"exit_code": process.returncode},
                 )
 
             # Shell 输出压缩（减少 token 消耗）— 压缩模块随工具插件走
             # （plugins/system/tools/_shell_compressor.py，bash 工具实现的一部分）
             compress = _get_shell_compressor()
-            compressed = compress(command, combined if combined else "(command completed with no output)")
-
-            return ToolResult(True, content=compressed)
+            # Git porcelain 的首列空格表示暂存区状态，保留机器可读格式。
+            short_status = re.match(r"^\s*git(?:\.exe)?\s+status\b", command, re.I) and re.search(
+                r"(?:--short|--porcelain|-s)\b", command
+            )
+            if short_status:
+                compressed = combined
+            else:
+                compressed = compress(command, combined) if combined else ""
+            content = "Exit code: 0" + (f"\n{compressed}" if compressed else "")
+            return ToolResult(True, content=content, data={"exit_code": process.returncode})
 
         except Exception as e:
             return ToolResult(False, error=f"Execution error: {str(e)}")
@@ -748,8 +756,21 @@ def _summarize_bash(tool_name, tool_args, tool_content):
     cmd = args.get("command", "")
     if len(cmd) > 80:
         cmd = cmd[:77] + "..."
-    exit_match = _re.search(r'"exit_code"\s*:\s*(-?\d+)', content)
-    exit_code = exit_match.group(1) if exit_match else "?"
+    # 只识别宿主写入的首行，命令输出本身也可能包含 exit_code 字段。
+    status = content.removeprefix("[Error] ")
+    if status.startswith("<persisted-output>\n"):
+        status = status.split("\n", 1)[1].removeprefix("[Error] ")
+    match = _re.match(r"(?:Exit code: |Command exited with code )(-?\d+)\b", status)
+    if not match and status.startswith("{"):
+        try:
+            import json
+            legacy = json.loads(status)
+            code = legacy.get("exit_code") if isinstance(legacy, dict) else None
+        except ValueError:
+            code = None
+    else:
+        code = int(match.group(1)) if match else None
+    exit_code = code if isinstance(code, int) else "?"
     line_count = content.count("\n") + 1 if content.strip() else 0
     # 有自然语言描述时以描述为主，命令作为事实留档（压缩后仍需知道到底跑了什么）
     _desc_mod = _tool_desc_loader()
