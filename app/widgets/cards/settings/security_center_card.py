@@ -264,6 +264,9 @@ class SecurityCenterCard(QWidget):
         self.setStyleSheet(f"""
             QLabel#permissionHeading {{ color: {Colors.TEXT_PRIMARY}; {font_size_css(14)} font-weight: 600; }}
             QLabel#permissionDetail {{ color: {Colors.TEXT_SECONDARY}; {font_size_css(12)} }}
+            QLabel#sciTitle {{ color: {Colors.TEXT_SECONDARY}; background: transparent; {font_size_css(13)} font-weight: bold; {get_font_family_css()} }}
+            QLabel#sciEntry {{ color: {Colors.TEXT_PRIMARY}; background: transparent; {font_size_css(12)} {get_font_family_css()} }}
+            QLabel#sciHint {{ color: {Colors.TEXT_SECONDARY}; background: transparent; {font_size_css(11)} {get_font_family_css()} }}
         """)
         for editor in self.findChildren(_ListEditorCard):
             try:
