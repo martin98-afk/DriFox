@@ -21,8 +21,8 @@ _SKILL_SCHEMA = {
     "function": {
         "name": "skill",
         "description": (
-            "当上下文缺少所需技能的正文时加载。/技能名 已自动注入正文时直接执行，无需重复调用。"
-            "回答 DriFox 自身用法或设置问题时，先加载 drifox-help。可用技能见「偏好技能」，需要查找其他技能时用 manage_skill(action=list)。"
+            "当上下文缺少所需技能正文时加载。/技能名 已自动注入正文时直接执行，无需重复调用。"
+            "回答 DriFox 自身用法或设置问题时，先加载 drifox-help。可用技能见「偏好技能」，查找其他技能用 manage_skill(action=list)。"
         ),
         "parameters": {
             "type": "object",
@@ -66,7 +66,7 @@ _MANAGE_SKILL_SCHEMA = {
     "type": "function",
     "function": {
         "name": "manage_skill",
-        "description": "技能生命周期管理(只读指导式)。list=返回技能清单(来源/位置/agent_created，支持 query/source 过滤，超 30 个降为精简视图)；create/modify/delete 本工具不改文件，只返回目标路径、SKILL.md 模板与步骤，由你用 write/edit/bash 执行。仅用户目录内含 agent_created: true 的自建技能可改可删，系统/用户安装技能受保护；删前必须征得用户确认。",
+        "description": "技能生命周期管理(只读指导式)。list=技能清单(来源/位置/agent_created，可按 query/source 过滤，超 30 个降为精简视图)；create/modify/delete 不改文件，只返回目标路径、SKILL.md 模板与步骤，由你用 write/edit/bash 执行。仅用户目录内 agent_created: true 的自建技能可改可删；删前必须征得用户确认。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -237,12 +237,11 @@ _MCP_MANAGE_SCHEMA = {
     "function": {
         "name": "mcp_manage",
         "description": (
-            "管理 MCP 服务器。list(默认)=列出全部(含已关闭)与连接状态；"
-            "enable=临时开启一台已关闭的服务器，返回其工具定义，"
-            "随后用 tool_execute(tool_name=\"mcp__服务__工具\", arguments=...) 中转调用；"
+            "管理 MCP 服务器。list(默认)=全部(含已关闭)与连接状态；"
+            "enable=临时开启一台已关闭的服务器并返回工具定义，之后用 tool_execute(tool_name=\"mcp__服务__工具\", arguments=...) 调用；"
             "disable=关闭临时开启的服务器。"
-            "\n省 token：只有常驻开启的服务器会把工具注入工具列表，临时的不会，用完必须 disable(不会自动超时关闭)。"
-            "\n仅能开启配置中已存在且被关闭的服务器；新增需用户在设置里添加。"
+            "只有常驻开启的服务器会注入工具列表，临时的用完必须 disable(不会自动超时)。"
+            "只能开启配置中已存在且被关闭的服务器，新增需用户在设置里添加。"
         ),
         "parameters": {
             "type": "object",
@@ -250,7 +249,7 @@ _MCP_MANAGE_SCHEMA = {
                 "action": {
                     "type": "string",
                     "enum": ["list", "enable", "disable"],
-                    "description": "list=列出全部(默认)；enable=临时开启；disable=关闭临时开启的",
+                    "description": "list=全部(默认)；enable=临时开启；disable=关闭临时的",
                 },
                 "name": {
                     "type": "string",

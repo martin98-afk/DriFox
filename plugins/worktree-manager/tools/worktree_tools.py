@@ -579,16 +579,13 @@ _WORKTREE_MANAGE_SCHEMA = {
         "name": "manage_worktree",
         "description": (
             "项目 git 工作树管理(action 分发)。"
-            "list=列全部工作树(路径/分支/领先落后/说明/merge-tree 冲突预判，标注主仓库、当前会话与 AI 创建)。"
-            "create=建工作树(必填 description 一句话说明用途，会显示在工作树页供用户辨认)："
-            "默认基于 HEAD 新建分支 branch_name，已存在则直接挂载(base_branch 被忽略)；目录在主仓库 .worktrees/(dir_name 缺省用分支名，/ 转 -)。"
-            "建完自动把会话工作目录切过去。"
-            "remove=删工作树(remove→prune→删分支，keep_branch=true 留分支)；有未提交改动默认拒绝(force=true 强删)；"
-            "不能删主仓库与当前会话所在工作树（先用 switch 切走再删）。"
-            "merge=把工作树分支合回主仓库当前分支(双向 dirty 预检，target_branch 须为主仓库当前分支)："
-            "冲突时返回冲突文件与冲突块并保留现场(不 abort)，按返回指点用文件工具解决后提交。"
-            "switch=把当前会话的工作目录切到指定工作树或主仓库根(异步生效)。"
-            "操作后工作树页自动刷新。"
+            "list=列全部工作树(路径/分支/领先落后/说明/冲突预判，标注主仓库、当前会话与 AI 创建)。"
+            "create=建工作树(必填 description 一句话说明用途)：默认基于 HEAD 新建 branch_name，已存在则挂载(base_branch 忽略)；"
+            "目录在主仓库 .worktrees/(dir_name 缺省用分支名，/ 转 -)；建完自动切会话工作目录。"
+            "remove=删工作树(prune→删分支，keep_branch=true 留分支)；有未提交改动默认拒绝(force=true 强删)；"
+            "不能删主仓库与当前会话所在工作树(先 switch 切走)。"
+            "merge=把工作树分支合回主仓库当前分支(双向 dirty 预检)：冲突时返回冲突文件与冲突块并保留现场(不 abort)，解决后提交。"
+            "switch=切换当前会话工作目录到指定工作树或主仓库根(异步生效)。"
         ),
         "parameters": {
             "type": "object",
@@ -600,36 +597,33 @@ _WORKTREE_MANAGE_SCHEMA = {
                 },
                 "path": {
                     "type": "string",
-                    "description": "remove/merge/switch 必填：工作树路径或主仓库路径（可用 action=list 查询）",
+                    "description": "remove/merge/switch 必填：工作树路径或主仓库路径(list 查)",
                 },
-                "branch_name": {"type": "string", "description": "create 必填：分支名（已存在则挂载，否则新建）"},
+                "branch_name": {"type": "string", "description": "create 必填：分支名(已存在则挂载)"},
                 "description": {
                     "type": "string",
-                    "description": (
-                        "create 必填：一句话说明这个工作树要做什么（≤60 字）。"
-                        "会显示在工作树页供用户辨认，也用于 list 输出。"
-                    ),
+                    "description": "create 必填：一句话说明用途(≤60 字)，显示在工作树页",
                 },
                 "base_branch": {
                     "type": "string",
-                    "description": "create 可选：新分支的起点（分支名/提交/标签），缺省 HEAD",
+                    "description": "create 可选：新分支起点(分支名/提交/标签)，缺省 HEAD",
                 },
-                "dir_name": {"type": "string", "description": "create 可选：工作树目录名，缺省用分支名（/ 转 -）"},
+                "dir_name": {"type": "string", "description": "create 可选：目录名，缺省用分支名(/ 转 -)"},
                 "keep_branch": {
                     "type": "boolean",
-                    "description": "remove 可选：true=留分支只删目录，默认 false(删分支；含未合并提交时仍保留除非 force=true)",
+                    "description": "remove 可选：true=留分支只删目录",
                 },
                 "force": {
                     "type": "boolean",
-                    "description": "remove 可选：true=有未提交改动也强删并强删未合分支(默认拒绝/留分支)",
+                    "description": "remove 可选：true=强删(含未提交改动与未合分支)",
                 },
                 "target_branch": {
                     "type": "string",
-                    "description": "merge 可选：合并目标分支，须为主仓库当前 checkout 的分支，缺省即当前分支",
+                    "description": "merge 可选：目标分支，须为主仓库当前分支",
                 },
                 "message": {
                     "type": "string",
-                    "description": "merge 可选：合并提交信息（git merge -m），缺省用 git 默认信息",
+                    "description": "merge 可选：合并提交信息，缺省 git 默认",
                 },
             },
             "required": ["action"],

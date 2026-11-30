@@ -16,7 +16,7 @@ from PyQt5 import sip as _sip
 
 from loguru import logger
 from app.core.infra import window_registry
-from PyQt5.QtCore import QEasingCurve, QEvent, QSize, Qt, QTimer, QVariantAnimation, pyqtSignal
+from PyQt5.QtCore import QEasingCurve, QEvent, QPoint, QSize, Qt, QTimer, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QCloseEvent, QIcon, QPixmap, QResizeEvent
 from PyQt5.QtWidgets import (
     QAbstractScrollArea,
@@ -37,6 +37,7 @@ from app.utils.theme_manager import theme_manager
 from app.utils.utils import get_font_family_css, get_unified_font
 from app.widgets.custom_title_bar import _MacTrafficLightCenterMixin
 from app.widgets.deferred_paint_stack import DeferredPaintStack
+from app.widgets.modules.title_bar_module import SessionBar
 from app.widgets.splitter_corners import SplitterCornerController
 
 if TYPE_CHECKING:
@@ -216,6 +217,7 @@ _IS_MAC = platform.system() == "Darwin"
 # 非 Windows 平台（或绑定失败）保持占位值，调用方一律用 `_IS_WINDOWS and
 # _user32 is not None` 守卫，避免 NameError 打断窗口构造。
 _MSG_CAST = None
+_MOVING_RECT_PTR = None
 _user32 = None
 _dwmapi = None
 _GWL_STYLE = -16
@@ -257,12 +259,15 @@ if _IS_WINDOWS:
             ]
 
         _MSG_STRUCT_PTR = _ctypes.POINTER(_WINDOWS_MSG)
+        _MOVING_RECT_PTR = _ctypes.POINTER(_wintypes.RECT)
 
         def _MSG_CAST(addr, _cast=_ctypes.cast, _ptr=_MSG_STRUCT_PTR):  # noqa: E731
             return _cast(addr, _ptr)
 
         # ── Win32 函数绑定（WM_NCHITTEST 边缘判定用，进程内绑定一次）──
         _user32 = _ctypes.windll.user32
+        _user32.GetWindowRect.argtypes = [_wintypes.HWND, _ctypes.POINTER(_wintypes.RECT)]
+        _user32.GetWindowRect.restype = _wintypes.BOOL
         _user32.ScreenToClient.argtypes = [_wintypes.HWND, _ctypes.POINTER(_wintypes.POINT)]
         _user32.ScreenToClient.restype = _ctypes.c_bool
         _user32.GetClientRect.argtypes = [_wintypes.HWND, _ctypes.POINTER(_wintypes.RECT)]
@@ -324,6 +329,7 @@ if _IS_WINDOWS:
         _HTBOTTOMRIGHT = 17
     except Exception:
         _MSG_CAST = None
+        _MOVING_RECT_PTR = None
         _user32 = None
         _dwmapi = None
 
@@ -6908,6 +6914,21 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if ov is not None:
             ov.sync_to_window()
 
+    def _sync_dragged_session_bar(self, hwnd, target=None) -> None:
+        header = getattr(self.get_current_window(), "_session_bar", None)
+        if not isinstance(header, SessionBar) or not header.isVisible() or header._backdrop is None:
+            return
+        offset = QPoint()
+        if target is not None:
+            # WM_MOVING 先于主窗实际移动。用目标外框与当前外框的物理像素差
+            # 换算 Qt 位移；重复投递同一目标时不会在浮层的当前位置上累加。
+            current = _wintypes.RECT()
+            if not _user32.GetWindowRect(hwnd, current):
+                return
+            scale = self.devicePixelRatioF()
+            offset = QPoint(round((target.left - current.left) / scale), round((target.top - current.top) / scale))
+        header._sync_geometry(offset)
+
     # ── 原生窗口能力：边缘/角落 resize + Aero Snap 分屏 ──
 
     def _sync_title_bar_width(self) -> None:
@@ -7111,7 +7132,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     # 解析 SVG 的昂贵同步开销（见 [DRAG-PROF] 热点 #2），拖拽丝滑。
                     # 仅对"移动"生效；"缩放"走 _resize_blocking 独立机制，互不干扰。
                     self.setUpdatesEnabled(False)
+                    self._sync_dragged_session_bar(msg.hwnd, _ctypes.cast(msg.lParam, _MOVING_RECT_PTR)[0])
                 elif msg_id == self._WM_EXITSIZEMOVE:
+                    self._sync_dragged_session_bar(msg.hwnd)
                     # 任何拖拽（移动/缩放）结束都恢复整窗重绘权。移动路径依赖此
                     # 恢复；缩放路径的子面板重绘由 _deferred_resize_complete 负责，
                     # 此处恢复顶层窗口不会与之冲突（顶层本就可重绘标题栏）。

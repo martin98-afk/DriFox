@@ -381,9 +381,9 @@ _EXECUTE_SCHEMA = {
         "name": "tool_execute",
         "description": (
             "中转执行工具：调用 tool_search 搜到但不在当前工具列表里的工具"
-            "(API 只允许调用本次请求 tools 列表里的工具，未注入 schema 的必须经此中转)。"
+            "(API 只允许调本次请求 tools 列表里的工具，未注入 schema 的必须经此中转)。"
             "tool_name 给精确名(含别名、MCP 全名 mcp__服务__工具)，arguments 按 schema 的 Parameters 传，无参传 {}。"
-            "已在列表里的工具直接调用，勿走中转。"
+            "已在列表里的工具直接调用。"
         ),
         "parameters": {
             "type": "object",

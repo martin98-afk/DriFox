@@ -88,3 +88,51 @@ def test_cocoa_drag_moves_title_without_qt_move_events(qapp, qtbot):
         header.hide()
         assert all(layer.parentWindow() is None for layer in layers)
         header.show()
+
+
+@pytest.mark.ui
+def test_windows_drag_and_minimize_session_title(ui_app, qtbot):
+    if ui_app["app"].platformName() != "windows":
+        pytest.skip("检查 Windows 原生移动和最小化")
+    import ctypes
+    from ctypes.wintypes import RECT
+
+    import win32gui
+
+    host = ui_app["tm"]
+    chat = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    header = chat._session_bar
+    was_welcome = header._welcome_active
+    header.set_welcome_mode(False)
+    hwnd = int(host.winId())
+    handles = [int(layer.winId()) for layer in (header._backdrop, header.surface)]
+    try:
+        qtbot.waitUntil(lambda: all(win32gui.IsWindowVisible(h) for h in handles))
+        originals = [win32gui.GetWindowRect(h) for h in handles]
+        left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+        win32gui.SendMessage(hwnd, host._WM_ENTERSIZEMOVE, 0, 0)
+        try:
+            for dx, dy in ((35, 12), (35, 12), (-8, 20)):
+                rect = RECT(left + dx, top + dy, right + dx, bottom + dy)
+                win32gui.SendMessage(hwnd, host._WM_MOVING, 0, ctypes.addressof(rect))
+                for handle, (x, y, _, _) in zip(handles, originals):
+                    assert win32gui.GetWindowRect(handle)[:2] == (x + dx, y + dy)
+        finally:
+            win32gui.SendMessage(hwnd, host._WM_EXITSIZEMOVE, 0, 0)
+        assert [win32gui.GetWindowRect(h) for h in handles] == originals
+
+        host.showMinimized()
+        qtbot.waitUntil(lambda: all(not win32gui.IsWindowVisible(h) for h in handles))
+        header.set_welcome_mode(True)
+        header.set_welcome_mode(False)
+        assert all(not win32gui.IsWindowVisible(h) for h in handles)
+        host.showNormal()
+        qtbot.waitUntil(lambda: all(win32gui.IsWindowVisible(h) for h in handles))
+        header.set_welcome_mode(True)
+        host.showMinimized()
+        host.showNormal()
+        assert all(not win32gui.IsWindowVisible(h) for h in handles)
+    finally:
+        host.showNormal()
+        header.set_welcome_mode(was_welcome)

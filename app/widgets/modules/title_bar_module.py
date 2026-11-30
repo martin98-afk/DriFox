@@ -128,13 +128,23 @@ class SessionBar(QWidget):
         self.setVisible(not hidden)
         self._sync_message_inset()
 
+    def _show_layers(self) -> None:
+        # 在最小化期间切回会话也会收到 showEvent，恢复显示时再挂浮层。
+        if self.window().isMinimized():
+            return
+        self._sync_geometry()
+        self._backdrop.show()
+        self.surface.show()
+        self.surface.raise_()
+        self._attach_mac_layers()
+
     @property
     def message_overlap(self) -> int:
         if self._scroll_area is None or self.isHidden():
             return 0
         return max(0, self.y() + self.height() - self._scroll_area.viewport().y())
 
-    def _sync_geometry(self) -> None:
+    def _sync_geometry(self, drag_offset: QPoint = QPoint()) -> None:
         viewport = self._scroll_area.viewport()
         height = min(self.sizeHint().height(), self._scroll_area.height())
         area_origin = self._scroll_area.mapToGlobal(QPoint())
@@ -156,7 +166,7 @@ class SessionBar(QWidget):
         origin = bounds.topLeft()
         self.setGeometry(0, origin.y() - area_origin.y(), viewport.geometry().right() + 1, height)
         bounds.setHeight(self.height())
-        self.surface.setGeometry(bounds)
+        self.surface.setGeometry(bounds.translated(drag_offset))
         area_bottom = area_origin.y() + self._scroll_area.height() - 1
         bounds.setBottom(min(bounds.bottom() + self._backdrop.TAIL_HEIGHT, area_bottom))
         if not panel.isEmpty():
@@ -168,7 +178,7 @@ class SessionBar(QWidget):
         if self._backdrop.top_radius != radius:
             self._backdrop.top_radius = radius
             self._backdrop.update()
-        self._backdrop.setGeometry(bounds)
+        self._backdrop.setGeometry(bounds.translated(drag_offset))
 
         # 限宽模式下滚动条可能在标题行内部；为其留下真实的原生鼠标命中区域。
         bar = self._scroll_area.verticalScrollBar()
@@ -219,6 +229,12 @@ class SessionBar(QWidget):
         # AppKit 在原生拖动循环内同步移动子窗口，避免 Qt 再按屏幕坐标逐帧追赶。
         if event.type() == QEvent.Move and self._native_layers and obj.isWindow():
             return False
+        if obj.isWindow() and event.type() == QEvent.WindowStateChange:
+            if obj.isMinimized():
+                self.surface.hide()
+                self._backdrop.hide()
+            elif self.isVisible() and obj.isVisible():
+                self._show_layers()
         if event.type() in (QEvent.Resize, QEvent.Move):
             self._sync_geometry()
         return super().eventFilter(obj, event)
@@ -242,11 +258,7 @@ class SessionBar(QWidget):
                 if widget.isWindow():
                     break
                 widget = widget.parentWidget()
-        self._sync_geometry()
-        self._backdrop.show()
-        self.surface.show()
-        self.surface.raise_()
-        self._attach_mac_layers()
+        self._show_layers()
 
     def hideEvent(self, event):
         super().hideEvent(event)
