@@ -923,6 +923,27 @@ def _logical_height_cap(dpr, physical_limit: int = _PHYSICAL_TEXTURE_LIMIT) -> i
     return max(2000, int(physical_limit / dpr))
 
 
+def _export_segment_offsets(total_height: int, viewport_height: int, overlap: int = 48) -> list[int]:
+    """返回纵向导出分段的文档偏移，保证段间顺序与内容连续。
+
+    WebEngine 的合成面有单边和面积上限，长消息不能靠一次性撑高视图抓取。
+    分段之间保留少量重叠，拼接时丢弃重叠区，避免文字贴着分段边界时被裁掉。
+    """
+    total = max(1, int(total_height))
+    viewport = max(1, int(viewport_height))
+    if total <= viewport:
+        return [0]
+
+    step = max(1, viewport - max(0, int(overlap)))
+    offsets = [0]
+    while offsets[-1] + viewport < total:
+        next_offset = min(total - viewport, offsets[-1] + step)
+        if next_offset <= offsets[-1]:
+            break
+        offsets.append(next_offset)
+    return offsets
+
+
 def _show_export_info_bar(widget, ok: bool, title: str, msg: str) -> None:
     """导出结果 InfoBar 提示（CodeWebViewer/PlainTextViewer 共用）。"""
     try:
@@ -11679,7 +11700,7 @@ class CodeWebViewer(QWebEngineView):
         Returns:
             填充实心卡片背景 + 绘制 source 的合成 pixmap
         """
-        from PyQt5.QtGui import QPainter, QPixmap
+        from PyQt5.QtGui import QImage, QPainter, QPixmap
 
         if width <= 0 or height <= 0:
             return source
@@ -11889,7 +11910,203 @@ class CodeWebViewer(QWebEngineView):
             return self._grab_render_widget()
         return result
 
+    def _capture_full_content_segmented(self) -> "QPixmap":
+        """按固定视口分段抓取完整消息，避免一次性撑高 WebEngine 合成面。
+
+        导出时正文仍由同一个 WebEngine DOM 绘制，因此代码高亮、图片和图表
+        保持当前卡片的真实效果。每段只占用有限的合成面，最终按文档顺序纵向
+        拼接，避免旧实现的横向马赛克和任意切段。
+        """
+        import json as json_mod
+
+        from PyQt5.QtCore import QEventLoop, QTimer
+        from PyQt5.QtGui import QImage, QPainter, QPixmap
+
+        view_w = self.width()
+        current_h = self.height()
+        if view_w <= 0 or current_h <= 0:
+            return self._compose_with_solid_bg(self._grab_render_widget(), max(1, view_w), max(1, current_h))
+
+        # 2x 已足够覆盖常见屏幕缩放，同时把长消息的物理纹理成本控制在可接受范围。
+        export_scale = 2.0
+        overlap = 48
+        viewport_h = min(max(current_h, 960), 1800)
+        viewport_h = min(viewport_h, self.MAX_HEIGHT)
+        original_zoom = self.zoomFactor()
+        original_size = self.size()
+        previous_state = None
+
+        export_css = """
+            html.dfx-export, html.dfx-export body {
+                background: var(--panel) !important;
+            }
+            html.dfx-export body {
+                overflow-y: scroll !important;
+                overflow-x: hidden !important;
+            }
+            html.dfx-export #tool-content,
+            html.dfx-export .think-content,
+            html.dfx-export .result-content,
+            html.dfx-export .code-container,
+            html.dfx-export .code-content,
+            html.dfx-export .table-scroll-wrapper,
+            html.dfx-export .echarts-container {
+                max-height: none !important;
+                overflow: visible !important;
+            }
+            html.dfx-export .chart-toolbar,
+            html.dfx-export .code-btn {
+                display: none !important;
+            }
+            html.dfx-export *, html.dfx-export *::before, html.dfx-export *::after {
+                animation: none !important;
+                transition: none !important;
+            }
+        """
+        css_literal = json_mod.dumps(export_css)
+
+        try:
+            state_raw = self._run_js_sync(
+                """
+                (() => {
+                    const html = document.documentElement;
+                    const body = document.body;
+                    const style = document.createElement('style');
+                    style.id = 'dfx-export-style';
+                    style.textContent = %s;
+                    document.head.appendChild(style);
+                    const state = {
+                        htmlClass: html.getAttribute('class'),
+                        bodyClass: body.getAttribute('class'),
+                        bodyStyle: body.getAttribute('style')
+                    };
+                    html.classList.add('dfx-export');
+                    body.style.overflowY = 'scroll';
+                    body.style.overflowX = 'hidden';
+                    body.style.maxHeight = '%dpx';
+                    body.scrollTop = 0;
+                    document.documentElement.scrollTop = 0;
+                    return JSON.stringify(state);
+                })()
+                """ % (css_literal, viewport_h)
+            )
+            if state_raw:
+                previous_state = json_mod.loads(state_raw)
+
+            self.setZoomFactor(export_scale)
+            self.setFixedSize(round(view_w * export_scale), round(viewport_h * export_scale))
+            QApplication.processEvents()
+
+            dims_raw = self._run_js_sync(
+                """
+                JSON.stringify({
+                    body: document.body ? document.body.scrollHeight : 0,
+                    document: Math.max(document.documentElement.scrollHeight || 0,
+                                       document.body ? document.body.scrollHeight : 0)
+                })
+                """
+            )
+            try:
+                dims = json_mod.loads(dims_raw) if dims_raw else {}
+                total_h = max(int(dims.get("body", 0)), int(dims.get("document", 0)))
+            except (TypeError, ValueError, json_mod.JSONDecodeError):
+                total_h = 0
+            total_h = max(viewport_h, total_h)
+
+            offsets = _export_segment_offsets(total_h, viewport_h, overlap)
+            frames = []
+            for offset in offsets:
+                self._run_js_sync(
+                    "document.body.scrollTop = %d; document.documentElement.scrollTop = %d;" % (offset, offset)
+                )
+                QApplication.processEvents()
+                # 给 Chromium 一帧合成时间，避免滚动位置已变但抓到上一段纹理。
+                frame_loop = QEventLoop()
+                QTimer.singleShot(80, frame_loop.quit)
+                frame_loop.exec_()
+                frame = self._grab_render_widget()
+                if frame.isNull() or frame.width() <= 0 or frame.height() <= 0:
+                    raise RuntimeError("导出分段抓取为空")
+                frames.append(frame)
+
+            first = frames[0]
+            dpr = first.width() / max(1, view_w)
+            if dpr <= 0:
+                dpr = 1.0
+            result = QImage(
+                round(view_w * dpr),
+                round(total_h * dpr),
+                QImage.Format_ARGB32_Premultiplied,
+            )
+            result.fill(self._get_card_bg_color())
+            painter = QPainter(result)
+            covered_end = 0
+            for offset, frame in zip(offsets, frames):
+                frame_scale = frame.width() / max(1, view_w)
+                if abs(frame_scale - dpr) > 0.05:
+                    frame = frame.scaled(
+                        round(view_w * dpr),
+                        round(frame.height() * dpr / max(frame_scale, 1.0)),
+                        Qt.IgnoreAspectRatio,
+                        Qt.SmoothTransformation,
+                    )
+                frame_image = frame.toImage().convertToFormat(QImage.Format_ARGB32_Premultiplied)
+                document_end = min(total_h, offset + viewport_h)
+                source_start = max(0, covered_end - offset)
+                source_start_px = round(source_start * dpr)
+                copy_height_px = round((document_end - offset - source_start) * dpr)
+                if copy_height_px <= 0:
+                    continue
+                copy_height_px = min(copy_height_px, frame_image.height() - source_start_px)
+                if copy_height_px <= 0:
+                    continue
+                copy_width_px = min(result.width(), frame_image.width())
+                painter.drawImage(
+                    QRect(0, round((offset + source_start) * dpr), copy_width_px, copy_height_px),
+                    frame_image,
+                    QRect(0, source_start_px, copy_width_px, copy_height_px),
+                )
+                covered_end = max(covered_end, document_end)
+            painter.end()
+            return QPixmap.fromImage(result)
+        except Exception:
+            logger.exception("[export] 分段抓取失败，回退 1x 完整路径")
+            return self._capture_full_content_1x()
+        finally:
+            try:
+                self.setZoomFactor(original_zoom)
+                self.setFixedSize(original_size)
+            except Exception:
+                pass
+            if previous_state:
+                try:
+                    state_json = json_mod.dumps(previous_state)
+                    self._run_js_sync(
+                        """
+                        (() => {
+                            const state = %s;
+                            const html = document.documentElement;
+                            const body = document.body;
+                            if (state.htmlClass === null) html.removeAttribute('class');
+                            else html.setAttribute('class', state.htmlClass);
+                            if (state.bodyClass === null) body.removeAttribute('class');
+                            else body.setAttribute('class', state.bodyClass);
+                            if (state.bodyStyle === null) body.removeAttribute('style');
+                            else body.setAttribute('style', state.bodyStyle);
+                            const style = document.getElementById('dfx-export-style');
+                            if (style) style.remove();
+                            body.scrollTop = 0;
+                            document.documentElement.scrollTop = 0;
+                        })()
+                        """ % state_json
+                    )
+                except Exception:
+                    pass
+
     def _capture_full_content(self) -> "QPixmap":
+        return self._capture_full_content_segmented()
+
+    def _capture_full_content_legacy(self) -> "QPixmap":
         """截取消息的完整内容为一张高清大图（3x 物理像素 + 实心背景合成）
 
         策略：临时 setZoomFactor(3) 并把控件尺寸×3（布局视口 CSS 宽度 = w*3/3 = w
@@ -12046,20 +12263,14 @@ class CodeWebViewer(QWebEngineView):
         return result
 
     def _export_as_image(self, file_path: str):
-        """将当前消息内容导出为 PNG 图片（全内容截取 + 智能拼接）"""
+        """将当前消息内容导出为 PNG 图片。"""
 
         # 1. 截取全内容大图
         full = self._capture_full_content()
         if full.isNull():
             raise RuntimeError("截图生成失败，无法获取渲染内容")
 
-        # 2. 若内容超出视图高度，均匀分段后水平拼接为矩形图
-        if full.height() > full.width() * 1.5:
-            result = self._split_and_stitch(full)
-        else:
-            result = full
-
-        result.save(file_path, "PNG")
+        full.save(file_path, "PNG")
         logger.info(f"消息已导出为图片: {file_path}")
         _show_export_info_bar(self, True, "文件已导出", file_path)
 
