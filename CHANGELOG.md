@@ -1,9 +1,9 @@
 ## 未发布
 
 
-## [v0.7.8] - 2026-11-29 (重新发布 #6)
+## [v0.7.8] - 2026-11-29 (重新发布 #7)
 
-自 v0.7.7 以来的变更 | 提交数：71 · 文件变更：374 · +22906/-7383 | 贡献者：dingma, drifox-bot, martin98-afk
+自 v0.7.7 以来的变更 | 提交数：72 · 文件变更：376 · +22956/-7393 | 贡献者：dingma, drifox-bot, martin98-afk
 
 ### ✨ 新功能 (New Features)
 
@@ -100,6 +100,9 @@
 
 ### 📚 文档 (Documentation) · 重新发布 #6 追加
 - **plugin-creator 补齐运行时依赖通道** (`plugins/system-skills/skills/plugin-creator/`): 技能此前只讲 `dependencies.pip`（PyPI 包），没有 `deps.prepare`（可执行运行时）通道，后续加 git-runtime / python-runtime 这类插件只能翻源码反推。SKILL.md 补两条通道并存的引用，`references/manifest.md` 补完整段落（`--platform/--dest/--check` 准备脚本协议、不覆盖 / 前置 vs 追加 / 幂等三条运行期约定、Windows 三个坑），细则指向 drifox-plugins 仓库 `docs/runtime-plugins.md` 只留指针防漂移。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #7 追加
+- **项目搜索框无法输入中文** (`app/widgets/project_tray.py` · `tests/ui/test_welcome_layout.py`): 项目浮层原用 `Qt.Popup`，macOS 上它映射到 `canBecomeKeyWindow=NO` 的 QNSPanel（实测 canBecomeKey 恒 False），成不了 key window，AppKit 就不给窗口挂 NSTextInputClient 输入上下文——拼音与候选词全部丢失，只剩原始按键直接上屏成英文，`WA_InputMethodEnabled` 也无效。改用 `Qt.Tool | FramelessWindowHint` 并在 show 后 `activateWindow()`（同为 QNSPanel 但 canBecomeKey=YES）；popup 的「点外部关闭 + 吞掉关闭的那次按下」（原 `WA_NoMouseReplay`）改由 app 级事件过滤器实现，测试取菜单改用可见子对象（`activePopupWidget()` 不再命中）。
 
 ## [v0.7.7] - 2026-11-28 (重新发布 #7)
 
