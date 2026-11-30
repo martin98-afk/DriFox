@@ -1,15 +1,8 @@
 ## 未发布
 
-- 撤销或删除最后一轮消息、清空聊天时，自动移除对应的历史记录。仅剩会话启动提示也视为空聊天。启动维护会清理旧版留下的空消息记录，保留仍有压缩上下文的记录。
-- 修复用户提问被重复写入导致撤销后残留、手动中止后无法撤销的问题。重新打开旧会话时会合并同一轮中完全相同的重复提问及其前置 hook。
-- 修复 Windows 拖动主窗口时对话区标题、历史问题刻度及悬停预览滞后，以及最小化后偶尔残留在桌面的问题。
-- 修复消息卡片导出时保存窗口阻塞、退出右键菜单时可能崩溃，以及小数缩放下长图末尾取整导致保存失败的问题。
-- 修复从消息卡片右键菜单导出 PNG 时报「无法测量消息正文」，以及停留在菜单期间渲染探针超时的问题。
-- 修复消息卡片导出 PNG 后排版变形、短消息底部留白及长消息分段缺失的问题。导出沿用当前卡片宽度和缩放。
+## [v0.7.8] - 2026-11-30 (重新发布 #10)
 
-## [v0.7.8] - 2026-11-29 (重新发布 #9)
-
-自 v0.7.7 以来的变更 | 提交数：78 · 文件变更：410 · +26263/-9909 | 贡献者：dingma, drifox-bot, martin98-afk
+自 v0.7.7 以来的变更 | 提交数：82 · 文件变更：451 · +28080/-10711 | 贡献者：dingma, drifox-bot, martin98-afk
 
 ### ✨ 新功能 (New Features)
 
@@ -134,6 +127,22 @@
 ### ♻️ 代码重构 (Refactoring) · 重新发布 #9 追加
 - **长会话滑块摘录移除** (`app/widgets/history_span.py`): 删除滑块经过未挂载消息时绘制视口文字摘录的逻辑与 64 条摘录缓存，HistorySpan 只保留等高空白占位与网页首帧遮罩，滚轮输入直接交给视口。
 - **输入框滚动条显隐** (`app/widgets/bottom_input_area.py`): Fluent 竖条直接跟随原生可滚动范围，删除 `_SCROLLBAR_MIN_MARGIN` 阈值与「已被 maxHeight 压住」判据，内容收回视口即隐藏。
+
+### ✨ 新功能 (New Features) · 重新发布 #10 追加
+
+- **撤销消息按文件还原改动** (`app/widgets/file_undo_review.py` · `app/main_widget.py` · `app/widgets/diff_review_tab.py` · `app/utils/file_operation_recorder.py` · `docs/plugins/ui-workspace.md`): 撤销或删除最后一轮消息时，工作台打开文件清单供勾选，按文件取撤销范围内最早快照，确认后逐文件恢复；文件在预览后被外部改动时标记不可还原。回归 `tests/ui/test_file_undo_review.py`。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #10 追加
+
+- **消息历史残留空记录与重复提问** (`app/core/store/session_store.py` · `app/core/conversation/chat_session.py` · `app/widgets/ui_helpers.py` · `app/utils/history_manager.py`): 撤销或删除最后一轮消息、清空聊天时同步移除历史记录，仅剩会话启动提示视为空聊天；启动维护按库内正文删除旧版遗留的空消息，保留压缩上下文与 extras；读入会话时折叠旧快照重放的「提问前 hook + 提问」，手动中止后不再无法撤销。回归 `tests/widgets/test_undo_to_empty_sentinel.py` · `tests/core/test_consolidate_cache_bug.py`。
+- **WebEngine 右键菜单阻塞渲染探针** (`app/widgets/card_viewers.py`): 菜单改 `popup` 非阻塞并在 `aboutToHide` 清理，打开期间渲染探针和导出时的 JS 测量不再收不到回音，退出菜单不再可能崩溃。
+- **拖动主窗口时悬浮层滞后与残留** (`app/widgets/edge_navigator.py` · `app/widgets/tab_manager_window.py`): 边缘导航器原生层随窗口拖动经 `move_native_layers` 同步移动，拖动同步从会话标题栏扩展到问题刻度与悬停预览；最小化即收起，窗口不可见时不再浮出刻度。
+- **PNG 导出阻塞与测量超时** (`app/widgets/message_png_export.py` · `app/widgets/card_viewers.py`): 抓取改为生成器逐帧推进，PNG 压缩与文件写入移交后台线程池并用 `QSaveFile` 原子落盘；导出期间正文高度回报被忽略，不再干扰聊天布局，也不再报「无法测量消息正文」。
+- **PNG 导出排版变形与分段缺失** (`app/widgets/card_viewers.py`): 长消息改按 body 滚动逐段抓取、物理像素坐标拼接（2x 缩放、48px 重叠丢弃），CSS 只解除已展开区域限高并隐藏工具栏按钮；导出沿用当前卡片宽度与缩放，修复短消息底部留白与小数缩放末尾取整失败。回归 `tests/ui/test_message_png_export.py` · `tests/widgets/test_message_export.py`。
+
+### ♻️ 代码重构 (Refactoring) · 重新发布 #10 追加
+
+- **工具与 hook 描述统一** (`plugins/assistant_hub/tools/memory_tools.py` · `plugins/assistant_hub/core/memory/prompts.py` · `plugins/system-core/tools/terminal_tools.py` · `plugins/system-hooks/hooks/hooks.json` · `plugins/system-interact/tools/interaction_tools.py` · `plugins/system-team/tools/team_tools.py` · `plugins/system-timer/tools/timer_tasks.py` · `plugins/system-handoff/` · `plugins/worktree-manager/tools/worktree_tools.py`): 工具 schema 与 hook 提示措辞统一精简，行为与参数不变。
 
 ## [v0.7.7] - 2026-11-28 (重新发布 #7)
 
