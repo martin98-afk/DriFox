@@ -1,14 +1,7 @@
 ## 未发布
+## [v0.7.8] - 2026-11-29 (重新发布 #9)
 
-- 欢迎页正文从聊天视口顶部开始显示，切换到普通会话时恢复悬浮标题的预留高度。
-
-- **会话标题栏**悬浮在消息视口顶部。标题左对齐，上方与左右留白等宽，消息及网页图表可从标题下方滚过。渐变使用当前主题的内容底色并混入少量强调色，从对话面板顶部沿圆角内缘铺满，标题后方加深，向下渐隐，在标题行下方延伸 12 像素。收起工作台时渐变仍贴合右边缘，macOS 拖动主窗口时由系统同步移动标题和背景。
-- 消息列表滚动条随深浅主题更新。输入框在文字溢出时显示滚动条。长会话上滚时分批加载可见消息卡片，等待期间留白。触控板小幅上滑后暂停自动跟底，顶部载入更早消息时保留当前消息的屏幕位置。
-
-
-## [v0.7.8] - 2026-11-29 (重新发布 #8)
-
-自 v0.7.7 以来的变更 | 提交数：73 · 文件变更：385 · +25206/-9465 | 贡献者：dingma, drifox-bot, martin98-afk
+自 v0.7.7 以来的变更 | 提交数：78 · 文件变更：410 · +26263/-9909 | 贡献者：dingma, drifox-bot, martin98-afk
 
 ### ✨ 新功能 (New Features)
 
@@ -120,6 +113,19 @@
 - **命令 frontmatter 长行** (`plugins/system-commands/commands/quota-setting.md`): `description` 改为 YAML 折叠块（`>-`），长描述不再挤在一行。
 ### 🔧 其他 (Chores & Build) · 重新发布 #8 追加
 - 依赖源与包地址切换到阿里云 PyPI 镜像（`uv.lock`）。
+### ✨ 新功能 (New Features) · 重新发布 #9 追加
+- **悬浮会话标题栏** (`app/widgets/modules/title_bar_module.py` · `app/widgets/modules/chat_area_module.py` · `app/main_widget.py`): 标题栏改为悬浮在消息视口上方的半透明会话栏，渐变取当前主题内容底色混入少量强调色，沿面板顶部圆角内缘铺满、标题后方加深、向下渐隐 12 像素，消息与网页图表可从标题下方滚过；渐变与滚动条放在独立无输入背景窗上，鼠标操作穿透到消息区；滚轮经 `scroll_wheel_to` 直通消息区；浅色/深色主题切换即时刷新；收起工作台时贴合右边缘，macOS 拖动主窗口由系统同步移动。
+- **本地 MCP 连接绕过系统代理** (`app/tools/mcp_tools.py`): 新增 `_is_loopback_url` / `_loopback_httpx_client_factory` / `_http_client_kwargs`，127.0.0.1 / localhost / ::1 的 SSE 与 streamable HTTP 连接注入 `trust_env=False` 的 httpx client，macOS 开系统代理时连宿主 gateway 不再 `Server disconnected without sending a response`；外部 URL 保持 SDK 默认走代理。
+- **插件市场解包保留可执行位** (`plugins/plugin-marketplace/ui/archive_downloader.py`): tar 成员带 0o111 时解包后恢复权限，node / python / git / uvx 等运行时不再因落盘变 644 而 `Permission denied`，chmod 失败不阻断解压。
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #9 追加
+- **欢迎页正文顶部留白** (`app/widgets/modules/title_bar_module.py` · `app/main_widget.py` · `app/widgets/message_card.py`): 会话栏新增欢迎模式，欢迎页隐藏标题栏并清零视口与消息顶部边距，正文从视口顶部开始显示；切回普通会话恢复标题栏预留高度，欢迎卡片上边距归零。
+### 🎨 样式改进 (Style) · 重新发布 #9 追加
+- **消息列表滚动条随主题刷新** (`app/utils/scroll_tuning.py`): 原生滚动条样式改走 `bind_theme_qss`，深浅主题切换后滚动条配色即时更新。
+### ⚡ 性能优化 (Performance) · 重新发布 #9 追加
+- **长会话滚动与跟底** (`app/main_widget.py` · `app/widgets/modules/chat_area_module.py`): 上滚时分批加载可见消息卡片、等待期间留白；滚轮与触控板输入经 `set_wheel_input_hook(with_event=True)` 区分方向，小幅上滑即暂停自动跟底；懒加载批次落地不再把视口拽回底部，顶部载入更早消息时保留当前消息的屏幕位置。
+### ♻️ 代码重构 (Refactoring) · 重新发布 #9 追加
+- **长会话滑块摘录移除** (`app/widgets/history_span.py`): 删除滑块经过未挂载消息时绘制视口文字摘录的逻辑与 64 条摘录缓存，HistorySpan 只保留等高空白占位与网页首帧遮罩，滚轮输入直接交给视口。
+- **输入框滚动条显隐** (`app/widgets/bottom_input_area.py`): Fluent 竖条直接跟随原生可滚动范围，删除 `_SCROLLBAR_MIN_MARGIN` 阈值与「已被 maxHeight 压住」判据，内容收回视口即隐藏。
 
 ## [v0.7.7] - 2026-11-28 (重新发布 #7)
 
