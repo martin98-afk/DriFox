@@ -2,15 +2,18 @@
 
 import pytest
 from PyQt5.QtCore import QPoint, Qt
-from PyQt5.QtWidgets import QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QMenu, QVBoxLayout, QWidget
 from PyQt5.QtWebEngineWidgets import QWebEngineView
+from qfluentwidgets import InfoBar, InfoBarPosition, MessageBox
 
 from app.widgets.modules.chat_area_module import ChatAreaModule
 from app.widgets.modules.title_bar_module import TitleBarModule
 
 
 @pytest.mark.ui
-def test_web_chart_scrolls_behind_session_title(qapp, qtbot):
+def test_web_chart_scrolls_behind_session_title(ui_app, qtbot):
+    # 先按主程序顺序初始化共享 WebEngine profile，再创建图表页。
+    qapp = ui_app["app"]
     host = QWidget()
     if qapp.platformName() == "windows":
         # 取样来自桌面，确保其他应用不会盖住正在检查的像素。
@@ -47,11 +50,52 @@ def test_web_chart_scrolls_behind_session_title(qapp, qtbot):
     def chart_visible():
         return any(c.green() > 80 and c.red() < 50 and c.blue() < 100 for c in pixels(title.height() // 2))
 
+    def title_visible():
+        return any(c.red() > 200 and c.green() < 90 and c.blue() > 110 for c in pixels())
+
     qtbot.waitUntil(chart_visible, timeout=5000)
-    assert any(c.red() > 200 and c.green() < 90 and c.blue() > 110 for c in pixels()), "图表合成面盖住了标题文字"
+    assert title_visible(), "图表合成面盖住了标题文字"
 
     header = host._session_bar
     assert header.surface.windowHandle().transientParent() is host.windowHandle()
+    # 顶部通知滑入标题后须露出底色和关闭按钮，移开后网页上的标题立即恢复。
+    web_surface = web.focusProxy()
+    original_stacking = web_surface.testAttribute(Qt.WA_AlwaysStackOnTop)
+    notice = InfoBar.info("提示", "标题上方的通知", duration=-1, position=InfoBarPosition.NONE, parent=host)
+    notice.setCustomBackgroundColor("#1020ef", "#1020ef")
+    notice.move(host.mapFromGlobal(title.mapToGlobal(QPoint())))
+    button = notice.closeButton
+    point = button.mapToGlobal(button.rect().center())
+    assert header.surface.geometry().contains(point)
+    qtbot.waitUntil(lambda: qapp.widgetAt(point) is button)
+
+    def notice_visible():
+        return any(c.blue() > 200 and c.red() < 50 and c.green() < 60 for c in pixels())
+
+    qtbot.waitUntil(notice_visible)
+    notice.move(0, host.height() - notice.height())
+    qtbot.waitUntil(title_visible)
+    assert web_surface.testAttribute(Qt.WA_AlwaysStackOnTop) == original_stacking
+    notice.close()
+
+    dialog = MessageBox("确认", "遮罩覆盖消息列表和标题", host)
+    dialog.show()
+    qtbot.waitUntil(lambda: dialog.isAncestorOf(qapp.widgetAt(point)) or qapp.widgetAt(point) is dialog)
+    def layer_yields(layer):
+        return not layer.mask().isEmpty() and not layer.mask().contains(layer.mapFromGlobal(point))
+
+    qtbot.waitUntil(lambda: all(layer_yields(layer) for layer in (header._backdrop, header.surface)))
+    dialog.hide()
+    qtbot.waitUntil(title_visible)
+
+    menu = QMenu(host._share_btn)
+    menu.addAction("会话操作")
+    menu.popup(point - QPoint(5, 5))
+    qtbot.waitUntil(lambda: qapp.widgetAt(point) is menu)
+    qtbot.waitUntil(lambda: layer_yields(header.surface))
+    menu.close()
+    qtbot.waitUntil(lambda: not layer_yields(header.surface))
+
     host.move(host.pos() + QPoint(36, 20))
 
     def follows_host():

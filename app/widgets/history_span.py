@@ -8,6 +8,7 @@ from PyQt5.QtGui import QPainter, QPalette
 from PyQt5.QtWidgets import QWidget
 
 from app.utils.design_tokens import Colors, _rgba_to_qcolor, opaque_surface_color
+from app.widgets.web_composition import hold_web_surface, release_web_surface
 
 
 class HistorySpan(QWidget):
@@ -57,9 +58,7 @@ class HistoryCardCover(QWidget):
         viewer.setFixedHeight(viewer.clamp_surface_height(max(1, self.parentWidget().height())))
         # 透明 WebEngine 的合成子控件默认盖过 Qt 兄弟控件，普通 raise_ 无法盖住池中旧帧。
         surface = viewer.focusProxy()
-        self._web_surface = surface if surface is not None and surface.testAttribute(Qt.WA_AlwaysStackOnTop) else None
-        if self._web_surface is not None:
-            self._web_surface.setAttribute(Qt.WA_AlwaysStackOnTop, False)
+        self._web_surface = surface if hold_web_surface(surface, self) else None
         page = viewer.page()
         self._waiting_for_web_frame = False
         page._history_cover = self
@@ -85,7 +84,7 @@ class HistoryCardCover(QWidget):
         if self._waiting_for_web_frame:
             return
         self._waiting_for_web_frame = True
-        self._web_surface.setAttribute(Qt.WA_AlwaysStackOnTop, True)
+        release_web_surface(self._web_surface, self)
         # 网页先覆盖遮罩。恢复合成顺序之后再向该页面请求帧，确认后撤掉下层和临时底色。
         page.runJavaScript(
             "requestAnimationFrame(() => requestAnimationFrame(() => "
@@ -93,8 +92,7 @@ class HistoryCardCover(QWidget):
         )
 
     def dismiss(self, page=None):
-        if self._web_surface is not None and not sip.isdeleted(self._web_surface):
-            self._web_surface.setAttribute(Qt.WA_AlwaysStackOnTop, True)
+        release_web_surface(self._web_surface, self)
         if page is not None and not sip.isdeleted(page):
             if page.__dict__.get("_history_cover") is self:
                 page.__dict__.pop("_history_cover")

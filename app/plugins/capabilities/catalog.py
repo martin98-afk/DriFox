@@ -126,6 +126,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
         _spec("session.interrupt", _M, "停止当前流式输出（入队，本轮结束后执行）", _BOTH),
         _spec("session.new", _M, "新建会话（入队，停流后执行）", _BOTH),
         _spec("session.send", _M, "发消息驱动一轮对话（入队；ephemeral 不写会话不渲染；可按 window_id 定向）", _BOTH),
+        _spec("session.focus", _M, "激活指定聊天窗口并切换到指定会话", _UI, value_style="factory"),
         _spec("session.persist", _M, "把会话快照落库（不依赖窗口，headless 会话用）", _UI),
         _spec(
             "session.title.commit",
@@ -250,6 +251,20 @@ CATALOG: Dict[str, CapabilitySpec] = {
         _spec("ui.widgets.edge_navigator", _L, "在插件视口创建带预览和书签的刻度导航控件", _UI),
         _spec("ui.dialog", _L, "文件/目录选择、确认框、单行输入（跟随主题）", _UI),
         _spec("ui.events", _L, "订阅/发布 UI 事件总线（主题切换/欢迎页刷新/全局对话报错 conversation_error 等）", _UI),
+        _spec(
+            "conversation.activity",
+            _M,
+            "跨窗口对话活动通知栈（流开始/工具/提问/授权/完成/错误与会话切换）",
+            _UI,
+            value_style="value",
+        ),
+        _spec(
+            "permission.control",
+            _H,
+            "读取并提交指定窗口当前工具授权决定",
+            _UI,
+            value_style="value",
+        ),
         _spec(
             "question.control",
             _M,

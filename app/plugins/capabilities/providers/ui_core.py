@@ -129,6 +129,94 @@ def _window_active(host: Any):
     return current
 
 
+def _live_session(window_id, session_id):
+    """只解析当前确实承载该会话的窗口，过期动作直接失效。"""
+    if not window_id or not session_id:
+        return None
+    win = _resolve_window_by_id(window_id)
+    if win is None:
+        from app.core.infra.window_registry import alive_window_instances
+
+        win = next((w for w in alive_window_instances() if w._window_id == window_id), None)
+    if win is None or getattr(win, "_is_destroyed", False):
+        return None
+    current = win.session_manager.get_current_session()
+    return win if current and current.session_id == session_id else None
+
+
+def _session_focus(host: Any):
+    def focus(window_id: str, session_id: str) -> bool:
+        win = _live_session(window_id, session_id)
+        if win is None:
+            return False
+        tm = _resolve_tab_window()
+        if tm and (index := tm._window_to_index.get(id(win), -1)) >= 0:
+            tm._tab_panel.set_active_index(index)
+            tm._show_conversation_view()
+        top = win.window()
+        if top.isMinimized():
+            top.showNormal()
+        top.show()
+        top.raise_()
+        top.activateWindow()
+        return True
+
+    return focus
+
+
+def _conversation_activity(host: Any, ctx: Any):
+    """跨窗口对话活动通知栈，事件由主程序写入 UIEventBus 历史。"""
+    from app.core.conversation.activity_feed import EV_CONVERSATION_ACTIVITY, activity_bus as bus, snapshot
+
+    def subscribe(callback) -> bool:
+        if not callable(callback):
+            return False
+        bus.subscribe(EV_CONVERSATION_ACTIVITY, callback, plugin_name=ctx.plugin or None)
+        ctx.registry.track_subscription(ctx.plugin, _BusSignal(bus, EV_CONVERSATION_ACTIVITY), callback)
+        return True
+
+    def sessions():
+        from app.core.infra.window_registry import alive_window_instances
+
+        rows = []
+        for win in alive_window_instances():
+            if getattr(win, "_is_destroyed", False):
+                continue
+            session = win.session_manager.get_current_session()
+            if session:
+                rows.append({"window_id": win._window_id, "session_id": session.session_id,
+                             "title": session.name, "state": win._ai_state,
+                             "question_id": win._question_tool_call_id or "",
+                             "permission_id": win.__dict__.get("_manual_permission_id") or ""})
+        return rows
+
+    return {"subscribe": subscribe, "snapshot": snapshot, "sessions": sessions}
+
+
+def _permission_control(host: Any):
+    """绑定窗口当前待决审批，允许伙伴从通知栈代用户决策。"""
+
+    def snapshot(window_id, session_id, call_id):
+        win = _live_session(window_id, session_id)
+        if (not win or not call_id or win._pending_permission_id != call_id
+                or win.__dict__.get("_manual_permission_id") != call_id):
+            return {}
+        return dict(win._pending_permission_tool or {})
+
+    def answer(window_id, session_id, call_id, decision):
+        if decision not in ("allow", "deny") or not snapshot(window_id, session_id, call_id):
+            return False
+        win = _live_session(window_id, session_id)
+        widget = win._permission_floating_widget
+        if widget is None:
+            return False
+        # 复用原生卡的防重放、防误触延迟和人工决策通道。
+        widget._decide(decision, "", "")
+        return win._pending_permission_id != call_id
+
+    return {"snapshot": snapshot, "answer": answer}
+
+
 def _window_host(host: Any):
     """宿主顶层窗口（弹窗 / InfoBar 的合适 parent）。
 
@@ -165,7 +253,7 @@ def _window_current(host: Any):
     def snapshot():
         # host 必须是对话窗口（有 backend）；__global__ 容器 / popout 壳这类
         # 带 _window_id 的非窗口宿主不算，否则拿到空快照还静默回落错窗口
-        win = host if (getattr(host, "_window_id", "") and hasattr(host, "backend")) else None
+        win = host if (getattr(host, "_window_id", "") and getattr(host, "backend", None) is not None) else None
         if win is None:
             tm = _resolve_tab_window()
             win = tm.get_current_window() if tm is not None else None
@@ -283,11 +371,17 @@ def _question_control(host: Any, ctx: Any):
         ctx.registry.track_subscription(ctx.plugin, signal, callback)
         return True
 
-    def snapshot() -> dict:
-        return dict(real.question_control_snapshot() or {}) if real is not None else {}
+    def snapshot(window_id="", session_id="") -> dict:
+        target = _live_session(window_id, session_id) if window_id or session_id else real
+        return dict(target.question_control_snapshot() or {}) if target is not None else {}
 
-    def answer(text: str) -> bool:
-        return bool(real.question_control_answer(str(text or ""))) if real is not None else False
+    def answer(text: str, *, window_id="", session_id="", call_id="") -> bool:
+        target = real
+        if window_id or session_id or call_id:
+            target = _live_session(window_id, session_id)
+            if not target or not call_id or target._question_tool_call_id != call_id:
+                return False
+        return bool(target.question_control_answer(str(text or ""))) if target is not None else False
 
     def countdown(seconds: int) -> bool:
         return bool(real.question_control_countdown(int(seconds or 0))) if real is not None else False
@@ -885,13 +979,22 @@ def _session_control(host: Any):
     queue = get_action_queue()
     backend = getattr(host, "backend", None)
 
-    def interrupt() -> bool:
+    def interrupt(*, window_id="", expected_session_id="") -> bool:
+        if window_id or expected_session_id:
+            target = _live_session(window_id, expected_session_id)
+            if not target or not target._is_streaming:
+                return False
+            target._on_stop_clicked()
+            return True
         return queue.enqueue(wid, "interrupt", {})
 
-    def new_session(title: str = "") -> bool:
-        """新建会话；title 非空时新会话直接用它作标题（交接沿用源会话主题）"""
+    def new_session(title: str = "", *, window_id="", expected_session_id="") -> bool:
         payload = {"title": str(title or "").strip()}
-        return queue.enqueue(wid, "new", payload)
+        if window_id or expected_session_id:
+            if not _live_session(window_id, expected_session_id):
+                return False
+            payload["expected_session_id"] = expected_session_id
+        return queue.enqueue(window_id or wid, "new", payload)
 
     def send(
         text: str,
@@ -900,7 +1003,21 @@ def _session_control(host: Any):
         mode: str = "queue",
         hook_event: str = "SessionSend",
         window_id: str = "",
+        expected_session_id: str = "",
+        attachments=None,
     ) -> bool:
+        if expected_session_id:
+            if not str(text or "").strip() and not attachments:
+                return False
+            if mode != "queue" or not _live_session(window_id or wid, expected_session_id):
+                return False
+            return queue.enqueue(window_id or wid, "send", {
+                "text": text, "expected_session_id": expected_session_id,
+                "attachments": list(attachments or ()), "ephemeral": ephemeral,
+                "hook_event": None,
+            })
+        if attachments:
+            return False
         target_wid = str(window_id or "").strip() or wid
         if not target_wid:
             return False
@@ -2175,6 +2292,9 @@ def register(registry) -> None:
     reg.register("stream.subscribe", _stream_subscribe, surface="ui", owner="core:ui")
     reg.register("stream.errors", _stream_errors, surface="ui", owner="core:ui")
     reg.register("window.active", _window_active, surface="ui", owner="core:ui")
+    reg.register("session.focus", _session_focus, surface="ui", owner="core:ui")
+    reg.register("conversation.activity", _conversation_activity, surface="ui", owner="core:ui")
+    reg.register("permission.control", _permission_control, surface="ui", owner="core:ui")
     reg.register("window.host", _window_host, surface="ui", owner="core:ui")
     reg.register("window.current", _window_current, surface="ui", owner="core:ui")
     reg.register("window.list", _window_list, surface="ui", owner="core:ui")

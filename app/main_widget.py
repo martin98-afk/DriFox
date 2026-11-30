@@ -22934,7 +22934,7 @@ class OpenAIChatToolWindow(ToolWindow):
         finally:
             self.input_area.set_attachment_sync_enabled(True)
 
-    def _build_user_text_with_attachments(self, user_text: str) -> str:
+    def _build_user_text_with_attachments(self, user_text: str, attachments=None) -> str:
         """将附件文件路径拼接到用户文本末尾，支持 [[basename]] 内联占位符替换
 
         常规路径下正文不再含 [[...]]（附件栏是唯一真相源），所有附件走「拼到末尾」
@@ -22945,7 +22945,8 @@ class OpenAIChatToolWindow(ToolWindow):
         未出现占位符的附件 → 照旧拼接到末尾（优雅降级）
         残留的 [[xxx]] 不匹配任何附件 → 自动清除
         """
-        if not self._attachments:
+        attachments = self._attachments if attachments is None else attachments
+        if not attachments:
             # 无附件时，清除文本中残留的 [[...]] 占位符
             return re.sub(r"\[\[[^\]]*\]\]", "", user_text).replace("  ", " ").strip()
 
@@ -22955,7 +22956,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # 正文紧邻，直接替换会产生 "@空D:\..." 这类 mention 与路径粘连的不可读
         # 文本（提及语义与路径边界双双失效，2026-09-16 回溯发送乱码根因）。
         referenced = set()
-        for p in self._attachments:
+        for p in attachments:
             basename = os.path.basename(p)
             placeholder = f"[[{basename}]]"
             if placeholder in user_text:
@@ -22963,7 +22964,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 referenced.add(p)
 
         # 第二轮：未在文本中引用的附件拼到末尾
-        remaining = [p for p in self._attachments if p not in referenced]
+        remaining = [p for p in attachments if p not in referenced]
         if remaining:
             parts = [user_text]
             for p in remaining:
@@ -23067,6 +23068,7 @@ class OpenAIChatToolWindow(ToolWindow):
         preserve_input: bool = False,
         inverse: bool = False,
         ephemeral: bool = False,
+        attachment_paths=None,
     ):
         """发送消息（用户主动发送 / 系统自动发送共用）。
 
@@ -23104,10 +23106,10 @@ class OpenAIChatToolWindow(ToolWindow):
         # 独占模式拦截已移除（用户决策 2026-08-21）：同新建会话——其他标签页
         # 对话不受 autoloop 运行影响（运行卡仅物理覆盖发起 tab 的对话区）。
 
-        if not user_text:
+        if not user_text and attachment_paths is None:
             user_text = self.input_area.toPlainText().strip()
 
-        if not user_text and not self._attachments:
+        if not user_text and not (self._attachments if attachment_paths is None else attachment_paths):
             return
 
         # 纯附件无文字时给一个占位文本
@@ -23265,28 +23267,28 @@ class OpenAIChatToolWindow(ToolWindow):
         # UI 已渲染完成，STOP 按钮已可见，AI 等待状态已显示给用户。
         # 🛡️ 系统自动发送（preserve_input）：跳过附件拼接，用户挂载的附件
         # 属于正在编辑的内容，不属于本次自动发送的邮件文本。
-        _preserve_attachments = preserve_input and bool(self._attachments)
+        attachments = attachment_paths if attachment_paths is not None else ([] if preserve_input else self._attachments)
         _image_paths: list[str] = []  # 仅收集图片路径，编码推迟
         # 原始输入元数据（构建前捕获）：占位符形式正文 + 全量附件路径，随消息落库，
         # 供「撤销到这里」保真回填（重建 chips + 胶囊）；preserve_input（系统自动
         # 发送）的附件属于正在编辑的内容，不属于本条消息，不挂标（与下方拼接分支同口径）
         _raw_input_text: Optional[str] = None
         _input_attachments: Optional[list] = None
-        if self._attachments and not _preserve_attachments:
+        if attachments:
             _raw_input_text = user_text
-            _input_attachments = list(self._attachments)
+            _input_attachments = list(attachments)
             # 先统一处理附件文本替换（含图片 [[basename]] → 路径）— UI 显示和
             # LLM 看到的文本必须一致，所以这一步仍在主线程做（轻量字符串操作）。
             # 用户决策 2026-09-17：图片路径必须保留在正文文本里（视觉模型下
             # multimodal 图片块与路径文本并存，不得剔除路径）。
-            user_text = self._build_user_text_with_attachments(user_text)
+            user_text = self._build_user_text_with_attachments(user_text, attachments)
 
             if _supports_vision:
                 # 视觉模型：收集图片路径到 _image_paths，编码推迟
-                _image_paths = [p for p in self._attachments if os.path.splitext(p)[1].lower() in IMAGE_EXTENSIONS]
+                _image_paths = [p for p in attachments if os.path.splitext(p)[1].lower() in IMAGE_EXTENSIONS]
             else:
                 # 非视觉模型 → 图片路径已作为文本拼入 user_text
-                has_image = any(os.path.splitext(p)[1].lower() in IMAGE_EXTENSIONS for p in self._attachments)
+                has_image = any(os.path.splitext(p)[1].lower() in IMAGE_EXTENSIONS for p in attachments)
                 if has_image:
                     logger.warning(
                         f"[ImageAttach] 模型 {_model_name} 不支持视觉 (caps={_model_caps})，"
@@ -24592,12 +24594,7 @@ class OpenAIChatToolWindow(ToolWindow):
             handlers = {
                 "interrupt": lambda p: self._stop_stream_for_actions(),
                 "new": self._handle_action_new,
-                "send": lambda p: self._on_send_clicked(
-                    str(p.get("text") or ""),
-                    hook_event=p.get("hook_event"),
-                    preserve_input=True,
-                    ephemeral=bool(p.get("ephemeral", True)),
-                ),
+                "send": self._handle_action_send,
                 # #10：一句话组队——开窗（TOCTOU 二次过滤后批量拉起）+ leader 分组/watcher
                 "team_spawn": lambda p: self._drain_team_spawn(p),
                 "team_leader_watch": lambda p: self._drain_team_leader_watch(p),
@@ -24733,12 +24730,29 @@ class OpenAIChatToolWindow(ToolWindow):
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[team_leave] 自动关闭标签页失败: {e}")
 
+    def _action_session_matches(self, payload):
+        expected = payload.get("expected_session_id")
+        if expected is None:
+            return True
+        session = self.session_manager.get_current_session()
+        return bool(session and session.session_id == expected)
+
+    def _handle_action_send(self, payload):
+        if not payload.get("expected_session_id") or self._action_session_matches(payload):
+            kwargs = {"attachment_paths": payload["attachments"]} if "attachments" in payload else {}
+            self._on_send_clicked(
+                str(payload.get("text") or ""), hook_event=payload.get("hook_event"),
+                preserve_input=True, ephemeral=bool(payload.get("ephemeral", True)), **kwargs,
+            )
+
     def _handle_action_new(self, payload: dict):
         """动作队列的新建会话：worker 必须先真正停下
 
         没停住就切会话，旧 worker 会继续把内容写进新会话（工具卡片、流式文本
         全出在新会话里）。这里抛异常中止整条队列，宁可本轮不交接。
         """
+        if payload.get("expected_session_id") and not self._action_session_matches(payload):
+            return
         if self._worker_actually_busy():
             # 收尾阶段 engine 标志可能滞后于 worker 真实退出：先同步停一次再复核。
             # 漏了这一步会误判「worker 未停止」直接中止队列 → 交接静默不换会话。
@@ -25900,12 +25914,25 @@ class OpenAIChatToolWindow(ToolWindow):
 
     # ══════════════════ question.control 能力（插件超时策略用） ══════════════════
 
+    def _publish_request_activity(self, kind, summary="", call_id=""):
+        from app.core.conversation.activity_feed import publish
+
+        manager = self.__dict__.get("session_manager")
+        if manager is not None:
+            publish(self._window_id, manager.get_current_session(), kind, summary, call_id)
+
     def _notify_question_event(self, event: str, payload: dict) -> None:
         """向已订阅的插件广播提问生命周期事件（监听者异常不得影响主流程）
 
         ⚠️ 用 __dict__ 取监听者列表：测试桩以 __new__ 构造（不跑 Qt 基类 __init__），
         PyQt 包装对象上 hasattr/getattr 会抛 RuntimeError 而非 AttributeError。
         """
+        if event == "asked":
+            questions = payload.get("questions") or []
+            prompt = questions[0].get("question", "") if questions and isinstance(questions[0], dict) else ""
+            self._publish_request_activity("question", prompt or "等待回答", payload.get("tool_call_id", ""))
+        elif event == "closed":
+            self._publish_request_activity("question_closed", "提问已结束", self._question_tool_call_id or "")
         listeners = self.__dict__.get("_question_listeners") or []
         for callback in list(listeners):
             try:
@@ -26192,6 +26219,9 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def _dismiss_permission_card(self) -> None:
         """收起审批卡（幂等：未创建/未显示时 no-op）"""
+        manual_id = self.__dict__.pop("_manual_permission_id", "")
+        if manual_id:
+            self._publish_request_activity("permission_closed", "审批已结束", manual_id)
         if getattr(self, "_permission_floating_widget", None) is not None:
             self._card_manager.hide_card("permission", self._window_id)
             self._permission_floating_widget.clear()
@@ -26234,6 +26264,9 @@ class OpenAIChatToolWindow(ToolWindow):
             if getattr(self, "_permission_floating_widget", None) is not None:
                 self._permission_floating_widget.clear()
             changed = True
+        manual_id = self.__dict__.pop("_manual_permission_id", "")
+        if manual_id:
+            self._publish_request_activity("permission_closed", "审批已结束", manual_id)
         if changed:
             self._card_manager.hide_card("question", self._window_id)
             self._card_manager.hide_card("permission", self._window_id)
@@ -26346,6 +26379,8 @@ class OpenAIChatToolWindow(ToolWindow):
             _pl.invalidate()
         widget.updateGeometry()
         self._card_manager.show_card("permission", self._window_id)
+        self._manual_permission_id = tool_call_id
+        self._publish_request_activity("permission", f"{tool_name} 等待授权", tool_call_id)
 
         # 🛡️ 同 _on_question_asked 的安全网：延迟重试展开容器（绕过拖拽检查）
         QTimer.singleShot(200, self._bottom_card_container._do_expand)
@@ -28748,6 +28783,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
         # 从全局实例列表中移除
         try:
+            self._publish_request_activity("closed")
             window_registry.unregister_window(self)
         except Exception:
             pass
@@ -29047,6 +29083,7 @@ class OpenAIChatToolWindow(ToolWindow):
             logger.warning(f"[Interject] 停止链路回收插话失败: {e}")
 
         self._is_streaming = False
+        self._publish_request_activity("stopped", "已停止回复")
         self._set_ai_state("idle")
 
         self._toggle_send_stop(False)

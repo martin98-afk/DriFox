@@ -22,10 +22,9 @@ host 方法/属性引用均经 getattr 兜底（模块对宿主弱耦合：主�
 行为零变化；测试 stub 缺失时静默跳过）。
 """
 
-from PyQt5 import sip
-from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, Qt
+from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, Qt, QTimer
 from PyQt5.QtGui import QColor, QGradient, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QRegion
-from PyQt5.QtWidgets import QMenu, QWidget
+from PyQt5.QtWidgets import QApplication, QDialog, QMenu, QWidget
 
 from app.plugins.contracts.ui_module import UIModule
 from app.utils.app_icon import AppIcon
@@ -33,6 +32,7 @@ from app.utils.design_tokens import Colors, font_size_css, opaque_surface_color
 from app.utils.scroll_tuning import scroll_wheel_to
 from app.utils.theme_manager import theme_manager
 from app.utils.utils import get_font_family_css, get_icon, get_unified_font
+from app.widgets.web_composition import hold_web_surface, release_web_surface
 
 
 class _SessionBarSurface(QWidget):
@@ -86,6 +86,11 @@ class _SessionBarBackdrop(QWidget):
 class SessionBar(QWidget):
     """视口内的定位控件，负责标题表面的尺寸、坐标和可见性。"""
 
+    _LAYER_EVENTS = frozenset((
+        QEvent.Show, QEvent.Hide, QEvent.Resize, QEvent.Move, QEvent.ZOrderChange,
+        QEvent.ParentChange, QEvent.WindowStateChange,
+    ))
+
     def __init__(self, parent):
         super().__init__(parent)
         self._scroll_area = None
@@ -93,6 +98,11 @@ class SessionBar(QWidget):
         self._welcome_active = False
         self._message_top_margin = 0
         self._observed = []
+        self._covered_web_surfaces = set()
+        self._web_overlap = False
+        self._mask_timer = QTimer(self)
+        self._mask_timer.setSingleShot(True)
+        self._mask_timer.timeout.connect(self._sync_layer_masks)
         self._native_layers = ()
         self.surface = _SessionBarSurface(self)
         self._backdrop = None
@@ -180,16 +190,78 @@ class SessionBar(QWidget):
             self._backdrop.update()
         self._backdrop.setGeometry(bounds.translated(drag_offset))
 
-        # 限宽模式下滚动条可能在标题行内部；为其留下真实的原生鼠标命中区域。
-        bar = self._scroll_area.verticalScrollBar()
-        if bar.isVisible():
-            bar_rect = QRect(bar.mapToGlobal(QPoint()) - origin, bar.size())
-            mask = QRegion(self.surface.rect()).subtracted(QRegion(bar_rect))
-            if self.surface.mask() != mask:
-                self.surface.setMask(mask)
-        elif not self.surface.mask().isEmpty():
-            self.surface.clearMask()
+        self._mask_timer.stop()
+        self._sync_layer_masks(drag_offset)
         self._sync_message_inset()
+
+    @staticmethod
+    def _is_popup(widget) -> bool:
+        return isinstance(widget, QDialog) or widget.windowType() in (Qt.Popup, Qt.ToolTip, Qt.Tool)
+
+    def _sync_layer_masks(self, drag_offset=QPoint()) -> None:
+        # 原生浮窗跨过了 QWidget 的堆叠边界。按消息区祖先链向上，只为前方兄弟控件让位。
+        covered = QRegion()
+        for branch, parent in zip(self._observed, self._observed[1:]):
+            for sibling in reversed(parent.children()):
+                if sibling is branch:
+                    break
+                if not isinstance(sibling, QWidget) or sibling is self or sibling.isWindow():
+                    continue
+                if sibling.isVisible() and not sibling.testAttribute(Qt.WA_TransparentForMouseEvents):
+                    region = sibling.mask()
+                    if region.isEmpty():
+                        region = QRegion(sibling.rect())
+                    covered |= region.translated(sibling.mapToGlobal(QPoint()) + drag_offset)
+
+        viewport = self._scroll_area.viewport()
+        viewport_rect = QRect(viewport.mapToGlobal(QPoint()) + drag_offset, viewport.size())
+        web_region = covered.intersected(self._backdrop.geometry()).intersected(viewport_rect)
+        self._web_overlap = not web_region.isEmpty()
+        self._sync_web_surfaces(web_region.translated(-drag_offset))
+
+        owner = self.window()
+        for popup in QApplication.topLevelWidgets():
+            if popup in (self.surface, self._backdrop) or not popup.isVisible() or not self._is_popup(popup):
+                continue
+            parent = popup.parentWidget()
+            if (parent is not None and parent.window() in (owner, self.surface)) or popup in (
+                QApplication.activeModalWidget(), QApplication.activePopupWidget()
+            ):
+                covered |= QRegion(popup.frameGeometry())
+
+        for layer in (self._backdrop, self.surface):
+            visible = QRegion(layer.rect()).subtracted(covered.translated(-layer.pos()))
+            if layer is self.surface:
+                bar = self._scroll_area.verticalScrollBar()
+                if bar.isVisible():
+                    rect = QRect(bar.mapToGlobal(QPoint()) + drag_offset - layer.pos(), bar.size())
+                    visible -= QRegion(rect)
+            if visible == QRegion(layer.rect()):
+                if not layer.mask().isEmpty():
+                    layer.clearMask()
+            else:
+                # Qt 把空 mask 当成取消裁剪，用窗外的像素表示完全遮挡。
+                mask = visible if not visible.isEmpty() else QRegion(-1, -1, 1, 1)
+                if layer.mask() != mask:
+                    layer.setMask(mask)
+
+    def _sync_web_surfaces(self, region: QRegion) -> None:
+        # 透明网页默认最后合成。标题让位的同时，交叠的网页也要交回 QWidget 堆叠顺序。
+        covered = set()
+        if not region.isEmpty():
+            from PyQt5.QtWebEngineWidgets import QWebEngineView
+
+            for view in self._scroll_area.findChildren(QWebEngineView):
+                if view.isVisible() and region.intersects(QRect(view.mapToGlobal(QPoint()), view.size())):
+                    surface = view.focusProxy()
+                    if hold_web_surface(surface, self):
+                        covered.add(surface)
+        if covered == self._covered_web_surfaces:
+            return
+        for surface in self._covered_web_surfaces - covered:
+            release_web_surface(surface, self)
+        self._covered_web_surfaces = covered
+        self.window().update()
 
     def set_welcome_mode(self, active: bool) -> None:
         self._welcome_active = active
@@ -226,6 +298,20 @@ class SessionBar(QWidget):
         self._native_layers = layers
 
     def eventFilter(self, obj, event):
+        kind = event.type()
+        if kind not in self._LAYER_EVENTS or not isinstance(obj, QWidget):
+            return False
+        if obj not in self._observed:
+            if obj in (self, self.surface, self._backdrop):
+                return False
+            if (
+                obj.parentWidget() in self._observed[1:]
+                or (obj.isWindow() and self._is_popup(obj))
+                or (self._web_overlap and self._scroll_area.viewport().isAncestorOf(obj))
+            ):
+                # 合并通知滑入、控件重排产生的事件，等 Qt 完成显隐和堆叠调整再取几何。
+                self._mask_timer.start(0)
+            return False
         # AppKit 在原生拖动循环内同步移动子窗口，避免 Qt 再按屏幕坐标逐帧追赶。
         if event.type() == QEvent.Move and self._native_layers and obj.isWindow():
             return False
@@ -235,8 +321,10 @@ class SessionBar(QWidget):
                 self._backdrop.hide()
             elif self.isVisible() and obj.isVisible():
                 self._show_layers()
-        if event.type() in (QEvent.Resize, QEvent.Move):
+        if kind in (QEvent.Resize, QEvent.Move):
             self._sync_geometry()
+        elif kind == QEvent.ZOrderChange:
+            self._mask_timer.start(0)
         return super().eventFilter(obj, event)
 
     def showEvent(self, event):
@@ -253,11 +341,11 @@ class SessionBar(QWidget):
                     self._width_widget = widget
                 elif widget.objectName() == "chatFrame" and hasattr(widget, "_panel_radius"):
                     self._chat_frame = widget
-                widget.installEventFilter(self)
                 self._observed.append(widget)
                 if widget.isWindow():
                     break
                 widget = widget.parentWidget()
+            QApplication.instance().installEventFilter(self)
         self._show_layers()
 
     def hideEvent(self, event):
@@ -270,10 +358,11 @@ class SessionBar(QWidget):
             self._native_layers = ()
             self.surface.hide()
             self._backdrop.hide()
-            for widget in self._observed:
-                if not sip.isdeleted(widget):
-                    widget.removeEventFilter(self)
+            QApplication.instance().removeEventFilter(self)
+            self._mask_timer.stop()
             self._observed.clear()
+            self._web_overlap = False
+            self._sync_web_surfaces(QRegion())
         self._sync_message_inset()
 
     def refresh_theme(self) -> None:

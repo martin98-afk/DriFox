@@ -8,7 +8,7 @@ import pytest
 def test_catalog_size_and_ids():
     from app.plugins.capabilities import catalog
 
-    assert len(catalog.CATALOG) == 95
+    assert len(catalog.CATALOG) == 99
     for cid, spec in catalog.CATALOG.items():
         assert spec.id == cid
         assert re.fullmatch(r"[a-z]+(\.[a-z][a-z_]*)+", cid), cid
@@ -33,6 +33,8 @@ def test_high_level_set_is_stable():
     assert high == {
         "model.config",
         "session.manage",
+        "app.restart",
+        "permission.control",
         "tool.inject",
         "tool.execute",
         "subagent.run",
