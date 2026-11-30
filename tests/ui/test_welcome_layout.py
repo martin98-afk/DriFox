@@ -9,6 +9,12 @@ from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QLabel, QPushButton
 
 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from app.widgets.project_tray import _ProjectMenu
+
+
+def _visible_menu(tray):
+    """项目浮层是 Qt.Tool（不是 popup），activePopupWidget() 不命中，按可见子对象取。"""
+    return next((m for m in tray.findChildren(_ProjectMenu) if m.isVisible()), None)
 
 
 @pytest.mark.ui
@@ -49,8 +55,10 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
         composer_y = window.input_area.mapTo(window, QPoint()).y()
         tabs_y = card._welcome_tab_host.mapTo(window, QPoint()).y()
         QTest.mouseClick(tray.handle, Qt.LeftButton)
-        menu = QApplication.activePopupWidget()
-        assert menu is not None and menu.search.hasFocus()
+        menu = _visible_menu(tray)
+        # 测试主窗口物理出屏，AppKit 不给离屏 Tool 窗口 key 状态，全局 focusWidget
+        # 恒为 None；这里验证浮层内部焦点控件即可（屏内实测 search 同时持有全局焦点）。
+        assert menu is not None and menu.focusWidget() is menu.search
         assert window.input_area.mapTo(window, QPoint()).y() == composer_y
         assert card._welcome_tab_host.mapTo(window, QPoint()).y() == tabs_y
         assert menu.windowFlags() & Qt.NoDropShadowWindowHint
@@ -68,7 +76,7 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
         assert menu.geometry().bottom() == popup_bottom
         assert menu.projects.currentItem().text() == "canvas_mind"
         QTest.keyClick(menu.search, Qt.Key_Return)
-        qtbot.waitUntil(lambda: window._current_project == "canvas_mind" and QApplication.activePopupWidget() is None)
+        qtbot.waitUntil(lambda: window._current_project == "canvas_mind" and _visible_menu(tray) is None)
         assert window.backend._current_project == "canvas_mind"
         window._show_initial_welcome()
         card = window._welcome_card_cache[window._window_id]
@@ -125,7 +133,7 @@ def test_welcome_temporary_scope_round_trip(ui_app, qtbot):
     def open_menu(tray):
         qtbot.waitUntil(tray.handle.isVisible)
         QTest.mouseClick(tray.handle, Qt.LeftButton)
-        return QApplication.activePopupWidget()
+        return _visible_menu(tray)
 
     try:
         menu = open_menu(window._project_tray)
@@ -180,7 +188,7 @@ def test_welcome_panel_triggers_toggle(ui_app, qtbot):
         service.collapse_project_selector()
         for expected in (True, False, True):
             QTest.mouseClick(window._project_tray.handle, Qt.LeftButton)
-            menu = QApplication.activePopupWidget()
+            menu = _visible_menu(window._project_tray)
             action = next(button for button in menu.findChildren(QPushButton) if button.text() == "管理项目")
             QTest.mouseClick(action, Qt.LeftButton)
             qtbot.waitUntil(lambda: service.page.isVisible() == expected)

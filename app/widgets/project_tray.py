@@ -35,15 +35,25 @@ class _ProjectRow(QStyledItemDelegate):
 
 
 class _ProjectMenu(QWidget):
-    """独立浮层。项目过滤及窗口尺寸都不会改变输入区几何。"""
+    """独立浮层。项目过滤及窗口尺寸都不会改变输入区几何。
+
+    刻意不用 Qt.Popup：macOS 上它映射到 canBecomeKeyWindow=NO 的 QNSPanel（实测
+    Qt.Popup show 之后 canBecomeKey 恒 False），成不了 key window，AppKit 就不会给
+    窗口挂 NSTextInputClient 输入上下文——搜索框里拼音/候选词全部失效，只剩原始
+    按键直接上屏成英文，WA_InputMethodEnabled 也救不回来。改 Qt.Tool：同为 QNSPanel
+    但 canBecomeKey=YES，activateWindow() 后 isKey=True，IME 正常挂载。
+
+    popup 附带的两条语义自行补齐：点外部关闭与「吞掉关闭的那次按下」（原
+    WA_NoMouseReplay）由 show 期间的 app 级事件过滤器实现，Esc 关闭在 keyPressEvent。
+    """
 
     def __init__(self, tray):
-        # Windows 为 Qt.Popup 绘制矩形系统阴影，圆角表面由子面板独立绘制。
-        super().__init__(tray, Qt.Popup | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+        # NoDropShadowWindowHint：禁掉 Windows 对无边框顶层窗的系统直角投影
+        #（会在透明边距外露出套层直角框），圆角表面由子面板独立绘制。
+        super().__init__(tray, Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
         self.setObjectName("projectMenuPopup")
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_DeleteOnClose)
-        self.setAttribute(Qt.WA_NoMouseReplay)
         self.tray = tray
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -166,10 +176,30 @@ class _ProjectMenu(QWidget):
     def _choose_current(self):
         self._choose(self.projects.currentItem())
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        # Tool 窗口没有 popup grab：点外部关闭、切到别的 app 关闭都在 app 级过滤器里补。
+        QApplication.instance().installEventFilter(self)
+
+    def hideEvent(self, event):
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+        super().hideEvent(event)
+
     def eventFilter(self, watched, event):
         if watched is self.search and event.type() == QEvent.KeyPress and event.key() in (Qt.Key_Down, Qt.Key_Up):
             QApplication.sendEvent(self.projects, event)
             return True
+        kind = event.type()
+        if kind == QEvent.MouseButtonPress:
+            if not self.frameGeometry().contains(event.globalPos()):
+                self.close()
+                # 吞掉这次按下：等价原 popup 的 WA_NoMouseReplay，禁止下层控件
+                # 在浮层关闭后「接力」响应（否则点项目按钮会关掉又立刻重开）。
+                return True
+        elif kind == QEvent.ApplicationDeactivate:
+            self.close()
         return super().eventFilter(watched, event)
 
     def keyPressEvent(self, event):
@@ -276,7 +306,9 @@ class ProjectTray(QFrame):
         # macOS 上 setFixedSize 的 popup 首次 show 会被 Cocoa 上移约 20px（Windows 无此行为），
         # 显示后按同一锚点重定位一次，菜单底边才真正贴住项目按钮。
         menu._position()
-        menu.search.setFocus(Qt.PopupFocusReason)
+        # Tool 窗口 show 时不会自动激活；不成为 key window 输入法依然挂不上来。
+        menu.activateWindow()
+        menu.search.setFocus(Qt.OtherFocusReason)
 
     def hideEvent(self, event):
         super().hideEvent(event)
