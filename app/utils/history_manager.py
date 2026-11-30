@@ -1470,21 +1470,22 @@ class HistoryManager:
             record = self._history_sessions[index]
         return self._archive_session_record(record)
 
-    def delete_history_by_id(self, session_id: str) -> bool:
+    def delete_history_by_id(self, session_id: str, *, missing_ok: bool = False) -> bool:
         """永久删除历史记录。等待已交给后台的旧快照，避免删除后被写回。"""
         self._ensure_history_loaded()
         if not self._wait_inflight_saves():
             return False
         with self._history_lock:
             index = self.find_index_by_session_id(session_id)
-            if index is None:
+            if index is None and not missing_ok:
                 return False
             if self._use_sqlite and (self._session_store is None or not self._session_store.delete_session(session_id)):
                 return False
             if self._pending_save_session_id == session_id:
                 self._pending_save_session_id = None
                 self._cancel_save_timer()
-            self._history_sessions.pop(index)
+            if index is not None:
+                self._history_sessions.pop(index)
             self._mark_cache_dirty()
             return True
 

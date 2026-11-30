@@ -16,16 +16,18 @@ from app.utils.diff_review_html import REVIEW_CONTROLS
 from app.utils.diff_viewer import _DiffWebPage, _cleanup_temp_files, _load_html_to_webview
 
 
-class _ReviewBridge(QObject):
+class _ClipboardBridge(QObject):
+    @pyqtSlot(str)
+    def copyPath(self, path: str) -> None:
+        QApplication.clipboard().setText(path)
+
+
+class _ReviewBridge(_ClipboardBridge):
     def __init__(self, host, owner, session_id, page):
         super().__init__(page)
         self.host = weakref.ref(host)
         self.owner = weakref.ref(owner)
         self.session_id = session_id
-
-    @pyqtSlot(str)
-    def copyPath(self, path: str) -> None:
-        QApplication.clipboard().setText(path)
 
     @pyqtSlot(str, result=str)
     def appendDraft(self, text):
@@ -55,7 +57,31 @@ class _ReviewPage(_DiffWebPage):
         super()._open_file(str(self.root / target if self.root else target))
 
 
-class DiffReviewTab(QWebEngineView):
+class DiffReviewView(QWebEngineView):
+    """工作台共用的差异渲染器。只有对话审阅页提供行评论桥接。"""
+
+    def __init__(self, parent, project_root, bridge_factory=_ClipboardBridge):
+        super().__init__(parent)
+        self.page_view = _ReviewPage(Path(project_root) if project_root else None, self)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setStyleSheet("background:transparent;")
+        self.page_view.setBackgroundColor(Qt.transparent)
+        self.setPage(self.page_view)
+        self.channel = QWebChannel(self.page_view)
+        self.bridge = bridge_factory(self.page_view)
+        self.channel.registerObject("review", self.bridge)
+        self.page_view.setWebChannel(self.channel)
+        self._temp_files = []
+        files = self._temp_files
+        self.destroyed.connect(lambda: _cleanup_temp_files(files))
+
+    def load_report(self, html):
+        _cleanup_temp_files(self._temp_files)
+        html = html.removesuffix("</body></html>") + REVIEW_CONTROLS + "</body></html>"
+        _load_html_to_webview(self, html, self._temp_files)
+
+
+class DiffReviewTab(DiffReviewView):
     @classmethod
     def open_report(cls, host, owner, html, title, project_root=None):
         session_id = owner._current_session_id
@@ -80,7 +106,7 @@ class DiffReviewTab(QWebEngineView):
         return tab
 
     def __init__(self, host, owner, session_id, html, title, project_root):
-        super().__init__(owner)
+        super().__init__(owner, project_root, lambda page: _ReviewBridge(host, owner, session_id, page))
         self.host = weakref.ref(host)
         self.owner = weakref.ref(owner)
         self.session_id = session_id
@@ -88,19 +114,7 @@ class DiffReviewTab(QWebEngineView):
         self.tab_id = f"diff-review-{id(self)}"
         self.closed = False
         self.panel = host.workbench_panel
-        self.page_view = _ReviewPage(Path(project_root) if project_root else None, self)
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setStyleSheet("background:transparent;")
-        self.page_view.setBackgroundColor(Qt.transparent)
-        self.setPage(self.page_view)
-        self.channel = QWebChannel(self.page_view)
-        self.bridge = _ReviewBridge(host, owner, session_id, self.page_view)
-        self.channel.registerObject("review", self.bridge)
-        self.page_view.setWebChannel(self.channel)
-        files = []
-        self.destroyed.connect(lambda: _cleanup_temp_files(files))
-        html = html.removesuffix("</body></html>") + REVIEW_CONTROLS + "</body></html>"
-        _load_html_to_webview(self, html, files)
+        self.load_report(html)
         owner.destroyed.connect(self.close_review)
         host.activeTabChanged.connect(self.sync_owner)
 

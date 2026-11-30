@@ -137,12 +137,15 @@ def _make_min_stub():
 
     inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
 
+    inst._window_id = "test-window"
     inst._session_dirty = True
     inst._current_session_id = None
     inst._current_project = "默认项目"
     inst._is_destroyed = False
 
-    session = MagicMock()
+    from app.core.conversation.chat_session import ChatSession
+
+    session = ChatSession()
     session.messages = [{"role": "user", "content": "hi"}]
     session.session_id = "sess-001"
     session.system_prompt = ""
@@ -153,7 +156,7 @@ def _make_min_stub():
 
     history_manager = MagicMock()
     history_manager.save_session.return_value = None
-    history_manager.update_session.return_value = None
+    history_manager.update_session_by_id.return_value = False
     inst.history_manager = history_manager
 
     inst._team_run_id = None
@@ -179,7 +182,6 @@ class TestSaveCurrentSessionToHistoryBehavior:
     def test_save_calls_notify(self):
         OpenAIChatToolWindow = self._target_class()
         stub = _make_min_stub()
-        stub._history_card = None
 
         with patch.object(OpenAIChatToolWindow, "_notify_history_data_changed") as spy:
             OpenAIChatToolWindow._save_current_session_to_history(stub)
@@ -188,7 +190,6 @@ class TestSaveCurrentSessionToHistoryBehavior:
     def test_save_still_persists(self):
         OpenAIChatToolWindow = self._target_class()
         stub = _make_min_stub()
-        stub._history_card = None
         with patch.object(OpenAIChatToolWindow, "_notify_history_data_changed"):
             OpenAIChatToolWindow._save_current_session_to_history(stub)
         stub.history_manager.save_session.assert_called_once()

@@ -1271,7 +1271,12 @@ def is_session_empty(session) -> bool:
     Returns:
         是否为空
     """
-    return not session or not session.messages
+    from app.core.conversation.message_content import _is_hook_message
+
+    return not session or not any(
+        msg.get("role") in ("user", "assistant", "tool") and not _is_hook_message(msg)
+        for msg in session.messages
+    )
 
 
 def truncate_messages_at_round(session, round_index: int, round_ranges: list) -> bool:

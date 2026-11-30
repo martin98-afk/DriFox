@@ -256,6 +256,7 @@ body.picker-open .sidebar {display:flex; position:absolute; left:8px; top:43px; 
             copy.textContent = '✓';
             setTimeout(function() { copy.innerHTML = '<i class="copy-icon" aria-hidden="true"></i>'; }, 1000);
         };
+        if (!channel.objects.review.appendDraft) return;
         const anchors = new Map();
         const notes = new Map();
         const editors = new Map();

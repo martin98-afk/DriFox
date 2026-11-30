@@ -103,6 +103,8 @@ def _msg_feature(msg: Any):
         return (
             msg.get("role", ""),
             user_turn_id(msg),
+            str(msg.get("timestamp") or ""),
+            msg.get("ts_ms") if isinstance(msg.get("ts_ms"), (int, str)) else None,
             msg.get("_hook_event", ""),
             msg.get("model_name", ""),
             msg.get("provider_name", ""),

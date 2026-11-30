@@ -191,7 +191,6 @@ from app.widgets.conversation_node_preview import (
 from app.widgets.height_commit_batch import HeightCommitBatch
 from app.widgets.history_first_paint import HistoryFirstPaintGate
 from app.widgets.resize_orchestrator import ResizeOrchestrator
-from app.widgets.cards.settings.file_undo_card import FileUndoCard
 from app.widgets.cards.floating.undo_delete_store import (
     KIND_DELETE_ROUND,
     KIND_UNDO_TO_ROUND,
@@ -214,7 +213,6 @@ from app.widgets.ui_helpers import (
     _detach_focus_from_widgets,
     add_message_to_layout,
     build_node_preview_from_session,
-    clear_and_show_welcome,
     create_assistant_card_widget,
     delete_widgets_from_layout,
     find_user_round_index,
@@ -17212,6 +17210,22 @@ class OpenAIChatToolWindow(ToolWindow):
     def _invalidate_current_session_card_cache(self):
         invalidate_session_card_cache(self.session_manager.get_current_session(), self._session_card_cache)
 
+    def _discard_empty_session_history(self, session):
+        """移除空会话的历史记录，保留当前草稿及撤销栈。"""
+        session._has_user_message_cached = False
+        removed = not self.history_manager or self.history_manager.delete_history_by_id(
+            session.session_id, missing_ok=True
+        )
+        session._empty_history_cleanup_pending = not removed
+        self._session_dirty = not removed
+        if not removed:
+            logger.warning(f"[History] 空会话清理失败，保存时重试: {session.session_id}")
+            return
+        self._current_session_id = None
+        if not getattr(self, "_is_destroyed", False):
+            self._notify_history_data_changed()
+            self._refresh_chat_tree()
+
     def _persist_session_after_mutation(self):
         session = self.session_manager.get_current_session()
         if not session:
@@ -17220,21 +17234,16 @@ class OpenAIChatToolWindow(ToolWindow):
         session.set_messages(session.messages, preserve_compaction=False)
 
         if is_session_empty(session):
-            if self._current_session_id is not None and self.history_manager:
-                idx = self.history_manager.find_index_by_session_id(self._current_session_id)
-                if idx is not None:
-                    self.history_manager.archive_history(idx)
-                self._current_session_id = None
-            self._session_dirty = False
             # 🛡️ 空会话也必须设置截断哨兵：撤销/删除至空后，old worker 的
             # finished_with_messages / _on_finalize_complete 回调仍可能延迟到达，
             # 无哨兵会用旧快照全量覆写空会话 → 已撤销消息复活并被 save+flush
             # 持久化（UI 卡片已删但消息列表仍残留）。调用方仅截断路径，无误伤。
             self._truncation_sentinel = {
                 "session_id": session.session_id,
-                "messages_len": 0,
+                "messages_len": len(session.messages),
                 "set_at": time.time(),
             }
+            self._discard_empty_session_history(session)
             return
 
         if self.history_manager:
@@ -17273,7 +17282,7 @@ class OpenAIChatToolWindow(ToolWindow):
             f"[DEBUG-diagnose-welcome] _finalize_local_session_mutation: session_empty={_diag_session_empty}, msg_count={_diag_msg_count}"
         )
 
-        if is_session_empty(session):
+        if _diag_session_empty:
             logger.info("[DEBUG-diagnose-welcome] Session is empty, will show welcome card")
             self._clear_chat_area()
             self.node_preview.clear_nodes()
@@ -17298,18 +17307,18 @@ class OpenAIChatToolWindow(ToolWindow):
     def _on_clear_shortcut(self):
         if getattr(self, "_is_destroyed", False):
             return
-        # 🛡️ 失效欢迎卡片缓存：清空会话后历史数据已变化，避免 _get_or_create_welcome_card
-        # 命中旧缓存导致"最近会话"停留在清空前的旧快照（与 _create_new_session 一致）。
-        self._invalidate_welcome_card()
-        # 使用辅助函数清空并显示欢迎
-        clear_and_show_welcome(
-            session=self.session_manager.get_current_session(),
-            session_card_cache=self._session_card_cache,
-            clear_chat_func=self._clear_chat_area,
-            clear_preview_func=self.node_preview.clear_nodes,
-            get_welcome_func=self._get_or_create_welcome_card,
-            add_widget_func=lambda w: QTimer.singleShot(0, lambda: self._add_chat_widget(w)),
-        )
+        session = self.session_manager.get_current_session()
+        if not session:
+            return
+        if self._is_streaming:
+            self._truncation_sentinel = {"session_id": session.session_id, "messages_len": 0, "set_at": time.time()}
+            self._on_stop_clicked()
+        session.clear()
+        self._message_batch = []
+        self._batch_cards = []
+        self._build_user_prefix_cache()
+        self._persist_session_after_mutation()
+        self._finalize_local_session_mutation()
         # GC 钩子：清空聊天区后防抖触发全局缓存清理 + 堆回收
         self._schedule_gc_hook()
 
@@ -19944,6 +19953,8 @@ class OpenAIChatToolWindow(ToolWindow):
                     **self._api_usage_kwargs(session),
                     **worktree_kwargs,
                 )
+                self._notify_history_data_changed()
+                self._refresh_chat_tree()
         except Exception as e:
             logger.error(f"[RESTORE] Failed to persist session: {e}")
 
@@ -19962,10 +19973,16 @@ class OpenAIChatToolWindow(ToolWindow):
         for op in ops:
             file_path = op.get("file_path")
             content = load_op_content(op)
-            if not file_path or content is None:
+            if not file_path:
                 continue
             try:
                 target = Path(file_path)
+                if op.get("was_absent"):
+                    target.unlink(missing_ok=True)
+                    restored += 1
+                    continue
+                if content is None:
+                    continue
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(content)
                 restored += 1
@@ -20010,6 +20027,9 @@ class OpenAIChatToolWindow(ToolWindow):
             seen.add(file_path)
             try:
                 target = Path(file_path)
+                if not target.exists():
+                    snapshots.append({"file_path": file_path, "was_absent": True})
+                    continue
                 if not target.is_file():
                     continue
                 if target.stat().st_size > self.FILE_SNAPSHOT_MAX_BYTES:
@@ -20141,7 +20161,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # 间接调用，但异常路径可能跳过，此处确保徽章同步）
         self._update_history_questions_badge()
 
-    def _undo_from_message(self, card: MessageCard):
+    def _undo_from_message(self, card: MessageCard, *, selected_ops=None):
         if card.role != "user":
             return
 
@@ -20223,6 +20243,37 @@ class OpenAIChatToolWindow(ToolWindow):
             logger.warning("[UNDO] Cannot determine valid round_index for card")
             return
 
+        if selected_ops is None:
+            pending = self.__dict__.get("_pending_file_undo")
+            if pending is not None:
+                pending.close_review()
+            call_ids = self._get_all_tool_call_ids_from_round(round_index)
+            if call_ids and self.backend.tool_executor and self.backend.file_recorder:
+                operations = collect_operations_for_round(self.backend.file_recorder, session.session_id, call_ids)
+                if operations:
+                    from app.widgets.file_undo_review import FileUndoReview
+
+                    version = session._messages_version
+                    review = FileUndoReview(TabManagerWindow.get_instance(), self, operations)
+
+                    def confirm(selected):
+                        if (
+                            self.session_manager.get_current_session() is not session
+                            or session._messages_version != version
+                            or not self._is_widget_alive(card)
+                        ):
+                            InfoBar.warning(
+                                "撤销范围已变化", "请从目标消息重新打开撤销更改。",
+                                parent=self.window(), duration=4000, position=InfoBarPosition.BOTTOM,
+                            )
+                            return
+                        self._undo_from_message(card, selected_ops=selected)
+
+                    review.confirmed.connect(confirm)
+                    self._pending_file_undo = review
+                    review.open()
+                    return
+
         # === 构造回退条目（本地持有，截断成功后才入栈）===
         # 🛡️ 索引口径基于 canonical_now 而非 session.messages：consolidate_messages
         # 可能过滤掉非标准消息，长度不一致时直接切片会取错位置（见 _build_undo_entry）。
@@ -20244,11 +20295,7 @@ class OpenAIChatToolWindow(ToolWindow):
             f"canonical_len={len(canonical_now)}"
         )
 
-        # 🛡️ 设置截断哨兵，必须领先于 _on_stop_clicked（与 _delete_message 同理）：
-        # stop 触发的 deferred finalize（_on_finalize_complete / finished_with_messages）
-        # 可能在 FileUndoCard.exec_() 嵌套事件循环期间到达，此时截断尚未执行；
-        # 且若撤销最终截断至空会话，_persist_session_after_mutation 空分支曾不设哨兵，
-        # old worker 快照会复活已撤销消息并落盘（UI 卡片已删但消息残留）。
+        # 确认后才停止生成。先设截断哨兵，防止迟到的 finalize 写回旧消息。
         if self._is_streaming:
             self._truncation_sentinel = {
                 "session_id": session.session_id,
@@ -20257,71 +20304,6 @@ class OpenAIChatToolWindow(ToolWindow):
             }
             self._on_stop_clicked()
 
-        # 获取待回滚的文件操作（从该轮次到最后的全部）
-        all_call_ids = self._get_all_tool_call_ids_from_round(round_index)
-
-        # 如果有文件操作，显示预览对话框
-        if all_call_ids and self.backend.tool_executor and self.backend.file_recorder:
-            # 使用辅助函数收集操作
-            operations = collect_operations_for_round(
-                self.backend.file_recorder, self._current_session_id, all_call_ids
-            )
-
-            if operations:
-                # 🛡️ 快照必须在弹窗打开**之前**完成：弹窗内既能整体回滚，也能逐行
-                # 撤销（FileUndoCard._undo_one），事后再读磁盘拿到的已是回滚后的旧内容。
-                file_snapshots = self._snapshot_files_for_restore(operations)
-
-                dialog = FileUndoCard(operations, self.backend.file_recorder, self)
-                result = dialog.exec_()
-
-                if result == FileUndoCard.CANCEL:
-                    # 🛡️ 取消撤销 = 会话保持原样，恢复「正常 stop」语义：
-                    # 清除 stop 前设置的截断哨兵，让 deferred finalize 的
-                    # partial 消息正常保存（否则 partial 会被哨兵误拦丢失）。
-                    self._truncation_sentinel = None
-                    return  # 取消撤销，什么都不做
-
-                current = self.session_manager.get_current_session()
-                if current is not session or (
-                    isinstance(turn_id, str)
-                    and find_turn_index(consolidate_messages(current.messages), turn_id) != round_index
-                ):
-                    self._truncation_sentinel = None
-                    logger.warning("[UNDO] 确认期间目标轮次发生变化，请重新选择")
-                    return
-                # 执行回滚 - 只还原选中的操作
-                selected_ops = dialog.get_selected_operations()
-                if selected_ops:
-                    # 已回滚的文件 = 本次选中的 + 弹窗内逐行撤销掉的（后者已从
-                    # dialog.operations 移除）。这些文件恢复消息时要一起写回。
-                    rolled_back = {op.get("file_path") for op in selected_ops}
-                    rolled_back |= {op.get("file_path") for op in operations} - {
-                        op.get("file_path") for op in dialog.operations
-                    }
-                    undo_entry.file_restore_ops = [
-                        snap for snap in file_snapshots if snap.get("file_path") in rolled_back
-                    ]
-
-                    rollback_result = self.backend.file_recorder.rollback_operations(selected_ops)
-                    self._show_undo_result(rollback_result)
-
-        # 再次验证 round_index 是否仍有效（dialog.exec_() 期间 session 可能变化）
-        session_final = self.session_manager.get_current_session()
-        if session_final:
-            canonical_final = consolidate_messages(session_final.messages)
-            round_ranges_final = get_user_round_ranges(canonical_final)
-            if round_index < 0 or round_index >= len(round_ranges_final):
-                logger.warning(
-                    "[UNDO] round_index became invalid after dialog, recalculating: "
-                    f"round_index={round_index}, available={len(round_ranges_final)}"
-                )
-                # 尝试通过布局重新计算
-                round_index = self._find_user_round_index_for_card(card)
-                if round_index is None or round_index < 0 or round_index >= len(round_ranges_final):
-                    logger.error("[UNDO] Cannot recover round_index after dialog, aborting undo")
-                    return
-
         # 🛡️ 截断前捕获原始输入元数据：_truncate_session_from_user_round 内部会
         # 重建 _message_batch（被撤回的 round 已移除），之后再按 card._message_index
         # 查批次必然落空 → 静默降级成纯文本回填（2026-09-17 撤回丢 chips 根因）
@@ -20329,6 +20311,18 @@ class OpenAIChatToolWindow(ToolWindow):
 
         if not self._truncate_session_from_user_round(round_index=round_index, card=card):
             return
+
+        if selected_ops:
+            from app.widgets.cards.floating.undo_delete_store import release_ops
+
+            snapshots = self._snapshot_files_for_restore(selected_ops)
+            result = self.backend.file_recorder.rollback_operations(selected_ops, keep_backups=True)
+            for snap in snapshots:
+                if snap["file_path"] in result.failed_files:
+                    release_ops([snap])
+                else:
+                    undo_entry.file_restore_ops.append(snap)
+            self._show_undo_result(result)
 
         # 入栈并显示撤销卡片（显隐统一由 CardManager 驱动）
         self._undo_store().push(undo_entry)
@@ -25244,34 +25238,29 @@ class OpenAIChatToolWindow(ToolWindow):
             "token_calibration_model": getattr(session, "token_calibration_model", "") or "",
         }
 
+    def _session_has_history_to_save(self, session) -> bool:
+        if not session:
+            return False
+        if getattr(session, "_has_user_message_cached", False) and session.messages:
+            return True
+        if is_session_empty(session):
+            if getattr(session, "_empty_history_cleanup_pending", False):
+                self._discard_empty_session_history(session)
+            return False
+        session._empty_history_cleanup_pending = False
+        if any(map(counts_as_session_input, session.messages)):
+            session._has_user_message_cached = True
+            return True
+        return bool((getattr(session, "metadata", None) or {}).get("_ephemeral_session"))
+
     def _save_current_session_to_history(self):
         session = self.session_manager.get_current_session()
         # 临时对话页守卫：页内会话一律不落盘、不进历史（流式结束/后台 finalize 高频路径）
         if getattr(session, "is_temp", False):
             return
-        saved_messages = list(session.messages or []) if session else []
-        if not saved_messages:
+        if not self._session_has_history_to_save(session):
             return
-
-        # 🛡️ 团队解散空白会话守卫：跳过没有用户消息的会话。
-        # 团队批量创建窗口时 create_session 触发 SessionStart hook 注入团队指引
-        # （role=user 但带 _hook_event）。若团队在首次真实对话前被解散/离开
-        # （_team_run_id 已清空），后台 finalize 链（_launch_background_finalize）
-        # 强制置脏后走本方法保存——旧实现仅检查 saved_messages 非空 + _session_dirty，
-        # 会把仅含 hook 消息的空白会话落库成普通类型记录（历史面板出现大量空白
-        # 普通会话）。与 _auto_save_current_session 同口径：team 邮件
-        # （_hook_event="TeamMail"）视为真实用户问题（邮件触发的对话应保存），
-        # 其余 hook 消息不算。
-        # [E8-机2] 会话级布尔态（与 _auto_save_current_session 同口径）：首扫确认
-        # 后置 True（挂 session 对象，切会话自然重置），置 True 后跳过全量 any 扫。
-        if not getattr(session, "_has_user_message_cached", False):
-            if any(map(counts_as_session_input, saved_messages)):
-                session._has_user_message_cached = True
-        # 只有 ephemeral 消息的会话（系统驱动）也放行
-        if not getattr(session, "_has_user_message_cached", False) and not (
-            getattr(session, "metadata", None) or {}
-        ).get("_ephemeral_session"):
-            return
+        saved_messages = list(session.messages)
 
         # 🛡️ 跳过无变更保存：自上次保存后会话没有新消息/修改，
         # 避免 _do_post_stream_cleanup 等延迟清理路径重复持久化。
@@ -27965,6 +27954,8 @@ class OpenAIChatToolWindow(ToolWindow):
             # 标签页隔离：仅活跃窗口可推送 UI 更新
             if tm.get_current_window() is not self:
                 return
+            if pending := self.__dict__.get("_pending_file_undo"):
+                pending.sync_owner()
             for view in tuple(self.__dict__.get("_diff_review_tabs", {}).values()):
                 view.sync_owner()
             tm.refresh_workbench()
@@ -28433,26 +28424,7 @@ class OpenAIChatToolWindow(ToolWindow):
             sync 模式：保持原行为，返回会话标题（无人消费，兼容保留）。
         """
         session = self.session_manager.get_current_session()
-        if not session or not session.messages:
-            return None
-
-        # 临时对话页守卫：页内会话一律不落盘、不进历史（守卫链最前，先于一切持久化路径）
-        if getattr(session, "is_temp", False):
-            return None
-
-        # 跳过没有用户消息的会话（SessionStart hook 产生的空会话不应保存到历史）
-        # 🛡️ R7 修复：team 邮件（_hook_event="TeamMail"）视为真实用户问题
-        # → mail-only 会话也能自动保存到历史（之前被全过滤误伤，永不落库）
-        # [E8-机2] 会话级布尔态：首扫确认后置 True（挂 session 对象，切会话自然重置）。
-        # 用户消息只增不减，置 True 后跳过全量 any 扫；扫到 False 不置位（每轮重扫，
-        # 与原行为等价——后来出现的用户消息仍能放行）。
-        if not getattr(session, "_has_user_message_cached", False):
-            if any(map(counts_as_session_input, session.messages)):
-                session._has_user_message_cached = True
-        # 只有 ephemeral 消息的会话（系统驱动）也放行
-        if not getattr(session, "_has_user_message_cached", False) and not (
-            getattr(session, "metadata", None) or {}
-        ).get("_ephemeral_session"):
+        if getattr(session, "is_temp", False) or not self._session_has_history_to_save(session):
             return None
 
         # 🛡️ 跳过无变更保存：自上次保存后会话没有被修改，

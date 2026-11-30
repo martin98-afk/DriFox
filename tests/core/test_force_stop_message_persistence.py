@@ -283,62 +283,20 @@ def test_singleton_helper_used_for_both_close_and_finalize():
 
 
 def test_on_finalize_complete_handles_empty_messages_with_persistence():
-    """
-    🔴 修复 #2：daemon 拿到空 interrupted_messages 时（与 closeEvent 并发被双解锁），
-    必须补一次 _save_current_session_to_history。
+    """停止时后台返回空快照也要保存当前会话，且只派发一次写盘。"""
+    widget = _make_widget_with_session([{"role": "user", "content": "提问"}])
+    widget._is_destroyed = False
+    widget._session_switched = False
+    widget._pending_send_after_truncation = False
+    widget._save_current_session_to_history = MagicMock()
+    widget._persist_stop_elapsed = MagicMock()
+    widget._update_node_preview = MagicMock()
+    widget.backend = None
 
-    修复前（直接命中 else 分支，只有 _persist_stop_elapsed）：
-        else:
-            self._persist_stop_elapsed()
-    修复后（save+flush 提取到 if/else 外部，两分支共享一次）：
-        ... if else ... # 各自只调 _persist_stop_elapsed（写 elapsed）
-        # 统一的 save+flush（一次）
-        if self.history_manager:
-            self._save_current_session_to_history()
-            self.history_manager.flush()
-    """
-    import re
-    src = inspect.getsource(mw.OpenAIChatToolWindow._on_finalize_complete)
+    widget._on_finalize_complete([])
 
-    # 函数体内无论走哪个分支，最终都有统一的一次 save+flush
-    # 检查 _save_current_session_to_history 和 flush 在 if/else 外部
-    save_count = src.count("_save_current_session_to_history")
-    flush_count = src.count("history_manager.flush()")
-
-    # 至少各出现 1 次（统一 save），sentinel 分支可能有 0 次（保存已在 _persist_session_after_mutation 完成）
-    assert save_count >= 1, \
-        f"函数内必须有 save，当前 {save_count} 次"
-    assert flush_count >= 1, \
-        f"函数内必须有 flush，当前 {flush_count} 次"
-
-    # 统一 save+flush 不应在 else 内部（避免双写），也不应在 if 内部（避免双写）
-    # 检查 else 块内没有 save
-    else_match = re.search(
-        r"else:.*?(?=\n        # |\n        elif|\n    def |\Z)",
-        src,
-        re.DOTALL,
-    )
-    if else_match:
-        else_body = else_match.group(0)
-        # 用 "self._save_current_session_to_history("（带 self.）区分注释 vs 实际调用
-        # 注释里可能提到 _save_current_session_to_history，但实际调用必须是 self. 前缀
-        assert "self._save_current_session_to_history(" not in else_body, \
-            "save+flush 必须提到 if/else 外部（统一一次），否则 else 分支又 save = 双写"
-        assert "self.history_manager.flush()" not in else_body, \
-            "flush 必须提到 if/else 外部"
-
-    # if 块内也不应有实际 save 调用
-    if_match = re.search(
-        r"if interrupted_messages:.*?(?=\n        else:)",
-        src,
-        re.DOTALL,
-    )
-    if if_match:
-        if_body = if_match.group(0)
-        assert "self._save_current_session_to_history(" not in if_body, \
-            "save+flush 必须提到 if/else 外部（统一一次），否则 if 分支又 save = 双写"
-        assert "self.history_manager.flush()" not in if_body, \
-            "flush 必须提到 if/else 外部"
+    widget._save_current_session_to_history.assert_called_once_with()
+    widget.history_manager.flush_async.assert_called_once_with()
 
 
 def test_on_finalize_complete_sentinel_hit_persists_elapsed():

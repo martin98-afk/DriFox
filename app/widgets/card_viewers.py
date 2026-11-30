@@ -17,7 +17,7 @@ import weakref
 from datetime import datetime
 from functools import lru_cache
 from html import escape, unescape
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Generator, List, Optional
 import orjson as json
 import sip
 from loguru import logger
@@ -1921,6 +1921,7 @@ class CodeWebViewer(QWebEngineView):
         保留，池中 viewer 的 PID 要交给 B4 强回收护栏做「在用」判定，
         清零会让该进程被误杀。
         """
+        self._cancel_pending_export()
         try:
             if self.page() and self._is_js_ready:
                 self.page().runJavaScript(_RESET_CONTENT_FOR_REUSE_JS)
@@ -11438,7 +11439,7 @@ class CodeWebViewer(QWebEngineView):
 
         # 导出
         export_action = menu.addAction(get_icon("导入"), "导出")
-        export_action.triggered.connect(self._export_message)
+        export_action.triggered.connect(self._export_message, Qt.QueuedConnection)
 
         # Phase D：插件右键菜单项（target="message_card"）
         context = {
@@ -11599,14 +11600,29 @@ class CodeWebViewer(QWebEngineView):
         """
         from PyQt5.QtWidgets import QFileDialog
 
-        default_name = self._get_default_filename()
-        file_path, selected_filter = QFileDialog.getSaveFileName(
-            self, "导出消息", default_name, "PNG 图片 (*.png);;Markdown (*.md);;HTML (*.html)"
-        )
-
-        if not file_path:
+        if self.__dict__.get("_image_export") or self.__dict__.get("_export_dialog"):
             return
+        dialog = QFileDialog(self, "导出消息")
+        # Windows 原生保存对话框使用阻塞的模态循环，期间 Qt 定时器不再投递。
+        dialog.setOption(QFileDialog.DontUseNativeDialog)
+        dialog.setAcceptMode(QFileDialog.AcceptSave)
+        suffixes = {"PNG 图片 (*.png)": "png", "Markdown (*.md)": "md", "HTML (*.html)": "html"}
+        dialog.setNameFilters(list(suffixes))
+        dialog.setDefaultSuffix("png")
+        dialog.filterSelected.connect(lambda selected: dialog.setDefaultSuffix(suffixes[selected]))
+        dialog.selectFile(self._get_default_filename())
 
+        def finish_dialog(result):
+            self._export_dialog = None
+            if result == QFileDialog.Accepted:
+                self._save_export(dialog.selectedFiles()[0], dialog.selectedNameFilter())
+            dialog.deleteLater()
+
+        self._export_dialog = dialog
+        dialog.finished.connect(finish_dialog)
+        dialog.open()
+
+    def _save_export(self, file_path: str, selected_filter: str) -> None:
         try:
             is_png = "PNG" in selected_filter or file_path.lower().endswith(".png")
             is_html = "HTML" in selected_filter or file_path.lower().endswith(".html")
@@ -11918,10 +11934,9 @@ class CodeWebViewer(QWebEngineView):
             return self._grab_render_widget()
         return result
 
-    def _capture_full_content(self) -> QImage:
+    def _capture_full_content(self) -> Generator[str | None, Any, QImage]:
         """以当前排版抓取 body 的可滚动内容，在物理像素坐标中逐段拼接。"""
-        from PyQt5.QtCore import QEventLoop
-
+        # 每次 yield 把控制权还给 Qt：字符串请求 JS 回调，None 等待下一帧。
         # html 接管 viewport 的 overflow，body 单独滚动。border-box 确保 padding
         # 包含在每段可见高度内。只解除已展开区域的限高，保留收起的工具摘要。
         prepare = """
@@ -11957,8 +11972,10 @@ class CodeWebViewer(QWebEngineView):
                     style.remove();
                     body.scrollTop = 0;
                     for (const [el, top, left] of scroll) {
-                        el.scrollTop = top;
-                        el.scrollLeft = left;
+                        // Chromium 会把浮点 scrollTop 换回整数设备像素时向零截断。
+                        const bias = 0.01 / window.devicePixelRatio;
+                        el.scrollTop = top + Math.sign(top) * bias;
+                        el.scrollLeft = left + Math.sign(left) * bias;
                     }
                     window.scrollTo(...rootScroll);
                     window._suppressScrollEvent = suppressScroll;
@@ -11975,7 +11992,7 @@ class CodeWebViewer(QWebEngineView):
             raise RuntimeError("消息图片正在导出")
         self._exporting_image = True
         try:
-            geometry = self._run_js_sync(prepare)
+            geometry = yield prepare
             if not geometry or min(geometry) <= 0:
                 raise RuntimeError("无法测量消息正文")
             total, viewport, scale = geometry
@@ -11988,36 +12005,41 @@ class CodeWebViewer(QWebEngineView):
             background = self._get_card_bg_color()
             covered = 0
             for offset in _export_segment_offsets(total, viewport, min(48, viewport // 4)):
-                self._run_js_sync(f"""
+                last_segment = offset > 0 and offset + viewport >= total
+                target = "document.body.scrollHeight" if last_segment else offset
+                yield f"""
                     (() => {{
                         const style = document.getElementById('dfx-export-style');
-                        document.body.scrollTop = {offset};
+                        document.body.scrollTop = {target};
                         style.ready = false;
                         requestAnimationFrame(() => requestAnimationFrame(() => style.ready = true));
                     }})()
-                """)
+                """
                 deadline = time.monotonic() + 2
                 while True:
                     # 等待滚动后的合成帧，并读取浏览器实际采用的位置（高 DPI 下可为小数）。
-                    sample = self._run_js_sync("""
+                    sample = yield """
                         (() => {
                             const style = document.getElementById('dfx-export-style');
                             if (!style || !style.ready) return null;
                             const b = document.body;
                             return [b.scrollTop, b.clientHeight, b.scrollHeight];
                         })()
-                    """)
+                    """
                     if sample:
                         break
                     if time.monotonic() >= deadline:
                         raise RuntimeError("等待消息画面刷新超时")
-                    loop = QEventLoop()
-                    QTimer.singleShot(16, loop.quit)
-                    loop.exec_(QEventLoop.ProcessEventsFlags(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents))
+                    yield None
                 top, visible, height = sample
                 frame = self._grab_render_widget().toImage()
                 start = round(top * scale)
-                end = min(result.height(), round((top + visible) * scale), start + frame.height())
+                visible_px = min(round((top + visible) * scale) - start, frame.height())
+                # CSSOM 把 scrollHeight / clientHeight 取整，最大 scrollTop 可以是小数。
+                # 确认已滚到底后，从图片底边对齐最后一帧，吸收亚 CSS 像素的取整差。
+                if last_segment and abs(start + visible_px - result.height()) <= math.ceil(scale):
+                    start = result.height() - visible_px
+                end = min(result.height(), start + visible_px)
                 if height != total or frame.width() != width or start > covered or end <= covered:
                     raise RuntimeError("导出时消息布局发生变化，请重试")
                 # Qt 光栅画笔在 32767px 以外会静默漏画。在小图上合成透明背景，
@@ -12043,7 +12065,8 @@ class CodeWebViewer(QWebEngineView):
             return result
         finally:
             self._exporting_image = False
-            self._run_js_sync("document.getElementById('dfx-export-style')?.restore()")
+            if not sip.isdeleted(self) and self.page():
+                self.page().runJavaScript("document.getElementById('dfx-export-style')?.restore()")
 
     def _capture_full_content_legacy(self) -> "QPixmap":
         """截取消息的完整内容为一张高清大图（3x 物理像素 + 实心背景合成）
@@ -12204,15 +12227,29 @@ class CodeWebViewer(QWebEngineView):
     def _export_as_image(self, file_path: str):
         """将当前消息内容导出为 PNG 图片。"""
 
-        # 1. 截取全内容大图
-        full = self._capture_full_content()
-        if full.isNull():
-            raise RuntimeError("截图生成失败，无法获取渲染内容")
+        from app.widgets.message_png_export import MessagePngExport
 
-        if not full.save(file_path, "PNG"):
-            raise OSError(f"无法写入图片文件 {file_path}")
-        logger.info(f"消息已导出为图片: {file_path}")
-        _show_export_info_bar(self, True, "文件已导出", file_path)
+        if self.__dict__.get("_image_export"):
+            return
+        job = MessagePngExport(self, file_path, self._capture_full_content(), _RENDER_POOL)
+        self._image_export = job
+        job.finished.connect(self._image_export_finished)
+        job.start()
+
+    def _image_export_finished(self, file_path: str, error: str) -> None:
+        self._image_export = None
+        if error:
+            logger.error(f"导出失败: {error}")
+            _show_export_info_bar(self, False, "导出失败", error)
+        else:
+            logger.info(f"消息已导出为图片: {file_path}")
+            _show_export_info_bar(self, True, "文件已导出", file_path)
+
+    def _cancel_pending_export(self) -> None:
+        if dialog := self.__dict__.get("_export_dialog"):
+            dialog.reject()
+        if job := self.__dict__.get("_image_export"):
+            job.cancel_capture()
 
     def _convert_md_to_html(self, markdown_text: str) -> str:
         """将 Markdown 文本转换为独立 HTML 页面"""
@@ -12471,6 +12508,7 @@ class CodeWebViewer(QWebEngineView):
         """
         # 🔧 内存修复：从全局单例过滤器注销，防止注册表持有对已销毁
         # CodeWebViewer 实例的引用，导致 GC 无法回收且事件循环误调用已释放对象
+        self._cancel_pending_export()
         _dialog_event_filter.unregister(self)
         self._page_skeleton = None
 
