@@ -103,6 +103,13 @@ def test_session_bar_overlays_chat_viewport_and_forwards_wheel(qapp):
         assert header.message_overlap == row.bottom() + 1 - area.viewport().mapToGlobal(QPoint()).y()
         assert header._backdrop.pos() == frame.mapToGlobal(QPoint(1, 1))
         assert header._backdrop.width() == frame.width() - 2
+        button = host._share_btn
+        assert row.right() - button.mapToGlobal(button.rect().topRight()).x() == 4
+        if scrollbar.isVisible():
+            assert scrollbar.mapToGlobal(QPoint()).y() > panel.bottom()
+            track = QPoint(scrollbar.mapToGlobal(scrollbar.rect().center()).x(), row.center().y())
+            mask = header._backdrop.mask()
+            assert mask.isEmpty() or mask.contains(header._backdrop.mapFromGlobal(track))
         assert header._backdrop.geometry().bottom() == header.surface.geometry().bottom() + 12
 
     check_panel_fill()
@@ -119,7 +126,6 @@ def test_session_bar_overlays_chat_viewport_and_forwards_wheel(qapp):
     qapp.processEvents()
     check_panel_fill()
     assert header._backdrop.windowFlags() & Qt.WindowTransparentForInput
-    assert not header.surface.mask().contains(header.surface.mapFromGlobal(scrollbar.mapToGlobal(QPoint(1, 4))))
     assert scrollbar.maximum() > 0
     scrollbar.setValue(min(100, scrollbar.maximum()))
     qapp.processEvents()
@@ -129,6 +135,7 @@ def test_session_bar_overlays_chat_viewport_and_forwards_wheel(qapp):
     header.hide()
     qapp.processEvents()
     assert host.chat_layout.contentsMargins().top() == 6
+    assert scrollbar.y() == 0
     assert area.viewport().size() == viewport_size
 
     header.show()

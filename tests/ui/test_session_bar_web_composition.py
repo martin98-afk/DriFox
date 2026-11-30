@@ -19,7 +19,7 @@ def test_web_chart_scrolls_behind_session_title(ui_app, qtbot):
         # 取样来自桌面，确保其他应用不会盖住正在检查的像素。
         host.setWindowFlag(Qt.WindowStaysOnTopHint)
     qtbot.addWidget(host)
-    QVBoxLayout(host)
+    QVBoxLayout(host).setContentsMargins(80, 0, 80, 0)
     TitleBarModule().build(host)
     ChatAreaModule().build(host)
     title = host.title_edit._label
@@ -45,6 +45,8 @@ def test_web_chart_scrolls_behind_session_title(ui_app, qtbot):
     button_rect = QRect(host._share_btn.mapToGlobal(QPoint()), host._share_btn.size())
     bar_rect = QRect(bar.mapToGlobal(QPoint()), bar.size())
     assert not button_rect.intersects(bar_rect)
+    assert qapp.widgetAt(button_rect.center()) is host._share_btn
+    assert qapp.widgetAt(bar_rect.center()) is bar
 
     def pixels(offset_y=0):
         origin = title.mapToGlobal(QPoint(0, offset_y))
@@ -62,6 +64,14 @@ def test_web_chart_scrolls_behind_session_title(ui_app, qtbot):
     assert title_visible(), "图表合成面盖住了标题文字"
 
     header = host._session_bar
+    # 在桌面最终合成图上比较原轨道所在列和旁边的留白，两列应有连续的渐变。
+    assert bar_rect.top() > header._backdrop.geometry().bottom()
+    start = QPoint(bar_rect.center().x(), header.surface.y())
+    sample = qapp.screenAt(start).grabWindow(0, start.x(), start.y(), bar.width() + 4, header.height()).toImage()
+    for y in (sample.height() // 4, sample.height() // 2, 3 * sample.height() // 4):
+        track = sample.pixelColor(0, y).getRgb()
+        margin = sample.pixelColor(sample.width() - 1, y).getRgb()
+        assert max(abs(a - b) for a, b in zip(track, margin)) <= 3
     assert header.surface.windowHandle().transientParent() is host.windowHandle()
     # 顶部通知滑入标题后须露出底色和关闭按钮，移开后网页上的标题立即恢复。
     web_surface = web.focusProxy()
