@@ -26607,8 +26607,19 @@ class OpenAIChatToolWindow(ToolWindow):
         )
 
     def _on_project_label_clicked(self, event):
-        """项目标签点击 — 打开历史会话插件卡并展开项目选择面板"""
+        """项目 icon 点击 — 打开/关闭历史会话插件卡（与 branch chip 同一 toggle 语义）
+
+        卡片已可见时再点 = 收起项目面板并关闭整卡；不可见时打开并展开项目选择。
+        旧实现恒定走 ``_open_project_selector_panel``，重复点击没有任何反应。
+        """
         event.accept()
+        svc = self._history_service()
+        page = svc.page if svc is not None else None
+        if page is not None and page.isVisible():
+            if svc is not None and hasattr(svc, "collapse_project_selector"):
+                svc.collapse_project_selector()
+            self._close_history_panel()
+            return
         self._open_project_selector_panel()
 
     def _refresh_branch_widget_style(self):
