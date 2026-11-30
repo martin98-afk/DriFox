@@ -1,9 +1,9 @@
 ## 未发布
 
 
-## [v0.7.8] - 2026-11-29 (重新发布 #7)
+## [v0.7.8] - 2026-11-29 (重新发布 #8)
 
-自 v0.7.7 以来的变更 | 提交数：72 · 文件变更：376 · +22956/-7393 | 贡献者：dingma, drifox-bot, martin98-afk
+自 v0.7.7 以来的变更 | 提交数：73 · 文件变更：385 · +25206/-9465 | 贡献者：dingma, drifox-bot, martin98-afk
 
 ### ✨ 新功能 (New Features)
 
@@ -103,6 +103,18 @@
 
 ### 🐛 问题修复 (Bug Fixes) · 重新发布 #7 追加
 - **项目搜索框无法输入中文** (`app/widgets/project_tray.py` · `tests/ui/test_welcome_layout.py`): 项目浮层原用 `Qt.Popup`，macOS 上它映射到 `canBecomeKeyWindow=NO` 的 QNSPanel（实测 canBecomeKey 恒 False），成不了 key window，AppKit 就不给窗口挂 NSTextInputClient 输入上下文——拼音与候选词全部丢失，只剩原始按键直接上屏成英文，`WA_InputMethodEnabled` 也无效。改用 `Qt.Tool | FramelessWindowHint` 并在 show 后 `activateWindow()`（同为 QNSPanel 但 canBecomeKey=YES）；popup 的「点外部关闭 + 吞掉关闭的那次按下」（原 `WA_NoMouseReplay`）改由 app 级事件过滤器实现，测试取菜单改用可见子对象（`activePopupWidget()` 不再命中）。
+
+### ✨ 新功能 (New Features) · 重新发布 #8 追加
+- **MCP SDK 首次导入死锁** (`app/core/services/mcp_sdk_bootstrap.py` · `app/plugins/managers/plugin_manager.py` · `app/tools/mcp_tools.py` · `app/widgets/cards/settings/llm_settings_card.py`): mcp 的 `__init__` 顶层就导入 `mcp.server`，两个线程同时首导 `mcp` 与 `mcp.server` 时 Python 3.14 直接抛 `_DeadlockError`（实测并发 40/40 复现，先 `import mcp` 再并发 0/30）。宿主插件（bili-scroll）在模块导入期就 `from mcp.server.fastmcp import FastMCP`，与 mcp-connect 后台线程首导一重叠即中招。新增预热服务：插件扫描（deps 注入 sys.path）结束后起后台线程做一次 `import mcp`，插件组件/UI 加载、MCP 连接与设置预热点统一等待它完成，首次导入永远只有一个线程；自带 deps 的插件仍能换上自己带的版本，预热超时退化为按需导入。
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #8 追加
+- **macOS 全局热键反复刷警告** (`app/tray_manager.py`): keyboard 库在 macOS 解析不了字母键名、CGEventTap 监听还需 root/辅助功能权限，注册必然失败。改为直接跳过且只记一次 info 日志，5 分钟周期重试链也不再启动；托盘不受影响。
+- **历史面板未就绪时刷新崩溃** (`app/main_widget.py`): 切换/新建项目时 `_history_popup_card` 可能为 None（history 服务未就绪），刷新请求前补空值守卫，后续新建会话流程不再被中断。
+### 🎨 样式改进 (Style) · 重新发布 #8 追加
+- **插件卡片摘要第二行被裁** (`plugins/plugin-marketplace/ui/cards.py`): QLabel 富文本内部的 QTextDocument 自带上下各 4px documentMargin（QLabel 不暴露关闭入口），`sizeHint` 只按字面两行行高算，大字号（19px 楷体等）下第二行底部被裁；补 8px 边距、另留 2px 给字形下伸部。
+### 📚 文档 (Documentation) · 重新发布 #8 追加
+- **命令 frontmatter 长行** (`plugins/system-commands/commands/quota-setting.md`): `description` 改为 YAML 折叠块（`>-`），长描述不再挤在一行。
+### 🔧 其他 (Chores & Build) · 重新发布 #8 追加
+- 依赖源与包地址切换到阿里云 PyPI 镜像（`uv.lock`）。
 
 ## [v0.7.7] - 2026-11-28 (重新发布 #7)
 
