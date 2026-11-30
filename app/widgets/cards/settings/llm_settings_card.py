@@ -2526,6 +2526,15 @@ class LLMSettingsCard(SystemCardFrame):
         def _run():
             import importlib
 
+            # 本线程会 import mcp_setting_card（连带 mcp SDK）：先等串行预热完成，
+            # 否则与插件加载/MCP 连接线程并发首导会死锁（services/mcp_sdk_bootstrap）。
+            try:
+                from app.core.services.mcp_sdk_bootstrap import ensure_warmup
+
+                ensure_warmup()
+            except Exception:
+                pass
+
             for mod in self._HEAVY_PREWARM_MODULES:
                 try:
                     importlib.import_module(mod)

@@ -2076,7 +2076,10 @@ class _CardSummary(QLabel):
         self._fit_text()
 
     def sizeHint(self):
-        return QSize(0, self.fontMetrics().lineSpacing() * 2 + 2)
+        # QLabel 富文本内部 QTextDocument 上下各有 4px documentMargin（Qt 默认，
+        # QLabel 不暴露关闭入口）。只按字面两行行高算，大字号（19px 楷体等）
+        # 下第二行底部会被裁掉；补 8px 边距，另留 2px 给字形下伸部。
+        return QSize(0, self.fontMetrics().lineSpacing() * 2 + 10)
 
     def minimumSizeHint(self):
         return self.sizeHint()

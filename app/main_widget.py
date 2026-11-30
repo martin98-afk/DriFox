@@ -27152,8 +27152,9 @@ class OpenAIChatToolWindow(ToolWindow):
             if self.backend and self.backend.memory_manager:
                 self.backend.memory_manager.set_working_directory(project, root_dir)
         self._sync_working_directory()
-        # 刷新历史面板
-        self._history_popup_card.refreshRequested.emit()
+        # 刷新历史面板（history 服务未就绪时为 None，守卫后继续后续流程）
+        if self._history_popup_card is not None:
+            self._history_popup_card.refreshRequested.emit()
         # 自动触发新建会话
         # （close_history=True：新建项目 + 新建会话 = 真切换，历史页签让位）
         self._create_new_session(close_history=True)
@@ -27244,8 +27245,9 @@ class OpenAIChatToolWindow(ToolWindow):
         # _refresh_project_selector 刷新，被归档项目即时消失。
         self._history_page_follow_window_project()
 
-        # 刷新历史面板
-        self._history_popup_card.refreshRequested.emit()
+        # 刷新历史面板（history 服务未就绪时为 None）
+        if self._history_popup_card is not None:
+            self._history_popup_card.refreshRequested.emit()
 
         if count > 0:
             InfoBar.success(
