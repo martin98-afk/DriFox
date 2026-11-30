@@ -1506,7 +1506,7 @@ class ChatBackend(QObject):
         """
         session = self._session_manager.create_new_session()
         self.session_created.emit(session.session_id)
-        self._publish_session_activity("created", session.session_id)
+        self._publish_session_activity("created", session)
 
         # Trigger SessionStart hook — 同步执行，直接注入 session.messages
         if trigger_hook:
@@ -1591,21 +1591,21 @@ class ChatBackend(QObject):
         session = self.get_current_session()
         if session:
             self.session_changed.emit(session.session_id)
-            self._publish_session_activity("changed", session.session_id)
+            self._publish_session_activity("changed", session)
 
     def set_current_session(self, session: ChatSession):
         """设置当前会话"""
         self._session_manager.set_current_session(session)
         if session:
             self.session_changed.emit(session.session_id)
-            self._publish_session_activity("changed", session.session_id)
+            self._publish_session_activity("changed", session)
 
-    def _publish_session_activity(self, event_type: str, session_id: str) -> None:
+    def _publish_session_activity(self, event_type: str, session: ChatSession) -> None:
         """发布会话切换/创建活动，供通知栈更新会话索引。"""
         from app.core.conversation.activity_feed import publish
 
         self._activity_session = None
-        publish(self._window_id, self.get_current_session(), event_type)
+        publish(self._window_id, session, event_type)
 
     def delete_session(self, index: int) -> bool:
         """删除会话"""

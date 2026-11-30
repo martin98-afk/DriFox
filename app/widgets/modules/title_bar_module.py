@@ -24,7 +24,7 @@ host 方法/属性引用均经 getattr 兜底（模块对宿主弱耦合：主�
 
 from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, Qt, QTimer
 from PyQt5.QtGui import QColor, QGradient, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QRegion
-from PyQt5.QtWidgets import QApplication, QDialog, QMenu, QWidget
+from PyQt5.QtWidgets import QApplication, QDialog, QMenu, QStyle, QStyleOptionSlider, QWidget
 
 from app.plugins.contracts.ui_module import UIModule
 from app.utils.app_icon import AppIcon
@@ -176,7 +176,7 @@ class SessionBar(QWidget):
         origin = bounds.topLeft()
         self.setGeometry(0, origin.y() - area_origin.y(), viewport.geometry().right() + 1, height)
         bounds.setHeight(self.height())
-        self.surface.setGeometry(bounds.translated(drag_offset))
+        self._sync_surface_geometry(bounds, drag_offset)
         area_bottom = area_origin.y() + self._scroll_area.height() - 1
         bounds.setBottom(min(bounds.bottom() + self._backdrop.TAIL_HEIGHT, area_bottom))
         if not panel.isEmpty():
@@ -194,9 +194,31 @@ class SessionBar(QWidget):
         self._sync_layer_masks(drag_offset)
         self._sync_message_inset()
 
+    def _sync_surface_geometry(self, bounds: QRect, drag_offset: QPoint = QPoint()) -> None:
+        """同步标题表面，并让右侧控件布局避开原生滚动条。"""
+        self.surface.setGeometry(bounds.translated(drag_offset))
+        layout = self.surface.layout()
+        if layout is None:
+            return
+        right_inset = 0
+        bar = self._scroll_area.verticalScrollBar()
+        if bar.isVisible():
+            bar_left = self.surface.mapFromGlobal(bar.mapToGlobal(QPoint()) + drag_offset).x()
+            if 0 < bar_left < self.surface.width():
+                right_inset = self.surface.width() - bar_left
+        margins = layout.contentsMargins()
+        if margins.right() != right_inset:
+            layout.setContentsMargins(margins.left(), margins.top(), right_inset, margins.bottom())
+
     @staticmethod
     def _is_popup(widget) -> bool:
         return isinstance(widget, QDialog) or widget.windowType() in (Qt.Popup, Qt.ToolTip, Qt.Tool)
+
+    @staticmethod
+    def _scrollbar_handle_rect(bar) -> QRect:
+        option = QStyleOptionSlider()
+        bar.initStyleOption(option)
+        return bar.style().subControlRect(QStyle.CC_ScrollBar, option, QStyle.SC_ScrollBarSlider, bar)
 
     def _sync_layer_masks(self, drag_offset=QPoint()) -> None:
         # 原生浮窗跨过了 QWidget 的堆叠边界。按消息区祖先链向上，只为前方兄弟控件让位。
@@ -234,8 +256,13 @@ class SessionBar(QWidget):
             if layer is self.surface:
                 bar = self._scroll_area.verticalScrollBar()
                 if bar.isVisible():
-                    rect = QRect(bar.mapToGlobal(QPoint()) + drag_offset - layer.pos(), bar.size())
-                    visible -= QRegion(rect)
+                    handle = self._scrollbar_handle_rect(bar)
+                    if not handle.isEmpty():
+                        rect = QRect(
+                            bar.mapToGlobal(QPoint()) + drag_offset + handle.topLeft() - layer.pos(),
+                            handle.size(),
+                        )
+                        visible -= QRegion(rect)
             if visible == QRegion(layer.rect()):
                 if not layer.mask().isEmpty():
                     layer.clearMask()

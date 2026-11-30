@@ -2005,7 +2005,10 @@ def init_after_loading_session(self_widget, session, session_id, title=None, bac
         title: 会话标题
         backend: ChatBackend 实例
     """
-    self_widget.session_manager.set_current_session(session)
+    if backend:
+        backend.set_current_session(session)
+    else:
+        self_widget.session_manager.set_current_session(session)
     self_widget._history_preview_messages = None
     self_widget._current_session_id = session_id
     self_widget.title_edit.setText(title or "历史对话")

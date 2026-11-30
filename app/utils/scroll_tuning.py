@@ -107,7 +107,15 @@ def _switch_to_native_bar(area: QAbstractScrollArea) -> bool:
     if getattr(holder, "vScrollBar", None) is None and getattr(holder, "hScrollBar", None) is None:
         return False
     from PyQt5.QtWidgets import QAbstractScrollArea as _QASA
-    from PyQt5.QtWidgets import QScrollBar
+    from PyQt5.QtWidgets import QScrollBar, QStyle, QStyleOptionSlider, QStylePainter
+
+    class _TransparentScrollBar(QScrollBar):
+        def paintEvent(self, event):
+            painter = QStylePainter(self)
+            option = QStyleOptionSlider()
+            self.initStyleOption(option)
+            option.subControls = QStyle.SC_ScrollBarSlider
+            painter.drawComplexControl(QStyle.CC_ScrollBar, option)
 
     # ① 隐藏悬浮条（不删：delegate / SmoothScroll 引擎仍会读它，删了会悬空引用）
     for name in _QFW_BAR_ATTRS:
@@ -121,7 +129,9 @@ def _switch_to_native_bar(area: QAbstractScrollArea) -> bool:
 
     # ② 换原生条（delegate 把 setVerticalScrollBarPolicy 换成了自己的实现，
     #    必须用 QAbstractScrollArea 类方法绕开，否则策略仍被强制 AlwaysOff）
-    vbar = QScrollBar(Qt.Vertical, area)
+    vbar = _TransparentScrollBar(Qt.Vertical, area)
+    vbar.setAttribute(Qt.WA_TranslucentBackground)
+    vbar.setAutoFillBackground(False)
     _QASA.setVerticalScrollBar(area, vbar)
     _QASA.setVerticalScrollBarPolicy(area, Qt.ScrollBarAsNeeded)
     try:

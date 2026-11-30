@@ -191,7 +191,6 @@ class PluginConfigForm(QWidget):
         for f in schema.fields:
             self._build_field(f)
         self.echo()
-
     # ── 字段构建 ──────────────────────────────────────────
 
     def _build_field(self, f) -> None:
@@ -412,7 +411,7 @@ class PluginConfigForm(QWidget):
         if not store.set_values(self._plugin_name, {key: value}):
             self._echo_field(key)
             return
-        # 非 bool 字段保存后回显（清除 → 默认值显式可见）
+        # 非 bool 字段保存后回显（清除 -> 默认值显式可见）
         if target_field.type != "bool":
             self._echo_field(key)
         # 网关插件 enabled 开关：切换即触发平台连接启停（Phase E 删 GatewaySettingCard

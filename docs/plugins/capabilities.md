@@ -693,8 +693,8 @@ plugin.json）、已声明但从未使用（可从清单删）、用到声明外
 
 `conversation.activity` 提供 `subscribe(callback)`、`snapshot(limit)` 和 `sessions()`。最近 200 个活动只存在进程内。活动携带 event_id、window_id、session_id、title、timestamp、event_type、summary、call_id。按窗口和会话聚合，按 event_id 去重。sessions 返回当前存活的来源及等待中的请求 ID。订阅随插件卸载断开。
 
-`session.focus(window_id, session_id)` 校验身份后激活原标签。UI 版 `session.send(text, window_id=..., expected_session_id=..., attachments=[...])` 在入队及消费时核对会话，附件使用宿主原有的文件及图片处理链。`session.new` 和 `session.interrupt` 接受同一对定向参数。定向停止会立即触发用户停止操作。
+`session.focus(window_id, session_id)` 校验身份后激活原标签。显式传入 `reopen=True` 时会按会话 ID 查找其现有窗口，或在新标签中打开已保存的会话。UI 版 `session.send(text, window_id=..., expected_session_id=..., attachments=[...])` 在入队及消费时核对会话，附件使用宿主原有的文件及图片处理链。`session.new` 和 `session.interrupt` 接受同一对定向参数。定向停止会立即触发用户停止操作。
 
 `question.control.snapshot(window_id, session_id)` 和 `answer(text, window_id=..., session_id=..., call_id=...)` 用于就地提问。`permission.control` 是高权限 UI 能力，`snapshot(window_id, session_id, call_id)` 返回当前人工请求，`answer(window_id, session_id, call_id, decision)` 提交一次 allow 或 deny。原审批卡与伙伴共用同一决策入口。
 
-自动配置表单保存后在 `ui.events` 发布 `plugin.config.changed`，载荷为 plugin_name 和 key，可用 `plugin.config.read` 读取自己的生效值。
+自动配置表单或 `plugin.config.write` 保存成功后在 `ui.events` 发布 `plugin.config.changed`，载荷为 plugin_name 和 key，可用 `plugin.config.read` 读取自己的生效值。

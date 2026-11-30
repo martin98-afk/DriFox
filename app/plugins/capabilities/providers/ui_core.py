@@ -145,11 +145,25 @@ def _live_session(window_id, session_id):
 
 
 def _session_focus(host: Any):
-    def focus(window_id: str, session_id: str) -> bool:
+    def focus(window_id: str, session_id: str, *, reopen: bool = False) -> bool:
+        if not window_id or not session_id:
+            return False
         win = _live_session(window_id, session_id)
+        tm = _resolve_tab_window()
+        if win is None and reopen:
+            from app.core.infra.window_registry import alive_window_instances
+            from app.utils.history_manager import HistoryManager
+
+            for candidate in alive_window_instances():
+                if _live_session(candidate._window_id, session_id):
+                    win = candidate
+                    break
+            if win is None and tm and tm.get_current_window():
+                record = HistoryManager.get_instance().peek_session_record(session_id)
+                if record:
+                    win = tm.spawn_tab(tm.get_current_window(), session_record=record, project=record.get("project"))
         if win is None:
             return False
-        tm = _resolve_tab_window()
         if tm and (index := tm._window_to_index.get(id(win), -1)) >= 0:
             tm._tab_panel.set_active_index(index)
             tm._show_conversation_view()
@@ -2051,7 +2065,12 @@ def _plugin_config_write(host: Any, ctx: Any):
             if key not in store.effective_values(plugin_name):
                 logger.warning(f"[Capability] plugin.config.write 拒绝未声明字段 {plugin_name}.{key}")
                 return False
-            return bool(store.set_values(plugin_name, {key: value}))
+            if not store.set_values(plugin_name, {key: value}):
+                return False
+            from app.core.infra.ui_event_bus import UIEventBus
+
+            UIEventBus.get_instance().publish("plugin.config.changed", plugin_name=plugin_name, key=key)
+            return True
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[Capability] plugin.config.write 失败（{plugin_name}）: {e}")
             return False

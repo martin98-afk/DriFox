@@ -1,7 +1,7 @@
 """网页图表滚过会话标题时，检查窗口系统最终合成的像素。"""
 
 import pytest
-from PyQt5.QtCore import QPoint, Qt
+from PyQt5.QtCore import QPoint, QRect, Qt
 from PyQt5.QtWidgets import QMenu, QVBoxLayout, QWidget
 from PyQt5.QtWebEngineWidgets import QWebEngineView
 from qfluentwidgets import InfoBar, InfoBarPosition, MessageBox
@@ -40,6 +40,11 @@ def test_web_chart_scrolls_behind_session_title(ui_app, qtbot):
                     '<rect width="100%" height="700" fill="#087040"/></svg>')
     area = host.chat_scroll_area
     area.verticalScrollBar().setValue(160)
+    bar = area.verticalScrollBar()
+    qtbot.waitUntil(bar.isVisible)
+    button_rect = QRect(host._share_btn.mapToGlobal(QPoint()), host._share_btn.size())
+    bar_rect = QRect(bar.mapToGlobal(QPoint()), bar.size())
+    assert not button_rect.intersects(bar_rect)
 
     def pixels(offset_y=0):
         origin = title.mapToGlobal(QPoint(0, offset_y))

@@ -17,7 +17,6 @@ def snapshot(limit=100):
     return [dict(item) for item in list(_recent)[-count:]] if count else []
 
 
-
 def publish(window_id, session, kind, summary="", call_id=""):
     if not window_id or not session or not session.session_id:
         return
@@ -38,9 +37,13 @@ def publish(window_id, session, kind, summary="", call_id=""):
 def tool_summary(kind, name, args):
     """只摘取常用目标和差异行数，避免把整个工具结果塞入活动栈。"""
     params = args[2] if len(args) > 2 and isinstance(args[2], dict) else {}
-    target = next((params[key] for key in ("filePath", "file_path", "command", "query")
+    target = next((params[key] for key in ("filePath", "file_path", "path", "command", "query")
                    if isinstance(params.get(key), str) and params[key]), "")
     text = f"正在调用 {name}" if kind == "tool_started" else f"{name} 已返回"
+    if isinstance(params.get("command"), str) and params["command"]:
+        text = "正在运行命令" if kind == "tool_started" else "已运行命令"
+    elif isinstance(params.get("query"), str) and params["query"]:
+        text = "正在搜索" if kind == "tool_started" else "已搜索"
     if target:
         text += f" · {target[:200]}"
     if kind == "tool_finished" and len(args) > 3:
