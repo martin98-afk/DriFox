@@ -535,11 +535,28 @@ class EdgeNavigator(QWidget):
         """遮挡轮询：弹窗关闭后无激活事件时也能恢复刻度。"""
         self._sync()
 
+    def _rail_origin(self, height):
+        if self.native_overlay:
+            x = self.panel.mapToGlobal(QPoint()).x()
+            y = self.viewport.mapToGlobal(QPoint()).y()
+            origin = QPoint(x, y)
+        else:
+            origin = self.viewport.mapTo(self.layer_parent, QPoint())
+        return origin + QPoint(0, (self.viewport.height() - height) // 2)
+
+    def move_native_layers(self, offset: QPoint) -> None:
+        # 拖动只移动当前可见的窗口，避免在系统移动循环内刷新预览内容或改变显隐。
+        if not self.native_overlay or self.surface is None or not self.surface.isVisible():
+            return
+        self.surface.move(self._rail_origin(self.surface.height()) + offset)
+        if self.preview is not None and self.preview.isVisible():
+            self._move_preview()
+
     def _sync(self):
         if self.surface is None or self.preview is None:
             return
         window = self.window()
-        if not self.isVisible() or not self.rows or window is None or window.isMinimized():
+        if not self.isVisible() or not self.rows or window is None or not window.isVisible() or window.isMinimized():
             self.occlusion_timer.stop()
             self.surface.hide()
             self.preview.hide()
@@ -549,17 +566,12 @@ class EdgeNavigator(QWidget):
         occluded = self.native_overlay and self._occluded()
         bounds = self.viewport.rect()
         height = min(bounds.height(), 2 * _PAD + self.count_visible() * _PITCH)
-        if self.native_overlay:
-            origin = self.viewport.mapToGlobal(QPoint())
-            left = self.panel.mapToGlobal(QPoint()).x() - origin.x()
-        else:
-            origin = self.viewport.mapTo(self.layer_parent, QPoint())
-            left = 0
-        top = (bounds.height() - height) // 2
+        origin = self._rail_origin(height)
+        left = origin.x() - self.viewport.mapToGlobal(QPoint()).x() if self.native_overlay else 0
         # 只使用面板已有留白；窄屏热区收为细条，悬停后在原位浮出。
         idle_width = min(_RAIL_WIDTH, max(12, -left))
         width = min(bounds.width(), round(idle_width + (_RAIL_WIDTH - idle_width) * self.progress))
-        self.surface.setGeometry(origin.x() + left, origin.y() + top, width, height)
+        self.surface.setGeometry(origin.x(), origin.y(), width, height)
         if occluded:
             self.surface.hide()
             if not self.occlusion_timer.isActive():
@@ -620,7 +632,7 @@ class EdgeNavigator(QWidget):
         self.anim.start()
 
     def expand(self, keyboard=False):
-        if self.rows and self.isVisible():
+        if self.rows and self.isVisible() and not self.window().isMinimized():
             self.keyboard = keyboard
             self.leave_timer.stop()
             if not self.opened:
@@ -707,7 +719,9 @@ class EdgeNavigator(QWidget):
         if typ in (QEvent.Type.WindowActivate, QEvent.Type.WindowDeactivate) and obj is self.window():
             # 弹窗抢到激活 → 收起；弹窗关闭/主窗口重新激活 → 恢复刻度。
             self._sync()
-        if typ in (QEvent.Type.Resize, QEvent.Type.Move, QEvent.Type.WindowStateChange, QEvent.Type.Show):
+        if typ == QEvent.Type.WindowStateChange and obj is self.window() and obj.isMinimized():
+            self.collapse(immediate=True)
+        elif typ in (QEvent.Type.Resize, QEvent.Type.Move, QEvent.Type.WindowStateChange, QEvent.Type.Show):
             if typ == QEvent.Type.Resize and obj is self.viewport:
                 self._sync_lens()
             self._sync()

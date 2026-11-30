@@ -6914,9 +6914,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if ov is not None:
             ov.sync_to_window()
 
-    def _sync_dragged_session_bar(self, hwnd, target=None) -> None:
-        header = getattr(self.get_current_window(), "_session_bar", None)
-        if not isinstance(header, SessionBar) or not header.isVisible() or header._backdrop is None:
+    def _sync_dragged_chat_overlays(self, hwnd, target=None) -> None:
+        chat = self.get_current_window()
+        if chat is None or self.isMinimized() or not chat.isVisible():
             return
         offset = QPoint()
         if target is not None:
@@ -6927,7 +6927,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 return
             scale = self.devicePixelRatioF()
             offset = QPoint(round((target.left - current.left) / scale), round((target.top - current.top) / scale))
-        header._sync_geometry(offset)
+        header = getattr(chat, "_session_bar", None)
+        if isinstance(header, SessionBar) and header.isVisible() and header._backdrop is not None:
+            header._sync_geometry(offset)
+        edge = getattr(chat, "_question_edge", None)
+        if edge is not None:
+            edge.move_native_layers(offset)
 
     # ── 原生窗口能力：边缘/角落 resize + Aero Snap 分屏 ──
 
@@ -7132,9 +7137,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     # 解析 SVG 的昂贵同步开销（见 [DRAG-PROF] 热点 #2），拖拽丝滑。
                     # 仅对"移动"生效；"缩放"走 _resize_blocking 独立机制，互不干扰。
                     self.setUpdatesEnabled(False)
-                    self._sync_dragged_session_bar(msg.hwnd, _ctypes.cast(msg.lParam, _MOVING_RECT_PTR)[0])
+                    self._sync_dragged_chat_overlays(msg.hwnd, _ctypes.cast(msg.lParam, _MOVING_RECT_PTR)[0])
                 elif msg_id == self._WM_EXITSIZEMOVE:
-                    self._sync_dragged_session_bar(msg.hwnd)
+                    self._sync_dragged_chat_overlays(msg.hwnd)
                     # 任何拖拽（移动/缩放）结束都恢复整窗重绘权。移动路径依赖此
                     # 恢复；缩放路径的子面板重绘由 _deferred_resize_complete 负责，
                     # 此处恢复顶层窗口不会与之冲突（顶层本就可重绘标题栏）。

@@ -1,8 +1,9 @@
 """用 WebEngine 导出的 PNG 校验画面比例、拼接边界和卡片状态。"""
 
 import pytest
+from PyQt5.QtCore import QPoint, Qt, QTimer
 from PyQt5.QtGui import QImage
-from PyQt5.QtWidgets import QFileDialog
+from PyQt5.QtWidgets import QFileDialog, QMenu
 
 from app.widgets import card_viewers
 
@@ -40,8 +41,25 @@ def test_message_png_export(qtbot, monkeypatch, tmp_path, bands):
     path = tmp_path / "message.png"
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(path), "PNG 图片 (*.png)"))
     monkeypatch.setattr(card_viewers, "_show_export_info_bar", lambda *args: None)
-    view._export_message()
+    menu_probes = []
 
+    # WebEngine 自己投递的右键事件会占用 Chromium 回调栈。
+    # 通过菜单点击重走用户入口，覆盖直接调用 _export_message 跳过的时序。
+    def click_export():
+        menu = QApplication.activePopupWidget()
+        if isinstance(menu, QMenu):
+            timer.stop()
+            menu_probes.append(view._run_js_sync(view._LIVE_WATCH_PROBE_JS))
+            action = next(a for a in menu.actions() if a.text() == "导出")
+            qtbot.mouseClick(menu, Qt.LeftButton, pos=menu.actionGeometry(action).center())
+
+    timer = QTimer(view)
+    timer.timeout.connect(click_export)
+    timer.start(25)
+    qtbot.mouseClick(view.focusProxy(), Qt.RightButton, pos=QPoint(20, 20))
+    qtbot.waitUntil(path.exists, timeout=10000)
+
+    assert len(menu_probes) == 1 and int(menu_probes[0].split("|")[-1]) > 0
     assert (view.size(), view.minimumSize(), view.maximumSize(), view.zoomFactor()) == bounds
     assert view._run_js_sync(geometry) == before
     image = QImage(str(path))

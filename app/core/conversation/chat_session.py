@@ -21,7 +21,12 @@ from typing import Any, Callable, Dict, List, Optional
 from loguru import logger
 from PyQt5.QtCore import QObject
 
-from app.core.conversation.message_content import consolidate_messages, invalidate_consolidate_cache
+from app.core.conversation.message_content import (
+    _is_hook_message,
+    consolidate_messages,
+    invalidate_consolidate_cache,
+    user_turn_id,
+)
 from app.core.infra.token_estimator import count_messages_tokens
 
 # 内存泄漏修复：会话消息数软限制
@@ -59,7 +64,7 @@ class ChatSession:
         self._messages_released: bool = False
         # 赋值走 property setter（不加类型注解，避免与 property 声明冲突）
         # [B1] owner=self：缓存条目挂本会话弱引用探针，会话释放后条目自动失效
-        self.messages = consolidate_messages(messages or [], owner=self)
+        self.messages = self._normalize_session_history(messages or [])
         # topic_summary 初始化为 name 的副本，确保首次保存时 title 字段不为空
         self.topic_summary: str = self.name
         self.user_edited_title: bool = False  # 用户是否手动编辑过标题
@@ -167,7 +172,8 @@ class ChatSession:
             # 重载器暂不可用（如 HistoryManager 尚未就绪）：保持已释放状态，
             # 不写成空消息（空消息一旦被 save 覆盖 SQLite 就是丢历史）。
             return
-        self._messages = consolidate_messages(loaded, owner=self)
+        self._messages = self._normalize_session_history(loaded)
+        self.message_count = len(self._messages)
         self._messages_released = False
         self.bump_messages_version()
 
@@ -196,13 +202,35 @@ class ChatSession:
         self._send_prep_cache = None
         return released
 
+    def _normalize_session_history(self, messages: list[dict]) -> list[dict]:
+        """会话可追加消息，不能直接持有规范化缓存的列表。读入时修复旧版重复的输入段。"""
+        owned = []
+        previous_user = None
+        for msg in consolidate_messages(messages, owner=self):
+            if user_turn_id(msg):
+                if previous_user is not None and msg == owned[previous_user]:
+                    # 旧快照会重放一段完全相同的「提问前 hook + 带 ID 的提问」。
+                    # 只折叠可逐条核对的副本；有回复、不同 ID 或内容冲突时保留原记录。
+                    hooks = owned[previous_user + 1 :]
+                    start = previous_user - len(hooks)
+                    if (
+                        start >= 0
+                        and all(_is_hook_message(m) for m in hooks)
+                        and hooks == owned[start:previous_user]
+                    ):
+                        del owned[previous_user + 1 :]
+                        continue
+                previous_user = len(owned)
+            owned.append(msg)
+        return owned
+
     def get_context_messages(self) -> List[Dict[str, str]]:
         return consolidate_messages(self.messages, owner=self)
 
     def set_messages(self, messages: List[Dict], preserve_compaction: bool = False):
         # 赋值经 property setter，已自带 bump_messages_version（T33）
         # [B1] owner=self 同步挂探针（高频发送路径）
-        self.messages = consolidate_messages(messages or [], owner=self)
+        self.messages = self._normalize_session_history(messages or [])
         if not preserve_compaction:
             self.reset_compaction_cache()
             self.reset_compaction_state()

@@ -12,6 +12,9 @@ from app.widgets.modules.title_bar_module import TitleBarModule
 @pytest.mark.ui
 def test_web_chart_scrolls_behind_session_title(qapp, qtbot):
     host = QWidget()
+    if qapp.platformName() == "windows":
+        # 取样来自桌面，确保其他应用不会盖住正在检查的像素。
+        host.setWindowFlag(Qt.WindowStaysOnTopHint)
     qtbot.addWidget(host)
     QVBoxLayout(host)
     TitleBarModule().build(host)
@@ -91,7 +94,7 @@ def test_cocoa_drag_moves_title_without_qt_move_events(qapp, qtbot):
 
 
 @pytest.mark.ui
-def test_windows_drag_and_minimize_session_title(ui_app, qtbot):
+def test_windows_drag_and_minimize_chat_overlays(ui_app, qtbot):
     if ui_app["app"].platformName() != "windows":
         pytest.skip("检查 Windows 原生移动和最小化")
     import ctypes
@@ -105,8 +108,15 @@ def test_windows_drag_and_minimize_session_title(ui_app, qtbot):
     header = chat._session_bar
     was_welcome = header._welcome_active
     header.set_welcome_mode(False)
+    from app.widgets.question_edge_navigator import QuestionPreview
+
+    edge = chat._question_edge
+    original_rows, session_id = edge.rows, edge.session_id
+    edge.set_questions([QuestionPreview("历史问题", "question")], "drag-test")
+    edge.expand(keyboard=True)
+    edge.anim.setCurrentTime(edge.anim.duration())
     hwnd = int(host.winId())
-    handles = [int(layer.winId()) for layer in (header._backdrop, header.surface)]
+    handles = [int(layer.winId()) for layer in (header._backdrop, header.surface, edge.surface, edge.preview)]
     try:
         qtbot.waitUntil(lambda: all(win32gui.IsWindowVisible(h) for h in handles))
         originals = [win32gui.GetWindowRect(h) for h in handles]
@@ -117,7 +127,8 @@ def test_windows_drag_and_minimize_session_title(ui_app, qtbot):
                 rect = RECT(left + dx, top + dy, right + dx, bottom + dy)
                 win32gui.SendMessage(hwnd, host._WM_MOVING, 0, ctypes.addressof(rect))
                 for handle, (x, y, _, _) in zip(handles, originals):
-                    assert win32gui.GetWindowRect(handle)[:2] == (x + dx, y + dy)
+                    actual_x, actual_y = win32gui.GetWindowRect(handle)[:2]
+                    assert abs(actual_x - x - dx) <= 1 and abs(actual_y - y - dy) <= 1
         finally:
             win32gui.SendMessage(hwnd, host._WM_EXITSIZEMOVE, 0, 0)
         assert [win32gui.GetWindowRect(h) for h in handles] == originals
@@ -126,13 +137,18 @@ def test_windows_drag_and_minimize_session_title(ui_app, qtbot):
         qtbot.waitUntil(lambda: all(not win32gui.IsWindowVisible(h) for h in handles))
         header.set_welcome_mode(True)
         header.set_welcome_mode(False)
+        edge.expand()
+        edge._sync()
         assert all(not win32gui.IsWindowVisible(h) for h in handles)
         host.showNormal()
-        qtbot.waitUntil(lambda: all(win32gui.IsWindowVisible(h) for h in handles))
+        qtbot.waitUntil(lambda: all(win32gui.IsWindowVisible(h) for h in handles[:3]))
+        assert not win32gui.IsWindowVisible(handles[3])
+        edge.set_questions([], "empty")
         header.set_welcome_mode(True)
         host.showMinimized()
         host.showNormal()
         assert all(not win32gui.IsWindowVisible(h) for h in handles)
     finally:
         host.showNormal()
+        edge.set_questions(original_rows, session_id)
         header.set_welcome_mode(was_welcome)

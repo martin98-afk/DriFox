@@ -101,3 +101,58 @@ def test_undo_from_message_sets_sentinel_before_stop():
     assert stop_pos != -1, "_undo_from_message 应包含 _on_stop_clicked 调用"
     assert sentinel_pos != -1, "_undo_from_message 应在 stop 前设置截断哨兵"
     assert sentinel_pos < stop_pos, "哨兵设置必须领先于 _on_stop_clicked（对齐 _delete_message）"
+
+
+def test_undo_interrupted_replayed_turn_and_restore(qapp):
+    """中止快照重复同一提问时，撤销、迟到快照和恢复都以一次输入为准。"""
+    from types import SimpleNamespace
+
+    from PyQt5.QtWidgets import QVBoxLayout, QWidget
+
+    from app.core.conversation.message_content import find_turn_index, group_messages_for_display
+
+    earlier = {"role": "user", "content": "继续", "_turn_id": "earlier"}
+    hook = {"role": "user", "content": "本轮上下文", "_hook_event": "PreUserMessage"}
+    target = {"role": "user", "content": "继续", "_turn_id": "target", "ts_ms": 42}
+    partial = {"role": "assistant", "content": "半截回答", "_partial": True}
+    widget = _make_widget([earlier])
+    session = widget.session_manager.get_current_session()
+    snapshot = [earlier, hook, target, hook.copy(), target.copy(), partial]
+    assert widget._apply_interrupted_messages_to_session(snapshot)
+    assert find_turn_index(session.messages, "target") == 1
+
+    container = QWidget()
+    widget.chat_layout = QVBoxLayout(container)
+    before, card, reply = (QWidget() for _ in range(3))
+    for item in (before, card, reply):
+        widget.chat_layout.addWidget(item)
+    before.role = card.role = "user"
+    reply.role = "assistant"
+    widget._visible_batch_start = 0
+    widget._visible_batch_end = 3
+    card._turn_id = "target"
+    card._round_index = 1
+    card._message_index = 1
+    card.get_plain_text = lambda: "继续"
+    widget._message_batch = group_messages_for_display(session.messages)
+    widget._batch_cards = [[before], [card], [reply]]
+    widget._is_streaming = False
+    widget.backend = SimpleNamespace(tool_executor=None)
+    widget._finalize_local_session_mutation = MagicMock()
+    widget._show_undo_delete_card = MagicMock()
+    widget._restore_input_after_undo = MagicMock()
+    widget._update_history_questions_badge = MagicMock()
+    widget._build_user_prefix_cache()
+    widget._undo_from_message(card)
+
+    assert widget.chat_layout.count() == 1 and widget.chat_layout.itemAt(0).widget() is before
+    assert [msg.get("_turn_id") for msg in session.messages] == ["earlier"]
+    widget._restore_input_after_undo.assert_called_once()
+    assert not widget._apply_interrupted_messages_to_session(snapshot)
+    entry = widget._undo_store().peek()
+    assert [msg["content"] for msg in entry.messages] == ["本轮上下文", "继续", "半截回答"]
+    widget._render_restored_undo_region = MagicMock(return_value=True)
+    widget._persist_restored_session = MagicMock()
+    widget._scroll_to_bottom = MagicMock()
+    assert widget._restore_undo_entry(session, entry)
+    assert find_turn_index(session.messages, "target") == 1

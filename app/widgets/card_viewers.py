@@ -11449,10 +11449,15 @@ class CodeWebViewer(QWebEngineView):
         self._current_context_menu = menu  # 供 action_func 返回 False 时关闭菜单
         self._inject_plugin_context_actions(menu, context)
 
-        try:
-            menu.exec_(self.mapToGlobal(pos))
-        finally:
-            self._current_context_menu = None
+        def release_menu():
+            if self._current_context_menu is menu:
+                self._current_context_menu = None
+            menu.deleteLater()
+
+        # WebEngine 在 Chromium 回调里发出右键信号。菜单须立即返回，
+        # 否则打开期间的渲染探针和导出时的 JS 测量都收不到回音。
+        menu.aboutToHide.connect(release_menu)
+        menu.popup(self.mapToGlobal(pos))
 
     def _resolve_window_id(self):
         """沿父链查找窗口 window_id（注入插件菜单 context 用）"""
