@@ -32,6 +32,15 @@ def __getattr__(name: str):
     """兼容插件显式导入旧版透出的 SDK 名称，访问时才加载传输模块。"""
     from importlib import import_module
 
+    # 首次导入串行化：避免与插件加载/后台预热线程并发首导 mcp 而死锁
+    # （见 app/core/services/mcp_sdk_bootstrap.py）
+    try:
+        from app.core.services.mcp_sdk_bootstrap import ensure_warmup
+
+        ensure_warmup()
+    except Exception:
+        pass
+
     modules = {
         "mcp_types": ("mcp", "types"),
         "ClientSession": ("mcp.client.session", "ClientSession"),
@@ -814,6 +823,15 @@ class MCPClientManager:
         # 专用后台线程 + 持久事件循环
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
+        # 后台事件循环线程启动前先完成 mcp 首次导入：否则它会与插件加载
+        # （bili-scroll 导入期 import mcp.server.fastmcp）并发首导，触发
+        # _ModuleLock('mcp.server') 死锁。见 services/mcp_sdk_bootstrap。
+        try:
+            from app.core.services.mcp_sdk_bootstrap import ensure_warmup
+
+            ensure_warmup(timeout=8.0)
+        except Exception:
+            pass
         self._start_loop()
 
     def _start_loop(self):

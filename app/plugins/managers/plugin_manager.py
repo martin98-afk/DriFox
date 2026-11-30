@@ -53,6 +53,12 @@ from app.plugins.kernel import KNOWN_COMPONENTS
 from app.plugins.deps_loader import check_platform, ensure_deps_on_path
 from app.utils._startup_probe import mark as _probe
 from app.utils.safe_mode import is_safe_mode as _safe_mode_active
+from app.core.services.mcp_sdk_bootstrap import (
+    mark_deps_ready as _mark_mcp_deps_ready,
+    mcp_sdk_available,
+    start_warmup as _start_mcp_warmup,
+    wait_warmup as _wait_mcp_warmup,
+)
 
 # 插件名合法字符：首字符必须为字母或数字，后续允许字母数字与 _ . -
 # 严禁路径分隔符与 `..`（plugin_name 会参与配置存储路径拼接，见 plugin_config_store）
@@ -461,6 +467,9 @@ class PluginManager:
             return
 
         self._app_data_dir = app_data_dir
+        # mcp SDK 首次导入串行化（见 services/mcp_sdk_bootstrap）：扫描结束后再放行
+        if mcp_sdk_available():
+            _start_mcp_warmup()
 
         # 0. 一次性迁移：system 单体插件拆分为 system-* 系列后的旧状态键改写
         self._migrate_split_system_states()
@@ -471,6 +480,7 @@ class PluginManager:
         if self._safe_mode:
             logger.warning("[PluginManager] 安全模式：仅加载系统插件（跳过 Claude/用户插件）")
             self._discover_system_plugins()
+            _mark_mcp_deps_ready()
             logger.info(f"[PluginManager] Safe mode loaded {len(self._plugins)} system plugins")
             self._initialized = True
             self._restore_enabled_from_settings()
@@ -488,6 +498,7 @@ class PluginManager:
         hit = self._try_load_from_discovery_cache()
         _probe(f"p3.cache_probe_end(hit={hit})")
         if hit:
+            _mark_mcp_deps_ready()
             self._initialized = True
             self._restore_enabled_from_settings()
             # perf: (#31) 命中路径不再同步算目录签名（67 插件 ≈134 stat，估
@@ -512,6 +523,7 @@ class PluginManager:
         for plugin in self._plugins.values():
             self._activate_discovery(plugin)
 
+        _mark_mcp_deps_ready()
         logger.info(f"[PluginManager] Loaded {len(self._plugins)} plugins: {', '.join(self._plugins.keys())}")
         self._initialized = True
 
@@ -1417,6 +1429,10 @@ class PluginManager:
 
     def _load_plugin_components(self, name: str) -> None:
         """启用路径：按 manifest 全组件加载（与 _unload_plugin_components 对称）。"""
+        # 插件组件导入可能首导 mcp（如 bili-scroll 的 vendor 在导入期 import
+        # mcp.server.fastmcp），必须等预热完成，见 services/mcp_sdk_bootstrap。
+        _mark_mcp_deps_ready()
+        _wait_mcp_warmup()
 
         def _run() -> None:
             from app.core.services.plugin_host_service import PluginHostService
@@ -1507,6 +1523,9 @@ class PluginManager:
 
     def _load_plugin_ui(self, name: str):
         """加载指定插件的 UI 组件"""
+        # UI 导入同样可能首导 mcp（bili-scroll 的实现层在 ui 包里），先等预热完成
+        _mark_mcp_deps_ready()
+        _wait_mcp_warmup()
         try:
             from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
         except ImportError:

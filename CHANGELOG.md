@@ -1,9 +1,9 @@
 ## 未发布
 
 
-## [v0.7.8] - 2026-11-29 (重新发布 #3)
+## [v0.7.8] - 2026-11-29 (重新发布 #8)
 
-自 v0.7.7 以来的变更 | 提交数：66 · 文件变更：366 · +22361/-7348 | 贡献者：dingma, drifox-bot, martin98-afk
+自 v0.7.7 以来的变更 | 提交数：73 · 文件变更：385 · +25206/-9465 | 贡献者：dingma, drifox-bot, martin98-afk
 
 ### ✨ 新功能 (New Features)
 
@@ -82,6 +82,39 @@
 ### ⚡ 性能优化 (Performance) · 重新发布 #3 追加
 
 - **折叠工具块懒构造** (`app/widgets/render_helpers.py` · `card_viewers.py` · `card_render_core.py`): 折叠态 body 在所有模式下改为展开时经 tool_body 通道反查注入（骨架 v116），不再随整页重排重算；开合动画分档——超过 1200px 或刚注入的大 body（>60KB）直接落终态，小块 160ms 只动 height、opacity 交 CSS，`will-change` 只保留 opacity。
+
+### ✨ 新功能 (New Features) · 重新发布 #4 追加
+
+- **插件重启宿主能力** (`app/plugins/capabilities/catalog.py` · `app/plugins/capabilities/providers/ui_core.py`): catalog 登记 `app.restart`（HIGH / ui surface），插件首次可以重启宿主；`ui_core` 实现 `_app_restart`，主线程直接调用，后台线程拒绝并记日志（`restart_application` 要取 QApplication 并走 `app.quit()`，跨线程不安全）。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #4 追加
+
+- **非 git 目录探测开销与负缓存不自愈** (`app/utils/git_worktree.py`): 新增 `_find_repo_ex` 返回 `(found, definitive)`，区分「一路向上都没有 .git」与「.git 布局解析失败」，`find_repo` 转调它、4 处既有调用零影响；`detect_git` 对确定非 git 直接返回不再起子进程（冷探测 294ms → 0.29ms），负结果 TTL 由 300s 收到 2s，`assistant_hub` 自动 `git init` 后 2s 内自愈。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #5 追加
+- **WebEngine 回调内信号分发闪退** (`app/widgets/card_viewers.py`): 打包版 ACCESS_VIOLATION（RIP=QtCore.pyd+0x14C342，QMetaObject::activate → PyQt 槽代理 → READ 0x0）根因是 Chromium `javaScriptConsoleMessage` 回调栈内同步 emit 几何信号、走 Qt 连接表派发到失效 receiver。height / group_height / body_geom / inner_scrollable / card_reading 五个高频信号改为弱引用 + `sip.isdeleted` 直投 viewer（语义等同 DirectConnection、帧时序不变），Qt 信号仅保留给外部观察者；销毁前注销直投目标。新增 `tests/widgets/test_geometry_direct_dispatch.py` 锁定「page 几何信号零 Qt receiver」。
+- **底部上滚又被拽回底部** (`app/main_widget.py`): 卡片收高（`[dock-blank]` / 占位回收）会让滚动上界落到当前 value 以下，Qt 把视口钳到新上界。`_on_scroll_range_changed` 在钳位前量出收缩量，非跟随态且为单卡级收缩时用容器最小高度垫在列表尾部保住阅读位置，滚到底 / 发消息 / 切会话自动释放；新增 `[scroll-yank]` / `[scroll-shrink]` 现场日志与 `tests/widgets/test_scroll_shrink_hold.py`。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #6 追加
+- **插件市场单卡被撑满整页** (`plugins/plugin-marketplace/ui/cards.py`): `QGridLayout` 作为 QWidget 顶层布局时 `setAlignment(AlignTop)` 不生效（只对作为子项的 layout 有效），内容不足视口高度时剩余空间被平均摊给各行，单行卡片被拉满整页。改在卡片与 footer 之后再占一行并 `setRowStretch(rows, 1)`，多余高度落到尾部空行；旧拉伸行先清零，否则行数变少后它会落在真实卡片行上。
+
+### 📚 文档 (Documentation) · 重新发布 #6 追加
+- **plugin-creator 补齐运行时依赖通道** (`plugins/system-skills/skills/plugin-creator/`): 技能此前只讲 `dependencies.pip`（PyPI 包），没有 `deps.prepare`（可执行运行时）通道，后续加 git-runtime / python-runtime 这类插件只能翻源码反推。SKILL.md 补两条通道并存的引用，`references/manifest.md` 补完整段落（`--platform/--dest/--check` 准备脚本协议、不覆盖 / 前置 vs 追加 / 幂等三条运行期约定、Windows 三个坑），细则指向 drifox-plugins 仓库 `docs/runtime-plugins.md` 只留指针防漂移。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #7 追加
+- **项目搜索框无法输入中文** (`app/widgets/project_tray.py` · `tests/ui/test_welcome_layout.py`): 项目浮层原用 `Qt.Popup`，macOS 上它映射到 `canBecomeKeyWindow=NO` 的 QNSPanel（实测 canBecomeKey 恒 False），成不了 key window，AppKit 就不给窗口挂 NSTextInputClient 输入上下文——拼音与候选词全部丢失，只剩原始按键直接上屏成英文，`WA_InputMethodEnabled` 也无效。改用 `Qt.Tool | FramelessWindowHint` 并在 show 后 `activateWindow()`（同为 QNSPanel 但 canBecomeKey=YES）；popup 的「点外部关闭 + 吞掉关闭的那次按下」（原 `WA_NoMouseReplay`）改由 app 级事件过滤器实现，测试取菜单改用可见子对象（`activePopupWidget()` 不再命中）。
+
+### ✨ 新功能 (New Features) · 重新发布 #8 追加
+- **MCP SDK 首次导入死锁** (`app/core/services/mcp_sdk_bootstrap.py` · `app/plugins/managers/plugin_manager.py` · `app/tools/mcp_tools.py` · `app/widgets/cards/settings/llm_settings_card.py`): mcp 的 `__init__` 顶层就导入 `mcp.server`，两个线程同时首导 `mcp` 与 `mcp.server` 时 Python 3.14 直接抛 `_DeadlockError`（实测并发 40/40 复现，先 `import mcp` 再并发 0/30）。宿主插件（bili-scroll）在模块导入期就 `from mcp.server.fastmcp import FastMCP`，与 mcp-connect 后台线程首导一重叠即中招。新增预热服务：插件扫描（deps 注入 sys.path）结束后起后台线程做一次 `import mcp`，插件组件/UI 加载、MCP 连接与设置预热点统一等待它完成，首次导入永远只有一个线程；自带 deps 的插件仍能换上自己带的版本，预热超时退化为按需导入。
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #8 追加
+- **macOS 全局热键反复刷警告** (`app/tray_manager.py`): keyboard 库在 macOS 解析不了字母键名、CGEventTap 监听还需 root/辅助功能权限，注册必然失败。改为直接跳过且只记一次 info 日志，5 分钟周期重试链也不再启动；托盘不受影响。
+- **历史面板未就绪时刷新崩溃** (`app/main_widget.py`): 切换/新建项目时 `_history_popup_card` 可能为 None（history 服务未就绪），刷新请求前补空值守卫，后续新建会话流程不再被中断。
+### 🎨 样式改进 (Style) · 重新发布 #8 追加
+- **插件卡片摘要第二行被裁** (`plugins/plugin-marketplace/ui/cards.py`): QLabel 富文本内部的 QTextDocument 自带上下各 4px documentMargin（QLabel 不暴露关闭入口），`sizeHint` 只按字面两行行高算，大字号（19px 楷体等）下第二行底部被裁；补 8px 边距、另留 2px 给字形下伸部。
+### 📚 文档 (Documentation) · 重新发布 #8 追加
+- **命令 frontmatter 长行** (`plugins/system-commands/commands/quota-setting.md`): `description` 改为 YAML 折叠块（`>-`），长描述不再挤在一行。
+### 🔧 其他 (Chores & Build) · 重新发布 #8 追加
+- 依赖源与包地址切换到阿里云 PyPI 镜像（`uv.lock`）。
 
 ## [v0.7.7] - 2026-11-28 (重新发布 #7)
 
@@ -477,7 +510,7 @@
 
 - **历史会话反序列化原生崩溃（orjson 兼容快赢）** (`app/core/infra/perf_jsonl.py` · `app/utils/config.py`): 读取旧会话时新版 orjson 反序列化直接触发原生崩溃；升级 orjson 3.13.0 并新增 `DRIFOX_SERDE_STDLIB` 兜底开关，一行环境变量即可退回标准库序列化路径，崩溃即时止血。
 - **壁纸内存观测读数恒 0** (`app/core/infra/rss_sampler.py`): GDI/USER 句柄读取零 ctypes 声明，伪句柄按 32 位传 64 位 API 恒失败，失败 0 被当合法读数落盘；补齐签名并增加失败判定（失败退化为不采样，不再写 0 污染判据），真实 GUI 进程读数恢复数百级。
-- **Responses API 插件化（Phase 3）**: \`/v1/responses\` 从 worker 原生通道迁入 \`system-transports/transports/openai_responses.py\`（id=\`openai_responses\`）：请求组装（input/instructions/tools/reasoning.summary/max_output_tokens）、SDK 流事件归一（reasoning/content/tool_call 三段/usage/finish）、错误映射全在插件内；worker 与子智能体统一按 \`protocol_dispatch.resolve_transport_target\` 解析 transport id，删除 \`_build_responses_kwargs\` / \`_process_responses_stream\` 与子智能体非流式 responses 实现（主程序净减约 400 行）。adapter \`protocol\` 字段补 \`responses\` 声明；SDK 新增 \`messages_to_responses_input\` / \`tools_to_responses\` 两个稳定符号。子智能体改走同一 transport + StreamEvent 聚合，不再有独立 responses 分支。
+- **Responses API 插件化（Phase 3）**: `/v1/responses` 从 worker 原生通道迁入 `system-transports/transports/openai_responses.py`（id=`openai_responses`）：请求组装（input/instructions/tools/reasoning.summary/max_output_tokens）、SDK 流事件归一（reasoning/content/tool_call 三段/usage/finish）、错误映射全在插件内；worker 与子智能体统一按 `protocol_dispatch.resolve_transport_target` 解析 transport id，删除 `_build_responses_kwargs` / `_process_responses_stream` 与子智能体非流式 responses 实现（主程序净减约 400 行）。adapter `protocol` 字段补 `responses` 声明；SDK 新增 `messages_to_responses_input` / `tools_to_responses` 两个稳定符号。子智能体改走同一 transport + StreamEvent 聚合，不再有独立 responses 分支。
 
 ### ⚡ 性能优化 (Performance)
 

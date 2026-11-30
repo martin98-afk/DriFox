@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import List, Optional
 
@@ -114,6 +115,43 @@ def _resolve_common_dir(gitdir: str) -> Optional[str]:
     return os.path.abspath(os.path.join(gitdir, rel))
 
 
+def _find_repo_ex(path: str) -> tuple:
+    """`find_repo` 的确定性版：额外告知「结论是否可信」，纯文件零子进程。
+
+    返回 `(found, definitive)`：
+
+    - `((toplevel, gitdir, common), True)`  找到仓库
+    - `(None, True)`   一路向上到盘根都没有 `.git` —— **确定**不是仓库。
+      此时 git 的向上查找同样找不到（`GIT_CEILING_DIRECTORIES` 只会让它找得
+      **更少**，不会更多），调用方因此可以省掉一次回落的 git 子进程。
+    - `(None, False)`  有 `.git` 但布局解析不了（zombie/半成品）、或环境变量
+      覆盖了 git 的目录判定 —— 不确定，调用方必须回落子进程。
+
+    区分这两种 None 是本函数存在的唯一理由：旧实现把「确定非 git」与
+    「解析失败」混为一谈，导致确定非 git 也要付一次 91~294ms 的子进程确认。
+    """
+    if _env_overrides_git_dir():
+        return (None, False)
+    p = os.path.abspath(path)
+    if not os.path.isdir(p):
+        return (None, True)
+    while True:
+        dot = os.path.join(p, ".git")
+        if os.path.isdir(dot):
+            return ((p, dot, dot), True)
+        if os.path.isfile(dot):
+            gd = _read_gitfile(dot)
+            if not gd or not os.path.isdir(gd):
+                return (None, False)
+            common = _resolve_common_dir(gd)
+            if common is None:
+                return (None, False)
+            return ((p, gd, common), True)
+        parent = os.path.dirname(p)
+        if parent == p:
+            return (None, True)
+        p = parent
+
 def find_repo(path: str) -> Optional[tuple]:
     """纯文件向上查找仓库，返回 `(toplevel, gitdir, common)` 或 None。
 
@@ -122,28 +160,9 @@ def find_repo(path: str) -> Optional[tuple]:
     - `common`  ：共享目录（普通仓库与 gitdir 相同；worktree 时是主仓库 `.git`）
 
     环境变量覆盖 git 目录判定时返回 None（调用方回落子进程，保守正确）。
+    需要区分「确定非仓库」与「解析失败」时用 `_find_repo_ex`。
     """
-    if _env_overrides_git_dir():
-        return None
-    p = os.path.abspath(path)
-    if not os.path.isdir(p):
-        return None
-    while True:
-        dot = os.path.join(p, ".git")
-        if os.path.isdir(dot):
-            return (p, dot, dot)
-        if os.path.isfile(dot):
-            gd = _read_gitfile(dot)
-            if not gd or not os.path.isdir(gd):
-                return None
-            common = _resolve_common_dir(gd)
-            if common is None:
-                return None
-            return (p, gd, common)
-        parent = os.path.dirname(p)
-        if parent == p:
-            return None
-        p = parent
+    return _find_repo_ex(path)[0]
 
 
 def _read_head_branch(gitdir: str) -> Optional[str]:
@@ -239,6 +258,11 @@ class GitWorktreeDetector:
     # git root 对固定 workdir 极稳定（git init/重建仓库才变），长 TTL 减少
     # 关窗/保存路径的冷启动子进程（Windows + Defender 下每个 git 进程 100-300ms）
     _DETECT_CACHE_TTL = 300.0
+    # 负结果（确定不是仓库）的 TTL：纯文件重探只要 0.18~0.26ms，无需长缓存。
+    # 300s 负缓存曾让「git init 之后」的目录在 5 分钟内仍被判成非仓库
+    # （assistant_hub 的 _auto_git_init 自动 init 后工作树页不刷新即此症状），
+    # 短 TTL 让负结果自己过期。正结果仍用 _DETECT_CACHE_TTL。
+    _DETECT_NEG_TTL = 2.0
     # [PERF] stale-while-revalidate：后台刷新去重集合与锁（主线程永不跑 git 子进程）
     _refreshing: set = set()
     _refresh_lock = threading.Lock()
@@ -288,21 +312,29 @@ class GitWorktreeDetector:
         """
         if not path or not os.path.isdir(path):
             return None
-        cached = GitWorktreeDetector._cache_get(
-            GitWorktreeDetector._detect_cache, path, GitWorktreeDetector._DETECT_CACHE_TTL
-        )
-        if cached is not None:
-            # 负结果用空串存（见下方写入侧）：None 无法区分「未缓存」与
-            # 「已缓存且结果为 None」，直接 return None 会被调用侧当 miss。
-            return cached or None
+        entry = GitWorktreeDetector._detect_cache.get(path)
+        if entry is not None:
+            val, ts = entry
+            # 负结果用短 TTL：纯文件重探仅 0.18~0.26ms，短 TTL 让 git init 后
+            # 立刻自愈；正结果仍用 _DETECT_CACHE_TTL。
+            ttl = GitWorktreeDetector._DETECT_NEG_TTL if not val else GitWorktreeDetector._DETECT_CACHE_TTL
+            if time.monotonic() - ts < ttl:
+                return val or None
 
         # [PERF] 纯文件路径优先：命中则不启动任何 git 子进程（省 ~1.1-1.4s）
         if _pure_file_enabled():
-            found = find_repo(path)
+            found, definitive = _find_repo_ex(path)
             if found is not None:
                 val = found[0]
                 GitWorktreeDetector._cache_set(GitWorktreeDetector._detect_cache, path, val)
                 return val
+            if definitive:
+                # 一路向上到盘根都没有 .git：git 的向上查找结论必然相同
+                # （GIT_CEILING_DIRECTORIES 只会让 git 找得更少），故无需
+                # 回落子进程。旧实现此处仍起一次 git（实测 91~294ms），
+                # 是「非 git 目录冷探测」成本的唯一来源。
+                GitWorktreeDetector._cache_set(GitWorktreeDetector._detect_cache, path, "")
+                return None
 
         if not GitWorktreeDetector._is_git_available():
             return None

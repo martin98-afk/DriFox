@@ -375,10 +375,74 @@ class ConsoleMonitorPage(QWebEnginePage):
             super().__init__(profile, parent)
         else:
             super().__init__(parent)
+        # [族⑤-3] 高频几何/阅读信号的直投对象（CodeWebViewer，弱引用）。
+        # 生产侧**不再**把 viewer 挂在 page 的 Qt 连接表上：Chromium 回调栈内
+        # 同步 emit 一旦撞上「连接在、receiver 已失效」的窗口，PyQt 的槽代理
+        # 直接读空指针 → ACCESS_VIOLATION（2026-11-30 00:50:03 实机：
+        # RIP=QtCore.pyd+0x14C342，QMetaObject::activate → 槽代理 → READ 0x0；
+        # 22:47 同栈已复现过一次）。直投走 Python 调用 + sip.isdeleted 检查，
+        # 不存在 Qt 连接表这条可失效链路。
+        self._geom_target_ref = None
         # renderer 进程崩溃（多图 GPU 内存压力下 Chromium 渲染进程 OOM/崩溃）。
         # 此前只有 JS 侧 webglcontextlost 上报路径（console "context_lost"），
         # renderer 真崩溃时 JS 已死、信号永不来 → 卡片永久白屏无人管。
         self.renderProcessTerminated.connect(self._on_render_process_terminated)
+
+    def set_geometry_target(self, target) -> None:
+        """登记几何/阅读信号的直投对象（CodeWebViewer）。None 取消登记。
+
+        用弱引用：page 是 viewer 的子对象，强引用会在销毁链上形成回环。
+        """
+        import weakref
+
+        self._geom_target_ref = weakref.ref(target) if target is not None else None
+
+    # kind → (Qt 信号属性名, viewer 侧方法名)。Qt 信号保留给外部观察者
+    # （性能探针 / 单测），生产链路走直投。
+    _GEOM_SIGNAL_ATTR = {
+        "height": "heightReported",
+        "group_height": "groupHeightReported",
+        "body_geom": "bodyGeometryReported",
+        "inner_scrollable": "bodyInnerScrollableChanged",
+        "card_reading": "cardReadingChanged",
+    }
+    _GEOM_TARGET_SLOT = {
+        "height": "_on_height_reported",
+        "group_height": "_on_group_height_reported",
+        "body_geom": "_on_body_geometry_reported",
+        "inner_scrollable": "_on_inner_scrollable_reported",
+        "card_reading": "_on_card_reading_changed",
+    }
+
+    def _dispatch_geometry(self, kind: str, *args) -> None:
+        """高频几何/阅读派发：先发 Qt 信号（兼容观察者），再直投 viewer。
+
+        ⚠️ 直投必须保持 Python 调用，禁止改回
+        ``signal.connect(viewer.method)``：生产中 viewer 是唯一接收者，走
+        Qt 连接表后一旦 receiver 生命周期与连接脱节，Chromium 回调栈内
+        emit 就会在 PyQt 槽代理里 AV（族⑤-3，见 ``__init__`` 注释）。
+        直投保持同步语义（帧时序不变），只把「Qt 信号分发」这一跳换成
+        弱引用 + sip 存活检查的 Python 调用。
+        """
+        sig = getattr(self, self._GEOM_SIGNAL_ATTR[kind], None)
+        if sig is not None:
+            try:
+                sig.emit(*args)
+            except (RuntimeError, TypeError):
+                pass
+        ref = self.__dict__.get("_geom_target_ref")
+        if ref is None:
+            return
+        target = ref()
+        if target is None or sip.isdeleted(target):
+            return
+        method = getattr(target, self._GEOM_TARGET_SLOT[kind], None)
+        if method is None:
+            return
+        try:
+            method(*args)
+        except RuntimeError:
+            pass
 
     def _on_render_process_terminated(self, status, exit_code):
         """QWebEnginePage 内建信号转发：renderer 进程终止 → 通知宿主卡片自愈"""
@@ -430,8 +494,10 @@ class ConsoleMonitorPage(QWebEnginePage):
         ⚠️ 族⑤-2：延迟回调必须绑定本 page 生命周期（见 :func:`_defer_emit`），
         否则延迟期间 page 被销毁后回调仍执行 → 对已释放 sender emit → AV。
 
-        例外：pywebview_height / cardReadingChanged / contentReady 是流式
-        布局高频信号，延迟会破坏帧时序，保持同步。
+        高频几何/阅读（height / group_height / body_geom / inner_scrollable /
+        card_reading）延迟会破坏帧时序，保持同步；但走
+        ``_dispatch_geometry`` 直投 viewer，不经过 Qt 连接表（族⑤-3：
+        2026-11-30 00:50:03 AV 根因）。
         """
         msg = message.strip()
         # [PERF] pywebview_height 是最高频信号（流式时每周期多次触发），
@@ -449,13 +515,13 @@ class ConsoleMonitorPage(QWebEnginePage):
             # （流式 ~30ms/条），布尔去重后信号量与用户滚动行为同阶，宿主侧零轮询成本。
             if reading is not None and reading != getattr(self, "_last_card_reading", False):
                 self._last_card_reading = reading
-                self.cardReadingChanged.emit(reading)
+                self._dispatch_geometry("card_reading", reading)
             # 未挂载正文的低骨架不能把仍有摘录的正文区收成一条空白。
             if not (self.__dict__.get("_history_excerpt") is not None and h < 40 and dom_text_len == 0):
                 if msg.startswith("pywebview_group_height:"):
-                    self.groupHeightReported.emit(h)
+                    self._dispatch_geometry("group_height", h)
                 else:
-                    self.heightReported.emit(h)
+                    self._dispatch_geometry("height", h)
             # 旧格式（仅高度，无几何字段）不发几何信号：wheelEvent 回退保守策略
             if dom_text_len is not None or reading is not None:
                 # ⚠️ bodyGeometryReported 必须**无条件**发：_body_geom_valid 是
@@ -464,11 +530,11 @@ class ConsoleMonitorPage(QWebEnginePage):
                 # 卡片内滚到边界后既不交外层也不上抛，内外双死锁
                 # （2026-10-14 回归：新增第 6 字段时误把它替换成
                 #  bodyInnerScrollableChanged.emit，只发后者导致几何链整条断）。
-                self.bodyGeometryReported.emit(h, scroll_top, client_height)
-                # [WHEEL-ARM] 内层可滚标志单独走信号：不破坏 bodyGeometryReported
+                self._dispatch_geometry("body_geom", h, scroll_top, client_height)
+                # [WHEEL-ARM] 内层可滚标志单独派发：不破坏 bodyGeometryReported
                 # 既有三参签名（调用方无需跟着改）。
                 if inner_scrollable is not None:
-                    self.bodyInnerScrollableChanged.emit(inner_scrollable)
+                    self._dispatch_geometry("inner_scrollable", inner_scrollable)
         elif msg == "pywebview_action:group_toggle":
             self.groupToggleRequested.emit()
         elif msg.startswith("pywebview_script_failed:"):
@@ -1266,12 +1332,12 @@ class CodeWebViewer(QWebEngineView):
         self._page.codeActionRequested.connect(self.codeActionRequested)
         self._page.contextActionRequested.connect(self.contextActionRequested)
         self._user_reading_inside = False
-        self._page.heightReported.connect(self._on_height_reported)
-        self._page.groupHeightReported.connect(self._on_group_height_reported)
+        # [族⑤-3] 几何/阅读五信号**不走 Qt 连接**，改为直投（弱引用 + sip 存活
+        # 检查）：Chromium 回调栈内同步 emit 进 Qt 信号链时，连接表里某跳
+        # receiver 已失效即在槽代理里 AV（2026-11-30 00:50:03 实机，同栈 22:47
+        # 复现）。直投语义与 DirectConnection 等价，帧时序不变。
+        self._page.set_geometry_target(self)
         self._page.groupToggleRequested.connect(self.groupToggleRequested)
-        self._page.bodyGeometryReported.connect(self._on_body_geometry_reported)
-        self._page.bodyInnerScrollableChanged.connect(self._on_inner_scrollable_reported)
-        self._page.cardReadingChanged.connect(self._on_card_reading_changed)
         self._page.contentReady.connect(self._on_js_ready)
         self._page.skeletonScriptFailed.connect(self._retry_skeleton_inline)
         self._page.toolDiffRequested.connect(self.toolDiffRequested)
@@ -12333,6 +12399,12 @@ class CodeWebViewer(QWebEngineView):
             pass
         # 幂等守卫：二次 cleanup 不重复 deleteLater
         if getattr(self, "_page", None) is not None:
+            # 先注销几何直投目标：销毁窗口期内页面若仍收到 console 回调，
+            # 弱引用目标已失效直接跳过，不会反向调用已拆卸的 viewer。
+            try:
+                self._page.set_geometry_target(None)
+            except RuntimeError:
+                pass
             self._page.deleteLater()
             self._page = None
         self.setPage(None)  # 断开 view→page，避免 view 析构再引用已删 page

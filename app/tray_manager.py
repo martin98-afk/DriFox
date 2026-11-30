@@ -169,6 +169,7 @@ class TrayManager(QObject):
         self._hotkey_failed_hotkey = None
         self._registered_hotkey = None
         self._hotkey_retrying = False  # 非Windows异步重试链进行中标志（与 5min 周期 timer 互斥）
+        self._darwin_hotkey_warned = False  # macOS 跳过全局热键的只记一次标志
         self._last_toggle_time = 0.0  # 防重复触发时间戳
         # Windows: 安装 WM_HOTKEY 原生事件过滤器（需在 QApplication 存在后）
         if platform.system() == "Windows":
@@ -936,6 +937,14 @@ class TrayManager(QObject):
             and getattr(self, "_hotkey_handle", None) is not None
         ):
             return
+        if platform.system() == "Darwin":
+            # keyboard 库在 macOS 上解析不了字母键名（'Unrecognized character: z'），
+            # CGEventTap 监听还需 root / 辅助功能权限（listen 抛 OSError 13）。
+            # 注册必然失败，直接跳过：不再刷警告，也不启动注定报错的监听线程。
+            if not getattr(self, "_darwin_hotkey_warned", False):
+                self._darwin_hotkey_warned = True
+                logger.info("[TrayManager] macOS 无可用全局热键实现，已跳过注册（不影响托盘）")
+            return
         self._kbd_release()
         try:
             handle = keyboard.add_hotkey(
@@ -1230,6 +1239,8 @@ class TrayManager(QObject):
         其它平台(keyboard LL 钩子): 确认监听线程存活（否则重启）后无竞态重建。
         """
         try:
+            if platform.system() == "Darwin":
+                return  # macOS 无可用实现（见 _kbd_register_hotkey），不重试不刷警告
             hotkey_str = self._read_hotkey_from_command()
             if not hotkey_str:
                 hotkey_str = "alt+z"
