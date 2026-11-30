@@ -1,14 +1,8 @@
 ## 未发布
 
-- 拖动分隔条或开合侧栏时，会话标题与对话面板同步调整宽度，「…」按钮靠面板右侧对齐。消息滚动条从标题渐变下方开始。
+## [v0.7.8] - 2026-11-30 (重新发布 #11)
 
-- 修复左右侧栏开合时重复刷新会话浮层造成的卡顿，以及打开左侧插件卡后历史刻度意外消失的问题。
-
-- 修复对话标题和渐变背景遮住 InfoBar、菜单及弹窗的问题。消息仍可从标题下方滚过，滚动条轨道保持透明并避开更多按钮。
-
-## [v0.7.8] - 2026-11-30 (重新发布 #10)
-
-自 v0.7.7 以来的变更 | 提交数：82 · 文件变更：451 · +28080/-10711 | 贡献者：dingma, drifox-bot, martin98-afk
+自 v0.7.7 以来的变更 | 提交数：88 · 文件变更：475 · +29114/-10887 | 贡献者：dingma, drifox-bot, martin98-afk
 
 ### ✨ 新功能 (New Features)
 
@@ -149,6 +143,26 @@
 ### ♻️ 代码重构 (Refactoring) · 重新发布 #10 追加
 
 - **工具与 hook 描述统一** (`plugins/assistant_hub/tools/memory_tools.py` · `plugins/assistant_hub/core/memory/prompts.py` · `plugins/system-core/tools/terminal_tools.py` · `plugins/system-hooks/hooks/hooks.json` · `plugins/system-interact/tools/interaction_tools.py` · `plugins/system-team/tools/team_tools.py` · `plugins/system-timer/tools/timer_tasks.py` · `plugins/system-handoff/` · `plugins/worktree-manager/tools/worktree_tools.py`): 工具 schema 与 hook 提示措辞统一精简，行为与参数不变。
+
+### ✨ 新功能 (New Features) · 重新发布 #11 追加
+
+- **会话活动流与跨窗口控制** (`app/core/` · `app/plugins/`): 发布回复、工具、提问、审批与会话切换事件，提供订阅、历史快照与会话索引查询；动作队列增强会话校验、附件转发及窗口焦点、权限、提问控制，避免跨窗口误操作；会话活动发布改为携带会话对象并优化工具摘要，配置写入变更事件，会话聚焦支持重开；插件配置保存失败回显。
+- **window.focus_main 插件能力** (`app/plugins/capabilities/`): 新增恢复并激活主窗口的插件能力，配套集成测试。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #11 追加
+
+- **标题栏遮挡与滚动条** (`app/widgets/modules/title_bar_module.py` · `app/widgets/`): 修复对话标题和渐变背景遮住 InfoBar、菜单及弹窗；标题栏右侧控件避开原生滚动条，滚动条仅绘制滑块、轨道保持透明并避开更多按钮。
+- **侧栏开合卡顿与历史刻度消失** (`app/main_widget.py` · `app/widgets/sidebar_hover_preview.py` · `app/utils/history_manager.py`): 修复左右侧栏开合时重复刷新会话浮层造成的卡顿，以及打开左侧插件卡后历史刻度意外消失；历史会话加载统一经后端设置当前会话。
+- **项目标签点击行为** (`app/widgets/project_tray.py`): 点击项目标签切换历史会话卡与项目选择器。
+- **行内动作按钮焦点样式** (`app/widgets/`): 更新行内动作按钮焦点样式，改善无障碍访问。
+
+### 🎨 样式改进 (Style) · 重新发布 #11 追加
+
+- **标题栏与面板宽度联动** (`app/widgets/modules/` · `app/main_widget.py`): 拖动分隔条或开合侧栏时会话标题与对话面板同步调整宽度，「…」按钮靠面板右侧对齐，消息滚动条从标题渐变下方开始。
+
+### 🔧 其他 (Chores & Build) · 重新发布 #11 追加
+
+- 标题层级修复，会话活动与插件能力文档同步；新增活动重放、定向发送复核、审批冷却、window.focus_main 与历史刻度可见性等集成测试。
 
 ## [v0.7.7] - 2026-11-28 (重新发布 #7)
 
