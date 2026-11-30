@@ -47,8 +47,20 @@ def test_session_bar_overlays_chat_viewport_and_forwards_wheel(qapp):
 
     from app.widgets.modules.chat_area_module import ChatAreaModule
     from app.widgets.modules.title_bar_module import SessionBar, TitleBarModule
+    from app.widgets.tab_manager_window import _ThemedPanel
 
+    frame = _ThemedPanel(radius=8)
+    frame.setObjectName("chatFrame")
+    frame.setStyleSheet("#chatFrame { margin: 4px 4px 4px 0; }")
+    frame_layout = QVBoxLayout(frame)
+    frame_layout.setContentsMargins(8, 10, 12, 6)
+    pane = QWidget()
+    frame_layout.addWidget(pane)
+    pane.setObjectName("chatWrapper")
+    outer = QVBoxLayout(pane)
+    outer.setContentsMargins(40, 0, 40, 0)
     host = QWidget()
+    outer.addWidget(host)
     root_layout = QVBoxLayout(host)
     root_layout.setContentsMargins(0, 0, 0, 0)
     root_layout.setSpacing(0)
@@ -64,8 +76,8 @@ def test_session_bar_overlays_chat_viewport_and_forwards_wheel(qapp):
         message.setFixedHeight(80)
         host.chat_layout.addWidget(message)
 
-    host.resize(640, 520)
-    host.show()
+    frame.resize(640, 520)
+    frame.show()
     qapp.processEvents()
 
     area = host.chat_scroll_area
@@ -74,14 +86,38 @@ def test_session_bar_overlays_chat_viewport_and_forwards_wheel(qapp):
     assert header.parentWidget() is area
     assert root_layout.indexOf(header) == -1
     assert area.height() == host.height()
-    assert header.geometry().top() == area.rect().top()
+    assert header.y() < 0
     assert host.chat_layout.contentsMargins().top() == 6 + header.message_overlap
 
     scrollbar = area.verticalScrollBar()
+
+    def check_panel_fill():
+        panel, row = header._backdrop.geometry(), header.surface.geometry()
+        assert row.top() - panel.top() == row.left() - panel.left() == panel.right() - row.right()
+        assert header.message_overlap == row.bottom() + 1 - area.viewport().mapToGlobal(QPoint()).y()
+        assert header._backdrop.pos() == frame.mapToGlobal(QPoint(1, 1))
+        assert header._backdrop.width() == frame.width() - 2
+        assert header._backdrop.geometry().bottom() == header.surface.geometry().bottom() + 12
+
+    check_panel_fill()
+    frame.resize(800, 560)
+    qapp.processEvents()
+    check_panel_fill()
+    image = header._backdrop.grab().toImage()
+    assert image.pixelColor(0, 0).alpha() == image.pixelColor(image.width() - 1, 0).alpha() == 0
+    assert image.pixelColor(image.width() // 2, 0).alpha() >= 225
+    host._top_card_container.setFixedHeight(56)
+    qapp.processEvents()
+    assert header._backdrop.y() == header.surface.y()
+    host._top_card_container.setFixedHeight(0)
+    qapp.processEvents()
+    check_panel_fill()
+    assert header._backdrop.windowFlags() & Qt.WindowTransparentForInput
+    assert not header.surface.mask().contains(header.surface.mapFromGlobal(scrollbar.mapToGlobal(QPoint(1, 4))))
     assert scrollbar.maximum() > 0
     scrollbar.setValue(min(100, scrollbar.maximum()))
     qapp.processEvents()
-    assert header.geometry().top() == area.rect().top()
+    assert header.y() < 0
 
     viewport_size = area.viewport().size()
     header.hide()
@@ -108,8 +144,8 @@ def test_session_bar_overlays_chat_viewport_and_forwards_wheel(qapp):
     qapp.sendEvent(header.surface, event)
     assert scrollbar.value() > 0
 
-    host.close()
-    host.deleteLater()
+    frame.close()
+    frame.deleteLater()
     qapp.processEvents()
 
 
@@ -142,18 +178,19 @@ def test_session_bar_surface_fades_in_both_themes(qapp, monkeypatch):
             monkeypatch.setattr(design_tokens, "current_theme", lambda palette=palette: palette)
             monkeypatch.setattr(theme_manager, "is_light_theme", lambda light=light: light)
             header.refresh_theme()
-            frame = header.surface.grab().toImage()
+            frame = header._backdrop.grab().toImage()
             x, y = frame.width() // 2, frame.height() // 2
             middle = frame.pixelColor(x, y)
             # 半透明像素预乘和逆变换允许 1 级舍入误差。
-            assert all(abs(a - b) <= 1 for a, b in zip(middle.getRgb()[:3], expected))
-            assert all(frame.pixelColor(col, y) == middle for col in (0, x // 2, frame.width() - 1))
-            rows = [round((frame.height() - 1) * fraction) for fraction in (0, 0.125, 0.25, 0.375, 0.5)]
+            assert all(abs(a - b) <= 1 for a, b in zip(frame.pixelColor(x, 0).getRgb()[:3], expected))
+            for col in (0, x // 2, frame.width() - 1):
+                assert frame.pixelColor(col, y) == middle
+            rows = [round((frame.height() - 1) * fraction) for fraction in (0, 0.25, 0.5, 0.75, 1)]
             alphas = [frame.pixelColor(x, row).alpha() for row in rows]
-            assert alphas[0] < 15 and 175 < alphas[-1] < 205
-            assert all(b - a > 5 for a, b in zip(alphas, alphas[1:]))
-            for row, alpha in zip(rows, alphas):
-                assert abs(alpha - frame.pixelColor(x, frame.height() - 1 - row).alpha()) <= 2
+            assert alphas[0] >= 225 and alphas[2] >= 180 and alphas[-1] <= 2
+            assert all(a >= b for a, b in zip(alphas, alphas[1:]))
+            tail_start = round(header.height() * frame.devicePixelRatio())
+            assert middle.alpha() > frame.pixelColor(x, tail_start).alpha() > alphas[-1]
     finally:
         monkeypatch.undo()
         Colors.refresh()

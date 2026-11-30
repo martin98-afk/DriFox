@@ -324,6 +324,14 @@ def _extract_members(tf: tarfile.TarFile, subpath: str, dest_dir: Path, strip_to
                 if not chunk:
                     break
                 fh.write(chunk)
+        # 恢复可执行位：tar 里 755 的运行时（node/python/git/uvx）落到磁盘变
+        # 644 后无法执行，插件加载时的自检会 Permission denied。Windows 上
+        # chmod 只切只读位，无害；失败不阻断解压。
+        if m.mode & 0o111:
+            try:
+                out.chmod(m.mode & 0o777)
+            except OSError:
+                pass
         extracted += 1
 
     if top_name is None:

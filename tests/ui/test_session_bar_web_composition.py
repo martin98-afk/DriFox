@@ -35,14 +35,14 @@ def test_web_chart_scrolls_behind_session_title(qapp, qtbot):
     area = host.chat_scroll_area
     area.verticalScrollBar().setValue(160)
 
-    def pixels():
-        origin = title.mapToGlobal(QPoint())
+    def pixels(offset_y=0):
+        origin = title.mapToGlobal(QPoint(0, offset_y))
         screen = qapp.screenAt(origin)
         image = screen.grabWindow(0, origin.x(), origin.y(), title.width(), title.height()).toImage()
         return [image.pixelColor(x, y) for y in range(0, image.height(), 2) for x in range(0, image.width(), 3)]
 
     def chart_visible():
-        return any(c.green() > 80 and c.red() < 50 and c.blue() < 100 for c in pixels())
+        return any(c.green() > 80 and c.red() < 50 and c.blue() < 100 for c in pixels(title.height() // 2))
 
     qtbot.waitUntil(chart_visible, timeout=5000)
     assert any(c.red() > 200 and c.green() < 90 and c.blue() > 110 for c in pixels()), "图表合成面盖住了标题文字"
@@ -50,6 +50,41 @@ def test_web_chart_scrolls_behind_session_title(qapp, qtbot):
     header = host._session_bar
     assert header.surface.windowHandle().transientParent() is host.windowHandle()
     host.move(host.pos() + QPoint(36, 20))
-    qtbot.waitUntil(lambda: header.surface.pos() == header.mapToGlobal(QPoint()))
+
+    def follows_host():
+        origin = QPoint(host.mapToGlobal(QPoint()).x(), header.mapToGlobal(QPoint()).y())
+        return header.surface.pos() == header._backdrop.pos() == origin
+
+    qtbot.waitUntil(follows_host)
     host.hide()
-    assert not header.surface.isVisible()
+    assert not header.surface.isVisible() and not header._backdrop.isVisible()
+
+
+@pytest.mark.ui
+def test_cocoa_drag_moves_title_without_qt_move_events(qapp, qtbot):
+    if qapp.platformName() != "cocoa":
+        pytest.skip("检查 macOS 原生子窗口的同步拖动")
+    from qframelesswindow.utils.mac_utils import getNSWindow
+
+    host = QWidget()
+    qtbot.addWidget(host)
+    QVBoxLayout(host)
+    TitleBarModule().build(host)
+    ChatAreaModule().build(host)
+    host.resize(560, 300)
+    host.show()
+    header = host._session_bar
+    parent = getNSWindow(host.winId())
+    layers = [getNSWindow(widget.winId()) for widget in (header._backdrop, header.surface)]
+    for _ in range(2):
+        assert all(layer.parentWindow() == parent for layer in layers)
+        pos = parent.frame().origin
+        offsets = [(layer.frame().origin.x - pos.x, layer.frame().origin.y - pos.y) for layer in layers]
+        for dx, dy in ((12, 8), (24, 16), (36, 20)):
+            parent.setFrameOrigin_((pos.x + dx, pos.y + dy))
+            current = parent.frame().origin
+            for layer, (x, y) in zip(layers, offsets):
+                assert (layer.frame().origin.x - current.x, layer.frame().origin.y - current.y) == (x, y)
+        header.hide()
+        assert all(layer.parentWindow() is None for layer in layers)
+        header.show()

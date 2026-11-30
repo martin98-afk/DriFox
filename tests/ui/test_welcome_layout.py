@@ -107,6 +107,10 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
         session.set_messages([{"role": "user", "content": "第一条消息"}])
         window._display_current_session()
         assert window.title_edit.isVisible() and window._share_btn.isVisible()
+        frame = ui_app["tm"]._chat_frame
+        backdrop = window._session_bar._backdrop
+        qtbot.waitUntil(lambda: backdrop.pos() == frame.mapToGlobal(QPoint(1, 1)))
+        assert backdrop.width() == frame.width() - 2
         assert window._project_branch_container.isVisible() and tray.isHidden()
         assert branch.parentWidget() is window._project_branch_container
         assert not window._project_label.isVisible()
