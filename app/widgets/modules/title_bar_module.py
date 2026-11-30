@@ -22,14 +22,138 @@ host 方法/属性引用均经 getattr 兜底（模块对宿主弱耦合：主�
 行为零变化；测试 stub 缺失时静默跳过）。
 """
 
-from PyQt5.QtCore import QPoint
-from PyQt5.QtGui import QColor
-from PyQt5.QtWidgets import QMenu
+from PyQt5.QtCore import QEvent, QPoint, QRect, Qt
+from PyQt5.QtGui import QColor, QGradient, QLinearGradient, QPainter
+from PyQt5.QtWidgets import QMenu, QWidget
 
 from app.plugins.contracts.ui_module import UIModule
 from app.utils.app_icon import AppIcon
-from app.utils.design_tokens import Colors, font_size_css
+from app.utils.design_tokens import Colors, font_size_css, opaque_surface_color
+from app.utils.scroll_tuning import scroll_wheel_to
+from app.utils.theme_manager import theme_manager
 from app.utils.utils import get_font_family_css, get_icon, get_unified_font
+
+
+class _SessionBarSurface(QWidget):
+    """承载原有交互控件，由窗口系统将透明表面合成在网页纹理上方。"""
+
+    def wheelEvent(self, event):
+        area = self.parentWidget()._scroll_area
+        if area is not None and scroll_wheel_to(area, event):
+            event.accept()
+        else:
+            super().wheelEvent(event)
+
+    def refresh_theme(self) -> None:
+        light = theme_manager.is_light_theme()
+        # 用内容底色托住标题，少量强调色让浅色和深色主题都保留自身色调。
+        Colors.refresh()
+        tint = opaque_surface_color(Colors.TEXT_ACCENT, 26, Colors.CONTENT_BG)
+        self._fade = QLinearGradient(0, 0, 0, 1)
+        self._fade.setCoordinateMode(QGradient.ObjectBoundingMode)
+        peak = 196 if light else 184
+        for stop, opacity in ((0.0, 0.0), (0.12, 0.38), (0.25, 0.7), (0.38, 0.92), (0.5, 1.0)):
+            tint.setAlpha(round(peak * opacity))
+            self._fade.setColorAt(stop, tint)
+            self._fade.setColorAt(1 - stop, tint)
+        self.update()
+
+    def paintEvent(self, event):
+        if not self.isWindow():
+            return
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), self._fade)
+        painter.end()
+
+
+class SessionBar(QWidget):
+    """视口内的定位控件，负责标题表面的尺寸、坐标和可见性。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self._scroll_area = None
+        self._message_layout = None
+        self._message_top_margin = 0
+        self._observed = []
+        self.surface = _SessionBarSurface(self)
+        self.refresh_theme()
+
+    def sizeHint(self):
+        return self.surface.sizeHint()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if not self.surface.isWindow():
+            self.surface.setGeometry(self.rect())
+
+    def overlay_on(self, area, message_layout) -> None:
+        hidden = self.isHidden()
+        self.setParent(area)
+        self._scroll_area = area
+        self._message_layout = message_layout
+        self._message_top_margin = message_layout.contentsMargins().top()
+        # 透明 QWebEngineView 的合成纹理可覆盖普通子控件，即使子控件已 raise_。
+        self.surface.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+        self.surface.setAttribute(Qt.WA_TranslucentBackground)
+        self.surface.setAttribute(Qt.WA_ShowWithoutActivating)
+        self._sync_geometry()
+        self.setVisible(not hidden)
+        self._sync_message_inset()
+
+    @property
+    def message_overlap(self) -> int:
+        if self._scroll_area is None or self.isHidden():
+            return 0
+        return max(0, self.height() - self._scroll_area.viewport().y())
+
+    def _sync_geometry(self) -> None:
+        viewport = self._scroll_area.viewport()
+        height = min(self.sizeHint().height(), self._scroll_area.height())
+        self.setGeometry(0, 0, viewport.geometry().right() + 1, height)
+        self.surface.setGeometry(QRect(self.mapToGlobal(QPoint()), self.size()))
+        self._sync_message_inset()
+
+    def _sync_message_inset(self) -> None:
+        if self._message_layout is None:
+            return
+        margins = self._message_layout.contentsMargins()
+        top = self._message_top_margin + self.message_overlap
+        if margins.top() != top:
+            margins.setTop(top)
+            self._message_layout.setContentsMargins(margins)
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.Resize, QEvent.Move):
+            self._sync_geometry()
+        return super().eventFilter(obj, event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._scroll_area is None:
+            return
+        # 侧栏伸缩、分隔条拖动及整窗移动均可能只改变祖先的坐标。
+        if not self._observed:
+            widget = self._scroll_area.viewport()
+            while widget is not None:
+                widget.installEventFilter(self)
+                self._observed.append(widget)
+                if widget.isWindow():
+                    break
+                widget = widget.parentWidget()
+        self._sync_geometry()
+        self.surface.show()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if self._scroll_area is not None:
+            self.surface.hide()
+            for widget in self._observed:
+                widget.removeEventFilter(self)
+            self._observed.clear()
+        self._sync_message_inset()
+
+    def refresh_theme(self) -> None:
+        self.surface.refresh_theme()
 
 
 class TitleBarModule(UIModule):
@@ -39,7 +163,7 @@ class TitleBarModule(UIModule):
 
     def build(self, host) -> None:
         from PyQt5.QtCore import Qt
-        from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QWidget
+        from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel
         from qfluentwidgets import (
             TransparentToolButton,
         )
@@ -77,8 +201,8 @@ class TitleBarModule(UIModule):
             div.setStyleSheet(f"color: {Colors.DIVIDER_COLOR}; background: {Colors.DIVIDER_COLOR}; border: none;")
             return div
 
-        host._session_bar = QWidget(host)
-        session_bar_layout = QHBoxLayout(host._session_bar)
+        host._session_bar = SessionBar(host)
+        session_bar_layout = QHBoxLayout(host._session_bar.surface)
         session_bar_layout.setContentsMargins(0, 0, 0, 0)
 
         # ===== 项目+分支组合控件（一体感布局） =====

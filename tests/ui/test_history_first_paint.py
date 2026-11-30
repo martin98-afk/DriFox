@@ -676,8 +676,9 @@ def test_long_history_scrollbar_drag_reaches_first_round(ui_app, qtbot, settled_
             for first, ph in mw._batch_placeholders.items():
                 depth = bar.value() - ph.y()
                 if ph.isVisible() and -gap <= depth < ph.height():
-                    row = (depth + gap) // ph.step
-                    landing = first + row, row * ph.step - depth
+                    count, step = ph.__dict__.get("_history_span", (1, ph.height() + gap))
+                    row = min(count - 1, (depth + gap) // step)
+                    landing = first + row, row * step - depth
                     break
             assert landing is not None
         _slider_event(bar, QEvent.MouseButtonRelease, pos, Qt.LeftButton, Qt.NoButton)
@@ -750,11 +751,11 @@ def test_history_cards_forward_wheel_to_chat_host(ui_session, qtbot):
 
 
 def test_recycle_during_history_excerpt_handoff(ui_app, qtbot):
-    """网页已盖住摘录时切走，复用的骨架必须恢复原背景。"""
+    """网页已盖住遮罩时切走，复用的骨架必须恢复原背景。"""
     from PyQt5 import sip
 
     from app.widgets.card_viewers import CodeWebViewer
-    from app.widgets.history_span import HistoryExcerpt
+    from app.widgets.history_span import HistoryCardCover
 
     mw = ui_app["chat_window"]
     qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
@@ -777,23 +778,23 @@ def test_recycle_during_history_excerpt_handoff(ui_app, qtbot):
         assert isinstance(viewer, CodeWebViewer)
         qtbot.waitUntil(lambda: viewer._is_js_ready and card.is_layout_height_settled(), timeout=10000)
         page = viewer.page()
-        excerpt = HistoryExcerpt("归还期间的摘录", card)
-        excerpt.attach_viewer(viewer)
-        if excerpt._web_surface is None:
-            excerpt.dismiss(page)
+        cover = HistoryCardCover(card)
+        cover.attach_viewer(viewer)
+        if cover._web_surface is None:
+            cover.dismiss(page)
             pytest.skip("该平台使用普通 Qt 叠放，不需要网页交接底色")
 
-        style = f"document.getElementById('dfx-history-backdrop-{excerpt.token}') !== null"
+        style = f"document.getElementById('dfx-history-backdrop-{cover.token}') !== null"
         installed = []
-        page.runJavaScript(excerpt.prepare_web_content("") + style, installed.append)
+        page.runJavaScript(cover.prepare_web_content("") + style, installed.append)
         qtbot.waitUntil(lambda: bool(installed))
         assert installed == [True]
-        excerpt.reveal_web_content(page)
+        cover.reveal_web_content(page)
         assert card.detach_viewer()
-        assert "_history_excerpt" not in page.__dict__
+        assert "_history_cover" not in page.__dict__
         remaining = []
         page.runJavaScript(style, remaining.append)
-        qtbot.waitUntil(lambda: bool(remaining) and sip.isdeleted(excerpt))
+        qtbot.waitUntil(lambda: bool(remaining) and sip.isdeleted(cover))
         assert remaining == [False]
     finally:
         _reset_to_empty_session(mw)
@@ -1094,14 +1095,14 @@ def test_drag_back_into_recycled_tall_reply(ui_app, qtbot, monkeypatch):
     image.fill(Qt.transparent)
     ph.render(image, QPoint(), QRegion(visible), QWidget.DrawChildren)
     pixels = image.constBits().asstring(image.byteCount())
-    assert any(pixels[3::4]), "拖回已回收的长回复时应有可见摘录"
-    # 将目标网页暂停在首次提交之前，验证可见摘录覆盖真实的冷页面等待期。
+    assert not any(pixels[3::4]), "占位沿用列表背景"
+    # 将目标网页暂停在首次提交之前，验证可见遮罩覆盖真实的冷页面等待期。
     blocked = []
     render = CodeWebViewer._perform_update
 
     def hold_target(viewer):
         cards = mw._batch_cards[idx]
-        if cards and cards[0].viewer is viewer and viewer.page().__dict__.get("_history_excerpt"):
+        if cards and cards[0].viewer is viewer and viewer.page().__dict__.get("_history_cover"):
             if viewer not in blocked:
                 blocked.append(viewer)
         else:
@@ -1112,23 +1113,23 @@ def test_drag_back_into_recycled_tall_reply(ui_app, qtbot, monkeypatch):
         _slider_event(bar, QEvent.MouseButtonRelease, end, Qt.LeftButton, Qt.NoButton)
         qtbot.waitUntil(lambda: bool(blocked), timeout=10000)
         card = mw._batch_cards[idx][0]
-        excerpt = blocked[0].page()._history_excerpt
-        assert "再次阅读这一段文字" in excerpt.text and excerpt.isVisible()
+        cover = blocked[0].page()._history_cover
+        assert cover.isVisible()
         assert card.graphicsEffect() is None
         surface = blocked[0].focusProxy()
         if surface is not None:
-            assert not surface.testAttribute(Qt.WA_AlwaysStackOnTop), "旧网页合成面不能覆盖摘录"
-        restore_stacking = excerpt._web_surface is not None
-        box = excerpt.visibleRegion().boundingRect()
+            assert not surface.testAttribute(Qt.WA_AlwaysStackOnTop), "旧网页合成面不能覆盖遮罩"
+        restore_stacking = cover._web_surface is not None
+        box = cover.visibleRegion().boundingRect()
         assert box.height() > 0
         image = QImage(box.size(), QImage.Format_ARGB32)
         image.fill(Qt.transparent)
-        excerpt.render(image, QPoint(), QRegion(box), QWidget.DrawChildren)
+        cover.render(image, QPoint(), QRegion(box), QWidget.DrawChildren)
         pixels = image.constBits().asstring(image.byteCount())
-        assert max(pixels[2::4]) - min(pixels[2::4]) > 48
+        assert len(set(pixels[2::4])) == 1
         assert abs(bar.value() - card.y() - offset) <= 2
     render(blocked[0])
-    qtbot.waitUntil(lambda: sip.isdeleted(excerpt), timeout=10000)
+    qtbot.waitUntil(lambda: sip.isdeleted(cover), timeout=10000)
     if restore_stacking:
         assert surface.testAttribute(Qt.WA_AlwaysStackOnTop)
         remaining_styles = []

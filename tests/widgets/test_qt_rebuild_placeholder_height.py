@@ -22,7 +22,11 @@ def test_qt_rebuild_releases_placeholder_height(qapp, monkeypatch, report_before
     try:
         if not report_before_pin:
             card.pin_layout_height(900, content_overhead=100)
+        card.show_history_cover()
+        cover = card._history_cover
+        assert cover.isVisible()
         card.ensure_rendered()
+        assert cover.isHidden()
         qapp.processEvents()
         assert card._viewer_async_height is False
         if report_before_pin:

@@ -126,8 +126,9 @@ def _switch_to_native_bar(area: QAbstractScrollArea) -> bool:
     _QASA.setVerticalScrollBarPolicy(area, Qt.ScrollBarAsNeeded)
     try:
         from app.utils.design_tokens import get_unified_scrollbar_style
+        from app.utils.theme_style import bind_theme_qss
 
-        vbar.setStyleSheet(get_unified_scrollbar_style(8))
+        bind_theme_qss(vbar, lambda: get_unified_scrollbar_style(8))
     except Exception:  # noqa: BLE001 - 样式刷不上不影响滚动
         pass
 
@@ -177,7 +178,7 @@ def scroll_wheel_to(area: QAbstractScrollArea, event) -> bool:
     return True
 
 
-def set_wheel_input_hook(area: QAbstractScrollArea, hook) -> None:
+def set_wheel_input_hook(area: QAbstractScrollArea, hook, *, with_event: bool = False) -> None:
     """登记「滚轮输入到达」回调（幂等，与 install_fast_wheel 顺序无关）。
 
     为什么需要：卡片内滚到边界后，viewer / MessageCard 把 wheel 直接交给
@@ -188,17 +189,19 @@ def set_wheel_input_hook(area: QAbstractScrollArea, hook) -> None:
 
     Args:
         area: 已装或待装接管器的滚动区。
-        hook: 无参回调，收到滚轮输入时调用（可为 None 取消登记）。
+        hook: 收到滚轮输入时调用（可为 None 取消登记）。
+        with_event: 将原始 QWheelEvent 交给需要区分滚动方向的宿主。
     """
     if area is None:
         return
     try:
-        setattr(area, _INPUT_HOOK_ATTR, hook)
+        callback = hook if with_event or hook is None else lambda event: hook()
+        setattr(area, _INPUT_HOOK_ATTR, callback)
         flt = getattr(area, _INSTALLED_ATTR, None)
     except RuntimeError:
         return  # area 已销毁
     if isinstance(flt, _FastWheelFilter):
-        flt._input_hook = hook
+        flt._input_hook = callback
 
 
 class _FastWheelFilter(QObject):
@@ -250,7 +253,7 @@ class _FastWheelFilter(QObject):
         hook = self._input_hook
         if hook is not None:
             try:
-                hook()
+                hook(event)
             except Exception:  # noqa: BLE001 - 通知失败不得影响滚动本身
                 pass
         area = self._area

@@ -1684,9 +1684,8 @@ class OpenAIChatToolWindow(ToolWindow):
         self._actions_draining = False
         self._loading_session = False  # 加载会话标志，用于懒渲染期间保持滚动位置
         self._initial_scroll_to_bottom = False  # 首次滚底标记：只在首次强制滚底，后续只有用户在底部才继续
-        # 用户主动滚上去标记。置/复位只在 `_on_scroll_changed`（用户真实滚动）
-        # 与 `_reset_bottom_follow`（用户点击发送 / 切会话 / 清空聊天区）两处；
-        # 判定一律走 `_should_follow_bottom()`。禁止在别处直接读写这个标志。
+        # 自动跟底由 _should_follow_bottom 统一裁决；滚轮方向保留到下一次方向或导航变化。
+        self._history_wheel_up = False
         self._user_intentionally_away_from_bottom = False
         # 真实用户滚动输入的时间窗（monotonic 截止时刻，0 = 无最近输入）。
         # away 置位只认这里：Qt 自己也会挪滚动条（切回标签页重算上界、分栏 /
@@ -3151,7 +3150,7 @@ class OpenAIChatToolWindow(ToolWindow):
         """处理窗口大小变化"""
         reading = self.__dict__.get("_viewport_reading_anchor")
         if reading and obj is reading[0]:
-            if event.type() == QEvent.Move:
+            if event.type() in (QEvent.Move, QEvent.Resize):
                 self._restore_reading_offset()
             elif event.type() in (QEvent.Hide, QEvent.ParentChange, QEvent.DeferredDelete):
                 self._forget_reading_offset()
@@ -3174,7 +3173,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # ── 真实滚动输入标记 ──
         # away 状态机只认真实输入（见 `_on_scroll_changed`）：滚轮（qfw 平滑
         # 滚动会逐拍把合成 Wheel 发给内置条，天然一并覆盖）、拖滑块 / 点页槽。
-        if event.type() == QEvent.Wheel:
+        if event.type() == QEvent.Wheel and (event.pixelDelta().y() or event.angleDelta().y()):
             self._mark_user_scroll_input_if_scroll_bar(obj)
         elif event.type() == QEvent.MouseButtonPress:
             if obj is self.__dict__.get("_branch_widget") and event.button() == Qt.LeftButton:
@@ -3596,7 +3595,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # 在 _ensure_xxx_card() 中按需添加至容器，此处跳过避免访问 None。
 
         # ── 对话区装配（Phase F：已迁移到 ChatAreaModule，由 compose 驱动）──
-        from app.widgets.modules.chat_area_module import ChatAreaModule, ChatMessageLayout
+        from app.widgets.modules.chat_area_module import ChatAreaModule, ChatMessageLayout, overlay_session_bar
         from app.widgets.ui_composition import compose
 
         chat_area_module = UIPluginRegistry.get_instance().get_ui_module("chat_area")
@@ -3646,6 +3645,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 layout.addWidget(self.chat_scroll_area, 1)
                 # 下方卡片容器
                 layout.addWidget(self._bottom_card_container)
+                overlay_session_bar(self)
 
                 # [P1 步骤6] chat_scroll_area 就绪后接 rangeChanged 事件驱动贴底
                 self._wire_scroll_range_changed()
@@ -11709,6 +11709,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 apply_chat_surface_opaque(self)
             except Exception:
                 pass  # 模块 / 主题系统未就绪不阻塞主题刷新
+            self._safe_refresh(getattr(self, "_session_bar", None), "refresh_theme")
             # [首屏一次显示] 同上：等待中的首屏遮罩按新主题重刷（幂等，未激活零开销）
             self._history_first_paint_theme_changed()
 
@@ -13548,36 +13549,29 @@ class OpenAIChatToolWindow(ToolWindow):
         if self._is_loading_history_batches or not self._has_more_history_batches():
             return
         scroll_bar = self.chat_scroll_area.verticalScrollBar()
-        previous_height = self.chat_container.sizeHint().height()
+        top = scroll_bar.value()
+        anchor = None
+        offset = 0
+        for index in range(self.chat_layout.count()):
+            widget = self.chat_layout.itemAt(index).widget()
+            if widget is not None and widget.isVisible() and widget.geometry().bottom() >= top:
+                anchor, offset = widget, widget.y() - top
+                break
 
-        new_start = max(0, self._visible_batch_start - self._incremental_visible_batch_count)
         old_start = self._visible_batch_start
+        new_start = max(0, old_start - self._incremental_visible_batch_count)
         self._is_loading_history_batches = True
-        # 新页的末尾紧贴阅读位置，预建上一屏。更远的批次只占布局槽，
-        # 进入视口时由既有的占位恢复路径按原下标加载附件和插件卡片。
-        remaining = max(1, self.chat_scroll_area.viewport().height())
         try:
-            self._prepend_history_batches(new_start, old_start, remaining)
-        except Exception:
+            self._prepend_history_batches(new_start, old_start, max(1, self.chat_scroll_area.viewport().height()))
+            if anchor is not None and self._is_widget_alive(anchor) and anchor.parentWidget() is self.chat_container:
+                # 同一轮布局中只补回阅读卡实际移动的距离，屏下卡片同时落高不会计入。
+                with self._programmatic_scroll():
+                    self.chat_layout.activate()
+                    QApplication.sendEvent(self.chat_scroll_area, QEvent(QEvent.LayoutRequest))
+                    scroll_bar.setValue(anchor.y() - offset)
+        finally:
             self._is_loading_history_batches = False
-            raise
-
-        def restore_anchor():
-            try:
-                new_height = self.chat_container.sizeHint().height()
-                growth = new_height - previous_height
-                if growth > 0 and self.__dict__.get("_jump_token") is None:
-                    # 补在当前阅读位置上，保留建卡与布局落定之间到达的滚动输入。
-                    with self._programmatic_scroll():
-                        scroll_bar.setValue(scroll_bar.value() + growth)
-            finally:
-                self._is_loading_history_batches = False
-                # [T-006] 加载结束后补一次配额检查：滚动防抖定时器可能在加载期间
-                # 到期并 early return（加载中禁止卸载），之后若无新滚动事件，
-                # 超配额批次就会常驻（实测快速滚到顶后 22 页不回落）。
-                QTimer.singleShot(0, self._recycle_lru_batches)
-
-        QTimer.singleShot(0, restore_anchor)
+        QTimer.singleShot(0, self._recycle_lru_batches)
 
     def _prepend_history_batches(self, start: int, end: int, eager_height: int) -> None:
         """在顶部按原序补槽。普通翻页先建邻近一屏，定点跳转只为途经批次保留位置。"""
@@ -13588,6 +13582,9 @@ class OpenAIChatToolWindow(ToolWindow):
                 defer = eager_height <= 0 and self._batch_cards[idx] is None
                 if not defer or not self._install_batch_placeholder(idx, height, 0):
                     self._render_message_to_card([batch], insert_at_top=True, batch_offset=idx)
+                    if self.chat_container.isVisible():
+                        for card in self._batch_cards[idx] or ():
+                            card.show()
                 eager_height -= height
             self._visible_batch_start = idx
 
@@ -13652,14 +13649,15 @@ class OpenAIChatToolWindow(ToolWindow):
         try:
             from app.widgets.history_span import HistorySpan
 
-            batches = self.__dict__.get("_message_batch", ())
-            spacer = HistorySpan(batches[batch_idx : batch_idx + 1], height, self.chat_container)
+            spacer = HistorySpan(self.chat_container)
             spacer.setFixedHeight(height)
             self.chat_layout.insertWidget(min(layout_index, self.chat_layout.count()), spacer)
             old = self._batch_placeholders.get(batch_idx)
             if old is not None:
                 self._remove_placeholder_widget(old)
             self._batch_placeholders[batch_idx] = spacer
+            if self.chat_container.isVisible():
+                spacer.show()
             if content_overhead is not None:
                 # 桩/旧实例可能没有该字段（测试用 __new__ 构造），按需补建。
                 # ⚠️ 不能写 getattr(self, "_x", None)：未经 __init__ 的 PyQt 桩上
@@ -16775,12 +16773,6 @@ class OpenAIChatToolWindow(ToolWindow):
             ph_overhead = None
             placeholder = self.__dict__.get("_batch_placeholders", {}).get(global_batch_index)
             reading_offset = self._remember_reading_offset(placeholder) if placeholder is not None else None
-            excerpt = None
-            if role in ("assistant", "tool") and placeholder is not None and self._has_recent_user_scroll_input():
-                from app.widgets.history_span import HistorySpan
-
-                if isinstance(placeholder, HistorySpan) and not sip.isdeleted(placeholder) and placeholder.batches:
-                    _, excerpt = placeholder.excerpt(0)
             ph = self._take_batch_placeholder(global_batch_index)
             if ph is not None:
                 insert_index, ph_height = ph
@@ -16849,8 +16841,8 @@ class OpenAIChatToolWindow(ToolWindow):
                     if 0 <= owner < min(global_batch_index, len(self._message_batch)) and self._message_batch[owner]:
                         assistant_card._turn_id = user_turn_id(self._message_batch[owner][0])
                     cards.append(assistant_card)
-                    if excerpt and type(assistant_card) is MessageCard:
-                        assistant_card.show_history_excerpt(excerpt)
+                    if ph is not None and type(assistant_card) is MessageCard and self._has_recent_user_scroll_input():
+                        assistant_card.show_history_cover()
                     # 使用辅助函数渲染消息
                     # [T11] 错峰：历史加载时不立即派发全量渲染，避免 N 卡
                     # 同帧重渲压垮 renderer；末尾由 _flush_batch_immediate_renders
@@ -17112,6 +17104,7 @@ class OpenAIChatToolWindow(ToolWindow):
         if self._pending_lazy_cards:
             QTimer.singleShot(16 if scrolling else 80, self._process_next_lazy_batch)
         else:
+            finished_initial_load = self._loading_session
             self._loading_session = False
             # [计数自愈] 懒渲染 drain 完成是「渲染收口」的唯一时点：按
             # `_batch_cards` 实况重算计数，超配额时调度淘汰。
@@ -17124,7 +17117,7 @@ class OpenAIChatToolWindow(ToolWindow):
             # 900ms 内持续滚动到底部，覆盖卡片异步高度上报期。
             # 但用户已主动滚离底部时跳过——否则向上滚动加载历史批次
             # 完成后会把视口强制拉回底部（滚轮自动置底回归）。
-            if self._initial_scroll_to_bottom and not self._user_intentionally_away_from_bottom:
+            if finished_initial_load and self._initial_scroll_to_bottom and self._should_follow_bottom():
                 # [风暴主修 1a] 落高期高度合并：置底窗内开启批量提交，40 卡落高
                 # 从「40×N 次布局+贴底」收敛为 flush 每轮一次布局一次贴底。
                 # 收尾靠 batch 自身 idle（150ms 无 submit 自动 end），落高停止
@@ -18803,10 +18796,12 @@ class OpenAIChatToolWindow(ToolWindow):
             self.chat_layout.activate()
             self._start_question_card_jump(cards[0], offset)
 
-    def _start_question_card_jump(self, card, offset=0):
+    def _start_question_card_jump(self, card, offset=None):
         self._lock_scroll_after_jump()
         self._jump_reading_card = card
-        self._jump_reading_offset = offset
+        # 主动跳转时把卡片落在标题栏下方，恢复阅读位置时沿用保存的偏移。
+        session_bar = self.__dict__.get("_session_bar")
+        self._jump_reading_offset = getattr(session_bar, "message_overlap", 0) if offset is None else offset
         # 上下两批高度互相抵消时容器尺寸可保持不变，目标卡的 Move 才是实际落点。
         if card.parentWidget() is self.chat_container:
             card.installEventFilter(self)
@@ -18859,6 +18854,10 @@ class OpenAIChatToolWindow(ToolWindow):
             self._forget_reading_offset()
             return
         bar = self.chat_scroll_area.verticalScrollBar()
+        if -offset >= card.height():
+            # 估高里的阅读点已超出真实正文，保留这条消息的最后一屏。
+            offset = -max(0, card.height() - self.chat_scroll_area.viewport().height())
+            self._viewport_reading_anchor = (card, offset)
         target = max(0, min(bar.maximum(), card.y() - offset))
         if target != bar.value():
             with self._programmatic_scroll():
@@ -19314,16 +19313,13 @@ class OpenAIChatToolWindow(ToolWindow):
                 # 锚定会被自己的欠补偿一脚踹掉。
                 self._bottom_anchor_deadline = 0.0
                 self._bottom_anchor_timer.stop()
-        # away 状态机 —— 全项目**唯一**的置/复位点，阈值统一走 AT_BOTTOM_TOLERANCE。
+        # 向上滚轮优先于贴底容差，防止布局钳位被当成用户滚回底部。
         # 程序置底（setValue(maximum)）会同步触发本回调 → 自动复位 away，
         # 所以 `_do_scroll_to_bottom` 里不需要（也绝不能再）手动复位。
         # 旧实现 `elif scroll_bar.maximum() > 0` 在「内容不足一屏」(maximum==0)
         # 时不复位，会把 away 永久卡在 True —— 这里用 _is_view_at_bottom 覆盖。
-        # 🐛 加载期（_loading_session）滚动条 value 会被 B4 回收补偿等程序路径
-        # 移动，且 maximum 因卡片高度异步上报持续增长 ——「此刻不在底部」不代表
-        # 用户意图。此窗口置位 away 会让批次置底/最后卡救场/排空 sticky 全链
-        # 静默失效（加载停在消息列表中间的根因），故只允许复位不允许置位。
-        if self._is_view_at_bottom() or self._loading_session:
+        # 加载中同样尊重真实上滚。布局补偿由程序滚动深度和输入标记区分。
+        if self._is_view_at_bottom() and not self.__dict__.get("_history_wheel_up"):
             self._user_intentionally_away_from_bottom = False
             # 用户真滚到（含保位垫高的）底端 → 释放收缩保位，回到真实底。
             # 仅限用户本人输入 / 非程序滚动：程序置底路径由 _do_scroll_to_bottom
@@ -19334,11 +19330,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 and self._has_recent_user_scroll_input()
             ):
                 self._release_viewport_hold()
-        elif (
-            not self._loading_session
-            and self._programmatic_scroll_depth <= 0
-            and self._has_recent_user_scroll_input()
-        ):
+        elif self._programmatic_scroll_depth <= 0 and self._has_recent_user_scroll_input():
             # 只有「真实用户输入导致的离底」才算用户意图。
             # - 程序置底 / 补偿落点落后：由 `_programmatic_scroll` 豁免；
             # - Qt 自发的 value 变化（切回标签页重算上界、分栏 / 宽度重排、
@@ -19360,12 +19352,12 @@ class OpenAIChatToolWindow(ToolWindow):
             self._pending_scroll_to_bottom = False
         if value <= self._history_load_threshold and not self.__dict__.get("_jump_token"):
             self._load_more_history_batches()
-        # 合并一拍内的滚动事件。连续滚轮输入也要定期恢复进入视口的占位卡。
+        scrolling = self._has_recent_user_scroll_input()
         if self.__dict__.get("_thumb_dragging"):
-            # 拖过的批次已绘出文字，停手或松开后才为落点构建完整消息卡。
+            # 拖动滑块可能直接跨过数百轮，松手时优先加载落点。
             self._scroll_sync_timer.start(90)
         elif not self._scroll_sync_timer.isActive():
-            self._scroll_sync_timer.start(32 if self._has_recent_user_scroll_input() else 100)
+            self._scroll_sync_timer.start(32 if scrolling else 100)
         self._scroll_diag("scroll-changed", throttle=0.2)
 
     def _truncate_session_from_user_round(self, round_index: int, card: MessageCard = None) -> bool:
@@ -21567,6 +21559,8 @@ class OpenAIChatToolWindow(ToolWindow):
         复用（测试载体只挂几个方法），方法调用会 AttributeError，而字段读取
         经 getattr 兜底天然安全。
         """
+        if self.__dict__.get("_history_wheel_up"):
+            return False
         if self.__dict__.get("_thumb_dragging") or self.__dict__.get("_jump_reading_card") is not None:
             return False
         try:
@@ -21691,6 +21685,8 @@ class OpenAIChatToolWindow(ToolWindow):
         同时解除跳转置底压制：这些都是「主动要求看最新」的语义，与跳转后
         停留阅读位置的意图相反。跳转锁只该拦「跳转后自发触发的自动置底」。
         """
+        self._user_scroll_input_until = 0.0
+        self._history_wheel_up = False
         self._user_intentionally_away_from_bottom = False
         _release = getattr(self, "_release_viewport_hold", None)
         if callable(_release):  # 测试桩（只挂部分方法的 __new__ 实例）没有该方法
@@ -21953,7 +21949,7 @@ class OpenAIChatToolWindow(ToolWindow):
             bar = self.chat_scroll_area.verticalScrollBar()
             bar.installEventFilter(self)
             # 转发路径（卡片转外层）不经事件过滤器，单独挂输入回调
-            set_wheel_input_hook(self.chat_scroll_area, self._mark_user_scroll_input)
+            set_wheel_input_hook(self.chat_scroll_area, self._mark_chat_wheel_input, with_event=True)
             bar.actionTriggered.connect(self._on_scroll_action_triggered)
             bar.sliderPressed.connect(self._on_scroll_slider_pressed)
             bar.sliderReleased.connect(self._on_scroll_slider_released)
@@ -21989,6 +21985,22 @@ class OpenAIChatToolWindow(ToolWindow):
         except RuntimeError:
             return
 
+    def _mark_chat_wheel_input(self, event):
+        pixel = event.pixelDelta()
+        dy = event.angleDelta().y() if pixel.isNull() else pixel.y()
+        if not dy:
+            return  # 手势结束的零位移事件不能释放刚建好的阅读锚点
+        self._mark_user_scroll_input()
+        bar = self.chat_scroll_area.verticalScrollBar()
+        if dy > 0 and bar.maximum() > bar.minimum():
+            # 触控板第一步常只有 1–3px。即使重排暂时把滑块钳到底，也保留上滚意图。
+            self._history_wheel_up = True
+        elif dy < 0:
+            self._history_wheel_up = False
+            if self._is_view_at_bottom():
+                self._user_intentionally_away_from_bottom = False
+                self._release_viewport_hold()
+
     def _mark_user_scroll_input(self, hold_ms: int = 600) -> None:
         """记录一次真实用户滚动输入，`hold_ms` 内到达的 valueChanged 都算意图。
 
@@ -22010,12 +22022,14 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def _on_scroll_action_triggered(self, _action: int) -> None:
         """滚动条 action 触发 = 键盘翻页 / 点页槽 / 拖滑块等真实交互。"""
+        self._history_wheel_up = False
         self._mark_user_scroll_input()
 
     def _on_scroll_slider_pressed(self) -> None:
         # 拖动期间 value 持续变化且时长不可控，按长窗口续期（松手后收回 600ms）
         self.__dict__.pop("_thumb_drag_range", None)
         self._thumb_dragging = True
+        self._history_wheel_up = False
         self._mark_user_scroll_input(hold_ms=10_000)
         self._prepare_history_drag_range()
         if self.__dict__.get("_history_drag_full"):
@@ -22032,7 +22046,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # 从最近批次采样估高，未测量的前缀使用同一刻度。
         sample = self._message_batch[end : end + 8] or self._message_batch[max(0, end - 8) : end]
         step = max(48, sum(self._estimate_batch_height(batch) for batch in sample) // max(1, len(sample)))
-        # 摘录只占视口的一部分；样本中有超长代码块时仍能读到经过的消息。
+        # 限制单行估高，避免超长样本占用过多滑块行程。
         step = min(step, max(96, self.chat_scroll_area.viewport().height() // 2), max(1, 8_000_000 // end))
         # 发新消息后可见窗口可能已推进，先排除布局里实际存在的批次。
         occupied = [i for i in range(end) if self._batch_cards[i] or i in self._batch_placeholders]
@@ -22049,7 +22063,7 @@ class OpenAIChatToolWindow(ToolWindow):
             if after is None and stop < len(self._batch_cards) and self._batch_cards[stop]:
                 after = self._batch_cards[stop][0]
             layout_index = max(0, self.chat_layout.indexOf(after)) if after is not None else 0
-            # 每段只画损伤区域的行。按批次数分段，限制松手拆段时复制的批次引用数。
+            # 分段保留布局高度，松手时只拆开视口附近的行。
             chunk = 2048
             for start in reversed(range(first, stop, chunk)):
                 self._insert_history_span(start, min(stop, start + chunk), step, layout_index)
@@ -22069,7 +22083,7 @@ class OpenAIChatToolWindow(ToolWindow):
         height = max(1, (stop - first) * step - gap)
         from app.widgets.history_span import HistorySpan
 
-        widget = HistorySpan(self._message_batch[first:stop], step, self.chat_container)
+        widget = HistorySpan(self.chat_container)
         widget.setFixedHeight(height)
         self.chat_layout.insertWidget(layout_index, widget)
         if self.chat_container.isVisible():

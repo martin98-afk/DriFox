@@ -516,8 +516,8 @@ class ConsoleMonitorPage(QWebEnginePage):
             if reading is not None and reading != getattr(self, "_last_card_reading", False):
                 self._last_card_reading = reading
                 self._dispatch_geometry("card_reading", reading)
-            # 未挂载正文的低骨架不能把仍有摘录的正文区收成一条空白。
-            if not (self.__dict__.get("_history_excerpt") is not None and h < 40 and dom_text_len == 0):
+            # 未挂载正文的低骨架不能把仍有遮罩的正文区收成一条空白。
+            if not (self.__dict__.get("_history_cover") is not None and h < 40 and dom_text_len == 0):
                 if msg.startswith("pywebview_group_height:"):
                     self._dispatch_geometry("group_height", h)
                 else:
@@ -541,15 +541,15 @@ class ConsoleMonitorPage(QWebEnginePage):
             url = msg.removeprefix("pywebview_script_failed:")
             _defer_emit(self, lambda: self.skeletonScriptFailed.emit(url))
         elif msg.startswith(("pywebview_history_painted:", "pywebview_history_presented:")):
-            excerpt = self.__dict__.get("_history_excerpt")
+            cover = self.__dict__.get("_history_cover")
             phase, token = msg.split(":", 1)
-            if excerpt is not None and token == excerpt.token:
-                if sip.isdeleted(excerpt):
-                    self.__dict__.pop("_history_excerpt")
+            if cover is not None and token == cover.token:
+                if sip.isdeleted(cover):
+                    self.__dict__.pop("_history_cover")
                 elif phase == "pywebview_history_painted":
-                    excerpt.reveal_web_content(self)
+                    cover.reveal_web_content(self)
                 else:
-                    excerpt.dismiss(self)
+                    cover.dismiss(self)
         elif msg == "pywebview_ready":
             self.contentReady.emit()
         elif msg.startswith("pywebview_action:"):
@@ -1986,9 +1986,9 @@ class CodeWebViewer(QWebEngineView):
         self._live_probe_gen += 1
         self._live_watch_attempts = 0
         page = self.page()
-        excerpt = page.__dict__.pop("_history_excerpt", None) if page is not None else None
-        if excerpt is not None and not sip.isdeleted(excerpt):
-            excerpt.dismiss(page)
+        cover = page.__dict__.pop("_history_cover", None) if page is not None else None
+        if cover is not None and not sip.isdeleted(cover):
+            cover.dismiss(page)
         self._last_render_output_bytes = -1
         self._render_inflight = False
         self._render_pending = None
@@ -2173,7 +2173,7 @@ class CodeWebViewer(QWebEngineView):
         if group_motion:
             self.groupHeightChanged.emit(final_h)
         elif abs(self.height() - final_h) > 2 or (
-            (page := self.__dict__.get("_page")) is not None and page.__dict__.get("_history_excerpt") is not None
+            (page := self.__dict__.get("_page")) is not None and page.__dict__.get("_history_cover") is not None
         ):
             # 正文恰与估高相同也要通知卡片解除固定高度。
             self.contentHeightChanged.emit(final_h)
@@ -9012,13 +9012,13 @@ class CodeWebViewer(QWebEngineView):
             self._has_charts = True
 
     def _history_content_script(self, script):
-        excerpt = self.page().__dict__.get("_history_excerpt")
-        if excerpt is None:
+        cover = self.page().__dict__.get("_history_cover")
+        if cover is None:
             return script
         # 先上报正文高度，再给宿主布局和 Chromium 合成新尺寸的机会。
-        return excerpt.prepare_web_content(script) + (
+        return cover.prepare_web_content(script) + (
             "\n;requestAnimationFrame(() => { reportHeight(); requestAnimationFrame(() => "
-            f"requestAnimationFrame(() => console.log('pywebview_history_painted:{excerpt.token}'))); }});"
+            f"requestAnimationFrame(() => console.log('pywebview_history_painted:{cover.token}'))); }});"
         )
 
     def _perform_update(self):

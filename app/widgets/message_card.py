@@ -2911,7 +2911,7 @@ class MessageCard(SimpleCardWidget):
         # 故意不入池：旧 viewer 已 _context_lost 或崩溃 >2 次，_is_usable 必然
         # 拒绝；复用会污染池的可复用口径，直接销毁。
         old_page = self.viewer.__dict__.get("_page")
-        excerpt = old_page.__dict__.pop("_history_excerpt", None) if old_page is not None else None
+        cover = old_page.__dict__.pop("_history_cover", None) if old_page is not None else None
         self._viewer_layout.removeWidget(self.viewer)
         self.viewer.deleteLater()
 
@@ -2944,8 +2944,8 @@ class MessageCard(SimpleCardWidget):
             setattr(self.viewer, "_restore_finished_ids", self._finished_streaming_ids)
 
         self._viewer_layout.addWidget(self.viewer)
-        if excerpt is not None:
-            excerpt.attach_viewer(self.viewer)
+        if cover is not None:
+            cover.attach_viewer(self.viewer)
         # 钉住重建前高度；首个真实高度上报时由 _commit_viewer_height 里的
         # _unpin_layout_height 解除（与 T42 占位重建同一机制）。
         if self.role != "welcome":
@@ -4296,15 +4296,15 @@ class MessageCard(SimpleCardWidget):
             pass
         return False
 
-    def show_history_excerpt(self, text):
-        if self.viewer is not None or self.role != "assistant" or not text:
+    def show_history_cover(self):
+        if self.viewer is not None or self.role != "assistant":
             return
-        from app.widgets.history_span import HistoryExcerpt
+        from app.widgets.history_span import HistoryCardCover
 
         placeholder = self._viewer_layout.itemAt(0)
         if placeholder and placeholder.widget():
             placeholder.widget().hide()
-        self._history_excerpt = HistoryExcerpt(text, self)
+        self._history_cover = HistoryCardCover(self)
 
     def ensure_rendered(self, delay_ms: int = 0):
         """如果还没渲染，懒加载创建QWebViewer并渲染内容
@@ -4383,9 +4383,9 @@ class MessageCard(SimpleCardWidget):
                     self._pending_welcome_md = None
                 # 原生正文已可布局，此时归还占位高度，避免下一帧把余高分给相邻卡片。
                 self.viewer.show()
-                excerpt = self.__dict__.pop("_history_excerpt", None)
-                if excerpt is not None:
-                    excerpt.dismiss()
+                cover = self.__dict__.pop("_history_cover", None)
+                if cover is not None:
+                    cover.dismiss()
                 self._unpin_layout_height()
                 self.layout().activate()
                 self.lazyRenderCompleted.emit()
@@ -4482,9 +4482,9 @@ class MessageCard(SimpleCardWidget):
             self._connect_viewer_signals()
 
             self._viewer_layout.addWidget(self.viewer)
-            excerpt = self.__dict__.pop("_history_excerpt", None)
-            if excerpt is not None:
-                excerpt.attach_viewer(self.viewer)
+            cover = self.__dict__.pop("_history_cover", None)
+            if cover is not None:
+                cover.attach_viewer(self.viewer)
             self._lazy_rendered = True
             # 创建 viewer 完成（不可见门控已放行），清除"推迟渲染"标记；
             # 若下方 set_content 因 JS 未就绪再次 deferred，由 _on_js_ready 兜底补渲。

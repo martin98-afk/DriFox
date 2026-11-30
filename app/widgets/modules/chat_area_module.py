@@ -85,6 +85,7 @@ def apply_chat_surface_opaque(host) -> None:
     （结合律：气泡半透明底叠加结果不变，message_card._base_bg 的 rgba 无需
     参与合成）。
 
+    原生滚动条独立持有主题样式，纯色和壁纸主题均需刷新。
     壁纸/动态层主题跳过并还原透明（autofill 关闭即不画底，palette 残留色
     无副作用）。主题切换经 host.refresh_theme 重入本函数完成刷/还原翻转。
     注意：必须已在 QScrollArea.setWidget 之后调用（reparent 会重置属性）。
@@ -93,6 +94,11 @@ def apply_chat_surface_opaque(host) -> None:
     if container is None:
         return
     try:
+        from app.utils.theme_style import apply_theme_qss
+
+        area = getattr(host, "chat_scroll_area", None)
+        if area is not None:
+            apply_theme_qss(area.verticalScrollBar())
         if _chat_theme_has_scene_backdrop():
             container.setAutoFillBackground(False)
             return
@@ -115,6 +121,15 @@ def apply_chat_surface_opaque(host) -> None:
         )
     except RuntimeError:
         pass  # 宿主析构期（窗口关闭 / 插件热重载）
+
+
+def overlay_session_bar(host) -> None:
+    """内置标题栏覆盖视口，自定义标题栏由插件负责布局。"""
+    from app.widgets.modules.title_bar_module import SessionBar
+
+    session_bar = getattr(host, "_session_bar", None)
+    if isinstance(session_bar, SessionBar):
+        session_bar.overlay_on(host.chat_scroll_area, host.chat_layout)
 
 
 class ChatMessageLayout(QVBoxLayout):
@@ -206,6 +221,8 @@ class ChatAreaModule(UIModule):
         layout.addWidget(host.chat_scroll_area, 1)
         if getattr(host, "_bottom_card_container", None) is not None:
             layout.addWidget(host._bottom_card_container)
+
+        overlay_session_bar(host)
 
         # ── PR3：装饰件叠加层（decorations） ──
         # 注意：scene_layer 由 TabManagerWindow 在自己的 _chat_frame 上创建

@@ -166,3 +166,25 @@ def test_appearance_refresh_reapplies_chat_surface():
     assert "apply_chat_surface_opaque" in src_runtime, (
         "batched 路径（_apply_runtime_ui_settings 颜色块）漏刷聊天区实底"
     )
+
+
+def test_chat_scrollbar_refreshes_on_flat_and_wallpaper_themes(qapp, monkeypatch):
+    from qfluentwidgets import SingleDirectionScrollArea
+
+    from app.utils import design_tokens
+    from app.utils.scroll_tuning import install_fast_wheel
+
+    host = _Host()
+    host.chat_scroll_area = SingleDirectionScrollArea()
+    host.chat_scroll_area.setWidget(host.chat_container)
+    colors = {"scrollbar_handle_bg": "#303030"}
+    monkeypatch.setattr(design_tokens, "current_theme", lambda: colors)
+    _mock_theme(monkeypatch)
+    install_fast_wheel(host.chat_scroll_area)
+    bar = host.chat_scroll_area.verticalScrollBar()
+    assert "#303030" in bar.styleSheet()
+    for color, scene in [("#eeeeee", {"image": "wall.jpg"}), ("#454545", None)]:
+        colors["scrollbar_handle_bg"] = color
+        _mock_theme(monkeypatch, scene=scene)
+        apply_chat_surface_opaque(host)
+        assert color in bar.styleSheet()
