@@ -364,6 +364,7 @@ UIPluginRegistry.get_instance().register_slot_entry(
 |---|---|---|
 | `stream.subscribe` | medium | 订阅对话流事件（工具调用 / 结果 / 流起止 / 错误 / 上下文更新 / 会话切换） |
 | `stream.errors` | medium | 订阅**宿主窗口**对话报错事件（结构化：窗口/服务商/模型/错误类型）。**全局监听**（所有窗口）走 `ui.events` 订阅 `conversation_error` 事件 |
+| `window.focus_main` | low | 无参调用，恢复并激活主窗口，保留选中的标签。无窗口时返回 False |
 | `window.active` | low | 当前活跃聊天窗口**对象**（要调它的方法时用这个） |
 | `window.current` | low | 当前窗口的**语义快照** dict（只读字段：backend/session_id/project/workdir） |
 | `window.host` | low | 宿主顶层窗口（弹窗 / InfoBar 的合适 parent） |

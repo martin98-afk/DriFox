@@ -154,7 +154,7 @@ class SessionBar(QWidget):
             return 0
         return max(0, self.y() + self.height() - self._scroll_area.viewport().y())
 
-    def _sync_geometry(self, drag_offset: QPoint = QPoint()) -> None:
+    def _sync_geometry(self, drag_offset: QPoint = QPoint(), *, defer_masks=False) -> None:
         viewport = self._scroll_area.viewport()
         height = min(self.sizeHint().height(), self._scroll_area.height())
         area_origin = self._scroll_area.mapToGlobal(QPoint())
@@ -190,8 +190,12 @@ class SessionBar(QWidget):
             self._backdrop.update()
         self._backdrop.setGeometry(bounds.translated(drag_offset))
 
-        self._mask_timer.stop()
-        self._sync_layer_masks(drag_offset)
+        if defer_masks:
+            # 侧栏布局会在一帧中调整多层祖先。标题立即跟随，只在几何落定后遍历遮挡控件。
+            self._mask_timer.start(0)
+        else:
+            self._mask_timer.stop()
+            self._sync_layer_masks(drag_offset)
         self._sync_message_inset()
 
     def _sync_surface_geometry(self, bounds: QRect, drag_offset: QPoint = QPoint()) -> None:
@@ -349,7 +353,7 @@ class SessionBar(QWidget):
             elif self.isVisible() and obj.isVisible():
                 self._show_layers()
         if kind in (QEvent.Resize, QEvent.Move):
-            self._sync_geometry()
+            self._sync_geometry(defer_masks=True)
         elif kind == QEvent.ZOrderChange:
             self._mask_timer.start(0)
         return super().eventFilter(obj, event)

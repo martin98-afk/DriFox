@@ -110,6 +110,33 @@ def test_left_card_toggle_keeps_chat_text(ui_app, qtbot, opening, request):
 
 
 @pytest.mark.ui
+def test_history_rail_stays_visible_with_left_card(ui_app, qtbot):
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from app.widgets.question_edge_navigator import QuestionPreview
+
+    tm, chat = ui_app["tm"], ui_app["chat_window"]
+    rail = chat._question_edge
+    old_rows, old_session = rail.rows, rail.session_id
+    card_id = "t-left-toggle-history"
+    rail.set_questions([QuestionPreview("历史问题", "turn")], "left-card-test")
+    try:
+        qtbot.waitUntil(rail.surface.isVisible)
+        _toggle_left_card(tm, card_id, True)
+        qtbot.waitUntil(lambda: tm._global_left_wrapper.width() > 100)
+        # 停靠卡中的控件经常切换页面；其 Hide 和 ParentChange 不应影响会话刻度。
+        child = QWidget(tm._global_left_wrapper)
+        child.show()
+        child.hide()
+        assert rail.surface.isVisible()
+        child.deleteLater()
+        qtbot.wait(350)
+        assert rail.surface.isVisible()
+    finally:
+        UIPluginRegistry.get_instance().unload_plugin("t-left-toggle")
+        rail.set_questions(old_rows, old_session)
+
+
+@pytest.mark.ui
 def test_left_card_width_animates(ui_app, qtbot, monkeypatch):
     """开合是逐帧过渡：中间帧宽必须严格落在起止之间，且 TabPanel 不被拉宽。"""
     from app.utils.design_tokens import Animations

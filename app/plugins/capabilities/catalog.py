@@ -287,6 +287,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
             _UI,
         ),
         # ── 窗口 ──
+        _spec("window.focus_main", _L, "恢复主程序窗口并请求前台焦点", _UI),
         _spec("window.active", _L, "当前活跃聊天窗口", _UI),
         _spec("window.current", _L, "当前窗口的语义快照（backend/session/project/workdir）", _UI),
         _spec("window.host", _L, "宿主顶层窗口（弹窗/InfoBar 的合适 parent）", _UI),

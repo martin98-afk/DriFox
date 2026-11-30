@@ -40,7 +40,7 @@ def desktop(monkeypatch):
     from collections import deque
     monkeypatch.setattr(activity_feed, "_recent", deque(maxlen=200))
     monkeypatch.setattr(activity_feed, "activity_bus", activity_feed.UIEventBus())
-    declared = {"conversation.activity", "permission.control", "question.control", "session.send", "session.interrupt"}
+    declared = {"session.focus", "window.focus_main", "conversation.activity", "permission.control", "question.control", "session.send", "session.interrupt"}
     pool = registry.build_pool(surface="ui", host=windows["wa"], plugin="companion", declared=declared)
     yield pool, windows, registry, queue
     registry.release_plugin("companion")
@@ -111,3 +111,38 @@ def test_request_identity_and_native_cooldown(desktop, qtbot):
     assert not permissions["answer"]("wb", "b", "p", "allow")
     assert pool["session.interrupt"](window_id="wb", expected_session_id="b")
     b._on_stop_clicked.assert_called_once()
+
+def test_focus_main_restores_hidden_and_minimized_shell(desktop, qtbot, monkeypatch):
+    from PyQt5.QtWidgets import QWidget
+
+    pool, *_ = desktop
+    shell = QWidget()
+    qtbot.addWidget(shell)
+    monkeypatch.setattr(ui_core, "_resolve_tab_window", lambda: shell)
+    focus = pool["window.focus_main"]
+    assert focus() and shell.isVisible()
+    shell.showMinimized()
+    assert focus() and not shell.isMinimized()
+
+
+def test_focus_recovers_the_requested_session_from_history(desktop, monkeypatch):
+    from app.utils.history_manager import HistoryManager
+
+    pool, windows, *_ = desktop
+    tabs = Mock()
+    tabs.get_current_window.return_value = windows["wa"]
+    reopened = tabs.spawn_tab.return_value
+    tabs._window_to_index = {id(reopened): 2}
+    monkeypatch.setattr(ui_core, "_resolve_tab_window", lambda: tabs)
+    record = {"session_id": "saved", "project": "project-b"}
+    history = Mock()
+    history.peek_session_record.return_value = None
+    history.get_session_by_session_id.side_effect = lambda sid, **_: record if sid == "saved" else None
+    monkeypatch.setattr(HistoryManager, "get_instance", lambda: history)
+    focus = pool["session.focus"]
+    assert not focus("wb", "saved")
+    assert not focus("wb", "missing", reopen=True)
+    assert focus("wb", "saved", reopen=True)
+    tabs.spawn_tab.assert_called_once_with(windows["wa"], session_record=record, project="project-b")
+    tabs._tab_panel.set_active_index.assert_called_once_with(2)
+    reopened.window.return_value.activateWindow.assert_called_once_with()

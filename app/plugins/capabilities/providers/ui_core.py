@@ -144,6 +144,31 @@ def _live_session(window_id, session_id):
     return win if current and current.session_id == session_id else None
 
 
+def _raise_main_window(top):
+    if top is None:
+        return False
+    if top.isMinimized():
+        top.showNormal()
+    top.show()
+    top.raise_()
+    top.activateWindow()
+    return True
+
+
+def _window_focus_main(host: Any):
+    """在点击桌面入口时恢复主壳，保留用户当前选中的标签。"""
+    def focus():
+        top = _resolve_tab_window()
+        if top is None:
+            from app.plugins.capabilities.resolve import active_main_widget
+
+            win = active_main_widget()
+            top = win.window() if win is not None else None
+        return _raise_main_window(top)
+
+    return focus
+
+
 def _session_focus(host: Any):
     def focus(window_id: str, session_id: str, *, reopen: bool = False) -> bool:
         if not window_id or not session_id:
@@ -159,7 +184,10 @@ def _session_focus(host: Any):
                     win = candidate
                     break
             if win is None and tm and tm.get_current_window():
-                record = HistoryManager.get_instance().peek_session_record(session_id)
+                history = HistoryManager.get_instance()
+                record = history.peek_session_record(session_id)
+                if record is None:
+                    record = history.get_session_by_session_id(session_id, cache_messages=False)
                 if record:
                     win = tm.spawn_tab(tm.get_current_window(), session_record=record, project=record.get("project"))
         if win is None:
@@ -167,13 +195,7 @@ def _session_focus(host: Any):
         if tm and (index := tm._window_to_index.get(id(win), -1)) >= 0:
             tm._tab_panel.set_active_index(index)
             tm._show_conversation_view()
-        top = win.window()
-        if top.isMinimized():
-            top.showNormal()
-        top.show()
-        top.raise_()
-        top.activateWindow()
-        return True
+        return _raise_main_window(win.window())
 
     return focus
 
@@ -2310,6 +2332,7 @@ def register(registry) -> None:
     # 对话流 / 窗口
     reg.register("stream.subscribe", _stream_subscribe, surface="ui", owner="core:ui")
     reg.register("stream.errors", _stream_errors, surface="ui", owner="core:ui")
+    reg.register("window.focus_main", _window_focus_main, surface="ui", owner="core:ui")
     reg.register("window.active", _window_active, surface="ui", owner="core:ui")
     reg.register("session.focus", _session_focus, surface="ui", owner="core:ui")
     reg.register("conversation.activity", _conversation_activity, surface="ui", owner="core:ui")

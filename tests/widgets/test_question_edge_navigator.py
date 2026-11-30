@@ -40,6 +40,31 @@ def test_navigation_keeps_chat_geometry_and_browses_all_rows(qapp):
     assert not edge.surface.isVisible()
 
 
+def test_native_rail_yields_to_overlapping_notification(qapp, qtbot):
+    from qfluentwidgets import InfoBar, InfoBarPosition
+
+    viewport = QWidget()
+    qtbot.addWidget(viewport)
+    viewport.resize(640, 480)
+    viewport.show()
+    edge = QuestionEdgeNavigator(viewport)
+    edge.set_questions([QuestionPreview("问题", "q")], "notice")
+    edge.expand(keyboard=True)
+    edge.anim.setCurrentTime(edge.anim.duration())
+    notice = InfoBar.info("提示", "操作结果", duration=-1, position=InfoBarPosition.NONE, parent=viewport)
+    notice.move(viewport.mapFromGlobal(edge.preview.geometry().topLeft()))
+    qtbot.waitUntil(lambda: edge.preview.isHidden() and edge.surface.isVisible())
+    notice.move(viewport.mapFromGlobal(edge.surface.geometry().topLeft()))
+    qtbot.waitUntil(edge.surface.isHidden)
+    notice.close()
+    # InfoBar 的 closeEvent 调用 deleteLater，测试中显式派发本轮延迟删除。
+    qapp.sendPostedEvents(notice, QEvent.DeferredDelete)
+    qtbot.waitUntil(edge.surface.isVisible)
+    edge.expand(keyboard=True)
+    edge.anim.setCurrentTime(edge.anim.duration())
+    qtbot.waitUntil(edge.preview.isVisible)
+
+
 def test_session_switch_cancels_slide_and_empty_hides_rail(qapp):
     viewport = QWidget()
     viewport.resize(640, 480)
@@ -202,3 +227,28 @@ def test_scroll_does_not_reassign_long_history_ticks(qapp):
     edge.set_questions([], "empty")
     assert area.viewport().geometry() == narrow_bounds
     panel.close()
+
+
+def test_popup_region_unites_inline_dialog_and_owned_popup(qapp):
+    from PyQt5.QtWidgets import QDialog
+
+    viewport = QWidget()
+    viewport.resize(500, 300)
+    edge = QuestionEdgeNavigator(viewport)
+    embedded = QDialog(viewport, Qt.Widget)
+    embedded.setGeometry(15, 15, 50, 50)
+    popup = QDialog(viewport)
+    popup.resize(60, 60)
+    viewport.show()
+    try:
+        embedded.show()
+        popup.move(viewport.mapToGlobal(QPoint(180, 120)))
+        popup.show()
+        qapp.processEvents()
+        region = edge._visible_popup_region()
+        assert region.contains(embedded.mapToGlobal(embedded.rect().center()))
+        assert region.contains(popup.frameGeometry().center())
+        edge._recheck_occlusion()
+    finally:
+        popup.close()
+        viewport.close()
