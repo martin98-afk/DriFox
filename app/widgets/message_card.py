@@ -2468,7 +2468,7 @@ class MessageCard(SimpleCardWidget):
             placeholder.setStyleSheet(_placeholder_qss())
             placeholder.setAlignment(Qt.AlignCenter)
             self._viewer_layout.addWidget(placeholder)
-            main.setContentsMargins(8, 8, 8, 6)
+            main.setContentsMargins(8, 0, 8, 6)
             main.setSpacing(10)
             self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
             main.addWidget(self._viewer_container, 1)

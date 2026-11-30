@@ -71,6 +71,14 @@ def test_session_bar_overlays_chat_viewport_and_forwards_wheel(qapp):
 
     TitleBarModule().build(host)
     ChatAreaModule().build(host)
+    # 首次显示前就切到欢迎页，也要释放标题栏已经预留的高度。
+    header = host._session_bar
+    area = host.chat_scroll_area
+    header.set_welcome_mode(True)
+    assert host.chat_layout.contentsMargins().top() == area.viewportMargins().top() == 0
+    header.set_welcome_mode(False)
+    assert area.viewportMargins().top() == 2
+
     for _ in range(12):
         message = QWidget(host.chat_container)
         message.setFixedHeight(80)
@@ -80,8 +88,6 @@ def test_session_bar_overlays_chat_viewport_and_forwards_wheel(qapp):
     frame.show()
     qapp.processEvents()
 
-    area = host.chat_scroll_area
-    header = host._session_bar
     assert isinstance(header, SessionBar)
     assert header.parentWidget() is area
     assert root_layout.indexOf(header) == -1

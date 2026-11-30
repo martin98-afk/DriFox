@@ -13288,7 +13288,11 @@ class OpenAIChatToolWindow(ToolWindow):
         bar = self.chat_scroll_area.verticalScrollBar()
         self._align_chat_messages(bar.minimum(), bar.maximum())
         session_bar = self.__dict__.get("_session_bar")
-        if session_bar is not None:
+        from app.widgets.modules.title_bar_module import SessionBar
+
+        if isinstance(session_bar, SessionBar):
+            session_bar.set_welcome_mode(active)
+        elif session_bar is not None:
             session_bar.setVisible(not active)
         self._project_tray.setVisible(active)
         if active:

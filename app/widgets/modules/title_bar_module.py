@@ -90,6 +90,7 @@ class SessionBar(QWidget):
         super().__init__(parent)
         self._scroll_area = None
         self._message_layout = None
+        self._welcome_active = False
         self._message_top_margin = 0
         self._observed = []
         self._native_layers = ()
@@ -110,6 +111,7 @@ class SessionBar(QWidget):
         hidden = self.isHidden()
         self.setParent(area)
         self._scroll_area = area
+        self._viewport_top_margin = area.viewportMargins().top()
         self._message_layout = message_layout
         self._message_top_margin = message_layout.contentsMargins().top()
         # 透明 QWebEngineView 的合成纹理可覆盖普通子控件，即使子控件已 raise_。
@@ -179,11 +181,21 @@ class SessionBar(QWidget):
             self.surface.clearMask()
         self._sync_message_inset()
 
+    def set_welcome_mode(self, active: bool) -> None:
+        self._welcome_active = active
+        self.setVisible(not active)
+        if self._scroll_area is not None:
+            margins = self._scroll_area.viewportMargins()
+            margins.setTop(0 if active else self._viewport_top_margin)
+            self._scroll_area.setViewportMargins(margins)
+            # 父窗口首次显示前切到欢迎页时，Qt 不一定会派发 hideEvent。
+            self._sync_message_inset()
+
     def _sync_message_inset(self) -> None:
         if self._message_layout is None:
             return
         margins = self._message_layout.contentsMargins()
-        top = self._message_top_margin + self.message_overlap
+        top = 0 if self._welcome_active else self._message_top_margin + self.message_overlap
         if margins.top() != top:
             margins.setTop(top)
             self._message_layout.setContentsMargins(margins)
