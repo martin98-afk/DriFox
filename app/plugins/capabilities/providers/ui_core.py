@@ -1041,7 +1041,29 @@ def _session_control(host: Any):
         window_id: str = "",
         expected_session_id: str = "",
         attachments=None,
+        event_id: str = "",
     ) -> bool:
+        if event_id:
+            if not expected_session_id or not str(text or "").strip():
+                return False
+            target = _live_session(window_id or wid, expected_session_id)
+            if not target:
+                return False
+            if _engine_busy(target.backend):
+                import queue as queue_module
+
+                try:
+                    target.backend._hook_message_queue.put_nowait({
+                        "role": "user", "content": text, "_hook_event": hook_event,
+                        "_turn_id": event_id, "_delivery_session_id": expected_session_id,
+                    })
+                except queue_module.Full:
+                    return False
+                return True
+            return queue.enqueue(window_id or wid, "send", {
+                "text": text, "expected_session_id": expected_session_id,
+                "hook_event": hook_event, "event_id": event_id,
+            })
         if expected_session_id:
             if not str(text or "").strip() and not attachments:
                 return False

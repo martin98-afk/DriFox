@@ -277,3 +277,61 @@ def test_build_html_renders_success_for_normal_result(card):
     html = card._build_html()
     assert "✅ 执行结果" in html
     assert "❌ 执行失败" not in html
+
+
+def test_thread_card_sends_to_displayed_turn_and_rejects_session_switch(card, monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+
+    def control(session, action, thread, **kwargs):
+        calls.append((session, action, thread, kwargs))
+        return {"queued": True}
+
+    facade = SimpleNamespace(
+        thread_store=SimpleNamespace(find_turn=lambda *args: {"thread_id": "thread"}), control_thread=control
+    )
+    monkeypatch.setattr(_session_card_mod, "_current_facade", lambda: (facade, "session"))
+    card.load("turn", "explore", [], {"status": "paused"})
+    assert not card._thread_controls.isHidden()
+    card._message.setText("check caller")
+    card._message.returnPressed.emit()
+    assert calls == [("session", "send", "thread", {"turn_id": "turn", "message": "check caller"})]
+    assert not card._message.text()
+    monkeypatch.setattr(_session_card_mod, "_current_facade", lambda: (facade, "other"))
+    card._message.setText("new message")
+    card._message.returnPressed.emit()
+    assert len(calls) == 1
+    assert card._message.text() == "new message"
+
+
+def test_card_theme_controls_and_targeted_reply(card, monkeypatch):
+    from types import SimpleNamespace
+    from qfluentwidgets import ComboBox, LineEdit, PrimaryPushButton, Theme, setTheme, qconfig
+
+    previous = qconfig.theme
+    try:
+        for theme in (Theme.LIGHT, Theme.DARK):
+            setTheme(theme)
+            assert isinstance(card._action, ComboBox) and isinstance(card._message, LineEdit)
+            assert card._thread_controls.findChild(PrimaryPushButton).text() == "执行"
+            assert card._action.itemText(card._action.findData("answer")) == "答复问题"
+    finally:
+        setTheme(previous)
+
+    calls = []
+    def control(session, action, thread, **arguments):
+        calls.append((session, action, thread, arguments))
+        if action == "status":
+            return {"questions":[{"event_id":"q1","body":"哪个目录？"},{"event_id":"q2","body":"哪个文件？"}]}
+        return {"answered":arguments["question_id"]}
+
+    facade = SimpleNamespace(control_thread=control, thread_store=SimpleNamespace(find_turn=lambda *a: {"thread_id":"thread"}))
+    monkeypatch.setattr(_session_card_mod,"_current_facade",lambda:(facade,"parent"))
+    monkeypatch.setattr(_session_card_mod.QInputDialog,"getItem",lambda _w,_title,_label,items,*args: (items[1], True))
+    card.load("turn","explore",[],{"status":"running"})
+    card._action.setCurrentIndex(card._action.findData("answer"))
+    card._message.setText("main.py")
+    card._thread_controls.findChild(PrimaryPushButton).click()
+    assert calls[-1] == ("parent","send","thread",{"turn_id":"turn","question_id":"q2","message":"main.py"})
+    assert not card._message.text()

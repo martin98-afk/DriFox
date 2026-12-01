@@ -17,7 +17,8 @@ from typing import Any, Callable, Dict, List, Optional
 from loguru import logger
 from PyQt5.QtCore import QTimer
 from PyQt5.QtWebEngineWidgets import QWebEngineView
-from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QWidget
+from PyQt5.QtWidgets import QFrame, QHBoxLayout, QInputDialog, QLabel, QSizePolicy, QWidget
+from qfluentwidgets import ComboBox, LineEdit, PrimaryPushButton
 
 from app.utils.design_tokens import Colors, scale_font_size
 from app.utils.diff_viewer import _cleanup_temp_files, _load_html_to_webview
@@ -72,6 +73,17 @@ LOG_TYPE_LABELS = {
 
 
 # 终态里属于「失败」的 DB status
+_ACTIVE_STATUSES = {"running", "paused", "stopping"}
+_STATUS_LABELS = {
+    "running": "⏳ 执行中",
+    "finished": "✅ 已完成",
+    "paused": "已暂停",
+    "stopping": "正在停止",
+    "cancelled": "已停止",
+    "error": "执行失败",
+    "interrupted": "已中断，可恢复",
+    "stalled": "已超时",
+}
 _FAILED_STATUSES = frozenset({"error", "failed", "cancelled", "stalled", "timeout"})
 
 # 历史数据兼容：旧版 worker 把执行异常降级成结果字符串（result="执行出错: xxx"），
@@ -142,7 +154,79 @@ class SubAgentSessionCard(BaseSettingsCard):
         summary_bar = self._build_summary_bar()
         self.content_layout.addWidget(summary_bar)
 
+        self._thread_controls = QWidget(self)
+        layout = QHBoxLayout(self._thread_controls)
+        layout.setContentsMargins(0, 6, 0, 6)
+        layout.setSpacing(8)
+        self._action = ComboBox(self._thread_controls)
+        for label, action in (
+            ("追问", "send"),
+            ("答复问题", "answer"),
+            ("从此轮分叉", "fork"),
+            ("暂停", "pause"),
+            ("恢复", "resume"),
+            ("停止", "stop"),
+            ("重试", "retry"),
+        ):
+            self._action.addItem(label, userData=action)
+        self._message = LineEdit(self._thread_controls)
+        self._message.setPlaceholderText("给子智能体的消息")
+        self._action.currentIndexChanged.connect(self._update_input)
+        self._message.returnPressed.connect(self._control_thread)
+        apply_button = PrimaryPushButton("执行", self._thread_controls)
+        apply_button.clicked.connect(self._control_thread)
+        layout.addWidget(self._action)
+        layout.addWidget(self._message, 1)
+        layout.addWidget(apply_button)
+        self._thread_feedback = QLabel()
+        self._thread_feedback.setWordWrap(True)
+        self.content_layout.addWidget(self._thread_controls)
+        self.content_layout.addWidget(self._thread_feedback)
+        self._thread_controls.hide()
+        self._thread_feedback.hide()
+
         # ── 日志内容 WebView：懒创建（首次 load 时 _ensure_web_view）──
+
+    def _update_input(self):
+        self._message.setEnabled(self._action.currentData() in {"send", "fork", "answer"})
+
+    def _control_thread(self):
+        facade, session_id = _current_facade()
+        action = self._action.currentData()
+        try:
+            if not facade or session_id != self._bound_session_id:
+                raise ValueError("请在该任务所属的会话中操作")
+            message = self._message.text().strip() if self._message.isEnabled() else ""
+            extra = {}
+            if action == "answer":
+                status = facade.control_thread(session_id, "status", self._thread_id, turn_id=self._task_id)
+                questions = status["questions"]
+                if not questions:
+                    raise ValueError("这一轮没有待答复的问题")
+                labels = [f"{index}. {q['body']}" for index, q in enumerate(questions, 1)]
+                selected, ok = QInputDialog.getItem(self, "答复子智能体", "选择要回答的问题", labels, 0, False)
+                if not ok:
+                    return
+                extra["question_id"] = questions[labels.index(selected)]["event_id"]
+                action = "send"
+            response = facade.control_thread(
+                session_id, action, self._thread_id, turn_id=self._task_id, message=message, **extra
+            )
+            if response.get("task_ids"):
+                facade.show_session(response["turn_id"], self._agent_name)
+                feedback = ""
+            else:
+                feedback = {"running": "已恢复", "paused": "已请求暂停", "stopping": "正在停止"}.get(
+                    response.get("status"), "消息已送入子线程" if response.get("queued") else "操作已完成"
+                )
+            if response.get("resume_error"):
+                feedback = "答复已保存。恢复失败：" + response["resume_error"]
+            if message:
+                self._message.clear()
+        except (ValueError, TypeError, RuntimeError) as exc:
+            feedback = str(exc)
+        self._thread_feedback.setText(feedback)
+        self._thread_feedback.setVisible(bool(feedback))
 
     def _ensure_web_view(self):
         """懒创建日志 WebView（幂等）：首次 load 才建，隐藏硬释放后重建。"""
@@ -181,6 +265,20 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._stop_polling()
         self._ensure_web_view()
         self._task_id = task_id
+        facade, self._bound_session_id = _current_facade()
+        store = getattr(facade, "thread_store", None)
+        try:
+            row = store.find_turn(self._bound_session_id, task_id) if store else None
+            if row is None and store and hasattr(facade, "inherited_turn"):
+                row = facade.inherited_turn(self._bound_session_id, turn_id=task_id)
+            self._thread_id = row["thread_id"] if row else ""
+        except RuntimeError as exc:
+            logger.warning(f"[system-subagent] 读取子线程失败: {exc}")
+            self._thread_id = ""
+        self._thread_controls.setVisible(bool(self._thread_id))
+        self._action.setCurrentIndex(0)
+        self._message.clear()
+        self._thread_feedback.hide()
         self._agent_name = agent_name
         self._logs = logs
         self._summary = summary or {}
@@ -188,6 +286,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._last_log_count = len(logs)
         self._result_appended = bool(self._summary.get("result") or self._summary.get("error"))
 
+        self._update_summary_bar()
         self.set_title_text(f"{agent_name} — 会话日志")
         self._render_logs()
 
@@ -200,7 +299,7 @@ class SubAgentSessionCard(BaseSettingsCard):
             return
         if self._logs_provider is None:
             return
-        if self._summary.get("status") != "running":
+        if self._summary.get("status") not in _ACTIVE_STATUSES:
             return
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(3000)  # 3 秒轮询（减少卡顿）
@@ -211,6 +310,9 @@ class SubAgentSessionCard(BaseSettingsCard):
     def clear(self):
         """清除内容，停止轮询，释放 WebEngine 页面与临时文件"""
         self._stop_polling()
+        self._task_id = ""
+        self._thread_controls.hide()
+        self._thread_feedback.hide()
         self._logs = []
         self._summary = {}
         self._logs_provider = None
@@ -273,6 +375,8 @@ class SubAgentSessionCard(BaseSettingsCard):
             logger.debug(f"[system-subagent] 会话卡恢复失败: {e}")
             return
         if not data or not data.get("found"):
+            if self._bound_session_id != session_id:
+                self.clear()
             return
         task_id = data.get("task_id", "")
         self._bound_session_id = session_id
@@ -315,9 +419,9 @@ class SubAgentSessionCard(BaseSettingsCard):
             log_count = len(logs)
             if log_count == self._last_log_count:
                 # 无新日志，检查任务是否结束
-                if status != "running":
-                    self._summary = summary
-                    self._update_summary_bar()
+                self._summary = summary
+                self._update_summary_bar()
+                if status not in _ACTIVE_STATUSES:
                     self._stop_polling()
                 return
 
@@ -369,7 +473,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         # 检查是否有结果需要追加（任务刚完成）
         result = summary.get("result", "")
         error = summary.get("error", "")
-        just_finished = status != "running" and not self._result_appended
+        just_finished = status not in _ACTIVE_STATUSES and not self._result_appended
         result_nav = ""
         result_content = ""
         if just_finished and (bool(result) or bool(error)):
@@ -411,7 +515,7 @@ class SubAgentSessionCard(BaseSettingsCard):
             self._auto_scroll_latest()
 
         # 如果任务完成，停止轮询
-        if status != "running":
+        if status not in _ACTIVE_STATUSES:
             self._stop_polling()
 
     def _auto_scroll_latest(self):
@@ -434,7 +538,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         if not hasattr(self, "_status_lbl"):
             return
         status = self._summary.get("status", "finished")
-        status_text = "✅ 已完成" if status == "finished" else "⏳ 执行中"
+        status_text = _STATUS_LABELS.get(status, status)
         self._status_lbl.setText(status_text)
 
         # 更新工具调用次数
@@ -472,7 +576,7 @@ class SubAgentSessionCard(BaseSettingsCard):
 
         # 状态（存引用供 _update_summary_bar 实时更新）
         status = self._summary.get("status", "finished")
-        status_text = "✅ 已完成" if status == "finished" else "⏳ 执行中"
+        status_text = _STATUS_LABELS.get(status, status)
         self._status_lbl = QLabel(status_text, bar)
         self._status_lbl.setFont(get_unified_font(9))
         self._status_lbl.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")

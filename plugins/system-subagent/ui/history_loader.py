@@ -24,7 +24,7 @@ from loguru import logger
 _UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
 _AGENT_ID_RE = re.compile(r"\bagent_[0-9a-f]{8,}\b", re.IGNORECASE)
 
-_SUBAGENT_TOOL_NAMES = frozenset({"subagent_para", "task", "taskbatch", "batch", "subagents-para", "subagent-para"})
+_SUBAGENT_TOOL_NAMES = frozenset({"subagent_para", "subagent_thread", "task", "taskbatch", "batch", "subagents-para", "subagent-para"})
 
 def _is_subagent_tool(msg: Dict[str, Any]) -> bool:
     """该 tool 消息是否由子智能体派发工具产生（含历史别名）。"""
@@ -65,6 +65,8 @@ def _extract_task_ids(msg: Dict[str, Any]) -> List[str]:
             except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
                 data = None
         if data is None:
+            if msg.get("name") == "subagent_thread":
+                return []
             found = _UUID_RE.findall(text) + _AGENT_ID_RE.findall(text)
             return list(dict.fromkeys(found))
 
@@ -75,7 +77,7 @@ def _extract_task_ids(msg: Dict[str, Any]) -> List[str]:
             ids.extend(str(x) for x in raw if x)
         elif isinstance(raw, str) and raw.strip():
             ids.append(raw.strip())
-    elif isinstance(data, list):
+    elif isinstance(data, list) and msg.get("name") != "subagent_thread":
         ids.extend(str(x) for x in data if isinstance(x, str) and x)
     return list(dict.fromkeys(ids))
 

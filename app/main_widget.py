@@ -23921,6 +23921,8 @@ class OpenAIChatToolWindow(ToolWindow):
         if "id" not in entry:
             self._pending_message_seq += 1
             entry["id"] = f"q{self._pending_message_seq}"
+        if entry.get("event_id") and not self._can_deliver_session_event(entry):
+            return
         user_text = str(entry.get("text", ""))
         image_paths = entry.get("image_paths") or []
         hook_event = entry.get("hook_event") or None
@@ -23933,7 +23935,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 model_name=str(llm_config.get("模型名称", "") or ""),
             )
         # 用户气泡在实际发送时才进入消息列表（排队时未显示）
-        turn_id = uuid.uuid4().hex
+        turn_id = entry.get("event_id") or uuid.uuid4().hex
         user_card = self._append_user_message(
             user_text,
             image_attachments=image_paths or None,
@@ -23958,6 +23960,14 @@ class OpenAIChatToolWindow(ToolWindow):
             self._deferred_send_pending = max(0, self._deferred_send_pending - 1)
             if getattr(self, "_is_destroyed", False):
                 return
+            if entry.get("event_id") and not self._can_deliver_session_event(entry):
+                user_card.deleteLater()
+                assistant_card.deleteLater()
+                if getattr(self, "_current_assistant_card", None) is assistant_card:
+                    self._current_assistant_card = None
+                    self._is_streaming = False
+                    self._toggle_send_stop(False)
+                return
             # 撞忙复核（同 _finish_deferred_send）：本条 defer 到执行之间可能有别的
             # send 抢先启动 worker，此时 execute() 会拒绝并把 UI 回滚成空闲态，
             # 而真实 worker 仍在跑（按钮不是停止、正文只流浪 fallback 到工具框）。
@@ -23966,6 +23976,10 @@ class OpenAIChatToolWindow(ToolWindow):
                 assistant_card.deleteLater()
                 if getattr(self, "_current_assistant_card", None) is assistant_card:
                     self._current_assistant_card = None
+                if entry.get("event_id"):
+                    # 收件箱会重试；不把绑定会话的通知变成可编辑或跨会话续发的普通消息。
+                    user_card.deleteLater()
+                    return
                 self._pending_message_queue.insert(0, entry)
                 self._refresh_queue_card()
                 logger.info("[BusySend] 续发撞上已启动 worker，条目回队首等本轮结束")
@@ -23987,6 +24001,10 @@ class OpenAIChatToolWindow(ToolWindow):
                 self._current_assistant_card = None
                 # 🛡️ 条目放回队首：出队后若发送失败会静默丢弃（用户已看到气泡却
                 # 永远等不到回复），放回后可由下次续发或卡片「立即插入」重试
+                if entry.get("event_id"):
+                    # 收件箱会重试；不把绑定会话的通知变成可编辑或跨会话续发的普通消息。
+                    user_card.deleteLater()
+                    return
                 self._pending_message_queue.insert(0, entry)
                 self._refresh_queue_card()
                 InfoBar.warning(
@@ -24742,7 +24760,17 @@ class OpenAIChatToolWindow(ToolWindow):
         session = self.session_manager.get_current_session()
         return bool(session and session.session_id == expected)
 
+    def _can_deliver_session_event(self, payload):
+        session = self.session_manager.get_current_session()
+        return bool(session and session.session_id == payload.get("expected_session_id")
+                    and not any(m.get("_turn_id") == payload["event_id"] and m.get("role") == "user"
+                                for m in session.messages))
+
     def _handle_action_send(self, payload):
+        if payload.get("event_id"):
+            if self._can_deliver_session_event(payload):
+                self._continue_from_entry(payload)
+            return
         if not payload.get("expected_session_id") or self._action_session_matches(payload):
             kwargs = {"attachment_paths": payload["attachments"]} if "attachments" in payload else {}
             self._on_send_clicked(
