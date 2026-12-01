@@ -111,7 +111,7 @@ class SubAgentHost(QObject):
     def stop(self) -> None:
         self._heartbeat.stop()
         for binding in list(self._bindings.values()):
-            self._teardown(binding)
+            self._teardown(binding, reason="子智能体插件已卸载或重载")
         self._bindings.clear()
 
     # ── 窗口发现 ──
@@ -205,7 +205,7 @@ class SubAgentHost(QObject):
             )
         logger.info(f"[system-subagent] 窗口 {window_id} 子智能体管理器已就绪")
 
-    def _teardown(self, binding: Optional[_WindowBinding]) -> None:
+    def _teardown(self, binding: Optional[_WindowBinding], reason="Task cancelled: window closed") -> None:
         if binding is None:
             return
         for signal, slot in binding.connections:
@@ -215,7 +215,7 @@ class SubAgentHost(QObject):
                 pass
         binding.connections.clear()
         try:
-            binding.manager.cancel_all()
+            binding.manager.cancel_all(reason)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[system-subagent] 取消窗口 {binding.window_id} 任务失败: {e}")
         if self._services is not None:

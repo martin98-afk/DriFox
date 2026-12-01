@@ -279,6 +279,7 @@ def setup_logging(log_dir: Path, mem_diag_enabled: bool = False) -> None:
     _degraded: list[str] = []
 
     def _add_sink(name: str, **kwargs: Any) -> None:
+        kwargs["diagnose"] = False  # 保留调用栈，不展开可能含凭据的局部变量。
         try:
             logger.add(**kwargs)
             return

@@ -217,3 +217,29 @@ def test_stall_path_injects_failure_with_reason(monkeypatch):
     assert captured["success"] is False, "stall 任务不得按成功结算"
     assert "Task stalled" in captured["result"], "注入正文应带失败原因"
     assert captured["agent"] == "build", "executor 缺席时 agent_name 应回退归档"
+
+
+def test_cancel_during_stream_skips_classification_and_settles_once(monkeypatch):
+    from app.core.workers.error_handler import retry_helper
+    from app.core.workers.subagent_worker import SubAgentExecutor
+
+    worker = SubAgentExecutor("cancel-stream", "build", "read", {}, _FakeAgentManager())
+    attempts = []
+    saved = []
+    errors = []
+    worker._log_store_callback = lambda *args: saved.append(args)
+    worker.error_occurred.connect(lambda tid, err: errors.append(err))
+
+    def cancel_stream():
+        attempts.append(1)
+        worker.cancel("插件已重载")
+        return worker._aggregate_events(iter([object()]))
+
+    monkeypatch.setattr(retry_helper, "is_retriable_error", lambda exc: pytest.fail("取消不应进入错误分类"))
+    monkeypatch.setattr(worker, "_execute_agent_loop", lambda *args: retry_helper.create_api_call_with_retry(
+        None, cancel_stream, cancel_check=lambda: worker._is_cancelled,
+        on_retry=lambda *args: pytest.fail("取消不应触发重试通知")))
+    worker.run()
+    assert attempts == [1]
+    assert errors == ["插件已重载"]
+    assert [r[3] for r in saved if r[3] in {"finished","error","cancelled"}] == ["cancelled"]

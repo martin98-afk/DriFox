@@ -9,6 +9,9 @@ import sys
 import time
 import warnings
 
+# Loguru 创建默认 stderr 输出时即读取此设置。异常栈局部变量可能含模型凭据。
+os.environ["LOGURU_DIAGNOSE"] = "NO"
+
 # ========== 启动分段打点：stderr 直写通道（P3）==========
 # 盲区补偿：loguru 在 setup_logging（壳显示后才执行，见 _setup_early_forensics）
 # 之前未初始化，壳前段（顶层巨型 import / 兼容补丁 / 异常钩子安装）无日志可落。

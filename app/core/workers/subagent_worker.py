@@ -492,7 +492,7 @@ class SubAgentExecutor(QThread):
             # 防御：确保 llm_config 是 dict
             if not isinstance(self.llm_config, dict):
                 logger.warning(
-                    f"[SubAgentExecutor] run() llm_config is not a dict: {type(self.llm_config).__name__}={self.llm_config!r}"
+                    f"[SubAgentExecutor] run() llm_config is not a dict: {type(self.llm_config).__name__}"
                 )
                 self.llm_config = {}
 
@@ -590,7 +590,12 @@ class SubAgentExecutor(QThread):
             # 「执行出错: xxx」，主智能体也收到 ✅ 的完成通知。异常一律上抛给
             # run() 最外层 except，由 error_occurred 出口统一结算（DB 落 error 态）。
             while True:
-                result = self._execute_agent_loop(messages, tools, self.llm_config)
+                try:
+                    result = self._execute_agent_loop(messages, tools, self.llm_config)
+                except Exception:
+                    if self._is_cancelled:
+                        break  # 流或退避被打断，统一按 cancel(reason) 归档。
+                    raise
                 if self.thread_store is None or not self._wait_if_paused():
                     break
                 if self.thread_store.finish_if_drained(self.task_id, result):
@@ -605,7 +610,7 @@ class SubAgentExecutor(QThread):
                 # 不得再统一覆写成 "Task cancelled"，否则会话卡只剩笼统失败。
                 cancel_error = getattr(self, "_cancel_reason", None) or "Task cancelled"
                 self._execution_error = cancel_error
-                logger.warning(
+                logger.info(
                     f"[SubAgentExecutor] Task {self.task_id} ({self.agent_name}) cancelled "
                     f"({cancel_error}), emitting error_occurred"
                 )

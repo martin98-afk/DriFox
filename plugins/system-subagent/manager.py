@@ -1297,7 +1297,7 @@ class SubAgentManager(QObject):
                 finished.append(task_id)
         return finished
 
-    def cancel_all(self):
+    def cancel_all(self, reason="Task cancelled: window closed"):
         """取消所有运行中的子智能体任务 + 停止 Stall 检测器
 
         用于窗口关闭时清理当前窗口的所有子智能体任务，防止线程泄漏。
@@ -1315,7 +1315,7 @@ class SubAgentManager(QObject):
                 task_session_id = getattr(executor, "_task_session_id", self._current_session_id)
 
                 # 写入 finished_tasks（与 _check_stalled_tasks / cancel_task 一致）
-                error_msg = "Task cancelled: window closed"
+                error_msg = reason
                 # 标记取消并透传真因（线程在下一次检查点退出）
                 try:
                     executor.cancel(error_msg)
