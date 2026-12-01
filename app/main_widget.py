@@ -330,6 +330,11 @@ _TITLE_TRIGGER_HOOK_EVENTS = frozenset({"TeamMail", "SessionSend"})
 # 模块级而非类属性：热重载新方法会被应用到旧实例上（见上面 _SYNC_WIDTH_BATCH）。
 _HANDOFF_CONTINUE_PREFIX = "继续完成「"
 
+# 标题模型不可用时，用首条用户问题兜底做标题的截断长度。
+# 15 字常把整句拦腰截断（「帮我设计这套数据库的表结构并给」），读不出任务；
+# 仍受 session.title.commit 的 50 字上限约束。
+_TITLE_FALLBACK_MAX_CHARS = 30
+
 # ── 团队邮件正文注入上限 ──
 # 单封邮件正文（含团队任务前缀）超过上限即截断：保留头 _TEAM_MAIL_HEAD_KEEP +
 # 尾 _TEAM_MAIL_TAIL_KEEP，中间标注全文落盘路径。模型要查证时可 read 该 json。
@@ -26638,7 +26643,7 @@ class OpenAIChatToolWindow(ToolWindow):
             window_id=window_id,
             session_id=str(getattr(session, "session_id", "") or ""),
             messages=list(session.messages),
-            fallback=title_source[:15],
+            fallback=title_source[:_TITLE_FALLBACK_MAX_CHARS],
         )
 
     def _on_project_label_clicked(self, event):
