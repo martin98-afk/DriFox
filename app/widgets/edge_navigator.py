@@ -18,7 +18,7 @@ from PyQt5.QtCore import (
     pyqtBoundSignal,
     pyqtSignal,
 )
-from PyQt5.QtGui import QColor, QCursor, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap, QRegion
+from PyQt5.QtGui import QColor, QCursor, QFontMetrics, QGuiApplication, QPainter, QPainterPath, QPen, QPixmap, QRegion
 from PyQt5.QtWidgets import QAbstractButton, QAbstractScrollArea, QApplication, QDialog, QWidget
 
 from app.utils.color_parse import parse_color
@@ -346,6 +346,9 @@ class EdgeNavigator(QWidget):
         self.track.setEasingCurve(QEasingCurve.OutCubic)
         self.track.valueChanged.connect(self._track_frame)
         self._ancestors = []
+        # macOS 原生拖动循环内由 AppKit 带着子窗口移动，Qt 不再逐帧重定位。
+        self._mac_layers = ()
+        self._mac_overlay = bool(native_overlay) and QGuiApplication.platformName() == "cocoa"
         self._watch_ancestors()
         self.refresh_style()
         self.hide()
@@ -552,6 +555,46 @@ class EdgeNavigator(QWidget):
             origin = self.viewport.mapTo(self.layer_parent, QPoint())
         return origin + QPoint(0, (self.viewport.height() - height) // 2)
 
+    def _ensure_mac_layers(self) -> None:
+        """macOS：把刻度与预览挂成主窗口的 AppKit 子窗口。
+
+        拖动窗口时 AppKit 在自己的模态循环里同步移动子窗口；只靠 Qt 的
+        moveEvent + 零延时定时器重定位，事件在拖动循环里被合并，浮层会
+        明显滞后于主窗口。
+        """
+        if not self._mac_overlay or self._mac_layers:
+            return
+        if self.surface is None or self.preview is None:
+            return
+        window = self.window()
+        if window is None or not window.isVisible() or window.isMinimized():
+            return
+        try:
+            from AppKit import NSWindowAbove
+            from qframelesswindow.utils.mac_utils import getNSWindow
+
+            owner = getNSWindow(window.winId())
+            layers = tuple(getNSWindow(layer.winId()) for layer in (self.surface, self.preview))
+            if owner is None or any(layer is None for layer in layers):
+                return
+            for layer in layers:
+                if layer.parentWindow() != owner:
+                    owner.addChildWindow_ordered_(layer, NSWindowAbove)
+        except Exception:
+            logger.warning("[EdgeNavigator] macOS 子窗口挂接失败", exc_info=True)
+            return
+        self._mac_layers = layers
+
+    def _detach_mac_layers(self) -> None:
+        for layer in self._mac_layers:
+            try:
+                owner = layer.parentWindow()
+                if owner is not None:
+                    owner.removeChildWindow_(layer)
+            except Exception:
+                pass
+        self._mac_layers = ()
+
     def move_native_layers(self, offset: QPoint) -> None:
         # 拖动只移动当前可见的窗口，避免在系统移动循环内刷新预览内容或改变显隐。
         if not self.native_overlay or self.surface is None or not self.surface.isVisible():
@@ -563,6 +606,13 @@ class EdgeNavigator(QWidget):
     def _sync(self):
         if self.surface is None or self.preview is None:
             return
+        # macOS 拖动循环内 AppKit 已同步移动子窗口；此时 Qt 的全局坐标可能滞后，
+        # 重定位会把刻度拉回旧位置，等拖动结束后的防抖 _sync 再校正。
+        if self._mac_layers:
+            from app.utils import window_drag_state as _wds
+
+            if _wds.any_window_dragging:
+                return
         window = self.window()
         self._layout_timer.stop()
         if not self.isVisible() or not self.rows or window is None or not window.isVisible() or window.isMinimized():
@@ -586,6 +636,7 @@ class EdgeNavigator(QWidget):
             self.surface.hide()
         else:
             self.surface.show()
+            self._ensure_mac_layers()
             self.surface.update()
         width = min(374, bounds.width() - left - _RAIL_WIDTH)
         if self.progress <= 0 or width < 84 or bounds.height() < 58:
@@ -715,6 +766,7 @@ class EdgeNavigator(QWidget):
 
     def hideEvent(self, a0):
         self.collapse(immediate=True)
+        self._detach_mac_layers()
         if self.surface and self.preview:
             self.preview.hide()
             self.surface.hide()
@@ -735,10 +787,16 @@ class EdgeNavigator(QWidget):
                 if typ == QEvent.Type.Resize and obj is self.viewport:
                     self._sync_lens()
                 # 分隔条移动会同时调整多层祖先，定位只需读取本轮最终几何。
-                self._layout_timer.start()
+                # macOS 拖动窗口时 AppKit 已同步移动子窗口，拖动中不逐帧重定位，
+                # 停下后再做一次几何校正。
+                if typ == QEvent.Type.Move and self._mac_layers and isinstance(obj, QWidget) and obj.isWindow():
+                    self._layout_timer.start(120)
+                else:
+                    self._layout_timer.start(0)
         elif typ in (QEvent.Type.WindowStateChange, QEvent.Type.Show):
             self._sync()
         elif typ == QEvent.Type.ParentChange:
+            self._detach_mac_layers()
             self._watch_ancestors()
             parent = self.window() if self.native_overlay else self.layer_parent
             if self.surface and self.preview and self.surface.parentWidget() is not parent:
