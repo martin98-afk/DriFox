@@ -671,7 +671,9 @@ class SubAgentExecutor(QThread):
         finally:
             if self.thread_store is not None and (self._is_cancelled or self._execution_error):
                 try:
-                    self.thread_store.finish(self.task_id, "cancelled" if self._is_cancelled else "error", self._execution_error)
+                    self.thread_store.finish(
+                        self.task_id, "cancelled" if self._is_cancelled else "error", self._execution_error
+                    )
                 except Exception:
                     logger.exception("[SubAgentExecutor] 子线程终态保存失败")
             # perf(net): 任务结束（正常/异常/取消）在本 worker 线程内关闭复用

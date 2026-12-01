@@ -895,8 +895,11 @@ class OpenAIChatWorker(QThread):
         按对象身份去重：既有调用点把 API 列表当 session 目标传，不去重会双写。
         """
         if any("_delivery_session_id" in m for m in msgs):
-            existing = {m.get("_turn_id") for m in (getattr(self, "_live_session_messages", None) or self.messages)
-                        if m.get("role") == "user"}
+            existing = {
+                m.get("_turn_id")
+                for m in (getattr(self, "_live_session_messages", None) or self.messages)
+                if m.get("role") == "user"
+            }
             accepted = []
             for msg in msgs:
                 if "_delivery_session_id" in msg:

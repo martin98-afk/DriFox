@@ -24762,9 +24762,11 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def _can_deliver_session_event(self, payload):
         session = self.session_manager.get_current_session()
-        return bool(session and session.session_id == payload.get("expected_session_id")
-                    and not any(m.get("_turn_id") == payload["event_id"] and m.get("role") == "user"
-                                for m in session.messages))
+        return bool(
+            session
+            and session.session_id == payload.get("expected_session_id")
+            and not any(m.get("_turn_id") == payload["event_id"] and m.get("role") == "user" for m in session.messages)
+        )
 
     def _handle_action_send(self, payload):
         if payload.get("event_id"):

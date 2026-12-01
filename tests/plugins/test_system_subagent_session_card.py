@@ -279,7 +279,7 @@ def test_build_html_renders_success_for_normal_result(card):
     assert "❌ 执行失败" not in html
 
 
-def test_thread_card_sends_to_displayed_turn_and_rejects_session_switch(card, monkeypatch):
+def test_thread_card_sends_to_current_thread_and_rejects_session_switch(card, monkeypatch):
     from types import SimpleNamespace
 
     calls = []
@@ -296,7 +296,7 @@ def test_thread_card_sends_to_displayed_turn_and_rejects_session_switch(card, mo
     assert not card._thread_controls.isHidden()
     card._message.setText("check caller")
     card._message.returnPressed.emit()
-    assert calls == [("session", "send", "thread", {"turn_id": "turn", "message": "check caller"})]
+    assert calls == [("session", "send", "thread", {"message": "check caller"})]
     assert not card._message.text()
     monkeypatch.setattr(_session_card_mod, "_current_facade", lambda: (facade, "other"))
     card._message.setText("new message")
@@ -320,18 +320,23 @@ def test_card_theme_controls_and_targeted_reply(card, monkeypatch):
         setTheme(previous)
 
     calls = []
+
     def control(session, action, thread, **arguments):
         calls.append((session, action, thread, arguments))
         if action == "status":
-            return {"questions":[{"event_id":"q1","body":"哪个目录？"},{"event_id":"q2","body":"哪个文件？"}]}
-        return {"answered":arguments["question_id"]}
+            return {"questions": [{"event_id": "q1", "body": "哪个目录？"}, {"event_id": "q2", "body": "哪个文件？"}]}
+        return {"answered": arguments["question_id"]}
 
-    facade = SimpleNamespace(control_thread=control, thread_store=SimpleNamespace(find_turn=lambda *a: {"thread_id":"thread"}))
-    monkeypatch.setattr(_session_card_mod,"_current_facade",lambda:(facade,"parent"))
-    monkeypatch.setattr(_session_card_mod.QInputDialog,"getItem",lambda _w,_title,_label,items,*args: (items[1], True))
-    card.load("turn","explore",[],{"status":"running"})
+    facade = SimpleNamespace(
+        control_thread=control, thread_store=SimpleNamespace(find_turn=lambda *a: {"thread_id": "thread"})
+    )
+    monkeypatch.setattr(_session_card_mod, "_current_facade", lambda: (facade, "parent"))
+    monkeypatch.setattr(
+        _session_card_mod.QInputDialog, "getItem", lambda _w, _title, _label, items, *args: (items[1], True)
+    )
+    card.load("turn", "explore", [], {"status": "running"})
     card._action.setCurrentIndex(card._action.findData("answer"))
     card._message.setText("main.py")
     card._thread_controls.findChild(PrimaryPushButton).click()
-    assert calls[-1] == ("parent","send","thread",{"turn_id":"turn","question_id":"q2","message":"main.py"})
+    assert calls[-1] == ("parent", "send", "thread", {"turn_id": "turn", "question_id": "q2", "message": "main.py"})
     assert not card._message.text()

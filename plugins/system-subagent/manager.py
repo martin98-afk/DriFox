@@ -296,22 +296,18 @@ class SubAgentTaskStore:
 
 def _dispatch_on_manager_thread(method):
     """在窗口管理器所属线程创建、接线并启动 QThread；工具线程只等派发回执。"""
+
     @wraps(method)
     def submit(self, *args, **kwargs):
         if QCoreApplication.instance() is None or QThread.currentThread() == self.thread():
             return method(self, *args, **kwargs)
-        receipt = Future()
-        self._dispatch_requested.emit(receipt, partial(method, self, *args, **kwargs))
         try:
-            return receipt.result(timeout=10)
-        except TimeoutError:
-            if receipt.cancel():
-                error = "窗口未能及时处理子任务派发，请重试"
-                logger.warning(error)
-                if callback := kwargs.get("on_error"):
-                    callback(error)
-                return False
-            return receipt.result()  # 主线程已开始派发，取真实回执，避免重复启动。
+            return self._call_on_manager_thread(partial(method, self, *args, **kwargs))
+        except TimeoutError as exc:
+            logger.warning(str(exc))
+            if callback := kwargs.get("on_error"):
+                callback(str(exc))
+            return False
 
     return submit
 
@@ -600,6 +596,7 @@ class SubAgentManager(QObject):
         pending = store.deliveries(sid)
         if not pending:
             return
+
         # 入队、出现在内存、真正保存到父会话是三个时刻，只有最后一步可确认。
         def received(messages):
             return {m.get("_turn_id") for m in messages if m.get("role") == "user" and m.get("_hook_event")}
@@ -625,8 +622,12 @@ class SubAgentManager(QObject):
                 text += f" [{event['terminal']}]"
             send = self._get_session_send()
             if send:
-                send(text + "\n" + event["body"], expected_session_id=sid, event_id=key,
-                     hook_event="SubAgentFinished" if kind == "final" else "SubAgentMessage")
+                send(
+                    text + "\n" + event["body"],
+                    expected_session_id=sid,
+                    event_id=key,
+                    hook_event="SubAgentFinished" if kind == "final" else "SubAgentMessage",
+                )
             break
 
     def _dispatch_result_injection(
@@ -706,7 +707,9 @@ class SubAgentManager(QObject):
         # 决定（此前空闲态整批攒到末尾，一个 stall 就扣住全部已完成结果）。
         # 单条注入与批次汇总由此解耦，streaming 只决定汇总走哪条通道。
         source_session = getattr(executor, "_task_session_id", "") or archived.get("session_id")
-        if (not self.thread_store or not source_session) and (not source_session or self._active_session_id is None or self._active_session_id() == source_session):
+        if (not self.thread_store or not source_session) and (
+            not source_session or self._active_session_id is None or self._active_session_id() == source_session
+        ):
             self._dispatch_result_injection(task_id, inject_body, success, agent_name, task_description)
 
         # 批次计数与全完成判定
@@ -721,6 +724,16 @@ class SubAgentManager(QObject):
         self._batch_total = 0
         self._batch_completed = 0
         self._batch_task_ids = set()
+
+    def _call_on_manager_thread(self, launch):
+        receipt = Future()
+        self._dispatch_requested.emit(receipt, launch)
+        try:
+            return receipt.result(timeout=10)
+        except TimeoutError:
+            if receipt.cancel():
+                raise TimeoutError("窗口未能及时处理子任务派发，请重试") from None
+            return receipt.result()  # 已开始执行，必须取实际回执，避免重复提交。
 
     @pyqtSlot(object, object)
     def _run_dispatch(self, receipt, launch):
@@ -1025,7 +1038,11 @@ class SubAgentManager(QObject):
     def wait_threads(self, session_id, thread_ids, *, after=0, timeout=10, turn_id=""):
         from PyQt5.QtCore import QCoreApplication, QThread
 
-        if not isinstance(thread_ids, list) or not 1 <= len(thread_ids) <= 64 or not all(isinstance(t, str) and t for t in thread_ids):
+        if (
+            not isinstance(thread_ids, list)
+            or not 1 <= len(thread_ids) <= 64
+            or not all(isinstance(t, str) and t for t in thread_ids)
+        ):
             raise ValueError("请提供 1 至 64 个子线程 ID")
         rows = [self.control_thread(session_id, "status", tid, turn_id=turn_id) for tid in dict.fromkeys(thread_ids)]
         app = QCoreApplication.instance()
@@ -1037,11 +1054,22 @@ class SubAgentManager(QObject):
             rows = [store.lookup(r["session_id"], r["thread_id"], r["turn_id"]) for r in rows]
             events = store.notifications([r["turn_id"] for r in rows], after)
             remaining = deadline - time.monotonic()
-            if events or remaining <= 0 or all(r["status"] not in {"running","paused","stopping"} for r in rows):
+            if events or remaining <= 0 or all(r["status"] not in {"running", "paused", "stopping"} for r in rows):
                 return {"threads": rows, "events": events, "cursor": events[-1]["seq"] if events else after}
             store.wait_change(revision, remaining)
 
-    def control_thread(self, session_id, action, thread_id, *, turn_id="", message="", question_id="", after=0, limit=50, timeout=0):
+    def control_thread(
+        self, session_id, action, thread_id, *, turn_id="", message="", question_id="", after=0, limit=50, timeout=0
+    ):
+        if action == "send" and QCoreApplication.instance() and QThread.currentThread() != self.thread():
+            # 与卡片的点击在同一线程依序解析最新轮次并派发，避免两次发送同时选中旧基线。
+            launch = partial(self.control_thread, session_id, action, thread_id,
+                             turn_id=turn_id, message=message, question_id=question_id)
+            try:
+                return self._call_on_manager_thread(launch)
+            except TimeoutError as exc:
+                raise ValueError(str(exc)) from exc
+
         store = self.thread_store
         if store is None or not session_id:
             raise ValueError("当前会话的子线程存储未就绪")
@@ -1058,13 +1086,26 @@ class SubAgentManager(QObject):
                 inherited = row is not None
         if row is None:
             raise ValueError("当前会话未找到该子线程或轮次，请使用本会话或分支历史中派发工具返回的 thread_id")
+        if action == "send" and not question_id and turn_id:
+            # 显式轮次必须通过上述归属检查。普通消息沿当前会话的线程继续；
+            # 尚未建立本地分支时，只能使用经过来源核验的继承检查点。
+            latest = store.lookup(session_id, local_id if inherited else thread_id)
+            if latest is not None:
+                row = latest
+                thread_id = latest["thread_id"]
+                inherited = False
         run_id = row["turn_id"]
         active = {"running", "paused", "stopping"}
         if action == "wait":
             batch = self.wait_threads(session_id, [thread_id], turn_id=run_id, after=after, timeout=timeout)
             return {**batch["threads"][0], "events": batch["events"], "cursor": batch["cursor"]}
         if action == "status":
-            return {**row, "questions": [q for q in store.questions(run_id) if q["answer"] is None] if row["status"] in {"running", "paused", "interrupted"} else []}
+            return {
+                **row,
+                "questions": [q for q in store.questions(run_id) if q["answer"] is None]
+                if row["status"] in {"running", "paused", "interrupted"}
+                else [],
+            }
         if action == "history":
             return {
                 "thread": row,
@@ -1096,6 +1137,8 @@ class SubAgentManager(QObject):
         if action == "send" and row["status"] in {"running", "paused"}:
             if store.enqueue(run_id, message.strip()):
                 return {"thread_id": thread_id, "turn_id": run_id, "queued": True}
+            # 完成事件已经关闭收件箱时，worker 的下一条 SQL 可能尚未同步终态。
+            store.settle_final(run_id)
             row = store.lookup(session_id, thread_id, run_id)
         executor = self._running_tasks.get(run_id)
         if action in {"pause", "resume", "stop"} and row["status"] in active:
@@ -1138,8 +1181,13 @@ class SubAgentManager(QObject):
                 if q["answer"] is None and row["status"] == "interrupted":
                     raise ValueError(f"请先用 send 回答问题 {q['event_id']}：{q['body']}")
                 if q["answer"] is not None:
-                    history.append({"role":"user", "content":f"之前的问题：{q['body']}\n父会话答复：{q['answer']}",
-                                    "_parent_question_id":q["event_id"]})
+                    history.append(
+                        {
+                            "role": "user",
+                            "content": f"之前的问题：{q['body']}\n父会话答复：{q['answer']}",
+                            "_parent_question_id": q["event_id"],
+                        }
+                    )
         config = self._get_llm_config()
         model = row["model"]
         if model and (config or {}).get("模型名称", (config or {}).get("model")) != model:

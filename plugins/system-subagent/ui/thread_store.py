@@ -75,7 +75,8 @@ class AgentThreadStore:
         self.execute(
             f"INSERT OR IGNORE INTO {self.inbox} (event_id,session_id,thread_id,turn_id,kind,body,terminal) "
             f"SELECT 'final-'||turn_id,session_id,thread_id,turn_id,'final','进程退出，轮次已中断','interrupted' "
-            f"FROM {self.turns} WHERE owner<>? AND status IN ('running','paused','stopping')", (self.owner,)
+            f"FROM {self.turns} WHERE owner<>? AND status IN ('running','paused','stopping')",
+            (self.owner,),
         )
         self.execute(
             f"UPDATE {self.turns} SET status='interrupted' WHERE owner<>? AND status IN ('running','paused','stopping')",
@@ -131,6 +132,11 @@ class AgentThreadStore:
         )
         return rows == 1
 
+    def settle_final(self, turn_id):
+        rows = self.execute(f"SELECT terminal FROM {self.inbox} WHERE event_id=?", ("final-" + turn_id,))
+        if rows:
+            self.status(turn_id, rows[0]["terminal"])
+
     def pending(self, turn_id):
         rows = self.execute(
             f"SELECT seq,payload FROM {self.events} WHERE turn_id=? AND kind='input' "
@@ -145,12 +151,15 @@ class AgentThreadStore:
     def finish(self, turn_id, status, result, *, require_drained=False):
         condition = ""
         if require_drained:
-            condition = (f" AND status IN ('running','paused') AND input_cursor >= "
-                         f"(SELECT COALESCE(MAX(seq),0) FROM {self.events} WHERE turn_id=? AND kind='input')")
+            condition = (
+                f" AND status IN ('running','paused') AND input_cursor >= "
+                f"(SELECT COALESCE(MAX(seq),0) FROM {self.events} WHERE turn_id=? AND kind='input')"
+            )
         rows = self.execute(
             f"INSERT OR IGNORE INTO {self.inbox} (event_id,session_id,thread_id,turn_id,kind,body,terminal) "
             f"SELECT 'final-'||turn_id,session_id,thread_id,turn_id,'final',?,? FROM {self.turns} "
-            f"WHERE turn_id=?{condition}", (str(result or ""), status, turn_id) + ((turn_id,) if condition else ())
+            f"WHERE turn_id=?{condition}",
+            (str(result or ""), status, turn_id) + ((turn_id,) if condition else ()),
         )
         if rows:
             self.status(turn_id, status)
@@ -189,29 +198,46 @@ class AgentThreadStore:
         return self.execute(f"SELECT answer FROM {self.inbox} WHERE event_id=?", (event_id,))[0]["answer"]
 
     def questions(self, turn_id):
-        return self.execute(f"SELECT event_id,body,answer FROM {self.inbox} WHERE turn_id=? AND kind='question' ORDER BY seq", (turn_id,))
+        return self.execute(
+            f"SELECT event_id,body,answer FROM {self.inbox} WHERE turn_id=? AND kind='question' ORDER BY seq",
+            (turn_id,),
+        )
 
     def notifications(self, turn_ids, after):
         markers = ",".join("?" for _ in turn_ids)
         return self.execute(
             f"SELECT seq,event_id,thread_id,turn_id,kind,body,terminal,answer FROM {self.inbox} "
-            f"WHERE turn_id IN ({markers}) AND seq>? ORDER BY seq LIMIT 100", (*turn_ids, after))
+            f"WHERE turn_id IN ({markers}) AND seq>? ORDER BY seq LIMIT 100",
+            (*turn_ids, after),
+        )
 
     def deliveries(self, session_id):
         self.ensure()
-        return self.execute(f"SELECT n.*,t.agent,t.prompt FROM {self.inbox} n JOIN {self.turns} t ON t.turn_id=n.turn_id "
-                            "WHERE n.session_id=? AND n.acknowledged=0 ORDER BY n.seq", (session_id,))
+        return self.execute(
+            f"SELECT n.*,t.agent,t.prompt FROM {self.inbox} n JOIN {self.turns} t ON t.turn_id=n.turn_id "
+            "WHERE n.session_id=? AND n.acknowledged=0 ORDER BY n.seq",
+            (session_id,),
+        )
 
     def claim(self, event_id):
         now = time.time()
-        return self.execute(f"UPDATE {self.inbox} SET lease_owner=?,lease_until=? WHERE event_id=? AND acknowledged=0 "
-                            "AND (lease_owner<>? OR lease_until<=?)", (self.owner, now+15, event_id, self.owner, now)) == 1
+        return (
+            self.execute(
+                f"UPDATE {self.inbox} SET lease_owner=?,lease_until=? WHERE event_id=? AND acknowledged=0 "
+                "AND (lease_owner<>? OR lease_until<=?)",
+                (self.owner, now + 15, event_id, self.owner, now),
+            )
+            == 1
+        )
 
     def hold_live(self, event_id):
         # 当前会话内存里已收到。持久化可能等长工具调用结束；抑制其他窗口重投。
         now = time.time()
-        self.execute(f"UPDATE {self.inbox} SET lease_owner=?,lease_until=? WHERE event_id=? AND acknowledged=0 "
-                     "AND (lease_owner<>? OR lease_until<?)", (self.owner, now+15, event_id, self.owner, now+5))
+        self.execute(
+            f"UPDATE {self.inbox} SET lease_owner=?,lease_until=? WHERE event_id=? AND acknowledged=0 "
+            "AND (lease_owner<>? OR lease_until<?)",
+            (self.owner, now + 15, event_id, self.owner, now + 5),
+        )
 
     def acknowledge(self, event_id):
         self.execute(f"UPDATE {self.inbox} SET acknowledged=1 WHERE event_id=?", (event_id,))

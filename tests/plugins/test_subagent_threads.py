@@ -238,7 +238,7 @@ def test_parent_chat_branch_follows_only_inherited_dispatch(manager, store, monk
     local = sent.content["thread_id"]
     assert local != thread
     assert [m["content"] for m in requests[-1][-3:]] == ["## 子任务\ninitial", "answer 1", "## 子任务\nbranch only"]
-    manager.control_thread("branch", "send", thread, message="continue")
+    manager.control_thread("branch", "send", thread, turn_id=thread, message="continue")
     assert requests[-1][-2]["content"] == "answer 3"
     assert store.lookup("parent", thread)["turn_id"] == after_cut["turn_id"]
     assert store.lookup("branch", local)["source_turn"] == sent.content["turn_id"]
@@ -252,7 +252,7 @@ def test_mail_survives_session_switch_and_restart(store, manager, tmp_path):
     start(store)
     assert store.finish_if_drained("first", "final answer")
     live = SimpleNamespace(session_id="other", messages=[])
-    assert history.save({"session_id":"session", "messages":[]})
+    assert history.save({"session_id": "session", "messages": []})
     sent = []
 
     def send(text, **params):
@@ -274,12 +274,12 @@ def test_mail_survives_session_switch_and_restart(store, manager, tmp_path):
     assert len(sent) == 1
     text, args = sent[0]
     assert "final answer" in text and args["expected_session_id"] == "session"
-    msg = {"role":"user", "_turn_id":args["event_id"], "_hook_event":args["hook_event"], "content":text}
+    msg = {"role": "user", "_turn_id": args["event_id"], "_hook_event": args["hook_event"], "content": text}
     live.messages.append(msg)
     manager.deliver_parent_events()
     assert manager.thread_store.deliveries("session")
     # 消息已保存但还没 ack 就重启，仍然只出现一次。
-    assert history.save({"session_id":"session", "messages":[msg.copy()]})
+    assert history.save({"session_id": "session", "messages": [msg.copy()]})
     manager.thread_store = AgentThreadStore(store.db, "next restart")
     manager.deliver_parent_events()
     assert not manager.thread_store.deliveries("session")
@@ -290,7 +290,7 @@ def test_multi_wait_report_question_and_targeted_answer(store, manager, monkeypa
     from concurrent.futures import ThreadPoolExecutor
 
     start(store)
-    store.start("observer","observer","session","session","","explore","observe","","offline")
+    store.start("observer", "observer", "session", "session", "", "explore", "observe", "", "offline")
     worker = runtime.SubAgentExecutor
     calls = []
     launched = Event()
@@ -299,7 +299,17 @@ def test_multi_wait_report_question_and_targeted_answer(store, manager, monkeypa
         calls.append(deepcopy(msgs))
         if len(calls) == 1:
             assert launched.wait(5)
-            return "", [{"id":"call1","type":"function","function":{"name":"send_parent","arguments":'{"kind":"question","message":"which file?"}'}}], ""
+            return (
+                "",
+                [
+                    {
+                        "id": "call1",
+                        "type": "function",
+                        "function": {"name": "send_parent", "arguments": '{"kind":"question","message":"which file?"}'},
+                    }
+                ],
+                "",
+            )
         return "done", [], ""
 
     # 走实际 worker 工具循环和插件 impl，只替换模型和工具宿主。
@@ -311,11 +321,14 @@ def test_multi_wait_report_question_and_targeted_answer(store, manager, monkeypa
     monkeypatch.setattr(worker, "_make_api_call", respond)
     monkeypatch.setattr(worker, "_check_ui_tool_permission", lambda *args: "allow")
     ref = {}
-    assert manager.execute_task("child","explore","inspect",session_id="session",executor_ref=ref)
+    assert manager.execute_task("child", "explore", "inspect", session_id="session", executor_ref=ref)
     child = ref["executor"]
-    ctx = {"sub_agent_manager":manager,"session_id":"session"}
+    ctx = {"sub_agent_manager": manager, "session_id": "session"}
+
     def wait(after):
-        result = tools._subagent_thread_impl(ctx,action="wait",thread_ids=["child","observer"],after=after,timeout=5)
+        result = tools._subagent_thread_impl(
+            ctx, action="wait", thread_ids=["child", "observer"], after=after, timeout=5
+        )
         assert result.success, result.error
         return result.content
 
@@ -332,19 +345,23 @@ def test_multi_wait_report_question_and_targeted_answer(store, manager, monkeypa
             assert question["kind"] == "question" and question["thread_id"] == "child"
             assert not child.wait(40)
             with pytest.raises(ValueError):
-                manager.control_thread("session","send","observer",question_id=question["event_id"],message="wrong")
+                manager.control_thread("session", "send", "observer", question_id=question["event_id"], message="wrong")
             with pytest.raises(ValueError):
-                manager.control_thread("other","send","child",question_id=question["event_id"],message="wrong")
+                manager.control_thread("other", "send", "child", question_id=question["event_id"], message="wrong")
             future = pool.submit(wait, result["cursor"])
             store.finish_if_drained("observer", "other result")
             assert future.result(5)["events"][0]["body"] == "other result"
-            answered = tools._subagent_thread_impl(ctx,action="send",thread_id="child",question_id=question["event_id"],message="main.py")
+            answered = tools._subagent_thread_impl(
+                ctx, action="send", thread_id="child", question_id=question["event_id"], message="main.py"
+            )
             assert answered.success, answered.error
             assert child.wait(5000)
             assert calls[-1][-1]["content"] == "main.py"
-            assert store.lookup("session","child")["status"] == "finished"
+            assert store.lookup("session", "child")["status"] == "finished"
             with pytest.raises(ValueError):
-                manager.control_thread("session","send","child",question_id=question["event_id"],message="duplicate")
+                manager.control_thread(
+                    "session", "send", "child", question_id=question["event_id"], message="duplicate"
+                )
     finally:
         launched.set()
         child.cancel()
@@ -360,24 +377,28 @@ def test_busy_delivery_checks_session_and_deduplicates_on_consume(monkeypatch):
     host = SimpleNamespace(_window_id="w", backend=backend)
     monkeypatch.setattr(ui_core, "_live_session", lambda wid, sid: host if (wid, sid) == ("w", "A") else None)
     send = ui_core._session_control(host)["send"]
-    kwargs = {"hook_event":"SubAgentMessage","event_id":"report-1","expected_session_id":"A"}
+    kwargs = {"hook_event": "SubAgentMessage", "event_id": "report-1", "expected_session_id": "A"}
     assert send("progress", **kwargs)
     assert send("progress", **kwargs)
-    assert not send("progress", **{**kwargs, "expected_session_id":"B"})
+    assert not send("progress", **{**kwargs, "expected_session_id": "B"})
     messages = [backend._hook_message_queue.get_nowait() for _ in range(2)]
     visible = []
-    worker = SimpleNamespace(session_id="B", messages=visible, _live_session_messages=visible, _append_to_api_cache=lambda msgs: None)
-    OpenAIChatWorker._append_injected_messages(worker,messages)
+    worker = SimpleNamespace(
+        session_id="B", messages=visible, _live_session_messages=visible, _append_to_api_cache=lambda msgs: None
+    )
+    OpenAIChatWorker._append_injected_messages(worker, messages)
     assert not visible
     worker.session_id = "A"
-    OpenAIChatWorker._append_injected_messages(worker,messages)
-    OpenAIChatWorker._append_injected_messages(worker,messages)
-    assert visible == [{"role":"user","_turn_id":"report-1","_hook_event":"SubAgentMessage","content":"progress"}]
+    OpenAIChatWorker._append_injected_messages(worker, messages)
+    OpenAIChatWorker._append_injected_messages(worker, messages)
+    assert visible == [
+        {"role": "user", "_turn_id": "report-1", "_hook_event": "SubAgentMessage", "content": "progress"}
+    ]
 
 
 def test_lost_queue_replayed_after_restart(store, manager):
     start(store)
-    message = store.publish("first","report","progress")
+    message = store.publish("first", "report", "progress")
     manager._current_session = lambda: SimpleNamespace(session_id="session", messages=[])
     manager._session_storage = lambda: {}
     delivered = []
@@ -388,8 +409,8 @@ def test_lost_queue_replayed_after_restart(store, manager):
     manager.thread_store = AgentThreadStore(store.db, "another process")
     manager.deliver_parent_events()
     assert delivered == [message, message]
-    assert manager.thread_store.lookup("session","first")["status"] == "interrupted"
-    assert manager.thread_store.notifications(["first"],0)[-1]["terminal"] == "interrupted"
+    assert manager.thread_store.lookup("session", "first")["status"] == "interrupted"
+    assert manager.thread_store.notifications(["first"], 0)[-1]["terminal"] == "interrupted"
 
 
 def test_parent_tool_registration_and_worker_only_context(monkeypatch):
@@ -402,29 +423,34 @@ def test_parent_tool_registration_and_worker_only_context(monkeypatch):
     tools.register(_PluginRegistryProxy(registry, "system-subagent"))
     sender = registry.get("send_parent")
     executor = ToolExecutor()
-    assert not executor._execute_registered_tool(sender, {"message":"test"}, "parent")().success
-    context = {"is_subagent_call":True, "parent_messenger":lambda kind, body: (kind, body)}
-    assert executor._execute_registered_tool(sender, {"message":"test"}, "session", context)().content == ("report","test")
+    assert not executor._execute_registered_tool(sender, {"message": "test"}, "parent")().success
+    context = {"is_subagent_call": True, "parent_messenger": lambda kind, body: (kind, body)}
+    assert executor._execute_registered_tool(sender, {"message": "test"}, "session", context)().content == (
+        "report",
+        "test",
+    )
 
 
 def test_restart_answer_resumes_checkpoint_and_does_not_reanswer(store, manager, monkeypatch):
     start(store)
-    store.checkpoint("first", [{"role":"user","content":"read directory"}])
-    question = store.publish("first","question","which file?")
-    manager.thread_store = AgentThreadStore(store.db,"new process")
+    store.checkpoint("first", [{"role": "user", "content": "read directory"}])
+    question = store.publish("first", "question", "which file?")
+    manager.thread_store = AgentThreadStore(store.db, "new process")
     worker = runtime.SubAgentExecutor
-    monkeypatch.setattr(worker,"start",worker.run)
+    monkeypatch.setattr(worker, "start", worker.run)
     requests = []
+
     def respond(self, messages, *args):
         requests.append(deepcopy(messages))
         return "done", [], ""
-    monkeypatch.setattr(worker,"_make_api_call",respond)
+
+    monkeypatch.setattr(worker, "_make_api_call", respond)
     manager._tool_executor.get_workdir = lambda: ""
-    manager._model_config_for = lambda name: {"model":name}
-    result = manager.control_thread("session","send","first",question_id=question,message="main.py")
+    manager._model_config_for = lambda name: {"model": name}
+    result = manager.control_thread("session", "send", "first", question_id=question, message="main.py")
     assert result["answered"] == question and result["thread_id"] == "first"
     assert result["turn_id"] != "first"
-    assert manager.control_thread("session","status","first")["status"] == "finished"
+    assert manager.control_thread("session", "status", "first")["status"] == "finished"
     assert requests[0][0]["content"] == "read directory"
     assert "main.py" in requests[0][1]["content"]
 
@@ -438,15 +464,19 @@ def test_dispatch_from_parallel_tool_owns_worker_on_ui_thread(manager, monkeypat
     worker = runtime.SubAgentExecutor
     constructed = []
     original = worker.__init__
+
     def init(self, *args, **kwargs):
         constructed.append(QThread.currentThread())
         original(self, *args, **kwargs)
+
     monkeypatch.setattr(worker, "__init__", init)
     monkeypatch.setattr(worker, "_make_api_call", lambda *args: ("done", [], ""))
     ref = {}
     loop = QEventLoop()
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="tool_parallel") as pool:
-        pending = pool.submit(manager.execute_task, "parallel", "explore", "inspect", session_id="session", executor_ref=ref)
+        pending = pool.submit(
+            manager.execute_task, "parallel", "explore", "inspect", session_id="session", executor_ref=ref
+        )
         timer = QTimer()
         timer.timeout.connect(lambda: loop.quit() if pending.done() else None)
         timer.start(5)
@@ -455,9 +485,76 @@ def test_dispatch_from_parallel_tool_owns_worker_on_ui_thread(manager, monkeypat
         timer.stop()
         assert pending.result(timeout=1)
     assert constructed == [app.thread()]
-    assert manager.thread_store.lookup("session","parallel")
+    assert manager.thread_store.lookup("session", "parallel")
     child = ref["executor"]
     from PyQt5 import sip
+
     if not sip.isdeleted(child):
         assert child.wait(3000)
     assert manager.thread_store.lookup("session","parallel")["status"] == "finished"
+
+
+def test_send_from_older_turn_after_tool_followup(manager, store, monkeypatch):
+    worker = runtime.SubAgentExecutor
+    requests = []
+    monkeypatch.setattr(worker, "start", worker.run)
+
+    def respond(self, messages, *args):
+        requests.append([m["content"] for m in messages])
+        return f"answer {len(requests)}", [], ""
+
+    monkeypatch.setattr(worker, "_make_api_call", respond)
+    assert manager.execute_task("original", "explore", "start", session_id="session")
+    later = manager.control_thread("session", "send", "original", message="from parent")
+    reply = manager.control_thread("session", "send", "original", turn_id="original", message="from card")
+    assert store.lookup("session", "original", reply["turn_id"])["source_turn"] == later["turn_id"]
+    assert requests[-1][-3:] == ["## 子任务\nfrom parent", "answer 2", "## 子任务\nfrom card"]
+    with pytest.raises(ValueError):
+        manager.control_thread("session", "send", "original", turn_id="unknown", message="invalid")
+
+
+def test_card_and_parallel_tool_send_share_active_turn(manager, store, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from PyQt5.QtCore import QEventLoop, QTimer
+    from PyQt5.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    start(store)
+    store.checkpoint("first", [{"role":"user","content":"initial"}, {"role":"assistant","content":"done"}])
+    store.finish_if_drained("first", "done")
+    manager._tool_executor.get_workdir = lambda: ""
+    manager._model_config_for = lambda model: {"model": model}
+    # 捕获确实创建的执行器；保持这一轮运行，以便核对并发输入的投递位置。
+    launched = []
+    monkeypatch.setattr(runtime.SubAgentExecutor, "start", lambda self: launched.append(self.task_id))
+    receipt = manager.control_thread("session", "send", "first", message="first follow-up")
+    ctx = {"sub_agent_manager": manager, "session_id": "session"}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        other = pool.submit(tools._subagent_thread_impl, ctx, action="send", thread_id="first", message="from tool")
+        card = manager.control_thread("session", "send", "first", turn_id="first", message="from old card")
+        loop = QEventLoop()
+        timer = QTimer()
+        timer.timeout.connect(lambda: loop.quit() if other.done() else None)
+        timer.start(5)
+        QTimer.singleShot(2000, loop.quit)
+        loop.exec_()
+        timer.stop()
+        result = other.result(timeout=1)
+    assert app and result.success and result.content["queued"] and card["queued"]
+    assert launched == [receipt["turn_id"]] == [result.content["turn_id"]] == [card["turn_id"]]
+    assert [m["content"] for m in store.pending(card["turn_id"])[0]] == ["from old card", "from tool"]
+
+
+def test_send_at_completion_boundary(manager, store, monkeypatch):
+    start(store)
+    store.checkpoint("first", [{"role":"user","content":"initial"}, {"role":"assistant","content":"done"}])
+    # 最终事件先落库，模拟 worker 尚未发布 finished 状态的一瞬间。
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "status", lambda *args: None)
+        assert store.finish_if_drained("first","done")
+    manager._tool_executor.get_workdir = lambda: ""
+    manager._model_config_for = lambda model: {"model":model}
+    monkeypatch.setattr(runtime.SubAgentExecutor, "start", lambda self: None)
+    sent = manager.control_thread("session","send","first",message="more")
+    assert store.lookup("session","first","first")["status"] == "finished"
+    assert store.lookup("session","first",sent["turn_id"])["source_turn"] == "first"

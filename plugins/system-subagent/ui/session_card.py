@@ -197,7 +197,7 @@ class SubAgentSessionCard(BaseSettingsCard):
             if not facade or session_id != self._bound_session_id:
                 raise ValueError("请在该任务所属的会话中操作")
             message = self._message.text().strip() if self._message.isEnabled() else ""
-            extra = {}
+            extra = {} if action == "send" else {"turn_id": self._task_id}
             if action == "answer":
                 status = facade.control_thread(session_id, "status", self._thread_id, turn_id=self._task_id)
                 questions = status["questions"]
@@ -210,7 +210,7 @@ class SubAgentSessionCard(BaseSettingsCard):
                 extra["question_id"] = questions[labels.index(selected)]["event_id"]
                 action = "send"
             response = facade.control_thread(
-                session_id, action, self._thread_id, turn_id=self._task_id, message=message, **extra
+                session_id, action, self._thread_id, message=message, **extra
             )
             if response.get("task_ids"):
                 facade.show_session(response["turn_id"], self._agent_name)

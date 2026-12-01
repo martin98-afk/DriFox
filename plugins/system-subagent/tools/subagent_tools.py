@@ -173,9 +173,15 @@ def _subagent_thread_impl(tool_ctx, **kwargs):
         return ToolResult(False, error="子智能体管理器未初始化")
     try:
         if kwargs.get("action") == "wait" and "thread_ids" in kwargs:
-            return ToolResult(True, content=manager.wait_threads(
-                tool_ctx.get("session_id"), kwargs["thread_ids"], after=int(kwargs.get("after", 0)),
-                timeout=int(kwargs.get("timeout", 10))))
+            return ToolResult(
+                True,
+                content=manager.wait_threads(
+                    tool_ctx.get("session_id"),
+                    kwargs["thread_ids"],
+                    after=int(kwargs.get("after", 0)),
+                    timeout=int(kwargs.get("timeout", 10)),
+                ),
+            )
         result = manager.control_thread(
             tool_ctx.get("session_id"),
             kwargs["action"],
@@ -290,12 +296,27 @@ def register(registry):
     )
     registry.register(
         "send_parent",
-        {"type":"function", "function":{"name":"send_parent",
-         "description":"向派发任务的主智能体汇报。kind=question 会在本批工具结束后等待对方回答。",
-         "parameters":{"type":"object","properties":{"message":{"type":"string"},
-         "kind":{"type":"string","enum":["report","question"]}},"required":["message"]}}},
-        impl=_send_parent_impl, danger="safe", icon="设置-subagent", cn_name="联系主智能体",
-        group="协作通信", description="汇报进展或向主智能体提问",
+        {
+            "type": "function",
+            "function": {
+                "name": "send_parent",
+                "description": "向派发任务的主智能体汇报。kind=question 会在本批工具结束后等待对方回答。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "message": {"type": "string"},
+                        "kind": {"type": "string", "enum": ["report", "question"]},
+                    },
+                    "required": ["message"],
+                },
+            },
+        },
+        impl=_send_parent_impl,
+        danger="safe",
+        icon="设置-subagent",
+        cn_name="联系主智能体",
+        group="协作通信",
+        description="汇报进展或向主智能体提问",
     )
     registry.register(
         "subagent_thread",
@@ -311,10 +332,14 @@ def register(registry):
                             "type": "string",
                             "enum": ["status", "history", "wait", "send", "pause", "resume", "stop", "retry", "fork"],
                         },
-                        "thread_id": {"type": "string", "description":"除多线程 wait 外必填"},
-                        "thread_ids": {"type":"array","items":{"type":"string"},"description":"wait 同时等待这些线程，返回最先到达的父会话事件；after 为上次 cursor"},
-                        "question_id":{"type":"string","description":"send 回答指定问题时传入该问题的 event_id"},
-                        "turn_id": {"type": "string", "description": "选择历史轮次，默认最新轮次"},
+                        "thread_id": {"type": "string", "description": "除多线程 wait 外必填"},
+                        "thread_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "wait 同时等待这些线程，返回最先到达的父会话事件；after 为上次 cursor",
+                        },
+                        "question_id": {"type": "string", "description": "send 回答指定问题时传入该问题的 event_id"},
+                        "turn_id": {"type": "string", "description": "普通 send 跟随线程最新轮次。答复指定问题或从历史轮次 fork 时可指定原 turn_id。"},
                         "message": {"type": "string", "description": "追问或分叉时的任务"},
                         "after": {"type": "integer", "description": "history 上一页末尾的 seq"},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 200},
