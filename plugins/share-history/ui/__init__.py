@@ -1,23 +1,11 @@
 # -*- coding: utf-8 -*-
 """share-history UI 组件入口"""
 
-import sys
-
 from loguru import logger
 
 
 def register_ui(registry):
-    """注册 share-history 的 UI 组件
-
-    热重载兼容：
-    清理 sys.modules 中残留的子模块缓存。
-    """
-    # 清理旧子模块缓存（避免热重载时 Python 用旧 sys.modules 缓存）
-    prefix = "ui_plugin_share_history."
-    stale = [k for k in sys.modules if k.startswith(prefix)]
-    for k in stale:
-        del sys.modules[k]
-
+    from . import db, sync
     from .cards import ShareHistoryCard
 
     registry.register_workbench_tab(
@@ -27,4 +15,8 @@ def register_ui(registry):
         widget_class=ShareHistoryCard,
         metadata={"order_hint": 20},
     )
+    # 旧宿主自行写入与同步历史，插件只注册工作台，避免导出产生重复记录。
+    if hasattr(registry, "register_sync_file"):
+        registry.register_sync_file("share-history", "share_records", sync)
+        registry.subscribe_event("share-history", "share.exported", lambda event: db.insert_record(**event))
     logger.info("[share-history] UI components registered")

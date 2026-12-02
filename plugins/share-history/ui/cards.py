@@ -38,6 +38,7 @@ from PyQt5.QtWidgets import (
 )
 from loguru import logger
 from qfluentwidgets import (
+    FluentIcon,
     FluentLabelBase,
     IconWidget,
     InfoBar,
@@ -45,25 +46,8 @@ from qfluentwidgets import (
     TransparentToolButton,
     isDarkTheme,
 )
-from qfluentwidgets import FluentIcon
-from app.plugins.sdk import caps_for
 
-from .db import clear_all_records, delete_record, get_records, records_signature, update_record_file_path
-
-icons = caps_for("ui.icons", plugin="share-history", surface="ui") or FluentIcon
-
-
-def _share_dir() -> Path:
-    """获取分享根目录（不依赖外部模块）"""
-    import sys as _sys
-
-    if not hasattr(_sys, "_MEIPASS") and not getattr(_sys, "frozen", False):
-        base = Path(".drifox")
-    elif _sys.platform == "darwin":
-        base = Path.home() / "Library" / "Application Support" / "Drifox" / ".drifox"
-    else:
-        base = Path.home() / ".drifox"
-    return base / "share"
+from .db import clear_all_records, delete_record, get_records, get_share_dir, records_signature, update_record_file_path
 
 
 # ════════════════════════════════════════════════════════════
@@ -119,8 +103,8 @@ _DEFAULT_THEME: Dict[str, Any] = {
 # ════════════════════════════════════════════════════════════
 
 # 类型图标（矢量图标，随主题动态取色）
-_TYPE_ICONS = {"session": icons.CHAT, "project": icons.ZIP_FOLDER}
-_TYPE_ICON_FALLBACK = icons.DOCUMENT
+_TYPE_ICONS = {"session": FluentIcon.CHAT, "project": FluentIcon.ZIP_FOLDER}
+_TYPE_ICON_FALLBACK = FluentIcon.DOCUMENT
 _TYPE_LABELS = {"session": "会话", "project": "项目"}
 
 
@@ -302,25 +286,25 @@ class _RecordItem(QFrame):
         has_url = bool(upload_url)
 
         if has_file:
-            self._open_btn = QPushButton(icons.FOLDER.icon(), "打开", self)
+            self._open_btn = QPushButton(FluentIcon.FOLDER.icon(), "打开", self)
             self._open_btn.setFixedHeight(26)
             self._open_btn.setCursor(Qt.PointingHandCursor)
             self._open_btn.clicked.connect(lambda: self._open_file(self._record.get("file_path", "")))
             row.addWidget(self._open_btn)
         elif has_url:
-            self._download_btn = QPushButton(icons.DOWNLOAD.icon(), "下载", self)
+            self._download_btn = QPushButton(FluentIcon.DOWNLOAD.icon(), "下载", self)
             self._download_btn.setFixedHeight(26)
             self._download_btn.setCursor(Qt.PointingHandCursor)
             self._download_btn.clicked.connect(lambda: self._download_file(upload_url))
             row.addWidget(self._download_btn)
         else:
-            self._missing_btn = QPushButton(icons.DOCUMENT.icon(), "文件缺失", self)
+            self._missing_btn = QPushButton(FluentIcon.DOCUMENT.icon(), "文件缺失", self)
             self._missing_btn.setFixedHeight(26)
             self._missing_btn.setEnabled(False)
             row.addWidget(self._missing_btn)
 
         if has_url:
-            self._copy_btn = QPushButton(icons.LINK.icon(), "复制链接", self)
+            self._copy_btn = QPushButton(FluentIcon.LINK.icon(), "复制链接", self)
             self._copy_btn.setFixedHeight(26)
             self._copy_btn.setCursor(Qt.PointingHandCursor)
             self._copy_btn.clicked.connect(lambda: self._copy_link(upload_url))
@@ -328,7 +312,7 @@ class _RecordItem(QFrame):
 
         # 删除按钮：普通 QToolButton（Fluent 版每次构造 ~0.55ms，行多时是主成本）
         self._delete_btn = QToolButton(self)
-        self._delete_btn.setIcon(icons.DELETE.icon())
+        self._delete_btn.setIcon(FluentIcon.DELETE.icon())
         self._delete_btn.setIconSize(QSize(16, 16))
         self._delete_btn.setFixedSize(32, 26)
         self._delete_btn.setCursor(Qt.PointingHandCursor)
@@ -363,11 +347,11 @@ class _RecordItem(QFrame):
         # 图标：Fluent 图标按当前主题取色，普通 QPushButton/QToolButton 不会自动
         # 跟随主题刷新，主题变更时在这里重设（构造时也会走一次）。
         for btn, icon in (
-            (self._open_btn, icons.FOLDER),
-            (self._download_btn, icons.DOWNLOAD),
-            (self._missing_btn, icons.DOCUMENT),
-            (self._copy_btn, icons.LINK),
-            (self._delete_btn, icons.DELETE),
+            (self._open_btn, FluentIcon.FOLDER),
+            (self._download_btn, FluentIcon.DOWNLOAD),
+            (self._missing_btn, FluentIcon.DOCUMENT),
+            (self._copy_btn, FluentIcon.LINK),
+            (self._delete_btn, FluentIcon.DELETE),
         ):
             if btn is not None:
                 btn.setIcon(icon.icon())
@@ -543,7 +527,7 @@ class _RecordItem(QFrame):
         safe_title = "".join(c for c in title if c not in r'<>:"/\|?*').rstrip(". ") or "download"
 
         # 确定保存目录
-        share_dir = _share_dir()
+        share_dir = get_share_dir()
         if rtype == "session":
             save_dir = share_dir / "sessions"
         else:
@@ -902,13 +886,13 @@ class ShareHistoryCard(QWidget):
         hly.addStretch(1)
 
         # 清空按钮
-        self._clear_btn = TransparentToolButton(icons.DELETE, header)
+        self._clear_btn = TransparentToolButton(FluentIcon.DELETE, header)
         self._clear_btn.setToolTip("清空全部记录")
         self._clear_btn.clicked.connect(self._on_clear_all)
         hly.addWidget(self._clear_btn)
 
         # 刷新按钮
-        self._refresh_btn = TransparentToolButton(icons.SYNC, header)
+        self._refresh_btn = TransparentToolButton(FluentIcon.SYNC, header)
         self._refresh_btn.setToolTip("刷新")
         self._refresh_btn.clicked.connect(self._load_records)
         hly.addWidget(self._refresh_btn)
@@ -923,7 +907,7 @@ class ShareHistoryCard(QWidget):
         layout.setContentsMargins(12, 4, 12, 2)
         layout.setSpacing(6)
 
-        self._search_icon = IconWidget(icons.SEARCH, container)
+        self._search_icon = IconWidget(FluentIcon.SEARCH, container)
         self._search_icon.setFixedSize(16, 16)
         layout.addWidget(self._search_icon)
 

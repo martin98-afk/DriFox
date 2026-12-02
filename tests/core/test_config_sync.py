@@ -80,10 +80,10 @@ def reset_sync_service(tmp_path):
     svc._owner = ""
     svc._config_dirty = False
     svc._custom_dirty = False
-    svc._records_dirty = False
+    svc._ext_dirty = {}
     svc._config_remote_sha = None
     svc._custom_remote_sha = None
-    svc._records_remote_sha = None
+    svc._ext_remote_sha = {}
     svc._initial_sync_completed = False
     svc._suppress_until = 0.0
     svc._suppress_retry_scheduled = False
@@ -293,8 +293,6 @@ class TestDoUpload:
         svc._config_path.read_bytes.return_value = b"config_data"
         svc._user_custom_path = MagicMock()
         svc._user_custom_path.exists.return_value = False  # 跳过 user-custom
-        svc._records_path = MagicMock()
-        svc._records_path.exists.return_value = False  # 跳过 share_records
         svc._upload_lock = threading.Lock()
         return svc
 
@@ -320,7 +318,7 @@ class TestDoUpload:
         """没有脏标记 → 跳过上传"""
         svc._config_dirty = False
         svc._custom_dirty = False
-        svc._records_dirty = False
+        svc._ext_dirty = {}
         with patch.object(svc, "_sync_token", return_value=True):
             assert svc._do_upload() is True  # 跳过但返回 True
 
@@ -336,7 +334,7 @@ class TestDoUpload:
                 svc._do_upload()
                 assert svc._config_dirty is False
                 assert svc._custom_dirty is False
-                assert svc._records_dirty is False
+                assert not any(svc._ext_dirty.values())
 
     def test_acquires_lock(self, svc):
         """同时只有一个上传线程能获取锁"""
@@ -348,7 +346,7 @@ class TestDoUpload:
     def test_uploads_app_config_only(self, svc):
         """只上传有脏标记的项"""
         svc._custom_dirty = False
-        svc._records_dirty = False
+        svc._ext_dirty = {}
         with patch.object(svc, "_sync_token", return_value=True):
             with patch.object(svc, "_upload_unit", return_value=True) as mock_upload:
                 svc._do_upload()
@@ -371,10 +369,8 @@ class TestDoDownload:
         svc._token = "valid_token"
         svc._owner = "test_user"
         svc._config_path = MagicMock()
-        svc._records_path = MagicMock()
         svc._user_custom_path = MagicMock()
         svc._user_custom_path.exists.return_value = False
-        svc._records_path.parent.exists.return_value = False
         svc._sha_cache_path = MagicMock()
         # 默认 httpx mock
         svc._debounce_timer = MagicMock(spec=QTimer)
@@ -391,6 +387,7 @@ class TestDoDownload:
             mock_client.get.side_effect = [
                 make_httpx_response(200, {"sha": "remote_sha_123"}),  # SHA 检查
                 make_gitee_file_response("new_config_data", sha="remote_sha_123"),  # 下载
+                make_httpx_response(404),  # 自定义插件
             ]
 
             with patch.object(svc, "_sync_token", return_value=True):
@@ -478,17 +475,14 @@ class TestInitialSync:
     """_initial_sync 初始同步逻辑"""
 
     @pytest.fixture
-    def svc(self, reset_sync_service):
+    def svc(self, reset_sync_service, tmp_path):
         svc = reset_sync_service
         svc._token = "valid_token"
         svc._owner = "test_user"
-        svc._config_path = MagicMock()
-        svc._config_path.exists.return_value = True
-        svc._config_path.read_bytes.return_value = b"local_config"
+        svc._config_path = tmp_path / "app.config"
+        svc._config_path.write_text("{}")
         svc._user_custom_path = MagicMock()
         svc._user_custom_path.exists.return_value = False
-        svc._records_path = MagicMock()
-        svc._records_path.exists.return_value = False
         svc._sha_cache_path = MagicMock()
         svc._debounce_timer = MagicMock(spec=QTimer)
         svc._upload_lock = threading.Lock()
@@ -504,7 +498,9 @@ class TestInitialSync:
             mock_client.get.side_effect = [
                 make_httpx_response(200, {"content": "abc", "sha": "s1"}),  # check_remote
                 make_httpx_response(200, {"sha": "s1"}),  # SHA check
-                make_gitee_file_response("remote_data", sha="s1"),  # download
+                make_gitee_file_response("{}", sha="s1"),  # download
+                make_httpx_response(404),
+                make_httpx_response(404),
             ]
 
             with patch("pathlib.Path.write_bytes"):
@@ -555,7 +551,7 @@ class TestInitialSync:
                 make_httpx_response(500),  # download fails
             ]
 
-            # 下载失败 → 降级 _refresh_local_and_upload（路径 B），本地刷新也失败 → 不标记完成
+            # 下载失败 → 降级 _refresh_for_initial_sync（路径 B），本地刷新也失败 → 不标记完成
             with patch(
                 "app.core.auth.gitee.GiteeOAuthBackend._ensure_valid_token",
                 return_value=(None, "network timeout"),
@@ -617,7 +613,7 @@ class TestInitialSync:
 
         修复前：401 被当网络异常 → syncDone(False,"网络异常，无法同步")
         不含"已失效" → T2a/T2b 关键词过滤拦截 → UI 静默无提示。
-        修复后：走 _refresh_local_and_upload 既有失效分支，
+        修复后：走 _refresh_for_initial_sync 既有失效分支，
         TOKEN_REVOKED → 清绑 + "Gitee token 已失效，请重新绑定"。
         """
         from app.core.sync.config_sync import Settings
@@ -639,7 +635,7 @@ class TestInitialSync:
             # 首页 _check_remote → 401（token 失效）
             mock_client.get.return_value = make_httpx_response(401, text="Unauthorized")
 
-            # 刷新失败：_sync_token 返回 False，_refresh_local_and_upload 内部
+            # 刷新失败：_sync_token 返回 False，_refresh_for_initial_sync 内部
             # _ensure_valid_token 返回 TOKEN_REVOKED → 先尝试云端恢复，恢复失败 → 清绑分支
             with (
                 patch.object(svc, "_sync_token", return_value=False),
@@ -677,7 +673,9 @@ class TestInitialSync:
                 make_httpx_response(401),  # 首页检查：token 失效
                 make_httpx_response(200, {"content": "abc", "sha": "s1"}),  # 重试检查成功
                 make_httpx_response(200, {"sha": "s1"}),  # SHA check
-                make_gitee_file_response("remote_data", sha="s1"),  # download
+                make_gitee_file_response("{}", sha="s1"),  # download
+                make_httpx_response(404),
+                make_httpx_response(404),
             ]
 
             with (
@@ -792,7 +790,7 @@ class TestSuppressionWindow:
         svc._suppress_until = time.time() - 1.0
         svc._config_dirty = False
         svc._custom_dirty = False
-        svc._records_dirty = False
+        svc._ext_dirty = {}
 
         svc._on_config_changed_main()
         assert svc._debounce_timer.start.called is False
@@ -832,15 +830,12 @@ class TestReBinding:
     """重新绑定场景安全"""
 
     @pytest.fixture
-    def svc(self, reset_sync_service):
+    def svc(self, reset_sync_service, tmp_path):
         svc = reset_sync_service
-        svc._config_path = MagicMock()
-        svc._config_path.exists.return_value = True
-        svc._config_path.read_bytes.return_value = b"local_config"
+        svc._config_path = tmp_path / "app.config"
+        svc._config_path.write_text("{}")
         svc._user_custom_path = MagicMock()
         svc._user_custom_path.exists.return_value = False
-        svc._records_path = MagicMock()
-        svc._records_path.exists.return_value = False
         svc._sha_cache_path = MagicMock()
         svc._debounce_timer = MagicMock(spec=QTimer)
         svc._upload_lock = threading.Lock()
@@ -856,13 +851,13 @@ class TestReBinding:
         """disable() 清除 SHA 缓存"""
         svc._config_remote_sha = "cached_sha"
         svc._custom_remote_sha = "custom_sha"
-        svc._records_remote_sha = "records_sha"
+        svc._ext_remote_sha["file:share_records"] = "records_sha"
         svc._sha_cache_path.exists.return_value = True
 
         svc.disable()
         assert svc._config_remote_sha is None
         assert svc._custom_remote_sha is None
-        assert svc._records_remote_sha is None
+        assert not svc._ext_remote_sha
 
     def test_disable_clears_initial_sync_flag(self, svc):
         """disable() 重置 _initial_sync_completed"""
@@ -883,7 +878,9 @@ class TestReBinding:
             mock_client.get.side_effect = [
                 make_httpx_response(200, {"content": "abc", "sha": "s1"}),  # check_remote
                 make_httpx_response(200, {"sha": "s1"}),  # SHA check
-                make_gitee_file_response("remote_data", sha="s1"),  # download
+                make_gitee_file_response("{}", sha="s1"),  # download
+                make_httpx_response(404),
+                make_httpx_response(404),
             ]
 
             with patch.object(svc, "_sync_token", return_value=True):
@@ -984,10 +981,10 @@ class TestFileTransfer:
         svc._owner = "test_user"
         return svc
 
-    def test_upload_file_post_new(self, svc):
+    def test_upload_file_post_new(self, svc, tmp_path):
         """新文件（无 SHA）→ POST"""
-        local_path = MagicMock()
-        local_path.read_bytes.return_value = b"hello"
+        local_path = tmp_path / "app.config"
+        local_path.write_text('{"UI": {}}')
 
         with patch("httpx.Client") as mock_client_cls:
             mock_client = MagicMock()
@@ -1001,10 +998,10 @@ class TestFileTransfer:
             assert result is True
             assert svc._config_remote_sha == "new_sha"
 
-    def test_upload_file_put_existing(self, svc):
+    def test_upload_file_put_existing(self, svc, tmp_path):
         """已有文件（有 SHA）→ PUT"""
-        local_path = MagicMock()
-        local_path.read_bytes.return_value = b"hello"
+        local_path = tmp_path / "app.config"
+        local_path.write_text('{"UI": {}}')
 
         with patch("httpx.Client") as mock_client_cls:
             mock_client = MagicMock()
@@ -1067,7 +1064,7 @@ class TestShaCache:
         svc._sha_cache_path = tmp_path / ".sync_shas.json"
         svc._config_remote_sha = "abc123"
         svc._custom_remote_sha = "def456"
-        svc._records_remote_sha = "ghi789"
+        svc._ext_remote_sha["file:share_records"] = "ghi789"
 
         svc._save_sha_cache()
         assert svc._sha_cache_path.exists()
@@ -1075,25 +1072,25 @@ class TestShaCache:
         # 新建实例加载（模拟重启）
         svc._config_remote_sha = None
         svc._custom_remote_sha = None
-        svc._records_remote_sha = None
+        svc._ext_remote_sha = {}
         svc._load_sha_cache()
 
         assert svc._config_remote_sha == "abc123"
         assert svc._custom_remote_sha == "def456"
-        assert svc._records_remote_sha == "ghi789"
+        assert svc._ext_remote_sha["file:share_records"] == "ghi789"
 
     def test_sha_cache_skip_when_all_none(self, svc, tmp_path):
         """所有 SHA 为 None 时写入空对象"""
         svc._sha_cache_path = tmp_path / ".sync_shas.json"
         svc._config_remote_sha = None
         svc._custom_remote_sha = None
-        svc._records_remote_sha = None
+        svc._ext_remote_sha = {}
 
         svc._save_sha_cache()
         data = json.loads(svc._sha_cache_path.read_text(encoding="utf-8"))
         assert data.get("config_sha") is None
         assert data.get("custom_sha") is None
-        assert data.get("records_sha") is None
+        assert not data.get("ext_shas")
 
     def test_exit_keeps_state_on_disk(self, svc, tmp_path):
         """进程退出走 disable(clear_state=False)：SHA 缓存与合并基准留在磁盘
@@ -1877,7 +1874,6 @@ class TestDirtyRetryScheduling:
         svc._state = "idle"
         svc._config_dirty = False
         svc._custom_dirty = False
-        svc._records_dirty = False
         svc._ext_dirty = {}
         svc._upload_retry_failures = 3
         svc._fire_upload_retry()

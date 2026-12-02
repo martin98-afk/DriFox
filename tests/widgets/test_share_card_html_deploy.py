@@ -69,7 +69,7 @@ def test_failure_keeps_local_file_hint(share_src: str):
 
 def test_html_deploy_records_upload_url(share_src: str):
     """部署成功写入分享记录，format 为 html"""
-    m = re.search(r"def _on_deploy_finished.*?insert_record\(", share_src, re.S)
+    m = re.search(r"def _on_deploy_finished.*?EV_SHARE_EXPORTED,", share_src, re.S)
     assert m is not None
     deploy_body = share_src[m.start() : m.start() + 2000]
     assert 'format_="html"' in deploy_body

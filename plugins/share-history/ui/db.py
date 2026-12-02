@@ -1,97 +1,116 @@
-# -*- coding: utf-8 -*-
-"""share-history — 基于 records.json 的分享记录存储层
-
-目录结构:
-    ~/.drifox/share/
-    ├── sessions/        # 会话分享文件
-    ├── projects/        # 项目导出文件
-    └── records.json     # 所有分享记录 (JSON 数组)
-"""
+"""分享历史的本地存储。导出事件、工作台和同步共用同一个存储层。"""
 
 import json
+import logging
+import os
+import sys
+import tempfile
+import uuid
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from loguru import logger
+logger = logging.getLogger(__name__)
 
 
-# ── 路径解析 ──────────────────────────────────────────────
-
-
-def _drifox_dir() -> Path:
-    """获取应用数据目录（与 app.utils.utils.get_app_data_dir 保持一致）
-
-    开发环境: 当前目录/.drifox
-    PyInstaller打包: ~/.drifox
-    macOS .app: ~/Library/Application Support/Drifox/.drifox
-    """
-    import sys as _sys
-
-    if not hasattr(_sys, "_MEIPASS") and not getattr(_sys, "frozen", False):
+def get_app_data_dir() -> Path:
+    override = os.environ.get("DRIFOX_DATA_DIR")
+    if override:
+        return Path(override)
+    if not getattr(sys, "frozen", False) and not hasattr(sys, "_MEIPASS"):
         return Path(".drifox")
-    if _sys.platform == "darwin":
-        try:
-            from AppKit import NSApplicationSupportDirectory, NSFileManager, NSUserDomainMask
-
-            paths = NSFileManager.defaultManager().URLsForDirectory_inDomains_(
-                NSApplicationSupportDirectory, NSUserDomainMask
-            )
-            if paths:
-                app_support = Path(paths[0].fileSystemRepresentation().decode("utf-8")) / "Drifox"
-                app_support.mkdir(parents=True, exist_ok=True)
-                return app_support / ".drifox"
-        except Exception:
-            pass
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "Drifox" / ".drifox"
     return Path.home() / ".drifox"
 
 
-def _records_path() -> Path:
-    """获取分享记录文件路径"""
-    return _drifox_dir() / "share" / "records.json"
+def get_share_dir() -> Path:
+    """获取分享根目录 ~/.drifox/share/"""
+    return get_app_data_dir() / "share"
 
-def records_signature() -> Optional[tuple]:
-    """records.json 的变更签名（mtime_ns, size）；文件不存在返回 None。
 
-    UI 侧用来判断「切回页面时要不要重新加载」，避免每次 show 都全量重建列表。
-    """
-    try:
-        st = _records_path().stat()
-        return (st.st_mtime_ns, st.st_size)
-    except OSError:
-        return None
+def get_records_path() -> Path:
+    """获取分享记录文件路径 ~/.drifox/share/records.json"""
+    return get_share_dir() / "records.json"
+
+
+@contextmanager
+def records_lock(records_path: Path):
+    """锁定独立的固定文件；原子替换 records.json 不会改变锁的对象。"""
+    records_path.parent.mkdir(parents=True, exist_ok=True)
+    with records_path.with_suffix(".lock").open("a+b") as lock:
+        if sys.platform == "win32":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield  # 关闭句柄即释放锁，进程异常退出也会释放。
 
 
 # ── 内部读写 ──────────────────────────────────────────────
 
 
-def _load_records() -> List[Dict[str, Any]]:
-    """从 records.json 加载全部分享记录"""
-    path = _records_path()
-    if not path.exists():
-        return []
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, list):
-            return data
-    except (json.JSONDecodeError, OSError) as e:
-        logger.warning(f"[ShareHistory] 读取 records.json 失败: {e}")
-    return []
+def parse_records(payload: bytes) -> list[dict]:
+    rows = json.loads(payload)
+    if not isinstance(rows, list) or any(
+        not isinstance(row, dict) or type(row.get("id")) is not int for row in rows
+    ):
+        raise ValueError("分享记录格式无效")
+    return rows
 
 
-def _save_records(records: List[Dict[str, Any]]) -> bool:
-    """保存分享记录到 records.json"""
-    path = _records_path()
+def encode_records(rows: list[dict]) -> bytes:
+    return json.dumps(rows, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def replace_bytes(path: Path, payload: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete_on_close=False) as stream:
+        stream.write(payload)
+        stream.close()
+        Path(stream.name).replace(path)
+
+
+def record_key(row: dict) -> str:
+    if row.get("sync_id"):
+        return str(row["sync_id"])
+    # 老数据只含本机整数编号。路径会随下载而更新，其余创建字段区分不同设备的同号记录。
+    identity = {k: v for k, v in row.items() if k != "file_path"}
+    return uuid.uuid5(uuid.NAMESPACE_OID, json.dumps(identity, sort_keys=True)).hex
+
+
+def _load_records() -> list[dict] | None:
     try:
-        path.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
+        return parse_records(get_records_path().read_bytes())
+    except FileNotFoundError:
+        return []
+    except (ValueError, OSError) as e:
+        logger.error(f"[ShareRecords] 读取失败: {e}")
+        return None
+
+
+def _save_records(records: list[dict]) -> bool:
+    try:
+        replace_bytes(get_records_path(), encode_records(records))
         return True
     except OSError as e:
-        logger.error(f"[ShareHistory] 写入 records.json 失败: {e}")
+        logger.error(f"[ShareRecords] 保存失败: {e}")
         return False
 
 
-# ── CRUD ──────────────────────────────────────────────────
+def _next_id(records: List[Dict[str, Any]]) -> int:
+    """获取下一个自增 ID"""
+    if not records:
+        return 1
+    return max(r.get("id", 0) for r in records) + 1
+
+
+# ── CRUD API ──────────────────────────────────────────────
 
 
 def insert_record(
@@ -104,29 +123,68 @@ def insert_record(
     extra_info: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """插入一条分享记录"""
-    records = _load_records()
-    next_id = max((r.get("id", 0) for r in records), default=0) + 1
-    record = {
-        "id": next_id,
-        "type": type_,
-        "title": title,
-        "format": format_,
-        "file_path": file_path or "",
-        "upload_url": upload_url or "",
-        "ref_id": ref_id or "",
-        "extra_info": extra_info or {},
-        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-    }
-    records.insert(0, record)
-    ok = _save_records(records)
-    if ok:
-        logger.debug(f"[ShareHistory] 插入记录 id={record['id']}")
-    return ok
+    with records_lock(get_records_path()):
+        records = _load_records()
+        if records is None:
+            return False
+        record = {
+            "id": _next_id(records),
+            "sync_id": uuid.uuid4().hex,
+            "type": type_,
+            "title": title,
+            "format": format_,
+            "file_path": file_path or "",
+            "upload_url": upload_url or "",
+            "ref_id": ref_id or "",
+            "extra_info": extra_info or {},
+            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        records.insert(0, record)  # 最新在最前面
+        ok = _save_records(records)
+        if ok:
+            logger.debug(f"[ShareRecords] 插入记录 id={record['id']} type={type_} title={title}")
+        return ok
+
+
+def deleted_keys(path: Path) -> set[str]:
+    if not path.exists():
+        return set()
+    keys = json.loads(path.read_bytes())
+    if not isinstance(keys, list) or not all(isinstance(key, str) for key in keys):
+        raise ValueError("分享删除记录格式无效")
+    return set(keys)
+
+
+def _delete_records(records: list[dict], removed: list[dict]) -> bool:
+    # 先记显式删除，再写记录列表。第二步失败时仍在列表的记录不会被过滤。
+    try:
+        path = get_share_dir() / "records.deleted.json"
+        keys = deleted_keys(path) | {record_key(row) for row in removed}
+        replace_bytes(path, json.dumps(sorted(keys)).encode())
+        return _save_records(records)
+    except (OSError, ValueError) as e:
+        logger.error(f"[ShareRecords] 删除失败: {e}")
+        return False
+
+
+def delete_record(record_id: int) -> bool:
+    """删除单条分享记录"""
+    with records_lock(get_records_path()):
+        records = _load_records()
+        if records is None:
+            return False
+        new_records = [r for r in records if r.get("id") != record_id]
+        if len(new_records) == len(records):
+            return False  # 未找到
+        ok = _delete_records(new_records, [r for r in records if r.get("id") == record_id])
+        if ok:
+            logger.debug(f"[ShareRecords] 删除记录 id={record_id}")
+        return ok
 
 
 def get_records(limit: int = 500) -> List[Dict[str, Any]]:
     """获取分享记录列表，按时间倒序"""
-    records = _load_records()
+    records = _load_records() or []
     for row in records:
         if isinstance(row.get("extra_info"), str):
             try:
@@ -136,38 +194,28 @@ def get_records(limit: int = 500) -> List[Dict[str, Any]]:
     return records[:limit]
 
 
-def delete_record(record_id: int) -> bool:
-    """删除单条分享记录"""
-    records = _load_records()
-    new_records = [r for r in records if r.get("id") != record_id]
-    if len(new_records) == len(records):
-        return False
-    ok = _save_records(new_records)
-    if ok:
-        logger.debug(f"[ShareHistory] 删除记录 id={record_id}")
-    return ok
-
-
 def clear_all_records() -> bool:
     """清空全部分享记录"""
-    ok = _save_records([])
-    if ok:
-        logger.debug("[ShareHistory] 已清空所有记录")
-    return ok
+    with records_lock(get_records_path()):
+        records = _load_records()
+        return records is not None and _delete_records([], records)
 
 
 def update_record_file_path(record_id: int, file_path: str) -> bool:
-    """更新指定记录的 file_path 字段"""
-    records = _load_records()
-    found = False
-    for r in records:
-        if r.get("id") == record_id:
-            r["file_path"] = file_path
-            found = True
-            break
-    if not found:
+    with records_lock(get_records_path()):
+        records = _load_records()
+        if records is None:
+            return False
+        for row in records:
+            if row["id"] == record_id:
+                row["file_path"] = file_path
+                return _save_records(records)
         return False
-    ok = _save_records(records)
-    if ok:
-        logger.debug(f"[ShareHistory] 更新记录 id={record_id} file_path={file_path}")
-    return ok
+
+
+def records_signature() -> tuple[int, int] | None:
+    try:
+        stat = get_records_path().stat()
+        return stat.st_mtime_ns, stat.st_size
+    except OSError:
+        return None

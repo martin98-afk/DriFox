@@ -242,3 +242,19 @@ def plugin_reload_host(tmp_path, monkeypatch, qapp):
     svc = PluginHostService.__new__(PluginHostService)
     QObject.__init__(svc)
     return pm, svc
+
+
+@pytest.fixture
+def share_file_provider(monkeypatch):
+    """通过正式插件入口注册文件策略和导出事件，并在测试结束时卸载。"""
+    from app.core.sync.config_sync import list_sync_content_providers
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+    registry = UIPluginRegistry()
+    monkeypatch.setattr(UIPluginRegistry, "_instance", registry)
+    plugin = Path(__file__).resolve().parents[1] / "plugins" / "share-history"
+    assert registry.load_plugin("share-history", plugin)
+    try:
+        yield next(p for p in list_sync_content_providers() if p.provider_id == "file:share_records")
+    finally:
+        registry.unload_plugin("share-history")

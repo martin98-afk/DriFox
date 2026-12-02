@@ -12,7 +12,7 @@
 
 本测试验证：
   1. recover_token_from_cloud：从本地磁盘重载 token 后重试刷新
-  2. _refresh_local_and_upload：TOKEN_REVOKED 时先恢复，失败才清绑
+  2. _refresh_for_initial_sync：TOKEN_REVOKED 时先恢复，失败才清绑
   3. 网络异常保留绑定，不清绑
 """
 
@@ -116,10 +116,10 @@ def test_recover_token_from_cloud_reload_then_refresh_fail(tmp_settings):
         assert svc.recover_token_from_cloud() is False
     m_load.assert_called_once()
 
-# ── 2. _refresh_local_and_upload：失效时先本地恢复 ────────
+# ── 2. _refresh_for_initial_sync：失效时先本地恢复 ────────
 
-def test_refresh_local_and_upload_revoked_recovers(tmp_settings):
-    """本地刷新 TOKEN_REVOKED 且本地重载恢复成功 → 不清绑，syncDone(True)"""
+def test_refresh_for_initial_sync_revoked_recovers(tmp_settings):
+    """本地重载恢复凭证后继续同步，完成前不发成功信号"""
     from app.core.sync import config_sync as cs_mod
     from app.core.auth import gitee as gitee_mod
 
@@ -144,17 +144,19 @@ def test_refresh_local_and_upload_revoked_recovers(tmp_settings):
             return_value=(None, "token 已过期且刷新失败：TOKEN_REVOKED::invalid_grant"),
         ),
         mock.patch.object(svc, "recover_token_from_cloud", return_value=True) as m_recover,
+        mock.patch.object(svc, "_schedule_initial_sync_retry") as retry,
     ):
-        svc._refresh_local_and_upload()
+        svc._refresh_for_initial_sync()
 
     m_recover.assert_called_once()
     # ★ 关键断言：恢复成功不清绑
     assert fake.gitee_bound.value is True, "恢复成功后不应清绑"
     assert fake.gitee_user_refresh_token.value == "R_local", "恢复后本地 RT 不应被清空"
-    assert results and results[0][0] is True, f"应发成功信号, got={results}"
-    assert svc._initial_sync_completed is True, "恢复成功应标记初始同步完成"
+    retry.assert_called_once()
+    assert not results
+    assert not svc._initial_sync_completed
 
-def test_refresh_local_and_upload_revoked_clears_when_no_cloud(tmp_settings):
+def test_refresh_for_initial_sync_revoked_clears_when_no_cloud(tmp_settings):
     """本地刷新 TOKEN_REVOKED 且本地恢复也失败 → 清绑 + syncDone(False, 已失效)"""
     from app.core.sync import config_sync as cs_mod
     from app.core.auth import gitee as gitee_mod
@@ -180,7 +182,7 @@ def test_refresh_local_and_upload_revoked_clears_when_no_cloud(tmp_settings):
         ),
         mock.patch.object(svc, "recover_token_from_cloud", return_value=False),
     ):
-        svc._refresh_local_and_upload()
+        svc._refresh_for_initial_sync()
 
     # ★ 本地恢复也失败 → 真失效，才清绑
     assert fake.gitee_bound.value is False, "恢复失败后才允许清绑"
@@ -189,7 +191,7 @@ def test_refresh_local_and_upload_revoked_clears_when_no_cloud(tmp_settings):
     assert results and results[0][0] is False, f"应发失败信号, got={results}"
     assert "已失效" in results[0][1], f"失败消息应含'已失效', got={results[0][1]}"
 
-def test_refresh_local_and_upload_network_error_keeps_binding(tmp_settings):
+def test_refresh_for_initial_sync_network_error_keeps_binding(tmp_settings):
     """网络异常（非 TOKEN_REVOKED）→ 保留绑定，不触发恢复"""
     from app.core.sync import config_sync as cs_mod
     from app.core.auth import gitee as gitee_mod
@@ -208,7 +210,7 @@ def test_refresh_local_and_upload_network_error_keeps_binding(tmp_settings):
         ),
         mock.patch.object(svc, "recover_token_from_cloud") as m_recover,
     ):
-        svc._refresh_local_and_upload()
+        svc._refresh_for_initial_sync()
 
     m_recover.assert_not_called(), "网络异常不应走恢复（非 RT 失效）"
     assert fake.gitee_bound.value is True, "网络异常不应清绑"

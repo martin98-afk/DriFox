@@ -105,7 +105,7 @@ def test_upload_conflict_merge_no_emit_for_non_app_config(svc, monkeypatch):
     """非 app.config 单元（目录/留档合并）不触发 Settings 重载"""
     calls = {"emit": 0}
     monkeypatch.setattr(svc, "_read_remote_bytes", lambda path, client=None: (b"zip-bytes", "sha9"))
-    monkeypatch.setattr(svc, "_apply_dir_merge", lambda *a, **k: None)
+    monkeypatch.setattr(svc, "_apply_dir_merge", lambda *a, **k: {})
     monkeypatch.setattr(svc, "_flush_conflict_archive", lambda client=None: None)
     monkeypatch.setattr(svc, "_set_cached_remote_sha", lambda *a, **k: None)
     monkeypatch.setattr(svc, "_save_sha_cache", lambda: None)

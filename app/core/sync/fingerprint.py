@@ -22,7 +22,7 @@ import re
 import shutil
 import zipfile
 from pathlib import Path
-from typing import Dict, Iterator, Optional
+from typing import Callable, Dict, Iterator, Optional
 
 # 打包/指纹一律排除的目录名（运行时产物，跨设备同步无意义且会互相污染）
 EXCLUDE_DIR_NAMES = frozenset(
@@ -139,7 +139,7 @@ def build_stable_zip(
     root: Path,
     arc_prefix: str = "",
     extra_dirs: Optional[Dict[str, Path]] = None,
-    sync_meta: str = "",
+    sync_meta: str | Callable[[dict[str, str]], str] = "",
 ) -> bytes:
     """把目录打成确定性 ZIP，返回字节内容。
 
@@ -167,6 +167,24 @@ def build_stable_zip(
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        manifest = {}
+        for arcname, path in entries:
+            try:
+                data = path.read_bytes()
+            except OSError:
+                if sync_meta:
+                    raise
+                continue
+            if callable(sync_meta):
+                rel = arcname.removeprefix(f"{arc_prefix}/") if arc_prefix else arcname
+                manifest[rel] = sha256_bytes(data)
+            info = zipfile.ZipInfo(filename=arcname, date_time=_FIXED_DATE_TIME)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.create_system = 3  # 固定为 Unix，避免跨平台字节差异
+            info.external_attr = 0o644 << 16
+            zf.writestr(info, data)
+        if callable(sync_meta):
+            sync_meta = sync_meta(manifest)
         if sync_meta:
             meta_name = f"{arc_prefix}/.__drifox_sync__.json" if arc_prefix else ".__drifox_sync__.json"
             info = zipfile.ZipInfo(filename=meta_name, date_time=_FIXED_DATE_TIME)
@@ -174,16 +192,6 @@ def build_stable_zip(
             info.create_system = 3
             info.external_attr = 0o644 << 16
             zf.writestr(info, sync_meta.encode("utf-8"))
-        for arcname, path in entries:
-            try:
-                data = path.read_bytes()
-            except OSError:
-                continue
-            info = zipfile.ZipInfo(filename=arcname, date_time=_FIXED_DATE_TIME)
-            info.compress_type = zipfile.ZIP_DEFLATED
-            info.create_system = 3  # 固定为 Unix，避免跨平台字节差异
-            info.external_attr = 0o644 << 16
-            zf.writestr(info, data)
     return buf.getvalue()
 
 

@@ -34,6 +34,7 @@ class _FakeSettings:
         self.gitee_user_owner = _FakeConfigItem(owner)
         self.gitee_user_repo = _FakeConfigItem(repo)
         # 浮动卡片构建需要读取的其它配置项（弹窗定位回归测试用）
+        self.ui_font_family = _FakeConfigItem("Arial")
         self.ui_light_mode = _FakeConfigItem(True)
         self.window_always_on_top = _FakeConfigItem(False)
         self.current_version = "v0.0.0"
@@ -41,7 +42,8 @@ class _FakeSettings:
 
 
 @pytest.fixture
-def row_factory(qtbot):
+def row_factory(qtbot, monkeypatch):
+    monkeypatch.setattr("app.widgets.cards.settings.gitee_card._fetch_avatar_bytes", lambda: None)
     created = []
 
     def _create(*, bound=False, owner="", repo="DriFox_uploads"):
@@ -75,7 +77,7 @@ def test_unbound_state_shows_bind_action(row_factory):
     row, _, _ = row_factory()
 
     assert row._name_label._full_text == "Gitee 未绑定"
-    assert row._repo_label._full_text == "绑定后可备份与分享"
+    assert row._name_label.toolTip() == "绑定后可备份与分享"
     assert row._settings_btn.isEnabled() is True
     assert row._bound_owner == ""
     assert row._avatar.toolTip() == "未绑定"
@@ -85,12 +87,11 @@ def test_bound_state_shows_owner_and_repository(row_factory):
     row, _, _ = row_factory(bound=True, owner="martin98-afk")
 
     assert row._name_label._full_text == "martin98-afk"
-    assert row._repo_label._full_text == "DriFox_uploads ↗"
+    assert "DriFox_uploads" in row._avatar.toolTip()
     assert row._settings_btn.isEnabled() is True
     assert row._bound_owner == "martin98-afk"
     assert row._bound_repo == "DriFox_uploads"
-    assert row._name_label.toolTip() == "martin98-afk"
-    assert row._repo_label.toolTip() == "DriFox_uploads"
+    assert "martin98-afk/DriFox_uploads" in row._name_label.toolTip()
 
 
 def test_config_changes_refresh_existing_row(row_factory):
@@ -101,7 +102,7 @@ def test_config_changes_refresh_existing_row(row_factory):
     cfg.gitee_bound.value = True
 
     assert row._name_label._full_text == "new-owner"
-    assert row._repo_label._full_text == "DriFox_uploads ↗"
+    assert "DriFox_uploads" in row._avatar.toolTip()
     assert row._settings_btn.isEnabled() is True
 
 
@@ -283,7 +284,8 @@ class _FakeGiteeCardSettings:
 
 
 @pytest.fixture
-def gitee_card_factory(qtbot):
+def gitee_card_factory(qtbot, monkeypatch):
+    monkeypatch.setattr("app.widgets.cards.settings.gitee_card._fetch_avatar_bytes", lambda: None)
     created = []
 
     def _create(*, bound=False, owner="martin98-afk", repo="DriFox_uploads", bound_info=None):
@@ -294,6 +296,7 @@ def gitee_card_factory(qtbot):
         backend = MagicMock()
         # 默认：get_bound_info 返回 None（token 无法刷新场景）；bound_info 参数可覆盖
         backend.get_bound_info.return_value = bound_info
+        monkeypatch.setattr("app.core.auth.get_oauth_backend", lambda name: backend)
         with (
             patch(
                 "app.widgets.cards.settings.gitee_card.Settings.get_instance",

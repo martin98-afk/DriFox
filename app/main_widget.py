@@ -27425,8 +27425,8 @@ class OpenAIChatToolWindow(ToolWindow):
         elif mode == _ProjectExportChoiceDialog.EXPORT_UPLOAD:
             self._on_export_upload(zip_path, project_name)
 
-    def _insert_project_share_record(self, project_name: str, zip_path: str, upload_url: str = ""):
-        """插入项目导出分享记录"""
+    def _notify_project_exported(self, project_name: str, zip_path: str, upload_url: str = ""):
+        """通知插件项目文件已导出。"""
         session_count = 0
         if self.history_manager:
             try:
@@ -27434,9 +27434,10 @@ class OpenAIChatToolWindow(ToolWindow):
                 session_count = len(sessions) if sessions else 0
             except Exception:
                 pass
-        from app.utils.share_records import insert_record
+        from app.core.infra.ui_event_bus import EV_SHARE_EXPORTED, UIEventBus
 
-        insert_record(
+        UIEventBus.get_instance().publish(
+            EV_SHARE_EXPORTED,
             type_="project",
             title=project_name,
             format_="drifox_project",
@@ -27457,7 +27458,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 parent=TabManagerWindow.get_instance() or self.window(),
             )
             # ── 写入分享记录 ──
-            self._insert_project_share_record(project_name, zip_path)
+            self._notify_project_exported(project_name, zip_path)
             # 自动打开文件夹并选中文件
             try:
                 if os.name == "nt":
@@ -27529,7 +27530,7 @@ class OpenAIChatToolWindow(ToolWindow):
             parent=TabManagerWindow.get_instance() or self.window(),
         )
         # ── 写入分享记录（含上传链接） ──
-        self._insert_project_share_record(project_name, zip_path, url)
+        self._notify_project_exported(project_name, zip_path, url)
 
     def _on_import_project(self):
         """从 .drifox_project 压缩包导入项目 — 与 ImportOptionDialog 一致风格"""

@@ -2903,10 +2903,7 @@ class HistoryManager:
         safe_name = sanitize_filename(project_name[:50])
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         zip_filename = f"{safe_name}_{timestamp}.drifox_project"
-        from app.utils.share_records import ensure_dirs, get_projects_dir
-
-        ensure_dirs()
-        zip_dir = get_projects_dir()
+        zip_dir = get_app_data_dir() / "share" / "projects"
         zip_dir.mkdir(parents=True, exist_ok=True)
         zip_path = zip_dir / zip_filename
 

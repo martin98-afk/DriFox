@@ -117,7 +117,6 @@ def svc(tmp_path, monkeypatch):
     service._initial_sync_completed = True
     service._config_remote_sha = None
     service._custom_remote_sha = None
-    service._records_remote_sha = None
     service._ext_remote_sha = {}
     service._ext_dirty = {}
     service._content_hashes = {}
@@ -129,7 +128,6 @@ def svc(tmp_path, monkeypatch):
     service._device_tag = "testbox-abcd"
     service._suppress_until = 0.0
     service._config_path = tmp_path / "app.config"
-    service._records_path = tmp_path / "share" / "records.json"
     service._user_custom_path = tmp_path / "plugins" / "user-custom"
     service._user_custom_path.mkdir(parents=True, exist_ok=True)
     yield service
@@ -157,7 +155,7 @@ class TestUploadUnit:
         （见 test_dir_without_meta_forces_migration_upload）。
         """
         (svc._user_custom_path / "x.txt").write_text("v1", encoding="utf-8")
-        svc._dir_sync_meta("user-custom", svc._user_custom_path)
+        svc._save_dir_meta("user-custom", {}, 0)
         svc._content_hashes["user-custom"] = fp.dir_fingerprint(svc._user_custom_path)
         client = MagicMock()
 
@@ -173,7 +171,7 @@ class TestUploadUnit:
         (svc._user_custom_path / "x.txt").write_text("v1", encoding="utf-8")
         payload = fp.build_stable_zip(
             svc._user_custom_path,
-            sync_meta=svc._dir_sync_meta("user-custom", svc._user_custom_path),
+            sync_meta=svc._dir_sync_meta("user-custom", fp.dir_manifest(svc._user_custom_path)),
         )
         svc._custom_remote_sha = fp.git_blob_sha(payload)
         client = MagicMock()
@@ -319,16 +317,17 @@ class TestUploadUnit:
         assert data["UI"]["FontSize"] == "18"
         assert client.put.call_count == 1
 
-    def test_put_conflict_does_not_retry_overwrite(self, svc):
+    def test_put_conflict_does_not_retry_overwrite(self, svc, share_file_provider):
         """PUT 报 sha 冲突时不重试覆盖：必须放弃本次写入，等下一轮合并"""
-        (svc._records_path.parent).mkdir(parents=True, exist_ok=True)
-        svc._records_path.write_text("[]", encoding="utf-8")
-        svc._records_remote_sha = "base_sha"
+        path = share_file_provider.path(svc._config_path.parent)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("[]", encoding="utf-8")
+        svc._ext_remote_sha["file:share_records"] = "base_sha"
         client = MagicMock()
         client.get.return_value = _resp(200, {"sha": "base_sha"})
         client.put.return_value = _resp(409, {"message": "sha does not match"})
 
-        ok = svc._upload_unit("share_records", "drifox/share_records.json", svc._records_path, client)
+        ok = svc._upload_unit("ext:file:share_records", "drifox/share_records.json", path, client)
 
         assert ok is False
         # 只发了一次 PUT，没有「拉最新 sha 再覆盖」的第二次写
@@ -390,6 +389,7 @@ class TestConfigMergeLww:
             "LLM": {"SavedProviders": {"p1": {"name": "a"}}},
             "System": {"SyncMeta": json.dumps(remote_meta)},
         }
+        svc._save_base_config(local)
         svc._config_path.write_text(json.dumps(local), encoding="utf-8")
 
         svc._apply_config_merge(json.dumps(remote).encode("utf-8"))
@@ -642,7 +642,7 @@ class TestDownloadMerge:
         assert svc._content_hashes["user-custom"] == fp.manifest_digest(fp.dir_manifest(remote_dir))
         # 本地独有文件存在 → 指纹与基准不同 → 会被判定为有未同步改动
         (svc._user_custom_path / "local.txt").write_text("x", encoding="utf-8")
-        assert svc._has_local_pending_changes() is True
+        assert "user-custom" in set(svc._pending_units())
 
     def test_dir_remote_tombstone_deletes_local_file(self, svc, tmp_path):
         """远端墓碑 t 更大 → 本地文件被删（换机后删除也能传播）"""
@@ -954,3 +954,203 @@ class TestOutOfBandEdit:
         svc._config_path.write_text(json.dumps(self._cfg("dark", "h", 6)), encoding="utf-8")
         h3 = svc._unit_content_hash("app.config", svc._config_path)
         assert h1 != h3
+
+
+@pytest.fixture
+def devices(tmp_path, monkeypatch):
+    from app.core.sync import config_sync as cs
+
+    cloud = {}
+    monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
+
+    def open_device(name):
+        root = tmp_path / name
+        root.mkdir(exist_ok=True)
+        monkeypatch.setattr(cs, "get_app_data_dir", lambda: root)
+        service = cs.ConfigSyncService()
+        service._owner = service._token = "test"
+        service._get_remote_file_sha = lambda path, client=None: fp.git_blob_sha(cloud[path]) if path in cloud else None
+        service._read_remote_bytes = lambda path, client=None: (cloud[path], fp.git_blob_sha(cloud[path]))
+
+        def put(payload, path, sha, client, label):
+            assert sha == service._get_remote_file_sha(path)
+            cloud[path] = payload
+            return True, fp.git_blob_sha(payload)
+
+        service._put_file = put
+        return service
+
+    return open_device, cloud
+
+
+@pytest.mark.parametrize("unit", ["user-custom", "ext:assistant_hub"])
+def test_concurrent_directory_upload_preserves_both_edits(devices, unit):
+    from app.core.sync import config_sync as cs
+
+    open_device, cloud = devices
+    a, b = open_device("a"), open_device("b")
+    remote = cs.USER_CUSTOM_REMOTE_PATH if unit == "user-custom" else "drifox/ext/assistant_hub.zip"
+    for device in (a, b):
+        device._user_custom_path.mkdir(parents=True)
+    a_file = a._user_custom_path / "MEMORY.md"
+    b_file = b._user_custom_path / "MEMORY.md"
+
+    def push(device):
+        assert device._upload_unit(unit, remote, device._user_custom_path, object())
+
+    def pull(device):
+        if unit == "user-custom":
+            assert device._download_user_custom_merge()
+        else:
+            provider = cs.SyncContentProvider("assistant_hub", "助手", str(device._user_custom_path), remote)
+            assert device._download_provider_merge(provider)
+
+    a_file.write_text("base")
+    push(a)
+    pull(b)
+    b_file.write_text("B edit")
+    with patch.object(b, "_put_file", return_value=(False, None)):
+        assert not b._upload_unit(unit, remote, b._user_custom_path, object())
+    a_file.write_text("A edit")
+    push(a)
+    push(b)
+    pull(a)
+    assert a_file.read_text() == b_file.read_text() == "B edit"
+    assert b"A edit" in [data for path, data in cloud.items() if path.startswith("drifox/conflicts/")]
+
+
+def test_share_records_collide_delete_and_restart(devices, share_file_provider):
+    open_device, cloud = devices
+    a, b = open_device("a"), open_device("b")
+    for device, title in ((a, "A"), (b, "B")):
+        path = share_file_provider.path(device._config_path.parent)
+        path.parent.mkdir()
+        path.write_text(json.dumps([{"id": 1, "title": title}]))
+
+    def push(device):
+        path = share_file_provider.path(device._config_path.parent)
+        assert device._upload_unit("ext:file:share_records", share_file_provider.remote_path, path, object())
+
+    a_path = share_file_provider.path(a._config_path.parent)
+    b_path = share_file_provider.path(b._config_path.parent)
+    push(a)
+    push(b)
+    assert a._download_provider_merge(share_file_provider)
+    rows = json.loads(a_path.read_bytes())
+    assert {row["title"] for row in rows} == {"A", "B"}
+    assert len({row["id"] for row in rows}) == 2
+    assert next(row["id"] for row in rows if row["title"] == "A") == 1
+    assert a._unit_content_hash("ext:file:share_records", a_path) == a._content_hashes["ext:file:share_records"]
+    a_path.write_text(json.dumps([row for row in rows if row["title"] == "B"]))
+    a = open_device("a")
+    assert a._download_provider_merge(share_file_provider)
+    push(a)
+    assert b._download_provider_merge(share_file_provider)
+    assert [r["title"] for r in json.loads(b_path.read_bytes())] == ["B"]
+    assert [r["title"] for r in json.loads(cloud[share_file_provider.remote_path])] == ["B"]
+    assert json.loads(b_path.read_bytes())[0]["id"] == 1
+
+
+def test_bad_share_payload_does_not_advance_cache(svc, share_file_provider):
+    path = share_file_provider.path(svc._config_path.parent)
+    path.parent.mkdir()
+    path.write_bytes(b"[]")
+    with patch.object(svc, "_read_remote_bytes", return_value=(b"invalid", "new")):
+        assert not svc._download_provider_merge(share_file_provider)
+    assert svc._ext_remote_sha.get("file:share_records") is None
+    assert path.read_bytes() == b"[]"
+
+
+def test_offline_change_is_scheduled_after_restart(devices, share_file_provider):
+    from app.core.sync import config_sync as cs
+
+    open_device, cloud = devices
+    service = open_device("b")
+    path = share_file_provider.path(service._config_path.parent)
+    path.parent.mkdir()
+    path.write_bytes(b"[]")
+    assert service._upload_unit("ext:file:share_records", share_file_provider.remote_path, path, object())
+    path.write_bytes(b'[{"id": 1, "title": "offline"}]')
+    service = open_device("b")
+    service._config_remote_sha = "cfg"
+    service._prepare_read_token = lambda: True
+    get_sha = service._get_remote_file_sha
+    service._get_remote_file_sha = lambda path, client=None: "cfg" if path == cs.REMOTE_PATH else get_sha(path)
+    service._check_remote_file = lambda path: path in cloud
+    with patch.object(service, "_schedule_upload_retry") as retry:
+        assert service._do_download()
+        retry.assert_called()
+    assert service._ext_dirty["file:share_records"]
+    service._initial_sync_completed = True
+    with patch.object(service, "_sync_token", return_value=True):
+        assert service._do_upload()
+    assert json.loads(cloud[share_file_provider.remote_path]) == [{"id": 1, "title": "offline"}]
+    assert not service._ext_dirty["file:share_records"]
+
+
+def test_failed_assistant_download_marks_round_incomplete(svc):
+    from app.core.sync import config_sync as cs
+
+    provider = cs.SyncContentProvider("assistant_hub", "助手", str(svc._user_custom_path), "assistant.zip")
+    svc._config_remote_sha = "unchanged"
+    with (
+        patch.object(svc, "_prepare_read_token", return_value=True),
+        patch.object(cs, "list_sync_content_providers", return_value=[provider]),
+        patch.object(svc, "_get_remote_file_sha", return_value="unchanged"),
+        patch.object(svc, "_check_remote_file", side_effect=lambda path: path == provider.remote_path),
+        patch.object(svc, "_download_provider_merge", return_value=False),
+    ):
+        assert not svc._do_download()
+    assert svc._pending_sync_message is None
+
+
+def test_legacy_share_delete_before_first_merge(svc, monkeypatch, share_file_provider):
+    share_records = share_file_provider.file_adapter.db
+
+    monkeypatch.setattr(share_records, "get_app_data_dir", lambda: svc._config_path.parent)
+    path = share_file_provider.path(svc._config_path.parent)
+    path.parent.mkdir()
+    old = b'[{"id": 1, "title": "old"}]'
+    path.write_bytes(old)
+    assert share_records.delete_record(1)
+    assert share_records.insert_record("session", "new", "md")
+    with patch.object(svc, "_read_remote_bytes", return_value=(old, "stale")):
+        assert svc._download_provider_merge(share_file_provider)
+    rows = json.loads(path.read_bytes())
+    assert [row["title"] for row in rows] == ["new"]
+    assert rows[0]["sync_id"]
+
+
+def test_records_disk_failure_can_retry_same_remote_version(svc, share_file_provider):
+    share_records = share_file_provider.file_adapter.db
+
+    path = share_file_provider.path(svc._config_path.parent)
+    remote = b'[{"id": 1, "title": "cloud"}]'
+    with patch.object(svc, "_read_remote_bytes", return_value=(remote, "new")):
+        with patch.object(share_records, "replace_bytes", side_effect=OSError("disk full")):
+            assert not svc._download_provider_merge(share_file_provider)
+        assert svc._ext_remote_sha.get("file:share_records") is None
+        assert svc._download_provider_merge(share_file_provider)
+    assert svc._ext_remote_sha.get("file:share_records") == "new"
+    assert path.read_bytes() == remote
+
+
+def test_invalid_local_config_is_not_uploaded(svc):
+    svc._config_path.write_bytes(b'{"Gitee":')
+    client = MagicMock()
+    assert not svc._upload_unit("app.config", "drifox/app.config", svc._config_path, client)
+    client.post.assert_not_called()
+    client.put.assert_not_called()
+
+
+def test_share_records_migrates_existing_sync_state(svc, share_file_provider):
+    svc._sha_cache_path.write_text(json.dumps({
+        "records_sha": "old-sha",
+        "content_hashes": {"share_records": "old-hash"},
+        "merge_bases": ["share_records"],
+    }))
+    svc._load_sha_cache()
+    assert svc._get_cached_remote_sha("ext:file:share_records") == "old-sha"
+    assert svc._content_hashes["ext:file:share_records"] == "old-hash"
+    assert "ext:file:share_records" in svc._merge_bases
+    assert not svc._remote_is_current("ext:file:share_records", "old-sha")

@@ -27,12 +27,12 @@ from PyQt5.QtWidgets import (
 )
 from qfluentwidgets import InfoBar, InfoBarPosition, ScrollArea
 
+from app.core.infra.ui_event_bus import EV_SHARE_EXPORTED, UIEventBus
+from app.utils.app_paths import get_app_data_dir
 from app.utils.design_tokens import Colors, current_theme, font_size_css, get_unified_scrollbar_style, readable_text_on
 from app.utils.scroll_tuning import install_fast_wheel
 from app.utils.theme_manager import theme_manager
 from app.utils.utils import get_font_family_css, get_icon, get_unified_font
-
-from app.utils.share_records import ensure_dirs, get_sessions_dir, insert_record
 
 
 # ── 导出工具函数 ──────────────────────────────────────────────────
@@ -956,8 +956,8 @@ class ShareCardContent(QWidget):
         ext = ".md" if fmt == "markdown" else f".{fmt}"
         title = (self._record.get("title") or _get_session_title(self._messages) or "对话分享").strip()
         safe_title = "".join(c for c in title if c not in r'<>:"/\|?*').rstrip(". ") or "对话分享"
-        shared_dir = get_sessions_dir()
-        ensure_dirs()
+        shared_dir = get_app_data_dir() / "share" / "sessions"
+        shared_dir.mkdir(parents=True, exist_ok=True)
         default_path = str(shared_dir / f"{safe_title}_{datetime.now().strftime('%Y%m%d_%H%M%S')}{ext}")
         path, _ = QFileDialog.getSaveFileName(self, "保存文件", default_path, filter_str)
         if not path:
@@ -968,7 +968,8 @@ class ShareCardContent(QWidget):
             self._show_info(f"已保存到 {path}", "success")
             # ── 写入分享记录 ──
             fmt_name = {"markdown": "md", "json": "json", "html": "html"}.get(fmt, fmt)
-            insert_record(
+            UIEventBus.get_instance().publish(
+                EV_SHARE_EXPORTED,
                 type_="session",
                 title=self._record.get("title") or _get_session_title(self._messages) or "对话分享",
                 format_=fmt_name,
@@ -1008,11 +1009,11 @@ class ShareCardContent(QWidget):
 
         # 自动保存到 ~/.drifox/share/sessions/
         try:
-            ensure_dirs()
+            shared_dir = get_app_data_dir() / "share" / "sessions"
+            shared_dir.mkdir(parents=True, exist_ok=True)
         except Exception as e:
             self._show_info(f"创建分享目录失败: {e}", "error")
             return
-        shared_dir = get_sessions_dir()
 
         title = (self._record.get("title") or _get_session_title(self._messages) or "对话分享").strip()
         safe_title = "".join(c for c in title if c not in r'<>:"/\|?*').rstrip(". ") or "对话分享"
@@ -1038,7 +1039,8 @@ class ShareCardContent(QWidget):
                 self._show_info("Gitee 未配置（缺少 token/owner/repo）", "warning")
                 # 已保存到本地，写入记录
                 fmt_name = {"markdown": "md", "json": "json", "html": "html"}.get(fmt, fmt)
-                insert_record(
+                UIEventBus.get_instance().publish(
+                    EV_SHARE_EXPORTED,
                     type_="session",
                     title=title,
                     format_=fmt_name,
@@ -1101,7 +1103,8 @@ class ShareCardContent(QWidget):
         self._upload_btn.setText("发布网页")
         if err:
             self._show_info(f"发布失败: {err}（文件已保存到本地）", "warning")
-            insert_record(
+            UIEventBus.get_instance().publish(
+                EV_SHARE_EXPORTED,
                 type_="session",
                 title=title,
                 format_="html",
@@ -1115,7 +1118,8 @@ class ShareCardContent(QWidget):
             return
         QApplication.clipboard().setText(url)
         self._show_info(f"链接已复制到剪贴板（30 分钟内有效）\n本地备份: {save_path.name}", "success")
-        insert_record(
+        UIEventBus.get_instance().publish(
+            EV_SHARE_EXPORTED,
             type_="session",
             title=title,
             format_="html",
@@ -1139,7 +1143,8 @@ class ShareCardContent(QWidget):
         self._upload_btn.setText("生成链接")
         if err:
             self._show_info(f"上传失败: {err}（文件已保存到本地）", "warning")
-            insert_record(
+            UIEventBus.get_instance().publish(
+                EV_SHARE_EXPORTED,
                 type_="session",
                 title=title,
                 format_=fmt_name,
@@ -1153,7 +1158,8 @@ class ShareCardContent(QWidget):
             return
         QApplication.clipboard().setText(url)
         self._show_info(f"链接已复制到剪贴板\n本地备份: {save_path.name}", "success")
-        insert_record(
+        UIEventBus.get_instance().publish(
+            EV_SHARE_EXPORTED,
             type_="session",
             title=title,
             format_=fmt_name,
