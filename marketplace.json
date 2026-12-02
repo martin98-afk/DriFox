@@ -1043,6 +1043,10 @@
             },
             "display_name": {
                 "zh": "终端"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
             }
         },
         {
