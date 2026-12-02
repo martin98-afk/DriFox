@@ -470,6 +470,34 @@ class TestWelcomeTabHoverResidue:
             holder.deleteLater()
 
 
+def test_empty_welcome_restored_after_web_viewer(_qt_app):
+    """切 tab 再切回：viewer 已是网页渲染时，空态必须回到轻量居中版。
+
+    回归用户反馈：首次进入是图标+欢迎语，切到「更新」等插件 tab 再切回「会话」，
+    空态退化回 markdown 版「还没有会话」一行灰字。
+    用假 viewer 模拟网页通道，避免 offscreen 环境创建 QWebEngineView。
+    """
+    card = mc.create_welcome_card(recent_sessions=[], top_by_count=[])
+    try:
+        card.show()
+        card.ensure_rendered()
+        assert isinstance(card.viewer, mc._EmptyWelcomeViewer)
+
+        fake = QWidget(card)
+        card._viewer_layout.addWidget(fake)
+        card.viewer = fake
+        card._lazy_rendered = True
+
+        empty_md = f"### 👋 {card._welcome_greeting}\n\n{mc._EMPTY_WELCOME_HTML}\n"
+        card.set_content(empty_md)
+
+        assert isinstance(card.viewer, mc._EmptyWelcomeViewer)
+        assert mc._EMPTY_WELCOME_TEXT in card.viewer.text()
+    finally:
+        card.close()
+        card.deleteLater()
+
+
 def test_hidden_empty_welcome_restores_latest_mode(_qt_app):
     registry = UIPluginRegistry.get_instance()
     registry.register_welcome_tab("test", "report", "报告", lambda ctx: "<b>插件正文</b>")

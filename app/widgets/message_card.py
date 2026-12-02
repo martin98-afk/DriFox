@@ -350,30 +350,97 @@ class LiteIconButton(QToolButton):
                 pass
 
 
-_EMPTY_WELCOME_TEXT = "还没有历史会话，开始第一次对话吧 ✨"
+_EMPTY_WELCOME_TEXT = "还没有会话，开始第一次对话吧 ✨"
 _EMPTY_WELCOME_HTML = f'<div id="welcome-sessions-root"><div class="welcome-empty">{_EMPTY_WELCOME_TEXT}</div></div>'
 
 
-class _EmptyWelcomeViewer(QLabel):
-    """内置欢迎页只有问候语和提示时，直接用可选中的原生文本显示。"""
+class _EmptyWelcomeViewer(QWidget):
+    """内置欢迎页空态：大图标 + 动态欢迎语 + 当前项目名。
+
+    旧实现把两行文字贴在左上角，而无历史会话时整块视口都留给它，观感就是
+    「一片空」。这里按克制路线重排：只保留一个图标、一行大字欢迎语和一行
+    「项目 · 状态」，项目名取当前窗口上下文动态渲染；仍是纯 Qt 实现，
+    不为空态创建 QWebEngineView。
+    """
 
     def __init__(self, card):
         super().__init__(card)
-        self.setWordWrap(True)
-        self.setTextFormat(Qt.RichText)
-        self.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
-        self.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
-        self.setContentsMargins(8, 4, 8, 8)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self._card = card
+        self.setObjectName("welcomeEmptyRoot")
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(24, 12, 24, 12)
+        outer.addStretch(5)
+
+        self._icon = QLabel(self)
+        self._icon.setObjectName("welcomeEmptyIcon")
+        self._icon.setAlignment(Qt.AlignCenter)
+        self._icon.setFixedSize(64, 64)
+        outer.addWidget(self._icon, 0, Qt.AlignHCenter)
+        outer.addSpacing(22)
+
+        self._title = QLabel(self)
+        self._title.setObjectName("welcomeEmptyTitle")
+        self._title.setAlignment(Qt.AlignCenter)
+        self._title.setWordWrap(True)
+        self._title.setTextFormat(Qt.PlainText)
+        outer.addWidget(self._title)
+        outer.addSpacing(10)
+
+        self._desc = QLabel(self)
+        self._desc.setObjectName("welcomeEmptyDesc")
+        self._desc.setAlignment(Qt.AlignCenter)
+        self._desc.setWordWrap(True)
+        self._desc.setTextFormat(Qt.RichText)
+        self._desc.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
+        outer.addWidget(self._desc)
+        outer.addStretch(6)
         self.apply_style(card)
 
+    def text(self) -> str:
+        """空态纯文本（与旧 QLabel.text() 兼容，供测试/无障碍读取）。"""
+        return f"👋 {self._card._welcome_greeting}\n{self._plain_desc}"
+
     def apply_style(self, card):
-        self.setStyleSheet(f"background: transparent; {get_font_family_css()}")
-        self.setText(
-            f'<p style="font-size:{scale_font_size(16)}px;color:{card._theme["text"]};font-weight:600">'
-            f'👋 {escape(card._welcome_greeting)}</p>'
-            f'<p style="font-size:{scale_font_size(12)}px;color:{card._theme["muted"]}">{_EMPTY_WELCOME_TEXT}</p>'
-        )
+        Colors.refresh()
+        theme = card._theme
+        text = theme.get("text") or Colors.TEXT_PRIMARY
+        muted = theme.get("muted") or Colors.TEXT_SECONDARY
+        self.setStyleSheet(f"""
+            QWidget#welcomeEmptyRoot {{ background: transparent; {get_font_family_css()} }}
+            QLabel#welcomeEmptyIcon {{
+                background: {Colors.HOVER_BG};
+                border: 1px solid {Colors.BORDER};
+                border-radius: 32px;
+            }}
+            QLabel#welcomeEmptyTitle {{
+                color: {text};
+                font-size: {scale_font_size(24)}px;
+                font-weight: 600;
+            }}
+            QLabel#welcomeEmptyDesc {{
+                color: {muted};
+                font-size: {scale_font_size(13)}px;
+            }}
+        """)
+        try:
+            self._icon.setPixmap(get_icon("drifox").pixmap(44, 44))
+        except Exception:
+            self._icon.setText("🦊")
+        project = ""
+        try:
+            project = str(card._get_welcome_window_context().get("project_name") or "").strip()
+        except Exception:
+            project = ""
+        self._title.setText(f"👋 {card._welcome_greeting}")
+        project_html = ""
+        if project:
+            project_html = (
+                f'<span style="color:{text};font-weight:600">📁 {escape(project)}</span>'
+                f'<span style="color:{muted}"> · </span>'
+            )
+        self._desc.setText(f'{project_html}<span style="color:{muted}">{_EMPTY_WELCOME_TEXT}</span>')
+        self._plain_desc = f"{project} · {_EMPTY_WELCOME_TEXT}" if project else _EMPTY_WELCOME_TEXT
 
 
 class MessageCard(SimpleCardWidget):
@@ -4732,6 +4799,13 @@ class MessageCard(SimpleCardWidget):
                 self._pending_content = content
                 self.ensure_rendered()
             return
+        if self.role == "welcome" and self.viewer is not None and self._is_builtin_empty_welcome(rendered):
+            # 反向切换（插件 tab → 空态会话页）：此时 viewer 已是 CodeWebViewer，
+            # 若继续走下方 set_text，空态会被渲染成 markdown 版「还没有会话」一行灰字，
+            # 与首次进入的居中空态不一致（切 tab 再切回即复现）。
+            # 摘掉网页（归还复用池）并重新进入懒渲染，由 ensure_rendered 建轻量空态。
+            self._reset_to_empty_welcome(rendered)
+            return
 
         # 修 #2：用户气泡 viewer 懒加载，首次 set_content 时创建（set_text 前确保存在）
         if self.role == "user" and self.viewer is None:
@@ -4749,6 +4823,40 @@ class MessageCard(SimpleCardWidget):
         elif hasattr(self.viewer, "set_text"):
             self.viewer.set_text(rendered)
         self._content_just_loaded = True
+
+    def _reset_to_empty_welcome(self, welcome_md: str) -> None:
+        """把已渲染的欢迎卡切回轻量空态（插件 tab → 空会话页）。
+
+        CodeWebViewer 走 ``detach_viewer`` 归还复用池（欢迎卡切 tab 频繁，
+        重建 Chromium 实例代价 100~500ms）；非池化 viewer 直接拆除。
+        随后把空态 markdown 放回 ``_pending_welcome_md``，由 ensure_rendered
+        走「欢迎卡 + 空态」分支重建 ``_EmptyWelcomeViewer``。
+        """
+        viewer = self.viewer
+        if viewer is not None:
+            pooled = False
+            if isinstance(viewer, CodeWebViewer):
+                try:
+                    pooled = bool(self.detach_viewer())
+                except Exception:
+                    pooled = False
+            if not pooled:
+                try:
+                    self._disconnect_viewer_signals()
+                except Exception:
+                    pass
+                try:
+                    self._viewer_layout.removeWidget(viewer)
+                    viewer.hide()
+                    viewer.deleteLater()
+                except RuntimeError:
+                    pass
+                self.viewer = None
+        self._lazy_rendered = False
+        self._viewer_async_height = True
+        self._pending_content = None
+        self._pending_welcome_md = welcome_md
+        self.ensure_rendered()
 
     def rerender_custom_blocks(self, plugin_name: str = "") -> bool:
         """插件热重载后重绘该插件渲染的自定义内容块（custom block）
