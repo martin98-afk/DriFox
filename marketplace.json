@@ -1093,6 +1093,7 @@
                 "ref": "master"
             },
             "components": {
+                "commands": true,
                 "ui": true,
                 "tools": true
             },
