@@ -14,17 +14,16 @@ from pathlib import Path
 
 from loguru import logger
 
-from app.tools.command_runtime import _prepare_windows_encoding
-from app.tools.command_safety import classify_command
-from app.tools.sandbox import restricted_level, sandbox_argv
+from app.plugins.sdk import caps_for
 
 from .shell import PlatformPty
 
 
 class TerminalTask:
-    def __init__(self, command, workspace, cwd):
+    def __init__(self, command, workspace, cwd, policy, window_id):
         self.task_id = f"bg_{uuid.uuid4().hex[:8]}"
         self.command = command
+        self.window_id = window_id
         self.workspace = workspace
         self.cwd = cwd
         self.finished_at = 0.0
@@ -33,31 +32,31 @@ class TerminalTask:
         self._lock = threading.Lock()
         self._input = queue.SimpleQueue()
         self.stopping = threading.Event()
-        level = restricted_level()
-        if sys.platform == "win32":
-            shell = os.environ.get("COMSPEC", "cmd.exe")
-            args = ' /D /S /C "' + _prepare_windows_encoding(command, cwd) + '"'
-        else:
-            argv = ["/bin/bash" if level else "/bin/sh", "-c", command]
-            if level:
-                argv = sandbox_argv(argv, cwd, workspace, level)
-            shell, *args = argv
+        shell, args = policy["prepare"](command, cwd, workspace)
         self._record = tempfile.TemporaryFile("w+b")
         try:
-            self.terminal = PlatformPty(shell, str(cwd), 100, 30, args=args)
+            self.terminal = PlatformPty(shell, str(cwd), 100, 30, args=args, policy=policy)
         except BaseException:
             self._record.close()
             raise
         self.pid = self.terminal.pid
 
+    def discard_record(self):
+        with self._lock:
+            self._record.close()
+
     def read(self, offset):
         with self._lock:
+            if self._record.closed:
+                return b"", True
             self._record.seek(offset)
             data = self._record.read(32768)
             return data, not data and self.status != "running"
 
     def tail(self, lines):
         with self._lock:
+            if self._record.closed:
+                return ""
             pos = self._record.seek(0, os.SEEK_END)
             blocks = []
             newlines = 0
@@ -158,13 +157,15 @@ class BackgroundTaskManager:
             except Exception:
                 logger.exception("终端任务状态回调失败")
 
-    def start(self, command, cwd=None, *, workspace=None):
+    def start(self, command, cwd=None, *, workspace=None, policy=None, window_id=""):
         try:
-            if classify_command(command) == "block":
-                raise ValueError(f"命令被安全策略拦截: {command}")
+            if policy is None:
+                policy = caps_for("process.policy", plugin="terminal", surface="tool")
+            if policy is None:
+                raise RuntimeError("终端插件缺少 process.policy 能力")
             root = Path(workspace or Path.cwd()).resolve()
             with self._lock:
-                task = TerminalTask(command, root, (root / (cwd or ".")).resolve())
+                task = TerminalTask(command, root, (root / (cwd or ".")).resolve(), policy, window_id)
                 task.thread = threading.Thread(target=task.run, args=(self._emit,), daemon=True)
                 self._tasks[task.task_id] = task
                 try:
@@ -174,25 +175,35 @@ class BackgroundTaskManager:
                     task.terminal.close()
                     raise
                 self._emit("started", task, command)
-            self.tasks_for_workspace(root)
+            self.tasks_for_window(window_id)
             return task.task_id, f"✅ 后台任务已启动\n- 任务ID: {task.task_id}\n- PID: {task.pid}\n- 命令: {command}"
         except Exception as exc:
             return "", f"❌ 启动失败: {exc}"
 
-    def get(self, task_id):
+    def get(self, task_id, window_id=""):
         with self._lock:
-            return self._tasks.get(task_id)
+            task = self._tasks.get(task_id)
+            return task if task and task.window_id == window_id else None
 
-    def tasks_for_workspace(self, workspace=None):
+    def forget_finished(self, task_id, window_id):
+        with self._lock:
+            task = self.get(task_id, window_id)
+            if task is None or task.status == "running":
+                return False
+            del self._tasks[task_id]
+            task.discard_record()
+            return True
+
+    def tasks_for_window(self, window_id):
         with self._lock:
             finished = sorted((t for t in self._tasks.values() if t.finished_at), key=lambda t: t.finished_at)
             for task in finished[:-20]:
                 if time.monotonic() - task.finished_at > 1800:
-                    del self._tasks[task.task_id]
-            return [t for t in reversed(self._tasks.values()) if workspace is None or t.workspace == workspace]
+                    self.forget_finished(task.task_id, task.window_id)
+            return [task for task in reversed(self._tasks.values()) if task.window_id == window_id]
 
-    def stop(self, task_id):
-        task = self.get(task_id)
+    def stop(self, task_id, window_id=""):
+        task = self.get(task_id, window_id)
         if task is None:
             return False, f"❌ 任务不存在: {task_id}"
         if task.status != "running":
@@ -203,14 +214,14 @@ class BackgroundTaskManager:
             return False, f"❌ 等待终端停止超时: {task_id}"
         return True, f"✅ 已终止任务: {task_id} (PID: {task.pid})"
 
-    def list_tasks(self):
-        tasks = self.tasks_for_workspace()
+    def list_tasks(self, window_id=""):
+        tasks = self.tasks_for_window(window_id)
         if not tasks:
             return "📭 暂无后台任务"
         return "\n".join(f"{t.task_id}  {t.status}  PID {t.pid}  {t.command}" for t in tasks)
 
-    def get_logs(self, task_id, lines=100):
-        task = self.get(task_id)
+    def get_logs(self, task_id, lines=100, window_id=""):
+        task = self.get(task_id, window_id)
         if task is None:
             return f"❌ 任务不存在: {task_id}"
         output = task.tail(max(1, int(lines or 100)))

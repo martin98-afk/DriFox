@@ -108,7 +108,7 @@ new QWebChannel(qt.webChannelTransport, function (channel) {
         const names = style.monospace && style.monospace.length ? style.monospace : [style.family];
         term.options.fontFamily = names.map(name => JSON.stringify(name)).concat("monospace").join(", ");
         // 终端正文比宿主字号收一档，命令行密度更高；下限 10px 保证可读。
-        term.options.fontSize = Math.max(10, style.size - 1);
+        term.options.fontSize = style.terminalFontSize;
         const theme = { background: style.background, foreground: style.foreground, cursor: style.foreground };
         if (!style.dark) {
             // PowerShell 的命令高亮使用 ANSI 亮黄，白底下改用深琥珀色。

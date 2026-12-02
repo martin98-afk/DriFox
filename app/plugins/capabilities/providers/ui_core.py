@@ -2476,6 +2476,7 @@ def register(registry) -> None:
     reg.register("team.read", _team_read, surface="ui", owner="core:ui")
     # 进程级
     reg.register("cache.purge", _cache_purge, surface="ui", owner="core:ui")
+    reg.register("process.policy", process_core.process_policy, surface="ui", owner="core:ui")
     reg.register("process.start", process_core.process_start, surface="ui", owner="core:ui")
     reg.register("app.restart", _app_restart, surface="ui", owner="core:ui")
     # process.start 首启确认框从插件后台线程走 _dispatch：_Dispatcher 单例必须

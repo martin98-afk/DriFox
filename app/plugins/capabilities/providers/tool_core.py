@@ -659,5 +659,6 @@ def register(registry) -> None:
     registry.register("net.upload", _gitee, surface="tool", owner="core:tool")
     registry.register("net.download", net_sync.net_download, surface="tool", owner="core:net")
     registry.register("subagent.run", _subagent, surface="tool", owner="core:tool")
+    registry.register("process.policy", process_core.process_policy, surface="tool", owner="core:tool")
     registry.register("process.start", process_core.process_start, surface="tool", owner="core:tool")
     registry.register("ui.artifacts.show", _artifacts_show, surface="tool", owner="core:tool")

@@ -4,7 +4,7 @@ import re
 import sys
 from pathlib import Path
 
-from app.plugins.sdk import ToolResult
+from app.plugins.sdk import ToolResult, caps_for
 
 # UI 与工具由宿主分别加载，通过插件私有包共享同一进程表。
 _plugin_dir = str(Path(__file__).resolve().parents[1])
@@ -15,13 +15,18 @@ from drifox_terminal.tasks import manager
 
 
 def _background_task_impl(tool_ctx, **kwargs):
+    window_id = tool_ctx.get("window_id") or tool_ctx.get("team_window_id") or f"session:{tool_ctx.get('session_id') or ''}"
     action = str(kwargs.get("action") or "").strip().lower()
     if action == "start":
         command = kwargs.get("command", "")
         if not command:
             return ToolResult(False, error="action=start 需要 command")
         workspace = Path(tool_ctx.get("workdir") or Path.cwd())
-        _, message = manager.start(command, kwargs.get("cwd"), workspace=workspace)
+        pool = tool_ctx.get("capabilities")
+        if pool is not None and "process.policy" not in pool:
+            return ToolResult(False, error="终端插件缺少 process.policy 能力")
+        policy = pool["process.policy"] if pool is not None else None
+        _, message = manager.start(command, kwargs.get("cwd"), workspace=workspace, policy=policy, window_id=window_id)
         if message.startswith("❌"):
             return ToolResult(False, error=message)
         return ToolResult(True, content=message)
@@ -29,12 +34,13 @@ def _background_task_impl(tool_ctx, **kwargs):
     if action in ("stop", "logs") and not task_id:
         return ToolResult(False, error=f"action={action} 需要 task_id")
     if action == "stop":
-        success, message = manager.stop(task_id)
+        success, message = manager.stop(task_id, window_id)
         return ToolResult(success, content=message)
     if action == "logs":
-        return ToolResult(True, content=manager.get_logs(task_id, kwargs.get("lines", 100)))
+        content = manager.get_logs(task_id, kwargs.get("lines", 100), window_id)
+        return ToolResult(not content.startswith("❌"), content=content)
     if action == "list":
-        return ToolResult(True, content=manager.list_tasks())
+        return ToolResult(True, content=manager.list_tasks(window_id))
     return ToolResult(False, error=f"未知 action: {action}（支持 start/stop/logs/list）")
 
 
@@ -132,9 +138,10 @@ def _preview_target(args, result):
 
 
 def _open_preview(task_id):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-    page = UIPluginRegistry.get_instance().open_workbench_page("terminal")
+    workbench = caps_for("window.workbench", plugin="terminal", surface="ui")
+    if workbench is None:
+        raise RuntimeError("终端插件缺少 window.workbench 能力")
+    page = workbench["page"]("terminal")
     if page is not None:
         page.show_task(task_id)
 

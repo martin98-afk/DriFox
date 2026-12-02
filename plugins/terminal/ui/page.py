@@ -1,6 +1,8 @@
 """终端工作台页：按当前聊天窗口和工作目录保存终端标签。"""
 
 import json
+import re
+from html import escape
 from pathlib import Path
 import queue
 import sys
@@ -109,7 +111,7 @@ def monospace_stack(family):
     fixed = QFontDatabase.systemFont(QFontDatabase.FixedFont).family()
     if fixed and fixed not in stack:
         stack.append(fixed)
-    return stack
+    return stack or ["monospace"]
 
 
 class TaskBridge(_ViewBridge):
@@ -191,6 +193,7 @@ def make_terminal(shell, cwd, appearance, task=None):
     layout.setContentsMargins(0, 0, 0, 0)
     layout.setSpacing(0)
     prompt = QLabel(f"{task.cwd}> {task.command}")
+    prompt.setObjectName("terminalCommand")
     prompt.setTextFormat(Qt.PlainText)
     prompt.setTextInteractionFlags(Qt.TextSelectableByMouse)
     prompt.setWordWrap(True)
@@ -202,11 +205,14 @@ def make_terminal(shell, cwd, appearance, task=None):
 
 
 class TerminalGroup(QWidget):
-    def __init__(self, cwd, parent):
+    taskForgotten = pyqtSignal(str)
+
+    def __init__(self, cwd, window_id, parent):
         super().__init__(parent)
         from app.plugins.sdk import ElidedLabel
 
         self.cwd = cwd
+        self.window_id = window_id
         self.serial = 0
         self.task_views = {}
         self.setObjectName("terminalGroup")
@@ -227,7 +233,13 @@ class TerminalGroup(QWidget):
         self.selector.setToolTip("切换终端")
         self.selector.setAccessibleName("切换终端")
         self.menu = QMenu(self.selector)
+        self.menu.setToolTipsVisible(True)
         self.menu.aboutToShow.connect(self._populate_menu)
+        self.menu_timer = QTimer(self.menu)
+        self.menu_timer.setInterval(400)
+        self.menu_timer.timeout.connect(self._refresh_task_actions)
+        self.menu.aboutToShow.connect(lambda: self.menu_timer.start())
+        self.menu.aboutToHide.connect(self.menu_timer.stop)
         self.selector.setMenu(self.menu)
         bar.addWidget(self.selector)
         directory = ElidedLabel(Path(cwd).name or cwd)
@@ -281,6 +293,12 @@ class TerminalGroup(QWidget):
                 font-family: {json.dumps(font.family(), ensure_ascii=False)};
                 font-size: {font.pixelSize()}px;
             }}
+            QLabel#terminalCommand {{
+                font-family: {json.dumps(appearance["monospace"][0], ensure_ascii=False)};
+                font-size: {appearance["terminalFontSize"]}px;
+                font-weight: normal; font-style: normal;
+                color: {ink}; background: transparent;
+            }}
             QLabel#terminalDirectory {{ color: {muted}; background: transparent; }}
             QToolButton {{ border: 1px solid transparent; background: transparent; color: {ink};
                            padding: 5px; border-radius: 5px; }}
@@ -307,26 +325,46 @@ class TerminalGroup(QWidget):
             action.triggered.connect(lambda checked, index=i: self.tabs.setCurrentIndex(index))
             self.menu.addAction(action)
 
-        tasks = manager.tasks_for_workspace(Path(self.cwd).resolve())
-        if tasks or self.task_views:
+        tasks = manager.tasks_for_window(self.window_id) if self.window_id else []
+        if tasks:
             self.menu.addSection("后台任务")
-        listed = set()
         for task in tasks:
-            listed.add(task.task_id)
-            state = {"running": "运行中", "completed": "已退出", "stopped": "已停止"}[task.status]
-            command = " ".join(task.command.split())
-            label = command if len(command) <= 48 else command[:47] + "…"
-            action = self.menu.addAction(f"{label.replace('&', '&&')} · {state} · {task.task_id}")
+            action = self.menu.addAction("")
+            action.setData(task.task_id)
+            action.setToolTip(f"<qt>{escape(task.command)}<br>{task.task_id}</qt>")
             action.setCheckable(True)
             view = self.task_views.get(task.task_id)
             action.setChecked(view is not None and view is self.tabs.currentWidget())
-            action.triggered.connect(lambda checked, task=task: self.open_task(task))
-        for task_id, view in self.task_views.items():
-            if task_id not in listed:
-                action = self.menu.addAction(view.windowTitle())
-                action.triggered.connect(lambda checked, view=view: self.tabs.setCurrentWidget(view))
+            action.triggered.connect(lambda checked, tid=task.task_id: self.open_task(tid))
+        self._refresh_task_actions()
 
-    def open_task(self, task):
+    def _refresh_task_actions(self):
+        metrics = self.menu.fontMetrics()
+        width = min(320, self.width())
+        for action in self.menu.actions():
+            task_id = action.data()
+            if not task_id:
+                continue
+            task = manager.get(task_id, self.window_id)
+            if task is None:
+                action.setVisible(False)
+                continue
+            state = {"running": "运行中", "completed": "已退出", "stopped": "已停止"}[task.status]
+            # 仅压缩显示文本；完整原文保留在提示与执行记录中。
+            command = " ".join(task.command.split())
+            match = re.match(r"""(?:"([^"]+)"|'([^']+)'|(\S+))(.*)""", command)
+            if match:
+                executable = next(part for part in match.groups()[:3] if part is not None)
+                command = re.split(r"[/\\]", executable)[-1] + match.group(4)
+            suffix = f" · {state}"
+            available = max(12, width - 64 - metrics.horizontalAdvance(suffix))
+            label = metrics.elidedText(command, Qt.ElideMiddle, available)
+            action.setText(label.replace("&", "&&") + suffix)
+
+    def open_task(self, task_id):
+        task = manager.get(task_id, self.window_id)
+        if task is None:
+            return
         view = self.task_views.get(task.task_id)
         if view is None:
             view = make_terminal(None, self.cwd, self.appearance, task)
@@ -356,9 +394,22 @@ class TerminalGroup(QWidget):
     def close_current(self):
         view = self.tabs.currentWidget()
         if view is not None:
-            self.task_views.pop(view.windowTitle(), None)
+            task_id = view.windowTitle()
+            if task_id in self.task_views:
+                self.detach_task(task_id)
+                if manager.forget_finished(task_id, self.window_id):
+                    self.taskForgotten.emit(task_id)
+            else:
+                self.tabs.removeWidget(view)
+                view.deleteLater()
+
+    def detach_task(self, task_id):
+        view = self.task_views.pop(task_id, None)
+        if view is not None:
             self.tabs.removeWidget(view)
             view.deleteLater()
+
+
 
 
 class TerminalPage(QWidget):
@@ -375,8 +426,10 @@ class TerminalPage(QWidget):
         self.refresh_data()
 
     def refresh_data(self):
-        if not self.isVisible():
-            return
+        if self.isVisible():
+            self._refresh_group()
+
+    def _refresh_group(self):
         provider = self._context.get("context_provider")
         ctx = provider() if callable(provider) else self._context
         if not isinstance(ctx, dict):
@@ -385,17 +438,20 @@ class TerminalPage(QWidget):
         key = (ctx.get("window_id"), ctx.get("project_name"), cwd)
         dark = ctx.get("is_dark", True)
         fallback = QFontInfo(QApplication.font())
+        font_size = ctx.get("font_size") or fallback.pixelSize()
         appearance = {
             "family": ctx.get("font_family") or fallback.family(),
             "monospace": monospace_stack(ctx.get("font_family") or fallback.family()),
-            "size": ctx.get("font_size") or fallback.pixelSize(),
+            "size": font_size,
+            "terminalFontSize": max(10, font_size - 1),
             "dark": dark,
             "background": "#16191d" if dark else "#ffffff",
             "foreground": "#e1e5ea" if dark else "#24292f",
         }
         group = self._groups.get(key)
         if group is None:
-            group = TerminalGroup(cwd, self)
+            group = TerminalGroup(cwd, ctx.get("window_id") or "", self)
+            group.taskForgotten.connect(self._forget_task_views)
             self._groups[key] = group
             group.apply_appearance(appearance)
             group.new_terminal()
@@ -407,17 +463,21 @@ class TerminalPage(QWidget):
         else:
             group.apply_appearance(appearance)
         self._stack.setCurrentWidget(group)
+        return group
+
+    def _forget_task_views(self, task_id):
+        for group in self._groups.values():
+            group.detach_task(task_id)
 
     def show_task(self, task_id):
         from PyQt5.QtWidgets import QToolTip
 
-        self.refresh_data()
-        group = self._stack.currentWidget()
-        task = manager.get(task_id)
-        if group and task and task.workspace == Path(group.cwd).resolve():
-            group.open_task(task)
+        # 从收起的工作台进入预览时，展开动画可能尚未触发 showEvent。
+        group = self._refresh_group()
+        if group and group.window_id and manager.get(task_id, group.window_id):
+            group.open_task(task_id)
         else:
-            QToolTip.showText(self.mapToGlobal(self.rect().center()), "当前项目中找不到这条终端任务记录", self)
+            QToolTip.showText(self.mapToGlobal(self.rect().center()), "此记录已清理、应用已重启，或任务属于其他标签页", self)
 
     def refresh_theme(self):
         self.refresh_data()

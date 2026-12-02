@@ -24,11 +24,10 @@ def default_shell() -> str:
 if sys.platform == "win32":
 
     class PlatformPty:
-        def __init__(self, shell, cwd, cols, rows, *, args=None):
+        def __init__(self, shell, cwd, cols, rows, *, policy, args=None):
             from winpty import PTY
-            from app.tools.command_runtime import create_quota_job
 
-            self.job = create_quota_job()
+            self.job = policy["create_job"]()
             if self.job is None:
                 raise OSError("无法创建终端进程组")
             self.pty = PTY(cols, rows)
@@ -78,7 +77,7 @@ if sys.platform == "win32":
 else:
 
     class PlatformPty:
-        def __init__(self, shell, cwd, cols, rows, *, args=None):
+        def __init__(self, shell, cwd, cols, rows, *, policy, args=None):
             import pty
 
             self.fd, slave = pty.openpty()
@@ -167,6 +166,9 @@ class ShellSession:
     """有界输出队列对高速输出实施背压，关闭及输入不依赖 WebEngine 消费速度。"""
 
     def __init__(self, cwd, shell, cols, rows, notify):
+        from app.plugins.sdk import caps_for
+
+        self.policy = caps_for("process.policy", plugin="terminal", surface="ui")
         self.output: queue.Queue[tuple[str, bool]] = queue.Queue(maxsize=32)
         self._notify = notify
         self._input = queue.SimpleQueue()
@@ -184,7 +186,9 @@ class ShellSession:
     def _run(self, cwd, shell, cols, rows):
         terminal = None
         try:
-            terminal = PlatformPty(shell, cwd, cols, rows)
+            if self.policy is None:
+                raise RuntimeError("终端插件缺少 process.policy 能力")
+            terminal = PlatformPty(shell, cwd, cols, rows, policy=self.policy)
             while not self._stopped.is_set():
                 try:
                     action = self._input.get_nowait()

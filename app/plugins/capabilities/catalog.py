@@ -298,6 +298,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
             _M,
             "打开/刷新右侧工作台页；page(key) 取页面实例供插件对自己的页做原位操作",
             _UI,
+            value_style="value",
         ),
         # ── 插件管理 ──
         _spec("plugin.read", _L, "已安装插件列表/元数据", _UI),
@@ -379,6 +380,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
             "在宿主线程池跑插件后台任务（返回 handle：cancelled/progress；完成回调回主线程）",
             _BOTH,
         ),
+        _spec("process.policy", _M, "按宿主策略准备命令、沙箱和进程配额", _BOTH, value_style="value"),
         _spec("process.start", _H, "启动后台进程（argv 数组、无 shell；独立于宿主生命周期）", _BOTH),
         _spec(
             "app.restart",

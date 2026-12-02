@@ -124,25 +124,55 @@ def test_background_task_from_tool_to_terminal(qtbot, tmp_path, monkeypatch):
     write_text_keep_eol(
         subdir / "demo.py",
         (
-            "import sys\n"
+            "import sys, time\n"
+            "from pathlib import Path\n"
             "print('first output', flush=True)\n"
             "print('answer=' + input(), flush=True)\n"
             "print('last output', file=sys.stderr)\n"
+            "while not Path('finish').exists(): time.sleep(0.02)\n"
             "sys.exit(7)\n"
         ),
     )
     command = f'"{sys.executable}" -u demo.py'
-    result = entry.impl({"workdir": tmp_path}, action="start", command=command, cwd="child")
+    denied = entry.impl({"workdir": tmp_path, "capabilities": {}}, action="start", command=command)
+    assert not denied.success and "process.policy" in denied.error
+    result = entry.impl({"workdir": tmp_path, "team_window_id": "a"}, action="start", command=command, cwd="child")
     assert result.success, result.error
     from drifox_terminal.tasks import manager
 
-    (task,) = manager.tasks_for_workspace(tmp_path)
-    assert not manager.tasks_for_workspace(subdir)
+    (task,) = manager.tasks_for_window("a")
+    assert not manager.tasks_for_window("b")
+    other = {"workdir": tmp_path, "window_id": "b"}
+    assert task.task_id not in entry.impl(other, action="list").content
+    for action in ("logs", "stop"):
+        assert not entry.impl(other, action=action, task_id=task.task_id).success
 
     registry = UIPluginRegistry()
     assert registry.load_plugin("terminal", plugins / "terminal")
     info = next(info for info in registry.get_workbench_tabs() if info.page_id == "terminal")
-    page = info.widget_class(context={"project_root": str(tmp_path), "font_size": 15})
+    from types import SimpleNamespace
+    from PyQt5.QtWidgets import QWidget
+    from app.widgets.tab_manager_window import TabManagerWindow
+    from app.widgets.workbench_panel import WorkbenchPanel
+
+    active = {"window_id": "a", "font_size": 15}
+
+    class ChatTab(QWidget):
+        def _build_ui_context(self):
+            return {**active, "project_root": str(tmp_path), "window_id": self._window_id, "main_widget": self}
+
+    chats = {}
+    for window_id in ("a", "b"):
+        chat = ChatTab()
+        chat._window_id = window_id
+        qtbot.addWidget(chat)
+        chats[window_id] = chat
+    host = SimpleNamespace(_window_id="global", get_current_window=lambda: chats[active["window_id"]])
+    host._build_ui_context = lambda: TabManagerWindow._build_ui_context(host)
+    panel = SimpleNamespace(_host_window=lambda: host)
+    context = WorkbenchPanel._build_page_context(panel, "terminal")
+    assert context["window_id"] == "a" and context["main_widget"] is chats["a"]
+    page = info.widget_class(context=context)
     qtbot.addWidget(page)
     page.resize(680, 380)
     place_offscreen(page)
@@ -152,7 +182,11 @@ def test_background_task_from_tool_to_terminal(qtbot, tmp_path, monkeypatch):
 
     def open_record():
         group._populate_menu()
-        next(action for action in group.menu.actions() if task.task_id in action.text()).trigger()
+        action = next(action for action in group.menu.actions() if action.data() == task.task_id)
+        assert task.task_id in action.toolTip() and task.task_id not in action.text()
+        assert str(Path(sys.executable).parent) not in action.text()
+        assert "运行中" in action.text()
+        action.trigger()
         return group.tabs.currentWidget()
 
     assert entry.metadata["preview_target"]({"action": "start"}, result.content) == task.task_id
@@ -178,11 +212,32 @@ def test_background_task_from_tool_to_terminal(qtbot, tmp_path, monkeypatch):
 
         def shows_first_output():
             record = terminal_text(view) or ""
-            assert "first output" in record, (record, manager.get_logs(task.task_id))
+            assert "first output" in record, (record, manager.get_logs(task.task_id, window_id="a"))
 
         qtbot.waitUntil(shows_first_output, timeout=10000)
-        assert "demo.py" in view.findChild(QLabel).text()
+        prompt = view.findChild(QLabel, "terminalCommand")
+        assert "demo.py" in prompt.text()
+        page.setStyleSheet('QLabel {font-family: "Arial"; font-size: 9px; color: black;}')
+        for dark, size in ((True, 15), (False, 19)):
+            active.update(is_dark=dark, font_size=size)
+            page.refresh_theme()
+            assert prompt.font().family() == group.appearance["monospace"][0]
+            assert prompt.font().pixelSize() == size - 1
+            assert prompt.palette().color(prompt.foregroundRole()).name() == group.appearance["foreground"]
         assert open_record() is view
+        active["window_id"] = "b"
+        page.refresh_data()
+        other_group = page._stack.currentWidget()
+        other_group._populate_menu()
+        assert not any(action.data() == task.task_id for action in other_group.menu.actions())
+        page.show_task(task.task_id)
+        assert not other_group.task_views
+        page.hide()
+        active["window_id"] = "a"
+        page.show_task(task.task_id)
+        assert page._stack.currentWidget() is group
+        assert group.tabs.currentWidget() is view
+        page.show()
         group.close_button.click()
         assert task.status == "running"
         view = open_record()
@@ -190,6 +245,13 @@ def test_background_task_from_tool_to_terminal(qtbot, tmp_path, monkeypatch):
         target = view.focusProxy().focusProxy()
         QTest.keyClicks(target, "ok")
         QTest.keyClick(target, Qt.Key.Key_Return)
+        qtbot.waitUntil(lambda: "answer=ok" in (terminal_text(view) or ""))
+        group.menu.popup(group.selector.mapToGlobal(QPoint(0, group.selector.height())))
+        current_action = next(action for action in group.menu.actions() if action.data() == task.task_id)
+        assert "运行中" in current_action.text()
+        (subdir / "finish").touch()
+        qtbot.waitUntil(lambda: "已退出" in current_action.text(), timeout=10000)
+        group.menu.hide()
         qtbot.waitUntil(lambda: "退出码 7" in (terminal_text(view) or ""), timeout=10000)
         record = terminal_text(view)
         assert "answer=ok" in record, (record, task.tail(50))
@@ -200,8 +262,14 @@ def test_background_task_from_tool_to_terminal(qtbot, tmp_path, monkeypatch):
             < record.index("last output")
             < record.index("退出码 7")
         )
+        group.close_button.click()
+        assert not group.task_views
+        assert manager.get(task.task_id, "a") is None
+        assert task._record.closed
+        group._populate_menu()
+        assert not any(action.data() == task.task_id for action in group.menu.actions())
     finally:
         if task.status == "running":
-            manager.stop(task.task_id)
+            manager.stop(task.task_id, "a")
         page.deleteLater()
         registry.unload_plugin("terminal")

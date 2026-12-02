@@ -882,7 +882,9 @@ class WorkbenchPanel(QWidget):
             if win is None or not hasattr(win, "_build_ui_context"):
                 return {}
             context = win._build_ui_context()
-            return callback_context(plugin_name, win, context) if plugin_name else context
+            # 顶层工作台委托当前聊天页提供上下文，能力池也须绑定该页的窗口。
+            owner = context.get("main_widget") or win
+            return callback_context(plugin_name, owner, context) if plugin_name else context
 
         try:
             context = current_context()

@@ -17,6 +17,6 @@
         "ui": true,
         "tools": true
     },
-    "capabilities": [],
+    "capabilities": ["process.policy", "window.workbench"],
     "api_version": 2
 }
