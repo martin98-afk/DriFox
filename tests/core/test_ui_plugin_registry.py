@@ -29,6 +29,45 @@ def test_initial_state_is_empty():
     reg.reset()  # 清理
 
 
+def test_reset_clears_all_plugin_slots_and_registry_event_subscriptions():
+    """reset 必须清理后续新增扩展点，且不能留下旧 registry 的事件回调"""
+    from app.core.infra.ui_event_bus import EV_PROJECT_CHANGED, EV_THEME_CHANGED, UIEventBus
+
+    reg = UIPluginRegistry.get_instance()
+    reg.reset()
+    reg = UIPluginRegistry.get_instance()
+    reg.register_service("test-service", object(), plugin_name="plug-reset")
+    reg.register_sync_file("plug-reset", "test-file", object())
+    reg.register_workbench_tab("plug-reset", "test-page", "测试", object)
+    reg.register_titlebar_widget("plug-reset", "test-slot", lambda _host: object())
+    reg.register_file_opener("plug-reset", "test-opener", lambda _path: True, lambda _path: True)
+    reg.register_ui_module("test-module", lambda: object(), plugin_name="plug-reset")
+    from app.core.commands.command_manager import CommandManager
+
+    command_manager = CommandManager.get_instance()
+    assert command_manager.has_command("test-page")
+
+    old_reg = reg
+    reg.reset()
+
+    assert old_reg._services == {}
+    assert old_reg._sync_files == {}
+    assert old_reg._workbench_tabs == {}
+    assert old_reg._titlebar_widgets == {}
+    assert old_reg._file_openers == {}
+    assert old_reg._ui_modules == {}
+    assert not command_manager.has_command("test-page")
+
+    bus = UIEventBus.get_instance()
+    for event in (EV_PROJECT_CHANGED, EV_THEME_CHANGED):
+        for _plugin, callback_ref in bus._subs.get(event, []):
+            try:
+                callback = callback_ref()
+            except TypeError:
+                callback = callback_ref
+            assert getattr(callback, "__self__", None) is not old_reg
+
+
 def test_dataclass_construction():
     """数据类可正常构造"""
     r = ContentRendererInfo(

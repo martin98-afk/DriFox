@@ -3714,7 +3714,8 @@ class UIPluginRegistry:
         widget_now = win_instances.get(card_id)
         if widget_now is not None:
             try:
-                if widget_now.isVisible():
+                is_visible = getattr(widget_now, "isVisible", None)
+                if callable(is_visible) and is_visible():
                     from app.utils.theme_style import ensure_theme_fresh
 
                     ensure_theme_fresh(widget_now)
@@ -4688,11 +4689,14 @@ class UIPluginRegistry:
             # 窗口白闪，且可见性变化会同步联动 Chromium renderer——摘除若发生在
             # 该联动栈内会走进 Qt5WebEngineWidgets 销毁链读 0x0 崩溃。收敛顺序
             # 必须为 hide → 容器摘除 → setParent(None) → deleteLater。
-            try:
-                widget.hide()
-            except RuntimeError:
-                pass
-            parent_container = widget.parent()
+            hide = getattr(widget, "hide", None)
+            if callable(hide):
+                try:
+                    hide()
+                except RuntimeError:
+                    pass
+            parent_getter = getattr(widget, "parent", None)
+            parent_container = parent_getter() if callable(parent_getter) else None
             if parent_container is not None and hasattr(parent_container, "remove_card"):
                 try:
                     parent_container.remove_card(card_id)
@@ -4700,8 +4704,12 @@ class UIPluginRegistry:
                     pass
 
             # 3. 标记为待删除
-            widget.setParent(None)
-            widget.deleteLater()
+            set_parent = getattr(widget, "setParent", None)
+            if callable(set_parent):
+                set_parent(None)
+            delete_later = getattr(widget, "deleteLater", None)
+            if callable(delete_later):
+                delete_later()
 
             # ── 兜底恢复：强制检查并恢复输入区 ──
             # 场景：上述 hide_card 可能因 RuntimeError（widget 已被销毁）提前返回
@@ -4975,23 +4983,68 @@ class UIPluginRegistry:
 
     def reset(self) -> None:
         """清空所有状态（仅供测试使用）"""
+        # reset 也要执行宿主级事件退订。这里的两个订阅没有 plugin_name，
+        # 不能依赖 unload_plugin 的 unsubscribe_plugin 清理，否则旧 registry
+        # 会继续被 UIEventBus 持有，重建单例后仍会收到事件。
+        try:
+            from app.core.infra.ui_event_bus import EV_PROJECT_CHANGED, EV_THEME_CHANGED, UIEventBus
+
+            bus = UIEventBus.get_instance()
+            bus.unsubscribe(EV_PROJECT_CHANGED, self._on_project_changed_event)
+            bus.unsubscribe(EV_THEME_CHANGED, self._on_theme_changed_event)
+        except Exception:
+            pass
+        # UI 注册表是 UI 命令的账本，清空账本前先注销已实际接管的命令，
+        # 否则 CommandManager 会留下指向旧插件闭包的命令。
+        for command_name in list(self._ui_commands):
+            self.unregister_ui_command(command_name)
         self._content_renderers.clear()
+        self._tag_renderers.clear()
         self._fence_renderers.clear()
         self._plugin_paths.clear()
         self._message_factories.clear()
         self._floating_cards.clear()
+        self._card_inline_panels.clear()
+        self._inline_panel_cards.clear()
         self._welcome_tabs.clear()
         self._welcome_actions.clear()
-        self._settings_tabs.clear()
         self._mention_providers.clear()
+        self._identity_name_providers.clear()
+        self._identity_avatar_providers.clear()
+        self._sidebar_items.clear()
+        self._input_buttons.clear()
+        self._context_actions.clear()
+        self._settings_cards.clear()
+        self._file_openers.clear()
+        self._settings_tabs.clear()
+        self._titlebar_tabs.clear()
+        self._titlebar_widgets.clear()
+        self._footer_stats.clear()
+        self._footer_actions.clear()
+        self._sync_files.clear()
+        self._services.clear()
+        self._workbench_tabs.clear()
+        self._workbench_card_tabs.clear()
+        self._workbench_card_scopes.clear()
+        self._workspace_pages.clear()
+        for region in self._regions.values():
+            region.get("entries", {}).clear()
+        self._ui_modules.clear()
         self._loaded_plugins.clear()
         self._main_widget = None
         self._ui_command_names.clear()
+        self._ui_commands.clear()
+        self._ui_applied_names.clear()
+        self._card_command_names.clear()
+        self._workbench_tab_command_names.clear()
         self._card_widget_instances.clear()
         self._context_provider = None
         self._window_main_widgets.clear()
         self._context_providers.clear()
         self._welcome_refresh_pending = False
+        self._ui_signatures.clear()
+        self._signature_watch_started = False
+        self._pending_card_restore.clear()
         self._tab_card_visibility.clear()
         self._active_tab_scope = None
         self._tab_sync_in_progress = False

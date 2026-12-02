@@ -18,10 +18,7 @@ top_k 截断）；其中转执行即 CodeBuddy 的 DeferExecuteTool。
 import json
 
 from app.plugins.sdk import ToolResult
-from app.plugins.sdk import tool_registry_api
-# 模块级符号：测试注入点（tool_registry_api 会优先用它）
-from app.tools.registry import ToolRegistry  # noqa: E402
-from app.tools.tool_name_mapper import ToolNameMapper
+from app.plugins.sdk import normalize_tool_name, tool_registry_api
 
 GROUP_TOOL_SEARCH = "工具搜索"
 
@@ -108,7 +105,7 @@ def _denied_hit(name: str, denied: frozenset) -> bool:
     """工具是否被当前角色 deny（原生小写；MCP 以 "mcp" 代表全体）。"""
     if not denied:
         return False
-    native = ToolNameMapper.to_native(name).lower()
+    native = normalize_tool_name(name).lower()
     return native in denied or ("mcp" in denied and native.startswith("mcp__"))
 
 
@@ -276,18 +273,26 @@ def _search_impl(tool_ctx=None, **kw):
 
     # 精确查找优先（registry → 别名 → MCP）
     if tool_names:
-        reg = ToolRegistry.get_instance()
+        registry = _tool_api("read")
+        reg_has = registry["has"] if registry is not None else None
+        reg_get = registry["get"] if registry is not None else None
+        reg_list = registry["list"] if registry is not None else None
         mcp_by_name = {_fname(s): s for s in mcp_schemas}
         for raw in tool_names:
             name = raw.strip()
             if not name:
                 continue
             hit = None
-            if not _denied_hit(name, denied) and name != _SELF_NAME and reg.has(name):
-                entry = reg.get(name)
+            if (
+                not _denied_hit(name, denied)
+                and name != _SELF_NAME
+                and callable(reg_has)
+                and reg_has(name)
+            ):
+                entry = reg_get(name) if callable(reg_get) else None
                 hit = entry.schema if entry is not None else None
             elif not _denied_hit(name, denied):
-                for target in reg.list():
+                for target in reg_list() if callable(reg_list) else []:
                     if _denied_hit(target.name, denied):
                         continue
                     if name.lower() in [a.lower() for a in (target.aliases or [])]:

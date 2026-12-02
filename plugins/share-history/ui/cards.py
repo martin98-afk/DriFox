@@ -137,6 +137,7 @@ class _RecordItem(QFrame):
 
     deleted = pyqtSignal(int)  # 删除请求，携带 record id
     downloaded = pyqtSignal(int, str)  # 下载完成，携带 record id 与本地路径
+    imported = pyqtSignal(int, str)  # 导入完成，携带 record id 与本地路径
 
     def __init__(
         self,
@@ -161,6 +162,7 @@ class _RecordItem(QFrame):
         self._copy_btn: Optional[QPushButton] = None
         self._missing_btn: Optional[QPushButton] = None
         self._download_btn: Optional[QPushButton] = None
+        self._import_btn: Optional[QPushButton] = None
         self._delete_btn: Optional[QToolButton] = None
         # 操作行（可整体重建：下载完成后行内刷新，不重载列表）
         self._action_row: Optional[QHBoxLayout] = None
@@ -168,6 +170,7 @@ class _RecordItem(QFrame):
         # 下载线程/worker 引用（防止局部变量被 GC 导致线程信号丢失）
         self._download_thread: Optional[QThread] = None
         self._download_worker: Optional[_DownloadWorker] = None
+        self._download_mode = "download"
 
         self._setup_ui()
 
@@ -272,6 +275,7 @@ class _RecordItem(QFrame):
         self._copy_btn = None
         self._missing_btn = None
         self._download_btn = None
+        self._import_btn = None
         self._delete_btn = None
 
         rec = self._record
@@ -284,6 +288,7 @@ class _RecordItem(QFrame):
 
         has_file = bool(file_path) and Path(file_path).exists()
         has_url = bool(upload_url)
+        importable = self._is_importable()
 
         if has_file:
             self._open_btn = QPushButton(FluentIcon.FOLDER.icon(), "打开", self)
@@ -302,6 +307,13 @@ class _RecordItem(QFrame):
             self._missing_btn.setFixedHeight(26)
             self._missing_btn.setEnabled(False)
             row.addWidget(self._missing_btn)
+
+        if importable:
+            self._import_btn = QPushButton(FluentIcon.DOWNLOAD.icon(), "导入", self)
+            self._import_btn.setFixedHeight(26)
+            self._import_btn.setCursor(Qt.PointingHandCursor)
+            self._import_btn.clicked.connect(self._on_import_clicked)
+            row.addWidget(self._import_btn)
 
         if has_url:
             self._copy_btn = QPushButton(FluentIcon.LINK.icon(), "复制链接", self)
@@ -351,6 +363,7 @@ class _RecordItem(QFrame):
             (self._download_btn, FluentIcon.DOWNLOAD),
             (self._missing_btn, FluentIcon.DOCUMENT),
             (self._copy_btn, FluentIcon.LINK),
+            (self._import_btn, FluentIcon.DOWNLOAD),
             (self._delete_btn, FluentIcon.DELETE),
         ):
             if btn is not None:
@@ -468,6 +481,22 @@ class _RecordItem(QFrame):
                     }}
                 """)
 
+        if self._import_btn:
+            self._import_btn.setStyleSheet(f"""
+                QPushButton {{
+                    background: {t["btn_bg"]};
+                    border: 1px solid {t["btn_border"]};
+                    border-radius: 4px;
+                    padding: 0 12px;
+                    color: {t["tc"]};
+                    font-size: {btn_fs}px;
+                    font-family: '{ff}';
+                }}
+                QPushButton:hover {{
+                    background: {t["hover_bg"]};
+                }}
+            """)
+
         # 类型图标（AppIcon 按当前主题动态取色，重绘即可）
         if self._icon_lb:
             self._icon_lb.update()
@@ -518,6 +547,26 @@ class _RecordItem(QFrame):
                     parent=parent,
                 )
 
+    def _is_importable(self) -> bool:
+        """判断记录是否支持导入到当前应用。"""
+        record_type = str(self._record.get("type", "session")).strip().lower()
+        fmt = str(self._record.get("format", "")).strip().lower()
+        return (record_type == "session" and fmt == "json") or (
+            record_type == "project" and fmt == "drifox_project"
+        )
+
+    def _on_import_clicked(self) -> None:
+        """导入本地文件或先下载远端文件后导入。"""
+        file_path = str(self._record.get("file_path", "") or "")
+        record_id = self._record.get("id")
+        if file_path and Path(file_path).exists():
+            self.imported.emit(int(record_id or 0), file_path)
+            return
+        url = str(self._record.get("upload_url", "") or "")
+        if url:
+            self._download_mode = "import"
+            self._download_file(url)
+
     def _download_file(self, url: str):
         """后台下载分享文件到本地（QThread + signals，不卡 UI）"""
         rec = self._record
@@ -551,6 +600,9 @@ class _RecordItem(QFrame):
         if self._download_btn:
             self._download_btn.setText("下载中…")
             self._download_btn.setEnabled(False)
+        if self._import_btn:
+            self._import_btn.setText("下载中…")
+            self._import_btn.setEnabled(False)
 
         # ── QThread 方式：和 DownloadThread 同模式 ──
         # 注意：必须保存为实例变量，防止 Python GC 在线程启动前回收 worker/thread
@@ -579,7 +631,12 @@ class _RecordItem(QFrame):
         update_record_file_path(record_id, file_path)
         self._record["file_path"] = file_path
 
-        self.downloaded.emit(record_id, file_path)
+        mode = getattr(self, "_download_mode", "download")
+        self._download_mode = "download"
+        if mode == "import":
+            self.imported.emit(record_id, file_path)
+        else:
+            self.downloaded.emit(record_id, file_path)
         parent = self.window()
         if parent:
             InfoBar.success(
@@ -600,6 +657,9 @@ class _RecordItem(QFrame):
         if self._download_btn:
             self._download_btn.setText("重试")
             self._download_btn.setEnabled(True)
+        if self._import_btn:
+            self._import_btn.setText("导入")
+            self._import_btn.setEnabled(True)
 
         parent = self.window()
         if parent:
@@ -1010,6 +1070,7 @@ class ShareHistoryCard(QWidget):
                 item = _RecordItem(rec, theme=self._theme)
                 item.deleted.connect(self._on_item_deleted)
                 item.downloaded.connect(self._on_item_downloaded)
+                item.imported.connect(self._on_item_imported)
                 self._content_layout.addWidget(item)
 
             self._content_layout.addStretch()
@@ -1086,6 +1147,38 @@ class ShareHistoryCard(QWidget):
                 break
         # 下载落盘会回写 records.json：同步签名，避免切回页面时重复全量加载
         self._records_sig = records_signature()
+
+    def _on_item_imported(self, record_id: int, file_path: str):
+        """按记录类型经能力池导入会话或项目文件。"""
+        record = next((r for r in self._all_records if r.get("id") == record_id), None)
+        if record is None:
+            return
+        context = self._context_provider() if self._context_provider is not None else {}
+        capabilities = (context or {}).get("capabilities") or {}
+        record_type = str(record.get("type", "session")).strip().lower()
+        cap_id, action_name = (
+            ("session.history.write", "import")
+            if record_type == "session"
+            else ("project.write", "drop_file")
+        )
+        api = capabilities.get(cap_id)
+        if callable(api) and not isinstance(api, dict):
+            api = api()
+        action = api.get(action_name) if isinstance(api, dict) else None
+        if callable(action):
+            try:
+                action(file_path)
+                return
+            except Exception as exc:
+                logger.warning(f"[ShareHistory] 导入文件失败: {exc}")
+        parent = self.window()
+        if parent:
+            InfoBar.error(
+                title="",
+                content="当前窗口不支持导入此文件",
+                duration=2500,
+                parent=parent,
+            )
 
     def _on_clear_all(self):
         """清空全部记录"""

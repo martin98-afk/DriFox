@@ -49,7 +49,12 @@ def _setup_registry(monkeypatch, tools):
         def get(self, name):
             return next(_R(t) for t in tools if t[0] == name)
 
-    monkeypatch.setattr(m, "ToolRegistry", type("TR", (), {"get_instance": staticmethod(lambda: _Reg())}))
+    monkeypatch.setattr(
+        m,
+        "ToolRegistry",
+        type("TR", (), {"get_instance": staticmethod(lambda: _Reg())}),
+        raising=False,
+    )
 
 
 _TOOLS = [
@@ -175,7 +180,6 @@ def test_forwarding_preserves_wire_call_and_uses_native_target(monkeypatch):
     import json
     from app.tools.registry import ToolRegistry
     from app.tools.tool_name_mapper import ToolNameMapper
-
     reg = ToolRegistry()
     monkeypatch.setattr(ToolNameMapper, "to_native", staticmethod(lambda n: {"lookup": "docs"}.get(n, n)))
     from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy

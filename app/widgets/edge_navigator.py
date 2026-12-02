@@ -1,5 +1,6 @@
 """可嵌入插件视口的刻度导航与预览卡。"""
 
+import time
 from bisect import bisect_left
 from dataclasses import dataclass
 from typing import cast
@@ -104,9 +105,13 @@ class _Rail(_Surface):
         slot = min(self.nav.count_visible() - 1, max(0, (pos.y() - _PAD) // _PITCH))
         return self.nav.row_for_slot(slot)
 
-    def _point(self, pos):
+    def _point(self, pos, *, cooldown=False):
         nav = self.nav
-        if not nav.rows:
+        if not nav.rows or not self.rect().contains(pos):
+            return
+        # 光标可能在事件排队期间已经离开；进入事件还可能是重新显示时补发的。
+        # 两者都按处理时刻的真实光标判定，见 EdgeNavigator._sync。
+        if cooldown and time.monotonic() - nav._surface_shown_at < 0.25:
             return
         nav.keyboard = False
         nav.select(self.row_at(pos))
@@ -115,13 +120,13 @@ class _Rail(_Surface):
 
     def enterEvent(self, a0):
         super().enterEvent(a0)
-        self._point(self.mapFromGlobal(QCursor.pos()))
+        self._point(self.mapFromGlobal(QCursor.pos()), cooldown=True)
 
     def mouseMoveEvent(self, a0):
         if a0 is None:
             return
-        event = a0
-        self._point(event.pos())
+        # 移动事件坐标来自真实指针；不按 QCursor 复核，合成事件与高负载下均可信。
+        self._point(a0.pos())
 
     def mousePressEvent(self, a0):
         if a0 is None:
@@ -321,6 +326,7 @@ class EdgeNavigator(QWidget):
         self.progress = self.lens = self.wheel_remainder = 0.0
         self.opened = self.keyboard = False
         self.surface = self.preview = None
+        self._surface_shown_at = 0.0
         self.bookmarks = set()
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAccessibleName(accessible_name)
@@ -328,6 +334,10 @@ class EdgeNavigator(QWidget):
         self.resize(1, 1)
         self.enter_timer = self._delay_timer(65)
         self.leave_timer = self._delay_timer(150)
+        # macOS 子窗口之间移动时 leave 事件可能丢失，悬停展开期间靠轮询兜底。
+        self.pointer_timer = self._delay_timer(150)
+        self.pointer_timer.setSingleShot(False)
+        self.pointer_timer.timeout.connect(self._check_pointer)
         # 通知滑入、移走未必引起焦点变化；仅在本会话显示刻度期间检查弹层。
         self._popup_region = QRegion()
         self._layout_timer = self._delay_timer(0)
@@ -635,6 +645,10 @@ class EdgeNavigator(QWidget):
         if self._popup_region.intersects(self.surface.geometry()):
             self.surface.hide()
         else:
+            if self.surface.isHidden():
+                # 弹窗遮挡解除后重新显示时，光标若恰好停在条上，AppKit/Qt 会
+                # 补发进入事件；冷却期内只认真实移动，避免问题框自己弹出来。
+                self._surface_shown_at = time.monotonic()
             self.surface.show()
             self._ensure_mac_layers()
             self.surface.update()
@@ -696,11 +710,13 @@ class EdgeNavigator(QWidget):
             self.leave_timer.stop()
             if not self.opened:
                 self.opened = True
+                self.pointer_timer.start()
                 self._slide(1.0)
 
     def collapse(self, immediate=False):
         self.enter_timer.stop()
         self.leave_timer.stop()
+        self.pointer_timer.stop()
         self.keyboard = False
         self.opened = False
         if immediate:
@@ -709,6 +725,13 @@ class EdgeNavigator(QWidget):
             self._frame(0.0)
         elif self.progress or self.anim.state() == QAbstractAnimation.State.Running:
             self._slide(0.0)
+
+    def _check_pointer(self):
+        # 鼠标移开的最后一手：不依赖浮层收到 leave 事件（macOS 原生拖拽/
+        # 子窗口切换会丢），直接看处理时刻光标是否还在条或预览卡上。
+        if not self.opened or self.keyboard:
+            return
+        self._leave()
 
     def _leave(self):
         # ⚠️ geometry() 是父窗口坐标，QCursor.pos() 是全局坐标：两者直接比较时

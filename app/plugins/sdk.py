@@ -78,6 +78,7 @@ _SYMBOLS: dict[str, tuple[str, str]] = {
     "chat_completion_text": ("app.utils.http_client", "chat_completion_text"),
     "format_relative_time": ("app.utils.session_preview", "format_relative_time"),
     "retarget": ("app.utils.motion", "retarget"),
+    "normalize_tool_name": ("app.plugins.sdk_tool_registry", "normalize_tool_name"),
     # ── 设计 token ──
     "Colors": ("app.utils.design_tokens", "Colors"),
     "qcolor_from_token": ("app.utils.design_tokens", "qcolor_from_token"),
@@ -206,6 +207,7 @@ _STABLE: frozenset[str] = frozenset(
         "format_relative_time",
         "bind_theme_qss",
         "retarget",
+        "normalize_tool_name",
         # 工具注册表门面（能力池投影，签名由 tool.read 契约定）
         "tool_registry_api",
         "RegistryProxy",

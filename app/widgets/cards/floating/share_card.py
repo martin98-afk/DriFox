@@ -14,7 +14,7 @@ from datetime import datetime
 from functools import partial
 from typing import Any, Dict, List
 
-from PyQt5.QtCore import QSize, Qt, QThread, pyqtSignal
+from PyQt5.QtCore import QSize, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -898,6 +898,30 @@ class ShareCardContent(QWidget):
         self._preview_area.setVisible(expanded)
         if expanded:
             self._update_preview()
+        self._sync_card_height()
+
+    def _sync_card_height(self):
+        """预览区显隐后按新内容高度重新展开外层卡片
+
+        SystemCardFrame 没有 heightChanged 信号，CardContainer 只在窗口 resize
+        或卡片整体显隐时重算高度；预览区展开/收起只改卡片内部布局，容器高度
+        会冻结在旧值（展开时卡片底部被裁，收起时留白）。
+
+        展开必须走 QTimer(0) 延迟：QBoxLayout 给每个 item 缓存 sizeHint，
+        同步 invalidate()/activate() 都不清该缓存，直接 _schedule_expand 时
+        _do_expand 读到的仍是旧高度（实测展开停在 219、收起停在 321）。
+        LayoutRequest 先于 timer(0) 投递，事件循环处理后再展开读到新值。
+        """
+        self.updateGeometry()
+        w = self.parentWidget()
+        while w is not None:
+            lay = w.layout()
+            if lay is not None:
+                lay.invalidate()
+            if hasattr(w, "_schedule_expand"):
+                QTimer.singleShot(0, w._schedule_expand)
+                return
+            w = w.parentWidget()
 
     def _select_format(self, fmt_id: str):
         self._selected_format = fmt_id

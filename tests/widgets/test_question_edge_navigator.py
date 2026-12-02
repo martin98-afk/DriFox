@@ -97,6 +97,8 @@ def test_hover_tracks_row_keeps_reading_and_persists_bookmark(qapp, monkeypatch)
     selected = []
     edge.questionClicked.connect(selected.append)
     edge.set_questions(rows, "s")
+    # 合成鼠标事件不会移动真实光标，指针轮询只对真实悬停生效。
+    edge.pointer_timer.timeout.disconnect(edge._check_pointer)
     edge.set_reading(48)
     start, end = edge.slot_bounds(edge.slot_for_row(48))
     assert start <= 48 < end
@@ -252,3 +254,44 @@ def test_popup_region_unites_inline_dialog_and_owned_popup(qapp):
     finally:
         popup.close()
         viewport.close()
+
+def test_enter_checks_real_cursor_and_restore_cooldown(qapp):
+    import time
+
+    viewport = QWidget()
+    viewport.resize(640, 480)
+    viewport.show()
+    edge = QuestionEdgeNavigator(viewport)
+    edge.set_questions([QuestionPreview("问题", "q")], "s")
+    rail = edge.surface
+    assert edge.enter_timer.isActive() is False
+    # 迟到的进入事件：处理时刻光标已离开条 → 不选行、不弹预览。
+    rail._point(QPoint(-8, 10), cooldown=True)
+    assert not edge.enter_timer.isActive()
+    # 遮挡解除后重新显示：冷却期内停在条上的进入不自动展开。
+    rail._point(QPoint(8, 10), cooldown=True)
+    assert not edge.enter_timer.isActive()
+    edge._surface_shown_at = time.monotonic() - 1
+    rail._point(QPoint(8, 10), cooldown=True)
+    assert edge.enter_timer.isActive()
+    edge.enter_timer.stop()
+    viewport.close()
+
+def test_pointer_poll_collapses_after_cursor_leaves(qapp):
+    from PyQt5.QtGui import QCursor
+
+    viewport = QWidget()
+    viewport.setGeometry(300, 300, 640, 480)
+    viewport.show()
+    qapp.processEvents()
+    edge = QuestionEdgeNavigator(viewport)
+    edge.set_questions([QuestionPreview("问题", "q")], "s")
+    edge.expand()
+    edge.anim.setCurrentTime(edge.anim.duration())
+    assert edge.opened and edge.preview.isVisible()
+    # macOS 子窗口间可能收不到 leave：光标离开发条和卡片后，轮询必须收起。
+    QCursor.setPos(QPoint(9, 9))
+    edge._check_pointer()
+    assert not edge.opened
+    QCursor.setPos(QPoint(10, 10))
+    viewport.close()

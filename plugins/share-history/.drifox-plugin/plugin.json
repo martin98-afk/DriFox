@@ -16,6 +16,11 @@
     "components": {
         "ui": true
     },
-    "capabilities": ["ui.events", "sync.register"],
+    "capabilities": [
+        "ui.events",
+        "sync.register",
+        "session.history.write",
+        "project.write"
+    ],
     "api_version": 2
 }
