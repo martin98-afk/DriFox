@@ -372,9 +372,8 @@ _switch_receiver: Optional["_SwitchReceiver"] = None
 def _resolve_tab_manager():
     """延迟解析 TabManagerWindow 单例（测试可 monkeypatch 本函数）。"""
     try:
-        from app.widgets.tab_manager_window import TabManagerWindow
-
-        return TabManagerWindow.get_instance()
+        resolve = _caps("window.host")
+        return resolve() if resolve else None
     except Exception:
         return None
 

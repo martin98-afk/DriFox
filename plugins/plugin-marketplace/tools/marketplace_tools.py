@@ -143,36 +143,20 @@ def _resolve_local_name(name: str, inst) -> str:
 
 # ── 主线程投递（UI 卸载 / 组件重载） ─────────────────────
 
-def _run_on_main(fn, timeout: float = 15.0) -> bool:
+def _unload_ui_on_main(name: str) -> bool:
     try:
-        from app.core.services.plugin_host_service import run_on_main_thread
-
-        return bool(run_on_main_thread(fn, wait=True, timeout=timeout))
-    except Exception as e:  # 无 GUI（CLI）或主线程忙：记录后继续，删除仍有 relocate 兜底
-        logger.debug(f"[MarketplaceTool] 主线程投递失败: {e}")
+        return _ui_module("installer").plugin_control()["unload_ui"](name)
+    except Exception as e:
+        logger.debug(f"[MarketplaceTool] 卸载 UI 失败: {e}")
         return False
 
 
-def _unload_ui_on_main(name: str) -> bool:
-    """删除/移动/替换插件目录前，主线程卸载其 UI 组件（显示中卡片自动关闭）"""
-
-    def _do():
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-        UIPluginRegistry.get_instance().unload_plugin(name)
-
-    return _run_on_main(_do)
-
-
 def _reload_plugin_on_main(name: str, action: str) -> bool:
-    """启用后精准重载插件全部组件（UI/工具/命令），不触发全量重载"""
-
-    def _do():
-        from app.core.services.plugin_host_service import PluginHostService
-
-        PluginHostService.get_instance().reload_plugin_targeted(name, action=action)
-
-    return _run_on_main(_do, timeout=25.0)
+    try:
+        return _ui_module("installer").plugin_control()["reload"](name, action=action)
+    except Exception as e:
+        logger.debug(f"[MarketplaceTool] 重载插件失败: {e}")
+        return False
 
 
 # ── 状态与格式化 ────────────────────────────────────────

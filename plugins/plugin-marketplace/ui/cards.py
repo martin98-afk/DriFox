@@ -325,6 +325,9 @@ class _MarketFetchWorker(QObject):
 # ── 路径解析 ──────────────────────────────────────────────
 
 
+ui_registry = None
+
+
 def _sync_sidebar_title_count(n: int):
     """侧栏/标题栏条目同步待更新计数：覆盖注册 floating card（title 带 (N)）
 
@@ -334,9 +337,7 @@ def _sync_sidebar_title_count(n: int):
     供卡片渲染与后台定时检查两路调用（后台路径让计数不依赖打开过市场）。
     """
     try:
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-        reg = UIPluginRegistry.get_instance()
+        reg = ui_registry
         info = reg.get_floating_cards().get("plugin-marketplace")
         if info is None:
             return
@@ -4813,9 +4814,7 @@ class MarketplaceCard(QWidget):
         不在顶层列表里 → 永远取不到池、引导静默失效。
         """
         try:
-            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-            UIPluginRegistry.get_instance().hide_floating_card_globally("plugin-marketplace")
+            ui_registry.hide_floating_card_globally("plugin-marketplace")
             from app.plugins.sdk import caps_for
 
             writer = caps_for("input.write")
@@ -4971,9 +4970,7 @@ class MarketplaceCard(QWidget):
             pm.rescan_plugin(name)
             plugin = pm.get_plugin(name)
             if plugin is not None and plugin.has_component("ui"):
-                from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-                UIPluginRegistry.get_instance().load_plugin(name, plugin.path)
+                ui_registry.load_plugin(name, plugin.path)
         except Exception as e:
             logger.debug(f"[Marketplace] 更新后重载插件 UI({name}) 失败（忽略）: {e}")
 
@@ -5014,9 +5011,7 @@ class MarketplaceCard(QWidget):
         调用方保证：在启动删除目录的后台线程之前调用本方法。
         """
         try:
-            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-            UIPluginRegistry.get_instance().unload_plugin(name)
+            ui_registry.unload_plugin(name)
         except Exception as e:
             logger.debug(f"[Marketplace] unload_plugin UI({name}) 失败（忽略）: {e}")
 
@@ -5124,9 +5119,7 @@ class MarketplaceCard(QWidget):
             # 走 UIPluginRegistry 的公开刷新入口，不碰主窗口私有方法。
             if kind in ("enable", "disable"):
                 try:
-                    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-                    UIPluginRegistry.get_instance().refresh_sidebar_launcher()
+                    ui_registry.refresh_sidebar_launcher()
                 except Exception as e:
                     logger.debug(f"[Marketplace] 刷新侧栏启动器失败（忽略）: {e}")
             self._refresh_row_states()

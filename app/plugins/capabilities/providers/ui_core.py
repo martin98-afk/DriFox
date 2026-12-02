@@ -323,7 +323,7 @@ def _window_workbench(host: Any):
         tm = _resolve_tab_window()
         if tm is None:
             return
-        fn = getattr(tm, "open_workbench_memory", None)
+        fn = getattr(tm, "open_workbench_tab", None)
         if callable(fn):
             fn(key)
 
@@ -332,17 +332,9 @@ def _window_workbench(host: Any):
 
         页面不存在 / 无工作台时返回 None；返回的 QWidget 只能主线程使用。
         """
-        tm = _resolve_tab_window()
-        if tm is None:
-            return None
-        fn = getattr(tm, "open_workbench_page", None)
-        if not callable(fn):
-            return None
-        try:
-            return fn(key)
-        except Exception as e:
-            logger.debug(f"[Capability] window.workbench.page({key}) 失败: {e}")
-            return None
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        return UIPluginRegistry.get_instance().open_workbench_page(key)
 
     def refresh() -> None:
         tm = _resolve_tab_window()
@@ -1524,8 +1516,15 @@ def _command_read(host: Any):
     def api() -> dict:
         from app.core.commands.command_manager import CommandManager
 
-        mgr = CommandManager.get_instance()
-        return {"all": mgr.get_all_commands}
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry, load_ui_command_shortcuts
+
+        registry = UIPluginRegistry.get_instance()
+        return {
+            "all": CommandManager.get_instance().get_all_commands,
+            "ui_names": registry.get_ui_command_names,
+            "ui_version": registry.get_ui_commands_version,
+            "shortcuts": load_ui_command_shortcuts,
+        }
 
     return api
 
@@ -1539,7 +1538,9 @@ def _command_reload(host: Any):
 
             reload_all_commands()
 
-        return {"reload": reload_all}
+        from app.plugins.registries.ui_plugin_registry import save_ui_command_shortcut
+
+        return {"reload": reload_all, "save_shortcut": save_ui_command_shortcut}
 
     return api
 
@@ -1548,22 +1549,40 @@ def _plugin_control(host: Any):
     """插件启停 / 重载控制（含 watcher 抑制）。"""
 
     def api() -> dict:
-        def suppress_watcher() -> None:
-            from app.core.services.plugin_host_service import suppress_plugin_watcher
+        from app.core.services.plugin_host_service import resume_plugin_watcher, suppress_plugin_watcher
 
-            suppress_plugin_watcher()
+        def reload(name: str, action=None, *, wait=True, timeout=25.0) -> bool:
+            from app.core.services.plugin_host_service import PluginHostService, run_on_main_thread
 
-        def resume_watcher() -> None:
-            from app.core.services.plugin_host_service import resume_plugin_watcher
+            return run_on_main_thread(
+                lambda: PluginHostService.get_instance().reload_plugin_targeted(name, action=action),
+                wait=wait, timeout=timeout,
+            )
 
-            resume_plugin_watcher()
+        def unload_ui(name: str, *, timeout=15.0) -> bool:
+            from app.core.services.plugin_host_service import run_on_main_thread
+            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
-        def reload(name: str) -> None:
-            from app.core.services.plugin_host_service import PluginHostService
+            return run_on_main_thread(lambda: UIPluginRegistry.get_instance().unload_plugin(name), wait=True, timeout=timeout)
 
-            PluginHostService.get_instance().reload_plugin_targeted(name)
+        def stop_gateways(name: str, *, wait=False) -> None:
+            from app.core.services.gateway_access import get_platform_manager
+            from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
 
-        return {"suppress_watcher": suppress_watcher, "resume_watcher": resume_watcher, "reload": reload}
+            try:
+                manager = get_platform_manager()
+                if manager is not None:
+                    manager.stop_plugin_platforms(name, wait=wait)
+            finally:
+                GatewayPlatformRegistry.get_instance().unregister_source(f"plugin:{name}")
+
+        return {
+            "suppress_watcher": suppress_plugin_watcher,
+            "resume_watcher": resume_plugin_watcher,
+            "reload": reload,
+            "unload_ui": unload_ui,
+            "stop_gateways": stop_gateways,
+        }
 
     return api
 

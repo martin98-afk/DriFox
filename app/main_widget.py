@@ -327,10 +327,6 @@ _RESTORE_INTERVAL_OFFSCREEN_MS = 30  # 已进入离屏段：沿用旧节奏
 # / SubAgentFinished 等）是上下文补充，不算用户发言。
 _TITLE_TRIGGER_HOOK_EVENTS = frozenset({"TeamMail", "SessionSend"})
 
-# 交接自动继续的固定句式前缀（plugins/system-handoff 的 _continue_prompt）。
-# 模块级而非类属性：热重载新方法会被应用到旧实例上（见上面 _SYNC_WIDTH_BATCH）。
-_HANDOFF_CONTINUE_PREFIX = "继续完成「"
-
 # 标题模型不可用时，用首条用户问题兜底做标题的截断长度。
 # 15 字常把整句拦腰截断（「帮我设计这套数据库的表结构并给」），读不出任务；
 # 仍受 session.title.commit 的 50 字上限约束。
@@ -26578,13 +26574,7 @@ class OpenAIChatToolWindow(ToolWindow):
         title_source = first_text
         if title_source.startswith("/"):
             parts = title_source[1:].split(maxsplit=1)
-            title_source = (parts[1] if len(parts) > 1 else parts[0]).strip()
-        # 交接自动继续的固定句式同样不是主题：拿「」里的源会话主题，拿不到就
-        # 保留原文交给模型（模型能从 SessionStart 注入的交接正文里读出任务）。
-        if title_source.startswith(_HANDOFF_CONTINUE_PREFIX):
-            matched = re.match(r"继续完成「(.+?)」会话的交接任务", title_source)
-            if matched:
-                title_source = matched.group(1).strip()
+            title_source = (parts[1] if len(parts) > 1 else next(iter(parts), "")).strip()
         if not title_source:
             return
         window_id = str(getattr(self, "_window_id", "") or "")

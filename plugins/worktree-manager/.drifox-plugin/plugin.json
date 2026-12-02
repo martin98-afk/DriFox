@@ -21,6 +21,7 @@
     "window.host",
     "window.workbench",
     "ui.events",
+    "ui.card.show",
     "workdir.write",
     "project.workdir",
     "branch.refresh"

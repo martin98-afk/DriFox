@@ -103,7 +103,7 @@ def net_download(host: Any):
     return download
 
 
-def sync_register(host: Any):
+def sync_register(host: Any, ctx: Any):
     """注册本地目录进入云同步监控（目录内容将打包备份到云端）。
 
     返回 ``register(provider_id, label, local_dir, remote_path="", enabled=True) -> bool``。
@@ -125,6 +125,7 @@ def sync_register(host: Any):
                 local_dir=local_dir,
                 remote_path=remote_path,
                 enabled=enabled,
+                plugin_name=ctx.plugin,
             )
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[Capability:sync.register] 注册同步内容失败 ({provider_id}): {e}")

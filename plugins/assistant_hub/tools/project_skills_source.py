@@ -33,12 +33,12 @@ def _load_project_skills():
 
 def register(registry) -> None:
     try:
-        from app.plugins.registries.contribution_registry import ContributionRegistry
+        from app.plugins.sdk import contribution_registry
 
         mod = _load_project_skills()
         if mod is None:
             return
-        ContributionRegistry.get_instance().register_skill_source(
+        contribution_registry.get_instance().register_skill_source(
             plugin="assistant_hub",
             name="project_skills",
             provider=mod.provider,

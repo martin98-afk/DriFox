@@ -939,11 +939,8 @@ class WorktreeSectionWidget(QWidget):
     def _restore_workdir(self, original_path: str):
         """工作目录回退到主仓库根（被删路径恰是当前 workdir 时）"""
         try:
-            from app.core.conversation.memory_manager import MemoryManagerCore
-
-            mm = MemoryManagerCore.get_instance()
-            if mm and self._project:
-                mm.set_working_directory(self._project, original_path)
+            workdir = _caps("project.workdir")
+            if self._project and workdir and workdir["set_only"](self._project, original_path):
                 self._current_workdir = original_path
                 self.workingDirRestored.emit(original_path)
         except Exception:

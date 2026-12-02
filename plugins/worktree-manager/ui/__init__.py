@@ -43,7 +43,7 @@ def register_ui(registry) -> None:
         registry.register_titlebar_widget(
             plugin_name=_PLUGIN_NAME,
             slot="branch",
-            widget_factory=lambda host: BranchChip(text="main", parent=host),
+            widget_factory=lambda host: BranchChip(text="main", parent=host, service=service),
             priority=20,
         )
         logger.info("[worktree-manager] 已注册 WorktreeService + 标题栏分支标签")

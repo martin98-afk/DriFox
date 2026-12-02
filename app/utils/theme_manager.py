@@ -74,39 +74,12 @@ class ThemeManager:
     # ── 扫描加载 ──────────────────────────────────────────
 
     def _load_themes(self):
-        """加载所有主题：系统 → 插件 → 用户（后加载覆盖前加载）
-
-        插件主题通过两条路径加载：
-        a) 直接扫描插件目录（不依赖 PluginManager，确保 setup_ui 前即可用）
-        b) PluginManager 初始化后重新加载（仅已启用插件，覆盖 a)
-
-        加载顺序即优先级（后加载覆盖同名的前加载）：
-        系统主题 < 插件主题(直接扫描) < 插件主题(PluginManager) < 用户主题
-        """
-
-        # 1. 内置主题（打包在 exe 的 plugins/system-themes/themes/，优先级最低）
-        self._load_from_dir(_BUILTIN_THEMES_DIR, is_builtin=True)
-
-        # 2. 插件主题 — 直接扫描插件目录（不依赖 PluginManager）
-        #    在 setup_ui() 之前即可加载插件主题，避免被重置
-        self._load_plugin_themes_directly()
-
-        # 3. 插件主题（PluginManager 提供，仅已启用插件，可覆盖 #2）
-        try:
-            from app.plugins.managers.plugin_manager import PluginManager
-
-            pm = PluginManager.get_instance()
-            if pm.is_initialized():
-                for theme_path in pm.get_theme_paths():
-                    self._load_from_dir(theme_path, is_builtin=True)
-        except (ImportError, Exception):
-            pass
-
-        # 4. 用户主题（~/.drifox/themes/，可写，优先级最高，不可被内置覆盖）
+        """按插件优先级加载，独立用户主题最后覆盖。"""
         from app.utils.utils import get_app_data_dir
 
         user_dir = get_app_data_dir() / "themes"
-        self._load_from_dir(user_dir, is_builtin=False)
+        for path in self._theme_source_dirs():
+            self._load_from_dir(path, is_builtin=path != user_dir)
 
         if not self._themes:
             logger.warning("[ThemeManager] 未加载到任何主题")
@@ -119,38 +92,6 @@ class ThemeManager:
         self._load_themes()
         # 记录首次加载后的指纹，供 reload() 短路比对（否则 reload 首次必重扫）
         self._themes_fingerprint = self._compute_fingerprint()
-
-    def _load_plugin_themes_directly(self):
-        """直接扫描所有插件目录下的 themes/ 文件夹
-
-        不依赖 PluginManager，确保在 setup_ui() 之前插件主题就已可用。
-        PluginManager 初始化后，_reload_themes_from_plugins() 会通过
-        get_theme_paths() 再次加载（仅已启用插件），同名主题会覆盖此处结果。
-        """
-        # 系统插件目录: plugins/
-        system_plugin_dir = Path(__file__).parent.parent.parent / "plugins"
-        if system_plugin_dir.is_dir():
-            for entry in sorted(system_plugin_dir.iterdir()):
-                if entry.is_dir():
-                    theme_dir = entry / "themes"
-                    if theme_dir.exists():
-                        self._load_from_dir(theme_dir, is_builtin=True)
-
-        # 用户插件目录: ~/.drifox/plugins/（安全模式只加载系统插件，跳过）
-        if is_safe_mode():
-            return
-        try:
-            from app.utils.utils import get_app_data_dir
-
-            user_plugin_dir = get_app_data_dir() / "plugins"
-            if user_plugin_dir.is_dir():
-                for entry in sorted(user_plugin_dir.iterdir()):
-                    if entry.is_dir():
-                        theme_dir = entry / "themes"
-                        if theme_dir.exists():
-                            self._load_from_dir(theme_dir, is_builtin=True)
-        except Exception:
-            pass
 
     def _load_from_dir(self, base_dir: Path, is_builtin: bool):
         """从指定目录扫描加载主题"""
@@ -890,35 +831,16 @@ class ThemeManager:
         return list(dirs)
 
     def _theme_source_dirs(self) -> list:
-        """主题源根目录全集（与 _load_themes 的 4 个来源一一对应）"""
+        """启动阶段直扫，插件管理器就绪后以启用列表为准。"""
+        from app.plugins.managers.plugin_manager import PluginManager
         from app.utils.utils import get_app_data_dir
 
-        dirs = [_BUILTIN_THEMES_DIR]
-        dirs.extend(self._plugin_theme_dirs())
-
-        # 3. PluginManager 已启用插件主题路径（内存查询，无 I/O）
-        try:
-            from app.plugins.managers.plugin_manager import PluginManager
-
-            pm = PluginManager.get_instance()
-            if pm.is_initialized():
-                dirs.extend(Path(p) for p in pm.get_theme_paths())
-        except Exception:
-            pass
-
-        # 4. 用户主题目录
-        dirs.append(get_app_data_dir() / "themes")
-
-        # 去重保序（同一目录可能同时来自直扫与 PluginManager）
-        seen = set()
-        out = []
-        for d in dirs:
-            key = str(d)
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append(d)
-        return out
+        pm = PluginManager.get_instance()
+        if pm.is_initialized():
+            paths = list(pm.get_theme_paths())
+        else:
+            paths = [_BUILTIN_THEMES_DIR, *self._plugin_theme_dirs()]
+        return list(dict.fromkeys([*paths, get_app_data_dir() / "themes"]))
 
     def _compute_fingerprint(self) -> str:
         """计算主题源目录指纹：所有主题 YAML 的 (路径, mtime_ns) 排序哈希
@@ -958,7 +880,7 @@ class ThemeManager:
 
         # ── 全量路径：单层扫描 ──
         h = hashlib.md5()
-        for base in sorted(theme_dirs, key=str):
+        for base in theme_dirs:
             try:
                 entries = sorted(os.scandir(base), key=lambda e: e.name)
             except OSError:
@@ -991,3 +913,8 @@ class ThemeManager:
 
 # 全局单例
 theme_manager = ThemeManager()
+
+
+def is_light_theme() -> bool:
+    """返回当前主题的明暗模式。"""
+    return theme_manager.is_light_theme()

@@ -236,6 +236,8 @@ def register_sync_content_provider(
     local_dir: str = "",
     remote_path: str = "",
     enabled: bool = True,
+    *,
+    plugin_name: str = "",
 ) -> bool:
     """注册一个可同步内容 provider（幂等，重名覆盖）
 
@@ -265,6 +267,8 @@ def register_sync_content_provider(
         remote_path=remote_path,
         enabled=enabled,
     )
+    if plugin_name:
+        return UIPluginRegistry.get_instance().register_sync_directory(plugin_name, provider)
     _sync_content_providers[provider_id] = provider
     logger.info(f"[ConfigSync] 注册同步内容: {provider_id} ({provider.label}) → {provider.remote_path}")
     return True
@@ -272,7 +276,9 @@ def register_sync_content_provider(
 
 def list_sync_content_providers() -> List[SyncContentProvider]:
     """列出全部已注册的同步内容 provider（enabled 优先）"""
-    items = list(_sync_content_providers.values())
+    directories = _sync_content_providers.copy()
+    directories.update((p.provider_id, p) for p in UIPluginRegistry.registered_sync_directories())
+    items = list(directories.values())
     for name, adapter in UIPluginRegistry.registered_sync_files().items():
         items.append(SyncContentProvider(name, name, remote_path=adapter.remote_path, file_adapter=adapter))
     items.sort(key=lambda p: (not p.enabled, p.provider_id))
@@ -2941,7 +2947,7 @@ class ConfigSyncService(QObject):
 
     def mark_provider_dirty(self, provider_id: str) -> None:
         """标记某个 provider 内容待上传（插件数据变更时调用）。"""
-        if provider_id in self._ext_dirty or provider_id in _sync_content_providers:
+        if any(p.provider_id == provider_id and p.enabled for p in list_sync_content_providers()):
             self._ext_dirty[provider_id] = True
 
     def get_ext_remote_sha(self, provider_id: str) -> Optional[str]:

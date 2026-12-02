@@ -130,11 +130,9 @@ def _on_mention_selected(entry: dict, ctx: dict) -> None:
         logger.warning(f"[assistant_hub] 会话临时切换助手失败: {e}")
 
 
-def _register_mention_provider() -> None:
+def _register_mention_provider(registry) -> None:
     try:
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-        UIPluginRegistry.get_instance().register_mention_provider(
+        registry.register_mention_provider(
             plugin_name="assistant_hub",
             provider_id=_MENTION_PROVIDER_ID,
             list_func=_mention_list_func,
@@ -205,11 +203,8 @@ def _identity_avatar(ctx: dict) -> str:
         return ""
 
 
-def _register_identity_providers() -> None:
+def _register_identity_providers(registry) -> None:
     try:
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-        registry = UIPluginRegistry.get_instance()
         registry.register_identity_name_provider(
             plugin_name="assistant_hub",
             provider_id=_IDENTITY_PROVIDER_ID,
@@ -419,11 +414,8 @@ def _on_welcome_insert_action(content: str, ctx: dict) -> None:
         logger.warning(f"[assistant_hub] 欢迎卡片填入 @助手名 失败: {e}")
 
 
-def _register_welcome_tab() -> None:
+def _register_welcome_tab(reg) -> None:
     try:
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-        reg = UIPluginRegistry.get_instance()
         reg.register_welcome_tab(
             plugin_name="assistant_hub",
             mode_key=_WELCOME_TAB_MODE,
@@ -657,9 +649,7 @@ def refresh_persona_tag_renderers() -> None:
     新 tag（如 SNAP）即刻获得渲染卡，无需重启。
     """
     try:
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-        reg = UIPluginRegistry.get_instance()
+        reg = _ui_registry
         registered = set(reg.get_registered_tag_names())
         for tag in _persona_block_tags():
             if tag in registered:
@@ -675,8 +665,18 @@ def refresh_persona_tag_renderers() -> None:
         logger.warning(f"[assistant_hub] 补注册 tag renderer 失败: {e}")
 
 
+_ui_registry = None
+
+
+def _hide_assistant_card():
+    if _ui_registry is not None:
+        _ui_registry.hide_floating_card_globally(CARD_ID)
+
+
 def register_ui(registry) -> None:
     """注册 assistant_hub 的 UI 组件。"""
+    global _ui_registry
+    _ui_registry = registry
     # 热重载兼容
     prefix = "ui_plugin_assistant_hub."
     stale = [k for k in sys.modules if k.startswith(prefix)]
@@ -731,13 +731,13 @@ def register_ui(registry) -> None:
     _threading.Thread(target=_preheat_gitee_avatar, daemon=True, name="ah-gitee-avatar-preheat").start()
 
     # ── @ 卡片智能体区（mention provider，选中后会话级临时切换）──
-    _register_mention_provider()
+    _register_mention_provider(registry)
 
     # ── 消息身份覆盖（助手名/头像 + 用户侧称呼）──
-    _register_identity_providers()
+    _register_identity_providers(registry)
 
     # ── 欢迎卡片「助手」tab + 点击填 @助手名 ──
-    _register_welcome_tab()
+    _register_welcome_tab(registry)
 
     logger.info(
         f"[assistant_hub] UI 组件已注册：floating_card(assistant_hub/full"

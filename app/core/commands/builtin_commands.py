@@ -498,6 +498,10 @@ def _parse_command_type(type_str: str) -> CommandType:
 _registered = False  # 模块级标志，避免多窗口重复注册
 
 
+def commands_registered() -> bool:
+    return _registered
+
+
 def register_all_commands():
     """注册所有内置命令：动态加载 app/commands/ 目录 + agents 目录智能体
 

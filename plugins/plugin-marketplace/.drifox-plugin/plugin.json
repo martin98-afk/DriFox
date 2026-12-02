@@ -23,6 +23,7 @@
         "ui.icons",
         "config.read",
         "input.write",
+        "plugin.control",
         "plugin.reload_components"
     ],
     "components": {
