@@ -1042,7 +1042,7 @@ def test_reload_plugin_handles_non_ui_plugins_gracefully(tmp_path):
 # ═══════════════════════════════════════════════════════════════
 
 
-def test_load_plugin_only_refreshes_welcome_cards_for_welcome_tab_plugins(tmp_path, monkeypatch, _qt_app):
+def test_load_plugin_only_refreshes_welcome_cards_for_welcome_tab_plugins(tmp_path, monkeypatch, qapp):
     """普通 UI 插件（无 welcome tab）加载不应触发欢迎卡片刷新；注册了 welcome tab 的插件才触发
 
     回归修复：load_plugin / unload_plugin 原先无条件调用 _refresh_welcome_cards，

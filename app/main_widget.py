@@ -2078,24 +2078,6 @@ class OpenAIChatToolWindow(ToolWindow):
         svc = self._history_service()
         return svc.card if svc is not None else None
 
-    def _ensure_history_card(self):
-        """确保「历史会话」工作台页已挂载（插件化：reconcile 插件页签）
-
-        历史会话已从对话区底部卡片迁移到右侧工作台，并进一步拆分为
-        ``plugins/history-manager`` 独立插件（``page_id="history-manager"``）。
-        本方法只做「触发工作台页签 reconcile」，页面由面板按插件注册表构建。
-        """
-        tm = TabManagerWindow.get_instance()
-        panel = getattr(tm, "workbench_panel", None) if tm is not None else None
-        if panel is None:
-            return
-        try:
-            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-            panel.sync_plugin_pages(UIPluginRegistry.get_instance().get_workbench_tabs())
-        except Exception:
-            logger.exception("[MainWidget] 历史会话页挂载到工作台失败")
-
     def _ensure_share_card(self):
         """确保分享卡片框架已创建（内容由 _build_deferred_card_share 填充）"""
         if self._share_card is not None:
@@ -2303,7 +2285,6 @@ class OpenAIChatToolWindow(ToolWindow):
             return
         self._deferred_card_build_step = 0
         self._deferred_card_steps = [
-            self._build_deferred_card_history,
             self._build_deferred_card_share,
             self._build_deferred_card_model_config,
             self._build_deferred_card_model_selector,
@@ -2316,20 +2297,6 @@ class OpenAIChatToolWindow(ToolWindow):
             step = self._deferred_card_steps[self._deferred_card_build_step]
             self._deferred_card_build_step += 1
             QTimer.singleShot(0, step)
-
-    def _build_deferred_card_history(self):
-        """── ① 历史会话页（已插件化：仅确保工作台页签已 reconcile） ──
-
-        页面本体（``HistoryPage`` + ``HistoryCard``）归 ``history-manager``
-        插件所有，由工作台面板按插件注册表构建；窗口侧不再创建卡片、不再
-        接线信号（页内信号由插件页转发回窗口方法）。
-        """
-        try:
-            self._ensure_history_card()
-        except Exception:
-            logger.exception("[DeferredBuild] 历史会话页 reconcile 失败")
-        finally:
-            self._schedule_next_deferred_card()
 
     def _build_deferred_card_share(self):
         """── ② 分享卡片 ──"""
@@ -9408,25 +9375,6 @@ class OpenAIChatToolWindow(ToolWindow):
             config.pop(pop_key, None)
 
         self._model_config_popup.set_config(provider_def_name or current_name, config, self._current_model_name)
-
-    def _toggle_history_card(self):
-        """切换历史会话（已迁移到右侧工作台「历史会话」页签）
-
-        - 工作台不可见 → 展开并定位历史页
-        - 可见但不在历史页 → 切到历史页
-        - 已在历史页 → 切回默认落点页（等效原“关闭卡片”）
-        切页后的数据刷新由工作台通用协议
-        ``WorkbenchPanel.refresh_current_page_data()`` 驱动（页面自拉）。
-        """
-        self._ensure_history_card()  # 触发插件页 reconcile（幂等）
-        tm = TabManagerWindow.get_instance()
-        panel = getattr(tm, "workbench_panel", None) if tm is not None else None
-        if tm is None or panel is None:
-            return
-        if not tm.is_workbench_visible() or panel.current_tab_id() != "history-manager":
-            tm.open_workbench_history()
-        else:
-            panel.apply_default_landing()
 
     def _close_history_panel(self):
         """历史会话卡让位收出口：隐藏左侧停靠区「历史会话」浮动卡
@@ -17494,7 +17442,7 @@ class OpenAIChatToolWindow(ToolWindow):
     def _archive_session_by_id(self, session_id: Optional[str]) -> bool:
         """按 session_id 归档单个历史会话（唯一实现）。
 
-        归档当前会话时创建新会话状态；非当前会话手术式删卡片。
+        归档当前会话时创建新会话状态。归档成功后通知所有窗口刷新。
         """
         if not session_id or self.history_manager is None:
             return False
@@ -17516,28 +17464,7 @@ class OpenAIChatToolWindow(ToolWindow):
         if archived_current:
             self._reset_after_chat_removal()
 
-        # 手术式删除卡片 vs 全量刷新
-        current_tab = (
-            self._history_popup_card._current_tab if hasattr(self._history_popup_card, "_current_tab") else "history"
-        )
-        if archived_current:
-            # 归档的是当前会话 → UI 变化大（新会话创建、活跃标记变更），需要全量刷新
-            self._notify_history_data_changed()
-        else:
-            # 归档的是非当前会话 → 可以直接手术式删除卡片，避免全量刷新
-            if current_tab == "archived":
-                # 归档标签页下，需要刷新归档列表
-                self._notify_history_data_changed()
-            else:
-                # 历史标签页下，手术式删除卡片
-                removed = (
-                    self._history_popup_card.remove_session_card(session_id)
-                    if hasattr(self._history_popup_card, "remove_session_card")
-                    else False
-                )
-                if not removed:
-                    # 回退：手术式删除失败，走全量刷新
-                    self._notify_history_data_changed()
+        self._notify_history_data_changed()
         return bool(archived)
 
 

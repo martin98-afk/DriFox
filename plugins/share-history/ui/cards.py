@@ -308,7 +308,7 @@ class _RecordItem(QFrame):
             self._missing_btn.setEnabled(False)
             row.addWidget(self._missing_btn)
 
-        if importable:
+        if importable and (has_file or has_url):
             self._import_btn = QPushButton(FluentIcon.DOWNLOAD.icon(), "导入", self)
             self._import_btn.setFixedHeight(26)
             self._import_btn.setCursor(Qt.PointingHandCursor)
@@ -564,11 +564,11 @@ class _RecordItem(QFrame):
             return
         url = str(self._record.get("upload_url", "") or "")
         if url:
-            self._download_mode = "import"
-            self._download_file(url)
+            self._download_file(url, mode="import")
 
-    def _download_file(self, url: str):
+    def _download_file(self, url: str, *, mode: str = "download"):
         """后台下载分享文件到本地（QThread + signals，不卡 UI）"""
+        self._download_mode = mode
         rec = self._record
         record_id = rec.get("id")
         rtype = rec.get("type", "session")
@@ -583,10 +583,15 @@ class _RecordItem(QFrame):
             save_dir = share_dir / "projects"
         save_dir.mkdir(parents=True, exist_ok=True)
 
-        # 从 URL 推断扩展名
+        # 旧记录缺少格式时才从链接推断扩展名。
         ext = ".html"
         url_lower = url.lower()
-        if ".md" in url_lower or "markdown" in url_lower:
+        fmt = str(rec.get("format") or "").strip().lower()
+        if fmt in {"md", "json", "drifox_project", "html"}:
+            ext = f".{fmt}"
+        elif fmt == "markdown":
+            ext = ".md"
+        elif ".md" in url_lower or "markdown" in url_lower:
             ext = ".md"
         elif ".json" in url_lower:
             ext = ".json"
