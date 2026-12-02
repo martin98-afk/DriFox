@@ -1154,3 +1154,34 @@ def test_share_records_migrates_existing_sync_state(svc, share_file_provider):
     assert svc._content_hashes["ext:file:share_records"] == "old-hash"
     assert "ext:file:share_records" in svc._merge_bases
     assert not svc._remote_is_current("ext:file:share_records", "old-sha")
+
+
+def test_disabled_plugin_keeps_legacy_state_until_registered(svc, monkeypatch):
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+    fresh_registry = UIPluginRegistry()
+    monkeypatch.setattr(UIPluginRegistry, "_instance", fresh_registry)
+    plugin = Path(__file__).resolve().parents[2] / "plugins" / "share-history"
+    svc._sha_cache_path.write_text(
+        json.dumps(
+            {
+                "records_sha": "old",
+                "content_hashes": {"share_records": "hash"},
+                "merge_bases": ["share_records"],
+            }
+        )
+    )
+    svc._load_sha_cache()
+    svc._save_sha_cache()
+    assert json.loads(svc._sha_cache_path.read_bytes())["records_sha"] == "old"
+    assert fresh_registry.load_plugin("share-history", plugin)
+    try:
+        svc._unit_local_paths()
+        unit = "ext:file:share_records"
+        assert svc._get_cached_remote_sha(unit) == "old"
+        assert svc._content_hashes[unit] == "hash"
+        assert unit in svc._merge_bases
+        svc._save_sha_cache()
+        assert "records_sha" not in json.loads(svc._sha_cache_path.read_bytes())
+    finally:
+        fresh_registry.unload_plugin("share-history")

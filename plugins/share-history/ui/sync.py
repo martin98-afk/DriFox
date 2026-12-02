@@ -9,6 +9,7 @@ from . import db
 local_file = Path("share/records.json")
 remote_path = "drifox/share_records.json"
 base_name = "share_records.json"
+legacy_sha_key = "records_sha"
 
 
 def _business_fields(row: dict) -> dict:

@@ -4,7 +4,7 @@
 
 覆盖：
   - 按钮文案随格式切换（HTML → 发布网页，其它 → 生成链接）
-  - _on_upload 对 HTML 分派到 _on_deploy_html，非 HTML 不触发部署
+  - HTML 发布与普通上传的实际分派和结果见 test_share_history_standalone
   - 部署线程类存在且继承 QThread（后台执行，不阻塞主线程）
   - 部署成功提示含有效期说明（30 分钟）
   - 失败时保留本地文件路径提示
@@ -33,12 +33,6 @@ def test_upload_button_text_switches_by_format(share_src: str):
     assert '"发布网页" if fmt_id == "html" else "生成链接"' in share_src
 
 
-def test_on_upload_dispatches_html_to_deploy(share_src: str):
-    """_on_upload 中 HTML 分支调用 _on_deploy_html 并提前返回"""
-    m = re.search(r"if fmt == \"html\":\s*\n\s*self\._on_deploy_html\([^)]*\)\s*\n\s*return", share_src)
-    assert m is not None, "_on_upload 缺少 HTML 分派分支"
-
-
 def test_deploy_thread_is_background_qthread(share_src: str):
     """部署走 QThread 子类，不阻塞 UI"""
     assert re.search(r"class\s+_EdgeOneDeployThread\s*\(\s*QThread\s*\)", share_src) is not None
@@ -59,21 +53,6 @@ def test_deploy_button_shows_pending_and_restores(share_src: str):
 def test_success_message_mentions_expiry(share_src: str):
     """成功提示必须说明链接有效期，不误导用户"""
     assert "30 分钟内有效" in share_src
-
-
-def test_failure_keeps_local_file_hint(share_src: str):
-    """失败提示保留本地文件可用性说明"""
-    m = re.search(r"发布失败: \{err\}（文件已保存到本地）", share_src)
-    assert m is not None
-
-
-def test_html_deploy_records_upload_url(share_src: str):
-    """部署成功写入分享记录，format 为 html"""
-    m = re.search(r"def _on_deploy_finished.*?EV_SHARE_EXPORTED,", share_src, re.S)
-    assert m is not None
-    deploy_body = share_src[m.start() : m.start() + 2000]
-    assert 'format_="html"' in deploy_body
-    assert "upload_url=url" in deploy_body
 
 
 def test_gitee_branch_untouched(share_src: str):

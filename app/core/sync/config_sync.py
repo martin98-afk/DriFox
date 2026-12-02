@@ -176,7 +176,6 @@ class _SyncOwnerLock:
 # ─────────────────────────────────────────────────────────────
 # 可注册同步内容（SyncContentProvider）
 #
-# Gitee 同步原本只覆盖 app.config / user-custom / share_records 三类。
 # 从 v0.4 起开放「可注册同步内容」通道：任何模块 / 插件可以注册一个
 # provider（本地目录 + 远端路径），同步时会被统一打包上传 / 解压下载，
 # 用于跨设备同步插件业务数据（如 assistant_hub 的助手信息与记忆）。
@@ -366,6 +365,7 @@ class ConfigSyncService(QObject):
         self._config_remote_sha: Optional[str] = None  # 远端 app.config SHA 缓存
         self._custom_remote_sha: Optional[str] = None  # 远端 user-custom.zip SHA 缓存
         self._ext_remote_sha: Dict[str, str] = {}  # 远端 provider zip SHA 缓存 {provider_id: sha}
+        self._legacy_file_shas: dict[str, str] = {}
         self._ext_dirty: Dict[str, bool] = {}  # provider 内容待上传标记 {provider_id: bool}
         # 已确认为「本机曾与远端成功同步过」的单元集合（持久化）。
         # 用于区分两种「无 base sha」：
@@ -659,6 +659,7 @@ class ConfigSyncService(QObject):
         self._config_remote_sha = None
         self._custom_remote_sha = None
         self._ext_remote_sha = {}
+        self._legacy_file_shas.clear()
         self._content_hashes = {}
         self._merge_bases = set()
         self._initial_sync_completed = False
@@ -711,7 +712,7 @@ class ConfigSyncService(QObject):
         return unit in self._merge_bases or bool(self._get_cached_remote_sha(unit))
 
     def upload(self) -> bool:
-        """强制立即上传当前配置、user-custom 和分享记录到远端（公开方法，供手动重试）
+        """强制立即上传当前配置、user-custom 和已注册的插件内容到远端（公开方法，供手动重试）
 
         初始同步未完成时（_initial_sync_completed=False），说明首次检查远端因网络异常中断，
         此时不盲目上传本地配置，而是重新触发 _initial_sync 走完整检查流程：
@@ -1881,7 +1882,7 @@ class ConfigSyncService(QObject):
                 # ⚠️ 不与 app.config 搭车：provider 只在自己的脏标记置位时上传，
                 # 否则改一个配置开关就会把 1.6MB 的 assistant_hub 全量重推。
                 ext_ok = True
-                for provider in list_sync_content_providers():
+                for provider in self._providers_for_transfer():
                     if not provider.enabled:
                         continue
                     local_dir = provider.path(self._config_path.parent)
@@ -2997,7 +2998,7 @@ class ConfigSyncService(QObject):
             ("app.config", self._config_path),
             ("user-custom", self._user_custom_path),
         ]
-        for p in list_sync_content_providers():
+        for p in self._providers_for_transfer():
             if p.enabled:
                 items.append((f"ext:{p.provider_id}", p.path(self._config_path.parent)))
         return items
@@ -3008,7 +3009,7 @@ class ConfigSyncService(QObject):
             "app.config": REMOTE_PATH,
             "user-custom": USER_CUSTOM_REMOTE_PATH,
         }
-        for p in list_sync_content_providers():
+        for p in self._providers_for_transfer():
             if p.enabled:
                 items[f"ext:{p.provider_id}"] = p.remote_path
         return items
@@ -3159,7 +3160,7 @@ class ConfigSyncService(QObject):
 
             # ── 1. app.config：必须成功，否则整个下载失败 ──
             # app.config 是核心配置，下载失败意味着本地配置未同步，后续不允许上传覆盖远端。
-            # user-custom / share_records 依赖 app.config 的上下文，单独成功无意义。
+            # 其余同步项依赖 app.config 的上下文，单独成功无意义。
             try:
                 remote_config_sha = self._get_remote_file_sha(REMOTE_PATH)
                 if remote_config_sha and remote_config_sha == self._config_remote_sha:
@@ -3211,7 +3212,7 @@ class ConfigSyncService(QObject):
             # ── 3. 下载插件同步内容 ──
             # 插件注册的业务目录（如 assistant_hub 助手信息/记忆），远端有则
             # 下载解压恢复；失败只影响该 provider，不否定 app.config 恢复。
-            for provider in list_sync_content_providers():
+            for provider in self._providers_for_transfer():
                 if not provider.enabled:
                     continue
                 provider_id = provider.provider_id
@@ -3429,6 +3430,24 @@ class ConfigSyncService(QObject):
 
     # ── SHA 缓存持久化 ───────────────────────────────────
 
+    def _providers_for_transfer(self) -> List[SyncContentProvider]:
+        providers = list_sync_content_providers()
+        for provider in providers:
+            legacy_key = getattr(provider.file_adapter, "legacy_sha_key", None)
+            if not legacy_key:
+                continue
+            pid = provider.provider_id
+            old_unit = pid.removeprefix("file:")
+            unit = f"ext:{pid}"
+            if old_sha := self._legacy_file_shas.pop(legacy_key, None):
+                self._ext_remote_sha.setdefault(pid, old_sha)
+            if old_hash := self._content_hashes.pop(old_unit, None):
+                self._content_hashes.setdefault(unit, old_hash)
+            if old_unit in self._merge_bases:
+                self._merge_bases.add(unit)
+                self._merge_bases.discard(old_unit)
+        return providers
+
     def _load_sha_cache(self):
         """从磁盘加载持久化的同步状态（兼容 v1 旧格式）"""
         try:
@@ -3447,15 +3466,12 @@ class ConfigSyncService(QObject):
                 bases = data.get("merge_bases") or []
                 if isinstance(bases, list):
                     self._merge_bases = {str(b) for b in bases if b}
-                # 旧版分享记录是内置同步单元，迁移已确认的远端版本，避免升级后误判。
-                if data.get("records_sha"):
-                    self._ext_remote_sha.setdefault("file:share_records", data["records_sha"])
-                old_hash = self._content_hashes.pop("share_records", None)
-                if old_hash:
-                    self._content_hashes.setdefault("ext:file:share_records", old_hash)
-                if "share_records" in self._merge_bases:
-                    self._merge_bases.remove("share_records")
-                    self._merge_bases.add("ext:file:share_records")
+                # 插件可能晚于同步服务加载。保留未认领的旧缓存，直到插件参与传输。
+                self._legacy_file_shas = {
+                    k: v for k, v in data.items()
+                    if k.endswith("_sha") and k not in {"config_sha", "custom_sha"} and isinstance(v, str)
+                }
+                self._providers_for_transfer()
                 logger.debug(
                     f"[ConfigSync] 同步状态已加载: config={self._config_remote_sha[:12] if self._config_remote_sha else None}..."
                 )
@@ -3479,7 +3495,7 @@ class ConfigSyncService(QObject):
     def _save_sha_cache(self):
         """持久化当前远端 SHA + 内容指纹到磁盘"""
         try:
-            data = {}
+            data: dict = dict(self._legacy_file_shas)
             if self._config_remote_sha:
                 data["config_sha"] = self._config_remote_sha
             if self._custom_remote_sha:

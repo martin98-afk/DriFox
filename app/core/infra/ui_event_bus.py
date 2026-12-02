@@ -16,7 +16,8 @@ from typing import Any, Callable, Dict, List, Optional
 from loguru import logger
 
 # ── 事件常量（payload 字段在注释中约定）──
-EV_SHARE_EXPORTED = "share.exported"  # type_, title, format_, file_path, upload_url, ref_id, extra_info
+EV_SESSION_EXPORTED = "session.exported"  # session_id, project, title, message_count, format, path, url
+EV_PROJECT_EXPORTED = "project.exported"  # project, path, url
 EV_THEME_CHANGED = "theme_changed"  # payload: theme_id, theme_name, is_dark
 EV_TEAM_MEMBERSHIP_CHANGED = "team.membership_changed"  # payload: window_id
 EV_TAB_SWITCHED = "tab_switched"  # payload: tab_index, window_id

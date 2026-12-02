@@ -372,6 +372,13 @@ UIPluginRegistry.get_instance().register_slot_entry(
 | `window.events` | medium | 订阅 tab 切换等窗口级事件 |
 | `window.workbench` | medium | 打开 / 刷新右侧工作台页；`page(key)` 取页面实例（插件对自己的页做原位操作） |
 
+通过 `ui.events` 可以订阅文件导出完成事件。会话和项目均在本地文件保存后发布；选择上传时，事件在上传成功或失败后发布一次。`url` 在仅保存本地文件时为空。
+
+| 事件 | 载荷 |
+| --- | --- |
+| `session.exported` | `session_id`、`project`、`title`、`message_count`、`format`（`markdown` / `json` / `html`）、`path`、`url` |
+| `project.exported` | `project`、`path`、`url`，项目包内的 `project.json` 包含导出时的会话数 |
+
 > **全局对话报错事件**：backend 在错误最终回传时同步发布 `conversation_error` 到 `ui.events` 总线（与窗口内 `stream.errors` 同源，payload 相同）。字段：`window_id` / `session_id` / `provider` / `model` / `message` / `error_type` / `timestamp`；`error_type` 粗分类为 `timeout` / `rate_limit` / `auth` / `network` / `unknown`。全局监听插件（如报错自动换模型）用它收所有窗口的事件，再按 `window_id` 调 `model.set` / `session.send` 定向处理：
 >
 > ```python

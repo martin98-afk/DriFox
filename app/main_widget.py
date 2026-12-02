@@ -67,6 +67,7 @@ from qfluentwidgets import (
     TransparentToolButton,
     setFont,
 )
+from app.core.infra.ui_event_bus import EV_PROJECT_EXPORTED, UIEventBus
 from app.utils.app_icon import AppIcon
 
 from app.constants import (
@@ -19153,7 +19154,7 @@ class OpenAIChatToolWindow(ToolWindow):
             return
 
         # 注入消息数据后显示（构建与归档一致的完整 session 记录）
-        record = self._build_share_record(session, messages)
+        record = self._build_session_export(session, messages)
         if self._share_card_content:
             self._share_card_content.set_messages(record, session.name or "")
         self._card_manager.toggle_card("share", self._window_id)
@@ -19183,7 +19184,7 @@ class OpenAIChatToolWindow(ToolWindow):
             logger.warning("[Share] 全量消息读取失败，回退内存消息", exc_info=True)
         return []
 
-    def _build_share_record(self, session, merged_messages: list) -> dict:
+    def _build_session_export(self, session, merged_messages: list) -> dict:
         """构建与归档（archive）一致的完整 session 记录字典，供分享导出（JSON/HTML）使用。
 
         与 history_manager._build_session_record 产出相同的字段结构，
@@ -27425,28 +27426,6 @@ class OpenAIChatToolWindow(ToolWindow):
         elif mode == _ProjectExportChoiceDialog.EXPORT_UPLOAD:
             self._on_export_upload(zip_path, project_name)
 
-    def _notify_project_exported(self, project_name: str, zip_path: str, upload_url: str = ""):
-        """通知插件项目文件已导出。"""
-        session_count = 0
-        if self.history_manager:
-            try:
-                sessions = self.history_manager.get_history_list(project_name, with_messages=False)
-                session_count = len(sessions) if sessions else 0
-            except Exception:
-                pass
-        from app.core.infra.ui_event_bus import EV_SHARE_EXPORTED, UIEventBus
-
-        UIEventBus.get_instance().publish(
-            EV_SHARE_EXPORTED,
-            type_="project",
-            title=project_name,
-            format_="drifox_project",
-            file_path=str(Path(zip_path)) if zip_path else "",
-            upload_url=upload_url,
-            ref_id=project_name,
-            extra_info={"session_count": session_count},
-        )
-
     def _on_export_local(self, zip_path: str, project_name: str):
         """导出到本地：保存到默认路径，自动打开文件夹"""
         try:
@@ -27457,8 +27436,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 duration=3000,
                 parent=TabManagerWindow.get_instance() or self.window(),
             )
-            # ── 写入分享记录 ──
-            self._notify_project_exported(project_name, zip_path)
+            UIEventBus.get_instance().publish(EV_PROJECT_EXPORTED, project=project_name, path=zip_path, url="")
             # 自动打开文件夹并选中文件
             try:
                 if os.name == "nt":
@@ -27529,8 +27507,7 @@ class OpenAIChatToolWindow(ToolWindow):
             duration=5000,
             parent=TabManagerWindow.get_instance() or self.window(),
         )
-        # ── 写入分享记录（含上传链接） ──
-        self._notify_project_exported(project_name, zip_path, url)
+        UIEventBus.get_instance().publish(EV_PROJECT_EXPORTED, project=project_name, path=zip_path, url=url)
 
     def _on_import_project(self):
         """从 .drifox_project 压缩包导入项目 — 与 ImportOptionDialog 一致风格"""

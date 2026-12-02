@@ -11,6 +11,7 @@ import markdown
 import os
 import subprocess
 from datetime import datetime
+from functools import partial
 from typing import Any, Dict, List
 
 from PyQt5.QtCore import QSize, Qt, QThread, pyqtSignal
@@ -27,7 +28,7 @@ from PyQt5.QtWidgets import (
 )
 from qfluentwidgets import InfoBar, InfoBarPosition, ScrollArea
 
-from app.core.infra.ui_event_bus import EV_SHARE_EXPORTED, UIEventBus
+from app.core.infra.ui_event_bus import EV_SESSION_EXPORTED, UIEventBus
 from app.utils.app_paths import get_app_data_dir
 from app.utils.design_tokens import Colors, current_theme, font_size_css, get_unified_scrollbar_style, readable_text_on
 from app.utils.scroll_tuning import install_fast_wheel
@@ -88,6 +89,19 @@ def _get_session_title(messages: List[Dict]) -> str:
             if text:
                 return text[:40] + ("…" if len(text) > 40 else "")
     return "对话分享"
+
+
+def _session_export_notice(record, message_count, title, fmt):
+    """固定这次导出的来源，保存对话框和后台上传都可能跨越会话切换。"""
+    return partial(
+        UIEventBus.get_instance().publish,
+        EV_SESSION_EXPORTED,
+        session_id=record.get("session_id", ""),
+        project=record.get("project", ""),
+        message_count=message_count,
+        title=title,
+        format=fmt,
+    )
 
 
 # ── Markdown 导出 ─────────────────────────────────────────────────
@@ -959,6 +973,7 @@ class ShareCardContent(QWidget):
         shared_dir = get_app_data_dir() / "share" / "sessions"
         shared_dir.mkdir(parents=True, exist_ok=True)
         default_path = str(shared_dir / f"{safe_title}_{datetime.now().strftime('%Y%m%d_%H%M%S')}{ext}")
+        notify = _session_export_notice(self._record, len(self._messages), title, fmt)
         path, _ = QFileDialog.getSaveFileName(self, "保存文件", default_path, filter_str)
         if not path:
             return
@@ -966,20 +981,7 @@ class ShareCardContent(QWidget):
             with open(path, "w", encoding="utf-8") as f:
                 f.write(text)
             self._show_info(f"已保存到 {path}", "success")
-            # ── 写入分享记录 ──
-            fmt_name = {"markdown": "md", "json": "json", "html": "html"}.get(fmt, fmt)
-            UIEventBus.get_instance().publish(
-                EV_SHARE_EXPORTED,
-                type_="session",
-                title=self._record.get("title") or _get_session_title(self._messages) or "对话分享",
-                format_=fmt_name,
-                file_path=path,
-                ref_id=self._record.get("session_id", ""),
-                extra_info={
-                    "msg_count": len(self._messages),
-                    "project": self._record.get("project", ""),
-                },
-            )
+            notify(path=path, url="")
             # ── 自动打开文件夹并选中文件 ──
             try:
                 if os.name == "nt":
@@ -1026,151 +1028,43 @@ class ShareCardContent(QWidget):
             self._show_info(f"保存分享文件失败: {e}", "error")
             return
 
-        # HTML 走 EdgeOne 匿名部署（Gitee raw 对 HTML 返回 text/plain，浏览器只显示源码）
-        if fmt == "html":
-            self._on_deploy_html(text, save_path, title)
-            return
-
+        notify = _session_export_notice(self._record, len(self._messages), title, fmt)
+        html = fmt == "html"
         try:
-            from app.core.net.gitee_uploader import GiteeUploader
+            if html:
+                worker = _EdgeOneDeployThread(text, title)
+            else:
+                from app.core.net.gitee_uploader import GiteeUploader
 
-            uploader = GiteeUploader.get_instance()
-            if not uploader.is_configured():
-                self._show_info("Gitee 未配置（缺少 token/owner/repo）", "warning")
-                # 已保存到本地，写入记录
-                fmt_name = {"markdown": "md", "json": "json", "html": "html"}.get(fmt, fmt)
-                UIEventBus.get_instance().publish(
-                    EV_SHARE_EXPORTED,
-                    type_="session",
-                    title=title,
-                    format_=fmt_name,
-                    file_path=str(save_path),
-                    ref_id=self._record.get("session_id", ""),
-                    extra_info={
-                        "msg_count": len(self._messages),
-                        "project": self._record.get("project", ""),
-                    },
-                )
-                return
-            # ── M3：异步上传，避免点击"生成链接"后 UI 冻结（后台线程）──
+                uploader = GiteeUploader.get_instance()
+                if not uploader.is_configured():
+                    notify(path=str(save_path), url="")
+                    self._show_info("Gitee 未配置（缺少 token/owner/repo）", "warning")
+                    return
+                worker = _ShareUploadThread(uploader, str(save_path))
+
             self._upload_btn.setEnabled(False)
             self._upload_btn.setIcon(get_icon("执行中"))
-            self._upload_btn.setText("上传中…")
-            self._pending_upload_path = save_path
-            self._pending_title = title
-            self._pending_fmt = fmt
-            try:
-                self._upload_thread = _ShareUploadThread(uploader, str(save_path))
-                self._upload_thread.finished_signal.connect(self._on_upload_finished)
-                self._upload_thread.finished.connect(self._upload_thread.deleteLater)
-                self._upload_thread.start()
-            except Exception as e:
-                self._upload_btn.setEnabled(True)
-                self._upload_btn.setIcon(get_icon("link"))
-                self._upload_btn.setText("生成链接")
-                self._show_info(f"上传启动失败: {e}（文件已保存到本地）", "warning")
+            self._upload_btn.setText("发布中…" if html else "上传中…")
+            self._upload_thread = worker
+            worker.finished_signal.connect(partial(self._on_upload_finished, notify, save_path, html))
+            worker.finished.connect(worker.deleteLater)
+            worker.start()
         except Exception as e:
-            self._upload_btn.setEnabled(True)
-            self._upload_btn.setIcon(get_icon("link"))
-            self._upload_btn.setText("生成链接")
-            self._show_info(f"上传异常: {e}（文件已保存到本地）", "warning")
+            self._on_upload_finished(notify, save_path, html, ("", str(e)))
 
-    def _on_deploy_html(self, html_text: str, save_path, title: str):
-        """把 HTML 部署到 EdgeOne 匿名站点（后台线程，链 30 分钟内有效）"""
-        self._upload_btn.setEnabled(False)
-        self._upload_btn.setIcon(get_icon("执行中"))
-        self._upload_btn.setText("发布中…")
-        self._pending_upload_path = save_path
-        self._pending_title = title
-        self._pending_fmt = "html"
-        try:
-            self._deploy_thread = _EdgeOneDeployThread(html_text, title)
-            self._deploy_thread.finished_signal.connect(self._on_deploy_finished)
-            self._deploy_thread.finished.connect(self._deploy_thread.deleteLater)
-            self._deploy_thread.start()
-        except Exception as e:
-            self._upload_btn.setEnabled(True)
-            self._upload_btn.setIcon(get_icon("websearch"))
-            self._upload_btn.setText("发布网页")
-            self._show_info(f"发布启动失败: {e}（文件已保存到本地）", "warning")
-
-    def _on_deploy_finished(self, result):
+    def _on_upload_finished(self, notify, save_path, html, result):
         url, err = result
-        save_path = self._pending_upload_path
-        title = self._pending_title
+        notify(path=str(save_path), url="" if err else url)
         self._upload_btn.setEnabled(True)
-        self._upload_btn.setIcon(get_icon("websearch"))
-        self._upload_btn.setText("发布网页")
+        self._select_format(self._selected_format)
         if err:
-            self._show_info(f"发布失败: {err}（文件已保存到本地）", "warning")
-            UIEventBus.get_instance().publish(
-                EV_SHARE_EXPORTED,
-                type_="session",
-                title=title,
-                format_="html",
-                file_path=str(save_path),
-                ref_id=self._record.get("session_id", ""),
-                extra_info={
-                    "msg_count": len(self._messages),
-                    "project": self._record.get("project", ""),
-                },
-            )
+            action = "发布" if html else "上传"
+            self._show_info(f"{action}失败: {err}（文件已保存到本地）", "warning")
             return
         QApplication.clipboard().setText(url)
-        self._show_info(f"链接已复制到剪贴板（30 分钟内有效）\n本地备份: {save_path.name}", "success")
-        UIEventBus.get_instance().publish(
-            EV_SHARE_EXPORTED,
-            type_="session",
-            title=title,
-            format_="html",
-            file_path=str(save_path),
-            upload_url=url,
-            ref_id=self._record.get("session_id", ""),
-            extra_info={
-                "msg_count": len(self._messages),
-                "project": self._record.get("project", ""),
-            },
-        )
-
-    def _on_upload_finished(self, result):
-        url, err = result
-        save_path = self._pending_upload_path
-        title = self._pending_title
-        fmt = self._pending_fmt
-        fmt_name = {"markdown": "md", "json": "json", "html": "html"}.get(fmt, fmt)
-        self._upload_btn.setEnabled(True)
-        self._upload_btn.setIcon(get_icon("link"))
-        self._upload_btn.setText("生成链接")
-        if err:
-            self._show_info(f"上传失败: {err}（文件已保存到本地）", "warning")
-            UIEventBus.get_instance().publish(
-                EV_SHARE_EXPORTED,
-                type_="session",
-                title=title,
-                format_=fmt_name,
-                file_path=str(save_path),
-                ref_id=self._record.get("session_id", ""),
-                extra_info={
-                    "msg_count": len(self._messages),
-                    "project": self._record.get("project", ""),
-                },
-            )
-            return
-        QApplication.clipboard().setText(url)
-        self._show_info(f"链接已复制到剪贴板\n本地备份: {save_path.name}", "success")
-        UIEventBus.get_instance().publish(
-            EV_SHARE_EXPORTED,
-            type_="session",
-            title=title,
-            format_=fmt_name,
-            file_path=str(save_path),
-            upload_url=url,
-            ref_id=self._record.get("session_id", ""),
-            extra_info={
-                "msg_count": len(self._messages),
-                "project": self._record.get("project", ""),
-            },
-        )
+        expiry = "（30 分钟内有效）" if html else ""
+        self._show_info(f"链接已复制到剪贴板{expiry}\n本地备份: {save_path.name}", "success")
 
     def _show_info(self, message: str, level: str = "info"):
         from app.widgets.tab_manager_window import TabManagerWindow

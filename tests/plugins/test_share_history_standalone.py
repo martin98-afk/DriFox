@@ -6,6 +6,10 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import MethodType
+from zipfile import ZipFile
+
+import pytest
 
 
 def test_standalone_plugin_shares_records_and_lock(tmp_path, monkeypatch, share_file_provider):
@@ -61,23 +65,33 @@ def test_share_event_and_sync_follow_plugin_lifecycle(tmp_path, monkeypatch, fre
     root = tmp_path / "data"
     monkeypatch.setenv("DRIFOX_DATA_DIR", str(root))
     plugin = Path(__file__).resolve().parents[2] / "plugins" / "share-history"
-    event = {"type_": "session", "title": "one", "format_": "md"}
+    event = {
+        "session_id": "a",
+        "title": "one",
+        "project": "p",
+        "message_count": 1,
+        "format": "markdown",
+        "path": "/tmp/example.md",
+        "url": "",
+    }
     bus = UIEventBus.get_instance()
     path = root / "share" / "records.json"
-    bus.publish("share.exported", **event)
+    bus.publish("session.exported", **event)
     assert not path.exists()
     assert fresh_registry.load_plugin("share-history", plugin)
-    bus.publish("share.exported", **event)
+    bus.publish("session.exported", **event)
     assert len(json.loads(path.read_bytes())) == 1
+    bus.publish("share.exported", type_="session", title="旧宿主", format_="json")
+    assert json.loads(path.read_bytes())[0]["title"] == "旧宿主"
     assert any(p.remote_path == "drifox/share_records.json" for p in list_sync_content_providers())
     fresh_registry.unload_plugin("share-history")
-    bus.publish("share.exported", **event)
-    assert len(json.loads(path.read_bytes())) == 1
+    bus.publish("session.exported", **event)
+    assert len(json.loads(path.read_bytes())) == 2
     assert all(p.remote_path != "drifox/share_records.json" for p in list_sync_content_providers())
     assert fresh_registry.load_plugin("share-history", plugin)
     try:
-        bus.publish("share.exported", **event)
-        assert len(json.loads(path.read_bytes())) == 2
+        bus.publish("session.exported", **event)
+        assert len(json.loads(path.read_bytes())) == 3
     finally:
         fresh_registry.unload_plugin("share-history")
 
@@ -104,23 +118,105 @@ def test_session_export_with_and_without_history(tmp_path, monkeypatch, fresh_re
         card._get_export_text.return_value = "after"
         share_card.ShareCardContent._on_save_file(card)
         assert destination.read_text() == "after"
-        row, = json.loads(history.read_bytes())
+        (row,) = json.loads(history.read_bytes())
         assert (row["type"], row["ref_id"], row["file_path"]) == ("session", "a", str(destination))
     finally:
         fresh_registry.unload_plugin("share-history")
 
 
-def test_project_export_reports_path_and_link(tmp_path, monkeypatch, share_file_provider):
+@pytest.mark.parametrize("upload_error", ["", "offline"])
+def test_project_export_reports_path_and_link(tmp_path, monkeypatch, share_file_provider, upload_error):
     from unittest.mock import Mock
 
+    from app import main_widget
     from app.main_widget import OpenAIChatToolWindow
 
     monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
     window = Mock()
-    window.history_manager.get_history_list.return_value = [{"session_id": "one"}]
     archive = tmp_path / "Example.drifox_project"
+    with ZipFile(archive, "w") as bundle:
+        bundle.writestr("project.json", json.dumps({"session_count": 1}))
     link = "https://example.org/Example.drifox_project"
-    OpenAIChatToolWindow._notify_project_exported(window, "Example", str(archive), link)
-    row, = share_file_provider.file_adapter.db.get_records()
+    window._on_export_local = MethodType(OpenAIChatToolWindow._on_export_local, window)
+    monkeypatch.setattr(main_widget.subprocess, "Popen", Mock())
+    monkeypatch.setattr(main_widget.InfoBar, "warning", Mock())
+    monkeypatch.setattr(main_widget.InfoBar, "success", Mock())
+    monkeypatch.setattr(main_widget.TabManagerWindow, "get_instance", Mock(return_value=window))
+    link = "" if upload_error else link
+    OpenAIChatToolWindow._on_upload_finished(window, link, upload_error, str(archive), "Example")
+    window.history_manager.get_history_list.assert_not_called()
+    (row,) = share_file_provider.file_adapter.db.get_records()
     assert (row["type"], row["file_path"], row["upload_url"]) == ("project", str(archive), link)
     assert row["extra_info"]["session_count"] == 1
+
+
+@pytest.mark.parametrize("fmt,stored_format", [("markdown", "md"), ("html", "html")])
+@pytest.mark.parametrize("outcome", ["success", "remote_error", "start_error"])
+def test_async_export_keeps_original_session(
+    tmp_path, monkeypatch, share_file_provider, qapp, fmt, stored_format, outcome
+):
+    from unittest.mock import Mock
+
+    from app.widgets.cards.floating import share_card
+    from app.core.net.gitee_uploader import GiteeUploader
+
+    monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
+    uploader = Mock()
+    monkeypatch.setattr(GiteeUploader, "get_instance", lambda: uploader)
+    worker = Mock()
+    worker_class = "_EdgeOneDeployThread" if fmt == "html" else "_ShareUploadThread"
+    monkeypatch.setattr(share_card, worker_class, lambda *_: worker)
+    if outcome == "start_error":
+        worker.start.side_effect = RuntimeError("start failed")
+    card = Mock(_messages=[{}], _record={"title": "First", "session_id": "one", "project": "A"}, _selected_format=fmt)
+    card._on_upload_finished = MethodType(share_card.ShareCardContent._on_upload_finished, card)
+    card._get_export_text.return_value = "First"
+    share_card.ShareCardContent._on_upload(card)
+    callback = worker.finished_signal.connect.call_args.args[0]
+    card._record = {"title": "Second", "session_id": "two", "project": "B"}
+    card._messages = [{}, {}]
+    link = "https://example.org/first" if outcome == "success" else ""
+    if outcome != "start_error":
+        callback((link, "" if link else "remote error"))
+    if not link:
+        assert "文件已保存到本地" in card._show_info.call_args.args[0]
+    (row,) = share_file_provider.file_adapter.db.get_records()
+    assert (row["title"], row["ref_id"], row["format"]) == ("First", "one", stored_format)
+    assert row["extra_info"] == {"project": "A", "msg_count": 1}
+    assert row["upload_url"] == link
+    assert Path(row["file_path"]).read_text() == "First"
+
+
+def test_background_upload_delivers_event_on_gui_thread(tmp_path, monkeypatch, share_file_provider, qtbot):
+    from unittest.mock import Mock
+
+    from PyQt5.QtCore import QThread
+
+    from app.core.infra.ui_event_bus import UIEventBus
+    from app.core.net.gitee_uploader import GiteeUploader
+    from app.widgets.cards.floating.share_card import ShareCardContent
+
+    monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
+    uploader = Mock()
+    uploader.upload_file.return_value = ("https://example.org/a", "")
+    monkeypatch.setattr(GiteeUploader, "get_instance", lambda: uploader)
+    card = ShareCardContent()
+    qtbot.addWidget(card)
+    monkeypatch.setattr(card, "_show_info", Mock())
+    card.set_messages({"title": "Test", "messages": [{"role": "user", "content": "hello"}]})
+    card._select_format("json")
+    threads = []
+    bus = UIEventBus.get_instance()
+
+    def received(event):
+        threads.append(QThread.currentThread())
+
+    bus.subscribe("session.exported", received)
+    try:
+        card._on_upload()
+        qtbot.waitUntil(lambda: bool(threads))
+        assert threads == [card.thread()]
+        (row,) = share_file_provider.file_adapter.db.get_records()
+        assert (row["format"], row["upload_url"]) == ("json", "https://example.org/a")
+    finally:
+        bus.unsubscribe("session.exported", received)
