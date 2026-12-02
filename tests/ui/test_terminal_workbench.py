@@ -108,6 +108,51 @@ def test_project_shell_keyboard_appearance_and_close(qtbot, tmp_path):
     registry.unload_plugin("terminal")
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="验证 PowerShell / ConPTY 的实际窗口列数")
+def test_narrow_terminal_help_and_resize(qtbot, tmp_path):
+    import shutil
+
+    if not shutil.which("uv"):
+        pytest.skip("需要 uv 的真实帮助输出")
+    registry = UIPluginRegistry()
+    plugin = Path(__file__).resolve().parents[2] / "plugins" / "terminal"
+    assert registry.load_plugin("terminal", plugin)
+    info = next(info for info in registry.get_workbench_tabs() if info.page_id == "terminal")
+    page = info.widget_class(context={"project_root": str(tmp_path), "font_family": "Consolas", "font_size": 16})
+    qtbot.addWidget(page)
+    page.resize(370, 1100)
+    place_offscreen(page)
+    view = page._stack.currentWidget().tabs.currentWidget()
+    target = view.focusProxy()
+
+    def run(command):
+        QTest.keyClicks(target, command)
+        QTest.keyClick(target, Qt.Key.Key_Return)
+
+    try:
+        qtbot.waitUntil(lambda: bool((terminal_text(view) or "").strip()), timeout=15000)
+        run("$Host.UI.RawUI.WindowSize.Width > narrow.txt")
+        narrow = tmp_path / "narrow.txt"
+
+        def columns(path):
+            raw = path.read_bytes() if path.exists() else b""
+            value = raw.decode("utf-16" if raw.startswith(b"\xff\xfe") else "utf-8-sig").strip()
+            return int(value) if value.isdecimal() else 0
+
+        qtbot.waitUntil(lambda: columns(narrow) > 0)
+        assert columns(narrow) == 60
+        run("uv --help")
+        qtbot.waitUntil(lambda: "Use quiet output" in (terminal_text(view) or ""), timeout=10000)
+        page.resize(900, 720)
+        wide = tmp_path / "wide.txt"
+        run("while ($Host.UI.RawUI.WindowSize.Width -le 60) { Start-Sleep -Milliseconds 50 }; "
+            "$Host.UI.RawUI.WindowSize.Width > wide.txt")
+        qtbot.waitUntil(lambda: columns(wide) > 60)
+    finally:
+        page.deleteLater()
+        registry.unload_plugin("terminal")
+
+
 def test_background_task_from_tool_to_terminal(qtbot, tmp_path, monkeypatch):
     from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
     from app.tools.registry import ToolRegistry

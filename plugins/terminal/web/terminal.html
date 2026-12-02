@@ -18,7 +18,11 @@
     #terminal .xterm-cursor.xterm-cursor-blink.xterm-cursor-bar {
       animation: cursor-bar-blink 1s step-end infinite;
     }
-    #terminal { box-sizing: border-box; height: 100%; padding: 6px 14px 4px 8px; }
+    #terminal-scroll { position: absolute; top: 0; bottom: 0; left: 0; right: 14px; overflow: hidden; overflow-x: auto; }
+    #terminal-scroll::-webkit-scrollbar { height: 8px; }
+    #terminal-scroll::-webkit-scrollbar-thumb { border-radius: 4px; background: var(--scroll-thumb); }
+    #terminal-scroll::-webkit-scrollbar-thumb:hover { background: var(--scroll-active); }
+    #terminal { box-sizing: border-box; height: 100%; padding: 6px 0 4px 8px; }
     #history { position: absolute; top: 6px; bottom: 4px; right: 0; width: 14px; touch-action: none; }
     #thumb { position: absolute; left: 5px; width: 4px; background: var(--scroll-thumb);
              border-radius: 4px; opacity: 0; pointer-events: none; }
@@ -27,7 +31,7 @@
   </style>
 </head>
 <body>
-  <div id="terminal"></div>
+  <div id="terminal-scroll"><div id="terminal"></div></div>
   <div id="history" role="scrollbar" aria-label="终端历史输出" aria-controls="terminal"
        aria-orientation="vertical" aria-valuemin="0" tabindex="0" hidden><div id="thumb"></div></div>
   <script src="vendor/xterm.js"></script>
