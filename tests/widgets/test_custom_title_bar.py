@@ -43,6 +43,33 @@ def test_sidebar_button_transparent_style(qtbot, container):
     assert "border: none" in qss
 
 
+@pytest.mark.skipif(sys.platform == "darwin", reason="macOS 使用系统交通灯")
+def test_window_buttons_keep_edge_clicks_and_restore_icon(qtbot, container):
+    from PyQt5.QtCore import QPoint, Qt
+    from app.utils.utils import get_icon
+
+    bar = CustomTitleBar(container)
+    container.show()
+    for button in (bar.minBtn, bar.maxBtn, bar.closeBtn):
+        assert button.iconSize() == bar._sidebar_btn.iconSize()
+        assert not bar.canDrag(button.mapTo(bar, QPoint(1, 1)))
+
+    def click_edge(button):
+        qtbot.mouseClick(button, Qt.LeftButton, pos=QPoint(1, 1))
+
+    click_edge(bar.maxBtn)
+    qtbot.waitUntil(container.isMaximized)
+    assert bar.maxBtn.icon().cacheKey() == get_icon("窗体-向下还原").cacheKey()
+    click_edge(bar.maxBtn)
+    qtbot.waitUntil(lambda: not container.isMaximized())
+    assert bar.maxBtn.icon().cacheKey() == get_icon("窗体-最大化").cacheKey()
+    click_edge(bar.minBtn)
+    qtbot.waitUntil(container.isMinimized)
+    container.showNormal()
+    click_edge(bar.closeBtn)
+    assert not container.isVisible()
+
+
 def test_add_tab_sets_active_and_emits_signal(qtbot, container):
     """add_tab 后首个 tab 自动激活；点击发射 tab_clicked 并切激活态"""
     tb = CustomTitleBar(container)

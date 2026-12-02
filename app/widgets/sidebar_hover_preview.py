@@ -3,7 +3,7 @@ from __future__ import annotations
 from PyQt5.QtCore import QPoint, QVariantAnimation, Qt, QTimer
 from PyQt5.QtWidgets import QWidget
 
-from app.utils.design_tokens import Animations, Colors
+from app.utils.design_tokens import Animations
 from app.utils.motion import retarget
 
 
@@ -31,20 +31,18 @@ class HoverPreviewOverlay(QWidget):
     右缘外飞进来（用户实测否决），故内容定位采用右对齐负偏移方案。
     """
 
-    EDGE_INSET = 6  # 贴窗口外缘内缩，避让主窗口边缘 resize 命中区
+    EDGE_INSET = 8
+    MAX_HEIGHT = 520
 
     def __init__(self, window: QWidget, side: str, titlebar_h: int):
-        super().__init__(window, Qt.Tool | Qt.FramelessWindowHint)
+        super().__init__(window, Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
         assert side in ("left", "right")
         self._side = side
         self._titlebar_h = titlebar_h
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
-        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_Hover, True)  # 浮层自身接收 HoverEnter/Leave
         self.setObjectName("hoverPreviewOverlay")
-        # 主题联动背景（task2 遗留项落地）：独立顶层窗口不继承宿主 QSS，
-        # 不设背景时画 palette 默认色（浅色），深色主题下呈白块。
-        self.refresh_style()
         # 不用 layout：动画期内容 frame 由 _place_at_width 手动右对齐定位
         # （reveal 语义，见类 docstring），layout 会强制 frame 等于浮层宽导致内容跟滑
         self._content: QWidget | None = None
@@ -53,18 +51,10 @@ class HoverPreviewOverlay(QWidget):
         self._current_w = 0  # 当前呈现宽度（动画逐帧更新，sync_to_window 用）
         self.hide()
 
-    def refresh_style(self) -> None:
-        """主题切换 / 构造时刷新浮层背景（宿主 _on_theme_changed 调用）
-
-        ★ 用 CONTENT_BG 实色而非 CARD_BG(alpha)：独立顶层窗口未开
-        WA_TranslucentBackground，QSS rgba 会落成不透明底，半透明无意义。
-        """
-        self.setStyleSheet(f"#hoverPreviewOverlay {{ background: {Colors.CONTENT_BG}; }}")
-
     # ── 定位：主窗口局部坐标 → 全局屏幕坐标 ──
 
     def _place_at_width(self, w: int) -> None:
-        """把浮层摆到主窗口边缘：顶接标题栏、底接窗口底、外缘对齐（全局坐标）。
+        """把浮层摆到主窗口边缘：标题栏下方留白，预览高度受可用空间限制（全局坐标）。
 
         reveal 语义：内容 frame 固定在最终屏幕位置（右缘贴浮层右缘、宽度等于
         目标宽，左缘伸出浮层左侧被裁剪），浮层宽度从 0 → 目标宽只改变可见范围，
@@ -73,8 +63,8 @@ class HoverPreviewOverlay(QWidget):
         if win is None:
             return
         ww, wh = win.width(), win.height()
-        top = self._titlebar_h
-        h = max(0, wh - top)
+        top = self._titlebar_h + self.EDGE_INSET
+        h = max(0, min(self.MAX_HEIGHT, wh - top - self.EDGE_INSET))
         w = max(0, min(int(w), ww - self.EDGE_INSET))
         local_x = (ww - self.EDGE_INSET - w) if self._side == "right" else self.EDGE_INSET
         g = win.mapToGlobal(QPoint(local_x, top))
@@ -158,6 +148,7 @@ class HoverPreviewOverlay(QWidget):
         ``_current_w``。
         """
         self._target_w = int(target_w)
+        self._place_at_width(self._current_w)
         self.show()
         self.raise_()
         if not retarget(

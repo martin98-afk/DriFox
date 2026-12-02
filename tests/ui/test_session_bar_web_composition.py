@@ -123,6 +123,100 @@ def test_web_chart_scrolls_behind_session_title(ui_app, qtbot):
 
 
 @pytest.mark.ui
+def test_scrolling_transparent_web_card_under_window_controls(ui_app, qtbot):
+    app = ui_app["app"]
+    host = QWidget()
+    qtbot.addWidget(host)
+    host.setWindowFlag(Qt.WindowStaysOnTopHint)
+    QVBoxLayout(host).setContentsMargins(0, 0, 0, 0)
+    TitleBarModule().build(host)
+    ChatAreaModule().build(host)
+    header = host._session_bar
+    controls = host.titleBar = QWidget(host)
+    bar_layout = QVBoxLayout(controls)
+    bar_layout.setContentsMargins(0, 0, 0, 0)
+    group = controls.window_controls = QWidget(controls)
+    bar_layout.addWidget(group)
+    controls.top_row_drag = controls
+    host.set_session_backdrop = lambda backdrop: setattr(controls, "session_backdrop", backdrop)
+    icon = QWidget(group)
+    icon.setGeometry(40, 13, 8, 12)
+    icon.setAttribute(Qt.WA_StyledBackground)
+    icon.setStyleSheet("background: #eeaa18")
+    controls.setGeometry(300, 0, 100, 38)
+    controls.raise_()
+    # 用实色气泡托住透明网页，取样点位于标题渐变之外。
+    card = QWidget()
+    card.setAttribute(Qt.WA_StyledBackground)
+    card.setObjectName("testBubble")
+    card.setStyleSheet("#testBubble { background-color: #935487; }")
+    layout = QVBoxLayout(card)
+    web = QWebEngineView(card)
+    web.page().setBackgroundColor(Qt.transparent)
+    web.setFixedHeight(1000)
+    layout.addWidget(web)
+    host.chat_layout.addWidget(card)
+    host.resize(400, 320)
+    screen = app.primaryScreen()
+    host.move(screen.availableGeometry().center() - host.rect().center())
+    host.show()
+    host.raise_()
+    with qtbot.waitSignal(web.loadFinished, timeout=10000):
+        web.setHtml(
+            '<style>body {margin:0} aside {position:absolute; top:0; right:0; bottom:0; width:80px; '
+            'background:#204080; color:black; font:18px monospace}</style><aside>'
+            + ("消息正文<br>" * 60) + "</aside>"
+        )
+    area = host.chat_scroll_area
+    viewport = area.viewport()
+    scroll = area.verticalScrollBar()
+    qtbot.waitUntil(lambda: scroll.maximum() > 200 and web.isVisible())
+    surface = web.focusProxy()
+    probe = viewport.mapToGlobal(QPoint(viewport.width() // 2, 140))
+
+    def bubble_visible():
+        image = screen.grabWindow(0, probe.x(), probe.y(), 1, 1).toImage()
+        return not image.isNull() and image.pixelColor(0, 0).name() == "#935487"
+
+    for value in (0, 160, 0):
+        scroll.setValue(value)
+        web_rect = QRect(web.mapToGlobal(QPoint()), web.size())
+        assert web_rect.intersects(QRect(controls.mapToGlobal(QPoint()), controls.size())) == bool(value)
+        header._sync_layer_masks()
+        assert surface.testAttribute(Qt.WA_AlwaysStackOnTop), "滚入标题时整张网页失去透明合成"
+        qtbot.waitUntil(bubble_visible)
+        if value:
+            point = icon.mapToGlobal(icon.rect().center())
+            assert web_rect.contains(point)
+
+            def icon_visible():
+                image = screen.grabWindow(0, point.x(), point.y(), 1, 1).toImage()
+                return image.pixelColor(0, 0).name() == "#eeaa18"
+
+            qtbot.waitUntil(icon_visible)
+            assert app.widgetAt(point) is icon
+            assert group.parentWidget() is header and group.isWindow()
+            # 连续移动右侧按钮；同一行应只有真实图标占用的这一段色块。
+            for delta in (30, 55, 90):
+                host.resize(400 + delta, 320)
+                controls.move(host.width() - controls.width(), 0)
+                point = icon.mapToGlobal(icon.rect().center())
+                start = host.mapToGlobal(QPoint(0, icon.geometry().center().y()))
+                def single_icon():
+                    image = screen.grabWindow(0, start.x(), point.y(), host.width(), 1).toImage()
+                    xs = [x for x in range(image.width()) if image.pixelColor(x, 0).name() == "#eeaa18"]
+                    scale = image.width() / host.width()
+                    expected = (point.x() - start.x()) * scale
+                    return bool(xs) and abs(len(xs) - icon.width() * scale) <= 1 and min(xs) <= expected <= max(xs)
+
+                qtbot.waitUntil(single_icon)
+                assert app.widgetAt(point) is icon
+            controls.move(300, 0)
+            host.resize(400, 320)
+    host.hide()
+
+
+@pytest.mark.ui
 def test_cocoa_drag_moves_title_without_qt_move_events(qapp, qtbot):
     if qapp.platformName() != "cocoa":
         pytest.skip("检查 macOS 原生子窗口的同步拖动")

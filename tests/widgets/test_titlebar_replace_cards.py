@@ -21,8 +21,11 @@ from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID
 
 
 @pytest.fixture(autouse=True)
-def _isolate_tab_manager():
+def _isolate_tab_manager(qtbot):
     TabManagerWindow._instance = None
+    tm = TabManagerWindow.create_instance()
+    tm.complete_construction()
+    qtbot.addWidget(tm)
     yield
     inst = TabManagerWindow._instance
     if inst is not None:
@@ -57,7 +60,6 @@ def _patch_reg_and_cm(monkeypatch, *, cards=None, visible=None):
 
 def test_full_cards_titlebar_sync(qtbot, monkeypatch):
     tm = TabManagerWindow.create_instance()
-    qtbot.addWidget(tm)
 
     visible = set()
     _patch_reg_and_cm(
@@ -116,7 +118,6 @@ def test_close_full_card_keeps_permanent_titlebar_tab(qtbot, monkeypatch):
     此前 _on_replace_close_timeout 无条件 remove_tab，把常驻 tab 也删了且无人恢复。
     """
     tm = TabManagerWindow.create_instance()
-    qtbot.addWidget(tm)
     tm._replace_open.clear()
     tm._replace_active.clear()
     tm._replace_timers.clear()
@@ -147,7 +148,6 @@ def test_close_full_card_keeps_permanent_titlebar_tab(qtbot, monkeypatch):
 def test_close_replace_card_keeps_permanent_titlebar_tab(qtbot, monkeypatch):
     """回归：close_replace_card（tab × / 卡内关闭钮共用入口）同样不得删常驻 tab"""
     tm = TabManagerWindow.create_instance()
-    qtbot.addWidget(tm)
     tm._replace_open.clear()
     tm._replace_active.clear()
     tm._replace_timers.clear()
@@ -177,7 +177,6 @@ def test_close_background_tab_in_chat_view_no_auto_activate(qtbot, monkeypatch):
     是不是当前激活卡。
     """
     tm = TabManagerWindow.create_instance()
-    qtbot.addWidget(tm)
     tm._replace_open.clear()
     tm._replace_active.clear()
     tm._replace_timers.clear()
@@ -223,7 +222,6 @@ def test_close_background_tab_in_chat_view_no_auto_activate(qtbot, monkeypatch):
 def test_close_active_card_still_activates_remaining(qtbot, monkeypatch):
     """对照：关闭的是当前激活卡时，补位激活剩余最近一张卡的语义必须保留"""
     tm = TabManagerWindow.create_instance()
-    qtbot.addWidget(tm)
     tm._replace_open.clear()
     tm._replace_active.clear()
     tm._replace_timers.clear()
@@ -253,7 +251,6 @@ def test_close_active_card_still_activates_remaining(qtbot, monkeypatch):
 
 def test_global_replace_cards_sync(qtbot, monkeypatch):
     tm = TabManagerWindow.create_instance()
-    qtbot.addWidget(tm)
     tm._replace_open.clear()
     tm._replace_active.clear()
     tm._replace_timers.clear()
@@ -269,7 +266,8 @@ def test_global_replace_cards_sync(qtbot, monkeypatch):
     assert tm.titleBar._tabs["settings"]._label.text() == "系统设置"
 
     # 点「聊天」→ 隐藏所有 replace 卡片回到对话区，但保留 open（聊天高亮）
-    tm._on_titlebar_tab_clicked(CHAT_TAB_ID)
+    tm.titleBar._tabs[CHAT_TAB_ID].clicked.emit(CHAT_TAB_ID)
+    qtbot.waitUntil(lambda: not tm._tab_switch_queue)
     assert "settings" in tm._replace_open.get(GLOBAL_WINDOW_ID, {})
     assert tm._replace_active.get(GLOBAL_WINDOW_ID) == CHAT_TAB_ID
     assert tm.titleBar._active_id == CHAT_TAB_ID
@@ -282,7 +280,6 @@ def test_global_replace_cards_sync(qtbot, monkeypatch):
 def test_chat_tab_keeps_open(qtbot, monkeypatch):
     """点「聊天」仅切换视图，不销毁 open 集合（标题栏 tab 常驻聊天项）"""
     tm = TabManagerWindow.create_instance()
-    qtbot.addWidget(tm)
     tm._replace_open.clear()
     tm._replace_active.clear()
     tm._replace_timers.clear()
@@ -292,20 +289,21 @@ def test_chat_tab_keeps_open(qtbot, monkeypatch):
     assert "settings" in tm._replace_open.get(GLOBAL_WINDOW_ID, {})
 
     # 点「聊天」→ 隐藏 settings 但保留 open，聊天高亮
-    tm._on_titlebar_tab_clicked(CHAT_TAB_ID)
+    tm.titleBar._tabs[CHAT_TAB_ID].clicked.emit(CHAT_TAB_ID)
+    qtbot.waitUntil(lambda: not tm._tab_switch_queue)
     assert "settings" in tm._replace_open.get(GLOBAL_WINDOW_ID, {})
     assert tm._replace_active.get(GLOBAL_WINDOW_ID) == CHAT_TAB_ID
     assert tm.titleBar._active_id == CHAT_TAB_ID
 
     # 再点系统设置 → 回到该卡，聊天取消高亮
-    tm._on_titlebar_tab_clicked("settings")
+    tm.titleBar._tabs["settings"].clicked.emit("settings")
+    qtbot.waitUntil(lambda: not tm._tab_switch_queue)
     assert tm._replace_active.get(GLOBAL_WINDOW_ID) == "settings"
     assert tm.titleBar._active_id == "settings"
 
 
 def test_titlebar_card_disappears_on_card_close(qtbot, monkeypatch):
     tm = TabManagerWindow.create_instance()
-    qtbot.addWidget(tm)
     tm._replace_open.clear()
     tm._replace_active.clear()
     tm._replace_timers.clear()
@@ -327,7 +325,6 @@ def test_titlebar_card_disappears_on_card_close(qtbot, monkeypatch):
 def test_replace_close_via_qtimer(qtbot, monkeypatch):
     """真实 QTimer 去抖链路：hidden 事件 → 120ms → 移除标题栏 tab"""
     tm = TabManagerWindow.create_instance()
-    qtbot.addWidget(tm)
     tm._replace_open.clear()
     tm._replace_active.clear()
     tm._replace_timers.clear()
@@ -355,7 +352,6 @@ def test_titlebar_tab_close_clicked_hides_global_card(qtbot, monkeypatch):
     False），导致「tab 消失但系统卡片仍显示」。内置全局卡必须走 CardManager。
     """
     tm = TabManagerWindow.create_instance()
-    qtbot.addWidget(tm)
     tm._replace_open.clear()
     tm._replace_active.clear()
     tm._replace_timers.clear()
@@ -374,10 +370,41 @@ def test_titlebar_tab_close_clicked_hides_global_card(qtbot, monkeypatch):
     reg.hide_floating_card_globally.assert_not_called()
 
 
+def test_page_menu_closes_background_page_without_switching(qtbot, monkeypatch):
+    from PyQt5.QtCore import QTimer, Qt
+    from PyQt5.QtWidgets import QApplication, QPushButton
+
+    tm = TabManagerWindow.create_instance()
+    bar = tm.titleBar
+    _, cm, _ = _patch_reg_and_cm(monkeypatch)
+    tm._on_card_visibility_changed({"card_id": "settings", "visible": True})
+    tm._on_titlebar_tab_clicked(CHAT_TAB_ID)
+    tm.show()
+    bar.set_active_tab(CHAT_TAB_ID, animate=False)
+
+    def click_close():
+        menu = QApplication.activePopupWidget()
+        try:
+            rows = {act.data(): act.defaultWidget() for act in menu.actions()}
+            assert set(rows) == set(bar._tabs)
+            assert rows[CHAT_TAB_ID].findChild(QPushButton) is None
+            assert all(not menu.mask().contains(point) for point in (
+                menu.rect().topLeft(), menu.rect().topRight(), menu.rect().bottomLeft(), menu.rect().bottomRight()
+            ))
+            qtbot.mouseClick(rows["settings"].findChild(QPushButton), Qt.LeftButton)
+        finally:
+            menu.close()
+
+    QTimer.singleShot(0, click_close)
+    bar._page_menu_btn.click()
+    assert bar._active_id == CHAT_TAB_ID
+    assert "settings" not in bar._tabs
+    cm.hide_card.assert_any_call("settings", GLOBAL_WINDOW_ID)
+
+
 def test_titlebar_cards_isolated_per_conversation(qtbot, monkeypatch):
     """不同对话标签页的标题栏 tab 打开列表/高亮独立（只隔离 tab，卡片全局共享）"""
     tm = TabManagerWindow.create_instance()
-    qtbot.addWidget(tm)
     tm._replace_open.clear()
     tm._replace_active.clear()
     tm._replace_timers.clear()
@@ -426,7 +453,6 @@ def test_close_last_temp_tab_skips_permanent_plugin_tab(qtbot, monkeypatch):
     常驻 tab 只能由用户手动点击，自动激活链路必须排除。
     """
     tm = TabManagerWindow.create_instance()
-    qtbot.addWidget(tm)
     tm._replace_open.clear()
     tm._replace_active.clear()
     tm._replace_timers.clear()
@@ -439,7 +465,7 @@ def test_close_last_temp_tab_skips_permanent_plugin_tab(qtbot, monkeypatch):
     )
     # 轨迹插件：常驻 titlebar tab 与 full 浮动卡共用 card_id（agent_trace 实况）
     reg.get_titlebar_tabs.return_value = [
-        SimpleNamespace(tab_id="agent_trace", label="轨迹", on_click=lambda: None, icon_path="")
+        SimpleNamespace(plugin_name="agent_trace", tab_id="agent_trace", label="轨迹", on_click=lambda: None, icon_path="")
     ]
     tm._sync_plugin_titlebar_tabs()
     assert "agent_trace" in tm._plugin_titlebar_tab_ids
@@ -508,7 +534,6 @@ class TestTitlebarTabSlot:
         from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
         tm = TabManagerWindow.create_instance()
-        qtbot.addWidget(tm)
         reg = UIPluginRegistry.get_instance()
         reg.register_titlebar_tab("pt", "plugin_tab", "插件页", on_click=lambda: None)
         try:
@@ -522,36 +547,80 @@ class TestTitlebarTabSlot:
         assert "plugin_tab" not in tm.titleBar._tabs
         assert "plugin_tab" not in tm._plugin_titlebar_tab_ids
 
-    def test_overflow_tabs_go_into_more_menu(self, qtbot):
-        """容压：插件 tab 超上限时前 LIMIT-1 个驻留，其余收进「更多」聚合 tab"""
+    def test_sidebar_pages_keep_active_page_visible_and_overflow_reachable(self, qtbot, monkeypatch):
+        from PyQt5.QtCore import Qt, QTimer
+        from PyQt5.QtWidgets import QApplication, QMenu
+        from app.utils import icons_rc  # noqa: F401
         from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
         tm = TabManagerWindow.create_instance()
-        qtbot.addWidget(tm)
+        bar = tm.titleBar
         reg = UIPluginRegistry.get_instance()
-        limit = TabManagerWindow._PLUGIN_TITLEBAR_TAB_LIMIT
-        total = limit + 1  # 触发溢出：LIMIT-1 驻留 + 2 收进「更多」
+        clicks = []
+        for i in range(7):
+            reg.register_titlebar_tab("pt", f"tab_{i}", f"插件{i}", on_click=lambda n=i: clicks.append(n))
         try:
-            for i in range(total):
-                reg.register_titlebar_tab("pt", f"tab_{i}", f"插件{i}", on_click=lambda: None)
+            tm.show()
             tm._sync_plugin_titlebar_tabs()
-            resident = [f"tab_{i}" for i in range(limit - 1)]
-            overflow = [f"tab_{i}" for i in range(limit - 1, total)]
-            assert all(tid in tm.titleBar._tabs for tid in resident)
-            assert all(tid not in tm.titleBar._tabs for tid in overflow)
-            assert TabManagerWindow._MORE_TAB_ID in tm.titleBar._tabs
-            assert [i.tab_id for i in tm._more_tab_infos] == overflow
-            # 回落到上限内：「更多」聚合 tab 移除，条目恢复驻留
-            reg.unregister_titlebar_tabs("pt")
-            for i in range(limit - 1):
-                reg.register_titlebar_tab("pt", f"tab_{i}", f"插件{i}", on_click=lambda: None)
-            tm._sync_plugin_titlebar_tabs()
-            assert TabManagerWindow._MORE_TAB_ID not in tm.titleBar._tabs
-            assert tm._more_tab_infos == []
+            row = bar._tab_container
+            from PyQt5.QtCore import QPoint
+
+            panel = tm._tab_panel
+            toggle = bar._sidebar_btn
+            assert panel.layout().itemAt(0).widget().isAncestorOf(toggle)
+            assert panel.layout().itemAt(1).widget() is row
+            if panel._collapsed:
+                toggle.click()
+            qtbot.waitUntil(lambda: panel.width() >= panel._auto_expand_width and not panel._animating)
+            pos = toggle.mapTo(tm, QPoint())
+            assert pos.x() < 20 and pos.y() < row.mapTo(tm, QPoint()).y()
+            toggle.click()
+            qtbot.waitUntil(lambda: panel.width() == panel._collapsed_min_width)
+            assert toggle.isVisible() and toggle.mapTo(tm, QPoint()) == pos
+            toggle.click()
+            qtbot.waitUntil(lambda: panel.width() >= panel._auto_expand_width and not panel._animating)
+            assert toggle.mapTo(tm, QPoint()) == pos
+            assert tm.layout().contentsMargins().top() == 0
+            assert bar.geometry().right() == tm.width() - 1
+            row.setFixedWidth(185)
+            qtbot.waitUntil(lambda: bar._tabs["tab_0"].isVisible() and bar._tabs["tab_6"].isHidden())
+            assert bar._tabs[CHAT_TAB_ID]._label.isVisible()
+            assert bar._tabs["tab_0"]._icon_label.isVisible()
+            assert bar._tabs["tab_0"]._label.isHidden()
+
+            def choose_last():
+                menu = QApplication.activePopupWidget()
+                assert isinstance(menu, QMenu)
+                try:
+                    assert menu.defaultAction().data() == CHAT_TAB_ID
+                    action = next(a for a in menu.actions() if a.data() == "tab_6")
+                    qtbot.mouseClick(menu, Qt.LeftButton, pos=menu.actionGeometry(action).center())
+                finally:
+                    menu.close()
+
+            QTimer.singleShot(0, choose_last)
+            bar._page_menu_btn.click()
+            assert clicks == [6]
+            assert bar._active_id == "tab_6"
+            assert bar._tabs["tab_6"]._label.isVisible()
+            assert bar._tabs[CHAT_TAB_ID]._label.isHidden()
+            row.setFixedWidth(46)
+            assert bar._tabs["tab_6"]._label.isHidden()
+            visible = [btn for btn in bar._tabs.values() if btn.isVisible()]
+            assert [btn.tab_id for btn in visible] == [CHAT_TAB_ID, "tab_0", "tab_6"]
+            assert visible[0]._fallback_icon == "message-square"
+            assert bar._page_menu_btn.isVisible()
+            assert all(btn._icon_label.isVisible() and btn._label.isHidden() for btn in visible)
+            assert all(btn.geometry().center().x() == toggle.geometry().center().x() for btn in visible)
+            assert all(a.geometry().bottom() < b.y() for a, b in zip(visible, visible[1:]))
+            qtbot.mouseClick(visible[1], Qt.LeftButton)
+            assert clicks == [6, 0]
+            row.setFixedWidth(185)
+            assert bar._tabs["tab_0"]._label.isVisible()
+            assert row.height() == bar.HEIGHT
         finally:
             reg.unregister_titlebar_tabs("pt")
-        tm._sync_plugin_titlebar_tabs()
-        assert TabManagerWindow._MORE_TAB_ID not in tm.titleBar._tabs
+            tm._sync_plugin_titlebar_tabs()
 
 
 def test_overlay_limit_width_config_only(qtbot):
@@ -559,7 +628,6 @@ def test_overlay_limit_width_config_only(qtbot):
     from PyQt5.QtWidgets import QWidget
 
     tm = TabManagerWindow.create_instance()
-    qtbot.addWidget(tm)
     container = tm._global_top_container
     container.show()  # 覆盖层激活态（子 isHidden 才反映自身显隐）
 

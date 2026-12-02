@@ -862,6 +862,14 @@ class _WorkbenchFrame(_ThemedPanel):
         super().__init__(parent, radius=8)
         self._min_hint_disabled = False
 
+    def set_preview_style(self, preview: bool) -> None:
+        self._panel_radius = 12 if preview else 8
+        self._panel_bg_alpha = 255 if preview else 150
+        # 工作台从隐藏的 splitter 槽位借出；回挂时恢复该槽位的零边距。
+        inset = 7 if preview else 0
+        self.layout().setContentsMargins(inset, inset, inset, inset)
+        self.update()
+
     def set_min_hint_disabled(self, disabled: bool) -> None:
         """切换「最小尺寸提示归零」；幂等，切换后主动 updateGeometry 让 splitter 重算"""
         disabled = bool(disabled)
@@ -1209,6 +1217,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     # 用于替代 moveEvent + 防抖定时器的"猜测式"拖拽检测
     _WM_ENTERSIZEMOVE = 0x0231
     _WM_EXITSIZEMOVE = 0x0232
+    _WM_SIZING = 0x0214
     _WM_MOVING = 0x0216  # 仅"移动"触发；"缩放"发 WM_SIZING，二者互斥，可精确区分
     _WM_NCHITTEST = 0x0084  # 边缘/角落 resize 热区判定（自建，见 _native_hit_test）
     # ── 非客户区（NC）消息：切窗白框闪的抑制点（见 nativeEvent 说明）──
@@ -1349,7 +1358,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         _probe("p4.titlebar.start")
         from app.widgets.custom_title_bar import CustomTitleBar
 
-        self.setTitleBar(CustomTitleBar(self))
+        self.setTitleBar(CustomTitleBar(self, sidebar_pages=True))
         # 顶栏接线：侧栏开关 → 复用 TabPanel 折叠链（sidebarToggled → 宽度动画）
         # perf(startup): 两阶段构造壳期 _tab_panel 未建（complete_construction 前），
         # 侧栏按钮可点，lambda 需容缺失
@@ -1469,7 +1478,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
         # 顶栏内置「聊天」常驻 tab（full 卡片 tab 由显隐事件动态增删，
         # 插件常驻 tab 由 _sync_plugin_titlebar_tabs 挂载）
-        self.titleBar.add_tab(CHAT_TAB_ID, "对话")
+        self.titleBar.add_tab(CHAT_TAB_ID, "对话", fallback_icon="message-square")
         self._sync_plugin_titlebar_tabs()
 
     def complete_construction(self) -> None:
@@ -1546,6 +1555,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._workbench_frame.hide()  # 默认隐藏（标题栏「右侧边栏」按钮 toggle）
         # 挂到 splitter：不拉伸（与左侧 tabFrame 同策略），宽度由 handle 拖拽
         self._splitter.addWidget(self._workbench_frame)
+        self._workbench_frame.installEventFilter(self)
         self._bind_workbench_splitter_handle()
         self._splitter.setStretchFactor(2, 0)
 
@@ -1701,15 +1711,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if workspace is not None:
             workspace.refresh_theme()
 
-        # hover 预览浮层是独立顶层窗口，不继承本窗口 QSS，需单独刷新；
-        # 预览中的 frame 带内联样式（脱离 QSS 作用域），同步刷新
-        overlay = getattr(self, "_wb_overlay", None)
-        ThemeRefreshCoordinator.timer_start("tm_overlay")
-        if overlay is not None:
-            overlay.refresh_style()
-        ThemeRefreshCoordinator.timer_end("tm_overlay")
         if getattr(self, "_wb_in_preview", False):
-            self._workbench_frame.setStyleSheet(self._wb_frame_inline_qss())
+            self._workbench_frame.update()
 
         # 刷新自绘顶栏（tab 胶囊/按钮样式随主题；Colors 已由调用方 refresh）
         ThemeRefreshCoordinator.timer_start("tm_titlebar")
@@ -1995,20 +1998,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
     # ── 右侧工作台 hover 悬浮预览：进入/退出回调 ──
 
-    def _wb_frame_inline_qss(self) -> str:
-        """预览期 #workbenchFrame 内联样式（与 _apply_theme_stylesheet 同款）
-
-        frame 被摘到 hover 预览浮层后脱离本窗口 QSS 作用域，需内联补同款；
-        主题切换时若预览中，也走本方法刷新。
-        """
-        return (
-            "#workbenchFrame {"
-            f" background: {Colors.CARD_BG.format(alpha=150)};"
-            f" border: 1px solid {Colors.BORDER};"
-            " border-radius: 8px;"
-            " }"
-        )
-
     def _bind_workbench_splitter_handle(self) -> None:
         # 工作台预览会把 frame 移出 splitter；回挂时 Qt 创建新 handle，
         # 构造阶段装在旧 handle 上的拖动保护不会跟着 frame 一起回来。
@@ -2030,12 +2019,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._wb_in_preview = True
         self._wb_visible_target = False  # 预览≠打开：is_workbench_visible() 保持 False，不污染
         w = self._workbench_preferred_width()
-        frame.setParent(self._wb_overlay)
         self._wb_overlay.set_content(frame)
-        # ★ reparent 后 frame 脱离本窗口 QSS 作用域，#workbenchFrame 规则失效
-        #   （QSS 继承基于父链）→ 补同款内联样式，否则预览态丢面板底/边框；
-        #   回挂 splitter 时清掉（_wb_preview_leave），避免内联样式残留压住后续主题刷新
-        frame.setStyleSheet(self._wb_frame_inline_qss())
+        frame.set_preview_style(True)
         panel.set_panel_visible(True)
         panel.setMinimumWidth(0)  # 滑入期放开下限，避免 panel 最小宽顶住浮层展开
         panel.setUpdatesEnabled(False)  # 滑入期冻结内容重绘（对齐嵌入展开"先滑后显"观感）
@@ -2071,7 +2056,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         frame.setParent(self._splitter)
         self._splitter.insertWidget(2, frame)
         self._bind_workbench_splitter_handle()
-        frame.setStyleSheet("")
+        frame.set_preview_style(False)
         self._wb_visible_target = False
         self._refresh_theme_dirty_frames()
 
@@ -2101,6 +2086,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if cf is None or cf.property("wbHidden") == hidden:
             return
         cf.setProperty("wbHidden", hidden)
+        self._sync_window_controls_geometry()
+        # 只给右上窗口按钮下方的窗格留空，悬停预览沿用自己的定位。
+        self._sync_chat_top_margin()
+        self._workbench_frame.layout().setContentsMargins(0, 0 if hidden else self.titleBar.height(), 0, 0)
         st = cf.style()
         st.unpolish(cf)
         st.polish(cf)
@@ -2645,8 +2634,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         ):
             if frame is None:
                 continue
-            # 预览态：workbench frame 摘在浮层且带专用内联串（无 margin 版），
-            # 不参与补刷，由 _wb_frame_inline_qss 负责（回挂后清串走正常补刷）
+            # 预览卡片自绘圆角与底色，回挂后恢复停靠布局。
             if frame is getattr(self, "_workbench_frame", None) and getattr(self, "_wb_in_preview", False):
                 continue
             try:
@@ -3103,10 +3091,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         重 UI（TabPanel/容器树/splitter/样式）由 _complete_setup_ui 在壳可见后
         补建（complete_construction 驱动）；本段只保 tm.show() 能尽快画壳。
         """
-        # ── 外层纵向布局：直接放内容区（顶部让位自绘无边框标题栏） ──
+        # 三个窗格从窗口顶边起排，窗口控件悬于最右窗格之上。
         main_layout = QVBoxLayout(self)
-        # 顶部让位自绘无边框标题栏（mac 与 Win/Linux 统一 38，交通灯由 mixin 居中）
-        main_layout.setContentsMargins(0, self.titleBar.height(), 0, 0)
+        main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
 
         # ── 窗口本体底色层（承载原 #tabManagerWindow 的 background）──
@@ -3126,6 +3113,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         content_layout.setSpacing(0)
         self._shell_layout = main_layout
         self._shell_content = content_widget
+        self.titleBar.raise_()
 
     def _complete_setup_ui(self):
         """阶段二（重 UI 补建）：TabPanel/容器树/splitter/样式/工作区宿主。
@@ -3141,6 +3129,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
         self._tab_panel = TabPanel(content_widget)
         self._tab_panel.setObjectName("tabPanel")
+        if _IS_MAC:
+            self._tab_panel.layout().setContentsMargins(0, self.titleBar.height(), 0, 0)
+        self.titleBar.mount_sidebar_pages(self._tab_panel)
         # 最小宽度取收起状态的窄宽度(46px)，展开时由 splitter 控制实际宽度
         self._tab_panel.setMinimumWidth(self._tab_panel._collapsed_min_width)
         # 手动拖拽不设宽度上限（见 _PANEL_WIDTH_UNBOUNDED）：
@@ -3213,7 +3204,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 首次展开时由 set_workbench_visible 切回三窗格 margin
         self._chat_frame.setProperty("wbHidden", True)
         chat_frame_layout = QVBoxLayout(self._chat_frame)
-        chat_frame_layout.setContentsMargins(6, 6, 6, 6)
+        chat_frame_layout.setContentsMargins(6, self.titleBar.height(), 6, 6)
         chat_frame_layout.setSpacing(0)
 
         # ── PR3：场景背景层（scene_layer）撑满整个右侧圆角矩形 ──
@@ -3432,6 +3423,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         content_layout.addWidget(self._splitter)
         content_widget.setLayout(content_layout)
         main_layout.addWidget(content_widget, 1)
+        self.titleBar.raise_()
+        self._chat_frame.installEventFilter(self)
 
         # 固定默认面板宽度（_DEFAULT_PANEL_WIDTH + _FRAME_PADDING_X 补偿 #tabFrame 边距），不记忆
         frame_w = _DEFAULT_PANEL_WIDTH + _FRAME_PADDING_X
@@ -4577,7 +4570,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             open_dict = self._replace_open.setdefault(cur_wid, OrderedDict())
             if card_id not in open_dict:
                 open_dict[card_id] = title
-                self.titleBar.add_tab(card_id, title, closable=True)
+                self.titleBar.add_tab(card_id, title, closable=True, plugin_name=getattr(info, "plugin_name", ""))
             elif open_dict[card_id] != title:
                 # 卡片隐藏期间注册表 title 变过（如侧栏计数「插件市场 (N)」）
                 open_dict[card_id] = title
@@ -4807,7 +4800,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 self.titleBar.remove_tab(cid)
         for cid, title in open_dict.items():
             if cid not in self.titleBar._tabs:
-                self.titleBar.add_tab(cid, title, closable=True)
+                from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+                info = UIPluginRegistry.get_instance().get_floating_cards().get(cid)
+                self.titleBar.add_tab(cid, title, closable=True, plugin_name=getattr(info, "plugin_name", ""))
         self.titleBar.set_active_tab(active or CHAT_TAB_ID)
 
     def _queue_team_membership_changed(self, payload: dict) -> None:
@@ -6583,19 +6579,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
     # ── Tab 面板 UI 插件列表 ──
 
-    #: 插件常驻 tab 容压上限：超过时前 LIMIT-1 个驻留，其余收进「更多」下拉
-    _PLUGIN_TITLEBAR_TAB_LIMIT = 5
-    #: 「更多」聚合 tab 的固定 ID（不与插件 tab_id 冲突的保留名）
-    _MORE_TAB_ID = "__plugin_more__"
-
     def _sync_plugin_titlebar_tabs(self) -> None:
         """同步插件注册的常驻标题栏 tab（无 × 关闭钮；点击走插件 on_click 回调自展示）
 
         幂等：info 对象未变（未重载）的已挂载 tab 跳过；插件热重载后 registry
         中是全新 info → 摘旧挂新；已卸载插件的 tab 移除。注册表为空时仅做清理。
 
-        容压：插件 tab 超过 ``_PLUGIN_TITLEBAR_TAB_LIMIT`` 时，前 LIMIT-1 个驻留，
-        其余收进「更多」聚合下拉（防插件生态增长挤爆标题栏 tab 区）。
         """
         try:
             from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
@@ -6611,15 +6600,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     infos = [info for info in infos if info not in team_tabs]
         except Exception:
             infos = []
-        # 容压分流：溢出集每次全量重建，「更多」tab 闭包经 self._more_tab_infos 取最新
-        limit = self._PLUGIN_TITLEBAR_TAB_LIMIT
-        overflow_infos = []
-        if len(infos) > limit:
-            overflow_infos = infos[limit - 1 :]
-            infos = infos[: limit - 1]
-        self._more_tab_infos = overflow_infos
+        active_id = self.titleBar._active_id
         valid_ids = {info.tab_id for info in infos}
-        # 移除已卸载/不再注册/被容压收起的常驻 tab
+        # 移除已卸载或不再注册的常驻 tab
         for tab_id in list(self._plugin_titlebar_tab_ids):
             if tab_id not in valid_ids:
                 self.titleBar.remove_tab(tab_id)
@@ -6639,47 +6622,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 on_click=info.on_click,
                 closable=False,
                 icon_path=info.icon_path or "",
+                plugin_name=info.plugin_name,
             )
             self._plugin_titlebar_tab_ids.add(info.tab_id)
             self._plugin_titlebar_tab_infos[info.tab_id] = info
-        # 「更多」聚合 tab：溢出集非空挂载、为空移除；生命周期由本函数显式管理，
-        # 不入 _plugin_titlebar_tab_ids（避免被上面的清理循环误删）
-        more_id = self._MORE_TAB_ID
-        if overflow_infos:
-            if more_id not in self.titleBar._tabs:
-                self.titleBar.add_tab(more_id, "更多", on_click=self._show_more_tabs_menu, closable=False)
-        elif more_id in self.titleBar._tabs:
-            self.titleBar.remove_tab(more_id)
-
-    def _show_more_tabs_menu(self) -> None:
-        """「更多」聚合下拉：列出被容压收起的插件 tab，点击等价点击原 tab"""
-        infos = list(getattr(self, "_more_tab_infos", []))
-        if not infos:
-            return
-        from PyQt5.QtGui import QCursor
-
-        try:
-            from qfluentwidgets import Action, RoundMenu
-
-            menu = RoundMenu(parent=self)
-            for info in infos:
-                cb = info.on_click
-                if cb is None:
-                    continue
-                menu.addAction(Action(info.label, lambda _checked=False, f=cb: f()))
-            menu.exec(QCursor.pos())
-        except Exception:
-            # qfluentwidgets 不可用时退化为原生 QMenu（测试环境/旧依赖兜底）
-            from PyQt5.QtWidgets import QMenu
-
-            menu = QMenu(self)
-            for info in infos:
-                cb = info.on_click
-                if cb is None:
-                    continue
-                act = menu.addAction(info.label)
-                act.triggered.connect(lambda _checked=False, f=cb: f())
-            menu.exec(QCursor.pos())
+        if active_id in valid_ids and active_id != self.titleBar._active_id:
+            self.titleBar.set_active_tab(active_id, animate=False)
 
     def _update_shared_launcher(self) -> None:
         """兼容旧调用方（main_widget.py 热重载和模式切换）并刷新内嵌列表"""
@@ -6815,13 +6763,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 丢失，故每次显示都重设一遍（内部幂等）。
         self._ensure_native_window_styles()
         # 标题栏宽度必须显式同步：构造期几何恢复走的是 resize 节流路径，
-        # 基类那次 titleBar.resize() 会被跳过（详见 _sync_title_bar_width）。
-        self._sync_title_bar_width()
+        # 基类那次 titleBar.resize() 会被跳过（详见 _sync_window_controls_geometry）。
+        self._sync_window_controls_geometry()
         if not self._geometry_applied:
             self._geometry_applied = True
             self._restore_geometry()
         # 几何恢复可能改变窗口宽度，再同步一次标题栏
-        self._sync_title_bar_width()
+        self._sync_window_controls_geometry()
         # 对话区限宽居中：首次显示同步 wrapper margins（Resize 事件链可能晚到）
         if hasattr(self, "_chat_wrapper"):
             try:
@@ -6962,23 +6910,26 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
     # ── 原生窗口能力：边缘/角落 resize + Aero Snap 分屏 ──
 
-    def _sync_title_bar_width(self) -> None:
-        """把标题栏宽度同步到当前窗口宽度
+    def _sync_chat_top_margin(self) -> None:
+        frame = self._chat_frame
+        # 会话标题覆盖在滚动视口上，首条消息的留白由 SessionBar 管理。
+        # 其他页面没有会话标题，仍需给落在中栏的窗口按钮留出高度。
+        reserve_controls = frame.property("wbHidden") and getattr(self.titleBar, "session_backdrop", None) is None
+        frame.layout().setContentsMargins(6, self.titleBar.height() if reserve_controls else 6, 6, 6)
 
-        ★ 必须显式同步：``WindowsFramelessWindow.resizeEvent`` 负责把标题栏
-        resize 到窗口宽度，而本类的 resize 节流（``_resize_blocking`` 阶段二）
-        会跳过 ``super().resizeEvent()``，标题栏宽度因此停留在进入节流前的旧
-        值 —— 表现为"最小化/最大化/关闭按钮不在最右边、跑到了屏幕中间"，
-        直到下一次非节流路径的 resize（例如最大化）才被纠正。
-        """
+    def set_session_backdrop(self, backdrop) -> None:
+        self.titleBar.session_backdrop = backdrop
+        self._sync_chat_top_margin()
+        self.titleBar.update()
+
+    def _sync_window_controls_geometry(self) -> None:
+        """即使跳过基类的 resizeEvent，窗口按钮也始终贴住右上角。"""
         tb = getattr(self, "titleBar", None)
         if tb is None:
             return
-        try:
-            if tb.width() != self.width():
-                tb.resize(self.width(), tb.height())
-        except Exception:
-            pass
+        # 窗口按钮只占自身宽度。工作台的动画和中栏标题使用各自窗格的边界。
+        width = min(self.width(), tb.window_controls.sizeHint().width()) if hasattr(tb, "window_controls") else tb.width()
+        tb.setGeometry(self.width() - width, 0, width, tb.height())
 
     def _ensure_native_window_styles(self) -> None:
         """补全无边框窗口丢失的原生能力（边缘 resize + Aero Snap）
@@ -7027,7 +6978,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         btn = getattr(getattr(self, "titleBar", None), "minBtn", None)
         if btn is None or btn.isHidden():
             return self.width()
-        return max(0, btn.x())
+        return max(0, btn.mapTo(self, QPoint()).x())
 
     def _native_hit_test(self, hwnd: int, lparam: int):
         """WM_NCHITTEST 自建判定：四边 + 四角的 resize 热区
@@ -7149,6 +7100,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     return False, 0
                 if msg_id == self._WM_ENTERSIZEMOVE:
                     self._window_dragging_timer.stop()  # 原生信号权威，停用防抖回退
+                    self._native_resize_anchor = None
+                    header = getattr(self.get_current_window(), "_session_bar", None)
+                    if isinstance(header, SessionBar):
+                        header.reset_native_resize()
                     self._on_window_drag_start()
                 elif msg_id == self._WM_NCHITTEST:
                     # 边缘/角落 resize：先于基类判定（基类热区固定 5px 且不
@@ -7156,6 +7111,32 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     hit = self._native_hit_test(int(msg.hwnd), int(msg.lParam))
                     if hit is not None:
                         return True, hit
+                elif msg_id == self._WM_SIZING:
+                    # 在 Windows 应用新外框前平移按钮纹理；不等 Qt 的 resize 和重绘队列。
+                    bar = self.titleBar
+                    buttons = getattr(bar, "window_controls", None)
+                    current = _wintypes.RECT()
+                    if _user32.GetWindowRect(msg.hwnd, current):
+                        target = _ctypes.cast(msg.lParam, _MOVING_RECT_PTR)[0]
+                        if buttons is not None and buttons.isWindow() and buttons.isVisible():
+                            scale = self.devicePixelRatioF()
+                            offset = QPoint(
+                                round((target.right - current.right) / scale),
+                                round((target.top - current.top) / scale),
+                            )
+                            buttons.move(bar.mapToGlobal(QPoint()) + offset)
+                        chat = self.get_current_window()
+                        header = getattr(chat, "_session_bar", None)
+                        if isinstance(header, SessionBar) and header.isVisible():
+                            anchor = getattr(self, "_native_resize_anchor", None)
+                            if anchor is None:
+                                anchor = (current.left, current.top, current.right, current.bottom)
+                                self._native_resize_anchor = anchor
+                            header.sync_native_resize(
+                                anchor,
+                                (target.left, target.top, target.right, target.bottom),
+                                self.devicePixelRatioF(),
+                            )
                 elif msg_id == self._WM_MOVING:
                     # ★ 纯移动：客户区内容不随位置变化，禁用整窗重绘。
                     # DWM 仅平移已有纹理即可，无需 app 重绘；这能消除拖拽时标题栏
@@ -7165,6 +7146,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     self.setUpdatesEnabled(False)
                     self._sync_dragged_chat_overlays(msg.hwnd, _ctypes.cast(msg.lParam, _MOVING_RECT_PTR)[0])
                 elif msg_id == self._WM_EXITSIZEMOVE:
+                    self._native_resize_anchor = None
+                    header = getattr(self.get_current_window(), "_session_bar", None)
+                    if isinstance(header, SessionBar):
+                        header.reset_native_resize()
                     self._sync_dragged_chat_overlays(msg.hwnd)
                     # 任何拖拽（移动/缩放）结束都恢复整窗重绘权。移动路径依赖此
                     # 恢复；缩放路径的子面板重绘由 _deferred_resize_complete 负责，
@@ -7250,8 +7235,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if event.type() == QEvent.WindowStateChange:
             # 最大化 / 还原 / 全屏由系统直接改窗口几何，Qt 不一定走完整的
             # resizeEvent 链（节流阶段二会跳过基类同步），这里补一次，
-            # 保证标题栏宽度始终等于窗口宽度（系统按钮不会跑到中间）。
-            self._sync_title_bar_width()
+            # 保证窗口按钮贴住右上角。
+            self._sync_window_controls_geometry()
             # 几何瞬变保护：状态切换会连带改标题栏高度/窗口边距并触发额外
             # relayout（左面板被瞬时压窄）。抑制侧边栏自动折叠，避免把
             # 最大化/还原误判为"用户拖窄"。resize 周期结束会提前解除，
@@ -7342,6 +7327,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         (wrapper_w - 档位宽)/2 的空白，chat_frame 精确居中；
         窗口不足该宽度（或档位为 full）时 margins 归零，chat_frame 占满 wrapper。
         """
+        if event.type() in (QEvent.Move, QEvent.Resize) and obj in (
+            getattr(self, "_chat_frame", None), getattr(self, "_workbench_frame", None)
+        ):
+            self._sync_window_controls_geometry()
         # ── 右侧工作台浮层 hover 转发 ──
         # 浮层自身 WA_Hover 触发 HoverEnter/Leave，但不开信号；
         # 这里透传给控制器，让它在「光标停在浮层」时取消缓收计时。
@@ -7524,7 +7513,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
         # 标题栏宽度收拢：节流期间的多次 resize 只保证最后一次与窗口同宽，
         # 这里再补一次，确保任何退出路径下系统按钮都贴在最右侧。
-        self._sync_title_bar_width()
+        self._sync_window_controls_geometry()
 
         # 恢复 splitter sizes（阻止 stretch factor 重算覆盖用户拖拽尺寸）
         if saved_splitter_sizes is not None and hasattr(self, "_splitter"):
@@ -7621,6 +7610,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         guard = getattr(self, "_window_state_guard_timer", None)
         if guard is not None and guard.isActive():
             super().resizeEvent(event)
+            self._sync_window_controls_geometry()
             self._resize_bg_labels()
             self._sync_wb_overlay_geometry()
             self._save_geometry()
@@ -7632,7 +7622,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             self._save_geometry()
             # 标题栏宽度同步：基类是在 super().resizeEvent() 里做的，
             # 阶段二跳过了 super，必须手动补，否则系统按钮停在旧位置。
-            self._sync_title_bar_width()
+            self._sync_window_controls_geometry()
             # 背景图尺寸跟随（轻量操作，不触发布局）
             self._resize_bg_labels()
             self._sync_wb_overlay_geometry()
@@ -7645,6 +7635,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if hasattr(self, "_tab_panel"):
             self._tab_panel.set_auto_collapse_suppressed(True)
         super().resizeEvent(event)
+        self._sync_window_controls_geometry()
         # 背景图尺寸跟随（轻量操作，不触发布局）
         self._resize_bg_labels()
         # 通知 TabPanel 进入 resize 节流模式

@@ -70,9 +70,17 @@ def _assert_title_edges(tm, mw):
         for layer in (back, mw._session_bar.surface):
             left_px, _, right_px, _ = GetWindowRect(int(layer.winId()))
             assert abs(right_px - left_px - layer.width() * layer.devicePixelRatioF()) <= 1
-    left_pad = mw._session_bar.surface.x() - back.x()
+    title = mw.title_edit
     button = mw._share_btn
-    assert right - button.mapToGlobal(button.rect().topRight()).x() == left_pad + 4
+    toggle = tm.titleBar._workbench_btn
+    assert title.isVisible() and button.isVisible()
+    assert button.parentWidget() is mw._session_bar.title_row
+    right_edge = button.mapToGlobal(button.rect().topRight()).x()
+    assert right_edge <= right and right_edge < toggle.mapToGlobal(toggle.rect().topLeft()).x()
+    assert title.mapToGlobal(title.rect().topRight()).x() < button.mapToGlobal(button.rect().topLeft()).x()
+    origin = mw._session_bar.title_row.mapToGlobal(mw._session_bar.title_row.rect().topLeft())
+    assert origin.y() - back.y() == origin.x() - back.x()
+    assert title.mapToGlobal(title.rect().center()).y() < frame.mapToGlobal(frame.rect().topLeft()).y() + tm.titleBar.height()
 
 
 @pytest.mark.ui
@@ -99,3 +107,43 @@ def test_title_follows_sidebar_animation_frames(ui_app, qtbot, monkeypatch):
         if tm._tab_panel._collapsed != original:
             tm.titleBar._sidebar_btn.click()
         header.set_welcome_mode(was_welcome)
+
+
+@pytest.mark.ui
+def test_left_splitter_paints_both_title_edges_before_idle(ui_app, ui_session, qtbot):
+    from PyQt5.QtCore import QEvent, QObject
+
+    if QGuiApplication.platformName() != "windows":
+        pytest.skip("检查 Windows 透明浮层的当帧绘制")
+    tm, header = ui_app["tm"], ui_session._session_bar
+    splitter = tm._splitter
+    index = splitter.indexOf(tm._chat_frame)
+    start = splitter.handle(index).x()
+    avatar = ui_session._project_avatar
+    menu = ui_session._share_btn
+    painted = {}
+
+    class PaintObserver(QObject):
+        def eventFilter(self, widget, event):
+            if event.type() == QEvent.Paint:
+                painted[widget] = widget.mapToGlobal(widget.rect().center())
+            return False
+
+    observer = PaintObserver()
+    widgets = (header._backdrop, avatar, ui_session.title_edit, menu)
+    qtbot.waitUntil(lambda: all(w.isVisible() for w in widgets))
+    for widget in widgets:
+        widget.installEventFilter(observer)
+    try:
+        for delta in (44, -24, 32, 0):
+            painted.clear()
+            splitter.moveSplitter(start + delta, index)
+            for widget in widgets:
+                center = widget.mapToGlobal(widget.rect().center())
+                layer = widget.window()
+                assert layer.mask().isEmpty() or layer.mask().contains(layer.mapFromGlobal(center))
+                assert painted.get(widget) == center, (widget, delta, painted)
+    finally:
+        for widget in widgets:
+            widget.removeEventFilter(observer)
+        splitter.moveSplitter(start, index)

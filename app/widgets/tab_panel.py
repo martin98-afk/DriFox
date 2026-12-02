@@ -16,16 +16,10 @@ from functools import lru_cache
 from typing import Dict, List, Optional
 
 from loguru import logger
-from PyQt5.QtCore import QRectF, QSize, Qt, QTimer, pyqtSignal, pyqtProperty, QPropertyAnimation
+from PyQt5.QtCore import QRectF, QSize, Qt, QTimer, pyqtSignal, pyqtProperty, QPropertyAnimation, QVariantAnimation
 from PyQt5.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap, QPen, QTransform
 from PyQt5.QtGui import (
     QColor as _QColor,
-)
-from PyQt5.QtGui import (
-    QLinearGradient as _QLinearGradient,
-)
-from PyQt5.QtGui import (
-    QPainterPath as _QPainterPath,
 )
 from PyQt5.QtGui import (
     QPen as _QPen,
@@ -72,8 +66,6 @@ from app.widgets.elided_label import _ElidedLabel
 from app.widgets.simple_hover_tooltip import install_hover_tooltip
 from app.widgets.workspace_tree import (
     _SCROLLBAR_RESERVE,
-    HOVER_DARK,
-    HOVER_LIGHT,
     KIND_PROJECT,
     KIND_SESSION,
     KIND_WIDGET,
@@ -101,13 +93,8 @@ def _parse_rgba(rgba_str: str) -> _QColor:
     return _parse_color_shared(rgba_str, fallback="#808080")
 
 
-# 预解析常用颜色（首次导入时计算一次，后续通过 _invalidate_cached_colors() 刷新）
-_CACHED_SELECTED_BG = _parse_rgba(Colors.SELECTED_BG)
-
-# 树行化选中底色：淡靛蓝（深 22% / 浅 17%），比列表模式青蓝 35% 弱一档；
-# hover 色值复用 workspace_tree 的 HOVER_DARK / HOVER_LIGHT（树节点头同源）
-_TREE_ROW_SELECTED_DARK = _QColor(99, 102, 241, 56)
-_TREE_ROW_SELECTED_LIGHT = _QColor(99, 102, 241, 43)
+# 主题前景色同时用于页签和侧栏行的低透明度底色。
+_ROW_TINT = _parse_rgba(Colors.TEXT_PRIMARY)
 
 # ── 对话页面板显示模式 ──
 PANEL_MODE_LIST = "list"  # 列表模式（默认）：已打开对话页 + 团队框平铺
@@ -160,8 +147,8 @@ def _invalidate_cached_colors():
 
     含项目头像缓存：其颜色现为主题感知，切主题必须整体作废重算。
     """
-    global _CACHED_SELECTED_BG
-    _CACHED_SELECTED_BG = _parse_rgba(Colors.SELECTED_BG)
+    global _ROW_TINT
+    _ROW_TINT = _parse_rgba(Colors.TEXT_PRIMARY)
     _PROJECT_ICON_CACHE.clear()
     try:
         from app.utils.project_meta import invalidate_color_cache
@@ -173,10 +160,6 @@ def _invalidate_cached_colors():
 
 # 团队 leader 角色名：团队框内默认置顶
 _LEADER_AGENT = "leader"
-
-# 悬停渐层颜色常量（避免 paintEvent 中反复创建 QColor）
-_HOVER_DARK_COLORS = (_QColor(99, 102, 241, 32), _QColor(139, 92, 246, 18))
-_HOVER_LIGHT_COLORS = (_QColor(99, 102, 241, 22), _QColor(139, 92, 246, 12))
 
 # 错误态红条颜色
 _CACHED_ERROR_RED = _QColor(220, 50, 50)
@@ -243,7 +226,7 @@ def _status_ring_color(state: str, phase: float) -> QColor:
 @lru_cache(maxsize=32)
 def _status_ring_points(x: float, y: float, width: float, height: float, radius: float):
     """缓存固定环形的等弧长点列；相位和主题不影响几何。调用方只读点列。"""
-    path = _QPainterPath()
+    path = QPainterPath()
     path.addRoundedRect(QRectF(x, y, width, height), radius, radius)
     total_len = path.length()
     return tuple(path.pointAtPercent(path.percentAtLength(total_len * i / 240)) for i in range(240))
@@ -442,7 +425,7 @@ class _TabProjectIcon(QWidget):
         if self._initials:
             inset = self._block_inset
             block = rect.adjusted(inset, inset, -inset, -inset) if inset else rect
-            radius = 4 if inset else 5
+            radius = min(7, block.height() // 3)
             painter.setPen(Qt.NoPen)
             painter.setBrush(self._color)
             painter.drawRoundedRect(block, radius, radius)
@@ -484,7 +467,59 @@ class _TabProjectIcon(QWidget):
         _paint_status_ring_on(painter, rect, self._ring_state, self._ring_phase, radius=5)
 
 
-class TabItem(QFrame):
+class _SidebarRow(QFrame):
+    """插件、新建对话与会话行复用同一套圆角与悬停过渡。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._selected = False
+        self._hovered = False
+        self._tint_alpha = 0.0
+        self._tint_anim = None
+
+    def _set_tint_alpha(self, alpha):
+        self._tint_alpha = alpha
+        self.update()
+
+    def _refresh_tint(self):
+        target = 0.14 if self._selected else 0.06 if self._hovered else 0.0
+        if not self.isVisible():
+            if self._tint_anim is not None:
+                self._tint_anim.stop()
+            self._set_tint_alpha(target)
+            return
+        if self._tint_anim is None:
+            self._tint_anim = QVariantAnimation(self)
+            self._tint_anim.valueChanged.connect(self._set_tint_alpha)
+        if not retarget(
+            self._tint_anim, self._tint_alpha, target, duration=Animations.HOVER_MS,
+            epsilon=0.002, curve=Animations.EASE_HOVER,
+        ):
+            self._set_tint_alpha(target)
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self._refresh_tint()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self._refresh_tint()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._tint_alpha > 0:
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.Antialiasing)
+            tint = QColor(_ROW_TINT)
+            tint.setAlphaF(self._tint_alpha)
+            painter.setBrush(tint)
+            painter.setPen(Qt.NoPen)
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 7, 7)
+
+
+class TabItem(_SidebarRow):
     """单个 Tab 项的 UI 组件
 
     树模式（v2）下为两行式：标题 / 预览·时间（与历史会话行同构）；
@@ -502,11 +537,9 @@ class TabItem(QFrame):
         self._project_initials = project_initials
         self._project_color = project_color
         self._project_text_color = ""  # 语义常量色的固定字色（空=按亮度自适应）
-        self._selected = False
         self._streaming = False
         self._stream_error = False
         self._question = False  # AI 提问等待用户回答（橙黄脉动）
-        self._hovered = False  # 鼠标悬停态
         self._team_mode = False  # 团队模式：隐藏项目 icon（项目 icon 移到团队标题处）
         self._compact = False  # 紧凑模式（侧边栏折叠态）：仅图标 + 状态指示条
         # 树行化（列表模式复位）：28px / 无图标 / 淡靛蓝选中 / 关闭钮 hover 才显。
@@ -524,9 +557,6 @@ class TabItem(QFrame):
         self._close_timer.setSingleShot(True)
         self._close_timer.setInterval(3000)
         self._close_timer.timeout.connect(self._cancel_close_confirm)
-        # ── paintEvent 缓存：当尺寸/树行化状态未变时复用 QPainterPath ──
-        self._cached_rect_key = (-1, -1, None)
-        self._cached_round_rect = None
         # 树行化副行（预览 · 时间）与置顶态（由 TabPanel 逐帧同步）
         self._sub_text = ""
         self._pinned = False
@@ -702,7 +732,7 @@ class TabItem(QFrame):
 
     def set_selected(self, selected: bool):
         self._selected = selected
-        self.update()
+        self._refresh_tint()
 
     def set_streaming(self, streaming: bool, error: bool = False):
         self._streaming = streaming
@@ -999,7 +1029,6 @@ class TabItem(QFrame):
     def _refresh_row_height(self):
         """行高分档：树行 44px（两行式）/ 团队模式成员行 32px / 其余 40px
 
-        paintEvent 缓存按 (w, h, _tree_row) 自适应，行高变化无需额外失效。
 
         全档位取「分档基线与框+8margin 的较大者」：icon 外框 scale_icon_size(24/26)
         随字号档放大（默认档团队行即 28），行高若写死 32/40，内容区（高 - margin 4×2）
@@ -1259,13 +1288,11 @@ class TabItem(QFrame):
         # 也不弹单个关闭按钮（右键菜单可关，悬停按钮破坏列表齐整）
         if not self._compact and not self._team_mode:
             self._close_btn.setVisible(True)
-        self._hovered = True
-        self._sync_pin()
-        self.update()
         super().enterEvent(event)
+        self._sync_pin()
 
     def leaveEvent(self, event):
-        self._hovered = False
+        super().leaveEvent(event)
         # 移出 Tab 时若处于关闭确认态：取消确认（防止悬停残留误删）
         self._cancel_close_confirm()
         if self._tree_row:
@@ -1276,67 +1303,12 @@ class TabItem(QFrame):
             # 列表模式：未选中或紧凑态恢复隐藏
             self._close_btn.setVisible(False)
         self._sync_pin()
-        self.update()
-        super().leaveEvent(event)
 
     def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-
-        w, h = self.width(), self.height()
-
-        # ── 构建统一圆角路径（列表 8px 圆角 / 树行 6px）──
-        # 列表模式左右贴 widget 缘（右留 2 给滚动条）：原整体 2px 内缩叠加
-        # 行 margin + 图标环位，使选中块内左右 pad 达 9px（用户反馈过大）。
-        # 树行保留 2px 内缩：左侧有从属引导竖线，块贴边会盖线。
-        # ★ 缓存：尺寸与树行化状态未变时复用 QPainterPath（用 tuple key 避免 mutable 污染）
-        _key = (w, h, self._tree_row)
-        if _key != self._cached_rect_key:
-            self._cached_round_rect = _QPainterPath()
-            if self._tree_row:
-                self._cached_round_rect.addRoundedRect(2, 2, w - 4, h - 4, 6, 6)
-            else:
-                self._cached_round_rect.addRoundedRect(0, 2, w - 2, h - 4, 8, 8)
-            self._cached_rect_key = _key
-        _round_rect = self._cached_round_rect
-
-        # ── 选中背景（圆角矩形，视觉与 hover 统一） ──
-        if self._selected:
-            if self._tree_row:
-                # 树行：淡靛蓝（比列表模式青蓝 35% 弱一档），无左指示条
-                painter.fillPath(_round_rect, _TREE_ROW_SELECTED_DARK if isDarkTheme() else _TREE_ROW_SELECTED_LIGHT)
-            else:
-                painter.fillPath(_round_rect, _CACHED_SELECTED_BG)
-
-        # ── 悬停：列表渐变 / 树行纯色（与树节点头同款） ──
-        if self._hovered and not self._selected:
-            if self._tree_row:
-                painter.fillPath(_round_rect, HOVER_DARK if isDarkTheme() else HOVER_LIGHT)
-            else:
-                hover_grad = _QLinearGradient(0, 0, w, 0)
-                if isDarkTheme():
-                    hover_grad.setColorAt(0.0, _HOVER_DARK_COLORS[0])
-                    hover_grad.setColorAt(1.0, _HOVER_DARK_COLORS[1])
-                else:
-                    hover_grad.setColorAt(0.0, _HOVER_LIGHT_COLORS[0])
-                    hover_grad.setColorAt(1.0, _HOVER_LIGHT_COLORS[1])
-                painter.fillPath(_round_rect, hover_grad)
-
-        # ── 状态表达：只由 icon 外侧状态环承担 ──
-        # 整行流光与左侧指示条全部移除：
-        #   ① 折叠窄条下流光只会糊成一片；
-        #   ② 左侧那条 3px 粗边（选中蓝条 / 随相位变色的状态条）在圆角处外凸，
-        #      是侧栏最显眼的视觉脏点，用户明确要求去掉；
-        #   ③ 状态集中于 icon 一个锚点，扫视成本最低，且与选中底色互不干扰。
-        # 选中态完全由圆角底色表达（见上方 fillPath）。
-        # 团队行同理只在角色头像上画环：行层不给角色名套框（视觉上会像
-        # 一个框套住全名，与头像环重复）。
-
-        # ── 树行化：左侧从属引导竖线（最后画，不被选中底色盖住）──
-        if self._tree_row:
-            draw_tree_guide(painter, 0, h)
-
         super().paintEvent(event)
+        if self._tree_row:
+            painter = QPainter(self)
+            draw_tree_guide(painter, 0, self.height())
 
     def _capsule_ring_spec(self):
         """已停用：团队行不在行层给角色名套状态环（状态只由头像外侧环承担）
@@ -1487,7 +1459,7 @@ class _RotatableArrow(QWidget):
         p.end()
 
 
-class UIPluginRow(QFrame):
+class UIPluginRow(_SidebarRow):
     """TabPanel 中的 UI 插件行，固定图标和文本的相对位置。"""
 
     clicked = pyqtSignal()
@@ -1522,8 +1494,9 @@ class UIPluginRow(QFrame):
         self._compact_saved: Optional[dict] = None  # 紧凑态恢复现场
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(4, 2, 4, 2)
-        layout.setSpacing(6)
+        layout.setContentsMargins(6, 3, 6, 3)
+        layout.setSpacing(8)
+        self.setMinimumHeight(30)
         layout.addWidget(self._icon_label)
         layout.addWidget(self._title_label, 1)
         self.setCursor(Qt.PointingHandCursor)
@@ -1592,19 +1565,6 @@ class UIPluginRow(QFrame):
             self._title_label, f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(12)}"
         )
         set_style_sheet_if_changed(self._icon_label, "background: transparent;")
-        set_style_sheet_if_changed(
-            self,
-            f"""
-            #uiPluginRow {{
-                background: transparent;
-                border-radius: 5px;
-            }}
-            #uiPluginRow:hover {{
-                background: {Colors.HOVER_BG};
-            }}
-        """,
-        )
-
         # 重新获取主题相关图标（浅/深色主题图标不同）——仅明暗模式确实翻转时
         _is_dark = isDarkTheme()
         if self._plugin_name and getattr(self, "_icon_theme_is_dark", None) != _is_dark:
@@ -1875,7 +1835,7 @@ class TabPanel(QWidget):
         # ── 系统 UI 插件（常驻显示，无滚动） ──
         self._system_plugin_section = QWidget(self)
         system_plugin_layout = QVBoxLayout(self._system_plugin_section)
-        system_plugin_layout.setContentsMargins(6, 0, 6, 4)
+        system_plugin_layout.setContentsMargins(3, 3, 5, 5)
         system_plugin_layout.setSpacing(2)
         self._system_plugin_layout = system_plugin_layout
         self._system_plugin_section.setStyleSheet("background: transparent;")
@@ -1962,16 +1922,17 @@ class TabPanel(QWidget):
         # ★ 分支入口已迁移到助手消息卡片页脚（用户可在任意一条消息处分支）。
         self._top_bar = QWidget(self)
         top_layout = QHBoxLayout(self._top_bar)
-        # 右 6 与左 6 同拍（此前右 4 叠 handle 4 = 8px，比左侧 10px 窄 2px）
-        top_layout.setContentsMargins(6, 4, 6, 2)
+        # 新建对话与上方插件行共用左右留白。
+        top_layout.setContentsMargins(3, 4, 5, 2)
         top_layout.setSpacing(4)
 
-        self._new_chat_row = QFrame(self._top_bar)
+        self._new_chat_row = _SidebarRow(self._top_bar)
         self._new_chat_row.setObjectName("uiPluginRow")
         self._new_chat_row.setCursor(Qt.PointingHandCursor)
         new_row_layout = QHBoxLayout(self._new_chat_row)
-        new_row_layout.setContentsMargins(4, 2, 4, 2)
-        new_row_layout.setSpacing(6)
+        new_row_layout.setContentsMargins(6, 3, 6, 3)
+        new_row_layout.setSpacing(8)
+        self._new_chat_row.setMinimumHeight(30)
         self._new_chat_icon = QLabel(self._new_chat_row)
         self._new_chat_icon.setFixedSize(scale_icon_size(16), scale_icon_size(16))
         self._new_chat_icon.setStyleSheet("background: transparent;")
@@ -2569,7 +2530,7 @@ class TabPanel(QWidget):
             if getattr(self, "_new_chat_row", None) is not None:
                 self._new_chat_label.setVisible(True)
                 self._new_more_btn.setVisible(True)
-                self._new_chat_row.layout().setContentsMargins(4, 2, 4, 2)
+                self._new_chat_row.layout().setContentsMargins(6, 3, 6, 3)
             # 展开时恢复 Gitee 完整显示
             self._gitee_account_row.set_show_only_avatar(False)
 
@@ -2826,20 +2787,6 @@ class TabPanel(QWidget):
         仅在明暗模式翻转或图标尺寸变化时重建——主题刷新会每轮走到这里，
         纯色切换下图标本身不变。
         """
-        # 「新建对话」行：复用插件行样式惯例（hover 背景 + 圆角），随主题刷新
-        if getattr(self, "_new_chat_row", None) is not None:
-            set_style_sheet_if_changed(
-                self._new_chat_row,
-                f"""
-                #uiPluginRow {{
-                    background: transparent;
-                    border-radius: 5px;
-                }}
-                #uiPluginRow:hover {{
-                    background: {Colors.HOVER_BG};
-                }}
-            """,
-            )
         if getattr(self, "_new_chat_label", None) is not None:
             _tf = get_unified_font(12)
             if self._new_chat_label.font() != _tf:

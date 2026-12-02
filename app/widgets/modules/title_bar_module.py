@@ -81,8 +81,10 @@ class _SessionBarBackdrop(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
+        self.paint_gradient(painter, QRectF(self.rect()))
+
+    def paint_gradient(self, painter, rect):
         if self.top_radius:
-            rect = QRectF(self.rect())
             radius = min(self.top_radius, rect.width() / 2, rect.height() / 2)
             path = QPainterPath()
             path.setFillRule(Qt.WindingFill)
@@ -91,8 +93,7 @@ class _SessionBarBackdrop(QWidget):
             painter.setRenderHint(QPainter.Antialiasing)
             painter.fillPath(path, self._fade)
         else:
-            painter.fillRect(self.rect(), self._fade)
-        painter.end()
+            painter.fillRect(rect, self._fade)
 
 
 class SessionBar(QWidget):
@@ -111,23 +112,29 @@ class SessionBar(QWidget):
         self._message_top_margin = 0
         self._observed = []
         self._covered_web_surfaces = set()
+        self._covered_region = QRegion()
         self._web_overlap = False
         self._mask_timer = QTimer(self)
         self._mask_timer.setSingleShot(True)
         self._mask_timer.timeout.connect(self._sync_layer_masks)
         self._native_layers = ()
+        self._native_resize_base_rect = None
+        self._native_resize_base_geometry = ()
         self.surface = _SessionBarSurface(self)
+        self.title_row = QWidget(self.surface)
+        self._controls = None
         self._backdrop = None
         self._width_widget = None
         self._chat_frame = None
 
     def sizeHint(self):
-        return self.surface.sizeHint()
+        return self.title_row.sizeHint()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if not self.surface.isWindow():
             self.surface.setGeometry(self.rect())
+            self.title_row.setGeometry(self.surface.rect())
 
     def overlay_on(self, area, message_layout) -> None:
         hidden = self.isHidden()
@@ -142,6 +149,7 @@ class SessionBar(QWidget):
         flags = Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint
         self._width_widget = area.parentWidget() or area
         self._backdrop = _SessionBarBackdrop(self, flags | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
+        self._backdrop.setAttribute(Qt.WA_TransparentForMouseEvents)
         self._backdrop.setAttribute(Qt.WA_TranslucentBackground)
         self._backdrop.setAttribute(Qt.WA_ShowWithoutActivating)
         self._backdrop.refresh_theme()
@@ -160,6 +168,9 @@ class SessionBar(QWidget):
         self._backdrop.show()
         self.surface.show()
         self.surface.raise_()
+        if self._controls is not None:
+            self._controls.show()
+            self._controls.raise_()
         self._attach_mac_layers()
 
     @property
@@ -186,11 +197,20 @@ class SessionBar(QWidget):
             top_cards = getattr(self._scroll_area.parentWidget(), "_top_card_container", None)
             if top_cards is None or not top_cards.isVisible() or top_cards.height() == 0:
                 bounds.moveTop(panel.top() + pad)
+                controls = self.window().titleBar
+                available_right = controls.mapToGlobal(QPoint()).x() - 1
+                bounds.setRight(max(bounds.left(), min(bounds.right(), available_right)))
                 radius = max(0, frame._panel_radius - inset)
         origin = bounds.topLeft()
         self.setGeometry(0, origin.y() - area_origin.y(), viewport.geometry().right() + 1, height)
         bounds.setHeight(self.height())
-        self.surface.setGeometry(bounds.translated(drag_offset))
+        surface_rect = bounds.translated(drag_offset)
+        surface_resized = self.surface.size() != surface_rect.size()
+        self.surface.setGeometry(surface_rect)
+        self.title_row.setGeometry(self.surface.rect())
+        if self._controls is not None:
+            bar = self.window().titleBar
+            self._controls.setGeometry(QRect(bar.mapToGlobal(QPoint()) + drag_offset, bar.size()))
         area_bottom = area_origin.y() + self._scroll_area.height() - 1
         bounds.setBottom(min(bounds.bottom() + self._backdrop.TAIL_HEIGHT, area_bottom))
         if not panel.isEmpty():
@@ -202,18 +222,68 @@ class SessionBar(QWidget):
         if self._backdrop.top_radius != radius:
             self._backdrop.top_radius = radius
             self._backdrop.update()
-        self._backdrop.setGeometry(bounds.translated(drag_offset))
+        geometry = bounds.translated(drag_offset)
+        backdrop_resized = self._backdrop.size() != geometry.size()
+        moved_left_edge = self._backdrop.x() != geometry.x()
+        self._backdrop.setGeometry(geometry)
 
         bar_top = self._bar_container.mapToGlobal(QPoint()).y()
         self._set_scrollbar_inset(0 if self.isHidden() else max(0, bounds.bottom() + 1 - bar_top))
 
-        if defer_masks:
-            # 侧栏布局会在一帧中调整多层祖先。标题立即跟随，只在几何落定后遍历遮挡控件。
+        if defer_masks and not (moved_left_edge and not self._covered_region.isEmpty()):
+            # 合并祖先链上的遮挡扫描，尺寸变化先沿用已知遮挡区。
+            if not self._covered_region.isEmpty():
+                self._apply_layer_masks(self._covered_region)
             self._mask_timer.start(0)
         else:
             self._mask_timer.stop()
             self._sync_layer_masks(drag_offset)
         self._sync_message_inset()
+        self._paint_resized_layers(surface_resized, backdrop_resized)
+
+    def _paint_resized_layers(self, surface_resized, backdrop_resized):
+        # Windows 的透明顶层窗在提交 backing store 时才呈现新内容。
+        # 尺寸变化当帧只绘制这两条窄浮层；单纯移动可直接平移已有纹理。
+        if QGuiApplication.platformName() == "windows":
+            if backdrop_resized:
+                self._backdrop.repaint()
+            if surface_resized:
+                self.surface.repaint()
+
+    def sync_native_resize(self, base_rect, target_rect, scale: float) -> None:
+        """按 Windows 的 WM_SIZING 预览标题浮层，绕过等待 Qt relayout。"""
+        if self._backdrop is None or not self.isVisible():
+            return
+        if self._native_resize_base_rect != base_rect or not self._native_resize_base_geometry:
+            self._native_resize_base_rect = base_rect
+            self._native_resize_base_geometry = tuple(
+                (layer, QRect(layer.geometry()))
+                for layer in (self._backdrop, self.surface)
+                if layer is not None and layer.isWindow()
+            )
+        base_left, base_top, base_right, base_bottom = base_rect
+        target_left, target_top, target_right, target_bottom = target_rect
+        dx = round((target_left - base_left) / scale)
+        dy = round((target_top - base_top) / scale)
+        dw = round(((target_right - target_left) - (base_right - base_left)) / scale)
+        old_surface_size = self.surface.size()
+        old_backdrop_size = self._backdrop.size()
+        for layer, geometry in self._native_resize_base_geometry:
+            layer.setGeometry(
+                geometry.x() + dx,
+                geometry.y() + dy,
+                max(1, geometry.width() + dw),
+                geometry.height(),
+            )
+        self.title_row.setGeometry(self.surface.rect())
+        layout = self.title_row.layout()
+        if layout is not None:
+            layout.activate()
+        self._paint_resized_layers(self.surface.size() != old_surface_size, self._backdrop.size() != old_backdrop_size)
+
+    def reset_native_resize(self) -> None:
+        self._native_resize_base_rect = None
+        self._native_resize_base_geometry = ()
 
     def _set_scrollbar_inset(self, inset: int) -> None:
         # 只移动轨道的起点，视口继续延伸到渐变下方；Qt 布局负责滑块和点击坐标。
@@ -231,6 +301,7 @@ class SessionBar(QWidget):
     def _sync_layer_masks(self, drag_offset=QPoint()) -> None:
         # 原生浮窗跨过了 QWidget 的堆叠边界。按消息区祖先链向上，只为前方兄弟控件让位。
         covered = QRegion()
+        controls = getattr(self.window(), "titleBar", None)
         for branch, parent in zip(self._observed, self._observed[1:]):
             for sibling in reversed(parent.children()):
                 if sibling is branch:
@@ -238,13 +309,14 @@ class SessionBar(QWidget):
                 if not isinstance(sibling, QWidget) or sibling is self or sibling.isWindow():
                     continue
                 # 滚动条容器属于消息区，顶部留白应完整合成标题渐变。
-                if sibling is self._bar_container:
+                if sibling is self._bar_container or sibling is controls:
                     continue
                 if sibling.isVisible() and not sibling.testAttribute(Qt.WA_TransparentForMouseEvents):
                     region = sibling.mask()
                     if region.isEmpty():
                         region = QRegion(sibling.rect())
-                    covered |= region.translated(sibling.mapToGlobal(QPoint()) + drag_offset)
+                    region.translate(sibling.mapToGlobal(QPoint()) + drag_offset)
+                    covered |= region
 
         viewport = self._scroll_area.viewport()
         viewport_rect = QRect(viewport.mapToGlobal(QPoint()) + drag_offset, viewport.size())
@@ -254,15 +326,21 @@ class SessionBar(QWidget):
 
         owner = self.window()
         for popup in QApplication.topLevelWidgets():
-            if popup in (self.surface, self._backdrop) or not popup.isVisible() or not self._is_popup(popup):
+            if popup in (self.surface, self._backdrop, self._controls) or not popup.isVisible() or not self._is_popup(popup):
                 continue
             parent = popup.parentWidget()
-            if (parent is not None and parent.window() in (owner, self.surface)) or popup in (
+            if (parent is not None and parent.window() in (owner, self.surface, self._controls)) or popup in (
                 QApplication.activeModalWidget(), QApplication.activePopupWidget()
             ):
                 covered |= QRegion(popup.frameGeometry())
 
-        for layer in (self._backdrop, self.surface):
+        self._covered_region = covered
+        self._apply_layer_masks(covered)
+
+    def _apply_layer_masks(self, covered):
+        for layer in (self._backdrop, self.surface, self._controls):
+            if layer is None:
+                continue
             visible = QRegion(layer.rect()).subtracted(covered.translated(-layer.pos()))
             if visible == QRegion(layer.rect()):
                 if not layer.mask().isEmpty():
@@ -319,7 +397,7 @@ class SessionBar(QWidget):
         from qframelesswindow.utils.mac_utils import getNSWindow
 
         owner = getNSWindow(self.window().winId())
-        layers = tuple(getNSWindow(w.winId()) for w in (self._backdrop, self.surface))
+        layers = tuple(getNSWindow(w.winId()) for w in (self._backdrop, self.surface, self._controls) if w is not None)
         if owner is None or any(layer is None for layer in layers):
             return
         for layer in layers:
@@ -331,8 +409,12 @@ class SessionBar(QWidget):
         kind = event.type()
         if kind not in self._LAYER_EVENTS or not isinstance(obj, QWidget):
             return False
+        if kind in (QEvent.Move, QEvent.Resize) and obj is getattr(self.window(), "titleBar", None):
+            # 按钮和聊天面板可能分两次移动；同步刷新标题宽度与渐变层上的按钮。
+            self._sync_geometry(defer_masks=True)
+            return False
         if obj not in self._observed:
-            if obj in (self, self.surface, self._backdrop):
+            if obj in (self, self.surface, self._backdrop, self._controls):
                 return False
             if (
                 obj.parentWidget() in self._observed[1:]
@@ -347,6 +429,8 @@ class SessionBar(QWidget):
             return False
         if obj.isWindow() and event.type() == QEvent.WindowStateChange:
             if obj.isMinimized():
+                if self._controls is not None:
+                    self._controls.hide()
                 self.surface.hide()
                 self._backdrop.hide()
             elif self.isVisible() and obj.isVisible():
@@ -376,10 +460,28 @@ class SessionBar(QWidget):
                     break
                 widget = widget.parentWidget()
             QApplication.instance().installEventFilter(self)
+        owner = self.window()
+        if hasattr(owner, "set_session_backdrop"):
+            self._controls = owner.titleBar.window_controls
+            # 固定大小的按钮窗口由系统直接平移，拖宽时无需等待整条分层窗口重绘。
+            self._controls.setParent(self, self.surface.windowFlags() | Qt.WindowDoesNotAcceptFocus)
+            self._controls.setAttribute(Qt.WA_TranslucentBackground)
+            self._controls.setAttribute(Qt.WA_ShowWithoutActivating)
+            self._controls.installEventFilter(owner.titleBar.top_row_drag)
+            owner.set_session_backdrop(self._backdrop)
+            self.surface.installEventFilter(owner.titleBar.top_row_drag)
         self._show_layers()
 
     def hideEvent(self, event):
         super().hideEvent(event)
+        controls = getattr(self.window(), "titleBar", None)
+        if self._backdrop is not None and getattr(controls, "session_backdrop", None) is self._backdrop:
+            self._controls.clearMask()
+            self._controls.setParent(controls, Qt.Widget)
+            controls.layout().addWidget(self._controls)
+            self._controls.show()
+            self.window().set_session_backdrop(None)
+        self._controls = None
         if self._scroll_area is not None:
             for layer in self._native_layers:
                 owner = layer.parentWindow()
@@ -447,7 +549,7 @@ class TitleBarModule(UIModule):
             return div
 
         host._session_bar = SessionBar(host)
-        session_bar_layout = QHBoxLayout(host._session_bar.surface)
+        session_bar_layout = QHBoxLayout(host._session_bar.title_row)
         session_bar_layout.setContentsMargins(0, 0, 0, 0)
 
         # ===== 项目+分支组合控件（一体感布局） =====
@@ -513,9 +615,6 @@ class TitleBarModule(UIModule):
             border-radius: 10px;
             background-color: transparent;
             {font_css}
-        }}
-        QLabel:hover {{
-            background-color: {Colors.HOVER_BG};
         }}
         QLineEdit {{
             color: {Colors.TEXT_PRIMARY};
@@ -592,7 +691,7 @@ class TitleBarModule(UIModule):
             QMenu::item:disabled {{ color: {Colors.TEXT_MUTED}; }}
             QMenu::separator {{ height: 1px; background: {Colors.BORDER}; margin: 4px 6px; }}
         """)
-        rename = menu.addAction(AppIcon.EDIT.icon(), "重命名")
+        rename = menu.addAction(AppIcon.EDIT.icon(), "重命名会话")
         pin = menu.addAction(get_icon("取消置顶" if pinned else "置顶"), "取消置顶" if pinned else "置顶聊天")
         share = menu.addAction(AppIcon.SHARE.icon(), "分享对话")
         branch = menu.addAction(get_icon("分支"), "创建聊天分支")
@@ -611,6 +710,7 @@ class TitleBarModule(UIModule):
         if selected is None or manager.get_current_session() is not session or host.session_manager is not manager:
             return
         if selected == rename:
+            host.title_edit.window().activateWindow()
             host.title_edit.setReadOnly(False)
         elif selected == share:
             host._on_share_clicked()

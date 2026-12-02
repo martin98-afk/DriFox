@@ -2323,7 +2323,7 @@ def add_message_to_layout(widget, chat_layout, is_alive_func=None) -> None:
 
 
 class TitleEditWidget(QWidget):
-    """标题编辑控件：显示时用 _ElidedLabel（中间省略），点击切换到 QLineEdit 行内编辑
+    """标题编辑控件：显示时用 _ElidedLabel（中间省略），由会话菜单开启 QLineEdit 行内编辑
 
     对外暴露 text() / setText() / setStyleSheet() 等兼容 QLineEdit 的 API，
     使得 main_widget.py 中 self.title_edit 的引用几乎无需修改。
@@ -2335,7 +2335,6 @@ class TitleEditWidget(QWidget):
     def __init__(self, text: str = "", parent=None):
         super().__init__(parent)
         self._full_text = text
-        self._editing = False
         self._label_style_cache = ""  # 存 QSS 中 QLabel 部分
         self._edit_style_cache = ""  # 存 QSS 中 QLineEdit 部分
 
@@ -2345,7 +2344,6 @@ class TitleEditWidget(QWidget):
 
         # 显示标签 — 使用 _ElidedLabel 实现中间省略，与 TabItem 风格一致
         self._label = _ElidedLabel(text, self)
-        self._label.setCursor(Qt.IBeamCursor)
         self._label.setMinimumWidth(0)  # 允许缩窄以触发省略
         self._layout.addWidget(self._label)
 
@@ -2422,21 +2420,12 @@ class TitleEditWidget(QWidget):
 
     # ── 事件处理 ──
 
-    def mouseDoubleClickEvent(self, event):
-        """双击标签进入编辑模式"""
-        if event.button() == Qt.LeftButton:
-            self._editing = True
-            self.setReadOnly(False)
-        super().mouseDoubleClickEvent(event)
-
     def _on_edit_return(self):
-        self._editing = False
         changed = self._apply_edit()
         if changed:
             self.returnPressed.emit()
 
     def _on_edit_finished(self):
-        self._editing = False
         changed = self._apply_edit()
         if changed:
             self.editingFinished.emit()
