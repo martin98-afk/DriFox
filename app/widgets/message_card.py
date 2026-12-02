@@ -4037,17 +4037,41 @@ class MessageCard(SimpleCardWidget):
     def set_resize_preview_mode(self, enabled: bool):
         """在窗口 resize 期间切换到轻量占位模式，减少复杂子控件重绘。
 
-        只有使用 CodeWebViewer 的卡片需要 placeholder 优化，
+        只有使用 CodeWebViewer 的卡片需要占位优化，
         PlainTextViewer（user 卡片）weight 很轻，不需要。
+        欢迎页同为 CodeWebViewer，但高度由布局拉伸而非内容上报，
+        只做显隐、不套占位块与高度记账（见下方 welcome 分支）。
         """
         if enabled == self._resize_preview_mode:
             return
 
         # user 卡片使用 PlainTextViewer，weight 很轻，不需要 placeholder
-        if self.role in ("user", "welcome"):
+        if self.role == "user":
             return
 
-        # 懒渲染还没创建viewer，跳过（welcome 卡已创建 viewer 时同样走占位逻辑）
+        # 欢迎页：viewer 高度由卡片布局拉伸（SizePolicy.Ignored，不接内容高度
+        # 信号），不适用「占位块定高 + 高度记账」。resize 期间只隐藏 WebEngine：
+        # viewer 退出布局后 chat_layout 的 stretch 仍把卡片撑到视口高度，
+        # 窗口变矮时同样跟随（实测卡片/容器高度随布局收缩）。
+        if self.role == "welcome":
+            if not enabled:
+                # 先复位标志再 show：无论 viewer 是否还在，退出路径都不能留状态
+                self._resize_preview_mode = False
+                self._pending_viewer_height = None
+                viewer = self.viewer
+                if viewer is not None:
+                    viewer.show()
+                    viewer.setUpdatesEnabled(True)
+                    viewer.update()
+                return
+            if self.viewer is None:
+                return
+            self._resize_preview_mode = True
+            self.viewer.setUpdatesEnabled(False)
+            self.viewer.hide()
+            return
+
+        # 懒渲染还没创建viewer，跳过
         # 🐛 D1：赋值必须在所有守卫之后。旧实现先置标志再判 viewer，未懒渲染的卡片
         # 会在 resize 周期里被标成「已占位」，而它什么都没隐藏。随后 ensure_rendered
         # 创建 viewer，_apply_viewer_height 命中该标志把真实高度写进
