@@ -8,6 +8,7 @@
 """
 import io
 import json
+import sys
 import tarfile
 from pathlib import Path
 
@@ -95,6 +96,12 @@ def _make_plugin_tarball(path: Path) -> None:
             info = tarfile.TarInfo(name)
             info.size = len(data)
             tf.addfile(info, io.BytesIO(data))
+        # 运行时二进制：模拟 node/python/git 的 755
+        data = b"fake-binary"
+        info = tarfile.TarInfo("deps/win32/node")
+        info.size = len(data)
+        info.mode = 0o755
+        tf.addfile(info, io.BytesIO(data))
 
 
 def test_extract_tarball_file_keeps_root(ui_modules, tmp_path):
@@ -109,3 +116,22 @@ def test_extract_tarball_file_keeps_root(ui_modules, tmp_path):
     assert (out / "deps" / "win32" / "lib.txt").is_file()
     # 首段路径未被剥掉（曾因共享 strip_top 逻辑把 .drifox-plugin 剥成 drifox-plugin）
     assert not (out / "drifox-plugin").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows 无 POSIX 可执行位")
+def test_extract_tarball_file_keeps_exec_bit(ui_modules, tmp_path):
+    """tar 里的 755 必须原样落地
+
+    曾因用 open(..., "wb") 逐个写文件、不带 chmod，node/python/git 等运行时
+    解包后全成 644，插件加载时的执行自检 Permission denied。
+    """
+    arch = ui_modules["arch"]
+    tar_path = tmp_path / "demo-1.0.0-linux.tar.gz"
+    _make_plugin_tarball(tar_path)
+    out = tmp_path / "out"
+    arch.extract_tarball_file(tar_path, "", out)
+    node = out / "deps" / "win32" / "node"
+    assert node.is_file()
+    assert node.stat().st_mode & 0o111 == 0o111
+    # 普通文件不应被误加执行位
+    assert (out / "README.md").stat().st_mode & 0o111 == 0

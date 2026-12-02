@@ -52,8 +52,8 @@ _SUBAGENT_PARA_SCHEMA = {
                 },
                 "share_context": {
                     "type": "boolean",
-                    "description": "共享主智能体上下文给子智能体(默认True)",
-                    "default": True,
+                    "description": "共享主智能体上下文给子智能体(默认False)",
+                    "default": False,
                 },
             },
             "required": ["tasks"],
@@ -130,6 +130,7 @@ def _subagent_para_impl(tool_ctx, **kwargs):
 
     content = {
         "task_ids": task_ids,
+        "thread_ids": task_ids if getattr(manager, "thread_store", None) is not None else [],
         "status": "running",
         "count": len(task_ids),
     }
@@ -154,6 +155,47 @@ def _subagent_status_impl(tool_ctx, **kwargs):
             id_list = [tid.strip() for tid in str(task_ids).split(",") if tid.strip()]
         return manager.get_tasks_status_with_details(id_list, with_log, with_result, session_id=session_id)
     return manager.get_all_active_tasks_with_details(with_log, with_result, session_id=session_id)
+
+
+def _send_parent_impl(tool_ctx, *, kind="report", message=""):
+    send = tool_ctx.get("parent_messenger")
+    if not callable(send):
+        return ToolResult(False, error="此工具仅供由父会话派发的子智能体调用")
+    try:
+        return ToolResult(True, content=send(kind, message))
+    except (ValueError, RuntimeError) as exc:
+        return ToolResult(False, error=str(exc))
+
+
+def _subagent_thread_impl(tool_ctx, **kwargs):
+    manager = tool_ctx.get("sub_agent_manager")
+    if not manager:
+        return ToolResult(False, error="子智能体管理器未初始化")
+    try:
+        if kwargs.get("action") == "wait" and "thread_ids" in kwargs:
+            return ToolResult(
+                True,
+                content=manager.wait_threads(
+                    tool_ctx.get("session_id"),
+                    kwargs["thread_ids"],
+                    after=int(kwargs.get("after", 0)),
+                    timeout=int(kwargs.get("timeout", 10)),
+                ),
+            )
+        result = manager.control_thread(
+            tool_ctx.get("session_id"),
+            kwargs["action"],
+            kwargs["thread_id"],
+            question_id=kwargs.get("question_id", ""),
+            turn_id=kwargs.get("turn_id", ""),
+            message=kwargs.get("message", ""),
+            after=int(kwargs.get("after", 0)),
+            limit=int(kwargs.get("limit", 50)),
+            timeout=int(kwargs.get("timeout", 0)),
+        )
+        return ToolResult(True, content=result)
+    except (ValueError, TypeError, KeyError, RuntimeError) as exc:
+        return ToolResult(False, error=str(exc))
 
 
 def _preview_subagent_para(tool_args: dict) -> str:
@@ -251,5 +293,67 @@ def register(registry):
         aliases=["subagent-status", "TaskStatus", "Status"],
         preview=_preview_subagent_status,
         summarize=make_summarize_from_preview(_preview_subagent_status),
+    )
+    registry.register(
+        "send_parent",
+        {
+            "type": "function",
+            "function": {
+                "name": "send_parent",
+                "description": "向派发任务的主智能体汇报。kind=question 会在本批工具结束后等待对方回答。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "message": {"type": "string"},
+                        "kind": {"type": "string", "enum": ["report", "question"]},
+                    },
+                    "required": ["message"],
+                },
+            },
+        },
+        impl=_send_parent_impl,
+        danger="safe",
+        icon="设置-subagent",
+        cn_name="联系主智能体",
+        group="协作通信",
+        description="汇报进展或向主智能体提问",
+    )
+    registry.register(
+        "subagent_thread",
+        {
+            "type": "function",
+            "function": {
+                "name": "subagent_thread",
+                "description": "查看、控制、追问或分叉当前会话的子线程。使用 subagent_para 返回的 thread_id。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["status", "history", "wait", "send", "pause", "resume", "stop", "retry", "fork"],
+                        },
+                        "thread_id": {"type": "string", "description": "除多线程 wait 外必填"},
+                        "thread_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "wait 同时等待这些线程，返回最先到达的父会话事件；after 为上次 cursor",
+                        },
+                        "question_id": {"type": "string", "description": "send 回答指定问题时传入该问题的 event_id"},
+                        "turn_id": {"type": "string", "description": "普通 send 跟随线程最新轮次。答复指定问题或从历史轮次 fork 时可指定原 turn_id。"},
+                        "message": {"type": "string", "description": "追问或分叉时的任务"},
+                        "after": {"type": "integer", "description": "history 上一页末尾的 seq"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+                        "timeout": {"type": "integer", "description": "wait 最多等待的秒数", "maximum": 10},
+                    },
+                    "required": ["action"],
+                },
+            },
+        },
+        impl=_subagent_thread_impl,
+        danger="dangerous",
+        icon="设置-subagent",
+        cn_name="子线程",
+        group=GROUP_SUBAGENT,
+        description="查看、续聊、分叉和控制子智能体线程",
     )
     logger.debug("[system-subagent] 子智能体工具已注册")

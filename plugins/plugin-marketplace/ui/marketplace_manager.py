@@ -761,14 +761,9 @@ def _unload_plugin_ui_on_main(name: str) -> None:
     超时/无 GUI 环境只记日志，不阻断更新（宁可报错也不让更新失败）。
     """
     try:
-        from app.core.services.plugin_host_service import run_on_main_thread
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from .installer import plugin_control
 
-        run_on_main_thread(
-            lambda: UIPluginRegistry.get_instance().unload_plugin(name),
-            wait=True,
-            timeout=10.0,
-        )
+        plugin_control()["unload_ui"](name, timeout=10.0)
     except Exception as e:  # noqa: BLE001 - 卸载失败不能阻断更新
         logger.debug(f"[Marketplace] 自动更新前卸载 UI({name}) 失败（忽略）: {e}")
 

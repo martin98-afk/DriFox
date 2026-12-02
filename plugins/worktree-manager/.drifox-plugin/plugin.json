@@ -21,11 +21,13 @@
     "window.host",
     "window.workbench",
     "ui.events",
+    "ui.card.show",
     "workdir.write",
     "project.workdir",
     "branch.refresh"
   ],
   "components": {
+    "commands": true,
     "ui": true,
     "tools": true
   }

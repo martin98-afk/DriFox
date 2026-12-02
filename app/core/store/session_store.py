@@ -301,6 +301,23 @@ class SessionStore:
 
                 # 3. 检测 auto_vacuum 是否对当前数据库生效
                 self._check_auto_vacuum_status(conn)
+
+                # 旧版显式清空会留下空数组。用库内正文确认，并保留压缩上下文及剥离字段。
+                from app.core.store.serde import serialize
+
+                empty_messages = serialize([])
+                empty_state = serialize({})
+                with conn:
+                    conn.execute(
+                        f"""DELETE FROM {self.TABLE_NAME}
+                            WHERE length(messages) <= ? AND messages IN ('[]', x'5B5D', ?)
+                              AND (compaction_state IS NULL OR compaction_state IN ('{{}}', x'7B7D', ?))
+                              AND (compaction_cache IS NULL OR compaction_cache IN ('{{}}', x'7B7D', ?))
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM session_msg_extras e WHERE e.session_id = {self.TABLE_NAME}.session_id
+                              )""",
+                        (len(empty_messages), empty_messages, empty_state, empty_state),
+                    )
             finally:
                 conn.close()
         except Exception as e:

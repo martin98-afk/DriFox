@@ -179,7 +179,8 @@ class TestWelcomeTabBar:
             assert not hasattr(card, "_av_label"), "welcome 卡片不该再建头像控件"
             # 内容区（viewer 容器）底边应在 tab 条之上
             container = card._viewer_container
-            assert host.y() >= container.y(), "tab 条未落到内容区下方"
+            assert container.y() == 0
+            assert host.y() > container.geometry().bottom(), "tab 条未落到内容区下方"
         finally:
             card.close()
             card.deleteLater()

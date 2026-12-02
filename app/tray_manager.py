@@ -100,6 +100,7 @@ class TrayManager(QObject):
 
     _instance = None
     _reply_toaster = None
+    _hotkey_generation = 0
 
     @classmethod
     def get_instance(cls) -> "TrayManager":
@@ -774,8 +775,12 @@ class TrayManager(QObject):
 
             cmd_mgr = CommandManager.get_instance()
             toggle_cmd = cmd_mgr.get_command("toggle-window")
-            if toggle_cmd and toggle_cmd.shortcut:
-                return toggle_cmd.shortcut
+            if toggle_cmd is not None:
+                return (toggle_cmd.shortcut or "").strip()
+            from app.core.commands.builtin_commands import commands_registered
+
+            if commands_registered():
+                return ""
         except Exception:
             pass
 
@@ -818,8 +823,11 @@ class TrayManager(QObject):
         """
         if hotkey_str is None:
             hotkey_str = self._read_hotkey_from_command()
+        self._hotkey_retrying = False
+        self._hotkey_generation += 1
         if not hotkey_str:
-            hotkey_str = "alt+z"
+            self._release_global_hotkey()
+            return
 
         hotkey_str = hotkey_str.lower()
 
@@ -844,6 +852,8 @@ class TrayManager(QObject):
         """释放已注册的全局热键（兼容 win / kbd 两种模式）"""
         if platform.system() == "Windows":
             self._win_unregister_hotkey()
+        self._hotkey_generation += 1
+        self._hotkey_retrying = False
         self._kbd_release()
         self._hotkey_mode = None
         self._registered_hotkey = None
@@ -1243,7 +1253,8 @@ class TrayManager(QObject):
                 return  # macOS 无可用实现（见 _kbd_register_hotkey），不重试不刷警告
             hotkey_str = self._read_hotkey_from_command()
             if not hotkey_str:
-                hotkey_str = "alt+z"
+                self._release_global_hotkey()
+                return
             hotkey_str = hotkey_str.lower()
 
             if platform.system() == "Windows":
@@ -1285,7 +1296,11 @@ class TrayManager(QObject):
                     logger.debug("[TrayManager] 热键健康检查失败，保留旧热键")
                 self._hotkey_retrying = False
 
+            generation = self._hotkey_generation
+
             def _attempt(attempt):
+                if not self._hotkey_retrying or generation != self._hotkey_generation:
+                    return
                 try:
                     new_handle = keyboard.add_hotkey(
                         hotkey_str,

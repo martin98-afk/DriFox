@@ -369,10 +369,9 @@ def _cleanup_script_temp(path: Optional[str]) -> None:
 
 # cmd 的缺命令诊断（中英文）；仅对已知替代工具给出下一步，保留原始退出码与输出。
 _WINDOWS_TOOL_GUIDANCE = (
-    "Windows 上外部程序可直接执行，管道和重定向使用 cmd.exe。"
-    "列目录用 list，查内容用 grep，按行读文件用 read；"
-    "限制 Git 日志数量用 git log -n 10。head/tail 等 Unix 命令未必安装。"
-    "若有 powershell 工具，直接用它执行 cmdlet，取输出首尾用 Select-Object -First/-Last。"
+    "Windows 上外部程序可直接执行，管道与重定向用 cmd.exe 语法；"
+    "head/tail 等 Unix 命令未必安装，限制 git log 用 -n 10。"
+    "有 powershell 工具时直接执行 cmdlet，取输出首尾用 Select-Object -First/-Last。"
 )
 _CMD_MISSING_UNIX_TOOL = re.compile(
     r"^\s*'(?:head|tail|grep|ls|wc|cat|sed|awk|which|export)'\s*"
@@ -623,7 +622,7 @@ _BASH_SCHEMA = {
             + (_WINDOWS_TOOL_GUIDANCE if sys.platform == "win32" else "")
             + "文件读写与检索优先用 read/write/edit/multi_edit/list/glob/grep，"
             "诊断用 get_diagnostics/lsp，持续服务用 background_task，联网用 websearch/webfetch。"
-            "失败先检查错误输出，勿换写法反复重试，三次仍败说明并求助。"
+            "失败先看错误输出，勿换写法反复重试，三次仍败说明并求助。"
         ),
         "parameters": {
             "type": "object",
@@ -642,9 +641,9 @@ _BACKGROUND_TASK_SCHEMA = {
     "function": {
         "name": "background_task",
         "description": (
-            "后台任务管理(action 分发)。start=后台启动命令，不阻塞对话(持续服务如开发服务器)；"
-            "stop=终止任务(杀进程树)；logs=取日志(默认最近 100 行，常用来找启动日志里的端口)；list=列全部任务与状态。"
-            "任务仅存内存，重启失效。命令类工具中优先用它，不要用 bash 自己加 & 或 start。"
+            "后台任务管理(action)。start=后台启动命令，不阻塞对话(持续服务如开发服务器)；"
+            "stop=终止(杀进程树)；logs=取日志(默认最近 100 行，常用于找启动日志里的端口)；list=列任务与状态。"
+            "任务仅存内存，重启失效。命令类优先用它，不要用 bash 加 & 或 start。"
         ),
         "parameters": {
             "type": "object",

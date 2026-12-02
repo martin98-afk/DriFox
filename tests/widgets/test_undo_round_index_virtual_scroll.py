@@ -250,6 +250,18 @@ def test_find_user_round_index_prefers_source_ts_ms():
     assert find_user_round_index(session, "继续", "11-06 01:20", {"ts_ms": 1001}) == 0
 
 
+def test_round_lookup_revalidates_replaced_timestamps():
+    from app.widgets.ui_helpers import find_user_round_index
+
+    session = SimpleNamespace(messages=[
+        {"role": "user", "content": "继续", "ts_ms": 1001},
+        {"role": "user", "content": "继续", "ts_ms": 1040},
+    ])
+    assert find_user_round_index(session, "继续", "", {"ts_ms": 1001}) == 0
+    session.messages[:] = [dict(m, ts_ms=m["ts_ms"] + 100) for m in session.messages]
+    assert find_user_round_index(session, "继续", "", {"ts_ms": 1140}) == 1
+
+
 def test_round_diff_stats_uses_source_message_not_stale_round_index():
     """整轮差异统计定位：按消息源反查，不信任被重编号污染的 _round_index"""
     session = SimpleNamespace(

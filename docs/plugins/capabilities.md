@@ -364,12 +364,20 @@ UIPluginRegistry.get_instance().register_slot_entry(
 |---|---|---|
 | `stream.subscribe` | medium | 订阅对话流事件（工具调用 / 结果 / 流起止 / 错误 / 上下文更新 / 会话切换） |
 | `stream.errors` | medium | 订阅**宿主窗口**对话报错事件（结构化：窗口/服务商/模型/错误类型）。**全局监听**（所有窗口）走 `ui.events` 订阅 `conversation_error` 事件 |
+| `window.focus_main` | low | 无参调用，恢复并激活主窗口，保留选中的标签。无窗口时返回 False |
 | `window.active` | low | 当前活跃聊天窗口**对象**（要调它的方法时用这个） |
 | `window.current` | low | 当前窗口的**语义快照** dict（只读字段：backend/session_id/project/workdir） |
 | `window.host` | low | 宿主顶层窗口（弹窗 / InfoBar 的合适 parent） |
 | `window.list` | low | 存活窗口 id 集合 |
 | `window.events` | medium | 订阅 tab 切换等窗口级事件 |
 | `window.workbench` | medium | 打开 / 刷新右侧工作台页；`page(key)` 取页面实例（插件对自己的页做原位操作） |
+
+通过 `ui.events` 可以订阅文件导出完成事件。会话和项目均在本地文件保存后发布；选择上传时，事件在上传成功或失败后发布一次。`url` 在仅保存本地文件时为空。
+
+| 事件 | 载荷 |
+| --- | --- |
+| `session.exported` | `session_id`、`project`、`title`、`message_count`、`format`（`markdown` / `json` / `html`）、`path`、`url` |
+| `project.exported` | `project`、`path`、`url`，项目包内的 `project.json` 包含导出时的会话数 |
 
 > **全局对话报错事件**：backend 在错误最终回传时同步发布 `conversation_error` 到 `ui.events` 总线（与窗口内 `stream.errors` 同源，payload 相同）。字段：`window_id` / `session_id` / `provider` / `model` / `message` / `error_type` / `timestamp`；`error_type` 粗分类为 `timeout` / `rate_limit` / `auth` / `network` / `unknown`。全局监听插件（如报错自动换模型）用它收所有窗口的事件，再按 `window_id` 调 `model.set` / `session.send` 定向处理：
 >
@@ -416,10 +424,10 @@ caps["stream.subscribe"]({
 | `plugin.config.read` | low | 读本插件自己的配置（env → 存储值 → `config_schema` 默认） |
 | `plugin.config.write` | medium | 写本插件自己的配置（仅 `config_schema` 已声明字段） |
 | `plugin.deps` | low | 查询本插件依赖安装状态（缺失清单 / 环境问题；安装仍由市场流程负责） |
-| `plugin.control` | **high** | 重载 / 启停其他插件 |
-| `command.read` | low | 命令列表 |
-| `command.reload` | medium | 命令热重载 |
-| `sync.register` | **high** | 把插件数据接入云端同步（数据外发） |
+| `plugin.control` | **high** | 按插件名重载组件、在主线程卸载 UI、停止网关及配对暂停和恢复文件监听 |
+| `command.read` | low | 命令列表、UI 命令名、注册版本和自定义快捷键 |
+| `command.reload` | medium | 命令热重载与 UI 命令快捷键保存 |
+| `sync.register` | **high** | 登记插件同步目录。按插件归属注销，监听随启停更新；重新启用后继续使用已保存的同步基准 |
 | `team.read` | low | 团队成员 / 角色 / 运行状态（只读门面，写操作不可见） |
 | `team.send` | medium | 向团队成员派发任务邮件（写对方邮箱） |
 | `team.session` | **high** | 团队历史会话恢复 / 归档 / 进入成员会话（跨窗口开标签页） |
@@ -688,3 +696,13 @@ plugin.json）、已声明但从未使用（可从清单删）、用到声明外
 务必加 `--since`：兼容期（全量放行）时期的使用记录会污染差集判定。
 
 合法面：`app.plugins.contracts` / `app.plugins.registries` / `app.plugins.managers.plugin_config_store` / `app.plugins.sdk` / `app.plugins.capabilities` / `app.plugins.deps_loader` / `app.plugins.managers.plugin_manager`。
+
+## 跨窗口桌面会话（UI）
+
+`conversation.activity` 提供 `subscribe(callback)`、`snapshot(limit)` 和 `sessions()`。最近 200 个活动只存在进程内。活动携带 event_id、window_id、session_id、title、timestamp、event_type、summary、call_id。按窗口和会话聚合，按 event_id 去重。sessions 返回当前存活的来源及等待中的请求 ID。订阅随插件卸载断开。
+
+`session.focus(window_id, session_id)` 校验身份后激活原标签。显式传入 `reopen=True` 时会按会话 ID 查找其现有窗口，或在新标签中打开已保存的会话。UI 版 `session.send(text, window_id=..., expected_session_id=..., attachments=[...])` 在入队及消费时核对会话，附件使用宿主原有的文件及图片处理链。`session.new` 和 `session.interrupt` 接受同一对定向参数。定向停止会立即触发用户停止操作。
+
+`question.control.snapshot(window_id, session_id)` 和 `answer(text, window_id=..., session_id=..., call_id=...)` 用于就地提问。`permission.control` 是高权限 UI 能力，`snapshot(window_id, session_id, call_id)` 返回当前人工请求，`answer(window_id, session_id, call_id, decision)` 提交一次 allow 或 deny。原审批卡与伙伴共用同一决策入口。
+
+自动配置表单或 `plugin.config.write` 保存成功后在 `ui.events` 发布 `plugin.config.changed`，载荷为 plugin_name 和 key，可用 `plugin.config.read` 读取自己的生效值。

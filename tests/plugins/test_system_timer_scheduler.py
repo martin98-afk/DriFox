@@ -692,6 +692,7 @@ class TestDrainSignalBridge:
         # 槽内 self._drain_action_queue() 必须走真实现（MagicMock 自动属性会吞掉调用），
         # 只把最末端 _on_send_clicked 留给 mock 记录
         win._drain_action_queue = lambda: OpenAIChatToolWindow._drain_action_queue(win)
+        win._handle_action_send = lambda p: OpenAIChatToolWindow._handle_action_send(win, p)
         bridge = _Bridge()
         bridge._action_enqueued.connect(lambda wid: OpenAIChatToolWindow._on_action_enqueued(win, wid))
 

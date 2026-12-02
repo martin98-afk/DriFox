@@ -230,3 +230,50 @@ class TestUserBubbleTallTextFastPath:
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("constrained", [False, True], ids=["auto-height", "below-height-limit"])
+def test_input_scrollbar_visible_from_first_overflow(qtbot, monkeypatch, constrained):
+    from app.widgets.bottom_input_area import SendableTextEdit
+
+    box = SendableTextEdit()
+    qtbot.addWidget(box)
+    box.resize(540, 80)
+    box.show()
+    qtbot.waitUntil(lambda: not box._initializing)
+    if constrained:
+        # 窗口拖动期间输入框暂停自动增高。
+        from app.utils import window_drag_state
+
+        monkeypatch.setattr(window_drag_state, "any_window_dragging", True)
+        box.setFixedHeight(100)
+    bar = box.verticalScrollBar()
+    fluent = box.scrollDelegate.vScrollBar
+    for lines in range(2, 40):
+        box.setPlainText("\n".join(["example"] * lines))
+        QApplication.processEvents()
+        if 2 < bar.maximum() - bar.minimum() < bar.pageStep():
+            if constrained:
+                assert box.height() == 100
+            assert fluent.isVisible()
+            break
+    else:
+        pytest.fail("没有覆盖不足一屏的溢出")
+    box.clear()
+    QApplication.processEvents()
+    assert not fluent.isVisible()
+
+
+def test_input_scrollbar_stays_hidden_when_single_line_fits(qtbot):
+    from app.widgets.bottom_input_area import SendableTextEdit
+
+    box = SendableTextEdit()
+    qtbot.addWidget(box)
+    box.resize(600, 300)
+    box._initializing = False
+    box.show()
+    for text in ("", "hello"):
+        box.setPlainText(text)
+        QApplication.processEvents()
+        assert box.document().size().height() <= box.viewport().height()
+        assert not box.scrollDelegate.vScrollBar.isVisible()

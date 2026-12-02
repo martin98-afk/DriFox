@@ -1,6 +1,7 @@
 """回归：左右侧栏手动拖拽时，正文不能切为占位或因中途停顿而落定。"""
 import pytest
 from PyQt5.QtCore import Qt
+from PyQt5.QtGui import QGuiApplication
 
 
 @pytest.mark.ui
@@ -24,6 +25,9 @@ def test_manual_drag_keeps_viewer_live_until_release(ui_app, qtbot, side):
     index = splitter.indexOf(tm._workbench_frame if side == "right" else tm._chat_frame)
     handle = splitter.handle(index)
     assert handle.isVisible()
+    header = mw._session_bar
+    was_welcome = header._welcome_active
+    header.set_welcome_mode(False)
     initial_width = card.width()
     origin = handle.x()
     direction = -1 if side == "right" else 1
@@ -32,6 +36,7 @@ def test_manual_drag_keeps_viewer_live_until_release(ui_app, qtbot, side):
         # 沿用真实 QSplitter 移动/布局/信号路径，保留按键直到反向拖动完成。
         for delta in (12, 24, 36, 48, 60, 72):
             splitter.moveSplitter(origin + direction * delta, index)
+            _assert_title_edges(tm, mw)
             qtbot.wait(8)
             assert card.viewer.isVisible() and not card.resize_placeholder.isVisible()
         top = mw.chat_scroll_area.verticalScrollBar().value()
@@ -44,6 +49,53 @@ def test_manual_drag_keeps_viewer_live_until_release(ui_app, qtbot, side):
         assert card.viewer.isVisible() and not card.resize_placeholder.isVisible()
     finally:
         qtbot.mouseRelease(handle, Qt.LeftButton)
+        header.set_welcome_mode(was_welcome)
     qtbot.waitUntil(lambda: not mw._sidebar_drag_live and not tm._tab_panel._dragging_splitter)
     qtbot.wait(300)
     assert card.viewer.isVisible() and not card.resize_placeholder.isVisible()
+
+
+def _assert_title_edges(tm, mw):
+    frame = tm._chat_frame
+    panel = frame.rect().adjusted(1, 1, -1, -1)
+    back = mw._session_bar._backdrop
+    assert back.isVisible()
+    assert back.pos().x() == frame.mapToGlobal(panel.topLeft()).x()
+    right = frame.mapToGlobal(panel.topRight()).x()
+    assert back.geometry().right() == right
+    if QGuiApplication.platformName() == "windows":
+        from win32gui import GetWindowRect
+
+        # Qt 几何和 Windows 分层窗口宽度必须在同一帧生效。
+        for layer in (back, mw._session_bar.surface):
+            left_px, _, right_px, _ = GetWindowRect(int(layer.winId()))
+            assert abs(right_px - left_px - layer.width() * layer.devicePixelRatioF()) <= 1
+    left_pad = mw._session_bar.surface.x() - back.x()
+    button = mw._share_btn
+    assert right - button.mapToGlobal(button.rect().topRight()).x() == left_pad + 4
+
+
+@pytest.mark.ui
+def test_title_follows_sidebar_animation_frames(ui_app, qtbot, monkeypatch):
+    from app.utils.design_tokens import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    tm, mw = ui_app["tm"], ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
+    header = mw._session_bar
+    was_welcome = header._welcome_active
+    header.set_welcome_mode(False)
+    original = tm._tab_panel._collapsed
+    try:
+        for collapsed in (not original, original):
+            tm.titleBar._sidebar_btn.click()
+            assert tm._tab_panel._collapsed == collapsed
+            anim = tm._sidebar_anim
+            assert anim is not None and anim.state() == anim.Running
+            for fraction in (0.25, 0.5, 0.75, 1):
+                anim.setCurrentTime(int(anim.duration() * fraction))
+                _assert_title_edges(tm, mw)
+    finally:
+        if tm._tab_panel._collapsed != original:
+            tm.titleBar._sidebar_btn.click()
+        header.set_welcome_mode(was_welcome)

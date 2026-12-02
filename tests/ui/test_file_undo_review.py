@@ -1,0 +1,90 @@
+"""从聊天撤销入口验证工作台的文件选择和恢复。"""
+
+from unittest.mock import MagicMock
+
+import pytest
+from PyQt5.QtCore import Qt
+
+from app.utils.file_operation_recorder import FileOperationRecorder
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize(
+    "action", ["restore", "keep", "close", "stale", "session_change", "missing_target", "missing_backup"]
+)
+def test_message_file_undo(ui_app, ui_session, qtbot, tmp_path, monkeypatch, action):
+    owner = ui_session
+    panel = ui_app["tm"].workbench_panel
+    session = owner.session_manager.get_current_session()
+    card = next(card for batch in reversed(owner._batch_cards) for card in batch or [] if card.role == "user")
+    message_count = len(session.messages)
+    operations = []
+    for call, name, before in [("one", "a", b"original\r\n"), ("two", "b", b"keep"), ("three", "a", b"middle")]:
+        path = tmp_path / name
+        backup = tmp_path / (call + ".bak")
+        backup.write_bytes(before)
+        path.write_bytes(b"working tree")
+        operations.append({"call_id": call, "file_path": str(path), "backup_path": str(backup)})
+
+    if action == "missing_target":
+        (tmp_path / "a").unlink()
+    elif action == "missing_backup":
+        (tmp_path / "two.bak").unlink()
+
+    recorder = FileOperationRecorder()
+    monkeypatch.setattr(owner.backend, "_tool_executor", MagicMock(file_recorder=recorder))
+    monkeypatch.setattr(recorder, "get_operations_for_preview", lambda sid, call: [operations[int(call)]])
+    monkeypatch.setattr(owner, "_get_all_tool_call_ids_from_round", lambda index: ["0", "1", "2"])
+    owner._undo_from_message(card)
+    review = owner._pending_file_undo
+    qtbot.waitUntil(lambda: review.isVisible() and panel.current_tab_id() == review.tab_id)
+    assert review.files.count() == 2
+    if action == "missing_backup":
+        assert not (review.files.item(1).flags() & Qt.ItemIsUserCheckable)
+    review.select_all.click()
+    assert not review.restore.isEnabled()
+    review.files.item(0).setCheckState(Qt.Checked)
+    assert review.restore.isEnabled()
+    if action == "missing_target":
+        assert not (tmp_path / "a").exists()
+    else:
+        assert (tmp_path / "a").read_bytes() == b"working tree"
+    assert len(session.messages) == message_count
+    if action == "close":
+        panel._on_card_tab_close(review.tab_id)
+    elif action == "session_change":
+        owner._current_session_id = "another-session"
+        try:
+            review.restore.click()
+        finally:
+            owner._current_session_id = session.session_id
+    elif action == "stale":
+        (tmp_path / "a").write_bytes(b"external edit")
+        review.restore.click()
+        assert review.notice.isVisible() and not review.closed
+        review.cancel.click()
+    elif action == "keep":
+        review.keep.click()
+    else:
+        review.restore.click()
+
+    assert not panel.has_card_tab(review.tab_id)
+    assert (tmp_path / "b").read_bytes() == b"working tree"
+    if action in {"close", "stale", "session_change"}:
+        assert (tmp_path / "a").read_bytes() == (b"external edit" if action == "stale" else b"working tree")
+        assert len(session.messages) == message_count
+        return
+    assert len(session.messages) < message_count
+    entry = owner._undo_store().peek()
+    if action != "keep":
+        assert (tmp_path / "a").read_bytes() == b"original\r\n"
+        assert [op["file_path"] for op in entry.file_restore_ops] == [str(tmp_path / "a")]
+        assert owner._restore_undo_entry(session, entry)
+        if action == "missing_target":
+            assert not (tmp_path / "a").exists()
+        else:
+            assert (tmp_path / "a").read_bytes() == b"working tree"
+        assert (tmp_path / "one.bak").exists()
+    else:
+        assert entry.file_restore_ops == []
+        assert (tmp_path / "a").read_bytes() == b"working tree"

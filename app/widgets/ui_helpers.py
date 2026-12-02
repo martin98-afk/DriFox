@@ -1271,7 +1271,12 @@ def is_session_empty(session) -> bool:
     Returns:
         是否为空
     """
-    return not session or not session.messages
+    from app.core.conversation.message_content import _is_hook_message
+
+    return not session or not any(
+        msg.get("role") in ("user", "assistant", "tool") and not _is_hook_message(msg)
+        for msg in session.messages
+    )
 
 
 def truncate_messages_at_round(session, round_index: int, round_ranges: list) -> bool:
@@ -2000,7 +2005,10 @@ def init_after_loading_session(self_widget, session, session_id, title=None, bac
         title: 会话标题
         backend: ChatBackend 实例
     """
-    self_widget.session_manager.set_current_session(session)
+    if backend:
+        backend.set_current_session(session)
+    else:
+        self_widget.session_manager.set_current_session(session)
     self_widget._history_preview_messages = None
     self_widget._current_session_id = session_id
     self_widget.title_edit.setText(title or "历史对话")

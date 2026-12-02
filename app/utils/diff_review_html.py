@@ -29,7 +29,8 @@ html, body, .app, .content, .diff-scroll { background:transparent; }
 .pill, .view-tgl {border:1px solid var(--rule); border-radius:18px; background:var(--pill);
     box-shadow:0 1px 4px rgba(0,0,0,.035); height:30px; color:var(--ink); font:13px var(--sans);}
 button {cursor:pointer;}
-.pill:focus-visible, .view-tgl button:focus-visible, .line-action:focus-visible {outline:2px solid var(--accent); outline-offset:-2px;}
+.pill:focus, .view-tgl button:focus {outline:none;}
+.line-action:focus {outline:2px solid var(--accent); outline-offset:-2px;}
 .path-picker {display:flex; flex:0 1 auto; margin-right:auto; align-items:center; min-width:0; padding:0 10px; white-space:nowrap; text-align:left;}
 .path-parent {min-width:0; overflow:hidden; text-overflow:ellipsis; direction:rtl; text-align:left; color:var(--muted);}
 .path-parent bdi {direction:ltr;}
@@ -103,8 +104,8 @@ body.picker-open .sidebar {display:flex; position:absolute; left:8px; top:43px; 
 .fold-btn {color:var(--muted); background:transparent; border:0; font-size:11px;}
 .line-action {cursor:pointer; color:inherit; background:transparent; border:none; border-radius:4px;
     font:inherit; width:100%; position:relative; text-align:right; padding:0 2px;}
-.line-action:hover, .line-action:focus-visible {color:var(--bg); background:var(--accent);}
-.line-action:hover::before, .line-action:focus-visible::before {content:"+"; position:absolute; left:2px;}
+.line-action:hover, .line-action:focus {color:var(--bg); background:var(--accent);}
+.line-action:hover::before, .line-action:focus::before {content:"+"; position:absolute; left:2px;}
 .review-note {margin:6px 12px 10px 40px; padding:10px 12px; color:var(--ink); background:var(--pill);
     border:1px solid var(--rule); border-radius:10px; box-shadow:0 2px 7px rgba(0,0,0,.04);}
 .review-note strong {display:block; font:600 12px var(--sans); margin-bottom:6px;}
@@ -256,6 +257,7 @@ body.picker-open .sidebar {display:flex; position:absolute; left:8px; top:43px; 
             copy.textContent = '✓';
             setTimeout(function() { copy.innerHTML = '<i class="copy-icon" aria-hidden="true"></i>'; }, 1000);
         };
+        if (!channel.objects.review.appendDraft) return;
         const anchors = new Map();
         const notes = new Map();
         const editors = new Map();

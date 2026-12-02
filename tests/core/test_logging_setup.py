@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """logging_setup 路由逻辑测试。
 
-只测纯函数与路由表结构，不做真实文件 IO（避免污染全局 loguru 状态）。
+路由规则在进程内验证；异常日志落盘在独立进程中验证。
 """
 
 from app.core.infra.logging_setup import LOG_ROUTES, _match_prefix, make_module_filter
@@ -104,3 +104,34 @@ def test_plugin_gateway_modules_routed_to_gateway_log():
         )
     ]
     assert "gateway.log" in routed
+
+
+def _log_error_with_private_config(config):
+    from loguru import logger
+
+    try:
+        int(config["model"])
+    except ValueError:
+        logger.exception("model configuration error")
+
+
+def test_exception_files_omit_frame_locals(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    marker = "synthetic-private-setting-123"
+    code = """
+import runpy, sys
+from pathlib import Path
+from loguru import logger
+from app.core.infra.logging_setup import setup_logging
+logger.remove()
+setup_logging(Path(sys.argv[1]))
+runpy.run_path(sys.argv[2])["_log_error_with_private_config"]({"model": "test", "private": sys.argv[3]})
+logger.complete()
+"""
+    subprocess.run([sys.executable, "-c", code, str(tmp_path), str(Path(__file__).resolve()), marker], check=True)
+    output = (tmp_path / "all.log").read_text("utf8")
+    assert "model configuration error" in output and "ValueError" in output
+    assert marker not in output

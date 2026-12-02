@@ -1143,6 +1143,9 @@ class ToolExecutor:
             "denied_tools": self._denied_tools_for_call(hook_context),
         }
 
+        if (hook_context or {}).get("is_subagent_call") and reg.name == "send_parent":
+            ctx["parent_messenger"] = hook_context.get("parent_messenger")
+
         # 签名检测：是否接受 tool_ctx（无法检测时尝试注入）
         try:
             has_ctx = "tool_ctx" in inspect.signature(impl).parameters

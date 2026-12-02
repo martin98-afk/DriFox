@@ -8,6 +8,7 @@ Run: pytest tests/plugins/test_capability_net_sync.py -v
 import importlib.util
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -119,11 +120,12 @@ class TestNetDownloadAndSyncRegister:
             return True
 
         with patch("app.core.sync.config_sync.register_sync_content_provider", side_effect=_fake_register):
-            ok = net_sync.sync_register(None)(
+            ok = net_sync.sync_register(None, SimpleNamespace(plugin="example"))(
                 provider_id="p1", label="L", local_dir=r"D:\dir", remote_path="drifox/ext/p1.zip"
             )
         assert ok is True
         assert captured == {
+            "plugin_name": "example",
             "provider_id": "p1",
             "label": "L",
             "local_dir": r"D:\dir",
@@ -135,7 +137,7 @@ class TestNetDownloadAndSyncRegister:
         with patch(
             "app.core.sync.config_sync.register_sync_content_provider", side_effect=RuntimeError("boom")
         ):
-            assert net_sync.sync_register(None)(provider_id="p", local_dir="d") is False
+            assert net_sync.sync_register(None, SimpleNamespace(plugin="example"))(provider_id="p", local_dir="d") is False
 
 
 # ══════════════════════════════════════════════════

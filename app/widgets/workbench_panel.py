@@ -568,20 +568,11 @@ class WorkbenchPanel(QWidget):
         #   宿主 refresh_workbench 时驱动；单窗口场景用户不开工作台就
         #   不会触发。面板 show 时补检一次，检出坏页即定向重建。
         try:
-            broken = [w for w in self._plugin_widgets.values() if self._page_context_incomplete(w)]
-            if not broken:
-                return
-            try:
-                probe_ctx = self._build_page_context()
-            except Exception:
-                probe_ctx = {}
-            if (probe_ctx or {}).get("backend"):
-                for widget in broken:
-                    try:
-                        if hasattr(widget, "set_context"):
-                            widget.set_context(dict(probe_ctx))
-                    except RuntimeError:
-                        continue  # C++ 对象已销毁
+            for page_id, widget in self._plugin_widgets.items():
+                if self._page_context_incomplete(widget) and hasattr(widget, "set_context"):
+                    context = self._build_page_context(self._page_owner.get(page_id, ""))
+                    if context.get("backend"):
+                        widget.set_context(context)
         except Exception:
             pass
 
@@ -882,25 +873,25 @@ class WorkbenchPanel(QWidget):
             window_id=payload.get("window_id", ""),
         )
 
-    def _build_page_context(self) -> Dict[str, Any]:
-        """构造与补注页面上下文时都保留宿主的实时取值入口。"""
-        context: Dict[str, Any] = {}
-        parent_win = None
+    def _build_page_context(self, plugin_name: str = "") -> Dict[str, Any]:
+        """页面创建、补注和后续操作都从当前宿主取得该插件的上下文。"""
+        from app.plugins.registries.ui_plugin_registry import callback_context
+
+        def current_context() -> Dict[str, Any]:
+            win = self._host_window()
+            if win is None or not hasattr(win, "_build_ui_context"):
+                return {}
+            context = win._build_ui_context()
+            return callback_context(plugin_name, win, context) if plugin_name else context
+
         try:
-            parent_win = self._host_window()
-            if parent_win is not None and hasattr(parent_win, "_build_ui_context"):
-                context = parent_win._build_ui_context()
+            context = current_context()
         except Exception:
             context = {}
-        # 插件页拉取最新宿主上下文的入口：工作台页的 context 是构造时快照，
-        # 项目切换后 project_root 会过期（文件树页曾因此显示旧项目目录）。
-        # 老页面不读该键，行为完全不变。
-        if parent_win is not None and hasattr(parent_win, "_build_ui_context"):
-            context["context_provider"] = lambda _w=parent_win: _w._build_ui_context()
-        return context
+        return {**context, "context_provider": current_context}
 
     def _make_page_widget(self, info: Any) -> Optional[QWidget]:
-        context = self._build_page_context()
+        context = self._build_page_context(getattr(info, "plugin_name", ""))
         try:
             widget = info.widget_class(parent=self._stack, context=context)
         except TypeError:

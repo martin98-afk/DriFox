@@ -10,16 +10,19 @@
 
 import base64
 import contextlib
+import io
 import json
 import os
 import shutil
 import sys
+import tempfile
 import threading
 import time
 import uuid
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Protocol, Tuple
 
 import httpx
 from loguru import logger
@@ -34,6 +37,8 @@ _INITIAL_SYNC_RETRY_BASE = 60.0
 
 from app.core.sync import fingerprint as fp
 from app.core.sync.lww import Entry
+from app.core.sync.meta_recorder import SyncState
+from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 from app.utils.config import Settings
 from app.utils.utils import get_app_data_dir
 
@@ -41,7 +46,6 @@ from app.utils.utils import get_app_data_dir
 SETTINGS_REPO_NAME = "DriFox_settings"
 REMOTE_PATH = "drifox/app.config"
 USER_CUSTOM_REMOTE_PATH = "drifox/user-custom.zip"
-REMOTE_RECORDS_PATH = "drifox/share_records.json"
 SHA_CACHE_FILE = ".sync_shas.json"
 # 双开互斥锁文件（OS 级文件锁，进程退出自动释放）
 SYNC_OWNER_LOCK_FILE = ".sync_owner.lock"
@@ -83,11 +87,6 @@ def _get_user_custom_path() -> Path:
 def _get_user_custom_backup_path() -> Path:
     """获取 user-custom 绑定前备份路径（放 .drifox/ 根目录，避免触发插件 watch）"""
     return get_app_data_dir() / "user-custom.pre_bind"
-
-
-def _get_records_path() -> Path:
-    """获取分享记录文件路径"""
-    return get_app_data_dir() / "share" / "records.json"
 
 
 def _should_reload_plugins(window_until: float, now: Optional[float] = None) -> bool:
@@ -177,7 +176,6 @@ class _SyncOwnerLock:
 # ─────────────────────────────────────────────────────────────
 # 可注册同步内容（SyncContentProvider）
 #
-# Gitee 同步原本只覆盖 app.config / user-custom / share_records 三类。
 # 从 v0.4 起开放「可注册同步内容」通道：任何模块 / 插件可以注册一个
 # provider（本地目录 + 远端路径），同步时会被统一打包上传 / 解压下载，
 # 用于跨设备同步插件业务数据（如 assistant_hub 的助手信息与记忆）。
@@ -196,12 +194,23 @@ class _SyncOwnerLock:
 EXT_SYNC_REMOTE_ROOT = "drifox/ext"
 
 
+class SyncFileAdapter(Protocol):
+    """插件声明的相对路径、远端位置和文件格式操作。"""
+
+    local_file: Path
+    remote_path: str
+    base_name: str
+
+    def digest(self, payload: bytes) -> str: ...
+
+    def apply_remote(self, local_path: Path, content: bytes, base_content: bytes | None) -> None: ...
+
+
 @dataclass
 class SyncContentProvider:
     """可注册的同步内容提供者
 
-    每个 provider 声明一个本地目录；同步时该目录会被整体打包为
-    ``remote_path`` 上传，下载时解压回 ``local_dir``。
+    目录提供者由宿主打包与合并。单文件提供者由插件声明路径并实现指纹与合并。
     """
 
     provider_id: str = ""
@@ -209,6 +218,12 @@ class SyncContentProvider:
     local_dir: str = ""  # 本地目录绝对路径
     remote_path: str = ""  # 远端仓库内路径（缺省自动生成）
     enabled: bool = True
+    file_adapter: SyncFileAdapter | None = None
+
+    def path(self, data_dir: Path) -> Path:
+        if self.file_adapter is not None:
+            return data_dir / self.file_adapter.local_file
+        return Path(self.local_dir)
 
 
 # 模块级注册表（插件/模块在初始化时注册，进程生命周期内常驻）
@@ -221,6 +236,8 @@ def register_sync_content_provider(
     local_dir: str = "",
     remote_path: str = "",
     enabled: bool = True,
+    *,
+    plugin_name: str = "",
 ) -> bool:
     """注册一个可同步内容 provider（幂等，重名覆盖）
 
@@ -250,6 +267,8 @@ def register_sync_content_provider(
         remote_path=remote_path,
         enabled=enabled,
     )
+    if plugin_name:
+        return UIPluginRegistry.get_instance().register_sync_directory(plugin_name, provider)
     _sync_content_providers[provider_id] = provider
     logger.info(f"[ConfigSync] 注册同步内容: {provider_id} ({provider.label}) → {provider.remote_path}")
     return True
@@ -257,9 +276,27 @@ def register_sync_content_provider(
 
 def list_sync_content_providers() -> List[SyncContentProvider]:
     """列出全部已注册的同步内容 provider（enabled 优先）"""
-    items = list(_sync_content_providers.values())
+    directories = _sync_content_providers.copy()
+    directories.update((p.provider_id, p) for p in UIPluginRegistry.registered_sync_directories())
+    items = list(directories.values())
+    for name, adapter in UIPluginRegistry.registered_sync_files().items():
+        items.append(SyncContentProvider(name, name, remote_path=adapter.remote_path, file_adapter=adapter))
     items.sort(key=lambda p: (not p.enabled, p.provider_id))
     return items
+
+
+def _file_adapter(unit: str) -> SyncFileAdapter:
+    # 即使插件在同步中途被卸载，也不能降级成无合并策略的单文件覆盖。
+    return UIPluginRegistry.registered_sync_files()[unit.removeprefix("ext:")]
+
+
+def _replace_bytes(path: Path, payload: bytes) -> None:
+    """原子保存已确认的同步基准。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete_on_close=False) as stream:
+        stream.write(payload)
+        stream.close()
+        Path(stream.name).replace(path)
 
 
 class TokenAuthError(Exception):
@@ -317,7 +354,6 @@ class ConfigSyncService(QObject):
         self._backup_path: Path = _get_backup_path().resolve()
         self._user_custom_path: Path = _get_user_custom_path().resolve()
         self._user_custom_backup_path: Path = _get_user_custom_backup_path().resolve()
-        self._records_path: Path = _get_records_path().resolve()
         self._debounce_timer: Optional[QTimer] = None
         self._initial_sync_timer: Optional[QTimer] = None  # 初始同步延迟计时器（enable 时创建）
         self._upload_lock = threading.Lock()
@@ -332,11 +368,10 @@ class ConfigSyncService(QObject):
         self._upload_thread: Optional[threading.Thread] = None  # 后台上传线程引用
         self._config_dirty: bool = False  # app.config 有待上传的变更
         self._custom_dirty: bool = False  # user-custom 有待上传的变更
-        self._records_dirty: bool = False  # share_records.json 有待上传的变更
         self._config_remote_sha: Optional[str] = None  # 远端 app.config SHA 缓存
         self._custom_remote_sha: Optional[str] = None  # 远端 user-custom.zip SHA 缓存
-        self._records_remote_sha: Optional[str] = None  # 远端 share_records.json SHA 缓存
         self._ext_remote_sha: Dict[str, str] = {}  # 远端 provider zip SHA 缓存 {provider_id: sha}
+        self._legacy_file_shas: dict[str, str] = {}
         self._ext_dirty: Dict[str, bool] = {}  # provider 内容待上传标记 {provider_id: bool}
         # 已确认为「本机曾与远端成功同步过」的单元集合（持久化）。
         # 用于区分两种「无 base sha」：
@@ -629,8 +664,8 @@ class ConfigSyncService(QObject):
         # 清除 SHA 缓存（磁盘 + 内存），防止解绑后重新绑定时误判跳过下载
         self._config_remote_sha = None
         self._custom_remote_sha = None
-        self._records_remote_sha = None
         self._ext_remote_sha = {}
+        self._legacy_file_shas.clear()
         self._content_hashes = {}
         self._merge_bases = set()
         self._initial_sync_completed = False
@@ -683,7 +718,7 @@ class ConfigSyncService(QObject):
         return unit in self._merge_bases or bool(self._get_cached_remote_sha(unit))
 
     def upload(self) -> bool:
-        """强制立即上传当前配置、user-custom 和分享记录到远端（公开方法，供手动重试）
+        """强制立即上传当前配置、user-custom 和已注册的插件内容到远端（公开方法，供手动重试）
 
         初始同步未完成时（_initial_sync_completed=False），说明首次检查远端因网络异常中断，
         此时不盲目上传本地配置，而是重新触发 _initial_sync 走完整检查流程：
@@ -698,7 +733,6 @@ class ConfigSyncService(QObject):
 
         self._config_dirty = True
         self._custom_dirty = True
-        self._records_dirty = True
         # 手动强制上传：所有 provider 一并全量推送
         for p in list_sync_content_providers():
             self._ext_dirty[p.provider_id] = True
@@ -738,7 +772,7 @@ class ConfigSyncService(QObject):
         # 确保旧线程已完全退出后再启动新线程，避免新旧线程同时监听导致重复触发
         self._stop_watching()
         self._watch_stop = threading.Event()
-        self._watch_thread = threading.Thread(target=self._watch_loop, daemon=True)
+        self._watch_thread = threading.Thread(target=self._watch_loop, args=(self._watch_stop,), daemon=True)
         self._watch_thread.start()
         logger.info("[ConfigSync] 文件监听已启动")
 
@@ -757,96 +791,80 @@ class ConfigSyncService(QObject):
         self._watch_thread = None
         logger.info("[ConfigSync] 文件监听已停止")
 
-    def _watch_loop(self):
+    def _watch_paths(self, providers):
+        paths = [self._config_path if self._config_path.exists() else self._config_path.parent]
+        if self._user_custom_path.is_dir():
+            paths.append(self._user_custom_path)
+        for provider in providers:
+            target = provider.path(self._config_path.parent)
+            if provider.file_adapter is not None:
+                target = target.parent
+                target.mkdir(parents=True, exist_ok=True)
+            if target.is_dir():
+                paths.append(target)
+        return tuple(dict.fromkeys(paths))
+
+    def _watch_loop(self, stop):
         from watchfiles import watch
 
-        cfg_name = self._config_path.name
-        records_name = self._records_path.name
+        while not stop.is_set():
+            try:
+                providers = [p for p in list_sync_content_providers() if p.enabled]
+                paths = self._watch_paths(providers)
+                logger.debug(f"[ConfigSync] 监听同步路径 {paths}")
+                for changes in watch(*paths, stop_event=stop, yield_on_timeout=True, rust_timeout=2000):
+                    if stop.is_set():
+                        return
+                    providers = [p for p in list_sync_content_providers() if p.enabled]
+                    if changes:
+                        self._handle_watch_changes(changes, providers)
+                    if self._watch_paths(providers) != paths:
+                        break
+            except Exception as e:
+                logger.warning(f"[ConfigSync] 文件监听失败，稍后重试: {e}")
+                stop.wait(2)
 
-        # 构建精确监听路径列表。
-        # 关键修复：旧实现直接递归监听整个 .drifox 根目录（self._config_path.parent），
-        # 导致 cache/install_tmp、plugins 等子目录的千级文件变更全部被 watchfiles 计入，
-        # 既产出大量 [INFO] N changes detected 噪声、徒增 CPU，又让 plugins 目录被 backend
-        # 与 config_sync 双重监听。改为精确监听业务真正关心的三个目标：
-        #   1) app.config 单文件（存在时；否则退守父目录，待首次写入后下次启动生效）
-        #   2) plugins/user-custom 目录（用户插件热重载，合理保留）
-        #   3) share/records.json 单文件（存在时；否则监听 share 目录兜底）
-        watch_dirs = []
-        if self._config_path.exists():
-            watch_dirs.append(str(self._config_path))
-        else:
-            watch_dirs.append(str(self._config_path.parent))
+    def _handle_watch_changes(self, changes, providers):
+        # [PERF] 批处理：watchfiles 每次迭代可能包含多个文件变更（如解压 user-custom 插件时
+        # 37+ 个文件同时出现）。只在整批处理完成后发射一次 _configChanged 信号，避免
+        # 大量跨线程信号拥塞主线程事件队列导致 UI 卡顿。
+        needs_notify = False
+        custom_logged = False
 
-        uc_path_str = str(self._user_custom_path)
-        if self._user_custom_path.exists():
-            watch_dirs.append(uc_path_str)
-
-        if self._records_path.exists():
-            watch_dirs.append(str(self._records_path))
-        elif self._records_path.parent.exists():
-            watch_dirs.append(str(self._records_path.parent))
-
-        # 可注册同步内容（provider）目录：插件业务数据变更时触发自动上传
-        for p in list_sync_content_providers():
-            if p.enabled and p.local_dir and Path(p.local_dir).exists():
-                watch_dirs.append(p.local_dir)
-
-        logger.info(f"[ConfigSync] watch 线程已启动，监控路径={watch_dirs}")
-        try:
-            for changes in watch(*watch_dirs, stop_event=self._watch_stop):
-                if self._watch_stop and self._watch_stop.is_set():
+        for _, changed_path in changes:
+            changed_p = Path(changed_path)
+            # app.config 变更
+            if changed_p == self._config_path:
+                if not self._config_dirty:
+                    logger.info(f"[ConfigSync] 检测到配置变更: {changed_path}")
+                self._config_dirty = True
+                needs_notify = True
+                continue
+            # user-custom 目录下文件变更（排除目录本身 mtime 变化）
+            if (
+                self._user_custom_path.exists()
+                and changed_p != self._user_custom_path
+                and changed_p.is_relative_to(self._user_custom_path)
+            ):
+                self._custom_dirty = True
+                needs_notify = True
+                if not custom_logged:
+                    logger.info("[ConfigSync] 检测到用户插件变更（批量）")
+                    custom_logged = True
+                continue
+            # 可注册同步内容（provider）目录下文件变更 → 标记对应 provider 待上传
+            for _p in providers:
+                target = _p.path(self._config_path.parent)
+                matches = changed_p == target if _p.file_adapter else target in changed_p.parents
+                if matches:
+                    if not self._ext_dirty.get(_p.provider_id):
+                        logger.info(f"[ConfigSync] 检测到同步内容变更: {_p.provider_id} ({changed_path})")
+                    self._ext_dirty[_p.provider_id] = True
+                    needs_notify = True
                     break
 
-                # [PERF] 批处理：watchfiles 每次迭代可能包含多个文件变更（如解压 user-custom 插件时
-                # 37+ 个文件同时出现）。只在整批处理完成后发射一次 _configChanged 信号，避免
-                # 大量跨线程信号拥塞主线程事件队列导致 UI 卡顿。
-                needs_notify = False
-                custom_logged = False
-
-                for change_type, changed_path in changes:
-                    changed_p = Path(changed_path)
-                    # app.config 变更
-                    if changed_p.name == cfg_name:
-                        if not self._config_dirty:
-                            logger.info(f"[ConfigSync] 检测到配置变更: {changed_path}")
-                        self._config_dirty = True
-                        needs_notify = True
-                        continue
-                    # share_records.json 变更
-                    if changed_p.name == records_name:
-                        if not self._records_dirty:
-                            logger.info(f"[ConfigSync] 检测到分享记录变更: {changed_path}")
-                        self._records_dirty = True
-                        needs_notify = True
-                        continue
-                    # user-custom 目录下文件变更（排除目录本身 mtime 变化）
-                    if (
-                        self._user_custom_path.exists()
-                        and changed_p != self._user_custom_path
-                        and changed_p.is_relative_to(self._user_custom_path)
-                    ):
-                        self._custom_dirty = True
-                        needs_notify = True
-                        if not custom_logged:
-                            logger.info("[ConfigSync] 检测到用户插件变更（批量）")
-                            custom_logged = True
-                        continue
-                    # 可注册同步内容（provider）目录下文件变更 → 标记对应 provider 待上传
-                    for _p in list_sync_content_providers():
-                        if not _p.enabled or not _p.local_dir:
-                            continue
-                        _pdir = Path(_p.local_dir)
-                        if _pdir.exists() and changed_p != _pdir and changed_p.is_relative_to(_pdir):
-                            if not self._ext_dirty.get(_p.provider_id):
-                                logger.info(f"[ConfigSync] 检测到同步内容变更: {_p.provider_id} ({changed_path})")
-                            self._ext_dirty[_p.provider_id] = True
-                            needs_notify = True
-                            break
-
-                if needs_notify:
-                    self._on_config_changed()
-        except Exception as e:
-            logger.error(f"[ConfigSync] 文件监听异常: {e}")
+        if needs_notify:
+            self._on_config_changed()
 
     def _on_config_changed(self):
         """文件变更回调（watchfiles 线程）→ 通过信号桥接到主线程"""
@@ -872,7 +890,7 @@ class ConfigSyncService(QObject):
         """启动防抖计时器（仅在有脏标记时）"""
         if not self._debounce_timer:
             return
-        if not (self._config_dirty or self._custom_dirty or self._records_dirty or any(self._ext_dirty.values())):
+        if not self._has_dirty_units():
             return
         logger.debug(f"[ConfigSync] 防抖计时器启动，{DEBOUNCE_MS}ms 后上传")
         self._debounce_timer.start(DEBOUNCE_MS)
@@ -934,9 +952,7 @@ class ConfigSyncService(QObject):
     def _fire_upload_retry(self):
         if self._state == "disabled":
             return
-        if not (
-            self._config_dirty or self._custom_dirty or self._records_dirty or any(self._ext_dirty.values())
-        ):
+        if not self._has_dirty_units():
             self._upload_retry_failures = 0  # 无待上传变更（已被其他路径消化）
             return
         self._on_debounce_timeout()
@@ -1178,7 +1194,7 @@ class ConfigSyncService(QObject):
                         cfg._cipher_backup = {}
                 logger.debug("[ConfigSync] 全量配置已从文件同步到内存（含本地 Gitee token）")
             except Exception as _e:
-                if getattr(self, "_meta_recorder", None) is not None:
+                if self._meta_recorder is not None:
                     self._meta_recorder.reset_suppress()
                 # begin_sync_apply 已执行（异常发生在其后）才需回收；import 失败时未入栈，防御性取模块
                 _tm = sys.modules.get("app.utils.theme_mode")
@@ -1439,7 +1455,7 @@ class ConfigSyncService(QObject):
         """
         marked = False
         for unit, local_path in self._unit_local_paths():
-            if not isinstance(local_path, Path) or not local_path.is_dir():
+            if unit.startswith("ext:file:") or not isinstance(local_path, Path) or not local_path.is_dir():
                 continue
             if self._dir_meta_path(unit).exists():
                 continue
@@ -1555,8 +1571,8 @@ class ConfigSyncService(QObject):
         logger.warning(f"[ConfigSync] 本地恢复 token 失败: {err}")
         return False
 
-    def _refresh_local_and_upload(self):
-        """access_token 过期/下载失败时：本地刷新 → 上传。
+    def _refresh_for_initial_sync(self):
+        """刷新本地凭证后重新检查云端，以完整同步结果更新状态。
 
         token 为设备本地独立凭证：刷新旋转的是本地 RT（单设备自刷，不影响
         其他设备）。
@@ -1569,10 +1585,7 @@ class ConfigSyncService(QObject):
         backend = GiteeOAuthBackend()
         token, err = backend._ensure_valid_token()
         if token:
-            self._persist_and_upload_token()
-            self._initial_sync_completed = True
-            self._set_state("idle")
-            self.syncDone.emit(True, "配置已备份到云端（本地令牌已刷新）")
+            self._schedule_initial_sync_retry()
             return
 
         # 刷新失败
@@ -1583,9 +1596,7 @@ class ConfigSyncService(QObject):
             # 因用户在 Gitee 官网撤销授权。重载本地 token 重试一次，仍失败才清绑。
             logger.warning("[ConfigSync] 本地刷新失败（RT 已失效），尝试本地重载恢复")
             if self.recover_token_from_cloud():
-                self._initial_sync_completed = True
-                self._set_state("idle")
-                self.syncDone.emit(True, "配置已同步（token 已随本地恢复刷新）")
+                self._schedule_initial_sync_retry()
                 return
             logger.error("[ConfigSync] 本地重载后刷新仍失败：refresh_token 已失效，清除绑定")
             # 先停同步服务：清绑后 watcher 若继续运行，每次文件变更都会走
@@ -1606,14 +1617,7 @@ class ConfigSyncService(QObject):
             logger.error(f"[ConfigSync] 本地刷新失败（网络异常）：{err}")
             self._set_state("error")
             self.syncDone.emit(False, "Gitee token 刷新失败（网络异常），请稍后重试")
-
-    def _persist_and_upload_token(self):
-        """刷新成功后：解除上传抑制并强制上传业务配置（token 留在本地）"""
-        # _ensure_valid_token 内部已经 _persist_tokens 落盘，这里只需触发上传
-        self._config_dirty = True
-        # 解除 pause_upload / 下载设定的抑制窗口，确保立即上传
-        self._suppress_until = 0.0
-        self._do_upload(initial_sync=True)
+            self._schedule_initial_sync_retry()
 
     # ── 远端同步 ──────────────────────────────────────────
 
@@ -1667,6 +1671,7 @@ class ConfigSyncService(QObject):
                 if self._sync_token():
                     # 刷新成功（_ensure_valid_token 已更新 Settings 内存 + 落盘）：
                     # 用新 token 重试检查远端
+                    token_valid = True
                     try:
                         remote_status = self._check_remote()
                     except TokenAuthError:
@@ -1674,10 +1679,10 @@ class ConfigSyncService(QObject):
                         logger.warning("[ConfigSync] token 刷新后仍返回 401，按网络异常保守处理")
                         remote_status = None
                 else:
-                    # 刷新失败：_refresh_local_and_upload 内部区分
+                    # 刷新失败：_refresh_for_initial_sync 内部区分
                     # TOKEN_REVOKED（清绑 + syncDone(False,"已失效")）与网络异常（保留绑定）
                     logger.warning("[ConfigSync] token 刷新失败，转入失效处理")
-                    self._refresh_local_and_upload()
+                    self._refresh_for_initial_sync()
                     return
             if remote_status is True:
                 if token_valid:
@@ -1693,8 +1698,8 @@ class ConfigSyncService(QObject):
                         if self._mark_dir_meta_migration():
                             # 迁移上传：只推被标记脏的目录单元（带 initial_sync=True
                             # 会把所有 ext 单元无差别重传一遍，白白重打包）。
-                            # 已在后台线程，直接跑上传（不要在这里创建 QTimer）。
-                            self._do_upload()
+                            # 与本轮发现的其它离线改动共用上传队列。
+                            self._schedule_upload_retry()
                         if self._pending_sync_message:
                             # Settings 重载已延迟到主线程执行，syncDone 会在
                             # _reload_settings_on_main_thread 中自动发射
@@ -1703,14 +1708,12 @@ class ConfigSyncService(QObject):
                             self._set_state("idle")
                             self.syncDone.emit(True, "配置与用户插件已从云端恢复")
                     else:
-                        # 下载失败（token 过期/网络）→ 降级本地刷新上传（路径 B）
-                        logger.warning("[ConfigSync] 下载失败，降级为本地刷新并上传")
-                        self._refresh_local_and_upload()
+                        self._set_state("error")
+                        self.syncDone.emit(False, "云同步下载未完成，将重试")
+                        self._schedule_initial_sync_retry()
                 else:
-                    # access_token 过期：无法读取云端 → 本地刷新后上传。
-                    # 无合并基准时 _upload_unit 会先合并（云端权威），不会覆盖云端。
-                    logger.info("[ConfigSync] access_token 过期，本地刷新并上传（无基准时先合并）")
-                    self._refresh_local_and_upload()
+                    logger.info("[ConfigSync] access_token 过期，刷新后重试完整同步")
+                    self._refresh_for_initial_sync()
             elif remote_status is False:
                 # 远端确定无配置 → 上传当前（必要时先刷新本地 token，使本地权威）
                 logger.info("[ConfigSync] 远端无配置，开始上传…")
@@ -1718,7 +1721,6 @@ class ConfigSyncService(QObject):
                     self._sync_token()  # 上传前确保 token 有效（此处刷新OK：即将上传，本地权威）
                 self._config_dirty = True
                 self._custom_dirty = True
-                self._records_dirty = True
                 for p in list_sync_content_providers():
                     self._ext_dirty[p.provider_id] = True
                 ok = self._do_upload(initial_sync=True)
@@ -1827,7 +1829,7 @@ class ConfigSyncService(QObject):
         # 不在 _do_upload 中重复检查——否则会误拦截 _initial_sync 的显式上传。
         # provider（插件业务数据）只有 _ext_dirty，不能只看三个文件脏标记，
         # 否则 watch 捕获到的 provider 变更会被这里直接吞掉。
-        if not (self._config_dirty or self._custom_dirty or self._records_dirty or any(self._ext_dirty.values())):
+        if not self._has_dirty_units():
             logger.debug("[ConfigSync] 无可上传的变更，跳过")
             return True
 
@@ -1839,15 +1841,12 @@ class ConfigSyncService(QObject):
 
         upload_config = self._config_dirty
         upload_custom = self._custom_dirty
-        upload_records = self._records_dirty
         self._config_dirty = False
         self._custom_dirty = False
-        self._records_dirty = False
 
         try:
             config_ok = True
             custom_ok = True
-            records_ok = True
 
             # [PERF] 所有单元共享同一 httpx.Client（keep-alive 连接池）
             with httpx.Client(timeout=httpx.Timeout(30.0)) as client:
@@ -1875,59 +1874,42 @@ class ConfigSyncService(QObject):
                         force=initial_sync,
                     )
 
-                # ── 3. 上传分享记录（仅脏时） ──
-                if upload_records:
-                    if self._records_path.exists():
-                        records_ok = self._upload_unit(
-                            "share_records",
-                            REMOTE_RECORDS_PATH,
-                            self._records_path,
-                            client,
-                            force=initial_sync,
-                        )
-                    else:
-                        # 本地无分享记录，跳过（不清除远端）
-                        records_ok = True
-
-                # ── 4. 上传可注册同步内容（provider zip，仅脏时） ──
+                # ── 3. 上传插件同步内容（仅脏时） ──
                 # 插件/模块通过 register_sync_content_provider 注册的业务目录
                 # （如 assistant_hub 的助手信息与记忆）。
                 # ⚠️ 不与 app.config 搭车：provider 只在自己的脏标记置位时上传，
                 # 否则改一个配置开关就会把 1.6MB 的 assistant_hub 全量重推。
                 ext_ok = True
-                for provider in list_sync_content_providers():
-                    if not provider.enabled or not provider.local_dir:
+                for provider in self._providers_for_transfer():
+                    if not provider.enabled:
                         continue
-                    local_dir = Path(provider.local_dir)
+                    local_dir = provider.path(self._config_path.parent)
                     if not local_dir.exists():
                         continue
                     provider_id = provider.provider_id
                     if not (self._ext_dirty.get(provider_id, False) or initial_sync):
                         continue
-                    ok = self._upload_unit(
-                        f"ext:{provider_id}",
-                        provider.remote_path,
-                        local_dir,
-                        client,
-                        force=initial_sync,
-                    )
-                    if ok:
-                        self._ext_dirty[provider_id] = False
-                    else:
+                    self._ext_dirty[provider_id] = False
+                    ok = False
+                    try:
+                        ok = self._upload_unit(
+                            f"ext:{provider_id}", provider.remote_path, local_dir, client, force=initial_sync
+                        )
+                    finally:
+                        if not ok:
+                            self._ext_dirty[provider_id] = True
+                    if not ok:
                         ext_ok = False
                         logger.warning(f"[ConfigSync] 同步内容上传失败: {provider_id}")
 
             # 🛡️ 失败项回滚脏标记：上传失败（网络抖动/401）时本次变更不得丢失，
             # 恢复 dirty 供下次防抖重试；与 ext provider 的失败保留语义对齐
-            # （ext 实时读标记，失败时标记本就未清）
             if not config_ok:
                 self._config_dirty = True
             if not custom_ok:
                 self._custom_dirty = True
-            if not records_ok:
-                self._records_dirty = True
 
-            if config_ok and custom_ok and records_ok and ext_ok:
+            if config_ok and custom_ok and ext_ok:
                 self._upload_retry_failures = 0
                 self._set_state("idle")
                 return True
@@ -1944,8 +1926,6 @@ class ConfigSyncService(QObject):
                 self._config_dirty = True
             if upload_custom:
                 self._custom_dirty = True
-            if upload_records:
-                self._records_dirty = True
             self._upload_retry_failures += 1
             self._schedule_upload_retry()
             self._set_state("error")
@@ -1956,8 +1936,6 @@ class ConfigSyncService(QObject):
                 self._config_dirty = True
             if upload_custom:
                 self._custom_dirty = True
-            if upload_records:
-                self._records_dirty = True
             self._upload_retry_failures += 1
             self._schedule_upload_retry()
             self._set_state("error")
@@ -1968,8 +1946,6 @@ class ConfigSyncService(QObject):
                 self._config_dirty = True
             if upload_custom:
                 self._custom_dirty = True
-            if upload_records:
-                self._records_dirty = True
             self._upload_retry_failures += 1
             self._schedule_upload_retry()
             self._set_state("error")
@@ -2083,7 +2059,7 @@ class ConfigSyncService(QObject):
             # 元数据必须先落盘再算指纹：否则本次上传的 app.config 缺最新条目表，
             # 其他设备拿到的墓碑/时间戳滞后一次同步。
             self._flush_sync_meta()
-        if isinstance(local_path, Path) and local_path.is_dir():
+        if not unit.startswith("ext:file:") and isinstance(local_path, Path) and local_path.is_dir():
             # 首次升级迁移：目录单元还没有本地条目表时强制走一次上传，让云端 zip
             # 带上 .__drifox_sync__.json。否则包内永远没有墓碑数据，目录删除只能
             # 退化成 union（远端缺什么就补回来），重写等于白做。
@@ -2103,11 +2079,7 @@ class ConfigSyncService(QObject):
         base_sha = self._get_cached_remote_sha(unit)
         if blob_sha == base_sha:
             logger.debug(f"[ConfigSync] {unit} 远端已是该内容，跳过上传")
-            self._commit_unit_state(
-                unit,
-                base_sha,
-                h_local,
-            )
+            self._commit_uploaded_payload(unit, base_sha, h_local, payload)
             return True
 
         live_sha = self._get_remote_file_sha(remote_path, client)
@@ -2131,11 +2103,7 @@ class ConfigSyncService(QObject):
             blob_sha = fp.git_blob_sha(payload)
             if blob_sha == live_sha:
                 logger.info(f"[ConfigSync] {unit} 合并后与远端一致，无需上传")
-                self._commit_unit_state(
-                    unit,
-                    live_sha,
-                    h_local,
-                )
+                self._commit_uploaded_payload(unit, live_sha, h_local, payload)
                 return True
 
         # live_sha 为 None 可能是「远端文件不存在」或「查询失败」。
@@ -2145,15 +2113,7 @@ class ConfigSyncService(QObject):
         ok, new_sha = self._put_file(payload, remote_path, put_sha, client, label=unit)
         if not ok:
             return False
-        if unit == "app.config":
-            # 远端此刻就是这份 payload：其业务视图存为下次合并的三方基准
-            # （带外编辑检测依据，见 _apply_config_merge）。
-            self._update_base_config_from_payload(payload)
-        self._commit_unit_state(
-            unit,
-            new_sha or live_sha,
-            h_local,
-        )
+        self._commit_uploaded_payload(unit, new_sha or live_sha, h_local, payload)
         return True
 
     def _flush_sync_meta(self) -> None:
@@ -2198,7 +2158,7 @@ class ConfigSyncService(QObject):
         except Exception as e:
             logger.debug(f"[ConfigSync] 同步元数据落盘失败: {e}")
 
-    def _dir_sync_meta(self, unit: str, local_dir: Path) -> str:
+    def _dir_sync_meta(self, unit: str, manifest: dict[str, str]) -> str:
         """上传前把本地目录现状对齐到条目表，序列化为包内元数据。
 
         时钟只按本地序号推进（不纳入远端）：本机未改动的文件不该获得比远端
@@ -2207,7 +2167,6 @@ class ConfigSyncService(QObject):
         from app.core.sync.lww import LamportClock, dir_meta_payload, reconcile_dir_entries
 
         try:
-            manifest = fp.dir_manifest(local_dir)
             state = self._load_dir_meta(unit)
             entries = state.get("entries") or {}
             clock = LamportClock(int(state.get("clock") or 0))
@@ -2216,11 +2175,9 @@ class ConfigSyncService(QObject):
                 entries if isinstance(entries, dict) else {},
                 clock,
             )
-            self._save_dir_meta(unit, new_entries, clock.value)
             return dir_meta_payload(new_entries, clock.value)
         except Exception as e:
-            logger.debug(f"[ConfigSync] {unit} 同步元数据生成失败: {e}")
-            return ""
+            raise ValueError(f"{unit} 同步元数据生成失败") from e
 
     def _put_file(
         self,
@@ -2341,9 +2298,12 @@ class ConfigSyncService(QObject):
                     content,
                     remote_authority=not self._has_merge_base(unit),
                 )
+            elif unit.startswith("ext:file:"):
+                self._apply_file_merge(unit, local_path, content, sha, _file_adapter(unit))
             elif local_path.is_dir():
                 prefix = unit.split(":", 1)[1] if unit.startswith("ext:") else ""
-                self._apply_dir_merge(unit, local_path, content, prefix)
+                if self._apply_dir_merge(unit, local_path, content, prefix) is None:
+                    return None
             else:
                 self._preserve_remote_copy(unit, local_path, content)
         except Exception as e:
@@ -2362,20 +2322,20 @@ class ConfigSyncService(QObject):
             # 的 20s 抑制窗口兜住，不会即时回传远端。
             self._reloadSettings.emit()
         self._flush_conflict_archive(client)
+        self._content_hashes.pop(unit, None)
         self._set_cached_remote_sha(unit, sha)
         self._save_sha_cache()
         return sha
 
     def _flush_conflict_archive(self, client: Optional[httpx.Client] = None) -> None:
         """把本次冲突的对方版本推到远端独立目录（尽力而为，失败不影响主同步）"""
-        pending = list(self._conflict_archive)
-        self._conflict_archive.clear()
-        if not pending:
+        if not self._conflict_archive:
             return
         if client is None:
             with httpx.Client(timeout=httpx.Timeout(30.0)) as _client:
                 self._flush_conflict_archive(_client)
             return
+        pending, self._conflict_archive = self._conflict_archive, []
         for local_path, remote_path in pending:
             try:
                 content = local_path.read_bytes()
@@ -2405,7 +2365,7 @@ class ConfigSyncService(QObject):
         slug = unit.replace(":", "_").replace("/", "_")
         return self._sync_base_dir / f"{slug}.dir.json"
 
-    def _load_dir_meta(self, unit: str) -> Dict[str, object]:
+    def _load_dir_meta(self, unit: str) -> SyncState:
         from app.core.sync.meta_recorder import load_state
 
         path = self._dir_meta_path(unit)
@@ -2416,15 +2376,12 @@ class ConfigSyncService(QObject):
             pass
         return load_state("")
 
-    def _save_dir_meta(self, unit: str, entries: Dict[str, object], clock: int) -> None:
+    def _save_dir_meta(self, unit: str, entries: Dict[str, Entry], clock: int) -> None:
         from app.core.sync.lww import dir_meta_payload
 
-        try:
-            path = self._dir_meta_path(unit)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(dir_meta_payload(entries, clock), encoding="utf-8")  # type: ignore[arg-type]
-        except Exception as e:
-            logger.debug(f"[ConfigSync] {unit} 同步元数据写入失败: {e}")
+        path = self._dir_meta_path(unit)
+        payload = dir_meta_payload(entries, clock).encode("utf-8")
+        _replace_bytes(path, payload)
 
     def _apply_dir_merge(self, unit: str, local_dir: Path, remote_zip: bytes, prefix: str) -> Optional[Dict[str, str]]:
         """目录单元按条目 LWW 合并（墓碑删文件，冲突保留本地并另存远端副本）。
@@ -2433,16 +2390,10 @@ class ConfigSyncService(QObject):
             远端目录清单（{相对路径: sha256}，不含包内元数据条目），
             供调用方计算本轮内容指纹；解压失败返回 None。
         """
-        import io as _io
-        import zipfile
-
         from app.core.sync.lww import (
             DIR_META_NAME,
-            LamportClock,
             is_tombstone,
-            merge_entries,
             plan_dir_merge,
-            reconcile_dir_entries,
             seed_entries_from_manifest,
         )
         from app.core.sync.meta_recorder import load_state
@@ -2452,7 +2403,7 @@ class ConfigSyncService(QObject):
             shutil.rmtree(str(tmp), ignore_errors=True)
         tmp.mkdir(parents=True, exist_ok=True)
         try:
-            with zipfile.ZipFile(_io.BytesIO(remote_zip)) as zf:
+            with zipfile.ZipFile(io.BytesIO(remote_zip)) as zf:
                 zf.extractall(str(tmp))
         except Exception as e:
             shutil.rmtree(str(tmp), ignore_errors=True)
@@ -2474,102 +2425,28 @@ class ConfigSyncService(QObject):
 
             local_state = self._load_dir_meta(unit)
             local_entries = local_state.get("entries") or {}
-            local_clock = int(local_state.get("clock") or 0)
             remote_clock = int(remote_state.get("clock") or 0)
-            # 本地已有条目表时时钟只按本地序号推进：若纳入远端序号，本机所有
-            # 未改动文件会被打上高于远端的 t，远端修改永远输给本地旧内容。
-            # 本地无条目表（首次升级）时反过来，抬到远端之上，让本地现有内容算新增。
-            start = local_clock if isinstance(local_entries, dict) and local_entries else max(local_clock, remote_clock)
-            clock = LamportClock(start)
-            # 空条目表（重绑/清缓存/首次升级）时本地没有任何同步历史，远端墓碑是
-            # 唯一的显式删除记录，直接服从：先删本地对应文件并从清单剔除，否则
-            # 下方 reconcile 会把这些文件打成高于墓碑的 live t，删除永远不传播。
-            # 本地独有且远端无记录的文件不受影响，照旧算新增。
-            raw_remote_entries = remote_state.get("entries")
-            if not local_entries and isinstance(raw_remote_entries, dict):
-                remote_tombstones = {
-                    str(rel) for rel, e in raw_remote_entries.items() if is_tombstone(e)
-                }
-                for rel in remote_tombstones:
-                    try:
-                        (local_dir / rel).unlink()
-                    except Exception:
-                        pass
-                if remote_tombstones:
-                    local_manifest = {
-                        rel: h for rel, h in local_manifest.items() if rel not in remote_tombstones
-                    }
-            # base 必须取 reconcile 之前的条目表：那是「上次双方确认一致」的版本，
-            # reconcile 会把本地现状写进 h，之后就分不出「本地改过没有」了
-            raw_local_base = dict(local_entries) if isinstance(local_entries, dict) else {}
-            raw_remote_base = dict(raw_remote_entries) if isinstance(raw_remote_entries, dict) else {}
-            local_entries = reconcile_dir_entries(
-                local_manifest,
-                local_entries if isinstance(local_entries, dict) else {},
-                clock,
-            )
-            remote_entries = seed_entries_from_manifest(remote_manifest, raw_remote_base)
-            merged_entries, _ = merge_entries(local_entries, remote_entries)
-
-            # 三方内容判定（base = 双方条目表 h）。t 跨设备不可比：两台设备
-            # Lamport clock 各自独立推进，clock 高的设备旧内容 t 会压过 clock
-            # 低的设备新内容 t，纯 t 比较曾静默丢弃远端更新（2026-11-02 全局
-            # MEMORY.md 跨设备丢失）。t 只作展示字段，不再参与目录合并胜负。
-            to_copy, to_delete, conflicts = plan_dir_merge(
-                local_manifest, remote_manifest, raw_local_base, raw_remote_base
-            )
-            # 按判定结果修正最终条目态：胜出内容写回 h，删除保持墓碑
-            for rel in to_copy:
-                e = dict(merged_entries.get(rel) or remote_entries.get(rel) or {})
-                e["h"] = str(remote_manifest.get(rel) or "")
-                e.pop("d", None)
-                merged_entries[rel] = e
-            for rel in to_delete:
-                e = dict(merged_entries.get(rel) or {})
-                prev = raw_local_base.get(rel) or raw_remote_base.get(rel) or {}
-                e["h"] = str(e.get("h") or prev.get("h") or "")
-                e["d"] = True
-                merged_entries[rel] = e
-            for rel in conflicts:
-                e = dict(merged_entries.get(rel) or {})
-                lh = local_manifest.get(rel)
-                if lh is not None:
-                    # 本地优先：条目指向本地现状
-                    e["h"] = lh
-                    e.pop("d", None)
-                else:
-                    # 删除 vs 修改的冲突：保持删除
-                    e["h"] = str(e.get("h") or (raw_local_base.get(rel) or {}).get("h") or "")
-                    e["d"] = True
-                merged_entries[rel] = e
-            # 其余无动作条目（一致/本地独有/保本地）h 一律对齐本地现状，
-            # 下一轮它就是 base；本地已删且远端没改的保持墓碑
-            for rel, lh in local_manifest.items():
-                if rel in to_copy or rel in to_delete or rel in conflicts:
-                    continue
-                e = dict(merged_entries.get(rel) or {})
-                e["h"] = lh
-                e.pop("d", None)
-                merged_entries[rel] = e
-            for rel, le in local_entries.items():
-                if rel in local_manifest or rel in to_copy or rel in to_delete or rel in conflicts:
-                    continue
-                if isinstance(le, dict) and is_tombstone(le):
-                    e = dict(merged_entries.get(rel) or le)
-                    e["d"] = True
-                    if not e.get("h"):
-                        e["h"] = str(le.get("h") or "")
-                    merged_entries[rel] = e
+            raw_remote = remote_state.get("entries") or {}
+            local_base = local_entries if isinstance(local_entries, dict) else {}
+            remote_base = raw_remote if isinstance(raw_remote, dict) else {}
+            to_copy, to_delete, conflicts = plan_dir_merge(local_manifest, remote_manifest, local_base, remote_base)
+            if not local_base:
+                # 首次绑定时服从显式删除，只处理本地清单中的文件。
+                for rel in conflicts.copy():
+                    if is_tombstone(remote_base.get(rel)):
+                        conflicts.remove(rel)
+                        to_delete.append(rel)
+            # 保存已收到的远端版本。尚未上传的本地编辑由下一轮与此基准比较。
+            remote_entries = seed_entries_from_manifest(remote_manifest, remote_base)
+            for rel, digest in remote_manifest.items():
+                remote_entries[rel]["h"] = digest
 
             ts = time.strftime("%Y%m%d-%H%M%S")
             if to_delete or to_copy or conflicts:
                 self._backup_local_unit(unit, local_dir)
 
             for rel in to_delete:
-                try:
-                    (local_dir / rel).unlink()
-                except Exception:
-                    pass
+                (local_dir / rel).unlink(missing_ok=True)
             for rel in to_copy:
                 src = remote_root / rel
                 if not src.exists():
@@ -2589,7 +2466,7 @@ class ConfigSyncService(QObject):
                     (dst, f"drifox/conflicts/{slug}/{ts}-{self._device_tag}/{rel}")
                 )
 
-            self._save_dir_meta(unit, merged_entries, max(clock.value, remote_clock))
+            self._save_dir_meta(unit, remote_entries, remote_clock)
             if to_delete or to_copy or conflicts:
                 logger.warning(
                     f"[ConfigSync] {unit} 目录合并完成（应用远端 {len(to_copy)}，"
@@ -2615,16 +2492,15 @@ class ConfigSyncService(QObject):
         from app.core.sync.lww import entry_ts, is_tombstone, merge_config_lww
         from app.core.sync.meta_recorder import SyncMetaRecorder, load_state
 
+        remote_data = json.loads(remote_bytes)
+        if not isinstance(remote_data, dict):
+            raise ValueError("云端配置不是 JSON 对象")
         try:
-            remote_data = json.loads(remote_bytes.decode("utf-8"))
-        except Exception:
-            remote_data = {}
-        local_data: dict = {}
-        try:
-            with open(self._config_path, encoding="utf-8") as f:
-                local_data = json.load(f)
-        except Exception:
+            local_data = json.loads(self._config_path.read_bytes())
+        except FileNotFoundError:
             local_data = {}
+        if not isinstance(local_data, dict):
+            raise ValueError("本地配置不是 JSON 对象")
 
         local_meta = (local_data.get("System") or {}).get("SyncMeta") or "{}"
         remote_meta = (remote_data.get("System") or {}).get("SyncMeta") or "{}"
@@ -2684,10 +2560,10 @@ class ConfigSyncService(QObject):
             # 其他设备合并时会 observe 这个 clock，后续写入仍能赢过它们。
             _next = max(
                 merged_clock,
-                max((int(e.get("t") or 0) for e in merged_entries.values()), default=0),
+                max(map(entry_ts, merged_entries.values()), default=0),
             )
             for _entry in merged_entries.values():
-                if int(_entry.get("t") or 0) <= 0:
+                if entry_ts(_entry) <= 0:
                     _next += 1
                     _entry["t"] = _next
             merged_clock = max(merged_clock, _next)
@@ -2695,7 +2571,10 @@ class ConfigSyncService(QObject):
         _llm = merged_cfg.get("LLM")
         if isinstance(_llm, dict):
             _llm.pop("SelectedModel", None)
-        merged_cfg.setdefault("System", {})["SyncMeta"] = json.dumps(
+        system = merged_cfg.setdefault("System", {})
+        if not isinstance(system, dict):
+            raise ValueError("System 配置格式无效")
+        system["SyncMeta"] = json.dumps(
             {
                 "version": 1,
                 "clock": merged_clock,
@@ -2754,7 +2633,7 @@ class ConfigSyncService(QObject):
                 tmp.unlink()
             except Exception:
                 pass
-            return
+            raise
         # 🛡️ 合并结果已落盘，但 Settings 内存还是合并前旧值（重载要等本次
         # 下载全部完成后在主线程执行）。这段窗口里任何 save() 都会用旧内存态
         # 整文件覆盖刚合并的云端配置 —— 真实事故：合并后 21 秒被插件迁移的
@@ -2780,7 +2659,7 @@ class ConfigSyncService(QObject):
         rec = getattr(self, "_meta_recorder", None)
         if rec is not None:
             try:
-                rec.attach(merged_cfg, merged_cfg["System"]["SyncMeta"])
+                rec.attach(merged_cfg, system["SyncMeta"])
             except Exception as e:
                 logger.warning(f"[ConfigSync] 合并后同步记账器回写失败: {e}")
         # 后台线程写盘后暂停 watch/防抖（_pause_after_merge）。Settings 重载
@@ -2798,7 +2677,7 @@ class ConfigSyncService(QObject):
         return get_app_data_dir() / "conflicts" / slug / f"{ts}-{self._device_tag}" / rel
 
     def _preserve_remote_copy(self, unit: str, local_path: Path, remote_bytes: bytes) -> None:
-        """非 JSON 单文件（如 share_records）：本地优先，远端版本留档到备份目录"""
+        """无合并策略的单文件：本地优先，远端版本留档到备份目录"""
         try:
             root = get_app_data_dir() / "backups" / "sync"
             ts = time.strftime("%Y%m%d-%H%M%S")
@@ -2901,8 +2780,6 @@ class ConfigSyncService(QObject):
             return self._config_remote_sha
         if label == "user-custom":
             return self._custom_remote_sha
-        if label == "share_records":
-            return self._records_remote_sha
         if label.startswith("ext:"):
             return self._ext_remote_sha.get(label.split(":", 1)[1])
         return None
@@ -2912,14 +2789,33 @@ class ConfigSyncService(QObject):
             self._config_remote_sha = sha
         elif label == "user-custom":
             self._custom_remote_sha = sha
-        elif label == "share_records":
-            self._records_remote_sha = sha
         elif label.startswith("ext:"):
             pid = label.split(":", 1)[1]
             if sha:
                 self._ext_remote_sha[pid] = sha
             else:
                 self._ext_remote_sha.pop(pid, None)
+
+    def _commit_uploaded_payload(
+        self, unit: str, sha: Optional[str], content_hash: Optional[str], payload: bytes
+    ) -> None:
+        """仅在远端确认后，以实际发送的快照推进基准。"""
+        if unit == "app.config":
+            self._update_base_config_from_payload(payload)
+        elif unit.startswith("ext:file:"):
+            adapter = _file_adapter(unit)
+            content_hash = adapter.digest(payload)
+            _replace_bytes(self._sync_base_dir / adapter.base_name, payload)
+        elif unit == "user-custom" or unit.startswith("ext:"):
+            from app.core.sync.lww import DIR_META_NAME
+
+            prefix = unit.removeprefix("ext:") + "/" if unit.startswith("ext:") else ""
+            with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                meta = json.loads(archive.read(prefix + DIR_META_NAME))
+            entries = meta["entries"]
+            self._save_dir_meta(unit, entries, meta["clock"])
+            content_hash = fp.manifest_digest({rel: e["h"] for rel, e in entries.items() if not e.get("d")})
+        self._commit_unit_state(unit, sha, content_hash)
 
     def _commit_unit_state(
         self,
@@ -2952,31 +2848,33 @@ class ConfigSyncService(QObject):
         try:
             with open(local_path, encoding="utf-8") as _f:
                 _data = json.load(_f)
-            if isinstance(_data, dict):
-                _g = _data.get("Gitee", {})
-                if isinstance(_g, dict):
-                    _g.pop("UserToken", None)
-                    _g.pop("UserRefreshToken", None)
-                    _g.pop("TokenExpiresAt", None)
+            if not isinstance(_data, dict):
+                raise ValueError("配置不是 JSON 对象")
+            _g = _data.get("Gitee", {})
+            if isinstance(_g, dict):
+                _g.pop("UserToken", None)
+                _g.pop("UserRefreshToken", None)
+                _g.pop("TokenExpiresAt", None)
             return json.dumps(_data, ensure_ascii=False, indent=2).encode("utf-8")
         except Exception as _e:
-            logger.warning(f"[ConfigSync] 剔除 Gitee token 失败，按原样处理: {_e}")
-            try:
-                return local_path.read_bytes()
-            except Exception:
-                return None
+            logger.warning(f"[ConfigSync] 配置无法解析，跳过上传: {_e}")
+            return None
 
     def _build_unit_payload(self, unit: str, local_path: Path) -> Optional[bytes]:
         """构建 unit 待上传字节（确定性：同内容 → 同字节 → 同 git blob sha）"""
         try:
             if unit == "app.config":
                 return self._strip_gitee_token_bytes(local_path)
+            if unit.startswith("ext:file:"):
+                data = local_path.read_bytes()
+                _file_adapter(unit).digest(data)
+                return data
             if isinstance(local_path, Path) and local_path.is_dir():
                 prefix = unit.split(":", 1)[1] if unit.startswith("ext:") else ""
                 return fp.build_stable_zip(
                     local_path,
                     arc_prefix=prefix,
-                    sync_meta=self._dir_sync_meta(unit, local_path),
+                    sync_meta=lambda manifest: self._dir_sync_meta(unit, manifest),
                 )
             return local_path.read_bytes()
         except Exception as e:
@@ -2990,6 +2888,8 @@ class ConfigSyncService(QObject):
         SyncMeta 每轮上传都在变，算进指纹会让无业务变更的写盘也触发真上传。
         """
         try:
+            if unit.startswith("ext:file:"):
+                return _file_adapter(unit).digest(local_path.read_bytes())
             if isinstance(local_path, Path) and local_path.is_dir():
                 return fp.dir_fingerprint(local_path)
             if unit == "app.config":
@@ -3008,13 +2908,22 @@ class ConfigSyncService(QObject):
             return None
 
     def _download_provider_merge(self, provider: SyncContentProvider) -> bool:
-        """拉远端 provider zip → 三方合并到本地目录（不再整目录替换）。"""
+        """拉取插件的远端内容，按注册的文件或目录策略合并。"""
         unit = f"ext:{provider.provider_id}"
         content, sha = self._read_remote_bytes(provider.remote_path)
         if content is None:
             logger.error(f"[ConfigSync] {unit} 下载失败")
             return False
-        local_dir = Path(provider.local_dir)
+        local_dir = provider.path(self._config_path.parent)
+        if provider.file_adapter is not None:
+            try:
+                digest = provider.file_adapter.digest(content)
+                self._apply_file_merge(unit, local_dir, content, sha, provider.file_adapter)
+                self._commit_unit_state(unit, sha, digest)
+                return True
+            except (OSError, ValueError, TypeError) as exc:
+                logger.warning(f"[ConfigSync] {unit} 合并失败: {exc}")
+                return False
         local_dir.mkdir(parents=True, exist_ok=True)
         remote_manifest = self._apply_dir_merge(unit, local_dir, content, provider.provider_id)
         if remote_manifest is None:
@@ -3030,7 +2939,7 @@ class ConfigSyncService(QObject):
 
     def mark_provider_dirty(self, provider_id: str) -> None:
         """标记某个 provider 内容待上传（插件数据变更时调用）。"""
-        if provider_id in self._ext_dirty or provider_id in _sync_content_providers:
+        if any(p.provider_id == provider_id and p.enabled for p in list_sync_content_providers()):
             self._ext_dirty[provider_id] = True
 
     def get_ext_remote_sha(self, provider_id: str) -> Optional[str]:
@@ -3086,11 +2995,10 @@ class ConfigSyncService(QObject):
         items: List[Tuple[str, Path]] = [
             ("app.config", self._config_path),
             ("user-custom", self._user_custom_path),
-            ("share_records", self._records_path),
         ]
-        for p in list_sync_content_providers():
-            if p.enabled and p.local_dir:
-                items.append((f"ext:{p.provider_id}", Path(p.local_dir)))
+        for p in self._providers_for_transfer():
+            if p.enabled:
+                items.append((f"ext:{p.provider_id}", p.path(self._config_path.parent)))
         return items
 
     def _unit_remote_paths(self) -> Dict[str, str]:
@@ -3098,22 +3006,35 @@ class ConfigSyncService(QObject):
         items: Dict[str, str] = {
             "app.config": REMOTE_PATH,
             "user-custom": USER_CUSTOM_REMOTE_PATH,
-            "share_records": REMOTE_RECORDS_PATH,
         }
-        for p in list_sync_content_providers():
+        for p in self._providers_for_transfer():
             if p.enabled:
                 items[f"ext:{p.provider_id}"] = p.remote_path
         return items
 
-    def _has_local_pending_changes(self) -> bool:
-        """本地是否有「尚未与远端一致」的内容改动"""
-        for unit, local_path in self._unit_local_paths():
-            if not local_path.exists():
-                continue
-            h = self._unit_content_hash(unit, local_path)
-            if h and h != self._content_hashes.get(unit):
-                return True
-        return False
+    def _pending_units(self):
+        for unit, path in self._unit_local_paths():
+            if path.exists():
+                digest = self._unit_content_hash(unit, path)
+                if digest and digest != self._content_hashes.get(unit):
+                    yield unit
+
+    def _mark_pending_uploads(self) -> bool:
+        pending = list(self._pending_units())
+        for unit in pending:
+            if unit == "app.config":
+                self._config_dirty = True
+            elif unit == "user-custom":
+                self._custom_dirty = True
+            else:
+                self._ext_dirty[unit.removeprefix("ext:")] = True
+        return bool(pending)
+
+    def _has_dirty_units(self) -> bool:
+        """Return whether a currently transferable unit needs an upload."""
+        if self._config_dirty or self._custom_dirty:
+            return True
+        return any(self._ext_dirty.get(provider.provider_id, False) for provider in self._providers_for_transfer())
 
     def _poll_remote_changes(self) -> None:
         """主线程定时器回调：满足条件时起后台线程做一次远端比对"""
@@ -3127,9 +3048,20 @@ class ConfigSyncService(QObject):
         t = threading.Thread(target=self._poll_worker, daemon=True)
         t.start()
 
+    def _remote_is_current(self, unit: str, sha: str) -> bool:
+        if sha != self._get_cached_remote_sha(unit):
+            return False
+        if unit.startswith("ext:file:"):
+            adapter = _file_adapter(unit)
+            return (self._config_path.parent / adapter.local_file).is_file() and (
+                self._sync_base_dir / adapter.base_name
+            ).is_file()
+        return True
+
     def _poll_worker(self) -> None:
         try:
-            if self._has_local_pending_changes():
+            if self._mark_pending_uploads():
+                self._schedule_upload_retry()
                 logger.debug("[ConfigSync] 本地有未同步改动，本轮跳过远端拉取（交由上传冲突合并处理）")
                 return
             shas = self._list_remote_dir_shas()
@@ -3138,20 +3070,26 @@ class ConfigSyncService(QObject):
             changed = [
                 unit
                 for unit, path in self._unit_remote_paths().items()
-                if shas.get(path) and shas.get(path) != self._get_cached_remote_sha(unit)
+                if shas.get(path) and not self._remote_is_current(unit, shas[path])
             ]
             if not changed:
                 return
             logger.info(f"[ConfigSync] 检测到云端更新: {changed}，开始合并下载")
-            self._do_download()
+            if self._do_download():
+                if self._state == "error":
+                    self._set_state("idle")
+                    self.syncDone.emit(True, "云同步已恢复")
+            else:
+                self._set_state("error")
+                self.syncDone.emit(False, "云同步下载未完成，下次轮询将重试")
         except Exception as e:
             logger.debug(f"[ConfigSync] 远端轮询异常: {e}")
         finally:
             self._poll_busy = False
 
     def _list_remote_dir_shas(self) -> Dict[str, str]:
-        """拿到 drifox/ 与 drifox/ext/ 下所有文件的 {path: sha}（两次请求，共用连接池）"""
-        remote_dirs = ("drifox", EXT_SYNC_REMOTE_ROOT)
+        """按已启用同步项的远端父目录查询 SHA，同目录共用一次请求。"""
+        remote_dirs = sorted({path.rpartition("/")[0] for path in self._unit_remote_paths().values()})
         out: Dict[str, str] = {}
         try:
             with httpx.Client(timeout=httpx.Timeout(15.0)) as client:
@@ -3178,6 +3116,14 @@ class ConfigSyncService(QObject):
         return out
 
     def _do_download(self) -> bool:
+        if not self._upload_lock.acquire(blocking=False):
+            return False
+        try:
+            return self._download_units()
+        finally:
+            self._upload_lock.release()
+
+    def _download_units(self) -> bool:
         """从远端下载配置和 user-custom 插件，覆盖本地（SHA 未变则跳过）"""
         # 准备读取用 token（不刷新，避免旋转本地 RT）
         if not self._prepare_read_token():
@@ -3218,7 +3164,7 @@ class ConfigSyncService(QObject):
 
             # ── 1. app.config：必须成功，否则整个下载失败 ──
             # app.config 是核心配置，下载失败意味着本地配置未同步，后续不允许上传覆盖远端。
-            # user-custom / share_records 依赖 app.config 的上下文，单独成功无意义。
+            # 其余同步项依赖 app.config 的上下文，单独成功无意义。
             try:
                 remote_config_sha = self._get_remote_file_sha(REMOTE_PATH)
                 if remote_config_sha and remote_config_sha == self._config_remote_sha:
@@ -3252,7 +3198,7 @@ class ConfigSyncService(QObject):
                     else:
                         ok = self._download_user_custom_merge()
                         if ok:
-                            logger.debug("[ConfigSync] user-custom 已解压恢复")
+                            logger.debug("[ConfigSync] user-custom 已恢复")
                             custom_downloaded = True
                         else:
                             logger.warning("[ConfigSync] user-custom 恢复失败")
@@ -3267,45 +3213,24 @@ class ConfigSyncService(QObject):
                 logger.error(f"[ConfigSync] user-custom 下载异常: {e}")
                 results.append(False)
 
-            # ── 3. share_records.json：独立下载 ──
-            try:
-                rc = self._check_remote_file(REMOTE_RECORDS_PATH)
-                if rc is True:
-                    remote_records_sha = self._get_remote_file_sha(REMOTE_RECORDS_PATH)
-                    if remote_records_sha and remote_records_sha == self._records_remote_sha:
-                        logger.debug("[ConfigSync] 远端 share_records 未变化，跳过下载")
-                        results.append(True)
-                    else:
-                        ok = self._download_share_records_merge()
-                        results.append(ok)
-                elif rc is None:
-                    logger.warning("[ConfigSync] 无法确认远端 share_records 状态，跳过")
-                    results.append(False)
-                else:
-                    # rc is False: 远端没有 share_records
-                    results.append(True)
-            except Exception as e:
-                logger.error(f"[ConfigSync] share_records 下载异常: {e}")
-                results.append(False)
-
-            # ── 4. 可注册同步内容（provider zip）：独立下载 ──
+            # ── 3. 下载插件同步内容 ──
             # 插件注册的业务目录（如 assistant_hub 助手信息/记忆），远端有则
             # 下载解压恢复；失败只影响该 provider，不否定 app.config 恢复。
-            for provider in list_sync_content_providers():
-                if not provider.enabled or not provider.local_dir:
+            for provider in self._providers_for_transfer():
+                if not provider.enabled:
                     continue
                 provider_id = provider.provider_id
                 try:
                     rc = self._check_remote_file(provider.remote_path)
                     if rc is True:
                         remote_ext_sha = self._get_remote_file_sha(provider.remote_path)
-                        if remote_ext_sha and remote_ext_sha == self._ext_remote_sha.get(provider_id):
+                        if remote_ext_sha and self._remote_is_current(f"ext:{provider_id}", remote_ext_sha):
                             logger.debug(f"[ConfigSync] 远端 {provider_id} 未变化，跳过下载")
                             results.append(True)
                         else:
                             ok = self._download_provider_merge(provider)
                             if ok:
-                                logger.debug(f"[ConfigSync] {provider_id} 已解压恢复")
+                                logger.debug(f"[ConfigSync] {provider_id} 已恢复")
                             else:
                                 logger.warning(f"[ConfigSync] {provider_id} 恢复失败")
                             results.append(ok)
@@ -3319,19 +3244,15 @@ class ConfigSyncService(QObject):
                     logger.error(f"[ConfigSync] {provider_id} 下载异常: {e}")
                     results.append(False)
 
-            # 清除下载本身触发的文件变更脏标记
-            self._config_dirty = False
-            self._custom_dirty = False
-            self._records_dirty = False
-            for pid in list(self._ext_dirty):
-                self._ext_dirty[pid] = False
-            logger.debug("[ConfigSync] 已清除下载触发的脏标记")
+            complete = all(results)
+            if complete and self._mark_pending_uploads():
+                self._schedule_upload_retry()
 
             # 本次拉取了新 app.config → 在所有下载（含 user-custom 解压落地）完成后，
             # 才在主线程统一重载 Settings + 注册主题。确保自定义主题先注册再恢复，
             # 避免 _reload_settings_on_main_thread 写 ui_theme_style 时被 OptionsValidator
             # 因主题未注册而静默重置为默认主题。load 完成后自动发射 syncDone。
-            if downloaded_config:
+            if downloaded_config and complete:
                 self._pending_sync_message = "配置与用户插件已从云端恢复"
             if custom_downloaded:
                 # 只有解开 user-custom 才可能产生插件变更：给随后的 Settings 重载
@@ -3343,8 +3264,7 @@ class ConfigSyncService(QObject):
                 # diff 短路（#4e）使 Settings 重载开销极小。
                 self._reloadSettings.emit()
 
-            # 任何一项结果就算部分成功，不因 user-custom 失败而否定 app.config 恢复
-            return any(results)
+            return complete
         except Exception as e:
             logger.error(f"[ConfigSync] 下载异常: {e}")
             return False
@@ -3386,8 +3306,6 @@ class ConfigSyncService(QObject):
                     self._config_remote_sha = remote_sha
                 elif label == "user-custom":
                     self._custom_remote_sha = remote_sha
-                elif label == "share_records":
-                    self._records_remote_sha = remote_sha
                 elif label.startswith("ext:"):
                     # ext:<provider_id> → 按 provider_id 记录
                     pid = label.split(":", 1)[1]
@@ -3501,29 +3419,38 @@ class ConfigSyncService(QObject):
         logger.info("[ConfigSync] app.config 已合并")
         return True
 
-    def _download_share_records_merge(self) -> bool:
-        """拉远端分享记录，按 id 与本地合并（本地优先，远端独有追加）。"""
-        content, sha = self._read_remote_bytes(REMOTE_RECORDS_PATH)
-        if content is None:
-            logger.error("[ConfigSync] share_records 下载失败")
-            return False
-        remote_list = _loads_json_list(content)
-        local_list = _loads_json_list(self._records_path.read_bytes()) if self._records_path.exists() else []
-        if remote_list is not None and local_list is not None:
-            merged = _merge_share_records(local_list, remote_list)
-            if merged is not None:
-                try:
-                    self._records_path.parent.mkdir(parents=True, exist_ok=True)
-                    self._records_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
-                except Exception as e:
-                    logger.warning(f"[ConfigSync] share_records 合并写盘失败: {e}")
-        if sha:
-            self._set_cached_remote_sha("share_records", sha)
-        self._content_hashes["share_records"] = fp.sha256_bytes(content)
-        self._save_sha_cache()
-        return True
+    def _apply_file_merge(
+        self, unit: str, local_path: Path, content: bytes, sha: Optional[str], adapter: SyncFileAdapter
+    ) -> None:
+        base_path = self._sync_base_dir / adapter.base_name
+        if base_path.exists():
+            base = base_path.read_bytes()
+        elif sha and sha == self._get_cached_remote_sha(unit):
+            base = content
+        else:
+            base = None
+        adapter.apply_remote(local_path, content, base)
+        _replace_bytes(base_path, content)
 
     # ── SHA 缓存持久化 ───────────────────────────────────
+
+    def _providers_for_transfer(self) -> List[SyncContentProvider]:
+        providers = list_sync_content_providers()
+        for provider in providers:
+            legacy_key = getattr(provider.file_adapter, "legacy_sha_key", None)
+            if not legacy_key:
+                continue
+            pid = provider.provider_id
+            old_unit = pid.removeprefix("file:")
+            unit = f"ext:{pid}"
+            if old_sha := self._legacy_file_shas.pop(legacy_key, None):
+                self._ext_remote_sha.setdefault(pid, old_sha)
+            if old_hash := self._content_hashes.pop(old_unit, None):
+                self._content_hashes.setdefault(unit, old_hash)
+            if old_unit in self._merge_bases:
+                self._merge_bases.add(unit)
+                self._merge_bases.discard(old_unit)
+        return providers
 
     def _load_sha_cache(self):
         """从磁盘加载持久化的同步状态（兼容 v1 旧格式）"""
@@ -3532,7 +3459,6 @@ class ConfigSyncService(QObject):
                 data = json.loads(self._sha_cache_path.read_text(encoding="utf-8"))
                 self._config_remote_sha = data.get("config_sha") or None
                 self._custom_remote_sha = data.get("custom_sha") or None
-                self._records_remote_sha = data.get("records_sha") or None
                 ext_data = data.get("ext_shas") or {}
                 if isinstance(ext_data, dict):
                     self._ext_remote_sha = {str(k): str(v) for k, v in ext_data.items() if v}
@@ -3544,6 +3470,12 @@ class ConfigSyncService(QObject):
                 bases = data.get("merge_bases") or []
                 if isinstance(bases, list):
                     self._merge_bases = {str(b) for b in bases if b}
+                # 插件可能晚于同步服务加载。保留未认领的旧缓存，直到插件参与传输。
+                self._legacy_file_shas = {
+                    k: v for k, v in data.items()
+                    if k.endswith("_sha") and k not in {"config_sha", "custom_sha"} and isinstance(v, str)
+                }
+                self._providers_for_transfer()
                 logger.debug(
                     f"[ConfigSync] 同步状态已加载: config={self._config_remote_sha[:12] if self._config_remote_sha else None}..."
                 )
@@ -3567,13 +3499,11 @@ class ConfigSyncService(QObject):
     def _save_sha_cache(self):
         """持久化当前远端 SHA + 内容指纹到磁盘"""
         try:
-            data = {}
+            data: dict = dict(self._legacy_file_shas)
             if self._config_remote_sha:
                 data["config_sha"] = self._config_remote_sha
             if self._custom_remote_sha:
                 data["custom_sha"] = self._custom_remote_sha
-            if self._records_remote_sha:
-                data["records_sha"] = self._records_remote_sha
             if self._ext_remote_sha:
                 data["ext_shas"] = dict(self._ext_remote_sha)
             if self._content_hashes:
@@ -3639,29 +3569,3 @@ def auto_enable_if_bound(svc=None) -> bool:
     except Exception as e:  # noqa: BLE001 — 同步启用失败绝不阻塞启动
         logger.warning(f"[ConfigSync] 启动链自动启用失败（非致命）: {e}")
         return False
-
-
-def _loads_json_list(raw: bytes) -> Optional[list]:
-    """把字节解析成 JSON 数组，失败返回 None"""
-    try:
-        data = json.loads(raw.decode("utf-8"))
-        return data if isinstance(data, list) else None
-    except Exception:
-        return None
-
-
-def _merge_share_records(local: list, remote: list) -> Optional[list]:
-    """分享记录按 id 合并：本地优先，远端独有追加（记录只增不减，不做删除传播）"""
-    seen = set()
-    out: list = []
-    for item in local:
-        rid = item.get("id") if isinstance(item, dict) else None
-        if rid is not None:
-            seen.add(rid)
-        out.append(item)
-    for item in remote:
-        rid = item.get("id") if isinstance(item, dict) else None
-        if rid is not None and rid in seen:
-            continue
-        out.append(item)
-    return out

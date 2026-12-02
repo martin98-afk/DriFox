@@ -93,7 +93,29 @@ def test_bundled_help_loads_index_and_selected_reference(monkeypatch):
             path = _ROOT / f"plugins/system-skills/skills/drifox-help/references/{topic}.md"
             assert page.success and page.content == path.read_text(encoding="utf-8")
             assert page.content not in index.content
-        for invalid in ("../SKILL.md", str(_ROOT / "AGENTS.md"), "missing.md", "test.py"):
-            assert not m._skill_impl({}, name="drifox-help", reference=invalid).success
+        # 空串是模型对可选参数的常见占位，等同未传，返回主正文
+        for blank in ("", "   "):
+            assert m._skill_impl({}, name="drifox-help", reference=blank).success
+        # 正文里写 references/x.md，模型照抄也要能读
+        prefixed = m._skill_impl({}, name="drifox-help", reference="references/mcp.md")
+        mcp_path = _ROOT / "plugins/system-skills/skills/drifox-help/references/mcp.md"
+        assert prefixed.success and prefixed.content == mcp_path.read_text(encoding="utf-8")
+        # 技能文件不只在 references/：根目录文件也要能读
+        root_page = m._skill_impl({}, name="drifox-help", reference="SKILL.md")
+        root_path = _ROOT / "plugins/system-skills/skills/drifox-help/SKILL.md"
+        assert root_page.success and root_page.content == root_path.read_text(encoding="utf-8")
+        for invalid in ("../SKILL.md", str(_ROOT / "AGENTS.md"), "missing.md", "nope.py"):
+            failed = m._skill_impl({}, name="drifox-help", reference=invalid)
+            assert not failed.success
+            assert "customization.md" in failed.error, "传错路径时须列出可用文件，便于模型自纠"
     finally:
         invalidate_skills_cache()
+
+def test_skill_preview_shows_reference_path():
+    """读技能内文件时卡片头要区分于纯粹加载技能正文。"""
+    assert m._preview_skill({"name": "ui-plugin-creator"}) == '加载技能 "ui-plugin-creator"'
+    assert m._preview_skill({"name": "ui-plugin-creator", "reference": "  "}) == '加载技能 "ui-plugin-creator"'
+    for ref in ("references/workflow.md", "assets/card_template.py"):
+        assert m._preview_skill({"name": "ui-plugin-creator", "reference": ref}) == (
+            f'加载技能 "ui-plugin-creator" · {ref}'
+        )

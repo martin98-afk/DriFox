@@ -82,7 +82,7 @@ DriFox 是一个桌面 AI 智能体工作台。它把「一支 AI 团队」装�
 
 **多平台网关** — 企业微信 / 钉钉 / Telegram / Discord / 飞书 / Slack / WhatsApp 平台框架，QQ 与微信机器人适配器见社区插件仓 [`drifox-plugins2`](https://github.com/martin98-afk/drifox-plugins2)，让 AI 团队在你常用的 IM 上随时响应。
 
-**云同步与更新** — Gitee OAuth 账号绑定：配置、插件、密钥密文自动备份与恢复，图床上传，分享记录云端管理，token 自动续期；应用自动检查更新，支持更新代理配置，可选接收 Beta 预览版。
+**云同步与更新** — Gitee OAuth 账号绑定：配置、插件、密钥密文自动备份与恢复，图床上传，分享记录云端管理，token 自动续期；应用自动检查更新，支持更新代理配置，可选接收 Beta 预览版。服务商删除会同步到其他设备。自定义插件和助手记忆按文件合并；两端修改同一文件时保留本机版本，对方版本留在数据目录的 `conflicts/` 下。分享记录插件订阅会话和项目的导出完成事件，自行生成历史记录、读取项目包摘要，并通过 Gitee 合并各设备的历史及删除操作。停用插件后仍可导出，已有历史保留，再次启用后恢复同步。应用重启后会补传离线改动，下载有项目失败时会提示并重试。
 
 ## 与 Claude Code / DeepSeek Harness 的核心差异
 
@@ -98,7 +98,7 @@ DriFox 是一个桌面 AI 智能体工作台。它把「一支 AI 团队」装�
 | **协作过程可视化** | ✅ **团队任务板**：共享任务清单 + 消息泳道，任务与邮件互相跳转 | ⚠️ CLI 任务列表，无泳道视图 | ❌ |
 | **团队模型** | 多页多实例 + 文件邮箱（原子 JSON 写） | `.claude/teams/<id>/inbox/`（`<teammate-message>` 注入） | Cordis plugin + `@deepseek-ai/dsh-tool-subagent*` |
 | **子智能体↔子智能体通信** | ✅ 邮件 peer-to-peer（leader 通过话术协议兜底） | ✅ sendMessage（agent↔agent 直发 + 广播） | ✅ continuable activation + `relay` form |
-| **可继续子智能体** | ❌ 一次性（leader 可用 P0 中断重派） | ⚠️ cold resume 支持 partial | ✅ continuable activation（FIFO inbox + cold-resume） |
+| **可继续子智能体** | ✅ 单子智能体支持跨轮追问、按轮分叉、检查点恢复 | ⚠️ cold resume 支持 partial | ✅ continuable activation（FIFO inbox + cold-resume） |
 | **打断机制** | ✅ **协议层 P0/P1/P2**（写在 agent prompt 里） | ⚠️ 平台 API `interrupt_agent` | ✅ 平台 API `SubagentRuntime.interrupt` |
 | **Agent Persona 隔离** | ✅ per-agent `prompt`/`description`/`color`/`temperature`/`model` | ✅ 子智能体独立 system prompt | ✅ `deployment.persona` 影子模板 |
 | **工具隔离** | ✅ per-agent `tools` 白名单 + `PermissionResolver` | ✅ `allowedTools` in `.claude/agents/*.md` | ✅ `toolFilter`（`tools.restrict()`） |
@@ -336,6 +336,11 @@ python main.py
 | **隐藏（hidden）** | compaction（压缩）、title（标题生成）|
 
 - **并行派发**（`subagent_para`）+ **DAG 工作流编排**（`/subagent_dag`，失败级联跳过）
+- **子线程**：打开任务的「子智能体会话」，可以追问、从当前轮分叉、暂停、恢复、停止或重试。升级前的任务仍可查看日志。新派发的任务同时返回 `task_ids` 和 `thread_ids`。前者标识某次执行，后者用于持续交谈。主对话创建分支后，可用复制到分支里的派发记录追问已结束的子任务。首次追问从分支历史中最后可见的子任务轮次创建独立子线程，原对话和新分支分别保留后续回答。
+- 主智能体可调用 `subagent_thread(action="send", thread_id=…, message="再检查调用方")`。执行中收到的消息按到达顺序在模型调用边界送达；完成后追问会从最新轮次继续。即使会话卡停在旧轮次，普通追问也会发给当前线程。`fork` 可指定历史 `turn_id`，分支复用该轮检查点，并继续使用原模型和工作目录。`history` 按事件序号分页，`status` 和 `wait` 可查询指定轮次。
+- 暂停或停止在模型请求和工具调用的边界生效。重启后，回到原会话用「恢复」从最近已保存的检查点继续；「重试」从本轮起点重新执行。工具对文件和外部系统的修改可能已经生效，恢复或重试前应核对。
+- 子智能体用 `send_parent(kind="report", message=…)` 汇报进展，用 `kind="question"` 提问并在本批工具结束后等待。父会话收到问题时，用 `subagent_thread(action="send", thread_id=…, question_id=…, message=…)` 定向回答。重启中断时可在原会话回答遗留问题；最后一个问题得到答复时自动从检查点恢复。若工作目录或模型配置已变化，可按返回的原因修正后重新恢复。
+- 完成结果、进展和问题写入派发会话的持久收件箱。回到原会话会自动补投，按事件 ID 在会话历史中确认。主智能体可用 `subagent_thread(action="wait", thread_ids=[…], after=cursor, timeout=10)` 等待任意一个线程的新事件；首次省略 `after`，之后传回上次返回的 `cursor`。
 - **per-agent 工具隔离**：YAML 中声明 `tools: { read: true, write: true, bash: false }`，`PermissionResolver` 按 agent 身份校验
 - **per-agent Persona**：`prompt` / `description` / `color` / `temperature` / `model` 均为 agent 身份独立配置
 - 插件可注册新 Agent（如助手中心的顾问人格、代码评审套件），与内置 Agent 同一机制
@@ -374,7 +379,7 @@ plugins/<功能插件>/        # 11 个内置功能插件
 | **文件** | read, write, edit, multi_edit, grep, list, glob, scan_repo, stage_files |
 | **终端** | bash, background_task |
 | **交互 / 技能 / MCP** | question, skill, manage_skill, mcp_manage, upload_file |
-| **子智能体 / 团队** | subagent_para, subagent_status, team_send_message, team_manage, team_task |
+| **子智能体 / 团队** | subagent_para, subagent_status, subagent_thread, team_send_message, team_manage, team_task |
 | **诊断** | get_diagnostics, lsp |
 | **任务与计划** | todowrite, todoread, update_handoff |
 | **定时** | timer |
@@ -406,7 +411,7 @@ Windows 上，`bash` 可直接运行 Git 和构建程序，管道与重定向采
 | **v0.5.x** | ✅ 已发 | 多团队并存（M1）、跨团队邮件放行、P0/P1/P2 协议、会话内容级恢复 |
 | **v0.6.x** | ✅ 已发 | 上下文 tier cascade、MCP OAuth、TLS 信任链、12 家服务商、工作台挤压折叠、消息级分支、助手中心双层记忆 |
 | **v0.7.x** | ✅ 已发（v0.7.7） | 团队任务板（共享任务清单 + 消息泳道）、系统消息输出插件、消息内联分组、插件按需加载、Windows 原生回复通知 |
-| **v0.8** | 📋 规划 | 可继续子智能体、委派深度限制（`max_depth`）、协作 interrupt（按 P0 协议优雅退出）、SessionEvent 可重放 timeline、meta-leader 模板 |
+| **v0.8** | 📋 规划 | 委派深度限制（`max_depth`）、协作 interrupt（按 P0 协议优雅退出）、SessionEvent 可重放 timeline、meta-leader 模板 |
 
 ---
 

@@ -132,7 +132,9 @@ def test_panel_svg_thumb_decodes(panel, tmp_path):
     )
     pix = panel._load_thumb(str(svg))
     assert pix is not None and not pix.isNull()
-    assert pix.width() <= _panel_mod._THUMB_W and pix.height() <= _panel_mod._THUMB_H
+    dpr = pix.devicePixelRatio()
+    assert pix.width() == round(_panel_mod._THUMB_W * dpr)
+    assert pix.height() == round(_panel_mod._THUMB_H * dpr)
 
 def test_panel_load_thumb_supports_strip_sizes(panel, tmp_path):
     """折叠方格 64×64：解码不越界（方向 C 统一方格）"""

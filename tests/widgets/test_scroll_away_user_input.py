@@ -203,13 +203,14 @@ def test_wire_user_scroll_input_registers_forward_hook(monkeypatch):
     import app.main_widget as mw
 
     registered = []
-    monkeypatch.setattr(mw, "set_wheel_input_hook", lambda area, hook: registered.append((area, hook)))
+    monkeypatch.setattr(mw, "set_wheel_input_hook", lambda area, hook, *, with_event: registered.append((area, hook, with_event)))
     win = _make_win()
     win._wire_user_scroll_input()
     assert len(registered) == 1, "聊天滚动区必须登记一次输入回调"
-    area, hook = registered[0]
+    area, hook, with_event = registered[0]
     assert area is win.chat_scroll_area
-    assert hook == win._mark_user_scroll_input
+    assert hook == win._mark_chat_wheel_input
+    assert with_event
 
 
 # ─── 5. 端到端：后台被 Qt 重排 → 切回必须自动置底 ───────────────

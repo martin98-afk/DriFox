@@ -894,6 +894,23 @@ class OpenAIChatWorker(QThread):
         ``session_messages_target`` 保留调用点已有的额外目标（兼容旧签名），
         按对象身份去重：既有调用点把 API 列表当 session 目标传，不去重会双写。
         """
+        if any("_delivery_session_id" in m for m in msgs):
+            existing = {
+                m.get("_turn_id")
+                for m in (getattr(self, "_live_session_messages", None) or self.messages)
+                if m.get("role") == "user"
+            }
+            accepted = []
+            for msg in msgs:
+                if "_delivery_session_id" in msg:
+                    if msg["_delivery_session_id"] != self.session_id or msg["_turn_id"] in existing:
+                        continue
+                    existing.add(msg["_turn_id"])
+                    msg = {k: v for k, v in msg.items() if k != "_delivery_session_id"}
+                accepted.append(msg)
+            msgs = accepted
+            if not msgs:
+                return
         self._append_to_api_cache(msgs)
         targets = [
             getattr(self, "_live_messages", None),

@@ -55,7 +55,6 @@ class TemplateManager:
 
     def __init__(self):
         self._system_dir = self._resolve_system_templates_dir()
-        self._system_dir.mkdir(parents=True, exist_ok=True)
 
     # ── 单例 ─────────────────────────────────────────
 
@@ -148,7 +147,7 @@ class TemplateManager:
             pm = PluginManager.get_instance()
             if not pm.is_initialized() or not pm.has_plugin(plugin_name):
                 return True
-            return pm.is_component_enabled(plugin_name, "team_templates")
+            return pm.is_enabled(plugin_name) and pm.is_component_enabled(plugin_name, "team_templates")
         except Exception:
             return True
 
@@ -177,12 +176,19 @@ class TemplateManager:
         if user_dir and user_dir.exists() and self._source_enabled("user-custom"):
             sources.append((user_dir, self.SOURCE_USER, "user-custom"))
 
+        from app.plugins.managers.plugin_manager import PluginManager
+
+        system_dir = None
         for plugin_name, plugin_dir in self._get_plugin_template_dirs_named():
-            if plugin_dir.exists():
+            if plugin_dir == self._system_dir:
+                system_dir = plugin_dir
+            elif plugin_dir != user_dir and plugin_dir.exists():
                 sources.append((plugin_dir, self.SOURCE_PLUGIN, plugin_name))
 
-        if self._system_dir.exists() and self._source_enabled("system-team-templates"):
-            sources.append((self._system_dir, self.SOURCE_SYSTEM, "system-team-templates"))
+        if not PluginManager.get_instance().is_initialized():
+            system_dir = self._system_dir
+        if system_dir and system_dir.exists():
+            sources.append((system_dir, self.SOURCE_SYSTEM, "system-team-templates"))
 
         return sources
 

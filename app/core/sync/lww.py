@@ -48,6 +48,8 @@ class LamportClock:
         self._t = int(start or 0)
 
     def observe(self, other: object) -> None:
+        if not isinstance(other, (int, float, str)):
+            return
         try:
             self._t = max(self._t, int(other or 0))
         except (TypeError, ValueError):
@@ -66,8 +68,11 @@ def entry_ts(entry: Entry | None) -> int:
     """条目时间戳（缺失/非法返回 0 或 -1，供合并与取值共用）。"""
     if not isinstance(entry, dict):
         return -1
+    value = entry.get("t")
+    if not isinstance(value, (int, float, str)):
+        return 0
     try:
-        return int(entry.get("t") or 0)
+        return int(value or 0)
     except (TypeError, ValueError):
         return 0
 
@@ -297,7 +302,11 @@ def _merge_collection(
     _group, _, _name = path.rpartition(".")
     for ek in order:
         epath = f"{path}.{ek}"
-        if base_cfg is not None:
+        if (
+            base_cfg is not None
+            and not _is_tombstone(local_entries.get(epath))
+            and not _is_tombstone(remote_entries.get(epath))
+        ):
             tri = _three_way_pick(
                 l_items.get(ek, _MISSING),
                 r_items.get(ek, _MISSING),
@@ -400,7 +409,11 @@ def merge_config_lww(
                 )
                 g_out[name] = value
                 continue
-            if base_cfg is not None:
+            if (
+                base_cfg is not None
+                and not _is_tombstone(local_entries.get(path))
+                and not _is_tombstone(remote_entries.get(path))
+            ):
                 tri = _three_way_pick(
                     lg.get(name, _MISSING),
                     rg.get(name, _MISSING),

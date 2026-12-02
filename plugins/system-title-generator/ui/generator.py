@@ -127,7 +127,7 @@ class _TitleController:
 
         控制器在插件加载时建池，host 被固化进各能力闭包；用户重建窗口 / 新开
         标签后旧 host 已销毁（C++ 对象已删），池里的 model.complete 会拿不到
-        模型配置而静默返回空串，标题就回退成首条消息前 15 字。
+        模型配置而静默返回空串，标题就回退成首条消息前 30 字。
         """
         try:
             from app.plugins.capabilities.resolve import pool_for

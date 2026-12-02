@@ -70,7 +70,7 @@ def _subagent_forbidden_tools() -> set:
         }
     except Exception:
         # registry 不可用：回退旧集合（保持过滤语义不失效）
-        return {"question", "subagent_para", "subagent_status"}
+        return {"question", "subagent_para", "subagent_status", "subagent_thread"}
 
 
 @dataclass
@@ -1002,6 +1002,8 @@ class AgentManager:
             # 团队专用工具：仅团队成员可见。顺序必须在 denied 之前——白名单语义下
             # P({}, {}, {"read": True}).resolve("team_manage") == "deny"，先判 denied
             # 会把团队工具误裁掉。
+            if tool_name == "send_parent" and not is_subagent_call:
+                continue
             if tool_name in team_only_norm:
                 if is_in_team:
                     filtered_tools.append(tool)

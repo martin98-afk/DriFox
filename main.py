@@ -9,6 +9,9 @@ import sys
 import time
 import warnings
 
+# Loguru 创建默认 stderr 输出时即读取此设置。异常栈局部变量可能含模型凭据。
+os.environ["LOGURU_DIAGNOSE"] = "NO"
+
 # ========== 启动分段打点：stderr 直写通道（P3）==========
 # 盲区补偿：loguru 在 setup_logging（壳显示后才执行，见 _setup_early_forensics）
 # 之前未初始化，壳前段（顶层巨型 import / 兼容补丁 / 异常钩子安装）无日志可落。
@@ -471,6 +474,13 @@ def main():
     from app.utils.click_focus_guard import install_guard as _install_click_focus_guard
 
     _install_click_focus_guard(app)
+    # 🪟 MaskDialog 关闭兜底：qfluentwidgets 的 done() 把真正的关闭推迟到淡出
+    # 动画 finished；effect 被替换或 done 被重入打断时该信号永不发射，QDialog.done
+    # 不执行 → exec_ 不返回、窗口保持模态，表现为「按钮点不动、遮罩也点不掉」。
+    # 兜底保证 400ms 内一定收尾。详见 app/utils/mask_dialog_guard.py。
+    from app.utils.mask_dialog_guard import install_guard as _install_mask_dialog_guard
+
+    _install_mask_dialog_guard()
 
     # [T24] openai 资源预导入**不**在此处启动：预热线程会与主线程随后的
     # main_widget 级联 import 争 Python import 锁，实测拖慢主线程 26%

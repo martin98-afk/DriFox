@@ -18,8 +18,8 @@ from PyQt5.QtCore import (
     pyqtBoundSignal,
     pyqtSignal,
 )
-from PyQt5.QtGui import QColor, QCursor, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap
-from PyQt5.QtWidgets import QAbstractButton, QAbstractScrollArea, QApplication, QWidget
+from PyQt5.QtGui import QColor, QCursor, QFontMetrics, QGuiApplication, QPainter, QPainterPath, QPen, QPixmap, QRegion
+from PyQt5.QtWidgets import QAbstractButton, QAbstractScrollArea, QApplication, QDialog, QWidget
 
 from app.utils.color_parse import parse_color
 from app.utils.design_tokens import Colors
@@ -104,24 +104,46 @@ class _Rail(_Surface):
         slot = min(self.nav.count_visible() - 1, max(0, (pos.y() - _PAD) // _PITCH))
         return self.nav.row_for_slot(slot)
 
-    def _point(self, pos):
+    def _cursor_position(self):
+        """当前真实光标位置；测试可替换为合成事件的坐标。"""
+        return self.nav._cursor_position()
+
+    def _point(self, pos, *, source="move"):
         nav = self.nav
-        if not nav.rows:
+        if not nav.rows or not self.rect().contains(pos):
             return
         nav.keyboard = False
         nav.select(self.row_at(pos))
         if not nav.opened and not nav.enter_timer.isActive():
+            logger.debug(
+                f"[EdgeNavigator] hover source={source} pos={pos.x()},{pos.y()} "
+                f"cursor={self._cursor_position().x()},{self._cursor_position().y()} "
+                f"rail={self.mapToGlobal(QPoint()).x()},{self.mapToGlobal(QPoint()).y()} "
+                f"{self.width()}x{self.height()}"
+            )
             nav.enter_timer.start()
 
     def enterEvent(self, a0):
+        # 手动展开只认真实鼠标移动：切标签页/窗口提升时浮层在静止光标下重新
+        # 显示，AppKit 会补发进入事件，光标位置在条内但用户根本没要悬停。
         super().enterEvent(a0)
-        self._point(self.mapFromGlobal(QCursor.pos()))
 
     def mouseMoveEvent(self, a0):
         if a0 is None:
             return
         event = a0
-        self._point(event.pos())
+        pos = event.pos()
+        cursor = self._cursor_position()
+        # 切标签页/窗口提升时 AppKit 会给浮层补发过期的移动事件，坐标并不在
+        # 真实光标处（半屏外也能收到）。对不上就丢弃，只认真实指针移动。
+        if (self.mapToGlobal(pos) - cursor).manhattanLength() > 1:
+            return
+        # 光标位置未变也说明事件是补发的：真移动必然产生位移。
+        last = self.nav._last_cursor
+        if last is not None and (cursor - last).manhattanLength() <= 1:
+            return
+        self.nav._last_cursor = QPoint(cursor)
+        self._point(pos, source="move")
 
     def mousePressEvent(self, a0):
         if a0 is None:
@@ -321,6 +343,7 @@ class EdgeNavigator(QWidget):
         self.progress = self.lens = self.wheel_remainder = 0.0
         self.opened = self.keyboard = False
         self.surface = self.preview = None
+        self._last_cursor = QCursor.pos()
         self.bookmarks = set()
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAccessibleName(accessible_name)
@@ -328,9 +351,16 @@ class EdgeNavigator(QWidget):
         self.resize(1, 1)
         self.enter_timer = self._delay_timer(65)
         self.leave_timer = self._delay_timer(150)
-        # 遮挡解除未必伴随激活/焦点事件（真窗探针：dialog.close() 后
-        # activeWindow 可为 None），隐藏期间靠它把浮层拉回来。
+        # macOS 子窗口之间移动时 leave 事件可能丢失，悬停展开期间靠轮询兜底。
+        self.pointer_timer = self._delay_timer(150)
+        self.pointer_timer.setSingleShot(False)
+        self.pointer_timer.timeout.connect(self._check_pointer)
+        # 通知滑入、移走未必引起焦点变化；仅在本会话显示刻度期间检查弹层。
+        self._popup_region = QRegion()
+        self._layout_timer = self._delay_timer(0)
+        self._layout_timer.timeout.connect(self._sync)
         self.occlusion_timer = self._delay_timer(300)
+        self.occlusion_timer.setSingleShot(False)
         self.occlusion_timer.timeout.connect(self._recheck_occlusion)
         self.enter_timer.timeout.connect(self.expand)
         self.leave_timer.timeout.connect(self._leave)
@@ -343,6 +373,9 @@ class EdgeNavigator(QWidget):
         self.track.setEasingCurve(QEasingCurve.OutCubic)
         self.track.valueChanged.connect(self._track_frame)
         self._ancestors = []
+        # macOS 原生拖动循环内由 AppKit 带着子窗口移动，Qt 不再逐帧重定位。
+        self._mac_layers = {}
+        self._mac_overlay = bool(native_overlay) and QGuiApplication.platformName() == "cocoa"
         self._watch_ancestors()
         self.refresh_style()
         self.hide()
@@ -504,80 +537,128 @@ class EdgeNavigator(QWidget):
                 self.lens = target
         self._sync()
 
-    def _occluded(self):
-        """应用内是否有盖在本窗口之上的对话框（模态或非模态）。
+    def _visible_popup_region(self) -> QRegion:
+        """收集实际弹层的屏幕范围，供侧栏动画复用。"""
+        from qfluentwidgets import InfoBar
 
-        浮层是 owned 的 ``Qt.WindowType.Tool`` 原生窗口，z-order 恒在 owner 之上：
-        owner 自己弹出对话框时，不主动 hide 就会压在弹窗上面。
-        只认 ``Qt.WindowType.Dialog``：下拉 popup、Qt.WindowType.Tool 提示浮层、仍属主窗口的
-        WebEngine 子窗口都不算弹窗，不能因此隐藏刻度。
-        应用整体失焦（activeWindow() 为 None）也不在此列，浮层随 owner
-        一起被其他应用遮挡。
-        """
-        app = QApplication.instance()
-        if not isinstance(app, QApplication):
-            return False
-        active = app.activeWindow()
-        if active is None or active is self.window():
-            return False
-        return bool(active.windowFlags() & Qt.WindowType.Dialog)
+        owner = self.window()
+        region = QRegion()
+        for parent in self._ancestors:
+            # InfoBar 与遮罩对话框是窗口内控件，通常直接挂在主窗或会话页上。
+            for widget in parent.findChildren((InfoBar, QDialog), options=Qt.FindChildOption.FindDirectChildrenOnly):
+                if widget.isVisible() and not widget.isWindow():
+                    region |= QRegion(QRect(widget.mapToGlobal(QPoint()), widget.size()))
+
+        active = (QApplication.activeModalWidget(), QApplication.activePopupWidget(), QApplication.activeWindow())
+        for popup in QApplication.topLevelWidgets():
+            kind = popup.windowType()
+            if not popup.isVisible() or popup in (owner, self.surface, self.preview):
+                continue
+            if kind not in (Qt.WindowType.Dialog, Qt.WindowType.Popup, Qt.WindowType.ToolTip) and not (
+                kind == Qt.WindowType.Tool and popup in active
+            ):
+                continue
+            parent = popup.parentWidget()
+            if popup in active or (parent is not None and parent.window() is owner):
+                region |= QRegion(popup.frameGeometry())
+        return region
 
     def _on_app_focus_changed(self, _old, _new):
-        """对话框关闭未必让主窗口收到 WindowActivate（真窗探针实测
-        activeWindow 可为 None），焦点落回本窗口时补一次同步，避免刻度
-        停在隐藏态等用户再挪鼠标。
-        """
-        if self.surface is None or not self.surface.isHidden() or self._occluded():
-            return
-        self._sync()
+        if self.occlusion_timer.isActive():
+            self._recheck_occlusion()
 
     def _recheck_occlusion(self):
-        """遮挡轮询：弹窗关闭后无激活事件时也能恢复刻度。"""
-        self._sync()
+        region = self._visible_popup_region()
+        if region != self._popup_region:
+            self._popup_region = region
+            self._sync()
+
+    def _rail_origin(self, height):
+        if self.native_overlay:
+            x = self.panel.mapToGlobal(QPoint()).x()
+            y = self.viewport.mapToGlobal(QPoint()).y()
+            origin = QPoint(x, y)
+        else:
+            origin = self.viewport.mapTo(self.layer_parent, QPoint())
+        return origin + QPoint(0, (self.viewport.height() - height) // 2)
+
+    def _set_layer_visible(self, widget, visible):
+        widget.setVisible(visible)
+        if not self._mac_overlay:
+            return
+        # AppKit 挂接子窗口时会将它显示出来，刻度和预览必须各自按显隐挂接。
+        try:
+            if not visible:
+                layer = self._mac_layers.pop(widget, None)
+                if layer is not None and (owner := layer.parentWindow()) is not None:
+                    owner.removeChildWindow_(layer)
+                return
+            if widget in self._mac_layers:
+                return
+            from AppKit import NSWindowAbove
+            from qframelesswindow.utils.mac_utils import getNSWindow
+
+            owner = getNSWindow(self.window().winId())
+            layer = getNSWindow(widget.winId())
+            if owner is not None and layer is not None:
+                if layer.parentWindow() != owner:
+                    owner.addChildWindow_ordered_(layer, NSWindowAbove)
+                self._mac_layers[widget] = layer
+        except Exception:
+            logger.warning("[EdgeNavigator] macOS 子窗口显隐同步失败", exc_info=True)
+
+    def move_native_layers(self, offset: QPoint) -> None:
+        # 拖动只移动当前可见的窗口，避免在系统移动循环内刷新预览内容或改变显隐。
+        if not self.native_overlay or self.surface is None or not self.surface.isVisible():
+            return
+        self.surface.move(self._rail_origin(self.surface.height()) + offset)
+        if self.preview is not None and self.preview.isVisible():
+            self._move_preview()
 
     def _sync(self):
         if self.surface is None or self.preview is None:
             return
+        # macOS 拖动循环内 AppKit 已同步移动子窗口；此时 Qt 的全局坐标可能滞后，
+        # 重定位会把刻度拉回旧位置，等拖动结束后的防抖 _sync 再校正。
+        if self._mac_layers:
+            from app.utils import window_drag_state as _wds
+
+            if _wds.any_window_dragging:
+                return
         window = self.window()
-        if not self.isVisible() or not self.rows or window is None or window.isMinimized():
+        self._layout_timer.stop()
+        if not self.isVisible() or not self.rows or window is None or not window.isVisible() or window.isMinimized():
             self.occlusion_timer.stop()
-            self.surface.hide()
-            self.preview.hide()
+            self._popup_region = QRegion()
+            self._set_layer_visible(self.surface, False)
+            self._set_layer_visible(self.preview, False)
             return
-        # 遮挡时也要算完几何：判据可能因弹窗/应用切换短暂成立，恢复那一刻
-        # 必须立即可用，不能把尺寸与内容留在上一次的状态。
-        occluded = self.native_overlay and self._occluded()
+        if self.native_overlay and not self.occlusion_timer.isActive():
+            self._popup_region = self._visible_popup_region()
+            self.occlusion_timer.start()
         bounds = self.viewport.rect()
         height = min(bounds.height(), 2 * _PAD + self.count_visible() * _PITCH)
-        if self.native_overlay:
-            origin = self.viewport.mapToGlobal(QPoint())
-            left = self.panel.mapToGlobal(QPoint()).x() - origin.x()
-        else:
-            origin = self.viewport.mapTo(self.layer_parent, QPoint())
-            left = 0
-        top = (bounds.height() - height) // 2
+        origin = self._rail_origin(height)
+        left = origin.x() - self.viewport.mapToGlobal(QPoint()).x() if self.native_overlay else 0
         # 只使用面板已有留白；窄屏热区收为细条，悬停后在原位浮出。
         idle_width = min(_RAIL_WIDTH, max(12, -left))
         width = min(bounds.width(), round(idle_width + (_RAIL_WIDTH - idle_width) * self.progress))
-        self.surface.setGeometry(origin.x() + left, origin.y() + top, width, height)
-        if occluded:
-            self.surface.hide()
-            if not self.occlusion_timer.isActive():
-                self.occlusion_timer.start()
+        self.surface.setGeometry(origin.x(), origin.y(), width, height)
+        if self._popup_region.intersects(self.surface.geometry()):
+            self._set_layer_visible(self.surface, False)
         else:
-            self.occlusion_timer.stop()
-            self.surface.show()
+            self._set_layer_visible(self.surface, True)
             self.surface.update()
         width = min(374, bounds.width() - left - _RAIL_WIDTH)
         if self.progress <= 0 or width < 84 or bounds.height() < 58:
-            self.preview.hide()
+            self._set_layer_visible(self.preview, False)
             return
         self.preview.prepare(self.rows[self.current], width, bounds.height())
         self._move_preview()
-        if occluded:
-            self.preview.hide()
+        if self._popup_region.intersects(self.preview.geometry()):
+            self._set_layer_visible(self.preview, False)
             return
-        self.preview.show()
+        self._set_layer_visible(self.preview, True)
         self.preview.update()
         self.preview.bookmark.update()
 
@@ -620,16 +701,35 @@ class EdgeNavigator(QWidget):
         self.anim.start()
 
     def expand(self, keyboard=False):
-        if self.rows and self.isVisible():
+        window = self.window()
+        if self.rows and self.isVisible() and window is not None and not window.isMinimized():
             self.keyboard = keyboard
             self.leave_timer.stop()
             if not self.opened:
+                # 最后一道闸：非键盘展开时，真实光标必须落在刻度条或预览卡上。
+                # 切标签页/窗口提升会让 AppKit 补发伪造的进入或移动事件，仅靠
+                # 事件坐标会半屏外弹出预览。
+                if not keyboard and not self._pointer_over_layers():
+                    logger.debug(
+                        f"[EdgeNavigator] expand rejected cursor={self._cursor_position().x()},{self._cursor_position().y()} "
+                        f"rail={self.surface.mapToGlobal(QPoint()).x()},{self.surface.mapToGlobal(QPoint()).y()} "
+                        f"{self.surface.width()}x{self.surface.height()}"
+                    )
+                    return
                 self.opened = True
+                logger.debug(
+                    f"[EdgeNavigator] expand keyboard={keyboard} "
+                    f"cursor={self._cursor_position().x()},{self._cursor_position().y()} "
+                    f"rail={self.surface.mapToGlobal(QPoint()).x()},{self.surface.mapToGlobal(QPoint()).y()} "
+                    f"{self.surface.width()}x{self.surface.height()} active={self.window() is not None and self.window().isActiveWindow()}"
+                )
+                self.pointer_timer.start()
                 self._slide(1.0)
 
     def collapse(self, immediate=False):
         self.enter_timer.stop()
         self.leave_timer.stop()
+        self.pointer_timer.stop()
         self.keyboard = False
         self.opened = False
         if immediate:
@@ -639,14 +739,28 @@ class EdgeNavigator(QWidget):
         elif self.progress or self.anim.state() == QAbstractAnimation.State.Running:
             self._slide(0.0)
 
+    def _check_pointer(self):
+        # 鼠标移开的最后一手：不依赖浮层收到 leave 事件（macOS 原生拖拽/
+        # 子窗口切换会丢），直接看处理时刻光标是否还在条或预览卡上。
+        if not self.opened or self.keyboard:
+            return
+        self._leave()
+
+    def _cursor_position(self):
+        """当前真实光标位置；测试可替换成合成事件坐标。"""
+        return QCursor.pos()
+
+    def _pointer_over_layers(self):
+        cursor = self._cursor_position()
+        return any(
+            w and w.isVisible() and QRect(w.mapToGlobal(QPoint()), w.size()).contains(cursor)
+            for w in (self.surface, self.preview)
+        )
+
     def _leave(self):
         # ⚠️ geometry() 是父窗口坐标，QCursor.pos() 是全局坐标：两者直接比较时
         # 只有主窗口恰好在屏幕 (0,0) 才成立，其余情况恒判「在外部」而提前收起。
-        cursor = QCursor.pos()
-        if not any(
-            w and w.isVisible() and QRect(w.mapToGlobal(QPoint()), w.size()).contains(cursor)
-            for w in (self.surface, self.preview)
-        ):
+        if not self._pointer_over_layers():
             self.collapse()
 
     def choose(self, idx):
@@ -696,8 +810,8 @@ class EdgeNavigator(QWidget):
     def hideEvent(self, a0):
         self.collapse(immediate=True)
         if self.surface and self.preview:
-            self.preview.hide()
-            self.surface.hide()
+            self._set_layer_visible(self.preview, False)
+            self._set_layer_visible(self.surface, False)
 
     def eventFilter(self, a0, a1):
         if a1 is None:
@@ -706,22 +820,35 @@ class EdgeNavigator(QWidget):
         typ = event.type()
         if typ in (QEvent.Type.WindowActivate, QEvent.Type.WindowDeactivate) and obj is self.window():
             # 弹窗抢到激活 → 收起；弹窗关闭/主窗口重新激活 → 恢复刻度。
-            self._sync()
-        if typ in (QEvent.Type.Resize, QEvent.Type.Move, QEvent.Type.WindowStateChange, QEvent.Type.Show):
-            if typ == QEvent.Type.Resize and obj is self.viewport:
-                self._sync_lens()
+            if self.occlusion_timer.isActive():
+                self._recheck_occlusion()
+        if typ == QEvent.Type.WindowStateChange and isinstance(obj, QWidget) and obj.isMinimized():
+            self.collapse(immediate=True)
+        elif typ in (QEvent.Type.Resize, QEvent.Type.Move):
+            if self.isVisible() and self.rows:
+                if typ == QEvent.Type.Resize and obj is self.viewport:
+                    self._sync_lens()
+                # 分隔条移动会同时调整多层祖先，定位只需读取本轮最终几何。
+                # macOS 拖动窗口时 AppKit 已同步移动子窗口，拖动中不逐帧重定位，
+                # 停下后再做一次几何校正。
+                if typ == QEvent.Type.Move and self._mac_layers and isinstance(obj, QWidget) and obj.isWindow():
+                    self._layout_timer.start(120)
+                else:
+                    self._layout_timer.start(0)
+        elif typ in (QEvent.Type.WindowStateChange, QEvent.Type.Show):
             self._sync()
         elif typ == QEvent.Type.ParentChange:
             self._watch_ancestors()
             parent = self.window() if self.native_overlay else self.layer_parent
             if self.surface and self.preview and self.surface.parentWidget() is not parent:
                 for layer in (self.surface, self.preview):
+                    self._set_layer_visible(layer, False)
                     if self.native_overlay:
                         layer.setParent(parent, _WINDOW_FLAGS)
                     else:
                         layer.setParent(parent)
             self._sync()
         elif typ == QEvent.Type.Hide and self.surface and self.preview:
-            self.preview.hide()
-            self.surface.hide()
+            self._set_layer_visible(self.preview, False)
+            self._set_layer_visible(self.surface, False)
         return False

@@ -21,6 +21,7 @@ from loguru import logger
 from PyQt5.QtCore import QObject, QTimer
 
 from .manager_module import load_manager_module
+from .thread_store import AgentThreadStore
 
 SERVICE_KEY = "subagent"
 _PLUGIN_NAME = "system-subagent"
@@ -110,7 +111,7 @@ class SubAgentHost(QObject):
     def stop(self) -> None:
         self._heartbeat.stop()
         for binding in list(self._bindings.values()):
-            self._teardown(binding)
+            self._teardown(binding, reason="子智能体插件已卸载或重载")
         self._bindings.clear()
 
     # ── 窗口发现 ──
@@ -128,6 +129,10 @@ class SubAgentHost(QObject):
                 seen.add(window_id)
                 binding = self._bindings.get(window_id)
                 if binding is not None and binding.main_widget is mw:
+                    try:
+                        binding.manager.deliver_parent_events()
+                    except Exception as exc:
+                        logger.warning(f"[system-subagent] 窗口 {window_id} 父会话通知暂缓投递: {exc}")
                     continue
                 if binding is not None:
                     self._teardown(binding)
@@ -165,6 +170,8 @@ class SubAgentHost(QObject):
                 store.import_legacy()
                 self._legacy_imported = True
             manager.set_task_store(store)
+            if "storage.db" in pool and pool["storage.db"] is not None:
+                manager.thread_store = AgentThreadStore(pool["storage.db"], module.SubAgentExecutor.process_id)
             if "session.read" in pool:
                 read = pool["session.read"]
                 manager.set_history_getter(lambda: list(read().get("messages") or []))
@@ -198,7 +205,7 @@ class SubAgentHost(QObject):
             )
         logger.info(f"[system-subagent] 窗口 {window_id} 子智能体管理器已就绪")
 
-    def _teardown(self, binding: Optional[_WindowBinding]) -> None:
+    def _teardown(self, binding: Optional[_WindowBinding], reason="Task cancelled: window closed") -> None:
         if binding is None:
             return
         for signal, slot in binding.connections:
@@ -208,7 +215,7 @@ class SubAgentHost(QObject):
                 pass
         binding.connections.clear()
         try:
-            binding.manager.cancel_all()
+            binding.manager.cancel_all(reason)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[system-subagent] 取消窗口 {binding.window_id} 任务失败: {e}")
         if self._services is not None:

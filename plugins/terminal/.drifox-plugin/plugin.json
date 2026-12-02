@@ -1,4 +1,8 @@
 {
+    "icon": {
+        "light": "icon.svg",
+        "dark": "icon_dark.svg"
+    },
     "name": "terminal",
     "display_name": {
         "zh": "终端"

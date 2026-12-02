@@ -1,7 +1,8 @@
+import pytest
 from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt
 from PyQt5.QtGui import QMouseEvent, QWheelEvent
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QScrollArea, QWidget
+from PyQt5.QtWidgets import QScrollArea, QTabWidget, QWidget
 
 from app.utils import app_state
 from app.widgets.question_edge_navigator import QuestionEdgeNavigator, QuestionPreview, question_previews
@@ -40,6 +41,31 @@ def test_navigation_keeps_chat_geometry_and_browses_all_rows(qapp):
     assert not edge.surface.isVisible()
 
 
+def test_native_rail_yields_to_overlapping_notification(qapp, qtbot):
+    from qfluentwidgets import InfoBar, InfoBarPosition
+
+    viewport = QWidget()
+    qtbot.addWidget(viewport)
+    viewport.resize(640, 480)
+    viewport.show()
+    edge = QuestionEdgeNavigator(viewport)
+    edge.set_questions([QuestionPreview("问题", "q")], "notice")
+    edge.expand(keyboard=True)
+    edge.anim.setCurrentTime(edge.anim.duration())
+    notice = InfoBar.info("提示", "操作结果", duration=-1, position=InfoBarPosition.NONE, parent=viewport)
+    notice.move(viewport.mapFromGlobal(edge.preview.geometry().topLeft()))
+    qtbot.waitUntil(lambda: edge.preview.isHidden() and edge.surface.isVisible())
+    notice.move(viewport.mapFromGlobal(edge.surface.geometry().topLeft()))
+    qtbot.waitUntil(edge.surface.isHidden)
+    notice.close()
+    # InfoBar 的 closeEvent 调用 deleteLater，测试中显式派发本轮延迟删除。
+    qapp.sendPostedEvents(notice, QEvent.DeferredDelete)
+    qtbot.waitUntil(edge.surface.isVisible)
+    edge.expand(keyboard=True)
+    edge.anim.setCurrentTime(edge.anim.duration())
+    qtbot.waitUntil(edge.preview.isVisible)
+
+
 def test_session_switch_cancels_slide_and_empty_hides_rail(qapp):
     viewport = QWidget()
     viewport.resize(640, 480)
@@ -60,6 +86,38 @@ def test_session_switch_cancels_slide_and_empty_hides_rail(qapp):
     viewport.close()
 
 
+def test_cocoa_tab_switch_keeps_native_preview_hidden(qapp, qtbot):
+    if qapp.platformName() != "cocoa":
+        pytest.skip("检查 macOS 原生预览窗口")
+    from qframelesswindow.utils.mac_utils import getNSWindow
+
+    tabs = QTabWidget()
+    qtbot.addWidget(tabs)
+    viewport = QWidget()
+    tabs.addTab(viewport, "会话")
+    tabs.addTab(QWidget(), "其他")
+    tabs.resize(640, 480)
+    tabs.show()
+    edge = QuestionEdgeNavigator(viewport)
+    edge._cursor_position = lambda: tabs.tabBar().mapToGlobal(tabs.tabBar().rect().center())
+    edge.set_questions([QuestionPreview("历史问题", "q")], "s")
+    owner = getNSWindow(tabs.winId())
+    rail = getNSWindow(edge.surface.winId())
+    preview = getNSWindow(edge.preview.winId())
+
+    for _ in range(2):
+        QTest.keyClick(edge, Qt.Key_Return)
+        qtbot.waitUntil(lambda: edge.preview.isVisible() and preview.isVisible())
+        assert preview.parentWindow() == owner
+        tabs.setCurrentIndex(1)
+        assert not rail.isVisible() and not preview.isVisible()
+        tabs.setCurrentIndex(0)
+        assert rail.isVisible() and rail.parentWindow() == owner
+        assert not edge.opened and not edge.preview.isVisible()
+        # Qt 已经收起了卡片，仍需检查 AppKit 有没有把隐藏窗口带到前台。
+        assert not preview.isVisible()
+
+
 def test_hover_tracks_row_keeps_reading_and_persists_bookmark(qapp, monkeypatch):
     store = {}
     monkeypatch.setattr(app_state, "get", store.get)
@@ -72,6 +130,8 @@ def test_hover_tracks_row_keeps_reading_and_persists_bookmark(qapp, monkeypatch)
     selected = []
     edge.questionClicked.connect(selected.append)
     edge.set_questions(rows, "s")
+    # 合成鼠标事件不会移动真实光标，指针轮询只对真实悬停生效。
+    edge.pointer_timer.timeout.disconnect(edge._check_pointer)
     edge.set_reading(48)
     start, end = edge.slot_bounds(edge.slot_for_row(48))
     assert start <= 48 < end
@@ -80,6 +140,8 @@ def test_hover_tracks_row_keeps_reading_and_persists_bookmark(qapp, monkeypatch)
     assert max(image.pixelColor(x, y).alpha() for x in range(image.width()) for y in range(image.height())) > 100
     pos = QPoint(8, 24)
     idx = rail.row_at(pos)
+    # 移动事件按真实光标复核；把合成事件的位置投影成当前光标。
+    edge._cursor_position = lambda: rail.mapToGlobal(pos)
     qapp.sendEvent(rail, QMouseEvent(QEvent.MouseMove, QPointF(pos), Qt.NoButton, Qt.NoButton, Qt.NoModifier))
     QTest.qWait(275)
     assert edge.current == idx and edge.preview.title == rows[idx].title
@@ -121,6 +183,7 @@ def test_wheel_keeps_preview_under_pointer_when_viewport_is_narrow(qapp):
         False,
     )
     before = rail.row_at(pos)
+    edge._cursor_position = lambda: rail.mapToGlobal(pos)
     qapp.sendEvent(rail, event)
     assert edge.current == before + 1 == rail.row_at(pos)
     edge.expand()
@@ -202,3 +265,69 @@ def test_scroll_does_not_reassign_long_history_ticks(qapp):
     edge.set_questions([], "empty")
     assert area.viewport().geometry() == narrow_bounds
     panel.close()
+
+
+def test_popup_region_unites_inline_dialog_and_owned_popup(qapp):
+    from PyQt5.QtWidgets import QDialog
+
+    viewport = QWidget()
+    viewport.resize(500, 300)
+    edge = QuestionEdgeNavigator(viewport)
+    embedded = QDialog(viewport, Qt.Widget)
+    embedded.setGeometry(15, 15, 50, 50)
+    popup = QDialog(viewport)
+    popup.resize(60, 60)
+    viewport.show()
+    try:
+        embedded.show()
+        popup.move(viewport.mapToGlobal(QPoint(180, 120)))
+        popup.show()
+        qapp.processEvents()
+        region = edge._visible_popup_region()
+        assert region.contains(embedded.mapToGlobal(embedded.rect().center()))
+        assert region.contains(popup.frameGeometry().center())
+        edge._recheck_occlusion()
+    finally:
+        popup.close()
+        viewport.close()
+
+def test_stationary_cursor_never_expands_until_real_move(qapp):
+    viewport = QWidget()
+    viewport.resize(640, 480)
+    viewport.show()
+    edge = QuestionEdgeNavigator(viewport)
+    edge.set_questions([QuestionPreview("问题", "q")], "s")
+    rail = edge.surface
+    pos = QPoint(8, 10)
+    edge._cursor_position = lambda: rail.mapToGlobal(pos)
+    # 切标签页/浮层重新显示时 AppKit 补发进入事件：光标没动，不得展开。
+    qapp.sendEvent(rail, QEvent(QEvent.Enter))
+    assert not edge.enter_timer.isActive()
+    # 光标没移动的补发移动事件同样不算悬停。
+    edge._last_cursor = rail.mapToGlobal(pos)
+    qapp.sendEvent(rail, QMouseEvent(QEvent.MouseMove, QPointF(pos), Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+    assert not edge.enter_timer.isActive()
+    # 真实移动（光标位移）才允许展开。
+    edge._last_cursor = rail.mapToGlobal(pos) - QPoint(40, 0)
+    qapp.sendEvent(rail, QMouseEvent(QEvent.MouseMove, QPointF(pos), Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+    assert edge.enter_timer.isActive()
+    edge.enter_timer.stop()
+    viewport.close()
+
+def test_pointer_poll_collapses_after_cursor_leaves(qapp):
+    viewport = QWidget()
+    viewport.setGeometry(300, 300, 640, 480)
+    viewport.show()
+    qapp.processEvents()
+    edge = QuestionEdgeNavigator(viewport)
+    edge.set_questions([QuestionPreview("问题", "q")], "s")
+    cursor = edge.surface.mapToGlobal(edge.surface.rect().center())
+    edge._cursor_position = lambda: cursor
+    edge.expand()
+    edge.anim.setCurrentTime(edge.anim.duration())
+    assert edge.opened and edge.preview.isVisible()
+    # macOS 子窗口间可能收不到 leave：光标离开发条和卡片后，轮询必须收起。
+    cursor = viewport.mapToGlobal(QPoint(9, 9))
+    edge._check_pointer()
+    assert not edge.opened
+    viewport.close()

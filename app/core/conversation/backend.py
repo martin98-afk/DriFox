@@ -267,6 +267,8 @@ class ChatBackend(QObject):
 
         # 窗口标识（用于 per-window 隔离，如 hook 预设）
         self._window_id: str = window_id
+        # 当前流所属会话快照。窗口切换会话后，迟到的工具事件仍归到原流。
+        self._activity_session = None
 
         # 核心组件（后端自己创建）
         self._session_manager: Optional[SessionManager] = None
@@ -834,6 +836,12 @@ class ChatBackend(QObject):
             return callback
 
         def wrapped(*args, **kwargs):
+            # 在 UI 收尾回调可能切换会话或发起下一轮之前锁定归属。
+            if name in ("stream_started", "tool_call_started", "tool_result_received", "error", "stream_finished"):
+                try:
+                    self._publish_conversation_activity(name, args)
+                except Exception as exc:
+                    logger.debug(f"[ChatBackend] 活动通知失败: {exc}")
             try:
                 return callback(*args, **kwargs)
             finally:
@@ -861,6 +869,31 @@ class ChatBackend(QObject):
                         logger.debug(f"[ChatBackend] conversation_error emit 失败: {e}")
 
         return wrapped
+
+    def _publish_conversation_activity(self, name: str, args: tuple) -> None:
+        """把窗口级流事件投影到全局总线，供跨会话插件使用。"""
+        from app.core.conversation.activity_feed import publish
+
+        if name == "stream_started":
+            self._activity_session = self.get_current_session()
+        session = self._activity_session
+        if session is None:
+            return
+        kind, summary, call_id = "started", "正在回复", ""
+        if name in ("tool_call_started", "tool_result_received"):
+            call_id, tool_name = args[:2]
+            kind = "tool_started" if name == "tool_call_started" else "tool_finished"
+            from app.core.conversation.activity_feed import tool_summary
+
+            summary = tool_summary(kind, tool_name, args)
+        elif name in ("error", "stream_finished"):
+            self._activity_session = None
+            from app.utils.session_preview import get_reply_preview
+
+            kind = "failed" if name == "error" else "finished"
+            summary = get_reply_preview(args[0], max_len=2000) if args else ""
+            summary = summary or ("回复已完成" if kind == "finished" else "会话出错")
+        publish(self._window_id, session, kind, summary, call_id)
 
     def capture_model_input(self, session_id: str, protocol: str, body: dict) -> None:
         """在 transport 线程取输入快照。无人订阅时跳过遍历，采集失败不影响发送。"""
@@ -1473,6 +1506,7 @@ class ChatBackend(QObject):
         """
         session = self._session_manager.create_new_session()
         self.session_created.emit(session.session_id)
+        self._publish_session_activity("created", session)
 
         # Trigger SessionStart hook — 同步执行，直接注入 session.messages
         if trigger_hook:
@@ -1557,12 +1591,21 @@ class ChatBackend(QObject):
         session = self.get_current_session()
         if session:
             self.session_changed.emit(session.session_id)
+            self._publish_session_activity("changed", session)
 
     def set_current_session(self, session: ChatSession):
         """设置当前会话"""
         self._session_manager.set_current_session(session)
         if session:
             self.session_changed.emit(session.session_id)
+            self._publish_session_activity("changed", session)
+
+    def _publish_session_activity(self, event_type: str, session: ChatSession) -> None:
+        """发布会话切换/创建活动，供通知栈更新会话索引。"""
+        from app.core.conversation.activity_feed import publish
+
+        self._activity_session = None
+        publish(self._window_id, session, event_type)
 
     def delete_session(self, index: int) -> bool:
         """删除会话"""

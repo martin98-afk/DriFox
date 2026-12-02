@@ -310,9 +310,9 @@ _LSP_SCHEMA = {
     "function": {
         "name": "lsp",
         "description": (
-            "通过 LSP 执行代码智能操作。diagnostics=文件诊断；documentSymbols=符号列表；goToDefinition=跳定义；"
+            "LSP 代码智能。diagnostics=文件诊断；documentSymbols=符号列表；goToDefinition=跳定义；"
             "findReferences=找引用；hover=光标处文档/类型；listServers=服务器状态。"
-            "\nline/column 从 1 起；diagnostics/listServers 不需要。"
+            "line/column 从 1 起，diagnostics/listServers 不需要。"
         ),
         "parameters": {
             "type": "object",

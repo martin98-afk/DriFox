@@ -1,0 +1,218 @@
+"""在工作台选择要随消息一起撤销的文件改动。"""
+
+from pathlib import Path
+
+from PyQt5 import sip
+from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtWidgets import QHBoxLayout, QListWidgetItem, QStackedWidget, QVBoxLayout, QWidget
+from qfluentwidgets import BodyLabel, CheckBox, ListWidget, PrimaryPushButton, PushButton
+
+from app.widgets.diff_review_tab import DiffReviewView
+from app.widgets.ui_helpers import generate_diff_html
+
+
+def _file_state(path):
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_size, stat.st_mtime_ns, stat.st_ino
+
+
+class FileUndoReview(QWidget):
+    confirmed = pyqtSignal(list)
+
+    def __init__(self, host, owner, operations):
+        super().__init__(owner)
+        self.host = host
+        self.owner = owner
+        self.session_id = owner._current_session_id
+        self.panel = getattr(host, "workbench_panel", None)
+        self.tab_id = f"file-undo-{id(self)}"
+        # 文件级回滚只需要该文件在撤销范围内最早的快照。
+        self.first_operations = {}
+        for op in operations:
+            self.first_operations.setdefault(op["file_path"], op)
+        self.states = {}
+        self.closed = False
+
+        layout = QVBoxLayout(self)
+        self.select_all = CheckBox("全选", self)
+        self.select_all.clicked.connect(self._toggle_all)
+        layout.addWidget(self.select_all)
+        self.files = ListWidget(self)
+        self.files.setAccessibleName("选择要还原的文件")
+        layout.addWidget(self.files)
+        root = owner._get_current_workdir()
+        for path in self.first_operations:
+            target = Path(path)
+            label = target.relative_to(root) if root and target.is_relative_to(root) else target
+            item = QListWidgetItem(str(label))
+            item.setData(Qt.UserRole, path)
+            try:
+                state = self._state(path)
+                if state[1] is None:
+                    raise FileNotFoundError
+                self.states[path] = state
+            except OSError, ValueError:
+                item.setText(f"{label}（备份或文件不可读）")
+                item.setFlags(item.flags() & ~Qt.ItemIsUserCheckable)
+            else:
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setCheckState(Qt.Checked)
+            item.setToolTip(path)
+            self.files.addItem(item)
+
+        self.files.setFixedHeight(min(150, self.files.sizeHintForRow(0) * self.files.count() + 8))
+        self.preview_title = BodyLabel("当前内容 → 还原后", self)
+        layout.addWidget(self.preview_title)
+        self.preview = DiffReviewView(self, root)
+        self.notice = BodyLabel(self)
+        self.notice.setWordWrap(True)
+        self.notice.setAlignment(Qt.AlignCenter)
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self.preview)
+        self.pages.addWidget(self.notice)
+        layout.addWidget(self.pages, 1)
+
+        buttons = QHBoxLayout()
+        self.cancel = PushButton("取消", self)
+        self.keep = PushButton("只撤销消息", self)
+        self.restore = PrimaryPushButton("还原所选并撤销", self)
+        self.cancel.clicked.connect(self.close_review)
+        self.keep.clicked.connect(lambda: self._submit(set()))
+        self.restore.clicked.connect(lambda: self._submit(self._selected_paths()))
+        for button in (self.cancel, self.keep, self.restore):
+            buttons.addWidget(button)
+        layout.addLayout(buttons)
+
+        self.files.currentItemChanged.connect(self._preview_file)
+        self.files.itemChanged.connect(self._update_selection)
+        self.files.setCurrentRow(0)
+        self._update_selection()
+        owner.destroyed.connect(self.close_review)
+        if self.panel is not None:
+            host.activeTabChanged.connect(self.sync_owner)
+
+    def open(self):
+        if self.panel is None:
+            self.setWindowFlag(Qt.Window)
+            self.setWindowTitle("撤销更改")
+            self.resize(640, 520)
+            self.show()
+        else:
+            if not self.host.is_workbench_visible():
+                self.host.set_workbench_visible(True)
+            self.panel.open_card_tab(self.tab_id, "撤销更改", self, on_close=self.close_review)
+
+    def sync_owner(self):
+        if self.owner._current_session_id != self.session_id or (
+            self.panel is not None and self.host.get_current_window() is not self.owner
+        ):
+            self.close_review()
+
+    def closeEvent(self, event):
+        self.close_review()
+        super().closeEvent(event)
+
+    def close_review(self):
+        if self.closed:
+            return
+        self.closed = True
+        if self.owner.__dict__.get("_pending_file_undo") is self:
+            self.owner._pending_file_undo = None
+        if self.panel is not None and not sip.isdeleted(self.panel):
+            self.panel.close_card_tab(self.tab_id)
+        self.deleteLater()
+
+    def _state(self, path):
+        backup = self.first_operations[path].get("backup_path")
+        return _file_state(Path(path)), _file_state(Path(backup)) if backup else None
+
+    def _selected_paths(self):
+        return {
+            item.data(Qt.UserRole)
+            for i in range(self.files.count())
+            if (item := self.files.item(i)).checkState() == Qt.Checked
+        }
+
+    def _toggle_all(self):
+        checked = len(self._selected_paths()) != len(self.states)
+        self.files.blockSignals(True)
+        for i in range(self.files.count()):
+            item = self.files.item(i)
+            if item.flags() & Qt.ItemIsUserCheckable:
+                item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+        self.files.blockSignals(False)
+        self._update_selection()
+
+    def _update_selection(self):
+        count = len(self._selected_paths())
+        total = len(self.states)
+        self.select_all.setText(f"全选（已选 {count} / {total} 个文件）")
+        state = Qt.Unchecked
+        if count:
+            state = Qt.Checked if count == total else Qt.PartiallyChecked
+        self.select_all.setCheckState(state)
+        self.select_all.setEnabled(bool(total))
+        self.restore.setEnabled(bool(count))
+
+    def _show_notice(self, text):
+        self.notice.setText(text)
+        self.pages.setCurrentWidget(self.notice)
+
+    def _preview_file(self, item):
+        if item is None:
+            return
+        path = item.data(Qt.UserRole)
+        self.preview_title.setText("当前内容 → 还原后")
+        if path not in self.states:
+            self._show_notice("无法读取文件或备份，可继续撤销消息。")
+            return
+        target = Path(path)
+        backup = Path(self.first_operations[path]["backup_path"])
+        try:
+            current_state, backup_state = self.states[path]
+            if backup_state[0] == 0:
+                self.preview_title.setText("还原后将删除此文件")
+            elif current_state is None:
+                self.preview_title.setText("还原后将重新创建此文件")
+            if current_state and current_state[0] > self.owner.FILE_SNAPSHOT_MAX_BYTES:
+                self._show_notice("当前文件超过快照上限，恢复消息时无法写回当前内容。")
+                return
+            if backup_state[0] > self.owner.FILE_SNAPSHOT_MAX_BYTES:
+                self._show_notice("备份较大，省略文本差异预览。")
+                return
+            current = target.read_bytes() if current_state is not None else b""
+            before = backup.read_bytes()
+            if not current and not before:
+                self._show_notice("还原后将删除此文件。" if target.exists() else "文件已不存在。")
+                return
+            if b"\x00" in current or b"\x00" in before:
+                raise UnicodeError
+            html = generate_diff_html(current.decode(), before.decode(), target, file_path=target)
+        except UnicodeError:
+            self._show_notice("此文件无法显示文本差异，勾选后将按备份还原。")
+            return
+        except OSError:
+            self._show_notice("文件或备份已变化，请重新打开撤销更改。")
+            return
+        self.preview.load_report(html)
+        self.pages.setCurrentWidget(self.preview)
+
+    def _submit(self, paths):
+        if self.closed:
+            return
+        self.sync_owner()
+        if self.closed:
+            return
+        try:
+            stale = any(self._state(path) != self.states[path] for path in paths)
+        except OSError:
+            stale = True
+        if stale:
+            self._show_notice("所选文件或备份已变化，请从消息重新打开撤销更改。")
+            return
+        selected = [op for path, op in self.first_operations.items() if path in paths]
+        self.close_review()
+        self.confirmed.emit(selected)

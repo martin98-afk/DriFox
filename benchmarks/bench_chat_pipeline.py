@@ -31,7 +31,7 @@ import tracemalloc  # noqa: E402
 def run(rounds: int, chunks: int, render: bool = True) -> dict:
     tmp = bc.setup_isolation("chatpipe")
 
-    from PyQt5.QtCore import Qt
+    from PyQt5.QtCore import QCoreApplication, QEvent, Qt
     from PyQt5.QtWidgets import QApplication
 
     # WebEngine 约束：必须在 QApplication 创建前导入（bench_startup 同款）
@@ -117,6 +117,10 @@ def run(rounds: int, chunks: int, render: bool = True) -> dict:
         session = None
         backend.delete_session(len(backend.get_all_sessions()) - 1)
         backend.session_store.delete_session(sid)
+        # 口径修正：deleteLater 只能被 exec_() 同层事件循环消费，本脚本手动泵
+        # processEvents 不处理 DeferredDelete；不冲刷则卡片树（含 WebEngine page）
+        # 全滞留到进程结束，累计析构时稳定撞 0xC0000005（实测 30 轮必崩）。
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
         if (i + 1) % 5 == 0 or i == 0:
             bc.spin_qt_events(app, 200)

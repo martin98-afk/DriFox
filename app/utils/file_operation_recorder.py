@@ -271,12 +271,13 @@ class FileOperationRecorder:
 
         return self._session_store.get_all_file_operations(session_id)
 
-    def rollback_operations(self, operations: List[Dict]) -> RollbackResult:
+    def rollback_operations(self, operations: List[Dict], *, keep_backups: bool = False) -> RollbackResult:
         """
         回滚一组操作
 
         Args:
             operations: 操作列表（应按时间正序传入）
+            keep_backups: 撤销消息后仍可恢复对话，再次审阅同一份备份
 
         Returns:
             RollbackResult: 回滚结果
@@ -309,7 +310,6 @@ class FileOperationRecorder:
                     resolved_path = Path(file_path)
                     if resolved_path.exists():
                         resolved_path.unlink()
-                    backup_file.unlink()
                     result.success_count += 1
                     logger.info(f"[FileRecorder] 已删除新建的文件: {file_path}")
                 else:
@@ -317,11 +317,11 @@ class FileOperationRecorder:
                     resolved_path = Path(file_path)
                     shutil.copy2(backup_file, resolved_path)
 
-                    # 删除备份文件（包括编辑后备份）
-                    self._cleanup_backup_files(backup_path)
-
                     result.success_count += 1
                     logger.info(f"[FileRecorder] 已回滚: {file_path}")
+
+                if not keep_backups:
+                    self._cleanup_backup_files(backup_path)
 
             except FileNotFoundError:
                 # 文件已被外部删除，跳过

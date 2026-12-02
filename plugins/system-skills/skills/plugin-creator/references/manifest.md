@@ -241,6 +241,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `session.history` / `session.history.write` | **持久化**历史会话只读面 / 改写（置顶·移动·归档·恢复·删除·导入） | ui |
 | `session.manage` / `session.invalidate` | 切换·新建当前会话 / 失效 system_prompt 缓存 | ui |
 | `session.interrupt` / `session.new` / `session.send` | 停流 / 新建会话 / 发消息驱动一轮对话（均入队语义；send 支持 mode=queue/skip/hook、ephemeral、`window_id` 定向） | ui, tool |
+| `session.focus` | 激活指定窗口并切换到指定 `session_id` | ui |
 | `input.read` | 输入框文本与附件列表 | **ui** |
 | `input.write` | 写入输入框文本 | **ui** |
 | `agent.read` | agent 列表/提示词/管理器 | ui, tool |
@@ -261,6 +262,8 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `ui.notify` `ui.card.show` `ui.card.hide` | 弹 InfoBar / 显示浮动卡 / 隐藏浮动卡 | ui |
 | `ui.artifacts.show` | 向消息卡片成果栏推成果条目（image/video/html/text/file）；工具侧常规通道是 `ToolResult.artifacts` 免声明字段 | ui, tool |
 | `ui.exclusive` `ui.dialog` `ui.events` | 独占 UI 模式 / 文件与确认对话框 / UI 事件总线；`ui.events` 含全局对话报错 `conversation_error` 事件（payload: window_id/session_id/provider/model/message/error_type/timestamp），全局监听插件用它收所有窗口的事件 | ui |
+| `conversation.activity` | 跨窗口对话活动通知栈，提供 `subscribe(callback)` 与 `snapshot(limit)`，事件包含流、工具、提问、授权、完成、错误和会话切换 | ui |
+| `permission.control` | 读取并提交指定窗口当前工具授权决定 | ui |
 | `question.control` | 提问卡控制：订阅提问生命周期 / 读当前题目与已答 / 驱动倒计时 / 代用户提交答案 | ui |
 | `stream.subscribe` | 订阅对话流事件（工具/流/错误/上下文/会话切换） | ui |
 | `stream.errors` | 订阅**宿主窗口**对话报错（结构化：window_id/服务商/模型/error_type）；全局监听全部窗口走 `ui.events` 的 `conversation_error` | ui |

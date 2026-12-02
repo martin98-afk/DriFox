@@ -14,7 +14,7 @@ import hashlib
 import json
 import threading
 from contextlib import contextmanager
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional, TypedDict
 
 from app.core.sync.lww import (
     COLLECTION_KEYS,
@@ -58,9 +58,15 @@ def value_hash(value: object) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+class SyncState(TypedDict):
+    version: int
+    clock: int
+    entries: dict[str, Entry]
+
+
 class SyncMetaRecorder:
     def __init__(self, device: str = "") -> None:
-        self.state: Dict[str, object] = {"version": META_VERSION, "clock": 0, "entries": {}}
+        self.state: SyncState = {"version": META_VERSION, "clock": 0, "entries": {}}
         # 本设备标识：写进条目，供 t 相同时做确定性裁决
         self.device = device
         # path（group.name）→ 该配置项当前值，用于 diff 出集合条目的增删
@@ -310,7 +316,7 @@ def _item_values(config: object) -> Dict[str, object]:
     return out
 
 
-def load_state(raw: object) -> Dict[str, object]:
+def load_state(raw: object) -> SyncState:
     if isinstance(raw, str):
         try:
             raw = json.loads(raw or "{}")
@@ -329,11 +335,11 @@ def load_state(raw: object) -> Dict[str, object]:
 def merge_clock(local: object, remote: object) -> int:
     """合并两份元数据的 Lamport 计数：取大者。"""
     try:
-        a = int((load_state(local) or {}).get("clock") or 0)
+        a = load_state(local)["clock"]
     except Exception:
         a = 0
     try:
-        b = int((load_state(remote) or {}).get("clock") or 0)
+        b = load_state(remote)["clock"]
     except Exception:
         b = 0
     return max(a, b)
@@ -381,7 +387,7 @@ def bind_settings(cfg, device: str = "") -> SyncMetaRecorder:
     return rec
 
 
-def _make_handler(rec: SyncMetaRecorder, item) -> object:
+def _make_handler(rec: SyncMetaRecorder, item) -> Callable[[object], None]:
     def _handler(_new):
         try:
             path = item.key

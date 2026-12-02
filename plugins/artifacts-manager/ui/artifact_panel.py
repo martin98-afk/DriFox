@@ -38,19 +38,18 @@ file   徽标+名   双击系统程序；左键拖拽导出；右键菜单
 
 import os
 from typing import Any, Dict, List, Optional
-from app.widgets._bounded_caches import _BoundedLRUCache
 
 from PyQt5.QtCore import QAbstractAnimation, QEvent, QEasingCurve, QMargins, QPropertyAnimation, QSize, Qt, QTimer, pyqtProperty, pyqtSignal
 from PyQt5.QtGui import QColor, QDesktopServices, QImageReader, QMouseEvent, QPainter, QPainterPath, QPixmap
 from PyQt5.QtCore import QUrl
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QVBoxLayout, QWidget
-from app.widgets.inline_disclosure import DisclosureButton
 from qfluentwidgets import TransparentToolButton
 
-from app.utils.design_tokens import Animations, BorderRadius, Colors, font_size_css, scale_font_size
-from app.utils.color_parse import parse_color
-from app.utils.utils import get_font_family_css, get_icon
-from app.widgets.elided_label import _ElidedLabel
+from app.plugins.sdk import (
+    Animations, BorderRadius, BoundedLRUCache, Colors, DisclosureButton, ElidedLabel,
+    font_size_css, get_font_family_css, get_icon, is_light_theme, opaque_surface_color, parse_color, scale_font_size,
+)
+
 
 # 单卡最多渲染条数：插件一次性推几百个文件时把卡片撑爆（上限外折叠进「还有 N 个」）
 MAX_VISIBLE_ITEMS = 20
@@ -192,7 +191,6 @@ def _panel_card_surface() -> QColor:
     层级与 message_card 一致：CONTENT_BG ← chatFrame(CARD_BG a150) ←
     ASSISTANT_CARD_BG(a150) ← 本面板(CARD_BG a250)。
     """
-    from app.utils.design_tokens import opaque_surface_color
 
     Colors.refresh()
     card_fg = Colors.CARD_BG
@@ -217,9 +215,8 @@ def _derived_card_border() -> str:
     border = QColor(Colors.BORDER)
     if not border.isValid() or _contrast_ratio(border, card) >= 1.5:
         return Colors.BORDER
-    from app.utils.theme_manager import theme_manager
 
-    light = theme_manager.is_light_theme()
+    light = is_light_theme()
     color = QColor(border)
     for _ in range(40):
         color = color.darker(108) if light else color.lighter(108)
@@ -437,7 +434,7 @@ class InlineArtifactPanel(QWidget):
         # [A3-2] 有界 LRU（32 ≈ 384KB 上界 @64x48 RGBA 12KB/条）：面板随卡片
         # 存活、无确定性收尾点，上限是唯一可靠边界；命中触碰热序。
         # key 带 (path, 尺寸)：折叠画廊与展开列表请求不同尺寸，不互相污染
-        self._thumb_pixmaps = _BoundedLRUCache(32)
+        self._thumb_pixmaps = BoundedLRUCache(32)
         # 左键拖拽导出（拖到资源管理器/聊天软件即引用该文件）
         self._drag_press_pos = None
         self._drag_started = False
@@ -472,7 +469,7 @@ class InlineArtifactPanel(QWidget):
         self._strip_layout.setSpacing(_COLLAPSED_GAP)
         self._strip_layout.addStretch(1)
         strip_box.addWidget(strip_row)
-        self._summary_label = _ElidedLabel("", self._thumb_strip)
+        self._summary_label = ElidedLabel("", self._thumb_strip)
         self._summary_label.setObjectName("artifactSummary")
         self._summary_label.setFixedHeight(_COLLAPSED_SUMMARY_H)
         self._summary_label.setVisible(False)
@@ -983,7 +980,7 @@ class InlineArtifactPanel(QWidget):
         text_col = QVBoxLayout()
         text_col.setContentsMargins(0, 0, 0, 0)
         text_col.setSpacing(2)
-        name = _ElidedLabel(item["name"], row)
+        name = ElidedLabel(item["name"], row)
         name.setStyleSheet(
             f"QLabel {{ color: {Colors.TEXT_PRIMARY}; background: transparent;"
             f" {get_font_family_css()} {font_size_css(12)}; font-weight: 600; }}"
@@ -998,7 +995,7 @@ class InlineArtifactPanel(QWidget):
             meta_bits.append(size_text)
         if item.get("caption") and kind in ("text", "html"):
             meta_bits.append(item["caption"][:40])
-        meta = _ElidedLabel(" · ".join(b for b in meta_bits if b), row)
+        meta = ElidedLabel(" · ".join(b for b in meta_bits if b), row)
         meta.setStyleSheet(
             f"QLabel {{ color: {Colors.TEXT_MUTED}; background: transparent;"
             f" {get_font_family_css()} {font_size_css(11)}; }}"
@@ -1122,8 +1119,6 @@ class InlineArtifactPanel(QWidget):
 
         裸 QMenu 不吃全局主题样式，深色主题下整块全黑——必须显式套。）
         """
-        from app.utils.design_tokens import Colors
-        from app.utils.utils import get_font_family_css
 
         menu = QMenu(self)
         menu.setStyleSheet(f"""
@@ -1283,7 +1278,6 @@ class InlineArtifactPanel(QWidget):
         边框通过 ``_derived_card_border`` 保证对卡片合成底 ≥1.5；
         层级只用「底 + 1px 边框 + 圆角」，不用 DropShadow（原因见 helper 注释）。
         """
-        from app.utils.design_tokens import Colors
 
         border = _derived_card_border()
         card_css = (

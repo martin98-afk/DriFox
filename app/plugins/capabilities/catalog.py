@@ -126,6 +126,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
         _spec("session.interrupt", _M, "停止当前流式输出（入队，本轮结束后执行）", _BOTH),
         _spec("session.new", _M, "新建会话（入队，停流后执行）", _BOTH),
         _spec("session.send", _M, "发消息驱动一轮对话（入队；ephemeral 不写会话不渲染；可按 window_id 定向）", _BOTH),
+        _spec("session.focus", _M, "激活指定聊天窗口并切换到指定会话", _UI, value_style="factory"),
         _spec("session.persist", _M, "把会话快照落库（不依赖窗口，headless 会话用）", _UI),
         _spec(
             "session.title.commit",
@@ -251,6 +252,20 @@ CATALOG: Dict[str, CapabilitySpec] = {
         _spec("ui.dialog", _L, "文件/目录选择、确认框、单行输入（跟随主题）", _UI),
         _spec("ui.events", _L, "订阅/发布 UI 事件总线（主题切换/欢迎页刷新/全局对话报错 conversation_error 等）", _UI),
         _spec(
+            "conversation.activity",
+            _M,
+            "跨窗口对话活动通知栈（流开始/工具/提问/授权/完成/错误与会话切换）",
+            _UI,
+            value_style="value",
+        ),
+        _spec(
+            "permission.control",
+            _H,
+            "读取并提交指定窗口当前工具授权决定",
+            _UI,
+            value_style="value",
+        ),
+        _spec(
             "question.control",
             _M,
             "提问卡控制：订阅提问生命周期、读取当前题目/已答、驱动倒计时、代用户提交答案",
@@ -272,6 +287,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
             _UI,
         ),
         # ── 窗口 ──
+        _spec("window.focus_main", _L, "恢复主程序窗口并请求前台焦点", _UI),
         _spec("window.active", _L, "当前活跃聊天窗口", _UI),
         _spec("window.current", _L, "当前窗口的语义快照（backend/session/project/workdir）", _UI),
         _spec("window.host", _L, "宿主顶层窗口（弹窗/InfoBar 的合适 parent）", _UI),

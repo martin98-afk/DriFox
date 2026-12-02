@@ -144,7 +144,7 @@ def test_title_request_refreshes_pool(monkeypatch):
 
     回归：控制器在插件加载时建池，host 固化；窗口重建后旧池里的
     model.complete 抛 "OpenAIChatToolWindow has been deleted" 并静默返回空串，
-    标题回退成首条消息前 15 字（实测 "/plugin-creator"）。
+    标题回退成首条消息前 30 字（实测 "/plugin-creator"）。
     """
     module = _load_generator()
     initial_pool = _pool()

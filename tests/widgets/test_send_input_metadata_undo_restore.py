@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""发送输入元数据 + 撤回保真回填（2026-09-16 回溯乱码 / 撤回渲染异常回归）
+r"""发送输入元数据 + 撤回保真回填（2026-09-16 回溯乱码 / 撤回渲染异常回归）
 
 背景
 ----
@@ -20,9 +20,7 @@
 设计说明：重依赖用 __new__ 绕过 + MagicMock 隔离（同 test_team_mail_preserve_input）
 """
 
-import ast
 import os
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -31,9 +29,6 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from app.core.conversation.chat_session import ChatSession
 from app.core.conversation.message_content import normalize_message
-
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-
 
 # ==================== 数据层：session 消息标记 ====================
 
@@ -82,36 +77,25 @@ def test_normalize_message_drops_invalid_input_metadata():
 # ==================== 发送链路：engine_kwargs 透传 ====================
 
 
-def _find_nested_func(class_node: ast.ClassDef, name: str):
-    for node in ast.walk(class_node):
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            return node
-    return None
+@pytest.mark.parametrize("with_image", [False, True])
+def test_deferred_send_passes_input_metadata_to_engine(with_image):
+    from app.main_widget import OpenAIChatToolWindow
 
+    host = MagicMock()
+    host._deferred_send_pending = 1
+    host._is_destroyed = False
+    host.backend.chat_engine.is_streaming = False
+    paths = ["D:/x/a.png" if with_image else "D:/x/a.txt"]
+    raw = "看看 [[" + paths[0].split("/")[-1] + "]]"
+    content = [{"type": "text", "text": "看看"}] if with_image else None
+    OpenAIChatToolWindow._finish_deferred_send(
+        host, "看看", None, paths if with_image else None, paths, raw,
+        session=ChatSession(), assistant_card=MagicMock(), user_content=content,
+    )
 
-@pytest.mark.parametrize("key", ["_input_attachments", "_raw_input_text"])
-def test_deferred_send_passes_input_metadata_to_engine(key):
-    """_do_deferred_send 必须把输入元数据放进 engine_kwargs，engine 侧才能写 session。"""
-    src = (REPO_ROOT / "app" / "main_widget.py").read_text(encoding="utf-8")
-    tree = ast.parse(src, filename="main_widget.py")
-    class_node = next(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == "OpenAIChatToolWindow")
-    deferred = _find_nested_func(class_node, "_do_deferred_send")
-    assert deferred is not None, "未找到 _do_deferred_send 嵌套函数"
-
-    found = False
-    for node in ast.walk(deferred):
-        if (
-            isinstance(node, ast.Assign)
-            and node.targets
-            and isinstance(node.targets[0], ast.Subscript)
-            and isinstance(node.targets[0].value, ast.Name)
-            and node.targets[0].value.id == "engine_kwargs"
-            and isinstance(node.targets[0].slice, ast.Constant)
-            and node.targets[0].slice.value == key
-        ):
-            found = True
-            break
-    assert found, f"_do_deferred_send 未把 {key} 透传进 engine_kwargs"
+    kwargs = host.backend.send_message_to_engine.call_args.kwargs
+    assert kwargs["_input_attachments"] == paths
+    assert kwargs["_raw_input_text"] == raw
 
 
 # ==================== 发送构建：mention 与路径分隔 ====================

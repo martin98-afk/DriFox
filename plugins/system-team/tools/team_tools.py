@@ -1011,14 +1011,14 @@ _TEAM_SEND_SCHEMA = {
     "type": "function",
     "function": {
         "name": "team_send_message",
-        "description": "向团队智能体发任务邮件(成员与非成员均可发；对方串行执行并自动开始)。非成员发送标识为 user；团队外消息一律经 leader：非成员发给成员的消息自动改投 leader 转交（发给 leader 本身直投），群发同理整体改投。成员无法回复外部窗口，状态用 team_manage(action=list) 查。",
+        "description": "向团队智能体发任务邮件(成员与非成员均可；对方串行执行并自动开始)。非成员发送标识为 user；团队外消息一律经 leader：非成员发给成员自动改投 leader 转交(发给 leader 直投)，群发整体改投。成员无法回复外部窗口，状态用 team_manage(action=list) 查。",
         "parameters": {
             "type": "object",
             "properties": {
                 "to_agent": {
                     "type": ["string", "array"],
                     "items": {"type": "string"},
-                    "description": "目标成员。单个成员名为私聊(成员间自由直发；非成员发出时自动经 leader 转交)；数组/[\"*\"] 为群发(* 仅本团队并跳过自己，跨团队请写 角色@窗口ID；非成员群发整体改投目标团队 leader)。单个支持 agent_name 或 agent_name@window_id，用 team_manage(list) 查",
+                    "description": "目标成员。单个=私聊(非成员发出自动经 leader 转交)；数组或 [\"*\"]=群发(* 仅本团队并跳过自己，跨团队写 角色@窗口ID；非成员群发改投目标团队 leader)。支持 agent_name 或 agent_name@window_id，用 team_manage(list) 查",
                 },
                 "message": {"type": "string", "description": "消息内容"},
                 "task_id": {"type": "string", "description": "可选，关联本团队已有任务编号。普通沟通省略。"},
@@ -1034,12 +1034,12 @@ _TEAM_MANAGE_SCHEMA = {
     "function": {
         "name": "team_manage",
         "description": (
-            "团队管理统一入口(action 分发)。"
-            "list=查成员(任何窗口可用，非成员也可只读，返回 agent_name@window_id)；"
-            "create=创建团队(任何窗口可用，team_name/team_role 必填，members 可选)，leader 与成员全新建窗口、当前窗口不切标签页；用 list 确认目标已登记后派单；"
-            "add=拉成员入队(异步提交开窗请求；成员缺省拉入本团队，非成员须写 team_name 指定目标团队；agent_name/role 必填；queued/pending_window 表示开窗已提交；用 list 确认目标已登记后派单)；"
-            "remove=移出成员(任意成员可调，agent_name 必填，同名全移除，不能移除自己；非成员须写 team_name 指定目标团队)；"
-            "leave=退出(须已在团队中，leader 退出自动移交；退出指定团队须写 team_name)。"
+            "团队管理(action 分发)。"
+            "list=查成员(任何窗口可只读，返回 agent_name@window_id)；"
+            "create=建团队(team_name/team_role 必填，members 可选；leader 与成员全新建窗口，当前窗口不切标签)；"
+            "add=拉成员入队(异步开窗；默认本团队，非成员须写 team_name；agent_name/role 必填；queued/pending_window=已提交)；"
+            "remove=移出成员(agent_name 必填，同名全移除，不能移自己；非成员须写 team_name)；"
+            "leave=退出(leader 退出自动移交；指定团队须写 team_name)。用 list 确认登记后再派单。"
         ),
         "parameters": {
             "type": "object",
@@ -1049,8 +1049,8 @@ _TEAM_MANAGE_SCHEMA = {
                     "enum": ["list", "create", "add", "remove", "leave"],
                     "description": "操作类型",
                 },
-                "team_name": {"type": "string", "description": "action=create 必填：团队名（对外展示标签）。action=add/remove/leave 可选：目标团队名——团队成员缺省操作本团队，非团队成员必须写（缺省直接报错）"},
-                "team_role": {"type": "string", "description": "action=create 必填：团队定位（一句话职责与目标）"},
+                "team_name": {"type": "string", "description": "create 必填：团队名(对外展示)。add/remove/leave 可选：目标团队名(非成员必写)"},
+                "team_role": {"type": "string", "description": "create 必填：团队定位(一句话职责与目标)"},
                 "members": {
                     "type": "array",
                     "description": "action=create 可选：初始成员角色清单 [{agent_name, description}]",
@@ -1064,7 +1064,7 @@ _TEAM_MANAGE_SCHEMA = {
                     },
                 },
                 "agent_name": {"type": "string", "description": "action=add/remove 必填：角色名（系统中存在的子智能体名）"},
-                "role": {"type": "string", "description": "action=add 必填：该成员在本次任务中的具体分工，会用于权限推导与上下文注入"},
+                "role": {"type": "string", "description": "action=add 必填：本次分工，用于权限推导与上下文注入"},
             },
             "required": ["action"],
         },

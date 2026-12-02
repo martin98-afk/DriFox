@@ -7,6 +7,7 @@ TabManagerWindow — Tab 管理器宿主窗口（无边框现代化窗口）
 Windows 原生保留 Aero Snap / 摇动 / 任务栏预览 / DWM 阴影。
 """
 
+import contextlib
 import platform
 import time
 from collections import OrderedDict
@@ -16,7 +17,7 @@ from PyQt5 import sip as _sip
 
 from loguru import logger
 from app.core.infra import window_registry
-from PyQt5.QtCore import QEasingCurve, QEvent, QSize, Qt, QTimer, QVariantAnimation, pyqtSignal
+from PyQt5.QtCore import QEasingCurve, QEvent, QPoint, QSize, Qt, QTimer, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QCloseEvent, QIcon, QPixmap, QResizeEvent
 from PyQt5.QtWidgets import (
     QAbstractScrollArea,
@@ -37,6 +38,7 @@ from app.utils.theme_manager import theme_manager
 from app.utils.utils import get_font_family_css, get_unified_font
 from app.widgets.custom_title_bar import _MacTrafficLightCenterMixin
 from app.widgets.deferred_paint_stack import DeferredPaintStack
+from app.widgets.modules.title_bar_module import SessionBar
 from app.widgets.splitter_corners import SplitterCornerController
 
 if TYPE_CHECKING:
@@ -216,6 +218,7 @@ _IS_MAC = platform.system() == "Darwin"
 # 非 Windows 平台（或绑定失败）保持占位值，调用方一律用 `_IS_WINDOWS and
 # _user32 is not None` 守卫，避免 NameError 打断窗口构造。
 _MSG_CAST = None
+_MOVING_RECT_PTR = None
 _user32 = None
 _dwmapi = None
 _GWL_STYLE = -16
@@ -257,12 +260,15 @@ if _IS_WINDOWS:
             ]
 
         _MSG_STRUCT_PTR = _ctypes.POINTER(_WINDOWS_MSG)
+        _MOVING_RECT_PTR = _ctypes.POINTER(_wintypes.RECT)
 
         def _MSG_CAST(addr, _cast=_ctypes.cast, _ptr=_MSG_STRUCT_PTR):  # noqa: E731
             return _cast(addr, _ptr)
 
         # ── Win32 函数绑定（WM_NCHITTEST 边缘判定用，进程内绑定一次）──
         _user32 = _ctypes.windll.user32
+        _user32.GetWindowRect.argtypes = [_wintypes.HWND, _ctypes.POINTER(_wintypes.RECT)]
+        _user32.GetWindowRect.restype = _wintypes.BOOL
         _user32.ScreenToClient.argtypes = [_wintypes.HWND, _ctypes.POINTER(_wintypes.POINT)]
         _user32.ScreenToClient.restype = _ctypes.c_bool
         _user32.GetClientRect.argtypes = [_wintypes.HWND, _ctypes.POINTER(_wintypes.RECT)]
@@ -324,6 +330,7 @@ if _IS_WINDOWS:
         _HTBOTTOMRIGHT = 17
     except Exception:
         _MSG_CAST = None
+        _MOVING_RECT_PTR = None
         _user32 = None
         _dwmapi = None
 
@@ -2309,7 +2316,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     def open_workbench_tab(self, page_id: str) -> bool:
         """展开工作台并定位到指定页签 id（插件工作台页命令的统一直达入口）
 
-        与 ``open_workbench_history`` / ``open_workbench_memory`` 的差异：本方法
+        与 ``open_workbench_history`` 的差异：本方法
         不感知具体页语义（不触发任何懒构建），只做「展开 + 按 id 切页」，因此
         可被任意插件页命令（``register_workbench_tab`` 联动注册的 ``/{page_id}``）复用。
 
@@ -2330,14 +2337,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         else:
             self.refresh_workbench()
         return panel.set_current_tab_by_id(page_id, user=True)
-
-    def open_workbench_memory(self, sub_tab: str = "docs") -> None:
-        """Branch 与旧 /memory 入口均直达左侧工作树卡片。"""
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-        if not self._card_manager.is_card_visible("worktree-manager", self._window_id):
-            registry = UIPluginRegistry.get_instance()
-            registry.toggle_floating_card("worktree-manager", main_widget=self.get_current_window())
 
     def open_workbench_history(self) -> None:
         """打开会话历史（已迁对话区左侧停靠区的常驻浮动卡）
@@ -5409,7 +5408,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             # 且已有激活内容窗口时跳过，避免逐窗跳 tab
             stack.widget(0).hide()
             if getattr(self, "_suppress_add_activate", 0) <= 0 or self._tab_panel.active_index < 0:
-                panel.set_active_index(idx)
+                # 程序化激活（新建/分支标签页）：跳过旧页快照淡出。新页本来就该
+                # 立即出现，快照只会多一次整页 render + 170ms 遮罩合成（低配机
+                # 单次 render 可达百 ms）。用户点击页签的路径不受影响。
+                with self._suppress_fade_activation():
+                    panel.set_active_index(idx)
         finally:
             window.setUpdatesEnabled(True)
             panel.setUpdatesEnabled(True)
@@ -5802,6 +5805,33 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 return
         self.setWindowTitle("飘狐-DriFox")
 
+    @contextlib.contextmanager
+    def _suppress_fade_activation(self):
+        """临时跳过旧页快照淡出（程序化激活）；可嵌套，异常安全复位。"""
+        prev = getattr(self, "_suppress_tab_fade", False)
+        self._suppress_tab_fade = True
+        try:
+            yield
+        finally:
+            self._suppress_tab_fade = prev
+
+    def _activate_content_page(self, window) -> None:
+        """切换内容区到目标窗口：程序化建页跳过旧页淡出快照。
+
+        用户点击页签才需要淡出过渡；新建/分支标签页的程序化激活旧页快照会
+        盖住新页并多一次整页 render（低配机单次可达百 ms），纯亏。
+
+        ⚠️ `_suppress_fade_activation` 依赖 `set_active_index` 在同一调用栈内
+        同步 emit tabSelected；若将来改成 queued 连接或 singleShot 延后触发，
+        抑制会静默失效并回退到淡出路径。
+        """
+        if getattr(self, "_suppress_tab_fade", False):
+            # 上一次用户点击的淡出可能还没结束：旧页快照会盖住新页，先拆掉
+            self._content_area.abort_fade_overlay()
+            self._content_area.setCurrentWidget(window)
+        else:
+            self._content_area.set_current_widget_faded(window)
+
     def _on_tab_selected(self, index: int):
         if 0 <= index < len(self._windows):
             # ★ 切页保宽：工作台显隐是 per-tab 记忆，切页瞬切会重分配 splitter
@@ -5848,12 +5878,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             self._dismiss_workbench_preview()
             self._wb_collapsed_by_squeeze = False
             win = self._windows[index]
-            # [ANIM #A4] 用户点击页签走淡出过渡；程序化/启动恢复仍走
-            # setCurrentWidget（豁免动画），见 DeferredPaintStack 文档。
+            # [ANIM #A4] 用户点击页签走淡出过渡；程序化/启动恢复直接切页。
             pages = getattr(self, "_workspace_page_host", None)
             if pages:
                 pages.remember_team_view()
-            self._content_area.set_current_widget_faded(win)
+            self._activate_content_page(win)
             self.activeTabChanged.emit(index)
             # UI 插件浮动卡片按标签页投影显隐（per-tab 隔离）：
             # 卡片单实例挂全局容器，这里按目标标签页的可见记录 show/hide
@@ -6299,8 +6328,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 self.show()
             self.add_window(new)
             idx = self._window_to_index.get(id(new), -1)
-            if idx >= 0:
-                self._tab_panel.set_active_index(idx)
+            # add_window 已同步激活；仅在未激活时补一次（避免 _on_tab_selected
+            # 全量跑两遍：浮动卡投影、宽度恢复、主题补刷都不便宜）。
+            if idx >= 0 and idx != self._tab_panel.active_index:
+                with self._suppress_fade_activation():
+                    self._tab_panel.set_active_index(idx)
             return new
         except Exception as e:
             logger.warning(f"[TabManagerWindow] spawn_tab 失败: {e}")
@@ -6908,6 +6940,26 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if ov is not None:
             ov.sync_to_window()
 
+    def _sync_dragged_chat_overlays(self, hwnd, target=None) -> None:
+        chat = self.get_current_window()
+        if chat is None or self.isMinimized() or not chat.isVisible():
+            return
+        offset = QPoint()
+        if target is not None:
+            # WM_MOVING 先于主窗实际移动。用目标外框与当前外框的物理像素差
+            # 换算 Qt 位移；重复投递同一目标时不会在浮层的当前位置上累加。
+            current = _wintypes.RECT()
+            if not _user32.GetWindowRect(hwnd, current):
+                return
+            scale = self.devicePixelRatioF()
+            offset = QPoint(round((target.left - current.left) / scale), round((target.top - current.top) / scale))
+        header = getattr(chat, "_session_bar", None)
+        if isinstance(header, SessionBar) and header.isVisible() and header._backdrop is not None:
+            header._sync_geometry(offset)
+        edge = getattr(chat, "_question_edge", None)
+        if edge is not None:
+            edge.move_native_layers(offset)
+
     # ── 原生窗口能力：边缘/角落 resize + Aero Snap 分屏 ──
 
     def _sync_title_bar_width(self) -> None:
@@ -7111,7 +7163,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     # 解析 SVG 的昂贵同步开销（见 [DRAG-PROF] 热点 #2），拖拽丝滑。
                     # 仅对"移动"生效；"缩放"走 _resize_blocking 独立机制，互不干扰。
                     self.setUpdatesEnabled(False)
+                    self._sync_dragged_chat_overlays(msg.hwnd, _ctypes.cast(msg.lParam, _MOVING_RECT_PTR)[0])
                 elif msg_id == self._WM_EXITSIZEMOVE:
+                    self._sync_dragged_chat_overlays(msg.hwnd)
                     # 任何拖拽（移动/缩放）结束都恢复整窗重绘权。移动路径依赖此
                     # 恢复；缩放路径的子面板重绘由 _deferred_resize_complete 负责，
                     # 此处恢复顶层窗口不会与之冲突（顶层本就可重绘标题栏）。

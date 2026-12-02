@@ -35,6 +35,7 @@ def widget():
         "prov-a": {"display_name": "服务商A", "模型名称": "model-a", "模型列表": ["model-a", "model-b"]},
         "prov-b": {"display_name": "服务商B", "模型名称": "model-x", "模型列表": []},
     }
+    w._window_id = "test-window"
     w._current_session_id = None
     w._current_project = ""
     w._team_run_id = ""

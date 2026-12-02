@@ -50,9 +50,7 @@ from PyQt5.QtWidgets import (
 )
 from qfluentwidgets import BodyLabel, LineEdit, MaskDialogBase, SwitchButton
 
-from app.plugins.sdk import Colors, font_size_css, readable_text_on, scale_font_size
-from app.plugins.sdk import get_font_family_css
-from app.utils.design_tokens import _get_global_font
+from app.plugins.sdk import Colors, font_size_css, get_font_family_css, global_font_family, readable_text_on, scale_font_size
 
 
 from .assistant_avatar import RoundAvatar
@@ -398,9 +396,9 @@ class _SectionChip(QFrame):
         必须用 QSS 实际字体族（_get_global_font，与 get_font_family_css 同源）的真实
         metrics 现算，与 H 取较大者兜底。
         """
-        f_name = QFont(_get_global_font())
+        f_name = QFont(global_font_family())
         f_name.setPixelSize(scale_font_size(11))
-        f_small = QFont(_get_global_font())
+        f_small = QFont(global_font_family())
         f_small.setPixelSize(scale_font_size(9))
         ls_name = QFontMetrics(f_name).lineSpacing()
         ls_small = QFontMetrics(f_small).lineSpacing()
@@ -473,7 +471,7 @@ class _SectionChip(QFrame):
         #（族与 QSS 不同，行高系数差 15%+），按它算的 fixed height 会被三行文字溢出。
         self._intro = QLabel()
         self._intro.setWordWrap(False)
-        fm = QFont(_get_global_font())
+        fm = QFont(global_font_family())
         fm.setPixelSize(scale_font_size(9))
         metrics = QFontMetrics(fm)
         flat = " ".join(str(intro or "").split())

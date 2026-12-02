@@ -119,8 +119,9 @@ class BranchChip(QFrame):
     挂在本 widget 上随窗口销毁回收，检测/缓存逻辑在 WorktreeService。
     """
 
-    def __init__(self, text: str = "main", parent=None):
+    def __init__(self, text: str = "main", parent=None, service=None):
         super().__init__(parent)
+        self._service = service
         self.setObjectName("_branchWidget")
         self.setCursor(Qt.PointingHandCursor)
 
@@ -193,12 +194,10 @@ class BranchChip(QFrame):
 
     def on_branch_detected(self, request_id: int, workdir: str, branch: str, ok: bool) -> None:
         """信号槽：转发宿主窗口 → WorktreeService.on_branch_detected。"""
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
         mw = self._host()
         if mw is None:
             return
-        svc = UIPluginRegistry.get_instance().get_service("worktree")
+        svc = self._service
         if svc is not None:
             svc.on_branch_detected(mw, request_id, workdir, branch, ok)
 
@@ -213,8 +212,8 @@ class BranchChip(QFrame):
         """点击展开左侧边栏中的工作树。"""
         event.accept()
         try:
-            wb = _caps("window.workbench")
-            if wb is not None:
-                wb["open"]("docs")
+            show = _caps("ui.card.show")
+            if show is not None:
+                show("worktree-manager")
         except Exception:
             logger.exception("[BranchChip] 打开工作树页失败")

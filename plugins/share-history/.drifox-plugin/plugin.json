@@ -8,7 +8,7 @@
         "zh": "分享记录"
     },
     "description": "分享记录管理器 - 追踪会话分享和项目导出的历史记录",
-    "version": "1.0.0",
+    "version": "1.2.0",
     "author": {
         "name": "DriFox Team"
     },
@@ -16,6 +16,11 @@
     "components": {
         "ui": true
     },
-    "capabilities": ["ui.icons"],
+    "capabilities": [
+        "ui.events",
+        "sync.register",
+        "session.history.write",
+        "project.write"
+    ],
     "api_version": 2
 }

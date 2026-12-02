@@ -1,17 +1,5 @@
 # -*- coding: utf-8 -*-
-"""交接自动继续（_hook_event="SessionSend"）的标题链路回归。
-
-背景：update_handoff 的交接三连里，继续指令经 session.send 入队时默认带
-_hook_event="SessionSend"（ui_core._send_with_mode）。宿主 _publish_title_request
-的「首条真实用户消息」白名单原本只放 TeamMail，交接轮 len(user_messages)==0
-直接 return → title.request 永不发布 → 新会话停在占位名，直到用户下一句话把它
-改写成跟原任务无关的标题（实测标题变成「顺便把测试也补上」）。
-
-修法双轨：
-- 交接侧 session.new 直接携带源会话主题，不依赖模型（_handoff_title）；
-- 宿主侧放行 SessionSend 并剥离「继续完成「…」会话的交接任务」固定句式，
-  兜住定时器触发等其它经 session.send 驱动的系统轮次。
-"""
+"""验证 session.send 的通用标题逻辑和交接插件创建会话时传入的标题。"""
 import types
 
 import pytest
@@ -64,24 +52,29 @@ def _capture(monkeypatch, host):
     return events, commits
 
 
-def test_handoff_turn_publishes_and_strips_prefix(monkeypatch):
-    """交接轮触发标题，fallback 取「」里的原会话主题而非整段固定句式。"""
+def test_untitled_session_send_uses_original_text(monkeypatch):
+    """没有显式标题时，保留首条消息的原文作为后备标题。"""
     events, _ = _capture(
         monkeypatch, _host([{"role": "user", "content": _HANDOFF_MSG, "_hook_event": "SessionSend"}])
     )
     assert len(events) == 1
     assert events[0][0] == "title.request"
-    assert events[0][1]["fallback"] == "排查会话标题未生成的根因"
+    assert events[0][1]["fallback"] == _HANDOFF_MSG[:30]
 
 
-def test_handoff_short_title_commits_directly(monkeypatch):
-    """剥离前缀后 ≤10 字直接提交，不再调模型。"""
-    msg = "继续完成「修复登录」会话的交接任务。\n根据交接文档继续未完成的工作。"
+def test_short_session_send_commits_directly(monkeypatch):
+    """短输入直接提交。"""
+    msg = "修复登录"
     events, commits = _capture(
         monkeypatch, _host([{"role": "user", "content": msg, "_hook_event": "SessionSend"}])
     )
     assert events == []
     assert commits == [("w-1", "修复登录")]
+
+
+def test_explicit_session_title_survives_followup(monkeypatch):
+    host = _host([{"role": "user", "content": _HANDOFF_MSG, "_hook_event": "SessionSend"}], topic_summary="修复登录")
+    assert _capture(monkeypatch, host) == ([], [])
 
 
 def test_context_hook_does_not_count_as_user_message(monkeypatch):
@@ -96,7 +89,7 @@ def test_context_hook_does_not_count_as_user_message(monkeypatch):
         ),
     )
     assert len(events) == 1
-    assert events[0][1]["fallback"] == "排查会话标题未生成的根因"
+    assert events[0][1]["fallback"] == _HANDOFF_MSG[:30]
 
 
 # ═══════════════════════════════════════════════════════════════

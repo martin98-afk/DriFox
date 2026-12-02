@@ -38,6 +38,7 @@ class HookPolicy(Enum):
 INTERACTIVE_ONLY_TOOLS = frozenset({
     "question",       # 交互式提问，需要用户选择
     "subagent_para",     # 批量分发子智能体任务，需要后续交互查询
+    "subagent_thread",   # 单子线程控制同样禁止嵌套
     "subagent_status",   # 查询子智能体任务状态，配合 subagent_para 使用
     "todowrite",      # 待办事项管理，纯交互式工具
 })

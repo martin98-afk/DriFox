@@ -191,7 +191,6 @@ class PluginConfigForm(QWidget):
         for f in schema.fields:
             self._build_field(f)
         self.echo()
-
     # ── 字段构建 ──────────────────────────────────────────
 
     def _build_field(self, f) -> None:
@@ -409,8 +408,10 @@ class PluginConfigForm(QWidget):
             # 外部/其他实例对 config.json 的手动修改（双实例共享配置场景）。
             if value == self._echoed.get(key, ""):
                 return
-        store.set_values(self._plugin_name, {key: value})
-        # 非 bool 字段保存后回显（清除 → 默认值显式可见）
+        if not store.set_values(self._plugin_name, {key: value}):
+            self._echo_field(key)
+            return
+        # 非 bool 字段保存后回显（清除 -> 默认值显式可见）
         if target_field.type != "bool":
             self._echo_field(key)
         # 网关插件 enabled 开关：切换即触发平台连接启停（Phase E 删 GatewaySettingCard
@@ -419,6 +420,9 @@ class PluginConfigForm(QWidget):
         # start_all_async 读取最新配置兜底。
         if target_field.type == "bool" and self._is_gateway_plugin():
             self._apply_gateway_toggle(bool(value))
+        from app.core.infra.ui_event_bus import UIEventBus
+
+        UIEventBus.get_instance().publish("plugin.config.changed", plugin_name=self._plugin_name, key=key)
         self.valueChanged.emit(key)
 
     def _is_gateway_plugin(self) -> bool:

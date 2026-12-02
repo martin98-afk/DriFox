@@ -8,6 +8,7 @@ import functools
 import re
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any, Dict, List, Optional
@@ -133,6 +134,7 @@ def _request_session_id(executor, task_id: str) -> str:
 class SubAgentExecutor(QThread):
     """子智能体执行器 - 独立线程运行子智能体任务"""
 
+    process_id = uuid.uuid4().hex  # 同一进程的窗口和插件重载共用恢复标识
     finished_with_result = pyqtSignal(str, str)  # task_id, result
     error_occurred = pyqtSignal(str, str)  # task_id, error
     progress_updated = pyqtSignal(str, str)  # task_id, message
@@ -187,6 +189,14 @@ class SubAgentExecutor(QThread):
         self._hook_policy_obj = None  # 懒解析缓存
         self._is_cancelled = False
         self._cancel_reason = "Task cancelled"
+        # 线程级暂停。事件默认置位，暂停只会在 API/工具迭代边界生效，
+        # 不会粗暴中断正在进行的网络请求或工具调用。
+        self._resume_event = threading.Event()
+        self._resume_event.set()
+        self.thread_history = None
+        self.thread_store = None
+        self.waiting_for_parent = False
+        self._parent_questions = []
         self._pending_answer = None
         self._last_result = None
         self._execution_error = None
@@ -284,6 +294,35 @@ class SubAgentExecutor(QThread):
         if not self._is_cancelled:
             self._cancel_reason = reason or "Task cancelled"
         self._is_cancelled = True
+        self._resume_event.set()
+
+    @property
+    def is_paused(self) -> bool:
+        """返回线程是否处于暂停态。"""
+        return not self._resume_event.is_set() and not self._is_cancelled
+
+    def pause(self) -> bool:
+        """在下一次 API/工具迭代边界暂停执行。"""
+        if self._is_cancelled or self.isFinished():
+            return False
+        self._resume_event.clear()
+        self._last_activity_time = time.time()
+        return True
+
+    def resume(self) -> bool:
+        """恢复已暂停的执行线程。"""
+        if self._is_cancelled or self.isFinished():
+            return False
+        self._resume_event.set()
+        self._last_activity_time = time.time()
+        return True
+
+    def _wait_if_paused(self) -> bool:
+        """等待恢复，返回 False 表示任务已取消。"""
+        while not self._resume_event.wait(0.2):
+            if self._is_cancelled:
+                return False
+        return not self._is_cancelled
 
     def provide_answer(self, answer: str):
         self._pending_answer = answer
@@ -385,6 +424,8 @@ class SubAgentExecutor(QThread):
                     _raw[:_LOG_RESULT_PREVIEW_CHARS] + f"\n…（结果过长，已截断；全文 {len(_raw)} 字符）"
                 )
         self._logs.append(log_entry)
+        if getattr(self, "thread_store", None) is not None:
+            self.thread_store.event(self.task_id, log_type, log_entry)
         # 每次输出日志都刷新活跃时间（供外部 stall 检测）
         self._last_activity_time = now
         # 实时保存到数据库
@@ -441,14 +482,17 @@ class SubAgentExecutor(QThread):
         self._start_time = time.time()
 
         # [T15/M6] 退出期中断检查：atexit 收敛时尽快返回，不拖 wait(500)
-        if self.isInterruptionRequested():
-            return
-
         try:
+            if self.isInterruptionRequested():
+                self.cancel("Task interrupted before start")
+                self._execution_error = self._cancel_reason
+                self.error_occurred.emit(self.task_id, self._execution_error)
+                return
+
             # 防御：确保 llm_config 是 dict
             if not isinstance(self.llm_config, dict):
                 logger.warning(
-                    f"[SubAgentExecutor] run() llm_config is not a dict: {type(self.llm_config).__name__}={self.llm_config!r}"
+                    f"[SubAgentExecutor] run() llm_config is not a dict: {type(self.llm_config).__name__}"
                 )
                 self.llm_config = {}
 
@@ -496,7 +540,7 @@ class SubAgentExecutor(QThread):
 
             # 基于 context budget 构建主智能体历史上下文注入（返回消息对象列表）
             inherited_messages = []
-            if agent.inherit_history and getattr(self, "_get_history_messages", None):
+            if self.thread_history is None and agent.inherit_history and getattr(self, "_get_history_messages", None):
                 try:
                     history_messages = self._get_history_messages() or []
                     if history_messages:
@@ -534,6 +578,10 @@ class SubAgentExecutor(QThread):
             # Layer 4: 子任务
             messages.append({"role": "user", "content": f"## 子任务\n{self.task_description}"})
 
+            if self.thread_history is not None:
+                messages = [*self.thread_history, messages[-1]]
+                self.thread_history = None
+
             self._add_log("progress", f"开始执行子任务: {self.agent_name}")
             self.progress_updated.emit(self.task_id, f"开始执行子任务: {self.agent_name}")
 
@@ -541,7 +589,20 @@ class SubAgentExecutor(QThread):
             # 完成链据此判 success=True，会话卡显示绿色「✅ 执行结果」而正文是
             # 「执行出错: xxx」，主智能体也收到 ✅ 的完成通知。异常一律上抛给
             # run() 最外层 except，由 error_occurred 出口统一结算（DB 落 error 态）。
-            result = self._execute_agent_loop(messages, tools, self.llm_config)
+            while True:
+                try:
+                    result = self._execute_agent_loop(messages, tools, self.llm_config)
+                except Exception:
+                    if self._is_cancelled:
+                        break  # 流或退避被打断，统一按 cancel(reason) 归档。
+                    raise
+                if self.thread_store is None or not self._wait_if_paused():
+                    break
+                if self.thread_store.finish_if_drained(self.task_id, result):
+                    break
+                # 收尾时仍有父会话投递的消息。沿用完整检查点，继续同一轮。
+                messages = self.thread_store.messages(self.task_id)
+                self._consume_thread_input(messages)
 
             if self._is_cancelled:
                 # 被取消时也要发射错误信号，让管理器知道任务已结束。
@@ -549,7 +610,7 @@ class SubAgentExecutor(QThread):
                 # 不得再统一覆写成 "Task cancelled"，否则会话卡只剩笼统失败。
                 cancel_error = getattr(self, "_cancel_reason", None) or "Task cancelled"
                 self._execution_error = cancel_error
-                logger.warning(
+                logger.info(
                     f"[SubAgentExecutor] Task {self.task_id} ({self.agent_name}) cancelled "
                     f"({cancel_error}), emitting error_occurred"
                 )
@@ -613,6 +674,13 @@ class SubAgentExecutor(QThread):
                     logger.warning(f"[SubAgentExecutor] 保存错误状态失败: {e}")
             self.error_occurred.emit(self.task_id, self._execution_error)
         finally:
+            if self.thread_store is not None and (self._is_cancelled or self._execution_error):
+                try:
+                    self.thread_store.finish(
+                        self.task_id, "cancelled" if self._is_cancelled else "error", self._execution_error
+                    )
+                except Exception:
+                    logger.exception("[SubAgentExecutor] 子线程终态保存失败")
             # perf(net): 任务结束（正常/异常/取消）在本 worker 线程内关闭复用
             # client——openai SDK 的 __del__ 同步 close 连接池，留到主线程 gc
             # 析构会把关闭开销整个跑在主线程（chat_worker 实测 695ms 卡顿）
@@ -624,6 +692,44 @@ class SubAgentExecutor(QThread):
                 except Exception as e:  # noqa: BLE001 — 关闭失败不影响收尾
                     logger.debug(f"[SubAgentExecutor] 关闭 API client 失败: {e}")
 
+    def send_parent(self, kind, message):
+        if self.thread_store is None or self._is_cancelled:
+            raise ValueError("当前子任务没有可用的父会话")
+        event_id = self.thread_store.publish(self.task_id, kind, message)
+        if kind == "question":
+            self._parent_questions.append(event_id)
+        return {"event_id": event_id, "kind": kind}
+
+    def _await_parent_answers(self, messages):
+        # 工具调用和结果完成配对、检查点落库后再等答复。挂起期间可暂停或停止。
+        self.waiting_for_parent = True
+        try:
+            for question_id in self._parent_questions:
+                while self._wait_if_paused():
+                    revision = self.thread_store.revision
+                    answer = self.thread_store.question_answer(question_id)
+                    if answer is not None:
+                        msg = {"role": "user", "content": answer, "_parent_question_id": question_id}
+                        messages.append(msg)
+                        self.thread_store.checkpoint(self.task_id, messages)
+                        self._append_to_api_cache([msg])
+                        break
+                    self.thread_store.wait_change(revision, 0.5)
+                if self._is_cancelled:
+                    return
+        finally:
+            self._parent_questions.clear()
+            self.waiting_for_parent = False
+            self._last_activity_time = time.time()
+
+    def _consume_thread_input(self, messages):
+        pending, cursor = self.thread_store.pending(self.task_id)
+        if pending:
+            messages.extend(pending)
+            # 消息与游标一起落库，崩溃恢复时不会重复消费。
+            self.thread_store.checkpoint(self.task_id, messages, cursor)
+        return pending
+
     def _execute_agent_loop(self, messages: List[Dict], tools: List[Dict], llm_config: Dict) -> str:
         """执行子智能体对话循环"""
         current_messages = messages.copy()
@@ -632,6 +738,9 @@ class SubAgentExecutor(QThread):
         self._vision_session_ids = self._collect_vision_session_ids(current_messages)
         # [B1] loop 基线：一次性全量建缓存（此后写点增量 append；写点挂钩
         # 依赖 cache 已建，首轮 _make_api_call 即命中，后续轮免全量 serialize）。
+        store = getattr(self, "thread_store", None)
+        if store is not None:
+            store.checkpoint(self.task_id, current_messages)
         self._set_api_messages_cache(self._serialize_for_api(current_messages).messages)
         response_content = ""
         current_reasoning = ""  # DeepSeek V4 thinking mode
@@ -642,8 +751,12 @@ class SubAgentExecutor(QThread):
         round_limit = self._resolve_round_limit()
 
         while not self._is_cancelled:
-            if self._is_cancelled:
+            if not self._wait_if_paused():
                 return ""
+            if store is not None:
+                pending = self._consume_thread_input(current_messages)
+                if pending:
+                    self._append_to_api_cache(pending)
 
             # 每次迭代开始前刷新活跃时间（即将调 API，算作活跃）
             self._last_activity_time = time.time()
@@ -663,6 +776,8 @@ class SubAgentExecutor(QThread):
                     response_content, _, _ = self._make_api_call(current_messages, None, llm_config)
                     # [方案 A] 强制总结轮收尾：迭代间回收 data URI，下轮 serialize 幂等读回
                     self._revoke_vision_after_send(current_messages)
+                    if store is not None:
+                        store.checkpoint(self.task_id, [*current_messages, {"role": "assistant", "content": response_content}])
                     return self._filter_thinking_content(response_content)
 
             # ====== PreAssistantMessage hook：每次 API 调用前触发 ======
@@ -696,6 +811,8 @@ class SubAgentExecutor(QThread):
 
             # 没有工具调用，直接返回结果（提前有结果了）
             if not tool_calls:
+                if store is not None:
+                    store.checkpoint(self.task_id, [*current_messages, {"role": "assistant", "content": response_content}])
                 # 【修复】将 reasoning_content 以 <think> 标签嵌入结果文本，
                 # 前端 _inject_think_cards 会自动渲染为可折叠思考块
                 if current_reasoning:
@@ -746,10 +863,19 @@ class SubAgentExecutor(QThread):
             # 再 extend hook_messages（role="user" 消息，避免插入 tool_calls 和 tool 之间导致 2013 错误）
             current_messages.extend(tool_results)
             current_messages.extend(hook_messages)
+            if store is not None:
+                store.checkpoint(self.task_id, current_messages)
             if tool_results:
                 self._append_to_api_cache(tool_results)
             if hook_messages:
                 self._append_to_api_cache(hook_messages)
+
+            if self._parent_questions:
+                self._await_parent_answers(current_messages)
+                if self._is_cancelled:
+                    return ""
+                # 答复要交给下一轮模型处理。
+                self._end_turn_requested = False
 
             # 工具请求本轮收尾（ToolResult.end_turn）：不再发起下一轮 API 调用
             if getattr(self, "_end_turn_requested", False):
@@ -1564,6 +1690,9 @@ class SubAgentExecutor(QThread):
         from app.tools.registry import ToolRegistry
 
         for tc in tool_calls:
+            if not self._wait_if_paused():
+                tool_results.append({"role": "tool", "tool_call_id": tc["id"], "content": "任务已停止，工具未执行"})
+                continue
             resolved = ToolRegistry.get_instance().resolve_forwarded_call(tc)
             if resolved is not tc:
                 wrapper = tc["function"]["name"]
@@ -1661,12 +1790,21 @@ class SubAgentExecutor(QThread):
                 else:
                     result = ToolResult(False, error=f"工具 {tool_name} 已被禁用或拒绝")
             else:
+                if not self._wait_if_paused():
+                    tool_results.append(
+                        {"role": "tool", "tool_call_id": tool_call_id, "content": "任务已停止，工具未执行"}
+                    )
+                    continue
+                if getattr(self, "thread_cwd", None) is not None and hasattr(self.tool_executor, "get_workdir"):
+                    if str(self.tool_executor.get_workdir() or "") != self.thread_cwd:
+                        raise RuntimeError("子线程工作目录已切换，工具执行已停止")
                 # 工具结果与本次工具 hook 分开收集，不读父会话收件箱。
                 result = self.tool_executor.execute(
                     tool_name,
                     arguments,
                     hook_messages=hook_messages,
                     hook_context={
+                        "parent_messenger": self.send_parent,
                         "current_role": "subagent",
                         "is_subagent_call": True,
                         "agent_name": self.agent_name,
@@ -1715,7 +1853,13 @@ class SubAgentExecutor(QThread):
         """
         from app.tools.registry import ToolRegistry
 
-        if tool_name in ToolRegistry.get_instance().team_only_tools():
+        registry = ToolRegistry.get_instance()
+        from app.tools.tool_name_mapper import ToolNameMapper
+
+        definition = registry.get(ToolNameMapper.to_native(tool_name))
+        if definition and definition.group == "子智能体":
+            return "deny"
+        if tool_name in registry.team_only_tools():
             return "allow"
         check_name = tool_name
         if tool_name.startswith("mcp__"):

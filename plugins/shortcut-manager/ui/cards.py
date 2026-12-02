@@ -137,9 +137,7 @@ def _is_ui_plugin_command(cmd_name: str) -> bool:
     UI 命令名常带冒号（如 quick-screenshot:quick-screenshot），写 md 兜底时
     文件名安全化（: → __）会导致重启后注册出孤儿命令，快捷键落不到 UI 命令上。
     """
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-    return cmd_name in UIPluginRegistry.get_instance().get_ui_command_names()
+    return cmd_name in _caps("command.read")()["ui_names"]()
 
 
 def _cleanup_legacy_shortcut_md(cmd_name: str) -> None:
@@ -284,12 +282,13 @@ def _is_single_key(shortcut: str) -> bool:
 
 def _load_all_items() -> list:
     """获取系统内建命令 + UI 插件命令列表"""
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
     items = []
     reader = _caps("command.read")
-    commands = reader()["all"]() if reader else []
-    ui_cmd_names = UIPluginRegistry.get_instance().get_ui_command_names()
+    if reader is None:
+        return []
+    api = reader()
+    commands = api["all"]()
+    ui_cmd_names = api["ui_names"]()
 
     for cmd in commands:
         if cmd.get("type") != "command":
@@ -821,9 +820,7 @@ class ShortcutManagerCard(QWidget):
         #   当时还没有 UI 插件命令的列表），而宿主非激活路径显示卡片时不会调
         #   show_card()，导致列表永久陈旧（症状：UI 插件命令在快捷键管理里不出现）。
         try:
-            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-            ver = UIPluginRegistry.get_instance().get_ui_commands_version()
+            ver = _caps("command.read")()["ui_version"]()
             if ver != self._ui_cmds_version:
                 self._refresh()
         except Exception:
@@ -847,9 +844,7 @@ class ShortcutManagerCard(QWidget):
             self._render_list(self._search.text())
             # 记录本次加载对应的 UI 命令账本版本（showEvent 据此判定是否需重载）
             try:
-                from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-                self._ui_cmds_version = UIPluginRegistry.get_instance().get_ui_commands_version()
+                self._ui_cmds_version = _caps("command.read")()["ui_version"]()
             except Exception:
                 pass
         except Exception as e:
@@ -918,9 +913,7 @@ class ShortcutManagerCard(QWidget):
             result |= {p.stem.replace("__", ":") for p in cmd_dir.glob("*.md")}
         # UI 插件命令快捷键存 shortcuts.json（键 = 命令名原样），也计入
         try:
-            from app.plugins.registries.ui_plugin_registry import load_ui_command_shortcuts
-
-            result |= set(load_ui_command_shortcuts().keys())
+            result |= set(_caps("command.read")()["shortcuts"]().keys())
         except Exception:
             pass
         return result
@@ -1081,9 +1074,7 @@ class ShortcutManagerCard(QWidget):
             # UI 插件命令：快捷键存 shortcuts.json（名字原样，不经 md 文件名安全化），
             # 并清理历史兜底 md，防止重启后注册出孤儿命令
             if _is_ui_plugin_command(cmd_name):
-                from app.plugins.registries.ui_plugin_registry import save_ui_command_shortcut
-
-                save_ui_command_shortcut(cmd_name, shortcut)
+                _caps("command.reload")()["save_shortcut"](cmd_name, shortcut)
                 _cleanup_legacy_shortcut_md(cmd_name)
                 logger.info(f"[ShortcutManager] 已保存(UI): /{cmd_name} → {shortcut}")
                 return True
@@ -1112,9 +1103,7 @@ class ShortcutManagerCard(QWidget):
         try:
             # UI 插件命令：从 shortcuts.json 删除（并清理历史兜底 md）
             if _is_ui_plugin_command(cmd_name):
-                from app.plugins.registries.ui_plugin_registry import save_ui_command_shortcut
-
-                save_ui_command_shortcut(cmd_name, "")
+                _caps("command.reload")()["save_shortcut"](cmd_name, "")
                 _cleanup_legacy_shortcut_md(cmd_name)
                 logger.info(f"[ShortcutManager] 已恢复: /{cmd_name}")
                 _reloader = _caps("command.reload")

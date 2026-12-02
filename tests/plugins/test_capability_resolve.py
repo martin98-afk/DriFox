@@ -331,7 +331,7 @@ def test_stale_bound_host_falls_back_to_active(reg, fake_tm, monkeypatch):
 
     实证 bug：标题生成控制器在插件加载时建池，host 固化；窗口重建后旧池
     指向已删窗口，model.config_for 抛 "wrapped C/C++ object ... has been
-    deleted" → 标题回退成首条消息前 15 字（"/plugin-creator"）。
+    deleted" → 标题回退成首条消息前 30 字（"/plugin-creator"）。
     """
     from app.plugins.capabilities import resolve
     from app.plugins.registries.ui_plugin_registry import UIPluginRegistry

@@ -848,48 +848,65 @@ def test_quota_slice_rechecks_current_viewport(monkeypatch):
     assert win._batch_cards[8] is not None
 
 @pytest.mark.parametrize("scroll_during_prepend", [False, True])
-def test_prepend_creates_one_screen_and_keeps_original_batch_indices(qapp, monkeypatch, scroll_during_prepend):
-    from PyQt5.QtCore import QTimer
-    from PyQt5.QtWidgets import QScrollBar
+def test_prepend_creates_one_screen_and_keeps_original_batch_indices(qtbot, scroll_during_prepend):
+    from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
 
-    win = _make_window(_visible_batch_start=8, _incremental_visible_batch_count=8, _extras_pending_idxs=set())
-    win.chat_container = MagicMock()
-    win.chat_container.sizeHint.return_value.height.side_effect = [1500, 3600]
+    win = _make_window(_visible_batch_start=8, _incremental_visible_batch_count=8)
+    area = win.chat_scroll_area = QScrollArea()
+    qtbot.addWidget(area)
+    area.resize(400, 450)
+    container = win.chat_container = QWidget()
+    layout = win.chat_layout = QVBoxLayout(container)
+    first = QWidget(container)
+    first.setFixedHeight(800)
+    layout.addWidget(first)
+    tail = QWidget(container)
+    tail.setFixedHeight(600)
+    layout.addWidget(tail)
+    area.setWidget(container)
+    area.setWidgetResizable(True)
+    area.show()
+    bar = area.verticalScrollBar()
+    qtbot.waitUntil(lambda: bar.maximum() > 800)
+    bar.setValue(80)
+    before = first.y() - bar.value()
     win._message_batch = [[{"role": "user", "content": str(i)}] for i in range(8)]
     win._message_batch[3] = None
     win._batch_cards = [None] * 8
     win._estimate_batch_height = lambda batch: 300
-    bar = QScrollBar()
-    bar.setRange(0, 4000)
-    bar.setValue(80)
-    bar.setSingleStep(25)
-    win.chat_scroll_area.verticalScrollBar.return_value = bar
     slots = []
-    callbacks = []
-    monkeypatch.setattr(QTimer, "singleShot", lambda delay, callback: callbacks.append(callback))
+
+    def add_slot(idx, kind):
+        widget = QWidget(container)
+        widget.setFixedHeight(300)
+        layout.insertWidget(0, widget)
+        widget.show()
+        slots.insert(0, (idx, kind))
 
     def install(idx, height, at):
         if idx == 4:
             return False
-        slots.insert(at, (idx, "placeholder"))
+        add_slot(idx, "placeholder")
         return True
 
     def render(batches, *, insert_at_top, batch_offset):
         assert insert_at_top and batches == [win._message_batch[batch_offset]]
-        slots.insert(0, (batch_offset, "card"))
+        add_slot(batch_offset, "card")
+        if batch_offset == 7:
+            # 另一张屏下卡片同时落高，不能把这 500px 算到阅读位置上。
+            tail.setFixedHeight(1100)
 
     win._install_batch_placeholder = install
     win._render_message_to_card = render
+    win._recycle_lru_batches = MagicMock()
     win._load_more_history_batches()
+    if scroll_during_prepend:
+        bar.setValue(bar.value() - 25)
+    qtbot.waitUntil(lambda: not win._is_loading_history_batches)
+    assert first.y() - bar.value() == before + (25 if scroll_during_prepend else 0)
     assert win._visible_batch_start == 0
     assert slots == [(0, "placeholder"), (1, "placeholder"), (2, "placeholder"), (4, "card"),
                      (5, "placeholder"), (6, "card"), (7, "card")]
-    if scroll_during_prepend:
-        bar.triggerAction(QScrollBar.SliderSingleStepSub)
-    before_restore = bar.value()
-    callbacks.pop(0)()
-    assert bar.value() == before_restore + 2100
-    assert not win._is_loading_history_batches
 
 
 @pytest.mark.parametrize("heights,expected", [

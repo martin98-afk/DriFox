@@ -1,9 +1,10 @@
 ## 未发布
 
+- 修复 macOS 切换会话标签页时，鼠标停在历史刻度外仍会弹出提问预览的问题。
 
-## [v0.7.8] - 2026-11-29 (重新发布 #8)
+## [v0.7.8] - 2026-11-30 (重新发布 #11)
 
-自 v0.7.7 以来的变更 | 提交数：73 · 文件变更：385 · +25206/-9465 | 贡献者：dingma, drifox-bot, martin98-afk
+自 v0.7.7 以来的变更 | 提交数：88 · 文件变更：475 · +29114/-10887 | 贡献者：dingma, drifox-bot, martin98-afk
 
 ### ✨ 新功能 (New Features)
 
@@ -115,6 +116,55 @@
 - **命令 frontmatter 长行** (`plugins/system-commands/commands/quota-setting.md`): `description` 改为 YAML 折叠块（`>-`），长描述不再挤在一行。
 ### 🔧 其他 (Chores & Build) · 重新发布 #8 追加
 - 依赖源与包地址切换到阿里云 PyPI 镜像（`uv.lock`）。
+### ✨ 新功能 (New Features) · 重新发布 #9 追加
+- **悬浮会话标题栏** (`app/widgets/modules/title_bar_module.py` · `app/widgets/modules/chat_area_module.py` · `app/main_widget.py`): 标题栏改为悬浮在消息视口上方的半透明会话栏，渐变取当前主题内容底色混入少量强调色，沿面板顶部圆角内缘铺满、标题后方加深、向下渐隐 12 像素，消息与网页图表可从标题下方滚过；渐变与滚动条放在独立无输入背景窗上，鼠标操作穿透到消息区；滚轮经 `scroll_wheel_to` 直通消息区；浅色/深色主题切换即时刷新；收起工作台时贴合右边缘，macOS 拖动主窗口由系统同步移动。
+- **本地 MCP 连接绕过系统代理** (`app/tools/mcp_tools.py`): 新增 `_is_loopback_url` / `_loopback_httpx_client_factory` / `_http_client_kwargs`，127.0.0.1 / localhost / ::1 的 SSE 与 streamable HTTP 连接注入 `trust_env=False` 的 httpx client，macOS 开系统代理时连宿主 gateway 不再 `Server disconnected without sending a response`；外部 URL 保持 SDK 默认走代理。
+- **插件市场解包保留可执行位** (`plugins/plugin-marketplace/ui/archive_downloader.py`): tar 成员带 0o111 时解包后恢复权限，node / python / git / uvx 等运行时不再因落盘变 644 而 `Permission denied`，chmod 失败不阻断解压。
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #9 追加
+- **欢迎页正文顶部留白** (`app/widgets/modules/title_bar_module.py` · `app/main_widget.py` · `app/widgets/message_card.py`): 会话栏新增欢迎模式，欢迎页隐藏标题栏并清零视口与消息顶部边距，正文从视口顶部开始显示；切回普通会话恢复标题栏预留高度，欢迎卡片上边距归零。
+### 🎨 样式改进 (Style) · 重新发布 #9 追加
+- **消息列表滚动条随主题刷新** (`app/utils/scroll_tuning.py`): 原生滚动条样式改走 `bind_theme_qss`，深浅主题切换后滚动条配色即时更新。
+### ⚡ 性能优化 (Performance) · 重新发布 #9 追加
+- **长会话滚动与跟底** (`app/main_widget.py` · `app/widgets/modules/chat_area_module.py`): 上滚时分批加载可见消息卡片、等待期间留白；滚轮与触控板输入经 `set_wheel_input_hook(with_event=True)` 区分方向，小幅上滑即暂停自动跟底；懒加载批次落地不再把视口拽回底部，顶部载入更早消息时保留当前消息的屏幕位置。
+### ♻️ 代码重构 (Refactoring) · 重新发布 #9 追加
+- **长会话滑块摘录移除** (`app/widgets/history_span.py`): 删除滑块经过未挂载消息时绘制视口文字摘录的逻辑与 64 条摘录缓存，HistorySpan 只保留等高空白占位与网页首帧遮罩，滚轮输入直接交给视口。
+- **输入框滚动条显隐** (`app/widgets/bottom_input_area.py`): Fluent 竖条直接跟随原生可滚动范围，删除 `_SCROLLBAR_MIN_MARGIN` 阈值与「已被 maxHeight 压住」判据，内容收回视口即隐藏。
+
+### ✨ 新功能 (New Features) · 重新发布 #10 追加
+
+- **撤销消息按文件还原改动** (`app/widgets/file_undo_review.py` · `app/main_widget.py` · `app/widgets/diff_review_tab.py` · `app/utils/file_operation_recorder.py` · `docs/plugins/ui-workspace.md`): 撤销或删除最后一轮消息时，工作台打开文件清单供勾选，按文件取撤销范围内最早快照，确认后逐文件恢复；文件在预览后被外部改动时标记不可还原。回归 `tests/ui/test_file_undo_review.py`。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #10 追加
+
+- **消息历史残留空记录与重复提问** (`app/core/store/session_store.py` · `app/core/conversation/chat_session.py` · `app/widgets/ui_helpers.py` · `app/utils/history_manager.py`): 撤销或删除最后一轮消息、清空聊天时同步移除历史记录，仅剩会话启动提示视为空聊天；启动维护按库内正文删除旧版遗留的空消息，保留压缩上下文与 extras；读入会话时折叠旧快照重放的「提问前 hook + 提问」，手动中止后不再无法撤销。回归 `tests/widgets/test_undo_to_empty_sentinel.py` · `tests/core/test_consolidate_cache_bug.py`。
+- **WebEngine 右键菜单阻塞渲染探针** (`app/widgets/card_viewers.py`): 菜单改 `popup` 非阻塞并在 `aboutToHide` 清理，打开期间渲染探针和导出时的 JS 测量不再收不到回音，退出菜单不再可能崩溃。
+- **拖动主窗口时悬浮层滞后与残留** (`app/widgets/edge_navigator.py` · `app/widgets/tab_manager_window.py`): 边缘导航器原生层随窗口拖动经 `move_native_layers` 同步移动，拖动同步从会话标题栏扩展到问题刻度与悬停预览；最小化即收起，窗口不可见时不再浮出刻度。
+- **PNG 导出阻塞与测量超时** (`app/widgets/message_png_export.py` · `app/widgets/card_viewers.py`): 抓取改为生成器逐帧推进，PNG 压缩与文件写入移交后台线程池并用 `QSaveFile` 原子落盘；导出期间正文高度回报被忽略，不再干扰聊天布局，也不再报「无法测量消息正文」。
+- **PNG 导出排版变形与分段缺失** (`app/widgets/card_viewers.py`): 长消息改按 body 滚动逐段抓取、物理像素坐标拼接（2x 缩放、48px 重叠丢弃），CSS 只解除已展开区域限高并隐藏工具栏按钮；导出沿用当前卡片宽度与缩放，修复短消息底部留白与小数缩放末尾取整失败。回归 `tests/ui/test_message_png_export.py` · `tests/widgets/test_message_export.py`。
+
+### ♻️ 代码重构 (Refactoring) · 重新发布 #10 追加
+
+- **工具与 hook 描述统一** (`plugins/assistant_hub/tools/memory_tools.py` · `plugins/assistant_hub/core/memory/prompts.py` · `plugins/system-core/tools/terminal_tools.py` · `plugins/system-hooks/hooks/hooks.json` · `plugins/system-interact/tools/interaction_tools.py` · `plugins/system-team/tools/team_tools.py` · `plugins/system-timer/tools/timer_tasks.py` · `plugins/system-handoff/` · `plugins/worktree-manager/tools/worktree_tools.py`): 工具 schema 与 hook 提示措辞统一精简，行为与参数不变。
+
+### ✨ 新功能 (New Features) · 重新发布 #11 追加
+
+- **会话活动流与跨窗口控制** (`app/core/` · `app/plugins/`): 发布回复、工具、提问、审批与会话切换事件，提供订阅、历史快照与会话索引查询；动作队列增强会话校验、附件转发及窗口焦点、权限、提问控制，避免跨窗口误操作；会话活动发布改为携带会话对象并优化工具摘要，配置写入变更事件，会话聚焦支持重开；插件配置保存失败回显。
+- **window.focus_main 插件能力** (`app/plugins/capabilities/`): 新增恢复并激活主窗口的插件能力，配套集成测试。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #11 追加
+
+- **标题栏遮挡与滚动条** (`app/widgets/modules/title_bar_module.py` · `app/widgets/`): 修复对话标题和渐变背景遮住 InfoBar、菜单及弹窗；标题栏右侧控件避开原生滚动条，滚动条仅绘制滑块、轨道保持透明并避开更多按钮。
+- **侧栏开合卡顿与历史刻度消失** (`app/main_widget.py` · `app/widgets/sidebar_hover_preview.py` · `app/utils/history_manager.py`): 修复左右侧栏开合时重复刷新会话浮层造成的卡顿，以及打开左侧插件卡后历史刻度意外消失；历史会话加载统一经后端设置当前会话。
+- **项目标签点击行为** (`app/widgets/project_tray.py`): 点击项目标签切换历史会话卡与项目选择器。
+- **行内动作按钮焦点样式** (`app/widgets/`): 更新行内动作按钮焦点样式，改善无障碍访问。
+
+### 🎨 样式改进 (Style) · 重新发布 #11 追加
+
+- **标题栏与面板宽度联动** (`app/widgets/modules/` · `app/main_widget.py`): 拖动分隔条或开合侧栏时会话标题与对话面板同步调整宽度，「…」按钮靠面板右侧对齐，消息滚动条从标题渐变下方开始。
+
+### 🔧 其他 (Chores & Build) · 重新发布 #11 追加
+
+- 标题层级修复，会话活动与插件能力文档同步；新增活动重放、定向发送复核、审批冷却、window.focus_main 与历史刻度可见性等集成测试。
 
 ## [v0.7.7] - 2026-11-28 (重新发布 #7)
 

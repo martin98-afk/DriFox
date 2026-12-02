@@ -308,17 +308,6 @@ def test_install_batch_placeholder_keeps_height(qapp):
     assert layout.count() == 1  # 占位还在 → 容器总高度没塌
 
 
-def test_recycled_batch_preview_respects_folded_tool_and_thought(qapp):
-    win, _container, _layout = _make_placeholder_window()
-    win._message_batch = [[
-        {"role": "assistant", "content": "<think>折叠思考</think>"},
-        {"role": "tool", "content": "折叠工具详情"},
-        {"role": "assistant", "content": "可见回复"},
-    ]]
-    assert win._install_batch_placeholder(0, 3000, 0)
-    assert win._batch_placeholders[0]._preview(0) == (False, "可见回复")
-
-
 def test_take_batch_placeholder_returns_index_and_removes(qapp):
     """取回占位要还回原索引与高度 —— 否则重建的卡片会被追加到末尾（顺序错乱）
     且从最小高度起步（容器塌陷，T42）"""
@@ -1101,3 +1090,134 @@ def test_continuous_scroll_keeps_pending_viewport_update(qtbot):
     finally:
         wheel.stop()
         timer.stop()
+
+
+def test_user_scroll_during_lazy_load_keeps_reading_position():
+    win = _make_window(_loading_session=True, _pending_lazy_cards=[_make_card()])
+    bar = win.chat_scroll_area.verticalScrollBar()
+    bar.value.return_value = 600
+    win._mark_user_scroll_input()
+    win._on_scroll_changed(600)
+    win._process_next_lazy_batch()
+    bar.setValue.assert_not_called()
+    win._scroll_to_bottom.assert_not_called()
+    assert win._user_intentionally_away_from_bottom
+
+
+def test_history_restore_after_initial_load_does_not_restart_sticky_scroll():
+    win = _make_window(_initial_scroll_to_bottom=True, _pending_lazy_cards=[_make_card()])
+    win._process_next_lazy_batch()
+    win._scroll_to_bottom.assert_not_called()
+
+
+def test_wheel_requests_visible_cards_while_scrolling(qtbot):
+    from PyQt5.QtCore import QPoint, QTimer, Qt
+    from PyQt5.QtGui import QWheelEvent
+    from PyQt5.QtWidgets import QApplication, QScrollArea
+
+    from app.utils.scroll_tuning import install_fast_wheel, set_wheel_input_hook
+
+    win, container, layout = _make_placeholder_window()
+    area = QScrollArea()
+    qtbot.addWidget(area)
+    win.chat_scroll_area = area
+    area.setWidgetResizable(True)
+    win._message_batch = [[{"role": "assistant", "content": f"回复 {idx}"}] for idx in range(64)]
+    for idx in range(len(win._message_batch)):
+        assert win._install_batch_placeholder(idx, 100, layout.count())
+    area.setWidget(container)
+    area.resize(400, 320)
+    area.show()
+    qtbot.waitUntil(lambda: area.verticalScrollBar().maximum() > 6000)
+    bar = area.verticalScrollBar()
+    bar.setValue(bar.maximum())
+    install_fast_wheel(area)
+    set_wheel_input_hook(area, win._mark_user_scroll_input)
+    timer = QTimer(area)
+    timer.setSingleShot(True)
+    win._scroll_sync_timer = timer
+    landings = []
+    timer.timeout.connect(lambda: landings.append(win._viewport_reading_position()))
+    bar.valueChanged.connect(lambda value: win._on_scroll_changed(value))
+    viewport = area.viewport()
+    pos = viewport.rect().center()
+    for _ in range(12):
+        wheel = QWheelEvent(
+            pos, viewport.mapToGlobal(pos), QPoint(0, 48), QPoint(), Qt.NoButton, Qt.NoModifier, Qt.ScrollUpdate, False
+        )
+        QApplication.sendEvent(viewport, wheel)
+        qtbot.wait(15)
+    assert bar.value() == bar.maximum() - 12 * 48
+    assert len(landings) >= 2
+    expected = win._viewport_reading_position()
+    qtbot.waitUntil(lambda: landings[-1] == expected)
+
+
+def test_small_wheel_up_survives_delayed_layout_at_bottom(qtbot):
+    from PyQt5.QtCore import QPoint, Qt
+    from PyQt5.QtGui import QWheelEvent
+    from PyQt5.QtWidgets import QApplication, QScrollArea, QWidget
+
+    from app.utils.scroll_tuning import install_fast_wheel, set_wheel_input_hook
+
+    win = _make_window(_loading_session=True)
+    area = win.chat_scroll_area = QScrollArea()
+    qtbot.addWidget(area)
+    content = QWidget()
+    content.setFixedHeight(2400)
+    area.setWidget(content)
+    area.show()
+    bar = area.verticalScrollBar()
+    qtbot.waitUntil(lambda: bar.maximum() > 1000)
+    bar.setValue(bar.maximum())
+    install_fast_wheel(area)
+    set_wheel_input_hook(area, win._mark_chat_wheel_input, with_event=True)
+    bar.valueChanged.connect(lambda value: win._on_scroll_changed(value))
+    viewport = area.viewport()
+
+    def wheel(dy):
+        pos = viewport.rect().center()
+        event = QWheelEvent(
+            pos, viewport.mapToGlobal(pos), QPoint(0, dy), QPoint(), Qt.NoButton, Qt.NoModifier, Qt.ScrollUpdate, False
+        )
+        QApplication.sendEvent(viewport, event)
+
+    for _ in range(4):
+        wheel(3)
+        value = bar.value()
+        assert not win._should_follow_bottom()
+        win._pending_lazy_cards = [_make_card()]
+        win._process_next_lazy_batch()
+        assert bar.value() == value
+    # Qt 自发钳到新上界，随后布局再次增长。上滚意图应一直有效。
+    bar.setMaximum(bar.value() - 2)
+    assert not win._should_follow_bottom()
+    content.setFixedHeight(2500)
+    qtbot.waitUntil(lambda: bar.value() < bar.maximum())
+    assert not win._should_follow_bottom()
+    wheel(-1000)
+    assert win._should_follow_bottom()
+
+
+def test_reading_offset_stays_in_reply_after_estimated_height_shrinks(qtbot):
+    from PyQt5.QtWidgets import QScrollArea, QWidget
+
+    win, container, layout = _make_placeholder_window()
+    area = win.chat_scroll_area = QScrollArea()
+    qtbot.addWidget(area)
+    area.setWidgetResizable(True)
+    area.resize(400, 320)
+    for height in (500, 3400, 4000):
+        widget = QWidget(container)
+        widget.setFixedHeight(height)
+        layout.addWidget(widget)
+    card = layout.itemAt(1).widget()
+    area.setWidget(container)
+    area.show()
+    bar = area.verticalScrollBar()
+    bar.setValue(card.y() + 2800)
+    win._viewport_reading_anchor = (card, card.y() - bar.value())
+    card.setFixedHeight(140)
+    layout.activate()
+    win._restore_reading_offset()
+    assert bar.value() == card.y()

@@ -195,6 +195,8 @@ def _make_load_stub(cfg, provider: str, model: str, valid: dict | None = None):
     from app.main_widget import OpenAIChatToolWindow
 
     inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    inst._model_selection_anchored = True
+    inst._model_configs_force_pass = True  # 模拟 provider 已就绪后的补刷
     inst._is_destroyed = False
     inst._valid_configs = dict(valid or {})
     inst._current_provider_name = provider

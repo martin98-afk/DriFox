@@ -113,11 +113,6 @@ _ASSISTANT_MENTION_COLOR_PROP = QTextFormat.UserProperty + 3
 _COMMAND_MENTION_TYPE = QTextFormat.UserObject + 3
 _COMMAND_MENTION_NAME_PROP = QTextFormat.UserProperty + 4
 
-# 输入框滚动条显示阈值：原生滚动条真实滚动余量（maximum - pageStep）
-# 需超过该值才显示 Fluent 竖条。取一个行高量级，用于滤掉 QSS 上下
-# padding（8+4）造成的恒定 2px 噪声（空输入框原生 range 恒为 2）。
-_SCROLLBAR_MIN_MARGIN = 12
-
 # ======== 输入框 placeholder 定时轮播 tips ========
 # 只保留输入框自身相关的操作提示，不再轮播插件/命令/技能等内容
 PLACEHOLDER_TIPS = [
@@ -232,15 +227,7 @@ class SendableTextEdit(TextEdit):
 
         self._setup_glow_effect()
         self._apply_input_style()
-        # Fluent 美化滚动条按需显隐：
-        # qfluentwidgets TextEdit 基类自带 SmoothScrollDelegate，会在输入框右缘
-        # 挂一条 12px 的 Fluent 竖条（SmoothScrollBar）。它自带的判据是
-        # `maximum() > 0`，但 QTextEdit 的 QSS 上下 padding（8+4）让原生竖条
-        # range 恒为 2（viewport 34 vs 文档 32）→ 该判据永远为真，空输入框
-        # 也会显示一条假滚轮（67efafc8 曾用永久 setForceHidden(True) 治它）。
-        # 永久隐藏的代价是内容超出 maxHeight 后**没有任何可见滚动条**
-        # （用户实测「输入框滚轮显示不出来」，2026-10-21）。改为按真实滚动
-        # 余量收放（见 _needs_input_scrollbar），两个场景同时成立。
+        # Fluent 条跟随原生可滚动范围，内容收回视口时同步隐藏。
         try:
             self.scrollDelegate.vScrollBar.rangeChanged.connect(self._on_fluent_vbar_range_changed)
             self.scrollDelegate.hScrollBar.setForceHidden(True)  # 输入框永不横滚
@@ -383,44 +370,18 @@ class SendableTextEdit(TextEdit):
         self._adjust_height_to_content()
 
     def _on_fluent_vbar_range_changed(self, rng=None):
-        """按真实滚动余量收放 Fluent 竖条。
-
-        不能直接用 `maximum() > 0`：QTextEdit 的 QSS 上下 padding
-        （8+4）让原生竖条 range 恒为 2（viewport 34 vs 文档 32），
-        SmoothScrollBar 自带的 `setVisible(max>0)` 因此永远为真，
-        空输入框也会显示一条假滚轮（67efafc8 的原始诉求）。
-
-        真实判据取「已被 maxHeight 压住 + 文档仍超高」：此时内容确实
-        滚不动，才需要可见滚动条；其余状态（未达上限、内容收缩）一律收起。
-        """
+        """同步原生滚动范围与 Fluent 竖条的可见状态。"""
         try:
-            bar = self.scrollDelegate.vScrollBar
+            self.scrollDelegate.vScrollBar.setVisible(self._needs_input_scrollbar())
         except AttributeError:
-            return
-        if self._needs_input_scrollbar():
-            bar.setVisible(True)
-        else:
-            bar.hide()
+            pass  # 未安装 Fluent delegate
 
     def _needs_input_scrollbar(self) -> bool:
-        """输入框是否真的需要竖直滚动条。
-
-        判据直接读原生滚动条的**真实滚动余量**（maximum - pageStep），
-        而不是「高度是否已达上限」：高度没推到 300 但内容已超长
-        （初始化标志未清、拖拽期跳过重算、文档高度未算出的分支）时，
-        上限判据会误判为不需要滚动，滚动条照样不显示。
-
-        QSS 上下 padding（8+4）让原生 range 恒为 2（viewport 34 vs 文档 32），
-        因此阈值不能取 `maximum() > 0`（那正是 SmoothScrollBar 自带的判据，
-        永远为真、空输入框也显示假滚轮）。取「余量超过一个行高」：
-        既排除 2px 的 padding 噪声，又能覆盖任何内容真的超出视口的情形。
-        """
-        try:
-            vsb = self.verticalScrollBar()
-            return (vsb.maximum() - vsb.pageStep()) > _SCROLLBAR_MIN_MARGIN
-        except Exception:
-            # 探测失败时保守收起（不制造假滚条）
-            return False
+        bar = self.verticalScrollBar()
+        overflow = bar.maximum() - bar.minimum()
+        # 自动增高时 Qt 的 pageStep 可能仍是上一次的视口高度。
+        # 用范围加一页还原内容高度，可排除短文本的虚假溢出，也不用触发文档全量排版。
+        return overflow > 0 and overflow + bar.pageStep() > self.viewport().height()
 
     def _rotate_placeholder_tip(self):
         """定时随机切换 placeholder tips (QTimer 15s 触发 random.choice)"""

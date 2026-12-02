@@ -9,6 +9,13 @@ from __future__ import annotations
 from typing import Any, Optional
 
 
+def normalize_tool_name(name: str) -> str:
+    """将插件收到的工具名归一化为注册表中的原生名称。"""
+    from app.tools.tool_name_mapper import ToolNameMapper
+
+    return ToolNameMapper.to_native(name)
+
+
 class RegistryProxy:
     """registry 实例的惰性只读代理（缺方法时该键返回 None）。
 

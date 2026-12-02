@@ -40,7 +40,7 @@ _LEVEL_RE = re.compile(r"\b(ERROR|CRITICAL|WARNING|SUCCESS)\b")
 def _log_dir() -> Path:
     """日志目录（与 main.py 传给 setup_logging 的路径一致）"""
     try:
-        from app.utils.utils import get_app_data_dir
+        from app.plugins.sdk import get_app_data_dir
 
         return get_app_data_dir() / "logs"
     except Exception:

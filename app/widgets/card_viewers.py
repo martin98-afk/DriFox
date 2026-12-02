@@ -17,7 +17,7 @@ import weakref
 from datetime import datetime
 from functools import lru_cache
 from html import escape, unescape
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Generator, List, Optional
 import orjson as json
 import sip
 from loguru import logger
@@ -41,6 +41,7 @@ from PyQt5.QtGui import (
     QBrush,
     QColor,
     QFontMetrics,
+    QImage,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -516,8 +517,8 @@ class ConsoleMonitorPage(QWebEnginePage):
             if reading is not None and reading != getattr(self, "_last_card_reading", False):
                 self._last_card_reading = reading
                 self._dispatch_geometry("card_reading", reading)
-            # 未挂载正文的低骨架不能把仍有摘录的正文区收成一条空白。
-            if not (self.__dict__.get("_history_excerpt") is not None and h < 40 and dom_text_len == 0):
+            # 未挂载正文的低骨架不能把仍有遮罩的正文区收成一条空白。
+            if not (self.__dict__.get("_history_cover") is not None and h < 40 and dom_text_len == 0):
                 if msg.startswith("pywebview_group_height:"):
                     self._dispatch_geometry("group_height", h)
                 else:
@@ -541,15 +542,15 @@ class ConsoleMonitorPage(QWebEnginePage):
             url = msg.removeprefix("pywebview_script_failed:")
             _defer_emit(self, lambda: self.skeletonScriptFailed.emit(url))
         elif msg.startswith(("pywebview_history_painted:", "pywebview_history_presented:")):
-            excerpt = self.__dict__.get("_history_excerpt")
+            cover = self.__dict__.get("_history_cover")
             phase, token = msg.split(":", 1)
-            if excerpt is not None and token == excerpt.token:
-                if sip.isdeleted(excerpt):
-                    self.__dict__.pop("_history_excerpt")
+            if cover is not None and token == cover.token:
+                if sip.isdeleted(cover):
+                    self.__dict__.pop("_history_cover")
                 elif phase == "pywebview_history_painted":
-                    excerpt.reveal_web_content(self)
+                    cover.reveal_web_content(self)
                 else:
-                    excerpt.dismiss(self)
+                    cover.dismiss(self)
         elif msg == "pywebview_ready":
             self.contentReady.emit()
         elif msg.startswith("pywebview_action:"):
@@ -720,11 +721,14 @@ class _DialogEventFilter(QObject):
     # Show=17, FocusIn=8（弹窗出现）; Hide=18, Close=19, Destroy=52（弹窗关闭/销毁兜底恢复）
     _WATCHED_EVENT_TYPES = (17, 8, 18, 19, 52)
     # 弹窗类名关键词（与原每 viewer 独立过滤器的判定一致）
+    # 不含 InfoBar：它是非模态轻量通知，不需要为它下移 WebView；
+    # 命中关键词会走 lower 分支（ viewer/parent 一路 lower），
+    # 而恢复只在 _hidden_dialogs 登记过时才触发，
+    # InfoBar 不登记 → 关闭后消息卡片永久停在背景层下方（实测 z 序 1→0）。
     _POPUP_KEYWORDS = (
         "Dialog",
         "Popup",
         "Flyout",
-        "InfoBar",
         "Toast",
         "ComboBox",
         "Menu",
@@ -921,6 +925,27 @@ def _logical_height_cap(dpr, physical_limit: int = _PHYSICAL_TEXTURE_LIMIT) -> i
     """
     dpr = float(dpr) if dpr and float(dpr) > 0 else 1.0
     return max(2000, int(physical_limit / dpr))
+
+
+def _export_segment_offsets(total_height: int, viewport_height: int, overlap: int = 48) -> list[int]:
+    """返回纵向导出分段的文档偏移，保证段间顺序与内容连续。
+
+    WebEngine 的合成面有单边和面积上限，长消息不能靠一次性撑高视图抓取。
+    分段之间保留少量重叠，拼接时丢弃重叠区，避免文字贴着分段边界时被裁掉。
+    """
+    total = max(1, int(total_height))
+    viewport = max(1, int(viewport_height))
+    if total <= viewport:
+        return [0]
+
+    step = max(1, viewport - max(0, int(overlap)))
+    offsets = [0]
+    while offsets[-1] + viewport < total:
+        next_offset = min(total - viewport, offsets[-1] + step)
+        if next_offset <= offsets[-1]:
+            break
+        offsets.append(next_offset)
+    return offsets
 
 
 def _show_export_info_bar(widget, ok: bool, title: str, msg: str) -> None:
@@ -1899,6 +1924,7 @@ class CodeWebViewer(QWebEngineView):
         保留，池中 viewer 的 PID 要交给 B4 强回收护栏做「在用」判定，
         清零会让该进程被误杀。
         """
+        self._cancel_pending_export()
         try:
             if self.page() and self._is_js_ready:
                 self.page().runJavaScript(_RESET_CONTENT_FOR_REUSE_JS)
@@ -1986,9 +2012,9 @@ class CodeWebViewer(QWebEngineView):
         self._live_probe_gen += 1
         self._live_watch_attempts = 0
         page = self.page()
-        excerpt = page.__dict__.pop("_history_excerpt", None) if page is not None else None
-        if excerpt is not None and not sip.isdeleted(excerpt):
-            excerpt.dismiss(page)
+        cover = page.__dict__.pop("_history_cover", None) if page is not None else None
+        if cover is not None and not sip.isdeleted(cover):
+            cover.dismiss(page)
         self._last_render_output_bytes = -1
         self._render_inflight = False
         self._render_pending = None
@@ -2111,6 +2137,8 @@ class CodeWebViewer(QWebEngineView):
         self._on_height_reported(h, group_motion=True)
 
     def _on_height_reported(self, h, group_motion=False):
+        if self.__dict__.get("_exporting_image"):
+            return  # 导出样式的临时正文高度不能参与聊天窗口布局
         # delegate wheel 抢断补装：高频回报时仅一次 is 比较，崩溃重建后自然重装
         self._ensure_wheel_filter_installed()
         # [render-watchdog] 文档已有高度 = 内容确实落地，清空自愈计数并停表
@@ -2173,7 +2201,7 @@ class CodeWebViewer(QWebEngineView):
         if group_motion:
             self.groupHeightChanged.emit(final_h)
         elif abs(self.height() - final_h) > 2 or (
-            (page := self.__dict__.get("_page")) is not None and page.__dict__.get("_history_excerpt") is not None
+            (page := self.__dict__.get("_page")) is not None and page.__dict__.get("_history_cover") is not None
         ):
             # 正文恰与估高相同也要通知卡片解除固定高度。
             self.contentHeightChanged.emit(final_h)
@@ -9012,13 +9040,13 @@ class CodeWebViewer(QWebEngineView):
             self._has_charts = True
 
     def _history_content_script(self, script):
-        excerpt = self.page().__dict__.get("_history_excerpt")
-        if excerpt is None:
+        cover = self.page().__dict__.get("_history_cover")
+        if cover is None:
             return script
         # 先上报正文高度，再给宿主布局和 Chromium 合成新尺寸的机会。
-        return excerpt.prepare_web_content(script) + (
+        return cover.prepare_web_content(script) + (
             "\n;requestAnimationFrame(() => { reportHeight(); requestAnimationFrame(() => "
-            f"requestAnimationFrame(() => console.log('pywebview_history_painted:{excerpt.token}'))); }});"
+            f"requestAnimationFrame(() => console.log('pywebview_history_painted:{cover.token}'))); }});"
         )
 
     def _perform_update(self):
@@ -11414,7 +11442,7 @@ class CodeWebViewer(QWebEngineView):
 
         # 导出
         export_action = menu.addAction(get_icon("导入"), "导出")
-        export_action.triggered.connect(self._export_message)
+        export_action.triggered.connect(self._export_message, Qt.QueuedConnection)
 
         # Phase D：插件右键菜单项（target="message_card"）
         context = {
@@ -11425,10 +11453,15 @@ class CodeWebViewer(QWebEngineView):
         self._current_context_menu = menu  # 供 action_func 返回 False 时关闭菜单
         self._inject_plugin_context_actions(menu, context)
 
-        try:
-            menu.exec_(self.mapToGlobal(pos))
-        finally:
-            self._current_context_menu = None
+        def release_menu():
+            if self._current_context_menu is menu:
+                self._current_context_menu = None
+            menu.deleteLater()
+
+        # WebEngine 在 Chromium 回调里发出右键信号。菜单须立即返回，
+        # 否则打开期间的渲染探针和导出时的 JS 测量都收不到回音。
+        menu.aboutToHide.connect(release_menu)
+        menu.popup(self.mapToGlobal(pos))
 
     def _resolve_window_id(self):
         """沿父链查找窗口 window_id（注入插件菜单 context 用）"""
@@ -11570,14 +11603,29 @@ class CodeWebViewer(QWebEngineView):
         """
         from PyQt5.QtWidgets import QFileDialog
 
-        default_name = self._get_default_filename()
-        file_path, selected_filter = QFileDialog.getSaveFileName(
-            self, "导出消息", default_name, "PNG 图片 (*.png);;Markdown (*.md);;HTML (*.html)"
-        )
-
-        if not file_path:
+        if self.__dict__.get("_image_export") or self.__dict__.get("_export_dialog"):
             return
+        dialog = QFileDialog(self, "导出消息")
+        # Windows 原生保存对话框使用阻塞的模态循环，期间 Qt 定时器不再投递。
+        dialog.setOption(QFileDialog.DontUseNativeDialog)
+        dialog.setAcceptMode(QFileDialog.AcceptSave)
+        suffixes = {"PNG 图片 (*.png)": "png", "Markdown (*.md)": "md", "HTML (*.html)": "html"}
+        dialog.setNameFilters(list(suffixes))
+        dialog.setDefaultSuffix("png")
+        dialog.filterSelected.connect(lambda selected: dialog.setDefaultSuffix(suffixes[selected]))
+        dialog.selectFile(self._get_default_filename())
 
+        def finish_dialog(result):
+            self._export_dialog = None
+            if result == QFileDialog.Accepted:
+                self._save_export(dialog.selectedFiles()[0], dialog.selectedNameFilter())
+            dialog.deleteLater()
+
+        self._export_dialog = dialog
+        dialog.finished.connect(finish_dialog)
+        dialog.open()
+
+    def _save_export(self, file_path: str, selected_filter: str) -> None:
         try:
             is_png = "PNG" in selected_filter or file_path.lower().endswith(".png")
             is_html = "HTML" in selected_filter or file_path.lower().endswith(".html")
@@ -11613,7 +11661,7 @@ class CodeWebViewer(QWebEngineView):
             logger.error(f"导出失败: {e}")
             _show_export_info_bar(self, False, "导出失败", str(e))
 
-    def _run_js_sync(self, js_code: str, timeout_ms: int = 2000) -> str:
+    def _run_js_sync(self, js_code: str, timeout_ms: int = 2000) -> Any:
         """同步执行 JavaScript 并返回结果"""
         from PyQt5.QtCore import QEventLoop, QTimer
 
@@ -11679,7 +11727,7 @@ class CodeWebViewer(QWebEngineView):
         Returns:
             填充实心卡片背景 + 绘制 source 的合成 pixmap
         """
-        from PyQt5.QtGui import QPainter, QPixmap
+        from PyQt5.QtGui import QImage, QPainter, QPixmap
 
         if width <= 0 or height <= 0:
             return source
@@ -11889,7 +11937,141 @@ class CodeWebViewer(QWebEngineView):
             return self._grab_render_widget()
         return result
 
-    def _capture_full_content(self) -> "QPixmap":
+    def _capture_full_content(self) -> Generator[str | None, Any, QImage]:
+        """以当前排版抓取 body 的可滚动内容，在物理像素坐标中逐段拼接。"""
+        # 每次 yield 把控制权还给 Qt：字符串请求 JS 回调，None 等待下一帧。
+        # html 接管 viewport 的 overflow，body 单独滚动。border-box 确保 padding
+        # 包含在每段可见高度内。只解除已展开区域的限高，保留收起的工具摘要。
+        prepare = """
+            (() => {
+                const body = document.body;
+                const style = document.createElement('style');
+                style.id = 'dfx-export-style';
+                const scroll = [body, ...body.querySelectorAll(
+                    '#tool-content,.think-content,.result-content,.dfx-group-body,.code-container,' +
+                    '.code-content,.table-scroll-wrapper,.echarts-container'
+                )]
+                    .filter(el => el.scrollTop || el.scrollLeft)
+                    .map(el => [el, el.scrollTop, el.scrollLeft]);
+                const suppressScroll = window._suppressScrollEvent;
+                const rootScroll = [window.scrollX, window.scrollY];
+                style.textContent = `
+                    html { overflow: hidden !important; }
+                    body {
+                        box-sizing: border-box !important; height: auto !important;
+                        max-height: min(100vh, 1200px) !important;
+                        overflow-y: scroll !important; scroll-behavior: auto !important;
+                    }
+                    #tool-section:not([data-collapsed="true"]) #tool-content,
+                    .think-content, .result-content, .code-container, .code-content,
+                    .dfx-group-body[data-live], .table-scroll-wrapper, .echarts-container {
+                        max-height: none !important;
+                    }
+                    .cm-collapsible[data-expanded="true"] > .cm-collapsible__body { height: auto !important; }
+                    .chart-toolbar, .code-btn { visibility: hidden !important; }
+                    *, *::before, *::after { transition: none !important; }
+                `;
+                style.restore = () => {
+                    style.remove();
+                    body.scrollTop = 0;
+                    for (const [el, top, left] of scroll) {
+                        // Chromium 会把浮点 scrollTop 换回整数设备像素时向零截断。
+                        const bias = 0.01 / window.devicePixelRatio;
+                        el.scrollTop = top + Math.sign(top) * bias;
+                        el.scrollLeft = left + Math.sign(left) * bias;
+                    }
+                    window.scrollTo(...rootScroll);
+                    window._suppressScrollEvent = suppressScroll;
+                    if (typeof reportHeightDebounced === 'function') reportHeightDebounced();
+                };
+                document.head.appendChild(style);
+                window._suppressScrollEvent = true;
+                window.scrollTo(0, 0);
+                body.scrollTop = 0;
+                return [body.scrollHeight, body.clientHeight, window.devicePixelRatio];
+            })()
+        """
+        if self.__dict__.get("_exporting_image"):
+            raise RuntimeError("消息图片正在导出")
+        self._exporting_image = True
+        try:
+            geometry = yield prepare
+            if not geometry or min(geometry) <= 0:
+                raise RuntimeError("无法测量消息正文")
+            total, viewport, scale = geometry
+            width = round(self.width() * self.devicePixelRatioF())
+            result = QImage(width, round(total * scale), QImage.Format_ARGB32_Premultiplied)
+            pixels = result.bits()
+            if pixels is None:
+                raise RuntimeError("无法为消息长图分配内存")
+            pixels.setsize(result.sizeInBytes())
+            background = self._get_card_bg_color()
+            covered = 0
+            for offset in _export_segment_offsets(total, viewport, min(48, viewport // 4)):
+                last_segment = offset > 0 and offset + viewport >= total
+                target = "document.body.scrollHeight" if last_segment else offset
+                yield f"""
+                    (() => {{
+                        const style = document.getElementById('dfx-export-style');
+                        document.body.scrollTop = {target};
+                        style.ready = false;
+                        requestAnimationFrame(() => requestAnimationFrame(() => style.ready = true));
+                    }})()
+                """
+                deadline = time.monotonic() + 2
+                while True:
+                    # 等待滚动后的合成帧，并读取浏览器实际采用的位置（高 DPI 下可为小数）。
+                    sample = yield """
+                        (() => {
+                            const style = document.getElementById('dfx-export-style');
+                            if (!style || !style.ready) return null;
+                            const b = document.body;
+                            return [b.scrollTop, b.clientHeight, b.scrollHeight];
+                        })()
+                    """
+                    if sample:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("等待消息画面刷新超时")
+                    yield None
+                top, visible, height = sample
+                frame = self._grab_render_widget().toImage()
+                start = round(top * scale)
+                visible_px = min(round((top + visible) * scale) - start, frame.height())
+                # CSSOM 把 scrollHeight / clientHeight 取整，最大 scrollTop 可以是小数。
+                # 确认已滚到底后，从图片底边对齐最后一帧，吸收亚 CSS 像素的取整差。
+                if last_segment and abs(start + visible_px - result.height()) <= math.ceil(scale):
+                    start = result.height() - visible_px
+                end = min(result.height(), start + visible_px)
+                if height != total or frame.width() != width or start > covered or end <= covered:
+                    raise RuntimeError("导出时消息布局发生变化，请重试")
+                # Qt 光栅画笔在 32767px 以外会静默漏画。在小图上合成透明背景，
+                # 再将连续的完整像素行写入长图，目标位置不受画笔坐标上限约束。
+                strip = QImage(width, end - covered, result.format())
+                if strip.isNull():
+                    raise RuntimeError("无法为消息分段分配内存")
+                strip.fill(background)
+                painter = QPainter(strip)
+                try:
+                    painter.drawImage(strip.rect(), frame, strip.rect().translated(0, covered - start))
+                finally:
+                    painter.end()
+                source = strip.constBits()
+                if source is None:
+                    raise RuntimeError("无法读取消息分段")
+                pixels[covered * result.bytesPerLine() : end * result.bytesPerLine()] = source.asstring(
+                    strip.sizeInBytes()
+                )
+                covered = end
+            if covered != result.height():
+                raise RuntimeError("未能截取消息末尾，请重试")
+            return result
+        finally:
+            self._exporting_image = False
+            if not sip.isdeleted(self) and self.page():
+                self.page().runJavaScript("document.getElementById('dfx-export-style')?.restore()")
+
+    def _capture_full_content_legacy(self) -> "QPixmap":
         """截取消息的完整内容为一张高清大图（3x 物理像素 + 实心背景合成）
 
         策略：临时 setZoomFactor(3) 并把控件尺寸×3（布局视口 CSS 宽度 = w*3/3 = w
@@ -12046,22 +12228,31 @@ class CodeWebViewer(QWebEngineView):
         return result
 
     def _export_as_image(self, file_path: str):
-        """将当前消息内容导出为 PNG 图片（全内容截取 + 智能拼接）"""
+        """将当前消息内容导出为 PNG 图片。"""
 
-        # 1. 截取全内容大图
-        full = self._capture_full_content()
-        if full.isNull():
-            raise RuntimeError("截图生成失败，无法获取渲染内容")
+        from app.widgets.message_png_export import MessagePngExport
 
-        # 2. 若内容超出视图高度，均匀分段后水平拼接为矩形图
-        if full.height() > full.width() * 1.5:
-            result = self._split_and_stitch(full)
+        if self.__dict__.get("_image_export"):
+            return
+        job = MessagePngExport(self, file_path, self._capture_full_content(), _RENDER_POOL)
+        self._image_export = job
+        job.finished.connect(self._image_export_finished)
+        job.start()
+
+    def _image_export_finished(self, file_path: str, error: str) -> None:
+        self._image_export = None
+        if error:
+            logger.error(f"导出失败: {error}")
+            _show_export_info_bar(self, False, "导出失败", error)
         else:
-            result = full
+            logger.info(f"消息已导出为图片: {file_path}")
+            _show_export_info_bar(self, True, "文件已导出", file_path)
 
-        result.save(file_path, "PNG")
-        logger.info(f"消息已导出为图片: {file_path}")
-        _show_export_info_bar(self, True, "文件已导出", file_path)
+    def _cancel_pending_export(self) -> None:
+        if dialog := self.__dict__.get("_export_dialog"):
+            dialog.reject()
+        if job := self.__dict__.get("_image_export"):
+            job.cancel_capture()
 
     def _convert_md_to_html(self, markdown_text: str) -> str:
         """将 Markdown 文本转换为独立 HTML 页面"""
@@ -12320,6 +12511,7 @@ class CodeWebViewer(QWebEngineView):
         """
         # 🔧 内存修复：从全局单例过滤器注销，防止注册表持有对已销毁
         # CodeWebViewer 实例的引用，导致 GC 无法回收且事件循环误调用已释放对象
+        self._cancel_pending_export()
         _dialog_event_filter.unregister(self)
         self._page_skeleton = None
 

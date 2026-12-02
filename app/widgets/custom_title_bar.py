@@ -36,7 +36,7 @@ from PyQt5.QtCore import (
     QVariantAnimation,
     pyqtSignal,
 )
-from PyQt5.QtGui import QColor, QCursor, QIcon, QLinearGradient, QPainter, QPainterPath
+from PyQt5.QtGui import QColor, QCursor, QIcon, QLinearGradient, QPainter, QPainterPath, QPalette
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
 
 from loguru import logger
@@ -479,8 +479,8 @@ class CustomTabButton(QWidget):
     def set_font_size(self, size: int) -> None:
         """更新文字字号（宿主在系统字号变化时调用，幂等）
 
-        ``_label_css_key`` 不含字号，同色同字重下 QSS 短路会吞掉新字号，
-        所以这里显式失效缓存键。
+        字号进 ``_label_style_key``；颜色 key 也含字号，这里显式失效后
+        ``_apply_label_color`` 会同时刷新字体 QSS 与 palette。
         """
         size = int(size)
         if size == self._font_size:
@@ -632,16 +632,18 @@ class CustomTabButton(QWidget):
             )
         self.update()
 
-    #: 文字色插值量化步长。``setStyleSheet`` 会触发整棵子树的 QSS 重解析 +
-    #: polish，在 180ms 动画里逐帧调用是标题栏掉帧的主要来源；量化到 1/64
-    #: 色阶（肉眼无差）后，一次状态切换的 setStyleSheet 次数从 ~11 降到 ~4。
+    #: 文字色插值量化步长。颜色走 palette（setPalette 只触发重绘，不重解析
+    #: QSS），量化保留是为了减少无意义 update；1/64 色阶肉眼无差。
     COLOR_STEPS = 64
 
     def _apply_label_color(self) -> None:
         """按进度插值文字颜色：未选中 → hover(半程) → 选中(全程)
 
-        结果按「量化进度 + 字重 + 主题色」缓存，key 不变则跳过 setStyleSheet。
-        主题色进了 key，所以 refresh_style() 走同一条路径也能正确失效。
+        颜色走 QPalette、不写进 QSS：``setStyleSheet`` 会触发整棵子树的 QSS
+        重解析 + polish，hover 动画逐帧调用是标题栏掉帧的主要来源（低配机
+        上表现为动画卡在半深色不动）。字体/字重变化频率低，仍走 QSS。
+
+        结果按「量化进度 + 字重 + 主题色」缓存，key 不变则跳过更新。
         """
         if not hasattr(self, "_label"):
             return
@@ -654,12 +656,28 @@ class CustomTabButton(QWidget):
         if key == self._label_css_key:
             return
         self._label_css_key = key
+        self._ensure_label_style(weight)
         t = q / self.COLOR_STEPS
-        r = int(round(from_c.red() + (to_c.red() - from_c.red()) * t))
-        g = int(round(from_c.green() + (to_c.green() - from_c.green()) * t))
-        b = int(round(from_c.blue() + (to_c.blue() - from_c.blue()) * t))
+        color = QColor(
+            int(round(from_c.red() + (to_c.red() - from_c.red()) * t)),
+            int(round(from_c.green() + (to_c.green() - from_c.green()) * t)),
+            int(round(from_c.blue() + (to_c.blue() - from_c.blue()) * t)),
+        )
+        # QLabel 的文本色由 WindowText 角色绘制；Text 一并设置以兼容
+        # 不同主题对 foregroundRole 的改写。QSS 不含 color，palette 才能生效。
+        pal = self._label.palette()
+        pal.setColor(QPalette.WindowText, color)
+        pal.setColor(QPalette.Text, color)
+        self._label.setPalette(pal)
+
+    def _ensure_label_style(self, weight: int) -> None:
+        """字体/字重 QSS 只在变化时重设（同样按 key 短路）。"""
+        key = (int(weight), int(self._font_size))
+        if key == getattr(self, "_label_style_key", None):
+            return
+        self._label_style_key = key
         self._label.setStyleSheet(
-            f"color: rgb({r}, {g}, {b}); background: transparent;"
+            f"background: transparent;"
             f" {get_font_family_css()} {font_size_css(self._font_size)}; font-weight: {weight};"
         )
 

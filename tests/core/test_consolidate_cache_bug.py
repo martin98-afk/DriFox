@@ -95,3 +95,50 @@ class TestConsolidateCacheInvalidation:
         msgs[0]["_hook_event"] = "TeamMail"
         second = consolidate_messages(msgs)
         assert second[0].get("_hook_event") == "TeamMail"
+
+
+def test_session_append_keeps_worker_snapshot_independent():
+    from app.core.conversation.chat_session import ChatSession
+
+    hooks = [{"role": "user", "_hook_event": "SessionStart", "content": f"hook {i}"} for i in range(3)]
+    session = ChatSession()
+    session.set_messages(hooks)
+    session.add_user_message("继续", _turn_id="first")
+    assert len(consolidate_messages(hooks)) == 3
+
+    hooks.append(dict(session.messages[-1]))
+    session.set_messages(hooks)
+    assert [msg["_turn_id"] for msg in session.messages if "_turn_id" in msg] == ["first"]
+
+
+def test_replayed_input_is_repaired_on_load_and_lazy_reload():
+    from app.core.conversation.chat_session import ChatSession
+    from app.core.conversation.message_content import find_turn_index
+
+    start = {"role": "user", "_hook_event": "SessionStart", "content": "会话上下文"}
+    hook = {"role": "user", "_hook_event": "PreUserMessage", "content": "本轮上下文"}
+    question = {"role": "user", "_turn_id": "original", "content": "继续", "ts_ms": 42}
+    retry = {**question, "_turn_id": "resent"}
+    history = [start, *([hook, question] * 3), retry]
+    session = ChatSession.from_dict({"messages": history})
+    session._messages_loader = lambda _: history
+
+    for _ in range(2):
+        assert [m["content"] for m in session.messages] == ["会话上下文", "本轮上下文", "继续", "继续"]
+        assert session.message_count == 4
+        assert find_turn_index(session.messages, "original") == 0
+        assert find_turn_index(session.messages, "resent") == 1
+        session.release_messages()
+    assert len(history) == 8
+
+
+def test_conflicting_turn_records_are_preserved():
+    from app.core.conversation.chat_session import ChatSession
+    from app.core.conversation.message_content import find_turn_index
+
+    question = {"role": "user", "content": "继续", "_turn_id": "conflict"}
+    reply = {"role": "assistant", "content": "回答"}
+    for messages in ([question, {**question, "ts_ms": 99}], [question, reply, question]):
+        session = ChatSession(messages=messages)
+        assert len(session.messages) == len(messages)
+        assert find_turn_index(session.messages, "conflict") is None

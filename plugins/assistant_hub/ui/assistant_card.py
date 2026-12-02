@@ -408,9 +408,9 @@ class AssistantCardWidget(QWidget):
         """
         target = self._persona_save_dir()
         try:
-            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+            from . import _hide_assistant_card
 
-            UIPluginRegistry.get_instance().hide_floating_card_globally(CARD_ID)
+            _hide_assistant_card()
         except Exception as e:
             logger.warning(f"[assistant_hub] 关闭助手中心失败: {e}")
         try:
@@ -846,9 +846,9 @@ class AssistantCardWidget(QWidget):
         if not self._active_aid:
             return
         try:
-            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+            from . import _hide_assistant_card
 
-            UIPluginRegistry.get_instance().hide_floating_card_globally(CARD_ID)
+            _hide_assistant_card()
         except Exception as e:
             logger.warning(f"[assistant_hub] 关闭助手中心失败: {e}")
         try:
@@ -1064,9 +1064,9 @@ class AssistantCardWidget(QWidget):
         if not self._active_aid:
             return
         try:
-            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+            from . import _hide_assistant_card
 
-            UIPluginRegistry.get_instance().hide_floating_card_globally(CARD_ID)
+            _hide_assistant_card()
         except Exception as e:
             logger.warning(f"[assistant_hub] 关闭助手中心失败: {e}")
         try:

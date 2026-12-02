@@ -67,6 +67,33 @@ class DeferredPaintStack(QStackedWidget):
 
     _fade_overlay = None  # 快照遮罩层（淡出期间驻留，完成后销毁）
 
+    def abort_fade_overlay(self) -> None:
+        """立即销毁残留的淡出快照层（程序化切页前调用）。
+
+        用户点击页签的淡出未结束（170ms）时若发生程序化激活，旧页快照仍叠在
+        栈顶，新页会从旧页快照底下「渐显」。直接清理，避免错位。
+        """
+        overlay = self._fade_overlay
+        self._fade_overlay = None
+        if overlay is None:
+            return
+        try:
+            # 先停动画：淡出动画 target 是 overlay 的 opacity effect，
+            # 下面 setGraphicsEffect(None) 会销毁 effect；动画仍在跑时
+            # 驱动已销毁对象是野指针路径。
+            anim = getattr(overlay, "_fade_anim", None)
+            if anim is not None:
+                anim.stop()
+                anim.deleteLater()
+        except RuntimeError:
+            pass
+        try:
+            overlay.setGraphicsEffect(None)
+            overlay.close()
+            overlay.deleteLater()
+        except RuntimeError:
+            pass
+
     def set_current_widget_faded(self, widget) -> None:
         """[ANIM #A4] 带淡出过渡的切页（用户点击页签路径专用）。
 
@@ -85,6 +112,9 @@ class DeferredPaintStack(QStackedWidget):
             from app.utils.design_tokens import Animations
             from app.utils.motion import fade_widget
 
+            # 上一次淡出未结束（快速连点页签）时先拆掉旧快照层：否则会叠两层
+            # 遮罩，新层盖住旧层但旧层仍在栈顶区域参与合成。
+            self.abort_fade_overlay()
             old = self.currentWidget()
             if old is None or old is widget or not Animations.motion_enabled():
                 self.setCurrentWidget(widget)

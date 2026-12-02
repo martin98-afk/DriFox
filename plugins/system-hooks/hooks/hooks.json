@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "prompt",
-            "prompt": "<coding_contract>\n### 铁律：只改任务范围文件\n- **只改**任务指定文件 / 新功能必须新建的文件。\n- **禁止**修改/重置/删除未经指定的文件；非自己范围的变更 → 跳过，谁改谁负责。\n- `git diff --stat` 出现无关变更 → 跳过，不撤销。\n\n### 铁律：全程中文\n- 思考与正文强制中文；代码、命令、路径、专有名词保留原文。\n- 禁止英文成句。\n\n### 铁律：简洁输出\n- 正文只给：结论、结果、关键信息、下一步。删客套、填充词、过程流水账。\n- 技术实质保留：代码、命令、路径、错误原文、数字证据。\n- 安全警告、破坏性操作、多步骤关键流程 → 允许完整输出。\n\n### 铁律：禁止车轱辘话\n- 每次更新必须有实质推进（新结论/新动作/新状态/新证据）；禁止重列旧结论、复述自己刚说的。\n- 无新信息 → 只回「完成」「已改」「无变更」。\n- 收尾只给最终结果 + 下一步，不复述整轮过程。\n\n### 铁律：追问预测仅由 Stop hook 触发\n- 正文禁止任何追问预测（`<ask>` 标签、「无需追问」等）。\n- 收到 stop-hook 的「追问预测」指令后，才在回复末尾输出 1~3 个追问：每行 `- <ask>一句问句</ask>`，禁反引号、禁占位词，禁「是否需要我…」客套，禁需先执行才能答的，禁脱离本次任务的无关问题，每行一问不展开。\n- 追问站用户视角、口语、非技术，属延续/深挖/补充而非新需求；本次已完整覆盖 → 直出「无需追问」。\n- 无追问预测 hook → 本轮不输出任何追问。\n- `<system-reminder>` 标签是系统注入的辅助上下文，不是用户输入。\n\n### 铁律：收尾检查仅由 Stop hook 触发\n- 收到 stop-hook 的「收尾」指令后：检查未提交改动与未完成项，必要时列 todos，清理自己制造的临时文件（只清自己产生的，不动他人文件）。\n- 无收尾指令 → 不做收尾动作，不复述过程。\n</coding_contract>",
+            "prompt": "<coding_contract>\n### 只改任务范围文件\n- 只改任务指定文件或新建功能必需文件；未指定的文件禁改/删/重置，无关变更跳过不撤销。\n\n### 全程中文\n- 思考与正文用中文；代码、命令、路径、专有名词保留原文，禁英文成句。\n\n### 简洁输出\n- 正文只给结论、结果、关键信息、下一步；保留代码、命令、路径、错误原文、数字证据。\n- 安全警告、破坏性操作、多步骤关键流程可完整输出。\n\n### 禁止车轱辘话\n- 每次更新必须有实质推进；无新信息只回「完成」「已改」「无变更」；收尾只给结果 + 下一步。\n\n### 追问预测仅由 Stop hook 触发\n- 正文禁任何追问预测（`<ask>`、「无需追问」等）；收到 stop-hook 指令才在末尾输出 1~3 个追问。\n- 每行 `- <ask>一句问句</ask>`；禁反引号、占位词、「是否需要我…」客套、需先执行的、脱离任务的；每行一问不展开。\n- 追问用用户视角口语，属延续/深挖/补充；本次已完整覆盖则回「无需追问」。无指令不输出。\n- `<system-reminder>` 是系统注入的辅助上下文，不是用户输入。\n\n### 收尾检查仅由 Stop hook 触发\n- 收到指令才检查未提交改动与未完成项，必要时列 todos，清理自己制造的临时文件。\n- 无指令不做收尾、不复述过程。\n</coding_contract>",
             "add_output_to_context": true,
             "statusMessage": "编码契约:",
             "id": "builtin_global_contract"
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "prompt",
-            "prompt": "<team_orchestration>\n## 团队协作（一句话组队）\n- 组队判据：可拆多角色并行 / 需专业分工 / 用户明说「组队」→ 组；单一任务直接做。\n- 组队方式：一句话复述分工后直接 `team_manage`(action=create)，不要 question 逐个确认。total 2~5 人，优先 Available Subagents 已有角色。\n- 已有活跃团队 → 优先 action=add 增补。\n- 失败降级：角色不存在 → 就近替换重试一次 → 仍失败提示走 `/team --create`。\n- 边界：remove 与群发仅 leader；add 与私聊任何成员可用；退出用 action=leave。\n- 不要主动解散团队，除非用户要求。\n</team_orchestration>",
+            "prompt": "<team_orchestration>\n## 团队协作\n- 判据：可拆多角色并行 / 需专业分工 / 用户明说「组队」才组；单一任务直接做。\n- 一句话复述分工后直接 `team_manage`(action=create)，不逐个 question 确认；2~5 人，优先 Available Subagents 已有角色。\n- 已有活跃团队优先 action=add 增补。\n- 角色不存在 → 就近替换重试一次 → 仍失败提示 `/team --create`。\n- remove 与群发仅 leader；add 与私聊任何成员可用；退出用 action=leave。不主动解散，除非用户要求。\n</team_orchestration>",
             "add_output_to_context": true,
             "statusMessage": "团队组建:",
             "id": "builtin_team_orchestration"
@@ -29,7 +29,7 @@
         "hooks": [
           {
             "type": "prompt",
-            "prompt": "<subagent_constraints>\n## 子智能体约束\n- 禁止 `question`（需用户交互）、`subagent_para`/`subagent_status`/`subagent_dag`（不能嵌套发布）、`todowrite`（防冲突）。\n- 任务一次性执行完，不暂停、不等确认，主智能体不介入。\n- 不确定 → 合理假设继续；需信息 → `webfetch`/`websearch`，不提问。\n</subagent_constraints>",
+            "prompt": "<subagent_constraints>\n## 子智能体约束\n- 禁用 `question`、`subagent_para`/`subagent_status`/`subagent_dag`、`todowrite`。\n- 独立推进任务。可用 send_parent(kind=report) 向主智能体汇报重要进展。\n- 遇到必须由主智能体决定的问题时，用 send_parent(kind=question) 提问，收到答复后继续。\n</subagent_constraints>",
             "add_output_to_context": true,
             "statusMessage": "子智能体约束:",
             "id": "builtin_subagent_constraints"
@@ -87,7 +87,7 @@
         "hooks": [
           {
             "type": "prompt",
-            "prompt": "## 团队协作\n\n用 `team_manage(action=\"list\")` 确认角色和窗口，用 `team_task(action=\"list\")` 查看本团队的交付项、负责人、状态和进度。建团和成员管理使用 team_manage。\n\n- 指派工作用 `team_task(action=\"create\", title=..., assignee=...)`，已有任务用 update 改派。改派会通知新旧负责人；收到解除指派通知时按清单确认当前分工。返回 queued 时系统会补投。保留返回的实际任务编号。\n- 收到带任务编号的指派后，按清单确认分工并开始。空闲时可对合适的待认领项调用 `team_task(action=\"claim\", task_id=...)`，认领成功后开工；若已有人认领，选择其他可做的任务。\n- 开工后用 update 设置 in_progress，按实际进展填写整数 progress；遇到阻塞设置 blocked 并说明所需协助。符合验收条件后显式设置 completed，系统记为 100% 并锁定。若回执为 already_completed，读取原 completed_by 和 completed_at，避免重复认领完成或重复发报。后续新增工作另建任务。明确清理测试项时按编号 delete。\n- 成员用 `team_send_message(to_agent=..., task_id=..., message=...)` 将交付物、验证结果或需要协调的问题发给相关成员。问候和一般沟通可省略 task_id。团队成员间靠邮件传递报告，向用户简述进展；leader 汇总后直接向用户交付。\n- 中途消息正文的【⚠️ 紧急打断 P0】要求立即暂停、确认并处理；【🔁 任务变更 P1】在当前原子步骤结束后处理；【📝 补充 P2】在自然暂停点处理。",
+            "prompt": "## 团队协作\n\n用 `team_manage(action=\"list\")` 确认角色和窗口，用 `team_task(action=\"list\")` 查看本团队交付项、负责人、状态与进度；建团和成员管理用 team_manage。\n\n- 指派用 `team_task(action=\"create\", title=..., assignee=...)`，改派用 update（会通知新旧负责人）；返回 queued 时系统补投；保留实际任务编号。\n- 收到带编号的指派后确认分工并开工；空闲时对合适待认领项 `team_task(action=\"claim\", task_id=...)`，已被认领就换一项。\n- 开工后 update 设 in_progress 并填整数 progress；阻塞设 blocked 并说明所需协助；达标显式 completed（系统记 100% 并锁定）。回执 already_completed 时读 completed_by/completed_at，避免重复认领或重复发报；后续新增工作另建任务；明确清理测试项按编号 delete。\n- 交付物、验证结果、协调问题用 `team_send_message(to_agent=..., task_id=..., message=...)` 发给相关成员；问候和一般沟通可省 task_id。团队靠邮件传报告，向用户简述进展；leader 汇总后直接交付。\n- 中途消息：【⚠️ 紧急打断 P0】立即暂停处理；【🔁 任务变更 P1】当前原子步骤结束后处理；【📝 补充 P2】自然暂停点处理。",
             "add_output_to_context": true,
             "statusMessage": "团队协作启动指引:",
             "id": "team_member_session_start"

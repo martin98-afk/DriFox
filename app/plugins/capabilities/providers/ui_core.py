@@ -129,6 +129,130 @@ def _window_active(host: Any):
     return current
 
 
+def _live_session(window_id, session_id):
+    """只解析当前确实承载该会话的窗口，过期动作直接失效。"""
+    if not window_id or not session_id:
+        return None
+    win = _resolve_window_by_id(window_id)
+    if win is None:
+        from app.core.infra.window_registry import alive_window_instances
+
+        win = next((w for w in alive_window_instances() if w._window_id == window_id), None)
+    if win is None or getattr(win, "_is_destroyed", False):
+        return None
+    current = win.session_manager.get_current_session()
+    return win if current and current.session_id == session_id else None
+
+
+def _raise_main_window(top):
+    if top is None:
+        return False
+    if top.isMinimized():
+        top.showNormal()
+    top.show()
+    top.raise_()
+    top.activateWindow()
+    return True
+
+
+def _window_focus_main(host: Any):
+    """在点击桌面入口时恢复主壳，保留用户当前选中的标签。"""
+    def focus():
+        top = _resolve_tab_window()
+        if top is None:
+            from app.plugins.capabilities.resolve import active_main_widget
+
+            win = active_main_widget()
+            top = win.window() if win is not None else None
+        return _raise_main_window(top)
+
+    return focus
+
+
+def _session_focus(host: Any):
+    def focus(window_id: str, session_id: str, *, reopen: bool = False) -> bool:
+        if not window_id or not session_id:
+            return False
+        win = _live_session(window_id, session_id)
+        tm = _resolve_tab_window()
+        if win is None and reopen:
+            from app.core.infra.window_registry import alive_window_instances
+            from app.utils.history_manager import HistoryManager
+
+            for candidate in alive_window_instances():
+                if _live_session(candidate._window_id, session_id):
+                    win = candidate
+                    break
+            if win is None and tm and tm.get_current_window():
+                history = HistoryManager.get_instance()
+                record = history.peek_session_record(session_id)
+                if record is None:
+                    record = history.get_session_by_session_id(session_id, cache_messages=False)
+                if record:
+                    win = tm.spawn_tab(tm.get_current_window(), session_record=record, project=record.get("project"))
+        if win is None:
+            return False
+        if tm and (index := tm._window_to_index.get(id(win), -1)) >= 0:
+            tm._tab_panel.set_active_index(index)
+            tm._show_conversation_view()
+        return _raise_main_window(win.window())
+
+    return focus
+
+
+def _conversation_activity(host: Any, ctx: Any):
+    """跨窗口对话活动通知栈，事件由主程序写入 UIEventBus 历史。"""
+    from app.core.conversation.activity_feed import EV_CONVERSATION_ACTIVITY, activity_bus as bus, snapshot
+
+    def subscribe(callback) -> bool:
+        if not callable(callback):
+            return False
+        bus.subscribe(EV_CONVERSATION_ACTIVITY, callback, plugin_name=ctx.plugin or None)
+        ctx.registry.track_subscription(ctx.plugin, _BusSignal(bus, EV_CONVERSATION_ACTIVITY), callback)
+        return True
+
+    def sessions():
+        from app.core.infra.window_registry import alive_window_instances
+
+        rows = []
+        for win in alive_window_instances():
+            if getattr(win, "_is_destroyed", False):
+                continue
+            session = win.session_manager.get_current_session()
+            if session:
+                rows.append({"window_id": win._window_id, "session_id": session.session_id,
+                             "title": session.name, "state": win._ai_state,
+                             "question_id": win._question_tool_call_id or "",
+                             "permission_id": win.__dict__.get("_manual_permission_id") or ""})
+        return rows
+
+    return {"subscribe": subscribe, "snapshot": snapshot, "sessions": sessions}
+
+
+def _permission_control(host: Any):
+    """绑定窗口当前待决审批，允许伙伴从通知栈代用户决策。"""
+
+    def snapshot(window_id, session_id, call_id):
+        win = _live_session(window_id, session_id)
+        if (not win or not call_id or win._pending_permission_id != call_id
+                or win.__dict__.get("_manual_permission_id") != call_id):
+            return {}
+        return dict(win._pending_permission_tool or {})
+
+    def answer(window_id, session_id, call_id, decision):
+        if decision not in ("allow", "deny") or not snapshot(window_id, session_id, call_id):
+            return False
+        win = _live_session(window_id, session_id)
+        widget = win._permission_floating_widget
+        if widget is None:
+            return False
+        # 复用原生卡的防重放、防误触延迟和人工决策通道。
+        widget._decide(decision, "", "")
+        return win._pending_permission_id != call_id
+
+    return {"snapshot": snapshot, "answer": answer}
+
+
 def _window_host(host: Any):
     """宿主顶层窗口（弹窗 / InfoBar 的合适 parent）。
 
@@ -165,7 +289,7 @@ def _window_current(host: Any):
     def snapshot():
         # host 必须是对话窗口（有 backend）；__global__ 容器 / popout 壳这类
         # 带 _window_id 的非窗口宿主不算，否则拿到空快照还静默回落错窗口
-        win = host if (getattr(host, "_window_id", "") and hasattr(host, "backend")) else None
+        win = host if (getattr(host, "_window_id", "") and getattr(host, "backend", None) is not None) else None
         if win is None:
             tm = _resolve_tab_window()
             win = tm.get_current_window() if tm is not None else None
@@ -199,7 +323,7 @@ def _window_workbench(host: Any):
         tm = _resolve_tab_window()
         if tm is None:
             return
-        fn = getattr(tm, "open_workbench_memory", None)
+        fn = getattr(tm, "open_workbench_tab", None)
         if callable(fn):
             fn(key)
 
@@ -208,17 +332,9 @@ def _window_workbench(host: Any):
 
         页面不存在 / 无工作台时返回 None；返回的 QWidget 只能主线程使用。
         """
-        tm = _resolve_tab_window()
-        if tm is None:
-            return None
-        fn = getattr(tm, "open_workbench_page", None)
-        if not callable(fn):
-            return None
-        try:
-            return fn(key)
-        except Exception as e:
-            logger.debug(f"[Capability] window.workbench.page({key}) 失败: {e}")
-            return None
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        return UIPluginRegistry.get_instance().open_workbench_page(key)
 
     def refresh() -> None:
         tm = _resolve_tab_window()
@@ -283,11 +399,17 @@ def _question_control(host: Any, ctx: Any):
         ctx.registry.track_subscription(ctx.plugin, signal, callback)
         return True
 
-    def snapshot() -> dict:
-        return dict(real.question_control_snapshot() or {}) if real is not None else {}
+    def snapshot(window_id="", session_id="") -> dict:
+        target = _live_session(window_id, session_id) if window_id or session_id else real
+        return dict(target.question_control_snapshot() or {}) if target is not None else {}
 
-    def answer(text: str) -> bool:
-        return bool(real.question_control_answer(str(text or ""))) if real is not None else False
+    def answer(text: str, *, window_id="", session_id="", call_id="") -> bool:
+        target = real
+        if window_id or session_id or call_id:
+            target = _live_session(window_id, session_id)
+            if not target or not call_id or target._question_tool_call_id != call_id:
+                return False
+        return bool(target.question_control_answer(str(text or ""))) if target is not None else False
 
     def countdown(seconds: int) -> bool:
         return bool(real.question_control_countdown(int(seconds or 0))) if real is not None else False
@@ -885,13 +1007,22 @@ def _session_control(host: Any):
     queue = get_action_queue()
     backend = getattr(host, "backend", None)
 
-    def interrupt() -> bool:
+    def interrupt(*, window_id="", expected_session_id="") -> bool:
+        if window_id or expected_session_id:
+            target = _live_session(window_id, expected_session_id)
+            if not target or not target._is_streaming:
+                return False
+            target._on_stop_clicked()
+            return True
         return queue.enqueue(wid, "interrupt", {})
 
-    def new_session(title: str = "") -> bool:
-        """新建会话；title 非空时新会话直接用它作标题（交接沿用源会话主题）"""
+    def new_session(title: str = "", *, window_id="", expected_session_id="") -> bool:
         payload = {"title": str(title or "").strip()}
-        return queue.enqueue(wid, "new", payload)
+        if window_id or expected_session_id:
+            if not _live_session(window_id, expected_session_id):
+                return False
+            payload["expected_session_id"] = expected_session_id
+        return queue.enqueue(window_id or wid, "new", payload)
 
     def send(
         text: str,
@@ -900,7 +1031,54 @@ def _session_control(host: Any):
         mode: str = "queue",
         hook_event: str = "SessionSend",
         window_id: str = "",
+        expected_session_id: str = "",
+        attachments=None,
+        event_id: str = "",
     ) -> bool:
+        if event_id:
+            if not expected_session_id or not str(text or "").strip():
+                return False
+            target = _live_session(window_id or wid, expected_session_id)
+            if not target:
+                return False
+            if _engine_busy(target.backend):
+                import queue as queue_module
+
+                try:
+                    target.backend._hook_message_queue.put_nowait(
+                        {
+                            "role": "user",
+                            "content": text,
+                            "_hook_event": hook_event,
+                            "_turn_id": event_id,
+                            "_delivery_session_id": expected_session_id,
+                        }
+                    )
+                except queue_module.Full:
+                    return False
+                return True
+            return queue.enqueue(
+                window_id or wid,
+                "send",
+                {
+                    "text": text,
+                    "expected_session_id": expected_session_id,
+                    "hook_event": hook_event,
+                    "event_id": event_id,
+                },
+            )
+        if expected_session_id:
+            if not str(text or "").strip() and not attachments:
+                return False
+            if mode != "queue" or not _live_session(window_id or wid, expected_session_id):
+                return False
+            return queue.enqueue(window_id or wid, "send", {
+                "text": text, "expected_session_id": expected_session_id,
+                "attachments": list(attachments or ()), "ephemeral": ephemeral,
+                "hook_event": None,
+            })
+        if attachments:
+            return False
         target_wid = str(window_id or "").strip() or wid
         if not target_wid:
             return False
@@ -1338,8 +1516,15 @@ def _command_read(host: Any):
     def api() -> dict:
         from app.core.commands.command_manager import CommandManager
 
-        mgr = CommandManager.get_instance()
-        return {"all": mgr.get_all_commands}
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry, load_ui_command_shortcuts
+
+        registry = UIPluginRegistry.get_instance()
+        return {
+            "all": CommandManager.get_instance().get_all_commands,
+            "ui_names": registry.get_ui_command_names,
+            "ui_version": registry.get_ui_commands_version,
+            "shortcuts": load_ui_command_shortcuts,
+        }
 
     return api
 
@@ -1353,7 +1538,9 @@ def _command_reload(host: Any):
 
             reload_all_commands()
 
-        return {"reload": reload_all}
+        from app.plugins.registries.ui_plugin_registry import save_ui_command_shortcut
+
+        return {"reload": reload_all, "save_shortcut": save_ui_command_shortcut}
 
     return api
 
@@ -1362,22 +1549,40 @@ def _plugin_control(host: Any):
     """插件启停 / 重载控制（含 watcher 抑制）。"""
 
     def api() -> dict:
-        def suppress_watcher() -> None:
-            from app.core.services.plugin_host_service import suppress_plugin_watcher
+        from app.core.services.plugin_host_service import resume_plugin_watcher, suppress_plugin_watcher
 
-            suppress_plugin_watcher()
+        def reload(name: str, action=None, *, wait=True, timeout=25.0) -> bool:
+            from app.core.services.plugin_host_service import PluginHostService, run_on_main_thread
 
-        def resume_watcher() -> None:
-            from app.core.services.plugin_host_service import resume_plugin_watcher
+            return run_on_main_thread(
+                lambda: PluginHostService.get_instance().reload_plugin_targeted(name, action=action),
+                wait=wait, timeout=timeout,
+            )
 
-            resume_plugin_watcher()
+        def unload_ui(name: str, *, timeout=15.0) -> bool:
+            from app.core.services.plugin_host_service import run_on_main_thread
+            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
-        def reload(name: str) -> None:
-            from app.core.services.plugin_host_service import PluginHostService
+            return run_on_main_thread(lambda: UIPluginRegistry.get_instance().unload_plugin(name), wait=True, timeout=timeout)
 
-            PluginHostService.get_instance().reload_plugin_targeted(name)
+        def stop_gateways(name: str, *, wait=False) -> None:
+            from app.core.services.gateway_access import get_platform_manager
+            from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
 
-        return {"suppress_watcher": suppress_watcher, "resume_watcher": resume_watcher, "reload": reload}
+            try:
+                manager = get_platform_manager()
+                if manager is not None:
+                    manager.stop_plugin_platforms(name, wait=wait)
+            finally:
+                GatewayPlatformRegistry.get_instance().unregister_source(f"plugin:{name}")
+
+        return {
+            "suppress_watcher": suppress_plugin_watcher,
+            "resume_watcher": resume_plugin_watcher,
+            "reload": reload,
+            "unload_ui": unload_ui,
+            "stop_gateways": stop_gateways,
+        }
 
     return api
 
@@ -1934,7 +2139,12 @@ def _plugin_config_write(host: Any, ctx: Any):
             if key not in store.effective_values(plugin_name):
                 logger.warning(f"[Capability] plugin.config.write 拒绝未声明字段 {plugin_name}.{key}")
                 return False
-            return bool(store.set_values(plugin_name, {key: value}))
+            if not store.set_values(plugin_name, {key: value}):
+                return False
+            from app.core.infra.ui_event_bus import UIEventBus
+
+            UIEventBus.get_instance().publish("plugin.config.changed", plugin_name=plugin_name, key=key)
+            return True
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[Capability] plugin.config.write 失败（{plugin_name}）: {e}")
             return False
@@ -2174,7 +2384,11 @@ def register(registry) -> None:
     # 对话流 / 窗口
     reg.register("stream.subscribe", _stream_subscribe, surface="ui", owner="core:ui")
     reg.register("stream.errors", _stream_errors, surface="ui", owner="core:ui")
+    reg.register("window.focus_main", _window_focus_main, surface="ui", owner="core:ui")
     reg.register("window.active", _window_active, surface="ui", owner="core:ui")
+    reg.register("session.focus", _session_focus, surface="ui", owner="core:ui")
+    reg.register("conversation.activity", _conversation_activity, surface="ui", owner="core:ui")
+    reg.register("permission.control", _permission_control, surface="ui", owner="core:ui")
     reg.register("window.host", _window_host, surface="ui", owner="core:ui")
     reg.register("window.current", _window_current, surface="ui", owner="core:ui")
     reg.register("window.list", _window_list, surface="ui", owner="core:ui")

@@ -162,6 +162,7 @@ DEFAULT_DARK_THEME = "true-black"
 
 class Settings(QConfig):
     _instance = None
+    _suppress_since: float | None = None
     # 类级别关闭标志 — 一旦设置，任何实例的 save() 都会跳过
     _closing_down = False
     # 进程内写盘互斥：token 刷新（同步后台线程）与主线程 UI 可能并发 save，

@@ -646,6 +646,43 @@ def _get_oauth_provider(config: dict):
     )
 
 
+def _is_loopback_url(url: str) -> bool:
+    """是否本地回环地址。这类连接必须绕过系统代理。
+
+    macOS 上 httpx 默认 trust_env=True，经 urllib.getproxies() 读到系统代理
+    （实测 MacPacket 127.0.0.1:1082），连宿主进程内 gateway 的请求也被塞进代理，
+    代理直接关连接 → RemoteProtocolError: Server disconnected without sending a response.
+    """
+    from urllib.parse import urlparse
+
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in ("localhost", "::1") or host.startswith("127.")
+
+def _loopback_httpx_client_factory(headers=None, timeout=None, auth=None):
+    """本地 MCP 连接专用的 httpx client：不读系统/环境代理。
+
+    签名对齐 mcp.shared._httpx_utils.McpHttpClientFactory（1.28/1.30 均为
+    (headers, timeout, auth)），供 streamablehttp_client / sse_client 注入。
+    """
+    import httpx
+
+    kwargs: dict = {"follow_redirects": True, "trust_env": False}
+    kwargs["timeout"] = timeout if timeout is not None else httpx.Timeout(30.0, read=300.0)
+    if headers is not None:
+        kwargs["headers"] = headers
+    if auth is not None:
+        kwargs["auth"] = auth
+    return httpx.AsyncClient(**kwargs)
+
+def _http_client_kwargs(url: str) -> dict:
+    """本地 URL 时注入绕代理的 client 工厂，外部 URL 保持 SDK 默认（走代理）。"""
+    if _is_loopback_url(url):
+        return {"httpx_client_factory": _loopback_httpx_client_factory}
+    return {}
+
 async def _probe_http(url: str, headers: Optional[dict], timeout: float = 8.0) -> tuple:
     """无 OAuth 的 HTTP 探活：发一次 initialize，只判可达与鉴权。
 
@@ -660,7 +697,9 @@ async def _probe_http(url: str, headers: Optional[dict], timeout: float = 8.0) -
     if headers:
         request.headers.update({str(k): str(v) for k, v in headers.items()})
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        async with httpx.AsyncClient(
+            timeout=timeout, follow_redirects=True, trust_env=not _is_loopback_url(url)
+        ) as client:
             response = await client.send(request)
     except Exception as e:
         msg = str(e).strip()
@@ -1066,7 +1105,7 @@ class MCPClientManager:
         url = conn.config.get("url", "")
         headers = conn.config.get("headers")
 
-        async with sse_client(url=url, headers=headers) as (read_stream, write_stream):
+        async with sse_client(url=url, headers=headers, **_http_client_kwargs(url)) as (read_stream, write_stream):
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
                 result = await session.list_tools()
@@ -1085,8 +1124,9 @@ class MCPClientManager:
         # 比静态 headers 优先级高（headers 留作非 OAuth 场景）。
         auth_provider = _get_oauth_provider(conn.config)
 
+        client_kwargs = _http_client_kwargs(url)
         if auth_provider is not None:
-            async with streamablehttp_client(url=url, auth=auth_provider) as (read_stream, write_stream, _):
+            async with streamablehttp_client(url=url, auth=auth_provider, **client_kwargs) as (read_stream, write_stream, _):
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
                     result = await session.list_tools()
@@ -1096,7 +1136,7 @@ class MCPClientManager:
                     await conn._disconnect_event.wait()
             return
 
-        async with streamablehttp_client(url=url, headers=headers) as (read_stream, write_stream, _):
+        async with streamablehttp_client(url=url, headers=headers, **client_kwargs) as (read_stream, write_stream, _):
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
                 result = await session.list_tools()
@@ -1202,7 +1242,9 @@ class MCPClientManager:
         # 阶段二：用获取到的 URL 建立 HTTP 连接
         # 保持子进程运行（HTTP 服务器进程），连接关闭时杀掉进程
         try:
-            async with streamablehttp_client(url=found_url) as (read_stream, write_stream, _):
+            async with streamablehttp_client(
+                url=found_url, **_http_client_kwargs(found_url)
+            ) as (read_stream, write_stream, _):
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
                     result = await session.list_tools()

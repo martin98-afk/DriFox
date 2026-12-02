@@ -275,6 +275,8 @@ def create_api_call_with_retry(
         try:
             return create_func()
         except Exception as e:
+            if cancel_check and cancel_check():
+                raise
             last_error = e
 
             if not is_retriable_error(e):

@@ -2,14 +2,14 @@
 """宿主 _publish_title_request 的守卫与 fallback 提取回归。
 
 覆盖范围承接自旧 test_topic_summary_fallback.py：跳过 _hook_event 非 TeamMail、
-跳过未打标任务邮件、跳过 assistant、首条真实用户消息、15 字截断。
+跳过未打标任务邮件、跳过 assistant、首条真实用户消息、兜底标题按上限截断。
 旧实现这些规则在已删除的旧 worker 回退函数里，收口后移到宿主。
 """
 import types
 
 import pytest
 
-from app.main_widget import OpenAIChatToolWindow
+from app.main_widget import OpenAIChatToolWindow, _TITLE_FALLBACK_MAX_CHARS
 
 
 def _user(content, **extra):
@@ -85,7 +85,7 @@ def test_skips_hook_event_non_team_mail(monkeypatch):
         _host([_mail(_hook_event="SessionStart"), _user("帮我设计这套数据库的表结构并给出索引建议")]),
     )
     assert len(events) == 1
-    assert events[0][1]["fallback"] == "帮我设计这套数据库的表结构并给"
+    assert events[0][1]["fallback"] == "帮我设计这套数据库的表结构并给出索引建议"
 
 
 def test_untagged_mail_only_session_has_no_fallback(monkeypatch):
@@ -112,14 +112,18 @@ def test_skips_assistant_message(monkeypatch):
         _host([_assistant("好的，我来帮你。"), _user("请问怎么优化这个执行很慢的联表查询")]),
     )
     assert len(events) == 1
-    assert events[0][1]["fallback"] == "请问怎么优化这个执行很慢的联表"
+    assert events[0][1]["fallback"] == "请问怎么优化这个执行很慢的联表查询"
 
 
-def test_fallback_truncated_to_15_chars(monkeypatch):
-    long_question = "请帮我分析这份季度销售报表并生成一份完整的对比摘要"
+def test_fallback_truncated_to_max_chars(monkeypatch):
+    long_question = (
+        "请帮我分析这份季度销售报表并生成一份完整的对比摘要"
+        "，重点标出环比下滑超过百分之十的渠道和品类"
+    )
+    assert len(long_question) > _TITLE_FALLBACK_MAX_CHARS
     events, _ = _capture(monkeypatch, _host([_user(long_question)]))
     assert len(events) == 1
-    assert events[0][1]["fallback"] == long_question[:15]
+    assert events[0][1]["fallback"] == long_question[:_TITLE_FALLBACK_MAX_CHARS]
 
 
 def test_short_input_commits_directly_no_event(monkeypatch):
@@ -189,7 +193,7 @@ def test_slash_command_prefix_stripped_from_fallback(monkeypatch):
         _host([_user("/plugin-creator 参考这个插件做一个文件管理 ui 插件")]),
     )
     assert len(events) == 1
-    assert events[0][1]["fallback"] == "参考这个插件做一个文件管理 u"
+    assert events[0][1]["fallback"] == "参考这个插件做一个文件管理 ui 插件"
     assert "/plugin-creator" not in events[0][1]["fallback"]
 
 def test_bare_slash_command_uses_command_name(monkeypatch):

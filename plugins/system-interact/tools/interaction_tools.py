@@ -21,19 +21,46 @@ _SKILL_SCHEMA = {
     "function": {
         "name": "skill",
         "description": (
-            "当上下文缺少所需技能的正文时加载。/技能名 已自动注入正文时直接执行，无需重复调用。"
-            "回答 DriFox 自身用法或设置问题时，先加载 drifox-help。可用技能见「偏好技能」，需要查找其他技能时用 manage_skill(action=list)。"
+            "当上下文缺少所需技能正文时加载。/技能名 已自动注入正文时直接执行，无需重复调用。"
+            "回答 DriFox 自身用法或设置问题时，先加载 drifox-help。可用技能见「偏好技能」，查找其他技能用 manage_skill(action=list)。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "技能名，如 drifox-help"},
-                "reference": {"type": "string", "description": "按需读取技能 references/ 内的 Markdown 相对路径，如 mcp.md"},
+                "name": {"type": "string", "description": "技能名，如 drifox-help；插件技能可写成 plugin:skill"},
+                "reference": {
+                    "type": "string",
+                    "description": "可选：技能目录内的相对文件路径，如 references/workflow.md、scripts/run.py、examples/demo/README.md；只给文件名时也按 references/ 查找。只要主正文时省略此参数。",
+                },
             },
             "required": ["name"],
         },
     },
 }
+
+
+_MAX_SKILL_FILE_BYTES = 256 * 1024
+
+
+def _skill_reference_hint(workspace: str) -> str:
+    """列出技能目录下可读的文件，供模型传错路径时自纠。"""
+    base = Path(workspace)
+    try:
+        files = sorted(
+            p.relative_to(base).as_posix()
+            for p in base.rglob("*")
+            if p.is_file() and not any(part.startswith(".") for part in p.relative_to(base).parts)
+        )
+    except OSError:
+        return ""
+    if not files:
+        return ""
+    listed = "、".join(files[:60]) + ("…" if len(files) > 60 else "")
+    return f"可用文件（相对技能目录）：{listed}；省略 reference 只返回主正文"
+
+
+def _with_hint(message: str, hint: str) -> str:
+    return f"{message}\n{hint}" if hint else message
 
 
 def _skill_impl(tool_ctx, **kwargs):
@@ -46,27 +73,45 @@ def _skill_impl(tool_ctx, **kwargs):
     success, content, workspace = load_skill(name, project_dir=workdir)
     if not success:
         return ToolResult(False, error=content)
+    index = f"Skill loaded: {name}\n\nSkill workspace: {workspace}\n\n{content}"
     reference = kwargs.get("reference")
-    if reference is None:
-        return ToolResult(True, content=f"Skill loaded: {name}\n\nSkill workspace: {workspace}\n\n{content}")
-    if not isinstance(reference, str) or not reference.strip():
-        return ToolResult(False, error="reference 需要 references/ 下的 Markdown 相对路径")
-    relative = Path(reference)
+    # 可选参数常被模型填成空串，等同未传
+    if reference is None or (isinstance(reference, str) and not reference.strip()):
+        return ToolResult(True, content=index)
+    if not isinstance(reference, str):
+        return ToolResult(False, error=_with_hint(
+            "reference 需为技能目录内的相对文件路径（如 references/workflow.md）",
+            _skill_reference_hint(workspace),
+        ))
+    relative = Path(reference.strip().replace("\\", "/"))
     base = Path(workspace).resolve()
     try:
-        path = (base / "references" / relative).resolve()
-        if relative.anchor or relative.suffix.lower() != ".md" or not path.is_relative_to(base / "references"):
-            return ToolResult(False, error="reference 仅支持当前技能 references/ 下的 Markdown 相对路径")
+        path = (base / relative).resolve()
+        if relative.anchor or not path.is_relative_to(base):
+            return ToolResult(False, error=_with_hint(
+                f"reference 仅支持 {name} 目录内的相对文件路径（如 references/workflow.md、scripts/run.py）",
+                _skill_reference_hint(workspace),
+            ))
+        # 兼容旧写法：只给文件名时按 references/ 查
+        if not path.is_file() and relative.parts[0:1] != ("references",):
+            alias = (base / "references" / relative).resolve()
+            if alias.is_file():
+                path = alias
+        if path.is_file() and path.stat().st_size > _MAX_SKILL_FILE_BYTES:
+            return ToolResult(False, error=(
+                f"技能文件超过 {_MAX_SKILL_FILE_BYTES // 1024}KB，未载入：{path}\n"
+                "请用 read 工具读取该路径"
+            ))
         return ToolResult(True, content=path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError, RuntimeError) as e:
-        return ToolResult(False, error=f"无法读取技能参考页 {reference}：{e}")
+        return ToolResult(False, error=_with_hint(f"无法读取技能文件 {reference}：{e}", _skill_reference_hint(workspace)))
 
 
 _MANAGE_SKILL_SCHEMA = {
     "type": "function",
     "function": {
         "name": "manage_skill",
-        "description": "技能生命周期管理(只读指导式)。list=返回技能清单(来源/位置/agent_created，支持 query/source 过滤，超 30 个降为精简视图)；create/modify/delete 本工具不改文件，只返回目标路径、SKILL.md 模板与步骤，由你用 write/edit/bash 执行。仅用户目录内含 agent_created: true 的自建技能可改可删，系统/用户安装技能受保护；删前必须征得用户确认。",
+        "description": "技能生命周期管理(只读指导式)。list=技能清单(来源/位置/agent_created，可按 query/source 过滤，超 30 个降为精简视图)；create/modify/delete 不改文件，只返回目标路径、SKILL.md 模板与步骤，由你用 write/edit/bash 执行。仅用户目录内 agent_created: true 的自建技能可改可删；删前必须征得用户确认。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -237,12 +282,11 @@ _MCP_MANAGE_SCHEMA = {
     "function": {
         "name": "mcp_manage",
         "description": (
-            "管理 MCP 服务器。list(默认)=列出全部(含已关闭)与连接状态；"
-            "enable=临时开启一台已关闭的服务器，返回其工具定义，"
-            "随后用 tool_execute(tool_name=\"mcp__服务__工具\", arguments=...) 中转调用；"
+            "管理 MCP 服务器。list(默认)=全部(含已关闭)与连接状态；"
+            "enable=临时开启一台已关闭的服务器并返回工具定义，之后用 tool_execute(tool_name=\"mcp__服务__工具\", arguments=...) 调用；"
             "disable=关闭临时开启的服务器。"
-            "\n省 token：只有常驻开启的服务器会把工具注入工具列表，临时的不会，用完必须 disable(不会自动超时关闭)。"
-            "\n仅能开启配置中已存在且被关闭的服务器；新增需用户在设置里添加。"
+            "只有常驻开启的服务器会注入工具列表，临时的用完必须 disable(不会自动超时)。"
+            "只能开启配置中已存在且被关闭的服务器，新增需用户在设置里添加。"
         ),
         "parameters": {
             "type": "object",
@@ -250,7 +294,7 @@ _MCP_MANAGE_SCHEMA = {
                 "action": {
                     "type": "string",
                     "enum": ["list", "enable", "disable"],
-                    "description": "list=列出全部(默认)；enable=临时开启；disable=关闭临时开启的",
+                    "description": "list=全部(默认)；enable=临时开启；disable=关闭临时的",
                 },
                 "name": {
                     "type": "string",
@@ -390,8 +434,13 @@ def _upload_file_impl(tool_ctx, **kwargs):
 
 
 def _preview_skill(tool_args: dict) -> str:
+    tool_args = tool_args or {}
     name = tool_args.get("name", "")
-    return f'加载技能 "{name}"' if name else "加载技能"
+    if not name:
+        return "加载技能"
+    raw = tool_args.get("reference")
+    reference = raw.strip().replace("\\", "/") if isinstance(raw, str) else ""
+    return f'加载技能 "{name}" · {reference}' if reference else f'加载技能 "{name}"'
 
 
 def _preview_manage_skill(tool_args: dict) -> str:
