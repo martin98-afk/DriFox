@@ -36,7 +36,19 @@ from app.widgets.web_composition import hold_web_surface, release_web_surface
 
 
 class _SessionBarSurface(QWidget):
-    """承载原有交互控件，由窗口系统将透明表面合成在网页纹理上方。"""
+    """承载原有交互控件，由窗口系统将透明表面合成在网页纹理上方。
+
+    ★ paintEvent 必须铺一层 alpha=1 的底：本窗口是 WA_TranslucentBackground
+    的顶层窗口，Windows 按逐像素 alpha 做 hit-test，全透明像素直接把鼠标
+    穿透给下层窗口。实测「更多」按钮 28x28 内只有图标笔画那 36 个像素可命中
+    （4.6%），其余位置 hover/click 全部落空——这正是「按钮 hover 不灵敏」的
+    根因，同一条上的标题 QLabel hover、分支 chip 亦同。alpha=1 在视觉上等价于
+    全透明（1/255），但让整条标题栏恢复成正常的可交互区域。"""
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(0, 0, 0, 1))
+        painter.end()
 
     def wheelEvent(self, event):
         area = self.parentWidget()._scroll_area
