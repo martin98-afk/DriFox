@@ -1027,6 +1027,7 @@ def render_tool_block(
         _sub_reg = ToolRegistry.get_instance().get(_native)
         is_sub_agent_task = bool(_sub_reg and _sub_reg.metadata and _sub_reg.metadata.get("subagent_task"))
     except Exception:
+        _sub_reg = None
         is_sub_agent_task = False
 
     # 图标与颜色按类型区分（颜色走主题 token，禁止再写死）
@@ -1124,6 +1125,15 @@ def render_tool_block(
                 {preview_inner}
             </span>'''
 
+    title_html = escape(title_text)
+    if _sub_reg and success is not False:
+        target = ToolRegistry.get_instance().preview_target(_native, tool_args, result)
+        if target:
+            title_html = (
+                f'<span class="tool-path-link" data-preview-tool="{escape(_native)}" '
+                f'data-preview-target="{escape(target)}" title="打开预览">{title_html}</span>'
+            )
+
     # 生成哈希 key（折叠块懒注入的早返回也要用，故提前到内容构造之前）
     block_seed = "|".join(
         [
@@ -1149,7 +1159,7 @@ def render_tool_block(
                 {icon_html}
                 {badge_html}
             </span>
-            <span style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; line-height: 22px; {get_font_family_css()}">{escape(title_text)}</span>
+            <span style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; line-height: 22px; {get_font_family_css()}">{title_html}</span>
         </span>
         <span style="display: flex; align-items: center; gap: 8px; margin-left: 10px; min-width: 0; flex: 1 1 auto; justify-content: flex-start; overflow: hidden;">
             {preview_span}{diff_stats_html}
@@ -1299,7 +1309,7 @@ def render_tool_block(
                 {icon_html}
                 {badge_html}
             </span>
-            <span style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; line-height: 22px; {get_font_family_css()}">{escape(title_text)}</span>
+            <span style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; line-height: 22px; {get_font_family_css()}">{title_html}</span>
         </span>
         <span style="display: flex; align-items: center; gap: 8px; margin-left: 10px; min-width: 0; flex: 1 1 auto; justify-content: flex-start; overflow: hidden;">
             {preview_span}{diff_stats_html}
@@ -1318,7 +1328,7 @@ def render_tool_block(
                 {icon_html}
                 {badge_html}
             </span>
-            <span style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; line-height: 22px; {get_font_family_css()}">{escape(title_text)}</span>
+            <span style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; line-height: 22px; {get_font_family_css()}">{title_html}</span>
         </span>
         <span style="display: flex; align-items: center; gap: 8px; margin-left: 10px; min-width: 0; flex: 1 1 auto; justify-content: flex-start; overflow: hidden;">
             {preview_span}{diff_stats_html}

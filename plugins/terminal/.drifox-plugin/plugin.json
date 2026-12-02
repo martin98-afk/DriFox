@@ -7,14 +7,15 @@
     "display_name": {
         "zh": "终端"
     },
-    "description": "在右侧工作台打开项目的本地交互式终端",
+    "description": "在右侧工作台打开项目的本地交互式终端，启动并查看后台任务",
     "version": "0.1.0",
     "author": {
         "name": "DriFox Team"
     },
     "type": "user",
     "components": {
-        "ui": true
+        "ui": true,
+        "tools": true
     },
     "capabilities": [],
     "api_version": 2

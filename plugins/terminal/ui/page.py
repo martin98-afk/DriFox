@@ -3,9 +3,10 @@
 import json
 from pathlib import Path
 import queue
+import sys
 from typing import Any
 
-from PyQt5.QtCore import QObject, QSize, Qt, QUrl, pyqtSignal, pyqtSlot
+from PyQt5.QtCore import QObject, QSize, Qt, QTimer, QUrl, pyqtSignal, pyqtSlot
 from PyQt5.QtCore import pyqtProperty  # pyright: ignore[reportAttributeAccessIssue]
 from PyQt5.QtGui import QColor, QFont, QFontDatabase, QFontInfo, QKeySequence
 from PyQt5.QtWidgets import (
@@ -13,6 +14,7 @@ from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
+    QLabel,
     QMenu,
     QShortcut,
     QStackedLayout,
@@ -22,10 +24,17 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from .shell import ShellSession, default_shell
+# UI 与工具由宿主分别加载，通过插件私有包共享同一进程表。
+_plugin_dir = str(Path(__file__).resolve().parents[1])
+if _plugin_dir not in sys.path:
+    sys.path.insert(0, _plugin_dir)
+
+from drifox_terminal.tasks import manager
+
+from drifox_terminal.shell import ShellSession, default_shell
 
 
-class TerminalBridge(QObject):
+class _ViewBridge(QObject):
     outputReady = pyqtSignal()
     copyRequested = pyqtSignal()
     pasteRequested = pyqtSignal(str)
@@ -48,6 +57,19 @@ class TerminalBridge(QObject):
         self._appearance = appearance
         self.appearanceChanged.emit()
 
+    @pyqtSlot(str)
+    def copySelection(self, text):
+        clipboard = QApplication.clipboard()
+        if clipboard is not None and text:
+            clipboard.setText(text)
+
+    def paste(self):
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            self.pasteRequested.emit(clipboard.text())
+
+
+class TerminalBridge(_ViewBridge):
     @pyqtSlot(int, int)
     def resize(self, cols, rows):
         size = max(2, min(cols, 1000)), max(1, min(rows, 500))
@@ -64,17 +86,6 @@ class TerminalBridge(QObject):
     def input(self, text):
         if self.session and not self.finished:
             self.session.write(text)
-
-    @pyqtSlot(str)
-    def copySelection(self, text):
-        clipboard = QApplication.clipboard()
-        if clipboard is not None and text:
-            clipboard.setText(text)
-
-    def paste(self):
-        clipboard = QApplication.clipboard()
-        if clipboard is not None:
-            self.pasteRequested.emit(clipboard.text())
 
     @pyqtSlot(result="QVariantMap")
     def takeOutput(self):
@@ -100,7 +111,41 @@ def monospace_stack(family):
         stack.append(fixed)
     return stack
 
-def make_terminal(shell, cwd, appearance):
+
+class TaskBridge(_ViewBridge):
+    """在同一个 xterm 页面回放后台输出，每个打开的视图有自己的读取位置。"""
+
+    def __init__(self, parent, task, appearance):
+        super().__init__(parent, None, task.cwd, appearance)
+        self.task = task
+        self.stream = task.transcript()
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.outputReady.emit)
+
+    @pyqtSlot(int, int)
+    def resize(self, cols, rows):
+        self.task.resize(max(2, min(cols, 1000)), max(1, min(rows, 500)))
+
+    @pyqtSlot(str)
+    def input(self, text):
+        self.task.write(text)
+
+    @pyqtSlot(result="QVariantMap")
+    def takeOutput(self):
+        text = next(self.stream, None)
+        if text is None:
+            code = self.task.returncode
+            status = "任务已停止" if self.task.status == "stopped" else "进程已退出"
+            detail = f"，退出码 {code}" if code is not None else ""
+            text = f"\r\n[{status}{detail}]\r\n"
+            self.finished = True
+        elif not text:
+            self.timer.start(200)
+        return {"text": text, "finished": self.finished}
+
+
+def make_terminal(shell, cwd, appearance, task=None):
     # 工作台会预先挂载所有插件页，只在真正打开终端时加载 WebEngine。
     from PyQt5.QtWebChannel import QWebChannel
     from PyQt5.QtWebEngineWidgets import QWebEnginePage, QWebEngineView
@@ -118,7 +163,7 @@ def make_terminal(shell, cwd, appearance):
     page.setBackgroundColor(QColor(Qt.GlobalColor.transparent))
     view.setPage(page)
     channel = QWebChannel(page)
-    bridge = TerminalBridge(channel, shell, cwd, appearance)
+    bridge = TaskBridge(channel, task, appearance) if task else TerminalBridge(channel, shell, cwd, appearance)
     channel.registerObject("terminal", bridge)
     page.setWebChannel(channel)
     view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -138,7 +183,22 @@ def make_terminal(shell, cwd, appearance):
         shortcut = QShortcut(QKeySequence(keys), view, context=Qt.ShortcutContext.WidgetWithChildrenShortcut)
         shortcut.activated.connect(action)
     view.setUrl(document_url)
-    return view
+    if task is None:
+        return view
+    # ConPTY 的重绘会绝对定位光标，启动命令须放在 PTY 画布之外。
+    panel = QWidget()
+    layout = QVBoxLayout(panel)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(0)
+    prompt = QLabel(f"{task.cwd}> {task.command}")
+    prompt.setTextFormat(Qt.PlainText)
+    prompt.setTextInteractionFlags(Qt.TextSelectableByMouse)
+    prompt.setWordWrap(True)
+    prompt.setContentsMargins(8, 4, 8, 2)
+    layout.addWidget(prompt)
+    layout.addWidget(view, 1)
+    panel.setFocusProxy(view)
+    return panel
 
 
 class TerminalGroup(QWidget):
@@ -148,6 +208,7 @@ class TerminalGroup(QWidget):
 
         self.cwd = cwd
         self.serial = 0
+        self.task_views = {}
         self.setObjectName("terminalGroup")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         layout = QVBoxLayout(self)
@@ -231,14 +292,14 @@ class TerminalGroup(QWidget):
             QMenu::item {{ padding: 5px 16px; border-radius: 4px; }}
             QMenu::item:selected {{ background: {hover}; }}
         """)
-        for bridge in self.findChildren(TerminalBridge):
+        for bridge in self.findChildren(_ViewBridge):
             bridge.set_appearance(appearance)
 
     def _populate_menu(self):
         self.menu.clear()
         for i in range(self.tabs.count()):
             view = self.tabs.widget(i)
-            if view is None:
+            if view is None or view in self.task_views.values():
                 continue
             action = QAction(view.windowTitle(), self.menu)
             action.setCheckable(True)
@@ -246,10 +307,37 @@ class TerminalGroup(QWidget):
             action.triggered.connect(lambda checked, index=i: self.tabs.setCurrentIndex(index))
             self.menu.addAction(action)
 
+        tasks = manager.tasks_for_workspace(Path(self.cwd).resolve())
+        if tasks or self.task_views:
+            self.menu.addSection("后台任务")
+        listed = set()
+        for task in tasks:
+            listed.add(task.task_id)
+            state = {"running": "运行中", "completed": "已退出", "stopped": "已停止"}[task.status]
+            command = " ".join(task.command.split())
+            label = command if len(command) <= 48 else command[:47] + "…"
+            action = self.menu.addAction(f"{label.replace('&', '&&')} · {state} · {task.task_id}")
+            action.setCheckable(True)
+            view = self.task_views.get(task.task_id)
+            action.setChecked(view is not None and view is self.tabs.currentWidget())
+            action.triggered.connect(lambda checked, task=task: self.open_task(task))
+        for task_id, view in self.task_views.items():
+            if task_id not in listed:
+                action = self.menu.addAction(view.windowTitle())
+                action.triggered.connect(lambda checked, view=view: self.tabs.setCurrentWidget(view))
+
+    def open_task(self, task):
+        view = self.task_views.get(task.task_id)
+        if view is None:
+            view = make_terminal(None, self.cwd, self.appearance, task)
+            view.setWindowTitle(task.task_id)
+            self.task_views[task.task_id] = view
+            self.tabs.addWidget(view)
+        self.tabs.setCurrentWidget(view)
+
     def _selection_changed(self):
         view = self.tabs.currentWidget()
         self.selector.setText(view.windowTitle() if view else "终端")
-        self.selector.setEnabled(view is not None)
         self.close_button.setEnabled(view is not None)
         if view:
             view.setFocus()
@@ -268,6 +356,7 @@ class TerminalGroup(QWidget):
     def close_current(self):
         view = self.tabs.currentWidget()
         if view is not None:
+            self.task_views.pop(view.windowTitle(), None)
             self.tabs.removeWidget(view)
             view.deleteLater()
 
@@ -318,6 +407,17 @@ class TerminalPage(QWidget):
         else:
             group.apply_appearance(appearance)
         self._stack.setCurrentWidget(group)
+
+    def show_task(self, task_id):
+        from PyQt5.QtWidgets import QToolTip
+
+        self.refresh_data()
+        group = self._stack.currentWidget()
+        task = manager.get(task_id)
+        if group and task and task.workspace == Path(group.cwd).resolve():
+            group.open_task(task)
+        else:
+            QToolTip.showText(self.mapToGlobal(self.rect().center()), "当前项目中找不到这条终端任务记录", self)
 
     def refresh_theme(self):
         self.refresh_data()

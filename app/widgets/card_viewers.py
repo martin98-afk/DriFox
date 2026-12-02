@@ -593,6 +593,11 @@ class ConsoleMonitorPage(QWebEnginePage):
                     _defer_emit(self, lambda u=url_str: self.previewImageRequested.emit(u))
                 except Exception:
                     pass
+            elif msg.startswith("pywebview_action:tool_preview:"):
+                from app.tools.registry import ToolRegistry
+
+                tool, _, target = msg.removeprefix("pywebview_action:tool_preview:").partition(":")
+                _defer_emit(self, lambda: ToolRegistry.get_instance().open_preview(tool, urllib.parse.unquote(target)))
             elif "open_url:" in msg:
                 try:
                     url_str = msg.split("open_url:", 1)[1]
@@ -7469,6 +7474,14 @@ class CodeWebViewer(QWebEngineView):
                     // 工具卡里的文件地址：点击打开（相对路径由宿主按会话 workdir 解析）。
                     // 必须先于 .cm-collapsible__summary：路径在折叠头 button 内部，
                     // 不抢断就会同时触发展开。
+                    const preview = e.target.closest('[data-preview-tool][data-preview-target]');
+                    if (preview) {{
+                        e.stopPropagation();
+                        e.preventDefault();
+                        console.log('pywebview_action:tool_preview:' + preview.dataset.previewTool + ':' +
+                                    encodeURIComponent(preview.dataset.previewTarget));
+                        return;
+                    }}
                     const openTarget = e.target.closest('[data-open-path]');
                     if (openTarget) {{
                         e.stopPropagation();

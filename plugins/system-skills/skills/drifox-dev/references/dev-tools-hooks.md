@@ -16,7 +16,7 @@
 | `tool_classifier.py` | 工具分类（danger 分级） |
 | `tool_name_mapper.py` | `ToolNameMapper` 别名映射（含元类） |
 | `result.py` | `ToolResult` |
-| `bg_manager.py` | `BackgroundTaskManager` 后台任务 |
+| `plugins/terminal/drifox_terminal/tasks.py` | 终端插件的后台任务进程与执行记录 |
 | `command_safety.py` | 命令白名单 |
 | `process_job.py` / `pty_session.py` | 进程 / 伪终端会话 |
 | `mcp_tools.py` | MCP 工具桥 |

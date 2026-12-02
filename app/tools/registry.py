@@ -331,6 +331,25 @@ class ToolRegistry:
         with self._lock:
             return self._tools.get(name)
 
+    def preview_target(self, name: str, args: dict, result: str):
+        if result and (entry := self.get(name)):
+            resolve = entry.metadata.get("preview_target")
+            if callable(resolve):
+                try:
+                    return resolve(args, result)
+                except Exception as exc:
+                    logger.warning(f"工具 {name} 预览目标解析失败: {exc}")
+        return None
+
+    def open_preview(self, name: str, target: str):
+        entry = self.get(name)
+        activate = entry.metadata.get("open_preview") if entry else None
+        if callable(activate):
+            try:
+                activate(target)
+            except Exception as exc:
+                logger.warning(f"工具 {name} 打开预览失败: {exc}")
+
     def resolve_forwarded_call(self, call: dict) -> dict:
         """解析注册的中转工具，保留原始消息和 call ID。无效调用交给中转入口报错。"""
         import json

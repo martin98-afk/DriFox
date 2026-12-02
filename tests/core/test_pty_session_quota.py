@@ -2,7 +2,7 @@
 """pty 会话配额接线（EU-G8）
 
 `PtyShellSession._spawn_session` 原先裸构造 `ProcessJob()`（三限额全 0 = 不限），
-是同体系唯一遗漏点 —— `bg_manager.py:268` 与 `terminal_tools.py:416` 都已用
+是同体系唯一遗漏点 —— `command_runtime.py:268` 与 `terminal_tools.py:416` 都已用
 `create_quota_job()` 读 `SandboxConfig["job_limits"]`。
 
 说明：`pty_session` 全仓无生产调用方（仅自身 + 本目录测试），本项价值是
@@ -22,7 +22,7 @@ def _read_pty_source() -> str:
 
 
 def test_pty_uses_create_quota_job():
-    """源码级：必须走 create_quota_job（与 bg_manager/terminal_tools 同口径）"""
+    """源码级：必须走 create_quota_job（与 command_runtime/terminal_tools 同口径）"""
     src = _read_pty_source()
     assert "create_quota_job" in src, "pty 会话未接配额工厂"
 
@@ -39,12 +39,12 @@ def test_pty_no_longer_bare_constructs_process_job():
 
 
 def test_pty_import_is_lazy():
-    """延迟 import：避免 pty_session 加载时拖入 bg_manager 的重依赖"""
+    """延迟 import：避免 pty_session 加载时拖入 command_runtime 的重依赖"""
     src = _read_pty_source()
-    # 顶层不得有 from app.tools.bg_manager import ...
-    top_lines = [line for line in src.splitlines() if line.startswith("from app.tools.bg_manager")]
+    # 顶层不得有 from app.tools.command_runtime import ...
+    top_lines = [line for line in src.splitlines() if line.startswith("from app.tools.command_runtime")]
     assert not top_lines, f"create_quota_job 必须函数内延迟 import，实际顶层: {top_lines}"
-    assert "from app.tools.bg_manager import create_quota_job" in src
+    assert "from app.tools.command_runtime import create_quota_job" in src
 
 
 def test_pty_job_none_is_tolerated():
@@ -56,7 +56,7 @@ def test_pty_job_none_is_tolerated():
 @pytest.mark.skipif(sys.platform != "win32", reason="ProcessJob 仅 Windows 支持")
 def test_create_quota_job_reads_job_limits(monkeypatch):
     """端到端：create_quota_job 从 SandboxConfig 读三限额"""
-    from app.tools import bg_manager
+    from app.tools import command_runtime
     from app.tools.process_job import ProcessJob
     from app.tools.sandbox import SandboxConfig
 
@@ -68,7 +68,7 @@ def test_create_quota_job_reads_job_limits(monkeypatch):
     cfg.set("job_limits", {"memory_mb": 64, "active_process": 8, "cpu_time_ms": 500})
     monkeypatch.setattr(SandboxConfig, "_instance", cfg)
     try:
-        job = bg_manager.create_quota_job()
+        job = command_runtime.create_quota_job()
         assert job is not None, "Windows 上应返回带配额的 Job"
         # 关掉避免句柄泄漏
         try:
@@ -81,7 +81,7 @@ def test_create_quota_job_reads_job_limits(monkeypatch):
 
 def test_create_quota_job_falls_back_on_bad_config(monkeypatch):
     """配额读取失败 → 不抛异常（回退无限额 Job 或 None，均属可接受降级）"""
-    from app.tools import bg_manager
+    from app.tools import command_runtime
     from app.tools.process_job import ProcessJob
 
     class _Boom:
@@ -91,7 +91,7 @@ def test_create_quota_job_falls_back_on_bad_config(monkeypatch):
     import app.tools.sandbox as sandbox_mod
 
     monkeypatch.setattr(sandbox_mod.SandboxConfig, "get_instance", staticmethod(lambda: _Boom()))
-    result = bg_manager.create_quota_job()
+    result = command_runtime.create_quota_job()
     if not ProcessJob.is_supported():
         assert result is None
     else:

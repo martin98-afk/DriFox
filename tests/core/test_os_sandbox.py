@@ -147,7 +147,7 @@ def test_windows_runs_without_sandbox_backend(os_sb_enabled, monkeypatch, tmp_pa
 
 def test_background_cwd_cannot_expand_workspace(os_sb_enabled, tmp_path, monkeypatch):
     monkeypatch.setattr(sandbox_mod.sys, "platform", "darwin")
-    from app.tools.bg_manager import BackgroundTaskManager
+    from plugins.terminal.drifox_terminal.tasks import BackgroundTaskManager
 
     workspace = tmp_path / "project"
     workspace.mkdir()

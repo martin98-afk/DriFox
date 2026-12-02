@@ -100,6 +100,7 @@ def _ensure_split_system_plugins_enabled():
             "system-timer",
             "system-im",
             "worktree-manager",
+            "terminal",
         )
         missing = [
             n
