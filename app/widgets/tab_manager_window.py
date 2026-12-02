@@ -2315,7 +2315,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     def open_workbench_tab(self, page_id: str) -> bool:
         """展开工作台并定位到指定页签 id（插件工作台页命令的统一直达入口）
 
-        与 ``open_workbench_history`` / ``open_workbench_memory`` 的差异：本方法
+        与 ``open_workbench_history`` 的差异：本方法
         不感知具体页语义（不触发任何懒构建），只做「展开 + 按 id 切页」，因此
         可被任意插件页命令（``register_workbench_tab`` 联动注册的 ``/{page_id}``）复用。
 
@@ -2336,14 +2336,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         else:
             self.refresh_workbench()
         return panel.set_current_tab_by_id(page_id, user=True)
-
-    def open_workbench_memory(self, sub_tab: str = "docs") -> None:
-        """Branch 与旧 /memory 入口均直达左侧工作树卡片。"""
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-        if not self._card_manager.is_card_visible("worktree-manager", self._window_id):
-            registry = UIPluginRegistry.get_instance()
-            registry.toggle_floating_card("worktree-manager", main_widget=self.get_current_window())
 
     def open_workbench_history(self) -> None:
         """打开会话历史（已迁对话区左侧停靠区的常驻浮动卡）

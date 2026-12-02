@@ -1,6 +1,5 @@
 """可嵌入插件视口的刻度导航与预览卡。"""
 
-import time
 from bisect import bisect_left
 from dataclasses import dataclass
 from typing import cast
@@ -105,28 +104,46 @@ class _Rail(_Surface):
         slot = min(self.nav.count_visible() - 1, max(0, (pos.y() - _PAD) // _PITCH))
         return self.nav.row_for_slot(slot)
 
-    def _point(self, pos, *, cooldown=False):
+    def _cursor_position(self):
+        """当前真实光标位置；测试可替换为合成事件的坐标。"""
+        return self.nav._cursor_position()
+
+    def _point(self, pos, *, source="move"):
         nav = self.nav
         if not nav.rows or not self.rect().contains(pos):
-            return
-        # 光标可能在事件排队期间已经离开；进入事件还可能是重新显示时补发的。
-        # 两者都按处理时刻的真实光标判定，见 EdgeNavigator._sync。
-        if cooldown and time.monotonic() - nav._surface_shown_at < 0.25:
             return
         nav.keyboard = False
         nav.select(self.row_at(pos))
         if not nav.opened and not nav.enter_timer.isActive():
+            logger.debug(
+                f"[EdgeNavigator] hover source={source} pos={pos.x()},{pos.y()} "
+                f"cursor={self._cursor_position().x()},{self._cursor_position().y()} "
+                f"rail={self.mapToGlobal(QPoint()).x()},{self.mapToGlobal(QPoint()).y()} "
+                f"{self.width()}x{self.height()}"
+            )
             nav.enter_timer.start()
 
     def enterEvent(self, a0):
+        # 手动展开只认真实鼠标移动：切标签页/窗口提升时浮层在静止光标下重新
+        # 显示，AppKit 会补发进入事件，光标位置在条内但用户根本没要悬停。
         super().enterEvent(a0)
-        self._point(self.mapFromGlobal(QCursor.pos()), cooldown=True)
 
     def mouseMoveEvent(self, a0):
         if a0 is None:
             return
-        # 移动事件坐标来自真实指针；不按 QCursor 复核，合成事件与高负载下均可信。
-        self._point(a0.pos())
+        event = a0
+        pos = event.pos()
+        cursor = self._cursor_position()
+        # 切标签页/窗口提升时 AppKit 会给浮层补发过期的移动事件，坐标并不在
+        # 真实光标处（半屏外也能收到）。对不上就丢弃，只认真实指针移动。
+        if (self.mapToGlobal(pos) - cursor).manhattanLength() > 1:
+            return
+        # 光标位置未变也说明事件是补发的：真移动必然产生位移。
+        last = self.nav._last_cursor
+        if last is not None and (cursor - last).manhattanLength() <= 1:
+            return
+        self.nav._last_cursor = QPoint(cursor)
+        self._point(pos, source="move")
 
     def mousePressEvent(self, a0):
         if a0 is None:
@@ -326,7 +343,7 @@ class EdgeNavigator(QWidget):
         self.progress = self.lens = self.wheel_remainder = 0.0
         self.opened = self.keyboard = False
         self.surface = self.preview = None
-        self._surface_shown_at = 0.0
+        self._last_cursor = QCursor.pos()
         self.bookmarks = set()
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAccessibleName(accessible_name)
@@ -645,10 +662,6 @@ class EdgeNavigator(QWidget):
         if self._popup_region.intersects(self.surface.geometry()):
             self.surface.hide()
         else:
-            if self.surface.isHidden():
-                # 弹窗遮挡解除后重新显示时，光标若恰好停在条上，AppKit/Qt 会
-                # 补发进入事件；冷却期内只认真实移动，避免问题框自己弹出来。
-                self._surface_shown_at = time.monotonic()
             self.surface.show()
             self._ensure_mac_layers()
             self.surface.update()
@@ -709,7 +722,23 @@ class EdgeNavigator(QWidget):
             self.keyboard = keyboard
             self.leave_timer.stop()
             if not self.opened:
+                # 最后一道闸：非键盘展开时，真实光标必须落在刻度条或预览卡上。
+                # 切标签页/窗口提升会让 AppKit 补发伪造的进入或移动事件，仅靠
+                # 事件坐标会半屏外弹出预览。
+                if not keyboard and not self._pointer_over_layers():
+                    logger.debug(
+                        f"[EdgeNavigator] expand rejected cursor={self._cursor_position().x()},{self._cursor_position().y()} "
+                        f"rail={self.surface.mapToGlobal(QPoint()).x()},{self.surface.mapToGlobal(QPoint()).y()} "
+                        f"{self.surface.width()}x{self.surface.height()}"
+                    )
+                    return
                 self.opened = True
+                logger.debug(
+                    f"[EdgeNavigator] expand keyboard={keyboard} "
+                    f"cursor={self._cursor_position().x()},{self._cursor_position().y()} "
+                    f"rail={self.surface.mapToGlobal(QPoint()).x()},{self.surface.mapToGlobal(QPoint()).y()} "
+                    f"{self.surface.width()}x{self.surface.height()} active={self.window() is not None and self.window().isActiveWindow()}"
+                )
                 self.pointer_timer.start()
                 self._slide(1.0)
 
@@ -733,14 +762,21 @@ class EdgeNavigator(QWidget):
             return
         self._leave()
 
+    def _cursor_position(self):
+        """当前真实光标位置；测试可替换成合成事件坐标。"""
+        return QCursor.pos()
+
+    def _pointer_over_layers(self):
+        cursor = self._cursor_position()
+        return any(
+            w and w.isVisible() and QRect(w.mapToGlobal(QPoint()), w.size()).contains(cursor)
+            for w in (self.surface, self.preview)
+        )
+
     def _leave(self):
         # ⚠️ geometry() 是父窗口坐标，QCursor.pos() 是全局坐标：两者直接比较时
         # 只有主窗口恰好在屏幕 (0,0) 才成立，其余情况恒判「在外部」而提前收起。
-        cursor = QCursor.pos()
-        if not any(
-            w and w.isVisible() and QRect(w.mapToGlobal(QPoint()), w.size()).contains(cursor)
-            for w in (self.surface, self.preview)
-        ):
+        if not self._pointer_over_layers():
             self.collapse()
 
     def choose(self, idx):

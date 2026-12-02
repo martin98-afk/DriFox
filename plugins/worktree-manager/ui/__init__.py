@@ -26,6 +26,14 @@ def register_ui(registry) -> None:
             widget_class=SystemWorktreePage,
             container="left",
         )
+        from app.plugins.sdk import caps_for
+
+        def open_worktree(_args):
+            show = caps_for("ui.card.show")
+            if show:
+                show(_PLUGIN_NAME)
+
+        registry.register_ui_command("memory", "打开工作树管理", open_worktree, owner=_PLUGIN_NAME)
         logger.info("[worktree-manager] 已注册左侧工作树卡片")
     except Exception as e:
         logger.warning(f"[worktree-manager] 注册工作树卡片失败: {e}")

@@ -772,7 +772,7 @@ class ConfigSyncService(QObject):
         # 确保旧线程已完全退出后再启动新线程，避免新旧线程同时监听导致重复触发
         self._stop_watching()
         self._watch_stop = threading.Event()
-        self._watch_thread = threading.Thread(target=self._watch_loop, daemon=True)
+        self._watch_thread = threading.Thread(target=self._watch_loop, args=(self._watch_stop,), daemon=True)
         self._watch_thread.start()
         logger.info("[ConfigSync] 文件监听已启动")
 
@@ -791,88 +791,80 @@ class ConfigSyncService(QObject):
         self._watch_thread = None
         logger.info("[ConfigSync] 文件监听已停止")
 
-    def _watch_loop(self):
-        from watchfiles import watch
-
-        # 构建精确监听路径列表。
-        # 关键修复：旧实现直接递归监听整个 .drifox 根目录（self._config_path.parent），
-        # 导致 cache/install_tmp、plugins 等子目录的千级文件变更全部被 watchfiles 计入，
-        # 既产出大量 [INFO] N changes detected 噪声、徒增 CPU，又让 plugins 目录被 backend
-        # 与 config_sync 双重监听。改为精确监听业务真正关心的目标：
-        #   1) app.config 单文件（存在时；否则退守父目录，待首次写入后下次启动生效）
-        #   2) plugins/user-custom 目录（用户插件热重载，合理保留）
-        #   3) 已启用插件的同步目录或文件所在目录
-        watch_dirs = []
-        if self._config_path.exists():
-            watch_dirs.append(str(self._config_path))
-        else:
-            watch_dirs.append(str(self._config_path.parent))
-
-        uc_path_str = str(self._user_custom_path)
-        if self._user_custom_path.exists():
-            watch_dirs.append(uc_path_str)
-
-        # 可注册同步内容（provider）目录：插件业务数据变更时触发自动上传
-        for p in list_sync_content_providers():
-            if not p.enabled:
-                continue
-            target = p.path(self._config_path.parent)
-            if p.file_adapter is not None:
+    def _watch_paths(self, providers):
+        paths = [self._config_path if self._config_path.exists() else self._config_path.parent]
+        if self._user_custom_path.is_dir():
+            paths.append(self._user_custom_path)
+        for provider in providers:
+            target = provider.path(self._config_path.parent)
+            if provider.file_adapter is not None:
                 target = target.parent
                 target.mkdir(parents=True, exist_ok=True)
-            if target.exists():
-                watch_dirs.append(str(target))
+            if target.is_dir():
+                paths.append(target)
+        return tuple(dict.fromkeys(paths))
 
-        logger.info(f"[ConfigSync] watch 线程已启动，监控路径={watch_dirs}")
-        try:
-            for changes in watch(*watch_dirs, stop_event=self._watch_stop):
-                if self._watch_stop and self._watch_stop.is_set():
+    def _watch_loop(self, stop):
+        from watchfiles import watch
+
+        while not stop.is_set():
+            try:
+                providers = [p for p in list_sync_content_providers() if p.enabled]
+                paths = self._watch_paths(providers)
+                logger.debug(f"[ConfigSync] 监听同步路径 {paths}")
+                for changes in watch(*paths, stop_event=stop, yield_on_timeout=True, rust_timeout=2000):
+                    if stop.is_set():
+                        return
+                    providers = [p for p in list_sync_content_providers() if p.enabled]
+                    if changes:
+                        self._handle_watch_changes(changes, providers)
+                    if self._watch_paths(providers) != paths:
+                        break
+            except Exception as e:
+                logger.warning(f"[ConfigSync] 文件监听失败，稍后重试: {e}")
+                stop.wait(2)
+
+    def _handle_watch_changes(self, changes, providers):
+        # [PERF] 批处理：watchfiles 每次迭代可能包含多个文件变更（如解压 user-custom 插件时
+        # 37+ 个文件同时出现）。只在整批处理完成后发射一次 _configChanged 信号，避免
+        # 大量跨线程信号拥塞主线程事件队列导致 UI 卡顿。
+        needs_notify = False
+        custom_logged = False
+
+        for _, changed_path in changes:
+            changed_p = Path(changed_path)
+            # app.config 变更
+            if changed_p == self._config_path:
+                if not self._config_dirty:
+                    logger.info(f"[ConfigSync] 检测到配置变更: {changed_path}")
+                self._config_dirty = True
+                needs_notify = True
+                continue
+            # user-custom 目录下文件变更（排除目录本身 mtime 变化）
+            if (
+                self._user_custom_path.exists()
+                and changed_p != self._user_custom_path
+                and changed_p.is_relative_to(self._user_custom_path)
+            ):
+                self._custom_dirty = True
+                needs_notify = True
+                if not custom_logged:
+                    logger.info("[ConfigSync] 检测到用户插件变更（批量）")
+                    custom_logged = True
+                continue
+            # 可注册同步内容（provider）目录下文件变更 → 标记对应 provider 待上传
+            for _p in providers:
+                target = _p.path(self._config_path.parent)
+                matches = changed_p == target if _p.file_adapter else target in changed_p.parents
+                if matches:
+                    if not self._ext_dirty.get(_p.provider_id):
+                        logger.info(f"[ConfigSync] 检测到同步内容变更: {_p.provider_id} ({changed_path})")
+                    self._ext_dirty[_p.provider_id] = True
+                    needs_notify = True
                     break
 
-                # [PERF] 批处理：watchfiles 每次迭代可能包含多个文件变更（如解压 user-custom 插件时
-                # 37+ 个文件同时出现）。只在整批处理完成后发射一次 _configChanged 信号，避免
-                # 大量跨线程信号拥塞主线程事件队列导致 UI 卡顿。
-                needs_notify = False
-                custom_logged = False
-
-                for change_type, changed_path in changes:
-                    changed_p = Path(changed_path)
-                    # app.config 变更
-                    if changed_p == self._config_path:
-                        if not self._config_dirty:
-                            logger.info(f"[ConfigSync] 检测到配置变更: {changed_path}")
-                        self._config_dirty = True
-                        needs_notify = True
-                        continue
-                    # user-custom 目录下文件变更（排除目录本身 mtime 变化）
-                    if (
-                        self._user_custom_path.exists()
-                        and changed_p != self._user_custom_path
-                        and changed_p.is_relative_to(self._user_custom_path)
-                    ):
-                        self._custom_dirty = True
-                        needs_notify = True
-                        if not custom_logged:
-                            logger.info("[ConfigSync] 检测到用户插件变更（批量）")
-                            custom_logged = True
-                        continue
-                    # 可注册同步内容（provider）目录下文件变更 → 标记对应 provider 待上传
-                    for _p in list_sync_content_providers():
-                        if not _p.enabled:
-                            continue
-                        target = _p.path(self._config_path.parent)
-                        matches = changed_p == target if _p.file_adapter else target in changed_p.parents
-                        if matches:
-                            if not self._ext_dirty.get(_p.provider_id):
-                                logger.info(f"[ConfigSync] 检测到同步内容变更: {_p.provider_id} ({changed_path})")
-                            self._ext_dirty[_p.provider_id] = True
-                            needs_notify = True
-                            break
-
-                if needs_notify:
-                    self._on_config_changed()
-        except Exception as e:
-            logger.error(f"[ConfigSync] 文件监听异常: {e}")
+        if needs_notify:
+            self._on_config_changed()
 
     def _on_config_changed(self):
         """文件变更回调（watchfiles 线程）→ 通过信号桥接到主线程"""
@@ -898,7 +890,7 @@ class ConfigSyncService(QObject):
         """启动防抖计时器（仅在有脏标记时）"""
         if not self._debounce_timer:
             return
-        if not (self._config_dirty or self._custom_dirty or any(self._ext_dirty.values())):
+        if not self._has_dirty_units():
             return
         logger.debug(f"[ConfigSync] 防抖计时器启动，{DEBOUNCE_MS}ms 后上传")
         self._debounce_timer.start(DEBOUNCE_MS)
@@ -960,7 +952,7 @@ class ConfigSyncService(QObject):
     def _fire_upload_retry(self):
         if self._state == "disabled":
             return
-        if not (self._config_dirty or self._custom_dirty or any(self._ext_dirty.values())):
+        if not self._has_dirty_units():
             self._upload_retry_failures = 0  # 无待上传变更（已被其他路径消化）
             return
         self._on_debounce_timeout()
@@ -1837,7 +1829,7 @@ class ConfigSyncService(QObject):
         # 不在 _do_upload 中重复检查——否则会误拦截 _initial_sync 的显式上传。
         # provider（插件业务数据）只有 _ext_dirty，不能只看三个文件脏标记，
         # 否则 watch 捕获到的 provider 变更会被这里直接吞掉。
-        if not (self._config_dirty or self._custom_dirty or any(self._ext_dirty.values())):
+        if not self._has_dirty_units():
             logger.debug("[ConfigSync] 无可上传的变更，跳过")
             return True
 
@@ -3038,6 +3030,12 @@ class ConfigSyncService(QObject):
                 self._ext_dirty[unit.removeprefix("ext:")] = True
         return bool(pending)
 
+    def _has_dirty_units(self) -> bool:
+        """Return whether a currently transferable unit needs an upload."""
+        if self._config_dirty or self._custom_dirty:
+            return True
+        return any(self._ext_dirty.get(provider.provider_id, False) for provider in self._providers_for_transfer())
+
     def _poll_remote_changes(self) -> None:
         """主线程定时器回调：满足条件时起后台线程做一次远端比对"""
         if self._state == "disabled" or not self._initial_sync_completed:
@@ -3090,8 +3088,8 @@ class ConfigSyncService(QObject):
             self._poll_busy = False
 
     def _list_remote_dir_shas(self) -> Dict[str, str]:
-        """拿到 drifox/ 与 drifox/ext/ 下所有文件的 {path: sha}（两次请求，共用连接池）"""
-        remote_dirs = ("drifox", EXT_SYNC_REMOTE_ROOT)
+        """按已启用同步项的远端父目录查询 SHA，同目录共用一次请求。"""
+        remote_dirs = sorted({path.rpartition("/")[0] for path in self._unit_remote_paths().values()})
         out: Dict[str, str] = {}
         try:
             with httpx.Client(timeout=httpx.Timeout(15.0)) as client:

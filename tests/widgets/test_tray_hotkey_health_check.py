@@ -158,3 +158,25 @@ def test_first_attempt_success_is_synchronous(monkeypatch, qapp):
     assert tm._hotkey_retrying is False
     assert tm._hotkey_handle == "new_handle_1"
     assert fake.removed == ["old_handle"]
+
+
+def test_clearing_hotkey_invalidates_queued_retry(monkeypatch, qapp):
+    """清空快捷键后，旧健康检查回调不能重新注册热键。"""
+    fake = FakeKeyboard(fail_times=99)
+    queued = []
+    monkeypatch.setattr(tray_mod.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(tray_mod, "keyboard", fake)
+    monkeypatch.setattr(tray_mod.QTimer, "singleShot", lambda _ms, callback: queued.append(callback))
+    tm = _make_manager()
+
+    tm._health_check_hotkey()
+    assert fake.calls == 1
+    assert queued
+
+    tm._read_hotkey_from_command = lambda: ""
+    tm._release_global_hotkey = lambda: setattr(tm, "_registered_hotkey", None)
+    tm._setup_global_hotkey()
+    queued.pop(0)()
+
+    assert fake.calls == 1
+    assert tm._registered_hotkey is None

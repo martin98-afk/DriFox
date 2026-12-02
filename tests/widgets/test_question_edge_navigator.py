@@ -107,6 +107,8 @@ def test_hover_tracks_row_keeps_reading_and_persists_bookmark(qapp, monkeypatch)
     assert max(image.pixelColor(x, y).alpha() for x in range(image.width()) for y in range(image.height())) > 100
     pos = QPoint(8, 24)
     idx = rail.row_at(pos)
+    # 移动事件按真实光标复核；把合成事件的位置投影成当前光标。
+    edge._cursor_position = lambda: rail.mapToGlobal(pos)
     qapp.sendEvent(rail, QMouseEvent(QEvent.MouseMove, QPointF(pos), Qt.NoButton, Qt.NoButton, Qt.NoModifier))
     QTest.qWait(275)
     assert edge.current == idx and edge.preview.title == rows[idx].title
@@ -148,6 +150,9 @@ def test_wheel_keeps_preview_under_pointer_when_viewport_is_narrow(qapp):
         False,
     )
     before = rail.row_at(pos)
+    from PyQt5.QtGui import QCursor
+    # 滚轮事件仅在光标位于刻度条上时生效（"鼠标未悬浮不弹"的最终闸门）。
+    QCursor.setPos(rail.mapToGlobal(pos))
     qapp.sendEvent(rail, event)
     assert edge.current == before + 1 == rail.row_at(pos)
     edge.expand()
@@ -159,6 +164,7 @@ def test_wheel_keeps_preview_under_pointer_when_viewport_is_narrow(qapp):
     expected = edge.current
     QTest.mouseClick(rail, Qt.LeftButton, pos=pos)
     assert selected == [expected]
+    QCursor.setPos(QPoint(10, 10))
     viewport.close()
 
 
@@ -255,24 +261,25 @@ def test_popup_region_unites_inline_dialog_and_owned_popup(qapp):
         popup.close()
         viewport.close()
 
-def test_enter_checks_real_cursor_and_restore_cooldown(qapp):
-    import time
-
+def test_stationary_cursor_never_expands_until_real_move(qapp):
     viewport = QWidget()
     viewport.resize(640, 480)
     viewport.show()
     edge = QuestionEdgeNavigator(viewport)
     edge.set_questions([QuestionPreview("问题", "q")], "s")
     rail = edge.surface
-    assert edge.enter_timer.isActive() is False
-    # 迟到的进入事件：处理时刻光标已离开条 → 不选行、不弹预览。
-    rail._point(QPoint(-8, 10), cooldown=True)
+    pos = QPoint(8, 10)
+    edge._cursor_position = lambda: rail.mapToGlobal(pos)
+    # 切标签页/浮层重新显示时 AppKit 补发进入事件：光标没动，不得展开。
+    qapp.sendEvent(rail, QEvent(QEvent.Enter))
     assert not edge.enter_timer.isActive()
-    # 遮挡解除后重新显示：冷却期内停在条上的进入不自动展开。
-    rail._point(QPoint(8, 10), cooldown=True)
+    # 光标没移动的补发移动事件同样不算悬停。
+    edge._last_cursor = rail.mapToGlobal(pos)
+    qapp.sendEvent(rail, QMouseEvent(QEvent.MouseMove, QPointF(pos), Qt.NoButton, Qt.NoButton, Qt.NoModifier))
     assert not edge.enter_timer.isActive()
-    edge._surface_shown_at = time.monotonic() - 1
-    rail._point(QPoint(8, 10), cooldown=True)
+    # 真实移动（光标位移）才允许展开。
+    edge._last_cursor = rail.mapToGlobal(pos) - QPoint(40, 0)
+    qapp.sendEvent(rail, QMouseEvent(QEvent.MouseMove, QPointF(pos), Qt.NoButton, Qt.NoButton, Qt.NoModifier))
     assert edge.enter_timer.isActive()
     edge.enter_timer.stop()
     viewport.close()
@@ -286,6 +293,7 @@ def test_pointer_poll_collapses_after_cursor_leaves(qapp):
     qapp.processEvents()
     edge = QuestionEdgeNavigator(viewport)
     edge.set_questions([QuestionPreview("问题", "q")], "s")
+    QCursor.setPos(edge.surface.mapToGlobal(edge.surface.rect().center()))
     edge.expand()
     edge.anim.setCurrentTime(edge.anim.duration())
     assert edge.opened and edge.preview.isVisible()

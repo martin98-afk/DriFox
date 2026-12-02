@@ -593,7 +593,11 @@ class PluginManager:
             from app.utils.config import Settings
 
             cfg = Settings.get_instance()
-            saved = cfg.enabled_plugins.value or []
+            # 必须拷贝：ConfigItem.value 返回的是内部 list 本体，原地 append 会让
+            # Settings.set 的「值未变化」比较恒成立 → valueChanged 不发、云同步
+            # 记账器打不出 live 时间戳，稍后合并时云端旧墓碑反把插件从启用名单删掉
+            # （表现为「没停用却显示已停用」，实测 2026-12-02 17 个插件中招）。
+            saved = list(cfg.enabled_plugins.value or [])
             saved_set = set(saved)
             disabled_set = set(cfg.disabled_plugins.value or [])
             for name in self._plugins:

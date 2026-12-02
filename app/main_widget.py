@@ -3959,7 +3959,6 @@ class OpenAIChatToolWindow(ToolWindow):
             "settings": ("打开设置面板", self._toggle_settings_card),
             "history": ("打开对话历史", self._open_workbench_history),
             "diff": ("审阅当前会话修改的文件", self._open_diff_viewer),
-            "memory": ("打开工作树管理", self._open_workbench_memory),
             "model_selector": ("选择模型", self._toggle_model_selector_card),
             "tool_control": ("打开工具控制面板", self._toggle_tool_control_card),
             "project_selector": ("选择项目", self._open_project_selector_panel),
@@ -3989,12 +3988,6 @@ class OpenAIChatToolWindow(ToolWindow):
         tm = TabManagerWindow.get_instance()
         if tm is not None:
             tm.open_workbench_history()
-
-    def _open_workbench_memory(self):
-        """快捷键与 /memory 命令直达左侧边栏的工作树。"""
-        tm = TabManagerWindow.get_instance()
-        if tm is not None:
-            tm.open_workbench_memory("docs")
 
     def _clear_command_shortcuts(self):
         """清空本实例对命令快捷键的引用
@@ -24722,12 +24715,7 @@ class OpenAIChatToolWindow(ToolWindow):
         self._apply_new_session_title(str((payload or {}).get("title") or ""))
 
     def _apply_new_session_title(self, title: str):
-        """新建会话直接落标题（交接沿用源会话主题）
-
-        交接轮的消息带 _hook_event="SessionSend"，不算首条真实用户消息，
-        标题生成守卫不会为它发布 title.request；不在这里显式落标题，新会话
-        会停在占位名，直到用户下一句话把它改写成跟原任务无关的标题。
-        """
+        """保存 session.new 调用者传入的显式标题。"""
         clean = " ".join(str(title or "").split())
         if not clean or getattr(self, "_is_destroyed", False):
             return
@@ -26574,7 +26562,7 @@ class OpenAIChatToolWindow(ToolWindow):
         title_source = first_text
         if title_source.startswith("/"):
             parts = title_source[1:].split(maxsplit=1)
-            title_source = (parts[1] if len(parts) > 1 else next(iter(parts), "")).strip()
+            title_source = (parts[1] if len(parts) > 1 else title_source[1:]).strip()
         if not title_source:
             return
         window_id = str(getattr(self, "_window_id", "") or "")

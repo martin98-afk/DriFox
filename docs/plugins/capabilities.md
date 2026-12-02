@@ -424,10 +424,10 @@ caps["stream.subscribe"]({
 | `plugin.config.read` | low | 读本插件自己的配置（env → 存储值 → `config_schema` 默认） |
 | `plugin.config.write` | medium | 写本插件自己的配置（仅 `config_schema` 已声明字段） |
 | `plugin.deps` | low | 查询本插件依赖安装状态（缺失清单 / 环境问题；安装仍由市场流程负责） |
-| `plugin.control` | **high** | 重载 / 启停其他插件 |
-| `command.read` | low | 命令列表 |
-| `command.reload` | medium | 命令热重载 |
-| `sync.register` | **high** | 把插件数据接入云端同步（数据外发） |
+| `plugin.control` | **high** | 按插件名重载组件、在主线程卸载 UI、停止网关及配对暂停和恢复文件监听 |
+| `command.read` | low | 命令列表、UI 命令名、注册版本和自定义快捷键 |
+| `command.reload` | medium | 命令热重载与 UI 命令快捷键保存 |
+| `sync.register` | **high** | 登记插件同步目录。按插件归属注销，监听随启停更新；重新启用后继续使用已保存的同步基准 |
 | `team.read` | low | 团队成员 / 角色 / 运行状态（只读门面，写操作不可见） |
 | `team.send` | medium | 向团队成员派发任务邮件（写对方邮箱） |
 | `team.session` | **high** | 团队历史会话恢复 / 归档 / 进入成员会话（跨窗口开标签页） |

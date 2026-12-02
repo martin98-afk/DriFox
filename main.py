@@ -474,6 +474,13 @@ def main():
     from app.utils.click_focus_guard import install_guard as _install_click_focus_guard
 
     _install_click_focus_guard(app)
+    # 🪟 MaskDialog 关闭兜底：qfluentwidgets 的 done() 把真正的关闭推迟到淡出
+    # 动画 finished；effect 被替换或 done 被重入打断时该信号永不发射，QDialog.done
+    # 不执行 → exec_ 不返回、窗口保持模态，表现为「按钮点不动、遮罩也点不掉」。
+    # 兜底保证 400ms 内一定收尾。详见 app/utils/mask_dialog_guard.py。
+    from app.utils.mask_dialog_guard import install_guard as _install_mask_dialog_guard
+
+    _install_mask_dialog_guard()
 
     # [T24] openai 资源预导入**不**在此处启动：预热线程会与主线程随后的
     # main_widget 级联 import 争 Python import 锁，实测拖慢主线程 26%

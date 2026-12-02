@@ -27,6 +27,7 @@
     "branch.refresh"
   ],
   "components": {
+    "commands": true,
     "ui": true,
     "tools": true
   }
