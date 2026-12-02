@@ -5,7 +5,7 @@ import sys
 import pytest
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets.custom_title_bar import CustomTitleBar
+from app.widgets.custom_title_bar import CustomTabButton, CustomTitleBar
 
 # 内置常驻「聊天」tab id（与 tab_manager_window.CHAT_TAB_ID 一致）
 CHAT = "chat"
@@ -109,17 +109,21 @@ def test_closable_tab_emits_close_signal(qtbot, container):
     assert tb._active_id == CHAT
 
 
-def test_refresh_style_applies_qss(qtbot, container):
-    """refresh_style 后激活 tab 的文字样式已应用
+def test_refresh_style_applies_label_qss(qtbot, container):
+    """refresh_style 后 tab 文字字体与颜色都已写入 label QSS
 
-    tab 的底色/指示条是自绘（paintEvent 按动画进度插值），文字颜色仍走
-    stylesheet，挂在内部 _label 上。
+    ★ 字体与颜色必须同走 QSS：label 带 styleSheet 时，父级/全局 repolish
+    会用 QSS 缓存的 palette 重写 widget palette，只靠 setPalette 的颜色会
+    被打回旧值（表现为「切主题后鼠标划过才变色」）。
     """
     tb = CustomTitleBar(container)
     qtbot.addWidget(tb)
     tb.add_tab("chat", "聊天")
     tb.refresh_style()
-    assert tb._tabs["chat"]._label.styleSheet() != ""
+    qss = tb._tabs["chat"]._label.styleSheet()
+    assert "font-size:" in qss
+    assert "font-family:" in qss
+    assert "color: rgb(" in qss
 
 
 def test_tab_active_animates_progress(qtbot, container):
@@ -228,11 +232,61 @@ def test_add_and_remove_tab_schedule_hover_resync(qtbot, container):
     assert tb._hover_sync_pending is True
 
 
-def test_label_color_uses_palette_and_cached(qtbot, container):
-    """文字颜色走 palette：不触发 QSS 重解析，同进度命中缓存
+def test_theme_refresh_color_survives_parent_qss_repolish(qtbot, container, monkeypatch):
+    """主题刷新后 tab 文字色不能被子控件 QSS repolish 打回旧值
 
-    ``setStyleSheet`` 会触发整棵子树的 QSS 重解析 + polish，在 hover 动画里
-    逐帧调用是标题栏掉帧的主要来源；颜色改走 setPalette 后，重复帧只重绘。
+    回归：颜色曾走 QPalette，但 label 由 QSS 管辖，父容器重设 QSS（主题
+    刷新链路必做）会用 QSS 缓存的 palette 重写 widget palette，切主题后
+    tab 文字保持旧色，直到 hover 触发下一次 setPalette 才恢复。
+    """
+    from app.utils.design_tokens import Colors
+
+    tb = CustomTitleBar(container)
+    qtbot.addWidget(tb)
+    tb.add_tab(CHAT, "聊天")
+    tb.add_tab("other", "其他")
+    btn = tb._tabs["other"]  # 非激活 tab（t=0 → TEXT_SECONDARY）
+    btn._anim_active.stop()
+    btn._active_t = 0.0
+    container.show()
+    qtbot.wait(20)
+
+    monkeypatch.setattr(Colors, "TEXT_SECONDARY", "#001122")
+    monkeypatch.setattr(Colors, "TEXT_PRIMARY", "#334455")
+    btn.refresh_style()
+    assert "color: rgb(0, 17, 34)" in btn._label.styleSheet()
+
+    # 主题刷新链路里 CustomTitleBar.refresh_style 会重设 tab 容器 QSS
+    tb._tab_container.setStyleSheet(
+        "QWidget#titlebarTabSegment { background: transparent; border: none; }"
+    )
+    qtbot.wait(20)
+    assert "color: rgb(0, 17, 34)" in btn._label.styleSheet()
+
+
+def test_font_scale_change_reapplies_label_font(qtbot, container, monkeypatch):
+    """字号 delta 变化（_font_size 不变）也要重设 label 字体
+
+    回归：旧缓存 key 只看未缩放的 _font_size，改 ui_font_size 后 key 不变，
+    tab 字号永远停在旧值。
+    """
+    from app.widgets import custom_title_bar as ctb
+
+    tb = CustomTitleBar(container)
+    qtbot.addWidget(tb)
+    tb.add_tab(CHAT, "聊天")
+    btn = tb._tabs[CHAT]
+
+    monkeypatch.setattr(ctb, "scale_font_size", lambda n: int(n) + 9)
+    btn.refresh_style()
+    assert f"font-size: {CustomTabButton.BASE_FONT_SIZE + 9}px" in btn._label.styleSheet()
+
+
+def test_label_color_written_to_qss_and_cached(qtbot, container):
+    """文字色写 label QSS；同进度命中缓存，只在新量化档位重设
+
+    颜色必须与字体同走 QSS：QPalette 会被 QSS 管辖控件的 repolish 吞掉。
+    缓存保证 hover 动画里进度不变时不重复 setStyleSheet。
     """
     tb = CustomTitleBar(container)
     qtbot.addWidget(tb)
@@ -242,19 +296,16 @@ def test_label_color_uses_palette_and_cached(qtbot, container):
     qss_calls = []
     real_qss = btn._label.setStyleSheet
     btn._label.setStyleSheet = lambda s: (qss_calls.append(s), real_qss(s))
-    pal_calls = []
-    real_pal = btn._label.setPalette
-    btn._label.setPalette = lambda p: (pal_calls.append(p), real_pal(p))
 
     btn._active_t = 0.5
     btn._apply_label_color()
-    assert qss_calls == [], "颜色不得写回 QSS"
-    assert len(pal_calls) == 1
+    assert len(qss_calls) == 1
+    assert "color: rgb(" in qss_calls[0]
     btn._apply_label_color()  # 进度未变 → 命中缓存
-    assert len(pal_calls) == 1
+    assert len(qss_calls) == 1
     btn._active_t = 0.9  # 量化档位变化 → 重新应用
     btn._apply_label_color()
-    assert len(pal_calls) == 2
+    assert len(qss_calls) == 2
 
 
 def test_mac_branch_hides_system_buttons(qtbot, container, monkeypatch):
@@ -412,14 +463,12 @@ def test_titlebar_scrim_ignores_invalid_token(qtbot, container, monkeypatch):
     c = tb._scrim_base_color()
     assert c.red() > 240
 
-def test_hover_color_uses_palette_not_stylesheet(qtbot, monkeypatch):
-    """hover 进度只改 palette，不逐帧重设 QSS。
+def test_hover_color_written_to_qss(qtbot, monkeypatch):
+    """hover 进度推动 label QSS 的 color 变化
 
-    回归：``setStyleSheet`` 每帧触发子树 QSS 重解析 + polish，低配机上
-    hover 动画掉帧，观感是标题「卡住变黑，过一会儿才恢复」。
+    颜色与字体同走 QSS：label 由 QSS 管辖时，QPalette 会被父级/全局
+    repolish 用 QSS 缓存 palette 重写（主题切换后颜色回退到旧值的根因）。
     """
-    from PyQt5.QtGui import QPalette
-
     from app.utils.design_tokens import Colors
     from app.widgets.custom_title_bar import CustomTabButton
 
@@ -430,12 +479,9 @@ def test_hover_color_uses_palette_not_stylesheet(qtbot, monkeypatch):
     btn = CustomTabButton("t", "标题")
     qtbot.addWidget(btn)
     qss_before = btn._label.styleSheet()
-    color_before = btn._label.palette().color(QPalette.WindowText)
 
     for v in (0.25, 0.5, 0.75, 1.0):
         btn._on_hover_value(v)
 
-    color_after = btn._label.palette().color(QPalette.WindowText)
-    assert color_after != color_before, "hover 进度必须推动文字颜色变化"
-    assert btn._label.styleSheet() == qss_before, "颜色不得写回 QSS"
-    assert "color:" not in btn._label.styleSheet(), "QSS 含 color 会覆盖 palette"
+    assert btn._label.styleSheet() != qss_before, "hover 进度必须推动文字颜色变化"
+    assert "color: rgb(" in btn._label.styleSheet()

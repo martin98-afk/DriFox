@@ -36,14 +36,14 @@ from PyQt5.QtCore import (
     QVariantAnimation,
     pyqtSignal,
 )
-from PyQt5.QtGui import QColor, QCursor, QIcon, QLinearGradient, QPainter, QPainterPath, QPalette
+from PyQt5.QtGui import QColor, QCursor, QIcon, QLinearGradient, QPainter, QPainterPath
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
 
 from loguru import logger
 from qframelesswindow.titlebar import TitleBarBase
 from qframelesswindow.titlebar.title_bar_buttons import TitleBarButton, TitleBarButtonState
 
-from app.utils.design_tokens import Animations, Colors, font_size_css, readable_text_on
+from app.utils.design_tokens import Animations, Colors, font_size_css, readable_text_on, scale_font_size
 from app.utils.main_thread_watchdog import resume_reporting, suspend_reporting
 from app.utils.utils import get_font_family_css, get_icon
 
@@ -479,8 +479,8 @@ class CustomTabButton(QWidget):
     def set_font_size(self, size: int) -> None:
         """更新文字字号（宿主在系统字号变化时调用，幂等）
 
-        字号进 ``_label_style_key``；颜色 key 也含字号，这里显式失效后
-        ``_apply_label_color`` 会同时刷新字体 QSS 与 palette。
+        颜色/字体 key 都含实际渲染字号，这里显式失效后
+        ``_apply_label_color`` 会重设 label 的字体+颜色 QSS。
         """
         size = int(size)
         if size == self._font_size:
@@ -632,18 +632,25 @@ class CustomTabButton(QWidget):
             )
         self.update()
 
-    #: 文字色插值量化步长。颜色走 palette（setPalette 只触发重绘，不重解析
-    #: QSS），量化保留是为了减少无意义 update；1/64 色阶肉眼无差。
+    #: 文字色插值量化步长：1/64 色阶肉眼无差，量化后进度不变就不重设 QSS。
     COLOR_STEPS = 64
 
     def _apply_label_color(self) -> None:
-        """按进度插值文字颜色：未选中 → hover(半程) → 选中(全程)
+        """按进度插值文字颜色（字体与颜色同写 label QSS）
 
-        颜色走 QPalette、不写进 QSS：``setStyleSheet`` 会触发整棵子树的 QSS
-        重解析 + polish，hover 动画逐帧调用是标题栏掉帧的主要来源（低配机
-        上表现为动画卡在半深色不动）。字体/字重变化频率低，仍走 QSS。
+        ★ 颜色不能走 QPalette：label 由 QSS 管辖（字体声明），父级/全局
+        styleSheet repolish（主题刷新链里 ``CustomTitleBar.refresh_style`` /
+        ``_tab_container.setStyleSheet`` / qfw setTheme 都会做）会用 QSS 缓存的
+        palette 重写 widget palette，把新主题色打回旧值。实测：切主题后 tab
+        文字保持旧色，hover 触发下一次写入才变（用户感知为「鼠标划过才刷新」）。
+        颜色与字体同走 QSS，repolish 后仍以 QSS 的 color 为准，主题切换即时生效。
 
-        结果按「量化进度 + 字重 + 主题色」缓存，key 不变则跳过更新。
+        逐帧 setStyleSheet 只作用于无子控件的 QLabel：实测 5 个 label 0.1ms/帧，
+        且只改 color 不改变 sizeHint（不动布局）。
+
+        结果按「量化进度 + 字重 + 主题色 + 实际字号/字族」缓存，key 不变则
+        跳过重设。字号/字族必须进 key：仅改 ui_font_size delta 时 _font_size
+        不变，漏掉会让字体变化永远不触发刷新。
         """
         if not hasattr(self, "_label"):
             return
@@ -652,33 +659,22 @@ class CustomTabButton(QWidget):
         t = min(1.0, max(self._active_t, self._hover_t * 0.5))
         weight = 600 if self._active else 400
         q = int(t * self.COLOR_STEPS + 0.5)
-        key = (q, weight, from_c.rgb(), to_c.rgb(), self._font_size)
+        px = int(scale_font_size(self._font_size))
+        family_css = get_font_family_css()
+        key = (q, weight, from_c.rgb(), to_c.rgb(), px, family_css)
         if key == self._label_css_key:
             return
         self._label_css_key = key
-        self._ensure_label_style(weight)
         t = q / self.COLOR_STEPS
         color = QColor(
             int(round(from_c.red() + (to_c.red() - from_c.red()) * t)),
             int(round(from_c.green() + (to_c.green() - from_c.green()) * t)),
             int(round(from_c.blue() + (to_c.blue() - from_c.blue()) * t)),
         )
-        # QLabel 的文本色由 WindowText 角色绘制；Text 一并设置以兼容
-        # 不同主题对 foregroundRole 的改写。QSS 不含 color，palette 才能生效。
-        pal = self._label.palette()
-        pal.setColor(QPalette.WindowText, color)
-        pal.setColor(QPalette.Text, color)
-        self._label.setPalette(pal)
-
-    def _ensure_label_style(self, weight: int) -> None:
-        """字体/字重 QSS 只在变化时重设（同样按 key 短路）。"""
-        key = (int(weight), int(self._font_size))
-        if key == getattr(self, "_label_style_key", None):
-            return
-        self._label_style_key = key
         self._label.setStyleSheet(
-            f"background: transparent;"
-            f" {get_font_family_css()} {font_size_css(self._font_size)}; font-weight: {weight};"
+            f"background: transparent; {family_css} font-size: {px}px;"
+            f" color: rgb({color.red()}, {color.green()}, {color.blue()});"
+            f" font-weight: {weight};"
         )
 
 
