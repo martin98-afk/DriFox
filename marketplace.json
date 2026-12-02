@@ -176,7 +176,7 @@
         {
             "name": "share-history",
             "description": "分享记录管理器 - 追踪会话分享和项目导出的历史记录",
-            "version": "1.0.0",
+            "version": "1.2.0",
             "author": "DriFox Team",
             "license": "GPL-3.0-or-later",
             "categories": [
