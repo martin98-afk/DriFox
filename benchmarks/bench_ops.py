@@ -174,11 +174,18 @@ def run_once(ops, repeat: int, mem_cycles: int) -> dict:
 
     # ── 单次操作耗时 ──
     if "switch_tab" in ops:
-        wins = list(getattr(tm, "_windows", []) or [])
 
         def _switch():
+            # API 适配：TabManagerWindow 无 set_current_window；切页入口是
+            # _on_tab_selected(index)（侧栏 tabSelected 的真实槽）。
+            wins = list(getattr(tm, "_windows", []) or [])
             if len(wins) > 1:
-                tm.set_current_window(wins[-1] if tm.get_current_window() is wins[0] else wins[0])
+                cur = tm.get_current_window()
+                target = wins[-1] if cur is wins[0] else wins[0]
+                try:
+                    tm._on_tab_selected(wins.index(target))
+                except Exception:
+                    _pump(app, 2)
             else:
                 _pump(app, 2)
 
@@ -195,10 +202,12 @@ def run_once(ops, repeat: int, mem_cycles: int) -> dict:
             tm.add_window(w)
 
         result["ops"]["new_tab"] = _timeit(_new, max(1, repeat // 2), app)
-        # 关掉新建的标签（不测耗时，只为收尾）
+        # 关掉新建的标签（不测耗时，只为收尾）——同样走真实关闭入口
         for w in created:
             try:
-                tm.close_window(w)
+                wins = list(getattr(tm, "_windows", []) or [])
+                if w in wins:
+                    tm._close_window_at(wins.index(w))
             except Exception:
                 pass
         _pump(app, 200)
@@ -217,7 +226,9 @@ def run_once(ops, repeat: int, mem_cycles: int) -> dict:
             if victims:
                 w = victims.pop()
                 try:
-                    tm.close_window(w)
+                    wins = list(getattr(tm, "_windows", []) or [])
+                    if w in wins:
+                        tm._close_window_at(wins.index(w))
                 except Exception:
                     pass
 

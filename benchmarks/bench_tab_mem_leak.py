@@ -146,10 +146,20 @@ def run(rounds: int, tabs_per_round: int, keep: int, track_objects: bool, object
     mw._compact_process_heap_after_cleanup = lambda: None
 
     fake_page = FakePage()
-    first_window = OpenAIChatToolWindow(fake_page)
+    # 两阶段构造（与 main.py _show_popup 生产路径一致）：壳基座 → 占位 → 补建
+    # 容器树/signals/workbench，之后 add_window 才能消费 _content_area。
     tm = TabManagerWindow.create_instance()
-    tm.add_window(first_window)
     tm.show()
+    tm.show_boot_placeholder()
+    try:
+        tm.repaint()
+    except Exception:
+        pass
+    tm.complete_construction()
+    first_window = OpenAIChatToolWindow(fake_page)
+    tm.add_window(first_window)
+    tm.remove_boot_placeholder()
+    tm._mark_first_window_ready()
     # 等延迟组件（QTimer 0/200/400/600ms 错峰创建）完成
     bc.spin_qt_events(app, 2500)
 

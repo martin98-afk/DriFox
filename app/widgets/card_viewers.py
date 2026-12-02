@@ -721,11 +721,14 @@ class _DialogEventFilter(QObject):
     # Show=17, FocusIn=8（弹窗出现）; Hide=18, Close=19, Destroy=52（弹窗关闭/销毁兜底恢复）
     _WATCHED_EVENT_TYPES = (17, 8, 18, 19, 52)
     # 弹窗类名关键词（与原每 viewer 独立过滤器的判定一致）
+    # 不含 InfoBar：它是非模态轻量通知，不需要为它下移 WebView；
+    # 命中关键词会走 lower 分支（ viewer/parent 一路 lower），
+    # 而恢复只在 _hidden_dialogs 登记过时才触发，
+    # InfoBar 不登记 → 关闭后消息卡片永久停在背景层下方（实测 z 序 1→0）。
     _POPUP_KEYWORDS = (
         "Dialog",
         "Popup",
         "Flyout",
-        "InfoBar",
         "Toast",
         "ComboBox",
         "Menu",
