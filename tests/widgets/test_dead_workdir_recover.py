@@ -12,6 +12,7 @@
 3. 空值原样返回
 4. 非 ``.worktrees`` 形态的死路径不动（可能是移动硬盘/网络盘临时不可用）
 5. ``.worktrees`` 形态但主仓库也不在了 → 不动
+6. 死路径位于默认工作区根目录下（项目目录被外部删除）→ 自动重建，路径不变
 """
 import sys
 from pathlib import Path
@@ -73,6 +74,40 @@ class TestRecoverDeadWorkdir:
         win = _make_window({"P": dead})
         assert win._recover_dead_workdir("P", dead) == dead
         win.backend.memory_manager.set_working_directory.assert_not_called()
+
+    def test_dead_workdir_under_default_root_recreated(self, tmp_path, monkeypatch):
+        """默认工作区内的死目录（用户/清理工具删了项目文件夹）就地补建，
+        文件树不再弹「项目目录不存在」"""
+        root = tmp_path / "workspaces"
+        root.mkdir()
+        dead = root / "codegraph"
+        monkeypatch.setattr("app.main_widget.get_default_workspaces_dir", lambda *a: root)
+
+        win = _make_window()
+        assert win._recover_dead_workdir("codegraph", str(dead)) == str(dead)
+        assert dead.is_dir(), "默认工作区内的死路径必须自动重建"
+        win.backend.memory_manager.set_working_directory.assert_not_called()
+
+    def test_dead_workdir_under_builtin_root_recreated_with_override(self, tmp_path, monkeypatch):
+        """用户改过默认项目目录后，旧项目仍指在内置 workspaces 下 → 同样自动补建"""
+        from types import SimpleNamespace
+
+        builtin_root = tmp_path / "builtin" / "workspaces"
+        custom_root = tmp_path / "custom"
+        builtin_root.mkdir(parents=True)
+        custom_root.mkdir()
+        dead = builtin_root / "old-project"
+        monkeypatch.setattr(
+            "app.main_widget.get_default_workspaces_dir",
+            lambda override="": custom_root if override else builtin_root,
+        )
+
+        win = _make_window()
+        win.cfg = SimpleNamespace(
+            default_workspaces_dir=SimpleNamespace(value=str(custom_root))
+        )
+        assert win._recover_dead_workdir("old-project", str(dead)) == str(dead)
+        assert dead.is_dir()
 
     def test_db_write_failure_does_not_raise(self, tmp_path):
         """持久层写失败不影响本次回落（缓存已改，本次会话可正常用）"""

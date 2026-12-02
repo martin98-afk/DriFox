@@ -27699,11 +27699,12 @@ class OpenAIChatToolWindow(ToolWindow):
             else:
                 logger.info(f"[MainWidget] 原始路径不存在，将使用默认路径: {original_root}")
 
-        # 与自动创建工作区使用同一根目录，包括显式隔离的测试实例。
+        # 与自动创建工作区使用同一根目录（含用户自定义默认项目目录），
+        # 包括显式隔离的测试实例。
         safe_name = re.sub(r'[<>:"/\\|?*]', "_", (project_name or "imported_project")[:40]).strip()
         if not safe_name:
             safe_name = "imported_project"
-        default_dir = get_default_workspaces_dir() / safe_name
+        default_dir = self._default_workspaces_dir() / safe_name
         logger.info(f"[MainWidget] 使用默认路径恢复: {default_dir}")
         return str(default_dir)
 
@@ -28022,6 +28023,9 @@ class OpenAIChatToolWindow(ToolWindow):
 
         非 ``.worktrees`` 形态的死路径（如另一台机器的 ``C:/Users/xxx``）无法
         推断归属，原样返回，由调用方走「无根目录 → 建临时工作目录」的既有路径。
+        但如果死路径就在默认工作区根目录内（``workspaces/<项目>``，常见于换机
+        同步或用户手动删了项目文件夹），则就地补建该目录：路径不变、项目定义
+        不被打断，文件树也不再报「项目目录不存在」。
         """
         if not workdir:
             return workdir
@@ -28036,6 +28040,16 @@ class OpenAIChatToolWindow(ToolWindow):
         if recovered == workdir:
             return workdir
         if not recovered:
+            # 默认工作区内的死路径（项目目录被外部删除/换机同步）→ 就地补建：
+            # 路径保持原值，用户的项目定义不被打断（文件树不再报「目录不存在」）。
+            # 其余形态（他机路径/未挂载盘）不猜，保持用户设置。
+            if self._is_under_default_workspaces(workdir):
+                try:
+                    os.makedirs(workdir, exist_ok=True)
+                    logger.info(f"[MainWidget] 项目目录已被外部删除，已自动重建: {workdir}")
+                    return workdir
+                except OSError as e:
+                    logger.warning(f"[MainWidget] 自动重建项目目录失败: {workdir}: {e}")
             return workdir
 
         # 回落到主树：同步实例缓存与持久层，避免下次启动又读到死路径
@@ -28137,13 +28151,42 @@ class OpenAIChatToolWindow(ToolWindow):
         except Exception as e:
             logger.warning(f"[MainWidget] 项目变更广播失败: {e}")
 
+    def _default_workspaces_dir(self) -> Path:
+        """默认工作区根目录（含「设置 → 通用 → 默认项目目录」的用户覆盖）"""
+        override = ""
+        # QObject 未初始化（__new__ 桩）时 getattr 会抛 RuntimeError 而非
+        # AttributeError，必须走 __dict__ 取值
+        cfg = self.__dict__.get("cfg")
+        if cfg is not None:
+            try:
+                override = str(cfg.default_workspaces_dir.value or "")
+            except Exception:
+                override = ""
+        return get_default_workspaces_dir(override)
+
+    def _is_under_default_workspaces(self, path: str) -> bool:
+        """路径是否位于默认工作区根目录下
+
+        判两处：当前生效根（可能是用户自定义）与内置默认根。后者覆盖「用户先
+        改了默认目录、旧项目还指在内置 workspaces 下」的场景。
+        """
+        if not path:
+            return False
+        try:
+            target = Path(os.path.expanduser(str(path))).absolute()
+            roots = {self._default_workspaces_dir(), get_default_workspaces_dir("")}
+            return any(target == root or root in target.parents for root in roots)
+        except (OSError, ValueError):
+            return False
+
     def _ensure_temp_workdir(self, project: str) -> str:
         """确保项目有临时工作目录
 
-        默认位于用户家目录下的 .drifox/workspaces；指定 DRIFOX_DATA_DIR 时随该实例隔离。
+        默认位于「设置 → 通用 → 默认项目目录」（内置默认 ~/.drifox/workspaces）；
+        指定 DRIFOX_DATA_DIR 时随该实例隔离。
         """
         try:
-            temp_dir = str(get_default_workspaces_dir() / project)
+            temp_dir = str(self._default_workspaces_dir() / project)
             os.makedirs(temp_dir, exist_ok=True)
             self._current_workdir[project] = temp_dir
 
