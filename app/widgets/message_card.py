@@ -258,6 +258,35 @@ _TOOL_COLLAPSIBLE_BODY_STYLE_RE = re.compile(r'<div[^>]*class="cm-collapsible__b
 # 值差 ≤ STREAM_HEIGHT_TRACK_EPSILON 的回传视为自激噪声，直接丢弃。
 _SELF_WRITE_GUARD_S = 0.08
 
+# 异常塌缩守卫（非流式高度通道 / resize preview 退出 / 流式收拢落地）：
+# DOM 重建与工具块迁移会产生瞬时 scrollHeight 塌缩读数（常为起步 40px）。
+# 目标高度 <= MAX_TARGET 且比当前矮 >= MIN_DELTA 时判为中间态，
+# 首次丢弃并挂 CONFIRM_MS 复核；期间真实高度恢复会撤销，到期才落地。
+_COLLAPSE_GUARD_MAX_TARGET_PX = 120
+_COLLAPSE_GUARD_MIN_DELTA_PX = 200
+_COLLAPSE_GUARD_CONFIRM_MS = 300
+# 复核到期后的主动复测窗口：先让 viewer 重新上报真实 scrollHeight，
+# 再等一小段确认；避免中间态未结束时一次性落地。
+_COLLAPSE_GUARD_RECHECK_MS = 150
+# 相对判据：当前高度足够大时，目标不到 1/4 也视为异常塌缩（中间态读数
+# 不总是 40px，折叠/重建中间帧常在 130~180）。
+_COLLAPSE_GUARD_RELATIVE_CURRENT_PX = 600
+# 同值重复续期的绝对上限（3 × CONFIRM）：DOM 事务跨帧抖动可能持续数秒，
+# 不设上限时真实收缩会被无限续期、永远不落地。
+_COLLAPSE_GUARD_MAX_CONTINUE_S = 0.9
+_COLLAPSE_GUARD_SAME_EPS_PX = 8
+
+
+def _is_abnormal_collapse(target: int, current: int) -> bool:
+    """目标高度是否为 DOM 中间态读数（不是真实内容收缩）。
+
+    绝对判据覆盖「缩成一条」，相对判据覆盖中间态落在 130~180 的缝隙。
+    真实大折叠（工具区收起）通常仍会保留正文高度，不会命中 1/4 判据。
+    """
+    if target <= _COLLAPSE_GUARD_MAX_TARGET_PX and current - target >= _COLLAPSE_GUARD_MIN_DELTA_PX:
+        return True
+    return current >= _COLLAPSE_GUARD_RELATIVE_CURRENT_PX and target * 4 < current
+
 
 def user_bubble_target_width(container_width: int) -> int:
     """用户气泡卡片的落定目标宽度（**全链唯一口径**）。
@@ -586,6 +615,9 @@ class MessageCard(SimpleCardWidget):
         # _blank_guard_* 为二道防线（gap 探针取证），默认不启用单独开关。
         self._shrink_timer: Optional[QTimer] = None
         self._pending_shrink_height: Optional[int] = None
+        # 异常塌缩复核（非流式高度通道）：待确认的目标高度 + 复核定时器
+        self._collapsed_report_height: Optional[int] = None
+        self._collapse_confirm_timer: Optional[QTimer] = None
         self._blank_guard_timer: Optional[QTimer] = None
         self._blank_guard_rounds = 0
         # WebEngine 上下文恢复标志
@@ -3111,8 +3143,7 @@ class MessageCard(SimpleCardWidget):
             self._stop_stream_height_track()
         self._height_anim.stop()
         self._target_viewer_height = min(h, self.viewer.body_max_height_cap())
-        if not self._streaming and not self._resize_preview_mode:
-            self._remember_height_for_width(self._target_viewer_height)
+        # 缓存写入不在此处：分组插值的中间帧不是稳定高度，等值回传自会补写
         self.setProperty("noContainerAnimation", True)
         self._apply_viewer_height(self._target_viewer_height)
         self._release_no_container_animation()
@@ -3139,6 +3170,9 @@ class MessageCard(SimpleCardWidget):
         except Exception:
             pass
         current_height = self.viewer.height() or self.viewer.minimumHeight() or 40
+        # 异常塌缩判定必须早于下方「宽度→高度缓存」写入：被丢弃的中间态高度
+        # （40px）不得进缓存，否则 resize 预测会按它把卡片复原成一条。
+        abnormal_collapse = _is_abnormal_collapse(target_height, current_height)
         # 🆕 [自写回环抑制] 本次 setFixedHeight 引起的 Chromium 视口变化，会在
         # 20~60ms 内以「与已应用值几乎相同」的高度经 ResizeObserver 回传。流式期
         # 这条回传会重启 16ms 防抖 timer、再排一次追踪，形成「写 → 回传 → 重排 →
@@ -3167,9 +3201,8 @@ class MessageCard(SimpleCardWidget):
                 return
         # 注：_target_viewer_height 不再在入口无条件覆盖。追踪活跃时由下方
         # 方向守卫分支决定是否改写；其余路径在各自应用点显式赋值。
-        # [L3] 稳定状态下的高度才写入宽度→高度缓存
-        if not self._streaming and not self._resize_preview_mode:
-            self._remember_height_for_width(target_height)
+        # [L3] 宽度→高度缓存只在「等值回传」时写入（见下方 ±2px 死区分支）：
+        # 中间态读数一定与当前高度不同，不能作为 resize 预测的稳定高度。
 
         # [T29] 流式高度补间进行中：一律吞掉上报。
         # 补间的每一帧 setFixedHeight 都会让 Chromium 视口变化 → ResizeObserver
@@ -3193,6 +3226,12 @@ class MessageCard(SimpleCardWidget):
             # 在旧 target → 流式结束后卡片底部大片空白（真机截图回归）。
             prev_target = int(getattr(self, "_target_viewer_height", 0) or 0)
             if not self._streaming:
+                # FINISH 结束态追踪：真实折叠值要实时跟随，但 DOM 中间态
+                # 不能改 target（否则 tick 滑到 40 → 卡片缩成一条再拉回）。
+                # 无法只凭单次读数区分两者 → 挂同一套复核，到期后落地。
+                if abnormal_collapse:
+                    self._arm_collapse_confirm(target_height)
+                    return
                 self._target_viewer_height = target_height
                 return
             if target_height >= prev_target:
@@ -3229,12 +3268,32 @@ class MessageCard(SimpleCardWidget):
                 self._stream_height_timer.start()
             return
 
+        # 非流式异常塌缩守卫：首次丢弃并挂复核窗；期间真实高度恢复会撤销标记，
+        # 否则复核到期按真实变短落地。同值重复上报只续期、不立即落地：DOM
+        # 中间态常跨多帧且读数相近，「两拍相同」不是真实变短的可靠证据。
+        if not abnormal_collapse:
+            self._collapsed_report_height = None
+            self.__dict__.pop("_collapse_first_at", None)
+            self.__dict__.pop("_collapse_rechecked", None)
+            self.__dict__.pop("_collapse_streaming_origin", None)
+            confirm = self.__dict__.get("_collapse_confirm_timer")
+            if confirm is not None and confirm.isActive():
+                confirm.stop()
+
         # [B1 噪声死区] 非流式 ±2px 以内的上报（字体度量/亚像素取整/
         # ResizeObserver 重测抖动）直接忽略。原逻辑对 <10px 双向立即 snap，
         # 「应用 → 重测 → 反向噪声」会形成持续振荡 = 静态卡片底边忽高忽低
         # （2026-10-09 用户报告「卡片高度跳变」）。真实 ≤2px 变化（如图片
         # 加载完 +1px）被忽略也无感知。
         if abs(target_height - current_height) <= 2 and not self.__dict__.get("_layout_height_pinned"):
+            # 等值回传 = 内容高度已稳定（中间态一定与当前高度不同）：这是
+            # 宽度→高度缓存唯一可信的写入时机，所有高度通道自动共用此判据。
+            if not self._streaming and not self._resize_preview_mode:
+                self._remember_height_for_width(target_height)
+            return
+
+        if abnormal_collapse:
+            self._arm_collapse_confirm(target_height)
             return
 
         # 非流式小变化（<10px）→ 立即跳转避免闪烁
@@ -3489,6 +3548,91 @@ class MessageCard(SimpleCardWidget):
             # 用户注意力在正文增长时无感。新挂起覆盖旧挂起值（取最新收拢意愿）。
             self._schedule_pending_shrink(h)
 
+    def _arm_collapse_confirm(self, target: int) -> None:
+        """挂一次异常塌缩复核（同值续期，超绝对上限强制结算）。"""
+        now = time.monotonic()
+        prev = self._collapsed_report_height
+        if prev is None or abs(int(prev) - int(target)) > _COLLAPSE_GUARD_SAME_EPS_PX:
+            self._collapsed_report_height = int(target)
+            self.__dict__["_collapse_first_at"] = now
+            # 记录来源是否流式：流式来源的复核到期后允许落地（真实工具区
+            # 收缩）；非流式来源若期间重新进入流式则作废（旧读数已被新内容取代）。
+            self.__dict__["_collapse_streaming_origin"] = bool(self._streaming)
+        first = self.__dict__.get("_collapse_first_at", now)
+        if now - first >= _COLLAPSE_GUARD_MAX_CONTINUE_S:
+            # 持续中间态超过绝对上限：已经等够久，跳过复测直接结算
+            self._collapsed_report_height = int(target)
+            self.__dict__["_collapse_rechecked"] = True
+            self._land_collapsed_report()
+            return
+        confirm = self.__dict__.get("_collapse_confirm_timer")
+        if confirm is None:
+            confirm = QTimer(self)
+            confirm.setSingleShot(True)
+            confirm.timeout.connect(self._land_collapsed_report)
+            self._collapse_confirm_timer = confirm
+        confirm.start(_COLLAPSE_GUARD_CONFIRM_MS)
+
+    def _reset_collapse_guard(self) -> None:
+        """内容整体替换/销毁：作废待确认的塌缩读数与复核定时器。"""
+        self._collapsed_report_height = None
+        for key in ("_collapse_first_at", "_collapse_rechecked", "_collapse_streaming_origin"):
+            self.__dict__.pop(key, None)
+        try:
+            confirm = self.__dict__.get("_collapse_confirm_timer")
+            if confirm is not None and confirm.isActive():
+                confirm.stop()
+        except RuntimeError:
+            pass  # 析构窗口：timer 随父对象销毁，无需再停
+
+    def _land_collapsed_report(self):
+        """异常塌缩复核到期：两阶段确认后才按真实变短落地。"""
+        target = self.__dict__.pop("_collapsed_report_height", None)
+        if target is None:
+            return
+        # 非流式来源的复核遇到卡片重新进入流式：旧读数已被新内容取代。
+        # 流式来源（工具区真实收缩）在流式中到期仍允许落地。
+        if self._streaming and not self.__dict__.get("_collapse_streaming_origin"):
+            return
+        try:
+            if self.viewer is None or sip.isdeleted(self):
+                return
+            current = int(self.viewer.height() or 0)
+        except (RuntimeError, TypeError):
+            return
+        if not _is_abnormal_collapse(target, current):
+            return
+        # 第一阶段：主动让 viewer 重测真实 scrollHeight，再等短窗。
+        # 低配机中间态可能跨数百 ms，一次到期就落地会把假塌缩写成终值。
+        if not self.__dict__.pop("_collapse_rechecked", False):
+            self.__dict__["_collapse_rechecked"] = True
+            self._collapsed_report_height = target
+            try:
+                if hasattr(self.viewer, "update_height"):
+                    self.viewer.update_height()
+            except RuntimeError:
+                pass
+            confirm = self.__dict__.get("_collapse_confirm_timer")
+            if confirm is None:
+                confirm = QTimer(self)
+                confirm.setSingleShot(True)
+                confirm.timeout.connect(self._land_collapsed_report)
+                self._collapse_confirm_timer = confirm
+            confirm.start(_COLLAPSE_GUARD_RECHECK_MS)
+            return
+        # 第二阶段：复测后仍为塌缩值 → 落地
+        # 与常规大变化路径同口径：先停掉会写回旧高度的动画/追踪/挂起，
+        # 再跳过容器动画落地（避免下一帧被 FINISH 缓动弹回）。
+        if self._height_anim.state() == QVariantAnimation.Running:
+            self._height_anim.stop()
+        self._stream_height_timer.stop()
+        self._cancel_pending_shrink()
+        if self._stream_height_anim_active:
+            self._stop_stream_height_track()
+        self.setProperty("noContainerAnimation", True)
+        self._apply_viewer_height(target)
+        self._release_no_container_animation(50)
+
     def _schedule_pending_shrink(self, target: int):
         """挂起一次小步收拢：500ms 稳定窗后落地，窗口内被增长/finish 取消。"""
         compact = not self.wants_outer_max_prelift()
@@ -3522,6 +3666,13 @@ class MessageCard(SimpleCardWidget):
         if target is None or not self._streaming:
             return
         current_height = self.viewer.height() or self.viewer.minimumHeight() or 40
+        # 🐛 异常塌缩守卫（低配机「对话中的卡片突然缩成一条又长回来」）：
+        # 真实工具区收缩与 DOM 中间态不可区分。直接丢弃会让真实收缩
+        # 留白到 finish；直接落地会闪灭。挂两阶段复核：到期先触发真实
+        # 重测，仍未恢复才落地。
+        if _is_abnormal_collapse(target, current_height):
+            self._arm_collapse_confirm(target)
+            return
         # 目标仍小于当前值才收拢；期间已被增长覆盖（>= 目标）则放弃
         if current_height > target:
             # [T29] 延迟收缩落地同样走追踪：工具密集时多个收缩会在同一拍落地，
@@ -3936,6 +4087,14 @@ class MessageCard(SimpleCardWidget):
         pending_h = getattr(self, "_pending_viewer_height", None)
         self._pending_viewer_height = None
         prev_viewer_h = self.viewer.height()
+
+        # 🐛 异常塌缩守卫：preview 期间的高度上报可能来自 DOM 重建中间态
+        # （40px/极小值/不到当前 1/4）。直接落地会把卡片缩成一条，随后
+        # 异步上报再拉回。优先回填同时段缓存里的稳定高度；无缓存则保持
+        # preview 前高度出图，交给随后的 update_height 真实上报校正。
+        if pending_h is not None and _is_abnormal_collapse(pending_h, prev_viewer_h):
+            cached = self._height_cache.get(self._last_synced_width)
+            pending_h = cached if cached is not None else None
 
         self.viewer.setUpdatesEnabled(False)
         # 淡入必须在 show 之前置位：show 后首帧已绘制，再下发 CSS 会闪一下
@@ -4511,6 +4670,7 @@ class MessageCard(SimpleCardWidget):
     def set_content(self, content: Any):
         # [L3] 内容整体替换：此前的「宽度→高度」预测全部失效
         self._height_cache.clear()
+        self._reset_collapse_guard()
         if self.role == "assistant":
             # 卡片自己构造的待渲染块已经规范化。首次挂载只需生成展示内容。
             owns_pending = isinstance(content, list) and content is self._content_data and content is self._pending_content
@@ -4735,6 +4895,7 @@ class MessageCard(SimpleCardWidget):
         # [L3] 内容增长：此前的「宽度→高度」预测失效（流式期间本就不写缓存，
         # 这里兜底处理流式中途插入内容等路径）
         self._height_cache.clear()
+        self._reset_collapse_guard()
         # [render-diag] chunk 到达计数（停摆定位：对比 append 与各渲染分支计数）
         _v = getattr(self, "viewer", None)
         if _v is not None and hasattr(_v, "_rdiag_hit"):
@@ -6704,6 +6865,7 @@ class MessageCard(SimpleCardWidget):
         # （键是宽度 int、值 int，量小但属清理遗漏；读取点 _last_synced_width
         # 为 0 时不写缓存，清空不会影响任何存活路径）。
         self._height_cache.clear()
+        self._reset_collapse_guard()
         # [M4-附带] 插件内嵌面板「panel_id → 占高」缓存，cleanup 同样漏清
         # （键值为 str→int，量小；面板已卸载时条目永驻）。
         self._inline_panel_height_cache.clear()

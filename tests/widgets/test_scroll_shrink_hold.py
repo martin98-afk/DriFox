@@ -11,6 +11,7 @@ maximum 落到 value 以下 → Qt 把 value 钳到新上界 = 视口被拽到�
 import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
+from unittest.mock import MagicMock
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
@@ -110,4 +111,45 @@ def test_follow_mode_does_not_hold(qapp):
     win._hold_viewport_on_shrink(400, bar.value())
     qapp.processEvents()
     assert container.minimumHeight() == 0
+    area.close()
+
+
+def test_range_shrink_following_releases_existing_hold(qapp):
+    """贴底态收缩：不新增垫高，并释放此前阅读态残留的垫高（避免底部死白）。"""
+    area, container, big = _build_area(qapp)
+    win = _make_win(area, away=True)
+    bar = area.verticalScrollBar()
+    bar.setValue(1500)
+    qapp.processEvents()
+
+    # 阅读态先垫高一次
+    win._prev_scroll_range = (0, bar.maximum())
+    win._on_scroll_range_changed(0, 1000)
+    qapp.processEvents()
+    assert container.minimumHeight() > 0
+
+    # 用户已回到底部（follow 态）后再遇到收缩：旧垫高必须释放
+    win._user_intentionally_away_from_bottom = False
+    bar.setValue(1500)
+    qapp.processEvents()
+    win._prev_scroll_range = (0, bar.maximum())
+    win._on_scroll_range_changed(0, 1000)
+    qapp.processEvents()
+    assert container.minimumHeight() == 0, "贴底态不得留下垫高死白"
+    area.close()
+
+
+def test_following_with_thumb_drag_does_not_release(qapp):
+    """拖滑块期间不释放垫高（避免 grip 换算基准被二次 rangeChanged 打乱）。"""
+    area, container, big = _build_area(qapp)
+    win = _make_win(area, away=False)
+    win._release_viewport_hold = MagicMock()
+    win._thumb_dragging = True
+    bar = area.verticalScrollBar()
+    bar.setValue(1500)
+    qapp.processEvents()
+    win._prev_scroll_range = (0, bar.maximum())
+    win._on_scroll_range_changed(0, 1000)
+    qapp.processEvents()
+    win._release_viewport_hold.assert_not_called()
     area.close()

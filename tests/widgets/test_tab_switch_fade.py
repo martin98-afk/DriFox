@@ -150,3 +150,18 @@ def test_fade_failure_falls_back_to_target(qapp, monkeypatch):
     stack.set_current_widget_faded(stack.widget(1))
     assert stack.currentWidget() is stack.widget(1), "过渡失败必须兜底落位目标页"
     host.close()
+
+
+def test_abort_fade_overlay_clears_layer(qapp, monkeypatch):
+    """程序化切页前中止淡出：快照层必须立即销毁，不能盖住新页。"""
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    host, stack = _make_stack(qapp)
+    stack.setCurrentWidget(stack.widget(0))
+    qapp.processEvents()
+    stack.set_current_widget_faded(stack.widget(1))
+    assert stack._fade_overlay is not None, "前置条件：淡出层已挂载"
+
+    stack.abort_fade_overlay()
+
+    assert stack._fade_overlay is None, "中止后记账必须清空"
+    host.close()

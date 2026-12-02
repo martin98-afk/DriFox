@@ -228,29 +228,33 @@ def test_add_and_remove_tab_schedule_hover_resync(qtbot, container):
     assert tb._hover_sync_pending is True
 
 
-def test_label_color_qss_is_cached(qtbot, container):
-    """同一进度的 _apply_label_color 不重复 setStyleSheet
+def test_label_color_uses_palette_and_cached(qtbot, container):
+    """文字颜色走 palette：不触发 QSS 重解析，同进度命中缓存
 
-    ``setStyleSheet`` 会触发整棵子树的 QSS 重解析 + polish，在 180ms 动画里
-    逐帧调用是标题栏掉帧的主要来源；量化缓存把次数从 ~11 降到 ~4。
+    ``setStyleSheet`` 会触发整棵子树的 QSS 重解析 + polish，在 hover 动画里
+    逐帧调用是标题栏掉帧的主要来源；颜色改走 setPalette 后，重复帧只重绘。
     """
     tb = CustomTitleBar(container)
     qtbot.addWidget(tb)
     tb.add_tab("chat", "聊天")
     btn = tb._tabs["chat"]
 
-    calls = []
-    real = btn._label.setStyleSheet
-    btn._label.setStyleSheet = lambda s: (calls.append(s), real(s))
+    qss_calls = []
+    real_qss = btn._label.setStyleSheet
+    btn._label.setStyleSheet = lambda s: (qss_calls.append(s), real_qss(s))
+    pal_calls = []
+    real_pal = btn._label.setPalette
+    btn._label.setPalette = lambda p: (pal_calls.append(p), real_pal(p))
 
     btn._active_t = 0.5
     btn._apply_label_color()
-    assert len(calls) == 1
+    assert qss_calls == [], "颜色不得写回 QSS"
+    assert len(pal_calls) == 1
     btn._apply_label_color()  # 进度未变 → 命中缓存
-    assert len(calls) == 1
-    btn._active_t = 0.9  # 量化档位变化 → 必须重新应用
+    assert len(pal_calls) == 1
+    btn._active_t = 0.9  # 量化档位变化 → 重新应用
     btn._apply_label_color()
-    assert len(calls) == 2
+    assert len(pal_calls) == 2
 
 
 def test_mac_branch_hides_system_buttons(qtbot, container, monkeypatch):
@@ -407,3 +411,31 @@ def test_titlebar_scrim_ignores_invalid_token(qtbot, container, monkeypatch):
     monkeypatch.setattr(theme_manager, "is_light_theme", lambda *a, **k: True)
     c = tb._scrim_base_color()
     assert c.red() > 240
+
+def test_hover_color_uses_palette_not_stylesheet(qtbot, monkeypatch):
+    """hover 进度只改 palette，不逐帧重设 QSS。
+
+    回归：``setStyleSheet`` 每帧触发子树 QSS 重解析 + polish，低配机上
+    hover 动画掉帧，观感是标题「卡住变黑，过一会儿才恢复」。
+    """
+    from PyQt5.QtGui import QPalette
+
+    from app.utils.design_tokens import Colors
+    from app.widgets.custom_title_bar import CustomTabButton
+
+    # 固定一对不同颜色，避免测试主题下两个 token 恰好同色导致取色相等
+    monkeypatch.setattr(Colors, "TEXT_SECONDARY", "#111111")
+    monkeypatch.setattr(Colors, "TEXT_PRIMARY", "#eeeeee")
+
+    btn = CustomTabButton("t", "标题")
+    qtbot.addWidget(btn)
+    qss_before = btn._label.styleSheet()
+    color_before = btn._label.palette().color(QPalette.WindowText)
+
+    for v in (0.25, 0.5, 0.75, 1.0):
+        btn._on_hover_value(v)
+
+    color_after = btn._label.palette().color(QPalette.WindowText)
+    assert color_after != color_before, "hover 进度必须推动文字颜色变化"
+    assert btn._label.styleSheet() == qss_before, "颜色不得写回 QSS"
+    assert "color:" not in btn._label.styleSheet(), "QSS 含 color 会覆盖 palette"

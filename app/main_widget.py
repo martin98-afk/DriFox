@@ -309,6 +309,11 @@ _SYNC_WIDTH_BATCH = 8
 _QUOTA_UNLOAD_BUDGET_S = 0.006
 _SCROLL_RENDER_BUDGET_S = 0.004
 
+# 懒渲染批次高度估算的单卡上限（逻辑像素）：与 CodeWebViewer 单边纹理上限
+# 同量级。长文本按字符数外推可达数万 px，占位必须钳住，否则容器被撑爆、
+# 重建时锚定补偿把视口拽走。
+_MAX_ESTIMATED_CARD_H = 16384
+
 # [PERF] 卡片恢复（set_resize_preview_mode(False) → viewer.show()）按时间预算分批。
 # 实测 show 是恢复阶段唯一大头：约 6.4ms/张（短消息）~12ms/张（长回复 1800px），
 # 而 update_height 的 runJavaScript 只占 ~1ms（12 张共 1ms），可忽略。
@@ -3850,37 +3855,45 @@ class OpenAIChatToolWindow(ToolWindow):
         input_bg_raw = Colors.INPUT_FOCUS_BG_END if focused else Colors.INPUT_BG_END
         input_bg = re.sub(r",\s*\d+\s*\)$", ", 250)", input_bg_raw.strip())
 
-        # 输入卡：上圆角 + 下直角 + border-bottom: none（让 toolbar 上 border 兼任分隔线）
-        self._input_card.setStyleSheet(f"""
-            QWidget#_input_card {{
-                background: {input_bg};
-                border: {input_border_width}px solid {input_border};
-                border-bottom: none;
-                border-top-left-radius: 16px;
-                border-top-right-radius: 16px;
-                border-bottom-left-radius: 0px;
-                border-bottom-right-radius: 0px;
-            }}
-        """)
+        # 同状态重复调用跳过 QSS 重解析：setStyleSheet 会触发控件树样式重建，
+        # 输入舱两张卡单次合计 ~20ms（本机，低配机更高），焦点切换路径会重复
+        # 触发。短路只覆盖 QSS 本身——光晕段不在范围内：主题可能只改
+        # glow preset（INPUT_GLOW_*）而不改底色/边框，短路会把光晕刷新一并吞掉。
+        qss_key = (input_bg, input_border, collapsed, focused)
+        if qss_key != self.__dict__.get("_bottom_input_stack_qss_key"):
+            self._bottom_input_stack_qss_key = qss_key
 
-        # toolbar：上方直角（紧贴 input_card 下方）+ 下方 16px 圆角
-        # 一体化输入舱：strip 与输入卡同一纯色底（input_bg）、同一边框色；
-        # 非 collapsed 时 border-top: none（输入卡 border-bottom 亦为 none），
-        # 两段共享一条连续外框，视觉上合成单张圆角卡；
-        # collapsed 时恢复完整边框 + 四角圆角，strip 作为独立卡显示。
-        toolbar_top_radius = 16 if collapsed else 0
-        strip_border_top = f"1px solid {input_border}" if collapsed else "none"
-        self._bottom_toolbar_strip.setStyleSheet(f"""
-            QWidget#bottomToolbarStrip {{
-                background: {input_bg};
-                border: 1px solid {input_border};
-                border-top: {strip_border_top};
-                border-top-left-radius: {toolbar_top_radius}px;
-                border-top-right-radius: {toolbar_top_radius}px;
-                border-bottom-left-radius: 16px;
-                border-bottom-right-radius: 16px;
-            }}
-        """)
+            # 输入卡：上圆角 + 下直角 + border-bottom: none（让 toolbar 上 border 兼任分隔线）
+            self._input_card.setStyleSheet(f"""
+                QWidget#_input_card {{
+                    background: {input_bg};
+                    border: {input_border_width}px solid {input_border};
+                    border-bottom: none;
+                    border-top-left-radius: 16px;
+                    border-top-right-radius: 16px;
+                    border-bottom-left-radius: 0px;
+                    border-bottom-right-radius: 0px;
+                }}
+            """)
+
+            # toolbar：上方直角（紧贴 input_card 下方）+ 下方 16px 圆角
+            # 一体化输入舱：strip 与输入卡同一纯色底（input_bg）、同一边框色；
+            # 非 collapsed 时 border-top: none（输入卡 border-bottom 亦为 none），
+            # 两段共享一条连续外框，视觉上合成单张圆角卡；
+            # collapsed 时恢复完整边框 + 四角圆角，strip 作为独立卡显示。
+            toolbar_top_radius = 16 if collapsed else 0
+            strip_border_top = f"1px solid {input_border}" if collapsed else "none"
+            self._bottom_toolbar_strip.setStyleSheet(f"""
+                QWidget#bottomToolbarStrip {{
+                    background: {input_bg};
+                    border: 1px solid {input_border};
+                    border-top: {strip_border_top};
+                    border-top-left-radius: {toolbar_top_radius}px;
+                    border-top-right-radius: {toolbar_top_radius}px;
+                    border-bottom-left-radius: 16px;
+                    border-bottom-right-radius: 16px;
+                }}
+            """)
 
         # === 统一胶囊光晕底层 ===
         # 旧实现里两个 widget 各挂 QGraphicsDropShadowEffect，光晕只走各自局部
@@ -13483,6 +13496,9 @@ class OpenAIChatToolWindow(ToolWindow):
                 total += 150 + lines * int(px * 1.65)
                 if isinstance(msg, dict) and msg.get("role") == "user" and msg.get("_image_attachments"):
                     total += MessageCard.IMAGE_STRIP_MIN_HEIGHT
+            # 单卡高度上限与 CodeWebViewer 单边纹理上限同量级：长文本线性外推
+            # （几万行）必须钳住，否则占位会把容器撑到数万 px，重建时视口被拽。
+            total = min(total, _MAX_ESTIMATED_CARD_H * max(1, len(batch or [])))
             return int(total * 1.15) + self._batch_slot_gap(len(batch or []))
         except Exception:  # noqa: BLE001 - 估算失败退回保守值
             return 600 * max(1, len(batch or [])) + self._batch_slot_gap(len(batch or []))
@@ -14285,7 +14301,12 @@ class OpenAIChatToolWindow(ToolWindow):
         # [T-006] force=True 用于「远离视口的超配额批次」：部分渲染的卡同样持有
         # renderer（占内存），不卸则配额永远收敛不了；占位按当前实高建，重建时
         # 由 _on_message_card_height_changed 的 delta 补偿吸收差额。
-        if not force and not self._batch_fully_rendered(cards):
+        # 落定判定只算一次：force=True 是硬配额热路径，下面还要复用。
+        try:
+            settled = self._batch_fully_rendered(cards)
+        except (RuntimeError, TypeError):
+            settled = False
+        if not force and not settled:
             return 0
         # [MEM] 计数入口态：detach 前先记下本批已渲染卡数。detach 会把池化
         # 成功的卡置 _lazy_rendered=False（message_card 侧正确语义），若在
@@ -14319,6 +14340,24 @@ class OpenAIChatToolWindow(ToolWindow):
                 alive_cards.append(card)
         # 多卡批次补槽内间距：卸载后只留 1 个占位槽，n-1 条间距必须计入
         removed_h += self._batch_slot_gap(len(alive_cards))
+        measured_h = removed_h
+
+        # 🐛 未落定批次的高度兜底（低配机「卡片缩成一条」的直接成因）：
+        # 硬配额链对未完全渲染的批次 force=True 卸载（T-006：不卸则配额收敛
+        # 不了），但此时 viewer 还停在起步 40px，card.height() 只是起步值。
+        # 按它装占位 = 容器总高在卸载瞬间塌陷；低配机 WebEngine 首报慢，
+        # 这个窗口可达数秒，用户看到的就是「卡片消失/缩成一条，过一会儿
+        # 才长回来」。
+        # 只在「实测确实等于起步值」时用估算：部分落定的多卡批次已有可信
+        # 实测，整批取 max(实测, 估算) 会被文本量估算反向抬高。
+        _startup_h = 40 * len(alive_cards) + self._batch_slot_gap(len(alive_cards))
+        if not settled and removed_h <= _startup_h:
+            try:
+                _est_h = self._estimate_batch_height(self._message_batch[batch_idx])
+            except (RuntimeError, IndexError, TypeError):
+                _est_h = 0
+            if _est_h > removed_h:
+                removed_h = _est_h
 
         # ── 第二步：高度已记录，安全摘下 WebView 归还复用池 ──
         detached_ids = {id(c) for c in alive_cards if self._try_detach_card_viewer(c)}
@@ -14340,6 +14379,21 @@ class OpenAIChatToolWindow(ToolWindow):
             # 🐛 等高占位优先：总高度不变 → 调用方无需补偿，也就不会与
             # _ensure_at_bottom 的重试链相互拉扯。失败则回退旧的补偿行为。
             placeholder_ok = self._install_batch_placeholder(batch_idx, removed_h, first_index, overhead)
+        # 估算占位比实测高：仅当批次在视口**上方**时补 value（否则下方内容
+        # 会整体下移）。视口下方留高不影响当前阅读，滚到时再自然落位。
+        extra_h = removed_h - measured_h
+        if placeholder_ok and extra_h > 0:
+            try:
+                vp_range = self._resolve_viewport_range()
+            except (AttributeError, RuntimeError, TypeError):
+                vp_range = None
+            if vp_range is not None and batch_idx < vp_range[0]:
+                try:
+                    bar = self.chat_scroll_area.verticalScrollBar()
+                    with self._programmatic_scroll():
+                        bar.setValue(bar.value() + extra_h)
+                except (AttributeError, RuntimeError):
+                    pass
         # 占位成功 = 布局没丢高度 → 返回 0，调用方的 setValue(value - 0) 成为空操作
         net_removed_h = 0 if placeholder_ok else removed_h
         # 🛡️ B9：只置 _batch_cards=None（卸载 UI），保留 _message_batch 数据
@@ -22111,12 +22165,24 @@ class OpenAIChatToolWindow(ToolWindow):
                     viewport_h = int(self.chat_scroll_area.viewport().height())
                 except (AttributeError, RuntimeError):
                     viewport_h = 0
-                if over <= max(600, viewport_h):
+                follow = self._should_follow_bottom()
+                # 贴底态不垫高：钳到新上界正是「继续看最新内容」的期望，
+                # 垫高只会把收缩量变成列表尾部的死白（用户报障：卡片高度
+                # 变化后底部留一大片空白，要滚轮往下才刷掉）。非贴底态
+                # （上滚阅读）才需要保位，避免视口被拽回底部。
+                hold = over <= max(600, viewport_h) and not follow
+                if hold:
                     self._hold_viewport_on_shrink(over, bar_now.value())
+                elif (
+                    follow
+                    and not self.__dict__.get("_thumb_dragging")
+                    and self.__dict__.get("_programmatic_scroll_depth", 0) <= 0
+                ):
+                    self._release_viewport_hold()
                 logger.warning(
                     f"[scroll-yank] 上界收缩 max {prev_range[1]}→{_mx} "
-                    f"钳位 {over}px hold={over <= max(600, viewport_h)} "
-                    f"follow={self._should_follow_bottom()} "
+                    f"钳位 {over}px hold={hold} "
+                    f"follow={follow} "
                     f"away={self.__dict__.get('_user_intentionally_away_from_bottom')} "
                     f"depth={self.__dict__.get('_programmatic_scroll_depth')}"
                 )

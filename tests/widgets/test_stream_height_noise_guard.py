@@ -16,6 +16,7 @@
 
 import os
 import sys
+from unittest.mock import MagicMock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -44,6 +45,32 @@ class _StubViewer:
     def setFixedHeight(self, h):
         self.set_calls.append(h)
         self._height = h
+
+
+class _PreviewViewer(_StubViewer):
+    """带显隐/刷新接口的 viewer 桩（resize preview 退出路径用）。"""
+
+    def __init__(self, height=40):
+        super().__init__(height)
+        self.visible = True
+
+    def hide(self):
+        self.visible = False
+
+    def show(self):
+        self.visible = True
+
+    def setUpdatesEnabled(self, _enabled):
+        pass
+
+    def update(self):
+        pass
+
+    def update_height(self):
+        pass
+
+    def restore_content_fade(self):
+        pass
 
 
 def _make_streaming_card(qapp, viewer_height=500):
@@ -211,6 +238,229 @@ class TestStreamingShrinkSuspends:
             container.deleteLater()
             qapp.processEvents()
 
+    def test_abnormal_collapse_to_min_height_is_dropped(self, qapp):
+        """目标 <=120px 且比当前矮 200px 以上 = DOM 重建中间态，不得落地。
+
+        回归低配机「对话中的卡片突然缩成一条又长回来」：WebEngine 渲染慢，
+        中间态撑满 500ms 稳定窗且期间没有新的真实上报来取消挂起，落地即闪灭。
+        """
+        container, card = _make_streaming_card(qapp, viewer_height=500)
+        try:
+            card._pending_shrink_height = 40
+            card._apply_pending_shrink()
+            assert card.viewer.set_calls == [], "异常塌缩不得写入 viewer 高度"
+            assert card._pending_shrink_height is None, "挂起项必须清空，不能反复重试"
+        finally:
+            container.deleteLater()
+            qapp.processEvents()
+
+
+class TestResizePreviewCollapseGuard:
+    """resize preview 退出：中间态塌缩读数不得当作真实高度落地。"""
+
+    def test_preview_exit_ignores_abnormal_collapse(self, qapp):
+        """pending=40 而 preview 前高度 800 → 不得落 40（卡片会缩成一条）。"""
+        container, card = _make_streaming_card(qapp, viewer_height=800)
+        try:
+            card.viewer = _PreviewViewer(800)
+            card._resize_preview_mode = True
+            card._pending_viewer_height = 40
+            card.set_resize_preview_mode(False)
+            assert card.viewer.height() == 800, "异常塌缩读数不得写入 viewer"
+        finally:
+            container.deleteLater()
+            qapp.processEvents()
+
+class TestNonStreamCollapseGuard:
+    """非流式高度通道：单拍异常塌缩读数不得直接落地。"""
+
+    def test_single_collapse_report_is_dropped(self, qapp):
+        """800 → 40：首次上报判为中间态，viewer 不动。"""
+        container, card = _make_streaming_card(qapp, viewer_height=800)
+        try:
+            card._streaming = False
+            card._last_applied_viewer_height = 800
+            card._update_height(40)
+            assert card.viewer.height() == 800
+        finally:
+            container.deleteLater()
+            qapp.processEvents()
+
+    def test_repeated_collapse_report_extends_confirm(self, qapp):
+        """同值重复只续期复核，不立即落地（中间态常跨多帧且读数相近）。"""
+        container, card = _make_streaming_card(qapp, viewer_height=800)
+        try:
+            card._streaming = False
+            card._last_applied_viewer_height = 800
+            card._update_height(40)
+            card._update_height(40)
+            assert card.viewer.height() == 800, "重复读数不是真实变短的可靠证据"
+            card._land_collapsed_report()  # 第一阶段：复测，不落地
+            assert card.viewer.height() == 800
+            card._land_collapsed_report()  # 第二阶段：落地
+            assert card.viewer.height() == 40, "复核确认后必须落地，不得锁死"
+        finally:
+            container.deleteLater()
+            qapp.processEvents()
+
+    def test_collapse_guard_does_not_pollute_height_cache(self, qapp):
+        """被丢弃的 40px 不得写入宽度→高度缓存（resize 预测会复原成一条）。"""
+        container, card = _make_streaming_card(qapp, viewer_height=800)
+        try:
+            card._streaming = False
+            card._last_applied_viewer_height = 800
+            card._last_synced_width = 800
+            card._update_height(40)
+            assert 40 not in card._height_cache.values(), "中间态高度不得进缓存"
+        finally:
+            container.deleteLater()
+            qapp.processEvents()
+
+    def test_partial_collapse_not_cached(self, qapp):
+        """缝隙区间的中间态（300px，未被异常守卫拦截）同样不得进缓存。"""
+        container, card = _make_streaming_card(qapp, viewer_height=800)
+        try:
+            card._streaming = False
+            card._last_applied_viewer_height = 800
+            card._last_synced_width = 800
+            card._update_height(300)
+            assert 300 not in card._height_cache.values(), "中间态高度不得进缓存"
+        finally:
+            container.deleteLater()
+            qapp.processEvents()
+
+    def test_equal_report_writes_height_cache(self, qapp):
+        """等值回传 = 高度已稳定：必须写入缓存，供 resize 预测使用。"""
+        container, card = _make_streaming_card(qapp, viewer_height=800)
+        try:
+            card._streaming = False
+            card._last_applied_viewer_height = 800
+            card._last_synced_width = 800
+            card._update_height(800)
+            assert card._height_cache.get(800) == 800
+        finally:
+            container.deleteLater()
+            qapp.processEvents()
+
+    def test_confirm_renewal_has_absolute_cap(self, qapp):
+        """同值持续上报不能无限续期：超过绝对上限必须强制结算。"""
+        import time as _time
+
+        container, card = _make_streaming_card(qapp, viewer_height=800)
+        try:
+            card._streaming = False
+            card._last_applied_viewer_height = 800
+            card._update_height(40)
+            card.__dict__["_collapse_first_at"] = _time.monotonic() - 1.0
+            card._update_height(40)
+            assert card.viewer.height() == 40, "超过续期上限必须落地"
+        finally:
+            container.deleteLater()
+            qapp.processEvents()
+
+    def test_land_stops_height_anim(self, qapp):
+        """复核落地前必须停掉 FINISH 缓动，否则下一帧会被弹回旧高度。"""
+        from PyQt5.QtCore import QAbstractAnimation
+
+        container, card = _make_streaming_card(qapp, viewer_height=800)
+        try:
+            card._streaming = False
+            card._last_applied_viewer_height = 800
+            card._update_height(40)
+            card.__dict__["_collapse_rechecked"] = True  # 跳过复测阶段
+            card._height_anim = MagicMock()
+            card._height_anim.state.return_value = QAbstractAnimation.Running
+            card._land_collapsed_report()
+            card._height_anim.stop.assert_called_once()
+        finally:
+            container.deleteLater()
+            qapp.processEvents()
+
+    def test_finish_track_rejects_abnormal_collapse(self, qapp):
+        """FINISH 结束态追踪：异常塌缩不得改写 target（tick 会缩成一条）。"""
+        container, card = _make_streaming_card(qapp, viewer_height=800)
+        try:
+            card._streaming = False
+            card._stream_height_anim_active = True
+            card._target_viewer_height = 800
+            card._update_height(40)
+            assert card._target_viewer_height == 800, "中间态不得改追踪目标"
+            assert card._collapsed_report_height == 40, "必须转入复核通道"
+        finally:
+            container.deleteLater()
+            qapp.processEvents()
+
+    def test_streaming_real_shrink_goes_through_confirm(self, qapp):
+        """流式中真实收缩（工具区折叠）不得被直接丢弃，复核后要能落地。"""
+        container, card = _make_streaming_card(qapp, viewer_height=800)
+        try:
+            card._streaming = True
+            card._last_applied_viewer_height = 800
+            card._pending_shrink_height = 40
+            card._apply_pending_shrink()
+            assert card.viewer.height() == 800, "首次不进 viewer"
+            assert card._collapsed_report_height == 40, "必须转入复核通道"
+            card.__dict__["_collapse_rechecked"] = True
+            card._land_collapsed_report()
+            assert card.viewer.height() == 40, "真实收缩复核后必须落地"
+        finally:
+            container.deleteLater()
+            qapp.processEvents()
+
+    def test_confirm_timer_fires_and_lands(self, qapp, qtbot):
+        """真实复核定时器：300ms 复测 + 150ms 确认后落地（接线完整）。"""
+        container, card = _make_streaming_card(qapp, viewer_height=800)
+        try:
+            card._streaming = False
+            card._last_applied_viewer_height = 800
+            card._update_height(40)
+            qtbot.wait(700)
+            assert card.viewer.height() == 40
+        finally:
+            container.deleteLater()
+            qapp.processEvents()
+
+    def test_collapse_lands_after_confirm_timeout(self, qapp):
+        """拦截后若始终没有恢复上报，复核确认后必须落地（不得永久留白）。"""
+        container, card = _make_streaming_card(qapp, viewer_height=800)
+        try:
+            card._streaming = False
+            card._last_applied_viewer_height = 800
+            card._update_height(40)
+            card._land_collapsed_report()  # 复测阶段
+            card._land_collapsed_report()  # 确认阶段
+            assert card.viewer.height() == 40
+        finally:
+            container.deleteLater()
+            qapp.processEvents()
+
+    def test_recovery_report_cancels_confirm(self, qapp):
+        """拦截后真实高度恢复上报 → 复核不得再落旧塌缩值。"""
+        container, card = _make_streaming_card(qapp, viewer_height=800)
+        try:
+            card._streaming = False
+            card._last_applied_viewer_height = 800
+            card._update_height(40)
+            card._update_height(800)
+            card._land_collapsed_report()
+            assert card.viewer.height() == 800
+        finally:
+            container.deleteLater()
+            qapp.processEvents()
+
+    def test_confirm_does_not_land_after_stream_restart(self, qapp):
+        """复核窗内卡片重新进入流式：旧塌缩读数不得落地（否则闪灭一下）。"""
+        container, card = _make_streaming_card(qapp, viewer_height=800)
+        try:
+            card._streaming = False
+            card._last_applied_viewer_height = 800
+            card._update_height(40)
+            card._streaming = True
+            card._land_collapsed_report()
+            assert card.viewer.height() == 800
+        finally:
+            container.deleteLater()
+            qapp.processEvents()
 
 class TestNonStreamDeadzone:
     """非流式 ±2px 测量噪声死区。"""
