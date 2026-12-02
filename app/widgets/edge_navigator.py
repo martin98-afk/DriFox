@@ -374,7 +374,7 @@ class EdgeNavigator(QWidget):
         self.track.valueChanged.connect(self._track_frame)
         self._ancestors = []
         # macOS 原生拖动循环内由 AppKit 带着子窗口移动，Qt 不再逐帧重定位。
-        self._mac_layers = ()
+        self._mac_layers = {}
         self._mac_overlay = bool(native_overlay) and QGuiApplication.platformName() == "cocoa"
         self._watch_ancestors()
         self.refresh_style()
@@ -582,45 +582,30 @@ class EdgeNavigator(QWidget):
             origin = self.viewport.mapTo(self.layer_parent, QPoint())
         return origin + QPoint(0, (self.viewport.height() - height) // 2)
 
-    def _ensure_mac_layers(self) -> None:
-        """macOS：把刻度与预览挂成主窗口的 AppKit 子窗口。
-
-        拖动窗口时 AppKit 在自己的模态循环里同步移动子窗口；只靠 Qt 的
-        moveEvent + 零延时定时器重定位，事件在拖动循环里被合并，浮层会
-        明显滞后于主窗口。
-        """
-        if not self._mac_overlay or self._mac_layers:
+    def _set_layer_visible(self, widget, visible):
+        widget.setVisible(visible)
+        if not self._mac_overlay:
             return
-        if self.surface is None or self.preview is None:
-            return
-        window = self.window()
-        if window is None or not window.isVisible() or window.isMinimized():
-            return
+        # AppKit 挂接子窗口时会将它显示出来，刻度和预览必须各自按显隐挂接。
         try:
+            if not visible:
+                layer = self._mac_layers.pop(widget, None)
+                if layer is not None and (owner := layer.parentWindow()) is not None:
+                    owner.removeChildWindow_(layer)
+                return
+            if widget in self._mac_layers:
+                return
             from AppKit import NSWindowAbove
             from qframelesswindow.utils.mac_utils import getNSWindow
 
-            owner = getNSWindow(window.winId())
-            layers = tuple(getNSWindow(layer.winId()) for layer in (self.surface, self.preview))
-            if owner is None or any(layer is None for layer in layers):
-                return
-            for layer in layers:
+            owner = getNSWindow(self.window().winId())
+            layer = getNSWindow(widget.winId())
+            if owner is not None and layer is not None:
                 if layer.parentWindow() != owner:
                     owner.addChildWindow_ordered_(layer, NSWindowAbove)
+                self._mac_layers[widget] = layer
         except Exception:
-            logger.warning("[EdgeNavigator] macOS 子窗口挂接失败", exc_info=True)
-            return
-        self._mac_layers = layers
-
-    def _detach_mac_layers(self) -> None:
-        for layer in self._mac_layers:
-            try:
-                owner = layer.parentWindow()
-                if owner is not None:
-                    owner.removeChildWindow_(layer)
-            except Exception:
-                pass
-        self._mac_layers = ()
+            logger.warning("[EdgeNavigator] macOS 子窗口显隐同步失败", exc_info=True)
 
     def move_native_layers(self, offset: QPoint) -> None:
         # 拖动只移动当前可见的窗口，避免在系统移动循环内刷新预览内容或改变显隐。
@@ -645,8 +630,8 @@ class EdgeNavigator(QWidget):
         if not self.isVisible() or not self.rows or window is None or not window.isVisible() or window.isMinimized():
             self.occlusion_timer.stop()
             self._popup_region = QRegion()
-            self.surface.hide()
-            self.preview.hide()
+            self._set_layer_visible(self.surface, False)
+            self._set_layer_visible(self.preview, False)
             return
         if self.native_overlay and not self.occlusion_timer.isActive():
             self._popup_region = self._visible_popup_region()
@@ -660,21 +645,20 @@ class EdgeNavigator(QWidget):
         width = min(bounds.width(), round(idle_width + (_RAIL_WIDTH - idle_width) * self.progress))
         self.surface.setGeometry(origin.x(), origin.y(), width, height)
         if self._popup_region.intersects(self.surface.geometry()):
-            self.surface.hide()
+            self._set_layer_visible(self.surface, False)
         else:
-            self.surface.show()
-            self._ensure_mac_layers()
+            self._set_layer_visible(self.surface, True)
             self.surface.update()
         width = min(374, bounds.width() - left - _RAIL_WIDTH)
         if self.progress <= 0 or width < 84 or bounds.height() < 58:
-            self.preview.hide()
+            self._set_layer_visible(self.preview, False)
             return
         self.preview.prepare(self.rows[self.current], width, bounds.height())
         self._move_preview()
         if self._popup_region.intersects(self.preview.geometry()):
-            self.preview.hide()
+            self._set_layer_visible(self.preview, False)
             return
-        self.preview.show()
+        self._set_layer_visible(self.preview, True)
         self.preview.update()
         self.preview.bookmark.update()
 
@@ -825,10 +809,9 @@ class EdgeNavigator(QWidget):
 
     def hideEvent(self, a0):
         self.collapse(immediate=True)
-        self._detach_mac_layers()
         if self.surface and self.preview:
-            self.preview.hide()
-            self.surface.hide()
+            self._set_layer_visible(self.preview, False)
+            self._set_layer_visible(self.surface, False)
 
     def eventFilter(self, a0, a1):
         if a1 is None:
@@ -855,17 +838,17 @@ class EdgeNavigator(QWidget):
         elif typ in (QEvent.Type.WindowStateChange, QEvent.Type.Show):
             self._sync()
         elif typ == QEvent.Type.ParentChange:
-            self._detach_mac_layers()
             self._watch_ancestors()
             parent = self.window() if self.native_overlay else self.layer_parent
             if self.surface and self.preview and self.surface.parentWidget() is not parent:
                 for layer in (self.surface, self.preview):
+                    self._set_layer_visible(layer, False)
                     if self.native_overlay:
                         layer.setParent(parent, _WINDOW_FLAGS)
                     else:
                         layer.setParent(parent)
             self._sync()
         elif typ == QEvent.Type.Hide and self.surface and self.preview:
-            self.preview.hide()
-            self.surface.hide()
+            self._set_layer_visible(self.preview, False)
+            self._set_layer_visible(self.surface, False)
         return False

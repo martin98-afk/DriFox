@@ -1,7 +1,8 @@
+import pytest
 from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt
 from PyQt5.QtGui import QMouseEvent, QWheelEvent
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QScrollArea, QWidget
+from PyQt5.QtWidgets import QScrollArea, QTabWidget, QWidget
 
 from app.utils import app_state
 from app.widgets.question_edge_navigator import QuestionEdgeNavigator, QuestionPreview, question_previews
@@ -85,6 +86,38 @@ def test_session_switch_cancels_slide_and_empty_hides_rail(qapp):
     viewport.close()
 
 
+def test_cocoa_tab_switch_keeps_native_preview_hidden(qapp, qtbot):
+    if qapp.platformName() != "cocoa":
+        pytest.skip("检查 macOS 原生预览窗口")
+    from qframelesswindow.utils.mac_utils import getNSWindow
+
+    tabs = QTabWidget()
+    qtbot.addWidget(tabs)
+    viewport = QWidget()
+    tabs.addTab(viewport, "会话")
+    tabs.addTab(QWidget(), "其他")
+    tabs.resize(640, 480)
+    tabs.show()
+    edge = QuestionEdgeNavigator(viewport)
+    edge._cursor_position = lambda: tabs.tabBar().mapToGlobal(tabs.tabBar().rect().center())
+    edge.set_questions([QuestionPreview("历史问题", "q")], "s")
+    owner = getNSWindow(tabs.winId())
+    rail = getNSWindow(edge.surface.winId())
+    preview = getNSWindow(edge.preview.winId())
+
+    for _ in range(2):
+        QTest.keyClick(edge, Qt.Key_Return)
+        qtbot.waitUntil(lambda: edge.preview.isVisible() and preview.isVisible())
+        assert preview.parentWindow() == owner
+        tabs.setCurrentIndex(1)
+        assert not rail.isVisible() and not preview.isVisible()
+        tabs.setCurrentIndex(0)
+        assert rail.isVisible() and rail.parentWindow() == owner
+        assert not edge.opened and not edge.preview.isVisible()
+        # Qt 已经收起了卡片，仍需检查 AppKit 有没有把隐藏窗口带到前台。
+        assert not preview.isVisible()
+
+
 def test_hover_tracks_row_keeps_reading_and_persists_bookmark(qapp, monkeypatch):
     store = {}
     monkeypatch.setattr(app_state, "get", store.get)
@@ -150,9 +183,7 @@ def test_wheel_keeps_preview_under_pointer_when_viewport_is_narrow(qapp):
         False,
     )
     before = rail.row_at(pos)
-    from PyQt5.QtGui import QCursor
-    # 滚轮事件仅在光标位于刻度条上时生效（"鼠标未悬浮不弹"的最终闸门）。
-    QCursor.setPos(rail.mapToGlobal(pos))
+    edge._cursor_position = lambda: rail.mapToGlobal(pos)
     qapp.sendEvent(rail, event)
     assert edge.current == before + 1 == rail.row_at(pos)
     edge.expand()
@@ -164,7 +195,6 @@ def test_wheel_keeps_preview_under_pointer_when_viewport_is_narrow(qapp):
     expected = edge.current
     QTest.mouseClick(rail, Qt.LeftButton, pos=pos)
     assert selected == [expected]
-    QCursor.setPos(QPoint(10, 10))
     viewport.close()
 
 
@@ -285,21 +315,19 @@ def test_stationary_cursor_never_expands_until_real_move(qapp):
     viewport.close()
 
 def test_pointer_poll_collapses_after_cursor_leaves(qapp):
-    from PyQt5.QtGui import QCursor
-
     viewport = QWidget()
     viewport.setGeometry(300, 300, 640, 480)
     viewport.show()
     qapp.processEvents()
     edge = QuestionEdgeNavigator(viewport)
     edge.set_questions([QuestionPreview("问题", "q")], "s")
-    QCursor.setPos(edge.surface.mapToGlobal(edge.surface.rect().center()))
+    cursor = edge.surface.mapToGlobal(edge.surface.rect().center())
+    edge._cursor_position = lambda: cursor
     edge.expand()
     edge.anim.setCurrentTime(edge.anim.duration())
     assert edge.opened and edge.preview.isVisible()
     # macOS 子窗口间可能收不到 leave：光标离开发条和卡片后，轮询必须收起。
-    QCursor.setPos(QPoint(9, 9))
+    cursor = viewport.mapToGlobal(QPoint(9, 9))
     edge._check_pointer()
     assert not edge.opened
-    QCursor.setPos(QPoint(10, 10))
     viewport.close()
