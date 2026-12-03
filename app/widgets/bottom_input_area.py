@@ -3064,6 +3064,31 @@ class PlaceholderHighlighter(QSyntaxHighlighter):
             self.setFormat(match.start(), match.end() - match.start(), self._fmt)
 
 
+def _chip_image_thumbnail(path: str, size: int, radius: int) -> QPixmap | None:
+    """附件胶囊左侧的小预览图：等比填充 + 圆角裁剪；读失败返回 None 回退类型图标。"""
+    source = load_preview_pixmap(path, max_side=max(64, size * 4))
+    if source is None or source.isNull():
+        return None
+    screen = QApplication.primaryScreen()
+    dpr = screen.devicePixelRatio() if screen is not None else 1.0
+    side = max(1, round(size * dpr))
+    canvas = QPixmap(side, side)
+    canvas.fill(Qt.transparent)
+    painter = QPainter(canvas)
+    try:
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(0, 0, side, side), radius * dpr, radius * dpr)
+        painter.setClipPath(clip)
+        scaled = source.scaled(side, side, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+        painter.drawPixmap((side - scaled.width()) // 2, (side - scaled.height()) // 2, scaled)
+    finally:
+        painter.end()
+    canvas.setDevicePixelRatio(dpr)
+    return canvas
+
+
 class AttachmentChip(QFrame):
     """附件标签块：文件类型图标 + 文件名 + 删除按钮
 
@@ -3088,6 +3113,9 @@ class AttachmentChip(QFrame):
     _MAX_CHIP_WIDTH = 210
     #: chip 固定高度
     _CHIP_HEIGHT = 26
+    #: 图片附件的内嵌缩略图尺寸与圆角
+    _THUMB_SIZE = 20
+    _THUMB_RADIUS = 5
     #: hover 可预览缩略图的图像扩展名（与 _FILE_ICON_MAP 图片行一致；
     #  svg/ico 依赖 Qt 图像插件能力，读取失败自动回退纯文本 tooltip）
     _IMAGE_PREVIEW_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".svg", ".ico")
@@ -3128,16 +3156,36 @@ class AttachmentChip(QFrame):
         super().__init__(parent)
         self.filepath = filepath
         self._missing = not os.path.exists(filepath)
+        self._press_pos = None
         self._setup_ui()
 
     @classmethod
     def supports_image_preview(cls, path: str) -> bool:
         return os.path.splitext(path)[1].lower() in cls._IMAGE_PREVIEW_EXTS
 
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self.supports_image_preview(self.filepath):
+            self._press_pos = event.pos()
+            event.accept()
+            return
+        self._press_pos = None
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        press = self._press_pos
+        self._press_pos = None
+        if event.button() == Qt.LeftButton and press is not None:
+            moved = (event.pos() - press).manhattanLength()
+            if moved <= QApplication.startDragDistance() and self.rect().contains(event.pos()):
+                event.accept()
+                self.imagePreviewRequested.emit(self.filepath)
+                return
+        super().mouseReleaseEvent(event)
+
     def mouseDoubleClickEvent(self, event):
+        # 单击已在 mouseReleaseEvent 里打开预览；双击的第二次按下不再重复触发。
         if event.button() == Qt.LeftButton and self.supports_image_preview(self.filepath):
             event.accept()
-            self.imagePreviewRequested.emit(self.filepath)
             return
         super().mouseDoubleClickEvent(event)
 
@@ -3170,16 +3218,26 @@ class AttachmentChip(QFrame):
     def _setup_ui(self):
         Colors.refresh()
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(7, 0, 3, 0)
-        layout.setSpacing(4)
+        layout.setContentsMargins(5, 0, 3, 0)
+        layout.setSpacing(5)
 
         name_color = Colors.REALTIME_ERROR if self._missing else Colors.INPUT_TEXT
 
-        # 文件类型图标
-        self._icon_widget = IconWidget(self)
-        self._icon_widget.setIcon(self._get_file_icon(self.filepath))
-        self._icon_widget.setFixedSize(14, 14)
-        layout.addWidget(self._icon_widget)
+        # 图片附件用内容缩略图，其余（含读取失败）回退文件类型图标
+        thumb = None
+        if not self._missing and self.supports_image_preview(self.filepath):
+            thumb = _chip_image_thumbnail(self.filepath, self._THUMB_SIZE, self._THUMB_RADIUS)
+        if thumb is not None:
+            self._icon_widget = QLabel(self)
+            self._icon_widget.setPixmap(thumb)
+            self._icon_widget.setFixedSize(self._THUMB_SIZE, self._THUMB_SIZE)
+            self._icon_widget.setStyleSheet("background: transparent; border: none;")
+            self.setCursor(Qt.PointingHandCursor)
+        else:
+            self._icon_widget = IconWidget(self)
+            self._icon_widget.setIcon(self._get_file_icon(self.filepath))
+            self._icon_widget.setFixedSize(14, 14)
+        layout.addWidget(self._icon_widget, 0, Qt.AlignVCenter)
 
         # 文件名：中间省略（原实现是硬编码截断 22 字符，长名一律 "xxx..."）
         name = os.path.basename(self.filepath.rstrip(os.sep)) or self.filepath
@@ -3212,7 +3270,7 @@ class AttachmentChip(QFrame):
         if self._missing:
             tip += "\n⚠ 文件已不存在，发送时将被忽略"
         if self.supports_image_preview(self.filepath):
-            tip += "\n双击预览与标注"
+            tip += "\n单击预览与标注"
             self._label.setAttribute(Qt.WA_TransparentForMouseEvents)
             self._icon_widget.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.setToolTip(tip)

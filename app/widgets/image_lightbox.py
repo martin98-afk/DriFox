@@ -52,8 +52,16 @@ class ImageLightbox(QDialog):
         return False
 
     def fit(self):
-        self.scale = min(max(1, self.width() - 32) / self.image.width(), max(1, self.height() - 62) / self.image.height(), 1.)
-        self.origin = QPointF((self.width() - self.image.width() * self.scale) / 2, (self.height() - self.image.height() * self.scale) / 2)
+        # 顶部让出状态提示胶囊、底部让出标注工具栏，避免图片与浮层压在一起。
+        left = right = 24
+        top, bottom = 60, 96
+        avail_w = max(1, self.width() - left - right)
+        avail_h = max(1, self.height() - top - bottom)
+        self.scale = min(avail_w / self.image.width(), avail_h / self.image.height(), 1.)
+        self.origin = QPointF(
+            left + (avail_w - self.image.width() * self.scale) / 2,
+            top + (avail_h - self.image.height() * self.scale) / 2,
+        )
         self.fitted = True
         self.update()
 
@@ -93,13 +101,18 @@ class ImageLightbox(QDialog):
                 if self.annotations.entry.isVisible():
                     self.annotations.position_entry()
         p.setFont(self.font())
-        p.setPen(Qt.white)
         text = f'{self.scale * 100:.0f}%   ·   点「标注」可圈画   ·   滚轮缩放   ·   拖动平移   ·   双击适应 / 原图   ·   Esc 关闭'
         if self.annotations is not None and self.annotations.tool:
             gesture = "点击图片输入文字" if self.annotations.tool == "text" else "在图片上拖动标记"
             text = f"{self.scale * 100:.0f}%   ·   {gesture}   ·   滚轮缩放   ·   Esc 关闭"
-        hint = self.rect().adjusted(8, self.height() - self.fontMetrics().height() - 12, -8, -5)
-        p.fillRect(hint, QColor(0, 0, 0, 148))
+        metrics = p.fontMetrics()
+        pill_w = min(metrics.boundingRect(text).width() + 34, max(1, self.width() - 32))
+        pill_h = metrics.height() + 12
+        hint = QRectF((self.width() - pill_w) / 2, 16, pill_w, pill_h)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 132))
+        p.drawRoundedRect(hint, pill_h / 2, pill_h / 2)
+        p.setPen(QColor(255, 255, 255, 216))
         p.drawText(hint, Qt.AlignCenter, text)
 
     def wheelEvent(self, event):

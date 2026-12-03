@@ -385,13 +385,17 @@ def test_page_menu_closes_background_page_without_switching(qtbot, monkeypatch):
     def click_close():
         menu = QApplication.activePopupWidget()
         try:
-            rows = {act.data(): act.defaultWidget() for act in menu.actions()}
-            assert set(rows) == set(bar._tabs)
-            assert rows[CHAT_TAB_ID].findChild(QPushButton) is None
+            from PyQt5.QtWidgets import QToolButton
+
+            cells = {
+                w.property("tabId"): w for w in menu.findChildren(QToolButton) if w.property("tabId") is not None
+            }
+            assert set(cells) == set(bar._tabs)
+            assert cells[CHAT_TAB_ID].findChild(QPushButton) is None
             assert all(not menu.mask().contains(point) for point in (
                 menu.rect().topLeft(), menu.rect().topRight(), menu.rect().bottomLeft(), menu.rect().bottomRight()
             ))
-            qtbot.mouseClick(rows["settings"].findChild(QPushButton), Qt.LeftButton)
+            qtbot.mouseClick(cells["settings"].findChild(QPushButton), Qt.LeftButton)
         finally:
             menu.close()
 

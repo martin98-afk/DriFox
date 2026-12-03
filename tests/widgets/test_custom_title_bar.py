@@ -490,6 +490,42 @@ def test_titlebar_scrim_ignores_invalid_token(qtbot, container, monkeypatch):
     c = tb._scrim_base_color()
     assert c.red() > 240
 
+def test_titlebar_scrim_painted_in_sidebar_pages_mode(qtbot, container, monkeypatch):
+    """主窗口（sidebar_pages=True）也必须画雾层
+
+    页签移入侧栏后标题栏仍透明叠在壁纸上，跳过雾层会让顶栏文字直接
+    压在高对比壁纸上。2026-12-03 改版曾把这条分支一并关掉（回归过）。
+    """
+    import app.widgets.custom_title_bar as ctb_mod
+
+    fills = []
+
+    class _FakePainter:
+        def __init__(self, target):
+            pass
+
+        def fillRect(self, rect, brush):
+            fills.append((rect.width(), rect.height(), len(brush.stops())))
+
+        def end(self):
+            pass
+
+    monkeypatch.setattr(ctb_mod, "QPainter", _FakePainter)
+    tb = CustomTitleBar(container, sidebar_pages=True)
+    qtbot.addWidget(tb)
+    tb.resize(800, CustomTitleBar.HEIGHT)
+    tb.paintEvent(None)
+    assert fills and fills[0][:2] == (800, CustomTitleBar.HEIGHT)
+    assert fills[0][2] == len(CustomTitleBar.SCRIM_ALPHA_STOPS)
+
+    # 插件独立弹窗（minimal）无壁纸，保持不画，避免整条发灰
+    fills.clear()
+    minimal = CustomTitleBar(container, minimal=True)
+    qtbot.addWidget(minimal)
+    minimal.resize(800, CustomTitleBar.HEIGHT)
+    minimal.paintEvent(None)
+    assert fills == []
+
 def test_hover_color_written_to_qss(qtbot, monkeypatch):
     """hover 进度推动 label QSS 的 color 变化
 

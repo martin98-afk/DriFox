@@ -17,7 +17,7 @@ from functools import lru_cache
 from typing import Dict, List, Optional
 
 from loguru import logger
-from PyQt5.QtCore import QRectF, QSize, Qt, QTimer, pyqtSignal, pyqtProperty, QPropertyAnimation, QVariantAnimation
+from PyQt5.QtCore import QPoint, QRectF, QSize, Qt, QTimer, pyqtSignal, pyqtProperty, QPropertyAnimation, QVariantAnimation
 from PyQt5.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap, QPen
 from PyQt5.QtGui import (
     QColor as _QColor,
@@ -28,13 +28,16 @@ from PyQt5.QtGui import (
 from PyQt5.QtSvg import QSvgRenderer
 from PyQt5.QtWidgets import (
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QMenu,
     QPushButton,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 from qfluentwidgets import (
     ScrollArea,
@@ -505,6 +508,76 @@ class _SidebarRow(QFrame):
             painter.setBrush(tint)
             painter.setPen(Qt.NoPen)
             painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 7, 7)
+
+
+class _PluginGridMenu(RoundedMenu):
+    """自定义插件弹窗：网格（图标 + 名称）+ 底部「创建自己的插件」。
+
+    列数按条目数收敛（2~4 列），每格 104×76；弹窗从侧栏右侧弹出，宽度只
+    取决于列数，不随侧栏宽度变化——侧栏最窄 46px 时也要能放下完整网格。
+    """
+
+    CELL_W = 104
+    CELL_H = 76
+    PAD = 10
+    GAP = 6
+    MAX_COLS = 4
+
+    def __init__(self, anchor, items, on_pick, on_create):
+        super().__init__(anchor)
+        self._on_pick = on_pick
+        self._on_create = on_create
+        panel = QWidget(self)
+        panel.setObjectName("pluginGridPanel")
+        panel.setAttribute(Qt.WA_StyledBackground, True)
+        grid = QGridLayout(panel)
+        grid.setContentsMargins(self.PAD, self.PAD, self.PAD, 8)
+        grid.setHorizontalSpacing(self.GAP)
+        grid.setVerticalSpacing(self.GAP)
+        cols = max(2, min(self.MAX_COLS, len(items)))
+        for i, (icon, title, payload) in enumerate(items):
+            cell = QToolButton(panel)
+            cell.setObjectName("pluginGridCell")
+            cell.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+            cell.setText(title)
+            cell.setToolTip(title)
+            cell.setIcon(icon if icon is not None and not icon.isNull() else get_icon("工具"))
+            cell.setIconSize(QSize(22, 22))
+            cell.setFixedSize(self.CELL_W, self.CELL_H)
+            cell.setCursor(Qt.PointingHandCursor)
+            cell.clicked.connect(lambda _checked=False, p=payload: self._pick(p))
+            grid.addWidget(cell, i // cols, i % cols)
+        create = QPushButton("＋   创建自己的插件", panel)
+        create.setObjectName("pluginGridCreate")
+        create.setCursor(Qt.PointingHandCursor)
+        create.setMinimumHeight(34)
+        create.clicked.connect(self._create)
+        rows = (len(items) + cols - 1) // cols
+        grid.addWidget(create, rows, 0, 1, cols)
+        panel.setFixedWidth(cols * self.CELL_W + (cols - 1) * self.GAP + self.PAD * 2)
+        action = QWidgetAction(self)
+        action.setDefaultWidget(panel)
+        self.addAction(action)
+        self.setStyleSheet(
+            "QMenu { background: transparent; border: none; padding: 0; }"
+            f"#pluginGridPanel {{ background: {Colors.CARD_BG.format(alpha=255)};"
+            f" border: 1px solid {Colors.BORDER}; border-radius: 10px; }}"
+            f"#pluginGridCell {{ background: transparent; border: none; border-radius: 8px;"
+            f" color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(11)}; padding: 4px 2px; }}"
+            f"#pluginGridCell:hover {{ background: {Colors.HOVER_BG}; }}"
+            f"#pluginGridCreate {{ background: transparent; border: none; border-top: 1px solid {Colors.DIVIDER_COLOR};"
+            f" border-radius: 0px; color: {Colors.TEXT_SECONDARY}; text-align: left; padding-left: 10px;"
+            f" {get_font_family_css()} {font_size_css(12)}; }}"
+            f"#pluginGridCreate:hover {{ background: {Colors.HOVER_BG}; color: {Colors.TEXT_PRIMARY}; }}"
+        )
+
+    def _pick(self, payload):
+        self.close()
+        self._on_pick(payload)
+
+    def _create(self):
+        self.close()
+        self._on_create()
 
 
 class TabItem(_SidebarRow):
@@ -1743,9 +1816,8 @@ class TabPanel(QWidget):
         self._plugin_infos: list[tuple[str, str, str, str, int]] = []  # (kind, key, title, plugin_name, priority)
         self._system_plugin_layout: Optional[QVBoxLayout] = None
         self._system_plugin_buttons: list[UIPluginRow] = []
-        self._custom_plugin_layout: Optional[QVBoxLayout] = None
-        self._custom_plugin_buttons: list[UIPluginRow] = []
-        self._custom_plugin_saved_state: Optional[dict] = None  # 折叠态保存卡片 scroll 现场
+        self._custom_plugin_entries: list[tuple] = []  # 弹窗数据（kind, key, title, plugin_name, is_card）
+        self._sidebar_items_snapshot: list = []
         self._gitee_account_row: Optional[GiteeAccountRow] = None
         self._anim_phase: float = 0.0  # 彩虹动画相位
         self._question_phase: float = 0.0  # question 脉动相位（独立，避免与彩虹冲突）
@@ -1852,7 +1924,9 @@ class TabPanel(QWidget):
         self._system_plugin_section.setVisible(False)
         layout.addWidget(self._system_plugin_section)
 
-        # ── 自定义 UI 插件：卡片式分组（折叠头 + 滚动列表，对齐团队分组框）──
+        # ── 自定义 UI 插件：单行入口 + 弹窗（旧实现是折叠头 + 内嵌滚动列表）──
+        # 列表搬进弹窗（网格，见 _PluginGridMenu）：侧栏只占一行，与系统插件
+        # 行同构，展开侧栏时不再把下方会话列表整体往下顶。
         self._custom_plugin_card = QFrame(self)
         self._custom_plugin_card.setObjectName("customPluginCard")
         card_layout = QVBoxLayout(self._custom_plugin_card)
@@ -1861,59 +1935,21 @@ class TabPanel(QWidget):
         self._custom_plugin_card.setVisible(False)
         layout.addWidget(self._custom_plugin_card)
 
-        # 折叠头（卡片内顶部，点击切换展开/折叠）
-        self._custom_plugin_header = QWidget(self._custom_plugin_card)
-        self._custom_plugin_header.setObjectName("customPluginHeader")
-        self._custom_plugin_header.setCursor(Qt.PointingHandCursor)
-        custom_header_layout = QHBoxLayout(self._custom_plugin_header)
-        header_pad = 2 if _IS_MAC else 5
-        custom_header_layout.setContentsMargins(6, header_pad, 6, header_pad)
-        custom_header_layout.setSpacing(6)
-        self._custom_plugin_arrow = _RotatableArrow(self._custom_plugin_header, size=14)
-        custom_header_layout.addWidget(self._custom_plugin_arrow)
-        self._custom_plugin_label = QLabel("自定义插件", self._custom_plugin_header)
-        self._custom_plugin_label.setObjectName("customPluginTitle")
-        custom_header_layout.addWidget(self._custom_plugin_label, 1)
-        self._custom_plugin_badge = QLabel("0", self._custom_plugin_header)
-        self._custom_plugin_badge.setObjectName("customPluginBadge")
-        custom_header_layout.addWidget(self._custom_plugin_badge)
-        self._custom_plugin_header.mousePressEvent = lambda ev: self._on_custom_plugin_toggle()
-        card_layout.addWidget(self._custom_plugin_header)
-
-        # 滚动列表（卡片内，默认折叠）
-        self._custom_plugin_scroll = ScrollArea(self._custom_plugin_card)
-        self._custom_plugin_scroll.setWidgetResizable(True)
-        install_fast_wheel(self._custom_plugin_scroll)
-        self._custom_plugin_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        # 垂直条恒显恒占位（AlwaysOn）：AsNeeded 下条出现/消失会让 viewport 宽度
-        # 跳变 8px，行内容跟着左右横移（用户感知为「横向移动的滚轮」）；悬浮条
-        # 时代不占宽故无此问题，换原生条后必须恒占位压掉跳变
-        self._custom_plugin_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
-        self._custom_plugin_scroll.setFrameShape(QFrame.NoFrame)
-        self._custom_plugin_scroll.setMaximumHeight(200)
-        self._custom_plugin_scroll.setStyleSheet(
-            f"""
-            QScrollArea {{
-                background: transparent;
-                border: none;
-            }}
-            QScrollArea > QWidget > QWidget {{
-                background: transparent;
-            }}
-            {get_unified_scrollbar_style(4)}
-            """
+        # 直接复用系统插件行：字号/颜色/行高/缩进/紧凑态全部同构，
+        # 弹窗入口只挂 clicked（不注册 card_id，所以没有右键浮卡菜单）。
+        self._custom_plugin_row = UIPluginRow(
+            "插件扩展",
+            get_icon("插件扩展"),
+            self._custom_plugin_card,
+            enable_position_menu=False,
+            kind="sidebar",
         )
-        self._custom_plugin_scroll.viewport().setStyleSheet("background: transparent;")
-        self._custom_plugin_section = QWidget(self._custom_plugin_scroll)
-        custom_plugin_layout = QVBoxLayout(self._custom_plugin_section)
-        custom_plugin_layout.setContentsMargins(2, 2, 2, 2)
-        custom_plugin_layout.setSpacing(1 if _IS_MAC else 2)
-        self._custom_plugin_layout = custom_plugin_layout
-        self._custom_plugin_section.setStyleSheet("background: transparent;")
-        self._custom_plugin_scroll.setWidget(self._custom_plugin_section)
-        self._apply_scroll_surface(self._custom_plugin_section)
-        self._custom_plugin_scroll.setVisible(False)
-        card_layout.addWidget(self._custom_plugin_scroll)
+        self._custom_plugin_row.clicked.connect(self._show_custom_plugin_menu)
+        self._custom_plugin_badge = QLabel("0", self._custom_plugin_row)
+        self._custom_plugin_badge.setObjectName("customPluginBadge")
+        self._custom_plugin_row.layout().addWidget(self._custom_plugin_badge)
+        card_layout.addWidget(self._custom_plugin_row)
+        install_hover_tooltip(self._custom_plugin_row, "插件扩展")
 
         self._apply_custom_card_style()
 
@@ -2325,55 +2361,13 @@ class TabPanel(QWidget):
         has_system = bool(system_infos)
         self._system_plugin_section.setVisible(has_system)
 
-        # ── 自定义插件区 ──
-        while self._custom_plugin_layout.count() > 0:
-            item = self._custom_plugin_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
-        self._custom_plugin_buttons = []
-        for kind, key, title, plugin_name, _priority in custom_infos:
-            # ★ T3 修复：单行构造异常不中断整体刷新（同系统插件区）。
-            try:
-                row = UIPluginRow(
-                    title,
-                    self._get_plugin_icon(pm, plugin_name),
-                    self._custom_plugin_section,
-                    plugin_name=plugin_name,
-                    card_id=key,
-                    enable_position_menu=(kind == "card"),
-                    kind=kind,
-                )
-            except Exception as e:
-                logger.warning("[refresh_ui_plugins] 跳过异常插件 %s: %s", plugin_name, e)
-                continue
-            if kind == "sidebar":
-                info = next((s for s in sidebar_items if s.item_id == key), None)
-                row.clicked.connect(lambda cid=key, sid=info: self._on_sidebar_item_clicked(sid))
-            elif kind == "window":
-                row.clicked.connect(lambda cid=key: self._on_ui_plugin_window_clicked(cid))
-                row.popoutRequested.connect(lambda cid=key: self._on_ui_plugin_popout_requested(cid))
-            else:
-                row.clicked.connect(lambda cid=key: self._on_ui_plugin_clicked(cid))
-                row.positionRequested.connect(self._on_ui_plugin_position_requested)
-                row.popoutRequested.connect(lambda cid=key: self._on_ui_plugin_popout_requested(cid))
-            row.pinToggled.connect(self._on_ui_plugin_pin_toggled)
-            self._custom_plugin_layout.addWidget(row)
-            # 显式 show：清除 Qt 的 hidden 标志。折叠/展开态刷新时 scroll 被强制
-            # 隐藏重建，未 show 的新行会被 QWidgetItem 视为空（sizeHint 贡献 0），
-            # section.sizeHint 塌成 margins 高（4px），刷新末尾
-            # _update_custom_plugin_scroll_height 读到 4 把列表高度锁死为"最矮"，
-            # 需手动折叠/展开才能恢复。show() 仅清标志，父链隐藏时不会实际显示。
-            row.show()
-            self._custom_plugin_buttons.append(row)
+        # ── 自定义插件区：只存条目数据，弹窗打开时再建控件 ──
+        self._sidebar_items_snapshot = list(sidebar_items)
+        self._custom_plugin_entries = [
+            (kind, key, title, plugin_name, kind == "card") for kind, key, title, plugin_name, _priority in custom_infos
+        ]
         has_custom = bool(custom_infos)
         self._custom_plugin_card.setVisible(has_custom)
-        # 重建前记录用户当前展开/折叠选择（展开态刷新后需恢复，见末尾）
-        prev_custom_expanded = not self._custom_plugin_scroll.isHidden()
-        # 默认折叠
-        self._custom_plugin_scroll.setVisible(False)
-        self._custom_plugin_arrow.set_expanded(False, animate=False)
-        self._custom_plugin_label.setText("自定义插件")
         self._custom_plugin_badge.setText(str(len(custom_infos)))
 
         # ── 分隔符可见性 ──
@@ -2381,28 +2375,8 @@ class TabPanel(QWidget):
 
         self._refresh_plugin_style()
 
-        # 重建后重新应用紧凑 UI：
-        # - 折叠态：按 saved_state 应用（上面 scroll 被重置为默认折叠，新行未 compact）
-        # - 展开态：无 saved_state 时 _update_toggle_button 保持当前状态不变；
-        #   但上面已强制 setVisible(False)，需用重建前的用户选择恢复，
-        #   避免手动展开的自定义插件列表在刷新（热更新/新增插件）后被强制折叠
+        # 重建后重新应用紧凑 UI（单行形态：折叠态只藏 label/badge）
         self._update_toggle_button()
-        if not self._collapsed and getattr(self, "_custom_plugin_saved_state", None) is None:
-            self._custom_plugin_scroll.setVisible(prev_custom_expanded)
-            self._custom_plugin_arrow.set_expanded(prev_custom_expanded)
-        # 行重建后按内容自适应高度（重载/安装/卸载插件后行数变化）
-        self._update_custom_plugin_scroll_height()
-
-    def _update_custom_plugin_scroll_height(self):
-        """自定义插件列表高度自适应：未达上限时贴合内容，超出上限(200px)时封顶滚动
-
-        QScrollArea 默认 sizeHint 不随内容变化，重建行后需手动按内容高度
-        重设固定高度，否则插件重载/安装后出现内容变少仍占高、变多不扩展。
-        """
-        if not hasattr(self, "_custom_plugin_scroll"):
-            return
-        content_h = self._custom_plugin_section.sizeHint().height()
-        self._custom_plugin_scroll.setFixedHeight(min(content_h, 200))
 
     def _on_sidebar_item_clicked(self, info):
         """独立侧边栏项点击：组上下文（当前窗口 + item_id）派发 info.on_click"""
@@ -2561,43 +2535,12 @@ class TabPanel(QWidget):
         for grp in self._team_groups.values():
             self._apply_team_compact(grp, compact)
 
-        # ── UI 插件区紧凑同步（矩阵 D5）：折叠时尊重折叠前状态 ──
-        # 折叠态：header 简化为只显 arrow（label/badge 隐藏，46px 窄条容得下），
-        #         scroll 保持折叠前可见性（不强制展开——用户手动展开过则保持
-        #         展开，折叠过则保持折叠，由 saved_state 记录）；
-        # 展开态：按 saved_state 恢复 label/badge/scroll 可见性。
-        if hasattr(self, "_custom_plugin_card"):
-            if compact:
-                if getattr(self, "_custom_plugin_saved_state", None) is None:
-                    self._custom_plugin_saved_state = {
-                        "scroll_visible": not self._custom_plugin_scroll.isHidden(),
-                        "label_visible": not self._custom_plugin_label.isHidden(),
-                        "badge_visible": not self._custom_plugin_badge.isHidden(),
-                    }
-                # header 简化：只留 arrow（46px 窄条 label/badge 放不下）
-                self._custom_plugin_label.setVisible(False)
-                self._custom_plugin_badge.setVisible(False)
-                # scroll 保持折叠前状态（不强制展开）
-                self._custom_plugin_scroll.setVisible(bool(self._custom_plugin_saved_state["scroll_visible"]))
-                self._custom_plugin_arrow.set_expanded(self._custom_plugin_scroll.isVisible())
-                self._apply_custom_card_style(compact=True)
-                self._update_custom_plugin_scroll_height()
-            else:
-                # 展开恢复：按 saved_state 恢复折叠前现场（saved_state 为 None 时
-                # 保持当前 scroll 可见性——避免 refresh_ui_plugins 在展开态刷新
-                # 后 scroll 被强制折叠）
-                saved = getattr(self, "_custom_plugin_saved_state", None)
-                if saved is not None:
-                    self._custom_plugin_label.setVisible(bool(saved.get("label_visible", True)))
-                    self._custom_plugin_badge.setVisible(bool(saved.get("badge_visible", True)))
-                    self._custom_plugin_scroll.setVisible(bool(saved.get("scroll_visible", False)))
-                    self._custom_plugin_arrow.set_expanded(self._custom_plugin_scroll.isVisible())
-                    self._custom_plugin_saved_state = None
-                    self._update_custom_plugin_scroll_height()
-                self._apply_custom_card_style(compact=False)
+        # ── 插件扩展单行：复用插件行的紧凑切换，徽标单独显隐 ──
+        if hasattr(self, "_custom_plugin_row"):
+            self._custom_plugin_row.set_compact(compact)
+            self._custom_plugin_badge.setVisible(not compact)
+            self._apply_custom_card_style(compact=compact)
         for row in self._system_plugin_buttons:
-            row.set_compact(compact)
-        for row in self._custom_plugin_buttons:
             row.set_compact(compact)
 
         # 46px 窄条放不下工作区树 → 收起态统一降级为列表渲染，展开后恢复用户选择
@@ -2615,29 +2558,63 @@ class TabPanel(QWidget):
         if compact:
             self._list_layout.setContentsMargins(0, 1, 0, 0)
             self._top_bar.layout().setContentsMargins(0, 2, 0, 2)
-            self._system_plugin_layout.setContentsMargins(0, 2, 0, 2)
+            # 6 而非 2：页签托盘底缘与插件区之间要有一道比组内 gap 更宽的
+            # 呼吸区，否则托盘看起来只是「第一行插件」加了背景。
+            self._system_plugin_layout.setContentsMargins(0, 6, 0, 2)
         else:
             self._list_layout.setContentsMargins(0, 0, 6, 0)
             self._top_bar.layout().setContentsMargins(3, 2, 5, 1)
             self._system_plugin_layout.setContentsMargins(3, 2, 5, 2)
 
-    def _on_custom_plugin_toggle(self):
-        """切换自定义插件折叠/展开状态"""
-        # 用 isHidden()（显式隐藏状态）判断当前态：当前隐藏(True)→展开，
-        # 当前显示(False)→折叠。isVisible() 依赖父链显示，折叠态/未显示窗口
-        # 下恒 False 会导致 toggle 永远判为"展开"而无法折叠。
-        expanded = self._custom_plugin_scroll.isHidden()
-        self._custom_plugin_scroll.setVisible(expanded)
-        self._custom_plugin_arrow.set_expanded(expanded)
-        # 折叠态下手动切换 scroll：同步 saved_state，展开侧边栏时按最新
-        # 状态恢复（避免回到"折叠前"旧状态造成体验割裂）
-        if self._collapsed and getattr(self, "_custom_plugin_saved_state", None) is not None:
-            self._custom_plugin_saved_state["scroll_visible"] = expanded
-        # 展开时刷新样式，确保折叠期间的主题变更被应用；并按内容自适应高度
-        if expanded:
-            self._update_custom_plugin_scroll_height()
-            for row in self._custom_plugin_buttons:
-                row.refresh_style()
+    def _show_custom_plugin_menu(self):
+        """自定义插件弹窗：网格展示全部条目 + 创建入口（侧栏右侧弹出）"""
+        entries = list(getattr(self, "_custom_plugin_entries", []))
+        if not entries:
+            return
+        from app.plugins.managers.plugin_manager import PluginManager
+
+        pm = PluginManager.get_instance()
+        menu = _PluginGridMenu(
+            self._custom_plugin_row,
+            [(self._get_plugin_icon(pm, plugin_name), title, (kind, key, title, plugin_name)) for kind, key, title, plugin_name, _p in entries],
+            self._activate_custom_plugin,
+            self._on_create_plugin_clicked,
+        )
+        anchor = self._custom_plugin_row
+        pos = self.mapToGlobal(QPoint(self.width() + 6, anchor.mapTo(self, QPoint(0, 0)).y() - 8))
+        menu.exec_(pos)
+        menu.deleteLater()
+
+    def _activate_custom_plugin(self, entry):
+        """弹窗条目点击：按 kind 分发到与插件行一致的处理器"""
+        kind, key, _title, plugin_name = entry
+        if kind == "sidebar":
+            info = next((s for s in getattr(self, "_sidebar_items_snapshot", []) if s.item_id == key), None)
+            if info is not None:
+                self._on_sidebar_item_clicked(info)
+            return
+        if kind == "window":
+            self._on_ui_plugin_window_clicked(key)
+            return
+        self._on_ui_plugin_clicked(key)
+
+    def _on_create_plugin_clicked(self):
+        """创建自己的插件：把技能指令写进当前窗口输入框并聚焦"""
+        parent = self._resolve_tab_host()
+        window = parent.get_current_window() if parent is not None else None
+        if window is None or not hasattr(window, "input_area"):
+            logger.warning("[TabPanel] 创建插件：找不到当前窗口输入框")
+            return
+        input_area = window.input_area
+        trigger = "/plugin-creator "
+        existing = input_area.toPlainText()
+        input_area.blockSignals(True)
+        input_area.setPlainText(f"{existing}\n{trigger}" if existing.strip() else trigger)
+        cursor = input_area.textCursor()
+        cursor.movePosition(cursor.End)
+        input_area.setTextCursor(cursor)
+        input_area.blockSignals(False)
+        input_area.setFocus()
 
     @staticmethod
     def _get_plugin_icon(plugin_manager, plugin_name):
@@ -2670,7 +2647,7 @@ class TabPanel(QWidget):
         """
         from PyQt5 import sip
 
-        rows = list(self._system_plugin_buttons) + list(self._custom_plugin_buttons)
+        rows = list(self._system_plugin_buttons)
         if not rows:
             return True
         return not any(sip.isdeleted(row) for row in rows)
@@ -2763,13 +2740,10 @@ class TabPanel(QWidget):
         # 系统插件
         for row in self._system_plugin_buttons:
             row.refresh_style()
-        # 自定义插件（即使折叠也需刷新，否则展开后样式仍为旧主题）
-        for row in self._custom_plugin_buttons:
-            row.refresh_style()
-        # 自定义插件卡片 / 折叠头 / 标题 / 计数徽章（颜色随主题刷新）
+        # 插件扩展单行（主题/字号随面板刷新；行本身复用插件行的刷新逻辑）
+        if hasattr(self, "_custom_plugin_row"):
+            self._custom_plugin_row.refresh_style()
         self._apply_custom_card_style(compact=self._collapsed)
-        if hasattr(self, "_custom_plugin_arrow"):
-            self._custom_plugin_arrow.update()
         # ── 顶部：「对话页」标题 + 新建/模式图标按钮随主题/字号刷新 ──
         self._refresh_top_bar_style()
 
@@ -4569,20 +4543,7 @@ class TabPanel(QWidget):
         重建就会停留在旧主题的滚动条颜色。此方法在 refresh_style 中调用，
         与 model_selector_card / project_selector_card 的统一模式保持一致。
         """
-        # 自定义 UI 插件滚动区
-        if hasattr(self, "_custom_plugin_scroll"):
-            self._custom_plugin_scroll.setStyleSheet(
-                f"""
-                QScrollArea {{
-                    background: transparent;
-                    border: none;
-                }}
-                QScrollArea > QWidget > QWidget {{
-                    background: transparent;
-                }}
-                {get_unified_scrollbar_style(4)}
-                """
-            )
+        # 自定义 UI 插件旧滚动区已移除（列表搬进弹窗），只剩侧边 Tab 列表滚动区
         # 侧边 Tab 列表滚动区
         if hasattr(self, "_scroll_area"):
             self._scroll_area.setStyleSheet(
@@ -4653,7 +4614,7 @@ class TabPanel(QWidget):
         # 重新应用侧边两个滚动区的滚动条 QSS（滚动条颜色随主题）
         _TRC.timer_start("tab_scroll")
         self._reapply_scroll_styles()
-        for content in (self._custom_plugin_section, self._list_widget, self._tree_widget):
+        for content in (self._list_widget, self._tree_widget):
             self._apply_scroll_surface(content)
         _TRC.timer_end("tab_scroll")
         # 「工作区」标题行样式（颜色/字号随主题与字体缩放）
@@ -4685,45 +4646,24 @@ class TabPanel(QWidget):
         _TRC.timer_end("tab_plugin")
 
     def _apply_custom_card_style(self, compact: bool = False):
-        """应用自定义插件卡片分组样式（二级菜单风：去边框 + 极淡底色块）。
+        """插件扩展单行样式（与系统插件行同构，容器不画底）。
 
-        分组感由淡底色块承担，层级靠组标题弱化 + 行 hover 反馈，不再描边。
-        颜色取自主题 Colors，主题切换时由 _refresh_plugin_style 重新调用。
-        compact=True：折叠态紧凑样式——margin 收紧，窄条下只容纳 icon 行。
+        margin 与 _system_plugin_layout 的 contentsMargins 保持一致，
+        保证这一行与上方插件市场/系统清理共用同一条左缘。
         """
-        if not hasattr(self, "_custom_plugin_card"):
+        if not hasattr(self, "_custom_plugin_row"):
             return
         Colors.refresh()
-        # 右边距刻意收紧（非对称四值 "上 右 下 左"）：滚动条由 qfluentwidgets
-        # 自绘，其右缘距面板右缘 = 本值 + 1px(vbar 内缩) + 3px(handle 内缩)，
-        # 原 6px 右边距让滚动条悬在离右缘 10px 处、明显比主 tab 列表(4px)空旷；
-        # 左值保持 6/4 不动，维持与系统插件区行的左对齐
-        margin = "2px 4px 2px 4px" if compact else "4px 2px 4px 6px"
+        # 容器不画底：它要和系统插件区一样是「裸行」，分组底会让这一行看起来
+        # 像另开了一张卡片（用户反馈：与上方插件市场/系统清理不是同一套样式）。
+        # 折叠态必须四边全 0：QSS 单边 margin 会把 38px 行整体推偏，图标不再
+        # 落在 rail 中线上（展开态才跟随系统插件区的 3/2/5/2 缩进）。
+        margin = "0px" if compact else "3px 2px 5px 2px"
         self._custom_plugin_card.setStyleSheet(f"""
             #customPluginCard {{
-                background: {Colors.CARD_BG.format(alpha=25)};
+                background: transparent;
                 border: none;
-                border-radius: 8px;
                 margin: {margin};
-            }}
-            #customPluginHeader {{
-                background: transparent;
-                border: none;
-                /* 嵌套圆角：顶部两角与外壳同心(8px)，底角独立(6px) */
-                border-top-left-radius: 8px;
-                border-top-right-radius: 8px;
-                border-bottom-left-radius: 6px;
-                border-bottom-right-radius: 6px;
-            }}
-            #customPluginHeader:hover {{
-                background: {Colors.HOVER_BG};
-            }}
-            #customPluginTitle {{
-                color: {Colors.TEXT_SECONDARY};
-                background: transparent;
-                {get_font_family_css()} {font_size_css(11)}
-                font-weight: 600;
-                padding: 0px;
             }}
             #customPluginBadge {{
                 color: {Colors.TEXT_MUTED};

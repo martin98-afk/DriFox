@@ -73,11 +73,11 @@ def test_refresh_ui_plugins_renders_sidebar_items(panel, qtbot, host, fresh_regi
 
     panel.refresh_ui_plugins()
 
-    # 自定义区渲染 2 行：插件项 + 存量卡片
-    assert len(panel._custom_plugin_buttons) == 2
-    # 点击插件项行（按 card_id 定位）→ on_click 触发且 context 含 item_id
-    sidebar_row = next(r for r in panel._custom_plugin_buttons if r._card_id == "item-1")
-    sidebar_row.clicked.emit()
+    # 自定义区登记 2 条：插件项 + 存量卡片（列表已改为弹窗，此处只校验数据）
+    assert len(panel._custom_plugin_entries) == 2
+    # 点击插件项（弹窗回调同一入口）→ on_click 触发且 context 含 item_id
+    entry = next(e for e in panel._custom_plugin_entries if e[1] == "item-1")
+    panel._activate_custom_plugin(entry[0:4])
     assert len(clicks) == 1
     assert clicks[0]["item_id"] == "item-1"
     assert clicks[0]["window_id"] == "w1"
@@ -94,8 +94,8 @@ def test_sidebar_item_skips_duplicate_card(panel, fresh_registry):
     fresh_registry.register_floating_card("other", "other-card", _FakeCard, container="left", title="其他卡片")
 
     panel.refresh_ui_plugins()
-    # 只有 2 行：item-1（sidebar）+ other-card（存量派生）；demo-card 被跳过
-    assert len(panel._custom_plugin_buttons) == 2
+    # 只有 2 条：item-1（sidebar）+ other-card（存量派生）；demo-card 被跳过
+    assert len(panel._custom_plugin_entries) == 2
     assert {entry[0:2] for entry in panel._plugin_infos} == {("sidebar", "item-1"), ("card", "other-card")}
 
 
