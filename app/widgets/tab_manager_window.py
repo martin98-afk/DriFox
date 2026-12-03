@@ -1584,6 +1584,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             can_preview=lambda: not self.is_workbench_visible(),
             on_enter=self._wb_preview_enter,
             on_leave=self._wb_preview_leave,
+            # ★ 必须传按钮：_reconcile_hover 靠它判断光标是否仍在按钮上。
+            #   缺省 None 时每 80ms 都把真实 hover 判成离开，挂起的展开被取消，
+            #   表现为「hover 按钮没有预览」。
+            button=self.titleBar._workbench_btn,
         )
         self.titleBar.workbench_hover_changed.connect(self._wb_preview_ctrl.on_button_hover)
         self._wb_collapsed_by_squeeze = False

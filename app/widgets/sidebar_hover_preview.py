@@ -227,7 +227,10 @@ class HoverPreviewController:
     def on_button_hover(self, on: bool) -> None:
         if on:
             self._cancel_hide()
-            if not self._previewing and self._can_preview():
+            # ★ 只启动一次：_reconcile_timer 每 80ms 会补发一次 True，若无条件
+            #   start() 会把 250ms 的延时不断重置，计时器永不 timeout——
+            #   表现为 hover 按钮一直不展开（实测 show_timer 常驻 active）。
+            if not self._previewing and not self._show_pending and self._can_preview():
                 self._show_pending = True
                 self._show_timer.start()  # 延时展开：划过不触发，停稳才出
             self._reconcile_timer.start()
@@ -257,7 +260,11 @@ class HoverPreviewController:
             self._do_leave()
 
     def _start_hide_if_previewing(self) -> None:
-        if self._previewing:
+        # ★ 计时器已在跑时不重置：_reconcile_timer 每 80ms 会补发一次 False，
+        #   无条件 start() 会让 300ms 的缓收永不 timeout——表现为预览展开后
+        #   离开也不收回。真实往返仍正确：回到按钮/浮层走 _cancel_hide()，
+        #   再次离开时计时器未启动，会重新计满 300ms。
+        if self._previewing and not self._hide_timer.isActive():
             self._hide_timer.start()
 
     def _cancel_hide(self) -> None:

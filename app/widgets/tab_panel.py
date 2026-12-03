@@ -27,12 +27,14 @@ from PyQt5.QtGui import (
 )
 from PyQt5.QtSvg import QSvgRenderer
 from PyQt5.QtWidgets import (
+    QApplication,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QMenu,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QToolButton,
     QVBoxLayout,
@@ -515,6 +517,8 @@ class _PluginGridMenu(RoundedMenu):
 
     列数按条目数收敛（2~4 列），每格 104×76；弹窗从侧栏右侧弹出，宽度只
     取决于列数，不随侧栏宽度变化——侧栏最窄 46px 时也要能放下完整网格。
+    条目多到网格高度超过屏幕可用高度 60% 时，网格区限高 + 滚轮滚动，
+    「创建自己的插件」按钮固定在底部不随滚动移出。
     """
 
     CELL_W = 104
@@ -522,6 +526,8 @@ class _PluginGridMenu(RoundedMenu):
     PAD = 10
     GAP = 6
     MAX_COLS = 4
+    MAX_HEIGHT_RATIO = 0.6
+    MAX_HEIGHT_PX = 640
 
     def __init__(self, anchor, items, on_pick, on_create):
         super().__init__(anchor)
@@ -530,13 +536,35 @@ class _PluginGridMenu(RoundedMenu):
         panel = QWidget(self)
         panel.setObjectName("pluginGridPanel")
         panel.setAttribute(Qt.WA_StyledBackground, True)
-        grid = QGridLayout(panel)
-        grid.setContentsMargins(self.PAD, self.PAD, self.PAD, 8)
+        outer = QVBoxLayout(panel)
+        outer.setContentsMargins(self.PAD, self.PAD, self.PAD, 8)
+        outer.setSpacing(0)
+
+        # 网格放进滚动区：条目多时只滚网格，底部创建按钮固定
+        scroll = QScrollArea(panel)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setFrameShape(QFrame.NoFrame)
+        install_fast_wheel(scroll)
+        scroll.setStyleSheet(
+            f"""
+            QScrollArea {{ background: transparent; border: none; }}
+            QScrollArea > QWidget > QWidget {{ background: transparent; }}
+            {get_unified_scrollbar_style(6)}
+            """
+        )
+        scroll.viewport().setStyleSheet("background: transparent;")
+
+        content = QWidget()
+        content.setStyleSheet("background: transparent;")
+        grid = QGridLayout(content)
+        grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(self.GAP)
         grid.setVerticalSpacing(self.GAP)
         cols = max(2, min(self.MAX_COLS, len(items)))
         for i, (icon, title, payload) in enumerate(items):
-            cell = QToolButton(panel)
+            cell = QToolButton(content)
             cell.setObjectName("pluginGridCell")
             cell.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
             cell.setText(title)
@@ -546,14 +574,30 @@ class _PluginGridMenu(RoundedMenu):
             cell.setCursor(Qt.PointingHandCursor)
             cell.clicked.connect(lambda _checked=False, p=payload: self._pick(p))
             grid.addWidget(cell, i // cols, i % cols)
+        scroll.setWidget(content)
+
+        rows = (len(items) + cols - 1) // cols
+        content_h = rows * self.CELL_H + max(0, rows - 1) * self.GAP
+        screen_h = QApplication.primaryScreen().availableGeometry().height()
+        max_h = max(
+            self.CELL_H * 2,
+            min(int(screen_h * self.MAX_HEIGHT_RATIO), self.MAX_HEIGHT_PX),
+        )
+        scroll.setFixedHeight(min(content_h, max_h))
+
         create = QPushButton("＋   创建自己的插件", panel)
         create.setObjectName("pluginGridCreate")
         create.setCursor(Qt.PointingHandCursor)
         create.setMinimumHeight(34)
         create.clicked.connect(self._create)
-        rows = (len(items) + cols - 1) // cols
-        grid.addWidget(create, rows, 0, 1, cols)
-        panel.setFixedWidth(cols * self.CELL_W + (cols - 1) * self.GAP + self.PAD * 2)
+        outer.addWidget(scroll)
+        outer.addWidget(create)
+
+        # 需要滚动时预留滚动条宽度（QSS 6px + 2px 容差），避免固定宽格子被挤压
+        scrollbar_w = 8 if content_h > max_h else 0
+        panel.setFixedWidth(
+            cols * self.CELL_W + (cols - 1) * self.GAP + self.PAD * 2 + scrollbar_w
+        )
         action = QWidgetAction(self)
         action.setDefaultWidget(panel)
         self.addAction(action)
@@ -1557,6 +1601,11 @@ class UIPluginRow(_SidebarRow):
         super().__init__(parent)
         self._title = title  # 存储标题，图标 tooltip 使用（侧边栏收起时只剩图标）
         self._plugin_name = plugin_name  # 存储插件名，主题刷新时重新获取图标
+        # 主题感知原始图标（get_icon 的 _ThemeIconEngine）。无 plugin_name 的
+        # 行（如「插件扩展」入口）不能从插件配置重取，靠这份 QIcon 在明暗
+        # 翻转时重新 pixmap 化——构造期 set_icon 已把 pixmap 固化进 QLabel，
+        # 不重取就会一直显示首帧主题颜色。
+        self._icon_source = icon
         self._card_id = card_id  # 存储卡片/窗口 ID，右键菜单定位用
         self._enable_position_menu = enable_position_menu  # 独立 sidebar 项无卡片方位概念，禁用右键菜单
         self._kind = kind  # "sidebar" | "card" | "window"（决定右键菜单构成）
@@ -1649,19 +1698,24 @@ class UIPluginRow(_SidebarRow):
         set_style_sheet_if_changed(self._icon_label, "background: transparent;")
         # 重新获取主题相关图标（浅/深色主题图标不同）——仅明暗模式确实翻转时
         _is_dark = isDarkTheme()
-        if self._plugin_name and getattr(self, "_icon_theme_is_dark", None) != _is_dark:
+        if getattr(self, "_icon_theme_is_dark", None) != _is_dark:
             self._icon_theme_is_dark = _is_dark
-            try:
-                from app.plugins.managers.plugin_manager import PluginManager
+            if self._plugin_name:
+                try:
+                    from app.plugins.managers.plugin_manager import PluginManager
 
-                pm = PluginManager.get_instance()
-                plugin = pm.get_plugin(self._plugin_name)
-                icon_config = getattr(plugin, "icon_config", None) if plugin else None
-                icon_path = icon_config.get("dark" if _is_dark else "light") if icon_config else None
-                if icon_path:
-                    self.set_icon(QIcon(str(icon_path)))
-            except Exception:
-                pass
+                    pm = PluginManager.get_instance()
+                    plugin = pm.get_plugin(self._plugin_name)
+                    icon_config = getattr(plugin, "icon_config", None) if plugin else None
+                    icon_path = icon_config.get("dark" if _is_dark else "light") if icon_config else None
+                    if icon_path:
+                        self.set_icon(QIcon(str(icon_path)))
+                except Exception:
+                    pass
+            elif self._icon_source is not None:
+                # 无插件名的入口行：重走一次 pixmap，让 _ThemeIconEngine 按
+                # 新主题取色（QIcon 缓存键含主题，不会拿到旧图）。
+                self.set_icon(self._icon_source)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -2554,30 +2608,43 @@ class TabPanel(QWidget):
         macOS 收起态采用独立的垂直 rail 节奏，图标分组之间保留明确呼吸区，
         让它和交通灯/标题栏形成两层导航结构。Windows/Linux 保持原布局节奏。
 
-        ★ 收起态有两件平台无关的事（不跟 mac 节奏走，所有平台都必须生效）：
-        1. 列表内容边距清零：展开态右侧留 6px 让位滚动条，窄条里这 6px 会把
+        ★ 收起态有三件平台无关的事（不跟 mac 节奏走，所有平台都必须生效）：
+        1. 内容整体右缩 4px：#tabFrame QSS 有 margin-left 4px、右侧没有对应
+           留白，不补偿时图标列相对窗口左缘的间距比相对面板右缘多 4px
+           （用户反馈「左边 pad 比右边多，是不是软件边框」——就是这 4px）。
+           主布局补同宽右内边距后，图标中心在可视区域内左右等距。
+        2. 列表内容边距清零：展开态右侧留 6px 让位滚动条，窄条里这 6px 会把
            会话图标整体推左 3px，与新建行/页签胶囊/Gitee 头像不同轴。
-        2. 垂直滚动条改为隐藏：AsNeeded 出现时 viewport 少 8px，会话图标
+        3. 垂直滚动条改为隐藏：AsNeeded 出现时 viewport 少 8px，会话图标
            偏移 4px（实测 56 宽：图标中心 23，面板中线 27.5）。收起态只剩
            图标，滚轮/触控板照常滚动，8px 滚动条在窄条里也没有拖拽价值。
         """
         self._scroll_area.setVerticalScrollBarPolicy(
             Qt.ScrollBarAlwaysOff if compact else Qt.ScrollBarAsNeeded
         )
+        # 收起态主布局右缩 4px，抵消 #tabFrame 左侧 4px QSS margin（见上 1）。
+        self.layout().setContentsMargins(0, 0, 4 if compact else 0, 0)
         self._list_layout.setContentsMargins(
             0, 1 if (compact and _IS_MAC) else 0, 0 if compact else 6, 0
         )
-        if not _IS_MAC:
-            return
-        self._list_layout.setSpacing(1)
         if compact:
-            self._top_bar.layout().setContentsMargins(0, 2, 0, 2)
-            # 6 而非 2：页签托盘底缘与插件区之间要有一道比组内 gap 更宽的
-            # 呼吸区，否则托盘看起来只是「第一行插件」加了背景。
-            self._system_plugin_layout.setContentsMargins(0, 6, 0, 2)
-        else:
+            # 左右归零：图标与页签托盘的居中由行自身 AlignHCenter 完成，
+            # 残余单边 margin 会让 42px 内容区里的图标再偏 1px。
+            self._top_bar.layout().setContentsMargins(0, 2 if _IS_MAC else 4, 0, 2)
+            # macOS 6 而非 2：页签托盘底缘与插件区之间要有一道比组内 gap
+            # 更宽的呼吸区，否则托盘看起来只是「第一行插件」加了背景。
+            self._system_plugin_layout.setContentsMargins(
+                0, 6 if _IS_MAC else 3, 0, 2 if _IS_MAC else 5
+            )
+        elif _IS_MAC:
             self._top_bar.layout().setContentsMargins(3, 2, 5, 1)
             self._system_plugin_layout.setContentsMargins(3, 2, 5, 2)
+        else:
+            # Windows/Linux 展开态恢复初始节奏（_setup_ui 的建值）
+            self._top_bar.layout().setContentsMargins(3, 4, 5, 2)
+            self._system_plugin_layout.setContentsMargins(3, 3, 5, 5)
+        if _IS_MAC:
+            self._list_layout.setSpacing(1)
 
     def _show_custom_plugin_menu(self):
         """自定义插件弹窗：网格展示全部条目 + 创建入口（侧栏右侧弹出）"""
@@ -2594,7 +2661,21 @@ class TabPanel(QWidget):
             self._on_create_plugin_clicked,
         )
         anchor = self._custom_plugin_row
-        pos = self.mapToGlobal(QPoint(self.width() + 6, anchor.mapTo(self, QPoint(0, 0)).y() - 8))
+        menu.adjustSize()
+        row_top = anchor.mapTo(self, QPoint(0, 0)).y()
+        pos = self.mapToGlobal(QPoint(self.width() + 6, row_top - 8))
+        screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
+        avail = screen.availableGeometry()
+        # 垂直定位：优先向下展开（弹窗顶部 = 按钮顶部 - 8）；下方空间不足时
+        # 改为向上展开（弹窗底部 = 按钮底部 + 8），始终贴住按钮。此前的做法
+        # 是「越界后整体上移到屏幕内」，条目多时弹窗会被推到屏幕中部，用户
+        # 感知为「弹窗始终居中」。水平仍夹紧屏幕，避免右侧溢出。
+        row_bottom = self.mapToGlobal(QPoint(0, row_top + anchor.height())).y()
+        if pos.y() + menu.height() > avail.bottom() - 6:
+            up_y = row_bottom + 8 - menu.height()
+            pos.setY(up_y if up_y >= avail.top() + 6 else avail.top() + 6)
+        pos.setX(min(pos.x(), avail.right() - menu.width() - 6))
+        pos.setX(max(avail.left() + 6, pos.x()))
         menu.exec_(pos)
         menu.deleteLater()
 

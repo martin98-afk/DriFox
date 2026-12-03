@@ -852,8 +852,11 @@ class GiteeAccountRow(QFrame):
         self._name_label.setVisible(not avatar_only)
         # 仅头像形态左右 margin 按 rail 宽对称，头像水平居中：mac 收起宽 52
         # （头像 40 + 6×2），Windows 46（36 + 5×2）。
+        # ★ tab_panel 收起态主布局右缩 4px（补偿 #tabFrame 左侧 QSS margin），
+        #   可用宽按 rail - 4 算；否则 36 + 5×2 = 46 的行最小宽会超出 42 内容区。
         if avatar_only:
-            pad = max(5, (self._rail_wide() - self._desired_avatar_size()) // 2)
+            content_w = self._rail_wide() - 4
+            pad = max(3, (content_w - self._desired_avatar_size()) // 2)
             self.layout().setContentsMargins(pad, 6, pad, 0)
         else:
             self.layout().setContentsMargins(6, 6, 6, 0)

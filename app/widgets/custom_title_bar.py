@@ -130,9 +130,29 @@ class _WindowButton(QPushButton):
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.NoFocus)
         self.setAutoDefault(False)
+        self._icon_name = icon_name
+        self._hover_icon = None
         self.setIcon(get_icon(icon_name))
         self.setToolTip(label)
         self.setAccessibleName(label)
+
+    def set_hover_icon(self, icon) -> None:
+        """红底 hover 时需要白色图标（浅色主题的 #333 在红底上看不见）。"""
+        self._hover_icon = icon
+
+    def _set_icon_name(self, icon_name) -> None:
+        self._icon_name = icon_name
+        self.setIcon(get_icon(icon_name))
+
+    def enterEvent(self, event):
+        if self._hover_icon is not None:
+            self.setIcon(self._hover_icon)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        if self._hover_icon is not None:
+            self.setIcon(get_icon(self._icon_name))
+        super().leaveEvent(event)
 
     def hitButton(self, pos):
         # QSS 留白只缩小悬停底色，边缘仍可点击。
@@ -143,7 +163,7 @@ class MaximizeButton(_WindowButton):
     def setMaxState(self, isMax: bool) -> None:
         """TitleBarBase 在窗口状态变化时调用。"""
         label = "还原" if isMax else "最大化"
-        self.setIcon(get_icon("窗体-向下还原" if isMax else "窗体-最大化"))
+        self._set_icon_name("窗体-向下还原" if isMax else "窗体-最大化")
         self.setAccessibleName(label)
         self.setToolTip(label)
 
@@ -1380,6 +1400,8 @@ class CustomTitleBar(TitleBarBase):
         self.maxBtn = MaximizeButton("窗体-最大化", "最大化", self)
         self.maxBtn.setMaxState(self.window().isMaximized())
         self.closeBtn = _WindowButton("窗体-关闭", "关闭", self)
+        # 红底 hover 必须配白色图标：浅色主题的 #333 变体在红底上几乎看不见。
+        self.closeBtn.set_hover_icon(QIcon(":/icons/窗体-关闭.svg"))
 
         for btn in old:
             btn.hide()
@@ -1902,8 +1924,17 @@ class CustomTitleBar(TitleBarBase):
             self._page_menu_btn.setStyleSheet(icon_button_style)
         # 36×38 的命中区域内绘制 30×28 的圆角底，与侧栏开关对齐。
         window_button_style = icon_button_style + "QPushButton { margin: 5px 3px; }"
-        for button in (self.minBtn, self.maxBtn, self.closeBtn):
+        for button in (self.minBtn, self.maxBtn):
             button.setStyleSheet(window_button_style)
+        # 关闭按钮保留 Windows 习惯：hover 系统红 + pressed 浅红（与主题无关）。
+        # 追加后再声明 hover/pressed 覆盖 icon_button_style 的通用灰底。
+        self.closeBtn.setStyleSheet(
+            window_button_style
+            + """
+        QPushButton:hover { background: #E81123; }
+        QPushButton:pressed { background: #F1707A; }
+        """
+        )
         # 精简模式标题样式随主题刷新
         if self._minimal:
             self._apply_plugin_title_style()

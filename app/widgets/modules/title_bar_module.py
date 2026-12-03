@@ -213,6 +213,8 @@ class SessionBar(QWidget):
         frame = self._chat_frame
         panel = QRect()
         radius = 0
+        # 非 None 时只约束 surface（标题行）：窗口按钮左界。backdrop 不受影响。
+        surface_right_limit = None
         if frame is not None:
             inset = int(frame._panel_border)
             panel = QRect(frame.mapToGlobal(QPoint()), frame.size()).adjusted(inset, inset, -inset, -inset)
@@ -230,8 +232,12 @@ class SessionBar(QWidget):
                 elif bar is not None:
                     available_right = bar.mapToGlobal(QPoint()).x() - 1
                 else:
-                    available_right = bounds.right()
-                bounds.setRight(max(bounds.left(), min(bounds.right(), available_right)))
+                    available_right = None
+                # ★ 只约束 surface，不动 bounds：backdrop 的渐变必须继续铺到
+                #   窗口按钮下方（右界取 panel.right()），否则标题栏右端缺一条
+                #   渐变（有回归测试拿像素卡这一点）。此前把限制写在 bounds 上，
+                #   又在下面被 panel.right() 冲掉，运气好等于没生效；现在显式分离。
+                surface_right_limit = available_right
                 radius = max(0, frame._panel_radius - inset)
         origin = bounds.topLeft()
         self.setGeometry(0, origin.y() - area_origin.y(), viewport.geometry().right() + 1, height)
@@ -272,7 +278,12 @@ class SessionBar(QWidget):
         safe_right = self._mac_sidebar_button_right()
         if safe_right:
             surface_bounds.setLeft(max(surface_bounds.left(), safe_right))
-        surface_bounds.setRight(bounds.right())
+        if surface_right_limit is None:
+            surface_bounds.setRight(bounds.right())
+        else:
+            # 「更多」以右止于右上角按钮组左界：否则铺到窗口最右，正好画在
+            # 关闭按钮上（实测 Windows surface 右缘 1099 vs 应止于 961）。
+            surface_bounds.setRight(max(surface_bounds.left(), min(bounds.right(), surface_right_limit)))
         surface_resized = self.surface.size() != surface_bounds.size()
         self.surface.setGeometry(surface_bounds.translated(drag_offset))
         self.title_row.setGeometry(self.surface.rect())
