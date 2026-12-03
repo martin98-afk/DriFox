@@ -850,20 +850,32 @@ class GiteeAccountRow(QFrame):
         self._avatar_only = avatar_only
         self._settings_btn.setVisible(not avatar_only)
         self._name_label.setVisible(not avatar_only)
-        # 仅头像形态左右 margin 对称（5px）：46px 窄条下头像放大后不贴边、水平居中
-        # 上下边距与展开态同规则：top 6 / bottom 0（底距由 #tabFrame padding 统一给 6）
-        self.layout().setContentsMargins(5, 6, 5, 0) if avatar_only else self.layout().setContentsMargins(
-            6, 6, 6, 0
-        )
+        # 仅头像形态左右 margin 按 rail 宽对称，头像水平居中：mac 收起宽 56
+        # （头像 40 + 8×2），Windows 46（36 + 5×2）。
+        if avatar_only:
+            pad = max(5, (self._rail_wide() - self._desired_avatar_size()) // 2)
+            self.layout().setContentsMargins(pad, 6, pad, 0)
+        else:
+            self.layout().setContentsMargins(6, 6, 6, 0)
         self._avatar.set_size(self._desired_avatar_size())
 
+    @staticmethod
+    def _rail_wide() -> int:
+        """侧栏收起态内容宽（与 tab_manager_window._COLLAPSED_PANEL_WIDTH 同口径）"""
+        import platform
+
+        return 56 if platform.system() == "Darwin" else 46
+
     def _desired_avatar_size(self) -> int:
-        """头像尺寸：展开态跟随字号档放大；折叠窄条 clamp 到 36（46 - 对称 margin 10）
+        """头像尺寸：展开态跟随字号档放大；折叠窄条按 rail 宽 clamp
 
         真实头像可读性高，展开基准从 26 提到 32（用户要求）。
+        收起态留左右各 5px（mac 8px）呼吸区，上限 40。
         """
         base = scale_font_size(32)
-        return min(base, 36) if self._avatar_only else base
+        if not self._avatar_only:
+            return base
+        return min(scale_font_size(40), self._rail_wide() - 10)
 
     def refresh_style(self):
         """主题或字号变化后重建头像、尺寸和样式。"""

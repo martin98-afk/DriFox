@@ -38,7 +38,16 @@ from PyQt5.QtWidgets import QApplication, QHBoxLayout, QLabel, QMenu, QPushButto
 from loguru import logger
 from qframelesswindow.titlebar import TitleBarBase
 
-from app.utils.design_tokens import Animations, Colors, font_size_css, readable_text_on, scale_font_size
+from app.utils.design_tokens import (
+    Animations,
+    Colors,
+    font_size_css,
+    get_icon_button_style,
+    get_popup_menu_style,
+    readable_text_on,
+    scale_font_size,
+    scale_icon_size,
+)
 from app.utils.main_thread_watchdog import resume_reporting, suspend_reporting
 from app.utils.utils import get_font_family_css, get_icon
 
@@ -571,8 +580,7 @@ class _PageMenu(QMenu):
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setMinimumWidth(168)
         self.setStyleSheet(f"""
-            QMenu {{ background: {Colors.CARD_BG.format(alpha=255)}; border: 1px solid {Colors.BORDER};
-                    border-radius: 10px; padding: 5px; }}
+            {get_popup_menu_style(min_width=168)}
             QWidget#pageRow {{ background: transparent; border-radius: 6px; }}
             QWidget#pageRow:hover, QMenu::item:selected {{ background: {Colors.TAB_HOVER_BG}; }}
             QWidget#pageRow[current="true"] {{ background: {Colors.TAB_ACTIVE_BG}; }}
@@ -940,6 +948,7 @@ class CustomTitleBar(TitleBarBase):
         # 是浅蓝描边，见 2026-11-15 反馈），标题栏控件不需要键盘焦点。
         self._sidebar_btn.setFocusPolicy(Qt.NoFocus)
         self._sidebar_btn.setAttribute(Qt.WA_Hover, True)
+        self._sidebar_btn.setMouseTracking(True)
         self._sidebar_btn.installEventFilter(self)
 
         # ── 右区：工作台浮层开关（右侧边栏图标，位于最小化按钮左侧）──
@@ -953,7 +962,11 @@ class CustomTitleBar(TitleBarBase):
         self._workbench_btn.clicked.connect(self.workbench_toggle_requested.emit)
         self._workbench_btn.setFocusPolicy(Qt.NoFocus)  # 同上，避免点击后残留焦点框
         self._workbench_btn.setAttribute(Qt.WA_Hover, True)
+        self._workbench_btn.setMouseTracking(True)
         self._workbench_btn.installEventFilter(self)
+        self.setMouseTracking(True)
+        self._sidebar_hovered = False
+        self._workbench_hovered = False
 
 
         # ── 中央区：tab 容器 ──
@@ -1002,8 +1015,8 @@ class CustomTitleBar(TitleBarBase):
         layout.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
         if self.sidebar_pages:
             # 系统控件固定在右上角，左侧空白保留原生拖动与双击热区。
-            # mac：折叠钮挂在系统交通灯右侧（标题栏铺满整宽，见
-            # TabManagerWindow._sync_window_controls_geometry）；其余平台按钮随左栏挂载
+            # macOS 的侧栏开关位于交通灯右侧，和 Codex 的垂直 rail 保持同一套
+            # 窗口层级。侧栏本身只承载导航图标，避免按钮在收起/展开时跳位。
             layout.setContentsMargins(self.MAC_TRAFFIC_LIGHT_PAD if self._is_mac else 0, 0, 0, 0)
             if self._is_mac:
                 layout.addWidget(self._sidebar_btn, 0, Qt.AlignVCenter)
@@ -1015,8 +1028,8 @@ class CustomTitleBar(TitleBarBase):
             self._tab_layout.addStretch()
             self._page_menu_btn = QPushButton(self._tab_container)
             self._page_menu_btn.setIcon(get_icon("更多"))
-            self._page_menu_btn.setFixedSize(28, 28)
-            self._page_menu_btn.setIconSize(QSize(16, 16))
+            self._page_menu_btn.setFixedSize(24, 24)
+            self._page_menu_btn.setIconSize(QSize(scale_icon_size(16), scale_icon_size(16)))
             self._page_menu_btn.setCursor(Qt.PointingHandCursor)
             self._page_menu_btn.setAccessibleName("切换页面")
             self._page_menu_btn.setToolTip("切换页面")
@@ -1088,7 +1101,11 @@ class CustomTitleBar(TitleBarBase):
 
     def _emit_sidebar_hover(self, on: bool) -> None:
         """侧栏开关按钮 hover 状态变化：True=进入 False=离开"""
-        self.sidebar_hover_changed.emit(bool(on))
+        on = bool(on)
+        if self._sidebar_hovered == on:
+            return
+        self._sidebar_hovered = on
+        self.sidebar_hover_changed.emit(on)
 
     def set_workbench_expanded(self, expanded: bool) -> None:
         action = "收起当前会话的工作台" if expanded else "展开当前会话的工作台"
@@ -1097,7 +1114,28 @@ class CustomTitleBar(TitleBarBase):
 
     def _emit_workbench_hover(self, on: bool) -> None:
         """工作台开关按钮 hover 状态变化：True=进入 False=离开"""
-        self.workbench_hover_changed.emit(bool(on))
+        on = bool(on)
+        if self._workbench_hovered == on:
+            return
+        self._workbench_hovered = on
+        self.workbench_hover_changed.emit(on)
+
+    def _sync_action_hover(self) -> None:
+        """按屏幕光标位置补算功能按钮 hover，修复 macOS 丢失 enter/leave。"""
+        cursor = QCursor.pos()
+        for button, emit in (
+            (self._sidebar_btn, self._emit_sidebar_hover),
+            (self._workbench_btn, self._emit_workbench_hover),
+        ):
+            emit(button.isVisible() and button.rect().contains(button.mapFromGlobal(cursor)))
+
+    def mouseMoveEvent(self, event) -> None:
+        self._sync_action_hover()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._sync_action_hover()
+        super().leaveEvent(event)
 
     def eventFilter(self, obj, event) -> bool:
         """拦截侧栏/工作台按钮的 HoverEnter/Leave，转为信号发出
@@ -1111,6 +1149,8 @@ class CustomTitleBar(TitleBarBase):
                 self._emit_sidebar_hover(True)
             elif t == QEvent.HoverLeave:
                 self._emit_sidebar_hover(False)
+            elif t == QEvent.MouseMove:
+                self._sync_action_hover()
         elif obj is getattr(self, "_tab_container", None):
             if self.sidebar_pages and t == QEvent.Resize and event.size().width() != event.oldSize().width():
                 self._fit_sidebar_pages()
@@ -1122,6 +1162,8 @@ class CustomTitleBar(TitleBarBase):
                 self._emit_workbench_hover(True)
             elif t == QEvent.HoverLeave:
                 self._emit_workbench_hover(False)
+            elif t == QEvent.MouseMove:
+                self._sync_action_hover()
         return super().eventFilter(obj, event)
 
     # ── 布局 ──
@@ -1404,8 +1446,11 @@ class CustomTitleBar(TitleBarBase):
 
     def mount_sidebar_pages(self, panel):
         # 窗口操作与页面导航各占一行，46px 窄栏也能同时保留两个入口。
-        # mac：折叠钮已在标题栏最左，空行不再占用侧栏高度。
-        if not self._is_mac:
+        # macOS 采用 Codex 式垂直 rail：交通灯和折叠开关在标题栏，侧栏第一行
+        # 直接从导航页签开始，避免 rail 顶部出现重复的控制行。
+        if self._is_mac:
+            panel.layout().insertWidget(0, self._tab_container)
+        else:
             controls = QWidget(panel)
             controls.setFixedHeight(self.HEIGHT)
             layout = QHBoxLayout(controls)
@@ -1415,8 +1460,6 @@ class CustomTitleBar(TitleBarBase):
             self._sidebar_btn.show()
             panel.layout().insertWidget(0, controls)
             panel.layout().insertWidget(1, self._tab_container)
-        else:
-            panel.layout().insertWidget(0, self._tab_container)
         self._tab_container.setVisible(bool(self._tabs))
 
     def _fit_sidebar_pages(self):
@@ -1440,14 +1483,25 @@ class CustomTitleBar(TitleBarBase):
             show_menu = len(pages) > len(visible) or any(btn._closable for btn in pages)
             if layout.direction() != QHBoxLayout.TopToBottom:
                 layout.setDirection(QHBoxLayout.TopToBottom)
-                layout.setContentsMargins(4, 3, 0, 3)
-                layout.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+                # 左右 0 + AlignHCenter：30px 页签按钮居中于 rail 中线，
+                # 与插件行/新建行同一图标轴；左 4 会让整列偏左。
+                # 上下 4：与插件区 spacing 4 同拍，页签组不会比下方行疏。
+                layout.setContentsMargins(0, 4, 0, 4)
+                layout.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
+            # 容器 minimumSizeHint 由一排固定宽按钮撑出（> rail 宽），必须先
+            # 放开最小宽，layout 才能把容器压到 rail 内容宽，否则整排页签
+            # 绘制溢出到右侧内容区上。
+            if self._tab_container.minimumWidth() != 0:
+                self._tab_container.setMinimumWidth(0)
             for btn in pages:
                 btn.setFixedWidth(30)
                 btn.setVisible(btn in visible)
             self._page_menu_btn.setVisible(show_menu)
-            self._tab_container.setFixedHeight(6 + len(visible) * active.height() + show_menu * menu_width)
             layout.activate()
+            # 高度按布局实测：行高由按钮 sizeHint / QSS padding 决定，旧公式
+            # 用 active.height()+menu_width 估算，与实际布局差一截，会在页签组
+            # 底部留出一条空隙（折叠 rail 里尤其明显）。
+            self._tab_container.setFixedHeight(self._tab_layout.sizeHint().height())
             return
 
         if layout.direction() != QHBoxLayout.LeftToRight:
@@ -1628,11 +1682,7 @@ class CustomTitleBar(TitleBarBase):
         self._tab_container.setStyleSheet(
             "QWidget#titlebarTabSegment { background: transparent; border: none; }"
         )
-        icon_button_style = (
-            "QPushButton { background: transparent; border: none; border-radius: 6px;"
-            " padding: 3px; outline: none; }"
-            f"QPushButton:hover {{ background: {Colors.TAB_HOVER_BG}; }}"
-        )
+        icon_button_style = get_icon_button_style()
         self._sidebar_btn.setStyleSheet(icon_button_style)
         self._workbench_btn.setStyleSheet(icon_button_style)
         if self.sidebar_pages:

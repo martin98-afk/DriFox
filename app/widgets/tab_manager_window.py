@@ -162,9 +162,12 @@ _AUTO_EXPAND_GROWTH = 80  # 自动展开的窗口增长门槛（原 200 过苛�
 # 「常规展开宽度 + 该值」就不算挤压，侧边栏必须保持展开。
 _MIN_CHAT_WIDTH = 400
 
-# ── 侧边栏收起态宽度（px，content 宽；frame = 该值 + 14 = 60）──
+# ── 侧边栏收起态宽度（px，content 宽；frame = 该值 + _FRAME_PADDING_X）──
 # 仅容纳图标条的宽度（TabPanel._collapsed_min_width 同源引用）。
-_COLLAPSED_PANEL_WIDTH = 46
+# macOS 取 56：44~46 宽时图标行外框（26px 状态环）几乎贴边，图标列的
+# 呼吸区不对称；56 让各行走「控件居中」时左右各留 15px。Windows/Linux
+# 维持 46（另一平台的手感已调定，不随本项变动）。
+_COLLAPSED_PANEL_WIDTH = 56 if platform.system() == "Darwin" else 46
 
 # ── 侧边栏卡片态编排基准宽（px，content 宽）──
 # 无卡片时手动拖拽已不设上限（见 _PANEL_WIDTH_UNBOUNDED）；本常量仅作
@@ -784,6 +787,18 @@ class _ThemedPanel(QFrame):
         self._panel_radius = radius
         self._panel_bg_alpha = bg_alpha
         self._panel_border = border
+        # 折叠 rail：绘制区顶部让出标题栏高度。mac 的交通灯（右缘约 72px）
+        # 比收起宽（56）更宽，rail 若画到窗口顶边，第三个灯会跨在面板缝上；
+        # 让出后顶部 38px 归标题栏底色，rail 变成从带下方开始的圆角卡片。
+        self._clip_top = 0
+
+    def set_clip_top(self, px: int) -> None:
+        """设置绘制区顶部裁切（0=整块圆角矩形，>0=从该 y 起画）"""
+        px = max(0, int(px))
+        if self._clip_top == px:
+            return
+        self._clip_top = px
+        self.update()
 
     def refresh_style(self) -> None:
         """主题切换入口：只重绘（不碰 QSS，零 repolish）"""
@@ -798,6 +813,8 @@ class _ThemedPanel(QFrame):
         painter = QPainter(self)
         background = _rgba_to_qcolor(Colors.CARD_BG.format(alpha=self._panel_bg_alpha))
         bounds = self.rect()
+        if self._clip_top:
+            bounds.setTop(self._clip_top)
         inset = self._panel_radius + 2
         if bounds.adjusted(2, inset, -2, -inset).contains(event.rect()):
             # Qt 的系统裁剪已限制到脏区。滚动只露出内区时可跳过圆角和描边。
@@ -3175,6 +3192,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._sidebar_splitter.setHandleWidth(4)
         self._sidebar_splitter.setChildrenCollapsible(False)
         tab_frame_layout.addWidget(self._sidebar_splitter)
+        # mac 折叠 rail 的绘制起点随 frame 宽度切换（见 _sync_rail_clip）：
+        # 折叠动画/拖拽/启动恢复/卡片展开都会改变 frame 宽，用 Resize 统一收口。
+        self._tab_frame.installEventFilter(self)
 
         # 右侧内容区
         # perf: (#25) DeferredPaintStack：切页首绘推迟下一拍合并（paint 61.8ms 实测），
@@ -6935,6 +6955,27 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         width = min(self.width(), tb.window_controls.sizeHint().width()) if hasattr(tb, "window_controls") else tb.width()
         tb.setGeometry(self.width() - width, 0, width, tb.height())
 
+    def _sync_rail_clip(self) -> None:
+        """mac 折叠 rail：#tabFrame 绘制区顶部让出标题栏高度
+
+        交通灯右缘约 72px，比收起宽（56）更宽；rail 若画到窗口顶边，第三个
+        灯会跨在面板缝上。让出后顶部 38px 归窗口底色，rail 成为从标题带
+        下方开始的圆角卡片。
+
+        判据用 #tabFrame 实际宽度：折叠动画/拖拽/启动恢复/卡片展开最终都
+        收敛到这一处几何，卡片态 frame 已被加宽故自然不裁。
+        """
+        if not _IS_MAC:
+            return
+        frame = getattr(self, "_tab_frame", None)
+        panel = getattr(self, "_tab_panel", None)
+        if frame is None or panel is None:
+            return
+        rail_w = panel._collapsed_min_width + _FRAME_PADDING_X
+        is_rail = frame.width() <= rail_w + 4 and not self._left_card_area_active()
+        tb = getattr(self, "titleBar", None)
+        frame.set_clip_top(tb.height() if (is_rail and tb is not None) else 0)
+
     def _ensure_native_window_styles(self) -> None:
         """补全无边框窗口丢失的原生能力（边缘 resize + Aero Snap）
 
@@ -7335,6 +7376,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             getattr(self, "_chat_frame", None), getattr(self, "_workbench_frame", None)
         ):
             self._sync_window_controls_geometry()
+        # 左栏 frame 宽度变化 → 重算折叠 rail 的绘制起点
+        if obj is getattr(self, "_tab_frame", None) and event.type() == QEvent.Resize:
+            self._sync_rail_clip()
         # ── 右侧工作台浮层 hover 转发 ──
         # 浮层自身 WA_Hover 触发 HoverEnter/Leave，但不开信号；
         # 这里透传给控制器，让它在「光标停在浮层」时取消缓收计时。

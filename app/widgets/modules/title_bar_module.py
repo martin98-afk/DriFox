@@ -179,6 +179,28 @@ class SessionBar(QWidget):
             return 0
         return max(0, self.y() + self.height() - self._scroll_area.viewport().y())
 
+    def _mac_sidebar_button_right(self) -> int:
+        """mac 侧栏折叠按钮右缘 + 8（全局 x）；非 mac 或取不到按钮返回 0。
+
+        ★ self.window() 在对话页里可能是 OpenAIChatToolWindow（对话页自身是
+        顶层窗），它没有 titleBar —— 这类场景回落到主窗单例，否则让位整段
+        静默失效，项目头像直接压在 rail 与折叠按钮上（实测）。
+        """
+        bar = getattr(self.window(), "titleBar", None)
+        if bar is None:
+            try:
+                from app.widgets.tab_manager_window import TabManagerWindow
+
+                bar = getattr(TabManagerWindow.get_instance(), "titleBar", None)
+            except Exception:  # noqa: BLE001 — 循环导入/单例未建时静默跳过
+                bar = None
+        if not getattr(bar, "_is_mac", False):
+            return 0
+        button = getattr(bar, "_sidebar_btn", None)
+        if button is None or button.isHidden() or not button.isVisibleTo(bar):
+            return 0
+        return button.mapToGlobal(button.rect().topRight()).x() + 8
+
     def _sync_geometry(self, drag_offset: QPoint = QPoint(), *, defer_masks=False) -> None:
         viewport = self._scroll_area.viewport()
         height = min(self.sizeHint().height(), self._scroll_area.height())
@@ -209,16 +231,16 @@ class SessionBar(QWidget):
         origin = bounds.topLeft()
         self.setGeometry(0, origin.y() - area_origin.y(), viewport.geometry().right() + 1, height)
         bounds.setHeight(self.height())
-        surface_rect = bounds.translated(drag_offset)
-        surface_resized = self.surface.size() != surface_rect.size()
-        self.surface.setGeometry(surface_rect)
-        self.title_row.setGeometry(self.surface.rect())
         if self._controls is not None:
             bar = self.window().titleBar
             wc = getattr(bar, "window_controls", None)
             if wc is not None:
                 size = wc.sizeHint()
-                origin = bar.mapToGlobal(QPoint(bar.width() - size.width(), 0))
+                # ★ 组高只有按钮高（28），贴 y=0 会让工作台开关中心停在 14，
+                #   而会话标题行的 ⋯ 中心在 24，同一标题栏上错开 10px。
+                #   按标题栏高度垂直居中，两者与交通灯落在同一条中线。
+                top = max(0, (bar.height() - size.height()) // 2)
+                origin = bar.mapToGlobal(QPoint(bar.width() - size.width(), top))
             else:
                 size = bar.size()
                 origin = bar.mapToGlobal(QPoint())
@@ -226,11 +248,26 @@ class SessionBar(QWidget):
         area_bottom = area_origin.y() + self._scroll_area.height() - 1
         bounds.setBottom(min(bounds.bottom() + self._backdrop.TAIL_HEIGHT, area_bottom))
         if not panel.isEmpty():
-            bounds.setLeft(panel.left())
+            left = panel.left()
+            bounds.setLeft(left)
             bounds.setRight(panel.right())
             if radius:
                 bounds.setTop(panel.top())
             bounds = bounds.intersected(panel)
+        # ★ 两套几何，别合并：
+        #   - backdrop（渐变底）铺满内容区，左界取 panel.left()，不随按钮让位；
+        #   - surface（承载项目 avatar / 分支 / 标题）单独让到 mac 侧栏按钮右侧。
+        #   此前两者共用一份 bounds，让位只落在 backdrop 上（surface 在让位前
+        #   就已 setGeometry），表现为「渐变让了、项目 icon 还压在按钮上」。
+        surface_bounds = QRect(bounds)
+        surface_bounds.setHeight(self.height())
+        safe_right = self._mac_sidebar_button_right()
+        if safe_right:
+            surface_bounds.setLeft(max(surface_bounds.left(), safe_right))
+        surface_bounds.setRight(bounds.right())
+        surface_resized = self.surface.size() != surface_bounds.size()
+        self.surface.setGeometry(surface_bounds.translated(drag_offset))
+        self.title_row.setGeometry(self.surface.rect())
         if self._backdrop.top_radius != radius:
             self._backdrop.top_radius = radius
             self._backdrop.update()
@@ -665,7 +702,12 @@ class TitleBarModule(UIModule):
 
         # 标题栏右侧：当前对话操作
         right_layout = QHBoxLayout()
-        right_layout.setContentsMargins(0, 0, 0, 0)
+        # mac：标题行（surface）整体比标题栏下移了一个面板内边距，⋯ 若在
+        # 行内垂直居中会落在中心 24，与右上工作台开关（中心 19）错开。
+        # 底部留 10px 把可用高度压到按钮高，AlignVCenter 即顶到行首，中心回到 19。
+        import sys as _sys
+
+        right_layout.setContentsMargins(0, 0, 0, 10 if _sys.platform == "darwin" else 0)
         right_layout.setSpacing(2)
         right_layout.setAlignment(Qt.AlignVCenter)
 
