@@ -577,21 +577,30 @@ class TestTitlebarTabSlot:
                 assert bar.isAncestorOf(toggle)
                 assert panel.layout().itemAt(0).widget() is row
             else:
-                assert panel.layout().itemAt(0).widget().isAncestorOf(toggle)
-                assert panel.layout().itemAt(1).widget() is row
+                # win/linux：折叠钮并入页签托盘首格，侧栏只有托盘一行
+                assert row.isAncestorOf(toggle)
+                assert panel.layout().itemAt(0).widget() is row
             if panel._collapsed:
                 toggle.click()
             qtbot.waitUntil(lambda: panel.width() >= panel._auto_expand_width and not panel._animating)
             pos = toggle.mapTo(tm, QPoint())
-            assert pos.y() < row.mapTo(tm, QPoint()).y()
             if sys.platform == "darwin":
                 # mac：折叠钮在标题栏内、系统交通灯右侧
+                assert pos.y() < row.mapTo(tm, QPoint()).y()
                 assert pos.x() == bar.MAC_TRAFFIC_LIGHT_PAD
             else:
-                assert pos.x() < 20
+                # win/linux 展开态：同在一行，开关落在「对话」左侧
+                row_top = row.mapTo(tm, QPoint()).y()
+                assert abs(
+                    (pos.y() + toggle.height() // 2) - (row_top + row.height() // 2)
+                ) <= 1
+                assert pos.x() < bar._tabs[CHAT_TAB_ID].mapTo(tm, QPoint()).x()
             toggle.click()
             qtbot.waitUntil(lambda: panel.width() == panel._collapsed_min_width)
-            assert toggle.isVisible() and toggle.mapTo(tm, QPoint()) == pos
+            if sys.platform != "darwin":
+                # win/linux 折叠态：开关独占 rail 首行，位于所有页签之上
+                assert toggle.isVisible()
+                assert toggle.mapTo(tm, QPoint()).y() < bar._tabs[CHAT_TAB_ID].mapTo(tm, QPoint()).y()
             toggle.click()
             qtbot.waitUntil(lambda: panel.width() >= panel._auto_expand_width and not panel._animating)
             assert toggle.mapTo(tm, QPoint()) == pos

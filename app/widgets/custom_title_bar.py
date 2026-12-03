@@ -1226,7 +1226,9 @@ class CustomTitleBar(TitleBarBase):
             self._page_menu_btn.clicked.connect(self._show_page_menu)
             self._tab_layout.addWidget(self._page_menu_btn)
             if not self._is_mac:
-                self._sidebar_btn.hide()  # 随左栏挂载，在折叠和展开时保持同一位置
+                # 随左栏挂载（mount_sidebar_pages 把它塞进页签托盘首格）：
+                # 构造期先隐藏，避免未入布局时浮在标题栏左上角。
+                self._sidebar_btn.hide()
         else:
             layout.addWidget(self._sidebar_btn)
             layout.addWidget(self._left_balance)
@@ -1649,21 +1651,18 @@ class CustomTitleBar(TitleBarBase):
             self._indicator_ctl.move_to(target, animate=animate)
 
     def mount_sidebar_pages(self, panel):
-        # 窗口操作与页面导航各占一行，46px 窄栏也能同时保留两个入口。
         # macOS 采用 Codex 式垂直 rail：交通灯和折叠开关在标题栏，侧栏第一行
         # 直接从导航页签开始，避免 rail 顶部出现重复的控制行。
         if self._is_mac:
             panel.layout().insertWidget(0, self._tab_container)
         else:
-            controls = QWidget(panel)
-            controls.setFixedHeight(self.HEIGHT)
-            layout = QHBoxLayout(controls)
-            layout.setContentsMargins(4, 0, 0, 0)
-            layout.addWidget(self._sidebar_btn)
-            layout.addStretch()
+            # Windows / Linux：折叠开关并入页签托盘首格（「对话」左侧 /
+            # rail 首行），不再自占一行——顶部少一条空带，按钮与页签同轴。
+            # 托盘自绘的圆角底板随之把开关和页签包成一组。
+            self._sidebar_btn.setParent(self._tab_container)
+            self._tab_layout.insertWidget(0, self._sidebar_btn, 0, Qt.AlignVCenter)
             self._sidebar_btn.show()
-            panel.layout().insertWidget(0, controls)
-            panel.layout().insertWidget(1, self._tab_container)
+            panel.layout().insertWidget(0, self._tab_container)
         self._tab_container.setVisible(bool(self._tabs))
 
     def _set_tab_tail_spacer(self, on: bool) -> None:
@@ -1686,6 +1685,11 @@ class CustomTitleBar(TitleBarBase):
         if active is None:
             return
         width = self._tab_container.width() - 6
+        # 折叠开关（仅 win/linux 入托盘首格）：给页签的宽度要扣掉它
+        rail_btn_w = 0
+        if not self._is_mac and not self._sidebar_btn.isHidden():
+            rail_btn_w = self._sidebar_btn.width()
+        width -= rail_btn_w
         # 用固定最小宽而不是按钮当前宽：「更多」在展开态会撑满行尾，
         # 拿它当前宽度做阈值会让侧栏一折叠就判成紧凑态、反复自激。
         compact = width - 24 < 50
@@ -1714,6 +1718,10 @@ class CustomTitleBar(TitleBarBase):
             if self._tab_container.minimumWidth() != 0:
                 self._tab_container.setMinimumWidth(0)
             self._set_tab_tail_spacer(False)
+            if not self._is_mac and not self._sidebar_btn.isHidden():
+                # 折叠 rail：开关与页签同宽同轴，独占第一行
+                self._sidebar_btn.setFixedWidth(30)
+                layout.setAlignment(self._sidebar_btn, Qt.AlignHCenter)
             for btn in pages:
                 btn.setFixedWidth(30)
                 btn.setVisible(btn in visible)
@@ -1741,6 +1749,9 @@ class CustomTitleBar(TitleBarBase):
         self._page_menu_btn.setFixedWidth(24)
         self._page_menu_btn.show()
         layout.setAlignment(self._page_menu_btn, Qt.Alignment())
+        if not self._is_mac and not self._sidebar_btn.isHidden():
+            self._sidebar_btn.setFixedWidth(30)
+            layout.setAlignment(self._sidebar_btn, Qt.AlignVCenter)
         active_width = min(active.sizeHint().width(), max(0, width - 24))
         room = width - 24 - active_width
         for btn in self._tabs.values():
