@@ -29,7 +29,7 @@ _CREATE_SCHEMA = {
                 },
                 "model": {
                     "type": "string",
-                    "description": "模型，格式 provider/id（如 dashscope/qwen-max）。留空跟随主代理。",
+                    "description": "模型，格式 provider/id（如 dashscope/qwen-max）。留空跟随插件设定的「子代理默认模型」。",
                 },
                 "permission": {
                     "type": "string",
@@ -90,7 +90,7 @@ def _create_impl(tool_ctx, **kwargs) -> ToolResult:
         content=(
             f"已创建子代理 {sa.id}（{sa.name}）。\n"
             f"- 人格：{sa.yuan}\n"
-            f"- 模型：{sa.model or '跟随主代理'}\n"
+            f"- 模型：{sa.model or '跟随子代理默认模型'}\n"
             f"- 描述：{sa.description}\n"
             "用 subagent(agent=\"" + sa.id + "\", task=\"...\") 派发任务；"
             "用户可在助手中心「子代理」页改头像与权限。"

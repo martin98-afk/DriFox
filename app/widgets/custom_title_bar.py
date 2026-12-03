@@ -1699,9 +1699,10 @@ class CustomTitleBar(TitleBarBase):
         self._brand_logo = QLabel(row)
         self._brand_logo.setFixedSize(self.BRAND_LOGO_SIZE, self.BRAND_LOGO_SIZE)
         self._brand_logo.setScaledContents(True)
-        self._brand_logo.setPixmap(
-            QIcon(":/icons/drifox.ico").pixmap(self.BRAND_LOGO_SIZE, self.BRAND_LOGO_SIZE)
-        )
+        # 源图取 3 倍再缩小绘制：QLabel 不走 QIcon 的 dpr 取图，直接
+        # pixmap(24,24) 在 150%/200% 缩放下会糊。
+        src = self.BRAND_LOGO_SIZE * 3
+        self._brand_logo.setPixmap(QIcon(":/icons/drifox.ico").pixmap(src, src))
         # 纯装饰，鼠标事件穿透到行/父级
         self._brand_logo.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         layout.addWidget(self._brand_logo, 0, Qt.AlignVCenter)

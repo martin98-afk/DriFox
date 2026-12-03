@@ -40,7 +40,7 @@ from qfluentwidgets import BodyLabel, ComboBox, InfoBar, InfoBarPosition, LineEd
 from app.plugins.sdk import Colors, font_size_css, get_font_family_css
 
 from .overlays import _dialog_btn
-from .sections import _btn_style
+from .sections import _btn_style, _host_window as _dialog_parent
 
 _MANAGER_MODULE_NAME = "assistant_hub_manager"
 
@@ -295,7 +295,7 @@ class _Editor(MaskDialogBase):
 
         self.ed_model = LineEdit(self.widget)
         self.ed_model.setText(existing.model if existing else "")
-        self.ed_model.setPlaceholderText("模型 provider/id，留空跟随主代理")
+        self.ed_model.setPlaceholderText("模型 provider/id，留空跟随「子代理默认模型」设置")
         self.ed_model.setFixedHeight(34)
         self.ed_model.setStyleSheet(input_qss)
         _field("模型", self.ed_model)
@@ -579,12 +579,10 @@ class SubAgentPage(QWidget):
         return ok
 
     def _host_window(self) -> Any:
-        try:
-            from app.plugins.capabilities.resolve import active_main_widget
+        """弹窗 parent：与「助手」页完全同一实现（window.host 能力）。
 
-            mw = active_main_widget()
-            if mw is not None:
-                return mw
-        except Exception:
-            pass
-        return self.window()
+        不能直接取 ``active_main_widget()``：那是标签页的**内容控件**，
+        MaskDialogBase 用 parent 尺寸铺遮罩，传内容控件会把弹窗/遮罩定位到
+        对话区而不是整个窗口（用户看到的「弹窗出现在对话页」）。
+        """
+        return _dialog_parent() or self.window()

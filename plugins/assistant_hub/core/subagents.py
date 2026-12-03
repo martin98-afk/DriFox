@@ -85,7 +85,7 @@ class SubAgent:
     yuan: str = "none"             # 人格（personas/<id>）；none = 无人格
     color: str = "#7C3AED"
     avatar_path: str = ""          # 相对 avatars/，空表示色块
-    model: str = ""                # 空表示跟随主代理
+    model: str = ""                # 空表示跟随「子代理默认模型」（system-subagent 插件设置）
     thinking_level: str = ""       # 空表示模型默认
     steps: Optional[int] = None
     permission: Dict[str, Any] = field(default_factory=dict)

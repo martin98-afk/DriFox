@@ -2947,9 +2947,11 @@ class CodeWebViewer(QWebEngineView):
         small_font_size = scale_font_size(11)
         tiny_font_size = scale_font_size(10)
         # 欢迎卡片会话页（2026-12-04 设计稿）：hero 大标题 / 区块标题 / 卡片标题
-        hero_font_size = scale_font_size(32)
-        section_font_size = scale_font_size(20)
-        card_font_size = scale_font_size(15)
+        hero_font_size = scale_font_size(38)
+        section_font_size = scale_font_size(24)
+        card_font_size = scale_font_size(16)
+        welcome_meta_font_size = scale_font_size(13)
+        welcome_cta_font_size = scale_font_size(15)
 
         theme_fp = json.dumps({k: theme[k] for k in sorted(theme)}, option=json.OPT_SORT_KEYS).decode("utf-8")
         # mermaid vendor URL 进 key：热替换 vendor 文件后能让旧骨架缓存失效
@@ -3241,7 +3243,11 @@ class CodeWebViewer(QWebEngineView):
                     max-width: 100%;
                 }}
                 @media (max-width: 540px) {{
-                    .welcome-page .welcome-session-list {{ grid-template-columns: minmax(0, 1fr); }}
+                    .welcome-page .welcome-session-list {{
+                        grid-template-columns: minmax(0, 1fr);
+                        grid-template-rows: none;
+                        grid-auto-flow: row;
+                    }}
                 }}
                 /* body 滚动轨道常驻但视觉隐形（覆盖全局 6px 滚动条样式的 track 底色） */
                 body::-webkit-scrollbar-track {{
@@ -3610,13 +3616,13 @@ class CodeWebViewer(QWebEngineView):
 
                 /* 欢迎卡片会话页（2026-12-04 设计稿）：上次会话 hero + 分段切换的双列网格 */
                 .welcome-hero {{
-                    margin: 2px 0 30px;
+                    margin: 10px 0 52px;
                 }}
                 .welcome-hero-kicker {{
                     display: flex;
                     align-items: center;
                     gap: 9px;
-                    font-size: {small_font_size}px;
+                    font-size: {welcome_meta_font_size}px;
                     font-weight: 500;
                     color: var(--text-secondary);
                     letter-spacing: 0.12em;
@@ -3630,7 +3636,7 @@ class CodeWebViewer(QWebEngineView):
                     opacity: 0.55;
                 }}
                 .welcome-hero-title {{
-                    margin: 12px 0 10px;
+                    margin: 16px 0 12px;
                     font-size: {hero_font_size}px;
                     line-height: 1.28;
                     font-weight: 600;
@@ -3647,7 +3653,7 @@ class CodeWebViewer(QWebEngineView):
                     align-items: center;
                     gap: 7px;
                     min-width: 0;
-                    font-size: {small_font_size}px;
+                    font-size: {welcome_meta_font_size}px;
                     color: var(--text-secondary);
                 }}
                 .welcome-hero-meta-icon {{
@@ -3669,7 +3675,7 @@ class CodeWebViewer(QWebEngineView):
                     opacity: 0.5;
                 }}
                 .welcome-hero-actions {{
-                    margin-top: 18px;
+                    margin-top: 24px;
                 }}
                 /* 主按钮：暖色实底 + 深色字；hover 只提亮，不位移不换布局 */
                 .welcome-hero-continue.context-tag {{
@@ -3682,7 +3688,7 @@ class CodeWebViewer(QWebEngineView):
                     border-radius: 9px;
                     background: var(--accent-warm);
                     color: #1e1708;
-                    font-size: {body_font_size}px;
+                    font-size: {welcome_cta_font_size}px;
                     font-weight: 600;
                     line-height: 1.35;
                     cursor: pointer;
@@ -3705,7 +3711,7 @@ class CodeWebViewer(QWebEngineView):
                 /* 会话记录：单标题 + 右侧分段胶囊 + 查看全部 */
                 .welcome-sessions {{
                     position: relative;
-                    margin-top: 8px;
+                    margin-top: 0;
                 }}
                 .welcome-sort-input {{
                     position: absolute;
@@ -3718,7 +3724,7 @@ class CodeWebViewer(QWebEngineView):
                     display: flex;
                     align-items: center;
                     gap: 12px;
-                    margin-bottom: 14px;
+                    margin-bottom: 18px;
                 }}
                 .welcome-sessions-title {{
                     font-size: {section_font_size}px;
@@ -3738,10 +3744,10 @@ class CodeWebViewer(QWebEngineView):
                     gap: 2px;
                 }}
                 .welcome-seg-item {{
-                    padding: 4px 12px;
+                    padding: 5px 13px;
                     border-radius: 7px;
                     border: 1px solid transparent;
-                    font-size: {tag_font_size}px;
+                    font-size: {welcome_meta_font_size}px;
                     font-weight: 500;
                     color: var(--text-muted);
                     cursor: pointer;
@@ -3761,14 +3767,14 @@ class CodeWebViewer(QWebEngineView):
                 .welcome-sessions-more.context-tag {{
                     display: inline-flex;
                     align-items: center;
-                    gap: 3px;
+                    gap: 5px;
                     padding: 2px 0;
                     margin: 0;
                     border: 0;
                     border-radius: 0;
                     background: transparent;
                     color: var(--text-muted);
-                    font-size: {tag_font_size}px;
+                    font-size: {welcome_meta_font_size}px;
                     font-weight: 500;
                     cursor: pointer;
                     transition: color 0.18s ease;
@@ -3784,7 +3790,9 @@ class CodeWebViewer(QWebEngineView):
                 .welcome-session-list {{
                     display: grid;
                     grid-template-columns: repeat(2, minmax(0, 1fr));
-                    gap: 10px;
+                    grid-template-rows: repeat(3, auto);
+                    grid-auto-flow: column;
+                    gap: 10px 14px;
                 }}
                 #welcome-sort-recent:checked ~ .welcome-session-list[data-sort="top"],
                 #welcome-sort-top:checked ~ .welcome-session-list[data-sort="recent"] {{
@@ -3794,14 +3802,14 @@ class CodeWebViewer(QWebEngineView):
                 .welcome-session-card.context-tag {{
                     display: flex;
                     align-items: center;
-                    gap: 13px;
+                    gap: 14px;
                     width: 100%;
                     box-sizing: border-box;
-                    padding: 13px 16px;
+                    padding: 15px 18px;
                     margin: 0;
                     border: 1px solid var(--border);
                     border-radius: 12px;
-                    background: var(--panel-soft);
+                    background: var(--panel-elevated);
                     color: var(--text);
                     font-weight: 500;
                     cursor: pointer;
@@ -3817,8 +3825,8 @@ class CodeWebViewer(QWebEngineView):
                 }}
                 .welcome-session-icon {{
                     flex: 0 0 auto;
-                    width: 40px;
-                    height: 40px;
+                    width: 44px;
+                    height: 44px;
                     display: inline-flex;
                     align-items: center;
                     justify-content: center;
@@ -3827,8 +3835,8 @@ class CodeWebViewer(QWebEngineView):
                     color: var(--text-secondary);
                 }}
                 .welcome-session-glyph {{
-                    width: 19px;
-                    height: 19px;
+                    width: 20px;
+                    height: 20px;
                 }}
                 .welcome-session-body {{
                     flex: 1;
@@ -3847,7 +3855,7 @@ class CodeWebViewer(QWebEngineView):
                     text-overflow: ellipsis;
                 }}
                 .welcome-session-meta {{
-                    font-size: {small_font_size}px;
+                    font-size: {welcome_meta_font_size}px;
                     color: var(--text-muted);
                 }}
                 .welcome-session-chevron {{
@@ -3869,7 +3877,7 @@ class CodeWebViewer(QWebEngineView):
                 .welcome-session-empty {{
                     grid-column: 1 / -1;
                     padding: 18px 4px;
-                    font-size: {tag_font_size}px;
+                    font-size: {welcome_meta_font_size}px;
                     color: var(--text-muted);
                     opacity: 0.75;
                 }}
