@@ -69,19 +69,28 @@ def test_session_title_and_menu_follow_workbench_toggle(ui_session, ui_app, qtbo
         title = chat.title_edit
         assert title.isVisible()
         title_rect = QRect(title.mapToGlobal(QPoint()), title.size())
-        surface = chat._session_bar.surface
-        assert surface.geometry().contains(title_rect.center())
-        # 工作台收起时，窗口按钮的留白也不能把消息视口推到标题下方。
         viewport = chat.chat_scroll_area.viewport()
-        assert viewport.mapFromGlobal(title_rect.center()).y() >= 0
-        assert chat._session_bar.message_overlap >= title.height() // 2
-        assert surface.mask().isEmpty() or surface.mask().contains(surface.mapFromGlobal(title_rect.center()))
-        assert tm._chat_frame.rect().contains(tm._chat_frame.mapFromGlobal(title_rect.center()))
+        if tm.titleBar._is_mac:
+            assert tm.titleBar.isAncestorOf(title)
+            assert chat._session_bar.title_row.parentWidget() is tm.titleBar.session_slot
+            assert chat._session_bar.message_overlap == 0
+            assert viewport.mapToGlobal(QPoint()).y() > title_rect.bottom()
+            for control in (toggle, button, tm.titleBar._sidebar_btn):
+                for point in (control.rect().center(), control.rect().topLeft() + QPoint(2, 2)):
+                    assert tm.childAt(control.mapTo(tm, point)) is control
+            assert abs(button.mapTo(tm, button.rect().center()).y() - toggle.mapTo(tm, toggle.rect().center()).y()) <= 1
+        else:
+            surface = chat._session_bar.surface
+            assert surface.geometry().contains(title_rect.center())
+            assert viewport.mapFromGlobal(title_rect.center()).y() >= 0
+            assert chat._session_bar.message_overlap >= title.height() // 2
+            assert surface.mask().isEmpty() or surface.mask().contains(surface.mapFromGlobal(title_rect.center()))
+            assert tm._chat_frame.rect().contains(tm._chat_frame.mapFromGlobal(title_rect.center()))
         assert button.parentWidget() is chat._session_bar.title_row
         menu_right = button.mapToGlobal(button.rect().topRight()).x()
         assert 0 <= chat._session_bar.title_row.width() - button.geometry().right() - 1 <= 8
         assert menu_right < toggle.mapToGlobal(QPoint()).x()
-        if expanded:
+        if expanded and not tm.titleBar._is_mac:
             assert menu_right < tm._workbench_frame.mapToGlobal(QPoint()).x()
         if expanded:
             assert tm.open_workbench_tab("file-tree")
@@ -169,6 +178,8 @@ def test_title_gradient_continues_under_window_controls(ui_app, ui_session, qtbo
     tm = ui_app["tm"]
     bar = tm.titleBar
     tm.set_workbench_visible(False, animate=False)
+    if bar._is_mac:
+        pytest.skip("macOS 主窗口使用独立标题行")
     old_size = tm.size()
     try:
         tm.resize(960, 640)

@@ -560,7 +560,8 @@ class TabItem(_SidebarRow):
         # 左右 2：选中/hover 块已改为贴 widget 缘（paintEvent），块内 pad = margin 2
         # + 图标环位 3 = 5px（原 margin 8 + 内缩叠加达 9px，用户反馈过大）。
         # 左 4 与系统插件行（uiPluginRow 行内 4）对齐的旧约定由块贴缘方案取代
-        layout.setContentsMargins(2, 4, 4, 4)
+        row_pad = 2 if _IS_MAC else 4
+        layout.setContentsMargins(2, row_pad, 4, row_pad)
         layout.setSpacing(6)
 
         # 图标 — _TabProjectIcon 直接 QPainter 绘制圆角矩形+文字，与 _SquareAvatar 一致
@@ -642,6 +643,8 @@ class TabItem(_SidebarRow):
         self._close_btn_orig_ss = self._close_btn.styleSheet()  # 保存 qfluentwidgets 全局样式，确认态恢复时还原
         self._close_btn.clicked.connect(self._on_close_btn_clicked)
         layout.addWidget(self._close_btn)
+        if _IS_MAC:
+            self._refresh_row_height()
 
     def _apply_title_style(self):
         """应用标题样式：使用系统字体 + 缩放字号 + 当前主题色
@@ -711,6 +714,8 @@ class TabItem(_SidebarRow):
             self._apply_project_to_icon()
         self._refresh_tree_indent()
         self._apply_title_style()
+        if _IS_MAC:
+            self._refresh_row_height()
         self._sync_member_tail()
         # 紧凑态团队模式：字号缩放后幂等重刷首字符图标（补充点 3）
         if self._compact and self._team_mode:
@@ -825,7 +830,8 @@ class TabItem(_SidebarRow):
             self._close_btn.setVisible(False)  # hover 才显（enterEvent）
             self._sync_pin()
         else:
-            self.layout().setContentsMargins(8, 4, 4, 4)
+            row_pad = 2 if _IS_MAC else 4
+            self.layout().setContentsMargins(8, row_pad, 4, row_pad)
             self._sub_row.setVisible(False)
             self._pin_btn.setVisible(False)
             if self._team_mode:
@@ -1033,6 +1039,10 @@ class TabItem(_SidebarRow):
         # 紧凑态只留头像：行高压到 32（icon 外框 26 + 上下 3px），
         # 与插件行 30 的节奏接近；仍保持 40 会让 rail 底部会话列表
         # 两个头像之间空出接近一行的高度。
+        if _IS_MAC and in_list:
+            # 给字号和头像状态环留够实际高度。
+            self.setFixedHeight(max(30, box + 4, self._title_label.fontMetrics().height() + 4))
+            return
         if self._compact:
             self.setFixedHeight(max(32, box + 6))
             return
@@ -1164,7 +1174,8 @@ class TabItem(_SidebarRow):
             # 4px，TabItem 最小宽 42 叠加团队框 margins+边框后超出 46 窄条 → 团队
             # 框右缘被裁 5px（实测）。归零后行最小宽=外框宽，团队框装得下；居中对
             # 齐使 icon 中心恒在面板中线（23），不再依赖 margin 对称。
-            self.layout().setContentsMargins(0, 4, 0, 4)
+            row_pad = 2 if _IS_MAC else 4
+            self.layout().setContentsMargins(0, row_pad, 0, row_pad)
             self.layout().setAlignment(self._icon_widget, Qt.AlignHCenter)
             # 紧凑态图标外框放大（方块恒定 20px + 外侧 2px 环 + 1px 间隙）。
             # 只放大容器不放大方块：状态来去时方块几何与缩写字号零变化。
@@ -1487,9 +1498,9 @@ class UIPluginRow(_SidebarRow):
         self._compact_saved: Optional[dict] = None  # 紧凑态恢复现场
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(6, 3, 6, 3)
+        layout.setContentsMargins(6, 1 if _IS_MAC else 3, 6, 1 if _IS_MAC else 3)
         layout.setSpacing(8)
-        self.setMinimumHeight(30)
+        self.setMinimumHeight(26 if _IS_MAC else 30)
         layout.addWidget(self._icon_label)
         layout.addWidget(self._title_label, 1)
         self.setCursor(Qt.PointingHandCursor)
@@ -1834,7 +1845,7 @@ class TabPanel(QWidget):
         self._system_plugin_section = QWidget(self)
         system_plugin_layout = QVBoxLayout(self._system_plugin_section)
         system_plugin_layout.setContentsMargins(3, 3, 5, 5)
-        system_plugin_layout.setSpacing(2)
+        system_plugin_layout.setSpacing(1 if _IS_MAC else 2)
         self._system_plugin_layout = system_plugin_layout
         self._system_plugin_section.setStyleSheet("background: transparent;")
         self._system_plugin_section.setVisible(False)
@@ -1854,7 +1865,8 @@ class TabPanel(QWidget):
         self._custom_plugin_header.setObjectName("customPluginHeader")
         self._custom_plugin_header.setCursor(Qt.PointingHandCursor)
         custom_header_layout = QHBoxLayout(self._custom_plugin_header)
-        custom_header_layout.setContentsMargins(6, 5, 6, 5)
+        header_pad = 2 if _IS_MAC else 5
+        custom_header_layout.setContentsMargins(6, header_pad, 6, header_pad)
         custom_header_layout.setSpacing(6)
         self._custom_plugin_arrow = _RotatableArrow(self._custom_plugin_header, size=14)
         custom_header_layout.addWidget(self._custom_plugin_arrow)
@@ -1894,7 +1906,7 @@ class TabPanel(QWidget):
         self._custom_plugin_section = QWidget(self._custom_plugin_scroll)
         custom_plugin_layout = QVBoxLayout(self._custom_plugin_section)
         custom_plugin_layout.setContentsMargins(2, 2, 2, 2)
-        custom_plugin_layout.setSpacing(2)
+        custom_plugin_layout.setSpacing(1 if _IS_MAC else 2)
         self._custom_plugin_layout = custom_plugin_layout
         self._custom_plugin_section.setStyleSheet("background: transparent;")
         self._custom_plugin_scroll.setWidget(self._custom_plugin_section)
@@ -1928,9 +1940,9 @@ class TabPanel(QWidget):
         self._new_chat_row.setObjectName("uiPluginRow")
         self._new_chat_row.setCursor(Qt.PointingHandCursor)
         new_row_layout = QHBoxLayout(self._new_chat_row)
-        new_row_layout.setContentsMargins(6, 3, 6, 3)
+        new_row_layout.setContentsMargins(6, 1 if _IS_MAC else 3, 6, 1 if _IS_MAC else 3)
         new_row_layout.setSpacing(8)
-        self._new_chat_row.setMinimumHeight(30)
+        self._new_chat_row.setMinimumHeight(26 if _IS_MAC else 30)
         self._new_chat_icon = QLabel(self._new_chat_row)
         self._new_chat_icon.setFixedSize(scale_icon_size(16), scale_icon_size(16))
         self._new_chat_icon.setStyleSheet("background: transparent;")
@@ -2535,7 +2547,7 @@ class TabPanel(QWidget):
                 self._new_chat_label.setVisible(True)
                 self._new_more_btn.setVisible(True)
                 self._new_chat_row.layout().setAlignment(self._new_chat_icon, Qt.Alignment())
-                self._new_chat_row.layout().setContentsMargins(6, 3, 6, 3)
+                self._new_chat_row.layout().setContentsMargins(6, 1 if _IS_MAC else 3, 6, 1 if _IS_MAC else 3)
             # 展开时恢复 Gitee 完整显示
             self._gitee_account_row.set_show_only_avatar(False)
 
@@ -2598,20 +2610,15 @@ class TabPanel(QWidget):
         """
         if not _IS_MAC:
             return
+        self._list_layout.setSpacing(1)
         if compact:
-            # 左右内边距归零：行宽 = rail 宽，行内图标自己居中；留 4~6px
-            # 内边距会让图标中心偏离 rail 中线（与插件行/页签行错轴）。
-            # spacing 4：rail 的行高已经很松（TabItem 32 + 插件行 30），
-            # 再给 8 会让相邻图标中心间距到 40+，整列看起来断成几段。
-            self._list_layout.setContentsMargins(0, 4, 0, 0)
-            self._list_layout.setSpacing(4)
-            self._top_bar.layout().setContentsMargins(0, 4, 0, 4)
-            self._system_plugin_layout.setContentsMargins(0, 4, 0, 4)
+            self._list_layout.setContentsMargins(0, 1, 0, 0)
+            self._top_bar.layout().setContentsMargins(0, 2, 0, 2)
+            self._system_plugin_layout.setContentsMargins(0, 2, 0, 2)
         else:
             self._list_layout.setContentsMargins(0, 0, 6, 0)
-            self._list_layout.setSpacing(2)
-            self._top_bar.layout().setContentsMargins(3, 4, 5, 2)
-            self._system_plugin_layout.setContentsMargins(3, 3, 5, 5)
+            self._top_bar.layout().setContentsMargins(3, 2, 5, 1)
+            self._system_plugin_layout.setContentsMargins(3, 2, 5, 2)
 
     def _on_custom_plugin_toggle(self):
         """切换自定义插件折叠/展开状态"""

@@ -111,14 +111,22 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
         assert window.title_edit.isVisible() and window._share_btn.isVisible()
         frame = ui_app["tm"]._chat_frame
         backdrop = window._session_bar._backdrop
-        qtbot.waitUntil(lambda: backdrop.pos() == frame.mapToGlobal(QPoint(1, 1)))
-        assert backdrop.width() == frame.width() - 2
+        bar = ui_app["tm"].titleBar
+        if bar._is_mac:
+            assert bar.isAncestorOf(window.title_edit) and backdrop.isHidden()
+            assert bar.mapToGlobal(bar.rect().bottomLeft()).y() < frame.mapToGlobal(QPoint()).y()
+        else:
+            qtbot.waitUntil(lambda: backdrop.pos() == frame.mapToGlobal(QPoint(1, 1)))
+            assert backdrop.width() == frame.width() - 2
         assert window._project_branch_container.isVisible() and tray.isHidden()
         assert branch.parentWidget() is window._project_branch_container
         assert not window._project_label.isVisible()
 
         window._create_new_session()
         qtbot.waitUntil(lambda: tray.isVisible() and window._session_bar.isHidden(), timeout=10000)
+        if bar._is_mac:
+            assert bar.session_slot.layout().count() == 0
+            assert window._session_bar.title_row.parentWidget() is window._session_bar.surface
     finally:
         registry.unload_plugin(owner)
         if fallback_branch:

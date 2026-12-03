@@ -787,18 +787,6 @@ class _ThemedPanel(QFrame):
         self._panel_radius = radius
         self._panel_bg_alpha = bg_alpha
         self._panel_border = border
-        # 折叠 rail：绘制区顶部让出标题栏高度。mac 的交通灯（右缘约 72px）
-        # 比收起宽（56）更宽，rail 若画到窗口顶边，第三个灯会跨在面板缝上；
-        # 让出后顶部 38px 归标题栏底色，rail 变成从带下方开始的圆角卡片。
-        self._clip_top = 0
-
-    def set_clip_top(self, px: int) -> None:
-        """设置绘制区顶部裁切（0=整块圆角矩形，>0=从该 y 起画）"""
-        px = max(0, int(px))
-        if self._clip_top == px:
-            return
-        self._clip_top = px
-        self.update()
 
     def refresh_style(self) -> None:
         """主题切换入口：只重绘（不碰 QSS，零 repolish）"""
@@ -813,8 +801,6 @@ class _ThemedPanel(QFrame):
         painter = QPainter(self)
         background = _rgba_to_qcolor(Colors.CARD_BG.format(alpha=self._panel_bg_alpha))
         bounds = self.rect()
-        if self._clip_top:
-            bounds.setTop(self._clip_top)
         inset = self._panel_radius + 2
         if bounds.adjusted(2, inset, -2, -inset).contains(event.rect()):
             # Qt 的系统裁剪已限制到脏区。滚动只露出内区时可跳过圆角和描边。
@@ -2106,7 +2092,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._sync_window_controls_geometry()
         # 只给右上窗口按钮下方的窗格留空，悬停预览沿用自己的定位。
         self._sync_chat_top_margin()
-        self._workbench_frame.layout().setContentsMargins(0, 0 if hidden else self.titleBar.height(), 0, 0)
+        self._workbench_frame.layout().setContentsMargins(0, 0 if _IS_MAC or hidden else self.titleBar.height(), 0, 0)
         st = cf.style()
         st.unpolish(cf)
         st.polish(cf)
@@ -3108,9 +3094,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         重 UI（TabPanel/容器树/splitter/样式）由 _complete_setup_ui 在壳可见后
         补建（complete_construction 驱动）；本段只保 tm.show() 能尽快画壳。
         """
-        # 三个窗格从窗口顶边起排，窗口控件悬于最右窗格之上。
+        # mac 顶栏横跨三栏，所有窗格从同一基线开始。
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setContentsMargins(0, self.titleBar.height() if _IS_MAC else 0, 0, 0)
         main_layout.setSpacing(0)
 
         # ── 窗口本体底色层（承载原 #tabManagerWindow 的 background）──
@@ -3146,8 +3132,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
         self._tab_panel = TabPanel(content_widget)
         self._tab_panel.setObjectName("tabPanel")
-        if _IS_MAC:
-            self._tab_panel.layout().setContentsMargins(0, self.titleBar.height(), 0, 0)
         self.titleBar.mount_sidebar_pages(self._tab_panel)
         # 最小宽度取收起状态的窄宽度(46px)，展开时由 splitter 控制实际宽度
         self._tab_panel.setMinimumWidth(self._tab_panel._collapsed_min_width)
@@ -3192,10 +3176,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._sidebar_splitter.setHandleWidth(4)
         self._sidebar_splitter.setChildrenCollapsible(False)
         tab_frame_layout.addWidget(self._sidebar_splitter)
-        # mac 折叠 rail 的绘制起点随 frame 宽度切换（见 _sync_rail_clip）：
-        # 折叠动画/拖拽/启动恢复/卡片展开都会改变 frame 宽，用 Resize 统一收口。
-        self._tab_frame.installEventFilter(self)
-
         # 右侧内容区
         # perf: (#25) DeferredPaintStack：切页首绘推迟下一拍合并（paint 61.8ms 实测），
         # env DRIFOX_TAB_SWITCH_DEFERRED_PAINT=0 可回退原生 QStackedWidget 路径
@@ -3224,7 +3204,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 首次展开时由 set_workbench_visible 切回三窗格 margin
         self._chat_frame.setProperty("wbHidden", True)
         chat_frame_layout = QVBoxLayout(self._chat_frame)
-        chat_frame_layout.setContentsMargins(6, self.titleBar.height(), 6, 6)
+        chat_frame_layout.setContentsMargins(6, 6 if _IS_MAC else self.titleBar.height(), 6, 6)
         chat_frame_layout.setSpacing(0)
 
         # ── PR3：场景背景层（scene_layer）撑满整个右侧圆角矩形 ──
@@ -6934,7 +6914,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         frame = self._chat_frame
         # 会话标题覆盖在滚动视口上，首条消息的留白由 SessionBar 管理。
         # 其他页面没有会话标题，仍需给落在中栏的窗口按钮留出高度。
-        reserve_controls = frame.property("wbHidden") and getattr(self.titleBar, "session_backdrop", None) is None
+        reserve_controls = (
+            not _IS_MAC and frame.property("wbHidden") and getattr(self.titleBar, "session_backdrop", None) is None
+        )
         frame.layout().setContentsMargins(6, self.titleBar.height() if reserve_controls else 6, 6, 6)
 
     def set_session_backdrop(self, backdrop) -> None:
@@ -6954,27 +6936,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 窗口按钮只占自身宽度。工作台的动画和中栏标题使用各自窗格的边界。
         width = min(self.width(), tb.window_controls.sizeHint().width()) if hasattr(tb, "window_controls") else tb.width()
         tb.setGeometry(self.width() - width, 0, width, tb.height())
-
-    def _sync_rail_clip(self) -> None:
-        """mac 折叠 rail：#tabFrame 绘制区顶部让出标题栏高度
-
-        交通灯右缘约 72px，比收起宽（56）更宽；rail 若画到窗口顶边，第三个
-        灯会跨在面板缝上。让出后顶部 38px 归窗口底色，rail 成为从标题带
-        下方开始的圆角卡片。
-
-        判据用 #tabFrame 实际宽度：折叠动画/拖拽/启动恢复/卡片展开最终都
-        收敛到这一处几何，卡片态 frame 已被加宽故自然不裁。
-        """
-        if not _IS_MAC:
-            return
-        frame = getattr(self, "_tab_frame", None)
-        panel = getattr(self, "_tab_panel", None)
-        if frame is None or panel is None:
-            return
-        rail_w = panel._collapsed_min_width + _FRAME_PADDING_X
-        is_rail = frame.width() <= rail_w + 4 and not self._left_card_area_active()
-        tb = getattr(self, "titleBar", None)
-        frame.set_clip_top(tb.height() if (is_rail and tb is not None) else 0)
 
     def _ensure_native_window_styles(self) -> None:
         """补全无边框窗口丢失的原生能力（边缘 resize + Aero Snap）
@@ -7376,9 +7337,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             getattr(self, "_chat_frame", None), getattr(self, "_workbench_frame", None)
         ):
             self._sync_window_controls_geometry()
-        # 左栏 frame 宽度变化 → 重算折叠 rail 的绘制起点
-        if obj is getattr(self, "_tab_frame", None) and event.type() == QEvent.Resize:
-            self._sync_rail_clip()
         # ── 右侧工作台浮层 hover 转发 ──
         # 浮层自身 WA_Hover 触发 HoverEnter/Leave，但不开信号；
         # 这里透传给控制器，让它在「光标停在浮层」时取消缓收计时。

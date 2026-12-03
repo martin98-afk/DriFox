@@ -22,6 +22,8 @@ host 方法/属性引用均经 getattr 兜底（模块对宿主弱耦合：主�
 行为零变化；测试 stub 缺失时静默跳过）。
 """
 
+import sys
+
 from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, Qt, QTimer
 from PyQt5.QtGui import QColor, QGradient, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QRegion
 from PyQt5.QtWidgets import QApplication, QDialog, QMenu, QWidget
@@ -124,6 +126,7 @@ class SessionBar(QWidget):
         self.title_row = QWidget(self.surface)
         self._controls = None
         self._backdrop = None
+        self._mac_title_bar = None
         self._width_widget = None
         self._chat_frame = None
 
@@ -175,7 +178,7 @@ class SessionBar(QWidget):
 
     @property
     def message_overlap(self) -> int:
-        if self._scroll_area is None or self.isHidden():
+        if self._scroll_area is None or self.isHidden() or self.title_row.parentWidget() is not self.surface:
             return 0
         return max(0, self.y() + self.height() - self._scroll_area.viewport().y())
 
@@ -219,20 +222,22 @@ class SessionBar(QWidget):
             top_cards = getattr(self._scroll_area.parentWidget(), "_top_card_container", None)
             if top_cards is None or not top_cards.isVisible() or top_cards.height() == 0:
                 bounds.moveTop(panel.top() + pad)
-                bar = self.window().titleBar
+                bar = self._owner_title_bar()
                 wc = getattr(bar, "window_controls", None)
                 if wc is not None:
                     # mac 主窗标题栏铺满整宽，按钮组左界取右上角控件而非标题栏本身
                     available_right = bar.mapToGlobal(QPoint(bar.width() - wc.sizeHint().width(), 0)).x() - 1
-                else:
+                elif bar is not None:
                     available_right = bar.mapToGlobal(QPoint()).x() - 1
+                else:
+                    available_right = bounds.right()
                 bounds.setRight(max(bounds.left(), min(bounds.right(), available_right)))
                 radius = max(0, frame._panel_radius - inset)
         origin = bounds.topLeft()
         self.setGeometry(0, origin.y() - area_origin.y(), viewport.geometry().right() + 1, height)
         bounds.setHeight(self.height())
         if self._controls is not None:
-            bar = self.window().titleBar
+            bar = self._owner_title_bar()
             wc = getattr(bar, "window_controls", None)
             if wc is not None:
                 size = wc.sizeHint()
@@ -241,9 +246,12 @@ class SessionBar(QWidget):
                 #   按标题栏高度垂直居中，两者与交通灯落在同一条中线。
                 top = max(0, (bar.height() - size.height()) // 2)
                 origin = bar.mapToGlobal(QPoint(bar.width() - size.width(), top))
-            else:
+            elif bar is not None:
                 size = bar.size()
                 origin = bar.mapToGlobal(QPoint())
+            else:
+                size = self._controls.sizeHint()
+                origin = self.mapToGlobal(QPoint())
             self._controls.setGeometry(QRect(origin + drag_offset, size))
         area_bottom = area_origin.y() + self._scroll_area.height() - 1
         bounds.setBottom(min(bounds.bottom() + self._backdrop.TAIL_HEIGHT, area_bottom))
@@ -350,7 +358,7 @@ class SessionBar(QWidget):
     def _sync_layer_masks(self, drag_offset=QPoint()) -> None:
         # 原生浮窗跨过了 QWidget 的堆叠边界。按消息区祖先链向上，只为前方兄弟控件让位。
         covered = QRegion()
-        controls = getattr(self.window(), "titleBar", None)
+        controls = self._owner_title_bar()
         for branch, parent in zip(self._observed, self._observed[1:]):
             for sibling in reversed(parent.children()):
                 if sibling is branch:
@@ -430,6 +438,29 @@ class SessionBar(QWidget):
                 self._set_scrollbar_inset(0)
             self._sync_message_inset()
 
+    def _get_mac_title_bar(self):
+        if sys.platform != "darwin":
+            return None
+        owner = self.window()
+        bar = getattr(owner, "titleBar", None)
+        if getattr(bar, "session_slot", None) is not None:
+            return bar
+        try:
+            from app.widgets.tab_manager_window import TabManagerWindow
+
+            manager = TabManagerWindow.get_instance()
+            if manager is not None and id(owner) in getattr(manager, "_window_to_index", {}):
+                return getattr(manager, "titleBar", None)
+        except Exception:  # noqa: BLE001 — 主窗口尚未创建时保留独立窗口布局
+            pass
+        return None
+
+    def _owner_title_bar(self):
+        bar = self._mac_title_bar or getattr(self.window(), "titleBar", None)
+        if bar is not None:
+            return bar
+        return self._get_mac_title_bar()
+
     def _sync_message_inset(self) -> None:
         if self._message_layout is None:
             return
@@ -494,6 +525,18 @@ class SessionBar(QWidget):
         super().showEvent(event)
         if self._scroll_area is None:
             return
+        bar = self._get_mac_title_bar()
+        slot = getattr(bar, "session_slot", None)
+        if slot is not None:
+            # 只借出当前会话的控件；标签切换和欢迎页继续由本页的显隐驱动。
+            self._mac_title_bar = bar
+            slot.layout().addWidget(self.title_row)
+            self.title_row.installEventFilter(bar.top_row_drag)
+            self.title_row.show()
+            self.resize(0, 0)
+            self._set_scrollbar_inset(0)
+            self._sync_message_inset()
+            return
         # 侧栏伸缩、分隔条拖动及整窗移动均可能只改变祖先的坐标。
         if not self._observed:
             self._chat_frame = None
@@ -523,6 +566,14 @@ class SessionBar(QWidget):
 
     def hideEvent(self, event):
         super().hideEvent(event)
+        if self.title_row.parentWidget() is not self.surface:
+            bar = self._mac_title_bar
+            if bar is not None:
+                self.title_row.removeEventFilter(bar.top_row_drag)
+            self.title_row.setParent(self.surface)
+            self.title_row.show()
+            self._mac_title_bar = None
+            return
         controls = getattr(self.window(), "titleBar", None)
         if self._backdrop is not None and getattr(controls, "session_backdrop", None) is self._backdrop:
             self._controls.clearMask()
@@ -702,12 +753,7 @@ class TitleBarModule(UIModule):
 
         # 标题栏右侧：当前对话操作
         right_layout = QHBoxLayout()
-        # mac：标题行（surface）整体比标题栏下移了一个面板内边距，⋯ 若在
-        # 行内垂直居中会落在中心 24，与右上工作台开关（中心 19）错开。
-        # 底部留 10px 把可用高度压到按钮高，AlignVCenter 即顶到行首，中心回到 19。
-        import sys as _sys
-
-        right_layout.setContentsMargins(0, 0, 0, 10 if _sys.platform == "darwin" else 0)
+        right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(2)
         right_layout.setAlignment(Qt.AlignVCenter)
 

@@ -58,6 +58,14 @@ def test_manual_drag_keeps_viewer_live_until_release(ui_app, qtbot, side):
 def _assert_title_edges(tm, mw):
     frame = tm._chat_frame
     panel = frame.rect().adjusted(1, 1, -1, -1)
+    if tm.titleBar._is_mac:
+        bar = tm.titleBar
+        for widget in (mw.title_edit, mw._share_btn, bar._sidebar_btn, bar._workbench_btn):
+            assert widget.isVisible() and bar.isAncestorOf(widget)
+        menu = mw._share_btn
+        assert menu.mapTo(bar, menu.rect().topRight()).x() < bar._workbench_btn.mapTo(bar, bar.rect().topLeft()).x()
+        assert frame.mapTo(tm, frame.rect().topLeft()).y() >= bar.height()
+        return
     back = mw._session_bar._backdrop
     assert back.isVisible()
     assert back.pos().x() == frame.mapToGlobal(panel.topLeft()).x()

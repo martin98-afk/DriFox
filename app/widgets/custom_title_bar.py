@@ -1017,10 +1017,18 @@ class CustomTitleBar(TitleBarBase):
             # 系统控件固定在右上角，左侧空白保留原生拖动与双击热区。
             # macOS 的侧栏开关位于交通灯右侧，和 Codex 的垂直 rail 保持同一套
             # 窗口层级。侧栏本身只承载导航图标，避免按钮在收起/展开时跳位。
-            layout.setContentsMargins(self.MAC_TRAFFIC_LIGHT_PAD if self._is_mac else 0, 0, 0, 0)
+            layout.setContentsMargins(left_pad if self._is_mac else 0, 0, right_pad, 0)
             if self._is_mac:
                 layout.addWidget(self._sidebar_btn, 0, Qt.AlignVCenter)
-            layout.addStretch(1)
+                # 中间槽随窗口伸缩，两个侧栏开关始终占有独立点击区。
+                self.session_slot = QWidget(self)
+                slot_layout = QHBoxLayout(self.session_slot)
+                slot_layout.setContentsMargins(8, 0, 4, 0)
+                self.session_slot.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+                layout.addWidget(self.session_slot, 1)
+                self.session_slot.installEventFilter(self.top_row_drag)
+            else:
+                layout.addStretch(1)
             self._left_balance.hide()
             self._right_balance.hide()
             self._tab_container.setFixedHeight(self.HEIGHT)
