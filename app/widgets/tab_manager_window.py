@@ -38,7 +38,6 @@ from app.utils.theme_manager import theme_manager
 from app.utils.utils import get_font_family_css, get_unified_font
 from app.widgets.custom_title_bar import _MacTrafficLightCenterMixin
 from app.widgets.deferred_paint_stack import DeferredPaintStack
-from app.widgets.modules.title_bar_module import SessionBar
 from app.widgets.splitter_corners import SplitterCornerController
 
 if TYPE_CHECKING:
@@ -1859,12 +1858,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     # ── 工作台显隐动画 ──
 
     def _set_animated_splitter_sizes(self, sizes: List[int]) -> None:
-        header = getattr(self.get_current_window(), "_session_bar", None)
-        if isinstance(header, SessionBar):
-            with header.batch_layout_changes():
-                self._splitter.setSizes(sizes)
-        else:
-            self._splitter.setSizes(sizes)
+        self._splitter.setSizes(sizes)
 
     def _apply_wb_width(self, w: float) -> None:
         """动画帧：把工作台窗格宽度推到指定值（从对话区借/还空间，总宽不变）
@@ -6914,9 +6908,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 return
             scale = self.devicePixelRatioF()
             offset = QPoint(round((target.left - current.left) / scale), round((target.top - current.top) / scale))
-        header = getattr(chat, "_session_bar", None)
-        if isinstance(header, SessionBar) and header.isVisible() and header._backdrop is not None:
-            header._sync_geometry(offset)
         edge = getattr(chat, "_question_edge", None)
         if edge is not None:
             edge.move_native_layers(offset)
@@ -6925,12 +6916,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
     def _sync_chat_top_margin(self) -> None:
         frame = self._chat_frame
-        # 会话标题覆盖在滚动视口上，首条消息的留白由 SessionBar 管理。
+        # 会话页自带标题条（SessionBar 挂在页面布局顶部）。它要与右上窗口按钮
+        # 落在同一视觉带：按钮图标中线在 18~19，标题行 28 高时要贴住 chatFrame
+        # 顶边才落到同带，故顶边距归零（原 6px 会把标题行整体压到 26 一线）。
         # 其他页面没有会话标题，仍需给落在中栏的窗口按钮留出高度。
         reserve_controls = (
             not _IS_MAC and frame.property("wbHidden") and getattr(self.titleBar, "session_backdrop", None) is None
         )
-        frame.layout().setContentsMargins(6, self.titleBar.height() if reserve_controls else 6, 6, 6)
+        frame.layout().setContentsMargins(6, self.titleBar.height() if reserve_controls else 0, 6, 6)
 
     def set_session_backdrop(self, backdrop) -> None:
         self.titleBar.session_backdrop = backdrop
@@ -7119,10 +7112,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     return False, 0
                 if msg_id == self._WM_ENTERSIZEMOVE:
                     self._window_dragging_timer.stop()  # 原生信号权威，停用防抖回退
-                    self._native_resize_anchor = None
-                    header = getattr(self.get_current_window(), "_session_bar", None)
-                    if isinstance(header, SessionBar):
-                        header.reset_native_resize()
                     self._on_window_drag_start()
                 elif msg_id == self._WM_NCHITTEST:
                     # 边缘/角落 resize：先于基类判定（基类热区固定 5px 且不
@@ -7144,18 +7133,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                                 round((target.top - current.top) / scale),
                             )
                             buttons.move(bar.mapToGlobal(QPoint()) + offset)
-                        chat = self.get_current_window()
-                        header = getattr(chat, "_session_bar", None)
-                        if isinstance(header, SessionBar) and header.isVisible():
-                            anchor = getattr(self, "_native_resize_anchor", None)
-                            if anchor is None:
-                                anchor = (current.left, current.top, current.right, current.bottom)
-                                self._native_resize_anchor = anchor
-                            header.sync_native_resize(
-                                anchor,
-                                (target.left, target.top, target.right, target.bottom),
-                                self.devicePixelRatioF(),
-                            )
                 elif msg_id == self._WM_MOVING:
                     # ★ 纯移动：客户区内容不随位置变化，禁用整窗重绘。
                     # DWM 仅平移已有纹理即可，无需 app 重绘；这能消除拖拽时标题栏
@@ -7165,10 +7142,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     self.setUpdatesEnabled(False)
                     self._sync_dragged_chat_overlays(msg.hwnd, _ctypes.cast(msg.lParam, _MOVING_RECT_PTR)[0])
                 elif msg_id == self._WM_EXITSIZEMOVE:
-                    self._native_resize_anchor = None
-                    header = getattr(self.get_current_window(), "_session_bar", None)
-                    if isinstance(header, SessionBar):
-                        header.reset_native_resize()
                     self._sync_dragged_chat_overlays(msg.hwnd)
                     # 任何拖拽（移动/缩放）结束都恢复整窗重绘权。移动路径依赖此
                     # 恢复；缩放路径的子面板重绘由 _deferred_resize_complete 负责，

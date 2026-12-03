@@ -3589,7 +3589,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 self.chat_scroll_area.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
                 self.chat_scroll_area.setStyleSheet(CHAT_SCROLL_STYLE)
                 self.chat_scroll_area.setWidgetResizable(True)
-                self.chat_scroll_area.setViewportMargins(2, 2, 10, 2)
+                self.chat_scroll_area.setViewportMargins(2, 0, 10, 2)
                 self.chat_scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
                 self.chat_container = QWidget()
@@ -3599,7 +3599,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 self.chat_container.setAcceptDrops(True)
                 self.chat_container.installEventFilter(self)
                 self.chat_layout = ChatMessageLayout(self.chat_container, self.chat_scroll_area)
-                self.chat_layout.setContentsMargins(6, 6, 6, 6)
+                self.chat_layout.setContentsMargins(6, 8, 6, 6)
                 self.chat_layout.setSpacing(8)
                 self.chat_layout.setAlignment(Qt.AlignBottom)
                 self.chat_scroll_area.setWidget(self.chat_container)

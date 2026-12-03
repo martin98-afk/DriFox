@@ -121,11 +121,18 @@ class _WindowControls(QWidget):
 
 
 class _WindowButton(QPushButton):
-    """用侧栏开关的图标样式绘制，保留贴边的窗口按钮点击区域。"""
+    """用侧栏开关的图标样式绘制，保留贴边的窗口按钮点击区域。
+
+    尺寸固定 36×38 贴满标题栏：hover 底色与窗口顶边/圆角同心，是 Windows
+    窗口按钮的常规观感。会话标题行要向它靠拢，而不是反过来缩小按钮
+    （2026-12-03 曾把按钮缩到 24px 试对齐，截图反馈「按钮大小不太对」）。
+    """
+
+    BUTTON_HEIGHT = 38
 
     def __init__(self, icon_name, label, parent):
         super().__init__(parent)
-        self.setFixedSize(36, 38)
+        self.setFixedSize(36, self.BUTTON_HEIGHT)
         self.setIconSize(QSize(17, 17))
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.NoFocus)
@@ -1061,6 +1068,9 @@ class CustomTitleBar(TitleBarBase):
     #: 重定位到栏内垂直居中。
     MAC_HEIGHT = 38
     MAC_TRAFFIC_LIGHT_PAD = 70  # macOS 系统交通灯左侧留白
+    #: 右上按钮组相对栏底的上浮量。会话标题行要向按钮靠拢，而不是让按钮
+    #: 迁就标题行：这里保持 0，按钮贴满标题栏（56×38 命中区）。
+    CONTROLS_OPTICAL_LIFT = 0
 
     tab_clicked = pyqtSignal(str)
     tab_close_clicked = pyqtSignal(str)
@@ -1121,6 +1131,8 @@ class CustomTitleBar(TitleBarBase):
         # mac 上系统交通灯由 NSWindow 提供且系统按钮隐藏，此按钮仍保留（浮层开关独立于系统按钮）
         self._workbench_btn = QPushButton(self)
         self._workbench_btn.setIcon(get_icon("右侧边栏"))
+        # 与 min/max/close 同高：四个按钮都贴栏底，图标中线才落在同一条带
+        # （会话标题行图标中线约 26px）。宽度沿用 30px 保持既有左右间距。
         self._workbench_btn.setFixedSize(30, 28)
         self._workbench_btn.setIconSize(QSize(17, 17))
         self._workbench_btn.setCursor(Qt.PointingHandCursor)
@@ -1225,10 +1237,11 @@ class CustomTitleBar(TitleBarBase):
         controls_layout = layout
         if self.sidebar_pages:
             self.window_controls = _WindowControls(self)
+            self.window_controls.setFixedHeight(self.HEIGHT)
             controls_layout = QHBoxLayout(self.window_controls)
-            controls_layout.setContentsMargins(0, 0, 0, 0)
+            controls_layout.setContentsMargins(0, 0, 0, self.CONTROLS_OPTICAL_LIFT)
             controls_layout.setSpacing(0)
-            layout.addWidget(self.window_controls)
+            layout.addWidget(self.window_controls, 0, Qt.AlignBottom)
         controls_layout.addWidget(self._workbench_btn, 0, Qt.AlignVCenter)
         if not self._is_mac:
             for button in (self.minBtn, self.maxBtn, self.closeBtn):

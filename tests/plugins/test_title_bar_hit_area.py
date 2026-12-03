@@ -1,28 +1,22 @@
 # -*- coding: utf-8 -*-
-"""标题栏透明表面的命中面积回归。
+"""会话标题条的几何与命中契约（布局内实心控件）。
 
-背景（2026-12-03）：`SessionBar.surface` 是 `WA_TranslucentBackground` 的顶层窗口，
-Windows 对 layered window 按逐像素 alpha 做 hit-test，alpha=0 的像素把鼠标穿透给
-下层窗口。原本 surface 没有 paintEvent，整条标题栏除文字外全是 alpha=0：
-实测（Win32 WindowFromPoint 逐像素扫描）「更多」按钮 28x28 里只有图标笔画那 36 个
-像素能收到鼠标，命中率 4.6%，其余位置 hover/click 全部落空——这就是「标题栏右上角
-三点按钮 hover 不灵敏」的根因。
+背景（2026-12-03）：标题条从两层独立顶层窗（渐变 backdrop + 透明 surface）
+改成对话页布局里的普通控件。旧版在 Windows 上按逐像素 alpha 做 hit-test，
+surface 必须铺 alpha=1 的底才能让按钮命中；新版不存在逐像素穿透，但必须锁住：
 
-修法：`_SessionBarSurface.paintEvent` 对整块区域铺 alpha=1 的底（1/255，视觉等价
-全透明）。同一实测脚本复测命中率 100%。
+1. 它占据滚动区上方一行，不与消息视口重叠（标题不再盖住内容）；
+2. 「更多」按钮完整落在标题条内，且是可点击的实体控件；
+3. 背景铺满整条且不透明（实心，不是旧版的 1/255 占位底）。
 
-这里锁住契约，避免以后有人为了"更干净"删掉 paintEvent 而让整条标题栏重新变成
-千疮百孔的命中区。
-
-为什么不断言渲染像素：QWidget.render()/grab() 都会先铺 palette 的不透明背景，
-无论 paintEvent 画什么，读回的 alpha 恒为 255（探针实测 5 种写法全部失效）。
-所以在 paintEvent 期间替换 QPainter 抓绘制指令，直接校验它铺的色值与范围。
+paintEvent 的断言沿用旧做法：QWidget.grab()/render() 会先铺 palette 底，
+读回像素测不出真实绘制，只能在 paintEvent 里替换 QPainter 抓绘制指令。
 """
 
 import pytest
-from PyQt5.QtCore import QPoint, QRect, Qt
+from PyQt5.QtCore import QPoint, QRect
 from PyQt5.QtGui import QColor
-from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
 from app.widgets.modules import title_bar_module
 
@@ -49,106 +43,97 @@ class _RecordingPainter:
         return _record
 
 
-def _make_header(qapp):
-    from app.widgets.modules.title_bar_module import SessionBar
+def _make_host(qapp):
+    host = QWidget()
+    layout = QVBoxLayout(host)
+    layout.setContentsMargins(1, 1, 1, 1)
+    layout.setSpacing(0)
+    host._current_project = ""
+    title_bar_module.TitleBarModule().build(host)
+    from app.widgets.modules.chat_area_module import ChatAreaModule
 
-    area = QScrollArea()
-    area.resize(600, 320)
-    content = QWidget()
-    messages = QVBoxLayout(content)
-    messages.setContentsMargins(0, 0, 0, 0)
-    area.setWidget(content)
-    header = SessionBar(area)
-    header.setFixedHeight(32)
-    header.overlay_on(area, messages)
-    header.show()
-    area.show()
+    ChatAreaModule().build(host)
+    host.resize(700, 320)
+    host.show()
     qapp.processEvents()
-    return area, header
+    return host
 
 
 @pytest.fixture()
-def header(qapp):
-    area, bar = _make_header(qapp)
+def host_widget(qapp):
+    host = _make_host(qapp)
     try:
-        yield bar
+        yield host
     finally:
-        bar.hide()
-        area.close()
-        area.deleteLater()
+        host.close()
+        host.deleteLater()
         qapp.processEvents()
 
 
-def _capture_paint(monkeypatch, widget):
-    """执行 widget.paintEvent，返回录到的 painter（不真正绘制）。"""
-    rec = _RecordingPainter(widget)
+def test_session_bar_sits_above_scroll_area(host_widget):
+    bar = host_widget._session_bar
+    layout = host_widget.layout()
+    scroll = host_widget.chat_scroll_area
+    assert layout.indexOf(bar) == layout.indexOf(scroll) - 1, "标题条必须紧邻滚动区上方"
+    assert bar.isVisible()
+    assert bar.geometry().bottom() < scroll.geometry().top(), "标题条与滚动区不得重叠"
+
+
+def test_more_button_inside_session_bar(host_widget):
+    bar = host_widget._session_bar
+    button = host_widget._share_btn
+    bar_rect = QRect(bar.mapToGlobal(QPoint(0, 0)), bar.size())
+    btn_rect = QRect(button.mapToGlobal(QPoint(0, 0)), button.size())
+    assert bar_rect.contains(btn_rect), "更多按钮越出标题条"
+    assert button.isVisible() and button.isVisibleTo(host_widget)
+    assert button.isEnabled()
+
+
+def test_paint_matches_message_container_surface(host_widget, monkeypatch):
+    from PyQt5.QtGui import QPalette
+
+    bar = host_widget._session_bar
+    container = host_widget.chat_container
+    color = QColor("#ececec")
+    palette = container.palette()
+    palette.setColor(container.backgroundRole(), color)
+    container.setPalette(palette)
+    container.setAutoFillBackground(True)
+    bar.refresh_theme()
+
+    rec = _RecordingPainter(bar)
 
     def _factory(*args, **kwargs):
         return rec
 
     monkeypatch.setattr(title_bar_module, "QPainter", _factory)
-    widget.paintEvent(None)
-    return rec
-
-
-def test_surface_paints_full_area_with_nonzero_alpha(header, monkeypatch):
-    """paintEvent 必须覆盖整块区域，且每个像素 alpha>0。
-
-    alpha=0 的像素在 Windows 上会让鼠标穿透到下层窗口，按钮 hover 直接失效。
-    """
-    rec = _capture_paint(monkeypatch, header.surface)
-    assert rec.fills, "surface.paintEvent 没有铺任何底色，整条标题栏会逐像素穿透"
-    area = 0
-    for rect, color in rec.fills:
-        assert color.alpha() > 0, f"paintEvent 铺了 alpha=0 的颜色 {color.name(QColor.HexArgb)}"
-        area += rect.width() * rect.height()
-    surface_area = header.surface.width() * header.surface.height()
-    assert area >= surface_area, f"只覆盖 {area} px，surface 有 {surface_area} px"
-    for rect, _ in rec.fills:
-        assert rect.contains(header.surface.rect()), f"填充区 {rect} 未覆盖整个 surface"
-
-
-def test_surface_paint_is_visually_transparent(header, monkeypatch):
-    """alpha 必须极低（≤2/255），否则标题栏会出现可见遮罩底色。"""
-    rec = _capture_paint(monkeypatch, header.surface)
-    for _, color in rec.fills:
-        assert color.alpha() <= 2, (
-            f"surface 底色 alpha={color.alpha()}，会形成可见遮罩"
-        )
-
-
-def test_surface_paint_leaves_no_stray_drawing(header, monkeypatch):
-    """paintEvent 只该铺底，不应画额外内容（标题栏内容由子控件负责）。"""
-    rec = _capture_paint(monkeypatch, header.surface)
+    bar.paintEvent(None)
+    assert rec.fills, "容器是实底时，SessionBar.paintEvent 必须刷同色实底"
+    for rect, fill in rec.fills:
+        assert fill.alpha() == 255
+        assert fill.name() == color.name()
+        assert rect.contains(bar.rect()), f"填充区 {rect} 未覆盖整个标题条"
     assert rec.other_calls == [], f"paintEvent 有意外的绘制调用: {rec.other_calls}"
     assert rec._ended, "paintEvent 未调用 painter.end()"
 
+    # 容器透明（壁纸主题）时不铺底，背景保持连续。
+    container.setAutoFillBackground(False)
+    bar.refresh_theme()
+    rec = _RecordingPainter(bar)
+    monkeypatch.setattr(title_bar_module, "QPainter", lambda *args, **kwargs: rec)
+    bar.paintEvent(None)
+    assert rec.fills == []
 
-def test_more_button_inside_surface_hit_rect(qapp):
-    """「更多」按钮 28x28 必须完整落在 surface 内。
 
-    按钮自身 QSS 背景是 transparent，能否 hover 完全取决于 surface 是否在
-    不透明像素上，因此几何上先保证按钮不越出 surface 边界。
-    """
-    from app.widgets.modules.title_bar_module import TitleBarModule
-
-    host = QWidget()
-    QVBoxLayout(host)
-    host._current_project = ""
-    TitleBarModule().build(host)
-    host.resize(700, 320)
-    host.show()
-    qapp.processEvents()
-    try:
-        btn = host._share_btn
-        assert btn is not None
-        assert btn.size().width() == 28 and btn.size().height() == 28
-        surface_rect = host._session_bar.surface.rect()
-        btn_rect = btn.geometry()
-        assert surface_rect.contains(QPoint(btn_rect.left(), btn_rect.top()))
-        assert surface_rect.right() >= btn_rect.right()
-        assert surface_rect.bottom() >= btn_rect.bottom()
-    finally:
-        host.close()
-        host.deleteLater()
-        qapp.processEvents()
+def test_welcome_mode_hides_row_and_releases_space(host_widget):
+    bar = host_widget._session_bar
+    scroll = host_widget.chat_scroll_area
+    top_before = scroll.geometry().top()
+    bar.set_welcome_mode(True)
+    host_widget.layout().activate()
+    assert not bar.isVisible()
+    assert scroll.geometry().top() < top_before, "欢迎页隐藏标题后，滚动区应上移收回空间"
+    bar.set_welcome_mode(False)
+    host_widget.layout().activate()
+    assert bar.isVisible()
+    assert scroll.geometry().top() == top_before

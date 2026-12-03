@@ -1,7 +1,8 @@
 """回归：左右侧栏手动拖拽时，正文不能切为占位或因中途停顿而落定。"""
 import pytest
 from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QGuiApplication
+
+from app.widgets.modules.title_bar_module import SessionBar
 
 
 @pytest.mark.ui
@@ -36,8 +37,8 @@ def test_manual_drag_keeps_viewer_live_until_release(ui_app, qtbot, side):
         # 沿用真实 QSplitter 移动/布局/信号路径，保留按键直到反向拖动完成。
         for delta in (12, 24, 36, 48, 60, 72):
             splitter.moveSplitter(origin + direction * delta, index)
-            _assert_title_edges(tm, mw)
             qtbot.wait(8)
+            _assert_title_edges(tm, mw)
             assert card.viewer.isVisible() and not card.resize_placeholder.isVisible()
         top = mw.chat_scroll_area.verticalScrollBar().value()
         assert card.geometry().bottom() >= top and card.geometry().top() < top + mw.chat_scroll_area.viewport().height()
@@ -57,45 +58,38 @@ def test_manual_drag_keeps_viewer_live_until_release(ui_app, qtbot, side):
 
 def _assert_title_edges(tm, mw):
     frame = tm._chat_frame
-    panel = frame.rect().adjusted(1, 1, -1, -1)
-    if tm.titleBar._is_mac:
-        bar = tm.titleBar
+    bar = tm.titleBar
+    header = mw._session_bar
+    assert isinstance(header, SessionBar)
+    if bar._is_mac:
         for widget in (mw.title_edit, mw._share_btn, bar._sidebar_btn, bar._workbench_btn):
             assert widget.isVisible() and bar.isAncestorOf(widget)
         menu = mw._share_btn
         assert menu.mapTo(bar, menu.rect().topRight()).x() < bar._workbench_btn.mapTo(bar, bar.rect().topLeft()).x()
         assert frame.mapTo(tm, frame.rect().topLeft()).y() >= bar.height()
         return
-    back = mw._session_bar._backdrop
-    assert back.isVisible()
-    assert back.pos().x() == frame.mapToGlobal(panel.topLeft()).x()
-    right = frame.mapToGlobal(panel.topRight()).x()
-    assert back.geometry().right() == right
-    if QGuiApplication.platformName() == "windows":
-        from win32gui import GetWindowRect
 
-        # Qt 几何和 Windows 分层窗口宽度必须在同一帧生效。
-        for layer in (back, mw._session_bar.surface):
-            left_px, _, right_px, _ = GetWindowRect(int(layer.winId()))
-            assert abs(right_px - left_px - layer.width() * layer.devicePixelRatioF()) <= 1
+    scroll = mw.chat_scroll_area
+    assert header.isVisible()
+    # 实心标题条是布局成员：与滚动区同左同宽，且完全位于视口上方。
+    assert header.width() == scroll.width()
+    assert header.mapTo(mw, header.rect().topLeft()).x() == scroll.mapTo(mw, scroll.rect().topLeft()).x()
+    assert header.mapTo(mw, header.rect().bottomLeft()).y() < scroll.mapTo(mw, scroll.rect().topLeft()).y()
+
     title = mw.title_edit
     button = mw._share_btn
-    toggle = tm.titleBar._workbench_btn
+    toggle = bar._workbench_btn
     assert title.isVisible() and button.isVisible()
-    assert button.parentWidget() is mw._session_bar.title_row
+    assert button.parentWidget() is header.title_row
+    assert header.title_row.rect().contains(button.geometry())
     right_edge = button.mapToGlobal(button.rect().topRight()).x()
-    assert right_edge <= right and right_edge < toggle.mapToGlobal(toggle.rect().topLeft()).x()
+    assert right_edge < toggle.mapToGlobal(toggle.rect().topLeft()).x()
     assert title.mapToGlobal(title.rect().topRight()).x() < button.mapToGlobal(button.rect().topLeft()).x()
-    origin = mw._session_bar.title_row.mapToGlobal(mw._session_bar.title_row.rect().topLeft())
-    assert origin.y() - back.y() == origin.x() - back.x()
-    assert title.mapToGlobal(title.rect().center()).y() < frame.mapToGlobal(frame.rect().topLeft()).y() + tm.titleBar.height()
 
 
 @pytest.mark.ui
 @pytest.mark.parametrize("side", ["left", "right"])
 def test_title_follows_sidebar_animation_frames(ui_app, qtbot, monkeypatch, side):
-    from unittest.mock import Mock
-
     from app.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
@@ -104,8 +98,6 @@ def test_title_follows_sidebar_animation_frames(ui_app, qtbot, monkeypatch, side
     header = mw._session_bar
     was_welcome = header._welcome_active
     header.set_welcome_mode(False)
-    sync = Mock(wraps=header._sync_geometry)
-    monkeypatch.setattr(header, "_sync_geometry", sync)
     button = tm.titleBar._sidebar_btn if side == "left" else tm.titleBar._workbench_btn
 
     def expanded():
@@ -119,53 +111,14 @@ def test_title_follows_sidebar_animation_frames(ui_app, qtbot, monkeypatch, side
             anim = tm._sidebar_anim if side == "left" else tm._wb_anim
             assert anim is not None and anim.state() == anim.Running
             for fraction in (0.25, 0.5, 0.75):
-                sync.reset_mock()
                 anim.setCurrentTime(int(anim.duration() * fraction))
-                assert sync.call_count <= 1
+                # 布局在 splitter 分配后的下一帧收拢；标题条不得停留在旧宽度。
+                qtbot.wait(20)
                 _assert_title_edges(tm, mw)
             anim.setCurrentTime(anim.duration())
+            qtbot.wait(20)
             _assert_title_edges(tm, mw)
     finally:
         if expanded() != original:
             button.click()
         header.set_welcome_mode(was_welcome)
-
-
-@pytest.mark.ui
-def test_left_splitter_paints_both_title_edges_before_idle(ui_app, ui_session, qtbot):
-    from PyQt5.QtCore import QEvent, QObject
-
-    if QGuiApplication.platformName() != "windows":
-        pytest.skip("检查 Windows 透明浮层的当帧绘制")
-    tm, header = ui_app["tm"], ui_session._session_bar
-    splitter = tm._splitter
-    index = splitter.indexOf(tm._chat_frame)
-    start = splitter.handle(index).x()
-    avatar = ui_session._project_avatar
-    menu = ui_session._share_btn
-    painted = {}
-
-    class PaintObserver(QObject):
-        def eventFilter(self, widget, event):
-            if event.type() == QEvent.Paint:
-                painted[widget] = widget.mapToGlobal(widget.rect().center())
-            return False
-
-    observer = PaintObserver()
-    widgets = (header._backdrop, avatar, ui_session.title_edit, menu)
-    qtbot.waitUntil(lambda: all(w.isVisible() for w in widgets))
-    for widget in widgets:
-        widget.installEventFilter(observer)
-    try:
-        for delta in (44, -24, 32, 0):
-            painted.clear()
-            splitter.moveSplitter(start + delta, index)
-            for widget in widgets:
-                center = widget.mapToGlobal(widget.rect().center())
-                layer = widget.window()
-                assert layer.mask().isEmpty() or layer.mask().contains(layer.mapFromGlobal(center))
-                assert painted.get(widget) == center, (widget, delta, painted)
-    finally:
-        for widget in widgets:
-            widget.removeEventFilter(observer)
-        splitter.moveSplitter(start, index)

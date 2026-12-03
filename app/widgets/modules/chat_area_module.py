@@ -124,12 +124,12 @@ def apply_chat_surface_opaque(host) -> None:
 
 
 def overlay_session_bar(host) -> None:
-    """内置标题栏覆盖视口，自定义标题栏由插件负责布局。"""
+    """把会话标题条挂到对话页顶部（滚动区上方一行），自定义标题栏由插件负责布局。"""
     from app.widgets.modules.title_bar_module import SessionBar
 
     session_bar = getattr(host, "_session_bar", None)
     if isinstance(session_bar, SessionBar):
-        session_bar.overlay_on(host.chat_scroll_area, host.chat_layout)
+        session_bar.mount_on(host.chat_scroll_area, host.chat_layout)
 
 
 class ChatMessageLayout(QVBoxLayout):
@@ -181,7 +181,10 @@ class ChatAreaModule(UIModule):
         host.chat_scroll_area.setWidgetResizable(True)
         # 右保留 6 = qfluent 浮层滚动条等宽（原 10 使文字区右缘比左缘宽 8px，
         # 用户反馈「右侧多一点」后收敛）
-        host.chat_scroll_area.setViewportMargins(2, 2, 6, 2)
+        # 顶部不留 viewport 空白：标题条已经是独立的实心一行，再留 2px
+        # 会透出窗口底色，在标题条下方形成一条白线。消息距标题条的 8px
+        # 改由 chat_layout 的 top margin 承担（原 2+6=8 不变）。
+        host.chat_scroll_area.setViewportMargins(2, 0, 6, 2)
         host.chat_scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
         host.chat_container = QWidget()
@@ -197,7 +200,7 @@ class ChatAreaModule(UIModule):
         host.chat_layout = ChatMessageLayout(host.chat_container, host.chat_scroll_area)
         # 底 2：贴底滚动时与输入区顶部留白（容器 top 3 + 主 margin 1）合计 ≈8，
         # 原 6 使 footer 行上贴卡 10 / 下离输入框 23 明显失衡
-        host.chat_layout.setContentsMargins(6, 6, 6, 2)
+        host.chat_layout.setContentsMargins(6, 8, 6, 2)
         host.chat_layout.setSpacing(6)  # 消息间距（2026-09-23 收敛：8→6，配合卡片内边距收紧）
         host.chat_layout.setAlignment(Qt.AlignBottom)
         host.chat_scroll_area.setWidget(host.chat_container)

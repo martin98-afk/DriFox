@@ -2356,7 +2356,11 @@ class TitleEditWidget(QWidget):
         self._layout.addWidget(self._edit)
 
         self.setReadOnly(True)  # 默认显示模式
-        self.setFixedHeight(32)
+        # 28px = 窗口按钮图标中线所在带：标题栏 38 高时 min/max/close 图标中线
+        # 在 18~19；标题行同步收到 28 并把 chatFrame 顶边距归零后，会话条图标
+        # 中线也落在 18~19，两排控件才在同一视觉带上（2026-12-03 截图反馈
+        # 「更多按钮没跟着上移」）。高度是几何契约的一部分，不要单独放大。
+        self.setFixedHeight(28)
 
     # ── 对外兼容 API ──
 

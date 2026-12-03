@@ -23,447 +23,238 @@ host 方法/属性引用均经 getattr 兜底（模块对宿主弱耦合：主�
 """
 
 import sys
-from contextlib import contextmanager
 
-from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, Qt, QTimer
-from PyQt5.QtGui import QColor, QGradient, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QRegion
-from PyQt5.QtWidgets import QApplication, QDialog, QMenu, QWidget
+from PyQt5.QtCore import QEvent, QPoint, Qt
+from PyQt5.QtGui import QColor, QPainter
+from PyQt5.QtWidgets import QMenu, QSizePolicy, QVBoxLayout, QWidget
 
 from app.plugins.contracts.ui_module import UIModule
 from app.utils.app_icon import AppIcon
 from app.utils.design_tokens import Colors, font_size_css, opaque_surface_color
 from app.utils.scroll_tuning import scroll_wheel_to
-from app.utils.theme_manager import theme_manager
 from app.utils.utils import get_font_family_css, get_icon, get_unified_font
-from app.widgets.web_composition import hold_web_surface, release_web_surface
 
 
-class _SessionBarSurface(QWidget):
-    """承载原有交互控件，由窗口系统将透明表面合成在网页纹理上方。
+class SessionBar(QWidget):
+    """chat 区顶部的会话标题条（布局内实体控件）。
 
-    ★ paintEvent 必须铺一层 alpha=1 的底：本窗口是 WA_TranslucentBackground
-    的顶层窗口，Windows 按逐像素 alpha 做 hit-test，全透明像素直接把鼠标
-    穿透给下层窗口。实测「更多」按钮 28x28 内只有图标笔画那 36 个像素可命中
-    （4.6%），其余位置 hover/click 全部落空——这正是「按钮 hover 不灵敏」的
-    根因，同一条上的标题 QLabel hover、分支 chip 亦同。alpha=1 在视觉上等价于
-    全透明（1/255），但让整条标题栏恢复成正常的可交互区域。"""
+    历史实现由两层独立顶层窗组成（渐变 backdrop + 透明 surface），靠全局事件
+    过滤器跟踪几何、按遮挡区域裁剪遮罩、持有 WebEngine 合成表面，并在
+    WM_SIZING 里手动平移浮层。这些机制每帧都要重算几何与遮罩，窗口 resize
+    还要等 Qt relayout 后才对齐，体感就是额外开销与跟手延迟。
+
+    改为布局内的普通控件后：父布局把它放在滚动区正上方，resize 由 Qt 布局
+    一次完成；标题不再覆盖内容，滚动消息不会从它下面穿过，遮罩、表面持有与
+    WM_SIZING 同步全部删除。
+
+    保留两处让位：
+    - 右上窗口按钮压住标题行时，title_row 右留白止于按钮组左界（更多按钮不被盖住）；
+    - macOS 主窗沿用原生标题栏中间槽（title_row 借出，本控件高度归零）。
+    """
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName("sessionBar")
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self._scroll_area = None
+        self._message_layout = None
+        self._viewport_top_margin = 0
+        self._message_top_margin = 0
+        self._welcome_active = False
+        self._mac_title_bar = None
+        self._top_cards = None
+        self._top_drag = None
+        self._base_color = QColor()
+        self.title_row = QWidget(self)
+        row_layout = QVBoxLayout(self)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.setSpacing(0)
+        row_layout.addWidget(self.title_row)
+        self.refresh_theme()
+
+    def sizeHint(self):
+        return self.title_row.sizeHint()
+
+    # ── 挂载 ──────────────────────────────────────────────
+
+    def mount_on(self, area, message_layout) -> None:
+        """插进对话页布局，占住滚动区上方一行。"""
+        self._scroll_area = area
+        self._message_layout = message_layout
+        self._viewport_top_margin = area.viewportMargins().top()
+        self._message_top_margin = message_layout.contentsMargins().top()
+        host = area.parentWidget()
+        layout = host.layout() if host is not None else None
+        if layout is not None and layout.indexOf(area) >= 0:
+            if layout.indexOf(self) != layout.indexOf(area) - 1:
+                layout.removeWidget(self)
+                # removeWidget 之后 area 的索引会前移，必须重新取一次。
+                layout.insertWidget(max(0, layout.indexOf(area)), self)
+        top_cards = getattr(host, "_top_card_container", None)
+        if isinstance(top_cards, QWidget) and top_cards is not self._top_cards:
+            if self._top_cards is not None:
+                self._top_cards.removeEventFilter(self)
+            self._top_cards = top_cards
+            top_cards.installEventFilter(self)
+        self.setVisible(not self._welcome_active)
+        self.refresh_theme()
+        self._sync_message_inset()
+        self._sync_top_pad()
+
+    def _attach_owner(self) -> None:
+        """窗口相关装配：顶行拖动与 chatFrame 顶边标记。
+
+        mount 发生在页面 setup_ui 期间，此时页面还未加入主窗，window() 不是
+        TabManagerWindow；必须等 showEvent 后再取宿主。
+        """
+        owner = self.window()
+        bar = getattr(owner, "titleBar", None)
+        if bar is None:
+            return
+        top_drag = getattr(bar, "top_row_drag", None)
+        if top_drag is not None and self._top_drag is not top_drag:
+            self._top_drag = top_drag
+            self.title_row.installEventFilter(top_drag)
+        if hasattr(owner, "set_session_backdrop"):
+            # 仅作标记：会话页的 chatFrame 顶边收紧到 6px，不再给窗口按钮预留
+            # 整条标题栏高度（判定见 TabManagerWindow._sync_chat_top_margin）。
+            owner.set_session_backdrop(self)
+
+    # ── 布局让位 ──────────────────────────────────────────
+
+    def _sync_top_pad(self) -> None:
+        if self._mac_title_bar is not None:
+            return
+        layout = self.title_row.layout()
+        if layout is None:
+            return
+        top_cards = self._top_cards
+        pad_right = 0
+        if top_cards is None or not top_cards.isVisible() or top_cards.height() == 0:
+            pad_right = self._window_controls_pad()
+        pad_left = 0
+        safe_right = self._mac_sidebar_button_right()
+        if safe_right:
+            pad_left = max(0, safe_right - self.mapToGlobal(QPoint(0, 0)).x())
+        margins = layout.contentsMargins()
+        if margins.right() != pad_right or margins.left() != pad_left:
+            margins.setLeft(pad_left)
+            margins.setRight(pad_right)
+            layout.setContentsMargins(margins)
+            self.title_row.updateGeometry()
+
+    def _window_controls_pad(self) -> int:
+        """标题行右端止于窗口按钮组左界（按钮压在同一水平带时）。"""
+        bar = self._owner_title_bar()
+        controls = getattr(bar, "window_controls", None)
+        if controls is None or not controls.isVisible():
+            return 0
+        right = bar.mapToGlobal(QPoint(bar.width() - controls.sizeHint().width(), 0)).x() - 1
+        return max(0, self.mapToGlobal(QPoint(self.width(), 0)).x() - right)
+
+    def eventFilter(self, obj, event):
+        if obj is self._top_cards and event.type() in (QEvent.Show, QEvent.Hide, QEvent.Resize):
+            self._sync_top_pad()
+        return False
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_top_pad()
+
+    # ── 绘制/交互 ─────────────────────────────────────────
+
+    def refresh_theme(self) -> None:
+        Colors.refresh()
+        # 与消息容器共用同一份预合成实底：容器是实底时标题条同色无缝；
+        # 壁纸/场景主题容器透明时标题条也保持透明，让背景连续。
+        container = self._scroll_area.widget() if self._scroll_area is not None else None
+        if container is not None and container.autoFillBackground():
+            self._base_color = QColor(container.palette().color(container.backgroundRole()))
+        else:
+            self._base_color = None
+        self.update()
 
     def paintEvent(self, event):
+        if self._base_color is None:
+            return
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(0, 0, 0, 1))
+        painter.fillRect(self.rect(), self._base_color)
         painter.end()
 
     def wheelEvent(self, event):
-        area = self.parentWidget()._scroll_area
+        area = self._scroll_area
         if area is not None and scroll_wheel_to(area, event):
             event.accept()
         else:
             super().wheelEvent(event)
 
-
-class _SessionBarBackdrop(QWidget):
-    """独立的无输入背景窗，让下缘渐变和滚动条上的鼠标操作穿透到消息区。"""
-
-    TAIL_HEIGHT = 12
-    top_radius = 0
-
-    def refresh_theme(self) -> None:
-        Colors.refresh()
-        tint = opaque_surface_color(Colors.TEXT_ACCENT, 26, Colors.CONTENT_BG)
-        peak = 237 if theme_manager.is_light_theme() else 230
-        self._fade = QLinearGradient(0, 0, 0, 1)
-        self._fade.setCoordinateMode(QGradient.ObjectBoundingMode)
-        for i in range(17):
-            t = i / 16
-            # 延后衰减，让标题文字所在的上半段也有足够的衬底。
-            progress = t * t
-            opacity = 1 - progress * progress * (3 - 2 * progress)
-            tint.setAlpha(round(peak * opacity))
-            self._fade.setColorAt(t, tint)
-        self.update()
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        self.paint_gradient(painter, QRectF(self.rect()))
-
-    def paint_gradient(self, painter, rect):
-        if self.top_radius:
-            radius = min(self.top_radius, rect.width() / 2, rect.height() / 2)
-            path = QPainterPath()
-            path.setFillRule(Qt.WindingFill)
-            path.addRoundedRect(rect, radius, radius)
-            path.addRect(rect.adjusted(0, radius, 0, 0))
-            painter.setRenderHint(QPainter.Antialiasing)
-            painter.fillPath(path, self._fade)
-        else:
-            painter.fillRect(rect, self._fade)
-
-
-class SessionBar(QWidget):
-    """视口内的定位控件，负责标题表面的尺寸、坐标和可见性。"""
-
-    _LAYER_EVENTS = frozenset((
-        QEvent.Show, QEvent.Hide, QEvent.Resize, QEvent.Move, QEvent.ZOrderChange,
-        QEvent.ParentChange, QEvent.WindowStateChange,
-    ))
-
-    def __init__(self, parent):
-        super().__init__(parent)
-        self._scroll_area = None
-        self._message_layout = None
-        self._welcome_active = False
-        self._message_top_margin = 0
-        self._observed = []
-        self._batching_geometry = False
-        self._covered_web_surfaces = set()
-        self._covered_region = QRegion()
-        self._web_overlap = False
-        self._mask_timer = QTimer(self)
-        self._mask_timer.setSingleShot(True)
-        self._mask_timer.timeout.connect(self._sync_layer_masks)
-        self._native_layers = ()
-        self._native_resize_base_rect = None
-        self._native_resize_base_geometry = ()
-        self.surface = _SessionBarSurface(self)
-        self.title_row = QWidget(self.surface)
-        self._controls = None
-        self._backdrop = None
-        self._mac_title_bar = None
-        self._width_widget = None
-        self._chat_frame = None
-
-    def sizeHint(self):
-        return self.title_row.sizeHint()
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        if not self.surface.isWindow():
-            self.surface.setGeometry(self.rect())
-            self.title_row.setGeometry(self.surface.rect())
-
-    def overlay_on(self, area, message_layout) -> None:
-        hidden = self.isHidden()
-        self.setParent(area)
-        self._scroll_area = area
-        self._bar_container = area.verticalScrollBar().parentWidget()
-        self._bar_top_margin = self._bar_container.layout().contentsMargins().top()
-        self._viewport_top_margin = area.viewportMargins().top()
-        self._message_layout = message_layout
-        self._message_top_margin = message_layout.contentsMargins().top()
-        # 透明 QWebEngineView 的合成纹理可覆盖普通子控件，即使子控件已 raise_。
-        flags = Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint
-        self._width_widget = area.parentWidget() or area
-        self._backdrop = _SessionBarBackdrop(self, flags | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
-        self._backdrop.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self._backdrop.setAttribute(Qt.WA_TranslucentBackground)
-        self._backdrop.setAttribute(Qt.WA_ShowWithoutActivating)
-        self._backdrop.refresh_theme()
-        self.surface.setWindowFlags(flags)
-        self.surface.setAttribute(Qt.WA_TranslucentBackground)
-        self.surface.setAttribute(Qt.WA_ShowWithoutActivating)
-        self._sync_geometry()
-        self.setVisible(not hidden)
-        self._sync_message_inset()
-
-    def _show_layers(self) -> None:
-        # 在最小化期间切回会话也会收到 showEvent，恢复显示时再挂浮层。
-        if self.window().isMinimized():
-            return
-        self._sync_geometry()
-        self._backdrop.show()
-        self.surface.show()
-        self.surface.raise_()
-        if self._controls is not None:
-            self._controls.show()
-            self._controls.raise_()
-        self._attach_mac_layers()
-
     @property
     def message_overlap(self) -> int:
-        if self._scroll_area is None or self.isHidden() or self.title_row.parentWidget() is not self.surface:
-            return 0
-        return max(0, self.y() + self.height() - self._scroll_area.viewport().y())
+        """标题条不覆盖消息区：阅读跳转不再需要垫偏移。"""
+        return 0
 
-    def _mac_sidebar_button_right(self) -> int:
-        """mac 侧栏折叠按钮右缘 + 8（全局 x）；非 mac 或取不到按钮返回 0。
-
-        ★ self.window() 在对话页里可能是 OpenAIChatToolWindow（对话页自身是
-        顶层窗），它没有 titleBar —— 这类场景回落到主窗单例，否则让位整段
-        静默失效，项目头像直接压在 rail 与折叠按钮上（实测）。
-        """
-        bar = getattr(self.window(), "titleBar", None)
-        if bar is None:
-            try:
-                from app.widgets.tab_manager_window import TabManagerWindow
-
-                bar = getattr(TabManagerWindow.get_instance(), "titleBar", None)
-            except Exception:  # noqa: BLE001 — 循环导入/单例未建时静默跳过
-                bar = None
-        if not getattr(bar, "_is_mac", False):
-            return 0
-        button = getattr(bar, "_sidebar_btn", None)
-        if button is None or button.isHidden() or not button.isVisibleTo(bar):
-            return 0
-        return button.mapToGlobal(button.rect().topRight()).x() + 8
-
-    @contextmanager
-    def batch_layout_changes(self):
-        """侧栏动画每步只按最终布局定位一次，分层窗口仍在当前帧提交。"""
-        if self._batching_geometry or not self._observed:
-            yield
-            return
-        self._batching_geometry = True
-        try:
-            yield
-        finally:
-            self._batching_geometry = False
-            if self._observed:
-                self._sync_geometry(defer_masks=True)
-
-    def _sync_geometry(self, drag_offset: QPoint = QPoint(), *, defer_masks=False) -> None:
-        viewport = self._scroll_area.viewport()
-        height = min(self.sizeHint().height(), self._scroll_area.height())
-        area_origin = self._scroll_area.mapToGlobal(QPoint())
-        origin = QPoint(self._width_widget.mapToGlobal(QPoint()).x(), area_origin.y())
-        bounds = QRect(origin.x(), origin.y(), self._width_widget.width(), height)
-        frame = self._chat_frame
-        panel = QRect()
-        radius = 0
-        # 非 None 时只约束 surface（标题行）：窗口按钮左界。backdrop 不受影响。
-        surface_right_limit = None
-        if frame is not None:
-            inset = int(frame._panel_border)
-            panel = QRect(frame.mapToGlobal(QPoint()), frame.size()).adjusted(inset, inset, -inset, -inset)
-            # 以对话列的左留白统一标题行三边，避开面板 QSS 额外的顶部、右侧 margin。
-            pad = max(0, frame.contentsRect().left() + frame.layout().contentsMargins().left() - inset)
-            bounds.setRight(panel.right() - pad)
-            top_cards = getattr(self._scroll_area.parentWidget(), "_top_card_container", None)
-            if top_cards is None or not top_cards.isVisible() or top_cards.height() == 0:
-                bounds.moveTop(panel.top() + pad)
-                bar = self._owner_title_bar()
-                wc = getattr(bar, "window_controls", None)
-                if wc is not None:
-                    # mac 主窗标题栏铺满整宽，按钮组左界取右上角控件而非标题栏本身
-                    available_right = bar.mapToGlobal(QPoint(bar.width() - wc.sizeHint().width(), 0)).x() - 1
-                elif bar is not None:
-                    available_right = bar.mapToGlobal(QPoint()).x() - 1
-                else:
-                    available_right = None
-                # ★ 只约束 surface，不动 bounds：backdrop 的渐变必须继续铺到
-                #   窗口按钮下方（右界取 panel.right()），否则标题栏右端缺一条
-                #   渐变（有回归测试拿像素卡这一点）。此前把限制写在 bounds 上，
-                #   又在下面被 panel.right() 冲掉，运气好等于没生效；现在显式分离。
-                surface_right_limit = available_right
-                radius = max(0, frame._panel_radius - inset)
-        origin = bounds.topLeft()
-        self.setGeometry(0, origin.y() - area_origin.y(), viewport.geometry().right() + 1, height)
-        bounds.setHeight(self.height())
-        if self._controls is not None:
-            bar = self._owner_title_bar()
-            wc = getattr(bar, "window_controls", None)
-            if wc is not None:
-                size = wc.sizeHint()
-                # ★ 组高只有按钮高（28），贴 y=0 会让工作台开关中心停在 14，
-                #   而会话标题行的 ⋯ 中心在 24，同一标题栏上错开 10px。
-                #   按标题栏高度垂直居中，两者与交通灯落在同一条中线。
-                top = max(0, (bar.height() - size.height()) // 2)
-                origin = bar.mapToGlobal(QPoint(bar.width() - size.width(), top))
-            elif bar is not None:
-                size = bar.size()
-                origin = bar.mapToGlobal(QPoint())
-            else:
-                size = self._controls.sizeHint()
-                origin = self.mapToGlobal(QPoint())
-            self._controls.setGeometry(QRect(origin + drag_offset, size))
-        area_bottom = area_origin.y() + self._scroll_area.height() - 1
-        bounds.setBottom(min(bounds.bottom() + self._backdrop.TAIL_HEIGHT, area_bottom))
-        if not panel.isEmpty():
-            left = panel.left()
-            bounds.setLeft(left)
-            bounds.setRight(panel.right())
-            if radius:
-                bounds.setTop(panel.top())
-            bounds = bounds.intersected(panel)
-        # ★ 两套几何，别合并：
-        #   - backdrop（渐变底）铺满内容区，左界取 panel.left()，不随按钮让位；
-        #   - surface（承载项目 avatar / 分支 / 标题）单独让到 mac 侧栏按钮右侧。
-        #   此前两者共用一份 bounds，让位只落在 backdrop 上（surface 在让位前
-        #   就已 setGeometry），表现为「渐变让了、项目 icon 还压在按钮上」。
-        surface_bounds = QRect(bounds)
-        surface_bounds.setHeight(self.height())
-        safe_right = self._mac_sidebar_button_right()
-        if safe_right:
-            surface_bounds.setLeft(max(surface_bounds.left(), safe_right))
-        if surface_right_limit is None:
-            surface_bounds.setRight(bounds.right())
-        else:
-            # 「更多」以右止于右上角按钮组左界：否则铺到窗口最右，正好画在
-            # 关闭按钮上（实测 Windows surface 右缘 1099 vs 应止于 961）。
-            surface_bounds.setRight(max(surface_bounds.left(), min(bounds.right(), surface_right_limit)))
-        surface_resized = self.surface.size() != surface_bounds.size()
-        self.surface.setGeometry(surface_bounds.translated(drag_offset))
-        self.title_row.setGeometry(self.surface.rect())
-        if self._backdrop.top_radius != radius:
-            self._backdrop.top_radius = radius
-            self._backdrop.update()
-        geometry = bounds.translated(drag_offset)
-        backdrop_resized = self._backdrop.size() != geometry.size()
-        moved_left_edge = self._backdrop.x() != geometry.x()
-        self._backdrop.setGeometry(geometry)
-
-        bar_top = self._bar_container.mapToGlobal(QPoint()).y()
-        self._set_scrollbar_inset(0 if self.isHidden() else max(0, bounds.bottom() + 1 - bar_top))
-
-        if defer_masks and not (moved_left_edge and not self._covered_region.isEmpty()):
-            # 合并祖先链上的遮挡扫描，尺寸变化先沿用已知遮挡区。
-            if not self._covered_region.isEmpty():
-                self._apply_layer_masks(self._covered_region)
-            self._mask_timer.start(0)
-        else:
-            self._mask_timer.stop()
-            self._sync_layer_masks(drag_offset)
-        self._sync_message_inset()
-        self._paint_resized_layers(surface_resized, backdrop_resized)
-
-    def _paint_resized_layers(self, surface_resized, backdrop_resized):
-        # Windows 的透明顶层窗在提交 backing store 时才呈现新内容。
-        # 尺寸变化当帧只绘制这两条窄浮层；单纯移动可直接平移已有纹理。
-        if QGuiApplication.platformName() == "windows":
-            if backdrop_resized:
-                self._backdrop.repaint()
-            if surface_resized:
-                self.surface.repaint()
-
-    def sync_native_resize(self, base_rect, target_rect, scale: float) -> None:
-        """按 Windows 的 WM_SIZING 预览标题浮层，绕过等待 Qt relayout。"""
-        if self._backdrop is None or not self.isVisible():
-            return
-        if self._native_resize_base_rect != base_rect or not self._native_resize_base_geometry:
-            self._native_resize_base_rect = base_rect
-            self._native_resize_base_geometry = tuple(
-                (layer, QRect(layer.geometry()))
-                for layer in (self._backdrop, self.surface)
-                if layer is not None and layer.isWindow()
-            )
-        base_left, base_top, base_right, base_bottom = base_rect
-        target_left, target_top, target_right, target_bottom = target_rect
-        dx = round((target_left - base_left) / scale)
-        dy = round((target_top - base_top) / scale)
-        dw = round(((target_right - target_left) - (base_right - base_left)) / scale)
-        old_surface_size = self.surface.size()
-        old_backdrop_size = self._backdrop.size()
-        for layer, geometry in self._native_resize_base_geometry:
-            layer.setGeometry(
-                geometry.x() + dx,
-                geometry.y() + dy,
-                max(1, geometry.width() + dw),
-                geometry.height(),
-            )
-        self.title_row.setGeometry(self.surface.rect())
-        layout = self.title_row.layout()
-        if layout is not None:
-            layout.activate()
-        self._paint_resized_layers(self.surface.size() != old_surface_size, self._backdrop.size() != old_backdrop_size)
-
-    def reset_native_resize(self) -> None:
-        self._native_resize_base_rect = None
-        self._native_resize_base_geometry = ()
-
-    def _set_scrollbar_inset(self, inset: int) -> None:
-        # 只移动轨道的起点，视口继续延伸到渐变下方；Qt 布局负责滑块和点击坐标。
-        layout = self._bar_container.layout()
-        margins = layout.contentsMargins()
-        top = self._bar_top_margin + inset
-        if margins.top() != top:
-            margins.setTop(top)
-            layout.setContentsMargins(margins)
-
-    @staticmethod
-    def _is_popup(widget) -> bool:
-        return isinstance(widget, QDialog) or widget.windowType() in (Qt.Popup, Qt.ToolTip, Qt.Tool)
-
-    def _sync_layer_masks(self, drag_offset=QPoint()) -> None:
-        # 原生浮窗跨过了 QWidget 的堆叠边界。按消息区祖先链向上，只为前方兄弟控件让位。
-        covered = QRegion()
-        controls = self._owner_title_bar()
-        for branch, parent in zip(self._observed, self._observed[1:]):
-            for sibling in reversed(parent.children()):
-                if sibling is branch:
-                    break
-                if not isinstance(sibling, QWidget) or sibling is self or sibling.isWindow():
-                    continue
-                # 滚动条容器属于消息区，顶部留白应完整合成标题渐变。
-                if sibling is self._bar_container or sibling is controls:
-                    continue
-                if sibling.isVisible() and not sibling.testAttribute(Qt.WA_TransparentForMouseEvents):
-                    region = sibling.mask()
-                    if region.isEmpty():
-                        region = QRegion(sibling.rect())
-                    region.translate(sibling.mapToGlobal(QPoint()) + drag_offset)
-                    covered |= region
-
-        viewport = self._scroll_area.viewport()
-        viewport_rect = QRect(viewport.mapToGlobal(QPoint()) + drag_offset, viewport.size())
-        web_region = covered.intersected(self._backdrop.geometry()).intersected(viewport_rect)
-        self._web_overlap = not web_region.isEmpty()
-        self._sync_web_surfaces(web_region.translated(-drag_offset))
-
-        owner = self.window()
-        for popup in QApplication.topLevelWidgets():
-            if popup in (self.surface, self._backdrop, self._controls) or not popup.isVisible() or not self._is_popup(popup):
-                continue
-            parent = popup.parentWidget()
-            if (parent is not None and parent.window() in (owner, self.surface, self._controls)) or popup in (
-                QApplication.activeModalWidget(), QApplication.activePopupWidget()
-            ):
-                covered |= QRegion(popup.frameGeometry())
-
-        self._covered_region = covered
-        self._apply_layer_masks(covered)
-
-    def _apply_layer_masks(self, covered):
-        for layer in (self._backdrop, self.surface, self._controls):
-            if layer is None:
-                continue
-            visible = QRegion(layer.rect()).subtracted(covered.translated(-layer.pos()))
-            if visible == QRegion(layer.rect()):
-                if not layer.mask().isEmpty():
-                    layer.clearMask()
-            else:
-                # Qt 把空 mask 当成取消裁剪，用窗外的像素表示完全遮挡。
-                mask = visible if not visible.isEmpty() else QRegion(-1, -1, 1, 1)
-                if layer.mask() != mask:
-                    layer.setMask(mask)
-
-    def _sync_web_surfaces(self, region: QRegion) -> None:
-        # 透明网页默认最后合成。标题让位的同时，交叠的网页也要交回 QWidget 堆叠顺序。
-        covered = set()
-        if not region.isEmpty():
-            from PyQt5.QtWebEngineWidgets import QWebEngineView
-
-            for view in self._scroll_area.findChildren(QWebEngineView):
-                if view.isVisible() and region.intersects(QRect(view.mapToGlobal(QPoint()), view.size())):
-                    surface = view.focusProxy()
-                    if hold_web_surface(surface, self):
-                        covered.add(surface)
-        if covered == self._covered_web_surfaces:
-            return
-        for surface in self._covered_web_surfaces - covered:
-            release_web_surface(surface, self)
-        self._covered_web_surfaces = covered
-        self.window().update()
+    # ── 显隐 / 平台 ───────────────────────────────────────
 
     def set_welcome_mode(self, active: bool) -> None:
         self._welcome_active = active
         self.setVisible(not active)
-        if self._scroll_area is not None:
-            margins = self._scroll_area.viewportMargins()
-            margins.setTop(0 if active else self._viewport_top_margin)
-            self._scroll_area.setViewportMargins(margins)
-            # 父窗口首次显示前切到欢迎页时，Qt 不一定会派发 hideEvent。
-            if active:
-                self._set_scrollbar_inset(0)
-            self._sync_message_inset()
+        self._sync_message_inset()
+
+    def _sync_message_inset(self) -> None:
+        """欢迎页让欢迎卡贴视口顶（顶留白归零），回到会话页恢复原基线。
+
+        实心标题条不覆盖消息区，但欢迎页沿用旧口令：视口顶距与消息 layout
+        top margin 同时清零，欢迎卡才能从滚动区 y=0 开始。
+        """
+        area = self._scroll_area
+        if area is None:
+            return
+        margins = area.viewportMargins()
+        top = 0 if self._welcome_active else self._viewport_top_margin
+        if margins.top() != top:
+            margins.setTop(top)
+            area.setViewportMargins(margins)
+        if self._message_layout is not None:
+            msg_margins = self._message_layout.contentsMargins()
+            msg_top = 0 if self._welcome_active else self._message_top_margin
+            if msg_margins.top() != msg_top:
+                msg_margins.setTop(msg_top)
+                self._message_layout.setContentsMargins(msg_margins)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._scroll_area is None:
+            return
+        bar = self._get_mac_title_bar()
+        slot = getattr(bar, "session_slot", None)
+        if slot is not None:
+            # 只借出当前会话的控件；标签切换和欢迎页继续由本页的显隐驱动。
+            self._mac_title_bar = bar
+            slot.layout().addWidget(self.title_row)
+            self.title_row.installEventFilter(bar.top_row_drag)
+            self.title_row.show()
+            self.setFixedHeight(0)
+            return
+        self._attach_owner()
+        self._sync_top_pad()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if self.title_row.parentWidget() is not self:
+            bar = self._mac_title_bar
+            if bar is not None:
+                self.title_row.removeEventFilter(bar.top_row_drag)
+            self.title_row.setParent(self)
+            self.layout().addWidget(self.title_row)
+            self.title_row.show()
+            self._mac_title_bar = None
+            self.setMinimumHeight(0)
+            self.setMaximumHeight(16777215)
+            self.updateGeometry()
+            return
+        owner = self.window()
+        if getattr(getattr(owner, "titleBar", None), "session_backdrop", None) is self:
+            owner.set_session_backdrop(None)
 
     def _get_mac_title_bar(self):
         if sys.platform != "darwin":
@@ -488,145 +279,15 @@ class SessionBar(QWidget):
             return bar
         return self._get_mac_title_bar()
 
-    def _sync_message_inset(self) -> None:
-        if self._message_layout is None:
-            return
-        margins = self._message_layout.contentsMargins()
-        top = 0 if self._welcome_active else self._message_top_margin + self.message_overlap
-        if margins.top() != top:
-            margins.setTop(top)
-            self._message_layout.setContentsMargins(margins)
-
-    def _attach_mac_layers(self) -> None:
-        if QGuiApplication.platformName() != "cocoa":
-            return
-        from AppKit import NSWindowAbove
-        from qframelesswindow.utils.mac_utils import getNSWindow
-
-        owner = getNSWindow(self.window().winId())
-        layers = tuple(getNSWindow(w.winId()) for w in (self._backdrop, self.surface, self._controls) if w is not None)
-        if owner is None or any(layer is None for layer in layers):
-            return
-        for layer in layers:
-            if layer.parentWindow() != owner:
-                owner.addChildWindow_ordered_(layer, NSWindowAbove)
-        self._native_layers = layers
-
-    def eventFilter(self, obj, event):
-        kind = event.type()
-        if kind not in self._LAYER_EVENTS or not isinstance(obj, QWidget):
-            return False
-        if kind in (QEvent.Move, QEvent.Resize) and (
-            obj in self._observed or obj is getattr(self.window(), "titleBar", None)
-        ):
-            # AppKit 的原生拖动循环会同步平移子窗口。侧栏动画则在 splitter 分配完宽度时统一定位。
-            native_move = kind == QEvent.Move and self._native_layers and obj.isWindow()
-            if not self._batching_geometry and not native_move:
-                self._sync_geometry(defer_masks=True)
-            return False
-        if obj not in self._observed:
-            if obj in (self, self.surface, self._backdrop, self._controls):
-                return False
-            if (
-                obj.parentWidget() in self._observed[1:]
-                or (obj.isWindow() and self._is_popup(obj))
-                or (self._web_overlap and self._scroll_area.viewport().isAncestorOf(obj))
-            ):
-                # 合并通知滑入、控件重排产生的事件，等 Qt 完成显隐和堆叠调整再取几何。
-                self._mask_timer.start(0)
-            return False
-        if obj.isWindow() and event.type() == QEvent.WindowStateChange:
-            if obj.isMinimized():
-                if self._controls is not None:
-                    self._controls.hide()
-                self.surface.hide()
-                self._backdrop.hide()
-            elif self.isVisible() and obj.isVisible():
-                self._show_layers()
-        if kind == QEvent.ZOrderChange:
-            self._mask_timer.start(0)
-        return super().eventFilter(obj, event)
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        if self._scroll_area is None:
-            return
-        bar = self._get_mac_title_bar()
-        slot = getattr(bar, "session_slot", None)
-        if slot is not None:
-            # 只借出当前会话的控件；标签切换和欢迎页继续由本页的显隐驱动。
-            self._mac_title_bar = bar
-            slot.layout().addWidget(self.title_row)
-            self.title_row.installEventFilter(bar.top_row_drag)
-            self.title_row.show()
-            self.resize(0, 0)
-            self._set_scrollbar_inset(0)
-            self._sync_message_inset()
-            return
-        # 侧栏伸缩、分隔条拖动及整窗移动均可能只改变祖先的坐标。
-        if not self._observed:
-            self._chat_frame = None
-            self._width_widget = self._scroll_area.parentWidget() or self._scroll_area
-            widget = self._scroll_area.viewport()
-            while widget is not None:
-                if widget.objectName() == "chatWrapper":
-                    self._width_widget = widget
-                elif widget.objectName() == "chatFrame" and hasattr(widget, "_panel_radius"):
-                    self._chat_frame = widget
-                self._observed.append(widget)
-                if widget.isWindow():
-                    break
-                widget = widget.parentWidget()
-            QApplication.instance().installEventFilter(self)
-        owner = self.window()
-        if hasattr(owner, "set_session_backdrop"):
-            self._controls = owner.titleBar.window_controls
-            # 固定大小的按钮窗口由系统直接平移，拖宽时无需等待整条分层窗口重绘。
-            self._controls.setParent(self, self.surface.windowFlags() | Qt.WindowDoesNotAcceptFocus)
-            self._controls.setAttribute(Qt.WA_TranslucentBackground)
-            self._controls.setAttribute(Qt.WA_ShowWithoutActivating)
-            self._controls.installEventFilter(owner.titleBar.top_row_drag)
-            owner.set_session_backdrop(self._backdrop)
-            self.surface.installEventFilter(owner.titleBar.top_row_drag)
-        self._show_layers()
-
-    def hideEvent(self, event):
-        super().hideEvent(event)
-        if self.title_row.parentWidget() is not self.surface:
-            bar = self._mac_title_bar
-            if bar is not None:
-                self.title_row.removeEventFilter(bar.top_row_drag)
-            self.title_row.setParent(self.surface)
-            self.title_row.show()
-            self._mac_title_bar = None
-            return
-        controls = getattr(self.window(), "titleBar", None)
-        if self._backdrop is not None and getattr(controls, "session_backdrop", None) is self._backdrop:
-            self._controls.clearMask()
-            self._controls.setParent(controls, Qt.Widget)
-            controls.layout().addWidget(self._controls)
-            self._controls.show()
-            self.window().set_session_backdrop(None)
-        self._controls = None
-        if self._scroll_area is not None:
-            for layer in self._native_layers:
-                owner = layer.parentWindow()
-                if owner is not None:
-                    owner.removeChildWindow_(layer)
-            self._native_layers = ()
-            self.surface.hide()
-            self._backdrop.hide()
-            self._set_scrollbar_inset(0)
-            QApplication.instance().removeEventFilter(self)
-            self._mask_timer.stop()
-            self._observed.clear()
-            self._web_overlap = False
-            self._sync_web_surfaces(QRegion())
-        self._sync_message_inset()
-
-    def refresh_theme(self) -> None:
-        if self._backdrop is not None:
-            self._backdrop.refresh_theme()
+    def _mac_sidebar_button_right(self) -> int:
+        """mac 侧栏折叠按钮右缘 + 8（全局 x）；非 mac 或取不到按钮返回 0。"""
+        bar = self._owner_title_bar()
+        if not getattr(bar, "_is_mac", False):
+            return 0
+        button = getattr(bar, "_sidebar_btn", None)
+        if button is None or button.isHidden() or not button.isVisibleTo(bar):
+            return 0
+        return button.mapToGlobal(button.rect().topRight()).x() + 8
 
 
 class TitleBarModule(UIModule):

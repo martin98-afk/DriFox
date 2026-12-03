@@ -80,15 +80,16 @@ def test_session_title_and_menu_follow_workbench_toggle(ui_session, ui_app, qtbo
                     assert tm.childAt(control.mapTo(tm, point)) is control
             assert abs(button.mapTo(tm, button.rect().center()).y() - toggle.mapTo(tm, toggle.rect().center()).y()) <= 1
         else:
-            surface = chat._session_bar.surface
-            assert surface.geometry().contains(title_rect.center())
-            assert viewport.mapFromGlobal(title_rect.center()).y() >= 0
-            assert chat._session_bar.message_overlap >= title.height() // 2
-            assert surface.mask().isEmpty() or surface.mask().contains(surface.mapFromGlobal(title_rect.center()))
+            header = chat._session_bar
+            assert header.isAncestorOf(title)
+            assert header.rect().contains(header.mapFromGlobal(title_rect.center()))
+            assert title_rect.bottom() < viewport.mapToGlobal(QPoint()).y()
+            assert chat._session_bar.message_overlap == 0
             assert tm._chat_frame.rect().contains(tm._chat_frame.mapFromGlobal(title_rect.center()))
         assert button.parentWidget() is chat._session_bar.title_row
         menu_right = button.mapToGlobal(button.rect().topRight()).x()
-        assert 0 <= chat._session_bar.title_row.width() - button.geometry().right() - 1 <= 8
+        # 右侧留白至少 4px；窗口按钮压在同一水平带时还会再让出按钮组宽度。
+        assert chat._session_bar.title_row.width() - button.geometry().right() - 1 >= 4
         assert menu_right < toggle.mapToGlobal(QPoint()).x()
         if expanded and not tm.titleBar._is_mac:
             assert menu_right < tm._workbench_frame.mapToGlobal(QPoint()).x()
@@ -172,149 +173,26 @@ def test_drag_from_across_top_row(ui_session, ui_app, qtbot, monkeypatch):
 
 
 @pytest.mark.ui
-def test_title_gradient_continues_under_window_controls(ui_app, ui_session, qtbot, monkeypatch):
-    from PyQt5.QtGui import QColor, QGradient, QLinearGradient
+def test_window_buttons_receive_hits_at_edges(ui_app, ui_session, qtbot):
+    """窗口按钮四角必须由按钮自己接收命中，且按钮组仍挂在 titleBar 上。
 
-    tm = ui_app["tm"]
-    bar = tm.titleBar
-    tm.set_workbench_visible(False, animate=False)
-    if bar._is_mac:
-        pytest.skip("macOS 主窗口使用独立标题行")
-    old_size = tm.size()
-    try:
-        tm.resize(960, 640)
-        backdrop = ui_session._session_bar._backdrop
-        qtbot.waitUntil(backdrop.isVisible)
-        fade = QLinearGradient(0, 0, 0, 1)
-        fade.setCoordinateMode(QGradient.ObjectBoundingMode)
-        fade.setColorAt(0, QColor("#ed4382"))
-        fade.setColorAt(1, QColor("#3243ce"))
-        monkeypatch.setattr(backdrop, "_fade", fade)
-
-        # 每次 resize 同步返回后立即取原生渐变层，覆盖旧按钮位置和新边界两侧。
-        for width in (990, 1040, 1120):
-            wc = getattr(bar, "window_controls", None)
-            edge = wc if wc is not None else bar
-            previous_edge = edge.mapToGlobal(QPoint(2, 10))
-            tm.resize(width, tm.height())
-            assert previous_edge.x() < edge.mapToGlobal(QPoint()).x()
-            image = backdrop.grab().toImage()
-            scale = backdrop.devicePixelRatioF()
-            for point in (previous_edge, edge.mapToGlobal(QPoint(-2, 10)), edge.mapToGlobal(QPoint(2, 10))):
-                local = backdrop.mapFromGlobal(point)
-                assert backdrop.rect().contains(local)
-                assert backdrop.mask().isEmpty() or backdrop.mask().contains(local)
-                color = image.pixelColor(round(local.x() * scale), round(local.y() * scale))
-                assert abs(color.green() - 67) <= 4 and color.alpha() == 255
-    finally:
-        tm.resize(old_size)
-
-
-@pytest.mark.ui
-def test_window_controls_follow_live_resize_before_idle(ui_app, ui_session, qtbot, monkeypatch):
-    import sys
-    if sys.platform != "win32":
-        pytest.skip("检查 Windows 分层窗口实际呈现的位置")
-    import win32gui
-
-    tm = ui_app["tm"]
-    header = ui_session._session_bar
-    old_size = tm.size()
-    scans = []
-    sync = header._sync_layer_masks
-
-    def count_scans(*args):
-        scans.append(1)
-        return sync(*args)
-
-    monkeypatch.setattr(header, "_sync_layer_masks", count_scans)
-    try:
-        tm.resize(920, 640)
-        qtbot.waitUntil(lambda: not tm._resize_blocking)
-        for width in range(948, 1280, 28):
-            scans.clear()
-            tm.resize(width, 640)
-            # 不等待定时器、不 grab（grab 会强制补画），直接读取 Win32 可见窗口的边界。
-            right = win32gui.GetWindowRect(int(tm.titleBar.window_controls.winId()))[2]
-            owner_right = win32gui.GetClientRect(int(tm.winId()))[2]
-            owner_right = win32gui.ClientToScreen(int(tm.winId()), (owner_right, 0))[0]
-            assert abs(right - owner_right) <= 1, (width, right, owner_right)
-            assert len(scans) <= 1, (width, len(scans))
-    finally:
-        tm.resize(old_size)
-
-
-@pytest.mark.ui
-def test_session_title_follows_native_resize_before_qt_idle(ui_app, ui_session, qtbot):
-    import ctypes
-    import sys
-
-    if sys.platform != "win32":
-        pytest.skip("检查 Windows 原生缩放消息下的会话标题")
-    import win32gui
-    from ctypes.wintypes import RECT
-
-    tm = ui_app["tm"]
-    header = ui_session._session_bar
-    hwnd = int(tm.winId())
-    qtbot.waitUntil(lambda: header._backdrop.isVisible())
-    current = RECT()
-    assert ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(current))
-    base = (current.left, current.top, current.right, current.bottom)
-    base_width = header._backdrop.width()
-    button = ui_session._share_btn
-    base_button_right = button.mapToGlobal(button.rect().topRight()).x()
-    scale = tm.devicePixelRatioF()
-    tm._native_resize_anchor = None
-    win32gui.SendMessage(hwnd, tm._WM_ENTERSIZEMOVE, 0, 0)
-    try:
-        for delta in (24, 56, 56):
-            target = RECT(base[0], base[1], base[2] + delta, base[3])
-            win32gui.SendMessage(hwnd, tm._WM_SIZING, 2, ctypes.addressof(target))
-            expected = round(delta / scale)
-            assert abs(header._backdrop.width() - base_width - expected) <= 1
-            button_right = button.mapToGlobal(button.rect().topRight()).x()
-            assert abs(button_right - base_button_right - expected) <= 1
-            assert win32gui.IsWindow(int(header._backdrop.winId()))
-    finally:
-        win32gui.SendMessage(hwnd, tm._WM_EXITSIZEMOVE, 0, 0)
-
-
-@pytest.mark.ui
-def test_window_buttons_receive_native_hits_at_edges(ui_app, ui_session, qtbot):
+    旧版会话标题浮层会把 window_controls 借到独立顶层窗上，才需要用
+    WindowFromPoint 验证桌面 z 序；现在按钮组回到 titleBar 的普通子控件，
+    Qt 命中即代表可点，桌面其他 topmost 应用不再参与判定。
+    """
     if QApplication.platformName() != "windows":
-        pytest.skip("检查 Windows 透明窗口的逐像素命中")
-    import win32con
-    import win32gui
+        pytest.skip("只在 Windows 上检查窗口按钮命中")
 
     tm = ui_app["tm"]
     bar = tm.titleBar
     group = bar.window_controls
-    # WindowFromPoint 读取整个桌面的 z 序，采样期间将测试浮层置顶。
-    hwnd = int(group.winId())
-    flags = win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE
-    was_topmost = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE) & win32con.WS_EX_TOPMOST
-    original = tm.pos()
-    screen = tm.screen().availableGeometry()
-    try:
-        tm.move(screen.center().x() - tm.width() + group.width(), screen.center().y())
-        tm.raise_()
-        qtbot.waitExposed(group)
-        group.raise_()
-        group.repaint()
-        win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0, flags)
-        scale = group.devicePixelRatioF()
-        for button in (bar._workbench_btn, bar.minBtn, bar.maxBtn, bar.closeBtn):
-            rect = button.rect().adjusted(1, 1, -1, -1)
-            for point in (rect.topLeft(), rect.bottomRight(), rect.bottomLeft(), rect.topRight()):
-                local = button.mapTo(group, point)
-                native = win32gui.ClientToScreen(hwnd, (round(local.x() * scale), round(local.y() * scale)))
-                hit = win32gui.WindowFromPoint(native)
-                assert hit == hwnd, (button, point, win32gui.GetClassName(hit),
-                                     group.grab().toImage().pixelColor(round(local.x()*scale), round(local.y()*scale)).alpha(),
-                                     group.mask().contains(local), group.mask().isEmpty(), win32gui.GetWindowRect(hwnd))
-                assert group.childAt(local) is button
-    finally:
-        if not was_topmost:
-            win32gui.SetWindowPos(hwnd, win32con.HWND_NOTOPMOST, 0, 0, 0, 0, flags)
-        tm.move(original)
+    tm.resize(1000, 680)
+    qtbot.waitUntil(lambda: group.isVisible() and group.width() > 0, timeout=5000)
+    assert bar.isAncestorOf(group)
+    assert group.window() is tm
+
+    for button in (bar._workbench_btn, bar.minBtn, bar.maxBtn, bar.closeBtn):
+        assert button.isVisible()
+        rect = button.rect().adjusted(1, 1, -1, -1)
+        for point in (rect.topLeft(), rect.bottomRight(), rect.bottomLeft(), rect.topRight()):
+            assert group.childAt(button.mapTo(group, point)) is button, (button, point)
