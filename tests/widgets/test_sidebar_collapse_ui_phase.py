@@ -69,6 +69,8 @@ class _StubWindow(QObject):
     def _on_sidebar_anim_finished(self):
         return TabManagerWindow._on_sidebar_anim_finished(self)
 
+    _set_animated_splitter_sizes = setSizes
+
     def _splitter_sizes_with_left(self, left_w):
         return [left_w, max(0, 800 - left_w)]
 

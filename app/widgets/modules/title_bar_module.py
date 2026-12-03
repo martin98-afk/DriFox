@@ -23,6 +23,7 @@ host 方法/属性引用均经 getattr 兜底（模块对宿主弱耦合：主�
 """
 
 import sys
+from contextlib import contextmanager
 
 from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, Qt, QTimer
 from PyQt5.QtGui import QColor, QGradient, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QRegion
@@ -113,6 +114,7 @@ class SessionBar(QWidget):
         self._welcome_active = False
         self._message_top_margin = 0
         self._observed = []
+        self._batching_geometry = False
         self._covered_web_surfaces = set()
         self._covered_region = QRegion()
         self._web_overlap = False
@@ -203,6 +205,20 @@ class SessionBar(QWidget):
         if button is None or button.isHidden() or not button.isVisibleTo(bar):
             return 0
         return button.mapToGlobal(button.rect().topRight()).x() + 8
+
+    @contextmanager
+    def batch_layout_changes(self):
+        """侧栏动画每步只按最终布局定位一次，分层窗口仍在当前帧提交。"""
+        if self._batching_geometry or not self._observed:
+            yield
+            return
+        self._batching_geometry = True
+        try:
+            yield
+        finally:
+            self._batching_geometry = False
+            if self._observed:
+                self._sync_geometry(defer_masks=True)
 
     def _sync_geometry(self, drag_offset: QPoint = QPoint(), *, defer_masks=False) -> None:
         viewport = self._scroll_area.viewport()
@@ -500,9 +516,13 @@ class SessionBar(QWidget):
         kind = event.type()
         if kind not in self._LAYER_EVENTS or not isinstance(obj, QWidget):
             return False
-        if kind in (QEvent.Move, QEvent.Resize) and obj is getattr(self.window(), "titleBar", None):
-            # 按钮和聊天面板可能分两次移动；同步刷新标题宽度与渐变层上的按钮。
-            self._sync_geometry(defer_masks=True)
+        if kind in (QEvent.Move, QEvent.Resize) and (
+            obj in self._observed or obj is getattr(self.window(), "titleBar", None)
+        ):
+            # AppKit 的原生拖动循环会同步平移子窗口。侧栏动画则在 splitter 分配完宽度时统一定位。
+            native_move = kind == QEvent.Move and self._native_layers and obj.isWindow()
+            if not self._batching_geometry and not native_move:
+                self._sync_geometry(defer_masks=True)
             return False
         if obj not in self._observed:
             if obj in (self, self.surface, self._backdrop, self._controls):
@@ -515,9 +535,6 @@ class SessionBar(QWidget):
                 # 合并通知滑入、控件重排产生的事件，等 Qt 完成显隐和堆叠调整再取几何。
                 self._mask_timer.start(0)
             return False
-        # AppKit 在原生拖动循环内同步移动子窗口，避免 Qt 再按屏幕坐标逐帧追赶。
-        if event.type() == QEvent.Move and self._native_layers and obj.isWindow():
-            return False
         if obj.isWindow() and event.type() == QEvent.WindowStateChange:
             if obj.isMinimized():
                 if self._controls is not None:
@@ -526,9 +543,7 @@ class SessionBar(QWidget):
                 self._backdrop.hide()
             elif self.isVisible() and obj.isVisible():
                 self._show_layers()
-        if kind in (QEvent.Resize, QEvent.Move):
-            self._sync_geometry(defer_masks=True)
-        elif kind == QEvent.ZOrderChange:
+        if kind == QEvent.ZOrderChange:
             self._mask_timer.start(0)
         return super().eventFilter(obj, event)
 

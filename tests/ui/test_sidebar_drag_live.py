@@ -92,7 +92,10 @@ def _assert_title_edges(tm, mw):
 
 
 @pytest.mark.ui
-def test_title_follows_sidebar_animation_frames(ui_app, qtbot, monkeypatch):
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_title_follows_sidebar_animation_frames(ui_app, qtbot, monkeypatch, side):
+    from unittest.mock import Mock
+
     from app.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
@@ -101,19 +104,30 @@ def test_title_follows_sidebar_animation_frames(ui_app, qtbot, monkeypatch):
     header = mw._session_bar
     was_welcome = header._welcome_active
     header.set_welcome_mode(False)
-    original = tm._tab_panel._collapsed
+    sync = Mock(wraps=header._sync_geometry)
+    monkeypatch.setattr(header, "_sync_geometry", sync)
+    button = tm.titleBar._sidebar_btn if side == "left" else tm.titleBar._workbench_btn
+
+    def expanded():
+        return not tm._tab_panel._collapsed if side == "left" else tm.is_workbench_visible()
+
+    original = expanded()
     try:
-        for collapsed in (not original, original):
-            tm.titleBar._sidebar_btn.click()
-            assert tm._tab_panel._collapsed == collapsed
-            anim = tm._sidebar_anim
+        for target in (not original, original):
+            button.click()
+            assert expanded() == target
+            anim = tm._sidebar_anim if side == "left" else tm._wb_anim
             assert anim is not None and anim.state() == anim.Running
-            for fraction in (0.25, 0.5, 0.75, 1):
+            for fraction in (0.25, 0.5, 0.75):
+                sync.reset_mock()
                 anim.setCurrentTime(int(anim.duration() * fraction))
+                assert sync.call_count <= 1
                 _assert_title_edges(tm, mw)
+            anim.setCurrentTime(anim.duration())
+            _assert_title_edges(tm, mw)
     finally:
-        if tm._tab_panel._collapsed != original:
-            tm.titleBar._sidebar_btn.click()
+        if expanded() != original:
+            button.click()
         header.set_welcome_mode(was_welcome)
 
 

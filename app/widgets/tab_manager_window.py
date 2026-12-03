@@ -1858,6 +1858,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
     # ── 工作台显隐动画 ──
 
+    def _set_animated_splitter_sizes(self, sizes: List[int]) -> None:
+        header = getattr(self.get_current_window(), "_session_bar", None)
+        if isinstance(header, SessionBar):
+            with header.batch_layout_changes():
+                self._splitter.setSizes(sizes)
+        else:
+            self._splitter.setSizes(sizes)
+
     def _apply_wb_width(self, w: float) -> None:
         """动画帧：把工作台窗格宽度推到指定值（从对话区借/还空间，总宽不变）
 
@@ -1877,7 +1885,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 left = sizes[0]
             wb = max(0, min(int(round(w)), frame.maximumWidth()))
             chat = max(0, total - left - wb)
-            self._splitter.setSizes([left, chat, wb])
+            self._set_animated_splitter_sizes([left, chat, wb])
         except Exception:
             pass
 
@@ -3988,7 +3996,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         """动画每帧：更新 splitter 宽度；跨阈值时切换 TabPanel 紧凑/展开 UI"""
         w = int(round(value))
         # ★ 必须三值：缺工作台窗格会被 QSplitter 压到 0/最小宽度（见 helper 注释）
-        self._splitter.setSizes(self._splitter_sizes_with_left(w))
+        self._set_animated_splitter_sizes(self._splitter_sizes_with_left(w))
 
         # 跨阈值切换 UI：展开途中宽度升到展开线（= 折叠线 + 滞回区）时切完整。
         # ★ 坐标系：本方法 w 是 **frame 宽**（直接喂给 setSizes），而
