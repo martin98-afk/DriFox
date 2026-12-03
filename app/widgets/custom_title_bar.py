@@ -32,8 +32,8 @@ from PyQt5.QtCore import (
     QVariantAnimation,
     pyqtSignal,
 )
-from PyQt5.QtGui import QColor, QCursor, QIcon, QLinearGradient, QPainter, QPainterPath, QRegion
-from PyQt5.QtWidgets import QApplication, QHBoxLayout, QLabel, QMenu, QPushButton, QSizePolicy, QWidget, QWidgetAction
+from PyQt5.QtGui import QColor, QCursor, QIcon, QLinearGradient, QPainter
+from PyQt5.QtWidgets import QApplication, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QWidget, QWidgetAction
 
 from loguru import logger
 from qframelesswindow.titlebar import TitleBarBase
@@ -43,13 +43,14 @@ from app.utils.design_tokens import (
     Colors,
     font_size_css,
     get_icon_button_style,
-    get_popup_menu_style,
+    get_popup_menu_container_style,
     readable_text_on,
     scale_font_size,
     scale_icon_size,
 )
 from app.utils.main_thread_watchdog import resume_reporting, suspend_reporting
 from app.utils.utils import get_font_family_css, get_icon
+from app.widgets.rounded_menu import RoundedMenu
 
 # ── Windows 原生消息常量（仅 win32 分支使用，模块级常量避免热路径重复定义）──
 _WM_SYSCOMMAND = 0x0112
@@ -570,19 +571,25 @@ class SidebarPageButton(CustomTabButton):
             self._close_btn.setVisible(active)
 
 
-class _PageMenu(QMenu):
-    """行本身交给 QMenu 处理选择与方向键，关闭按钮单独命中。"""
+class _PageMenu(RoundedMenu):
+    """行本身交给 QMenu 处理选择与方向键，关闭按钮单独命中。
+
+    自绘行（QWidgetAction）只能用容器层样式：QMenu::item padding 或 QSS
+    min-width 会让菜单窗口宽与 action 行宽脱钩，选中行底色填不满（右侧留
+    空、定位也随之偏出锚点）。行宽由 add_page 显式撑到容器内容宽。
+    """
+
+    # 菜单内容区最小宽（QSS min-width 与行宽共用，保证自绘行铺满内容区）
+    _MENU_WIDTH = 168
 
     def __init__(self, anchor):
         super().__init__(anchor)
         self.close_page_id = None
-        self.setWindowFlags(self.windowFlags() | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setMinimumWidth(168)
+        self.setMinimumWidth(self._MENU_WIDTH)
         self.setStyleSheet(f"""
-            {get_popup_menu_style(min_width=168)}
+            {get_popup_menu_container_style(min_width=self._MENU_WIDTH)}
             QWidget#pageRow {{ background: transparent; border-radius: 6px; }}
-            QWidget#pageRow:hover, QMenu::item:selected {{ background: {Colors.TAB_HOVER_BG}; }}
+            QWidget#pageRow:hover {{ background: {Colors.TAB_HOVER_BG}; }}
             QWidget#pageRow[current="true"] {{ background: {Colors.TAB_ACTIVE_BG}; }}
             QLabel {{ background: transparent; color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(13)} }}
             QWidget[current="true"] QLabel {{ font-weight: 600; }}
@@ -590,13 +597,6 @@ class _PageMenu(QMenu):
                           color: {Colors.TEXT_SECONDARY}; {get_font_family_css()} {font_size_css(16)} }}
             QPushButton:hover {{ background: {Colors.TAB_HOVER_BG}; }}
         """)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        # Windows 菜单的原生矩形底有时仍会露出；同时裁掉四角的绘制与命中区域。
-        path = QPainterPath()
-        path.addRoundedRect(QRectF(self.rect()), 10, 10)
-        self.setMask(QRegion(path.toFillPolygon().toPolygon()))
 
     def add_page(self, page, current):
         row = QWidget(self)
@@ -614,6 +614,8 @@ class _PageMenu(QMenu):
         label.setTextFormat(Qt.PlainText)
         layout.addWidget(label, 1)
         row.setMinimumHeight(32)
+        # QWidgetAction 的 widget 不会被 QMenu 拉伸到窗口宽，显式撑满内容区。
+        row.setMinimumWidth(self._MENU_WIDTH)
         if page._closable:
             close = QPushButton("×", row)
             close.setFixedSize(22, 22)

@@ -523,8 +523,9 @@ class TestNewChatRow:
         fake_list = _MM()
         fake_tree = _MM()
         fake_sep = _MM()
-        with patch("app.widgets.tab_panel.QMenu") as _menu_cls:
+        with patch("app.widgets.tab_panel.RoundedMenu") as _menu_cls:
             menu_inst = _menu_cls.return_value
+            menu_inst.sizeHint.return_value.width.return_value = 168
             menu_inst.addAction.side_effect = [fake_temp, fake_list, fake_tree]
             menu_inst.addSeparator.return_value = fake_sep
             menu_inst.exec_.return_value = fake_temp
@@ -533,8 +534,9 @@ class TestNewChatRow:
         assert labels == ["新建临时对话页", "列表模式", "工作区树模式"]
         assert emitted == ["temp"]
         # 选「列表模式」→ set_mode(list)
-        with patch("app.widgets.tab_panel.QMenu") as _menu_cls, patch.object(panel, "set_mode") as _set_mode:
+        with patch("app.widgets.tab_panel.RoundedMenu") as _menu_cls, patch.object(panel, "set_mode") as _set_mode:
             menu_inst = _menu_cls.return_value
+            menu_inst.sizeHint.return_value.width.return_value = 168
             menu_inst.addAction.side_effect = [fake_temp, fake_list, fake_tree]
             menu_inst.exec_.return_value = fake_list
             panel._show_new_chat_menu()

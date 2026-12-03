@@ -67,6 +67,7 @@ from app.utils.scroll_tuning import install_fast_wheel
 from app.utils.utils import get_font_family_css, get_icon, get_unified_font
 from app.widgets.cards.settings.gitee_card import GiteeAccountRow
 from app.widgets.elided_label import _ElidedLabel
+from app.widgets.rounded_menu import RoundedMenu
 from app.widgets.simple_hover_tooltip import install_hover_tooltip
 from app.widgets.workspace_tree import (
     _SCROLLBAR_RESERVE,
@@ -2793,10 +2794,12 @@ class TabPanel(QWidget):
         """行尾三点菜单：更多新建方式 + 对话页显示模式切换
 
         原 _mode_btn（模式切换）已并入本菜单 —— 顶栏只保留一个三点入口。
+        定位与样式对齐标题栏「切换页面」菜单：右缘对齐锚点、下沉 5px；
+        RoundedMenu 保证 macOS 不走原生 NSMenu，QSS 圆角/行高才能生效。
         """
         from PyQt5.QtCore import QPoint
 
-        menu = QMenu(self._new_more_btn)
+        menu = RoundedMenu(self._new_more_btn)
         menu.setStyleSheet(self._tab_menu_stylesheet())
         temp_action = menu.addAction("新建临时对话页")
         menu.addSeparator()
@@ -2806,8 +2809,10 @@ class TabPanel(QWidget):
         tree_action.setCheckable(True)
         list_action.setChecked(self._mode != PANEL_MODE_TREE)
         tree_action.setChecked(self._mode == PANEL_MODE_TREE)
+        pos = self._new_more_btn.rect().bottomRight() + QPoint(1 - menu.sizeHint().width(), 5)
+        pos.setX(max(pos.x(), -self._new_more_btn.x()))
         try:
-            action = menu.exec_(self._new_more_btn.mapToGlobal(QPoint(0, self._new_more_btn.height())))
+            action = menu.exec_(self._new_more_btn.mapToGlobal(pos))
         finally:
             pass
         if action == temp_action:
