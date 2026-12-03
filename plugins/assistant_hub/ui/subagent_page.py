@@ -25,22 +25,21 @@ from typing import Any, Dict, List, Optional
 
 from loguru import logger
 from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtGui import QPixmap
+from PyQt5.QtGui import QColor, QPixmap
 from PyQt5.QtWidgets import (
-    QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import InfoBar, InfoBarPosition, MaskDialogBase
+from qfluentwidgets import BodyLabel, ComboBox, InfoBar, InfoBarPosition, LineEdit, MaskDialogBase
 
 from app.plugins.sdk import Colors, font_size_css, get_font_family_css
 
+from .overlays import _dialog_btn
 from .sections import _btn_style
 
 _MANAGER_MODULE_NAME = "assistant_hub_manager"
@@ -185,21 +184,38 @@ class _Row(QFrame):
 
         h.addLayout(v, 1)
 
-        btn_edit = QPushButton("编辑")
-        btn_edit.setFixedWidth(56)
-        btn_edit.clicked.connect(lambda: self.editRequested.emit(sa.id))
-        h.addWidget(btn_edit)
-
-        btn_del = QPushButton("删除")
-        btn_del.setFixedWidth(56)
-        btn_del.clicked.connect(lambda: self.deleteRequested.emit(sa.id))
-        h.addWidget(btn_del)
+        # 行内按钮必须显式上样式：原生 QPushButton 在深色主题下走系统调色板，
+        # 不做 QSS 就是一块纯黑方块（见 tab 截图）。
+        for text, sig, danger in (("编辑", self.editRequested, False), ("删除", self.deleteRequested, True)):
+            btn = QPushButton(text)
+            btn.setFixedHeight(28)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setStyleSheet(_btn_style(danger=danger))
+            btn.clicked.connect(lambda _checked=False, s=sig: s.emit(sa.id))
+            h.addWidget(btn)
 
 
 class _Editor(MaskDialogBase):
-    """新建 / 编辑子代理。"""
+    """新建 / 编辑子代理。
+
+    视觉对齐「助手」页的弹窗（rename_dialog / 记忆分区弹窗）：半透明遮罩 +
+    内容底圆角卡片 + 主题色主按钮。所有控件都显式上 QSS——插件没有全局样式表，
+    裸 QPushButton / QLineEdit 会走系统调色板，深色主题下渲染成纯黑块。
+    """
 
     saved = pyqtSignal()
+
+    _INPUT_QSS = """
+        LineEdit {{
+            background: {bg};
+            border: 1px solid {border};
+            color: {text};
+            padding: 4px 10px;
+            border-radius: 6px;
+            {font}
+        }}
+        LineEdit:focus {{ border-color: {accent}; }}
+    """
 
     def __init__(self, store, core, existing=None, parent=None):
         super().__init__(parent)
@@ -209,72 +225,146 @@ class _Editor(MaskDialogBase):
         self._avatar_bytes: Optional[bytes] = None
         self._avatar_ext: str = ""
 
+        self.setShadowEffect(60, (0, 10), QColor(0, 0, 0, 100))
         self.setClosableOnMaskClicked(True)
         self.setDraggable(True)
-        self.widget.setFixedWidth(460)
+        self.setMaskColor(QColor(0, 0, 0, 76))
         self.widget.setObjectName("saEditor")
         self.widget.setStyleSheet(
-            f"#saEditor {{ background: {Colors.CARD_BG_SOLID}; border: 1px solid {Colors.BORDER};"
-            f"border-radius: 12px; }}"
-            f"#saEditor QLabel {{ background: transparent; border: none; color: {Colors.TEXT_PRIMARY}; }}"
+            f"""
+            #saEditor {{
+                background: {Colors.CONTENT_BG};
+                border: 1px solid {Colors.BORDER};
+                border-radius: 8px;
+            }}
+            #saEditor QLabel {{ background: transparent; border: none; }}
+        """
         )
 
         v = QVBoxLayout(self.widget)
-        v.setContentsMargins(22, 18, 22, 16)
+        v.setContentsMargins(20, 18, 20, 18)
         v.setSpacing(10)
 
-        v.addWidget(QLabel("编辑子代理" if existing else "新建子代理"))
+        head = BodyLabel("编辑子代理" if existing else "新建子代理", self.widget)
+        head.setStyleSheet(
+            f"color: {Colors.TEXT_PRIMARY}; background: transparent;"
+            f"{get_font_family_css()} {font_size_css(14)}; font-weight: 600;"
+        )
+        v.addWidget(head)
 
-        self.ed_name = QLineEdit(existing.name if existing else "")
+        input_qss = self._INPUT_QSS.format(
+            bg=Colors.INPUT_BG_START,
+            border=Colors.INPUT_BORDER,
+            text=Colors.INPUT_TEXT,
+            accent=Colors.INFO,
+            font=f"{get_font_family_css()} {font_size_css(13)}",
+        )
+
+        def _field(label: str, control: QWidget) -> QWidget:
+            lab = QLabel(label, self.widget)
+            lab.setStyleSheet(
+                f"color: {Colors.TEXT_PRIMARY}; background: transparent; border: none;"
+                f"{get_font_family_css()} {font_size_css(12)};"
+            )
+            v.addWidget(lab)
+            v.addWidget(control)
+            return control
+
+        self.ed_name = LineEdit(self.widget)
+        self.ed_name.setText(existing.name if existing else "")
         self.ed_name.setPlaceholderText("名字，如「代码审查员」")
-        v.addWidget(self.ed_name)
+        self.ed_name.setFixedHeight(34)
+        self.ed_name.setStyleSheet(input_qss)
+        _field("名字", self.ed_name)
 
-        self.ed_desc = QLineEdit(existing.description if existing else "")
+        self.ed_desc = LineEdit(self.widget)
+        self.ed_desc.setText(existing.description if existing else "")
         self.ed_desc.setPlaceholderText("它擅长什么、什么时候该找它（模型据此挑选）")
-        v.addWidget(self.ed_desc)
+        self.ed_desc.setFixedHeight(34)
+        self.ed_desc.setStyleSheet(input_qss)
+        _field("描述", self.ed_desc)
 
-        self.cb_persona = QComboBox()
+        self.cb_persona = ComboBox(self.widget)
         self.cb_persona.addItems(_persona_choices())
         if existing:
             idx = self.cb_persona.findText(existing.yuan)
             if idx >= 0:
                 self.cb_persona.setCurrentIndex(idx)
-        v.addWidget(self.cb_persona)
+        self.cb_persona.setFixedHeight(32)
+        _field("人格", self.cb_persona)
 
-        self.ed_model = QLineEdit(existing.model if existing else "")
+        self.ed_model = LineEdit(self.widget)
+        self.ed_model.setText(existing.model if existing else "")
         self.ed_model.setPlaceholderText("模型 provider/id，留空跟随主代理")
-        v.addWidget(self.ed_model)
+        self.ed_model.setFixedHeight(34)
+        self.ed_model.setStyleSheet(input_qss)
+        _field("模型", self.ed_model)
 
-        self.cb_perm = QComboBox()
+        self.cb_perm = ComboBox(self.widget)
         for key, label in _PERMISSION_LABELS:
-            self.cb_perm.addItem(label, key)
+            self.cb_perm.addItem(label, userData=key)
         if existing:
             for i in range(self.cb_perm.count()):
-                preset = (self._core.PERMISSION_PRESETS.get(self.cb_perm.itemData(i)) or {})
+                preset = self._core.PERMISSION_PRESETS.get(self.cb_perm.itemData(i)) or {}
                 if preset == (existing.permission or {}):
                     self.cb_perm.setCurrentIndex(i)
                     break
-        v.addWidget(self.cb_perm)
+        self.cb_perm.setFixedHeight(32)
+        _field("权限", self.cb_perm)
 
-        row = QHBoxLayout()
-        btn_av = QPushButton("选择头像…")
+        av_lab = QLabel("头像", self.widget)
+        av_lab.setStyleSheet(
+            f"color: {Colors.TEXT_PRIMARY}; background: transparent; border: none;"
+            f"{get_font_family_css()} {font_size_css(12)};"
+        )
+        v.addWidget(av_lab)
+        av_row = QHBoxLayout()
+        av_row.setSpacing(10)
+        btn_av = _dialog_btn("选择头像…")
         btn_av.clicked.connect(self._pick_avatar)
-        row.addWidget(btn_av)
-        self.lb_av = QLabel("未选")
-        self.lb_av.setStyleSheet(f"color: {Colors.TEXT_MUTED}; background: transparent; border: none;")
-        row.addWidget(self.lb_av, 1)
-        v.addLayout(row)
+        av_row.addWidget(btn_av)
+        self.lb_av = QLabel("未选（默认色块头像）", self.widget)
+        self.lb_av.setWordWrap(True)
+        self.lb_av.setStyleSheet(
+            f"color: {Colors.TEXT_MUTED}; background: transparent; border: none;"
+            f"{get_font_family_css()} {font_size_css(11)};"
+        )
+        if existing is not None:
+            try:
+                cur = store.avatar_path(existing.id)
+            except Exception:
+                cur = None
+            if cur is not None:
+                self.lb_av.setText(f"当前：{cur.name}")
+        av_row.addWidget(self.lb_av, 1)
+        v.addLayout(av_row)
+
+        self._err = QLabel("", self.widget)
+        self._err.setWordWrap(True)
+        self._err.setVisible(False)
+        self._err.setStyleSheet(
+            f"color: {Colors.ERROR}; background: transparent; border: none;"
+            f"{get_font_family_css()} {font_size_css(11)};"
+        )
+        v.addWidget(self._err)
 
         actions = QHBoxLayout()
+        actions.setSpacing(8)
         actions.addStretch()
-        btn_cancel = QPushButton("取消")
+        btn_cancel = _dialog_btn("取消")
         btn_cancel.clicked.connect(self.reject)
         actions.addWidget(btn_cancel)
-        btn_ok = QPushButton("保存")
+        btn_ok = _dialog_btn("保存", primary=True)
+        btn_ok.setDefault(True)
         btn_ok.clicked.connect(self._save)
         actions.addWidget(btn_ok)
         v.addLayout(actions)
 
+        # 定尺寸并交给 MaskDialogBase 的 _hBoxLayout 居中（探针实测：
+        # 不在布局里的 widget 会被摆到 (0,0)，必须留一个布局项或手动 move）。
+        self.widget.setFixedWidth(460)
+        self.widget.ensurePolished()
+        self.widget.adjustSize()
         self.widget.setFixedHeight(self.widget.sizeHint().height() + 24)
         self._hBoxLayout.addWidget(self.widget, 0, Qt.AlignCenter)
 
@@ -297,11 +387,12 @@ class _Editor(MaskDialogBase):
         name = self.ed_name.text().strip()
         desc = self.ed_desc.text().strip()
         if not name:
-            _toast(self, "名字必填", ok=False)
+            self._show_error("名字必填")
             return
         if not desc:
-            _toast(self, "描述必填：模型靠它决定何时用这个子代理", ok=False)
+            self._show_error("描述必填：模型靠它决定何时用这个子代理")
             return
+        self._show_error("")
 
         preset_key = self.cb_perm.currentData()
         permission = dict(self._core.PERMISSION_PRESETS.get(preset_key) or {})
@@ -324,7 +415,7 @@ class _Editor(MaskDialogBase):
                 sa.permission = permission
                 self._store.save(sa)
         except Exception as e:
-            _toast(self, f"保存失败：{e}", ok=False)
+            self._show_error(f"保存失败：{e}")
             return
 
         if self._avatar_bytes and self._avatar_ext:
@@ -332,6 +423,11 @@ class _Editor(MaskDialogBase):
 
         self.saved.emit()
         self.accept()
+
+    def _show_error(self, message: str) -> None:
+        """行内错误提示（与记忆分区弹窗同一做法，不靠 toast 漂浮）。"""
+        self._err.setText(message)
+        self._err.setVisible(bool(message))
 
 
 class SubAgentPage(QWidget):
@@ -462,12 +558,25 @@ class SubAgentPage(QWidget):
         _toast(self, "已删除")
 
     def _confirm(self, text: str) -> bool:
-        from PyQt5.QtWidgets import QMessageBox
+        """删除确认走宿主 ConfirmDialog（Mask 风格），不再用 QMessageBox 原生窗。"""
+        from app.plugins.sdk import ConfirmDialog
 
-        r = QMessageBox.question(
-            self._host_window(), "确认删除", text, QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        ok = False
+
+        def _yes() -> None:
+            nonlocal ok
+            ok = True
+
+        dlg = ConfirmDialog(
+            "确认删除",
+            text,
+            confirm_text="删除",
+            cancel_text="取消",
+            parent=self._host_window(),
         )
-        return r == QMessageBox.Yes
+        dlg.confirmed.connect(_yes)
+        dlg.exec_()
+        return ok
 
     def _host_window(self) -> Any:
         try:

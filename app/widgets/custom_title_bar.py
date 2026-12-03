@@ -1068,6 +1068,22 @@ class CustomTitleBar(TitleBarBase):
     #: 重定位到栏内垂直居中。
     MAC_HEIGHT = 38
     MAC_TRAFFIC_LIGHT_PAD = 70  # macOS 系统交通灯左侧留白
+
+    # ── Windows / Linux 侧栏首行品牌行（logo + DriFox 字标 + 折叠钮）──
+    #: 行高与页签托盘同行，两行叠起来顶部不出第三条空带
+    BRAND_ROW_HEIGHT = 38
+    BRAND_LOGO_SIZE = 24
+    #: 字标用固定像素：品牌标不随 UI 字号档缩放，避免大字号下把折叠钮挤出行尾
+    BRAND_TEXT_SIZE = 18
+    #: 字标是 logotype，走衬线；族链按平台普遍可用顺序回退
+    BRAND_FONT_FAMILIES = (
+        "Georgia",
+        "Times New Roman",
+        "Cambria",
+        "Noto Serif",
+        "Source Han Serif SC",
+        "serif",
+    )
     #: 右上按钮组相对栏底的上浮量。会话标题行要向按钮靠拢，而不是让按钮
     #: 迁就标题行：这里保持 0，按钮贴满标题栏（56×38 命中区）。
     CONTROLS_OPTICAL_LIFT = 0
@@ -1656,14 +1672,96 @@ class CustomTitleBar(TitleBarBase):
         if self._is_mac:
             panel.layout().insertWidget(0, self._tab_container)
         else:
-            # Windows / Linux：折叠开关并入页签托盘首格（「对话」左侧 /
-            # rail 首行），不再自占一行——顶部少一条空带，按钮与页签同轴。
-            # 托盘自绘的圆角底板随之把开关和页签包成一组。
-            self._sidebar_btn.setParent(self._tab_container)
-            self._tab_layout.insertWidget(0, self._sidebar_btn, 0, Qt.AlignVCenter)
+            # Windows / Linux：首行品牌行（logo + DriFox 字标 + 折叠钮），
+            # 页签托盘退到第二行。折叠钮由品牌行独占右端，不再挤进托盘里
+            # 与页签争宽度。
+            brand_row = self._ensure_brand_row(panel)
             self._sidebar_btn.show()
-            panel.layout().insertWidget(0, self._tab_container)
+            panel.layout().insertWidget(0, brand_row)
+            panel.layout().insertWidget(1, self._tab_container)
         self._tab_container.setVisible(bool(self._tabs))
+
+    def _ensure_brand_row(self, panel) -> QWidget:
+        """侧栏首行品牌行（仅 win/linux）：logo + DriFox 字标 + 折叠钮
+
+        构造一次后常驻；折叠态只留折叠钮（46px 窄条放不下 logo 与字标），
+        由 ``_layout_brand_row`` 切换，不重建控件。
+        """
+        row = getattr(self, "_brand_row", None)
+        if row is not None:
+            return row
+        row = QWidget(panel)
+        row.setObjectName("sidebarBrandRow")
+        row.setFixedHeight(self.BRAND_ROW_HEIGHT)
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(10, 0, 6, 0)
+        layout.setSpacing(8)
+        self._brand_logo = QLabel(row)
+        self._brand_logo.setFixedSize(self.BRAND_LOGO_SIZE, self.BRAND_LOGO_SIZE)
+        self._brand_logo.setScaledContents(True)
+        self._brand_logo.setPixmap(
+            QIcon(":/icons/drifox.ico").pixmap(self.BRAND_LOGO_SIZE, self.BRAND_LOGO_SIZE)
+        )
+        # 纯装饰，鼠标事件穿透到行/父级
+        self._brand_logo.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        layout.addWidget(self._brand_logo, 0, Qt.AlignVCenter)
+        self._brand_title = QLabel("DriFox", row)
+        self._brand_title.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        layout.addWidget(self._brand_title, 0, Qt.AlignVCenter)
+        layout.addStretch(1)
+        self._sidebar_btn.setParent(row)
+        layout.addWidget(self._sidebar_btn, 0, Qt.AlignVCenter)
+        self._brand_row = row
+        self._apply_brand_style()
+        return row
+
+    def _apply_brand_style(self) -> None:
+        """品牌字标字体/颜色（主题切换后重刷；颜色取 token 不静态化）
+
+        字族必须写进 QSS：全局字体 QSS（ui_font_family）会盖掉 setFont 的族，
+        只在 QFont 里设衬线，真机上会被打回宋体。
+        """
+        title = getattr(self, "_brand_title", None)
+        if title is None:
+            return
+        title.setStyleSheet(
+            f"color: {Colors.TEXT_PRIMARY}; background: transparent;"
+            f" font-family: '{self._brand_font_family()}';"
+            f" font-size: {self.BRAND_TEXT_SIZE}px; font-weight: bold;"
+        )
+
+    def _brand_font_family(self) -> str:
+        """衬线族链里第一个已安装的族（缓存到实例，主题切换不重复枚举字体）"""
+        cached = getattr(self, "_brand_family", None)
+        if cached is not None:
+            return cached
+        from PyQt5.QtGui import QFontDatabase
+
+        installed = set(QFontDatabase().families())
+        family = next((n for n in self.BRAND_FONT_FAMILIES if n in installed), "serif")
+        self._brand_family = family
+        return family
+
+    def _layout_brand_row(self, compact: bool) -> None:
+        """品牌行折叠/展开形态：折叠只留折叠钮并居中，展开 logo + 字标靠左"""
+        row = getattr(self, "_brand_row", None)
+        if row is None:
+            return
+        self._brand_logo.setVisible(not compact)
+        self._brand_title.setVisible(not compact)
+        layout = row.layout()
+        # 折叠态把拉伸权交给折叠钮 item，配合 AlignHCenter 才能在 46px 里居中
+        # （只隐藏 logo/字标时剩余空白仍被 spacer 吃掉，按钮会贴右缘）。
+        layout.setStretch(0, 0)
+        layout.setStretch(1, 0)
+        layout.setStretch(2, 0 if compact else 1)
+        layout.setStretch(3, 1 if compact else 0)
+        margins = (0, 0, 0, 0) if compact else (10, 0, 6, 0)
+        layout.setContentsMargins(*margins)
+        layout.setSpacing(0 if compact else 8)
+        self._sidebar_btn.setFixedWidth(30)
+        layout.setAlignment(self._sidebar_btn, Qt.AlignCenter if compact else Qt.AlignVCenter)
+        layout.activate()
 
     def _set_tab_tail_spacer(self, on: bool) -> None:
         """展开态行尾 spacer：页签靠左、更多右对齐；紧凑态移除（竖排用不上）"""
@@ -1685,11 +1783,6 @@ class CustomTitleBar(TitleBarBase):
         if active is None:
             return
         width = self._tab_container.width() - 6
-        # 折叠开关（仅 win/linux 入托盘首格）：给页签的宽度要扣掉它
-        rail_btn_w = 0
-        if not self._is_mac and not self._sidebar_btn.isHidden():
-            rail_btn_w = self._sidebar_btn.width()
-        width -= rail_btn_w
         # 用固定最小宽而不是按钮当前宽：「更多」在展开态会撑满行尾，
         # 拿它当前宽度做阈值会让侧栏一折叠就判成紧凑态、反复自激。
         compact = width - 24 < 50
@@ -1718,10 +1811,9 @@ class CustomTitleBar(TitleBarBase):
             if self._tab_container.minimumWidth() != 0:
                 self._tab_container.setMinimumWidth(0)
             self._set_tab_tail_spacer(False)
-            if not self._is_mac and not self._sidebar_btn.isHidden():
-                # 折叠 rail：开关与页签同宽同轴，独占第一行
-                self._sidebar_btn.setFixedWidth(30)
-                layout.setAlignment(self._sidebar_btn, Qt.AlignHCenter)
+            if not self._is_mac:
+                # 品牌行同步收成窄条：只留折叠钮，与页签同宽同轴
+                self._layout_brand_row(True)
             for btn in pages:
                 btn.setFixedWidth(30)
                 btn.setVisible(btn in visible)
@@ -1749,9 +1841,8 @@ class CustomTitleBar(TitleBarBase):
         self._page_menu_btn.setFixedWidth(24)
         self._page_menu_btn.show()
         layout.setAlignment(self._page_menu_btn, Qt.Alignment())
-        if not self._is_mac and not self._sidebar_btn.isHidden():
-            self._sidebar_btn.setFixedWidth(30)
-            layout.setAlignment(self._sidebar_btn, Qt.AlignVCenter)
+        if not self._is_mac:
+            self._layout_brand_row(False)
         active_width = min(active.sizeHint().width(), max(0, width - 24))
         room = width - 24 - active_width
         for btn in self._tabs.values():
@@ -1962,6 +2053,7 @@ class CustomTitleBar(TitleBarBase):
         icon_button_style = get_icon_button_style()
         self._sidebar_btn.setStyleSheet(icon_button_style)
         self._workbench_btn.setStyleSheet(icon_button_style)
+        self._apply_brand_style()
         if self.sidebar_pages:
             self._page_menu_btn.setStyleSheet(icon_button_style)
         # 36×38 的命中区域内绘制 30×28 的圆角底，与侧栏开关对齐。

@@ -577,9 +577,11 @@ class TestTitlebarTabSlot:
                 assert bar.isAncestorOf(toggle)
                 assert panel.layout().itemAt(0).widget() is row
             else:
-                # win/linux：折叠钮并入页签托盘首格，侧栏只有托盘一行
-                assert row.isAncestorOf(toggle)
-                assert panel.layout().itemAt(0).widget() is row
+                # win/linux：首行品牌行（logo + 字标 + 折叠钮），托盘退到第二行
+                brand = bar._brand_row
+                assert brand.isAncestorOf(toggle)
+                assert panel.layout().itemAt(0).widget() is brand
+                assert panel.layout().itemAt(1).widget() is row
             if panel._collapsed:
                 toggle.click()
             qtbot.waitUntil(lambda: panel.width() >= panel._auto_expand_width and not panel._animating)
@@ -589,16 +591,13 @@ class TestTitlebarTabSlot:
                 assert pos.y() < row.mapTo(tm, QPoint()).y()
                 assert pos.x() == bar.MAC_TRAFFIC_LIGHT_PAD
             else:
-                # win/linux 展开态：同在一行，开关落在「对话」左侧
-                row_top = row.mapTo(tm, QPoint()).y()
-                assert abs(
-                    (pos.y() + toggle.height() // 2) - (row_top + row.height() // 2)
-                ) <= 1
-                assert pos.x() < bar._tabs[CHAT_TAB_ID].mapTo(tm, QPoint()).x()
+                # win/linux 展开态：品牌行独占首行，开关落在品牌行行尾
+                assert pos.y() + toggle.height() <= row.mapTo(tm, QPoint()).y() + 1
+                assert toggle.mapTo(brand, QPoint()).x() > brand.width() // 2
             toggle.click()
             qtbot.waitUntil(lambda: panel.width() == panel._collapsed_min_width)
             if sys.platform != "darwin":
-                # win/linux 折叠态：开关独占 rail 首行，位于所有页签之上
+                # win/linux 折叠态：开关在品牌行，位于所有页签之上
                 assert toggle.isVisible()
                 assert toggle.mapTo(tm, QPoint()).y() < bar._tabs[CHAT_TAB_ID].mapTo(tm, QPoint()).y()
             toggle.click()
@@ -629,6 +628,9 @@ class TestTitlebarTabSlot:
             assert bar._tabs["tab_6"]._label.isVisible()
             assert bar._tabs[CHAT_TAB_ID]._label.isHidden()
             row.setFixedWidth(46)
+            if sys.platform != "darwin":
+                # 品牌行宽度在真实宿主里随侧栏同步收窄，这里手工模拟同一收窄
+                brand.setFixedWidth(46)
             assert bar._tabs["tab_6"]._label.isHidden()
             visible = [btn for btn in bar._tabs.values() if btn.isVisible()]
             assert [btn.tab_id for btn in visible] == [CHAT_TAB_ID, "tab_0", "tab_6"]
@@ -642,6 +644,8 @@ class TestTitlebarTabSlot:
             qtbot.mouseClick(visible[1], Qt.LeftButton)
             assert clicks == [6, 0]
             row.setFixedWidth(185)
+            if sys.platform != "darwin":
+                brand.setFixedWidth(185)
             assert bar._tabs["tab_0"]._label.isVisible()
             assert row.height() == bar.HEIGHT
         finally:

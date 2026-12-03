@@ -2946,6 +2946,10 @@ class CodeWebViewer(QWebEngineView):
         tag_font_size = scale_font_size(12)
         small_font_size = scale_font_size(11)
         tiny_font_size = scale_font_size(10)
+        # 欢迎卡片会话页（2026-12-04 设计稿）：hero 大标题 / 区块标题 / 卡片标题
+        hero_font_size = scale_font_size(32)
+        section_font_size = scale_font_size(20)
+        card_font_size = scale_font_size(15)
 
         theme_fp = json.dumps({k: theme[k] for k in sorted(theme)}, option=json.OPT_SORT_KEYS).decode("utf-8")
         # mermaid vendor URL 进 key：热替换 vendor 文件后能让旧骨架缓存失效
@@ -3237,7 +3241,7 @@ class CodeWebViewer(QWebEngineView):
                     max-width: 100%;
                 }}
                 @media (max-width: 540px) {{
-                    .welcome-page .session-list {{ grid-template-columns: minmax(0, 1fr); }}
+                    .welcome-page .welcome-session-list {{ grid-template-columns: minmax(0, 1fr); }}
                 }}
                 /* body 滚动轨道常驻但视觉隐形（覆盖全局 6px 滚动条样式的 track 底色） */
                 body::-webkit-scrollbar-track {{
@@ -3604,115 +3608,270 @@ class CodeWebViewer(QWebEngineView):
                     color: var(--accent-text);
                 }}
 
-                /* 欢迎卡片历史会话：分区标题 + 卡片行列表 */
-                .session-section {{
-                    margin: 4px 0 14px;
+                /* 欢迎卡片会话页（2026-12-04 设计稿）：上次会话 hero + 分段切换的双列网格 */
+                .welcome-hero {{
+                    margin: 2px 0 30px;
                 }}
-                .session-header {{
+                .welcome-hero-kicker {{
                     display: flex;
                     align-items: center;
-                    gap: 6px;
-                    margin-bottom: 8px;
+                    gap: 9px;
+                    font-size: {small_font_size}px;
+                    font-weight: 500;
+                    color: var(--text-secondary);
+                    letter-spacing: 0.12em;
                 }}
-                .session-header-title {{
-                    font-size: {tag_font_size}px;
+                .welcome-hero-kicker::before {{
+                    content: "";
+                    flex: 0 0 auto;
+                    width: 24px;
+                    height: 1px;
+                    background: currentColor;
+                    opacity: 0.55;
+                }}
+                .welcome-hero-title {{
+                    margin: 12px 0 10px;
+                    font-size: {hero_font_size}px;
+                    line-height: 1.28;
+                    font-weight: 600;
+                    color: var(--text);
+                    letter-spacing: 0.01em;
+                    display: -webkit-box;
+                    -webkit-line-clamp: 2;
+                    -webkit-box-orient: vertical;
+                    overflow: hidden;
+                    overflow-wrap: anywhere;
+                }}
+                .welcome-hero-meta {{
+                    display: flex;
+                    align-items: center;
+                    gap: 7px;
+                    min-width: 0;
+                    font-size: {small_font_size}px;
+                    color: var(--text-secondary);
+                }}
+                .welcome-hero-meta-icon {{
+                    display: inline-flex;
+                    flex: 0 0 auto;
+                    color: var(--text-muted);
+                }}
+                .welcome-hero-meta-glyph {{
+                    width: 15px;
+                    height: 15px;
+                }}
+                .welcome-hero-meta-project {{
+                    max-width: 45%;
+                    overflow: hidden;
+                    text-overflow: ellipsis;
+                    white-space: nowrap;
+                }}
+                .welcome-hero-meta-sep {{
+                    opacity: 0.5;
+                }}
+                .welcome-hero-actions {{
+                    margin-top: 18px;
+                }}
+                /* 主按钮：暖色实底 + 深色字；hover 只提亮，不位移不换布局 */
+                .welcome-hero-continue.context-tag {{
+                    display: inline-flex;
+                    align-items: center;
+                    gap: 14px;
+                    padding: 9px 18px;
+                    margin: 0;
+                    border: 1px solid transparent;
+                    border-radius: 9px;
+                    background: var(--accent-warm);
+                    color: #1e1708;
+                    font-size: {body_font_size}px;
+                    font-weight: 600;
+                    line-height: 1.35;
+                    cursor: pointer;
+                    transition: filter 0.18s ease, box-shadow 0.18s ease;
+                }}
+                .welcome-hero-continue.context-tag:hover {{
+                    background: var(--accent-warm);
+                    filter: brightness(1.07);
+                    box-shadow: 0 4px 16px var(--accent-glow);
+                }}
+                .welcome-hero-continue-arrow {{
+                    font-size: 1.05em;
+                    line-height: 1;
+                    transition: transform 0.18s ease;
+                }}
+                .welcome-hero-continue.context-tag:hover .welcome-hero-continue-arrow {{
+                    transform: translateX(3px);
+                }}
+
+                /* 会话记录：单标题 + 右侧分段胶囊 + 查看全部 */
+                .welcome-sessions {{
+                    position: relative;
+                    margin-top: 8px;
+                }}
+                .welcome-sort-input {{
+                    position: absolute;
+                    width: 0;
+                    height: 0;
+                    opacity: 0;
+                    pointer-events: none;
+                }}
+                .welcome-sessions-head {{
+                    display: flex;
+                    align-items: center;
+                    gap: 12px;
+                    margin-bottom: 14px;
+                }}
+                .welcome-sessions-title {{
+                    font-size: {section_font_size}px;
                     font-weight: 600;
                     color: var(--text);
                     letter-spacing: 0.02em;
                 }}
-                /* 分区右侧「全部」快捷按钮：打开工作台历史会话页（复用 context-tag 点击链） */
-                .session-header-more {{
+                .welcome-sessions-tools {{
                     margin-left: auto;
-                    margin-right: 0;
-                    font-size: {tiny_font_size}px;
-                    font-weight: 500;
-                    color: var(--accent-text);
-                    background: var(--accent-soft);
-                    border: 1px solid var(--accent-border-weak);
-                    padding: 0 10px;
-                    border-radius: 999px;
-                    line-height: 1.7;
-                    cursor: pointer;
-                    transition: 0.18s ease;
-                }}
-                .session-header-more:hover {{
-                    background: var(--accent-soft-strong);
-                    border-color: var(--accent);
-                }}
-                .session-list {{
-                    display: grid;
-                    grid-template-columns: repeat(2, minmax(0, 1fr));
-                    gap: 6px 8px;
-                }}
-                /* 会话卡片行：复用 .context-tag 点击事件链，覆盖胶囊默认外观 */
-                .session-item.context-tag {{
                     display: flex;
                     align-items: center;
+                    gap: 16px;
+                }}
+                .welcome-seg {{
+                    display: flex;
+                    align-items: center;
+                    gap: 2px;
+                }}
+                .welcome-seg-item {{
+                    padding: 4px 12px;
+                    border-radius: 7px;
+                    border: 1px solid transparent;
+                    font-size: {tag_font_size}px;
+                    font-weight: 500;
+                    color: var(--text-muted);
+                    cursor: pointer;
+                    transition: color 0.18s ease, background 0.18s ease, border-color 0.18s ease;
+                }}
+                .welcome-seg-item:hover {{
+                    color: var(--text);
+                }}
+                /* 选中态：分段 radio 驱动（纯 CSS，无 JS 往返） */
+                #welcome-sort-recent:checked ~ .welcome-sessions-head .welcome-seg-item[for="welcome-sort-recent"],
+                #welcome-sort-top:checked ~ .welcome-sessions-head .welcome-seg-item[for="welcome-sort-top"] {{
+                    color: var(--text);
+                    background: var(--row-hover);
+                    border-color: var(--border);
+                }}
+                /* 查看全部：纯文字链接，不再是胶囊 */
+                .welcome-sessions-more.context-tag {{
+                    display: inline-flex;
+                    align-items: center;
+                    gap: 3px;
+                    padding: 2px 0;
+                    margin: 0;
+                    border: 0;
+                    border-radius: 0;
+                    background: transparent;
+                    color: var(--text-muted);
+                    font-size: {tag_font_size}px;
+                    font-weight: 500;
+                    cursor: pointer;
+                    transition: color 0.18s ease;
+                }}
+                .welcome-sessions-more.context-tag:hover {{
+                    background: transparent;
+                    color: var(--text);
+                }}
+                .welcome-sessions-more-chevron {{
+                    font-size: 1.05em;
+                    line-height: 1;
+                }}
+                .welcome-session-list {{
+                    display: grid;
+                    grid-template-columns: repeat(2, minmax(0, 1fr));
                     gap: 10px;
+                }}
+                #welcome-sort-recent:checked ~ .welcome-session-list[data-sort="top"],
+                #welcome-sort-top:checked ~ .welcome-session-list[data-sort="recent"] {{
+                    display: none;
+                }}
+                /* 会话卡片：复用 .context-tag 点击链，覆盖胶囊默认外观 */
+                .welcome-session-card.context-tag {{
+                    display: flex;
+                    align-items: center;
+                    gap: 13px;
                     width: 100%;
                     box-sizing: border-box;
-                    padding: 8px 12px;
+                    padding: 13px 16px;
                     margin: 0;
-                    border-radius: 10px;
                     border: 1px solid var(--border);
-                    background: var(--accent-soft);
-                    font-weight: 500;
+                    border-radius: 12px;
+                    background: var(--panel-soft);
                     color: var(--text);
+                    font-weight: 500;
                     cursor: pointer;
                     transition: background 0.18s ease, border-color 0.18s ease,
                                 transform 0.18s ease, box-shadow 0.18s ease;
                     max-width: 100%;
                 }}
-                .session-item.context-tag:hover {{
-                    background: var(--accent-soft-strong);
-                    border-color: var(--accent);
-                    transform: translateX(2px);
-                    box-shadow: 0 2px 10px var(--accent-glow);
+                .welcome-session-card.context-tag:hover {{
+                    background: var(--row-hover);
+                    border-color: var(--accent-border-weak);
+                    transform: translateY(-1px);
+                    box-shadow: 0 6px 18px var(--accent-glow);
                 }}
-                .session-item-body {{
+                .welcome-session-icon {{
+                    flex: 0 0 auto;
+                    width: 40px;
+                    height: 40px;
+                    display: inline-flex;
+                    align-items: center;
+                    justify-content: center;
+                    border: 1px solid var(--border);
+                    border-radius: 11px;
+                    color: var(--text-secondary);
+                }}
+                .welcome-session-glyph {{
+                    width: 19px;
+                    height: 19px;
+                }}
+                .welcome-session-body {{
                     flex: 1;
                     min-width: 0;
                     display: flex;
                     flex-direction: column;
-                    gap: 2px;
+                    gap: 5px;
                 }}
-                .session-item-title {{
-                    font-size: {tag_font_size}px;
+                .welcome-session-title {{
+                    font-size: {card_font_size}px;
                     font-weight: 600;
                     color: var(--text);
+                    letter-spacing: 0.01em;
                     white-space: nowrap;
                     overflow: hidden;
                     text-overflow: ellipsis;
                 }}
-                .session-item-meta {{
-                    font-size: {tiny_font_size}px;
+                .welcome-session-meta {{
+                    font-size: {small_font_size}px;
                     color: var(--text-muted);
-                    opacity: 0.85;
                 }}
-                .session-item-arrow {{
+                .welcome-session-chevron {{
                     flex: 0 0 auto;
-                    font-size: 15px;
+                    display: inline-flex;
                     color: var(--text-muted);
-                    opacity: 0;
-                    transform: translateX(-4px);
+                    opacity: 0.65;
                     transition: opacity 0.18s ease, transform 0.18s ease;
-                    line-height: 1;
                 }}
-                /* 会话卡右侧状态 tag：最近=相对时间 / 最活跃=消息数，同一套中性色 */
-                .session-item-tag {{
-                    flex: 0 0 auto;
-                    font-size: {tiny_font_size}px;
-                    font-weight: 600;
-                    color: var(--accent-text);
-                    background: var(--accent-soft-strong);
-                    padding: 2px 8px;
-                    border-radius: 6px;
-                    line-height: 1.4;
-                    white-space: nowrap;
+                .welcome-session-chevron-glyph {{
+                    width: 16px;
+                    height: 16px;
                 }}
-                .session-item.context-tag:hover .session-item-arrow {{
+                .welcome-session-card.context-tag:hover .welcome-session-chevron {{
                     opacity: 1;
-                    transform: translateX(0);
+                    color: var(--text-secondary);
+                    transform: translateX(2px);
+                }}
+                .welcome-session-empty {{
+                    grid-column: 1 / -1;
+                    padding: 18px 4px;
+                    font-size: {tag_font_size}px;
+                    color: var(--text-muted);
+                    opacity: 0.75;
                 }}
                 .welcome-empty {{
                     opacity: 0.55;

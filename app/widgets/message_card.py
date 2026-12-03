@@ -2120,8 +2120,16 @@ class MessageCard(SimpleCardWidget):
             if page is None or not getattr(viewer, "_is_js_ready", False):
                 return False
             payload = json.dumps(body_html).decode("utf-8")
+            # 分段控件是前端 radio 状态，innerHTML 全换会重置回「最近」；
+            # 替换前记住选中项，替换后按 id 恢复（新 body 不含该项时静默回落）。
             page.runJavaScript(
-                f"var _r=document.getElementById('welcome-sessions-root');if(_r){{_r.innerHTML={payload};}}"
+                "var _r=document.getElementById('welcome-sessions-root');"
+                "if(_r){"
+                "var _c=_r.querySelector('input[name=\"welcome-sort\"]:checked');"
+                "var _id=_c?_c.id:'';"
+                f"_r.innerHTML={payload};"
+                "if(_id){var _n=document.getElementById(_id);if(_n){_n.checked=true;}}"
+                "}"
             )
             return True
         except Exception as e:  # noqa: BLE001
@@ -7101,111 +7109,133 @@ def _render_welcome_body(
             return tab.render_func(ctx) or ""
     except Exception:
         pass
-    return _render_sessions_body(recent_sessions, top_by_count)
+    return _render_sessions_body(recent_sessions, top_by_count, window_context)
 
 
 _SESSION_ROWS = 3  # 双列网格行数（每分类显示 3×2 = 6 张）
 _SESSION_COLS = 2
 
 
-def _session_duration_days(created_at: str) -> int:
-    """计算会话持续天数（基于 created_at 与当前时间差）
 
-    用于欢迎卡片最活跃会话卡片第二行展示「持续 X 天」。
-    created_at 格式 "%Y-%m-%d %H:%M:%S"；空 / 解析失败返回 0。
-    """
-    if not created_at:
-        return 0
-    try:
-        start = datetime.strptime(created_at, "%Y-%m-%d %H:%M:%S")
-    except (ValueError, TypeError):
-        try:
-            start = datetime.strptime(created_at[:10], "%Y-%m-%d")
-        except (ValueError, TypeError):
-            return 0
-    return max((datetime.now() - start).days, 0)
+def _render_sessions_body(
+    recent_sessions: list,
+    top_by_count: list,
+    window_context: Optional[dict] = None,
+) -> str:
+    """渲染欢迎卡片会话页：上次会话 hero + 「最近 / 最活跃」分段切换的双列网格
 
+    设计口径（2026-12-04 用户截图）：
+    - hero：最近一次会话的标题、「项目 · 相对时间」元信息、「继续对话」主按钮
+    - 会话记录：单标题 + 右侧分段胶囊（最近 / 最活跃）+「查看全部」
+    - 一套两列网格，分段切换数据源（纯 CSS radio，无 Python 往返）
 
-def _render_sessions_body(recent_sessions: list, top_by_count: list) -> str:
-    """渲染会话导览 body：最近 / 最活跃两个卡片双列网格（每分类 3 行）
-
-    每张卡片：标题/副标题 + 右侧标签 + hover 滑入箭头（无图钉徽章：彩色 emoji
-    贴片与卡片内线性图标体系混排显脏，信息量也不增，故移除）。
-    复用 .context-tag 点击事件链（data-type="session" + data-session-id），
-    仅替换视觉外观，JS 拦截逻辑不变。列表项插入即定态，不做进入动画。
+    交互契约不变：卡片与「继续对话」复用 .context-tag 点击链
+    （data-type="session" + data-session-id），JS 拦截逻辑不动。
+    hero 会话从两个列表剔除，避免同一会话首屏出现两次。
     """
 
-    def _render_item(s: dict, count_mode: bool) -> str:
-        """渲染单个会话卡片"""
-        t = escape(s.get("title", "未命名会话"))
-        sid = escape(s.get("session_id", ""))
-        if count_mode:
-            # 第二行 = 日期（天）+ 持续天数（消息数移到右侧 tag，不重复显示）
-            last_time = s.get("last_time") or ""
-            date_str = last_time[:10] if len(last_time) >= 10 else last_time
-            days = _session_duration_days(s.get("created_at") or "")
-            days_part = f" · 持续 {days} 天" if days > 0 else ""
-            meta = f"{date_str}{days_part}"
-        else:
-            meta = escape(s.get("last_time") or "")
-        # 右侧 tag：最近 = 相对时间，最活跃 = 消息数（同一套中性色，仅文案不同）
-        if count_mode:
-            mc = s.get("message_count", 0)
-            tag_html = f'<span class="session-item-tag">{mc} 条</span>'
-        else:
-            rel_label = format_relative_time(s.get("last_time") or "")
-            tag_html = f'<span class="session-item-tag">{escape(rel_label)}</span>'
+    def _icon(paths: str, cls: str) -> str:
         return (
-            f'<div class="context-tag session-item" data-type="session" '
-            f'data-session-id="{sid}" data-action="session">'
-            f'<span class="session-item-body">'
-            f'<span class="session-item-title">{t}</span>'
-            f'<span class="session-item-meta">{meta}</span>'
-            f"</span>"
-            f"{tag_html}"
-            f'<span class="session-item-arrow">›</span>'
-            f"</div>"
+            f'<svg class="{cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+            'stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" '
+            f'aria-hidden="true">{paths}</svg>'
         )
 
-    def _render_section(
-        title: str,
-        items: list,
-        count_mode: bool = False,
-        more_btn: str = "",
-    ) -> str:
-        """渲染单个分类 section；items 为空则返回空串
-
-        more_btn: 非空时在分区 header 右侧渲染快捷按钮，值为 data-type（action 名）。
-        """
-        if not items:
-            return ""
-        shown = items[: _SESSION_ROWS * _SESSION_COLS]
-        rows = "".join(_render_item(s, count_mode) for s in shown)
-        more = ""
-        if more_btn:
-            more = (
-                f'<span class="context-tag session-header-more" data-type="{escape(more_btn)}" '
-                f'data-content="">全部 ›</span>'
-            )
-        return (
-            f'<div class="session-section">'
-            f'<div class="session-header">'
-            f'<span class="session-header-title">{title}</span>'
-            f"{more}"
-            f"</div>"
-            f'<div class="session-list">{rows}</div>'
-            f"</div>"
-        )
-
-    recent_block = _render_section(
-        "最近会话",
-        recent_sessions,
-        count_mode=False,
-        more_btn="workbench_history",
+    # lucide 风格线性图标（历史 / 文件夹 / chevron），随 currentColor 走主题色
+    history_glyph = _icon(
+        '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>'
+        '<path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>',
+        "welcome-session-glyph",
     )
-    top_block = _render_section("最活跃会话", top_by_count, count_mode=True)
+    folder_glyph = _icon(
+        '<path d="M4 7a2 2 0 0 1 2-2h3l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/>',
+        "welcome-hero-meta-glyph",
+    )
+    chevron_glyph = _icon('<path d="m9 18 6-6-6-6"/>', "welcome-session-chevron-glyph")
+
+    def _render_item(s: dict) -> str:
+        """渲染单张会话卡片：左侧图标 + 标题/相对时间 + 右侧 chevron"""
+        title = escape(s.get("title") or "未命名会话")
+        sid = escape(s.get("session_id") or "")
+        rel = escape(format_relative_time(s.get("last_time") or ""))
+        return (
+            f'<div class="context-tag welcome-session-card" data-type="session" '
+            f'data-session-id="{sid}" data-action="session">'
+            f'<span class="welcome-session-icon">{history_glyph}</span>'
+            f'<span class="welcome-session-body">'
+            f'<span class="welcome-session-title">{title}</span>'
+            f'<span class="welcome-session-meta">{rel}</span>'
+            f"</span>"
+            f'<span class="welcome-session-chevron">{chevron_glyph}</span>'
+            f"</div>"
+        )
+
+    limit = _SESSION_ROWS * _SESSION_COLS
+    hero = recent_sessions[0] if recent_sessions else None
+    hero_id = (hero or {}).get("session_id") or ""
+
+    def _without_hero(items: list) -> list:
+        return [s for s in (items or []) if (s.get("session_id") or "") != hero_id][:limit]
+
+    recent_items = _without_hero(recent_sessions)
+    top_items = _without_hero(top_by_count)
+
+    hero_html = ""
+    if hero is not None:
+        hero_title = escape(hero.get("title") or "未命名会话")
+        hero_rel = escape(format_relative_time(hero.get("last_time") or ""))
+        project = escape(str((window_context or {}).get("project_name") or ""))
+        meta = [f'<span class="welcome-hero-meta-icon">{folder_glyph}</span>']
+        if project:
+            meta.append(f'<span class="welcome-hero-meta-project">{project}</span>')
+            meta.append('<span class="welcome-hero-meta-sep">·</span>')
+        if hero_rel:
+            meta.append(f'<span class="welcome-hero-meta-time">{hero_rel}</span>')
+        hero_html = (
+            '<div class="welcome-hero">'
+            '<div class="welcome-hero-kicker">上次会话</div>'
+            f'<div class="welcome-hero-title">{hero_title}</div>'
+            f'<div class="welcome-hero-meta">{"".join(meta)}</div>'
+            '<div class="welcome-hero-actions">'
+            '<span class="context-tag welcome-hero-continue" data-type="session" '
+            f'data-session-id="{escape(hero.get("session_id") or "")}" data-action="session">'
+            '<span class="welcome-hero-continue-label">继续对话</span>'
+            '<span class="welcome-hero-continue-arrow">→</span>'
+            "</span>"
+            "</div>"
+            "</div>"
+        )
+
+    sessions_html = ""
+    if recent_items or top_items:
+        empty_hint = '<div class="welcome-session-empty">暂时没有更多会话</div>'
+        recent_rows = "".join(_render_item(s) for s in recent_items) or empty_hint
+        top_rows = "".join(_render_item(s) for s in top_items) or empty_hint
+        sessions_html = (
+            '<div class="welcome-sessions">'
+            '<input class="welcome-sort-input" type="radio" name="welcome-sort" '
+            'id="welcome-sort-recent" checked>'
+            '<input class="welcome-sort-input" type="radio" name="welcome-sort" '
+            'id="welcome-sort-top">'
+            '<div class="welcome-sessions-head">'
+            '<div class="welcome-sessions-title">会话记录</div>'
+            '<div class="welcome-sessions-tools">'
+            '<div class="welcome-seg">'
+            '<label class="welcome-seg-item" for="welcome-sort-recent">最近</label>'
+            '<label class="welcome-seg-item" for="welcome-sort-top">最活跃</label>'
+            "</div>"
+            '<span class="context-tag welcome-sessions-more" '
+            'data-type="workbench_history" data-content="">查看全部'
+            '<span class="welcome-sessions-more-chevron">›</span></span>'
+            "</div>"
+            "</div>"
+            f'<div class="welcome-session-list" data-sort="recent">{recent_rows}</div>'
+            f'<div class="welcome-session-list" data-sort="top">{top_rows}</div>'
+            "</div>"
+        )
+
     # 包根元素：软刷新增量替换的稳定锚点（refresh_welcome_data →
     # _refresh_welcome_body_incremental 只换本容器 innerHTML，不整页重建）
-    if not (recent_block or top_block):
+    if not (hero_html or sessions_html):
         return _EMPTY_WELCOME_HTML
-    return f'<div id="welcome-sessions-root">{recent_block}{top_block}</div>'
+    return f'<div id="welcome-sessions-root">{hero_html}{sessions_html}</div>'

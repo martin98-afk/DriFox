@@ -92,36 +92,61 @@ class TestSessionsBodyVisual:
         for marker in ("📅", "🔥", "💬", "⚡"):
             assert marker not in html, f"emoji 残留: {marker}"
 
-    def test_no_badge_or_section_count_classes(self):
+    def test_legacy_badge_classes_removed(self):
+        """旧版分区/徽章/tag 类名不得回流（新布局用 welcome-* 命名空间）"""
         html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
-        assert "session-item-badge" not in html
-        assert "session-header-icon" not in html
-        assert "session-header-count" not in html
+        for legacy in (
+            "session-item-badge",
+            "session-item-tag",
+            "session-header-icon",
+            "session-header-count",
+        ):
+            assert legacy not in html, f"旧类名残留: {legacy}"
 
-    def test_count_tag_is_neutral(self):
-        """最活跃会话的消息数 tag 不再带警示橙类名"""
+    def test_segmented_sort_and_history_link(self):
+        """最近/最活跃分段 radio + 查看全部入口"""
         html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
-        assert "session-item-tag-warn" not in html
-        assert '<span class="session-item-tag">38 条</span>' in html
+        assert 'id="welcome-sort-recent"' in html and "checked" in html
+        assert 'id="welcome-sort-top"' in html
+        assert "最近" in html and "最活跃" in html
+        assert 'data-type="workbench_history"' in html
 
-    def test_section_titles_kept(self):
+    def test_single_section_title(self):
+        """两分区合并为单个「会话记录」标题（分段控件接管分类）"""
         html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
-        assert "最近会话" in html
-        assert "最活跃会话" in html
+        assert "会话记录" in html
+        assert "最近会话" not in html and "最活跃会话" not in html
+
+    def test_hero_and_dedup(self):
+        """hero 展示最近一次会话，且该会话从下方列表剔除"""
+        html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
+        assert "上次会话" in html
+        assert 'class="welcome-hero-title"' in html
+        assert 'class="context-tag welcome-hero-continue"' in html
+        assert html.count('data-session-id="a1"') == 1, "hero 会话不应在列表重复出现"
+        assert html.count('data-session-id="b2"') == 2, "非 hero 会话应同时进最近/最活跃列表"
 
     def test_click_chain_preserved(self):
         """视觉改造不能碰点击链（context-tag + data-session-id）"""
         html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
-        assert 'class="context-tag session-item"' in html
+        assert 'class="context-tag welcome-session-card"' in html
         assert 'data-type="session"' in html
         assert 'data-session-id="a1"' in html
 
     def test_css_dead_rules_removed(self):
         """废弃 CSS 规则同步删除，避免留死代码"""
-        src = mc.__file__
-        with open(src, encoding="utf-8") as fh:
+        # 样式表在 card_viewers 的骨架模板里（不在 message_card 源码）
+        from app.widgets import card_viewers as cv
+
+        with open(cv.__file__, encoding="utf-8") as fh:
             text = fh.read()
-        for dead in (".session-item-badge {", ".session-header-icon {", ".session-header-count {"):
+        for dead in (
+            ".session-item-badge {",
+            ".session-item-tag {",
+            ".session-header-icon {",
+            ".session-header-count {",
+            ".session-item.context-tag {",
+        ):
             assert dead not in text, f"死 CSS 残留: {dead}"
 
 
