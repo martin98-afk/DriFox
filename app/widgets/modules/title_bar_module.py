@@ -24,7 +24,7 @@ host 方法/属性引用均经 getattr 兜底（模块对宿主弱耦合：主�
 
 import sys
 
-from PyQt5.QtCore import QEvent, QPoint, Qt
+from PyQt5.QtCore import QEvent, QPoint, QSize, Qt
 from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWidgets import QMenu, QSizePolicy, QVBoxLayout, QWidget
 
@@ -52,6 +52,11 @@ class SessionBar(QWidget):
     - macOS 主窗沿用原生标题栏中间槽（title_row 借出，本控件高度归零）。
     """
 
+    #: 标题行下方呼吸留白。行内控件高度是对齐契约的一部分（28px 时图标
+    #: 中线落在 18~19，与右上 36×38 窗口按钮同带），不能再放大；标题条
+    #: 整体加高只加在底边留白上（2026-12-04「标题高度太窄」）。
+    BOTTOM_PAD = 6
+
     def __init__(self, parent):
         super().__init__(parent)
         self.setObjectName("sessionBar")
@@ -67,13 +72,14 @@ class SessionBar(QWidget):
         self._base_color = QColor()
         self.title_row = QWidget(self)
         row_layout = QVBoxLayout(self)
-        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.setContentsMargins(0, 0, 0, self.BOTTOM_PAD)
         row_layout.setSpacing(0)
         row_layout.addWidget(self.title_row)
         self.refresh_theme()
 
     def sizeHint(self):
-        return self.title_row.sizeHint()
+        hint = self.title_row.sizeHint()
+        return hint + QSize(0, self.BOTTOM_PAD)
 
     # ── 挂载 ──────────────────────────────────────────────
 
