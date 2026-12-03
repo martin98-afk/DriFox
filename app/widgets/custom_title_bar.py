@@ -1913,16 +1913,34 @@ class CustomTitleBar(TitleBarBase):
         c.setAlphaF(0.60 if light else 0.58)
         return c
 
+    def _scrim_needed(self) -> bool:
+        """标题栏是否真需要雾化底抬对比度。
+
+        雾化底的职责是让叠在壁纸上的标题栏文字/页签在逆色壁纸下仍可读。
+        非 mac 主窗（sidebar_pages）里页签已整个移进左侧栏，标题栏只占右上角
+        窗口按钮那一窄条，里面没有任何文字；再铺一层深渐变只会在按钮区留下
+        一块比周围内容区更暗的色带（深色主题实测按钮区 (24,30,30) vs 同级
+        左外侧 (55,68,58)，坐标对照见 tmp 探针）。mac 主窗与旧式布局的标题栏
+        里仍有文字，保持绘制。
+        """
+        if self._minimal:
+            return False  # 插件独立弹窗无壁纸，避免整条发灰
+        if self.sidebar_pages and not self._is_mac:
+            return False
+        return True
+
     def paintEvent(self, e) -> None:
         """在子控件之下铺一层纵向渐变雾化底。
 
         标题栏自身透明、直接叠在窗口壁纸上；前景色只跟主题明暗走，壁纸局部
         亮暗与主题相反时（浅色主题 + 深色天空）对比度会跌到 1:1 附近。父 widget
         先于子控件绘制，这层雾天然垫在 tab 文字/图标之下，不改变壁纸层逻辑。
+
+        是否需要雾层由 ``_scrim_needed`` 判定：只剩窗口按钮的窄条不画。
         """
         super().paintEvent(e)
-        if self._minimal:
-            return  # 插件独立弹窗无壁纸，避免整条发灰
+        if not self._scrim_needed():
+            return
         base = self._scrim_base_color()
         grad = QLinearGradient(0, 0, 0, self.height())
         for pos, factor in self.SCRIM_ALPHA_STOPS:

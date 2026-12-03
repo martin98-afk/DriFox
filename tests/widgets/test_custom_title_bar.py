@@ -491,10 +491,13 @@ def test_titlebar_scrim_ignores_invalid_token(qtbot, container, monkeypatch):
     assert c.red() > 240
 
 def test_titlebar_scrim_painted_in_sidebar_pages_mode(qtbot, container, monkeypatch):
-    """主窗口（sidebar_pages=True）也必须画雾层
+    """主窗口雾层按平台分流：mac 画，win/linux 不画
 
-    页签移入侧栏后标题栏仍透明叠在壁纸上，跳过雾层会让顶栏文字直接
-    压在高对比壁纸上。2026-12-03 改版曾把这条分支一并关掉（回归过）。
+    雾层的职责是给叠在壁纸上的标题栏文字抬对比度。mac 主窗的标题栏铺满
+    整宽，交通灯、侧栏开关都在里面，必须画；win/linux 主窗的标题栏被
+    ``_sync_window_controls_geometry`` 收成右上角按钮窄条（30+36×3），里面
+    没有任何文字，再铺一层深渐变只会在按钮区留一块比周围更暗的色带
+    （深色主题实测按钮区 (24,30,30) vs 同级左外侧 (55,68,58)）。
     """
     import app.widgets.custom_title_bar as ctb_mod
 
@@ -511,12 +514,24 @@ def test_titlebar_scrim_painted_in_sidebar_pages_mode(qtbot, container, monkeypa
             pass
 
     monkeypatch.setattr(ctb_mod, "QPainter", _FakePainter)
-    tb = CustomTitleBar(container, sidebar_pages=True)
-    qtbot.addWidget(tb)
-    tb.resize(800, CustomTitleBar.HEIGHT)
-    tb.paintEvent(None)
+
+    # mac 主窗：标题栏铺满整宽，必须画（防「页签移侧栏后整体关掉雾层」的回归）
+    mac_tb = CustomTitleBar(container, sidebar_pages=True)
+    qtbot.addWidget(mac_tb)
+    mac_tb._is_mac = True
+    mac_tb.resize(800, CustomTitleBar.HEIGHT)
+    mac_tb.paintEvent(None)
     assert fills and fills[0][:2] == (800, CustomTitleBar.HEIGHT)
     assert fills[0][2] == len(CustomTitleBar.SCRIM_ALPHA_STOPS)
+
+    # win/linux 主窗：按钮窄条无文字，不画
+    fills.clear()
+    win_tb = CustomTitleBar(container, sidebar_pages=True)
+    qtbot.addWidget(win_tb)
+    win_tb._is_mac = False
+    win_tb.resize(138, CustomTitleBar.HEIGHT)
+    win_tb.paintEvent(None)
+    assert fills == [], "非 mac 主窗标题栏只剩窗口按钮，不应再铺雾层（按钮区会显暗带）"
 
     # 插件独立弹窗（minimal）无壁纸，保持不画，避免整条发灰
     fills.clear()
@@ -525,6 +540,7 @@ def test_titlebar_scrim_painted_in_sidebar_pages_mode(qtbot, container, monkeypa
     minimal.resize(800, CustomTitleBar.HEIGHT)
     minimal.paintEvent(None)
     assert fills == []
+
 
 def test_hover_color_written_to_qss(qtbot, monkeypatch):
     """hover 进度推动 label QSS 的 color 变化
