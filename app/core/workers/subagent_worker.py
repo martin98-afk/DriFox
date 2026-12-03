@@ -879,7 +879,7 @@ class SubAgentExecutor(QThread):
 
             # 工具请求本轮收尾（ToolResult.end_turn）：不再发起下一轮 API 调用
             if getattr(self, "_end_turn_requested", False):
-                self._add_log("progress", "工具要求本轮收尾，提前结束子智能体循环")
+                self._add_log("progress", "工具要求本轮收尾，提前结束子代理循环")
                 if current_reasoning:
                     return f"<think>{current_reasoning}</think>\n\n{response_content}"
                 return response_content
@@ -1450,7 +1450,7 @@ class SubAgentExecutor(QThread):
         else:
             transport = TransportRegistry.get_instance().resolve()
         if transport is None:
-            raise RuntimeError("未注册协议传输器（system-transports 插件未启用），子智能体无法发起请求")
+            raise RuntimeError("未注册协议传输器（system-transports 插件未启用），子代理无法发起请求")
 
         # 超时口径与主对话一致（chat_worker 600s/connect 60s）：
         # 子智能体任务通常更长（读大文件、跑命令、长工具链），120s 读超时会让
@@ -1783,7 +1783,7 @@ class SubAgentExecutor(QThread):
                         False,
                         error=(
                             f"工具 {tool_name} 被安全中心拦截（沙箱判定：{_sandbox_verdict}）。"
-                            "子智能体无法弹审批窗，请改为让主对话代为执行此操作，"
+                            "子代理无法弹审批窗，请改为让主对话代为执行此操作，"
                             "或改用不触碰沙箱边界的替代方案。"
                         ),
                     )
@@ -1857,7 +1857,7 @@ class SubAgentExecutor(QThread):
         from app.tools.tool_name_mapper import ToolNameMapper
 
         definition = registry.get(ToolNameMapper.to_native(tool_name))
-        if definition and definition.group == "子智能体":
+        if definition and definition.group in {"子代理", "子智能体"}:
             return "deny"
         if tool_name in registry.team_only_tools():
             return "allow"

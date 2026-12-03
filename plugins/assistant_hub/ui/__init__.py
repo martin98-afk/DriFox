@@ -677,6 +677,9 @@ def register_ui(registry) -> None:
     """注册 assistant_hub 的 UI 组件。"""
     global _ui_registry
     _ui_registry = registry
+    store, _ = sys.modules[_SHARED_MANAGER_MODULE].AssistantManager.get_instance().subagent_store()
+    for profile in store.list():
+        store.publish(profile)
     # 热重载兼容
     prefix = "ui_plugin_assistant_hub."
     stale = [k for k in sys.modules if k.startswith(prefix)]
@@ -708,6 +711,9 @@ def register_ui(registry) -> None:
             "primary_entry": {"kind": "titlebar", "label": "助手", "priority": 10},
         },
     )
+
+    # 子代理管理不再是独立页：作为「助手 / 子代理」页签内嵌在助手中心卡片里
+    # （AssistantCardWidget 内部切换），避免额外占一个标题栏 tab。
 
     # ── 人格块标签卡（mood/plan/snap 等，按 persona frontmatter tag 动态注册）──
     refresh_persona_tag_renderers()

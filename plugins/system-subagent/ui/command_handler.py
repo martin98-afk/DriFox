@@ -64,7 +64,7 @@ def _handle_show_panel(mw: Any, pool: Any) -> None:
     manager = getattr(facade, "manager", None) if facade is not None else None
     running = dict(getattr(manager, "_running_tasks", None) or {})
     if not running:
-        _notify(pool, "暂无运行中的子智能体", "当前没有正在执行的子智能体任务", "warning")
+        _notify(pool, "暂无运行中的子代理", "当前没有正在执行的子代理任务", "warning")
         return
     try:
         from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
@@ -104,7 +104,7 @@ def handle_command(args: str) -> None:
         logger.warning(f"[system-subagent] /{COMMAND_NAME} 无活跃窗口，跳过")
         return
     if pool is None:
-        _notify(None, "子智能体插件不可用", "能力池构建失败，详见日志", "warning")
+        _notify(None, "子代理插件不可用", "能力池构建失败，详见日志", "warning")
         return
 
     _handle_show_panel(mw, pool)

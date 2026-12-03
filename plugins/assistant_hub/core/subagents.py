@@ -1,0 +1,391 @@
+# -*- coding: utf-8 -*-
+"""subagents.py — 子代理实体层（可创建 / 可列举 / 可复用）
+
+把「子代理」从一次性派发参数升级成**有身份的实体**：一个子代理记着自己的名字、
+头像、人格、模型、权限与执行器，可以被反复派发、续聊、关闭，也能在 UI 里管理。
+
+与 Agent 的关系
+===============
+``app.core.conversation.agent.Agent`` 仍是执行期的权威描述（谁跑、什么工具、
+什么权限）。本模块负责**实体持久化**，构造时产出 Agent 兼容字段，供
+``AgentManager`` 消费。字段同名同义，不做第二套语义。
+
+存储
+====
+``<app_data>/assistant_hub/subagents/<id>/agent.yaml``
+头像 ``.../<id>/avatars/assistant.{png,jpg,jpeg,webp,svg}``
+人格直接引用 ``personas/<yuan>/persona.md``（与助手同一套，不复制）。
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import threading
+import uuid
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import yaml
+from loguru import logger
+
+_ID_SAFE_RE = re.compile(r"[^a-z0-9_-]+")
+_AVATAR_EXTS = ("png", "jpg", "jpeg", "webp", "svg")
+
+_PALETTE = [
+    "#7C3AED", "#DB2777", "#DC2626", "#EA580C", "#D97706", "#CA8A04",
+    "#65A30D", "#16A34A", "#059669", "#0891B2", "#0284C7", "#2563EB",
+    "#4F46E5", "#6D28D9", "#9333EA", "#475569",
+]
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _pick_color(seed: str) -> str:
+    h = sum(ord(c) for c in seed) if seed else 0
+    return _PALETTE[h % len(_PALETTE)]
+
+
+def _safe_id(name: str) -> str:
+    """由名字生成稳定 id。
+
+    中文/全非 ASCII 名字经 ASCII 归一后会变空，此时用 hash 前 6 位兜底，
+    避免所有中文子代理都退化成同一个前缀。
+    """
+    raw = (name or "").strip()
+    base = _ID_SAFE_RE.sub("-", raw.lower()).strip("-")
+    short = uuid.uuid5(uuid.NAMESPACE_DNS, raw or "subagent").hex[:6]
+    if not base:
+        return f"sa-{short}"
+    return f"{base}-{short}"
+
+
+# 六档预置工具权限（与助手 tool_access 同语义，落成 Agent.permission 结构）
+PERMISSION_PRESETS: Dict[str, Dict[str, Any]] = {
+    "full": {},
+    "coding": {k: "allow" for k in ("read", "glob", "grep", "bash", "write", "edit", "multi_edit")} | {"*": "deny"},
+    "readonly": {k: "allow" for k in ("read", "glob", "grep", "get_diagnostics")} | {"*": "deny"},
+    "minimal": {"*": "deny", "bash": "allow", "write": "allow", "edit": "allow"},
+    "search": {"*": "deny", "websearch": "allow", "webfetch": "allow"},
+    "none": {"*": "deny"},
+}
+
+
+@dataclass
+class SubAgent:
+    """子代理实体（磁盘 agent.yaml 一一对应）。"""
+
+    id: str
+    name: str = ""
+    description: str = ""          # 对外描述：模型据此选择用哪个子代理
+    yuan: str = "none"             # 人格（personas/<id>）；none = 无人格
+    color: str = "#7C3AED"
+    avatar_path: str = ""          # 相对 avatars/，空表示色块
+    model: str = ""                # 空表示跟随主代理
+    thinking_level: str = ""       # 空表示模型默认
+    steps: Optional[int] = None
+    permission: Dict[str, Any] = field(default_factory=dict)
+    executor: Optional[Dict[str, Any]] = None
+    created_at: str = ""
+    updated_at: str = ""
+
+    # ── 序列化 ──
+
+    def to_yaml(self) -> str:
+        d = {
+            "id": self.id,
+            "name": self.name,
+            "description": self.description,
+            "yuan": self.yuan,
+            "color": self.color,
+            "avatar_path": self.avatar_path,
+            "model": self.model,
+            "thinking_level": self.thinking_level,
+            "steps": self.steps,
+            "permission": self.permission or {},
+            "executor": self.executor or {},
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+        return yaml.safe_dump(
+            {k: v for k, v in d.items() if v is not None},
+            allow_unicode=True,
+            sort_keys=False,
+        )
+
+    @classmethod
+    def from_yaml(cls, text: str, default_id: str = "") -> "SubAgent":
+        data = yaml.safe_load(text)
+        if not isinstance(data, dict):
+            raise ValueError("无效的子代理预设")
+        return cls(
+            id=str(data.get("id") or default_id),
+            name=str(data.get("name") or ""),
+            description=str(data.get("description") or ""),
+            yuan=str(data.get("yuan") or "none"),
+            color=str(data.get("color") or "#7C3AED"),
+            avatar_path=str(data.get("avatar_path") or ""),
+            model=str(data.get("model") or ""),
+            thinking_level=str(data.get("thinking_level") or ""),
+            steps=data.get("steps"),
+            permission=data.get("permission") if isinstance(data.get("permission"), dict) else {},
+            executor=data.get("executor") if isinstance(data.get("executor"), dict) else None,
+            created_at=str(data.get("created_at") or ""),
+            updated_at=str(data.get("updated_at") or ""),
+        )
+
+    @classmethod
+    def new(
+        cls,
+        name: str,
+        description: str = "",
+        yuan: str = "none",
+        id: Optional[str] = None,
+        model: str = "",
+        permission: Optional[Dict[str, Any]] = None,
+    ) -> "SubAgent":
+        sid = id or _safe_id(name)
+        now = _now_iso()
+        return cls(
+            id=sid,
+            name=name or sid,
+            description=description,
+            yuan=yuan or "none",
+            color=_pick_color(sid),
+            model=model,
+            permission=dict(permission or {}),
+            created_at=now,
+            updated_at=now,
+        )
+
+    # ── 转换 ──
+
+    def to_agent_def(self) -> Dict[str, Any]:
+        """产出 Agent.from_dict 兼容定义（执行期权威描述）。
+
+        mode 恒 subagent：实体只作子代理，不进主代理列表。
+        """
+        return {
+            "name": self.id,
+            "description": self.description or self.name,
+            "mode": "subagent",
+            "permission": dict(self.permission or {}),
+            "model": self.model or None,
+            "steps": self.steps,
+            "color": self.color,
+            "avatar": self.avatar_path or None,
+            "executor": self.executor or None,
+            "hidden": False,
+            "inherit_history": False,
+        }
+
+    def display_line(self) -> str:
+        """清单行：``id (name) — [model] — description``，对齐 hana 的花名册格式。"""
+        head = f"{self.id} ({self.name})" if self.name and self.name != self.id else self.id
+        parts = [head]
+        if self.model:
+            parts.append(f"[{self.model}]")
+        if self.description:
+            parts.append(self.description[:120])
+        return " — ".join(parts)
+
+
+class SubAgentStore:
+    """子代理实体库（单例）。根目录与助手共用 ``assistant_hub``。"""
+
+    _instance: Optional["SubAgentStore"] = None
+    _lock = threading.Lock()
+
+    def __init__(self, root: Path):
+        self._root = Path(root)
+        self._items: Dict[str, SubAgent] = {}
+        self._loaded = False
+        self.personas = None
+        self._io_lock = threading.RLock()
+
+    # ── 单例 ──
+
+    @classmethod
+    def get_instance(cls, root: Optional[Path] = None) -> "SubAgentStore":
+        with cls._lock:
+            if cls._instance is None:
+                if root is None:
+                    raise RuntimeError("SubAgentStore 首次创建需要 root")
+                cls._instance = cls(root)
+            elif root is not None and Path(root) != cls._instance._root:
+                cls._instance._root = Path(root)
+                cls._instance._loaded = False
+            inst = cls._instance
+        inst._ensure_loaded()
+        return inst
+
+    @classmethod
+    def reset_instance(cls) -> None:
+        with cls._lock:
+            cls._instance = None
+
+    # ── 路径 ──
+
+    @property
+    def root(self) -> Path:
+        return self._root
+
+    def _dir(self, sid: str) -> Path:
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", sid) or (self._root / sid).resolve().parent != self._root.resolve():
+            raise ValueError("无效的预设 ID")
+        return self._root / sid
+
+    def _yaml_path(self, sid: str) -> Path:
+        return self._dir(sid) / "agent.yaml"
+
+    def _avatar_dir(self, sid: str) -> Path:
+        return self._dir(sid) / "avatars"
+
+    # ── 加载 ──
+
+    def _ensure_loaded(self) -> None:
+        with self._io_lock:
+            if self._loaded:
+                return
+            self._items.clear()
+            try:
+                if self._root.exists():
+                    for entry in sorted(self._root.iterdir()):
+                        if not entry.is_dir():
+                            continue
+                        yp = entry / "agent.yaml"
+                        if not yp.exists():
+                            continue
+                        try:
+                            sa = SubAgent.from_yaml(yp.read_text(encoding="utf-8"), entry.name)
+                        except Exception as e:
+                            logger.warning(f"[subagents] 读取 {yp} 失败: {e}")
+                            continue
+                        if sa.id:
+                            if sa.id == entry.name:
+                                self._items[sa.id] = sa
+            except Exception as e:
+                logger.warning(f"[subagents] 扫描根目录失败: {e}")
+            self._loaded = True
+
+    def reload(self) -> None:
+        self._loaded = False
+        self._ensure_loaded()
+
+    # ── 读写 ──
+
+    def publish(self, sa):
+        from app.plugins.registries.contribution_registry import ContributionRegistry
+
+        definition = sa.to_agent_def()
+        if sa.yuan != "none" and self.personas is not None:
+            persona = self.personas().get(sa.yuan)
+            if persona and persona.prompt:
+                definition["prompt"] = f"{sa.description}\n\n{persona.prompt}"
+        ContributionRegistry.get_instance().register_agent("assistant_hub", definition)
+
+    def get(self, sid: str) -> Optional[SubAgent]:
+        self._ensure_loaded()
+        return self._items.get(sid)
+
+    def find(self, ref: str) -> Optional[SubAgent]:
+        """按 id 或名字解析（id 优先，名字精确匹配）。"""
+        ref = (ref or "").strip()
+        if not ref:
+            return None
+        got = self.get(ref)
+        if got is not None:
+            return got
+        for sa in self._items.values():
+            if sa.name == ref:
+                return sa
+        return None
+
+    def list(self) -> List[SubAgent]:
+        self._ensure_loaded()
+        return sorted(self._items.values(), key=lambda s: (s.created_at, s.id))
+
+    def save(self, sa: SubAgent) -> SubAgent:
+        with self._io_lock:
+            sa.updated_at = _now_iso()
+            d = self._dir(sa.id)
+            (d / "avatars").mkdir(parents=True, exist_ok=True)
+            target = self._yaml_path(sa.id)
+            temp = target.with_suffix(".tmp")
+            temp.write_text(sa.to_yaml(), encoding="utf-8")
+            temp.replace(target)
+            self._items[sa.id] = sa
+            self.publish(sa)
+            return sa
+
+    def create(self, **kwargs) -> SubAgent:
+        sa = SubAgent.new(**kwargs)
+        with self._io_lock:
+            if self.get(sa.id) is not None or self.find(sa.name):
+                raise ValueError(f"子代理已存在: {sa.id}")
+            return self.save(sa)
+
+    def delete(self, sid: str) -> bool:
+        with self._io_lock:
+            if sid not in self._items:
+                return False
+            from app.plugins.registries.contribution_registry import ContributionRegistry
+
+            d = self._dir(sid)
+            if d.exists():
+                shutil.rmtree(d)
+            self._items.pop(sid)
+            ContributionRegistry.get_instance().unregister_agent("assistant_hub", sid)
+            return True
+
+    # ── 头像 ──
+
+    def avatar_path(self, sid: str) -> Optional[Path]:
+        sa = self.get(sid)
+        if sa is None or not sa.avatar_path:
+            return None
+        p = self._avatar_dir(sid) / Path(sa.avatar_path).name
+        return p if p.exists() else None
+
+    def save_avatar_bytes(self, sid: str, data: bytes, ext: str) -> Optional[Path]:
+        sa = self.get(sid)
+        if sa is None:
+            return None
+        ext = (ext or "").lower().lstrip(".")
+        if ext not in _AVATAR_EXTS:
+            return None
+        d = self._avatar_dir(sid)
+        d.mkdir(parents=True, exist_ok=True)
+        for old in d.glob("assistant.*"):
+            try:
+                old.unlink()
+            except OSError:
+                pass
+        target = d / f"assistant.{ext}"
+        try:
+            target.write_bytes(data)
+        except OSError as e:
+            logger.warning(f"[subagents] 写头像失败: {e}")
+            return None
+        sa.avatar_path = f"avatars/{target.name}"
+        self.save(sa)
+        return target
+
+    def clear_avatar(self, sid: str) -> bool:
+        sa = self.get(sid)
+        if sa is None:
+            return False
+        d = self._avatar_dir(sid)
+        if d.exists():
+            for old in d.glob("assistant.*"):
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+        sa.avatar_path = ""
+        self.save(sa)
+        return True

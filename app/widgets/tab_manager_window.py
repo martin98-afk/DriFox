@@ -94,7 +94,7 @@ GLOBAL_REPLACE_TITLES = {
     "hook_edit": "Hook 编辑",
     "mcp_edit": "MCP 编辑",
     "diff_viewer": "文件差异对比",
-    "sub_agent_session": "子智能体会话",
+    "sub_agent_session": "子代理会话",
     "file_undo": "文件撤销",
     "chart_viewer": "图表查看",
 }

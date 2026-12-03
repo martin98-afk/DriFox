@@ -22,6 +22,7 @@ from loguru import logger
 from PyQt5.QtCore import QCoreApplication, QObject, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
 
 from app.core.workers.subagent_worker import SubAgentExecutor
+from app.plugins.registries.subagent_executor_registry import create_executor
 from app.tools.result import ToolResult
 
 # [H5-2] 归档内存 result 上限：DB（storage.db）优先存全文，UI 读取走 DB；
@@ -36,7 +37,10 @@ _INJECTED_RESULT_MAX_CHARS = 16 * 1024
 
 
 def _dispatch_receipts(messages, thread_id, turn_id=""):
-    """定位主对话中真实派发的轮次，保留用户轮次和工具调用 ID 供来源核验。"""
+    """定位主对话中真实派发的轮次，保留用户轮次和工具调用 ID 供来源核验。
+
+    兼容两代派发工具名：``subagent``（现行）与 ``subagent_para``（历史消息）。
+    """
     user_turn = ""
     receipts = {}
     for msg in messages:
@@ -44,7 +48,7 @@ def _dispatch_receipts(messages, thread_id, turn_id=""):
             user_turn = msg["_turn_id"]
         if not user_turn or msg.get("role") != "tool" or not msg.get("success", True):
             continue
-        if msg.get("name") not in {"subagent_para", "subagent_thread"} or not msg.get("tool_call_id"):
+        if msg.get("name") not in {"subagent", "subagent_para", "subagent_thread", "subagent_reply"} or not msg.get("tool_call_id"):
             continue
         data = msg.get("content")
         if isinstance(data, str):
@@ -60,12 +64,12 @@ def _dispatch_receipts(messages, thread_id, turn_id=""):
         if not isinstance(data, dict) or not isinstance(data.get("task_ids"), list):
             continue
         if (
-            msg["name"] == "subagent_para"
+            msg["name"] in ("subagent", "subagent_para")
             and isinstance(data.get("thread_ids"), list)
             and thread_id in data["thread_ids"]
         ):
             dispatched = thread_id
-        elif msg["name"] == "subagent_thread" and data.get("thread_id") == thread_id:
+        elif msg["name"] in {"subagent_thread", "subagent_reply"} and data.get("thread_id") == thread_id:
             dispatched = data.get("turn_id")
         else:
             continue
@@ -560,18 +564,24 @@ class SubAgentManager(QObject):
     # ========== 完成链（manager 自持：计数/流式注入/全完成判定） ==========
 
     def _resolve_result_injector(self):
-        """从工具注册表取插件注入器（本插件 tools/subagent_tools 经 metadata 注册）。"""
+        """从工具注册表取插件注入器（system-subagent 经 metadata 注册）。
+
+        注入器挂在派发工具上：新名字 ``subagent``（assistant_hub），旧名
+        ``subagent_para`` 作为回退，覆盖插件混版窗口。
+        """
         try:
             from app.tools.registry import ToolRegistry
 
-            entry = ToolRegistry.get_instance().get("subagent_para")
-            injector = (getattr(entry, "metadata", None) or {}).get("subagent_result_injector")
-            if callable(injector):
-                return injector
+            reg = ToolRegistry.get_instance()
+            for tool_name in ("subagent", "subagent_para"):
+                entry = reg.get(tool_name)
+                injector = (getattr(entry, "metadata", None) or {}).get("subagent_result_injector")
+                if callable(injector):
+                    return injector
         except Exception as e:  # noqa: BLE001 - registry 异常时注入降级为跳过
             logger.warning(f"[SubAgentManager] 注入器查询失败，跳过结果注入: {e}")
             return None
-        logger.warning("[SubAgentManager] subagent_para 未注册注入器（本插件 tools 缺失/旧版），跳过结果注入")
+        logger.warning("[SubAgentManager] 未找到 subagent_result_injector，跳过结果注入")
         return None
 
     def _get_session_send(self):
@@ -614,7 +624,7 @@ class SubAgentManager(QObject):
             if not store.claim(key):
                 continue
             kind = event["kind"]
-            title = {"final": "子智能体任务完成", "report": "子智能体进展", "question": "子智能体提问"}[kind]
+            title = {"final": "子代理任务完成", "report": "子代理进展", "question": "子代理提问"}[kind]
             text = f"{title} [{event['agent']}] {event['prompt'][:160]} (thread_id={event['thread_id']}, turn_id={event['turn_id']})"
             if kind == "question":
                 text += f"。请用 subagent_thread(action=send, question_id={key}) 回答。"
@@ -743,6 +753,12 @@ class SubAgentManager(QObject):
             except Exception as exc:
                 receipt.set_exception(exc)
 
+    def list_profiles(self):
+        return [
+            {"id": a.name, "description": a.description, "model": a.model or "", "executor": a.executor_kind()}
+            for a in self._agent_manager.list_subagents()
+        ]
+
     @_dispatch_on_manager_thread
     def execute_task(
         self,
@@ -762,6 +778,7 @@ class SubAgentManager(QObject):
         parent_thread_id: str = "",
         source_turn: str = "",
         thread_history: Optional[List[Dict]] = None,
+        model: str = "",
     ) -> bool:
         """执行子智能体任务
 
@@ -833,18 +850,21 @@ class SubAgentManager(QObject):
                     on_error(error_msg)
                 return False
 
-            if llm_config is None:
-                llm_config = self._get_llm_config()
+            spec = getattr(agent, "executor", None)
+            external = isinstance(spec, dict) and str(spec.get("kind") or "builtin").strip().lower() != "builtin"
+            if external:
+                # 外部进程自行管理凭据，工厂只收到模型选择。
+                llm_config = {"model": model or (llm_config or {}).get("model") or getattr(agent, "model", "") or ""}
             elif not isinstance(llm_config, dict):
-                # 防御：非 dict 的 llm_config（可能从 main_widget 传入的异常值）
-                logger.warning(
-                    f"[SubAgentManager] execute_task llm_config is not a dict: {type(llm_config).__name__}={llm_config!r}, falling back to default"
-                )
-                llm_config = self._get_llm_config()
+                selected = model or getattr(agent, "model", "")
+                if selected and selected != "inherit":
+                    llm_config = self._model_config_for(selected) if self._model_config_for else None
+                    if not llm_config:
+                        raise ValueError(f"找不到模型配置 {selected}")
+                else:
+                    llm_config = self._get_llm_config()
             if not llm_config:
-                if on_error:
-                    on_error("No LLM config available")
-                return False
+                raise ValueError("No LLM config available")
 
             # 如果启用共享上下文，将获取完整的上下文信息
             full_context = parent_context
@@ -876,7 +896,9 @@ class SubAgentManager(QObject):
             # 轮数上限：agent.steps 显式声明优先（None=激活策略兜底，默认 subagent 策略 30）
             max_iterations = agent.steps
 
-            executor = SubAgentExecutor(
+            executor = create_executor(
+                SubAgentExecutor,
+                getattr(agent, "executor", None),
                 task_id=task_id,
                 agent_name=agent_name,
                 task_description=task_description,
@@ -1061,7 +1083,7 @@ class SubAgentManager(QObject):
     def control_thread(
         self, session_id, action, thread_id, *, turn_id="", message="", question_id="", after=0, limit=50, timeout=0
     ):
-        if action == "send" and QCoreApplication.instance() and QThread.currentThread() != self.thread():
+        if action in {"send", "reply", "message", "close"} and QCoreApplication.instance() and QThread.currentThread() != self.thread():
             # 与卡片的点击在同一线程依序解析最新轮次并派发，避免两次发送同时选中旧基线。
             launch = partial(self.control_thread, session_id, action, thread_id,
                              turn_id=turn_id, message=message, question_id=question_id)
@@ -1117,10 +1139,29 @@ class SubAgentManager(QObject):
                     turn_id=run_id if inherited else "",
                 ),
             }
+        if action == "reply":
+            if row["status"] in active:
+                raise ValueError("任务仍在运行，可用 subagent_message 插话")
+            action = "send"
         if inherited and action not in {"send", "fork"}:
             raise ValueError("这是从主对话继承的轮次，可用 send 或 fork 在当前分支继续")
         if inherited and row["status"] in active:
             raise ValueError("原会话的轮次尚在执行，请在完成后从该轮继续")
+        closed = store.is_closed(row["thread_id"])
+        if action == "close":
+            executor = self._running_tasks.get(run_id)
+            if not closed and row["status"] in active and executor is None:
+                raise ValueError("轮次正在其他窗口运行或正在收尾")
+            store.close(row["thread_id"], run_id, message)
+            if not closed and executor is not None and row["status"] in {"running", "paused"}:
+                executor.cancel(message or "父会话已关闭子代理")
+            return {"thread_id": thread_id, "closed": True}
+        if closed and action != "fork":
+            raise ValueError("子代理已关闭")
+        if action == "message":
+            if not message.strip() or not store.enqueue(run_id, message.strip()):
+                raise ValueError("需要运行中的任务和非空消息")
+            return {"thread_id": thread_id, "task_id": run_id, "queued": True}
         if question_id:
             if action != "send":
                 raise ValueError("只有 send 可以回答问题")
@@ -1188,7 +1229,9 @@ class SubAgentManager(QObject):
                             "_parent_question_id": q["event_id"],
                         }
                     )
-        config = self._get_llm_config()
+        agent = self._agent_manager.get_agent(row["agent"])
+        external = bool(agent and getattr(agent, "executor", None) and agent.is_external())
+        config = {"model": row["model"]} if external else self._get_llm_config()
         model = row["model"]
         if model and (config or {}).get("模型名称", (config or {}).get("model")) != model:
             config = self._model_config_for(model) if self._model_config_for else None
@@ -1212,7 +1255,7 @@ class SubAgentManager(QObject):
         )
         if not ok:
             raise ValueError((self._finished_tasks.get(new_id) or {}).get("error") or "轮次派发失败")
-        return {"thread_id": branch, "turn_id": new_id, "task_ids": [new_id]}
+        return {"thread_id": branch, "turn_id": new_id, "task_id": new_id, "task_ids": [new_id]}
 
     def get_running_tasks(self) -> List[str]:
         """获取正在运行的任务ID列表"""
@@ -1791,7 +1834,7 @@ def create_manager(backend: Any, caps: Any = None) -> SubAgentManager:
                 try:
                     resolved = caps["model.config_for"](saved)
                 except Exception as e:  # noqa: BLE001 - 解析失败回退当前模型
-                    logger.warning(f"[SubAgentManager] 子智能体默认模型解析失败: {e}")
+                    logger.warning(f"[SubAgentManager] 子代理默认模型解析失败: {e}")
                     resolved = None
                 if resolved:
                     return resolved

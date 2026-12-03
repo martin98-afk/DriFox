@@ -709,7 +709,7 @@ class HookEditCard(QWidget):
     def _update_matcher_placeholder(self, event_name: str):
         """根据事件类型更新 matcher 输入框的占位提示"""
         placeholders = {
-            "BuildSystemPrompt": ("匹配智能体角色：primary（主智能体）| subagent（子智能体）"),
+            "BuildSystemPrompt": ("匹配智能体角色：primary（主智能体）| subagent（子代理）"),
             "SessionStart": (
                 "匹配会话状态：startup（启动）| resume（恢复）| clear（清理）| compact（压缩）；#team_member 仅团队成员窗口触发（与其他互斥）"
             ),

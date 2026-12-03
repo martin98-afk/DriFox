@@ -5,9 +5,9 @@
     },
     "name": "system-subagent",
     "display_name": {
-        "zh": "子智能体"
+        "zh": "子代理"
     },
-    "description": "子智能体 — assistant 消息卡末尾展示任务运行区（旋转图标、工具计数、上下文用量、进入会话/停止），并提供 /subagents 命令与会话卡",
+    "description": "子代理 — assistant 消息卡末尾展示任务运行区（旋转图标、工具计数、上下文用量、进入会话/停止），并提供 /subagents 命令与会话卡",
     "version": "0.2.0",
     "author": {
         "name": "DriFox Contributors"
@@ -39,14 +39,14 @@
         "ui.card.show"
     ],
     "config_schema": {
-        "title": "子智能体默认模型",
+        "title": "子代理默认模型",
         "fields": [
             {
                 "key": "subagent_model",
                 "label": "默认模型",
                 "type": "model",
                 "default": "",
-                "description": "所有子智能体任务共用的模型；留空跟随当前会话模型。也可通过 /subagents --model= 修改"
+                "description": "所有子代理任务共用的模型；留空跟随当前会话模型"
             }
         ]
     },

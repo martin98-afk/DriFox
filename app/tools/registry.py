@@ -540,6 +540,8 @@ class ToolRegistry:
         meta = (reg.metadata or {}) if reg is not None else {}
         arguments = arguments or {}
         if meta.get("permission_task"):
+            if meta.get("permission_task_agent"):
+                return "task", arguments.get("agent") or "build"
             tasks = arguments.get("tasks", [])
             first_agent = tasks[0].get("agent", "") if tasks and len(tasks) > 0 else ""
             return "task", first_agent
@@ -789,7 +791,9 @@ def _classify_fallback(tool_name: str) -> str:
         "upload",
         "mouse",
         "keyboard",
-        "subagent_para",
+        "subagent",
+        "subagent_reply",
+        "subagent_message",
         "todowrite",
         "stage_files",
         "background_task",

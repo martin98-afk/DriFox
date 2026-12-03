@@ -123,7 +123,7 @@ class SubAgentSessionCard(BaseSettingsCard):
     """内嵌子智能体会话卡片 - 左侧导览栏 + 右侧详细消息布局"""
 
     def __init__(self, parent=None):
-        super().__init__("子智能体会话", "", parent=parent)
+        super().__init__("子代理会话", "", parent=parent)
         # 标题图标改用 subagent 图形图标（设置-subagent.svg），不用 emoji
         _icon_label = QLabel()
         _icon_label.setPixmap(get_icon("设置-subagent").pixmap(20, 20))
@@ -170,7 +170,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         ):
             self._action.addItem(label, userData=action)
         self._message = LineEdit(self._thread_controls)
-        self._message.setPlaceholderText("给子智能体的消息")
+        self._message.setPlaceholderText("给子代理的消息")
         self._action.currentIndexChanged.connect(self._update_input)
         self._message.returnPressed.connect(self._control_thread)
         apply_button = PrimaryPushButton("执行", self._thread_controls)
@@ -204,7 +204,7 @@ class SubAgentSessionCard(BaseSettingsCard):
                 if not questions:
                     raise ValueError("这一轮没有待答复的问题")
                 labels = [f"{index}. {q['body']}" for index, q in enumerate(questions, 1)]
-                selected, ok = QInputDialog.getItem(self, "答复子智能体", "选择要回答的问题", labels, 0, False)
+                selected, ok = QInputDialog.getItem(self, "答复子代理", "选择要回答的问题", labels, 0, False)
                 if not ok:
                     return
                 extra["question_id"] = questions[labels.index(selected)]["event_id"]

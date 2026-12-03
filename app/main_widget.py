@@ -3088,9 +3088,9 @@ class OpenAIChatToolWindow(ToolWindow):
             if self.backend and self.backend.session_store:
                 deleted = self.backend.session_store.clear_old_subagent_tasks(14)
                 if deleted > 0:
-                    logger.info(f"[Cleanup] 已清理 {deleted} 条子智能体日志（保留14天）")
+                    logger.info(f"[Cleanup] 已清理 {deleted} 条子代理日志（保留14天）")
         except Exception as e:
-            logger.warning(f"[Cleanup] 子智能体日志清理异常: {e}")
+            logger.warning(f"[Cleanup] 子代理日志清理异常: {e}")
 
     def _safe_timer_call(self, func):
         """安全执行 QTimer.singleShot 回调，在 widget 已销毁时自动跳过
@@ -5177,7 +5177,7 @@ class OpenAIChatToolWindow(ToolWindow):
         if not agent_name:
             InfoBar.warning(
                 "未指定角色",
-                "请使用 --join=<agent> 指定子智能体角色",
+                "请使用 --join=<agent> 指定子代理角色",
                 parent=TabManagerWindow.get_instance() or self.window(),
                 duration=3000,
                 position=InfoBarPosition.BOTTOM,
@@ -7187,7 +7187,7 @@ class OpenAIChatToolWindow(ToolWindow):
         if not sub_agent_mgr:
             InfoBar.error(
                 "未就绪",
-                "子智能体插件未加载",
+                "子代理插件未加载",
                 parent=TabManagerWindow.get_instance() or self.window(),
                 position=InfoBarPosition.BOTTOM,
             )
@@ -7210,7 +7210,7 @@ class OpenAIChatToolWindow(ToolWindow):
             # 400 MissingSessionID（manager._current_session_id 无写入方，不能靠它）
             session_id=self._current_session_id or "",
         )
-        logger.info(f"[BuiltinCommands] 触发子智能体任务: agent={agent_name}, task={task_description[:50]}...")
+        logger.info(f"[BuiltinCommands] 触发子代理任务: agent={agent_name}, task={task_description[:50]}...")
 
     def _subagent_service(self):
         """窗口级子智能体服务（system-subagent 插件注入；未加载返回 None）。
@@ -7223,7 +7223,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
             return get_window_services().get("subagent", str(getattr(self, "_window_id", "") or ""))
         except Exception as e:  # noqa: BLE001 - 插件表不可用按未加载处理
-            logger.debug(f"[MainWidget] 子智能体服务不可用: {e}")
+            logger.debug(f"[MainWidget] 子代理服务不可用: {e}")
             return None
 
     def _resolve_drifted_provider_config(self, old_info: dict) -> str:
@@ -20822,7 +20822,7 @@ class OpenAIChatToolWindow(ToolWindow):
                         InfoBar.info(
                             "会话级差异",
                             "卡片级未精确匹配到文件操作，已展示整个会话的差异汇总。\n"
-                            "提示：团队/子智能体场景 call_id 可能不匹配，可点击工具运行框查看单工具差异。",
+                            "提示：团队/子代理场景 call_id 可能不匹配，可点击工具运行框查看单工具差异。",
                             duration=5000,
                             parent=TabManagerWindow.get_instance() or self.window(),
                             position=InfoBarPosition.BOTTOM,
@@ -21228,7 +21228,7 @@ class OpenAIChatToolWindow(ToolWindow):
             )
 
             # InfoBar 提示也带上截断信息，避免用户误以为审查了完整 diff
-            success_msg = f"code-reviewer 子智能体正在审查 {len(file_summaries)} 个文件"
+            success_msg = f"code-reviewer 子代理正在审查 {len(file_summaries)} 个文件"
             if truncated:
                 success_msg += f"（diff 已截断至 {MAX_DIFF_CHARS // 1000}KB）"
             InfoBar.success(
@@ -21240,7 +21240,7 @@ class OpenAIChatToolWindow(ToolWindow):
             )
 
         except Exception as e:
-            logger.error(f"[LLMChatter] 触发 review 子智能体失败: {e}")
+            logger.error(f"[LLMChatter] 触发 review 子代理失败: {e}")
             InfoBar.error(
                 "Review 失败",
                 str(e),

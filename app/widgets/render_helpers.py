@@ -351,7 +351,7 @@ def _format_unified_table(
         rows.append('<div class="args-row empty">无参数</div>')
 
     # 结果行（最后一行）：结果通常是一大段文本，超长时给「展开全部」
-    result_label = "调用子智能体" if is_sub_agent_task else "结果"
+    result_label = "调用子代理" if is_sub_agent_task else "结果"
     if result:
         full_text = _escape_text_for_plain(str(result))
         if len(full_text) > max_result_len:

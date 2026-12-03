@@ -1228,7 +1228,7 @@ class MessageCard(SimpleCardWidget):
 
         # 审查按钮：与分支/复制同排；仅在有 diff 时显示（set_diff_stats 控制），
         # 点击触发 code-reviewer 子智能体快速审查本次修改
-        review_icon = self._make_footer_button(get_icon("Search"), "用 code-reviewer 子智能体快速审查本次修改")
+        review_icon = self._make_footer_button(get_icon("Search"), "用 code-reviewer 子代理快速审查本次修改")
         review_icon.setObjectName("footer_review_icon")
         review_icon.clicked.connect(lambda: self._emit_review_requested())
         review_icon.setVisible(False)

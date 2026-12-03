@@ -24,6 +24,7 @@ class AgentThreadStore:
     def __init__(self, db, owner):
         self.db = db
         self.turns = db.table("agent_turns")
+        self.closed = db.table("closed_threads")
         self.events = db.table("agent_events")
         self.inbox = db.table("parent_inbox")
         self.owner = owner
@@ -82,7 +83,21 @@ class AgentThreadStore:
             f"UPDATE {self.turns} SET status='interrupted' WHERE owner<>? AND status IN ('running','paused','stopping')",
             (self.owner,),
         )
+        self.execute(f"CREATE TABLE IF NOT EXISTS {self.closed} (thread_id TEXT PRIMARY KEY, reason TEXT NOT NULL)")
         self.ready = True
+
+    def is_closed(self, thread_id):
+        return bool(self.execute(f"SELECT 1 FROM {self.closed} WHERE thread_id=?", (thread_id,)))
+
+    def close(self, thread_id, turn_id, reason):
+        rows = self.execute(
+            f"INSERT OR IGNORE INTO {self.closed} (thread_id,reason) SELECT ?,? WHERE ? = "
+            f"(SELECT turn_id FROM {self.turns} WHERE thread_id=? ORDER BY rowid DESC LIMIT 1)",
+            (thread_id, reason, turn_id, thread_id),
+        )
+        if not rows and not self.is_closed(thread_id):
+            raise ValueError("子线程已有更新，请重试")
+
 
     def start(self, turn_id, thread_id, session_id, parent_id, source_turn, agent, prompt, cwd, model):
         self.ensure()
@@ -90,8 +105,9 @@ class AgentThreadStore:
         rows = self.execute(
             f"INSERT INTO {self.turns} (turn_id,thread_id,session_id,parent_id,source_turn,agent,"
             "prompt,cwd,model,owner,status) SELECT ?,?,?,?,?,?,?,?,?,?,'running' "
-            f"WHERE NOT EXISTS (SELECT 1 FROM {self.turns} WHERE thread_id=?) "
-            f"OR ? = (SELECT turn_id FROM {self.turns} WHERE thread_id=? ORDER BY rowid DESC LIMIT 1)",
+            f"WHERE NOT EXISTS (SELECT 1 FROM {self.closed} WHERE thread_id=?) "
+            f"AND (NOT EXISTS (SELECT 1 FROM {self.turns} WHERE thread_id=?) "
+            f"OR ? = (SELECT turn_id FROM {self.turns} WHERE thread_id=? ORDER BY rowid DESC LIMIT 1))",
             (
                 turn_id,
                 thread_id,
@@ -103,6 +119,7 @@ class AgentThreadStore:
                 cwd,
                 model,
                 self.owner,
+                thread_id,
                 thread_id,
                 source_turn,
                 thread_id,

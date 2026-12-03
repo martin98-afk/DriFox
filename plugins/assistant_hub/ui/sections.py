@@ -1258,7 +1258,7 @@ class ProjectSection(_Section):
 
     def __init__(self, parent=None):
         super().__init__("项目", parent)
-        self.body().addWidget(_hint("注入到系统提示词的项目信息，子智能体不受开关影响。"))
+        self.body().addWidget(_hint("注入到系统提示词的项目信息，子代理不受开关影响。"))
 
         # 项目笔记
         notes_row = QHBoxLayout()

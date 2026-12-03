@@ -1057,13 +1057,13 @@ _TEAM_MANAGE_SCHEMA = {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "agent_name": {"type": "string", "description": "角色名（系统中存在的子智能体名）"},
+                            "agent_name": {"type": "string", "description": "角色名（系统中存在的子代理名）"},
                             "description": {"type": "string", "description": "该角色在团队中的职责描述"},
                         },
                         "required": ["agent_name"],
                     },
                 },
-                "agent_name": {"type": "string", "description": "action=add/remove 必填：角色名（系统中存在的子智能体名）"},
+                "agent_name": {"type": "string", "description": "action=add/remove 必填：角色名（系统中存在的子代理名）"},
                 "role": {"type": "string", "description": "action=add 必填：本次分工，用于权限推导与上下文注入"},
             },
             "required": ["action"],

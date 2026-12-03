@@ -557,7 +557,7 @@ def _subagent_manager(host: Any):
 
         return get_window_services().get("subagent", str(getattr(host, "_window_id", "") or ""))
     except Exception as e:  # noqa: BLE001 - 服务表不可用按未加载处理
-        logger.debug(f"[Capability] 子智能体服务查询失败: {e}")
+        logger.debug(f"[Capability] 子代理服务查询失败: {e}")
         return None
 
 

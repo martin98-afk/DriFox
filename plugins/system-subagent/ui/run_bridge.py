@@ -346,4 +346,4 @@ class SubAgentRunBridge(QObject):
         try:
             self._host.stop_task(window_id, task_id)
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"[system-subagent] 停止子智能体失败: {e}")
+            logger.warning(f"[system-subagent] 停止子代理失败: {e}")

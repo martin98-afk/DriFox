@@ -264,12 +264,12 @@ def _register_from_cached_agents(cmd_mgr: CommandManager, cached_agents: list) -
     from app.plugins.loaders.runtime_component_loader import _is_item_enabled
 
     agent_params = [
-        CommandParameter("--subagent", "启动子智能体任务（触发 detail 模式）", required=False),
-        CommandParameter("--with-context", "传递当前会话历史给子智能体", required=False),
+        CommandParameter("--subagent", "启动子代理任务（触发 detail 模式）", required=False),
+        CommandParameter("--with-context", "传递当前会话历史给子代理", required=False),
         CommandParameter(
             "--model=", "覆盖模型/服务商，支持: 模型名 / 服务商名 / 服务商:模型名", param_type="value", required=False
         ),
-        CommandParameter("<task-desc>", "子智能体任务描述", param_type="positional", required=False),
+        CommandParameter("<task-desc>", "子代理任务描述", param_type="positional", required=False),
     ]
     count = 0
     for ag in cached_agents:
@@ -1083,12 +1083,12 @@ def _register_one_agent_command(cmd_mgr: CommandManager, md_file) -> Optional[di
 def agent_params_shared() -> list:
     """所有智能体命令共享的参数定义（单条注册与全量枚举共用）"""
     return [
-        CommandParameter("--subagent", "启动子智能体任务（触发 detail 模式）", required=False),
-        CommandParameter("--with-context", "传递当前会话历史给子智能体", required=False),
+        CommandParameter("--subagent", "启动子代理任务（触发 detail 模式）", required=False),
+        CommandParameter("--with-context", "传递当前会话历史给子代理", required=False),
         CommandParameter(
             "--model=", "覆盖模型/服务商，支持: 模型名 / 服务商名 / 服务商:模型名", param_type="value", required=False
         ),
-        CommandParameter("<task-desc>", "子智能体任务描述", param_type="positional", required=False),
+        CommandParameter("<task-desc>", "子代理任务描述", param_type="positional", required=False),
     ]
 
 

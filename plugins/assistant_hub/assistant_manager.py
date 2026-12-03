@@ -32,7 +32,7 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from functools import wraps
 from pathlib import Path
@@ -114,6 +114,13 @@ class Assistant:
     memory_tone_ratio: int = 30
     # 对用户的称呼（{{userName}} 模板变量覆盖）：空 = 跟随系统用户名
     user_addressing: str = ""
+    # ── 子代理实体字段（与 app.core.conversation.agent.Agent 同名同义）──
+    # 角色：primary（只能做主助手）/ subagent（只能被派发）/ all（两者皆可）
+    mode: str = "primary"
+    # 工具权限：与 Agent.permission 同结构（{"write": "deny", "*": "allow"}）
+    permission: Dict[str, Any] = field(default_factory=dict)
+    # 执行器声明：None/{kind:builtin} = 内置 LLM 循环；{kind:acp,...} = 外部执行器
+    executor: Optional[Dict[str, Any]] = None
     # 创建/更新时间戳
     created_at: str = ""
     updated_at: str = ""
@@ -141,6 +148,9 @@ class Assistant:
             "project_memory_max_chars": self.project_memory_max_chars,
             "memory_tone_ratio": self.memory_tone_ratio,
             "user_addressing": self.user_addressing,
+            "mode": self.mode,
+            "permission": self.permission or {},
+            "executor": self.executor or {},
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -174,6 +184,9 @@ class Assistant:
             # 旧 yaml 无此字段：直接取默认 30，不把 int(None) 当成 0（否则被 clamp 到 10）
             memory_tone_ratio=int(data.get("memory_tone_ratio", 30) or 30),
             user_addressing=str(data.get("user_addressing") or ""),
+            mode=str(data.get("mode") or ("primary" if bool(data.get("primary", False)) else "all")),
+            permission=data.get("permission") if isinstance(data.get("permission"), dict) else {},
+            executor=data.get("executor") if isinstance(data.get("executor"), dict) else None,
             created_at=str(data.get("created_at") or ""),
             updated_at=str(data.get("updated_at") or ""),
         )
@@ -182,14 +195,19 @@ class Assistant:
         return a
 
     @classmethod
-    def new(cls, name: str, id: Optional[str] = None) -> "Assistant":
-        """工厂：创建新助手（生成 id 与时间戳，颜色随机但稳定）"""
+    def new(cls, name: str, id: Optional[str] = None, mode: str = "primary") -> "Assistant":
+        """工厂：创建新助手（生成 id 与时间戳，颜色随机但稳定）。
+
+        ``mode`` 与 Agent.mode 同义：primary（只做主助手）/ subagent（只做子代理）/ all。
+        子代理实体走 ``mode="subagent"``，不放头像色块以外的额外状态。
+        """
         aid = id or _generate_id(name)
         now = _now_iso()
         return cls(
             id=aid,
             name=name,
             yuan="build",
+            mode=mode,
             color=_pick_stable_color(aid),
             avatar_path="",
             primary=False,
@@ -403,6 +421,12 @@ class AssistantManager:
         return self._root
 
     # ── 文件 IO ──
+
+    def subagent_store(self):
+        core = _load_core_module("subagents", "subagents.py")
+        store = core.SubAgentStore.get_instance(self.root / "subagents")
+        store.personas = self.persona_registry
+        return store, core
 
     def _assistant_dir(self, aid: str) -> Path:
         return self._root / aid

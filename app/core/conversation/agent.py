@@ -54,11 +54,11 @@ def _plugin_agent_item_enabled(plugin_name: str, agent_name: str) -> bool:
 
 
 def _subagent_forbidden_tools() -> set:
-    """子智能体调用时禁止使用的工具集合（registry 派生，不硬编码工具名）。
+    """子代理调用时禁止使用的工具集合（registry 派生，不硬编码工具名）。
 
     规则（与旧硬编码集合语义等价）：
     - metadata["interactive"]：交互式提问（question）
-    - group=="子智能体"：嵌套子智能体工具（subagent_para/subagent_status）
+    - group 为「子代理」或「子智能体」：嵌套派发类工具
     """
     try:
         from app.tools.registry import ToolRegistry
@@ -66,11 +66,14 @@ def _subagent_forbidden_tools() -> set:
         reg = ToolRegistry.get_instance()
         return {
             r.name for r in reg.list()
-            if (r.metadata or {}).get("interactive") or r.group == "子智能体"
+            if (r.metadata or {}).get("interactive") or r.group in ("子代理", "子智能体")
         }
     except Exception:
         # registry 不可用：回退旧集合（保持过滤语义不失效）
-        return {"question", "subagent_para", "subagent_status", "subagent_thread"}
+        return {
+            "question", "subagent", "subagent_reply", "subagent_message",
+            "subagent_create", "subagent_close", "subagent_status", "subagent_thread",
+        }
 
 
 @dataclass
@@ -92,6 +95,11 @@ class Agent:
     inherit_history_count: Optional[int] = None  # 继承最近 N 条消息，None 表示全部
     inherit_history_max_chars: Optional[int] = 500  # （已弃用）旧版每条消息最大字符数，新版使用 budget 比例
     inherit_history_budget_ratio: float = 0.6  # 上下文注入最多占 context budget 的比例（0.1~0.8）
+    # 执行器声明：None/{"kind":"builtin"} = 内置 LLM 循环（默认）；
+    # {"kind":"acp","provider":"claude-code",...} = 外部 Agent 执行器（插件注册）。
+    executor: Optional[Dict[str, Any]] = None
+    # 头像相对路径（插件 agents/_avatars/ 下），子代理实体 UI 用；None 表示用色块
+    avatar: Optional[str] = None
 
     def is_model_inherit(self) -> bool:
         """是否继承主智能体模型配置（已弃用：子智能体统一继承主智能体模型）"""
@@ -127,6 +135,8 @@ class Agent:
             inherit_history_count=data.get("inherit_history_count"),
             inherit_history_max_chars=data.get("inherit_history_max_chars", 500),
             inherit_history_budget_ratio=float(data.get("inherit_history_budget_ratio", 0.6)),
+            executor=data.get("executor") if isinstance(data.get("executor"), dict) else None,
+            avatar=data.get("avatar") or None,
         )
 
     def to_dict(self) -> Dict:
@@ -163,7 +173,18 @@ class Agent:
             result["inherit_history_max_chars"] = self.inherit_history_max_chars
         if self.inherit_history_budget_ratio != 0.6:
             result["inherit_history_budget_ratio"] = self.inherit_history_budget_ratio
+        if self.executor:
+            result["executor"] = self.executor
+        if self.avatar:
+            result["avatar"] = self.avatar
         return result
+
+    def executor_kind(self) -> str:
+        """执行器种类：builtin（默认）/ 插件声明的其他 kind（如 acp）。"""
+        if not isinstance(self.executor, dict):
+            return "builtin"
+        kind = str(self.executor.get("kind") or "").strip().lower()
+        return kind or "builtin"
 
     def is_primary(self) -> bool:
         """是否可作为主智能体显示在 UI 中：mode 为 primary/all，且 hidden 不为 True"""
@@ -185,6 +206,10 @@ class Agent:
     def is_hidden(self) -> bool:
         """是否隐藏（显式 hidden=True 或未声明 mode）"""
         return self.hidden is True or self.mode is None
+
+    def is_external(self) -> bool:
+        """是否由外部执行器（插件注册的 ACP 等）驱动，而非内置 LLM 循环。"""
+        return self.executor_kind() != "builtin"
 
 
 class PermissionResolver:
@@ -901,7 +926,16 @@ class AgentManager:
         agents = self._agents.values()
         if include_hidden:
             agents = list(agents) + list(self._hidden_agents.values())
-        return [a for a in agents if a.is_subagent()]
+        from app.plugins.registries.contribution_registry import ContributionRegistry
+
+        profiles = {a.name: a for a in agents}
+        for definition in ContributionRegistry.get_instance().get_agents():
+            name = definition["name"]
+            if name not in profiles and name not in self._hidden_agents:
+                agent = Agent.from_dict(definition)
+                if include_hidden or not agent.is_hidden():
+                    profiles[name] = agent
+        return [a for a in profiles.values() if a.is_subagent()]
 
     def list_subagent_names(self, include_hidden: bool = True) -> List[str]:
         """获取所有子智能体的名称列表（用于工具 schema enum）"""

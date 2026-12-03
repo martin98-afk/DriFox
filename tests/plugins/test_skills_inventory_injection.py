@@ -22,10 +22,6 @@ def _load(name: str):
 def skills_hook():
     return _load("inject_skills_content")
 
-@pytest.fixture()
-def subagents_hook():
-    return _load("inject_subagent_info")
-
 def _skills(*entries):
     return [
         {"name": name, "qualified_name": name, "description": desc, "auto_enable": auto}
@@ -84,20 +80,8 @@ def test_build_system_prompt_injects_without_session(skills_hook, patch_sdk):
     patch_sdk(_skills(("a", "A", False)), enabled=("a",), messages=[])
     assert "### a" in skills_hook.hook("BuildSystemPrompt", {})
 
-def test_subagents_only_on_session_start(subagents_hook, monkeypatch):
-    """子智能体清单只在 SessionStart 注入；其余事件返回空。"""
+def test_session_start_has_no_agent_inventory():
+    import json
 
-    class _Agent:
-        name = "explore"
-        description = "探索"
-
-    class _Manager:
-        def list_subagents(self, include_hidden=True):
-            return [_Agent()]
-
-    import app.plugins.sdk as sdk
-
-    monkeypatch.setattr(sdk, "caps_for", lambda cap_id, surface="": _Manager())
-    out = subagents_hook.hook("SessionStart", {})
-    assert "**explore**" in out
-    assert subagents_hook.hook("BuildSystemPrompt", {}) == ""
+    hooks = json.loads((_HOOKS_DIR / "hooks.json").read_text(encoding="utf-8"))["hooks"]
+    assert "inject_subagent" not in json.dumps(hooks)

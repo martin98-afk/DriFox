@@ -71,7 +71,7 @@ class _WindowFacade:
     def __getattr__(self, name: str) -> Any:
         manager = self._host.manager_for(self._window_id)
         if manager is None:
-            raise AttributeError(f"子智能体管理器未就绪: {name}")
+            raise AttributeError(f"子代理管理器未就绪: {name}")
         return getattr(manager, name)
 
     # 需要走宿主的动作（带 UI 收尾）
@@ -111,7 +111,7 @@ class SubAgentHost(QObject):
     def stop(self) -> None:
         self._heartbeat.stop()
         for binding in list(self._bindings.values()):
-            self._teardown(binding, reason="子智能体插件已卸载或重载")
+            self._teardown(binding, reason="子代理插件已卸载或重载")
         self._bindings.clear()
 
     # ── 窗口发现 ──
@@ -203,7 +203,7 @@ class SubAgentHost(QObject):
             self._services.register(
                 SERVICE_KEY, _WindowFacade(self, window_id), plugin_name=_PLUGIN_NAME, window_id=window_id
             )
-        logger.info(f"[system-subagent] 窗口 {window_id} 子智能体管理器已就绪")
+        logger.info(f"[system-subagent] 窗口 {window_id} 子代理管理器已就绪")
 
     def _teardown(self, binding: Optional[_WindowBinding], reason="Task cancelled: window closed") -> None:
         if binding is None:
@@ -261,7 +261,7 @@ class SubAgentHost(QObject):
             return
         agent_name = executor.agent_name
         description = getattr(executor, "task_description", "")
-        manual_error = "用户已手动中止子智能体"
+        manual_error = "用户已手动中止子代理"
         try:
             executor.cancel(manual_error)
         except TypeError:
@@ -274,8 +274,8 @@ class SubAgentHost(QObject):
         _notify(
             window_id,
             self._bindings,
-            "子智能体已中止",
-            f"已手动中止子智能体「{agent_name}」: {description[:40]}{'...' if len(description) > 40 else ''}",
+            "子代理已中止",
+            f"已手动中止子代理「{agent_name}」: {description[:40]}{'...' if len(description) > 40 else ''}",
         )
 
     def latest_task(self, window_id: str) -> Dict:
@@ -304,7 +304,7 @@ class SubAgentHost(QObject):
             _notify(
                 window_id,
                 self._bindings,
-                "子智能体服务未就绪",
+                "子代理服务未就绪",
                 "窗口管理器尚未初始化，请稍候 1-2 秒后重试",
             )
             return
@@ -386,7 +386,7 @@ class SubAgentHost(QObject):
         notify = getattr(mw, "_notify_if_inactive", None)
         if callable(notify):
             try:
-                notify("子智能体待授权", f"子智能体请求使用工具 {tool_name}")
+                notify("子代理待授权", f"子代理请求使用工具 {tool_name}")
             except Exception:
                 pass
         allow = False
@@ -400,9 +400,9 @@ class SubAgentHost(QObject):
                 except Exception:
                     args_preview = str(arguments)[:200]
             box = QMessageBox(mw)
-            box.setWindowTitle("子智能体工具权限请求")
+            box.setWindowTitle("子代理工具权限请求")
             box.setIcon(QMessageBox.Question)
-            box.setText(f"子智能体请求使用工具「{tool_name}」\n\n参数: {args_preview}\n\n是否允许？")
+            box.setText(f"子代理请求使用工具「{tool_name}」\n\n参数: {args_preview}\n\n是否允许？")
             allow_btn = box.addButton("允许", QMessageBox.AcceptRole)
             deny_btn = box.addButton("拒绝", QMessageBox.RejectRole)
             box.setDefaultButton(deny_btn)

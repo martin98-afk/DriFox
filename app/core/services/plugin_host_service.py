@@ -284,20 +284,7 @@ class PluginHostService(QObject):
             logger.debug(f"[StartupMark] plugin_scan 耗时 {(time.perf_counter() - _scan_t0) * 1000:.0f}ms")
             logger.debug(f"[StartupMark] dir_signature 耗时 {_sig_total_ms:.0f}ms")
 
-            # 【关键路径】agents + hooks 必须早于任何会话创建就绪。
-            # 窗口 showEvent 的 critical 任务立刻 create_session 并触发
-            # SessionStart，而这两者原先都排在 idle 延迟队列（delay 2s），造成
-            # 两类空跑（2026-11-15 实测两次）：
-            # 1) hooks 未注册：HookManager.trigger_event 首行
-            #    `if event_name not in self._hooks: return []` 静默返回空列表
-            #    → 会话消息里两个清单都没有 → 首条消息退回 system prompt 兜底
-            #    注入并随 session.system_prompt 持久化。
-            # 2) hooks 已注册但 agents 未解析：inject_subagent_info 拿到空
-            #    list_subagents → 整块 <available_subagents> 不输出（技能清单走
-            #    config.read 不依赖 AgentManager，于是表现为「有技能没智能体」）。
-            # 故两者必须一起提前。成本实测：冷启动 243ms（构造时 PluginManager
-            # 尚未初始化，70 agents 真冷解析），热跑 10ms。idle 队列里那条
-            # reload_agents 保留（幂等热跑，兜住初始化后的插件变更）。
+            # 首个会话即可解析角色并执行 SessionStart 的技能配置。
             if self._agent_manager is not None:
                 try:
                     _t_am = time.perf_counter()
@@ -2141,6 +2128,16 @@ class PluginHostService(QObject):
                 logger.info(f"[PluginHost] 已摘除插件 '{plugin_name}' 窗口服务 {len(drained)} 个")
         except Exception as e:
             logger.warning(f"[PluginHost] 摘除插件窗口服务失败 ({plugin_name}): {e}")
+        # 6) 子代理执行器：外部执行器（ACP 等）由插件注册，卸载后必须摘掉，
+        #    否则残留工厂会被已删插件的类继续调用（幽灵执行器）。
+        try:
+            from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
+
+            n = SubAgentExecutorRegistry.get_instance().unregister_plugin(plugin_name)
+            if n:
+                logger.info(f"[PluginHost] 已摘除插件 '{plugin_name}' 子代理执行器 {n} 个")
+        except Exception as e:
+            logger.warning(f"[PluginHost] 摘除插件子代理执行器失败 ({plugin_name}): {e}")
 
     def _cleanup_removed_plugin_components(
         self,

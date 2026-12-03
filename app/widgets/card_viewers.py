@@ -4741,7 +4741,7 @@ class CodeWebViewer(QWebEngineView):
                 #tool-separator:hover .tool-separator-tooltip {{
                     opacity: 1;
                 }}
-                /* 子智能体日志按钮自绘 tooltip（代替 HTML title，避免 Chromium 原生 tooltip 在深色模式下显示为黑块） */
+                /* 子代理日志按钮自绘 tooltip（代替 HTML title，避免 Chromium 原生 tooltip 在深色模式下显示为黑块） */
                 .tool-subagent-log-btn::after {{
                     content: attr(data-tooltip);
                     position: absolute;
@@ -7063,7 +7063,7 @@ class CodeWebViewer(QWebEngineView):
 
                 // ===== 正文/非正文分区：将工具块/思考块从内容区移到独立可滚动容器 =====
                 // 编辑类工具（write/edit/multi_edit）保留在正文中，不迁移到"工具与思考"区域
-                // 子智能体/提问类工具（subagent_para/question）与编辑工具类似，
+                // 子代理/提问类工具（subagent_para/question）与编辑工具类似，
                 // 属于 AI 与用户之间的直接交互结果，保留在正文中体验更连贯。
                 // 工具名集合由 Python 渲染端派生（registry 声明），经 data-keep-in-content 属性传入，
                 // JS 不再硬编码工具名。
@@ -8034,7 +8034,7 @@ class CodeWebViewer(QWebEngineView):
                     _reply(null);
                 }});
 
-                // 子智能体日志查看请求函数
+                // 子代理日志查看请求函数
                 window._requestSubAgentLog = function(taskIds) {{
                     console.log('pywebview_action:subagent_log:' + taskIds);
                 }};

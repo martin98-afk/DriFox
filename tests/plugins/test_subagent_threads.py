@@ -96,7 +96,7 @@ def test_dispatch_followup_and_historical_fork(store, manager, monkeypatch):
 
     monkeypatch.setattr(worker, "_make_api_call", respond)
     ctx = {"session_id": "session", "sub_agent_manager": manager}
-    launch = tools._subagent_para_impl(ctx, tasks=[{"agent": "explore", "description": "first question"}])
+    launch = tools.dispatch_task(ctx, "explore", "first question")
     thread = launch.content["thread_ids"][0]
     assert launch.content["task_ids"] == [thread]
 
@@ -207,11 +207,11 @@ def test_parent_chat_branch_follows_only_inherited_dispatch(manager, store, monk
 
     monkeypatch.setattr(worker, "_make_api_call", respond)
     ctx = {"session_id": "parent", "sub_agent_manager": manager}
-    launch = tools._subagent_para_impl(ctx, tasks=[{"agent": "explore", "description": "initial"}]).content
+    launch = tools.dispatch_task(ctx, "explore", "initial").content
     thread = launch["thread_ids"][0]
     parent = [
         {"role": "user", "_turn_id": "user-turn"},
-        {"role": "tool", "name": "subagent_para", "tool_call_id": "dispatch", "content": str(launch)},
+        {"role": "tool", "name": "subagent", "tool_call_id": "dispatch", "content": str(launch)},
     ]
     child = SimpleNamespace(session_id="branch", messages=deepcopy(parent))
     manager._current_session = lambda: child
@@ -558,3 +558,54 @@ def test_send_at_completion_boundary(manager, store, monkeypatch):
     sent = manager.control_thread("session","send","first",message="more")
     assert store.lookup("session","first","first")["status"] == "finished"
     assert store.lookup("session","first",sent["turn_id"])["source_turn"] == "first"
+
+
+def test_public_lifecycle_uses_current_turn_and_session(store, manager, monkeypatch):
+    monkeypatch.setattr(runtime.SubAgentExecutor, "start", lambda self: None)
+    ctx = {"session_id": "session", "sub_agent_manager": manager}
+    other = {**ctx, "session_id": "other"}
+    thread = tools.dispatch_task(ctx, task="first").content["thread_id"]
+    assert not tools._reply_impl(ctx, thread, "too early").success
+    store.checkpoint(thread, [{"role": "user", "content": "first"}])
+    store.finish(thread, "finished", "done")
+
+    turn = tools._reply_impl(ctx, thread, "second").content["task_id"]
+    assert turn != thread
+    assert not tools._message_impl(other, thread, "wrong session").success
+    assert not tools._close_impl(other, thread).success
+    assert not tools._message_impl(ctx, thread, "late", thread).success
+    assert tools._message_impl(ctx, thread, "steer", turn).success
+    assert store.pending(turn)[0][0]["content"] == "steer"
+    assert tools._close_impl(ctx, thread, "done").success
+    store.finish(turn, "cancelled", "done")
+    assert tools._close_impl(ctx, thread).success
+    assert not tools._reply_impl(ctx, thread, "again").success
+    recovered = AgentThreadStore(store.db, store.owner)
+    assert recovered.lookup("session", thread)["turn_id"] == turn
+    assert recovered.is_closed(thread)
+
+
+def test_external_executor_dispatch_without_local_model(store, manager, monkeypatch):
+    from app.core.conversation.agent import Agent
+    from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
+
+    agent = Agent.from_dict({"name": "remote", "executor": {"kind": "acp", "provider": "fixture"}})
+    manager._agent_manager.get_agent = lambda name: agent
+    manager._get_llm_config = lambda: pytest.fail("external dispatch requested local credentials")
+    received = []
+
+    def factory(*, executor_spec, **kwargs):
+        received.append((executor_spec, kwargs["llm_config"]))
+        return runtime.SubAgentExecutor(**kwargs)
+
+    reg = SubAgentExecutorRegistry.get_instance()
+    reg.register("acp", factory, "fixture")
+    monkeypatch.setattr(runtime.SubAgentExecutor, "start", lambda self: None)
+    ctx = {"session_id": "session", "sub_agent_manager": manager}
+    try:
+        assert tools.dispatch_task(ctx, "remote", "first", model="remote-model").success
+        assert received == [(agent.executor, {"model": "remote-model"})]
+    finally:
+        reg.unregister_plugin("fixture")
+    failure = tools.dispatch_task(ctx, "remote", "second")
+    assert not failure.success and "acp" in failure.error

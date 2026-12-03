@@ -24,7 +24,7 @@ from loguru import logger
 _UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
 _AGENT_ID_RE = re.compile(r"\bagent_[0-9a-f]{8,}\b", re.IGNORECASE)
 
-_SUBAGENT_TOOL_NAMES = frozenset({"subagent_para", "subagent_thread", "task", "taskbatch", "batch", "subagents-para", "subagent-para"})
+_SUBAGENT_TOOL_NAMES = frozenset({"subagent", "subagent_reply", "subagent_para", "subagent_thread", "task", "taskbatch", "batch", "subagents-para", "subagent-para"})
 
 def _is_subagent_tool(msg: Dict[str, Any]) -> bool:
     """该 tool 消息是否由子智能体派发工具产生（含历史别名）。"""

@@ -124,7 +124,7 @@ _ITEM_SEARCH_MIN_LEN = 2
 
 # ── token 占用估算 ──────────────────────────────────
 #
-# 组件开着是有成本的：工具把 schema 塞进每轮请求，智能体把列表注入系统提示词。
+# 组件开着是有成本的：工具把 schema 塞进每轮请求。
 # 设置页要能看出「这个插件占了多少」，所以按**实际注入的内容**来估，
 # 而不是按文件行数之类的代理指标。
 #
@@ -156,30 +156,6 @@ def _estimate_tools_tokens(plugin_name: str) -> tuple:
     return total, count
 
 
-def _estimate_agents_tokens(plugin_name: str) -> tuple:
-    """智能体：按 get_available_subagents_for_prompt 的注入格式计算
-
-    格式必须与 app/core/agent.py 保持一致（含标题行、描述截断 300 字），
-    否则估算值会和实际注入的 token 数对不上。
-    """
-    from app.core.conversation.agent import AgentManager
-
-    mgr = AgentManager.get_instance()
-    names = mgr._plugin_agents.get(plugin_name) or set()
-    parts: List[str] = []
-    count = 0
-    for name in sorted(names):
-        agent = mgr.get_agent(name)
-        if agent is None or not agent.is_subagent():
-            continue
-        count += 1
-        parts.append(f"- **{agent.name}**: {agent.description[:300]}")
-    if not parts:
-        return 0, 0
-    text = "\n".join(["## Available Subagents\n可直接使用的子智能体列表(可供subagent_para使用)："] + parts)
-    return _estimate_tokens(text), count
-
-
 def estimate_component_tokens(plugin_name: str, component: str) -> tuple:
     """估算该插件某类组件注入 prompt 的 token 占用
 
@@ -193,8 +169,6 @@ def estimate_component_tokens(plugin_name: str, component: str) -> tuple:
     try:
         if component == "tools":
             result = _estimate_tools_tokens(plugin_name)
-        elif component == "agents":
-            result = _estimate_agents_tokens(plugin_name)
         else:
             result = (0, 0)
     except Exception as e:
@@ -355,7 +329,6 @@ class ComponentRow(CardWidget):
         header_layout.addStretch(1)
 
         # token 占用：工具 = 每轮请求带上的 function schema，
-        # 智能体 = 注入系统提示词的子智能体列表
         self._token_label = QLabel("")
         self._token_label.setStyleSheet(self._muted_style)
         self._token_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
