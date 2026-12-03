@@ -2277,7 +2277,10 @@ class TabPanel(QWidget):
             try:
                 title = (info.title or "").strip() or card_id
                 entry = ("card", card_id, title, info.plugin_name, 0)
-                if _resolve_plugin_entry_group(info.plugin_name, "", pm, pinned) == "system":
+                # 注册 metadata 可显式声明 sidebar_group 覆盖插件归属：
+                # 内置工具卡（快捷键管理/系统清理等）收进「插件扩展」弹窗，不占常驻区
+                group = str(info.metadata.get("sidebar_group") or "")
+                if _resolve_plugin_entry_group(info.plugin_name, group, pm, pinned) == "system":
                     system_infos.append(entry)
                 else:
                     custom_infos.append(entry)

@@ -106,6 +106,24 @@ def test_system_group_renders_in_system_section(panel, fresh_registry):
     assert len(panel._system_plugin_buttons) == 1
     assert panel._plugin_infos == [("sidebar", "s1", "系统项", "demo", 0)]
 
+def test_metadata_sidebar_group_overrides_system_plugin(panel, fresh_registry):
+    """浮卡 metadata.sidebar_group="custom" 覆盖插件归属：内置工具卡收进「插件扩展」
+
+    regression：快捷键管理/系统清理等内置插件曾被 is_system 判定常驻侧栏，
+    用户要求不占常驻区；判定顺序 pin > 显式 group > 插件归属。
+    """
+    class _FakeCard:
+        pass
+
+    fresh_registry.register_floating_card(
+        "shortcut-manager", "sm-card", _FakeCard, container="left",
+        title="快捷键管理", metadata={"sidebar_group": "custom"},
+    )
+    panel.refresh_ui_plugins()
+    assert panel._plugin_infos == [("card", "sm-card", "快捷键管理", "shortcut-manager", 0)]
+    assert panel._system_plugin_buttons == []
+    assert [e[3] for e in panel._custom_plugin_entries] == ["shortcut-manager"]
+
 
 # ---------- Phase E：priority 排序失效修复 ----------
 

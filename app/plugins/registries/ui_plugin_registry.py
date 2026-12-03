@@ -496,7 +496,9 @@ class FloatingCardInfo:
         title: 卡片标题（用于命令列表显示）
         default_visible: 默认是否可见
         metadata: 附加元数据；支持 hide_sidebar=True（卡片不进 Tab 侧边栏
-                  插件列表，仅经命令/输入按钮/代码弹出——如 autoloop 双卡）
+                  插件列表，仅经命令/输入按钮/代码弹出——如 autoloop 双卡）；
+                  sidebar_group="custom"（内置插件也收进「插件扩展」弹窗，
+                  不占侧栏常驻区——如快捷键管理/系统清理）
         context_provider: 可选，卡片专属上下文提供者。不传则使用全局 context_provider。
     """
 
