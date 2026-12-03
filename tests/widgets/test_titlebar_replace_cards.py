@@ -567,13 +567,24 @@ class TestTitlebarTabSlot:
 
             panel = tm._tab_panel
             toggle = bar._sidebar_btn
-            assert panel.layout().itemAt(0).widget().isAncestorOf(toggle)
-            assert panel.layout().itemAt(1).widget() is row
+            import sys
+            if sys.platform == "darwin":
+                # mac：折叠钮固定在标题栏最左，侧栏顶部不再占一行
+                assert bar.isAncestorOf(toggle)
+                assert panel.layout().itemAt(0).widget() is row
+            else:
+                assert panel.layout().itemAt(0).widget().isAncestorOf(toggle)
+                assert panel.layout().itemAt(1).widget() is row
             if panel._collapsed:
                 toggle.click()
             qtbot.waitUntil(lambda: panel.width() >= panel._auto_expand_width and not panel._animating)
             pos = toggle.mapTo(tm, QPoint())
-            assert pos.x() < 20 and pos.y() < row.mapTo(tm, QPoint()).y()
+            assert pos.y() < row.mapTo(tm, QPoint()).y()
+            if sys.platform == "darwin":
+                # mac：折叠钮在标题栏内、系统交通灯右侧
+                assert pos.x() == bar.MAC_TRAFFIC_LIGHT_PAD
+            else:
+                assert pos.x() < 20
             toggle.click()
             qtbot.waitUntil(lambda: panel.width() == panel._collapsed_min_width)
             assert toggle.isVisible() and toggle.mapTo(tm, QPoint()) == pos
@@ -611,7 +622,9 @@ class TestTitlebarTabSlot:
             assert visible[0]._fallback_icon == "message-square"
             assert bar._page_menu_btn.isVisible()
             assert all(btn._icon_label.isVisible() and btn._label.isHidden() for btn in visible)
-            assert all(btn.geometry().center().x() == toggle.geometry().center().x() for btn in visible)
+            if sys.platform != "darwin":
+                # 非 mac 折叠钮与页签同在侧栏窄条，中心列对齐
+                assert all(btn.geometry().center().x() == toggle.geometry().center().x() for btn in visible)
             assert all(a.geometry().bottom() < b.y() for a, b in zip(visible, visible[1:]))
             qtbot.mouseClick(visible[1], Qt.LeftButton)
             assert clicks == [6, 0]

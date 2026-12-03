@@ -122,7 +122,8 @@ def test_drag_from_across_top_row(ui_session, ui_app, qtbot, monkeypatch):
     for expanded in (True, False):
         tm.set_workbench_visible(expanded, animate=False)
         qtbot.waitUntil(lambda: chat.title_edit._label.isVisible() and tm.workbench_panel.isVisible() == expanded)
-        drag_background(tm._tab_panel.width() // 2)
+        # 取样点避开标题栏左侧折叠钮（mac 上按钮在交通灯右侧）
+        drag_background(tm._tab_panel.width() + 120)
         label = chat.title_edit._label
         drag(label, label.rect().center())
         assert len(moves) == 1
@@ -181,12 +182,14 @@ def test_title_gradient_continues_under_window_controls(ui_app, ui_session, qtbo
 
         # 每次 resize 同步返回后立即取原生渐变层，覆盖旧按钮位置和新边界两侧。
         for width in (990, 1040, 1120):
-            previous_edge = bar.mapToGlobal(QPoint(2, 10))
+            wc = getattr(bar, "window_controls", None)
+            edge = wc if wc is not None else bar
+            previous_edge = edge.mapToGlobal(QPoint(2, 10))
             tm.resize(width, tm.height())
-            assert previous_edge.x() < bar.mapToGlobal(QPoint()).x()
+            assert previous_edge.x() < edge.mapToGlobal(QPoint()).x()
             image = backdrop.grab().toImage()
             scale = backdrop.devicePixelRatioF()
-            for point in (previous_edge, bar.mapToGlobal(QPoint(-2, 10)), bar.mapToGlobal(QPoint(2, 10))):
+            for point in (previous_edge, edge.mapToGlobal(QPoint(-2, 10)), edge.mapToGlobal(QPoint(2, 10))):
                 local = backdrop.mapFromGlobal(point)
                 assert backdrop.rect().contains(local)
                 assert backdrop.mask().isEmpty() or backdrop.mask().contains(local)

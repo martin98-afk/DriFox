@@ -6927,6 +6927,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         tb = getattr(self, "titleBar", None)
         if tb is None:
             return
+        # mac 主窗：折叠钮挂在标题栏左侧交通灯之后，标题栏必须铺满整宽
+        if _IS_MAC and getattr(tb, "sidebar_pages", False):
+            tb.setGeometry(0, 0, self.width(), tb.height())
+            return
         # 窗口按钮只占自身宽度。工作台的动画和中栏标题使用各自窗格的边界。
         width = min(self.width(), tb.window_controls.sizeHint().width()) if hasattr(tb, "window_controls") else tb.width()
         tb.setGeometry(self.width() - width, 0, width, tb.height())

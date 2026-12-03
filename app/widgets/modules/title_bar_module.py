@@ -197,8 +197,13 @@ class SessionBar(QWidget):
             top_cards = getattr(self._scroll_area.parentWidget(), "_top_card_container", None)
             if top_cards is None or not top_cards.isVisible() or top_cards.height() == 0:
                 bounds.moveTop(panel.top() + pad)
-                controls = self.window().titleBar
-                available_right = controls.mapToGlobal(QPoint()).x() - 1
+                bar = self.window().titleBar
+                wc = getattr(bar, "window_controls", None)
+                if wc is not None:
+                    # mac 主窗标题栏铺满整宽，按钮组左界取右上角控件而非标题栏本身
+                    available_right = bar.mapToGlobal(QPoint(bar.width() - wc.sizeHint().width(), 0)).x() - 1
+                else:
+                    available_right = bar.mapToGlobal(QPoint()).x() - 1
                 bounds.setRight(max(bounds.left(), min(bounds.right(), available_right)))
                 radius = max(0, frame._panel_radius - inset)
         origin = bounds.topLeft()
@@ -210,7 +215,14 @@ class SessionBar(QWidget):
         self.title_row.setGeometry(self.surface.rect())
         if self._controls is not None:
             bar = self.window().titleBar
-            self._controls.setGeometry(QRect(bar.mapToGlobal(QPoint()) + drag_offset, bar.size()))
+            wc = getattr(bar, "window_controls", None)
+            if wc is not None:
+                size = wc.sizeHint()
+                origin = bar.mapToGlobal(QPoint(bar.width() - size.width(), 0))
+            else:
+                size = bar.size()
+                origin = bar.mapToGlobal(QPoint())
+            self._controls.setGeometry(QRect(origin + drag_offset, size))
         area_bottom = area_origin.y() + self._scroll_area.height() - 1
         bounds.setBottom(min(bounds.bottom() + self._backdrop.TAIL_HEIGHT, area_bottom))
         if not panel.isEmpty():

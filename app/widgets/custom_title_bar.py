@@ -1002,7 +1002,11 @@ class CustomTitleBar(TitleBarBase):
         layout.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
         if self.sidebar_pages:
             # 系统控件固定在右上角，左侧空白保留原生拖动与双击热区。
-            layout.setContentsMargins(0, 0, 0, 0)
+            # mac：折叠钮挂在系统交通灯右侧（标题栏铺满整宽，见
+            # TabManagerWindow._sync_window_controls_geometry）；其余平台按钮随左栏挂载
+            layout.setContentsMargins(self.MAC_TRAFFIC_LIGHT_PAD if self._is_mac else 0, 0, 0, 0)
+            if self._is_mac:
+                layout.addWidget(self._sidebar_btn, 0, Qt.AlignVCenter)
             layout.addStretch(1)
             self._left_balance.hide()
             self._right_balance.hide()
@@ -1018,7 +1022,8 @@ class CustomTitleBar(TitleBarBase):
             self._page_menu_btn.setToolTip("切换页面")
             self._page_menu_btn.clicked.connect(self._show_page_menu)
             self._tab_layout.addWidget(self._page_menu_btn)
-            self._sidebar_btn.hide()  # 随左栏挂载，在折叠和展开时保持同一位置
+            if not self._is_mac:
+                self._sidebar_btn.hide()  # 随左栏挂载，在折叠和展开时保持同一位置
         else:
             layout.addWidget(self._sidebar_btn)
             layout.addWidget(self._left_balance)
@@ -1399,15 +1404,19 @@ class CustomTitleBar(TitleBarBase):
 
     def mount_sidebar_pages(self, panel):
         # 窗口操作与页面导航各占一行，46px 窄栏也能同时保留两个入口。
-        controls = QWidget(panel)
-        controls.setFixedHeight(self.HEIGHT)
-        layout = QHBoxLayout(controls)
-        layout.setContentsMargins(4, 0, 0, 0)
-        layout.addWidget(self._sidebar_btn)
-        layout.addStretch()
-        self._sidebar_btn.show()
-        panel.layout().insertWidget(0, controls)
-        panel.layout().insertWidget(1, self._tab_container)
+        # mac：折叠钮已在标题栏最左，空行不再占用侧栏高度。
+        if not self._is_mac:
+            controls = QWidget(panel)
+            controls.setFixedHeight(self.HEIGHT)
+            layout = QHBoxLayout(controls)
+            layout.setContentsMargins(4, 0, 0, 0)
+            layout.addWidget(self._sidebar_btn)
+            layout.addStretch()
+            self._sidebar_btn.show()
+            panel.layout().insertWidget(0, controls)
+            panel.layout().insertWidget(1, self._tab_container)
+        else:
+            panel.layout().insertWidget(0, self._tab_container)
         self._tab_container.setVisible(bool(self._tabs))
 
     def _fit_sidebar_pages(self):
