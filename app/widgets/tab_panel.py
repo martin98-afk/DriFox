@@ -17,7 +17,7 @@ from functools import lru_cache
 from typing import Dict, List, Optional
 
 from loguru import logger
-from PyQt5.QtCore import QPoint, QRectF, QSize, Qt, QTimer, pyqtSignal, pyqtProperty, QPropertyAnimation, QVariantAnimation
+from PyQt5.QtCore import QEvent, QPoint, QRectF, QSize, Qt, QTimer, pyqtSignal, pyqtProperty, QPropertyAnimation, QVariantAnimation
 from PyQt5.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap, QPen
 from PyQt5.QtGui import (
     QColor as _QColor,
@@ -529,10 +529,11 @@ class _PluginGridMenu(RoundedMenu):
     MAX_HEIGHT_RATIO = 0.6
     MAX_HEIGHT_PX = 640
 
-    def __init__(self, anchor, items, on_pick, on_create):
+    def __init__(self, anchor, items, on_pick, on_create, on_context=None):
         super().__init__(anchor)
         self._on_pick = on_pick
         self._on_create = on_create
+        self._on_context = on_context  # 网格条目右键菜单动作回调（payload, (动作, 参数)）
         panel = QWidget(self)
         panel.setObjectName("pluginGridPanel")
         panel.setAttribute(Qt.WA_StyledBackground, True)
@@ -554,25 +555,52 @@ class _PluginGridMenu(RoundedMenu):
             {get_unified_scrollbar_style(6)}
             """
         )
-        scroll.viewport().setStyleSheet("background: transparent;")
+        scroll.viewport().setStyleSheet(
+            f"background: {Colors.CARD_BG.format(alpha=255)};"
+        )
 
         content = QWidget()
-        content.setStyleSheet("background: transparent;")
+        content.setStyleSheet(f"background: {Colors.CARD_BG.format(alpha=255)};")
+        # 格子背景显式用不透明卡色：transparent 在深色 palette 下会把
+        # QToolButton 默认底透成黑色（浅色主题下出现黑块、文字不可见）。
+        cell_bg = Colors.CARD_BG.format(alpha=255)
         grid = QGridLayout(content)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(self.GAP)
         grid.setVerticalSpacing(self.GAP)
         cols = max(2, min(self.MAX_COLS, len(items)))
+        # 格子样式必须设在 cell 自身：样式表挂在祖先 panel 上时，Qt 只把字体
+        # 继承下去，背景/hover 的绘制规则不进入 cell 的绘制路径（QToolButton
+        # 仍按默认 palette 画按钮底：深色下黑块、hover 是默认描边）。实测
+        # cell 自身 setStyleSheet 后背景/hover/字体三者都生效。
+        cell_qss = (
+            f"QToolButton {{ background: {cell_bg}; border: none; border-radius: 6px;"
+            f" color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(12)}; padding: 4px 2px; }}"
+            f"QToolButton:hover {{ background: {Colors.TAB_ACTIVE_BG}; color: {Colors.TEXT_PRIMARY}; }}"
+        )
         for i, (icon, title, payload) in enumerate(items):
             cell = QToolButton(content)
             cell.setObjectName("pluginGridCell")
+            cell.setStyleSheet(cell_qss)
             cell.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
             cell.setText(title)
             cell.setIcon(icon if icon is not None and not icon.isNull() else get_icon("工具"))
             cell.setIconSize(QSize(22, 22))
             cell.setFixedSize(self.CELL_W, self.CELL_H)
+            # 关掉 QToolButton 默认按钮描边（右下 1px 阴影线），浅色底上会显脏
+            cell.setAutoRaise(True)
             cell.setCursor(Qt.PointingHandCursor)
             cell.clicked.connect(lambda _checked=False, p=payload: self._pick(p))
+            # 右键：自己弹菜单，不让事件继续传到父级 QMenu——QMenu 收到右键
+            # 会关闭自身（用户反馈「右键完弹窗就消失了」）。eventFilter 拦
+            # press/release 两拍，release 时按格子内坐标弹菜单。
+            cell.setProperty("pluginPayload", payload)
+            # WA_Hover：QSS 的 :hover 只有在控件带 WA_Hover 时才进入
+            # styleOption.State_MouseOver。样式来自祖先 panel，Qt 不会为后代
+            # 自动开这个属性，不设则 hover 永远不生效。
+            cell.setAttribute(Qt.WA_Hover, True)
+            cell.setContextMenuPolicy(Qt.NoContextMenu)
+            cell.installEventFilter(self)
             grid.addWidget(cell, i // cols, i % cols)
         scroll.setWidget(content)
 
@@ -587,6 +615,12 @@ class _PluginGridMenu(RoundedMenu):
 
         create = QPushButton("＋   创建自己的插件", panel)
         create.setObjectName("pluginGridCreate")
+        create.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: none; border-top: 1px solid {Colors.DIVIDER_COLOR};"
+            f" border-radius: 0px; color: {Colors.TEXT_SECONDARY}; text-align: left; padding-left: 10px;"
+            f" {get_font_family_css()} {font_size_css(12)}; }}"
+            f"QPushButton:hover {{ background: {Colors.TAB_ACTIVE_BG}; color: {Colors.TEXT_PRIMARY}; }}"
+        )
         create.setCursor(Qt.PointingHandCursor)
         create.setMinimumHeight(34)
         create.clicked.connect(self._create)
@@ -601,22 +635,45 @@ class _PluginGridMenu(RoundedMenu):
         action = QWidgetAction(self)
         action.setDefaultWidget(panel)
         self.addAction(action)
-        self.setStyleSheet(
-            "QMenu { background: transparent; border: none; padding: 0; }"
+        self.setStyleSheet("QMenu { background: transparent; border: none; padding: 0; }")
+        panel.setStyleSheet(
             f"#pluginGridPanel {{ background: {Colors.CARD_BG.format(alpha=255)};"
             f" border: 1px solid {Colors.BORDER}; border-radius: 10px; }}"
-            f"#pluginGridCell {{ background: transparent; border: none; border-radius: 8px;"
-            f" color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(11)}; padding: 4px 2px; }}"
-            f"#pluginGridCell:hover {{ background: {Colors.HOVER_BG}; }}"
-            f"#pluginGridCreate {{ background: transparent; border: none; border-top: 1px solid {Colors.DIVIDER_COLOR};"
-            f" border-radius: 0px; color: {Colors.TEXT_SECONDARY}; text-align: left; padding-left: 10px;"
-            f" {get_font_family_css()} {font_size_css(12)}; }}"
-            f"#pluginGridCreate:hover {{ background: {Colors.HOVER_BG}; color: {Colors.TEXT_PRIMARY}; }}"
         )
+
+    def eventFilter(self, obj, event):
+        """拦截网格格子的右键：父级 QMenu 收到右键会关闭整个弹窗"""
+        if event.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease) and event.button() == Qt.RightButton:
+            if event.type() == QEvent.MouseButtonRelease:
+                payload = obj.property("pluginPayload")
+                if payload is not None:
+                    self._show_cell_context(obj, payload, event.pos())
+            return True
+        return super().eventFilter(obj, event)
 
     def _pick(self, payload):
         self.close()
         self._on_pick(payload)
+
+    def _show_cell_context(self, cell, payload, pos):
+        """网格条目右键菜单：与侧栏插件行同一套项（方位/弹出/固定）"""
+        if self._on_context is None:
+            return
+        kind, key, _title, plugin_name = payload
+
+        def _dispatch(handler):
+            # 方位/弹出：菜单 triggered 立即分发；先关弹窗再执行
+            self.close()
+            self._on_context(payload, handler)
+
+        menu, handlers = _build_plugin_context_menu(self, kind, key, plugin_name, _dispatch)
+        action = menu.exec_(cell.mapToGlobal(pos))
+        menu.deleteLater()
+        handler = handlers.get(action)
+        # 固定项未挂 triggered，等菜单关闭后分发（会重建侧栏行）
+        if handler is not None and handler[0] == "pin":
+            self.close()
+            self._on_context(payload, handler)
 
     def _create(self):
         self.close()
@@ -1518,6 +1575,66 @@ def _make_popout_icon() -> QIcon:
     _POPOUT_ICON_CACHE.append(icon)
     return icon
 
+def _build_plugin_context_menu(parent, kind: str, card_id: str, plugin_name: str, dispatch):
+    """构建插件条目右键菜单（侧栏行与插件扩展弹窗网格共用）。
+
+    dispatch(handler) 在方位/弹出项 triggered 时立即调用（与旧行为一致，
+    这两类动作不会重建触发源）；固定项不挂 triggered，由调用方在 exec_
+    返回后按 handlers 分发——它会重建侧栏行，必须等菜单关闭。
+    handlers 把 QAction 映射到 (动作, 参数)：
+      ("position", container) / ("popout", card_id) / ("pin", plugin_name)。
+    """
+    menu = QMenu(parent)
+    menu.setStyleSheet(f"""
+        QMenu {{
+            background: {Colors.CARD_BG.format(alpha=180)};
+            border: 1px solid {Colors.BORDER};
+            border-radius: 6px;
+            padding: 4px;
+        }}
+        QMenu::item {{
+            padding: 6px 20px;
+            border-radius: 4px;
+            color: {Colors.TEXT_PRIMARY};
+            {get_font_family_css()} {font_size_css(13)}
+        }}
+        QMenu::item:selected {{
+            background: {Colors.HOVER_BG};
+        }}
+    """)
+    handlers = {}
+
+    def _bind(action, handler):
+        handlers[action] = handler
+        if handler[0] != "pin":
+            action.triggered.connect(lambda checked=False, h=handler: dispatch(h))
+
+    if kind == "card":
+        # 图标：2x2 方块，黑=卡片显示位置（下/左/右为半黑，替换=全黑）
+        positions = (
+            ("下", "bottom", {(0, 1), (1, 1)}),
+            ("左", "left", {(0, 0), (0, 1)}),
+            ("右", "right", {(1, 0), (1, 1)}),
+            ("替换", "full", {(0, 0), (1, 0), (0, 1), (1, 1)}),
+        )
+        for label, container, black_cells in positions:
+            _bind(menu.addAction(_make_position_icon(black_cells), label), ("position", container))
+        menu.addSeparator()
+    if kind != "sidebar":
+        _bind(menu.addAction(_make_popout_icon(), "弹出"), ("popout", card_id))
+        menu.addSeparator()
+    # 固定到常驻区（用户级，写 app_state）
+    if plugin_name:
+        is_pinned = plugin_name in _get_pinned_plugins()
+        _bind(
+            menu.addAction(
+                FIF.UNPIN.icon() if is_pinned else FIF.PIN.icon(),
+                "取消固定" if is_pinned else "固定到常驻区",
+            ),
+            ("pin", plugin_name),
+        )
+    return menu, handlers
+
 
 class _RotatableArrow(QWidget):
     """可旋转 chevron 折叠指示箭头：0° 指向右(折叠)，90° 指向下(展开)。
@@ -1610,6 +1727,7 @@ class UIPluginRow(_SidebarRow):
         self._enable_position_menu = enable_position_menu  # 独立 sidebar 项无卡片方位概念，禁用右键菜单
         self._kind = kind  # "sidebar" | "card" | "window"（决定右键菜单构成）
         self._pin_action = None  # 菜单固定项 QAction（构建于 _build_context_menu，exec_ 返回值分发用）
+        self._context_handlers = {}  # QAction → (动作, 参数)，菜单关闭后分发
         self._icon_label = QLabel(self)
         self._icon_label.setFixedSize(scale_icon_size(16), scale_icon_size(16))
         # 图标 tooltip：收起态只有图标时悬浮可见插件名（与 TabItem 一致）
@@ -1724,53 +1842,23 @@ class UIPluginRow(_SidebarRow):
 
     def _build_context_menu(self) -> QMenu:
         """右键菜单：card → 插入方位（下/左/右/替换，仅内存生效）+ 弹出独立窗口；
-        window → 弹出独立窗口。样式与 TabPanel.contextMenuEvent 保持一致（运行时插值，跟随主题色）"""
-        menu = QMenu(self)
-        menu.setStyleSheet(f"""
-            QMenu {{
-                background: {Colors.CARD_BG.format(alpha=180)};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 6px;
-                padding: 4px;
-            }}
-            QMenu::item {{
-                padding: 6px 20px;
-                border-radius: 4px;
-                color: {Colors.TEXT_PRIMARY};
-                {get_font_family_css()} {font_size_css(13)}
-            }}
-            QMenu::item:selected {{
-                background: {Colors.HOVER_BG};
-            }}
-        """)
-        if self._kind == "card":
-            # 图标：2x2 方块，黑=卡片显示位置（下/左/右为半黑，替换=全黑）
-            positions = (
-                ("下", "bottom", {(0, 1), (1, 1)}),
-                ("左", "left", {(0, 0), (0, 1)}),
-                ("右", "right", {(1, 0), (1, 1)}),
-                ("替换", "full", {(0, 0), (1, 0), (0, 1), (1, 1)}),
-            )
-            for label, container, black_cells in positions:
-                action = menu.addAction(_make_position_icon(black_cells), label)
-                action.triggered.connect(
-                    lambda checked=False, c=container: self.positionRequested.emit(self._card_id, c)
-                )
-            menu.addSeparator()
-        if self._kind != "sidebar":
-            menu.addAction(_make_popout_icon(), "弹出").triggered.connect(
-                lambda checked=False: self.popoutRequested.emit(self._card_id)
-            )
-            menu.addSeparator()
-        # 固定到常驻区（用户级，写 app_state；触发经 exec_ 返回值路径，见 _activate_menu_action）
-        self._pin_action = None
-        if self._plugin_name:
-            is_pinned = self._plugin_name in _get_pinned_plugins()
-            self._pin_action = menu.addAction(
-                FIF.UNPIN.icon() if is_pinned else FIF.PIN.icon(),
-                "取消固定" if is_pinned else "固定到常驻区",
-            )
+        window → 弹出独立窗口。菜单构建抽到模块级 _build_plugin_context_menu，
+        与插件扩展弹窗网格共用同一套项与样式。"""
+        menu, self._context_handlers = _build_plugin_context_menu(
+            self, self._kind, self._card_id, self._plugin_name, self._dispatch_menu_action
+        )
+        self._pin_action = next(
+            (a for a, h in self._context_handlers.items() if h[0] == "pin"), None
+        )
         return menu
+
+    def _dispatch_menu_action(self, handler):
+        """方位/弹出项：菜单 triggered 时立即分发（不重建触发源行）"""
+        name, value = handler
+        if name == "position":
+            self.positionRequested.emit(self._card_id, value)
+        elif name == "popout":
+            self.popoutRequested.emit(self._card_id)
 
     def _show_context_menu(self, pos):
         """显示右键菜单（方位/弹出仅内存生效；固定项写 app_state）"""
@@ -1778,10 +1866,11 @@ class UIPluginRow(_SidebarRow):
         self._activate_menu_action(menu.exec_(self.mapToGlobal(pos)))
 
     def _activate_menu_action(self, action):
-        """菜单关闭后的动作分发（走 exec_ 返回值，不在 triggered 同步栈内发信号：
-        固定项的 handler 会重建行，触发源行与菜单同 parent 链，需等菜单关闭）"""
-        if action is not None and action is self._pin_action:
-            self.pinToggled.emit(self._plugin_name)
+        """菜单关闭后的分发：只处理固定项（会重建侧栏行，必须等菜单关闭）；
+        方位/弹出已由 triggered 同步分发，此处不重复。"""
+        handler = self._context_handlers.get(action) if action is not None else None
+        if handler is not None and handler[0] == "pin":
+            self.pinToggled.emit(handler[1])
 
 
 # ── 侧边栏插件固定（pin）──
@@ -2659,6 +2748,7 @@ class TabPanel(QWidget):
             [(self._get_plugin_icon(pm, plugin_name), title, (kind, key, title, plugin_name)) for kind, key, title, plugin_name, _p in entries],
             self._activate_custom_plugin,
             self._on_create_plugin_clicked,
+            self._on_custom_plugin_context,
         )
         anchor = self._custom_plugin_row
         menu.adjustSize()
@@ -2692,15 +2782,30 @@ class TabPanel(QWidget):
             return
         self._on_ui_plugin_clicked(key)
 
+    def _on_custom_plugin_context(self, entry, handler):
+        """弹窗条目右键：把菜单动作转成与插件行信号一致的处理器调用"""
+        kind, key, _title, plugin_name = entry
+        name, value = handler
+        if name == "position":
+            self._on_ui_plugin_position_requested(key, value)
+        elif name == "popout":
+            self._on_ui_plugin_popout_requested(key)
+        elif name == "pin":
+            self._on_ui_plugin_pin_toggled(value)
+
     def _on_create_plugin_clicked(self):
-        """创建自己的插件：把技能指令写进当前窗口输入框并聚焦"""
+        """创建自己的插件：写入 /plugin-creator 命令 + 默认提示词并聚焦"""
         parent = self._resolve_tab_host()
         window = parent.get_current_window() if parent is not None else None
         if window is None or not hasattr(window, "input_area"):
             logger.warning("[TabPanel] 创建插件：找不到当前窗口输入框")
             return
         input_area = window.input_area
-        trigger = "/plugin-creator "
+        trigger = (
+            "/plugin-creator 帮我创建一个插件：先问清我要的功能、入口形态"
+            "（侧栏项/浮动卡/设置页）和需要哪些配置项，再按项目插件规范"
+            "生成完整插件目录，并验证能正常加载。"
+        )
         existing = input_area.toPlainText()
         input_area.blockSignals(True)
         input_area.setPlainText(f"{existing}\n{trigger}" if existing.strip() else trigger)
@@ -2709,6 +2814,12 @@ class TabPanel(QWidget):
         input_area.setTextCursor(cursor)
         input_area.blockSignals(False)
         input_area.setFocus()
+        # blockSignals 期间 textChanged 没发出：输入框高度自适应与发送按钮
+        # 可用态都挂在该槽上。不补这一下，多行提示词会被裁在第一行。
+        on_changed = getattr(input_area, "_on_text_changed", None)
+        if callable(on_changed):
+            on_changed()
+        input_area.ensureCursorVisible()
 
     @staticmethod
     def _get_plugin_icon(plugin_manager, plugin_name):
