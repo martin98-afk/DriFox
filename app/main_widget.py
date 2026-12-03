@@ -22759,6 +22759,21 @@ class OpenAIChatToolWindow(ToolWindow):
                 pass
             widget.deleteLater()
 
+    def _on_paste_image_saved(self, path: str):
+        """粘贴图片后台落盘完成：给对应芯片补上缩略图。
+
+        增量重建只追加新芯片，不会重建已存在的芯片；而粘贴时芯片早于文件写完创建，
+        缩略图那时读不到，所以这里就地把占位图标换成实际内容。
+        """
+        target = os.path.normpath(path)
+        for index in range(self._attach_layout.count()):
+            item = self._attach_layout.itemAt(index)
+            chip = item.widget() if item else None
+            if isinstance(chip, AttachmentChip) and os.path.normpath(chip.filepath) == target:
+                chip.refresh_thumbnail()
+                break
+        self._rebuild_attachment_chips()
+
     def _render_attachment_chip(self, path: str):
         """按路径创建一个 chip 并接到附件栏末尾"""
         chip = AttachmentChip(path, self._attach_container)

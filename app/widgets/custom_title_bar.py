@@ -546,6 +546,9 @@ class SidebarPageButton(CustomTabButton):
         self.layout().setContentsMargins(6, 0, 6, 0)
         self._icon_label = QLabel(self)
         self._icon_label.setFixedSize(16, 16)
+        # 图标在自身 16px 槽内居中：rail 态按钮固定宽时布局若多出余量，
+        # QLabel 默认左对齐 pixmap，会整体左偏 1~2px。
+        self._icon_label.setAlignment(Qt.AlignCenter)
         self._icon_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.layout().insertWidget(0, self._icon_label)
         self.set_text(self._label.text())
@@ -670,10 +673,12 @@ class _PageGridMenu(RoundedMenu):
     GAP = 6
     MAX_COLS = 4
 
-    def __init__(self, anchor, pages, current_id, on_pick, on_close):
+    def __init__(self, anchor, pages, current_id, on_pick, on_close, current_provider=None):
         super().__init__(anchor)
         self._on_pick = on_pick
         self._on_close = on_close
+        #: 关闭一页后重查当前页（宿主会在关闭时切换 active，自己算拿不到）
+        self._current_provider = current_provider
         panel = QWidget(self)
         panel.setObjectName("pageGridPanel")
         panel.setAttribute(Qt.WA_StyledBackground, True)
@@ -682,6 +687,10 @@ class _PageGridMenu(RoundedMenu):
         grid.setHorizontalSpacing(self.GAP)
         grid.setVerticalSpacing(self.GAP)
         cols = max(2, min(self.MAX_COLS, len(pages)))
+        self._panel = panel
+        self._grid = grid
+        self._cols = cols
+        self._cells: list = []
         for i, page in enumerate(pages):
             cell = QToolButton(panel)
             cell.setObjectName("pageGridCell")
@@ -689,7 +698,6 @@ class _PageGridMenu(RoundedMenu):
             cell.setProperty("current", page.tab_id == current_id)
             cell.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
             cell.setText(page.toolTip())
-            cell.setToolTip(page.toolTip())
             cell.setIcon(page.page_icon)
             cell.setIconSize(QSize(20, 20))
             cell.setFixedSize(self.CELL_W, self.CELL_H)
@@ -703,6 +711,7 @@ class _PageGridMenu(RoundedMenu):
                 close.move(self.CELL_W - 18, 2)
                 close.clicked.connect(lambda _checked=False, p=page: self._close(p.tab_id))
             grid.addWidget(cell, i // cols, i % cols)
+            self._cells.append(cell)
         panel.setFixedWidth(cols * self.CELL_W + (cols - 1) * self.GAP + self.PAD * 2)
         action = QWidgetAction(self)
         action.setDefaultWidget(panel)
@@ -725,8 +734,50 @@ class _PageGridMenu(RoundedMenu):
         self._on_pick(tab_id)
 
     def _close(self, tab_id):
-        self.close()
+        """关闭一页但保留弹窗：连续关多个不用反复点「更多」。
+
+        宿主删完页签后把这一格从网格里摘掉并重排；格子清空才关闭弹窗。
+        宽度沿用初始列数，避免每关一个就缩一次、光标下的格子跟着跳。
+        """
         self._on_close(tab_id)
+        cell = next((c for c in self._cells if c.property("tabId") == tab_id), None)
+        if cell is None:
+            return
+        self._cells.remove(cell)
+        self._grid.removeWidget(cell)
+        cell.deleteLater()
+        if not self._cells:
+            self.close()
+            return
+        self._relayout()
+        self._refresh_current()
+
+    def _relayout(self) -> None:
+        """按剩余条目重排列数与尺寸。
+
+        QMenu 不会跟着 QWidgetAction 的内容变化自己缩：只删格子不重设尺寸，
+        弹窗会保留旧宽高，下方多出一大片空白（用户实测：关到 2 个还剩 4 列
+        两行的高度）。这里同时重算列数、面板宽高与菜单尺寸，左上角保持原位。
+        """
+        count = len(self._cells)
+        cols = max(2, min(self.MAX_COLS, count))
+        self._cols = cols
+        for i, cell in enumerate(self._cells):
+            self._grid.addWidget(cell, i // cols, i % cols)
+        width = cols * self.CELL_W + (cols - 1) * self.GAP + self.PAD * 2
+        self._panel.setFixedWidth(width)
+        self._panel.adjustSize()
+        # QMenu.sizeHint() 不含「action widget 变矮」这件事（itemsDirty 只在增删
+        # action 时置脏），直接 resize(sizeHint()) 尺寸不会动。按面板实际尺寸
+        # 硬设，菜单本身 QSS 已去掉 padding/border，两者等大。
+        self.resize(self._panel.size())
+
+    def _refresh_current(self) -> None:
+        current = self._current_provider() if self._current_provider is not None else None
+        for cell in self._cells:
+            cell.setProperty("current", cell.property("tabId") == current)
+            cell.style().unpolish(cell)
+            cell.style().polish(cell)
 
 
 class TabHoverSyncHost(QWidget):
@@ -1685,6 +1736,7 @@ class CustomTitleBar(TitleBarBase):
             self._active_id,
             on_pick=lambda tab_id: self._tabs[tab_id].clicked.emit(tab_id) if tab_id in self._tabs else None,
             on_close=lambda tab_id: self.tab_close_clicked.emit(tab_id),
+            current_provider=lambda: self._active_id,
         )
         panel = self._tab_container.parentWidget()
         if panel is not None and panel.layout() is not None and panel.layout().indexOf(self._tab_container) >= 0:

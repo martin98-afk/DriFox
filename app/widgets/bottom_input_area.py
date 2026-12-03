@@ -3221,8 +3221,6 @@ class AttachmentChip(QFrame):
         layout.setContentsMargins(5, 0, 3, 0)
         layout.setSpacing(5)
 
-        name_color = Colors.REALTIME_ERROR if self._missing else Colors.INPUT_TEXT
-
         # 图片附件用内容缩略图，其余（含读取失败）回退文件类型图标
         thumb = None
         if not self._missing and self.supports_image_preview(self.filepath):
@@ -3242,10 +3240,7 @@ class AttachmentChip(QFrame):
         # 文件名：中间省略（原实现是硬编码截断 22 字符，长名一律 "xxx..."）
         name = os.path.basename(self.filepath.rstrip(os.sep)) or self.filepath
         self._label = QLabel(self)
-        self._label.setStyleSheet(
-            f"color: {name_color}; {get_font_family_css()} {font_size_css(12)}"
-            " background: transparent; border: none; padding: 0;"
-        )
+        self._apply_name_color()
         fm = QFontMetrics(self._label.font())
         self._label.setText(fm.elidedText(name, Qt.ElideMiddle, self._MAX_NAME_WIDTH))
         layout.addWidget(self._label)
@@ -3264,21 +3259,64 @@ class AttachmentChip(QFrame):
         self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
         self._apply_style()
 
-        # tooltip：完整路径 + 大小；文件已失效时额外提示
+        # tooltip 与 hover 预览：图像附件悬停时在气泡内出大图，读取失败自动回退纯文本
+        self._update_tooltip()
+        if self.supports_image_preview(self.filepath):
+            self._label.setAttribute(Qt.WA_TransparentForMouseEvents)
+            self._icon_widget.setAttribute(Qt.WA_TransparentForMouseEvents)
+            self._install_hover_preview()
+
+    def _apply_name_color(self):
+        color = Colors.REALTIME_ERROR if self._missing else Colors.INPUT_TEXT
+        self._label.setStyleSheet(
+            f"color: {color}; {get_font_family_css()} {font_size_css(12)}"
+            " background: transparent; border: none; padding: 0;"
+        )
+
+    def _update_tooltip(self):
         size_text = self._human_size(self.filepath)
         tip = self.filepath + (f"\n{size_text}" if size_text else "")
         if self._missing:
             tip += "\n⚠ 文件已不存在，发送时将被忽略"
         if self.supports_image_preview(self.filepath):
             tip += "\n单击预览与标注"
-            self._label.setAttribute(Qt.WA_TransparentForMouseEvents)
-            self._icon_widget.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.setToolTip(tip)
-        # 图像附件：hover 时在气泡内预览缩略图（loader 失败/非图像自动回退纯文本）
-        if not self._missing and self.supports_image_preview(self.filepath):
-            _f = get_hover_filter(self)
-            if _f is not None:
-                _f.set_image_loader(lambda: load_preview_pixmap(self.filepath))
+
+    def _install_hover_preview(self):
+        if self._missing:
+            return
+        _f = get_hover_filter(self)
+        if _f is not None:
+            _f.set_image_loader(lambda: load_preview_pixmap(self.filepath))
+
+    def refresh_thumbnail(self):
+        """粘贴图片异步落盘后补刷：解除「文件不存在」并把占位图标换成缩略图。
+
+        芯片创建早于 PNG 编码线程写完文件，此时读不到内容；附件栏的增量重建
+        只追加新芯片、不重建已有芯片，所以必须就地补一次。
+        """
+        was_missing = self._missing
+        self._missing = not os.path.exists(self.filepath)
+        if was_missing != self._missing:
+            Colors.refresh()
+            self._apply_name_color()
+            self._apply_style()
+            self._update_tooltip()
+        self._install_hover_preview()
+        if self._missing or isinstance(self._icon_widget, QLabel):
+            return
+        thumb = _chip_image_thumbnail(self.filepath, self._THUMB_SIZE, self._THUMB_RADIUS)
+        if thumb is None:
+            return
+        label = QLabel(self)
+        label.setPixmap(thumb)
+        label.setFixedSize(self._THUMB_SIZE, self._THUMB_SIZE)
+        label.setStyleSheet("background: transparent; border: none;")
+        label.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.layout().replaceWidget(self._icon_widget, label)
+        self._icon_widget.deleteLater()
+        self._icon_widget = label
+        self.setCursor(Qt.PointingHandCursor)
 
     def _apply_style(self):
         """按当前主题与文件状态生成样式表

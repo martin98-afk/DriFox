@@ -540,7 +540,6 @@ class _PluginGridMenu(RoundedMenu):
             cell.setObjectName("pluginGridCell")
             cell.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
             cell.setText(title)
-            cell.setToolTip(title)
             cell.setIcon(icon if icon is not None and not icon.isNull() else get_icon("工具"))
             cell.setIconSize(QSize(22, 22))
             cell.setFixedSize(self.CELL_W, self.CELL_H)
@@ -2551,18 +2550,29 @@ class TabPanel(QWidget):
 
         macOS 收起态采用独立的垂直 rail 节奏，图标分组之间保留明确呼吸区，
         让它和交通灯/标题栏形成两层导航结构。Windows/Linux 保持原布局节奏。
+
+        ★ 收起态有两件平台无关的事（不跟 mac 节奏走，所有平台都必须生效）：
+        1. 列表内容边距清零：展开态右侧留 6px 让位滚动条，窄条里这 6px 会把
+           会话图标整体推左 3px，与新建行/页签胶囊/Gitee 头像不同轴。
+        2. 垂直滚动条改为隐藏：AsNeeded 出现时 viewport 少 8px，会话图标
+           偏移 4px（实测 56 宽：图标中心 23，面板中线 27.5）。收起态只剩
+           图标，滚轮/触控板照常滚动，8px 滚动条在窄条里也没有拖拽价值。
         """
+        self._scroll_area.setVerticalScrollBarPolicy(
+            Qt.ScrollBarAlwaysOff if compact else Qt.ScrollBarAsNeeded
+        )
+        self._list_layout.setContentsMargins(
+            0, 1 if (compact and _IS_MAC) else 0, 0 if compact else 6, 0
+        )
         if not _IS_MAC:
             return
         self._list_layout.setSpacing(1)
         if compact:
-            self._list_layout.setContentsMargins(0, 1, 0, 0)
             self._top_bar.layout().setContentsMargins(0, 2, 0, 2)
             # 6 而非 2：页签托盘底缘与插件区之间要有一道比组内 gap 更宽的
             # 呼吸区，否则托盘看起来只是「第一行插件」加了背景。
             self._system_plugin_layout.setContentsMargins(0, 6, 0, 2)
         else:
-            self._list_layout.setContentsMargins(0, 0, 6, 0)
             self._top_bar.layout().setContentsMargins(3, 2, 5, 1)
             self._system_plugin_layout.setContentsMargins(3, 2, 5, 2)
 

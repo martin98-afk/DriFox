@@ -850,8 +850,8 @@ class GiteeAccountRow(QFrame):
         self._avatar_only = avatar_only
         self._settings_btn.setVisible(not avatar_only)
         self._name_label.setVisible(not avatar_only)
-        # 仅头像形态左右 margin 按 rail 宽对称，头像水平居中：mac 收起宽 56
-        # （头像 40 + 8×2），Windows 46（36 + 5×2）。
+        # 仅头像形态左右 margin 按 rail 宽对称，头像水平居中：mac 收起宽 52
+        # （头像 40 + 6×2），Windows 46（36 + 5×2）。
         if avatar_only:
             pad = max(5, (self._rail_wide() - self._desired_avatar_size()) // 2)
             self.layout().setContentsMargins(pad, 6, pad, 0)
@@ -862,9 +862,9 @@ class GiteeAccountRow(QFrame):
     @staticmethod
     def _rail_wide() -> int:
         """侧栏收起态内容宽（与 tab_manager_window._COLLAPSED_PANEL_WIDTH 同口径）"""
-        import platform
+        from app.widgets.tab_manager_window import _COLLAPSED_PANEL_WIDTH
 
-        return 56 if platform.system() == "Darwin" else 46
+        return _COLLAPSED_PANEL_WIDTH
 
     def _desired_avatar_size(self) -> int:
         """头像尺寸：展开态跟随字号档放大；折叠窄条按 rail 宽 clamp

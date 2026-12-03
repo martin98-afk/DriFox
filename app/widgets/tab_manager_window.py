@@ -164,10 +164,11 @@ _MIN_CHAT_WIDTH = 400
 
 # ── 侧边栏收起态宽度（px，content 宽；frame = 该值 + _FRAME_PADDING_X）──
 # 仅容纳图标条的宽度（TabPanel._collapsed_min_width 同源引用）。
-# macOS 取 56：44~46 宽时图标行外框（26px 状态环）几乎贴边，图标列的
-# 呼吸区不对称；56 让各行走「控件居中」时左右各留 15px。Windows/Linux
-# 维持 46（另一平台的手感已调定，不随本项变动）。
-_COLLAPSED_PANEL_WIDTH = 56 if platform.system() == "Darwin" else 46
+# macOS 取 52：图标行外框 26px（方块 20 + 状态环），52 时左右各留 13px；
+# 56 的左右各 15px 观感偏宽（用户反馈）。再窄到 44~46 则图标行外框几乎
+# 贴边、与 30px 页签胶囊的侧距失衡。Windows/Linux 维持 46（另一平台的
+# 手感已调定，不随本项变动）。
+_COLLAPSED_PANEL_WIDTH = 52 if platform.system() == "Darwin" else 46
 
 # ── 侧边栏卡片态编排基准宽（px，content 宽）──
 # 无卡片时手动拖拽已不设上限（见 _PANEL_WIDTH_UNBOUNDED）；本常量仅作
