@@ -3893,7 +3893,10 @@ _SKELETON_CACHE_MAX = 48
 # +1（v117）：欢迎卡片 hero 移到会话网格下方，间距改由相邻选择器给；
 # hero 元信息首位改用户消息预览（.welcome-hero-meta-lead）。
 # 分组内工具按需加载正文，收起和重新展开直接提交最终高度。
-_SKELETON_CACHE_VERSION = 119
+# +1（v120）：欢迎页会话标题行去掉「会话记录」，只留「展开/收起历史会话」
+# 动作按钮（撤销原生 title tooltip，鼠标点击不再抢焦点）；开合文案由
+# body.welcome-history-open 切换，避免按钮文字与面板状态相反。
+_SKELETON_CACHE_VERSION = 120
 
 
 def _js_literal(value) -> str:

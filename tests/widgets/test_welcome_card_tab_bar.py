@@ -111,10 +111,13 @@ class TestSessionsBodyVisual:
         assert "最近" in html and "最活跃" in html
         assert 'data-type="workbench_history"' in html
 
-    def test_single_section_title(self):
-        """两分区合并为单个「会话记录」标题（分段控件接管分类）"""
+    def test_default_section_title_removed(self):
+        """2026-12-04：默认态去掉「会话记录」标题，只留「展开历史会话」动作"""
         html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
-        assert "会话记录" in html
+        assert "会话记录" not in html
+        assert "展开历史会话" in html
+        assert "收起历史会话" in html
+        assert 'title="展开或收起左侧历史会话"' not in html, "原生黑底 tooltip 不再使用"
         assert "最近会话" not in html and "最活跃会话" not in html
 
     def test_hero_and_dedup(self):

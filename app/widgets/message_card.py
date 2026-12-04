@@ -7331,6 +7331,23 @@ def _render_sessions_body(
         recent_rows = "".join(_render_item(s) for s in recent_items) or empty_hint
         top_rows = "".join(_render_item(s) for s in top_items) or empty_hint
         panel_icon = _icon('<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/>', "welcome-panel-icon")
+        # 默认态不设分区标题：整个区块只留「展开历史会话」动作按钮；
+        # 搜索态才补「搜索结果」，否则过滤后看不出当前处于搜索。
+        section_title = (
+            '<div class="welcome-sessions-section-title">搜索结果</div>'
+            if search_query
+            else ""
+        )
+        # 开启态文案由 body.welcome-history-open 切换（_sync_welcome_history_panel），
+        # 按钮行为本就是开合，固定「展开」会在面板已开时自相矛盾。
+        # title 属性去掉：WebEngine 原生 tooltip 黑底绿字不随主题，且文字已自说明。
+        sessions_more = (
+            '<button type="button" class="context-tag welcome-sessions-more" '
+            'data-type="workbench_history">'
+            f'{panel_icon}'
+            '<span class="welcome-more-expand">展开历史会话</span>'
+            '<span class="welcome-more-collapse">收起历史会话</span></button>'
+        )
         sessions_html = (
             '<div class="welcome-sessions">'
             '<input class="welcome-sort-input" type="radio" name="welcome-sort" '
@@ -7339,10 +7356,7 @@ def _render_sessions_body(
             'id="welcome-sort-top" aria-label="按活跃度排序">'
             '<div class="welcome-sessions-head">'
             '<div class="welcome-sessions-heading">'
-            f'<div class="welcome-sessions-section-title">{"搜索结果" if search_query else "会话记录"}</div>'
-            '<button type="button" class="context-tag welcome-sessions-more" '
-            'data-type="workbench_history" title="展开或收起左侧历史会话">'
-            f'{panel_icon}<span>历史会话</span></button></div>'
+            f"{section_title}{sessions_more}</div>"
             '<div class="welcome-sessions-tools">'
             '<div class="welcome-seg" role="group" aria-label="会话排序">'
             '<label class="welcome-seg-item" for="welcome-sort-recent">最近</label>'

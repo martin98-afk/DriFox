@@ -3768,12 +3768,17 @@ class CodeWebViewer(QWebEngineView):
                 .welcome-sessions-heading .welcome-sessions-more {{
                     display: inline-flex;
                     align-items: center;
-                    margin-left: .8em;
+                    margin-left: 0;
                     padding: 4px 7px;
                     border: 0;
                     border-radius: 5px;
                     font-family: inherit;
                 }}
+                /* 无分区标题时按钮就是行首元素，相邻选择器只在搜索态补间距。 */
+                .welcome-sessions-section-title + .welcome-sessions-more {{ margin-left: .8em; }}
+                .welcome-more-collapse {{ display: none; }}
+                .welcome-history-open .welcome-more-expand {{ display: none; }}
+                .welcome-history-open .welcome-more-collapse {{ display: inline; }}
                 .welcome-panel-icon {{ width: 1.1em; height: 1.1em; }}
                 .welcome-history-open .welcome-sessions-more.context-tag {{
                     color: var(--accent-text);
@@ -7740,6 +7745,11 @@ class CodeWebViewer(QWebEngineView):
                     }}
                     return null;
                 }}
+                // 鼠标点击不抢焦点：该 WebEngine 对鼠标点击也命中 :focus-visible，
+                // 开合后按钮会残留一圈高亮描边；键盘 Tab 聚焦路径保持不变。
+                document.addEventListener('mousedown', e => {{
+                    if (e.target.closest('.welcome-sessions-more')) e.preventDefault();
+                }}, true);
                 document.addEventListener('keydown', e => {{
                     if (e.key !== 'Enter' && e.key !== ' ') return;
                     const tag = _closestTag(e.target, 'context-tag');
