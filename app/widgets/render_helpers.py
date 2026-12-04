@@ -857,6 +857,15 @@ def _render_tool_status_badge(success: bool) -> str:
     return f'<span class="tool-status-badge" style="position:absolute;top:-2px;right:-2px;width:7px;height:7px;border-radius:50%;background:{bg};z-index:2;box-shadow:0 1px 2px rgba(0,0,0,0.35);"></span>'
 
 
+def _render_tool_body_heading(label: str, detail: str = "") -> str:
+    """给展开内容提供稳定的小标题，避免结果与参数表连续堆叠。"""
+    detail_html = f'<span class="tool-body-heading__detail">{escape(detail)}</span>' if detail else ""
+    return (
+        f'<div class="tool-body-heading"><span class="tool-body-heading__label">'
+        f'{escape(label)}</span>{detail_html}</div>'
+    )
+
+
 def _tool_success_attr(success) -> str:
     """失败标记：JS「工具与思考」头部按此统计「失败操作」数。
 
@@ -1210,7 +1219,7 @@ def render_tool_block(
     <div class="cm-collapsible__body" style="height:0;opacity:0;overflow:hidden;"></div>
 </div>"""
 
-    if lazy_body and tool_call_id and (collapsed or no_collapse):
+    if not body_only and tool_call_id and (collapsed and not no_collapse or lazy_body and no_collapse):
         return _lazy_body_shell()
 
     # ── inline diff 预览区（编辑类工具：全部由插件 render 闭包渲染） ──
@@ -1262,7 +1271,7 @@ def render_tool_block(
     # 不再有工具名白名单：任何工具的结果渲染都优先走插件 render 闭包，
     # 未注册闭包则回退通用 <pre>；子智能体任务保持表格渲染。
     raw_output_html = ""
-    if result and success is not False and not is_sub_agent_task:
+    if result and success is not False and not is_sub_agent_task and not (diff_html or echarts):
         raw_output_html = _render_text_output(result, tool_name, tool_args)
 
     # 有 echarts / 截图 / 文本输出 / diff 时：跳过参数表格，直接显示内容
@@ -1298,18 +1307,21 @@ def render_tool_block(
     if echarts:
         expanded_content = f"""
         <div class="tool-expanded-content">
+            {_render_tool_body_heading("图表结果")}
             {echarts_html}
             {diff_html}
         </div>"""
     elif diff and (diff_html or diff_line_count > 0):
         expanded_content = f"""
         <div class="tool-expanded-content">
+            {_render_tool_body_heading("文件变更")}
             {echarts_html}
             {diff_html}
         </div>"""
     elif raw_output_html:
         expanded_content = f"""
         <div class="tool-expanded-content">
+            {_render_tool_body_heading("执行结果", f"{len(result)} 字符" if result else "")}
             {raw_output_html}
         </div>"""
     else:

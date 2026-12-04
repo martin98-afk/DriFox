@@ -152,6 +152,24 @@ class TestSessionsBodyVisual:
         assert 'data-type="session"' in html
         assert 'data-session-id="a1"' in html
 
+    def test_session_quote_buttons_are_separate_from_load_targets(self):
+        html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
+        assert html.count('class="context-tag welcome-session-card"') == 2
+        assert html.count('class="context-tag welcome-session-quote"') == 2
+        assert 'data-type="session_ref"' in html
+        assert 'data-type="session"' in html
+
+    def test_search_query_renders_results_and_empty_state(self):
+        results = mc._render_sessions_body(_SAMPLE, _SAMPLE, search_query="PyQt")
+        assert 'class="welcome-session-search"' in results
+        assert 'value="PyQt"' in results
+        assert "搜索结果" in results
+        assert "上次会话" not in results
+
+        empty = mc._render_sessions_body([], [], search_query="no match")
+        assert 'class="welcome-session-search"' in empty
+        assert "未找到匹配的会话" in empty
+
     def test_css_dead_rules_removed(self):
         """废弃 CSS 规则同步删除，避免留死代码"""
         # 样式表在 card_viewers 的骨架模板里（不在 message_card 源码）

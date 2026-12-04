@@ -1014,6 +1014,7 @@ class CodeWebViewer(QWebEngineView):
     # 定时器事件不会投递到主线程）；Qt 信号跨线程 emit 是线程安全的，
     # 自动 QueuedConnection 到主线程执行 _apply_render_result。
     renderDone = pyqtSignal(int, object)  # (seq, html)
+    toolBodyDone = pyqtSignal(str, object, object)  # 调用 ID、请求标记、正文
 
     # WebEngine 最大尺寸限制，防止 GPU 内存溢出
     # 降低 MAX_HEIGHT 可大幅减少每个 Chromium 实例的离屏渲染缓冲区
@@ -1070,6 +1071,8 @@ class CodeWebViewer(QWebEngineView):
         self._renderer_pid: int = 0
         # [B3] 连接线程池渲染完成信号（worker 线程 emit → 本槽在主线程执行）
         self.renderDone.connect(self._on_render_done_signal)
+        self.toolBodyDone.connect(self._on_tool_body_done)
+        self._tool_body_pending = {}
         self._markdown_text = ""
         self._streaming = True
         self._is_history = False  # 历史会话标志（非流式加载的历史消息）
@@ -1387,6 +1390,10 @@ class CodeWebViewer(QWebEngineView):
         self._page.set_geometry_target(self)
         self._page.groupToggleRequested.connect(self.groupToggleRequested)
         self._page.contentReady.connect(self._on_js_ready)
+        if light:
+            from app.core.infra.ui_event_bus import EV_CARD_VISIBILITY_CHANGED, UIEventBus
+
+            UIEventBus.get_instance().subscribe(EV_CARD_VISIBILITY_CHANGED, self._on_welcome_panel_visibility)
         self._page.skeletonScriptFailed.connect(self._retry_skeleton_inline)
         self._page.toolDiffRequested.connect(self.toolDiffRequested)
         self._page.toolBodyRequested.connect(self._serve_tool_body)
@@ -1641,6 +1648,35 @@ class CodeWebViewer(QWebEngineView):
         """
         return self._tool_compact_mode or bool(getattr(self, "_is_history", False))
 
+    def _find_tool_body_segment(self, tool_call_id: str) -> str:
+        """从当前 markdown 快照中取出一个工具协议段。"""
+        tid = (tool_call_id or "").strip()
+        if not tid:
+            return ""
+        try:
+            from app.widgets.card_render_core import find_tool_segment_by_call_id
+
+            cached = self._tool_md_cache.get(tid)
+            if cached:
+                return cached.strip()
+            if self._render_v2:
+                from app.core.conversation.message_content import content_to_markdown
+
+                for block in self._v2_blocks() or ():
+                    if block.get("type") == "tool_result" and block.get("tool_call_id") == tid:
+                        return content_to_markdown([block]).strip()
+            _md = self._markdown_text or ""
+            if not _md and self._lazy_markdown_cb:
+                try:
+                    _md = self._lazy_markdown_cb() or ""
+                    self._markdown_text = _md
+                except Exception:
+                    _md = ""
+            return find_tool_segment_by_call_id(_md, tid) or ""
+        except Exception as e:
+            logger.warning(f"[tool-body] 反查工具块失败 {tid}: {e}")
+            return ""
+
     def _render_tool_body_html(self, tool_call_id: str) -> str:
         """反查渲染源，返回该工具块的 body HTML（_serve_tool_body 与镜像端共用）。
 
@@ -1651,32 +1687,9 @@ class CodeWebViewer(QWebEngineView):
         if not tid:
             return ""
         try:
-            from app.widgets.card_render_core import (
-                _render_tool_block_content,
-                find_tool_segment_by_call_id,
-            )
+            from app.widgets.card_render_core import _render_tool_block_content
 
-            # 🐛 修复（完成框点击无法展开，2026-10-30）：_cleanup_render_cache
-            # 清空 _markdown_text 后、终渲染消费懒回调前（defer 280ms 窗口，或
-            # 懒回调已被流式末拍消费且 v2 直接短路）点击完成框，此处反查源为空
-            # → 回空 html → JS _fillToolBody 空分支直接 return（不展开且不清
-            # lazyBody，2s 兜底又被 lazyLoading 删除杀死）→ 永远展不开。
-            # 与 get_plain_text 同口径：反查源为空时走懒回调恢复并回写。
-            _md = self._markdown_text or ""
-            if not _md and self._lazy_markdown_cb:
-                try:
-                    _md = self._lazy_markdown_cb() or ""
-                    self._markdown_text = _md
-                except Exception:
-                    _md = ""
-            seg = find_tool_segment_by_call_id(_md, tid)
-            if not seg:
-                # 流式期间刚由 append_tool_result 增量注入的块可能尚未进
-                # _markdown_text，用块级 markdown 缓存兜底。
-                _cache = getattr(self, "_tool_md_cache", None) or {}
-                _cached_md = _cache.get(tid)
-                if _cached_md:
-                    seg = find_tool_segment_by_call_id(_cached_md, tid)
+            seg = self._find_tool_body_segment(tid)
             if seg:
                 # 绕过 lru_cache：展开结果是一次性大字符串，缓存只会让同一份
                 # 内容再多占一格（完整版渲染已缓存过一份）。
@@ -1698,6 +1711,12 @@ class CodeWebViewer(QWebEngineView):
         except RuntimeError:
             pass
 
+    def _on_tool_body_done(self, tool_call_id: str, token: object, html: str) -> None:
+        if self._tool_body_pending.get(tool_call_id) is not token:
+            return
+        del self._tool_body_pending[tool_call_id]
+        self._fill_tool_body(tool_call_id, html)
+
     def _serve_tool_body(self, tool_call_id: str) -> None:
         """工具块展开请求：反查渲染源该块，重渲染 body 并注入。
 
@@ -1706,9 +1725,40 @@ class CodeWebViewer(QWebEngineView):
         渲染源 markdown 反查该 <tool> 段重算，不常驻内存。
         """
         tid = (tool_call_id or "").strip()
-        if not tid or not self._is_js_ready:
+        if not tid or not self._is_js_ready or tid in self._tool_body_pending:
             return
-        self._fill_tool_body(tid, self._render_tool_body_html(tid))
+        viewer_ref = weakref.ref(self)
+        segment = self._find_tool_body_segment(tid)
+        if not segment:
+            self._fill_tool_body(tid, "")
+            return
+        compact = bool(self._tool_compact_mode)
+
+        from app.widgets.card_render_core import _render_tool_block_content
+
+        token = object()
+        try:
+            future = _RENDER_POOL.submit(_render_tool_block_content.__wrapped__, segment, compact=compact, body_only=True)
+        except RuntimeError:
+            self._fill_tool_body(tid, "")
+            return
+        self._tool_body_pending[tid] = token
+
+        def _done(done) -> None:
+            viewer = viewer_ref()
+            if viewer is None:
+                return
+            try:
+                html = done.result()
+            except Exception as exc:
+                logger.warning(f"[tool-body] 后台渲染失败 {tid}: {exc}")
+                html = ""
+            try:
+                viewer.toolBodyDone.emit(tid, token, html)
+            except RuntimeError:
+                pass  # Qt 已销毁该 viewer
+
+        future.add_done_callback(_done)
 
     def _handle_context_lost(self):
         """JavaScript 报告上下文丢失"""
@@ -1948,6 +1998,7 @@ class CodeWebViewer(QWebEngineView):
         清零会让该进程被误杀。
         """
         self._cancel_pending_export()
+        self._tool_body_pending = {}
         try:
             if self.page() and self._is_js_ready:
                 self.page().runJavaScript(_RESET_CONTENT_FOR_REUSE_JS)
@@ -2837,8 +2888,24 @@ class CodeWebViewer(QWebEngineView):
         self._render_crash_count = 0
         self._webgl_ctx_lost_count = 0
 
+    def _on_welcome_panel_visibility(self, payload):
+        from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID
+
+        if (payload.get("card_id"), payload.get("window_id")) == ("history-manager", GLOBAL_WINDOW_ID):
+            self._sync_welcome_history_panel()
+
+    def _sync_welcome_history_panel(self):
+        if not self._is_js_ready:
+            return
+        from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID, CardManager
+
+        opened = CardManager.get_instance().is_card_visible("history-manager", GLOBAL_WINDOW_ID)
+        self.page().runJavaScript(f"document.body.classList.toggle('welcome-history-open', {str(opened).lower()});")
+
     def _on_js_ready(self):
         self._is_js_ready = True
+        if self._light_skeleton:
+            self._sync_welcome_history_panel()
         # 崩溃/上下文丢失自愈成功的唯一确认点（contentReady 已到）。
         self._mark_self_heal_success()
         # 🛡️ 导航已落地：白底的另一条入口是「setHtml 时合成的首帧先用了默认
@@ -2929,6 +2996,7 @@ class CodeWebViewer(QWebEngineView):
             self.setHtml(document.inline_html, QUrl.fromLocalFile(_PROJECT_ROOT + "/"))
 
     def _load_skeleton(self):
+        self._tool_body_pending = {}
         # 🛡️ 透明合成必须在导航前重申（2026-11-13）：Chromium 合成面一旦丢失
         # （renderer 崩溃 / 表面重建 / reparent），setHtml 之后再重申的话，
         # 新的一次导航仍以默认白底初始化，此后内容全部走 JS 注入（无导航）
@@ -2964,12 +3032,7 @@ class CodeWebViewer(QWebEngineView):
         tag_font_size = scale_font_size(12)
         small_font_size = scale_font_size(11)
         tiny_font_size = scale_font_size(10)
-        # 欢迎卡片会话页（2026-12-04 设计稿）：hero 大标题 / 区块标题 / 卡片标题
-        hero_font_size = scale_font_size(32)
-        section_font_size = scale_font_size(24)
-        card_font_size = scale_font_size(16)
-        welcome_meta_font_size = scale_font_size(13)
-        welcome_cta_font_size = scale_font_size(15)
+        intro_font_size = scale_font_size(20)
 
         theme_fp = json.dumps({k: theme[k] for k in sorted(theme)}, option=json.OPT_SORT_KEYS).decode("utf-8")
         # mermaid vendor URL 进 key：热替换 vendor 文件后能让旧骨架缓存失效
@@ -3263,42 +3326,6 @@ class CodeWebViewer(QWebEngineView):
                 .welcome-page img, .welcome-page video, .welcome-page iframe, .welcome-page .echarts-container {{
                     box-sizing: border-box;
                     max-width: 100%;
-                }}
-                @media (max-width: 540px) {{
-                    .welcome-page .welcome-session-list {{
-                        grid-template-columns: minmax(0, 1fr);
-                        grid-template-rows: none;
-                        grid-auto-flow: row;
-                    }}
-                    .welcome-page .welcome-hero-main {{
-                        flex-wrap: wrap;
-                        align-items: flex-start;
-                        gap: 12px;
-                    }}
-                }}
-                @media (max-width: 720px) {{
-                    .welcome-page .welcome-sessions-head {{
-                        align-items: flex-start;
-                        flex-wrap: wrap;
-                        row-gap: 10px;
-                    }}
-                    .welcome-page .welcome-sessions-tools {{
-                        width: 100%;
-                        margin-left: 0;
-                        justify-content: space-between;
-                        gap: 10px;
-                    }}
-                    .welcome-page .welcome-session-list {{
-                        grid-template-columns: minmax(0, 1fr);
-                        grid-template-rows: none;
-                        grid-auto-flow: row;
-                    }}
-                    .welcome-page .welcome-hero.context-tag {{
-                        padding: 14px;
-                    }}
-                    .welcome-page .welcome-hero-meta-lead {{
-                        max-width: 55%;
-                    }}
                 }}
                 /* body 滚动轨道常驻但视觉隐形（覆盖全局 6px 滚动条样式的 track 底色） */
                 body::-webkit-scrollbar-track {{
@@ -3665,315 +3692,226 @@ class CodeWebViewer(QWebEngineView):
                     color: var(--accent-text);
                 }}
 
-                /* 欢迎卡片会话页（2026-12-04 设计稿）：分段切换的双列网格 + 底部上次会话 hero */
-                /* hero 整块即「上次会话」入口：hover 有浅底反馈，避免用户去瞄右侧小按钮；
-                   与会话卡同一心智模型（整块可点）。 */
-                .welcome-hero.context-tag {{
-                    display: block;
-                    margin: 0;
-                    padding: 14px 18px;
-                    border: 1px solid var(--border);
-                    border-radius: 14px;
-                    background: var(--panel-elevated);
-                    color: inherit;
-                    font-weight: 400;
-                    cursor: pointer;
-                    transition: background 0.18s ease, border-color 0.18s ease,
-                                box-shadow 0.18s ease;
+                /* 欢迎页：载入区域与引用按钮共用边框，各自处理点击。 */
+                #welcome-sessions-root {{
+                    max-width: 900px;
+                    margin: 0 auto;
                 }}
-                .welcome-hero.context-tag:hover {{
-                    background: var(--row-hover);
-                    border-color: var(--accent-border-weak);
-                    box-shadow: 0 6px 18px var(--accent-glow);
-                }}
-                /* 左信息右按钮：hero 主体横向排布，高度压到 3 行以内 */
-                .welcome-hero-main {{
+                .welcome-sessions-intro, .welcome-sessions-head, .welcome-sessions-heading,
+                .welcome-sessions-tools, .welcome-seg {{
                     display: flex;
                     align-items: center;
-                    gap: 20px;
                 }}
-                .welcome-hero-info {{
-                    flex: 1 1 auto;
-                    min-width: 0;
-                }}
-                .welcome-hero-kicker {{
-                    display: flex;
-                    align-items: center;
-                    gap: 9px;
-                    font-size: {welcome_meta_font_size}px;
-                    font-weight: 500;
-                    color: var(--text-secondary);
-                    letter-spacing: 0.12em;
-                }}
-                .welcome-hero-kicker::before {{
-                    content: "";
-                    flex: 0 0 auto;
-                    width: 24px;
-                    height: 1px;
-                    background: currentColor;
-                    opacity: 0.55;
-                }}
-                .welcome-hero-title {{
-                    margin: 9px 0 7px;
-                    font-size: {hero_font_size}px;
-                    line-height: 1.28;
-                    font-weight: 600;
-                    color: var(--text);
-                    letter-spacing: 0.01em;
-                    display: -webkit-box;
-                    -webkit-line-clamp: 2;
-                    -webkit-box-orient: vertical;
-                    overflow: hidden;
-                    overflow-wrap: anywhere;
-                }}
-                .welcome-hero-meta {{
-                    display: flex;
-                    align-items: center;
-                    gap: 7px;
-                    min-width: 0;
-                    font-size: {welcome_meta_font_size}px;
-                    color: var(--text-secondary);
-                }}
-                .welcome-hero-meta-icon {{
-                    display: inline-flex;
-                    flex: 0 0 auto;
-                    color: var(--text-muted);
-                }}
-                .welcome-hero-meta-glyph {{
-                    width: 15px;
-                    height: 15px;
-                }}
-                /* 元信息首位：用户消息预览（单行省略，给相对时间留位） */
-                .welcome-hero-meta-lead {{
-                    max-width: 45%;
-                    overflow: hidden;
-                    text-overflow: ellipsis;
-                    white-space: nowrap;
-                }}
-                .welcome-hero-meta-sep {{
-                    opacity: 0.5;
-                }}
-                /* hero 位于会话网格下方（2026-12-04）：只在紧贴网格时补上间距，
-                   单独出现（无更多会话）时不额外撑高 */
-                .welcome-sessions + .welcome-hero.context-tag {{
-                    margin-top: 20px;
-                }}
-                .welcome-hero-actions {{
-                    flex: 0 0 auto;
-                    margin-top: 0;
-                }}
-                /* 主操作：主题色实底 + 自动对比字色（--accent-on 按 accent 亮度选白/深），
-                   比暖橙更像「主按钮」，也不会在浅 accent 主题下出现白底白字 */
-                .welcome-hero-continue {{
-                    display: inline-flex;
-                    align-items: center;
+                .welcome-sessions-intro {{
+                    justify-content: space-between;
+                    flex-wrap: wrap;
                     gap: 12px;
-                    padding: 9px 18px;
-                    white-space: nowrap;
-                    border-radius: 9px;
-                    background: var(--accent);
-                    color: var(--accent-on, #fff);
-                    font-size: {welcome_cta_font_size}px;
-                    font-weight: 600;
-                    line-height: 1.35;
-                    transition: filter 0.18s ease, box-shadow 0.18s ease;
-                }}
-                .welcome-hero.context-tag:hover .welcome-hero-continue {{
-                    filter: brightness(1.07);
-                    box-shadow: 0 4px 16px var(--accent-glow);
-                }}
-                .welcome-hero-continue-arrow {{
-                    font-size: 1.05em;
-                    line-height: 1;
-                    transition: transform 0.18s ease;
-                }}
-                .welcome-hero.context-tag:hover .welcome-hero-continue-arrow {{
-                    transform: translateX(3px);
-                }}
-
-                /* 会话记录：单标题 + 右侧分段胶囊 + 查看全部 */
-                .welcome-sessions {{
-                    position: relative;
-                    margin-top: 0;
-                }}
-                .welcome-sort-input {{
-                    position: absolute;
-                    width: 0;
-                    height: 0;
-                    opacity: 0;
-                    pointer-events: none;
-                }}
-                .welcome-sessions-head {{
-                    display: flex;
-                    align-items: center;
-                    gap: 12px;
-                    margin-bottom: 14px;
+                    margin-bottom: 20px;
                 }}
                 .welcome-sessions-title {{
-                    font-size: {section_font_size}px;
-                    font-weight: 600;
+                    font-size: {intro_font_size}px;
+                    font-weight: 500;
+                    line-height: 1.35;
                     color: var(--text);
-                    letter-spacing: 0.02em;
+                }}
+                .welcome-session-search {{
+                    width: 184px;
+                    max-width: 100%;
+                    box-sizing: border-box;
+                    padding: 6px 10px;
+                    border: 1px solid var(--border);
+                    border-radius: 6px;
+                    background: var(--panel-elevated);
+                    color: var(--text);
+                    font: inherit;
+                    font-size: {tag_font_size}px;
+                }}
+                .welcome-session-search::placeholder {{ color: var(--text-muted); }}
+                .welcome-sessions-head {{
+                    justify-content: space-between;
+                    gap: 8px 14px;
+                    flex-wrap: wrap;
+                    margin-bottom: 10px;
+                }}
+                .welcome-sessions-section-title {{
+                    font-size: {body_font_size}px;
+                    font-weight: 500;
+                    color: var(--text-secondary);
                 }}
                 .welcome-sessions-tools {{
                     margin-left: auto;
-                    display: flex;
-                    align-items: center;
-                    gap: 16px;
+                    max-width: 100%;
+                    flex-wrap: wrap;
+                    justify-content: flex-end;
                 }}
-                .welcome-seg {{
-                    display: flex;
-                    align-items: center;
-                    gap: 2px;
+                .welcome-sort-input {{
+                    position: absolute;
+                    width: 1px;
+                    height: 1px;
+                    opacity: 0;
                 }}
-                .welcome-seg-item {{
-                    padding: 5px 13px;
-                    border-radius: 7px;
-                    border: 1px solid transparent;
-                    font-size: {welcome_meta_font_size}px;
-                    font-weight: 500;
-                    color: var(--text-muted);
-                    cursor: pointer;
-                    transition: color 0.18s ease, background 0.18s ease, border-color 0.18s ease;
-                }}
-                .welcome-seg-item:hover {{
-                    color: var(--text);
-                }}
-                /* 选中态：分段 radio 驱动（纯 CSS，无 JS 往返） */
-                #welcome-sort-recent:checked ~ .welcome-sessions-head .welcome-seg-item[for="welcome-sort-recent"],
-                #welcome-sort-top:checked ~ .welcome-sessions-head .welcome-seg-item[for="welcome-sort-top"] {{
-                    color: var(--text);
-                    background: var(--row-hover);
-                    border-color: var(--border);
-                }}
-                #welcome-sort-recent:focus-visible ~ .welcome-sessions-head .welcome-seg-item[for="welcome-sort-recent"],
-                #welcome-sort-top:focus-visible ~ .welcome-sessions-head .welcome-seg-item[for="welcome-sort-top"] {{
-                    outline: 2px solid var(--accent);
-                    outline-offset: 2px;
-                }}
-                /* 查看全部：纯文字链接，不再是胶囊 */
-                .welcome-sessions-more.context-tag {{
-                    display: inline-flex;
-                    align-items: center;
-                    gap: 5px;
-                    padding: 2px 0;
+                .welcome-seg-item, .welcome-sessions-more.context-tag {{
                     margin: 0;
+                    padding: 4px 0;
                     border: 0;
+                    border-bottom: 1px solid transparent;
                     border-radius: 0;
                     background: transparent;
                     color: var(--text-muted);
-                    font-size: {welcome_meta_font_size}px;
-                    font-weight: 500;
+                    font-size: {tag_font_size}px;
+                    font-weight: 400;
+                    white-space: nowrap;
                     cursor: pointer;
-                    transition: color 0.18s ease;
                 }}
-                .welcome-sessions-more.context-tag:hover {{
-                    background: transparent;
+                /* Qt 5 WebEngine 的 flex 布局不支持 gap。 */
+                .welcome-seg-item + .welcome-seg-item {{ margin-left: 1em; }}
+                .welcome-sessions-heading .welcome-sessions-more {{
+                    display: inline-flex;
+                    align-items: center;
+                    margin-left: .8em;
+                    padding: 4px 7px;
+                    border: 0;
+                    border-radius: 5px;
+                    font-family: inherit;
+                }}
+                .welcome-panel-icon {{ width: 1.1em; height: 1.1em; }}
+                .welcome-history-open .welcome-sessions-more.context-tag {{
+                    color: var(--accent-text);
+                    background: var(--panel-elevated);
+                    box-shadow: inset 0 0 0 1px var(--accent-border-weak);
+                }}
+                .welcome-seg-item:hover, .welcome-sessions-more.context-tag:hover {{ color: var(--text); }}
+                #welcome-sort-recent:checked ~ .welcome-sessions-head label[for="welcome-sort-recent"],
+                #welcome-sort-top:checked ~ .welcome-sessions-head label[for="welcome-sort-top"] {{
                     color: var(--text);
+                    border-bottom-color: currentColor;
                 }}
-                .welcome-sessions-more-chevron {{
-                    font-size: 1.05em;
-                    line-height: 1;
+                #welcome-sort-recent:focus-visible ~ .welcome-sessions-head label[for="welcome-sort-recent"],
+                #welcome-sort-top:focus-visible ~ .welcome-sessions-head label[for="welcome-sort-top"],
+                #welcome-sessions-root .context-tag:focus-visible, .welcome-session-search:focus-visible {{
+                    outline: 2px solid var(--accent);
+                    outline-offset: 1px;
                 }}
                 .welcome-session-list {{
                     display: grid;
                     grid-template-columns: repeat(2, minmax(0, 1fr));
-                    grid-template-rows: repeat(3, auto);
-                    grid-auto-flow: column;
-                    gap: 8px 12px;
+                    gap: 8px 10px;
                 }}
                 #welcome-sort-recent:checked ~ .welcome-session-list[data-sort="top"],
-                #welcome-sort-top:checked ~ .welcome-session-list[data-sort="recent"] {{
-                    display: none;
-                }}
-                /* 会话卡片：复用 .context-tag 点击链，覆盖胶囊默认外观 */
-                .welcome-session-card.context-tag {{
+                #welcome-sort-top:checked ~ .welcome-session-list[data-sort="recent"] {{ display: none; }}
+                .welcome-session-entry, .welcome-hero-entry {{
                     display: flex;
                     align-items: center;
-                    gap: 12px;
-                    width: 100%;
-                    box-sizing: border-box;
-                    padding: 11px 16px;
-                    margin: 0;
+                    min-width: 0;
+                    padding-right: 8px;
+                }}
+                .welcome-session-entry {{
                     border: 1px solid var(--border);
-                    border-radius: 12px;
+                    border-radius: 8px;
                     background: var(--panel-elevated);
-                    color: var(--text);
-                    font-weight: 500;
-                    cursor: pointer;
-                    transition: background 0.18s ease, border-color 0.18s ease,
-                                transform 0.18s ease, box-shadow 0.18s ease;
-                    max-width: 100%;
                 }}
-                .welcome-session-card.context-tag:hover {{
-                    background: var(--row-hover);
-                    border-color: var(--accent-border-weak);
-                    transform: translateY(-1px);
-                    box-shadow: 0 6px 18px var(--accent-glow);
-                }}
-                .welcome-session-card.context-tag:focus-visible,
-                .welcome-hero.context-tag:focus-visible,
-                .welcome-sessions-more.context-tag:focus-visible {{
-                    outline: 2px solid var(--accent);
-                    outline-offset: 3px;
-                }}
-                .welcome-session-icon {{
-                    flex: 0 0 auto;
-                    width: 40px;
-                    height: 40px;
-                    display: inline-flex;
+                .welcome-session-entry:hover {{ border-color: var(--text-muted); }}
+                .welcome-session-card.context-tag, .welcome-hero.context-tag {{
+                    display: flex;
                     align-items: center;
-                    justify-content: center;
-                    border: 1px solid var(--border);
-                    border-radius: 11px;
-                    color: var(--text-secondary);
-                }}
-                .welcome-session-glyph {{
-                    width: 18px;
-                    height: 18px;
-                }}
-                .welcome-session-body {{
+                    align-self: stretch;
                     flex: 1;
                     min-width: 0;
-                    display: flex;
-                    flex-direction: column;
-                    gap: 4px;
-                }}
-                .welcome-session-title {{
-                    font-size: {card_font_size}px;
-                    font-weight: 600;
+                    gap: 10px;
+                    margin: 0;
+                    padding: 11px 12px;
+                    border: 0;
+                    border-radius: 7px;
+                    background: transparent;
                     color: var(--text);
-                    letter-spacing: 0.01em;
+                    font-weight: 400;
+                }}
+                .welcome-session-icon {{
+                    display: grid;
+                    place-items: center;
+                    width: 29px;
+                    height: 29px;
+                    flex: none;
+                    border-radius: 7px;
+                    background: var(--panel-soft);
+                    color: var(--text-secondary);
+                }}
+                .welcome-session-glyph {{ width: 15px; height: 15px; }}
+                .welcome-session-body, .welcome-hero-info {{ flex: 1; min-width: 0; }}
+                .welcome-session-title, .welcome-hero-title, .welcome-session-meta {{
+                    display: block;
+                    overflow: hidden;
+                    white-space: nowrap;
+                    text-overflow: ellipsis;
+                }}
+                .welcome-session-title, .welcome-hero-title {{
+                    font-size: {body_font_size}px;
+                    line-height: 1.5;
+                    color: var(--text);
+                }}
+                .welcome-session-meta, .welcome-hero-meta, .welcome-hero-kicker {{
+                    font-size: {small_font_size}px;
+                    color: var(--text-muted);
+                    line-height: 1.5;
+                }}
+                .welcome-session-meta, .welcome-hero-meta {{ margin-top: 3px; }}
+                .welcome-session-quote.context-tag, .welcome-hero-quote.context-tag {{
+                    flex: none;
+                    margin: 0;
+                    padding: 5px 7px;
+                    border: 0;
+                    border-radius: 4px;
+                    background: transparent;
+                    color: var(--text-secondary);
+                    font: inherit;
+                    font-size: {tag_font_size}px;
+                }}
+                .welcome-session-quote.context-tag:hover, .welcome-hero-quote.context-tag:hover {{
+                    background: var(--row-hover);
+                    color: var(--text);
+                }}
+                .welcome-hero-entry {{
+                    margin-top: 16px;
+                    border-left: 2px solid var(--accent-border-weak);
+                    background: var(--panel-soft);
+                }}
+                .welcome-hero-main, .welcome-hero-meta {{
+                    display: flex;
+                    align-items: center;
+                    min-width: 0;
+                }}
+                .welcome-hero-main {{ flex: 1; gap: 12px; }}
+                .welcome-hero-meta {{ gap: 5px; }}
+                .welcome-hero-meta-icon {{ display: inline-flex; }}
+                .welcome-hero-meta-glyph {{ width: 12px; height: 12px; }}
+                .welcome-hero-meta-lead {{
+                    max-width: 50%;
                     white-space: nowrap;
                     overflow: hidden;
                     text-overflow: ellipsis;
                 }}
-                .welcome-session-meta {{
-                    font-size: {welcome_meta_font_size}px;
-                    color: var(--text-muted);
+                .welcome-hero-continue {{
+                    display: inline-block;
+                    padding: 5px 9px;
+                    border-radius: 5px;
+                    background: var(--accent);
+                    color: var(--accent-on);
+                    white-space: nowrap;
+                    font-size: {tag_font_size}px;
                 }}
-                .welcome-session-chevron {{
-                    flex: 0 0 auto;
-                    display: inline-flex;
-                    color: var(--text-muted);
-                    opacity: 0.65;
-                    transition: opacity 0.18s ease, transform 0.18s ease;
-                }}
-                .welcome-session-chevron-glyph {{
-                    width: 16px;
-                    height: 16px;
-                }}
-                .welcome-session-card.context-tag:hover .welcome-session-chevron {{
-                    opacity: 1;
-                    color: var(--text-secondary);
-                    transform: translateX(2px);
-                }}
+                .welcome-hero-continue-arrow {{ margin-left: 4px; }}
                 .welcome-session-empty {{
                     grid-column: 1 / -1;
-                    padding: 18px 4px;
-                    font-size: {welcome_meta_font_size}px;
+                    padding: 14px 0;
                     color: var(--text-muted);
-                    opacity: 0.75;
+                    font-size: {tag_font_size}px;
+                }}
+                @media (max-width: 540px) {{
+                    .welcome-session-list {{ grid-template-columns: minmax(0, 1fr); }}
+                }}
+                @media (max-width: 360px) {{
+                    .welcome-session-search {{ width: 100%; }}
+                    .welcome-hero-main {{ flex-direction: column; align-items: stretch; gap: 6px; }}
                 }}
                 .welcome-empty {{
                     opacity: 0.55;
@@ -4338,6 +4276,11 @@ class CodeWebViewer(QWebEngineView):
                 .tool-block__summary:hover {{
                     background: {"rgba(15, 23, 42, 0.03)" if _is_light_diff else "rgba(255, 255, 255, 0.035)"};
                 }}
+                .tool-block[data-lazy-loading="1"] .tool-block__summary {{
+                    cursor: progress;
+                    opacity: 0.72;
+                    background: {"rgba(15, 23, 42, 0.045)" if _is_light_diff else "rgba(255, 255, 255, 0.05)"};
+                }}
                 .tool-expanded-content {{
                     padding: 0 0 2px;
                     contain: content;
@@ -4371,53 +4314,11 @@ class CodeWebViewer(QWebEngineView):
                     text-transform: none;
                     font-variant-numeric: tabular-nums;
                 }}
-                .tool-state-pill,
-                .tool-content-pill {{
-                    display: inline-flex;
-                    align-items: center;
-                    flex: 0 0 auto;
-                    min-height: 18px;
-                    box-sizing: border-box;
-                    padding: 1px 7px;
-                    border: 1px solid var(--border);
-                    border-radius: 999px;
-                    color: var(--text-muted);
-                    background: var(--panel-soft);
-                    font-size: 10px;
-                    font-weight: 600;
-                    line-height: 1.4;
-                    white-space: nowrap;
-                    font-variant-numeric: tabular-nums;
-                }}
-                .tool-state-pill--success {{
-                    color: var(--success);
-                    border-color: var(--success);
-                    background: var(--panel-soft);
-                }}
-                .tool-state-pill--error {{
-                    color: var(--danger);
-                    border-color: var(--danger);
-                    background: var(--panel-soft);
-                }}
-                .tool-state-pill--running {{
-                    color: var(--accent-warm);
-                    border-color: var(--accent-warm);
-                    background: var(--panel-soft);
-                }}
-                .tool-content-pill--diff {{
-                    color: var(--accent);
-                }}
-                .tool-content-pill--chart {{
-                    color: var(--accent-warm);
-                }}
-                .tool-content-pill--result {{
-                    color: var(--text-secondary);
-                }}
                 @media (prefers-reduced-motion: reduce) {{
                     .cm-collapsible__body,
                     .cm-collapsible__chevron,
                     .tool-block__summary,
-                    #tool-content {{
+                    #tool-section > div[id="tool-content"] {{
                         transition-duration: 1ms !important;
                     }}
                     #tool-content > .tool-block:not([data-tool-call-id]):not([data-restored]),
@@ -5156,6 +5057,16 @@ class CodeWebViewer(QWebEngineView):
                     /* 折叠过渡：高度 0 时禁用滚动，避免用户看到残留滚动条 */
                     transition: max-height 200ms ease, opacity 160ms ease;
                 }}
+                /* 大型工具区直接切换高度，避免数百个高亮节点参与 200ms 的连续重排。
+                   内容仍保留淡入淡出，用户能感知状态变化。 */
+                #tool-section[data-heavy="true"] #tool-content {{
+                    transition: opacity 120ms ease;
+                }}
+                #tool-section[data-heavy="true"] #tool-content > .tool-block,
+                #tool-section[data-heavy="true"] #tool-content > .think-block,
+                #tool-section[data-heavy="true"] #tool-content > .think-streaming {{
+                    animation: none;
+                }}
                 #tool-section[data-collapsed="true"] #tool-content {{
                     max-height: 0;
                     opacity: 0;
@@ -5322,13 +5233,33 @@ class CodeWebViewer(QWebEngineView):
                     const body = block.querySelector('.cm-collapsible__body');
                     if (!body) return;
 
-                    const ANIM_DURATION = 160;
+                    // 分组内只提交一次最终高度，让外层 Qt 卡片和组内滚动区同时落位。
+                    if (block.classList.contains('tool-block') && block.closest('.dfx-group-body, #tool-content')) {{
+                        syncExpandedAttrs(block, expand);
+                        body.style.transition = 'none';
+                        body.style.height = expand ? 'auto' : '0px';
+                        body.style.opacity = expand ? '1' : '0';
+                        _collapsibleHeightReporting = false;
+                        if (block.closest('.dfx-group-body')) _groupHeightSync = true;
+                        reportHeight();
+                        return;
+                    }}
+
+                    // 高亮 diff / 终端输出的布局成本远高于普通文本。大块内容直达终态，
+                    // 小块只保留短过渡，避免连续 height 写入拖慢整页重排。
+                    const ANIM_DURATION = 120;
                     const startTime = performance.now();
                     const startHeight = body.getBoundingClientRect().height;
                     // 刚注入的大 body（见 _fillToolBody 的 data-body-bytes）：直接落终态，
                     // 展开前测 scrollHeight 会为这份新内容多付一次完整布局。
                     const bigInjected = expand && (parseInt(body.dataset.bodyBytes || '0', 10) > 60000);
                     const endHeight = (expand && !bigInjected) ? body.scrollHeight : 0;
+                    const heavyVisual = !!body.querySelector(
+                        '.tool-diff-inline, .code-container, .echarts-container, pre'
+                    );
+                    const reducedMotion = !!(
+                        window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+                    );
 
                     // 立即更新展开状态
                     syncExpandedAttrs(block, expand);
@@ -5336,12 +5267,11 @@ class CodeWebViewer(QWebEngineView):
                     // 大块瞬时开合：height 逐帧变化会让整块内容重排（实测含 8k span
                     // 的 diff 块展开掉到 30fps、峰值 66ms），超阈值直接落终态，
                     // 只付一次布局（30~50ms），不做 220ms 的连续掉帧。
-                    if (bigInjected || Math.max(startHeight, endHeight) > 1200) {{
+                    if (reducedMotion || bigInjected || heavyVisual || Math.max(startHeight, endHeight) > 720) {{
                         body.style.transition = 'none';
                         body.style.height = expand ? 'auto' : '0px';
                         body.style.opacity = expand ? '1' : '0';
                         body.style.overflow = expand ? '' : 'hidden';
-                        void body.offsetHeight;
                         reportHeight();
                         _collapsibleHeightReporting = false;
                         return;
@@ -5387,8 +5317,6 @@ class CodeWebViewer(QWebEngineView):
                             if (!expand) body.style.overflow = 'hidden';
                             else body.style.overflow = '';
                             // 强制重排确保布局已稳定，然后立即报告最终高度
-                            // 先 void body.offsetHeight 强制同步布局，再 reportHeight
-                            void body.offsetHeight;
                             reportHeight();
                             // ⚠️ 最后释放高度报告抑制，避免 ResizeObserver 在布局计算期间
                             // 被 overflow 等属性变化触发二次报告（50ms 后 viewer 再跳一次）
@@ -5407,25 +5335,16 @@ class CodeWebViewer(QWebEngineView):
                 window._requestToolBodyFor = function (block, expand) {{
                     if (!block) return;
                     var cid = block.dataset.toolCallId || '';
-                    if (!cid || block.dataset.lazyLoading === '1') return;
+                    if (!cid) return;
+                    if (expand) syncExpandedAttrs(block, true);
+                    if (block.dataset.lazyLoading === '1') return;
                     block.dataset.lazyLoading = '1';
-                    if (expand) block.dataset.lazyExpand = '1';
+                    block.setAttribute('aria-busy', 'true');
                     console.log('pywebview_action:tool_body:' + cid);
-                    // 失败兜底：Python 侧没回（异常 / 块源此时不可用）时清掉 loading
-                    // 标记，允许用户再点一次；已点开的顺便把空 body 展开到自洽态
-                    setTimeout(function () {{
-                        if (!block.dataset || block.dataset.lazyLoading !== '1') return;
-                        delete block.dataset.lazyLoading;
-                        if (block.dataset.lazyExpand === '1') {{
-                            delete block.dataset.lazyExpand;
-                            startCollapsibleAnimation();
-                            animateCollapsible(block, true);
-                        }}
-                    }}, 2000);
                 }};
                 window._requestLazyToolBodiesIn = function (root) {{
                     if (!root || typeof window._requestToolBodyFor !== 'function') return;
-                    var blocks = root.querySelectorAll('.tool-block[data-lazy-body="1"]');
+                    var blocks = root.querySelectorAll('.tool-block--no-collapse[data-lazy-body="1"], .tool-block[data-expanded="true"][data-lazy-body="1"]');
                     for (var i = 0; i < blocks.length; i++) {{
                         window._requestToolBodyFor(blocks[i], false);
                     }}
@@ -5453,20 +5372,24 @@ class CodeWebViewer(QWebEngineView):
                         if (nodes[i].dataset.toolCallId === callId) {{ block = nodes[i]; break; }}
                     }}
                     if (!block) return;
+                    if (!block.dataset.lazyLoading) return;
                     delete block.dataset.lazyLoading;
+                    block.removeAttribute('aria-busy');
                     var html = '';
                     try {{ html = b64 ? _b64DecodeUtf8(b64) : ''; }} catch (err) {{ html = ''; }}
                     if (!html) {{
                         // 反查失败（Python 侧源不可用）：清 lazyBody 让下次点击走
                         // 普通展开路径。留着标记会无限重试空请求（请求→空→return，
                         // 2s 兜底又被上面 lazyLoading 删除杀死）→ 永远展不开。
-                        delete block.dataset.lazyExpand;
-                        delete block.dataset.lazyBody;
+                        if (block.classList.contains('cm-collapsible')) {{
+                            syncExpandedAttrs(block, false);
+                        }} else {{
+                            delete block.dataset.lazyBody;
+                        }}
                         return;
                     }}
                     var isCollapsible = block.classList.contains('cm-collapsible');
-                    var wantExpand = block.dataset.lazyExpand === '1' || block.dataset.expanded === 'true';
-                    delete block.dataset.lazyExpand;
+                    var wantExpand = block.dataset.expanded === 'true';
                     delete block.dataset.lazyBody;
                     var body = block.querySelector('.cm-collapsible__body') ||
                                block.querySelector('.tool-block__body');
@@ -7776,6 +7699,12 @@ class CodeWebViewer(QWebEngineView):
                     if (!sep || !toolSection) return;
                     if (evt) {{ evt.stopPropagation(); evt.preventDefault(); }}
                     var collapsed = toolSection.getAttribute('data-collapsed') === 'true';
+                    var toolContent = document.getElementById('tool-content');
+                    var heavySection = !!toolContent && (
+                        toolContent.scrollHeight > 720 ||
+                        !!toolContent.querySelector('.tool-diff-inline, .code-container, .echarts-container, pre')
+                    );
+                    toolSection.setAttribute('data-heavy', heavySection ? 'true' : 'false');
                     // 过渡期间抑制中间态高度报告，结束后终值单报（替代旧 transitionend+setTimeout 双报告）
                     _beginToolSectionTransition();
                     toolSection.setAttribute('data-collapsed', collapsed ? 'false' : 'true');
@@ -7813,15 +7742,18 @@ class CodeWebViewer(QWebEngineView):
                 }}
                 document.addEventListener('keydown', e => {{
                     if (e.key !== 'Enter' && e.key !== ' ') return;
-                    const sep = e.target.closest ? e.target.closest('#tool-separator') : null;
-                    if (sep) {{
-                        _toggleToolSection(sep, e);
-                        return;
-                    }}
                     const tag = _closestTag(e.target, 'context-tag');
-                    if (!tag || !tag.matches('.welcome-session-card, .welcome-hero, .welcome-sessions-more')) return;
+                    if (!tag || !tag.matches('.welcome-session-card, .welcome-hero')) return;
                     e.preventDefault();
                     tag.click();
+                }});
+                document.addEventListener('input', e => {{
+                    if (!e.target.matches('.welcome-session-search')) return;
+                    clearTimeout(window._welcomeSearchTimer);
+                    const query = e.target.value;
+                    window._welcomeSearchTimer = setTimeout(() => {{
+                        console.log('pywebview_action:context|||' + encodeURIComponent(query) + '|||welcome_search');
+                    }}, 240);
                 }});
                 document.addEventListener('click', e => {{
                     const sep = e.target.closest('#tool-separator');

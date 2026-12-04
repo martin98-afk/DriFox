@@ -701,6 +701,7 @@ class MessageCard(SimpleCardWidget):
         self._welcome_greeting: str = ""
         self._welcome_recent: list = []
         self._welcome_top: list = []
+        self._welcome_search_query = ""
         # 欢迎 tab 条：宿主容器 + 按钮列表 + 滑动指示器控制器（见 _build_welcome_mode_tabs）
         self._welcome_tab_host: Optional[QWidget] = None
         self._welcome_tab_buttons: list = []
@@ -1967,11 +1968,11 @@ class MessageCard(SimpleCardWidget):
         # 必须在这里收敛，否则 tab 会停在旧项上。
         if sync_tab:
             self._sync_welcome_tab_active(mode, animate=False)
-        body_html = _render_welcome_body(
-            mode,
-            self._welcome_recent,
-            self._welcome_top,
-            self._get_welcome_window_context(),
+        render_args = (mode, self._welcome_recent, self._welcome_top, self._get_welcome_window_context())
+        body_html = (
+            _render_welcome_body(*render_args, search_query=self._welcome_search_query)
+            if mode == "sessions" and self._welcome_search_query
+            else _render_welcome_body(*render_args)
         )
         self._render_welcome_with_body(body_html)
 
@@ -2058,7 +2059,7 @@ class MessageCard(SimpleCardWidget):
         self._welcome_greeting = get_random_greeting()
         self._render_welcome_with_body(body_html)
 
-    def refresh_welcome_data(self, recent_sessions: list, top_by_count: list) -> None:
+    def refresh_welcome_data(self, recent_sessions: list, top_by_count: list, search_query: str = "") -> None:
         """会话数据变更后的轻量刷新：更新列表数据并重渲染 body（保留卡片实例）。
 
         与 set_welcome_content 的区别：set_welcome_content 只写
@@ -2072,20 +2073,27 @@ class MessageCard(SimpleCardWidget):
         old_recent, old_top = self._welcome_recent, self._welcome_top
         new_recent = list(recent_sessions or [])
         new_top = list(top_by_count or [])
+        new_query = str(search_query or "").strip()
         # 数据无变化时跳过重渲染：其他标签页对话完成广播到本窗口时，
         # 若新会话不在本窗口当前项目下（按项目过滤），recent/top 完全不变，
         # 重渲染只是白白重建 DOM。
-        if new_recent == old_recent and new_top == old_top:
+        if new_recent == old_recent and new_top == old_top and new_query == self._welcome_search_query:
             return
         self._welcome_recent = new_recent
         self._welcome_top = new_top
+        self._welcome_search_query = new_query
         if self._welcome_mode != "sessions":
             return
-        body_html = _render_welcome_body(
+        render_args = (
             self._welcome_mode,
             self._welcome_recent,
             self._welcome_top,
             self._get_welcome_window_context(),
+        )
+        body_html = (
+            _render_welcome_body(*render_args, search_query=self._welcome_search_query)
+            if self._welcome_search_query
+            else _render_welcome_body(*render_args)
         )
         # 增量替换优先：可见窗口只换 #welcome-sessions-root 的 innerHTML，
         # 问候语/欢迎 tab 栏原地保留，零整页重排闪动；viewer 未就绪或窗口
@@ -2131,8 +2139,13 @@ class MessageCard(SimpleCardWidget):
                 "if(_r){"
                 "var _c=_r.querySelector('input[name=\"welcome-sort\"]:checked');"
                 "var _id=_c?_c.id:'';"
+                "var _s=_r.querySelector('.welcome-session-search');"
+                "var _q=_s?_s.value:'';"
+                "var _f=_s&&document.activeElement===_s;"
                 f"_r.innerHTML={payload};"
                 "if(_id){var _n=document.getElementById(_id);if(_n){_n.checked=true;}}"
+                "var _ns=_r.querySelector('.welcome-session-search');"
+                "if(_ns){_ns.value=_q;if(_f){_ns.focus();_ns.setSelectionRange(_q.length,_q.length);}}"
                 "}"
             )
             return True
@@ -4341,7 +4354,11 @@ class MessageCard(SimpleCardWidget):
         self.detach_viewer()
         if self.viewer is None:
             # 软刷新可能只更新过 DOM，必须用最新会话列表恢复。
-            body = _render_sessions_body(self._welcome_recent, self._welcome_top)
+            body = _render_sessions_body(
+                self._welcome_recent,
+                self._welcome_top,
+                search_query=self._welcome_search_query,
+            )
             self._render_welcome_with_body(body)
             self._render_deferred = True
 
@@ -7119,6 +7136,7 @@ def _render_welcome_body(
     recent_sessions: list,
     top_by_count: list,
     window_context: Optional[dict] = None,
+    search_query: str = "",
 ) -> str:
     """渲染欢迎卡片 body（不含标题和 tabs）；按 mode 分发
 
@@ -7141,7 +7159,7 @@ def _render_welcome_body(
     plugin_html = _render_plugin_tab_html(mode, window_context)
     if plugin_html is not None:
         return f'<div id="welcome-plugin-root">{plugin_html}</div>'
-    return _render_sessions_body(recent_sessions, top_by_count, window_context)
+    return _render_sessions_body(recent_sessions, top_by_count, window_context, search_query)
 
 
 def _render_plugin_tab_html(mode: str, window_context: Optional[dict] = None) -> Optional[str]:
@@ -7180,6 +7198,7 @@ def _render_sessions_body(
     recent_sessions: list,
     top_by_count: list,
     window_context: Optional[dict] = None,
+    search_query: str = "",
 ) -> str:
     """渲染欢迎卡片会话页：「最近 / 最活跃」双列网格 + 底部上次会话 hero
 
@@ -7215,16 +7234,25 @@ def _render_sessions_body(
         '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
         "welcome-hero-meta-glyph",
     )
-    chevron_glyph = _icon('<path d="m9 18 6-6-6-6"/>', "welcome-session-chevron-glyph")
+
+    def _render_quote_button(s: dict, class_name: str = "welcome-session-quote") -> str:
+        title = str(s.get("title") or "未命名会话")
+        reference = json.dumps({"session_id": str(s.get("session_id") or ""), "title": title}).decode("utf-8")
+        return (
+            f'<button type="button" class="context-tag {class_name}" data-type="session_ref" '
+            f'data-content="{escape(urllib.parse.quote(reference, safe=""), quote=True)}" '
+            f'aria-label="引用会话：{escape(title, quote=True)}">'
+            "引用</button>"
+        )
 
     def _render_item(s: dict) -> str:
-        """渲染单张会话卡片：左侧图标 + 标题/相对时间 + 右侧 chevron"""
+        """渲染会话卡片与引用按钮，两者分别加载与引用会话。"""
         title = escape(s.get("title") or "未命名会话")
         sid = escape(s.get("session_id") or "")
         rel = escape(format_relative_time(s.get("last_time") or ""))
         message_count = max(0, int(s.get("message_count") or 0))
         meta = " · ".join(value for value in (rel, f"{message_count} 条消息" if message_count else "") if value)
-        return (
+        card = (
             f'<div class="context-tag welcome-session-card" role="button" tabindex="0" data-type="session" '
             f'data-session-id="{sid}" data-action="session">'
             f'<span class="welcome-session-icon">{history_glyph}</span>'
@@ -7232,12 +7260,13 @@ def _render_sessions_body(
             f'<span class="welcome-session-title">{title}</span>'
             f'<span class="welcome-session-meta">{meta}</span>'
             f"</span>"
-            f'<span class="welcome-session-chevron">{chevron_glyph}</span>'
             f"</div>"
         )
+        return f'<div class="welcome-session-entry">{card}{_render_quote_button(s)}</div>'
 
     limit = _SESSION_ROWS * _SESSION_COLS
-    hero = recent_sessions[0] if recent_sessions else None
+    search_query = str(search_query or "").strip()
+    hero = recent_sessions[0] if recent_sessions and not search_query else None
     hero_id = (hero or {}).get("session_id") or ""
 
     def _without_hero(items: list) -> list:
@@ -7268,12 +7297,12 @@ def _render_sessions_body(
         if hero_message_count:
             meta.append('<span class="welcome-hero-meta-sep">·</span>')
             meta.append(f'<span class="welcome-hero-meta-count">{hero_message_count} 条消息</span>')
-        hero_html = (
+        hero_card = (
             '<div class="context-tag welcome-hero" role="button" tabindex="0" data-type="session" '
             f'data-session-id="{escape(hero.get("session_id") or "")}" data-action="session">'
-            '<div class="welcome-hero-kicker">上次会话</div>'
             '<div class="welcome-hero-main">'
             '<div class="welcome-hero-info">'
+            '<div class="welcome-hero-kicker">上次会话</div>'
             f'<div class="welcome-hero-title">{hero_title}</div>'
             f'<div class="welcome-hero-meta">{"".join(meta)}</div>'
             "</div>"
@@ -7286,12 +7315,22 @@ def _render_sessions_body(
             "</div>"
             "</div>"
         )
+        hero_html = (
+            '<div class="welcome-hero-entry">'
+            f'{hero_card}{_render_quote_button(hero, "welcome-hero-quote")}'
+            "</div>"
+        )
 
     sessions_html = ""
-    if recent_items or top_items:
-        empty_hint = '<div class="welcome-session-empty">暂时没有更多会话</div>'
+    if recent_items or top_items or search_query:
+        empty_hint = (
+            '<div class="welcome-session-empty">未找到匹配的会话</div>'
+            if search_query
+            else '<div class="welcome-session-empty">暂时没有更多会话</div>'
+        )
         recent_rows = "".join(_render_item(s) for s in recent_items) or empty_hint
         top_rows = "".join(_render_item(s) for s in top_items) or empty_hint
+        panel_icon = _icon('<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/>', "welcome-panel-icon")
         sessions_html = (
             '<div class="welcome-sessions">'
             '<input class="welcome-sort-input" type="radio" name="welcome-sort" '
@@ -7299,15 +7338,16 @@ def _render_sessions_body(
             '<input class="welcome-sort-input" type="radio" name="welcome-sort" '
             'id="welcome-sort-top" aria-label="按活跃度排序">'
             '<div class="welcome-sessions-head">'
-            '<div class="welcome-sessions-title">会话记录</div>'
+            '<div class="welcome-sessions-heading">'
+            f'<div class="welcome-sessions-section-title">{"搜索结果" if search_query else "会话记录"}</div>'
+            '<button type="button" class="context-tag welcome-sessions-more" '
+            'data-type="workbench_history" title="展开或收起左侧历史会话">'
+            f'{panel_icon}<span>历史会话</span></button></div>'
             '<div class="welcome-sessions-tools">'
             '<div class="welcome-seg" role="group" aria-label="会话排序">'
             '<label class="welcome-seg-item" for="welcome-sort-recent">最近</label>'
             '<label class="welcome-seg-item" for="welcome-sort-top">最活跃</label>'
             "</div>"
-            '<span class="context-tag welcome-sessions-more" role="button" tabindex="0" '
-            'data-type="workbench_history" data-content="">查看全部'
-            '<span class="welcome-sessions-more-chevron">›</span></span>'
             "</div>"
             "</div>"
             f'<div class="welcome-session-list" data-sort="recent">{recent_rows}</div>'
@@ -7320,4 +7360,11 @@ def _render_sessions_body(
     # 顺序：会话记录在上、hero 在下（2026-12-04 用户要求）
     if not (hero_html or sessions_html):
         return _EMPTY_WELCOME_HTML
-    return f'<div id="welcome-sessions-root">{sessions_html}{hero_html}</div>'
+    intro = (
+        '<div class="welcome-sessions-intro">'
+        '<div class="welcome-sessions-title">欢迎回来</div>'
+        '<input class="welcome-session-search" type="search" aria-label="搜索会话标题、预览或项目名" '
+        f'placeholder="搜索会话" value="{escape(search_query, quote=True)}">'
+        '</div>'
+    )
+    return f'<div id="welcome-sessions-root">{intro}{sessions_html}{hero_html}</div>'

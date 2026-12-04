@@ -22548,6 +22548,21 @@ class OpenAIChatToolWindow(ToolWindow):
             # session_id 直接就是 content
             session_id = content.strip()
             self._switch_to_session_by_id(session_id)
+        elif action == "session_ref":
+            try:
+                reference = json.loads(content)
+            except Exception:
+                logger.warning("[welcome] 会话引用数据无效")
+                return
+            if isinstance(reference, dict) and reference.get("session_id"):
+                self._on_session_selected(
+                    {
+                        "session_id": str(reference["session_id"]),
+                        "name": str(reference.get("title") or "历史会话"),
+                    }
+                )
+        elif action == "welcome_search":
+            self._search_welcome_sessions(content)
         elif action == "workbench_history":
             # 欢迎卡片「全部」快捷按钮：直开右侧工作台并跳转「历史会话」页签
             self._open_workbench_history()
@@ -22562,6 +22577,45 @@ class OpenAIChatToolWindow(ToolWindow):
                 {"window_id": self._window_id, "main_widget": self},
             )
         # 注：mode 切换由 MessageCard.welcomeModeChanged（PyQt 层）触发，不走 contextActionRequested
+
+    def _search_welcome_sessions(self, query: str) -> None:
+        """在当前项目会话中搜索标题、预览与项目名并更新欢迎卡片。"""
+        card = self._welcome_card_cache.get(self._window_id)
+        if card is None:
+            return
+        query = str(query or "").strip()
+        if not query:
+            recent, top = self._collect_welcome_sessions()
+            card.refresh_welcome_data(recent, top, search_query="")
+            return
+
+        terms = query.casefold().split()
+        sessions = []
+        for session in self._welcome_history_list():
+            if (session.get("team_run_id") or "").strip():
+                continue
+            searchable = " ".join(
+                str(session.get(field) or "") for field in ("title", "preview", "project")
+            ).casefold()
+            if all(term in searchable for term in terms):
+                sessions.append(session)
+
+        def _welcome_entry(session: dict) -> dict:
+            return {
+                "title": session.get("title"),
+                "last_time": session.get("last_time"),
+                "session_id": session.get("session_id"),
+                "message_count": session.get("message_count", 0),
+                "created_at": session.get("created_at") or session.get("saved_at") or "",
+                "preview": session.get("preview") or "",
+            }
+
+        recent = [_welcome_entry(session) for session in sessions[:7]]
+        top = [
+            _welcome_entry(session)
+            for session in heapq.nlargest(7, sessions, key=lambda item: item.get("message_count", 0))
+        ]
+        card.refresh_welcome_data(recent, top, search_query=query)
 
     def _switch_to_session_by_id(self, session_id: str):
         """根据 session_id 切换到对应会话（始终从最新源加载，保证跨窗口数据一致）"""

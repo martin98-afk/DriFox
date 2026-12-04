@@ -24,6 +24,65 @@ _RESULT = "RESULT_MARKER " + "x" * 400
 _SMALL_DIFF = "--- a/x.py\n+++ b/x.py\n@@ -1,2 +1,3 @@\n ctx\n-old\n+new\n"
 
 
+def test_nested_completion_loads_only_requested_body(tmp_path):
+    import base64
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    from bs4 import BeautifulSoup
+    from tests.widgets.test_tool_block_open_path import TestSkeletonWiring
+
+    browser = shutil.which("chromium") or shutil.which("google-chrome") or Path(
+        "C:/Program Files/Google/Chrome/Application/chrome.exe"
+    )
+    if not Path(browser).is_file():
+        pytest.skip("需无界面 Chromium")
+    shells = []
+    for i in range(12):
+        tid = f"nested-{i}"
+        segment = f"<tool>\nname: edit\nargs: {{}}\nresult: ok\ndiff:\n{_DIFF}\nsuccess: true\ntool_call_id: {tid}\n</tool>"
+        shells.append(_render_tool_block_content(segment, compact=True, lazy_body=True))
+    body = _block_html(body_only=True)
+    payload = base64.b64encode(body.encode()).decode()
+    probe = """
+    <script>
+    const calls = [];
+    console.log = msg => { if (String(msg).startsWith('pywebview_action:tool_body:')) calls.push(msg); };
+    const panel = document.createElement('div');
+    panel.className = 'dfx-group-body';
+    document.getElementById('content-placeholder').appendChild(panel);
+    panel.innerHTML = SHELLS;
+    _requestLazyToolBodiesIn(panel);
+    const block = panel.children[7], btn = block.querySelector('button');
+    btn.click(); btn.click();
+    _fillToolBody('nested-7', PAYLOAD);
+    const detail = block.querySelector('.cm-collapsible__body');
+    const closed = detail.offsetHeight === 0;
+    btn.click();
+    const output = document.createElement('output');
+    output.id = 'observed';
+    output.textContent = JSON.stringify([calls, closed, detail.offsetHeight > 0,
+        !!detail.querySelector('.tool-diff-inline'), panel.querySelectorAll('[data-lazy-body]').length,
+        panel.querySelectorAll('.tool-state-pill, .tool-content-pill').length]);
+    document.body.appendChild(output);
+    </script>
+    """.replace("SHELLS", json.dumps("".join(shells))).replace("PAYLOAD", json.dumps(payload))
+    page = tmp_path / "nested.html"
+    prefix, end, suffix = TestSkeletonWiring._skeleton_html().rpartition("</body>")
+    page.write_bytes((prefix + probe + end + suffix).encode())
+    run = subprocess.run(
+        [str(browser), "--headless", "--disable-gpu", "--disable-background-networking",
+         f"--user-data-dir={tmp_path / 'profile'}", "--dump-dom", page.as_uri()],
+        capture_output=True, timeout=25, check=True,
+    )
+    observed = BeautifulSoup(run.stdout, "html.parser").select_one("#observed")
+    assert observed and json.loads(observed.get_text()) == [
+        ["pywebview_action:tool_body:nested-7"], True, True, True, 11, 0,
+    ]
+
+
 def _block_html(**kwargs):
     return render_tool_block(
         "edit",

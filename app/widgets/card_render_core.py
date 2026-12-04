@@ -3892,7 +3892,8 @@ _SKELETON_CACHE_MAX = 48
 # 小块 160ms 只动 height（opacity 交 CSS）；去掉无效的 will-change: height。
 # +1（v117）：欢迎卡片 hero 移到会话网格下方，间距改由相邻选择器给；
 # hero 元信息首位改用户消息预览（.welcome-hero-meta-lead）。
-_SKELETON_CACHE_VERSION = 118
+# 分组内工具按需加载正文，收起和重新展开直接提交最终高度。
+_SKELETON_CACHE_VERSION = 119
 
 
 def _js_literal(value) -> str:
