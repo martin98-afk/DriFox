@@ -26,7 +26,7 @@ QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
-app = QApplication.instance() or QApplication(sys.argv)
+app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
 from app.widgets.bottom_input_area import SendableTextEdit  # noqa: E402
 from app.widgets.card_viewers import PlainTextViewer  # noqa: E402

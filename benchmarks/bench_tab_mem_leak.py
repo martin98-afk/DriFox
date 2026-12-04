@@ -40,6 +40,7 @@ os.environ.pop("MEM_TRACE", None)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bench_common as bc  # noqa: E402
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 from PyQt5.QtCore import QCoreApplication, QEvent, Qt, QTimer  # noqa: E402
 from PyQt5.QtWidgets import QApplication, QWidget  # noqa: E402

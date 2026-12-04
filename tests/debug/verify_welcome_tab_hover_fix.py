@@ -31,7 +31,7 @@ def log(m):
 def get_app():
     app = QApplication.instance()
     if app is None:
-        app = QApplication(sys.argv)
+        app = QApplication([*sys.argv, "-platform", "offscreen"])
     return app
 
 

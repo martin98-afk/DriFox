@@ -23,7 +23,7 @@ def run(model_count: int, baseline: bool):
     with tempfile.TemporaryDirectory(prefix="drifox_provider_lifecycle_") as isolation:
         os.environ["DRIFOX_DATA_DIR"] = isolation
         os.environ["DRIFOX_NO_CODEBUDDY_REFRESH"] = "1"
-        os.environ["QT_QPA_PLATFORM"] = "windows"
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
         import psutil
         from loguru import logger
         from PyQt5.QtCore import QCoreApplication, QEvent

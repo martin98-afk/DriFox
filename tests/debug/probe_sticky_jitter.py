@@ -15,7 +15,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtGui import QStandardItem, QStandardItemModel
 from PyQt5.QtWidgets import QAbstractItemView, QApplication, QTreeView, QVBoxLayout, QWidget
 
-_QAPP = QApplication.instance() or QApplication(sys.argv)
+_QAPP = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 _PLUGIN_UI = Path(__file__).resolve().parents[2] / "plugins" / "file-tree" / "ui"
 
 

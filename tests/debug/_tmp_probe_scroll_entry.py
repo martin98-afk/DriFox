@@ -7,7 +7,7 @@ import traceback
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
-app = QApplication.instance() or QApplication([])
+app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
 
 class SpyArea(QScrollArea):

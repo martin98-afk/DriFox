@@ -22,7 +22,7 @@ from PyQt5.QtCore import QCoreApplication, Qt  # noqa: E402
 QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
-app = QApplication.instance() or QApplication(sys.argv)
+app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
 from app.core.store.serde import deserialize  # noqa: E402
 from app.widgets.render import RenderCtx, render_message  # noqa: E402

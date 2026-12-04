@@ -21,7 +21,7 @@ from PyQt5.QtGui import QMouseEvent, QWheelEvent  # noqa: E402
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
-app = QApplication.instance() or QApplication([])
+app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
 from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 

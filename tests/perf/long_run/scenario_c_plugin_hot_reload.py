@@ -211,7 +211,7 @@ def run_plugin_hot_reload_scenario(
 if __name__ == "__main__":
     from PyQt5.QtWidgets import QApplication
 
-    _app = QApplication.instance() or QApplication(sys.argv)
+    _app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
     duration = 30.0
     if env_full_mode():

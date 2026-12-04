@@ -4,7 +4,7 @@
 
 与 probe_wheel_armed.py 的差别：外层滚动区、卡片、viewer 全部走真实类，
 宿主链真实存在（_route_wheel_to_chat_area 沿父链找 _parent 才拿得到），
-滚轮走 user32.SendInput（真实 OS 事件，不经 Python 直调）。
+滚轮走 Qt 事件队列定向投递。
 
 场景：
   W1 未点击正文 → 外层滚动（基线）
@@ -12,7 +12,6 @@
   W3 点击正文 + 灌内层可滚标志 → 外层不滚（折叠框体感，作对照）
 """
 
-import ctypes
 import os
 import sys
 import time
@@ -21,12 +20,17 @@ from unittest.mock import MagicMock
 os.environ["DRIFOX_NO_CODEBUDDY_REFRESH"] = "1"
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+if __package__:
+    from ._wheel_events import send_wheel
+else:
+    from _wheel_events import send_wheel
+
 from PyQt5.QtCore import QEvent, QObject, QPoint, Qt  # noqa: E402
 from PyQt5.QtGui import QMouseEvent  # noqa: E402
 from PyQt5.QtWidgets import QApplication, QVBoxLayout, QWidget  # noqa: E402
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
-app = QApplication.instance() or QApplication([])
+app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
 from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 
@@ -37,28 +41,6 @@ except Exception:  # noqa: BLE001
 
 from app.main_widget import OpenAIChatToolWindow  # noqa: E402
 from app.widgets.message_card import MessageCard  # noqa: E402
-
-user32 = ctypes.windll.user32
-
-
-class MOUSEINPUT(ctypes.Structure):
-    _fields_ = [("dx", ctypes.c_long), ("dy", ctypes.c_long),
-                ("mouseData", ctypes.c_ulong), ("dwFlags", ctypes.c_ulong),
-                ("time", ctypes.c_ulong), ("dwExtraInfo", ctypes.c_void_p)]
-
-
-class INPUT(ctypes.Structure):
-    class _U(ctypes.Union):
-        _fields_ = [("mi", MOUSEINPUT), ("pad", ctypes.c_byte * 32)]
-    _anonymous_ = ("u",)
-    _fields_ = [("type", ctypes.c_ulong), ("u", _U)]
-
-
-def send_wheel(dy):
-    inputs = (INPUT * 1)()
-    inputs[0].type = 0
-    inputs[0].mi = MOUSEINPUT(0, 0, ctypes.c_ulong(dy & 0xFFFFFFFF), 0x0800, 0, None)
-    user32.SendInput(1, inputs, ctypes.sizeof(INPUT))
 
 
 def pump(ms):
@@ -169,7 +151,7 @@ def click_delegate(view):
     ev = QMouseEvent(QEvent.MouseButtonPress, QPoint(50, 50), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
     QApplication.sendEvent(fp, ev)
     pump(80)
-    # 完整点击：无 release 时 Blink 保持鼠标捕获，后续 SendInput 滚轮路由失真
+    # 完整点击：无 release 时 Blink 保持鼠标捕获，后续 Qt 滚轮事件 滚轮路由失真
     ev2 = QMouseEvent(QEvent.MouseButtonRelease, QPoint(50, 50), Qt.LeftButton, Qt.NoButton, Qt.NoModifier)
     QApplication.sendEvent(fp, ev2)
     pump(80)
@@ -198,7 +180,7 @@ def run_case(tag, armed, force_inner=None, ticks=5):
     tl = view.mapToGlobal(view.rect().topLeft())
     br = view.mapToGlobal(view.rect().bottomRight())
     cx, cy = (tl.x() + br.x()) // 2, (tl.y() + br.y()) // 2
-    user32.SetCursorPos(ctypes.c_int(cx), ctypes.c_int(cy))
+
     pump(400)
     w = QApplication.widgetAt(cx, cy)
     print(f"鼠标({cx},{cy}) 命中 = {w.metaObject().className() if w else None}")
@@ -207,7 +189,7 @@ def run_case(tag, armed, force_inner=None, ticks=5):
     moved = 0
     for i in range(ticks):
         v0 = vbar.value()
-        send_wheel(-120)
+        send_wheel(view, -120)
         pump(450)
         m = vbar.value() != v0
         moved += m

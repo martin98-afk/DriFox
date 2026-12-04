@@ -62,7 +62,7 @@ def probe(viewer, label, cb=None):
 
 
 def main():
-    app = QApplication(sys.argv)
+    app = QApplication([*sys.argv, "-platform", "offscreen"])
     init_shared_web_profile()
     viewer = CodeWebViewer(light=True)
     # 模拟真实卡片：高度被 MAX_HEIGHT/窗口钳制 —— 固定视口高 700px，

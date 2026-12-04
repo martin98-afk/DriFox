@@ -56,7 +56,7 @@ def _ensure_qapp() -> QApplication:
     """确保 QApplication 单例存在（PyQt5 必要）。"""
     app = QApplication.instance()
     if app is None:
-        app = QApplication(sys.argv)
+        app = QApplication([*sys.argv, "-platform", "offscreen"])
     return app  # type: ignore[return-value]
 
 

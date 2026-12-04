@@ -19,7 +19,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_ROOT))
 os.environ.setdefault("DRIFOX_DATA_DIR", str(_ROOT / ".drifox-test"))
 # 用真 windows 平台：offscreen 下 QWebEngineProfile 初始化直接 0xC0000005
-os.environ.pop("QT_QPA_PLATFORM", None)
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
 # 注意：不设 DRIFOX_QT_RENDERER（那会强制纯 Qt 通道绕开 v2，与真机路径不符）
 # v2 默认开，无需显式设；对照时传 DRIFOX_RENDER_V2=0
 
@@ -33,7 +33,7 @@ from app.utils.render_env import apply_render_env, default_config_path  # noqa: 
 
 apply_render_env(default_config_path())
 
-app = QApplication.instance() or QApplication(sys.argv)
+app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
 # CodeWebViewer 依赖共享 Profile（main.py 延迟启动里同款调用）
 from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402

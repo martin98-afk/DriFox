@@ -48,7 +48,7 @@ import os
 import sys
 import time
 
-os.environ["QT_QPA_PLATFORM"] = "windows"  # 真窗平台，禁 offscreen（offscreen 渲染不可信）
+os.environ["QT_QPA_PLATFORM"] = "offscreen"  # 真窗平台，禁 offscreen（offscreen 渲染不可信）
 os.environ["DRIFOX_NO_CODEBUDDY_REFRESH"] = "1"
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -59,7 +59,7 @@ from PyQt5.QtGui import QWheelEvent  # noqa: E402
 from PyQt5.QtWidgets import QApplication, QFrame, QVBoxLayout, QWidget  # noqa: E402
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)  # WebEngine/qfluentwidgets 要求，须在创建前
-app = QApplication.instance() or QApplication([])
+app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
 from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 from app.utils.diff_viewer import _load_html_to_webview  # noqa: E402

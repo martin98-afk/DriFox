@@ -54,7 +54,7 @@ class _FakeCard:
 
 
 def _ensure_qapp():
-    return QApplication.instance() or QApplication(sys.argv)
+    return QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
 
 def _make_viewer(blocks, streaming=True, compact=True):

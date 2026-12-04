@@ -22,7 +22,7 @@ if _RS.get("share_gl_contexts", True):
 
 from PyQt5.QtWidgets import QApplication
 
-app = QApplication.instance() or QApplication([])
+app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 print("step3: QApplication ok", flush=True)
 
 SKIP_WE = os.environ.get("PROBE_SKIP_WEBENGINE") == "1"

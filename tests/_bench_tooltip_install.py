@@ -20,7 +20,7 @@ os.environ["DRIFOX_DATA_DIR"] = os.path.join(os.path.dirname(os.path.abspath(__f
 from PyQt5.QtCore import QObject, QTimer
 from PyQt5.QtWidgets import QApplication, QPushButton, QWidget
 
-app = QApplication.instance() or QApplication([])
+app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
 N = 210  # 与新建标签页实测控件量一致
 

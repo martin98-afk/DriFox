@@ -8,11 +8,15 @@
   D 点击后(armed) + body 溢出 + 快滚自愈 → 连续 3 tick 后外层接手
 """
 
-import ctypes
 import sys
 import time
 
 sys.stdout.reconfigure(encoding="utf-8")
+
+if __package__:
+    from ._wheel_events import send_wheel
+else:
+    from _wheel_events import send_wheel
 
 from PyQt5.QtCore import QEvent, QObject, QPoint, Qt
 from PyQt5.QtGui import QMouseEvent
@@ -21,29 +25,8 @@ from PyQt5.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
 from app.core.infra.webengine_profile import init_shared_web_profile
 from app.widgets.card_viewers import CodeWebViewer
 
-app = QApplication([])
+app = QApplication(["probe", "-platform", "offscreen"])
 init_shared_web_profile()
-user32 = ctypes.windll.user32
-
-
-class MOUSEINPUT(ctypes.Structure):
-    _fields_ = [("dx", ctypes.c_long), ("dy", ctypes.c_long),
-                ("mouseData", ctypes.c_ulong), ("dwFlags", ctypes.c_ulong),
-                ("time", ctypes.c_ulong), ("dwExtraInfo", ctypes.c_void_p)]
-
-
-class INPUT(ctypes.Structure):
-    class _U(ctypes.Union):
-        _fields_ = [("mi", MOUSEINPUT), ("pad", ctypes.c_byte * 32)]
-    _anonymous_ = ("u",)
-    _fields_ = [("type", ctypes.c_ulong), ("u", _U)]
-
-
-def send_wheel(dy):
-    inputs = (INPUT * 1)()
-    inputs[0].type = 0
-    inputs[0].mi = MOUSEINPUT(0, 0, ctypes.c_ulong(dy & 0xFFFFFFFF), 0x0800, 0, None)
-    user32.SendInput(1, inputs, ctypes.sizeof(INPUT))
 
 
 class DummyHost:
@@ -126,7 +109,7 @@ def run_case(tag, body_max_h, armed, dys=None, cx=380, cy=420, force_geom=None):
     if armed:
         ok = click_delegate(view)
         print(f"点击正文 → armed={view._wheel_inner_armed} (sent={ok})")
-    user32.SetCursorPos(ctypes.c_int(cx), ctypes.c_int(cy))
+
     pump(300)
     vbar = area.verticalScrollBar()
     print(f"外层range {vbar.minimum()}..{vbar.maximum()} card.wheelEvent命中基数={card._wheel_hits}")
@@ -150,7 +133,7 @@ def run_case(tag, body_max_h, armed, dys=None, cx=380, cy=420, force_geom=None):
     for i, dy in enumerate(dys or [-120] * 5):
         v0 = vbar.value()
         trace.clear()
-        send_wheel(dy)
+        send_wheel(view, dy)
         pump(400)
         m = vbar.value() != v0
         moved += m

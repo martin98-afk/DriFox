@@ -18,7 +18,7 @@ from PyQt5.QtCore import QCoreApplication, QEventLoop, Qt, QTimer
 from PyQt5.QtWidgets import QApplication, QWidget, QSplitter
 
 QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
-app = QApplication(["repro"])
+app = QApplication(["repro", "-platform", "offscreen"])
 
 from app.widgets.cards.card_container import CardContainer, ContainerType  # noqa: E402
 

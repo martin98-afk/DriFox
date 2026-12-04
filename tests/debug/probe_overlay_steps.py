@@ -17,7 +17,7 @@ def main():
     from PyQt5.QtWidgets import QApplication, QWidget
     from app.widgets.video_overlay_layer import VideoOverlayLayer
 
-    app = QApplication(sys.argv)
+    app = QApplication([*sys.argv, "-platform", "offscreen"])
     layer = VideoOverlayLayer()
     layer.resize(100, 100)
     layer._boost = QColor(255, 255, 255)

@@ -13,7 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5.QtWidgets import QApplication
 
-app = QApplication(sys.argv)
+app = QApplication([*sys.argv, "-platform", "offscreen"])
 
 from app.widgets.workspace_tree import KIND_PROJECT, KIND_WORKTREE, WorkspaceTree
 from app.widgets.workspace_tree import TreeNodeSpec

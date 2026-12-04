@@ -16,14 +16,14 @@ _ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_ROOT))
 os.environ.setdefault("DRIFOX_DATA_DIR", str(_ROOT / ".drifox-test"))
 os.environ["DRIFOX_NO_CODEBUDDY_REFRESH"] = "1"
-os.environ.pop("QT_QPA_PLATFORM", None)
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 from PyQt5.QtCore import Qt  # noqa: E402
 from PyQt5.QtTest import QTest  # noqa: E402
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
-app = QApplication.instance() or QApplication(sys.argv)
+app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
 from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 from app.plugins.managers.plugin_config_store import PluginConfigStore  # noqa: E402

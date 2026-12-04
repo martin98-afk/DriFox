@@ -17,7 +17,7 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_ROOT))
 os.environ.setdefault("DRIFOX_DATA_DIR", str(_ROOT / ".drifox-test"))
-os.environ.pop("QT_QPA_PLATFORM", None)
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 from PyQt5.QtCore import QCoreApplication, QEventLoop, Qt, QTimer  # noqa: E402
 
@@ -28,7 +28,7 @@ from app.utils.render_env import apply_render_env, default_config_path  # noqa: 
 
 apply_render_env(default_config_path())
 
-app = QApplication.instance() or QApplication(sys.argv)
+app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
 from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 

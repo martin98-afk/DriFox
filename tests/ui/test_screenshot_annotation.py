@@ -4,7 +4,6 @@ import pytest
 from PyQt5.QtCore import QMimeData, QPointF, Qt, QTimer
 from PyQt5.QtGui import QImage
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QToolButton
 
 from app.widgets.bottom_input_area import AttachmentChip
 from app.widgets.image_lightbox import ImageLightbox
@@ -19,6 +18,8 @@ def test_pasted_screenshot_chip_to_annotated_attachment(ui_app, qtbot, monkeypat
     mime = QMimeData()
     mime.setImageData(image)
     edit = window.input_area
+    window._clear_attachments()
+    edit.clear()
     edit.insertPlainText("请看这里 ")
     edit.insertFromMimeData(mime)
     (source,) = window._attachments
@@ -27,13 +28,13 @@ def test_pasted_screenshot_chip_to_annotated_attachment(ui_app, qtbot, monkeypat
     def edit_dialog(dialog):
         def mark_and_apply():
             dialog.annotations.toggle.click()
-            arrow = next(b for b in dialog.findChildren(QToolButton) if b.text() == "箭头")
+            arrow = dialog.annotations.tool_buttons["arrow"]
             arrow.click()
             start = (dialog.origin + QPointF(60, 60) * dialog.scale).toPoint()
             end = (dialog.origin + QPointF(140, 60) * dialog.scale).toPoint()
             QTest.mousePress(dialog, Qt.LeftButton, pos=start)
             QTest.mouseRelease(dialog, Qt.LeftButton, pos=end)
-            apply = next(b for b in dialog.findChildren(QToolButton) if b.text() == "应用到输入框")
+            apply = dialog.annotations.apply_button
             apply.click()
 
         QTimer.singleShot(0, mark_and_apply)
@@ -42,7 +43,7 @@ def test_pasted_screenshot_chip_to_annotated_attachment(ui_app, qtbot, monkeypat
 
     monkeypatch.setattr(ImageLightbox, "exec_", edit_dialog)
     chip = window._attach_container.findChild(AttachmentChip)
-    chip.imagePreviewRequested.emit(source)
+    QTest.mouseClick(chip, Qt.LeftButton)
     qtbot.waitUntil(lambda: window._attachments != [source], timeout=5000)
     (edited,) = window._attachments
     assert window._attach_container.findChild(AttachmentChip).filepath == edited

@@ -771,7 +771,9 @@ def main():
             return
         _activate_window(win)
 
-    _guard = SingleInstanceGuard("Drifox")
+    # 离屏进程的 IPC 名称独立，避免把用户正在使用的窗口唤到前台。
+    instance_name = f"Drifox-offscreen-{os.getpid()}" if app.platformName() == "offscreen" else "Drifox"
+    _guard = SingleInstanceGuard(instance_name)
     # 开关关闭时不取锁，允许多实例并行（改动重启生效）
     if Settings.get_instance().enable_single_instance.value and not _guard.try_lock():
         _guard.request_show_window()

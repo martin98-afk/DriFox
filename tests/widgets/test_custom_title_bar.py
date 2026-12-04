@@ -491,13 +491,14 @@ def test_titlebar_scrim_ignores_invalid_token(qtbot, container, monkeypatch):
     assert c.red() > 240
 
 def test_titlebar_scrim_painted_in_sidebar_pages_mode(qtbot, container, monkeypatch):
-    """主窗口雾层按平台分流：mac 画，win/linux 不画
+    """主窗口雾层按平台分流：mac 只铺内容区段，win/linux 不画
 
     雾层的职责是给叠在壁纸上的标题栏文字抬对比度。mac 主窗的标题栏铺满
-    整宽，交通灯、侧栏开关都在里面，必须画；win/linux 主窗的标题栏被
+    整宽，但左段（侧栏上沿）只有系统交通灯和折叠钮：整宽铺雾会在侧栏卡片
+    顶部压出一条比卡片更暗的色带（深色主题实测侧栏顶 (33,31,29) vs 其下
+    (60,48,38)），所以只从内容区左缘起画。win/linux 主窗的标题栏被
     ``_sync_window_controls_geometry`` 收成右上角按钮窄条（30+36×3），里面
-    没有任何文字，再铺一层深渐变只会在按钮区留一块比周围更暗的色带
-    （深色主题实测按钮区 (24,30,30) vs 同级左外侧 (55,68,58)）。
+    没有任何文字，整条不画。
     """
     import app.widgets.custom_title_bar as ctb_mod
 
@@ -508,21 +509,37 @@ def test_titlebar_scrim_painted_in_sidebar_pages_mode(qtbot, container, monkeypa
             pass
 
         def fillRect(self, rect, brush):
-            fills.append((rect.width(), rect.height(), len(brush.stops())))
+            fills.append((rect.x(), rect.y(), rect.width(), rect.height(), len(brush.stops())))
 
         def end(self):
             pass
 
     monkeypatch.setattr(ctb_mod, "QPainter", _FakePainter)
 
-    # mac 主窗：标题栏铺满整宽，必须画（防「页签移侧栏后整体关掉雾层」的回归）
+    # mac 主窗：尚未关联宿主 #tabFrame 时不铺雾（首帧不得在侧栏顶留黑带）
     mac_tb = CustomTitleBar(container, sidebar_pages=True)
     qtbot.addWidget(mac_tb)
     mac_tb._is_mac = True
     mac_tb.resize(800, CustomTitleBar.HEIGHT)
     mac_tb.paintEvent(None)
-    assert fills and fills[0][:2] == (800, CustomTitleBar.HEIGHT)
-    assert fills[0][2] == len(CustomTitleBar.SCRIM_ALPHA_STOPS)
+    assert fills == []
+
+    # mac 主窗：绑定内容区外框后，雾层从侧栏右缘起画，右侧底衬不变
+    btn = mac_tb._sidebar_btn
+    btn.setGeometry(66, 4, 34, 30)
+    frame = QWidget(container)
+    frame.setGeometry(0, 0, 240, 600)
+    container._tab_frame = frame
+    mac_tb.paintEvent(None)
+    assert fills and fills[0][:4] == (240, 0, 800 - 240, CustomTitleBar.HEIGHT)
+    assert fills[0][4] == len(CustomTitleBar.SCRIM_ALPHA_STOPS)
+
+    # 侧栏收起：内容区左缘(50)退到折叠钮(66~100)左侧，雾层须让过按钮，
+    # 否则钮周围留一块暗底（1204 折叠态实拍）
+    fills.clear()
+    frame.setGeometry(0, 0, 50, 600)
+    mac_tb.paintEvent(None)
+    assert fills and fills[0][:2] == (108, 0)
 
     # win/linux 主窗：按钮窄条无文字，不画
     fills.clear()

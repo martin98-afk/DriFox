@@ -134,7 +134,7 @@ def run(qapp, rounds=300, seed0=0):
 
 
 if __name__ == "__main__":
-    qapp = QApplication.instance() or QApplication(sys.argv)
+    qapp = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
     n = int(sys.argv[1]) if len(sys.argv) > 1 else 300
     s = int(sys.argv[2]) if len(sys.argv) > 2 else 0
     run(qapp, rounds=n, seed0=s)

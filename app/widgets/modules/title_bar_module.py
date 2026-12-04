@@ -405,7 +405,7 @@ class TitleBarModule(UIModule):
             color: {Colors.TEXT_PRIMARY};
             {font_size_css(15)}
             font-weight: bold;
-            padding: 6px 4px;
+            padding: 0px 4px;
             border-radius: 10px;
             background-color: transparent;
             {font_css}
@@ -414,7 +414,7 @@ class TitleBarModule(UIModule):
             color: {Colors.TEXT_PRIMARY};
             {font_size_css(15)}
             font-weight: bold;
-            padding: 6px 4px;
+            padding: 0px 4px;
             border-radius: 10px;
             background-color: transparent;
             border: none;

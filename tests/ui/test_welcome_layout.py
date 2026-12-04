@@ -25,6 +25,7 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
     owner = "test-welcome-layout"
     registry.register_welcome_tab(owner, "long-page", "长页", lambda ctx: "<p>插件正文</p>" * 200)
     monkeypatch.setattr(window, "_first_run_enabled", False)
+    monkeypatch.setattr(window, "_update_branch", lambda: None)
     monkeypatch.setattr(
         window.history_manager,
         "get_projects",
@@ -89,8 +90,7 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
             qtbot.waitUntil(lambda: card.geometry() == window.chat_layout.contentsRect())
             assert card.viewer.mapTo(window.chat_scroll_area, QPoint()).y() == 0
             assert window._session_bar.isHidden()
-            if QApplication.platformName() != "offscreen":
-                assert card.viewer.height() >= card.height() - card._welcome_tab_host.height() - 32
+            qtbot.waitUntil(lambda: card.viewer.height() >= card.height() - card._welcome_tab_host.height() - 32)
             assert card._welcome_tab_host.isVisible()
             assert card._welcome_tab_host.y() >= card._viewer_container.geometry().bottom()
             assert card.height() <= viewport.height()

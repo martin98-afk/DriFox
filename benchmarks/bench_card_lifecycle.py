@@ -25,7 +25,7 @@ def run(rounds: int, card_count: int, native_delete: bool) -> None:
     isolation = tempfile.TemporaryDirectory(prefix="drifox_card_lifecycle_")
     os.environ["DRIFOX_DATA_DIR"] = isolation.name
     os.environ["DRIFOX_NO_CODEBUDDY_REFRESH"] = "1"
-    os.environ["QT_QPA_PLATFORM"] = "windows"
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
     import psutil
     from loguru import logger

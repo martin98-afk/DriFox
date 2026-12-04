@@ -28,7 +28,7 @@ from PyQt5.QtCore import QCoreApplication, Qt  # noqa: E402
 QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
-app = QApplication.instance() or QApplication(sys.argv)
+app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
 from app.core.conversation.message_content import ensure_content_blocks, make_tool_result_block  # noqa: E402
 from app.core.store.serde import deserialize  # noqa: E402

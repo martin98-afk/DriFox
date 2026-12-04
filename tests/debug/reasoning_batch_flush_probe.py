@@ -30,7 +30,7 @@ from PyQt5.QtCore import QCoreApplication, Qt  # noqa: E402
 QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
-_app = QApplication.instance() or QApplication(sys.argv)
+_app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
 
 class Ev:

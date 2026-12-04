@@ -1169,6 +1169,8 @@ class CustomTitleBar(TitleBarBase):
         self.setMouseTracking(True)
         self._sidebar_hovered = False
         self._workbench_hovered = False
+        # mac 主窗：宿主内容区外框（#tabFrame），雾层左缘随其 resize 同步
+        self._scrim_frame = None
 
 
         # ── 中央区：tab 容器 ──
@@ -1379,6 +1381,9 @@ class CustomTitleBar(TitleBarBase):
                 self._emit_workbench_hover(False)
             elif t == QEvent.MouseMove:
                 self._sync_action_hover()
+        elif obj is self._scrim_frame:
+            if t == QEvent.Resize:
+                self.update()
         return super().eventFilter(obj, event)
 
     # ── 布局 ──
@@ -1689,6 +1694,9 @@ class CustomTitleBar(TitleBarBase):
             panel.layout().insertWidget(1, self._tab_container)
         self._sidebar_btn.show()
         self._tab_container.setVisible(bool(self._tabs))
+        if self._is_mac:
+            # 宿主 #tabFrame 在 mount 之后才创建，延迟一拍再绑雾层左缘
+            QTimer.singleShot(0, self._refresh_scrim_bounds)
 
     def _ensure_brand_row(self, panel) -> QWidget:
         """侧栏首行显示品牌；macOS 的开关独立固定在原生交通灯旁。"""
@@ -2044,6 +2052,9 @@ class CustomTitleBar(TitleBarBase):
         super().paintEvent(e)
         if not self._scrim_needed():
             return
+        rect = self._scrim_rect()
+        if rect.isEmpty():
+            return
         base = self._scrim_base_color()
         grad = QLinearGradient(0, 0, 0, self.height())
         for pos, factor in self.SCRIM_ALPHA_STOPS:
@@ -2051,8 +2062,62 @@ class CustomTitleBar(TitleBarBase):
             c.setAlphaF(min(1.0, base.alphaF() * factor))
             grad.setColorAt(pos, c)
         painter = QPainter(self)
-        painter.fillRect(self.rect(), grad)
+        painter.fillRect(rect, grad)
         painter.end()
+
+    def _scrim_rect(self) -> QRect:
+        """雾化层的覆盖范围（标题栏本地坐标）。
+
+        mac 主窗的标题栏铺满整宽，但左段（交通灯、折叠钮）没有任何需要底衬
+        的文字；整宽铺雾会在侧栏顶部压出一条比卡片更暗的色带（深色主题实测
+        侧栏顶 (33,31,29) vs 其下 (60,48,38)）。雾层改从内容区左缘起画；
+        侧栏收起时内容区左缘退到折叠钮左侧（钮在 66~100），还须让过按钮，
+        否则钮周围留一块暗底。
+        """
+        rect = self.rect()
+        if not (self._is_mac and self.sidebar_pages):
+            return rect
+        self._bind_scrim_frame()
+        frame = self._scrim_frame
+        if frame is None:
+            return QRect()
+        try:
+            left = self.mapFromGlobal(
+                QPoint(frame.mapToGlobal(QPoint(frame.width(), 0)).x(), 0)
+            ).x()
+            btn = self._sidebar_btn
+            if btn is not None and not btn.isHidden():
+                # 侧栏收起时会话标题行也从折叠钮右侧起排（TitleBarModule
+                # _sync_top_pad），雾层对齐同一左缘（+8 同其安全距）
+                left = max(
+                    left,
+                    self.mapFromGlobal(
+                        QPoint(btn.mapToGlobal(QPoint(btn.width(), 0)).x(), 0)
+                    ).x()
+                    + 8,
+                )
+        except RuntimeError:
+            return QRect()
+        return rect.adjusted(max(0, min(left, rect.width())), 0, 0, 0)
+
+    def _bind_scrim_frame(self) -> None:
+        """绑定宿主 #tabFrame 的 resize：侧栏开合会改其右缘，雾层须跟着重绘。"""
+        if not (self._is_mac and self.sidebar_pages):
+            return
+        frame = getattr(self.window(), "_tab_frame", None)
+        if frame is None or frame is self._scrim_frame:
+            return
+        if self._scrim_frame is not None:
+            try:
+                self._scrim_frame.removeEventFilter(self)
+            except RuntimeError:
+                pass
+        frame.installEventFilter(self)
+        self._scrim_frame = frame
+
+    def _refresh_scrim_bounds(self) -> None:
+        self._bind_scrim_frame()
+        self.update()
 
     def refresh_style(self) -> None:
         """主题切换后刷新样式（Colors.refresh() 由调用方先执行）"""

@@ -22,8 +22,8 @@ from datetime import datetime
 from typing import Any, Callable, List, Optional, Tuple
 
 from loguru import logger
-from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtGui import QPainter, QPixmap
+from PyQt5.QtCore import QEvent, Qt, pyqtSignal
+from PyQt5.QtGui import QFontMetrics, QPainter, QPixmap
 from PyQt5.QtWidgets import QApplication, QHBoxLayout, QLabel, QLineEdit, QWidget
 
 from app.utils.design_tokens import Colors, font_size_css
@@ -2332,6 +2332,16 @@ class TitleEditWidget(QWidget):
     returnPressed = pyqtSignal()
     editingFinished = pyqtSignal()
 
+    #: 高度下限。28px = 窗口按钮图标中线所在带（标题栏 38 高时按钮图标
+    #: 中线在 18~19），Windows 上标题行中线要与按钮组同带（2026-12-03）。
+    #: 只作下限：QSS 字号（15 + 字号档 delta）与大行高字族会把行高顶到 28
+    #: 以上，钉死高度就把文字上下裁掉（2026-12-04 截图反馈「标题文字上下
+    #: 有超出可视区的小边缘」——高 28 减 QSS 垂直 padding 12 后只剩 16px
+    #: 可用，21px 字的行高 24 必然溢出）。实际高度按行高 + 上下呼吸算。
+    MIN_HEIGHT = 28
+    #: 文字上下呼吸（QSS 垂直 padding 已归 0，由控件高度承担）
+    TITLE_VPAD = 4
+
     def __init__(self, text: str = "", parent=None):
         super().__init__(parent)
         self._full_text = text
@@ -2356,11 +2366,26 @@ class TitleEditWidget(QWidget):
         self._layout.addWidget(self._edit)
 
         self.setReadOnly(True)  # 默认显示模式
-        # 28px = 窗口按钮图标中线所在带：标题栏 38 高时 min/max/close 图标中线
-        # 在 18~19；标题行同步收到 28 并把 chatFrame 顶边距归零后，会话条图标
-        # 中线也落在 18~19，两排控件才在同一视觉带上（2026-12-03 截图反馈
-        # 「更多按钮没跟着上移」）。高度是几何契约的一部分，不要单独放大。
-        self.setFixedHeight(28)
+        self._label.installEventFilter(self)
+        self._edit.installEventFilter(self)
+        self._sync_height()
+
+    # ── 高度自适应 ──
+    def _sync_height(self) -> None:
+        """按标签实际字体行高设定高度（不低于 MIN_HEIGHT）。
+
+        字体来自 QSS `font-size`（15 + 字号档 delta），字族来自 ui_font_family；
+        行高只有样式落地后才拿得到，故 setStyleSheet 与 FontChange 都触发重算。
+        """
+        fm = QFontMetrics(self._label.font())
+        height = max(self.MIN_HEIGHT, fm.height() + 2 * self.TITLE_VPAD)
+        if self.minimumHeight() != height or self.maximumHeight() != height:
+            self.setFixedHeight(height)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.FontChange and obj in (self._label, self._edit):
+            self._sync_height()
+        return super().eventFilter(obj, event)
 
     # ── 对外兼容 API ──
 
@@ -2421,6 +2446,8 @@ class TitleEditWidget(QWidget):
 
         self._label_style_cache = label_part or style_sheet
         self._edit_style_cache = edit_part
+        # QSS 字号决定行高：样式落地后重算高度，否则固定高度会把字裁在上下边
+        self._sync_height()
 
     # ── 事件处理 ──
 

@@ -85,8 +85,9 @@ def _run_once(label: str, use_shim: bool, pyc_off: bool, timeout_s: int = 180) -
 
     _wait_clean()
     t0 = time.perf_counter()
+    env["QT_QPA_PLATFORM"] = "offscreen"
     proc = subprocess.Popen(
-        [exe, str(PROJECT_ROOT / "main.py")],
+        [exe, "-m", "tests._desktop_isolation", str(PROJECT_ROOT / "main.py")],
         cwd=str(PROJECT_ROOT),
         env=env,
         stdout=subprocess.DEVNULL,

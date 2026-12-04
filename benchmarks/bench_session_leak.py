@@ -24,6 +24,7 @@ import sys
 # 不创建任何顶层窗口则不弹窗（bench_startup 同策略）。
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bench_common as bc  # noqa: E402
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import tracemalloc  # noqa: E402
 

@@ -19,7 +19,7 @@ from PyQt5.QtCore import QEvent, QPoint, Qt
 from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
 
-app = QApplication(sys.argv)
+app = QApplication([*sys.argv, "-platform", "offscreen"])
 
 from app.widgets.message_card import MessageCard  # noqa: E402
 

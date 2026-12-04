@@ -81,7 +81,7 @@ def print_row(label, r):
 
 
 def main():
-    app = QApplication(sys.argv)
+    app = QApplication([*sys.argv, "-platform", "offscreen"])
     init_shared_web_profile()
     viewer = CodeWebViewer(light=True)
     viewer.resize(620, 700)

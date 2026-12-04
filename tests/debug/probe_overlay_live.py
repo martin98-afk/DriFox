@@ -11,7 +11,7 @@ OUT = r"D:/work/DriFox/.drifox/screenshots/overlay_live_repro.png"
 
 
 def main():
-    app = QApplication(sys.argv)
+    app = QApplication([*sys.argv, "-platform", "offscreen"])
     host = QWidget()
     host.resize(1200, 700)
     host.setStyleSheet("background-color: #F5EFE4;")
