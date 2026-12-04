@@ -3276,6 +3276,30 @@ class CodeWebViewer(QWebEngineView):
                         gap: 12px;
                     }}
                 }}
+                @media (max-width: 720px) {{
+                    .welcome-page .welcome-sessions-head {{
+                        align-items: flex-start;
+                        flex-wrap: wrap;
+                        row-gap: 10px;
+                    }}
+                    .welcome-page .welcome-sessions-tools {{
+                        width: 100%;
+                        margin-left: 0;
+                        justify-content: space-between;
+                        gap: 10px;
+                    }}
+                    .welcome-page .welcome-session-list {{
+                        grid-template-columns: minmax(0, 1fr);
+                        grid-template-rows: none;
+                        grid-auto-flow: row;
+                    }}
+                    .welcome-page .welcome-hero.context-tag {{
+                        padding: 14px;
+                    }}
+                    .welcome-page .welcome-hero-meta-lead {{
+                        max-width: 55%;
+                    }}
+                }}
                 /* body 滚动轨道常驻但视觉隐形（覆盖全局 6px 滚动条样式的 track 底色） */
                 body::-webkit-scrollbar-track {{
                     background: transparent;
@@ -3822,6 +3846,11 @@ class CodeWebViewer(QWebEngineView):
                     background: var(--row-hover);
                     border-color: var(--border);
                 }}
+                #welcome-sort-recent:focus-visible ~ .welcome-sessions-head .welcome-seg-item[for="welcome-sort-recent"],
+                #welcome-sort-top:focus-visible ~ .welcome-sessions-head .welcome-seg-item[for="welcome-sort-top"] {{
+                    outline: 2px solid var(--accent);
+                    outline-offset: 2px;
+                }}
                 /* 查看全部：纯文字链接，不再是胶囊 */
                 .welcome-sessions-more.context-tag {{
                     display: inline-flex;
@@ -3881,6 +3910,12 @@ class CodeWebViewer(QWebEngineView):
                     border-color: var(--accent-border-weak);
                     transform: translateY(-1px);
                     box-shadow: 0 6px 18px var(--accent-glow);
+                }}
+                .welcome-session-card.context-tag:focus-visible,
+                .welcome-hero.context-tag:focus-visible,
+                .welcome-sessions-more.context-tag:focus-visible {{
+                    outline: 2px solid var(--accent);
+                    outline-offset: 3px;
                 }}
                 .welcome-session-icon {{
                     flex: 0 0 auto;
@@ -4038,9 +4073,9 @@ class CodeWebViewer(QWebEngineView):
 
                 .cm-collapsible {{
                     overflow: hidden;
-                    transform: translateZ(0);
-                    backface-visibility: hidden;
-                    contain: layout style;
+                    /* 每个工具块都创建 GPU layer 会让长工具序列占用大量显存，
+                       这里用布局/绘制隔离替代逐块合成层，展开大结果更稳定。 */
+                    contain: layout paint style;
                 }}
                 .cm-collapsible__summary {{
                     width: 100%;
@@ -4279,9 +4314,14 @@ class CodeWebViewer(QWebEngineView):
                     border: none;
                     border-radius: 6px;
                     box-shadow: none;
+                    contain: layout paint;
                 }}
                 .tool-block[data-expanded="true"] {{
                     border: none;
+                }}
+                .tool-block[data-tool-success="false"] {{
+                    border-left: 2px solid var(--danger);
+                    border-radius: 0 7px 7px 0;
                 }}
                 .tool-block__summary {{
                     padding: 5px 10px;
@@ -4299,7 +4339,92 @@ class CodeWebViewer(QWebEngineView):
                     background: {"rgba(15, 23, 42, 0.03)" if _is_light_diff else "rgba(255, 255, 255, 0.035)"};
                 }}
                 .tool-expanded-content {{
-                    padding: 0;
+                    padding: 0 0 2px;
+                    contain: content;
+                    overflow: hidden;
+                }}
+                .tool-body-heading {{
+                    display: flex;
+                    align-items: center;
+                    gap: 8px;
+                    min-height: 26px;
+                    padding: 5px 12px 3px;
+                    color: var(--text-muted);
+                    font-size: {small_font_size}px;
+                    font-weight: 600;
+                    letter-spacing: 0.02em;
+                    text-transform: uppercase;
+                }}
+                .tool-body-heading::before {{
+                    content: '';
+                    width: 3px;
+                    height: 14px;
+                    border-radius: 999px;
+                    background: var(--accent);
+                    opacity: 0.7;
+                }}
+                .tool-body-heading__detail {{
+                    color: var(--text-muted);
+                    font-size: 0.92em;
+                    font-weight: 500;
+                    letter-spacing: 0;
+                    text-transform: none;
+                    font-variant-numeric: tabular-nums;
+                }}
+                .tool-state-pill,
+                .tool-content-pill {{
+                    display: inline-flex;
+                    align-items: center;
+                    flex: 0 0 auto;
+                    min-height: 18px;
+                    box-sizing: border-box;
+                    padding: 1px 7px;
+                    border: 1px solid var(--border);
+                    border-radius: 999px;
+                    color: var(--text-muted);
+                    background: var(--panel-soft);
+                    font-size: 10px;
+                    font-weight: 600;
+                    line-height: 1.4;
+                    white-space: nowrap;
+                    font-variant-numeric: tabular-nums;
+                }}
+                .tool-state-pill--success {{
+                    color: var(--success);
+                    border-color: var(--success);
+                    background: var(--panel-soft);
+                }}
+                .tool-state-pill--error {{
+                    color: var(--danger);
+                    border-color: var(--danger);
+                    background: var(--panel-soft);
+                }}
+                .tool-state-pill--running {{
+                    color: var(--accent-warm);
+                    border-color: var(--accent-warm);
+                    background: var(--panel-soft);
+                }}
+                .tool-content-pill--diff {{
+                    color: var(--accent);
+                }}
+                .tool-content-pill--chart {{
+                    color: var(--accent-warm);
+                }}
+                .tool-content-pill--result {{
+                    color: var(--text-secondary);
+                }}
+                @media (prefers-reduced-motion: reduce) {{
+                    .cm-collapsible__body,
+                    .cm-collapsible__chevron,
+                    .tool-block__summary,
+                    #tool-content {{
+                        transition-duration: 1ms !important;
+                    }}
+                    #tool-content > .tool-block:not([data-tool-call-id]):not([data-restored]),
+                    #tool-content > .think-block:not([data-restored]),
+                    #tool-content > .think-streaming:not([data-restored]) {{
+                        animation: none !important;
+                    }}
                 }}
                 /* 展开后的内容区补一层浅底：标题行保持透明，只让真正展开出来的
                    参数表/diff/结果与正文有底色区分（原先全透明，内容与正文混在一起）。 */
@@ -4925,6 +5050,10 @@ class CodeWebViewer(QWebEngineView):
                 #tool-separator:hover {{
                     background: var(--row-hover);
                     color: var(--text);
+                }}
+                #tool-separator:focus-visible {{
+                    outline: 2px solid var(--accent);
+                    outline-offset: 2px;
                 }}
                 /* 计项药丸：与标题拆成独立 span，计数变化不再改写标题字符串
                    （旧实现把「· N 项」拼进标题 textContent，1→10 项时整行重新量宽）。
@@ -7682,6 +7811,18 @@ class CodeWebViewer(QWebEngineView):
                     }}
                     return null;
                 }}
+                document.addEventListener('keydown', e => {{
+                    if (e.key !== 'Enter' && e.key !== ' ') return;
+                    const sep = e.target.closest ? e.target.closest('#tool-separator') : null;
+                    if (sep) {{
+                        _toggleToolSection(sep, e);
+                        return;
+                    }}
+                    const tag = _closestTag(e.target, 'context-tag');
+                    if (!tag || !tag.matches('.welcome-session-card, .welcome-hero, .welcome-sessions-more')) return;
+                    e.preventDefault();
+                    tag.click();
+                }});
                 document.addEventListener('click', e => {{
                     const sep = e.target.closest('#tool-separator');
                     if (sep) {{

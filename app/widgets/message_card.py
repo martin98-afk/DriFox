@@ -7222,13 +7222,15 @@ def _render_sessions_body(
         title = escape(s.get("title") or "未命名会话")
         sid = escape(s.get("session_id") or "")
         rel = escape(format_relative_time(s.get("last_time") or ""))
+        message_count = max(0, int(s.get("message_count") or 0))
+        meta = " · ".join(value for value in (rel, f"{message_count} 条消息" if message_count else "") if value)
         return (
-            f'<div class="context-tag welcome-session-card" data-type="session" '
+            f'<div class="context-tag welcome-session-card" role="button" tabindex="0" data-type="session" '
             f'data-session-id="{sid}" data-action="session">'
             f'<span class="welcome-session-icon">{history_glyph}</span>'
             f'<span class="welcome-session-body">'
             f'<span class="welcome-session-title">{title}</span>'
-            f'<span class="welcome-session-meta">{rel}</span>'
+            f'<span class="welcome-session-meta">{meta}</span>'
             f"</span>"
             f'<span class="welcome-session-chevron">{chevron_glyph}</span>'
             f"</div>"
@@ -7248,6 +7250,7 @@ def _render_sessions_body(
     if hero is not None:
         hero_title = escape(hero.get("title") or "未命名会话")
         hero_rel = escape(format_relative_time(hero.get("last_time") or ""))
+        hero_message_count = max(0, int(hero.get("message_count") or 0))
         # 元信息首位：用户最后一条消息预览（无预览的老会话回退项目名，避免空一段）
         hero_preview = " ".join(str(hero.get("preview") or "").split())
         if len(hero_preview) > 60:
@@ -7262,8 +7265,11 @@ def _render_sessions_body(
             meta.append('<span class="welcome-hero-meta-sep">·</span>')
         if hero_rel:
             meta.append(f'<span class="welcome-hero-meta-time">{hero_rel}</span>')
+        if hero_message_count:
+            meta.append('<span class="welcome-hero-meta-sep">·</span>')
+            meta.append(f'<span class="welcome-hero-meta-count">{hero_message_count} 条消息</span>')
         hero_html = (
-            '<div class="context-tag welcome-hero" data-type="session" '
+            '<div class="context-tag welcome-hero" role="button" tabindex="0" data-type="session" '
             f'data-session-id="{escape(hero.get("session_id") or "")}" data-action="session">'
             '<div class="welcome-hero-kicker">上次会话</div>'
             '<div class="welcome-hero-main">'
@@ -7289,17 +7295,17 @@ def _render_sessions_body(
         sessions_html = (
             '<div class="welcome-sessions">'
             '<input class="welcome-sort-input" type="radio" name="welcome-sort" '
-            'id="welcome-sort-recent" checked>'
+            'id="welcome-sort-recent" aria-label="按最近活动排序" checked>'
             '<input class="welcome-sort-input" type="radio" name="welcome-sort" '
-            'id="welcome-sort-top">'
+            'id="welcome-sort-top" aria-label="按活跃度排序">'
             '<div class="welcome-sessions-head">'
             '<div class="welcome-sessions-title">会话记录</div>'
             '<div class="welcome-sessions-tools">'
-            '<div class="welcome-seg">'
+            '<div class="welcome-seg" role="group" aria-label="会话排序">'
             '<label class="welcome-seg-item" for="welcome-sort-recent">最近</label>'
             '<label class="welcome-seg-item" for="welcome-sort-top">最活跃</label>'
             "</div>"
-            '<span class="context-tag welcome-sessions-more" '
+            '<span class="context-tag welcome-sessions-more" role="button" tabindex="0" '
             'data-type="workbench_history" data-content="">查看全部'
             '<span class="welcome-sessions-more-chevron">›</span></span>'
             "</div>"
