@@ -309,9 +309,7 @@ _SYNC_WIDTH_BATCH = 8
 _QUOTA_UNLOAD_BUDGET_S = 0.006
 _SCROLL_RENDER_BUDGET_S = 0.004
 
-# 懒渲染批次高度估算的单卡上限（逻辑像素）：与 CodeWebViewer 单边纹理上限
-# 同量级。长文本按字符数外推可达数万 px，占位必须钳住，否则容器被撑爆、
-# 重建时锚定补偿把视口拽走。
+# 自适应高度的历史卡没有固定正文上限，限制冷加载时按字符数推算的占位。
 _MAX_ESTIMATED_CARD_H = 16384
 
 # [PERF] 卡片恢复（set_resize_preview_mode(False) → viewer.show()）按时间预算分批。
@@ -3088,9 +3086,9 @@ class OpenAIChatToolWindow(ToolWindow):
             if self.backend and self.backend.session_store:
                 deleted = self.backend.session_store.clear_old_subagent_tasks(14)
                 if deleted > 0:
-                    logger.info(f"[Cleanup] 已清理 {deleted} 条子智能体日志（保留14天）")
+                    logger.info(f"[Cleanup] 已清理 {deleted} 条子代理日志（保留14天）")
         except Exception as e:
-            logger.warning(f"[Cleanup] 子智能体日志清理异常: {e}")
+            logger.warning(f"[Cleanup] 子代理日志清理异常: {e}")
 
     def _safe_timer_call(self, func):
         """安全执行 QTimer.singleShot 回调，在 widget 已销毁时自动跳过
@@ -3589,7 +3587,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 self.chat_scroll_area.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
                 self.chat_scroll_area.setStyleSheet(CHAT_SCROLL_STYLE)
                 self.chat_scroll_area.setWidgetResizable(True)
-                self.chat_scroll_area.setViewportMargins(2, 2, 10, 2)
+                self.chat_scroll_area.setViewportMargins(2, 0, 10, 2)
                 self.chat_scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
                 self.chat_container = QWidget()
@@ -3599,7 +3597,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 self.chat_container.setAcceptDrops(True)
                 self.chat_container.installEventFilter(self)
                 self.chat_layout = ChatMessageLayout(self.chat_container, self.chat_scroll_area)
-                self.chat_layout.setContentsMargins(6, 6, 6, 6)
+                self.chat_layout.setContentsMargins(6, 8, 6, 6)
                 self.chat_layout.setSpacing(8)
                 self.chat_layout.setAlignment(Qt.AlignBottom)
                 self.chat_scroll_area.setWidget(self.chat_container)
@@ -5177,7 +5175,7 @@ class OpenAIChatToolWindow(ToolWindow):
         if not agent_name:
             InfoBar.warning(
                 "未指定角色",
-                "请使用 --join=<agent> 指定子智能体角色",
+                "请使用 --join=<agent> 指定子代理角色",
                 parent=TabManagerWindow.get_instance() or self.window(),
                 duration=3000,
                 position=InfoBarPosition.BOTTOM,
@@ -7187,7 +7185,7 @@ class OpenAIChatToolWindow(ToolWindow):
         if not sub_agent_mgr:
             InfoBar.error(
                 "未就绪",
-                "子智能体插件未加载",
+                "子代理插件未加载",
                 parent=TabManagerWindow.get_instance() or self.window(),
                 position=InfoBarPosition.BOTTOM,
             )
@@ -7210,7 +7208,7 @@ class OpenAIChatToolWindow(ToolWindow):
             # 400 MissingSessionID（manager._current_session_id 无写入方，不能靠它）
             session_id=self._current_session_id or "",
         )
-        logger.info(f"[BuiltinCommands] 触发子智能体任务: agent={agent_name}, task={task_description[:50]}...")
+        logger.info(f"[BuiltinCommands] 触发子代理任务: agent={agent_name}, task={task_description[:50]}...")
 
     def _subagent_service(self):
         """窗口级子智能体服务（system-subagent 插件注入；未加载返回 None）。
@@ -7223,7 +7221,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
             return get_window_services().get("subagent", str(getattr(self, "_window_id", "") or ""))
         except Exception as e:  # noqa: BLE001 - 插件表不可用按未加载处理
-            logger.debug(f"[MainWidget] 子智能体服务不可用: {e}")
+            logger.debug(f"[MainWidget] 子代理服务不可用: {e}")
             return None
 
     def _resolve_drifted_provider_config(self, old_info: dict) -> str:
@@ -11767,7 +11765,7 @@ class OpenAIChatToolWindow(ToolWindow):
                     color: {Colors.TEXT_PRIMARY};
                     {font_size_css(15)}
                     font-weight: bold;
-                    padding: 6px 4px;
+                    padding: 0px 4px;
                     border-radius: 10px;
                     background-color: transparent;
                     {font_css}
@@ -11779,7 +11777,7 @@ class OpenAIChatToolWindow(ToolWindow):
                     color: {Colors.TEXT_PRIMARY};
                     {font_size_css(15)}
                     font-weight: bold;
-                    padding: 6px 4px;
+                    padding: 0px 4px;
                     border-radius: 10px;
                     background-color: transparent;
                     border: none;
@@ -13479,29 +13477,39 @@ class OpenAIChatToolWindow(ToolWindow):
             return 2
 
     def _estimate_batch_height(self, batch) -> int:
-        """[T-011 §3] 估算一个批次在布局中的高度（刻意偏大 15%，避免偏小导致
-        总高不足、滚动条范围缩水）。口径 = 卡高 + 槽内间距，与占位/还原一致。"""
+        """估算历史批次对应的一张卡片，给估高留出 15% 余量。"""
         try:
             from app.utils.design_tokens import get_ui_font_size, scale_font_size
+            from app.widgets.card_render_core import _should_use_qt_renderer
+            from app.widgets.card_viewers import CodeWebViewer, PlainTextViewer
 
-            viewport_w = max(320, int(self.chat_scroll_area.viewport().width()) - 40)
+            viewport = self.chat_scroll_area.viewport()
+            viewport_w = max(320, viewport.width() - 40) if viewport is not None else 320
             px = max(8, int(scale_font_size(get_ui_font_size())))
             cols = max(8, viewport_w // px)
-            total = 0
+            first = batch[0] if batch and isinstance(batch[0], dict) else {}
+            overhead = 150
+            body_cap = CodeWebViewer.MAX_HEIGHT
+            if first.get("role") == "user":
+                body_cap = PlainTextViewer.MAX_HEIGHT
+                if first.get("_image_attachments"):
+                    overhead += MessageCard.IMAGE_STRIP_MIN_HEIGHT
+
+            # 同一批的助手回复与工具结果只渲染一张卡，共用正文上限和页脚。
+            body = 0
             for msg in batch or []:
                 content = msg.get("content", "") if isinstance(msg, dict) else ""
-                # 多模态块只按可见文字估高，内嵌图片的 base64 长度与显示高度无关。
                 text = content if isinstance(content, str) else content_to_text(content)
                 lines = sum(max(1, -(-len(seg) // cols)) for seg in text.split("\n"))
-                total += 150 + lines * int(px * 1.65)
-                if isinstance(msg, dict) and msg.get("role") == "user" and msg.get("_image_attachments"):
-                    total += MessageCard.IMAGE_STRIP_MIN_HEIGHT
-            # 单卡高度上限与 CodeWebViewer 单边纹理上限同量级：长文本线性外推
-            # （几万行）必须钳住，否则占位会把容器撑到数万 px，重建时视口被拽。
-            total = min(total, _MAX_ESTIMATED_CARD_H * max(1, len(batch or [])))
-            return int(total * 1.15) + self._batch_slot_gap(len(batch or []))
+                body += lines * int(px * 1.65)
+                if body >= body_cap:
+                    # 纯 Qt 长回复按内容展开，只对可能超过网页上限的单条回复检查渲染通道。
+                    if len(batch) == 1 and first.get("role") == "assistant" and _should_use_qt_renderer(content):
+                        body_cap = _MAX_ESTIMATED_CARD_H
+                    break
+            return min(int((overhead + body) * 1.15), overhead + body_cap)
         except Exception:  # noqa: BLE001 - 估算失败退回保守值
-            return 600 * max(1, len(batch or [])) + self._batch_slot_gap(len(batch or []))
+            return 600
 
     def _has_more_history_batches(self) -> bool:
         return self._visible_batch_start > 0
@@ -15988,9 +15996,9 @@ class OpenAIChatToolWindow(ToolWindow):
         # get_history_list(merge_team=True) 的语义对齐：团队会话不进入推荐列表。
         history_list = [s for s in history_list if not (s.get("team_run_id") or "").strip()]
 
-        # 最近会话（按时间排序，取前6；欢迎卡片首屏 2×2 + 折叠区「展开更多」）
+        # 最近会话（按时间排序，取前 7：hero 展示最新一条，列表需再从 hero 之后取 6 条铺满 3×2 网格）
         recent_sessions = []
-        for session in history_list[:6]:
+        for session in history_list[:7]:
             recent_sessions.append(
                 {
                     "title": session.get("title"),
@@ -15998,11 +16006,13 @@ class OpenAIChatToolWindow(ToolWindow):
                     "session_id": session.get("session_id"),
                     "message_count": session.get("message_count", 0),
                     "created_at": session.get("created_at") or session.get("saved_at") or "",
+                    # hero 元信息首行：用户最后一条消息预览（DB preview 列，零反序列化）
+                    "preview": session.get("preview") or "",
                 }
             )
 
-        # 最多消息的会话（取前6，双列 3 行）
-        top_sessions = heapq.nlargest(6, history_list, key=lambda x: x.get("message_count", 0))
+        # 最多消息的会话（取前 7：同一会话可能被 hero 占用，剔除后仍足 3×2）
+        top_sessions = heapq.nlargest(7, history_list, key=lambda x: x.get("message_count", 0))
         top_by_count = []
         for session in top_sessions:
             top_by_count.append(
@@ -16012,6 +16022,7 @@ class OpenAIChatToolWindow(ToolWindow):
                     "session_id": session.get("session_id"),
                     "message_count": session.get("message_count", 0),
                     "created_at": session.get("created_at") or session.get("saved_at") or "",
+                    "preview": session.get("preview") or "",
                 }
             )
         return recent_sessions, top_by_count
@@ -20485,7 +20496,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 position=InfoBarPosition.BOTTOM,
             )
 
-    def _on_open_file_requested(self, path: str):
+    def _on_open_file_requested(self, path: str, tool_call_id: str = ""):
         """工具完成框里的文件地址点击：按会话 workdir 解析后交给系统程序打开
 
         工具参数里的 path 可能是相对路径（工具执行时以 workdir 为基准解析），
@@ -20495,6 +20506,10 @@ class OpenAIChatToolWindow(ToolWindow):
         ★ 交系统程序之前先问插件接管方（``registry.try_open_local_file``）：
           文件树等插件可把可预览的文件（代码 / md / json / 图片）直接开在自己的
           预览页里，不跳出应用。无人接管（或接管失败）时行为与改动前完全一致。
+
+        ★ 带 tool_call_id（编辑类工具的路径链接）时顺带取出该次调用的 unified
+          diff 一起投递：接管方可据此跳到变更行并渲染差异。diff 取不到（历史消息
+          已被清理 / 非编辑类工具）就只带 call_id，不影响打开本身。
         """
         raw = (path or "").strip()
         if not raw:
@@ -20519,11 +20534,15 @@ class OpenAIChatToolWindow(ToolWindow):
                     parent=TabManagerWindow.get_instance() or self.window(),
                 )
                 return
+            call_id = (tool_call_id or "").strip()
+            meta = {"tool_call_id": call_id} if call_id else None
+            if call_id:
+                meta["diff"] = self._resolve_tool_diff_text(call_id)
             # 插件接管优先（内部已保证单插件异常不影响降级）
             try:
                 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
-                if UIPluginRegistry.get_instance().try_open_local_file(str(target)):
+                if UIPluginRegistry.get_instance().try_open_local_file(str(target), meta):
                     return
             except Exception as e:
                 logger.debug(f"[MainWidget] 插件接管打开失败，回退系统程序: {e}")
@@ -20538,6 +20557,57 @@ class OpenAIChatToolWindow(ToolWindow):
                 duration=3000,
                 parent=TabManagerWindow.get_instance() or self.window(),
             )
+
+    def _resolve_tool_diff_text(self, tool_call_id: str) -> str:
+        """按 tool_call_id 取该次工具调用的 unified diff 文本（取不到返回空串）
+
+        两级取值与 ``_on_tool_diff_requested`` 同源：优先会话消息里 tool 条目
+        内嵌的 ``diff``（工具结果自带 unified diff，随消息落库），缺失时用
+        file_recorder 的备份重新生成。全部失败返回空串——调用方按「无差异」
+        处理，打开本身不受影响。
+        """
+        if not tool_call_id:
+            return ""
+        try:
+            session = self.session_manager.get_current_session() if self.session_manager else None
+        except Exception:
+            session = None
+        if session is None:
+            return ""
+        for msg in getattr(session, "messages", None) or []:
+            if not isinstance(msg, dict) or msg.get("role") != "tool":
+                continue
+            if msg.get("tool_call_id") != tool_call_id:
+                continue
+            diff = msg.get("diff")
+            if isinstance(diff, str) and diff.strip():
+                return diff
+            break
+        # 消息里没有内嵌 diff：按备份重新生成（备份缺失 / 读失败都返回空串）
+        try:
+            import difflib
+
+            if not (self.backend and self.backend.tool_executor and self.backend.file_recorder):
+                return ""
+            operations = self.backend.file_recorder.get_operations_for_preview(
+                session_id=session.session_id, call_id=tool_call_id
+            )
+            ok, backup_path, operation = get_first_file_operation(operations)
+            if not ok:
+                return ""
+            old_content, new_content, _backup = read_backup_files(backup_path)
+            return "\n".join(
+                difflib.unified_diff(
+                    str(old_content or "").splitlines(),
+                    str(new_content or "").splitlines(),
+                    fromfile=str((operation or {}).get("file_path") or ""),
+                    tofile=str((operation or {}).get("file_path") or ""),
+                    lineterm="",
+                )
+            )
+        except Exception as e:
+            logger.debug(f"[MainWidget] 取工具差异文本失败（按无差异处理）: {e}")
+            return ""
 
     def _on_tool_diff_requested(self, tool_call_id: str):
         """
@@ -20822,7 +20892,7 @@ class OpenAIChatToolWindow(ToolWindow):
                         InfoBar.info(
                             "会话级差异",
                             "卡片级未精确匹配到文件操作，已展示整个会话的差异汇总。\n"
-                            "提示：团队/子智能体场景 call_id 可能不匹配，可点击工具运行框查看单工具差异。",
+                            "提示：团队/子代理场景 call_id 可能不匹配，可点击工具运行框查看单工具差异。",
                             duration=5000,
                             parent=TabManagerWindow.get_instance() or self.window(),
                             position=InfoBarPosition.BOTTOM,
@@ -21228,7 +21298,7 @@ class OpenAIChatToolWindow(ToolWindow):
             )
 
             # InfoBar 提示也带上截断信息，避免用户误以为审查了完整 diff
-            success_msg = f"code-reviewer 子智能体正在审查 {len(file_summaries)} 个文件"
+            success_msg = f"code-reviewer 子代理正在审查 {len(file_summaries)} 个文件"
             if truncated:
                 success_msg += f"（diff 已截断至 {MAX_DIFF_CHARS // 1000}KB）"
             InfoBar.success(
@@ -21240,7 +21310,7 @@ class OpenAIChatToolWindow(ToolWindow):
             )
 
         except Exception as e:
-            logger.error(f"[LLMChatter] 触发 review 子智能体失败: {e}")
+            logger.error(f"[LLMChatter] 触发 review 子代理失败: {e}")
             InfoBar.error(
                 "Review 失败",
                 str(e),
@@ -21300,6 +21370,10 @@ class OpenAIChatToolWindow(ToolWindow):
                 self.insertResponse.emit(code)
             elif action == "create":
                 self.createResponse.emit(code)
+            elif action == "quote":
+                area = getattr(self, "input_area", None)
+                if area is not None:
+                    area.insert_quote(code)
             elif action == "copy":
                 from PyQt5.QtWidgets import QApplication
 
@@ -22149,30 +22223,36 @@ class OpenAIChatToolWindow(ToolWindow):
         if prev_range is not None and _mx < prev_range[1]:
             try:
                 bar_now = self.chat_scroll_area.verticalScrollBar()
-                over = bar_now.value() - _mx
+                if bar_now is None:
+                    return
+                value = bar_now.value()
             except RuntimeError:
-                over = 0
-            if over > 0:
-                # 内容收缩（卡片矮化/占位回收）会让 maximum 落到 value 以下，Qt 把
-                # value 钳到新上界 = 视口直接被拽到最后一条消息（用户报障：
-                # 「底部往上滚几下又置回底部」）。非跟随态先把被收缩的高度垫到
-                # 容器最小高度上（视觉上只是把卡内原本的空白挪到列表尾部），
-                # 视口保持不动；滚到底/发消息/切会话时由 _release_viewport_hold
-                # 收回收。
-                # 仅处理「单卡级」收缩量：窗口 / 分栏重排会让整列卡片重测高，
-                # 总量可达数千 px，那类收缩保位反而会留下大片死白。
+                return
+            over = value - _mx
+            wheel_up = self.__dict__.get("_history_wheel_up", False)
+            if over > 0 or (over == 0 and wheel_up):
                 try:
-                    viewport_h = int(self.chat_scroll_area.viewport().height())
+                    viewport = self.chat_scroll_area.viewport()
+                    viewport_h = viewport.height() if viewport is not None else 0
                 except (AttributeError, RuntimeError):
                     viewport_h = 0
                 follow = self._should_follow_bottom()
-                # 贴底态不垫高：钳到新上界正是「继续看最新内容」的期望，
-                # 垫高只会把收缩量变成列表尾部的死白（用户报障：卡片高度
-                # 变化后底部留一大片空白，要滚轮往下才刷掉）。非贴底态
-                # （上滚阅读）才需要保位，避免视口被拽回底部。
-                hold = over <= max(600, viewport_h) and not follow
-                if hold:
-                    self._hold_viewport_on_shrink(over, bar_now.value())
+                # Qt 即将把越界的旧 value 钳到新底。用户刚上滚、又没有卡片锚点时，
+                # 按收缩前的距底距离落位。其余阅读场景沿用小幅收缩垫高。
+                gap = prev_range[1] - value
+                keep_gap = (
+                    wheel_up
+                    and not self.__dict__.get("_viewport_reading_anchor")
+                    and not self.__dict__.get("_thumb_dragging")
+                    and self.__dict__.get("_jump_token") is None
+                    and 0 < gap <= _mx - _mn
+                )
+                hold = not keep_gap and 0 < over <= max(600, viewport_h) and not follow
+                if keep_gap:
+                    with self._programmatic_scroll():
+                        bar_now.setValue(_mx - gap)
+                elif hold:
+                    self._hold_viewport_on_shrink(over, value)
                 elif (
                     follow
                     and not self.__dict__.get("_thumb_dragging")
@@ -22181,7 +22261,7 @@ class OpenAIChatToolWindow(ToolWindow):
                     self._release_viewport_hold()
                 logger.warning(
                     f"[scroll-yank] 上界收缩 max {prev_range[1]}→{_mx} "
-                    f"钳位 {over}px hold={hold} "
+                    f"越界 {over}px hold={hold} keep_gap={bool(keep_gap)} gap={gap}px "
                     f"follow={follow} "
                     f"away={self.__dict__.get('_user_intentionally_away_from_bottom')} "
                     f"depth={self.__dict__.get('_programmatic_scroll_depth')}"
@@ -22468,6 +22548,21 @@ class OpenAIChatToolWindow(ToolWindow):
             # session_id 直接就是 content
             session_id = content.strip()
             self._switch_to_session_by_id(session_id)
+        elif action == "session_ref":
+            try:
+                reference = json.loads(content)
+            except Exception:
+                logger.warning("[welcome] 会话引用数据无效")
+                return
+            if isinstance(reference, dict) and reference.get("session_id"):
+                self._on_session_selected(
+                    {
+                        "session_id": str(reference["session_id"]),
+                        "name": str(reference.get("title") or "历史会话"),
+                    }
+                )
+        elif action == "welcome_search":
+            self._search_welcome_sessions(content)
         elif action == "workbench_history":
             # 欢迎卡片「全部」快捷按钮：直开右侧工作台并跳转「历史会话」页签
             self._open_workbench_history()
@@ -22482,6 +22577,45 @@ class OpenAIChatToolWindow(ToolWindow):
                 {"window_id": self._window_id, "main_widget": self},
             )
         # 注：mode 切换由 MessageCard.welcomeModeChanged（PyQt 层）触发，不走 contextActionRequested
+
+    def _search_welcome_sessions(self, query: str) -> None:
+        """在当前项目会话中搜索标题、预览与项目名并更新欢迎卡片。"""
+        card = self._welcome_card_cache.get(self._window_id)
+        if card is None:
+            return
+        query = str(query or "").strip()
+        if not query:
+            recent, top = self._collect_welcome_sessions()
+            card.refresh_welcome_data(recent, top, search_query="")
+            return
+
+        terms = query.casefold().split()
+        sessions = []
+        for session in self._welcome_history_list():
+            if (session.get("team_run_id") or "").strip():
+                continue
+            searchable = " ".join(
+                str(session.get(field) or "") for field in ("title", "preview", "project")
+            ).casefold()
+            if all(term in searchable for term in terms):
+                sessions.append(session)
+
+        def _welcome_entry(session: dict) -> dict:
+            return {
+                "title": session.get("title"),
+                "last_time": session.get("last_time"),
+                "session_id": session.get("session_id"),
+                "message_count": session.get("message_count", 0),
+                "created_at": session.get("created_at") or session.get("saved_at") or "",
+                "preview": session.get("preview") or "",
+            }
+
+        recent = [_welcome_entry(session) for session in sessions[:7]]
+        top = [
+            _welcome_entry(session)
+            for session in heapq.nlargest(7, sessions, key=lambda item: item.get("message_count", 0))
+        ]
+        card.refresh_welcome_data(recent, top, search_query=query)
 
     def _switch_to_session_by_id(self, session_id: str):
         """根据 session_id 切换到对应会话（始终从最新源加载，保证跨窗口数据一致）"""
@@ -22758,6 +22892,21 @@ class OpenAIChatToolWindow(ToolWindow):
                 # C++ 对象已被回收（窗口关闭竞态），忽略
                 pass
             widget.deleteLater()
+
+    def _on_paste_image_saved(self, path: str):
+        """粘贴图片后台落盘完成：给对应芯片补上缩略图。
+
+        增量重建只追加新芯片，不会重建已存在的芯片；而粘贴时芯片早于文件写完创建，
+        缩略图那时读不到，所以这里就地把占位图标换成实际内容。
+        """
+        target = os.path.normpath(path)
+        for index in range(self._attach_layout.count()):
+            item = self._attach_layout.itemAt(index)
+            chip = item.widget() if item else None
+            if isinstance(chip, AttachmentChip) and os.path.normpath(chip.filepath) == target:
+                chip.refresh_thumbnail()
+                break
+        self._rebuild_attachment_chips()
 
     def _render_attachment_chip(self, path: str):
         """按路径创建一个 chip 并接到附件栏末尾"""
@@ -27699,11 +27848,12 @@ class OpenAIChatToolWindow(ToolWindow):
             else:
                 logger.info(f"[MainWidget] 原始路径不存在，将使用默认路径: {original_root}")
 
-        # 与自动创建工作区使用同一根目录，包括显式隔离的测试实例。
+        # 与自动创建工作区使用同一根目录（含用户自定义默认项目目录），
+        # 包括显式隔离的测试实例。
         safe_name = re.sub(r'[<>:"/\\|?*]', "_", (project_name or "imported_project")[:40]).strip()
         if not safe_name:
             safe_name = "imported_project"
-        default_dir = get_default_workspaces_dir() / safe_name
+        default_dir = self._default_workspaces_dir() / safe_name
         logger.info(f"[MainWidget] 使用默认路径恢复: {default_dir}")
         return str(default_dir)
 
@@ -28022,6 +28172,9 @@ class OpenAIChatToolWindow(ToolWindow):
 
         非 ``.worktrees`` 形态的死路径（如另一台机器的 ``C:/Users/xxx``）无法
         推断归属，原样返回，由调用方走「无根目录 → 建临时工作目录」的既有路径。
+        但如果死路径就在默认工作区根目录内（``workspaces/<项目>``，常见于换机
+        同步或用户手动删了项目文件夹），则就地补建该目录：路径不变、项目定义
+        不被打断，文件树也不再报「项目目录不存在」。
         """
         if not workdir:
             return workdir
@@ -28036,6 +28189,16 @@ class OpenAIChatToolWindow(ToolWindow):
         if recovered == workdir:
             return workdir
         if not recovered:
+            # 默认工作区内的死路径（项目目录被外部删除/换机同步）→ 就地补建：
+            # 路径保持原值，用户的项目定义不被打断（文件树不再报「目录不存在」）。
+            # 其余形态（他机路径/未挂载盘）不猜，保持用户设置。
+            if self._is_under_default_workspaces(workdir):
+                try:
+                    os.makedirs(workdir, exist_ok=True)
+                    logger.info(f"[MainWidget] 项目目录已被外部删除，已自动重建: {workdir}")
+                    return workdir
+                except OSError as e:
+                    logger.warning(f"[MainWidget] 自动重建项目目录失败: {workdir}: {e}")
             return workdir
 
         # 回落到主树：同步实例缓存与持久层，避免下次启动又读到死路径
@@ -28137,13 +28300,42 @@ class OpenAIChatToolWindow(ToolWindow):
         except Exception as e:
             logger.warning(f"[MainWidget] 项目变更广播失败: {e}")
 
+    def _default_workspaces_dir(self) -> Path:
+        """默认工作区根目录（含「设置 → 通用 → 默认项目目录」的用户覆盖）"""
+        override = ""
+        # QObject 未初始化（__new__ 桩）时 getattr 会抛 RuntimeError 而非
+        # AttributeError，必须走 __dict__ 取值
+        cfg = self.__dict__.get("cfg")
+        if cfg is not None:
+            try:
+                override = str(cfg.default_workspaces_dir.value or "")
+            except Exception:
+                override = ""
+        return get_default_workspaces_dir(override)
+
+    def _is_under_default_workspaces(self, path: str) -> bool:
+        """路径是否位于默认工作区根目录下
+
+        判两处：当前生效根（可能是用户自定义）与内置默认根。后者覆盖「用户先
+        改了默认目录、旧项目还指在内置 workspaces 下」的场景。
+        """
+        if not path:
+            return False
+        try:
+            target = Path(os.path.expanduser(str(path))).absolute()
+            roots = {self._default_workspaces_dir(), get_default_workspaces_dir("")}
+            return any(target == root or root in target.parents for root in roots)
+        except (OSError, ValueError):
+            return False
+
     def _ensure_temp_workdir(self, project: str) -> str:
         """确保项目有临时工作目录
 
-        默认位于用户家目录下的 .drifox/workspaces；指定 DRIFOX_DATA_DIR 时随该实例隔离。
+        默认位于「设置 → 通用 → 默认项目目录」（内置默认 ~/.drifox/workspaces）；
+        指定 DRIFOX_DATA_DIR 时随该实例隔离。
         """
         try:
-            temp_dir = str(get_default_workspaces_dir() / project)
+            temp_dir = str(self._default_workspaces_dir() / project)
             os.makedirs(temp_dir, exist_ok=True)
             self._current_workdir[project] = temp_dir
 

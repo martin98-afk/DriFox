@@ -47,7 +47,24 @@ def get_app_data_dir() -> Path:
     return Path.home() / ".drifox"
 
 
-def get_default_workspaces_dir() -> Path:
-    """未指定项目根目录时，隔离实例使用自己的数据目录，普通实例沿用用户工作区。"""
+def get_default_workspaces_dir(override: str = "") -> Path:
+    """未指定项目根目录时的默认工作区根目录。
+
+    override 来自「设置 → 通用 → 默认项目目录」（空 = 内置默认）。
+    - DRIFOX_DATA_DIR 优先：测试/多实例隔离始终用自己的数据目录；
+    - override 指向的目录不存在时回退内置默认（不在这里建目录，也不信
+      另一台机器同步过来的盘符）；
+    - 本函数只解析，不创建目录，创建由调用方（_ensure_temp_workdir）负责。
+    """
     root = os.environ.get("DRIFOX_DATA_DIR")
-    return (Path(root).resolve() if root else Path.home() / ".drifox") / "workspaces"
+    if root:
+        return Path(root).resolve() / "workspaces"
+    candidate = (override or "").strip()
+    if candidate:
+        try:
+            path = Path(os.path.expanduser(candidate)).absolute()
+            if path.is_dir():
+                return path
+        except (OSError, ValueError):
+            pass
+    return Path.home() / ".drifox" / "workspaces"

@@ -33,8 +33,10 @@ def test_double_click_image_and_keep_normal_text_selection(qapp, tmp_path):
     assert len(requests) == 2
     chip = AttachmentChip(path)
     chip.imagePreviewRequested.connect(requests.append)
-    QTest.mouseDClick(chip, Qt.LeftButton)
+    QTest.mouseClick(chip, Qt.LeftButton)
     assert requests == [path] * 3
+    QTest.mouseDClick(chip, Qt.LeftButton)
+    assert requests == [path] * 3  # 单击已打开预览，双击不再重复触发
     edit.close()
 
 

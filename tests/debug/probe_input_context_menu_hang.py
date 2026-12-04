@@ -17,7 +17,7 @@ from PyQt5.QtCore import QPoint, Qt, QTimer
 from PyQt5.QtGui import QContextMenuEvent
 from PyQt5.QtWidgets import QApplication, QMenu
 
-app = QApplication.instance() or QApplication(sys.argv)
+app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
 from app.widgets.bottom_input_area import SendableTextEdit  # noqa: E402
 

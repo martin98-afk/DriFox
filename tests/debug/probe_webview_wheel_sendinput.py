@@ -7,11 +7,15 @@
   S3 S2 卡内 body 滚到底后继续滚：外层接手吗（chaining 断链）？
 """
 
-import ctypes
 import sys
 import time
 
 sys.stdout.reconfigure(encoding="utf-8")
+
+if __package__:
+    from ._wheel_events import send_wheel
+else:
+    from _wheel_events import send_wheel
 
 from PyQt5.QtCore import QObject, QEvent, Qt
 from PyQt5.QtWidgets import (QApplication, QLabel, QScrollArea, QVBoxLayout,
@@ -19,28 +23,7 @@ from PyQt5.QtWidgets import (QApplication, QLabel, QScrollArea, QVBoxLayout,
 
 from PyQt5.QtWebEngineWidgets import QWebEngineView  # noqa: E402
 
-app = QApplication([])
-user32 = ctypes.windll.user32
-
-
-class MOUSEINPUT(ctypes.Structure):
-    _fields_ = [("dx", ctypes.c_long), ("dy", ctypes.c_long),
-                ("mouseData", ctypes.c_ulong), ("dwFlags", ctypes.c_ulong),
-                ("time", ctypes.c_ulong), ("dwExtraInfo", ctypes.c_void_p)]
-
-
-class INPUT(ctypes.Structure):
-    class _U(ctypes.Union):
-        _fields_ = [("mi", MOUSEINPUT), ("pad", ctypes.c_byte * 32)]
-    _anonymous_ = ("u",)
-    _fields_ = [("type", ctypes.c_ulong), ("u", _U)]
-
-
-def send_wheel(dy):
-    inputs = (INPUT * 1)()
-    inputs[0].type = 0
-    inputs[0].mi = MOUSEINPUT(0, 0, ctypes.c_ulong(dy & 0xFFFFFFFF), 0x0800, 0, None)
-    user32.SendInput(1, inputs, ctypes.sizeof(INPUT))
+app = QApplication(["probe", "-platform", "offscreen"])
 
 
 class V(QWebEngineView):
@@ -118,7 +101,7 @@ def scenario(name, html, body_max_h, dys, activate_first=True):
         fp.installEventFilter(rf)
     view.installEventFilter(rf)
 
-    user32.SetCursorPos(ctypes.c_int(300), ctypes.c_int(450))  # 落在 view 上（filler 12行约 300px 高）
+
     pump(400)
 
     vbar = area.verticalScrollBar()
@@ -130,7 +113,7 @@ def scenario(name, html, body_max_h, dys, activate_first=True):
         v0 = vbar.value()
         n_view = len(view.log)
         filt_logs.clear()
-        send_wheel(dy)
+        send_wheel(view, dy)
         pump(300)
         v1 = vbar.value()
         called = len(view.log) > n_view

@@ -252,20 +252,33 @@ def _merge_preview(repo_root: str, branch: str) -> str:
 
 
 def _action_list(tool_ctx: dict, kwargs: dict) -> ToolResult:
-    repo_root, err = _resolve_main_repo(tool_ctx or {})
+    # path 兜底：会话 cwd 可能指向已删除的工作树（remove 后未切回），此时
+    # ctx.workdir 无效，工作树功能仍应由显式 path 可用。
+    base = str(kwargs.get("path") or "").strip()
+    repo_root, err = _resolve_main_repo(tool_ctx or {}, path=base)
     if err or repo_root is None:
         return ToolResult(False, error=err or "无法定位主仓库")
     info = GitWorktreeDetector.get_repo_info(repo_root)
     if info is None or not info.worktrees:
         return ToolResult(False, error=f"获取仓库信息失败: {repo_root}")
 
+    # 「当前会话」取最长前缀匹配：worktree 建在主仓库 .worktrees/ 下，
+    # 用 startswith(wt.path) 会同时命中主仓库，把 worktree 里的 cwd 误标到主仓库上。
     current_workdir = _norm((tool_ctx or {}).get("workdir") or "")
+    current_wt = None
+    if current_workdir:
+        longest = -1
+        for wt in info.worktrees:
+            p = _norm(wt.path)
+            if (current_workdir == p or current_workdir.startswith(p + os.sep)) and len(p) > longest:
+                longest = len(p)
+                current_wt = wt
     lines = []
     for wt in info.worktrees:
         tags = []
         if wt.is_main:
             tags.append("主仓库")
-        if current_workdir and current_workdir.startswith(_norm(wt.path)):
+        if current_wt is wt:
             tags.append("当前会话")
         desc = "" if wt.is_main else _read_worktree_description(wt.path)
         if desc:
@@ -597,7 +610,7 @@ _WORKTREE_MANAGE_SCHEMA = {
                 },
                 "path": {
                     "type": "string",
-                    "description": "remove/merge/switch 必填：工作树路径或主仓库路径(list 查)",
+                    "description": "工作树路径或主仓库路径；remove/merge/switch 必填，list 在会话工作目录失效时用它兜底定位仓库",
                 },
                 "branch_name": {"type": "string", "description": "create 必填：分支名(已存在则挂载)"},
                 "description": {

@@ -428,6 +428,7 @@ class CardManager:
                 return
             for cb in win_data["shown_callbacks"].get(card_id, []):
                 cb(card_id)
+            self._publish_card_visibility(card_id, window_id, True)
             return
 
         # ── Question 最高优先级：如果 question 已显示，其他非 question 卡片不能打断 ──
@@ -774,6 +775,8 @@ class CardManager:
                 if card_id in win_data["hidden_callbacks"]:
                     for cb in win_data["hidden_callbacks"][card_id]:
                         cb(card_id)
+                if container_type in DOCK_CONTAINER_TYPES:
+                    self._publish_card_visibility(card_id, window_id, False)
 
     def is_card_visible(self, card_id: str, window_id: str) -> bool:
         if window_id not in self._window_data:

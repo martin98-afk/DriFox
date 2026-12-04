@@ -12,7 +12,7 @@ from PyQt5.QtWidgets import QApplication, QLabel, QWidget
 
 
 def main() -> int:
-    app = QApplication(sys.argv)
+    app = QApplication([*sys.argv, "-platform", "offscreen"])
 
     # 真实配置（用户环境）
     from app.utils.config import Settings

@@ -747,17 +747,6 @@ def _tools_in(group_name: str) -> frozenset:
 
 
 def _current_workdir() -> Path:
-    """当前有效工作目录：BackgroundTaskManager 单例通道，回退 cwd"""
-    try:
-        from app.tools.bg_manager import BackgroundTaskManager
-
-        inst = BackgroundTaskManager._instance
-        if inst is not None:
-            wd = inst._effective_workdir()
-            if wd is not None:
-                return Path(wd)
-    except Exception:  # noqa: BLE001
-        pass
     return Path.cwd()
 
 
@@ -789,8 +778,7 @@ def sandbox_check_tool(
     - 其余 → allow
 
     workdir 显式传入时以此为准；未传时回退 `_current_workdir()`。
-    ⚠ 回退来源是 BackgroundTaskManager 单例里的全局 workdir（由每次工具调用刷新），
-    多窗口 / 主对话与子智能体并发时会串味（拿到"最后一次调用者"的 workdir）。
+    回退基准为进程当前目录。
     需要确定性基准的调用方应显式传 workdir。
     """
     cfg = cfg or SandboxConfig.get_instance()

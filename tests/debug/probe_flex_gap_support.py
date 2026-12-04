@@ -7,7 +7,7 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
-app = QApplication(sys.argv)
+app = QApplication([*sys.argv, "-platform", "offscreen"])
 
 from PyQt5.QtWebEngineWidgets import QWebEngineView
 

@@ -255,6 +255,44 @@ def test_force_rebuild_recreates_pages(panel):
     panel.sync_plugin_pages([_info("a", "A页", order_hint=0)], force=True)
     assert panel._plugin_widgets["a"] is not first
 
+def test_self_heal_rebuilds_only_broken_pages(qapp):
+    """★ 残缺 context 自愈只重建残缺页：完整页必须原样保留
+
+    回归背景：旧实现一旦检出坏页就销毁**全部**插件页，会连带吃掉别的页刚收到的
+    外部投递内容（如文件树页刚渲染的预览）—— 表现为「首击只打开文件树、再点一次
+    才预览」。这里断言：残缺页被重建，已拿到完整 context 的页实例不变。
+    """
+    class _CtxHost(QWidget):
+        def __init__(self):
+            super().__init__()
+            self.ctx = {}  # 启动期：无活跃会话窗口 → 插件页只拿到残缺 context
+
+        def _build_ui_context(self):
+            return dict(self.ctx)
+
+    host = _CtxHost()
+    host.resize(1200, 800)
+    host.show()
+    p = WorkbenchPanel(host)
+    p.show()
+    try:
+        tabs = [_info("a", "A页", order_hint=0), _info("b", "B页", order_hint=10)]
+        p.sync_plugin_pages(tabs)  # 两页都以残缺 context 挂载
+        a1, b1 = p._plugin_widgets["a"], p._plugin_widgets["b"]
+        assert p._page_context_incomplete(a1) and p._page_context_incomplete(b1)
+
+        # b 页已拿到完整 context（等价于「刚收到外部投递内容」的页），宿主此刻也能提供 backend
+        b1._context["backend"] = object()
+        host.ctx = {"backend": object()}
+        p.sync_plugin_pages(tabs)
+
+        assert p._plugin_widgets["a"] is not a1, "残缺页应被自愈重建"
+        assert p._plugin_widgets["b"] is b1, "完整页必须原样保留（外部投递内容不被吃掉）"
+    finally:
+        p.setParent(None)
+        p.deleteLater()
+        host.deleteLater()
+
 
 # ── 卡片页签（right 容器 UI 插件卡片） ──
 

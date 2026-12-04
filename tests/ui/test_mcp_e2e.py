@@ -21,8 +21,7 @@ import pytest
 
 pytestmark = [pytest.mark.ui]
 
-_PORT = 8791
-_BASE = f"http://127.0.0.1:{_PORT}"
+_BASE = ""
 
 
 def _rpc(method: str, params: dict | None = None, msg_id: int = 1, timeout: float = 15.0) -> dict:
@@ -46,11 +45,11 @@ def _call_tool(name: str, arguments: dict, msg_id: int = 1) -> dict:
     return json.loads(content)
 
 
-def _wait_port(timeout: float = 90.0) -> bool:
+def _wait_port(proc, port, timeout: float = 90.0) -> bool:
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while proc.poll() is None and time.monotonic() < deadline:
         try:
-            with socket.create_connection(("127.0.0.1", _PORT), timeout=1.0):
+            with socket.create_connection(("127.0.0.1", port), timeout=1.0):
                 return True
         except OSError:
             time.sleep(1.0)
@@ -60,31 +59,35 @@ def _wait_port(timeout: float = 90.0) -> bool:
 @pytest.fixture(scope="module")
 def dev_instance(tmp_path_factory):
     """启动隔离数据目录的 dev 实例（UI 测试服务开启），yield 后收尾。"""
+    global _BASE
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    _BASE = f"http://127.0.0.1:{port}"
     data_dir = tmp_path_factory.mktemp("drifox_mcp_e2e")
     env = dict(os.environ)
     env["DRIFOX_DATA_DIR"] = str(data_dir)
-    env["DRIFOX_UI_TEST_SERVER"] = f"127.0.0.1:{_PORT}"
-    env.pop("QT_QPA_PLATFORM", None)  # A 档：真实平台
+    env["DRIFOX_UI_TEST_SERVER"] = f"127.0.0.1:{port}"
+    root = Path(__file__).resolve().parents[2]
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(root), env.get("PYTHONPATH"))))
     proc = subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve().parents[2] / "main.py")],
+        [sys.executable, "-m", "tests._desktop_isolation", str(root / "main.py")],
         cwd=data_dir,
         env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     try:
-        assert _wait_port(), "dev 实例 90s 内未监听测试服务端口"
-    except AssertionError:
-        raise
-    yield proc
-    try:
-        urllib.request.urlopen(_BASE + "/shutdown", data=b"", timeout=10)
-    except Exception:
-        pass
-    try:
-        proc.wait(timeout=20)
-    except subprocess.TimeoutExpired:
-        proc.kill()
+        assert _wait_port(proc, port), "dev 实例未监听测试服务端口"
+        yield proc
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
 
 
 def test_mcp_e2e_full_chain(dev_instance, tmp_path):

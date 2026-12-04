@@ -31,7 +31,7 @@ import re
 import sys
 import time
 
-os.environ["QT_QPA_PLATFORM"] = "windows"
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
 _PROBE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(_PROBE_DIR))))
 sys.path.insert(0, _PROBE_DIR)

@@ -24,7 +24,7 @@ from PyQt5.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
 from app.core.infra.webengine_profile import init_shared_web_profile
 from app.widgets.card_viewers import CodeWebViewer
 
-app = QApplication([])
+app = QApplication(["probe", "-platform", "offscreen"])
 init_shared_web_profile()
 _KEEPALIVE = []
 

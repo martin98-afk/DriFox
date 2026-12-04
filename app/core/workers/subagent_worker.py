@@ -168,6 +168,7 @@ class SubAgentExecutor(QThread):
         super().__init__()
         self.task_id = task_id
         self.agent_name = agent_name
+        self.display_name = agent_name
         self.task_description = task_description
         self.llm_config = llm_config
         # perf(net): per-task 复用的 API client（None=未建）；任务结束由 run()
@@ -466,6 +467,7 @@ class SubAgentExecutor(QThread):
         return {
             "task_id": self.task_id,
             "agent_name": self.agent_name,
+            "display_name": self.display_name,
             "task_description": self.task_description,
             "tool_call_count": self._tool_call_count,
             "elapsed_seconds": elapsed,
@@ -582,8 +584,8 @@ class SubAgentExecutor(QThread):
                 messages = [*self.thread_history, messages[-1]]
                 self.thread_history = None
 
-            self._add_log("progress", f"开始执行子任务: {self.agent_name}")
-            self.progress_updated.emit(self.task_id, f"开始执行子任务: {self.agent_name}")
+            self._add_log("progress", f"开始执行子任务: {self.display_name}")
+            self.progress_updated.emit(self.task_id, f"开始执行子任务: {self.display_name}")
 
             # 执行异常不得伪装成结果字符串：那会让 _execution_error 保持为空，
             # 完成链据此判 success=True，会话卡显示绿色「✅ 执行结果」而正文是
@@ -879,7 +881,7 @@ class SubAgentExecutor(QThread):
 
             # 工具请求本轮收尾（ToolResult.end_turn）：不再发起下一轮 API 调用
             if getattr(self, "_end_turn_requested", False):
-                self._add_log("progress", "工具要求本轮收尾，提前结束子智能体循环")
+                self._add_log("progress", "工具要求本轮收尾，提前结束子代理循环")
                 if current_reasoning:
                     return f"<think>{current_reasoning}</think>\n\n{response_content}"
                 return response_content
@@ -1450,7 +1452,7 @@ class SubAgentExecutor(QThread):
         else:
             transport = TransportRegistry.get_instance().resolve()
         if transport is None:
-            raise RuntimeError("未注册协议传输器（system-transports 插件未启用），子智能体无法发起请求")
+            raise RuntimeError("未注册协议传输器（system-transports 插件未启用），子代理无法发起请求")
 
         # 超时口径与主对话一致（chat_worker 600s/connect 60s）：
         # 子智能体任务通常更长（读大文件、跑命令、长工具链），120s 读超时会让
@@ -1783,7 +1785,7 @@ class SubAgentExecutor(QThread):
                         False,
                         error=(
                             f"工具 {tool_name} 被安全中心拦截（沙箱判定：{_sandbox_verdict}）。"
-                            "子智能体无法弹审批窗，请改为让主对话代为执行此操作，"
+                            "子代理无法弹审批窗，请改为让主对话代为执行此操作，"
                             "或改用不触碰沙箱边界的替代方案。"
                         ),
                     )
@@ -1857,7 +1859,7 @@ class SubAgentExecutor(QThread):
         from app.tools.tool_name_mapper import ToolNameMapper
 
         definition = registry.get(ToolNameMapper.to_native(tool_name))
-        if definition and definition.group == "子智能体":
+        if definition and definition.group in {"子代理", "子智能体"}:
             return "deny"
         if tool_name in registry.team_only_tools():
             return "allow"
@@ -1941,3 +1943,35 @@ class SubAgentExecutor(QThread):
         self._permission_allow = bool(allow)
         self._permission_answered = True
         self._permission_event.set()
+
+
+class ExternalSubAgentExecutor(SubAgentExecutor):
+    """插件实现 execute_turn；宿主负责线程、检查点、收件箱与终态通知。"""
+
+    def __init__(self, *, executor_spec: dict, **kwargs):
+        super().__init__(**kwargs)
+        self.executor_spec = executor_spec
+
+    @property
+    def cancelled(self) -> bool:
+        """适配器等待外部进程期间可据此发送取消请求并回收资源。"""
+        return self._is_cancelled
+
+    def execute_turn(self, messages: List[Dict], model: str) -> str:
+        """在工作线程执行外部对话，返回最终文本，协议失败时抛出异常。"""
+        raise NotImplementedError
+
+    def _execute_agent_loop(self, messages: List[Dict], tools: List[Dict], llm_config: Dict) -> str:
+        if not self._wait_if_paused():
+            return ""
+        history = messages.copy()
+        if self.thread_store is not None:
+            self.thread_store.checkpoint(self.task_id, history)
+            self._consume_thread_input(history)
+        with self._in_flight_phase():
+            result = self.execute_turn(history, llm_config.get("model") or "")
+        if not isinstance(result, str):
+            raise TypeError("外部执行器须返回文本")
+        if self.thread_store is not None and not self.cancelled:
+            self.thread_store.checkpoint(self.task_id, [*history, {"role": "assistant", "content": result}])
+        return result

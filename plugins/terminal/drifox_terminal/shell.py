@@ -24,18 +24,21 @@ def default_shell() -> str:
 if sys.platform == "win32":
 
     class PlatformPty:
-        def __init__(self, shell, cwd, cols, rows):
+        def __init__(self, shell, cwd, cols, rows, *, policy, args=None):
             from winpty import PTY
-            from app.plugins.sdk import ProcessJob
 
-            self.job = ProcessJob()
+            self.job = policy["create_job"]()
+            if self.job is None:
+                raise OSError("无法创建终端进程组")
             self.pty = PTY(cols, rows)
-            args = " /D" if Path(shell).stem.lower() == "cmd" else " -NoLogo"
+            if args is None:
+                args = " /D" if Path(shell).stem.lower() == "cmd" else " -NoLogo"
             try:
                 if not self.pty.spawn(shell, cwd=cwd, cmdline=args):
                     raise OSError("无法启动 shell")
                 if self.pty.pid is None or not self.job.assign(self.pty.pid):
                     raise OSError("无法管理终端进程")
+                self.pid = self.pty.pid
             except Exception:
                 self.close()
                 raise
@@ -58,17 +61,23 @@ if sys.platform == "win32":
             self.pty.set_size(cols, rows)
 
         def close(self):
+            try:
+                process = psutil.Process(self.pty.pid) if self.pty.pid and self.pty.isalive() else None
+            except psutil.NoSuchProcess:
+                process = None
             self.job.close()
-            if self.pty.pid and self.pty.isalive():
+            if process is not None:
                 try:
-                    psutil.Process(self.pty.pid).kill()
+                    process.kill()
+                    process.wait(timeout=3)
                 except psutil.NoSuchProcess:
                     pass
+
 
 else:
 
     class PlatformPty:
-        def __init__(self, shell, cwd, cols, rows):
+        def __init__(self, shell, cwd, cols, rows, *, policy, args=None):
             import pty
 
             self.fd, slave = pty.openpty()
@@ -80,7 +89,15 @@ else:
                 # 在新会话里重新打开 slave，使它成为控制终端（作业控制、Ctrl+C）。
                 # 通过位置参数传递路径，避免在 GUI 进程 fork 后运行 Python 回调。
                 self.proc = subprocess.Popen(
-                    ["/bin/sh", "-c", 'exec <"$1"; exec "$2" -i', "terminal", os.ttyname(slave), shell],
+                    [
+                        "/bin/sh",
+                        "-c",
+                        'exec <"$1"; shift; exec "$@"',
+                        "terminal",
+                        os.ttyname(slave),
+                        shell,
+                        *(["-i"] if args is None else args),
+                    ],
                     stdin=slave,
                     stdout=slave,
                     stderr=slave,
@@ -88,6 +105,7 @@ else:
                     env={**os.environ, "TERM": "xterm-256color"},
                     start_new_session=True,
                 )
+                self.pid = self.proc.pid
             except Exception:
                 os.close(self.fd)
                 raise
@@ -114,7 +132,10 @@ else:
                 tail = self.decoder.decode(b"", final=True)
                 if tail:
                     return tail
-                raise EOFError(self.proc.poll())
+                code = self.proc.poll()
+                if code is None:
+                    return ""
+                raise EOFError(code)
             return self.decoder.decode(data)
 
         def write(self, data):
@@ -145,6 +166,9 @@ class ShellSession:
     """有界输出队列对高速输出实施背压，关闭及输入不依赖 WebEngine 消费速度。"""
 
     def __init__(self, cwd, shell, cols, rows, notify):
+        from app.plugins.sdk import caps_for
+
+        self.policy = caps_for("process.policy", plugin="terminal", surface="ui")
         self.output: queue.Queue[tuple[str, bool]] = queue.Queue(maxsize=32)
         self._notify = notify
         self._input = queue.SimpleQueue()
@@ -162,7 +186,9 @@ class ShellSession:
     def _run(self, cwd, shell, cols, rows):
         terminal = None
         try:
-            terminal = PlatformPty(shell, cwd, cols, rows)
+            if self.policy is None:
+                raise RuntimeError("终端插件缺少 process.policy 能力")
+            terminal = PlatformPty(shell, cwd, cols, rows, policy=self.policy)
             while not self._stopped.is_set():
                 try:
                     action = self._input.get_nowait()

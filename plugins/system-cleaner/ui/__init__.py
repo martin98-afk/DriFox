@@ -29,5 +29,7 @@ def register_ui(registry):
         container="left",
         title="系统清理",
         default_visible=False,
+        # 内置工具卡不占侧栏常驻区，收进「插件扩展」弹窗
+        metadata={"sidebar_group": "custom"},
     )
     logger.info("[system-cleaner] UI components registered")

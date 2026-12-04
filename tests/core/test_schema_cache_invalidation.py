@@ -158,7 +158,7 @@ class TestTeamOnlyFilter:
 class TestAgentDimensionIsolation:
     """D2b：get_builtin_tools_schema 按 agent_manager 实例隔离缓存。
 
-    subagent_para 描述已固定（不拼动态名单，避免清单增删改 tools 前缀），
+    subagent 描述已固定（不拼动态名单，避免清单增删改 tools 前缀），
     但缓存仍必须按 agent 实例隔离（多窗口 agent 可不同）。本用例验证：
     A/B 交替调用各自稳定，且同一 agent 重复调用 description 逐字相等
     （命中自己的缓存，不串到对方）。revert（去掉 agent ref 比对）→
@@ -174,7 +174,7 @@ class TestAgentDimensionIsolation:
 
     @pytest.fixture(autouse=True)
     def _load_system_plugins(self):
-        """subagent_para 是系统插件工具：reset 后需重新加载"""
+        """subagent 是系统插件工具：reset 后需重新加载"""
         from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
 
         load_plugin_tools()
@@ -183,7 +183,7 @@ class TestAgentDimensionIsolation:
     @staticmethod
     def _subagent_desc(schemas):
         for s in schemas:
-            if s["function"]["name"] == "subagent_para":
+            if s["function"]["name"] == "subagent":
                 return s["function"]["description"]
         return None
 
@@ -205,8 +205,8 @@ class TestAgentDimensionIsolation:
         assert at._CACHE_AGENT_REF is am_a, "切回 A 必须重建，不得复用 B 的缓存"
 
         assert desc_a1 and desc_b and desc_a2
-        # 固定文案：有/无子智能体都含指向句（清单在 SessionStart 首条）
-        assert "可用子智能体见系统提示" in desc_a1
-        assert "可用子智能体见系统提示" in desc_b
+        # 固定文案：有/无子智能体都含指向句（按需查询预设）
+        assert "subagent_list" in desc_a1
+        assert "subagent_list" in desc_b
         # 同一 agent 两次调用必须逐字相等（描述稳定）
         assert desc_a1 == desc_a2, "切回 A 应拿到同一份描述"

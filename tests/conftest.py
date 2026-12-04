@@ -8,6 +8,10 @@ import pytest
 
 from loguru import logger
 
+from tests._desktop_isolation import isolate_desktop
+
+isolate_desktop()
+
 
 @pytest.fixture
 def output_config_schema(monkeypatch):
@@ -100,6 +104,7 @@ def _ensure_split_system_plugins_enabled():
             "system-timer",
             "system-im",
             "worktree-manager",
+            "terminal",
         )
         missing = [
             n

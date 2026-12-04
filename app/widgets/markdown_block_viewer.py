@@ -2053,6 +2053,8 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
             f"QLabel {{ font-size:{scale_font_size(11)}px; font-weight:600;"
             f" background:rgba(127,127,127,0.10); border-radius:8px; padding:1px 7px; }}"
         )
+        self._name_label.setTextFormat(Qt.PlainText)
+        self._name_label.linkActivated.connect(self._open_preview)
         self._chevron = QLabel(self.CHEVRON_RIGHT, header)
         self._chevron.setStyleSheet(
             f"color:{Colors.ASSISTANT_CARD_MUTED}; font-size:{scale_font_size(12)}px; background:transparent;"
@@ -2142,21 +2144,33 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
         """标题位：有 description 就显它（不截断，宁可右侧路径让位），右侧继续显文件路径；
         无 description 维持「工具名 + 参数预览」。对齐 WebEngine 版 render_tool_block。
         """
+        from app.tools.registry import ToolRegistry
+
+        name = block.get("name") or ""
+        target = ToolRegistry.get_instance().preview_target(name, _tool_args_from_block(block), block.get("result"))
+        self._preview_target = target
+        title = _tool_desc_from_block(block) or block.get("cn_name") or name or "工具调用"
+        self._name_label.setTextFormat(Qt.RichText if target else Qt.PlainText)
+        self._name_label.setText(f'<a href="preview">{_html_mod.escape(title)}</a>' if target else title)
         desc = _tool_desc_from_block(block)
         if desc:
             # 不截断：宁可右侧路径被挤掉，也要把左侧意图说明完整摆出来
-            self._name_label.setText(desc)
             self._preview_label.setVisible(True)
             self._preview_label.setText(_tool_path_from_block(block))
             return
-        self._name_label.setText(block.get("cn_name") or block.get("name") or "工具调用")
         self._preview_label.setVisible(True)
         from app.widgets.render_helpers import _format_natural_preview
 
         name = block.get("name") or ""
         natural = _format_natural_preview(name, _tool_args_from_block(block))
-        preview = natural.removeprefix(self._name_label.text()).lstrip() if natural else ""
+        preview = natural.removeprefix(title).lstrip() if natural else ""
         self._preview_label.setText(preview or _format_args_preview_safe(block.get("args_raw") or ""))
+
+    def _open_preview(self, _link):
+        from app.tools.registry import ToolRegistry
+
+        if self._preview_target:
+            ToolRegistry.get_instance().open_preview(self._block["name"], self._preview_target)
 
     def update_content(self, b: Dict[str, Any]) -> None:
         """流式原位更新：头部预览/徽章/diff 统计 + body 分支原位或重建（不重建卡片，

@@ -3890,7 +3890,13 @@ _SKELETON_CACHE_MAX = 48
 # +1（v115）：思考流式预览补左右内边距（原 padding:0 贴边），分组内与各行文字同竖线。
 # +1（v116）：折叠框开合分档——大块（>1200px 或刚注入的大 body）直接落终态，
 # 小块 160ms 只动 height（opacity 交 CSS）；去掉无效的 will-change: height。
-_SKELETON_CACHE_VERSION = 116
+# +1（v117）：欢迎卡片 hero 移到会话网格下方，间距改由相邻选择器给；
+# hero 元信息首位改用户消息预览（.welcome-hero-meta-lead）。
+# 分组内工具按需加载正文，收起和重新展开直接提交最终高度。
+# +1（v120）：欢迎页会话标题行去掉「会话记录」，只留「展开/收起历史会话」
+# 动作按钮（撤销原生 title tooltip，鼠标点击不再抢焦点）；开合文案由
+# body.welcome-history-open 切换，避免按钮文字与面板状态相反。
+_SKELETON_CACHE_VERSION = 120
 
 
 def _js_literal(value) -> str:

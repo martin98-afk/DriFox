@@ -19,11 +19,11 @@ import argparse
 import os
 import sys
 
-# 注意：不用 QT_QPA_PLATFORM=offscreen——实测 offscreen 下 design_tokens
-# _apply_tooltip_style 会 0xC0000005 访问冲突。用真实平台 QApplication，
-# 不创建任何顶层窗口则不弹窗（bench_startup 同策略）。
+# 自动化基准统一使用 Qt offscreen。即使基准创建 QApplication，也不会显示
+# 顶层窗口或接管用户的桌面焦点。
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bench_common as bc  # noqa: E402
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import tracemalloc  # noqa: E402
 

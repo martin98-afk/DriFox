@@ -430,7 +430,7 @@ def run(args: argparse.Namespace) -> int:
     import PyQt5.QtWebEngineWidgets  # noqa: F401
     from PyQt5.QtWidgets import QApplication  # type: ignore
 
-    app = QApplication.instance() or QApplication(sys.argv)
+    app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
     app.setQuitOnLastWindowClosed(False)
 
     scenarios = list(SCENARIOS.keys()) if args.scenario == "all" else [args.scenario]

@@ -13,7 +13,7 @@
 ![Stars](https://img.shields.io/github/stars/martin98-afk/DriFox)
 ![Downloads](https://img.shields.io/github/downloads/martin98-afk/DriFox/total)
 ![Last Commit](https://img.shields.io/github/last-commit/martin98-afk/DriFox)
-![Version](https://img.shields.io/badge/version-0.7.8-brightgreen)
+![Version](https://img.shields.io/badge/version-0.7.9-brightgreen)
 
 </div>
 
@@ -86,7 +86,7 @@ DriFox 是一个桌面 AI 智能体工作台。它把「一支 AI 团队」装�
 
 ## 与 Claude Code / DeepSeek Harness 的核心差异
 
-> **比较时点**：2026-08-17（竞品列）；DriFox 列已更新至 v0.7.8。
+> **比较时点**：2026-08-17（竞品列）；DriFox 列已更新至 v0.7.9。
 > Claude Code Agent Teams 为 **research preview / experimental**（需 `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` 启用）。
 > DeepSeek Harness 为 **developer preview**（2026-08-13 发布）。
 
@@ -109,7 +109,7 @@ DriFox 是一个桌面 AI 智能体工作台。它把「一支 AI 团队」装�
 | **多模型后端** | ✅ **原生 OpenAI 兼容**：DeepSeek / 智谱 / DashScope / 千帆 / 火山方舟 / MiniMax / SiliconFlow / Gemini / GitHub Copilot / CodeBuddy / OpenCode Zen / OpenCode Go 共 12 家内置 + 自定义端点 | ⚠️ 需 proxy（claude-code-proxy / claude-code-openai-wrapper / Bifrost gateway） | ✅ plugin-based，可接入任意 LLM 适配器 |
 | **开源协议** | GPL-3.0-or-later | 闭源（商业） | MIT |
 | **技术栈** | Python 3.14+ / PyQt5 | TypeScript / Node | TypeScript + Cordis 插件框架 |
-| **开发成熟度** | v0.7.8（持续迭代） | 研究预览（v2.1.32+） | 开发者预览（2026-08-13） |
+| **开发成熟度** | v0.7.9（持续迭代） | 研究预览（v2.1.32+） | 开发者预览（2026-08-13） |
 
 ### DriFox 最值得说的五件事
 
@@ -308,7 +308,7 @@ python main.py
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
-│                    DriFox v0.7.8 架构                       │
+│                    DriFox v0.7.9 架构                       │
 ├──────────────────────────────────────────────────────────────┤
 │  UI 层      标签页宿主 / 消息卡片 / 工作台 / 输入区                │
 │             标题栏 + 侧栏 / 设置面板 / 浮动卡片 / 系统托盘     │
@@ -335,7 +335,8 @@ python main.py
 | **仅子智能体（mode: subagent）** | explore（探索）、leader（团队领导，P0/P1/P2 三级打断）、review / code-reviewer（审查）、task-executor（任务执行）|
 | **隐藏（hidden）** | compaction（压缩）、title（标题生成）|
 
-- **并行派发**（`subagent_para`）+ **DAG 工作流编排**（`/subagent_dag`，失败级联跳过）
+- 在助手中心的「子代理」页创建、编辑和删除可复用预设。主代理也可以用 `subagent_create` 创建，用 `subagent` 派发。独立任务可分多次并行派发。
+- 在「子代理」插件配置中选择统一模型，或开启按难度分级并分别选择顶级、高级、中级、基础模型。预设和单次派发均可选档。[模型选择规则与 ACP 插件接入](docs/plugins/subagents.md)
 - **子线程**：打开任务的「子智能体会话」，可以追问、从当前轮分叉、暂停、恢复、停止或重试。升级前的任务仍可查看日志。新派发的任务同时返回 `task_ids` 和 `thread_ids`。前者标识某次执行，后者用于持续交谈。主对话创建分支后，可用复制到分支里的派发记录追问已结束的子任务。首次追问从分支历史中最后可见的子任务轮次创建独立子线程，原对话和新分支分别保留后续回答。
 - 主智能体可调用 `subagent_thread(action="send", thread_id=…, message="再检查调用方")`。执行中收到的消息按到达顺序在模型调用边界送达；完成后追问会从最新轮次继续。即使会话卡停在旧轮次，普通追问也会发给当前线程。`fork` 可指定历史 `turn_id`，分支复用该轮检查点，并继续使用原模型和工作目录。`history` 按事件序号分页，`status` 和 `wait` 可查询指定轮次。
 - 暂停或停止在模型请求和工具调用的边界生效。重启后，回到原会话用「恢复」从最近已保存的检查点继续；「重试」从本轮起点重新执行。工具对文件和外部系统的修改可能已经生效，恢复或重试前应核对。

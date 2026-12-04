@@ -16,7 +16,7 @@ from PyQt5.QtCore import QCoreApplication, Qt  # noqa: E402
 QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
-app = QApplication.instance() or QApplication(sys.argv)
+app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
 from app.core.conversation.message_content import content_to_markdown  # noqa: E402
 from app.widgets.card_render_core import _render_markdown_to_html_cached  # noqa: E402

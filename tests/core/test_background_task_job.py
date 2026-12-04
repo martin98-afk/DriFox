@@ -13,15 +13,7 @@ import time
 
 import pytest
 
-# 工具插件化：BackgroundTaskManager 随终端工具迁入系统插件
-import importlib.util
-from pathlib import Path
-
-_PLUGIN_PATH = Path(__file__).resolve().parent.parent.parent / "plugins" / "system-core" / "tools" / "terminal_tools.py"
-_spec = importlib.util.spec_from_file_location("_terminal_plugin", _PLUGIN_PATH)
-_terminal_plugin = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_terminal_plugin)
-BackgroundTaskManager = _terminal_plugin.BackgroundTaskManager
+from plugins.terminal.drifox_terminal.tasks import BackgroundTaskManager
 
 
 def _alive(pid):
@@ -44,10 +36,9 @@ def _children(pid):
 
 @pytest.fixture
 def manager():
-    BackgroundTaskManager.reset_instance()
     m = BackgroundTaskManager()
     yield m
-    BackgroundTaskManager.reset_instance()
+    m.shutdown()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Job Object 仅 Windows")
@@ -72,13 +63,13 @@ class TestBackgroundTaskJobKill:
         assert not _alive(pid), "stop 后主进程应被杀"
         assert _children(pid) == [], "stop 后子进程树应无残留"
 
-    def test_stop_uses_job_path(self, manager):
-        """stop 走 Job 杀树路径（返回消息含 Job 标识）"""
+    def test_stop_waits_for_terminal_exit(self, manager):
+        """stop 返回时终端进程已经退出。"""
         task_id, _ = manager.start("ping -n 8 127.0.0.1")
         time.sleep(0.8)
         ok, res = manager.stop(task_id)
         assert ok
-        assert "Job" in res, f"应走 Job 杀树路径: {res}"
+        assert not _alive(manager.get(task_id).pid), res
 
 
 class TestTaskEventBroadcast:
@@ -121,7 +112,7 @@ class TestTaskEventBroadcast:
         assert stopped, f"应收到 stopped 事件: {events}"
         assert not completed, f"stop 后不应再发 completed 事件: {events}"
         assert task.status == "stopped", "stop 后任务状态应为 stopped"
-        assert task_id not in manager._tasks, "成功停止后应回收条目"
+        assert task_id in manager.list_tasks(), "已停止的任务应保留执行记录"
 
     def test_callback_error_isolated(self, manager):
         """回调抛异常不影响任务本身"""

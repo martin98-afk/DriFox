@@ -342,23 +342,9 @@ def get_builtin_tools_schema(agent_manager=None, builtin_tools=None, session_id:
         except Exception as e:
             logger.warning(f"[BuiltinTools] 读取动态描述构造器失败: {e}")
 
-    # subagent_para 固定描述（不拼子智能体清单：清单增删会改 tools 前缀）
-    # 委托消息自包含纪律（源自 WorkBuddy A2A 协议）：子智能体默认看不到主对话，
-    # 委托方必须在 description 里写全背景/目标/约束/期望产出，否则任务必然跑偏。
-    # 可用子智能体清单已在会话首条 SessionStart 消息里，此处固定指向，不丢信息。
-    subagent_para_desc = (
-        "批量分发子智能体任务(并行执行)。调完不可等，继续调其他工具或结束本轮；"
-        "完成后系统发[后台任务状态]，届时用 subagent_status 查。"
-        "\n委托消息自包含：子智能体看不到当前对话。description 须写全背景/目标/约束/期望产出，"
-        "大段资料放 context，含糊指代换成具体名称/路径/结论。"
-        "\n\n可用子智能体见系统提示 ## Available Subagents。"
-    )
-
     for schema in schemas:
         name = schema.get("function", {}).get("name", "")
-        if name == "subagent_para":
-            schema["function"]["description"] = subagent_para_desc
-        elif name == "bash":
+        if name == "bash":
             schema["function"]["description"] += f"\n\n当前平台: {platform.system()}。"
         elif name == "lsp":
             # 静态文案：不拼已启动 LSP 清单（启停会改 tools 前缀）
@@ -392,6 +378,16 @@ def get_builtin_tools_schema(agent_manager=None, builtin_tools=None, session_id:
     except Exception as e:
         logger.warning(f"[BuiltinTools] schema 过滤失败，返回全量: {e}")
     return result
+
+
+def compact_tool_schemas(schemas: List[Dict]) -> List[Dict]:
+    """仅在替代工具也通过本角色的权限过滤时，收起兼容入口。"""
+    visible = {schema["function"]["name"] for schema in schemas}
+    hidden = {
+        entry.name for entry in ToolRegistry.get_instance().list()
+        if entry.metadata.get("superseded_by") in visible
+    }
+    return [schema for schema in schemas if schema["function"]["name"] not in hidden] if hidden else schemas
 
 
 def _shallow_clone_schemas(schemas: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

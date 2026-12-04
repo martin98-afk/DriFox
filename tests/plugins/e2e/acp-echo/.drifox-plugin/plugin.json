@@ -1,0 +1,7 @@
+{
+  "name": "acp-echo",
+  "description": "ACP 标准输入输出协议的离线测试代理",
+  "version": "1.0.0",
+  "api_version": 2,
+  "components": {"ui": true, "agents": true}
+}

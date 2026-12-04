@@ -28,6 +28,13 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+# Benchmark 脚本也属于自动化测试入口。统一走测试进程的 Qt 隔离，避免
+# 直接执行 ``python benchmarks/bench_*.py`` 时创建桌面窗口、注册原生窗口
+# 特效或把输入焦点带到测试进程。
+from tests._desktop_isolation import isolate_desktop  # noqa: E402
+
+isolate_desktop()
+
 # 基准结果输出目录（benchmarks/results/，不进 git 数据库）
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 RESULTS_DIR.mkdir(exist_ok=True)

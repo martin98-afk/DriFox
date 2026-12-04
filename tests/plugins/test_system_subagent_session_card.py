@@ -53,6 +53,10 @@ def card(qapp):
     c = SubAgentSessionCard()
     yield c
     c.deleteLater()
+    # 离屏测试没有持续运行的事件循环，须在 WebEngine profile 析构之前释放页面。
+    from PyQt5.QtCore import QCoreApplication, QEvent
+
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 def test_card_loads_logs_and_summary(card):
@@ -184,7 +188,7 @@ def test_recover_loads_latest_task_of_current_session(card, monkeypatch):
             "task_id": "t9",
             "agent_name": "explore",
             "logs": [{"type": "progress", "content": "开始", "timestamp": 0}],
-            "summary": {"status": "finished"},
+            "summary": {"status": "finished", "display_name": "研发<审阅>"},
         }
     )
     monkeypatch.setattr(_session_card_mod, "_current_facade", lambda: (facade, "sess-1"))
@@ -192,7 +196,8 @@ def test_recover_loads_latest_task_of_current_session(card, monkeypatch):
     card._recover_for_current_session()
 
     assert card._task_id == "t9"
-    assert card._agent_name == "explore"
+    assert card.title_label.text() == "研发<审阅> — 会话日志"
+    assert "<title>研发&lt;审阅&gt; - 会话日志</title>" in card._build_html()
     assert card._bound_session_id == "sess-1"
     assert len(card._logs) == 1
 

@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "prompt",
-            "prompt": "<team_orchestration>\n## 团队协作\n- 判据：可拆多角色并行 / 需专业分工 / 用户明说「组队」才组；单一任务直接做。\n- 一句话复述分工后直接 `team_manage`(action=create)，不逐个 question 确认；2~5 人，优先 Available Subagents 已有角色。\n- 已有活跃团队优先 action=add 增补。\n- 角色不存在 → 就近替换重试一次 → 仍失败提示 `/team --create`。\n- remove 与群发仅 leader；add 与私聊任何成员可用；退出用 action=leave。不主动解散，除非用户要求。\n</team_orchestration>",
+            "prompt": "<team_orchestration>\n## 团队协作\n- 判据：可拆多角色并行 / 需专业分工 / 用户明说「组队」才组；单一任务直接做。\n- 一句话复述分工后直接 `team_manage`(action=create)，不逐个 question 确认；2~5 人，优先 通过 subagent_list 查询可用角色。\n- 已有活跃团队优先 action=add 增补。\n- 角色不存在 → 就近替换重试一次 → 仍失败提示 `/team --create`。\n- remove 与群发仅 leader；add 与私聊任何成员可用；退出用 action=leave。不主动解散，除非用户要求。\n</team_orchestration>",
             "add_output_to_context": true,
             "statusMessage": "团队组建:",
             "id": "builtin_team_orchestration"
@@ -29,9 +29,9 @@
         "hooks": [
           {
             "type": "prompt",
-            "prompt": "<subagent_constraints>\n## 子智能体约束\n- 禁用 `question`、`subagent_para`/`subagent_status`/`subagent_dag`、`todowrite`。\n- 独立推进任务。可用 send_parent(kind=report) 向主智能体汇报重要进展。\n- 遇到必须由主智能体决定的问题时，用 send_parent(kind=question) 提问，收到答复后继续。\n</subagent_constraints>",
+            "prompt": "<subagent_constraints>\n## 子代理约束\n- 禁用 `question`、`subagent`/`subagent_status`/`subagent_dag`、`todowrite`。\n- 独立推进任务。可用 send_parent(kind=report) 向主智能体汇报重要进展。\n- 遇到必须由主智能体决定的问题时，用 send_parent(kind=question) 提问，收到答复后继续。\n</subagent_constraints>",
             "add_output_to_context": true,
-            "statusMessage": "子智能体约束:",
+            "statusMessage": "子代理约束:",
             "id": "builtin_subagent_constraints"
           }
         ]
@@ -60,17 +60,6 @@
       }
     ],
     "SessionStart": [
-      {
-        "hooks": [
-          {
-            "type": "python",
-            "function": ".inject_subagent_info:hook",
-            "add_output_to_context": true,
-            "statusMessage": "子智能体列表:",
-            "id": "builtin_inject_subagents_session"
-          }
-        ]
-      },
       {
         "hooks": [
           {

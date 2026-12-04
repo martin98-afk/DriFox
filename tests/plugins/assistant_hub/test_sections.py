@@ -214,3 +214,39 @@ def test_text_view_overlay_readonly(qtbot=None):
     d = overlays.TextViewOverlay("查看", "内容文本", editable=False, parent=host)
     assert d._edit.toPlainText() == "内容文本"
     assert d._edit.isReadOnly()
+
+
+def test_subagent_editor_round_trips_external_profile(tmp_path, monkeypatch):
+    from app.plugins.registries.contribution_registry import ContributionRegistry
+    from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
+
+    page = _load("subagent_page", "subagent_page.py")
+    monkeypatch.setattr(page, "_persona_choices", lambda: ["none"])
+    registry = SubAgentExecutorRegistry()
+    registry.register("acp", lambda **kw: None, "demo")
+    monkeypatch.setattr(SubAgentExecutorRegistry, "get_instance", lambda: registry)
+    contributions = ContributionRegistry()
+    monkeypatch.setattr(ContributionRegistry, "get_instance", lambda: contributions)
+    mgr = sys.modules["assistant_hub_manager"].AssistantManager
+    mgr.reset_instance()
+    store, core = mgr.get_instance(root_dir=str(tmp_path / "hub")).subagent_store()
+    original = store.create(name="审阅", description="检查结果", yuan="legacy", permission={"custom": "ask"})
+    parent = QWidget()
+    dialog = page._Editor(store, core, original, parent)
+    dialog.cb_tier.setCurrentIndex(dialog.cb_tier.findData("medium"))
+    dialog.cb_executor.setCurrentIndex(dialog.cb_executor.findData("acp"))
+    dialog.ed_options.setText("[]")
+    dialog._save()
+    assert store.get(original.id) == original
+    dialog.ed_options.setText('{"provider":"demo"}')
+    dialog.ed_steps.setText("8")
+    dialog._save()
+    edited = store.get(original.id)
+    assert edited.permission == {"custom": "ask"} and edited.yuan == "legacy"
+    assert edited.executor == {"kind": "acp", "provider": "demo"} and edited.steps == 8
+    assert edited.model_tier == "medium"
+    registry.unregister_plugin("demo")
+    reopened = page._Editor(store, core, edited, parent)
+    reopened.ed_desc.setText("新的说明")
+    reopened._save()
+    assert store.get(original.id).executor == edited.executor

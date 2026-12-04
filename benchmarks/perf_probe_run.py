@@ -189,7 +189,8 @@ def main() -> int:
         env["DRIFOX_PERF_PROBE_MEM_MS"] = str(max(200, args.mem_ms))
 
     print(f"[probe] 启用：DRIFOX_PERF_PROBE=1 out={env['DRIFOX_PERF_PROBE_OUT']} mem={bool(args.mem)}")
-    rc = subprocess.call([sys.executable, str(PROJECT_ROOT / "main.py")], cwd=str(PROJECT_ROOT), env=env)
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    rc = subprocess.call([sys.executable, "-m", "tests._desktop_isolation", str(PROJECT_ROOT / "main.py")], cwd=str(PROJECT_ROOT), env=env)
     print(f"[probe] 应用退出 rc={rc}，汇总产物…")
     data = summarize(Path(env["DRIFOX_PERF_PROBE_OUT"]))
     if args.sum_out and data:

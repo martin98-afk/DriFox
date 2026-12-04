@@ -44,6 +44,7 @@ docs/plugins/*
 !docs/plugins/mcp-oauth.md
 !docs/plugins/capabilities.md
 !docs/plugins/coding-tools.md
+!docs/plugins/subagents.md
 
 # Build artifacts
 dist/
@@ -59,6 +60,7 @@ _spec*
 _extract*
 *.json
 !/marketplace.json
+!tests/plugins/e2e/acp-echo/.drifox-plugin/plugin.json
 !plugins/**/.drifox-plugin/
 !plugins/**/.drifox-plugin/**
 # 插件源文件白名单（hooks 配置、persona 模板，勿被 *.json / build/ 误伤）

@@ -136,5 +136,5 @@ def main(qapp):
 
 
 if __name__ == "__main__":
-    qapp = QApplication.instance() or QApplication(sys.argv)
+    qapp = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
     main(qapp)

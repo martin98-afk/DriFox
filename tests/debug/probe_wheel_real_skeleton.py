@@ -12,7 +12,6 @@
   R4 点击正文 + body 超上限       → 卡内滚到底后外层接手（链式）
 """
 
-import ctypes
 import sys
 import time
 
@@ -25,29 +24,9 @@ from PyQt5.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
 from app.core.infra.webengine_profile import init_shared_web_profile
 from app.widgets.card_viewers import CodeWebViewer
 
-app = QApplication([])
+app = QApplication(["probe", "-platform", "offscreen"])
 init_shared_web_profile()
-user32 = ctypes.windll.user32
 
-
-class MOUSEINPUT(ctypes.Structure):
-    _fields_ = [("dx", ctypes.c_long), ("dy", ctypes.c_long),
-                ("mouseData", ctypes.c_ulong), ("dwFlags", ctypes.c_ulong),
-                ("time", ctypes.c_ulong), ("dwExtraInfo", ctypes.c_void_p)]
-
-
-class INPUT(ctypes.Structure):
-    class _U(ctypes.Union):
-        _fields_ = [("mi", MOUSEINPUT), ("pad", ctypes.c_byte * 32)]
-    _anonymous_ = ("u",)
-    _fields_ = [("type", ctypes.c_ulong), ("u", _U)]
-
-
-def send_wheel(dy):
-    inputs = (INPUT * 1)()
-    inputs[0].type = 0
-    inputs[0].mi = MOUSEINPUT(0, 0, ctypes.c_ulong(dy & 0xFFFFFFFF), 0x0800, 0, None)
-    user32.SendInput(1, inputs, ctypes.sizeof(INPUT))
 
 
 class DummyHost:
@@ -162,7 +141,7 @@ def run_case(tag, md, armed, dys=None, cx=380, cy=420):
     if armed:
         click_delegate(view)
         print(f"点击正文 → armed={view._wheel_inner_armed}")
-    user32.SetCursorPos(ctypes.c_int(cx), ctypes.c_int(cy))
+
     pump(300)
     vbar = area.verticalScrollBar()
     print(f"外层range {vbar.minimum()}..{vbar.maximum()} "
@@ -173,7 +152,7 @@ def run_case(tag, md, armed, dys=None, cx=380, cy=420):
     for i, dy in enumerate(dys or [-120] * 5):
         v0 = vbar.value()
         # 直接派发到 delegate（focusProxy）：真实滚轮的第一接收者，
-        # 避开 SendInput 依赖桌面焦点/鼠标位置（多探针并行时不可靠）。
+        # 避开 Qt 滚轮事件 依赖桌面焦点/鼠标位置（多探针并行时不可靠）。
         ev = QWheelEvent(
             QPointF(20, 20), QPointF(20, 20), QPoint(0, 0), QPoint(0, dy),
             Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False,

@@ -355,6 +355,8 @@ def test_initial_history_keeps_distant_batches_as_restorable_slots(monkeypatch):
 
 
 def test_estimated_height_ignores_embedded_image_bytes(qapp):
+    from app.widgets.card_viewers import PlainTextViewer
+
     win = _make_win()
     viewport = QWidget()
     viewport.resize(960, 700)
@@ -370,8 +372,22 @@ def test_estimated_height_ignores_embedded_image_bytes(qapp):
     short = estimate(40, "说明")
     assert 0 < short < 600
     assert estimate(4_000_000, "说明") == short
-    assert estimate(40, "说明" * 3000) > short
+    assert short < estimate(40, "说明" * 3000) <= PlainTextViewer.MAX_HEIGHT + 150
     assert estimate(40, "说明", ["a.png", "b.png"]) == estimate(40, "说明", ["a.png"]) > short
+
+
+def test_grouped_tool_results_share_one_reply_height_cap(qapp, monkeypatch):
+    from app.widgets.card_viewers import CodeWebViewer
+
+    win = _make_win()
+    viewport = QWidget()
+    win.chat_scroll_area.viewport = lambda: viewport
+    reply = [{"role": "assistant", "content": "说明"}, {"role": "tool", "content": "结果\n" * 2000}]
+    height = win._estimate_batch_height(reply)
+    assert CodeWebViewer.MAX_HEIGHT <= height < CodeWebViewer.MAX_HEIGHT + 300
+    assert win._estimate_batch_height(reply * 20) == height
+    monkeypatch.setenv("DRIFOX_QT_RENDERER", "1")
+    assert win._estimate_batch_height([{"role": "assistant", "content": "原生长回复\n" * 2000}]) > height
 
 
 if __name__ == "__main__":

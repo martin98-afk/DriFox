@@ -68,6 +68,7 @@ from app.widgets.cards.settings.render_restart_card import RenderRestartCard
 from app.widgets.cards.settings.theme_mode_card import ThemeModeSettingCard
 from app.widgets.cards.settings.render_advanced_card import RenderAdvancedCard
 from app.widgets.cards.settings.update_proxy_card import UpdateProxyCard
+from app.widgets.cards.settings.workspaces_dir_card import WorkspacesDirCard
 from app.widgets.cards.settings.render_backend_card import RenderBackendCard
 from app.widgets.cards.settings.render_status_card import RenderStatusCard
 from app.widgets.cards.settings.system_card_frame import SystemCardFrame
@@ -484,7 +485,7 @@ class LLMSettingsCard(SystemCardFrame):
         "lsp": "语言服务器 代码诊断",
         "appearance": "主题 深色 浅色 字体 字号 音乐 动效",
         "render": "性能 内存 GPU WebGL 滚动 WebEngine",
-        "common": "开机自启 单实例 通知 提示音 锁屏远程 消息身份 Enter 纯 Qt",
+        "common": "开机自启 单实例 通知 提示音 锁屏远程 消息身份 Enter 纯 Qt 默认项目目录 工作区",
         "security": "沙箱 黑名单 白名单 删除保护 备份",
         "update": "版本 检查更新 下载代理 Beta",
     }
@@ -739,6 +740,11 @@ class LLMSettingsCard(SystemCardFrame):
             label.setStyleSheet(self._nav_group_style())
             common_layout.addWidget(label)
             self._common_sections.append(label)
+
+        add_section("项目与工作区")
+        # 默认项目目录：未绑定根目录的项目在此自动建目录（可更改/恢复默认）
+        self.workspacesDirCard = WorkspacesDirCard(self.cfg, parent=self)
+        common_layout.addWidget(self.workspacesDirCard)
 
         add_section("启动与运行")
         # 锁屏远程

@@ -674,6 +674,15 @@ class PluginToolWatcher:
                 removed_rank = _ROOT_KIND_PRIORITY.get(_root_kind(removed_root), 0)
                 # 记账快照：unload_plugin_tools 会清空该插件的覆盖记录，须先读
                 had_overrides = bool(_CROSS_ROOT_OVERRIDES.get(plugin_name))
+                for name in tool_names:
+                    entry = self._registry.get(name)
+                    if entry and entry.source == f"plugin:{plugin_name}":
+                        cleanup = entry.metadata.get("on_plugin_unload")
+                        if callable(cleanup):
+                            try:
+                                cleanup()
+                            except Exception as exc:
+                                logger.warning(f"[PluginToolLoader] 回收工具 {name} 资源失败: {exc}")
                 if tool_names:
                     unload_plugin_tools(plugin_name, tool_names, self._registry, root_tracker=self._root_tracker)
                 self._loaded.pop(plugin_name, None)

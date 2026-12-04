@@ -268,7 +268,7 @@ def _mac_clear_window_bg(widget) -> None:
     提前用 winId() 强创窗口会绕开 Qt 的 popup 管理路径，菜单关闭后
     grab 不释放，整个界面僵死（点击无响应、不重绘）。已踩坑。
     """
-    if sys.platform != "darwin":
+    if sys.platform != "darwin" or QApplication.platformName() != "cocoa":
         return
     try:
         import ctypes
@@ -2120,7 +2120,7 @@ class FileTreeCard(QWidget):
 
     # ── 预览 ──
 
-    def preview_path(self, path: str) -> bool:
+    def preview_path(self, path: str, meta: Optional[dict] = None) -> bool:
         """外部投递（宿主 / 其它插件）预览指定文件，返回是否已展示
 
         供主程序的「打开本地文件」接管链使用：点击工具卡里的文件地址时，
@@ -2132,6 +2132,12 @@ class FileTreeCard(QWidget):
         - 不在树内 / 项目外临时文件：只进预览页，不动树的展开状态（避免为
           一个目录外的文件把整棵树展开到无关分支）。
 
+        Args:
+            path: 目标文件路径
+            meta: 可选投递信息。``diff``（编辑类工具结果里的 unified diff）存在
+                时预览页直接跳到首个变更行并渲染差异；``line`` 存在时跳到该行。
+                缺省 / 解析失败都退化为普通预览，不影响打开本身。
+
         ★ 不做 ``detect_kind`` 判定以外的兜底：预览失败返回 False，由调用方
           决定是否降级（宿主会继续交系统默认程序）。
         """
@@ -2142,7 +2148,25 @@ class FileTreeCard(QWidget):
         self._pending_reveal_path = os.path.normpath(path)
         self._pending_reveal_scanned.clear()
         self._advance_pending_reveal()
-        return self._render_preview(path)
+        if not self._render_preview(path):
+            return False
+        self._apply_preview_meta(meta)
+        return True
+
+    def _apply_preview_meta(self, meta: Optional[dict]) -> None:
+        """把宿主投递的差异 / 行号落到预览页（任何失败都不影响已完成的预览）"""
+        if not isinstance(meta, dict) or self._preview_page is None:
+            return
+        try:
+            diff = meta.get("diff")
+            if isinstance(diff, str) and diff.strip():
+                self._preview_page.show_diff(diff)
+                return  # 有差异时已在首个变更行，无需再按 line 跳
+            line = meta.get("line")
+            if isinstance(line, int) and line > 0:
+                self._preview_page.jump_to_line(line)
+        except Exception as e:
+            logger.debug(f"[FileTree] 预览投递差异/行号失败（忽略）: {e}")
 
     def _advance_pending_reveal(self) -> None:
         """推进「待定位路径」：逐层展开未加载的祖先目录，就绪后定位选中

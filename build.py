@@ -171,7 +171,7 @@ _hidden_imports = [
     # system 插件工具（plugins/system/tools/*.py 运行时加载）引用的 app 内模块
     "app.tools.task_state",
     "app.tools.process_job",
-    "app.tools.bg_manager",
+    "app.tools.command_runtime",
     # 插件 SDK（app/plugins/sdk.py）：仅被插件源文件 import，主代码零静态引用，
     # PyInstaller 分析不到，漏打会导致 system-transports/stream-sinks 加载失败
     "app.plugins.sdk",

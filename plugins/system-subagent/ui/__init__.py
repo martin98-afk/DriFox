@@ -39,7 +39,7 @@ def register_ui(registry) -> None:
             PANEL_ID,
             SubAgentRunPanel,
             order=110,
-            metadata={"title": "子智能体", "role": "assistant"},
+            metadata={"title": "子代理", "role": "assistant"},
             # 会话重载：从落库 tool 消息的 task_ids 重建已完成行（运行态由 run_bridge 投影）
             history_loader=load_history_items,
         )
@@ -52,7 +52,7 @@ def register_ui(registry) -> None:
             card_id=CARD_ID,
             widget_class=SubAgentSessionCard,
             container="full",
-            title="子智能体会话",
+            title="子代理会话",
             default_visible=False,
             # 不进左侧边栏：仅经消息卡内嵌面板「进入会话」/ /subagents 命令唤出
             metadata={"hide_sidebar": True},
@@ -67,7 +67,7 @@ def register_ui(registry) -> None:
         _host = SubAgentHost(registry)
         _host.start()
     except Exception as e:  # noqa: BLE001
-        logger.warning(f"[system-subagent] 窗口宿主启动失败，子智能体不可用: {e}")
+        logger.warning(f"[system-subagent] 窗口宿主启动失败，子代理不可用: {e}")
         _host = None
     try:
         _bridge = SubAgentRunBridge(registry, _host)

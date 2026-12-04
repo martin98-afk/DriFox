@@ -57,7 +57,7 @@ def probe(viewer, label, cb=None):
 
 
 def main():
-    app = QApplication(sys.argv)
+    app = QApplication([*sys.argv, "-platform", "offscreen"])
     init_shared_web_profile()
     viewer = CodeWebViewer(light=True)
     # 模拟 MessageCard：高度上报 → setFixedHeight（真实链路）

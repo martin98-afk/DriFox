@@ -1129,6 +1129,7 @@ class ToolExecutor:
             "session_id": session_id,
             "call_id": self._call_id,
             "sub_agent_manager": sub_agent,
+            "window_id": getattr(self._backend, "_window_id", "") or getattr(bt, "_team_window_id", ""),
             "team_window_id": getattr(bt, "_team_window_id", "") if bt else "",
             "team_agent_name": getattr(bt, "_team_agent_name", "") if bt else "",
             # #4（team_create 回填通道）：工具 impl 经此引用调

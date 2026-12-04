@@ -750,6 +750,45 @@ def test_history_cards_forward_wheel_to_chat_host(ui_session, qtbot):
         assert wheel.isAccepted() and bar.value() < start
 
 
+def test_small_wheel_keeps_visible_reply_when_history_height_settles(ui_session, qtbot):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtGui import QWheelEvent
+
+    mw = ui_session
+    bar = mw.chat_scroll_area.verticalScrollBar()
+    qtbot.waitUntil(lambda: not mw._loading_session and not mw._pending_lazy_cards)
+    history = mw._batch_cards[-3][0]
+    tail = mw._batch_cards[-1][0]
+    qtbot.waitUntil(lambda: history.is_layout_height_settled() and tail.is_layout_height_settled())
+    # 控制上方历史回复从占位高度落定的时间，让真实滚轮输入落在两次布局之间。
+    minimum, maximum = history.minimumHeight(), history.maximumHeight()
+    initial_max = bar.maximum()
+    try:
+        history.setFixedHeight(history.height() + 2000)
+        qtbot.waitUntil(lambda: bar.maximum() >= initial_max + 1900)
+        bar.setValue(bar.maximum())
+        pos = tail.rect().center()
+        wheel = QWheelEvent(
+            pos,
+            tail.mapToGlobal(pos),
+            QPoint(0, 12),
+            QPoint(),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.ScrollUpdate,
+            False,
+        )
+        tail.wheelEvent(wheel)
+        assert bar.maximum() - bar.value() == 12
+        offset = tail.y() - bar.value()
+    finally:
+        history.setMinimumHeight(minimum)
+        history.setMaximumHeight(maximum)
+    qtbot.waitUntil(lambda: bar.maximum() == initial_max)
+    assert tail.y() - bar.value() == offset
+    assert bar.maximum() - bar.value() == 12
+
+
 def test_recycle_during_history_excerpt_handoff(ui_app, qtbot):
     """网页已盖住遮罩时切走，复用的骨架必须恢复原背景。"""
     from PyQt5 import sip
@@ -926,7 +965,7 @@ def test_short_thumb_drag_into_prebuilt_history_reply(ui_app, qtbot):
             timeout=10000,
         )
         workspace = Path(mw._current_workdir["UI测试项目"])
-        assert workspace.is_dir() and workspace.is_relative_to(ui_app["data_dir"])
+        assert workspace.is_dir() and workspace.resolve().is_relative_to(Path(ui_app["data_dir"]).resolve())
         qtbot.wait(2800)
         sample("idle")
         viewport = mw.chat_scroll_area.viewport()

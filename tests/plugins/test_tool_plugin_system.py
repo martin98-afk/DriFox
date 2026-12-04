@@ -168,7 +168,7 @@ class TestSystemPluginTools:
             "todoread",
             "get_diagnostics",
             "lsp",
-            "subagent_para",
+            "subagent",
             "subagent_status",
             "team_send_message",
             "team_manage",
@@ -190,7 +190,7 @@ class TestSystemPluginTools:
         assert reg.get_danger("bash") == DANGER_DANGEROUS
         assert reg.get_danger("read") == DANGER_SAFE
         assert reg.get_danger("websearch") == DANGER_SAFE
-        assert reg.get_danger("subagent_para") == DANGER_DANGEROUS
+        assert reg.get_danger("subagent") == DANGER_DANGEROUS
         assert reg.get_danger("subagent_status") == DANGER_SAFE
 
     def test_icon_cn_name_group(self):
@@ -2090,7 +2090,7 @@ class TestRegistryMetadata:
         load_plugin_tools()
         reg = ToolRegistry.get_instance()
         kept = reg.keep_in_content_tools()
-        assert "subagent_para" in kept
+        assert "subagent" in kept
         assert "write" in kept, "文件写入工具应常驻正文"
         assert "question" in kept, "提问工具应常驻正文"
         # 纯 metadata 语义键（interactive/subagent_task）不再隐式驱动留正文

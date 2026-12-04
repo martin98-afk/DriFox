@@ -25,6 +25,7 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
     owner = "test-welcome-layout"
     registry.register_welcome_tab(owner, "long-page", "长页", lambda ctx: "<p>插件正文</p>" * 200)
     monkeypatch.setattr(window, "_first_run_enabled", False)
+    monkeypatch.setattr(window, "_update_branch", lambda: None)
     monkeypatch.setattr(
         window.history_manager,
         "get_projects",
@@ -88,8 +89,10 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
             ui_app["tm"].resize(1080, height)
             qtbot.waitUntil(lambda: card.geometry() == window.chat_layout.contentsRect())
             assert card.viewer.mapTo(window.chat_scroll_area, QPoint()).y() == 0
-            assert window._session_bar._backdrop.isHidden()
-            assert card.viewer.height() >= card.height() - card._welcome_tab_host.height() - 32
+            session_bar = window._session_bar
+            assert session_bar.isVisible() and session_bar.height() == session_bar.WELCOME_BAND
+            assert not session_bar.title_row.isVisible()
+            qtbot.waitUntil(lambda: card.viewer.height() >= card.height() - card._welcome_tab_host.height() - 32)
             assert card._welcome_tab_host.isVisible()
             assert card._welcome_tab_host.y() >= card._viewer_container.geometry().bottom()
             assert card.height() <= viewport.height()
@@ -110,15 +113,27 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
         window._display_current_session()
         assert window.title_edit.isVisible() and window._share_btn.isVisible()
         frame = ui_app["tm"]._chat_frame
-        backdrop = window._session_bar._backdrop
-        qtbot.waitUntil(lambda: backdrop.pos() == frame.mapToGlobal(QPoint(1, 1)))
-        assert backdrop.width() == frame.width() - 2
+        header = window._session_bar
+        bar = ui_app["tm"].titleBar
+        if bar._is_mac:
+            assert header.isAncestorOf(window.title_edit)
+            assert header.mapToGlobal(header.rect().topLeft()).x() > bar.mapToGlobal(bar.rect().topLeft()).x()
+        else:
+            # 实心标题条是页面布局成员：占页面顶部一行，title_edit 在它内部。
+            qtbot.waitUntil(lambda: header.isVisible() and header.isAncestorOf(window.title_edit))
         assert window._project_branch_container.isVisible() and tray.isHidden()
         assert branch.parentWidget() is window._project_branch_container
         assert not window._project_label.isVisible()
 
         window._create_new_session()
-        qtbot.waitUntil(lambda: tray.isVisible() and window._session_bar.isHidden(), timeout=10000)
+        qtbot.waitUntil(
+            lambda: tray.isVisible()
+            and window._session_bar.height() == window._session_bar.WELCOME_BAND
+            and not window._session_bar.title_row.isVisible(),
+            timeout=10000,
+        )
+        if bar._is_mac:
+            assert window._session_bar.title_row.parentWidget() is window._session_bar
     finally:
         registry.unload_plugin(owner)
         if fallback_branch:

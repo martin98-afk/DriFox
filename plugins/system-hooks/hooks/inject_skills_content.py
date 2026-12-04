@@ -22,7 +22,7 @@ _HEADER = (
     "其余按当前任务需要选用，常规问答和预期明确的修复可直接完成。\n"
 )
 
-_MARKERS = ("<enabled_skills>", "<available_subagents>")
+_MARKERS = ("<enabled_skills>",)
 
 def _session_has_inventory() -> bool:
     """会话消息里是否已带清单（SessionStart 注入过）。

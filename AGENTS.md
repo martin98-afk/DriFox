@@ -35,6 +35,7 @@ pytest tests/ui -m ui                  # A 档全链 UI 测试（默认收集已
 - **依赖组**：dev/build/mac-build/linux-build/gateway；Windows 用 `--all-groups`，mac 用 `build+mac-build`，Linux 用 `build+linux-build`
 - **打包**：`python build.py`（Win+Linux）；mac 额外需 `dmgbuild`+`Pillow`
 - **pytest markers**：`perf`（基准）、`perf_long`（≥30s/场景长跑）、`stress`（稳定性）、`ui`（全链 UI）；`asyncio_mode=auto`
+- **桌面隔离**：pytest 在导入应用前强制设置 Qt `offscreen`，UI 与 perf 测试及其子进程均继承隔离环境；禁止测试激活真实窗口、驱动系统鼠标/键盘或清除 `QT_QPA_PLATFORM`。原生桌面合成基准不在 pytest 自动化中运行。
 - **默认收集排除**：`tests/ui` 与 `tests/perf` 由 `addopts` 排除（前者构建完整主窗口，后者含 25 轮基准与 ≥30s/场景长跑），须显式指定路径才运行
 - **卡死兜底**：`pytest-timeout` 全局 `timeout = 300` + `timeout_method = "thread"`（Windows 可用）。单用例超 300s 即 fail 并打 Python 栈，替代此前无限挂起
 

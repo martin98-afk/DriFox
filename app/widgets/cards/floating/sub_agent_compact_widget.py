@@ -654,7 +654,7 @@ class SubAgentCompactFloatingWidget(QWidget):
         self._update_header_icon()
         header.addWidget(self.header_icon)
 
-        self.title_label = QLabel("子智能体", self)
+        self.title_label = QLabel("子代理", self)
         self.title_label.setObjectName("subAgentTitleLabel")
         self.title_label.setFont(get_unified_font(10, True))
         Colors.refresh()

@@ -71,7 +71,7 @@ app/tools/
 ├── result.py            # ToolResult
 ├── tool_classifier.py   # 工具分类器（danger 分级）
 ├── tool_name_mapper.py  # ToolNameMapper + 元类（别名映射）
-├── bg_manager.py        # BackgroundTask / BackgroundTaskManager
+├── command_runtime.py   # 命令输出解码、Windows 编码与进程配额
 ├── command_safety.py    # 命令执行白名单
 ├── process_job.py / pty_session.py   # 进程与伪终端会话
 ├── task_state.py        # 任务状态

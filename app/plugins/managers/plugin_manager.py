@@ -661,7 +661,7 @@ class PluginManager:
         "scan_repo": "system-core",
         "stage_files": "system-core",
         "bash": "system-core",
-        "background_task": "system-core",
+        "background_task": "terminal",
         "todowrite": "system-core",
         "todoread": "system-core",
         "websearch": "system-web",
@@ -711,6 +711,10 @@ class PluginManager:
             # 1b. 工具级禁用键改写：system-tools:tools:<tool> → <拆分后插件>:tools:<tool>
             remapped: List[str] = []
             for key in mapped:
+                if key == "system-core:tools:background_task":
+                    remapped.append("terminal:tools:background_task")
+                    changed = True
+                    continue
                 if isinstance(key, str) and key.startswith("system-tools:tools:"):
                     tool = key[len("system-tools:tools:") :]
                     owner = self._SPLIT_TOOL_TO_PLUGIN.get(tool)

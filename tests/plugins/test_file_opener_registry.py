@@ -177,28 +177,37 @@ class TestOpenWorkbenchPageReconcile:
         monkeypatch.setattr("app.widgets.tab_manager_window.TabManagerWindow.get_instance", classmethod(lambda cls: _TM()))
         assert fresh_registry.open_workbench_page("file-tree") is page
         # reconcile 必须发生在展开之前（展开会走动画，页在收尾才建）
-        assert [e[0] for e in events] == ["get", "sync", "open", "get"]
+        assert [e[0] for e in events] == ["sync", "open", "get"]
 
-    def test_skips_reconcile_when_page_already_mounted(self, fresh_registry, monkeypatch):
-        page = object()
-        synced = []
+    def test_reconciles_even_when_page_already_mounted(self, fresh_registry, monkeypatch):
+        """★ 页已挂载也必须先 reconcile：自愈重建要先于调用方投递内容
+
+        回归背景：``sync_plugin_pages`` 的「残缺 context 自愈」会销毁重建插件页，
+        而工作台展开动画收尾还会再跑一次 ``refresh_workbench``。旧实现只在
+        「页缺失」时 reconcile，于是首击（工作台关闭态）时投递先落在启动期挂载的
+        残缺页上，200ms 后自愈重建把刚渲染的预览吃掉 —— 表现为「首击只打开文件树、
+        再点一次才预览」。这里断言：reconcile 先跑，返回的是 reconcile 之后的页实例。
+        """
+        stale, fresh = object(), object()
+        events = []
 
         class _Panel:
             def get_plugin_page(self, page_id):
-                return page
+                return fresh if "sync" in events else stale
 
             def sync_plugin_pages(self, tabs, **kwargs):
-                synced.append(True)
+                events.append("sync")
 
         monkeypatch.setattr(fresh_registry, "_workbench_panel", lambda: _Panel())
 
         class _TM:
             def open_workbench_tab(self, page_id):
+                events.append("open")
                 return True
 
         monkeypatch.setattr("app.widgets.tab_manager_window.TabManagerWindow.get_instance", classmethod(lambda cls: _TM()))
-        assert fresh_registry.open_workbench_page("file-tree") is page
-        assert synced == []  # 已挂载：不重复 reconcile（签名未变时虽幂等但没必要）
+        assert fresh_registry.open_workbench_page("file-tree") is fresh
+        assert events == ["sync", "open"]  # 自愈（reconcile）先于展开与投递
 
     def test_panel_none_returns_none(self, fresh_registry, monkeypatch):
         monkeypatch.setattr(fresh_registry, "_workbench_panel", lambda: None)

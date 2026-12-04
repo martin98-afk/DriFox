@@ -63,16 +63,16 @@ class SubAgentRunPanel(QWidget):
         layout.setSpacing(4)
 
         # ── 头部：图标 + 标题 + 统计 + 折叠按钮 ──
-        self._header = _SectionHeader("子智能体", "设置-subagent", self)
+        self._header = _SectionHeader("子代理", "设置-subagent", self)
         # 悬停底色的内缩边距（原 (2,0,2,0) 贴字太紧）
         self._header.layout().setContentsMargins(6, 0, 4, 0)
         self._collapse_btn = DisclosureButton(self._header)
-        self._collapse_btn.setToolTip("折叠子智能体列表")
+        self._collapse_btn.setToolTip("折叠子代理列表")
         self._collapse_btn.clicked.connect(self._on_collapse_clicked)
         hdr_layout = self._header.layout()
         hdr_layout.insertWidget(hdr_layout.count(), self._collapse_btn)
         self._header.setCursor(Qt.PointingHandCursor)
-        self._header.setToolTip("点击折叠子智能体列表")
+        self._header.setToolTip("点击折叠子代理列表")
         self._apply_header_style()
         layout.addWidget(self._header)
 
@@ -346,8 +346,8 @@ class SubAgentRunPanel(QWidget):
     def _set_collapsed(self, collapsed: bool, animate: bool = False) -> None:
         self._collapsed = collapsed
         self._motion.set_expanded(not collapsed, animate=animate)
-        self._collapse_btn.setToolTip("展开子智能体列表" if collapsed else "折叠子智能体列表")
-        self._header.setToolTip("点击展开子智能体列表" if collapsed else "点击折叠子智能体列表")
+        self._collapse_btn.setToolTip("展开子代理列表" if collapsed else "折叠子代理列表")
+        self._header.setToolTip("点击展开子代理列表" if collapsed else "点击折叠子代理列表")
 
     def _ensure_expanded(self) -> None:
         """有任务在跑就展开（新批次到达不沿用上一批的折叠意愿）。"""

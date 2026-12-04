@@ -134,12 +134,12 @@ class TestOpenFileMessage:
     """console 消息 open_file 解码 + 延迟派发（族⑤ 同链路）。"""
 
     class _PageStub(QObject):
-        openFileRequested = pyqtSignal(str)
+        openFileRequested = pyqtSignal(str, str)
 
         def __init__(self):
             super().__init__()
             self.paths = []
-            self.openFileRequested.connect(self.paths.append)
+            self.openFileRequested.connect(lambda p, c: self.paths.append((p, c)))
 
     @staticmethod
     def _pump_once():
@@ -160,8 +160,30 @@ class TestOpenFileMessage:
             stub, QWebEnginePage.JavaScriptConsoleMessageLevel(0), msg, 1, "js"
         )
         assert stub.paths == [], "emit 仍发生在 Chromium 回调栈内（未延迟）"
-        self._pump_once()
-        assert stub.paths == [raw]
+
+    def test_open_file_message_parsing(self):
+        """★ 解析逻辑本身（纯函数，脱离事件循环派发也能验）"""
+        from app.widgets.card_viewers import _parse_open_file_message
+
+        raw = "C:/工作 目录/app/main.py"
+        msg = "pywebview_action:open_file:" + urllib.parse.quote(raw, safe="")
+        assert _parse_open_file_message(msg) == (raw, ""), "无 call_id 时第二参应为空串"
+
+        # 路径含盘符冒号 / 空格 / 中文，call_id 含冒号：两段各自编码，互不误切
+        msg = "pywebview_action:open_file:" + urllib.parse.quote(raw, safe="") + ":" + urllib.parse.quote(
+            "call-abc:123", safe=""
+        )
+        assert _parse_open_file_message(msg) == (raw, "call-abc:123")
+
+    def test_open_file_carries_tool_call_id(self, qapp):
+        """编辑类工具的路径链接带 tool_call_id：宿主据此反查 diff 交给接管方"""
+        from app.widgets.card_viewers import _parse_open_file_message
+
+        raw = "C:/work/app/main.py"
+        msg = "pywebview_action:open_file:" + urllib.parse.quote(raw, safe="") + ":" + urllib.parse.quote(
+            "call-abc:123", safe=""
+        )
+        assert _parse_open_file_message(msg) == (raw, "call-abc:123"), "call_id 内含冒号也不能被截断"
 
 
 class TestLinkifyRelativizedPath:

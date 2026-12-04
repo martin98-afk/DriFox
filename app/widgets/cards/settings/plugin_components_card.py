@@ -103,6 +103,13 @@ _SOURCE_TAG_STYLE = (
 )
 
 _TEXT_LABEL_STYLE = "color: {color}; background: transparent; border: none; {weight}{font_size} {font_family}"
+# 零工具组件行：只标注不提供开关（见 ComponentRow.set_side_effect_only）
+_SIDE_EFFECT_ONLY_TEXT = "未注册工具 · 加载期副作用"
+_SIDE_EFFECT_ONLY_TIP = (
+    "该插件的 tools 组件不注册可调用工具，只在加载期执行副作用"
+    "（例如把随包的运行时注入 PATH）。\n"
+    "关闭它会让该副作用一并失效，因此这里不提供开关。"
+)
 # 未搜索时挂载的小节数（首个插件清单可能上百个，全挂载会拖垮设置页）
 _PAGE_SIZE = 40
 # 搜索后结果通常很少，放宽上限但仍保留天花板
@@ -124,7 +131,7 @@ _ITEM_SEARCH_MIN_LEN = 2
 
 # ── token 占用估算 ──────────────────────────────────
 #
-# 组件开着是有成本的：工具把 schema 塞进每轮请求，智能体把列表注入系统提示词。
+# 组件开着是有成本的：工具把 schema 塞进每轮请求。
 # 设置页要能看出「这个插件占了多少」，所以按**实际注入的内容**来估，
 # 而不是按文件行数之类的代理指标。
 #
@@ -156,30 +163,6 @@ def _estimate_tools_tokens(plugin_name: str) -> tuple:
     return total, count
 
 
-def _estimate_agents_tokens(plugin_name: str) -> tuple:
-    """智能体：按 get_available_subagents_for_prompt 的注入格式计算
-
-    格式必须与 app/core/agent.py 保持一致（含标题行、描述截断 300 字），
-    否则估算值会和实际注入的 token 数对不上。
-    """
-    from app.core.conversation.agent import AgentManager
-
-    mgr = AgentManager.get_instance()
-    names = mgr._plugin_agents.get(plugin_name) or set()
-    parts: List[str] = []
-    count = 0
-    for name in sorted(names):
-        agent = mgr.get_agent(name)
-        if agent is None or not agent.is_subagent():
-            continue
-        count += 1
-        parts.append(f"- **{agent.name}**: {agent.description[:300]}")
-    if not parts:
-        return 0, 0
-    text = "\n".join(["## Available Subagents\n可直接使用的子智能体列表(可供subagent_para使用)："] + parts)
-    return _estimate_tokens(text), count
-
-
 def estimate_component_tokens(plugin_name: str, component: str) -> tuple:
     """估算该插件某类组件注入 prompt 的 token 占用
 
@@ -193,8 +176,6 @@ def estimate_component_tokens(plugin_name: str, component: str) -> tuple:
     try:
         if component == "tools":
             result = _estimate_tools_tokens(plugin_name)
-        elif component == "agents":
-            result = _estimate_agents_tokens(plugin_name)
         else:
             result = (0, 0)
     except Exception as e:
@@ -320,6 +301,10 @@ class ComponentRow(CardWidget):
         self._items_loaded = False
         self._items_stale = True  # 细项数据是否已过期（组件开关后为 True）
         self._item_rows: Dict[str, ItemRow] = {}
+        # 零工具插件（tools/ 只在加载期做副作用）：不暴露整类开关
+        self._side_effect_only = False
+        self._last_tokens = 0
+        self._last_count = 0
         # 首次展开时由 PluginSectionWidget 注入（请求卡片现枚举细项）
         self.expand_requested_cb = None
         # 高度变化通知（细项展开/收起后由宿主卡片重算 fixedHeight）
@@ -355,7 +340,6 @@ class ComponentRow(CardWidget):
         header_layout.addStretch(1)
 
         # token 占用：工具 = 每轮请求带上的 function schema，
-        # 智能体 = 注入系统提示词的子智能体列表
         self._token_label = QLabel("")
         self._token_label.setStyleSheet(self._muted_style)
         self._token_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -407,7 +391,7 @@ class ComponentRow(CardWidget):
 
     def mouseReleaseEvent(self, e):
         """点击卡片任意位置切换细项展开（开关与展开按钮除外）"""
-        if e.button() == Qt.LeftButton and supports_items(self._component):
+        if e.button() == Qt.LeftButton and supports_items(self._component) and not self._side_effect_only:
             if not self._hit_interactive_child(e.pos()):
                 self._expand_btn.setChecked(not self._expand_btn.isChecked())
         super().mouseReleaseEvent(e)
@@ -535,10 +519,40 @@ class ComponentRow(CardWidget):
 
     def set_tokens(self, tokens: int, count: int) -> None:
         """显示 token 占用；tokens<=0 表示该组件无上下文成本（留空）"""
-        if tokens <= 0:
+        self._last_tokens = tokens
+        self._last_count = count
+        self._render_tokens()
+
+    def _render_tokens(self) -> None:
+        if self._side_effect_only:
+            self._token_label.setText(_SIDE_EFFECT_ONLY_TEXT)
+            return
+        if self._last_tokens <= 0:
             self._token_label.setText("")
             return
-        self._token_label.setText(f"{count} 项 · ≈{tokens:,} tokens")
+        self._token_label.setText(f"{self._last_count} 项 · ≈{self._last_tokens:,} tokens")
+
+    def set_side_effect_only(self, side_effect_only: bool) -> None:
+        """零工具插件只标注、不给整类开关。
+
+        有些插件（node-runtime / python-runtime）的 tools/ 目录不注册任何可调用
+        工具，register() 只在加载期做副作用（把随包运行时注入 PATH）。开关留着
+        会被当成普通工具组误关，实际连带关掉注入——依赖 npx/uvx 的 MCP 全部
+        起不来。这类行只保留提示，不提供关闭入口。
+        """
+        if self._side_effect_only == side_effect_only:
+            return
+        self._side_effect_only = side_effect_only
+        self.switch.setVisible(not side_effect_only)
+        self._expand_btn.setVisible(not side_effect_only and supports_items(self._component))
+        self._token_label.setToolTip(_SIDE_EFFECT_ONLY_TIP if side_effect_only else "")
+        self._render_tokens()
+        if side_effect_only:
+            self.setCursor(Qt.ArrowCursor)
+        elif supports_items(self._component):
+            self.setCursor(Qt.PointingHandCursor)
+        else:
+            self.setCursor(Qt.ArrowCursor)
 
     # ── 交互 ──
 
@@ -988,10 +1002,15 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             if not visible:
                 continue
             if row is not None:
-                row.set_checked_silent(pm.is_component_enabled(name, comp))
+                enabled = pm.is_component_enabled(name, comp)
+                row.set_checked_silent(enabled)
                 # token 占用：工具=每轮请求的 schema，智能体=注入系统提示词的列表
                 tokens, count = estimate_component_tokens(name, comp)
                 row.set_tokens(tokens, count)
+                # 零工具插件（tools/ 只在加载期做副作用，如注入 PATH）不提供
+                # 整类开关：关掉会把副作用一起关掉。仅在组件本身启用时判定——
+                # 被关掉的组件本来就枚举不到工具，仍需保留开关让用户能打开。
+                row.set_side_effect_only(comp == "tools" and enabled and count == 0)
 
             # 搜索命中细项 → 自动展开并只显示命中的条目
             if comp in hits:
@@ -1260,6 +1279,9 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
                         continue
                     tokens, count = estimate_component_tokens(section.plugin_name, comp)
                     row.set_tokens(tokens, count)
+                    row.set_side_effect_only(
+                        comp == "tools" and pm.is_component_enabled(section.plugin_name, comp) and count == 0
+                    )
                     # 只重建目标组件：整类开关会改变该组件下细项的可用性。
                     # 单个条目开关时 rebuild_items 为 None，列表原样保留。
                     # ★ 且仅组件当前「启用」时重建：关闭方向的热重载会把工具

@@ -82,7 +82,7 @@ def test_no_args_without_running_tasks_warns(env):
 
     _handler.handle_command("")
 
-    assert state["notifies"][0][0] == "暂无运行中的子智能体"
+    assert state["notifies"][0][0] == "暂无运行中的子代理"
 
 
 class _FakeExecutor:

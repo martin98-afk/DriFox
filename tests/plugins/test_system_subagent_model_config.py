@@ -166,3 +166,36 @@ def test_migrate_skips_when_legacy_value_empty(monkeypatch):
     handler._migrate_legacy_default_model()
 
     assert state["writes"] == []
+
+
+def test_tier_fields_save_and_reopen(qapp, tmp_path, monkeypatch):
+    import json
+
+    from app.plugins.contracts.plugin_config import parse_config_schema
+    from app.plugins.contracts.subagent import MODEL_TIERS
+    from app.plugins.managers.plugin_config_store import PluginConfigStore
+    from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
+    from app.widgets.cards.settings.plugin_config_form import PluginConfigForm
+
+    registry = PluginConfigRegistry()
+    monkeypatch.setattr(PluginConfigRegistry, "get_instance", lambda: registry)
+    monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(PluginConfigForm, "_load_model_options", lambda self: (("", "跟随当前会话模型"), ("P:M", "P:M")))
+    manifest = json.loads((_MANAGER_PATH.parent / ".drifox-plugin/plugin.json").read_text())
+    schema = parse_config_schema("system-subagent", manifest["config_schema"])
+    assert schema is not None
+    registry.register(schema)
+    form = PluginConfigForm("system-subagent")
+    switch = form._rows["tiered_models"]
+    assert not switch.isChecked()
+    switch.setChecked(True)
+    for tier in MODEL_TIERS:
+        picker = form._rows[f"model_{tier}"]._combo
+        assert picker.currentText() == "跟随统一模型"
+        picker.setCurrentIndex(1)
+    reopened = PluginConfigForm("system-subagent")
+    assert reopened._rows["tiered_models"].isChecked()
+    for tier in MODEL_TIERS:
+        assert reopened._rows[f"model_{tier}"].currentData() == "P:M"
+    reopened._rows["tiered_models"].setChecked(False)
+    assert PluginConfigStore().get("system-subagent", "model_top") == "P:M"

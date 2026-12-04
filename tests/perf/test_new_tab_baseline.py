@@ -23,6 +23,7 @@
 """
 
 import json
+import os
 import re
 import statistics
 import time
@@ -30,6 +31,11 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+
+# pytest 全局夹具强制使用离屏 Qt。这个基准原本依赖真实 WebEngine 窗口，
+# 在离屏平台创建 QWebEngineView 会触发原生崩溃，也会违反测试不触碰桌面的约束。
+if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+    pytest.skip("真实 WebEngine 窗口基准不在桌面隔离测试进程中运行", allow_module_level=True)
 
 # ── Qt 属性必须在 QApplication 创建前设置（与 main.py 对齐）──────────────────
 from PyQt5.QtCore import Qt, QEventLoop, QTimer

@@ -53,7 +53,7 @@ class ProbeSurface(QAbstractVideoSurface):
 
 
 def main():
-    app = QApplication(sys.argv)
+    app = QApplication([*sys.argv, "-platform", "offscreen"])
     surface = ProbeSurface()
     player = QMediaPlayer(None, QMediaPlayer.VideoSurface)
     player.setVideoOutput(surface)

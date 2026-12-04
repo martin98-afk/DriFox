@@ -11,6 +11,7 @@
 """
 
 import atexit
+import os
 import threading
 from copy import deepcopy
 from contextlib import contextmanager
@@ -47,6 +48,27 @@ class ListDictValidator(ConfigValidator):
         if isinstance(value, list):
             return value
         return []
+
+class OptionalFolderPathValidator(ConfigValidator):
+    """可空目录路径：空 = 用内置默认；非空时按存在性校验，但**不自动建目录**。
+
+    不用 qfluentwidgets 的 FolderValidator：它的 correct() 会就地 mkdir。配置可能
+    随云同步落到另一台机器，加载时就地建目录会在别人的盘符上造出一堆空目录。
+    路径失效时不改值（保留用户设置），运行时由 get_default_workspaces_dir()
+    回退内置默认。
+    """
+
+    def validate(self, value):
+        text = str(value or "").strip()
+        if not text:
+            return True
+        try:
+            return os.path.isdir(os.path.expanduser(text))
+        except OSError:
+            return False
+
+    def correct(self, value):
+        return str(value or "").strip()
 
 
 # 配置迁移注册表（P0-7）：启动时由 Settings._run_migrations 串行执行。
@@ -813,13 +835,19 @@ class Settings(QConfig):
     auto_start = ConfigItem("General", "AutoStart", False, BoolValidator())
 
     # 版本信息
-    current_version = "v0.7.8"
+    current_version = "v0.7.9"
     # 构建变体：pyqt5 | pyside6。同一 Release 同时挂两套安装包，更新器据此选包，
     # 插件市场据此选官方插件库分支（pyqt5 → main，pyside6 → pyside6）。
     # CI 构建期由 release.yml 的 Inject build_variant 步骤按 matrix 覆写，缺省取本分支值。
     # 注意：这是构建期注入的类属性，不是用户配置项，勿手改——改错会拉到跨 Qt 绑定的包。
     build_variant = "pyqt5"
     # 通用设置
+    # 默认项目目录根：未绑定根目录的项目在此自动建目录（空 = 内置默认
+    # ~/.drifox/workspaces；指定 DRIFOX_DATA_DIR 时随实例隔离）。
+    # 只影响之后自动创建的目录，不迁移已有项目的已持久化工作目录。
+    default_workspaces_dir = ConfigItem(
+        "General", "DefaultWorkspacesDir", "", OptionalFolderPathValidator()
+    )
     auto_check_update = ConfigItem("General", "AutoCheckUpdate", True, BoolValidator())
     # 接收 Beta 更新：开启后检查更新拉 releases 列表（含 prerelease），否则仅走正式版 latest
     allow_beta_update = ConfigItem("General", "AllowBetaUpdate", False, BoolValidator())

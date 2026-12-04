@@ -76,7 +76,7 @@ def run_theme_switch_scenario(
     from app.utils.theme_manager import theme_manager
     from app.utils.theme_mode import broadcast_theme_refresh
 
-    app = QApplication.instance() or QApplication(sys.argv)
+    app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
     cfg = Settings.get_instance()
 
     pair = _pick_theme_pair()
@@ -172,7 +172,7 @@ def run_theme_switch_scenario(
 if __name__ == "__main__":
     from PyQt5.QtWidgets import QApplication
 
-    _app = QApplication.instance() or QApplication(sys.argv)
+    _app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
     duration = 30.0
     if env_full_mode():

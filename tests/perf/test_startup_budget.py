@@ -157,12 +157,10 @@ def _run_once(data_dir: Path, exit_ms: int) -> float | None:
             + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""),
         }
     )
-    # 必须真实渲染：offscreen 会改变首窗路径与耗时
-    env.pop("QT_QPA_PLATFORM", None)
 
     t0 = time.perf_counter()
     proc = subprocess.Popen(
-        [_PY, str(_ENTRY)],
+        [_PY, "-m", "tests._desktop_isolation", str(_ENTRY)],
         cwd=str(data_dir),
         env=env,
         stdout=subprocess.DEVNULL,

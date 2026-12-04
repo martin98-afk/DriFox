@@ -51,6 +51,14 @@ def qapp():
     yield app
 
 
+@pytest.fixture(autouse=True)
+def _drain_panel_deletions(qapp):
+    from PyQt5.QtCore import QCoreApplication, QEvent
+
+    yield
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
 @pytest.fixture()
 def panel(qapp):
     p = SubAgentRunPanel()
@@ -368,6 +376,7 @@ def bridge_env(fresh_registry, card):
 def test_bridge_binds_manager_and_projects_task(bridge_env):
     bridge, _reg, host, manager, card = bridge_env
     executor = _FakeExecutor("coder", "写代码", {"模型名称": "gpt-4o"})
+    executor.display_name = "代码审阅员"
     manager._running_tasks["t1"] = executor
 
     manager.task_started.emit("t1", "coder", "写代码")
@@ -376,6 +385,7 @@ def test_bridge_binds_manager_and_projects_task(bridge_env):
     assert panel is not None
     assert panel.has_task("t1") is True
     assert panel._rows["t1"].model_name == "gpt-4o"
+    assert panel._rows["t1"].agent_label.text().strip() == "代码审阅员"
 
 
 def test_bridge_forwards_executor_progress(bridge_env):

@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """回归：左侧 UI 插件开合、窗口最大化/还原时，聊天正文不得被换成占位框。
 
-采集的是**真实桌面合成像素**（screen.grabWindow(0)）而非 Qt 可见标志：
-本轮历史 bug（右栏收起后正文 4131→0）只在合成层可见，isVisible() 全程为真。
+开合过程中逐帧检查正文视图、占位框与重绘状态。
 
 覆盖：
 - open / close：左侧插件卡片展开/收起全程，聊天正文保持可读；
@@ -10,13 +9,13 @@
 - maximize / restore：窗口状态切换全程 `_resize_preview_active` 保持 False。
 """
 import pytest
-from PyQt5.QtCore import QPoint, QRect
-from PyQt5.QtGui import QImage
+
+from tests.ui._chat_pixels import count_body_pixels
 from PyQt5.QtWidgets import QApplication, QWidget
 
 
 class _DockCard(QWidget):
-    """最小左侧停靠卡：有背景、有最小宽，便于肉眼/像素定位。"""
+    """用于验证左侧卡片布局的最小停靠控件。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -28,40 +27,18 @@ class _DockCard(QWidget):
 def _make_chat_card(tm, mw, qtbot):
     from app.widgets.message_card import MessageCard
 
-    screen = QApplication.primaryScreen()
-    tm.resize(min(1400, screen.availableGeometry().width()), 760)
-    tm.move(screen.availableGeometry().topLeft())
-    tm.raise_()
-    tm.activateWindow()
+    tm.resize(1400, 760)
     qtbot.wait(400)
     card = MessageCard(role="assistant")
     qtbot.addWidget(card)
-    mw.chat_layout.addWidget(card)
+    mw.chat_layout.insertWidget(0, card)
     card.set_content("\n\n".join(["<span style='color:#f00883'>█████████████████████████████████</span>"] * 6))
     card.ensure_rendered()
     qtbot.waitUntil(lambda: card.viewer._is_js_ready and card.viewer.isVisible(), timeout=30000)
-    mw.chat_scroll_area.ensureWidgetVisible(card)
+    mw.chat_scroll_area.verticalScrollBar().setValue(0)
     mw._do_debounced_resize()
     qtbot.wait(400)
     return card
-
-
-def _painted(screen, card, mw):
-    """统计卡片正文区域里的亮粉像素（卡片底色/侧栏都不会被误计）。"""
-    vp = mw.chat_scroll_area.viewport()
-    rect = (
-        QRect(card.viewer.mapToGlobal(QPoint()), card.viewer.size())
-        .intersected(QRect(vp.mapToGlobal(QPoint()), vp.size()))
-        .intersected(screen.geometry())
-    )
-    if rect.isEmpty():
-        return 0
-    shot = screen.grabWindow(0, rect.x(), rect.y(), min(rect.width(), 290), rect.height()).toImage()
-    shot = shot.convertToFormat(QImage.Format_RGB32)
-    ptr = shot.constBits()
-    ptr.setsize(shot.byteCount())
-    buf = bytes(ptr)
-    return sum(buf[i + 2] > 180 and buf[i + 1] < 70 and 75 < buf[i] < 180 for i in range(0, len(buf) - 3, 32))
 
 
 def _toggle_left_card(tm, card_id, open_it):
@@ -78,7 +55,6 @@ def _toggle_left_card(tm, card_id, open_it):
 def test_left_card_toggle_keeps_chat_text(ui_app, qtbot, opening, request):
     """插件开/关全程聊天正文保持可见：不得切占位框、不得整片闪空。"""
     tm, mw = ui_app["tm"], ui_app["chat_window"]
-    screen = QApplication.primaryScreen()
     card = _make_chat_card(tm, mw, qtbot)
     card_id = "t-left-toggle-open" if opening else "t-left-toggle-close"
     from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
@@ -87,17 +63,22 @@ def test_left_card_toggle_keeps_chat_text(ui_app, qtbot, opening, request):
     if not opening:
         _toggle_left_card(tm, card_id, True)
         qtbot.wait(600)
-    before = _painted(screen, card, mw)
-    if before <= 20:
-        # 采集器不可用（窗口被别的桌面窗口遮挡 / 合成层取不到）≠ 产品回归：
-        # 跳过而不是误报，避免与他人并行跑 UI 测试时互相污染。
-        pytest.skip(f"桌面不可采样（baseline={before}），跳过像素断言")
+    pixel_counts = []
     frames = []
     try:
+        qtbot.waitUntil(lambda: count_body_pixels(card) > 20, timeout=5000)
+        before = count_body_pixels(card)
         _toggle_left_card(tm, card_id, opening)
         for _ in range(28):
             qtbot.wait(8)
-            frames.append(_painted(screen, card, mw))
+            pixel_counts.append(count_body_pixels(card))
+            frames.append(
+                (
+                    card.viewer.isVisible(),
+                    not card.resize_placeholder.isVisible(),
+                    tm._content_area.updatesEnabled(),
+                )
+            )
     finally:
         from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
@@ -106,7 +87,10 @@ def test_left_card_toggle_keeps_chat_text(ui_app, qtbot, opening, request):
         mw.chat_layout.removeWidget(card)
         card.hide()
         card.deleteLater()
-    assert min(frames) > before * 0.12, f"opening={opening}: 正文像素基线={before}，逐帧={frames}"
+    assert min(pixel_counts) > before * 0.12, f"正文像素基线={before}，逐帧={pixel_counts}"
+    assert all(visible and no_placeholder and updates for visible, no_placeholder, updates in frames), (
+        f"opening={opening}: 对话区绘制中断：{frames}"
+    )
 
 
 @pytest.mark.ui
@@ -123,6 +107,13 @@ def test_history_rail_stays_visible_with_left_card(ui_app, qtbot):
         qtbot.waitUntil(rail.surface.isVisible)
         _toggle_left_card(tm, card_id, True)
         qtbot.waitUntil(lambda: tm._global_left_wrapper.width() > 100)
+        if tm.titleBar._is_mac:
+            min_control_width = tm.titleBar.MAC_TRAFFIC_LIGHT_PAD + tm.titleBar._sidebar_btn.width() + 8
+            qtbot.waitUntil(
+                lambda: tm.titleBar.width() == max(tm._tab_panel.width(), min_control_width),
+                timeout=3000,
+            )
+            assert tm.titleBar.width() < tm._tab_frame.width()
         # 停靠卡中的控件经常切换页面；其 Hide 和 ParentChange 不应影响会话刻度。
         child = QWidget(tm._global_left_wrapper)
         child.show()
@@ -145,6 +136,11 @@ def test_left_card_width_animates(ui_app, qtbot, monkeypatch):
     _make_chat_card(tm, mw, qtbot)
     monkeypatch.setattr(Animations, "motion_enabled", classmethod(lambda cls: True))
     card_id = "t-left-toggle-slide"
+    tm.set_workbench_visible(False, animate=False)
+    tm._tab_panel._collapsed = False
+    tm._tab_panel._collapsed_by_squeeze = False
+    tm._tab_panel.sync_collapsed_ui()
+    tm._saved_panel_frame_width = tm._splitter.sizes()[0]
     start_w = tm._splitter.sizes()[0]
     from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
@@ -244,7 +240,6 @@ def test_window_state_change_keeps_chat_text(ui_app, qtbot, state):
         # 窗口的 WebEngine 硬件合成层采不到），也会让 tm.resize 失效。
         tm.showNormal()
         tm.resize(min(1200, QApplication.primaryScreen().availableGeometry().width()), 760)
-        tm.move(QApplication.primaryScreen().availableGeometry().topLeft())
         qtbot.wait(500)
         mw.chat_layout.removeWidget(card)
         card.hide()
@@ -253,3 +248,35 @@ def test_window_state_change_keeps_chat_text(ui_app, qtbot, state):
     assert not any(p for p, _f, _v in bad), f"{state}: 切换期进入了 resize 预览（正文换占位）：{bad}"
     assert not any(f for _p, f, _v in bad), f"{state}: 切换期冻结了对话区绘制：{bad}"
     assert not any(v for _p, _f, v in bad), f"{state}: 切换期 viewer 被隐藏：{bad}"
+
+@pytest.mark.ui
+def test_history_header_actions_receive_clicks(ui_app, qtbot):
+    from pathlib import Path
+
+    from PyQt5.QtCore import Qt
+
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+    tm, chat = ui_app["tm"], ui_app["chat_window"]
+    registry = UIPluginRegistry.get_instance()
+    card_id = "history-manager"
+    plugin = Path(__file__).resolve().parents[2] / "plugins" / card_id
+    assert registry.ensure_plugin_loaded(card_id, plugin)
+    registry.hide_floating_card_globally(card_id)
+    registry.toggle_floating_card(card_id, main_widget=chat)
+    try:
+        page = registry.get_floating_card_widget(card_id, main_widget=chat)
+        qtbot.waitUntil(page.isVisible)
+        archived = next(btn for btn in page._sub_buttons if btn.tab_id == "archived")
+        for button in (archived, page._close_btn):
+            def hit():
+                return tm.childAt(tm.mapFromGlobal(button.mapToGlobal(button.rect().center())))
+
+            qtbot.waitUntil(lambda: hit() is button or button.isAncestorOf(hit()))
+            target = hit()
+            qtbot.mouseClick(target, Qt.LeftButton, pos=target.mapFromGlobal(button.mapToGlobal(button.rect().center())))
+            if button is archived:
+                qtbot.waitUntil(lambda: page._current_tab == "archived")
+        qtbot.waitUntil(lambda: not page.isVisible())
+    finally:
+        registry.hide_floating_card_globally(card_id)

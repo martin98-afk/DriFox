@@ -89,10 +89,10 @@ class TestGeometryFollowsWindow:
         overlay = tm_window._wb_overlay
         overlay.place(400)
         # 右缘内缩 EDGE_INSET、顶接标题栏：局部 (ww-inset-w, titlebar_h) 换全局
-        expected = tm_window.mapToGlobal(QPoint(1000 - overlay.EDGE_INSET - 400, overlay._titlebar_h))
+        expected = tm_window.mapToGlobal(QPoint(1000 - overlay.EDGE_INSET - 400, overlay._titlebar_h + overlay.EDGE_INSET))
         assert (overlay.x(), overlay.y()) == (expected.x(), expected.y())
         assert overlay.width() == 400
-        assert overlay.height() == 800 - overlay._titlebar_h
+        assert overlay.height() == overlay.MAX_HEIGHT
 
     def test_sync_refollows_window_move(self, tm_window):
         overlay = tm_window._wb_overlay
@@ -101,7 +101,7 @@ class TestGeometryFollowsWindow:
         overlay.show()
         tm_window.move(120, 90)  # moveEvent 内部已触发 _sync_wb_overlay_geometry
         tm_window._sync_wb_overlay_geometry()
-        expected = tm_window.mapToGlobal(QPoint(1000 - overlay.EDGE_INSET - 400, overlay._titlebar_h))
+        expected = tm_window.mapToGlobal(QPoint(1000 - overlay.EDGE_INSET - 400, overlay._titlebar_h + overlay.EDGE_INSET))
         assert (overlay.x(), overlay.y()) == (expected.x(), expected.y())
 
 

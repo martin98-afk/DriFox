@@ -15,7 +15,7 @@ prompt_sections:
   --load=: "load_missing"
 ---
 
-## 子智能体创建规范（公共，所有 section 共享）
+## 子代理创建规范（公共，所有 section 共享）
 
 > 以下规范被 `create` 与 `load_missing` 两个 section 共同引用，
 > 置于 section 之外保证 `select_prompt` 过滤后始终保留（所有命令注入时都能看到）。
@@ -89,15 +89,12 @@ mkdir -p ~/.drifox/plugins/user-custom/agents/
 | 新建智能体 | `~/.drifox/plugins/user-custom/agents/<role>.md` |
 | 团队模板 yaml | `~/.drifox/plugins/user-custom/team_templates/<name>.yaml` |
 
-`<role>`：kebab-case，2-4 单词（与 Available Subagents 命名风格一致，如 `perf-tester`）。
+`<role>`：kebab-case，2-4 单词（与 subagent_list 查询结果 命名风格一致，如 `perf-tester`）。
 `<name>`：kebab-case，2-4 单词，表达团队核心用途（如 `perf-test-team`）。
 
 ### 5. 新建智能体的加载时机（必须在写入后告知用户）
 
-> ⚠️ 本次流程仅创建了 `.md` 文件，新角色**不会**自动加入当前会话的 `Available Subagents`。
-> - 下次 `/team --load=<name>` 时若 watchfile 重载已完成，新角色立即可用
-> - 若 watchfile 未触发（罕见），重启 DriFox 后可用
-> - 当前会话内不能用 `subagent_para` 调起新角色
+> 创建后用 subagent_list 核实热加载状态，再使用该角色。
 
 ## 轨道判定（本命令的两条路径）
 
@@ -108,7 +105,9 @@ mkdir -p ~/.drifox/plugins/user-custom/agents/
 <!-- section:create -->
 ## 任务：创建 DriFox 团队模板
 
-请根据以下描述，创建一个新的团队模板 yaml 文件。如果所需的角色不在 Available Subagents 中，**允许在 user-custom/agents/ 下新建智能体**（详见下方 A-F 规则与上方「子智能体创建规范」）。
+查找指定角色时，用 `subagent_list(query="<角色 ID 或显示名>")` 搜索整个目录。命中时使用返回的 `id`；浏览时按 `next_offset` 翻页。首页未列出的角色仍可能存在，判断缺失前应按名称查询，必要时换职责关键词。
+
+请根据以下描述，创建一个新的团队模板 yaml 文件。如果所需的角色不在 subagent_list 查询结果 中，**允许在 user-custom/agents/ 下新建智能体**（详见下方 A-F 规则与上方「子代理创建规范」）。
 
 ### 用户需求描述
 $ARGUMENTS
@@ -120,7 +119,7 @@ $ARGUMENTS
 > 本轨道不生成 yaml、不弹 question、不输出交付表格；原 A~F 流程仅在模板轨道执行。
 
 1. **解析角色**：从用户原话提炼成员角色与职责（leader 由 `team_manage` 自动承担，不占 members 名额），总数 2~5。
-2. **比对 Available Subagents**：角色不存在时就近替换（如「美术」→ technical-artist）；无法替换的角色直接丢弃，不为它新建 .md。
+2. **比对 subagent_list 查询结果**：角色不存在时就近替换（如「美术」→ technical-artist）；无法替换的角色直接丢弃，不为它新建 .md。
 3. **提炼 team_role**：从用户原话浓缩一句（团队职责与目标）。
 4. **直接调用** `team_manage(action="create", team_name=<kebab-case 短名>, team_role=<一句职责>, members=[{agent_name, description}...])`。
 5. **开窗与派单**：`queued/pending_window` 表示开窗请求已提交。用 `team_manage(action="list")` 确认目标已出现在成员表后，再按 `角色@窗口ID` 派单。若回执提示在本轮结束后开窗，先结束本轮，在下一轮查看。
@@ -132,9 +131,9 @@ $ARGUMENTS
 #### A. 角色检测总则
 
 1. **解析用户描述** → 提取所需角色列表（含 `leader` 必须为第一位）
-2. **对比 `## Available Subagents` 节** → 把每个角色标记为：
-   - ✅ 已有（Available Subagents 中存在）→ 直接进 yaml
-   - ❌ 缺失（Available Subagents 中不存在）→ 进入步骤 B
+2. **对比 subagent_list 查询结果** → 把每个角色标记为：
+   - ✅ 已有（subagent_list 查询结果 中存在）→ 直接进 yaml
+   - ❌ 缺失（subagent_list 查询结果 中不存在）→ 进入步骤 B
 3. 在聊天内输出"团队成员检测结果"表格（模板见步骤 F）
 
 #### B. 缺失角色处理流程
@@ -150,8 +149,8 @@ question: 缺失智能体 "<role>"，是否在 user-custom/agents/ 新建？
     4. 改名（输入新名字后重新比对）
 ```
 
-- **选项 1**：按上方「子智能体创建规范」第 1/2 节，用 `write` 工具写入完整骨架，记录为 🆕 已创建
-- **选项 2**：从 Available Subagents 中选最相似的 1-2 个作为替换，记录为 ✅ 已有（替代）
+- **选项 1**：按上方「子代理创建规范」第 1/2 节，用 `write` 工具写入完整骨架，记录为 🆕 已创建
+- **选项 2**：从 subagent_list 查询结果 中选最相似的 1-2 个作为替换，记录为 ✅ 已有（替代）
 - **选项 3**：记录为 ⏭️ 已跳过，**不写入 yaml**
 - **选项 4**：用户输入新名 → 回到步骤 A-2 重新比对 → 重复 B 流程
 
@@ -160,7 +159,7 @@ question: 缺失智能体 "<role>"，是否在 user-custom/agents/ 新建？
 | 场景 | 处理 |
 |---|---|
 | 用户跳过所有缺失角色 | 警告"团队不完整"，仍生成 yaml（不含跳过角色），提示用户后续手动补 |
-| 角色名与已有冲突 | 用 question 弹窗提供候选改名（如 `<role>-2`、`my-<role>`），用户选其一或手动输入；新名不能与 Available Subagents 已有角色重名 |
+| 角色名与已有冲突 | 用 question 弹窗提供候选改名（如 `<role>-2`、`my-<role>`），用户选其一或手动输入；新名不能与 subagent_list 查询结果 已有角色重名 |
 | `mkdir` 失败 | 弹窗提示手动执行命令，提供复制粘贴命令 |
 | `write` 失败 | 同上，附带失败原因 |
 | 用户描述过短无法解析角色 | 用 question 反问"请补充团队核心职责"，最多 2 轮澄清后兜底（按通用 4 角色 `leader`+`plan`+`build`+`code-reviewer` 模板生成 yaml） |
@@ -174,8 +173,8 @@ question: 缺失智能体 "<role>"，是否在 user-custom/agents/ 新建？
 
 | 角色 | 状态 | 来源 | 说明 |
 |---|---|---|---|
-| leader | ✅ 已有 | Available Subagents | 团队 Leader |
-| build | ✅ 已有 | Available Subagents | 编码实现 |
+| leader | ✅ 已有 | subagent_list 查询结果 | 团队 Leader |
+| build | ✅ 已有 | subagent_list 查询结果 | 编码实现 |
 | perf-tester | ❌ 缺失 | 将新建 | 压测执行 |
 | perf-analyzer | ❌ 缺失 | 将新建 | 压测分析 |
 ```
@@ -198,7 +197,7 @@ question: 缺失智能体 "<role>"，是否在 user-custom/agents/ 新建？
 
 **状态 emoji 对照**：`✅` 已有 / `❌` 缺失（待确认）/ `🆕` 已创建 / `⏭️` 已跳过。
 
-**重要提示**（必须在 D-2 之后追加告知用户，见上方「子智能体创建规范」第 5 节加载时机说明）。
+**重要提示**（必须在 D-2 之后追加告知用户，见上方「子代理创建规范」第 5 节加载时机说明）。
 
 ### 模板格式规范
 
@@ -210,7 +209,7 @@ template_name: <与文件名 stem 一致>
 description: <一句话描述团队用途>
 agents:
   - agent_name: leader      # 固定第一位：团队 Leader，统筹任务拆解/分发/汇总
-    description: <leader 的角色描述，从 Available Subagents 节中提取>
+    description: <leader 的角色描述，从 subagent_list 查询结果 节中提取>
   - agent_name: <角色名2>   # 其余成员按需选择
     description: <该角色的描述>
   - agent_name: <角色名3>
@@ -220,16 +219,16 @@ agents:
 
 #### 角色名来源（已扩展）
 
-`agent_name` 来源**优先**从你的系统提示词中 `## Available Subagents` 节列出的子智能体名称中选取。
+`agent_name` 来源**优先**从subagent_list 返回结果中列出的子代理名称中选取。
 
-**如果某个所需角色不在 Available Subagents 中**，遵循上方「子智能体创建规范」在 `~/.drifox/plugins/user-custom/agents/` 创建该角色的智能体定义（仅用户确认后才创建）。
+**如果某个所需角色不在 subagent_list 查询结果 中**，遵循上方「子代理创建规范」在 `~/.drifox/plugins/user-custom/agents/` 创建该角色的智能体定义（仅用户确认后才创建）。
 
-所有 Available Subagents 列出的子智能体 + 本流程新建的角色都可作为团队成员角色。
+所有 subagent_list 查询结果 列出的子代理 + 本流程新建的角色都可作为团队成员角色。
 
 #### 角色描述（description）要求
 
 每个 `agent` 条目必须带 `description` 字段（**必填**）：
-- Available Subagents 中已有的角色 → 从 `## Available Subagents` 节对应描述提取
+- subagent_list 查询结果 中已有的角色 → 从 subagent_list 查询结果对应描述提取
 - 本流程新建的角色 → 从你刚才写入的 `.md` 的 `description` frontmatter 字段提取
 - 注入团队上下文时每个成员只收到自己的角色描述，所以描述要能让成员明确自身职责
 
@@ -248,14 +247,14 @@ agents:
 ### 注意事项
 1. 文件创建到 `.drifox/plugins/user-custom/team_templates/` 后，可通过 `/team --load=<name>` 立即加载使用
 2. `leader` 必须存在且位于 `agents` 第一位
-3. `agents` 中角色名不能重复（schema 校验会拒绝重复项，包括与 Available Subagents 已有角色重名）
+3. `agents` 中角色名不能重复（schema 校验会拒绝重复项，包括与 subagent_list 查询结果 已有角色重名）
 4. description 会显示在模板列表界面，请简洁清晰
 5. 每个 `agent` 条目的 `description` 角色描述为必填项
-6. 缺失角色的 `.md` 必须先写入（上方「子智能体创建规范」第 1/2 节），再写入 yaml，否则 yaml 引用未存在的角色
+6. 缺失角色的 `.md` 必须先写入（上方「子代理创建规范」第 1/2 节），再写入 yaml，否则 yaml 引用未存在的角色
 <!-- end -->
 
 <!-- section:load_missing -->
-## 任务：补全 /team --load 缺失的子智能体
+## 任务：补全 /team --load 缺失的子代理
 
 用户执行 `/team --load=<name>` 时检测到模板 `<name>` 包含系统中不存在的角色。请逐个用 `question` 工具询问用户对每个缺失角色的处理方式，最后提示用户重新执行 `/team --load=<name>` 完成加载。
 
@@ -282,8 +281,8 @@ question: 缺失智能体 "<role>"，是否在 user-custom/agents/ 新建？
     4. 改名（输入新名字后重新比对）
 ```
 
-- **选项 1**：按上方「子智能体创建规范」第 1/2 节，用 `write` 工具写入完整骨架到 `~/.drifox/plugins/user-custom/agents/<role>.md`，记录为 🆕 已创建
-- **选项 2**：从 Available Subagents 中选最相似的 1-2 个作为替换，记录为 ✅ 已有（替代）
+- **选项 1**：按上方「子代理创建规范」第 1/2 节，用 `write` 工具写入完整骨架到 `~/.drifox/plugins/user-custom/agents/<role>.md`，记录为 🆕 已创建
+- **选项 2**：从 subagent_list 查询结果 中选最相似的 1-2 个作为替换，记录为 ✅ 已有（替代）
 - **选项 3**：记录为 ⏭️ 已跳过，**不写入 yaml / .md**（跳过不是改名，用户接受该角色不在模板中）
 - **选项 4**：用户输入新名 → 回到步骤 2 重新比对 → 重复本流程
 
@@ -313,7 +312,7 @@ question: 缺失智能体 "<role>"，是否在 user-custom/agents/ 新建？
 **下一步**：再次执行 `/team --load=<name>` 完成加载（新建的角色已被 watchfile 重载）。
 ```
 
-> ⚠️ 新建智能体的加载时机说明见上方「子智能体创建规范」第 5 节。
+> ⚠️ 新建智能体的加载时机说明见上方「子代理创建规范」第 5 节。
 <!-- end -->
 
 团队交付项使用 `team_task`。创建（create）或改派（update）会自动通知新负责人。成员用 list 查看共享清单，用 claim 认领待办，用 update 上报 progress 或标为 completed。完成后锁定并记为 100%；delete 按编号删除。后续讨论可用 `team_send_message(task_id=...)` 关联任务。

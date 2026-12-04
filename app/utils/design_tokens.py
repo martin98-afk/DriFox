@@ -1269,6 +1269,76 @@ class ComboBoxStyles:
 
 
 
+def get_icon_button_style(radius: int = 6) -> str:
+    """图标按钮统一样式：透明底 + 主题 hover 圆角块
+    标题栏「切换页面」与侧栏「新建对话」行尾三点共用，避免两处各写一份
+    QSS 后颜色/圆角漂移。
+    """
+    Colors.refresh()
+    return f"""
+        QPushButton {{
+            background: transparent;
+            border: none;
+            border-radius: {int(radius)}px;
+            padding: 0;
+            outline: none;
+        }}
+        QPushButton:hover {{
+            background: {Colors.TAB_HOVER_BG};
+        }}
+    """
+
+
+def get_popup_menu_container_style(min_width: int = 0) -> str:
+    """弹窗菜单容器样式：10px 圆角 + 实底卡片 + 1px 边框
+
+    只含 QMenu 块。自绘行（QWidgetAction）的菜单只能用这一层：一旦再叠加
+    QMenu::item padding 或 QSS min-width，QMenu 的窗口宽度会和 action 行宽度
+    脱钩，选中行底色填不满。
+    Args:
+        min_width: 菜单最小宽度（px），0 表示不限制。
+    """
+    Colors.refresh()
+    width_css = f"min-width: {int(min_width)}px;" if min_width else ""
+    return f"""
+        QMenu {{
+            background: {Colors.CARD_BG.format(alpha=255)};
+            border: 1px solid {Colors.BORDER};
+            border-radius: 10px;
+            padding: 5px;
+            {width_css}
+        }}
+    """
+
+
+def get_popup_menu_style(min_width: int = 0) -> str:
+    """动作菜单（QAction）统一样式：容器 + 行高亮 + 分隔线
+
+    左 padding 24 留出 checkable 项的对勾列。
+    Args:
+        min_width: 菜单最小宽度（px），0 表示不限制。
+    """
+    return get_popup_menu_container_style(min_width) + f"""
+        QMenu::item {{
+            padding: 7px 14px 7px 24px;
+            border-radius: 6px;
+            color: {Colors.TEXT_PRIMARY};
+            {font_size_css(13)}
+        }}
+        QMenu::item:selected {{
+            background: {Colors.TAB_HOVER_BG};
+        }}
+        QMenu::item:disabled {{
+            color: {Colors.TEXT_MUTED};
+        }}
+        QMenu::separator {{
+            height: 1px;
+            background: {Colors.BORDER};
+            margin: 4px 8px;
+        }}
+    """
+
+
 def get_unified_scrollbar_style(width: int = 6) -> str:
     """全局统一的滚动条样式 — 现代简约、薄而精致、主题感知
 

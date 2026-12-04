@@ -75,6 +75,7 @@ function attachScrollbar(term) {
 new QWebChannel(qt.webChannelTransport, function (channel) {
     const bridge = channel.objects.terminal;
     const host = document.getElementById("terminal");
+    const scrollport = document.getElementById("terminal-scroll");
     const term = new Terminal({
         cursorBlink: true,
         cursorStyle: "bar",
@@ -94,7 +95,10 @@ new QWebChannel(qt.webChannelTransport, function (channel) {
             return;
         }
         const style = getComputedStyle(host);
-        const width = host.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+        // uv 等 CLI 在过窄的 PTY 中会把说明列排成每行一个词。让画布和 PTY 一同保留 60 列。
+        const padding = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+        host.style.minWidth = Math.ceil(60 * cell.width + padding) + "px";
+        const width = host.clientWidth - padding;
         const height = host.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
         const cols = Math.max(2, Math.floor(width / cell.width));
         const rows = Math.max(1, Math.floor(height / cell.height));
@@ -108,7 +112,7 @@ new QWebChannel(qt.webChannelTransport, function (channel) {
         const names = style.monospace && style.monospace.length ? style.monospace : [style.family];
         term.options.fontFamily = names.map(name => JSON.stringify(name)).concat("monospace").join(", ");
         // 终端正文比宿主字号收一档，命令行密度更高；下限 10px 保证可读。
-        term.options.fontSize = Math.max(10, style.size - 1);
+        term.options.fontSize = style.terminalFontSize;
         const theme = { background: style.background, foreground: style.foreground, cursor: style.foreground };
         if (!style.dark) {
             // PowerShell 的命令高亮使用 ANSI 亮黄，白底下改用深琥珀色。
@@ -140,7 +144,17 @@ new QWebChannel(qt.webChannelTransport, function (channel) {
         // 正在输出的行会按旧宽度排好后被硬折；合并成一次变更可以避开。
         clearTimeout(fitTimer);
         fitTimer = setTimeout(fitToHost, 120);
-    }).observe(host);
+    }).observe(scrollport);
+    // 输入长命令时跟随光标；翻看历史时让用户自由横向滚动。
+    let followInput = false;
+    term.onKey(() => { followInput = true; });
+    term.onWriteParsed(() => {
+        if (!followInput) return;
+        followInput = false;
+        if (scrollport.scrollWidth <= scrollport.clientWidth) return;
+        const cursor = host.querySelector(".xterm-cursor");
+        if (cursor) cursor.scrollIntoView({ block: "nearest", inline: "nearest" });
+    });
     term.focus();
 
     let reading = false;

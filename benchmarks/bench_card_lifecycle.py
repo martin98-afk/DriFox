@@ -20,12 +20,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from tests._desktop_isolation import isolate_desktop  # noqa: E402
+
+isolate_desktop()
+
 
 def run(rounds: int, card_count: int, native_delete: bool) -> None:
     isolation = tempfile.TemporaryDirectory(prefix="drifox_card_lifecycle_")
     os.environ["DRIFOX_DATA_DIR"] = isolation.name
     os.environ["DRIFOX_NO_CODEBUDDY_REFRESH"] = "1"
-    os.environ["QT_QPA_PLATFORM"] = "windows"
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
     import psutil
     from loguru import logger

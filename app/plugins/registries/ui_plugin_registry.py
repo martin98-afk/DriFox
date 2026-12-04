@@ -496,7 +496,9 @@ class FloatingCardInfo:
         title: 卡片标题（用于命令列表显示）
         default_visible: 默认是否可见
         metadata: 附加元数据；支持 hide_sidebar=True（卡片不进 Tab 侧边栏
-                  插件列表，仅经命令/输入按钮/代码弹出——如 autoloop 双卡）
+                  插件列表，仅经命令/输入按钮/代码弹出——如 autoloop 双卡）；
+                  sidebar_group="custom"（内置插件也收进「插件扩展」弹窗，
+                  不占侧栏常驻区——如快捷键管理/系统清理）
         context_provider: 可选，卡片专属上下文提供者。不传则使用全局 context_provider。
     """
 
@@ -534,17 +536,23 @@ class FileOpenerInfo:
         opener_id: 插件内唯一 ID
         can_open: ``(path) -> bool``，能否接管该文件（须为纯判断，不产生副作用；
                   不要在后台线程调用（接管判定常需碰 Qt），宿主入口在主线程）
-        open_file: ``(path) -> bool``，实际接管（主线程）；返回 True 表示已展示
+        open_file: ``(path) -> bool`` 或 ``(path, meta) -> bool``，实际接管
+                  （主线程）；返回 True 表示已展示。meta 为可选的第二参：
+                  宿主在 ``accepts_meta=True`` 时附带 ``{"tool_call_id", "diff",
+                  "line", "tool_name"}``（编辑类工具点路径时带上差异），未声明
+                  的旧接管项仍按单参调用，行为不变。
         priority: 同路径多插件可接管时高者优先（降序尝试）
         metadata: 附加元数据
+        accepts_meta: 是否接受 ``open_file`` 的第二参 meta（默认 False = 单参）
     """
 
     plugin_name: str
     opener_id: str
     can_open: Callable[[str], bool]
-    open_file: Callable[[str], bool]
+    open_file: Callable[..., bool]
     priority: int = 0
     metadata: Dict[str, Any] = field(default_factory=dict)
+    accepts_meta: bool = False
 
 @dataclass(frozen=True)
 class CardInlinePanelInfo:
@@ -1995,6 +2003,55 @@ class UIPluginRegistry:
         # 联动命令：注册即获得「等价于点击该 tab」的命令（有回调时）
         self._register_command_for_titlebar_tab(info)
 
+    def reveal_floating_card(self, card_id: str, main_widget=None) -> None:
+        """显示浮动卡片（幂等）：已真可见则拉到前台，否则显示。
+
+        与 ``toggle_floating_card`` 的区别是「不关闭」：用于欢迎卡片里的
+        「编辑助手 ›」这类单向入口。原先插件自己写 ``if not w.isVisible(): toggle``，
+        而 widget 可见性与 CardManager 记账会不一致，判成不可见后 toggle 反而
+        把它关掉，用户视角就是「点了没反应」。
+
+        三条路径都要覆盖，缺一条就是「点了没反应」：
+        1. 未建卡 / 已关闭 → 走 ``_show_floating_card``（含懒创建 + toggle 显示）；
+        2. 记账可见但覆盖层停在对话页 → 把 ``_content_stack`` 切回覆盖层页；
+        3. 记账可见但容器已折叠（切页断链）→ 先清假状态再显示。
+        """
+        host = self._resolve_global_host()
+        mw = host or main_widget or self._main_widget
+        if mw is None:
+            return
+        card_manager = getattr(mw, "_card_manager", None)
+        window_id = getattr(mw, "_window_id", None)
+
+        visible = False
+        if card_manager is not None and window_id:
+            try:
+                visible = card_manager.is_card_visible(card_id, window_id)
+            except Exception:
+                visible = False
+            if visible and self._card_state_visually_broken(card_manager, mw, window_id, card_id):
+                # 记账可见但视觉不可见（容器折叠/切页断链）：先清假状态再显示。
+                try:
+                    card_manager.hide_card(card_id, window_id)
+                except Exception:
+                    pass
+                visible = False
+
+        if not visible:
+            self._show_floating_card(card_id, main_widget=mw)
+            return
+
+        # 已可见：卡片记账在前台，但用户可能停在对话页（切页后容器被隐藏而
+        # 记账未翻转）。这里把覆盖层拉回来，否则与「没反应」无法区分。
+        stack = getattr(mw, "_content_stack", None)
+        if stack is None or not callable(getattr(stack, "currentIndex", None)):
+            return
+        try:
+            if stack.currentIndex() != 1:
+                stack.setCurrentIndex(1, direction=1)
+        except Exception:
+            pass
+
     def _make_card_tab_callback(self, card_id: str) -> Callable[[], None]:
         """生成「tab 语义」的卡片唤出回调：已可见则忽略（不关闭），否则显示。
 
@@ -2005,27 +2062,7 @@ class UIPluginRegistry:
         """
 
         def _on_tab_click() -> None:
-            host = self._resolve_global_host()
-            mw = host or self._main_widget
-            if mw is None:
-                return
-            card_manager = getattr(mw, "_card_manager", None)
-            window_id = getattr(mw, "_window_id", None)
-            if card_manager is None or not window_id:
-                return
-            try:
-                if card_manager.is_card_visible(card_id, window_id):
-                    # ★ 死锁自愈：状态层可见但视觉不可见（TOP 覆盖层容器折叠/
-                    # 切页断链，webview 类卡片首显时实测）时，「已可见忽略」
-                    # 会永久锁死入口——先清假状态再走 show，一次点击完成自愈
-                    # + 显示；真可见则维持「再点不关闭」直觉。
-                    if self._card_state_visually_broken(card_manager, mw, window_id, card_id):
-                        card_manager.hide_card(card_id, window_id)
-                    else:
-                        return
-            except Exception:
-                pass
-            self._show_floating_card(card_id, main_widget=mw)
+            self.reveal_floating_card(card_id)
 
         return _on_tab_click
 
@@ -2163,13 +2200,18 @@ class UIPluginRegistry:
           展开动画，而 ``sync_plugin_pages`` 挂在动画收尾才跑 —— 工作台首次
           打开时页面此刻还没构建，调用方拿到 None 会静默降级成系统程序。
           ``sync_plugin_pages`` 幂等（签名未变只重算页签条），提前调无副作用。
+
+        ★ reconcile **无条件**先跑（不只「页缺失时」）：``sync_plugin_pages``
+          里的「残缺 context 自愈」会销毁重建插件页，而展开动画收尾还会再跑一次
+          ``refresh_workbench``。若自愈落在调用方投递内容**之后**（如把文件交给
+          文件树页预览），刚渲染的内容会被重建吃掉 —— 表现为「首击只打开文件树、
+          再点一次才预览」。提前 reconcile 让自愈先于投递发生。
         """
         panel = self._workbench_panel()
         if panel is None:
             return None
         try:
-            if panel.get_plugin_page(page_id) is None:
-                panel.sync_plugin_pages(self.get_workbench_tabs())
+            panel.sync_plugin_pages(self.get_workbench_tabs())
         except Exception as e:
             logger.warning(f"[UIPluginRegistry] 工作台页 reconcile 失败（{page_id}）: {e}")
         try:
@@ -2189,9 +2231,10 @@ class UIPluginRegistry:
         plugin_name: str,
         opener_id: str,
         can_open: Callable[[str], bool],
-        open_file: Callable[[str], bool],
+        open_file: Callable[..., bool],
         priority: int = 0,
         metadata: Optional[Dict[str, Any]] = None,
+        accepts_meta: bool = False,
     ) -> bool:
         """注册本地文件打开接管项
 
@@ -2209,9 +2252,12 @@ class UIPluginRegistry:
             plugin_name: 所属插件名
             opener_id: 插件内唯一 ID（同 ID 重复注册即覆盖，热重载幂等）
             can_open: ``(path) -> bool`` 是否接管（纯判断，无副作用）
-            open_file: ``(path) -> bool`` 实际接管（主线程，True=已展示）
+            open_file: ``(path) -> bool``（或声明 accepts_meta 后 ``(path, meta) -> bool``）
+                实际接管（主线程，True=已展示）
             priority: 高者优先
             metadata: 附加元数据
+            accepts_meta: True = 接管项接受第二参 meta（差异 / 行号），宿主投递时带上；
+                False（默认）= 旧单参语义，宿主只传 path
 
         Returns:
             True = 已登记；False = 未声明 file.open 能力，拒绝登记。
@@ -2231,6 +2277,7 @@ class UIPluginRegistry:
             open_file=open_file,
             priority=priority,
             metadata=metadata or {},
+            accepts_meta=bool(accepts_meta),
         )
         return True
 
@@ -2267,8 +2314,13 @@ class UIPluginRegistry:
         """全部接管项（priority 降序 → 注册序），供诊断与降级排障"""
         return sorted(self._file_openers.values(), key=lambda i: -i.priority)
 
-    def try_open_local_file(self, path: str) -> bool:
+    def try_open_local_file(self, path: str, meta: Optional[Dict[str, Any]] = None) -> bool:
         """按优先级尝试让插件接管打开本地文件
+
+        Args:
+            path: 目标文件绝对路径
+            meta: 附加投递信息（``{"tool_call_id", "diff", "line", "tool_name"}``）；
+                仅对声明 ``accepts_meta=True`` 的接管项附带，其余按旧单参调用。
 
         Returns:
             True 表示已有接管方展示成功，调用方不要再交系统程序；
@@ -2290,7 +2342,11 @@ class UIPluginRegistry:
                 )
                 continue
             try:
-                if info.open_file(path):
+                if info.accepts_meta:
+                    opened = bool(info.open_file(path, dict(meta or {})))
+                else:
+                    opened = bool(info.open_file(path))
+                if opened:
                     return True
             except Exception as e:
                 logger.warning(
@@ -4228,6 +4284,12 @@ class UIPluginRegistry:
                 )
             return False
 
+    def register_subagent_executor(self, plugin_name: str, kind: str, factory) -> bool:
+        """登记本 UI 插件拥有的子代理执行器，在组件卸载时自动摘除。"""
+        from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
+
+        return SubAgentExecutorRegistry.get_instance().register(kind, factory, plugin_name)
+
     def reload_plugin(self, plugin_name: str, plugin_path) -> bool:
         """重新加载插件 UI（先卸载后加载）"""
         return self.load_plugin(plugin_name, plugin_path)
@@ -4320,6 +4382,9 @@ class UIPluginRegistry:
                     unload_ui(self)
         except Exception as e:
             logger.warning(f"[UIPluginRegistry] unload_ui 回调失败 ({plugin_name}): {e}")
+        from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
+
+        SubAgentExecutorRegistry.get_instance().unregister_plugin(plugin_name)
         # 清理 content renderers
         self._content_renderers = {k: v for k, v in self._content_renderers.items() if v.plugin_name != plugin_name}
         # 清理 tag renderers

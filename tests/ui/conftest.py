@@ -3,7 +3,7 @@
 
 S2 硬约束（全部融入，见各 fixture/docstring）：
 - QtWebEngineWidgets 先于 QApplication import（本模块顶部即 import）
-- 窗口默认 ``place_offscreen``；DRIFOX_UI_VISIBLE=1 时移到可见桌面
+- 共享测试引导在导入应用之前启用 Qt offscreen 平台
 - 全程零 runJavaScript（渲染证据用高度回报信号 + grab 像素）
 - DRIFOX_DATA_DIR 指向临时目录（不碰用户 ~/.drifox，也不碰仓库 .drifox）
 
@@ -22,6 +22,7 @@ import pytest
 # ── 会话开始前完成环境隔离：必须先于任何 app 模块 import ──
 _UI_DATA_DIR = Path(tempfile.mkdtemp(prefix="drifox_ui_tests_"))
 os.environ["DRIFOX_DATA_DIR"] = str(_UI_DATA_DIR)
+os.environ["DRIFOX_UI_VISIBLE"] = "0"
 # 两种后端各启一个独立测试进程；Qt 在初始化时读取配置。
 if backend := os.environ.get("DRIFOX_UI_RENDER_BACKEND"):
     from tools.eol_guard import write_text_keep_eol
@@ -122,7 +123,6 @@ def ui_app(request):
 
     from app.widgets.tab_manager_window import TabManagerWindow
     from app.main_widget import OpenAIChatToolWindow
-    from tools.ui_driver import place_offscreen
 
     page = _FakePage()
     tm = TabManagerWindow.create_instance()
@@ -130,11 +130,6 @@ def ui_app(request):
     chat_window = OpenAIChatToolWindow(page)
     tm.add_window(chat_window)
     tm.show()
-    if os.environ.get("DRIFOX_UI_VISIBLE") == "1":
-        tm.move(app.primaryScreen().availableGeometry().topLeft())
-        tm.raise_()
-    else:
-        place_offscreen(tm)
 
     yield {"tm": tm, "chat_window": chat_window, "app": app, "data_dir": _UI_DATA_DIR}
 

@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtCore import QTimer
 from PyQt5.QtWidgets import QApplication
 
-app = QApplication(sys.argv)
+app = QApplication([*sys.argv, "-platform", "offscreen"])
 
 from app.utils.design_tokens import Colors  # noqa: E402
 

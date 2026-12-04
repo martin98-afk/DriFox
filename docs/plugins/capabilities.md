@@ -484,6 +484,7 @@ sqlite3 自己开库（这也正是把它标 high 的原因）。
 | `cache.purge` | low | 清理主程序进程内 LRU 缓存（HTML 渲染 / token 估算 / grep 编译） |
 | `config.read` | medium | 按 key 读主程序配置项（非敏感标量） |
 | `config.write` | medium | 按 key 写主程序配置项（仅已声明项；密钥类字段一律拒绝） |
+| `process.policy` | **medium** | 为插件自己的 PTY 准备命令与沙箱参数（`prepare(command, cwd, workspace)`），按宿主配额创建进程组（`create_job()`）。支持 UI 和工具两侧。 |
 | `process.start` | **high** | 启动后台进程（argv 数组、无 shell；宿主退出即全杀） |
 
 `process.start` 启动的进程**绑定宿主存续期**（2026-10 定稿）：每个进程入专属

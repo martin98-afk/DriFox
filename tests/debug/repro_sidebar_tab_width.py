@@ -29,7 +29,7 @@ if _RS.get("use_open_gles", True):
 if _RS.get("share_gl_contexts", True):
     QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
 
-app = QApplication.instance() or QApplication([])
+app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
 from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 

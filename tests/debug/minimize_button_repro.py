@@ -6,7 +6,7 @@ from unittest.mock import patch
 from PyQt5.QtWidgets import QApplication, QWidget
 from PyQt5.QtCore import Qt
 
-app = QApplication(sys.argv)
+app = QApplication([*sys.argv, "-platform", "offscreen"])
 ob = ctypes.CDLL("/usr/lib/libobjc.dylib")
 ob.objc_msgSend.restype = ctypes.c_void_p
 ob.objc_msgSend.argtypes = [ctypes.c_void_p, ctypes.c_void_p]

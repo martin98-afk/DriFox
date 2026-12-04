@@ -19,7 +19,7 @@ from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtGui import QStandardItem, QStandardItemModel, QWheelEvent
 from PyQt5.QtWidgets import QAbstractItemView, QApplication, QTreeView, QVBoxLayout, QWidget
 
-_QAPP = QApplication.instance() or QApplication(sys.argv)
+_QAPP = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 _PLUGIN_UI = Path(__file__).resolve().parents[2] / "plugins" / "file-tree" / "ui"
 
 

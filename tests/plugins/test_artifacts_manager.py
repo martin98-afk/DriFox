@@ -85,6 +85,33 @@ def test_panel_signature_skips_rebuild(panel):
     assert panel._list_layout.count() == n_items
 
 
+def test_expanded_header_exposes_labeled_options(panel, monkeypatch):
+    """展开后标题栏显示文字选项入口，折叠时收起该入口。"""
+    monkeypatch.setattr(_panel_mod.Animations, "motion_enabled", lambda: False)
+    panel.update_artifacts(_img_items(2))
+    panel.show()
+
+    assert not panel._header._options_btn.isVisible()
+    panel._on_collapse_clicked()
+    assert panel._header._options_btn.isVisible()
+    assert panel._header._options_btn.text() == "选项"
+    panel._on_collapse_clicked()
+    assert not panel._header._options_btn.isVisible()
+
+
+def test_artifact_sort_option_rebuilds_rows(panel):
+    """选项切换到名称排序后，成果行按名称重排。"""
+    panel.update_artifacts([
+        {"path": "/tmp/zeta.txt", "kind": "text", "name": "zeta.txt"},
+        {"path": "/tmp/alpha.txt", "kind": "text", "name": "alpha.txt"},
+    ])
+
+    panel._set_sort_mode("name")
+    rows = [panel._list_layout.itemAt(i).widget() for i in range(panel._list_layout.count())]
+    names = [row.findChildren(_panel_mod.ElidedLabel)[0].text() for row in rows if row.objectName() == "artifactItem"]
+    assert names == ["alpha.txt", "zeta.txt"]
+
+
 def test_panel_dedupes_same_path(panel):
     """同路径重复条目去重保序"""
     items = [{"path": "/tmp/a.png"}, {"path": "/tmp/a.png"}, {"path": "/tmp/b.png"}]

@@ -34,7 +34,7 @@ from app.core.infra.token_estimator import (
     resolve_calibration,
 )
 from app.core.modelmeta.provider_profile import resolve_token_ratio
-from app.tools import get_builtin_tools_schema
+from app.tools import compact_tool_schemas, get_builtin_tools_schema
 
 
 def _tools_schema_hash(tools: List[Dict]) -> str:
@@ -418,7 +418,8 @@ class UIEngine(BaseEngine):
                 builtin_tools=builtin_tools,
                 session_id=session_id,
             )
-        return get_builtin_tools_schema(agent_manager, builtin_tools=builtin_tools, session_id=session_id)
+        schemas = get_builtin_tools_schema(agent_manager, builtin_tools=builtin_tools, session_id=session_id)
+        return compact_tool_schemas(schemas)
 
     def _get_tools_snapshot(self, session_id: str) -> Dict[str, Any]:
         """取（或建立）当前会话的工具 schema 快照，返回快照字典（调用方只读）"""
@@ -1224,7 +1225,7 @@ class _PreSendWorker(QThread):
     def _do_hooks_and_build(self):
         """执行 hooks → 注入 session → build_messages → tools"""
         from app.core.conversation.backend import _inject_hook_to_session
-        from app.tools import get_builtin_tools_schema
+        from app.tools import compact_tool_schemas, get_builtin_tools_schema
 
         hook_mgr = self._hook_mgr
         session = self._session
@@ -1303,8 +1304,9 @@ class _PreSendWorker(QThread):
                 session_id=session_id,
             )
         else:
-            self._available_tools = get_builtin_tools_schema(
+            schemas = get_builtin_tools_schema(
                 self._agent_manager,
                 builtin_tools=self._tool_executor._builtin_tools if self._tool_executor else None,
                 session_id=session_id,
             )
+            self._available_tools = compact_tool_schemas(schemas)

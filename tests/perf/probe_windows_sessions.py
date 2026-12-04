@@ -75,7 +75,7 @@ def memory(tm, first, drain):
 
 def run(mode, directory):
     os.chdir(directory)  # 同时隔离仍使用相对 .drifox 的开发态路径
-    os.environ.update(DRIFOX_DATA_DIR=str(Path(directory) / '.drifox'), QT_OPENGL='angle', QT_QPA_PLATFORM='windows')
+    os.environ.update(DRIFOX_DATA_DIR=str(Path(directory) / '.drifox'), QT_OPENGL='angle', QT_QPA_PLATFORM='offscreen')
     os.environ.pop('DRIFOX_QT_RENDERER', None)
     from app.utils.render_env import apply_render_env, default_config_path
 
@@ -83,7 +83,7 @@ def run(mode, directory):
     from test_new_tab_baseline import QApplication, FakePage, _drain
     from app.core.infra.webengine_profile import init_shared_web_profile
 
-    app = QApplication([])
+    app = QApplication(["probe", "-platform", "offscreen"])
     app.setStyle('Fusion')
     app.setQuitOnLastWindowClosed(False)
     profile = init_shared_web_profile(parent=app)

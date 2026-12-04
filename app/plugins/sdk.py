@@ -95,6 +95,7 @@ _SYMBOLS: dict[str, tuple[str, str]] = {
     "Shadows": ("app.utils.design_tokens", "Shadows"),
     "BorderRadius": ("app.utils.design_tokens", "BorderRadius"),
     # ── 数据契约 / 纯工具 ──
+    "ExternalSubAgentExecutor": ("app.core.workers.subagent_worker", "ExternalSubAgentExecutor"),
     "ToolResult": ("app.tools.result", "ToolResult"),
     "TurnSnapshots": ("app.core.tools.turn_snapshot", "TurnSnapshots"),
     "GitWorktreeDetector": ("app.utils.git_worktree", "GitWorktreeDetector"),

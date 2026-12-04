@@ -4,7 +4,9 @@
 为什么全文 lex 再按行分桶，而不是在 QSyntaxHighlighter 回调里逐块分析：
 - QSyntaxHighlighter 是逐 block 回调的，把 pygments 的状态机拆进回调要自己维护
   lexer 状态栈，跨行结构（三引号、模板字符串、嵌套注释）极易错位
-- 预览本身受 TEXT_MAX_LINES 限流（≤2000 行），一次性 lex 开销可控；
+- 预览显示上限 TEXT_MAX_LINES（20000 行）与本模块的限流阈值解耦：超过
+  HIGHLIGHT_MAX_BYTES / HIGHLIGHT_MAX_LINES 只关高亮、文本照常显示，
+  所以放大显示上限不会让高亮跟着变贵
   超过 HIGHLIGHT_MAX_BYTES / HIGHLIGHT_MAX_LINES 直接不高亮，避免同步卡 UI
 
 配色：暗色取 One Dark，亮色取 Solarized Light，跟随卡片主题切换。

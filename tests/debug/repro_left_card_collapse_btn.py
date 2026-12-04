@@ -21,7 +21,7 @@ from PyQt5.QtCore import QCoreApplication, QEventLoop, Qt, QTimer
 from PyQt5.QtWidgets import QApplication
 
 QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
-app = QApplication(["repro"])
+app = QApplication(["repro", "-platform", "offscreen"])
 
 # 借用回归测试文件的初始化/开卡 helper（保持同一套时序）
 import test_left_card_sidebar_embed as T  # noqa: E402

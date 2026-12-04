@@ -1,6 +1,73 @@
 ## 未发布
 
-- 修复 macOS 切换会话标签页时，鼠标停在历史刻度外仍会弹出提问预览的问题。
+## [v0.7.9] - 2026-12-05
+
+自 v0.7.8 以来的变更 | 提交数：66 · 文件变更：785 · +69028/-55187 | 贡献者：dingma, drifox-bot, martin98-afk
+
+### ✨ 新功能 (New Features)
+
+- **子代理实体化与外部执行器** (`app/core/workers/subagent_worker.py` · `app/plugins/contracts/subagent.py` · `plugins/system-subagent/` · `plugins/assistant_hub/`): 子代理支持外部执行器声明与按任务难度分级派发；新增 `AgentThreadStore`（`plugins/system-subagent/ui/thread_store.py`，SQLite）持久化线程与消息，历史加载、会话卡与运行面板按线程恢复；`subagent` 工具与 `/subagents` 命令同步支持，补充失败路径、任务同步与沙箱测试。
+- **全局确认条** (`app/widgets/mcp_confirm_bar.py`): 非内置来源的 MCP 启动改走窗口级确认条，不再依赖可能被弹窗遮挡的对话框。
+- **工作台终端增强** (`plugins/terminal/`): 新增进程策略与窗口管理，后台命令跨页签存活；修正滚动条与拖动分隔条缩放行为；终端图标随明暗主题切换。
+- **macOS 统一标题栏与宽侧栏** (`app/widgets/custom_title_bar.py` · `app/widgets/modules/title_bar_module.py`): 主窗口改用统一标题栏，会话菜单与工作台开关各自固定，正文从标题栏下方滚动；宽侧栏配紧凑图标栏，交通灯右侧分栏按钮始终可用，折叠时品牌行随宽度收起，动画中再次点击从当前位置反向。
+- **侧栏折叠按钮并入页签栏** (`app/widgets/custom_title_bar.py`): Windows/Linux 的折叠按钮与页签同排对齐，取代原先的独立入口。
+- **文件树差异视图** (`plugins/file-tree/ui/diffview.py`): 文件树插件新增 diff 查看，可直接对照改动。
+- **输入区引用与页面自愈** (`app/widgets/bottom_input_area.py` · `app/widgets/tab_manager_window.py`): 输入区支持引用选中内容；页面渲染损坏时自动重载恢复。
+- **分享历史导入导出** (`app/widgets/cards/floating/share_card.py` · `app/plugins/registries/ui_plugin_registry.py`): 历史记录支持导入，会话与项目导出事件携带明细数据；`UIPluginRegistry` 支持重置。
+- **工件面板排序** (`plugins/artifacts-manager/ui/artifact_panel.py`): 面板新增选项按钮切换排序，可见性随控件状态同步。
+- **消息卡搜索与可见性发布** (`app/widgets/card_render_core.py` · `app/widgets/card_viewers.py`): 消息卡支持站内搜索，卡片可见性统一发布；会话卡补充无障碍信息与消息数显示。
+- **欢迎页交互** (`plugins/assistant_hub/ui/welcome_panel.py` · `app/widgets/render/web_skeleton.py`): hero 增加上下文标签，会话标题行为与按钮交互调整，空态视图布局在切页后正确恢复。
+- **技能工具读取任意文件** (`plugins/system-interact/tools/interaction_tools.py`): 技能工具可读取技能目录内任意文件，错误提示更明确。
+- **默认项目目录与失效工作区恢复** (`app/utils/config.py` · `app/utils/app_paths.py`): 新增默认项目目录设置，工作区失效时自动恢复。
+
+### 🐛 问题修复 (Bug Fixes)
+
+- **消息列表滚动回跳**: 从底部稍微上滚后，历史回复加载时又跳回最后一条；同一回复中的工具结果共用一张卡片的估算高度，滚动范围大幅收缩时保留阅读位置。
+- **消息卡片高度塌缩与滚动占位** (`app/widgets/message_card.py` · `app/widgets/deferred_paint_stack.py`): 新增异常塌缩两阶段复核，避免 DOM 中间态写入高度或污染缓存；未落定批次使用估算占位，贴底收缩时释放视口垫高。
+- **InfoBar 导致卡片层级永久丢失** (`app/widgets/message_card.py`): 从弹窗关键词中移除 InfoBar，轻量通知不再触发卡片降层；新增回归测试区分 InfoBar 与真实遮罩 Dialog。
+- **主题刷新后标题栏 tab 文字不立即变色** (`app/widgets/custom_title_bar.py`): 文字色与字体同写 QSS，命中缓存键。
+- **主题刷新后系统清理卡按钮样式被打回** (`plugins/system-cleaner/ui/cards.py`): 自管 QSS 的 qfw 控件从 styleSheetManager 注销，避免 lazy setTheme 的 dirty-qss 覆盖。
+- **标题栏「更多」按钮 hover 不灵敏** (`app/widgets/custom_title_bar.py`): 扩大命中区域并修正 hover 判定。
+- **欢迎卡片 resize 期间 WebEngine 未隐藏** (`app/widgets/message_card.py`): 缩放过程中先隐藏 web 视图，消除白闪。
+- **切换回主仓库被幽灵 worktree 拦截** (`plugins/worktree-manager/`): 过滤失效工作树记录，恢复切换。
+- **macOS 拖动窗口时刻度浮层滞后** (`app/widgets/edge_navigator.py`): 刻度与提问预览挂为 AppKit 子窗口，随窗口同步移动。
+- **macOS 历史刻度外误弹提问预览**: 切换会话标签页后鼠标停在刻度外不再弹出预览。
+- **macOS 工作台展开右上开关随聊天区左移**: 收窄折叠侧栏并为交通灯旁展开按钮保留空间，压缩侧栏顶部空白。
+- **工作台展开时右边距与插件卡标题栏遮挡**: 会话菜单去除多余右边距，左侧插件卡片标题栏按钮不再被主标题栏遮住，压缩左上控制区下方留白。
+- **MaskDialog 淡出动画期间模态锁死** (`app/utils/mask_dialog_guard.py` · `app/main_widget.py`): 新增关闭守卫，动画未结束时不再重复走模态流程。
+- **图片附件与 tooltip**: 修正附件处理与提示更新。
+- **标题兜底截断** (`plugins/system-title-generator/ui/generator.py`): 截断长度由 15 字提升至 30 字，统一由 `_TITLE_FALLBACK_MAX_CHARS` 控制。
+- **gitee 卡折叠态头像** (`app/widgets/cards/settings/gitee_card.py`): 修正折叠状态头像处理与尺寸计算。
+
+### ♻️ 代码重构 (Refactoring)
+
+- **会话标题条实心化** (`app/widgets/custom_title_bar.py`): 由悬浮层改为布局内实心控件，删除浮层、遮罩与 web hold，聊天区顶边靠 marker 收紧。
+- **插件架构重构** (`app/plugins/registries/ui_plugin_registry.py` · `app/plugins/capabilities/`): 统一 UI 能力注册与页面构建流程。
+- **子代理线程调度** (`app/core/conversation/agent.py` · `plugins/system-subagent/ui/`): 拆分运行桥、历史加载与消息派发。
+- **同步服务记录结构** (`app/core/sync/config_sync.py`): 由固定 records 改为可扩展结构。
+- **测试平台统一**: UI 测试改用 offscreen 平台构建 QApplication，提升稳定性。
+
+### ⚡ 性能优化 (Performance)
+
+- **侧栏折叠展开动画**: 聊天区每次调整宽度时，悬浮会话标题只按当帧最终布局定位一次，开合过程不再重复刷新浮层。
+- **单工具调用路径** (`app/core/workers/chat_worker.py`): 简化工具执行链路，减少单工具回合的中间开销。
+- **冻结标题/页签样式刷新**: hover 与选中态改由 QSS 统一驱动，避免逐个控件 repolish。
+
+### 🎨 样式改进 (Style)
+
+- **侧栏两处「⋯」弹窗统一**: 标题栏页面菜单选中行恢复铺满内容宽（自绘行与 QMenu 窗口宽脱钩）；新建对话菜单在 macOS 改走 Qt 自绘，圆角/字号/行高与页面菜单一致，右对齐锚点。
+- **macOS 侧栏折叠细节**: 收紧交通灯与折叠按钮间距，折叠导航统一显示前三项和「更多」，为项目头像避让折叠按钮。
+- **macOS 菜单统一** (`app/widgets/rounded_menu.py`): 新增 RoundedMenu，菜单圆角、字号与行高跨组件一致。
+- **侧栏与标题栏 hover 统一** (`app/widgets/custom_title_bar.py`): 品牌行 logo 按栏高缩放，页签与图标按钮 hover 视觉统一。
+- **标题栏留白与 scrim**: 标题行增加底部留白，按平台与状态条件显示 scrim 层。
+- **CodeWebViewer 字号与布局**: 统一代码查看器字号与行距，页面更紧凑。
+- **插件网格菜单**: 补充右键菜单与选中态样式。
+
+### 🔧 其他 (Chores & Build)
+
+- 插件市场清单随 `plugin.json` 自动重生成（4 次）。
+- 图标资源更新（插件扩展图标、主题图标）。
+- 补充标题栏命中区域、欢迎页、性能基准测试。
 
 ## [v0.7.8] - 2026-11-30 (重新发布 #11)
 

@@ -175,6 +175,7 @@ class PluginConfigForm(QWidget):
         self._plugin_name = plugin_name
         self._rows: Dict[str, QWidget] = {}
         self._bool_switches: Dict[str, SwitchButton] = {}
+        self._model_options = None
         # 文本字段回显基线：记录最近一次 setText 的值，用于判断"内容是否真正变化"
         self._echoed: Dict[str, str] = {}
         # 回显/程序化设值期间置位，阻断信号触发 _on_field_changed（防循环写盘）
@@ -211,7 +212,12 @@ class PluginConfigForm(QWidget):
         elif f.type == "model":
             # 模型选择下拉：选项走 provider.list × model.enumerate 能力动态填充，
             # 首项「跟随当前会话模型」= 空值；存储与保存语义同 select
-            combo = SelectComboRow(self._load_model_options(), self)
+            if self._model_options is None:
+                self._model_options = self._load_model_options()
+            options = self._model_options
+            if f.placeholder:
+                options = (("", f.placeholder), *options[1:])
+            combo = SelectComboRow(options, self)
             combo.valueChanged.connect(lambda _v, _k=f.key: self._on_field_changed(_k))
             self._rows[f.key] = combo
             self._add_field_row(f, combo)

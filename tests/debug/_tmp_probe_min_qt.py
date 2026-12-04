@@ -10,7 +10,7 @@ from PyQt5.QtCore import Qt
 
 from PyQt5.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
 
-app = QApplication.instance() or QApplication([])
+app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
 area = QScrollArea()
 container = QWidget()

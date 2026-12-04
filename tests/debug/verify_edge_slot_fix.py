@@ -84,7 +84,7 @@ def visible_item_slots(card, item_cls):
 
 
 def main():
-    app = QApplication.instance() or QApplication(sys.argv)
+    app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
     from app.widgets.cards.floating.command_card import ITEM_HEIGHT, CommandItemWidget
 
     ok = True

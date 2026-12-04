@@ -282,7 +282,7 @@ class OpenAIChatWorker(QThread):
     retry_status = pyqtSignal(str, int, int, float)  # error_type, attempt, max_retries, wait_time
     retry_resolved = pyqtSignal()  # 重试成功，恢复正常状态
     context_updated = pyqtSignal(int, int, bool)  # token_count, limit, from_api，每轮 API 调用后实时更新
-    _DEFERRED_PREVIEW_TOOLS = {"question", "subagent_para", "todowrite", "todoread"}
+    _DEFERRED_PREVIEW_TOOLS = {"question", "subagent", "subagent_reply", "subagent_para", "todowrite", "todoread"}
 
     # ========== Worker 硬性寿命守卫（防 Stop hook / hook 队列注入无限续命）==========
     # Stop hook CONTINUE 与退出前 hook 队列注入反复 continue 会让 run() 永不返回：
@@ -4400,13 +4400,15 @@ class OpenAIChatWorker(QThread):
         tool_calls = approved_calls
         names = [tc["function"]["name"] for tc in tool_calls]
         try:
-            serial = any(
+            # 单个普通工具没有并发收益，直接走串行路径，避免线程池提交、
+            # Future 等待和跨线程信号调度。多个独立工具仍走并行路径。
+            serial = len(tool_calls) == 1 or any(
                 registry.is_interactive(name)
                 or (count > 1 and (reg := registry.get(name)) is not None and reg.metadata.get("ordered_calls"))
                 for name, count in Counter(names).items()
             )
         except Exception:
-            serial = "question" in names
+            serial = len(tool_calls) == 1 or "question" in names
         results = self._execute_tools_sequential(tool_calls) if serial else self._execute_tools_parallel(tool_calls)
         return denied + results if denied and results is not None else results
 

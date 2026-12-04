@@ -28,7 +28,7 @@ QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
-app = QApplication.instance() or QApplication(sys.argv)
+app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
 
 def make_text(n_chars: int, line_len: int = 80) -> str:

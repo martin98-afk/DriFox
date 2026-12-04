@@ -28,11 +28,12 @@
 
 import time
 
-import numpy as np
 import pytest
 from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, QTimer, Qt
 from PyQt5.QtGui import QImage, QMouseEvent
 from PyQt5.QtWidgets import QApplication
+
+np = pytest.importorskip("numpy", reason="像素诊断需要可选依赖 numpy")
 
 _BODY_TEXT = "\n\n".join(["<span style='color:#f00883'>██████████████████████████████</span>"] * 10)
 

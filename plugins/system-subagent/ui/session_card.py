@@ -15,7 +15,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
-from PyQt5.QtCore import QTimer
+from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWebEngineWidgets import QWebEngineView
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QInputDialog, QLabel, QSizePolicy, QWidget
 from qfluentwidgets import ComboBox, LineEdit, PrimaryPushButton
@@ -123,7 +123,7 @@ class SubAgentSessionCard(BaseSettingsCard):
     """内嵌子智能体会话卡片 - 左侧导览栏 + 右侧详细消息布局"""
 
     def __init__(self, parent=None):
-        super().__init__("子智能体会话", "", parent=parent)
+        super().__init__("子代理会话", "", parent=parent)
         # 标题图标改用 subagent 图形图标（设置-subagent.svg），不用 emoji
         _icon_label = QLabel()
         _icon_label.setPixmap(get_icon("设置-subagent").pixmap(20, 20))
@@ -170,7 +170,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         ):
             self._action.addItem(label, userData=action)
         self._message = LineEdit(self._thread_controls)
-        self._message.setPlaceholderText("给子智能体的消息")
+        self._message.setPlaceholderText("给子代理的消息")
         self._action.currentIndexChanged.connect(self._update_input)
         self._message.returnPressed.connect(self._control_thread)
         apply_button = PrimaryPushButton("执行", self._thread_controls)
@@ -204,7 +204,7 @@ class SubAgentSessionCard(BaseSettingsCard):
                 if not questions:
                     raise ValueError("这一轮没有待答复的问题")
                 labels = [f"{index}. {q['body']}" for index, q in enumerate(questions, 1)]
-                selected, ok = QInputDialog.getItem(self, "答复子智能体", "选择要回答的问题", labels, 0, False)
+                selected, ok = QInputDialog.getItem(self, "答复子代理", "选择要回答的问题", labels, 0, False)
                 if not ok:
                     return
                 extra["question_id"] = questions[labels.index(selected)]["event_id"]
@@ -279,7 +279,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._action.setCurrentIndex(0)
         self._message.clear()
         self._thread_feedback.hide()
-        self._agent_name = agent_name
+        self._agent_name = (summary or {}).get("display_name") or agent_name
         self._logs = logs
         self._summary = summary or {}
         self._logs_provider = logs_provider
@@ -287,7 +287,8 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._result_appended = bool(self._summary.get("result") or self._summary.get("error"))
 
         self._update_summary_bar()
-        self.set_title_text(f"{agent_name} — 会话日志")
+        self.title_label.setTextFormat(Qt.PlainText)
+        self.set_title_text(f"{self._agent_name} — 会话日志")
         self._render_logs()
 
         # ── 如果任务还在运行且提供了 logs_provider，启动定时轮询 ──
@@ -716,7 +717,7 @@ class SubAgentSessionCard(BaseSettingsCard):
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>{self._agent_name} - 会话日志</title>
+<title>{self._escape_html(self._agent_name)} - 会话日志</title>
 <style>
     :root {{
         --bg: {bg_color};

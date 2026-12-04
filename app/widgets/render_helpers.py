@@ -191,18 +191,26 @@ def _tool_path_arg(tool_args) -> str:
             return value.strip()
     return ""
 
-def _render_path_link(display: str, path: str) -> str:
+# 路径链接要带 tool_call_id 的工具（结果自带 unified diff，点击后可在插件预览页
+# 直接跳到变更行并渲染差异）。其余工具不带：宿主反查 diff 是白跑一趟。
+_DIFF_LINK_TOOLS = frozenset({"edit", "multi_edit", "write"})
+
+def _render_path_link(display: str, path: str, tool_call_id: str = "") -> str:
     """可点路径元素：显示 display（可为截断文本），携带完整原始路径
 
     不设 title：hover 会弹浏览器原生 tooltip 盖住正文（长绝对路径换行后尤甚）。
     完整路径已在 data-open-path，点击即交给宿主打开，无需悬浮预览。
+
+    tool_call_id 非空时附带 data-tool-call-id：宿主据此反查该次工具调用的 diff
+    （编辑类工具点击路径后可在插件预览页直接跳到变更行并渲染差异）。
     """
+    tc_attr = f' data-tool-call-id="{escape(tool_call_id)}"' if tool_call_id else ""
     return (
-        f'<span class="tool-path-link" data-open-path="{escape(path)}">'
+        f'<span class="tool-path-link" data-open-path="{escape(path)}"{tc_attr}>'
         f'{escape(display)}</span>'
     )
 
-def _linkify_path(text: str, path: str) -> str:
+def _linkify_path(text: str, path: str, tool_call_id: str = "") -> str:
     """把纯文本里的路径片段替换成可点元素，属性始终携带完整原始 ``path``
 
     插件 preview 会用 to_rel_path 把绝对路径相对化后再显示（如
@@ -220,7 +228,11 @@ def _linkify_path(text: str, path: str) -> str:
 
     idx = text.find(path)
     if idx >= 0:
-        return escape(text[:idx]) + _render_path_link(path, path) + escape(text[idx + len(path) :])
+        return (
+            escape(text[:idx])
+            + _render_path_link(path, path, tool_call_id)
+            + escape(text[idx + len(path) :])
+        )
 
     # 精确未命中：按「原始路径的尾部片段」在归一化文本里找最长匹配。
     # 从最长后缀逐段缩短（含末段）；目录型工具（grep/list/glob）的 path 相对化后
@@ -237,7 +249,7 @@ def _linkify_path(text: str, path: str) -> str:
             # 命中区间按归一化坐标定位；text 中的反斜杠与归一串等长（1:1 替换）
             return (
                 escape(text[:hit])
-                + _render_path_link(text[hit : hit + len(tail)], path)
+                + _render_path_link(text[hit : hit + len(tail)], path, tool_call_id)
                 + escape(text[hit + len(tail) :])
             )
     return ""
@@ -351,7 +363,7 @@ def _format_unified_table(
         rows.append('<div class="args-row empty">无参数</div>')
 
     # 结果行（最后一行）：结果通常是一大段文本，超长时给「展开全部」
-    result_label = "调用子智能体" if is_sub_agent_task else "结果"
+    result_label = "调用子代理" if is_sub_agent_task else "结果"
     if result:
         full_text = _escape_text_for_plain(str(result))
         if len(full_text) > max_result_len:
@@ -845,6 +857,15 @@ def _render_tool_status_badge(success: bool) -> str:
     return f'<span class="tool-status-badge" style="position:absolute;top:-2px;right:-2px;width:7px;height:7px;border-radius:50%;background:{bg};z-index:2;box-shadow:0 1px 2px rgba(0,0,0,0.35);"></span>'
 
 
+def _render_tool_body_heading(label: str, detail: str = "") -> str:
+    """给展开内容提供稳定的小标题，避免结果与参数表连续堆叠。"""
+    detail_html = f'<span class="tool-body-heading__detail">{escape(detail)}</span>' if detail else ""
+    return (
+        f'<div class="tool-body-heading"><span class="tool-body-heading__label">'
+        f'{escape(label)}</span>{detail_html}</div>'
+    )
+
+
 def _tool_success_attr(success) -> str:
     """失败标记：JS「工具与思考」头部按此统计「失败操作」数。
 
@@ -871,8 +892,20 @@ def _render_inline_tool(
     # 去重：自然语言预览开头如与工具名重复则省略
     if natural_preview.startswith(cn_name):
         natural_preview = natural_preview[len(cn_name) :].lstrip()
-    # 预览里的路径片段可点（read/grep/list/glob 这类单行卡只有 preview 承载路径）
-    preview_html = _linkify_path(natural_preview, _tool_path_arg(tool_args)) or escape(natural_preview)
+    # 预览里的路径片段可点（read/grep/list/glob 这类单行卡只有 preview 承载路径）。
+    # 只有编辑类工具带 tool_call_id（宿主据此反查 diff），其余工具不带。
+    _native = tool_name or ""
+    try:
+        from app.tools.tool_name_mapper import ToolNameMapper
+
+        _native = ToolNameMapper.to_native(tool_name)
+    except Exception:
+        pass
+    _link_call_id = tool_call_id or "" if _native in _DIFF_LINK_TOOLS else ""
+    preview_html = (
+        _linkify_path(natural_preview, _tool_path_arg(tool_args), _link_call_id)
+        or escape(natural_preview)
+    )
     tc_id_attr = f' data-tool-call-id="{escape(tool_call_id)}"' if tool_call_id else ""
     # 编辑/子智能体/提问类工具标记 data-keep-in-content：JS 正文分区据此保留在正文（registry 派生）
     _keep_attr = ' data-keep-in-content="true"' if tool_name in _keep_in_content_tools() else ""
@@ -1019,6 +1052,7 @@ def render_tool_block(
 
     # 子智能体任务检测：插件注册 metadata["subagent_task"]=True 声明（表格语义 + 图标配色）
     # 历史消息中的旧名 task（现为 subagent_para 的 alias）经 to_native 归一化后命中
+    _native = tool_name or ""
     try:
         from app.tools.registry import ToolRegistry
         from app.tools.tool_name_mapper import ToolNameMapper
@@ -1027,6 +1061,7 @@ def render_tool_block(
         _sub_reg = ToolRegistry.get_instance().get(_native)
         is_sub_agent_task = bool(_sub_reg and _sub_reg.metadata and _sub_reg.metadata.get("subagent_task"))
     except Exception:
+        _sub_reg = None
         is_sub_agent_task = False
 
     # 图标与颜色按类型区分（颜色走主题 token，禁止再写死）
@@ -1114,15 +1149,30 @@ def render_tool_block(
         # 无描述时保持原预览，只对超长串做首尾缩短（尾部通常是文件名）
         preview_text = _shorten_path(preview_text, 80)
     preview_span = ""
+    # 只有编辑类工具（edit / multi_edit / write）的路径才带 tool_call_id：宿主据此
+    # 反查该次调用的 diff 交给接管方渲染差异。其余工具带 call_id 只会让宿主白查一遍。
+    # _native 在上面的 try 里赋值，异常时未定义 → 回退到原始工具名。
+    _link_call_id = tool_call_id or "" if _native in _DIFF_LINK_TOOLS else ""
     if preview_text:
         # 右侧必须单行：路径换行会撑破 header 行高，和下一块工具卡叠在一起
         if preview_is_path:
-            preview_inner = _render_path_link(preview_text, path_arg)
+            preview_inner = _render_path_link(preview_text, path_arg, _link_call_id)
         else:
-            preview_inner = _linkify_path(preview_text, path_arg) or escape(preview_text)
+            preview_inner = (
+                _linkify_path(preview_text, path_arg, _link_call_id) or escape(preview_text)
+            )
         preview_span = f'''<span style="color: var(--text-secondary); font-size: {scale_font_size(11)}px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
                 {preview_inner}
             </span>'''
+
+    title_html = escape(title_text)
+    if _sub_reg and success is not False:
+        target = ToolRegistry.get_instance().preview_target(_native, tool_args, result)
+        if target:
+            title_html = (
+                f'<span class="tool-path-link" data-preview-tool="{escape(_native)}" '
+                f'data-preview-target="{escape(target)}" title="打开预览">{title_html}</span>'
+            )
 
     # 生成哈希 key（折叠块懒注入的早返回也要用，故提前到内容构造之前）
     block_seed = "|".join(
@@ -1149,7 +1199,7 @@ def render_tool_block(
                 {icon_html}
                 {badge_html}
             </span>
-            <span style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; line-height: 22px; {get_font_family_css()}">{escape(title_text)}</span>
+            <span style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; line-height: 22px; {get_font_family_css()}">{title_html}</span>
         </span>
         <span style="display: flex; align-items: center; gap: 8px; margin-left: 10px; min-width: 0; flex: 1 1 auto; justify-content: flex-start; overflow: hidden;">
             {preview_span}{diff_stats_html}
@@ -1169,7 +1219,7 @@ def render_tool_block(
     <div class="cm-collapsible__body" style="height:0;opacity:0;overflow:hidden;"></div>
 </div>"""
 
-    if lazy_body and tool_call_id and (collapsed or no_collapse):
+    if not body_only and tool_call_id and (collapsed and not no_collapse or lazy_body and no_collapse):
         return _lazy_body_shell()
 
     # ── inline diff 预览区（编辑类工具：全部由插件 render 闭包渲染） ──
@@ -1221,7 +1271,7 @@ def render_tool_block(
     # 不再有工具名白名单：任何工具的结果渲染都优先走插件 render 闭包，
     # 未注册闭包则回退通用 <pre>；子智能体任务保持表格渲染。
     raw_output_html = ""
-    if result and success is not False and not is_sub_agent_task:
+    if result and success is not False and not is_sub_agent_task and not (diff_html or echarts):
         raw_output_html = _render_text_output(result, tool_name, tool_args)
 
     # 有 echarts / 截图 / 文本输出 / diff 时：跳过参数表格，直接显示内容
@@ -1257,18 +1307,21 @@ def render_tool_block(
     if echarts:
         expanded_content = f"""
         <div class="tool-expanded-content">
+            {_render_tool_body_heading("图表结果")}
             {echarts_html}
             {diff_html}
         </div>"""
     elif diff and (diff_html or diff_line_count > 0):
         expanded_content = f"""
         <div class="tool-expanded-content">
+            {_render_tool_body_heading("文件变更")}
             {echarts_html}
             {diff_html}
         </div>"""
     elif raw_output_html:
         expanded_content = f"""
         <div class="tool-expanded-content">
+            {_render_tool_body_heading("执行结果", f"{len(result)} 字符" if result else "")}
             {raw_output_html}
         </div>"""
     else:
@@ -1299,7 +1352,7 @@ def render_tool_block(
                 {icon_html}
                 {badge_html}
             </span>
-            <span style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; line-height: 22px; {get_font_family_css()}">{escape(title_text)}</span>
+            <span style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; line-height: 22px; {get_font_family_css()}">{title_html}</span>
         </span>
         <span style="display: flex; align-items: center; gap: 8px; margin-left: 10px; min-width: 0; flex: 1 1 auto; justify-content: flex-start; overflow: hidden;">
             {preview_span}{diff_stats_html}
@@ -1318,7 +1371,7 @@ def render_tool_block(
                 {icon_html}
                 {badge_html}
             </span>
-            <span style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; line-height: 22px; {get_font_family_css()}">{escape(title_text)}</span>
+            <span style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; line-height: 22px; {get_font_family_css()}">{title_html}</span>
         </span>
         <span style="display: flex; align-items: center; gap: 8px; margin-left: 10px; min-width: 0; flex: 1 1 auto; justify-content: flex-start; overflow: hidden;">
             {preview_span}{diff_stats_html}

@@ -557,7 +557,7 @@ def _subagent_manager(host: Any):
 
         return get_window_services().get("subagent", str(getattr(host, "_window_id", "") or ""))
     except Exception as e:  # noqa: BLE001 - 服务表不可用按未加载处理
-        logger.debug(f"[Capability] 子智能体服务查询失败: {e}")
+        logger.debug(f"[Capability] 子代理服务查询失败: {e}")
         return None
 
 
@@ -1304,7 +1304,13 @@ def _file_open(host: Any, ctx: Any):
 
         return UIPluginRegistry.get_instance()
 
-    def register_opener(opener_id: str, can_open: Any, open_file: Any, priority: int = 0) -> bool:
+    def register_opener(
+        opener_id: str,
+        can_open: Any,
+        open_file: Any,
+        priority: int = 0,
+        accepts_meta: bool = False,
+    ) -> bool:
         if not plugin_name or not str(opener_id or "").strip() or not callable(can_open) or not callable(open_file):
             logger.warning(
                 f"[Capability] file.open 注册参数不合法（plugin={plugin_name!r} opener={opener_id!r}）"
@@ -1318,6 +1324,7 @@ def _file_open(host: Any, ctx: Any):
                     can_open=can_open,
                     open_file=open_file,
                     priority=int(priority),
+                    accepts_meta=bool(accepts_meta),
                 )
             )
         except Exception as e:
@@ -1344,14 +1351,14 @@ def _file_open(host: Any, ctx: Any):
             logger.debug(f"[Capability] file.open 读取接管项失败: {e}")
             return []
 
-    def open_path(path: str, fallback: bool = True) -> bool:
+    def open_path(path: str, fallback: bool = True, meta: dict = None) -> bool:
         target = str(path or "").strip()
         if not target:
             return False
 
         def _apply() -> bool:
             try:
-                if _reg().try_open_local_file(target):
+                if _reg().try_open_local_file(target, meta):
                     return True
             except Exception as e:
                 logger.warning(f"[Capability] file.open 接管链异常，按降级处理: {e}")
@@ -2476,6 +2483,7 @@ def register(registry) -> None:
     reg.register("team.read", _team_read, surface="ui", owner="core:ui")
     # 进程级
     reg.register("cache.purge", _cache_purge, surface="ui", owner="core:ui")
+    reg.register("process.policy", process_core.process_policy, surface="ui", owner="core:ui")
     reg.register("process.start", process_core.process_start, surface="ui", owner="core:ui")
     reg.register("app.restart", _app_restart, surface="ui", owner="core:ui")
     # process.start 首启确认框从插件后台线程走 _dispatch：_Dispatcher 单例必须

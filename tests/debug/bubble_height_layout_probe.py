@@ -12,7 +12,7 @@ from PyQt5.QtWidgets import QApplication
 
 URL = "https://example.com/long/path?q=1 " * 3
 
-qapp = QApplication.instance() or QApplication(sys.argv)
+qapp = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 doc = QTextDocument()
 doc.setDefaultFont(QFont("Microsoft YaHei", 10))
 

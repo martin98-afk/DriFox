@@ -1,4 +1,4 @@
-"""可见 WebView 窗口的静置 CPU 采样。单独运行，避免前置用例残留页面。"""
+"""离屏 WebView 窗口的静置 CPU 采样。单独运行，避免前置用例残留页面。"""
 
 import os
 from time import perf_counter
@@ -50,7 +50,7 @@ def _sample(window, stage):
 
 
 @pytest.mark.perf
-@pytest.mark.skipif(os.environ.get("DRIFOX_UI_VISIBLE") != "1", reason="静置 CPU 基准需要可见桌面窗口")
+@pytest.mark.skipif(os.environ.get("DRIFOX_HISTORY_IDLE_CPU") != "1", reason="按需运行离屏静置 CPU 基准")
 def test_long_history_idle_cpu(ui_app, qtbot):
     from app.widgets.card_viewers import CodeWebViewer
 

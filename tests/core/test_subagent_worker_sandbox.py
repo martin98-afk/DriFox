@@ -66,7 +66,7 @@ def test_subagent_sandbox_check_denies_on_error():
 def test_subagent_blocked_result_guides_to_primary_chat():
     """被沙箱拦截时的回填文案需引导模型改走主对话（子智能体无审批 UI）"""
     src = _src()
-    assert "子智能体无法弹审批窗" in src
+    assert "无法弹审批窗" in src
     assert "主对话代为执行" in src
 
 

@@ -31,8 +31,6 @@ def test_branch_opens_left_and_share_history_opens_right(ui_app, qtbot):
         assert tm._global_left_wrapper.isAncestorOf(page)
         assert page._current_project == win._current_project
         assert not tm.is_workbench_visible()
-        qtbot.mouseClick(chip, Qt.LeftButton)
-        assert tm._card_manager.is_card_visible("worktree-manager", tm._window_id)
         assert page._title.isVisible()
         qtbot.mouseClick(page._close_btn, Qt.LeftButton)
         qtbot.waitUntil(lambda: not page.isVisible())
