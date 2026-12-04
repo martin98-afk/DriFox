@@ -689,10 +689,10 @@ class _TabSegment(QWidget):
         painter.end()
 
 class _PageGridMenu(RoundedMenu):
-    """展开态「页面」弹窗：网格（图标 + 名称），列数按条目数收敛到 2~4。
+    """展开态「页面」弹窗：网格（图标 + 名称），列数按条目数收敛到 2~4 列。
 
     折叠 rail 与展开横排共用同一套网格：点开的都是同一份页签清单，
-    两态给两种组件会让「更多」变成两个功能。弹窗统一从侧栏右缘弹出。
+    两态给两种组件会让「更多」变成两个功能。弹窗左对齐窗口、按钮下方展开。
     """
 
     CELL_W = 104
@@ -1879,11 +1879,11 @@ class CustomTitleBar(TitleBarBase):
         layout.activate()
 
     def _show_page_menu(self):
-        """页面弹窗：折叠/展开同一套网格，从侧栏右缘弹出。
+        """页面弹窗：折叠/展开同一套网格，左对齐窗口、从「更多」按钮下方展开。
 
         折叠态也走网格（以前是行列表菜单）：46px 竖条里点开的是同一份页签
-        清单，两种形态给的视觉不该是两套组件；弹窗在锚点下方放不下时改为
-        向上对齐，避免贴着屏幕底部被系统挤走。
+        清单，两种形态给的视觉不该是两套组件；下方放不下时翻到按钮上方，
+        避免贴着屏幕底部被系统挤走。
         """
         anchor = self._page_menu_btn
         pages = list(self._tabs.values())
@@ -1897,20 +1897,24 @@ class CustomTitleBar(TitleBarBase):
         )
         panel = self._tab_container.parentWidget()
         if panel is not None and panel.layout() is not None and panel.layout().indexOf(self._tab_container) >= 0:
-            x = panel.mapToGlobal(QPoint(panel.width() + 6, 0)).x()
-            anchor_top = anchor.mapToGlobal(QPoint(0, 0)).y()
-            anchor_bottom = anchor.mapToGlobal(anchor.rect().bottomLeft()).y()
+            host = panel
         else:
-            x = anchor.mapToGlobal(anchor.rect().bottomRight()).x() + 1 - menu.sizeHint().width()
-            anchor_top = anchor.mapToGlobal(QPoint(0, 0)).y()
-            anchor_bottom = anchor.mapToGlobal(anchor.rect().bottomLeft()).y()
-        pos = QPoint(x, anchor_top - 6)
+            host = self
+        # 左缘对齐窗口左缘、从按钮下缘向下展开（与插件扩展弹窗同一套定位：
+        # 触发点与弹窗同一条竖轴，鼠标点完只往下移）
+        x = host.mapToGlobal(QPoint(0, 0)).x()
+        anchor_top = anchor.mapToGlobal(QPoint(0, 0)).y()
+        anchor_bottom = anchor.mapToGlobal(anchor.rect().bottomLeft()).y()
+        pos = QPoint(x, anchor_bottom + 4)
         screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
         if screen is not None:
             avail = screen.availableGeometry()
             menu_h = menu.sizeHint().height()
-            if pos.y() + menu_h > avail.bottom():
-                pos.setY(max(avail.top(), anchor_bottom - menu_h + 6))
+            menu_w = menu.sizeHint().width()
+            if pos.y() + menu_h > avail.bottom() - 6:
+                up_y = anchor_top - 4 - menu_h
+                pos.setY(up_y if up_y >= avail.top() + 6 else avail.top() + 6)
+            pos.setX(max(avail.left() + 6, min(pos.x(), avail.right() - menu_w - 6)))
         menu.exec_(pos)
         menu.deleteLater()
 

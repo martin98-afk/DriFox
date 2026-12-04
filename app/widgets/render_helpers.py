@@ -191,18 +191,26 @@ def _tool_path_arg(tool_args) -> str:
             return value.strip()
     return ""
 
-def _render_path_link(display: str, path: str) -> str:
+# 路径链接要带 tool_call_id 的工具（结果自带 unified diff，点击后可在插件预览页
+# 直接跳到变更行并渲染差异）。其余工具不带：宿主反查 diff 是白跑一趟。
+_DIFF_LINK_TOOLS = frozenset({"edit", "multi_edit", "write"})
+
+def _render_path_link(display: str, path: str, tool_call_id: str = "") -> str:
     """可点路径元素：显示 display（可为截断文本），携带完整原始路径
 
     不设 title：hover 会弹浏览器原生 tooltip 盖住正文（长绝对路径换行后尤甚）。
     完整路径已在 data-open-path，点击即交给宿主打开，无需悬浮预览。
+
+    tool_call_id 非空时附带 data-tool-call-id：宿主据此反查该次工具调用的 diff
+    （编辑类工具点击路径后可在插件预览页直接跳到变更行并渲染差异）。
     """
+    tc_attr = f' data-tool-call-id="{escape(tool_call_id)}"' if tool_call_id else ""
     return (
-        f'<span class="tool-path-link" data-open-path="{escape(path)}">'
+        f'<span class="tool-path-link" data-open-path="{escape(path)}"{tc_attr}>'
         f'{escape(display)}</span>'
     )
 
-def _linkify_path(text: str, path: str) -> str:
+def _linkify_path(text: str, path: str, tool_call_id: str = "") -> str:
     """把纯文本里的路径片段替换成可点元素，属性始终携带完整原始 ``path``
 
     插件 preview 会用 to_rel_path 把绝对路径相对化后再显示（如
@@ -220,7 +228,11 @@ def _linkify_path(text: str, path: str) -> str:
 
     idx = text.find(path)
     if idx >= 0:
-        return escape(text[:idx]) + _render_path_link(path, path) + escape(text[idx + len(path) :])
+        return (
+            escape(text[:idx])
+            + _render_path_link(path, path, tool_call_id)
+            + escape(text[idx + len(path) :])
+        )
 
     # 精确未命中：按「原始路径的尾部片段」在归一化文本里找最长匹配。
     # 从最长后缀逐段缩短（含末段）；目录型工具（grep/list/glob）的 path 相对化后
@@ -237,7 +249,7 @@ def _linkify_path(text: str, path: str) -> str:
             # 命中区间按归一化坐标定位；text 中的反斜杠与归一串等长（1:1 替换）
             return (
                 escape(text[:hit])
-                + _render_path_link(text[hit : hit + len(tail)], path)
+                + _render_path_link(text[hit : hit + len(tail)], path, tool_call_id)
                 + escape(text[hit + len(tail) :])
             )
     return ""
@@ -871,8 +883,20 @@ def _render_inline_tool(
     # 去重：自然语言预览开头如与工具名重复则省略
     if natural_preview.startswith(cn_name):
         natural_preview = natural_preview[len(cn_name) :].lstrip()
-    # 预览里的路径片段可点（read/grep/list/glob 这类单行卡只有 preview 承载路径）
-    preview_html = _linkify_path(natural_preview, _tool_path_arg(tool_args)) or escape(natural_preview)
+    # 预览里的路径片段可点（read/grep/list/glob 这类单行卡只有 preview 承载路径）。
+    # 只有编辑类工具带 tool_call_id（宿主据此反查 diff），其余工具不带。
+    _native = tool_name or ""
+    try:
+        from app.tools.tool_name_mapper import ToolNameMapper
+
+        _native = ToolNameMapper.to_native(tool_name)
+    except Exception:
+        pass
+    _link_call_id = tool_call_id or "" if _native in _DIFF_LINK_TOOLS else ""
+    preview_html = (
+        _linkify_path(natural_preview, _tool_path_arg(tool_args), _link_call_id)
+        or escape(natural_preview)
+    )
     tc_id_attr = f' data-tool-call-id="{escape(tool_call_id)}"' if tool_call_id else ""
     # 编辑/子智能体/提问类工具标记 data-keep-in-content：JS 正文分区据此保留在正文（registry 派生）
     _keep_attr = ' data-keep-in-content="true"' if tool_name in _keep_in_content_tools() else ""
@@ -1019,6 +1043,7 @@ def render_tool_block(
 
     # 子智能体任务检测：插件注册 metadata["subagent_task"]=True 声明（表格语义 + 图标配色）
     # 历史消息中的旧名 task（现为 subagent_para 的 alias）经 to_native 归一化后命中
+    _native = tool_name or ""
     try:
         from app.tools.registry import ToolRegistry
         from app.tools.tool_name_mapper import ToolNameMapper
@@ -1115,12 +1140,18 @@ def render_tool_block(
         # 无描述时保持原预览，只对超长串做首尾缩短（尾部通常是文件名）
         preview_text = _shorten_path(preview_text, 80)
     preview_span = ""
+    # 只有编辑类工具（edit / multi_edit / write）的路径才带 tool_call_id：宿主据此
+    # 反查该次调用的 diff 交给接管方渲染差异。其余工具带 call_id 只会让宿主白查一遍。
+    # _native 在上面的 try 里赋值，异常时未定义 → 回退到原始工具名。
+    _link_call_id = tool_call_id or "" if _native in _DIFF_LINK_TOOLS else ""
     if preview_text:
         # 右侧必须单行：路径换行会撑破 header 行高，和下一块工具卡叠在一起
         if preview_is_path:
-            preview_inner = _render_path_link(preview_text, path_arg)
+            preview_inner = _render_path_link(preview_text, path_arg, _link_call_id)
         else:
-            preview_inner = _linkify_path(preview_text, path_arg) or escape(preview_text)
+            preview_inner = (
+                _linkify_path(preview_text, path_arg, _link_call_id) or escape(preview_text)
+            )
         preview_span = f'''<span style="color: var(--text-secondary); font-size: {scale_font_size(11)}px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
                 {preview_inner}
             </span>'''

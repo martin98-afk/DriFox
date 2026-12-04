@@ -331,6 +331,18 @@ def _parse_height_payload(payload: str):
         return None
 
 
+def _parse_open_file_message(msg: str) -> tuple:
+    """解析 ``pywebview_action:open_file:<path>[:<tool_call_id>]`` → ``(path, call_id)``
+
+    两段各自 ``encodeURIComponent``，故按第一个 ``:`` 切分即可：路径里的盘符冒号
+    已被编码成 ``%3A``，不会被误切；call_id 缺省时返回空串。抽成纯函数是为了能
+    脱离事件循环单测（消息处理本身经 ``_defer_emit`` 延后一拍派发）。
+    """
+    payload = str(msg or "").split("open_file:", 1)[-1]
+    path_part, _, call_part = payload.partition(":")
+    return urllib.parse.unquote(path_part).strip(), urllib.parse.unquote(call_part).strip()
+
+
 class ConsoleMonitorPage(QWebEnginePage):
     codeActionRequested = pyqtSignal(str, str)
     contextActionRequested = pyqtSignal(str, str)
@@ -363,7 +375,7 @@ class ConsoleMonitorPage(QWebEnginePage):
     saveChartPngRequested = pyqtSignal(str, str)  # (name_b64, png_b64) — 图表 PNG 导出回传
     saveWidgetFileRequested = pyqtSignal(str, str)  # (wtype, content_b64) — svg widget 源码保存回传
     previewImageRequested = pyqtSignal(str)  # (image_url) — 正文图片点击 → 内置预览
-    openFileRequested = pyqtSignal(str)  # (path) — 工具卡路径点击 → 宿主用系统程序打开
+    openFileRequested = pyqtSignal(str, str)  # (path, tool_call_id) — 工具卡路径点击 → 宿主打开
     renderCrashed = pyqtSignal()  # renderer 进程崩溃（GPU OOM/崩溃），宿主卡片自愈
 
     def __init__(self, profile=None, parent=None):
@@ -612,11 +624,16 @@ class ConsoleMonitorPage(QWebEnginePage):
                 # 工具完成框中的文件地址点击 → 交由宿主解析（相对路径以会话
                 # workdir 为基准）并用系统程序打开。路径经 encodeURIComponent
                 # 传输：Windows 盘符冒号 / 空格 / 中文 / 换行都不会破消息格式。
+                # 第二段可选 tool_call_id（编辑类工具）：宿主据此反查该次调用的 diff，
+                # 交给接管方跳到变更行并渲染差异。
                 try:
-                    file_path = urllib.parse.unquote(msg.split("open_file:", 1)[1]).strip()
+                    file_path, call_id = _parse_open_file_message(msg)
                     if file_path:
                         # [T43] 延迟派发（族⑤）
-                        _defer_emit(self, lambda p=file_path: self.openFileRequested.emit(p))
+                        _defer_emit(
+                            self,
+                            lambda p=file_path, c=call_id: self.openFileRequested.emit(p, c),
+                        )
                 except Exception:
                     pass
             elif "tool_diff:" in msg:
@@ -986,7 +1003,7 @@ class CodeWebViewer(QWebEngineView):
     saveChartPngRequested = pyqtSignal(str, str)  # (name_b64, png_b64) — 图表 PNG 导出回传
     saveWidgetFileRequested = pyqtSignal(str, str)  # (wtype, content_b64) — svg widget 源码保存回传
     previewImageRequested = pyqtSignal(str)  # (image_url) — 正文图片点击 → 内置预览
-    openFileRequested = pyqtSignal(str)  # (path) — 工具卡路径点击 → 系统程序打开
+    openFileRequested = pyqtSignal(str, str)  # (path, tool_call_id) — 工具卡路径点击 → 宿主打开
     # WebEngine 上下文丢失信号
     contextLost = pyqtSignal()
     contextRestored = pyqtSignal()
@@ -7689,9 +7706,11 @@ class CodeWebViewer(QWebEngineView):
                     if (openTarget) {{
                         e.stopPropagation();
                         e.preventDefault();
+                        const callId = openTarget.getAttribute('data-tool-call-id') || '';
                         console.log(
                             'pywebview_action:open_file:' +
-                                encodeURIComponent(openTarget.getAttribute('data-open-path') || '')
+                                encodeURIComponent(openTarget.getAttribute('data-open-path') || '') +
+                                ':' + encodeURIComponent(callId)
                         );
                         return;
                     }}
@@ -11655,6 +11674,23 @@ class CodeWebViewer(QWebEngineView):
         # 默认值 True 被静默覆盖为 False → 右键永远复制全文（选区形同虚设）。
         copy_action = menu.addAction(get_icon("复制"), "复制")
         copy_action.triggered.connect(lambda checked=False: self._copy_to_clipboard(copy_selection=True))
+        # 引用到对话框（参考 codex 的 selection 引用：优先页面选区，无选区引用整条回复）
+        # 选区必须在构建菜单时取快照：菜单弹出/关闭过程中 WebEngine 选区可能被清掉
+        if self._card_role() == "assistant":
+            selected = ""
+            try:
+                selected = self.page().selectedText().replace("\u2029", "\n").strip()
+            except Exception:
+                selected = ""
+            quote_text = selected or self.get_plain_text().strip()
+            quote_action = menu.addAction(
+                get_icon("message-square-text"),
+                "引用选中内容到对话框" if selected else "引用整条回复到对话框",
+            )
+            quote_action.setEnabled(bool(quote_text))
+            quote_action.triggered.connect(
+                lambda checked=False, t=quote_text: self.codeActionRequested.emit(t, "quote")
+            )
 
         # 导出
         export_action = menu.addAction(get_icon("导入"), "导出")
@@ -11679,6 +11715,17 @@ class CodeWebViewer(QWebEngineView):
         menu.aboutToHide.connect(release_menu)
         menu.popup(self.mapToGlobal(pos))
 
+    def _card_role(self) -> str:
+        """沿父链取所属 MessageCard 的 role（assistant / user / welcome）
+        欢迎页同样复用 CodeWebViewer，引用到对话框仅对助手回复卡片开放。
+        """
+        parent = self.parent()
+        while parent is not None:
+            role = getattr(parent, "role", "")
+            if role:
+                return str(role)
+            parent = parent.parent()
+        return ""
     def _resolve_window_id(self):
         """沿父链查找窗口 window_id（注入插件菜单 context 用）"""
         parent = self.parent()

@@ -20493,7 +20493,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 position=InfoBarPosition.BOTTOM,
             )
 
-    def _on_open_file_requested(self, path: str):
+    def _on_open_file_requested(self, path: str, tool_call_id: str = ""):
         """工具完成框里的文件地址点击：按会话 workdir 解析后交给系统程序打开
 
         工具参数里的 path 可能是相对路径（工具执行时以 workdir 为基准解析），
@@ -20503,6 +20503,10 @@ class OpenAIChatToolWindow(ToolWindow):
         ★ 交系统程序之前先问插件接管方（``registry.try_open_local_file``）：
           文件树等插件可把可预览的文件（代码 / md / json / 图片）直接开在自己的
           预览页里，不跳出应用。无人接管（或接管失败）时行为与改动前完全一致。
+
+        ★ 带 tool_call_id（编辑类工具的路径链接）时顺带取出该次调用的 unified
+          diff 一起投递：接管方可据此跳到变更行并渲染差异。diff 取不到（历史消息
+          已被清理 / 非编辑类工具）就只带 call_id，不影响打开本身。
         """
         raw = (path or "").strip()
         if not raw:
@@ -20527,11 +20531,15 @@ class OpenAIChatToolWindow(ToolWindow):
                     parent=TabManagerWindow.get_instance() or self.window(),
                 )
                 return
+            call_id = (tool_call_id or "").strip()
+            meta = {"tool_call_id": call_id} if call_id else None
+            if call_id:
+                meta["diff"] = self._resolve_tool_diff_text(call_id)
             # 插件接管优先（内部已保证单插件异常不影响降级）
             try:
                 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
-                if UIPluginRegistry.get_instance().try_open_local_file(str(target)):
+                if UIPluginRegistry.get_instance().try_open_local_file(str(target), meta):
                     return
             except Exception as e:
                 logger.debug(f"[MainWidget] 插件接管打开失败，回退系统程序: {e}")
@@ -20546,6 +20554,57 @@ class OpenAIChatToolWindow(ToolWindow):
                 duration=3000,
                 parent=TabManagerWindow.get_instance() or self.window(),
             )
+
+    def _resolve_tool_diff_text(self, tool_call_id: str) -> str:
+        """按 tool_call_id 取该次工具调用的 unified diff 文本（取不到返回空串）
+
+        两级取值与 ``_on_tool_diff_requested`` 同源：优先会话消息里 tool 条目
+        内嵌的 ``diff``（工具结果自带 unified diff，随消息落库），缺失时用
+        file_recorder 的备份重新生成。全部失败返回空串——调用方按「无差异」
+        处理，打开本身不受影响。
+        """
+        if not tool_call_id:
+            return ""
+        try:
+            session = self.session_manager.get_current_session() if self.session_manager else None
+        except Exception:
+            session = None
+        if session is None:
+            return ""
+        for msg in getattr(session, "messages", None) or []:
+            if not isinstance(msg, dict) or msg.get("role") != "tool":
+                continue
+            if msg.get("tool_call_id") != tool_call_id:
+                continue
+            diff = msg.get("diff")
+            if isinstance(diff, str) and diff.strip():
+                return diff
+            break
+        # 消息里没有内嵌 diff：按备份重新生成（备份缺失 / 读失败都返回空串）
+        try:
+            import difflib
+
+            if not (self.backend and self.backend.tool_executor and self.backend.file_recorder):
+                return ""
+            operations = self.backend.file_recorder.get_operations_for_preview(
+                session_id=session.session_id, call_id=tool_call_id
+            )
+            ok, backup_path, operation = get_first_file_operation(operations)
+            if not ok:
+                return ""
+            old_content, new_content, _backup = read_backup_files(backup_path)
+            return "\n".join(
+                difflib.unified_diff(
+                    str(old_content or "").splitlines(),
+                    str(new_content or "").splitlines(),
+                    fromfile=str((operation or {}).get("file_path") or ""),
+                    tofile=str((operation or {}).get("file_path") or ""),
+                    lineterm="",
+                )
+            )
+        except Exception as e:
+            logger.debug(f"[MainWidget] 取工具差异文本失败（按无差异处理）: {e}")
+            return ""
 
     def _on_tool_diff_requested(self, tool_call_id: str):
         """

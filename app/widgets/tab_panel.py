@@ -515,8 +515,10 @@ class _SidebarRow(QFrame):
 class _PluginGridMenu(RoundedMenu):
     """自定义插件弹窗：网格（图标 + 名称）+ 底部「创建自己的插件」。
 
-    列数按条目数收敛（2~4 列），每格 104×76；弹窗从侧栏右侧弹出，宽度只
-    取决于列数，不随侧栏宽度变化——侧栏最窄 46px 时也要能放下完整网格。
+    列数按条目数收敛（2~3 列），每格 104×76；弹窗左缘对齐窗口左缘、从
+    触发按钮下缘向下展开——弹窗与按钮同一条竖轴，点完按钮鼠标只往下移。
+    列数上限压到 3 而不再铺 4 列：网格越宽，最右条目离触发按钮越远，
+    点完「插件扩展」还要横向追着鼠标跑（用户反馈）。宁可往下多排一行。
     条目多到网格高度超过屏幕可用高度 60% 时，网格区限高 + 滚轮滚动，
     「创建自己的插件」按钮固定在底部不随滚动移出。
     """
@@ -525,7 +527,7 @@ class _PluginGridMenu(RoundedMenu):
     CELL_H = 76
     PAD = 10
     GAP = 6
-    MAX_COLS = 4
+    MAX_COLS = 3
     MAX_HEIGHT_RATIO = 0.6
     MAX_HEIGHT_PX = 640
 
@@ -2744,7 +2746,7 @@ class TabPanel(QWidget):
             self._list_layout.setSpacing(1)
 
     def _show_custom_plugin_menu(self):
-        """自定义插件弹窗：网格展示全部条目 + 创建入口（侧栏右侧弹出）"""
+        """自定义插件弹窗：网格展示全部条目 + 创建入口（左对齐窗口、按钮下方展开）"""
         entries = list(getattr(self, "_custom_plugin_entries", []))
         if not entries:
             return
@@ -2761,19 +2763,18 @@ class TabPanel(QWidget):
         anchor = self._custom_plugin_row
         menu.adjustSize()
         row_top = anchor.mapTo(self, QPoint(0, 0)).y()
-        pos = self.mapToGlobal(QPoint(self.width() + 6, row_top - 8))
+        # 位置：左缘对齐窗口（侧栏）左缘，从按钮下缘向下展开。弹窗与按钮同
+        # 一条竖轴，点完按钮鼠标只需往下移；下方放不下时翻到按钮上方，仍
+        # 保持左对齐（不再从侧栏右缘弹出）。
+        row_bottom = self.mapToGlobal(QPoint(0, row_top + anchor.height())).y()
+        pos = QPoint(self.mapToGlobal(QPoint(0, 0)).x(), row_bottom + 4)
         screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
         avail = screen.availableGeometry()
-        # 垂直定位：优先向下展开（弹窗顶部 = 按钮顶部 - 8）；下方空间不足时
-        # 改为向上展开（弹窗底部 = 按钮底部 + 8），始终贴住按钮。此前的做法
-        # 是「越界后整体上移到屏幕内」，条目多时弹窗会被推到屏幕中部，用户
-        # 感知为「弹窗始终居中」。水平仍夹紧屏幕，避免右侧溢出。
-        row_bottom = self.mapToGlobal(QPoint(0, row_top + anchor.height())).y()
         if pos.y() + menu.height() > avail.bottom() - 6:
-            up_y = row_bottom + 8 - menu.height()
+            up_y = self.mapToGlobal(QPoint(0, row_top - 4)).y() - menu.height()
             pos.setY(up_y if up_y >= avail.top() + 6 else avail.top() + 6)
-        pos.setX(min(pos.x(), avail.right() - menu.width() - 6))
-        pos.setX(max(avail.left() + 6, pos.x()))
+        # 水平夹紧：窗口贴屏幕左缘/多屏负坐标时仍要落在可用区内
+        pos.setX(max(avail.left() + 6, min(pos.x(), avail.right() - menu.width() - 6)))
         menu.exec_(pos)
         menu.deleteLater()
 

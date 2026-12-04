@@ -27,6 +27,7 @@ from PyQt5.QtGui import (
     QPalette,
     QPen,
     QPixmap,
+    QTextBlockFormat,
     QTextCursor,
     QTextDocument,
 )
@@ -47,6 +48,15 @@ from qfluentwidgets import TransparentToolButton
 from qfluentwidgets import FluentIcon
 from app.plugins.sdk import caps_for
 
+from .diffview import (
+    DiffModel,
+    KIND_ADD,
+    KIND_CONTEXT,
+    KIND_DEL,
+    KIND_HUNK,
+    changed_line_map_from_model,
+    diff_for_path,
+)
 from .highlight import CodeHighlighter, analyze
 
 icons = caps_for("ui.icons", plugin="file-tree", surface="ui") or FluentIcon
@@ -54,7 +64,11 @@ icons = caps_for("ui.icons", plugin="file-tree", surface="ui") or FluentIcon
 # ── 限流阈值 ──────────────────────────────────────────────
 
 TEXT_MAX_BYTES = 1024 * 1024  # 超过只读前 1MB
-TEXT_MAX_LINES = 2000  # 显示行数上限
+# 显示行数上限。实测（离屏，QPlainTextEdit 全文载入）：2000 行 6ms、1 万行 33ms、
+# 5 万行 213ms —— 视图本身扛得住，原 2000 行偏保守，且会造成「跳行到 3000 行却
+# 静默落在第 2000 行」的失真。语法高亮另有一套阈值（highlight.py 的 256KB / 4000 行），
+# 与显示上限解耦：放大显示上限不会让高亮跟着变贵。
+TEXT_MAX_LINES = 20000
 IMAGE_MAX_BYTES = 50 * 1024 * 1024  # 超过拒绝预览
 IMAGE_MAX_PIXELS = 20_000_000  # 超过按长边缩放载入（防 300MB+ QImage 卡死）
 IMAGE_MAX_SIDE = 4096
@@ -159,16 +173,22 @@ def read_text(path: str) -> Tuple[str, str]:
     text = _decode_bytes(raw)
 
     over_lines = False
+    total_lines = 0
     lines = text.splitlines()
     if len(lines) > TEXT_MAX_LINES:
+        total_lines = len(lines)
         text = "\n".join(lines[:TEXT_MAX_LINES])
         over_lines = True
+    # 提示带总行数：只说「仅显示前 N 行」用户不知道还剩多少。
+    # ★ 只在**读完整文件**时给总数：字节超限时 len(lines) 只是前 1MB 内的行数，
+    #   当总行数报出去会误导（实测 5.7MB 文件报「共 36064 行」，实际远不止）。
+    tail = f"（共 {total_lines} 行）" if over_lines and not over_bytes else ""
     if over_bytes and over_lines:
-        hint = f"文件较大（{size / 1024 / 1024:.1f} MB），仅显示前 {TEXT_MAX_LINES} 行"
+        hint = f"文件较大（{size / 1024 / 1024:.1f} MB），仅显示前 {TEXT_MAX_LINES} 行{tail}"
     elif over_bytes:
         hint = f"文件较大（{size / 1024 / 1024:.1f} MB），仅显示前 {TEXT_MAX_BYTES // 1024} KB"
     elif over_lines:
-        hint = f"文件行数较多，仅显示前 {TEXT_MAX_LINES} 行"
+        hint = f"文件行数较多，仅显示前 {TEXT_MAX_LINES} 行{tail}"
     else:
         hint = ""
     return text, hint
@@ -368,6 +388,27 @@ class _LineNumberArea(QWidget):
     def paintEvent(self, event):  # noqa: N802
         self._editor.paint_line_numbers(event)
 
+    def mousePressEvent(self, event):  # noqa: N802
+        self._editor.gutter_clicked(event)
+
+def _diff_mark_icon(color: QColor) -> QIcon:
+    """自绘「差异」图标（加减两横）—— AppIcon 里没有对应资源"""
+    pixmap = QPixmap(32, 32)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    pen = QPen(color)
+    pen.setWidthF(2.0)
+    pen.setCapStyle(Qt.RoundCap)
+    painter.setPen(pen)
+    painter.scale(2.0, 2.0)  # 以 16×16 逻辑坐标绘制，物理 2 倍更清晰
+    painter.drawLine(QPointF(3.0, 5.0), QPointF(13.0, 5.0))   # 减号
+    painter.drawLine(QPointF(3.0, 11.0), QPointF(13.0, 11.0))  # 加号横
+    painter.drawLine(QPointF(8.0, 8.0), QPointF(8.0, 14.0))   # 加号竖
+    painter.end()
+    pixmap.setDevicePixelRatio(2.0)
+    return QIcon(pixmap)
+
 
 class _CodeView(QPlainTextEdit):
     """只读代码视图（行号 + 等宽字体 + 语法高亮 + 换行开关，跟随主题）"""
@@ -399,6 +440,22 @@ class _CodeView(QPlainTextEdit):
         self.blockCountChanged.connect(self._update_gutter_width)
         self.updateRequest.connect(self._on_update_request)
         self._update_gutter_width()
+        # ── 差异态 ──
+        # 当前是「差异视图」（True）还是「源码视图」（False）。差异视图直接摆 diff
+        # 模型的行序列（带 +/- 底色与新旧行号）；源码视图只给变更行加底色。
+        self._diff_mode = False
+        self._diff_model: Optional[DiffModel] = None
+        # 源码视图下的变更标记：{行号(1 起): "add" / "del"}
+        self._line_marks: dict = {}
+        # 差异视图下每块对应的新/旧文件行号（块号 → 行号，hunk 行为 0）
+        self._diff_new_numbers: list = []
+        self._diff_old_numbers: list = []
+        self._add_bg = QColor(46, 160, 67, 46)
+        self._del_bg = QColor(248, 81, 73, 46)
+        # 已上过色的块号集合（下次只撤这些，避免逐块无条件 setBlockFormat）
+        self._applied_blocks: set = set()
+        # 跳行后等一帧再把目标行移到视口中部（内容刚换页时滚动条上限未稳定）
+        self._pending_jump_line = 0
 
     # ── 主题 ──
 
@@ -458,6 +515,163 @@ class _CodeView(QPlainTextEdit):
     def _on_context_menu(self, pos: QPoint) -> None:
         self.context_menu_requested.emit(self.viewport().mapToGlobal(pos))
 
+    # ── 差异态 / 跳行 ──
+
+    def set_diff(self, model: Optional[DiffModel]) -> None:
+        """挂上（或清掉）差异模型；当前在差异视图则立即重摆内容
+
+        传入 None / 空模型 = 清掉差异，视图回落到源码并抹掉全部变更底色。
+        """
+        self._diff_model = model if (model is not None and len(model)) else None
+        self._line_marks = changed_line_map_from_model(self._diff_model)
+        if self._diff_model is None:
+            if self._diff_mode:
+                self.show_source()
+            else:
+                self._apply_diff_marks()
+            return
+        if self._diff_mode:
+            self._render_diff_model()
+        else:
+            self._apply_diff_marks()
+
+    def has_diff(self) -> bool:
+        return self._diff_model is not None
+
+    def diff_mode(self) -> bool:
+        return self._diff_mode
+
+    def show_diff(self) -> bool:
+        """切到差异视图（摆 diff 行序列）；无差异返回 False"""
+        if self._diff_model is None:
+            return False
+        self._diff_mode = True
+        self._render_diff_model()
+        return True
+
+    def show_source(self) -> None:
+        """切回源码视图（保留已挂的差异模型与变更行底色）"""
+        self._diff_mode = False
+        self._highlighter.clear()
+        self._applied_blocks = set()  # setPlainText 抹掉全部块格式
+        self.setPlainText(self._source_text)
+        self._update_gutter_width()
+        self._apply_diff_marks()
+        if self._highlight_on and self._source_text:
+            QTimer.singleShot(0, self._run_highlight_async)
+
+    def _render_diff_model(self) -> None:
+        """把 diff 模型的行序列摆进视图（带 +/- 底色）"""
+        model = self._diff_model
+        if model is None:
+            return
+        self._highlighter.clear()  # 差异视图不做语法高亮（底色才是主信息）
+        text_lines = []
+        self._diff_new_numbers = []
+        self._diff_old_numbers = []
+        want = {}
+        for idx, ln in enumerate(model.lines):
+            text_lines.append(ln.text)
+            self._diff_new_numbers.append(ln.new_no or 0)
+            self._diff_old_numbers.append(ln.old_no or 0)
+            if ln.kind == KIND_ADD:
+                want[idx] = self._add_bg
+            elif ln.kind == KIND_DEL:
+                want[idx] = self._del_bg
+        self._applied_blocks = set()  # setPlainText 已清掉全部块格式
+        self.setPlainText("\n".join(text_lines))
+        self._update_gutter_width()
+        self._apply_block_colors(want)
+
+    def _apply_diff_marks(self) -> None:
+        """源码视图：给变更行（新增 / 紧邻删除）设底色；无标记时全部抹掉"""
+        if self._diff_mode:
+            return
+        total = self.blockCount()
+        want = {}
+        for no, kind in self._line_marks.items():
+            if 1 <= no <= total:
+                want[no - 1] = self._add_bg if kind == "add" else self._del_bg
+        self._apply_block_colors(want)
+
+    def _apply_block_colors(self, want: dict) -> None:
+        """按块号设底色；只动「本次要上色」与「上次上过、这次要撤」的块
+
+        ★ 不逐块无条件 setBlockFormat：那样每个块都会标脏文档并触发重排，
+        2000 行文件实测是几十毫秒级；只碰变化的块后只剩一次单遍扫描。
+        """
+        stale = self._applied_blocks - set(want)
+        if not want and not stale:
+            return
+        doc = self.document()
+        cursor = QTextCursor(doc)
+        cursor.beginEditBlock()
+        block = doc.begin()
+        number = 0
+        while block.isValid():
+            color = want.get(number)
+            if color is not None or number in stale:
+                fmt = QTextBlockFormat()
+                fmt.setBackground(QBrush(color) if color is not None else QBrush(Qt.NoBrush))
+                cursor.setPosition(block.position())
+                cursor.setBlockFormat(fmt)
+            block = block.next()
+            number += 1
+        cursor.endEditBlock()
+        self._applied_blocks = set(want)
+
+    def set_line_marks(self, marks: dict) -> None:
+        """外部直接给变更行标记（{行号(1 起): "add"/"del"}）"""
+        self._line_marks = dict(marks or {})
+        self._apply_diff_marks()
+
+    def jump_to_line(self, line: int) -> None:
+        """跳到指定行（1 起）并把光标放过去；差异视图按新文件行号定位"""
+        if line <= 0:
+            return
+        target = 0
+        if self._diff_mode and self._diff_new_numbers:
+            target = -1
+            for i, no in enumerate(self._diff_new_numbers):
+                if no == line:
+                    target = i
+                    break
+            if target < 0:
+                # 目标行不在差异视图里（被删 / 在 hunk 外）：退到最接近的变更行
+                target = max((i for i, no in enumerate(self._diff_new_numbers) if no), default=0)
+        else:
+            target = line - 1
+        block = self.document().findBlockByNumber(max(0, target))
+        if not block.isValid():
+            # 越界（跳到未显示的行）：钳到末行，而不是静默不动
+            block = self.document().lastBlock()
+            if not block.isValid():
+                return
+        self.setTextCursor(QTextCursor(block))
+        self._pending_jump_line = max(0, target)
+        QTimer.singleShot(0, self._apply_pending_jump)
+
+    def _apply_pending_jump(self) -> None:
+        block = self.document().findBlockByNumber(self._pending_jump_line)
+        if not block.isValid():
+            return
+        self._pending_jump_line = 0
+        self.centerCursor()
+
+    def gutter_clicked(self, event) -> None:
+        """行号区点击：把光标移到对应行"""
+        y = event.pos().y()
+        block = self.firstVisibleBlock()
+        offset = self.contentOffset()
+        top = int(self.blockBoundingGeometry(block).translated(offset).top())
+        while block.isValid():
+            height = int(self.blockBoundingRect(block).height())
+            if top <= y < top + height:
+                self.setTextCursor(QTextCursor(block))
+                return
+            top += height
+            block = block.next()
+
     # ── 行号区几何 ──
 
     def line_number_area_width(self) -> int:
@@ -484,7 +698,6 @@ class _CodeView(QPlainTextEdit):
         painter = QPainter(self._gutter)
         painter.fillRect(event.rect(), self._gutter_bg)
         painter.setFont(self.font())
-        painter.setPen(self._gutter_text)
 
         block = self.firstVisibleBlock()
         number = block.blockNumber()
@@ -493,6 +706,7 @@ class _CodeView(QPlainTextEdit):
         bottom_limit = event.rect().bottom()
         line_height = self.fontMetrics().height()
         gutter_width = self._gutter.width()
+        diff_mode = self._diff_mode and bool(self._diff_new_numbers)
 
         while block.isValid():
             height = int(self.blockBoundingRect(block).height())
@@ -500,13 +714,35 @@ class _CodeView(QPlainTextEdit):
             if top > bottom_limit:
                 break
             if block.isVisible() and bottom >= event.rect().top():
+                if diff_mode:
+                    # 差异视图：行号取模型里的新文件行号（删除行 / hunk 行为空）
+                    label = ""
+                    if 0 <= number < len(self._diff_new_numbers):
+                        new_no = self._diff_new_numbers[number]
+                        label = str(new_no) if new_no else ""
+                    kind = (
+                        self._diff_model.lines[number].kind
+                        if self._diff_model is not None and number < len(self._diff_model.lines)
+                        else KIND_CONTEXT
+                    )
+                    mark = {KIND_ADD: self._add_bg, KIND_DEL: self._del_bg}.get(kind)
+                    if mark is not None:
+                        painter.fillRect(0, top, 3, height, mark)
+                else:
+                    label = str(number + 1)
+                    mark = self._line_marks.get(number + 1)
+                    if mark:
+                        painter.fillRect(
+                            0, top, 3, height, self._add_bg if mark == "add" else self._del_bg
+                        )
+                painter.setPen(self._gutter_text)
                 painter.drawText(
                     0,
                     top,
                     gutter_width - 6,
                     line_height,
                     Qt.AlignRight | Qt.AlignTop,
-                    str(number + 1),
+                    label,
                 )
             top = bottom
             block = block.next()
@@ -524,9 +760,12 @@ class _CodeView(QPlainTextEdit):
         self._source_path = path
         self._source_text = text
         self._highlighter.clear()  # 先清旧 spans：setPlainText 会触发 rehighlight
+        self._diff_mode = False  # 新文件一律回源码态，差异由调用方随后投递
+        self._applied_blocks = set()  # setPlainText 抹掉全部块格式
         self.setPlainText(text)
         self.moveCursor(QTextCursor.Start)
         self._update_gutter_width()
+        self._apply_diff_marks()  # setPlainText 抹掉块格式：已挂的变更底色要补回
         if self._highlight_on and text:
             QTimer.singleShot(0, self._run_highlight_async)
         else:
@@ -906,6 +1145,56 @@ class FilePreviewPage(QWidget):
         if self._image_view.has_image():
             self._image_view.set_pixmap(QPixmap())
 
+    # ── 差异 / 跳行（工具卡编辑类工具投递）──
+
+    def show_diff(self, diff_text: str, *, prefer_diff_view: bool = False) -> bool:
+        """挂上差异并跳到首个变更行；返回是否有可显示的差异
+
+        Args:
+            diff_text: 工具结果里的 unified diff 文本
+            prefer_diff_view: True = 直接进差异视图（带 +/- 底色与新旧行号），
+                False = 留源码视图，只给变更行加底色并跳行
+        """
+        if self._kind not in ("text", "markdown") or not diff_text:
+            return False
+        model = diff_for_path(diff_text, self._path)
+        if not model:
+            return False
+        self._code_view.set_diff(model)
+        if prefer_diff_view:
+            self._code_view.show_diff()
+        self._sync_diff_button()
+        self._code_view.jump_to_line(model.first_changed_line())
+        return True
+
+    def jump_to_line(self, line: int) -> bool:
+        """跳到指定行（1 起）；当前不是文本视图时返回 False"""
+        if self._kind not in ("text", "markdown") or line <= 0:
+            return False
+        if self._kind == "markdown" and self._md_mode == "render":
+            self._md_mode = "source_hl"
+            self._apply_md_mode()
+        elif self._content.currentIndex() != _PAGE_TEXT:
+            self._content.setCurrentIndex(_PAGE_TEXT)
+        self._code_view.jump_to_line(line)
+        return True
+
+    def has_diff(self) -> bool:
+        return self._code_view.has_diff()
+
+    def _sync_diff_button(self) -> None:
+        """差异按钮只在有差异且是文本视图时可见；开/关态用强调色区分"""
+        btn = getattr(self, "_diff_btn", None)
+        if btn is None:
+            return
+        available = self._code_view.has_diff() and self._kind in ("text", "markdown")
+        btn.setVisible(available)
+        if not available:
+            return
+        on = self._code_view.diff_mode()
+        btn.setIcon(_diff_mark_icon(self._accent_color if on else self._secondary_color))
+        btn.setToolTip("差异视图：开（点击回源码）" if on else "差异视图：关（点击看差异）")
+
     def load(self, path: str) -> bool:
         """载入文件并进入对应视图；返回是否载入成功（失败时显示错误提示页）"""
         self.release_image()
@@ -915,6 +1204,9 @@ class FilePreviewPage(QWidget):
         self._md_text = ""
         self._md_skipped = ""
         self._md_source_loaded = False
+        # 新文件：旧差异一律作废（差异属于上一个文件），由调用方随后投递
+        self._code_view.set_diff(None)
+        self._sync_diff_button()
         text_like = self._kind in ("text", "markdown")
         name = os.path.basename(path) or path
         self._name_label.setText(name)
@@ -1254,6 +1546,14 @@ class FilePreviewPage(QWidget):
         self._highlight_btn.setToolTip("语法高亮：开（点击切换）")
         self._highlight_btn.clicked.connect(self._on_code_button)
 
+        # 差异视图开关：仅在当前文件有差异（编辑类工具投递）时出现
+        self._diff_btn = TransparentToolButton(self._header)
+        self._diff_btn.setFixedSize(26, 26)
+        self._diff_btn.setIcon(_diff_mark_icon(QColor(150, 150, 150)))
+        self._diff_btn.setToolTip("差异视图：关（点击看差异）")
+        self._diff_btn.clicked.connect(self._on_toggle_diff)
+        self._diff_btn.setVisible(False)
+
         # ── 两种视图共用 ──
         self._reload_btn = TransparentToolButton(icons.SYNC, self._header)
         self._reload_btn.setFixedSize(26, 26)
@@ -1270,6 +1570,7 @@ class FilePreviewPage(QWidget):
         head.addWidget(self._zoom_label)
         head.addWidget(self._wrap_btn)
         head.addWidget(self._highlight_btn)
+        head.addWidget(self._diff_btn)
         head.addWidget(self._zoom_out_btn)
         head.addWidget(self._zoom_in_btn)
         head.addWidget(self._fit_btn)
@@ -1370,6 +1671,20 @@ class FilePreviewPage(QWidget):
         enabled = not self._code_view.highlight_enabled()
         language, skipped = self._code_view.set_highlight_enabled(enabled)
         self._sync_highlight_button(language, skipped)
+        self._refresh_control_icons()
+
+    def _on_toggle_diff(self) -> None:
+        """差异视图开关：差异 ⇄ 源码（切回源码时停在首个变更行）"""
+        if not self._code_view.has_diff():
+            return
+        if self._code_view.diff_mode():
+            self._code_view.show_source()
+            model = self._code_view._diff_model
+            if model is not None:
+                self._code_view.jump_to_line(model.first_changed_line())
+        else:
+            self._code_view.show_diff()
+        self._sync_diff_button()
         self._refresh_control_icons()
 
     # ── markdown 三态 ──

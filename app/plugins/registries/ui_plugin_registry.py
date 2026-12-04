@@ -536,17 +536,23 @@ class FileOpenerInfo:
         opener_id: 插件内唯一 ID
         can_open: ``(path) -> bool``，能否接管该文件（须为纯判断，不产生副作用；
                   不要在后台线程调用（接管判定常需碰 Qt），宿主入口在主线程）
-        open_file: ``(path) -> bool``，实际接管（主线程）；返回 True 表示已展示
+        open_file: ``(path) -> bool`` 或 ``(path, meta) -> bool``，实际接管
+                  （主线程）；返回 True 表示已展示。meta 为可选的第二参：
+                  宿主在 ``accepts_meta=True`` 时附带 ``{"tool_call_id", "diff",
+                  "line", "tool_name"}``（编辑类工具点路径时带上差异），未声明
+                  的旧接管项仍按单参调用，行为不变。
         priority: 同路径多插件可接管时高者优先（降序尝试）
         metadata: 附加元数据
+        accepts_meta: 是否接受 ``open_file`` 的第二参 meta（默认 False = 单参）
     """
 
     plugin_name: str
     opener_id: str
     can_open: Callable[[str], bool]
-    open_file: Callable[[str], bool]
+    open_file: Callable[..., bool]
     priority: int = 0
     metadata: Dict[str, Any] = field(default_factory=dict)
+    accepts_meta: bool = False
 
 @dataclass(frozen=True)
 class CardInlinePanelInfo:
@@ -2196,9 +2202,10 @@ class UIPluginRegistry:
         plugin_name: str,
         opener_id: str,
         can_open: Callable[[str], bool],
-        open_file: Callable[[str], bool],
+        open_file: Callable[..., bool],
         priority: int = 0,
         metadata: Optional[Dict[str, Any]] = None,
+        accepts_meta: bool = False,
     ) -> bool:
         """注册本地文件打开接管项
 
@@ -2216,9 +2223,12 @@ class UIPluginRegistry:
             plugin_name: 所属插件名
             opener_id: 插件内唯一 ID（同 ID 重复注册即覆盖，热重载幂等）
             can_open: ``(path) -> bool`` 是否接管（纯判断，无副作用）
-            open_file: ``(path) -> bool`` 实际接管（主线程，True=已展示）
+            open_file: ``(path) -> bool``（或声明 accepts_meta 后 ``(path, meta) -> bool``）
+                实际接管（主线程，True=已展示）
             priority: 高者优先
             metadata: 附加元数据
+            accepts_meta: True = 接管项接受第二参 meta（差异 / 行号），宿主投递时带上；
+                False（默认）= 旧单参语义，宿主只传 path
 
         Returns:
             True = 已登记；False = 未声明 file.open 能力，拒绝登记。
@@ -2238,6 +2248,7 @@ class UIPluginRegistry:
             open_file=open_file,
             priority=priority,
             metadata=metadata or {},
+            accepts_meta=bool(accepts_meta),
         )
         return True
 
@@ -2274,8 +2285,13 @@ class UIPluginRegistry:
         """全部接管项（priority 降序 → 注册序），供诊断与降级排障"""
         return sorted(self._file_openers.values(), key=lambda i: -i.priority)
 
-    def try_open_local_file(self, path: str) -> bool:
+    def try_open_local_file(self, path: str, meta: Optional[Dict[str, Any]] = None) -> bool:
         """按优先级尝试让插件接管打开本地文件
+
+        Args:
+            path: 目标文件绝对路径
+            meta: 附加投递信息（``{"tool_call_id", "diff", "line", "tool_name"}``）；
+                仅对声明 ``accepts_meta=True`` 的接管项附带，其余按旧单参调用。
 
         Returns:
             True 表示已有接管方展示成功，调用方不要再交系统程序；
@@ -2297,7 +2313,11 @@ class UIPluginRegistry:
                 )
                 continue
             try:
-                if info.open_file(path):
+                if info.accepts_meta:
+                    opened = bool(info.open_file(path, dict(meta or {})))
+                else:
+                    opened = bool(info.open_file(path))
+                if opened:
                     return True
             except Exception as e:
                 logger.warning(

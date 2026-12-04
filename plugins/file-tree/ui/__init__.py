@@ -2,6 +2,7 @@
 """file-tree UI 组件入口"""
 
 import sys
+from typing import Optional
 
 from loguru import logger
 
@@ -50,8 +51,8 @@ def register_ui(registry):
         api = caps_for("file.open", plugin="file-tree", surface="ui")
         if api is None:
             logger.warning("[file-tree] file.open 能力不可用（未声明或未注册），文件打开接管未登记")
-        elif api["register_opener"]("preview", _can_open, _open_file, priority=10):
-            logger.info("[file-tree] 已注册本地文件打开接管项: preview")
+        elif api["register_opener"]("preview", _can_open, _open_file, priority=10, accepts_meta=True):
+            logger.info("[file-tree] 已注册本地文件打开接管项: preview（接受差异元信息）")
         else:
             logger.warning("[file-tree] 文件打开接管项注册失败（能力调用返回 False）")
     except Exception as e:
@@ -105,8 +106,14 @@ def _workbench_page():
         return None
 
 
-def _open_file(path: str) -> bool:
+def _open_file(path: str, meta: Optional[dict] = None) -> bool:
     """把文件开在文件树页的预览区
+
+    Args:
+        path: 目标文件路径
+        meta: 宿主投递的附加信息（可选）：``{"tool_call_id", "diff", "line",
+            "tool_name"}``。带 diff（编辑类工具点路径）时预览页直接跳到首个
+            变更行并渲染差异；缺省或解析失败都退化为普通预览。
 
     Returns:
         True 表示已展示；False 交给宿主继续降级（系统默认程序）。
@@ -120,7 +127,17 @@ def _open_file(path: str) -> bool:
         preview = getattr(page, "preview_path", None)
         if not callable(preview):
             return False
-        return bool(preview(path))
+        return bool(preview(path, meta) if meta is not None else preview(path))
+    except TypeError:
+        # 页面只认单参（老签名 / 别的实现）：退回不带 meta 的普通预览
+        try:
+            page = _workbench_page()
+            preview = getattr(page, "preview_path", None) if page is not None else None
+            if callable(preview):
+                return bool(preview(path))
+        except Exception as e:
+            logger.warning(f"[file-tree] 接管打开失败，降级系统程序: {e}")
+        return False
     except Exception as e:
         logger.warning(f"[file-tree] 接管打开失败，降级系统程序: {e}")
         return False
