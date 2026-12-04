@@ -898,6 +898,14 @@ def main():
         # 输入按钮）全部缺失。
         tm.show()
         tm.show_boot_placeholder()
+        # MCP 非内置源确认条：插件工具直连 MCPClientManager 触发 need_confirm 时
+        # 不走设置卡，这里建立全局信号桥让确认条在任何来源下都能弹出。
+        try:
+            from app.widgets.mcp_confirm_bar import install as _install_mcp_confirm_bar
+
+            _install_mcp_confirm_bar()
+        except Exception:
+            logger.debug("[MCP] 确认条初始化失败", exc_info=True)
         # [T24 R6] 同步重绘一次，让壳在 import 阻塞前真正画出来。
         # show() 是异步的（实际绘制等事件循环的 expose），而紧随其后的
         # main_widget 级联 import 会阻塞主线程 ~3s，期间事件循环不跑 →

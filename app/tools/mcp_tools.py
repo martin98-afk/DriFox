@@ -1955,9 +1955,20 @@ class MCPClientManager:
                     self._ephemeral.discard(name)
                 msg = error or "连接失败"
                 if "need_confirm" in msg:
+                    # 确认 UI 原先只接在设置卡的连接回调里，插件直连本方法的路径
+                    # 撞门禁就成了死路。这里投递全局确认条（可跨线程调用）。
+                    shown = False
+                    try:
+                        from app.core.tools.mcp_lsp_safety import derive_gate_key
+                        from app.widgets.mcp_confirm_bar import request_mcp_confirm
+
+                        shown = request_mcp_confirm(name, derive_gate_key("mcp", name, config))
+                    except Exception as e:  # noqa: BLE001
+                        logger.debug(f"[MCP] '{name}' 确认条接线失败: {e}")
+                    hint = "已在界面弹出确认条" if shown else "请到「设置 → MCP 连接器」点一次开启"
                     return False, (
-                        f"MCP 服务器 '{name}' 来自用户级插件，首次启动需你在"
-                        f"「设置 → MCP 连接器」中确认放行一次，之后模型即可临时开启。"
+                        f"MCP 服务器 '{name}' 来自用户级插件，首次启动需确认放行一次"
+                        f"（{hint}）；确认后重试即可，之后模型可随时临时开启。"
                     )
                 return False, msg
             # 配置层本就开启的服务器：救活后归常驻，不留在临时集合里

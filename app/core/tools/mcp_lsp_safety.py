@@ -68,6 +68,24 @@ def is_builtin_source(source) -> bool:
     except (OSError, ValueError):
         return False
 
+def derive_gate_key(kind: str, server: str, config: dict) -> str:
+    """按服务器配置推导门禁 key（与 _lifespan_stdio 的调用口径逐项对齐）。
+
+    供没有 UI 侧推导逻辑的调用方使用：MCPClientManager 的自动开启路径在
+    need_confirm 时用同一 key 写白名单，否则指纹错位会让「允许」写了也白写。
+
+    config 须先按实际启动口径展开 ${PLUGIN_ROOT} 并做 python3→python 回落，
+    否则与 conn.config 的指纹不一致。
+    """
+    from app.tools.mcp_tools import _resolve_plugin_paths, _resolve_stdio_command
+
+    cfg = _resolve_plugin_paths(dict(config or {}))
+    command = cfg.get("command", "") or ""
+    args = list(cfg.get("args") or [])
+    command, args = _resolve_stdio_command(command, args)
+    source = cfg.get("_source", "")
+    return server_key(kind, plugin_from_source(source), server, config_hash(command, [command] + args))
+
 
 def gate_server_launch(
     kind: str,
