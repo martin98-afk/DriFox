@@ -3793,7 +3793,8 @@ class CodeWebViewer(QWebEngineView):
                 }}
                 #welcome-sort-recent:focus-visible ~ .welcome-sessions-head label[for="welcome-sort-recent"],
                 #welcome-sort-top:focus-visible ~ .welcome-sessions-head label[for="welcome-sort-top"],
-                #welcome-sessions-root .context-tag:focus-visible, .welcome-session-search:focus-visible {{
+                #welcome-sessions-root .context-tag:focus-visible,
+                .welcome-session-search:not(.pointer-focus):focus-visible {{
                     outline: 2px solid var(--accent);
                     outline-offset: 1px;
                 }}
@@ -7750,6 +7751,17 @@ class CodeWebViewer(QWebEngineView):
                 // 图标是 SVG，命中判断走 _closestTag（SVGElement.closest 不可靠）。
                 document.addEventListener('mousedown', e => {{
                     if (_closestTag(e.target, 'welcome-sessions-more')) e.preventDefault();
+                }}, true);
+                // 搜索框鼠标点击也命中 :focus-visible 会残留蓝框；输入框不能
+                // preventDefault（否则失去输入能力），改为 pointerdown 打标记，
+                // CSS 用 :not(.pointer-focus) 排除。blur 清除后键盘 Tab 仍出焦点环。
+                document.addEventListener('pointerdown', e => {{
+                    const s = e.target.closest && e.target.closest('.welcome-session-search');
+                    if (s) s.classList.add('pointer-focus');
+                }}, true);
+                document.addEventListener('blur', e => {{
+                    if (e.target.classList && e.target.classList.contains('welcome-session-search'))
+                        e.target.classList.remove('pointer-focus');
                 }}, true);
                 document.addEventListener('keydown', e => {{
                     if (e.key !== 'Enter' && e.key !== ' ') return;

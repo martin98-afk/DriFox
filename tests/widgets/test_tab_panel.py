@@ -702,3 +702,23 @@ class TestPluginPinFlow:
             panel._system_plugin_buttons[0].pinToggled.emit("custom_plugin")
             assert isolated_app_state.get("pinned_plugins") == []
             assert [r._card_id for r in panel._custom_plugin_buttons] == ["custom_card"]
+
+    def test_custom_plugin_row_has_single_tooltip_filter(self, panel):
+        """插件扩展行只挂行级一份 tooltip filter，图标不得再单独挂（双 tooltip 回归）
+
+        UIPluginRow 构造时给图标 setToolTip，全局 monkey-patch 会自动装一个
+        filter；插件扩展行又在父行 install_hover_tooltip。鼠标落在图标上时两个
+        filter 同时触发，同屏弹两个气泡。项目惯例（见「新建对话」行）是只挂
+        行级一份，子控件不挂。
+        """
+        from app.widgets.simple_hover_tooltip import _filters
+
+        row = panel._custom_plugin_row
+        icon = row._icon_label
+        title = row._title_label
+        assert id(row) in _filters, "插件扩展行应有行级 tooltip filter"
+        assert id(icon) not in _filters, "图标不应单独挂 tooltip filter（双 tooltip）"
+        assert not icon.toolTip(), "图标 tooltip 应清空，提示统一由行级 filter 承担"
+        # 真正的第二来源：_ElidedLabel 构造时 setToolTip(全文)，全局 monkey-patch
+        # 给它装了 filter；鼠标压在文字上时和行级 filter 弹两个气泡。
+        assert not title.toolTip(), "文字标签 tooltip 应清空（_ElidedLabel 默认挂的），否则行级 + 标签双 tooltip"

@@ -1724,7 +1724,7 @@ class UIPluginRow(_SidebarRow):
         kind: str = "card",
     ):
         super().__init__(parent)
-        self._title = title  # 存储标题，图标 tooltip 使用（侧边栏收起时只剩图标）
+        self._title = title  # 存储标题（收起态行级 tooltip 由调用方按此标题挂）
         self._plugin_name = plugin_name  # 存储插件名，主题刷新时重新获取图标
         # 主题感知原始图标（get_icon 的 _ThemeIconEngine）。无 plugin_name 的
         # 行（如「插件扩展」入口）不能从插件配置重取，靠这份 QIcon 在明暗
@@ -1738,10 +1738,15 @@ class UIPluginRow(_SidebarRow):
         self._context_handlers = {}  # QAction → (动作, 参数)，菜单关闭后分发
         self._icon_label = QLabel(self)
         self._icon_label.setFixedSize(scale_icon_size(16), scale_icon_size(16))
-        # 图标 tooltip：收起态只有图标时悬浮可见插件名（与 TabItem 一致）
-        self._icon_label.setToolTip(title)
+        # tooltip 统一挂整行（见 _setup_ui / refresh_ui_plugins），图标不再单独挂：
+        # 全局 setToolTip monkey-patch 会给图标装独立 filter，父行再挂就成双 tooltip。
+        # 收起态行几何仍覆盖图标，行级 filter 照样出提示。
         # 使用与 TabItem 同款的 _ElidedLabel，收起时自动省略文本
         self._title_label = _ElidedLabel(title, self)
+        # _ElidedLabel 构造时按默认行为 setToolTip(全文)，全局 monkey-patch 会给它
+        # 装独立 filter；行级 tooltip 已覆盖整行几何，标签再挂一份就是双 tooltip。
+        # 清空 tooltip 后其 filter 的 Enter 分支读到空串不再弹（无须卸载 filter）。
+        self._title_label.setToolTip("")
         self._compact = False  # 紧凑模式（侧边栏折叠态：只保留图标）
         self._compact_saved: Optional[dict] = None  # 紧凑态恢复现场
 
@@ -2509,6 +2514,9 @@ class TabPanel(QWidget):
                 row.positionRequested.connect(self._on_ui_plugin_position_requested)
                 row.popoutRequested.connect(lambda cid=key: self._on_ui_plugin_popout_requested(cid))
             row.pinToggled.connect(self._on_ui_plugin_pin_toggled)
+            # tooltip 只挂行级一份（图标已不单独挂，避免双 tooltip）；
+            # 行几何覆盖图标，收起态悬浮仍能出插件名。
+            install_hover_tooltip(row, title)
             self._system_plugin_layout.addWidget(row)
             self._system_plugin_buttons.append(row)
             if plugin_name in pinned:
