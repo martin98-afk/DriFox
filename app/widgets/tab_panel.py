@@ -17,7 +17,7 @@ from functools import lru_cache
 from typing import Dict, List, Optional
 
 from loguru import logger
-from PyQt5.QtCore import QEvent, QPoint, QRectF, QSize, Qt, QTimer, pyqtSignal, pyqtProperty, QPropertyAnimation, QVariantAnimation
+from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal, pyqtProperty, QPropertyAnimation, QVariantAnimation
 from PyQt5.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap, QPen
 from PyQt5.QtGui import (
     QColor as _QColor,
@@ -520,7 +520,7 @@ class _PluginGridMenu(RoundedMenu):
     列数上限压到 3 而不再铺 4 列：网格越宽，最右条目离触发按钮越远，
     点完「插件扩展」还要横向追着鼠标跑（用户反馈）。宁可往下多排一行。
     条目多到网格高度超过屏幕可用高度 60% 时，网格区限高 + 滚轮滚动，
-    「创建自己的插件」按钮固定在底部不随滚动移出。
+    「创建自己的插件」固定在顶部不随滚动移出。
     """
 
     CELL_W = 104
@@ -530,8 +530,10 @@ class _PluginGridMenu(RoundedMenu):
     MAX_COLS = 3
     MAX_HEIGHT_RATIO = 0.6
     MAX_HEIGHT_PX = 640
+    # 网格以外的固定占高（上下内边距 + 顶部创建按钮），外部限高时要从总高里扣掉
+    CHROME_H = 52
 
-    def __init__(self, anchor, items, on_pick, on_create, on_context=None):
+    def __init__(self, anchor, items, on_pick, on_create, on_context=None, max_height=None):
         super().__init__(anchor)
         self._on_pick = on_pick
         self._on_create = on_create
@@ -609,16 +611,20 @@ class _PluginGridMenu(RoundedMenu):
         rows = (len(items) + cols - 1) // cols
         content_h = rows * self.CELL_H + max(0, rows - 1) * self.GAP
         screen_h = QApplication.primaryScreen().availableGeometry().height()
-        max_h = max(
-            self.CELL_H * 2,
-            min(int(screen_h * self.MAX_HEIGHT_RATIO), self.MAX_HEIGHT_PX),
-        )
+        limit = min(int(screen_h * self.MAX_HEIGHT_RATIO), self.MAX_HEIGHT_PX)
+        if max_height is not None:
+            # max_height 是「整个弹窗允许的最大高度」：扣掉顶部按钮与内边距，
+            # 剩下的给网格——窗口矮于屏幕时弹窗不出窗口
+            limit = min(limit, int(max_height) - self.CHROME_H)
+        max_h = max(self.CELL_H, limit)
         scroll.setFixedHeight(min(content_h, max_h))
 
         create = QPushButton("＋   创建自己的插件", panel)
         create.setObjectName("pluginGridCreate")
+        # 入口固定在顶部（分隔线在下）：条目多要滚动时依然一眼可见，
+        # 不用滚到底部才能新建
         create.setStyleSheet(
-            f"QPushButton {{ background: transparent; border: none; border-top: 1px solid {Colors.DIVIDER_COLOR};"
+            f"QPushButton {{ background: transparent; border: none; border-bottom: 1px solid {Colors.DIVIDER_COLOR};"
             f" border-radius: 0px; color: {Colors.TEXT_SECONDARY}; text-align: left; padding-left: 10px;"
             f" {get_font_family_css()} {font_size_css(12)}; }}"
             f"QPushButton:hover {{ background: {Colors.TAB_ACTIVE_BG}; color: {Colors.TEXT_PRIMARY}; }}"
@@ -626,8 +632,8 @@ class _PluginGridMenu(RoundedMenu):
         create.setCursor(Qt.PointingHandCursor)
         create.setMinimumHeight(34)
         create.clicked.connect(self._create)
-        outer.addWidget(scroll)
         outer.addWidget(create)
+        outer.addWidget(scroll)
 
         # 需要滚动时预留滚动条宽度（QSS 6px + 2px 容差），避免固定宽格子被挤压
         scrollbar_w = 8 if content_h > max_h else 0
@@ -2753,28 +2759,37 @@ class TabPanel(QWidget):
         from app.plugins.managers.plugin_manager import PluginManager
 
         pm = PluginManager.get_instance()
+        anchor = self._custom_plugin_row
+        # 位置：左缘对齐窗口（侧栏）左缘，从按钮下缘向下展开。弹窗与按钮同
+        # 一条竖轴，点完按钮鼠标只需往下移；下方放不下时翻到按钮上方。
+        row_top = anchor.mapTo(self, QPoint(0, 0)).y()
+        row_top_global = self.mapToGlobal(QPoint(0, row_top)).y()
+        row_bottom = self.mapToGlobal(QPoint(0, row_top + anchor.height())).y()
+        x = self.mapToGlobal(QPoint(0, 0)).x()
+        # 可用范围 = 屏幕可用区 ∩ 窗口矩形：弹窗既不出窗口（用户要求），
+        # 也不出屏。下方不够就翻上方；两侧都不够高时按较大一侧限高，
+        # 网格内部滚动，保证底边永远在窗口内。
+        screen = QApplication.screenAt(QPoint(x, row_bottom)) or QApplication.primaryScreen()
+        win = self.window()
+        bounds = screen.availableGeometry().intersected(QRect(win.mapToGlobal(QPoint(0, 0)), win.size()))
+        margin, gap = 6, 4
+        below_h = bounds.bottom() - margin - (row_bottom + gap)
+        above_h = (row_top_global - gap) - (bounds.top() + margin)
+        use_above = above_h > below_h
+        max_menu_h = above_h if use_above else below_h
         menu = _PluginGridMenu(
-            self._custom_plugin_row,
+            anchor,
             [(self._get_plugin_icon(pm, plugin_name), title, (kind, key, title, plugin_name)) for kind, key, title, plugin_name, _p in entries],
             self._activate_custom_plugin,
             self._on_create_plugin_clicked,
             self._on_custom_plugin_context,
+            max_height=max_menu_h,
         )
-        anchor = self._custom_plugin_row
         menu.adjustSize()
-        row_top = anchor.mapTo(self, QPoint(0, 0)).y()
-        # 位置：左缘对齐窗口（侧栏）左缘，从按钮下缘向下展开。弹窗与按钮同
-        # 一条竖轴，点完按钮鼠标只需往下移；下方放不下时翻到按钮上方，仍
-        # 保持左对齐（不再从侧栏右缘弹出）。
-        row_bottom = self.mapToGlobal(QPoint(0, row_top + anchor.height())).y()
-        pos = QPoint(self.mapToGlobal(QPoint(0, 0)).x(), row_bottom + 4)
-        screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
-        avail = screen.availableGeometry()
-        if pos.y() + menu.height() > avail.bottom() - 6:
-            up_y = self.mapToGlobal(QPoint(0, row_top - 4)).y() - menu.height()
-            pos.setY(up_y if up_y >= avail.top() + 6 else avail.top() + 6)
-        # 水平夹紧：窗口贴屏幕左缘/多屏负坐标时仍要落在可用区内
-        pos.setX(max(avail.left() + 6, min(pos.x(), avail.right() - menu.width() - 6)))
+        pos = QPoint(x, row_top_global - gap - menu.height() if use_above else row_bottom + gap)
+        # 极端矮窗/窄窗兜底：贴边夹紧，绝不越过窗口边线
+        pos.setX(max(bounds.left() + margin, min(pos.x(), bounds.right() - menu.width() - margin + 1)))
+        pos.setY(max(bounds.top() + margin, min(pos.y(), bounds.bottom() - menu.height() - margin + 1)))
         menu.exec_(pos)
         menu.deleteLater()
 

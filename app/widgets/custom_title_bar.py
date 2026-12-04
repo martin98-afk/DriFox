@@ -689,24 +689,32 @@ class _TabSegment(QWidget):
         painter.end()
 
 class _PageGridMenu(RoundedMenu):
-    """展开态「页面」弹窗：网格（图标 + 名称），列数按条目数收敛到 2~4 列。
+    """展开态「页面」弹窗：宽度跟随侧栏，列数与格子宽按可用宽度动态算。
+
+    弹窗宽度 = 侧栏宽 - 左右各 6px，条目横排（图标 + 名称、左对齐）：侧栏
+    多宽弹窗多宽，不往内容区里铺开。列数按单格最小宽收敛（最多 3 列），
+    格子宽度按列数均分。折叠 rail（52px）时不能跟着缩，保底 MIN_WIDTH。
 
     折叠 rail 与展开横排共用同一套网格：点开的都是同一份页签清单，
     两态给两种组件会让「更多」变成两个功能。弹窗左对齐窗口、按钮下方展开。
     """
 
-    CELL_W = 104
-    CELL_H = 74
-    PAD = 10
-    GAP = 6
-    MAX_COLS = 4
+    CELL_MIN_W = 96  # 单格最小宽：图标 18 + 间距 + 4 字标题 + 左右 padding
+    CELL_H = 40
+    PAD = 8
+    GAP = 4
+    MAX_COLS = 3
+    MIN_WIDTH = 200  # 折叠 rail 时弹窗不能跟着缩到没法用
+    SIDE_INSET = 12  # 左右各内缩 6px，弹窗比侧栏窄一圈
 
-    def __init__(self, anchor, pages, current_id, on_pick, on_close, current_provider=None):
+    def __init__(self, anchor, pages, current_id, on_pick, on_close, current_provider=None, host_width=0):
         super().__init__(anchor)
         self._on_pick = on_pick
         self._on_close = on_close
         #: 关闭一页后重查当前页（宿主会在关闭时切换 active，自己算拿不到）
         self._current_provider = current_provider
+        #: 本次打开的弹窗宽度；关闭单页重排时沿用，避免每关一个就缩一次
+        self._width = max(self.MIN_WIDTH, int(host_width) - self.SIDE_INSET) if host_width else 240
         panel = QWidget(self)
         panel.setObjectName("pageGridPanel")
         panel.setAttribute(Qt.WA_StyledBackground, True)
@@ -714,7 +722,7 @@ class _PageGridMenu(RoundedMenu):
         grid.setContentsMargins(self.PAD, self.PAD, self.PAD, self.PAD)
         grid.setHorizontalSpacing(self.GAP)
         grid.setVerticalSpacing(self.GAP)
-        cols = max(2, min(self.MAX_COLS, len(pages)))
+        cols, cell_w = self._layout_for(len(pages), self._width)
         self._panel = panel
         self._grid = grid
         self._cols = cols
@@ -724,11 +732,11 @@ class _PageGridMenu(RoundedMenu):
             cell.setObjectName("pageGridCell")
             cell.setProperty("tabId", page.tab_id)
             cell.setProperty("current", page.tab_id == current_id)
-            cell.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+            cell.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
             cell.setText(page.toolTip())
             cell.setIcon(page.page_icon)
-            cell.setIconSize(QSize(20, 20))
-            cell.setFixedSize(self.CELL_W, self.CELL_H)
+            cell.setIconSize(QSize(18, 18))
+            cell.setFixedSize(cell_w, self.CELL_H)
             cell.setCursor(Qt.PointingHandCursor)
             cell.clicked.connect(lambda _checked=False, p=page: self._pick(p.tab_id))
             if getattr(page, "_closable", False):
@@ -736,11 +744,11 @@ class _PageGridMenu(RoundedMenu):
                 close.setObjectName("pageGridClose")
                 close.setFixedSize(16, 16)
                 close.setCursor(Qt.PointingHandCursor)
-                close.move(self.CELL_W - 18, 2)
+                close.move(cell_w - 20, 4)
                 close.clicked.connect(lambda _checked=False, p=page: self._close(p.tab_id))
             grid.addWidget(cell, i // cols, i % cols)
             self._cells.append(cell)
-        panel.setFixedWidth(cols * self.CELL_W + (cols - 1) * self.GAP + self.PAD * 2)
+        panel.setFixedWidth(self._width)
         action = QWidgetAction(self)
         action.setDefaultWidget(panel)
         self.addAction(action)
@@ -749,13 +757,26 @@ class _PageGridMenu(RoundedMenu):
             f"#pageGridPanel {{ background: {Colors.CARD_BG.format(alpha=255)};"
             f" border: 1px solid {Colors.BORDER}; border-radius: 10px; }}"
             f"#pageGridCell {{ background: transparent; border: none; border-radius: 8px;"
-            f" color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(11)}; padding: 4px 2px; }}"
+            f" color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(11)};"
+            f" text-align: left; padding: 0px 16px 0px 8px; }}"
             f"#pageGridCell:hover {{ background: {Colors.HOVER_BG}; }}"
             f"#pageGridCell[current=\"true\"] {{ background: {Colors.TAB_ACTIVE_BG}; font-weight: 600; }}"
             f"#pageGridClose {{ background: transparent; border: none; border-radius: 4px;"
             f" color: {Colors.TEXT_SECONDARY}; {font_size_css(14)}; }}"
             f"#pageGridClose:hover {{ background: {Colors.HOVER_BG}; color: {Colors.TEXT_PRIMARY}; }}"
         )
+
+    @classmethod
+    def _layout_for(cls, count: int, width: int):
+        """按容器宽与条目数算列数与格子宽（列数取能放下单格最小宽的最大值）"""
+        inner = width - cls.PAD * 2
+        cols = 1
+        for c in range(min(cls.MAX_COLS, max(1, count)), 0, -1):
+            if c * cls.CELL_MIN_W + (c - 1) * cls.GAP <= inner:
+                cols = c
+                break
+        cell_w = max(cls.CELL_MIN_W, (inner - (cols - 1) * cls.GAP) // cols)
+        return cols, cell_w
 
     def _pick(self, tab_id):
         self.close()
@@ -784,16 +805,19 @@ class _PageGridMenu(RoundedMenu):
         """按剩余条目重排列数与尺寸。
 
         QMenu 不会跟着 QWidgetAction 的内容变化自己缩：只删格子不重设尺寸，
-        弹窗会保留旧宽高，下方多出一大片空白（用户实测：关到 2 个还剩 4 列
-        两行的高度）。这里同时重算列数、面板宽高与菜单尺寸，左上角保持原位。
+        弹窗会保留旧宽高，下方多出一大片空白。这里按当前宽度重算列数与
+        格子宽，左上角保持原位；宽度沿用打开时的值，不跟着条目数缩。
         """
         count = len(self._cells)
-        cols = max(2, min(self.MAX_COLS, count))
+        cols, cell_w = self._layout_for(count, self._width)
         self._cols = cols
         for i, cell in enumerate(self._cells):
             self._grid.addWidget(cell, i // cols, i % cols)
-        width = cols * self.CELL_W + (cols - 1) * self.GAP + self.PAD * 2
-        self._panel.setFixedWidth(width)
+            cell.setFixedSize(cell_w, self.CELL_H)
+            close = cell.findChild(QPushButton, "pageGridClose")
+            if close is not None:
+                close.move(cell_w - 20, 4)
+        self._panel.setFixedWidth(self._width)
         self._panel.adjustSize()
         # QMenu.sizeHint() 不含「action widget 变矮」这件事（itemsDirty 只在增删
         # action 时置脏），直接 resize(sizeHint()) 尺寸不会动。按面板实际尺寸
@@ -1887,6 +1911,14 @@ class CustomTitleBar(TitleBarBase):
         """
         anchor = self._page_menu_btn
         pages = list(self._tabs.values())
+        panel = self._tab_container.parentWidget()
+        if panel is not None and panel.layout() is not None and panel.layout().indexOf(self._tab_container) >= 0:
+            host = panel
+            host_width = host.width()
+        else:
+            host = self
+            host_width = 0
+        # 宽度跟侧栏：弹窗宽 = 侧栏宽（内含 6px 内缩），列数与格子宽按宽动态算
         menu = _PageGridMenu(
             anchor,
             pages,
@@ -1894,27 +1926,27 @@ class CustomTitleBar(TitleBarBase):
             on_pick=lambda tab_id: self._tabs[tab_id].clicked.emit(tab_id) if tab_id in self._tabs else None,
             on_close=lambda tab_id: self.tab_close_clicked.emit(tab_id),
             current_provider=lambda: self._active_id,
+            host_width=host_width,
         )
-        panel = self._tab_container.parentWidget()
-        if panel is not None and panel.layout() is not None and panel.layout().indexOf(self._tab_container) >= 0:
-            host = panel
-        else:
-            host = self
         # 左缘对齐窗口左缘、从按钮下缘向下展开（与插件扩展弹窗同一套定位：
         # 触发点与弹窗同一条竖轴，鼠标点完只往下移）
         x = host.mapToGlobal(QPoint(0, 0)).x()
         anchor_top = anchor.mapToGlobal(QPoint(0, 0)).y()
         anchor_bottom = anchor.mapToGlobal(anchor.rect().bottomLeft()).y()
-        pos = QPoint(x, anchor_bottom + 4)
-        screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
-        if screen is not None:
-            avail = screen.availableGeometry()
-            menu_h = menu.sizeHint().height()
-            menu_w = menu.sizeHint().width()
-            if pos.y() + menu_h > avail.bottom() - 6:
-                up_y = anchor_top - 4 - menu_h
-                pos.setY(up_y if up_y >= avail.top() + 6 else avail.top() + 6)
-            pos.setX(max(avail.left() + 6, min(pos.x(), avail.right() - menu_w - 6)))
+        # 可用范围 = 屏幕可用区 ∩ 窗口矩形：下方不够翻到按钮上方，
+        # 两侧都不够时贴边夹紧，保证弹窗不越过窗口边线
+        screen = QApplication.screenAt(QPoint(x, anchor_bottom)) or QApplication.primaryScreen()
+        win = self.window()
+        bounds = screen.availableGeometry().intersected(QRect(win.mapToGlobal(QPoint(0, 0)), win.size()))
+        margin, gap = 6, 4
+        menu_h = menu.sizeHint().height()
+        menu_w = menu.sizeHint().width()
+        below_h = bounds.bottom() - margin - (anchor_bottom + gap)
+        above_h = (anchor_top - gap) - (bounds.top() + margin)
+        y = anchor_top - gap - menu_h if above_h > below_h else anchor_bottom + gap
+        pos = QPoint(x, y)
+        pos.setX(max(bounds.left() + margin, min(pos.x(), bounds.right() - menu_w - margin + 1)))
+        pos.setY(max(bounds.top() + margin, min(pos.y(), bounds.bottom() - menu_h - margin + 1)))
         menu.exec_(pos)
         menu.deleteLater()
 
