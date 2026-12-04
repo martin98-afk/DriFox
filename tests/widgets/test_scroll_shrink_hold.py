@@ -8,10 +8,12 @@ maximum 落到 value 以下 → Qt 把 value 钳到新上界 = 视口被拽到�
 `_release_viewport_hold` 在滚到底/发消息/切会话时收回。
 """
 
-import pytest
-from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
 from unittest.mock import MagicMock
+
+import pytest
+from PyQt5.QtCore import QPoint, Qt
+from PyQt5.QtGui import QWheelEvent
+from PyQt5.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
@@ -153,3 +155,51 @@ def test_following_with_thumb_drag_does_not_release(qapp):
     qapp.processEvents()
     win._release_viewport_hold.assert_not_called()
     area.close()
+
+
+@pytest.mark.parametrize("settled_height", [29988, 29800, 3000])
+def test_history_height_settles_after_small_upward_wheel(qapp, qtbot, settled_height):
+    from app.utils.scroll_tuning import install_fast_wheel, scroll_wheel_to, set_wheel_input_hook
+
+    area, container, history = _build_area(qapp, content_h=30000)
+    tail = QWidget(container)
+    tail.setFixedHeight(1200)
+    layout = container.layout()
+    bar = area.verticalScrollBar()
+    viewport = area.viewport()
+    assert layout is not None and bar is not None and viewport is not None
+    layout.addWidget(tail)
+    tail.show()
+    qtbot.waitUntil(lambda: tail.y() >= history.height() and bar.maximum() > 30000)
+    win = _make_win(area, away=False)
+    win._loading_session = False
+    win._history_load_threshold = 48
+    win._scroll_sync_timer = MagicMock()
+    bar.setValue(bar.maximum())
+    win._prev_scroll_range = (0, bar.maximum())
+    bar.rangeChanged.connect(lambda lo, hi: win._on_scroll_range_changed(lo, hi))
+    bar.valueChanged.connect(lambda value: win._on_scroll_changed(value))
+    install_fast_wheel(area)
+    set_wheel_input_hook(area, win._mark_chat_wheel_input, with_event=True)
+    pos = viewport.rect().center()
+    event = QWheelEvent(
+        pos,
+        viewport.mapToGlobal(pos),
+        QPoint(0, 12),
+        QPoint(),
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+        Qt.ScrollPhase.ScrollUpdate,
+        False,
+    )
+    try:
+        assert scroll_wheel_to(area, event)
+        offset = tail.y() - bar.value()
+        assert bar.maximum() - bar.value() == 12
+        expected_max = bar.maximum() - (history.height() - settled_height)
+        history.setFixedHeight(settled_height)
+        qtbot.waitUntil(lambda: bar.maximum() == expected_max)
+        assert tail.y() - bar.value() == offset
+        assert bar.maximum() - bar.value() == 12
+    finally:
+        area.close()

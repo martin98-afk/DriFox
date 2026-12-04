@@ -173,17 +173,20 @@ class TrayManager(QObject):
         self._darwin_hotkey_warned = False  # macOS 跳过全局热键的只记一次标志
         self._last_toggle_time = 0.0  # 防重复触发时间戳
         # Windows: 安装 WM_HOTKEY 原生事件过滤器（需在 QApplication 存在后）
-        if platform.system() == "Windows":
+        self._desktop_hotkeys_enabled = QApplication.platformName() not in {"offscreen", "minimal"}
+        if self._desktop_hotkeys_enabled and platform.system() == "Windows":
             self._install_hotkey_filter()
         # T5-4：热键注册延后一个事件循环轮次，移出主窗口构造关键路径
         # （keyboard 兜底场景同步探测耗时 ~0.35s）。幂等机制不变：
         # _setup_global_hotkey 内 _registered_hotkey 短路 + 5min 健康检查重试。
-        QTimer.singleShot(0, self._setup_global_hotkey)
+        if self._desktop_hotkeys_enabled:
+            QTimer.singleShot(0, self._setup_global_hotkey)
 
         # 定时重建全局热键（应对 sleep/resume 等导致的钩子丢失）
         self._hotkey_health_timer = QTimer(self)
         self._hotkey_health_timer.timeout.connect(self._health_check_hotkey)
-        self._hotkey_health_timer.start(300000)  # 5分钟
+        if self._desktop_hotkeys_enabled:
+            self._hotkey_health_timer.start(300000)  # 5分钟
 
         # ========== 多窗口选中管理 ==========
         self._selected_windows: list = []  # 当前选中的 ToolPopupDialog 列表
@@ -821,6 +824,8 @@ class TrayManager(QObject):
         Args:
             hotkey_str: 热键字符串，如 'alt+z'。None 则从命令定义读取。
         """
+        if not self._desktop_hotkeys_enabled:
+            return
         if hotkey_str is None:
             hotkey_str = self._read_hotkey_from_command()
         self._hotkey_retrying = False
@@ -1248,6 +1253,8 @@ class TrayManager(QObject):
           若后续组合键空闲（占用方关闭），此处会重新升级为原生热键。
         其它平台(keyboard LL 钩子): 确认监听线程存活（否则重启）后无竞态重建。
         """
+        if not self._desktop_hotkeys_enabled:
+            return
         try:
             if platform.system() == "Darwin":
                 return  # macOS 无可用实现（见 _kbd_register_hotkey），不重试不刷警告

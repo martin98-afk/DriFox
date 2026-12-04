@@ -42,7 +42,7 @@ def test_pasted_screenshot_chip_to_annotated_attachment(ui_app, qtbot, monkeypat
 
     monkeypatch.setattr(ImageLightbox, "exec_", edit_dialog)
     chip = window._attach_container.findChild(AttachmentChip)
-    QTest.mouseDClick(chip, Qt.LeftButton)
+    chip.imagePreviewRequested.emit(source)
     qtbot.waitUntil(lambda: window._attachments != [source], timeout=5000)
     (edited,) = window._attachments
     assert window._attach_container.findChild(AttachmentChip).filepath == edited

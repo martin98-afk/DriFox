@@ -1,10 +1,12 @@
 """窗口状态切换期间，消息正文不应被主动替换为缩放占位。"""
+import os
+
 import pytest
 from PyQt5.QtCore import QEvent, QObject
 
 
 @pytest.mark.ui
-@pytest.mark.parametrize('action', ['maximize', 'restore_max', 'restore_min'])
+@pytest.mark.parametrize('action', ['maximize', 'restore_max', pytest.param('restore_min', marks=pytest.mark.skipif(os.environ.get('QT_QPA_PLATFORM') == 'offscreen', reason='offscreen 不模拟系统最小化'))])
 def test_window_state_keeps_message_painted(ui_app, qtbot, action):
     from app.widgets.message_card import MessageCard
     tm, mw = ui_app['tm'], ui_app['chat_window']

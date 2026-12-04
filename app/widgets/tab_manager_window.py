@@ -146,8 +146,8 @@ _EXPANDED_MIN_CONTENT_WIDTH = 150
 _EXPANDED_MIN_FRAME_WIDTH = _EXPANDED_MIN_CONTENT_WIDTH + _FRAME_PADDING_X
 
 # ── 侧边栏固定默认宽度（px，content 宽）──
-# 打开时固定默认宽度（不记忆），约原 280 的 2/3。
-_DEFAULT_PANEL_WIDTH = 187
+# macOS 的宽栏容纳品牌和横排页签。
+_DEFAULT_PANEL_WIDTH = 304 if platform.system() == "Darwin" else 187
 
 # ── 挤压折叠后自动展开的窗口增长阈值（px）──
 # 窗口 resize 挤压折叠后，需比折叠时窗口总宽再宽出该值才自动展开，
@@ -163,10 +163,7 @@ _MIN_CHAT_WIDTH = 400
 
 # ── 侧边栏收起态宽度（px，content 宽；frame = 该值 + _FRAME_PADDING_X）──
 # 仅容纳图标条的宽度（TabPanel._collapsed_min_width 同源引用）。
-# macOS 取 52：图标行外框 26px（方块 20 + 状态环），52 时左右各留 13px；
-# 56 的左右各 15px 观感偏宽（用户反馈）。再窄到 44~46 则图标行外框几乎
-# 贴边、与 30px 页签胶囊的侧距失衡。Windows/Linux 维持 46（另一平台的
-# 手感已调定，不随本项变动）。
+# macOS 图标栏与 4px 外框合计 84px。
 _COLLAPSED_PANEL_WIDTH = 52 if platform.system() == "Darwin" else 46
 
 # ── 侧边栏卡片态编排基准宽（px，content 宽）──
@@ -1554,6 +1551,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 现在多出的 12px 只放宽上限、不影响内容贴边，数值保持不动。
         _wb_frame_layout.setContentsMargins(0, 0, 0, 0)
         _wb_frame_layout.setSpacing(0)
+        if _IS_MAC:
+            _workbench_header_spacer = QWidget(self._workbench_frame)
+            _workbench_header_spacer.setFixedHeight(self.titleBar.height())
+            _wb_frame_layout.addWidget(_workbench_header_spacer)
         _wb_frame_layout.addWidget(self.workbench_panel)
         self._workbench_frame.hide()  # 默认隐藏（标题栏「右侧边栏」按钮 toggle）
         # 挂到 splitter：不拉伸（与左侧 tabFrame 同策略），宽度由 handle 拖拽
@@ -1668,7 +1669,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         跨屏 DPI 变化重建，重建后 DWM 属性随之丢失，故挂在
         ``_ensure_native_window_styles`` 里随每次 showEvent 一起重设。
         """
-        if not _IS_WINDOWS or _dwmapi is None:
+        if not _IS_WINDOWS or _dwmapi is None or QApplication.platformName() != "windows":
             return
         try:
             hwnd = int(self.winId())
@@ -1859,6 +1860,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
     def _set_animated_splitter_sizes(self, sizes: List[int]) -> None:
         self._splitter.setSizes(sizes)
+        if _IS_MAC:
+            self._sync_window_controls_geometry()
 
     def _apply_wb_width(self, w: float) -> None:
         """动画帧：把工作台窗格宽度推到指定值（从对话区借/还空间，总宽不变）
@@ -3101,9 +3104,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         重 UI（TabPanel/容器树/splitter/样式）由 _complete_setup_ui 在壳可见后
         补建（complete_construction 驱动）；本段只保 tm.show() 能尽快画壳。
         """
-        # mac 顶栏横跨三栏，所有窗格从同一基线开始。
+        # macOS 标题行属于右侧会话内容，侧栏控制区叠在左栏上缘。
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(0, self.titleBar.height() if _IS_MAC else 0, 0, 0)
+        main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
 
         # ── 窗口本体底色层（承载原 #tabManagerWindow 的 background）──
@@ -3149,7 +3152,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # ── 左侧 Tab 区域圆角矩形包裹框架（与右侧 #chatFrame 对称，提升呼吸感） ──
         # 在 splitter 里直接给 #tabPanel 设 border 会被 splitter handle 子控件
         # 绘制顺序吞掉，所以再包一层 QFrame 用 objectName 给样式。
-        self._tab_frame = _ThemedPanel(content_widget, radius=8)
+        self._tab_frame = _ThemedPanel(content_widget, radius=14 if _IS_MAC else 8)
         self._tab_frame.setObjectName("tabFrame")
         # QSplitter 控制的 child 是 _tab_frame 而非 _tab_panel，因此
         # _tab_frame 必须显式设最小宽度，否则 splitter 拖拽会绕过 panel 约束：
@@ -3201,7 +3204,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         ResizeOrchestrator.get_instance().register_stack(self._content_area)
 
         # ── 右侧对话区域圆角矩形包裹框架 ──
-        self._chat_frame = _ThemedPanel(content_widget, radius=8)
+        self._chat_frame = _ThemedPanel(content_widget, radius=0 if _IS_MAC else 8, border=not _IS_MAC)
         self._chat_frame.setObjectName("chatFrame")
         # 中间窗格下限锁 1px：QSplitter 在 minimumSize 有效 (w,h>0) 时直接采用，
         # 不再回落 minimumSizeHint → 页面内容的最小宽（会话页 320 / 插件页动辄
@@ -3211,7 +3214,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 首次展开时由 set_workbench_visible 切回三窗格 margin
         self._chat_frame.setProperty("wbHidden", True)
         chat_frame_layout = QVBoxLayout(self._chat_frame)
-        chat_frame_layout.setContentsMargins(6, 6 if _IS_MAC else self.titleBar.height(), 6, 6)
+        chat_frame_layout.setContentsMargins(6, 6, 42 if _IS_MAC else 6, 6)
         chat_frame_layout.setSpacing(0)
 
         # ── PR3：场景背景层（scene_layer）撑满整个右侧圆角矩形 ──
@@ -3876,12 +3879,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         total_w = sum(sizes) if sizes else self.width()
         cur_w = sizes[0] if sizes else (self._tab_frame.width() if hasattr(self, "_tab_frame") else 250)
 
+        anim = getattr(self, "_sidebar_anim", None)
+        in_flight = anim is not None and anim.state() == QVariantAnimation.Running
         if collapsed:
             # 记录挤压折叠基准窗口总宽：自动展开需窗口比此刻更宽（相对增长），
             # 避免"折叠瞬间绝对空间恰满足→立刻弹回"（见 _maybe_auto_expand_after_squeeze）
             self._squeeze_total_width = total_w
             # 收起前保存当前宽度（供展开时恢复）
-            if sizes:
+            if sizes and not in_flight:
                 cur_frame_w = sizes[0]
                 # 挤压折叠场景：resizeEvent 自动折叠时宽度已被压到折叠线
                 # （panel._auto_collapse_width 是 **content 宽** → 换算到 frame 域）
@@ -3907,25 +3912,32 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             # 使用 _tab_panel 的收起最小宽度
             target_w = self._tab_panel._collapsed_min_width + _FRAME_PADDING_X
         else:
-            # 展开：恢复折叠时保存的目标宽度（frame 宽度）。
-            # ★★ 下限不能用 _EXPANDED_MIN_FRAME_WIDTH —— 它等于折叠线
-            #   （150 content / 164 frame），展开后宽度恰好骑在折叠线上，
-            #   动画结束瞬间 resizeEvent 判定 width() < 折叠线 即再次折叠
-            #   → "点了展开又弹回收起"（实测：双击把手展开直接失败）。
-            #   下限必须是**明显高于展开线**的可读宽度：取 _DEFAULT_PANEL_WIDTH
-            #   （187 content，距折叠线 37px、距展开线 31px），保证展开后
-            #   稳稳落在展开区内侧，且与"固定默认宽度"语义一致。
-            _min_expand_w = max(_EXPANDED_MIN_FRAME_WIDTH, _DEFAULT_PANEL_WIDTH + _FRAME_PADDING_X)
-            target_w = max(_min_expand_w, getattr(self, "_saved_panel_frame_width", _min_expand_w))
+            # 恢复用户拖出的宽度；挤压留下的窄宽无法稳定展开，才回退到默认值。
+            target_w = getattr(self, "_saved_panel_frame_width", _DEFAULT_PANEL_WIDTH + _FRAME_PADDING_X)
+            if target_w <= _EXPANDED_MIN_FRAME_WIDTH + _HYSTERESIS_WIDTH:
+                target_w = _DEFAULT_PANEL_WIDTH + _FRAME_PADDING_X
             # 拖拽把手拉开的场景（当前宽度已远超收起最小宽度，说明用户
             # 手动拖到位）：保持用户拖出的宽度，不覆盖为保存值。
             # 按钮点击展开时 cur_w == 收起宽度(60)，不满足此条件。
-            if cur_w > self._tab_panel._collapsed_min_width + _FRAME_PADDING_X + _HYSTERESIS_WIDTH:
+            if not in_flight and cur_w > self._tab_panel._collapsed_min_width + _FRAME_PADDING_X + _HYSTERESIS_WIDTH:
                 target_w = cur_w
-            elif cur_w >= target_w - 4:
+            elif not in_flight and cur_w >= target_w - 4:
                 target_w = cur_w
 
-        # 持久化收起状态已移除：不做记忆，侧边栏收起/展开只在本次会话内生效
+        if in_flight:
+            # 常规往返沿当前时间线倒放，保留宽度、已走时间和用户原先拖出的展开宽。
+            forward = anim.endValue() == target_w
+            backward = anim.startValue() == target_w
+            self._sidebar_anim_target_width = target_w
+            self._sidebar_anim_collapsing = collapsed
+            self._sidebar_anim_ui_switched = collapsed
+            if animate and Animations.motion_enabled() and (forward or backward):
+                anim.setDirection(anim.Forward if forward else anim.Backward)
+                return
+            anim.stop()
+            if not animate or abs(cur_w - target_w) < 3:
+                self._on_sidebar_anim_finished()
+                return
         if not animate:
             # 启动恢复等瞬时路径：直接 setSizes
             self._splitter.setSizes(self._splitter_sizes_with_left(target_w))
@@ -3964,6 +3976,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 若不抑制会在动画中途误触发"拖拽展开"打断动画）
         if hasattr(self, "_tab_panel"):
             self._tab_panel.set_animating(True)
+        self._sidebar_anim_target_width = end_w
         self._sidebar_anim_collapsing = collapsing
         # ── 收起方向：整段动画不再中途切紧凑 ──
         # 旧实现在宽度掉到"收起宽+滞回"时就把整行切紧凑：外框放大 + margins
@@ -3980,10 +3993,21 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             self._on_sidebar_anim_value(float(end_w))
             self._on_sidebar_anim_finished()
             return
-        anim.setDuration(Animations.EXIT_MS if collapsing else Animations.ENTER_MS)
-        anim.setEasingCurve(QEasingCurve(Animations.EASE_EXIT if collapsing else Animations.EASE_ENTER))
-        anim.setStartValue(float(start_w))
-        anim.setEndValue(float(end_w))
+        # 重用动画时 Qt 会在改端点时同步发 valueChanged，成对设置后才交回布局。
+        blocked = anim.blockSignals(True)
+        try:
+            anim.setDirection(anim.Forward)
+            if _IS_MAC:
+                anim.setDuration(Animations.EXPAND_MS)
+                anim.setEasingCurve(QEasingCurve(Animations.EASE_IN_OUT))
+            else:
+                anim.setDuration(Animations.EXIT_MS if collapsing else Animations.ENTER_MS)
+                anim.setEasingCurve(QEasingCurve(Animations.EASE_EXIT if collapsing else Animations.EASE_ENTER))
+            anim.setStartValue(float(start_w))
+            anim.setEndValue(float(end_w))
+            anim.setCurrentTime(0)
+        finally:
+            anim.blockSignals(blocked)
         anim.start()
 
     def _on_sidebar_anim_value(self, value):
@@ -4015,26 +4039,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     def _on_sidebar_anim_finished(self):
         """动画结束：恢复自动展开能力 + 精确落位最终宽度 + 保存配置"""
         try:
-            if hasattr(self, "_tab_panel"):
-                self._tab_panel.set_animating(False)
-            # 最终宽度精确落位（插值收尾可能差 1px）
-            # ★ 三值 setSizes：保留工作台宽度，否则折叠左侧会连带清掉右侧
-            if self._sidebar_anim_collapsing:
-                target_w = self._tab_panel._collapsed_min_width + _FRAME_PADDING_X
-                # ★ 折叠收尾态必须与落位宽度一致：动画期间 _collapsed 可能被
-                #   外部编排（启动恢复 / 切页 restore / 卡片让位）改写为 False，
-                #   只按 _sidebar_anim_collapsing 落位会留下「宽度=图标条、
-                #   状态=展开」的矛盾态；此后切页按展开态恢复，宽度先跳变再
-                #   被 resizeEvent 折回（用户可见"先弹一下再缩回"）。
-                if not self._tab_panel._collapsed:
-                    self._tab_panel._collapsed = True
-            else:
-                # ★ 同 _on_sidebar_toggled：展开下限必须明显高于折叠线，
-                #   否则落位宽度骑在折叠线上会被 resizeEvent 再次判折叠。
-                _min_expand_w = max(_EXPANDED_MIN_FRAME_WIDTH, _DEFAULT_PANEL_WIDTH + _FRAME_PADDING_X)
-                target_w = getattr(self, "_saved_panel_frame_width", _min_expand_w)
-                target_w = max(_min_expand_w, target_w)
-            self._splitter.setSizes(self._splitter_sizes_with_left(target_w))
+            # 沿用本次点击已解析的端点。落位后再解除 resizeEvent 抑制。
+            self._tab_panel._collapsed = self._sidebar_anim_collapsing
+            self._splitter.setSizes(self._splitter_sizes_with_left(self._sidebar_anim_target_width))
+            self._tab_panel.set_animating(False)
             # UI 最终状态兜底（动画中途未跨阈值时强制同步，如目标宽度恰为阈值）
             if hasattr(self, "_tab_panel"):
                 self._tab_panel.sync_collapsed_ui()
@@ -4450,7 +4458,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # ★ left 卡片区展开期间跳过：该状态下 TabPanel 收起、frame 加宽均为
         #   卡片编排的主动结果，启动补射（80/200/400/700ms）若照常按存档态
         #   落位会把卡片编排冲掉（表现为卡片打开后 TabPanel 又弹回展开态）。
-        if self._left_card_area_active():
+        if self._left_card_area_active() or self._tab_panel._animating:
             return
         # 实时读 cfg：补射跟随用户最新折叠意图（启动后用户已操作的，
         # 按最新值落位；不用启动快照——它会把 0.7s 内的新操作静默翻回）
@@ -5187,6 +5195,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         """
         if not hasattr(self, "_tab_panel") or not hasattr(self, "_splitter"):
             return
+        if _IS_MAC:
+            self._sync_window_controls_geometry()
         if index > 0 and self._splitter.widget(index) is getattr(self, "_workbench_frame", None):
             # Qt 仅在移动把手时发 splitterMoved，动画及布局 setSizes 不写记忆。
             cur = self.get_current_window()
@@ -6802,7 +6812,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except Exception:
             pass
         # macOS：close→show 循环后修复标题栏错位（见 _refresh_mac_fullsize_content）
-        if _IS_MAC:
+        if _IS_MAC and QApplication.platformName() == "cocoa":
             self._refresh_mac_fullsize_content()
         # [T30] 窗口重新显示可见性恢复点：补刷隐藏期置脏的顶层容器
         self._refresh_theme_dirty_frames()
@@ -6935,9 +6945,16 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         tb = getattr(self, "titleBar", None)
         if tb is None:
             return
-        # mac 主窗：折叠钮挂在标题栏左侧交通灯之后，标题栏必须铺满整宽
+        # mac 主窗控制栏仅覆盖左侧栏上缘
         if _IS_MAC and getattr(tb, "sidebar_pages", False):
-            tb.setGeometry(0, 0, self.width(), tb.height())
+            left_width = self._tab_panel.width() if hasattr(self, "_tab_panel") else _DEFAULT_PANEL_WIDTH
+            toggle_right = tb.MAC_TRAFFIC_LIGHT_PAD + tb._sidebar_btn.width() + 8
+            tb.setGeometry(0, 0, max(left_width, toggle_right), tb.height())
+            button = tb._workbench_btn
+            button.setParent(self)
+            button.move(self.width() - button.width() - 10, 5)
+            button.raise_()
+            tb.raise_()
             return
         # 窗口按钮只占自身宽度。工作台的动画和中栏标题使用各自窗格的边界。
         width = min(self.width(), tb.window_controls.sizeHint().width()) if hasattr(tb, "window_controls") else tb.width()
@@ -6960,7 +6977,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
         所以这里只做两件事：补样式位 + 确保框架扩展已生效。幂等。
         """
-        if not _IS_WINDOWS or _user32 is None or not _SNAP_STYLES:
+        if not _IS_WINDOWS or _user32 is None or not _SNAP_STYLES or QApplication.platformName() != "windows":
             return
         try:
             hwnd = _wintypes.HWND(int(self.winId()))

@@ -2147,7 +2147,6 @@ class TabPanel(QWidget):
         install_hover_tooltip(self._new_chat_row, "新建对话")
 
         layout.addWidget(self._top_bar)
-
         # ── 中间：Tab 列表 ──
         self._scroll_area = ScrollArea(self)
         self._scroll_area.setWidgetResizable(True)
@@ -2246,6 +2245,9 @@ class TabPanel(QWidget):
         # ── 底部：Gitee 账户（头像/名称右侧为 ⚙ 设置按钮） ──
         self._gitee_account_row = GiteeAccountRow(self)
         layout.addWidget(self._gitee_account_row)
+
+        if _IS_MAC:
+            self._apply_platform_compact_style(False)
 
         # 顶部行样式（标题颜色/字体、图标尺寸）首帧应用
         self._refresh_top_bar_style()
@@ -2642,7 +2644,9 @@ class TabPanel(QWidget):
         button = self._title_bar_toggle_btn()
         if button is not None:
             button.setIcon(get_icon("侧边栏"))
-            button.setToolTip("展开侧边栏" if self._collapsed else "收起侧边栏")
+            action = "展开侧边栏" if self._collapsed else "收起侧边栏"
+            button.setToolTip(action)
+            button.setAccessibleName(action)
 
         # switch_ui=False（按钮点击走宽度动画）时只更新按钮图标/tooltip，
         # 紧凑/展开 UI 由动画跨阈值时驱动，避免文字在窄条里被挤压。
@@ -2712,7 +2716,11 @@ class TabPanel(QWidget):
             Qt.ScrollBarAlwaysOff if compact else Qt.ScrollBarAsNeeded
         )
         # 收起态主布局右缩 4px，抵消 #tabFrame 左侧 4px QSS margin（见上 1）。
-        self.layout().setContentsMargins(0, 0, 4 if compact else 0, 0)
+        if _IS_MAC:
+            inset = 6 if compact else 8
+            self.layout().setContentsMargins(inset, 5, inset + 4, 5)
+        else:
+            self.layout().setContentsMargins(0, 0, 4 if compact else 0, 0)
         self._list_layout.setContentsMargins(
             0, 1 if (compact and _IS_MAC) else 0, 0 if compact else 6, 0
         )

@@ -24,9 +24,9 @@ host 方法/属性引用均经 getattr 兜底（模块对宿主弱耦合：主�
 
 import sys
 
-from PyQt5.QtCore import QEvent, QPoint, QSize, Qt
+from PyQt5.QtCore import QEvent, QPoint, QSize, QTimer, Qt
 from PyQt5.QtGui import QColor, QPainter
-from PyQt5.QtWidgets import QMenu, QSizePolicy, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QApplication, QMenu, QSizePolicy, QVBoxLayout, QWidget
 
 from app.plugins.contracts.ui_module import UIModule
 from app.utils.app_icon import AppIcon
@@ -121,6 +121,11 @@ class SessionBar(QWidget):
         if top_drag is not None and self._top_drag is not top_drag:
             self._top_drag = top_drag
             self.title_row.installEventFilter(top_drag)
+            host_window = getattr(owner, "get_current_window", lambda: None)()
+            title_edit = getattr(host_window, "title_edit", None)
+            if title_edit is not None:
+                title_edit._label.installEventFilter(top_drag)
+                title_edit._edit.installEventFilter(top_drag)
         if hasattr(owner, "set_session_backdrop"):
             # 仅作标记：会话页的 chatFrame 顶边收紧到 6px，不再给窗口按钮预留
             # 整条标题栏高度（判定见 TabManagerWindow._sync_chat_top_margin）。
@@ -136,7 +141,13 @@ class SessionBar(QWidget):
             return
         top_cards = self._top_cards
         pad_right = 0
-        if top_cards is None or not top_cards.isVisible() or top_cards.height() == 0:
+        owner = self.window()
+        title_bar = getattr(owner, "titleBar", None)
+        mac_main_header = bool(getattr(title_bar, "_is_mac", False) and getattr(title_bar, "sidebar_pages", False))
+        if mac_main_header:
+            workbench_visible = bool(getattr(owner, "is_workbench_visible", lambda: False)())
+            pad_right = 0 if workbench_visible else 42
+        elif top_cards is None or not top_cards.isVisible() or top_cards.height() == 0:
             pad_right = self._window_controls_pad()
         pad_left = 0
         safe_right = self._mac_sidebar_button_right()
@@ -230,16 +241,6 @@ class SessionBar(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         if self._scroll_area is None:
-            return
-        bar = self._get_mac_title_bar()
-        slot = getattr(bar, "session_slot", None)
-        if slot is not None:
-            # 只借出当前会话的控件；标签切换和欢迎页继续由本页的显隐驱动。
-            self._mac_title_bar = bar
-            slot.layout().addWidget(self.title_row)
-            self.title_row.installEventFilter(bar.top_row_drag)
-            self.title_row.show()
-            self.setFixedHeight(0)
             return
         self._attach_owner()
         self._sync_top_pad()
@@ -503,8 +504,12 @@ class TitleBarModule(UIModule):
         if selected is None or manager.get_current_session() is not session or host.session_manager is not manager:
             return
         if selected == rename:
-            host.title_edit.window().activateWindow()
+            edit_window = host.title_edit.window()
+            edit_window.activateWindow()
+            edit_window.raise_()
+            QApplication.setActiveWindow(edit_window)
             host.title_edit.setReadOnly(False)
+            QTimer.singleShot(50, host.title_edit._edit.setFocus)
         elif selected == share:
             host._on_share_clicked()
         elif selected == branch:

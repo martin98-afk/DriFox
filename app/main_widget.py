@@ -309,9 +309,7 @@ _SYNC_WIDTH_BATCH = 8
 _QUOTA_UNLOAD_BUDGET_S = 0.006
 _SCROLL_RENDER_BUDGET_S = 0.004
 
-# 懒渲染批次高度估算的单卡上限（逻辑像素）：与 CodeWebViewer 单边纹理上限
-# 同量级。长文本按字符数外推可达数万 px，占位必须钳住，否则容器被撑爆、
-# 重建时锚定补偿把视口拽走。
+# 自适应高度的历史卡没有固定正文上限，限制冷加载时按字符数推算的占位。
 _MAX_ESTIMATED_CARD_H = 16384
 
 # [PERF] 卡片恢复（set_resize_preview_mode(False) → viewer.show()）按时间预算分批。
@@ -13479,29 +13477,39 @@ class OpenAIChatToolWindow(ToolWindow):
             return 2
 
     def _estimate_batch_height(self, batch) -> int:
-        """[T-011 §3] 估算一个批次在布局中的高度（刻意偏大 15%，避免偏小导致
-        总高不足、滚动条范围缩水）。口径 = 卡高 + 槽内间距，与占位/还原一致。"""
+        """估算历史批次对应的一张卡片，给估高留出 15% 余量。"""
         try:
             from app.utils.design_tokens import get_ui_font_size, scale_font_size
+            from app.widgets.card_render_core import _should_use_qt_renderer
+            from app.widgets.card_viewers import CodeWebViewer, PlainTextViewer
 
-            viewport_w = max(320, int(self.chat_scroll_area.viewport().width()) - 40)
+            viewport = self.chat_scroll_area.viewport()
+            viewport_w = max(320, viewport.width() - 40) if viewport is not None else 320
             px = max(8, int(scale_font_size(get_ui_font_size())))
             cols = max(8, viewport_w // px)
-            total = 0
+            first = batch[0] if batch and isinstance(batch[0], dict) else {}
+            overhead = 150
+            body_cap = CodeWebViewer.MAX_HEIGHT
+            if first.get("role") == "user":
+                body_cap = PlainTextViewer.MAX_HEIGHT
+                if first.get("_image_attachments"):
+                    overhead += MessageCard.IMAGE_STRIP_MIN_HEIGHT
+
+            # 同一批的助手回复与工具结果只渲染一张卡，共用正文上限和页脚。
+            body = 0
             for msg in batch or []:
                 content = msg.get("content", "") if isinstance(msg, dict) else ""
-                # 多模态块只按可见文字估高，内嵌图片的 base64 长度与显示高度无关。
                 text = content if isinstance(content, str) else content_to_text(content)
                 lines = sum(max(1, -(-len(seg) // cols)) for seg in text.split("\n"))
-                total += 150 + lines * int(px * 1.65)
-                if isinstance(msg, dict) and msg.get("role") == "user" and msg.get("_image_attachments"):
-                    total += MessageCard.IMAGE_STRIP_MIN_HEIGHT
-            # 单卡高度上限与 CodeWebViewer 单边纹理上限同量级：长文本线性外推
-            # （几万行）必须钳住，否则占位会把容器撑到数万 px，重建时视口被拽。
-            total = min(total, _MAX_ESTIMATED_CARD_H * max(1, len(batch or [])))
-            return int(total * 1.15) + self._batch_slot_gap(len(batch or []))
+                body += lines * int(px * 1.65)
+                if body >= body_cap:
+                    # 纯 Qt 长回复按内容展开，只对可能超过网页上限的单条回复检查渲染通道。
+                    if len(batch) == 1 and first.get("role") == "assistant" and _should_use_qt_renderer(content):
+                        body_cap = _MAX_ESTIMATED_CARD_H
+                    break
+            return min(int((overhead + body) * 1.15), overhead + body_cap)
         except Exception:  # noqa: BLE001 - 估算失败退回保守值
-            return 600 * max(1, len(batch or [])) + self._batch_slot_gap(len(batch or []))
+            return 600
 
     def _has_more_history_batches(self) -> bool:
         return self._visible_batch_start > 0
@@ -22149,30 +22157,36 @@ class OpenAIChatToolWindow(ToolWindow):
         if prev_range is not None and _mx < prev_range[1]:
             try:
                 bar_now = self.chat_scroll_area.verticalScrollBar()
-                over = bar_now.value() - _mx
+                if bar_now is None:
+                    return
+                value = bar_now.value()
             except RuntimeError:
-                over = 0
-            if over > 0:
-                # 内容收缩（卡片矮化/占位回收）会让 maximum 落到 value 以下，Qt 把
-                # value 钳到新上界 = 视口直接被拽到最后一条消息（用户报障：
-                # 「底部往上滚几下又置回底部」）。非跟随态先把被收缩的高度垫到
-                # 容器最小高度上（视觉上只是把卡内原本的空白挪到列表尾部），
-                # 视口保持不动；滚到底/发消息/切会话时由 _release_viewport_hold
-                # 收回收。
-                # 仅处理「单卡级」收缩量：窗口 / 分栏重排会让整列卡片重测高，
-                # 总量可达数千 px，那类收缩保位反而会留下大片死白。
+                return
+            over = value - _mx
+            wheel_up = self.__dict__.get("_history_wheel_up", False)
+            if over > 0 or (over == 0 and wheel_up):
                 try:
-                    viewport_h = int(self.chat_scroll_area.viewport().height())
+                    viewport = self.chat_scroll_area.viewport()
+                    viewport_h = viewport.height() if viewport is not None else 0
                 except (AttributeError, RuntimeError):
                     viewport_h = 0
                 follow = self._should_follow_bottom()
-                # 贴底态不垫高：钳到新上界正是「继续看最新内容」的期望，
-                # 垫高只会把收缩量变成列表尾部的死白（用户报障：卡片高度
-                # 变化后底部留一大片空白，要滚轮往下才刷掉）。非贴底态
-                # （上滚阅读）才需要保位，避免视口被拽回底部。
-                hold = over <= max(600, viewport_h) and not follow
-                if hold:
-                    self._hold_viewport_on_shrink(over, bar_now.value())
+                # Qt 即将把越界的旧 value 钳到新底。用户刚上滚、又没有卡片锚点时，
+                # 按收缩前的距底距离落位。其余阅读场景沿用小幅收缩垫高。
+                gap = prev_range[1] - value
+                keep_gap = (
+                    wheel_up
+                    and not self.__dict__.get("_viewport_reading_anchor")
+                    and not self.__dict__.get("_thumb_dragging")
+                    and self.__dict__.get("_jump_token") is None
+                    and 0 < gap <= _mx - _mn
+                )
+                hold = not keep_gap and 0 < over <= max(600, viewport_h) and not follow
+                if keep_gap:
+                    with self._programmatic_scroll():
+                        bar_now.setValue(_mx - gap)
+                elif hold:
+                    self._hold_viewport_on_shrink(over, value)
                 elif (
                     follow
                     and not self.__dict__.get("_thumb_dragging")
@@ -22181,7 +22195,7 @@ class OpenAIChatToolWindow(ToolWindow):
                     self._release_viewport_hold()
                 logger.warning(
                     f"[scroll-yank] 上界收缩 max {prev_range[1]}→{_mx} "
-                    f"钳位 {over}px hold={hold} "
+                    f"越界 {over}px hold={hold} keep_gap={bool(keep_gap)} gap={gap}px "
                     f"follow={follow} "
                     f"away={self.__dict__.get('_user_intentionally_away_from_bottom')} "
                     f"depth={self.__dict__.get('_programmatic_scroll_depth')}"

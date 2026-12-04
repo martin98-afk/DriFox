@@ -71,8 +71,8 @@ def test_session_title_and_menu_follow_workbench_toggle(ui_session, ui_app, qtbo
         title_rect = QRect(title.mapToGlobal(QPoint()), title.size())
         viewport = chat.chat_scroll_area.viewport()
         if tm.titleBar._is_mac:
-            assert tm.titleBar.isAncestorOf(title)
-            assert chat._session_bar.title_row.parentWidget() is tm.titleBar.session_slot
+            assert chat._session_bar.isAncestorOf(title)
+            assert chat._session_bar.title_row.parentWidget() is chat._session_bar
             assert chat._session_bar.message_overlap == 0
             assert viewport.mapToGlobal(QPoint()).y() > title_rect.bottom()
             for control in (toggle, button, tm.titleBar._sidebar_btn):
@@ -90,7 +90,11 @@ def test_session_title_and_menu_follow_workbench_toggle(ui_session, ui_app, qtbo
         menu_right = button.mapToGlobal(button.rect().topRight()).x()
         # 右侧留白至少 4px；窗口按钮压在同一水平带时还会再让出按钮组宽度。
         assert chat._session_bar.title_row.width() - button.geometry().right() - 1 >= 4
-        assert menu_right < toggle.mapToGlobal(QPoint()).x()
+        if tm.titleBar._is_mac:
+            right_pad = chat._session_bar.title_row.layout().contentsMargins().right()
+            assert right_pad == (0 if expanded else 42)
+        if not tm.titleBar._is_mac:
+            assert menu_right < toggle.mapToGlobal(QPoint()).x()
         if expanded and not tm.titleBar._is_mac:
             assert menu_right < tm._workbench_frame.mapToGlobal(QPoint()).x()
         if expanded:
@@ -137,7 +141,7 @@ def test_drag_from_across_top_row(ui_session, ui_app, qtbot, monkeypatch):
         label = chat.title_edit._label
         drag(label, label.rect().center())
         assert len(moves) == 1
-        drag_background(tm.mapFromGlobal(bar._workbench_btn.mapToGlobal(QPoint())).x() - 40)
+        drag_background(tm.mapFromGlobal(bar._workbench_btn.mapToGlobal(QPoint())).x() - 80)
         if expanded:
             drag_background(tm._workbench_frame.mapTo(tm, QPoint()).x() + 30)
 

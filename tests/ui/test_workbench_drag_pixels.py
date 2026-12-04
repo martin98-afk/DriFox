@@ -28,7 +28,7 @@
 
 import time
 
-import numpy as np
+np = pytest.importorskip("numpy", reason="像素诊断需要可选依赖 numpy")
 import pytest
 from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, QTimer, Qt
 from PyQt5.QtGui import QImage, QMouseEvent

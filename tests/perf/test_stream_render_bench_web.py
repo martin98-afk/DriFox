@@ -54,8 +54,6 @@ if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
 
 import statistics
 
-# 显式确保走真机平台口径（setdefault：外部已显式设置时尊重）
-os.environ.setdefault("QT_QPA_PLATFORM", "windows")
 # ⚠️ 不设 DRIFOX_QT_RENDERER：本文件测生产默认 WebEngine 通道
 
 import pytest  # noqa: E402

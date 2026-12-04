@@ -1,6 +1,7 @@
 """回归：左右侧栏手动拖拽时，正文不能切为占位或因中途停顿而落定。"""
 import pytest
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QPoint, Qt
+from PyQt5.QtWidgets import QWidget
 
 from app.widgets.modules.title_bar_module import SessionBar
 
@@ -62,11 +63,18 @@ def _assert_title_edges(tm, mw):
     header = mw._session_bar
     assert isinstance(header, SessionBar)
     if bar._is_mac:
-        for widget in (mw.title_edit, mw._share_btn, bar._sidebar_btn, bar._workbench_btn):
-            assert widget.isVisible() and bar.isAncestorOf(widget)
-        menu = mw._share_btn
-        assert menu.mapTo(bar, menu.rect().topRight()).x() < bar._workbench_btn.mapTo(bar, bar.rect().topLeft()).x()
-        assert frame.mapTo(tm, frame.rect().topLeft()).y() >= bar.height()
+        assert mw.title_edit.isVisible() and mw._share_btn.isVisible()
+        assert header.isAncestorOf(mw.title_edit) and header.isAncestorOf(mw._share_btn)
+        assert bar._sidebar_btn.isVisible() and bar._workbench_btn.parentWidget() is tm
+        workbench_right = bar._workbench_btn.mapTo(tm, QPoint(bar._workbench_btn.width(), 0)).x()
+        assert abs(workbench_right - (tm.width() - 10)) <= 1
+        project_left = mw._project_avatar.mapTo(tm, QPoint()).x()
+        sidebar_button_right = bar._sidebar_btn.mapTo(tm, QPoint(bar._sidebar_btn.width(), 0)).x()
+        assert project_left >= sidebar_button_right, "项目图标不能落在左侧折叠按钮的命中区内"
+        assert frame.mapTo(tm, frame.rect().topLeft()).y() < bar.height() + 12
+        assert header.mapToGlobal(header.rect().bottomLeft()).y() < mw.chat_scroll_area.viewport().mapToGlobal(
+            mw.chat_scroll_area.viewport().rect().topLeft()
+        ).y()
         return
 
     scroll = mw.chat_scroll_area
@@ -122,3 +130,84 @@ def test_title_follows_sidebar_animation_frames(ui_app, qtbot, monkeypatch, side
         if expanded() != original:
             button.click()
         header.set_welcome_mode(was_welcome)
+
+
+@pytest.mark.ui
+def test_mac_sidebar_button_reverses_in_place(ui_app, qtbot, monkeypatch):
+    from app.utils.design_tokens import Animations
+    from app.widgets.tab_manager_window import _FRAME_PADDING_X
+
+    tm = ui_app["tm"]
+    bar = tm.titleBar
+    if not bar._is_mac:
+        pytest.skip("macOS 交通灯标题栏")
+    qtbot.waitUntil(lambda: not ui_app["chat_window"]._initialization_in_progress, timeout=30000)
+    tm.resize(1100, 720)
+    qtbot.wait(800)
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    button = bar._sidebar_btn
+    panel = tm._tab_panel
+    mw = ui_app["chat_window"]
+    header = mw._session_bar
+    was_welcome = header._welcome_active
+    header.set_welcome_mode(False)
+    extra_tab_ids = ("test-collapse-a", "test-collapse-b", "test-collapse-c")
+    original_active_id = bar._active_id
+    for tab_id in extra_tab_ids:
+        bar.add_tab(tab_id, tab_id)
+    if original_active_id is not None:
+        bar.set_active_tab(original_active_id, animate=False)
+    original = panel._collapsed
+    if original:
+        qtbot.mouseClick(button, Qt.LeftButton)
+        qtbot.waitUntil(lambda: not panel._animating)
+    original_width = tm._splitter.sizes()[0]
+    center = button.mapTo(tm, button.rect().center())
+    try:
+        tm._splitter.setSizes(tm._splitter_sizes_with_left(250))
+        expanded_width = tm._splitter.sizes()[0]
+        assert bar._brand_row.isVisible()
+        controls_spacer = tm._tab_panel.findChild(QWidget, "sidebarWindowControlsSpacer")
+        assert controls_spacer is not None and controls_spacer.height() == 24
+        qtbot.mouseClick(button, Qt.LeftButton)
+        anim = tm._sidebar_anim
+        anim.setCurrentTime(anim.duration() // 2)
+        middle_width = tm._splitter.sizes()[0]
+        compact_width = panel._collapsed_min_width + _FRAME_PADDING_X
+        assert compact_width < middle_width < expanded_width
+
+        qtbot.mouseClick(button, Qt.LeftButton)
+        assert tm._sidebar_anim is anim and anim.direction() == anim.Backward
+        assert tm._splitter.sizes()[0] == middle_width
+        anim.setCurrentTime(0)
+        assert tm._splitter.sizes()[0] == expanded_width
+        assert not panel._animating and not panel._collapsed
+
+        qtbot.mouseClick(button, Qt.LeftButton)
+        qtbot.waitUntil(lambda: not panel._animating)
+        assert tm._splitter.sizes()[0] == compact_width and not bar._brand_row.isVisible()
+        assert button.isVisible() and button.mapTo(tm, button.rect().center()) == center
+        assert button.geometry().right() < bar.width(), "折叠态侧栏按钮不能被标题栏边界裁掉"
+        assert tm._tab_panel._collapsed_min_width <= 56
+        assert sum(page.isVisible() for page in bar._tabs.values()) == 3
+        assert bar._page_menu_btn.isVisible()
+        toggle_right = bar.MAC_TRAFFIC_LIGHT_PAD + button.width() + 8
+        assert bar.width() == max(tm._tab_panel.width(), toggle_right)
+        project_left = mw._project_avatar.mapTo(tm, QPoint()).x()
+        sidebar_button_right = button.mapTo(tm, QPoint(button.width(), 0)).x()
+        assert project_left >= sidebar_button_right
+        assert button.accessibleName() == "展开侧边栏"
+        qtbot.mouseClick(button, Qt.LeftButton)
+        qtbot.waitUntil(lambda: not panel._animating)
+        assert bar._brand_row.isVisible() and tm._splitter.sizes()[0] == expanded_width
+        assert button.mapTo(tm, button.rect().center()) == center
+    finally:
+        header.set_welcome_mode(was_welcome)
+        for tab_id in extra_tab_ids:
+            bar.remove_tab(tab_id, reactivate=False)
+        if original_active_id is not None:
+            bar.set_active_tab(original_active_id, animate=False)
+        tm._splitter.setSizes(tm._splitter_sizes_with_left(original_width))
+        if panel._collapsed != original:
+            qtbot.mouseClick(button, Qt.LeftButton)
+            qtbot.waitUntil(lambda: not panel._animating)

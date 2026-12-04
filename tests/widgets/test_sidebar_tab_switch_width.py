@@ -49,7 +49,7 @@ class _StubPanel:
         self._animating = False
         self._left_card_present = False
         self._auto_collapse_suppressed = False
-        self._collapsed_min_width = 46  # 收起态窄宽（_COLLAPSED_PANEL_WIDTH）
+        self._collapsed_min_width = _COLLAPSED_PANEL_WIDTH
         self._auto_collapse_width = _EXPANDED_MIN_CONTENT_WIDTH  # 折叠线（content 宽）
         self.sync_calls = 0
 
@@ -375,10 +375,9 @@ def test_frame_target_ignores_stale_workbench_sizes(qapp):
 
 
 def test_frame_target_counts_visible_workbench(qapp):
-    """对照：工作台可见时旧值参与 cap，钳制语义不变"""
-    win = _StubTargetWindow([60, 546, 494])
+    """留足聊天区绝对下限时，可见工作台会把卡片钳制到最小可用宽。"""
+    win = _StubTargetWindow([_BASE_FRAME_W, 546, 494])
     win._workbench_frame = _StubWBFrame(visible=True)
-    # free=606，cap=max(base+240, 606-400=206)=base+240 → target=base+240
     assert TabManagerWindow._left_card_frame_target(win, 360) == (
         _BASE_FRAME_W + _LEFT_CARD_MIN_VISIBLE_WIDTH
     )

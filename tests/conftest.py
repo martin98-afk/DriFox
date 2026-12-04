@@ -8,6 +8,10 @@ import pytest
 
 from loguru import logger
 
+from tests._desktop_isolation import isolate_desktop
+
+isolate_desktop()
+
 
 @pytest.fixture
 def output_config_schema(monkeypatch):

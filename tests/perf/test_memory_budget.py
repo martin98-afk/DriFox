@@ -280,10 +280,9 @@ def _measure_idle() -> tuple[float, float, list[tuple[float, float, float]]]:
             + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""),
         }
     )
-    env.pop("QT_QPA_PLATFORM", None)
 
     proc = subprocess.Popen(
-        [_PY, str(_ENTRY)],
+        [_PY, "-m", "tests._desktop_isolation", str(_ENTRY)],
         cwd=str(data_dir),
         env=env,
         stdout=subprocess.DEVNULL,

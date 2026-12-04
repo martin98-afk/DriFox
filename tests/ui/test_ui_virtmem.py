@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import gc
+import sys
+import sys
 
 import pytest
 
@@ -187,6 +189,7 @@ def test_pool_lifecycle_after_cleanup(tmp_path):
 # ── 用例 3 ──
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Private Bytes 是 Windows 专有指标")
 def test_session_switch_memory_rebounds(ui_app, qtbot, mem_sampler, tmp_path):
     """双会话（其一含 5MB 级图片附件）切换 ×10：Private 中位数回落 ≤ 基线+30%。"""
     import os
@@ -261,6 +264,7 @@ def pool_size(mw):
 # ── 用例 4 ──
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Private Bytes 是 Windows 专有指标")
 def test_scroll_no_net_leak(ui_app, ui_session, qtbot, mem_sampler):
     """20 批会话滚底 → 上下往返 ×10：无净泄漏 + evict 链存活。"""
     from tools.ui_driver import wait_idle

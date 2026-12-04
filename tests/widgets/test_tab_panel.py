@@ -326,6 +326,19 @@ class TestTeamLeaderFirst:
 class TestUIPluginRowPositionMenu:
     """UIPluginRow 右键插入方位菜单"""
 
+    def test_clicking_plugin_title_activates_row(self, panel, qtbot):
+        row = UIPluginRow("测试插件", None, panel, plugin_name="test", card_id="card_x")
+        panel.layout().addWidget(row)
+        panel.resize(280, 80)
+        panel.show()
+        row.show()
+        received = []
+        row.clicked.connect(lambda: received.append(True))
+
+        qtbot.mouseClick(row._title_label, Qt.LeftButton)
+
+        assert received == [True]
+
     def test_context_menu_policy(self, panel):
         """右键策略为 CustomContextMenu（右键不吞事件、走 customContextMenuRequested）"""
         row = UIPluginRow("测试插件", None, panel, plugin_name="test", card_id="card_x")

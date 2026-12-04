@@ -64,9 +64,10 @@ def dev_instance(tmp_path_factory):
     env = dict(os.environ)
     env["DRIFOX_DATA_DIR"] = str(data_dir)
     env["DRIFOX_UI_TEST_SERVER"] = f"127.0.0.1:{_PORT}"
-    env.pop("QT_QPA_PLATFORM", None)  # A 档：真实平台
+    root = Path(__file__).resolve().parents[2]
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(root), env.get("PYTHONPATH"))))
     proc = subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve().parents[2] / "main.py")],
+        [sys.executable, "-m", "tests._desktop_isolation", str(root / "main.py")],
         cwd=data_dir,
         env=env,
         stdout=subprocess.DEVNULL,

@@ -1,0 +1,66 @@
+"""测试进程的离屏 Qt 引导，也用于启动被测应用子进程。"""
+
+from __future__ import annotations
+
+import os
+import runpy
+import sys
+import webbrowser
+from pathlib import Path
+
+
+def _ignore_native_call(*args, **kwargs):
+    return False
+
+
+def isolate_desktop() -> None:
+    # 覆盖外部设置。Linux Qt offscreen 的 GLX 路径也不能连接桌面 X server。
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    os.environ["QT_QPA_OFFSCREEN_NO_GLX"] = "1"
+
+    from PyQt5.QtGui import QDesktopServices
+    from PyQt5.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    if app is not None and QApplication.platformName() != "offscreen":
+        raise RuntimeError("测试进程必须在创建 QApplication 之前启用离屏隔离")
+
+    # OAuth、链接和文件预览用例可以用自己的替身断言打开请求。
+    QDesktopServices.openUrl = staticmethod(_ignore_native_call)
+    webbrowser.open = webbrowser.open_new = webbrowser.open_new_tab = _ignore_native_call
+
+    from PyQt5.QtCore import Qt
+    from qframelesswindow import FramelessWindow, WindowEffect
+    from qframelesswindow import utils as window_utils
+
+    # qframelesswindow 按 sys.platform 分派，会把虚拟 winId 传给 AppKit / Win32。
+    # 保留 Qt 标题栏、尺寸和窗口状态行为，停用系统特效及原生拖拽。
+    window_utils.MoveResize.startSystemMove = staticmethod(_ignore_native_call)
+    window_utils.MoveResize.starSystemResize = staticmethod(_ignore_native_call)
+    if sys.platform in {"darwin", "win32"}:
+        for method in (
+            "setAcrylicEffect", "setMicaEffect", "setAeroEffect",
+            "setBorderAccentColor", "removeBorderAccentColor", "removeBackgroundEffect",
+            "addShadowEffect", "addMenuShadowEffect", "removeShadowEffect", "removeMenuShadowEffect",
+            "addWindowAnimation", "removeWindowAnimation", "disableMaximizeButton",
+            "enableBlurBehindWindow", "disableBlurBehindWindow",
+        ):
+            setattr(WindowEffect, method, _ignore_native_call)
+    if sys.platform == "darwin":
+        def update_frameless(window):
+            window.setWindowFlag(Qt.FramelessWindowHint)
+
+        def set_system_button_visibility(window, visible):
+            window._isSystemButtonVisible = visible
+
+        FramelessWindow.updateFrameless = update_frameless
+        FramelessWindow._hideSystemTitleBar = _ignore_native_call
+        FramelessWindow._updateSystemButtonRect = _ignore_native_call
+        FramelessWindow.setSystemTitleBarButtonVisible = set_system_button_visibility
+
+
+if __name__ == "__main__":
+    entry = Path(sys.argv[1]).resolve()
+    sys.argv = [str(entry), *sys.argv[2:]]
+    isolate_desktop()
+    runpy.run_path(str(entry), run_name="__main__")

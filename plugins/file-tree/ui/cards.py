@@ -268,7 +268,7 @@ def _mac_clear_window_bg(widget) -> None:
     提前用 winId() 强创窗口会绕开 Qt 的 popup 管理路径，菜单关闭后
     grab 不释放，整个界面僵死（点击无响应、不重绘）。已踩坑。
     """
-    if sys.platform != "darwin":
+    if sys.platform != "darwin" or QApplication.platformName() != "cocoa":
         return
     try:
         import ctypes

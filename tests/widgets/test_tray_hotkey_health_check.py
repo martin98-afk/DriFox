@@ -58,6 +58,7 @@ class FakeKeyboard:
 def _make_manager():
     """最小状态集的 TrayManager（跳过 __init__，只喂 _health_check_hotkey 依赖）。"""
     tm = TrayManager.__new__(TrayManager)  # QObject 子类：__new__ 安全，__init__ 依赖重
+    tm._desktop_hotkeys_enabled = True
     tm._read_hotkey_from_command = lambda: "alt+x"
     tm._ensure_listener_alive = lambda: None
 

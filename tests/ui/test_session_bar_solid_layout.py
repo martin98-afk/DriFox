@@ -36,7 +36,7 @@ def test_session_bar_is_layout_row_above_viewport(ui_session, qtbot):
     assert frame.layout().contentsMargins().top() == 0
     assert header.height() == header.sizeHint().height()
     top_cards = window._top_card_container
-    if not top_cards.isVisible() or top_cards.height() == 0:
+    if not bar._is_mac and (not top_cards.isVisible() or top_cards.height() == 0):
         assert header.title_row.layout().contentsMargins().right() > 0
 
 

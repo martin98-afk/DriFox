@@ -17,8 +17,8 @@ from PyQt5.QtWidgets import QApplication
 pytestmark = [
     pytest.mark.perf,
     pytest.mark.skipif(
-        sys.platform != "win32" or os.environ.get("DRIFOX_SCROLL_CAPTURE") != "1",
-        reason="需要手动启用 Windows 桌面窗口合成采样",
+        sys.platform != "win32" or os.environ.get("QT_QPA_PLATFORM") == "offscreen",
+        reason="Windows 原生合成采样无法在离屏 Qt 平台上运行",
     ),
 ]
 
