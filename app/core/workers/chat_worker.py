@@ -4400,13 +4400,15 @@ class OpenAIChatWorker(QThread):
         tool_calls = approved_calls
         names = [tc["function"]["name"] for tc in tool_calls]
         try:
-            serial = any(
+            # 单个普通工具没有并发收益，直接走串行路径，避免线程池提交、
+            # Future 等待和跨线程信号调度。多个独立工具仍走并行路径。
+            serial = len(tool_calls) == 1 or any(
                 registry.is_interactive(name)
                 or (count > 1 and (reg := registry.get(name)) is not None and reg.metadata.get("ordered_calls"))
                 for name, count in Counter(names).items()
             )
         except Exception:
-            serial = "question" in names
+            serial = len(tool_calls) == 1 or "question" in names
         results = self._execute_tools_sequential(tool_calls) if serial else self._execute_tools_parallel(tool_calls)
         return denied + results if denied and results is not None else results
 
