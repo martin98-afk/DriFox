@@ -42,8 +42,7 @@ from typing import Any, Dict, List, Optional
 from PyQt5.QtCore import QAbstractAnimation, QEvent, QEasingCurve, QMargins, QPropertyAnimation, QSize, Qt, QTimer, pyqtProperty, pyqtSignal
 from PyQt5.QtGui import QColor, QDesktopServices, QImageReader, QMouseEvent, QPainter, QPainterPath, QPixmap
 from PyQt5.QtCore import QUrl
-from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QVBoxLayout, QWidget
-from qfluentwidgets import TransparentToolButton
+from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from app.plugins.sdk import (
     Animations, BorderRadius, BoundedLRUCache, Colors, DisclosureButton, ElidedLabel,
@@ -307,6 +306,7 @@ class _ArtifactHeader(QFrame):
     """标题行：图标 + 「成果」 + 右侧计数 + chevron（整行可点，hover 120ms）"""
 
     clicked = pyqtSignal()
+    optionsClicked = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -338,10 +338,18 @@ class _ArtifactHeader(QFrame):
         self._extra_label = QLabel("", self)
         self._extra_label.setObjectName("artifactCount")
         self._extra_label.setVisible(False)
+        self._options_btn = QPushButton("选项", self)
+        self._options_btn.setObjectName("artifactOptionsButton")
+        self._options_btn.setFixedHeight(26)
+        self._options_btn.setCursor(Qt.PointingHandCursor)
+        self._options_btn.setVisible(False)
+        self._options_btn.clicked.connect(self.optionsClicked)
         layout.addWidget(self._icon_label)
         layout.addSpacing(7)
         layout.addWidget(self._title_label)
         layout.addStretch(1)
+        layout.addWidget(self._options_btn)
+        layout.addSpacing(8)
         layout.addWidget(self._extra_label)
         layout.addSpacing(6)
         self._collapse_btn = DisclosureButton(self)
@@ -405,6 +413,7 @@ class _ArtifactHeader(QFrame):
     def set_expanded(self, expanded: bool) -> None:
         tip = "折叠成果列表" if expanded else "展开成果列表"
         self._collapse_btn.setToolTip(tip)
+        self._options_btn.setVisible(expanded)
         self.setToolTip(tip)
 
     def refresh_style(self) -> None:
@@ -425,6 +434,13 @@ class _ArtifactHeader(QFrame):
             f" border: 1px solid {_with_alpha(Colors.BORDER_ACCENT, 42)};"
             f" border-radius: 9px; padding: 2px 8px;"
             f" {get_font_family_css()} {font_size_css(11)}; font-weight: 650; }}"
+            f" QPushButton#artifactOptionsButton {{ color: {Colors.TEXT_SECONDARY};"
+            f" background: transparent; border: 1px solid {_with_alpha(Colors.BORDER, 100)};"
+            f" border-radius: {BorderRadius.SM}; padding: 2px 9px;"
+            f" {get_font_family_css()} {font_size_css(11)}; }}"
+            f" QPushButton#artifactOptionsButton:hover {{ color: {Colors.BORDER_ACCENT};"
+            f" background: {_with_alpha(Colors.BORDER_ACCENT, 12)};"
+            f" border-color: {_with_alpha(Colors.BORDER_ACCENT, 90)}; }}"
         )
         # 对象名变更后重新 polish，保证 #artifactCount 选择器生效
         self._extra_label.style().unpolish(self._extra_label)
@@ -450,8 +466,10 @@ class InlineArtifactPanel(QWidget):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setObjectName("artifactPanel")
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         self._collapsed = True
         self._show_all = False  # 点过「还有 N 项」后不再截断
+        self._sort_mode = "added"
         self._items: List[Dict[str, Any]] = []
         self._last_sig: Optional[str] = None
         self._pending_thumbs: List[tuple] = []  # [(QLabel, path, w, h)] 展开态列表行的分帧解码队列
@@ -475,6 +493,7 @@ class InlineArtifactPanel(QWidget):
 
         self._header = _ArtifactHeader(self)
         self._header.clicked.connect(self._on_collapse_clicked)
+        self._header.optionsClicked.connect(self._show_options_menu)
         self._collapse_btn = self._header._collapse_btn
         layout.addWidget(self._header)
 
@@ -511,10 +530,7 @@ class InlineArtifactPanel(QWidget):
         self._list_layout.addStretch(1)
         self._list_wrap.setVisible(False)
         layout.addWidget(self._list_wrap)
-        # 底部弹性空白：面板被给到高于 sizeHint 的空间时，多余高度落在这里，
-        # 而不是被 header 吸收（否则折叠带的缩略图会被顶到面板底部）
-        layout.addStretch(1)
-
+        # 面板按内容自然收缩，避免折叠状态在画廊下方留下整块空白。
         self.hide()  # 无成果整区隐藏
         self.refresh_style()
 
@@ -803,10 +819,11 @@ class InlineArtifactPanel(QWidget):
     def _rebuild(self) -> None:
         self._clear_items()
         self._rebuild_thumb_strip()
-        visible = self._items if self._show_all else self._items[:MAX_VISIBLE_ITEMS]
+        display_items = self._display_items()
+        visible = display_items if self._show_all else display_items[:MAX_VISIBLE_ITEMS]
         for item in visible:
             self._list_layout.addWidget(self._build_row(item))
-        overflow = len(self._items) - len(visible)
+        overflow = len(display_items) - len(visible)
         if overflow > 0:
             more = QLabel(f"… 还有 {overflow} 项，点击展开全部", self._list_wrap)
             more.setCursor(Qt.PointingHandCursor)
@@ -828,6 +845,42 @@ class InlineArtifactPanel(QWidget):
         lay = self.layout()
         if lay is not None:
             lay.invalidate()
+        self.updateGeometry()
+        self._schedule_thumb_decode()
+        self.heightChanged.emit()
+
+    def _display_items(self) -> List[Dict[str, Any]]:
+        """返回当前选项对应的展示顺序，保留原始成果顺序作为默认。"""
+        if self._sort_mode == "name":
+            return sorted(self._items, key=lambda item: str(item.get("name") or "").casefold())
+        return list(self._items)
+
+    def _show_options_menu(self) -> None:
+        """打开成果列表选项菜单，切换排序方式并立即刷新当前列表。"""
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            f"QMenu {{ background: {Colors.CARD_BG.format(alpha=255)};"
+            f" border: 1px solid {Colors.BORDER}; border-radius: {BorderRadius.MD}; padding: 4px; }}"
+            f" QMenu::item {{ color: {Colors.TEXT_PRIMARY}; padding: 7px 18px;"
+            f" border-radius: {BorderRadius.SM}; {get_font_family_css()} {font_size_css(12)}; }}"
+            f" QMenu::item:selected {{ background: {Colors.HOVER_BG}; }}"
+        )
+        added = menu.addAction("按添加顺序")
+        added.setCheckable(True)
+        added.setChecked(self._sort_mode == "added")
+        added.triggered.connect(lambda: self._set_sort_mode("added"))
+        by_name = menu.addAction("按名称排序")
+        by_name.setCheckable(True)
+        by_name.setChecked(self._sort_mode == "name")
+        by_name.triggered.connect(lambda: self._set_sort_mode("name"))
+        menu.exec_(self._header._options_btn.mapToGlobal(self._header._options_btn.rect().bottomLeft()))
+        menu.deleteLater()
+
+    def _set_sort_mode(self, mode: str) -> None:
+        if mode not in ("added", "name") or mode == self._sort_mode:
+            return
+        self._sort_mode = mode
+        self._rebuild()
         self.updateGeometry()
         self._schedule_thumb_decode()
         self.heightChanged.emit()
@@ -1029,10 +1082,19 @@ class InlineArtifactPanel(QWidget):
         text_col.addWidget(meta)
         lay.addLayout(text_col, stretch=1)
 
-        # 打开所在文件夹
-        folder_btn = TransparentToolButton(get_icon("folder"), row)
-        folder_btn.setObjectName("artifactFolderButton")
-        folder_btn.setFixedSize(26, 26)
+        # 展开态操作区：用带文字的按钮提升可发现性，图标按钮只适合熟练用户。
+        open_btn = QPushButton("打开", row)
+        open_btn.setObjectName("artifactActionButton")
+        open_btn.setFixedSize(52, 28)
+        open_btn.setCursor(Qt.PointingHandCursor)
+        open_btn.setToolTip("打开成果")
+        open_btn.clicked.connect(lambda _=False, p=path, k=kind: self._on_row_activate(p, k))
+        lay.addWidget(open_btn)
+
+        folder_btn = QPushButton("文件夹", row)
+        folder_btn.setObjectName("artifactActionButton")
+        folder_btn.setFixedSize(64, 28)
+        folder_btn.setCursor(Qt.PointingHandCursor)
         folder_btn.setToolTip("打开所在文件夹")
         folder_btn.clicked.connect(lambda _=False, p=path: self._reveal_in_folder(p))
         lay.addWidget(folder_btn)
@@ -1213,10 +1275,12 @@ class InlineArtifactPanel(QWidget):
             f" border-top-color: {_with_alpha(accent, 95)};"
             f" border-right-color: {_with_alpha(accent, 95)};"
             f" border-bottom-color: {_with_alpha(accent, 95)}; }}"
-            f" QToolButton#artifactFolderButton {{ color: {Colors.TEXT_MUTED};"
-            f" background: transparent; border: none; border-radius: {BorderRadius.SM}; }}"
-            f" QToolButton#artifactFolderButton:hover {{ background: {_with_alpha(accent, 18)};"
-            f" color: {accent}; }}"
+            f" QPushButton#artifactActionButton {{ color: {Colors.TEXT_SECONDARY};"
+            f" background: transparent; border: 1px solid {_with_alpha(Colors.BORDER, 95)};"
+            f" border-radius: {BorderRadius.SM}; padding: 2px 7px;"
+            f" {get_font_family_css()} {font_size_css(11)}; font-weight: 600; }}"
+            f" QPushButton#artifactActionButton:hover {{ color: {accent};"
+            f" background: {_with_alpha(accent, 18)}; border-color: {_with_alpha(accent, 95)}; }}"
         )
         thumb = row.findChild(QLabel, "artifactRowThumb")
         if thumb is not None:
