@@ -9018,6 +9018,14 @@ class OpenAIChatToolWindow(ToolWindow):
             # 标记系统卡片处于打开状态
             self._system_cards_open = True
 
+            # 项目托盘（项目名 + 分支 chip）挂在输入框上沿的 ComposerTray 里，
+            # 不在 _input_card 内部，收起输入卡不会带走它；卡片打开期间它会
+            # 悬在卡片下方单独露出（用户实测：模型选择卡打开时「DriFox dev」
+            # 仍在）。随输入区一起让位，关闭时按欢迎布局状态恢复。
+            tray = self.__dict__.get("_project_tray")
+            if tray is not None:
+                tray.setVisible(False)
+
             self.input_area.setFocusPolicy(Qt.NoFocus)
             self._input_area_collapsed = True
             self._apply_bottom_input_stack_style(False)
@@ -9116,6 +9124,11 @@ class OpenAIChatToolWindow(ToolWindow):
             self.input_area.setFocusPolicy(Qt.ClickFocus)
             self._input_area_collapsed = False
             self._apply_bottom_input_stack_style(self.input_area.hasFocus())
+            # 恢复打开系统卡时让位的项目托盘：只在欢迎布局（空会话）下可见，
+            # 与 _set_welcome_layout 同一判据，避免非欢迎页凭空露出托盘。
+            tray = self.__dict__.get("_project_tray")
+            if tray is not None:
+                tray.setVisible(bool(getattr(self, "_welcome_layout_active", False)))
             card = self._input_card
             card.setMinimumHeight(0)
             target_h = int(getattr(self, "_input_card_uncollapsed_h", 91))
@@ -13246,7 +13259,7 @@ class OpenAIChatToolWindow(ToolWindow):
             session_bar.set_welcome_mode(active)
         elif session_bar is not None:
             session_bar.setVisible(not active)
-        self._project_tray.setVisible(active)
+        self._project_tray.setVisible(active and not getattr(self, "_system_cards_open", False))
         if active:
             self._project_tray.refresh(self._current_project, self._is_temp_scope)
 
