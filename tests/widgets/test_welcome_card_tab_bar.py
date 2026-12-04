@@ -122,7 +122,9 @@ class TestSessionsBodyVisual:
         html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
         assert "上次会话" in html
         assert 'class="welcome-hero-title"' in html
-        assert 'class="context-tag welcome-hero-continue"' in html
+        # 整块 hero 即点击入口（与会话卡同一心智模型），右侧按钮只是视觉指引
+        assert 'class="context-tag welcome-hero"' in html
+        assert 'class="welcome-hero-continue"' in html
         assert html.count('data-session-id="a1"') == 1, "hero 会话不应在列表重复出现"
         assert html.count('data-session-id="b2"') == 2, "非 hero 会话应同时进最近/最活跃列表"
 

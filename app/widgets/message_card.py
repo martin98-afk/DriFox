@@ -7192,16 +7192,20 @@ def _render_sessions_body(
         if hero_rel:
             meta.append(f'<span class="welcome-hero-meta-time">{hero_rel}</span>')
         hero_html = (
-            '<div class="welcome-hero">'
+            '<div class="context-tag welcome-hero" data-type="session" '
+            f'data-session-id="{escape(hero.get("session_id") or "")}" data-action="session">'
             '<div class="welcome-hero-kicker">上次会话</div>'
+            '<div class="welcome-hero-main">'
+            '<div class="welcome-hero-info">'
             f'<div class="welcome-hero-title">{hero_title}</div>'
             f'<div class="welcome-hero-meta">{"".join(meta)}</div>'
+            "</div>"
             '<div class="welcome-hero-actions">'
-            '<span class="context-tag welcome-hero-continue" data-type="session" '
-            f'data-session-id="{escape(hero.get("session_id") or "")}" data-action="session">'
+            '<span class="welcome-hero-continue">'
             '<span class="welcome-hero-continue-label">继续对话</span>'
             '<span class="welcome-hero-continue-arrow">→</span>'
             "</span>"
+            "</div>"
             "</div>"
             "</div>"
         )

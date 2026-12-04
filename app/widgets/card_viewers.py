@@ -82,6 +82,7 @@ from app.utils.design_tokens import (
     fade_in_widget,
     font_size_css,
     get_unified_scrollbar_style,
+    readable_text_on,
     scale_font_size,
     scale_icon_size,
 )
@@ -2947,7 +2948,7 @@ class CodeWebViewer(QWebEngineView):
         small_font_size = scale_font_size(11)
         tiny_font_size = scale_font_size(10)
         # 欢迎卡片会话页（2026-12-04 设计稿）：hero 大标题 / 区块标题 / 卡片标题
-        hero_font_size = scale_font_size(38)
+        hero_font_size = scale_font_size(32)
         section_font_size = scale_font_size(24)
         card_font_size = scale_font_size(16)
         welcome_meta_font_size = scale_font_size(13)
@@ -3143,6 +3144,9 @@ class CodeWebViewer(QWebEngineView):
                     --accent-soft-strong: {theme["selected_bg"]};
                     --accent-border-weak: {_accent_rgba(theme["accent"], 0.22)};
                     --accent-glow: {_accent_rgba(theme["accent"], 0.10)};
+                    /* 主色实心底上的前景文字：按主题 accent 亮度选白/深色，
+                       避免 true-black 这类浅 accent 主题出现白底白字 */
+                    --accent-on: {readable_text_on(theme["accent"])};
                     --row-alt: {"rgba(15, 23, 42, 0.03)" if _is_light else "rgba(255, 255, 255, 0.02)"};
                     --row-hover: {"rgba(15, 23, 42, 0.05)" if _is_light else "rgba(255, 255, 255, 0.05)"};
                     /* 表头底色：比 --row-hover 更实一层，浅色主题下用深色叠加而非白叠加，
@@ -3229,10 +3233,11 @@ class CodeWebViewer(QWebEngineView):
                     --accent-soft-strong: var(--row-hover);
                     overflow: auto;
                 }}
-                /* 顶部自动外边距只吸收剩余高度，长页顶部仍可滚动到达。 */
+                /* 垂直居中：内容不足一屏时上下留白对称；超出一屏时 auto 边距自动归零，
+                   从顶部开始正常滚动，不会裁掉首屏。 */
                 .welcome-page #content-placeholder {{
                     flex: 0 0 auto;
-                    margin: auto 0 0;
+                    margin: auto 0;
                     min-width: 0;
                     /* 悬停位移与阴影可画入 body 留白，滚动统一由 body 承担。 */
                     display: flow-root;
@@ -3247,6 +3252,11 @@ class CodeWebViewer(QWebEngineView):
                         grid-template-columns: minmax(0, 1fr);
                         grid-template-rows: none;
                         grid-auto-flow: row;
+                    }}
+                    .welcome-page .welcome-hero-main {{
+                        flex-wrap: wrap;
+                        align-items: flex-start;
+                        gap: 12px;
                     }}
                 }}
                 /* body 滚动轨道常驻但视觉隐形（覆盖全局 6px 滚动条样式的 track 底色） */
@@ -3615,8 +3625,35 @@ class CodeWebViewer(QWebEngineView):
                 }}
 
                 /* 欢迎卡片会话页（2026-12-04 设计稿）：上次会话 hero + 分段切换的双列网格 */
-                .welcome-hero {{
-                    margin: 10px 0 52px;
+                /* hero 整块即「上次会话」入口：hover 有浅底反馈，避免用户去瞄右侧小按钮；
+                   与下方会话卡同一心智模型（整块可点）。 */
+                .welcome-hero.context-tag {{
+                    display: block;
+                    margin: 0 0 20px;
+                    padding: 14px 18px;
+                    border: 1px solid var(--border);
+                    border-radius: 14px;
+                    background: var(--panel-elevated);
+                    color: inherit;
+                    font-weight: 400;
+                    cursor: pointer;
+                    transition: background 0.18s ease, border-color 0.18s ease,
+                                box-shadow 0.18s ease;
+                }}
+                .welcome-hero.context-tag:hover {{
+                    background: var(--row-hover);
+                    border-color: var(--accent-border-weak);
+                    box-shadow: 0 6px 18px var(--accent-glow);
+                }}
+                /* 左信息右按钮：hero 主体横向排布，高度压到 3 行以内 */
+                .welcome-hero-main {{
+                    display: flex;
+                    align-items: center;
+                    gap: 20px;
+                }}
+                .welcome-hero-info {{
+                    flex: 1 1 auto;
+                    min-width: 0;
                 }}
                 .welcome-hero-kicker {{
                     display: flex;
@@ -3636,7 +3673,7 @@ class CodeWebViewer(QWebEngineView):
                     opacity: 0.55;
                 }}
                 .welcome-hero-title {{
-                    margin: 16px 0 12px;
+                    margin: 9px 0 7px;
                     font-size: {hero_font_size}px;
                     line-height: 1.28;
                     font-weight: 600;
@@ -3675,27 +3712,26 @@ class CodeWebViewer(QWebEngineView):
                     opacity: 0.5;
                 }}
                 .welcome-hero-actions {{
-                    margin-top: 24px;
+                    flex: 0 0 auto;
+                    margin-top: 0;
                 }}
-                /* 主按钮：暖色实底 + 深色字；hover 只提亮，不位移不换布局 */
-                .welcome-hero-continue.context-tag {{
+                /* 主操作：主题色实底 + 自动对比字色（--accent-on 按 accent 亮度选白/深），
+                   比暖橙更像「主按钮」，也不会在浅 accent 主题下出现白底白字 */
+                .welcome-hero-continue {{
                     display: inline-flex;
                     align-items: center;
-                    gap: 14px;
+                    gap: 12px;
                     padding: 9px 18px;
-                    margin: 0;
-                    border: 1px solid transparent;
+                    white-space: nowrap;
                     border-radius: 9px;
-                    background: var(--accent-warm);
-                    color: #1e1708;
+                    background: var(--accent);
+                    color: var(--accent-on, #fff);
                     font-size: {welcome_cta_font_size}px;
                     font-weight: 600;
                     line-height: 1.35;
-                    cursor: pointer;
                     transition: filter 0.18s ease, box-shadow 0.18s ease;
                 }}
-                .welcome-hero-continue.context-tag:hover {{
-                    background: var(--accent-warm);
+                .welcome-hero.context-tag:hover .welcome-hero-continue {{
                     filter: brightness(1.07);
                     box-shadow: 0 4px 16px var(--accent-glow);
                 }}
@@ -3704,7 +3740,7 @@ class CodeWebViewer(QWebEngineView):
                     line-height: 1;
                     transition: transform 0.18s ease;
                 }}
-                .welcome-hero-continue.context-tag:hover .welcome-hero-continue-arrow {{
+                .welcome-hero.context-tag:hover .welcome-hero-continue-arrow {{
                     transform: translateX(3px);
                 }}
 
@@ -3724,7 +3760,7 @@ class CodeWebViewer(QWebEngineView):
                     display: flex;
                     align-items: center;
                     gap: 12px;
-                    margin-bottom: 18px;
+                    margin-bottom: 14px;
                 }}
                 .welcome-sessions-title {{
                     font-size: {section_font_size}px;
@@ -3792,7 +3828,7 @@ class CodeWebViewer(QWebEngineView):
                     grid-template-columns: repeat(2, minmax(0, 1fr));
                     grid-template-rows: repeat(3, auto);
                     grid-auto-flow: column;
-                    gap: 10px 14px;
+                    gap: 8px 12px;
                 }}
                 #welcome-sort-recent:checked ~ .welcome-session-list[data-sort="top"],
                 #welcome-sort-top:checked ~ .welcome-session-list[data-sort="recent"] {{
@@ -3802,10 +3838,10 @@ class CodeWebViewer(QWebEngineView):
                 .welcome-session-card.context-tag {{
                     display: flex;
                     align-items: center;
-                    gap: 14px;
+                    gap: 12px;
                     width: 100%;
                     box-sizing: border-box;
-                    padding: 15px 18px;
+                    padding: 11px 16px;
                     margin: 0;
                     border: 1px solid var(--border);
                     border-radius: 12px;
@@ -3825,8 +3861,8 @@ class CodeWebViewer(QWebEngineView):
                 }}
                 .welcome-session-icon {{
                     flex: 0 0 auto;
-                    width: 44px;
-                    height: 44px;
+                    width: 40px;
+                    height: 40px;
                     display: inline-flex;
                     align-items: center;
                     justify-content: center;
@@ -3835,15 +3871,15 @@ class CodeWebViewer(QWebEngineView):
                     color: var(--text-secondary);
                 }}
                 .welcome-session-glyph {{
-                    width: 20px;
-                    height: 20px;
+                    width: 18px;
+                    height: 18px;
                 }}
                 .welcome-session-body {{
                     flex: 1;
                     min-width: 0;
                     display: flex;
                     flex-direction: column;
-                    gap: 5px;
+                    gap: 4px;
                 }}
                 .welcome-session-title {{
                     font-size: {card_font_size}px;

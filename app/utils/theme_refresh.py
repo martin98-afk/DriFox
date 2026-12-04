@@ -16,6 +16,8 @@ import time
 
 from PyQt5.QtGui import QPixmap
 
+from app.utils.design_tokens import readable_text_on
+
 logger = logging.getLogger(__name__)
 
 # ── 常量 ──
@@ -293,6 +295,7 @@ def _build_css_var_js(theme: dict, is_light: bool) -> str:
         f"r.style.setProperty('--accent-soft-strong','{_js_str(theme.get('selected_bg'))}');"
         f"r.style.setProperty('--accent-border-weak','{_accent_rgba(theme.get('accent'), 0.22)}');"
         f"r.style.setProperty('--accent-glow','{_accent_rgba(theme.get('accent'), 0.10)}');"
+        f"r.style.setProperty('--accent-on','{_js_str(readable_text_on(theme.get('accent') or ''))}');"
         f"r.style.setProperty('--row-alt','{'rgba(15, 23, 42, 0.03)' if is_light else 'rgba(255, 255, 255, 0.02)'}');"
         f"r.style.setProperty('--row-hover','{'rgba(15, 23, 42, 0.05)' if is_light else 'rgba(255, 255, 255, 0.05)'}');"
         f"r.style.setProperty('--row-header','{'rgba(15, 23, 42, 0.06)' if is_light else 'rgba(255, 255, 255, 0.04)'}');"
