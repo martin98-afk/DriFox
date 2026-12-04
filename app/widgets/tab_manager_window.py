@@ -1340,6 +1340,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._left_card_anim_panel_from: int = _COLLAPSED_PANEL_WIDTH
         self._left_card_anim_panel_to: int = _COLLAPSED_PANEL_WIDTH
         self._left_card_pending_wb_restore: bool = False
+        # 左侧卡片区当前是否展开（mac 标题栏侧栏开关的显隐依据之一）
+        self._left_card_open_state: bool = False
 
         self.setWindowTitle("飘狐-DriFox")
         self.setObjectName("tabManagerWindow")
@@ -3305,7 +3307,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._global_overlay = QWidget(self._chat_frame)
         self._global_overlay.setObjectName("globalOverlay")
         _overlay_layout = QVBoxLayout(self._global_overlay)
-        _overlay_layout.setContentsMargins(0, 0, 0, 0)
+        # ★ macOS fullSizeContentView：内容区从窗口顶开始，标题栏是透明浮层，
+        #   右上工作台按钮（挂在窗口上，x = 宽 - 40，宽 30）会压在覆盖层卡片
+        #   右上角（实测相交 22×28）。此处让出 24px 右侧留白让卡片「变瘦」避开
+        #   按钮（不与卡片整体下移的 38px 让位叠加，避免突兀）；Windows/Linux
+        #   标题栏是实体条，内容区本就在其下方，无需让位。
+        _overlay_layout.setContentsMargins(0, 0, 24 if _IS_MAC else 0, 0)
         _overlay_layout.setSpacing(0)
         _overlay_layout.addWidget(self._global_top_container)
         self._content_stack.addWidget(self._global_overlay)  # index 1: 覆盖层
@@ -3555,6 +3562,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # LayoutRequest（当拍解抑制后仍可能有一拍 resize 把正文换成占位）。
         self._set_windows_resize_preview_suppressed(True)
         self._guard_windows_resize_settle()
+        self._left_card_open_state = bool(expanded)
+        # 延迟到布局分配完成后再切按钮显隐：本回调在 _DockSideWrapper 改内部分配
+        # 之前同步执行，当场 setVisible 会打断进行中的 splitter 分配（实测导致
+        # 后续会话刻度浮层不显示）。
+        QTimer.singleShot(0, self._sync_mac_sidebar_toggle_visibility)
         tab_w = sizes[0]
 
         if expanded:
@@ -4540,6 +4552,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 覆盖层切换会改变 wrapper 限宽策略（page=1 取消限宽，page=0 恢复限宽），
         # wrapper resize 事件不会因此重发，立即同步一次让 margins 即时生效。
         QTimer.singleShot(0, self._sync_chat_wrapper_width)
+        # 覆盖层卡片占据左上角时隐藏 mac 侧栏开关（见方法文档）
+        self._sync_mac_sidebar_toggle_visibility()
 
     # ── 替换类型(full 容器)卡片顶部居中切换栏 ──
 
@@ -6939,6 +6953,39 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self.titleBar.session_backdrop = backdrop
         self._sync_chat_top_margin()
         self.titleBar.update()
+
+    def _sync_mac_sidebar_toggle_visibility(self) -> None:
+        """mac 全尺寸标题栏：卡片占据左上区域时让侧栏开关让位
+
+        fullSizeContentView 下标题栏是透明浮层，侧栏开关浮在内容上。左侧卡片区
+        展开或系统卡片覆盖层显示时，卡片左上角落到按钮下方（实测折叠侧栏时按钮
+        x66..100 与卡片相交），按钮还会抢走卡片左上角的点击命中区，故整体让位；
+        卡片关闭后恢复。交通灯由 NSWindow 绘制，不受影响。
+
+        ★ 用「清空图标 + 禁用」而非 setVisible：隐藏标题栏按钮会在 mac 上改变
+        焦点/激活链，Qt.Tool 浮层（会话刻度 rail）随后被判定不可见，实测导致
+        开卡后 rail surface 一直不显示（test_history_rail_stays_visible_with_left_card）。
+        """
+        if not _IS_MAC:
+            return
+        tb = getattr(self, "titleBar", None)
+        btn = getattr(tb, "_sidebar_btn", None) if tb is not None else None
+        if btn is None or not getattr(tb, "sidebar_pages", False):
+            return
+        stack = getattr(self, "_content_stack", None)
+        overlay = bool(stack is not None and stack.currentIndex() == 1)
+        should_hide = bool(self._left_card_open_state or overlay)
+        if btn.isEnabled() == (not should_hide):
+            return
+        if should_hide:
+            self._mac_sidebar_btn_icon = btn.icon()
+            btn.setIcon(QIcon())
+            btn.setEnabled(False)
+            btn.setToolTip("")
+        else:
+            btn.setIcon(getattr(self, "_mac_sidebar_btn_icon", QIcon()))
+            btn.setEnabled(True)
+            btn.setToolTip("收起侧边栏")
 
     def _sync_window_controls_geometry(self) -> None:
         """即使跳过基类的 resizeEvent，窗口按钮也始终贴住右上角。"""

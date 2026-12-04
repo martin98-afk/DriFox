@@ -21308,6 +21308,10 @@ class OpenAIChatToolWindow(ToolWindow):
                 self.insertResponse.emit(code)
             elif action == "create":
                 self.createResponse.emit(code)
+            elif action == "quote":
+                area = getattr(self, "input_area", None)
+                if area is not None:
+                    area.insert_quote(code)
             elif action == "copy":
                 from PyQt5.QtWidgets import QApplication
 

@@ -725,6 +725,31 @@ class SendableTextEdit(TextEdit):
             return raw
         return self._expand_mention_objects()
 
+    def insert_quote(self, text: str) -> bool:
+        """把外部内容以引用块追加到输入框（消息卡片右键「引用到对话框」）
+
+        落成 Markdown 引用块（每行 ``> `` 前缀）而非独立 chip：引用与草稿同处
+        一个文本光标，用户可直接编辑/删减；发送链路零改动，模型按引用语法即可
+        识别边界。已有草稿时补空行追加到末尾，光标落在引用块之后供继续提问。
+        空内容不插入，返回是否实际写入。
+        """
+        text = (text or "").strip("\n")
+        if not text.strip():
+            return False
+        quoted = "\n".join(
+            ("> " + line) if line.strip() else ">" for line in text.splitlines()
+        )
+        prefix = ""
+        plain = self.toPlainText()
+        if plain.strip():
+            prefix = "\n" if plain.endswith("\n") else "\n\n"
+        cursor = self.textCursor()
+        cursor.movePosition(QTextCursor.End)
+        cursor.insertText(f"{prefix}{quoted}\n\n")
+        self.setTextCursor(cursor)
+        self.setFocus()
+        return True
+
     def _expand_mention_objects(self) -> str:
         """把文档中的 inline 胶囊展开为纯文本
 

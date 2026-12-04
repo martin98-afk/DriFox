@@ -663,14 +663,21 @@ class WorkbenchPanel(QWidget):
         #   检出这种坏页时，即便 (page_id,label) 签名未变也强制重建；仅在
         #   「宿主此刻确实能提供 backend」时触发，避免无 backend 的测试/降级
         #   环境下反复销毁重建。
-        context_broken = False
+        # ★ 只重建**确实残缺**的页（与 force_plugin 的精准重建同口径）：旧实现
+        #   一旦命中就销毁全部插件页，会连带吃掉别的页刚收到的外部投递内容
+        #   （如文件树页刚渲染的预览），表现为「首击只开树、再点一次才预览」。
+        broken_pages: List[str] = []
         if not force and self._plugin_widgets:
-            if any(self._page_context_incomplete(w) for w in self._plugin_widgets.values()):
+            broken_pages = [
+                pid for pid, w in self._plugin_widgets.items() if self._page_context_incomplete(w)
+            ]
+            if broken_pages:
                 try:
                     probe_ctx = self._host_window()._build_ui_context()
                 except Exception:
                     probe_ctx = {}
-                context_broken = bool((probe_ctx or {}).get("backend"))
+                if not (probe_ctx or {}).get("backend"):
+                    broken_pages = []  # 宿主此刻也拿不出 backend：重建无意义
 
         if force_plugin:
             # 定向重建：销毁归属该插件的全部页（含已从注册表注销的页）。
@@ -682,9 +689,13 @@ class WorkbenchPanel(QWidget):
                 self._plugin_sig = None
                 for page_id in targets:
                     self._destroy_plugin_page(page_id)
-        if force or context_broken:
+        if force:
             self._plugin_sig = None
             for page_id in list(self._plugin_widgets.keys()):
+                self._destroy_plugin_page(page_id)
+        elif broken_pages:
+            self._plugin_sig = None
+            for page_id in broken_pages:
                 self._destroy_plugin_page(page_id)
         elif sig == self._plugin_sig and set(order) == set(self._plugin_widgets.keys()):
             # 页集合与 (page_id,label) 签名均未变：只补一次页签条 reconcile

@@ -2165,13 +2165,18 @@ class UIPluginRegistry:
           展开动画，而 ``sync_plugin_pages`` 挂在动画收尾才跑 —— 工作台首次
           打开时页面此刻还没构建，调用方拿到 None 会静默降级成系统程序。
           ``sync_plugin_pages`` 幂等（签名未变只重算页签条），提前调无副作用。
+
+        ★ reconcile **无条件**先跑（不只「页缺失时」）：``sync_plugin_pages``
+          里的「残缺 context 自愈」会销毁重建插件页，而展开动画收尾还会再跑一次
+          ``refresh_workbench``。若自愈落在调用方投递内容**之后**（如把文件交给
+          文件树页预览），刚渲染的内容会被重建吃掉 —— 表现为「首击只打开文件树、
+          再点一次才预览」。提前 reconcile 让自愈先于投递发生。
         """
         panel = self._workbench_panel()
         if panel is None:
             return None
         try:
-            if panel.get_plugin_page(page_id) is None:
-                panel.sync_plugin_pages(self.get_workbench_tabs())
+            panel.sync_plugin_pages(self.get_workbench_tabs())
         except Exception as e:
             logger.warning(f"[UIPluginRegistry] 工作台页 reconcile 失败（{page_id}）: {e}")
         try:
