@@ -147,27 +147,24 @@ def invalidate_token_cache() -> None:
 
 
 def _estimate_tools_tokens(plugin_name: str) -> tuple:
-    """工具：按 LLM 每轮实际收到的 function schema 计算"""
-    from app.tools import _ensure_plugin_tools_loaded
+    """按默认主对话估算工具定义大小，同时保留管理页需要的注册数量。"""
+    from app.tools import _ensure_plugin_tools_loaded, compact_tool_schemas
     from app.tools.registry import ToolRegistry
 
     _ensure_plugin_tools_loaded()
-    source = f"plugin:{plugin_name}"
-    total = 0
-    count = 0
-    for reg in ToolRegistry.get_instance().list():
-        if reg.source != source:
-            continue
-        count += 1
-        total += _estimate_tokens(json.dumps(reg.schema, ensure_ascii=False, sort_keys=True))
-    return total, count
+    entries = ToolRegistry.get_instance().list()
+    names = {entry.name for entry in entries if entry.source == f"plugin:{plugin_name}"}
+    schemas = compact_tool_schemas([entry.schema for entry in entries])
+    visible = [schema for schema in schemas if schema["function"]["name"] in names]
+    tokens = sum(_estimate_tokens(json.dumps(schema, ensure_ascii=False, sort_keys=True)) for schema in visible)
+    return tokens, len(names), len(visible)
 
 
 def estimate_component_tokens(plugin_name: str, component: str) -> tuple:
     """估算该插件某类组件注入 prompt 的 token 占用
 
     Returns:
-        (token 数, 计入的条目数)。无成本或不估算的组件返回 (0, 0)。
+        (估计 token 数, 注册条目数, 默认主对话条目数)。
     """
     key = (plugin_name, component)
     cached = _tokens_cache.get(key)
@@ -177,10 +174,10 @@ def estimate_component_tokens(plugin_name: str, component: str) -> tuple:
         if component == "tools":
             result = _estimate_tools_tokens(plugin_name)
         else:
-            result = (0, 0)
+            result = (0, 0, 0)
     except Exception as e:
         logger.warning(f"[PluginComponentsCard] token 估算失败 {plugin_name}:{component}: {e}")
-        result = (0, 0)
+        result = (0, 0, 0)
     _tokens_cache[key] = result
     return result
 
@@ -305,6 +302,7 @@ class ComponentRow(CardWidget):
         self._side_effect_only = False
         self._last_tokens = 0
         self._last_count = 0
+        self._visible_count = 0
         # 首次展开时由 PluginSectionWidget 注入（请求卡片现枚举细项）
         self.expand_requested_cb = None
         # 高度变化通知（细项展开/收起后由宿主卡片重算 fixedHeight）
@@ -517,15 +515,21 @@ class ComponentRow(CardWidget):
         for item_id, row in self._item_rows.items():
             row.set_checked_silent(enabled_fn(item_id))
 
-    def set_tokens(self, tokens: int, count: int) -> None:
+    def set_tokens(self, tokens: int, count: int, visible_count: Optional[int] = None) -> None:
         """显示 token 占用；tokens<=0 表示该组件无上下文成本（留空）"""
         self._last_tokens = tokens
         self._last_count = count
+        self._visible_count = count if visible_count is None else visible_count
         self._render_tokens()
 
     def _render_tokens(self) -> None:
         if self._side_effect_only:
             self._token_label.setText(_SIDE_EFFECT_ONLY_TEXT)
+            return
+        if self._visible_count != self._last_count:
+            self._token_label.setText(
+                f"已注册 {self._last_count} 项 · 默认主对话 {self._visible_count} 项 · ≈{self._last_tokens:,} tokens"
+            )
             return
         if self._last_tokens <= 0:
             self._token_label.setText("")
@@ -1005,8 +1009,8 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
                 enabled = pm.is_component_enabled(name, comp)
                 row.set_checked_silent(enabled)
                 # token 占用：工具=每轮请求的 schema，智能体=注入系统提示词的列表
-                tokens, count = estimate_component_tokens(name, comp)
-                row.set_tokens(tokens, count)
+                tokens, count, visible_count = estimate_component_tokens(name, comp)
+                row.set_tokens(tokens, count, visible_count)
                 # 零工具插件（tools/ 只在加载期做副作用，如注入 PATH）不提供
                 # 整类开关：关掉会把副作用一起关掉。仅在组件本身启用时判定——
                 # 被关掉的组件本来就枚举不到工具，仍需保留开关让用户能打开。
@@ -1157,7 +1161,7 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
                 return  # 幂等（重建后的陈旧信号）
             pm.set_component_enabled(plugin_name, component, enabled)
             # 停用后该组件不再进 prompt，token 汇总要跟着变
-            tokens, _count = estimate_component_tokens(plugin_name, component)
+            tokens = estimate_component_tokens(plugin_name, component)[0]
             self._tokens += tokens if enabled else -tokens
             self._component_off += -1 if enabled else 1
             self._sig = self._signature()
@@ -1277,8 +1281,8 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
                 for comp, row in section._rows.items():
                     if not row.isVisible():
                         continue
-                    tokens, count = estimate_component_tokens(section.plugin_name, comp)
-                    row.set_tokens(tokens, count)
+                    tokens, count, visible_count = estimate_component_tokens(section.plugin_name, comp)
+                    row.set_tokens(tokens, count, visible_count)
                     row.set_side_effect_only(
                         comp == "tools" and pm.is_component_enabled(section.plugin_name, comp) and count == 0
                     )

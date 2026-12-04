@@ -220,67 +220,6 @@ _LAUNCH_SCHEMA = {
 }
 
 
-_REPLY_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "subagent_reply",
-        "description": (
-            "给一个已存在的子代理追加新任务（续聊）。它会带着之前的上下文继续，"
-            "适合「接着刚才的继续」「再补一项」。任务已在跑时请用 subagent_message 纠偏。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "thread_id": {"type": "string", "description": "子代理实例的 thread_id（派发时返回）。"},
-                "task": {"type": "string", "description": "要追加的完整任务说明。"},
-            },
-            "required": ["thread_id", "task"],
-        },
-    },
-}
-
-
-_MESSAGE_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "subagent_message",
-        "description": (
-            "给**正在运行**的子代理任务插一句话，它会在下一个安全步读取并调整方向。"
-            "不新开任务、不产生额外完成通知。任务已结束请改用 subagent_reply。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "thread_id": {"type": "string", "description": "子代理实例的 thread_id。"},
-                "message": {"type": "string", "description": "要传达的指令，必须针对同一个任务。"},
-                "task_id": {
-                    "type": "string",
-                    "description": "该实例当前正在跑的 task_id；不匹配会被拒绝。",
-                },
-            },
-            "required": ["thread_id", "message"],
-        },
-    },
-}
-
-
-_CLOSE_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "subagent_close",
-        "description": "关闭一个不再需要的子代理实例，释放可续聊槽位。内置子代理会立即停止运行。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "thread_id": {"type": "string", "description": "要关闭的实例 thread_id。"},
-                "reason": {"type": "string", "description": "关闭原因，会作为该实例的最终摘要保存。"},
-            },
-            "required": ["thread_id"],
-        },
-    },
-}
-
-
 _PAGE_LIMIT = 6
 _LIST_SCHEMA = {
     "type": "function",
@@ -341,29 +280,6 @@ def _list_impl(tool_ctx, query="", offset=0, limit=_PAGE_LIMIT):
     })
 
 
-def _control(tool_ctx, action, thread_id, message="", task_id=""):
-    manager = tool_ctx.get("sub_agent_manager")
-    if manager is None:
-        return ToolResult(False, error="子代理服务未就绪")
-    try:
-        result = manager.control_thread(tool_ctx.get("session_id"), action, thread_id, message=message, turn_id=task_id)
-    except (ValueError, RuntimeError) as exc:
-        return ToolResult(False, error=str(exc))
-    return ToolResult(True, content=result)
-
-
-def _reply_impl(tool_ctx, thread_id, task):
-    return _control(tool_ctx, "reply", thread_id, task)
-
-
-def _message_impl(tool_ctx, thread_id, message, task_id=""):
-    return _control(tool_ctx, "message", thread_id, message, task_id)
-
-
-def _close_impl(tool_ctx, thread_id, reason=""):
-    return _control(tool_ctx, "close", thread_id, reason)
-
-
 def register(registry):
     registry.register(
         "subagent", _LAUNCH_SCHEMA, impl=dispatch_task, danger="dangerous", icon="设置-subagent",
@@ -372,18 +288,10 @@ def register(registry):
         metadata={"subagent_task": True, "permission_task": True, "permission_task_agent": True,
                   "subagent_result_injector": _inject_subagent_result},
     )
-    for schema, impl, label, danger in (
-        (_LIST_SCHEMA, _list_impl, "查询子代理预设", "safe"),
-        (_REPLY_SCHEMA, _reply_impl, "续聊子代理", "dangerous"),
-        (_MESSAGE_SCHEMA, _message_impl, "子代理插话", "dangerous"),
-        (_CLOSE_SCHEMA, _close_impl, "关闭子代理", "dangerous"),
-    ):
-        name = schema["function"]["name"]
-        registry.register(name, schema, impl=impl, danger=danger, icon="设置-subagent",
-                          cn_name=label, description=label, group=GROUP_SUBAGENT,
-                          keep_in_content=name == "subagent_reply", metadata={"subagent_task": name == "subagent_reply",
-                              "superseded_by": "subagent_thread" if schema is not _LIST_SCHEMA else ""})
-
+    registry.register(
+        "subagent_list", _LIST_SCHEMA, impl=_list_impl, danger="safe", icon="设置-subagent",
+        cn_name="查询子代理预设", description="查询子代理预设", group=GROUP_SUBAGENT,
+    )
     registry.register(
         "subagent_status",
         _SUBAGENT_STATUS_SCHEMA,

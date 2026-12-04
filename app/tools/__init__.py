@@ -380,13 +380,15 @@ def get_builtin_tools_schema(agent_manager=None, builtin_tools=None, session_id:
     return result
 
 
-def compact_tool_schemas(schemas: List[Dict]) -> List[Dict]:
-    """仅在替代工具也通过本角色的权限过滤时，收起兼容入口。"""
+def compact_tool_schemas(schemas: List[Dict], *, is_subagent_call: bool = False) -> List[Dict]:
+    """投影本次调用的工具，替代工具可见时才收起兼容入口。"""
     visible = {schema["function"]["name"] for schema in schemas}
     hidden = {
         entry.name for entry in ToolRegistry.get_instance().list()
         if entry.metadata.get("superseded_by") in visible
     }
+    if not is_subagent_call and "send_parent" in visible:
+        hidden.add("send_parent")
     return [schema for schema in schemas if schema["function"]["name"] not in hidden] if hidden else schemas
 
 

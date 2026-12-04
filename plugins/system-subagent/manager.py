@@ -1130,7 +1130,7 @@ class SubAgentManager(QObject):
     def control_thread(
         self, session_id, action, thread_id, *, turn_id="", message="", question_id="", after=0, limit=50, timeout=0
     ):
-        if action in {"send", "reply", "message", "close"} and QCoreApplication.instance() and QThread.currentThread() != self.thread():
+        if action in {"send", "close"} and QCoreApplication.instance() and QThread.currentThread() != self.thread():
             # 与卡片的点击在同一线程依序解析最新轮次并派发，避免两次发送同时选中旧基线。
             launch = partial(self.control_thread, session_id, action, thread_id,
                              turn_id=turn_id, message=message, question_id=question_id)
@@ -1186,10 +1186,6 @@ class SubAgentManager(QObject):
                     turn_id=run_id if inherited else "",
                 ),
             }
-        if action == "reply":
-            if row["status"] in active:
-                raise ValueError("任务仍在运行，可用 subagent_message 插话")
-            action = "send"
         if inherited and action not in {"send", "fork"}:
             raise ValueError("这是从主对话继承的轮次，可用 send 或 fork 在当前分支继续")
         if inherited and row["status"] in active:
@@ -1205,10 +1201,6 @@ class SubAgentManager(QObject):
             return {"thread_id": thread_id, "closed": True}
         if closed and action != "fork":
             raise ValueError("子代理已关闭")
-        if action == "message":
-            if not message.strip() or not store.enqueue(run_id, message.strip()):
-                raise ValueError("需要运行中的任务和非空消息")
-            return {"thread_id": thread_id, "task_id": run_id, "queued": True}
         if question_id:
             if action != "send":
                 raise ValueError("只有 send 可以回答问题")

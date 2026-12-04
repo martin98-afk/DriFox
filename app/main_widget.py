@@ -29653,13 +29653,14 @@ class OpenAIChatToolWindow(ToolWindow):
         agent_perms = agent.permission if agent else {}
         denied_tools = {name for name, val in agent_perms.items() if val in ("deny", False)}
 
-        from app.tools import get_builtin_tools_schema
+        from app.tools import compact_tool_schemas, get_builtin_tools_schema
 
         all_tools = get_builtin_tools_schema(
             agent_manager=agent_manager,
             builtin_tools=self.backend.tool_executor._builtin_tools if self.backend.tool_executor else None,
         )
-        return [t for t in all_tools if t.get("function", {}).get("name", "") not in denied_tools]
+        allowed = [t for t in all_tools if t.get("function", {}).get("name", "") not in denied_tools]
+        return compact_tool_schemas(allowed)
 
     # ── 独占 UI 模式（插件运行期锁定会话操作）─────────────────
 
