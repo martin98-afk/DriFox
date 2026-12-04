@@ -5,11 +5,10 @@
 在【单进程内】反复执行「开 N 标签 → 采样 RSS/堆 → 删除全部/部分 → GC → 再采样」，
 用跨轮 RSS 斜率判定「删除后内存是否回落」，定位反复开关 tab 的残留泄漏。
 
-为何用真实平台而非 offscreen
----------------------------
-bench_session_leak.py 实测：offscreen 下 design_tokens._apply_tooltip_style 会 0xC0000005
-访问冲突；真实平台 QApplication + 手动 pump 事件（不 app.exec_ 阻塞）即可 headless 跑通，
-且不触发该崩溃。故本脚本【不设置】 QT_QPA_PLATFORM=offscreen。
+测试平台隔离
+------------
+基准统一使用 Qt offscreen 与手动事件泵。窗口对象仍按真实标签页链路构造，
+但不会显示到用户桌面，也不会接管系统焦点。
 
 运行
 ----

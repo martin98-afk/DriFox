@@ -20,6 +20,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from tests._desktop_isolation import isolate_desktop  # noqa: E402
+
+isolate_desktop()
+
 
 def run(rounds: int, card_count: int, native_delete: bool) -> None:
     isolation = tempfile.TemporaryDirectory(prefix="drifox_card_lifecycle_")

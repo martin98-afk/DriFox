@@ -18,6 +18,10 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from tests._desktop_isolation import isolate_desktop  # noqa: E402
+
+isolate_desktop()
+
 
 def run(model_count: int, baseline: bool):
     with tempfile.TemporaryDirectory(prefix="drifox_provider_lifecycle_") as isolation:

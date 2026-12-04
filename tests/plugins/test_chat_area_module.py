@@ -128,8 +128,9 @@ def test_session_bar_mounts_above_viewport_and_forwards_wheel(qapp):
 
     header.set_welcome_mode(True)
     qapp.processEvents()
-    assert header.isHidden()
-    assert area.geometry().top() == host._top_card_container.geometry().bottom() + 1
+    assert header.isVisible() and header.height() == header.WELCOME_BAND
+    assert not header.title_row.isVisible()
+    assert area.geometry().top() == header.geometry().bottom() + 1
     header.set_welcome_mode(False)
     qapp.processEvents()
     assert_stack_order()

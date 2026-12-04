@@ -1988,6 +1988,10 @@ class MessageCard(SimpleCardWidget):
             mode_key = payload.get("mode_key")
             if not mode_key or mode_key != self._welcome_mode:
                 return
+            # 插件 tab 数据刷新走增量：只换 #welcome-plugin-root，问候语与
+            # tab 栏不动（整页 set_content 会重建整张卡片 → 可见闪动/高度抖动）。
+            if self._refresh_welcome_plugin_incremental(self._welcome_mode):
+                return
             # 绕过 _on_welcome_mode_tab_clicked 的等值短路，强制重渲染当前 mode
             self.set_welcome_mode(self._welcome_mode)
 
@@ -2134,6 +2138,50 @@ class MessageCard(SimpleCardWidget):
             return True
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[_refresh_welcome_body_incremental] failed: {e}")
+            return False
+
+    def _refresh_welcome_plugin_incremental(self, mode: str) -> bool:
+        """插件 tab 数据刷新：只替换 #welcome-plugin-root 的 innerHTML。
+
+        整页 set_content 会重建问候语 / tab 栏 / WebEngine 内容，切换助手或
+        开关这类「同 tab 内数据变化」会看到一次明显闪动与高度抖动。这里锁定
+        一帧容器高度后原地替换，只重排插件自己的内容。
+
+        Returns:
+            True = 已提交增量替换；False = viewer 未就绪 / 不可见 / 非插件 tab，
+            调用方回退整页渲染。
+        """
+        try:
+            viewer = getattr(self, "viewer", None)
+        except RuntimeError:
+            return False
+        if viewer is None or not getattr(self, "_lazy_rendered", False):
+            return False
+        if isinstance(viewer, _EmptyWelcomeViewer):
+            return False
+        if not viewer.isVisible():
+            return False
+        plugin_html = _render_plugin_tab_html(mode, self._get_welcome_window_context())
+        if plugin_html is None:
+            return False
+        try:
+            page = viewer.page()
+            if page is None or not getattr(viewer, "_is_js_ready", False):
+                return False
+            payload = json.dumps(plugin_html).decode("utf-8")
+            # minHeight 锁一帧：innerHTML 清空瞬间容器塌陷会把滚动位置带偏，
+            # 下一帧解除（内容已按新高度排版）。
+            page.runJavaScript(
+                "var _r=document.getElementById('welcome-plugin-root');"
+                "if(_r){"
+                "var _h=_r.offsetHeight;_r.style.minHeight=_h+'px';"
+                f"_r.innerHTML={payload};"
+                "requestAnimationFrame(function(){_r.style.minHeight='';});"
+                "}"
+            )
+            return True
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[_refresh_welcome_plugin_incremental] failed: {e}")
             return False
 
     def _ensure_identity(self):
@@ -7087,29 +7135,40 @@ def _render_welcome_body(
     缓存占位内容会导致数据永远不显示（project-dashboard 踩坑）。
     插件如需缓存应在自己内部做（如 collector 数据缓存），主程序不越俎代庖。
     """
-    # 插件注册的欢迎 tab：render_func 返回 HTML 片段，走现有 markdown 管线
+    # 插件注册的欢迎 tab：render_func 返回 HTML 片段，走现有 markdown 管线。
+    # 外层 #welcome-plugin-root 是增量刷新的锚点：插件 tab 的数据刷新只换这层
+    # innerHTML，问候语与 tab 栏原地保留，避免整页重建的闪动。
+    plugin_html = _render_plugin_tab_html(mode, window_context)
+    if plugin_html is not None:
+        return f'<div id="welcome-plugin-root">{plugin_html}</div>'
+    return _render_sessions_body(recent_sessions, top_by_count, window_context)
+
+
+def _render_plugin_tab_html(mode: str, window_context: Optional[dict] = None) -> Optional[str]:
+    """插件 tab 的纯 HTML 片段（不含宿主包根）；非插件 mode 返回 None。
+
+    主题与窗口上下文在这里注入：插件 HTML 拿不到 Qt 主题，
+    prefers-color-scheme 又跟随 OS 而非 Qt 主题，必须由主程序传入。
+    """
     try:
         from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
         tab = UIPluginRegistry.get_instance().get_welcome_tabs().get(mode)
-        if tab is not None:
-            # 注入主题上下文：插件 HTML 拿不到 Qt 主题，必须由主程序传入。
-            # prefers-color-scheme 跟随 OS 而非 Qt 主题（theme_manager），
-            # 单独依赖它会导致 Qt 暗色 + OS 亮色时不生效。
-            try:
-                from app.utils.theme_manager import theme_manager
+        if tab is None:
+            return None
+        try:
+            from app.utils.theme_manager import theme_manager
 
-                is_dark = not theme_manager.is_light_theme()
-            except Exception:
-                is_dark = False
-            # 窗口上下文合并进插件 ctx（window_context 自带 is_dark，覆盖兜底值）
-            ctx = {"is_dark": is_dark}
-            if window_context:
-                ctx.update(window_context)
-            return tab.render_func(ctx) or ""
-    except Exception:
-        pass
-    return _render_sessions_body(recent_sessions, top_by_count, window_context)
+            is_dark = not theme_manager.is_light_theme()
+        except Exception:
+            is_dark = False
+        ctx = {"is_dark": is_dark}
+        if window_context:
+            ctx.update(window_context)
+        return tab.render_func(ctx) or ""
+    except Exception as e:
+        logger.warning(f"[_render_plugin_tab_html] 插件 tab 渲染失败 ({mode}): {e}")
+        return None
 
 
 _SESSION_ROWS = 3  # 双列网格行数（每分类显示 3×2 = 6 张）

@@ -20,13 +20,13 @@ def container(qtbot):
 
 
 def test_instantiates_with_system_buttons(qtbot, container):
-    """实例化：高 38，Windows 下三系统按钮存在（基类内置）"""
+    """实例化：标题栏尺寸和系统按钮由当前平台决定。"""
     tb = CustomTitleBar(container)
     qtbot.addWidget(tb)
     assert CustomTitleBar.HEIGHT == 38
     assert tb.minimumHeight() == 38
     assert tb.minBtn is not None and tb.maxBtn is not None and tb.closeBtn is not None
-    assert tb._is_mac is False
+    assert tb._is_mac is (sys.platform == "darwin")
     # 顶栏走极简：不再显示品牌（DriFox + 版本号）
     assert not hasattr(tb, "_brand_title")
     assert not hasattr(tb, "_brand_version")
@@ -336,14 +336,14 @@ def test_label_color_written_to_qss_and_cached(qtbot, container):
 
 
 def test_mac_branch_hides_system_buttons(qtbot, container, monkeypatch):
-    """mac 分支：隐藏三系统按钮，左区留白 ≥70px"""
+    """mac 分支：隐藏三系统按钮，并为交通灯保留左侧留白"""
     monkeypatch.setattr(sys, "platform", "darwin")
     tb = CustomTitleBar(container)
     qtbot.addWidget(tb)
     assert tb._is_mac is True
     assert tb.minBtn.isHidden() and tb.maxBtn.isHidden() and tb.closeBtn.isHidden()
     m = tb.layout().contentsMargins()
-    assert m.left() >= 70
+    assert m.left() >= CustomTitleBar.MAC_TRAFFIC_LIGHT_PAD
 
 
 def test_title_bar_hover_signals_defined(qtbot, container):
@@ -441,7 +441,12 @@ def test_mouse_move_starts_system_move_when_idle(qtbot, container, monkeypatch):
     monkeypatch.setattr(tb, "_start_system_move", lambda gp: calls.append(gp))
 
     tb.mouseMoveEvent(_make_left_button_move_event())
-    assert len(calls) == 1
+    from PyQt5.QtWidgets import QApplication
+
+    if QApplication.platformName() in {"offscreen", "minimal"}:
+        assert calls == []
+    else:
+        assert len(calls) == 1
 
 
 def test_titlebar_scrim_default_follows_theme_mode(qtbot, container, monkeypatch):

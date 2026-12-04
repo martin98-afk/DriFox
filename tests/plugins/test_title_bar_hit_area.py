@@ -125,15 +125,57 @@ def test_paint_matches_message_container_surface(host_widget, monkeypatch):
     assert rec.fills == []
 
 
-def test_welcome_mode_hides_row_and_releases_space(host_widget):
+def test_welcome_band_drags_window_and_double_click_max(host_widget, monkeypatch):
+    """欢迎态空白带：按住拖动发起系统移动，双击最大化；会话态不接管。"""
+    from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt
+    from PyQt5.QtGui import QMouseEvent
+    from PyQt5.QtWidgets import QApplication
+
+    bar = host_widget._session_bar
+    calls = []
+
+    class _FakeBar:
+        def _start_system_move(self, pos):
+            calls.append("move")
+
+        def _toggle_max_state(self):
+            calls.append("max")
+
+    monkeypatch.setattr(bar, "_owner_title_bar", lambda: _FakeBar())
+    bar.set_welcome_mode(True)
+    host_widget.layout().activate()
+
+    center = bar.rect().center()
+
+    def _send(kind, pos, buttons):
+        QApplication.sendEvent(
+            bar,
+            QMouseEvent(kind, QPointF(pos), QPointF(bar.mapToGlobal(pos)), Qt.LeftButton, buttons, Qt.NoModifier),
+        )
+
+    _send(QEvent.MouseButtonPress, center, Qt.LeftButton)
+    _send(QEvent.MouseMove, center + QPoint(40, 0), Qt.LeftButton)
+    assert calls == ["move"], "欢迎态空白带按住拖动必须发起窗口移动"
+
+    _send(QEvent.MouseButtonDblClick, center, Qt.LeftButton)
+    assert calls[-1] == "max", "欢迎态空白带双击必须最大化/还原"
+
+    bar.set_welcome_mode(False)
+    host_widget.layout().activate()
+    assert bar._welcome_band_drag() is None, "会话态标题条已有自身拖拽，不再由整条接管"
+
+
+def test_welcome_mode_shrinks_to_drag_band(host_widget):
     bar = host_widget._session_bar
     scroll = host_widget.chat_scroll_area
     top_before = scroll.geometry().top()
     bar.set_welcome_mode(True)
     host_widget.layout().activate()
-    assert not bar.isVisible()
-    assert scroll.geometry().top() < top_before, "欢迎页隐藏标题后，滚动区应上移收回空间"
+    assert bar.isVisible(), "欢迎态不能再整条隐藏：顶部空白拖拽带要能接住鼠标"
+    assert bar.height() == bar.WELCOME_BAND
+    assert not bar.title_row.isVisible()
+    assert scroll.geometry().top() < top_before, "欢迎页收起标题行后，滚动区应上移收回空间"
     bar.set_welcome_mode(False)
     host_widget.layout().activate()
-    assert bar.isVisible()
+    assert bar.isVisible() and bar.title_row.isVisible()
     assert scroll.geometry().top() == top_before

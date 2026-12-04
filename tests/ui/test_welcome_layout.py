@@ -89,7 +89,9 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
             ui_app["tm"].resize(1080, height)
             qtbot.waitUntil(lambda: card.geometry() == window.chat_layout.contentsRect())
             assert card.viewer.mapTo(window.chat_scroll_area, QPoint()).y() == 0
-            assert window._session_bar.isHidden()
+            session_bar = window._session_bar
+            assert session_bar.isVisible() and session_bar.height() == session_bar.WELCOME_BAND
+            assert not session_bar.title_row.isVisible()
             qtbot.waitUntil(lambda: card.viewer.height() >= card.height() - card._welcome_tab_host.height() - 32)
             assert card._welcome_tab_host.isVisible()
             assert card._welcome_tab_host.y() >= card._viewer_container.geometry().bottom()
@@ -124,7 +126,12 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
         assert not window._project_label.isVisible()
 
         window._create_new_session()
-        qtbot.waitUntil(lambda: tray.isVisible() and window._session_bar.isHidden(), timeout=10000)
+        qtbot.waitUntil(
+            lambda: tray.isVisible()
+            and window._session_bar.height() == window._session_bar.WELCOME_BAND
+            and not window._session_bar.title_row.isVisible(),
+            timeout=10000,
+        )
         if bar._is_mac:
             assert window._session_bar.title_row.parentWidget() is window._session_bar
     finally:

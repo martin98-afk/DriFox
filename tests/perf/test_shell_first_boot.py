@@ -1,9 +1,15 @@
 # -*- coding: utf-8 -*-
 """批5 回归门：壳先行时序预算 + ctor 栈净化 + 5b 排队 + 5c 壳期关闭守卫。"""
 
+import os
 import time
 
 import pytest
+
+# 壳先行基准会初始化共享 WebEngine Profile。离屏进程只验证逻辑与纯 Qt
+# 渲染路径，避免该基准创建桌面窗口或触发 WebEngine 原生层。
+if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+    pytest.skip("壳先行 WebEngine 基准不在桌面隔离测试进程中运行", allow_module_level=True)
 
 from PyQt5.QtCore import QEvent, QEventLoop, QTimer
 

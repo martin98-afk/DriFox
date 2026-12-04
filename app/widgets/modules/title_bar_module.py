@@ -57,6 +57,10 @@ class SessionBar(QWidget):
     #: 整体加高只加在底边留白上（2026-12-04「标题高度太窄」）。
     BOTTOM_PAD = 6
 
+    #: 欢迎页顶部空白拖拽带高度。欢迎卡不再贴标题栏：会话条在欢迎态收缩成
+    #: 这条空白带，按住拖动窗口、双击最大化，卡片从带子下沿开始。
+    WELCOME_BAND = 20
+
     def __init__(self, parent):
         super().__init__(parent)
         self.setObjectName("sessionBar")
@@ -69,6 +73,7 @@ class SessionBar(QWidget):
         self._mac_title_bar = None
         self._top_cards = None
         self._top_drag = None
+        self._drag_press = None
         self._base_color = QColor()
         self.title_row = QWidget(self)
         row_layout = QVBoxLayout(self)
@@ -79,6 +84,9 @@ class SessionBar(QWidget):
 
     def sizeHint(self):
         hint = self.title_row.sizeHint()
+        if self._welcome_active:
+            # 欢迎态只剩空白拖拽带：高度不随标题行内容变化
+            return QSize(hint.width(), self.WELCOME_BAND)
         return hint + QSize(0, self.BOTTOM_PAD)
 
     # ── 挂载 ──────────────────────────────────────────────
@@ -102,7 +110,7 @@ class SessionBar(QWidget):
                 self._top_cards.removeEventFilter(self)
             self._top_cards = top_cards
             top_cards.installEventFilter(self)
-        self.setVisible(not self._welcome_active)
+        self._apply_welcome_band(self._welcome_active)
         self.refresh_theme()
         self._sync_message_inset()
         self._sync_top_pad()
@@ -205,6 +213,56 @@ class SessionBar(QWidget):
         else:
             super().wheelEvent(event)
 
+    # ── 欢迎态拖拽带：按住移动窗口 / 双击最大化 ─────────────────
+
+    def _welcome_band_drag(self):
+        """欢迎态才有拖拽带；返回可以发起系统移动的标题栏。"""
+        if not self._welcome_active:
+            return None
+        bar = self._owner_title_bar()
+        if bar is None or not hasattr(bar, "_start_system_move"):
+            return None
+        return bar
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self._welcome_band_drag() is not None:
+            self._drag_press = event.globalPos()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        press = self._drag_press
+        if press is None:
+            super().mouseMoveEvent(event)
+            return
+        if not (event.buttons() & Qt.LeftButton):
+            self._drag_press = None
+            super().mouseMoveEvent(event)
+            return
+        pos = event.globalPos()
+        if (pos - press).manhattanLength() < QApplication.startDragDistance():
+            event.accept()
+            return
+        self._drag_press = None
+        bar = self._welcome_band_drag()
+        if bar is not None:
+            bar._start_system_move(pos)
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        self._drag_press = None
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        bar = self._welcome_band_drag()
+        if event.button() == Qt.LeftButton and bar is not None:
+            self._drag_press = None
+            bar._toggle_max_state()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
     @property
     def message_overlap(self) -> int:
         """标题条不覆盖消息区：阅读跳转不再需要垫偏移。"""
@@ -214,8 +272,21 @@ class SessionBar(QWidget):
 
     def set_welcome_mode(self, active: bool) -> None:
         self._welcome_active = active
-        self.setVisible(not active)
+        self._apply_welcome_band(active)
         self._sync_message_inset()
+
+    def _apply_welcome_band(self, active: bool) -> None:
+        """欢迎态：标题行收起，整条收缩为顶部空白拖拽带；会话态恢复整行。"""
+        self.title_row.setVisible(not active)
+        self._drag_press = None
+        if active:
+            self.setFixedHeight(self.WELCOME_BAND)
+        else:
+            # 16777215 = QWIDGETSIZE_MAX：清掉 setFixedHeight 留下的上下限
+            self.setMinimumHeight(0)
+            self.setMaximumHeight(16777215)
+        self.setVisible(True)
+        self.updateGeometry()
 
     def _sync_message_inset(self) -> None:
         """欢迎页让欢迎卡贴视口顶（顶留白归零），回到会话页恢复原基线。
