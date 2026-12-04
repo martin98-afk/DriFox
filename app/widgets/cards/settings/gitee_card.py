@@ -850,17 +850,39 @@ class GiteeAccountRow(QFrame):
         self._avatar_only = avatar_only
         self._settings_btn.setVisible(not avatar_only)
         self._name_label.setVisible(not avatar_only)
-        # 仅头像形态左右 margin 按 rail 宽对称，头像水平居中：mac 收起宽 52
-        # （头像 40 + 6×2），Windows 46（36 + 5×2）。
-        # ★ tab_panel 收起态主布局右缩 4px（补偿 #tabFrame 左侧 QSS margin），
-        #   可用宽按 rail - 4 算；否则 36 + 5×2 = 46 的行最小宽会超出 42 内容区。
         if avatar_only:
-            content_w = self._rail_wide() - 4
-            pad = max(3, (content_w - self._desired_avatar_size()) // 2)
-            self.layout().setContentsMargins(pad, 6, pad, 0)
+            self._fit_avatar_only()
         else:
             self.layout().setContentsMargins(6, 6, 6, 0)
-        self._avatar.set_size(self._desired_avatar_size())
+            self._avatar.set_size(self._desired_avatar_size())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # 收起态宽度随折叠动画变化：逐帧按实际行宽收头像，避免最后一帧溢出
+        if self._avatar_only:
+            self._fit_avatar_only()
+
+    def _fit_avatar_only(self):
+        """仅头像形态：按行实际宽收头像，保证头像完整落在可视区内。
+
+        不能按 rail 常量推算：mac 收起态主布局左右边距不对称（左 6 右 10，
+        抵消 #tabFrame 左侧 QSS margin），行宽只有 rail - 16。沿用 rail - 4
+        估出的 42px 头像会超出行的右边界，被父控件裁掉右边一角。
+        """
+        layout = self.layout()
+        if layout is None:
+            return
+        width = self.width() if self.width() > 1 else self._rail_wide() - 4
+        size = self._desired_avatar_size()
+        pad = max(0, (width - size) // 2)
+        margins = layout.contentsMargins()
+        if (margins.left(), margins.right()) != (pad, pad):
+            layout.setContentsMargins(pad, 6, pad, 0)
+        if self._avatar.width() != size:
+            self._avatar.set_size(size)
+            # 头像变小后行高 hint 跟着变，通知父布局立即重排（否则残留旧行高，
+            # 头像与底边之间多出一截空白）
+            self.updateGeometry()
 
     @staticmethod
     def _rail_wide() -> int:
@@ -870,19 +892,23 @@ class GiteeAccountRow(QFrame):
         return _COLLAPSED_PANEL_WIDTH
 
     def _desired_avatar_size(self) -> int:
-        """头像尺寸：展开态跟随字号档放大；折叠窄条按 rail 宽 clamp
+        """头像尺寸：展开态跟随字号档放大；折叠窄条按行实际宽 clamp
 
         真实头像可读性高，展开基准从 26 提到 32（用户要求）。
-        收起态留左右各 5px（mac 8px）呼吸区，上限 40。
+        收起态留左右各 3px 呼吸区，上限 40。
         """
         base = scale_font_size(32)
         if not self._avatar_only:
             return base
-        return min(scale_font_size(40), self._rail_wide() - 10)
+        width = self.width() if self.width() > 1 else self._rail_wide() - 4
+        return max(1, min(scale_font_size(40), width - 6))
 
     def refresh_style(self):
         """主题或字号变化后重建头像、尺寸和样式。"""
-        self._avatar.set_size(self._desired_avatar_size())
+        if self._avatar_only:
+            self._fit_avatar_only()
+        else:
+            self._avatar.set_size(self._desired_avatar_size())
         btn_size = scale_font_size(20)
         self._settings_btn.setFixedSize(btn_size, btn_size)
         self._settings_btn.setIconSize(QSize(scale_font_size(13), scale_font_size(13)))
