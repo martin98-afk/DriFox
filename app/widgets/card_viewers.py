@@ -7747,8 +7747,9 @@ class CodeWebViewer(QWebEngineView):
                 }}
                 // 鼠标点击不抢焦点：该 WebEngine 对鼠标点击也命中 :focus-visible，
                 // 开合后按钮会残留一圈高亮描边；键盘 Tab 聚焦路径保持不变。
+                // 图标是 SVG，命中判断走 _closestTag（SVGElement.closest 不可靠）。
                 document.addEventListener('mousedown', e => {{
-                    if (e.target.closest('.welcome-sessions-more')) e.preventDefault();
+                    if (_closestTag(e.target, 'welcome-sessions-more')) e.preventDefault();
                 }}, true);
                 document.addEventListener('keydown', e => {{
                     if (e.key !== 'Enter' && e.key !== ' ') return;
