@@ -4255,6 +4255,12 @@ class UIPluginRegistry:
                 )
             return False
 
+    def register_subagent_executor(self, plugin_name: str, kind: str, factory) -> bool:
+        """登记本 UI 插件拥有的子代理执行器，在组件卸载时自动摘除。"""
+        from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
+
+        return SubAgentExecutorRegistry.get_instance().register(kind, factory, plugin_name)
+
     def reload_plugin(self, plugin_name: str, plugin_path) -> bool:
         """重新加载插件 UI（先卸载后加载）"""
         return self.load_plugin(plugin_name, plugin_path)
@@ -4347,6 +4353,9 @@ class UIPluginRegistry:
                     unload_ui(self)
         except Exception as e:
             logger.warning(f"[UIPluginRegistry] unload_ui 回调失败 ({plugin_name}): {e}")
+        from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
+
+        SubAgentExecutorRegistry.get_instance().unregister_plugin(plugin_name)
         # 清理 content renderers
         self._content_renderers = {k: v for k, v in self._content_renderers.items() if v.plugin_name != plugin_name}
         # 清理 tag renderers

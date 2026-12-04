@@ -12,6 +12,6 @@ prompt_sections:
 ---
 
 <!-- section:create -->
-根据用户描述，用 subagent_create 保存可复用的子代理预设。按职责选择权限档，返回预设 ID 和派发示例。
+根据用户描述，用 subagent_create 保存可复用的子代理预设。按职责选择权限档，按预期任务难度填写 model_tier（top 顶级、high 高级、medium 中级、basic 基础）。返回预设 ID 和派发示例。
 
 $ARGUMENTS

@@ -22,6 +22,7 @@ from loguru import logger
 from PyQt5.QtCore import QCoreApplication, QObject, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
 
 from app.core.workers.subagent_worker import SubAgentExecutor
+from app.plugins.contracts.subagent import MODEL_TIERS
 from app.plugins.registries.subagent_executor_registry import create_executor
 from app.tools.result import ToolResult
 
@@ -359,6 +360,7 @@ class SubAgentManager(QObject):
         self._task_store: Optional[SubAgentTaskStore] = None
         self.thread_store = None
         self._model_config_for = None
+        self._plugin_config_read = None
         self._active_session_id = None
         self._current_session = None
         self._session_storage = None
@@ -515,6 +517,7 @@ class SubAgentManager(QObject):
             self._finished_tasks[task_id] = {
                 "result": "",
                 "error": error_msg,
+                "display_name": getattr(executor, "display_name", agent_name),
                 "agent_name": agent_name,
                 "task_description": task_description,
                 "session_id": task_session_id,
@@ -625,7 +628,8 @@ class SubAgentManager(QObject):
                 continue
             kind = event["kind"]
             title = {"final": "子代理任务完成", "report": "子代理进展", "question": "子代理提问"}[kind]
-            text = f"{title} [{event['agent']}] {event['prompt'][:160]} (thread_id={event['thread_id']}, turn_id={event['turn_id']})"
+            label = self._preset_label(event["agent"])
+            text = f"{title} [{label}] {event['prompt'][:160]} (thread_id={event['thread_id']}, turn_id={event['turn_id']})"
             if kind == "question":
                 text += f"。请用 subagent_thread(action=send, question_id={key}) 回答。"
             if event["terminal"]:
@@ -720,7 +724,8 @@ class SubAgentManager(QObject):
         if (not self.thread_store or not source_session) and (
             not source_session or self._active_session_id is None or self._active_session_id() == source_session
         ):
-            self._dispatch_result_injection(task_id, inject_body, success, agent_name, task_description)
+            label = getattr(executor, "display_name", "") or archived.get("display_name") or agent_name
+            self._dispatch_result_injection(task_id, inject_body, success, label, task_description)
 
         # 批次计数与全完成判定
         self._batch_completed += 1
@@ -753,11 +758,38 @@ class SubAgentManager(QObject):
             except Exception as exc:
                 receipt.set_exception(exc)
 
+    def _preset_label(self, agent_id):
+        lookup = getattr(self._agent_manager, "get_agent", None)
+        preset = lookup(agent_id) if agent_id and callable(lookup) else None
+        return getattr(preset, "display_name", "") or agent_id
+
     def list_profiles(self):
         return [
-            {"id": a.name, "description": a.description, "model": a.model or "", "executor": a.executor_kind()}
+            {
+                "id": a.name,
+                "display_name": a.display_name or a.name,
+                "description": a.description,
+                "model": a.model or "",
+                "model_tier": getattr(a, "model_tier", ""),
+                "executor": a.executor_kind(),
+            }
             for a in self._agent_manager.list_subagents()
         ]
+
+    def _model_query(self, agent, model: str, model_tier: str) -> str:
+        """返回本轮指定的模型查询；空值交给统一模型及当前会话的回退链。"""
+        if model_tier and model_tier not in MODEL_TIERS:
+            raise ValueError(f"未知任务档位 {model_tier}")
+        read = self._plugin_config_read
+        if read is not None:
+            if not read("tiered_models", False):
+                return ""
+            tier = model_tier or ("" if model else getattr(agent, "model_tier", ""))
+            if tier:
+                if tier not in MODEL_TIERS:
+                    raise ValueError(f"未知预设档位 {tier}")
+                return str(read(f"model_{tier}", "") or "").strip()
+        return model or getattr(agent, "model", "") or ""
 
     @_dispatch_on_manager_thread
     def execute_task(
@@ -779,6 +811,7 @@ class SubAgentManager(QObject):
         source_turn: str = "",
         thread_history: Optional[List[Dict]] = None,
         model: str = "",
+        model_tier: str = "",
     ) -> bool:
         """执行子智能体任务
 
@@ -850,21 +883,31 @@ class SubAgentManager(QObject):
                     on_error(error_msg)
                 return False
 
+            model_ref = ""
             spec = getattr(agent, "executor", None)
-            external = isinstance(spec, dict) and str(spec.get("kind") or "builtin").strip().lower() != "builtin"
+            kind = str(spec.get("kind") or "").strip().lower() if isinstance(spec, dict) else ""
+            external = kind not in ("", "builtin")
             if external:
                 # 外部进程自行管理凭据，工厂只收到模型选择。
                 llm_config = {"model": model or (llm_config or {}).get("model") or getattr(agent, "model", "") or ""}
             elif not isinstance(llm_config, dict):
-                selected = model or getattr(agent, "model", "")
+                selected = self._model_query(agent, model, model_tier)
                 if selected and selected != "inherit":
+                    model_ref = selected
                     llm_config = self._model_config_for(selected) if self._model_config_for else None
                     if not llm_config:
                         raise ValueError(f"找不到模型配置 {selected}")
                 else:
                     llm_config = self._get_llm_config()
+            else:
+                model_ref = model  # 续聊由调用方传入已经确认的完整模型引用
             if not llm_config:
                 raise ValueError("No LLM config available")
+            resolved_name = str(llm_config.get("模型名称") or llm_config.get("model") or "")
+            if not external and (provider := llm_config.get("config_id") or llm_config.get("display_name")):
+                model_ref = f"{provider}:{resolved_name}"
+            elif not model_ref or ":" not in model_ref:
+                model_ref = resolved_name
 
             # 如果启用共享上下文，将获取完整的上下文信息
             full_context = parent_context
@@ -911,6 +954,7 @@ class SubAgentManager(QObject):
             )
             # 在 executor 上存储 session_id，供后续回调使用
             executor._task_session_id = task_session_id
+            executor.display_name = getattr(agent, "display_name", "") or agent_name
 
             # 设置日志存储回调（用 lambda 默认参数在定义时锁定 session_id，避免闭包 late-binding）
             if self._task_store is not None:
@@ -961,7 +1005,7 @@ class SubAgentManager(QObject):
                     agent_name,
                     task_description,
                     str(cwd or ""),
-                    str(llm_config.get("模型名称") or llm_config.get("model") or ""),
+                    model_ref,
                 )
                 executor.thread_store = self.thread_store
                 executor.thread_history = thread_history
@@ -981,7 +1025,10 @@ class SubAgentManager(QObject):
 
             try:
                 executor.start()
-            except Exception:
+            except Exception as exc:
+                self._save_task_to_store(
+                    task_id, agent_name, task_description, "error", error=str(exc), session_id=task_session_id
+                )
                 self._running_tasks.pop(task_id, None)
                 self._batch_task_ids.discard(task_id)
                 self._batch_total -= 1
@@ -1231,9 +1278,10 @@ class SubAgentManager(QObject):
                     )
         agent = self._agent_manager.get_agent(row["agent"])
         external = bool(agent and getattr(agent, "executor", None) and agent.is_external())
-        config = {"model": row["model"]} if external else self._get_llm_config()
         model = row["model"]
-        if model and (config or {}).get("模型名称", (config or {}).get("model")) != model:
+        config = {"model": model} if external else self._get_llm_config()
+        current_model = (config or {}).get("模型名称") or (config or {}).get("model")
+        if not external and model and (":" in model or current_model != model):
             config = self._model_config_for(model) if self._model_config_for else None
             if not config:
                 raise ValueError(f"找不到子线程使用的模型配置 {model}")
@@ -1252,6 +1300,7 @@ class SubAgentManager(QObject):
             thread_history=history,
             session_id=session_id,
             llm_config=config,
+            model=model,
         )
         if not ok:
             raise ValueError((self._finished_tasks.get(new_id) or {}).get("error") or "轮次派发失败")
@@ -1307,6 +1356,7 @@ class SubAgentManager(QObject):
                         # _save_task_to_store 仍传全文（DB 全文优先，见下方调用）。
                         "result": _cap_text(result, _ARCHIVED_RESULT_MAX_CHARS, "归档结果"),
                         "error": error,
+                        "display_name": getattr(executor, "display_name", agent_name),
                         "agent_name": agent_name,
                         "task_description": task_description,
                         "session_id": task_session_id,
@@ -1368,6 +1418,7 @@ class SubAgentManager(QObject):
                     "result": "",
                     "error": error_msg,
                     "agent_name": agent_name,
+                    "display_name": getattr(executor, "display_name", agent_name),
                     "task_description": task_description,
                     "session_id": task_session_id,
                     "logs": logs,
@@ -1433,6 +1484,8 @@ class SubAgentManager(QObject):
             if not entry.get("error"):
                 entry["error"] = final_error
             entry.setdefault("agent_name", agent_name)
+            if summary and summary.get("display_name"):
+                entry["display_name"] = summary["display_name"]
             entry.setdefault("task_description", task_description)
             entry.setdefault("session_id", task_session_id)
             if logs:
@@ -1442,6 +1495,7 @@ class SubAgentManager(QObject):
                 # [H5-2] 同上：内存归档截 32KB，DB 全文无感
                 "result": _cap_text(result, _ARCHIVED_RESULT_MAX_CHARS, "归档结果"),
                 "error": final_error,
+                "display_name": (summary or {}).get("display_name") or agent_name,
                 "agent_name": agent_name,
                 "task_description": task_description,
                 "session_id": task_session_id,
@@ -1494,7 +1548,9 @@ class SubAgentManager(QObject):
                 # status=finished 即事实冻结，后续轮询不再触发归档全扫。
                 if db_task.get("status") == "finished":
                     self._archived_frozen.add(task_id)
-                summary = db_task.get("summary", {})
+                summary = dict(db_task.get("summary") or {})
+                if not summary.get("display_name"):
+                    summary["display_name"] = self._preset_label(db_task.get("agent_name") or summary.get("agent_name", ""))
                 turn = (
                     self.thread_store.find_turn(db_task.get("session_id", ""), task_id) if self.thread_store else None
                 )
@@ -1537,6 +1593,7 @@ class SubAgentManager(QObject):
                 "summary": {
                     "task_id": task_id,
                     "agent_name": task_info.get("agent_name", ""),
+                    "display_name": task_info.get("display_name") or self._preset_label(task_info.get("agent_name", "")),
                     "task_description": task_info.get("task_description", ""),
                     "result": task_info.get("result", ""),
                     "error": task_info.get("error", ""),
@@ -1561,6 +1618,8 @@ class SubAgentManager(QObject):
             row = self._task_store.latest_for_session(session_id)
             if row and row.get("task_id"):
                 summary = dict(row.get("summary") or {})
+                if not summary.get("display_name"):
+                    summary["display_name"] = self._preset_label(row.get("agent_name") or summary.get("agent_name", ""))
                 turn = self.thread_store.find_turn(session_id, row["task_id"]) if self.thread_store else None
                 status = turn["status"] if turn else row.get("status", "")
                 summary["status"] = status
@@ -1603,6 +1662,7 @@ class SubAgentManager(QObject):
                 "summary": {
                     "task_id": task_id,
                     "agent_name": info.get("agent_name", ""),
+                    "display_name": info.get("display_name") or self._preset_label(info.get("agent_name", "")),
                     "task_description": info.get("task_description", ""),
                     "result": info.get("result", ""),
                     "error": info.get("error", ""),
@@ -1853,6 +1913,8 @@ def create_manager(backend: Any, caps: Any = None) -> SubAgentManager:
         tool_executor=getattr(backend, "tool_executor", None),
         get_llm_config=_get_llm_config,
     )
+    if caps is not None and "plugin.config.read" in caps:
+        manager._plugin_config_read = caps["plugin.config.read"]
     if caps is not None and "model.config_for" in caps:
         manager._model_config_for = caps["model.config_for"]
     if callable(getattr(backend, "get_current_session", None)):

@@ -83,7 +83,7 @@ def _handle_show_panel(mw: Any, pool: Any) -> None:
         model_name = str(llm_cfg.get("模型名称", "") or llm_cfg.get("model", "") or "")
         panel.add_task(
             task_id,
-            getattr(executor, "agent_name", ""),
+            getattr(executor, "display_name", "") or getattr(executor, "agent_name", ""),
             getattr(executor, "task_description", ""),
             model_name=model_name,
         )

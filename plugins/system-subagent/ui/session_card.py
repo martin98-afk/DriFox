@@ -15,7 +15,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
-from PyQt5.QtCore import QTimer
+from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWebEngineWidgets import QWebEngineView
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QInputDialog, QLabel, QSizePolicy, QWidget
 from qfluentwidgets import ComboBox, LineEdit, PrimaryPushButton
@@ -279,7 +279,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._action.setCurrentIndex(0)
         self._message.clear()
         self._thread_feedback.hide()
-        self._agent_name = agent_name
+        self._agent_name = (summary or {}).get("display_name") or agent_name
         self._logs = logs
         self._summary = summary or {}
         self._logs_provider = logs_provider
@@ -287,7 +287,8 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._result_appended = bool(self._summary.get("result") or self._summary.get("error"))
 
         self._update_summary_bar()
-        self.set_title_text(f"{agent_name} — 会话日志")
+        self.title_label.setTextFormat(Qt.PlainText)
+        self.set_title_text(f"{self._agent_name} — 会话日志")
         self._render_logs()
 
         # ── 如果任务还在运行且提供了 logs_provider，启动定时轮询 ──
@@ -716,7 +717,7 @@ class SubAgentSessionCard(BaseSettingsCard):
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>{self._agent_name} - 会话日志</title>
+<title>{self._escape_html(self._agent_name)} - 会话日志</title>
 <style>
     :root {{
         --bg: {bg_color};

@@ -1,6 +1,7 @@
 """持久子线程的工具入口与 SQLite 恢复回归。"""
 
 import importlib.util
+import json
 from copy import deepcopy
 from pathlib import Path
 from threading import Event
@@ -244,10 +245,11 @@ def test_parent_chat_branch_follows_only_inherited_dispatch(manager, store, monk
     assert store.lookup("branch", local)["source_turn"] == sent.content["turn_id"]
 
 
-def test_mail_survives_session_switch_and_restart(store, manager, tmp_path):
+def test_mail_survives_session_switch_and_restart(store, manager, tmp_path, monkeypatch):
     from app.core.store.session_store import SessionStore
     from app.utils.db_manager import DatabaseManager
 
+    monkeypatch.setattr(SessionStore, "_instance", None)
     history = SessionStore(str(tmp_path)).session_repo
     start(store)
     assert store.finish_if_drained("first", "final answer")
@@ -421,6 +423,18 @@ def test_parent_tool_registration_and_worker_only_context(monkeypatch):
     from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
 
     tools.register(_PluginRegistryProxy(registry, "system-subagent"))
+    from app.tools import compact_tool_schemas
+
+    monkeypatch.setattr(ToolRegistry, "get_instance", lambda: registry)
+    full = registry.schemas()
+    visible = {s["function"]["name"] for s in compact_tool_schemas(full)}
+    assert visible == {"subagent", "subagent_status", "send_parent", "subagent_thread", "subagent_list"}
+    legacy = {"subagent_message", "subagent_close", "subagent_reply"}
+    restricted = [s for s in full if s["function"]["name"] in legacy]
+    assert compact_tool_schemas(restricted) == restricted
+    thread = registry.get("subagent_thread")
+    assert thread is not None
+    assert "close" in thread.schema["function"]["parameters"]["properties"]["action"]["enum"]
     sender = registry.get("send_parent")
     executor = ToolExecutor()
     assert not executor._execute_registered_tool(sender, {"message": "test"}, "parent")().success
@@ -576,7 +590,7 @@ def test_public_lifecycle_uses_current_turn_and_session(store, manager, monkeypa
     assert not tools._message_impl(ctx, thread, "late", thread).success
     assert tools._message_impl(ctx, thread, "steer", turn).success
     assert store.pending(turn)[0][0]["content"] == "steer"
-    assert tools._close_impl(ctx, thread, "done").success
+    assert tools._subagent_thread_impl(ctx, action="close", thread_id=thread, message="done").success
     store.finish(turn, "cancelled", "done")
     assert tools._close_impl(ctx, thread).success
     assert not tools._reply_impl(ctx, thread, "again").success
@@ -609,3 +623,177 @@ def test_external_executor_dispatch_without_local_model(store, manager, monkeypa
         reg.unregister_plugin("fixture")
     failure = tools.dispatch_task(ctx, "remote", "second")
     assert not failure.success and "acp" in failure.error
+
+
+def test_adapter_plugin_lifecycle_and_followup(store, manager, tmp_path, monkeypatch):
+    from app.core.conversation.agent import Agent
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
+
+    plugins = UIPluginRegistry()
+    registry = SubAgentExecutorRegistry()
+    monkeypatch.setattr(SubAgentExecutorRegistry, "get_instance", lambda: registry)
+    source = tmp_path / "ui" / "__init__.py"
+    source.parent.mkdir()
+    code = """from app.plugins.sdk import ExternalSubAgentExecutor
+
+class Remote(ExternalSubAgentExecutor):
+    def execute_turn(self, messages, model):
+        return f"{self.executor_spec['provider']}/{model}/{len(messages)}"
+
+def register_ui(registry):
+    registry.register_subagent_executor("fixture-adapter", "acp", Remote)
+"""
+    source.write_text(code, encoding="utf-8")
+    assert plugins.load_plugin("fixture-adapter", tmp_path)
+    try:
+        agent = Agent.from_dict({"name": "remote", "model": "demo", "executor": {"kind": "acp", "provider": "test"}})
+        manager._agent_manager.get_agent = lambda name: agent
+        manager._get_llm_config = lambda: pytest.fail("外部执行器读取了本地模型凭据")
+        monkeypatch.setattr(runtime.SubAgentExecutor, "start", runtime.SubAgentExecutor.run)
+        ctx = {"session_id": "session", "sub_agent_manager": manager}
+        launched = tools.dispatch_task(ctx, "remote", "first")
+        assert launched.success, launched.error
+        thread = launched.content["thread_id"]
+        assert store.messages(thread)[-1]["content"] == "test/demo/3"
+        follow = tools._reply_impl(ctx, thread, "second")
+        assert follow.success, follow.error
+        assert store.messages(follow.content["turn_id"])[-1]["content"] == "test/demo/5"
+        source.write_text(code.replace('"acp"', '"replacement"'), encoding="utf-8")
+        assert plugins.reload_plugin("fixture-adapter", tmp_path)
+        assert registry.kinds() == ["replacement"]
+        assert not tools.dispatch_task(ctx, "remote", "third").success
+    finally:
+        plugins.unload_plugin("fixture-adapter")
+    assert registry.kinds() == []
+
+
+def test_acp_stdio_echo_from_plugin(store, manager, monkeypatch, tmp_path):
+    pytest.importorskip("acp", reason="通过 uv run --with agent-client-protocol 安装可选协议测试依赖")
+    from app.core.conversation.agent import AgentManager
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+    demo = Path(__file__).parent / "e2e" / "acp-echo"
+    registry = UIPluginRegistry()
+    manifest = json.loads((demo / ".drifox-plugin/plugin.json").read_text(encoding="utf-8"))
+    assert manifest["components"]["ui"] and manifest["components"]["agents"]
+    assert registry.load_plugin(manifest["name"], demo)
+    try:
+        agent = AgentManager(str(demo / "agents")).get_agent("acp-echo")
+        assert agent is not None and agent.is_external()
+        manager._agent_manager.get_agent = lambda name: agent
+        manager._get_llm_config = lambda: pytest.fail("ACP 派发读取了本地凭据")
+        manager._tool_executor.get_workdir = lambda: str(tmp_path)
+        ref = {}
+        assert manager.execute_task("echo", "acp-echo", "你好", session_id="session", executor_ref=ref)
+        assert ref["executor"].wait(20000)
+        assert ref["executor"].execution_error is None
+        assert store.lookup("session", "echo")["status"] == "finished"
+        assert store.messages("echo")[-1]["content"] == "来自 ACP：## 子任务\n你好"
+    finally:
+        registry.unload_plugin("acp-echo")
+
+
+@pytest.mark.parametrize("tier", ["top", "high", "medium", "basic"])
+def test_tiered_dispatch_from_plugin_settings(manager, store, monkeypatch, tier):
+    from app.core.conversation.agent import Agent
+
+    settings = {"tiered_models": True, "subagent_model": "Common:shared", f"model_{tier}": f"Provider:{tier}"}
+    pool = {
+        "plugin.config.read": settings.get,
+        "model.config_for": lambda query: {"模型名称": query.split(":")[-1]},
+        "model.config": lambda: {"模型名称": "session-model"},
+    }
+    profile = Agent.from_dict({"name": "review", "model_tier": "high"})
+    manager._agent_manager.get_agent = lambda name: profile
+    backend = SimpleNamespace(agent_manager=manager._agent_manager, tool_executor=manager._tool_executor)
+    managed = runtime.create_manager(backend, caps=pool)
+    managed.thread_store = store
+    seen = []
+    worker = runtime.SubAgentExecutor
+    monkeypatch.setattr(worker, "start", worker.run)
+    def respond(self, *args):
+        seen.append(self.llm_config["模型名称"])
+        return "answer", [], ""
+    monkeypatch.setattr(worker, "_make_api_call", respond)
+    ctx = {"sub_agent_manager": managed, "session_id": "session"}
+    launch = tools.dispatch_task(ctx, "review", "task", model_tier=tier)
+    assert launch.success and seen[-1] == tier
+    settings["tiered_models"] = False
+    assert tools._reply_impl(ctx, launch.content["thread_id"], "continue").success and seen[-1] == tier
+    assert tools.dispatch_task(ctx, "review", "task", model_tier=tier).success and seen[-1] == "shared"
+    settings["tiered_models"] = True
+    settings["model_high"] = "Pro:complex"
+    assert tools.dispatch_task(ctx, "review", "task").success and seen[-1] == "complex"
+    settings["model_high"] = ""
+    assert tools.dispatch_task(ctx, "review", "task").success and seen[-1] == "shared"
+    settings["subagent_model"] = ""
+    assert tools.dispatch_task(ctx, "review", "task").success and seen[-1] == "session-model"
+    assert not tools.dispatch_task(ctx, "review", "task", model_tier="unknown").success
+
+
+def test_preset_discovery_searches_full_catalog_before_paging(manager):
+    from app.core.conversation.agent import Agent
+
+    agents = [
+        Agent.from_dict({"name": f"role-{i:03}", "description": "常规分析" * 80, "mode": "subagent"})
+        for i in range(40)
+    ]
+    agents[20] = Agent.from_dict({
+        "name": "role-020", "display_name": "故障审阅员", "description": "常规分析" * 80 + "罕见关键词"
+    })
+    manager._agent_manager.list_subagents = lambda: list(reversed(agents))
+    ctx = {"sub_agent_manager": manager}
+    first = tools.dispatch_task(ctx, agent="?").content
+    assert first["total"] == 40 and first["next_offset"] == len(first["items"])
+    ids = [p["id"] for p in first["items"]]
+    page = first
+    while page["next_offset"] is not None:
+        page = tools._list_impl(ctx, offset=page["next_offset"]).content
+        ids.extend(p["id"] for p in page["items"])
+    assert ids == [a.name for a in agents]
+    for query in ("  故障审阅员  ", "罕见关键词", "ROLE-020"):
+        result = tools._list_impl(ctx, query=query).content
+        assert result["total"] == 1 and result["next_offset"] is None
+        assert result["items"][0]["id"] == "role-020"
+        assert result["items"][0]["display_name"] == "故障审阅员"
+    assert tools._list_impl(ctx, query="没有此预设").content["total"] == 0
+    assert not tools._list_impl(ctx, offset=-1).success
+
+    from importlib import import_module
+    from app.core.context.pipeline import ContextPipeline
+    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+
+    tiers = ContextPolicyRegistry()
+    for name in ("tool_normalize", "tool_offload", "tool_shape", "tool_prune"):
+        import_module(f"plugins.system-context.context_tiers.{name}").register(tiers)
+    pipeline = ContextPipeline(tiers)
+
+    def project(payload):
+        msg = {"role": "tool", "name": "subagent_list", "tool_call_id": "list",
+               "content": json.dumps(payload, ensure_ascii=False)}
+        ingested = pipeline.ingest_tool_results([msg], {})
+        return pipeline.project_for_send(ingested, {}).messages[0]["content"]
+
+    assert "role-020" not in project(manager.list_profiles())
+    found = tools._list_impl(ctx, query="故障审阅员").content
+    assert json.loads(project(found)) == found
+
+
+def test_dispatch_name_snapshot_and_legacy_history(manager, monkeypatch):
+    preset = manager._agent_manager.get_agent("sa-42")
+    preset.display_name = "代码审阅员"
+    monkeypatch.setattr(runtime.SubAgentExecutor, "start", lambda self: None)
+    assert manager.execute_task("run", "sa-42", "审查代码", session_id="session")
+    executor = manager._running_tasks["run"]
+    assert executor.agent_name == "sa-42"
+    assert executor.get_summary()["display_name"] == "代码审阅员"
+    preset.display_name = "新名字"
+    manager.mark_task_finished("run", "done")
+    assert manager.get_task_logs("run")["summary"]["display_name"] == "代码审阅员"
+    assert manager.latest_task_for_session("session")["summary"]["display_name"] == "代码审阅员"
+    manager._task_store.save("old", "sa-42", "旧任务", session_id="old-session")
+    assert manager.get_task_logs("old")["summary"]["display_name"] == "新名字"
+    assert manager.latest_task_for_session("old-session")["summary"]["display_name"] == "新名字"
+    manager._agent_manager.get_agent = lambda name: None
+    assert manager.get_task_logs("old")["summary"]["display_name"] == "sa-42"

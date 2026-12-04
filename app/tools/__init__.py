@@ -380,6 +380,16 @@ def get_builtin_tools_schema(agent_manager=None, builtin_tools=None, session_id:
     return result
 
 
+def compact_tool_schemas(schemas: List[Dict]) -> List[Dict]:
+    """仅在替代工具也通过本角色的权限过滤时，收起兼容入口。"""
+    visible = {schema["function"]["name"] for schema in schemas}
+    hidden = {
+        entry.name for entry in ToolRegistry.get_instance().list()
+        if entry.metadata.get("superseded_by") in visible
+    }
+    return [schema for schema in schemas if schema["function"]["name"] not in hidden] if hidden else schemas
+
+
 def _shallow_clone_schemas(schemas: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """schema 两层浅克隆（O(n) 指针级）：新 list + 每项顶层 dict 克隆 + 其
     "function" 子 dict 克隆，parameters/description 等叶子共享。

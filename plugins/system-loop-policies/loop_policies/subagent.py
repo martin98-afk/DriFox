@@ -35,7 +35,7 @@ class SubagentLoopPolicy:
     def max_rounds(self, llm_config: Dict[str, Any]) -> Optional[int]:
         """默认 30 轮（与原硬编码 max_iterations=30 等价）；配置键可调"""
         try:
-            v = llm_config.get("子代理最大轮数") if llm_config else None
+            v = llm_config.get("子代理最大轮数", llm_config.get("子智能体最大轮数")) if llm_config else None
             return int(v) if v else DEFAULT_SUBAGENT_MAX_ROUNDS
         except (TypeError, ValueError):
             return DEFAULT_SUBAGENT_MAX_ROUNDS

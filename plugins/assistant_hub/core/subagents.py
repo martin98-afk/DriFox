@@ -23,13 +23,16 @@ import re
 import shutil
 import threading
 import uuid
-from dataclasses import dataclass, field
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import yaml
 from loguru import logger
+
+from app.plugins.contracts.subagent import MODEL_TIERS
 
 _ID_SAFE_RE = re.compile(r"[^a-z0-9_-]+")
 _AVATAR_EXTS = ("png", "jpg", "jpeg", "webp", "svg")
@@ -42,7 +45,7 @@ _PALETTE = [
 
 
 def _now_iso() -> str:
-    return datetime.now(UTC).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="microseconds")
 
 
 def _pick_color(seed: str) -> str:
@@ -93,6 +96,8 @@ class SubAgent:
     created_at: str = ""
     updated_at: str = ""
 
+    model_tier: str = ""
+
     # ── 序列化 ──
 
     def to_yaml(self) -> str:
@@ -105,6 +110,7 @@ class SubAgent:
             "avatar_path": self.avatar_path,
             "model": self.model,
             "thinking_level": self.thinking_level,
+            "model_tier": self.model_tier,
             "steps": self.steps,
             "permission": self.permission or {},
             "executor": self.executor or {},
@@ -130,10 +136,11 @@ class SubAgent:
             color=str(data.get("color") or "#7C3AED"),
             avatar_path=str(data.get("avatar_path") or ""),
             model=str(data.get("model") or ""),
+            model_tier=str(data.get("model_tier") or ""),
             thinking_level=str(data.get("thinking_level") or ""),
             steps=data.get("steps"),
             permission=data.get("permission") if isinstance(data.get("permission"), dict) else {},
-            executor=data.get("executor") if isinstance(data.get("executor"), dict) else None,
+            executor=(data.get("executor") or None) if isinstance(data.get("executor"), dict) else None,
             created_at=str(data.get("created_at") or ""),
             updated_at=str(data.get("updated_at") or ""),
         )
@@ -147,6 +154,9 @@ class SubAgent:
         id: Optional[str] = None,
         model: str = "",
         permission: Optional[Dict[str, Any]] = None,
+        steps: Optional[int] = None,
+        executor: Optional[Dict[str, Any]] = None,
+        model_tier: str = "",
     ) -> "SubAgent":
         sid = id or _safe_id(name)
         now = _now_iso()
@@ -158,6 +168,9 @@ class SubAgent:
             color=_pick_color(sid),
             model=model,
             permission=dict(permission or {}),
+            steps=steps,
+            executor=executor or None,
+            model_tier=model_tier,
             created_at=now,
             updated_at=now,
         )
@@ -171,8 +184,10 @@ class SubAgent:
         """
         return {
             "name": self.id,
+            "display_name": self.name,
             "description": self.description or self.name,
             "mode": "subagent",
+            "model_tier": self.model_tier,
             "permission": dict(self.permission or {}),
             "model": self.model or None,
             "steps": self.steps,
@@ -278,59 +293,103 @@ class SubAgentStore:
 
     # ── 读写 ──
 
-    def publish(self, sa):
-        from app.plugins.registries.contribution_registry import ContributionRegistry
-
+    def _definition(self, sa):
         definition = sa.to_agent_def()
         if sa.yuan != "none" and self.personas is not None:
             persona = self.personas().get(sa.yuan)
             if persona and persona.prompt:
                 definition["prompt"] = f"{sa.description}\n\n{persona.prompt}"
-        ContributionRegistry.get_instance().register_agent("assistant_hub", definition)
+        return definition
+
+    def publish(self, sa):
+        from app.plugins.registries.contribution_registry import ContributionRegistry
+
+        ContributionRegistry.get_instance().register_agent("assistant_hub", self._definition(sa))
 
     def get(self, sid: str) -> Optional[SubAgent]:
-        self._ensure_loaded()
-        return self._items.get(sid)
+        with self._io_lock:
+            self._ensure_loaded()
+            return deepcopy(self._items.get(sid))
 
     def find(self, ref: str) -> Optional[SubAgent]:
-        """按 id 或名字解析（id 优先，名字精确匹配）。"""
         ref = (ref or "").strip()
-        if not ref:
-            return None
-        got = self.get(ref)
-        if got is not None:
-            return got
-        for sa in self._items.values():
-            if sa.name == ref:
-                return sa
-        return None
+        with self._io_lock:
+            self._ensure_loaded()
+            match = self._items.get(ref) or next((sa for sa in self._items.values() if sa.name == ref), None)
+            return deepcopy(match)
 
     def list(self) -> List[SubAgent]:
-        self._ensure_loaded()
-        return sorted(self._items.values(), key=lambda s: (s.created_at, s.id))
-
-    def save(self, sa: SubAgent) -> SubAgent:
         with self._io_lock:
-            sa.updated_at = _now_iso()
-            d = self._dir(sa.id)
-            (d / "avatars").mkdir(parents=True, exist_ok=True)
+            self._ensure_loaded()
+            return deepcopy(sorted(self._items.values(), key=lambda s: (s.created_at, s.id)))
+
+    def save(self, sa: SubAgent, *, avatar: Optional[tuple[bytes, str]] = None) -> SubAgent:
+        from app.plugins.registries.contribution_registry import ContributionRegistry
+
+        with self._io_lock:
+            self._ensure_loaded()
+            if not sa.name.strip():
+                raise ValueError("名字必填")
+            if any({sa.name, sa.id} & {other.name, other.id} for other in self._items.values() if other.id != sa.id):
+                raise ValueError("子代理名字或 ID 已被使用")
+            if sa.model_tier and sa.model_tier not in MODEL_TIERS:
+                raise ValueError("未知模型档位")
+            if sa.steps is not None and (type(sa.steps) is not int or sa.steps < 1):
+                raise ValueError("最大轮数须为正整数")
+            sa = replace(sa, updated_at=_now_iso())
             target = self._yaml_path(sa.id)
+            avatar_dir = self._avatar_dir(sa.id)
+            staged = None
+            if avatar is not None:
+                data, ext = avatar
+                ext = ext.lower().lstrip(".")
+                if not data or ext not in _AVATAR_EXTS:
+                    raise ValueError("请选择支持的头像文件")
+                staged = avatar_dir / f"assistant-{uuid.uuid4().hex}.{ext}"
+                sa.avatar_path = f"avatars/{staged.name}"
+            definition = self._definition(sa)
+            avatar_dir.mkdir(parents=True, exist_ok=True)
             temp = target.with_suffix(".tmp")
-            temp.write_text(sa.to_yaml(), encoding="utf-8")
-            temp.replace(target)
-            self._items[sa.id] = sa
-            self.publish(sa)
+            previous = self._items.get(sa.id)
+            try:
+                if staged is not None and avatar is not None:
+                    staged.write_bytes(avatar[0])
+                temp.write_text(sa.to_yaml(), encoding="utf-8")
+                temp.replace(target)
+            except Exception:
+                temp.unlink(missing_ok=True)
+                if staged is not None:
+                    staged.unlink(missing_ok=True)
+                raise
+            self._items[sa.id] = deepcopy(sa)
+            ContributionRegistry.get_instance().register_agent("assistant_hub", definition)
+            if previous and previous.avatar_path and previous.avatar_path != sa.avatar_path:
+                try:
+                    (avatar_dir / Path(previous.avatar_path).name).unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning(f"[subagents] 清理旧头像失败: {exc}")
             return sa
 
-    def create(self, **kwargs) -> SubAgent:
+    def create(self, *, avatar=None, **kwargs) -> SubAgent:
+        if not str(kwargs.get("name") or "").strip():
+            raise ValueError("名字必填")
         sa = SubAgent.new(**kwargs)
         with self._io_lock:
-            if self.get(sa.id) is not None or self.find(sa.name):
+            if self.get(sa.id) is not None:
                 raise ValueError(f"子代理已存在: {sa.id}")
-            return self.save(sa)
+            return self.save(sa, avatar=avatar)
+
+    def update(self, original: SubAgent, *, avatar=None, **changes) -> SubAgent:
+        with self._io_lock:
+            if self.get(original.id) != original:
+                raise ValueError("子代理已被修改或删除，请刷新后重新编辑")
+            if "id" in changes:
+                raise ValueError("子代理 ID 无法更改")
+            return self.save(replace(original, **changes), avatar=avatar)
 
     def delete(self, sid: str) -> bool:
         with self._io_lock:
+            self._ensure_loaded()
             if sid not in self._items:
                 return False
             from app.plugins.registries.contribution_registry import ContributionRegistry
@@ -355,37 +414,16 @@ class SubAgentStore:
         sa = self.get(sid)
         if sa is None:
             return None
-        ext = (ext or "").lower().lstrip(".")
-        if ext not in _AVATAR_EXTS:
-            return None
-        d = self._avatar_dir(sid)
-        d.mkdir(parents=True, exist_ok=True)
-        for old in d.glob("assistant.*"):
-            try:
-                old.unlink()
-            except OSError:
-                pass
-        target = d / f"assistant.{ext}"
         try:
-            target.write_bytes(data)
-        except OSError as e:
-            logger.warning(f"[subagents] 写头像失败: {e}")
+            self.update(sa, avatar=(data, ext))
+        except (OSError, ValueError) as exc:
+            logger.warning(f"[subagents] 写头像失败: {exc}")
             return None
-        sa.avatar_path = f"avatars/{target.name}"
-        self.save(sa)
-        return target
+        return self.avatar_path(sid)
 
     def clear_avatar(self, sid: str) -> bool:
         sa = self.get(sid)
         if sa is None:
             return False
-        d = self._avatar_dir(sid)
-        if d.exists():
-            for old in d.glob("assistant.*"):
-                try:
-                    old.unlink()
-                except OSError:
-                    pass
-        sa.avatar_path = ""
-        self.save(sa)
+        self.update(sa, avatar_path="")
         return True

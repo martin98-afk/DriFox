@@ -259,7 +259,7 @@ class SubAgentHost(QObject):
         if executor is None:
             logger.warning(f"[system-subagent] 停止失败: 任务 {task_id} 不在运行中")
             return
-        agent_name = executor.agent_name
+        agent_name = getattr(executor, "display_name", "") or executor.agent_name
         description = getattr(executor, "task_description", "")
         manual_error = "用户已手动中止子代理"
         try:
@@ -319,7 +319,7 @@ class SubAgentHost(QObject):
         logs = data.get("logs", [])
         summary = data.get("summary", {})
         summary["status"] = data.get("status", "unknown")
-        summary["agent_name"] = agent_name
+        summary.setdefault("agent_name", data.get("agent_name") or agent_name)
         service = self._registry.get_service("subagent_session")
         if service is None:
             logger.warning(f"[system-subagent] 会话服务不可用，跳过进入会话 (task={task_id[:8]})")

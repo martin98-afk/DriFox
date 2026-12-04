@@ -128,7 +128,9 @@ def _seed_running_record(store, task_id="t1"):
 
 
 @pytest.fixture
-def store():
+def store(monkeypatch):
+    # 每个独立的假数据库复用 t1，归档索引必须与该库一同隔离。
+    monkeypatch.setattr(SubAgentManager, "_archived_frozen", set())
     return _FakeStore()
 
 

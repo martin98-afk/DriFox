@@ -169,7 +169,7 @@ class SubAgentRunBridge(QObject):
 
         self._tasks[task_id] = {
             "window_id": window_id,
-            "agent_name": agent_name,
+            "agent_name": getattr(executor, "display_name", "") or agent_name,
             "description": task_description,
             "model_name": model_name,
             "tool_count": 0,

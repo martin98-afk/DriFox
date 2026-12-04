@@ -209,6 +209,7 @@ class AgentTaskRow(QFrame):
 
         # Agent 名称标签
         self.agent_label = QLabel(f" {self.agent_name} ", self._header_widget)
+        self.agent_label.setTextFormat(Qt.PlainText)
         self.agent_label.setFont(get_unified_font(9))
         Colors.refresh()
         self.agent_label.setStyleSheet(

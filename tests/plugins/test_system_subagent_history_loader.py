@@ -95,6 +95,7 @@ def test_load_history_items_builds_rows(monkeypatch):
                 "task_description": "写代码",
                 "summary": {
                     "agent_name": "coder",
+                    "display_name": "代码审阅员",
                     "task_description": "写代码",
                     "tool_call_count": 4,
                     "elapsed_seconds": 90,
@@ -111,7 +112,7 @@ def test_load_history_items_builds_rows(monkeypatch):
     assert items == [
         {
             "task_id": "t1",
-            "agent_name": "coder",
+            "agent_name": "代码审阅员",
             "description": "写代码",
             "model_name": "gpt-4o",
             "tool_call_count": 4,

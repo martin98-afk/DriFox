@@ -39,14 +39,53 @@
         "ui.card.show"
     ],
     "config_schema": {
-        "title": "子代理默认模型",
+        "title": "子代理模型",
         "fields": [
             {
                 "key": "subagent_model",
-                "label": "默认模型",
+                "label": "统一模型",
                 "type": "model",
                 "default": "",
-                "description": "所有子代理任务共用的模型；留空跟随当前会话模型"
+                "description": "分级关闭或所选档位留空时使用；留空跟随当前会话模型"
+            },
+            {
+                "key": "tiered_models",
+                "label": "按任务难度分级",
+                "type": "bool",
+                "default": false,
+                "description": "启用后按创建预设或派发任务时选择的档位使用模型"
+            },
+            {
+                "key": "model_top",
+                "label": "顶级",
+                "type": "model",
+                "default": "",
+                "placeholder": "跟随统一模型",
+                "description": "跨系统设计、高风险决策"
+            },
+            {
+                "key": "model_high",
+                "label": "高级",
+                "type": "model",
+                "default": "",
+                "placeholder": "跟随统一模型",
+                "description": "复杂故障诊断、多模块改动"
+            },
+            {
+                "key": "model_medium",
+                "label": "中级",
+                "type": "model",
+                "default": "",
+                "placeholder": "跟随统一模型",
+                "description": "常规实现、分析与验证"
+            },
+            {
+                "key": "model_basic",
+                "label": "基础",
+                "type": "model",
+                "default": "",
+                "placeholder": "跟随统一模型",
+                "description": "摘要、提取、格式整理"
             }
         ]
     },

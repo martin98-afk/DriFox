@@ -2,6 +2,7 @@
 
 import sys
 
+from app.plugins.contracts.subagent import MODEL_TIERS, model_tier_parameter
 from app.plugins.sdk import ToolResult
 
 
@@ -27,9 +28,10 @@ _CREATE_SCHEMA = {
                     "type": "string",
                     "description": "人格 id（personas/<id>）。可用 none/butter/hanako/ming/viper/build，留空等于 none。",
                 },
+                "model_tier": model_tier_parameter(),
                 "model": {
                     "type": "string",
-                    "description": "模型，格式 provider/id（如 dashscope/qwen-max）。留空跟随插件设定的「子代理默认模型」。",
+                    "description": "模型名或 服务商:模型（如 dashscope:qwen-max）。留空跟随插件设定的「子代理默认模型」。",
                 },
                 "permission": {
                     "type": "string",
@@ -77,11 +79,9 @@ def _create_impl(tool_ctx, **kwargs) -> ToolResult:
             yuan=str(kwargs.get("persona") or "none").strip() or "none",
             model=str(kwargs.get("model") or "").strip(),
             permission=preset,
+            steps=kwargs.get("steps"),
+            model_tier=kwargs.get("model_tier") or "",
         )
-        steps = kwargs.get("steps")
-        if isinstance(steps, int) and steps > 0:
-            sa.steps = steps
-            store.save(sa)
     except Exception as e:
         return ToolResult(False, error=f"创建失败: {e}")
 
@@ -90,6 +90,7 @@ def _create_impl(tool_ctx, **kwargs) -> ToolResult:
         content=(
             f"已创建子代理 {sa.id}（{sa.name}）。\n"
             f"- 人格：{sa.yuan}\n"
+            f"- 模型档位：{MODEL_TIERS.get(sa.model_tier, '默认')}\n"
             f"- 模型：{sa.model or '跟随子代理默认模型'}\n"
             f"- 描述：{sa.description}\n"
             "用 subagent(agent=\"" + sa.id + "\", task=\"...\") 派发任务；"

@@ -124,7 +124,7 @@ def _task_item(manager: Any, task_id: str) -> Optional[Dict[str, Any]]:
         return None
     return {
         "task_id": task_id,
-        "agent_name": str(summary.get("agent_name") or data.get("agent_name") or ""),
+        "agent_name": str(summary.get("display_name") or summary.get("agent_name") or data.get("agent_name") or ""),
         "description": str(summary.get("task_description") or data.get("task_description") or ""),
         "model_name": str(summary.get("model_name") or ""),
         "tool_call_count": int(summary.get("tool_call_count") or 0),

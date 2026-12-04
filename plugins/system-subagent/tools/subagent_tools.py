@@ -6,6 +6,7 @@ import uuid
 import orjson
 from loguru import logger
 
+from app.plugins.contracts.subagent import model_tier_parameter
 from app.plugins.sdk import ToolResult
 from app.plugins.sdk import make_summarize_from_preview
 
@@ -43,7 +44,10 @@ _SUBAGENT_STATUS_SCHEMA = {
 # ============================================================
 
 
-def dispatch_task(tool_ctx, agent: str = "build", task: str = "", *, context: str = "", share_context: bool = False, model: str = "") -> ToolResult:
+def dispatch_task(
+    tool_ctx, agent: str = "build", task: str = "", *, context: str = "", share_context: bool = False,
+    model: str = "", model_tier: str = "",
+) -> ToolResult:
     manager = tool_ctx.get("sub_agent_manager")
     if not manager:
         return ToolResult(False, error="子代理管理器未初始化")
@@ -61,6 +65,7 @@ def dispatch_task(tool_ctx, agent: str = "build", task: str = "", *, context: st
         agent_name=agent,
         task_description=body,
         model=model,
+        model_tier=model_tier,
         parent_context="",
         on_finished=None,
         on_error=None,
@@ -189,9 +194,8 @@ _LAUNCH_SCHEMA = {
         "description": (
             "派发任务给子代理，立即返回 task_id 与 thread_id，任务在后台跑，结果稍后自动回到当前对话。\n"
             "子代理看不到当前对话：task 里必须写全背景、目标、约束、期望产出；大段资料放 context。\n"
-            "可随时用 subagent_status 查进度、subagent_reply 追加任务、subagent_message 纠偏、"
-            "subagent_close 关闭。\n"
-            "用 subagent_list 按需查询可选预设。多个独立任务要并行时，分多次调用本工具。"
+            "可用 subagent_status 查进度，subagent_thread 的 send 追加或纠偏、close 关闭。\n"
+            "用 subagent_list(query=名称或职责) 搜索完整预设目录。多个独立任务要并行时，分多次调用本工具。"
         ),
         "parameters": {
             "type": "object",
@@ -199,10 +203,11 @@ _LAUNCH_SCHEMA = {
                 "task": {"type": "string", "description": "完整任务说明，子代理只看得到这里写的内容。"},
                 "agent": {
                     "type": "string",
-                    "description": "目标预设 ID。传 \"?\" 列出全部可选。留空用 build。",
+                    "description": "目标预设 ID。传 \"?\" 浏览预设首页。留空用 build。",
                 },
                 "context": {"type": "string", "description": "补充上下文（可选）：路径、结论、约束等。"},
-                "model": {"type": "string", "description": "覆盖本次模型（provider/id），留空用子代理自身配置。"},
+                "model_tier": model_tier_parameter(),
+                "model": {"type": "string", "description": "分级模式下可指定 服务商:模型，外部代理可指定插件模型 ID。"},
                 "share_context": {
                     "type": "boolean",
                     "description": "是否把主对话历史摘要共享给子代理（默认 false）。",
@@ -276,18 +281,64 @@ _CLOSE_SCHEMA = {
 }
 
 
+_PAGE_LIMIT = 6
 _LIST_SCHEMA = {
     "type": "function",
-    "function": {"name": "subagent_list", "description": "查询当前可用于派发的预设 ID、职责与执行器。",
-                 "parameters": {"type": "object", "properties": {}}},
+    "function": {
+        "name": "subagent_list",
+        "description": "从完整预设目录搜索 ID、显示名和职责，返回可派发的 ID。已知名称时直接传 query。"
+                       "浏览时沿 next_offset 翻页，total 表示全库匹配数。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "名称、ID 或职责关键词；省略可浏览目录。"},
+                "offset": {"type": "integer", "minimum": 0, "description": "上一页的 next_offset，沿用同一 query。"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": _PAGE_LIMIT},
+            },
+        },
+    },
 }
 
 
-def _list_impl(tool_ctx):
+def _list_impl(tool_ctx, query="", offset=0, limit=_PAGE_LIMIT):
     manager = tool_ctx.get("sub_agent_manager")
     if manager is None:
         return ToolResult(False, error="子代理服务未就绪")
-    return ToolResult(True, content=manager.list_profiles())
+    if not isinstance(query, str) or type(offset) is not int or offset < 0:
+        return ToolResult(False, error="query 须为文本，offset 须为非负整数")
+    if type(limit) is not int or not 1 <= limit <= _PAGE_LIMIT:
+        return ToolResult(False, error=f"limit 须为 1 到 {_PAGE_LIMIT} 的整数")
+
+    term = query.strip().casefold()
+    matches = []
+    for row in manager.list_profiles():
+        identity = row["id"].casefold()
+        label = row["display_name"].casefold()
+        if term in (identity, label):
+            rank = 0
+        elif term in identity or term in label:
+            rank = 1
+        elif term in (row["description"] or "").casefold():
+            rank = 2
+        else:
+            continue
+        matches.append((rank, identity, row["id"], row))
+    matches.sort(key=lambda entry: entry[:3])
+
+    items = []
+    for _, _, _, row in matches[offset : offset + limit]:
+        item = {key: value for key, value in row.items() if value}
+        if item.get("display_name") == item["id"]:
+            item.pop("display_name")
+        description = row["description"] or ""
+        item["description"] = description if len(description) <= 100 else description[:99] + "…"
+        items.append(item)
+    end = offset + len(items)
+    return ToolResult(True, content={
+        "total": len(matches),
+        "next_offset": end if end < len(matches) else None,
+        "items": items,
+    })
 
 
 def _control(tool_ctx, action, thread_id, message="", task_id=""):
@@ -330,7 +381,8 @@ def register(registry):
         name = schema["function"]["name"]
         registry.register(name, schema, impl=impl, danger=danger, icon="设置-subagent",
                           cn_name=label, description=label, group=GROUP_SUBAGENT,
-                          keep_in_content=name == "subagent_reply", metadata={"subagent_task": name == "subagent_reply"})
+                          keep_in_content=name == "subagent_reply", metadata={"subagent_task": name == "subagent_reply",
+                              "superseded_by": "subagent_thread" if schema is not _LIST_SCHEMA else ""})
 
     registry.register(
         "subagent_status",
@@ -381,7 +433,7 @@ def register(registry):
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["status", "history", "wait", "send", "pause", "resume", "stop", "retry", "fork"],
+                            "enum": ["status", "history", "wait", "send", "pause", "resume", "stop", "retry", "fork", "close"],
                         },
                         "thread_id": {"type": "string", "description": "除多线程 wait 外必填"},
                         "thread_ids": {
@@ -391,7 +443,7 @@ def register(registry):
                         },
                         "question_id": {"type": "string", "description": "send 回答指定问题时传入该问题的 event_id"},
                         "turn_id": {"type": "string", "description": "普通 send 跟随线程最新轮次。答复指定问题或从历史轮次 fork 时可指定原 turn_id。"},
-                        "message": {"type": "string", "description": "追问或分叉时的任务"},
+                        "message": {"type": "string", "description": "send 用于追问或运行中插话，fork 填分支任务，close 可填关闭原因"},
                         "after": {"type": "integer", "description": "history 上一页末尾的 seq"},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 200},
                         "timeout": {"type": "integer", "description": "wait 最多等待的秒数", "maximum": 10},

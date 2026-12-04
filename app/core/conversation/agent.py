@@ -15,7 +15,7 @@ from loguru import logger
 
 from app.core.commands.builtin_commands import _generate_tool_restriction_text
 from app.core.hooks.hook_manager import HookManager
-from app.tools import get_builtin_tools_schema
+from app.tools import compact_tool_schemas, get_builtin_tools_schema
 from app.tools.tool_name_mapper import ToolNameMapper
 
 # 文件级 mtime 缓存：{插件名/目录: {文件路径: (mtime, Agent)}}
@@ -101,6 +101,9 @@ class Agent:
     # 头像相对路径（插件 agents/_avatars/ 下），子代理实体 UI 用；None 表示用色块
     avatar: Optional[str] = None
 
+    model_tier: str = ""
+    display_name: str = ""
+
     def is_model_inherit(self) -> bool:
         """是否继承主智能体模型配置（已弃用：子智能体统一继承主智能体模型）"""
         return True
@@ -125,6 +128,8 @@ class Agent:
             temperature=data.get("temperature"),
             steps=data.get("steps"),
             model=data.get("model"),
+            model_tier=str(data.get("model_tier") or ""),
+            display_name=str(data.get("display_name") or ""),
             hidden=data.get("hidden"),
             task_permissions=data.get("task_permissions", {}),
             color=data.get("color"),
@@ -153,6 +158,10 @@ class Agent:
             result["steps"] = self.steps
         if self.model:
             result["model"] = self.model
+        if self.display_name:
+            result["display_name"] = self.display_name
+        if self.model_tier:
+            result["model_tier"] = self.model_tier
         if self.hidden is True:
             result["hidden"] = True
         if self.task_permissions:
@@ -1046,7 +1055,7 @@ class AgentManager:
                 continue
             filtered_tools.append(tool)
 
-        return filtered_tools
+        return compact_tool_schemas(filtered_tools)
 
     def get_agent_system_prompt(
         self,

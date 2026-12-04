@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -28,6 +29,7 @@ from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QPixmap
 from PyQt5.QtWidgets import (
     QFileDialog,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -37,6 +39,8 @@ from PyQt5.QtWidgets import (
 )
 from qfluentwidgets import BodyLabel, ComboBox, InfoBar, InfoBarPosition, LineEdit, MaskDialogBase
 
+from app.plugins.contracts.subagent import MODEL_TIERS
+from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
 from app.plugins.sdk import Colors, font_size_css, get_font_family_css
 
 from .overlays import _dialog_btn
@@ -173,7 +177,9 @@ class _Row(QFrame):
         meta_bits = [f"人格 {sa.yuan}"]
         if sa.model:
             meta_bits.append(f"模型 {sa.model}")
-        if sa.executor:
+        if sa.model_tier and (sa.executor or {}).get("kind", "builtin") == "builtin":
+            meta_bits.append(f"任务档位 {MODEL_TIERS.get(sa.model_tier, sa.model_tier)}")
+        if sa.executor and sa.executor.get("kind", "builtin") != "builtin":
             meta_bits.append(f"外部执行器 {sa.executor.get('kind', '')}")
         meta = QLabel(" · ".join(meta_bits))
         meta.setStyleSheet(
@@ -260,15 +266,18 @@ class _Editor(MaskDialogBase):
             font=f"{get_font_family_css()} {font_size_css(13)}",
         )
 
-        def _field(label: str, control: QWidget) -> QWidget:
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        v.addLayout(form)
+
+        def _field(label: str, control: QWidget) -> QLabel:
             lab = QLabel(label, self.widget)
             lab.setStyleSheet(
                 f"color: {Colors.TEXT_PRIMARY}; background: transparent; border: none;"
                 f"{get_font_family_css()} {font_size_css(12)};"
             )
-            v.addWidget(lab)
-            v.addWidget(control)
-            return control
+            form.addRow(lab, control)
+            return lab
 
         self.ed_name = LineEdit(self.widget)
         self.ed_name.setText(existing.name if existing else "")
@@ -286,19 +295,63 @@ class _Editor(MaskDialogBase):
 
         self.cb_persona = ComboBox(self.widget)
         self.cb_persona.addItems(_persona_choices())
-        if existing:
-            idx = self.cb_persona.findText(existing.yuan)
-            if idx >= 0:
-                self.cb_persona.setCurrentIndex(idx)
+        persona = existing.yuan if existing else "none"
+        if self.cb_persona.findText(persona) < 0:
+            self.cb_persona.addItem(persona)
+        self.cb_persona.setCurrentIndex(self.cb_persona.findText(persona))
         self.cb_persona.setFixedHeight(32)
         _field("人格", self.cb_persona)
 
+        spec = (existing.executor or {}) if existing else {}
+        kind = str(spec.get("kind") or "builtin").strip().lower() or "builtin"
+        self.cb_executor = ComboBox(self.widget)
+        self.cb_executor.addItem("内置模型", userData="builtin")
+        for registered in SubAgentExecutorRegistry.get_instance().kinds():
+            self.cb_executor.addItem(registered, userData=registered)
+        if self.cb_executor.findData(kind) < 0:
+            self.cb_executor.addItem(f"{kind}（插件未启用）", userData=kind)
+        self.cb_executor.setCurrentIndex(self.cb_executor.findData(kind))
+        self.cb_executor.setToolTip("启用外部执行器插件后，可在这里选择。")
+        _field("执行器", self.cb_executor)
+
+        self.ed_options = LineEdit(self.widget)
+        self.ed_options.setStyleSheet(input_qss)
+        self.ed_options.setPlaceholderText('例如 {"provider": "demo"}')
+        options_label = _field("插件参数 (JSON)", self.ed_options)
+        self.cb_tier = ComboBox(self.widget)
+        self.cb_tier.addItem("使用默认设置", userData="")
+        for tier, label in MODEL_TIERS.items():
+            self.cb_tier.addItem(label, userData=tier)
+        if existing and existing.model_tier:
+            self.cb_tier.setCurrentIndex(self.cb_tier.findData(existing.model_tier))
+        tier_label = _field("任务档位", self.cb_tier)
+        self.cb_tier.setToolTip("开启子代理模型分级后生效，单次派发可以覆盖。")
+
+        options = {k: v for k, v in spec.items() if k != "kind"}
+
+        def select_executor():
+            selected = self.cb_executor.currentData()
+            self.ed_options.setVisible(selected != "builtin")
+            options_label.setVisible(selected != "builtin")
+            self.cb_tier.setVisible(selected == "builtin")
+            tier_label.setVisible(selected == "builtin")
+            self.ed_options.setText(json.dumps(options, ensure_ascii=False) if selected == kind and options else "")
+
+        self.cb_executor.currentIndexChanged.connect(select_executor)
+        select_executor()
+
         self.ed_model = LineEdit(self.widget)
         self.ed_model.setText(existing.model if existing else "")
-        self.ed_model.setPlaceholderText("模型 provider/id，留空跟随「子代理默认模型」设置")
+        self.ed_model.setPlaceholderText("内置填 服务商:模型，外部填插件支持的模型 ID")
         self.ed_model.setFixedHeight(34)
         self.ed_model.setStyleSheet(input_qss)
         _field("模型", self.ed_model)
+
+        self.ed_steps = LineEdit(self.widget)
+        self.ed_steps.setStyleSheet(input_qss)
+        self.ed_steps.setPlaceholderText("留空使用执行策略默认值")
+        self.ed_steps.setText(str(existing.steps) if existing and existing.steps is not None else "")
+        _field("最大轮数", self.ed_steps)
 
         self.cb_perm = ComboBox(self.widget)
         for key, label in _PERMISSION_LABELS:
@@ -309,6 +362,9 @@ class _Editor(MaskDialogBase):
                 if preset == (existing.permission or {}):
                     self.cb_perm.setCurrentIndex(i)
                     break
+            else:
+                self.cb_perm.addItem("保留自定义规则", userData="custom")
+                self.cb_perm.setCurrentIndex(self.cb_perm.count() - 1)
         self.cb_perm.setFixedHeight(32)
         _field("权限", self.cb_perm)
 
@@ -365,7 +421,6 @@ class _Editor(MaskDialogBase):
         self.widget.setFixedWidth(460)
         self.widget.ensurePolished()
         self.widget.adjustSize()
-        self.widget.setFixedHeight(self.widget.sizeHint().height() + 24)
         self._hBoxLayout.addWidget(self.widget, 0, Qt.AlignCenter)
 
     def _pick_avatar(self) -> None:
@@ -395,31 +450,40 @@ class _Editor(MaskDialogBase):
         self._show_error("")
 
         preset_key = self.cb_perm.currentData()
-        permission = dict(self._core.PERMISSION_PRESETS.get(preset_key) or {})
-
+        permission = (
+            self._existing.permission
+            if self._existing is not None and preset_key == "custom"
+            else self._core.PERMISSION_PRESETS[preset_key]
+        )
         try:
+            kind = self.cb_executor.currentData()
+            executor = None
+            if kind != "builtin":
+                options = json.loads(self.ed_options.text().strip() or "{}")
+                if not isinstance(options, dict) or "kind" in options:
+                    raise ValueError("插件参数须为 JSON 对象，执行器类型请在上方选择")
+                executor = {"kind": kind, **options}
+            steps = self.ed_steps.text().strip()
+            if steps and (not steps.isdecimal() or int(steps) < 1):
+                raise ValueError("最大轮数须为正整数")
+            fields = dict(
+                name=name,
+                description=desc,
+                yuan=self.cb_persona.currentText(),
+                model=self.ed_model.text().strip(),
+                permission=permission,
+                steps=int(steps) if steps else None,
+                executor=executor,
+                model_tier=self.cb_tier.currentData() or "",
+                avatar=(self._avatar_bytes, self._avatar_ext) if self._avatar_bytes is not None else None,
+            )
             if self._existing is None:
-                sa = self._store.create(
-                    name=name,
-                    description=desc,
-                    yuan=self.cb_persona.currentText(),
-                    model=self.ed_model.text().strip(),
-                    permission=permission,
-                )
+                self._store.create(**fields)
             else:
-                sa = self._existing
-                sa.name = name
-                sa.description = desc
-                sa.yuan = self.cb_persona.currentText()
-                sa.model = self.ed_model.text().strip()
-                sa.permission = permission
-                self._store.save(sa)
+                self._store.update(self._existing, **fields)
         except Exception as e:
             self._show_error(f"保存失败：{e}")
             return
-
-        if self._avatar_bytes and self._avatar_ext:
-            self._store.save_avatar_bytes(sa.id, self._avatar_bytes, self._avatar_ext)
 
         self.saved.emit()
         self.accept()
@@ -550,7 +614,10 @@ class SubAgentPage(QWidget):
         if not self._confirm(f"删除子代理「{sa.name or sa.id}」？\n目录会一并删除，无法恢复。"):
             return
         try:
-            store.delete(sid)
+            if not store.delete(sid):
+                _toast(self, "该子代理已删除", ok=False)
+                self.reload()
+                return
         except OSError as exc:
             _toast(self, f"删除失败：{exc}", ok=False)
             return

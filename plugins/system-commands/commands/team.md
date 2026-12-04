@@ -105,6 +105,8 @@ mkdir -p ~/.drifox/plugins/user-custom/agents/
 <!-- section:create -->
 ## 任务：创建 DriFox 团队模板
 
+查找指定角色时，用 `subagent_list(query="<角色 ID 或显示名>")` 搜索整个目录。命中时使用返回的 `id`；浏览时按 `next_offset` 翻页。首页未列出的角色仍可能存在，判断缺失前应按名称查询，必要时换职责关键词。
+
 请根据以下描述，创建一个新的团队模板 yaml 文件。如果所需的角色不在 subagent_list 查询结果 中，**允许在 user-custom/agents/ 下新建智能体**（详见下方 A-F 规则与上方「子代理创建规范」）。
 
 ### 用户需求描述

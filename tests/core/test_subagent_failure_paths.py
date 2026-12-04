@@ -105,14 +105,10 @@ def test_stream_read_timeout_retries_and_closes(monkeypatch):
 
     monkeypatch.setattr(retry_helper.time, "sleep", lambda s: None)
 
-    registry = TransportRegistry.get_instance()
     transport = _FlakyTransport()
-    registry.register(transport, source="_test_fake_subagent_retry")
-    try:
-        ex = _make_executor()
-        content, tool_calls, reasoning = ex._make_api_call([{"role": "user", "content": "hi"}])
-    finally:
-        registry.unregister_source("_test_fake_subagent_retry")
+    monkeypatch.setattr(TransportRegistry.get_instance(), "resolve", lambda transport_id=None: transport)
+    ex = _make_executor()
+    content, tool_calls, reasoning = ex._make_api_call([{"role": "user", "content": "hi"}])
 
     assert len(transport.streams) == 2, f"读超时后应重试一次，实际建流 {len(transport.streams)} 次"
     assert transport.streams[0].closed, "失败流必须 close，否则重试泄漏 socket"
