@@ -16006,6 +16006,8 @@ class OpenAIChatToolWindow(ToolWindow):
                     "session_id": session.get("session_id"),
                     "message_count": session.get("message_count", 0),
                     "created_at": session.get("created_at") or session.get("saved_at") or "",
+                    # hero 元信息首行：用户最后一条消息预览（DB preview 列，零反序列化）
+                    "preview": session.get("preview") or "",
                 }
             )
 
@@ -16020,6 +16022,7 @@ class OpenAIChatToolWindow(ToolWindow):
                     "session_id": session.get("session_id"),
                     "message_count": session.get("message_count", 0),
                     "created_at": session.get("created_at") or session.get("saved_at") or "",
+                    "preview": session.get("preview") or "",
                 }
             )
         return recent_sessions, top_by_count

@@ -305,25 +305,25 @@ def _on_welcome_select(content: str, ctx: dict) -> None:
 
 
 _NEW_ASSISTANT_PROMPT = (
-    "帮我新建一个助手。先问我 2~3 个问题把需求问清楚，再动手，不要自行假设：\n"
-    "\n"
-    "1. 名字：中文 2~6 字\n"
-    "2. 人格：继承现有人格（build / hanako / ming / viper / none），还是用两句话描述性格与说话方式\n"
-    "3. 用途：主要帮我做什么、什么场合用\n"
-    "4. 记忆与经验：默认开记忆、关经验，要不要反过来\n"
-    "\n"
-    "问清楚后调用 create_assistant 工具（name 必填；yuan 传人格 id；description 写一句对外简介；"
-    "color 可选十六进制色）。创建完告诉我 id，并说明是否建议设为主助手。"
+    "/assistant-creator{root_arg}\n"
+    "帮我新建一个助手。先问我 2~3 个问题把需求问清楚，再按技能流程落盘，不要自行假设。"
+    "创建完告诉我 id，并说明是否建议设为主助手。"
 )
 
 
 def _on_welcome_new(content: str, ctx: dict) -> None:
-    """新建助手占位：把创建向导提示词填进输入框（不自动发送）。"""
+    """新建助手：把 /assistant-creator 技能提示词填进输入框（不自动发送）。"""
     mw = (ctx or {}).get("main_widget")
     if mw is None or not hasattr(mw, "input_area"):
         return
     try:
-        mw.input_area.setPlainText(_NEW_ASSISTANT_PROMPT)
+        # 落盘目录随提示词传给技能：打包版 bash 里的 python 可能 import 不到 app，
+        # 技能自己算路径会算错；这里拿到的 root 恒为绝对路径。
+        try:
+            root_arg = f" 落盘目录：{_with_manager().root}"
+        except Exception:
+            root_arg = ""
+        mw.input_area.setPlainText(_NEW_ASSISTANT_PROMPT.format(root_arg=root_arg))
         try:
             mw.input_area.setFocus()
         except Exception:
@@ -355,6 +355,11 @@ def _on_welcome_toggle(content: str, ctx: dict) -> None:
         else:
             a.experience_enabled = not bool(a.experience_enabled)
         mgr.update(a)
+        # 重渲后的新 DOM 没有旧状态可过渡，transition 不播；标记一次让
+        # 下次渲染给该开关打 .anim 补出滑动过程。
+        mod = _welcome_panel_module()
+        if mod is not None:
+            mod.mark_toggle(str((ctx or {}).get("window_id") or ""), aid, kind)
         _notify_welcome_refresh()
     except Exception as e:
         logger.warning(f"[assistant_hub] 欢迎卡片切换 {kind} 开关失败: {e}")
@@ -380,23 +385,52 @@ def _on_welcome_organize(content: str, ctx: dict) -> None:
 
 
 def _on_welcome_open(content: str, ctx: dict) -> None:
-    """打开助手中心；content 带 aid 时定位到该助手。"""
+    """唤出助手中心并定位到该助手的编辑页。
+
+    走 ``reveal_floating_card``（单向唤出）：原先用 ``w.isVisible()`` 判可见再
+    toggle，widget 可见性与 CardManager 记账不一致时会判成不可见、toggle 反而
+    把卡片关掉，用户视角就是「点了没反应」。
+
+    卡片内部有「助手 / 子代理」两个页签，上次停在子代理时直接 _reload_all 会
+    把编辑区绑在看不见的那一页上——同样表现为点了没反应，所以显式切回助手页。
+    """
     aid, _kind = _split_content(content)
     mw = (ctx or {}).get("main_widget")
+    logger.debug(f"[assistant_hub] 编辑助手点击：aid={aid!r} registry={_ui_registry is not None}")
     try:
         if _ui_registry is None:
+            logger.warning("[assistant_hub] 编辑助手点击时 _ui_registry 为空（插件未注册 UI？）")
             return
+        _ui_registry.reveal_floating_card(CARD_ID, main_widget=mw)
         w = _ui_registry.get_floating_card_widget(CARD_ID, main_widget=mw)
-        if w is None or not w.isVisible():
-            _ui_registry.toggle_floating_card(CARD_ID, main_widget=mw)
-            w = _ui_registry.get_floating_card_widget(CARD_ID, main_widget=mw)
-        if w is not None and aid:
-            try:
-                w._reload_all(select_aid=aid)
-            except Exception:
-                pass
+        logger.debug(f"[assistant_hub] 编辑助手唤出后 widget={w!r} visible={getattr(w, 'isVisible', lambda: None)() if w is not None else None}")
+        if w is None or not aid:
+            logger.warning(f"[assistant_hub] 编辑助手定位中止：widget={w is not None} aid={aid!r}")
+            return
+        try:
+            w._switch_page("assistant")
+        except Exception:
+            pass
+        try:
+            w._reload_all(select_aid=aid)
+        except Exception:
+            pass
     except Exception as e:
         logger.warning(f"[assistant_hub] 打开助手中心失败: {e}")
+
+def _on_welcome_primary(content: str, ctx: dict) -> None:
+    """欢迎卡片上直接设主助手：改完重渲（主助手徽章 + 星标跟着变）。"""
+    aid = (content or "").strip()
+    if not aid:
+        return
+    try:
+        mgr = _with_manager()
+        if not mgr.has(aid):
+            return
+        mgr.set_primary(aid)
+        _notify_welcome_refresh()
+    except Exception as e:
+        logger.warning(f"[assistant_hub] 欢迎卡片设主助手失败: {e}")
 
 
 def _on_welcome_insert_action(content: str, ctx: dict) -> None:
@@ -442,6 +476,7 @@ def _register_welcome_tab(reg) -> None:
             (mod.ACTION_NEW, _on_welcome_new),
             (mod.ACTION_ORGANIZE, _on_welcome_organize),
             (mod.ACTION_OPEN, _on_welcome_open),
+            (mod.ACTION_PRIMARY, _on_welcome_primary),
         )
         for action, handler in actions:
             reg.register_welcome_action(

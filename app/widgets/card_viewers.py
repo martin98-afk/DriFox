@@ -3641,12 +3641,12 @@ class CodeWebViewer(QWebEngineView):
                     color: var(--accent-text);
                 }}
 
-                /* 欢迎卡片会话页（2026-12-04 设计稿）：上次会话 hero + 分段切换的双列网格 */
+                /* 欢迎卡片会话页（2026-12-04 设计稿）：分段切换的双列网格 + 底部上次会话 hero */
                 /* hero 整块即「上次会话」入口：hover 有浅底反馈，避免用户去瞄右侧小按钮；
-                   与下方会话卡同一心智模型（整块可点）。 */
+                   与会话卡同一心智模型（整块可点）。 */
                 .welcome-hero.context-tag {{
                     display: block;
-                    margin: 0 0 20px;
+                    margin: 0;
                     padding: 14px 18px;
                     border: 1px solid var(--border);
                     border-radius: 14px;
@@ -3719,7 +3719,8 @@ class CodeWebViewer(QWebEngineView):
                     width: 15px;
                     height: 15px;
                 }}
-                .welcome-hero-meta-project {{
+                /* 元信息首位：用户消息预览（单行省略，给相对时间留位） */
+                .welcome-hero-meta-lead {{
                     max-width: 45%;
                     overflow: hidden;
                     text-overflow: ellipsis;
@@ -3727,6 +3728,11 @@ class CodeWebViewer(QWebEngineView):
                 }}
                 .welcome-hero-meta-sep {{
                     opacity: 0.5;
+                }}
+                /* hero 位于会话网格下方（2026-12-04）：只在紧贴网格时补上间距，
+                   单独出现（无更多会话）时不额外撑高 */
+                .welcome-sessions + .welcome-hero.context-tag {{
+                    margin-top: 20px;
                 }}
                 .welcome-hero-actions {{
                     flex: 0 0 auto;

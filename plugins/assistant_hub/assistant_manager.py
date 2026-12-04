@@ -364,6 +364,8 @@ class AssistantManager:
         self._root: Path = Path(root_dir) if root_dir else self._default_root()
         self._assistants: Dict[str, Assistant] = {}
         self._loaded = False
+        # 根目录签名（mtime + assistant.yaml 数量）：技能/脚本直接写盘后据此增量重载
+        self._root_sig: Optional[tuple] = None
 
     # ── 单例 ──
 
@@ -374,6 +376,7 @@ class AssistantManager:
         if root_dir and Path(root_dir) != cls._instance._root:
             cls._instance._root = Path(root_dir)
             cls._instance._loaded = False
+            cls._instance._root_sig = None
         if not cls._instance._loaded:
             cls._instance._load_all()
         return cls._instance
@@ -472,7 +475,32 @@ class AssistantManager:
             self._seed_defaults()
         self._converge_primary()
         self._loaded = True
+        self._root_sig = self._scan_root_sig()
         logger.info(f"[assistant_hub] 已加载 {len(self._assistants)} 个助手")
+
+    def _scan_root_sig(self) -> Optional[tuple]:
+        """根目录签名：mtime + 助手 yaml 数量。"""
+        try:
+            return (self._root.stat().st_mtime, sum(1 for _ in self._root.glob("*/assistant.yaml")))
+        except OSError:
+            return None
+
+    def ensure_fresh(self) -> None:
+        """外部直接写盘后按根目录签名增量重载。
+
+        技能（assistant-creator）不走本进程的 create()，只写
+        ``<root>/<id>/assistant.yaml``。签名里带 yaml 数量，既能在新增目录后
+        重扫，也能兜住「目录已建、yaml 还没写完」的窗口。已有助手目录内部
+        的文件变更不碰：那些走 update() 同步内存。
+        """
+        if not self._loaded:
+            return
+        sig = self._scan_root_sig()
+        if sig is None:
+            return
+        if self._root_sig is not None and sig == self._root_sig:
+            return
+        self._load_all()
 
     def _converge_primary(self) -> None:
         """多主/无主收敛（读侧防御）。

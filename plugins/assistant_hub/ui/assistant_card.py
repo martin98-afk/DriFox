@@ -498,6 +498,8 @@ class AssistantCardWidget(QWidget):
             self._notify_error(f"无法跳转对话：{e}")
 
     def _reload_all(self, select_aid: str = "") -> None:
+        # 助手可能由技能直接写盘创建：先按根目录 mtime 增量重载
+        self._mgr.ensure_fresh()
         self.refresh_personas_only()
         assistants = self._mgr.list_assistants()
         self._stack.set_assistants(

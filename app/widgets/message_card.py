@@ -7181,11 +7181,12 @@ def _render_sessions_body(
     top_by_count: list,
     window_context: Optional[dict] = None,
 ) -> str:
-    """渲染欢迎卡片会话页：上次会话 hero + 「最近 / 最活跃」分段切换的双列网格
+    """渲染欢迎卡片会话页：「最近 / 最活跃」双列网格 + 底部上次会话 hero
 
     设计口径（2026-12-04 用户截图）：
-    - hero：最近一次会话的标题、「项目 · 相对时间」元信息、「继续对话」主按钮
-    - 会话记录：单标题 + 右侧分段胶囊（最近 / 最活跃）+「查看全部」
+    - 会话记录在上：单标题 + 右侧分段胶囊（最近 / 最活跃）+「查看全部」
+    - hero 在下：最近一次会话的标题、「用户消息预览 · 相对时间」元信息、
+      「继续对话」主按钮
     - 一套两列网格，分段切换数据源（纯 CSS radio，无 Python 往返）
 
     交互契约不变：卡片与「继续对话」复用 .context-tag 点击链
@@ -7208,6 +7209,10 @@ def _render_sessions_body(
     )
     folder_glyph = _icon(
         '<path d="M4 7a2 2 0 0 1 2-2h3l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/>',
+        "welcome-hero-meta-glyph",
+    )
+    message_glyph = _icon(
+        '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
         "welcome-hero-meta-glyph",
     )
     chevron_glyph = _icon('<path d="m9 18 6-6-6-6"/>', "welcome-session-chevron-glyph")
@@ -7243,10 +7248,17 @@ def _render_sessions_body(
     if hero is not None:
         hero_title = escape(hero.get("title") or "未命名会话")
         hero_rel = escape(format_relative_time(hero.get("last_time") or ""))
-        project = escape(str((window_context or {}).get("project_name") or ""))
-        meta = [f'<span class="welcome-hero-meta-icon">{folder_glyph}</span>']
-        if project:
-            meta.append(f'<span class="welcome-hero-meta-project">{project}</span>')
+        # 元信息首位：用户最后一条消息预览（无预览的老会话回退项目名，避免空一段）
+        hero_preview = " ".join(str(hero.get("preview") or "").split())
+        if len(hero_preview) > 60:
+            hero_preview = hero_preview[:60] + "..."
+        lead_text = escape(hero_preview) or escape(str((window_context or {}).get("project_name") or ""))
+        meta = [
+            '<span class="welcome-hero-meta-icon">'
+            f'{message_glyph if hero_preview else folder_glyph}</span>'
+        ]
+        if lead_text:
+            meta.append(f'<span class="welcome-hero-meta-lead">{lead_text}</span>')
             meta.append('<span class="welcome-hero-meta-sep">·</span>')
         if hero_rel:
             meta.append(f'<span class="welcome-hero-meta-time">{hero_rel}</span>')
@@ -7299,6 +7311,7 @@ def _render_sessions_body(
 
     # 包根元素：软刷新增量替换的稳定锚点（refresh_welcome_data →
     # _refresh_welcome_body_incremental 只换本容器 innerHTML，不整页重建）
+    # 顺序：会话记录在上、hero 在下（2026-12-04 用户要求）
     if not (hero_html or sessions_html):
         return _EMPTY_WELCOME_HTML
-    return f'<div id="welcome-sessions-root">{hero_html}{sessions_html}</div>'
+    return f'<div id="welcome-sessions-root">{sessions_html}{hero_html}</div>'

@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import mimetypes
 import re
+import time
 from datetime import datetime
 from html import escape
 from pathlib import Path
@@ -35,6 +36,7 @@ ACTION_ORGANIZE = "assistant-hub-organize"
 ACTION_OPEN = "assistant-hub-open"
 ACTION_TAB = "assistant-hub-tab"
 ACTION_NEW = "assistant-hub-new"
+ACTION_PRIMARY = "assistant-hub-primary"
 
 _PREVIEW_ROWS = 3       # 全局 / 项目各展示几条（高度优先）
 _LOG_DAYS = 2           # 日志段展示最近几天
@@ -47,6 +49,27 @@ _selected: Dict[str, str] = {}
 
 #: 各窗口记忆面板当前分段（window_id → global/project/daily）
 _tabs: Dict[str, str] = {}
+
+#: 刚被点击切换的开关：{(window_id, aid, kind): 时间戳}
+#: 开关状态变更后整块 HTML 会被重渲，新 DOM 没有「旧值」可过渡，CSS transition
+#: 永远不会播放（用户看到的开关是直接跳过去的）。渲染时据此给该开关打一次性
+#: animation 类，用 keyframes 补出滑动过程；过期条目在读取时顺手清理。
+_toggled: Dict[tuple, float] = {}
+_TOGGLE_ANIM_TTL = 0.9
+
+def mark_toggle(window_id: str, aid: str, kind: str) -> None:
+    """记录一次用户点击切换（供下次渲染播放开关动画）。"""
+    _toggled[(str(window_id or ""), str(aid or ""), str(kind or ""))] = time.monotonic()
+    if len(_toggled) > 32:
+        now = time.monotonic()
+        for k in [k for k, t in _toggled.items() if now - t > _TOGGLE_ANIM_TTL]:
+            _toggled.pop(k, None)
+
+def _take_toggle_anim(window_id: str, aid: str, kind: str) -> bool:
+    """取出并消费一次开关动画标记（超过 TTL 视为失效，不播放）。"""
+    key = (str(window_id or ""), str(aid or ""), str(kind or ""))
+    stamp = _toggled.pop(key, None)
+    return stamp is not None and (time.monotonic() - stamp) <= _TOGGLE_ANIM_TTL
 
 _TAB_IDS = {"global": "ah2-mg", "project": "ah2-mp", "daily": "ah2-md"}
 
@@ -285,12 +308,15 @@ def _stat_common(used: int, limit: int) -> str:
     return head
 
 
-def _sw_html(on: bool, aid: str, kind: str) -> str:
+def _sw_html(on: bool, aid: str, kind: str, anim: bool = False) -> str:
     state = "on" if on else "off"
     tip = "已启用：注入对话" if on else "已关闭：不注入对话（预览照常）"
+    # 不用 title：WebEngine 的原生 title tooltip 由 Chromium 绘制，标题栏主题
+    # 管不到它（浅色主题下仍是黑底），统一改自绘 data-tip。
     return (
-        f'<span class="ah2-sw {state} context-tag" data-type="{ACTION_TOGGLE}" '
-        f'data-content="{escape(aid)}|{kind}" title="{escape(tip)}"></span>'
+        f'<span class="ah2-sw {state}{" anim" if anim else ""} context-tag" '
+        f'data-type="{ACTION_TOGGLE}" data-content="{escape(aid)}|{kind}" '
+        f'data-tip="{escape(tip)}" role="switch" aria-checked="{"true" if on else "false"}"></span>'
     )
 
 
@@ -298,7 +324,7 @@ def _off_note(on: bool) -> str:
     return "" if on else '<span class="ah2-off-inline">已关闭 · 不注入对话</span>'
 
 
-def _render_memory_pane(d: Dict[str, Any], aid: str, on: bool, color: str) -> str:
+def _render_memory_pane(d: Dict[str, Any], aid: str, on: bool, color: str, sw_anim: bool = False) -> str:
     g = d["global"]
     used, limit = int(g["used"]), int(g["limit"])
     over = used - limit if limit and used > limit else 0
@@ -396,17 +422,17 @@ def _render_memory_pane(d: Dict[str, Any], aid: str, on: bool, color: str) -> st
         f'<label class="ah2-tb" for="ah2-mg" data-type="{ACTION_TAB}" data-content="global">全局</label>'
         f'<label class="ah2-tb" for="ah2-mp" data-type="{ACTION_TAB}" data-content="project">项目</label>'
         f'<label class="ah2-tb" for="ah2-md" data-type="{ACTION_TAB}" data-content="daily">日志</label>'
-        f"</span>{_sw_html(on, aid, 'memory')}</div>"
+        f"</span>{_sw_html(on, aid, 'memory', sw_anim)}</div>"
         f"{pg}{pp}{pd}"
         f'<div class="ah2-pf">'
-        f'<span class="ah2-b ah2-b-pri context-tag" data-type="{ACTION_ORGANIZE}" data-content="{escape(aid)}|memory" title="生成整理提示词填入输入框，不自动发送">整理记忆</span>'
+        f'<span class="ah2-b ah2-b-pri context-tag" data-type="{ACTION_ORGANIZE}" data-content="{escape(aid)}|memory" data-tip="生成整理提示词填入输入框，不自动发送">整理记忆</span>'
         f'<span class="ah2-b context-tag" data-type="{ACTION_OPEN}" data-content="{escape(aid)}|memory">全部记忆</span>'
         f'<span class="ah2-meta">项目 {_fmt_chars(d["project"]["used"])} / {_fmt_chars(d["project"]["limit"])}</span>'
         f"</div></section>"
     )
 
 
-def _render_experience_pane(d: Dict[str, Any], aid: str, on: bool, color: str) -> str:
+def _render_experience_pane(d: Dict[str, Any], aid: str, on: bool, color: str, sw_anim: bool = False) -> str:
     e = d["exp"]
     if e["cats"]:
         rows = "".join(
@@ -422,10 +448,10 @@ def _render_experience_pane(d: Dict[str, Any], aid: str, on: bool, color: str) -
     return (
         f'<section class="ah2-pn" style="--ah-c:{color}">'
         f'<div class="ah2-ph"><span class="ah2-pt">经验</span>'
-        f'<span class="ah2-ps">{head_stat}</span>{off}{_sw_html(on, aid, "experience")}</div>'
+        f'<span class="ah2-ps">{head_stat}</span>{off}{_sw_html(on, aid, "experience", sw_anim)}</div>'
         f'<div class="ah2-lst ah2-cats">{rows}</div>'
         f'<div class="ah2-pf">'
-        f'<span class="ah2-b ah2-b-pri context-tag" data-type="{ACTION_ORGANIZE}" data-content="{escape(aid)}|experience" title="压缩重复条目、合并同类，生成提示词填入输入框">整理经验</span>'
+        f'<span class="ah2-b ah2-b-pri context-tag" data-type="{ACTION_ORGANIZE}" data-content="{escape(aid)}|experience" data-tip="压缩重复条目、合并同类，生成提示词填入输入框">整理经验</span>'
         f'<span class="ah2-b context-tag" data-type="{ACTION_OPEN}" data-content="{escape(aid)}|experience">全部经验</span>'
         f'<span class="ah2-meta">模型自主维护</span>'
         f"</div></section>"
@@ -460,14 +486,26 @@ def _render_agent_card(mgr, a, selected: bool) -> str:
             f"{(name[:1] or '?').upper()}</span>"
         )
     badge = '<i class="ah2-tag">主助手</i>' if a.primary else ""
+    # 非主助手时给一个就地提权入口：埋在卡片内部的 .context-tag 先于外层被
+    # _closestTag 命中，点它只提权，不会连带切换上方配置。卡片宽 200px 打底，
+    # 文字按钮会把名字挤没，故收一个星形圆点（悬停有提示）。
+    promote = ""
+    if not a.primary:
+        promote = (
+            f'<span class="ah2-promote context-tag" data-type="{ACTION_PRIMARY}" '
+            f'data-content="{escape(a.id)}" data-tip="设为主助手：不 @ 时的默认身份，全会话生效" '
+            f'role="button" aria-label="设为主助手">★</span>'
+        )
     cls = "ah2-ag context-tag on" if selected else "ah2-ag context-tag"
+    if promote:
+        cls += " has-promote"
     return (
         f'<div class="{cls}" style="--ah-c:{color};--ah-cb:{color}1f;--ah-cbr:{color}7a;'
-        f'--ah-csh:{color}29" data-type="{ACTION_SELECT}" data-content="{escape(a.id)}" '
-        f'title="单击切换上方配置">'
+        f'--ah-csh:{color}29" data-type="{ACTION_SELECT}" data-content="{escape(a.id)}">'
         f"{avatar}"
         f'<span class="ah2-am"><span class="ah2-an"><span class="ah2-nt">{escape(name)}</span>{badge}</span>'
         f'<span class="ah2-as">{access} · {token_txt} tokens</span></span>'
+        f"{promote}"
         f"</div>"
     )
 
@@ -486,10 +524,21 @@ _CSS = """<style>
 #ah2-mg:checked~.ah2-grid label[for="ah2-mg"],
 #ah2-mp:checked~.ah2-grid label[for="ah2-mp"],
 #ah2-md:checked~.ah2-grid label[for="ah2-md"]{background:var(--accent-soft-strong);color:var(--text);font-weight:600}
-.ah2-sw{order:1;position:relative;flex:0 0 auto;margin:0 0 0 auto;padding:0;width:36px;height:20px;border:1px solid var(--border-strong);border-radius:999px;background:transparent;cursor:pointer;box-sizing:border-box;vertical-align:middle}
-.ah2-sw::after{content:'';position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--text-muted);opacity:.65;transition:left .16s ease,background .16s ease}
+.ah2-sw{order:1;position:relative;flex:0 0 auto;margin:0 0 0 auto;padding:0;width:36px;height:20px;border:1px solid var(--border-strong);border-radius:999px;background:var(--row-hover);cursor:pointer;box-sizing:border-box;vertical-align:middle}
+.ah2-sw::after{content:'';position:absolute;top:1px;left:1px;width:16px;height:16px;border-radius:50%;background:var(--text-muted);opacity:.65;transition:left .16s ease,background .16s ease}
 .ah2-sw.on{background:var(--ah-c);border-color:var(--ah-c)}
-.ah2-sw.on::after{left:18px;background:#fff;opacity:1}
+.ah2-sw.on::after{left:17px;background:#fff;opacity:1}
+/* 开关切换后整块 HTML 会被重渲，新 DOM 没有旧值可过渡 → CSS transition 永远
+   不播放，用户看到的开关是直接跳过去的。用户点击的那一次渲染会给该旋钮打
+   .anim，用 keyframes 把这 160ms 的位移/上色补出来。 */
+@keyframes ah2SwToOff{from{left:17px;background:#fff;opacity:1}}
+@keyframes ah2SwToOn{from{left:1px;background:var(--text-muted);opacity:.65}}
+@keyframes ah2SwTrackToOn{from{background:var(--row-hover)}}
+@keyframes ah2SwTrackToOff{from{background:var(--ah-c);border-color:var(--ah-c)}}
+.ah2-sw.anim::after{animation:ah2SwToOff .16s ease}
+.ah2-sw.anim.on::after{animation:ah2SwToOn .16s ease}
+.ah2-sw.anim.on{animation:ah2SwTrackToOn .16s ease}
+.ah2-sw.anim:not(.on){animation:ah2SwTrackToOff .16s ease}
 .ah2-pane{display:none}
 #ah2-mg:checked~.ah2-grid .ah2-pg,
 #ah2-mp:checked~.ah2-grid .ah2-pp,
@@ -531,28 +580,53 @@ _CSS = """<style>
 .ah2-b-pri:hover{background:var(--ah-c);color:#fff;opacity:.88}
 .ah2-meta{margin-left:auto;font-size:var(--ah-fsn);color:var(--text-muted);white-space:nowrap}
 .ah2-bar{display:flex;align-items:center;flex-wrap:wrap;row-gap:6px;margin:8px 0 5px}
-.ah2-bt{font-size:var(--ah-fs);font-weight:600;letter-spacing:.3px;white-space:nowrap}
-.ah2-bn{margin-left:9px;font-size:var(--ah-fsn);color:var(--text-muted);white-space:nowrap}
+.ah2-bt{font-size:calc(var(--ah-fs) + 1px);font-weight:600;letter-spacing:.3px;white-space:nowrap}
+.ah2-bn{margin-left:9px;font-size:calc(var(--ah-fsn) + 1px);color:var(--text-muted);white-space:nowrap}
 .ah2-sp{flex:1}
 .ah2-more{display:inline-flex;align-items:center;height:26px;white-space:nowrap;padding:0 10px;margin:0 8px 0 0;border:0;border-radius:7px;font-size:var(--ah-fsn);color:var(--text-muted);cursor:pointer}
 .ah2-more:hover{background:var(--row-hover);color:var(--text)}
 .ah2-go{display:inline-flex;align-items:center;height:28px;white-space:nowrap;padding:0 14px;margin:0;border:0;border-radius:9px;background:var(--ah-c);color:#fff;font-size:var(--ah-fss);font-weight:500;cursor:pointer}
 .ah2-go:hover{opacity:.88}
-.ah2-ags{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:8px}
+.ah2-ags{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:8px}
 .ah2-ag{display:flex;align-items:center;min-width:0;padding:6px 10px;margin:0;border:1px solid var(--border);border-radius:12px;background:var(--panel-elevated);cursor:pointer;box-sizing:border-box;transition:background .16s ease,border-color .16s ease,box-shadow .16s ease,transform .16s ease}
-.ah2-ag:hover{background:var(--row-hover);border-color:var(--border-strong);transform:translateY(-1px)}
+.ah2-ag:hover{background:var(--row-hover);border-color:var(--border-strong);transform:translateY(-1px);z-index:20}
 .ah2-ag-new{border-style:dashed;background:transparent;color:var(--text-muted)}
 .ah2-ag-new:hover{border-color:var(--ah-c);color:var(--text)}
 .ah2-plus{flex:0 0 auto;width:var(--ah-av);height:var(--ah-av);margin-right:10px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:var(--ah-fs);line-height:1;border:1px dashed var(--border-strong);box-sizing:border-box;color:var(--text-muted)}
 .ah2-ag-new:hover .ah2-plus{border-color:var(--ah-c);color:var(--ah-c)}
 .ah2-ag.on{background:var(--ah-cb);border-color:var(--ah-cbr);box-shadow:0 3px 14px var(--ah-csh)}
+/* 就地提权星标：平时隐藏，悬停卡片才出现（不抢「单击切配置」的主语义）。
+   尺寸 22px/字号 14px 保证出现时看得清，竖向居中。 */
+.ah2-ag{position:relative}
+.ah2-promote{position:absolute;top:50%;right:12px;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;margin:0;padding:0;border:0;border-radius:50%;background:var(--ah-cb);font-size:14px;line-height:1;color:var(--ah-c);cursor:pointer;opacity:0;transform:translateY(-50%);transition:opacity .16s ease,transform .16s ease,box-shadow .16s ease}
+.ah2-ag:hover .ah2-promote{opacity:1}
+.ah2-promote:hover{transform:translateY(-50%) scale(1.12);box-shadow:0 2px 8px var(--ah-csh)}
+/* 自绘 hover 提示：不用 title —— WebEngine 的原生 title 气泡在浅色主题下仍是
+   黑底白字，Qt 主题管不到它。宽度必须用 width:max-content：绝对定位元素宽度为
+   auto 时按 shrink-to-fit 收窄到父容器宽（卡片里只剩几十像素），中文会被逐字
+   折成竖排。
+   ⚠ 必须排除 .ah2-promote：它自身就是 absolute（靠 top:50% + translateY 在卡
+   片内居中），本规则的 position:relative 与 .ah2-promote 同权重且写在其后，
+   会把它降级回 flex item —— 于是它挤占卡片右侧宽度、top:50% 改成相对自身偏移，
+   整颗星掉到卡片下沿之外（实测 centerOffset=26px）。 */
+.ah2 [data-tip]:not(.ah2-promote){position:relative}
+.ah2 [data-tip]:hover::before{content:attr(data-tip);position:absolute;left:0;top:calc(100% + 6px);z-index:30;width:max-content;max-width:260px;padding:5px 9px;border:1px solid var(--border-strong);border-radius:8px;background:var(--panel-elevated);color:var(--text);font-size:var(--ah-fsn);font-weight:400;line-height:1.45;letter-spacing:0;white-space:normal;text-align:left;box-shadow:0 8px 22px rgba(0,0,0,.18);pointer-events:none}
+/* 助手条上的提示向上展开：卡片位于页面中下部，向下展开会顶到
+   body.welcome-page 的 overflow 边界被裁掉。向上则落在记忆面板的留白上。 */
+.ah2-ag [data-tip]:hover::before{top:auto;bottom:calc(100% + 6px)}
+/* 开关与星标都贴在面板/卡片右端，左对齐的提示会横出容器 → 右对齐（权重需高过
+   带 [data-tip] 的通用规则） */
+.ah2 .ah2-sw[data-tip]:hover::before,
+.ah2 .ah2-promote[data-tip]:hover::before{left:auto;right:0;max-width:240px}
 .ah2-av{flex:0 0 auto;width:var(--ah-av);height:var(--ah-av);margin-right:10px;border-radius:50%;object-fit:cover;border:2px solid transparent;box-sizing:border-box;background:var(--accent-soft-strong)}
 .ah2-av-fb{display:flex;align-items:center;justify-content:center;font-size:var(--ah-fs);font-weight:700;color:#fff;border:0}
 .ah2-am{flex:1;min-width:0}
-.ah2-an{display:flex;align-items:center;min-width:0;font-size:var(--ah-fss);font-weight:600;color:var(--text)}
+/* 有提权星标的卡才给右侧让位（星标绝对定位，否则会压在名字/副标末端） */
+.ah2-ag.has-promote .ah2-am{padding-right:26px}
+.ah2-an{display:flex;align-items:center;min-width:0;font-size:calc(var(--ah-fs) + 1px);font-weight:600;color:var(--text)}
 .ah2-nt{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ah2-tag{flex:none;margin-left:6px;padding:0 5px;border-radius:999px;font-style:normal;font-size:9px;font-weight:500;line-height:14px;border:1px solid var(--ah-cbr);color:var(--ah-c)}
-.ah2-as{display:block;margin-top:1px;font-size:9.5px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ah2-tag{flex:none;margin-left:6px;padding:0 6px;border-radius:999px;font-style:normal;font-size:calc(var(--ah-fsn) - 1px);font-weight:500;line-height:16px;border:1px solid var(--ah-cbr);color:var(--ah-c)}
+.ah2-as{display:block;margin-top:2px;font-size:calc(var(--ah-fsn) + 1px);color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 @media (max-width:720px){.ah2-bn{display:none}.ah2-ps{margin-left:8px}}
 </style>"""
 
@@ -563,6 +637,8 @@ def render_welcome_panel(ctx: Optional[dict] = None) -> str:
         from assistant_hub_manager import AssistantManager
 
         mgr = AssistantManager.get_instance()
+        # 技能可能刚直接写盘创建了助手：按根目录 mtime 增量重载后再取列表
+        mgr.ensure_fresh()
         assistants = mgr.list_assistants_sorted_by_stable()
     except Exception as e:
         logger.debug(f"[assistant_hub] 欢迎卡片助手数据读取失败: {e}")
@@ -588,32 +664,38 @@ def render_welcome_panel(ctx: Optional[dict] = None) -> str:
     try:
         from app.plugins.sdk import scale_font_size, scale_icon_size
 
-        fs = scale_font_size(12)
-        fss = scale_font_size(11)
-        fsn = scale_font_size(10)
-        av = scale_icon_size(26)
+        # 欢迎卡片是入口卡片，字号比正文小一档仍要可读：fs=主标题、fss=次级、
+        # fsn=辅助。助手条卡片名在 CSS 里用 calc(var(--ah-fs)+1px) 再抬一档。
+        fs = scale_font_size(13)
+        fss = scale_font_size(12)
+        fsn = scale_font_size(11)
+        av = scale_icon_size(30)
     except Exception:
-        fs, fss, fsn, av = 12, 11, 10, 26
+        fs, fss, fsn, av = 13, 12, 11, 30
 
     data = _collect(mgr, sel, workdir, project_name)
     mem_on = bool(getattr(sel, "memory_enabled", False))
     exp_on = bool(getattr(sel, "experience_enabled", False))
 
-    mem_pane = _render_memory_pane(data, sel.id, mem_on, color)
-    exp_pane = _render_experience_pane(data, sel.id, exp_on, color)
+    mem_pane = _render_memory_pane(
+        data, sel.id, mem_on, color, _take_toggle_anim(window_id, sel.id, "memory")
+    )
+    exp_pane = _render_experience_pane(
+        data, sel.id, exp_on, color, _take_toggle_anim(window_id, sel.id, "experience")
+    )
     shown = assistants[:_MAX_AGENTS]
     extra = len(assistants) - len(shown)
     cards = "".join(_render_agent_card(mgr, a, a.id == sel.id) for a in shown)
     if extra > 0:
         cards += (
             f'<div class="ah2-ag ah2-ag-more context-tag" data-type="{ACTION_OPEN}" '
-            f'data-content="{escape(sel.id)}|"><span class="ah2-am">'
+            f'data-content="{escape(sel.id)}"><span class="ah2-am">'
             f'<span class="ah2-an"><span class="ah2-nt">还有 {extra} 个助手</span></span>'
             f'<span class="ah2-as">进助手中心查看全部</span></span></div>'
         )
     cards += (
         f'<div class="ah2-ag ah2-ag-new context-tag" data-type="{ACTION_NEW}" data-content="" '
-        f'title="用对话描述你要的助手，创建提示词会填进输入框">'
+        f'data-tip="用对话描述你要的助手，创建提示词会填进输入框">'
         f'<span class="ah2-plus">+</span>'
         f'<span class="ah2-am"><span class="ah2-an"><span class="ah2-nt">新建助手</span></span>'
         f'<span class="ah2-as">描述人设与用途，自动落配置</span></span></div>'
@@ -626,7 +708,7 @@ def render_welcome_panel(ctx: Optional[dict] = None) -> str:
         '<span class="ah2-bt">助手</span>'
         '<span class="ah2-bn">单击切换上方配置 · 开关只影响注入</span>'
         '<span class="ah2-sp"></span>'
-        f'<span class="ah2-more context-tag" data-type="{ACTION_OPEN}" data-content="{escape(sel.id)}|">管理 ›</span>'
+        f'<span class="ah2-more context-tag" data-type="{ACTION_OPEN}" data-content="{escape(sel.id)}" data-tip="在助手中心编辑这个助手">编辑助手 ›</span>'
         f'<span class="ah2-go context-tag" data-type="{ACTION_INSERT}" data-content="{sel_name}">'
         f"用 {sel_name} 对话 ›</span>"
         "</div>"

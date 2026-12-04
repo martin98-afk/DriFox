@@ -2003,6 +2003,55 @@ class UIPluginRegistry:
         # 联动命令：注册即获得「等价于点击该 tab」的命令（有回调时）
         self._register_command_for_titlebar_tab(info)
 
+    def reveal_floating_card(self, card_id: str, main_widget=None) -> None:
+        """显示浮动卡片（幂等）：已真可见则拉到前台，否则显示。
+
+        与 ``toggle_floating_card`` 的区别是「不关闭」：用于欢迎卡片里的
+        「编辑助手 ›」这类单向入口。原先插件自己写 ``if not w.isVisible(): toggle``，
+        而 widget 可见性与 CardManager 记账会不一致，判成不可见后 toggle 反而
+        把它关掉，用户视角就是「点了没反应」。
+
+        三条路径都要覆盖，缺一条就是「点了没反应」：
+        1. 未建卡 / 已关闭 → 走 ``_show_floating_card``（含懒创建 + toggle 显示）；
+        2. 记账可见但覆盖层停在对话页 → 把 ``_content_stack`` 切回覆盖层页；
+        3. 记账可见但容器已折叠（切页断链）→ 先清假状态再显示。
+        """
+        host = self._resolve_global_host()
+        mw = host or main_widget or self._main_widget
+        if mw is None:
+            return
+        card_manager = getattr(mw, "_card_manager", None)
+        window_id = getattr(mw, "_window_id", None)
+
+        visible = False
+        if card_manager is not None and window_id:
+            try:
+                visible = card_manager.is_card_visible(card_id, window_id)
+            except Exception:
+                visible = False
+            if visible and self._card_state_visually_broken(card_manager, mw, window_id, card_id):
+                # 记账可见但视觉不可见（容器折叠/切页断链）：先清假状态再显示。
+                try:
+                    card_manager.hide_card(card_id, window_id)
+                except Exception:
+                    pass
+                visible = False
+
+        if not visible:
+            self._show_floating_card(card_id, main_widget=mw)
+            return
+
+        # 已可见：卡片记账在前台，但用户可能停在对话页（切页后容器被隐藏而
+        # 记账未翻转）。这里把覆盖层拉回来，否则与「没反应」无法区分。
+        stack = getattr(mw, "_content_stack", None)
+        if stack is None or not callable(getattr(stack, "currentIndex", None)):
+            return
+        try:
+            if stack.currentIndex() != 1:
+                stack.setCurrentIndex(1, direction=1)
+        except Exception:
+            pass
+
     def _make_card_tab_callback(self, card_id: str) -> Callable[[], None]:
         """生成「tab 语义」的卡片唤出回调：已可见则忽略（不关闭），否则显示。
 
@@ -2013,27 +2062,7 @@ class UIPluginRegistry:
         """
 
         def _on_tab_click() -> None:
-            host = self._resolve_global_host()
-            mw = host or self._main_widget
-            if mw is None:
-                return
-            card_manager = getattr(mw, "_card_manager", None)
-            window_id = getattr(mw, "_window_id", None)
-            if card_manager is None or not window_id:
-                return
-            try:
-                if card_manager.is_card_visible(card_id, window_id):
-                    # ★ 死锁自愈：状态层可见但视觉不可见（TOP 覆盖层容器折叠/
-                    # 切页断链，webview 类卡片首显时实测）时，「已可见忽略」
-                    # 会永久锁死入口——先清假状态再走 show，一次点击完成自愈
-                    # + 显示；真可见则维持「再点不关闭」直觉。
-                    if self._card_state_visually_broken(card_manager, mw, window_id, card_id):
-                        card_manager.hide_card(card_id, window_id)
-                    else:
-                        return
-            except Exception:
-                pass
-            self._show_floating_card(card_id, main_widget=mw)
+            self.reveal_floating_card(card_id)
 
         return _on_tab_click
 

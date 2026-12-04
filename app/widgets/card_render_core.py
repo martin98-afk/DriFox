@@ -3890,7 +3890,9 @@ _SKELETON_CACHE_MAX = 48
 # +1（v115）：思考流式预览补左右内边距（原 padding:0 贴边），分组内与各行文字同竖线。
 # +1（v116）：折叠框开合分档——大块（>1200px 或刚注入的大 body）直接落终态，
 # 小块 160ms 只动 height（opacity 交 CSS）；去掉无效的 will-change: height。
-_SKELETON_CACHE_VERSION = 117
+# +1（v117）：欢迎卡片 hero 移到会话网格下方，间距改由相邻选择器给；
+# hero 元信息首位改用户消息预览（.welcome-hero-meta-lead）。
+_SKELETON_CACHE_VERSION = 118
 
 
 def _js_literal(value) -> str:

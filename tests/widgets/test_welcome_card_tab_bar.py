@@ -128,6 +128,23 @@ class TestSessionsBodyVisual:
         assert html.count('data-session-id="a1"') == 1, "hero 会话不应在列表重复出现"
         assert html.count('data-session-id="b2"') == 2, "非 hero 会话应同时进最近/最活跃列表"
 
+    def test_hero_sits_below_sessions_grid(self):
+        """2026-12-04：会话记录在上、上次会话 hero 在下"""
+        html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
+        assert html.index("welcome-sessions-head") < html.index("context-tag welcome-hero"), (
+            "hero 必须排在会话网格之后"
+        )
+
+    def test_hero_meta_uses_user_preview(self):
+        """hero 元信息首位是用户消息预览；无预览时回退项目名"""
+        with_preview = [dict(_SAMPLE[0], preview="帮我整理全局记忆"), _SAMPLE[1]]
+        html = mc._render_sessions_body(with_preview, with_preview, {"project_name": "dev"})
+        assert '<span class="welcome-hero-meta-lead">帮我整理全局记忆</span>' in html
+        assert "dev" not in html, "有预览时不再显示项目名"
+
+        fallback = mc._render_sessions_body(_SAMPLE, _SAMPLE, {"project_name": "dev"})
+        assert '<span class="welcome-hero-meta-lead">dev</span>' in fallback
+
     def test_click_chain_preserved(self):
         """视觉改造不能碰点击链（context-tag + data-session-id）"""
         html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
