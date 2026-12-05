@@ -4674,11 +4674,16 @@ class MessageCard(SimpleCardWidget):
             # 只有内容真需要 WebEngine（echarts / mermaid / 公式 / 图片 / 插件
             # fence）才付 ~40 MB。保守原则：判定不确定 / 流式期间内容不全 →
             # 走 WebEngine（详见 card_render_core._should_use_qt_renderer）。
-            if not is_welcome and _should_use_qt_renderer(
+            view_factory = self._output_mode.view_factory if self.role == "assistant" else None
+            if not is_welcome and (view_factory is not None or _should_use_qt_renderer(
                 self._pending_content, streaming=bool(getattr(self, "_streaming", False))
-            ):
-                # 灰度：纯 Qt 块级渲染器（无 Chromium/JS 层）
-                self.viewer = _get_markdown_block_viewer_cls()(self)
+            )):
+                if view_factory is None:
+                    self.viewer = _get_markdown_block_viewer_cls()(self)
+                else:
+                    from app.widgets.plugin_message_view import PluginMessageViewer
+
+                    self.viewer = PluginMessageViewer(self, view_factory)
                 # 高度语义标记：纯 Qt 渲染器同步落定，不经过 JS 异步上报
                 # （见 is_layout_height_settled 的分流依据）
                 self._viewer_async_height = False
@@ -4704,6 +4709,8 @@ class MessageCard(SimpleCardWidget):
                 elif self._pending_welcome_md is not None:
                     self.set_content(self._pending_welcome_md)
                     self._pending_welcome_md = None
+                elif view_factory is not None:
+                    self.viewer._perform_update()
                 # 原生正文已可布局，此时归还占位高度，避免下一帧把余高分给相邻卡片。
                 self.viewer.show()
                 cover = self.__dict__.pop("_history_cover", None)
@@ -5089,7 +5096,20 @@ class MessageCard(SimpleCardWidget):
         self._solidify_text_blocks()
         self.set_content([*ensure_content_blocks(self._content_data), *blocks])
 
-    def append_text(self, text: str, immediate_render: bool = True):
+    def finish_output_phase(self, phase: str):
+        """工作线程确认工具轮或答复已结束。下一批文本从新块开始。"""
+        if not self._output_mode.uses_phases or not isinstance(self._content_data, list):
+            return
+        for block in reversed(self._content_data):
+            if block.get("type") == "text":
+                if "_output_phase" in block:
+                    break
+                block["_output_phase"] = phase
+        if self.viewer and self._lazy_rendered:
+            self.viewer._lazy_markdown_cb = self._build_incremental_md
+            self.viewer._schedule_render(immediate=True)
+
+    def append_text(self, text: str, immediate_render: bool = True, *, output_phase=None):
         """追加文本内容。
 
         Args:
@@ -5124,11 +5144,15 @@ class MessageCard(SimpleCardWidget):
                 and self._content_data
                 and isinstance(self._content_data[-1], dict)
                 and self._content_data[-1].get("type") == "text"
+                and self._content_data[-1].get("_output_phase") == output_phase
             ):
                 self._content_data[-1].setdefault("_pend", []).append(str(text or ""))
             elif isinstance(self._content_data, list) and all(isinstance(b, dict) for b in self._content_data):
                 # 直接构造 text 块（避免 make_text_block 未导入），保持原地 append 不重建
-                self._content_data.append({"type": "text", "text": "", "_pend": [str(text or "")]})
+                block = {"type": "text", "text": "", "_pend": [str(text or "")]}
+                if output_phase:
+                    block["_output_phase"] = output_phase
+                self._content_data.append(block)
             else:
                 self._content_data = append_text_block(self._content_data, text)
             # 优化：懒渲染模式下直接跳过 markdown 渲染，避免不必要的计算
@@ -5787,7 +5811,10 @@ class MessageCard(SimpleCardWidget):
         return None
 
     def _uses_tool_progress_blocks(self) -> bool:
-        return bool(getattr(self.viewer, "_render_v2", False) or hasattr(self.viewer, "set_tool_progress_blocks"))
+        viewer = getattr(self, "viewer", None)
+        if viewer is None:
+            return getattr(getattr(self, "_output_mode", None), "view_factory", None) is not None
+        return bool(getattr(viewer, "_render_v2", False) or hasattr(viewer, "set_tool_progress_blocks"))
 
     def _render_tool_progress(self, *, immediate: bool) -> None:
         if hasattr(self.viewer, "set_tool_progress_blocks"):
@@ -5861,9 +5888,6 @@ class MessageCard(SimpleCardWidget):
         preview 为 None 时表示仅更新 data-streaming 状态，不修改任何文字内容。
         用于 placeholder 阶段的 finish_tool_streaming 调用（参数全是占位键时）。
         """
-        if not hasattr(self, "viewer") or not self.viewer:
-            return
-
         # ── v2 通道：运行框纳入块系统（patchBlocks 统一管理）──
         # 背景：运行框曾走 JS 注入（裸节点，非 data-block-wrapper），完成框走块渲染，
         # 两套节点体系混排逼出一堆补丁（每批去重删除、插入位置要绕开裸节点、dirty
@@ -5879,6 +5903,9 @@ class MessageCard(SimpleCardWidget):
                 add_lines=add_lines,
                 del_lines=del_lines,
             )
+            return
+
+        if not getattr(self, "viewer", None):
             return
 
         # 标记内容加载，确保后续卡片高度变化时 _on_message_card_height_changed
@@ -6633,8 +6660,6 @@ class MessageCard(SimpleCardWidget):
 
     def remove_tool_streaming(self, tool_call_id: str):
         """移除工具流式块 — 工具执行完成后清理"""
-        if not hasattr(self, "viewer") or not self.viewer:
-            return
         # v2：运行框是块系统里的 tool_streaming 块，移出列表即由补丁删除 DOM
         if self._uses_tool_progress_blocks() and isinstance(self._content_data, list):
             before = len(self._content_data)
@@ -6648,7 +6673,12 @@ class MessageCard(SimpleCardWidget):
                 )
             ]
             if len(self._content_data) != before:
-                self._render_tool_progress(immediate=False)
+                if self.viewer:
+                    self._render_tool_progress(immediate=False)
+                else:
+                    self._pending_content = self._content_data
+            return
+        if not getattr(self, "viewer", None):
             return
         # 块从 DOM 移除 → 该工具不再需要 save/restore 保护（pending 移除）
         try:

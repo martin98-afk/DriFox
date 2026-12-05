@@ -19,6 +19,7 @@ class UIConversationAdapter(QObject):
     content_received = pyqtSignal(str)
     reasoning_content_received = pyqtSignal(str)
     thinking_started = pyqtSignal()
+    output_phase_finished = pyqtSignal(str)
     tool_call_started = pyqtSignal(str, str, dict, str)  # id, name, args, round
     tool_args_updated = pyqtSignal(str, str, dict)
     tool_result_received = pyqtSignal(str, str, dict, object)
@@ -53,6 +54,9 @@ class UIConversationAdapter(QObject):
 
     def on_reasoning_content_received(self, piece: str):
         self.reasoning_content_received.emit(piece)
+
+    def on_output_phase_finished(self, phase: str):
+        self.output_phase_finished.emit(phase)
 
     def on_thinking_started(self):
         self.thinking_started.emit()
@@ -103,6 +107,7 @@ class UIConversationAdapter(QObject):
             "content_received": self.on_content_received,
             "reasoning_content_received": self.on_reasoning_content_received,
             "thinking_started": self.on_thinking_started,
+            "output_phase_finished": self.on_output_phase_finished,
             "tool_call_started": self.on_tool_call_started,
             "tool_args_updated": self.on_tool_args_updated,
             "tool_result_received": self.on_tool_result_received,

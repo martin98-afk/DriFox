@@ -268,6 +268,7 @@ def _build_token_usage(last_usage: Dict[str, Any], cache_stats=None) -> Dict[str
 class OpenAIChatWorker(QThread):
     content_received = pyqtSignal(str)
     reasoning_content_received = pyqtSignal(str)  # DeepSeek thinking mode
+    output_phase_finished = pyqtSignal(str)  # 本次模型调用输出已定型
     thinking_started = pyqtSignal()  # 新一轮思考开始（多轮工具迭代时每轮触发）
     error_occurred = pyqtSignal(str)
     finished_with_content = pyqtSignal(str)
@@ -282,7 +283,7 @@ class OpenAIChatWorker(QThread):
     retry_status = pyqtSignal(str, int, int, float)  # error_type, attempt, max_retries, wait_time
     retry_resolved = pyqtSignal()  # 重试成功，恢复正常状态
     context_updated = pyqtSignal(int, int, bool)  # token_count, limit, from_api，每轮 API 调用后实时更新
-    _DEFERRED_PREVIEW_TOOLS = {"question", "subagent", "subagent_reply", "subagent_para", "todowrite", "todoread"}
+    _DEFERRED_PREVIEW_TOOLS = {"question", "subagent", "subagent_para", "todowrite", "todoread"}
 
     # ========== Worker 硬性寿命守卫（防 Stop hook / hook 队列注入无限续命）==========
     # Stop hook CONTINUE 与退出前 hook 队列注入反复 continue 会让 run() 永不返回：
@@ -2591,10 +2592,15 @@ class OpenAIChatWorker(QThread):
                     msg_count=len(current_messages),
                 )
 
+                phase = "process" if tool_calls_found else "final"
+                if self._stop_hook_active:
+                    phase = "stop_continuation"
+                self.output_phase_finished.emit(phase)
+
                 if not tool_calls_found:
                     response_sequence = self._build_response_message_sequence()
                     current_messages.extend(response_sequence)
-                    current_session_messages.extend(response_sequence)
+                    current_session_messages.extend(self._display_sequence(response_sequence, phase))
                     self._current_session_messages = list(current_session_messages)
                     # 更新 API 消息缓存：追加响应消息
                     self._append_to_api_cache(response_sequence)
@@ -2788,7 +2794,7 @@ class OpenAIChatWorker(QThread):
                     )
                     response_sequence = self._build_response_message_sequence([question_result])
                     current_messages.extend(response_sequence)
-                    current_session_messages.extend(response_sequence)
+                    current_session_messages.extend(self._display_sequence(response_sequence, phase))
                     self._current_session_messages = list(current_session_messages)
                     # 更新 API 消息缓存
                     self._append_to_api_cache(response_sequence)
@@ -2867,7 +2873,7 @@ class OpenAIChatWorker(QThread):
                 # [T28 L4] 与上方 clear 对齐（chunks 已合入 response_sequence）
                 self._chunks_total_len = 0
                 current_messages.extend(response_sequence)
-                current_session_messages.extend(response_sequence)
+                current_session_messages.extend(self._display_sequence(response_sequence, phase))
                 self._current_session_messages = list(current_session_messages)
 
                 # ====== PostAssistantMessage hook：assistant 响应后触发 ======
@@ -3034,6 +3040,11 @@ class OpenAIChatWorker(QThread):
         if model_name:
             msg["model_name"] = model_name
         return msg
+
+    @staticmethod
+    def _display_sequence(sequence, phase):
+        """阶段只写入会话副本，API 缓存使用原始响应序列。"""
+        return [dict(msg, _output_phase=phase) if msg.get("role") == "assistant" else msg for msg in sequence]
 
     def _build_response_message_sequence(self, tool_results=None) -> List[Dict]:
         """构建响应消息序列（性能优化版）"""

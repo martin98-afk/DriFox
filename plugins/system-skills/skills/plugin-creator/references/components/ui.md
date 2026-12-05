@@ -41,7 +41,7 @@ def register_ui(registry):
 
 ### UI 扩展点总表（UIPluginRegistry 实测 17 个注册方法，两层）
 
-**常用层（8 个）**：
+**常用层**：
 
 | 扩展点 | 注册方法（关键参数） | 场景 |
 |--------|---------------------|------|
@@ -53,8 +53,9 @@ def register_ui(registry):
 | 输入框按钮 | `register_input_button(plugin_name, button_id, icon_path, icon_light_path, tooltip, group, priority, on_click, on_right_click)` | 输入区旁自定义按钮 |
 | 右键菜单 | `register_context_menu_action(plugin_name, action_id, target, label, action_func, enabled_func, separator_before, priority)` | 定制上下文菜单；action_func(ctx)->bool |
 | 设置卡片 | `register_settings_card(plugin_name, card_id, title, widget_class, group, priority, section)` | 设置页自定义卡片 |
+| 标题栏配套列表 | `register_titlebar_list(plugin_name, tab_id, label, widget_factory, ...)` | 顶部常驻 tab 替换会话列表及「新建对话」行。传 `card_id` 可同步打开右侧详情，宿主默认提供窄栏展开按钮；实现 `set_compact(bool)` 可自绘折叠态。点击、命令和快捷键均同步列表 |
 
-**高级层（9 个，一行签名）**：
+**高级层（一行签名）**：
 
 | 扩展点 | 签名要点 |
 |--------|---------|
@@ -63,6 +64,10 @@ def register_ui(registry):
 | 欢迎动作 | `register_welcome_action(plugin_name, action, handler(content, ctx))`；欢迎 tab HTML 内 `.context-tag` 点击派发，后注册覆盖先注册 |
 | @提及提供者 | `register_mention_provider(plugin_name, provider_id, list_func()->[{...}], on_selected)`；条目渲染在 @ 卡片顶部 |
 | 标题栏 tab | `register_titlebar_tab(plugin_name, tab_id, label, icon_path, on_click, card_id, priority)`；icon 无主题感知，建议纯文字 label；`card_id` 声明式绑定浮动卡（框架生成唤出回调，已可见忽略不关闭） |
+
+标题栏列表工厂签名为 `widget_factory(parent, context)`，首次选中该 tab 时惰性调用。宿主会缓存返回的 `QWidget`，并在插件热重载或卸载时销毁。context 包含 `tab_id`、`list_id`、`panel`、`main_widget`、`window_id`、`services` 和 `capabilities`。选择内置「对话」tab 会恢复原生对话列表。
+
+完整例子见 `ui-plugin-creator/examples/titlebar-list/`，注册模板见 `ui-plugin-creator/references/templates-entries.md` §11。
 
 **主入口声明（推荐，一处注册多处分发）**：在 `register_floating_card` 的 metadata 里声明
 `"primary_entry": {"kind": "titlebar" | "sidebar", "label": str, "priority": int, "icon_path": str}`

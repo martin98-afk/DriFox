@@ -1,4 +1,5 @@
 """只读消息展示契约。每张消息卡只解析一次方式，注册和卸载由 UI 注册表管理。"""
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Callable, NamedTuple
 
@@ -6,6 +7,58 @@ from loguru import logger
 
 PREFIX = 'message_output:'
 SELECTOR = 'message_output_selection'
+
+
+class LayoutItem(NamedTuple):
+    kind: str
+    phase: str
+    name: str
+    state: str
+
+
+def _tool_state(block):
+    if block.get("type") == "tool_streaming":
+        return "running"
+    return "failed" if block.get("success") is False else "done"
+
+
+def layout_items(kinds, blocks):
+    """仅公开排版所需的元数据，包括原本在正文区显示的编辑工具。"""
+    items = []
+    for kind, block in zip(kinds, blocks, strict=True):
+        if block.get("type") in ("tool_result", "tool_streaming"):
+            items.append(LayoutItem("tool", "process", str(block.get("name") or ""), _tool_state(block)))
+        else:
+            phase = "process" if kind == "reasoning" else block.get("_output_phase", "unknown")
+            items.append(LayoutItem(kind, phase, "", ""))
+    return tuple(items)
+
+
+_VIEW_FIELDS = {
+    "text": ("text",),
+    "reasoning": ("content",),
+    "tool_streaming": ("name", "tool_call_id", "preview", "char_count", "completed", "add_lines", "del_lines"),
+    "tool_result": ("name", "tool_call_id", "arguments", "result", "success", "diff", "echarts"),
+    "custom": ("custom_type", "data"),
+    "image_url": ("image_url",),
+    "input_image": ("image_url", "file_id"),
+    "image": ("image", "source"),
+    "image_ref": ("image_ref",),
+}
+
+
+def message_view_snapshot(blocks, *, streaming, history):
+    """只传展示字段，嵌套参数与宿主隔离。"""
+    visible = []
+    for block in blocks:
+        kind = block.get("type")
+        item = {key: deepcopy(block[key]) for key in _VIEW_FIELDS.get(kind, ()) if key in block}
+        item["type"] = kind
+        item["phase"] = "process" if kind in ("reasoning", "tool_streaming", "tool_result") else block.get(
+            "_output_phase", "unknown"
+        )
+        visible.append(item)
+    return {"version": 1, "streaming": streaming, "history": history, "blocks": visible}
 
 
 class SummaryItem(NamedTuple):
@@ -26,9 +79,7 @@ def summary_items(kinds, blocks):
         args = block.get('arguments')
         path = (args.get('path') or args.get('file_path')) if isinstance(args, dict) else None
         target = targets.setdefault(path, len(targets)) if isinstance(path, str) and path else None
-        state = ('running' if block.get('type') == 'tool_streaming' else
-                 'failed' if block.get('success') is False else 'done')
-        items.append(SummaryItem(kind, str(block.get('name') or ''), state, target))
+        items.append(SummaryItem(kind, str(block.get('name') or ''), _tool_state(block), target))
     return tuple(items)
 
 
@@ -54,6 +105,20 @@ class OutputMode:
     groups: Callable | None = None
     css: str = ''
     summary: Callable | None = None
+    plan: Callable | None = None
+    view_factory: Callable | None = None
+    streaming_layout: "OutputMode | None" = None
+
+    def layout_for(self, streaming):
+        return self.streaming_layout if streaming and self.streaming_layout is not None else self
+
+    @property
+    def uses_phases(self):
+        return self.plan is not None or self.view_factory is not None
+
+    @property
+    def grouped(self):
+        return self.groups is not None or self.plan is not None
 
     def describe(self, items):
         if self.summary is not None:
@@ -66,11 +131,19 @@ class OutputMode:
         counts = [(name, sum(i.kind == kind for i in items)) for name, kind in (('思考', 'reasoning'), ('工具', 'tool'))]
         return ' · '.join(f'{name} {n} 次' for name, n in counts if n) or '消息详情'
 
-    def layout(self, kinds, *, streaming):
-        if self.groups is None:
+    def layout(self, kinds, *, streaming, items=None):
+        mode = self.layout_for(streaming)
+        if mode is not self:
+            return mode.layout(kinds, streaming=streaming, items=items)
+        if not self.grouped:
             return ()
         try:
-            groups = tuple(self.groups(kinds, streaming=streaming))
+            if self.plan is not None:
+                if items is None:
+                    items = tuple(LayoutItem(kind, "unknown", "", "") for kind in kinds)
+                groups = tuple(self.plan(items, streaming=streaming))
+            else:
+                groups = tuple(self.groups(kinds, streaming=streaming))
             end = 0
             for start, stop, opened in groups:
                 if (type(start) is not int or type(stop) is not int or type(opened) is not bool

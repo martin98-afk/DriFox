@@ -173,6 +173,21 @@ class TestSessionsBodyVisual:
         assert 'class="welcome-session-search"' in empty
         assert "未找到匹配的会话" in empty
 
+    def test_search_focus_ring_only_for_keyboard(self):
+        """搜索框蓝框只在键盘 Tab 聚焦时出现，鼠标点击不得残留（Qt WebEngine
+        对鼠标点击也命中 :focus-visible）。CSS 须有 .welcome-session-search:not(.pointer-focus):focus-visible
+        限定，JS 须有 pointerdown 打标记 + blur 清除。"""
+        from app.widgets import card_viewers as cv
+
+        with open(cv.__file__, encoding="utf-8") as fh:
+            text = fh.read()
+        assert ".welcome-session-search:not(.pointer-focus):focus-visible" in text, (
+            "搜索框 focus-visible 须排除鼠标来源焦点"
+        )
+        assert "welcome-session-search" in text and "pointerdown" in text, (
+            "须有 pointerdown 标记鼠标来源焦点"
+        )
+
     def test_css_dead_rules_removed(self):
         """废弃 CSS 规则同步删除，避免留死代码"""
         # 样式表在 card_viewers 的骨架模板里（不在 message_card 源码）

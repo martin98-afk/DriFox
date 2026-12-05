@@ -40,10 +40,7 @@ INTERACTIVE_ONLY_TOOLS = frozenset({
     "subagent_para",  # 兼容旧插件工具
     "subagent_list",
     "subagent",       # 派发子代理任务，需要后续交互查询
-    "subagent_reply",     # 续聊子代理
-    "subagent_message",   # 运行中插话
     "subagent_create",    # 创建子代理实体
-    "subagent_close",     # 关闭子代理实例
     "subagent_thread",   # 单子线程控制同样禁止嵌套
     "subagent_status",   # 查询子代理任务状态
     "todowrite",      # 待办事项管理，纯交互式工具

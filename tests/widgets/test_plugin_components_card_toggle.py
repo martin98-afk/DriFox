@@ -96,7 +96,7 @@ def env(monkeypatch, qapp):
     monkeypatch.setattr("app.core.services.plugin_host_service.PluginHostService.get_instance", staticmethod(lambda: fake_host))
 
     monkeypatch.setattr(
-        "app.widgets.cards.settings.plugin_components_card.estimate_component_tokens", lambda p, c: (10, 2)
+        "app.widgets.cards.settings.plugin_components_card.estimate_component_tokens", lambda p, c: (10, 2, 2)
     )
 
     card = PluginComponentsCard(components=("tools",))
@@ -284,7 +284,7 @@ class TestSideEffectOnlyRow:
     def test_apply_state_marks_zero_tool_plugin(self, env, monkeypatch, qapp):
         card, _state, pm = env
         monkeypatch.setattr(
-            "app.widgets.cards.settings.plugin_components_card.estimate_component_tokens", lambda p, c: (0, 0)
+            "app.widgets.cards.settings.plugin_components_card.estimate_component_tokens", lambda p, c: (0, 0, 0)
         )
         section = card._pool[_PLUGIN]
         card._apply_state(section, (_PLUGIN, True, "", [_COMP]), None, pm)
@@ -297,7 +297,7 @@ class TestSideEffectOnlyRow:
         card, state, pm = env
         state["component_enabled"] = False
         monkeypatch.setattr(
-            "app.widgets.cards.settings.plugin_components_card.estimate_component_tokens", lambda p, c: (0, 0)
+            "app.widgets.cards.settings.plugin_components_card.estimate_component_tokens", lambda p, c: (0, 0, 0)
         )
         section = card._pool[_PLUGIN]
         card._apply_state(section, (_PLUGIN, True, "", [_COMP]), None, pm)

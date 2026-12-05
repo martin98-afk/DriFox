@@ -14,7 +14,7 @@ import sys
 from functools import lru_cache
 
 # ── 模块级缓存：避免 paintEvent 中反复解析 rgba 字符串 ──
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from loguru import logger
 from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal, pyqtProperty, QPropertyAnimation, QVariantAnimation
@@ -1724,7 +1724,7 @@ class UIPluginRow(_SidebarRow):
         kind: str = "card",
     ):
         super().__init__(parent)
-        self._title = title  # 存储标题，图标 tooltip 使用（侧边栏收起时只剩图标）
+        self._title = title  # 存储标题（收起态行级 tooltip 由调用方按此标题挂）
         self._plugin_name = plugin_name  # 存储插件名，主题刷新时重新获取图标
         # 主题感知原始图标（get_icon 的 _ThemeIconEngine）。无 plugin_name 的
         # 行（如「插件扩展」入口）不能从插件配置重取，靠这份 QIcon 在明暗
@@ -1738,10 +1738,15 @@ class UIPluginRow(_SidebarRow):
         self._context_handlers = {}  # QAction → (动作, 参数)，菜单关闭后分发
         self._icon_label = QLabel(self)
         self._icon_label.setFixedSize(scale_icon_size(16), scale_icon_size(16))
-        # 图标 tooltip：收起态只有图标时悬浮可见插件名（与 TabItem 一致）
-        self._icon_label.setToolTip(title)
+        # tooltip 统一挂整行（见 _setup_ui / refresh_ui_plugins），图标不再单独挂：
+        # 全局 setToolTip monkey-patch 会给图标装独立 filter，父行再挂就成双 tooltip。
+        # 收起态行几何仍覆盖图标，行级 filter 照样出提示。
         # 使用与 TabItem 同款的 _ElidedLabel，收起时自动省略文本
         self._title_label = _ElidedLabel(title, self)
+        # _ElidedLabel 构造时按默认行为 setToolTip(全文)，全局 monkey-patch 会给它
+        # 装独立 filter；行级 tooltip 已覆盖整行几何，标签再挂一份就是双 tooltip。
+        # 清空 tooltip 后其 filter 的 Enter 分支读到空串不再弹（无须卸载 filter）。
+        self._title_label.setToolTip("")
         self._compact = False  # 紧凑模式（侧边栏折叠态：只保留图标）
         self._compact_saved: Optional[dict] = None  # 紧凑态恢复现场
 
@@ -2025,6 +2030,11 @@ class TabPanel(QWidget):
         self._mode: str = PANEL_MODE_LIST
         self._tree_scroll: Optional[ScrollArea] = None
         self._tree_widget: Optional[WorkspaceTree] = None
+        # 标题栏常驻 tab 配套的插件列表，惰性挂载到会话列表区域。
+        self._titlebar_list_host: Optional[QWidget] = None
+        self._titlebar_list_widgets: Dict[str, QWidget] = {}
+        self._titlebar_list_infos: Dict[str, Any] = {}
+        self._active_titlebar_list_id: Optional[str] = None
         self._tree_snapshot = None  # 树节点签名，用于跳过无变化的重建
         self._plugin_divider: Optional[QFrame] = None  # 常驻区 pin ↔ 非 pin 的分隔线（重建时重建）
         self._setup_ui()
@@ -2243,6 +2253,25 @@ class TabPanel(QWidget):
         self._apply_scroll_surface(self._tree_widget)
         self._tree_scroll.setVisible(False)
         layout.addWidget(self._tree_scroll, 1)
+
+        # ── 标题栏 tab 配套列表区域 ──
+        # 与原生会话列表 / 工作区树共用同一块伸缩空间，保留上方「新建对话」
+        # 与下方账户栏。插件列表自行决定内容和滚动策略。
+        self._titlebar_list_host = QWidget(self)
+        self._titlebar_list_host.setObjectName("titlebarListHost")
+        self._titlebar_list_host.setStyleSheet("background: transparent;")
+        _titlebar_list_layout = QVBoxLayout(self._titlebar_list_host)
+        _titlebar_list_layout.setContentsMargins(0, 0, 0, 0)
+        _titlebar_list_layout.setSpacing(0)
+        self._list_expand_button = QToolButton(self._titlebar_list_host)
+        self._list_expand_button.setAutoRaise(True)
+        self._list_expand_button.setCursor(Qt.PointingHandCursor)
+        self._list_expand_button.setFixedSize(32, 32)
+        self._list_expand_button.clicked.connect(self._expand_titlebar_list)
+        _titlebar_list_layout.addWidget(self._list_expand_button, 0, Qt.AlignHCenter | Qt.AlignTop)
+        self._list_expand_button.hide()
+        self._titlebar_list_host.setVisible(False)
+        layout.addWidget(self._titlebar_list_host, 1)
 
         # ── 分隔线 ──
         self._separator = QFrame(self)
@@ -2509,6 +2538,9 @@ class TabPanel(QWidget):
                 row.positionRequested.connect(self._on_ui_plugin_position_requested)
                 row.popoutRequested.connect(lambda cid=key: self._on_ui_plugin_popout_requested(cid))
             row.pinToggled.connect(self._on_ui_plugin_pin_toggled)
+            # tooltip 只挂行级一份（图标已不单独挂，避免双 tooltip）；
+            # 行几何覆盖图标，收起态悬浮仍能出插件名。
+            install_hover_tooltip(row, title)
             self._system_plugin_layout.addWidget(row)
             self._system_plugin_buttons.append(row)
             if plugin_name in pinned:
@@ -4036,6 +4068,19 @@ class TabPanel(QWidget):
             rebuild: 是否立即重建布局。构造期传 False —— 见 _setup_ui 末尾
                 的延后构建说明（宿主 TabManagerWindow 可能还没初始化完）。
         """
+        custom_list_active = self._active_titlebar_list_id is not None
+        self._top_bar.setVisible(not custom_list_active)
+        if custom_list_active:
+            if self._tree_scroll is not None:
+                self._tree_scroll.setVisible(False)
+            if self._tree_header is not None:
+                self._tree_header.setVisible(False)
+            if self._scroll_area is not None:
+                self._scroll_area.setVisible(False)
+            if self._titlebar_list_host is not None:
+                self._titlebar_list_host.setVisible(True)
+            self._apply_titlebar_list_mode()
+            return
         tree_active = self._mode == PANEL_MODE_TREE and not self._collapsed
         if self._tree_scroll is not None:
             self._tree_scroll.setVisible(tree_active)
@@ -4100,13 +4145,132 @@ class TabPanel(QWidget):
             pass
 
     def _active_list_container(self) -> QWidget:
-        """当前生效的行容器（树模式 → 树 widget；否则列表 widget）
-
-        右键菜单命中测试需要按屏幕坐标找子控件，必须先确定搜哪棵树。
-        """
+        """当前生效的列表容器。"""
+        if self._active_titlebar_list_id is not None:
+            widget = self._titlebar_list_widgets.get(self._active_titlebar_list_id)
+            if widget is not None:
+                return widget
         if self._tree_widget is not None and self._mode == PANEL_MODE_TREE and not self._collapsed:
             return self._tree_widget
         return self._list_widget
+
+    @property
+    def active_titlebar_list_id(self) -> Optional[str]:
+        """当前显示的标题栏配套列表 ID。"""
+        return self._active_titlebar_list_id
+
+    def _expand_titlebar_list(self) -> None:
+        if self._collapsed:
+            self._toggle_sidebar()
+
+    def _apply_titlebar_list_mode(self) -> None:
+        tab_id = self._active_titlebar_list_id
+        if tab_id is None:
+            return
+        widget = self._titlebar_list_widgets[tab_id]
+        info = self._titlebar_list_infos[tab_id]
+        compact = getattr(widget, "set_compact", None)
+        has_compact = callable(compact)
+        if callable(compact):
+            try:
+                compact(self._collapsed)
+            except Exception:
+                logger.exception(f"[TabPanel] {info.plugin_name}/{tab_id} 切换列表折叠态失败")
+                has_compact = False
+        use_button = self._collapsed and not has_compact
+        widget.setVisible(not use_button)
+        button = self._list_expand_button
+        if use_button:
+            from app.plugins.managers.plugin_manager import PluginManager
+
+            icon = QIcon(info.icon_path)
+            if icon.isNull():
+                icon = self._get_plugin_icon(PluginManager.get_instance(), info.plugin_name)
+            button.setIcon(icon if icon and not icon.isNull() else get_icon("tab切换"))
+            label = f"展开{info.label or tab_id}列表"
+            button.setToolTip(label)
+            button.setAccessibleName(label)
+        button.setVisible(use_button)
+
+    def has_titlebar_list(self, tab_id: str) -> bool:
+        return tab_id in self._titlebar_list_infos
+
+    def sync_titlebar_lists(self, infos) -> None:
+        """同步注册表中的标题栏配套列表，并清理热卸载的 widget。"""
+        incoming = {info.tab_id: info for info in infos or ()}
+        active_id = self._active_titlebar_list_id
+        for tab_id in list(self._titlebar_list_infos):
+            if tab_id in incoming and self._titlebar_list_infos[tab_id] is incoming[tab_id]:
+                continue
+            widget = self._titlebar_list_widgets.pop(tab_id, None)
+            if widget is not None:
+                widget.hide()
+                widget.deleteLater()
+            self._titlebar_list_infos.pop(tab_id, None)
+        self._titlebar_list_infos.update(incoming)
+        if active_id not in incoming:
+            self.show_conversation_list()
+        elif active_id not in self._titlebar_list_widgets:
+            self._active_titlebar_list_id = None
+            self.show_titlebar_list(active_id)
+
+    def show_titlebar_list(self, tab_id: str) -> bool:
+        """显示指定标题栏 tab 的插件列表，首次显示时惰性创建。"""
+        info = self._titlebar_list_infos.get(tab_id)
+        if info is None:
+            return False
+        widget = self._titlebar_list_widgets.get(tab_id)
+        if widget is None:
+            host = self._resolve_tab_host()
+            from app.plugins.registries.ui_plugin_registry import callback_context
+
+            def list_context():
+                window = host.get_current_window() if host is not None else None
+                snapshot = getattr(window, "_resolve_theme_snapshot", None)
+                theme = snapshot() if callable(snapshot) else {"is_dark": isDarkTheme()}
+                return callback_context(
+                    info.plugin_name, window, {**theme, "tab_id": tab_id, "list_id": tab_id, "panel": self}
+                )
+
+            try:
+                if info.accepts_context:
+                    context = list_context()
+                    context["context_provider"] = list_context
+                    widget = info.widget_factory(self._titlebar_list_host, context)
+                else:
+                    widget = info.widget_factory(self._titlebar_list_host)
+                if not isinstance(widget, QWidget):
+                    raise TypeError("列表工厂必须返回 QWidget")
+            except Exception:
+                logger.exception(f"[TabPanel] {info.plugin_name}/{tab_id} 创建列表失败")
+                widget = QLabel(f"{info.label or tab_id}列表加载失败", self._titlebar_list_host)
+                widget.setWordWrap(True)
+                widget.setAlignment(Qt.AlignTop | Qt.AlignHCenter)
+            self._titlebar_list_widgets[tab_id] = widget
+            self._titlebar_list_host.layout().addWidget(widget)
+        refresh_data = getattr(widget, "refresh_data", None)
+        if callable(refresh_data):
+            try:
+                refresh_data()
+            except Exception:
+                logger.exception(f"[TabPanel] {info.plugin_name}/{tab_id} 刷新列表失败")
+        for current_id, current in self._titlebar_list_widgets.items():
+            if current_id != tab_id:
+                current.hide()
+        self._active_titlebar_list_id = tab_id
+        self._apply_mode_visibility(rebuild=False)
+        return True
+
+    def show_conversation_list(self) -> None:
+        """回到内置会话列表区域。"""
+        if self._active_titlebar_list_id is None:
+            return
+        self._active_titlebar_list_id = None
+        for widget in self._titlebar_list_widgets.values():
+            widget.setVisible(False)
+        if self._titlebar_list_host is not None:
+            self._titlebar_list_host.setVisible(False)
+        self._apply_mode_visibility(rebuild=False)
 
     # ── 工作区树：数据编排 + 布局重建 ───────────────────────────────
     def _tab_owners(self, windows) -> List[tuple]:
@@ -4845,6 +5009,15 @@ class TabPanel(QWidget):
         self._reapply_scroll_styles()
         for content in (self._list_widget, self._tree_widget):
             self._apply_scroll_surface(content)
+        if self._list_expand_button.isVisible():
+            self._apply_titlebar_list_mode()
+        for tab_id, widget in self._titlebar_list_widgets.items():
+            refresh = getattr(widget, "refresh_style", None)
+            if callable(refresh):
+                try:
+                    refresh()
+                except Exception:
+                    logger.exception(f"[TabPanel] {self._titlebar_list_infos[tab_id].plugin_name}/{tab_id} 刷新列表主题失败")
         _TRC.timer_end("tab_scroll")
         # 「工作区」标题行样式（颜色/字号随主题与字体缩放）
         _TRC.timer_start("tab_header")

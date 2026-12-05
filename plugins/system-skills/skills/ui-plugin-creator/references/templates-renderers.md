@@ -1,8 +1,8 @@
-﻿# UI 插件代码模板 — 内容块渲染器 / 消息元素工厂
+﻿# UI 插件代码模板 — 内容块渲染器 / 消息元素工厂 / 输出分组
 
-> 何时读：在聊天消息流中渲染自定义 HTML 内容、接管特定消息结构时。
+> 何时读：在聊天消息流中渲染自定义 HTML 内容、接管特定消息结构，或按阶段折叠现有消息块时。
 > 前置依赖：architecture.md（渲染链路）；渲染器只做展示，交互走 data 属性桥接。
-> 产出：register_content_renderer / register_message_factory 注册代码。
+> 产出：register_content_renderer / register_message_factory / register_output_mode 注册代码。
 
 ## 二、内容块渲染器模板
 
@@ -109,6 +109,26 @@ def my_message_factory(message: dict, parent) -> QWidget:
     # 返回 QWidget，兜底走默认 MessageCard
     return None  # 暂时回退到默认渲染
 ```
+
+## 四、消息输出分组模板
+
+在 UI 插件的 `register_ui` 中注册输出方式。只按块类型分组用 `groups(kinds, *, streaming)`；需要区分过程正文、最终答复或工具状态时用 `plan(items, *, streaming)`。
+
+```python
+def group_progress(items, *, streaming):
+    for index, item in enumerate(items):
+        if item.kind == "body" and item.phase == "process":
+            yield index, index + 1, False
+
+
+def register_ui(registry):
+    registry.register_output_mode(
+        "fold-progress", "折叠过程说明", "把工具轮的过程正文逐段收起。",
+        plan=group_progress, plugin_name="fold-progress",
+    )
+```
+
+回调返回按原顺序排列、互不重叠的 `(start, stop, opened)`，区间左闭右开。上例只收起已确认的过程正文，`final`（最终答复）、`stop_continuation`（Stop 续轮）和 `unknown`（尚未定型或旧记录）的正文自然留在组外。
 
 ---
 

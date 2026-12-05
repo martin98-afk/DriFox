@@ -551,6 +551,151 @@ class TestTitlebarTabSlot:
         assert "plugin_tab" not in tm.titleBar._tabs
         assert "plugin_tab" not in tm._plugin_titlebar_tab_ids
 
+    def test_list_tab_opens_bound_card_and_chat_restores_navigation(self, qtbot):
+        from PyQt5.QtCore import Qt
+        from PyQt5.QtWidgets import QLabel
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        tm = TabManagerWindow.create_instance()
+        tm.show()
+        reg = UIPluginRegistry.get_instance()
+        card_id = "test-meeting-detail"
+        reg.register_floating_card("pt", card_id, QLabel, "full", title="详情")
+        contexts = []
+
+        def make_list(parent, context):
+            contexts.append(context)
+            return QLabel("会议列表", parent)
+
+        reg.register_titlebar_list("pt", card_id, "会议", make_list, card_id=card_id)
+        try:
+            tm._sync_plugin_titlebar_tabs()
+            panel = tm._tab_panel
+            button = tm.titleBar._tabs[card_id]
+            qtbot.mouseClick(button, Qt.LeftButton)
+            card = reg.get_floating_card_widget(card_id)
+            qtbot.waitUntil(lambda: card.isVisible() and panel.active_titlebar_list_id == card_id)
+            assert panel._new_chat_row.isVisible() is False
+            assert panel._titlebar_list_host.isVisible()
+            assert "is_dark" in contexts[0]["context_provider"]()
+
+            qtbot.mouseClick(tm.titleBar._tabs[CHAT_TAB_ID], Qt.LeftButton)
+            qtbot.mouseClick(button, Qt.LeftButton)
+            qtbot.waitUntil(lambda: not tm._tab_switch_queue)
+            assert card.isVisible() and panel.active_titlebar_list_id == card_id
+            assert len(contexts) == 1
+
+            qtbot.mouseClick(tm.titleBar._tabs[CHAT_TAB_ID], Qt.LeftButton)
+            qtbot.waitUntil(lambda: panel._new_chat_row.isVisible() and not card.isVisible())
+            assert not panel._titlebar_list_host.isVisible()
+        finally:
+            reg.unload_plugin("pt")
+            tm._sync_plugin_titlebar_tabs()
+
+    def test_list_factory_failure_and_legacy_factory_after_reload(self, qtbot):
+        from PyQt5.QtWidgets import QLabel
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        tm = TabManagerWindow.create_instance()
+        reg = UIPluginRegistry.get_instance()
+        calls = []
+
+        def broken(parent, context=None):
+            calls.append(context)
+            raise TypeError("插件内部异常")
+
+        reg.register_titlebar_list("pt", "broken-list", "会议", broken)
+        try:
+            reg.invoke_titlebar_tab("broken-list")
+            panel = tm._tab_panel
+            assert panel._titlebar_list_widgets["broken-list"].text() == "会议列表加载失败"
+            reg.invoke_titlebar_tab("broken-list")
+            assert len(calls) == 1 and calls[0]["tab_id"] == "broken-list"
+            tm._show_conversation_view()
+            assert not panel._top_bar.isHidden()
+            reg.register_titlebar_list("pt", "broken-list", "会议", lambda parent: QLabel("已恢复", parent))
+            tm._sync_plugin_titlebar_tabs()
+            reg.invoke_titlebar_tab("broken-list")
+            assert panel._titlebar_list_widgets["broken-list"].text() == "已恢复"
+        finally:
+            reg.unload_plugin("pt")
+            tm._sync_plugin_titlebar_tabs()
+
+    def test_list_only_command_and_default_compact_button(self, qtbot):
+        from PyQt5.QtWidgets import QLabel
+        from app.core.commands.builtin_commands import FunctionCommandHandlers
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        tm = TabManagerWindow.create_instance()
+        tm.show()
+        reg = UIPluginRegistry.get_instance()
+        reg.register_titlebar_list("pt", "simple-list", "清单", lambda parent: QLabel("列表内容", parent))
+        try:
+            FunctionCommandHandlers.get("simple-list")("")
+            panel = tm._tab_panel
+            assert tm.titleBar._active_id == panel.active_titlebar_list_id == "simple-list"
+            widget = panel._titlebar_list_widgets["simple-list"]
+            panel.set_collapsed(True)
+            button = panel._list_expand_button
+            assert button.isVisible() and widget.isHidden()
+            assert button.accessibleName() == "展开清单列表"
+            button.click()
+            qtbot.waitUntil(lambda: widget.isVisible() and button.isHidden())
+            assert panel._titlebar_list_widgets["simple-list"] is widget
+            reg.unregister_titlebar_tab("pt", "simple-list")
+            assert not FunctionCommandHandlers.has("simple-list")
+        finally:
+            reg.unload_plugin("pt")
+            tm._sync_plugin_titlebar_tabs()
+
+    def test_shared_card_command_dispatches_list_callback_once(self, qtbot, monkeypatch):
+        from PyQt5.QtCore import Qt
+        from PyQt5.QtWidgets import QLabel
+        from app.core.commands.builtin_commands import FunctionCommandHandlers
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        tm = TabManagerWindow.create_instance()
+        tm.show()
+        reg = UIPluginRegistry.get_instance()
+        from app.main_widget import OpenAIChatToolWindow
+        from app.plugins.registries import ui_plugin_registry
+
+        tid = "shared-list"
+        calls = []
+        monkeypatch.setattr(ui_plugin_registry, "load_ui_command_shortcuts", lambda: {tid: "Ctrl+Alt+9"})
+        reg.register_floating_card(tid, tid, QLabel, "full")
+        reg.register_titlebar_list(tid, tid, "清单", lambda parent: QLabel(parent), on_click=lambda: calls.append(tid))
+        try:
+            tm._sync_plugin_titlebar_tabs()
+            qtbot.mouseClick(tm.titleBar._tabs[tid], Qt.LeftButton)
+            assert tm._tab_panel.active_titlebar_list_id == tid and calls == [tid]
+            qtbot.mouseClick(tm.titleBar._tabs[CHAT_TAB_ID], Qt.LeftButton)
+            FunctionCommandHandlers.get(tid)("")
+            qtbot.waitUntil(lambda: not tm._tab_switch_queue)
+            assert calls == [tid, tid]
+            assert tm.titleBar._active_id == tm._tab_panel.active_titlebar_list_id == tid
+            tm._show_conversation_view()
+            # 使用生产快捷键注册、命令分发和真实 Qt 键盘事件。
+            from types import MethodType
+            from PyQt5.QtWidgets import QWidget
+
+            chat = QWidget(tm)
+            chat._BUILTIN_COMMAND_HANDLER_NAMES = {}
+            for method in ("_clear_command_shortcuts", "_command_has_params", "_has_command_handler", "_execute_command"):
+                setattr(chat, method, MethodType(getattr(OpenAIChatToolWindow, method), chat))
+            monkeypatch.setattr(tm, "get_current_window", lambda: chat)
+            OpenAIChatToolWindow._register_command_shortcuts(chat, force=True)
+            tm.activateWindow()
+            qtbot.waitUntil(tm.isActiveWindow)
+            qtbot.keyClick(tm, Qt.Key_9, Qt.ControlModifier | Qt.AltModifier)
+            qtbot.waitUntil(lambda: tm._tab_panel.active_titlebar_list_id == tid)
+            assert tm.titleBar._active_id == tid and calls == [tid, tid, tid]
+            reg.unregister_titlebar_tab(tid, tid)
+            assert FunctionCommandHandlers.has(tid)
+        finally:
+            reg.unload_plugin(tid)
+            tm._sync_plugin_titlebar_tabs()
+
     def test_sidebar_pages_keep_active_page_visible_and_overflow_reachable(self, qtbot, monkeypatch):
         from PyQt5.QtCore import Qt, QTimer
         from PyQt5.QtWidgets import QApplication, QMenu

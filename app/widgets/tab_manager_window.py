@@ -1595,14 +1595,22 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._wb_in_preview = False
         _probe("p5.complete_setup.end")
 
+    def activate_registered_titlebar_tab(self, tab_id: str) -> None:
+        """命令和快捷键复用点击的高亮、排队与页面切换，并遵守当前窗口的可用页签。"""
+        if tab_id not in self._plugin_titlebar_tab_infos:
+            self._sync_plugin_titlebar_tabs()
+        if tab_id in self._plugin_titlebar_tab_infos:
+            self.titleBar.set_active_tab(tab_id)
+            self._on_titlebar_tab_clicked(tab_id)
+
     def _on_titlebar_tab_clicked(self, tab_id: str):
         """顶栏 tab 点击：「聊天」→ 对话视图；full 卡片 tab → 切换/显示；
-        插件常驻 tab 的展示由注册时的 on_click 回调处理，此处忽略。
+        插件常驻 tab 由注册回调展示内容，并同步左侧列表。
 
         ★ 重活延后：show/hide 卡片链路是主线程长任务（WebEngine 卡片首次
         创建 + 系统卡互斥批量显隐），同步执行会饿死滑动指示器的动画帧
         （实测「点 tab 看不到滑动、直接跳变」，内容轻时偶现正常）。
-        这里只入队，重活由 _drain_tab_switch_work 在动画结束后执行。
+        对话和临时卡片的切换由 _drain_tab_switch_work 在动画结束后执行。
         连点不取消只顺延：toggle 语义依赖执行时的卡片状态，乱序取消会
         产生与点击序列相反的最终状态。
 
@@ -1611,7 +1619,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         而这条路径此前完全没有同步点。
         """
         logger.debug(f"[TitleBar] tab clicked: {tab_id}")
-        self._enqueue_tab_switch_work(tab_id)
+        # 普通常驻入口在没有待处理切页时保持即时响应；快速连点按点击顺序派发。
+        info = self._plugin_titlebar_tab_infos.get(tab_id)
+        if info is not None and not self._tab_switch_queue:
+            self._activate_plugin_titlebar_tab(info)
+        else:
+            self._enqueue_tab_switch_work(tab_id)
         self._schedule_replace_highlight()
 
     def _enqueue_tab_switch_work(self, tab_id: str) -> None:
@@ -1634,10 +1647,29 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         tab_id = self._tab_switch_queue.pop(0)
         if tab_id == CHAT_TAB_ID:
             self._show_conversation_view()
-        elif tab_id not in self._plugin_titlebar_tab_ids:
+        elif info := self._plugin_titlebar_tab_infos.get(tab_id):
+            self._activate_plugin_titlebar_tab(info)
+        elif tab_id in self.titleBar._tabs:
             self._on_replace_tab_clicked(tab_id)
         if self._tab_switch_queue:
             QTimer.singleShot(0, self._drain_tab_switch_work)
+
+    def _activate_plugin_titlebar_tab(self, info) -> None:
+        """一次点击内完成右侧页面和配套列表的切换。"""
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        if info.on_click is not None:
+            UIPluginRegistry.dispatch_titlebar_callback(info)
+        elif self._tab_panel.has_titlebar_list(info.tab_id):
+            self._show_conversation_view()
+        self._sync_titlebar_list(info.tab_id)
+        if self._tab_panel.active_titlebar_list_id == info.tab_id:
+            self.titleBar.set_active_tab(info.tab_id)
+
+    def _sync_titlebar_list(self, tab_id: str) -> None:
+        panel = self._tab_panel
+        if panel.active_titlebar_list_id != tab_id and not panel.show_titlebar_list(tab_id):
+            panel.show_conversation_list()
 
     def _apply_win11_dwm_chrome(self):
         """Win11 DWM 窗口外观：圆角 + **不画**边框描边（Win10 及更早静默跳过）
@@ -4728,6 +4760,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._cache_slide_direction(self._replace_active.get(cur_wid), card_id)
         self._replace_active[cur_wid] = card_id
         self.titleBar.set_active_tab(card_id or CHAT_TAB_ID)
+        self._sync_titlebar_list(card_id or CHAT_TAB_ID)
 
     def _cache_slide_direction(self, old_tab_id, new_tab_id) -> None:
         """按 old/new 在 titleBar 的位置差缓存滑动方向（+1 右滑 / -1 左滑 / 0 未知）
@@ -4830,6 +4863,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 info = UIPluginRegistry.get_instance().get_floating_cards().get(cid)
                 self.titleBar.add_tab(cid, title, closable=True, plugin_name=getattr(info, "plugin_name", ""))
         self.titleBar.set_active_tab(active or CHAT_TAB_ID)
+        self._sync_titlebar_list(active or CHAT_TAB_ID)
 
     def _queue_team_membership_changed(self, payload: dict) -> None:
         # 工具线程增删成员时由 Qt 投递到 UI 线程。
@@ -5007,6 +5041,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         finally:
             self._suppress_replace_close = False
         self._replace_active[cur_wid] = CHAT_TAB_ID
+        panel = getattr(self, "_tab_panel", None)
+        if panel is not None:
+            panel.show_conversation_list()
         self.titleBar.set_active_tab(CHAT_TAB_ID)
 
     def _on_replace_tab_close_clicked(self, card_id: str) -> None:
@@ -6616,7 +6653,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         try:
             from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
-            infos = UIPluginRegistry.get_instance().get_titlebar_tabs()
+            registry = UIPluginRegistry.get_instance()
+            infos = registry.get_titlebar_tabs()
+            list_infos = registry.get_titlebar_lists()
             team_tabs = [info for info in infos if getattr(info, "metadata", {}).get("team_only")]
             if team_tabs:
                 pages = getattr(self, "_workspace_page_host", None)
@@ -6624,9 +6663,17 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 if pages:
                     pages.sync_team_pages(scope)
                 if scope is None:
+                    team_ids = {info.tab_id for info in team_tabs}
                     infos = [info for info in infos if info not in team_tabs]
+                    list_infos = [info for info in list_infos if info.tab_id not in team_ids]
         except Exception:
             infos = []
+            list_infos = []
+        panel = getattr(self, "_tab_panel", None)
+        if panel is not None:
+            panel.sync_titlebar_lists(list_infos)
+        active_list_id = getattr(panel, "active_titlebar_list_id", None) if panel is not None else None
+        previous_info = self._plugin_titlebar_tab_infos.get(active_list_id)
         active_id = self.titleBar._active_id
         valid_ids = {info.tab_id for info in infos}
         # 移除已卸载或不再注册的常驻 tab
@@ -6646,14 +6693,20 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             self.titleBar.add_tab(
                 info.tab_id,
                 info.label,
-                on_click=info.on_click,
                 closable=False,
                 icon_path=info.icon_path or "",
                 plugin_name=info.plugin_name,
             )
             self._plugin_titlebar_tab_ids.add(info.tab_id)
             self._plugin_titlebar_tab_infos[info.tab_id] = info
-        if active_id in valid_ids and active_id != self.titleBar._active_id:
+        if active_list_id in valid_ids:
+            current_info = self._plugin_titlebar_tab_infos[active_list_id]
+            if previous_info is not None and current_info is not previous_info and current_info.card_id:
+                # 热重载会同时销毁旧卡和列表；新列表需连接本次创建的卡片。
+                registry.reveal_floating_card(current_info.card_id)
+                panel.show_titlebar_list(active_list_id)
+            self.titleBar.set_active_tab(active_list_id, animate=False)
+        elif active_id in valid_ids and active_id != self.titleBar._active_id:
             self.titleBar.set_active_tab(active_id, animate=False)
 
     def _update_shared_launcher(self) -> None:

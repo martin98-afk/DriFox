@@ -1972,6 +1972,7 @@ class OpenAIChatToolWindow(ToolWindow):
             "content_received": self._on_content_received,
             "reasoning_content_received": self._on_reasoning_content_received,
             "thinking_started": self._on_thinking_started,
+            "output_phase_finished": self._on_output_phase_finished,
             "tool_call_started": self._on_tool_call_started,
             "tool_args_updated": self._on_tool_args_updated,
             "tool_call_sync_requested": self._request_tool_start_ui_sync,
@@ -9018,6 +9019,14 @@ class OpenAIChatToolWindow(ToolWindow):
             # 标记系统卡片处于打开状态
             self._system_cards_open = True
 
+            # 项目托盘（项目名 + 分支 chip）挂在输入框上沿的 ComposerTray 里，
+            # 不在 _input_card 内部，收起输入卡不会带走它；卡片打开期间它会
+            # 悬在卡片下方单独露出（用户实测：模型选择卡打开时「DriFox dev」
+            # 仍在）。随输入区一起让位，关闭时按欢迎布局状态恢复。
+            tray = self.__dict__.get("_project_tray")
+            if tray is not None:
+                tray.setVisible(False)
+
             self.input_area.setFocusPolicy(Qt.NoFocus)
             self._input_area_collapsed = True
             self._apply_bottom_input_stack_style(False)
@@ -9116,6 +9125,11 @@ class OpenAIChatToolWindow(ToolWindow):
             self.input_area.setFocusPolicy(Qt.ClickFocus)
             self._input_area_collapsed = False
             self._apply_bottom_input_stack_style(self.input_area.hasFocus())
+            # 恢复打开系统卡时让位的项目托盘：只在欢迎布局（空会话）下可见，
+            # 与 _set_welcome_layout 同一判据，避免非欢迎页凭空露出托盘。
+            tray = self.__dict__.get("_project_tray")
+            if tray is not None:
+                tray.setVisible(bool(getattr(self, "_welcome_layout_active", False)))
             card = self._input_card
             card.setMinimumHeight(0)
             target_h = int(getattr(self, "_input_card_uncollapsed_h", 91))
@@ -13246,7 +13260,7 @@ class OpenAIChatToolWindow(ToolWindow):
             session_bar.set_welcome_mode(active)
         elif session_bar is not None:
             session_bar.setVisible(not active)
-        self._project_tray.setVisible(active)
+        self._project_tray.setVisible(active and not getattr(self, "_system_cards_open", False))
         if active:
             self._project_tray.refresh(self._current_project, self._is_temp_scope)
 
@@ -24251,6 +24265,11 @@ class OpenAIChatToolWindow(ToolWindow):
             card.start_streaming_anim()
             card.append_reasoning(reasoning_piece)
 
+    def _on_output_phase_finished(self, phase: str):
+        card = self._current_assistant_card
+        if not getattr(self, "_is_destroyed", False) and hasattr(card, "finish_output_phase"):
+            card.finish_output_phase(phase)
+
     def _on_thinking_started(self):
         """新轮次思考开始，为当前助手卡片创建新的独立思考块"""
         if getattr(self, "_is_destroyed", False):
@@ -29640,13 +29659,14 @@ class OpenAIChatToolWindow(ToolWindow):
         agent_perms = agent.permission if agent else {}
         denied_tools = {name for name, val in agent_perms.items() if val in ("deny", False)}
 
-        from app.tools import get_builtin_tools_schema
+        from app.tools import compact_tool_schemas, get_builtin_tools_schema
 
         all_tools = get_builtin_tools_schema(
             agent_manager=agent_manager,
             builtin_tools=self.backend.tool_executor._builtin_tools if self.backend.tool_executor else None,
         )
-        return [t for t in all_tools if t.get("function", {}).get("name", "") not in denied_tools]
+        allowed = [t for t in all_tools if t.get("function", {}).get("name", "") not in denied_tools]
+        return compact_tool_schemas(allowed)
 
     # ── 独占 UI 模式（插件运行期锁定会话操作）─────────────────
 

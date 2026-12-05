@@ -1,6 +1,7 @@
 from app.plugins.sdk import caps_for
 
 from .compact import CSS, grouped_runs
+from .focus import execution_groups, execution_label
 from .settings import OutputSettingsCard
 from .summary import describe
 
@@ -40,6 +41,10 @@ def register_ui(registry):
 
     registry.register_output_mode('compact', '简洁', '按正文分组折叠思考与工具，单独标出失败次数。',
                                   groups=grouped_runs, css=CSS, summary=describe, plugin_name=NAME)
+    registry.register_output_mode(
+        "focus-summary", "聚焦总结", "生成时与简洁模式一致，结束后收起过程，保留总结和 Stop 续轮正文。",
+        streaming_layout="compact", plan=execution_groups, css=CSS, summary=execution_label, plugin_name=NAME,
+    )
     registry.register_ui_module('message_output_selection', current, plugin_name=NAME)
     registry.register_settings_card(NAME, 'stream_output_modes', '流式输出方式', SettingsCard,
                                     section='plugins', priority=20,

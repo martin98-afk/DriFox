@@ -201,12 +201,13 @@ def register(registry) -> None:
             agent_perms = agent.permission if agent else {}
             denied = {name for name, val in agent_perms.items() if val in ("deny", False)}
             try:
-                from app.tools import get_builtin_tools_schema
+                from app.tools import compact_tool_schemas, get_builtin_tools_schema
 
                 all_tools = get_builtin_tools_schema(agent_manager=am, builtin_tools=_builtin(host))
             except Exception:
                 return []
-            return [t for t in all_tools if t.get("function", {}).get("name", "") not in denied]
+            allowed = [t for t in all_tools if t.get("function", {}).get("name", "") not in denied]
+            return compact_tool_schemas(allowed)
 
         return schema
 

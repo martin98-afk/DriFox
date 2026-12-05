@@ -574,8 +574,8 @@
         },
         {
             "name": "system-message-output",
-            "description": "管理聊天消息的展示方式，内置按正文位置折叠思考与工具的简洁模式。",
-            "version": "0.2.0",
+            "description": "管理聊天消息的展示方式，内置按正文位置折叠思考与工具的简洁模式，以及保留最终答复和 Stop 续轮正文的聚焦总结模式。",
+            "version": "0.3.0",
             "author": "DriFoxx Team",
             "license": "GPL-3.0-or-later",
             "categories": [
