@@ -2037,13 +2037,20 @@ def _model_complete(host: Any):
                 timeout=timeout,
                 extra_headers=resolve_extra_headers(cfg, session_id),
             )
-            return chat_completion_text(
-                client,
-                model=model_name,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-            )
+            try:
+                return chat_completion_text(
+                    client,
+                    model=model_name,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+            finally:
+                # 每次代答都新建 client，不关就按调用次数泄连接池
+                try:
+                    client.close()
+                except Exception:  # noqa: BLE001 — 关闭失败不影响返回值
+                    pass
         except Exception as e:  # noqa: BLE001 - 代答失败由调用方降级
             logger.warning(f"[Capability] model.complete 调用失败（{model_name}）: {e}")
             return ""

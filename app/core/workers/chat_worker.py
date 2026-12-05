@@ -640,7 +640,7 @@ class OpenAIChatWorker(QThread):
         self._last_progress_ts = s.response.last_progress_ts
         self._last_line_est = s.response.last_line_est
         self._last_est_len = s.response.last_est_len
-        self._last_compaction_state = s.compaction.last_state
+        # _last_compaction_state 在下方与 _accumulated_tokens 一并处理（单向同步）
         # ⚠️ 会话消息单向同步（初始化读 state，之后以实例为准）。
         # state.session.current_messages 只在构造期写入一次（run 起点快照），
         # 运行中不会随工具迭代推进；若此处反向覆盖，每轮 API 调用前的
@@ -654,7 +654,18 @@ class OpenAIChatWorker(QThread):
         else:
             s.session.current_messages = self._current_session_messages
         self._last_usage = s.session.last_usage
-        self._accumulated_tokens = s.session.accumulated_tokens
+        # ⚠️ 同类单向同步：这两项由 sink / 状态机在实例侧推进，state 无写入方。
+        # 若每次 sync 都从 state 回读，_clear_pending_response_state（每轮 API 调用前）
+        # 会把 _accumulated_tokens 归零（token 累计统计失效）、把 _last_compaction_state
+        # 退回初始值（压缩状态去重失效，每轮重复 emit）。
+        if self.__dict__.get("_accumulated_tokens", None) is None:
+            self._accumulated_tokens = s.session.accumulated_tokens
+        else:
+            s.session.accumulated_tokens = self._accumulated_tokens
+        if self.__dict__.get("_last_compaction_state", None) is None:
+            self._last_compaction_state = s.compaction.last_state
+        else:
+            s.compaction.last_state = self._last_compaction_state
         self._compaction_cache = s.compaction.cache
         self._api_messages_cache = s.api_cache.cache
         self._api_messages_built = s.api_cache.built
