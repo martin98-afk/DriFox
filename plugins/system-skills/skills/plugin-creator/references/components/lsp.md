@@ -12,10 +12,7 @@ description: LSP（语言服务器）开发指南——文件位置、真实 sch
 
 ### 真实 schema
 
-**顶层直接是 `{服务器名: 配置}`，没有 `servers` 包装层。** 宿主解析在
-`app/core/lsp/lsp_manager.py`：全量走 `LspManager.initialize`，单插件增量
-热重载走 `LspManager.add_plugin_servers`。两者均遍历顶层 dict，逐服务器
-走 `LspServerConfig.from_dict`。写成 `{"servers": [...]}` 会在
+**顶层直接是 `{服务器名: 配置}`，没有 `servers` 包装层。** 宿主全量初始化与单插件增量热重载都遍历顶层 dict，逐服务器解析。写成 `{"servers": [...]}` 会在
 `LspManager` 报 `'list' object has no attribute 'get'`，LSP 列表为空。
 
 ```json
@@ -43,7 +40,7 @@ description: LSP（语言服务器）开发指南——文件位置、真实 sch
 | `installHint` | `""` | 设置卡显示的安装提示命令 |
 | `triggerDiagnostics` / `cliFallback` | `null` | 诊断触发 / CLI 兜底（进阶） |
 
-### 启动门禁（app/core/tools/mcp_lsp_safety.py）
+### 启动门禁
 
 | 来源 | 判定 |
 |------|------|
@@ -59,7 +56,7 @@ description: LSP（语言服务器）开发指南——文件位置、真实 sch
 
 ### 参考
 
-- 宿主实现：`app/core/lsp/lsp_config.py`（解析）、`lsp_manager.py`（注册/门禁）
-- 市场文档：[docs/lsp.md](https://github.com/martin98-afk/drifox-plugins/blob/main/docs/lsp.md)（若与宿主源码冲突，以宿主为准）
+- 宿主实现（解析 / 注册 / 门禁）在主程序内部，**装机环境不可见**；配置字段已在本文上方完整列出
+- 市场文档：[docs/lsp.md](https://github.com/martin98-afk/drifox-plugins/blob/main/docs/lsp.md)（若与宿主行为冲突，以实际运行结果为准）
 
 ---

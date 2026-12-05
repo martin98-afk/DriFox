@@ -211,8 +211,8 @@ def register_ui(registry) -> None:
         metadata={
             "icon_dark": str(icons_dir / "icon.svg"),
             "icon_light": str(icons_dir / "icon_light.svg"),
-            "full_card": True,     # 可被标题栏 full tab 接管（同设置卡）
             "hide_sidebar": True,  # 入口只有标题栏 tab，侧边栏不重复列出
+            # 全窗口卡判据在 container="full" 本身；full_card=True 是全仓零消费方遗留键，勿写
             # 主入口声明：框架自动派生标题栏 tab（label 缺省用卡 title）
             "primary_entry": {"kind": "titlebar", "label": "我的功能", "priority": 0},
         },

@@ -50,6 +50,7 @@ b) 跳过设计稿直接实现，但动手前必须用 question 确认三要素�
 | "欢迎卡片加 tab""会话初始卡片" | **欢迎卡片 tab** | `templates-welcome-tab.md` |
 | "欢迎卡片加 echarts/统计趋势 tab" | **欢迎 tab + echarts** | `templates-welcome-tab.md`（§8.5） |
 | "折叠工具执行过程" "只展开最终答复" | **消息输出分组** | `templates-renderers.md` §四 |
+| "自定义消息卡片正文""接管整块渲染""按文件汇总工具调用" | **输出方式 view_factory** | `templates-renderers.md` §4.5 |
 | "替换消息气泡""自定义消息控件" | **消息元素工厂** | `templates-renderers.md` |
 | "输入框加按钮""截图/快捷发图按钮" | **输入框按钮** | `templates-entries.md`（全屏窗口见 `patterns.md` §10） |
 | "顶部 tab 展示自定义列表""替换会话列表区域" | **标题栏配套列表** | `templates-entries.md` §11 |

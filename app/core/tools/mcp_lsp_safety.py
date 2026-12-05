@@ -3,11 +3,12 @@
 
 三态状态机：
 - proceed：放行（系统插件源 / 非内置但已在确认白名单）
-- need_confirm：非内置源首次启动，等待用户确认（确认前不启动）
-- denied：shell 元字符命中拒启（warning + 原因），或用户本次会话已拒绝
+- need_confirm：非内置源尚未确认，等待用户确认（确认前不启动）
+- denied：shell 元字符命中拒启（warning + 原因）
 
 确认记录存 Settings.confirmed_plugin_servers（["mcp:<plugin>:<server>", ...]）；
-用户点拒绝（confirm_plugin_server(allow=False)）→ 会话禁用集合，不写 Settings。
+用户点「本次拒绝」（confirm_plugin_server(allow=False)）只结束当前连接尝试，
+下一次用户主动重试仍会重新询问。永久放行才写入 Settings。
 
 来源判定：source 路径解析后位于系统插件根（项目 plugins/）下即内置；
 未知来源 / 特殊标识（claude_desktop / cursor 等外部导入）按非内置处理。
@@ -23,7 +24,8 @@ from loguru import logger
 # args/command 任一元素命中即拒启（正经 server args 不需要 shell 元字符）
 _SHELL_METACHAR_RE = re.compile(r"[;&|`]|\$\(")
 
-# 会话级拒绝（用户点拒绝后本会话内不再提示/启动，不落盘）
+# 最近一次拒绝记录，仅供 UI/诊断判断本次尝试，不作为后续请求的永久拒绝。
+# Codex 的审批语义也是一次请求一次决策，用户拒绝后重试应重新得到审批机会。
 _SESSION_DENIED: set = set()
 
 # 会话级待确认（need_confirm 后置位：自动补连路径跳过该服务器，
@@ -148,11 +150,15 @@ def gate_server_launch(
                 f"[{tag}] plugin={plugin or '?'} server={server} 旧格式确认已迁移绑定 command+args 指纹"
             )
             return "proceed"
-        if legacy_key in _SESSION_DENIED or key in _SESSION_DENIED:
-            logger.warning(
-                f"[{tag}] plugin={plugin or '?'} server={server} 本次会话已被用户拒绝，跳过启动"
+        # 拒绝记录只属于上一轮尝试。下一次连接请求必须重新进入审批，
+        # 否则用户点「本次拒绝」后，整个进程生命周期都会被静默拒绝。
+        _SESSION_DENIED.discard(legacy_key)
+        _SESSION_DENIED.discard(key)
+        if legacy_key in _PENDING_CONFIRM or key in _PENDING_CONFIRM:
+            logger.debug(
+                f"[{tag}] plugin={plugin or '?'} server={server} 已在等待用户确认，复用当前审批"
             )
-            return "denied"
+            return "need_confirm"
         logger.warning(
             f"[{tag}] plugin={plugin or '?'} server={server} 非内置源首次启动，需用户确认 "
             f"(source={source}; command={command!r}; args=[{summary}]；确认后绑定配置指纹)"
@@ -207,9 +213,25 @@ def is_session_denied(key: str) -> bool:
     return key in _SESSION_DENIED
 
 
+def _server_key_aliases(key: str) -> set[str]:
+    """返回同一服务器的旧 key、新 key 别名集合。"""
+    parts = key.split(":", 3)
+    if len(parts) < 3:
+        return {key}
+    prefix = ":".join(parts[:3])
+    return {key, prefix}
+
+
 def confirm_by_key(key: str, allow: bool = True) -> None:
-    """按 key 提交确认结果：allow=True 写永久白名单；False 会话禁用（不落盘）。均清除待确认标记。"""
+    """提交一次确认结果。
+
+    allow=True 写入绑定启动配置指纹的永久白名单。
+    allow=False 只记录本次拒绝，下一次用户重试仍会重新询问。
+    两种结果都清除旧 key 与新 key 的待确认别名，避免残留状态卡住 UI。
+    """
+    aliases = _server_key_aliases(key)
     if allow:
+        _SESSION_DENIED.difference_update(aliases)
         try:
             from app.utils.config import Settings
 
@@ -221,8 +243,9 @@ def confirm_by_key(key: str, allow: bool = True) -> None:
         except Exception as e:
             logger.warning(f"[mcp_lsp_safety] 写入确认记录失败: {e}")
     else:
-        _SESSION_DENIED.add(key)
-    _PENDING_CONFIRM.discard(key)
+        _SESSION_DENIED.update(aliases)
+    for alias in aliases:
+        _PENDING_CONFIRM.discard(alias)
 
 
 def confirm_plugin_server(kind: str, plugin: str, server: str, allow: bool = True) -> None:

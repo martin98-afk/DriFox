@@ -644,7 +644,7 @@ shot.setDevicePixelRatio(dpr)
 ### 10.4 测试要点（pytest-qt）
 
 - 插件目录非 Python 包，测试用 `importlib.util.spec_from_file_location` 加载
-  （先例：`tests/plugins/test_quick_screenshot.py`、`tests/test_rewrite_inline_script.py`）。
+  
 - **`qtbot.mouseMove` 在未 show 的 widget 上不派发事件**：拖拽模拟用手动
   `QMouseEvent + QApplication.sendEvent`（press/move/release 三连）。
 - 窗口用 `WA_DeleteOnClose` 时**别交给 `qtbot.addWidget`** 收尾（teardown 二次 close 会
@@ -691,7 +691,7 @@ shot.setDevicePixelRatio(dpr)
 ```
 
 完整先例：`plugins/file-tree/ui/cards.py`（工作台页首个接入方）；
-派发实现与协议说明：`app/core/project_changed.py`。
+派发协议：所有可见卡片都会收到 `on_project_changed(project, workdir, window_id)` 回调，实现这个方法即可。
 
 ---
 
@@ -718,7 +718,7 @@ shot.setDevicePixelRatio(dpr)
 > 判据：把所有动作按「谁最常用、谁依赖当前视图、谁很少用」排一次，落在三个不同的层上；三层里有任意一层放了两类动作，就还没排完。
 ---
 ## 13. QSplitter 分隔条约定（角点联动 + 延迟高亮）
-主程序装了全局 `SplitterCornerController`（`app/widgets/splitter_corners.py`），对**任何** `QSplitter` 自动生效，插件零接入：
+主程序装了全局分屏角控制器，对**任何** `QSplitter` 自动生效，插件零接入：
 - **角点联动**：横向与纵向 splitter 的 handle 交汇处构成角点，悬停变对角光标（nwse / nesw 按几何取），按住拖动同时调整两个 splitter 的尺寸；命中方块已覆盖容器留白，插件不需要额外加热区。
 - **延迟高亮**：handle 悬停 140ms 后才点亮，动态属性 `splitterHot=True` 由控制器写入，移出立即熄灭。
 

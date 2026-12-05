@@ -17,6 +17,8 @@ description: 18 类组件文档索引——按组件加载对应文件
 | [LSP（语言服务器）](components/lsp.md) | `lsp.md` |
 | [Themes（主题配色）](components/themes.md) | `themes.md` |
 | [UI（界面组件）](components/ui.md) | `ui.md` |
+| [UI 模块级替换](components/ui-modules.md) | `ui-modules.md` |
+| [Metadata 键总表](components/metadata-keys.md) | `metadata-keys.md` |
 | [Tools（工具插件化）](components/tools.md) | `tools.md` |
 | [Providers（服务商插件化）](components/providers.md) | `providers.md` |
 | [Team Templates（团队模板）](components/team-templates.md) | `team-templates.md` |
@@ -27,6 +29,8 @@ description: 18 类组件文档索引——按组件加载对应文件
 | [Serializers（消息序列化器）](components/serializers.md) | `serializers.md` |
 | [Gateways（消息网关平台适配器）](components/gateways.md) | `gateways.md` |
 | [Model Adapters（模型协议适配器）](components/model-adapters.md) | `model-adapters.md` |
+| [Protocol Layer（transports / stream_sinks / context_tiers / budget_resolvers）](components/protocol-layer.md) | `protocol-layer.md` |
+| [Runtime Registries（命令/技能源/智能体/子代理执行器/窗口服务）](components/runtime-registries.md) | `runtime-registries.md` |
 
 ## 通用流程（跨组件）
 
@@ -35,7 +39,12 @@ description: 18 类组件文档索引——按组件加载对应文件
 | 脚手架与迭代流程 | [workflow.md](workflow.md) |
 | manifest 与 config_schema | [manifest.md](manifest.md) |
 | 测试与热更新验证 | [testing.md](testing.md) |
+| **无源码环境怎么开发与自测**（装机用户必读） | [no-source-dev.md](no-source-dev.md) |
+| **无源码怎么 vibecoding**（闭环 + 自检工具模板） | [vibecoding.md](vibecoding.md) |
+| 插件可用面（能 import 什么） | [plugin-surface.md](plugin-surface.md) |
+| SDK 符号签名与用途 | [sdk-api.md](sdk-api.md) |
 | 发布与市场 PR | [publishing.md](publishing.md) |
+| 真实插件生态实测数据（越界 import / 踩坑分布 / 契约缺口） | [ecosystem-report.md](ecosystem-report.md) |
 | 通用排障（manifest/热重载/发布） | [troubleshooting.md](troubleshooting.md) |
 
 ## 触发点速记（策略/引擎类）

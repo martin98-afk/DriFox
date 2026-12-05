@@ -2,6 +2,22 @@ from typing import Any, Optional
 
 
 class ToolResult:
+    """工具执行结果（工具插件 return 这个，宿主据此渲染与落库）。
+
+    Args:
+        success: 是否成功。False 时取 ``error`` 作为失败原因。
+        content: 主体内容，字符串或 content blocks 列表。
+        error: 失败原因（``success=False`` 时必填）。
+        diff: diff 字符串，供 UI 内联 diff 展示。
+        anchors: 新锚点块，供 LLM 链式编辑。
+        echarts: ECharts 图表 JSON，供 UI 渲染。
+        image_data: 图片数据 ``{"mime","data"}`` 或其列表（多图）。
+        todos: 待办列表，UI 卡片联动读取。
+        data: 结构化回传通道，设置卡动作按钮等 UI 编排消费。
+        artifacts: 成果条目列表（文件/媒体），消息卡片成果栏数据源。
+        end_turn: True = 本次返回后不再发起下一轮 API 调用（交接类/批处理类工具用）。
+    """
+
     def __init__(self, success: bool, content: Any = None, error: Optional[str] = None,
                  diff: Optional[str] = None, anchors: Optional[str] = None,
                  echarts: Optional[str] = None, image_data: Optional[dict | list] = None,

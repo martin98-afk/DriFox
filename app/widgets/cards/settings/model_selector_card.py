@@ -475,6 +475,9 @@ class ModelSelectorCardContent(QWidget):
             self._search_text,
         )
         if fingerprint == self._data_fingerprint and self._all_model_items:
+            # 数据未变不重建，但每次打开仍要回到当前选中模型：卡片是复用实例，
+            # 用户上次可能手动滚走，重建被跳过时滚动不能再一起跳过。
+            self._schedule_scroll_to_active()
             return
         self._data_fingerprint = fingerprint
 
@@ -562,15 +565,19 @@ class ModelSelectorCardContent(QWidget):
         # 更新吸顶服务商显示
         self._update_sticky_header()
 
-        # 延迟滚动到当前选中模型（等待布局稳定后再计算位置）
-        if self._active_model_item is not None:
-            scroll_target_provider = self._current_provider
-            scroll_target_model = self._current_model
-            # 使用短名保存避免闭包捕获 self._current_xxx 引用变化
-            # 第一次尝试：0延迟，利用下一轮事件循环
-            QTimer.singleShot(0, lambda p=scroll_target_provider, m=scroll_target_model: self._deferred_scroll(p, m))
-            # 第二次尝试：50ms后，确保布局已完全稳定（首次打开卡片时需要更长时间）
-            QTimer.singleShot(50, lambda p=scroll_target_provider, m=scroll_target_model: self._deferred_scroll(p, m))
+        self._schedule_scroll_to_active()
+
+    def _schedule_scroll_to_active(self):
+        """延迟滚动到当前选中模型（等待布局稳定后再计算位置）"""
+        if self._active_model_item is None:
+            return
+        scroll_target_provider = self._current_provider
+        scroll_target_model = self._current_model
+        # 使用短名保存避免闭包捕获 self._current_xxx 引用变化
+        # 第一次尝试：0延迟，利用下一轮事件循环
+        QTimer.singleShot(0, lambda p=scroll_target_provider, m=scroll_target_model: self._deferred_scroll(p, m))
+        # 第二次尝试：50ms后，确保布局已完全稳定（首次打开卡片时需要更长时间）
+        QTimer.singleShot(50, lambda p=scroll_target_provider, m=scroll_target_model: self._deferred_scroll(p, m))
 
     def _apply_content_surface(self):
         """内容层不透明实底（滚动 blit 前置条件，视觉与透明时等价）"""

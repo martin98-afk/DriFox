@@ -1762,7 +1762,17 @@ def _state_kv(host: Any):
 
 
 def _plugin_log(host: Any, ctx: Any):
-    return logger.bind(plugin=ctx.plugin or "(builtin)")
+    """插件专属 logger：name 恒为 ``plugin.<插件名>``，便于按插件分离日志。
+
+    - 记录名带 ``plugin.`` 前缀 → logging_setup 的 LOG_ROUTES 把它路由进
+      plugins.log（无论插件从哪个模块/线程调用，都归到插件日志文件）
+    - 同时 bind(plugin=...) 保留在 record["extra"]，便于按插件名精确定位
+    - 保持 loguru 原生级别语义：插件用 .info() 就按 INFO 落盘
+      （打包版 sink 级别是 INFO，.debug() 会被过滤——诊断请用 .info()）
+    """
+    name = ctx.plugin or "(builtin)"
+    base = logger.bind(plugin=name)
+    return base.patch(lambda r: r.update(name=f"plugin.{name}"))
 
 
 # ──────────────────── 逃生舱 ────────────────────

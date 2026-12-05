@@ -393,10 +393,15 @@ def register(registry) -> None:
         return _impl(host, ctx)
 
     def _plugin_log(host: Any, ctx: Any):
-        """带 plugin=<name> 前缀的 logger（与 ui_core 同实现）。"""
+        """插件专属 logger：name 恒为 ``plugin.<插件名>``（与 ui_core 同实现）。
+
+        记录名带 ``plugin.`` 前缀 → 路由进 plugins.log，不再混入 all.log。
+        诊断信息用 ``.info()``：打包版 sink 级别是 INFO，``.debug()`` 会被过滤。
+        """
         from loguru import logger
 
-        return logger.bind(plugin=ctx.plugin or "(builtin)")
+        name = ctx.plugin or "(builtin)"
+        return logger.bind(plugin=name).patch(lambda r: r.update(name=f"plugin.{name}"))
 
     def _tool_execute(host: Any):
         """工具执行入口（与 ui_core 同口径：backend.tool_executor）。

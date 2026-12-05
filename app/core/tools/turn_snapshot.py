@@ -25,6 +25,15 @@ def _git(root, *args, env=None, data=None):
 
 
 class TurnSnapshots:
+    """按「对话回合」给 Git 工作树打快照，用于回合结束后回滚文件改动。
+
+    快照存在 ``refs/worktree/drifox-turns/`` 命名空间（每工作树独立，不污染分支）。
+    插件若要实现自己的「撤销本轮文件改动」，用它而不是自己调 git。
+
+    Args:
+        cwd: 工作树内任意路径，构造时解析出仓库根与 git 目录。
+    """
+
     def __init__(self, cwd):
         self.root = Path(os.fsdecode(_git(cwd, "rev-parse", "--show-toplevel").rstrip(b"\r\n")))
         self.gitdir = Path(os.fsdecode(_git(self.root, "rev-parse", "--absolute-git-dir").rstrip(b"\r\n")))

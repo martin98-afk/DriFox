@@ -1192,4 +1192,8 @@ def get_available_skills() -> List[Dict]:
 
 
 def create_agent_manager(agents_dir: Optional[str] = None) -> AgentManager:
+    """创建 AgentManager 实例（agents_dir 缺省用标准 agents 目录）。
+
+    插件要枚举/读取智能体定义时用；只要当前智能体信息走能力池 agent.read。
+    """
     return AgentManager.get_instance(agents_dir)

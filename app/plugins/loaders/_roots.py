@@ -21,6 +21,27 @@ _ROOT_KIND_USER = "user"  # 用户数据目录 <app_data>/plugins/
 _ROOT_KIND_PRIORITY: Dict[str, int] = {_ROOT_KIND_SYSTEM: 0, _ROOT_KIND_USER: 1}
 
 
+def plugin_roots() -> List[Path]:
+    """插件扫描根（公开 API，等价 ``_plugin_roots()``）。
+
+    插件用它定位自己的安装目录、遍历其他插件、写跨插件工具时需要。
+
+    返回顺序：[系统根(项目工作树 plugins/), 用户根(<app_data>/plugins/)]。
+    安全模式下只返回系统根（与扫描行为一致）。
+
+    Returns:
+        List[Path]：已存在的根目录列表（绝对路径；不存在的根被过滤）。
+    """
+    out: List[Path] = []
+    for p in _plugin_roots():
+        try:
+            if p.exists():
+                out.append(p.resolve())
+        except OSError:
+            continue
+    return out
+
+
 def _plugin_roots() -> List[Path]:
     """插件扫描根：项目 plugins/（含 system）+ 用户插件目录
 

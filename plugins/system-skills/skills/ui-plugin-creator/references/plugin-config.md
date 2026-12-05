@@ -47,7 +47,7 @@ description: UI 插件声明式配置（config_schema）——插件要设置项
 }
 ```
 
-字段契约出处：主程序 `app/plugins/contracts/plugin_config.py`（修改字段能力先读它）。
+字段契约：`app.plugins.contracts.plugin_config`（可 import，字段类型常量 `FIELD_TYPES` 在此）。
 PluginManager 扫描 schema 后自动 `register_settings_card(...)`，设置页出现「<title>」折叠卡。
 
 ## 2. 字段类型全表（FIELD_TYPES）

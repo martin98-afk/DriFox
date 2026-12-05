@@ -379,7 +379,7 @@ key = data["LLM"]["SavedProviders"]["xxx"]["API_KEY"]   # enc:v2:… 或 ""
 - 磁盘文件仍可读**非密钥字段**（`provider_name` / `模型列表`）渲染下拉选项；
 - 实战参照：`drifox-plugins2/plugins/prompt-enhancer/ui/__init__.py`（v0.3.0）
   与 `plugins/git-panel/ui/llm_config.py`（v2.0.1），回归测试
-  `drifox-plugins2/tests/test_provider_key_channel.py`。
+  插件市场的 provider key 通道测试。
 ## 19. 卡片弹出独立窗口后「样式全丢（按钮黑块）+ 数据空白」
 **症状**：浮动卡右键「弹出」为独立窗口后，窗口能开能拖，但内容页样式全丢
 （按钮渲染成黑色方块）、数据空白（如 Git 面板显示不出变更/搁置/分支）。
@@ -409,7 +409,7 @@ lay.setContentsMargins(0, self.titleBar.height(), 0, 0)  # 顶部留出标题栏
 lay.addWidget(content)
 self.titleBar.raise_()   # content 晚于 titleBar 创建，必须再置顶一次
 ```
-（参考实现：`app/widgets/plugin_window.py`；TabManagerWindow 同款在
+（参考实现：`plugins/` 下任一用 `register_window` 的插件；TabManagerWindow 同款在
 `main_layout.setContentsMargins(0, self.titleBar.height(), 0, 0)`。）
 ---
 
@@ -457,7 +457,7 @@ def test_css_has_single_brace(render_mod):
 **症状**：本机 Chrome 预览一切正常，宿主 QWebEngineView 里布局错乱 / 横向溢出。
 
 **原因**：Qt 5.15.2 内置 **Chromium 83**（2020 年版本），比当下浏览器落后数代。
-宿主已知约束见 `app/widgets/card_render_core.py`（mermaid 10 需 polyfill 即因缺
+宿主已知约束：mermaid 10 需 polyfill（因缺
 `structuredClone`）。
 
 **禁用清单与替代**：

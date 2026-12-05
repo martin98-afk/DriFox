@@ -126,6 +126,10 @@ def detect_provider_family(llm_config: Dict[str, Any]) -> str:
     # 插件声明优先：providers 插件 ProviderDef.family 是权威来源
     # （消除「声明层与运行时探测双源」这个最大漂移点）。
     # 未声明 / 未注册的服务商（自定义、老配置别名）落回下方 if 链。
+    """按 llm_config 判定服务商家族标识（如 openai / anthropic / gemini / deepseek）。
+
+    matches() 里做「是否我该接管」判断时常用。
+    """
     from app.utils.provider_ui_meta import get_family
 
     declared = get_family(str(llm_config.get("provider_name", "") or ""))
@@ -172,6 +176,10 @@ def detect_provider_family(llm_config: Dict[str, Any]) -> str:
 
 
 def get_provider_profile(llm_config: Dict[str, Any]) -> Dict[str, Any]:
+    """按 llm_config 推断服务商档案（family / 显示名 / 特性标记）。
+
+    写 model adapter 时用它判家族；返回 dict，键随服务商家族不同。
+    """
     family = detect_provider_family(llm_config)
 
     # family 能力由 providers 插件聚合（ProviderRegistry.family_capabilities），

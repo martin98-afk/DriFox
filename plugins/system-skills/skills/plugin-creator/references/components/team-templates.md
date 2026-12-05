@@ -71,6 +71,5 @@ agents:
 
 ### 参考
 
-- 模板结构与校验：`app/core/team/template_schema.py`
+- 模板结构与校验：主程序内部实现（源码仓库可见，装机环境无 `.py`）；**字段结构以本文上方表格为准**
 - 系统模板案例：`plugins/system-team-templates/team_templates/default-team.yaml`
-- 测试：`python -m pytest tests/core/test_team_template.py -v`

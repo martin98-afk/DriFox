@@ -455,8 +455,8 @@ git commit -m "feat(<plugin-name>): <功能描述>"
       不能用 `card_manager.show_card`（懒创建实例，show_card 首次点击静默失败）
 - [ ] tab 图标注意：`CustomTabButton` 无 icon_light 主题感知 → 深色主题下深色描边图标
       不可见，**纯文字更安全**
-- [ ] full 卡 metadata：`full_card=True` + `hide_sidebar=True`（入口只有标题栏 tab，
-      侧边栏不重复列出）
+- [ ] full 卡：`container="full"` + `hide_sidebar=True`（入口只有标题栏 tab，
+      侧边栏不重复列出）。⚠️ `full_card=True` 是全仓零消费方的遗留键，写了不生效
 - [ ] 已可见时点 tab 不闪（框架回调已内置「已可见忽略」；手写时先查 `is_card_visible`，
       语义"切到该 tab"）
 - [ ] Tab 模式宿主是 TabManagerWindow：框架回调已做宿主解析；手写时直接用

@@ -96,5 +96,5 @@ manifest 至少声明 `components.gateways` 与
 
 ### 参考
 
-- 契约：`app/gateway/base.py` / `app/plugins/contracts/gateway_platform.py`
+- 契约：`app.plugins.contracts.gateway_platform`（`GatewayPlatformDef`）与 `app.plugins.sdk`（`BasePlatformAdapter` 等网关基类，已公开为稳定符号）
 - 完整案例：`drifox-plugins2` 仓库 `plugins/gateway-feishu/gateways/feishu.py`

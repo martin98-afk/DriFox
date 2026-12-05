@@ -124,6 +124,46 @@ class TestSetProvidersDataSkipRebuild:
         assert names == ["m-c"]
 
 
+class TestReopenScrollsToActiveModel:
+    """回归：数据未变时跳过重建，但不能连「打开即定位到当前模型」一起跳过"""
+
+    @staticmethod
+    def _long_rows():
+        return [
+            ("甲", ["m-%02d" % i for i in range(30)], True),
+            ("乙", ["n-%02d" % i for i in range(30)], False),
+        ]
+
+    def test_reopen_after_user_scroll_returns_to_active(self, _qapp, _no_caps):
+        from PyQt5.QtTest import QTest
+
+        from app.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
+
+        content = ModelSelectorCardContent()
+        content.resize(600, 300)
+        content.show()
+        rows = self._long_rows()
+        content.set_providers_data(rows, "甲", "m-25", {"甲": "甲", "乙": "乙"}, {})
+        QTest.qWait(100)
+        sb = content.scroll_area.verticalScrollBar()
+        assert sb.maximum() > 0, "内容需足够长才能验证滚动"
+        first = sb.value()
+        assert first > 0, "首次打开就应滚到当前模型"
+
+        # 用户手动滚到顶后关闭卡片
+        sb.setValue(0)
+        content.hide()
+        _qapp.processEvents()
+
+        # 重新打开：同一份数据（指纹命中、不重建）仍要回到当前模型
+        content.show()
+        _qapp.processEvents()
+        content.set_providers_data(rows, "甲", "m-25", {"甲": "甲", "乙": "乙"}, {})
+        QTest.qWait(100)
+        assert sb.value() == first, "重新打开时数据未变也必须滚回当前模型"
+        content.close()
+
+
 class TestProjectTrayYieldsToSystemCard:
     """系统卡片打开让位：托盘随输入区一起隐藏，关闭按欢迎布局恢复"""
 
