@@ -6,6 +6,7 @@
 """
 
 import functools
+import inspect
 import json
 import os
 import re
@@ -610,6 +611,24 @@ class TitlebarTabInfo:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
+def _list_factory_accepts_context(factory: Callable[..., Any]) -> bool:
+    """优先双参契约。只有签名明确只接受 parent 时才使用旧调用方式。"""
+    try:
+        signature = inspect.signature(factory)
+    except (TypeError, ValueError):
+        return True
+    try:
+        signature.bind(None, {})
+        return True
+    except TypeError:
+        pass
+    try:
+        signature.bind(None)
+        return False
+    except TypeError:
+        return True  # 无效签名在创建时记录原始调用异常
+
+
 @dataclass(frozen=True)
 class TitlebarListInfo:
     """标题栏常驻 tab 配套的左侧列表区域。
@@ -621,9 +640,12 @@ class TitlebarListInfo:
 
     plugin_name: str
     tab_id: str
-    widget_factory: Callable[[Any, Dict[str, Any]], Any]
+    widget_factory: Callable[..., Any]
     priority: int = 0
     metadata: Dict[str, Any] = field(default_factory=dict)
+    accepts_context: bool = True
+    label: str = ""
+    icon_path: str = ""
 
 
 @dataclass(frozen=True)
@@ -2026,6 +2048,9 @@ class UIPluginRegistry:
                 plugin_name=plugin_name,
                 tab_id=tab_id,
                 widget_factory=list_factory,
+                accepts_context=_list_factory_accepts_context(list_factory),
+                label=label,
+                icon_path=icon_path,
                 priority=priority,
                 metadata=metadata,
             )
@@ -2120,8 +2145,7 @@ class UIPluginRegistry:
     def unregister_titlebar_tabs(self, plugin_name: str) -> None:
         """注销某插件的全部常驻 tab（插件卸载时调用）"""
         for tab_id in [tid for tid, v in self._titlebar_tabs.items() if v.plugin_name == plugin_name]:
-            del self._titlebar_tabs[tab_id]
-            self._titlebar_lists.pop(tab_id, None)
+            self.unregister_titlebar_tab(plugin_name, tab_id)
 
     def unregister_titlebar_tab(self, plugin_name: str, tab_id: str) -> None:
         """精确注销单个常驻 tab（校验归属防误删同 id 他插件 tab；联动命令同步注销）
@@ -2133,9 +2157,11 @@ class UIPluginRegistry:
         if info is None or info.plugin_name != plugin_name:
             return
         del self._titlebar_tabs[tab_id]
-        self._titlebar_lists.pop(tab_id, None)
-        if getattr(info, "on_click", None) is not None:
-            self.unregister_ui_command(self._ui_command_name(info.tab_id, info.plugin_name))
+        listing = self._titlebar_lists.pop(tab_id, None)
+        if info.on_click is not None or listing is not None:
+            name = self._ui_command_name(info.tab_id, info.plugin_name)
+            if name != self._card_command_names.get(tab_id):
+                self.unregister_ui_command(name)
 
     def get_titlebar_tabs(self) -> List[TitlebarTabInfo]:
         """获取全部常驻 tab（按注册序返回，tab 栏位置即注册顺序）"""
@@ -3375,7 +3401,11 @@ class UIPluginRegistry:
             cmd_name = f"{card_info.plugin_name}:{card_info.card_id}"
 
         def _handler(args: str, cid=card_info.card_id):
-            self._show_floating_card(cid)
+            listing = self._titlebar_lists.get(cid)
+            if listing is not None and listing.plugin_name == card_info.plugin_name:
+                self.invoke_titlebar_tab(cid)
+            else:
+                self._show_floating_card(cid)
 
         self._card_command_names[card_info.card_id] = cmd_name
         self.register_ui_command(
@@ -3501,12 +3531,16 @@ class UIPluginRegistry:
 
     def _register_command_for_titlebar_tab(self, info: "TitlebarTabInfo") -> None:
         """为标题栏常驻 tab 注册命令（等价于点击该 tab）"""
-        if getattr(info, "on_click", None) is None:
+        if info.on_click is None and info.tab_id not in self._titlebar_lists:
             return
         cmd_name = self._ui_command_name(info.tab_id, info.plugin_name)
 
         def _handler(args: str, tid=info.tab_id):
-            self.invoke_titlebar_tab(tid)
+            if tid in self._titlebar_tabs:
+                self.invoke_titlebar_tab(tid)
+            elif self._card_command_names.get(tid) == cmd_name:
+                # tab 先于同名卡注册时，两者共用本处理器。单独移除 tab 后保留卡片命令。
+                self._show_floating_card(tid)
 
         self.register_ui_command(
             cmd_name,
@@ -3519,12 +3553,23 @@ class UIPluginRegistry:
     def invoke_titlebar_tab(self, tab_id: str) -> None:
         """命令处理器：等价点击标题栏常驻 tab（主线程，on_click() 无参）"""
         info = self._titlebar_tabs.get(tab_id)
-        if info is None or getattr(info, "on_click", None) is None:
+        if info is None:
             return
+        from app.widgets.tab_manager_window import TabManagerWindow
+
+        window = TabManagerWindow.get_instance()
+        if window is not None:
+            window.activate_registered_titlebar_tab(tab_id)
+        elif info.on_click is not None:
+            self.dispatch_titlebar_callback(info)
+
+    @staticmethod
+    def dispatch_titlebar_callback(info: TitlebarTabInfo) -> None:
         try:
-            info.on_click()
-        except Exception as e:
-            logger.warning(f"[UIPluginRegistry] 标题栏 tab {tab_id} 命令派发失败: {e}")
+            if info.on_click is not None:
+                info.on_click()
+        except Exception:
+            logger.exception(f"[UIPluginRegistry] {info.plugin_name}/{info.tab_id} 标题栏回调失败")
 
     def open_workbench_tab(self, page_id: str) -> None:
         """命令处理器：展开右侧工作台并定位到指定插件页（主线程）"""

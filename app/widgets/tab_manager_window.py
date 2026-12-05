@@ -1595,6 +1595,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._wb_in_preview = False
         _probe("p5.complete_setup.end")
 
+    def activate_registered_titlebar_tab(self, tab_id: str) -> None:
+        """命令和快捷键复用点击的高亮、排队与页面切换，并遵守当前窗口的可用页签。"""
+        if tab_id not in self._plugin_titlebar_tab_infos:
+            self._sync_plugin_titlebar_tabs()
+        if tab_id in self._plugin_titlebar_tab_infos:
+            self.titleBar.set_active_tab(tab_id)
+            self._on_titlebar_tab_clicked(tab_id)
+
     def _on_titlebar_tab_clicked(self, tab_id: str):
         """顶栏 tab 点击：「聊天」→ 对话视图；full 卡片 tab → 切换/显示；
         插件常驻 tab 由注册回调展示内容，并同步左侧列表。
@@ -1651,7 +1659,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
         if info.on_click is not None:
-            UIPluginRegistry.get_instance().invoke_titlebar_tab(info.tab_id)
+            UIPluginRegistry.dispatch_titlebar_callback(info)
         elif self._tab_panel.has_titlebar_list(info.tab_id):
             self._show_conversation_view()
         self._sync_titlebar_list(info.tab_id)

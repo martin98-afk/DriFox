@@ -168,7 +168,7 @@ def register_ui(registry):
 
 详见 [`docs/plugin-architecture.md`](../plugin-architecture.md) 466-477 行。
 
-> **标题栏列表槽位**：`register_titlebar_list` 会同时注册一个常驻标题栏 tab 和一个配套列表。插件列表显示期间，宿主隐藏「新建对话」，保留底部账户栏。传入 `card_id` 可在点击时同步打开详情卡片。宿主在切换宽窄布局时调用可选的 `set_compact(bool)`，列表可通过 `context["context_provider"]()` 获取当前主题。列表实例按 tab 惰性创建，插件卸载或热重载时自动销毁。
+> **标题栏列表槽位**：`register_titlebar_list` 会同时注册一个常驻标题栏 tab 和一个配套列表。插件列表显示期间，宿主隐藏「新建对话」，保留底部账户栏。传入 `card_id` 可在点击时同步打开详情卡片。插件可以实现 `set_compact(bool)` 自绘窄栏；省略时宿主显示展开列表的图标按钮并保留列表实例。工厂支持 `(parent, context)` 和旧式 `(parent)`，每次创建只调用一次。创建失败时显示错误提示，插件热重载可重新创建。列表可通过 `context["context_provider"]()` 获取当前主题。列表实例按 tab 惰性创建，插件卸载或热重载时自动销毁。
 
 > **标题栏 tab 两类形态**：
 > - **常驻**（`register_titlebar_tab`）：始终显示在标题栏 tab 区（「聊天」右侧），不可关闭，点击触发插件回调。
@@ -258,7 +258,7 @@ def register_ui(registry):
 | `register_sidebar_item` | 等价点击侧边栏项（派发 `on_click(context)`） | 无回调时不注册 |
 | `register_input_button` | 等价点击输入区按钮（派发 `on_click(context)`） | 无回调时不注册 |
 | `register_titlebar_tab` | 等价点击标题栏常驻 tab（`on_click()`） | 无回调时不注册 |
-| `register_titlebar_list` | 等价点击标题栏常驻 tab 并显示配套列表 | 无回调时不注册 |
+| `register_titlebar_list` | 点击、命令及其快捷键使用同一入口激活页面和配套列表 | 纯列表也注册命令 |
 
 **刻意不联动命令**的扩展点（非独立可触发界面，或需上下文）：
 `register_context_menu_action`（依赖右键目标上下文）、`register_settings_card`

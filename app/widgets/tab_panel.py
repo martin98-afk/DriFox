@@ -2263,6 +2263,13 @@ class TabPanel(QWidget):
         _titlebar_list_layout = QVBoxLayout(self._titlebar_list_host)
         _titlebar_list_layout.setContentsMargins(0, 0, 0, 0)
         _titlebar_list_layout.setSpacing(0)
+        self._list_expand_button = QToolButton(self._titlebar_list_host)
+        self._list_expand_button.setAutoRaise(True)
+        self._list_expand_button.setCursor(Qt.PointingHandCursor)
+        self._list_expand_button.setFixedSize(32, 32)
+        self._list_expand_button.clicked.connect(self._expand_titlebar_list)
+        _titlebar_list_layout.addWidget(self._list_expand_button, 0, Qt.AlignHCenter | Qt.AlignTop)
+        self._list_expand_button.hide()
         self._titlebar_list_host.setVisible(False)
         layout.addWidget(self._titlebar_list_host, 1)
 
@@ -4072,10 +4079,7 @@ class TabPanel(QWidget):
                 self._scroll_area.setVisible(False)
             if self._titlebar_list_host is not None:
                 self._titlebar_list_host.setVisible(True)
-            widget = self._titlebar_list_widgets.get(self._active_titlebar_list_id)
-            set_compact = getattr(widget, "set_compact", None)
-            if callable(set_compact):
-                set_compact(self._collapsed)
+            self._apply_titlebar_list_mode()
             return
         tree_active = self._mode == PANEL_MODE_TREE and not self._collapsed
         if self._tree_scroll is not None:
@@ -4155,6 +4159,39 @@ class TabPanel(QWidget):
         """当前显示的标题栏配套列表 ID。"""
         return self._active_titlebar_list_id
 
+    def _expand_titlebar_list(self) -> None:
+        if self._collapsed:
+            self._toggle_sidebar()
+
+    def _apply_titlebar_list_mode(self) -> None:
+        tab_id = self._active_titlebar_list_id
+        if tab_id is None:
+            return
+        widget = self._titlebar_list_widgets[tab_id]
+        info = self._titlebar_list_infos[tab_id]
+        compact = getattr(widget, "set_compact", None)
+        has_compact = callable(compact)
+        if callable(compact):
+            try:
+                compact(self._collapsed)
+            except Exception:
+                logger.exception(f"[TabPanel] {info.plugin_name}/{tab_id} 切换列表折叠态失败")
+                has_compact = False
+        use_button = self._collapsed and not has_compact
+        widget.setVisible(not use_button)
+        button = self._list_expand_button
+        if use_button:
+            from app.plugins.managers.plugin_manager import PluginManager
+
+            icon = QIcon(info.icon_path)
+            if icon.isNull():
+                icon = self._get_plugin_icon(PluginManager.get_instance(), info.plugin_name)
+            button.setIcon(icon if icon and not icon.isNull() else get_icon("tab切换"))
+            label = f"展开{info.label or tab_id}列表"
+            button.setToolTip(label)
+            button.setAccessibleName(label)
+        button.setVisible(use_button)
+
     def has_titlebar_list(self, tab_id: str) -> bool:
         return tab_id in self._titlebar_list_infos
 
@@ -4195,16 +4232,20 @@ class TabPanel(QWidget):
                     info.plugin_name, window, {**theme, "tab_id": tab_id, "list_id": tab_id, "panel": self}
                 )
 
-            context = list_context()
-            context["context_provider"] = list_context
             try:
-                widget = info.widget_factory(self._titlebar_list_host, context)
-            except TypeError:
-                # 兼容只接收 parent 的旧式工厂。
-                widget = info.widget_factory(self._titlebar_list_host)
-            if widget is None or not isinstance(widget, QWidget):
-                logger.warning("[TabPanel] 标题栏列表 %s 工厂未返回 QWidget", tab_id)
-                return False
+                if info.accepts_context:
+                    context = list_context()
+                    context["context_provider"] = list_context
+                    widget = info.widget_factory(self._titlebar_list_host, context)
+                else:
+                    widget = info.widget_factory(self._titlebar_list_host)
+                if not isinstance(widget, QWidget):
+                    raise TypeError("列表工厂必须返回 QWidget")
+            except Exception:
+                logger.exception(f"[TabPanel] {info.plugin_name}/{tab_id} 创建列表失败")
+                widget = QLabel(f"{info.label or tab_id}列表加载失败", self._titlebar_list_host)
+                widget.setWordWrap(True)
+                widget.setAlignment(Qt.AlignTop | Qt.AlignHCenter)
             self._titlebar_list_widgets[tab_id] = widget
             self._titlebar_list_host.layout().addWidget(widget)
         refresh_data = getattr(widget, "refresh_data", None)
@@ -4212,9 +4253,10 @@ class TabPanel(QWidget):
             try:
                 refresh_data()
             except Exception:
-                logger.debug("[TabPanel] 标题栏列表 %s 数据刷新失败", tab_id, exc_info=True)
+                logger.exception(f"[TabPanel] {info.plugin_name}/{tab_id} 刷新列表失败")
         for current_id, current in self._titlebar_list_widgets.items():
-            current.setVisible(current_id == tab_id)
+            if current_id != tab_id:
+                current.hide()
         self._active_titlebar_list_id = tab_id
         self._apply_mode_visibility(rebuild=False)
         return True
@@ -4967,13 +5009,15 @@ class TabPanel(QWidget):
         self._reapply_scroll_styles()
         for content in (self._list_widget, self._tree_widget):
             self._apply_scroll_surface(content)
-        for widget in self._titlebar_list_widgets.values():
+        if self._list_expand_button.isVisible():
+            self._apply_titlebar_list_mode()
+        for tab_id, widget in self._titlebar_list_widgets.items():
             refresh = getattr(widget, "refresh_style", None)
             if callable(refresh):
                 try:
                     refresh()
                 except Exception:
-                    logger.debug("[TabPanel] 标题栏列表主题刷新失败", exc_info=True)
+                    logger.exception(f"[TabPanel] {self._titlebar_list_infos[tab_id].plugin_name}/{tab_id} 刷新列表主题失败")
         _TRC.timer_end("tab_scroll")
         # 「工作区」标题行样式（颜色/字号随主题与字体缩放）
         _TRC.timer_start("tab_header")

@@ -276,9 +276,9 @@ registry.register_titlebar_list(
 - `widget_factory(parent, context)` 首次选中时惰性调用，必须返回 `QWidget`。
 - 宿主会缓存 widget，热重载和插件卸载时销毁旧实例。
 - context 包含 `tab_id`、`list_id`、`panel`、`main_widget`、`window_id`、`services` 和 `capabilities`。
-- 宿主隐藏「新建对话」，将账户栏上方的会话列表区域交给 widget。实现 `set_compact(bool)` 可适配折叠窄栏。
+- 宿主隐藏「新建对话」，将账户栏上方的会话列表区域交给 widget。可实现 `set_compact(bool)` 自绘折叠窄栏，省略时宿主显示插件图标，点击展开原列表。
 - 标题、行文字和选中态使用 context 的主题色，在 `refresh_style()` 中用 `context["context_provider"]()` 读取最新值。
-- 传 `card_id` 绑定右侧详情卡片，或用 `on_click` 打开自定义页面。一次点击同时激活右页与侧栏列表。
+- 传 `card_id` 绑定右侧详情卡片，或用 `on_click` 打开自定义页面。点击、命令及其快捷键共用页面激活入口；纯列表也有命令。创建工厂异常会记录插件名和堆栈，列表位置显示失败提示。
 - 也支持既有 `register_titlebar_tab(..., list_factory=...)` 形式，新插件建议使用意图更清晰的 `register_titlebar_list`。
 
 验证工厂仅调用一次、「对话」可回到原生列表、插件热重载会重建 widget，以及收起侧栏和工作区树模式下的显示。
