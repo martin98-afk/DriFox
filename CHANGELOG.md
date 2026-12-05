@@ -1,8 +1,8 @@
 ## 未发布
 
-## [v0.7.9] - 2026-12-05 (重新发布 #2)
+## [v0.7.9] - 2026-12-05 (重新发布 #3)
 
-自 v0.7.8 以来的变更 | 提交数：70 · 文件变更：809 · +69484/-55362 | 贡献者：dingma, drifox-bot, martin98-afk
+自 v0.7.8 以来的变更 | 提交数：75 · 文件变更：846 · +70968/-55489 | 贡献者：dingma, drifox-bot, martin98-afk
 
 ### ✨ 新功能 (New Features)
 
@@ -78,6 +78,12 @@
 - **模型选择卡名称宽度测量** (`app/widgets/cards/settings/model_selector_card.py`): 改用探针复用字体度量并缓存宽度，消除缺失字族导致的重复字体解析开销，重复打开明显加速。
 ### 🔧 其他 (Chores & Build)
 - 补充 Windows resize 事件按钮定位测试、模型选择卡性能回归测试、项目托盘行为回归测试，以及子代理线程与插件组件开关测试。
+### ✨ 新功能 (New Features)
+- **消息渲染流式支持与自定义视图工厂** (`app/plugins/contracts/message_layout.py` · `app/widgets/plugin_message_view.py` · `app/widgets/render/group_dom.py`): 消息渲染支持流式输出与自定义视图工厂集成，扩展插件消息视图契约与 DOM 分组。
+- **聚焦摘要输出模式** (`app/core/conversation/executor.py` · `app/core/conversation/message_content.py` · `plugins/system-message-output/ui/focus.py`): 新增 focus-summary 输出模式，折叠执行过程只保留最终回复与续写文本；引入 `_output_phase` 元数据跟踪消息处理状态。
+- **标题栏持久列表与上下文处理** (`app/widgets/tab_manager_window.py` · `app/widgets/tab_panel.py` · `app/plugins/registries/ui_plugin_registry.py`): 新增 `TitlebarListInfo` 管理页签关联列表，插件可注册/注销标题栏列表，增强上下文处理与错误管理，附会议记录示例插件。
+### 🔧 其他 (Chores & Build)
+- 插件市场清单随 `plugin.json` 自动重生成（1 次）；补充消息布局、标题栏替换卡与流式刷新的回归测试。
 
 ## [v0.7.8] - 2026-11-30 (重新发布 #11)
 
