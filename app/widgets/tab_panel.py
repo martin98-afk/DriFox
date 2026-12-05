@@ -205,6 +205,37 @@ def _stream_ring_hue(phase: float) -> float:
     return (185.0 + phase) % 360.0
 
 
+@lru_cache(maxsize=128)
+def _ring_solid_pen(rgb: int, alpha: int) -> QPen:
+    """状态环整环 pen 缓存（streaming 慢底 / question / error 三处共用）。"""
+    c = _QColor(rgb)
+    c.setAlpha(alpha)
+    pen = _QPen(c)
+    pen.setWidth(3)
+    pen.setJoinStyle(Qt.RoundJoin)
+    return pen
+
+
+@lru_cache(maxsize=512)
+def _ring_segment_pen(hue_deg: int, alpha: int, width: int, cap_style: int, dark: bool) -> QPen:
+    """状态环拖尾分段的 QPen 缓存（消除逐帧 20 次 QPen/QColor 构造）。
+
+    streaming 状态环以 15fps 逐帧重绘，每帧原本 new 20 个 QPen + 20 个 QColor。
+    分段颜色只取决于「整数色相 + alpha + 线宽 + 端点样式 + 明暗档」，全部离散，
+    故按这些维度缓存。hue_deg 由调用方量化到整数度（360 档封顶），配合
+    maxsize=512 保证缓存有界，不会随连续相位无限增长。
+    """
+    light = 0.80 if dark else 0.55
+    if 45.0 <= hue_deg <= 190.0:
+        light -= 0.14 if dark else 0.08
+    c = _QColor.fromHslF((hue_deg % 360) / 360.0, 0.92, light)
+    c.setAlpha(alpha)
+    pen = _QPen(c)
+    pen.setWidth(width)
+    pen.setCapStyle(cap_style)
+    return pen
+
+
 def _status_ring_color(state: str, phase: float) -> QColor:
     """按状态取环色：streaming 恒主题青蓝 / question 橙黄慢闪 / error 红色快闪
 
@@ -266,9 +297,6 @@ def _paint_status_ring_on(painter, rect, state: str, phase: float, radius: float
     if not state:
         return
     painter.setBrush(Qt.NoBrush)
-    pen = QPen()
-    pen.setWidth(3)
-    pen.setJoinStyle(Qt.RoundJoin)
 
     inset = 1.5
     if state == "question":
@@ -278,10 +306,8 @@ def _paint_status_ring_on(painter, rect, state: str, phase: float, radius: float
 
     if state == "streaming":
         # 慢底：整环极淡同色，避免亮块转到背面时环「消失」
-        base = _QColor(_STREAM_RING_COLOR)
-        base.setAlpha(56 if isDarkTheme() else 46)
-        pen.setColor(base)
-        painter.setPen(pen)
+        base_alpha = 56 if isDarkTheme() else 46
+        painter.setPen(_ring_solid_pen(_QColor(_STREAM_RING_COLOR).rgb(), base_alpha))
         painter.drawRoundedRect(ring, radius, radius)
 
         # 亮块 = 沿路径的拖尾。不用 QConicalGradient：26px 圆角路径上 Qt 会把
@@ -304,23 +330,19 @@ def _paint_status_ring_on(painter, rect, state: str, phase: float, radius: float
         for k in range(seg_total):
             fade = 1.0 - k / seg_total
             hue = (hue0 + k * 7.5) % 360.0
-            # 黄绿区（60~180°）在 HSL 里天然最亮，深色主题下会发白显脏：
-            # 按色相压一档明度，让整条拖尾的视觉重量均匀
-            light = 0.80 if dark else 0.55
-            if 45.0 <= hue <= 190.0:
-                light -= 0.14 if dark else 0.08
-            c = _QColor.fromHslF(hue / 360.0, 0.92, light)
-            c.setAlpha(int(255 * fade**1.2))
-            seg_pen = QPen(c)
-            seg_pen.setWidth(3)
-            seg_pen.setCapStyle(Qt.RoundCap if k == 0 else Qt.FlatCap)
+            # 色相量化到整数度：连续浮点会让缓存键随相位无限增长；1° 步进
+            # 在 3px 线上肉眼不可辨，但把键空间压到 360 档。
+            seg_pen = _ring_segment_pen(
+                int(hue), int(255 * fade**1.2), 3,
+                Qt.RoundCap if k == 0 else Qt.FlatCap, dark,
+            )
             painter.setPen(seg_pen)
             poly = [pts[(head_idx - k * tail_samples - m) % samples] for m in range(tail_samples + 1)]
             painter.drawPolyline(*poly)
         return
 
-    pen.setColor(_status_ring_color(state, phase))
-    painter.setPen(pen)
+    ring_color = _status_ring_color(state, phase)
+    painter.setPen(_ring_solid_pen(ring_color.rgb(), ring_color.alpha()))
     painter.drawRoundedRect(ring, radius, radius)
 
 
