@@ -124,6 +124,7 @@ class UIEngine(BaseEngine):
         self._adapter.content_received.connect(lambda p: self._emit("content_received", p))
         self._adapter.reasoning_content_received.connect(lambda p: self._emit("reasoning_content_received", p))
         self._adapter.thinking_started.connect(lambda: self._emit("thinking_started"))
+        self._adapter.output_phase_finished.connect(lambda phase: self._emit("output_phase_finished", phase))
         self._adapter.tool_call_started.connect(lambda i, n, a, r: self._emit("tool_call_started", i, n, a, r))
         self._adapter.tool_args_updated.connect(lambda i, n, p: self._emit("tool_args_updated", i, n, p))
         self._adapter.tool_result_received.connect(lambda i, n, a, r: self._emit("tool_result_received", i, n, a, r))

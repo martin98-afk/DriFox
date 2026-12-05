@@ -1972,6 +1972,7 @@ class OpenAIChatToolWindow(ToolWindow):
             "content_received": self._on_content_received,
             "reasoning_content_received": self._on_reasoning_content_received,
             "thinking_started": self._on_thinking_started,
+            "output_phase_finished": self._on_output_phase_finished,
             "tool_call_started": self._on_tool_call_started,
             "tool_args_updated": self._on_tool_args_updated,
             "tool_call_sync_requested": self._request_tool_start_ui_sync,
@@ -24263,6 +24264,11 @@ class OpenAIChatToolWindow(ToolWindow):
         if card and getattr(card, "_content_data", None) is not None:
             card.start_streaming_anim()
             card.append_reasoning(reasoning_piece)
+
+    def _on_output_phase_finished(self, phase: str):
+        card = self._current_assistant_card
+        if not getattr(self, "_is_destroyed", False) and hasattr(card, "finish_output_phase"):
+            card.finish_output_phase(phase)
 
     def _on_thinking_started(self):
         """新轮次思考开始，为当前助手卡片创建新的独立思考块"""

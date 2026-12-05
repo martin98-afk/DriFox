@@ -5089,7 +5089,20 @@ class MessageCard(SimpleCardWidget):
         self._solidify_text_blocks()
         self.set_content([*ensure_content_blocks(self._content_data), *blocks])
 
-    def append_text(self, text: str, immediate_render: bool = True):
+    def finish_output_phase(self, phase: str):
+        """工作线程确认工具轮或答复已结束。下一批文本从新块开始。"""
+        if self._output_mode.plan is None or not isinstance(self._content_data, list):
+            return
+        for block in reversed(self._content_data):
+            if block.get("type") == "text":
+                if "_output_phase" in block:
+                    break
+                block["_output_phase"] = phase
+        if self.viewer and self._lazy_rendered:
+            self.viewer._lazy_markdown_cb = self._build_incremental_md
+            self.viewer._schedule_render(immediate=True)
+
+    def append_text(self, text: str, immediate_render: bool = True, *, output_phase=None):
         """追加文本内容。
 
         Args:
@@ -5124,11 +5137,15 @@ class MessageCard(SimpleCardWidget):
                 and self._content_data
                 and isinstance(self._content_data[-1], dict)
                 and self._content_data[-1].get("type") == "text"
+                and self._content_data[-1].get("_output_phase") == output_phase
             ):
                 self._content_data[-1].setdefault("_pend", []).append(str(text or ""))
             elif isinstance(self._content_data, list) and all(isinstance(b, dict) for b in self._content_data):
                 # 直接构造 text 块（避免 make_text_block 未导入），保持原地 append 不重建
-                self._content_data.append({"type": "text", "text": "", "_pend": [str(text or "")]})
+                block = {"type": "text", "text": "", "_pend": [str(text or "")]}
+                if output_phase:
+                    block["_output_phase"] = output_phase
+                self._content_data.append(block)
             else:
                 self._content_data = append_text_block(self._content_data, text)
             # 优化：懒渲染模式下直接跳过 markdown 渲染，避免不必要的计算

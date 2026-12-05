@@ -3076,6 +3076,17 @@ class MarkdownBlockViewer(QWidget):
 
     def _reconcile(self, force: bool = False) -> None:
 
+        if self._output_mode is not None and self._output_mode.plan is not None:
+            owner = self.parent()
+            while owner is not None and not hasattr(owner, "_content_data"):
+                owner = owner.parent()
+            source = getattr(owner, "_content_data", None)
+            if isinstance(source, list):
+                items = self._planned_items(source)
+                self._widgets, self._keys = reconcile_widgets(
+                    self._body_lay, self._widgets, self._keys, items, self._build_block_widget, self._streaming
+                )
+                return
         md = self._md
         if self._streaming and self._reasoning_streaming_started and not self._thinking_finalized:
             md = md.removesuffix("</think>")
@@ -3106,7 +3117,7 @@ class MarkdownBlockViewer(QWidget):
             if "_fp" not in b and b["type"] != "tool_streaming":
                 b["_fp"] = _block_key(b)
 
-        if self._output_mode is not None and self._output_mode.groups is not None:
+        if self._output_mode is not None and self._output_mode.grouped:
             items = self._grouped_items(blocks)
             self._widgets, self._keys = reconcile_widgets(
                 self._body_lay, self._widgets, self._keys, items, self._build_block_widget, self._streaming
@@ -3139,6 +3150,52 @@ class MarkdownBlockViewer(QWidget):
             self._tool_section.reconcile(side_items, self._streaming)
 
 
+    def _planned_items(self, source):
+        """先按原始块规划，再展开为 Qt 控件；正文中的表格和代码围栏共用同一阶段。"""
+        from app.core.conversation.message_content import content_to_markdown
+        from app.plugins.contracts.message_layout import describe_group, layout_items
+
+        kinds = []
+        rendered = []
+        for block in source:
+            kind = block["type"]
+            if kind == "tool_streaming":
+                parsed = [block]
+            else:
+                tid = block.get("tool_call_id") if kind == "tool_result" else None
+                md = self._tool_md_cache.get(tid) if tid else None
+                if md is None:
+                    md = content_to_markdown([block])
+                    if tid:
+                        self._tool_md_cache[tid] = md
+                if kind == "reasoning" and block is source[-1] and self._streaming and not self._thinking_finalized:
+                    md = md.removesuffix("</think>")
+                parsed = parse_blocks(md)
+            kinds.append("reasoning" if kind == "reasoning" else "body" if parsed else "blank")
+            rendered.append(parsed)
+
+        items = layout_items(kinds, source)
+        kinds = tuple(item.kind for item in items)
+        groups = self._output_mode.layout(kinds, streaming=self._streaming, items=items)
+        result = []
+        last = 0
+        for start, stop, opened in groups:
+            for children in rendered[last:start]:
+                result.extend(children)
+            members = [child for children in rendered[start:stop] for child in children]
+            if members:
+                label, suffix = describe_group(self._output_mode, kinds[start:stop], source[start:stop])
+                result.append(self._activity_group(members, label, suffix, opened))
+            last = stop
+        for children in rendered[last:]:
+            result.extend(children)
+        return _slot_items(result)
+
+    def _activity_group(self, members, label, suffix, opened):
+        return {"type": "group", "members": members, "streaming": self._streaming,
+                "label": label, "suffix": suffix, "opened": opened,
+                "_fp": (opened, self._streaming, label, suffix, tuple(_block_key(b) for b in members))}
+
     def _grouped_items(self, blocks):
         from app.plugins.contracts.message_layout import describe_group
         from app.widgets.render_helpers import _keep_in_content_tools
@@ -3169,9 +3226,7 @@ class MarkdownBlockViewer(QWidget):
                 else:
                     sources.append(block)
             label, suffix = describe_group(self._output_mode, kinds[start:stop], sources)
-            result.append({"type": "group", "members": members, "streaming": self._streaming,
-                           "label": label, "suffix": suffix, "opened": opened,
-                           "_fp": (opened, self._streaming, label, suffix, tuple(_block_key(b) for b in members))})
+            result.append(self._activity_group(members, label, suffix, opened))
             last = stop
         result.extend(blocks[last:])
         return _slot_items(result)

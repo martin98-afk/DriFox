@@ -475,7 +475,10 @@ def ensure_content_blocks(content: Any) -> List[Dict[str, Any]]:
                 if item_type == "text":
                     text = str(item.get("text", ""))
                     if text:
-                        blocks.append({"type": "text", "text": text})
+                        block = {"type": "text", "text": text}
+                        if item.get("_output_phase") in ("process", "final", "stop_continuation"):
+                            block["_output_phase"] = item["_output_phase"]
+                        blocks.append(block)
                 elif item_type in ("image_url", "input_image", "image", "image_ref"):
                     # 图片块直接透传（含方案 1 落盘引用块，导出链不丢图）
                     blocks.append(dict(item))
@@ -922,6 +925,8 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         ]
         if tool_calls:
             normalized["tool_calls"] = tool_calls
+        if message.get("_output_phase") in ("process", "final", "stop_continuation"):
+            normalized["_output_phase"] = message["_output_phase"]
         # DeepSeek V4 thinking mode: 保留 reasoning_content
         reasoning = message.get("reasoning_content")
         # 保留显式空值：DeepSeek/Console thinking + tool_calls 协议要求字段存在。

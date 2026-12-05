@@ -103,7 +103,7 @@ from app.widgets.render import (
 )
 from app.widgets.render.group_dom import GROUP_CSS, GROUP_JS
 from app.widgets.render.web_skeleton import WebSkeleton
-from app.plugins.contracts.message_layout import ORIGINAL, describe_group
+from app.plugins.contracts.message_layout import ORIGINAL, describe_group, layout_items
 from app.widgets.render_crash_queue import RenderCrashQueue
 from app.widgets.card_render_core import (
     ACTION_COLOR_MAP,
@@ -1562,7 +1562,7 @@ class CodeWebViewer(QWebEngineView):
 
     @property
     def _tool_compact_mode(self) -> bool:
-        return self.__dict__.get('_output_mode', ORIGINAL).groups is not None
+        return self.__dict__.get('_output_mode', ORIGINAL).grouped
 
     def sync_compact_mode_to_js(self) -> None:
         """把当前简洁模式配置同步到 JS 全局 window._toolCompactMode。
@@ -10072,6 +10072,9 @@ class CodeWebViewer(QWebEngineView):
             return None
         if btype == "reasoning":
             return active if str(blk.get("content") or "").strip() else None
+        if blk.get("_output_phase") and self.__dict__.get("_output_mode", ORIGINAL).plan is not None:
+            # 阶段已经落定，即使尾部只变了元数据也要离开纯文本快路径、重新分组。
+            return None
         _text = str(blk.get("text") or "")
         # 协议思考须经过标签解析，长文本也不能当作普通正文追加。
         if "<think>" in _text:
@@ -10488,9 +10491,12 @@ class CodeWebViewer(QWebEngineView):
                 'blank' if r.kind == 'text' and not (blocks[i].get('text') or '').strip() else 'body'
                 for i, r in enumerate(mr.content)
             )
-            group_sig = (kinds, self._streaming)
+            items = layout_items(kinds, blocks) if self._output_mode.plan is not None else None
+            if items is not None:
+                kinds = tuple(item.kind for item in items)
+            group_sig = (items or kinds, self._streaming)
             if force_full or not content_ops.is_empty or self.__dict__.get('_layout_sig') != group_sig:
-                groups = self._output_mode.layout(kinds, streaming=self._streaming)
+                groups = self._output_mode.layout(kinds, streaming=self._streaming, items=items)
                 rows = []
                 for start, stop, opened in groups:
                     label, suffix = describe_group(self._output_mode, kinds[start:stop], blocks[start:stop])
