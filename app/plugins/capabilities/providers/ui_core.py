@@ -2082,7 +2082,7 @@ def _model_set(host: Any):
             logger.warning(f"[Capability] model.set 解析失败: {e}")
             return {"ok": False, "error": "not_found", "detail": str(e)}
         if not target:
-            return {"ok": False, "error": "not_found", "detail": "无法解析到唯一的服务商/模型组合"}
+            return {"ok": False, "error": "not_found", "detail": "无法解析到唯一的供应商/模型组合"}
         resolved_cid, resolved_model = target
         target_host._current_provider_name = resolved_cid
         target_host._current_model_name = resolved_model

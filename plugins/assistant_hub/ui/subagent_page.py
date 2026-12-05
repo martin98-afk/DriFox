@@ -342,7 +342,7 @@ class _Editor(MaskDialogBase):
 
         self.ed_model = LineEdit(self.widget)
         self.ed_model.setText(existing.model if existing else "")
-        self.ed_model.setPlaceholderText("内置填 服务商:模型，外部填插件支持的模型 ID")
+        self.ed_model.setPlaceholderText("内置填 供应商:模型，外部填插件支持的模型 ID")
         self.ed_model.setFixedHeight(34)
         self.ed_model.setStyleSheet(input_qss)
         _field("模型", self.ed_model)

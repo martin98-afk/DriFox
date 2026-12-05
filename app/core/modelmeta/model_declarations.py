@@ -29,7 +29,7 @@ PROTOCOL_ENTRY_KEY = "协议入口"
 SOURCE_LABELS = {
     "declared": "自定义",
     "caps": "模型能力",
-    "family": "服务商族",
+    "family": "供应商族",
     "default": "默认值",
 }
 

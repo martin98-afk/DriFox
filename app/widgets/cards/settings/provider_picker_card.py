@@ -137,7 +137,7 @@ class ProviderPickerTile(QFrame):
         text_col.setContentsMargins(0, 0, 0, 0)
         text_col.setSpacing(2)
 
-        full_name = provider_name if provider_name != CUSTOM_ENTRY else "自定义服务商"
+        full_name = provider_name if provider_name != CUSTOM_ENTRY else "自定义供应商"
         self.nameLabel = QLabel(full_name, self)
         text_col.addWidget(self.nameLabel)
 

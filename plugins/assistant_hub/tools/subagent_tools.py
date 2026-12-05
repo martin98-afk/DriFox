@@ -31,7 +31,7 @@ _CREATE_SCHEMA = {
                 "model_tier": model_tier_parameter(),
                 "model": {
                     "type": "string",
-                    "description": "模型名或 服务商:模型（如 dashscope:qwen-max）。留空跟随插件设定的「子代理默认模型」。",
+                    "description": "模型名或 供应商:模型（如 dashscope:qwen-max）。留空跟随插件设定的「子代理默认模型」。",
                 },
                 "permission": {
                     "type": "string",

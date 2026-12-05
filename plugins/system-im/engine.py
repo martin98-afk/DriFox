@@ -308,9 +308,9 @@ class GatewayEngine(QObject, BaseEngine):
 - `/session <id>` — 切换到指定会话
 
 **模型 & Agent**
-- `/model` — 查看所有服务商及当前模型
-- `/model 服务商名` — 查看该服务商的可用模型
-- `/model 服务商名 模型名` — 切换服务商和模型
+- `/model` — 查看所有供应商及当前模型
+- `/model 供应商名` — 查看该供应商的可用模型
+- `/model 供应商名 模型名` — 切换供应商和模型
 - `/agent` — 查看当前使用的 Agent
 - `/agent <名称>` — 切换到指定 Agent
 
@@ -336,7 +336,7 @@ class GatewayEngine(QObject, BaseEngine):
 
         if not args:
             if not saved_providers:
-                return "📋 **当前模型**: 暂无配置的服务商\n请在桌面端设置中添加服务商。"
+                return "📋 **当前模型**: 暂无配置的供应商\n请在桌面端设置中添加供应商。"
 
             lines = ["📋 **可用模型**:\n"]
             for config_id, info in sorted(saved_providers.items()):
@@ -346,7 +346,7 @@ class GatewayEngine(QObject, BaseEngine):
                 display_name = info.get("name", "") or info.get("provider_name", config_id)
                 # 判断是否为当前服务商：比较配置 ID 或服务商名称
                 is_current = (config_id == current_provider) or (info.get("provider_name") == current_provider)
-                marker = " ◀ 当前服务商" if is_current else ""
+                marker = " ◀ 当前供应商" if is_current else ""
                 # 会话覆盖判断：比较配置 ID 或服务商名称
                 is_session = (config_id == session_provider) or (info.get("provider_name") == session_provider)
                 session_marker = " ⚡ 会话覆盖" if is_session else ""
@@ -387,7 +387,7 @@ class GatewayEngine(QObject, BaseEngine):
                 continue
 
         if not matches:
-            return f"❌ 未找到服务商 `{provider_name}`\n发送 `/model` 查看服务商列表。"
+            return f"❌ 未找到供应商 `{provider_name}`\n发送 `/model` 查看供应商列表。"
 
         config_id = matches[0]
         config = saved_providers[config_id]

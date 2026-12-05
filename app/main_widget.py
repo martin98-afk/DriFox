@@ -2386,12 +2386,12 @@ class OpenAIChatToolWindow(ToolWindow):
         )
         self._model_selector_card.add_header_button(
             AppIcon.ADD,
-            "添加服务商",
+            "添加供应商",
             self._on_add_provider_from_card,
         )
         self._model_selector_card.add_header_button(
             get_icon("配置管理"),
-            "配置服务商",
+            "配置供应商",
             self._on_configure_providers_from_card,
         )
         self._model_selector_card.content_layout.addWidget(self._model_selector_card_content)
@@ -7464,8 +7464,8 @@ class OpenAIChatToolWindow(ToolWindow):
             if config_id is None:
                 if show_error:
                     InfoBar.warning(
-                        "未知服务商",
-                        f"未找到服务商: {provider}",
+                        "未知供应商",
+                        f"未找到供应商: {provider}",
                         parent=TabManagerWindow.get_instance() or self.window(),
                         position=InfoBarPosition.BOTTOM,
                     )
@@ -7488,7 +7488,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 if show_error:
                     InfoBar.warning(
                         "模型不存在",
-                        f"服务商 {provider} 下未找到以「{model_query}」开头的模型，可用: {', '.join(available)}",
+                        f"供应商 {provider} 下未找到以「{model_query}」开头的模型，可用: {', '.join(available)}",
                         parent=TabManagerWindow.get_instance() or self.window(),
                         position=InfoBarPosition.BOTTOM,
                     )
@@ -8338,8 +8338,8 @@ class OpenAIChatToolWindow(ToolWindow):
         if self._switch_to_message_model(model_name, config_id, provider_hint):
             return
         InfoBar.warning(
-            "未找到服务商",
-            f"未找到「{model_name}」对应的服务商记录，可能已被移除",
+            "未找到供应商",
+            f"未找到「{model_name}」对应的供应商记录，可能已被移除",
             parent=TabManagerWindow.get_instance() or self.window(),
             duration=3000,
             position=InfoBarPosition.BOTTOM,

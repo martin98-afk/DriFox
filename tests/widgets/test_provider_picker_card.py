@@ -237,10 +237,10 @@ class TestEditCardPreset:
 
         assert card.nameCombo.currentText() == "百度千帆", "combo 仍持值（保存链读它）"
         assert card.nameCombo.isHidden(), "预置态 combo 应隐藏（改静态展示行）"
-        # 静态行：加粗服务商名 + 「预置服务商」小标
+        # 静态行：加粗供应商名 + 「预置供应商」小标
         labels = [lb.text() for lb in card.findChildren(QLabel)]
-        assert "百度千帆" in labels, "静态行应显示服务商名"
-        assert "预置服务商" in labels, "静态行应带「预置服务商」小标"
+        assert "百度千帆" in labels, "静态行应显示供应商名"
+        assert "预置供应商" in labels, "静态行应带「预置供应商」小标"
         assert card.apiUrlCombo.currentText() == "https://qianfan.baidubce.com/v2", "URL 应预填"
         assert not card.apiUrlCombo.isEnabled(), "预置态 URL 应只读"
         assert "ernie-4.0" in card.modelListEditor.get_models(), "预置默认模型应入列表（P1-9 后由保存链维护模型名称）"

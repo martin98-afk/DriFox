@@ -207,7 +207,7 @@ _LAUNCH_SCHEMA = {
                 },
                 "context": {"type": "string", "description": "补充上下文（可选）：路径、结论、约束等。"},
                 "model_tier": model_tier_parameter(),
-                "model": {"type": "string", "description": "分级模式下可指定 服务商:模型，外部代理可指定插件模型 ID。"},
+                "model": {"type": "string", "description": "分级模式下可指定 供应商:模型，外部代理可指定插件模型 ID。"},
                 "share_context": {
                     "type": "boolean",
                     "description": "是否把主对话历史摘要共享给子代理（默认 false）。",

@@ -125,7 +125,7 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         super().__init__(
             get_icon("锁定"),
             "API Key 加密方式",
-            "决定服务商密钥以什么形式保存在 app.config 中",
+            "决定供应商密钥以什么形式保存在 app.config 中",
             parent,
         )
         self.cfg = Settings.get_instance()

@@ -1107,6 +1107,25 @@ class TestShaCache:
         assert svc._custom_remote_sha == "def456"
         assert svc._ext_remote_sha["file:share_records"] == "ghi789"
 
+    def test_save_sha_cache_uses_atomic_replace(self, svc, tmp_path, monkeypatch):
+        """状态文件必须原子替换：半截 JSON 会让 _merge_bases 丢失→云端权威覆盖本地"""
+        import app.core.sync.config_sync as cs
+
+        calls = []
+        orig = cs._replace_bytes
+
+        def spy(path, payload):
+            calls.append(path)
+            orig(path, payload)
+
+        monkeypatch.setattr(cs, "_replace_bytes", spy)
+        svc._sha_cache_path = tmp_path / ".sync_shas.json"
+        svc._config_remote_sha = "abc123"
+        svc._save_sha_cache()
+        assert calls == [svc._sha_cache_path], "必须走 _replace_bytes 原子替换"
+        data = json.loads(svc._sha_cache_path.read_text(encoding="utf-8"))
+        assert data["config_sha"] == "abc123"
+
     def test_sha_cache_skip_when_all_none(self, svc, tmp_path):
         """所有 SHA 为 None 时写入空对象"""
         svc._sha_cache_path = tmp_path / ".sync_shas.json"

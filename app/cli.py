@@ -154,13 +154,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "-p", "--provider",
         type=str,
         default=None,
-        help="选择模型服务商（名称或关键词，如 'deepseek'、'硅基'），不指定则使用上次选择的",
+        help="选择模型供应商（名称或关键词，如 'deepseek'、'硅基'），不指定则使用上次选择的",
     )
     chat_parser.add_argument(
         "-m", "--model",
         type=str,
         default=None,
-        help="指定模型名称（如 'deepseek-chat'、'gpt-4o'），覆盖服务商默认模型",
+        help="指定模型名称（如 'deepseek-chat'、'gpt-4o'），覆盖供应商默认模型",
     )
     chat_parser.add_argument(
         "--api-base",
@@ -188,7 +188,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("status", help="查看系统状态")
 
     # === providers 子命令 ===
-    providers_parser = subparsers.add_parser("providers", help="列出已配置的模型服务商")
+    providers_parser = subparsers.add_parser("providers", help="列出已配置的模型供应商")
     providers_parser.add_argument(
         "--json",
         action="store_true",
@@ -387,7 +387,7 @@ def _init_headless_backend(
                 if matched:
                     config_id = matched
                 else:
-                    print(f"\033[33m警告: 未找到匹配的服务商「{provider_override}」，使用当前配置\033[0m",
+                    print(f"\033[33m警告: 未找到匹配的供应商「{provider_override}」，使用当前配置\033[0m",
                           file=sys.stderr)
 
             # ---- 根据 config_id 获取配置 ----
@@ -639,7 +639,7 @@ def _run_status():
 
 
 def _run_providers(args):
-    """列出已配置的模型服务商"""
+    """列出已配置的模型供应商"""
     try:
         from app.plugins.registries.provider_registry import ProviderRegistry
         from app.utils.config import Settings
@@ -663,19 +663,19 @@ def _run_providers(args):
             print(stdjson.dumps(output, ensure_ascii=False, indent=2))
             return
 
-        print("\033[36m=== 已配置的模型服务商 ===\033[0m")
+        print("\033[36m=== 已配置的模型供应商 ===\033[0m")
         print()
 
         if not saved:
-            print("  (暂无已保存的服务商配置)")
+            print("  (暂无已保存的供应商配置)")
             print()
-            print("  可用内置服务商:")
+            print("  可用内置供应商:")
             registry = ProviderRegistry.get_instance()
             for pname in registry.names():
                 default_model = registry.get(pname).default_model
                 print(f"    \033[33m{pname}\033[0m  \033[90m({default_model})\033[0m")
             print()
-            print("  使用方式: drifox chat -p \"服务商名称\" -z \"你好\"")
+            print("  使用方式: drifox chat -p \"供应商名称\" -z \"你好\"")
             print()
             return
 
@@ -697,16 +697,16 @@ def _run_providers(args):
                 print("        (\033[32m当前选中\033[0m)")
             print()
 
-        print(f"共 {len(saved)} 个服务商配置")
+        print(f"共 {len(saved)} 个供应商配置")
         print()
         print("使用方式:")
-        print("  drifox chat -p \"服务商名关键词\" -z \"你好\"    # 指定服务商")
+        print("  drifox chat -p \"供应商名关键词\" -z \"你好\"    # 指定供应商")
         print("  drifox chat -m \"模型名\" -z \"你好\"            # 指定模型")
         print("  drifox chat -p deepseek -m deepseek-chat -z \"你好\"")
         print()
 
     except Exception as e:
-        print(f"获取服务商列表失败: {e}", file=sys.stderr)
+        print(f"获取供应商列表失败: {e}", file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -512,7 +512,7 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
     def _build_search_bar(self):
         """搜索框：按显示名 / 服务商名 / 模型名过滤（150ms 防抖，与技能卡同款）"""
         self._search_bar = SearchLineEdit(self)
-        self._search_bar.setPlaceholderText("搜索服务商 / 模型")
+        self._search_bar.setPlaceholderText("搜索供应商 / 模型")
         self._search_bar.setClearButtonEnabled(True)
         self._search_bar.setFixedHeight(32)
         self._search_timer = QTimer(self)
@@ -599,9 +599,9 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             self._empty_label.setAlignment(Qt.AlignCenter)
         self._apply_empty_style()
         if self._keyword:
-            self._empty_label.setText(f"未找到匹配「{self._keyword}」的服务商")
+            self._empty_label.setText(f"未找到匹配「{self._keyword}」的供应商")
         else:
-            self._empty_label.setText("暂无服务商")
+            self._empty_label.setText("暂无供应商")
         self.viewLayout.addWidget(self._empty_label)
         self._empty_label.show()
 
@@ -644,8 +644,8 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             _confirmed[0] = True
 
         dialog = ConfirmDialog(
-            title="删除服务商",
-            content=f"确定要删除服务商「{item.provider_name}」吗？\n删除后将不再出现在列表中。",
+            title="删除供应商",
+            content=f"确定要删除供应商「{item.provider_name}」吗？\n删除后将不再出现在列表中。",
             confirm_text="删除",
             cancel_text="取消",
             parent=self.window(),

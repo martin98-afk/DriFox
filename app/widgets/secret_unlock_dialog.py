@@ -174,7 +174,7 @@ class SecretUnlockDialog(_SecretDialogBase):
         layout.setContentsMargins(24, 24, 24, 24)
         layout.setSpacing(12)
         layout.addWidget(_title_label(self.widget, "🔑 解锁 API Key"))
-        layout.addWidget(_hint_label(self.widget, "当前配置用密码加密保存，请输入密码以解密服务商密钥。"))
+        layout.addWidget(_hint_label(self.widget, "当前配置用密码加密保存，请输入密码以解密供应商密钥。"))
 
         self._pwd = _password_edit(self.widget, "请输入加密密码")
         self._pwd.returnPressed.connect(self._on_accept)

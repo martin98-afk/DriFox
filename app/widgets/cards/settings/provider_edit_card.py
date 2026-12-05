@@ -254,7 +254,7 @@ class ProviderEditCard(QWidget):
         )
         row.addWidget(name, 0, Qt.AlignVCenter)
 
-        tag = BodyLabel("预置服务商")
+        tag = BodyLabel("预置供应商")
         tag.setStyleSheet(f"color: {Colors.TEXT_MUTED}; {font_size_css(11)}; {get_font_family_css()}")
         row.addWidget(tag, 0, Qt.AlignVCenter)
         return box
@@ -317,7 +317,7 @@ class ProviderEditCard(QWidget):
         if self.is_new:
             name_row = QHBoxLayout()
             # 服务商名称标签 - 固定宽度右对齐
-            name_label = BodyLabel("服务商:")
+            name_label = BodyLabel("供应商:")
             name_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             name_label.setFixedWidth(88)
             name_row.addWidget(name_label)
@@ -378,7 +378,7 @@ class ProviderEditCard(QWidget):
             current_provider = self.provider_name
             template_url = template.get("API_URL", "")
             name_row = QHBoxLayout()
-            name_row.addWidget(BodyLabel("服务商:"))
+            name_row.addWidget(BodyLabel("供应商:"))
             name_row.addWidget(self._icon_boxed(self.provider_name, 24))
             name_row.addWidget(BodyLabel(self.provider_name))
             name_row.addStretch(1)
@@ -1065,7 +1065,7 @@ class ProviderEditCard(QWidget):
                 parent = TabManagerWindow.get_instance() or self.window()
                 InfoBar.info(
                     "未获取到模型",
-                    "接口返回为空，请检查服务商配置",
+                    "接口返回为空，请检查供应商配置",
                     parent=parent,
                     duration=3000,
                     position=InfoBarPosition.BOTTOM,
@@ -1184,7 +1184,7 @@ class ProviderEditCard(QWidget):
             parent = TabManagerWindow.get_instance() or self.window()
             dialog = ConfirmDialog(
                 title="清空模型列表",
-                content="模型列表已清空。保存后该服务商将没有可选模型，确定继续？",
+                content="模型列表已清空。保存后该供应商将没有可选模型，确定继续？",
                 confirm_text="清空并保存",
                 cancel_text="返回修改",
                 parent=parent,

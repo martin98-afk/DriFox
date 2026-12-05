@@ -3519,10 +3519,12 @@ class ConfigSyncService(QObject):
             if self._merge_bases:
                 data["merge_bases"] = sorted(self._merge_bases)
             data["state_version"] = 2
-            self._sha_cache_path.parent.mkdir(parents=True, exist_ok=True)
-            self._sha_cache_path.write_text(
-                json.dumps(data, ensure_ascii=False, indent=2),
-                encoding="utf-8",
+            # 原子写：半截 JSON 会让下次启动 _load_sha_cache 解析失败、状态归零，
+            # _merge_bases 丢失后被判「新机首次同步」→ 云端权威覆盖本地配置。
+            # 与 _replace_bytes 承载的合并基准同款风险，统一走原子替换。
+            _replace_bytes(
+                self._sha_cache_path,
+                json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"),
             )
         except Exception as e:
             logger.warning(f"[ConfigSync] SHA 缓存持久化失败: {e}")

@@ -82,7 +82,7 @@ _COMPONENT_CN = {
     "lsp": "LSP",
     "ui": "界面扩展",
     "tools": "工具",
-    "providers": "服务商",
+    "providers": "供应商",
     "team_templates": "团队模板",
     "model_adapters": "模型适配器",
     "loop_policies": "循环策略",

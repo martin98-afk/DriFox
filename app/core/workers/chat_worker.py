@@ -824,6 +824,15 @@ class OpenAIChatWorker(QThread):
         """写入 API 消息缓存并同步 vision 引用标志（唯一授权写入口，防漏记）。"""
         self._api_messages_cache = msgs
         self._api_cache_has_vision_refs = self._scan_vision_refs(msgs)
+        # 同步回 state：_sync_state_from_state 会从 state 回读覆盖实例。漏同步时
+        # 错误重试路径（_clear_pending_response_state）会把 cache 回退到 run 起点
+        # 快照——视觉注入重建的列表（含新图）、自愈修复后的列表全丢，重试请求
+        # 带着旧上下文发出。放在唯一写入口，避免各调用点各补一次又漏。
+        # 用 __dict__ 取 state：__new__ 测试桩未跑 QThread.__init__，直接属性访问
+        # 会触发 sip 的 __getattr__ 抛 RuntimeError（except AttributeError 接不住）。
+        state = self.__dict__.get("_state")
+        if state is not None:
+            state.api_cache.cache = msgs
 
     def _materialize_for_send(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """[方案 A] 发送前物化：从轻量 cache 构造可发送副本（data URI 只在本作用域存在）。
@@ -2167,8 +2176,11 @@ class OpenAIChatWorker(QThread):
         base_url = str(self.llm_config.get("API_URL", "") or "")
         # 凭据/端点变更（401 自愈换 token、插件改配置）必须换 client：
         # Authorization 与 base_url 都在构造时固化，沿用旧 client 等于拿旧配置重试。
-        if self._http_client is not None and (
-            self._http_client_key != api_key or self._http_client_base_url != base_url
+        # _http_client_key is None = client 非本方法创建（测试/外部注入），不校验直接复用。
+        if (
+            self._http_client is not None
+            and self._http_client_key is not None
+            and (self._http_client_key != api_key or self._http_client_base_url != base_url)
         ):
             self._close_http_client()
 
@@ -2450,8 +2462,8 @@ class OpenAIChatWorker(QThread):
             self._live_session_messages = current_session_messages
 
             # 用当前消息初始化 API 缓存（使 _inject_pending_hook_messages 能正确追加）
+            # state 同步由 _set_api_messages_cache 统一负责（唯一写入口）
             self._set_api_messages_cache(self._serialize_for_api(current_messages).messages)
-            self._state.api_cache.cache = self._api_messages_cache  # 同步到 state，防止 _sync_state_from_state 覆盖
             self._api_messages_built = False
             self._accumulated_tokens = 0  # 重置 token 累加，每个新的对话从零开始
 
@@ -3574,6 +3586,11 @@ class OpenAIChatWorker(QThread):
         except Exception as cache_e:
             logger.warning(f"[Vision] Failed to rebuild API cache: {cache_e}")
             self._api_messages_cache = None
+            # state 同步置空（与实例一致）：否则 _sync_state_from_state 回读旧列表，
+            # 「置空让下轮全量重建」的意图失效，重试请求继续用缺图旧 cache
+            _state = self.__dict__.get("_state")
+            if _state is not None:
+                _state.api_cache.cache = None
             self._api_messages_built = False
             self._api_cache_has_vision_refs = None  # cache 置空 → 标志同步回到未知
         return True  # 重建了完整缓存，调用方应跳过 _append_to_api_cache
@@ -5336,7 +5353,7 @@ class OpenAIChatWorker(QThread):
                 "error_occurred",
                 self.error_occurred,
                 f"[协议插件代码异常] {type(error).__name__}: {error_msg[:200]}——已终止重试，"
-                "请检查或临时禁用对应协议插件（故障不在网络或服务商）。",
+                "请检查或临时禁用对应协议插件（故障不在网络或供应商）。",
             )
             return
 
@@ -5398,7 +5415,7 @@ class OpenAIChatWorker(QThread):
                     self.error_occurred,
                     f"[参数不支持] 服务端不接受请求里的某个字段，整个请求被拒。\n"
                     f"通常是模型参数与所用协议不匹配（如把 OpenAI 专有的 frequency_penalty 发给 Gemini）。\n"
-                    f"建议: 清空模型参数里对应的项；内置服务商应在其插件 capabilities 的 "
+                    f"建议: 清空模型参数里对应的项；内置供应商应在其插件 capabilities 的 "
                     f"unsupported_params 中声明该字段。\n"
                     f"详情: {error_msg[:300]}",
                 )
