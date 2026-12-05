@@ -428,10 +428,24 @@ def test_parent_tool_registration_and_worker_only_context(monkeypatch):
     monkeypatch.setattr(ToolRegistry, "get_instance", lambda: registry)
     full = registry.schemas()
     visible = {s["function"]["name"] for s in compact_tool_schemas(full)}
-    assert visible == {"subagent", "subagent_status", "send_parent", "subagent_thread", "subagent_list"}
-    legacy = {"subagent_message", "subagent_close", "subagent_reply"}
-    restricted = [s for s in full if s["function"]["name"] in legacy]
-    assert compact_tool_schemas(restricted) == restricted
+    assert visible == {"subagent", "subagent_status", "subagent_thread", "subagent_list"}
+    assert {s["function"]["name"] for s in full} == visible | {"send_parent"}
+    for removed in ("subagent_reply", "subagent_message", "subagent_close"):
+        assert registry.get(removed) is None
+    from app.widgets.cards.settings.plugin_components_card import _estimate_tools_tokens
+
+    monkeypatch.setattr("app.tools._ensure_plugin_tools_loaded", lambda: None)
+    _, registered_count, visible_count = _estimate_tools_tokens("system-subagent")
+    assert (registered_count, visible_count) == (5, 4)
+    from app.core.conversation.agent import Agent, AgentManager
+
+    agent_manager = AgentManager()
+    agent = Agent.from_dict({"name": "test", "mode": "all"})
+    monkeypatch.setattr(agent_manager, "get_agent", lambda name: agent)
+    monkeypatch.setattr("app.core.conversation.agent.get_builtin_tools_schema", lambda *args, **kwargs: full)
+    for child, expected in [(False, visible), (True, {"send_parent"})]:
+        schemas = agent_manager.get_agent_tools_schema("test", is_subagent_call=child)
+        assert {tool["function"]["name"] for tool in schemas} == expected
     thread = registry.get("subagent_thread")
     assert thread is not None
     assert "close" in thread.schema["function"]["parameters"]["properties"]["action"]["enum"]
@@ -579,21 +593,25 @@ def test_public_lifecycle_uses_current_turn_and_session(store, manager, monkeypa
     ctx = {"session_id": "session", "sub_agent_manager": manager}
     other = {**ctx, "session_id": "other"}
     thread = tools.dispatch_task(ctx, task="first").content["thread_id"]
-    assert not tools._reply_impl(ctx, thread, "too early").success
+    def control(context, action, **kwargs):
+        return tools._subagent_thread_impl(context, thread_id=thread, action=action, **kwargs)
+
+    assert control(ctx, "send", message="first update").content["queued"]
+
     store.checkpoint(thread, [{"role": "user", "content": "first"}])
     store.finish(thread, "finished", "done")
 
-    turn = tools._reply_impl(ctx, thread, "second").content["task_id"]
+    turn = control(ctx, "send", message="second").content["turn_id"]
     assert turn != thread
-    assert not tools._message_impl(other, thread, "wrong session").success
-    assert not tools._close_impl(other, thread).success
-    assert not tools._message_impl(ctx, thread, "late", thread).success
-    assert tools._message_impl(ctx, thread, "steer", turn).success
+    assert not control(other, "send", message="wrong session").success
+    assert not control(other, "close").success
+    assert not control(ctx, "send", message="wrong turn", turn_id="unknown").success
+    assert control(ctx, "send", message="steer", turn_id=turn).success
     assert store.pending(turn)[0][0]["content"] == "steer"
     assert tools._subagent_thread_impl(ctx, action="close", thread_id=thread, message="done").success
     store.finish(turn, "cancelled", "done")
-    assert tools._close_impl(ctx, thread).success
-    assert not tools._reply_impl(ctx, thread, "again").success
+    assert control(ctx, "close").success
+    assert not control(ctx, "send", message="again").success
     recovered = AgentThreadStore(store.db, store.owner)
     assert recovered.lookup("session", thread)["turn_id"] == turn
     assert recovered.is_closed(thread)
@@ -656,7 +674,7 @@ def register_ui(registry):
         assert launched.success, launched.error
         thread = launched.content["thread_id"]
         assert store.messages(thread)[-1]["content"] == "test/demo/3"
-        follow = tools._reply_impl(ctx, thread, "second")
+        follow = tools._subagent_thread_impl(ctx, thread_id=thread, action="send", message="second")
         assert follow.success, follow.error
         assert store.messages(follow.content["turn_id"])[-1]["content"] == "test/demo/5"
         source.write_text(code.replace('"acp"', '"replacement"'), encoding="utf-8")
@@ -720,7 +738,8 @@ def test_tiered_dispatch_from_plugin_settings(manager, store, monkeypatch, tier)
     launch = tools.dispatch_task(ctx, "review", "task", model_tier=tier)
     assert launch.success and seen[-1] == tier
     settings["tiered_models"] = False
-    assert tools._reply_impl(ctx, launch.content["thread_id"], "continue").success and seen[-1] == tier
+    follow = tools._subagent_thread_impl(ctx, thread_id=launch.content["thread_id"], action="send", message="continue")
+    assert follow.success and seen[-1] == tier
     assert tools.dispatch_task(ctx, "review", "task", model_tier=tier).success and seen[-1] == "shared"
     settings["tiered_models"] = True
     settings["model_high"] = "Pro:complex"

@@ -3896,7 +3896,9 @@ _SKELETON_CACHE_MAX = 48
 # +1（v120）：欢迎页会话标题行去掉「会话记录」，只留「展开/收起历史会话」
 # 动作按钮（撤销原生 title tooltip，鼠标点击不再抢焦点）；开合文案由
 # body.welcome-history-open 切换，避免按钮文字与面板状态相反。
-_SKELETON_CACHE_VERSION = 120
+# +1（v121）：欢迎会话搜索框鼠标点击蓝框——pointerdown 打 .pointer-focus 标记，
+# CSS :focus-visible 排除鼠标来源焦点，键盘 Tab 路径保留。
+_SKELETON_CACHE_VERSION = 121
 
 
 def _js_literal(value) -> str:

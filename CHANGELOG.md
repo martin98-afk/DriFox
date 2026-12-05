@@ -1,8 +1,8 @@
 ## 未发布
 
-## [v0.7.9] - 2026-12-05
+## [v0.7.9] - 2026-12-05 (重新发布 #2)
 
-自 v0.7.8 以来的变更 | 提交数：66 · 文件变更：785 · +69028/-55187 | 贡献者：dingma, drifox-bot, martin98-afk
+自 v0.7.8 以来的变更 | 提交数：70 · 文件变更：809 · +69484/-55362 | 贡献者：dingma, drifox-bot, martin98-afk
 
 ### ✨ 新功能 (New Features)
 
@@ -68,6 +68,16 @@
 - 插件市场清单随 `plugin.json` 自动重生成（4 次）。
 - 图标资源更新（插件扩展图标、主题图标）。
 - 补充标题栏命中区域、欢迎页、性能基准测试。
+
+### ✨ 新功能 (New Features)
+- **子代理工具精简** (`app/tools/registry.py` · `plugins/system-subagent/tools/subagent_tools.py`): 移除废弃的 subagent 工具与相关配置，同步更新工具注册、管理器与文档。
+- **UIPluginRow tooltip 与搜索焦点** (`app/widgets/card_viewers.py` · `app/widgets/tab_panel.py`): 更新 UIPluginRow 的 tooltip 处理，增强搜索焦点行为。
+### 🐛 问题修复 (Bug Fixes)
+- **系统卡交互期间项目托盘可见性** (`app/main_widget.py` · `app/widgets/cards/settings/model_selector_card.py`): OpenAIChatToolWindow 在系统卡交互时管理 project tray 的隐藏与恢复，避免残留。
+### ⚡ 性能优化 (Performance)
+- **模型选择卡名称宽度测量** (`app/widgets/cards/settings/model_selector_card.py`): 改用探针复用字体度量并缓存宽度，消除缺失字族导致的重复字体解析开销，重复打开明显加速。
+### 🔧 其他 (Chores & Build)
+- 补充 Windows resize 事件按钮定位测试、模型选择卡性能回归测试、项目托盘行为回归测试，以及子代理线程与插件组件开关测试。
 
 ## [v0.7.8] - 2026-11-30 (重新发布 #11)
 

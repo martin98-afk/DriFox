@@ -166,6 +166,9 @@ class SessionBar(QWidget):
             margins.setLeft(pad_left)
             margins.setRight(pad_right)
             layout.setContentsMargins(margins)
+            # 工作台动画每帧改对话区宽 → resizeEvent → 这重算 pad
+            # 只 updateGeometry 标脏会让「更多」按钮慢一帧重排
+            layout.activate()
             self.title_row.updateGeometry()
 
     def _window_controls_pad(self) -> int:

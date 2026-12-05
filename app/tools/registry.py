@@ -792,8 +792,6 @@ def _classify_fallback(tool_name: str) -> str:
         "mouse",
         "keyboard",
         "subagent",
-        "subagent_reply",
-        "subagent_message",
         "todowrite",
         "stage_files",
         "background_task",

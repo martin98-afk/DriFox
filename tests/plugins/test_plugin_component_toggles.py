@@ -244,6 +244,8 @@ def test_component_row_shows_token_cost(qapp):
     row.set_tokens(1234, 7)
     assert "1,234" in row._token_label.text()
     assert "7 项" in row._token_label.text()
+    row.set_tokens(456, 5, 4)
+    assert row._token_label.text() == "已注册 5 项 · 默认主对话 4 项 · ≈456 tokens"
     row.set_tokens(0, 0)
     assert row._token_label.text() == ""
 

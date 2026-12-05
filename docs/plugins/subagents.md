@@ -19,7 +19,9 @@
 
 知道预设的 ID 或显示名时，用 `subagent_list(query="故障审阅员")` 搜索完整目录。也可以查职责中的关键词。精确名称优先，结果中的 `id` 可直接传给 `subagent`。浏览时每页最多六条，`total` 表示全部匹配数。沿用原查询，把 `next_offset` 传为下一次的 `offset`，直到返回空值。长职责只展示摘要，匹配使用完整职责。
 
-派发后用 `subagent_thread(action="send", thread_id=…, message=…)` 给运行中的任务补充说明或追问已完成的任务，用 `action="close"` 关闭实例。只读的批量查询仍用 `subagent_status`。角色可以使用线程工具时，新会话的工具清单会收起旧的 `subagent_reply`、`subagent_message`、`subagent_close`。已有调用继续按原语义执行。
+派发后用 `subagent_thread(action="send", thread_id=…, message=…)` 给运行中的任务补充说明或追问已完成的任务，用 `action="close"` 关闭实例。只读的批量查询仍用 `subagent_status`。
+
+插件注册 5 个工具。默认主对话使用 `subagent_list`、`subagent`、`subagent_status` 和 `subagent_thread`。子代理使用 `send_parent`（联系主智能体）汇报进展或向父会话提问。设置页分别显示注册数量和默认主对话数量。
 
 ## 创建和管理预设
 

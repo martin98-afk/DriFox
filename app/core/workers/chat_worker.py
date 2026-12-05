@@ -282,7 +282,7 @@ class OpenAIChatWorker(QThread):
     retry_status = pyqtSignal(str, int, int, float)  # error_type, attempt, max_retries, wait_time
     retry_resolved = pyqtSignal()  # 重试成功，恢复正常状态
     context_updated = pyqtSignal(int, int, bool)  # token_count, limit, from_api，每轮 API 调用后实时更新
-    _DEFERRED_PREVIEW_TOOLS = {"question", "subagent", "subagent_reply", "subagent_para", "todowrite", "todoread"}
+    _DEFERRED_PREVIEW_TOOLS = {"question", "subagent", "subagent_para", "todowrite", "todoread"}
 
     # ========== Worker 硬性寿命守卫（防 Stop hook / hook 队列注入无限续命）==========
     # Stop hook CONTINUE 与退出前 hook 队列注入反复 continue 会让 run() 永不返回：
