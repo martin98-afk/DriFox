@@ -2544,6 +2544,13 @@ class OpenAIChatWorker(QThread):
                 if self._is_cancelled:
                     self._cancel_with_stop_hook(current_messages, current_session_messages)
                     return
+                # 请求进行期间用户可能插话。当前响应即便返回了工具调用，也不再
+                # 启动新一轮工具执行，而是补齐取消结果后由下一轮请求响应插话。
+                interject_tool_results = None
+                if tool_calls_found and self._has_pending_interject():
+                    logger.info("[Interject] 收到用户插话，跳过当前响应请求的工具执行")
+                    interject_tool_results = self._skip_tool_calls_for_interject()
+                    tool_args_pending = False
                 # ====== 实时上下文占用更新（每轮 API 调用后）======
                 # 优先用 API 返回的精确 prompt_tokens，没有则估算
                 from_api = False
@@ -2743,7 +2750,11 @@ class OpenAIChatWorker(QThread):
                 # [ThreadGuard] 工具组执行可能持续几十秒：前后各打一次活动点，
                 # 覆盖「工具内部长跑」与「执行完回归主循环」两端
                 mark_thread_active(self)
-                tool_results = self._execute_all_tools()
+                tool_results = (
+                    interject_tool_results
+                    if interject_tool_results is not None
+                    else self._execute_all_tools()
+                )
                 mark_thread_active(self)
 
                 # ★ 消费 PreToolUse 队列（独立于 PostToolUse 队列）
@@ -4039,9 +4050,9 @@ class OpenAIChatWorker(QThread):
             if self._is_cancelled:
                 logger.info("[API] 重试被用户取消")
                 return None, None
-            # 用户插话打断重试：仅在已失败过一次（attempt > 0）时生效。首次调用前
-            # 队列里的插话属上一轮遗留，循环顶部已消费，此处不打断。
-            if attempt > 0 and self._has_pending_interject():
+            # 用户插话在循环顶部消费后，可能恰好在请求发出前到达。
+            # 每次 attempt 都复核，避免已排队的用户消息被旧上下文请求抢先发送。
+            if self._has_pending_interject():
                 logger.info(f"[API] 检测到用户插话，放弃剩余重试（attempt={attempt}）")
                 return self._abort_retry_for_interject()
             try:
@@ -4422,6 +4433,45 @@ class OpenAIChatWorker(QThread):
             serial = len(tool_calls) == 1 or "question" in names
         results = self._execute_tools_sequential(tool_calls) if serial else self._execute_tools_parallel(tool_calls)
         return denied + results if denied and results is not None else results
+
+    def _skip_tool_calls_for_interject(self) -> List[Dict]:
+        """为插话到达后尚未执行的工具调用生成配对结果，保证 API 轨迹合法。"""
+        results = []
+        reason = "用户插话，已跳过本次工具调用"
+        for tool_call in (self._current_tool_calls or {}).values():
+            tool_call_id = tool_call.get("id")
+            function = tool_call.get("function") or {}
+            tool_name = function.get("name") or "tool"
+            raw_arguments = function.get("arguments", "{}")
+            try:
+                arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
+            except (json.JSONDecodeError, TypeError):
+                arguments = {}
+            if not tool_call_id:
+                continue
+            round_id = f"round_{id(tool_call)}"
+            result_obj = type("ToolResult", (), {"success": False, "content": reason, "error": reason})()
+            self._emit_with_callback(
+                "tool_result_received",
+                self.tool_result_received,
+                tool_call_id,
+                tool_name,
+                arguments if isinstance(arguments, dict) else {},
+                result_obj,
+            )
+            results.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tool_call_id,
+                    "name": tool_name,
+                    "arguments": arguments if isinstance(arguments, dict) else {},
+                    "content": reason,
+                    "success": False,
+                    "round_id": round_id,
+                    "ts_ms": int(time.time() * 1000),
+                }
+            )
+        return results
 
     def _emit_cancelled_tool_result(self, tc):
         """发射单个工具被取消的结果信号"""

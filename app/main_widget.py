@@ -16802,6 +16802,40 @@ class OpenAIChatToolWindow(ToolWindow):
                         insert_index += 1
                 continue
 
+            # 回收和结构重排之间可能出现登记暂时清空、卡片仍留在布局中的
+            # 状态。创建前按批次索引核对布局，认领同一条消息，避免再次建卡。
+            expected_role = "user" if role == "user" else "assistant"
+            existing_cards = []
+            for layout_pos in range(self.chat_layout.count()):
+                widget = self.chat_layout.itemAt(layout_pos).widget()
+                if (
+                    isinstance(widget, MessageCard)
+                    and not getattr(widget, "_is_welcome", False)
+                    and self._is_widget_alive(widget)
+                    and getattr(widget, "_message_index", None) == global_batch_index
+                    and getattr(widget, "role", None) == expected_role
+                ):
+                    if expected_role != "user" or getattr(widget, "_turn_id", None) == user_turn_id(batch[0]):
+                        existing_cards.append(widget)
+            if existing_cards:
+                self._batch_cards[global_batch_index] = existing_cards
+                stale_ph = self._batch_placeholders.pop(global_batch_index, None)
+                self._batch_placeholder_overhead.pop(global_batch_index, None)
+                if stale_ph is not None:
+                    ph_index = self.chat_layout.indexOf(stale_ph)
+                    self._remove_placeholder_widget(stale_ph)
+                    if ph_index >= 0:
+                        insert_index = min(ph_index, self.chat_layout.count())
+                if insert_index is not None:
+                    for card in existing_cards:
+                        self.chat_layout.removeWidget(card)
+                        if expected_role == "user":
+                            self.chat_layout.insertWidget(insert_index, card, 0, Qt.AlignRight)
+                        else:
+                            self.chat_layout.insertWidget(insert_index, card)
+                        insert_index += 1
+                continue
+
             # 展示索引可直接引用会话中的规范消息。只给真正建卡的批次复制可变数据，
             # 使卡片和插件的 history_loader 可以处理自己的副本，包括嵌套工具参数。
             if isinstance(self._message_batch, RestoredHistoryBatches):
@@ -25637,6 +25671,36 @@ class OpenAIChatToolWindow(ToolWindow):
                 best = ts
         return best
 
+    def _reconcile_injected_interject_cards(self, messages: List[Dict[str, Any]]) -> bool:
+        """把已落入会话的插话临时卡绑定到正式消息批次，避免滚动时重复建卡。"""
+        batch_by_turn_id = {}
+        for batch_index, batch in enumerate(group_messages_for_display(messages)):
+            if batch and batch[0].get("role") == "user":
+                turn_id = user_turn_id(batch[0])
+                if turn_id:
+                    batch_by_turn_id[turn_id] = (batch_index, batch[0])
+
+        reconciled = False
+        for layout_index in range(self.chat_layout.count()):
+            item = self.chat_layout.itemAt(layout_index)
+            card = item.widget() if item else None
+            if not isinstance(card, MessageCard) or card.role != "user":
+                continue
+            if not getattr(card, "_interject_pending", False):
+                continue
+            turn_id = getattr(card, "_turn_id", None)
+            batch = batch_by_turn_id.get(turn_id)
+            if batch is None:
+                continue
+            card._message_index, card._source_message = batch
+            card._interject_pending = False
+            reconciled = True
+
+        if reconciled:
+            self._sync_batch_structures()
+            self._register_new_cards_into_batches()
+        return reconciled
+
     def _on_messages_updated(self, messages: List[Dict[str, Any]]):
         # 🛡️ 关闭窗口路径守护：强制停止后 closeEvent 同步清理 backend，
         # 跨线程 queued 的 finished_with_messages 可能在 widget 已 _is_destroyed 后才被
@@ -25832,6 +25896,7 @@ class OpenAIChatToolWindow(ToolWindow):
             _stamp(messages)
 
         session.set_messages(messages or [], preserve_compaction=False)
+        self._reconcile_injected_interject_cards(messages or [])
         # 🛡️ Worker 回传了完整消息列表，标记会话脏以确保后续持久化。
         self._session_dirty = True
 

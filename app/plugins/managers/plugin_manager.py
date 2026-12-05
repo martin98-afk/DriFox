@@ -37,6 +37,7 @@
     - user 插件：命令/智能体添加命名空间前缀（/my-plugin:command）
 """
 
+import ast
 import json
 import re
 import sys
@@ -124,6 +125,31 @@ def _assert_writable_plugin_target(path: Path) -> None:
 # 组件物理探测谓词：按 kernel.KNOWN_COMPONENTS 顺序遍历，物理目录/根文件命中即标记
 # 探测规则差异：hooks 需 hooks.json、ui 需 __init__.py、tools/providers 需 *.py、
 # team_templates 需 *.yaml、其余只看子目录是否存在
+def _has_tool_register(path: Path) -> bool:
+    """Return whether a tools directory contains a loadable register entry.
+
+    A plugin may keep helper scripts, probes, or documentation generators under
+    ``tools/``.  The tool loader ignores those files because they do not expose
+    the required ``register(registry)`` entry.  Component discovery must use the
+    same contract, otherwise every edit to a helper is misclassified as a tool
+    reload.
+    """
+    candidates = [path] if path.is_file() else sorted(path.glob("*.py")) if path.is_dir() else []
+    for source in candidates:
+        if source.name.startswith("_") or source.name.startswith("test_") or source.name.endswith("_test.py"):
+            continue
+        try:
+            tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            continue
+        if any(
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "register"
+            for node in ast.walk(tree)
+        ):
+            return True
+    return False
+
+
 _COMPONENT_PROBES: Dict[str, Callable[[Path], bool]] = {
     "commands": lambda d: (d / "commands").exists(),
     "agents": lambda d: (d / "agents").exists(),
@@ -133,7 +159,7 @@ _COMPONENT_PROBES: Dict[str, Callable[[Path], bool]] = {
     "mcp": lambda d: (d / ".mcp.json").exists(),
     "lsp": lambda d: (d / ".lsp.json").exists(),
     "ui": lambda d: (d / "ui").exists() and (d / "ui" / "__init__.py").exists(),
-    "tools": lambda d: (d / "tools").exists() and any((d / "tools").glob("*.py")),
+    "tools": lambda d: _has_tool_register(d / "tools"),
     "providers": lambda d: (d / "providers").exists() and any((d / "providers").glob("*.py")),
     "team_templates": lambda d: (d / "team_templates").exists() and any((d / "team_templates").glob("*.yaml")),
     "model_adapters": lambda d: (d / "model_adapters").exists() and any((d / "model_adapters").glob("*.py")),
