@@ -1562,7 +1562,7 @@ class CodeWebViewer(QWebEngineView):
 
     @property
     def _tool_compact_mode(self) -> bool:
-        return self.__dict__.get('_output_mode', ORIGINAL).grouped
+        return self.__dict__.get('_output_mode', ORIGINAL).layout_for(self.__dict__.get('_streaming', False)).grouped
 
     def sync_compact_mode_to_js(self) -> None:
         """把当前简洁模式配置同步到 JS 全局 window._toolCompactMode。
@@ -10072,7 +10072,7 @@ class CodeWebViewer(QWebEngineView):
             return None
         if btype == "reasoning":
             return active if str(blk.get("content") or "").strip() else None
-        if blk.get("_output_phase") and self.__dict__.get("_output_mode", ORIGINAL).plan is not None:
+        if blk.get("_output_phase") and self.__dict__.get("_output_mode", ORIGINAL).layout_for(True).plan is not None:
             # 阶段已经落定，即使尾部只变了元数据也要离开纯文本快路径、重新分组。
             return None
         _text = str(blk.get("text") or "")
@@ -10491,15 +10491,16 @@ class CodeWebViewer(QWebEngineView):
                 'blank' if r.kind == 'text' and not (blocks[i].get('text') or '').strip() else 'body'
                 for i, r in enumerate(mr.content)
             )
-            items = layout_items(kinds, blocks) if self._output_mode.plan is not None else None
+            mode = self._output_mode.layout_for(self._streaming)
+            items = layout_items(kinds, blocks) if mode.plan is not None else None
             if items is not None:
                 kinds = tuple(item.kind for item in items)
             group_sig = (items or kinds, self._streaming)
             if force_full or not content_ops.is_empty or self.__dict__.get('_layout_sig') != group_sig:
-                groups = self._output_mode.layout(kinds, streaming=self._streaming, items=items)
+                groups = mode.layout(kinds, streaming=self._streaming, items=items)
                 rows = []
                 for start, stop, opened in groups:
-                    label, suffix = describe_group(self._output_mode, kinds[start:stop], blocks[start:stop])
+                    label, suffix = describe_group(mode, kinds[start:stop], blocks[start:stop])
                     rows.append((start, stop, opened, label, suffix))
                 groups_js = json.dumps(rows).decode('utf-8')
                 self._layout_sig = group_sig
@@ -10637,7 +10638,9 @@ class CodeWebViewer(QWebEngineView):
             )
         # v2 专属收尾：流式运行框去重 / 工具区显隐与 header / 工具区滚底
         if groups_js is not None:
-            js.append(f"window._applyMessageGroups({groups_js},{str(self._streaming).lower()});")
+            # 流式与终态使用不同布局时，两组即使同起点也不能继承手动展开状态。
+            layout_key = json.dumps(mode.id).decode("utf-8")
+            js.append(f"window._applyMessageGroups({groups_js},{str(self._streaming).lower()},{layout_key});")
         # 纯文字追加由逐帧揭示负责滚动和高度上报，结构补丁及富文本替换才需要整卡收尾。
         if _has_patch_ops or force_full or groups_js is not None or _pending_tail is not None:
             js.append(f"if(typeof window._v2AfterPatch==='function')window._v2AfterPatch({str(self._streaming).lower()},{str(ctx.inline_groups).lower()});")

@@ -1681,7 +1681,7 @@ def render_batch_to_assistant_card(assistant_card, batch: list, immediate_render
         immediate_render: 批量加载路径传 False（T11 错峰），避免 N 卡同帧
             全量重渲；交互路径保持默认 True。
     """
-    phase_aware = getattr(getattr(assistant_card, "_output_mode", None), "plan", None) is not None
+    phase_aware = getattr(getattr(assistant_card, "_output_mode", None), "uses_phases", False)
     for msg in batch:
         if msg.get("role") == "assistant":
             # 跳过 hook 消息（内部通知不显示到 UI，仅用于 LLM 上下文）

@@ -1,10 +1,9 @@
 def execution_groups(items, *, streaming):
-    """当前输出留在组外，过程定型后与相邻的已完成步骤合并。"""
+    """整条回复结束后收起相邻的过程步骤。"""
     start = None
     for index, item in enumerate(items):
         activity = item.phase == "process" or item.kind in ("reasoning", "tool", "blank")
-        live = streaming and (item.state == "running" or (item.kind == "reasoning" and index == len(items) - 1))
-        if activity and not live:
+        if activity:
             if start is None:
                 start = index
         elif start is not None:

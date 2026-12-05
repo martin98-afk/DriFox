@@ -26,7 +26,7 @@ def test_streaming_plan(focus):
     kinds = ("body", "body", "body")
     items = layout_items(kinds, blocks)
     assert tuple(items[1]) == ("tool", "process", "edit", "running")
-    assert focus.layout(kinds, streaming=True, items=items) == ((0, 1, False),)
+    assert focus.layout(kinds, streaming=True, items=items) == ()  # 简洁模式会将编辑工具留在正文
     blocks[1].update(type="tool_result", success=False)
     assert focus.layout(kinds, streaming=False, items=layout_items(kinds, blocks)) == ((0, 2, False),)
 
@@ -98,6 +98,37 @@ def test_qt_process_with_multiple_markdown_elements(focus, qtbot):
     assert not group.opened
 
 
+def test_compact_until_whole_reply_finishes(focus, qtbot):
+    from PyQt5.QtWidgets import QWidget
+    from app.widgets.markdown_block_viewer import CompactActivityGroup, MarkdownBlockViewer
+
+    owner = QWidget()
+    qtbot.addWidget(owner)
+    owner._output_mode = focus
+    owner._content_data = []
+    viewer = MarkdownBlockViewer(owner)
+    source = owner._content_data
+    source.extend([{"type": "reasoning", "content": "检查"},
+                   {"type": "text", "text": "正在读取", "_output_phase": "process"}])
+    viewer.set_markdown("<think>检查</think>正在读取")
+    first = viewer._widgets[0]
+    assert isinstance(first, CompactActivityGroup) and "思考" in first.header.text()
+    first.header.click()
+    assert first.opened
+    source.extend([{"type": "text", "text": "最后总结", "_output_phase": "final"},
+                   {"type": "text", "text": "续轮答复", "_output_phase": "stop_continuation"}])
+    viewer.set_markdown("<think>检查</think>正在读取\\n\\n最后总结\\n\\n续轮答复")
+    assert viewer._widgets[0] is first and first.opened
+    assert "正在读取" in viewer._widgets[1].text()
+    viewer.finish_streaming()
+    group, summary, continuation = viewer._widgets
+    assert isinstance(group, CompactActivityGroup) and group is not first
+    assert "执行过程" in group.header.text() and not group.opened
+    assert "最后总结" in summary.text() and "续轮答复" in continuation.text()
+    group.header.click()
+    assert group.opened and "正在读取" in group._widgets[1].text()
+
+
 def test_web_phase_only_change_replans(focus, monkeypatch):
     from app.widgets.render import RenderCtx
     from tests.widgets.test_block_render_v2_wiring import _make_viewer
@@ -107,10 +138,10 @@ def test_web_phase_only_change_replans(focus, monkeypatch):
     viewer = _make_viewer(monkeypatch, blocks, streaming=False, ctx=ctx)
     viewer._output_mode = focus
     assert viewer._perform_update_v2()
-    assert "window._applyMessageGroups([],false)" in viewer._page.js_calls[-1]
+    assert 'window._applyMessageGroups([],false,"focus-summary")' in viewer._page.js_calls[-1]
     blocks[0]["_output_phase"] = "process"
     assert viewer._perform_update_v2()
-    assert 'window._applyMessageGroups([[0,1,false,"执行过程",""]],false)' in viewer._page.js_calls[-1]
+    assert 'window._applyMessageGroups([[0,1,false,"执行过程",""]],false,"focus-summary")' in viewer._page.js_calls[-1]
 
 
 def test_stop_hook_live_phases_match_session_messages(qapp):

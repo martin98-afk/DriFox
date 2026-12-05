@@ -1,4 +1,5 @@
 """只读消息展示契约。每张消息卡只解析一次方式，注册和卸载由 UI 注册表管理。"""
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Callable, NamedTuple
 
@@ -31,6 +32,33 @@ def layout_items(kinds, blocks):
             phase = "process" if kind == "reasoning" else block.get("_output_phase", "unknown")
             items.append(LayoutItem(kind, phase, "", ""))
     return tuple(items)
+
+
+_VIEW_FIELDS = {
+    "text": ("text",),
+    "reasoning": ("content",),
+    "tool_streaming": ("name", "tool_call_id", "preview", "char_count", "completed", "add_lines", "del_lines"),
+    "tool_result": ("name", "tool_call_id", "arguments", "result", "success", "diff", "echarts"),
+    "custom": ("custom_type", "data"),
+    "image_url": ("image_url",),
+    "input_image": ("image_url", "file_id"),
+    "image": ("image", "source"),
+    "image_ref": ("image_ref",),
+}
+
+
+def message_view_snapshot(blocks, *, streaming, history):
+    """只传展示字段，嵌套参数与宿主隔离。"""
+    visible = []
+    for block in blocks:
+        kind = block.get("type")
+        item = {key: deepcopy(block[key]) for key in _VIEW_FIELDS.get(kind, ()) if key in block}
+        item["type"] = kind
+        item["phase"] = "process" if kind in ("reasoning", "tool_streaming", "tool_result") else block.get(
+            "_output_phase", "unknown"
+        )
+        visible.append(item)
+    return {"version": 1, "streaming": streaming, "history": history, "blocks": visible}
 
 
 class SummaryItem(NamedTuple):
@@ -78,6 +106,15 @@ class OutputMode:
     css: str = ''
     summary: Callable | None = None
     plan: Callable | None = None
+    view_factory: Callable | None = None
+    streaming_layout: "OutputMode | None" = None
+
+    def layout_for(self, streaming):
+        return self.streaming_layout if streaming and self.streaming_layout is not None else self
+
+    @property
+    def uses_phases(self):
+        return self.plan is not None or self.view_factory is not None
 
     @property
     def grouped(self):
@@ -95,6 +132,9 @@ class OutputMode:
         return ' · '.join(f'{name} {n} 次' for name, n in counts if n) or '消息详情'
 
     def layout(self, kinds, *, streaming, items=None):
+        mode = self.layout_for(streaming)
+        if mode is not self:
+            return mode.layout(kinds, streaming=streaming, items=items)
         if not self.grouped:
             return ()
         try:

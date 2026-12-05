@@ -3076,7 +3076,8 @@ class MarkdownBlockViewer(QWidget):
 
     def _reconcile(self, force: bool = False) -> None:
 
-        if self._output_mode is not None and self._output_mode.plan is not None:
+        mode = self._output_mode.layout_for(self._streaming) if self._output_mode is not None else None
+        if mode is not None and mode.plan is not None:
             owner = self.parent()
             while owner is not None and not hasattr(owner, "_content_data"):
                 owner = owner.parent()
@@ -3117,7 +3118,7 @@ class MarkdownBlockViewer(QWidget):
             if "_fp" not in b and b["type"] != "tool_streaming":
                 b["_fp"] = _block_key(b)
 
-        if self._output_mode is not None and self._output_mode.grouped:
+        if mode is not None and mode.grouped:
             items = self._grouped_items(blocks)
             self._widgets, self._keys = reconcile_widgets(
                 self._body_lay, self._widgets, self._keys, items, self._build_block_widget, self._streaming
@@ -3176,7 +3177,8 @@ class MarkdownBlockViewer(QWidget):
 
         items = layout_items(kinds, source)
         kinds = tuple(item.kind for item in items)
-        groups = self._output_mode.layout(kinds, streaming=self._streaming, items=items)
+        mode = self._output_mode.layout_for(self._streaming)
+        groups = mode.layout(kinds, streaming=self._streaming, items=items)
         result = []
         last = 0
         for start, stop, opened in groups:
@@ -3184,12 +3186,14 @@ class MarkdownBlockViewer(QWidget):
                 result.extend(children)
             members = [child for children in rendered[start:stop] for child in children]
             if members:
-                label, suffix = describe_group(self._output_mode, kinds[start:stop], source[start:stop])
+                label, suffix = describe_group(mode, kinds[start:stop], source[start:stop])
                 result.append(self._activity_group(members, label, suffix, opened))
             last = stop
         for children in rendered[last:]:
             result.extend(children)
-        return _slot_items(result)
+        # 给终态组独立的槽名，避免复用流式组的手动展开状态。
+        return [(f"{mode.id}/{slot}" if block["type"] == "group" else slot, block)
+                for slot, block in _slot_items(result)]
 
     def _activity_group(self, members, label, suffix, opened):
         return {"type": "group", "members": members, "streaming": self._streaming,
@@ -3215,7 +3219,8 @@ class MarkdownBlockViewer(QWidget):
 
         result = []
         last = 0
-        for start, stop, opened in self._output_mode.layout(tuple(kinds), streaming=self._streaming):
+        mode = self._output_mode.layout_for(self._streaming)
+        for start, stop, opened in mode.layout(tuple(kinds), streaming=self._streaming):
             result.extend(blocks[last:start])
             members = blocks[start:stop]
             sources = []
@@ -3225,7 +3230,7 @@ class MarkdownBlockViewer(QWidget):
                                     "arguments": _tool_args_from_block(block)})
                 else:
                     sources.append(block)
-            label, suffix = describe_group(self._output_mode, kinds[start:stop], sources)
+            label, suffix = describe_group(mode, kinds[start:stop], sources)
             result.append(self._activity_group(members, label, suffix, opened))
             last = stop
         result.extend(blocks[last:])

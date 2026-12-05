@@ -3137,10 +3137,17 @@ class UIPluginRegistry:
 
     SYSTEM_MODULE_PRIORITY = 0  # 系统模块基线；插件覆盖须 >= 100
 
-    def register_output_mode(self, mode_id, name, description, *, groups=None, css='', summary=None, plan=None, plugin_name):
-        from app.plugins.contracts.message_layout import OutputMode, register_output_mode
+    def register_output_mode(self, mode_id, name, description, *, groups=None, css='', summary=None, plan=None,
+                             view_factory=None, streaming_layout=None, plugin_name):
+        from app.plugins.contracts.message_layout import PREFIX, OutputMode, register_output_mode
 
-        register_output_mode(self, OutputMode(mode_id, name, description, groups, css, summary, plan), plugin_name=plugin_name)
+        live = None
+        if streaming_layout is not None:
+            live = self.get_ui_module(PREFIX + streaming_layout)
+            if not isinstance(live, OutputMode) or live.streaming_layout is not None or live.view_factory is not None:
+                raise ValueError(f"流式分组须引用已注册的单阶段排版方式：{streaming_layout}")
+        mode = OutputMode(mode_id, name, description, groups, css, summary, plan, view_factory, live)
+        register_output_mode(self, mode, plugin_name=plugin_name)
 
     def output_mode_choices(self):
         from app.plugins.contracts.message_layout import output_modes
