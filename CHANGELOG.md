@@ -1,12 +1,6 @@
-## 未发布
+## [v0.7.9] - 2026-12-05 (重新发布 #4)
 
-### 🐛 问题修复 (Bug Fixes)
-
-- **子代理在多实例下被误判为崩溃遗留** (`app/core/workers/subagent_worker.py` · `plugins/system-subagent/ui/thread_store.py`): `SubAgentExecutor.process_id` 从随机串改为 `<pid>@<进程启动时刻>`，线程库恢复时先校验该进程是否仍在运行，只对确认已退出的进程留下的活动轮次收尾。此前多实例共用同一个会话库时，后启动的实例把另一实例正在执行的轮次判成崩溃遗留：父会话收到「进程退出，轮次已中断」，而 execution 线程照跑且因收件箱封口失去全部交付通道（`send_parent` 报「该轮次已关闭」），子代理只能空转到窗口关闭。补充存活校验与多实例隔离回归测试（`tests/plugins/test_subagent_threads.py`）。
-
-## [v0.7.9] - 2026-12-05 (重新发布 #3)
-
-自 v0.7.8 以来的变更 | 提交数：75 · 文件变更：846 · +70968/-55489 | 贡献者：dingma, drifox-bot, martin98-afk
+自 v0.7.8 以来的变更 | 提交数：88 · 文件变更：972 · +80911/-58199 | 贡献者：dingma, drifox-bot, martin98-afk
 
 ### ✨ 新功能 (New Features)
 
@@ -88,6 +82,36 @@
 - **标题栏持久列表与上下文处理** (`app/widgets/tab_manager_window.py` · `app/widgets/tab_panel.py` · `app/plugins/registries/ui_plugin_registry.py`): 新增 `TitlebarListInfo` 管理页签关联列表，插件可注册/注销标题栏列表，增强上下文处理与错误管理，附会议记录示例插件。
 ### 🔧 其他 (Chores & Build)
 - 插件市场清单随 `plugin.json` 自动重生成（1 次）；补充消息布局、标题栏替换卡与流式刷新的回归测试。
+
+### ✨ 新功能 (New Features) · 重新发布 #4 追加
+
+- **插件开发工具链** (`plugins/system-skills/skills/plugin-creator/assets/devtools/` · `assets/dev_plugin.py` · `references/ui-testing.md`): 新增 devtools 开发插件（`act` 交互工具 + `probe` UI 探针），配 480 行 UI 验证指南，插件界面改动可脚本化点按并回读状态。
+- **工具调用插话处理** (`app/core/services/plugin_host_service.py` · `app/core/workers/chat_worker.py` · `app/main_widget.py`): 工具执行期间可插入用户消息并中止当前工具循环，消息卡按插话轮次对账，消除残留的「幽灵卡」。
+- **插件热重载精确化** (`app/core/services/plugin_host_service.py`): watcher 按插件与组件派发变更，同批跨插件改动不再折叠成空插件名；安装同批抑制期保留原始路径，释放后按相同路径精准消费。`tools/*.py` 需有模块级 `register(registry)` 才触发工具组件重载，仅有辅助脚本或嵌套同名函数不再误判。
+- **主线程工具执行告警** (`app/core/tools/tool_executor.py`): 工具实现落在主线程且超过 50ms 时输出 `[ToolOnMainThread]` 警告，暴露 UI 冻结来源。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #4 追加
+
+- **子代理在多实例下被误判为崩溃遗留** (`app/core/workers/subagent_worker.py` · `plugins/system-subagent/ui/thread_store.py`): `SubAgentExecutor.process_id` 从随机串改为 `<pid>@<进程启动时刻>`，线程库恢复时先校验该进程是否仍在运行，只对确认已退出的进程留下的活动轮次收尾。此前多实例共用同一个会话库时，后启动的实例把另一实例正在执行的轮次判成崩溃遗留：父会话收到「进程退出，轮次已中断」，而 execution 线程照跑且因收件箱封口失去全部交付通道（`send_parent` 报「该轮次已关闭」），子代理只能空转到窗口关闭。补充存活校验与多实例隔离回归测试（`tests/plugins/test_subagent_threads.py`）。
+- **欢迎页引用按钮 hover 永不显示** (`app/widgets/card_viewers.py` · `app/widgets/card_render_core.py`): 引用按钮改为仅用 `opacity` 控制显隐并保留占位，避免 `pointer-events:none`/`visibility:hidden` 在 Qt 5.15 WebEngine 下不参与 hover 命中链导致祖先 `:hover` 不触发；骨架缓存版本升至 123 强制旧缓存失效。
+- **虚拟滚动回收重建循环** (`app/main_widget.py`): 补充消息批次恢复与布局索引计算，修复滚动中反复回收重建。
+- **待办读取绕过工具链** (`app/main_widget.py`): 待办改直读 `ToolExecutor.window_state["todo"]`，不再经由 `_tool_executor.execute("todoread")` 连带触发 Pre/PostToolUse hook 与能力池重建。
+
+### ♻️ 代码重构 (Refactoring) · 重新发布 #4 追加
+
+- **core agent/config/provider 与 MCP gateway** (`app/core/` · `app/plugins/sdk.py` · `app/utils/design_tokens.py`): 重整上下文配置、消息内容与 provider 档案结构，扩展插件 SDK 与设计令牌；新增 `tools/gen_sdk_api_doc.py` 生成 SDK API 文档。
+- **插件技能文档重建** (`plugins/system-skills/skills/`): `plugin-creator` 补齐 metadata-keys、protocol-layer、runtime-registries、ui-modules、sdk-api、plugin-surface 等参考，新增 no-source-dev 与 vibecoding 指南；`drifox-help` 增加架构与系统目录参考及触发评测集。
+
+### ⚡ 性能优化 (Performance) · 重新发布 #4 追加
+
+- **状态环 pen 创建缓存** (`app/widgets/tab_panel.py`): 复用 QPen 对象，减少每帧绘制开销，补几何回归测试。
+- **插件市场工具** (`plugins/plugin-marketplace/tools/marketplace_tools.py`): 安装与状态查询路径减少主线程阻塞。
+
+### 🔧 其他 (Chores & Build) · 重新发布 #4 追加
+
+- 刷新 `uv.lock` 依赖版本。
+- 补充热重载抑制、子代理线程、插件运行时组件、状态环几何与消息历史加载速度的回归测试。
+- 插件架构文档补充热重载现状复核（2026-12）与生命周期边界说明。
 
 ## [v0.7.8] - 2026-11-30 (重新发布 #11)
 
