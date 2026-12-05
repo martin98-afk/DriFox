@@ -394,6 +394,10 @@ class OpenAIChatWorker(QThread):
         # ============================================================
 
         # ========== 性能优化：HTTP 客户端和参数缓存 ==========
+        # 连接池归实例独占：ChatWorkerState.http.client 没有写入方，若在此从
+        # state 读回（_sync_state_from_state），每次 _clear_pending_response_state
+        # 都会把它清成 None → 每轮工具迭代重建连接池、旧 client 不 close 只等 gc。
+        self._http_client: Optional[Any] = None
         self._cached_api_config: Optional[Dict[str, Any]] = None  # 缓存的 API 配置
         self._max_param_retry_count = 10  # 最多重试10次（每收到一个 chunk 重试一次）
         self._cache_tracker = CacheHitRateTracker()  # 缓存命中率追踪器
@@ -628,7 +632,6 @@ class OpenAIChatWorker(QThread):
         self._tool_calls_buffer = s.tool_call.calls_buffer
         self._tool_calls_index_to_id = s.tool_call.index_to_id
         self._reasoning_content = s.response.reasoning_content
-        self._http_client = s.http.client
         self._reasoning_chunks = s.response.reasoning_chunks
         self._response_content_blocks = s.response.content_blocks
         self._tool_execution_cancelled = s.tool_call.execution_cancelled
@@ -4259,8 +4262,13 @@ class OpenAIChatWorker(QThread):
                         retry_reason = "ProtocolError"
                     else:
                         retry_reason = "ConnectionError"
+                    _cause = repr(getattr(e, "__cause__", None))
+                    _base_url = str((self.llm_config or {}).get("API_URL") or "") or "<empty>"
+                    _client = self.__dict__.get("_http_client")
                     logger.warning(
                         f"[API] {retry_reason} ({error_type}): {error_str[:120]}, "
+                        f"cause={_cause[:200]}, base_url={_base_url}, "
+                        f"client={'none' if _client is None else id(_client)}, "
                         f"retrying in {wait_time}s (attempt {attempt + 1}/{max_retries})"
                     )
                     # 通知 UI 重试状态
@@ -4291,6 +4299,12 @@ class OpenAIChatWorker(QThread):
                 if hasattr(e, "response") and e.response is not None:
                     resp_body = getattr(e.response, "text", "") or ""
                     logger.error(f"[API] Error response body: {resp_body[:500]}")
+                _final_cause = repr(getattr(e, "__cause__", None))
+                _final_base_url = str((self.llm_config or {}).get("API_URL") or "") or "<empty>"
+                logger.error(
+                    f"[API] 请求失败 {error_type}: {error_str[:120]}, "
+                    f"cause={_final_cause[:300]}, base_url={_final_base_url}"
+                )
                 # 🛡️ 恢复备份：协议错误重试清空了 _response_content_blocks 但重试失败，
                 # 在 raise 前恢复备份，让 run() 的 except 块能通过 _build_response_message_sequence
                 # 构建包含已接收内容的 partial 消息，避免内容丢失。

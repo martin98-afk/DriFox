@@ -32,7 +32,6 @@ import logging
 from PyQt5.QtCore import QEvent, QPoint, Qt
 from PyQt5.QtGui import QPixmap
 from PyQt5.QtWidgets import (
-    QGraphicsOpacityEffect,
     QLabel,
     QWidget,
 )
@@ -104,16 +103,20 @@ class DecorationLayer(QWidget):
                 logger.warning(f"[Decoration] 图片加载失败 {image!r} -> {resolved!r}，已跳过（id={dec.get('id')}）")
                 continue
 
+            opacity = dec.get("opacity", 1.0)
+            if opacity < 1.0:
+                # [PERF] 静态透明度烘进图片 alpha（scene_layer 同款预乘），
+                # 不挂常驻 QGraphicsOpacityEffect：effect 让 label 每次重绘走
+                # 离屏合成路径，窗口 resize/拖动时全幅双倍 blit。预乘视觉逐
+                # 像素同源，尺寸不变（_position_item 按 pixmap 尺寸算 fit）。
+                from app.widgets.scene_layer import _premultiply_opacity
+
+                pix = QPixmap.fromImage(_premultiply_opacity(pix.toImage(), opacity))
+
             label = QLabel(self)
             label.setPixmap(pix)
             label.setAttribute(Qt.WA_TransparentForMouseEvents)
             label.setAttribute(Qt.WA_NoSystemBackground, True)
-
-            opacity = dec.get("opacity", 1.0)
-            if opacity < 1.0:
-                effect = QGraphicsOpacityEffect(label)
-                effect.setOpacity(opacity)
-                label.setGraphicsEffect(effect)
 
             label.show()
             self._items.append(

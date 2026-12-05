@@ -40,3 +40,29 @@ def test_hyphen_dir_not_triggered():
     """voice-input 类目录名（含连字符，非标识符）不触发自动 purge。"""
     assert resolve("voice-input", []) == []
     assert resolve("my plug", []) == []
+
+
+def test_purge_with_plugin_dir_spares_same_name_host_package(tmp_path, monkeypatch):
+    """插件名与宿主包同名（如插件目录 openai）：带归属目录时只清插件自己的模块。
+
+    裸前缀匹配会把宿主正在用的同名包一起摘掉（2026-11-28 实测：安装 openai
+    插件清了宿主 1037 个 openai.* 模块，缓存异常类随之失效）。
+    """
+    plug_root = tmp_path / "plug"
+    plug_root.mkdir()
+    host_dir = tmp_path / "site-packages"
+    host_dir.mkdir()
+
+    host_mod = types.ModuleType("shared_mod")
+    host_mod.__file__ = str(host_dir / "shared_mod.py")
+    monkeypatch.setitem(sys.modules, "shared_mod", host_mod)
+
+    assert purge(["shared_mod"], plugin_dir=str(plug_root)) == []
+    assert sys.modules.get("shared_mod") is host_mod
+
+    plugin_mod = types.ModuleType("shared_mod")
+    plugin_mod.__file__ = str(plug_root / "shared_mod.py")
+    monkeypatch.setitem(sys.modules, "shared_mod", plugin_mod)
+
+    assert purge(["shared_mod"], plugin_dir=str(plug_root)) == ["shared_mod"]
+    assert "shared_mod" not in sys.modules

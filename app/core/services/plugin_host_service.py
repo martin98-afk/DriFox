@@ -2205,23 +2205,53 @@ class PluginHostService(QObject):
         return out
 
     @staticmethod
-    def _purge_module_prefixes(prefixes: list) -> list:
+    def _purge_module_prefixes(prefixes: list, plugin_dir=None) -> list:
         """按声明前缀清理 sys.modules 中的手动加载模块（返回被清理的模块名）。
 
         通用化 purge：插件 plugin.json 声明 "module_prefixes" 后，热重载时
         其 importlib 手动注册的模块（如 assistant_hub_core.*）统一摘除，
         后续加载自然回到磁盘最新代码。前缀按 startswith 匹配（带点声明精确到包）。
+
+        plugin_dir：归属校验根目录。前缀是裸匹配（插件名 openai 会连宿主 SDK 的
+        openai.* 一起命中），传入后只摘除 __file__ 落在该目录内的模块，
+        避免「装/改一个插件把宿主正在用的同名包清掉」。None 保持旧行为。
         """
         import gc
         import importlib
         import sys as _sys
+
+        root = None
+        if plugin_dir:
+            try:
+                from pathlib import Path
+
+                root = Path(plugin_dir).resolve()
+            except Exception:  # noqa: BLE001 —— 路径异常退化为旧行为
+                root = None
+
+        def _owned(module) -> bool:
+            if root is None:
+                return True
+            file = getattr(module, "__file__", None)
+            if not file:
+                return False
+            try:
+                from pathlib import Path
+
+                return Path(file).resolve().is_relative_to(root)
+            except (OSError, ValueError):
+                return False
 
         removed: list = []
         for pref in prefixes:
             pref = str(pref)
             if not pref:
                 continue
-            hit = [m for m in list(_sys.modules.keys()) if m == pref or m.startswith(pref)]
+            hit = [
+                m
+                for m in list(_sys.modules.keys())
+                if (m == pref or m.startswith(pref)) and _owned(_sys.modules.get(m))
+            ]
             for m in hit:
                 _sys.modules.pop(m, None)
             removed.extend(hit)
@@ -2235,7 +2265,11 @@ class PluginHostService(QObject):
         """P2-3：purge 自动化——目录名为合法 Python 标识符时，等价隐式声明
         module_prefixes=[目录名]（importlib 手动注册的同名前缀模块统一摘除）；
         非法标识符目录名（如 voice-input 含连字符，不可能被 import）不触发。
-        声明前缀照常合并（声明优先，去重保序）。"""
+        声明前缀照常合并（声明优先，去重保序）。
+
+        注意：自动前缀是裸名字（插件目录 openai → "openai"），会命中宿主
+        同名包。调用方必须把插件目录传给 _purge_module_prefixes 做归属校验，
+        只摘 __file__ 落在该目录内的模块。"""
         auto = [plugin_name] if plugin_name.isidentifier() else []
         return list(dict.fromkeys(list(declared_prefixes or []) + auto))
 
@@ -2570,7 +2604,9 @@ class PluginHostService(QObject):
             declared_prefixes = (getattr(plugin_rescanned, "manifest", None) or {}).get("module_prefixes") or []
             purge_prefixes = self._resolve_purge_prefixes(plugin_name, declared_prefixes)
             if purge_prefixes:
-                purged = self._purge_module_prefixes(purge_prefixes)
+                purged = self._purge_module_prefixes(
+                    purge_prefixes, getattr(plugin_rescanned, "path", None)
+                )
                 if purged:
                     logger.info(
                         f"[PluginHost] 已清理插件 '{plugin_name}' 模块缓存 {len(purged)} 个: {purged[:5]}"

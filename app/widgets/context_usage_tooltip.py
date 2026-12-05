@@ -12,7 +12,7 @@
 纯自绘 + 布局混合，深色主题自适应。
 """
 
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from PyQt5.QtCore import QRectF, Qt
 from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath
@@ -38,6 +38,26 @@ def _parse_color(value, fallback: str = "#212126") -> QColor:
     app.utils.color_parse.parse_color（语义并集）。
     """
     return _parse_color_shared(value, fallback)
+
+
+# 百分比文字的 font + QFontMetrics 按 (字族, 字号) 缓存：paintEvent 每次重绘
+# 都要用，字体族/字号变化时 key 自然失效重建（照 theme_style_card._name_pack
+# 模式）。QFont/QFontMetrics 构造会走字体族解析，缓存后重绘不再重复付这笔钱。
+_pct_font_key: tuple = ()
+_pct_font_pack: Optional[tuple] = None
+
+
+def _pct_font_pack() -> tuple:
+    """返回百分比文字绘制用的 (font, fm)，按全局字族+缩放字号缓存。"""
+    global _pct_font_key, _pct_font_pack
+    key = (_get_global_font(), scale_font_size(10))
+    if _pct_font_pack is not None and _pct_font_key == key:
+        return _pct_font_pack
+    font = QFont(key[0], key[1])
+    font.setWeight(QFont.Bold)
+    _pct_font_pack = (font, QFontMetrics(font))
+    _pct_font_key = key
+    return _pct_font_pack
 
 
 class _StackedBar(QWidget):
@@ -113,12 +133,10 @@ class _StackedBar(QWidget):
         if self._percent > 0:
             fill_w = max(fill_w, int(r * 2))  # 最少显示圆头
 
-        font = QFont(_get_global_font(), scale_font_size(10))
-        font.setWeight(QFont.Bold)
+        font, fm = _pct_font_pack()
         painter.setFont(font)
 
         pct_text = f"{self._percent}%"
-        fm = QFontMetrics(font)
         text_w = fm.width(pct_text)
         text_x = w_total - text_w - 6  # 距右边缘 6px
         text_y = int((rect.height() + fm.ascent()) / 2) - 1

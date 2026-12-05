@@ -1032,6 +1032,132 @@ class _CtxUsageSnapshotTask(QRunnable):
                 pass  # 宿主窗口已析构
 
 
+def _compute_review_task(file_recorder, session_id: str, all_call_ids: list, write_tools: set) -> dict:
+    """后台纯计算：收集当轮文件操作 → 读备份/实时文件 → unified diff → 拼 review 任务描述。
+
+    不访问任何 UI 对象（InfoBar / 窗口），因此可在 _gen_thread_pool 线程安全执行；
+    异常向调用方抛出，由 _CtxUsageSnapshotTask 捕获并经 _review_task_ready 回主线程。
+    UI 提示（三处 InfoBar.warning / success / error）全部留在主线程回调里。
+    返回值：
+      {"kind": "no_operations"}                             无可用文件操作
+      {"kind": "no_diff"}                                   有操作但无可对比差异
+      {"kind": "ok", "task_description", "file_count",
+       "truncated", "max_diff_chars"}                       可触发审查
+    """
+    import difflib
+
+    from app.widgets.ui_helpers import collect_operations_for_round, normalize_lines
+
+    all_operations = collect_operations_for_round(file_recorder, session_id, all_call_ids)
+    if not all_operations:
+        return {"kind": "no_operations"}
+
+    # 按文件路径分组：同一文件在当轮的多次连续编辑合并为一份累积 diff
+    file_ops: dict = {}
+    for op in all_operations:
+        backup_path = op.get("backup_path", "")
+        file_path = op.get("file_path", "")
+        tool_name = op.get("tool_name", "")
+        if not backup_path:
+            continue
+        if tool_name not in write_tools:
+            continue
+        key = file_path or Path(backup_path).name
+        if key not in file_ops:
+            file_ops[key] = []
+        file_ops[key].append(op)
+
+    diff_text_parts: list[str] = []
+    file_summaries: list[str] = []
+
+    for file_key, ops in file_ops.items():
+        first_bp = ops[0].get("backup_path", "")
+        last_bp = ops[-1].get("backup_path", "")
+        last_file_path = ops[-1].get("file_path", "") or file_key
+
+        # 编辑前内容：直接读首操作的前置备份（不强制 .after.bak 存在）
+        old_content = ""
+        try:
+            if first_bp and Path(first_bp).exists():
+                with open(first_bp, "r", encoding="utf-8", errors="replace") as f:
+                    old_content = f.read()
+        except Exception as exc:
+            logger.warning(f"[card-review] 跳过文件 {file_key}: 读取编辑前备份失败 {exc}")
+            continue
+
+        # 编辑后内容：优先 .after.bak，缺失时回退实时文件（与 compute_diff_stats 同口径）
+        new_content = None
+        last_after = str(Path(last_bp).with_suffix(".after.bak")) if last_bp else ""
+        try:
+            if last_after and Path(last_after).exists():
+                with open(last_after, "r", encoding="utf-8", errors="replace") as f:
+                    new_content = f.read()
+            elif last_file_path and Path(last_file_path).exists():
+                with open(last_file_path, "r", encoding="utf-8", errors="replace") as f:
+                    new_content = f.read()
+                logger.debug(f"[card-review] {file_key}: .after.bak 缺失，回退读实时文件")
+        except Exception as exc:
+            logger.warning(f"[card-review] 跳过文件 {file_key}: 读取编辑后内容失败 {exc}")
+            continue
+
+        if new_content is None:
+            logger.warning(f"[card-review] 跳过文件 {file_key}: 编辑后内容不可得（.after.bak 与实时文件均缺失）")
+            continue
+
+        old_lines = normalize_lines(old_content)
+        new_lines = normalize_lines(new_content)
+        diff_text = "".join(difflib.unified_diff(
+            old_lines, new_lines,
+            fromfile=f"a/{file_key}", tofile=f"b/{file_key}", lineterm="\n",
+        ))
+        if diff_text:
+            diff_text_parts.append(diff_text)
+            file_summaries.append(file_key)
+
+    if not diff_text_parts:
+        return {"kind": "no_diff"}
+
+    combined_diff = "\n\n".join(diff_text_parts)
+    max_diff_chars = 60_000
+    truncated = len(combined_diff) > max_diff_chars
+    truncation_note = ""
+    if truncated:
+        original_len = len(combined_diff)
+        combined_diff = combined_diff[:max_diff_chars] + "\n\n... (diff 已截断，仅展示前 60KB)"
+        truncation_note = f"\n\n> ⚠️ 差异已截断（原始 {original_len:,} 字符，仅展示前 {max_diff_chars:,} 字符）"
+
+    files_bullet = "\n".join(f"- `{p}`" for p in file_summaries[:50])
+    if len(file_summaries) > 50:
+        files_bullet += f"\n... 及其他 {len(file_summaries) - 50} 个文件"
+
+    task_description = (
+        "请对以下 `code-reviewer` 任务进行快速代码审查：\n\n"
+        "## 范围\n"
+        "本轮（user round）涉及以下文件修改：\n"
+        f"{files_bullet}\n\n"
+        "## 审查重点\n"
+        "1. 计划对齐：实现是否符合本轮用户意图？\n"
+        "2. 代码质量：命名、错误处理、类型安全、可维护性\n"
+        "3. 架构与设计：是否遵循现有架构与 SOLID 原则\n"
+        "4. 安全/性能：潜在漏洞、明显的性能问题\n"
+        "5. 文档与规范：注释、命名是否符合项目规范\n\n"
+        "## 文件差异（unified diff）\n"
+        "```diff\n"
+        f"{combined_diff}\n"
+        "```"
+        f"{truncation_note}\n\n"
+        "请按 Critical / Important / Suggestions 三档分类输出结论，"
+        "并对每条问题给出具体文件:行号与可执行的修复建议。"
+    )
+    return {
+        "kind": "ok",
+        "task_description": task_description,
+        "file_count": len(file_summaries),
+        "truncated": truncated,
+        "max_diff_chars": max_diff_chars,
+    }
+
+
 class OpenAIChatToolWindow(ToolWindow):
     name = "飘狐"
     icon = get_icon("drifox")
@@ -1171,6 +1297,8 @@ class OpenAIChatToolWindow(ToolWindow):
     skillExecutionRequested = pyqtSignal(str, dict)
     # AI 审核结果桥接（后台线程 → 主线程）：tool_call_id, result(dict|None), error
     _approval_review_ready = pyqtSignal(str, object, str)
+    # 页脚 Review 后台计算桥接（后台线程 → 主线程）：session_id, result(dict|None), error
+    _review_task_ready = pyqtSignal(str, object, str)
     # 上下文占用快照后台化桥接（A 优化）：快照线程池 → 主线程画圆环
     _ctx_usage_ready = pyqtSignal(int, str, object, str)
     # [PERF] 重载上下文快照后台化桥接（P1）：_restore_meta_from_batch 首算
@@ -1276,6 +1404,9 @@ class OpenAIChatToolWindow(ToolWindow):
         # 窗口初始化早期 _valid_configs 尚未加载，此时先暂存，配置就绪后补应用。
         self._pending_model_restore: Optional[tuple] = None
         self._is_destroyed = False
+        # 页脚 Review 后台任务在飞标志：连点去重，防多次子代理 + 多次 success。
+        # 提交任务前置位，_on_review_task_ready 入口（含销毁态早退）清位。
+        self._review_in_flight = False
         # 多窗口隔离：窗口唯一标识（持久化 ID，跨重启稳定）
         from app.core.team.team_manager import TeamManager
 
@@ -1556,6 +1687,8 @@ class OpenAIChatToolWindow(ToolWindow):
         self._gen_thread_pool = _get_gen_thread_pool()
         # AI 审核结果桥接：审核任务后台线程 → 主线程落决策
         self._approval_review_ready.connect(self._on_approval_review_ready)
+        # 页脚 Review 后台计算 → 主线程落 UI（session_id 校验防串会话）
+        self._review_task_ready.connect(self._on_review_task_ready)
         # 上下文占用快照桥接：快照后台线程 → 主线程画圆环（A 优化）
         self._ctx_usage_ready.connect(self._on_ctx_usage_ready)
         self._reload_ctx_ready.connect(self._on_reload_ctx_ready)
@@ -19426,12 +19559,14 @@ class OpenAIChatToolWindow(ToolWindow):
             self._pending_scroll_to_bottom = False
         if value <= self._history_load_threshold and not self.__dict__.get("_jump_token"):
             self._load_more_history_batches()
-        scrolling = self._has_recent_user_scroll_input()
         if self.__dict__.get("_thumb_dragging"):
             # 拖动滑块可能直接跨过数百轮，松手时优先加载落点。
             self._scroll_sync_timer.start(90)
         elif not self._scroll_sync_timer.isActive():
-            self._scroll_sync_timer.start(32 if scrolling else 100)
+            # [PERF] 滚动中同步拍从 32ms 收敛到 100ms：该拍只做「新进视口卡片
+            # 恢复/宽度同步」，非逐帧绘制，滚动本身由 Qt 原生滚动条即时跟手；
+            # 100ms 单次单发（singleShot）在停手后仍保证一次收尾同步，不留残态。
+            self._scroll_sync_timer.start(100)
         self._scroll_diag("scroll-changed", throttle=0.2)
 
     def _truncate_session_from_user_round(self, round_index: int, card: MessageCard = None) -> bool:
@@ -21144,6 +21279,9 @@ class OpenAIChatToolWindow(ToolWindow):
         处理页脚 Review 按钮点击：收集该 round 内所有工具的文件修改，
         生成统一 diff 文本，作为任务描述触发 code-reviewer 子智能体快速审查。
 
+        文件 IO + difflib 在 _gen_thread_pool 后台线程完成（_compute_review_task），
+        主线程只做前置校验 + 三处 InfoBar.warning，结果经 _review_task_ready 回主线程。
+
         Args:
             round_index: 用户回合索引
             message_index: 消息在 _message_batch 中的索引（fallback）
@@ -21156,9 +21294,6 @@ class OpenAIChatToolWindow(ToolWindow):
             return
 
         # 复用 _on_card_diff_requested 的 round_index 合法性校验 + fallback 推导
-        # difflib 是标准库，移出 try 块以便失败时给出明确的诊断（不会被业务异常吞掉）
-        import difflib
-
         from app.core.conversation.message_content import consolidate_messages, get_user_round_ranges
 
         canonical_messages = consolidate_messages(session.messages)
@@ -21195,194 +21330,112 @@ class OpenAIChatToolWindow(ToolWindow):
             )
             return
 
+        # 前置校验（主线程）：无 tool_call_id 直接提示，不值得起后台任务
+        all_call_ids = self._get_tool_call_ids_in_round(round_index)
+        logger.debug(f"[card-review] round_index={round_index}, call_ids={all_call_ids}")
+        if not all_call_ids:
+            InfoBar.warning(
+                "无差异信息",
+                "此对话没有可审查的文件修改",
+                duration=3000,
+                parent=TabManagerWindow.get_instance() or self.window(),
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+
+        # 写工具白名单（registry 派生，主线程取值后作为参数传入纯计算函数，避免后台碰注册表）
         try:
-            from app.widgets.ui_helpers import (
-                collect_operations_for_round,
-                normalize_lines,
-            )
+            from app.tools.registry import ToolRegistry
 
-            all_call_ids = self._get_tool_call_ids_in_round(round_index)
-            logger.debug(f"[card-review] round_index={round_index}, call_ids={all_call_ids}")
+            write_tools = set(ToolRegistry.get_instance().tools_in_group("文件写入"))
+        except Exception:
+            write_tools = {"write", "edit", "multi_edit", "str_replace_editor", "apply_patch"}
 
-            if not all_call_ids:
-                InfoBar.warning(
-                    "无差异信息",
-                    "此对话没有可审查的文件修改",
-                    duration=3000,
-                    parent=TabManagerWindow.get_instance() or self.window(),
-                    position=InfoBarPosition.BOTTOM,
-                )
+        # 连点去重：已有审查任务在飞时直接忽略本次点击，避免多次子代理 + 多次 success。
+        # 标志只在「前置校验全部通过、即将提交任务」时置位；校验失败早退不置位，
+        # 故不会因一次无效点击把后续有效点击永久挡住。
+        if getattr(self, "_review_in_flight", False):
+            logger.debug("[card-review] 审查任务进行中，忽略连点")
+            return
+        self._review_in_flight = True
+
+        file_recorder = self.backend.file_recorder
+
+        def _fn():
+            return _compute_review_task(file_recorder, session_id, all_call_ids, write_tools)
+
+        def _bridge(result, error=""):
+            # 后台线程 → 主线程（QueuedConnection）；窗口已析构时静默丢弃
+            if getattr(self, "_is_destroyed", False):
                 return
+            try:
+                self._review_task_ready.emit(session_id, result, error or "")
+            except RuntimeError:
+                pass
 
-            all_operations = collect_operations_for_round(self.backend.file_recorder, session_id, all_call_ids)
-
-            if not all_operations:
-                InfoBar.warning(
-                    "无差异信息",
-                    "此对话没有可审查的文件修改，或备份信息已丢失",
-                    duration=3000,
-                    parent=TabManagerWindow.get_instance() or self.window(),
-                    position=InfoBarPosition.BOTTOM,
-                )
-                return
-
-            # 收集统一 diff 文本（每个文件一段 unified diff），用于注入 review 任务描述
-
-            # 写工具白名单：只审查产生文件内容改动的工具（registry group 派生，与
-            # tool_executor._is_write_group 同源；str_replace_editor/apply_patch 为
-            # Claude Code 生态名，file_recorder 只记录 registry 文件写入组工具，永不出现）
-
-            def _write_group_tools() -> set:
-                """文件写入组工具集合（registry 派生；异常时回退旧白名单保持过滤语义）"""
-                try:
-                    from app.tools.registry import ToolRegistry
-
-                    return set(ToolRegistry.get_instance().tools_in_group("文件写入"))
-                except Exception:
-                    return {"write", "edit", "multi_edit", "str_replace_editor", "apply_patch"}
-
-            WRITE_TOOLS = _write_group_tools()
-
-            # 按文件路径分组：同一文件在当轮的多次连续编辑合并为一份累积 diff，
-            # 避免文件名列重复、diff 碎片化，让 review 看清从初始到最终的完整变化。
-            file_ops: dict = {}
-            for op in all_operations:
-                backup_path = op.get("backup_path", "")
-                file_path = op.get("file_path", "")
-                tool_name = op.get("tool_name", "")
-                if not backup_path:
-                    continue
-                if tool_name not in WRITE_TOOLS:
-                    continue
-                key = file_path or Path(backup_path).name
-                if key not in file_ops:
-                    file_ops[key] = []
-                file_ops[key].append(op)
-
-            diff_text_parts: list[str] = []
-            file_summaries: list[str] = []
-
-            for file_key, ops in file_ops.items():
-                # 首操作的备份 = 编辑前的原始内容；末态 = 编辑后的最终内容
-                first_bp = ops[0].get("backup_path", "")
-                last_bp = ops[-1].get("backup_path", "")
-                last_file_path = ops[-1].get("file_path", "") or file_key
-
-                # --- 编辑前内容：直接读首操作的前置备份，不再经 read_backup_files。
-                # read_backup_files 会强制要求首操作的 .after.bak 存在，但此处只需要
-                # old_content，强依赖 .after.bak 属于误伤，会导致本可审查的文件被跳过。---
-                old_content = ""
-                try:
-                    if first_bp and Path(first_bp).exists():
-                        with open(first_bp, "r", encoding="utf-8", errors="replace") as f:
-                            old_content = f.read()
-                except Exception as exc:
-                    logger.warning(f"[card-review] 跳过文件 {file_key}: 读取编辑前备份失败 {exc}")
-                    continue
-
-                # --- 编辑后内容：优先读 .after.bak 快照；缺失时回退读磁盘实时文件。
-                # 必须与页脚差异统计 compute_diff_stats 的口径保持一致——后者始终对比
-                # 实时文件，因此 .after.bak 缺失（编辑后备份静默失败/被清理/竞态）时，
-                # 若这里不回退，就会出现“有差异统计却无可审查内容”的不一致。---
-                new_content = None
-                last_after = str(Path(last_bp).with_suffix(".after.bak")) if last_bp else ""
-                try:
-                    if last_after and Path(last_after).exists():
-                        with open(last_after, "r", encoding="utf-8", errors="replace") as f:
-                            new_content = f.read()
-                    elif last_file_path and Path(last_file_path).exists():
-                        with open(last_file_path, "r", encoding="utf-8", errors="replace") as f:
-                            new_content = f.read()
-                        logger.debug(f"[card-review] {file_key}: .after.bak 缺失，回退读实时文件")
-                except Exception as exc:
-                    logger.warning(f"[card-review] 跳过文件 {file_key}: 读取编辑后内容失败 {exc}")
-                    continue
-
-                if new_content is None:
-                    logger.warning(
-                        f"[card-review] 跳过文件 {file_key}: 编辑后内容不可得（.after.bak 与实时文件均缺失）"
-                    )
-                    continue
-
-                old_lines = normalize_lines(old_content)
-                new_lines = normalize_lines(new_content)
-                diff_iter = difflib.unified_diff(
-                    old_lines,
-                    new_lines,
-                    fromfile=f"a/{file_key}",
-                    tofile=f"b/{file_key}",
-                    lineterm="\n",
-                )
-                diff_text = "".join(diff_iter)
-                if diff_text:
-                    diff_text_parts.append(diff_text)
-                    file_summaries.append(file_key)
-
-            if not diff_text_parts:
-                InfoBar.warning(
-                    "无可审查内容",
-                    "本轮所有文件修改均无可对比的差异",
-                    duration=3000,
-                    parent=TabManagerWindow.get_instance() or self.window(),
-                    position=InfoBarPosition.BOTTOM,
-                )
-                return
-
-            # 拼接统一 diff（用 \n\n 分隔文件，避免相邻文件首尾粘连导致 diff 块解析歧义）
-            combined_diff = "\n\n".join(diff_text_parts)
-            MAX_DIFF_CHARS = 60_000
-            truncated = len(combined_diff) > MAX_DIFF_CHARS
-            truncation_note = ""
-            if truncated:
-                # 先记录原始长度，再截断，否则截断后 len(combined_diff) ≈ MAX_DIFF_CHARS 会输出废话
-                original_len = len(combined_diff)
-                combined_diff = combined_diff[:MAX_DIFF_CHARS] + "\n\n... (diff 已截断，仅展示前 60KB)"
-                truncation_note = f"\n\n> ⚠️ 差异已截断（原始 {original_len:,} 字符，仅展示前 {MAX_DIFF_CHARS:,} 字符）"
-
-            # 构造 review 子智能体任务描述
-            files_bullet = "\n".join(f"- `{p}`" for p in file_summaries[:50])
-            if len(file_summaries) > 50:
-                files_bullet += f"\n... 及其他 {len(file_summaries) - 50} 个文件"
-
-            task_description = (
-                "请对以下 `code-reviewer` 任务进行快速代码审查：\n\n"
-                "## 范围\n"
-                "本轮（user round）涉及以下文件修改：\n"
-                f"{files_bullet}\n\n"
-                "## 审查重点\n"
-                "1. 计划对齐：实现是否符合本轮用户意图？\n"
-                "2. 代码质量：命名、错误处理、类型安全、可维护性\n"
-                "3. 架构与设计：是否遵循现有架构与 SOLID 原则\n"
-                "4. 安全/性能：潜在漏洞、明显的性能问题\n"
-                "5. 文档与规范：注释、命名是否符合项目规范\n\n"
-                "## 文件差异（unified diff）\n"
-                "```diff\n"
-                f"{combined_diff}\n"
-                "```"
-                f"{truncation_note}\n\n"
-                "请按 Critical / Important / Suggestions 三档分类输出结论，"
-                "并对每条问题给出具体文件:行号与可执行的修复建议。"
-            )
-
-            # 触发 review 子智能体
-            self._execute_subagent_task(
-                agent_name="code-reviewer",
-                task_description=task_description,
-                with_context=False,
-            )
-
-            # InfoBar 提示也带上截断信息，避免用户误以为审查了完整 diff
-            success_msg = f"code-reviewer 子代理正在审查 {len(file_summaries)} 个文件"
-            if truncated:
-                success_msg += f"（diff 已截断至 {MAX_DIFF_CHARS // 1000}KB）"
-            InfoBar.success(
-                "Review 已启动",
-                success_msg,
-                duration=2500,
+        try:
+            self._gen_thread_pool.start(_CtxUsageSnapshotTask(_fn, _bridge))
+        except Exception as e:
+            # 调度失败不会有回调落点，必须清位否则后续点击永久被挡
+            self._review_in_flight = False
+            logger.error(f"[card-review] 后台 review 任务调度失败: {e}")
+            InfoBar.error(
+                "Review 失败",
+                str(e),
+                duration=3000,
                 parent=TabManagerWindow.get_instance() or self.window(),
                 position=InfoBarPosition.BOTTOM,
             )
 
+    def _on_review_task_ready(self, session_id: str, result, error: str):
+        """Review 后台计算落点（主线程）：会话过期丢弃 → 三处提示/触发子代理"""
+        # 入口无条件清位（含销毁态早退）：任何到达的结果都代表本轮任务已结束，
+        # 不清位会让下一次点击被永久挡住。
+        self._review_in_flight = False
+        if getattr(self, "_is_destroyed", False):
+            return
+        cur = self.session_manager.get_current_session()
+        if cur is None or session_id != cur.session_id:
+            logger.info(f"[card-review] 会话已切换，丢弃过期 review 结果 (sid={session_id})")
+            return
+        if error or not isinstance(result, dict):
+            logger.error(f"[card-review] 后台 review 计算失败: {error}")
+            InfoBar.error(
+                "Review 失败",
+                error or "计算审查内容失败",
+                duration=3000,
+                parent=TabManagerWindow.get_instance() or self.window(),
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+
+        kind = result.get("kind")
+        if kind == "no_operations":
+            InfoBar.warning(
+                "无差异信息",
+                "此对话没有可审查的文件修改，或备份信息已丢失",
+                duration=3000,
+                parent=TabManagerWindow.get_instance() or self.window(),
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+        if kind == "no_diff":
+            InfoBar.warning(
+                "无可审查内容",
+                "本轮所有文件修改均无可对比的差异",
+                duration=3000,
+                parent=TabManagerWindow.get_instance() or self.window(),
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+
+        # kind == "ok"：触发 review 子智能体
+        try:
+            self._execute_subagent_task(
+                agent_name="code-reviewer",
+                task_description=result["task_description"],
+                with_context=False,
+            )
         except Exception as e:
             logger.error(f"[LLMChatter] 触发 review 子代理失败: {e}")
             InfoBar.error(
@@ -21392,6 +21445,20 @@ class OpenAIChatToolWindow(ToolWindow):
                 parent=TabManagerWindow.get_instance() or self.window(),
                 position=InfoBarPosition.BOTTOM,
             )
+            return
+
+        # InfoBar 提示也带上截断信息，避免用户误以为审查了完整 diff
+        max_diff_chars = result.get("max_diff_chars", 60_000)
+        success_msg = f"code-reviewer 子代理正在审查 {result['file_count']} 个文件"
+        if result.get("truncated"):
+            success_msg += f"（diff 已截断至 {max_diff_chars // 1000}KB）"
+        InfoBar.success(
+            "Review 已启动",
+            success_msg,
+            duration=2500,
+            parent=TabManagerWindow.get_instance() or self.window(),
+            position=InfoBarPosition.BOTTOM,
+        )
 
     def _on_save_file_requested(self, code: str, lang: str):
         """
@@ -22333,7 +22400,7 @@ class OpenAIChatToolWindow(ToolWindow):
                     and self.__dict__.get("_programmatic_scroll_depth", 0) <= 0
                 ):
                     self._release_viewport_hold()
-                logger.warning(
+                logger.debug(
                     f"[scroll-yank] 上界收缩 max {prev_range[1]}→{_mx} "
                     f"越界 {over}px hold={hold} keep_gap={bool(keep_gap)} gap={gap}px "
                     f"follow={follow} "
