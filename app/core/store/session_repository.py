@@ -373,6 +373,17 @@ def _has_inline_data_image_blocks(messages: List[Any]) -> bool:
                 return True
     return False
 
+# 跨调用 revive 缓存：键=(session_id, file, mtime_ns, size)，值=data URI。
+# 每轮工具循环都会重新 materialize 同一批图（chat_worker/subagent 的
+# _materialize_for_send），此前每次都 read_bytes+b64encode（1MB≈6ms、
+# 5MB≈30ms/张）；落盘图 persist 后不再变，mtime+size 命中即安全。
+# 容量 4（与 image_utils._COMPRESS_CACHE_MAX 同口径）：data URI 单条可达数 MB，
+# 上限 ≈20MB，防长会话多图常驻。
+_REVIVE_CACHE: "OrderedDict[tuple, str]" = OrderedDict()
+_REVIVE_CACHE_MAX = 4
+_REVIVE_CACHE_LOCK = RLock()
+
+
 def revive_vision_image_refs(messages: List[Any], root_dir=None) -> List[Any]:
     """把 image_ref 引用块还原为 data:image 块（发送 / API 读侧）。
 
@@ -417,13 +428,31 @@ def revive_vision_image_refs(messages: List[Any], root_dir=None) -> List[Any]:
                 else:
                     fpath = base_dir / sid / fname
                     if fname and fpath.exists():
-                        raw = fpath.read_bytes()
-                        mime = cache_key[2]
-                        b64 = _base64.b64encode(raw).decode("ascii")
-                        data_uri = f"data:{mime};base64,{b64}"
-                        from app.utils.image_utils import compress_data_uri
+                        # 跨调用缓存：mtime+size 变了自动 miss（文件被替换即重编）
+                        try:
+                            _st = fpath.stat()
+                            rkey = (sid, fname, _st.st_mtime_ns, _st.st_size)
+                        except OSError:
+                            rkey = None
+                        if rkey is not None:
+                            with _REVIVE_CACHE_LOCK:
+                                cached = _REVIVE_CACHE.get(rkey)
+                                if cached is not None:
+                                    _REVIVE_CACHE.move_to_end(rkey)
+                                    data_uri = cached
+                        if not data_uri:
+                            raw = fpath.read_bytes()
+                            mime = cache_key[2]
+                            b64 = _base64.b64encode(raw).decode("ascii")
+                            data_uri = f"data:{mime};base64,{b64}"
+                            from app.utils.image_utils import compress_data_uri
 
-                        data_uri = compress_data_uri(data_uri)
+                            data_uri = compress_data_uri(data_uri)
+                            if rkey is not None:
+                                with _REVIVE_CACHE_LOCK:
+                                    _REVIVE_CACHE[rkey] = data_uri
+                                    while len(_REVIVE_CACHE) > _REVIVE_CACHE_MAX:
+                                        _REVIVE_CACHE.popitem(last=False)
                     if data_uri:
                         encode_cache[cache_key] = data_uri
             except OSError:
