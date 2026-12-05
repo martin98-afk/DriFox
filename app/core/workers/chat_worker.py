@@ -398,6 +398,12 @@ class OpenAIChatWorker(QThread):
         # state 读回（_sync_state_from_state），每次 _clear_pending_response_state
         # 都会把它清成 None → 每轮工具迭代重建连接池、旧 client 不 close 只等 gc。
         self._http_client: Optional[Any] = None
+        # 构造该 client 时用的凭据与端点：401 自愈会改 llm_config["API_KEY"]，
+        # 而 bearer 认证的 Authorization 头在 client 构造时就固化了（
+        # _build_auth_headers 只覆盖 bce）；base_url 同理在构造时固化。
+        # 缓存键必须覆盖两者，否则换 key/换端点会继续打旧配置。
+        self._http_client_key: Optional[str] = None
+        self._http_client_base_url: Optional[str] = None
         self._cached_api_config: Optional[Dict[str, Any]] = None  # 缓存的 API 配置
         self._max_param_retry_count = 10  # 最多重试10次（每收到一个 chunk 重试一次）
         self._cache_tracker = CacheHitRateTracker()  # 缓存命中率追踪器
@@ -2157,6 +2163,15 @@ class OpenAIChatWorker(QThread):
         # （~0.3s），仅本函数与异常路径使用，函数内按需加载
         import httpx
 
+        api_key = str(self.llm_config.get("API_KEY", "") or "")
+        base_url = str(self.llm_config.get("API_URL", "") or "")
+        # 凭据/端点变更（401 自愈换 token、插件改配置）必须换 client：
+        # Authorization 与 base_url 都在构造时固化，沿用旧 client 等于拿旧配置重试。
+        if self._http_client is not None and (
+            self._http_client_key != api_key or self._http_client_base_url != base_url
+        ):
+            self._close_http_client()
+
         if self._http_client is None:
             # 无 API key 时剥离 Authorization 头（免 key 匿名调用）：
             # - 本地免认证端点（auth=none，如 Ollama）服务端不校验 key
@@ -2165,10 +2180,12 @@ class OpenAIChatWorker(QThread):
             from app.utils.http_client import build_openai_client
 
             self._http_client = build_openai_client(
-                api_key=self.llm_config.get("API_KEY", ""),
-                base_url=self.llm_config.get("API_URL"),
+                api_key=api_key,
+                base_url=base_url or None,
                 timeout=httpx.Timeout(600.0, connect=60.0),
             )
+            self._http_client_key = api_key
+            self._http_client_base_url = base_url
         return self._http_client
 
 
