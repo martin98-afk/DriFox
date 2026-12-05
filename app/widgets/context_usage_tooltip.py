@@ -44,20 +44,20 @@ def _parse_color(value, fallback: str = "#212126") -> QColor:
 # 都要用，字体族/字号变化时 key 自然失效重建（照 theme_style_card._name_pack
 # 模式）。QFont/QFontMetrics 构造会走字体族解析，缓存后重绘不再重复付这笔钱。
 _pct_font_key: tuple = ()
-_pct_font_pack: Optional[tuple] = None
+_pct_font_cache: Optional[tuple] = None
 
 
 def _pct_font_pack() -> tuple:
     """返回百分比文字绘制用的 (font, fm)，按全局字族+缩放字号缓存。"""
-    global _pct_font_key, _pct_font_pack
+    global _pct_font_key, _pct_font_cache
     key = (_get_global_font(), scale_font_size(10))
-    if _pct_font_pack is not None and _pct_font_key == key:
-        return _pct_font_pack
+    if _pct_font_cache is not None and _pct_font_key == key:
+        return _pct_font_cache
     font = QFont(key[0], key[1])
     font.setWeight(QFont.Bold)
-    _pct_font_pack = (font, QFontMetrics(font))
+    _pct_font_cache = (font, QFontMetrics(font))
     _pct_font_key = key
-    return _pct_font_pack
+    return _pct_font_cache
 
 
 class _StackedBar(QWidget):
