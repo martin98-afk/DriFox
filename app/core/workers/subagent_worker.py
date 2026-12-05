@@ -5,10 +5,10 @@
 
 import collections
 import functools
+import os
 import re
 import threading
 import time
-import uuid
 from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any, Dict, List, Optional
@@ -131,10 +131,31 @@ def _request_session_id(executor, task_id: str) -> str:
     return getattr(executor, "_task_session_id", None) or task_id or ""
 
 
+def _process_token() -> str:
+    """本进程的稳定标识 ``<pid>@<启动时刻>``，供子线程库判定遗留轮次。
+
+    同一进程内所有窗口与插件重载必须共用同一个值：换窗口时若标识不同，
+    自己的轮次会被当成遗留轮次收尾。标识也不能只用随机串——多实例共用
+    同一个库时，随机串只能说明「不是我」，无法说明对方进程是否还活着，
+    正在执行的任务会被误判为崩溃遗留。带上进程启动时刻是为了防 pid 复用：
+    复用的进程创建时刻必然不同，两者都匹配才算同一个进程。
+
+    psutil 取不到启动时刻时写 0，读侧按「无法校验」处理（见
+    ``AgentThreadStore._owner_alive``）。
+    """
+    try:
+        import psutil
+
+        started = psutil.Process().create_time()
+    except Exception:  # noqa: BLE001 - 受限环境降级为不可校验
+        return f"{os.getpid()}@0"
+    return f"{os.getpid()}@{started:.3f}"
+
+
 class SubAgentExecutor(QThread):
     """子智能体执行器 - 独立线程运行子智能体任务"""
 
-    process_id = uuid.uuid4().hex  # 同一进程的窗口和插件重载共用恢复标识
+    process_id = _process_token()  # 同一进程的窗口和插件重载共用恢复标识
     finished_with_result = pyqtSignal(str, str)  # task_id, result
     error_occurred = pyqtSignal(str, str)  # task_id, error
     progress_updated = pyqtSignal(str, str)  # task_id, message

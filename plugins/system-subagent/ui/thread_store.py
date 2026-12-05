@@ -36,6 +36,39 @@ class AgentThreadStore:
             raise RuntimeError(f"子线程存储失败: {result}")
         return result
 
+    @staticmethod
+    def _owner_alive(owner):
+        """owner 进程是否仍在运行。
+
+        owner 形如 ``<pid>@<启动时刻>``（见 ``SubAgentExecutor.process_id``）。
+        启动时刻参与判定是为了防 pid 复用：进程号会被系统回收再分配，创建时刻不会。
+        旧版 owner 是没有进程信息的随机串，无法校验，按遗留轮次处理（与原语义一致）。
+        任何取不到证据的情况都判为存活：误杀正在执行的任务比少恢复一条轮次代价大。
+        """
+        pid_text, _, started_text = str(owner or "").partition("@")
+        try:
+            pid = int(pid_text)
+            started = float(started_text)
+        except ValueError:
+            return False
+        if pid <= 0:
+            return False
+        try:
+            import psutil
+        except Exception:  # noqa: BLE001 - 缺 psutil 时无法校验
+            return True
+        try:
+            live_started = psutil.Process(pid).create_time()
+        except psutil.NoSuchProcess:
+            return False
+        except Exception:  # noqa: BLE001 - 权限不足等：保守视为存活
+            return True
+        if started <= 0:
+            return True  # 记录时未取到启动时刻，只能验到进程存在
+        # 容忍度与 app/main_widget.py 的 pid 复用判据一致（2s）：宁可比对偏松
+        # 放过一个遗留轮次，也不要把活着的进程判死。
+        return abs(live_started - started) <= 2.0
+
     def ensure(self):
         if self.ready:
             return
@@ -73,16 +106,33 @@ class AgentThreadStore:
             "WHERE status IN ('running','paused','stopping') "
             f"AND EXISTS (SELECT 1 FROM {self.inbox} WHERE event_id='final-'||{self.turns}.turn_id)"
         )
-        self.execute(
-            f"INSERT OR IGNORE INTO {self.inbox} (event_id,session_id,thread_id,turn_id,kind,body,terminal) "
-            f"SELECT 'final-'||turn_id,session_id,thread_id,turn_id,'final','进程退出，轮次已中断','interrupted' "
-            f"FROM {self.turns} WHERE owner<>? AND status IN ('running','paused','stopping')",
-            (self.owner,),
-        )
-        self.execute(
-            f"UPDATE {self.turns} SET status='interrupted' WHERE owner<>? AND status IN ('running','paused','stopping')",
-            (self.owner,),
-        )
+        # 崩溃遗留恢复：只给「确认已退出」的进程留下的活动轮次收尾。
+        # 不能只比对 owner 字面量——多实例共用同一个库时，另一实例的 owner 同样不等，
+        # 它正在执行的轮次会被误判成崩溃遗留：父会话收到「进程退出，轮次已中断」，
+        # 而 execution 线程照跑，又因收件箱已封口失去全部交付通道（send_parent 报
+        # 「该轮次已关闭」），只能空转到窗口关闭。
+        stale = [
+            row["owner"]
+            for row in self.execute(
+                f"SELECT DISTINCT owner FROM {self.turns} WHERE owner<>? "
+                "AND status IN ('running','paused','stopping')",
+                (self.owner,),
+            )
+            if not self._owner_alive(row["owner"])
+        ]
+        if stale:
+            marks = ",".join("?" for _ in stale)
+            self.execute(
+                f"INSERT OR IGNORE INTO {self.inbox} (event_id,session_id,thread_id,turn_id,kind,body,terminal) "
+                f"SELECT 'final-'||turn_id,session_id,thread_id,turn_id,'final','进程退出，轮次已中断','interrupted' "
+                f"FROM {self.turns} WHERE owner IN ({marks}) AND status IN ('running','paused','stopping')",
+                tuple(stale),
+            )
+            self.execute(
+                f"UPDATE {self.turns} SET status='interrupted' WHERE owner IN ({marks}) "
+                "AND status IN ('running','paused','stopping')",
+                tuple(stale),
+            )
         self.execute(f"CREATE TABLE IF NOT EXISTS {self.closed} (thread_id TEXT PRIMARY KEY, reason TEXT NOT NULL)")
         self.ready = True
 

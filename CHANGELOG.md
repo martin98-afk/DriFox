@@ -1,5 +1,9 @@
 ## 未发布
 
+### 🐛 问题修复 (Bug Fixes)
+
+- **子代理在多实例下被误判为崩溃遗留** (`app/core/workers/subagent_worker.py` · `plugins/system-subagent/ui/thread_store.py`): `SubAgentExecutor.process_id` 从随机串改为 `<pid>@<进程启动时刻>`，线程库恢复时先校验该进程是否仍在运行，只对确认已退出的进程留下的活动轮次收尾。此前多实例共用同一个会话库时，后启动的实例把另一实例正在执行的轮次判成崩溃遗留：父会话收到「进程退出，轮次已中断」，而 execution 线程照跑且因收件箱封口失去全部交付通道（`send_parent` 报「该轮次已关闭」），子代理只能空转到窗口关闭。补充存活校验与多实例隔离回归测试（`tests/plugins/test_subagent_threads.py`）。
+
 ## [v0.7.9] - 2026-12-05 (重新发布 #3)
 
 自 v0.7.8 以来的变更 | 提交数：75 · 文件变更：846 · +70968/-55489 | 贡献者：dingma, drifox-bot, martin98-afk

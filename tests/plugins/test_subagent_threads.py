@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 from copy import deepcopy
 from pathlib import Path
 from threading import Event
@@ -65,6 +66,36 @@ def test_recovery_isolation_and_concurrent_turns(store, tmp_path):
         start(new_process, "stale", "first")
     new_process.status("second", "running")
     assert new_process.lookup("session", "first")["status"] == "finished"
+
+
+def test_live_owner_from_other_instance_is_not_recovered(store):
+    """多实例共用同一个库时，另一实例正在执行的轮次不得被判成崩溃遗留。
+
+    owner 只比对字面量会把「别的进程」当成「已退出的进程」，于是父会话收到
+    「进程退出，轮次已中断」，而那边的 execution 线程照跑且已失去交付通道。
+    """
+    import psutil
+
+    live = f"{os.getpid()}@{psutil.Process().create_time():.3f}"
+    helper = AgentThreadStore(store.db, live)
+    helper.start("live-turn", "live-thread", "session", "session", "", "explore", "question", "", "model")
+
+    other = AgentThreadStore(store.db, "dead@1.0")
+    assert other.lookup("session", "live-thread")["status"] == "running"
+    assert other.deliveries("session") == []
+
+
+@pytest.mark.parametrize(
+    "owner, expected",
+    [
+        ("999999@1.0", False),  # 进程不存在
+        ("legacy-random-owner", False),  # 旧版 owner 不含进程信息，按遗留处理
+        (f"{os.getpid()}@1.0", False),  # pid 命中但启动时刻不符：pid 复用
+        (f"{os.getpid()}@0", True),  # 未取到启动时刻，只能验到进程存在
+    ],
+)
+def test_owner_alive_judgement(owner, expected):
+    assert AgentThreadStore._owner_alive(owner) is expected
 
 
 @pytest.fixture
