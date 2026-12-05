@@ -24438,14 +24438,13 @@ class OpenAIChatToolWindow(ToolWindow):
             card.update_tool_streaming(tool_call_id, tool_name, arguments)
     def _handle_todos_command(self, args: str):
         """/todos 命令：在最新消息卡片刷新内嵌任务列表"""
-        # 工具插件化：待办状态在工具插件内，主程序不读插件状态——
-        # 通过执行 todoread 工具拿当前列表（主程序 → 工具执行，正常方向）
+        # 待办是窗口级状态（ToolExecutor.window_state["todo"]），直接读即可。
+        # 不能绕道 _tool_executor.execute("todoread")：那会连带跑 Pre/PostToolUse
+        # hook、重建插件能力池，全在主线程，纯读一个 dict 不值这个开销。
         todos = []
         try:
-            if self.backend and getattr(self.backend, "_tool_executor", None):
-                result = self.backend._tool_executor.execute("todoread", {})
-                if result is not None:
-                    todos = getattr(result, "todos", None) or []
+            if self.backend:
+                todos = self.backend.get_todos() or []
         except Exception:
             todos = []
         if todos:

@@ -253,6 +253,23 @@ def _do_action(root, act: Dict[str, Any]) -> Dict[str, Any]:
         return {"error": f"{type(e).__name__}: {e}", "target": desc}
 
 
+def _pump_main(ms: int) -> None:
+    """处理一轮主线程事件；ms>0 时用局部事件循环等满而不冻结界面。
+
+    不能用 time.sleep：主线程睡的时候不处理事件，动作间隔默认 300ms，
+    多动作序列会把整个界面硬冻 N×300ms（工具调用方看就是主程序卡死）。
+    """
+    from PyQt5.QtWidgets import QApplication
+
+    if ms <= 0:
+        QApplication.processEvents()
+        return
+    from PyQt5.QtCore import QEventLoop, QTimer
+
+    loop = QEventLoop()
+    QTimer.singleShot(ms, loop.quit)
+    loop.exec_()
+
 def _run_actions(card_id: str, actions: List[Dict[str, Any]], interval_ms: int) -> List[Dict[str, Any]]:
     """在主线程依次执行动作序列。"""
     results: List[Dict[str, Any]] = []
@@ -265,13 +282,11 @@ def _run_actions(card_id: str, actions: List[Dict[str, Any]], interval_ms: int) 
         if root is None:
             results.append({"error": f"卡片 {card_id} 未创建"})
             return
-        from PyQt5.QtWidgets import QApplication
 
         for act in actions:
             results.append(_do_action(root, act))
-            QApplication.processEvents()          # 让 UI 跟上来
-            if interval_ms > 0:
-                time.sleep(interval_ms / 1000.0)
+            # 间隔期转事件循环而非 sleep：既不冻界面，也让异步逻辑跟上来
+            _pump_main(interval_ms)
 
     post_to_main(_do)
     deadline = time.monotonic() + 10.0 + len(actions) * (interval_ms / 1000.0)
