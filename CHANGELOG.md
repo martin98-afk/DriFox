@@ -1,3 +1,28 @@
+## [v0.7.10] - 2026-12-06
+
+自 v0.7.9 以来的变更 | 提交数：9 · 文件变更：50 · +1371/-448 | 贡献者：dingma, drifox-bot
+
+### ✨ 新功能 (New Features)
+
+- **配置同步连接复用与视觉缓存** (`app/core/sync/config_sync.py` · `app/core/store/session_repository.py`): `ConfigSyncService` 改用共享 HTTP 客户端复用连接；视觉图片 revive 增加缓存，避免重复磁盘读取。
+- **后台审查任务计算** (`app/core/workers/chat_worker.py` · `app/main_widget.py` · `app/widgets/bottom_input_area.py`): 新增 `_compute_review_task` 在后台汇总文件操作生成审查任务描述，不阻塞 UI；审查结果信号接入工具窗口，装饰层图片渲染改用 opacity 预乘，输入区 detail 同步的 debounce 时机调整，补充会话切换与错误路径测试。
+- **错误分类读取异常根因** (`app/core/workers/error_handler/error_classifier.py`): 分类逻辑纳入 `__cause__`，SDK 包装后的连接类错误可定位真实原因，附回归测试。
+- **聊天客户端凭证隔离** (`app/core/workers/chat_worker.py`): `OpenAIChatWorker` 客户端管理保证凭证正确处理与测试间隔离，补充生命周期测试。
+
+### 🐛 问题修复 (Bug Fixes)
+
+- **内容适配视口时的消息对齐** (`app/main_widget.py`): 内容不超视口时释放视口保持并正确对齐消息，新增 `test_scroll_shrink_hold.py` 回归。
+- **上下文用量浮层字体缓存命名** (`app/widgets/context_usage_tooltip.py`): 修正百分比文字渲染中字体缓存变量命名。
+- **文档术语统一** (`plugins/system-commands/` · `plugins/system-skills/`): 文档中「服务商」统一为「供应商」。
+
+### ♻️ 代码重构 (Refactoring)
+
+- **「服务商」术语改为「供应商」** (`app/cli.py` · `app/core/` · `app/widgets/cards/settings/`): 命令、模型声明、配置同步、聊天 worker、插件能力与设置卡片全面统一用词。
+
+### 🔧 其他 (Chores & Build)
+
+- **插件市场索引重生成** (`marketplace.json`): 从 plugin.json 自动重建。
+
 ## [v0.7.9] - 2026-12-05 (重新发布 #4)
 
 自 v0.7.8 以来的变更 | 提交数：88 · 文件变更：972 · +80911/-58199 | 贡献者：dingma, drifox-bot, martin98-afk
