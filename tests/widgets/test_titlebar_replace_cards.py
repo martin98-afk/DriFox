@@ -551,6 +551,47 @@ class TestTitlebarTabSlot:
         assert "plugin_tab" not in tm.titleBar._tabs
         assert "plugin_tab" not in tm._plugin_titlebar_tab_ids
 
+    def test_list_tab_opens_bound_card_and_chat_restores_navigation(self, qtbot):
+        from PyQt5.QtCore import Qt
+        from PyQt5.QtWidgets import QLabel
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        tm = TabManagerWindow.create_instance()
+        tm.show()
+        reg = UIPluginRegistry.get_instance()
+        card_id = "test-meeting-detail"
+        reg.register_floating_card("pt", card_id, QLabel, "full", title="详情")
+        contexts = []
+
+        def make_list(parent, context):
+            contexts.append(context)
+            return QLabel("会议列表", parent)
+
+        reg.register_titlebar_list("pt", card_id, "会议", make_list, card_id=card_id)
+        try:
+            tm._sync_plugin_titlebar_tabs()
+            panel = tm._tab_panel
+            button = tm.titleBar._tabs[card_id]
+            qtbot.mouseClick(button, Qt.LeftButton)
+            card = reg.get_floating_card_widget(card_id)
+            qtbot.waitUntil(lambda: card.isVisible() and panel.active_titlebar_list_id == card_id)
+            assert panel._new_chat_row.isVisible() is False
+            assert panel._titlebar_list_host.isVisible()
+            assert "is_dark" in contexts[0]["context_provider"]()
+
+            qtbot.mouseClick(tm.titleBar._tabs[CHAT_TAB_ID], Qt.LeftButton)
+            qtbot.mouseClick(button, Qt.LeftButton)
+            qtbot.waitUntil(lambda: not tm._tab_switch_queue)
+            assert card.isVisible() and panel.active_titlebar_list_id == card_id
+            assert len(contexts) == 1
+
+            qtbot.mouseClick(tm.titleBar._tabs[CHAT_TAB_ID], Qt.LeftButton)
+            qtbot.waitUntil(lambda: panel._new_chat_row.isVisible() and not card.isVisible())
+            assert not panel._titlebar_list_host.isVisible()
+        finally:
+            reg.unload_plugin("pt")
+            tm._sync_plugin_titlebar_tabs()
+
     def test_sidebar_pages_keep_active_page_visible_and_overflow_reachable(self, qtbot, monkeypatch):
         from PyQt5.QtCore import Qt, QTimer
         from PyQt5.QtWidgets import QApplication, QMenu

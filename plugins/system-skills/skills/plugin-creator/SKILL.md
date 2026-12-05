@@ -42,6 +42,7 @@ allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 | "换个区域放视频背景""视频挂侧栏" | Themes | references/components/themes.md |
 | "主题带音乐""切主题放歌""主题背景音" | Themes | references/components/themes.md |
 | "做 UI 卡片""浮动卡" | UI | → 调用 ui-plugin-creator 技能 |
+| "顶部 tab 注册自定义列表" | UI | → `ui-plugin-creator` 的标题栏配套列表模板 |
 | "加个工具""做个 AI 工具" | Tools | references/components/tools.md |
 | "加个服务商""接新模型厂商" | Providers | references/components/providers.md |
 | "做团队模板""预设 @角色组合" | Team Templates | references/components/team-templates.md |

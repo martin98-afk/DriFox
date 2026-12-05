@@ -611,6 +611,22 @@ class TitlebarTabInfo:
 
 
 @dataclass(frozen=True)
+class TitlebarListInfo:
+    """标题栏常驻 tab 配套的左侧列表区域。
+
+    插件注册后，点击对应的标题栏 tab 会把列表 widget 挂到当前
+    会话列表所在区域。``widget_factory`` 接收 ``(parent, context)``，
+    context 与其它 UI 回调一致，包含当前窗口、services 和 capabilities。
+    """
+
+    plugin_name: str
+    tab_id: str
+    widget_factory: Callable[[Any, Dict[str, Any]], Any]
+    priority: int = 0
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class TitlebarWidgetInfo:
     """标题栏内嵌 widget 槽位（slot 装配式，区别于点击型 titlebar_tab）
 
@@ -940,6 +956,8 @@ class UIPluginRegistry:
         # 标题栏常驻 tab 槽位：{tab_id: TitlebarTabInfo}
         self._titlebar_tabs: Dict[str, TitlebarTabInfo] = {}
         self._titlebar_widgets: Dict[str, TitlebarWidgetInfo] = {}
+        # 标题栏常驻 tab 配套的当前列表区域：{tab_id: TitlebarListInfo}
+        self._titlebar_lists: Dict[str, TitlebarListInfo] = {}
         # 消息卡片页脚扩展点：左区信息项 + 右区 hover 按钮
         self._footer_stats: Dict[str, FooterStatInfo] = {}
         self._footer_actions: Dict[str, FooterActionInfo] = {}
@@ -1965,6 +1983,7 @@ class UIPluginRegistry:
         card_id: str = "",
         priority: int = 0,
         metadata: Optional[Dict[str, Any]] = None,
+        list_factory: Optional[Callable[[Any, Dict[str, Any]], Any]] = None,
     ) -> None:
         """注册标题栏常驻 tab（无 × 关闭钮；点击自展示）
 
@@ -2000,6 +2019,19 @@ class UIPluginRegistry:
         if existing is not None and existing.priority > priority:
             return
         self._titlebar_tabs[tab_id] = info
+        if list_factory is None:
+            self._titlebar_lists.pop(tab_id, None)
+        else:
+            list_info = TitlebarListInfo(
+                plugin_name=plugin_name,
+                tab_id=tab_id,
+                widget_factory=list_factory,
+                priority=priority,
+                metadata=metadata,
+            )
+            existing_list = self._titlebar_lists.get(tab_id)
+            if existing_list is None or existing_list.priority <= priority:
+                self._titlebar_lists[tab_id] = list_info
         # 联动命令：注册即获得「等价于点击该 tab」的命令（有回调时）
         self._register_command_for_titlebar_tab(info)
 
@@ -2089,6 +2121,7 @@ class UIPluginRegistry:
         """注销某插件的全部常驻 tab（插件卸载时调用）"""
         for tab_id in [tid for tid, v in self._titlebar_tabs.items() if v.plugin_name == plugin_name]:
             del self._titlebar_tabs[tab_id]
+            self._titlebar_lists.pop(tab_id, None)
 
     def unregister_titlebar_tab(self, plugin_name: str, tab_id: str) -> None:
         """精确注销单个常驻 tab（校验归属防误删同 id 他插件 tab；联动命令同步注销）
@@ -2100,6 +2133,7 @@ class UIPluginRegistry:
         if info is None or info.plugin_name != plugin_name:
             return
         del self._titlebar_tabs[tab_id]
+        self._titlebar_lists.pop(tab_id, None)
         if getattr(info, "on_click", None) is not None:
             self.unregister_ui_command(self._ui_command_name(info.tab_id, info.plugin_name))
 
@@ -2355,6 +2389,48 @@ class UIPluginRegistry:
                 )
                 continue
         return False
+
+    # ── 标题栏常驻 tab 配套列表槽位 ──
+
+    def register_titlebar_list(
+        self,
+        plugin_name: str,
+        tab_id: str,
+        label: str,
+        widget_factory: Callable[[Any, Dict[str, Any]], Any],
+        icon_path: str = "",
+        on_click: Optional[Callable[[], None]] = None,
+        priority: int = 0,
+        metadata: Optional[Dict[str, Any]] = None,
+        card_id: str = "",
+    ) -> None:
+        """注册标题栏常驻 tab 及其配套的左侧列表区域。
+
+        ``widget_factory`` 在列表首次打开时惰性调用，签名为
+        ``(parent, context) -> QWidget``。列表 widget 由宿主负责挂载和销毁，
+        插件卸载后会自动摘除。
+        """
+        metadata = dict(metadata or {})
+        self.register_titlebar_tab(
+            plugin_name=plugin_name,
+            tab_id=tab_id,
+            label=label,
+            icon_path=icon_path,
+            on_click=on_click,
+            card_id=card_id,
+            priority=priority,
+            metadata={**metadata, "titlebar_list": True},
+            list_factory=widget_factory,
+        )
+
+    def unregister_titlebar_lists(self, plugin_name: str) -> None:
+        """注销某插件的全部标题栏配套列表。"""
+        for tab_id in [tid for tid, v in self._titlebar_lists.items() if v.plugin_name == plugin_name]:
+            del self._titlebar_lists[tab_id]
+
+    def get_titlebar_lists(self) -> List[TitlebarListInfo]:
+        """获取标题栏常驻 tab 配套列表，按注册序返回。"""
+        return list(self._titlebar_lists.values())
 
     # ── 标题栏内嵌 widget 槽位 ──
 
@@ -4491,7 +4567,8 @@ class UIPluginRegistry:
         self.unregister_ui_commands(plugin_name)
         # 清理标题栏常驻 tab 槽位
         self.unregister_titlebar_tabs(plugin_name)
-        # 清理标题栏内嵌 widget 槽位
+        # 清理标题栏配套列表与内嵌 widget 槽位
+        self.unregister_titlebar_lists(plugin_name)
         self.unregister_titlebar_widgets(plugin_name)
         # 清理服务槽
         self._sync_directories = {k: v for k, v in self._sync_directories.items() if v[0] != plugin_name}
@@ -5097,6 +5174,7 @@ class UIPluginRegistry:
         self._file_openers.clear()
         self._settings_tabs.clear()
         self._titlebar_tabs.clear()
+        self._titlebar_lists.clear()
         self._titlebar_widgets.clear()
         self._footer_stats.clear()
         self._footer_actions.clear()
@@ -5235,6 +5313,11 @@ def _declare_builtin_slots() -> None:
     declare_slot(
         "titlebar_tab",
         lambda r: r._titlebar_tabs.items(),
+        scopes=(SCOPE_COMMAND, SCOPE_HOTKEY),
+    )
+    declare_slot(
+        "titlebar_list",
+        lambda r: r._titlebar_lists.items(),
         scopes=(SCOPE_COMMAND, SCOPE_HOTKEY),
     )
     declare_slot(
