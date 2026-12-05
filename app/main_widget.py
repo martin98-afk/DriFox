@@ -13871,6 +13871,37 @@ class OpenAIChatToolWindow(ToolWindow):
             self._recount_rendered_cards()
         return restored
 
+    def _restore_pending_placeholder_batches(self, pending_restore: list[tuple[int, int]]) -> None:
+        """恢复待重建批次，批次顺序仍按会话中的正序处理。"""
+        for batch_idx, anchor in pending_restore:
+            if batch_idx >= len(self._message_batch) or not self._message_batch[batch_idx]:
+                continue
+            self._render_message_to_card(
+                self._message_batch[batch_idx : batch_idx + 1],
+                batch_offset=batch_idx,
+                anchor_layout_index=anchor,
+            )
+            # 同步重算可避免懒队列和同步建卡路径的重复或漏记，按当前卡片实况幂等校准。
+            self._recount_rendered_cards()
+
+    def _layout_index_for_batch(self, batch_index: int) -> int:
+        """按消息批次归属计算布局插入点，供占位丢失时恢复使用。
+
+        占位正常时其实时布局位置最准确。占位失效后，收集阶段的布局索引已过期，
+        不能直接复用。此时按存活卡片和其他占位的 ``_message_index`` 找到下一个
+        批次，避免恢复卡片落到原问题之前或列表末尾。
+        """
+        placeholder_owners = {widget: idx for idx, widget in self._batch_placeholders.items()}
+        for layout_index in range(self.chat_layout.count()):
+            item = self.chat_layout.itemAt(layout_index)
+            widget = item.widget() if item else None
+            if widget is None:
+                continue
+            owner = placeholder_owners.get(widget, getattr(widget, "_message_index", None))
+            if isinstance(owner, int) and owner > batch_index:
+                return layout_index
+        return self.chat_layout.count()
+
     def _recycle_out_of_view_batches(self):
         """回收超出可视缓冲区范围的批次UI，只保留数据，节省内存
         同时确保当前可视范围内的批次都已经懒渲染完成
@@ -13996,18 +14027,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 # 卡片真实高度与占位的差值由 `_on_message_card_height_changed`
                 # 的单卡增量补偿处理（那条路径读的是稳定几何，语义也不同）。
                 _restore_t0 = time.perf_counter()
-                for batch_idx, anchor in pending_restore:
-                    self._render_message_to_card(
-                        self._message_batch[batch_idx : batch_idx + 1],
-                        batch_offset=batch_idx,
-                        anchor_layout_index=anchor,
-                    )
-                    # [MEM] 重建路径对账式补记：本步的卡分两类——经懒队列的已
-                    # 在 _process_next_lazy_batch 计过、同步建卡的完全漏记，无法
-                    # 按卡数区分（两者 _lazy_rendered 均为 True）。改用对账：按
-                    # _batch_cards 实况重算并同步，差值只含漏记量，幂等不重复。
-                    # （evidence-scout 实测：重建渲染 6 张只记 3 张。）
-                    self._recount_rendered_cards()
+                self._restore_pending_placeholder_batches(pending_restore)
                 logger.info(
                     f"[virtual-scroll] 原位重建 {len(pending_restore)} 个视口附近占位批次 "
                     f"cost={(time.perf_counter() - _restore_t0) * 1000:.1f}ms"
@@ -16758,6 +16778,8 @@ class OpenAIChatToolWindow(ToolWindow):
                         pass
                     self._remove_placeholder_widget(stale_ph)
                     logger.debug(f"[virtual-scroll] 批次 {global_batch_index} 残留占位已摘除（已有卡片）")
+                    if anchor_layout_index is not None:
+                        insert_index = self._layout_index_for_batch(global_batch_index)
                 if cards and insert_index is not None:
                     for card in cards:
                         if not self._is_widget_alive(card):
@@ -16803,6 +16825,10 @@ class OpenAIChatToolWindow(ToolWindow):
                 # K（卡片固定开销）与占位高度配套：缺了它，新卡的首次高度上报只能
                 # 按「viewer 从 40 起步」记账 → 锚定补偿把视口拽走数百 px。
                 ph_overhead = self._pop_batch_overhead(global_batch_index)
+            elif anchor_layout_index is not None:
+                # 占位可能在收集待恢复批次后失效。传入的布局下标是旧快照，
+                # 前面批次重建后会偏移，需依据存活卡片的批次归属重新定位。
+                insert_index = self._layout_index_for_batch(global_batch_index)
             cards = []
             if role == "user":
                 content = self._sanitize_user_message_for_display(batch[0].get("content", ""))
