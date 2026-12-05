@@ -21964,6 +21964,10 @@ class OpenAIChatToolWindow(ToolWindow):
         # 跟随时（视口本就在底）直接让 Qt 钳到新底即可：垫高反而会在底部留白。
         if self._should_follow_bottom():
             return
+        # 内容本身已不足一屏：垫高只会把空白垫进列表尾部，之后还得靠
+        # `_align_chat_messages` 释放；在源头直接跳过，避免「释放→再垫高」抖动。
+        if self._chat_content_fits_viewport():
+            return
         try:
             container = self.chat_scroll_area.widget()
         except (AttributeError, RuntimeError):
@@ -22108,11 +22112,34 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def _align_chat_messages(self, minimum: int, maximum: int) -> None:
         # 长列表收起一张卡后，容器要晚一拍才缩短。顶对齐把这段临时空白留在末尾。
+        #
+        # 🐛 但「滚动条有行程」不等于「内容真的超一屏」：收缩保位会把被收缩
+        # 的高度垫到 container.minimumHeight（_hold_viewport_on_shrink），
+        # 滚动条 range 随之为正。中断/折叠后内容已不足一屏时若仍按 range 判
+        # 顶对齐，消息会停在列表顶部、下方留一大片垫出来的空白（用户报障
+        # 「中断后没有底部对齐」）。此时必须释放垫高并回到贴底。
         alignment = Qt.AlignTop if maximum > minimum else Qt.AlignBottom
         if self._welcome_layout_active:
             alignment = Qt.Alignment()
+        elif maximum > minimum and self._chat_content_fits_viewport():
+            self._release_viewport_hold()
+            alignment = Qt.AlignBottom
         if self.chat_layout.alignment() != alignment:
             self.chat_layout.setAlignment(alignment)
+
+    def _chat_content_fits_viewport(self) -> bool:
+        """真实内容是否不足一屏（忽略收缩保位垫出的最小高度）。"""
+        try:
+            container = self.chat_scroll_area.widget()
+            if container is None:
+                return False
+            viewport_h = int(self.chat_scroll_area.viewport().height())
+            if int(container.minimumHeight()) > 0:
+                # 垫高保位期间容器几何被撑到最小高度，只有 sizeHint 是内容真高
+                return int(container.sizeHint().height()) <= viewport_h
+            return int(container.height()) <= viewport_h
+        except (AttributeError, RuntimeError):
+            return False
 
     def _wire_user_scroll_input(self):
         """把「真实用户滚动输入」接入 away 状态机（幂等）。
@@ -22541,6 +22568,17 @@ class OpenAIChatToolWindow(ToolWindow):
             if self.__dict__.get("_thumb_dragging"):
                 self._scroll_max_cache = None
                 return
+            # 🐛 卡片变矮未必伴随 rangeChanged：收缩保位垫高期间容器上界被
+            # minimumHeight 钉住，卡片收缩不改变滚动条 range（实测 max 不动），
+            # rangeChanged 不触发 → 对齐不重算，内容已不足一屏仍停在顶部。
+            # 只在收缩方向复核：增高不会让内容变得「不足一屏」，而流式增高
+            # 每拍都跑 sizeHint 是全量布局计算（见 _sync_scroll_maximum 注释）。
+            if delta < 0:
+                try:
+                    _sb = self.chat_scroll_area.verticalScrollBar()
+                    self._align_chat_messages(_sb.minimum(), _sb.maximum())
+                except (AttributeError, RuntimeError):
+                    pass
             # [T23 改动1b] 高度真变化 → 主动失效滚动上界缓存。delta 非零才走到这里
             # （卡片等值上报在 message_card._apply_viewer_height 已被挡），
             # 因此不会引入高频写。TTL 放宽到 0.12s 后，这是「不读到陈旧上界」的保证。

@@ -203,3 +203,76 @@ def test_history_height_settles_after_small_upward_wheel(qapp, qtbot, settled_he
         assert bar.maximum() - bar.value() == 12
     finally:
         area.close()
+
+
+def _make_aligned_win(area, container, away=True):
+    """带真实对齐判定的桩：rangeChanged 同序连接（对齐 → 收缩保位）。"""
+    win = _make_win(area, away=away)
+    win._welcome_layout_active = False
+    win.chat_layout = container.layout()
+    bar = area.verticalScrollBar()
+    # 桩实例上信号连接必须经普通可调用对象转发（bound method 在
+    # 未初始化 sip 实例上会被信号侧弱引用，触发前就被回收）
+    win._align_cb = lambda mn, mx: win._align_chat_messages(mn, mx)
+    win._yank_cb = lambda lo, hi: win._on_scroll_range_changed(lo, hi)
+    bar.rangeChanged.connect(win._align_cb)
+    bar.rangeChanged.connect(win._yank_cb)
+    return win
+
+
+def test_content_fits_viewport_releases_hold_and_aligns_bottom(qapp):
+    """收缩后内容不足一屏：垫高必须释放，列表回到底部对齐。
+
+    用户报障（2026-12-06）：流式中途中断后消息停在列表顶部、下方大片空白。
+    机制：中断折叠让卡片收缩，`_hold_viewport_on_shrink` 把收缩量垫到容器
+    minimumHeight 上保位；垫高让滚动条 range 恒为正，`_align_chat_messages`
+    继续按「可滚动 → 顶对齐」处理，内容已不足一屏也不会再贴底。
+    """
+    area, container, big = _build_area(qapp)  # 2000px 内容 / 300px 视口
+    win = _make_aligned_win(area, container)
+    win._prev_scroll_range = (0, area.verticalScrollBar().maximum())
+    bar = area.verticalScrollBar()
+    bar.setValue(1500)
+    qapp.processEvents()
+
+    # 阅读态下收缩 400px：垫高保位
+    win._on_scroll_range_changed(0, 1000)
+    qapp.processEvents()
+    assert container.minimumHeight() > 0, "阅读态收缩应先垫高保位"
+    assert int(win.chat_layout.alignment()) & int(Qt.AlignTop)
+
+    # 卡片继续收缩到不足一屏：高度回调触发对齐复核 → 释放垫高 + 贴底
+    big.setFixedHeight(100)
+    qapp.processEvents()
+    assert container.minimumHeight() > 0, "range 未变时垫高仍在（rangeChanged 不会触发）"
+    win._align_chat_messages(bar.minimum(), bar.maximum())
+    qapp.processEvents()
+    assert container.minimumHeight() == 0, "内容不足一屏时不得留下垫高死白"
+    assert int(win.chat_layout.alignment()) & int(Qt.AlignBottom)
+
+    # 后续再收到收缩事件也不得重新垫高（内容已不足一屏）
+    win._hold_viewport_on_shrink(300, 500)
+    qapp.processEvents()
+    assert container.minimumHeight() == 0
+    assert int(win.chat_layout.alignment()) & int(Qt.AlignBottom)
+    area.close()
+
+
+def test_content_still_overflows_keeps_hold_and_top_align(qapp):
+    """真实内容仍超一屏时，垫高保位与顶对齐都要保留。"""
+    area, container, big = _build_area(qapp)
+    win = _make_aligned_win(area, container)
+    bar = area.verticalScrollBar()
+    bar.setValue(1500)
+    qapp.processEvents()
+    win._prev_scroll_range = (0, bar.maximum())
+    win._on_scroll_range_changed(0, 1000)
+    qapp.processEvents()
+    hold_h = container.minimumHeight()
+    assert hold_h > 0
+
+    big.setFixedHeight(1200)  # 仍高于 300px 视口
+    qapp.processEvents()
+    assert container.minimumHeight() == hold_h
+    assert int(win.chat_layout.alignment()) & int(Qt.AlignTop)
+    area.close()
