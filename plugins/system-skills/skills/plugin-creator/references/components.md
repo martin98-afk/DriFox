@@ -41,6 +41,9 @@ description: 18 类组件文档索引——按组件加载对应文件
 | 测试与热更新验证 | [testing.md](testing.md) |
 | **无源码环境怎么开发与自测**（装机用户必读） | [no-source-dev.md](no-source-dev.md) |
 | **无源码怎么 vibecoding**（闭环 + 自检工具模板） | [vibecoding.md](vibecoding.md) |
+| **UI 插件怎么验证**（截图给 AI 看 + 控件树 + 交互） | [ui-testing.md](ui-testing.md) |
+| **灰度加载工具**（外部目录开发，链接进软件，随时移除） | `assets/dev_plugin.py` |
+| **开发探针插件**（装一次，AI 用它测任何插件） | `assets/devtools/` |
 | 插件可用面（能 import 什么） | [plugin-surface.md](plugin-surface.md) |
 | SDK 符号签名与用途 | [sdk-api.md](sdk-api.md) |
 | 发布与市场 PR | [publishing.md](publishing.md) |

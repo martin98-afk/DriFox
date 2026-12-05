@@ -1,0 +1,25 @@
+{
+  "name": "devtools",
+  "display_name": {
+    "zh": "插件开发探针"
+  },
+  "description": "给 AI 用的插件自测探针：查插件加没加载、卡片建没建、控件树对不对、截图看长什么样、点按钮验交互。开发 UI 插件时装它，被测插件不用自带任何测试代码。",
+  "version": "0.2.0",
+  "author": {
+    "name": "DriFox"
+  },
+  "license": "GPL-3.0-or-later",
+  "type": "user",
+  "api_version": 2,
+  "capabilities": [
+    "plugin.read",
+    "plugin.log",
+    "tool.read",
+    "command.read",
+    "ui.card.show",
+    "ui.card.hide"
+  ],
+  "components": {
+    "tools": true
+  }
+}

@@ -57,7 +57,7 @@ allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 | "改 plugin.json""设置页配置" | Manifest | references/manifest.md |
 | "能 import 什么""装机环境能依赖什么""SDK 有哪些""别人怎么写插件的" | 插件可用面 / 生态实测 | references/plugin-surface.md、references/ecosystem-report.md |
 | "做设置卡""设置页配置卡""测试连接按钮" | 设置卡 | references/settings-card.md |
-| "验证""跑测试""没源码怎么测""改了不生效""像源码那样迭代" | 验证 | references/testing.md、references/no-source-dev.md、references/vibecoding.md |
+| "验证""跑测试""没源码怎么测""像源码那样迭代""UI 怎么验""外部目录开发""灰度加载" | 验证 / 灰度 | references/testing.md、no-source-dev.md、vibecoding.md、ui-testing.md、assets/dev_plugin.py |
 | "发布到市场""提 PR" | 发布 | references/publishing.md |
 | "不工作""报错""不加载" | 除错 | references/troubleshooting.md |
 | "改现有插件" | 修改 | 跳过 Scaffold，直改组件 + 更新 version |
