@@ -144,7 +144,7 @@ def _has_tool_register(path: Path) -> bool:
             continue
         if any(
             isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "register"
-            for node in ast.walk(tree)
+            for node in tree.body
         ):
             return True
     return False

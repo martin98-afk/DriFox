@@ -3898,7 +3898,12 @@ _SKELETON_CACHE_MAX = 48
 # body.welcome-history-open 切换，避免按钮文字与面板状态相反。
 # +1（v121）：欢迎会话搜索框鼠标点击蓝框——pointerdown 打 .pointer-focus 标记，
 # CSS :focus-visible 排除鼠标来源焦点，键盘 Tab 路径保留。
-_SKELETON_CACHE_VERSION = 121
+# +1（v122）：欢迎会话引用按钮默认透明、悬浮整行或键盘聚焦才显示，
+# 保留占位避免布局跳变。不用 pointer-events:none/visibility:hidden——
+# Qt 5.15 WebEngine 下二者不参与 hover 命中链，祖先 :hover 不触发。
+# +1（v123）：v122 首版误带 pointer-events:none 导致 hover 永不显示，
+# 改为纯 opacity-only；升版本强制旧骨架缓存失效。
+_SKELETON_CACHE_VERSION = 123
 
 
 def _js_literal(value) -> str:

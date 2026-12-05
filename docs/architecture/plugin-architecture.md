@@ -614,3 +614,13 @@ r = session.turn(messages=msgs, tools=[], timeout=180)
 新工具消息随会话保存内部标记 `_context_ingested`。内置 tier 在发送和 UI 投影时复用定稿文本，后续调整阈值只影响新结果。旧会话沿用已存的工具文本和逐条截断兼容路径；规范化和 JSON 骨架化只在首次入库时执行，避免重写旧日志或旧 JSON。Chat Completions 与 Responses 序列化器只发送协议字段。
 
 每次模型调用前按消息、工具定义及输出预留估算预算。超过预算会记录本地日志，估算过程只读。正常续轮追加消息；跨窗口的上下文交接仍由 `system-handoff` 管理。
+
+## 现状复核：插件热重载与生命周期（2026-12）
+
+当前热重载入口已迁至 `app/core/services/plugin_host_service.py`，组件分派由 `app/plugins/kernel.py` 的 reloader registry 承接。此前 watcher 将同批次的跨插件变更折叠成空插件名，进而进入全量重载并广播无归属的 UI 变更。现按插件和组件派发，去抖后的广播也保留插件名。安装/同步抑制期保存原始路径，释放后按相同路径精准消费。插件路径匹配统一规范化分隔符。
+
+工具组件探测现在要求 `tools/*.py` 有模块级 `register(registry)` 函数。仅有辅助脚本或嵌套的同名函数不会启动工具组件重载。
+
+Cordis 的 `Context` / `Fiber` 生命周期提供实例状态、依赖可用性传播、替换和 effect disposer 管理。DriFox 当前的注册表以组件和 `plugin:<name>` 来源为主要边界，UI 有 `unload_ui`，部分 loader 有 last-known-good，但插件线程、定时器、回调和后台任务仍需要插件自行清理。Python 进程内插件拥有宿主进程权限，因此该机制不能提供故障隔离或安全沙箱。
+
+后续架构演进应分阶段补齐统一插件上下文及 disposer、带代次的组件状态、staging 注册和原子发布、依赖拓扑与卸载顺序，以及可选进程隔离。改造前应以失败注入和并发事件测试验证组件注册部分失败、依赖关闭、插件卸载超时、重载回滚与活动会话状态保持。

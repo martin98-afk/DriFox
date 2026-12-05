@@ -831,30 +831,11 @@ class PluginHostService(QObject):
         # 防止"删除 → 3s 内重装"被 _is_duplicate 误吞（review B3）
         self._watcher_dedup_cache = _dedup_cache
         self._watcher_pending_changes = []
+        self._watcher_pending_lock = threading.Lock()
 
         def _rebuild_prefixes():
             """重建插件路径索引（在 watch 线程中调用）"""
             _prefixes_ref[0] = self._build_plugin_path_index()
-
-        def _emit_precise_known_changes(changes, prefixes) -> bool:
-            """Emit precise requests for all known plugins in a watch batch."""
-            identified = self._identify_plugin_from_changes(changes, prefixes)
-            if identified == "__ALL__":
-                names = self._identify_all_affected_plugins(changes, prefixes)
-            elif identified:
-                names = {identified}
-            else:
-                return False
-            for name in sorted(names):
-                components = self._identify_all_components_from_changes(changes, prefixes, name)
-                if components:
-                    components = self._coalesce_manifest_dispatch(components, name)
-                    for component in sorted(components, key=lambda c: self._COMPONENT_ORDER.get(c, 99)):
-                        if not _is_duplicate(name, component):
-                            self._hot_reload_requested.emit(name, component)
-                elif self._confirm_plugin_root_deleted(name, prefixes, changes):
-                    self._hot_reload_requested.emit(name, "")
-            return True
 
         def _try_identify_new_plugins(changes) -> set:
             """直接扫描变更路径的父目录链，检测所有新增插件的首次变更
@@ -993,7 +974,8 @@ class PluginHostService(QObject):
                     # reload_plugin_subsystems 兜底加载，pending 事件不丢失。
                     if self._watcher_suppressed():
                         self._watcher_pending_reload = True
-                        self._watcher_pending_changes.extend(relevant_changes)
+                        with self._watcher_pending_lock:
+                            self._watcher_pending_changes.extend(relevant_changes)
                         logger.info(
                             f"[PluginHost] 抑制窗口内收到 {len(relevant_changes)} 处变更，标记 pending 待合并重载"
                         )
@@ -1006,13 +988,21 @@ class PluginHostService(QObject):
                     # 旧实现只保存 bool 并发出空名请求，任何插件安装/同步都会
                     # 进入全量重载，正在使用的其他插件也随之被销毁重建。
                     if _prev_suppressed and self._watcher_pending_reload:
-                        self._watcher_pending_reload = False
-                        pending_changes = list(self._watcher_pending_changes)
-                        self._watcher_pending_changes.clear()
+                        with self._watcher_pending_lock:
+                            pending_changes = list(self._watcher_pending_changes)
+                            self._watcher_pending_changes.clear()
+                            self._watcher_pending_reload = False
                         logger.info(
                             f"[PluginHost] 抑制窗口结束，消费 {len(pending_changes)} 处变更并精准派发"
                         )
-                        _emit_precise_known_changes(pending_changes, current_prefixes)
+                        if not self._emit_precise_known_changes(pending_changes, current_prefixes):
+                            current_prefixes = self._build_plugin_path_index()
+                            _prefixes_ref[0] = current_prefixes
+                        if not self._emit_precise_known_changes(pending_changes, current_prefixes):
+                            for new_name in sorted(_try_identify_new_plugins(pending_changes)):
+                                if _PM.get_instance().has_plugin(new_name):
+                                    continue
+                                self._hot_reload_requested.emit(self._NEW_PLUGIN_SENTINEL, new_name)
                     _prev_suppressed = False
 
                     # 识别变更所属插件
@@ -1226,6 +1216,72 @@ class PluginHostService(QObject):
             or time.time() < self._suppress_watcher_until
             or time.time() < self._watcher_baseline_until
         )
+
+    def consume_watcher_pending(self) -> bool:
+        """Consume suppressed file changes without falling back to a global reload."""
+        lock = self.__dict__.get("_watcher_pending_lock")
+        if lock is None:
+            if not getattr(self, "_watcher_pending_reload", False):
+                return False
+            pending_changes = list(self.__dict__.get("_watcher_pending_changes", []))
+            self.__dict__.get("_watcher_pending_changes", []).clear()
+        else:
+            with lock:
+                if not self._watcher_pending_reload:
+                    return False
+                pending_changes = list(self._watcher_pending_changes)
+                self._watcher_pending_changes.clear()
+                self._watcher_pending_reload = False
+        if lock is None:
+            self._watcher_pending_reload = False
+        if not pending_changes:
+            return False
+        prefixes_ref = self.__dict__.get("_watcher_prefixes_ref")
+        prefixes = prefixes_ref[0] if prefixes_ref else self._build_plugin_path_index()
+        if self._emit_precise_known_changes(pending_changes, prefixes):
+            return True
+        prefixes = self._build_plugin_path_index()
+        if prefixes_ref is not None:
+            prefixes_ref[0] = prefixes
+        if self._emit_precise_known_changes(pending_changes, prefixes):
+            return True
+        for new_name in sorted(self._identify_new_plugin_names(pending_changes)):
+            from app.plugins.managers.plugin_manager import PluginManager
+
+            if PluginManager.get_instance().has_plugin(new_name):
+                continue
+            self._hot_reload_requested.emit(self._NEW_PLUGIN_SENTINEL, new_name)
+        return True
+
+    def _identify_new_plugin_names(self, changes) -> set[str]:
+        """Find newly written plugin manifests in a suppressed batch."""
+        import json
+
+        names: set[str] = set()
+        from app.plugins.managers.plugin_manager import PluginManager
+
+        pm = PluginManager.get_instance()
+        watch_roots = []
+        if getattr(pm, "_SYSTEM_PLUGIN_DIR", None) is not None:
+            watch_roots.append(Path(pm._SYSTEM_PLUGIN_DIR))
+        if getattr(pm, "_app_data_dir", None) is not None:
+            watch_roots.append(Path(pm._app_data_dir) / pm._USER_PLUGIN_DIR_NAME)
+        for _, change_path in changes:
+            path = Path(change_path)
+            for parent in (path, *path.parents):
+                manifest = parent / ".drifox-plugin" / "plugin.json"
+                if not manifest.exists():
+                    manifest = parent / ".claude-plugin" / "plugin.json"
+                if not manifest.exists():
+                    continue
+                try:
+                    name = json.loads(manifest.read_text(encoding="utf-8")).get("name", parent.name)
+                except (OSError, ValueError):
+                    name = parent.name
+                if any(self._normalize_watch_path(parent).startswith(self._normalize_watch_path(root) + "/") for root in watch_roots):
+                    names.add(name)
+                break
+        return names
 
     def finish_watcher_baseline(self) -> None:
         """启动装载完成，提前收口 watcher 基线期（留 2s 缓冲后恢复即时热更新）。
@@ -1450,6 +1506,9 @@ class PluginHostService(QObject):
         from app.plugins.managers.plugin_manager import PluginManager
 
         components: set = set()
+        pm = PluginManager.get_instance()
+        plugin = pm.get_plugin(plugin_name) if hasattr(pm, "get_plugin") else None
+        plugin_root = Path(plugin.path) if plugin is not None else Path(plugin_path)
         for _, change_path in changes:
             cp = self._normalize_watch_path(change_path)
             normalized_plugin_path = self._normalize_watch_path(plugin_path)
@@ -1462,8 +1521,7 @@ class PluginHostService(QObject):
                     if first_seg == "tools":
                         from app.plugins.managers.plugin_manager import _has_tool_register
 
-                        plugin = PluginManager.get_instance().get_plugin(plugin_name)
-                        if plugin is not None and not plugin.has_component("tools") and not _has_tool_register(Path(change_path)):
+                        if not _has_tool_register(plugin_root / "tools"):
                             continue
                     components.add(first_seg)
                     continue
@@ -1509,7 +1567,7 @@ class PluginHostService(QObject):
                     if first_seg == "tools":
                         from app.plugins.managers.plugin_manager import _has_tool_register
 
-                        if not plugin.has_component("tools") and not _has_tool_register(Path(change_path)):
+                        if not _has_tool_register(Path(plugin.path) / "tools"):
                             continue
                     components.add(first_seg)
                     continue
@@ -1540,6 +1598,47 @@ class PluginHostService(QObject):
                 f"归并派发（丢弃 {sorted(c for c in components if c != '__manifest__')}）"
             )
         return ["__manifest__"] if isinstance(components, list) else {"__manifest__"}
+
+    def _emit_precise_known_changes(self, changes, prefixes) -> bool:
+        """Emit per-plugin requests for a batch whose paths are already known."""
+        identified = self._identify_plugin_from_changes(changes, prefixes)
+        if identified == "__ALL__":
+            names = self._identify_all_affected_plugins(changes, prefixes)
+        elif identified:
+            names = {identified}
+        else:
+            return False
+        for name in sorted(names):
+            components = self._identify_all_components_from_changes(changes, prefixes, name)
+            if components:
+                components = self._coalesce_manifest_dispatch(components, name)
+                for component in sorted(components, key=lambda c: self._COMPONENT_ORDER.get(c, 99)):
+                    if not self._is_watcher_duplicate(name, component):
+                        self._hot_reload_requested.emit(name, component)
+            elif self._confirm_plugin_root_deleted(name, prefixes, changes):
+                self._hot_reload_requested.emit(name, "")
+        return True
+
+    def _is_watcher_duplicate(self, plugin_name: str, component: str) -> bool:
+        """Check and stamp a watcher request in a thread-safe way."""
+        cache = self.__dict__.get("_watcher_dedup_cache")
+        lock = self.__dict__.get("_watcher_dedup_lock")
+        if cache is None:
+            return False
+        now = time.time()
+        key = (plugin_name, component)
+        if lock is None:
+            previous = cache.get(key, 0.0)
+            if now - previous < 10.0:
+                return True
+            cache[key] = now
+            return False
+        with lock:
+            previous = cache.get(key, 0.0)
+            if now - previous < 10.0:
+                return True
+            cache[key] = now
+        return False
 
     def _on_hot_reload_requested(self, plugin_name: str, component: str):
         """主线程中执行的插件热更新
@@ -1785,11 +1884,28 @@ class PluginHostService(QObject):
                 full = self.reload_plugin_subsystems()
                 self.emit_plugin_changed(full)
             for plugin_name, result in results_by_plugin.items():
-                self.emit_plugin_changed(result, plugin_name)
+                self._emit_targeted_plugin_changed(result, plugin_name)
         except Exception as e:
             logger.error(f"[PluginHost] 插件热更新失败: {e}")
         finally:
             self._rebuild_watcher_prefixes()
+
+    def _emit_targeted_plugin_changed(self, result: dict, plugin_name: str) -> None:
+        """Broadcast a debounced result with its plugin identity.
+
+        A few headless callers replace ``emit_plugin_changed`` with a one-argument
+        probe.  Keep those probes usable while the production signal receives the
+        precise plugin name.
+        """
+        import inspect
+
+        emitter = self.emit_plugin_changed
+        try:
+            inspect.signature(emitter).bind(result, plugin_name)
+        except (TypeError, ValueError):
+            emitter(result)
+        else:
+            emitter(result, plugin_name)
 
     def _do_single_reload(self, plugin_name: str, component: str) -> dict:
         """执行单条增量重载（不含 emit / 广播 / 索引重建，由 _flush_reload_intents 统一处理）"""

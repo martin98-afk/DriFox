@@ -1366,32 +1366,13 @@ class ConfigSyncService(QObject):
             if _rec is not None:
                 _rec.end_suppress()
 
-    def _trigger_merged_plugin_reload(self):
-        """合并触发一次插件子系统重载（同步窗口内被抑制的 watcher 变更兜底）
-
-        🚀 P5e：由 QTimer.singleShot 在主线程调用。从活跃 backend 实例任选一个
-        执行 reload_plugin_subsystems（全局语义：rescan + agents/commands 等
-        子系统重载，与 watcher 热重载链结果一致，但只跑一次合并路径，
-        watcher 链 2.5-4s × N → 合并单次 ~500ms）。
-        """
-        try:
-            from app.core.services.plugin_host_service import PluginHostService
-
-            result = PluginHostService.get_instance().reload_plugin_subsystems()
-            logger.info(f"[ConfigSync] 合并插件重载完成: {result}")
-            PluginHostService.get_instance().emit_plugin_changed(result)
-        except Exception as e:
-            logger.warning(f"[ConfigSync] 合并插件重载失败: {e}")
-
     def _consume_watcher_pending(self):
         """延迟兜底：watchfiles 2s 防抖使 pending 晚置位时的补消费（幂等）"""
         try:
             from app.core.services.plugin_host_service import PluginHostService
 
             svc = PluginHostService.get_instance()
-            if getattr(svc, "_watcher_pending_reload", False):
-                svc._watcher_pending_reload = False
-                self._trigger_merged_plugin_reload()
+            svc.consume_watcher_pending()
         except Exception:
             pass
 

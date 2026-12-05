@@ -3871,6 +3871,14 @@ class CodeWebViewer(QWebEngineView):
                     color: var(--text-secondary);
                     font: inherit;
                     font-size: {tag_font_size}px;
+                    opacity: 0;
+                    transition: opacity 0.15s ease;
+                }}
+                .welcome-session-entry:hover .welcome-session-quote.context-tag,
+                .welcome-hero-entry:hover .welcome-hero-quote.context-tag,
+                .welcome-session-quote.context-tag:focus-visible,
+                .welcome-hero-quote.context-tag:focus-visible {{
+                    opacity: 1;
                 }}
                 .welcome-session-quote.context-tag:hover, .welcome-hero-quote.context-tag:hover {{
                     background: var(--row-hover);
