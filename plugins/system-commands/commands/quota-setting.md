@@ -117,7 +117,7 @@ prompt_sections:
 
 **字段填充提示**：
 
-| 抓取字段 | DriFox 服务商配置字段 |
+| 抓取字段 | DriFox 供应商配置字段 |
 |---------|---------------------|
 | `cookie` | `套餐用量查询 → Cookie` |
 | `csrf_token` | `套餐用量查询 → CSRF Token` |
