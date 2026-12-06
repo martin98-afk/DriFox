@@ -445,7 +445,16 @@ def _install_impl(tool_ctx, **kwargs):
                 error=f"市场中没有名为 {name} 的插件。先 marketplace_search 确认精确插件名",
             )
         started = time.time()
-        ok = inst.install(meta)
+        plan, missing = inst.resolve_plugin_deps(meta, find_meta=lambda n: _find_market_plugin(n))
+        if missing:
+            return ToolResult(
+                False,
+                error=(
+                    f"{name} 需要前置插件 {', '.join(missing)}，但当前市场源里找不到。"
+                    "请先添加包含它们的市场源，或让用户手动安装。"
+                ),
+            )
+        ok = inst.install_with_dependencies(meta, find_meta=lambda n: _find_market_plugin(n))
     except Exception as e:
         logger.warning(f"[MarketplaceTool] 安装 {name} 失败: {e}")
         return ToolResult(False, error=f"安装 {name} 失败: {e}")
@@ -454,11 +463,15 @@ def _install_impl(tool_ctx, **kwargs):
     if not ok:
         return ToolResult(False, error=f"安装 {name} 失败（{cost}）：{inst.last_error or '未知错误'}")
     ver = meta.get("version", "?")
+    dep_note = ""
+    if plan:
+        dep_note = "已一并安装前置插件：" + "、".join(str(m.get("name")) for m in plan) + "。\n"
     return ToolResult(
         True,
         content=(
             f"已安装 {name} v{ver}（耗时 {cost}）。\n"
-            "插件的 UI 卡片/命令立即生效，新增的工具/技能/智能体从下一轮请求起可用"
+            + dep_note
+            + "插件的 UI 卡片/命令立即生效，新增的工具/技能/智能体从下一轮请求起可用"
             "（极端情况下需重启 DriFox）。依赖缺失时市场会自动尝试安装，失败可让用户在插件市场详情重试。"
         ),
     )
@@ -699,6 +712,29 @@ def _detail_impl(tool_ctx, **kwargs):
                     dep_bits.append(f"{label}: " + ", ".join(str(v) for v in vals[:12]))
         if dep_bits:
             lines.append("依赖：" + "；".join(dep_bits))
+
+    # 前置插件：市场详情必须显式列出，否则用户装完不加载会找不到原因
+    try:
+        from app.plugins.plugin_deps import normalize_declared, satisfies
+
+        declared = normalize_declared(info, name)
+        if declared:
+            inst = _installer()
+            local_map = inst.get_installed_map()
+            bits: List[str] = []
+            for dep_name, dep in declared.items():
+                local_ver = local_map.get(dep_name)
+                if local_ver is None:
+                    state = "未安装"
+                elif satisfies(local_ver, dep.constraint):
+                    state = f"已装 v{local_ver}"
+                else:
+                    state = f"已装 v{local_ver}，不满足"
+                tag = "（可选）" if dep.optional else ""
+                bits.append(f"{dep_name} {dep.constraint}{tag} → {state}")
+            lines.append("前置插件：" + "；".join(bits))
+    except Exception as e:
+        logger.debug(f"[MarketplaceTool] 解析 {name} 前置插件失败: {e}")
 
     src = info.get("source")
     if isinstance(src, dict):

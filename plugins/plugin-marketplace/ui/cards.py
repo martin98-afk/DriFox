@@ -4730,12 +4730,15 @@ class MarketplaceCard(QWidget):
     # ── 异步安装 ──
 
     def _async_install(self, plugin_meta: dict):
-        """安装插件（入串行队列，后台线程执行）"""
+        """安装插件（入串行队列，后台线程执行）
+
+        走 install_with_dependencies：先按拓扑序装前置插件，再装目标本身。
+        """
         name = plugin_meta.get("name", "")
         self._submit_task(
             kind="install",
             name=name,
-            fn=lambda m=plugin_meta: get_installer().install(m),
+            fn=lambda m=plugin_meta: get_installer().install_with_dependencies(m),
             busy_text="安装中…",
             status_text="安装中…",
             status_color=_text_color(secondary=True),
