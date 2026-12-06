@@ -257,3 +257,26 @@ def test_model_profiles_card_writes_through_two_argument_capability(qapp, monkey
         card._remove_profile(profile_id)
     card._remove_profile(profiles[-1]["id"])
     assert len(json.loads(values["model_profiles"])) == 1
+
+
+def test_list_model_profiles_hides_models_and_respects_toggle():
+    """工具侧只需 id/名称/场景；分级关闭时一律不给档案。"""
+    import json
+
+    module = _load_manager_module()
+    manager = module.SubAgentManager(agent_manager=None, tool_executor=None, get_llm_config=lambda: {})
+    raw = json.dumps(
+        [{"id": "coding", "label": "编码", "description": "前端实现", "model": "Provider:secret-model"}]
+    )
+    values = {"tiered_models": True, "model_profiles": raw}
+    manager._plugin_config_read = lambda key, default=None: values.get(key, default)
+
+    catalog = manager.list_model_profiles()
+
+    assert catalog == {
+        "enabled": True,
+        "profiles": [{"id": "coding", "label": "编码", "description": "前端实现"}],
+    }
+
+    values["tiered_models"] = False
+    assert manager.list_model_profiles() == {"enabled": False, "profiles": []}

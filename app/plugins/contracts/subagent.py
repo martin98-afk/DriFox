@@ -81,8 +81,8 @@ def model_profile_parameter() -> dict:
     return {
         "type": "string",
         "description": (
-            "模型档案 ID。可用内置档案 top/high/medium/basic，也可使用用户在子代理设置中创建的自定义档案，"
-            "例如 coding、frontend。留空按预设和统一模型回退。"
+            "模型档案 ID，取值见 subagent_list 返回的 model_profiles；"
+            "分级未开启时该参数无效。留空按预设和统一模型回退。"
         ),
     }
 

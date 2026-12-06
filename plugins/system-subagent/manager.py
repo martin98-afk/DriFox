@@ -776,6 +776,30 @@ class SubAgentManager(QObject):
             for a in self._agent_manager.list_subagents()
         ]
 
+    def list_model_profiles(self) -> Dict[str, Any]:
+        """可用的模型分级档案（只含 id/名称/场景，不含具体模型）。
+
+        分级关闭时返回 ``enabled=False``：派发一律走统一模型，
+        档案 ID 传了也不生效，工具侧据此不暴露选项。
+        """
+        read = self._plugin_config_read
+        if read is None:
+            return {"enabled": False, "profiles": []}
+        try:
+            enabled = bool(read("tiered_models", False))
+        except Exception as exc:  # noqa: BLE001 - 读不到按关闭处理
+            logger.warning(f"[SubAgentManager] 分级开关读取失败: {exc}")
+            enabled = False
+        if not enabled:
+            return {"enabled": False, "profiles": []}
+        return {
+            "enabled": True,
+            "profiles": [
+                {"id": p["id"], "label": p["label"], "description": p["description"]}
+                for p in self._profile_catalog()
+            ],
+        }
+
     def _model_query(self, agent, model: str, model_tier: str) -> str:
         """返回本轮指定的模型查询；空值交给统一模型及当前会话的回退链。"""
         return self._model_query_with_profile(agent, model, model_tier, "")
