@@ -697,6 +697,78 @@ class PluginInstaller:
             logger.debug(f"[Installer] 市场查询 {name} 失败（按缺失处理）: {e}")
             return None
 
+    def find_dependents(self, name: str) -> List[str]:
+        """反查哪些**启用中**的插件声明依赖 ``name``。
+
+        扫描范围：用户启用（plugins/）+ 用户禁用（plugins-disabled/）+ 系统插件。
+        禁用中的插件声明了依赖也不算——禁用无副作用，不该阻止对方被禁用/卸载。
+
+        Returns:
+            依赖方插件名列表（升序）；空列表表示无启用中的依赖方。
+        """
+        disabled = self._load_disabled_names()
+        out: List[str] = []
+        seen: set = set()
+        for base in (self._plugins_dir, self._disabled_dir):
+            if not base.is_dir():
+                continue
+            try:
+                entries = list(os.scandir(base))
+            except OSError:
+                continue
+            for entry in entries:
+                if not entry.is_dir() or entry.name in seen or entry.name == name:
+                    continue
+                seen.add(entry.name)
+                manifest = self._read_manifest_at(Path(entry.path))
+                if not manifest:
+                    continue
+                # 禁用目录里的插件天然是禁用态
+                if base == self._disabled_dir or entry.name in disabled:
+                    continue
+                if self._declares_dep(manifest, entry.name, name):
+                    out.append(entry.name)
+        system_dir = getattr(self, "_system_dir", None)
+        if system_dir is not None and system_dir.is_dir():
+            try:
+                entries = list(os.scandir(system_dir))
+            except OSError:
+                entries = []
+            for entry in entries:
+                if not entry.is_dir() or entry.name in seen or entry.name == name:
+                    continue
+                seen.add(entry.name)
+                if entry.name in disabled:
+                    continue
+                manifest = self._read_manifest_at(Path(entry.path))
+                if manifest and self._declares_dep(manifest, entry.name, name):
+                    out.append(entry.name)
+        return sorted(out)
+
+    @staticmethod
+    def _declares_dep(manifest: dict, self_name: str, target: str) -> bool:
+        """manifest 是否声明依赖 target（解析失败按未声明处理）。"""
+        try:
+            return target in normalize_declared(manifest, self_name)
+        except Exception:
+            return False
+
+    def check_dependents(self, name: str, *, force: bool = False) -> Optional[str]:
+        """禁用/卸载前的依赖方检查。
+
+        Returns:
+            None = 放行；字符串 = 拒绝原因（调用方直接展示）。
+            force=True 时放行并记 warning。
+        """
+        dependents = self.find_dependents(name)
+        if not dependents:
+            return None
+        joined = "、".join(dependents)
+        if force:
+            logger.warning(f"[Installer] 强制禁用/卸载 {name}（被 {joined} 依赖，用户已确认）")
+            return None
+        return f"{name} 被 {joined} 依赖，禁用后这些插件会因前置缺失而停止加载。确认要禁用请加 force"
+
     def install_with_dependencies(self, plugin_meta: dict, *, find_meta=None) -> bool:
         """安装插件并先装其前置插件（按拓扑序，前置先落位）。
 
@@ -1926,8 +1998,16 @@ class PluginInstaller:
         except Exception as e:
             logger.warning(f"[Installer] 停止 gateway 平台({name})失败: {e}")
 
-    def uninstall(self, name: str) -> bool:
-        """卸载插件（删除本地目录）"""
+    def uninstall(self, name: str, *, force: bool = False) -> bool:
+        """卸载插件（删除本地目录）
+
+        force=False 时若存在启用中的依赖方则拒绝，last_error 写明被谁依赖。
+        """
+        blocked = self.check_dependents(name, force=force)
+        if blocked:
+            self.last_error = blocked
+            logger.warning(f"[Installer] 拒绝卸载 {name}: {blocked}")
+            return False
         # 先回收该插件通过 process.start 启动的后台进程：进程可执行文件可能
         # 在插件目录内，先杀防文件占用/残留孤儿
         self._kill_plugin_processes(name)
@@ -1948,14 +2028,21 @@ class PluginInstaller:
 
     # ── 启用 / 禁用 ──────────────────────────────────────
 
-    def disable(self, name: str) -> bool:
+    def disable(self, name: str, *, force: bool = False) -> bool:
         """禁用已启用的插件
 
         - 用户插件（.drifox/plugins/）：移动到 plugins-disabled 目录
         - 内置非 system 插件（项目根 plugins/ 且 manifest type != system）：
           通过 PluginManager 写 Settings 禁用（不移动文件，目录随主程序分发）
         真系统插件（manifest type == system）不可禁用。
+
+        force=False 时若存在启用中的依赖方则拒绝，last_error 写明被谁依赖。
         """
+        blocked = self.check_dependents(name, force=force)
+        if blocked:
+            self.last_error = blocked
+            logger.warning(f"[Installer] 拒绝禁用 {name}: {blocked}")
+            return False
         src = self._plugins_dir / name
         if src.exists():
             # 用户插件：move 到 plugins-disabled

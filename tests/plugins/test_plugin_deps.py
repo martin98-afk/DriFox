@@ -80,6 +80,21 @@ def test_normalize_truncates_to_limit():
     assert len(normalize_declared({"dependencies": {"plugins": raw}}, "self")) == MAX_DECLARED
 
 
+def test_normalize_exactly_limit_does_not_warn(caplog):
+    """回归 I2：恰好 MAX_DECLARED 条时不能报「超过并已截断」。"""
+    from loguru import logger as _logger
+
+    raw = {f"p{i}": ">=1" for i in range(MAX_DECLARED)}
+    messages: list[str] = []
+    sink_id = _logger.add(lambda m: messages.append(str(m)), level="WARNING")
+    try:
+        out = normalize_declared({"dependencies": {"plugins": raw}}, "self")
+    finally:
+        _logger.remove(sink_id)
+    assert len(out) == MAX_DECLARED
+    assert not any("已截断" in m for m in messages)
+
+
 def test_normalize_absent_returns_empty():
     assert normalize_declared({}, "self") == {}
     assert normalize_declared({"dependencies": "oops"}, "self") == {}
@@ -110,10 +125,26 @@ def test_normalize_absent_returns_empty():
         ("v1.2.3", ">=1.2.3", True),  # 前缀 v 宽容
         ("1.2.3", ">=1.2.3-beta.1", False),  # 预发布后缀不支持 → 解析失败
         ("not-a-version", ">=1", False),
+        # C1：任意版本约束不看目标版本号（四段/日期式版本号也要放行）
+        ("1.2.3.4", "*", True),
+        ("2024.1", "*", True),
+        ("", "*", True),
+        ("whatever", "", True),
+        # 但带具体约束时，目标版本不可解析仍需拦
+        ("1.2.3.4", ">=1.0.0", False),
     ],
 )
 def test_satisfies(version, constraint, expected):
     assert satisfies(version, constraint) is expected
+
+
+def test_satisfies_any_version_ignores_unparseable_target():
+    """回归 C1：声明「只要在场」时，目标版本号格式不受控也不能误拦。"""
+    plugins = {
+        "a": _plugin("a", deps={"base": "*"}),
+        "base": _plugin("base", "1.2.3.4"),
+    }
+    assert evaluate(plugins) == {}
 
 
 # ── 门禁 ──────────────────────────────────────────────
@@ -194,6 +225,33 @@ def test_evaluate_three_node_cycle():
     assert set(reasons) == {"a", "b", "c"}
 
 
+def test_evaluate_cycle_downstream_is_not_labelled_cycle():
+    """回归 I1：环下游节点（c→a，a↔b）应报「前置被拦截」，不是「循环依赖」。"""
+    plugins = {
+        "a": _plugin("a", deps={"b": ">=1"}),
+        "b": _plugin("b", deps={"a": ">=1"}),
+        "c": _plugin("c", deps={"a": ">=1"}),
+    }
+    reasons = evaluate(plugins)
+    assert "循环依赖" in reasons["a"]
+    assert "循环依赖" in reasons["b"]
+    assert reasons["c"] == "前置 a 被拦截"
+
+
+def test_evaluate_cycle_description_stays_inside_cycle():
+    """回归 C2：环描述不能走到环外节点（曾拼出 x → x）。"""
+    plugins = {
+        "a": _plugin("a", deps={"x": ">=1", "b": ">=1"}),
+        "b": _plugin("b", deps={"a": ">=1"}),
+        "x": _plugin("x"),
+    }
+    reasons = evaluate(plugins)
+    # 描述里必须同时出现 a 与 b，且不能出现环外的 x
+    desc = reasons["a"].removeprefix("循环依赖: ")
+    assert "a" in desc and "b" in desc
+    assert "x" not in desc
+
+
 # ── 拓扑序 ────────────────────────────────────────────
 
 
@@ -244,3 +302,68 @@ def test_plugin_deps_reason_not_persisted_in_discovery_cache():
     restored = PluginManager._plugin_info_from_cached(data)
     assert restored is not None
     assert restored.plugin_deps_reason == ""
+
+
+# ── PluginManager 集成（不初始化，直接构造实例） ──────────
+
+
+def _bare_manager(plugins: dict):
+    """构造一个只填了 _plugins 的 PluginManager（不扫盘、不读 Settings）。"""
+    from pathlib import Path
+
+    from app.plugins.managers.plugin_manager import PluginManager
+
+    pm = PluginManager.__new__(PluginManager)
+    pm._plugins = plugins
+    pm._disabled_components_cache = None
+    pm._initialized = True
+    pm._app_data_dir = Path(".")
+    return pm
+
+
+def test_iter_load_order_matches_insertion_order_without_deps():
+    """回归保护（文档 §8）：无依赖时 iter_load_order 与 _plugins 插入序逐项一致。"""
+    plugins = {
+        "zeta": PluginInfo(name="zeta", manifest={}, path=__import__("pathlib").Path(".")),
+        "alpha": PluginInfo(name="alpha", manifest={}, path=__import__("pathlib").Path(".")),
+        "mid": PluginInfo(name="mid", manifest={}, path=__import__("pathlib").Path(".")),
+    }
+    pm = _bare_manager(plugins)
+    assert [p.name for p in pm.iter_load_order()] == ["zeta", "alpha", "mid"]
+
+
+def test_iter_load_order_puts_dependency_first():
+    plugins = {
+        "app-plugin": PluginInfo(
+            name="app-plugin",
+            manifest={"dependencies": {"plugins": {"base": ">=1"}}},
+            path=__import__("pathlib").Path("."),
+        ),
+        "base": PluginInfo(name="base", manifest={"version": "1.0.0"}, path=__import__("pathlib").Path(".")),
+    }
+    pm = _bare_manager(plugins)
+    assert [p.name for p in pm.iter_load_order()] == ["base", "app-plugin"]
+
+
+def test_gate_recomputes_after_disable(monkeypatch):
+    """回归 I3：禁用前置后，依赖方的 plugin_deps_reason 必须立刻更新。"""
+    from pathlib import Path
+
+    plugins = {
+        "app-plugin": PluginInfo(
+            name="app-plugin",
+            manifest={"dependencies": {"plugins": {"base": ">=1"}}},
+            path=Path("."),
+        ),
+        "base": PluginInfo(name="base", manifest={"version": "1.0.0"}, path=Path(".")),
+    }
+    pm = _bare_manager(plugins)
+    disabled: set[str] = set()
+    monkeypatch.setattr(pm, "_get_disabled_set", lambda: set(disabled))
+
+    pm._apply_plugin_deps_gate(pm._plugins)
+    assert plugins["app-plugin"].plugin_deps_reason == ""
+
+    disabled.add("base")
+    pm._apply_plugin_deps_gate(pm._plugins)
+    assert plugins["app-plugin"].plugin_deps_reason == "前置 base 已禁用"

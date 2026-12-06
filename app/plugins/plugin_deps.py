@@ -16,7 +16,7 @@ from __future__ import annotations
 import heapq
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Set
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 from loguru import logger
 
@@ -47,17 +47,21 @@ class PluginDep:
 class _ParsedConstraint:
     """解析后的约束：lower <= v < upper。"""
 
-    lower: tuple = (0, 0, 0)
+    lower: Tuple[int, int, int] = (0, 0, 0)
     lower_inclusive: bool = True
-    upper: Optional[tuple] = None
+    upper: Optional[Tuple[int, int, int]] = None
     upper_inclusive: bool = False
+    # 任意版本（"*" / ""）：不看目标版本号。单独标记而非靠 lower=(0,0,0) 推断——
+    # 目标版本号不可解析（如 "1.2.3.4"、"2024.1"）时也要放行，否则「只要在场」
+    # 的最宽松声明会变成最严拦截。
+    any_version: bool = False
 
 
 def _parse_constraint(raw: str) -> Optional[_ParsedConstraint]:
     """解析约束串；非法返回 None（调用方按拒载处理）。"""
     text = (raw or "").strip()
     if not text or text == "*":
-        return _ParsedConstraint()
+        return _ParsedConstraint(any_version=True)
     m = _CONSTRAINT_RE.match(text)
     if not m:
         return None
@@ -84,10 +88,12 @@ def _parse_constraint(raw: str) -> Optional[_ParsedConstraint]:
 
 
 def satisfies(version: str, constraint: str) -> bool:
-    """版本是否满足约束。版本或约束任一解析失败 → False（调用方区分原因）。"""
+    """版本是否满足约束。约束非法 → False；任意版本约束恒 True。"""
     parsed = _parse_constraint(constraint)
     if parsed is None:
         return False
+    if parsed.any_version:
+        return True
     ver = parse_semver(version)
     if ver is None:
         return False
@@ -148,7 +154,9 @@ def normalize_declared(manifest: Mapping[str, Any], self_name: str) -> Dict[str,
             continue
         out[name] = dep
         if len(out) >= MAX_DECLARED:
-            logger.warning(f"[PluginDeps] {self_name} 前置声明超过 {MAX_DECLARED} 条，已截断")
+            # 恰好 MAX_DECLARED 条时不能说「超过并已截断」——只有在还有剩余条目时才截断
+            if len(raw) > len(out):
+                logger.warning(f"[PluginDeps] {self_name} 前置声明超过 {MAX_DECLARED} 条，已截断")
             break
     return out
 
@@ -243,11 +251,15 @@ def evaluate(
             if indeg[child] == 0:
                 queue.append(child)
     if seen < len(alive):
-        cyclic = [n for n in alive if indeg[n] > 0]
-        chain = _describe_cycle(cyclic[0], declared, alive_set)
+        # 剩余 indeg>0 的节点 = 环上节点 + 环下游节点（下游因依赖环而永不归零）。
+        # 必须区分：下游的真实原因应是「前置 X 被拦截」，交给第 3 步传播，
+        # 否则文案会把它误报成「循环依赖」。
+        remaining = [n for n in alive if indeg[n] > 0]
+        cyclic = _find_cycle_members(remaining, declared)
         for n in cyclic:
+            chain = _describe_cycle(n, declared, cyclic)
             reasons[n] = f"循环依赖: {chain}"
-        logger.warning(f"[PluginDeps] 检测到循环依赖，已拦截 {len(cyclic)} 个插件: {chain}")
+        logger.warning(f"[PluginDeps] 检测到循环依赖，已拦截 {len(cyclic)} 个插件: {sorted(cyclic)}")
 
     # 3) 传播：被拦插件的依赖方也拦，迭代到不动点
     changed = True
@@ -264,17 +276,49 @@ def evaluate(
     return reasons
 
 
-def _describe_cycle(start: str, declared: Mapping[str, Dict[str, PluginDep]], alive: Set[str]) -> str:
-    """从 start 沿依赖走一圈，拼出 ``A → B → A`` 便于定位。"""
+def _find_cycle_members(candidates: Iterable[str], declared: Mapping[str, Dict[str, PluginDep]]) -> Set[str]:
+    """从拓扑剩余节点中筛出真正在环上的节点（排除环下游）。
+
+    判据：沿依赖边走，能回到自身的节点才在环上。环下游节点（依赖环但不在环内）
+    走到底会停在环入口而回不到自身。
+    """
+    cand = set(candidates)
+    members: Set[str] = set()
+    for start in cand:
+        seen: Set[str] = set()
+        stack = [start]
+        while stack:
+            cur = stack.pop()
+            for dep in declared.get(cur, {}).values():
+                if dep.name not in cand:
+                    continue
+                if dep.name == start:
+                    members.add(start)
+                    stack.clear()
+                    break
+                if dep.name not in seen:
+                    seen.add(dep.name)
+                    stack.append(dep.name)
+            if start in members:
+                break
+    return members
+
+
+def _describe_cycle(start: str, declared: Mapping[str, Dict[str, PluginDep]], cyclic: Iterable[str]) -> str:
+    """从 start 沿依赖走一圈，拼出 ``A → B → A`` 便于定位。
+
+    只在 ``cyclic``（真环成员）内走：走环外节点会拼出 ``x → x`` 这类误导描述。
+    """
+    inside = set(cyclic)
     path: List[str] = []
     seen: Dict[str, int] = {}
     cur = start
-    while cur not in seen and len(path) < MAX_DECLARED + 1:
+    while cur not in seen and len(path) <= len(inside):
         seen[cur] = len(path)
         path.append(cur)
         nxt = ""
         for dep in declared.get(cur, {}).values():
-            if dep.name in alive:
+            if dep.name in inside:
                 nxt = dep.name
                 break
         if not nxt:

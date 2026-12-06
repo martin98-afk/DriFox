@@ -510,6 +510,9 @@ class PluginManager:
         if self._safe_mode:
             logger.warning("[PluginManager] 安全模式：仅加载系统插件（跳过 Claude/用户插件）")
             self._discover_system_plugins()
+            # 安全模式同样要过前置门禁：约定上 system-* 之间不互相声明依赖，
+            # 但一旦约定被打破，缺前置的插件不该在安全模式下静默加载。
+            self._apply_plugin_deps_gate(self._plugins)
             _mark_mcp_deps_ready()
             logger.info(f"[PluginManager] Safe mode loaded {len(self._plugins)} system plugins")
             self._initialized = True
@@ -1451,6 +1454,9 @@ class PluginManager:
             self.invalidate_capability_declared(name)
             logger.info(f"[PluginManager] Enabled plugin: {name}")
             state_changed = True
+            # 启用后依赖关系可见性变化：依赖它的插件可能从「被拦截」恢复，
+            # 不重算会一直挂着旧的 plugin_deps_reason 直到下次 rescan
+            self._apply_plugin_deps_gate(self._plugins)
         # 联动加载全部组件（与禁用路径对称）：只补 UI + 工具会让 providers /
         # model_adapters / lsp / hooks 在「禁用→启用」后不再生效，直到重启。
         # 🔴 历史 bug 防回归：严禁只补 UI 单组件，必须全组件口径。
@@ -1506,6 +1512,8 @@ class PluginManager:
             self.invalidate_capability_declared(name)
             logger.info(f"[PluginManager] Disabled plugin: {name}")
             state_changed = True
+            # 禁用后依赖它的插件必须立刻被拦（否则会带着缺失的前置继续跑）
+            self._apply_plugin_deps_gate(self._plugins)
         # 联动卸载全部组件（不只是 UI/tools）：禁用语义 = 该插件的一切都不再生效。
         # 历史实现只清 UI + tools + 贡献项，providers / model_adapters / storages /
         # serializers / gateways / lsp / hooks / agents / commands 全部留在注册表里
@@ -1817,7 +1825,14 @@ class PluginManager:
         """
         discovered = []
         if base_dir.is_dir():
-            for directory in base_dir.iterdir():
+            # 显式排序：_plugins 插入序决定 iter_load_order 的同层顺序，
+            # 依赖 iterdir 的返回序（NTFS 恰好字典序，其他 FS 不保证）会让
+            # 「无依赖时加载顺序不变」变成文件系统巧合而非契约。
+            try:
+                entries = sorted(base_dir.iterdir())
+            except OSError:
+                entries = []
+            for directory in entries:
                 if directory.name.startswith((".", "_")):
                     continue
                 plugin = self._scan_one_plugin_dir(directory, plugin_type, activate=False)

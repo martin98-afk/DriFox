@@ -10,13 +10,34 @@
 
 from __future__ import annotations
 
+import importlib.util
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 PLUGIN_MARKETPLACE = ROOT / "plugins" / "plugin-marketplace"
-if str(PLUGIN_MARKETPLACE) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_MARKETPLACE))
+UI_DIR = PLUGIN_MARKETPLACE / "ui"
+
+# ⚠ 不能用 `sys.path.insert(PLUGIN_MARKETPLACE)` + `from ui.installer import ...`：
+# 多个插件都有顶层 `ui` 包，pytest 收集期谁先 import 谁占住 sys.modules["ui"]，
+# 本测试会随执行顺序（-k 过滤、随机序）时通时挂。改为按唯一包名加载。
+_PKG = "_marketplace_ui_under_test"
+
+
+def _load_installer():
+    """按唯一包名加载 plugin-marketplace 的 ui 包，返回 installer 模块。"""
+    mod_name = f"{_PKG}.installer"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    if _PKG not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            _PKG, UI_DIR / "__init__.py", submodule_search_locations=[str(UI_DIR)]
+        )
+        assert spec is not None and spec.loader is not None
+        pkg = importlib.util.module_from_spec(spec)
+        sys.modules[_PKG] = pkg
+        spec.loader.exec_module(pkg)
+    return importlib.import_module(mod_name)
 
 
 def _meta(name: str, version: str = "1.0.0", deps=None) -> dict:
@@ -71,7 +92,7 @@ class _FakeInstaller:
 
 def _bind(monkeypatch):
     """把 PluginInstaller 的编排方法挂到假对象上（不构造真实实例）。"""
-    from ui.installer import PluginInstaller
+    PluginInstaller = _load_installer().PluginInstaller
 
     for attr in ("resolve_plugin_deps", "install_with_dependencies", "_default_find_meta"):
         fn = getattr(PluginInstaller, attr)

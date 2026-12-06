@@ -510,12 +510,15 @@ def _uninstall_impl(tool_ctx, **kwargs):
                     "也可让用户在插件市场手动卸载。"
                 ),
             )
-        ok = inst.uninstall(name)
+        ok = inst.uninstall(name, force=bool(kwargs.get("force")))
     except Exception as e:
         logger.warning(f"[MarketplaceTool] 卸载 {name} 失败: {e}")
         return ToolResult(False, error=f"卸载 {name} 失败: {e}")
 
     if not ok:
+        # 依赖方拦截：last_error 已写明被谁依赖，直接透传比「目录删除不完整」准确
+        if "依赖" in (inst.last_error or ""):
+            return ToolResult(False, error=inst.last_error)
         return ToolResult(False, error=f"卸载 {name} 失败：目录删除不完整，请重启后重试或让用户在插件市场处理")
     return ToolResult(
         True,
@@ -613,12 +616,15 @@ def _set_enabled_impl(tool_ctx, **kwargs):
                         "已中止禁用。请稍后重试，或让用户在插件市场手动禁用。"
                     ),
                 )
-            ok = inst.disable(name)
+            ok = inst.disable(name, force=bool(kwargs.get("force")))
     except Exception as e:
         logger.warning(f"[MarketplaceTool] 启停 {name} 失败: {e}")
         return ToolResult(False, error=f"{'启用' if enabled else '禁用'} {name} 失败: {e}")
 
     if not ok:
+        # 依赖方拦截：last_error 已写明被谁依赖，直接透传比「详见日志」有用
+        if not enabled and "依赖" in (inst.last_error or ""):
+            return ToolResult(False, error=inst.last_error)
         return ToolResult(False, error=f"{'启用' if enabled else '禁用'} {name} 失败（详见日志）")
     if enabled:
         # 用户插件 enable 内部已精准重载；内置插件走配置启用，不触发重载，这里补一次
@@ -835,11 +841,18 @@ _UNINSTALL_SCHEMA = {
     "function": {
         "name": "marketplace_uninstall",
         "description": (
-            "卸载用户插件（删目录，plugin_data 保留）。系统/内置插件只能禁用。破坏性操作，需用户确认。"
+            "卸载用户插件（删目录，plugin_data 保留）。系统/内置插件只能禁用。"
+            "被其他启用中插件依赖时默认拒绝，需 force=true 才放行。破坏性操作，需用户确认。"
         ),
         "parameters": {
             "type": "object",
-            "properties": {"plugin": _COMMON_PLUGIN_PARAM},
+            "properties": {
+                "plugin": _COMMON_PLUGIN_PARAM,
+                "force": {
+                    "type": "boolean",
+                    "description": "true=忽略依赖方检查强制卸载（仅在用户明确确认后使用）",
+                },
+            },
             "required": ["plugin"],
         },
     },
@@ -865,13 +878,18 @@ _SET_ENABLED_SCHEMA = {
     "function": {
         "name": "marketplace_set_enabled",
         "description": (
-            "启用/禁用已安装插件（用户插件移目录，内置插件写配置）。核心插件拒绝禁用。破坏性操作，需用户确认。"
+            "启用/禁用已安装插件（用户插件移目录，内置插件写配置）。核心插件拒绝禁用。"
+            "被其他启用中插件依赖时默认拒绝禁用，需 force=true 才放行。破坏性操作，需用户确认。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "plugin": _COMMON_PLUGIN_PARAM,
                 "enabled": {"type": "boolean", "description": "true=启用，false=禁用"},
+                "force": {
+                    "type": "boolean",
+                    "description": "enabled=false 时忽略依赖方检查强制禁用（仅在用户明确确认后使用）",
+                },
             },
             "required": ["plugin", "enabled"],
         },
@@ -897,7 +915,8 @@ def _preview_plugin(tool_args: dict, verb: str) -> str:
 
 def _preview_set_enabled(tool_args: dict) -> str:
     verb = "启用" if tool_args.get("enabled") else "禁用"
-    return f"{verb}插件 {tool_args.get('plugin', '')}"
+    suffix = "（强制，忽略依赖方）" if tool_args.get("force") and not tool_args.get("enabled") else ""
+    return f"{verb}插件 {tool_args.get('plugin', '')}{suffix}"
 
 
 def _preview_detail(tool_args: dict) -> str:
@@ -965,7 +984,7 @@ def register(registry):
         cn_name="卸载插件",
         group=_GROUP,
         description="卸载已安装插件",
-        preview=lambda a: _preview_plugin(a, "卸载"),
+        preview=lambda a: _preview_plugin(a, "卸载") + ("（强制，忽略依赖方）" if a.get("force") else ""),
         summarize=make_summarize_from_preview(lambda a: _preview_plugin(a, "卸载")),
     )
     registry.register(

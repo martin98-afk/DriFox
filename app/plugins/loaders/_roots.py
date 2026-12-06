@@ -104,7 +104,9 @@ def _ordered_plugin_dirs(plugin_root: Path) -> List[Path]:
         if not pm.is_initialized():
             return entries
         rank = {p.name: i for i, p in enumerate(pm.iter_load_order())}
-    except Exception:
+    except Exception as e:
+        # 拓扑序不可用时静默退回字典序会让加载顺序无痕改变，留一条 debug 便于定位
+        logger.debug(f"[Loaders] 拓扑序不可用，退回字典序: {e}")
         return entries
     if not rank:
         return entries
