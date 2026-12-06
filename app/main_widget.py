@@ -5881,12 +5881,35 @@ class OpenAIChatToolWindow(ToolWindow):
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[_apply_model_selection_to_window] 应用模型选择失败: {e}")
 
+    def _team_model_for_profile(self, profile_id: str) -> str:
+        """通过 system-subagent 能力池读取团队成员的模型档案。"""
+        profile_id = str(profile_id or "").strip().lower()
+        if not profile_id:
+            return ""
+        try:
+            from app.plugins.capabilities.resolve import caps_for
+            from app.plugins.contracts.subagent import MODEL_TIERS, normalize_model_profiles
+
+            read = caps_for("plugin.config.read", plugin="system-subagent", surface="ui")
+            if not callable(read):
+                return ""
+            if not read("tiered_models", False):
+                return ""
+            raw = read("model_profiles", "")
+            legacy = {tier: read(f"model_{tier}", "") for tier in MODEL_TIERS}
+            profile = next((item for item in normalize_model_profiles(raw, legacy) if item["id"] == profile_id), None)
+            return str(profile.get("model") or "").strip() if profile else ""
+        except Exception as exc:  # noqa: BLE001 - 档案不可用时回退发起窗口模型
+            logger.debug(f"[team] 模型档案解析失败 profile={profile_id}: {exc}")
+            return ""
+
     def _spawn_team_member_window(
         self,
         agent_name: str,
         run_id: str = "",
         team_label: str = "",
         team_name: str = "",
+        model_profile: str = "",
         initial_session_delay_ms: int = 0,
         is_leader: bool = False,
     ) -> Optional["OpenAIChatToolWindow"]:
@@ -5965,12 +5988,26 @@ class OpenAIChatToolWindow(ToolWindow):
             # 此处确保标记一定就位，供 SessionStart hook / Tab 分组使用）
             win._team_agent_name = agent_name
             win._team_name = team_name
+            win._team_model_profile = model_profile
             # 复用现有 run_id（不 start_team_run，避免新成员分组漂移）
             win._team_run_id = team_run_id
             # 🆕 团队构建模型继承：成员窗口默认使用「发起构建的标签页」当前
             # 选中的模型（_apply_model_selection_to_window 内部处理配置视图
             # 复制 + 按钮刷新；异步 _load_model_configs 不会覆盖）。
-            self._apply_model_selection_to_window(win)
+            profile_model = self._team_model_for_profile(model_profile)
+            if profile_model:
+                profile_config = self._resolve_model_config_by_query(profile_model, show_error=False)
+                if profile_config:
+                    self._apply_model_selection_to_window(
+                        win,
+                        str(profile_config.get("模型名称") or ""),
+                        str(profile_config.get("display_name") or profile_config.get("provider_name") or ""),
+                        str(profile_config.get("config_id") or ""),
+                    )
+                else:
+                    self._apply_model_selection_to_window(win)
+            else:
+                self._apply_model_selection_to_window(win)
             # 🛡️ M1：把 run_id / team_label 透传到 join_team——**仅当调用方
             # 显式传参（非空）时才追加到 kwargs**，避免老路径（如测试 mock
             # 严格断言）收到意外 kwargs。
@@ -5984,6 +6021,8 @@ class OpenAIChatToolWindow(ToolWindow):
                 join_kwargs["run_id"] = team_run_id
             if team_label:
                 join_kwargs["team_label"] = team_label
+            if model_profile:
+                join_kwargs["model_profile"] = model_profile
             tm_mgr.join_team(**join_kwargs)
             # team_manage(create) 路径：leader 由该新窗口担任，join 后立即回写
             # 顶层 leader_window_id（remove/群发的 leader 门禁据此判定）。
@@ -6061,7 +6100,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def _spawn_team_members(
         self,
-        agent_names: List[str],
+        agent_names: List,
         run_id: str = "",
         team_label: str = "",
         team_name: str = "",
@@ -6111,7 +6150,15 @@ class OpenAIChatToolWindow(ToolWindow):
             # 不变；后续窗依次 50/100/150ms 错峰，事件循环得以穿插处理绘制/输入。
             # 仅「创建团队」路径改这一支，「新建任务」/ 单窗会话入口不动。
             _leader_assigned = False
-            for idx, agent_name in enumerate(agent_names):
+            for idx, agent_entry in enumerate(agent_names):
+                agent_name = str(
+                    agent_entry.get("agent_name", "") if isinstance(agent_entry, dict) else agent_entry
+                ).strip()
+                if not agent_name:
+                    continue
+                model_profile = str(
+                    agent_entry.get("model_profile", "") if isinstance(agent_entry, dict) else ""
+                ).strip().lower()
                 _initial_session_delay_ms = idx * self._TEAM_NEW_TASK_STAGGER_MS
                 # leader 只认第一个匹配角色（create 路径清单里 leader 恒在首位）
                 _is_leader = bool(leader_agent) and not _leader_assigned and agent_name == leader_agent
@@ -6126,6 +6173,7 @@ class OpenAIChatToolWindow(ToolWindow):
                     run_id=run_id,
                     team_label=team_label,
                     team_name=team_name,
+                    model_profile=model_profile,
                     initial_session_delay_ms=_initial_session_delay_ms,
                     is_leader=_is_leader,
                 )
@@ -9843,7 +9891,7 @@ class OpenAIChatToolWindow(ToolWindow):
             for rec in snapshot_members:
                 agent = rec["agent_name"]
                 if rec.get("window_id"):
-                    window_plan.append((agent, rec["window_id"]))
+                    window_plan.append((agent, rec["window_id"], rec.get("model_profile", "")))
                     _wid_agents.add(agent)
             _plain_seen: set = set()
             for rec in snapshot_members:
@@ -9854,9 +9902,9 @@ class OpenAIChatToolWindow(ToolWindow):
                     continue
                 if agent not in _plain_seen:
                     _plain_seen.add(agent)
-                    window_plan.append((agent, ""))
+                    window_plan.append((agent, "", ""))
         else:
-            window_plan = [(agent, "") for agent in by_agent]
+            window_plan = [(agent, "", "") for agent in by_agent]
 
         restored_count = 0
         restored_windows = []
@@ -9878,7 +9926,7 @@ class OpenAIChatToolWindow(ToolWindow):
         try:
             _probe_index: Dict[str, int] = {}
             _plan_sids: List[str] = []
-            for _p_agent, _p_wid in window_plan:
+            for _p_agent, _p_wid, _p_profile in window_plan:
                 _p_idx = _probe_index.get(_p_agent, 0)
                 _probe_index[_p_agent] = _p_idx + 1
                 _p_sessions = sessions_by_agent.get(_p_agent, [])
@@ -9898,7 +9946,7 @@ class OpenAIChatToolWindow(ToolWindow):
         if _tmw is not None:
             _tmw._tab_panel.begin_batch_add()
         try:
-            for agent_name, _snap_wid in window_plan:
+            for agent_name, _snap_wid, model_profile in window_plan:
                 idx = _agent_window_index.get(agent_name, 0)
                 _agent_window_index[agent_name] = idx + 1
                 agent_sessions = sessions_by_agent.get(agent_name, [])
@@ -9947,6 +9995,7 @@ class OpenAIChatToolWindow(ToolWindow):
                     win._team_agent_name = agent_name
                     win._team_name = team_display_name
                     win._team_run_id = new_run_id
+                    win._team_model_profile = model_profile
                     # 🛡️ M1：恢复路径也补回团队归属——run_id 沿用局部变量
                     # new_run_id（用户期望恢复后归属原 run_id），team_label
                     # 沿用 team_display_name（恢复窗口与原团队同名）。
@@ -9955,6 +10004,7 @@ class OpenAIChatToolWindow(ToolWindow):
                         agent_name=agent_name,
                         run_id=new_run_id,
                         team_label=team_display_name,
+                        model_profile=model_profile,
                     )
                     restored_windows.append(win)
                     restored_count += 1
@@ -9973,7 +10023,16 @@ class OpenAIChatToolWindow(ToolWindow):
         # 在 join_team 写入 + 重建确认）。
         try:
             tm_mgr.rebuild_team_members_snapshot(
-                [(w._window_id, w._team_agent_name, new_run_id, team_display_name) for w in restored_windows]
+                [
+                    (
+                        w._window_id,
+                        w._team_agent_name,
+                        new_run_id,
+                        team_display_name,
+                        getattr(w, "_team_model_profile", ""),
+                    )
+                    for w in restored_windows
+                ]
             )
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[_on_team_restore_requested] 重建成员快照失败: {e}")
@@ -24965,12 +25024,25 @@ class OpenAIChatToolWindow(ToolWindow):
         窗口担任（开窗后回写 leader_window_id），且整个搭建过程不抢当前
         焦点 tab（调用窗口保持非团队成员）。
         """
-        agents = [str(a) for a in (payload.get("agents") or []) if str(a or "").strip()]
+        agents = []
+        for entry in payload.get("agents") or []:
+            if isinstance(entry, dict):
+                if str(entry.get("agent_name") or "").strip():
+                    agents.append(dict(entry))
+            elif str(entry or "").strip():
+                agents.append(str(entry).strip())
         if not agents:
             return
         am = self.backend.agent_manager if self.backend else None
-        valid = [a for a in agents if am is not None and am.get_agent(a) is not None]
-        dropped = [a for a in agents if a not in valid]
+        valid = [
+            a for a in agents
+            if am is not None and am.get_agent(a.get("agent_name") if isinstance(a, dict) else a) is not None
+        ]
+        dropped = [
+            a.get("agent_name") if isinstance(a, dict) else a
+            for a in agents
+            if a not in valid
+        ]
         if dropped:
             logger.warning(f"[team_spawn] 角色已失效，跳过开窗: {dropped}")
             try:

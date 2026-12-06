@@ -176,6 +176,7 @@ class SubAgentExecutor(QThread):
         task_description: str,
         llm_config: Dict,
         agent_manager: Any,
+        model_profile: str = "",
         tool_executor: Any = None,
         parent_context: str = "",
         is_subagent_call: bool = True,  # 标记是否为被主智能体调用（通过 subagent_para）
@@ -192,6 +193,7 @@ class SubAgentExecutor(QThread):
         self.display_name = agent_name
         self.task_description = task_description
         self.llm_config = llm_config
+        self.model_profile = str(model_profile or "")
         # perf(net): per-task 复用的 API client（None=未建）；任务结束由 run()
         # finally 在本 worker 线程内 close 置 None
         self._api_client = None
@@ -495,6 +497,7 @@ class SubAgentExecutor(QThread):
             "result": self._last_result,
             "error": self._execution_error,
             "model_name": _model,
+            "model_profile": self.model_profile,
             "context_usage": _ctx_display,
             "total_tokens": self._peak_total_tokens,
         }
@@ -597,7 +600,13 @@ class SubAgentExecutor(QThread):
             # Layer 2: 父智能体说明
             messages.append({"role": "system", "content": f"## 父智能体说明\n{sanitized_context}"})
             # Layer 3: 子智能体提示词（作为最后一条 system 消息，权重最高）
-            messages.append({"role": "system", "content": system_prompt})
+            profile_note = (
+                f"\n\n## 模型档案\n当前调度档案 ID：{self.model_profile}。"
+                "该信息只用于说明本次调度，不改变任务目标。"
+                if self.model_profile
+                else ""
+            )
+            messages.append({"role": "system", "content": system_prompt + profile_note})
             # Layer 4: 子任务
             messages.append({"role": "user", "content": f"## 子任务\n{self.task_description}"})
 

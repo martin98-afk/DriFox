@@ -543,6 +543,7 @@ def _team_create(tool_ctx, team_name: str, team_role: str, members) -> ToolResul
                     {
                         "agent_name": _name,
                         "description": str(item.get("description", "") or "").strip(),
+                        "model_profile": str(item.get("model_profile", "") or "").strip().lower(),
                     }
                 )
 
@@ -596,7 +597,7 @@ def _team_create(tool_ctx, team_name: str, team_role: str, members) -> ToolResul
     spawn_note = ""
     queued = 0
     pending_window: list = []
-    spawn_roles = ["leader"] + [a["agent_name"] for a in agents]
+    spawn_roles = ["leader"] + [a if a.get("model_profile") else a["agent_name"] for a in agents]
     try:
         from app.plugins.sdk import caps_for as _cf
 
@@ -818,7 +819,9 @@ def _team_pending_window_snapshot(window_id: str) -> list:
     except Exception:
         return []
 
-def _team_add_member(tool_ctx, agent_name: str, role: str, team_name: str = "") -> ToolResult:
+def _team_add_member(
+    tool_ctx, agent_name: str, role: str, team_name: str = "", model_profile: str = ""
+) -> ToolResult:
     """拉人入队（入队开窗请求语义；成员可拉人，无 leader 限制）
 
     - 不自己 join_team（新成员的 members 写入由开窗路径前置完成，防孤儿记录）
@@ -897,8 +900,11 @@ def _team_add_member(tool_ctx, agent_name: str, role: str, team_name: str = "") 
         # keep_current_active=True：拉人入队同样不抢当前焦点 tab——成员窗口在
         # 后台拉起，调用方（leader 或其他成员）视角停在原会话。与 create 路径
         # 对齐（原先默认 False 会切到新成员 tab）。
+        member_entry = {"agent_name": agent_name, "description": str(role or "").strip()}
+        if model_profile:
+            member_entry["model_profile"] = str(model_profile).strip().lower()
         receipt = facade["spawn_members"](
-            [{"agent_name": agent_name, "description": str(role or "").strip()}],
+            [member_entry],
             run_id,
             team_label,
             keep_current_active=True,
@@ -1059,12 +1065,14 @@ _TEAM_MANAGE_SCHEMA = {
                         "properties": {
                             "agent_name": {"type": "string", "description": "角色名（系统中存在的子代理名）"},
                             "description": {"type": "string", "description": "该角色在团队中的职责描述"},
+                            "model_profile": {"type": "string", "description": "可选模型档案 ID，例如 coding 或 frontend"},
                         },
                         "required": ["agent_name"],
                     },
                 },
                 "agent_name": {"type": "string", "description": "action=add/remove 必填：角色名（系统中存在的子代理名）"},
                 "role": {"type": "string", "description": "action=add 必填：本次分工，用于权限推导与上下文注入"},
+                "model_profile": {"type": "string", "description": "action=add 可选：新成员使用的模型档案 ID"},
             },
             "required": ["action"],
         },
@@ -1119,7 +1127,13 @@ def _team_manage_impl(tool_ctx, **kwargs):
     if action == "create":
         return _team_create(tool_ctx, kwargs.get("team_name", ""), kwargs.get("team_role", ""), kwargs.get("members"))
     if action == "add":
-        return _team_add_member(tool_ctx, kwargs.get("agent_name", ""), kwargs.get("role", ""), kwargs.get("team_name", ""))
+        return _team_add_member(
+            tool_ctx,
+            kwargs.get("agent_name", ""),
+            kwargs.get("role", ""),
+            kwargs.get("team_name", ""),
+            kwargs.get("model_profile", ""),
+        )
     if action == "remove":
         return _team_remove_member(tool_ctx, kwargs.get("agent_name", ""), kwargs.get("team_name", ""))
     if action == "leave":

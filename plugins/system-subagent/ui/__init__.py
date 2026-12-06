@@ -17,6 +17,7 @@ from loguru import logger
 
 from .history_loader import load_history_items
 from .host import SubAgentHost
+from .model_profiles_card import ModelProfilesCard
 from .run_bridge import PANEL_ID, SubAgentRunBridge
 from .run_panel import SubAgentRunPanel
 from .session_card import SubAgentSessionCard
@@ -76,6 +77,18 @@ def register_ui(registry) -> None:
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[system-subagent] 运行面板桥接启动失败: {e}")
         _bridge = None
+    try:
+        registry.register_settings_card(
+            _PLUGIN_NAME,
+            "model_profiles",
+            "模型档案",
+            ModelProfilesCard,
+            section="plugins",
+            priority=30,
+            metadata={"description": "管理子代理和团队成员使用的模型档案"},
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[system-subagent] 模型档案设置卡注册失败: {e}")
     try:
         from .command_handler import register_commands
 

@@ -46,7 +46,7 @@ _SUBAGENT_STATUS_SCHEMA = {
 
 def dispatch_task(
     tool_ctx, agent: str = "build", task: str = "", *, context: str = "", share_context: bool = False,
-    model: str = "", model_tier: str = "",
+    model: str = "", model_tier: str = "", model_profile: str = "",
 ) -> ToolResult:
     manager = tool_ctx.get("sub_agent_manager")
     if not manager:
@@ -66,6 +66,7 @@ def dispatch_task(
         task_description=body,
         model=model,
         model_tier=model_tier,
+        model_profile=model_profile,
         parent_context="",
         on_finished=None,
         on_error=None,
@@ -207,6 +208,10 @@ _LAUNCH_SCHEMA = {
                 },
                 "context": {"type": "string", "description": "补充上下文（可选）：路径、结论、约束等。"},
                 "model_tier": model_tier_parameter(),
+                "model_profile": {
+                    "type": "string",
+                    "description": "模型档案 ID，例如内置 top/high/medium/basic 或自定义 coding/frontend。优先于 model_tier 与预设档案。",
+                },
                 "model": {"type": "string", "description": "分级模式下可指定 供应商:模型，外部代理可指定插件模型 ID。"},
                 "share_context": {
                     "type": "boolean",

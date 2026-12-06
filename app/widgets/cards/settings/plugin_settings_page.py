@@ -1109,7 +1109,8 @@ class PluginSettingsPage(QWidget):
         if self._filter == "todo":
             return entry.state in ("missing", "unconfigured")
         if self._filter == "model":
-            return entry.uses_model
+            # 无配置项的插件（如只注册浮动卡的 cron-tasks）筛进来也没东西可看
+            return entry.uses_model and entry.has_config
         return True
 
     def _on_status_changed(self, index: int) -> None:
@@ -1123,7 +1124,7 @@ class PluginSettingsPage(QWidget):
         counts = {
             "configured": configured,
             "todo": todo,
-            "model": sum(1 for e in self._entries if e.uses_model),
+            "model": sum(1 for e in self._entries if e.uses_model and e.has_config),
             "none": total - configured,
             "all": total,
         }

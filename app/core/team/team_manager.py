@@ -484,6 +484,7 @@ class TeamManager:
         team_name: str = DEFAULT_TEAM,
         run_id: str = "",
         team_label: str = "",
+        model_profile: str = "",
     ):
         """窗口加入团队
 
@@ -518,6 +519,8 @@ class TeamManager:
                 member["run_id"] = run_id
             if team_label:
                 member["team_label"] = team_label
+            if model_profile:
+                member["model_profile"] = str(model_profile).strip().lower()
             # 🛡️ F9：capability 自动登记（动态解析，失败静默降级为无快照——
             # get_member_capability 会在无快照时重新动态解析，不破坏老数据）
             try:
@@ -547,6 +550,8 @@ class TeamManager:
                 snap_entry["run_id"] = run_id
             if team_label:
                 snap_entry["team_label"] = team_label
+            if model_profile:
+                snap_entry["model_profile"] = str(model_profile).strip().lower()
             data["team_members"][window_id] = snap_entry
             self._save_team_data(team_name)
         self._mailbox_dir(team_name, window_id).mkdir(parents=True, exist_ok=True)
@@ -918,7 +923,7 @@ class TeamManager:
                     results.append(dict(member))
         return results
 
-    def rebuild_team_members_snapshot(self, entries: List[Tuple[str, str]], team_name: str = DEFAULT_TEAM):
+    def rebuild_team_members_snapshot(self, entries: List[Tuple[str, ...]], team_name: str = DEFAULT_TEAM):
         """重建顶层 team_members 快照（T18：恢复路径专用，窗口数防膨胀）。
 
         恢复窗口每次都是全新 window_id，join 只增不删会累积历史 wid →
@@ -946,6 +951,7 @@ class TeamManager:
                 agent = str(entry[1] or "").strip() if len(entry) >= 2 else ""
                 run_id = str(entry[2]).strip() if len(entry) >= 3 and entry[2] is not None else ""
                 team_label = str(entry[3]).strip() if len(entry) >= 4 and entry[3] is not None else ""
+                model_profile = str(entry[4]).strip() if len(entry) >= 5 and entry[4] is not None else ""
                 if wid and agent:
                     rec = {
                         "agent_name": agent,
@@ -956,6 +962,8 @@ class TeamManager:
                         rec["run_id"] = run_id
                     if team_label:
                         rec["team_label"] = team_label
+                    if model_profile:
+                        rec["model_profile"] = model_profile
                     snapshot[wid] = rec
             data["team_members"] = snapshot
             self._save_team_data(team_name)
@@ -1000,13 +1008,13 @@ class TeamManager:
             records: List[Dict[str, Any]] = []
             seen: set = set()
 
-            def _add(agent_name: str, window_id: str = ""):
+            def _add(agent_name: str, window_id: str = "", model_profile: str = ""):
                 agent_name = str(agent_name or "").strip()
                 window_id = str(window_id or "").strip()
                 key = (agent_name, window_id)
                 if agent_name and key not in seen:
                     seen.add(key)
-                    records.append({"agent_name": agent_name, "window_id": window_id})
+                    records.append({"agent_name": agent_name, "window_id": window_id, "model_profile": model_profile})
 
             # 1. 模板 agents（模板定义的角色优先，无 window_id）。
             #    仅不指定 run_id 时包含（模板无 run 归属，多团队并存时可能
@@ -1029,7 +1037,7 @@ class TeamManager:
                 # rec_run == run_id（或 run_id 为空）时保留
                 if isinstance(value, dict) and value.get("agent_name"):
                     # 新格式：key = window_id，value 含 agent_name
-                    _add(value["agent_name"], key)
+                    _add(value["agent_name"], key, str(value.get("model_profile") or ""))
                 else:
                     # 老格式：key = agent_name，value 无 agent_name 字段
                     _add(key)

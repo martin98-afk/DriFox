@@ -102,6 +102,7 @@ class Agent:
     avatar: Optional[str] = None
 
     model_tier: str = ""
+    model_profile: str = ""
     display_name: str = ""
 
     def is_model_inherit(self) -> bool:
@@ -129,6 +130,7 @@ class Agent:
             steps=data.get("steps"),
             model=data.get("model"),
             model_tier=str(data.get("model_tier") or ""),
+            model_profile=str(data.get("model_profile") or ""),
             display_name=str(data.get("display_name") or ""),
             hidden=data.get("hidden"),
             task_permissions=data.get("task_permissions", {}),
@@ -162,6 +164,8 @@ class Agent:
             result["display_name"] = self.display_name
         if self.model_tier:
             result["model_tier"] = self.model_tier
+        if self.model_profile:
+            result["model_profile"] = self.model_profile
         if self.hidden is True:
             result["hidden"] = True
         if self.task_permissions:

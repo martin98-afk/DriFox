@@ -60,9 +60,10 @@ def parse_team_members_snapshot(snap_raw: str) -> List[Dict]:
             rec = {
                 "agent_name": str(item.get("agent_name") or "").strip(),
                 "window_id": str(item.get("window_id") or "").strip(),
+                "model_profile": str(item.get("model_profile") or "").strip(),
             }
         else:
-            rec = {"agent_name": str(item).strip(), "window_id": ""}
+            rec = {"agent_name": str(item).strip(), "window_id": "", "model_profile": ""}
         if rec["agent_name"] and rec not in out:
             out.append(rec)
     return out

@@ -97,6 +97,7 @@ class SubAgent:
     updated_at: str = ""
 
     model_tier: str = ""
+    model_profile: str = ""
 
     # ── 序列化 ──
 
@@ -111,6 +112,7 @@ class SubAgent:
             "model": self.model,
             "thinking_level": self.thinking_level,
             "model_tier": self.model_tier,
+            "model_profile": self.model_profile,
             "steps": self.steps,
             "permission": self.permission or {},
             "executor": self.executor or {},
@@ -137,6 +139,7 @@ class SubAgent:
             avatar_path=str(data.get("avatar_path") or ""),
             model=str(data.get("model") or ""),
             model_tier=str(data.get("model_tier") or ""),
+            model_profile=str(data.get("model_profile") or ""),
             thinking_level=str(data.get("thinking_level") or ""),
             steps=data.get("steps"),
             permission=data.get("permission") if isinstance(data.get("permission"), dict) else {},
@@ -157,6 +160,7 @@ class SubAgent:
         steps: Optional[int] = None,
         executor: Optional[Dict[str, Any]] = None,
         model_tier: str = "",
+        model_profile: str = "",
     ) -> "SubAgent":
         sid = id or _safe_id(name)
         now = _now_iso()
@@ -171,6 +175,7 @@ class SubAgent:
             steps=steps,
             executor=executor or None,
             model_tier=model_tier,
+            model_profile=model_profile,
             created_at=now,
             updated_at=now,
         )
@@ -188,6 +193,7 @@ class SubAgent:
             "description": self.description or self.name,
             "mode": "subagent",
             "model_tier": self.model_tier,
+            "model_profile": self.model_profile,
             "permission": dict(self.permission or {}),
             "model": self.model or None,
             "steps": self.steps,

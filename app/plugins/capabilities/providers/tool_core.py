@@ -482,12 +482,18 @@ def register(registry) -> None:
                 return {"submitted": False, "error": "无法定位调用方窗口（window_id 缺失）"}
             if not run_id:
                 return {"submitted": False, "error": "run_id 必填（防团队框漂移）"}
-            names = [a if isinstance(a, str) else (a or {}).get("agent_name", "") for a in (agents or [])]
-            names = [n for n in names if n]
-            if not names:
+            entries = []
+            for entry in agents or []:
+                if isinstance(entry, dict):
+                    name = str(entry.get("agent_name") or "").strip()
+                    if name:
+                        entries.append(dict(entry))
+                elif str(entry or "").strip():
+                    entries.append(str(entry).strip())
+            if not entries:
                 return {"submitted": False, "error": "agents 为空，无成员可开窗"}
             payload = {
-                "agents": names,
+                "agents": entries,
                 "run_id": run_id,
                 "team_label": team_label,
                 "team_name": team_name,
@@ -502,8 +508,10 @@ def register(registry) -> None:
             if submit_immediate(target, "team_spawn", payload):
                 return {
                     "submitted": True,
-                    "queued": len(names),
-                    "pending_window": list(names),
+                    "queued": len(entries),
+                    "pending_window": [
+                        entry.get("agent_name") if isinstance(entry, dict) else entry for entry in entries
+                    ],
                     "note": "窗口正在实时创建，请用 team_manage(action=list) 确认目标已登记后派单",
                 }
             queue = get_action_queue()
@@ -517,8 +525,10 @@ def register(registry) -> None:
             ]
             return {
                 "submitted": True,
-                "queued": len(names),
-                "pending_window": [a for sub in pending for a in sub],
+                "queued": len(entries),
+                "pending_window": [
+                    a.get("agent_name") if isinstance(a, dict) else a for sub in pending for a in sub
+                ],
                 "note": "成员窗口在本轮对话结束后拉起。请在下一轮用 team_manage(action=list) 确认目标已登记后派单",
             }
 
