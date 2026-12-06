@@ -45,7 +45,7 @@ from qfluentwidgets import (
 
 from loguru import logger
 
-from app.plugins.capabilities.catalog import CATALOG
+from app.plugins.capabilities.catalog import CATALOG, expand
 from app.plugins.contracts.plugin_display import plugin_display_name
 from app.plugins.kernel import COMPONENT_ORDER
 from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
@@ -56,7 +56,12 @@ from app.widgets.cards.settings.plugin_components_card import _component_display
 
 _SEARCH_DEBOUNCE_MS = 180
 _LIST_WIDTH = 252
-_STATUS_FILTERS = {"configured": "有配置", "todo": "待配置", "none": "无配置", "all": "全部"}
+_STATUS_FILTERS = {"configured": "有配置", "todo": "待配置", "model": "涉及模型", "none": "无配置", "all": "全部"}
+# 「涉及模型」判定：声明这些能力即视为运行期会取用大模型。
+# model.metadata / model.schema 只是读元数据与工具 schema，不消耗 token，不计入。
+_MODEL_USE_CAPS = frozenset(
+    {"model.config", "model.config_for", "model.complete", "model.set", "provider.list", "model.enumerate"}
+)
 # 类型下拉最多直接可见的档位数，超出滚动（默认 -1 会按屏幕高度撑满）
 _TYPE_COMBO_MAX_VISIBLE_ITEMS = 10
 _STATE_RANK = {"missing": 0, "unconfigured": 1, "ok": 2, "none": 3}
@@ -76,6 +81,8 @@ class PluginEntry:
     # 插件通过 register_settings_card 注册的自定义设置卡（非 config_schema 自动卡）。
     # 它们比自动表单更贴合插件语义（如 git-panel 的多行提示词编辑器），详情页优先渲染。
     custom_cards: List[Any] = field(default_factory=list)
+    # 运行期是否取用大模型（按 manifest capabilities 推断，见 _MODEL_USE_CAPS）
+    uses_model: bool = False
 
     @property
     def has_config(self) -> bool:
@@ -962,7 +969,7 @@ class PluginSettingsPage(QWidget):
 
     @staticmethod
     def _signature(entries: List[PluginEntry]) -> tuple:
-        return tuple((e.info.name, e.enabled, e.state, len(e.components)) for e in entries)
+        return tuple((e.info.name, e.enabled, e.state, len(e.components), e.uses_model) for e in entries)
 
     def _collect_entries(self) -> List[PluginEntry]:
         try:
@@ -993,6 +1000,8 @@ class PluginSettingsPage(QWidget):
             schema = PluginConfigRegistry.get_instance().get(p.name)
             state, missing = evaluate_config_status(p.name) if schema is not None else ("none", [])
             comps = sorted(k for k, v in (p.components or {}).items() if v)
+            # expand 展开通配（`model.*` / `*`），否则通配声明会被字符串比对漏掉
+            caps = expand(p.manifest.get("capabilities") or [])
             entries.append(
                 PluginEntry(
                     info=p,
@@ -1002,6 +1011,7 @@ class PluginSettingsPage(QWidget):
                     has_schema=schema is not None,
                     components=comps,
                     custom_cards=list(custom_map.get(p.name, [])),
+                    uses_model=bool(caps & _MODEL_USE_CAPS),
                 )
             )
         entries.sort(key=lambda e: (_STATE_RANK.get(e.state, 3), not e.info.is_system, e.info.name.lower()))
@@ -1098,6 +1108,8 @@ class PluginSettingsPage(QWidget):
             return not entry.has_config
         if self._filter == "todo":
             return entry.state in ("missing", "unconfigured")
+        if self._filter == "model":
+            return entry.uses_model
         return True
 
     def _on_status_changed(self, index: int) -> None:
@@ -1108,7 +1120,13 @@ class PluginSettingsPage(QWidget):
         total = len(self._entries)
         todo = sum(1 for e in self._entries if e.state in ("missing", "unconfigured"))
         configured = sum(1 for e in self._entries if e.has_config)
-        counts = {"configured": configured, "todo": todo, "none": total - configured, "all": total}
+        counts = {
+            "configured": configured,
+            "todo": todo,
+            "model": sum(1 for e in self._entries if e.uses_model),
+            "none": total - configured,
+            "all": total,
+        }
         for index, (key, title) in enumerate(_STATUS_FILTERS.items()):
             self._status_combo.setItemText(index, f"{title} {counts[key]}")
         self._size_sidebar()

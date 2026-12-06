@@ -1013,4 +1013,48 @@ btn.setFixedWidth(max(96, btn.fontMetrics().horizontalAdvance("值班中…") + 
 
 ---
 
+## 39. 服务商/模型选择：跟随只在服务商层、模型层只列具体值
+
+**症状**：插件设置里的「模型」下拉第一项是「当前模型 / 跟随当前对话模型」空值，用户选了它其实没固化任何配置；有的插件服务商下拉还没有跟随项，两个下拉各有一个空值来源，语义混乱。
+
+**原因**：历史实现习惯把「跟随当前会话」放在模型层，服务商层又是另一个维度的空值，双层空值导致回显/持久化/运行时解析都得分歧。宿主能力池已提供足够字段，无需再自造空值占位。
+
+**修法**（全插件统一范式，2026-12-06 drifox-plugins2 全量落地）：
+
+1. **「跟随当前会话」只做服务商下拉第一项**（`userData=""`），模型下拉**不设空值项**，只列 `model.enumerate` 返回的具体模型名。
+2. **跟随态下模型下拉置灰**：服务商选「跟随当前会话」时 `_fill_models("")` 清空并不启用模型行；运行时 `provider` 为空 → 忽略任何残留 `model` 键，走 `model.config()` 跟随会话。
+3. **能力过滤按实例类型**：chat 类插件只列 `capability_type in ("chat","llm","text")` 的服务商；语音识别 `speech_recognition`、语音合成 `speech_generation`、生图 `image_generation` 各按自身类型；视觉插件额外只列 `supports_vision=True` 的模型。`supports_thinking/context_limit/note` 只标注不过滤。
+4. **配置分开存**：`*_provider` + `*_model` 两键（或单字符串 `provider:model`，维持各插件既有存储格式）；兼容历史 `Provider:Model` 合并值和 `config_id||model` 复合键，回显时拆开。
+5. **数据源**：`provider.list`（id/display_name/is_current/capability_type）+ `model.enumerate(provider_id)`（name/is_current/supports_vision/...），都用 `caps_for(..., surface="ui")`；已存值不在清单里则插到首位保住，不静默丢配置。
+
+```python
+def _fill_models(self, provider_id: str, selected: str = "") -> None:
+    self._model_combo.blockSignals(True)
+    self._model_combo.clear()
+    for name, is_current in _load_models(provider_id):          # [(name, is_current)]
+        self._model_combo.addItem(
+            f"{name}（当前）" if is_current else name, userData=name
+        )
+    idx = self._model_combo.findData(selected)
+    if idx < 0 and selected:                                     # 已存值保住
+        self._model_combo.insertItem(0, selected, userData=selected)
+        idx = 0
+    self._model_combo.setCurrentIndex(max(0, idx))
+    self._model_combo.blockSignals(False)
+    self._model_row.setEnabled(bool(provider_id) and self._model_combo.count() > 0)
+```
+
+```python
+# 运行时：跟随态彻底忽略残留 model
+provider = str(store.get(PLUGIN_NAME, "x_provider") or "").strip()
+model = str(store.get(PLUGIN_NAME, "x_model") or "").strip()
+if not provider:
+    return None          # 跟随当前会话，不传 override
+return provider, model
+```
+
+**注意**：宿主 E1 自动卡（`plugin.json` 的 `"type": "model"` 字段）**不改**，其空值首项仍被 system-question / system-subagent / system-title-generator 依赖；本范式只针对插件自绘设置卡。参照实现：`drifox-plugins2/plugins/prompt-enhancer`、`git-panel`、`vision-proxy`、`voice-input`、`meeting-notes`；设计文档 `docs/superpowers/specs/2026-12-06-provider-model-selection-unify.md`。
+
+---
+
 > 新坑写回格式：`## N. 标题` + **症状/原因/修法** 三段 + 可运行代码片段。

@@ -134,6 +134,23 @@ def test_filter_pending(env, qapp):
     assert visible == ["voice-reply"]
 
 
+def test_filter_model_users(env, qapp):
+    """「涉及模型」档按 manifest capabilities 推断：只认模型取用能力，读元数据不算"""
+    page = page_mod.PluginSettingsPage()
+    page.reload(force=True)
+    _pump(qapp)
+    # voice-reply 声明 model.config；browser 只有 ui.notify；git-panel 无 capabilities
+    assert {e.info.name: e.uses_model for e in page._entries} == {
+        "browser": False,
+        "git-panel": False,
+        "voice-reply": True,
+    }
+    page._status_combo.setCurrentIndex(page._status_combo.findData("model"))
+    visible = [r._entry.info.name for r in page._rows if not r.isHidden()]
+    assert visible == ["voice-reply"]
+    assert page._status_combo.currentText() == "涉及模型 1"
+
+
 def test_filter_keeps_detail_in_results_and_recovers_from_empty(env, qapp):
     page = page_mod.PluginSettingsPage()
     page.reload(force=True)

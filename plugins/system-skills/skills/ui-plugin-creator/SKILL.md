@@ -84,7 +84,7 @@ b) 跳过设计稿直接实现，但动手前必须用 question 确认三要素�
 | 3 渲染器 | templates-renderers.md | 内容渲染器/消息工厂/输出分组 |
 | 3 欢迎 tab | templates-welcome-tab.md | 欢迎 tab/echarts |
 | 3 入口动作 | `templates-entries.md` | 输入框按钮/标题栏 tab/标题栏配套列表 |
-| 3 声明式配置 | plugin-config.md | 设置项/config_schema/API Key 存储 |
+| 3 声明式配置 | plugin-config.md | 设置项/config_schema/API Key 存储（服务商/模型选择统一范式见 pitfalls.md §39） |
 | 3 工作台页 | templates-workbench.md | 右侧工作台页 |
 | 3 独立弹窗 | templates-window.md | 独立顶级窗口（register_window） |
 | 3 卡片槽位 | templates-card-slots.md | 消息卡片页脚按钮/信息注入（footer_action/footer_stat） |
