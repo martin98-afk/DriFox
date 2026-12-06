@@ -10,11 +10,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from typing import Any, Dict, List, Optional
 
 from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
@@ -27,6 +29,7 @@ from qfluentwidgets import (
 
 from app.plugins.contracts.subagent import MODEL_TIERS, normalize_model_profiles
 from app.plugins.sdk import bind_theme_qss, caps_for, font_size_css, get_icon, replay_theme_qss
+from app.utils.utils import get_font_family_css
 from app.widgets.cards.settings.model_picker import ModelPickerRow, build_model_tree
 
 _PLUGIN_NAME = "system-subagent"
@@ -34,6 +37,87 @@ _PLUGIN_NAME = "system-subagent"
 _ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
 _FOLLOW_UNIFIED = "跟随统一模型"
 _MODEL_MIN_W = 320
+# 等级 → 色条色相：只用 13 个内置主题都提供的 token（tag_green 仅 true-black
+# 有，用它会退化成与 high 同色）。靠色相而非透明度区分，浅底/深底都能一眼分辨。
+_TIER_TAG = {
+    "top": "TAG_PURPLE",
+    "high": "TAG_ACCENT",
+    "medium": "SYNTAX_SUCCESS",
+    "basic": "TAG_ORANGE",
+}
+# 自定义档案的色相：不用固定色池（2 个色装不下第 3 个档案，实测 3 个 ID
+# 全撞成同一色），改为在主题 accent 的色相上按黄金角偏移——任意数量都能在
+# 色环上均匀铺开，且饱和度/亮度继承主题，亮/暗主题下都协调。
+_GOLDEN_ANGLE = 0.381966  # 137.508° / 360°，连续取点区分度最大
+
+
+def _rgba(color: str, alpha: float) -> str:
+    """把主题色（#rrggbb / rgb() / rgba()）转成指定透明度的 rgba() 串。
+
+    QSS 里 hex 无法表达半透明，而主题色两种写法都存在，统一归一化。
+    解析失败时原样返回，不让整块样式失效。
+    """
+    s = str(color or "").strip()
+    try:
+        if s.startswith("#"):
+            h = s[1:]
+            if len(h) == 3:
+                h = "".join(c * 2 for c in h)
+            r, g, b = (int(h[i : i + 2], 16) for i in (0, 2, 4))
+        elif s.lower().startswith(("rgba(", "rgb(")):
+            parts = [p.strip() for p in s[s.index("(") + 1 : s.rindex(")")].split(",")]
+            r, g, b = (int(float(parts[i])) for i in range(3))
+        else:
+            return s
+        return f"rgba({r}, {g}, {b}, {alpha:.2f})"
+    except Exception:
+        return s
+
+
+def _tier_color(colors, profile_id: str) -> str:
+    """取档案色：内置四档固定色相，自定义档案按 ID 稳定哈希在色环上取色。
+
+    用哈希而非 ``random``：颜色必须与 ID 绑定，重绘/重开设置页都不能变，
+    否则用户无法靠颜色识别档案。hashlib 而非内置 hash()——后者跨进程随机化。
+    """
+    attr = _TIER_TAG.get(profile_id)
+    if attr is not None:
+        return getattr(colors, attr, "") or colors.TEXT_ACCENT
+    digest = hashlib.sha1(profile_id.encode("utf-8")).digest()
+    slot = int.from_bytes(digest[:4], "big")
+    return _shift_hue(colors.TEXT_ACCENT, slot * _GOLDEN_ANGLE)
+
+
+def _parse_color(color: str) -> QColor:
+    """解析主题色为 QColor，兼容 #rrggbb / rgb() / rgba() 三种写法。
+
+    QColor 构造函数不认 CSS 的 rgb()/rgba()，直接传会得到无效色。
+    """
+    c = QColor(color)
+    if c.isValid():
+        return c
+    s = str(color or "").strip()
+    if s.lower().startswith(("rgba(", "rgb(")):
+        try:
+            parts = [p.strip() for p in s[s.index("(") + 1 : s.rindex(")")].split(",")]
+            return QColor(int(float(parts[0])), int(float(parts[1])), int(float(parts[2])))
+        except ValueError, IndexError:
+            return QColor()
+    return QColor()
+
+
+def _shift_hue(color: str, turns: float) -> str:
+    """把颜色在 HSV 色环上旋转 ``turns`` 圈，并钳制明度保证可读。
+
+    只转色相不够：主题 accent 明度偏高时，转出来的青/绿在浅底上对比度
+    只有 1.3，色条几乎看不见。这里把饱和度抬到 0.65、明度压到 0.55，
+    白底对比度约 4:1，深底也仍醒目。
+    """
+    c = _parse_color(color)
+    if not c.isValid():
+        return color
+    hue = (c.hueF() + turns) % 1.0
+    return QColor.fromHsvF(hue, 0.65, 0.55).name()
 
 
 def _hint_style(widget: QWidget) -> None:
@@ -87,6 +171,10 @@ class _ProfileRow(QWidget):
         self._profile = dict(profile)
         self._is_new = is_new
         self.setObjectName("subagentProfileRow")
+        # QWidget 子类不置位则 QSS 的 background/border 完全不绘制——
+        # 行分隔线此前就是这样静默失效的，四行档案看不出边界。
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setAttribute(Qt.WA_Hover, True)
         self._id_edit: Optional[QLineEdit] = None
         self._build(tree)
         bind_theme_qss(self, self._qss)
@@ -96,7 +184,14 @@ class _ProfileRow(QWidget):
     def _build(self, tree: list) -> None:
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 7, 0, 7)
-        layout.setSpacing(16)
+        layout.setSpacing(12)
+
+        # 等级色条：独立控件而非行 border，行间自然留白，四段互不相连
+        self._tier_bar = QWidget(self)
+        self._tier_bar.setObjectName("subagentTierBar")
+        self._tier_bar.setAttribute(Qt.WA_StyledBackground, True)
+        self._tier_bar.setFixedWidth(3)
+        layout.addWidget(self._tier_bar)
 
         text = QVBoxLayout()
         text.setSpacing(3)
@@ -107,7 +202,7 @@ class _ProfileRow(QWidget):
         title_row.setSpacing(8)
         if self._is_new:
             self._id_edit = QLineEdit(self._profile.get("id", ""), self)
-            self._id_edit.setObjectName("subagentProfileField")
+            self._id_edit.setObjectName("subagentProfileIdEdit")
             self._id_edit.setPlaceholderText("档案 ID")
             self._id_edit.setFixedWidth(110)
             self._id_edit.setToolTip("小写字母开头，可含数字、下划线和短横线；创建后不可修改")
@@ -119,14 +214,14 @@ class _ProfileRow(QWidget):
             title_row.addWidget(badge)
 
         self._name = QLineEdit(self._profile.get("label", ""), self)
-        self._name.setObjectName("subagentProfileField")
+        self._name.setObjectName("subagentProfileName")
         self._name.setPlaceholderText("显示名称")
         self._name.setToolTip("给人看的名称，可随时修改")
         title_row.addWidget(self._name, 1)
         text.addLayout(title_row)
 
         self._desc = QLineEdit(self._profile.get("description", ""), self)
-        self._desc.setObjectName("subagentProfileField")
+        self._desc.setObjectName("subagentProfileDesc")
         self._desc.setPlaceholderText("适用场景，例如：跨系统设计、高风险决策")
         self._desc.setToolTip("说明这个档案适合什么任务")
         text.addWidget(self._desc)
@@ -165,30 +260,67 @@ class _ProfileRow(QWidget):
             self._model.valueChanged.connect(lambda _value: self._commit())
 
     def _qss(self, colors) -> str:
+        tier = _tier_color(colors, self._profile["id"])
+        # 必须显式写 font-family：Qt 的 QSS 一旦设置任何字体属性（如 font-size），
+        # 就会用控件默认字体族覆盖继承来的全局字体，中文会掉回 SimSun。
+        family = get_font_family_css()
         return f"""
         QWidget#subagentProfileRow {{
             background: transparent;
             border: none;
             border-bottom: 1px solid {colors.DIVIDER_COLOR};
         }}
-        QLabel#subagentProfileId {{
-            background: transparent;
-            border: none;
-            color: {colors.TEXT_ACCENT};
-            {font_size_css(12)}
+        QWidget#subagentProfileRow:hover {{
+            background: {colors.HOVER_BG};
         }}
-        QLineEdit#subagentProfileField {{
+        QWidget#subagentTierBar {{
+            background: {tier};
+            border: none;
+            border-radius: 1px;
+        }}
+        QLabel#subagentProfileId {{
+            background: {_rgba(tier, 0.14)};
+            border: none;
+            border-radius: 4px;
+            color: {tier};
+            padding: 1px 6px;
+            {family}
+            {font_size_css(11)}
+        }}
+        QLineEdit#subagentProfileIdEdit {{
+            background: {_rgba(tier, 0.14)};
+            border: none;
+            border-radius: 4px;
+            color: {tier};
+            padding: 1px 6px;
+            {family}
+            {font_size_css(11)}
+        }}
+        QLineEdit#subagentProfileIdEdit:focus {{
+            border: 1px solid {tier};
+        }}
+        QLineEdit#subagentProfileName {{
             background: transparent;
             border: none;
             border-bottom: 1px solid transparent;
             color: {colors.TEXT_PRIMARY};
             padding: 1px 0;
-            {font_size_css(13)}
+            {family}
+            {font_size_css(14)}
         }}
-        QLineEdit#subagentProfileField:hover {{
+        QLineEdit#subagentProfileDesc {{
+            background: transparent;
+            border: none;
+            border-bottom: 1px solid transparent;
+            color: {colors.TEXT_SECONDARY};
+            padding: 1px 0;
+            {family}
+            {font_size_css(12)}
+        }}
+        QLineEdit#subagentProfileName:hover, QLineEdit#subagentProfileDesc:hover {{
             border-bottom: 1px solid {colors.BORDER};
         }}
-        QLineEdit#subagentProfileField:focus {{
+        QLineEdit#subagentProfileName:focus, QLineEdit#subagentProfileDesc:focus {{
             border-bottom: 1px solid {colors.BORDER_ACCENT};
         }}
         """

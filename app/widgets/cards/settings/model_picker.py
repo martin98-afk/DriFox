@@ -14,8 +14,8 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Sequence, Tuple
 
-from PyQt5.QtCore import pyqtSignal
-from PyQt5.QtWidgets import QVBoxLayout, QWidget
+from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtWidgets import QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from app.widgets.cards.settings.settings_form_widgets import NoWheelComboBox
 
@@ -25,6 +25,43 @@ ModelTree = Sequence[Tuple[str, Sequence[Tuple[str, bool]]]]
 FOLLOW_LABEL = "跟随当前会话模型"
 # 下拉最多直接展示的项数（超出滚动查看）
 _MAX_VISIBLE_ITEMS = 10
+# 下拉最小宽度：低于此值文本区已无法辨读，且会挤掉左侧字段说明
+_MIN_COMBO_WIDTH = 140
+# ComboBox 右侧箭头区 + 左右内边距（省略宽度按总宽扣除）
+_COMBO_TEXT_INSET = 44
+
+
+class _ElidedComboBox(NoWheelComboBox):
+    """长文本省略显示的 ComboBox（宽度由布局分配，不被文本撑开）。
+
+    qfluentwidgets 的 ``ComboBoxBase.setText`` 末尾会 ``adjustSize()``，长模型名
+    （如 ``deepseek/deepseek-v4.1-flash``）会把控件撑到 490px 以上，进而挤掉
+    左侧字段名/说明列。这里改为按当前可用宽度省略，完整值放 tooltip。
+    """
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._full_text = ""
+
+    def setText(self, text: str) -> None:  # noqa: N802 - Qt 命名
+        self._full_text = text or ""
+        self._apply_elided()
+
+    def fullText(self) -> str:  # noqa: N802 - Qt 命名
+        """未省略的完整文本（currentText 仍返回完整项文本，此处供 tooltip 用）。"""
+        return self._full_text
+
+    def resizeEvent(self, event):  # noqa: N802 - Qt 命名
+        super().resizeEvent(event)
+        self._apply_elided()
+
+    def _apply_elided(self) -> None:
+        avail = self.width() - _COMBO_TEXT_INSET
+        text = self._full_text
+        if avail > 0 and text:
+            text = self.fontMetrics().elidedText(text, Qt.ElideRight, avail)
+        # 绕过 ComboBoxBase.setText 的 adjustSize，宽度交回布局
+        QPushButton.setText(self, text)
 
 
 def build_model_tree(
@@ -85,8 +122,12 @@ class ModelPickerRow(QWidget):
         self._tree: Dict[str, List[Tuple[str, bool]]] = {}
         self._current = ""
 
-        self.provider_combo = NoWheelComboBox(self)
+        self.provider_combo = _ElidedComboBox(self)
         self.provider_combo.setMaxVisibleItems(_MAX_VISIBLE_ITEMS)
+        # ComboBox 的 sizeHint/minimumSizeHint 按最长项文本算（长模型名可达 490px），
+        # 不压住会顶掉左侧字段名/说明列。Ignored 让布局按分配宽度走。
+        self.provider_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.provider_combo.setMinimumWidth(_MIN_COMBO_WIDTH)
         self.provider_combo.addItem(follow_label, userData="")
         for display, models in tree or []:
             if display in self._tree:
@@ -94,8 +135,10 @@ class ModelPickerRow(QWidget):
             self._tree[display] = list(models)
             self.provider_combo.addItem(display, userData=display)
 
-        self.model_combo = NoWheelComboBox(self)
+        self.model_combo = _ElidedComboBox(self)
         self.model_combo.setMaxVisibleItems(_MAX_VISIBLE_ITEMS)
+        self.model_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.model_combo.setMinimumWidth(_MIN_COMBO_WIDTH)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -146,8 +189,9 @@ class ModelPickerRow(QWidget):
                 self.model_combo.addItem(f"{name}（当前）" if is_current else name, userData=name)
             index = self.model_combo.findData(selected)
             if index < 0 and selected:
-                # 已存模型不在清单里（服务商模型变更）：插到首位保住它
-                self.model_combo.insertItem(0, selected, userData=selected)
+                # 已存模型不在清单里（服务商模型变更 / 被用户关闭）：插到首位
+                # 保住配置，但必须标注不可用，否则用户以为它仍可选
+                self.model_combo.insertItem(0, f"{selected}（不在可用列表）", userData=selected)
                 index = 0
             self.model_combo.setCurrentIndex(max(0, index))
             self.model_combo.setEnabled(self.model_combo.count() > 0)
@@ -159,6 +203,13 @@ class ModelPickerRow(QWidget):
             else:
                 self.model_combo.setEnabled(False)
         self.model_combo.blockSignals(False)
+        self._sync_model_tooltip()
+
+    def _sync_model_tooltip(self, *_args) -> None:
+        """下拉 tooltip = 完整值（宽度被压缩时靠悬停看全）。"""
+        model = str(self.model_combo.currentData() or "")
+        self.model_combo.setToolTip(model)
+        self.provider_combo.setToolTip(str(self.provider_combo.currentData() or ""))
 
     def _on_provider_changed(self, _index: int) -> None:
         provider = str(self.provider_combo.currentData() or "")

@@ -7587,7 +7587,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def _get_model_list_for_provider(self, provider: str) -> List[str]:
         """获取指定服务商的模型列表（供模糊匹配用；滤除「模型关闭列表」）"""
-        from app.core.modelmeta.provider_save_plan import filter_disabled_models
+        from app.core.modelmeta.provider_save_plan import filter_disabled_models, is_model_disabled
 
         config = self._valid_configs.get(provider, {})
         model_list = config.get("模型列表", [])
@@ -7610,9 +7610,11 @@ class OpenAIChatToolWindow(ToolWindow):
                 model_list = list(merged[pname])
         # 关闭的模型不参与匹配（P1-9）；当前选中模型豁免（正被使用，insert 在滤后）
         model_list = filter_disabled_models(model_list, config)
-        # 也把当前选中的模型加进去（万一不在列表里）
+        # 也把当前选中的模型加进去（万一不在列表里）。但用户显式关闭的模型
+        # 不得借此复活：关闭列表是可见性的唯一权威，否则下拉里仍会看到
+        # 已关闭的当前模型（下拉项来自本方法）。
         current = config.get("模型名称", "")
-        if current and current not in model_list:
+        if current and current not in model_list and not is_model_disabled(current, config):
             model_list = [current] + list(model_list)
         return list(model_list)
 
