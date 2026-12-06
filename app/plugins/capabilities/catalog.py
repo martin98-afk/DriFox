@@ -62,25 +62,25 @@ CATALOG: Dict[str, CapabilitySpec] = {
         _spec(
             "model.config_for",
             _H,
-            "按 query（模型名 / 服务商 / 服务商:模型名）解析出可执行的完整模型配置（含明文 key）",
+            "按 query（模型名 / 供应商 / 供应商:模型名）解析出可执行的完整模型配置（含明文 key）",
             _BOTH,
         ),
         _spec(
             "model.set",
             _H,
-            "设置窗口的服务商与模型（只改窗口实例态，不写全局默认；可按 window_id 定向指定窗口）",
+            "设置窗口的供应商与模型（只改窗口实例态，不写全局默认；可按 window_id 定向指定窗口）",
             _UI,
         ),
         _spec(
             "provider.list",
             _L,
-            "已配置服务商清单（id/名称/模型数，不含密钥与 URL）",
+            "已配置供应商清单（id/名称/模型数，不含密钥与 URL）",
             _BOTH,
         ),
         _spec(
             "model.enumerate",
             _L,
-            "指定服务商的可选模型列表（含视觉/思考能力标记）",
+            "指定供应商的可选模型列表（含视觉/思考能力标记）",
             _BOTH,
         ),
         _spec(
@@ -283,7 +283,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
         _spec(
             "stream.errors",
             _M,
-            "订阅窗口对话报错事件（结构化：窗口/服务商/模型/错误类型）",
+            "订阅窗口对话报错事件（结构化：窗口/供应商/模型/错误类型）",
             _UI,
         ),
         # ── 窗口 ──

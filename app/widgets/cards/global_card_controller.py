@@ -70,7 +70,7 @@ class GlobalCardController:
         # "settings" → 关卡片 + open_settings("provider")
         self._provider_origin: str = "picker"
         # 面包屑当前项文本（「添加: xxx」/「编辑: xxx」）
-        self._provider_form_title: str = "添加服务商"
+        self._provider_form_title: str = "添加供应商"
         # ── 服务商卡导航状态（卡内面包屑，单卡双视图）──
         # "picker" = 卡片墙；"edit" = 编辑表单。同一张卡（card_id="provider_picker"）
         # 内切换，全流程只占 1 个标题栏 tab。
@@ -350,7 +350,7 @@ class GlobalCardController:
         from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
         from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
 
-        self._provider_edit_card = BaseSettingsCard("服务商配置", icon_svg="大模型", parent=self._tab_manager)
+        self._provider_edit_card = BaseSettingsCard("供应商配置", icon_svg="大模型", parent=self._tab_manager)
         self._provider_edit_card.setMinimumHeight(300)
         self._provider_edit_card.set_height_mode("content")
         self._provider_edit_popup = ProviderEditCard(parent=self._provider_edit_card)
@@ -376,7 +376,7 @@ class GlobalCardController:
         from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
         from app.widgets.cards.settings.provider_picker_card import ProviderPickerCard
 
-        self._provider_picker_card = BaseSettingsCard("服务商", icon_svg="大模型", parent=self._tab_manager)
+        self._provider_picker_card = BaseSettingsCard("供应商", icon_svg="大模型", parent=self._tab_manager)
         self._provider_picker_card.setMinimumHeight(300)
         self._provider_picker_card.set_height_mode("content")
         self._provider_picker_popup = ProviderPickerCard(parent=self._provider_picker_card)
@@ -435,7 +435,7 @@ class GlobalCardController:
                 card.set_save_button_handler(form._on_save)
                 card.set_breadcrumb(
                     [
-                        {"text": "服务商", "handler": self._on_provider_breadcrumb_root},
+                        {"text": "供应商", "handler": self._on_provider_breadcrumb_root},
                         {"text": self._provider_form_title},
                     ]
                 )
@@ -470,7 +470,7 @@ class GlobalCardController:
         """卡片墙选中某服务商 → 带预置参数进编辑表单（只补 API_KEY）"""
         self._enter_provider_edit_view(
             origin="picker",
-            title=f"添加: {provider_name}" if provider_name else "添加服务商",
+            title=f"添加: {provider_name}" if provider_name else "添加供应商",
             provider_name="",
             provider_info={},
             is_new=True,
@@ -478,10 +478,10 @@ class GlobalCardController:
         )
 
     def _show_provider_custom_card(self):
-        """「自定义服务商」→ 原手工表单（全参数自填）"""
+        """「自定义供应商」→ 原手工表单（全参数自填）"""
         self._enter_provider_edit_view(
             origin="picker",
-            title="添加服务商",
+            title="添加供应商",
             provider_name="",
             provider_info={},
             is_new=True,
@@ -576,7 +576,7 @@ class GlobalCardController:
             _dialog = InfoDialog(
                 title="配置冲突",
                 content="该 (API_URL, API_KEY) 组合已被其他配置占用，请修改后重试。\n\n"
-                "同名服务商可以使用不同 base_url 分别配置（如 coding plan / 普通 plan），\n"
+                "同名供应商可以使用不同 base_url 分别配置（如 coding plan / 普通 plan），\n"
                 "但 (URL, KEY) 必须唯一。",
                 confirm_text="知道了",
                 parent=self._tab_manager,
@@ -614,7 +614,7 @@ class GlobalCardController:
 
         InfoBar.success(
             "已保存",
-            f"服务商 '{provider_name}' 已保存",
+            f"供应商 '{provider_name}' 已保存",
             parent=self._tab_manager,
             duration=2000,
             position=InfoBarPosition.BOTTOM,

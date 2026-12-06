@@ -3791,13 +3791,23 @@ class CodeWebViewer(QWebEngineView):
                     color: var(--text);
                     border-bottom-color: currentColor;
                 }}
-                #welcome-sort-recent:focus-visible ~ .welcome-sessions-head label[for="welcome-sort-recent"],
-                #welcome-sort-top:focus-visible ~ .welcome-sessions-head label[for="welcome-sort-top"],
-                #welcome-sessions-root .context-tag:focus-visible,
-                .welcome-session-search:not(.pointer-focus):focus-visible {{
+                #welcome-sort-recent:focus ~ .welcome-sessions-head label[for="welcome-sort-recent"],
+                #welcome-sort-top:focus ~ .welcome-sessions-head label[for="welcome-sort-top"],
+                #welcome-sessions-root .context-tag:focus,
+                .welcome-session-search:not(.pointer-focus):focus {{
                     outline: 2px solid var(--accent);
                     outline-offset: 1px;
                 }}
+                #welcome-sessions-root .welcome-session-card:focus.pointer-focus,
+                #welcome-sessions-root .welcome-hero:focus.pointer-focus {{
+                    outline: none;
+                }}
+                /* QtWebEngine 5.15 / Chrome 83 不支持 :focus-visible（CSS.supports
+                   实测 False），且它出现在任何选择器列表里会让**整条规则块被丢弃**
+                   —— 曾把 hover 显隐和 :focus-visible 写在同一组，导致 hover 规则
+                   从未生效、引用按钮永远 opacity:0（黄框=原生焦点框）。
+                   统一改用 :focus + .pointer-focus（见下方 pointerdown 打标），
+                   鼠标来源的焦点由该类排除。 */
                 .welcome-session-list {{
                     display: grid;
                     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -3871,6 +3881,14 @@ class CodeWebViewer(QWebEngineView):
                     color: var(--text-secondary);
                     font: inherit;
                     font-size: {tag_font_size}px;
+                    opacity: 0;
+                    transition: opacity 0.15s ease;
+                }}
+                .welcome-session-entry:hover .welcome-session-quote.context-tag,
+                .welcome-hero-entry:hover .welcome-hero-quote.context-tag,
+                .welcome-session-quote.context-tag:focus,
+                .welcome-hero-quote.context-tag:focus {{
+                    opacity: 1;
                 }}
                 .welcome-session-quote.context-tag:hover, .welcome-hero-quote.context-tag:hover {{
                     background: var(--row-hover);
@@ -4033,7 +4051,7 @@ class CodeWebViewer(QWebEngineView):
                     outline: none;
                     -webkit-tap-highlight-color: transparent;
                 }}
-                .cm-collapsible__summary:focus-visible {{
+                .cm-collapsible__summary:focus {{
                     box-shadow: inset 0 0 0 1px rgba(102, 198, 255, 0.28);
                 }}
                 /* 工具卡里的文件地址：点击→系统程序打开。默认不加装饰（虚下划线
@@ -4958,7 +4976,7 @@ class CodeWebViewer(QWebEngineView):
                     background: var(--row-hover);
                     color: var(--text);
                 }}
-                #tool-separator:focus-visible {{
+                #tool-separator:focus {{
                     outline: 2px solid var(--accent);
                     outline-offset: 2px;
                 }}
@@ -7746,22 +7764,26 @@ class CodeWebViewer(QWebEngineView):
                     }}
                     return null;
                 }}
-                // 鼠标点击不抢焦点：该 WebEngine 对鼠标点击也命中 :focus-visible，
-                // 开合后按钮会残留一圈高亮描边；键盘 Tab 聚焦路径保持不变。
+                // 鼠标点击不抢焦点：本 WebEngine（Chrome 83）不支持 :focus-visible，
+                // 统一用 :focus + .pointer-focus 排除鼠标来源。若不处理，鼠标点击
+                // 后会话卡/按钮会残留一圈焦点描边。键盘 Tab 聚焦路径不受影响。
                 // 图标是 SVG，命中判断走 _closestTag（SVGElement.closest 不可靠）。
                 document.addEventListener('mousedown', e => {{
                     if (_closestTag(e.target, 'welcome-sessions-more')) e.preventDefault();
                 }}, true);
-                // 搜索框鼠标点击也命中 :focus-visible 会残留蓝框；输入框不能
-                // preventDefault（否则失去输入能力），改为 pointerdown 打标记，
-                // CSS 用 :not(.pointer-focus) 排除。blur 清除后键盘 Tab 仍出焦点环。
+                // 搜索框 / 会话卡 / 排序标签：pointerdown 打 .pointer-focus 标记，
+                // CSS 用 :not(.pointer-focus) 排除鼠标来源焦点。blur 清除后键盘
+                // Tab 仍出焦点环。输入框不能 preventDefault（会失去输入能力）。
                 document.addEventListener('pointerdown', e => {{
-                    const s = e.target.closest && e.target.closest('.welcome-session-search');
+                    const t = e.target;
+                    if (!t.closest) return;
+                    const s = t.closest('.welcome-session-search');
                     if (s) s.classList.add('pointer-focus');
+                    const card = t.closest('.welcome-session-card, .welcome-hero');
+                    if (card) card.classList.add('pointer-focus');
                 }}, true);
                 document.addEventListener('blur', e => {{
-                    if (e.target.classList && e.target.classList.contains('welcome-session-search'))
-                        e.target.classList.remove('pointer-focus');
+                    if (e.target.classList) e.target.classList.remove('pointer-focus');
                 }}, true);
                 document.addEventListener('keydown', e => {{
                     if (e.key !== 'Enter' && e.key !== ' ') return;
@@ -13154,11 +13176,12 @@ class PlainTextViewer(QWidget):
         self.text_edit.setLineWrapMode(QTextEdit.WidgetWidth)
         self._apply_text_style()
         # [I3] QTextEdit 内部滚轮改走 install_fast_wheel：关 qfw SmoothScrollDelegate
-        # 400ms/24 帧平滑动画（T5 实证内滚叠加透明层 667 paint/格），一次到位 +
-        # step_ratio 0.4（内滚小容器小步长）。到顶/到底放行语义保留：边界冒泡
-        # 仍靠外层 MessageCard.wheelEvent 接管；CodeWebViewer 的 Chromium 内部
-        # 滚动是引擎边界（事件被子进程拦截），维持原状。
-        install_fast_wheel(self.text_edit, step_ratio=0.4)
+        # 400ms/24 帧平滑动画（T5 实证内滚叠加透明层 667 paint/格），一次到位。
+        # step_ratio 1.0 = Qt 原生速度（20px×3 行×1.0 = 60px/格，约 5 格翻一屏）；
+        # 曾用 0.4 压缩重绘，代价是每格 24px、翻一屏要 12 格，与输入框同病。
+        # 到顶/到底放行语义保留：边界冒泡仍靠外层 MessageCard.wheelEvent 接管；
+        # CodeWebViewer 的 Chromium 内部滚动是引擎边界（事件被子进程拦截），维持原状。
+        install_fast_wheel(self.text_edit, step_ratio=1.0)
         layout.addWidget(self.text_edit)
 
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)

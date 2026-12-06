@@ -39,7 +39,7 @@ from PyQt5.QtWidgets import (
 )
 from qfluentwidgets import BodyLabel, ComboBox, InfoBar, InfoBarPosition, LineEdit, MaskDialogBase
 
-from app.plugins.contracts.subagent import MODEL_TIERS
+from app.plugins.contracts.subagent import MODEL_TIERS, normalize_model_profiles
 from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
 from app.plugins.sdk import Colors, font_size_css, get_font_family_css
 
@@ -72,6 +72,19 @@ def _store():
         return None, None
 
 
+def _model_profile_choices() -> List[tuple[str, str]]:
+    """从 system-subagent 的能力池读取模型档案，助手中心不直接读配置文件。"""
+    try:
+        from app.plugins.capabilities.resolve import caps_for
+
+        read = caps_for("plugin.config.read", plugin="system-subagent", surface="ui")
+        if not callable(read):
+            return [("", "使用默认设置")]
+        legacy = {tier: read(f"model_{tier}", "") for tier in MODEL_TIERS}
+        profiles = normalize_model_profiles(read("model_profiles", ""), legacy)
+        return [("", "使用默认设置"), *[(p["id"], p["label"]) for p in profiles]]
+    except Exception:
+        return [("", "使用默认设置")]
 def _persona_choices() -> List[str]:
     """可用人格 id（内置 + 用户自建）。
 
@@ -177,8 +190,9 @@ class _Row(QFrame):
         meta_bits = [f"人格 {sa.yuan}"]
         if sa.model:
             meta_bits.append(f"模型 {sa.model}")
-        if sa.model_tier and (sa.executor or {}).get("kind", "builtin") == "builtin":
-            meta_bits.append(f"任务档位 {MODEL_TIERS.get(sa.model_tier, sa.model_tier)}")
+        selected_profile = sa.model_profile or sa.model_tier
+        if selected_profile and (sa.executor or {}).get("kind", "builtin") == "builtin":
+            meta_bits.append(f"模型档案 {selected_profile}")
         if sa.executor and sa.executor.get("kind", "builtin") != "builtin":
             meta_bits.append(f"外部执行器 {sa.executor.get('kind', '')}")
         meta = QLabel(" · ".join(meta_bits))
@@ -319,13 +333,14 @@ class _Editor(MaskDialogBase):
         self.ed_options.setPlaceholderText('例如 {"provider": "demo"}')
         options_label = _field("插件参数 (JSON)", self.ed_options)
         self.cb_tier = ComboBox(self.widget)
-        self.cb_tier.addItem("使用默认设置", userData="")
-        for tier, label in MODEL_TIERS.items():
-            self.cb_tier.addItem(label, userData=tier)
-        if existing and existing.model_tier:
-            self.cb_tier.setCurrentIndex(self.cb_tier.findData(existing.model_tier))
-        tier_label = _field("任务档位", self.cb_tier)
-        self.cb_tier.setToolTip("开启子代理模型分级后生效，单次派发可以覆盖。")
+        for profile_id, label in _model_profile_choices():
+            self.cb_tier.addItem(label, userData=profile_id)
+        selected_profile = (existing.model_profile or existing.model_tier) if existing else ""
+        if selected_profile and self.cb_tier.findData(selected_profile) < 0:
+            self.cb_tier.addItem(f"{selected_profile}（档案不可用）", userData=selected_profile)
+        self.cb_tier.setCurrentIndex(max(0, self.cb_tier.findData(selected_profile)))
+        tier_label = _field("模型档案", self.cb_tier)
+        self.cb_tier.setToolTip("开启模型档案后生效，单次派发可以覆盖。")
 
         options = {k: v for k, v in spec.items() if k != "kind"}
 
@@ -342,7 +357,7 @@ class _Editor(MaskDialogBase):
 
         self.ed_model = LineEdit(self.widget)
         self.ed_model.setText(existing.model if existing else "")
-        self.ed_model.setPlaceholderText("内置填 服务商:模型，外部填插件支持的模型 ID")
+        self.ed_model.setPlaceholderText("内置填 供应商:模型，外部填插件支持的模型 ID")
         self.ed_model.setFixedHeight(34)
         self.ed_model.setStyleSheet(input_qss)
         _field("模型", self.ed_model)
@@ -474,7 +489,7 @@ class _Editor(MaskDialogBase):
                 permission=permission,
                 steps=int(steps) if steps else None,
                 executor=executor,
-                model_tier=self.cb_tier.currentData() or "",
+                model_profile=self.cb_tier.currentData() or "",
                 avatar=(self._avatar_bytes, self._avatar_ext) if self._avatar_bytes is not None else None,
             )
             if self._existing is None:

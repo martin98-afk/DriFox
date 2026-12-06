@@ -13,6 +13,7 @@ from app.core.modelmeta.provider_save_plan import (
     FORM_KEYS,
     build_provider_save_plan,
     collect_extra_fields,
+    is_model_disabled,
 )
 
 
@@ -235,3 +236,22 @@ def test_payload_partial_fetch_meta():
     payload = build_provider_save_plan(_form(fetch_meta={"ts": "2026-10-09 12:00:00"}), {}, {})["payload"]
     assert payload["上次模型刷新"] == "2026-10-09 12:00:00"
     assert "模型刷新状态" not in payload
+
+# ══════════════════════════════════════════════════════════════════
+# is_model_disabled（当前模型豁免不得复活已关闭模型）
+# ══════════════════════════════════════════════════════════════════
+
+def test_is_model_disabled_membership():
+    info = {"模型关闭列表": ["m-b", "m-c"]}
+    assert is_model_disabled("m-b", info) is True
+    assert is_model_disabled("m-a", info) is False
+    assert is_model_disabled("", info) is False
+
+
+def test_is_model_disabled_tolerates_legacy_string_and_missing_key():
+    """磁盘旧数据：关闭列表是字符串字面量；键缺失 = 全部启用。"""
+    assert is_model_disabled("m-b", {"模型关闭列表": "['m-b']"}) is True
+    assert is_model_disabled("m-b", {}) is False
+    assert is_model_disabled("m-b", {"模型关闭列表": []}) is False
+    # 非法字符串形态不抛异常，按未关闭处理
+    assert is_model_disabled("m-b", {"模型关闭列表": "not-a-list"}) is False

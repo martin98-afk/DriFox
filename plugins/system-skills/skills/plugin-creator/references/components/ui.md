@@ -39,21 +39,28 @@ def register_ui(registry):
     )
 ```
 
-### UI 扩展点总表（UIPluginRegistry 实测 17 个注册方法，两层）
+### UI 扩展点总表（UIPluginRegistry 实测 34 个注册方法，两层）
+
+> 📌 **本表是扩展点与 metadata 的权威清单**。`ui-plugin-creator` 技能只维护「怎么写」的模板与踩坑，清单以本文件为准。metadata 各键的完整语义见 `components/metadata-keys.md`。
 
 **常用层**：
 
 | 扩展点 | 注册方法（关键参数） | 场景 |
 |--------|---------------------|------|
-| 浮动卡片 | `register_floating_card(plugin_name, card_id, widget_class, container, title, default_visible, context_provider, metadata)` | 独立面板/仪表板；自动注册 `/<card_id>` 命令；widget_class 需接受 parent；`metadata["primary_entry"]` 可声明式派生标题栏 tab / 侧栏项（一处注册多处分发，见下） |
+| 浮动卡片 | `register_floating_card(plugin_name, card_id, widget_class, container, title, default_visible, context_provider, metadata)` | 独立面板/仪表板；自动注册 `/<card_id>` 命令；widget_class 需接受 parent；`metadata["primary_entry"]` 可声明式派生标题栏 tab / 侧栏项（一处注册多处分发，见下）；`metadata["hide_sidebar"]=True` 该卡不进侧栏（见「侧栏可见性规则」） |
+| 独立弹窗 | `register_window(plugin_name, window_id, widget_class, title, icon_path, width, height, min_width, min_height, context_provider, metadata, register_command, group)` | 顶级窗口，可脱离主窗摆放；自动进左侧插件栏（点击开/关，右键「弹出」）；卸载/退出时销毁。`register_command=False` 关掉 `/<window_id>` 命令噪音（popout 合成窗即如此） |
 | 内容块渲染器 | `register_content_renderer(plugin_name, type_name, render_func, priority)` | 消息流中自定义类型内容的 HTML 渲染；render_func(data, context) -> HTML |
 | 消息元素工厂 | `register_message_factory(plugin_name, name, condition_func, factory_func, priority)` | 高级：condition 命中时接管整条消息的构造 |
 | 欢迎 tab | `register_welcome_tab(plugin_name, mode_key, label, render_func, priority)` | 欢迎卡片新增 tab；render_func(ctx) -> 完整 HTML |
 | 侧边栏项 | `register_sidebar_item(plugin_name, item_id, label, icon_path, group, default_visible, priority, on_click, card_id)` | 左侧导航自定义入口；on_click(ctx)；`card_id` 声明式绑定浮动卡（框架生成 toggle 回调，开关语义） |
 | 输入框按钮 | `register_input_button(plugin_name, button_id, icon_path, icon_light_path, tooltip, group, priority, on_click, on_right_click)` | 输入区旁自定义按钮 |
 | 右键菜单 | `register_context_menu_action(plugin_name, action_id, target, label, action_func, enabled_func, separator_before, priority)` | 定制上下文菜单；action_func(ctx)->bool |
-| 设置卡片 | `register_settings_card(plugin_name, card_id, title, widget_class, group, priority, section)` | 设置页自定义卡片 |
+| 设置卡片 | `register_settings_card(plugin_name, card_id, title, widget_class, group, priority, section)` | 设置页自定义卡片（挂进已有分区的卡片流） |
+| 设置大 tab | `register_settings_tab(plugin_name, tab_id, title, widget_class, icon, priority, metadata)` | 系统设置左侧导航一级分页，整页自定布局；懒实例化，首次进入才构造。复杂配置界面用这个，不要塞卡片 |
 | 标题栏配套列表 | `register_titlebar_list(plugin_name, tab_id, label, widget_factory, ...)` | 顶部常驻 tab 替换会话列表及「新建对话」行。传 `card_id` 可同步打开右侧详情，宿主默认提供窄栏展开按钮；实现 `set_compact(bool)` 可自绘折叠态。点击、命令和快捷键均同步列表 |
+| 标题栏内嵌 widget | `register_titlebar_widget(plugin_name, slot, widget_factory, priority, metadata)` | 标题栏某个 slot 位置塞自定义控件；同 slot 高优先级覆盖；窗口 build 时装配 |
+| 工作台页签 | `register_workbench_tab(plugin_name, page_id, label, widget_class, priority)` | 右侧工作台页签；同 page_id 高优先级覆盖 |
+| 工作区页面 | `register_workspace_page(plugin_name, page_id, title, widget_class, icon_path, icon_light_path, order_hint)` | 工作区整页；`metadata["hide_sidebar"]=True` 或 `metadata["primary_entry"]="titlebar"` 可改入口落点（见下） |
 
 **高级层（一行签名）**：
 
@@ -64,18 +71,60 @@ def register_ui(registry):
 | 欢迎动作 | `register_welcome_action(plugin_name, action, handler(content, ctx))`；欢迎 tab HTML 内 `.context-tag` 点击派发，后注册覆盖先注册 |
 | @提及提供者 | `register_mention_provider(plugin_name, provider_id, list_func()->[{...}], on_selected)`；条目渲染在 @ 卡片顶部 |
 | 标题栏 tab | `register_titlebar_tab(plugin_name, tab_id, label, icon_path, on_click, card_id, priority)`；icon 无主题感知，建议纯文字 label；`card_id` 声明式绑定浮动卡（框架生成唤出回调，已可见忽略不关闭） |
+| 消息身份显示名 | `register_identity_name_provider(plugin_name, provider_id, resolve_func(ctx)->str, priority, metadata)`；ctx 含 role / session_id / team_agent / window_id；返回空串表示未提供 |
+| 消息身份头像 | `register_identity_avatar_provider(plugin_name, provider_id, resolve_func, priority, metadata)`；与显示名独立通道，同 id 去重 |
+| 消息卡片内嵌面板 | `register_card_inline_panel(plugin_name, panel_id, widget_class, order, metadata, history_loader)`；attach 时懒创建并缓存；实现 `heightChanged` 信号会被接到卡片高度补偿；`history_loader(batch, host)` 供会话重载回看 |
+| 页脚统计 | `register_footer_stat(plugin_name, stat_id, provider, priority, metadata)`；消息卡片页脚左区信息项；回调在主线程，须纯内存快速计算，禁阻塞/弹 UI |
+| 页脚按钮 | `register_footer_action(plugin_name, action_id, icon_path, icon_light_path, tooltip, on_click, priority, role, metadata)`；页脚右侧 hover 按钮组；`role` ∈ `assistant` / `user` / `both`，非法值回退 assistant |
+| 文件打开接管 | `register_file_opener(plugin_name, opener_id, can_open, open_file, priority, metadata, accepts_meta)`；交系统默认程序前按 priority 问 `can_open`，命中调 `open_file`，返回 False 放弃接管继续问下一家。**须声明能力 `file.open`** |
+| 槽位条目 | `register_slot_entry(region_id, entry_id, plugin_name, priority, payload, metadata)`；宿主须先 `declare_region(region_id, kind, description)` 声明区域 |
+| UI 模块 | `register_ui_module(module_id, factory, plugin_name, priority)`；factory 延迟构造，多实现并存胜者=最高 priority，**覆盖系统实现须 priority≥100** |
+| 输出模式 | `register_output_mode(mode_id, name, description, *, groups, css, summary, plan, view_factory, streaming_layout, plugin_name)`；替换消息排版方式；`streaming_layout` 必须引用已注册的单阶段排版模块，否则抛 ValueError |
+| 服务实例 | `register_service(name, instance, plugin_name)`；全局单实例服务槽（无窗口语义），主程序 `get_service` 同步查询。按窗口的对象走 `window_services`，别用这个 |
+| 云同步目录 | `register_sync_directory(plugin_name, provider)`；注册本地目录进云同步监控（数据外发）；未声明能力 `sync.register` 直接返回 False |
+| 云同步文件 | `register_sync_file(plugin_name, provider_id, adapter)`；登记单文件路径与合并策略，所有权随插件生命周期 |
+| 子代理执行器 | `register_subagent_executor(plugin_name, kind, factory)`；按 `executor.kind` 接管子代理执行；卸载时自动摘除 |
+| UI 命令 | `register_ui_command(name, description, handler, owner, *, override_external)`；UI 命令唯一登记入口（浮动卡/工作台页/工作区页的命令都经此收口） |
 
 标题栏列表工厂签名为 `widget_factory(parent, context)`，首次选中该 tab 时惰性调用。宿主会缓存返回的 `QWidget`，并在插件热重载或卸载时销毁。context 包含 `tab_id`、`list_id`、`panel`、`main_widget`、`window_id`、`services` 和 `capabilities`。选择内置「对话」tab 会恢复原生对话列表。
 
 完整例子见 `ui-plugin-creator/examples/titlebar-list/`，注册模板见 `ui-plugin-creator/references/templates-entries.md` §11。
 
+### 侧栏可见性规则（「我的插件为什么没在左边出现」）
+
+侧栏条目分三档，不是全有或全无：
+
+| 情况 | 左侧栏表现 |
+|---|---|
+| 仓库内置插件（`type: system` 或用户影子副本 `overridden_by=system`） | 进常驻区，直接一行 |
+| 用户目录安装的插件（`~/.drifox/plugins/`） | 收进「插件扩展」折叠入口，只显示数量徽标，点开是网格弹窗 |
+| 注册时带 `metadata={"hide_sidebar": True}` | 完全不进侧栏，只能经命令 / 输入按钮 / 代码弹出 |
+| 工作台页或浮动卡声明 `metadata={"primary_entry": "titlebar"}` | 派生标题栏常驻 tab，不进侧栏 |
+| `popout:` 前缀的合成弹窗 | 不进侧栏（避免与源卡片重复条目） |
+
+归属判定优先序：用户 pin > 显式 `group` > 插件归属。调整手段：
+
+- 彻底不出现 → `metadata={"hide_sidebar": True}`
+- 内置插件也收进「插件扩展」弹窗 → 浮动卡 `metadata={"sidebar_group": "custom"}`
+- 长期占一行 → `register_sidebar_item(..., group="system")`，或右键「固定到常驻区」（写 `app_state.json` 的 `pinned_plugins`）
+- 同插件已注册独立 sidebar 项时 → 它的浮动卡不再派生侧栏条目（sidebar 优先）
+
 **主入口声明（推荐，一处注册多处分发）**：在 `register_floating_card` 的 metadata 里声明
 `"primary_entry": {"kind": "titlebar" | "sidebar", "label": str, "priority": int, "icon_path": str}`
 （或简写 `"primary_entry": "titlebar"`），框架自动派生常驻入口，插件无需手写 tab/侧栏注册与回调绑定。派生入口随插件卸载自动注销。旧写法（手写 `on_click` + `toggle_floating_card`）仍然兼容，但新代码一律用声明式。
-| 工作台页签 | `register_workbench_tab(plugin_name, page_id, label, widget_class, priority)`；同 page_id 高优先级覆盖 |
-| 工作区页面 | `register_workspace_page(plugin_name, page_id, title, widget_class, icon_path, icon_light_path, order_hint)`；icon_light_path 双主题 |
-| 槽位条目 | `register_slot_entry(region_id, entry_id, plugin_name, priority, payload)`；宿主须先 `declare_region` 声明区域 |
-| UI 模块 | `register_ui_module(module_id, factory, plugin_name, priority)`；factory 延迟构造，多实现并存胜者=最高 priority，**覆盖系统实现须 priority≥100** |
+
+### 不在 `ui/` 里的注册表
+
+以下注册表不归 `UIPluginRegistry` 管，走各自组件文档：
+
+| 注册表 | 干什么 | 文档 |
+|---|---|---|
+| `ContributionRegistry` | 运行时注入斜杠命令 / 动态技能源 / 智能体定义 | `components/commands.md`、`components/skills.md`、`components/agents.md` |
+| `ContextPolicyRegistry` | 上下文 tier 与预算解析器（`register_tier` / `register_budget_resolver`） | 暂无专文，契约见 `app.plugins.contracts.context_policy`（可 import） |
+| `StreamSinkRegistry` | 归一化 StreamEvent 接收器，无该 id 回退 `openai_chat` | `components/model-adapters.md` |
+| `TransportRegistry` | 协议传输器，无该 id 回退 `openai_chat`，全无返回 None | `components/model-adapters.md` |
+| `SubagentExecutorRegistry` | 按 `executor.kind` 选子代理执行器（UI 侧同名方法见上表） | 暂无专文 |
+| `window_services` | 按 `window_id` 分桶的窗口级服务槽，多窗口各持一份实例 | 暂无专文 |
 
 ### 参考
 

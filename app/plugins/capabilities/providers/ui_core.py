@@ -1762,7 +1762,17 @@ def _state_kv(host: Any):
 
 
 def _plugin_log(host: Any, ctx: Any):
-    return logger.bind(plugin=ctx.plugin or "(builtin)")
+    """插件专属 logger：name 恒为 ``plugin.<插件名>``，便于按插件分离日志。
+
+    - 记录名带 ``plugin.`` 前缀 → logging_setup 的 LOG_ROUTES 把它路由进
+      plugins.log（无论插件从哪个模块/线程调用，都归到插件日志文件）
+    - 同时 bind(plugin=...) 保留在 record["extra"]，便于按插件名精确定位
+    - 保持 loguru 原生级别语义：插件用 .info() 就按 INFO 落盘
+      （打包版 sink 级别是 INFO，.debug() 会被过滤——诊断请用 .info()）
+    """
+    name = ctx.plugin or "(builtin)"
+    base = logger.bind(plugin=name)
+    return base.patch(lambda r: r.update(name=f"plugin.{name}"))
 
 
 # ──────────────────── 逃生舱 ────────────────────
@@ -2027,13 +2037,20 @@ def _model_complete(host: Any):
                 timeout=timeout,
                 extra_headers=resolve_extra_headers(cfg, session_id),
             )
-            return chat_completion_text(
-                client,
-                model=model_name,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-            )
+            try:
+                return chat_completion_text(
+                    client,
+                    model=model_name,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+            finally:
+                # 每次代答都新建 client，不关就按调用次数泄连接池
+                try:
+                    client.close()
+                except Exception:  # noqa: BLE001 — 关闭失败不影响返回值
+                    pass
         except Exception as e:  # noqa: BLE001 - 代答失败由调用方降级
             logger.warning(f"[Capability] model.complete 调用失败（{model_name}）: {e}")
             return ""
@@ -2065,7 +2082,7 @@ def _model_set(host: Any):
             logger.warning(f"[Capability] model.set 解析失败: {e}")
             return {"ok": False, "error": "not_found", "detail": str(e)}
         if not target:
-            return {"ok": False, "error": "not_found", "detail": "无法解析到唯一的服务商/模型组合"}
+            return {"ok": False, "error": "not_found", "detail": "无法解析到唯一的供应商/模型组合"}
         resolved_cid, resolved_model = target
         target_host._current_provider_name = resolved_cid
         target_host._current_model_name = resolved_model

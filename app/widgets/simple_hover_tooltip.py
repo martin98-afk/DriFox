@@ -54,12 +54,18 @@ _SKIP_TOOLTIP_TYPES = None
 
 
 def _get_skip_tooltip_types():
-    """懒加载跳过类型，避免模块加载时 QWidget 子类还未准备就绪。"""
+    """懒加载跳过类型，避免模块加载时 QWidget 子类还未准备就绪。
+
+    只跳过滚动区（QAbstractScrollArea 已覆盖 QTextEdit）：滚动时内容变化而
+    光标可能仍在控件 rect 内，自绘 tooltip 会残留旧提示。普通输入框的提示是
+    静态说明，统一走自绘规范，否则会落回原生 QToolTip（无圆角/内边距，
+    与按钮、标签的提示样式不一致）。
+    """
     global _SKIP_TOOLTIP_TYPES
     if _SKIP_TOOLTIP_TYPES is None:
-        from PyQt5.QtWidgets import QAbstractScrollArea, QLineEdit, QTextEdit
+        from PyQt5.QtWidgets import QAbstractScrollArea
 
-        _SKIP_TOOLTIP_TYPES = (QAbstractScrollArea, QLineEdit, QTextEdit)
+        _SKIP_TOOLTIP_TYPES = (QAbstractScrollArea,)
     return _SKIP_TOOLTIP_TYPES
 
 
@@ -709,9 +715,9 @@ def batch_install_hover_tooltips(container: QWidget, delay_ms: int = 400):
         container: 父容器
         delay_ms: 悬停延迟
     """
-    from PyQt5.QtWidgets import QAbstractScrollArea, QLineEdit, QTextEdit
+    from PyQt5.QtWidgets import QAbstractScrollArea
 
-    skipped_types = (QAbstractScrollArea, QLineEdit, QTextEdit)
+    skipped_types = (QAbstractScrollArea,)
 
     for child in container.findChildren(QWidget):
         if id(child) in _filters:

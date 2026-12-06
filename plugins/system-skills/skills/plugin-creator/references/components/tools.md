@@ -73,9 +73,9 @@ def register(registry):
 ```python
 def _render_body(result, tool_name, tool_args, success):
     """完成框 body 渲染：返回 HTML 字符串；None 回退默认渲染（文本/表格/diff/echarts）"""
-    from app.widgets.render_helpers import _get_global_font, escape, scale_font_size
+    from app.plugins.sdk import html_escape, scale_font_size, global_font_family
     raw = getattr(result, "content", "") or ""
-    return f'<pre style="...">{escape(raw)}</pre>'
+    return f'<pre style="...">{html_escape(raw)}</pre>'
 
 def _preview(tool_args: dict) -> str:
     """自然语言参数预览（inline 卡/折叠头标题）；空串回退 key=value"""
@@ -166,8 +166,6 @@ kind ∈ image/video/html/text/file；空列表不改变已有成果。推送按
 ### 参考
 
 - `plugins/system-interact/tools/`（33 个系统工具真实案例）
-- `app/tools/registry.py`（ToolRegistration 字段定义）
-- `app/tools/plugin_tool_loader.py`（扫描/热重载实现）
 - 最小可运行样例：本技能 `examples/tool-plugin/`
 
 ---

@@ -43,6 +43,27 @@ def filter_disabled_models(models: Iterable[Any], provider_info: Dict[str, Any])
     return [m for m in models if m not in dset]
 
 
+def is_model_disabled(model: str, provider_info: Dict[str, Any]) -> bool:
+    """该模型是否被用户显式关闭（「模型关闭列表」成员）。
+
+    供「当前模型豁免」一类补漏逻辑使用：豁免只能补「列表里漏写」，不能把
+    用户显式关闭的模型重新塞回选择器。键缺失/空列表 = 全部启用。
+    """
+    if not model:
+        return False
+    disabled = provider_info.get("模型关闭列表") or []
+    if isinstance(disabled, str):
+        try:
+            import ast
+
+            disabled = ast.literal_eval(disabled)
+        except Exception:
+            return False
+    if not isinstance(disabled, list):
+        return False
+    return str(model) in {str(m) for m in disabled}
+
+
 def build_provider_save_plan(
     form_values: Dict[str, Any],
     old_info: Dict[str, Any],

@@ -259,7 +259,7 @@ def _notify_welcome_refresh() -> None:
 
     def _emit() -> None:
         try:
-            from app.core.infra.ui_event_bus import EV_WELCOME_TAB_REFRESHED, UIEventBus
+            from app.plugins.sdk import EV_WELCOME_TAB_REFRESHED, UIEventBus
 
             UIEventBus.get_instance().publish(EV_WELCOME_TAB_REFRESHED, mode_key=_WELCOME_TAB_MODE)
         except Exception as e:

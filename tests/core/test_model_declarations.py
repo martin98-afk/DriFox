@@ -91,7 +91,7 @@ def test_apply_declarations_cleans_legacy_only_declarations():
 def test_describe_source():
     assert describe_source("declared") == "自定义"
     assert describe_source("caps") == "模型能力"
-    assert describe_source("family") == "服务商族"
+    assert describe_source("family") == "供应商族"
     assert describe_source("default") == "默认值"
     assert describe_source(None) == ""
     assert describe_source("unknown") == ""

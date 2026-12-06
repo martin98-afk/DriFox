@@ -70,6 +70,11 @@ def system_font_family() -> str:
 
 
 def _get_global_font() -> str:
+    """当前界面字体族名（用户设置优先，缺省用系统字体）。
+
+    插件拼样式表时用；SDK 里以 global_font_family 导出。
+    QSS 里的字体族必须显式写出，部分控件会被父级 QSS 覆盖。
+    """
     global _cached_font_family
     if _cached_font_family is None:
         from app.utils.config import Settings
@@ -153,6 +158,11 @@ def get_ui_font_size() -> int:
 
 def scale_font_size(size: int) -> int:
     # 确保缓存已填充（首次调用时），后续直接用缓存值
+    """按用户字号设置缩放字体尺寸（最小 8px）。
+
+    插件自绘界面时用：scale_font_size(14) 得到当前应显示的像素值。
+    不要硬编码 px——用户改字号后硬编码不会跟随。
+    """
     if _cached_font_size_key is None:
         get_ui_font_size_key()
     return max(8, int(size) + _cached_font_size_delta)
@@ -169,6 +179,10 @@ def scale_icon_size(size: int) -> int:
 
 
 def font_size_css(size: int) -> str:
+    """返回可拼进样式表的 font-size 片段（已按用户字号缩放）。
+
+    例：QLabel.setStyleSheet(font_size_css(14)) → 'font-size: 16px;'。
+    """
     return f"font-size: {scale_font_size(size)}px;"
 
 

@@ -159,7 +159,7 @@ class FirstRunGuide(ScrollArea):
             MODE_NONE: "不加密 · API Key 以明文保存在配置文件中。",
         }
         mode = self.cfg.secret_mode.value
-        hint = modes.get(mode, "选择服务商密钥的保存方式。")
+        hint = modes.get(mode, "选择供应商密钥的保存方式。")
         if mode == MODE_KEYRING and not SecretStore().available:
             hint = "本机钥匙串不可用，密钥将以明文保存。可改用密码加密。"
         self.key_status.setText(hint)
@@ -177,9 +177,9 @@ class FirstRunGuide(ScrollArea):
         if model:
             hint, action = f"当前聊天模型 · {model}", "开始对话"
         elif has_provider:
-            hint, action = "服务商已连接，选择一个模型即可开始对话。", "选择模型"
+            hint, action = "供应商已连接，选择一个模型即可开始对话。", "选择模型"
         else:
-            hint, action = "连接聊天模型，开始你的第一段对话。", "添加服务商"
+            hint, action = "连接聊天模型，开始你的第一段对话。", "添加供应商"
         self.model_status.setText(hint)
         self.primary.setText(action)
         self.skip.setVisible(not model)

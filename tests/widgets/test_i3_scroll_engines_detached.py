@@ -3,8 +3,9 @@
 
 断言：
 1. 三处落点源码不再实例化 SmoothScrollDelegate（静态守卫）
-2. 落点 1/2 走 install_fast_wheel(step_ratio=0.4)；落点 3 额外断言
-   setSmoothMode(NO_SMOOTH) 关引擎 + native_scrollbar=False（保 Fluent 条显隐链）
+2. 落点 1（用户气泡 PlainTextViewer）/ 2（输入框）均走 step_ratio=1.0
+   （= Qt 原生速度）；落点 2 额外断言 setSmoothMode(NO_SMOOTH) 关引擎 +
+   native_scrollbar=False（保 Fluent 条显隐链）
 3. 行为：滚轮事件经 _FastWheelFilter 后 scrollbar value 立即单步到位
    （smooth_ms=0 无动画插值），高精度触控板 delta（非 120 倍数）放行走原生
 """
@@ -39,12 +40,12 @@ def test_no_smooth_scroll_delegate_instantiation_left():
 
 
 def test_three_call_sites_wired_correctly():
-    """落点参数断言：消息卡走接管器 step_ratio=0.4；输入框关引擎+native_scrollbar=False"""
+    """落点参数断言：两处内滚容器均用原生步长；输入框关引擎+native_scrollbar=False"""
     viewers = _FILES["viewers"].read_text(encoding="utf-8")
-    assert "install_fast_wheel(self.text_edit, step_ratio=0.4)" in viewers
+    assert "install_fast_wheel(self.text_edit, step_ratio=1.0)" in viewers
     inp = _FILES["input"].read_text(encoding="utf-8")
     assert inp.count("setSmoothMode(SmoothMode.NO_SMOOTH)") == 2, "输入框两方向平滑引擎均须关闭"
-    assert "install_fast_wheel(self, step_ratio=0.4, native_scrollbar=False)" in inp
+    assert "install_fast_wheel(self, step_ratio=1.0, native_scrollbar=False)" in inp
 
 
 def test_fast_wheel_single_step_no_interpolation():

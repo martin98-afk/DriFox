@@ -232,8 +232,34 @@ class TestInstallerRemoveSuppression:
 
 
 class TestCrossPluginBatchEmit:
-    def test_cross_plugin_changes_emit_single_full_reload(self, tmp_path, monkeypatch, qtbot):
-        """跨插件批量变更 → 整批只 emit 一次 ("","")（合并为全量重载请求）
+    def test_consumes_pending_paths_without_full_reload(self, monkeypatch):
+        """抑制期保存的路径在消费时保留精准批次内容"""
+        import threading
+
+        from PyQt5.QtCore import QObject
+
+        svc = PluginHostService.__new__(PluginHostService)
+        QObject.__init__(svc)
+        svc._watcher_pending_reload = True
+        svc._watcher_pending_changes = [(1, "C:/plugins/plug-a/ui/card.py")]
+        svc._watcher_pending_lock = threading.Lock()
+        svc._watcher_prefixes_ref = [{"c:/plugins/plug-a": "plug-a"}]
+        seen = []
+        monkeypatch.setattr(
+            svc,
+            "_emit_precise_known_changes",
+            lambda changes, prefixes: seen.append((changes, prefixes)) or True,
+        )
+
+        assert svc.consume_watcher_pending() is True
+        assert seen == [
+            ([(1, "C:/plugins/plug-a/ui/card.py")], {"c:/plugins/plug-a": "plug-a"})
+        ]
+        assert svc._watcher_pending_reload is False
+        assert svc._watcher_pending_changes == []
+
+    def test_cross_plugin_changes_emit_precise_targets(self, tmp_path, monkeypatch, qtbot):
+        """跨插件批量变更 → 按插件和组件分别 emit，不触发全量重载
 
         回归锁定（卡死根因之三）：旧实现逐 (插件,组件) emit——39 插件批次产生
         90+ 个排队信号（实测 22 秒 148 次 emit），主线程「首个同步重载 + 300ms
@@ -300,6 +326,11 @@ class TestCrossPluginBatchEmit:
         try:
             assert entered.wait(5.0), "watcher 线程未在超时内消费测试批次"
             qtbot.wait_until(lambda: len(received) >= 1, timeout=5000)
-            assert received == [("", "")], f"跨插件批次应合并为一次全量重载请求，实际: {received}"
+            assert received == [
+                ("plug-a", "commands"),
+                ("plug-a", "ui"),
+                ("plug-b", "skills"),
+                ("plug-b", "ui"),
+            ], f"跨插件批次应按插件和组件精准派发，实际: {received}"
         finally:
             svc._stop_plugin_watcher()

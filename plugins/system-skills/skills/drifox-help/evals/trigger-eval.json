@@ -1,0 +1,137 @@
+{
+  "description": "drifox-help 触发评测：正例应进入本技能并选中正确专题，反例应路由到插件开发或其他技能，边界考察「用」与「做」的分界",
+  "cases": [
+    {
+      "id": "H01",
+      "type": "positive",
+      "query": "软件启动就闪退，日志在哪看",
+      "expected_route": "drifox-help:system-dirs.md 第二节（crash_*.log）"
+    },
+    {
+      "id": "H02",
+      "type": "positive",
+      "query": "左侧栏原来的一个入口不见了，是不是插件坏了",
+      "expected_route": "drifox-help:system-dirs.md 第三节（功能不见了）+ system-dirs.md 第二节 plugins.log"
+    },
+    {
+      "id": "H03",
+      "type": "positive",
+      "query": "想彻底重置软件但保留会话记录，该删哪些文件",
+      "expected_route": "drifox-help:system-dirs.md 第三节（重置但不想全丢，破坏程度阶梯）"
+    },
+    {
+      "id": "H04",
+      "type": "positive",
+      "query": ".drifox 目录里 plugins 和 plugin_data 有什么区别",
+      "expected_route": "drifox-help:system-dirs.md 第四节（插件的数据在哪）"
+    },
+    {
+      "id": "H05",
+      "type": "positive",
+      "query": "这软件各个部分是怎么拼起来的，我想搞清楚整体结构",
+      "expected_route": "drifox-help:architecture.md"
+    },
+    {
+      "id": "H06",
+      "type": "positive",
+      "query": "我想加个功能，这个应该去设置里找还是需要装插件",
+      "expected_route": "drifox-help:architecture.md 第七节（什么时候该找插件、什么时候该找设置）"
+    },
+    {
+      "id": "H07",
+      "type": "positive",
+      "query": "模型报错 401 Missing API key 怎么办",
+      "expected_route": "drifox-help:system-dirs.md 第三节（模型报错表）+ models.md"
+    },
+    {
+      "id": "H08",
+      "type": "positive",
+      "query": "对话发不出去，怎么判断是我网络问题还是软件问题",
+      "expected_route": "drifox-help:architecture.md 第八节（辨别软件问题还是插件问题）+ system-dirs.md"
+    },
+    {
+      "id": "H09",
+      "type": "positive",
+      "query": "插件装上了但设置里没出现它的配置页",
+      "expected_route": "drifox-help:system-dirs.md 第三节（插件加载失败）+ 第四节（plugin_data/config.json）"
+    },
+    {
+      "id": "H10",
+      "type": "positive",
+      "query": "想给作者报 bug，需要提供什么信息",
+      "expected_route": "drifox-help:system-dirs.md 第六节（报告问题要带什么）"
+    },
+    {
+      "id": "H11",
+      "type": "positive",
+      "query": "软件好卡，怎么看出来是哪个插件拖慢的",
+      "expected_route": "drifox-help:system-dirs.md 第二节（anomaly_*.log）+ 第三节"
+    },
+    {
+      "id": "H12",
+      "type": "positive",
+      "query": "内置插件的代码能看吗，我想学它是怎么写的",
+      "expected_route": "drifox-help:system-dirs.md 第五节（_internal/plugins/ 是明文）+ 转 plugin-creator"
+    },
+    {
+      "id": "H13",
+      "type": "negative",
+      "query": "帮我写一个能查数据库的 AI 工具插件",
+      "expected_route": "plugin-creator:tools 组件（这是开发，不是使用）"
+    },
+    {
+      "id": "H14",
+      "type": "negative",
+      "query": "我要做一个悬浮卡显示 token 用量",
+      "expected_route": "ui-plugin-creator（UI 插件开发）"
+    },
+    {
+      "id": "H15",
+      "type": "negative",
+      "query": "主程序里 chat_worker 的 send 尖峰怎么优化",
+      "expected_route": "drifox-dev（改主程序）"
+    },
+    {
+      "id": "H16",
+      "type": "negative",
+      "query": "帮我把这段 Python 代码改成异步的",
+      "expected_route": "不触发本技能（通用编码任务）"
+    },
+    {
+      "id": "H17",
+      "type": "negative",
+      "query": "这个项目的测试命令是什么",
+      "expected_route": "读项目 AGENTS.md（项目约定，不是 drifox-help）"
+    },
+    {
+      "id": "H18",
+      "type": "near-miss",
+      "query": "我自己写的插件加载失败了，报 api_version 高于宿主支持",
+      "expected_route": "偏 drifox-help（排障：system-dirs.md 第三节插件加载失败表），但要判断用户是插件作者还是使用者"
+    },
+    {
+      "id": "H19",
+      "type": "near-miss",
+      "query": "内置的主题插件是怎么实现视频背景的",
+      "expected_route": "偏 drifox-help（指出 _internal/plugins/ 可读）+ plugin-creator 的 themes.md（要改的话）"
+    },
+    {
+      "id": "H20",
+      "type": "ambiguous",
+      "query": "会话存不下来，是不是 storages 插件的问题",
+      "expected_route": "drifox-help（先查 store.log 与 StorageRegistry 降级）；要写存储插件才转 plugin-creator"
+    },
+    {
+      "id": "H21",
+      "type": "ambiguous",
+      "query": "想清一下磁盘但怕删错东西",
+      "expected_route": "drifox-help:system-dirs.md 第一节（目录全图，可删/不可删）+ 硬停止条款"
+    },
+    {
+      "id": "H22",
+      "type": "negative",
+      "query": "帮我把这个插件的图标改成圆角的",
+      "expected_route": "ui-plugin-creator（改现有插件样式）"
+    }
+  ]
+}

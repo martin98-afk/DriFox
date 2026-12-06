@@ -23,6 +23,9 @@ from app.tools.tool_name_mapper import ToolNameMapper
 # 预编译正则表达式
 _FILE_PREFIX_PATTERN = re.compile(r"^file:/{1,3}")
 
+# 插件工具在主线程执行超过此毫秒数即告警（见 _execute_registered_tool 的 _run）
+_MAIN_THREAD_TOOL_WARN_MS = 50.0
+
 from app.core.lsp.lsp_manager import get_lsp_manager
 from app.tools import BuiltinTools, ToolResult
 from app.utils.utils import resolve_path
@@ -1154,10 +1157,24 @@ class ToolExecutor:
             has_ctx = True
 
         def _run():
-            if has_ctx:
-                result = impl(tool_ctx=ctx, **args)
-            else:
-                result = impl(**args)
+            # 主线程守卫：工具 impl 的正常执行面是 worker 线程 / 工具线程池，
+            # 落到主线程就是 UI 冻结源（hook、能力池构建也在 _run 外，这里只量
+            # impl 本身）。只告警不改行为——存量调用点（如插件自动化工具）会
+            # 立刻炸，需要逐个改造而不是拦死。
+            _t0 = time.monotonic()
+            try:
+                if has_ctx:
+                    result = impl(tool_ctx=ctx, **args)
+                else:
+                    result = impl(**args)
+            finally:
+                if threading.current_thread() is threading.main_thread():
+                    _ms = (time.monotonic() - _t0) * 1000
+                    if _ms > _MAIN_THREAD_TOOL_WARN_MS:
+                        logger.warning(
+                            f"[ToolOnMainThread] tool={tool_name} 在主线程执行 {_ms:.0f}ms"
+                            "（应走 worker/工具线程池，长时间持有会冻结界面）"
+                        )
             if isinstance(result, ToolResult):
                 return result
             return ToolResult(True, content=str(result))
@@ -1184,8 +1201,10 @@ class ToolExecutor:
             logger.error("[ToolExecutor] _mcp_manager not accessible")
             return ToolResult(False, error="MCP 管理器不可用")
 
-        if not mcp_manager or not mcp_manager.is_connected:
-            return ToolResult(False, error="MCP 未连接，请先配置并连接 MCP 服务器")
+        if not mcp_manager:
+            return ToolResult(False, error="MCP 未连接，请先配置并启用 MCP 连接器")
+        if not mcp_manager.is_connected:
+            return ToolResult(False, error="MCP 未连接。请用 mcp_manage 的 list 查看配置，再用 enable 请求启动目标服务器。")
 
         try:
             result = mcp_manager.call_tool_sync(tool_name, args)

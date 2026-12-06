@@ -224,15 +224,23 @@ class ApprovalReviewTask(QRunnable):
                     max_tokens=2000,
                 )
 
-            raw = create_api_call_with_retry(
-                client,
-                create_task,
-                # 审批场景收紧：单次短输出调用，失败快速回落人工，
-                # 不能继承主对话默认的 15 次 × 5s 重试节奏
-                max_retries=1,
-                retry_delay=2.0,
-                cancel_check=self.cancel_check,
-            )
+            try:
+                raw = create_api_call_with_retry(
+                    client,
+                    create_task,
+                    # 审批场景收紧：单次短输出调用，失败快速回落人工，
+                    # 不能继承主对话默认的 15 次 × 5s 重试节奏
+                    max_retries=1,
+                    retry_delay=2.0,
+                    cancel_check=self.cancel_check,
+                )
+            finally:
+                # 审核是短命任务，client 不关就每次审核泄一个连接池（对齐 chat_worker
+                # _close_http_client：openai __del__ 会同步 close，留在 gc 里可能落主线程）
+                try:
+                    client.close()
+                except Exception as close_err:  # noqa: BLE001 — 关闭失败不影响审核结果
+                    logger.debug(f"[ApprovalReview] 关闭 client 失败: {close_err}")
             if not raw or not raw.strip():
                 # 空响应单列：与「输出了但格式不对」区分，便于定位
                 # （典型：reasoning 模型思考占满 max_tokens / 端点异常）

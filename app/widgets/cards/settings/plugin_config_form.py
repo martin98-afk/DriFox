@@ -10,7 +10,7 @@
     bool          → SwitchButton
     select        → SelectComboRow（ComboBox）
     number        → SpinBox
-    model         → SelectComboRow（provider.list × model.enumerate 动态填充）
+    model         → ModelPickerRow（服务商 + 模型两级下拉，provider.list × model.enumerate 动态填充）
     link          → HyperlinkButton
     action        → PrimaryPushButton（ToolActionDialog 声明式编排）
 
@@ -42,6 +42,7 @@ from loguru import logger
 
 from app.plugins.managers.plugin_config_store import PluginConfigStore
 from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
+from app.widgets.cards.settings.model_picker import FOLLOW_LABEL, ModelPickerRow, build_model_tree
 
 
 class _PlainEdit(TextEdit):
@@ -175,7 +176,7 @@ class PluginConfigForm(QWidget):
         self._plugin_name = plugin_name
         self._rows: Dict[str, QWidget] = {}
         self._bool_switches: Dict[str, SwitchButton] = {}
-        self._model_options = None
+        self._model_tree = None
         # 文本字段回显基线：记录最近一次 setText 的值，用于判断"内容是否真正变化"
         self._echoed: Dict[str, str] = {}
         # 回显/程序化设值期间置位，阻断信号触发 _on_field_changed（防循环写盘）
@@ -210,17 +211,14 @@ class PluginConfigForm(QWidget):
             self._rows[f.key] = combo
             self._add_field_row(f, combo)
         elif f.type == "model":
-            # 模型选择下拉：选项走 provider.list × model.enumerate 能力动态填充，
-            # 首项「跟随当前会话模型」= 空值；存储与保存语义同 select
-            if self._model_options is None:
-                self._model_options = self._load_model_options()
-            options = self._model_options
-            if f.placeholder:
-                options = (("", f.placeholder), *options[1:])
-            combo = SelectComboRow(options, self)
-            combo.valueChanged.connect(lambda _v, _k=f.key: self._on_field_changed(_k))
-            self._rows[f.key] = combo
-            self._add_field_row(f, combo)
+            # 模型选择：服务商 + 模型两级下拉，选项走 provider.list × model.enumerate
+            # 能力动态填充；服务商首项「跟随当前会话模型」= 空值（f.placeholder 可改名）
+            if self._model_tree is None:
+                self._model_tree = self._load_model_tree()
+            picker = ModelPickerRow(self._model_tree, follow_label=f.placeholder or FOLLOW_LABEL, parent=self)
+            picker.valueChanged.connect(lambda _v, _k=f.key: self._on_field_changed(_k))
+            self._rows[f.key] = picker
+            self._add_field_row(f, picker)
         elif f.type == "number":
             spin = SpinBox(self)
             spin.setRange(f.min if f.min is not None else 0, f.max if f.max is not None else 2147483647)
@@ -256,42 +254,23 @@ class PluginConfigForm(QWidget):
             edit.editingFinished.connect(lambda _k=f.key: self._on_field_changed(_k))
             self._add_field_row(f, edit)
 
-    def _load_model_options(self) -> tuple:
-        """模型下拉选项：首项「跟随当前会话模型」+ provider.list × model.enumerate。
+    def _load_model_tree(self) -> list:
+        """两级下拉的服务商树：provider.list × model.enumerate（按本插件 manifest 授权）。
 
-        能力授权按本插件 manifest 裁剪；能力不可用（旧宿主 / 无活跃窗口 /
-        未声明能力）时只剩首项，下拉仍可用（存空值 = 跟随会话模型）。
+        能力不可用（旧宿主 / 无活跃窗口 / 未声明能力）时为空树，下拉仍可用
+        （存空值 = 跟随会话模型）。
         """
-        options: list = [("", "跟随当前会话模型")]
-        seen: set = {""}
         try:
             from app.plugins.capabilities.resolve import caps_for
 
             list_providers = caps_for("provider.list", plugin=self._plugin_name, surface="ui")
             enumerate_models = caps_for("model.enumerate", plugin=self._plugin_name, surface="ui")
             if not callable(list_providers) or not callable(enumerate_models):
-                return tuple(options)
-            for p in list_providers() or []:
-                if not isinstance(p, dict):
-                    continue
-                display = str(p.get("display_name") or p.get("id") or "").strip()
-                pid = str(p.get("id") or "").strip()
-                if not display or not pid:
-                    continue
-                for m in enumerate_models(pid) or []:
-                    if not isinstance(m, dict):
-                        continue
-                    name = str(m.get("name") or "").strip()
-                    if not name:
-                        continue
-                    value = f"{display}:{name}"
-                    if value in seen:
-                        continue
-                    seen.add(value)
-                    options.append((value, value))
+                return []
+            return build_model_tree(list_providers, enumerate_models)
         except Exception as e:  # noqa: BLE001 - 选项加载失败不阻断卡构建
             logger.debug(f"[PluginConfigForm] 模型选项加载失败: {e}")
-        return tuple(options)
+            return []
 
     @staticmethod
     def _style_hint(label: CaptionLabel) -> None:

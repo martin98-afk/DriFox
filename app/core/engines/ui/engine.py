@@ -245,7 +245,8 @@ class UIEngine(BaseEngine):
             return policy
         # ★ T28：UI 显式开启（用户调整过该工具）→ UI 为准，放行（跳过模板 deny）
         # 与子智能体 _check_ui_tool_permission 语义一致："UI 覆盖模板"
-        if controller is not None and controller.is_user_modified(check_name):
+        # 本地同名工具的显式开启不能代替 MCP 工具的角色授权。
+        if controller is not None and check_name == tool_name and controller.is_user_modified(check_name):
             logger.debug(f"[ToolToggle] tool={tool_name} 用户显式开启，放行（覆盖模板）")
             return "allow"
         # ========== 工具开关过滤结束 ==========

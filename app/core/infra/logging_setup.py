@@ -59,8 +59,25 @@ LOG_ROUTES: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
         ),
         ("app.tools.mcp_tools",),
     ),
-    # 插件加载/热更/插件宿主/系统插件代码
-    ("plugins.log", ("app.plugins", "app.core.services.plugin_host_service", "plugins"), ()),
+    # 插件加载/热更/插件宿主/系统插件代码 + 用户插件的运行时模块
+    # 后两个前缀是用户插件被 import 后的真实模块名（loader 拼的）：
+    #   _plugin_tool_<插件>_<文件>        ← plugin_tool_loader
+    #   drifox_rt_<组件>_<插件>_<文件>    ← runtime_component_loader（ui/gateways/...）
+    # 不纳入时插件自身日志只会落 all.log，与宿主其他模块混在一起，开发时无法定位。
+    (
+        "plugins.log",
+        (
+            "app.plugins",
+            "app.core.services.plugin_host_service",
+            "plugins",
+            "_plugin_tool_",
+            "drifox_rt_",
+            # plugin.log 能力产出的记录：name 形如 plugin.<插件名>
+            # 用字面前缀（尾下划线规则不适用点号分隔，故直接给完整段）
+            "plugin",
+        ),
+        (),
+    ),
     # UI 组件与窗口
     (
         "ui.log",

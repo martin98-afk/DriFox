@@ -91,8 +91,8 @@ def _make_worker(fake_client, hook_queue, monkeypatch):
     return worker
 
 
-def test_interject_during_retry_wait_aborts_retry(monkeypatch):
-    """核心场景：重试退避等待期间有插话 → 立即放弃剩余重试，不再打第二次 API。"""
+def test_interject_before_request_aborts_api_call(monkeypatch):
+    """插话在 API attempt 开始前到达 → 先回主循环注入，不发送旧上下文请求。"""
     hook_q = queue.Queue()
     hook_q.put({"role": "user", "content": "插话", "_interject": True})
     client = _FakeClient("Streaming response failed: [503] The request queue is full.")
@@ -100,7 +100,7 @@ def test_interject_during_retry_wait_aborts_retry(monkeypatch):
 
     result = worker._make_api_call([{"role": "user", "content": "hi"}])
 
-    assert client.calls == 1, f"插话应掐断重试，实际调用 {client.calls} 次"
+    assert client.calls == 0, f"插话待处理时不应发出 API 请求，实际调用 {client.calls} 次"
     assert result == (None, None)
     # 探测不消费：插话仍留在队列，交给循环顶部 _inject_pending_hook_messages 注入
     assert hook_q.qsize() == 1, "探测插话不得消费队列"

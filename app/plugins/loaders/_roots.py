@@ -21,6 +21,27 @@ _ROOT_KIND_USER = "user"  # 用户数据目录 <app_data>/plugins/
 _ROOT_KIND_PRIORITY: Dict[str, int] = {_ROOT_KIND_SYSTEM: 0, _ROOT_KIND_USER: 1}
 
 
+def plugin_roots() -> List[Path]:
+    """插件扫描根（公开 API，等价 ``_plugin_roots()``）。
+
+    插件用它定位自己的安装目录、遍历其他插件、写跨插件工具时需要。
+
+    返回顺序：[系统根(项目工作树 plugins/), 用户根(<app_data>/plugins/)]。
+    安全模式下只返回系统根（与扫描行为一致）。
+
+    Returns:
+        List[Path]：已存在的根目录列表（绝对路径；不存在的根被过滤）。
+    """
+    out: List[Path] = []
+    for p in _plugin_roots():
+        try:
+            if p.exists():
+                out.append(p.resolve())
+        except OSError:
+            continue
+    return out
+
+
 def _plugin_roots() -> List[Path]:
     """插件扫描根：项目 plugins/（含 system）+ 用户插件目录
 
@@ -64,6 +85,33 @@ def _is_selected_plugin_dir(directory: Path) -> bool:
     pm = PluginManager.get_instance()
     selected = pm.get_plugin(directory.name) if pm.is_initialized() else None
     return selected is None or selected.path == directory or selected.path.resolve() == directory.resolve()
+
+
+def _ordered_plugin_dirs(plugin_root: Path) -> List[Path]:
+    """列出插件根下的子目录，按前置依赖拓扑序排列。
+
+    无依赖声明时与 ``sorted(plugin_root.iterdir())`` 逐项一致（现状零变化）。
+    PluginManager 未初始化 / 查询失败 → 退回字典序（loader 可独立运行）。
+    """
+    try:
+        entries = sorted(plugin_root.iterdir())
+    except OSError:
+        return []
+    try:
+        from app.plugins.managers.plugin_manager import PluginManager
+
+        pm = PluginManager.get_instance()
+        if not pm.is_initialized():
+            return entries
+        rank = {p.name: i for i, p in enumerate(pm.iter_load_order())}
+    except Exception as e:
+        # 拓扑序不可用时静默退回字典序会让加载顺序无痕改变，留一条 debug 便于定位
+        logger.debug(f"[Loaders] 拓扑序不可用，退回字典序: {e}")
+        return entries
+    if not rank:
+        return entries
+    # 未在 PluginManager 登记的目录（独立 loader 场景）排在后面，保持字典序
+    return sorted(entries, key=lambda d: (rank.get(d.name, len(rank)), d.name))
 
 
 def _is_plugin_load_blocked(plugin_name: str, *, log_tag: str) -> bool:

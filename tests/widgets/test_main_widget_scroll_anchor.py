@@ -1148,7 +1148,10 @@ def test_wheel_requests_visible_cards_while_scrolling(qtbot):
         QApplication.sendEvent(viewport, wheel)
         qtbot.wait(15)
     assert bar.value() == bar.maximum() - 12 * 48
-    assert len(landings) >= 2
+    # _scroll_sync_timer 滚动中同步拍已从 32ms 收敛到 100ms（singleShot）：
+    # 12×15ms=180ms 的滚轮突发内只够 1 拍，不再要求 >=2。真正的正确性由
+    # 下方「停手后末拍收敛到最终视口位置」保证（跟手由 Qt 原生滚动条负责）。
+    assert len(landings) >= 1
     expected = win._viewport_reading_position()
     qtbot.waitUntil(lambda: landings[-1] == expected)
 

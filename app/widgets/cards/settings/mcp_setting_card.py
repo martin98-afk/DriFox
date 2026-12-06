@@ -41,9 +41,9 @@ from qfluentwidgets import (
 from app.utils.app_icon import AppIcon
 
 from app.core.tools.mcp_lsp_safety import (
-    confirm_by_key,
-    is_pending_confirm_by_key,
+    derive_gate_key,
     is_session_denied,
+    is_pending_confirm_by_key,
 )
 from app.tools.mcp_tools import MCPState
 from app.utils.config import Settings
@@ -1175,8 +1175,6 @@ class MCPListSettingCard(ExpandSettingCard):
         # 热重载置脏：卡片不可见/折叠时 _refresh 全量重建（逐行 MCPServerRow + 布局计算）
         # 纯属白干，置脏延迟到 showEvent/展开时补刷（watchdog 61 次 500ms+ 阻塞治理）
         self._hot_reload_dirty = False
-        # need_confirm 确认弹窗去重：key → InfoBar。同 key 多次失败回调只保留首个弹窗
-        self._confirm_bars: Dict[str, object] = {}
         # 状态轮询定时器（3秒刷新一次连接状态指示灯 + token 占用）
         self._status_timer = QTimer(self)
         self._status_timer.setInterval(3000)
@@ -1483,92 +1481,8 @@ class MCPListSettingCard(ExpandSettingCard):
         QTimer.singleShot(0, lambda: self._hot_connect(name, config, force=True))
 
     def _mcp_gate_key(self, name: str) -> str:
-        """按服务器名推导门禁 key（与 mcp_lsp_safety 门禁拼接口径一致）。
-
-        key 绑定启动配置指纹（command+args，args 含 command 本体与
-        mcp_tools 调用点口径一致）：配置变更后旧 key 失配，需重新确认。
-
-        必须复刻门禁侧的 stdio 命令回落（_lifespan_stdio 先
-        _resolve_stdio_command 再算指纹）。否则配置声明 python3 而本机
-        实际回落 python 时两侧指纹错位：待确认守卫永不命中（每次热重载
-        广播都对同一台服务器发起注定被拦的连接，日志刷屏），且确认/拒绝
-        写入错位 key，点「允许启动」也无法放行。
-        """
-        from app.core.tools.mcp_lsp_safety import config_hash, plugin_from_source, server_key
-        from app.tools.mcp_tools import _resolve_stdio_command
-
-        server_cfg = next((s for s in self._get_servers() if s.get("name", "") == name), {})
-        src = server_cfg.get("_source", "")
-        cmd = server_cfg.get("command", "") or ""
-        raw_args = list(server_cfg.get("args") or [])
-        # 与 _lifespan_stdio 同口径：先回落 command（python3→python），再拼 [cmd]+args 算指纹
-        cmd, raw_args = _resolve_stdio_command(cmd, raw_args)
-        cmd_args = [cmd] + raw_args if cmd else raw_args
-        chash = config_hash(cmd, cmd_args)
-        return server_key("mcp", plugin_from_source(src), name, chash)
-
-    def _show_mcp_confirm_bar(self, name: str, key: str):
-        """need_confirm 确认弹窗：带「允许启动/本次拒绝」按钮，同 key 去重只弹一个"""
-        if key in self._confirm_bars:
-            logger.debug(f"[MCP] '{name}' 待确认弹窗已存在，跳过重复弹窗")
-            return
-
-        from PyQt5.QtCore import Qt
-        from PyQt5.QtWidgets import QHBoxLayout, QWidget
-        from qfluentwidgets import InfoBar, InfoBarIcon, InfoBarPosition, PrimaryPushButton, PushButton
-        from app.widgets.tab_manager_window import TabManagerWindow
-
-        _parent = TabManagerWindow.get_instance() or self.window()
-        # 展示完整启动命令行（盲确认修复：此前仅提示来源，用户看不到将执行什么）
-        server_cfg = next((s for s in self._get_servers() if s.get("name", "") == name), {})
-        cmd = str(server_cfg.get("command", "") or "")
-        cmd_args = " ".join(str(a) for a in (server_cfg.get("args") or []))
-        infobar = InfoBar(
-            icon=InfoBarIcon.WARNING,
-            title=f"MCP 安全确认: {name}",
-            content=(
-                f"command: {cmd}\n"
-                f"args: {cmd_args}\n"
-                "该服务器来自非内置源（用户级插件），确认后将绑定以上启动配置；配置变更需重新确认。"
-            ),
-            orient=Qt.Vertical,
-            isClosable=False,
-            duration=-1,
-            position=InfoBarPosition.BOTTOM,
-            parent=_parent,
-        )
-        self._confirm_bars[key] = infobar
-
-        btn_container = QWidget()
-        btn_layout = QHBoxLayout(btn_container)
-        btn_layout.setContentsMargins(0, 0, 0, 0)
-        btn_layout.setSpacing(8)
-
-        def _allow():
-            confirm_by_key(key, allow=True)
-            self._confirm_bars.pop(key, None)
-            infobar.close()
-            self._hot_connect(name, server_cfg, force=True)
-
-        def _deny():
-            confirm_by_key(key, allow=False)
-            self._confirm_bars.pop(key, None)
-            infobar.close()
-            self._refresh_status_dots()
-
-        btn_allow = PrimaryPushButton("允许启动")
-        btn_allow.setFixedWidth(90)
-        btn_allow.clicked.connect(_allow)
-        btn_layout.addWidget(btn_allow)
-
-        btn_deny = PushButton("本次拒绝")
-        btn_deny.setFixedWidth(90)
-        btn_deny.clicked.connect(_deny)
-        btn_layout.addWidget(btn_deny)
-
-        infobar.widgetLayout.addWidget(btn_container, 0, Qt.AlignRight)
-        infobar.destroyed.connect(lambda *_: self._confirm_bars.pop(key, None))
-        infobar.show()
+        config = next((s for s in self._get_servers() if s.get("name") == name), {})
+        return derive_gate_key("mcp", name, config)
 
     def _on_hot_connect_result(self, name: str, success: bool, error_msg: str = ""):
         """连接结果回调（主线程，可安全操作 UI）"""
@@ -1586,18 +1500,6 @@ class MCPListSettingCard(ExpandSettingCard):
                 # 防重丢弃：另一入口正在连接同一服务器，属正常竞态抑制，
                 # 不是失败，不弹错误提示（否则热重载+开关并发时频繁误报）
                 logger.debug(f"[MCP] '{name}' 连接请求被防重丢弃（已有连接在进行中）")
-                return
-            if "（need_confirm）" in hint:
-                # 门禁待确认：弹「允许/拒绝」确认框（同 key 去重），不再重复发起自动重连
-                # （修复：确认 UI 此前未接线，need_confirm 成死路；且插件批量安装时
-                # 每次热重载广播都对同一台服务器重复发起注定被拦的连接）
-                key = self._mcp_gate_key(name)
-                logger.warning(f"[MCP] '{name}' 非内置源首次启动，等待用户确认 (key={key})")
-                self._show_mcp_confirm_bar(name, key)
-                return
-            if "（denied）" in hint and is_session_denied(self._mcp_gate_key(name)):
-                # 用户已明确拒绝：本会话内静默，不再弹失败提示刷屏
-                logger.debug(f"[MCP] '{name}' 已被用户拒绝，本会话内静默")
                 return
             if "请检查配置类型是否正确" in hint:
                 # 拆分为标题和内容
@@ -2047,7 +1949,8 @@ class MCPListSettingCard(ExpandSettingCard):
             # 门禁待确认的服务器跳过：插件批量安装时每次热重载广播都会走到这里，
             # 不跳过则对同一台待确认服务器重复发起注定被拦的连接（失败日志刷屏）。
             # 用户手动开关（force=True）不受此限，仍可触发确认弹窗。
-            if is_pending_confirm_by_key(self._mcp_gate_key(name)):
+            key = self._mcp_gate_key(name) if s.get("command") else ""
+            if is_pending_confirm_by_key(key) or is_session_denied(key):
                 logger.debug(f"[MCP] '{name}' 待用户确认，跳过自动补连")
                 continue
             # 只重新连接已断开或未连接过的

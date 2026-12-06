@@ -277,6 +277,36 @@ def test_take_batch_placeholder_returns_height(qapp, win):
     assert result[1] == 777, f"高度必须原值交回，实际 {result[1]}"
 
 
+def test_restore_without_placeholder_uses_batch_order_not_stale_layout_index(qapp):
+    """占位失效时，旧布局下标不能让恢复的卡片越过后续批次。"""
+    container = QWidget()
+    layout = QVBoxLayout(container)
+    win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    win.chat_layout = layout
+    win._batch_placeholders = {}
+    win._message_batch = [[{"role": "user", "content": str(idx)}] for idx in range(5)]
+    win._recount_rendered_cards = lambda: None
+
+    for batch_index in (0, 2, 4):
+        card = QWidget(container)
+        card._message_index = batch_index
+        layout.addWidget(card)
+
+    def restore_one(batch, *, batch_offset, anchor_layout_index):
+        card = QWidget(container)
+        card._message_index = batch_offset
+        layout.insertWidget(win._layout_index_for_batch(batch_offset), card)
+
+    win._render_message_to_card = restore_one
+    # 两个占位已从布局摘除，旧 anchor 1 和 3 不再代表其当前插入位置。
+    win._restore_pending_placeholder_batches([(1, 1), (3, 3)])
+
+    actual = [layout.itemAt(i).widget()._message_index for i in range(layout.count())]
+    assert actual == [0, 1, 2, 3, 4]
+    container.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
 # ─── 断言 5：不得残留基于瞬态几何的锚点补偿（源码断言） ─────────────
 
 

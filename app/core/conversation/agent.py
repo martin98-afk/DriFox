@@ -102,6 +102,7 @@ class Agent:
     avatar: Optional[str] = None
 
     model_tier: str = ""
+    model_profile: str = ""
     display_name: str = ""
 
     def is_model_inherit(self) -> bool:
@@ -129,6 +130,7 @@ class Agent:
             steps=data.get("steps"),
             model=data.get("model"),
             model_tier=str(data.get("model_tier") or ""),
+            model_profile=str(data.get("model_profile") or ""),
             display_name=str(data.get("display_name") or ""),
             hidden=data.get("hidden"),
             task_permissions=data.get("task_permissions", {}),
@@ -162,6 +164,8 @@ class Agent:
             result["display_name"] = self.display_name
         if self.model_tier:
             result["model_tier"] = self.model_tier
+        if self.model_profile:
+            result["model_profile"] = self.model_profile
         if self.hidden is True:
             result["hidden"] = True
         if self.task_permissions:
@@ -327,6 +331,8 @@ class PermissionResolver:
         # 遍历所有 key 的别名变体，保证匹配
         for config in (self._global, self._config):
             tool_config = self._get_any_key(config, tool)
+            if tool_config == {} and tool.startswith("mcp__"):
+                tool_config = self._get_any_key(config, "mcp")
             if tool_config == {}:
                 # 【修复】_get_any_key 返回 {} 表示该 tool 在 config 中没有具体规则。
                 # 此时收集通配符 `*` 配置作为兜底（_get_any_key 不处理通配符 key），
@@ -1192,4 +1198,8 @@ def get_available_skills() -> List[Dict]:
 
 
 def create_agent_manager(agents_dir: Optional[str] = None) -> AgentManager:
+    """创建 AgentManager 实例（agents_dir 缺省用标准 agents 目录）。
+
+    插件要枚举/读取智能体定义时用；只要当前智能体信息走能力池 agent.read。
+    """
     return AgentManager.get_instance(agents_dir)

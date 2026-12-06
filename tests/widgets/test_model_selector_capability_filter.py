@@ -52,3 +52,34 @@ def test_selector_data_cur_model_prepend():
     rows, _, _ = build_selector_provider_data(valid, "chat-1")
     assert rows[0][1] == ["m-c", "m-a", "m-b"]
     assert rows[0][1][0] == "m-c"
+
+def test_selector_data_does_not_revive_disabled_current_model():
+    """当前模型被显式关闭时不得前置复活（关闭列表是可见性唯一权威）。"""
+    valid = {
+        "chat-1": {
+            "display_name": "甲",
+            "provider_name": "甲",
+            "模型列表": ["m-a", "m-b", "m-c"],
+            "模型名称": "m-b",
+            "模型关闭列表": ["m-b", "m-c"],
+            "capability_type": "chat",
+        },
+    }
+    rows, _, _ = build_selector_provider_data(valid, "chat-1")
+    assert rows[0][1] == ["m-a"]
+
+
+def test_selector_data_all_models_disabled_yields_empty_list():
+    """全部关闭时列表为空，不得用当前模型兜底。"""
+    valid = {
+        "chat-1": {
+            "display_name": "甲",
+            "provider_name": "甲",
+            "模型列表": ["m-a"],
+            "模型名称": "m-a",
+            "模型关闭列表": ["m-a"],
+            "capability_type": "chat",
+        },
+    }
+    rows, _, _ = build_selector_provider_data(valid, "chat-1")
+    assert rows[0][1] == []

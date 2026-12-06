@@ -69,7 +69,7 @@ def env(tmp_path, monkeypatch, qapp):
         )
     )
     plugins = [
-        _info(tmp_path, "browser", capabilities=["ui.notify"], components={"ui": True, "mcp": True}),
+        _info(tmp_path, "browser", capabilities=["ui.notify", "model.config"], components={"ui": True, "mcp": True}),
         _info(tmp_path, "git-panel", components={"skills": True}),
         _info(tmp_path, "voice-reply", capabilities=["model.config"], components={"tools": True}),
     ]
@@ -132,6 +132,24 @@ def test_filter_pending(env, qapp):
     page._status_combo.setCurrentIndex(page._status_combo.findData("todo"))
     visible = [r._entry.info.name for r in page._rows if not r.isHidden()]
     assert visible == ["voice-reply"]
+
+
+def test_filter_model_users(env, qapp):
+    """「涉及模型」档按 manifest capabilities 推断：只认模型取用能力，读元数据不算"""
+    page = page_mod.PluginSettingsPage()
+    page.reload(force=True)
+    _pump(qapp)
+    # voice-reply 声明 model.config 且有配置；browser 也声明了 model.config 但无 config_schema，
+    # 必须被排除（否则筛出一堆点进去没东西可配的插件）
+    assert {e.info.name: (e.uses_model, e.has_config) for e in page._entries} == {
+        "browser": (True, False),
+        "git-panel": (False, True),
+        "voice-reply": (True, True),
+    }
+    page._status_combo.setCurrentIndex(page._status_combo.findData("model"))
+    visible = [r._entry.info.name for r in page._rows if not r.isHidden()]
+    assert visible == ["voice-reply"]
+    assert page._status_combo.currentText() == "涉及模型 1"
 
 
 def test_filter_keeps_detail_in_results_and_recovers_from_empty(env, qapp):

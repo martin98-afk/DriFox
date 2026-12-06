@@ -33,7 +33,9 @@ class HoverPreviewOverlay(QWidget):
     """
 
     EDGE_INSET = 8
-    MAX_HEIGHT = 520
+    # 预览高度上限：工作台内容（插件卡/待办/团队）常超过 520，取 720 让常见
+    # 窗口高度下基本铺满可用区；实际高度仍被 wh - titlebar - 2*EDGE_INSET 钳制。
+    MAX_HEIGHT = 720
 
     def __init__(self, window: QWidget, side: str, titlebar_h: int):
         super().__init__(window, Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)

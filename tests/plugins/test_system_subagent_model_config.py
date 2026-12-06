@@ -180,8 +180,10 @@ def test_tier_fields_save_and_reopen(qapp, tmp_path, monkeypatch):
     registry = PluginConfigRegistry()
     monkeypatch.setattr(PluginConfigRegistry, "get_instance", lambda: registry)
     monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: str(tmp_path))
-    monkeypatch.setattr(PluginConfigForm, "_load_model_options", lambda self: (("", "跟随当前会话模型"), ("P:M", "P:M")))
-    manifest = json.loads((_MANAGER_PATH.parent / ".drifox-plugin/plugin.json").read_text())
+    monkeypatch.setattr(
+        PluginConfigForm, "_load_model_tree", lambda self: [("P", [("M", False)])]
+    )
+    manifest = json.loads((_MANAGER_PATH.parent / ".drifox-plugin/plugin.json").read_text(encoding="utf-8"))
     schema = parse_config_schema("system-subagent", manifest["config_schema"])
     assert schema is not None
     registry.register(schema)
@@ -190,7 +192,7 @@ def test_tier_fields_save_and_reopen(qapp, tmp_path, monkeypatch):
     assert not switch.isChecked()
     switch.setChecked(True)
     for tier in MODEL_TIERS:
-        picker = form._rows[f"model_{tier}"]._combo
+        picker = form._rows[f"model_{tier}"].provider_combo
         assert picker.currentText() == "跟随统一模型"
         picker.setCurrentIndex(1)
     reopened = PluginConfigForm("system-subagent")
@@ -199,3 +201,84 @@ def test_tier_fields_save_and_reopen(qapp, tmp_path, monkeypatch):
         assert reopened._rows[f"model_{tier}"].currentData() == "P:M"
     reopened._rows["tiered_models"].setChecked(False)
     assert PluginConfigStore().get("system-subagent", "model_top") == "P:M"
+
+
+def test_model_profiles_card_writes_through_two_argument_capability(qapp, monkeypatch):
+    import json
+
+    import importlib
+
+    _load_command_handler()
+    model_profiles_card = importlib.import_module("system_subagent_ui_pkg.model_profiles_card")
+
+    values = {"tiered_models": False, "subagent_model": "", "model_profiles": ""}
+    writes = []
+
+    def read(key, default=""):
+        return values.get(key, default)
+
+    def write(key, value):
+        writes.append((key, value))
+        values[key] = value
+        return True
+
+    def caps_for(capability, **_kwargs):
+        return {
+            "plugin.config.read": read,
+            "plugin.config.write": write,
+        }.get(capability)
+
+    monkeypatch.setattr(model_profiles_card, "caps_for", caps_for)
+    monkeypatch.setattr(model_profiles_card.ModelProfilesCard, "_load_model_tree", lambda _self: [])
+
+    card = model_profiles_card.ModelProfilesCard()
+
+    # 新建：编辑行出现 → 填 ID/名称 → 保存，列表与配置同步
+    card._start_add()
+    assert card._editor is not None
+    card._commit_new({"id": "coding", "label": "编码", "description": "前端实现", "model": ""})
+    profiles = json.loads(values["model_profiles"])
+    assert [p["id"] for p in profiles] == ["top", "high", "medium", "basic", "coding"]
+    assert ("model_profiles", values["model_profiles"]) in writes
+
+    # 非法 ID / 重复 ID 不落库
+    before = values["model_profiles"]
+    card._commit_new({"id": "Bad ID", "label": "", "description": "", "model": ""})
+    assert values["model_profiles"] == before
+    card._commit_new({"id": "coding", "label": "", "description": "", "model": ""})
+    assert values["model_profiles"] == before
+
+    # 删除按 ID，删中间行不会误删后续行
+    card._remove_profile("high")
+    profiles = json.loads(values["model_profiles"])
+    assert [p["id"] for p in profiles] == ["top", "medium", "basic", "coding"]
+    assert card._rows_layout.count() == len(profiles)
+
+    # 至少保留一条：全删会被拒
+    for profile_id in [p["id"] for p in profiles][:-1]:
+        card._remove_profile(profile_id)
+    card._remove_profile(profiles[-1]["id"])
+    assert len(json.loads(values["model_profiles"])) == 1
+
+
+def test_list_model_profiles_hides_models_and_respects_toggle():
+    """工具侧只需 id/名称/场景；分级关闭时一律不给档案。"""
+    import json
+
+    module = _load_manager_module()
+    manager = module.SubAgentManager(agent_manager=None, tool_executor=None, get_llm_config=lambda: {})
+    raw = json.dumps(
+        [{"id": "coding", "label": "编码", "description": "前端实现", "model": "Provider:secret-model"}]
+    )
+    values = {"tiered_models": True, "model_profiles": raw}
+    manager._plugin_config_read = lambda key, default=None: values.get(key, default)
+
+    catalog = manager.list_model_profiles()
+
+    assert catalog == {
+        "enabled": True,
+        "profiles": [{"id": "coding", "label": "编码", "description": "前端实现"}],
+    }
+
+    values["tiered_models"] = False
+    assert manager.list_model_profiles() == {"enabled": False, "profiles": []}

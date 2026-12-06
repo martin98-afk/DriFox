@@ -3898,7 +3898,18 @@ _SKELETON_CACHE_MAX = 48
 # body.welcome-history-open 切换，避免按钮文字与面板状态相反。
 # +1（v121）：欢迎会话搜索框鼠标点击蓝框——pointerdown 打 .pointer-focus 标记，
 # CSS :focus-visible 排除鼠标来源焦点，键盘 Tab 路径保留。
-_SKELETON_CACHE_VERSION = 121
+# +1（v122）：欢迎会话引用按钮默认透明、悬浮整行或键盘聚焦才显示，
+# 保留占位避免布局跳变。不用 pointer-events:none/visibility:hidden——
+# Qt 5.15 WebEngine 下二者不参与 hover 命中链，祖先 :hover 不触发。
+# +1（v123）：v122 首版误带 pointer-events:none 导致 hover 永不显示，
+# 改为纯 opacity-only；升版本强制旧骨架缓存失效。
+# +1（v124）：[DIAG-probe] 引用按钮常显探针，验证按钮是否渲染。
+# +1（v125）：根因 = QtWebEngine 5.15 / Chrome 83 不支持 :focus-visible。
+#   该伪类出现在任何选择器列表里会让整条规则块被丢弃（CSS.supports 实测
+#   False，规则块 rule_count 直接少一条）——hover 显隐与 :focus-visible
+#   同组书写 → hover 规则从未生效，引用按钮永远 opacity:0，焦点处退回
+#   原生黄框。全部改 :focus + .pointer-focus 排除鼠标来源焦点。
+_SKELETON_CACHE_VERSION = 125
 
 
 def _js_literal(value) -> str:

@@ -394,6 +394,16 @@ class OpenAIChatWorker(QThread):
         # ============================================================
 
         # ========== 性能优化：HTTP 客户端和参数缓存 ==========
+        # 连接池归实例独占：ChatWorkerState.http.client 没有写入方，若在此从
+        # state 读回（_sync_state_from_state），每次 _clear_pending_response_state
+        # 都会把它清成 None → 每轮工具迭代重建连接池、旧 client 不 close 只等 gc。
+        self._http_client: Optional[Any] = None
+        # 构造该 client 时用的凭据与端点：401 自愈会改 llm_config["API_KEY"]，
+        # 而 bearer 认证的 Authorization 头在 client 构造时就固化了（
+        # _build_auth_headers 只覆盖 bce）；base_url 同理在构造时固化。
+        # 缓存键必须覆盖两者，否则换 key/换端点会继续打旧配置。
+        self._http_client_key: Optional[str] = None
+        self._http_client_base_url: Optional[str] = None
         self._cached_api_config: Optional[Dict[str, Any]] = None  # 缓存的 API 配置
         self._max_param_retry_count = 10  # 最多重试10次（每收到一个 chunk 重试一次）
         self._cache_tracker = CacheHitRateTracker()  # 缓存命中率追踪器
@@ -628,7 +638,6 @@ class OpenAIChatWorker(QThread):
         self._tool_calls_buffer = s.tool_call.calls_buffer
         self._tool_calls_index_to_id = s.tool_call.index_to_id
         self._reasoning_content = s.response.reasoning_content
-        self._http_client = s.http.client
         self._reasoning_chunks = s.response.reasoning_chunks
         self._response_content_blocks = s.response.content_blocks
         self._tool_execution_cancelled = s.tool_call.execution_cancelled
@@ -637,7 +646,7 @@ class OpenAIChatWorker(QThread):
         self._last_progress_ts = s.response.last_progress_ts
         self._last_line_est = s.response.last_line_est
         self._last_est_len = s.response.last_est_len
-        self._last_compaction_state = s.compaction.last_state
+        # _last_compaction_state 在下方与 _accumulated_tokens 一并处理（单向同步）
         # ⚠️ 会话消息单向同步（初始化读 state，之后以实例为准）。
         # state.session.current_messages 只在构造期写入一次（run 起点快照），
         # 运行中不会随工具迭代推进；若此处反向覆盖，每轮 API 调用前的
@@ -651,7 +660,18 @@ class OpenAIChatWorker(QThread):
         else:
             s.session.current_messages = self._current_session_messages
         self._last_usage = s.session.last_usage
-        self._accumulated_tokens = s.session.accumulated_tokens
+        # ⚠️ 同类单向同步：这两项由 sink / 状态机在实例侧推进，state 无写入方。
+        # 若每次 sync 都从 state 回读，_clear_pending_response_state（每轮 API 调用前）
+        # 会把 _accumulated_tokens 归零（token 累计统计失效）、把 _last_compaction_state
+        # 退回初始值（压缩状态去重失效，每轮重复 emit）。
+        if self.__dict__.get("_accumulated_tokens", None) is None:
+            self._accumulated_tokens = s.session.accumulated_tokens
+        else:
+            s.session.accumulated_tokens = self._accumulated_tokens
+        if self.__dict__.get("_last_compaction_state", None) is None:
+            self._last_compaction_state = s.compaction.last_state
+        else:
+            s.compaction.last_state = self._last_compaction_state
         self._compaction_cache = s.compaction.cache
         self._api_messages_cache = s.api_cache.cache
         self._api_messages_built = s.api_cache.built
@@ -804,6 +824,15 @@ class OpenAIChatWorker(QThread):
         """写入 API 消息缓存并同步 vision 引用标志（唯一授权写入口，防漏记）。"""
         self._api_messages_cache = msgs
         self._api_cache_has_vision_refs = self._scan_vision_refs(msgs)
+        # 同步回 state：_sync_state_from_state 会从 state 回读覆盖实例。漏同步时
+        # 错误重试路径（_clear_pending_response_state）会把 cache 回退到 run 起点
+        # 快照——视觉注入重建的列表（含新图）、自愈修复后的列表全丢，重试请求
+        # 带着旧上下文发出。放在唯一写入口，避免各调用点各补一次又漏。
+        # 用 __dict__ 取 state：__new__ 测试桩未跑 QThread.__init__，直接属性访问
+        # 会触发 sip 的 __getattr__ 抛 RuntimeError（except AttributeError 接不住）。
+        state = self.__dict__.get("_state")
+        if state is not None:
+            state.api_cache.cache = msgs
 
     def _materialize_for_send(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """[方案 A] 发送前物化：从轻量 cache 构造可发送副本（data URI 只在本作用域存在）。
@@ -2143,6 +2172,18 @@ class OpenAIChatWorker(QThread):
         # （~0.3s），仅本函数与异常路径使用，函数内按需加载
         import httpx
 
+        api_key = str(self.llm_config.get("API_KEY", "") or "")
+        base_url = str(self.llm_config.get("API_URL", "") or "")
+        # 凭据/端点变更（401 自愈换 token、插件改配置）必须换 client：
+        # Authorization 与 base_url 都在构造时固化，沿用旧 client 等于拿旧配置重试。
+        # _http_client_key is None = client 非本方法创建（测试/外部注入），不校验直接复用。
+        if (
+            self._http_client is not None
+            and self._http_client_key is not None
+            and (self._http_client_key != api_key or self._http_client_base_url != base_url)
+        ):
+            self._close_http_client()
+
         if self._http_client is None:
             # 无 API key 时剥离 Authorization 头（免 key 匿名调用）：
             # - 本地免认证端点（auth=none，如 Ollama）服务端不校验 key
@@ -2151,10 +2192,12 @@ class OpenAIChatWorker(QThread):
             from app.utils.http_client import build_openai_client
 
             self._http_client = build_openai_client(
-                api_key=self.llm_config.get("API_KEY", ""),
-                base_url=self.llm_config.get("API_URL"),
+                api_key=api_key,
+                base_url=base_url or None,
                 timeout=httpx.Timeout(600.0, connect=60.0),
             )
+            self._http_client_key = api_key
+            self._http_client_base_url = base_url
         return self._http_client
 
 
@@ -2419,8 +2462,8 @@ class OpenAIChatWorker(QThread):
             self._live_session_messages = current_session_messages
 
             # 用当前消息初始化 API 缓存（使 _inject_pending_hook_messages 能正确追加）
+            # state 同步由 _set_api_messages_cache 统一负责（唯一写入口）
             self._set_api_messages_cache(self._serialize_for_api(current_messages).messages)
-            self._state.api_cache.cache = self._api_messages_cache  # 同步到 state，防止 _sync_state_from_state 覆盖
             self._api_messages_built = False
             self._accumulated_tokens = 0  # 重置 token 累加，每个新的对话从零开始
 
@@ -2544,6 +2587,13 @@ class OpenAIChatWorker(QThread):
                 if self._is_cancelled:
                     self._cancel_with_stop_hook(current_messages, current_session_messages)
                     return
+                # 请求进行期间用户可能插话。当前响应即便返回了工具调用，也不再
+                # 启动新一轮工具执行，而是补齐取消结果后由下一轮请求响应插话。
+                interject_tool_results = None
+                if tool_calls_found and self._has_pending_interject():
+                    logger.info("[Interject] 收到用户插话，跳过当前响应请求的工具执行")
+                    interject_tool_results = self._skip_tool_calls_for_interject()
+                    tool_args_pending = False
                 # ====== 实时上下文占用更新（每轮 API 调用后）======
                 # 优先用 API 返回的精确 prompt_tokens，没有则估算
                 from_api = False
@@ -2743,7 +2793,11 @@ class OpenAIChatWorker(QThread):
                 # [ThreadGuard] 工具组执行可能持续几十秒：前后各打一次活动点，
                 # 覆盖「工具内部长跑」与「执行完回归主循环」两端
                 mark_thread_active(self)
-                tool_results = self._execute_all_tools()
+                tool_results = (
+                    interject_tool_results
+                    if interject_tool_results is not None
+                    else self._execute_all_tools()
+                )
                 mark_thread_active(self)
 
                 # ★ 消费 PreToolUse 队列（独立于 PostToolUse 队列）
@@ -3532,6 +3586,11 @@ class OpenAIChatWorker(QThread):
         except Exception as cache_e:
             logger.warning(f"[Vision] Failed to rebuild API cache: {cache_e}")
             self._api_messages_cache = None
+            # state 同步置空（与实例一致）：否则 _sync_state_from_state 回读旧列表，
+            # 「置空让下轮全量重建」的意图失效，重试请求继续用缺图旧 cache
+            _state = self.__dict__.get("_state")
+            if _state is not None:
+                _state.api_cache.cache = None
             self._api_messages_built = False
             self._api_cache_has_vision_refs = None  # cache 置空 → 标志同步回到未知
         return True  # 重建了完整缓存，调用方应跳过 _append_to_api_cache
@@ -4039,9 +4098,9 @@ class OpenAIChatWorker(QThread):
             if self._is_cancelled:
                 logger.info("[API] 重试被用户取消")
                 return None, None
-            # 用户插话打断重试：仅在已失败过一次（attempt > 0）时生效。首次调用前
-            # 队列里的插话属上一轮遗留，循环顶部已消费，此处不打断。
-            if attempt > 0 and self._has_pending_interject():
+            # 用户插话在循环顶部消费后，可能恰好在请求发出前到达。
+            # 每次 attempt 都复核，避免已排队的用户消息被旧上下文请求抢先发送。
+            if self._has_pending_interject():
                 logger.info(f"[API] 检测到用户插话，放弃剩余重试（attempt={attempt}）")
                 return self._abort_retry_for_interject()
             try:
@@ -4248,8 +4307,13 @@ class OpenAIChatWorker(QThread):
                         retry_reason = "ProtocolError"
                     else:
                         retry_reason = "ConnectionError"
+                    _cause = repr(getattr(e, "__cause__", None))
+                    _base_url = str((self.llm_config or {}).get("API_URL") or "") or "<empty>"
+                    _client = self.__dict__.get("_http_client")
                     logger.warning(
                         f"[API] {retry_reason} ({error_type}): {error_str[:120]}, "
+                        f"cause={_cause[:200]}, base_url={_base_url}, "
+                        f"client={'none' if _client is None else id(_client)}, "
                         f"retrying in {wait_time}s (attempt {attempt + 1}/{max_retries})"
                     )
                     # 通知 UI 重试状态
@@ -4280,6 +4344,12 @@ class OpenAIChatWorker(QThread):
                 if hasattr(e, "response") and e.response is not None:
                     resp_body = getattr(e.response, "text", "") or ""
                     logger.error(f"[API] Error response body: {resp_body[:500]}")
+                _final_cause = repr(getattr(e, "__cause__", None))
+                _final_base_url = str((self.llm_config or {}).get("API_URL") or "") or "<empty>"
+                logger.error(
+                    f"[API] 请求失败 {error_type}: {error_str[:120]}, "
+                    f"cause={_final_cause[:300]}, base_url={_final_base_url}"
+                )
                 # 🛡️ 恢复备份：协议错误重试清空了 _response_content_blocks 但重试失败，
                 # 在 raise 前恢复备份，让 run() 的 except 块能通过 _build_response_message_sequence
                 # 构建包含已接收内容的 partial 消息，避免内容丢失。
@@ -4422,6 +4492,45 @@ class OpenAIChatWorker(QThread):
             serial = len(tool_calls) == 1 or "question" in names
         results = self._execute_tools_sequential(tool_calls) if serial else self._execute_tools_parallel(tool_calls)
         return denied + results if denied and results is not None else results
+
+    def _skip_tool_calls_for_interject(self) -> List[Dict]:
+        """为插话到达后尚未执行的工具调用生成配对结果，保证 API 轨迹合法。"""
+        results = []
+        reason = "用户插话，已跳过本次工具调用"
+        for tool_call in (self._current_tool_calls or {}).values():
+            tool_call_id = tool_call.get("id")
+            function = tool_call.get("function") or {}
+            tool_name = function.get("name") or "tool"
+            raw_arguments = function.get("arguments", "{}")
+            try:
+                arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
+            except (json.JSONDecodeError, TypeError):
+                arguments = {}
+            if not tool_call_id:
+                continue
+            round_id = f"round_{id(tool_call)}"
+            result_obj = type("ToolResult", (), {"success": False, "content": reason, "error": reason})()
+            self._emit_with_callback(
+                "tool_result_received",
+                self.tool_result_received,
+                tool_call_id,
+                tool_name,
+                arguments if isinstance(arguments, dict) else {},
+                result_obj,
+            )
+            results.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tool_call_id,
+                    "name": tool_name,
+                    "arguments": arguments if isinstance(arguments, dict) else {},
+                    "content": reason,
+                    "success": False,
+                    "round_id": round_id,
+                    "ts_ms": int(time.time() * 1000),
+                }
+            )
+        return results
 
     def _emit_cancelled_tool_result(self, tc):
         """发射单个工具被取消的结果信号"""
@@ -5244,7 +5353,7 @@ class OpenAIChatWorker(QThread):
                 "error_occurred",
                 self.error_occurred,
                 f"[协议插件代码异常] {type(error).__name__}: {error_msg[:200]}——已终止重试，"
-                "请检查或临时禁用对应协议插件（故障不在网络或服务商）。",
+                "请检查或临时禁用对应协议插件（故障不在网络或供应商）。",
             )
             return
 
@@ -5306,7 +5415,7 @@ class OpenAIChatWorker(QThread):
                     self.error_occurred,
                     f"[参数不支持] 服务端不接受请求里的某个字段，整个请求被拒。\n"
                     f"通常是模型参数与所用协议不匹配（如把 OpenAI 专有的 frequency_penalty 发给 Gemini）。\n"
-                    f"建议: 清空模型参数里对应的项；内置服务商应在其插件 capabilities 的 "
+                    f"建议: 清空模型参数里对应的项；内置供应商应在其插件 capabilities 的 "
                     f"unsupported_params 中声明该字段。\n"
                     f"详情: {error_msg[:300]}",
                 )

@@ -20,9 +20,11 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from loguru import logger
+
+from app.plugins.plugin_deps import normalize_declared, satisfies, topo_order
 
 from . import cancel
 from .archive_downloader import (
@@ -611,6 +613,209 @@ class PluginInstaller:
             logger.warning(f"[Installer] 缓存预填充失败（主线程回调将兜底扫描）: {e}")
 
     # ── 安装 ─────────────────────────────────────────────
+
+    def resolve_plugin_deps(
+        self,
+        plugin_meta: dict,
+        *,
+        find_meta=None,
+        max_depth: int = 8,
+    ) -> Tuple[List[dict], List[str]]:
+        """解析前置插件，返回按拓扑序（前置先）排列的待安装清单。
+
+        Args:
+            plugin_meta: 目标插件的市场元数据
+            find_meta: ``(name) -> meta|None`` 的市场查询函数；缺省用本地市场缓存
+            max_depth: 递归深度上限（防恶意深链）
+
+        Returns:
+            (plan, missing)：plan 为待安装插件元数据列表（不含已装且满足约束的），
+            missing 为市场里找不到的前置插件名（非空表示无法完成安装）。
+        """
+        if find_meta is None:
+            # 一次安装内复用同一个查询函数：MarketplaceData.get_plugin 每次都
+            # 遍历整张清单，前置多时重复遍历纯属浪费
+            _memo: Dict[str, Optional[dict]] = {}
+
+            def find_meta(n: str) -> Optional[dict]:
+                if n not in _memo:
+                    _memo[n] = self._default_find_meta(n)
+                return _memo[n]
+
+        root_name = str(plugin_meta.get("name") or "")
+        if not root_name:
+            return [], []
+
+        installed = self.get_installed_map(use_cache=False)
+        # 收集：name -> meta（含目标自身）
+        metas: Dict[str, dict] = {root_name: plugin_meta}
+        edges: Dict[str, List[str]] = {}
+        missing: List[str] = []
+        # 已装且版本满足的前置不再安装，但仍参与拓扑（作为已知节点）
+        satisfied: Dict[str, str] = {}
+
+        def _walk(meta: dict, depth: int) -> None:
+            name = str(meta.get("name") or "")
+            if not name or depth > max_depth:
+                if depth > max_depth:
+                    logger.warning(f"[Installer] 前置依赖递归超过 {max_depth} 层，已截断: {name}")
+                return
+            declared = normalize_declared(meta, name)
+            edges.setdefault(name, [])
+            for dep_name, dep in declared.items():
+                if dep_name in edges.get(name, []):
+                    continue
+                edges[name].append(dep_name)
+                local_ver = installed.get(dep_name)
+                if local_ver is not None and satisfies(local_ver, dep.constraint):
+                    satisfied[dep_name] = local_ver
+                    continue
+                if dep_name in metas:
+                    continue  # 已在计划内（防环，环由 topo_order 兜底）
+                dep_meta = find_meta(dep_name)
+                if dep_meta is None:
+                    if not dep.optional:
+                        missing.append(dep_name)
+                    continue
+                metas[dep_name] = dep_meta
+                _walk(dep_meta, depth + 1)
+
+        _walk(plugin_meta, 0)
+
+        # 拓扑序：前置在前；目标自身一定在最后
+        order = topo_order(list(metas), edges)
+        plan = [metas[n] for n in order if n != root_name and n not in satisfied]
+        return plan, missing
+
+    def _default_find_meta(self, name: str) -> Optional[dict]:
+        """从本地市场缓存里找插件元数据（不触发网络拉取）。"""
+        try:
+            from .data import get_marketplace
+
+            return get_marketplace().get_plugin(name)
+        except Exception as e:
+            logger.debug(f"[Installer] 市场查询 {name} 失败（按缺失处理）: {e}")
+            return None
+
+    def find_dependents(self, name: str) -> List[str]:
+        """反查哪些**启用中**的插件声明依赖 ``name``。
+
+        扫描范围：用户启用（plugins/）+ 用户禁用（plugins-disabled/）+ 系统插件。
+        禁用中的插件声明了依赖也不算——禁用无副作用，不该阻止对方被禁用/卸载。
+
+        Returns:
+            依赖方插件名列表（升序）；空列表表示无启用中的依赖方。
+        """
+        disabled = self._load_disabled_names()
+        out: List[str] = []
+        seen: set = set()
+        for base in (self._plugins_dir, self._disabled_dir):
+            if not base.is_dir():
+                continue
+            try:
+                entries = list(os.scandir(base))
+            except OSError:
+                continue
+            for entry in entries:
+                if not entry.is_dir() or entry.name in seen or entry.name == name:
+                    continue
+                seen.add(entry.name)
+                manifest = self._read_manifest_at(Path(entry.path))
+                if not manifest:
+                    continue
+                # 禁用目录里的插件天然是禁用态
+                if base == self._disabled_dir or entry.name in disabled:
+                    continue
+                if self._declares_dep(manifest, entry.name, name):
+                    out.append(entry.name)
+        system_dir = getattr(self, "_system_dir", None)
+        if system_dir is not None and system_dir.is_dir():
+            try:
+                entries = list(os.scandir(system_dir))
+            except OSError:
+                entries = []
+            for entry in entries:
+                if not entry.is_dir() or entry.name in seen or entry.name == name:
+                    continue
+                seen.add(entry.name)
+                if entry.name in disabled:
+                    continue
+                manifest = self._read_manifest_at(Path(entry.path))
+                if manifest and self._declares_dep(manifest, entry.name, name):
+                    out.append(entry.name)
+        return sorted(out)
+
+    @staticmethod
+    def _declares_dep(manifest: dict, self_name: str, target: str) -> bool:
+        """manifest 是否声明依赖 target（解析失败按未声明处理）。"""
+        try:
+            return target in normalize_declared(manifest, self_name)
+        except Exception:
+            return False
+
+    def check_dependents(self, name: str, *, force: bool = False) -> Optional[str]:
+        """禁用/卸载前的依赖方检查。
+
+        Returns:
+            None = 放行；字符串 = 拒绝原因（调用方直接展示）。
+            force=True 时放行并记 warning。
+        """
+        dependents = self.find_dependents(name)
+        if not dependents:
+            return None
+        joined = "、".join(dependents)
+        if force:
+            logger.warning(f"[Installer] 强制禁用/卸载 {name}（被 {joined} 依赖，用户已确认）")
+            return None
+        return f"{name} 被 {joined} 依赖，禁用后这些插件会因前置缺失而停止加载。确认要禁用请加 force"
+
+    def install_with_dependencies(self, plugin_meta: dict, *, find_meta=None) -> bool:
+        """安装插件并先装其前置插件（按拓扑序，前置先落位）。
+
+        失败语义：任一前置装不上即中止，``last_error`` 写明缺谁；已装成功的前置
+        保留不回滚（回滚会删掉用户可能本来就在用的插件）。
+
+        与 :meth:`install` 的关系：本方法只做「编排」，单插件安装仍走 install()，
+        因此工具调用点与既有测试不受影响。
+        """
+        name = str(plugin_meta.get("name") or "")
+        if not name:
+            return False
+        plan, missing = self.resolve_plugin_deps(plugin_meta, find_meta=find_meta)
+        if missing:
+            self.last_error = (
+                f"{name} 缺少前置插件：{', '.join(missing)}（当前市场源里找不到，"
+                "请先添加包含它们的市场源）"
+            )
+            logger.warning(f"[Installer] {self.last_error}")
+            return False
+
+        total = len(plan) + 1
+        for idx, dep_meta in enumerate(plan, start=1):
+            dep_name = str(dep_meta.get("name") or "")
+            cancel.report(None, f"安装前置 {dep_name}（{idx}/{total}）")
+            # 已装但版本不满足约束 → 走 update（install 会因目录存在而直接跳过）
+            local_ver = self.get_installed_version(dep_name)
+            action = "更新" if local_ver is not None else "安装"
+            logger.info(
+                f"[Installer] {action} {name} 的前置插件 {dep_name}（{idx}/{total}，本地 v{local_ver or '无'}）"
+            )
+            ok = self.update(dep_meta) if local_ver is not None else self.install(dep_meta)
+            if not ok:
+                self.last_error = (
+                    f"{name} 的前置插件 {dep_name} {action}失败：{self.last_error or '未知错误'}"
+                )
+                logger.warning(f"[Installer] {self.last_error}")
+                return False
+            # 前置装完仍处于禁用态时，依赖门禁会继续拦截目标插件，此处提前说清
+            if self.get_status_map().get(dep_name, "").endswith("disabled"):
+                self.last_error = f"{name} 的前置插件 {dep_name} 处于禁用状态，请先在插件市场启用它"
+                logger.warning(f"[Installer] {self.last_error}")
+                return False
+
+        if plan:
+            cancel.report(None, f"安装 {name}")
+        return self.install(plugin_meta)
 
     def install(self, plugin_meta: dict) -> bool:
         """安装插件（自动识别 source 类型）
@@ -1793,8 +1998,16 @@ class PluginInstaller:
         except Exception as e:
             logger.warning(f"[Installer] 停止 gateway 平台({name})失败: {e}")
 
-    def uninstall(self, name: str) -> bool:
-        """卸载插件（删除本地目录）"""
+    def uninstall(self, name: str, *, force: bool = False) -> bool:
+        """卸载插件（删除本地目录）
+
+        force=False 时若存在启用中的依赖方则拒绝，last_error 写明被谁依赖。
+        """
+        blocked = self.check_dependents(name, force=force)
+        if blocked:
+            self.last_error = blocked
+            logger.warning(f"[Installer] 拒绝卸载 {name}: {blocked}")
+            return False
         # 先回收该插件通过 process.start 启动的后台进程：进程可执行文件可能
         # 在插件目录内，先杀防文件占用/残留孤儿
         self._kill_plugin_processes(name)
@@ -1815,14 +2028,21 @@ class PluginInstaller:
 
     # ── 启用 / 禁用 ──────────────────────────────────────
 
-    def disable(self, name: str) -> bool:
+    def disable(self, name: str, *, force: bool = False) -> bool:
         """禁用已启用的插件
 
         - 用户插件（.drifox/plugins/）：移动到 plugins-disabled 目录
         - 内置非 system 插件（项目根 plugins/ 且 manifest type != system）：
           通过 PluginManager 写 Settings 禁用（不移动文件，目录随主程序分发）
         真系统插件（manifest type == system）不可禁用。
+
+        force=False 时若存在启用中的依赖方则拒绝，last_error 写明被谁依赖。
         """
+        blocked = self.check_dependents(name, force=force)
+        if blocked:
+            self.last_error = blocked
+            logger.warning(f"[Installer] 拒绝禁用 {name}: {blocked}")
+            return False
         src = self._plugins_dir / name
         if src.exists():
             # 用户插件：move 到 plugins-disabled

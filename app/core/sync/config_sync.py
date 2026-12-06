@@ -394,6 +394,11 @@ class ConfigSyncService(QObject):
         self._conflict_archive: List[Tuple[Path, str]] = []
         self._poll_timer: Optional[QTimer] = None  # 运行期远端变更轮询
         self._poll_busy: bool = False
+        # 同步链路共享 HTTP 客户端（keep-alive 连接池）：下载/轮询此前每个请求
+        # 新建 client（一次下载 5~10 次 TLS 握手），上传路径早已共享。httpx.Client
+        # 线程安全，空闲连接由 keepalive_expiry 自动回收，disable() 时显式 close。
+        self._http_client: Optional[httpx.Client] = None
+        self._http_client_lock = threading.Lock()
         self._sha_cache_path: Path = get_app_data_dir().resolve() / SHA_CACHE_FILE
         self._pending_sync_message: Optional[str] = None  # 延迟 syncDone 消息（Settings 在主线程重载完成后发射）
         # 本轮下载确实解压了 user-custom 时置为「当前时间 + 10s」：只有落在这个
@@ -642,6 +647,7 @@ class ConfigSyncService(QObject):
         """
         self._stop_watching()
         self._stop_polling()
+        self._close_http_client()
         if self._enable_retry_timer is not None:
             self._enable_retry_timer.stop()
         self._owner_lock.release()
@@ -1366,32 +1372,13 @@ class ConfigSyncService(QObject):
             if _rec is not None:
                 _rec.end_suppress()
 
-    def _trigger_merged_plugin_reload(self):
-        """合并触发一次插件子系统重载（同步窗口内被抑制的 watcher 变更兜底）
-
-        🚀 P5e：由 QTimer.singleShot 在主线程调用。从活跃 backend 实例任选一个
-        执行 reload_plugin_subsystems（全局语义：rescan + agents/commands 等
-        子系统重载，与 watcher 热重载链结果一致，但只跑一次合并路径，
-        watcher 链 2.5-4s × N → 合并单次 ~500ms）。
-        """
-        try:
-            from app.core.services.plugin_host_service import PluginHostService
-
-            result = PluginHostService.get_instance().reload_plugin_subsystems()
-            logger.info(f"[ConfigSync] 合并插件重载完成: {result}")
-            PluginHostService.get_instance().emit_plugin_changed(result)
-        except Exception as e:
-            logger.warning(f"[ConfigSync] 合并插件重载失败: {e}")
-
     def _consume_watcher_pending(self):
         """延迟兜底：watchfiles 2s 防抖使 pending 晚置位时的补消费（幂等）"""
         try:
             from app.core.services.plugin_host_service import PluginHostService
 
             svc = PluginHostService.get_instance()
-            if getattr(svc, "_watcher_pending_reload", False):
-                svc._watcher_pending_reload = False
-                self._trigger_merged_plugin_reload()
+            svc.consume_watcher_pending()
         except Exception:
             pass
 
@@ -1776,8 +1763,7 @@ class ConfigSyncService(QObject):
             return None
         try:
             url = GITEE_FILE_API.format(owner=self._owner, repo=SETTINGS_REPO_NAME, path=remote_path)
-            with httpx.Client(timeout=httpx.Timeout(10.0)) as client:
-                resp = client.get(url, params={"access_token": self._token})
+            resp = self._get_http_client().get(url, params={"access_token": self._token}, timeout=10.0)
             if resp.status_code == 404:
                 return False  # 文件确定不存在
             if resp.status_code != 200:
@@ -1848,59 +1834,60 @@ class ConfigSyncService(QObject):
             config_ok = True
             custom_ok = True
 
-            # [PERF] 所有单元共享同一 httpx.Client（keep-alive 连接池）
-            with httpx.Client(timeout=httpx.Timeout(30.0)) as client:
-                # ── 1. 上传 app.config（仅脏时） ──
-                if upload_config:
-                    if not self._config_path.exists():
-                        logger.warning("[ConfigSync] 无法上传：配置文件不存在")
-                        config_ok = False
-                    else:
-                        config_ok = self._upload_unit(
-                            "app.config",
-                            REMOTE_PATH,
-                            self._config_path,
-                            client,
-                            force=initial_sync,
-                        )
-
-                # ── 2. 上传 user-custom 插件（仅脏时，压缩后上传） ──
-                if upload_custom and self._user_custom_path.exists():
-                    custom_ok = self._upload_unit(
-                        "user-custom",
-                        USER_CUSTOM_REMOTE_PATH,
-                        self._user_custom_path,
+            # [PERF] 所有单元共享同一 httpx.Client（keep-alive 连接池）：
+            # 实例级懒建，跨上传/下载/轮询复用同一连接池（见 _get_http_client）
+            client = self._get_http_client()
+            # ── 1. 上传 app.config（仅脏时） ──
+            if upload_config:
+                if not self._config_path.exists():
+                    logger.warning("[ConfigSync] 无法上传：配置文件不存在")
+                    config_ok = False
+                else:
+                    config_ok = self._upload_unit(
+                        "app.config",
+                        REMOTE_PATH,
+                        self._config_path,
                         client,
                         force=initial_sync,
                     )
 
-                # ── 3. 上传插件同步内容（仅脏时） ──
-                # 插件/模块通过 register_sync_content_provider 注册的业务目录
-                # （如 assistant_hub 的助手信息与记忆）。
-                # ⚠️ 不与 app.config 搭车：provider 只在自己的脏标记置位时上传，
-                # 否则改一个配置开关就会把 1.6MB 的 assistant_hub 全量重推。
-                ext_ok = True
-                for provider in self._providers_for_transfer():
-                    if not provider.enabled:
-                        continue
-                    local_dir = provider.path(self._config_path.parent)
-                    if not local_dir.exists():
-                        continue
-                    provider_id = provider.provider_id
-                    if not (self._ext_dirty.get(provider_id, False) or initial_sync):
-                        continue
-                    self._ext_dirty[provider_id] = False
-                    ok = False
-                    try:
-                        ok = self._upload_unit(
-                            f"ext:{provider_id}", provider.remote_path, local_dir, client, force=initial_sync
-                        )
-                    finally:
-                        if not ok:
-                            self._ext_dirty[provider_id] = True
+            # ── 2. 上传 user-custom 插件（仅脏时，压缩后上传） ──
+            if upload_custom and self._user_custom_path.exists():
+                custom_ok = self._upload_unit(
+                    "user-custom",
+                    USER_CUSTOM_REMOTE_PATH,
+                    self._user_custom_path,
+                    client,
+                    force=initial_sync,
+                )
+
+            # ── 3. 上传插件同步内容（仅脏时） ──
+            # 插件/模块通过 register_sync_content_provider 注册的业务目录
+            # （如 assistant_hub 的助手信息与记忆）。
+            # ⚠️ 不与 app.config 搭车：provider 只在自己的脏标记置位时上传，
+            # 否则改一个配置开关就会把 1.6MB 的 assistant_hub 全量重推。
+            ext_ok = True
+            for provider in self._providers_for_transfer():
+                if not provider.enabled:
+                    continue
+                local_dir = provider.path(self._config_path.parent)
+                if not local_dir.exists():
+                    continue
+                provider_id = provider.provider_id
+                if not (self._ext_dirty.get(provider_id, False) or initial_sync):
+                    continue
+                self._ext_dirty[provider_id] = False
+                ok = False
+                try:
+                    ok = self._upload_unit(
+                        f"ext:{provider_id}", provider.remote_path, local_dir, client, force=initial_sync
+                    )
+                finally:
                     if not ok:
-                        ext_ok = False
-                        logger.warning(f"[ConfigSync] 同步内容上传失败: {provider_id}")
+                        self._ext_dirty[provider_id] = True
+                if not ok:
+                    ext_ok = False
+                    logger.warning(f"[ConfigSync] 同步内容上传失败: {provider_id}")
 
             # 🛡️ 失败项回滚脏标记：上传失败（网络抖动/401）时本次变更不得丢失，
             # 恢复 dirty 供下次防抖重试；与 ext provider 的失败保留语义对齐
@@ -2259,11 +2246,9 @@ class ConfigSyncService(QObject):
         """读取远端文件内容，返回 (bytes, sha)；失败返回 (None, None)"""
         url = GITEE_FILE_API.format(owner=self._owner, repo=SETTINGS_REPO_NAME, path=remote_path)
         try:
-            if client is not None:
-                resp = client.get(url, params={"access_token": self._token})
-            else:
-                with httpx.Client(timeout=httpx.Timeout(15.0)) as c:
-                    resp = c.get(url, params={"access_token": self._token})
+            if client is None:
+                client = self._get_http_client()
+            resp = client.get(url, params={"access_token": self._token}, timeout=15.0)
             if resp.status_code != 200:
                 return None, None
             body = resp.json()
@@ -2332,9 +2317,7 @@ class ConfigSyncService(QObject):
         if not self._conflict_archive:
             return
         if client is None:
-            with httpx.Client(timeout=httpx.Timeout(30.0)) as _client:
-                self._flush_conflict_archive(_client)
-            return
+            client = self._get_http_client()
         pending, self._conflict_archive = self._conflict_archive, []
         for local_path, remote_path in pending:
             try:
@@ -2756,8 +2739,7 @@ class ConfigSyncService(QObject):
         设备写入，覆盖即丢失。需要合并语义的调用方走 ``_upload_unit``。
         """
         if client is None:
-            with httpx.Client(timeout=httpx.Timeout(30.0)) as _client:
-                return self._upload_file(local_path, remote_path, label, _client)
+            client = self._get_http_client()
 
         tag = label or remote_path
         try:
@@ -2952,11 +2934,9 @@ class ConfigSyncService(QObject):
         """查询远端特定文件的 sha，不存在返回 None。可复用已打开的 httpx.Client。"""
         try:
             url = GITEE_FILE_API.format(owner=self._owner, repo=SETTINGS_REPO_NAME, path=remote_path)
-            if client:
-                resp = client.get(url, params={"access_token": self._token})
-            else:
-                with httpx.Client(timeout=httpx.Timeout(10.0)) as c:
-                    resp = c.get(url, params={"access_token": self._token})
+            if client is None:
+                client = self._get_http_client()
+            resp = client.get(url, params={"access_token": self._token}, timeout=10.0)
             if resp.status_code == 200:
                 body = resp.json()
                 if isinstance(body, dict) and "sha" in body:
@@ -3087,30 +3067,57 @@ class ConfigSyncService(QObject):
         finally:
             self._poll_busy = False
 
+    def _get_http_client(self) -> httpx.Client:
+        """同步链路共享的 HTTP 客户端（懒建，线程安全）。
+
+        [PERF] 下载/轮询链路此前每个请求新建 client：一次下载流程至少 5 次
+        （app.config 查 sha + 读内容、user-custom 查存在 + 查 sha + 读内容，
+        每个 provider 再 3 次），每次都是一轮完整 TCP+TLS 握手（远端
+        ~100-300ms）。上传路径早已共享单一 client，下载侧补齐。
+        """
+        client = self._http_client
+        if client is not None:
+            return client
+        with self._http_client_lock:
+            if self._http_client is None:
+                self._http_client = httpx.Client(timeout=httpx.Timeout(30.0))
+            return self._http_client
+
+    def _close_http_client(self) -> None:
+        """关闭共享 client（disable/解绑时调用；close 在锁外执行避免阻塞建连）。"""
+        with self._http_client_lock:
+            client, self._http_client = self._http_client, None
+        if client is None:
+            return
+        try:
+            client.close()
+        except Exception as e:  # noqa: BLE001 — 关闭失败不影响收尾
+            logger.debug(f"[ConfigSync] 关闭 HTTP 客户端失败: {e}")
+
     def _list_remote_dir_shas(self) -> Dict[str, str]:
         """按已启用同步项的远端父目录查询 SHA，同目录共用一次请求。"""
         remote_dirs = sorted({path.rpartition("/")[0] for path in self._unit_remote_paths().values()})
         out: Dict[str, str] = {}
         try:
-            with httpx.Client(timeout=httpx.Timeout(15.0)) as client:
-                for dir_path in remote_dirs:
-                    url = GITEE_FILE_API.format(owner=self._owner, repo=SETTINGS_REPO_NAME, path=dir_path)
-                    try:
-                        resp = client.get(url, params={"access_token": self._token})
-                    except Exception as e:
-                        logger.debug(f"[ConfigSync] 目录列表请求失败（{dir_path}）: {e}")
-                        continue
-                    if resp.status_code != 200:
-                        continue
-                    body = resp.json()
-                    if not isinstance(body, list):
-                        continue
-                    for item in body:
-                        if isinstance(item, dict) and item.get("type") == "file":
-                            path = str(item.get("path") or "")
-                            sha = str(item.get("sha") or "")
-                            if path and sha:
-                                out[path] = sha
+            client = self._get_http_client()
+            for dir_path in remote_dirs:
+                url = GITEE_FILE_API.format(owner=self._owner, repo=SETTINGS_REPO_NAME, path=dir_path)
+                try:
+                    resp = client.get(url, params={"access_token": self._token}, timeout=15.0)
+                except Exception as e:
+                    logger.debug(f"[ConfigSync] 目录列表请求失败（{dir_path}）: {e}")
+                    continue
+                if resp.status_code != 200:
+                    continue
+                body = resp.json()
+                if not isinstance(body, list):
+                    continue
+                for item in body:
+                    if isinstance(item, dict) and item.get("type") == "file":
+                        path = str(item.get("path") or "")
+                        sha = str(item.get("sha") or "")
+                        if path and sha:
+                            out[path] = sha
         except Exception as e:
             logger.debug(f"[ConfigSync] 远端目录列表获取失败: {e}")
         return out
@@ -3274,8 +3281,7 @@ class ConfigSyncService(QObject):
         tag = label or remote_path
         try:
             url = GITEE_FILE_API.format(owner=self._owner, repo=SETTINGS_REPO_NAME, path=remote_path)
-            with httpx.Client(timeout=httpx.Timeout(15.0)) as client:
-                resp = client.get(url, params={"access_token": self._token})
+            resp = self._get_http_client().get(url, params={"access_token": self._token}, timeout=15.0)
             if resp.status_code != 200:
                 err = self._parse_error(resp)
                 logger.error(f"[ConfigSync] {tag} 下载失败 [{resp.status_code}]: {err}")
@@ -3513,10 +3519,12 @@ class ConfigSyncService(QObject):
             if self._merge_bases:
                 data["merge_bases"] = sorted(self._merge_bases)
             data["state_version"] = 2
-            self._sha_cache_path.parent.mkdir(parents=True, exist_ok=True)
-            self._sha_cache_path.write_text(
-                json.dumps(data, ensure_ascii=False, indent=2),
-                encoding="utf-8",
+            # 原子写：半截 JSON 会让下次启动 _load_sha_cache 解析失败、状态归零，
+            # _merge_bases 丢失后被判「新机首次同步」→ 云端权威覆盖本地配置。
+            # 与 _replace_bytes 承载的合并基准同款风险，统一走原子替换。
+            _replace_bytes(
+                self._sha_cache_path,
+                json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"),
             )
         except Exception as e:
             logger.warning(f"[ConfigSync] SHA 缓存持久化失败: {e}")

@@ -22,7 +22,7 @@ from loguru import logger
 from PyQt5.QtCore import QCoreApplication, QObject, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
 
 from app.core.workers.subagent_worker import SubAgentExecutor
-from app.plugins.contracts.subagent import MODEL_TIERS
+from app.plugins.contracts.subagent import MODEL_TIERS, normalize_model_profiles
 from app.plugins.registries.subagent_executor_registry import create_executor
 from app.tools.result import ToolResult
 
@@ -776,19 +776,62 @@ class SubAgentManager(QObject):
             for a in self._agent_manager.list_subagents()
         ]
 
+    def list_model_profiles(self) -> Dict[str, Any]:
+        """可用的模型分级档案（只含 id/名称/场景，不含具体模型）。
+
+        分级关闭时返回 ``enabled=False``：派发一律走统一模型，
+        档案 ID 传了也不生效，工具侧据此不暴露选项。
+        """
+        read = self._plugin_config_read
+        if read is None:
+            return {"enabled": False, "profiles": []}
+        try:
+            enabled = bool(read("tiered_models", False))
+        except Exception as exc:  # noqa: BLE001 - 读不到按关闭处理
+            logger.warning(f"[SubAgentManager] 分级开关读取失败: {exc}")
+            enabled = False
+        if not enabled:
+            return {"enabled": False, "profiles": []}
+        return {
+            "enabled": True,
+            "profiles": [
+                {"id": p["id"], "label": p["label"], "description": p["description"]}
+                for p in self._profile_catalog()
+            ],
+        }
+
     def _model_query(self, agent, model: str, model_tier: str) -> str:
         """返回本轮指定的模型查询；空值交给统一模型及当前会话的回退链。"""
-        if model_tier and model_tier not in MODEL_TIERS:
-            raise ValueError(f"未知任务档位 {model_tier}")
+        return self._model_query_with_profile(agent, model, model_tier, "")
+
+    def _profile_catalog(self) -> List[Dict[str, str]]:
+        read = self._plugin_config_read
+        legacy = {}
+        raw = None
+        if read is not None:
+            try:
+                raw = read("model_profiles", "")
+                legacy = {tier: read(f"model_{tier}", "") for tier in MODEL_TIERS}
+            except Exception as exc:
+                logger.warning(f"[SubAgentManager] 模型档案读取失败: {exc}")
+        return normalize_model_profiles(raw, legacy)
+
+    def _model_query_with_profile(self, agent, model: str, model_tier: str, model_profile: str) -> str:
+        """返回本轮指定的模型查询；档案 ID 同时兼容旧 model_tier。"""
+        requested = str(model_profile or model_tier or "").strip().lower()
         read = self._plugin_config_read
         if read is not None:
             if not read("tiered_models", False):
                 return ""
-            tier = model_tier or ("" if model else getattr(agent, "model_tier", ""))
-            if tier:
-                if tier not in MODEL_TIERS:
-                    raise ValueError(f"未知预设档位 {tier}")
-                return str(read(f"model_{tier}", "") or "").strip()
+            profile_id = requested or ("" if model else str(
+                getattr(agent, "model_profile", "") or getattr(agent, "model_tier", "") or ""
+            ).strip().lower())
+            if profile_id:
+                profiles = {item["id"]: item for item in self._profile_catalog()}
+                profile = profiles.get(profile_id)
+                if profile is None:
+                    raise ValueError(f"未知模型档案 {profile_id}")
+                return str(profile.get("model") or "").strip()
         return model or getattr(agent, "model", "") or ""
 
     @_dispatch_on_manager_thread
@@ -812,6 +855,7 @@ class SubAgentManager(QObject):
         thread_history: Optional[List[Dict]] = None,
         model: str = "",
         model_tier: str = "",
+        model_profile: str = "",
     ) -> bool:
         """执行子智能体任务
 
@@ -891,7 +935,7 @@ class SubAgentManager(QObject):
                 # 外部进程自行管理凭据，工厂只收到模型选择。
                 llm_config = {"model": model or (llm_config or {}).get("model") or getattr(agent, "model", "") or ""}
             elif not isinstance(llm_config, dict):
-                selected = self._model_query(agent, model, model_tier)
+                selected = self._model_query_with_profile(agent, model, model_tier, model_profile)
                 if selected and selected != "inherit":
                     model_ref = selected
                     llm_config = self._model_config_for(selected) if self._model_config_for else None
@@ -945,6 +989,7 @@ class SubAgentManager(QObject):
                 task_id=task_id,
                 agent_name=agent_name,
                 task_description=task_description,
+                model_profile=str(model_profile or model_tier or getattr(agent, "model_profile", "") or getattr(agent, "model_tier", "") or ""),
                 llm_config=llm_config,
                 agent_manager=self._agent_manager,
                 tool_executor=self._tool_executor,

@@ -267,7 +267,7 @@ def _register_from_cached_agents(cmd_mgr: CommandManager, cached_agents: list) -
         CommandParameter("--subagent", "启动子代理任务（触发 detail 模式）", required=False),
         CommandParameter("--with-context", "传递当前会话历史给子代理", required=False),
         CommandParameter(
-            "--model=", "覆盖模型/服务商，支持: 模型名 / 服务商名 / 服务商:模型名", param_type="value", required=False
+            "--model=", "覆盖模型/供应商，支持: 模型名 / 供应商名 / 供应商:模型名", param_type="value", required=False
         ),
         CommandParameter("<task-desc>", "子代理任务描述", param_type="positional", required=False),
     ]
@@ -1086,7 +1086,7 @@ def agent_params_shared() -> list:
         CommandParameter("--subagent", "启动子代理任务（触发 detail 模式）", required=False),
         CommandParameter("--with-context", "传递当前会话历史给子代理", required=False),
         CommandParameter(
-            "--model=", "覆盖模型/服务商，支持: 模型名 / 服务商名 / 服务商:模型名", param_type="value", required=False
+            "--model=", "覆盖模型/供应商，支持: 模型名 / 供应商名 / 供应商:模型名", param_type="value", required=False
         ),
         CommandParameter("<task-desc>", "子代理任务描述", param_type="positional", required=False),
     ]

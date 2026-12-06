@@ -77,11 +77,24 @@ python tools/validate_plugins.py
   "ui": true,
   "tools": true,
   "providers": true,
-  "team_templates": true
+  "team_templates": true,
+  "model_adapters": true,
+  "hook_policies": true,
+  "loop_policies": true,
+  "engines": true,
+  "storages": true,
+  "serializers": true,
+  "gateways": true,
+  "transports": true,
+  "stream_sinks": true,
+  "context_tiers": true,
+  "budget_resolvers": true
 }
 ```
 
-每个 `true` 的 flag 必须有对应目录/文件（否则 `validate_plugins.py` 报错）。
+全部 22 个 flag。每个 `true` 的 flag 必须有对应目录/文件（否则 `validate_plugins.py` 报错）。
+
+`context_tiers` 与 `budget_resolvers` 对应的目录是 `context_tiers/` 和 `budget_resolvers/`，由 `ContextPolicyRegistry` 消费（`register_tier` / `register_budget_resolver`），不走 `ui/`。
 
 ### `drifox` 兼容性
 
@@ -192,7 +205,7 @@ API Set 虚拟名须当系统库排除。
 }
 ```
 
-**宿主门槛硬闸**：manifest 声明值高于 `app/plugins/version_gate.py` 的 `HOST_PLUGIN_API_VERSION`（当前 **2**）→ 整个插件拒载（load_blocked，工具/UI/hooks 全不加载），日志一行 `[VersionGate] 插件 'x' api_version=N 高于宿主支持的 M，拒载`。回归守卫 `tests/core/test_api_version_contract.py` 扫全仓 manifest，声明超标即测试失败。宿主升版前别抢先声明更高值。
+**宿主门槛硬闸**：manifest 的 `api_version` 高于宿主支持的 **`HOST_PLUGIN_API_VERSION`（当前 2）** → 整个插件拒载（load_blocked，工具/UI/hooks 全不加载），日志一行 `[VersionGate] 插件 'x' api_version=N 高于宿主支持的 M，拒载`。宿主升版前别抢先声明更高值——你无法从装机环境提前得知新值，只能等发行说明。
 
 裁剪规则：
 
@@ -220,8 +233,8 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 
 ### 能力目录全集
 
-唯一真相是主程序 `app/plugins/capabilities/catalog.py`（`CATALOG`）。快照
-（2026-11-12 对齐 88 条；新增能力以主程序为准）：
+唯一真相是能力目录 `CATALOG`（`from app.plugins.capabilities.catalog import CATALOG` 可读）。快照
+（2026-12-05 对齐 101 条；新增能力以主程序为准）：
 
 > **能替代直连的三条优先用**：读自己的配置走 `plugin.config.read`（别 import
 > `PluginConfigStore`）、要一段模型输出走 `model.complete`（别自建 openai
@@ -241,6 +254,8 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `session.history` / `session.history.write` | **持久化**历史会话只读面 / 改写（置顶·移动·归档·恢复·删除·导入） | ui |
 | `session.manage` / `session.invalidate` | 切换·新建当前会话 / 失效 system_prompt 缓存 | ui |
 | `session.interrupt` / `session.new` / `session.send` | 停流 / 新建会话 / 发消息驱动一轮对话（均入队语义；send 支持 mode=queue/skip/hook、ephemeral、`window_id` 定向） | ui, tool |
+| `session.persist` | 把会话快照落库，不依赖窗口（headless 会话用） | ui |
+| `session.title.commit` | 带守卫地提交会话标题（落库 + 首存团队元数据 + 跨窗口 UI 刷新） | ui |
 | `session.focus` | 激活指定窗口并切换到指定 `session_id` | ui |
 | `input.read` | 输入框文本与附件列表 | **ui** |
 | `input.write` | 写入输入框文本 | **ui** |
@@ -254,8 +269,13 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `tool.read` / `tool.execute` | 工具元信息 / 执行任意工具 | ui, tool |
 | `tool.register` / `tool.unregister` | **运行时**注册/注销插件工具（`source` 强制 `plugin:<name>`、`danger` 必填；卸载/重载时宿主按 source 兜底清理） | ui, tool |
 | `tool.inject` | 向 LLM 注入工具（改变模型可见行为） | **ui** |
+| `file.open` | 打开本地文件：注册接管项（priority 链）或把路径交接管链，无人接管降级系统程序。`value_style=value` | ui |
+| `ui.icons` | 主题图标集（Fluent 图标接口） | ui |
+| `ui.widgets.edge_navigator` | 在插件视口创建带预览和书签的刻度导航控件 | ui |
 | `engine.session` / `engine.stack` | 创建引擎会话（消耗 token）/ 执行栈工厂 | ui |
+| `engine.session.resume` | 按 session_id 恢复已有会话的对话引擎（IM 等 headless 会话续用） | ui |
 | `platform.send` / `platform.read` | 通讯平台收发 | ui |
+| `platform.control` | 启停 IM 网关服务或单个平台连接（含重连、启用状态切换） | ui |
 | `mcp.call` / `mcp.register` / `lsp.query` | MCP 调用 / 注册进程内 MCP server（gateway，接入方式见 components/mcp.md）/ LSP 查询 | tool / **ui** |
 | `net.upload` / `net.download` / `net.avatar` | Gitee 上传 / 下载文件到本地路径 / 账户头像（avatar 须后台线程） | tool / ui, tool / **ui** |
 | `net.http` | 通用 HTTP(S) 请求（数据外发）：宿主统一超时 / 重定向 / 系统证书链，仅 `http(s)`，响应体限 10MB；自带代理或镜像重试的请求不要用它 | ui, tool |
@@ -269,7 +289,9 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `stream.errors` | 订阅**宿主窗口**对话报错（结构化：window_id/服务商/模型/error_type）；全局监听全部窗口走 `ui.events` 的 `conversation_error` | ui |
 | `window.active` `window.current` `window.host` | 活跃窗口 / 窗口语义快照 / 宿主顶层窗口 | ui |
 | `window.list` `window.events` `window.workbench` | 窗口 id 集 / tab 切换事件 / 右侧工作台页 | ui |
+| `window.focus_main` | 恢复主程序窗口并请求前台焦点 | ui |
 | `plugin.read` / `plugin.control` | 已安装插件列表 / 重载启停其他插件 | ui |
+| `plugin.reload_components` | 插件启停后的全组件补载/补卸载（含 plugin_changed 广播，宿主侧封装） | ui |
 | `plugin.config.read` / `plugin.config.write` | 读写**本插件自己**的配置项（取值链 env → 存储值 → schema 默认由宿主实现；write 仅 `config_schema` 已声明字段） | ui, tool |
 | `plugin.deps` | 查询本插件依赖安装状态（缺失清单 / 环境问题）；装依赖仍由市场流程负责 | ui, tool |
 | `command.read` / `command.reload` | 命令列表 / 命令热重载 | ui |
@@ -279,6 +301,8 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `team.session` | 团队历史会话恢复 / 归档 / 进入成员会话（跨窗口开标签页） | ui |
 | `cache.purge` | 清理主程序进程内 LRU 缓存 | ui |
 | `process.start` | 启动后台进程（argv 数组、无 shell，独立于宿主生命周期） | ui, tool |
+| `process.policy` | 按宿主策略准备命令、沙箱和进程配额。`value_style=value` | ui, tool |
+| `app.restart` | 重启宿主程序（拉起新进程并退出当前实例；**销毁性，会丢弃未保存的界面状态**） | ui |
 | `task.background` | 宿主线程池跑插件后台任务，返回句柄（`cancelled()` / `progress()` / `cancel()`）；`on_done` / `on_error` 由宿主派回主线程 | ui, tool |
 | `storage.data_dir` / `storage.db` | 插件数据根目录 / 通用数据库执行（受限代理：表名须 `plugin_<name>_` 前缀，禁 ATTACH/PRAGMA） | ui, tool |
 | `secret.read` / `secret.write` | 本插件凭据读写（系统密钥库；account 自动带 `plugin:<name>:` 前缀，跨插件不可读；write 传空串 = 删除，密钥库不可用时返回空/False，不落明文盘） | ui, tool |
@@ -308,7 +332,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 失败（如 `theme.read` 报 `'NoneType' object has no attribute ...`）。取到
 `None` 要有兜底，不能假设一定可用。
 
-能力清单（含 `config.read`：按 key 读主程序非敏感配置，密钥类字段拒读回落 default）、SDK 稳定性分级契约（`app/plugins/sdk.py` 是唯一稳定契约面，符号分 stable / provisional 两级；越界 import 自检 `python tools/check_sdk_imports.py`）、新增能力的四步流程见 [docs/plugins/capabilities.md](../../../../../docs/plugins/capabilities.md)。
+能力清单（含 `config.read`：按 key 读主程序非敏感配置，密钥类字段拒读回落 default）、SDK 稳定性分级契约（`app.plugins.sdk` 是唯一稳定契约面，符号分 stable / provisional 两级；越界 import 自检 `python tools/check_sdk_imports.py`）、新增能力的四步流程见 [docs/plugins/capabilities.md](../../../../../docs/plugins/capabilities.md)。
 
 ---
 
@@ -349,7 +373,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `action` | action 必配 | 工具编排配置（见下） |
 | `required` | 可选 | 必填标记（默认 `false`）。为 `true` 时表单字段名后显示星号，值为空即计入「待配置」：插件在设置列表置顶，详情页顶部提示待填项，搜索筛选项可只看待配置 |
 
-### type 全集（8 种）
+### type 全集（9 种）
 
 | type | 控件 | default 示例 |
 |------|------|-------------|
@@ -361,6 +385,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `textarea` | 多行文本 | `"line1\nline2"` |
 | `link` | 链接（打开浏览器，不存值场景） | `"https://..."` |
 | `action` | 动作按钮（编排插件注册的工具，点击即调用） | 无 |
+| `model` | 服务商 + 模型两级下拉（首项「跟随当前会话模型」= 空值）。存储值 `服务商显示名:模型名`，与 `model.config_for` 同语义；需在 capabilities 声明 `provider.list` + `model.enumerate` | `""` |
 
 ### select 的 options 三形态
 

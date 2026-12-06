@@ -439,7 +439,7 @@ class LLMSettingsCard(SystemCardFrame):
         (
             "模型与对话",
             (
-                ("provider", "服务商", "大模型"),
+                ("provider", "供应商", "大模型"),
                 ("agents", "智能体", "智能体"),
                 ("context", "上下文", "上下文"),
                 ("skills", "技能", "技能"),
@@ -653,8 +653,8 @@ class LLMSettingsCard(SystemCardFrame):
             icon=get_icon("大模型"),
             configItem=self.cfg.llm_saved_providers,
             defaultProviderItem=self.cfg.llm_selected_model,
-            title="已保存的服务商",
-            content="管理已配置的大模型服务商",
+            title="已保存的供应商",
+            content="管理已配置的大模型供应商",
             parent=self,
             home=self,
         )

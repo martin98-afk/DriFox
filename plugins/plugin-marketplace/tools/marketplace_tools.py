@@ -143,17 +143,35 @@ def _resolve_local_name(name: str, inst) -> str:
 
 # ── 主线程投递（UI 卸载 / 组件重载） ─────────────────────
 
-def _unload_ui_on_main(name: str) -> bool:
+def _unload_ui_on_main(name: str, *, timeout: float = 15.0) -> bool:
+    """在主线程卸载插件 UI，返回是否确认执行完成。
+
+    返回 False = 投递失败或主线程等待超时（``run_on_main_thread`` 两种失败
+    同一个返回值）。调用方**必须**据此中止后续目录删除/替换：主线程仍持有
+    旧 UI 的 QWidget 与模块引用，先删目录会留下悬空对象。
+    """
     try:
-        return _ui_module("installer").plugin_control()["unload_ui"](name)
+        return bool(_ui_module("installer").plugin_control()["unload_ui"](name, timeout=timeout))
     except Exception as e:
         logger.debug(f"[MarketplaceTool] 卸载 UI 失败: {e}")
         return False
 
 
-def _reload_plugin_on_main(name: str, action: str) -> bool:
+def _reload_plugin_on_main(
+    name: str, action: str, *, wait: bool = False, timeout: float = 25.0
+) -> bool:
+    """请求主线程重载插件组件。
+
+    默认 ``wait=False``：重载要跑全组件 import + 主题重载 + 快捷键重建，
+    实测可达十余秒；工具线程同步等待只会把主线程的慢变成工具调用的慢。
+    调用方需要「重载完成才继续」时才显式传 ``wait=True``。
+    """
     try:
-        return _ui_module("installer").plugin_control()["reload"](name, action=action)
+        return bool(
+            _ui_module("installer").plugin_control()["reload"](
+                name, action=action, wait=wait, timeout=timeout
+            )
+        )
     except Exception as e:
         logger.debug(f"[MarketplaceTool] 重载插件失败: {e}")
         return False
@@ -427,7 +445,16 @@ def _install_impl(tool_ctx, **kwargs):
                 error=f"市场中没有名为 {name} 的插件。先 marketplace_search 确认精确插件名",
             )
         started = time.time()
-        ok = inst.install(meta)
+        plan, missing = inst.resolve_plugin_deps(meta, find_meta=lambda n: _find_market_plugin(n))
+        if missing:
+            return ToolResult(
+                False,
+                error=(
+                    f"{name} 需要前置插件 {', '.join(missing)}，但当前市场源里找不到。"
+                    "请先添加包含它们的市场源，或让用户手动安装。"
+                ),
+            )
+        ok = inst.install_with_dependencies(meta, find_meta=lambda n: _find_market_plugin(n))
     except Exception as e:
         logger.warning(f"[MarketplaceTool] 安装 {name} 失败: {e}")
         return ToolResult(False, error=f"安装 {name} 失败: {e}")
@@ -436,11 +463,15 @@ def _install_impl(tool_ctx, **kwargs):
     if not ok:
         return ToolResult(False, error=f"安装 {name} 失败（{cost}）：{inst.last_error or '未知错误'}")
     ver = meta.get("version", "?")
+    dep_note = ""
+    if plan:
+        dep_note = "已一并安装前置插件：" + "、".join(str(m.get("name")) for m in plan) + "。\n"
     return ToolResult(
         True,
         content=(
             f"已安装 {name} v{ver}（耗时 {cost}）。\n"
-            "插件的 UI 卡片/命令立即生效，新增的工具/技能/智能体从下一轮请求起可用"
+            + dep_note
+            + "插件的 UI 卡片/命令立即生效，新增的工具/技能/智能体从下一轮请求起可用"
             "（极端情况下需重启 DriFox）。依赖缺失时市场会自动尝试安装，失败可让用户在插件市场详情重试。"
         ),
     )
@@ -468,21 +499,32 @@ def _uninstall_impl(tool_ctx, **kwargs):
                     "需要停用请用 marketplace_set_enabled（enabled=false）"
                 ),
             )
-        ui_ok = _unload_ui_on_main(name)
-        ok = inst.uninstall(name)
+        if not _unload_ui_on_main(name):
+            # 主线程没确认卸载完（投递失败或等待超时）就删目录，会把仍被引用的
+            # 旧 UI 模块/QWidget 变成悬空对象（后续操作崩在 C++ 侧）。宁可中止。
+            return ToolResult(
+                False,
+                error=(
+                    f"{name} 的 UI 未能在主线程卸载完成（投递失败或 15s 超时），"
+                    "已中止删除插件目录。主线程可能正忙于其他任务，请稍后重试；"
+                    "也可让用户在插件市场手动卸载。"
+                ),
+            )
+        ok = inst.uninstall(name, force=bool(kwargs.get("force")))
     except Exception as e:
         logger.warning(f"[MarketplaceTool] 卸载 {name} 失败: {e}")
         return ToolResult(False, error=f"卸载 {name} 失败: {e}")
 
     if not ok:
+        # 依赖方拦截：last_error 已写明被谁依赖，直接透传比「目录删除不完整」准确
+        if "依赖" in (inst.last_error or ""):
+            return ToolResult(False, error=inst.last_error)
         return ToolResult(False, error=f"卸载 {name} 失败：目录删除不完整，请重启后重试或让用户在插件市场处理")
-    extra = "" if ui_ok else "\n（UI 未能在主线程卸载，重启后完全生效）"
     return ToolResult(
         True,
         content=(
             f"已卸载 {name}。插件数据目录（plugin_data/{name}）保留未删（重装可复用）。"
             "该插件的工具/命令从下一轮请求起不再出现。"
-            f"{extra}"
         ),
     )
 
@@ -511,7 +553,15 @@ def _update_impl(tool_ctx, **kwargs):
             )
         # 启用中先卸载 UI；禁用中的插件目录在 plugins-disabled，UI 未加载
         if status in ("enabled", "builtin_enabled", "system"):
-            _unload_ui_on_main(name)
+            if not _unload_ui_on_main(name):
+                # 同卸载：旧 UI 仍被主线程引用时就替换目录，会留下悬空 QWidget
+                return ToolResult(
+                    False,
+                    error=(
+                        f"{name} 的 UI 未能在主线程卸载完成（投递失败或 15s 超时），"
+                        "已中止更新。请稍后重试，或让用户在插件市场手动更新。"
+                    ),
+                )
         started = time.time()
         ok = inst.update(meta)
     except Exception as e:
@@ -554,13 +604,27 @@ def _set_enabled_impl(tool_ctx, **kwargs):
             if status in ("disabled", "builtin_disabled"):
                 return ToolResult(True, content=f"{name} 已是禁用状态，未做改动")
             was_builtin = False
-            _unload_ui_on_main(name)
-            ok = inst.disable(name)
+            # 用户插件禁用要移动目录（installer.disable），必须先确认 UI 已在主线程
+            # 卸载，否则移动后旧 QWidget 悬空 —— 未确认就中止。内置插件只写配置、
+            # 不移动目录，UI 卸载失败只记日志不阻断（与改动前行为一致）。
+            ui_ok = bool(_unload_ui_on_main(name))
+            if status == "enabled" and not ui_ok:
+                return ToolResult(
+                    False,
+                    error=(
+                        f"{name} 的 UI 未能在主线程卸载完成（投递失败或 15s 超时），"
+                        "已中止禁用。请稍后重试，或让用户在插件市场手动禁用。"
+                    ),
+                )
+            ok = inst.disable(name, force=bool(kwargs.get("force")))
     except Exception as e:
         logger.warning(f"[MarketplaceTool] 启停 {name} 失败: {e}")
         return ToolResult(False, error=f"{'启用' if enabled else '禁用'} {name} 失败: {e}")
 
     if not ok:
+        # 依赖方拦截：last_error 已写明被谁依赖，直接透传比「详见日志」有用
+        if not enabled and "依赖" in (inst.last_error or ""):
+            return ToolResult(False, error=inst.last_error)
         return ToolResult(False, error=f"{'启用' if enabled else '禁用'} {name} 失败（详见日志）")
     if enabled:
         # 用户插件 enable 内部已精准重载；内置插件走配置启用，不触发重载，这里补一次
@@ -654,6 +718,29 @@ def _detail_impl(tool_ctx, **kwargs):
                     dep_bits.append(f"{label}: " + ", ".join(str(v) for v in vals[:12]))
         if dep_bits:
             lines.append("依赖：" + "；".join(dep_bits))
+
+    # 前置插件：市场详情必须显式列出，否则用户装完不加载会找不到原因
+    try:
+        from app.plugins.plugin_deps import normalize_declared, satisfies
+
+        declared = normalize_declared(info, name)
+        if declared:
+            inst = _installer()
+            local_map = inst.get_installed_map()
+            bits: List[str] = []
+            for dep_name, dep in declared.items():
+                local_ver = local_map.get(dep_name)
+                if local_ver is None:
+                    state = "未安装"
+                elif satisfies(local_ver, dep.constraint):
+                    state = f"已装 v{local_ver}"
+                else:
+                    state = f"已装 v{local_ver}，不满足"
+                tag = "（可选）" if dep.optional else ""
+                bits.append(f"{dep_name} {dep.constraint}{tag} → {state}")
+            lines.append("前置插件：" + "；".join(bits))
+    except Exception as e:
+        logger.debug(f"[MarketplaceTool] 解析 {name} 前置插件失败: {e}")
 
     src = info.get("source")
     if isinstance(src, dict):
@@ -754,11 +841,18 @@ _UNINSTALL_SCHEMA = {
     "function": {
         "name": "marketplace_uninstall",
         "description": (
-            "卸载用户插件（删目录，plugin_data 保留）。系统/内置插件只能禁用。破坏性操作，需用户确认。"
+            "卸载用户插件（删目录，plugin_data 保留）。系统/内置插件只能禁用。"
+            "被其他启用中插件依赖时默认拒绝，需 force=true 才放行。破坏性操作，需用户确认。"
         ),
         "parameters": {
             "type": "object",
-            "properties": {"plugin": _COMMON_PLUGIN_PARAM},
+            "properties": {
+                "plugin": _COMMON_PLUGIN_PARAM,
+                "force": {
+                    "type": "boolean",
+                    "description": "true=忽略依赖方检查强制卸载（仅在用户明确确认后使用）",
+                },
+            },
             "required": ["plugin"],
         },
     },
@@ -784,13 +878,18 @@ _SET_ENABLED_SCHEMA = {
     "function": {
         "name": "marketplace_set_enabled",
         "description": (
-            "启用/禁用已安装插件（用户插件移目录，内置插件写配置）。核心插件拒绝禁用。破坏性操作，需用户确认。"
+            "启用/禁用已安装插件（用户插件移目录，内置插件写配置）。核心插件拒绝禁用。"
+            "被其他启用中插件依赖时默认拒绝禁用，需 force=true 才放行。破坏性操作，需用户确认。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "plugin": _COMMON_PLUGIN_PARAM,
                 "enabled": {"type": "boolean", "description": "true=启用，false=禁用"},
+                "force": {
+                    "type": "boolean",
+                    "description": "enabled=false 时忽略依赖方检查强制禁用（仅在用户明确确认后使用）",
+                },
             },
             "required": ["plugin", "enabled"],
         },
@@ -816,7 +915,8 @@ def _preview_plugin(tool_args: dict, verb: str) -> str:
 
 def _preview_set_enabled(tool_args: dict) -> str:
     verb = "启用" if tool_args.get("enabled") else "禁用"
-    return f"{verb}插件 {tool_args.get('plugin', '')}"
+    suffix = "（强制，忽略依赖方）" if tool_args.get("force") and not tool_args.get("enabled") else ""
+    return f"{verb}插件 {tool_args.get('plugin', '')}{suffix}"
 
 
 def _preview_detail(tool_args: dict) -> str:
@@ -884,7 +984,7 @@ def register(registry):
         cn_name="卸载插件",
         group=_GROUP,
         description="卸载已安装插件",
-        preview=lambda a: _preview_plugin(a, "卸载"),
+        preview=lambda a: _preview_plugin(a, "卸载") + ("（强制，忽略依赖方）" if a.get("force") else ""),
         summarize=make_summarize_from_preview(lambda a: _preview_plugin(a, "卸载")),
     )
     registry.register(

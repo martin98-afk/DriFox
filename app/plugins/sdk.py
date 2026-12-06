@@ -150,6 +150,52 @@ _SYMBOLS: dict[str, tuple[str, str]] = {
     "unescape_newlines": ("app.widgets.render_helpers", "_unescape_newlines"),
     "summarize_diff": ("app.widgets.render_helpers", "_summarize_diff"),
     "render_diff_preview": ("app.widgets.render_helpers", "_render_diff_preview"),
+    # ── IM 网关平台契约（adapters 子类化基类 + 数据结构 + 宿主侧访问器） ──
+    # 零 Qt 依赖：base 只用 asyncio/abc/dataclasses/enum/pathlib/loguru。
+    # gateway_access 是宿主唯一取用入口，取不到返回 None，调用方按「网关不可用」降级。
+    "BasePlatformAdapter": ("app.gateway.base", "BasePlatformAdapter"),
+    "MessageEvent": ("app.gateway.base", "MessageEvent"),
+    "MessageType": ("app.gateway.base", "MessageType"),
+    "SendResult": ("app.gateway.base", "SendResult"),
+    "ChatInfo": ("app.gateway.base", "ChatInfo"),
+    "MessageHandler": ("app.gateway.base", "MessageHandler"),
+    "get_gateway_data_dir": ("app.gateway.base", "get_gateway_data_dir"),
+    "get_cache_dir": ("app.gateway.base", "get_cache_dir"),
+    "get_gateway_service": ("app.core.services.gateway_access", "get_gateway_service"),
+    "get_platform_manager": ("app.core.services.gateway_access", "get_platform_manager"),
+    "shutdown_gateway_service": ("app.core.services.gateway_access", "shutdown_gateway_service"),
+    # ── 群历史存储（网关插件的群聊上下文） ──
+    "get_group_history_store": ("app.gateway.group_history", "get_group_history_store"),
+    # ── 主题单例（插件订阅主题刷新、读当前主题） ──
+    "theme_manager": ("app.utils.theme_manager", "theme_manager"),
+    # ── 窗口注册表（插件枚举存活窗口） ──
+    "alive_window_instances": ("app.core.infra.window_registry", "alive_window_instances"),
+    # ── UI 事件总线（插件订阅宿主事件） ──
+    "UIEventBus": ("app.core.infra.ui_event_bus", "UIEventBus"),
+    "EV_WELCOME_TAB_REFRESHED": ("app.core.infra.ui_event_bus", "EV_WELCOME_TAB_REFRESHED"),
+    "EV_PROJECT_CHANGED": ("app.core.infra.ui_event_bus", "EV_PROJECT_CHANGED"),
+    "EV_THEME_CHANGED": ("app.core.infra.ui_event_bus", "EV_THEME_CHANGED"),
+    # ── 团队与模板（插件读团队/模板状态） ──
+    "TeamManager": ("app.core.team.team_manager", "TeamManager"),
+    "TemplateManager": ("app.core.team.template_manager", "TemplateManager"),
+    # ── 服务商 UI 元数据（纯函数） ──
+    "get_family": ("app.utils.provider_ui_meta", "get_family"),
+    # ── 宿主重启（插件更新后需要） ──
+    "restart_application": ("app.utils.app_restart", "restart_application"),
+    # ── 主窗口（插件取 Dialog 父窗口 / 切 tab / 铺满遮罩） ──
+    "TabManagerWindow": ("app.widgets.tab_manager_window", "TabManagerWindow"),
+    # ── 斜杠命令处理器注册表（插件注册 function 类型命令的实现） ──
+    "FunctionCommandHandlers": ("app.core.commands.builtin_commands", "FunctionCommandHandlers"),
+    # ── 插件根目录（插件定位自己的安装位置 / 遍历其他插件） ──
+    "plugin_roots": ("app.plugins.loaders._roots", "plugin_roots"),
+    # ── 跨线程 UI 通知（后台线程安全地投递到主线程） ──
+    "post_to_main": ("app.utils.info_bar_guard", "post_to_main"),
+    # ── 服务商请求头解析（自建 transport/adapter 时必需，否则缺头 400） ──
+    "resolve_extra_headers": ("app.core.modelmeta.provider_profile", "resolve_extra_headers"),
+    # ── 成果条目归一化（插件往成果栏推自定义条目时用） ──
+    "normalize_artifact_items": ("app.core.conversation.message_content", "normalize_artifact_items"),
+    # ── 本地 MCP 网关（插件调进程内 MCP server） ──
+    "get_gateway": ("app.core.services.local_mcp_gateway", "get_gateway"),
     # ── 上下文阈值配置读取（纯函数读配置，不持有 Settings 实例） ──
     "cfg_ratio": ("app.core.context.config", "cfg_ratio"),
     "offload_skip_tools": ("app.core.context.config", "offload_skip_tools"),
@@ -264,6 +310,37 @@ _STABLE: frozenset[str] = frozenset(
         "tools_to_responses",
         "clear_cache",
         "provider_quota_exclude_keys",
+        # IM 网关平台契约（adapters 必须继承 BasePlatformAdapter，否则运行时拒绝加载）
+        "BasePlatformAdapter",
+        "MessageEvent",
+        "MessageType",
+        "SendResult",
+        "ChatInfo",
+        "MessageHandler",
+        "get_gateway_data_dir",
+        "get_cache_dir",
+        "get_gateway_service",
+        "get_platform_manager",
+        "shutdown_gateway_service",
+        "get_group_history_store",
+        # 主题 / 事件总线 / 窗口注册 / 团队（插件订阅宿主状态）
+        "theme_manager",
+        "alive_window_instances",
+        "UIEventBus",
+        "EV_WELCOME_TAB_REFRESHED",
+        "EV_PROJECT_CHANGED",
+        "EV_THEME_CHANGED",
+        "TeamManager",
+        "TemplateManager",
+        "get_family",
+        "restart_application",
+        "TabManagerWindow",
+        "FunctionCommandHandlers",
+        "plugin_roots",
+        "post_to_main",
+        "resolve_extra_headers",
+        "normalize_artifact_items",
+        "get_gateway",
     }
 )
 

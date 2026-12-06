@@ -508,7 +508,13 @@ class ErrorClassifier:
                 return result
 
         # ========== 6. 传输错误类型 ==========
-        if error_type in TRANSPORT_ERROR_TYPES:
+        # 包装型错误（APIConnectionError）的类型名不携带信息，改看 __cause__ 的类型：
+        # openai SDK 把 SSL 失败/连接被拒/断流全部包成同一个类，只看外层会丢失区分度。
+        cause_type = ""
+        cause = getattr(error, "__cause__", None)
+        if cause is not None:
+            cause_type = type(cause).__name__
+        if error_type in TRANSPORT_ERROR_TYPES or cause_type in TRANSPORT_ERROR_TYPES:
             is_timeout_error = any(p in error_msg for p in TIMEOUT_PATTERNS)
             result = _result(
                 FailoverReason.timeout if is_timeout_error else FailoverReason.unknown,
@@ -588,8 +594,24 @@ class ErrorClassifier:
         return body.get("code") or body.get("error_code")
 
     def _build_error_message(self, error: Exception, body: Dict) -> str:
-        """构建用于模式匹配的完整错误消息"""
+        """构建用于模式匹配的完整错误消息
+
+        必须包含异常链（__cause__/__context__）：openai SDK 把除 OpenAIError
+        与 Timeout 外的所有底层异常包成 APIConnectionError("Connection error.")，
+        真实原因（SSL 失败 / 连接被拒 / 服务端断流）只在 __cause__ 里。
+        不纳入则所有连接类错误都只能归到 unknown，SSL/断流分支永不命中。
+        """
         parts = [str(error).lower()]
+
+        # 异常链：逐层展开（限深防环）
+        cause = getattr(error, "__cause__", None) or getattr(error, "__context__", None)
+        depth = 0
+        while cause is not None and depth < 5:
+            cause_text = str(cause).lower()
+            if cause_text and cause_text not in parts:
+                parts.append(cause_text)
+            cause = getattr(cause, "__cause__", None) or getattr(cause, "__context__", None)
+            depth += 1
 
         # 添加 body message
         if body:

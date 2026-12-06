@@ -101,6 +101,27 @@ def _collect(win, batch_count: int, batch_offset: int = 0, insert_at_top: bool =
 
 
 class TestViewportFirstLazyOrder:
+    def test_existing_layout_card_is_reused_when_batch_registration_is_missing(self, fake_message_card, no_qt_timer):
+        """登记暂缺但原卡仍在布局时，恢复不能再创建同批次卡片。"""
+        win = _make_window()
+        batch = [{"role": "user", "content": "first question"}]
+        existing = _FakeCard(lazy_rendered=True)
+        existing.role = "user"
+        existing._message_index = 0
+        existing._turn_id = None
+
+        layout = MagicMock()
+        layout.count.return_value = 1
+        layout.itemAt.return_value.widget.return_value = existing
+        win.chat_layout = layout
+        win._message_batch = [batch]
+        win._batch_cards = [None]
+        win._batch_placeholders = {}
+        win._batch_placeholder_overhead = {}
+        win._render_message_to_card([batch])
+
+        assert win._batch_cards == [[existing]]
+
     def test_reversed_when_viewport_at_bottom(self, fake_message_card, no_qt_timer):
         """视口贴底（默认）→ 最新批次最先入队（可见区第一拍渲染）"""
         win = _make_window()

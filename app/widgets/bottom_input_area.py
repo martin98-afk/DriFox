@@ -128,6 +128,11 @@ PLACEHOLDER_TIPS = [
 # 轮播间隔（毫秒）
 _PLACEHOLDER_ROTATE_INTERVAL_MS = 15000
 
+# detail 参数同步防抖窗口（毫秒）。T-014 从 100 收到 50：真窗实测 detail 模式
+# 按键到列表更新 P50 109ms，其中 100ms 是这个防抖；50ms 减半且仍合并连打。
+# 提为模块常量便于 A/B 时一处改动。
+_DETAIL_SYNC_DEBOUNCE_MS = 50
+
 # ======== 输入框光晕 QPen 缓存 ========
 # InputGlowUnderlay._paint_inner_halo 每次重绘要画 42 层光晕，每层原本新建
 # 一个 QColor + 一个 QPen；输入时每次重绘就是 84 个临时对象。QPen 本身不可变
@@ -242,14 +247,16 @@ class SendableTextEdit(TextEdit):
         # 口径，T5：内滚叠加透明层 667 paint/格）。delegate 本体保留——Fluent
         # 滚动条按需显隐逻辑挂在它的 vScrollBar 上（上方 rangeChanged 链），
         # 不可移除；只关两方向平滑引擎，滚轮改走 _FastWheelFilter 一次到位
-        # （step_ratio 0.4，输入框小容器）。native_scrollbar=False：换原生条会
-        # 摧毁 delegate 滚动条显隐链，且小容器不需要 blit 优化。
+        # （step_ratio 1.0 = Qt 原生速度：20px×3 行×1.0 = 60px/格。曾用 0.4
+        # 压缩重绘，代价是每格仅 24px、翻一屏要 12 格，手感明显偏慢）。
+        # native_scrollbar=False：换原生条会摧毁 delegate 滚动条显隐链，
+        # 且小容器不需要 blit 优化。
         try:
             self.scrollDelegate.verticalSmoothScroll.setSmoothMode(SmoothMode.NO_SMOOTH)
             self.scrollDelegate.horizonSmoothScroll.setSmoothMode(SmoothMode.NO_SMOOTH)
         except (AttributeError, RuntimeError):
             pass
-        install_fast_wheel(self, step_ratio=0.4, native_scrollbar=False)
+        install_fast_wheel(self, step_ratio=1.0, native_scrollbar=False)
         # placeholder 仅用 tips 轮播，不用通用提示语
         self.setPlaceholderText(random.choice(PLACEHOLDER_TIPS))
         self.setAcceptRichText(False)
@@ -302,7 +309,7 @@ class SendableTextEdit(TextEdit):
         # 值选择模式（枚举列表）每次 textChanged 都会触发 _sync_detail_params →
         # update_active_params → _refresh_value_list 重建全部 widget。打拼音时
         # 每敲一个字母 textChanged 就触发一次重建，打断输入法且浪费性能。
-        # 统一 100ms 防抖：快速敲键期间只执行最后一次过滤/渲染。
+        # 统一 50ms 防抖：快速敲键期间只执行最后一次过滤/渲染。
         # 前置属性区已声明 self._detail_sync_timer = None 占位；此处创建实例。
         self._detail_sync_timer = QTimer(self)
         self._detail_sync_timer.setSingleShot(True)
@@ -1991,7 +1998,7 @@ class SendableTextEdit(TextEdit):
         - IME 组合中（打拼音）直接跳过：每敲一个拼音字母 textChanged 都会
           触发，若每次重建值列表 widget 会打断输入法。提交后 preedit 清空，
           textChanged 再次触发，此时正常走防抖同步。
-        - 非组合时统一 100ms 防抖：快速敲键期间合并为最后一次过滤/渲染。
+        - 非组合时统一 50ms 防抖：快速敲键期间合并为最后一次过滤/渲染。
         """
         if self._ime_composing:
             return
@@ -2000,7 +2007,7 @@ class SendableTextEdit(TextEdit):
         if timer is None:
             return
         timer.stop()
-        timer.start(100)
+        timer.start(_DETAIL_SYNC_DEBOUNCE_MS)
 
     def _on_detail_sync_timeout(self):
         """detail 参数同步防抖超时：执行真正的同步"""

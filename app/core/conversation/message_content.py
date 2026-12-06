@@ -549,6 +549,11 @@ def build_assistant_content(
 
 
 def append_text_block(content: Any, text: Any) -> List[Dict[str, Any]]:
+    """向 content 追加一段文本块，返回新的 block 列表。
+
+    content 为 None 或空时返回只含该文本的列表；已是 list 且末项是 text block 时就地追加
+    （流式高频调用，避免整体复制）。text 为空时原样返回规范化后的 content。
+    """
     text_value = str(text or "")
     if not text_value:
         return ensure_content_blocks(content)

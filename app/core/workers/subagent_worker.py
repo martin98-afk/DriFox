@@ -5,10 +5,10 @@
 
 import collections
 import functools
+import os
 import re
 import threading
 import time
-import uuid
 from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any, Dict, List, Optional
@@ -131,10 +131,31 @@ def _request_session_id(executor, task_id: str) -> str:
     return getattr(executor, "_task_session_id", None) or task_id or ""
 
 
+def _process_token() -> str:
+    """本进程的稳定标识 ``<pid>@<启动时刻>``，供子线程库判定遗留轮次。
+
+    同一进程内所有窗口与插件重载必须共用同一个值：换窗口时若标识不同，
+    自己的轮次会被当成遗留轮次收尾。标识也不能只用随机串——多实例共用
+    同一个库时，随机串只能说明「不是我」，无法说明对方进程是否还活着，
+    正在执行的任务会被误判为崩溃遗留。带上进程启动时刻是为了防 pid 复用：
+    复用的进程创建时刻必然不同，两者都匹配才算同一个进程。
+
+    psutil 取不到启动时刻时写 0，读侧按「无法校验」处理（见
+    ``AgentThreadStore._owner_alive``）。
+    """
+    try:
+        import psutil
+
+        started = psutil.Process().create_time()
+    except Exception:  # noqa: BLE001 - 受限环境降级为不可校验
+        return f"{os.getpid()}@0"
+    return f"{os.getpid()}@{started:.3f}"
+
+
 class SubAgentExecutor(QThread):
     """子智能体执行器 - 独立线程运行子智能体任务"""
 
-    process_id = uuid.uuid4().hex  # 同一进程的窗口和插件重载共用恢复标识
+    process_id = _process_token()  # 同一进程的窗口和插件重载共用恢复标识
     finished_with_result = pyqtSignal(str, str)  # task_id, result
     error_occurred = pyqtSignal(str, str)  # task_id, error
     progress_updated = pyqtSignal(str, str)  # task_id, message
@@ -155,6 +176,7 @@ class SubAgentExecutor(QThread):
         task_description: str,
         llm_config: Dict,
         agent_manager: Any,
+        model_profile: str = "",
         tool_executor: Any = None,
         parent_context: str = "",
         is_subagent_call: bool = True,  # 标记是否为被主智能体调用（通过 subagent_para）
@@ -171,6 +193,7 @@ class SubAgentExecutor(QThread):
         self.display_name = agent_name
         self.task_description = task_description
         self.llm_config = llm_config
+        self.model_profile = str(model_profile or "")
         # perf(net): per-task 复用的 API client（None=未建）；任务结束由 run()
         # finally 在本 worker 线程内 close 置 None
         self._api_client = None
@@ -474,6 +497,7 @@ class SubAgentExecutor(QThread):
             "result": self._last_result,
             "error": self._execution_error,
             "model_name": _model,
+            "model_profile": self.model_profile,
             "context_usage": _ctx_display,
             "total_tokens": self._peak_total_tokens,
         }
@@ -576,7 +600,13 @@ class SubAgentExecutor(QThread):
             # Layer 2: 父智能体说明
             messages.append({"role": "system", "content": f"## 父智能体说明\n{sanitized_context}"})
             # Layer 3: 子智能体提示词（作为最后一条 system 消息，权重最高）
-            messages.append({"role": "system", "content": system_prompt})
+            profile_note = (
+                f"\n\n## 模型档案\n当前调度档案 ID：{self.model_profile}。"
+                "该信息只用于说明本次调度，不改变任务目标。"
+                if self.model_profile
+                else ""
+            )
+            messages.append({"role": "system", "content": system_prompt + profile_note})
             # Layer 4: 子任务
             messages.append({"role": "user", "content": f"## 子任务\n{self.task_description}"})
 
@@ -1893,7 +1923,8 @@ class SubAgentExecutor(QThread):
             return resolve_tool_off_policy(check_name, controller, policies, behavior)
 
         # ★ T28：UI 显式开启（用户调整过该工具）→ UI 为准，放行（覆盖模板 deny）
-        if controller is not None and controller.is_user_modified(check_name):
+        # 本地同名工具的显式开启不能代替 MCP 工具的角色授权。
+        if controller is not None and check_name == tool_name and controller.is_user_modified(check_name):
             return "allow"
 
         # 未调整（默认开启）→ 模板 PermissionResolver（模板 deny 执行层拦截）
@@ -1915,6 +1946,8 @@ class SubAgentExecutor(QThread):
                     check_result = resolver.resolve(tool_name, arg)
                 else:
                     check_result = resolver.resolve(tool_name)
+                if check_result == "ask" and tool_name.startswith("mcp__"):
+                    return "ask"
                 if check_result == "deny":
                     return "deny"
         except Exception as e:

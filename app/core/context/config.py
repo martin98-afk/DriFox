@@ -38,6 +38,10 @@ def cfg(key: str, default: Any = None) -> Any:
 
 
 def cfg_int(key: str, default: int) -> int:
+    """读上下文相关配置的整数值（插件配置优先，缺省用内置默认）。
+
+    写上下文 tier 时用它读阈值，不要硬编码数字。key 见同模块的 cfg_ratio 系列。
+    """
     try:
         return int(cfg(key, default))
     except (TypeError, ValueError):

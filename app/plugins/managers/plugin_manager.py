@@ -37,6 +37,7 @@
     - user 插件：命令/智能体添加命名空间前缀（/my-plugin:command）
 """
 
+import ast
 import json
 import re
 import sys
@@ -124,6 +125,31 @@ def _assert_writable_plugin_target(path: Path) -> None:
 # 组件物理探测谓词：按 kernel.KNOWN_COMPONENTS 顺序遍历，物理目录/根文件命中即标记
 # 探测规则差异：hooks 需 hooks.json、ui 需 __init__.py、tools/providers 需 *.py、
 # team_templates 需 *.yaml、其余只看子目录是否存在
+def _has_tool_register(path: Path) -> bool:
+    """Return whether a tools directory contains a loadable register entry.
+
+    A plugin may keep helper scripts, probes, or documentation generators under
+    ``tools/``.  The tool loader ignores those files because they do not expose
+    the required ``register(registry)`` entry.  Component discovery must use the
+    same contract, otherwise every edit to a helper is misclassified as a tool
+    reload.
+    """
+    candidates = [path] if path.is_file() else sorted(path.glob("*.py")) if path.is_dir() else []
+    for source in candidates:
+        if source.name.startswith("_") or source.name.startswith("test_") or source.name.endswith("_test.py"):
+            continue
+        try:
+            tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            continue
+        if any(
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "register"
+            for node in tree.body
+        ):
+            return True
+    return False
+
+
 _COMPONENT_PROBES: Dict[str, Callable[[Path], bool]] = {
     "commands": lambda d: (d / "commands").exists(),
     "agents": lambda d: (d / "agents").exists(),
@@ -133,7 +159,7 @@ _COMPONENT_PROBES: Dict[str, Callable[[Path], bool]] = {
     "mcp": lambda d: (d / ".mcp.json").exists(),
     "lsp": lambda d: (d / ".lsp.json").exists(),
     "ui": lambda d: (d / "ui").exists() and (d / "ui" / "__init__.py").exists(),
-    "tools": lambda d: (d / "tools").exists() and any((d / "tools").glob("*.py")),
+    "tools": lambda d: _has_tool_register(d / "tools"),
     "providers": lambda d: (d / "providers").exists() and any((d / "providers").glob("*.py")),
     "team_templates": lambda d: (d / "team_templates").exists() and any((d / "team_templates").glob("*.yaml")),
     "model_adapters": lambda d: (d / "model_adapters").exists() and any((d / "model_adapters").glob("*.py")),
@@ -257,11 +283,15 @@ class PluginInfo:
     api_compatible: bool = True  # 契约2：api_version 与宿主插件 API 版本比对（缺省=兼容）
     api_reason: str = ""  # api_version 不兼容原因（供 UI 展示）
     deps_conflict_reason: str = ""  # L2：跨插件依赖版本不可调和的原因（非空=拦截）
+    plugin_deps_reason: str = ""  # 前置插件依赖不满足的原因（非空=拦截，见 plugin_deps.py）
     manifest_warnings: List[str] = field(default_factory=list)  # 契约1：schema 校验 warning 清单（UI 角标后续）
     overridden_by: str = ""  # 同名覆盖标记：被覆盖方 plugin_type（"system"/"claude"），空=未被覆盖
     # icon_config 解析缓存（实例级）：重扫/热重载/安装/更新走 _scan_one_plugin_dir
     # 或 _plugin_info_from_cached 重建实例，缓存随旧实例丢弃，无需主动失效钩子
     _icon_config_cache: Any = field(default=_ICON_CONFIG_UNRESOLVED, repr=False, compare=False)
+    # 前置依赖解析缓存（实例级）：iter_load_order 与三个 loader 的目录排序都
+    # 会调 declared_of，不缓存会重复解析并重复打 warning。随实例重建而丢弃。
+    _declared_deps_cache: Any = field(default=None, repr=False, compare=False)
 
     @property
     def description(self) -> str:
@@ -273,10 +303,10 @@ class PluginInfo:
 
     @property
     def load_blocked(self) -> bool:
-        """是否被门禁拦截（平台/版本/api_version/依赖冲突任一不满足），拦截时宿主不得加载其任何组件"""
+        """是否被门禁拦截（平台/版本/api_version/依赖冲突/前置插件任一不满足），拦截时宿主不得加载其任何组件"""
         if not (self.platform_compatible and self.version_compatible and self.api_compatible):
             return True
-        return bool(self.deps_conflict_reason)
+        return bool(self.deps_conflict_reason or self.plugin_deps_reason)
 
     @property
     def is_system(self) -> bool:
@@ -480,6 +510,9 @@ class PluginManager:
         if self._safe_mode:
             logger.warning("[PluginManager] 安全模式：仅加载系统插件（跳过 Claude/用户插件）")
             self._discover_system_plugins()
+            # 安全模式同样要过前置门禁：约定上 system-* 之间不互相声明依赖，
+            # 但一旦约定被打破，缺前置的插件不该在安全模式下静默加载。
+            self._apply_plugin_deps_gate(self._plugins)
             _mark_mcp_deps_ready()
             logger.info(f"[PluginManager] Safe mode loaded {len(self._plugins)} system plugins")
             self._initialized = True
@@ -520,6 +553,7 @@ class PluginManager:
         selected, _ = self._scan_selected_plugins()
         self._plugins.update(selected)
         self._apply_deps_conflict_gate(self._plugins)
+        self._apply_plugin_deps_gate(self._plugins)
         for plugin in self._plugins.values():
             self._activate_discovery(plugin)
 
@@ -1008,6 +1042,8 @@ class PluginManager:
             self._plugins.update(new_plugins)
             # L2：先跑依赖冲突裁决，replay 注入循环会自然跳过被裁为让出方的插件
             self._apply_deps_conflict_gate(new_plugins)
+            # L3：前置插件门禁（同上，必须在 L2 之后）
+            self._apply_plugin_deps_gate(new_plugins)
             # 副作用重放（幂等）：deps 注入仅门禁通过插件（G3 对齐）；config_schema 注册
             _probe("p2.replay.start")
             for p in self._plugins.values():
@@ -1175,6 +1211,52 @@ class PluginManager:
                 + (f"；已摘除 deps 注入 {removed}" if removed else "")
             )
 
+    def _apply_plugin_deps_gate(self, plugins: Dict[str, PluginInfo]) -> None:
+        """前置插件门禁：依赖不满足的插件不加载任何组件。
+
+        必须在 ``_apply_deps_conflict_gate`` 之后调用——依赖冲突的让出方本身
+        算「被拦截」，它的依赖方要跟着拦。
+
+        判定口径（见 docs/plugins/plugin-dependencies.md §3.2）：
+        - 目标取自传入的合并后集合（user 覆盖 system 之后的最终实例）
+        - 禁用集读 ``disabled_plugins``（新插件尚未写进 enabled 名单，用 enabled
+          判定会把它们误判为禁用）
+        - 成环 → 环上全部拦截；被拦插件的依赖方递归传播
+
+        Args:
+            plugins: 合并后的完整插件集合（rescan 传 new_plugins，缓存路径传重建结果）
+        """
+        from app.plugins.plugin_deps import evaluate
+
+        live_map = getattr(self, "_plugins", None) or {}
+        for p in plugins.values():
+            p.plugin_deps_reason = ""
+            live = live_map.get(p.name)
+            # 与 _apply_deps_conflict_gate 同款：rescan 只把新增插件写回 _plugins，
+            # 存量插件仍是旧实例，不镜像则热重载路径上门禁不生效
+            if live is not None and live is not p:
+                live.plugin_deps_reason = ""
+
+        try:
+            disabled = self._get_disabled_set()
+        except Exception:
+            disabled = set()
+        blocked = {
+            p.name
+            for p in plugins.values()
+            if _hard_gate_blocked(p) or bool(p.deps_conflict_reason)
+        }
+        reasons = evaluate(plugins, disabled=disabled, blocked=blocked)
+        for name, reason in reasons.items():
+            p = plugins.get(name)
+            if p is None:
+                continue
+            p.plugin_deps_reason = reason
+            live = live_map.get(name)
+            if live is not None and live is not p:
+                live.plugin_deps_reason = reason
+            logger.warning(f"[PluginManager] {name} 因前置插件不满足被拦截（组件不加载）: {reason}")
+
     def rescan(self, force: bool = False) -> dict:
         """运行时重新扫描插件目录，检测新增/移除的插件
 
@@ -1213,6 +1295,8 @@ class PluginManager:
         ]
         # L2：全量扫完后裁决跨插件依赖冲突（注入已在扫描阶段完成，此处撤销让出方）
         self._apply_deps_conflict_gate(new_plugins)
+        # L3：前置插件门禁（必须在 L2 之后：让出方算被拦截，其依赖方跟着拦）
+        self._apply_plugin_deps_gate(new_plugins)
         result["changed"] = changed_list
 
         new_names = set(new_plugins.keys())
@@ -1322,6 +1406,8 @@ class PluginManager:
                 self._apply_deps_conflict_gate(self._plugins)
             elif old is not None:
                 plugin.deps_conflict_reason = old.deps_conflict_reason
+            # L3：单插件重扫后重算前置门禁（依赖关系可能随本次变更而变）
+            self._apply_plugin_deps_gate(self._plugins)
             self._activate_discovery(plugin)
             if old is None:
                 self._restore_enabled_from_settings()
@@ -1368,6 +1454,9 @@ class PluginManager:
             self.invalidate_capability_declared(name)
             logger.info(f"[PluginManager] Enabled plugin: {name}")
             state_changed = True
+            # 启用后依赖关系可见性变化：依赖它的插件可能从「被拦截」恢复，
+            # 不重算会一直挂着旧的 plugin_deps_reason 直到下次 rescan
+            self._apply_plugin_deps_gate(self._plugins)
         # 联动加载全部组件（与禁用路径对称）：只补 UI + 工具会让 providers /
         # model_adapters / lsp / hooks 在「禁用→启用」后不再生效，直到重启。
         # 🔴 历史 bug 防回归：严禁只补 UI 单组件，必须全组件口径。
@@ -1423,6 +1512,8 @@ class PluginManager:
             self.invalidate_capability_declared(name)
             logger.info(f"[PluginManager] Disabled plugin: {name}")
             state_changed = True
+            # 禁用后依赖它的插件必须立刻被拦（否则会带着缺失的前置继续跑）
+            self._apply_plugin_deps_gate(self._plugins)
         # 联动卸载全部组件（不只是 UI/tools）：禁用语义 = 该插件的一切都不再生效。
         # 历史实现只清 UI + tools + 贡献项，providers / model_adapters / storages /
         # serializers / gateways / lsp / hooks / agents / commands 全部留在注册表里
@@ -1540,6 +1631,10 @@ class PluginManager:
             return
         plugin = self._plugins.get(name)
         if plugin is None or not plugin.has_component("ui"):
+            return
+        # 前置插件不满足 → 不挂载界面（与组件 loader 同口径）
+        if plugin.plugin_deps_reason:
+            logger.warning(f"[PluginManager] 前置插件不满足，跳过 UI 加载: {name}（{plugin.plugin_deps_reason}）")
             return
         # D9：ui 组件被整类停用时不再挂载（插件的浮动卡/侧边栏等槽位随之消失）
         if not self.is_component_enabled(name, "ui"):
@@ -1730,7 +1825,14 @@ class PluginManager:
         """
         discovered = []
         if base_dir.is_dir():
-            for directory in base_dir.iterdir():
+            # 显式排序：_plugins 插入序决定 iter_load_order 的同层顺序，
+            # 依赖 iterdir 的返回序（NTFS 恰好字典序，其他 FS 不保证）会让
+            # 「无依赖时加载顺序不变」变成文件系统巧合而非契约。
+            try:
+                entries = sorted(base_dir.iterdir())
+            except OSError:
+                entries = []
+            for directory in entries:
                 if directory.name.startswith((".", "_")):
                     continue
                 plugin = self._scan_one_plugin_dir(directory, plugin_type, activate=False)
@@ -2031,6 +2133,19 @@ class PluginManager:
 
     def has_plugin(self, name: str) -> bool:
         return name in self._plugins
+
+    def iter_load_order(self) -> List[PluginInfo]:
+        """按前置依赖拓扑序返回全部插件（被依赖方在前）。
+
+        用途：组件 loader 与 UI 装载的迭代源，保证「A 依赖 B」时 B 先注册。
+        无依赖声明时输出与 ``_plugins`` 插入序逐项一致（即现状），零行为变化。
+        成环节点由门禁拦截，此处仍按插入序追加到末尾（不丢插件）。
+        """
+        from app.plugins.plugin_deps import declared_of, topo_order
+
+        names = list(self._plugins)
+        deps = {n: list(declared_of(p)) for n, p in self._plugins.items()}
+        return [self._plugins[n] for n in topo_order(names, deps)]
 
     # ============================================================
     # 资源路径查询（供各子系统使用）

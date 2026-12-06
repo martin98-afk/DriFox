@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 from typing import Any, Dict, List, Tuple
 
-from app.core.modelmeta.provider_save_plan import filter_disabled_models
+from app.core.modelmeta.provider_save_plan import filter_disabled_models, is_model_disabled
 
 
 def build_selector_provider_data(
@@ -51,9 +51,10 @@ def build_selector_provider_data(
         # 关闭的模型不在选择卡片显示（P1-9 OpenCode 风格清单；仍在「模型列表」）
         model_list = filter_disabled_models(model_list, config)
         cur_model = config.get("模型名称", "")
-        if cur_model and cur_model not in model_list:
+        # 当前模型补漏：只能补「列表里漏写」，不能把用户显式关闭的模型塞回来
+        if cur_model and cur_model not in model_list and not is_model_disabled(cur_model, config):
             model_list.insert(0, cur_model)
-        if not model_list and cur_model:
+        if not model_list and cur_model and not is_model_disabled(cur_model, config):
             model_list = [cur_model]
         rows.append((display_name, model_list, config_id == current_provider_name))
     return rows, display_to_config, display_to_provider_name

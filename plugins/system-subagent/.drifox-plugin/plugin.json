@@ -56,6 +56,14 @@
                 "description": "启用后按创建预设或派发任务时选择的档位使用模型"
             },
             {
+                "key": "model_profiles",
+                "label": "模型档案",
+                "type": "textarea",
+                "default": "",
+                "rows": 6,
+                "description": "由设置卡维护的 JSON 档案列表。旧版四档字段会自动作为内置档案兼容读取。"
+            },
+            {
                 "key": "model_top",
                 "label": "顶级",
                 "type": "model",

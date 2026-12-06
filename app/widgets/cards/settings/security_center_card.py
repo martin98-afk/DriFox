@@ -13,6 +13,7 @@ from loguru import logger
 from app.tools.sandbox import SandboxConfig, os_sandbox_requested, read_approval_policy, sandbox_backend
 from app.utils.design_tokens import Colors, font_size_css
 from app.utils.utils import get_font_family_css
+from app.widgets.cards.settings.model_picker import ModelPickerRow, build_model_tree
 
 try:
     from qfluentwidgets import (
@@ -651,10 +652,11 @@ class SecurityCenterCard(QWidget):
         self.approval_mode_combo.addItem("AI审批", userData="ai")
         lay.addLayout(self._approval_row("处理方法", self.approval_mode_combo, ""))
 
-        # 审核模型（mode=ai 或 超时处理=ai 时生效）
-        self.approval_model_combo = ComboBox()
-        self.approval_model_combo.setMinimumWidth(220)
-        self._reload_approval_model_options()
+        # 审核模型（mode=ai 或 超时处理=ai 时生效）：服务商 + 模型两级下拉
+        self.approval_model_combo = ModelPickerRow(
+            self._load_approval_model_tree(), follow_label="跟随主模型", parent=body
+        )
+        self.approval_model_combo.setMinimumWidth(360)
         lay.addLayout(
             self._approval_row("审核模型", self.approval_model_combo, "AI审批与超时AI审核使用的模型；跟随主模型=当前会话模型。")
         )
@@ -682,12 +684,12 @@ class SecurityCenterCard(QWidget):
         self._set_combo_by_data(self.approval_mode_combo, policy["mode"])
         self._set_combo_by_data(self.approval_timeout_action_combo, policy["timeout_action"])
         if policy["ai_model"]:
-            self._set_combo_by_data(self.approval_model_combo, policy["ai_model"])
+            self.approval_model_combo.setCurrentData(policy["ai_model"])
         self.approval_timeout_spin.setValue(policy["timeout_sec"])
 
         # 联动 + 写回
         self.approval_mode_combo.currentIndexChanged.connect(self._on_approval_changed)
-        self.approval_model_combo.currentIndexChanged.connect(self._on_approval_changed)
+        self.approval_model_combo.valueChanged.connect(lambda _v: self._on_approval_changed())
         self.approval_timeout_spin.valueChanged.connect(self._on_approval_changed)
         self.approval_timeout_action_combo.currentIndexChanged.connect(self._on_approval_changed)
         self._approval_card = card
@@ -708,26 +710,30 @@ class SecurityCenterCard(QWidget):
         row.addWidget(editor)
         return row
 
-    def _reload_approval_model_options(self):
-        """审核模型下拉：已保存服务商的 display_name:模型名称 + 跟随主模型"""
+    @staticmethod
+    def _load_approval_model_tree() -> list:
+        """审核模型两级下拉的服务商树（provider.list × model.enumerate 内存态）。
+
+        走能力层而非磁盘 SavedProviders：密钥模式下磁盘里的模型名可能尚未落盘，
+        且用户刚加的服务商只在窗口内存态可见。能力层拿不到活跃窗口时（设置
+        弹窗先于会话窗口存在）回退磁盘配置，保证下拉至少能列出已存服务商。
+        """
+        from app.plugins.capabilities.providers.model_meta import model_enumerate, provider_list
+
+        tree = build_model_tree(provider_list(None), model_enumerate(None))
+        if tree:
+            return tree
         from app.utils.config import Settings
 
-        combo = self.approval_model_combo
-        current = combo.currentData()
-        combo.clear()
-        combo.addItem("跟随主模型", userData="")
-        providers = Settings.get_instance().llm_saved_providers.value or {}
-        for info in providers.values():
+        tree = []
+        for info in (Settings.get_instance().llm_saved_providers.value or {}).values():
             if not isinstance(info, dict):
                 continue
-            display = info.get("display_name") or info.get("provider_name") or ""
-            model = str(info.get("模型名称") or "")
-            if not display or not model:
-                continue
-            value = f"{display}:{model}"
-            combo.addItem(value, userData=value)
-        if current:
-            self._set_combo_by_data(combo, current)
+            display = str(info.get("display_name") or info.get("provider_name") or "").strip()
+            model = str(info.get("模型名称") or "").strip()
+            if display and model:
+                tree.append((display, [(model, False)]))
+        return tree
 
     @staticmethod
     def _set_combo_by_data(combo, data):

@@ -46,7 +46,7 @@ _SUBAGENT_STATUS_SCHEMA = {
 
 def dispatch_task(
     tool_ctx, agent: str = "build", task: str = "", *, context: str = "", share_context: bool = False,
-    model: str = "", model_tier: str = "",
+    model: str = "", model_tier: str = "", model_profile: str = "",
 ) -> ToolResult:
     manager = tool_ctx.get("sub_agent_manager")
     if not manager:
@@ -66,6 +66,7 @@ def dispatch_task(
         task_description=body,
         model=model,
         model_tier=model_tier,
+        model_profile=model_profile,
         parent_context="",
         on_finished=None,
         on_error=None,
@@ -207,7 +208,14 @@ _LAUNCH_SCHEMA = {
                 },
                 "context": {"type": "string", "description": "补充上下文（可选）：路径、结论、约束等。"},
                 "model_tier": model_tier_parameter(),
-                "model": {"type": "string", "description": "分级模式下可指定 服务商:模型，外部代理可指定插件模型 ID。"},
+                "model_profile": {
+                    "type": "string",
+                    "description": (
+                        "模型档案 ID，取值见 subagent_list 返回的 model_profiles；"
+                        "分级未开启时该参数无效。优先于 model_tier 与预设档案。"
+                    ),
+                },
+                "model": {"type": "string", "description": "分级模式下可指定 供应商:模型，外部代理可指定插件模型 ID。"},
                 "share_context": {
                     "type": "boolean",
                     "description": "是否把主对话历史摘要共享给子代理（默认 false）。",
@@ -226,7 +234,9 @@ _LIST_SCHEMA = {
     "function": {
         "name": "subagent_list",
         "description": "从完整预设目录搜索 ID、显示名和职责，返回可派发的 ID。已知名称时直接传 query。"
-                       "浏览时沿 next_offset 翻页，total 表示全库匹配数。",
+                       "浏览时沿 next_offset 翻页，total 表示全库匹配数。"
+                       "同时返回 model_profiles：可用的模型分级档案（id/名称/适用场景），"
+                       "派发任务的 model_profile 只从这里取值；分级未开启时为空。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -273,11 +283,19 @@ def _list_impl(tool_ctx, query="", offset=0, limit=_PAGE_LIMIT):
         item["description"] = description if len(description) <= 100 else description[:99] + "…"
         items.append(item)
     end = offset + len(items)
-    return ToolResult(True, content={
+    content = {
         "total": len(matches),
         "next_offset": end if end < len(matches) else None,
         "items": items,
-    })
+    }
+    # 档案清单与预设目录同源返回：模型不必再去翻插件配置文件才知道有哪些档位
+    catalog = getattr(manager, "list_model_profiles", None)
+    if callable(catalog):
+        try:
+            content["model_profiles"] = catalog()
+        except Exception as exc:  # noqa: BLE001 - 档案不可用不影响预设查询
+            logger.warning(f"[system-subagent] 模型档案清单读取失败: {exc}")
+    return ToolResult(True, content=content)
 
 
 def register(registry):
