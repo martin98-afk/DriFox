@@ -17,16 +17,44 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from loguru import logger
-from mcp import types as mcp_types
-from mcp.client.session import ClientSession
-from mcp.client.sse import sse_client
-from mcp.client.stdio import StdioServerParameters, stdio_client
-from mcp.client.streamable_http import streamablehttp_client
 
 from app.tools.result import ToolResult
+
+if TYPE_CHECKING:
+    from mcp import types as mcp_types
+    from mcp.client.session import ClientSession
+
+
+def __getattr__(name: str):
+    """兼容插件显式导入旧版透出的 SDK 名称，访问时才加载传输模块。"""
+    from importlib import import_module
+
+    # 首次导入串行化：避免与插件加载/后台预热线程并发首导 mcp 而死锁
+    # （见 app/core/services/mcp_sdk_bootstrap.py）
+    try:
+        from app.core.services.mcp_sdk_bootstrap import ensure_warmup
+
+        ensure_warmup()
+    except Exception:
+        pass
+
+    modules = {
+        "mcp_types": ("mcp", "types"),
+        "ClientSession": ("mcp.client.session", "ClientSession"),
+        "StdioServerParameters": ("mcp.client.stdio", "StdioServerParameters"),
+        "stdio_client": ("mcp.client.stdio", "stdio_client"),
+        "sse_client": ("mcp.client.sse", "sse_client"),
+        "streamablehttp_client": ("mcp.client.streamable_http", "streamablehttp_client"),
+    }
+    if name not in modules:
+        raise AttributeError(name)
+    module, attr = modules[name]
+    value = getattr(import_module(module), attr)
+    globals()[name] = value
+    return value
 
 
 class MCPState:
@@ -427,9 +455,14 @@ def _resolve_plugin_paths(config: dict) -> dict:
         if p.parent.exists():
             plugin_root = p.parent
 
+    url = config.get("url", "")
+    if plugin_root is None and not (isinstance(url, str) and "${LOCAL_MCP}" in url):
+        fields = (url, *config.get("headers", {}).values())
+        if not any(isinstance(value, str) and "${env." in value for value in fields):
+            return config
+
     cfg = copy.deepcopy(config)
     # ${LOCAL_MCP}：宿主进程内 gateway 地址，端口 :0 运行时分配，连接前才确定
-    url = cfg.get("url", "")
     if isinstance(url, str) and "${LOCAL_MCP}" in url:
         from app.core.services.local_mcp_gateway import get_gateway
 
@@ -613,6 +646,43 @@ def _get_oauth_provider(config: dict):
     )
 
 
+def _is_loopback_url(url: str) -> bool:
+    """是否本地回环地址。这类连接必须绕过系统代理。
+
+    macOS 上 httpx 默认 trust_env=True，经 urllib.getproxies() 读到系统代理
+    （实测 MacPacket 127.0.0.1:1082），连宿主进程内 gateway 的请求也被塞进代理，
+    代理直接关连接 → RemoteProtocolError: Server disconnected without sending a response.
+    """
+    from urllib.parse import urlparse
+
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in ("localhost", "::1") or host.startswith("127.")
+
+def _loopback_httpx_client_factory(headers=None, timeout=None, auth=None):
+    """本地 MCP 连接专用的 httpx client：不读系统/环境代理。
+
+    签名对齐 mcp.shared._httpx_utils.McpHttpClientFactory（1.28/1.30 均为
+    (headers, timeout, auth)），供 streamablehttp_client / sse_client 注入。
+    """
+    import httpx
+
+    kwargs: dict = {"follow_redirects": True, "trust_env": False}
+    kwargs["timeout"] = timeout if timeout is not None else httpx.Timeout(30.0, read=300.0)
+    if headers is not None:
+        kwargs["headers"] = headers
+    if auth is not None:
+        kwargs["auth"] = auth
+    return httpx.AsyncClient(**kwargs)
+
+def _http_client_kwargs(url: str) -> dict:
+    """本地 URL 时注入绕代理的 client 工厂，外部 URL 保持 SDK 默认（走代理）。"""
+    if _is_loopback_url(url):
+        return {"httpx_client_factory": _loopback_httpx_client_factory}
+    return {}
+
 async def _probe_http(url: str, headers: Optional[dict], timeout: float = 8.0) -> tuple:
     """无 OAuth 的 HTTP 探活：发一次 initialize，只判可达与鉴权。
 
@@ -627,7 +697,9 @@ async def _probe_http(url: str, headers: Optional[dict], timeout: float = 8.0) -
     if headers:
         request.headers.update({str(k): str(v) for k, v in headers.items()})
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        async with httpx.AsyncClient(
+            timeout=timeout, follow_redirects=True, trust_env=not _is_loopback_url(url)
+        ) as client:
             response = await client.send(request)
     except Exception as e:
         msg = str(e).strip()
@@ -790,6 +862,15 @@ class MCPClientManager:
         # 专用后台线程 + 持久事件循环
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
+        # 后台事件循环线程启动前先完成 mcp 首次导入：否则它会与插件加载
+        # （bili-scroll 导入期 import mcp.server.fastmcp）并发首导，触发
+        # _ModuleLock('mcp.server') 死锁。见 services/mcp_sdk_bootstrap。
+        try:
+            from app.core.services.mcp_sdk_bootstrap import ensure_warmup
+
+            ensure_warmup(timeout=8.0)
+        except Exception:
+            pass
         self._start_loop()
 
     def _start_loop(self):
@@ -874,6 +955,9 @@ class MCPClientManager:
                 conn._connect_error = ValueError(f"不支持的 MCP 服务器类型: {server_type}")
                 conn._ready_event.set()
         except asyncio.CancelledError:
+            if not conn._ready_event.is_set():
+                conn._connect_error = RuntimeError("MCP 启动已取消")
+                conn._ready_event.set()
             logger.debug(f"[MCP] 服务器 '{conn.name}' 的生命周期 Task 被取消")
         except Exception as e:
             if not conn._ready_event.is_set():
@@ -956,6 +1040,51 @@ class MCPClientManager:
                 if not future.done():
                     future.set_result(result)
 
+    async def _confirm_launch(self, conn: MCPServerConnection, command: str, args: list) -> None:
+        """在执行本次启动命令前等待用户决定。连接超时或取消会一并撤销弹窗。"""
+        from app.core.tools.mcp_lsp_safety import (
+            clear_pending_confirm,
+            config_hash,
+            confirm_by_key,
+            derive_gate_key,
+            gate_server_launch,
+            plugin_from_source,
+            server_key,
+        )
+
+        source = conn.config.get("_source")
+        plugin = plugin_from_source(source)
+        argv = [command, *args]
+        verdict = gate_server_launch("mcp", plugin, conn.name, argv, source=source, command=command)
+        if verdict == "proceed":
+            return
+        if verdict == "denied":
+            raise PermissionError("启动命令或参数被 MCP 安全策略拒绝")
+
+        key = server_key("mcp", plugin, conn.name, config_hash(command, argv))
+        try:
+            from app.widgets.mcp_confirm_bar import ask_mcp_launch
+
+            decision = await ask_mcp_launch(conn.name, argv, source)
+            if decision == "deny":
+                confirm_by_key(key, allow=False)
+                raise PermissionError("用户拒绝了本次 MCP 启动。请等待用户再次要求使用此服务器。")
+            if decision not in ("once", "always"):
+                raise PermissionError("当前无法完成启动确认，请在桌面设置 → MCP 连接器中重新开启")
+            latest = next((s for s in self._configured_servers() if s.get("name") == conn.name), None)
+            if (
+                latest is None
+                or latest.get("_source") != source
+                or latest.get("type", "stdio") != conn.server_type
+                or latest.get("enabled", True) != conn.enabled
+                or derive_gate_key("mcp", conn.name, latest) != key
+            ):
+                raise PermissionError("等待确认期间 MCP 配置已变更，请按当前配置重新开启")
+            if decision == "always":
+                confirm_by_key(key, allow=True)
+        finally:
+            clear_pending_confirm(key)
+
     async def _lifespan_stdio(self, conn: MCPServerConnection) -> None:
         command = conn.config.get("command", "")
         args = list(conn.config.get("args") or [])
@@ -963,25 +1092,10 @@ class MCPClientManager:
         command, args = _resolve_stdio_command(command, args)
         env = conn.config.get("env")
 
-        # P1-3：启动门禁（审计 + shell 元字符拒启 + 非内置源确认流）
-        from app.core.tools.mcp_lsp_safety import gate_server_launch
+        await self._confirm_launch(conn, command, args)
 
-        source = conn.config.get("_source")
-        plugin_name = Path(source).parent.name if source and Path(source).suffix == ".json" else ""
-        verdict = gate_server_launch(
-            "mcp",
-            plugin_name,
-            conn.name,
-            [command] + list(args or []),
-            source=source,
-            command=command,
-        )
-        if verdict != "proceed":
-            conn._connect_error = RuntimeError(
-                f"MCP 服务器启动被安全门禁拦截（{verdict}）：需用户确认或 args 含非法字符"
-            )
-            conn._ready_event.set()
-            return
+        from mcp.client.session import ClientSession
+        from mcp.client.stdio import StdioServerParameters, stdio_client
 
         # 显式继承完整父进程环境（代理/证书/镜像源），否则 npx、uvx 常拉包失败
         params = StdioServerParameters(command=command, args=args, env=_build_stdio_env(env))
@@ -1015,10 +1129,13 @@ class MCPClientManager:
                     pass
 
     async def _lifespan_sse(self, conn: MCPServerConnection) -> None:
+        from mcp.client.session import ClientSession
+        from mcp.client.sse import sse_client
+
         url = conn.config.get("url", "")
         headers = conn.config.get("headers")
 
-        async with sse_client(url=url, headers=headers) as (read_stream, write_stream):
+        async with sse_client(url=url, headers=headers, **_http_client_kwargs(url)) as (read_stream, write_stream):
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
                 result = await session.list_tools()
@@ -1028,14 +1145,18 @@ class MCPClientManager:
                 await conn._disconnect_event.wait()
 
     async def _lifespan_http(self, conn: MCPServerConnection) -> None:
+        from mcp.client.session import ClientSession
+        from mcp.client.streamable_http import streamablehttp_client
+
         url = conn.config.get("url", "")
         headers = conn.config.get("headers")
         # OAuth 型服务器：provider 内部持 token 并按需刷新/重授权，
         # 比静态 headers 优先级高（headers 留作非 OAuth 场景）。
         auth_provider = _get_oauth_provider(conn.config)
 
+        client_kwargs = _http_client_kwargs(url)
         if auth_provider is not None:
-            async with streamablehttp_client(url=url, auth=auth_provider) as (read_stream, write_stream, _):
+            async with streamablehttp_client(url=url, auth=auth_provider, **client_kwargs) as (read_stream, write_stream, _):
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
                     result = await session.list_tools()
@@ -1045,7 +1166,7 @@ class MCPClientManager:
                     await conn._disconnect_event.wait()
             return
 
-        async with streamablehttp_client(url=url, headers=headers) as (read_stream, write_stream, _):
+        async with streamablehttp_client(url=url, headers=headers, **client_kwargs) as (read_stream, write_stream, _):
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
                 result = await session.list_tools()
@@ -1061,30 +1182,15 @@ class MCPClientManager:
         适用场景：服务器使用 --transport http 参数，启动后输出 URL 到 stdout
         （如 @brave/brave-search-mcp-server --transport http）
         """
+        from mcp.client.session import ClientSession
+        from mcp.client.streamable_http import streamablehttp_client
+
         command = conn.config.get("command", "")
         args = conn.config.get("args", [])
         env = conn.config.get("env")
         merged_env = _build_stdio_env(env)
 
-        # P1-3：启动门禁（两阶段 stdio→http 同样过门禁）
-        from app.core.tools.mcp_lsp_safety import gate_server_launch
-
-        source = conn.config.get("_source")
-        plugin_name = Path(source).parent.name if source and Path(source).suffix == ".json" else ""
-        verdict = gate_server_launch(
-            "mcp",
-            plugin_name,
-            conn.name,
-            [command] + list(args or []),
-            source=source,
-            command=command,
-        )
-        if verdict != "proceed":
-            conn._connect_error = RuntimeError(
-                f"MCP 服务器启动被安全门禁拦截（{verdict}）：需用户确认或 args 含非法字符"
-            )
-            conn._ready_event.set()
-            return
+        await self._confirm_launch(conn, command, args)
 
         logger.info(f"[MCP] '{conn.name}' 启动进程中获取 URL...")
 
@@ -1148,7 +1254,9 @@ class MCPClientManager:
         # 阶段二：用获取到的 URL 建立 HTTP 连接
         # 保持子进程运行（HTTP 服务器进程），连接关闭时杀掉进程
         try:
-            async with streamablehttp_client(url=found_url) as (read_stream, write_stream, _):
+            async with streamablehttp_client(
+                url=found_url, **_http_client_kwargs(found_url)
+            ) as (read_stream, write_stream, _):
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
                     result = await session.list_tools()
@@ -1198,6 +1306,7 @@ class MCPClientManager:
             self._connect_all_names = {
                 s.get("name") for s in servers_config if s.get("name") and s.get("enabled", True)
             }
+            self._connect_all_names -= self._busy_names
             self._busy_names |= self._connect_all_names
 
         def _worker():
@@ -1241,8 +1350,15 @@ class MCPClientManager:
             if not server_cfg.get("enabled", True):
                 logger.debug(f"[MCP] 跳过已禁用的服务器: {name}")
                 continue
-            enabled_servers.append(server_cfg)
             enabled_names.add(name)
+            if self._connect_all_running and name not in self._connect_all_names:
+                continue
+            if server_cfg.get("command"):
+                from app.core.tools.mcp_lsp_safety import derive_gate_key, is_session_denied
+
+                if is_session_denied(derive_gate_key("mcp", name, server_cfg)):
+                    continue
+            enabled_servers.append(server_cfg)
 
         # 已被配置层打开（enabled=true）的服务器不再算临时：用户已把它转为常驻
         with self._lock:
@@ -1724,7 +1840,7 @@ class MCPClientManager:
         with self._lock:
             conn = self._connections.get(server_name)
         if not conn or not conn.session:
-            return ToolResult(False, error=f"MCP 服务器 '{server_name}' 未连接")
+            return ToolResult(False, error=f"MCP 服务器 '{server_name}' 未连接。请用 mcp_manage 的 list 核对服务名，再用 enable 请求启动。")
 
         # session 有 Task 亲和性，必须在 lifespan Task 内调用。
         # call_tool_sync 已在后台循环的独立 Task 里跑本协程，此处再经队列
@@ -1858,11 +1974,6 @@ class MCPClientManager:
                 with self._lock:
                     self._ephemeral.discard(name)
                 msg = error or "连接失败"
-                if "need_confirm" in msg:
-                    return False, (
-                        f"MCP 服务器 '{name}' 来自用户级插件，首次启动需你在"
-                        f"「设置 → MCP 连接器」中确认放行一次，之后模型即可临时开启。"
-                    )
                 return False, msg
             # 配置层本就开启的服务器：救活后归常驻，不留在临时集合里
             if already_enabled:

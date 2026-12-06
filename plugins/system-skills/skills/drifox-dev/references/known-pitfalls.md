@@ -23,6 +23,8 @@
 | P028 | 用户气泡 resize 后高度不变 | 守卫条件误伤（本意只保护 CodeWebViewer） | 加守卫时明确保护对象，别用宽泛条件 |
 | P008 | 流式卡片「生长中回缩」（缩了再长回）；静态卡片底边几像素跳变 | save/restore、reorganizeContent 的 DOM 事务存在**跨帧 scrollHeight 塌缩窗口**（P052 自证），塌缩读数穿透 rAF 合并 + 80ms 防抖后：追踪中 target 无方向守卫被直接改小（tick 朝小值滑）；非追踪下调 ≥40px 立即应用；非流式 <10px 双向立即 snap 形成噪声振荡 | 追踪中上报分方向：上调 retarget、下调挂 500ms 稳定窗（`_schedule_pending_shrink`）；流式收拢统一挂起；非流式 ±2px 噪声死区。回归 `tests/widgets/test_stream_height_noise_guard.py` |
 
+| P054 | 偶发个别消息卡片**永久空白**，重新加载会话 / 重新发起对话才恢复 | 链路存在多条「静默丢渲染」分支（JS 未就绪时 deferred、线程池结果 seq 过期、`updateContent` 抛错、页面已死导致 `runJavaScript` 静默丢弃），命中后没有任何环节负责发现「内容没落地」。既有 `content-sentinel` 首行以 `_streaming` 为门 + 依赖 reportHeight 回传，非流式卡（历史加载 / 终渲染）与页面已死两种场景都在盲区 | 加 Python 侧渲染落地看门狗：派发后 5s 用极小 JS 探针查「两容器 children 数 + textContent 长度」（`scrollHeight` 不可用，空文档也有 40~50px 骨架高），判空后分级自愈 = 复位全部已渲染基线全量重渲 → 重载骨架 → 三次无效才 `needRecreate`；探针 2.5s 无回音直接判页面已死。回归 `tests/widgets/test_render_watchdog.py` |
+
 > 模式总结：**渲染链路的 bug 80% 出在「状态由启发式推断」**。改成显式状态机 / 显式标记，是反复验证有效的解法。
 
 ## 二、卡顿与性能
@@ -54,6 +56,7 @@
 | P034 | 给已装插件新增组件类型，热加载不生效需重启 | 去抖把请求合并，兜底 diff 恒空 | 空转分支补「manifest 声明 vs 运行时注册」差异检查 |
 | P051/P021 | UI/MCP 组件热重载后不刷新 | 广播分支漏掉对应子系统；槽位签名短路吞掉重建 | 热重载广播要覆盖全部子系统；刷新函数带 `force` 参数 |
 | P038 | 改了代码热重载无效 | `sys.modules` 缓存旧模块（共享 manager / 动态 importlib 加载点） | 加载点加 mtime 自检 + 按前缀 purge `sys.modules` |
+| — | 插件自有顶层包（`biliscroll_core.*`）改了代码热重载无效，重启才生效 | 目录名非标识符（`bili-scroll`）时不触发隐式 purge，共享顶层名宿主不知道归属 | manifest 声明 `"module_prefixes": ["<包名>"]`（AST 放行 + 热重载/卸载统一 purge，市场仓 schema/validate_plugins 已校验） |
 | P020/P019/P018 | 热重载后 hook 顺序变化 / 分组错位 / 幽灵状态 | unregister 全删后 append 到末尾；索引未同步修正；id 漂移 | 卸载前记录位置，注册时按原位置 insert；pop 后遍历修正其它索引；id 按文件顺序防重 |
 | P023 | hook 来源标签错乱 | insert 索引在多 skill 交错下错位 | 用 `rule.skill_name` 作为归属真相，全量重建映射 |
 | — | QShortcut ambiguity | 命令热重载未销毁旧 shortcut | 重建前先销毁旧实例 |
@@ -78,6 +81,7 @@
 | P041/P040 | 卡片残留 / 常驻 tab 被删 | 恢复路径误调 `show()`；`remove_tab` 未排除常驻 id | 显示/删除前判断激活态与常驻集合 |
 | P032 | 用量刷新停更 | 关窗误杀共享 key；TTL == tick 周期导致每两轮才刷新 | 销毁前查同 key 存活窗口；`force` 强制重拉 |
 | P017 | 保存后面板 UI 停在旧快照 | 保存路径未触发 UI 刷新 | 保存入口统一追加刷新（内部判 `isVisible()`，不可见零开销） |
+| — | 新建会话时欢迎卡片刷新两次（同窗口 1s 内两次 `_show_initial_welcome OK`） | `_schedule_initial_welcome` 的启动窗口去抖分支只 `timer.start()`，没留任何「已有渲染在排」的可见凭证；`_notify_history_data_changed` 判 `not _welcome_render_pending` 为 True 就插队同步渲染一次，600ms 后去抖 timer 再渲染一次 | 排队的渲染必须有对调用方可读的凭证：渲染落地后调 `_cancel_pending_welcome_render()` 停 timer + 清 pending（单一出口作废），槽位回调加「pending 已被消费则跳过」的二次防线；去抖 timer 与槽位回调走不同入口，别让消费判定互斥 |
 
 ## 七、UI 组件与动画
 

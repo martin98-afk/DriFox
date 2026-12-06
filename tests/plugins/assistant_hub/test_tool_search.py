@@ -49,7 +49,12 @@ def _setup_registry(monkeypatch, tools):
         def get(self, name):
             return next(_R(t) for t in tools if t[0] == name)
 
-    monkeypatch.setattr(m, "ToolRegistry", type("TR", (), {"get_instance": staticmethod(lambda: _Reg())}))
+    monkeypatch.setattr(
+        m,
+        "ToolRegistry",
+        type("TR", (), {"get_instance": staticmethod(lambda: _Reg())}),
+        raising=False,
+    )
 
 
 _TOOLS = [
@@ -171,177 +176,76 @@ def test_top_k_clamped(monkeypatch):
 # ── tool_execute 中转执行 ───────────────────────────────
 
 
-class _Entry:
-    def __init__(self, impl):
-        self.impl = impl
+def test_forwarding_preserves_wire_call_and_uses_native_target(monkeypatch):
+    import json
+    from app.tools.registry import ToolRegistry
+    from app.tools.tool_name_mapper import ToolNameMapper
+    reg = ToolRegistry()
+    monkeypatch.setattr(ToolNameMapper, "to_native", staticmethod(lambda n: {"lookup": "docs"}.get(n, n)))
+    from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
+    m.register(_PluginRegistryProxy(reg, "assistant_hub"))
+    reg.register("docs", _schema("docs"), source="plugin:docs", danger="safe")
+    for name, native in [("lookup", "docs"), ("mcp__docs__search", "mcp__docs__search")]:
+        call = {"id": "123", "function": {"name": "tool_execute", "arguments": json.dumps(
+            {"tool_name": name, "arguments": '{"query":"example"}'}
+        )}}
+        resolved = reg.resolve_forwarded_call(call)
+        assert resolved["id"] == call["id"]
+        assert resolved["function"]["name"] == native
+        assert json.loads(resolved["function"]["arguments"]) == {"query": "example"}
+        assert call["function"]["name"] == "tool_execute"
 
 
-def _setup_registry_with_impl(monkeypatch, impls):
-    """impls: {name: callable} → 假 registry（has/get/list 全支持）。"""
+def test_forwarding_fails_closed_without_host_or_valid_target():
+    from app.tools.registry import ToolRegistry
 
-    class _R:
-        def __init__(self, name):
-            self.name = name
-            self.impl = impls.get(name)
-            self.cn_name = ""
-            self.group = ""
-            self.description = ""
-            self.aliases = []
-            self.schema = _schema(name)
-
-    class _Reg:
-        def list(self):
-            return [_R(n) for n in impls]
-
-        def has(self, name):
-            return name in impls
-
-        def get(self, name):
-            return _R(name)
-
-    monkeypatch.setattr(m, "ToolRegistry", type("TR", (), {"get_instance": staticmethod(lambda: _Reg())}))
+    reg = ToolRegistry()
+    from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
+    m.register(_PluginRegistryProxy(reg, "assistant_hub"))
+    for payload in ({"tool_name": "tool_execute"}, {"tool_name": "absent"}, {"arguments": 5}, "invalid"):
+        call = {"id": "123", "function": {"name": "tool_execute", "arguments": payload}}
+        assert reg.resolve_forwarded_call(call) is call
+    assert not m._execute_impl(tool_name="docs", arguments={}).success
 
 
-def test_execute_registry_tool(monkeypatch):
-    def _websearch(tool_ctx=None, **kw):
-        return m.ToolResult(True, content="搜索结果：...")
-
-    _setup_registry_with_impl(monkeypatch, {"websearch": _websearch, "tool_search": None, "tool_execute": None})
-    out = m._execute_impl(tool_ctx={"services": {}}, tool_name="websearch", arguments={"query": "伊朗新闻"})
-    assert out.success and "搜索结果" in out.content
-
-
-def test_execute_without_ctx_param(monkeypatch):
-    """impl 不接受 tool_ctx 也能调。"""
-
-    def _plain(query):
-        return m.ToolResult(True, content=f"plain {query}")
-
-    _setup_registry_with_impl(monkeypatch, {"plain": _plain, "tool_search": None, "tool_execute": None})
-    out = m._execute_impl(tool_ctx={}, tool_name="plain", arguments={"query": "x"})
-    assert out.success and "plain x" in out.content
+def test_mcp_exact_match_beats_local_description(monkeypatch):
+    _setup_registry(monkeypatch, [("clock_help", "帮助", "帮助", "now", [])])
+    mcp = _FakeMcp([_schema("mcp__clock__now", "当前时间", {"type": "object"})])
+    ctx = {"services": {"mcp": mcp}}
+    out = m._search_impl(tool_ctx=ctx, queries=["now"], top_k=1)
+    assert "## mcp__clock__now" in out.content and "## clock_help" not in out.content
+    exact = m._search_impl(tool_ctx=ctx, tool_names=["mcp__clock__now"] * 2, queries=["MCP·clock"])
+    assert exact.content.count("## mcp__clock__now") == 1
+    assert "其他候选" not in exact.content
+    assert mcp.calls == [True, True]
+    assert "## mcp__clock__now" in m._search_impl(tool_ctx=ctx, queries=["MCP·clock"]).content
 
 
-def test_execute_args_json_string(monkeypatch):
-    """arguments 传 JSON 字符串容错。"""
+def test_offline_service_is_discoverable_without_connecting(monkeypatch):
+    _setup_registry(monkeypatch, _TOOLS)
 
-    def _plain(query):
-        return m.ToolResult(True, content=f"got {query}")
+    class OfflineMcp(_FakeMcp):
+        def get_status(self):
+            return [{"name": "team-wiki", "connected": False}, {"name": "crm", "connected": False}]
 
-    _setup_registry_with_impl(monkeypatch, {"plain": _plain, "tool_search": None, "tool_execute": None})
-    out = m._execute_impl(tool_ctx={}, tool_name="plain", arguments='{"query": "abc"}')
-    assert out.success and "got abc" in out.content
-
-
-def test_execute_missing_tool_hints_search(monkeypatch):
-    _setup_registry_with_impl(monkeypatch, {"tool_search": None, "tool_execute": None})
-    out = m._execute_impl(tool_ctx={"services": {}}, tool_name="websearch", arguments={})
-    assert "tool_search" in out.content
+    mcp = OfflineMcp([])
+    out = m._search_impl(tool_ctx={"services": {"mcp": mcp}}, queries=["wiki search"])
+    assert "team-wiki" in out.content and "mcp_manage" in out.content
+    assert "crm" not in out.content and "Parameters:" not in out.content
 
 
-def test_execute_self_denied(monkeypatch):
-    _setup_registry_with_impl(monkeypatch, {"tool_search": None, "tool_execute": None})
-    out = m._execute_impl(tool_ctx={"services": {}}, tool_name="tool_execute", arguments={})
-    assert out.success and "不能中转" in out.content
-
-
-def test_execute_type_error_reports_params(monkeypatch):
-    def _strict(query):
-        return m.ToolResult(True, content="ok")
-
-    _setup_registry_with_impl(monkeypatch, {"strict": _strict, "tool_search": None, "tool_execute": None})
-    out = m._execute_impl(tool_ctx={}, tool_name="strict", arguments={"wrong": 1})
-    assert not out.success and "参数不匹配" in out.error
-
-
-def test_execute_mcp_via_services(monkeypatch):
-    class _Mcp:
-        def call_tool_sync(self, name, args):
-            return m.ToolResult(True, content=f"mcp done {name} {args}")
-
-    _setup_registry_with_impl(monkeypatch, {"tool_search": None, "tool_execute": None})
-    out = m._execute_impl(
-        tool_ctx={"services": {"mcp": _Mcp()}},
-        tool_name="mcp__time__now",
-        arguments={"tz": "utc"},
-    )
-    assert out.success and "mcp done" in out.content
-
-
-def test_execute_deny_policy_blocked(monkeypatch):
-    """toggles 显式关 + deny 策略的工具，中转也拒绝（安全网）。"""
-
-    def _bash(tool_ctx=None, **kw):
-        return m.ToolResult(True, content="should not run")
-
-    _setup_registry_with_impl(monkeypatch, {"bash": _bash, "tool_search": None, "tool_execute": None})
-
-    class _V:
-        def __init__(self, v):
-            self.value = v
-
-    class _FakeSettings:
-        tool_toggles = _V({"bash": False})
-        tool_permission_policy = _V({"bash": "deny"})
-        tool_off_behavior = _V("deny")
-
-        @staticmethod
-        def get_instance():
-            return _FakeSettings()
-
-    # 注入能力池：插件经 tool.read 的 policy 面取策略（不再直连 Settings）
-    class _FakeApi(dict):
-        def __contains__(self, key):
-            return True
-
-        def __getitem__(self, key):
-            if key == "policy":
-                def off_policy(name: str) -> str:
-                    if _FakeSettings.tool_toggles.value.get(name, True) is False:
-                        return _FakeSettings.tool_off_behavior.value or "deny"
-                    return "allow"
-
-                return lambda: {"off_policy": off_policy, "toggles": lambda: {}}
-            return super().__getitem__(key)
-
-    monkeypatch.setattr(m, "_tool_api", lambda kind="read": _FakeApi())
-    out = m._execute_impl(tool_ctx={"services": {}}, tool_name="bash", arguments={"command": "dir"})
-    assert out.success and "禁用" in out.content
-
-
-def test_execute_toggles_off_ask_still_runs(monkeypatch):
-    """toggles 关但策略 ask：无弹窗通道，中转放行（与执行层兜底口径一致）。"""
-
-    def _bash(tool_ctx=None, **kw):
-        return m.ToolResult(True, content="ran")
-
-    _setup_registry_with_impl(monkeypatch, {"bash": _bash, "tool_search": None, "tool_execute": None})
-
-    class _V:
-        def __init__(self, v):
-            self.value = v
-
-    class _FakeSettings:
-        tool_toggles = _V({"bash": False})
-        tool_permission_policy = _V({})
-        tool_off_behavior = _V("ask")
-
-    class _FakeSettingsModule:
-        @staticmethod
-        def get_instance():
-            return _FakeSettings()
-
-    import sys
-    import types
-
-    fake = types.ModuleType("app.utils.config")
-    fake.Settings = _FakeSettings
-    monkeypatch.setitem(sys.modules, "app.utils.config", fake)
-    out = m._execute_impl(tool_ctx={"services": {}}, tool_name="bash", arguments={"command": "dir"})
-    assert out.success and "ran" in out.content
-
-
-def test_execute_no_name_prompts(monkeypatch):
-    _setup_registry_with_impl(monkeypatch, {"tool_search": None, "tool_execute": None})
-    out = m._execute_impl(tool_ctx={"services": {}}, tool_name="", arguments={})
-    assert "tool_name" in out.content
+def test_search_preserves_complete_best_definition_and_large_exact_lookup(monkeypatch):
+    import json
+    _setup_registry(monkeypatch, [])
+    schemas = [_schema("mcp__wiki__" + n, "wiki docs " + n,
+                       {"type": "object", "properties": {"entry": {"description": n * 150}}}) for n in ["find", "list"]]
+    ctx = {"services": {"mcp": _FakeMcp(schemas)}}
+    compact = m._search_impl(ctx, queries=["wiki"]).content
+    assert compact.count("Parameters:") == 1 and "## mcp__wiki__list" in compact
+    params = json.loads(compact.split("```json\n")[1].split("\n```")[0])
+    assert params == schemas[0]["function"]["parameters"]
+    monkeypatch.setattr(m, "_MAX_OUTPUT_CHARS", 200)
+    deferred = m._search_impl(ctx, tool_names=[s["function"]["name"] for s in schemas]).content
+    assert "```" not in deferred and all(s["function"]["name"] in deferred for s in schemas)
+    exact = m._search_impl(ctx, tool_names=["mcp__wiki__find"]).content
+    assert json.loads(exact.split("```json\n")[1].split("\n```")[0]) == params

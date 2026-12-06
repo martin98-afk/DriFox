@@ -8,9 +8,12 @@
 - 参考技能加载模式设计（多层搜索 + 合并）
 """
 
+import hashlib
 import logging
 import os
+import pickle
 import re
+import threading
 import time
 import weakref
 from functools import lru_cache
@@ -18,6 +21,8 @@ from pathlib import Path
 from typing import Dict, Optional
 
 import yaml
+
+from app.utils.safe_mode import is_safe_mode
 
 logger = logging.getLogger(__name__)
 
@@ -69,39 +74,12 @@ class ThemeManager:
     # ── 扫描加载 ──────────────────────────────────────────
 
     def _load_themes(self):
-        """加载所有主题：系统 → 插件 → 用户（后加载覆盖前加载）
-
-        插件主题通过两条路径加载：
-        a) 直接扫描插件目录（不依赖 PluginManager，确保 setup_ui 前即可用）
-        b) PluginManager 初始化后重新加载（仅已启用插件，覆盖 a)
-
-        加载顺序即优先级（后加载覆盖同名的前加载）：
-        系统主题 < 插件主题(直接扫描) < 插件主题(PluginManager) < 用户主题
-        """
-
-        # 1. 内置主题（打包在 exe 的 plugins/system-themes/themes/，优先级最低）
-        self._load_from_dir(_BUILTIN_THEMES_DIR, is_builtin=True)
-
-        # 2. 插件主题 — 直接扫描插件目录（不依赖 PluginManager）
-        #    在 setup_ui() 之前即可加载插件主题，避免被重置
-        self._load_plugin_themes_directly()
-
-        # 3. 插件主题（PluginManager 提供，仅已启用插件，可覆盖 #2）
-        try:
-            from app.plugins.managers.plugin_manager import PluginManager
-
-            pm = PluginManager.get_instance()
-            if pm.is_initialized():
-                for theme_path in pm.get_theme_paths():
-                    self._load_from_dir(theme_path, is_builtin=True)
-        except (ImportError, Exception):
-            pass
-
-        # 4. 用户主题（~/.drifox6/themes/，可写，优先级最高，不可被内置覆盖）
+        """按插件优先级加载，独立用户主题最后覆盖。"""
         from app.utils.utils import get_app_data_dir
 
         user_dir = get_app_data_dir() / "themes"
-        self._load_from_dir(user_dir, is_builtin=False)
+        for path in self._theme_source_dirs():
+            self._load_from_dir(path, is_builtin=path != user_dir)
 
         if not self._themes:
             logger.warning("[ThemeManager] 未加载到任何主题")
@@ -114,36 +92,6 @@ class ThemeManager:
         self._load_themes()
         # 记录首次加载后的指纹，供 reload() 短路比对（否则 reload 首次必重扫）
         self._themes_fingerprint = self._compute_fingerprint()
-
-    def _load_plugin_themes_directly(self):
-        """直接扫描所有插件目录下的 themes/ 文件夹
-
-        不依赖 PluginManager，确保在 setup_ui() 之前插件主题就已可用。
-        PluginManager 初始化后，_reload_themes_from_plugins() 会通过
-        get_theme_paths() 再次加载（仅已启用插件），同名主题会覆盖此处结果。
-        """
-        # 系统插件目录: plugins/
-        system_plugin_dir = Path(__file__).parent.parent.parent / "plugins"
-        if system_plugin_dir.is_dir():
-            for entry in sorted(system_plugin_dir.iterdir()):
-                if entry.is_dir():
-                    theme_dir = entry / "themes"
-                    if theme_dir.exists():
-                        self._load_from_dir(theme_dir, is_builtin=True)
-
-        # 用户插件目录: ~/.drifox6/plugins/
-        try:
-            from app.utils.utils import get_app_data_dir
-
-            user_plugin_dir = get_app_data_dir() / "plugins"
-            if user_plugin_dir.is_dir():
-                for entry in sorted(user_plugin_dir.iterdir()):
-                    if entry.is_dir():
-                        theme_dir = entry / "themes"
-                        if theme_dir.exists():
-                            self._load_from_dir(theme_dir, is_builtin=True)
-        except Exception:
-            pass
 
     def _load_from_dir(self, base_dir: Path, is_builtin: bool):
         """从指定目录扫描加载主题"""
@@ -162,21 +110,118 @@ class ThemeManager:
 
     @staticmethod
     @lru_cache(maxsize=256)
-    def _parse_yaml_cached(path_str: str, mtime_ns: int) -> dict:
-        """按 (路径, mtime_ns) 缓存 YAML 解析结果（文件变化自动失效）。
+    def _parse_yaml_cached(path_str: str, mtime_ns: int, size: int) -> dict:
+        """按 (路径, mtime_ns, size) 缓存 YAML 解析结果（文件变化自动失效）。
 
         缓存 key 含 mtime：主题文件被编辑保存后 mtime 变化 → 自动重新解析，
         reload() 无需手动清缓存即可拿到新内容。只缓存纯净的解析结果，
         元信息（_path/_dir/_is_builtin/_source）由调用方写入拷贝，不污染缓存。
+
+        [PERF L2] 跨启动持久层：解析产物 pickle 到聚合文件
+        <app_data>/cache/theme_yaml/aggregate.pickle，
+        条目键 = sha1(路径|mtime_ns|size) 弱签名——文件变化即新签名 → miss →
+        重解析（旧条目自然废弃，聚合表尾部无界增长极慢：单条 KB 级 × 变更频率，
+        不做主动 GC，注释说明即可）。二次冷启动单次反序列化命中，免磁盘 IO +
+        PyYAML 全量解析（70 主题 ~350-400ms → 实测 <100ms）。
+        - pickle 安全边界：缓存文件仅本程序写入（app_data 内），读侧全量
+          try/except（损坏/缺文件/任何异常 → 当空表 → 静默回退正常解析，
+          缓存问题绝不阻塞/崩溃主题加载）
+        - 写入：解析后标 dirty + 0.5s 去抖 Timer 后台合并写（临时文件 +
+          os.replace 原子替换），不占启动路径、首启批量不重复写
         """
+        sig = ThemeManager._yaml_cache_sig(path_str, mtime_ns, size)
+        agg = ThemeManager._load_yaml_agg()
+        cached = agg.get(sig)
+        if cached is not None:
+            return cached
         with open(path_str, "r", encoding="utf-8") as f:
-            return yaml.safe_load(f)
+            parsed = yaml.safe_load(f)
+        if isinstance(parsed, dict):
+            ThemeManager._store_yaml_agg_entry(sig, parsed)
+        return parsed
+
+    # 跨启动聚合缓存：进程内态（聚合表/去抖 Timer/dirty 集），锁内更新锁外 IO
+    _yaml_agg_cache: Optional[dict] = None
+    _yaml_agg_loaded = False
+    _yaml_agg_dirty: set = set()
+    _yaml_agg_timer: Optional[threading.Timer] = None
+    _yaml_agg_lock = threading.Lock()
+
+    @staticmethod
+    def _yaml_cache_sig(path_str: str, mtime_ns: int, size: int) -> str:
+        """条目弱签名：sha1(路径|mtime_ns|size)。文件变化即新签名 → 天然失效。"""
+        return hashlib.sha1(f"{path_str}|{mtime_ns}|{size}".encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _yaml_agg_path() -> Path:
+        from app.utils.utils import get_app_data_dir
+
+        return get_app_data_dir() / "cache" / "theme_yaml" / "aggregate.pickle"
+
+    @staticmethod
+    def _load_yaml_agg() -> dict:
+        """进程内懒加载聚合表（每进程只读盘一次）；损坏/缺文件 → 当空表。"""
+        if ThemeManager._yaml_agg_loaded:
+            return ThemeManager._yaml_agg_cache or {}
+        with ThemeManager._yaml_agg_lock:
+            if ThemeManager._yaml_agg_loaded:
+                return ThemeManager._yaml_agg_cache or {}
+            data: dict = {}
+            try:
+                p = ThemeManager._yaml_agg_path()
+                if p.exists():
+                    with open(p, "rb") as f:
+                        loaded = pickle.load(f)
+                    if isinstance(loaded, dict) and isinstance(loaded.get("entries"), dict):
+                        data = loaded["entries"]
+            except Exception:
+                data = {}  # 损坏/任何异常 → 当空表（静默回退正常解析）
+            ThemeManager._yaml_agg_cache = data
+            ThemeManager._yaml_agg_loaded = True
+            return data
+
+    @staticmethod
+    def _store_yaml_agg_entry(sig: str, parsed: dict) -> None:
+        """内存表入条目 + 标 dirty + 0.5s 去抖后台合并写（首启 70 条只写一次）。"""
+        with ThemeManager._yaml_agg_lock:
+            ThemeManager._yaml_agg_loaded = True
+            if ThemeManager._yaml_agg_cache is None:
+                ThemeManager._yaml_agg_cache = {}
+            ThemeManager._yaml_agg_cache[sig] = parsed
+            ThemeManager._yaml_agg_dirty.add(sig)
+            if ThemeManager._yaml_agg_timer is None:
+                timer = threading.Timer(0.5, ThemeManager._flush_yaml_agg)
+                timer.daemon = True
+                ThemeManager._yaml_agg_timer = timer
+                timer.start()
+
+    @staticmethod
+    def _flush_yaml_agg() -> None:
+        """把 dirty 条目合并写聚合文件（临时文件 + os.replace 原子替换）；失败静默。"""
+        with ThemeManager._yaml_agg_lock:
+            dirty = set(ThemeManager._yaml_agg_dirty)
+            ThemeManager._yaml_agg_dirty.clear()
+            if ThemeManager._yaml_agg_timer is not None:
+                ThemeManager._yaml_agg_timer.cancel()
+                ThemeManager._yaml_agg_timer = None
+            if not dirty:
+                return
+            snapshot = dict(ThemeManager._yaml_agg_cache or {})
+        try:
+            p = ThemeManager._yaml_agg_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".tmp")
+            with open(tmp, "wb") as f:
+                pickle.dump({"version": 1, "entries": snapshot}, f, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp, p)
+        except Exception:
+            pass  # 缓存写失败静默（不占启动路径、不崩溃）
 
     def _load_yaml(self, yaml_path: Path, theme_dir: Optional[Path], is_builtin: bool):
         """加载单个主题 YAML（带 mtime 缓存，同文件未变化不重复解析）"""
         try:
-            mtime_ns = yaml_path.stat().st_mtime_ns
-            parsed = self._parse_yaml_cached(str(yaml_path), mtime_ns)
+            st = yaml_path.stat()
+            parsed = self._parse_yaml_cached(str(yaml_path), st.st_mtime_ns, st.st_size)
             if not parsed or not parsed.get("id"):
                 return
             # 浅拷贝：下方写入 _path/_dir/_is_builtin/_source 元信息及
@@ -629,12 +674,18 @@ class ThemeManager:
 
         self.on_theme_changed()
 
-        alive = []
-        for ref in self._refresh_targets:
+        self.refresh_registered_targets()
+
+    def refresh_registered_targets(self, *, exclude=()) -> None:
+        """刷新本轮尚未处理的登记目标，保留回调期间的注册与注销。"""
+        from app.utils.theme_refresh import ThemeRefreshCoordinator
+
+        excluded = {id(widget) for widget in exclude}
+        self._refresh_targets = [ref for ref in self._refresh_targets if ref() is not None]
+        for ref in tuple(self._refresh_targets):
             widget = ref()
-            if widget is None:
-                continue  # 弱引用已失效，跳过
-            alive.append(ref)
+            if widget is None or id(widget) in excluded:
+                continue
             # 🛡️ 可见性过滤：仅跳过"tab 内非 active 页"窗口——自身隐藏 + 顶层
             # 窗口可见 + 有 _theme_needs_refresh 补刷链路（main_widget 系窗口），
             # 标记待刷；切回 tab 时由 _on_tab_selected 检查标志后调
@@ -661,10 +712,8 @@ class ThemeManager:
                     except Exception:
                         top_visible = False
                     if top_visible:
+                        widget._theme_needs_refresh_scope = ThemeRefreshCoordinator.pending_window_scope(widget, "theme")
                         widget._theme_needs_refresh = True
-                        # P5b：dispatch_refresh 语义恒为纯主题变化，记录 scope="theme"
-                        #（切回 tab 补刷时精确只刷颜色，避免漏刷/过度刷新）
-                        widget._theme_needs_refresh_scope = "theme"
                         logger.debug("[ThemeManager] dispatch_refresh: hidden tab target marked _theme_needs_refresh")
                         continue
             except Exception:
@@ -681,7 +730,6 @@ class ThemeManager:
                             pass
             except Exception as e:
                 logger.warning(f"[ThemeManager] dispatch_refresh error: {e}")
-        self._refresh_targets = alive
 
     def reload(self, force: bool = False):
         """重新加载所有主题（修改文件后调用）
@@ -761,7 +809,9 @@ class ThemeManager:
         """
         from app.utils.utils import get_app_data_dir
 
-        roots = (Path(__file__).parent.parent.parent / "plugins", get_app_data_dir() / "plugins")
+        roots = (Path(__file__).parent.parent.parent / "plugins",)
+        if not is_safe_mode():
+            roots += (get_app_data_dir() / "plugins",)
         sig_parts = []
         for root in roots:
             try:
@@ -789,35 +839,16 @@ class ThemeManager:
         return list(dirs)
 
     def _theme_source_dirs(self) -> list:
-        """主题源根目录全集（与 _load_themes 的 4 个来源一一对应）"""
+        """启动阶段直扫，插件管理器就绪后以启用列表为准。"""
+        from app.plugins.managers.plugin_manager import PluginManager
         from app.utils.utils import get_app_data_dir
 
-        dirs = [_BUILTIN_THEMES_DIR]
-        dirs.extend(self._plugin_theme_dirs())
-
-        # 3. PluginManager 已启用插件主题路径（内存查询，无 I/O）
-        try:
-            from app.plugins.managers.plugin_manager import PluginManager
-
-            pm = PluginManager.get_instance()
-            if pm.is_initialized():
-                dirs.extend(Path(p) for p in pm.get_theme_paths())
-        except Exception:
-            pass
-
-        # 4. 用户主题目录
-        dirs.append(get_app_data_dir() / "themes")
-
-        # 去重保序（同一目录可能同时来自直扫与 PluginManager）
-        seen = set()
-        out = []
-        for d in dirs:
-            key = str(d)
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append(d)
-        return out
+        pm = PluginManager.get_instance()
+        if pm.is_initialized():
+            paths = list(pm.get_theme_paths())
+        else:
+            paths = [_BUILTIN_THEMES_DIR, *self._plugin_theme_dirs()]
+        return list(dict.fromkeys([*paths, get_app_data_dir() / "themes"]))
 
     def _compute_fingerprint(self) -> str:
         """计算主题源目录指纹：所有主题 YAML 的 (路径, mtime_ns) 排序哈希
@@ -857,7 +888,7 @@ class ThemeManager:
 
         # ── 全量路径：单层扫描 ──
         h = hashlib.md5()
-        for base in sorted(theme_dirs, key=str):
+        for base in theme_dirs:
             try:
                 entries = sorted(os.scandir(base), key=lambda e: e.name)
             except OSError:
@@ -890,3 +921,8 @@ class ThemeManager:
 
 # 全局单例
 theme_manager = ThemeManager()
+
+
+def is_light_theme() -> bool:
+    """返回当前主题的明暗模式。"""
+    return theme_manager.is_light_theme()

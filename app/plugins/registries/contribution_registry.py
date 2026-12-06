@@ -60,6 +60,10 @@ class ContributionRegistry:
         with self._lock:
             self._data.setdefault(plugin, {}).setdefault("agent", {})[name] = dict(definition)
 
+    def unregister_agent(self, plugin: str, name: str) -> None:
+        with self._lock:
+            self._data.get(plugin, {}).get("agent", {}).pop(name, None)
+
     def unregister_source(self, plugin: str) -> None:
         with self._lock:
             self._data.pop(plugin, None)

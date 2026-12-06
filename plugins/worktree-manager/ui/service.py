@@ -77,9 +77,12 @@ class WorktreeService:
         # worktree 的 .git 是文件，主仓库的 .git 是目录
         if GitWorktreeDetector.is_worktree(git_root):
             return git_root
-        # 工作目录可能是 worktree 内的子目录，向上探测
-        if GitWorktreeDetector.is_worktree(str(workdir)):
-            return str(workdir)
+        # 工作目录可能是 worktree 内的子目录，向上探测。
+        # 与 git_root 同一路径时跳过（normcase 归一，Windows 大小写/斜杠差异
+        # 会误判为不同路径 → 白跑一次 2 个 git 子进程）。
+        if os.path.normcase(os.path.abspath(str(workdir))) != os.path.normcase(os.path.abspath(git_root)):
+            if GitWorktreeDetector.is_worktree(str(workdir)):
+                return str(workdir)
         return ""
 
     def get_session_worktree_kwargs(self, mw: Any) -> dict:
@@ -100,23 +103,31 @@ class WorktreeService:
         elif not worktree_path and current_wt:
             self.restore_main_repo(mw)
 
-    def switch_to_worktree(self, mw: Any, worktree_path: str) -> None:
-        """切换到指定 worktree，幂等——已在目标 worktree 中则跳过。
+    def switch_to_worktree(self, mw: Any, worktree_path: str) -> bool:
+        """切换到指定 worktree 或主仓库，幂等——已在目标目录则跳过。
 
         加载会话时自动调用：会话关联了哪个 worktree，就切到哪个 worktree。
         迁移自 main_widget._switch_to_worktree。
+
+        Returns:
+            是否已切到目标（已在目标也算 True）。工具侧请求是异步投递，
+            调用方据返回值决定是否给用户失败反馈。
         """
         if not worktree_path or not os.path.isdir(worktree_path):
-            return
-        # zombie 过滤：.git 指向的 gitdir 已消失（主仓库 .git 被删/重建）的
-        # worktree 不切换，避免把工作目录切进 git 已不认的目录
+            return False
+        # zombie 过滤只对 worktree 布局（.git 是文件）生效：主仓库 .git 是目录，
+        # is_valid_worktree_link 对它必然 False。旧实现无差别拦截，导致
+        # manage_worktree(switch) 切回主仓库时在这里静默 return，会话 cwd
+        # 永久停在被删的 worktree 上。
         from app.plugins.sdk import GitWorktreeDetector
 
-        if not GitWorktreeDetector.is_valid_worktree_link(worktree_path):
+        if os.path.isfile(os.path.join(worktree_path, ".git")) and not GitWorktreeDetector.is_valid_worktree_link(
+            worktree_path
+        ):
             logger.warning(
                 f"[WorktreeService] 跳过切换到已失效的 worktree: {worktree_path}（项目: {mw._current_project}）"
             )
-            return
+            return False
         project = mw._current_project
 
         # 幂等：已在目标 worktree 中则跳过（路径归一：Windows 大小写/斜杠差异会误判）
@@ -127,7 +138,7 @@ class WorktreeService:
             # 短路前仍刷一次分支标签：同目录内切过分支时 chip 可能陈旧，
             # 直接 return 会让它永远停在旧分支（模型重复 switch 也修不好）
             self.update_branch(mw)
-            return
+            return True
 
         # 1+2. 一次语义动作：写库（工作目录持久化）
         #      + 实例缓存 + tool_executor 同步 + 团队广播 + UI 同步。
@@ -151,6 +162,7 @@ class WorktreeService:
 
         logger.info(f"[WorktreeService] 已自动切换到 worktree: {worktree_path}（项目: {project}）")
         # 团队广播已由 workdir.write 能力内部承担，此处不再重复调用
+        return True
 
     def restore_main_repo(self, mw: Any) -> None:
         """从 worktree 切换回主仓库，幂等——已不在 worktree 中则跳过。
@@ -337,7 +349,7 @@ class WorktreeService:
             tgt_bw = getattr(target, "_branch_widget", None)
             if src_bw is None or tgt_bw is None:
                 return
-            if shiboken6.isValid(source) or shiboken6.isValid(src_bw):
+            if not sip.isValid(source) or not sip.isValid(src_bw):
                 return
             branch_visible = src_bw.isVisible()
             tgt_bw.setText(src_bw.text())
@@ -369,9 +381,8 @@ _switch_receiver: Optional["_SwitchReceiver"] = None
 def _resolve_tab_manager():
     """延迟解析 TabManagerWindow 单例（测试可 monkeypatch 本函数）。"""
     try:
-        from app.widgets.tab_manager_window import TabManagerWindow
-
-        return TabManagerWindow.get_instance()
+        resolve = _caps("window.host")
+        return resolve() if resolve else None
     except Exception:
         return None
 
@@ -386,6 +397,29 @@ def _find_window_by_session(session_id: str):
         if getattr(win, "_current_session_id", "") == session_id:
             return win
     return None
+
+def _notify_switch_failed(path: str, reason: str) -> None:
+    """工具侧切换失败时给用户可见反馈。
+
+    ``manage_worktree(switch)`` 只能异步投递，工具返回值里没有真实结果；
+    失败若只落日志，会话 cwd 会静默停在旧目录（后续工具全部报路径无效）。
+    """
+    try:
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        parent = _resolve_tab_manager()
+        if parent is None:
+            return
+        InfoBar.warning(
+            "切换工作目录失败",
+            f"{reason}：{path}",
+            parent=parent,
+            duration=5000,
+            position=InfoBarPosition.BOTTOM,
+        )
+    except Exception as e:  # noqa: BLE001 - 提示失败不能炸主线程
+        logger.debug(f"[WorktreeService] 切换失败提示未送达: {e}")
+
 
 class _SwitchReceiver(QObject):
     """bridge.switchRequested → 主线程执行会话工作目录切换
@@ -407,11 +441,13 @@ class _SwitchReceiver(QObject):
                     f"[WorktreeService] 工具请求切换 {path} 失败: 无法定位会话 "
                     f"{session_id or '(空)'} 所在窗口，已放弃切换（避免污染当前活跃窗口）"
                 )
+                _notify_switch_failed(path, "无法定位发起会话所在窗口")
                 return
-            self._service.switch_to_worktree(win, path)
+            if not self._service.switch_to_worktree(win, path):
+                _notify_switch_failed(path, "目标路径不可用或已被 git 移除")
         except Exception as e:  # noqa: BLE001 - 切换失败不能炸主线程
             logger.warning(f"[WorktreeService] 工具请求切换失败: {e}")
-            return
+            _notify_switch_failed(path, "切换过程异常，详情见日志")
 
     @Slot(str)
     def on_worktree_changed(self, summary: str) -> None:

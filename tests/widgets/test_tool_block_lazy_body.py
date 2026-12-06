@@ -21,6 +21,66 @@ _DIFF = "\n".join(
     + [f"@@ -{i},5 +{i},6 @@\n ctx_a_{i}\n- old_{i}\n+ new_{i}\n ctx_b_{i}" for i in range(20)]
 )
 _RESULT = "RESULT_MARKER " + "x" * 400
+_SMALL_DIFF = "--- a/x.py\n+++ b/x.py\n@@ -1,2 +1,3 @@\n ctx\n-old\n+new\n"
+
+
+def test_nested_completion_loads_only_requested_body(tmp_path):
+    import base64
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    from bs4 import BeautifulSoup
+    from tests.widgets.test_tool_block_open_path import TestSkeletonWiring
+
+    browser = shutil.which("chromium") or shutil.which("google-chrome") or Path(
+        "C:/Program Files/Google/Chrome/Application/chrome.exe"
+    )
+    if not Path(browser).is_file():
+        pytest.skip("需无界面 Chromium")
+    shells = []
+    for i in range(12):
+        tid = f"nested-{i}"
+        segment = f"<tool>\nname: edit\nargs: {{}}\nresult: ok\ndiff:\n{_DIFF}\nsuccess: true\ntool_call_id: {tid}\n</tool>"
+        shells.append(_render_tool_block_content(segment, compact=True, lazy_body=True))
+    body = _block_html(body_only=True)
+    payload = base64.b64encode(body.encode()).decode()
+    probe = """
+    <script>
+    const calls = [];
+    console.log = msg => { if (String(msg).startsWith('pywebview_action:tool_body:')) calls.push(msg); };
+    const panel = document.createElement('div');
+    panel.className = 'dfx-group-body';
+    document.getElementById('content-placeholder').appendChild(panel);
+    panel.innerHTML = SHELLS;
+    _requestLazyToolBodiesIn(panel);
+    const block = panel.children[7], btn = block.querySelector('button');
+    btn.click(); btn.click();
+    _fillToolBody('nested-7', PAYLOAD);
+    const detail = block.querySelector('.cm-collapsible__body');
+    const closed = detail.offsetHeight === 0;
+    btn.click();
+    const output = document.createElement('output');
+    output.id = 'observed';
+    output.textContent = JSON.stringify([calls, closed, detail.offsetHeight > 0,
+        !!detail.querySelector('.tool-diff-inline'), panel.querySelectorAll('[data-lazy-body]').length,
+        panel.querySelectorAll('.tool-state-pill, .tool-content-pill').length]);
+    document.body.appendChild(output);
+    </script>
+    """.replace("SHELLS", json.dumps("".join(shells))).replace("PAYLOAD", json.dumps(payload))
+    page = tmp_path / "nested.html"
+    prefix, end, suffix = TestSkeletonWiring._skeleton_html().rpartition("</body>")
+    page.write_bytes((prefix + probe + end + suffix).encode())
+    run = subprocess.run(
+        [str(browser), "--headless", "--disable-gpu", "--disable-background-networking",
+         f"--user-data-dir={tmp_path / 'profile'}", "--dump-dom", page.as_uri()],
+        capture_output=True, timeout=25, check=True,
+    )
+    observed = BeautifulSoup(run.stdout, "html.parser").select_one("#observed")
+    assert observed and json.loads(observed.get_text()) == [
+        ["pywebview_action:tool_body:nested-7"], True, True, True, 11, 0,
+    ]
 
 
 def _block_html(**kwargs):
@@ -45,10 +105,17 @@ class TestRenderToolBlockLazy:
         assert 'data-tool-call-id="tc1"' in html
 
     def test_lazy_body_much_smaller(self):
-        """懒占位体积应远小于完整折叠块（diff 高亮是大头）。"""
-        full = _block_html(collapsed=True)
-        lazy = _block_html(collapsed=True, lazy_body=True)
-        assert len(lazy) * 3 < len(full)
+        """折叠态只留空占位，body 内容（diff 高亮）不构造——体积差就是省下的部分。"""
+        shell = _block_html(collapsed=True, lazy_body=True)
+        content = _block_html(collapsed=True, body_only=True)
+        assert len(shell) * 3 < len(content)
+
+    def test_collapsed_always_lazy_without_flag(self):
+        """折叠态不依赖 lazy_body 参数：原始模式（lazy_body=False）同样不构造 body。"""
+        html = _block_html(collapsed=True)
+        assert 'data-lazy-body="1"' in html
+        assert "RESULT_MARKER" not in html
+        assert "tool-diff-inline" not in html
 
     def test_no_collapse_is_also_lazy(self, monkeypatch):
         """无折叠态块（render_mode=expand）同样懒化：工具区折叠时也不可见。"""
@@ -79,8 +146,14 @@ class TestRenderToolBlockLazy:
 
     def test_body_only_matches_expanded_body(self):
         """body_only 产出 = 展开态的工具块内容（供注入回填）。"""
-        body = _block_html(collapsed=False, body_only=True)
-        full = _block_html(collapsed=False)
+        body = render_tool_block(
+            "edit", {"path": "a.py"}, None, True,
+            collapsed=False, tool_call_id="tc1", diff=_SMALL_DIFF, body_only=True,
+        )
+        full = render_tool_block(
+            "edit", {"path": "a.py"}, None, True,
+            collapsed=False, tool_call_id="tc1", diff=_SMALL_DIFF,
+        )
         assert "tool-diff-inline" in body
         assert "<button" not in body  # 只有内容，不含 header/折叠壳
         assert len(body) < len(full)
@@ -123,7 +196,7 @@ class TestRenderChainLazy:
         assert "hello" not in html
 
     def test_cached_render_lazy_vs_full(self):
-        """整条 markdown 渲染链：lazy 版明显更小，且两者缓存互不串味。"""
+        """整条 markdown 渲染链：折叠块（compact）一律空占位，lazy_body 参数不再改变产物。"""
         md = "\n\n".join(
             f"<tool>\nname: edit\nargs: {{\"path\": \"f{i}.py\"}}\nresult: r{i}\n"
             f"diff:\n{_DIFF}\nsuccess: true\ntool_call_id: t-{i}\n</tool>"
@@ -131,9 +204,8 @@ class TestRenderChainLazy:
         )
         full = _render_markdown_to_html_cached(md, compact=True, lazy_body=False)
         lazy = _render_markdown_to_html_cached(md, compact=True, lazy_body=True)
-        assert len(lazy) * 2 < len(full)
-        assert "tool-diff-inline" in full
-        assert "tool-diff-inline" not in lazy
+        assert "tool-diff-inline" not in full
+        assert full == lazy
 
     def test_body_only_via_segment(self):
         """展开链路：从渲染源反查段 → body_only 重渲染得到完整内容。"""

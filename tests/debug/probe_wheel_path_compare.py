@@ -2,16 +2,20 @@
 """探针：同一组状态下，两条派发路径的行为差异。
 
 单测路径：view.eventFilter(fp, ev)（Python 直接调用）
-真实路径：user32.SendInput → Qt 事件队列 → fp 的 eventFilter
+真实路径：QWheelEvent → Qt 事件队列 → fp 的 eventFilter
 
 若两条不一致，差异必在「Qt 真实派发是否经过 fp 的 eventFilter」。
 """
 
-import ctypes
 import sys
 import time
 
 sys.stdout.reconfigure(encoding="utf-8")
+
+if __package__:
+    from ._wheel_events import send_wheel
+else:
+    from _wheel_events import send_wheel
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QMouseEvent, QWheelEvent
@@ -20,29 +24,8 @@ from PySide6.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
 from app.core.infra.webengine_profile import init_shared_web_profile
 from app.widgets.card_viewers import CodeWebViewer
 
-app = QApplication([])
+app = QApplication(["probe", "-platform", "offscreen"])
 init_shared_web_profile()
-user32 = ctypes.windll.user32
-
-
-class MOUSEINPUT(ctypes.Structure):
-    _fields_ = [("dx", ctypes.c_long), ("dy", ctypes.c_long),
-                ("mouseData", ctypes.c_ulong), ("dwFlags", ctypes.c_ulong),
-                ("time", ctypes.c_ulong), ("dwExtraInfo", ctypes.c_void_p)]
-
-
-class INPUT(ctypes.Structure):
-    class _U(ctypes.Union):
-        _fields_ = [("mi", MOUSEINPUT), ("pad", ctypes.c_byte * 32)]
-    _anonymous_ = ("u",)
-    _fields_ = [("type", ctypes.c_ulong), ("u", _U)]
-
-
-def send_wheel(dy):
-    inputs = (INPUT * 1)()
-    inputs[0].type = 0
-    inputs[0].mi = MOUSEINPUT(0, 0, ctypes.c_ulong(dy & 0xFFFFFFFF), 0x0800, 0, None)
-    user32.SendInput(1, inputs, ctypes.sizeof(INPUT))
 
 
 class DummyHost:
@@ -119,7 +102,7 @@ def main():
     print(f"eventFilter 返回={ret} 外层 vbar={vbar.value()}")
 
     print()
-    print("=== P2 真实路径（SendInput）===")
+    print("=== P2 真实路径（Qt 滚轮事件）===")
     area2, view2, card2 = build()
     arm(view2)
     view2._on_body_geometry_reported(400, 0, 400)
@@ -127,19 +110,19 @@ def main():
     print(f"state: armed={view2._wheel_inner_armed} geom_valid={view2._body_geom_valid} "
           f"inner_scrollable={view2._inner_scrollable}")
     v0 = vbar2 = area2.verticalScrollBar().value()
-    send_wheel(-120)
+    send_wheel(view2, -120)
     pump(500)
-    print(f"SendInput 后 外层 vbar {v0}->{area2.verticalScrollBar().value()}")
+    print(f"Qt 滚轮事件 后 外层 vbar {v0}->{area2.verticalScrollBar().value()}")
 
     print()
     print("=== P3 同一 viewer 上真实路径（不重建）===")
     v0 = vbar.value()
-    print(f"SendInput 前 armed={view._wheel_inner_armed} vbar={v0}")
-    user32.SetCursorPos(ctypes.c_int(380), ctypes.c_int(420))
+    print(f"Qt 滚轮事件 前 armed={view._wheel_inner_armed} vbar={v0}")
+
     pump(300)
-    send_wheel(-120)
+    send_wheel(view, -120)
     pump(500)
-    print(f"SendInput 后 armed={view._wheel_inner_armed} vbar {v0}->{vbar.value()}")
+    print(f"Qt 滚轮事件 后 armed={view._wheel_inner_armed} vbar {v0}->{vbar.value()}")
     print("DONE-PATH")
     sys.exit(0)
 

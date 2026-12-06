@@ -22,7 +22,7 @@ from PySide6.QtCore import Qt, QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget  # noqa: E402
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
-app = QApplication.instance() or QApplication([])
+app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
 from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 

@@ -92,36 +92,116 @@ class TestSessionsBodyVisual:
         for marker in ("📅", "🔥", "💬", "⚡"):
             assert marker not in html, f"emoji 残留: {marker}"
 
-    def test_no_badge_or_section_count_classes(self):
+    def test_legacy_badge_classes_removed(self):
+        """旧版分区/徽章/tag 类名不得回流（新布局用 welcome-* 命名空间）"""
         html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
-        assert "session-item-badge" not in html
-        assert "session-header-icon" not in html
-        assert "session-header-count" not in html
+        for legacy in (
+            "session-item-badge",
+            "session-item-tag",
+            "session-header-icon",
+            "session-header-count",
+        ):
+            assert legacy not in html, f"旧类名残留: {legacy}"
 
-    def test_count_tag_is_neutral(self):
-        """最活跃会话的消息数 tag 不再带警示橙类名"""
+    def test_segmented_sort_and_history_link(self):
+        """最近/最活跃分段 radio + 查看全部入口"""
         html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
-        assert "session-item-tag-warn" not in html
-        assert '<span class="session-item-tag">38 条</span>' in html
+        assert 'id="welcome-sort-recent"' in html and "checked" in html
+        assert 'id="welcome-sort-top"' in html
+        assert "最近" in html and "最活跃" in html
+        assert 'data-type="workbench_history"' in html
 
-    def test_section_titles_kept(self):
+    def test_default_section_title_removed(self):
+        """2026-12-04：默认态去掉「会话记录」标题，只留「展开历史会话」动作"""
         html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
-        assert "最近会话" in html
-        assert "最活跃会话" in html
+        assert "会话记录" not in html
+        assert "展开历史会话" in html
+        assert "收起历史会话" in html
+        assert 'title="展开或收起左侧历史会话"' not in html, "原生黑底 tooltip 不再使用"
+        assert "最近会话" not in html and "最活跃会话" not in html
+
+    def test_hero_and_dedup(self):
+        """hero 展示最近一次会话，且该会话从下方列表剔除"""
+        html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
+        assert "上次会话" in html
+        assert 'class="welcome-hero-title"' in html
+        # 整块 hero 即点击入口（与会话卡同一心智模型），右侧按钮只是视觉指引
+        assert 'class="context-tag welcome-hero"' in html
+        assert 'class="welcome-hero-continue"' in html
+        assert html.count('data-session-id="a1"') == 1, "hero 会话不应在列表重复出现"
+        assert html.count('data-session-id="b2"') == 2, "非 hero 会话应同时进最近/最活跃列表"
+
+    def test_hero_sits_below_sessions_grid(self):
+        """2026-12-04：会话记录在上、上次会话 hero 在下"""
+        html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
+        assert html.index("welcome-sessions-head") < html.index("context-tag welcome-hero"), (
+            "hero 必须排在会话网格之后"
+        )
+
+    def test_hero_meta_uses_user_preview(self):
+        """hero 元信息首位是用户消息预览；无预览时回退项目名"""
+        with_preview = [dict(_SAMPLE[0], preview="帮我整理全局记忆"), _SAMPLE[1]]
+        html = mc._render_sessions_body(with_preview, with_preview, {"project_name": "dev"})
+        assert '<span class="welcome-hero-meta-lead">帮我整理全局记忆</span>' in html
+        assert "dev" not in html, "有预览时不再显示项目名"
+
+        fallback = mc._render_sessions_body(_SAMPLE, _SAMPLE, {"project_name": "dev"})
+        assert '<span class="welcome-hero-meta-lead">dev</span>' in fallback
 
     def test_click_chain_preserved(self):
         """视觉改造不能碰点击链（context-tag + data-session-id）"""
         html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
-        assert 'class="context-tag session-item"' in html
+        assert 'class="context-tag welcome-session-card"' in html
         assert 'data-type="session"' in html
         assert 'data-session-id="a1"' in html
 
+    def test_session_quote_buttons_are_separate_from_load_targets(self):
+        html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
+        assert html.count('class="context-tag welcome-session-card"') == 2
+        assert html.count('class="context-tag welcome-session-quote"') == 2
+        assert 'data-type="session_ref"' in html
+        assert 'data-type="session"' in html
+
+    def test_search_query_renders_results_and_empty_state(self):
+        results = mc._render_sessions_body(_SAMPLE, _SAMPLE, search_query="PyQt")
+        assert 'class="welcome-session-search"' in results
+        assert 'value="PyQt"' in results
+        assert "搜索结果" in results
+        assert "上次会话" not in results
+
+        empty = mc._render_sessions_body([], [], search_query="no match")
+        assert 'class="welcome-session-search"' in empty
+        assert "未找到匹配的会话" in empty
+
+    def test_search_focus_ring_only_for_keyboard(self):
+        """搜索框蓝框只在键盘 Tab 聚焦时出现，鼠标点击不得残留（Qt WebEngine
+        对鼠标点击也命中 :focus-visible）。CSS 须有 .welcome-session-search:not(.pointer-focus):focus-visible
+        限定，JS 须有 pointerdown 打标记 + blur 清除。"""
+        from app.widgets import card_viewers as cv
+
+        with open(cv.__file__, encoding="utf-8") as fh:
+            text = fh.read()
+        assert ".welcome-session-search:not(.pointer-focus):focus-visible" in text, (
+            "搜索框 focus-visible 须排除鼠标来源焦点"
+        )
+        assert "welcome-session-search" in text and "pointerdown" in text, (
+            "须有 pointerdown 标记鼠标来源焦点"
+        )
+
     def test_css_dead_rules_removed(self):
         """废弃 CSS 规则同步删除，避免留死代码"""
-        src = mc.__file__
-        with open(src, encoding="utf-8") as fh:
+        # 样式表在 card_viewers 的骨架模板里（不在 message_card 源码）
+        from app.widgets import card_viewers as cv
+
+        with open(cv.__file__, encoding="utf-8") as fh:
             text = fh.read()
-        for dead in (".session-item-badge {", ".session-header-icon {", ".session-header-count {"):
+        for dead in (
+            ".session-item-badge {",
+            ".session-item-tag {",
+            ".session-header-icon {",
+            ".session-header-count {",
+            ".session-item.context-tag {",
+        ):
             assert dead not in text, f"死 CSS 残留: {dead}"
 
 
@@ -179,7 +259,8 @@ class TestWelcomeTabBar:
             assert not hasattr(card, "_av_label"), "welcome 卡片不该再建头像控件"
             # 内容区（viewer 容器）底边应在 tab 条之上
             container = card._viewer_container
-            assert host.y() >= container.y(), "tab 条未落到内容区下方"
+            assert container.y() == 0
+            assert host.y() > container.geometry().bottom(), "tab 条未落到内容区下方"
         finally:
             card.close()
             card.deleteLater()
@@ -228,6 +309,26 @@ class TestWelcomeTabBar:
             assert "changelog" in card._welcome_tab_ids
             idx = card._welcome_tab_ids.index("changelog")
             assert card._welcome_tab_buttons[idx]._label.text() == "更新"
+        finally:
+            card.deleteLater()
+
+    def test_open_plugin_body_rerenders_with_current_theme(self, _qt_app, monkeypatch):
+        from app.utils.theme_manager import theme_manager
+
+        registry = UIPluginRegistry.get_instance()
+        monkeypatch.setattr(registry, "_welcome_tabs", dict(registry._welcome_tabs))
+        registry.register_welcome_tab(
+            "test", "theme-page", "主题页", lambda ctx: "深色正文" if ctx["is_dark"] else "浅色正文"
+        )
+        card = _make_card(_qt_app)
+        try:
+            for light, expected in ((True, "浅色正文"), (False, "深色正文")):
+                monkeypatch.setattr(theme_manager, "is_light_theme", lambda: light)
+                if card._welcome_mode != "theme-page":
+                    card.set_welcome_mode("theme-page")
+                card.refresh_theme()
+                assert card._welcome_mode == "theme-page"
+                assert expected in card._pending_welcome_md
         finally:
             card.deleteLater()
 
@@ -447,3 +548,53 @@ class TestWelcomeTabHoverResidue:
             assert calls and not host._hover_resync_pending, "重算未被事件循环消费"
         finally:
             holder.deleteLater()
+
+
+def test_empty_welcome_restored_after_web_viewer(_qt_app):
+    """切 tab 再切回：viewer 已是网页渲染时，空态必须回到轻量居中版。
+
+    回归用户反馈：首次进入是图标+欢迎语，切到「更新」等插件 tab 再切回「会话」，
+    空态退化回 markdown 版「还没有会话」一行灰字。
+    用假 viewer 模拟网页通道，避免 offscreen 环境创建 QWebEngineView。
+    """
+    card = mc.create_welcome_card(recent_sessions=[], top_by_count=[])
+    try:
+        card.show()
+        card.ensure_rendered()
+        assert isinstance(card.viewer, mc._EmptyWelcomeViewer)
+
+        fake = QWidget(card)
+        card._viewer_layout.addWidget(fake)
+        card.viewer = fake
+        card._lazy_rendered = True
+
+        empty_md = f"### 👋 {card._welcome_greeting}\n\n{mc._EMPTY_WELCOME_HTML}\n"
+        card.set_content(empty_md)
+
+        assert isinstance(card.viewer, mc._EmptyWelcomeViewer)
+        assert mc._EMPTY_WELCOME_TEXT in card.viewer.text()
+    finally:
+        card.close()
+        card.deleteLater()
+
+
+def test_hidden_empty_welcome_restores_latest_mode(_qt_app):
+    registry = UIPluginRegistry.get_instance()
+    registry.register_welcome_tab("test", "report", "报告", lambda ctx: "<b>插件正文</b>")
+    card = mc.create_welcome_card(recent_sessions=[], top_by_count=[])
+    try:
+        card.show()
+        card.ensure_rendered()
+        assert isinstance(card.viewer, mc._EmptyWelcomeViewer)
+        assert mc._EMPTY_WELCOME_TEXT in card.viewer.text()
+        card.hide()
+        card.set_welcome_mode("report")
+        assert card.viewer is None
+        card.set_welcome_mode("sessions")
+        card.show()
+        card.ensure_rendered()
+        assert isinstance(card.viewer, mc._EmptyWelcomeViewer)
+        assert mc._EMPTY_WELCOME_TEXT in card.viewer.text()
+    finally:
+        card.close()
+        card.deleteLater()

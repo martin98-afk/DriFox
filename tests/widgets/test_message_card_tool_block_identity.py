@@ -37,6 +37,7 @@
 「每改一次 result 多一份」，修复后应为恒 1 份）。
 """
 
+import inspect
 import re
 import textwrap
 from pathlib import Path
@@ -47,8 +48,8 @@ from app.widgets.message_card import (
     render_tool_block,
 )
 
-_SRC_PATH = Path(__file__).resolve().parents[2] / "app" / "widgets" / "message_card.py"
-_SRC = _SRC_PATH.read_text(encoding="utf-8")
+_VIEWER_SRC = (Path(__file__).resolve().parents[2] / "app/widgets/card_viewers.py").read_text(encoding="utf-8")
+_RENDER_SRC = inspect.getsource(_render_tool_streaming_block)
 
 # 未闭合 <tool>（无 </tool>），无 tool_call_id 字段
 _UNCLOSED_NO_ID = '<tool>\nname: read_file\nargs: {"path": "app/main.py"}\nresult: 文件内容\nsuccess: true\n'
@@ -128,8 +129,8 @@ class TestReorganizeCleanupCoversBlockKey:
 
     def _func_src(self, name: str) -> str:
         m = re.search(
-            rf"^\s*function {re.escape(name)}\(.*?\n(.*?)\n\s*\}}\n",
-            _SRC,
+            rf"^(?P<indent>[ \t]*)function {re.escape(name)}\(.*?\n(?P=indent)\}}\}}\n",
+            _VIEWER_SRC,
             re.MULTILINE | re.DOTALL,
         )
         assert m, f"未找到 JS 函数 {name}"
@@ -170,11 +171,11 @@ class TestRenderPipelineSourceGuards:
 
     def test_streaming_renderer_builds_synthetic_key(self):
         """_render_tool_streaming_block 必须含合成 block_key 的实现。"""
-        assert "syn-" in _SRC, "message_card 必须包含合成 block_key 前缀 syn-"
+        assert "syn-" in _RENDER_SRC, "message_card 必须包含合成 block_key 前缀 syn-"
 
     def test_sanitize_reason_comment_present(self):
         """修复点必须有注释说明根因，避免后续被当冗余删掉。"""
-        idx = _SRC.find("syn-")
+        idx = _RENDER_SRC.find("syn-")
         assert idx > 0
-        window = _SRC[max(0, idx - 1500) : idx + 500]
+        window = _RENDER_SRC[max(0, idx - 1500) : idx + 500]
         assert "data-block-key" in window, "合成 key 处必须有 data-block-key 说明"

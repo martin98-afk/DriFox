@@ -19,7 +19,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from qfluentwidgets import (
-    FluentIcon,
     FluentLabelBase,
     IconWidget,
     ScrollArea,
@@ -27,7 +26,11 @@ from qfluentwidgets import (
     TransparentToolButton,
     isDarkTheme,
 )
+from qfluentwidgets import FluentIcon
+from app.plugins.sdk import caps_for
 from loguru import logger
+
+icons = caps_for("ui.icons", plugin="shortcut-manager", surface="ui") or FluentIcon
 
 
 # ── 路径常量 ──────────────────────────────────────────────
@@ -134,9 +137,7 @@ def _is_ui_plugin_command(cmd_name: str) -> bool:
     UI 命令名常带冒号（如 quick-screenshot:quick-screenshot），写 md 兜底时
     文件名安全化（: → __）会导致重启后注册出孤儿命令，快捷键落不到 UI 命令上。
     """
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-    return cmd_name in UIPluginRegistry.get_instance().get_ui_command_names()
+    return cmd_name in _caps("command.read")()["ui_names"]()
 
 
 def _cleanup_legacy_shortcut_md(cmd_name: str) -> None:
@@ -281,12 +282,13 @@ def _is_single_key(shortcut: str) -> bool:
 
 def _load_all_items() -> list:
     """获取系统内建命令 + UI 插件命令列表"""
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
     items = []
     reader = _caps("command.read")
-    commands = reader()["all"]() if reader else []
-    ui_cmd_names = UIPluginRegistry.get_instance().get_ui_command_names()
+    if reader is None:
+        return []
+    api = reader()
+    commands = api["all"]()
+    ui_cmd_names = api["ui_names"]()
 
     for cmd in commands:
         if cmd.get("type") != "command":
@@ -533,7 +535,7 @@ class _CommandRow(QFrame):
         self._shortcut_lb = shortcut_lb
 
         # 编辑按钮
-        self.edit_btn = TransparentToolButton(FluentIcon.EDIT, self)
+        self.edit_btn = TransparentToolButton(icons.EDIT, self)
         self.edit_btn.setToolTip("设置自定义快捷键")
         self.edit_btn.setFixedSize(28, 28)
         self.edit_btn.clicked.connect(lambda: self.edit_clicked.emit(self._cmd_name))
@@ -541,7 +543,7 @@ class _CommandRow(QFrame):
 
         # 恢复按钮
         if self._is_customized:
-            self.restore_btn = TransparentToolButton(FluentIcon.RETURN, self)
+            self.restore_btn = TransparentToolButton(icons.RETURN, self)
             self.restore_btn.setToolTip("恢复系统配置")
             self.restore_btn.setFixedSize(28, 28)
             self.restore_btn.clicked.connect(lambda: self.restore_clicked.emit(self._cmd_name))
@@ -610,9 +612,12 @@ class ShortcutManagerCard(QWidget):
     def set_context_provider(self, provider: Callable[[], dict]):
         self._context_provider = provider
 
-    def show_card(self):
+    def refresh_style(self):
         self._apply_latest_theme()
         self._apply_plugin_icon()
+
+    def show_card(self):
+        self.refresh_style()
         self._refresh()
         self.setVisible(True)
 
@@ -727,7 +732,7 @@ class ShortcutManagerCard(QWidget):
         hly.setContentsMargins(16, 12, 16, 4)
         hly.setSpacing(8)
 
-        ic = IconWidget(FluentIcon.COMMAND_PROMPT, header)
+        ic = IconWidget(icons.COMMAND_PROMPT, header)
         ic.setFixedSize(22, 22)
         hly.addWidget(ic)
         self._header_icon = ic
@@ -747,12 +752,12 @@ class ShortcutManagerCard(QWidget):
         self._search.textChanged.connect(self._on_search)
         hly.addWidget(self._search)
 
-        self._refresh_btn = TransparentToolButton(FluentIcon.SYNC, header)
+        self._refresh_btn = TransparentToolButton(icons.SYNC, header)
         self._refresh_btn.setToolTip("刷新")
         self._refresh_btn.clicked.connect(self._refresh)
         hly.addWidget(self._refresh_btn)
 
-        close_btn = TransparentToolButton(FluentIcon.CLOSE, header)
+        close_btn = TransparentToolButton(icons.CLOSE, header)
         close_btn.setFixedSize(24, 24)
         close_btn.setToolTip("关闭")
         close_btn.clicked.connect(self._on_close)
@@ -815,9 +820,7 @@ class ShortcutManagerCard(QWidget):
         #   当时还没有 UI 插件命令的列表），而宿主非激活路径显示卡片时不会调
         #   show_card()，导致列表永久陈旧（症状：UI 插件命令在快捷键管理里不出现）。
         try:
-            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-            ver = UIPluginRegistry.get_instance().get_ui_commands_version()
+            ver = _caps("command.read")()["ui_version"]()
             if ver != self._ui_cmds_version:
                 self._refresh()
         except Exception:
@@ -841,9 +844,7 @@ class ShortcutManagerCard(QWidget):
             self._render_list(self._search.text())
             # 记录本次加载对应的 UI 命令账本版本（showEvent 据此判定是否需重载）
             try:
-                from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-                self._ui_cmds_version = UIPluginRegistry.get_instance().get_ui_commands_version()
+                self._ui_cmds_version = _caps("command.read")()["ui_version"]()
             except Exception:
                 pass
         except Exception as e:
@@ -912,9 +913,7 @@ class ShortcutManagerCard(QWidget):
             result |= {p.stem.replace("__", ":") for p in cmd_dir.glob("*.md")}
         # UI 插件命令快捷键存 shortcuts.json（键 = 命令名原样），也计入
         try:
-            from app.plugins.registries.ui_plugin_registry import load_ui_command_shortcuts
-
-            result |= set(load_ui_command_shortcuts().keys())
+            result |= set(_caps("command.read")()["shortcuts"]().keys())
         except Exception:
             pass
         return result
@@ -1075,9 +1074,7 @@ class ShortcutManagerCard(QWidget):
             # UI 插件命令：快捷键存 shortcuts.json（名字原样，不经 md 文件名安全化），
             # 并清理历史兜底 md，防止重启后注册出孤儿命令
             if _is_ui_plugin_command(cmd_name):
-                from app.plugins.registries.ui_plugin_registry import save_ui_command_shortcut
-
-                save_ui_command_shortcut(cmd_name, shortcut)
+                _caps("command.reload")()["save_shortcut"](cmd_name, shortcut)
                 _cleanup_legacy_shortcut_md(cmd_name)
                 logger.info(f"[ShortcutManager] 已保存(UI): /{cmd_name} → {shortcut}")
                 return True
@@ -1106,9 +1103,7 @@ class ShortcutManagerCard(QWidget):
         try:
             # UI 插件命令：从 shortcuts.json 删除（并清理历史兜底 md）
             if _is_ui_plugin_command(cmd_name):
-                from app.plugins.registries.ui_plugin_registry import save_ui_command_shortcut
-
-                save_ui_command_shortcut(cmd_name, "")
+                _caps("command.reload")()["save_shortcut"](cmd_name, "")
                 _cleanup_legacy_shortcut_md(cmd_name)
                 logger.info(f"[ShortcutManager] 已恢复: /{cmd_name}")
                 _reloader = _caps("command.reload")

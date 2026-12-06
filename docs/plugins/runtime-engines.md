@@ -60,6 +60,8 @@ class EngineFactory(Protocol):
 | `ENGINE_SLOT_UI` | `"ui"` | 主程序 `ChatEngine`（app/core/engines/ui/engine.py） |
 | `ENGINE_SLOT_GATEWAY` | `"gateway"` | 主程序 `GatewayEngine`（app/core/engines/gateway/engine.py），平台网关侧对话引擎 |
 
+UI 引擎处理用户发送时，将 `send_message` 收到的 `_turn_id` 透传给 `ChatSession.add_user_message`。该字段随用户消息保存，供历史刻度、撤销和文件更改统计定位提问。没有传入标识时，会话会为新提问分配 UUID。旧消息和书签继续使用原有定位方式。
+
 **便捷工厂 `ClassEngineFactory(slot, cls)`**：直接包装引擎类，
 `create(**kwargs) == cls(**kwargs)`。绝大多数场景用它就够了。
 
@@ -278,6 +280,14 @@ def register(registry):
 
 ---
 
+## 热更新与失败恢复
+
+宿主按插件名和组件类型重载。修改同一组件目录中的多个模块时，加载器在临时注册表中导入并执行所有入口，全部成功后一次替换该组件的注册项。任一模块导入或注册失败，宿主返回该组件的失败状态，原有注册对象继续可用。插件自行启动的线程、文件写入等外部副作用由插件负责清理。UI 加载器的失败状态也会返回给宿主。
+
+上下文策略与预算解析器分别清理各自的注册项。修改清单会刷新该插件的全部现存组件，并卸载已经删除的组件。安装或移除同名用户插件时，宿主按系统、Claude、用户三个来源和用户覆盖设置重新选择生效版本。
+
+运行 `pytest tests/perf/test_plugin_reload_real.py -q -rP` 可分别测量单工具文件和清单更新。每组 25 轮，输出宿主收到变更后的 P50、P95、Qt 事件回调最大延迟和实际模块加载次数。
+
 ## 8. 相关文件
 
 | 文件 | 职责 |
@@ -288,7 +298,7 @@ def register(registry):
 | `app/plugins/builtin_reloaders.py` | `_reload_engines`（删除/更新路径） |
 | `app/core/engines/ui/engine.py` | 内置 `ChatEngine`（替换类的基类） |
 | `app/core/backend.py` | `ChatBackend._deferred_create_engines`（工厂化创建点之一） |
-| `app/gateway/local_service/isolated_context.py` | `IsolatedContext.create_chat_engine`（工厂化创建点之二） |
+| `app/core/local_service/isolated_context.py` | `IsolatedContext.create_chat_engine`（工厂化创建点之二） |
 | `app/core/engines/gateway/engine.py` | 内置 `GatewayEngine`（gateway 槽位替换类的基类 + 单例工厂化入口） |
 | `app/utils/config.py` | 引擎槽位相关 `ConfigItem` 预留（当前无选择 UI，见 §7） |
 | `app/plugins/kernel.py` | `KNOWN_COMPONENTS` / `COMPONENT_ORDER` 含 `engines` 登记 |

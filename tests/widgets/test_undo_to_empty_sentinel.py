@@ -36,6 +36,9 @@ def _make_widget(initial_messages: list) -> mw.OpenAIChatToolWindow:
     session = ChatSession(messages=list(initial_messages))
     widget.session_manager.sessions.append(session)
     widget.session_manager.current_index = 0
+    widget._is_destroyed = False
+    widget._notify_history_data_changed = MagicMock()
+    widget._refresh_chat_tree = MagicMock()
     widget.history_manager = MagicMock()
     widget.history_manager.flush = MagicMock()
     widget._truncation_sentinel = None
@@ -101,3 +104,163 @@ def test_undo_from_message_sets_sentinel_before_stop():
     assert stop_pos != -1, "_undo_from_message 应包含 _on_stop_clicked 调用"
     assert sentinel_pos != -1, "_undo_from_message 应在 stop 前设置截断哨兵"
     assert sentinel_pos < stop_pos, "哨兵设置必须领先于 _on_stop_clicked（对齐 _delete_message）"
+
+
+def test_undo_interrupted_replayed_turn_and_restore(qapp):
+    """中止快照重复同一提问时，撤销、迟到快照和恢复都以一次输入为准。"""
+    from types import SimpleNamespace
+
+    from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+    from app.core.conversation.message_content import find_turn_index, group_messages_for_display
+
+    earlier = {"role": "user", "content": "继续", "_turn_id": "earlier"}
+    hook = {"role": "user", "content": "本轮上下文", "_hook_event": "PreUserMessage"}
+    target = {"role": "user", "content": "继续", "_turn_id": "target", "ts_ms": 42}
+    partial = {"role": "assistant", "content": "半截回答", "_partial": True}
+    widget = _make_widget([earlier])
+    session = widget.session_manager.get_current_session()
+    snapshot = [earlier, hook, target, hook.copy(), target.copy(), partial]
+    assert widget._apply_interrupted_messages_to_session(snapshot)
+    assert find_turn_index(session.messages, "target") == 1
+
+    container = QWidget()
+    widget.chat_layout = QVBoxLayout(container)
+    before, card, reply = (QWidget() for _ in range(3))
+    for item in (before, card, reply):
+        widget.chat_layout.addWidget(item)
+    before.role = card.role = "user"
+    reply.role = "assistant"
+    widget._visible_batch_start = 0
+    widget._visible_batch_end = 3
+    card._turn_id = "target"
+    card._round_index = 1
+    card._message_index = 1
+    card.get_plain_text = lambda: "继续"
+    widget._message_batch = group_messages_for_display(session.messages)
+    widget._batch_cards = [[before], [card], [reply]]
+    widget._is_streaming = False
+    widget.backend = SimpleNamespace(tool_executor=None)
+    widget._finalize_local_session_mutation = MagicMock()
+    widget._show_undo_delete_card = MagicMock()
+    widget._restore_input_after_undo = MagicMock()
+    widget._update_history_questions_badge = MagicMock()
+    widget._build_user_prefix_cache()
+    widget._undo_from_message(card)
+
+    assert widget.chat_layout.count() == 1 and widget.chat_layout.itemAt(0).widget() is before
+    assert [msg.get("_turn_id") for msg in session.messages] == ["earlier"]
+    widget._restore_input_after_undo.assert_called_once()
+    assert not widget._apply_interrupted_messages_to_session(snapshot)
+    entry = widget._undo_store().peek()
+    assert [msg["content"] for msg in entry.messages] == ["本轮上下文", "继续", "半截回答"]
+    widget._render_restored_undo_region = MagicMock(return_value=True)
+    widget._persist_restored_session = MagicMock()
+    widget._scroll_to_bottom = MagicMock()
+    assert widget._restore_undo_entry(session, entry)
+    assert find_turn_index(session.messages, "target") == 1
+
+
+def test_last_question_cleanup_retries_and_cannot_be_saved_by_late_finalize():
+    hooks = [
+        {"role": "user", "content": "初始化", "_hook_event": "SessionStart"},
+        {"role": "user", "content": "<team-mail-hook>内部邮件</team-mail-hook>", "_hook_event": "TeamMail"},
+    ]
+    widget = _make_widget(hooks)
+    session = widget.session_manager.get_current_session()
+    session.metadata["_ephemeral_session"] = True
+    session._has_user_message_cached = True
+    widget._current_session_id = "different-session"
+    remove = widget.history_manager.delete_history_by_id
+    remove.side_effect = [False, True]
+
+    widget._persist_session_after_mutation()
+    assert not mw.is_session_empty(ChatSession(messages=[{"role": "assistant", "content": "答复"}]))
+    assert mw.is_session_empty(session)
+    assert widget._session_dirty
+    assert widget._auto_save_current_session() is None
+    assert remove.call_count == 2
+    remove.assert_called_with(session.session_id, missing_ok=True)
+    widget._notify_history_data_changed.assert_called_once()
+    widget._refresh_chat_tree.assert_called_once()
+    assert widget._current_session_id is None
+    widget._session_dirty = True
+    widget._save_current_session_to_history()
+    widget.history_manager.save_session.assert_not_called()
+    widget.history_manager.update_session_by_id.assert_not_called()
+
+
+def test_clear_removes_sqlite_history_and_restore_reuses_session_id(tmp_path, monkeypatch, qapp):
+    from app.core.store.session_store import SessionStore
+    from app.utils import history_manager
+    from app.utils.db_manager import DatabaseManager
+
+    monkeypatch.setattr(SessionStore, "_instance", None)
+    monkeypatch.setattr(DatabaseManager, "_instance", None)
+    monkeypatch.setattr(SessionStore, "_start_background_maintenance", lambda *args: None)
+    monkeypatch.setattr(history_manager, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(history_manager.HistoryManager, "_init_storage", lambda self: None)
+    store = SessionStore(str(tmp_path))
+    try:
+        manager = history_manager.HistoryManager()
+        manager._session_store = store
+        manager._use_sqlite = True
+        widget = _make_widget([{"role": "user", "content": "提问", "_turn_id": "one"}])
+        widget.history_manager = manager
+        widget._current_project = "测试"
+        widget._get_current_worktree_path = lambda: ""
+        widget._schedule_gc_hook = MagicMock()
+        widget._finalize_local_session_mutation = MagicMock()
+        widget._is_streaming = True
+        session = widget.session_manager.get_current_session()
+        original = list(session.messages)
+        sid = session.session_id
+        assert store.save_session({"session_id": "other", "messages": original})
+        manager.save_session(original, session_id=sid)
+        manager.flush()
+        assert store.get_session(sid)["messages"][0]["content"] == "提问"
+
+        # 模拟旧 worker 的快照和已排队的历史保存。
+        def stop():
+            assert not widget._apply_interrupted_messages_to_session(original)
+            widget._is_streaming = False
+
+        widget._on_stop_clicked = stop
+        manager.update_session_by_id(sid, original)
+        assert manager._pending_save_session_id == sid
+        widget._message_batch = [original]
+        widget._batch_cards = [[MagicMock()]]
+        widget._handle_clear_command("")
+        assert widget._message_batch == widget._batch_cards == []
+        assert widget._user_prefix_cache == [0]
+        assert manager.find_index_by_session_id(sid) is None
+        assert manager._pending_save_session_id is None
+        assert not widget._apply_interrupted_messages_to_session(original)
+        manager.flush()
+        assert store.get_session(sid) is None
+        assert store.get_session("other")["messages"][0]["content"] == "提问"
+
+        session.set_messages(original, preserve_compaction=False)
+        widget._persist_restored_session(session)
+        manager.flush()
+        assert store.get_session(sid)["messages"][0]["_turn_id"] == "one"
+        assert {r["session_id"] for r in manager.get_history_list()} == {sid, "other"}
+        # 会话已掉出轻量索引时，仍按真实 ID 清理数据库。
+        manager._history_sessions.pop(manager.find_index_by_session_id(sid))
+        session.clear()
+        widget._persist_session_after_mutation()
+        manager.flush()
+        assert store.get_session(sid) is None
+        assert store.get_session("other") is not None
+
+        # 旧版清空会留下空正文，启动维护保留仍有压缩上下文或实际消息的记录。
+        assert store.save_session({"session_id": "old-empty", "messages": []})
+        assert store.save_session({"session_id": "compacted", "messages": [], "compaction_cache": {"summary": "摘要"}})
+        manager.flush()
+        monkeypatch.setattr(store, "_check_and_repair_database", lambda conn: None)
+        store._background_maintenance("incremental")
+        assert store.get_session("old-empty") is None
+        assert store.get_session("compacted")["compaction_cache"]["summary"] == "摘要"
+        assert store.get_session("other")["messages"][0]["content"] == "提问"
+    finally:
+        store.close()

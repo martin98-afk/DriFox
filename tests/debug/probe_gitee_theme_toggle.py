@@ -26,7 +26,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 QCoreApplication.setAttribute(Qt.AA_UseOpenGLES)
 QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
 
-app = QApplication.instance() or QApplication([])
+app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
 SKIP_WE = os.environ.get("PROBE_SKIP_WEBENGINE") == "1"
 if not SKIP_WE:

@@ -158,10 +158,11 @@ class TestTeamOnlyFilter:
 class TestAgentDimensionIsolation:
     """D2b：get_builtin_tools_schema 按 agent_manager 实例隔离缓存。
 
-    subagent_para 的 description 在有/无子智能体时后缀不同（"可用子智能体见系统提示"）。
-    缓存键含 _CACHE_AGENT_REF（agent 实例引用比对）：B（无子智能体）调用不得命中
-    A（有子智能体）的缓存 → B 的 description 不含后缀。
-    revert（去掉 agent ref 比对）→ B 命中 A 缓存 → B 含后缀 → 红。
+    subagent 描述已固定（不拼动态名单，避免清单增删改 tools 前缀），
+    但缓存仍必须按 agent 实例隔离（多窗口 agent 可不同）。本用例验证：
+    A/B 交替调用各自稳定，且同一 agent 重复调用 description 逐字相等
+    （命中自己的缓存，不串到对方）。revert（去掉 agent ref 比对）→
+    B 会命中 A 缓存；若将来有人重新引入动态名单，本用例的相等断言仍会兜住。
     """
 
     class _FakeAgentManager:
@@ -173,7 +174,7 @@ class TestAgentDimensionIsolation:
 
     @pytest.fixture(autouse=True)
     def _load_system_plugins(self):
-        """subagent_para 是系统插件工具：reset 后需重新加载"""
+        """subagent 是系统插件工具：reset 后需重新加载"""
         from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
 
         load_plugin_tools()
@@ -182,21 +183,30 @@ class TestAgentDimensionIsolation:
     @staticmethod
     def _subagent_desc(schemas):
         for s in schemas:
-            if s["function"]["name"] == "subagent_para":
+            if s["function"]["name"] == "subagent":
                 return s["function"]["description"]
         return None
 
     def test_agent_dimension_isolated(self):
-        """A（有子智能体）与 B（无）交替调用 → subagent_para description 各自独立"""
+        """A（有子智能体）与 B（无）交替调用 → 各自稳定，且缓存按 agent 归属重建"""
+        import app.tools as at
+
         am_a = self._FakeAgentManager(["agent-alpha"])
         am_b = self._FakeAgentManager([])  # 无子智能体
 
         s_a1 = get_builtin_tools_schema(am_a)
+        desc_a1 = self._subagent_desc(s_a1)
+        assert at._CACHE_AGENT_REF is am_a, "首次调用应重建缓存并绑定 A"
         s_b = get_builtin_tools_schema(am_b)  # revert 后这里会命中 A 缓存（缺陷）
+        desc_b = self._subagent_desc(s_b)
+        assert at._CACHE_AGENT_REF is am_b, "切到 B 必须重建，不得命中 A 的缓存"
         s_a2 = get_builtin_tools_schema(am_a)
+        desc_a2 = self._subagent_desc(s_a2)
+        assert at._CACHE_AGENT_REF is am_a, "切回 A 必须重建，不得复用 B 的缓存"
 
-        assert "可用子智能体见系统提示" in self._subagent_desc(s_a1), "A 有子智能体应含后缀"
-        assert "可用子智能体见系统提示" not in self._subagent_desc(s_b), (
-            "B 无子智能体不得拿到 A 的列表（agent 维度缓存隔离）"
-        )
-        assert "可用子智能体见系统提示" in self._subagent_desc(s_a2), "切回 A 应恢复 A 的列表"
+        assert desc_a1 and desc_b and desc_a2
+        # 固定文案：有/无子智能体都含指向句（按需查询预设）
+        assert "subagent_list" in desc_a1
+        assert "subagent_list" in desc_b
+        # 同一 agent 两次调用必须逐字相等（描述稳定）
+        assert desc_a1 == desc_a2, "切回 A 应拿到同一份描述"

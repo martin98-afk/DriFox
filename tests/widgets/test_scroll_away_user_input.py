@@ -44,6 +44,8 @@ def _make_win(**overrides):
     win._scroll_sync_timer = MagicMock()
     win._load_more_history_batches = MagicMock()
     win._history_load_threshold = 48
+    win._visible_batch_start = 0
+    win._batch_placeholders = {}
     scroll_bar = MagicMock()
     scroll_bar.maximum.return_value = 1000
     scroll_bar.value.return_value = 400  # 离底 600px
@@ -140,6 +142,12 @@ def test_wheel_on_other_widget_ignored():
 # ─── 3. 各输入通道 ──────────────────────────────────────────────
 
 
+def test_next_scroll_action_discards_pending_thumb_landing():
+    win = _make_win(_thumb_release_position=([], (17, -24)))
+    win._on_scroll_action_triggered(0)
+    assert "_thumb_release_position" not in win.__dict__
+
+
 def test_action_triggered_marks_input():
     """键盘翻页 / 点页槽：QAbstractSlider.actionTriggered"""
     win = _make_win()
@@ -182,6 +190,27 @@ def test_wire_user_scroll_input_is_idempotent():
     calls = bar.installEventFilter.call_count
     win._wire_user_scroll_input()
     assert bar.installEventFilter.call_count == calls
+
+
+def test_wire_user_scroll_input_registers_forward_hook(monkeypatch):
+    """卡片转发的滚轮不经 viewport 过滤器，必须挂输入回调补上。
+
+    viewer / MessageCard 到边界后把 wheel 交给 ``scroll_wheel_to`` 直接滚
+    外层，事件不经过本窗口的 eventFilter。若只依赖 eventFilter 标记输入，
+    鼠标停在卡片上滚轮永远不算用户意图 → away 永不置位 → 任何内容更新都把
+    视口拽回底部（用户报障：只有靠近最底部才该自动置底）。
+    """
+    import app.main_widget as mw
+
+    registered = []
+    monkeypatch.setattr(mw, "set_wheel_input_hook", lambda area, hook, *, with_event: registered.append((area, hook, with_event)))
+    win = _make_win()
+    win._wire_user_scroll_input()
+    assert len(registered) == 1, "聊天滚动区必须登记一次输入回调"
+    area, hook, with_event = registered[0]
+    assert area is win.chat_scroll_area
+    assert hook == win._mark_chat_wheel_input
+    assert with_event
 
 
 # ─── 5. 端到端：后台被 Qt 重排 → 切回必须自动置底 ───────────────

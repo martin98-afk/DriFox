@@ -15,7 +15,7 @@ OUT = r"D:/work/DriFox/.drifox/screenshots/overlay_minimal_repro.png"
 def main():
     from PySide6.QtWidgets import QApplication, QWidget
 
-    app = QApplication(sys.argv)
+    app = QApplication([*sys.argv, "-platform", "offscreen"])
     host = QWidget()
     host.resize(1200, 700)
     host.setStyleSheet("background-color: #F5EFE4;")  # 模拟暖纸底

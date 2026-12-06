@@ -13,7 +13,7 @@ import os
 from typing import Dict, List, Optional
 
 from PySide6.QtCore import Qt, QTimer, Signal, QThread, Slot
-from PySide6.QtGui import QColor, QDragEnterEvent
+from PySide6.QtGui import QColor, QDragEnterEvent, QFontMetrics
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -26,14 +26,17 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
-    FluentIcon,
     MaskDialogBase,
     PushButton,
     SimpleCardWidget,
     TransparentToolButton,
 )
+from qfluentwidgets import FluentIcon
+from app.plugins.sdk import caps_for
 
 from app.plugins.sdk import ElidedLabel as _ElidedLabel
+
+icons = caps_for("ui.icons", plugin="history-manager", surface="ui") or FluentIcon
 
 # ── 分页常量 ──
 _PAGE_SIZE = 30  # 每页显示的会话数（含当前会话）
@@ -173,6 +176,18 @@ def _matches_search(session: Dict, search_text: str, pinyin_cache: dict = None) 
     return False
 
 
+def _style_history_title(label, selected, size, family):
+    weight = "font-weight: bold;" if selected else ""
+    label.setStyleSheet(
+        f"color: {Colors.TEXT_PRIMARY}; font-size: {size}px; {weight} background: transparent; {family}"
+    )
+    # 同一字号的粗体与常规字体可能相差一个像素，选择状态切换时保持行高。
+    label.ensurePolished()
+    font = label.font()
+    font.setBold(not selected)
+    label.setMinimumHeight(max(label.fontMetrics().height(), QFontMetrics(font, label).height()))
+
+
 class _HistoryItemCard(QFrame):
     """历史会话条目（行式）：双行文本 + 右侧时间，hover 时时间换操作按钮"""
 
@@ -303,16 +318,7 @@ class _HistoryItemCard(QFrame):
 
     def _apply_title_style(self):
         """标题样式（当前会话加粗；构造与主题刷新共用）"""
-        if self._is_current:
-            self.title_label.setStyleSheet(
-                f"color: {Colors.TEXT_PRIMARY}; font-weight: bold; font-size: {self._font_size}px;"
-                f" background: transparent; {self._font_family}"
-            )
-        else:
-            self.title_label.setStyleSheet(
-                f"color: {Colors.TEXT_PRIMARY}; font-size: {self._font_size}px;"
-                f" background: transparent; {self._font_family}"
-            )
+        _style_history_title(self.title_label, self._is_current, self._font_size, self._font_family)
 
     def refresh_style(self):
         """主题切换后重刷行样式（颜色在构造时已固化为 f-string，需在此重建）"""
@@ -506,7 +512,7 @@ class _ArchivedItemCard(QFrame):
         btns_layout = QHBoxLayout(self._btns)
         btns_layout.setContentsMargins(0, 0, 0, 0)
         btns_layout.setSpacing(0)
-        self.delete_btn = TransparentToolButton(FluentIcon.DELETE, self._btns)
+        self.delete_btn = TransparentToolButton(icons.DELETE, self._btns)
         self.delete_btn.setToolTip("彻底删除")
         self.delete_btn.setFixedSize(22, 22)
         self.delete_btn.clicked.connect(lambda: self.permanentlyDeleted.emit(self._file_path))
@@ -661,8 +667,7 @@ class _TeamGroupCard(QFrame):
 
     def __init__(self, group: Dict, parent=None, is_current: bool = False):
         super().__init__(parent)
-        # 兼容两种来源：set_team_groups 老格式（run_id）/ 合并条目新格式（team_run_id）
-        self._run_id = group.get("run_id") or group.get("team_run_id") or ""
+        self._run_id = group.get("team_run_id") or ""
         self._members: List[Dict] = []
         self._members_visible = False
         self._last_time = group.get("last_time", "")
@@ -726,7 +731,7 @@ class _TeamGroupCard(QFrame):
         btns_layout = QHBoxLayout(self._btns)
         btns_layout.setContentsMargins(0, 0, 0, 0)
         btns_layout.setSpacing(0)
-        self.restore_btn = TransparentToolButton(FluentIcon.PLAY, self._btns)
+        self.restore_btn = TransparentToolButton(icons.PLAY, self._btns)
         self.restore_btn.setToolTip("恢复团队")
         self.restore_btn.setFixedSize(22, 22)
         self.restore_btn.clicked.connect(lambda: self.restoreRequested.emit(self._run_id))
@@ -771,16 +776,7 @@ class _TeamGroupCard(QFrame):
 
     def _apply_title_style(self):
         """标题样式（当前会话加粗；与普通会话行 _apply_title_style 同语义）"""
-        if self._is_current:
-            self.title_label.setStyleSheet(
-                f"color: {Colors.TEXT_PRIMARY}; font-weight: bold; font-size: {self._font_size}px;"
-                f" background: transparent; {self._font_family}"
-            )
-        else:
-            self.title_label.setStyleSheet(
-                f"color: {Colors.TEXT_PRIMARY}; font-size: {self._font_size}px;"
-                f" background: transparent; {self._font_family}"
-            )
+        _style_history_title(self.title_label, self._is_current, self._font_size, self._font_family)
 
     def set_current(self, is_current: bool) -> bool:
         """就地切换当前会话标识，返回是否发生实质变化"""
@@ -905,7 +901,7 @@ class _TeamGroupCard(QFrame):
 
     def update_group(self, group: Dict):
         """增量刷新团队合并条目（团队名/时间/成员·轮数标签/预览/成员列表）"""
-        self._run_id = group.get("run_id", self._run_id)
+        self._run_id = group.get("team_run_id", self._run_id)
         team_name = group.get("team_name") or "团队对话"
         self.title_label.setText(f"👥 {team_name}")
 
@@ -920,12 +916,8 @@ class _TeamGroupCard(QFrame):
         preview = group.get("preview", "") or ""
         self._ensure_preview_label(preview)
 
-        # 成员列表：展开区数据刷新
-        # 🛡️ 兼容旧格式（set_team_groups 传 run_id/agent_names，无 members）：
-        # 从 agent_names 兜底构造最小成员记录，保证展开区至少显示成员名
+        # 成员列表：展开区数据刷新（数据层 merge_team 条目恒带 members）
         members = group.get("members") or []
-        if not members:
-            members = [{"agent_name": a} for a in (group.get("agent_names") or []) if a]
         self._members = [dict(m) for m in members if isinstance(m, dict)]
         if self._members_visible:
             self._rebuild_member_rows()
@@ -995,11 +987,7 @@ class HistoryCard(QWidget):
         self._current_project: Optional[str] = None  # 当前过滤的项目
         self._search_filter: str = ""  # 搜索过滤文本
 
-        # === 团队对话分组（方案 A：按 run_id 分组的历史会话） ===
-        # 每项: {"run_id": str, "team_name": str, "agent_names": [str], "last_time": str}
-        # 由 main_widget 从 history_list 的团队字段组装后注入
-        self._team_groups: List[Dict] = []
-        # run_id → 团队分组卡片缓存（避免重复创建 widget）
+        # run_id → 团队合并条目卡片缓存（避免重复创建 widget）
         self._cached_team_cards: Dict[str, QWidget] = {}
 
         # === 分页控制 ===
@@ -1366,34 +1354,6 @@ class HistoryCard(QWidget):
             return
         self._update_display()
 
-    def set_team_groups(self, teams: List[Dict]):
-        """设置团队对话分组数据（方案 A）
-
-        # TODO: deprecated, remove with TestBuildTeamGroups
-        # M4 混排后无业务调用方（main_widget 改用 get_history_list(merge_team=True)
-        # 混排渲染），仅保留供旧测试引用。
-
-        Args:
-            teams: 按 run_id 分组的团队信息列表，每项:
-                {"run_id": str, "team_name": str, "agent_names": [str],
-                 "last_time": str, "session_count": int}
-            由 main_widget 从 history_list 的团队字段组装后传入。
-        """
-        self._team_groups = list(teams or [])
-        # 🛡️ 清理已不在新分组列表中的缓存 key：避免团队解散/分组消失后
-        # 旧卡片仍残留缓存，下次渲染时复用过期成员胶囊。
-        new_run_ids = {g.get("run_id", "") for g in self._team_groups}
-        stale_keys = [k for k in self._cached_team_cards if k not in new_run_ids]
-        for k in stale_keys:
-            card = self._cached_team_cards.pop(k, None)
-            if card is not None:
-                try:
-                    card.deleteLater()
-                except Exception:
-                    pass
-        if self._current_tab == "history":
-            self._update_display()
-
     def remove_session_card(self, session_id: str) -> bool:
         """手术式删除单个历史会话卡片，避免全量刷新。
 
@@ -1632,8 +1592,7 @@ class HistoryCard(QWidget):
                 group = item[1]
                 # 队列第 4 位 = 是否当前会话（渲染层判定，不写回源 dict）
                 is_current = item[3] if len(item) > 3 else False
-                # 兼容两种来源：set_team_groups 老格式（run_id）/ 合并条目新格式（team_run_id）
-                run_id = group.get("run_id") or group.get("team_run_id") or ""
+                run_id = group.get("team_run_id") or ""
                 card = self._cached_team_cards.get(run_id)
                 if card is None:
                     card = _TeamGroupCard(group, self, is_current=is_current)
@@ -1698,6 +1657,10 @@ class HistoryCard(QWidget):
             self._restore_scroll_if_pending()
             # 放开重建前钉住的内容最小高度（见 _capture_scroll_anchor）
             self._release_scroll_anchor()
+            # 兜底：页面尚未完成布局就渲染完（首屏 / 卡片刚插入停靠区）时，
+            # QScrollArea 已按当时的 viewport 高度结算过内容高度，此后布局最小
+            # 高度变大不会再触发结算 → 条目被等比压扁、滚动条 range=0。
+            self._ensure_content_fits()
             # ★ 记录本次已落地布局的「渲染形态」签名（历史页签专属；归档页签与
             #   搜索态无法走快路径 —— 前者每批都全量重建，后者依赖过滤器命中的
             #   条目集合本身变化）。下同形态的 set_history 即可就地只换高亮。
@@ -2227,6 +2190,54 @@ class HistoryCard(QWidget):
         content_widget.setMinimumHeight(height)
         self._scroll_anchor_widget = content_widget
 
+    def _ensure_content_fits(self) -> None:
+        """内容高度不足时撑开一拍（防「列表挤成一条条、滚轮无效」）
+
+        QScrollArea(widgetResizable) 只在自身被 resize / 收到布局请求时按
+        ``qSmartMinSize`` 结算一次内容尺寸。页面若在「未显示 / 尺寸未结算」
+        阶段完成分批渲染，那次结算把内容 widget 定在 viewport 高度；之后
+        条目入布局、最小高度涨到远大于 viewport，却不再有一次结算 —— 内容
+        停在 viewport 高，QVBoxLayout 只能把几十个条目等比压到十几像素，
+        滚动条 range 恒为 0（实测 content=826 / minimumSizeHint=1546 /
+        range=0..0，条目 45px → 19px）。
+
+        修法：把内容最小高度显式钉到布局最小高度一拍。setMinimumHeight 会
+        同步触发 widget resize → QScrollArea 重新结算，尺寸与 range 恢复；
+        下一拍放开临时 min（已结算的尺寸不会回缩）。内容本就够高时是空操作。
+        """
+        scroll_area = self._parent_scroll_area()
+        if scroll_area is None:
+            return
+        content_widget = scroll_area.widget()
+        layout = self.get_content_layout()
+        if content_widget is None or layout is None:
+            return
+        try:
+            need = max(layout.minimumSize().height(), content_widget.minimumSizeHint().height())
+            if need <= content_widget.height():
+                return
+            content_widget.setMinimumHeight(need)
+        except RuntimeError:
+            return  # 页面/内容已销毁
+        QTimer.singleShot(0, lambda: self._release_fit_floor(content_widget))
+
+    @staticmethod
+    def _release_fit_floor(content_widget) -> None:
+        """放开 ``_ensure_content_fits`` 临时钉住的最小高度"""
+        try:
+            content_widget.setMinimumHeight(0)
+        except RuntimeError:
+            pass
+
+    def showEvent(self, event):  # noqa: N802 (Qt 命名)
+        """页面显示后再兜一次内容高度校正
+
+        首屏渲染常在页面显示前完成，见 ``_ensure_content_fits``。延迟一拍：
+        showEvent 时滚动区尺寸尚未结算，立即量到的 viewport 还是旧值。
+        """
+        super().showEvent(event)
+        QTimer.singleShot(0, self._ensure_content_fits)
+
     def _release_scroll_anchor(self) -> None:
         """放开 ``_capture_scroll_anchor`` 钉住的最小高度（延迟一拍等布局落地）"""
         content_widget = self._scroll_anchor_widget
@@ -2450,7 +2461,7 @@ class ImportOptionDialog(MaskDialogBase):
         layout.addWidget(title_label)
 
         # 从文件导入
-        file_btn = QPushButton("📁  从文件导入", self.widget)
+        file_btn = QPushButton(get_icon("folder"), "从文件导入", self.widget)
         file_btn.setCursor(Qt.PointingHandCursor)
         file_btn.setFixedHeight(56)
         file_btn.setStyleSheet(f"""
@@ -2480,7 +2491,7 @@ class ImportOptionDialog(MaskDialogBase):
         layout.addWidget(file_hint)
 
         # 从URL导入
-        url_btn = QPushButton("🔗  从URL导入", self.widget)
+        url_btn = QPushButton(get_icon("link"), "从URL导入", self.widget)
         url_btn.setCursor(Qt.PointingHandCursor)
         url_btn.setFixedHeight(56)
         url_btn.setStyleSheet(f"""

@@ -168,6 +168,7 @@ class TestContentSentinel:
     """白屏自愈触发逻辑（读 page 的 _dom_text_len）"""
 
     def _arm(self, viewer):
+        viewer.isVisible = MagicMock(return_value=True)
         viewer._streaming = True
         viewer._is_js_ready = True
         viewer._markdown_text = "x" * 5000
@@ -182,6 +183,13 @@ class TestContentSentinel:
         assert viewer._schedule_render.called
         kwargs = viewer._schedule_render.call_args.kwargs or viewer._schedule_render.call_args[1]
         assert kwargs.get("immediate") is True
+
+    def test_hidden_blank_content_defers_full_render(self, viewer):
+        self._arm(viewer)
+        viewer.isVisible.return_value = False
+        viewer._content_sentinel_check()
+        assert viewer._render_deferred
+        viewer._schedule_render.assert_not_called()
 
     def test_cooldown_suppresses_repeat(self, viewer):
         self._arm(viewer)
@@ -229,8 +237,9 @@ class TestBlankContentCollapse:
 
     def test_css_collapses_blank_content_in_dock(self):
         t = self._core_text()
-        assert "body.streaming-dock.cp-blank #content-placeholder" in t, "坞态空正文折叠 CSS 缺失"
-        assert "display: none" in t.split("cp-blank #content-placeholder")[1][:200]
+        selector = 'body.streaming-dock.cp-blank:not(.dfx-grouped) #content-placeholder'
+        assert selector in t, '只有工具独立显示时才能隐藏空正文'
+        assert 'display: none' in t.split(selector)[1][:200]
 
     def test_report_height_maintains_blank_flag(self):
         from pathlib import Path

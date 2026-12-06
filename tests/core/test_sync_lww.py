@@ -133,6 +133,26 @@ def test_merge_local_provider_delete_propagates():
     assert set(cfg["LLM"]["SavedProviders"]) == {"p1"}
 
 
+def test_merge_local_provider_delete_with_base_does_not_resurrect():
+    """三方合并中本地删除条目后，远端未改的旧条目不得被回填。"""
+    base = {"LLM": {"SavedProviders": {"p1": {"n": 1}, "p2": {"n": 2}}}}
+    local = {"LLM": {"SavedProviders": {"p1": {"n": 1}}}}
+    remote = {"LLM": {"SavedProviders": {"p1": {"n": 1}, "p2": {"n": 2}}}}
+    le = {
+        "LLM.SavedProviders.p1": {"h": "a", "t": 3},
+        "LLM.SavedProviders.p2": {"h": "b", "t": 6, "d": True},
+    }
+    re_ = {
+        "LLM.SavedProviders.p1": {"h": "a", "t": 3},
+        "LLM.SavedProviders.p2": {"h": "b", "t": 3},
+    }
+
+    cfg, entries, _ = merge_config_lww(local, le, remote, re_, base_cfg=base)
+
+    assert set(cfg["LLM"]["SavedProviders"]) == {"p1"}
+    assert entries["LLM.SavedProviders.p2"]["d"] is True
+
+
 def test_merge_both_devices_add_providers():
     local = {"LLM": {"SavedProviders": {"p1": {"n": 1}, "l1": {"n": 9}}}}
     remote = {"LLM": {"SavedProviders": {"p1": {"n": 1}, "r1": {"n": 8}}}}

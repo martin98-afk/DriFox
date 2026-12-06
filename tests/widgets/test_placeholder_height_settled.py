@@ -179,6 +179,26 @@ def test_unload_batch_keeps_stale_height_batch(qapp):
     assert win._batch_cards[0] == [stale], "高度未落定的批次必须保留 UI"
     win._install_batch_placeholder.assert_not_called()
 
+def test_force_unload_unsettled_uses_estimated_placeholder_height(qapp):
+    """硬配额链 force 卸载未落定批次时，占位必须取估算高度而不是起步 40px。
+
+    回归用户可见现象：低配机渲染慢，起步 40px 的批次被配额强制卸载后，
+    占位只有 40px → 容器总高塌陷，卡片「缩成一条」数秒后才重建长回来。
+    """
+    win = _make_win()
+    stale = _card(applied=40, viewer_h=40)
+    stale.setFixedHeight(40)  # 模拟起步 40px 的未落定卡
+    win._batch_cards = [[stale]]
+    win._message_batch = [[{"role": "assistant", "content": "x" * 4000}]]
+    win._estimate_batch_height = lambda batch: 900
+
+    removed = win._unload_batch(0, force=True)
+
+    win._install_batch_placeholder.assert_called_once()
+    height_arg = win._install_batch_placeholder.call_args[0][1]
+    assert height_arg >= 900, f"占位高度必须用估算值撑住，实际 {height_arg}"
+    assert removed == 0, "占位安装成功 = 布局没丢高度，净移除高度应为 0"
+
 
 # ── 跳转落点收敛链 ──────────────────────────────────────────────────
 
@@ -190,6 +210,7 @@ class _JumpHarness:
     _resolve_jump_target_value = OpenAIChatToolWindow._resolve_jump_target_value
     _schedule_jump_settle = OpenAIChatToolWindow._schedule_jump_settle
     _jump_settle_step = OpenAIChatToolWindow._jump_settle_step
+    _extend_jump_scroll_lock = OpenAIChatToolWindow._extend_jump_scroll_lock
     _programmatic_scroll = OpenAIChatToolWindow._programmatic_scroll
     _sync_scroll_maximum = lambda self: self.chat_scroll_area.verticalScrollBar().maximum()  # noqa: E731
 
@@ -251,6 +272,47 @@ def test_jump_settle_stops_on_stable_geometry(monkeypatch):
 
     assert h._jump_target_card is None
     assert not fired, f"几何稳定后不应继续排拍，剩余 {len(fired)} 拍"
+
+
+def _estimate_harness(viewport_range):
+    import contextlib
+
+    win = _make_win()
+    stale = _card(applied=40, viewer_h=40)
+    stale.setFixedHeight(40)  # 模拟起步 40px 的未落定卡
+    win._batch_cards = [[stale]]
+    win._message_batch = [[{"role": "assistant", "content": "x" * 4000}]]
+    win._estimate_batch_height = lambda batch: 900
+    win._resolve_viewport_range = lambda: viewport_range
+    win._programmatic_scroll = lambda: contextlib.nullcontext()
+    bar = MagicMock()
+    bar.value.return_value = 100
+    win.chat_scroll_area = MagicMock()
+    win.chat_scroll_area.verticalScrollBar.return_value = bar
+    return win, bar
+
+
+def test_estimated_placeholder_compensates_above_batch(monkeypatch):
+    """估算占位抬高视口上方批次时，value 同步补偿（下方内容不下移）。"""
+    monkeypatch.setattr("app.main_widget.delete_widgets_from_layout", lambda *a, **k: 0)
+    win, bar = _estimate_harness((2, 3))  # 批次 0 在视口上方
+
+    removed = win._unload_batch(0, force=True)
+
+    assert removed == 0
+    assert bar.setValue.call_args is not None
+    assert bar.setValue.call_args[0][0] == 100 + (900 - 40)
+
+
+def test_estimated_placeholder_does_not_shift_below_batch(monkeypatch):
+    """批次在视口内/下方时不补偿：留高不影响当前阅读。"""
+    monkeypatch.setattr("app.main_widget.delete_widgets_from_layout", lambda *a, **k: 0)
+    win, bar = _estimate_harness((0, 1))
+
+    removed = win._unload_batch(0, force=True)
+
+    assert removed == 0
+    bar.setValue.assert_not_called()
 
 
 def test_jump_settle_aborts_when_card_destroyed(monkeypatch):

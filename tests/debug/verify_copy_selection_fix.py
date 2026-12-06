@@ -69,7 +69,7 @@ def _copy_via_menu(host: _Host, slot_name: str) -> str:
 
 
 def main() -> int:
-    app = QApplication.instance() or QApplication(sys.argv)
+    app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
     src = open(_SRC, encoding="utf-8").read()
     assert "lambda checked=False: self._copy_to_clipboard(copy_selection=True)" in src, "源码未落地修复"

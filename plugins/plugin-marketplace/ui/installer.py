@@ -37,6 +37,15 @@ from .deps_installer import DepsInstaller
 from .proxy import get_proxy_config
 
 
+def plugin_control():
+    from app.plugins.sdk import caps_for
+
+    control = caps_for("plugin.control", plugin="plugin-marketplace", surface="ui")
+    if control is None:
+        raise RuntimeError("插件市场缺少 plugin.control 能力")
+    return control()
+
+
 # ── 下载量统计上报 ──────────────────────────────────────────
 # 安装/更新成功后向计数服务上报 +1（尽力而为，失败不影响安装结果）。
 # 计数服务与 key 命名必须与市场端 tools/downloads_stats.py 保持一致：
@@ -550,9 +559,13 @@ class PluginInstaller:
                 logger.warning(f"[Installer] PluginManager 中不存在插件，无法{'启用' if enabled else '禁用'}: {name}")
                 return False
             if enabled:
-                pm.enable_plugin(name)
+                # [双通道拆除] load_components=False：worker 只写配置；组件加载与
+                # plugin_changed 由主线程补载链（cards._on_manage_done → 全组件
+                # 口径）完成。原 worker 完整加载 + 主线程补载 = UI 组件被完整
+                # exec 两轮。
+                pm.enable_plugin(name, load_components=False)
             else:
-                pm.disable_plugin(name)
+                pm.disable_plugin(name, load_components=False)
             self.invalidate_installed_cache()
             logger.info(f"[Installer] {'Enabled' if enabled else 'Disabled'} builtin plugin {name} (settings)")
             return True
@@ -1398,9 +1411,7 @@ class PluginInstaller:
         复活 → 事件风暴。此为迁移遗留缺陷。
         """
         try:
-            from app.core.services.plugin_host_service import suppress_plugin_watcher
-
-            suppress_plugin_watcher(duration)
+            plugin_control()["suppress_watcher"](duration)
         except Exception as e:
             logger.debug(f"[Installer] 无法抑制 backend watcher（不影响安装）: {e}")
 
@@ -1425,24 +1436,13 @@ class PluginInstaller:
                 None 时由 backend 按插件注册表状态自动推断
         """
         try:
-            from app.core.services.plugin_host_service import resume_plugin_watcher
-
-            resume_plugin_watcher()
+            plugin_control()["resume_watcher"]()
         except Exception:
             return
         if not reload:
             return
         try:
-            from app.core.services.plugin_host_service import PluginHostService, run_on_main_thread
-
-            svc = PluginHostService.get_instance()
-            # 必须在主线程执行重载（会操作 QWidget / 卡片注册表）。
-            # 不能用 QTimer.singleShot：自动更新跑在纯 threading.Thread 里，
-            # 没有 Qt 事件循环，singleShot 既不抛也不触发，投递静默丢失
-            # （2026-10-29 实测：voice-reply 自动更新后 UI 从未重载）。
-            if not run_on_main_thread(
-                lambda: svc.reload_plugin_targeted(plugin_name, action=action)
-            ):
+            if not plugin_control()["reload"](plugin_name, action=action, wait=False):
                 logger.warning(
                     f"[Installer] 主线程投递重载失败({plugin_name})，插件 UI 需重启或重新启停后恢复"
                 )
@@ -1789,23 +1789,9 @@ class PluginInstaller:
                 避免随后 rmtree 时 deps 的 .pyd/.dll 仍被占用）
         """
         try:
-            from app.gateway.manager import get_platform_manager
-
-            pm = get_platform_manager()
-            if pm is not None:
-                pm.stop_plugin_platforms(name, wait=wait)
+            plugin_control()["stop_gateways"](name, wait=wait)
         except Exception as e:
             logger.warning(f"[Installer] 停止 gateway 平台({name})失败: {e}")
-        # registry 中的 def 持有 adapter_factory（插件模块函数引用），不摘除
-        # 则模块链（→ SDK → Crypto）无法 GC，deps 的 .pyd 句柄不释放。
-        try:
-            from app.plugins.registries.gateway_platform_registry import (
-                GatewayPlatformRegistry,
-            )
-
-            GatewayPlatformRegistry.get_instance().unregister_source(f"plugin:{name}")
-        except Exception as e:
-            logger.debug(f"[Installer] unregister gateway source({name})失败（忽略）: {e}")
 
     def uninstall(self, name: str) -> bool:
         """卸载插件（删除本地目录）"""

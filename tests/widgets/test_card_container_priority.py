@@ -379,16 +379,14 @@ class TestChatScrollAreaMinWidth:
                         return ast.get_source_segment(src, m)
         raise AssertionError("未找到 OpenAIChatToolWindow.resizeEvent")
 
-    def test_initial_min_width_320(self):
-        """chat_scroll_area 初始最小宽与卡片渲染下限 320 对齐"""
-        assert "self.chat_scroll_area.setMinimumWidth(320)" in self._main_widget_src()
+    def test_initial_min_width_1px(self):
+        """chat_scroll_area 初始最小尺寸 1px：宽度随窗格收缩，不再保 320"""
+        src = self._main_widget_src()
+        assert "self.chat_scroll_area.setMinimumSize(1, 1)" in src
 
-    def test_resize_event_fallback(self):
-        """Tab 模式下按窗口总宽 - dock 最小需求让位；无 dock 按自身可用宽"""
+    def test_resize_event_keeps_1px_floor(self):
+        """缩放时对话区下限恒为 1px，不再按 dock 空间在 320/0 间切换"""
         body = self._resize_event_src()
-        # Tab 模式：dock splitter 存在时按窗口总宽与 dock min 需求判断
-        assert 'findChild(QSplitter, "dockSplitter")' in body
-        assert "win_w - dock_min < 320" in body
-        # 无 dock（多窗口模式）：按自身可用宽 <320 让位
-        assert "self.width() < 320" in body
-        assert "setMinimumWidth(target_min_w)" in body
+        assert "setMinimumSize(1, 1)" in body
+        assert "findChild(QSplitter, \"dockSplitter\")" not in body
+        assert "target_min_w" not in body

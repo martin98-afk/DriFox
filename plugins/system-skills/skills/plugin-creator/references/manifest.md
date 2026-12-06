@@ -52,12 +52,16 @@ python tools/validate_plugins.py
 | `license` | string | 无强制默认 | SPDX 标识符（现有用户插件 GPL-3.0-or-later 与 MIT 均有） |
 | `type` | enum | `"user"` | `"user"`（用户插件）\| `"system"`（系统级，需签名） |
 | `keywords` | string[] | 无 | 检索关键词 |
+| `display_name` | object | 无 | 语言码 → 展示名，如 `{"zh": "上下文洞察"}`。市场卡片名称取它，缺了英文 slug 直接顶到用户面前 |
+| `platforms` | string[] | 无 | 平台白名单 `"windows"` / `"linux"` / `"darwin"`。**不声明 = 全平台**；声明后不匹配的平台装不上（市场置灰 + 加载期拒载） |
+| `min_host_version` | string | 无 | 宿主最低版本（SemVer）。**不声明 = 恒兼容**；声明后低于该版本的宿主市场置灰、加载拒载 |
 | `drifox` | object | 无 | DriFox 兼容性声明 |
 | `dependencies` | object | 无 | 插件间依赖 + 第三方 pip 依赖声明（见下节） |
 | `icon` | object | 无 | `{"light": "icon.svg", "dark": "icon_dark.svg"}` |
 | `config_schema` | object | 无 | E1 配置契约，见下节 |
 | `api_version` | int | `1` | 插件 API 契约版本。`>= 2` 时 `capabilities` 缺失按空清单处理（从严） |
 | `capabilities` | string[] | 无 | 能力池声明，见下节 |
+| `module_prefixes` | string[] | 无（默认用目录名） | 热重载/卸载时要摘除的模块前缀。插件自己往 `sys.modules` 塞过与目录名不同名的一级包时才需声明 |
 
 ### `components` 子字段
 
@@ -73,11 +77,24 @@ python tools/validate_plugins.py
   "ui": true,
   "tools": true,
   "providers": true,
-  "team_templates": true
+  "team_templates": true,
+  "model_adapters": true,
+  "hook_policies": true,
+  "loop_policies": true,
+  "engines": true,
+  "storages": true,
+  "serializers": true,
+  "gateways": true,
+  "transports": true,
+  "stream_sinks": true,
+  "context_tiers": true,
+  "budget_resolvers": true
 }
 ```
 
-每个 `true` 的 flag 必须有对应目录/文件（否则 `validate_plugins.py` 报错）。
+全部 22 个 flag。每个 `true` 的 flag 必须有对应目录/文件（否则 `validate_plugins.py` 报错）。
+
+`context_tiers` 与 `budget_resolvers` 对应的目录是 `context_tiers/` 和 `budget_resolvers/`，由 `ContextPolicyRegistry` 消费（`register_tier` / `register_budget_resolver`），不走 `ui/`。
 
 ### `drifox` 兼容性
 
@@ -88,6 +105,33 @@ python tools/validate_plugins.py
   "events": ["SessionStart", "PostToolUse"]
 }
 ```
+
+> `drifox.min_version` 是历史字段：宿主**不读**它，真正生效的是下面的 `min_host_version`。新插件别写 `drifox` 块。
+
+### `min_host_version` 该写多少
+
+判据是「**这个插件用到的最晚引入的那条宿主能力，从哪个版本开始有**」，不是「我开发时的宿主版本」，也不是「随手填个保守值」。填高了白丢用户，填低了装完静默缺能力。
+
+定位步骤（在 DriFox 主仓库执行）：
+
+```bash
+# 1. 对每条声明的能力，找它进入源码的提交
+git log -S'"session.history"' --oneline -- app/plugins/capabilities | tail -1
+
+# 2. 把提交锚到版本号（锚点可能是 -beta）
+git describe --tags <commit> --always
+
+# 3. 用 CHANGELOG 的人工描述交叉验证
+awk 'NR<=<行号> && /^## /{h=$0} END{print h}' CHANGELOG.md
+```
+
+取所有能力的**上界**：一条 0.6.13 才有、另一条 0.6.9 就有，写 `0.6.13`。可复查口径：`session.history` 自 v0.6.13 起，`ui.card.hide` 自 v0.6.9 起，`api_version: 2` 契约自 v0.6.10 起。
+
+`api_version: 2` 的插件几乎都有下限，漏写 `min_host_version` 会让老宿主装上注定静默缺能力的插件。
+
+### `platforms` 与 pip 平台键是两套
+
+`platforms` 是**插件整体**能不能装（声明 darwin-only 会让 Windows 用户看不到它）；`dependencies.pip` 里的 `win32`/`linux`/`darwin` 是**依赖按平台分发**。两者独立，声明了 `platforms: ["darwin"]` 就不必再写其他平台的 pip 依赖。
 
 ### `dependencies` 依赖
 
@@ -120,6 +164,34 @@ python tools/validate_plugins.py
 
 **分发约定（2026-11 起）**：插件仓库里不放 `deps/` 目录，只声明 manifest。市场 CI 打包时按 `dependencies.pip` 从 PyPI 现场构建，把依赖打进按平台分发的单插件 tarball（GitHub Release 直链 + sha256），安装端优先走 tarball 通道。本地开发要把依赖装进插件 `deps/<platform>/` 自测可以，但不要提交进市场 PR。
 
+**运行环境二进制走另一条通道（`deps.prepare`）**：pip 通道只能装 Python 包；
+若要分发可执行文件（解释器、命令行工具、动态库闭包，如随包 git / Python），
+在 manifest 里按平台声明准备脚本：
+
+```json
+"deps": {
+  "prepare": {
+    "win32":  { "script": "opsprep/win_minigit.py" },
+    "linux":  { "script": "opsprep/unix_system.py" },
+    "darwin": { "script": "opsprep/unix_system.py" }
+  }
+}
+```
+
+CI 会以 `--platform <plat> --dest <plugin>/deps/<plat> [--check]` 调用脚本，
+产物同样不入库。运行期由插件自己的 `tools/*.py` 在 `register()` 里把该目录
+注入 `os.environ["PATH"]`，宿主子进程自动继承。
+
+三条硬约定：系统已有该运行时不覆盖；只有系统完全没有时才前置，仅缺配套工具
+（如已有 python 但没 uv）必须追加到末尾；注入要幂等（热重载会重复调用）。
+
+Windows 准备脚本三个坑：stdout 是 cp1252（入口必须 reconfigure utf-8）、
+workflow 默认 PowerShell 不认反斜杠续行、`api-ms-win-*`/`ext-ms-win-*` 是
+API Set 虚拟名须当系统库排除。
+
+完整约定与故障定位见 drifox-plugins 仓库 `docs/runtime-plugins.md`；
+参考实现 `plugins/git-runtime/`、`plugins/python-runtime/`。
+
 ---
 
 ## 能力声明（capabilities + api_version）
@@ -133,7 +205,7 @@ python tools/validate_plugins.py
 }
 ```
 
-**宿主门槛硬闸**：manifest 声明值高于 `app/plugins/version_gate.py` 的 `HOST_PLUGIN_API_VERSION`（当前 **2**）→ 整个插件拒载（load_blocked，工具/UI/hooks 全不加载），日志一行 `[VersionGate] 插件 'x' api_version=N 高于宿主支持的 M，拒载`。回归守卫 `tests/core/test_api_version_contract.py` 扫全仓 manifest，声明超标即测试失败。宿主升版前别抢先声明更高值。
+**宿主门槛硬闸**：manifest 的 `api_version` 高于宿主支持的 **`HOST_PLUGIN_API_VERSION`（当前 2）** → 整个插件拒载（load_blocked，工具/UI/hooks 全不加载），日志一行 `[VersionGate] 插件 'x' api_version=N 高于宿主支持的 M，拒载`。宿主升版前别抢先声明更高值——你无法从装机环境提前得知新值，只能等发行说明。
 
 裁剪规则：
 
@@ -161,8 +233,13 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 
 ### 能力目录全集
 
-唯一真相是主程序 `app/plugins/capabilities/catalog.py`（`CATALOG`）。快照
-（新增能力以主程序为准，本表可能滞后）：
+唯一真相是能力目录 `CATALOG`（`from app.plugins.capabilities.catalog import CATALOG` 可读）。快照
+（2026-12-05 对齐 101 条；新增能力以主程序为准）：
+
+> **能替代直连的三条优先用**：读自己的配置走 `plugin.config.read`（别 import
+> `PluginConfigStore`）、要一段模型输出走 `model.complete`（别自建 openai
+> client）、发 HTTP 走 `net.http`（别自己拉 httpx）。直连宿主内部模块的插件
+> 会在宿主重构时静默碎掉，且不进能力审计。
 
 | 能力 ID | 说明 | surfaces |
 |---|---|---|
@@ -170,12 +247,16 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `model.schema` | 指定 agent 视角的工具 schema | ui, tool |
 | `model.config` | **完整模型配置（含已解密明文 API key）** | ui, tool |
 | `model.config_for` / `model.set` | 按 query 解析可执行配置（含明文 key）/ 设置窗口服务商与模型（只改窗口实例态，`window_id` 可定向） | ui, tool / **ui** |
+| `model.complete` | 用当前/指定模型做**一次性补全**（不带工具与历史上下文，消耗 token），返回完整文本；`prompt` 可为纯文本或 content blocks 列表（多模态看图）；请求头由宿主统一组装 | ui, tool |
 | `provider.list` / `model.enumerate` | 服务商清单（**不含密钥与 URL**）/ 服务商可选模型列表（含视觉/思考标记） | ui, tool |
 | `session.read` / `session.write` | 会话读写（write 写库 + 刷 UI + 发事件；两者 `window_id` 可定向到指定窗口） | ui, tool |
 | `session.list` | 窗口内存会话列表（`host.session_manager.sessions`） | ui |
 | `session.history` / `session.history.write` | **持久化**历史会话只读面 / 改写（置顶·移动·归档·恢复·删除·导入） | ui |
 | `session.manage` / `session.invalidate` | 切换·新建当前会话 / 失效 system_prompt 缓存 | ui |
 | `session.interrupt` / `session.new` / `session.send` | 停流 / 新建会话 / 发消息驱动一轮对话（均入队语义；send 支持 mode=queue/skip/hook、ephemeral、`window_id` 定向） | ui, tool |
+| `session.persist` | 把会话快照落库，不依赖窗口（headless 会话用） | ui |
+| `session.title.commit` | 带守卫地提交会话标题（落库 + 首存团队元数据 + 跨窗口 UI 刷新） | ui |
+| `session.focus` | 激活指定窗口并切换到指定 `session_id` | ui |
 | `input.read` | 输入框文本与附件列表 | **ui** |
 | `input.write` | 写入输入框文本 | **ui** |
 | `agent.read` | agent 列表/提示词/管理器 | ui, tool |
@@ -186,20 +267,33 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `branch.refresh` | 失效分支检测缓存并刷新标题栏分支标签 | ui |
 | `theme.read` | 主题 id/名称/配色/字体/字号 | ui |
 | `tool.read` / `tool.execute` | 工具元信息 / 执行任意工具 | ui, tool |
+| `tool.register` / `tool.unregister` | **运行时**注册/注销插件工具（`source` 强制 `plugin:<name>`、`danger` 必填；卸载/重载时宿主按 source 兜底清理） | ui, tool |
 | `tool.inject` | 向 LLM 注入工具（改变模型可见行为） | **ui** |
+| `file.open` | 打开本地文件：注册接管项（priority 链）或把路径交接管链，无人接管降级系统程序。`value_style=value` | ui |
+| `ui.icons` | 主题图标集（Fluent 图标接口） | ui |
+| `ui.widgets.edge_navigator` | 在插件视口创建带预览和书签的刻度导航控件 | ui |
 | `engine.session` / `engine.stack` | 创建引擎会话（消耗 token）/ 执行栈工厂 | ui |
+| `engine.session.resume` | 按 session_id 恢复已有会话的对话引擎（IM 等 headless 会话续用） | ui |
 | `platform.send` / `platform.read` | 通讯平台收发 | ui |
+| `platform.control` | 启停 IM 网关服务或单个平台连接（含重连、启用状态切换） | ui |
 | `mcp.call` / `mcp.register` / `lsp.query` | MCP 调用 / 注册进程内 MCP server（gateway，接入方式见 components/mcp.md）/ LSP 查询 | tool / **ui** |
 | `net.upload` / `net.download` / `net.avatar` | Gitee 上传 / 下载文件到本地路径 / 账户头像（avatar 须后台线程） | tool / ui, tool / **ui** |
+| `net.http` | 通用 HTTP(S) 请求（数据外发）：宿主统一超时 / 重定向 / 系统证书链，仅 `http(s)`，响应体限 10MB；自带代理或镜像重试的请求不要用它 | ui, tool |
 | `ui.notify` `ui.card.show` `ui.card.hide` | 弹 InfoBar / 显示浮动卡 / 隐藏浮动卡 | ui |
 | `ui.artifacts.show` | 向消息卡片成果栏推成果条目（image/video/html/text/file）；工具侧常规通道是 `ToolResult.artifacts` 免声明字段 | ui, tool |
 | `ui.exclusive` `ui.dialog` `ui.events` | 独占 UI 模式 / 文件与确认对话框 / UI 事件总线；`ui.events` 含全局对话报错 `conversation_error` 事件（payload: window_id/session_id/provider/model/message/error_type/timestamp），全局监听插件用它收所有窗口的事件 | ui |
+| `conversation.activity` | 跨窗口对话活动通知栈，提供 `subscribe(callback)` 与 `snapshot(limit)`，事件包含流、工具、提问、授权、完成、错误和会话切换 | ui |
+| `permission.control` | 读取并提交指定窗口当前工具授权决定 | ui |
 | `question.control` | 提问卡控制：订阅提问生命周期 / 读当前题目与已答 / 驱动倒计时 / 代用户提交答案 | ui |
 | `stream.subscribe` | 订阅对话流事件（工具/流/错误/上下文/会话切换） | ui |
 | `stream.errors` | 订阅**宿主窗口**对话报错（结构化：window_id/服务商/模型/error_type）；全局监听全部窗口走 `ui.events` 的 `conversation_error` | ui |
 | `window.active` `window.current` `window.host` | 活跃窗口 / 窗口语义快照 / 宿主顶层窗口 | ui |
 | `window.list` `window.events` `window.workbench` | 窗口 id 集 / tab 切换事件 / 右侧工作台页 | ui |
+| `window.focus_main` | 恢复主程序窗口并请求前台焦点 | ui |
 | `plugin.read` / `plugin.control` | 已安装插件列表 / 重载启停其他插件 | ui |
+| `plugin.reload_components` | 插件启停后的全组件补载/补卸载（含 plugin_changed 广播，宿主侧封装） | ui |
+| `plugin.config.read` / `plugin.config.write` | 读写**本插件自己**的配置项（取值链 env → 存储值 → schema 默认由宿主实现；write 仅 `config_schema` 已声明字段） | ui, tool |
+| `plugin.deps` | 查询本插件依赖安装状态（缺失清单 / 环境问题）；装依赖仍由市场流程负责 | ui, tool |
 | `command.read` / `command.reload` | 命令列表 / 命令热重载 | ui |
 | `sync.register` | 注册本地目录进入云同步监控（目录内容打包备份到云端，数据外发） | ui |
 | `team.read` / `team.send` | 团队成员与运行状态 / 派发任务邮件（send 仅 tool） | ui, tool / **tool** |
@@ -207,7 +301,11 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `team.session` | 团队历史会话恢复 / 归档 / 进入成员会话（跨窗口开标签页） | ui |
 | `cache.purge` | 清理主程序进程内 LRU 缓存 | ui |
 | `process.start` | 启动后台进程（argv 数组、无 shell，独立于宿主生命周期） | ui, tool |
+| `process.policy` | 按宿主策略准备命令、沙箱和进程配额。`value_style=value` | ui, tool |
+| `app.restart` | 重启宿主程序（拉起新进程并退出当前实例；**销毁性，会丢弃未保存的界面状态**） | ui |
+| `task.background` | 宿主线程池跑插件后台任务，返回句柄（`cancelled()` / `progress()` / `cancel()`）；`on_done` / `on_error` 由宿主派回主线程 | ui, tool |
 | `storage.data_dir` / `storage.db` | 插件数据根目录 / 通用数据库执行（受限代理：表名须 `plugin_<name>_` 前缀，禁 ATTACH/PRAGMA） | ui, tool |
+| `secret.read` / `secret.write` | 本插件凭据读写（系统密钥库；account 自动带 `plugin:<name>:` 前缀，跨插件不可读；write 传空串 = 删除，密钥库不可用时返回空/False，不落明文盘） | ui, tool |
 | `config.read` / `config.write` | 按 key 读写主程序配置项（**不含密钥**，密钥走 `model.config`；write 仅已声明项） | ui |
 | `host.raw` | 裸 `main_widget` / `backend` 对象引用（逃生舱） | ui |
 | `plugin.log` / `state.kv` | 带前缀的 logger / 窗口级 KV（**恒放行，无需声明**） | - |
@@ -234,13 +332,18 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 失败（如 `theme.read` 报 `'NoneType' object has no attribute ...`）。取到
 `None` 要有兜底，不能假设一定可用。
 
-能力清单（含 `config.read`：按 key 读主程序非敏感配置，密钥类字段拒读回落 default）、SDK 稳定性分级契约（`app/plugins/sdk.py` 是唯一稳定契约面，符号分 stable / provisional 两级；越界 import 自检 `python tools/check_sdk_imports.py`）、新增能力的四步流程见 [docs/plugins/capabilities.md](../../../../../docs/plugins/capabilities.md)。
+能力清单（含 `config.read`：按 key 读主程序非敏感配置，密钥类字段拒读回落 default）、SDK 稳定性分级契约（`app.plugins.sdk` 是唯一稳定契约面，符号分 stable / provisional 两级；越界 import 自检 `python tools/check_sdk_imports.py`）、新增能力的四步流程见 [docs/plugins/capabilities.md](../../../../../docs/plugins/capabilities.md)。
 
 ---
 
 ## E1 配置契约（config_schema）
 
 在 manifest 里声明 `config_schema`，主程序自动在「设置 → 插件」的插件详情页渲染配置表单；用户保存后值写入 `PluginConfigStore`，插件代码随时读取。没声明 `config_schema` 的插件同样会出现在插件列表里，可以在详情页查看权限与关于信息。
+
+> 读值一律走能力 `plugin.config.read`（`caps_for("plugin.config.read")` 或
+> `ctx["capabilities"]["plugin.config.read"]`）：env → 存储值 → schema 默认
+> 三级链由宿主实现，插件不 import `PluginConfigStore`。工具执行时读配置同样
+> 可用（该能力 ui / tool 两面都开）。
 
 ### 结构
 
@@ -275,7 +378,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | type | 控件 | default 示例 |
 |------|------|-------------|
 | `text` | 单行文本 | `"wss://example.com/ws"` |
-| `password` | 密文输入（不明文回显） | `""` |
+| `password` | 密文输入（不明文回显）。**值不落 `config.json`**：存储层自动写系统密钥库（macOS Keychain / Windows 凭据管理器），读取时也自动从密钥库取；密钥库不可用的平台回退明文 | `""` |
 | `bool` | 开关 | `false` |
 | `select` | 下拉选择，配 `options` | `"auto"` |
 | `number` | 数字输入（别名 `int`/`integer` 自动归一为 `number`） | `30` |

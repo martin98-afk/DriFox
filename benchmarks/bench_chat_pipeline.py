@@ -31,7 +31,7 @@ import tracemalloc  # noqa: E402
 def run(rounds: int, chunks: int, render: bool = True) -> dict:
     tmp = bc.setup_isolation("chatpipe")
 
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QCoreApplication, QEvent, Qt
     from PySide6.QtWidgets import QApplication
 
     # WebEngine 约束：必须在 QApplication 创建前导入（bench_startup 同款）
@@ -117,6 +117,10 @@ def run(rounds: int, chunks: int, render: bool = True) -> dict:
         session = None
         backend.delete_session(len(backend.get_all_sessions()) - 1)
         backend.session_store.delete_session(sid)
+        # 口径修正：deleteLater 只能被 exec_() 同层事件循环消费，本脚本手动泵
+        # processEvents 不处理 DeferredDelete；不冲刷则卡片树（含 WebEngine page）
+        # 全滞留到进程结束，累计析构时稳定撞 0xC0000005（实测 30 轮必崩）。
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
         if (i + 1) % 5 == 0 or i == 0:
             bc.spin_qt_events(app, 200)
@@ -180,9 +184,16 @@ def run(rounds: int, chunks: int, render: bool = True) -> dict:
 
 
 if __name__ == "__main__":
+    bc.warn_if_drifox_running("chat_pipeline")
     ap = argparse.ArgumentParser()
     ap.add_argument("--rounds", type=int, default=30)
     ap.add_argument("--chunks", type=int, default=40)
     ap.add_argument("--no-render", action="store_true", help="对照组：只建 MessageCard 不走 CodeWebViewer 渲染管线")
+    ap.add_argument("--tag", default=None, help="[Y2] 结果文件可选举名；未传自动加时间戳后缀")
     args = ap.parse_args()
+    bc.set_result_tag(args.tag)
+    if args.rounds < 10:
+        # [Y3] 采样节奏 (i+1)%5==0 or i==0：rounds<10 时只有 1-2 个采样点，
+        # 线性回归斜率/R² 统计不可信
+        print("[WARN] rounds<10：采样点不足，斜率/R² 统计不可信，仅验证跑通", flush=True)
     run(args.rounds, args.chunks, render=not args.no_render)

@@ -130,11 +130,17 @@ def _resolve_main_repo(tool_ctx: dict, path: str = "") -> Tuple[Optional[str], s
 
 
 def _invalidate_info_cache(repo_root: str) -> None:
-    """清掉指向该仓库的 get_repo_info/detect_git 缓存（value.root 匹配，跨 path key）"""
-    for key, entry in list(GitWorktreeDetector._info_cache.items()):
-        info = entry[0] if entry else None
-        if info is not None and getattr(info, "root", None) == repo_root:
-            GitWorktreeDetector._info_cache.pop(key, None)
+    """清掉 get_repo_info/detect_git 等缓存（worktree 增删后必须调用）
+
+    `_info_cache` 用**全清**：键是 `(path, with_counts)` 元组，按 `info.root ==
+    repo_root` 精确匹配会漏两类条目——
+    1. 会话在子工作树里时，以子工作树路径为键探测得到的 `info.root` 是子工作树
+       自身（不是主仓库根），主仓库增删工作树后这条缓存不会失效；
+    2. None 哨兵条目没有 root 属性。
+    漏清的后果是 `get_repo_info` 在 30s TTL 内直接返回旧列表，新建的工作树
+    刷不出来。缓存条目数等于被探测过的路径数（个位数），全清代价可忽略。
+    """
+    GitWorktreeDetector._info_cache.clear()
     for key in list(GitWorktreeDetector._detect_cache):
         if os.path.abspath(key) == os.path.abspath(repo_root):
             GitWorktreeDetector._detect_cache.pop(key, None)
@@ -143,6 +149,11 @@ def _invalidate_info_cache(repo_root: str) -> None:
     # 全清后 30s 内自然重建）
     GitWorktreeDetector._worktrees_cache.clear()
     GitWorktreeDetector._branch_cache.clear()
+    # ⚠️ 必须清 is_worktree 缓存：它已改用 `_DETECT_CACHE_TTL`（300s），
+    # 若不清，删除 worktree 后 5 分钟内该路径仍被判为 worktree → 会话的
+    # `worktree_path` 落库错误（写进已删除的目录）。
+    # 缓存条目数等于被探测过的路径数（实践中个位数），全清代价可忽略。
+    GitWorktreeDetector._is_worktree_cache.clear()
 
 
 def _load_get_bridge():
@@ -241,20 +252,33 @@ def _merge_preview(repo_root: str, branch: str) -> str:
 
 
 def _action_list(tool_ctx: dict, kwargs: dict) -> ToolResult:
-    repo_root, err = _resolve_main_repo(tool_ctx or {})
+    # path 兜底：会话 cwd 可能指向已删除的工作树（remove 后未切回），此时
+    # ctx.workdir 无效，工作树功能仍应由显式 path 可用。
+    base = str(kwargs.get("path") or "").strip()
+    repo_root, err = _resolve_main_repo(tool_ctx or {}, path=base)
     if err or repo_root is None:
         return ToolResult(False, error=err or "无法定位主仓库")
     info = GitWorktreeDetector.get_repo_info(repo_root)
     if info is None or not info.worktrees:
         return ToolResult(False, error=f"获取仓库信息失败: {repo_root}")
 
+    # 「当前会话」取最长前缀匹配：worktree 建在主仓库 .worktrees/ 下，
+    # 用 startswith(wt.path) 会同时命中主仓库，把 worktree 里的 cwd 误标到主仓库上。
     current_workdir = _norm((tool_ctx or {}).get("workdir") or "")
+    current_wt = None
+    if current_workdir:
+        longest = -1
+        for wt in info.worktrees:
+            p = _norm(wt.path)
+            if (current_workdir == p or current_workdir.startswith(p + os.sep)) and len(p) > longest:
+                longest = len(p)
+                current_wt = wt
     lines = []
     for wt in info.worktrees:
         tags = []
         if wt.is_main:
             tags.append("主仓库")
-        if current_workdir and current_workdir.startswith(_norm(wt.path)):
+        if current_wt is wt:
             tags.append("当前会话")
         desc = "" if wt.is_main else _read_worktree_description(wt.path)
         if desc:
@@ -477,6 +501,9 @@ def _action_merge(tool_ctx: dict, kwargs: dict) -> ToolResult:
     status = _run_git(["diff", "--name-only", "--diff-filter=U"], repo_root, timeout=10)
     conflict_files = [ln for ln in (status.stdout or "").splitlines() if ln.strip()]
     if not conflict_files:
+        # merge 失败也可能已改动索引/工作树（如自动合并了部分文件后中断、
+        # 或本地更改挡路时 MERGE_HEAD 已写入），缓存必须失效再返回。
+        _invalidate_info_cache(repo_root)
         return ToolResult(False, error=r.stderr.strip() or r.stdout.strip() or f"git merge 失败 (rc={r.returncode})")
 
     # 冲突：保留现场（不 abort），返回冲突文件与冲突块内容，由模型继续解决
@@ -565,16 +592,13 @@ _WORKTREE_MANAGE_SCHEMA = {
         "name": "manage_worktree",
         "description": (
             "项目 git 工作树管理(action 分发)。"
-            "list=列全部工作树(路径/分支/领先落后/说明/merge-tree 冲突预判，标注主仓库、当前会话与 AI 创建)。"
-            "create=建工作树(必填 description 一句话说明用途，会显示在工作树页供用户辨认)："
-            "默认基于 HEAD 新建分支 branch_name，已存在则直接挂载(base_branch 被忽略)；目录在主仓库 .worktrees/(dir_name 缺省用分支名，/ 转 -)。"
-            "建完自动把会话工作目录切过去。"
-            "remove=删工作树(remove→prune→删分支，keep_branch=true 留分支)；有未提交改动默认拒绝(force=true 强删)；"
-            "不能删主仓库与当前会话所在工作树（先用 switch 切走再删）。"
-            "merge=把工作树分支合回主仓库当前分支(双向 dirty 预检，target_branch 须为主仓库当前分支)："
-            "冲突时返回冲突文件与冲突块并保留现场(不 abort)，按返回指点用文件工具解决后提交。"
-            "switch=把当前会话的工作目录切到指定工作树或主仓库根(异步生效)。"
-            "操作后工作树页自动刷新。"
+            "list=列全部工作树(路径/分支/领先落后/说明/冲突预判，标注主仓库、当前会话与 AI 创建)。"
+            "create=建工作树(必填 description 一句话说明用途)：默认基于 HEAD 新建 branch_name，已存在则挂载(base_branch 忽略)；"
+            "目录在主仓库 .worktrees/(dir_name 缺省用分支名，/ 转 -)；建完自动切会话工作目录。"
+            "remove=删工作树(prune→删分支，keep_branch=true 留分支)；有未提交改动默认拒绝(force=true 强删)；"
+            "不能删主仓库与当前会话所在工作树(先 switch 切走)。"
+            "merge=把工作树分支合回主仓库当前分支(双向 dirty 预检)：冲突时返回冲突文件与冲突块并保留现场(不 abort)，解决后提交。"
+            "switch=切换当前会话工作目录到指定工作树或主仓库根(异步生效)。"
         ),
         "parameters": {
             "type": "object",
@@ -586,36 +610,33 @@ _WORKTREE_MANAGE_SCHEMA = {
                 },
                 "path": {
                     "type": "string",
-                    "description": "remove/merge/switch 必填：工作树路径或主仓库路径（可用 action=list 查询）",
+                    "description": "工作树路径或主仓库路径；remove/merge/switch 必填，list 在会话工作目录失效时用它兜底定位仓库",
                 },
-                "branch_name": {"type": "string", "description": "create 必填：分支名（已存在则挂载，否则新建）"},
+                "branch_name": {"type": "string", "description": "create 必填：分支名(已存在则挂载)"},
                 "description": {
                     "type": "string",
-                    "description": (
-                        "create 必填：一句话说明这个工作树要做什么（≤60 字）。"
-                        "会显示在工作树页供用户辨认，也用于 list 输出。"
-                    ),
+                    "description": "create 必填：一句话说明用途(≤60 字)，显示在工作树页",
                 },
                 "base_branch": {
                     "type": "string",
-                    "description": "create 可选：新分支的起点（分支名/提交/标签），缺省 HEAD",
+                    "description": "create 可选：新分支起点(分支名/提交/标签)，缺省 HEAD",
                 },
-                "dir_name": {"type": "string", "description": "create 可选：工作树目录名，缺省用分支名（/ 转 -）"},
+                "dir_name": {"type": "string", "description": "create 可选：目录名，缺省用分支名(/ 转 -)"},
                 "keep_branch": {
                     "type": "boolean",
-                    "description": "remove 可选：true=留分支只删目录，默认 false(删分支；含未合并提交时仍保留除非 force=true)",
+                    "description": "remove 可选：true=留分支只删目录",
                 },
                 "force": {
                     "type": "boolean",
-                    "description": "remove 可选：true=有未提交改动也强删并强删未合分支(默认拒绝/留分支)",
+                    "description": "remove 可选：true=强删(含未提交改动与未合分支)",
                 },
                 "target_branch": {
                     "type": "string",
-                    "description": "merge 可选：合并目标分支，须为主仓库当前 checkout 的分支，缺省即当前分支",
+                    "description": "merge 可选：目标分支，须为主仓库当前分支",
                 },
                 "message": {
                     "type": "string",
-                    "description": "merge 可选：合并提交信息（git merge -m），缺省用 git 默认信息",
+                    "description": "merge 可选：合并提交信息，缺省 git 默认",
                 },
             },
             "required": ["action"],

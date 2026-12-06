@@ -20,8 +20,11 @@
         "_plugin_marketplace_ui"
     ],
     "capabilities": [
+        "ui.icons",
         "config.read",
-        "input.write"
+        "input.write",
+        "plugin.control",
+        "plugin.reload_components"
     ],
     "components": {
         "ui": true,

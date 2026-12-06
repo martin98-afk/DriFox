@@ -9,7 +9,7 @@ sys.path.insert(0, ".")
 
 from PySide6.QtWidgets import QApplication
 
-app = QApplication([])
+app = QApplication(["probe", "-platform", "offscreen"])
 
 import app.utils.design_tokens as design_tokens
 from qfluentwidgets import Action, FluentIcon

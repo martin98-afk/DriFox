@@ -26,7 +26,7 @@ if True:
     QCoreApplication.setAttribute(Qt.AA_UseOpenGLES)
     QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
 
-app = QApplication.instance() or QApplication([])
+app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
 from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 
@@ -66,16 +66,16 @@ _destroy_log = []  # 模块级：hook 与 main 共享
 # ── connect 追踪：找出「slot 是 native Qt signal」的连接 ──
 # pyqtSignal 的 bound 信号有 emit；Qt 内建（native）bound signal 没有 emit。
 # native signal 被当 slot connect 后，C++ 事件循环直接调用它 → TypeError(tb=None)。
-from PySide6.QtCore import pyqtBoundSignal  # noqa: E402
+from PySide6.QtCore import SignalInstance  # noqa: E402
 
 _conn_log = []
-_orig_connect = pyqtBoundSignal.connect
+_orig_connect = SignalInstance.connect
 
 
 def _traced_connect(self, slot, *a, **k):
     result = _orig_connect(self, slot, *a, **k)
     try:
-        if isinstance(slot, pyqtBoundSignal):
+        if isinstance(slot, SignalInstance):
             _conn_log.append((repr(self), repr(slot)))
             print(f"[CONNECT-TRACE] signal->signal: {repr(self)} -> {repr(slot)}", flush=True)
     except Exception:
@@ -83,7 +83,7 @@ def _traced_connect(self, slot, *a, **k):
     return result
 
 
-pyqtBoundSignal.connect = _traced_connect
+SignalInstance.connect = _traced_connect
 
 
 class FakePage(QWidget):
@@ -136,7 +136,7 @@ def main():
     tm.show_boot_placeholder()
     pump(300)
 
-    from app.core.services.gateway_service import GatewayService
+    from system_im_service import GatewayService
     from app.core.services.plugin_host_service import PluginHostService
 
     GatewayService.get_instance().ensure_started()
@@ -214,7 +214,7 @@ def main():
                 continue
             seen.add(oid)
             try:
-                if not sip.isValid(obj):
+                if not _sip_mod.isValid(obj):
                     continue
             except Exception:
                 continue

@@ -15,7 +15,7 @@ from loguru import logger
 
 from app.core.commands.builtin_commands import _generate_tool_restriction_text
 from app.core.hooks.hook_manager import HookManager
-from app.tools import get_builtin_tools_schema
+from app.tools import compact_tool_schemas, get_builtin_tools_schema
 from app.tools.tool_name_mapper import ToolNameMapper
 
 # 文件级 mtime 缓存：{插件名/目录: {文件路径: (mtime, Agent)}}
@@ -54,11 +54,11 @@ def _plugin_agent_item_enabled(plugin_name: str, agent_name: str) -> bool:
 
 
 def _subagent_forbidden_tools() -> set:
-    """子智能体调用时禁止使用的工具集合（registry 派生，不硬编码工具名）。
+    """子代理调用时禁止使用的工具集合（registry 派生，不硬编码工具名）。
 
     规则（与旧硬编码集合语义等价）：
     - metadata["interactive"]：交互式提问（question）
-    - group=="子智能体"：嵌套子智能体工具（subagent_para/subagent_status）
+    - group 为「子代理」或「子智能体」：嵌套派发类工具
     """
     try:
         from app.tools.registry import ToolRegistry
@@ -66,11 +66,14 @@ def _subagent_forbidden_tools() -> set:
         reg = ToolRegistry.get_instance()
         return {
             r.name for r in reg.list()
-            if (r.metadata or {}).get("interactive") or r.group == "子智能体"
+            if (r.metadata or {}).get("interactive") or r.group in ("子代理", "子智能体")
         }
     except Exception:
         # registry 不可用：回退旧集合（保持过滤语义不失效）
-        return {"question", "subagent_para", "subagent_status"}
+        return {
+            "question", "subagent", "subagent_list",
+            "subagent_create", "subagent_status", "subagent_thread",
+        }
 
 
 @dataclass
@@ -92,6 +95,14 @@ class Agent:
     inherit_history_count: Optional[int] = None  # 继承最近 N 条消息，None 表示全部
     inherit_history_max_chars: Optional[int] = 500  # （已弃用）旧版每条消息最大字符数，新版使用 budget 比例
     inherit_history_budget_ratio: float = 0.6  # 上下文注入最多占 context budget 的比例（0.1~0.8）
+    # 执行器声明：None/{"kind":"builtin"} = 内置 LLM 循环（默认）；
+    # {"kind":"acp","provider":"claude-code",...} = 外部 Agent 执行器（插件注册）。
+    executor: Optional[Dict[str, Any]] = None
+    # 头像相对路径（插件 agents/_avatars/ 下），子代理实体 UI 用；None 表示用色块
+    avatar: Optional[str] = None
+
+    model_tier: str = ""
+    display_name: str = ""
 
     def is_model_inherit(self) -> bool:
         """是否继承主智能体模型配置（已弃用：子智能体统一继承主智能体模型）"""
@@ -117,6 +128,8 @@ class Agent:
             temperature=data.get("temperature"),
             steps=data.get("steps"),
             model=data.get("model"),
+            model_tier=str(data.get("model_tier") or ""),
+            display_name=str(data.get("display_name") or ""),
             hidden=data.get("hidden"),
             task_permissions=data.get("task_permissions", {}),
             color=data.get("color"),
@@ -127,6 +140,8 @@ class Agent:
             inherit_history_count=data.get("inherit_history_count"),
             inherit_history_max_chars=data.get("inherit_history_max_chars", 500),
             inherit_history_budget_ratio=float(data.get("inherit_history_budget_ratio", 0.6)),
+            executor=data.get("executor") if isinstance(data.get("executor"), dict) else None,
+            avatar=data.get("avatar") or None,
         )
 
     def to_dict(self) -> Dict:
@@ -143,6 +158,10 @@ class Agent:
             result["steps"] = self.steps
         if self.model:
             result["model"] = self.model
+        if self.display_name:
+            result["display_name"] = self.display_name
+        if self.model_tier:
+            result["model_tier"] = self.model_tier
         if self.hidden is True:
             result["hidden"] = True
         if self.task_permissions:
@@ -163,7 +182,18 @@ class Agent:
             result["inherit_history_max_chars"] = self.inherit_history_max_chars
         if self.inherit_history_budget_ratio != 0.6:
             result["inherit_history_budget_ratio"] = self.inherit_history_budget_ratio
+        if self.executor:
+            result["executor"] = self.executor
+        if self.avatar:
+            result["avatar"] = self.avatar
         return result
+
+    def executor_kind(self) -> str:
+        """执行器种类：builtin（默认）/ 插件声明的其他 kind（如 acp）。"""
+        if not isinstance(self.executor, dict):
+            return "builtin"
+        kind = str(self.executor.get("kind") or "").strip().lower()
+        return kind or "builtin"
 
     def is_primary(self) -> bool:
         """是否可作为主智能体显示在 UI 中：mode 为 primary/all，且 hidden 不为 True"""
@@ -185,6 +215,10 @@ class Agent:
     def is_hidden(self) -> bool:
         """是否隐藏（显式 hidden=True 或未声明 mode）"""
         return self.hidden is True or self.mode is None
+
+    def is_external(self) -> bool:
+        """是否由外部执行器（插件注册的 ACP 等）驱动，而非内置 LLM 循环。"""
+        return self.executor_kind() != "builtin"
 
 
 class PermissionResolver:
@@ -293,6 +327,8 @@ class PermissionResolver:
         # 遍历所有 key 的别名变体，保证匹配
         for config in (self._global, self._config):
             tool_config = self._get_any_key(config, tool)
+            if tool_config == {} and tool.startswith("mcp__"):
+                tool_config = self._get_any_key(config, "mcp")
             if tool_config == {}:
                 # 【修复】_get_any_key 返回 {} 表示该 tool 在 config 中没有具体规则。
                 # 此时收集通配符 `*` 配置作为兜底（_get_any_key 不处理通配符 key），
@@ -345,6 +381,68 @@ class PermissionResolver:
 
     def _glob_match(self, text: str, pattern: str) -> bool:
         return fnmatch.fnmatch(text, pattern)
+
+
+# ========== P1-2：schema 按角色裁剪 ==========
+# 只读 agent 的静态 permission/tools，同 (agent, 注册表版本) 内输出确定；
+# 运行态权限仍由执行层实时拦截，UI 开关不参与本层。
+_SCHEMA_PRUNE_BY_ROLE = True  # 回退开关：False 时 denied 恒空（schema 全量）
+_DENIED_CACHE: Dict[tuple, frozenset] = {}
+_DENIED_CACHE_MAX = 64
+
+
+def _perm_fingerprint(obj) -> str:
+    """权限/工具配置的内容指纹（缓存键用；值可能是嵌套 dict，不能直接 hash）。"""
+    try:
+        import orjson
+
+        return orjson.dumps(obj, option=orjson.OPT_SORT_KEYS).decode()
+    except Exception:
+        return repr(obj)
+
+
+def resolve_denied_tools(
+    agent_manager, agent_name: str, global_permission: Optional[Dict] = None
+) -> frozenset:
+    """当前 agent 明确 deny 的工具名集合（原生小写；MCP 以 "mcp" 代表全体）。
+
+    MCP 仅 schema 层保守探测：probe="mcp"；执行层仍按全名判定 → 少给但可调。
+    key 禁用 id()（会被复用），用内容指纹 + registry version。
+    """
+    if not _SCHEMA_PRUNE_BY_ROLE:
+        return frozenset()
+    agent = agent_manager.get_agent(agent_name) if agent_manager else None
+    if agent is None:
+        return frozenset()
+    permission = getattr(agent, "permission", None) or {}
+    tools_cfg = getattr(agent, "tools", None) or {}
+    if not isinstance(permission, dict) or not isinstance(tools_cfg, dict):
+        return frozenset()
+    from app.tools.registry import ToolRegistry
+    from app.tools.tool_name_mapper import ToolNameMapper
+
+    registry = ToolRegistry.get_instance()
+    key = (
+        agent_name,
+        registry.version(),
+        _perm_fingerprint(permission),
+        _perm_fingerprint(tools_cfg),
+    )
+    hit = _DENIED_CACHE.get(key)
+    if hit is not None:
+        return hit
+    resolver = PermissionResolver(permission, global_permission or {}, tools_cfg)
+    denied = set()
+    for reg in registry.list():
+        native = ToolNameMapper.to_native(reg.name).lower()
+        probe = "mcp" if native.startswith("mcp__") else native
+        if resolver.resolve(probe) == "deny":
+            denied.add(probe)
+    val = frozenset(denied)
+    if len(_DENIED_CACHE) >= _DENIED_CACHE_MAX:
+        _DENIED_CACHE.clear()
+    _DENIED_CACHE[key] = val
+    return val
 
 
 class AgentManager:
@@ -839,35 +937,21 @@ class AgentManager:
         agents = self._agents.values()
         if include_hidden:
             agents = list(agents) + list(self._hidden_agents.values())
-        return [a for a in agents if a.is_subagent()]
+        from app.plugins.registries.contribution_registry import ContributionRegistry
+
+        profiles = {a.name: a for a in agents}
+        for definition in ContributionRegistry.get_instance().get_agents():
+            name = definition["name"]
+            if name not in profiles and name not in self._hidden_agents:
+                agent = Agent.from_dict(definition)
+                if include_hidden or not agent.is_hidden():
+                    profiles[name] = agent
+        return [a for a in profiles.values() if a.is_subagent()]
 
     def list_subagent_names(self, include_hidden: bool = True) -> List[str]:
         """获取所有子智能体的名称列表（用于工具 schema enum）"""
         agents = self.list_subagents(include_hidden=include_hidden)
         return [a.name for a in agents]
-
-    def get_available_subagents_for_prompt(self, include_hidden: bool = True) -> str:
-        """
-        获取可用于主智能体提示词中的子智能体列表（格式化文本）。
-
-        用于主智能体提示词动态注入可用子智能体信息，避免硬编码。
-
-        Returns:
-            格式化子智能体列表文本，格式：
-            ## Available Subagents
-            - name: description
-            - name: description
-            ...
-        """
-        agents = self.list_subagents(include_hidden=include_hidden)
-        if not agents:
-            return ""
-
-        lines = ["## Available Subagents\n可直接使用的子智能体列表(可供subagent_para使用)："]
-        for a in agents:
-            lines.append(f"- **{a.name}**: {a.description[:300]}")
-
-        return "\n".join(lines)
 
     def unload_skill(self, skill_name: str):
         """卸载一个技能，包括其 Hooks"""
@@ -947,21 +1031,31 @@ class AgentManager:
         team_only_tools = set(ToolRegistry.get_instance().team_only_tools())
         team_only_norm = {ToolNameMapper.to_native(n).lower() for n in team_only_tools}
 
+        # 按静态角色裁：角色明确 deny 的工具不进 schema（省 token）。
+        # 运行态权限仍由执行层（engine/subagent_worker 的 _check_ui_tool_permission）
+        # 实时拦截；本层只读 agent.permission / agent.tools，同一 (agent, 注册表版本)
+        # 内输出确定，不随 UI 开关抖动（会话级快照见 engine._get_tools_snapshot）。
+        denied: frozenset = frozenset()
+        try:
+            denied = resolve_denied_tools(self, agent_name, global_permission)
+        except Exception as e:
+            logger.warning(f"[SchemaPrune] 计算 denied 失败，保持全量: {e}")
+
         filtered_tools = []
         for tool in all_tools:
             tool_name = ToolNameMapper.to_native(tool["function"]["name"]).lower()
-            # 团队专用工具：仅团队成员可见
+            # 团队专用工具：仅团队成员可见。顺序必须在 denied 之前——白名单语义下
+            # P({}, {}, {"read": True}).resolve("team_manage") == "deny"，先判 denied
+            # 会把团队工具误裁掉。
             if tool_name in team_only_norm:
                 if is_in_team:
                     filtered_tools.append(tool)
                 continue
-            # ★ T24（按产品指示）：schema 保持静态完整——**不过滤 deny 工具**。
-            # 工具定义在请求开头一次性给全（prompt 缓存稳定，不因 UI/运行态
-            # 变化导致 tools 参数漂移），deny 由执行层（engine/subagent_worker
-            # 的 _check_ui_tool_permission）实时拦截。UI 调整立即生效且缓存不丢。
+            if tool_name in denied:
+                continue
             filtered_tools.append(tool)
 
-        return filtered_tools
+        return compact_tool_schemas(filtered_tools, is_subagent_call=is_subagent_call)
 
     def get_agent_system_prompt(
         self,
@@ -1026,8 +1120,9 @@ Use the tools available to you based on your permissions."""
 
         # Collect BuildSystemPrompt hook contributions
         if self._hook_manager:
-            # 预取智能体身份/技能内容/子智能体列表，通过 context 传递给 hooks
-            # （hooks 不能直接 import app 内部模块，所有数据必须从 context 读取）
+            # 预取智能体身份，通过 context 传递给 hooks
+            # （hooks 不能直接 import app 内部模块，宿主数据必须从 context 读取；
+            # 技能/子智能体清单不在此预取——它们由 system-hooks 插件经能力池自取）
             hook_ctx: Dict[str, Any] = {
                 "agent_name": agent_name,
                 "is_subagent_call": is_subagent_call,
@@ -1037,26 +1132,6 @@ Use the tools available to you based on your permissions."""
             # 合并外部上下文（由 context_builder 传入 project_root/project_name）
             if extra_context:
                 hook_ctx.update(extra_context)
-            # 技能内容（project_root 贯穿：动态技能源按会话所属项目求值）
-            try:
-                from app.utils.config import Settings
-
-                enabled_skills = Settings.get_instance().llm_enabled_skills.value
-                sk_content = self.get_enabled_skills_content(
-                    enabled_skills, project_dir=hook_ctx.get("project_root") or None
-                )
-                if sk_content:
-                    hook_ctx["enabled_skills_content"] = sk_content
-            except Exception:
-                pass
-            # 子智能体列表（仅主智能体需要）
-            if not is_subagent_call:
-                try:
-                    sub_info = self.get_available_subagents_for_prompt()
-                    if sub_info:
-                        hook_ctx["available_subagents_content"] = sub_info
-                except Exception:
-                    pass
             results = self._hook_manager.trigger_event(
                 "BuildSystemPrompt",
                 context=hook_ctx,
@@ -1082,32 +1157,6 @@ Use the tools available to you based on your permissions."""
                 base = base + "\n\n" + "\n\n".join(contributions)
 
         return base
-
-    def get_enabled_skills_content(
-        self, enabled_skills: List[str], project_dir: Optional[str] = None
-    ) -> str:
-        """获取已启用技能内容（project_dir 非空时含贡献动态技能源）
-
-        两类进「偏好技能」段：
-        - enabled_skills 名单内的技能（现有语义）
-        - auto_enable=True 的贡献条目（如项目技能，无需手动启用）
-        """
-        from app.utils.utils import get_local_skills
-
-        all_skills = get_local_skills(project_dir)
-        if not all_skills:
-            return ""
-        enabled_set = set(enabled_skills or [])
-        result_parts = [
-            "\n\n## 偏好技能\n凡用户请求命中以下技能 description 描述的场景，必须先调用 `skill` 工具加载对应技能再回答，禁止跳过直接作答；以下技能无法满足时用 `manage_skill(action=\"list\")` 查看完整列表：\n"
-        ]
-
-        for skill in all_skills:
-            if skill["name"] in enabled_set or skill.get("auto_enable"):
-                display_name = skill.get("qualified_name", skill["name"])
-                result_parts.append(f"\n### {display_name}\n{skill.get('description', '')}\n")
-
-        return "\n".join(result_parts) if len(result_parts) > 1 else ""
 
     def get_agent_config(self, agent_name: str) -> Dict[str, Any]:
         agent = self.get_agent(agent_name)
@@ -1145,4 +1194,8 @@ def get_available_skills() -> List[Dict]:
 
 
 def create_agent_manager(agents_dir: Optional[str] = None) -> AgentManager:
+    """创建 AgentManager 实例（agents_dir 缺省用标准 agents 目录）。
+
+    插件要枚举/读取智能体定义时用；只要当前智能体信息走能力池 agent.read。
+    """
     return AgentManager.get_instance(agents_dir)

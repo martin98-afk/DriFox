@@ -38,10 +38,9 @@ allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 | "加个钩子""事件驱动" | Hooks | references/components/hooks.md |
 | "配置 MCP 服务器" | MCP | references/components/mcp.md |
 | "配置 LSP 语言服务器" | LSP | references/components/lsp.md |
-| "做个主题""改配色" | Themes | references/components/themes.md |
-| "换个区域放视频背景""视频挂侧栏" | Themes | references/components/themes.md |
-| "主题带音乐""切主题放歌""主题背景音" | Themes | references/components/themes.md |
-| "做 UI 卡片""浮动卡" | UI | → 调用 ui-plugin-creator 技能 |
+| "做个主题""改配色""换区域放视频背景""主题带音乐" | Themes | references/components/themes.md |
+| "做 UI 卡片""浮动卡""顶部 tab 注册自定义列表" | UI | → 调用 ui-plugin-creator 技能 |
+| "替换整个对话区/模块级改宿主布局" | UI 模块级替换 | references/components/ui-modules.md |
 | "加个工具""做个 AI 工具" | Tools | references/components/tools.md |
 | "加个服务商""接新模型厂商" | Providers | references/components/providers.md |
 | "做团队模板""预设 @角色组合" | Team Templates | references/components/team-templates.md |
@@ -52,9 +51,13 @@ allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 | "消息序列化""新协议序列化" | Serializers | references/components/serializers.md |
 | "接新消息平台""通讯网关" | Gateways | references/components/gateways.md |
 | "模型协议适配" | Model Adapters | references/components/model-adapters.md |
+| "接新协议""流事件消费""上下文降级层""预算怎么算" | Transports / Stream Sinks / Context Tiers / Budget Resolvers | references/components/protocol-layer.md |
+| "运行时注册命令/技能/智能体""接子代理执行器""窗口级服务" | Runtime Registries | references/components/runtime-registries.md |
+| "metadata 写什么""hide_sidebar""primary_entry""protect/no_prune" | Metadata 键 | references/components/metadata-keys.md |
 | "改 plugin.json""设置页配置" | Manifest | references/manifest.md |
+| "能 import 什么""装机环境能依赖什么""SDK 有哪些""别人怎么写插件的" | 插件可用面 / 生态实测 | references/plugin-surface.md、references/ecosystem-report.md |
 | "做设置卡""设置页配置卡""测试连接按钮" | 设置卡 | references/settings-card.md |
-| "验证""跑测试" | 验证 | references/testing.md |
+| "验证""跑测试""没源码怎么测""像源码那样迭代""UI 怎么验""外部目录开发""灰度加载" | 验证 / 灰度 | references/testing.md、no-source-dev.md、vibecoding.md、ui-testing.md、assets/dev_plugin.py |
 | "发布到市场""提 PR" | 发布 | references/publishing.md |
 | "不工作""报错""不加载" | 除错 | references/troubleshooting.md |
 | "改现有插件" | 修改 | 跳过 Scaffold，直改组件 + 更新 version |
@@ -98,13 +101,24 @@ your-plugin/
 ├── engines/*.py                 ← 对话引擎替换（进阶）
 ├── gateways/*.py                ← 消息网关平台适配器
 ├── model_adapters/*.py          ← 模型协议适配器
+├── transports/*.py             ← 协议传输器（register(registry)）
+├── stream_sinks/*.py            ← 流事件消费器（register(registry)）
+├── context_tiers/*.py          ← 上下文降级层（register(registry)）
+├── budget_resolvers/*.py       ← 预算解析器（register(registry)）
 ├── .mcp.json / .lsp.json        ← MCP / LSP（插件根）
 └── README.md / __init__.py      ← 说明 / 包标记（可选）
 ```
 
 > 第三方 pip 依赖一律写在 manifest `dependencies.pip`，仓库不放 `deps/` 目录：市场 CI 打包时按声明自动构建进按平台分发的 tarball（详见 references/manifest.md、publishing.md）。本地开发装依赖到 `deps/<platform>/` 仅用于自测。
 
-18 类组件速查（字段细节、代码模板 → references/components.md）：
+> 若插件要分发的是**可执行运行时**（解释器、命令行工具、动态库闭包）而非 pip 包，
+> 走另一条通道：manifest 声明 `deps.prepare.<platform>.script`，CI 在对应平台 runner
+> 上执行该脚本产出 `deps/<platform>/`，运行期由插件的 `tools/*.py` 把它注入进程 PATH。
+> 两条通道互不干扰（`--deps-source pip` 只影响 pip 通道）。约定与三个 Windows 坑
+> （cp1252 stdout、PowerShell 无续行、API Set 虚拟 DLL）见 drifox-plugins 仓库
+> `docs/runtime-plugins.md`，参考实现 `plugins/git-runtime/`、`plugins/python-runtime/`。
+
+22 类组件速查（字段细节、代码模板 → references/components.md）：
 
 | 组件 | manifest flag | 触发方式 |
 |------|--------------|---------|
@@ -126,6 +140,10 @@ your-plugin/
 | Serializers | `serializers: true` | ModelAdapter 的 serializer_id 命中 |
 | Gateways | `gateways: true` | 平台连接后收发消息 |
 | Model Adapters | `model_adapters: true` | worker 按 llm_config 打分 resolve |
+| Transports | `transports: true` | ModelAdapter 声明 transport 时接管请求发出；缺省回退 `openai_chat` |
+| Stream Sinks | `stream_sinks: true` | transport 吐出的 StreamEvent 驱动 worker 状态机 |
+| Context Tiers | `context_tiers: true` | 上下文 cascade 按 order 逐层降级，达标即停 |
+| Budget Resolvers | `budget_resolvers: true` | 算 cascade 的输入预算（按模型上下文容量） |
 
 ## 4. 硬停止（触达即停，不得绕行）
 
@@ -149,9 +167,16 @@ your-plugin/
 ```bash
 # 本包自检（结构/引用/evals 完整性）
 python scripts/check_skill_package.py .
+# manifest 字段表是否落后于宿主 schema（文档漂移检测）
+python scripts/check_manifest_fields.py
+
+# 插件自身验证（不依赖宿主启动；删过函数/改过模块名必跑）
+python scripts/check_plugin_imports.py ~/.drifox/plugins/<name>
+python -m py_compile ~/.drifox/plugins/<name>/ui/*.py
 
 # 插件完整验证（在 drifox-plugins clone 中，发布前必做）
-python tools/validate_plugins.py && python tools/generate_marketplace.py
+python tools/validate_plugins.py plugins/<name> --strict
+# marketplace.json 交给 CI 生成，不要手改提交（详见 references/publishing.md）
 ```
 
 细节（热更新延迟表、检查项清单、除错流程）→ references/testing.md。

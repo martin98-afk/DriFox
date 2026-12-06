@@ -388,7 +388,7 @@ def run(args: argparse.Namespace) -> int:
     import PySide6.QtWebEngineWidgets  # noqa: F401
     from PySide6.QtWidgets import QApplication  # type: ignore
 
-    app = QApplication.instance() or QApplication(sys.argv)
+    app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
     app.setQuitOnLastWindowClosed(False)
 
     results: Dict[str, Any] = {}

@@ -84,12 +84,11 @@ description: 插件开发常见问题与解决方案（症状→原因→修法�
 
 **症状**：设置里插件已启用，日志却只有一行拒载记录，所有组件静默消失。
 
-**原因**：manifest `api_version` 高于宿主门槛 `HOST_PLUGIN_API_VERSION`（`app/plugins/version_gate.py`，当前 2）。`VersionGate` 在加载前硬拦，任何组件都不进 registry。
+**原因**：manifest `api_version` 高于宿主支持的门槛（`HOST_PLUGIN_API_VERSION`，当前 2）。`VersionGate` 在加载前硬拦，任何组件都不进 registry。
 
 **修法**：
 - 日志特征：`[VersionGate] 插件 'x' api_version=3 高于宿主支持的 2，拒载`
 - 把 `api_version` 降到 ≤ 宿主当前值；宿主升版前不要抢先声明更高版本
-- 仓库级守卫：`tests/core/test_api_version_contract.py` 会扫全部 manifest，超标直接测试失败
 
 ### ❌ 能力声明了，但插件里取到的是 None / 功能静默退化
 
@@ -181,9 +180,9 @@ UI 逻辑离线实测（不依赖 DriFox 运行时）：`D:\work\DriFox\.venv\Sc
 **症状**：插件带 `.lsp.json`，设置 → LSP 列表为空；`logs/lsp.log` 报
 `解析 xxx 配置失败: 'list' object has no attribute 'get'`。
 
-**原因**：`.lsp.json` 写成了 `{"servers": [...]}`（旧模板格式）。宿主解析器
-（`lsp_config.load_lsp_configs`）遍历顶层 dict，没有 `servers` 包装层，
-对 list 调 `.get` 即炸，注册失败且无明确指引。
+**原因**：`.lsp.json` 写成了 `{"servers": [...]}`（旧模板格式）。宿主解析
+（`LspManager.initialize` 逐服务器走 `LspServerConfig.from_dict`）遍历顶层
+dict，没有 `servers` 包装层，对 list 调 `.get` 即炸，注册失败且无明确指引。
 
 **修法**：顶层直接写 `{服务器名: {command, args, extensionToLanguage, installHint}}`，
 字段全集见 [components/lsp.md](components/lsp.md)。另注意 Windows 下 npm

@@ -108,7 +108,7 @@ def probe_state(app, text: str, cap: int) -> str:
 
 def main():
     cap = int(sys.argv[1]) if len(sys.argv) > 1 else 400
-    app = QApplication.instance() or QApplication(sys.argv[:1])
+    app = QApplication.instance() or QApplication([*sys.argv[:1], "-platform", "offscreen"])
 
     print(f"cap={cap}  MAX_HEIGHT={PlainTextViewer.MAX_HEIGHT}  采样 {SAMPLE_MS}ms x {RUN_MS}ms")
     # 第一步：粗探测，找 doc 高度落在临界区 [MAX_HEIGHT-40, MAX_HEIGHT+40] 的文本长度

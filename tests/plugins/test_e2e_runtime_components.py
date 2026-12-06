@@ -29,6 +29,25 @@ def test_component_probes_detect_runtime_dirs(tmp_path):
     assert "storages_empty_dir" not in comps
 
 
+def test_tools_probe_requires_register_entry(tmp_path):
+    from app.plugins.managers.plugin_manager import _detect_components
+
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "helper.py").write_text("def build_schema():\n    return {}\n", encoding="utf-8")
+    assert "tools" not in _detect_components(tmp_path)
+
+    (tools / "entry.py").write_text("def register(registry):\n    return None\n", encoding="utf-8")
+    assert _detect_components(tmp_path).get("tools") is True
+
+    (tools / "nested.py").write_text(
+        "def helper():\n    def register(registry):\n        return None\n",
+        encoding="utf-8",
+    )
+    (tools / "entry.py").unlink()
+    assert "tools" not in _detect_components(tmp_path)
+
+
 def test_reloaders_dispatch_runtime_components(monkeypatch):
     """reloader 分派链：model_adapters → runtime loader scan"""
     from app.plugins import kernel
@@ -44,18 +63,20 @@ def test_reloaders_dispatch_runtime_components(monkeypatch):
         reg.register(comp, _fake_reloader)
     monkeypatch.setattr(kernel, "get_reloader_registry", lambda: reg)
 
-    backend_cls = pytest.importorskip("app.core.conversation.backend").ChatBackend
-    backend = backend_cls.__new__(backend_cls)
+    from app.core.services.plugin_host_service import PluginHostService
+
+    host = PluginHostService()
     fake_pm = MagicMock()
     fake_pm.is_initialized.return_value = True
     fake_pm.get_plugin.return_value.components = {"model_adapters": True}
     fake_pm.get_plugin.return_value.has_component = lambda c: c == "model_adapters"
+    fake_pm.get_plugin.return_value.manifest = {}
     fake_pm.rescan_plugin = MagicMock()
     monkeypatch.setattr(
         "app.plugins.managers.plugin_manager.PluginManager.get_instance",
         staticmethod(lambda: fake_pm),
     )
-    result = backend._reload_single_plugin("demo-plugin", "model_adapters")
+    result = host._reload_single_plugin("demo-plugin", "model_adapters")
     assert result["model_adapters"] is True
     assert ("model_adapters", "demo-plugin") in calls
 

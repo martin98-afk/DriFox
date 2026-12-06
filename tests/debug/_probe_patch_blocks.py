@@ -23,7 +23,7 @@ from PySide6.QtCore import QCoreApplication, Qt  # noqa: E402
 QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-app = QApplication.instance() or QApplication(sys.argv)
+app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
 
 def grab_skeleton_source() -> str:

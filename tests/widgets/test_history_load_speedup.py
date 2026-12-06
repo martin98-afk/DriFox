@@ -70,6 +70,7 @@ def _make_window(**overrides):
     # diff stats 队列
     win._pending_diff_stats_queue = []
     win._pending_diff_stats_ids = set()
+    win._pending_round_diff_cards = {}
     win._diff_stats_timer_active = False
     win._update_card_diff_stats = MagicMock()
     for key, value in overrides.items():
@@ -100,6 +101,27 @@ def _collect(win, batch_count: int, batch_offset: int = 0, insert_at_top: bool =
 
 
 class TestViewportFirstLazyOrder:
+    def test_existing_layout_card_is_reused_when_batch_registration_is_missing(self, fake_message_card, no_qt_timer):
+        """登记暂缺但原卡仍在布局时，恢复不能再创建同批次卡片。"""
+        win = _make_window()
+        batch = [{"role": "user", "content": "first question"}]
+        existing = _FakeCard(lazy_rendered=True)
+        existing.role = "user"
+        existing._message_index = 0
+        existing._turn_id = None
+
+        layout = MagicMock()
+        layout.count.return_value = 1
+        layout.itemAt.return_value.widget.return_value = existing
+        win.chat_layout = layout
+        win._message_batch = [batch]
+        win._batch_cards = [None]
+        win._batch_placeholders = {}
+        win._batch_placeholder_overhead = {}
+        win._render_message_to_card([batch])
+
+        assert win._batch_cards == [[existing]]
+
     def test_reversed_when_viewport_at_bottom(self, fake_message_card, no_qt_timer):
         """视口贴底（默认）→ 最新批次最先入队（可见区第一拍渲染）"""
         win = _make_window()
@@ -191,9 +213,34 @@ class TestDiffStatsBatchQueue:
         card = MagicMock()
         win._enqueue_card_diff_stats(card)
         win._drain_pending_diff_stats()
-        win._update_card_diff_stats.assert_called_once_with(card)
+        win._update_card_diff_stats.assert_called_once_with(card, background=True)
         assert win._pending_diff_stats_queue == []
         assert win._diff_stats_timer_active is False
+
+    def test_waits_for_worker_before_starting_another_history_card(self, no_qt_timer):
+        win = _make_window()
+        first, second = MagicMock(), MagicMock()
+        win._enqueue_card_diff_stats(first)
+        win._enqueue_card_diff_stats(second)
+
+        def submit(card, background):
+            assert background
+            win._pending_round_diff_cards[id(card)] = "sid-test"
+
+        win._update_card_diff_stats.side_effect = submit
+        no_qt_timer.clear()
+        win._drain_pending_diff_stats()
+        win._update_card_diff_stats.assert_called_once_with(first, background=True)
+        assert not no_qt_timer
+
+        # 等待期间切走：结果不写旧卡，当前队列仍能被唤醒。
+        win._current_session_id_for_extras = lambda: "sid-other"
+        win._on_round_diff_stats_ready(first, {"files": 1, "additions": 2, "deletions": 0})
+        first.set_diff_stats.assert_not_called()
+        assert len(no_qt_timer) == 1
+        win._drain_pending_diff_stats()
+        assert not win._pending_diff_stats_queue
+        assert not win._pending_round_diff_cards
 
     def test_drain_discards_on_session_mismatch(self, no_qt_timer):
         """切会话后旧卡片队列项丢弃（不写错数字）"""
@@ -213,7 +260,7 @@ class TestDiffStatsBatchQueue:
         win._enqueue_card_diff_stats(alive)
         win._is_widget_alive = lambda c: c is alive
         win._drain_pending_diff_stats()
-        win._update_card_diff_stats.assert_called_once_with(alive)
+        win._update_card_diff_stats.assert_called_once_with(alive, background=True)
 
     def test_drain_destroyed_window_clears(self, no_qt_timer):
         """窗口已销毁 → drain 自清退场"""
@@ -237,7 +284,7 @@ class TestDiffStatsBatchQueue:
         win = _make_window()
         bad, good = MagicMock(), MagicMock()
 
-        def _side_effect(card):
+        def _side_effect(card, background):
             if card is bad:
                 raise RuntimeError("boom")
 
@@ -247,3 +294,69 @@ class TestDiffStatsBatchQueue:
         win._drain_pending_diff_stats()
         assert win._update_card_diff_stats.call_count == 2
         assert win._pending_diff_stats_queue == []
+
+def test_prepared_diff_calls_follow_the_data_round_and_expire_after_edit():
+    from types import SimpleNamespace
+
+    from app.core.conversation.chat_session import ChatSession
+    from app.widgets.ui_helpers import prepare_history_display
+
+    def tool(call_id):
+        return {"role": "tool", "tool_call_id": call_id, "content": "result"}
+
+    session = ChatSession(messages=[
+        {"role": "user", "content": "q"},
+        tool("first"),
+        {"role": "user", "_hook_event": "TeamMail", "content": "<team-mail-hook>mail</team-mail-hook>"},
+        tool("second"),
+        tool("first"),
+        {"role": "user", "content": "new question"},
+        {"role": "assistant", "content": "plain reply"},
+    ])
+    prepared = prepare_history_display(session)
+    assert prepared.calls_by_batch == {1: ["first", "second"], 2: ["first", "second"]}
+    card = SimpleNamespace(role="assistant", _message_index=2, _round_index=99)
+    host = SimpleNamespace(
+        session_manager=SimpleNamespace(get_current_session=lambda: session),
+        backend=SimpleNamespace(tool_executor=True, file_recorder=True),
+        _prepared_history=prepared, _message_batch=prepared.batches,
+        _batch_cards=[None, None, [card], None, None],
+        _apply_round_diff_stats_sync=MagicMock(),
+        _find_round_index_from_card_source=MagicMock(return_value=0),
+        _get_tool_call_ids_in_round=MagicMock(return_value=["changed"]),
+    )
+    OpenAIChatToolWindow._update_card_diff_stats(host, card)
+    host._find_round_index_from_card_source.assert_not_called()
+    host._apply_round_diff_stats_sync.assert_called_with(card, session.session_id, ["first", "second"])
+    session.bump_messages_version()
+    OpenAIChatToolWindow._update_card_diff_stats(host, card)
+    host._get_tool_call_ids_in_round.assert_called_once_with(0)
+    host._apply_round_diff_stats_sync.assert_called_with(card, session.session_id, ["changed"])
+
+def test_restored_bulk_tool_copies_preserve_plugin_types_and_aliases():
+    from types import SimpleNamespace
+
+    from app.widgets.ui_helpers import prepare_history_display
+
+    data = [{"n": 2**90, "path": str(i)} for i in range(300)]
+    message = {"role": "tool", "tool_call_id": "bulk", "content": "ok", "arguments": {"rows": data}}
+    session = SimpleNamespace(messages=[{"role": "user", "content": "q"}, message], _messages_version=0)
+    prepared = prepare_history_display(session, consolidated=True)
+    batches = prepared.batches
+    assert 1 in batches.bulk_json_batches
+    cloned = batches.copy_for_card(batches[1], 1, prepared, session)
+    assert cloned == batches[1]
+    cloned[0]["arguments"]["rows"][0]["path"] = "edited"
+    assert data[0]["path"] == "0"
+
+    # 版本更新后，旧索引里的数据也可能带插件专用类型，必须走保真的复制路径。
+    session._messages_version += 1
+    data[0]["extra"] = {"set"}
+    cloned = batches.copy_for_card(batches[1], 1, prepared, session)
+    assert type(cloned[0]["arguments"]["rows"][0]["extra"]) is set
+    data[0].pop("extra")
+    data.append(data[0])
+    prepared = prepare_history_display(session, consolidated=True)
+    assert 1 not in prepared.batches.bulk_json_batches
+    rows = prepared.batches.copy_for_card(prepared.batches[1], 1, prepared, session)[0]["arguments"]["rows"]
+    assert rows[-1] is rows[0] and rows[0] is not data[0]

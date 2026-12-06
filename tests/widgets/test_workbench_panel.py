@@ -9,7 +9,7 @@
 tab_id 定位、通用 ``refresh_data()`` 协议、卡片页签追加、主题刷新、宽度边界、
 WA_NativeWindow 穿透根治、空态页。纯离屏（offscreen）运行。
 
-产物页/历史页实现分别在 ``plugins/artifacts-manager`` / ``plugins/history-manager``，
+历史页实现见 ``plugins/history-manager``，
 其自身行为由各自插件测试覆盖；本文件只验证面板的通用装配语义。
 """
 
@@ -134,12 +134,45 @@ def test_plugin_pages_ordered_by_order_hint(panel):
         assert panel._stack.indexOf(panel._plugin_widgets[pid]) == idx
 
 
+@pytest.mark.parametrize("last_is_user", [True, False])
+def test_last_selection_survives_pending_slide(panel, qtbot, monkeypatch, last_is_user):
+    from app.utils.design_tokens import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", classmethod(lambda cls: True))
+    panel.sync_plugin_pages([_info("a", "A页"), _info("b", "B页")])
+    panel.set_current_tab(0)
+    panel.set_current_tab(1, user=True)
+    assert panel._slide.is_running()
+    panel.set_current_tab(0, user=last_is_user)
+    qtbot.waitUntil(lambda: not panel._slide.is_running(), timeout=3000)
+    assert panel.current_tab() == panel._stack.currentIndex() == 0
+    assert panel._bottom_layout.indexOf(panel._stack) >= 0
+
+
 def test_default_landing_prefers_flag_then_first(panel):
     panel.sync_plugin_pages([_info("a", "A页", order_hint=0), _info("b", "B页", order_hint=10, default=True)])
     assert panel.default_page_id() == "b"
     # 无显式标记时回落顺序第一页
     panel.sync_plugin_pages([_info("a", "A页", order_hint=0), _info("b", "B页", order_hint=10)])
     assert panel.default_page_id() == "a"
+
+def test_apply_default_landing_switches_to_flagged_page(panel):
+    """初次打开：default_landing 标记页即使排在末位也是实际落点"""
+    panel.sync_plugin_pages(
+        [
+            _info("a", "A页", order_hint=0),
+            _info("b", "B页", order_hint=10),
+            _info("c", "C页", order_hint=15, default=True),
+        ]
+    )
+    panel.set_current_tab(0)  # 模拟 reconcile 后 stack 索引漂移停在首页
+    assert panel.apply_default_landing() is True
+    assert panel.current_tab_id() == "c"
+    assert panel._stack.currentWidget() is panel._plugin_widgets["c"]
+
+def test_apply_default_landing_noop_without_pages(panel):
+    assert panel.apply_default_landing() is False
+    assert panel.current_tab_id() is None
 
 
 def test_plugin_page_mount_and_unmount(panel):
@@ -162,7 +195,7 @@ def test_mount_injects_context_and_parent(panel):
 
     panel.sync_plugin_pages([_info("ctx", "上下文页", widget_class=_P)])
     assert seen["parent"] is panel._stack
-    assert "diff_requested_callback" in seen["context"]
+    assert isinstance(seen["context"], dict)
 
 
 def test_page_without_protocol_is_tolerated(panel):
@@ -222,6 +255,44 @@ def test_force_rebuild_recreates_pages(panel):
     panel.sync_plugin_pages([_info("a", "A页", order_hint=0)], force=True)
     assert panel._plugin_widgets["a"] is not first
 
+def test_self_heal_rebuilds_only_broken_pages(qapp):
+    """★ 残缺 context 自愈只重建残缺页：完整页必须原样保留
+
+    回归背景：旧实现一旦检出坏页就销毁**全部**插件页，会连带吃掉别的页刚收到的
+    外部投递内容（如文件树页刚渲染的预览）—— 表现为「首击只打开文件树、再点一次
+    才预览」。这里断言：残缺页被重建，已拿到完整 context 的页实例不变。
+    """
+    class _CtxHost(QWidget):
+        def __init__(self):
+            super().__init__()
+            self.ctx = {}  # 启动期：无活跃会话窗口 → 插件页只拿到残缺 context
+
+        def _build_ui_context(self):
+            return dict(self.ctx)
+
+    host = _CtxHost()
+    host.resize(1200, 800)
+    host.show()
+    p = WorkbenchPanel(host)
+    p.show()
+    try:
+        tabs = [_info("a", "A页", order_hint=0), _info("b", "B页", order_hint=10)]
+        p.sync_plugin_pages(tabs)  # 两页都以残缺 context 挂载
+        a1, b1 = p._plugin_widgets["a"], p._plugin_widgets["b"]
+        assert p._page_context_incomplete(a1) and p._page_context_incomplete(b1)
+
+        # b 页已拿到完整 context（等价于「刚收到外部投递内容」的页），宿主此刻也能提供 backend
+        b1._context["backend"] = object()
+        host.ctx = {"backend": object()}
+        p.sync_plugin_pages(tabs)
+
+        assert p._plugin_widgets["a"] is not a1, "残缺页应被自愈重建"
+        assert p._plugin_widgets["b"] is b1, "完整页必须原样保留（外部投递内容不被吃掉）"
+    finally:
+        p.setParent(None)
+        p.deleteLater()
+        host.deleteLater()
+
 
 # ── 卡片页签（right 容器 UI 插件卡片） ──
 
@@ -241,7 +312,9 @@ def test_card_tab_close_signal(panel):
     panel.card_tab_close_requested.connect(seen.append)
     # 关闭钮点击 → 面板发信号（清理归 registry）
     assert panel.has_card_tab("my-card")
+    assert panel._stack.currentWidget() is card and panel.current_tab() == 0
     panel.close_card_tab("my-card")
+    assert panel._tab_ids == [] and panel._stack.currentWidget() is panel._empty_page
     assert not panel.has_card_tab("my-card")
     assert seen == []
 
@@ -294,7 +367,7 @@ def test_indicator_follows_logical_tab_during_slide(panel, monkeypatch, qapp):
 
 @pytest.mark.parametrize(
     "plugin_dir",
-    ["plugins/worktree-manager", "plugins/artifacts-manager", "plugins/history-manager"],
+    ["plugins/worktree-manager", "plugins/history-manager"],
 )
 def test_plugin_ui_module_importable(plugin_dir):
     """插件 ui/__init__.py 应存在且暴露 register_ui 函数"""

@@ -322,4 +322,4 @@ colors:
 ## 参考
 
 - 内置主题：`plugins/system-themes/themes/`（11 套）
-- 主题实现：`app/utils/theme_manager.py`（加载与归一化）、`app/widgets/scene_layer.py`（场景层）、`app/widgets/decoration_layer.py`（装饰件）、`app/widgets/video_overlay_layer.py`（视频层）、`app/widgets/theme_music_player.py`（音乐播放与单曲过滤）、`app/utils/theme_music_store.py`（单曲开关存储）
+- 主题实现全部在主程序内部（主题加载、场景层、装饰件、视频层、音乐播放与单曲存储），**装机环境不可见也不可改**。写主题只需 YAML 文件，字段表已在本文上方完整列出

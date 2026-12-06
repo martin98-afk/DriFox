@@ -23,6 +23,7 @@ from app.utils.design_tokens import (
     get_unified_scrollbar_style,
     make_scroll_content_opaque,
 )
+from app.utils.scroll_tuning import install_fast_wheel
 from app.utils.utils import get_font_family_css, get_icon
 from app.widgets.capability_badges import (
     ALL_BADGES,
@@ -51,21 +52,52 @@ def _format_cost_number(value) -> str:
     return str(value)
 
 
+# 名称宽度测量缓存：{字体族, px} → (QLabel 探针, regular fm, bold fm, {name: width})。
+# 探针与 fm 必须复用：原实现每个服务商组新建 QLabel + setStyleSheet 重设字体，
+# 13 组 = 13 次 QSS polish + 字体回退链解析；用户字体在本机不存在时（macOS 上的
+# 「楷体」）每次解析都要重走 font family alias 填充，实测 51 模型 / 13 组共 120ms，
+# 是模型选择卡片首次打开卡顿的主因。复用后同一场景降到 5ms 量级。
+_measure_probe: dict = {}
+
+
+def _measure_probe_for(size: int = 15):
+    """取测量探针（按字体族 + 字号缓存，字体或字号变更时重建）"""
+    from app.utils.design_tokens import _get_global_font, scale_font_size
+
+    key = (_get_global_font(), scale_font_size(size))
+    if _measure_probe.get("key") != key:
+        probe = QLabel()
+        probe.setStyleSheet(f"font-family: '{key[0]}'; font-size: {key[1]}px;")
+        probe.ensurePolished()
+        fm = probe.fontMetrics()
+        bold_font = probe.font()
+        bold_font.setBold(True)
+        _measure_probe.update(
+            key=key,
+            probe=probe,
+            fm=fm,
+            fm_bold=QFontMetrics(bold_font),
+            widths={},
+        )
+    return _measure_probe["fm"], _measure_probe["fm_bold"], _measure_probe["widths"]
+
+
 def _measure_name_width(names) -> int:
     """按 15px 字体（含 bold）测量模型名最大像素宽度，+12px 余量。
 
     用于服务商内对齐：模型名固定为组内最长名宽度，短名右侧留白，
     成本列从同一 x 位置开始，使同分组下各模型行纵向对齐比价。
+    单名宽度按同字体缓存，跨组重名（同名模型挂多个服务商）不重复测量。
     """
-    probe = QLabel()
-    probe.setStyleSheet(f"{get_font_family_css()} {font_size_css(15)};")
-    probe.ensurePolished()
-    fm = probe.fontMetrics()
-    bold_font = probe.font()
-    bold_font.setBold(True)
-    fm_bold = QFontMetrics(bold_font)
-    widths = [max(fm.horizontalAdvance(n), fm_bold.horizontalAdvance(n)) for n in names]
-    return (max(widths) if widths else 0) + 12
+    fm, fm_bold, widths = _measure_probe_for(15)
+    measured = []
+    for name in names:
+        w = widths.get(name)
+        if w is None:
+            w = max(fm.horizontalAdvance(name), fm_bold.horizontalAdvance(name))
+            widths[name] = w
+        measured.append(w)
+    return (max(measured) if measured else 0) + 12
 
 
 # 能力徽章配色/组件已抽到 app/widgets/capability_badges.py（P2-13）。
@@ -74,10 +106,7 @@ def _measure_name_width(names) -> int:
 
 
 # item 高度常量
-_ITEM_HEIGHT = 34  # ModelItem 高度
 _HEADER_HEIGHT = 36  # ProviderHeader 高度
-_MIN_ITEMS = 3  # 最少显示 item 数
-_MAX_ITEMS = 10  # 最多显示 item 数
 
 # 成本金额：完整显示三项价格（不可裁剪）。等宽字体 + 名称等宽对齐实现起点一致，
 # 金额自身不设窄固定宽（Minimum 自适应），保证 in/out/cache · $/M 全部可见。
@@ -363,6 +392,7 @@ class ModelSelectorCardContent(QWidget):
         self._search_text = ""  # 搜索过滤文本，由标题栏搜索框设置
         self._model_notes: dict = {}  # 模型名 → 描述文本，搜索刷新时保留
         self._display_to_provider_name: dict = {}  # display_name → icon provider_name，搜索重建时保留
+        self._data_fingerprint = None  # 上次渲染数据的指纹（相同则跳过重建）
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(150)
@@ -379,6 +409,7 @@ class ModelSelectorCardContent(QWidget):
         # 滚动区域
         self.scroll_area = ScrollArea(self)
         self.scroll_area.setWidgetResizable(True)
+        install_fast_wheel(self.scroll_area)
         self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.scroll_area.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.MinimumExpanding)
         self.scroll_area.setStyleSheet(f"""
@@ -430,7 +461,26 @@ class ModelSelectorCardContent(QWidget):
         用于显示和 ModelItem 内部 active 判定。
         display_to_provider_name: 可选映射，display_name → icon_provider_name，
         用于让 ProviderHeader 正确找到服务商图标（PROVIDER_ICONS 不识别后缀）。
+
+        数据未变时直接返回：卡片每次打开都会全量灌一次数据，重建 13 组标题 +
+        51 个 ModelItem（含 51 次能力解析与 QSS）实测 17~145ms，用户感知为
+        「点开模型选择卡要等」。指纹只覆盖渲染相关输入，命中时重建无副作用。
         """
+        fingerprint = (
+            tuple((p, tuple(m)) for p, m, _ in provider_models),
+            current_provider,
+            current_model,
+            tuple(sorted((display_to_provider_name or {}).items())),
+            tuple(sorted((model_notes or {}).items())),
+            self._search_text,
+        )
+        if fingerprint == self._data_fingerprint and self._all_model_items:
+            # 数据未变不重建，但每次打开仍要回到当前选中模型：卡片是复用实例，
+            # 用户上次可能手动滚走，重建被跳过时滚动不能再一起跳过。
+            self._schedule_scroll_to_active()
+            return
+        self._data_fingerprint = fingerprint
+
         # 重置滚动位置，避免重建后旧滚动位置导致吸顶服务商计算错误
         self.scroll_area.verticalScrollBar().setValue(0)
         self._current_provider = current_provider
@@ -515,15 +565,19 @@ class ModelSelectorCardContent(QWidget):
         # 更新吸顶服务商显示
         self._update_sticky_header()
 
-        # 延迟滚动到当前选中模型（等待布局稳定后再计算位置）
-        if self._active_model_item is not None:
-            scroll_target_provider = self._current_provider
-            scroll_target_model = self._current_model
-            # 使用短名保存避免闭包捕获 self._current_xxx 引用变化
-            # 第一次尝试：0延迟，利用下一轮事件循环
-            QTimer.singleShot(0, lambda p=scroll_target_provider, m=scroll_target_model: self._deferred_scroll(p, m))
-            # 第二次尝试：50ms后，确保布局已完全稳定（首次打开卡片时需要更长时间）
-            QTimer.singleShot(50, lambda p=scroll_target_provider, m=scroll_target_model: self._deferred_scroll(p, m))
+        self._schedule_scroll_to_active()
+
+    def _schedule_scroll_to_active(self):
+        """延迟滚动到当前选中模型（等待布局稳定后再计算位置）"""
+        if self._active_model_item is None:
+            return
+        scroll_target_provider = self._current_provider
+        scroll_target_model = self._current_model
+        # 使用短名保存避免闭包捕获 self._current_xxx 引用变化
+        # 第一次尝试：0延迟，利用下一轮事件循环
+        QTimer.singleShot(0, lambda p=scroll_target_provider, m=scroll_target_model: self._deferred_scroll(p, m))
+        # 第二次尝试：50ms后，确保布局已完全稳定（首次打开卡片时需要更长时间）
+        QTimer.singleShot(50, lambda p=scroll_target_provider, m=scroll_target_model: self._deferred_scroll(p, m))
 
     def _apply_content_surface(self):
         """内容层不透明实底（滚动 blit 前置条件，视觉与透明时等价）"""

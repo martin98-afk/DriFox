@@ -41,6 +41,15 @@
         "description": "单个工具结果超过此长度写入磁盘，上下文内替换为预览块"
       },
       {
+        "key": "command_error_threshold",
+        "label": "命令失败日志落盘阈值（字符）",
+        "type": "number",
+        "default": "4000",
+        "min": 3000,
+        "max": 1000000,
+        "description": "长失败日志保留退出码、诊断片段和可读取的完整日志路径"
+      },
+      {
         "key": "message_total_threshold",
         "label": "消息级落盘阈值（字符）",
         "type": "number",

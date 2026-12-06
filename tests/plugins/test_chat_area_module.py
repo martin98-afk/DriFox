@@ -6,7 +6,6 @@ import pytest
 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
 
-
 def test_chat_area_module_contract():
     from app.widgets.modules.chat_area_module import ChatAreaModule
 
@@ -39,3 +38,165 @@ def test_compose_builds_chat_area(fresh_registry, qapp):
     for attr in ("_top_card_container", "_bottom_card_container", "chat_scroll_area", "chat_container", "chat_layout"):
         assert hasattr(host, attr), f"missing host attribute: {attr}"
     assert host.layout() is not None
+
+
+def test_session_bar_mounts_above_viewport_and_forwards_wheel(qapp):
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+    from app.widgets.modules.chat_area_module import ChatAreaModule
+    from app.widgets.modules.title_bar_module import SessionBar, TitleBarModule
+    from app.widgets.tab_manager_window import _ThemedPanel
+
+    frame = _ThemedPanel(radius=8)
+    frame.setObjectName("chatFrame")
+    frame.setStyleSheet("#chatFrame { margin: 4px 4px 4px 0; }")
+    frame_layout = QVBoxLayout(frame)
+    frame_layout.setContentsMargins(8, 10, 12, 6)
+    pane = QWidget()
+    frame_layout.addWidget(pane)
+    pane.setObjectName("chatWrapper")
+    outer = QVBoxLayout(pane)
+    outer.setContentsMargins(40, 0, 40, 0)
+    host = QWidget()
+    outer.addWidget(host)
+    root_layout = QVBoxLayout(host)
+    root_layout.setContentsMargins(0, 0, 0, 0)
+    root_layout.setSpacing(0)
+    host._top_card_container = QWidget(host)
+    host._top_card_container.setFixedHeight(0)
+    host._bottom_card_container = QWidget(host)
+    host._bottom_card_container.setFixedHeight(0)
+
+    TitleBarModule().build(host)
+    ChatAreaModule().build(host)
+    header = host._session_bar
+    area = host.chat_scroll_area
+
+    for _ in range(12):
+        message = QWidget(host.chat_container)
+        message.setFixedHeight(80)
+        host.chat_layout.addWidget(message)
+
+    frame.resize(640, 520)
+    frame.show()
+    qapp.processEvents()
+
+    assert isinstance(header, SessionBar)
+    assert header.parentWidget() is host
+    assert root_layout.indexOf(header) == root_layout.indexOf(area) - 1
+    assert header.geometry().bottom() < area.geometry().top()
+    assert not header.geometry().intersects(area.viewport().geometry().translated(area.pos()))
+    # 顶部 2px 视口留白已并入 chat_layout（6+2），首条消息位置不变。
+    assert host.chat_layout.contentsMargins().top() == 8
+    assert area.viewportMargins().top() == 0
+    assert header.message_overlap == 0
+
+    def assert_stack_order():
+        assert root_layout.indexOf(header) == root_layout.indexOf(area) - 1
+        assert header.geometry().bottom() < area.geometry().top()
+
+    frame.resize(800, 560)
+    qapp.processEvents()
+    assert_stack_order()
+
+    host._top_card_container.setFixedHeight(56)
+    qapp.processEvents()
+    assert_stack_order()
+    assert header.geometry().top() > host._top_card_container.geometry().top()
+    host._top_card_container.setFixedHeight(0)
+    qapp.processEvents()
+    assert_stack_order()
+
+    scrollbar = area.verticalScrollBar()
+    assert scrollbar.maximum() > 0
+    scrollbar.setValue(0)
+
+    event = QWheelEvent(
+        QPointF(8, 8),
+        QPointF(header.mapToGlobal(QPoint(8, 8))),
+        QPoint(0, 0),
+        QPoint(0, -120),
+        Qt.NoButton,
+        Qt.NoModifier,
+        Qt.ScrollUpdate,
+        False,
+    )
+    qapp.sendEvent(header, event)
+    assert scrollbar.value() > 0
+
+    header.set_welcome_mode(True)
+    qapp.processEvents()
+    assert header.isVisible() and header.height() == header.WELCOME_BAND
+    assert not header.title_row.isVisible()
+    assert area.geometry().top() == header.geometry().bottom() + 1
+    header.set_welcome_mode(False)
+    qapp.processEvents()
+    assert_stack_order()
+
+    frame.close()
+    frame.deleteLater()
+    qapp.processEvents()
+
+
+def test_session_bar_tracks_message_container_surface(qapp, monkeypatch):
+    from PySide6.QtCore import QRect
+    from PySide6.QtGui import QColor, QPalette
+    from PySide6.QtWidgets import QScrollArea, QVBoxLayout, QWidget
+
+    from app.widgets.modules import title_bar_module
+    from app.widgets.modules.title_bar_module import SessionBar
+
+    area = QScrollArea()
+    area.resize(500, 240)
+    content = QWidget()
+    messages = QVBoxLayout(content)
+    area.setWidget(content)
+    header = SessionBar(area)
+    header.setFixedHeight(32)
+    header.mount_on(area, messages)
+    header.show()
+    area.show()
+
+    class _Painter:
+        def __init__(self):
+            self.fills = []
+            self.ended = False
+
+        def fillRect(self, rect, color):
+            self.fills.append((QRect(rect), QColor(color)))
+
+        def end(self):
+            self.ended = True
+
+    try:
+        qapp.processEvents()
+        # 容器是实底（纯色主题快路径）：标题条刷同色，与消息区无缝。
+        color = QColor("#ececec")
+        palette = content.palette()
+        palette.setColor(content.backgroundRole(), color)
+        content.setPalette(palette)
+        content.setAutoFillBackground(True)
+        header.refresh_theme()
+        assert header._base_color is not None and header._base_color.name() == color.name()
+
+        rec = _Painter()
+        monkeypatch.setattr(title_bar_module, "QPainter", lambda *args, **kwargs: rec)
+        header.paintEvent(None)
+        assert rec.ended and len(rec.fills) == 1
+        rect, fill = rec.fills[0]
+        assert rect.contains(header.rect())
+        assert fill.name() == color.name() and fill.alpha() == 255
+
+        # 容器透明（壁纸/场景主题）：标题条也不铺底，避免盖住背景。
+        content.setAutoFillBackground(False)
+        header.refresh_theme()
+        assert header._base_color is None
+        rec = _Painter()
+        monkeypatch.setattr(title_bar_module, "QPainter", lambda *args, **kwargs: rec)
+        header.paintEvent(None)
+        assert rec.fills == []
+    finally:
+        monkeypatch.undo()
+        area.close()

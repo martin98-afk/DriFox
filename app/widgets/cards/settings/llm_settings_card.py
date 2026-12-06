@@ -5,7 +5,7 @@
 """
 
 from loguru import logger
-from PySide6.QtCore import QPointF, QPropertyAnimation, QRectF, QPoint, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QPropertyAnimation, QRectF, QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPen
 from PySide6.QtWidgets import (
     QFontComboBox,
@@ -19,20 +19,25 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from qfluentwidgets import (
+    ComboBoxSettingCard,
     ExpandSettingCard,
-    FluentIcon,
+    SearchLineEdit,
     OptionsSettingCard,
     PrimaryPushButton,
     RangeSettingCard,
     ScrollArea,
     SettingCard,
     SwitchSettingCard,
+    setCustomStyleSheet,
 )
+from app.utils.app_icon import AppIcon
 
 from app.utils.config import Settings
 from app.utils.design_tokens import (
     FONT_SIZE_OPTIONS,
     _DEFAULT_FONT_SIZE_KEY,
+    _get_global_font,
+    system_font_family,
     _LEGACY_FONT_SIZE_KEYS,
     Animations,
     ButtonStyles,
@@ -52,10 +57,9 @@ from app.utils.startup_manager import (
     request_auto_start_update,
 )
 from app.utils.theme_mode import apply_light
+from app.utils.scroll_tuning import install_fast_wheel
 from app.utils.utils import get_font_family_css, get_icon, invalidate_font_family_css_cache
-from app.widgets.cards.settings.gitee_card import GiteeCard
 from app.widgets.cards.settings.list_setting_card import SkillListSettingCard
-from app.widgets.cards.settings.mcp_setting_card import MCPListSettingCard
 from app.widgets.cards.settings.plugin_components_card import PluginComponentsCard
 from app.widgets.cards.settings.plugin_settings_page import PluginSettingsPage
 from app.widgets.cards.settings.provider_setting_card import ProviderListSettingCard
@@ -64,6 +68,7 @@ from app.widgets.cards.settings.render_restart_card import RenderRestartCard
 from app.widgets.cards.settings.theme_mode_card import ThemeModeSettingCard
 from app.widgets.cards.settings.render_advanced_card import RenderAdvancedCard
 from app.widgets.cards.settings.update_proxy_card import UpdateProxyCard
+from app.widgets.cards.settings.workspaces_dir_card import WorkspacesDirCard
 from app.widgets.cards.settings.render_backend_card import RenderBackendCard
 from app.widgets.cards.settings.render_status_card import RenderStatusCard
 from app.widgets.cards.settings.system_card_frame import SystemCardFrame
@@ -78,21 +83,50 @@ class NoWheelFontComboBox(QFontComboBox):
         event.ignore()
 
 
+class _PreferenceRow:
+    """通用偏好用分隔线组织，控件继续使用 Fluent 的配置绑定。"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.hBoxLayout.setContentsMargins(0, 0, 0, 0)
+        # 布局整体垂直居中会按单行 sizeHint 截短文字列，换行时改由弹性留白居中。
+        self.hBoxLayout.setAlignment(Qt.Alignment())
+        self.vBoxLayout.setAlignment(Qt.Alignment())
+        self.vBoxLayout.insertStretch(0)
+        self.vBoxLayout.addStretch()
+        self.vBoxLayout.setSpacing(4)
+        self.hBoxLayout.setStretchFactor(self.vBoxLayout, 8)
+        self.vBoxLayout.setAlignment(self.contentLabel, Qt.Alignment())
+        self.contentLabel.setWordWrap(True)
+        self.setMinimumHeight(72)
+        self.setMaximumHeight(16777215)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.setObjectName("settingsPreferenceRow")
+        self.refresh_style()
+
+    def refresh_style(self):
+        qss = f"QFrame#settingsPreferenceRow {{ border-bottom: 1px solid {Colors.DIVIDER_COLOR}; }}"
+        setCustomStyleSheet(self, qss, qss)
+
+    def paintEvent(self, event):
+        QFrame.paintEvent(self, event)
+
+
+class _PreferenceSwitch(_PreferenceRow, SwitchSettingCard):
+    def setValue(self, value):
+        super().setValue(value)
+        self.switchButton.setText("")
+        self.switchButton.setAccessibleName(self.titleLabel.text())
+
+
+class _PreferenceChoice(_PreferenceRow, ComboBoxSettingCard):
+    pass
+
+
 def _font_step_text(key: str) -> str:
     """字号档位显示文本："-5".."0".."+10"（正数带 + 前缀）"""
     d = int(key)
     return f"+{d}" if d > 0 else str(d)
-
-
-def _ui_font_family() -> str:
-    """读取用户配置 UI 字体族（与 get_unified_font 同源，但不经 scale 二次缩放）"""
-    try:
-        return Settings.get_instance().llm_font_family.value
-    except Exception:
-        try:
-            return Settings.get_instance().canvas_font_selected.value
-        except Exception:
-            return "Segoe UI"
 
 
 class _FontStepTrack(QWidget):
@@ -128,7 +162,7 @@ class _FontStepTrack(QWidget):
         """按最大档位实际字号(14+10=24px)预留标签行高与最小高度（防大字号标签被裁切）"""
         from PySide6.QtGui import QFontMetrics
 
-        fm = QFontMetrics(QFont(_ui_font_family(), 24))
+        fm = QFontMetrics(QFont(_get_global_font(), 24))
         self._label_h = max(14, fm.height() + 2)
         self.setMinimumHeight(self._NODE_Y + self._label_h + 6)
         self.updateGeometry()
@@ -195,7 +229,7 @@ class _FontStepTrack(QWidget):
             p.drawLine(int(x0), int(node_y), int(self._node_x(cur_idx)), int(node_y))
 
         # 节点 + 刻度标签（标签用对应档位实际字号渲染，直观体现大小差异）
-        family = _ui_font_family()
+        family = _get_global_font()
         for i, key in enumerate(self._steps):
             x = self._node_x(i)
             is_cur = i == cur_idx
@@ -305,7 +339,7 @@ class FontSizeStepperCard(ExpandSettingCard):
 
 class ManualUpdateCard(SettingCard):
     def __init__(self, title, content, parent_widget, parent=None):
-        super().__init__(FluentIcon.SYNC, title, content, parent)
+        super().__init__(AppIcon.SYNC, title, content, parent)
         self.parent_widget = parent_widget
 
         self.updateBtn = PrimaryPushButton("检查更新", self)
@@ -351,44 +385,110 @@ class ManualUpdateCard(SettingCard):
             logger.error(f"_on_error error: {e}")
 
 
+class _ContentHeightLock(QObject):
+    """把设置卡内容高度钉在滚动区视口：整页不再上下滚。
+
+    插件页是主从布局，滚动由左列表与右详情各自承担；设置卡自己的
+    scroll_area 若还能滚，滚轮到边界就会把两栏一起推走（看着像共用
+    一个 scroll）。插件页激活时锁高，离开时解锁，其他页行为不变。
+    """
+
+    def __init__(self, area, parent=None) -> None:
+        super().__init__(parent)
+        self._area = area
+        self._locked = False
+
+    def enable(self) -> None:
+        if self._locked:
+            self._apply()
+            return
+        self._locked = True
+        self._area.viewport().installEventFilter(self)
+        self._apply()
+
+    def disable(self) -> None:
+        if not self._locked:
+            return
+        self._locked = False
+        self._area.viewport().removeEventFilter(self)
+        widget = self._area.widget()
+        if widget is not None:
+            widget.setMinimumHeight(0)
+            widget.setMaximumHeight(16777215)
+
+    def _apply(self) -> None:
+        widget = self._area.widget()
+        height = self._area.viewport().height()
+        if widget is not None and height > 0:
+            widget.setFixedHeight(height)
+
+    def eventFilter(self, obj, event):  # noqa: N802 - Qt 回调
+        if event.type() == QEvent.Resize:
+            self._apply()
+        return False
+
+
 class LLMSettingsCard(SystemCardFrame):
     """大模型设置卡片 - 固定边框 + 垂直列表布局"""
 
     # 左侧导航分组：(分组标题, ((tab_id, 显示名, 图标源), ...))
-    # 图标源：字符串 → 主题感知资源图标 get_icon(name)；FluentIcon 枚举 → 内置图标
+    # 图标源：字符串 → 主题感知资源图标 get_icon(name)；AppIcon 枚举 → 内置图标
     # 「插件」项按注册卡片动态显隐（_sync_plugin_nav_visibility）；
     # 插件注册的独立配置大 tab（register_settings_tab）动态插到「插件」项之后
     NAV_GROUPS = (
         (
-            "模型与扩展",
+            "模型与对话",
             (
-                ("provider", "服务商", "大模型"),
-                ("hooks", "Hooks", "hooks"),
-                ("mcp", "MCP", "MCP"),
-                ("lsp", "LSP", "lsp"),
-                ("tools", "工具", "工具"),
+                ("provider", "供应商", "大模型"),
                 ("agents", "智能体", "智能体"),
                 ("context", "上下文", "上下文"),
                 ("skills", "技能", "技能"),
-                ("plugins", "插件", FluentIcon.APPLICATION),
+            ),
+        ),
+        (
+            "插件与集成",
+            (
+                ("plugins", "插件设置", AppIcon.APPLICATION),
+                ("tools", "工具", "工具"),
+                ("hooks", "Hooks", "hooks"),
+                ("mcp", "MCP", "MCP"),
+                ("lsp", "LSP", "lsp"),
             ),
         ),
         (
             "界面",
             (
                 ("appearance", "外观", "主题风格"),
-                ("render", "渲染", FluentIcon.SPEED_HIGH),
+                ("render", "渲染", AppIcon.SPEED_HIGH),
             ),
         ),
         (
             "系统",
             (
-                ("common", "通用", FluentIcon.SETTING),
+                ("common", "通用", AppIcon.SETTING),
                 ("security", "安全中心", "锁定"),
-                ("update", "更新", FluentIcon.UPDATE),
+                ("update", "更新", AppIcon.UPDATE),
             ),
         ),
     )
+
+    # 搜索常用设置词无需提前构造各页的卡片。
+    _NAV_KEYWORDS = {
+        "provider": "模型 API Key 密钥 加密 Gitee 账号 OAuth",
+        "agents": "agent 启用",
+        "context": "预算 截断 压缩 落盘",
+        "skills": "skill 启用",
+        "plugins": "plugin 配置 权限",
+        "tools": "tool 启用",
+        "hooks": "钩子",
+        "mcp": "服务器",
+        "lsp": "语言服务器 代码诊断",
+        "appearance": "主题 深色 浅色 字体 字号 音乐 动效",
+        "render": "性能 内存 GPU WebGL 滚动 WebEngine",
+        "common": "开机自启 单实例 通知 提示音 锁屏远程 消息身份 Enter 纯 Qt 默认项目目录 工作区",
+        "security": "沙箱 黑名单 白名单 删除保护 备份",
+        "update": "版本 检查更新 下载代理 Beta",
+    }
 
     _autostart_toggling = False  # 类级防重入标志
     _last_change_type: str | None = None  # "theme" | "font_family" | "font_size" | None(=全部)
@@ -408,9 +508,28 @@ class LLMSettingsCard(SystemCardFrame):
         "security": "_build_security_page",
         "appearance": "_build_appearance_page",
         "update": "_build_update_page",
+        "mcp": "_build_mcp_page",
+        "hooks": "_build_hooks_page",
+        # 非首屏轻卡下沉（各 2~6ms + 数十控件）：用户可能整场不进这些页
+        "lsp": "_build_lsp_page",
+        "tools": "_build_tools_page",
+        "agents": "_build_agents_page",
+        "context": "_build_context_page",
     }
     closed = Signal()
     configChanged = Signal()
+    # MCP 页懒态信号转发（#35）：主卡构造期 mcpListCard=None（MCP 页懒构造），
+    # controller（ensure_settings_popup）接线时连主卡信号永存在；卡片在
+    # _build_mcp_page 构建时把自身信号转发到主卡信号——懒态不炸 + 进页后信号链通
+    showAddCard = Signal()
+    showEditCard = Signal(str, dict)
+    # Hooks 页懒态信号转发（#39b）：hookListCard 同为懒构造，controller 的
+    # 四条接线（添加/编辑/变更/单项开关）全部改连主卡转发信号；卡片在
+    # _build_hooks_page 构建时把自身信号转发到主卡信号
+    showAddHookCard = Signal()
+    showEditHookCard = Signal(str, dict)
+    hooksChanged = Signal()
+    hookToggled = Signal(str, bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -460,56 +579,69 @@ class LLMSettingsCard(SystemCardFrame):
         tabs = [(tab_id, name) for _group, items in self.NAV_GROUPS for tab_id, name, _icon in items]
         body = QWidget(self)
         body_layout = QHBoxLayout(body)
-        body_layout.setContentsMargins(0, 0, 0, 0)
-        body_layout.setSpacing(8)
+        body_layout.setContentsMargins(8, 4, 12, 8)
+        body_layout.setSpacing(18)
         body_layout.addWidget(self._build_side_nav())
 
         self._pages_stack = QStackedWidget(self)
-        self._page_scrolls = {}
+        self._page_widgets = {}
         self._page_layouts = {}
         for tab_id, _name in tabs:
-            page, page_layout = self._make_page()
-            self._page_scrolls[tab_id] = page
+            if tab_id == "plugins":
+                # 两栏各自滚动，直接把插件页布局挂到分页容器。
+                page = QWidget(self)
+                page.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+                page_layout = QVBoxLayout(page)
+                page_layout.setContentsMargins(0, 0, 0, 0)
+            else:
+                page, page_layout = self._make_page()
+            self._page_widgets[tab_id] = page
             self._page_layouts[tab_id] = page_layout
             self._pages_stack.addWidget(page)
-        # 全宽页（插件页/插件注册大 tab）收起左导航：分页区顶部条 = 返回按钮
-        # + 插件筛选 chips（仅插件页显示），整条只在全宽页可见（2026-11-08 设计）
+        # 页标题固定在滚动区上方，插件工作区共用此处的导航返回入口。
         self._back_btn = QToolButton(self)
         self._back_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        self._back_btn.setIcon(FluentIcon.RETURN.qicon())
+        self._back_btn.setIcon(AppIcon.RETURN.qicon())
         self._back_btn.setIconSize(QSize(16, 16))
-        self._back_btn.setText("返回设置")
+        self._back_btn.setText("显示设置导航")
         self._back_btn.setFixedHeight(32)
         self._back_btn.setCursor(Qt.PointingHandCursor)
         self._back_btn.setStyleSheet(self._back_btn_style())
         self._back_btn.hide()
-        self._back_btn.clicked.connect(self._exit_fullwidth_mode)
-        self._chips_holder = QWidget(self)
-        chips_holder_layout = QHBoxLayout(self._chips_holder)
-        chips_holder_layout.setContentsMargins(0, 0, 0, 0)
-        chips_holder_layout.setSpacing(0)
-        chips_holder_layout.addStretch(1)
-        self._fullwidth_bar = QWidget(self)
-        bar_layout = QHBoxLayout(self._fullwidth_bar)
-        bar_layout.setContentsMargins(0, 0, 0, 0)
+        self._back_btn.clicked.connect(self._toggle_plugin_navigation)
+        self._page_title = QLabel(self)
+        self._page_title.setTextFormat(Qt.PlainText)
+        self._page_title.setStyleSheet(self._page_title_style())
+        bar_layout = QHBoxLayout()
+        bar_layout.setContentsMargins(6, 8, 8, 8)
         bar_layout.setSpacing(12)
-        bar_layout.addWidget(self._back_btn, 0, Qt.AlignLeft | Qt.AlignVCenter)
-        bar_layout.addWidget(self._chips_holder, 1)
-        self._fullwidth_bar.hide()
+        bar_layout.addWidget(self._back_btn, 0)
+        bar_layout.addWidget(self._page_title, 1)
+        # 顶部条成容器：全宽模式把两个控件搬进插件页左栏，容器自身隐藏
+        self._page_bar = QWidget(self)
+        self._page_bar.setLayout(bar_layout)
+        self._bar_layout = bar_layout
         pages_column = QWidget(self)
         pages_col_layout = QVBoxLayout(pages_column)
         pages_col_layout.setContentsMargins(0, 0, 0, 0)
         pages_col_layout.setSpacing(4)
-        pages_col_layout.addWidget(self._fullwidth_bar)
+        pages_col_layout.addWidget(self._page_bar)
         pages_col_layout.addWidget(self._pages_stack, 1)
         body_layout.addWidget(pages_column, 1)
         content_layout.addWidget(body)
+        # 插件页专用：锁住设置卡整体滚动，滚动只发生在左列表/右详情各自区内
+        self._content_height_lock = _ContentHeightLock(self.scroll_area, self)
         self._update_nav_styles()
 
         # ════ 服务商页 ════
         provider_layout = self._page_layouts["provider"]
 
         # Gitee 账号绑定（保持原默认页顶部位置）
+        # [PERF L3] GiteeCard 链（gateway.auth + requests ~155ms）下沉到构造期局部
+        # import：顶层 import 曾在「点设置同步 import 主卡」时拉链（plan #29 实测
+        # import 909ms 大头之一）。构造时才拉，点开设置的 import 段变快。
+        from app.widgets.cards.settings.gitee_card import GiteeCard
+
         self.giteeCard = GiteeCard(self)
         provider_layout.addWidget(self.giteeCard)
 
@@ -521,8 +653,8 @@ class LLMSettingsCard(SystemCardFrame):
             icon=get_icon("大模型"),
             configItem=self.cfg.llm_saved_providers,
             defaultProviderItem=self.cfg.llm_selected_model,
-            title="已保存的服务商",
-            content="管理已配置的大模型服务商",
+            title="已保存的供应商",
+            content="管理已配置的大模型供应商",
             parent=self,
             home=self,
         )
@@ -530,84 +662,25 @@ class LLMSettingsCard(SystemCardFrame):
         provider_layout.addStretch(1)
 
         # ════ Hooks 页 ════
-        hooks_layout = self._page_layouts["hooks"]
-
-        from app.widgets.cards.settings.hook_setting_card import HookListSettingCard
-
-        hook_manager = getattr(self.parent(), "backend", None)
-        if hook_manager:
-            hook_manager = hook_manager.hook_manager
-
-        self.hookListCard = HookListSettingCard(
-            icon=get_icon("hooks"),
-            title="Hooks 管理",
-            content="管理全局 Hooks",
-            parent=self,
-            home=self,
-            hook_manager=hook_manager,
-        )
-        hooks_layout.addWidget(self.hookListCard)
-        hooks_layout.addStretch(1)
+        # [PERF L3/#34] Hooks 页整体下沉懒构造（同 MCP 页模式）：hook_setting_card
+        # 模块首次加载 + HookListSettingCard 构造实测 ~400ms，随主卡构造启动纯属
+        # 浪费（用户可能整场会话不进 Hooks 页）。首次进页时才构建。
+        self.hookListCard = None
 
         # ════ MCP 页 ════
-        mcp_layout = self._page_layouts["mcp"]
-        self.mcpListCard = MCPListSettingCard(
-            icon=get_icon("MCP"),
-            title="MCP 服务器",
-            content="管理 MCP Server 连接",
-            parent=self,
-        )
-        mcp_layout.addWidget(self.mcpListCard)
-        mcp_layout.addStretch(1)
+        # [PERF L3] MCP 页整体下沉懒构造：mcp_setting_card 顶层 import app.tools.mcp_tools
+        # = mcp SDK 全家桶（plan #29 实测 cum 598.9ms，含 mcp-eventloop 常驻线程），
+        # 随主卡构造启动纯属浪费。改首次进入 MCP 页时才构建（_ensure_page_ready），
+        # ConfigSync/mcp-eventloop 等常驻资源同步推迟到进入页后。
+        self.mcpListCard = None
 
-        # ════ LSP 页 ════
-        lsp_layout = self._page_layouts["lsp"]
-
-        from app.widgets.cards.settings.lsp_setting_card import LspListSettingCard
-
-        self.lspListCard = LspListSettingCard(
-            icon=get_icon("lsp"),
-            title="LSP 语言服务器",
-            content="代码智能与诊断",
-            parent=self,
-        )
-        lsp_layout.addWidget(self.lspListCard)
-        lsp_layout.addStretch(1)
-
-        # ════ 工具 / 智能体 / 技能 启停（按插件维度 D9/D10，各自独立分页）════
-        tools_layout = self._page_layouts["tools"]
-        self.pluginToolCard = PluginComponentsCard(
-            components=("tools",),
-            title="工具启用",
-            content="按插件控制其工具的启停",
-            icon=FluentIcon.DEVELOPER_TOOLS,
-            parent=self,
-        )
-        tools_layout.addWidget(self.pluginToolCard)
-        tools_layout.addStretch(1)
-
-        agents_layout = self._page_layouts["agents"]
-        self.pluginAgentCard = PluginComponentsCard(
-            components=("agents",),
-            title="智能体启用",
-            content="按插件控制其智能体的启停",
-            icon=get_icon("智能体"),
-            parent=self,
-        )
-        agents_layout.addWidget(self.pluginAgentCard)
-        agents_layout.addStretch(1)
-
-        # ════ 上下文管理页（按插件控制上下文层启停 + 阈值）════
-        context_layout = self._page_layouts["context"]
-        self.pluginContextCard = PluginComponentsCard(
-            components=("context_tiers", "budget_resolvers"),
-            title="上下文管理",
-            content="按插件控制上下文层（截断 / 落盘 / 压缩）的启停",
-            icon=get_icon("上下文"),
-            parent=self,
-        )
-        context_layout.addWidget(self.pluginContextCard)
-        context_layout.addStretch(1)
+        # ════ LSP / 工具 / 智能体 / 上下文 四页：卡片下沉懒构造 ════
+        # 四张卡各自 2~6ms + 数十控件，用户可能整场不进这些页 → 首次进页才建
+        # （_ensure_page_ready → _build_*_page）。占位 None 让外部 getattr 探测安全。
+        self.lspListCard = None
+        self.pluginToolCard = None
+        self.pluginAgentCard = None
+        self.pluginContextCard = None
 
         # 技能启用（按插件/内置/用户分组，行在展开后分批构建）
         skills_layout = self._page_layouts["skills"]
@@ -628,14 +701,10 @@ class LLMSettingsCard(SystemCardFrame):
         # 首次进页（_ensure_page_ready）或显示后空闲帧（_prefetch_pages 错峰）。
 
         # ════ 插件设置页（主从：全部插件清单 + 配置/权限/关于 详情）════
-        # 页面 UI 轻量，数据在首次进页时 reload（rebuild_plugin_cards 触发）：
-        # 打开设置的那一帧不读插件清单、不建 60+ 列表行。
-        self.pluginSettingsPage = PluginSettingsPage(self)
-        self._plugin_cards_widget = self.pluginSettingsPage  # 兼容既有可见性控制
-        self._page_layouts["plugins"].addWidget(self.pluginSettingsPage, 1)
-        # 筛选 chips 挂到全宽顶部条（返回按钮右侧），跨父级 reparent 由 Qt 处理
-        self._chips_holder.layout().insertWidget(0, self.pluginSettingsPage.filter_bar)
-        self._plugin_cards_widget.setVisible(False)
+        # 容器也下沉懒建（实测 5.7ms + 筛选 chips 一片控件）：首次进入插件页时
+        # 由 rebuild_plugin_cards → _ensure_plugins_page 建，随即 reload 列表数据。
+        self.pluginSettingsPage = None
+        self._plugin_cards_widget = None  # 兼容既有可见性控制（未建时为 None）
         # 左侧导航：按「有无插件」显隐（只查清单不构造行；列表数据延迟到
         # 首次进入该页 reload，见 _ensure_page_ready）
         self._sync_plugin_nav_visibility()
@@ -644,6 +713,7 @@ class LLMSettingsCard(SystemCardFrame):
 
         # 连接信号
         # 注意：只有真正影响外观的变更才走 _on_config_changed（触发全量刷新）
+        self.cfg.ui_font_family.valueChanged.connect(self._on_config_changed)
         self.cfg.llm_font_family.valueChanged.connect(self._on_config_changed)
         self.cfg.ui_font_size.valueChanged.connect(self._on_config_changed)
         self.cfg.ui_theme_style.valueChanged.connect(self._on_config_changed)
@@ -652,15 +722,8 @@ class LLMSettingsCard(SystemCardFrame):
         self.cfg.llm_api_port.valueChanged.connect(self._on_llm_api_port_changed)
 
         # 列表形式配置卡片手风琴：展开一个时自动收起其他
-        self._list_cards = [
-            self.llmProviderCard,
-            self.hookListCard,
-            self.mcpListCard,
-            self.pluginToolCard,
-            self.pluginAgentCard,
-            self.llmSkillsCard,
-            self.lspListCard,
-        ]
+        # 懒构造页的卡片在各自 builder 里经 _register_list_card 增量补入
+        self._list_cards = [c for c in (self.llmProviderCard, self.llmSkillsCard) if c is not None]
         self._apply_list_accordion()
 
     # ── 懒构造分页（首次进页/空闲帧预热时才构建，见 _ensure_page_ready）───
@@ -668,10 +731,25 @@ class LLMSettingsCard(SystemCardFrame):
     def _build_common_page(self):
         """通用设置页：开关与通知卡"""
         common_layout = self._page_layouts["common"]
+        common_layout.setContentsMargins(16, 4, 16, 12)
+        common_layout.setSpacing(0)
+        self._common_sections = []
 
+        def add_section(text):
+            label = QLabel(text, self)
+            label.setStyleSheet(self._nav_group_style())
+            common_layout.addWidget(label)
+            self._common_sections.append(label)
+
+        add_section("项目与工作区")
+        # 默认项目目录：未绑定根目录的项目在此自动建目录（可更改/恢复默认）
+        self.workspacesDirCard = WorkspacesDirCard(self.cfg, parent=self)
+        common_layout.addWidget(self.workspacesDirCard)
+
+        add_section("启动与运行")
         # 锁屏远程
-        self.lockRemoteCard = SwitchSettingCard(
-            FluentIcon.SYNC,
+        self.lockRemoteCard = _PreferenceSwitch(
+            AppIcon.SYNC,
             "锁屏远程",
             "保持系统唤醒、屏幕常亮。",
             configItem=self.cfg.lock_screen_remote_enabled,
@@ -681,7 +759,7 @@ class LLMSettingsCard(SystemCardFrame):
         common_layout.addWidget(self.lockRemoteCard)
 
         # 开机自启
-        self.autoStartCard = SwitchSettingCard(
+        self.autoStartCard = _PreferenceSwitch(
             get_icon("开机自动启动"),
             "开机自启",
             "系统启动时自动运行 Drifox",
@@ -692,8 +770,8 @@ class LLMSettingsCard(SystemCardFrame):
         common_layout.addWidget(self.autoStartCard)
 
         # 单实例限制：同时只允许运行一个实例
-        self.singleInstanceCard = SwitchSettingCard(
-            FluentIcon.LAYOUT,
+        self.singleInstanceCard = _PreferenceSwitch(
+            AppIcon.LAYOUT,
             "单实例限制",
             "开启后限制一个 Drifox 实例，重启生效",
             configItem=self.cfg.enable_single_instance,
@@ -701,19 +779,11 @@ class LLMSettingsCard(SystemCardFrame):
         )
         common_layout.addWidget(self.singleInstanceCard)
 
-        # 简洁模式：工具调用/思考块折叠显示
-        self.compactToolCard = SwitchSettingCard(
-            FluentIcon.MENU,
-            "简洁模式",
-            "工具与思考归拢到可滚动区域",
-            configItem=self.cfg.ui_compact_tool_area,
-            parent=self,
-        )
-        common_layout.addWidget(self.compactToolCard)
+        add_section("消息与输入")
 
         # 消息身份行：每条消息顶部显示发送者头像 + 名称（插件可覆盖身份）
-        self.messageIdentityCard = SwitchSettingCard(
-            FluentIcon.PEOPLE,
+        self.messageIdentityCard = _PreferenceSwitch(
+            AppIcon.PEOPLE,
             "消息身份行",
             "每条消息显示发送者头像与名称",
             configItem=self.cfg.ui_message_identity,
@@ -722,8 +792,8 @@ class LLMSettingsCard(SystemCardFrame):
         common_layout.addWidget(self.messageIdentityCard)
 
         # 灰度开关：纯 Qt 消息渲染器（MarkdownBlockViewer 替代 QWebEngineView）
-        self.qtRendererCard = SwitchSettingCard(
-            FluentIcon.CODE,
+        self.qtRendererCard = _PreferenceSwitch(
+            AppIcon.CODE,
             "纯 Qt 消息渲染（实验）",
             "消息正文改用原生控件渲染，显著降低内存占用",
             configItem=self.cfg.qt_message_renderer,
@@ -732,9 +802,9 @@ class LLMSettingsCard(SystemCardFrame):
         common_layout.addWidget(self.qtRendererCard)
 
         # 繁忙时 Enter 键行为：智能体运行时按 Enter 的动作（Ctrl+Enter 恒为另一行为）
-        self.busyEnterCard = OptionsSettingCard(
+        self.busyEnterCard = _PreferenceChoice(
             self.cfg.busy_enter_behavior,
-            FluentIcon.SEND,
+            AppIcon.SEND,
             "繁忙时 Enter 键行为",
             "仅在智能体运行时生效；Ctrl+Enter 使用另一行为",
             texts=["插话发送", "排队发送"],
@@ -743,8 +813,9 @@ class LLMSettingsCard(SystemCardFrame):
         common_layout.addWidget(self.busyEnterCard)
 
         # ── 通知设置（并入通用页）──
+        add_section("通知")
         # 智能体完成通知
-        self.llmNotifyCard = SwitchSettingCard(
+        self.llmNotifyCard = _PreferenceSwitch(
             get_icon("提示"),
             "智能体完成通知",
             "窗口不在前台时发送通知",
@@ -754,7 +825,7 @@ class LLMSettingsCard(SystemCardFrame):
         common_layout.addWidget(self.llmNotifyCard)
 
         # 通知提示音
-        self.llmSoundCard = OptionsSettingCard(
+        self.llmSoundCard = _PreferenceChoice(
             self.cfg.llm_notify_sound,
             get_icon("提示"),
             "通知提示音",
@@ -765,7 +836,7 @@ class LLMSettingsCard(SystemCardFrame):
         common_layout.addWidget(self.llmSoundCard)
 
         # 进入时崩溃通知
-        self.crashNotifyCard = SwitchSettingCard(
+        self.crashNotifyCard = _PreferenceSwitch(
             get_icon("提示"),
             "崩溃通知",
             "检测到上次异常退出时弹出提示横幅",
@@ -831,7 +902,7 @@ class LLMSettingsCard(SystemCardFrame):
         # WebGL 按需解禁（3D 图形需要）
         self.renderWebglCard = OptionsSettingCard(
             self.cfg.render_webgl,
-            FluentIcon.GLOBE,
+            AppIcon.GLOBE,
             "WebGL / 3D 图形",
             "关闭可省 GPU 进程内存",
             texts=["自动", "开", "关"],
@@ -842,7 +913,7 @@ class LLMSettingsCard(SystemCardFrame):
         # Chromium renderer 进程硬上限（内存治理核心项）
         self.renderProcessLimitCard = RangeSettingCard(
             self.cfg.render_renderer_process_limit,
-            FluentIcon.LAYOUT,
+            AppIcon.LAYOUT,
             "Renderer 进程上限",
             "消息卡片渲染进程数硬上限",
             parent=self,
@@ -853,7 +924,7 @@ class LLMSettingsCard(SystemCardFrame):
         # 单 renderer JS 堆上限
         self.renderJsHeapCard = RangeSettingCard(
             self.cfg.render_js_heap_mb,
-            FluentIcon.CLOUD,
+            AppIcon.CLOUD,
             "单卡片 JS 堆上限 (MB)",
             "限制单张消息卡片的内存",
             parent=self,
@@ -863,7 +934,7 @@ class LLMSettingsCard(SystemCardFrame):
 
         # Chromium 低内存模式
         self.renderLowEndCard = SwitchSettingCard(
-            FluentIcon.REMOVE_FROM,
+            AppIcon.REMOVE_FROM,
             "低内存模式",
             "压低渲染缓冲/缓存，抗锯齿略降",
             configItem=self.cfg.render_low_end_device_mode,
@@ -873,7 +944,7 @@ class LLMSettingsCard(SystemCardFrame):
 
         # 合成器平滑滚动
         self.renderSmoothCard = SwitchSettingCard(
-            FluentIcon.TILES,
+            AppIcon.TILES,
             "平滑滚动",
             "卡内滚动的合成器动画",
             configItem=self.cfg.render_smooth_scrolling,
@@ -883,7 +954,7 @@ class LLMSettingsCard(SystemCardFrame):
 
         # 后台渲染节流（长对话离屏卡片被降优先级 → 流式卡顿的解药）
         self.renderThrottleCard = SwitchSettingCard(
-            FluentIcon.PAUSE,
+            AppIcon.PAUSE,
             "关闭后台渲染节流",
             "离屏卡片不再被降优先级，抗流式卡顿",
             configItem=self.cfg.render_disable_background_throttling,
@@ -893,7 +964,7 @@ class LLMSettingsCard(SystemCardFrame):
 
         # 2D canvas 抗锯齿
         self.renderCanvasAACard = SwitchSettingCard(
-            FluentIcon.BRUSH,
+            AppIcon.BRUSH,
             "Canvas 抗锯齿",
             "开启后 echarts 图表边缘更平滑",
             configItem=self.cfg.render_canvas_aa,
@@ -903,7 +974,7 @@ class LLMSettingsCard(SystemCardFrame):
 
         # 共享 GL 上下文：省约 12.7% 内存；共用一个上下文被怀疑与多卡/图表闪烁相关
         self.renderShareGLCard = SwitchSettingCard(
-            FluentIcon.LAYOUT,
+            AppIcon.LAYOUT,
             "共享 GL 上下文",
             "省约 12% 内存；渲染闪烁时可尝试关闭",
             configItem=self.cfg.render_share_gl_contexts,
@@ -945,9 +1016,21 @@ class LLMSettingsCard(SystemCardFrame):
         self.cfg.ui_music_volume.valueChanged.connect(self._on_music_volume_changed)
         appearance_layout.addWidget(self.uiMusicCard)
 
+        # 系统关闭「动画效果」时的逃生口：全仓动效统一查 Animations.motion_enabled()
+        self.uiMotionCard = SwitchSettingCard(
+            AppIcon.SPEED_HIGH,
+            "始终播放动效",
+            "系统关闭动画效果时仍播放过渡动画",
+            configItem=self.cfg.ui_motion_always_on,
+            parent=self,
+        )
+        self.uiMotionCard.checkedChanged.connect(self._on_motion_override_changed)
+        appearance_layout.addWidget(self.uiMotionCard)
+
         # 界面字号 + 全局字体
         appearance_layout.addWidget(self.uiFontSizeCard)
         self._setup_font_card()
+        appearance_layout.addWidget(self.uiFontCard)
         appearance_layout.addWidget(self.llmFontCard)
 
         # 对话区宽度
@@ -970,7 +1053,7 @@ class LLMSettingsCard(SystemCardFrame):
 
         # 接收 Beta 版更新（含 prerelease）
         self.betaUpdateCard = SwitchSettingCard(
-            FluentIcon.UPDATE,
+            AppIcon.UPDATE,
             "接收 Beta 版更新",
             "检查更新时包含 Beta 预览版",
             configItem=self.cfg.allow_beta_update,
@@ -994,7 +1077,7 @@ class LLMSettingsCard(SystemCardFrame):
 
     def _apply_appearance_to_page(self, tab_id: str):
         """懒构造页建好后立即对齐当前全局外观（字号/主题刷新只覆盖已存在的控件）"""
-        page = self._page_scrolls.get(tab_id)
+        page = self._page_widgets.get(tab_id)
         if page is None:
             return
         try:
@@ -1018,8 +1101,10 @@ class LLMSettingsCard(SystemCardFrame):
         """
         self._sync_plugin_tabs()
         if not force and not self._plugin_cards_built:
+            # 未进过插件页：容器与列表都还不该建（toggle_settings 每次打开都会走到这里）
             self._sync_plugin_nav_visibility()
             return
+        self._ensure_plugins_page()
         if not self._sync_plugin_nav_visibility():
             return
         self._plugin_cards_built = True
@@ -1027,6 +1112,155 @@ class LLMSettingsCard(SystemCardFrame):
             self.pluginSettingsPage.reload(force=force)
         except Exception as e:
             logger.warning(f"[LLMSettingsCard] 插件设置页刷新失败: {e}")
+
+    def _build_mcp_page(self):
+        """MCP 页懒构造（首次进入时才拉 mcp_setting_card 模块 = mcp SDK 全家桶）。
+
+        下沉收益：主卡 import/构造不再拉 mcp SDK（cum 598.9ms）与 mcp-eventloop
+        常驻线程——用户可能整场会话不进 MCP 页。构造后补入手风琴列表（单卡增量
+        包装，防 _apply_list_accordion 整表重跑造成 setExpand 套娃）。
+        """
+        from app.widgets.cards.settings.mcp_setting_card import MCPListSettingCard
+
+        mcp_layout = self._page_layouts["mcp"]
+        self.mcpListCard = MCPListSettingCard(
+            icon=get_icon("MCP"),
+            title="MCP 服务器",
+            content="管理 MCP Server 连接",
+            parent=self,
+        )
+        mcp_layout.addWidget(self.mcpListCard)
+        mcp_layout.addStretch(1)
+        self._list_cards.append(self.mcpListCard)
+        self._wrap_list_card_accordion(self.mcpListCard)
+        # 信号链补接（#35）：卡片构建时把自身信号转发到主卡信号——controller 在
+        # ensure_settings_popup 接线期连的是主卡信号（懒态安全），进页后链路接通
+        self.mcpListCard.showAddCard.connect(self.showAddCard)
+        self.mcpListCard.showEditCard.connect(self.showEditCard)
+
+    def _build_hooks_page(self):
+        """Hooks 页懒构造（首次进入时才拉 hook_setting_card 模块 + HookListSettingCard）。
+
+        [PERF L3/#34] 原构造期建卡（模块加载 + 实例化实测 ~400ms）。
+        含原 hooks 分支的 HookManager 注入与首刷（原 _ensure_page_ready elif
+        hooks 逻辑并入）：构造期 parent 无 backend 时注入空 HookManager。
+        """
+        from app.widgets.cards.settings.hook_setting_card import HookListSettingCard
+
+        hooks_layout = self._page_layouts["hooks"]
+
+        hook_manager = getattr(self.parent(), "backend", None)
+        if hook_manager:
+            hook_manager = hook_manager.hook_manager
+
+        self.hookListCard = HookListSettingCard(
+            icon=get_icon("hooks"),
+            title="Hooks 管理",
+            content="管理全局 Hooks",
+            parent=self,
+            home=self,
+            hook_manager=hook_manager,
+        )
+        hooks_layout.addWidget(self.hookListCard)
+        hooks_layout.addStretch(1)
+        self._list_cards.append(self.hookListCard)
+        self._wrap_list_card_accordion(self.hookListCard)
+        # 信号链补接（#39b）：构建时把卡片四条信号转发到主卡信号（controller
+        # 接线期连主卡信号永存在，进 Hooks 页后链路接通——同 #35 MCP 模式）
+        self.hookListCard.showAddHookCard.connect(self.showAddHookCard)
+        self.hookListCard.showEditHookCard.connect(self.showEditHookCard)
+        self.hookListCard.hooksChanged.connect(self.hooksChanged)
+        self.hookListCard.hookToggled.connect(self.hookToggled)
+        # 原 hooks 懒分支：构造期 hook_manager 为 None 时注入空 HookManager + 首刷
+        if getattr(self.hookListCard, "_hook_manager", None) is None:
+            from app.core.hooks.hook_manager import HookManager
+
+            self.hookListCard._hook_manager = HookManager()
+        self.hookListCard._refresh(reload=True)
+
+    def _ensure_plugins_page(self):
+        """插件设置页容器懒建（幂等）：首次进插件页时才建列表及筛选控件
+
+        容器下沉收益：实测 5.7ms + 一片 chips 控件。列表数据仍由
+        rebuild_plugin_cards 随后的 reload 拉取，两段成本都推给首次进页。
+        """
+        if getattr(self, "pluginSettingsPage", None) is not None:
+            return
+        page = PluginSettingsPage(self)
+        self.pluginSettingsPage = page
+        self._plugin_cards_widget = page  # 兼容既有可见性控制
+        self._page_layouts["plugins"].addWidget(page, 1)
+        self._sync_plugin_nav_visibility()
+        # 首次进插件页时 _apply_fullwidth_mode 早于本函数执行（_set_active_page →
+        # 全宽模式 → 进页准备），那时 page 还不存在；建好后补一次，顶部条才会搬进左栏。
+        if self._current_tab == "plugins":
+            self._apply_fullwidth_mode("plugins")
+
+    def _register_list_card(self, card):
+        """懒构造卡片补入手风琴表 + 单卡包装（增量，防已包卡重复包）"""
+        self._list_cards.append(card)
+        self._wrap_list_card_accordion(card)
+
+    def _build_lsp_page(self):
+        """LSP 页懒构造：LspListSettingCard 构造 + 首刷（首次进页才付）"""
+        from app.widgets.cards.settings.lsp_setting_card import LspListSettingCard
+
+        lsp_layout = self._page_layouts["lsp"]
+        self.lspListCard = LspListSettingCard(
+            icon=get_icon("lsp"),
+            title="LSP 语言服务器",
+            content="代码智能与诊断",
+            parent=self,
+        )
+        lsp_layout.addWidget(self.lspListCard)
+        lsp_layout.addStretch(1)
+        self._register_list_card(self.lspListCard)
+
+    # 工具/智能体/上下文 三页同构：只差 components 维度与文案/图标
+    _PLUGIN_COMPONENT_SPECS = {
+        "tools": (
+            "pluginToolCard",
+            ("tools",),
+            "工具启用",
+            "按插件控制其工具的启停",
+            AppIcon.DEVELOPER_TOOLS,
+        ),
+        "agents": ("pluginAgentCard", ("agents",), "智能体启用", "按插件控制其智能体的启停", None),
+        "context": (
+            "pluginContextCard",
+            ("context_tiers", "budget_resolvers"),
+            "上下文管理",
+            "按插件控制上下文层（截断 / 落盘 / 压缩）的启停",
+            None,
+        ),
+    }
+
+    def _build_plugin_components_page(self, tab_id: str):
+        """工具/智能体/上下文页懒构造：PluginComponentsCard 构造（首刷由调用方补）"""
+        attr, components, title, content, icon = self._PLUGIN_COMPONENT_SPECS[tab_id]
+        if icon is None:
+            icon = get_icon("智能体" if tab_id == "agents" else "上下文")
+        layout = self._page_layouts[tab_id]
+        card = PluginComponentsCard(
+            components=components,
+            title=title,
+            content=content,
+            icon=icon,
+            parent=self,
+        )
+        setattr(self, attr, card)
+        layout.addWidget(card)
+        layout.addStretch(1)
+        self._register_list_card(card)
+
+    def _build_tools_page(self):
+        self._build_plugin_components_page("tools")
+
+    def _build_agents_page(self):
+        self._build_plugin_components_page("agents")
+
+    def _build_context_page(self):
+        self._build_plugin_components_page("context")
 
     def _apply_list_accordion(self):
         """为列表形式配置卡片应用手风琴效果
@@ -1036,23 +1270,30 @@ class LLMSettingsCard(SystemCardFrame):
         点击已展开卡片头部仍可正常收起。
         """
         for card in self._list_cards:
-            original_set_expand = card.setExpand
-            # 通过闭包捕获当前 card 和其他兄弟卡片
-            siblings = [c for c in self._list_cards if c is not card]
+            self._wrap_list_card_accordion(card)
 
-            def _wrapped_set_expand(is_expand, _orig=original_set_expand, _sibs=siblings, _card=card):
-                if is_expand:
-                    for sib in _sibs:
-                        if sib.isExpand:
-                            sib.setExpand(False)
-                _orig(is_expand)
-                # 展开后等动画/布局稳定，再把卡片内的「焦点 item」滚到弹窗顶部
-                # 例如：ProviderListSettingCard 滚到默认 provider；其他卡片 fallback 到第一项
-                if is_expand:
-                    # qfluentwidgets 展开动画通常 200ms+，等动画结束再算坐标
-                    QTimer.singleShot(350, lambda c=_card: self._scroll_focus_item_to_top(c))
+    def _wrap_list_card_accordion(self, card):
+        """单卡手风琴包装（增量入口：懒构造分页补建时只包新卡，防套娃）"""
+        original_set_expand = card.setExpand
 
-            card.setExpand = _wrapped_set_expand
+        def _siblings():
+            # 实时求值：懒构造页的卡片在包装之后才入场，快照会让后入场兄弟
+            # 不被「展开一个收起其他」覆盖（手风琴语义缺失）
+            return [c for c in self._list_cards if c is not card]
+
+        def _wrapped_set_expand(is_expand, _orig=original_set_expand, _sibs=_siblings, _card=card):
+            if is_expand:
+                for sib in _sibs():
+                    if sib.isExpand:
+                        sib.setExpand(False)
+            _orig(is_expand)
+            # 展开后等动画/布局稳定，再把卡片内的「焦点 item」滚到弹窗顶部
+            # 例如：ProviderListSettingCard 滚到默认 provider；其他卡片 fallback 到第一项
+            if is_expand:
+                # qfluentwidgets 展开动画通常 200ms+，等动画结束再算坐标
+                QTimer.singleShot(350, lambda c=_card: self._scroll_focus_item_to_top(c))
+
+        card.setExpand = _wrapped_set_expand
 
         # 两张开关卡都保持折叠（用户要求），点标题展开即可。
         # 若以后要恢复默认展开，必须在包装完成之后调用 setExpand——
@@ -1091,7 +1332,7 @@ class LLMSettingsCard(SystemCardFrame):
         self._hot_reload_timer.start()
 
     def _prefetch_skills(self):
-        """空闲帧预热：提前跑一次技能发现，让展开技能卡更跟手"""
+        """技能发现预热：只在进技能页时跑（原 showEvent 的 300ms 定时预热已下线）"""
         try:
             card = getattr(self, "llmSkillsCard", None)
             if card is None or getattr(card, "_discovered", True):
@@ -1110,8 +1351,11 @@ class LLMSettingsCard(SystemCardFrame):
             self.rebuild_plugin_cards(force=True)
             # force=True：热重载可能只改了组件内部的细项（工具/智能体增删），
             # 插件清单未变 → 签名相同 → 非 force 的脏检查会跳过，必须强制重建
+            # 懒构造：卡片未建的页跳过（首次进页时 refresh_components 自己会付）
             for card_name in ("pluginToolCard", "pluginAgentCard"):
-                getattr(self, card_name).refresh_components(force=True)
+                card = getattr(self, card_name, None)
+                if card is not None:
+                    card.refresh_components(force=True)
             logger.info("[LLMSettingsCard] 插件热重载后已刷新设置面板")
         except Exception as e:
             logger.warning(f"[LLMSettingsCard] 热重载后刷新设置面板失败: {e}")
@@ -1148,30 +1392,37 @@ class LLMSettingsCard(SystemCardFrame):
         """构建左侧导航面板：分组标题 + 图标导航项，顶部对齐，超高可滚动"""
         self._nav_buttons = {}
         self._nav_group_labels = []
+        self._nav_order = []  # 页序（供相邻页预热定位）
         nav = QFrame(self)
         nav.setObjectName("settingsSideNav")
         nav.setStyleSheet(self._nav_frame_style())
 
         outer = QVBoxLayout(nav)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
+        outer.setContentsMargins(5, 7, 6, 4)
+        outer.setSpacing(5)
+        self._nav_search = SearchLineEdit(nav)
+        self._nav_search.setPlaceholderText("查找")
+        self._nav_search.setAccessibleName("查找设置页面")
+        self._nav_search.setClearButtonEnabled(True)
+        self._nav_search.returnPressed.connect(self._open_first_nav_match)
+        self._nav_search.searchSignal.connect(self._open_first_nav_match)
+        outer.addWidget(self._nav_search)
 
         # 分组数变多后高度可能超过卡片可视区，导航自身可滚动（内容与分页共用滚动条样式）
         scroll = ScrollArea(nav)
         scroll.setWidgetResizable(True)
+        install_fast_wheel(scroll)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setStyleSheet(SystemCardFrame._scroll_style())
 
         body = QWidget()
         body.setStyleSheet("background: transparent;")
         body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(4, 8, 8, 8)
-        body_layout.setSpacing(4)
+        body_layout.setContentsMargins(0, 2, 3, 6)
+        body_layout.setSpacing(2)
 
-        for group_idx, (group_title, items) in enumerate(self.NAV_GROUPS):
+        for group_title, items in self.NAV_GROUPS:
             if group_title:
-                if group_idx > 0:
-                    body_layout.addSpacing(14)
                 label = QLabel(group_title, body)
                 label.setStyleSheet(self._nav_group_style())
                 self._nav_group_labels.append(label)
@@ -1186,28 +1437,64 @@ class LLMSettingsCard(SystemCardFrame):
                 # 高度固定、宽度铺满导航整行：选中态色块长度不再随文字长短变化
                 btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
                 btn.setCursor(Qt.PointingHandCursor)
-                btn.setStyleSheet(self._nav_btn_style(False))
+                # 样式统一由父容器一份 QSS 提供（objectName + active 属性选择器）：
+                # 13 个按钮逐个 setStyleSheet 会各触发一次全量 repolish（实测 24.8ms）
+                btn.setObjectName("settingsNavBtn")
+                btn.setProperty("active", "false")
                 btn.clicked.connect(lambda _checked=False, tid=tab_id: self._set_active_page(tid))
                 body_layout.addWidget(btn)
                 self._nav_buttons[tab_id] = btn
+                self._nav_order.append(tab_id)
+        self._nav_empty = QLabel("没有匹配的设置", body)
+        self._nav_empty.setAlignment(Qt.AlignCenter)
+        self._nav_empty.hide()
+        body_layout.addWidget(self._nav_empty)
+        self._has_plugins = False
+        self._nav_search.textChanged.connect(self._filter_nav)
         body_layout.addStretch(1)
 
         scroll.setWidget(body)
         # 内容层不透明实底（启用 Qt 滚动 blit），必须在 setWidget 之后
-        make_scroll_content_opaque(body, Colors.CARD_BG.format(alpha=255), 230, Colors.CONTENT_BG)
+        self._nav_scroll = scroll
+        self._apply_page_surface(scroll)
         outer.addWidget(scroll)
         # 宽度按最长项自适应（sizeHint 已含图标/文字/内边距，只补左侧指示条与外边距）
         widest = max((btn.sizeHint().width() for btn in self._nav_buttons.values()), default=150)
-        nav.setFixedWidth(max(150, min(196, widest + 12)))
+        nav.setFixedWidth(max(180, min(208, widest + 20)))
         self._nav_full_width = nav.width()  # 全宽模式收起/展开动画的目标宽度
         self._nav_frame = nav
         # 供动态插件 tab 按钮插入（_sync_plugin_tabs）
         self._nav_body_layout = body_layout
         return nav
 
+    def _filter_nav(self) -> None:
+        query = self._nav_search.text().strip().casefold()
+        any_match = False
+        for label, (group, items) in zip(self._nav_group_labels, self.NAV_GROUPS):
+            keys = [key for key, _, _ in items]
+            if "plugins" in keys:
+                keys.extend(self._plugin_tab_infos)
+            group_match = False
+            for key in keys:
+                button = self._nav_buttons[key]
+                terms = f"{group} {button.text()} {key} {self._NAV_KEYWORDS.get(key, '')}"
+                match = query in terms.casefold() and (key != "plugins" or self._has_plugins)
+                button.setVisible(match)
+                group_match |= match
+            label.setVisible(group_match)
+            any_match |= group_match
+        self._nav_empty.setVisible(not any_match)
+
+    def _open_first_nav_match(self) -> None:
+        for index in range(self._nav_body_layout.count()):
+            button = self._nav_body_layout.itemAt(index).widget()
+            if isinstance(button, QToolButton) and not button.isHidden():
+                button.click()
+                return
+
     @staticmethod
     def _resolve_nav_icon(icon_src) -> QIcon:
-        """导航图标源 → QIcon：字符串走主题感知资源图标，FluentIcon 枚举走动态主题图标"""
+        """导航图标源 → QIcon：字符串走主题感知资源图标，AppIcon 枚举走动态主题图标"""
         if isinstance(icon_src, str):
             return get_icon(icon_src)
         # FluentIconBase.icon() 在调用瞬间把当前主题烧进静态 QIcon（文件名含颜色），
@@ -1216,10 +1503,15 @@ class LLMSettingsCard(SystemCardFrame):
             return icon_src.qicon()
         return icon_src.icon() if hasattr(icon_src, "icon") else icon_src
 
+    @staticmethod
+    def _apply_page_surface(scroll):
+        make_scroll_content_opaque(scroll.widget(), Colors.CARD_BG.format(alpha=255), 230, Colors.CONTENT_BG)
+
     def _make_page(self) -> tuple:
         """创建单个分页：独立 QScrollArea + 垂直内容布局"""
         page = ScrollArea(self)
         page.setWidgetResizable(True)
+        install_fast_wheel(page)
         page.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         page.setStyleSheet(SystemCardFrame._scroll_style())
 
@@ -1230,15 +1522,18 @@ class LLMSettingsCard(SystemCardFrame):
         layout.setSpacing(6)
         page.setWidget(inner)
         # 内容层不透明实底（启用 Qt 滚动 blit），必须在 setWidget 之后
-        make_scroll_content_opaque(inner, Colors.CARD_BG.format(alpha=255), 230, Colors.CONTENT_BG)
+        self._apply_page_surface(page)
         return page, layout
 
     def _set_active_page(self, tab_id: str):
         """切换左侧导航到指定分页"""
+        if tab_id == self._current_tab == "plugins":
+            self._apply_fullwidth_mode(tab_id)
+            return
         if tab_id not in self._nav_buttons or self._current_tab == tab_id:
             return
         self._current_tab = tab_id
-        self._pages_stack.setCurrentWidget(self._page_scrolls[tab_id])
+        self._pages_stack.setCurrentWidget(self._page_widgets[tab_id])
         self._update_nav_styles()
         self._apply_fullwidth_mode(tab_id)
         self._expand_page_cards(tab_id)
@@ -1258,24 +1553,68 @@ class LLMSettingsCard(SystemCardFrame):
         """
         full = self._is_fullwidth_tab(tab_id)
         try:
+            page = self.__dict__.get("pluginSettingsPage")
+            bar = self.__dict__.get("_page_bar")
+            if full and page is not None:
+                # 顶部条搬进左栏：右栏详情头部与「插件设置」标题同一行、都顶到顶
+                adopt = getattr(page, "adopt_page_header", None)
+                if adopt is not None:
+                    adopt(self._back_btn, self._page_title)
+                    if bar is not None:
+                        bar.setVisible(False)
+                page.set_list_visible(True)
+            else:
+                self._release_page_bar()
+            lock = self.__dict__.get("_content_height_lock")
+            if lock is not None:
+                if full and page is not None:
+                    lock.enable()
+                else:
+                    lock.disable()
             self._set_nav_collapsed(full, animate=full)
             back = getattr(self, "_back_btn", None)
             if back is not None:
                 back.setVisible(full)
-            bar = getattr(self, "_fullwidth_bar", None)
-            if bar is not None:
-                bar.setVisible(full)
+                if isinstance(back, QToolButton):
+                    back.setText("显示设置导航")
         except RuntimeError:
             pass  # __new__ 桩：跳过视觉同步
 
+    def _release_page_bar(self) -> None:
+        """把顶部条控件从插件页左栏搬回自己的容器（幂等，非插件页时需要）"""
+        page = self.__dict__.get("pluginSettingsPage")
+        release = getattr(page, "release_page_header", None)
+        if release is None or not release():
+            return
+        bar_layout = self.__dict__.get("_bar_layout")
+        bar = self.__dict__.get("_page_bar")
+        if bar_layout is not None:
+            bar_layout.addWidget(self._back_btn, 0)
+            bar_layout.addWidget(self._page_title, 1)
+        self._page_title.setVisible(True)
+        if bar is not None:
+            bar.setVisible(True)
+
+    def _toggle_plugin_navigation(self):
+        if self.pluginSettingsPage is not None and self.pluginSettingsPage.list_hidden():
+            self._apply_fullwidth_mode("plugins")
+        else:
+            self._exit_fullwidth_mode()
+
     def _exit_fullwidth_mode(self) -> None:
-        """「← 返回设置」：恢复导航，只收返回按钮；顶部条（筛选 chips）保留"""
+        """恢复导航并保留当前插件表单。"""
         try:
             current = getattr(self, "_current_tab", None)
+            self._release_page_bar()
             self._set_nav_collapsed(False, animate=current == "plugins")
             back = getattr(self, "_back_btn", None)
             if back is not None:
-                back.setVisible(False)
+                page = self.__dict__.get("pluginSettingsPage")
+                if page is not None:
+                    page.set_list_visible(False)
+                    back.setText("选择插件")
+                else:
+                    back.setVisible(False)
         except RuntimeError:
             pass  # __new__ 桩：跳过视觉同步
 
@@ -1290,48 +1629,38 @@ class LLMSettingsCard(SystemCardFrame):
             if nav is None:
                 return
             full_w = getattr(self, "_nav_full_width", 0) or nav.width() or 160
-            old_anim = getattr(self, "_nav_anim", None)
-            if old_anim is not None:
-                old_anim.stop()
+            anim = getattr(self, "_nav_anim", None)
+            target = 0 if collapsed else full_w
             if not animate or not Animations.motion_enabled():
+                if anim is not None:
+                    anim.stop()
+                nav.setFixedWidth(full_w)
                 nav.setVisible(not collapsed)
                 return
-            # 动画路径幂等守卫：目标状态已达成时不重放。普通 tab 之间切换也会
-            # 走展开分支，无守卫时导航每次都被置 0 再撑开，肉眼可见闪一下
-            if collapsed and not nav.isVisible():
+            if anim is not None and anim.state() == QPropertyAnimation.Running:
+                if anim.endValue() == target:
+                    return
+                anim.stop()
+            elif collapsed == nav.isHidden():
                 return
-            if not collapsed and nav.isVisible() and nav.maximumWidth() >= full_w:
-                return
-            if collapsed:
-                start = nav.width() or full_w
-                nav.setMinimumWidth(0)
-                nav.setMaximumWidth(start)
+            start = 0 if nav.isHidden() else nav.width()
+            nav.setMinimumWidth(0)
+            nav.setMaximumWidth(start)
+            nav.show()
+            if anim is None:
                 anim = QPropertyAnimation(nav, b"maximumWidth", nav)
-                anim.setDuration(Animations.NORMAL_MS)
-                anim.setStartValue(start)
-                anim.setEndValue(0)
-                anim.setEasingCurve(Animations.EASE_EXIT)
+                self._nav_anim = anim
 
-                def _on_hide_done():
-                    nav.setVisible(False)
-                    nav.setFixedWidth(full_w)
+                def finish():
+                    if anim.endValue() == 0:
+                        nav.hide()
+                    nav.setFixedWidth(self._nav_full_width)
 
-                anim.finished.connect(_on_hide_done)
-            else:
-                nav.setMinimumWidth(0)
-                nav.setMaximumWidth(0)
-                nav.setVisible(True)
-                anim = QPropertyAnimation(nav, b"maximumWidth", nav)
-                anim.setDuration(Animations.NORMAL_MS)
-                anim.setStartValue(0)
-                anim.setEndValue(full_w)
-                anim.setEasingCurve(Animations.EASE_ENTER)
-
-                def _on_show_done():
-                    nav.setFixedWidth(full_w)
-
-                anim.finished.connect(_on_show_done)
-            self._nav_anim = anim
+                anim.finished.connect(finish)
+            anim.setDuration(max(1, round(Animations.NORMAL_MS * abs(target - start) / full_w)))
+            anim.setStartValue(start)
+            anim.setEndValue(target)
+            anim.setEasingCurve(Animations.EASE_EXIT if collapsed else Animations.EASE_ENTER)
             anim.start()
         except RuntimeError:
             pass  # __new__ 桩：跳过动画
@@ -1349,9 +1678,13 @@ class LLMSettingsCard(SystemCardFrame):
             has_plugins = bool(pm.is_initialized() and pm.list_plugins())
         except Exception:
             has_plugins = False
-        self._plugin_cards_widget.setVisible(has_plugins)
+        # 容器懒建：未进插件页时 _plugin_cards_widget 为 None，只同步导航显隐
+        widget = getattr(self, "_plugin_cards_widget", None)
+        if widget is not None:
+            widget.setVisible(has_plugins)
         try:
-            self._nav_buttons["plugins"].setVisible(has_plugins)
+            self._has_plugins = has_plugins
+            self._filter_nav()
         except Exception:
             pass
         return has_plugins
@@ -1385,12 +1718,16 @@ class LLMSettingsCard(SystemCardFrame):
             self._plugin_tab_pages.pop(key, None)
             self._page_ready.discard(key)
             btn = self._nav_buttons.pop(key, None)
+            # __dict__ 直取：__new__ 桩未初始化 QObject，getattr 会抛 RuntimeError
+            order = self.__dict__.get("_nav_order")
+            if order is not None and key in order:
+                order.remove(key)
             if btn is not None:
                 nav_layout = getattr(self, "_nav_body_layout", None)
                 if nav_layout is not None:
                     nav_layout.removeWidget(btn)
                 btn.deleteLater()
-            page = self._page_scrolls.pop(key, None)
+            page = self._page_widgets.pop(key, None)
             self._page_layouts.pop(key, None)
             if page is not None:
                 self._pages_stack.removeWidget(page)
@@ -1399,7 +1736,7 @@ class LLMSettingsCard(SystemCardFrame):
                 removed_current = True
         if removed_current:
             self._current_tab = "plugins"
-            fallback = self._page_scrolls.get("plugins")
+            fallback = self._page_widgets.get("plugins")
             if fallback is not None:
                 self._pages_stack.setCurrentWidget(fallback)
             self._update_nav_styles()
@@ -1415,28 +1752,35 @@ class LLMSettingsCard(SystemCardFrame):
             infos[key] = info
             btn = QToolButton(self._nav_frame)
             btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-            btn.setIcon(self._resolve_nav_icon(info.icon if info.icon is not None else FluentIcon.APPLICATION))
+            btn.setIcon(self._resolve_nav_icon(info.icon if info.icon is not None else AppIcon.APPLICATION))
             btn.setIconSize(QSize(18, 18))
             btn.setText(info.title)
             btn.setFixedHeight(36)
             # 与 _build_side_nav 一致：高度固定、宽度铺满导航整行
             btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             btn.setCursor(Qt.PointingHandCursor)
-            btn.setStyleSheet(self._nav_btn_style(False))
+            btn.setObjectName("settingsNavBtn")
+            btn.setProperty("active", "false")
             btn.clicked.connect(lambda _checked=False, tid=key: self._set_active_page(tid))
             self._nav_buttons[key] = btn
+            # __dict__ 直取：__new__ 桩未初始化 QObject，getattr 会抛 RuntimeError
+            order = self.__dict__.get("_nav_order")
+            if order is not None:
+                order.append(key)
             if insert_at is not None and nav_layout is not None:
                 nav_layout.insertWidget(insert_at + idx, btn)
             page, page_layout = self._make_page()
-            self._page_scrolls[key] = page
+            self._page_widgets[key] = page
             self._page_layouts[key] = page_layout
             self._pages_stack.addWidget(page)
         # 导航宽度按最长项自适应（上限与 _build_side_nav 一致）
         nav_frame = getattr(self, "_nav_frame", None)
         if nav_frame is not None and self._nav_buttons:
             widest = max(b.sizeHint().width() for b in self._nav_buttons.values())
-            nav_frame.setFixedWidth(max(150, min(196, widest + 12)))
+            nav_frame.setFixedWidth(max(180, min(208, widest + 20)))
             self._nav_full_width = nav_frame.width()
+        if "_nav_search" in self.__dict__:
+            self._filter_nav()
 
     def _build_plugin_tab_page(self, tab_key: str):
         """首次进入插件大 tab 时实例化页面（懒构造；失败不标 ready 由 _ensure_page_ready 重试）"""
@@ -1465,16 +1809,9 @@ class LLMSettingsCard(SystemCardFrame):
             builder = self._LAZY_PAGE_BUILDERS.get(tab_id)
             if builder is not None:
                 getattr(self, builder)()
-                self._apply_appearance_to_page(tab_id)
-            elif tab_id == "hooks":
-                # 构造期 hook_manager 为 None（parent 无 backend），原实现在
-                # controller 里构造完立刻注入并全量重渲染一次（实测 ~0.7s）
-                if getattr(self.hookListCard, "_hook_manager", None) is None:
-                    from app.core.hooks.hook_manager import HookManager
-
-                    self.hookListCard._hook_manager = HookManager()
-                self.hookListCard._refresh(reload=True)
-            elif tab_id in ("tools", "agents", "context"):
+            # 内容刷新：懒建卡在该卡存在后才能同步（tools/agents/context 首刷较重，
+            # 不能放在 builder 里连同构造一超付——与既有页保持同一节奏）
+            if tab_id in ("tools", "agents", "context"):
                 card = getattr(
                     self,
                     {"tools": "pluginToolCard", "agents": "pluginAgentCard", "context": "pluginContextCard"}[tab_id],
@@ -1488,6 +1825,8 @@ class LLMSettingsCard(SystemCardFrame):
                 self._prefetch_skills()
             elif tab_id.startswith("tab:"):
                 self._build_plugin_tab_page(tab_id)
+            # 建完后统一对齐当前全局外观（字号/主题刷新只覆盖已存在控件）
+            self._apply_appearance_to_page(tab_id)
         except Exception as e:
             # 失败不标记 ready：否则该页内容会永久为空且不再重试
             logger.warning(f"[LLMSettingsCard] {tab_id} 页首次准备失败: {e}")
@@ -1497,6 +1836,11 @@ class LLMSettingsCard(SystemCardFrame):
     def _expand_page_cards(self, tab_id: str):
         """进入分页时展开页内可展开卡片：进页即见列表，无需再点一次标题栏"""
         self._ensure_page_ready(tab_id)
+        page_widget = self.__dict__.get("_plugin_tab_pages", {}).get(tab_id)
+        if page_widget is not None:
+            from app.utils.theme_style import ensure_theme_fresh
+
+            ensure_theme_fresh(page_widget)
         layout = self._page_layouts.get(tab_id)
         if layout is None:
             return
@@ -1525,24 +1869,67 @@ class LLMSettingsCard(SystemCardFrame):
                     card.toggleExpand()
             except Exception as e:
                 logger.warning(f"[LLMSettingsCard] {tab_id} 页卡片展开失败: {e}")
-        page = self._page_scrolls.get(tab_id)
-        if page is not None:
+        page = self._page_widgets.get(tab_id)
+        if isinstance(page, ScrollArea):
             page.verticalScrollBar().setValue(0)
 
     def _update_nav_styles(self):
-        for tab_id, btn in self._nav_buttons.items():
-            css = self._nav_btn_style(tab_id == self._current_tab)
-            # setStyleSheet 对同串也会全量 repolish（Qt5 不短路），13 个导航按钮
-            # 每次外观刷新都重写一遍，短路掉
-            if css != btn.styleSheet():
-                btn.setStyleSheet(css)
+        """切换导航选中态：只动变化的那两个按钮（动态属性 + 定点 repolish）
+
+        `_nav_qss_dirty` 由字号/字族变更置位（见 _on_config_changed）：按钮 QSS
+        内嵌 font_size_css / get_font_family_css，必须重设父容器 QSS 才吃到新值。
+
+        ⚠ 收益是可维护性，不是性能。早期记录的「逐按钮 setStyleSheet 实测
+        24.8ms」是抓栈采样的失真值——该法把「在等别人」算成「自己在花」
+        （本项目已三次确认：#9 信号连接 197.9ms→实际 0.1ms、#28
+        scroll_bar.__initWidget 216ms→实际 0.02ms、本条 24.8ms→实际
+        0.87ms）。wall-clock 复测：换色后基线逐按钮重设 0.87ms，本实现的
+        父容器重设 1.57ms（反而约 +0.7ms）；同态重复调用 0.02ms vs 0.04ms。
+        换来的是 QSS 只有一处定义、不必逐控件同步，不是省时间。
+        """
+        if self.__dict__.get("_nav_qss_dirty", False):
+            self._nav_qss_dirty = False
+            nav = self.__dict__.get("_nav_frame")
+            if nav is not None:
+                from app.utils.design_tokens import set_style_sheet_if_changed
+
+                set_style_sheet_if_changed(nav, self._nav_frame_style())
+        prev = self.__dict__.get("_styled_tab")
+        cur = self.__dict__.get("_current_tab")
+        if prev == cur:
+            return
+        self._styled_tab = cur
+        if "_page_title" in self.__dict__ and cur in self._nav_buttons:
+            self._page_title.setText(self._nav_buttons[cur].text())
+        for tab_id in (prev, cur):
+            btn = self._nav_buttons.get(tab_id) if tab_id else None
+            if btn is None:
+                continue
+            want = "true" if tab_id == cur else "false"
+            if btn.property("active") == want:
+                continue
+            btn.setProperty("active", want)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+            btn.update()
 
     def _nav_frame_style(self) -> str:
+        """导航面板 QSS：面板底 + 导航按钮全部样式（选中态走 active 动态属性）
+
+        按钮样式集中在一份父容器 QSS：原来每个按钮各自 setStyleSheet（Qt5 对
+        同串也不短路，会全量 repolish）。⚠ 动机是可维护性不是性能：实测父容器
+        重设 1.57ms 反而比逐按钮 0.87ms 略贵，省下的是「QSS 只有一处定义」，
+        不是毫秒。_nav_btn_style 仍是唯一真源，字号/字族改动直接反映到这里。
+        """
+        inactive = self._nav_btn_style(False).replace("QToolButton", "QToolButton#settingsNavBtn")
+        active = self._nav_btn_style(True).replace("QToolButton", 'QToolButton#settingsNavBtn[active="true"]')
         return f"""
             QFrame#settingsSideNav {{
                 background: transparent;
-                border-right: 1px solid {Colors.BORDER};
+                border-right: 1px solid {Colors.DIVIDER_COLOR};
             }}
+            {inactive}
+            {active}
         """
 
     @staticmethod
@@ -1568,14 +1955,17 @@ class LLMSettingsCard(SystemCardFrame):
         """
 
     @staticmethod
+    def _page_title_style() -> str:
+        return f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(19)} font-weight: 600;"
+
+    @staticmethod
     def _nav_group_style() -> str:
         return f"""
             QLabel {{
                 color: {Colors.TEXT_SECONDARY};
-                {font_size_css(10)}
+                {font_size_css(11)}
                 font-weight: bold;
-                letter-spacing: 1px;
-                padding: 2px 10px;
+                padding: 12px 8px 4px;
                 background: transparent;
                 {get_font_family_css()}
             }}
@@ -1586,20 +1976,19 @@ class LLMSettingsCard(SystemCardFrame):
         if active:
             return f"""
                 QToolButton {{
-                    color: {Colors.TEXT_ACCENT};
+                    color: {Colors.TEXT_PRIMARY};
                     {font_size_css(13)}
                     font-weight: bold;
                     padding: 0 10px;
                     border: none;
-                    border-left: 3px solid {Colors.TEXT_ACCENT};
                     border-radius: 6px;
                     text-align: left;
-                    background-color: {Colors.TAB_ACTIVE_BG};
+                    background-color: {Colors.HOVER_BG_STRONG};
                     {get_font_family_css()}
                 }}
                 QToolButton:hover, QToolButton:pressed {{
-                    color: {Colors.TEXT_ACCENT};
-                    background-color: {Colors.TAB_ACTIVE_BG};
+                    color: {Colors.TEXT_PRIMARY};
+                    background-color: {Colors.HOVER_BG_STRONG};
                 }}
                 QToolButton:focus {{
                     outline: none;
@@ -1607,11 +1996,11 @@ class LLMSettingsCard(SystemCardFrame):
             """
         return f"""
             QToolButton {{
-                color: {Colors.TEXT_SECONDARY};
+                color: {Colors.TEXT_PRIMARY};
                 {font_size_css(13)}
+                font-weight: normal;
                 padding: 0 10px;
                 border: none;
-                border-left: 3px solid transparent;
                 border-radius: 6px;
                 text-align: left;
                 background-color: transparent;
@@ -1651,13 +2040,21 @@ class LLMSettingsCard(SystemCardFrame):
         _TRC.timer_start("llm_nav")
         if self._nav_frame is not None:
             set_style_sheet_if_changed(self._nav_frame, self._nav_frame_style())
+        set_style_sheet_if_changed(
+            self.title_label,
+            f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(16)} font-weight: 600;",
+        )
         if hasattr(self, "_nav_buttons"):
             self._update_nav_styles()
         _back_btn = getattr(self, "_back_btn", None)
+        if "_page_title" in self.__dict__:
+            set_style_sheet_if_changed(self._page_title, self._page_title_style())
         if _back_btn is not None:
             set_style_sheet_if_changed(_back_btn, self._back_btn_style())
         _nav_group_css = self._nav_group_style()
         for label in getattr(self, "_nav_group_labels", []):
+            set_style_sheet_if_changed(label, _nav_group_css)
+        for label in getattr(self, "_common_sections", []):
             set_style_sheet_if_changed(label, _nav_group_css)
         _TRC.timer_end("llm_nav")
         # [PERF] 只刷滚动条控件自身：对 QScrollArea setStyleSheet 会 repolish
@@ -1667,13 +2064,20 @@ class LLMSettingsCard(SystemCardFrame):
             from app.utils.design_tokens import get_unified_scrollbar_style
 
             sb_style = get_unified_scrollbar_style(8)
-            for page in getattr(self, "_page_scrolls", {}).values():
+            for page in (self.__dict__.get("_nav_scroll"), *getattr(self, "_page_widgets", {}).values()):
+                if not isinstance(page, ScrollArea):
+                    continue
+                self._apply_page_surface(page)
                 for sb in (page.verticalScrollBar(), page.horizontalScrollBar()):
                     if sb is not None:
                         set_style_sheet_if_changed(sb, sb_style)
         except Exception:
             pass
         _TRC.timer_end("llm_sb")
+        from app.utils.theme_style import refresh_page_theme
+
+        for widget in self.__dict__.get("_plugin_tab_pages", {}).values():
+            refresh_page_theme(widget)
         # 插件页是自定义行控件（非 SettingCard/SystemCardFrame），不在上面两条
         # 刷新路径的 findChildren 范围内，单独刷一次行样式（选中/hover 用主题色）
         try:
@@ -1693,7 +2097,7 @@ class LLMSettingsCard(SystemCardFrame):
         )
         self.uiChatWidthCard = OptionsSettingCard(
             self.cfg.ui_chat_width,
-            FluentIcon.LAYOUT,
+            AppIcon.LAYOUT,
             "对话区宽度",
             "窗口过宽时限制内容宽度并居中",
             texts=["窄", "标准", "宽", "不限宽"],
@@ -1722,6 +2126,14 @@ class LLMSettingsCard(SystemCardFrame):
             icon=get_icon("主题风格"),
             parent=self,
         )
+
+    def _on_motion_override_changed(self, checked: bool) -> None:
+        """动效覆盖切换 → 丢弃系统偏好探测缓存
+
+        配置值本身实时生效，清缓存是为了让「关闭覆盖」时重新读一次系统
+        开关（用户可能在运行期动过系统设置），而不是沿用启动时的旧值。
+        """
+        Animations.refresh_reduce_motion()
 
     def _on_music_volume_changed(self, value: int) -> None:
         """主题音乐音量滑块 → 播放器（value 为 0~100）"""
@@ -1757,21 +2169,28 @@ class LLMSettingsCard(SystemCardFrame):
         from qfluentwidgets import SettingCard
 
         class FontSettingCard(SettingCard):
-            def __init__(self, title, content, cfg, parent=None):
-                super().__init__(FluentIcon.FONT, title, content, parent)
-                self.cfg = cfg
-                self._parent = parent
+            def __init__(self, title, content, item, parent):
+                super().__init__(AppIcon.FONT, title, content, parent)
+                self.cfg = parent.cfg
+                self.item = item
 
                 self.fontCombo = NoWheelFontComboBox()
                 self.fontCombo.setFixedWidth(180)
                 self.fontCombo.setSizeAdjustPolicy(QFontComboBox.SizeAdjustPolicy.AdjustToContents)
                 self._apply_font_combo_style()
-                current_font = cfg.llm_font_family.value
-                self.fontCombo.setCurrentFont(QFont(current_font))
                 self.fontCombo.currentFontChanged.connect(self._on_font_changed)
 
                 self.hBoxLayout.addWidget(self.fontCombo)
                 self.hBoxLayout.addSpacing(16)
+                item.valueChanged.connect(self._sync_font)
+                self._sync_font()
+
+            def _sync_font(self):
+                self.fontCombo.blockSignals(True)
+                try:
+                    self.fontCombo.setCurrentFont(QFont(self.item.value or system_font_family()))
+                finally:
+                    self.fontCombo.blockSignals(False)
 
             def _apply_font_combo_style(self):
                 self.fontCombo.setStyleSheet(ComboBoxStyles.dark_combo().replace("QComboBox", "QFontComboBox"))
@@ -1789,14 +2208,13 @@ class LLMSettingsCard(SystemCardFrame):
                 self._apply_font_combo_style()
 
             def _on_font_changed(self, font):
-                self.cfg.set(self.cfg.llm_font_family, font.family(), save=True)
-                if self._parent and hasattr(self._parent, "_on_config_changed"):
-                    self._parent._on_config_changed()
+                self.cfg.set(self.item, font.family(), save=True)
 
+        self.uiFontCard = FontSettingCard("界面字体", "用于导航、菜单和设置控件。", self.cfg.ui_font_family, self)
         self.llmFontCard = FontSettingCard(
-            "全局字体",
-            "设置界面显示字体",
-            self.cfg,
+            "对话字体",
+            "用于提问和回答的正文。",
+            self.cfg.llm_font_family,
             self,
         )
 
@@ -1837,7 +2255,7 @@ class LLMSettingsCard(SystemCardFrame):
         elif sender in (self.cfg.ui_light_mode, self.cfg.ui_theme_mode):
             # 深浅 / 外观模式切档 → 实质是换主题
             LLMSettingsCard._last_change_type = "theme"
-        elif sender is self.cfg.llm_font_family:
+        elif sender in (self.cfg.llm_font_family, self.cfg.ui_font_family):
             LLMSettingsCard._last_change_type = "font_family"
         elif sender is self.cfg.ui_font_size:
             LLMSettingsCard._last_change_type = "font_size"
@@ -1858,6 +2276,9 @@ class LLMSettingsCard(SystemCardFrame):
         #   apply_font_size_to_widget 的 setFont；不重建则切 tab 前字体不生效）
         if needs_nav_rebuild:
             try:
+                # 按钮 QSS 唯一真源在父容器（见 _nav_frame_style）：置脏后由
+                # _update_nav_styles 重设一次，字号/字族才能即时生效
+                self._nav_qss_dirty = True
                 self._update_nav_styles()
             except Exception:
                 pass
@@ -1870,6 +2291,14 @@ class LLMSettingsCard(SystemCardFrame):
             except RuntimeError:
                 pass  # __new__ 桩（测试 fixture）无真实页面
 
+    def appearance_cards(self):
+        """只枚举已构建的设置卡，实时切换与隐藏后重开共用。"""
+        from app.widgets.cards.settings.security_center_card import SecurityCenterCard
+
+        for card in self.findChildren(QWidget):
+            if isinstance(card, (SettingCard, ExpandSettingCard, SecurityCenterCard)) and hasattr(card, "refresh_style"):
+                yield card
+
     def _refresh_appearance_from_config(self):
         """根据当前配置刷新外观样式
 
@@ -1880,11 +2309,6 @@ class LLMSettingsCard(SystemCardFrame):
         actual_size = get_ui_font_size()
         apply_font_size_to_widget(self, actual_size)
 
-        # 浅/深色切换 → 清除浅色检测缓存（图标由 QIconEngine 自动适配）
-        from app.utils.theme_manager import theme_manager
-
-        theme_manager.on_theme_changed()
-
         if hasattr(self, "refresh_style"):
             self.refresh_style()
 
@@ -1893,45 +2317,8 @@ class LLMSettingsCard(SystemCardFrame):
         for frame in self.findChildren(SystemCardFrame):
             if hasattr(frame, "refresh_style"):
                 frame.refresh_style()
-        # AppearanceComboCard / FontSettingCard（SettingCard 子类，不在以上遍历范围）
-        for card_name in (
-            "uiFontSizeCard",
-            "uiChatWidthCard",
-            "uiThemeModeCard",
-            "uiThemeStyleCard",
-            "uiMusicCard",
-            "llmFontCard",
-            "renderRestartCard",
-            "renderStatusCard",
-        ):
-            card = getattr(self, card_name, None)
-            if card is not None and hasattr(card, "refresh_style"):
-                card.refresh_style()
-        # 手风琴类卡片（ExpandSettingCard 子类，不在以上遍历范围）
-        for card_name in (
-            "llmSkillsCard",
-            "llmProviderCard",
-            "hookListCard",
-            "mcpListCard",
-            "lspListCard",
-            "pluginToolCard",
-            "pluginAgentCard",
-            "renderAdvancedCard",
-            "updateProxyCard",
-            "secretModeCard",
-        ):
-            card = getattr(self, card_name, None)
-            if card is not None and hasattr(card, "refresh_style"):
-                card.refresh_style()
-        # 安全中心：容器级 QSS 构造时定格，需显式重设（页懒构建，未建时 findChildren 为空即构造时已用新主题）
-        from app.widgets.cards.settings.security_center_card import SecurityCenterCard
-
-        for card in self.findChildren(SecurityCenterCard):
-            if hasattr(card, "refresh_style"):
-                try:
-                    card.refresh_style()
-                except RuntimeError:
-                    pass
+        for card in self.appearance_cards():
+            card.refresh_style()
         # ── SettingCard 图标大小（单次 findChildren） ──
         icon_sz = scale_icon_size(16)
         for card in self.findChildren(SettingCard):
@@ -2020,7 +2407,7 @@ class LLMSettingsCard(SystemCardFrame):
             LLMSettingsCard._autostart_toggling = False
 
     def _on_llm_api_enabled_changed(self, enabled):
-        from app.gateway import (
+        from app.core.local_service import (
             get_llm_api_service,
             is_service_running,
             stop_llm_api_service,
@@ -2036,7 +2423,7 @@ class LLMSettingsCard(SystemCardFrame):
                 stop_llm_api_service()
 
     def _on_llm_api_port_changed(self, port):
-        from app.gateway import (
+        from app.core.local_service import (
             get_llm_api_service,
             is_service_running,
             stop_llm_api_service,
@@ -2093,11 +2480,10 @@ class LLMSettingsCard(SystemCardFrame):
         self._ensure_hot_reload_connected()
         # 重新打开设置卡时恢复正常导航（全宽模式不跨开关保留，分页不动）
         self._exit_fullwidth_mode()
-        # 预热技能发现：展开技能卡时要同步扫盘 + parse 每个 SKILL.md（~90ms），
-        # 挪到打开设置后的空闲帧做，用户点开卡片时就不必再等
-        QTimer.singleShot(300, self._prefetch_skills)
-        # 非首屏页内容在空闲帧补齐（见 _prefetch_pages）
-        self._prefetch_pages()
+        # 预热退场：原实现在 2.05s 内把 10 页全量建完（实测 +1105 控件、267ms
+        # 构建），且无取消机制——用户关掉设置后 singleShot 照建不误。改为
+        # 「停留够久才预热当前页 + 相邻页」，其余页首次进页才付（_ensure_page_ready）。
+        self._schedule_idle_prefetch()
         # 打开设置时刷新工具/智能体列表（插件热重载/启停后保持最新）。
         # ★ 仅限「已访问过的页」：未访问页的第一次 refresh_components 会走全量
         # 构建（数百毫秒），那笔由 _ensure_page_ready 在该页首次进入时付，
@@ -2110,24 +2496,130 @@ class LLMSettingsCard(SystemCardFrame):
                 card.refresh_components()
         super().showEvent(event)
 
-    def _prefetch_pages(self):
-        """空闲帧错峰预热：把非首屏页的内容在卡片显示后逐页补齐
+    # 停留多久才预热相邻页：低于此值说明用户只是扫一眼首屏就关，预热是纯浪费
+    _IDLE_PREFETCH_MS = 1500
+    # 相邻页之间的错峰间隔：单帧只付一页的钱（冷缓存单页可达 60ms）
+    _PREFETCH_STEP_MS = 150
 
-        为什么不是「一次性补齐」：五页合计数百毫秒（冷缓存下工具/智能体页单页
-        可达 360ms），挤在一帧里就是打开设置后的一次明显顿卡。按页错峰后单帧
-        只付一页的钱。
+    # 重模块预 import 清单（#41）：两页首进成本的 95%+ 是 Python 首次 import，
+    # 实测冷热差 mcp 137ms / lsp 141ms（mcp_setting_card 单独 146.8ms，其中 mcp
+    # SDK 本体 64.9ms；lsp_manager 单独 141.8ms）。import 阶段实测新增线程 0，
+    # 无 event loop / 子进程副作用，故可安全地挪到空闲线程。
+    _HEAVY_PREWARM_MODULES = (
+        "app.widgets.cards.settings.mcp_setting_card",
+        "app.core.lsp.lsp_manager",
+    )
+    _heavy_prewarm_started: bool = False  # __new__ 桩兜底
 
-        为什么不是「只等在首次进入该页时」：那样「填充内容」与「展开卡片」会
-        落在同一 tick，而原实现里两者相隔很久（构造时填充、用户点导航时才展开），
-        ExpandSettingCard 的展开动画依赖其间的布局轮次。预热后用户点导航时内容
-        早已就位，时序回到原实现；_expand_page_cards 里的调用退化为「用户点得
-        比预热还快」时的兜底。
+    def _prewarm_heavy_modules(self):
+        """空闲时在后台线程预 import mcp / lsp 两页的重模块（幂等，失败静默）
+
+        为什么放线程：单模块 import 141~147ms 且持 GIL，放主线程等于把懒建的
+        收益吐回去（设置卡构造 41ms 会涨到 ~180ms）。线程里做只影响 GIL 争用，
+        且此时用户已停留 1.5s、正在看首屏，交互密度低。
+
+        只 import 不初始化：不建 Qt 对象、不调 get_lsp_manager()、不探测服务器，
+        所以不涉及 Qt 线程亲和性。失败静默（DEBUG）：用户点进该页时按正常路径
+        再 import 一次，行为与未预热的现状完全一致——退化安全。
         """
-        tabs = ("hooks", "common", "appearance", "update", "plugins", "tools", "agents", "security", "skills", "render")
-        if all(t in self._page_ready for t in tabs):
+        if self.__dict__.get("_heavy_prewarm_started", False):
             return
-        for i, tab_id in enumerate(tabs):
-            QTimer.singleShot(250 + i * 200, lambda t=tab_id: self._ensure_page_ready(t))
+        try:
+            self._heavy_prewarm_started = True
+        except RuntimeError:
+            return  # __new__ 桩：无 QObject，也就不需要预热
+
+        def _run():
+            import importlib
+
+            # 本线程会 import mcp_setting_card（连带 mcp SDK）：先等串行预热完成，
+            # 否则与插件加载/MCP 连接线程并发首导会死锁（services/mcp_sdk_bootstrap）。
+            try:
+                from app.core.services.mcp_sdk_bootstrap import ensure_warmup
+
+                ensure_warmup()
+            except Exception:
+                pass
+
+            for mod in self._HEAVY_PREWARM_MODULES:
+                try:
+                    importlib.import_module(mod)
+                except Exception as e:  # noqa: BLE001 - 预热失败绝不能影响使用
+                    logger.debug(f"[LLMSettingsCard] 预 import {mod} 失败（退化为按需加载）: {e}")
+
+        try:
+            import threading
+
+            threading.Thread(target=_run, name="settings-prewarm", daemon=True).start()
+        except Exception as e:  # noqa: BLE001 - 起线程失败同样只降级
+            logger.debug(f"[LLMSettingsCard] 预 import 线程启动失败（退化为按需加载）: {e}")
+
+    def _schedule_idle_prefetch(self):
+        """启动空闲预热定时器（停留 1.5s 且窗口仍可见才触发，见 _prefetch_pages）"""
+        try:
+            timer = getattr(self, "_idle_prefetch_timer", None)
+            if timer is None:
+                timer = QTimer(self)
+                timer.setSingleShot(True)
+                timer.setInterval(self._IDLE_PREFETCH_MS)
+                timer.timeout.connect(self._prefetch_pages)
+                self._idle_prefetch_timer = timer
+            timer.start()
+        except RuntimeError:
+            pass  # __new__ 桩：无 QObject
+
+    def _prefetch_pages(self):
+        """停留够久后预热「当前页 + 前后相邻页」，不碰其余页
+
+        为什么不再全量预热：原实现把 10 页排进 singleShot（`250 + i*200`，2.05s
+        内逐页建完，+1105 控件、267ms 构建），用户可能只是看一眼首屏就关，
+        白付全部成本且无取消机制。首屏可见时间因此从 ~218ms 涨到 1.26s。
+
+        为什么仍保留少量预热：相邻页是用户最可能点的下一页，停留超 1.5s 说明
+        八成在找东西，提前把邻居内容备好，点击时只需付展开动画。
+        """
+        if not self.isVisible():
+            return
+        # [PERF #41] 重模块空闲预 import：mcp/lsp 两页首进成本 95%+ 是 Python 首次
+        # import（冷热差 137/141ms）。用户在设置页停留超 1.5s 后才走到这里，正是
+        # 把这两笔挪去后台线程的窗口；放本方法而非 _schedule_idle_prefetch，是因为
+        # 已有 isVisible 守卫（不可见时不起线程）。
+        self._prewarm_heavy_modules()
+        order = self.__dict__.get("_nav_order") or ()
+        cur = self.__dict__.get("_current_tab")
+        if cur not in order:
+            return
+        i = order.index(cur)
+        targets = [order[j] for j in (i, i + 1, i - 1) if 0 <= j < len(order)]
+        self._prefetch_queue = [t for t in dict.fromkeys(targets) if t not in self._page_ready]
+        self._prefetch_tick()
+
+    def _prefetch_tick(self):
+        """逐页错峰预热：一次只建一页，间隔 _PREFETCH_STEP_MS 再建下一页"""
+        queue = self.__dict__.get("_prefetch_queue") or []
+        if not queue or not self.isVisible():
+            self._prefetch_queue = []
+            return
+        tab_id = queue.pop(0)
+        if tab_id not in self._page_ready:
+            try:
+                self._ensure_page_ready(tab_id)
+            except RuntimeError:
+                self._prefetch_queue = []
+                return
+        if not queue:
+            return
+        try:
+            timer = getattr(self, "_prefetch_step_timer", None)
+            if timer is None:
+                timer = QTimer(self)
+                timer.setSingleShot(True)
+                timer.setInterval(self._PREFETCH_STEP_MS)
+                timer.timeout.connect(self._prefetch_tick)
+                self._prefetch_step_timer = timer
+            timer.start()
+        except RuntimeError:
+            pass  # __new__ 桩：无 QObject
 
     def set_opacity(self, opacity: float):
         """设置透明度（保留接口，暂不实现动态透明度）"""

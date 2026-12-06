@@ -30,15 +30,18 @@ def test_overlay_is_tool_toplevel_no_activate(window, qtbot):
 
 
 def test_place_right_insets_edge(window, qtbot):
-    """place 落在全局坐标：右缘内缩 EDGE_INSET、顶接标题栏、底接窗口底"""
+    """place 落在全局坐标：右缘内缩 EDGE_INSET、上下留白，长窗内限制预览高度"""
     ov = HoverPreviewOverlay(window, side="right", titlebar_h=38)
     qtbot.addWidget(ov)
     window.resize(1200, 800)
     ov.place(300)
-    expected = window.mapToGlobal(QPoint(1200 - HoverPreviewOverlay.EDGE_INSET - 300, 38))
+    expected = window.mapToGlobal(QPoint(1200 - HoverPreviewOverlay.EDGE_INSET - 300, 38 + ov.EDGE_INSET))
     assert (ov.x(), ov.y()) == (expected.x(), expected.y())
     assert ov.width() == 300
-    assert ov.height() == 800 - 38
+    assert ov.height() == ov.MAX_HEIGHT
+    window.resize(800, 400)
+    ov.place(300)
+    assert ov.height() == 400 - 38 - 2 * ov.EDGE_INSET
 
 
 def test_reveal_keeps_content_screen_position(window, qtbot):

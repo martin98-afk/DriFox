@@ -17,7 +17,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-app = QApplication.instance() or QApplication(sys.argv)
+app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
 from app.widgets.bottom_input_area import SendableTextEdit, _SCROLLBAR_MIN_MARGIN  # noqa: E402
 

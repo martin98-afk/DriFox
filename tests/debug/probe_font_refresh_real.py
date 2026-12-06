@@ -28,7 +28,7 @@ from PySide6.QtWebEngineCore import QWebEnginePage  # noqa: E402,F401
 from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 from app.widgets.card_viewers import CodeWebViewer  # noqa: E402
 
-app = QApplication([])
+app = QApplication(["probe", "-platform", "offscreen"])
 init_shared_web_profile()
 
 viewer = CodeWebViewer(None, light=False)

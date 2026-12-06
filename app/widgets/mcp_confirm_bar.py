@@ -1,0 +1,107 @@
+# -*- coding: utf-8 -*-
+"""将 MCP 启动请求交给 Qt 主线程；每张确认条只回答创建它的请求。"""
+
+import asyncio
+import json
+from concurrent.futures import Future, InvalidStateError
+
+from loguru import logger
+from PySide6.QtCore import QObject, Qt, QThread, Signal
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QWidget
+from qfluentwidgets import InfoBar, InfoBarIcon, InfoBarPosition, PushButton
+
+
+class _ConfirmBridge(QObject):
+    requested = Signal(str, object, str, object)
+    dismissed = Signal(object)
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self._bars = {}
+        self.requested.connect(self._show, Qt.QueuedConnection)
+        self.dismissed.connect(self._close, Qt.QueuedConnection)
+        parent.aboutToQuit.connect(self._cancel_all)
+
+    def _cancel_all(self):
+        for reply in list(self._bars):
+            reply.cancel()
+
+    def _close(self, reply):
+        bar = self._bars.pop(reply, None)
+        if bar is not None:
+            bar.close()
+
+    def _show(self, name, argv, source, reply):
+        from app.widgets.tab_manager_window import TabManagerWindow
+
+        if reply.done():
+            return
+
+        def answer(decision):
+            try:
+                reply.set_result(decision)
+            except InvalidStateError:
+                pass  # 超时或断开连接已经撤销了请求
+
+        try:
+            parent = TabManagerWindow.get_instance() or QApplication.activeWindow()
+            if parent is None:
+                answer(None)
+                return
+            bar = InfoBar(
+                icon=InfoBarIcon.WARNING,
+                title=f"允许启动 MCP 服务器 {name}？",
+                content=f"来源：{source or '外部配置'}\n启动参数：{json.dumps(argv, ensure_ascii=False)}",
+                orient=Qt.Vertical, isClosable=False, duration=-1,
+                position=InfoBarPosition.BOTTOM, parent=parent,
+            )
+            bar.titleLabel.setTextFormat(Qt.PlainText)
+            bar.contentLabel.setTextFormat(Qt.PlainText)
+            self._bars[reply] = bar
+
+            def destroyed():
+                self._bars.pop(reply, None)
+                answer(None)
+
+            bar.destroyed.connect(destroyed)
+            buttons = QWidget(bar)
+            layout = QHBoxLayout(buttons)
+            layout.setContentsMargins(0, 0, 0, 0)
+            for label, decision in (("本次拒绝", "deny"), ("仅允许这次", "once"), ("始终允许此命令和参数", "always")):
+                button = PushButton(label, buttons)
+                button.clicked.connect(lambda _, choice=decision: answer(choice))
+                layout.addWidget(button)
+            bar.widgetLayout.addWidget(buttons, 0, Qt.AlignRight)
+            bar.show()
+        except Exception as exc:
+            logger.warning(f"[MCP] 无法显示 {name} 的启动确认：{exc}")
+            answer(None)
+
+
+_bridge: _ConfirmBridge | None = None
+
+
+def install() -> bool:
+    global _bridge
+    app = QApplication.instance()
+    if app is None or QThread.currentThread() is not app.thread():
+        return False
+    if _bridge is None:
+        _bridge = _ConfirmBridge(app)
+    return True
+
+
+async def ask_mcp_launch(name: str, argv: list, source: str | None) -> str | None:
+    bridge = _bridge
+    if bridge is None:
+        return None
+    reply = Future()
+    try:
+        bridge.requested.emit(name, list(argv), source or "", reply)
+        return await asyncio.wrap_future(reply)
+    finally:
+        reply.cancel()
+        try:
+            bridge.dismissed.emit(reply)
+        except RuntimeError:
+            pass  # 主窗口已经退出

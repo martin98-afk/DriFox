@@ -23,6 +23,7 @@
 """
 
 import json
+import os
 import re
 import statistics
 import time
@@ -30,6 +31,11 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+
+# pytest 全局夹具强制使用离屏 Qt。这个基准原本依赖真实 WebEngine 窗口，
+# 在离屏平台创建 QWebEngineView 会触发原生崩溃，也会违反测试不触碰桌面的约束。
+if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+    pytest.skip("真实 WebEngine 窗口基准不在桌面隔离测试进程中运行", allow_module_level=True)
 
 # ── Qt 属性必须在 QApplication 创建前设置（与 main.py 对齐）──────────────────
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
@@ -332,6 +338,7 @@ def tab_env():
     sink_id = _install_log_capture()
 
     tm = TabManagerWindow.create_instance()
+    tm.complete_construction()
 
     # stub 网络类延迟预热（与新建标签页链路无关，避免污染计时/引入抖动）
     mp.setattr(OpenAIChatToolWindow, "_start_models_dev_sync", lambda self: None, raising=False)
@@ -524,6 +531,50 @@ def test_new_tab_ui_elements_present(tab_env, monkeypatch):
 
 
 # ── 测试 3：双标签页上下文互相独立（重构安全网）─────────────────────────────
+
+
+def test_hidden_welcome_releases_and_restores_viewer(tab_env, qtbot, monkeypatch):
+    from app.widgets.bottom_input_area import SendableTextEdit
+
+    tm, first = tab_env["tm"], tab_env["w0"]
+    second = tm.spawn_tab(first, new_session=True)
+    assert _wait_new_tab_ready(second)
+    card = second._get_or_create_welcome_card()
+    editor = second.findChild(SendableTextEdit)
+    session_id = first._current_session_id
+    recent = [{"session_id": session_id, "title": "后台更新的会话"}]
+    monkeypatch.setattr(second, "_collect_welcome_sessions", lambda: (recent, []))
+    second._refresh_welcome_card_data()
+    # 空历史欢迎页使用 QLabel，写入最近会话后才创建 WebView。
+    qtbot.waitUntil(lambda: getattr(card.viewer, "_is_js_ready", False) and card.viewer.height() > 80)
+    _drain(400)
+    original = card.viewer
+    first_index, second_index = tm._windows.index(first), tm._windows.index(second)
+    tm._on_tab_selected(first_index)
+    assert not editor._placeholder_tip_timer.isActive()
+    tm._on_tab_selected(second_index)
+    assert card.viewer is original and editor._placeholder_tip_timer.isActive()
+    tm._on_tab_selected(first_index)
+    qtbot.waitUntil(lambda: card.viewer is None, timeout=5000)
+    recent[0] = {"session_id": session_id, "title": "后台更新的记录"}
+    second._refresh_welcome_card_data()
+    tm._on_tab_selected(second_index)
+    qtbot.waitUntil(lambda: card.viewer is not None and card.viewer._is_js_ready)
+
+    def click_recent():
+        result = []
+        card.viewer.page().runJavaScript(
+            "(function(){let n=document.querySelector('[data-session-id]');"
+            "if(!n || !n.textContent.includes('后台更新的记录'))return false;"
+            "let r=n.getBoundingClientRect(), hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);"
+            "if(!hit || !n.contains(hit))return false; hit.click();return true;})()", result.append
+        )
+        qtbot.waitUntil(lambda: bool(result))
+        return bool(result[0])
+
+    with qtbot.waitSignal(card.contextActionRequested, timeout=5000) as action:
+        qtbot.waitUntil(click_recent)
+    assert session_id in action.args
 
 
 def test_two_tabs_context_independence(tab_env):

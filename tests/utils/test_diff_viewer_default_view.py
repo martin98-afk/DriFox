@@ -20,16 +20,7 @@
 生成 HTML 后断言字符串（无需真实 WebEngine 渲染）。
 """
 
-import sys
-
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication
-
-# 必须在导入 diff_viewer（其导入 QWebEngineWidgets）之前设置
-QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
-QApplication.instance() or QApplication(sys.argv)
-
-from app.utils.diff_viewer import DiffHtmlGenerator  # noqa: E402
+from app.utils.diff_html import DiffHtmlGenerator
 
 _DIFF = """diff --git a/a.py b/a.py
 --- a/a.py
@@ -79,3 +70,71 @@ def test_js_gen_block_uses_current_view():
     """懒加载 genBlock 首帧 display 按 window._cv 控制（防闪帧）。"""
     html = DiffHtmlGenerator.generate_html_report(_DIFF, "")
     assert "window._cv==='unified'?'':'none'" in html, "genBlock 首帧 display 必须按当前视图控制"
+
+
+def test_review_anchors_preserve_file_and_hunk_coordinates():
+    patch = """diff --git a/new.py b/new.py
+new file mode 100644
+--- /dev/null
++++ b/new.py
+@@ -0,0 +1 @@
++first
+diff --git a/data.txt b/data.txt
+--- a/data.txt
++++ b/data.txt
+@@ -11 +20 @@
+--- old
++++ new
+@@ -14 +23 @@
+-old last
++new last
+"""
+    files = DiffHtmlGenerator._parse_diff(patch)
+    assert [(item["path"], item["additions"], item["deletions"]) for item in files] == [
+        ("new.py", 1, 0),
+        ("data.txt", 2, 2),
+    ]
+    html = DiffHtmlGenerator._gen_rows(files[1])["u"]
+    for line in (11, 20, 14, 23):
+        assert f'<span class="du-num">{line}</span>' in html
+
+
+def test_round_review_compares_first_and_last_snapshot(tmp_path):
+    from app.widgets.ui_helpers import generate_multi_file_diff_html
+    from tools.eol_guard import write_text_keep_eol
+
+    ops = []
+    for index, (old, new) in enumerate([("first", "middle"), ("middle", "final")]):
+        before = tmp_path / f"{index}.bak"
+        write_text_keep_eol(before, old)
+        write_text_keep_eol(before.with_suffix(".after.bak"), new)
+        ops.append({"backup_path": str(before), "file_path": "src/target.txt"})
+    html = generate_multi_file_diff_html(ops)
+    assert html.count('class="file-block" id=') == 1
+    assert 'data-tip="src/target.txt"' in html
+    import json
+    import re
+
+    data = re.search(r'id="ld-file-0">([^<]+)</script>', html)
+    assert data
+    lines = json.loads(data[1])
+    assert lines[1:] == ["-first", "+final"]
+
+
+def test_session_review_uses_live_file_and_exact_backup(tmp_path):
+    from app.widgets.ui_helpers import generate_multi_file_diff_html
+    from tools.eol_guard import write_text_keep_eol
+
+    operations = []
+    for folder, original in [("one", "before_one"), ("two", "before_two")]:
+        directory = tmp_path / folder
+        directory.mkdir()
+        target = directory / "common.txt"
+        backup = directory / "edit.bak"
+        write_text_keep_eol(backup, original)
+        if folder == "one":
+            write_text_keep_eol(target, "on_disk")
+        operations.append({"backup_path": str(backup), "file_path": str(target)})
+    html = generate_multi_file_diff_html(operations, working_tree=True)
+    assert '"-before_one","+on_disk"' in html
+    assert '"-before_two"' in html and '"status":"deleted"' in html

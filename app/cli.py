@@ -113,7 +113,7 @@ def _resolve_model_info() -> str:
 def build_arg_parser() -> argparse.ArgumentParser:
     """构建 CLI 参数解析器"""
     parser = argparse.ArgumentParser(
-        prog="drifox",
+        prog="drifox-cli" if getattr(sys, "frozen", False) else "drifox",
         description="DriFox 飘狐 — 轻量化 AI 桌面对话助手（命令行模式）",
     )
     parser.add_argument(
@@ -138,7 +138,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="工作目录（默认当前目录）",
     )
-    chat_parser.add_argument(
+    output = chat_parser.add_mutually_exclusive_group()
+    output.add_argument("--jsonl", action="store_true", help="逐行输出回合、工具和文本事件")
+    history = chat_parser.add_mutually_exclusive_group()
+    history.add_argument("--resume", metavar="ID", help="继续已有会话")
+    history.add_argument("--fork", metavar="ID", help="从已有会话分叉")
+    chat_parser.add_argument("--output-schema", metavar="FILE", help="用 JSON Schema 校验最终回复")
+    output.add_argument(
         "--json",
         action="store_true",
         default=False,
@@ -148,13 +154,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "-p", "--provider",
         type=str,
         default=None,
-        help="选择模型服务商（名称或关键词，如 'deepseek'、'硅基'），不指定则使用上次选择的",
+        help="选择模型供应商（名称或关键词，如 'deepseek'、'硅基'），不指定则使用上次选择的",
     )
     chat_parser.add_argument(
         "-m", "--model",
         type=str,
         default=None,
-        help="指定模型名称（如 'deepseek-chat'、'gpt-4o'），覆盖服务商默认模型",
+        help="指定模型名称（如 'deepseek-chat'、'gpt-4o'），覆盖供应商默认模型",
     )
     chat_parser.add_argument(
         "--api-base",
@@ -182,7 +188,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("status", help="查看系统状态")
 
     # === providers 子命令 ===
-    providers_parser = subparsers.add_parser("providers", help="列出已配置的模型服务商")
+    providers_parser = subparsers.add_parser("providers", help="列出已配置的模型供应商")
     providers_parser.add_argument(
         "--json",
         action="store_true",
@@ -190,6 +196,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="JSON 格式输出",
     )
 
+    turns = subparsers.add_parser("turns", help="按回合查看和恢复 Git 工作区修改")
+    turns.add_argument("-w", "--workdir", default=".")
+    actions = turns.add_subparsers(dest="action", required=True)
+    for action in ("enable", "disable", "list"):
+        actions.add_parser(action)
+    for action in ("show", "restore"):
+        command = actions.add_parser(action)
+        command.add_argument("turn")
+        command.add_argument("paths", nargs="+" if action == "restore" else "*")
     return parser
 
 
@@ -205,10 +220,43 @@ def main():
         _show_version()
         return
 
-    subcommand = args.subcommand or "chat"
+    if not args.subcommand:
+        args = parser.parse_args(["chat"])
+    subcommand = args.subcommand
 
     if subcommand == "chat":
-        _run_chat(args)
+        from contextlib import redirect_stdout
+
+        if args.oneshot == "-":
+            args.oneshot = sys.stdin.read()
+            if not args.oneshot.strip():
+                parser.error("stdin 中的 prompt 为空")
+        if not args.oneshot and (args.jsonl or args.output_schema or args.resume or args.fork):
+            parser.error("批处理选项需要 -z PROMPT 或 -z -")
+        args.output = sys.stdout
+        if args.oneshot and (args.jsonl or args.json):
+            with redirect_stdout(sys.stderr):
+                _run_chat(args)
+        else:
+            _run_chat(args)
+    elif subcommand == "turns":
+        from app.core.tools.turn_snapshot import TurnSnapshots
+        from subprocess import SubprocessError
+
+        try:
+            store = TurnSnapshots(args.workdir)
+            if args.action == "enable":
+                store.marker.touch()
+            elif args.action == "disable":
+                store.marker.unlink(missing_ok=True)
+            elif args.action == "list":
+                for turn in store.list():
+                    print(turn)
+            else:
+                patch = store.changes(args.turn, args.paths, restore=args.action == "restore")
+                sys.stdout.buffer.write(patch)
+        except (ValueError, OSError, SubprocessError) as exc:
+            parser.exit(1, f"{exc}\n")
     elif subcommand == "doctor":
         _run_doctor()
     elif subcommand == "status":
@@ -272,11 +320,23 @@ def _run_chat(args):
         api_key_override=args.api_key,
     )
     if not backend:
+        if args.jsonl:
+            print(stdjson.dumps({"type": "turn.failed", "error": "后端初始化失败"}), file=args.output, flush=True)
         print("错误: 后端初始化失败", file=sys.stderr)
         sys.exit(1)
 
     if args.oneshot:
-        _run_oneshot(backend, args)
+        from app.cli_oneshot import run_oneshot
+
+        try:
+            status = run_oneshot(backend, args)
+        except Exception as exc:
+            if args.jsonl:
+                print(stdjson.dumps({"type": "turn.failed", "error": str(exc)}), file=args.output, flush=True)
+            print(str(exc), file=sys.stderr)
+            status = 1
+        if status:
+            raise SystemExit(status)
     else:
         _run_repl(backend, args)
 
@@ -301,8 +361,16 @@ def _init_headless_backend(
         from app.core.conversation.backend import ChatBackend
         from app.utils.config import Settings
 
+        from app.plugins.managers.plugin_manager import PluginManager
+        from app.plugins.loaders.runtime_component_loader import warmup_runtime_components
+        from app.utils.app_paths import get_app_data_dir
+
         settings = Settings.get_instance()
-        cwd = workdir or os.getcwd()
+        pm = PluginManager.get_instance()
+        if not pm.is_initialized():
+            pm.initialize(get_app_data_dir())
+        warmup_runtime_components()
+        cwd = os.path.abspath(workdir or os.getcwd())
 
         backend = ChatBackend()
 
@@ -319,7 +387,7 @@ def _init_headless_backend(
                 if matched:
                     config_id = matched
                 else:
-                    print(f"\033[33m警告: 未找到匹配的服务商「{provider_override}」，使用当前配置\033[0m",
+                    print(f"\033[33m警告: 未找到匹配的供应商「{provider_override}」，使用当前配置\033[0m",
                           file=sys.stderr)
 
             # ---- 根据 config_id 获取配置 ----
@@ -336,7 +404,7 @@ def _init_headless_backend(
                 api_base_override
                 or cfg.get("API_URL")
                 or cfg.get("base_url")
-                or settings.llm_api_base.value
+                or ""
             )
 
             # ---- api_key 覆盖 ----
@@ -344,7 +412,6 @@ def _init_headless_backend(
                 api_key_override
                 or cfg.get("API_KEY")
                 or cfg.get("api_key")
-                or settings.llm_api_key.value
                 or ""
             )
 
@@ -355,8 +422,8 @@ def _init_headless_backend(
                 "API_KEY": api_key,
                 # NOTE: chat_worker 读取的是 "API_URL" 而非 "APIBase"
                 "API_URL": base_url,
-                "最大Token": cfg.get("最大Token", cfg.get("max_tokens", settings.llm_max_tokens.value or 4096)),
-                "温度": cfg.get("温度", cfg.get("temperature", settings.llm_temperature.value or 0.7)),
+                "最大Token": cfg.get("最大Token", cfg.get("max_tokens", 4096)),
+                "温度": cfg.get("温度", cfg.get("temperature", 0.7)),
                 "认证方式": cfg.get("认证方式", "bearer"),
                 "思考模式": cfg.get("思考模式"),
                 "思考预算": cfg.get("思考预算"),
@@ -367,6 +434,8 @@ def _init_headless_backend(
             get_model_config=get_model_config,
             workdir=cwd,
         )
+        backend.ensure_deferred_components()
+        backend.tool_executor.set_workdir(cwd)
         return backend
     except Exception as e:
         print(f"后端初始化失败: {e}", file=sys.stderr)
@@ -403,79 +472,6 @@ def _match_provider(keyword: str, saved: dict, current: str) -> Optional[str]:
     if candidates:
         return candidates[0]
     return None
-
-
-def _run_oneshot(backend, args):
-    """一次性查询模式"""
-    event_loop = QEventLoop()
-
-    event_loop = QEventLoop()
-    collected_content = []
-    collected_tool_calls = []
-    error_message = None
-
-    def on_stream_chunk(chunk: str):
-        if not args.json:
-            print(chunk, end="", flush=True)
-        collected_content.append(chunk)
-
-    def on_reasoning_chunk(piece: str):
-        if not args.json:
-            print(f"\033[90m{piece}\033[0m", end="", flush=True)
-
-    def on_tool_call(id_, name, arguments, round_id=None):
-        collected_tool_calls.append({"name": name, "arguments": arguments})
-        if not args.json:
-            args_summary = _summarize_args(name, arguments)
-            print(f"\n\033[33m┊ 🛠  {name}{args_summary}\033[0m", flush=True)
-
-    def on_tool_result(id_, name, arguments, result):
-        if not args.json:
-            status = "✓" if getattr(result, 'success', True) else "✗"
-            print(f"\033[33m┊ {status} {name} 返回\033[0m", flush=True)
-
-    def on_stream_finished(response):
-        if args.json:
-            output = stdjson.dumps({
-                "content": "".join(collected_content),
-                "tool_calls": collected_tool_calls,
-                "error": error_message,
-            }, ensure_ascii=False, indent=2)
-            print(output)
-        else:
-            print()  # 换行
-        event_loop.quit()
-
-    def on_error(error: str):
-        nonlocal error_message
-        error_message = error
-        print(f"\n\033[31m错误: {error}\033[0m", file=sys.stderr)
-        event_loop.quit()
-
-    def on_question_asked(id_, questions, extra):
-        """自动回答 N/A 跳过 question 工具"""
-        backend.provide_question_answer("N/A")
-
-    # 使用 set_all_callbacks 注册回调（ChatEngine._emit 使用这些回调）
-    callbacks = {
-        "content_received": on_stream_chunk,
-        "reasoning_content_received": on_reasoning_chunk,
-        "tool_call_started": on_tool_call,
-        "tool_result_received": lambda i, n, a, r: on_tool_result(i, n, a, r),
-        "stream_finished": on_stream_finished,
-        "error": on_error,
-        "question_asked": on_question_asked,
-    }
-    backend.set_all_callbacks(callbacks)
-
-    # 发送 prompt
-    success = backend.send_message_to_engine(args.oneshot)
-    if not success:
-        print("错误: 无法发送消息", file=sys.stderr)
-        sys.exit(1)
-
-    # 等待完成
-    event_loop.exec_()
 
 
 def _run_repl(backend, args):
@@ -593,8 +589,8 @@ def _run_doctor():
 
     # 检查 PyQt5
     try:
-        from PySide6.QtCore import QT_VERSION_STR
-        print(f"PyQt5:    {QT_VERSION_STR} ✓")
+        from PySide6.QtCore import qVersion
+        print(f"Qt (PySide6): {qVersion()} ✓")
     except ImportError:
         print("PyQt5:    ✗ 未安装")
 
@@ -634,8 +630,8 @@ def _run_status():
             print(f"API Key:   {'已设置' if cfg.get('API_KEY') else '未设置'}")
         else:
             print(f"当前模型:  {settings.llm_selected_model.value or '未设置'}")
-            print(f"Base URL:  {settings.llm_api_base.value or '未设置'}")
-            print(f"API Key:   {'已设置' if settings.llm_api_key.value else '未设置'}")
+            print(f"Base URL:  {"" or '未设置'}")
+            print(f"API Key:   {'已设置' if "" else '未设置'}")
     except Exception as e:
         print(f"配置读取失败: {e}")
 
@@ -643,7 +639,7 @@ def _run_status():
 
 
 def _run_providers(args):
-    """列出已配置的模型服务商"""
+    """列出已配置的模型供应商"""
     try:
         from app.plugins.registries.provider_registry import ProviderRegistry
         from app.utils.config import Settings
@@ -667,19 +663,19 @@ def _run_providers(args):
             print(stdjson.dumps(output, ensure_ascii=False, indent=2))
             return
 
-        print("\033[36m=== 已配置的模型服务商 ===\033[0m")
+        print("\033[36m=== 已配置的模型供应商 ===\033[0m")
         print()
 
         if not saved:
-            print("  (暂无已保存的服务商配置)")
+            print("  (暂无已保存的供应商配置)")
             print()
-            print("  可用内置服务商:")
+            print("  可用内置供应商:")
             registry = ProviderRegistry.get_instance()
             for pname in registry.names():
                 default_model = registry.get(pname).default_model
                 print(f"    \033[33m{pname}\033[0m  \033[90m({default_model})\033[0m")
             print()
-            print("  使用方式: drifox chat -p \"服务商名称\" -z \"你好\"")
+            print("  使用方式: drifox chat -p \"供应商名称\" -z \"你好\"")
             print()
             return
 
@@ -701,16 +697,16 @@ def _run_providers(args):
                 print("        (\033[32m当前选中\033[0m)")
             print()
 
-        print(f"共 {len(saved)} 个服务商配置")
+        print(f"共 {len(saved)} 个供应商配置")
         print()
         print("使用方式:")
-        print("  drifox chat -p \"服务商名关键词\" -z \"你好\"    # 指定服务商")
+        print("  drifox chat -p \"供应商名关键词\" -z \"你好\"    # 指定供应商")
         print("  drifox chat -m \"模型名\" -z \"你好\"            # 指定模型")
         print("  drifox chat -p deepseek -m deepseek-chat -z \"你好\"")
         print()
 
     except Exception as e:
-        print(f"获取服务商列表失败: {e}", file=sys.stderr)
+        print(f"获取供应商列表失败: {e}", file=sys.stderr)
 
 
 if __name__ == "__main__":

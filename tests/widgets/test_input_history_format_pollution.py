@@ -120,3 +120,17 @@ def test_real_mention_expansion_unaffected(qapp):
     _append_mention_at_end(area, r"D:\dir\note.md")
     assert area.toPlainText() == "前文 [[note.md]]"
     assert area.textCursor().charFormat().stringProperty(_FILE_MENTION_PATH_PROP) == r"D:\dir\note.md"
+
+
+def test_mentions_preserve_block_text_and_unknown_objects(qapp):
+    area = SendableTextEdit()
+    area.setHtml("<p>🚀&nbsp;A<br>B</p><table><tr><td>X</td><td>Y</td></tr></table>")
+    cursor = area.textCursor()
+    cursor.movePosition(QTextCursor.End)
+    cursor.insertText("\ufffc", QTextCharFormat())
+    cursor.insertText("\ufffc", area._make_mention_format("a.txt"))
+    assert area.toPlainText() == "🚀\u00a0A\u2028B\nX\nY\n\ufffc[[a.txt]]"
+    area.undo()
+    assert "[[a.txt]]" not in area.toPlainText()
+    area.redo()
+    assert area.toPlainText().endswith("\ufffc[[a.txt]]")

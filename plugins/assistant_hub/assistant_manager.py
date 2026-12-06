@@ -29,10 +29,12 @@ import json
 import re
 import shutil
 import sys
+import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -103,7 +105,7 @@ class Assistant:
     project_context_enabled: bool = True
     # 项目技能（<项目根>/.drifox/skills/ 自动发现与注入）开关
     project_skills_enabled: bool = True
-    # 预置工具档位（控制初始注入的 schema，不影响可用性）：full=全量 / readonly=仅安全类 / minimal=bash+write+edit / search=仅搜索+中转 / none=无工具
+    # 预置工具档位（控制初始注入的 schema，不影响可用性）：full=全量 / coding=编码 / readonly=仅安全类 / minimal=bash+write+edit / search=仅搜索+中转 / none=无工具
     tool_access: str = "full"
     # 记忆字符上限（UI 可配；<=0 时回落内置默认）
     global_memory_max_chars: int = 4000
@@ -112,6 +114,13 @@ class Assistant:
     memory_tone_ratio: int = 30
     # 对用户的称呼（{{userName}} 模板变量覆盖）：空 = 跟随系统用户名
     user_addressing: str = ""
+    # ── 子代理实体字段（与 app.core.conversation.agent.Agent 同名同义）──
+    # 角色：primary（只能做主助手）/ subagent（只能被派发）/ all（两者皆可）
+    mode: str = "primary"
+    # 工具权限：与 Agent.permission 同结构（{"write": "deny", "*": "allow"}）
+    permission: Dict[str, Any] = field(default_factory=dict)
+    # 执行器声明：None/{kind:builtin} = 内置 LLM 循环；{kind:acp,...} = 外部执行器
+    executor: Optional[Dict[str, Any]] = None
     # 创建/更新时间戳
     created_at: str = ""
     updated_at: str = ""
@@ -139,6 +148,9 @@ class Assistant:
             "project_memory_max_chars": self.project_memory_max_chars,
             "memory_tone_ratio": self.memory_tone_ratio,
             "user_addressing": self.user_addressing,
+            "mode": self.mode,
+            "permission": self.permission or {},
+            "executor": self.executor or {},
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -172,6 +184,9 @@ class Assistant:
             # 旧 yaml 无此字段：直接取默认 30，不把 int(None) 当成 0（否则被 clamp 到 10）
             memory_tone_ratio=int(data.get("memory_tone_ratio", 30) or 30),
             user_addressing=str(data.get("user_addressing") or ""),
+            mode=str(data.get("mode") or ("primary" if bool(data.get("primary", False)) else "all")),
+            permission=data.get("permission") if isinstance(data.get("permission"), dict) else {},
+            executor=data.get("executor") if isinstance(data.get("executor"), dict) else None,
             created_at=str(data.get("created_at") or ""),
             updated_at=str(data.get("updated_at") or ""),
         )
@@ -180,14 +195,19 @@ class Assistant:
         return a
 
     @classmethod
-    def new(cls, name: str, id: Optional[str] = None) -> "Assistant":
-        """工厂：创建新助手（生成 id 与时间戳，颜色随机但稳定）"""
+    def new(cls, name: str, id: Optional[str] = None, mode: str = "primary") -> "Assistant":
+        """工厂：创建新助手（生成 id 与时间戳，颜色随机但稳定）。
+
+        ``mode`` 与 Agent.mode 同义：primary（只做主助手）/ subagent（只做子代理）/ all。
+        子代理实体走 ``mode="subagent"``，不放头像色块以外的额外状态。
+        """
         aid = id or _generate_id(name)
         now = _now_iso()
         return cls(
             id=aid,
             name=name,
             yuan="build",
+            mode=mode,
             color=_pick_stable_color(aid),
             avatar_path="",
             primary=False,
@@ -266,6 +286,7 @@ _MIGRATE_YUAN = {"kong": "none"}
 
 # core 子包加载器缓存（模块名 assistant_hub_core.<key>）
 _CORE_MODULES: Dict[str, Any] = {}
+_CORE_LOAD_LOCK = threading.RLock()
 
 
 def _load_core_module(key: str, rel: str):
@@ -281,21 +302,22 @@ def _load_core_module(key: str, rel: str):
         mtime = path.stat().st_mtime
     except OSError:
         mtime = 0.0
-    cached = _CORE_MODULES.get(key)
-    if cached is not None and getattr(cached, "_source_mtime", -1.0) >= mtime:
-        return cached
-    spec = importlib.util.spec_from_file_location(f"assistant_hub_core.{key}", str(path))
-    if spec is None or spec.loader is None:
-        raise ImportError(f"无法加载 {path}")
-    module = importlib.util.module_from_spec(spec)
-    _CORE_MODULES[key] = module
-    # 直接写 sys.modules：模块名前缀 assistant_hub_core. 已在 plugin.json 的
-    # module_prefixes 声明（AST 安全网按声明放行 + 热重载按声明 purge）。
-    # 早先这里用 sys_modules() 包一层以绕开静态扫描 —— 属规避手法，已纠正。
-    sys.modules[f"assistant_hub_core.{key}"] = module
-    spec.loader.exec_module(module)
-    module._source_mtime = mtime
-    return module
+    with _CORE_LOAD_LOCK:
+        cached = _CORE_MODULES.get(key)
+        if cached is not None and getattr(cached, "_source_mtime", -1.0) >= mtime:
+            return cached
+        spec = importlib.util.spec_from_file_location(f"assistant_hub_core.{key}", str(path))
+        if spec is None or spec.loader is None:
+            raise ImportError(f"无法加载 {path}")
+        module = importlib.util.module_from_spec(spec)
+        # 直接写 sys.modules：模块名前缀 assistant_hub_core. 已在 plugin.json 的
+        # module_prefixes 声明（AST 安全网按声明放行 + 热重载按声明 purge）。
+        # 早先这里用 sys_modules() 包一层以绕开静态扫描 —— 属规避手法，已纠正。
+        sys.modules[f"assistant_hub_core.{key}"] = module
+        spec.loader.exec_module(module)
+        module._source_mtime = mtime
+        _CORE_MODULES[key] = module
+        return module
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -312,6 +334,17 @@ _BUILTIN_PUBLIC_TEMPLATE = """# {name}
 # ────────────────────────────────────────────────────────────────────
 # AssistantManager
 # ────────────────────────────────────────────────────────────────────
+
+
+def _memory_transaction(method):
+    """让需先读后写的操作和同一助手的 journal 提交共用锁。"""
+
+    @wraps(method)
+    def locked(self, aid, *args, **kwargs):
+        with self._core_entries().transaction(self._assistant_dir(aid)):
+            return method(self, aid, *args, **kwargs)
+
+    return locked
 
 
 class AssistantManager:
@@ -331,6 +364,8 @@ class AssistantManager:
         self._root: Path = Path(root_dir) if root_dir else self._default_root()
         self._assistants: Dict[str, Assistant] = {}
         self._loaded = False
+        # 根目录签名（mtime + assistant.yaml 数量）：技能/脚本直接写盘后据此增量重载
+        self._root_sig: Optional[tuple] = None
 
     # ── 单例 ──
 
@@ -341,6 +376,7 @@ class AssistantManager:
         if root_dir and Path(root_dir) != cls._instance._root:
             cls._instance._root = Path(root_dir)
             cls._instance._loaded = False
+            cls._instance._root_sig = None
         if not cls._instance._loaded:
             cls._instance._load_all()
         return cls._instance
@@ -389,6 +425,12 @@ class AssistantManager:
 
     # ── 文件 IO ──
 
+    def subagent_store(self):
+        core = _load_core_module("subagents", "subagents.py")
+        store = core.SubAgentStore.get_instance(self.root / "subagents")
+        store.personas = self.persona_registry
+        return store, core
+
     def _assistant_dir(self, aid: str) -> Path:
         return self._root / aid
 
@@ -433,7 +475,32 @@ class AssistantManager:
             self._seed_defaults()
         self._converge_primary()
         self._loaded = True
+        self._root_sig = self._scan_root_sig()
         logger.info(f"[assistant_hub] 已加载 {len(self._assistants)} 个助手")
+
+    def _scan_root_sig(self) -> Optional[tuple]:
+        """根目录签名：mtime + 助手 yaml 数量。"""
+        try:
+            return (self._root.stat().st_mtime, sum(1 for _ in self._root.glob("*/assistant.yaml")))
+        except OSError:
+            return None
+
+    def ensure_fresh(self) -> None:
+        """外部直接写盘后按根目录签名增量重载。
+
+        技能（assistant-creator）不走本进程的 create()，只写
+        ``<root>/<id>/assistant.yaml``。签名里带 yaml 数量，既能在新增目录后
+        重扫，也能兜住「目录已建、yaml 还没写完」的窗口。已有助手目录内部
+        的文件变更不碰：那些走 update() 同步内存。
+        """
+        if not self._loaded:
+            return
+        sig = self._scan_root_sig()
+        if sig is None:
+            return
+        if self._root_sig is not None and sig == self._root_sig:
+            return
+        self._load_all()
 
     def _converge_primary(self) -> None:
         """多主/无主收敛（读侧防御）。
@@ -779,7 +846,7 @@ class AssistantManager:
 
     # ── 预置工具档位（初始注入 schema，hooks 与 UI 统计共用归属逻辑）──
 
-    _TOOL_ACCESS_MODES = ("full", "readonly", "minimal", "search", "none")
+    _TOOL_ACCESS_MODES = ("full", "coding", "readonly", "minimal", "search", "none")
 
     @classmethod
     def tool_access_for(cls, session_id: str) -> str:
@@ -1085,6 +1152,15 @@ class AssistantManager:
     def _core_prompts(self):
         return _load_core_module("memory.prompts", "memory/prompts.py")
 
+    def _core_entries(self):
+        return _load_core_module("memory.entries", "memory/entries.py")
+
+    def _core_view(self):
+        return _load_core_module("memory.view", "memory/view.py")
+
+    def _core_migrate(self):
+        return _load_core_module("memory.migrate", "memory/migrate.py")
+
     def _core_experience(self):
         return _load_core_module("experience", "experience.py")
 
@@ -1198,45 +1274,33 @@ class AssistantManager:
         系统提示词必须会话内恒定，记忆内容因此改走消息通道：会话首条带上快照，
         之后记忆怎么变都不影响 system prompt 与历史前缀，前缀缓存全程命中。
         会话内新写的内容由 memory_write 的返回值回显，模型当轮即可见。
-        memory_enabled=False 返回空串；超限时截断并附整理指令。
+        超限时按全局条目或项目段落取舍。
         """
         a = self.get(aid)
         if a is None or not a.memory_enabled:
             return ""
         store = self._core_store()
-        aid_dir = self._assistant_dir(aid)
-        global_file = str(store.global_memory_path(aid_dir))
         limits = self.memory_max_chars(aid)
         parts: list[str] = []
 
-        # 全局记忆
-        g_text = (store.read_global_memory(aid_dir) or "").strip()
-        if g_text:
-            if len(g_text) > limits["global"]:
-                g_text = (
-                    g_text[: limits["global"]]
-                    + "\n... (全局记忆超限，已截断)\n\n**ACTION REQUIRED**: 全局记忆已超上限。先整理 "
-                    + global_file
-                    + "：合并去重、删过时内容、保持精简，然后继续用户的任务。"
-                )
+        # 全局记忆：按条目装包，超预算整条让位，绝不半条截断
+        state = self.memory_state(aid)
+        packed = self._core_view().pack_injection(
+            state, self.memory_sections(aid), self.memory_section_quotas(aid), limits["global"]
+        )
+        if packed["text"].strip():
             parts.append(
                 "<global_memory>\n以下是跨项目的全局记忆（知识层让你少犯错，感性层让你更像个人）。\n\n"
-                + g_text
+                + packed["text"]
                 + "\n</global_memory>"
             )
 
         # 项目记忆
         p_text = (store.read_project_memory(workdir, aid) or "").strip() if workdir else ""
         if p_text:
-            p_file = str(store.project_memory_path(workdir, aid))
-            if len(p_text) > limits["project"]:
-                p_text = (
-                    p_text[: limits["project"]]
-                    + "\n... (项目记忆超限，已截断)\n\n**ACTION REQUIRED**: 项目记忆已超上限。先整理 "
-                    + p_file
-                    + "：合并去重、删过时内容、保持精简，然后继续用户的任务。"
-                )
-            parts.append("<project_memory>\n以下是本项目的工作记忆。\n\n" + p_text + "\n</project_memory>")
+            packed_project = self._core_view().pack_project(p_text, limits["project"])
+            if packed_project["text"]:
+                parts.append("<project_memory>\n以下是本项目的工作记忆。\n\n" + packed_project["text"] + "\n</project_memory>")
 
         # 近期日志索引 + 超期蒸馏提示
         if workdir:
@@ -1301,52 +1365,89 @@ class AssistantManager:
         return store.section_quotas(sections, self.memory_tone_ratio(aid), self.memory_max_chars(aid)["global"])
 
     def memory_section_usage(self, aid: str) -> List[Dict[str, Any]]:
-        """各区实际用量 vs 配额（只返回超配额的区，memory_read(scope=sections) 用）。"""
-        store = self._core_store()
+        """各区实际用量 vs 配额（只返回真正装不下的区，memory_read(scope=sections) 用）。
+
+        口径与注入装包一致（正文 + 行头 id），且按同侧（理性/感性）池判断：
+        某区超出自己的平分额度、但同侧池还有余量时，注入照样装得下，不该报超限
+        逼模型去删条目。只有侧池本身超了才报警，并点名具体超出的区。
+        """
         if not aid:
             return []
-        text = store.read_global_memory(self._assistant_dir(aid))
-        return store.section_usage(text, self.memory_section_quotas(aid))
-
-    def memory_section_chars(self, aid: str) -> Dict[str, int]:
-        """各区已用字符数（卡片角标用，含未超配额的区）。"""
-        store = self._core_store()
-        if not aid:
-            return {}
-        text = store.read_global_memory(self._assistant_dir(aid))
-        out: Dict[str, int] = {}
-        for b in store.parse_section_blocks(text).get("blocks") or []:
-            out[str(b.get("name") or "")] = len("\n".join(b.get("lines") or []))
+        costs = self._core_view().section_costs(self.memory_state(aid))
+        sections = self.memory_sections(aid)
+        quotas = self.memory_section_quotas(aid)
+        tone_by = {
+            str(s.get("name") or ""): ("emotional" if str(s.get("tone") or "") == "emotional" else "rational")
+            for s in sections
+        }
+        side_total: Dict[str, int] = {}
+        side_used: Dict[str, int] = {}
+        for name, chars in costs.items():
+            tone = tone_by.get(name, "rational")
+            side_total[tone] = side_total.get(tone, 0) + int(quotas.get(name, 0))
+            side_used[tone] = side_used.get(tone, 0) + int(chars)
+        out: List[Dict[str, Any]] = []
+        for name, chars in costs.items():
+            tone = tone_by.get(name, "rational")
+            quota = int(quotas.get(name) or 0)
+            if quota and chars > quota and side_used.get(tone, 0) > side_total.get(tone, 0):
+                out.append({"name": name, "chars": chars, "quota": quota, "over": chars - quota})
+        out.sort(key=lambda x: -int(x.get("over") or 0))
         return out
 
+    def memory_usage_chars(self, aid: str) -> Dict[str, int]:
+        """全局记忆已用字符（注入成本口径，与 pack_injection 的 used 同源）。"""
+        if not aid:
+            return {"global": 0}
+        return {"global": self._core_view().state_cost(self.memory_state(aid))}
+
+    def memory_section_chars(self, aid: str) -> Dict[str, int]:
+        """各区已用字符数（卡片角标用，含未超配额的区；注入成本口径）。"""
+        if not aid:
+            return {}
+        return self._core_view().section_costs(self.memory_state(aid))
+
+    def _section_active(self, aid: str, section: str) -> List[Dict[str, Any]]:
+        """某区的 active 条目（与全文阅读视图的序号一致）。"""
+        target = str(section or "")
+        items = [
+            dict(v["active"], id=k)
+            for k, v in self.memory_state(aid)["entries"].items()
+            if v.get("state") == "active"
+            and v.get("active")
+            and str(v["active"].get("section") or "") == target
+        ]
+        items.sort(key=lambda e: (not bool(e.get("pinned")), str(e.get("created_at") or "")))
+        return items
+
     def memory_section_entries(self, aid: str, section: str) -> List[Dict[str, Any]]:
-        """某区逐条账目（index 从 1 起）：超限时告诉模型删哪条，避免整篇重写。"""
-        store = self._core_store()
+        """某区逐条账目（index 从 1 起，带 id）：超限时告诉模型删哪条，避免整篇重写。"""
         if not aid:
             return []
-        return store.section_entries(store.read_global_memory(self._assistant_dir(aid)), section)
+        out: List[Dict[str, Any]] = []
+        for i, e in enumerate(self._section_active(aid, section), 1):
+            text = str(e.get("text") or "")
+            out.append({"index": i, "id": e["id"], "chars": len(text), "preview": text[:24]})
+        return out
 
+    @_memory_transaction
     def delete_memory_entry(self, aid: str, section: str, index: int) -> Dict[str, Any]:
-        """删全局记忆某区的一条（覆盖写前自动快照）。返回 {ok, removed, chars} 或 {ok:False, error, count}。"""
-        store = self._core_store()
-        aid_dir = self._assistant_dir(aid)
-        path = store.global_memory_path(aid_dir)
-        text = store.read_text(path)
-        r = store.delete_section_entry(text, section, index)
-        if not r.get("ok"):
-            return r
+        """按分区序号删除：映射到条目 id 后走事件存储（视图只是渲染结果，不能直改）。
+
+        直改 MEMORY.md 的下场：下一次渲染会用事件重放的结果把它覆盖回去，删除静默失效。
+        """
         try:
-            self.snapshot_memory(aid, "global")
-        except Exception as e:
-            logger.debug(f"[assistant_hub] 删除条目前快照失败: {e}")
-        store.write_global_memory(aid_dir, str(r.get("content") or ""))
-        # 不失效 system prompt：记忆内容已不在提示词里（走 SessionStart 快照），
-        # 删条不影响提示词；模型当轮从工具回显就知道删了什么。
-        return {
-            "ok": True,
-            "removed": str(r.get("removed") or ""),
-            "chars": len(str(r.get("content") or "").strip()),
-        }
+            idx = int(index)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "bad_index", "count": 0}
+        items = self._section_active(aid, section)
+        if idx < 1 or idx > len(items):
+            return {"ok": False, "error": "bad_index", "count": len(items)}
+        target = items[idx - 1]
+        r = self.delete_memory_entry_by_id(aid, target["id"], "delete_by_index")
+        if not r.get("ok"):
+            return {"ok": False, "error": r.get("error") or "not_found", "count": len(items)}
+        return {"ok": True, "removed": str(target.get("text") or ""), "id": target["id"]}
 
     def memory_paths(self, aid: str, workdir: str = "") -> Dict[str, str]:
         """该助手的记忆路径集合（UI 展示用）。"""
@@ -1358,16 +1459,293 @@ class AssistantManager:
             out["project"] = str(store.project_memory_path(workdir, aid))
         return out
 
+    @_memory_transaction
     def read_global_memory(self, aid: str) -> str:
-        return self._core_store().read_global_memory(self._assistant_dir(aid))
+        """全局记忆阅读视图。首次调用触发 v1→v2 迁移；视图落盘供人工查看。"""
+        self._ensure_migrated(aid)
+        state = self._core_entries().replay(self._assistant_dir(aid))
+        return self._sync_global_view(aid, state)
+
+    def _sync_global_view(self, aid: str, state: Dict[str, Any]) -> str:
+        """渲染并落盘 MEMORY.md；检测到外部手改时先导入事件再覆盖，不丢内容。"""
+        import hashlib
+
+        mod, view_mod = self._core_entries(), self._core_view()
+        aid_dir = self._assistant_dir(aid)
+        sections = self.memory_sections(aid)
+        path = aid_dir / "MEMORY.md"
+        vpath = mod.view_state_path(aid_dir)
+        try:
+            old = path.read_text(encoding="utf-8")
+        except OSError:
+            old = ""
+        prev = ""
+        try:
+            prev = str(json.loads(vpath.read_text(encoding="utf-8")).get("hash") or "")
+        except (OSError, ValueError):
+            prev = ""
+        cur = hashlib.sha1(old.encode("utf-8")).hexdigest() if old else ""
+        if old.strip() and cur != prev and not old.startswith(view_mod.HEADER):
+            parsed = self._core_migrate().parse_legacy(old, sections)
+            known = {view_mod.norm_text(e["text"]) for e in mod.active_entries(state)}
+            device = self.memory_device_id()
+            added = 0
+            for ev in parsed["events"]:
+                key = view_mod.norm_text(ev["text"])
+                if key in known:
+                    continue
+                entry = mod.new_entry(
+                    ev["section"], ev["text"], origin="import", source={"kind": "external_edit"}
+                )
+                mod.append_event(aid_dir, device, {"op": "put", "id": entry["id"], "entry": entry})
+                known.add(key)
+                added += 1
+            if parsed["legacy"]:
+                merged = mod.replay(aid_dir)["legacy"] + parsed["legacy"]
+                mod.write_legacy(aid_dir, merged)
+            if added:
+                state = mod.replay(aid_dir)
+        md = view_mod.render_markdown(state, sections)
+        if old != md:
+            try:
+                mod.write_text_atomic(path, md)
+            except OSError:
+                pass
+        try:
+            mod.write_text_atomic(
+                vpath,
+                json.dumps({"hash": hashlib.sha1(md.encode("utf-8")).hexdigest()}, ensure_ascii=False) + "\n",
+            )
+        except OSError:
+            pass
+        return md
+
+    # ── 全局记忆 v2（事件存储）──
+
+    def memory_device_id(self) -> str:
+        """本机标识：放同步目录之外，避免两台设备共用一个 journal 文件。"""
+        return self._core_entries().load_or_create_device_id(self.root.parent)
+
+    @_memory_transaction
+    def _ensure_migrated(self, aid: str) -> Dict[str, Any]:
+        """首次访问：v1 MEMORY.md → v2 事件；幂等，失败不留标记。"""
+        entries_mod = self._core_entries()
+        aid_dir = self._assistant_dir(aid)
+        if entries_mod.migrated_flag(aid_dir).exists():
+            return {"migrated": False}
+        old_text = ""
+        try:
+            old_text = (aid_dir / "MEMORY.md").read_text(encoding="utf-8")
+        except OSError:
+            old_text = ""
+        if old_text.strip():
+            parsed = self._core_migrate().parse_legacy(old_text, self.memory_sections(aid))
+            device = self.memory_device_id()
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            try:
+                (aid_dir / f"MEMORY.md.bak-{stamp}").write_text(old_text, encoding="utf-8")
+            except OSError:
+                pass
+            for ev in parsed["events"]:
+                entry = entries_mod.new_entry(
+                    ev["section"], ev["text"], origin=ev.get("origin") or "import", source=ev.get("source")
+                )
+                entries_mod.append_event(aid_dir, device, {"op": "put", "id": entry["id"], "entry": entry})
+            if parsed["legacy"]:
+                entries_mod.write_legacy(aid_dir, parsed["legacy"])
+        entries_mod.migrated_flag(aid_dir).parent.mkdir(parents=True, exist_ok=True)
+        entries_mod.migrated_flag(aid_dir).write_text("1\n", encoding="utf-8")
+        return {"migrated": True}
+
+    def memory_state(self, aid: str) -> Dict[str, Any]:
+        self._ensure_migrated(aid)
+        return self._core_entries().replay(self._assistant_dir(aid))
+
+    @_memory_transaction
+    def append_memory_entry(
+        self, aid: str, section: str, text: str, origin: str = "agent", source=None
+    ) -> Dict[str, Any]:
+        """单条追加：最常用路径，不做整篇重写。"""
+        self._ensure_migrated(aid)
+        if not str(text or "").strip():
+            return {"ok": False, "error": "content 不能为空"}
+        mod = self._core_entries()
+        entry = mod.new_entry(section, text, origin=origin, source=source)
+        mod.append_event(
+            self._assistant_dir(aid), self.memory_device_id(), {"op": "put", "id": entry["id"], "entry": entry}
+        )
+        return {"ok": True, "id": entry["id"], "entry": entry}
+
+    @_memory_transaction
+    def delete_memory_entry_by_id(self, aid: str, entry_id: str, reason: str = "") -> Dict[str, Any]:
+        self._ensure_migrated(aid)
+        mod = self._core_entries()
+        aid_dir = self._assistant_dir(aid)
+        state = mod.replay(aid_dir)
+        if entry_id not in state["entries"]:
+            return {"ok": False, "error": "not_found"}
+        mod.append_event(aid_dir, self.memory_device_id(), {"op": "del", "id": entry_id, "reason": reason})
+        return {"ok": True, "id": entry_id}
+
+    @_memory_transaction
+    def update_memory_entry(
+        self, aid: str, entry_id: str, content: str, section: str = "", source=None
+    ) -> Dict[str, Any]:
+        """按 id 改：生成新版本，旧版本进 versions（superseded 但不丢）。"""
+        self._ensure_migrated(aid)
+        mod = self._core_entries()
+        aid_dir = self._assistant_dir(aid)
+        state = mod.replay(aid_dir)
+        item = state["entries"].get(entry_id)
+        if item is None or item.get("state") != "active" or not item.get("active"):
+            return {"ok": False, "error": f"条目 {entry_id} 不存在或已删除"}
+        old = item["active"]
+        text = mod.strip_id_prefix(content)
+        if not text:
+            return {"ok": False, "error": "content 不能为空"}
+        entry = dict(
+            old,
+            text=text,
+            section=str(section or old.get("section") or ""),
+            updated_at=mod.now_iso(),
+            rev=int(old.get("rev") or 1) + 1,
+        )
+        if source:
+            entry["source"] = dict(source)
+        mod.append_event(
+            aid_dir,
+            self.memory_device_id(),
+            {"op": "put", "id": entry_id, "entry": entry, "supersedes": entry_id},
+        )
+        return {"ok": True, "id": entry_id, "rev": entry["rev"], "message": f"已更新 {entry_id}"}
+
+    @_memory_transaction
+    def merge_memory_entries(self, aid: str, ids: list, content: str, section: str = "") -> Dict[str, Any]:
+        """多条合并：源条目 superseded，生成一条新条目。"""
+        self._ensure_migrated(aid)
+        mod = self._core_entries()
+        aid_dir = self._assistant_dir(aid)
+        state = mod.replay(aid_dir)
+        sources = [
+            i for i in ids if i in state["entries"] and state["entries"][i].get("state") == "active"
+        ]
+        if len(sources) < 2:
+            return {"ok": False, "error": "至少需要两个 active 条目"}
+        target_section = str(section or (state["entries"][sources[0]]["active"] or {}).get("section") or "")
+        entry = mod.new_entry(target_section, content, origin="agent", source={"kind": "merge", "refs": sources})
+        mod.append_event(
+            aid_dir,
+            self.memory_device_id(),
+            {"op": "merge", "id": entry["id"], "entry": entry, "sources": sources},
+        )
+        return {"ok": True, "id": entry["id"], "merged": len(sources), "message": f"已合并 {len(sources)} 条"}
+
+    @_memory_transaction
+    def apply_memory_plan(self, aid: str, ops: list, reason: str = "") -> Dict[str, Any]:
+        """批量补丁：先在内存态校验全部 op，全通过才逐条落盘。"""
+        self._ensure_migrated(aid)
+        mod = self._core_entries()
+        aid_dir = self._assistant_dir(aid)
+        device = self.memory_device_id()
+        state = mod.replay(aid_dir)
+        events = []
+        names = {s["name"] for s in self.memory_sections(aid)}
+        for op in ops:
+            if not isinstance(op, dict):
+                return {"ok": False, "error": "plan 的每一项必须是对象"}
+            kind = str(op.get("op") or "").strip().lower()
+            entry_id = str(op.get("id") or "").strip()
+            item = state["entries"].get(entry_id)
+            if not item or item["state"] != "active":
+                return {"ok": False, "error": f"条目 {entry_id} 不存在或已停用，整批未执行"}
+            section = str(op.get("section") or "").strip()
+            if kind in ("update", "move") and section and names and section not in names:
+                return {"ok": False, "error": f"未知分区 {section}，整批未执行"}
+            event = {"op": kind, "id": entry_id, "ts": mod.now_iso()}
+            if kind == "update":
+                text = mod.strip_id_prefix(op.get("content"))
+                if not text:
+                    return {"ok": False, "error": "update 的正文不能为空"}
+                old = item["active"]
+                entry = dict(
+                    old, text=text, section=section or old.get("section", ""),
+                    updated_at=event["ts"], rev=int(old.get("rev") or 1) + 1,
+                )
+                event.update(op="put", entry=entry, supersedes=entry_id)
+            elif kind == "delete":
+                event.update(op="del", reason=str(op.get("reason") or reason))
+            elif kind == "move":
+                if names and not section:
+                    return {"ok": False, "error": "move 需要目标分区"}
+                event["section"] = section
+            elif kind == "pin":
+                if not isinstance(op.get("pinned"), bool):
+                    return {"ok": False, "error": "pin 需要布尔字段 pinned"}
+                event["pinned"] = op["pinned"]
+            else:
+                return {"ok": False, "error": f"未知 op: {kind}，整批未执行"}
+            mod.apply_event(state, event)
+            events.append(event)
+        mod.append_events(aid_dir, device, events)
+        return {"ok": True, "applied": len(events), "message": f"已应用 {len(events)} 项变更"}
+
+    def preview_replace_chars(self, aid: str, content: str) -> int:
+        """整篇替换后的注入成本预演（与 pack_injection 同口径）。
+
+        预检必须按「写入后真正会被注入的东西」算：只比 content 的字符数会放行
+        实际超限的写入（渲染后每条还要加 - [id] 行头）。
+        """
+        view_mod = self._core_view()
+        state = self.memory_state(aid)
+        plan = view_mod.diff_replace(state, content, self.memory_sections(aid))
+        items = [{"text": e.get("text")} for e in plan["kept"]] + list(plan["added"])
+        return int(view_mod.parsed_cost(items))
+
+    @_memory_transaction
+    def replace_global_memory(
+        self, aid: str, content: str, confirm: bool = False, base: str = ""
+    ) -> Dict[str, Any]:
+        """整篇替换：解析为条目 diff，默认拒绝大量删除。"""
+        self._ensure_migrated(aid)
+        mod, view_mod = self._core_entries(), self._core_view()
+        aid_dir = self._assistant_dir(aid)
+        cur_base = mod.fingerprint(aid_dir)
+        if base and base != cur_base:
+            return {"ok": False, "error": "conflict", "cur_base": cur_base}
+        state = mod.replay(aid_dir)
+        sections = self.memory_sections(aid)
+        plan = view_mod.diff_replace(state, content, sections)
+        total = len(mod.active_entries(state)) or 1
+        deleted = len(plan["removed"])
+        if not confirm and deleted / total > 0.3:
+            return {
+                "ok": False,
+                "error": "confirm_required",
+                "removed": [e["text"][:40] for e in plan["removed"]],
+                "kept": len(plan["kept"]),
+                "added": len(plan["added"]),
+            }
+        events = []
+        for item in plan["added"]:
+            entry = mod.new_entry(item["section"], item["text"], origin="agent", source={"kind": "replace"})
+            events.append({"op": "put", "id": entry["id"], "entry": entry})
+        events.extend({"op": "del", "id": item["id"], "reason": "replace"} for item in plan["removed"])
+        mod.append_events(aid_dir, self.memory_device_id(), events)
+        return {
+            "ok": True,
+            "kept": len(plan["kept"]),
+            "added": len(plan["added"]),
+            "deleted": len(plan["removed"]),
+        }
 
     def read_global_section(self, aid: str, name: str) -> str:
         """取全局记忆里某个分区的块（UI 点卡片查看用）；无此分区返回空串。"""
         store = self._core_store()
-        return store.section_block_text(store.read_global_memory(self._assistant_dir(aid)), name)
+        return store.section_block_text(self.read_global_memory(aid), name)
 
     def write_global_memory(self, aid: str, content: str) -> bool:
-        return self._core_store().write_global_memory(self._assistant_dir(aid), content)
+        r = self.replace_global_memory(aid, content, confirm=True)
+        return bool(r.get("ok"))
 
     def read_project_memory(self, aid: str, workdir: str) -> str:
         return self._core_store().read_project_memory(workdir, aid)
@@ -1376,23 +1754,28 @@ class AssistantManager:
         return self._core_store().write_project_memory(workdir, aid, content)
 
     def memory_fingerprint(self, aid: str, kind: str, workdir: str = "") -> str:
-        """记忆文件版本指纹（memory_read 返回、memory_write base 校验用）。"""
-        store = self._core_store()
+        """记忆版本指纹：global 用事件摘要（与视图渲染无关），project 仍用文件 stat。"""
         if kind == "global":
-            return store.memory_fingerprint(store.global_memory_path(self._assistant_dir(aid)))
+            self._ensure_migrated(aid)
+            return self._core_entries().fingerprint(self._assistant_dir(aid))
         if kind == "project" and workdir:
+            store = self._core_store()
             return store.memory_fingerprint(store.project_memory_path(workdir, aid))
         return ""
 
     def append_memory(self, aid: str, kind: str, text: str, workdir: str = "", section: str = "") -> Dict[str, Any]:
-        """向全局/项目 MEMORY.md 追加一块（不覆盖已有行）。
+        """向全局/项目记忆追加一块（不覆盖已有内容）。
 
-        section 仅对 global 有意义：插入该分区块末尾（块不存在则新建）。
+        global 走条目事件（section 必填于有分区时）；project 仍写 MEMORY.md 文本。
         """
-        store = self._core_store()
         if kind == "global":
-            return store.append_memory_file(store.global_memory_path(self._assistant_dir(aid)), text, section)
+            r = self.append_memory_entry(aid, section, text, origin="agent")
+            if not r.get("ok"):
+                return r
+            state = self.memory_state(aid)
+            return {"ok": True, "chars": len(self._core_view().render_markdown(state, self.memory_sections(aid))), "id": r["id"]}
         if kind == "project" and workdir:
+            store = self._core_store()
             return store.append_memory_file(store.project_memory_path(workdir, aid), text)
         return {"ok": False, "error": "bad_kind"}
 
@@ -1405,6 +1788,7 @@ class AssistantManager:
         """
         return self._core_store().ensure_default_sections(self._assistant_dir(aid))
 
+    @_memory_transaction
     def set_memory_sections(self, aid: str, sections: List[Dict[str, str]]) -> Dict[str, Any]:
         """写分区定义；改名时同步改写 MEMORY.md 里的旧标题（避免制造孤儿）。
 
@@ -1425,16 +1809,29 @@ class AssistantManager:
         g_path = store.global_memory_path(aid_dir)
         text = store.read_text(g_path)
         renamed = []
-        if text.strip():
-            for i, old_item in enumerate(old):
-                if i >= len(new):
-                    break
-                old_name, new_name = old_item.get("name"), new[i].get("name")
-                if old_name and new_name and old_name != new_name:
-                    text = store.rename_section_title(text, str(old_name), str(new_name))
-                    renamed.append(f"{old_name}→{new_name}")
-            if renamed:
-                store.write_global_memory(aid_dir, text)
+        moves = []
+        for i, old_item in enumerate(old):
+            if i >= len(new):
+                break
+            old_name, new_name = old_item.get("name"), new[i].get("name")
+            if old_name and new_name and old_name != new_name:
+                renamed.append(f"{old_name}→{new_name}")
+                moves.append((str(old_name), str(new_name)))
+        if renamed and text.strip():
+            for old_name, new_name in moves:
+                text = store.rename_section_title(text, old_name, new_name)
+            store.write_global_memory(aid_dir, text)
+        if moves:
+            # 事件层按 section 字段归属，改名必须显式搬移，否则条目会落在孤儿分区
+            state = self.memory_state(aid)
+            device = self.memory_device_id()
+            for old_name, new_name in moves:
+                for item in state["entries"].values():
+                    active = item.get("active") or {}
+                    if item.get("state") == "active" and str(active.get("section") or "") == old_name:
+                        self._core_entries().append_event(
+                            aid_dir, device, {"op": "move", "id": item["id"], "section": new_name}
+                        )
         return {"ok": True, "count": len(new), "renamed": renamed}
 
     def memory_sections_block(self, aid: str) -> str:
@@ -1546,18 +1943,24 @@ class AssistantManager:
     def read_memory_snapshot(self, aid: str, kind: str, name: str, workdir: str = "") -> str:
         return self._core_store().read_snapshot(self._assistant_dir(aid), kind, name, workdir)
 
+    @_memory_transaction
     def restore_memory_snapshot(self, aid: str, kind: str, name: str, workdir: str = "") -> Dict[str, Any]:
         store = self._core_store()
         a_dir = self._assistant_dir(aid)
         target = store.global_memory_path(a_dir) if kind == "global" else store.project_memory_path(workdir, aid)
-        return store.restore_snapshot(a_dir, kind, name, target, workdir)
+        r = store.restore_snapshot(a_dir, kind, name, target, workdir)
+        if kind == "global" and r.get("ok"):
+            # 快照恢复了 MEMORY.md，需要重建事件层：清空事件后按恢复文本重新迁移
+            self._core_entries().reset(a_dir)
+            self._ensure_migrated(aid)
+        return r
 
     def memory_health(self, aid: str, workdir: str = "") -> Dict[str, Any]:
         """健康聚合：未蒸馏天数 / 超限 / 上次蒸馏 / 快照数 / 漂移（UI 状态行 + 恢复弹窗数据源）。"""
         store = self._core_store()
         a_dir = self._assistant_dir(aid)
         lims = self.memory_max_chars(aid)
-        g_text = store.read_global_memory(a_dir).strip()
+        g_chars = int(self.memory_usage_chars(aid)["global"])
         p_text = store.read_project_memory(workdir, aid).strip() if workdir else ""
         stale_days = 0
         last_distill = ""
@@ -1577,10 +1980,10 @@ class AssistantManager:
         return {
             "stale_days": stale_days,
             "over_limit": {
-                "global": len(g_text) > lims["global"],
+                "global": g_chars > lims["global"],
                 "project": bool(workdir) and len(p_text) > lims["project"],
             },
-            "usage": {"global": [len(g_text), lims["global"]], "project": [len(p_text), lims["project"]]},
+            "usage": {"global": [g_chars, lims["global"]], "project": [len(p_text), lims["project"]]},
             "last_distill": last_distill,
             "snapshot_counts": {
                 "global": len(store.list_snapshots(a_dir, "global")),
@@ -1595,13 +1998,15 @@ class AssistantManager:
     def dismiss_workdir_drift(self, aid: str, old_workdir: str) -> None:
         self._core_store().dismiss_drift(self._assistant_dir(aid), old_workdir)
 
+    @_memory_transaction
     def clear_all_memory(self, aid: str, workdir: str = "") -> None:
-        """清除该助手全部记忆（全局 MEMORY.md + 项目记忆目录）；清除前强制快照（可恢复）；人工提示保留。"""
+        """清除该助手全部记忆（全局事件层 + 项目目录）；清除前强制快照（可恢复）；人工提示保留。"""
         store = self._core_store()
         a_dir = self._assistant_dir(aid)
         store.snapshot_memory(a_dir, "global", store.global_memory_path(a_dir))
         if workdir:
             store.snapshot_memory(a_dir, "project", store.project_memory_path(workdir, aid), workdir)
+        self._core_entries().reset(a_dir)
         store.clear_memory(a_dir, workdir)
 
     # ── 经验 ──

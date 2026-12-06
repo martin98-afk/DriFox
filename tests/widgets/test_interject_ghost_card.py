@@ -25,6 +25,10 @@
 import inspect
 import sys
 from pathlib import Path
+from unittest.mock import MagicMock
+
+from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtWidgets import QVBoxLayout, QWidget
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -58,6 +62,34 @@ def test_m3_undo_fallback_before_warning():
     assert fallback_pos != -1, "撤回失败分支应先尝试幽灵卡片兜底清理"
     assert warning_pos != -1, "非幽灵卡片场景仍需保留告警"
     assert fallback_pos < warning_pos, "兜底清理必须先于告警返回"
+
+
+def test_committed_interject_card_is_registered_to_its_message_batch(qapp):
+    """插话落入会话后，现有临时卡必须接管正式批次，避免虚拟滚动重复建卡。"""
+    from app.widgets.message_card import MessageCard
+
+    container = QWidget()
+    layout = QVBoxLayout(container)
+    card = MessageCard(parent=container, role="user")
+    card._turn_id = "interject-turn"
+    card._interject_pending = True
+    layout.addWidget(card)
+
+    win = mw.OpenAIChatToolWindow.__new__(mw.OpenAIChatToolWindow)
+    win.chat_layout = layout
+    win._sync_batch_structures = MagicMock()
+    win._register_new_cards_into_batches = MagicMock()
+    messages = [{"role": "user", "content": "插话内容", "_turn_id": "interject-turn"}]
+
+    assert win._reconcile_injected_interject_cards(messages) is True
+    assert card._message_index == 0
+    assert card._source_message["_turn_id"] == "interject-turn"
+    assert card._interject_pending is False
+    win._sync_batch_structures.assert_called_once_with()
+    win._register_new_cards_into_batches.assert_called_once_with()
+
+    container.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
 # ============ 行为测试（Fake layout，无 Qt 依赖） ============

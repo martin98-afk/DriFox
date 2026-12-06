@@ -49,7 +49,10 @@ def _load_prune_skip() -> frozenset:
 PRUNE_SKIP_TOOLS = _load_prune_skip()
 
 # read 工具输出头: #File: {path} (Lines {a}-{b} of {N})
-_FILE_HEADER_RE = re.compile(r"^#File: (.+?) \(Lines (\d+)-(\d+) of (\d+)\)\s*$", re.MULTILINE)
+_FILE_HEADER_RE = re.compile(
+    r"^#File: (.+?) \(Lines (\d+)-(\d+) of (\d+\+?)\)(?: has_more=(?:false|true next_startline=\d+))?[ \t\r]*$",
+    re.MULTILINE,
+)
 
 # 行式条目结果标记（grep/list/glob 输出首行）
 _LINE_INDEXED_MARKERS = ("匹配文件: ", "目录: ")
@@ -81,7 +84,11 @@ def resolve_tool_result_max_len(llm_config: Optional[Dict] = None) -> int:
 
 def _is_line_indexed_result(content: str) -> bool:
     """识别行式条目结果（grep/list/glob）：首行带标记，后续按行输出条目。"""
-    for line in content.split("\n")[:4]:
+    # 优化点：原行为=split("\n") 全量构造 N 行列表、仅取前 4 行即丢弃，命中后
+    # _prune_line_indexed 对同一 content 再全量 split 一次，数 MB 工具结果会白分配
+    # 两份完整行列表；新行为=split("\n", 4) 最多切 4 刀，[:4] 只取前 4 段，第 5 段
+    # （剩余原文）明确丢弃，判定结果逐字符不变；根因=探测只需前 4 行却付全量切分开销。
+    for line in content.split("\n", 4)[:4]:
         stripped = line.strip()
         if not stripped:
             continue
@@ -123,7 +130,7 @@ def _prune_read_result(content: str, head_keep: int, tail_keep: int) -> Optional
     if not m:
         return None
     display = m.group(1)
-    start_line, end_line, total_lines = int(m.group(2)), int(m.group(3)), int(m.group(4))
+    start_line, end_line, total_lines = int(m.group(2)), int(m.group(3)), m.group(4)
     dropped = len(content) - head_keep - tail_keep
     if dropped <= 0:
         return content[:head_keep]

@@ -31,6 +31,10 @@ def _resolve_registry():
 
     return ContextPolicyRegistry.get_instance()
 
+# 「tier 链为空」在 P0-1 后是 send/ui 的常态（历史不裁剪），只有真·插件未加载才告警。
+# 模块级 once：真故障时也只告警一次，避免每次投影刷屏。
+_EMPTY_CHAIN_WARNED = False
+
 
 class ContextPipeline:
     """上下文 cascade 编排器（无状态，可随时实例化）"""
@@ -52,8 +56,7 @@ class ContextPipeline:
         session_id: str = "",
     ) -> List[Dict[str, Any]]:
         """ingest stage：工具结果入库前（允许落盘副作用）。"""
-        # 会话归属下传：落盘类 tier（如 tool_offload）按 session 隔离
-        # 落盘目录与冻结表。duck-typing 传参，不约束无会话语义的 tier。
+        # 兼容旧第三方 tier 的 setter；内置 tier 从本次 view 读取归属。
         for tier in self._chain(STAGE_INGEST):
             set_sid = getattr(tier, "set_session_id", None)
             if callable(set_sid):
@@ -62,8 +65,10 @@ class ContextPipeline:
                 except Exception as e:
                     logger.warning(f"[Context] tier '{tier.id}' set_session_id 失败: {e}")
         view = self._build_view(tool_results, llm_config, STAGE_INGEST)
+        view.session_id = session_id
         view = self.run(view)
-        return view.messages
+        # 将首次入库时的工具文本定稿；旧会话没有此标记，沿用已有投影。
+        return [{**m, "_context_ingested": True} if m.get("role") == "tool" else m for m in view.messages]
 
     def project_for_send(
         self,
@@ -94,7 +99,10 @@ class ContextPipeline:
     # ---------- 核心 cascade ----------
 
     def run(self, view: ContextView) -> ContextView:
+        target_reached = False
         for tier in self._chain(view.stage):
+            if target_reached and not getattr(tier, "per_message", False):
+                continue
             if not self._allow(tier, view):
                 continue
             try:
@@ -127,22 +135,34 @@ class ContextPipeline:
 
             view.replace_messages(outcome.messages)
             after = view.used_tokens
+            # [#R6] saved 统一增量口径：before/after 均为 view 的 #I3 增量刷新值
+            # （O(changed)），差值即本层真实节省。原 outcome.saved_tokens 需 tier
+            # 全量 count_messages_tokens(result)（N=800 档整表遍历三处，已删）；
+            # 且 token_estimator ratio 表现行全 1.00 → 整表口径与逐条 Σper 口径
+            # 严格恒等，before-after 与原全量计算数学等价。TierStat 三数字
+            # （before/after/saved）自此同口径自洽，熔断判定语义不变。
+            saved = max(0, before - after)
             view.record(
                 TierStat(
                     tier_id=tier.id,
                     label=getattr(tier, "label", tier.id),
                     before_tokens=before,
                     after_tokens=after,
-                    saved_tokens=outcome.saved_tokens,
+                    saved_tokens=saved,
                     cache_impact=getattr(tier, "cache_impact", ""),
                     note=outcome.note,
                 )
             )
 
+            # 入库针对本批新结果执行各层自身阈值，整批 token 达标不能跳过落盘。
+            if view.stage == STAGE_INGEST:
+                continue
             if view.used_tokens <= view.target_tokens:
-                break  # 达标即停
+                # 旧会话的逐条投影必须与追加的历史长度无关，否则续轮会改写旧前缀。
+                target_reached = True
+                continue
 
-            if outcome.saved_tokens <= 0:
+            if saved <= 0:
                 n = view.note_failure(tier.id)
                 if n >= TIER_FAILURE_LIMIT:
                     logger.warning(f"[Context] tier '{tier.id}' 连续 {n} 次无收益，本轮后续跳过（熔断）")
@@ -179,12 +199,21 @@ class ContextPipeline:
         return budget, max(1, int(budget * 0.6))
 
     def _chain(self, stage: str) -> List[ContextTier]:
+        global _EMPTY_CHAIN_WARNED
         try:
             chain = self._reg.resolve_chain(stage)
         except Exception as e:
             logger.warning(f"[Context] 注册解析失败，按空链处理: {e}")
             return []
-        if not chain and self._registry is None:
+        # 空链分两种：某 stage 无适用 tier（P0-1 后 send/ui 的常态）vs 真·插件未加载。
+        # 只有后者告警，且模块级 once 防刷屏（每次投影都会走这里）。
+        if (
+            not chain
+            and self._registry is None
+            and not _EMPTY_CHAIN_WARNED
+            and not self._reg.tiers()
+        ):
+            _EMPTY_CHAIN_WARNED = True
             logger.warning("[Context] 未加载 system-context 插件，上下文降级链为空（全量发送）")
         return chain
 

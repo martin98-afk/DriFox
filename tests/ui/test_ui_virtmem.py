@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import gc
+import sys
 
 import pytest
 
@@ -59,7 +60,7 @@ import os, sys
 import tempfile
 
 os.environ.setdefault("DRIFOX_DATA_DIR", tempfile.mkdtemp(prefix="drifox_pool_probe_"))
-sys.path.insert(0, r"D:/work/DriFox")
+sys.path.insert(0, os.getcwd())
 
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 from PySide6.QtWebEngineWidgets import QWebEngineView  # noqa: F401 — 先于 QApplication
@@ -119,6 +120,31 @@ print(f"POOL_PIDS={len(pool.pids())}")
 # 注意：_renderer_pid 仅 B4 强回收链路填写，普通 cleanup→detach 回池路径
 # pids 恒空（T2e-v 实测），故断言只看池桶 size
 ok = 1 <= size <= 4
+
+# 复用视图第一次 Show 就应出现在最终正文容器，避免跨父窗口再显示一次。
+from PySide6.QtCore import QEvent, QObject
+from app.widgets.card_viewers import CodeWebViewer
+
+next_card = MessageCard(role="assistant")
+shown = []
+
+class ShowProbe(QObject):
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Show and isinstance(obj, CodeWebViewer) and next_card.isAncestorOf(obj):
+            shown.append((obj, obj.parentWidget()))
+        return False
+
+watch = ShowProbe()
+app.installEventFilter(watch)
+hits = pool.stats["hit"]
+lay.addWidget(next_card)
+next_card.show()
+next_card.update_content("复用后的新正文")
+next_card.ensure_rendered()
+app.processEvents()
+app.removeEventFilter(watch)
+ok = ok and pool.stats["hit"] == hits + 1 and next_card.viewer is not None
+ok = ok and next_card.viewer.isVisible() and shown == [(next_card.viewer, next_card._viewer_layout.parentWidget())]
 print("POOL_OK" if ok else "POOL_NOT_OK", flush=True)
 # 断言与输出已完成；此后进入 Python/Qt 析构阶段，池中 viewer 的析构顺序
 # 存在竞态（崩族①同源，实测 AV）——os._exit 跳过析构，退出码语义不变
@@ -129,16 +155,19 @@ os._exit(0 if ok else 1)
 
 
 def test_pool_lifecycle_after_cleanup(tmp_path):
-    """cleanup() 后 viewer 应入池（池桶 size∈[1,4] 且 pids 非空）。
+    """cleanup 后复用同一网页视图，首次显示时应已在新卡的正文容器中。
 
     方案 4 已落地（MessageCard.cleanup 先 detach_viewer 回池）；子进程隔离
     执行规避 cleanup 销毁路径的 WebEngine 销毁竞态，POOL_OK + rc 0 即转绿。
     """
     import subprocess
     import sys as _sys
+    from pathlib import Path
+
+    from tools.eol_guard import write_text_keep_eol
 
     script = tmp_path / "pool_probe.py"
-    script.write_text(_POOL_PROBE_SRC, encoding="utf-8")
+    write_text_keep_eol(script, _POOL_PROBE_SRC)
     r = subprocess.run(
         [_sys.executable, str(script)],
         capture_output=True,
@@ -146,7 +175,7 @@ def test_pool_lifecycle_after_cleanup(tmp_path):
         encoding="utf-8",  # 探针输出含中文，Windows 默认 GBK 解码会崩 reader 线程
         errors="replace",
         timeout=180,
-        cwd=r"D:/work/DriFox",
+        cwd=Path(__file__).resolve().parents[2],
     )
     tail = (r.stdout or "").strip().splitlines()[-4:]
     # 断言以 stdout 的 POOL_OK 为准：探针断言与输出完成后，子进程在 Python/Qt
@@ -159,69 +188,70 @@ def test_pool_lifecycle_after_cleanup(tmp_path):
 # ── 用例 3 ──
 
 
-def test_session_switch_memory_rebounds(ui_app, ui_session, qtbot, mem_sampler, tmp_path):
+@pytest.mark.skipif(sys.platform != "win32", reason="Private Bytes 是 Windows 专有指标")
+def test_session_switch_memory_rebounds(ui_app, qtbot, mem_sampler, tmp_path):
     """双会话（其一含 5MB 级图片附件）切换 ×10：Private 中位数回落 ≤ 基线+30%。"""
-    from PySide6.QtCore import Qt
-    from PySide6.QtGui import QColor, QImage, QPainter
+    import os
 
-    mw = ui_session
-    sm = mw.session_manager
+    from PySide6.QtGui import QImage
 
-    # 会话 B：文本 + 大 PNG 附件（随机噪声字节构造 → PNG 不可压缩，体积必达标）
-    sess_b = sm.create_new_session()
-    for i in range(20):
-        sess_b.messages.append({"role": "user", "content": f"B 问题 {i}"})
-        sess_b.messages.append({"role": "assistant", "content": "B 回答：" + "内容填充。" * 20})
-    import os as _os
+    mw = ui_app["chat_window"]
+    qtbot.wait(800)
+    sid_a, sid_b = "memory-switch-text", "memory-switch-image"
 
     w, h = 3840, 2160
-    raw = _os.urandom(w * h * 4)  # 随机 ARGB：PNG 无法压缩，文件 ≈ 位图体积的压缩上限外
+    raw = os.urandom(w * h * 4)
     big = QImage(raw, w, h, w * 4, QImage.Format_ARGB32)
     png_b = tmp_path / "b_big.png"
     assert big.save(str(png_b), "PNG")
-    size_kb = png_b.stat().st_size // 1024
-    assert size_kb > 2048, f"PNG too small: {size_kb}KB"
-    sess_b.messages[0]["_image_attachments"] = [str(png_b)]
+    del big, raw
+    assert png_b.stat().st_size > 2 * 1024 * 1024
+    for sid in (sid_a, sid_b):
+        messages = []
+        for i in range(20):
+            messages.append({"role": "user", "content": f"{sid} 问题 {i}"})
+            messages.append({"role": "assistant", "content": f"{sid} 回答：" + "内容填充。" * 20})
+        if sid == sid_b:
+            messages[-2]["_image_attachments"] = [str(png_b)]
+        mw.history_manager.save_session(messages=messages, title=sid, session_id=sid, project="UI测试项目")
+        mw.history_manager.flush()
+        assert mw.history_manager.get_session_by_session_id(sid)
 
-    def _switch(sess):
-        for idx, s in enumerate(sm.sessions):
-            if s is sess:
-                sm.switch_to_session(idx)
-                break
-        mw._display_current_session()
-        mw._release_inactive_session_messages()
+    def switch(sid):
+        mw._switch_to_session_by_id(sid)
+        assert mw.session_manager.get_current_session().session_id == sid
 
-    mem_sampler.sample("baseline")
-    session_a = sm.get_current_session()
+        def last_card_ready():
+            cards = mw._batch_cards[-1] if mw._batch_cards else None
+            return bool(cards and cards[-1]._lazy_rendered and cards[-1].is_layout_height_settled())
+
+        qtbot.waitUntil(last_card_ready, timeout=15000)
+
+    switch(sid_a)
+    qtbot.wait(800)
+    base = mem_sampler.sample("baseline")["main_private_mb"]
     for i in range(10):
-        _switch(sess_b if i % 2 == 0 else session_a)
-        if (i + 1) % 3 == 0:
-            gc.collect()
+        switch(sid_b if i % 2 == 0 else sid_a)
         mem_sampler.sample(f"switch_{i}")
         qtbot.wait(400)
-    _switch(session_a)
-    gc.collect()
-    qtbot.wait(5000)  # 终值窗口：切完 5s 内取最小
-    tail = [mem_sampler.sample(f"tail_{j}")["main_private_mb"] for j in range(3)]
 
-    base = mem_sampler.points[0]["main_private_mb"]
-    import statistics
-
-    mid = statistics.median(
-        [p["main_private_mb"] for p in mem_sampler.points[1:] if isinstance(p.get("main_private_mb"), (int, float))]
-    )
+    tail = []
+    for j in range(5):
+        qtbot.wait(1000)
+        tail.append(mem_sampler.sample(f"tail_{j}")["main_private_mb"])
     tail_min = min(v for v in tail if v is not None)
+    mid = mem_sampler.median_private()
     quota = mw._effective_max_rendered_cards()
-    assert mw._rendered_card_count <= quota, f"渲染数 {_rendered(mw)} 超配额 {quota}"
+    print(f"10 switches: private {base:.1f} -> {tail_min:.1f} MiB, rendered {mw._rendered_card_count}/{quota}")
+    assert mw._rendered_card_count <= quota, (
+        f"渲染数 {mw._rendered_card_count}/{quota}，视口 {mw._resolve_viewport_range()}，"
+        f"已渲染批次 {[i for i, cards in enumerate(mw._batch_cards) if any(c._lazy_rendered for c in cards or [])]}"
+    )
     assert pool_size(mw) <= 8, f"池 size {pool_size(mw)} > 8"
     # 中位数口径（S1-r 建议⑤），终值取切完 5s 窗口最小值
     assert tail_min <= base * 1.30 or mid <= base * 1.30, (
         f"内存未回落：base={base:.0f}MB median={mid:.0f}MB tail_min={tail_min:.0f}MB"
     )
-
-
-def _rendered(mw):
-    return mw._rendered_card_count
 
 
 def pool_size(mw):
@@ -233,9 +263,10 @@ def pool_size(mw):
 # ── 用例 4 ──
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Private Bytes 是 Windows 专有指标")
 def test_scroll_no_net_leak(ui_app, ui_session, qtbot, mem_sampler):
     """20 批会话滚底 → 上下往返 ×10：无净泄漏 + evict 链存活。"""
-    from tools.ui_driver import wait_idle, wait_signal
+    from tools.ui_driver import wait_idle
 
     mw = ui_session
     assert len(mw._message_batch) >= 20, f"前置失败：批次数 {len(mw._message_batch)} < 20"
@@ -249,10 +280,8 @@ def test_scroll_no_net_leak(ui_app, ui_session, qtbot, mem_sampler):
     wait_idle(600)
     for i in range(10):
         sb.setValue(0)
-        wait_signal(sb.valueChanged, timeout_ms=3000)
         wait_idle(500)
         sb.setValue(sb.maximum())
-        wait_signal(sb.valueChanged, timeout_ms=3000)
         wait_idle(500)
         # 懒队列排空（S1-r：_pending_lazy_cards 不留尾巴）
         qtbot.waitUntil(lambda: not mw._pending_lazy_cards, timeout=10000)
@@ -261,6 +290,8 @@ def test_scroll_no_net_leak(ui_app, ui_session, qtbot, mem_sampler):
     quota = mw._effective_max_rendered_cards()
     from app.widgets.webview_pool import WebViewPool
 
+    # 懒队列排空后仍有 500ms 滚动防抖与 2s 卸载冷却；在稳态采样。
+    qtbot.waitUntil(lambda: mw._rendered_card_count <= quota, timeout=5000)
     stats = WebViewPool.get_instance().stats
     final = mem_sampler.sample("final")["main_private_mb"]
     net = final - base
@@ -270,19 +301,32 @@ def test_scroll_no_net_leak(ui_app, ui_session, qtbot, mem_sampler):
     assert net < 50, f"滚动净增 {net:.1f}MB ≥ 50MB"
 
 
+def test_scroll_into_deferred_history_restores_message(ui_session, qtbot):
+    mw = ui_session
+    bar = mw.chat_scroll_area.verticalScrollBar()
+    qtbot.waitUntil(lambda: not mw._loading_session and not mw._pending_lazy_cards, timeout=15000)
+    idx = 1
+    assert mw._batch_cards[idx] is None
+    expected = mw._message_batch[idx][0]["content"]
+    mw._mark_user_scroll_input()
+    bar.setValue(0)
+
+    def restored():
+        cards = mw._batch_cards[idx]
+        return bool(cards and cards[0]._lazy_rendered and cards[0].is_layout_height_settled())
+
+    qtbot.waitUntil(restored, timeout=10000)
+    card = mw._batch_cards[idx][0]
+    assert card._message_index == idx and card.get_plain_text().strip() == expected.strip()
+    assert card.y() <= bar.value() + mw.chat_scroll_area.viewport().height()
+    assert card.y() + card.height() > bar.value()
+
+
 def _find_bar(mw):
-    from PySide6.QtWidgets import QScrollBar
-
     area = getattr(mw, "chat_scroll_area", None)
-    if area is None:
-        return None
-    for child in area.findChildren(QScrollBar):
-        if child.orientation() == Qt_ORIENTATION_VERTICAL:
-            return child
-    return None
+    return area.verticalScrollBar() if area is not None else None
 
 
-from PySide6.QtCore import Qt as Qt_ORIENTATION  # noqa: E402 — 供 _find_bar 使用
 # ── 用例 2（放最后：栅格操作之后不再触发新的 Chromium 初始化，规避 AV）──
 
 
@@ -311,7 +355,7 @@ def test_thumb_closure_holds_scaled_only(ui_app, qtbot, tmp_path):
     host.layout().addWidget(card)
     card.show()
     card.set_image_attachments([str(png)])
-    qtbot.wait(300)
+    qtbot.waitUntil(lambda: not card._thumbnail_jobs)
 
     thumbs = [x for x in card._image_strip.findChildren(QLabel) if x.pixmap() is not None and not x.pixmap().isNull()]
     assert thumbs, "缩略图条未构建"
@@ -321,5 +365,52 @@ def test_thumb_closure_holds_scaled_only(ui_app, qtbot, tmp_path):
         held = [pm for pm in defaults if hasattr(pm, "width")]
         # 闭包捕获的是 (source, data_uri) 字符串——不得再持有任何 pixmap
         assert not held, f"点击闭包仍持有 pixmap（宽 {', '.join(str(p.width()) for p in held)}px）"
+
+
+@pytest.mark.parametrize("close_card", [False, True])
+def test_attachment_decode_keeps_ui_responsive(ui_app, qtbot, monkeypatch, tmp_path, close_card):
+    from threading import Event
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QLabel, QLineEdit
+
+    from app.widgets import attachment_thumbnails
+    from app.widgets.message_card import MessageCard
+
+    entered, release = Event(), Event()
+    decoded = []
+
+    def decode(path, uri, dpr):
+        decoded.append(path)
+        entered.set()
+        assert release.wait(5)
+        image = QImage(80, 80, QImage.Format_RGB32)
+        image.fill(Qt.blue)
+        return image
+
+    monkeypatch.setattr(attachment_thumbnails, "_read_thumbnail", decode)
+    paths = [tmp_path / "a.png", tmp_path / "b.png"]
+    for path in paths:
+        path.touch()
+    host = _host(qtbot)
+    card = MessageCard("user", parent=host)
+    edit = QLineEdit(host)
+    host.layout().addWidget(card)
+    host.layout().addWidget(edit)
+    card.set_image_attachments([str(p) for p in paths])
+    try:
+        qtbot.waitUntil(entered.is_set)
+        qtbot.keyClicks(edit, "typing")
+        assert edit.text() == "typing"
+        if close_card:
+            card.close()
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: attachment_thumbnails._pool.activeThreadCount() == 0)
+    qtbot.waitUntil(lambda: not card._thumbnail_jobs)
+    tips = [w.toolTip() for w in card._image_strip.findChildren(QLabel)]
+    assert tips == ([] if close_card else ["a.png", "b.png"])
+    assert len(decoded) == (1 if close_card else 2)
 
 

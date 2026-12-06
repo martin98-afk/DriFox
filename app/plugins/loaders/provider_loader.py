@@ -28,40 +28,16 @@ from typing import Dict, List, Optional, Set
 
 from loguru import logger
 
+from app.plugins.loaders._roots import _is_selected_plugin_dir
+from app.plugins.loaders._roots import (
+    _ROOT_KIND_PRIORITY,
+    _ROOT_KIND_SYSTEM,
+    _ROOT_KIND_USER,
+    _plugin_roots,
+    _root_kind,
+)
+from app.plugins.loaders._roots import _is_plugin_load_blocked as _roots_load_blocked
 from app.plugins.registries.provider_registry import ProviderRegistry
-
-# 插件根等级：system < user。
-_ROOT_KIND_SYSTEM = "system"
-_ROOT_KIND_USER = "user"
-_ROOT_KIND_PRIORITY: Dict[str, int] = {_ROOT_KIND_SYSTEM: 0, _ROOT_KIND_USER: 1}
-
-
-def _plugin_roots() -> List[Path]:
-    """服务商插件扫描根：项目 plugins/（含 system）+ 用户插件目录"""
-    roots = [Path(__file__).resolve().parent.parent.parent.parent / "plugins"]
-    try:
-        from app.utils.utils import get_app_data_dir
-
-        roots.append(get_app_data_dir() / "plugins")
-    except Exception:
-        pass
-    return roots
-
-
-def _root_kind(root: Optional[Path]) -> str:
-    """识别 root 等级：项目工作树 → system；app_data/plugins → user"""
-    if root is None:
-        return _ROOT_KIND_SYSTEM
-    try:
-        from app.utils.utils import get_app_data_dir
-
-        user_root = get_app_data_dir() / "plugins"
-        if root == user_root:
-            return _ROOT_KIND_USER
-    except Exception:
-        pass
-    return _ROOT_KIND_SYSTEM
-
 
 _PLUGIN_ROOTS: List[Path] = _plugin_roots()
 
@@ -69,22 +45,9 @@ _PLUGIN_ROOTS: List[Path] = _plugin_roots()
 def _is_plugin_load_blocked(plugin_name: str) -> bool:
     """P1/P2：检查插件是否被版本/平台门禁拦截（load_blocked）。
 
-    仅在 PluginManager 已初始化且能查到插件时检查；否则视为不拦截（放行）。
     拦截的插件其服务商不进 registry——已注册过的会在后续重扫中被清理。
     """
-    try:
-        from app.plugins.managers.plugin_manager import PluginManager
-
-        pm = PluginManager.get_instance()
-        if not pm.is_initialized():
-            return False
-        plugin = pm.get_plugin(plugin_name)
-        if plugin is None:
-            return False
-        return bool(getattr(plugin, "load_blocked", False))
-    except Exception as e:
-        logger.warning(f"[ProviderLoader] 门禁检查失败，默认放行 {plugin_name}: {e}")
-        return False
+    return _roots_load_blocked(plugin_name, log_tag="[ProviderLoader]")
 
 
 def _is_plugin_enabled(plugin_name: str) -> bool:
@@ -142,7 +105,7 @@ def _iter_provider_modules(plugin_root: Path):
     if not plugin_root.is_dir():
         return
     for plugin_dir in sorted(plugin_root.iterdir()):
-        if not plugin_dir.is_dir():
+        if not plugin_dir.is_dir() or not _is_selected_plugin_dir(plugin_dir):
             continue
         providers_dir = plugin_dir / "providers"
         if providers_dir.is_dir():
@@ -240,14 +203,14 @@ def _load_module(plugin_name: str, path: Path):
     except (OSError, UnicodeDecodeError) as e:
         logger.warning(f"[ProviderLoader] 读取 {path} 失败: {e}")
         return None
-    from app.plugins.loaders._ast_guard import guard_plugin_module_once
+    from app.plugins.loaders._ast_guard import guard_plugin_source
 
     # 声明式放行：与 ui/tool/runtime loader 同口径——插件在 plugin.json 声明的
     # module_prefixes 允许注册自有共享模块；历史缺口：此处漏传 → 摘除（热重载
     # purge 按声明）与放行不对称，重载后共享模块进不了 sys.modules。
     from app.plugins.contracts.manifest_schema import read_manifest_module_prefixes
 
-    guard = guard_plugin_module_once(
+    guard, compile_input = guard_plugin_source(
         source,
         path,
         require_register=True,
@@ -274,7 +237,8 @@ def _load_module(plugin_name: str, path: Path):
     module.__dict__["__builtins__"] = __builtins__
     sys.modules[mod_name] = module
     try:
-        code = compile(source, str(path), "exec")
+        code = compile(compile_input, str(path), "exec")
+        del compile_input
         exec(code, module.__dict__)
     except Exception as e:
         logger.warning(f"[ProviderLoader] 加载 {path} 失败: {e}")

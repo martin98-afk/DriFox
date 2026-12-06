@@ -12,6 +12,7 @@ models.dev 模型元数据同步模块。
   - app/core/model_capabilities.py 的 get_merged_model_capabilities()
 """
 
+import codecs
 import json
 import threading
 import time
@@ -137,7 +138,66 @@ def _is_content_version_stale(cache: Optional[Dict[str, Any]]) -> bool:
 # ============================================================
 # 网络拉取
 # ============================================================
-def _fetch_url(url: str, timeout: float = 30.0) -> Optional[Dict[str, Any]]:
+_Catalog = Tuple[Dict[str, List[str]], Dict[str, Dict[str, Any]], Dict[str, Dict[str, Dict[str, Any]]]]
+
+
+def _decode_provider_catalog(raw: bytes, provider_ids: set[str]) -> dict[str, Any]:
+    """只展开已启用服务商的值。未启用条目以原始响应中的字节区间表示。"""
+    import msgspec
+
+    if json.detect_encoding(raw) == "utf-8":
+        # Raw 跳过的字符串不会验证 UTF-8。仍须拒绝坏响应，避免用残缺目录覆盖缓存。
+        if not raw.isascii():
+            validate = codecs.getincrementaldecoder("utf-8")(errors="surrogatepass")
+            view = memoryview(raw)
+            for start in range(0, len(view), 256 * 1024):
+                validate.decode(view[start : start + 256 * 1024])
+            validate.decode(b"", final=True)
+        try:
+            parts = msgspec.json.decode(raw, type=dict[str, msgspec.Raw])
+            return {key: msgspec.json.decode(value) for key, value in parts.items() if key in provider_ids}
+        except msgspec.DecodeError:
+            # 兼容标准库支持的旧值，例如单独的代理码点、NaN 或溢出的浮点数。
+            pass
+
+    # 带 BOM、UTF-16/32 及旧格式沿用逐服务商解码，保持失败回退与重复键语义。
+    text = raw.decode(json.detect_encoding(raw), errors="surrogatepass")
+    decoder = json.JSONDecoder()
+
+    def next_token(offset: int) -> int:
+        while offset < len(text) and text[offset] in " \t\r\n":
+            offset += 1
+        return offset
+
+    pos = next_token(0)
+    if text[pos : pos + 1] != "{":
+        raise ValueError("模型目录必须是 JSON 对象")
+    pos = next_token(pos + 1)
+    selected = {}
+    if text[pos : pos + 1] != "}":
+        while True:
+            if text[pos : pos + 1] != '"':
+                raise ValueError("模型目录缺少服务商键")
+            key, pos = decoder.raw_decode(text, pos)
+            pos = next_token(pos)
+            if text[pos : pos + 1] != ":":
+                raise ValueError("模型目录缺少冒号")
+            value, pos = decoder.raw_decode(text, next_token(pos + 1))
+            if key in provider_ids:
+                selected[key] = value
+            del value
+            pos = next_token(pos)
+            if text[pos : pos + 1] == "}":
+                break
+            if text[pos : pos + 1] != ",":
+                raise ValueError("模型目录缺少分隔符")
+            pos = next_token(pos + 1)
+    if next_token(pos + 1) != len(text):
+        raise ValueError("模型目录包含多余数据")
+    return selected
+
+
+def _fetch_url(url: str, timeout: float = 30.0) -> Optional[bytes]:
     """从单个 URL 拉取 JSON 数据。失败返回 None。"""
     try:
         import httpx
@@ -149,17 +209,13 @@ def _fetch_url(url: str, timeout: float = 30.0) -> Optional[Dict[str, Any]]:
         with httpx.Client(timeout=httpx.Timeout(timeout)) as client:
             resp = client.get(url)
             resp.raise_for_status()
-            data = resp.json()
-        if not isinstance(data, dict):
-            logger.warning(f"[models.dev] 返回数据格式异常: {url}")
-            return None
-        return data
+            return resp.content
     except Exception as e:
         logger.warning(f"[models.dev] 拉取失败: {e}")
         return None
 
 
-def _fetch_remote(timeout: float = 30.0) -> Tuple[Optional[Dict[str, Any]], str]:
+def _fetch_remote(timeout: float = 30.0) -> Tuple[Optional[_Catalog], str]:
     """多源顺序拉取 models.dev 数据：镜像仓库优先，官方源保底。
 
     返回 (data, 实际来源 URL)。全部源失败返回 (None, 最后尝试的 URL)。
@@ -170,10 +226,16 @@ def _fetch_remote(timeout: float = 30.0) -> Tuple[Optional[Dict[str, Any]], str]
     ]
     last_url = MODELS_DEV_API_URL
     for url, name in sources:
-        data = _fetch_url(url, timeout)
-        if data is not None:
-            logger.info(f"[models.dev] 从{name}拉取成功: {url}")
-            return data, url
+        raw = _fetch_url(url, timeout)
+        if raw is not None:
+            try:
+                catalog = _parse_models_dev_data(raw)
+            except (ValueError, RecursionError) as exc:
+                logger.warning(f"[models.dev] {name}目录解析失败: {exc}")
+            else:
+                logger.info(f"[models.dev] 从{name}拉取成功: {url}")
+                return catalog, url
+            del raw
         logger.warning(f"[models.dev] {name}拉取失败，尝试下一个源: {url}")
         last_url = url
     return None, last_url
@@ -296,8 +358,8 @@ def _get_models_dev_map() -> Dict[str, str]:
 
 
 def _parse_models_dev_data(
-    data: Dict[str, Any],
-) -> Tuple[Dict[str, List[str]], Dict[str, Dict[str, Any]], Dict[str, Dict[str, Dict[str, Any]]]]:
+    data: bytes | Dict[str, Any],
+) -> _Catalog:
     """解析 models.dev 数据，返回 (provider_models, model_capabilities, model_capabilities_partitioned)。
 
     只处理 providers 插件声明的 models.dev 白名单内的服务商。
@@ -308,6 +370,8 @@ def _parse_models_dev_data(
     旧的扁平 ``model_capabilities`` 保留不动（向后兼容 + 未提供 provider 时兜底）。
     """
     provider_map = _get_models_dev_map()
+    if isinstance(data, bytes):
+        data = _decode_provider_catalog(data, set(provider_map.values()))
     provider_models: Dict[str, List[str]] = {name: [] for name in provider_map}
     model_capabilities: Dict[str, Dict[str, Any]] = {}
     model_capabilities_partitioned: Dict[str, Dict[str, Dict[str, Any]]] = {}
@@ -411,11 +475,9 @@ def load_dynamic_models(
     if (not allow_network) or need_refresh:
         if allow_network:
             logger.info(f"[models.dev] 尝试同步最新模型元数据... (content_version={CACHE_CONTENT_VERSION})")
-            remote_data, fetched_url = _fetch_remote()
-            if remote_data is not None:
-                provider_models, model_capabilities, model_capabilities_partitioned = _parse_models_dev_data(
-                    remote_data
-                )
+            catalog, fetched_url = _fetch_remote()
+            if catalog is not None:
+                provider_models, model_capabilities, model_capabilities_partitioned = catalog
 
                 if not provider_models:
                     # 解析产出为空（如 providers 插件未就绪导致白名单映射为空）→

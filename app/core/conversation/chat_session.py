@@ -21,7 +21,12 @@ from typing import Any, Callable, Dict, List, Optional
 from loguru import logger
 from PySide6.QtCore import QObject
 
-from app.core.conversation.message_content import consolidate_messages
+from app.core.conversation.message_content import (
+    _is_hook_message,
+    consolidate_messages,
+    invalidate_consolidate_cache,
+    user_turn_id,
+)
 from app.core.infra.token_estimator import count_messages_tokens
 
 # 内存泄漏修复：会话消息数软限制
@@ -38,16 +43,28 @@ DEFAULT_MAX_CACHED_SESSIONS = 15
 # 保留 3 个常驻 → 稳态约 55-60MB，省 ~70MB，且会话对象与索引结构不变。
 DEFAULT_KEEP_MESSAGES = 3
 
+# 未生成真实标题时 name / topic_summary 的占位形态（"对话 MM-DD HH:MM"）。
+# 唯一真相：ChatSession 初始化与 set_topic_summary 都按此前缀判定，
+# 外部（标题生成守卫）也必须用同一口径，否则「非空」会把占位标题误当已有标题。
+DEFAULT_TITLE_PREFIX = "对话 "
+
+
+def is_default_title(text: str) -> bool:
+    """标题是否为占位值（空串或 "对话 MM-DD HH:MM" 形态，即尚未生成真实标题）。"""
+    value = str(text or "")
+    return not value or value.startswith(DEFAULT_TITLE_PREFIX)
+
 
 class ChatSession:
     def __init__(self, name: str = None, messages: Optional[List[Dict]] = None):
         self.session_id: str = uuid.uuid4().hex
-        self.name = name or f"对话 {datetime.now().strftime('%m-%d %H:%M')}"
+        self.name = name or f"{DEFAULT_TITLE_PREFIX}{datetime.now().strftime('%m-%d %H:%M')}"
         # 消息体惰性重载器：由 SessionManager 注入（按 session_id 从 SQLite 重读）
         self._messages_loader: Optional[Callable[[str], Optional[List[Dict]]]] = None
         self._messages_released: bool = False
         # 赋值走 property setter（不加类型注解，避免与 property 声明冲突）
-        self.messages = consolidate_messages(messages or [])
+        # [B1] owner=self：缓存条目挂本会话弱引用探针，会话释放后条目自动失效
+        self.messages = self._normalize_session_history(messages or [])
         # topic_summary 初始化为 name 的副本，确保首次保存时 title 字段不为空
         self.topic_summary: str = self.name
         self.user_edited_title: bool = False  # 用户是否手动编辑过标题
@@ -57,6 +74,7 @@ class ChatSession:
         self.compaction_state: Dict = self._default_compaction_state()
         self.compaction_cache: Dict = self._default_compaction_cache()
         self.system_prompt: str = ""
+        self._system_prompt_workdir: Optional[str] = None  # 恢复旧会话后首次发送时重新确认项目指令
         self._system_prompt_agent: str = ""  # 缓存 system prompt 对应的 agent 名
         self.metadata: Dict[str, Any] = {}  # 扩展元数据（如模型/Agent 覆盖）
         self.context_usage: int = 0  # 消息列表估算 token 总数，保存时计算
@@ -121,6 +139,12 @@ class ChatSession:
 
     @messages.setter
     def messages(self, value: Optional[List[Dict]]) -> None:
+        # [TLS] 旧列表的 consolidate 投影登记失效：各线程下次入口自清，
+        # 防 worker TLS 钉住已替换的消息体（单会话可达数十 MB）。getattr 防御
+        # __init__ 首次赋值（self._messages 尚不存在）。
+        old = getattr(self, "_messages", None)
+        if old:
+            invalidate_consolidate_cache(old)
         self._messages = value or []
         self._messages_released = False
         # [PERF T33] 赋值路径统一失效（覆盖 set_messages 之外的直写点，
@@ -148,7 +172,8 @@ class ChatSession:
             # 重载器暂不可用（如 HistoryManager 尚未就绪）：保持已释放状态，
             # 不写成空消息（空消息一旦被 save 覆盖 SQLite 就是丢历史）。
             return
-        self._messages = consolidate_messages(loaded)
+        self._messages = self._normalize_session_history(loaded)
+        self.message_count = len(self._messages)
         self._messages_released = False
         self.bump_messages_version()
 
@@ -168,6 +193,8 @@ class ChatSession:
             return 0
         released = len(self._messages)
         self.message_count = released
+        # [TLS] 释放前登记旧列表投影失效（同 messages.setter，见彼处注释）
+        invalidate_consolidate_cache(self._messages)
         self._messages = []
         self._messages_released = True
         # [PERF T33] 释放后内容不再可用（下次读会从 SQLite 重载），
@@ -175,12 +202,35 @@ class ChatSession:
         self._send_prep_cache = None
         return released
 
+    def _normalize_session_history(self, messages: list[dict]) -> list[dict]:
+        """会话可追加消息，不能直接持有规范化缓存的列表。读入时修复旧版重复的输入段。"""
+        owned = []
+        previous_user = None
+        for msg in consolidate_messages(messages, owner=self):
+            if user_turn_id(msg):
+                if previous_user is not None and msg == owned[previous_user]:
+                    # 旧快照会重放一段完全相同的「提问前 hook + 带 ID 的提问」。
+                    # 只折叠可逐条核对的副本；有回复、不同 ID 或内容冲突时保留原记录。
+                    hooks = owned[previous_user + 1 :]
+                    start = previous_user - len(hooks)
+                    if (
+                        start >= 0
+                        and all(_is_hook_message(m) for m in hooks)
+                        and hooks == owned[start:previous_user]
+                    ):
+                        del owned[previous_user + 1 :]
+                        continue
+                previous_user = len(owned)
+            owned.append(msg)
+        return owned
+
     def get_context_messages(self) -> List[Dict[str, str]]:
-        return consolidate_messages(self.messages)
+        return consolidate_messages(self.messages, owner=self)
 
     def set_messages(self, messages: List[Dict], preserve_compaction: bool = False):
         # 赋值经 property setter，已自带 bump_messages_version（T33）
-        self.messages = consolidate_messages(messages or [])
+        # [B1] owner=self 同步挂探针（高频发送路径）
+        self.messages = self._normalize_session_history(messages or [])
         if not preserve_compaction:
             self.reset_compaction_cache()
             self.reset_compaction_state()
@@ -213,6 +263,7 @@ class ChatSession:
         """添加用户消息，支持 str 和 list（multimodal content）"""
         msg = {
             "role": "user",
+            "_turn_id": kwargs.get("_turn_id") or uuid.uuid4().hex,
             "content": content,
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "ts_ms": int(time.time() * 1000),  # 毫秒级，同秒连发时用于排序（见上）
@@ -251,7 +302,7 @@ class ChatSession:
     def set_topic_summary(self, summary: str):
         self.topic_summary = summary
         # 同步更新 name，使 DB 保存时 title 字段一致
-        if summary and not summary.startswith("对话 "):
+        if summary and not summary.startswith(DEFAULT_TITLE_PREFIX):
             self.name = summary
 
     def set_compaction_state(self, state: Optional[Dict] = None):
@@ -294,7 +345,8 @@ class ChatSession:
             consolidated: 是否在导出时调用 consolidate_messages。
                           save 路径传 True，临时读取传 False 以节省性能。
         """
-        msgs = consolidate_messages(self.messages) if consolidated else self.messages
+        # [B1] owner=self：save 路径投影同样挂探针
+        msgs = consolidate_messages(self.messages, owner=self) if consolidated else self.messages
         return {
             "session_id": self.session_id,
             "name": self.name,

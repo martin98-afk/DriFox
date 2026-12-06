@@ -28,6 +28,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import time
 import traceback
@@ -47,6 +48,7 @@ from .trace_models import (
     is_real_user_message,
     message_label,
     message_source,
+    preview_text,
     tool_arg_summary,
     truncate,
 )
@@ -60,8 +62,8 @@ _TS_CACHE: Dict[str, float] = {}
 # assistant(tool_calls) + tool×N + assistant，取 8 覆盖绝大多数轮次。
 _KEEP_TAIL = 8
 
-# messages_updated 节流窗口（ms）：流式期每 tick 全量投影 500ms+，合并为 400ms 一次
-_SYNC_INTERVAL_MS = 400
+# 连续落盘事件的投影间隔（毫秒）。
+_SYNC_INTERVAL_MS = 100
 
 
 class TraceCollector(QObject):
@@ -75,6 +77,8 @@ class TraceCollector(QObject):
     recordsUpdated = Signal(int, int)
     # in-flight 尾部临时记录变化（仅在 tail 内容实际变化时发射）
     tailChanged = Signal()
+    inputCaptured = Signal()
+    previewChanged = Signal()
 
     def __init__(self, parent: QObject = None) -> None:
         super().__init__(parent)
@@ -100,6 +104,8 @@ class TraceCollector(QObject):
         self._token_cache: Dict[tuple, int] = {}
         # ── 增量投影状态（见 _try_incremental）──
         self._proj_msgs: List[Any] = []  # 上次投影用的**消息对象引用**（身份比对用）
+        self.latest_input: Optional[tuple[str, float, dict]] = None
+        self._last_sync_at = 0.0
         self._proj_sys: str = ""  # 上次投影时的 system_prompt
 
     # ──────────────────── 公共 API ────────────────────
@@ -152,6 +158,7 @@ class TraceCollector(QObject):
                     "tool_call_started": self._on_tool_call_started,
                     "tool_result_received": self._on_tool_result_received,
                     "stream_started": self._on_stream_started,
+                    "stream_chunk": self._on_stream_chunk,
                     "stream_finished": self._on_stream_finished,
                     "error_occurred": self._on_error_occurred,
                     # 主程序在 hook 注入后触发的节拍信号
@@ -161,6 +168,7 @@ class TraceCollector(QObject):
                     # 不订阅它的话，工具迭代写入 session.messages 后 collector 完全
                     # 感知不到，表现为「记录刷新延迟非常高」。
                     "messages_updated": self._on_messages_updated,
+                    "model_input_captured": self._on_model_input,
                 }
             )
         else:
@@ -233,18 +241,28 @@ class TraceCollector(QObject):
         except Exception:
             return None
 
+    def _on_model_input(self, sid: str, protocol: str, body: dict) -> None:
+        if sid != getattr(self._current_session(), "session_id", None):
+            return
+        if sid != self._active_session_id:
+            self.refresh()
+        self.latest_input = (protocol, time.time(), body)
+        self.inputCaptured.emit()
+
+    def record_slice(self, start: int, count: int) -> List[TraceRecord]:
+        return self._records[start : start + count]
+
     def _on_messages_updated(self, *_args: Any) -> None:
-        # 节流：流式期 messages_updated 每 tick 触发，_sync 全量投影长会话实测
-        # 500ms+（watchdog 2026-11-02 统计 94 次主线程阻塞，全部来源）。合并
-        # 高频触发为 400ms 一次：timing 表由实时信号独立写入，节流只延迟
-        # 投影显示不丢数据；tail 收尾延迟 ≤400ms 面板无感。
+        # 空闲后的首个事件在下一拍投影；连续写入仍合并，避免长会话抢占 UI。
         if getattr(self, "_sync_pending", False):
             return
         self._sync_pending = True
-        QTimer.singleShot(_SYNC_INTERVAL_MS, self._sync_after_throttle)
+        elapsed_ms = int((time.monotonic() - self._last_sync_at) * 1000)
+        QTimer.singleShot(max(0, _SYNC_INTERVAL_MS - elapsed_ms), self._sync_after_throttle)
 
     def _sync_after_throttle(self) -> None:
         self._sync_pending = False
+        self._last_sync_at = time.monotonic()
         try:
             self._sync()
         except Exception as e:
@@ -284,21 +302,28 @@ class TraceCollector(QObject):
         old = self._records
         n_common = min(len(old), len(new_records))
         first_diff = n_common
+        last_diff = -1
         for i in range(n_common):
-            if self._signature(old[i]) != self._signature(new_records[i]):
-                first_diff = i
-                break
+            if old[i] is new_records[i]:
+                continue
+            if self._signature(old[i]) == self._signature(new_records[i]):
+                new_records[i] = old[i]
+            else:
+                first_diff = min(first_diff, i)
+                last_diff = i
 
-        if first_diff == n_common and len(new_records) >= len(old):
+        if len(new_records) >= len(old) and (first_diff == n_common or first_diff == len(old) - 1):
             # 纯尾部追加
             self._records = new_records
+            if first_diff < n_common:
+                self.recordsUpdated.emit(first_diff, 1)
             if len(new_records) > len(old):
                 self.recordsAppended.emit(len(old), len(new_records) - len(old))
         elif len(new_records) == len(old):
             # 等长回填（timing 补齐 / 状态收尾）
             self._records = new_records
             if first_diff < n_common:
-                self.recordsUpdated.emit(first_diff, n_common - first_diff)
+                self.recordsUpdated.emit(first_diff, last_diff - first_diff + 1)
         else:
             # 头部内容变化 / 缩短（截断、压缩等）→ 整体重置
             self._records = new_records
@@ -330,6 +355,7 @@ class TraceCollector(QObject):
         # 丢失的路径（手动停止 / 异常中断）留下永久走动时长的僵尸尾巴。
         n_assistant = sum(1 for r in new_records if r.kind == EntryKind.ASSISTANT)
         if self._tail and n_assistant > self._stream_base:
+            self._stream_base = n_assistant
             self._set_tail(
                 [
                     r
@@ -350,6 +376,9 @@ class TraceCollector(QObject):
         self._stream_base = 0
         self._active_session_id = ""
         self._token_cache.clear()
+        self._proj_msgs = []
+        self.latest_input = None
+        self.inputCaptured.emit()
 
     def _reset_runtime_state(self, sid: str) -> None:
         self._clear_all()
@@ -358,12 +387,12 @@ class TraceCollector(QObject):
     @staticmethod
     def _signature(r: TraceRecord) -> tuple:
         """轻量签名 — diff 判断内容是否变化。"""
-        return (r.kind, r.label[:32], round(r.start_ts, 3), round(r.end_ts, 3), r.is_error, r.is_pending, r.raw[:64])
+        return (r.kind, r.label, r.start_ts, r.end_ts, r.is_error, r.turn_no, r.raw, r.preview, r.meta, r.message)
 
     @staticmethod
     def _tail_signature(tail: List[TraceRecord]) -> tuple:
         return tuple(
-            (r.kind, r.label[:32], round(r.start_ts, 3), round(r.end_ts, 3), r.is_pending, r.is_error, r.raw[:48])
+            (r.kind, r.label[:32], round(r.start_ts, 3), round(r.end_ts, 3), r.is_pending, r.is_error, r.raw, r.preview, r.meta.get("args_placeholder"))
             for r in tail
         )
 
@@ -376,6 +405,8 @@ class TraceCollector(QObject):
                 if caps is None or "session.read" not in caps:
                     return ""
                 snap = caps["session.read"]()
+                if snap.get("session_id") != session_id:
+                    return ""
                 load = snap.get("extras")
                 if not callable(load):
                     return ""
@@ -440,8 +471,10 @@ class TraceCollector(QObject):
         if len(self._records) != n_prev + offset:
             return None
         cut_msg = max(0, n_prev - _KEEP_TAIL)
+        while cut_msg > 0 and messages[cut_msg - 1].get("_hook_event") and not is_real_user_message(messages[cut_msg - 1]):
+            cut_msg -= 1
         for j in range(cut_msg):
-            if messages[j] is not prev[j]:
+            if messages[j] is not prev[j] or messages[j] != self._records[j + offset].message:
                 return None
         try:
             cut_rec = cut_msg + offset
@@ -495,7 +528,17 @@ class TraceCollector(QObject):
         """
         records: List[TraceRecord] = []
         turn = turn_start
-        assistant_seq = 0
+        # 旧会话的工具结果可能只保留调用 ID，参数仍在之前的 assistant.tool_calls。
+        calls = {}
+
+        def remember_calls(message):
+            for call in message.get("tool_calls") or []:
+                if isinstance(call, dict) and call.get("id") and isinstance(call.get("function"), dict):
+                    calls[call["id"]] = call["function"]
+
+        if start_index and any(m.get("role") == "tool" and m.get("arguments") is None for m in messages):
+            for previous in self._proj_msgs[:start_index]:
+                remember_calls(previous)
         # ── 轮次归属（口径对齐主程序 ``get_user_round_ranges``）──
         # ⚠️ hook 消息（PreUserMessage 等）注入在真实 user **之前**。若按
         # 「遇到 user 才 +1」的顺序计数，这些 hook 会落到**上一轮** →
@@ -574,7 +617,7 @@ class TraceCollector(QObject):
                     output = usage.get("output")
                     if isinstance(output, (int, float)) and output > 0:
                         meta["tokens"] = int(output)
-                        meta["tokens_exact"] = True
+                        meta["tokens_exact"] = not usage.get("estimated", False)
                 # 思维链（DeepSeek V4 / GLM-5 thinking mode）：worker 落盘在
                 # msg["reasoning_content"]，详情面板靠它出 Thinking tab；
                 # 分段耗时的 reasoning 阶段在 meta["phases"]（worker 落盘）。
@@ -606,6 +649,7 @@ class TraceCollector(QObject):
                     if t.get("result"):
                         meta["result"] = t["result"]
                 else:
+                    is_error = not self._result_success(msg)
                     meta["name"] = msg.get("name") or msg.get("tool_name") or "tool"
                 if end <= 0 and isinstance(phases, dict) and phases:
                     # 没有实时 end（重新加载会话 / 历史消息）→ 用持久化的总耗时
@@ -614,22 +658,18 @@ class TraceCollector(QObject):
                     if isinstance(total, (int, float)) and total > 0 and start > 0:
                         end = start
                         start = start - total / 1000.0
-                if not args_text:
-                    # 实时参数是占位（流式未接收完，见 _is_placeholder_args）或
-                    # 根本没有 timing → 用**落盘消息**的 arguments 兜底：
-                    # tool 消息写入时参数必然已解析完整，这才是最可靠的来源。
-                    args_obj = msg.get("arguments")
-                    if args_obj:
-                        try:
-                            args_text = (
-                                json.dumps(args_obj, ensure_ascii=False) if not isinstance(args_obj, str) else args_obj
-                            )
-                        except Exception:
-                            args_text = str(args_obj)
+                fn = calls.get(tool_call_id, {})
+                if label == "tool" and fn.get("name"):
+                    label = meta["name"] = fn["name"]
+                args_obj = msg.get("arguments")
+                if args_obj is None:
+                    args_obj = fn.get("arguments")
+                if args_obj is not None:
+                    args_text = _dump_arguments(args_obj)
                 if args_text:
                     meta["arguments"] = args_text
-                if meta.get("result"):
-                    raw_text = f"{args_text}\n\n── result ──\n{meta['result']}".strip()
+                # Response 与字段树对齐会话实际保存的结果。实时完整结果仅用于临时行。
+                meta["result"] = raw_text
                 preview = self._tool_preview(meta.get("arguments") or "", raw_text)
 
             elif kind == EntryKind.ASSISTANT:
@@ -663,8 +703,8 @@ class TraceCollector(QObject):
                 # 7m41s 的巨型条带覆盖半条时间线、列表里却找不到对应记录。
                 # 没有 elapsed_ms 的历史消息宁可无耗时（— / span 语义），
                 # 也不展示必然错误的值。_streams 仍保留给 tail 防重入用。
-                assistant_seq += 1
-                preview = truncate(raw_text, 140) if raw_text.strip() else ""
+                remember_calls(msg)
+                preview = preview_text(raw_text, 140) if raw_text.strip() else ""
                 if not preview and msg.get("tool_calls"):
                     names = []
                     try:
@@ -678,7 +718,7 @@ class TraceCollector(QObject):
                 if not preview:
                     preview = "（空）"
             else:
-                preview = truncate(raw_text, 140)
+                preview = preview_text(raw_text, 140)
 
             # 轮次号取预计算结果（前置 hook 已归入其后的 user 那一轮）
             rec_turn = turn_of[i] if i < len(turn_of) else turn
@@ -697,7 +737,12 @@ class TraceCollector(QObject):
             # ⚠️ 缓存键与 source 文案都必须用**绝对序号**：增量投影传切片，
             # 局部 i 从 0 重数会和前缀消息撞键（不同内容同长度同键）。
             if not meta.get("tokens"):
-                meta["tokens"] = self._tokens_for(start_index + i, raw_text)
+                token_text = raw_text
+                if kind == EntryKind.ASSISTANT:
+                    token_text += meta.get("reasoning", "")
+                    if msg.get("tool_calls"):
+                        token_text += _dump_arguments(msg["tool_calls"])
+                meta["tokens"] = self._tokens_for(start_index + i, token_text)
 
             records.append(
                 TraceRecord(
@@ -713,6 +758,7 @@ class TraceCollector(QObject):
                     turn_no=rec_turn,
                     meta=meta,
                     reasoning_loader=rec_loader,
+                    message=deepcopy(msg),
                 )
             )
 
@@ -731,7 +777,7 @@ class TraceCollector(QObject):
                 TraceRecord(
                     kind=EntryKind.SYSTEM,
                     label="System Prompt",
-                    preview=truncate(system_prompt, 140) if system_prompt else "（无系统提示词 · 可查看 Tools Schema）",
+                    preview=preview_text(system_prompt, 140) if system_prompt else "（无系统提示词 · 可查看 Tools Schema）",
                     raw=system_prompt,
                     source="session.system_prompt",
                     start_ts=head_ts,
@@ -781,11 +827,11 @@ class TraceCollector(QObject):
         """带缓存的 token 估算。
 
         tiktoken 编码不算便宜，而 ``_sync`` 会随 hook 高频触发 → 必须缓存。
-        key 用 ``(消息序号, 文本长度)``：消息内容改写时长度几乎必然变化。
+        key 用消息序号和文本哈希，区分同长度改写。
         """
         if not text:
             return 0
-        key = (msg_index, len(text))
+        key = (msg_index, hash(text))
         hit = self._token_cache.get(key)
         if hit is not None:
             return hit
@@ -1020,7 +1066,8 @@ class TraceCollector(QObject):
         # 重入会产生 2 条「正在生成」尾巴（时长一模一样、永久走动）。
         if any(not s.get("end") for s in self._streams):
             return
-        self._streams.append({"start": time.time(), "end": 0.0})
+        self._stream_base = sum(r.kind == EntryKind.ASSISTANT for r in self._records)
+        self._streams = [{"start": time.time(), "end": 0.0}]
         self._append_tail(
             TraceRecord(
                 kind=EntryKind.ASSISTANT,
@@ -1032,6 +1079,20 @@ class TraceCollector(QObject):
                 is_pending=True,
             )
         )
+
+    def _on_stream_chunk(self, piece: str) -> None:
+        # 宿主已批量发送增量。只维护行尾预览，不反复拼接全文或重投影历史。
+        if not piece or not self._streams or self._streams[-1]["end"]:
+            return
+        rec = next((r for r in self._tail if r.kind == EntryKind.ASSISTANT and r.is_pending), None)
+        if rec is None:
+            rec = TraceRecord(EntryKind.ASSISTANT, "Assistant", "", "", source="stream",
+                              start_ts=time.time(), is_pending=True)
+            self._append_tail(rec)
+        recent = rec.meta.get("live_preview", "")
+        rec.preview = (recent + piece[-140:])[-140:]
+        rec.meta["live_preview"] = rec.preview
+        self.previewChanged.emit()
 
     def _on_stream_finished(self, _payload: str = "") -> None:
         """流结束 —— 信号是 ``Signal(str)``（结束原因/文本），不是 dict。"""

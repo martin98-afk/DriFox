@@ -7,7 +7,7 @@ permission:
   edit: deny
   multi_edit: deny
   write: deny
-  subagent_para: deny
+  subagent: deny
   subagent_dag: deny
   "*": allow
 ---

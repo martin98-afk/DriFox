@@ -3,9 +3,14 @@
 子智能体执行器 - 独立运行子智能体任务，避免共享超长上下文
 """
 
+import collections
+import functools
+import os
 import re
 import threading
 import time
+from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any, Dict, List, Optional
 
 import orjson
@@ -16,7 +21,9 @@ from PySide6.QtCore import QThread, Signal
 from app.constants import PARAM_SCHEMA
 from app.constants import PROVIDER_MANAGED_KEYS
 from app.constants import provider_quota_exclude_keys as QUOTA_EXCLUDE_KEYS
+from app.core.context.budget import check_request_budget
 from app.core.conversation.message_content import extract_reasoning_delta
+from app.utils._startup_probe import trace_enabled as _diag_trace_enabled
 from app.core.modelmeta.model_capabilities import (
     ABSOLUTE_FALLBACK_CEILING,
     get_caps_max_output_tokens,
@@ -32,9 +39,6 @@ from app.tools.result import ToolResult
 
 # ========== 性能优化：预编译正则表达式 ==========
 _THINKING_PATTERN = re.compile(r"<think>[\s\S]*?</think>")  # 过滤完整思考块
-# 与 plugins/system-model-adapters/model_adapters/_detectors.py 的判定保持同步
-# （Phase 3 搬迁进 adapter flags 时统一，消除重复实现）
-_GPT_VERSIONED_RE = re.compile(r"^gpt-(\d+)")
 _TOOL_TAG_PATTERN = re.compile(r"<tool>[\s\S]*?</tool>")  # 过滤工具调用标签
 _VALID_IDENTIFIER_PATTERN = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")  # 验证标识符格式
 
@@ -43,9 +47,16 @@ _VALID_IDENTIFIER_PATTERN = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")  # 验证标
 # 与「最大输出」抢同一个 req_kwargs["max_tokens"]（按 dict 迭代序覆盖）。
 _CONTEXT_WINDOW_ONLY_KEYS = frozenset({"最大Token", "上下文长度"})
 
-# ========== 上下文注入预算常量 ==========
-CHARS_PER_TOKEN = 4  # 与 HistoryCompactor 保持一致
-_CONTEXT_INJECTION_RATIO = 0.6  # 上下文注入最多占 budget 的 60%
+# 子智能体单次 API 调用的重试次数。子任务在后台执行，失败要尽快回到主流程：
+# 5 次 × 退避上限 30s，总等待最坏约 65s（此前 15 次指数退避累计远超一小时，
+# 面板无任何反馈，观感等同于卡死）。
+_SUBAGENT_API_MAX_RETRIES = 5
+
+# [用户裁决 #35] 上下文注入预算已拆除（_CONTEXT_INJECTION_RATIO /
+# CHARS_PER_TOKEN / _compute_context_budget 随之删除）：父历史全文注入，
+# 不做预算性丢弃；超模型窗口由 provider API 报错，后果自担。
+# agent 配置的 inherit_history_budget_ratio 字段不再被读取（agent.py 字段
+# 定义保留，属死配置，待统一清理）。
 # 最终总结提示词兕底文案（激活策略无 final_summary_prompt 时使用，内容与原硬编码等价）
 _FALLBACK_FINAL_SUMMARY_PROMPT = """
 
@@ -58,35 +69,6 @@ _FALLBACK_FINAL_SUMMARY_PROMPT = """
 4. 待解决的问题（如有）
 
 直接输出总结内容："""
-
-
-def _compute_context_budget(llm_config: Dict) -> int:
-    """
-    计算当前模型的上下文 token 预算。
-    逻辑与 HistoryCompactor.get_budget() 保持一致。
-
-    Args:
-        llm_config: 模型配置字典
-
-    Returns:
-        可用于历史的 token 预算
-    """
-    if not isinstance(llm_config, dict):
-        logger.warning(
-            f"[SubAgentExecutor] _compute_context_budget received non-dict llm_config: {type(llm_config).__name__}, using defaults"
-        )
-        return 96000  # 默认 128k * 0.75
-
-    context_limit = resolve_context_limit(llm_config)
-    max_output_tokens = resolve_max_output_tokens(llm_config)
-
-    # O1/O3 模型需要更大的输出预留
-    model_name = str(llm_config.get("模型名称", "") or llm_config.get("model", "")).lower()
-    reserved = min(800, max_output_tokens)
-    if "o1" in model_name or "o3" in model_name:
-        reserved = min(max_output_tokens, 32000)
-
-    return max(500, context_limit - reserved)
 
 
 # [H5] tool_result 日志预览上限。UI 完整视图本就只渲染前 2000 字符
@@ -123,9 +105,57 @@ def _cap_args_tree(obj, limit, depth=0):
         return [_cap_args_tree(v, limit, depth + 1) for v in obj]
     return obj
 
+
+def _in_flight(method):
+    """标记「有阻塞操作在途」：期间 stall 看门狗不得按日志静默误杀。
+
+    长思考流式聚合、API 重试退避、长工具执行都是合法静默；退出时刷新活跃
+    时间，避免用进入前的旧时间戳被下一拍判超时。装饰器保留可重入语义。
+    """
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._in_flight_phase():
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
+def _request_session_id(executor, task_id: str) -> str:
+    """请求头用的会话标识：任务锁定的 session_id，缺失时退回 task_id。
+
+    OpenCode Zen/Go 网关要求每个 LLM 请求带 x-opencode-session，缺头即 400
+    MissingSessionID（2026-11 实测）；派发方不保证传 session_id（斜杠命令
+    路径曾整条漏传），而任务 id 在同一任务内稳定，足以满足网关路由要求。
+    """
+    return getattr(executor, "_task_session_id", None) or task_id or ""
+
+
+def _process_token() -> str:
+    """本进程的稳定标识 ``<pid>@<启动时刻>``，供子线程库判定遗留轮次。
+
+    同一进程内所有窗口与插件重载必须共用同一个值：换窗口时若标识不同，
+    自己的轮次会被当成遗留轮次收尾。标识也不能只用随机串——多实例共用
+    同一个库时，随机串只能说明「不是我」，无法说明对方进程是否还活着，
+    正在执行的任务会被误判为崩溃遗留。带上进程启动时刻是为了防 pid 复用：
+    复用的进程创建时刻必然不同，两者都匹配才算同一个进程。
+
+    psutil 取不到启动时刻时写 0，读侧按「无法校验」处理（见
+    ``AgentThreadStore._owner_alive``）。
+    """
+    try:
+        import psutil
+
+        started = psutil.Process().create_time()
+    except Exception:  # noqa: BLE001 - 受限环境降级为不可校验
+        return f"{os.getpid()}@0"
+    return f"{os.getpid()}@{started:.3f}"
+
+
 class SubAgentExecutor(QThread):
     """子智能体执行器 - 独立线程运行子智能体任务"""
 
+    process_id = _process_token()  # 同一进程的窗口和插件重载共用恢复标识
     finished_with_result = Signal(str, str)  # task_id, result
     error_occurred = Signal(str, str)  # task_id, error
     progress_updated = Signal(str, str)  # task_id, message
@@ -133,6 +163,9 @@ class SubAgentExecutor(QThread):
     tool_result_received = Signal(str, str, str, bool)  # task_id, tool_name, result, success
     token_usage_updated = Signal(str, int, int, int)  # task_id, prompt_tokens, completion_tokens, total_tokens
     thinking_received = Signal(str, str)  # task_id, reasoning_content
+    # 重试状态（task_id, 文案）：API 失败进入退避时发射，供面板显示「第 N/M 次重试」。
+    # 与 progress_updated 分开：后者是任务阶段播报，不能当状态位用。
+    retry_status = Signal(str, str)
     # ★ T24：ask 行为权限请求（task_id, tool_name, arguments）→ 主线程弹窗
     permission_requested = Signal(str, str, dict)
 
@@ -149,13 +182,24 @@ class SubAgentExecutor(QThread):
         max_iterations: Optional[
             int
         ] = None,  # 轮数上限（per-agent steps 优先）；None=走激活策略（默认 subagent 策略 30）
-        hook_policy_id: Optional[str] = None,  # 子智能体域 hook 策略插件 id（plugins/system-hook-policies/hook_policies/）
+        hook_policy_id: Optional[
+            str
+        ] = None,  # 子智能体域 hook 策略插件 id（plugins/system-hook-policies/hook_policies/）
     ):
         super().__init__()
         self.task_id = task_id
         self.agent_name = agent_name
+        self.display_name = agent_name
         self.task_description = task_description
         self.llm_config = llm_config
+        # perf(net): per-task 复用的 API client（None=未建）；任务结束由 run()
+        # finally 在本 worker 线程内 close 置 None
+        self._api_client = None
+        # [B1] 增量 API 消息缓存（对齐 chat_worker 模式）：None=未建，建好后由
+        # 写点增量 append；vision 标志与 cache 内容严格同步（_set_api_messages_cache
+        # 是唯一授权写入口），拿不准回退拷贝，绝不把 image_ref 发给 provider。
+        self._api_messages_cache: Optional[List[Dict[str, Any]]] = None
+        self._api_cache_has_vision_refs: Optional[bool] = None
         self.agent_manager = agent_manager
         self.tool_executor = tool_executor
         self.parent_context = parent_context
@@ -166,9 +210,21 @@ class SubAgentExecutor(QThread):
         self._hook_policy_id = hook_policy_id
         self._hook_policy_obj = None  # 懒解析缓存
         self._is_cancelled = False
+        self._cancel_reason = "Task cancelled"
+        # 线程级暂停。事件默认置位，暂停只会在 API/工具迭代边界生效，
+        # 不会粗暴中断正在进行的网络请求或工具调用。
+        self._resume_event = threading.Event()
+        self._resume_event.set()
+        self.thread_history = None
+        self.thread_store = None
+        self.waiting_for_parent = False
+        self._parent_questions = []
         self._pending_answer = None
         self._last_result = None
         self._execution_error = None
+        # 在途阶段（API/工具）计数：>0 表示阻塞操作正在执行，stall 看门狗豁免
+        self._in_flight_depth = 0
+        self._in_flight_since: Optional[float] = None
         # ★ T24：ask 权限等待（主线程弹窗响应后 set event，超时按拒绝）
         self._permission_event = threading.Event()
         self._permission_allow = False
@@ -176,7 +232,10 @@ class SubAgentExecutor(QThread):
         self._start_time: Optional[float] = None  # Unix timestamp, 访问用 @property
         self._last_activity_time: float = time.time()  # 最后活跃时间戳（日志/API/工具），供外部 stall 检测
         # 日志存储: [{"type": "progress"|"thinking"|"ai_response"|"tool_call"|"tool_result"|"finish", "content": str, "timestamp": float}]
-        self._logs: List[Dict] = []
+        # [T-005C] 有界窗口：原实现无上限 append（长任务 1000+ 条 × ≤2KB 常驻）。
+        # _logs 目前只被 get_logs()（当前无调用方）与 _log_store_callback（无注入点）
+        # 消费，属纯内存累积；保留尾部 200 条供未来 UI 读取。
+        self._logs: "collections.deque[Dict[str, Any]]" = collections.deque(maxlen=200)
         self._tool_call_count = 0
         self._log_store_callback = None  # 日志存储回调
         self._get_history_messages = None  # 获取主智能体历史消息的回调
@@ -215,6 +274,26 @@ class SubAgentExecutor(QThread):
         """获取最后活跃时间戳（供 SubAgentManager stall 检测使用）"""
         return self._last_activity_time
 
+    def get_in_flight_duration(self) -> Optional[float]:
+        """当前在途操作已持续秒数；不在途返回 None（stall 看门狗据此豁免）。"""
+        if self._in_flight_depth <= 0 or self._in_flight_since is None:
+            return None
+        return time.time() - self._in_flight_since
+
+    @contextmanager
+    def _in_flight_phase(self):
+        """可重入在途区间。最外层进入记起点，最外层退出刷新活跃时间。"""
+        self._in_flight_depth += 1
+        if self._in_flight_depth == 1:
+            self._in_flight_since = time.time()
+        try:
+            yield
+        finally:
+            self._in_flight_depth -= 1
+            if self._in_flight_depth == 0:
+                self._in_flight_since = None
+                self._last_activity_time = time.time()
+
     def set_log_store_callback(self, callback):
         """设置日志存储回调"""
         self._log_store_callback = callback
@@ -228,26 +307,69 @@ class SubAgentExecutor(QThread):
         """
         self._get_history_messages = getter
 
-    def cancel(self):
+    def cancel(self, reason: str = "Task cancelled"):
+        """置取消标志并记录真因；worker 终态归档/信号统一读 _cancel_reason。
+
+        旧调用方（cancel_task / stop_task）不传参，行为与改前一致。
+        """
+        # 仅首次置位写真因：stall 后窗口关闭等二次 cancel() 不得覆盖
+        if not self._is_cancelled:
+            self._cancel_reason = reason or "Task cancelled"
         self._is_cancelled = True
+        self._resume_event.set()
+
+    @property
+    def is_paused(self) -> bool:
+        """返回线程是否处于暂停态。"""
+        return not self._resume_event.is_set() and not self._is_cancelled
+
+    def pause(self) -> bool:
+        """在下一次 API/工具迭代边界暂停执行。"""
+        if self._is_cancelled or self.isFinished():
+            return False
+        self._resume_event.clear()
+        self._last_activity_time = time.time()
+        return True
+
+    def resume(self) -> bool:
+        """恢复已暂停的执行线程。"""
+        if self._is_cancelled or self.isFinished():
+            return False
+        self._resume_event.set()
+        self._last_activity_time = time.time()
+        return True
+
+    def _wait_if_paused(self) -> bool:
+        """等待恢复，返回 False 表示任务已取消。"""
+        while not self._resume_event.wait(0.2):
+            if self._is_cancelled:
+                return False
+        return not self._is_cancelled
 
     def provide_answer(self, answer: str):
         self._pending_answer = answer
 
     def _build_inherited_context(self, agent, history_messages: List[Dict]) -> List[Dict]:
-        """
-        基于 context budget 构建主智能体历史上下文注入。
+        """父历史全文注入（用户裁决 #35：不做预算性丢弃）。
 
-        策略：
-        1. 获取模型 context budget（token 数）
-        2. 按比例计算可用 token
-        3. 从最新消息向前填充，保持每条消息完整（不截断内容）
-        4. 将消息作为原始 message 对象返回（保留 role/content），
-           以支持 API provider 的 prompt caching
-        5. 超出 budget 时整条消息丢弃（不截断内容）
+        旧实现按 context budget × ratio（agent 配置 0.1~0.8）从最新向前填充、
+        放不下整条丢弃；现改为完整注入全部历史，超模型窗口由 provider API
+        报错（后果自担）。
+
+        保留的清洗（请求合法性，非预算）：
+        - 提取 role/content 原始格式（multimodal content 原样保留），支持
+          API provider 的 prompt caching；
+        - 空 str 内容的消息跳过（空消息会让部分 provider 报 400）；
+          multimodal list 即使全空 text 也保留（与旧实现口径一致）。
+
+        tool 角色不再跳过：旧注释「工具结果很长」表明跳过动机是省预算而非
+        请求格式合法性（tool 是标准协议角色，与前置 assistant 的 tool_calls
+        声明配对后完全合法）。父历史来自完整配对的会话消息，全文注入天然
+        保住配对；inherit_history_count 截断可能从中间切开配对，悬空声明/
+        孤立结果由调用处 truncate_messages_at 修复。
 
         Args:
-            agent: Agent 配置对象
+            agent: Agent 配置对象（预算比例字段已废弃不再读取）
             history_messages: 主智能体的历史消息列表
 
         Returns:
@@ -256,63 +378,28 @@ class SubAgentExecutor(QThread):
         if not history_messages:
             return []
 
-        # 获取预算比例（优先从 agent 配置读取）
-        budget_ratio = (
-            getattr(agent, "inherit_history_budget_ratio", _CONTEXT_INJECTION_RATIO) or _CONTEXT_INJECTION_RATIO
-        )
-        # 确保比例在合理范围内
-        budget_ratio = max(0.1, min(0.8, float(budget_ratio)))
-
-        # 计算可用 token 预算
-        budget_tokens = _compute_context_budget(self.llm_config)
-        max_context_tokens = int(budget_tokens * budget_ratio)
-        if max_context_tokens <= 0:
-            return []
-
-        # 从最新消息向前填充，保持消息完整
         selected_messages = []
-        remaining_tokens = max_context_tokens
-
-        for msg in reversed(history_messages):
-            role = msg.get("role", "user")
-            # 跳过 tool 角色消息（工具结果很长且与 assistant 消息隐含关联）
-            if role == "tool":
-                continue
-
-            # 预估消息的 token 数
+        for msg in history_messages:
             content = msg.get("content", "")
+            # 带 tool_calls 声明的 assistant 不可因空 content 跳过——
+            # 否则其 tool 结果悬空，provider 直接 400（配对合法性优先于清洗）
+            has_declarations = bool(msg.get("tool_calls"))
             if isinstance(content, list):
-                # multimodal 内容（图文混合），只从 text 部分估算
-                content_text = "".join(c.get("text", "") for c in content if isinstance(c, dict))
+                # multimodal（图文混合）原样保留
+                pass
             elif isinstance(content, str):
-                content_text = content
+                if not content and not has_declarations:
+                    continue
             else:
-                content_text = str(content) if content else ""
+                if not content and not has_declarations:
+                    continue
 
-            # 无内容的消息跳过
-            if not content_text and not isinstance(content, list):
-                continue
+            # [请求合法性] 浅拷贝原消息**整体**透传（role/content/tool_calls/
+            # tool_call_id/thought_signature 等协议字段全保留）。旧实现重建
+            # {role, content} 两键会剥掉 tool 配对字段 → 注入的 tool 消息
+            # 无声明引用，provider 直接 400。
+            selected_messages.append(dict(msg))
 
-            # token 数估算（1 token ≈ 4 字符，+4 角色开销）
-            msg_tokens = max(1, len(content_text) // CHARS_PER_TOKEN) + 4
-
-            if msg_tokens <= remaining_tokens:
-                # 完整消息放得下，保留原始格式
-                clean_msg = {"role": role}
-                if isinstance(content, list):
-                    clean_msg["content"] = content  # 保留 multimodal 原始格式
-                elif isinstance(content, str):
-                    clean_msg["content"] = content
-                else:
-                    clean_msg["content"] = str(content) if content else ""
-                selected_messages.append(clean_msg)
-                remaining_tokens -= msg_tokens
-            else:
-                # 放不下则停止（不截断内容）
-                break
-
-        # 翻转回正序
-        selected_messages.reverse()
         return selected_messages
 
     def _add_log(self, log_type: str, content: str, extra: dict = None):
@@ -356,10 +443,11 @@ class SubAgentExecutor(QThread):
             if isinstance(_raw, str) and len(_raw) > _LOG_RESULT_PREVIEW_CHARS:
                 log_entry["result_original_len"] = len(_raw)
                 log_entry["result"] = (
-                    _raw[:_LOG_RESULT_PREVIEW_CHARS]
-                    + f"\n…（结果过长，已截断；全文 {len(_raw)} 字符）"
+                    _raw[:_LOG_RESULT_PREVIEW_CHARS] + f"\n…（结果过长，已截断；全文 {len(_raw)} 字符）"
                 )
         self._logs.append(log_entry)
+        if getattr(self, "thread_store", None) is not None:
+            self.thread_store.event(self.task_id, log_type, log_entry)
         # 每次输出日志都刷新活跃时间（供外部 stall 检测）
         self._last_activity_time = now
         # 实时保存到数据库
@@ -380,8 +468,8 @@ class SubAgentExecutor(QThread):
                 logger.warning(f"[SubAgentExecutor] 实时保存日志失败: {e}")
 
     def get_logs(self) -> List[Dict]:
-        """获取所有日志"""
-        return self._logs.copy()
+        """获取日志（有界窗口：最多尾部 200 条，见 _logs 初始化注释）。"""
+        return list(self._logs)
 
     def get_summary(self) -> dict:
         """获取任务摘要"""
@@ -400,6 +488,7 @@ class SubAgentExecutor(QThread):
         return {
             "task_id": self.task_id,
             "agent_name": self.agent_name,
+            "display_name": self.display_name,
             "task_description": self.task_description,
             "tool_call_count": self._tool_call_count,
             "elapsed_seconds": elapsed,
@@ -416,14 +505,17 @@ class SubAgentExecutor(QThread):
         self._start_time = time.time()
 
         # [T15/M6] 退出期中断检查：atexit 收敛时尽快返回，不拖 wait(500)
-        if self.isInterruptionRequested():
-            return
-
         try:
+            if self.isInterruptionRequested():
+                self.cancel("Task interrupted before start")
+                self._execution_error = self._cancel_reason
+                self.error_occurred.emit(self.task_id, self._execution_error)
+                return
+
             # 防御：确保 llm_config 是 dict
             if not isinstance(self.llm_config, dict):
                 logger.warning(
-                    f"[SubAgentExecutor] run() llm_config is not a dict: {type(self.llm_config).__name__}={self.llm_config!r}"
+                    f"[SubAgentExecutor] run() llm_config is not a dict: {type(self.llm_config).__name__}"
                 )
                 self.llm_config = {}
 
@@ -471,13 +563,23 @@ class SubAgentExecutor(QThread):
 
             # 基于 context budget 构建主智能体历史上下文注入（返回消息对象列表）
             inherited_messages = []
-            if agent.inherit_history and getattr(self, "_get_history_messages", None):
+            if self.thread_history is None and agent.inherit_history and getattr(self, "_get_history_messages", None):
                 try:
                     history_messages = self._get_history_messages() or []
                     if history_messages:
                         # 根据 inherit_history_count 限制消息数量
                         if agent.inherit_history_count is not None:
                             history_messages = history_messages[-agent.inherit_history_count :]
+                            # [请求合法性] count 截断可能从 assistant(tool_calls) 与其
+                            # tool 结果之间切开，留下悬空声明/孤立结果 → provider 400。
+                            # 旧实现靠「tool 全跳过」掩盖；全文注入后必须修配对
+                            # （保留 [0..末尾] 全部消息，仅剥悬空声明/孤立结果）。
+                            try:
+                                from app.core.conversation.message_content import truncate_messages_at
+
+                                history_messages = truncate_messages_at(history_messages, len(history_messages) - 1)
+                            except Exception as repair_err:
+                                logger.warning(f"[SubAgentExecutor] 截断配对修复失败（按原样注入）: {repair_err}")
 
                         inherited_messages = self._build_inherited_context(agent, history_messages)
                 except Exception as e:
@@ -499,20 +601,41 @@ class SubAgentExecutor(QThread):
             # Layer 4: 子任务
             messages.append({"role": "user", "content": f"## 子任务\n{self.task_description}"})
 
-            self._add_log("progress", f"开始执行子任务: {self.agent_name}")
-            self.progress_updated.emit(self.task_id, f"开始执行子任务: {self.agent_name}")
+            if self.thread_history is not None:
+                messages = [*self.thread_history, messages[-1]]
+                self.thread_history = None
 
-            try:
-                result = self._execute_agent_loop(messages, tools, self.llm_config)
-            except Exception as e:
-                logger.error(f"[SubAgentExecutor] _execute_agent_loop error: {e}")
-                result = f"执行出错: {str(e)}"
+            self._add_log("progress", f"开始执行子任务: {self.display_name}")
+            self.progress_updated.emit(self.task_id, f"开始执行子任务: {self.display_name}")
+
+            # 执行异常不得伪装成结果字符串：那会让 _execution_error 保持为空，
+            # 完成链据此判 success=True，会话卡显示绿色「✅ 执行结果」而正文是
+            # 「执行出错: xxx」，主智能体也收到 ✅ 的完成通知。异常一律上抛给
+            # run() 最外层 except，由 error_occurred 出口统一结算（DB 落 error 态）。
+            while True:
+                try:
+                    result = self._execute_agent_loop(messages, tools, self.llm_config)
+                except Exception:
+                    if self._is_cancelled:
+                        break  # 流或退避被打断，统一按 cancel(reason) 归档。
+                    raise
+                if self.thread_store is None or not self._wait_if_paused():
+                    break
+                if self.thread_store.finish_if_drained(self.task_id, result):
+                    break
+                # 收尾时仍有父会话投递的消息。沿用完整检查点，继续同一轮。
+                messages = self.thread_store.messages(self.task_id)
+                self._consume_thread_input(messages)
 
             if self._is_cancelled:
-                # 被取消时也要发射错误信号，让管理器知道任务已结束
-                self._execution_error = "Task cancelled"
-                logger.warning(
-                    f"[SubAgentExecutor] Task {self.task_id} ({self.agent_name}) cancelled, emitting error_occurred"
+                # 被取消时也要发射错误信号，让管理器知道任务已结束。
+                # 真因来自 cancel(reason)：stall / 窗口关闭 / 手动中止各有文案，
+                # 不得再统一覆写成 "Task cancelled"，否则会话卡只剩笼统失败。
+                cancel_error = getattr(self, "_cancel_reason", None) or "Task cancelled"
+                self._execution_error = cancel_error
+                logger.info(
+                    f"[SubAgentExecutor] Task {self.task_id} ({self.agent_name}) cancelled "
+                    f"({cancel_error}), emitting error_occurred"
                 )
                 if self._log_store_callback:
                     try:
@@ -522,13 +645,13 @@ class SubAgentExecutor(QThread):
                             self.task_description,
                             "cancelled",
                             "",
-                            "Task cancelled",
+                            cancel_error,
                             self._logs,
                             self.get_summary(),
                         )
                     except Exception as e:
                         logger.warning(f"[SubAgentExecutor] 保存取消状态失败: {e}")
-                self.error_occurred.emit(self.task_id, "Task cancelled")
+                self.error_occurred.emit(self.task_id, cancel_error)
                 return
 
             # 直接使用执行结果（迭代结束时已自动总结）
@@ -554,7 +677,9 @@ class SubAgentExecutor(QThread):
 
         except Exception as e:
             logger.exception(f"[SubAgentExecutor] run() error: {e}")
-            self._execution_error = str(e)
+            # 与旧文案保持一致（会话卡/注入链路的历史识别口径含该前缀），
+            # 同时作为 _execution_error 唯一真值：完成链靠它判失败。
+            self._execution_error = f"执行出错: {e}"
             # 任务出错，保存错误状态
             if self._log_store_callback:
                 try:
@@ -570,7 +695,63 @@ class SubAgentExecutor(QThread):
                     )
                 except Exception as e:
                     logger.warning(f"[SubAgentExecutor] 保存错误状态失败: {e}")
-            self.error_occurred.emit(self.task_id, f"SubAgent execution error: {str(e)}")
+            self.error_occurred.emit(self.task_id, self._execution_error)
+        finally:
+            if self.thread_store is not None and (self._is_cancelled or self._execution_error):
+                try:
+                    self.thread_store.finish(
+                        self.task_id, "cancelled" if self._is_cancelled else "error", self._execution_error
+                    )
+                except Exception:
+                    logger.exception("[SubAgentExecutor] 子线程终态保存失败")
+            # perf(net): 任务结束（正常/异常/取消）在本 worker 线程内关闭复用
+            # client——openai SDK 的 __del__ 同步 close 连接池，留到主线程 gc
+            # 析构会把关闭开销整个跑在主线程（chat_worker 实测 695ms 卡顿）
+            client = self._api_client
+            self._api_client = None
+            if client is not None:
+                try:
+                    client.close()
+                except Exception as e:  # noqa: BLE001 — 关闭失败不影响收尾
+                    logger.debug(f"[SubAgentExecutor] 关闭 API client 失败: {e}")
+
+    def send_parent(self, kind, message):
+        if self.thread_store is None or self._is_cancelled:
+            raise ValueError("当前子任务没有可用的父会话")
+        event_id = self.thread_store.publish(self.task_id, kind, message)
+        if kind == "question":
+            self._parent_questions.append(event_id)
+        return {"event_id": event_id, "kind": kind}
+
+    def _await_parent_answers(self, messages):
+        # 工具调用和结果完成配对、检查点落库后再等答复。挂起期间可暂停或停止。
+        self.waiting_for_parent = True
+        try:
+            for question_id in self._parent_questions:
+                while self._wait_if_paused():
+                    revision = self.thread_store.revision
+                    answer = self.thread_store.question_answer(question_id)
+                    if answer is not None:
+                        msg = {"role": "user", "content": answer, "_parent_question_id": question_id}
+                        messages.append(msg)
+                        self.thread_store.checkpoint(self.task_id, messages)
+                        self._append_to_api_cache([msg])
+                        break
+                    self.thread_store.wait_change(revision, 0.5)
+                if self._is_cancelled:
+                    return
+        finally:
+            self._parent_questions.clear()
+            self.waiting_for_parent = False
+            self._last_activity_time = time.time()
+
+    def _consume_thread_input(self, messages):
+        pending, cursor = self.thread_store.pending(self.task_id)
+        if pending:
+            messages.extend(pending)
+            # 消息与游标一起落库，崩溃恢复时不会重复消费。
+            self.thread_store.checkpoint(self.task_id, messages, cursor)
+        return pending
 
     def _execute_agent_loop(self, messages: List[Dict], tools: List[Dict], llm_config: Dict) -> str:
         """执行子智能体对话循环"""
@@ -578,6 +759,12 @@ class SubAgentExecutor(QThread):
         # [方案 A] 继承历史的 image_ref 块携带真实落盘 session_id（revive 后丢失），
         # 在首次 serialize 前收集作为 revoke 的候选目录
         self._vision_session_ids = self._collect_vision_session_ids(current_messages)
+        # [B1] loop 基线：一次性全量建缓存（此后写点增量 append；写点挂钩
+        # 依赖 cache 已建，首轮 _make_api_call 即命中，后续轮免全量 serialize）。
+        store = getattr(self, "thread_store", None)
+        if store is not None:
+            store.checkpoint(self.task_id, current_messages)
+        self._set_api_messages_cache(self._serialize_for_api(current_messages).messages)
         response_content = ""
         current_reasoning = ""  # DeepSeek V4 thinking mode
         iteration_count = 0
@@ -587,8 +774,12 @@ class SubAgentExecutor(QThread):
         round_limit = self._resolve_round_limit()
 
         while not self._is_cancelled:
-            if self._is_cancelled:
+            if not self._wait_if_paused():
                 return ""
+            if store is not None:
+                pending = self._consume_thread_input(current_messages)
+                if pending:
+                    self._append_to_api_cache(pending)
 
             # 每次迭代开始前刷新活跃时间（即将调 API，算作活跃）
             self._last_activity_time = time.time()
@@ -602,11 +793,14 @@ class SubAgentExecutor(QThread):
                     self._add_log("progress", f"已达到最大迭代次数 ({round_limit})，强制结束并总结")
                     final_summary_prompt = self._final_summary_prompt()
                     current_messages.append({"role": "user", "content": final_summary_prompt})
+                    self._append_to_api_cache([current_messages[-1]])
                     # 强制续命前也触发 PreAssistantMessage（与正常轮次一致）
                     self._trigger_hook_sync("PreAssistantMessage", current_messages)
                     response_content, _, _ = self._make_api_call(current_messages, None, llm_config)
                     # [方案 A] 强制总结轮收尾：迭代间回收 data URI，下轮 serialize 幂等读回
                     self._revoke_vision_after_send(current_messages)
+                    if store is not None:
+                        store.checkpoint(self.task_id, [*current_messages, {"role": "assistant", "content": response_content}])
                     return self._filter_thinking_content(response_content)
 
             # ====== PreAssistantMessage hook：每次 API 调用前触发 ======
@@ -640,6 +834,8 @@ class SubAgentExecutor(QThread):
 
             # 没有工具调用，直接返回结果（提前有结果了）
             if not tool_calls:
+                if store is not None:
+                    store.checkpoint(self.task_id, [*current_messages, {"role": "assistant", "content": response_content}])
                 # 【修复】将 reasoning_content 以 <think> 标签嵌入结果文本，
                 # 前端 _inject_think_cards 会自动渲染为可折叠思考块
                 if current_reasoning:
@@ -658,6 +854,7 @@ class SubAgentExecutor(QThread):
                 # 上游要求 thinking mode 下 tool_calls assistant 必须带 reasoning_content 字段（可为空串）
                 assistant_msg["reasoning_content"] = ""
             current_messages.append(assistant_msg)
+            self._append_to_api_cache([assistant_msg])
 
             tool_results, hook_messages = self._execute_tools(tool_calls)
 
@@ -668,24 +865,44 @@ class SubAgentExecutor(QThread):
                 if self._is_cancelled:
                     return ""
 
-                current_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": self._question_pending["tool_call_id"],
-                        "content": self._pending_answer,
-                    }
-                )
+                tool_results = [{
+                    "role": "tool",
+                    "tool_call_id": self._question_pending["tool_call_id"],
+                    "content": self._pending_answer,
+                }]
                 self._pending_answer = None
-                continue
+
+            if tool_results:
+                from app.core.context.pipeline import ContextPipeline
+
+                try:
+                    tool_results = ContextPipeline().ingest_tool_results(
+                        tool_results, llm_config, session_id=f"subagent-{self.task_id}"
+                    )
+                except Exception:
+                    logger.exception("[SubAgent] 工具结果入库失败，保留原结果")
 
             # 先 extend tool_results（纯 role="tool" 消息，紧跟在 assistant(tool_calls) 之后），
             # 再 extend hook_messages（role="user" 消息，避免插入 tool_calls 和 tool 之间导致 2013 错误）
             current_messages.extend(tool_results)
             current_messages.extend(hook_messages)
+            if store is not None:
+                store.checkpoint(self.task_id, current_messages)
+            if tool_results:
+                self._append_to_api_cache(tool_results)
+            if hook_messages:
+                self._append_to_api_cache(hook_messages)
+
+            if self._parent_questions:
+                self._await_parent_answers(current_messages)
+                if self._is_cancelled:
+                    return ""
+                # 答复要交给下一轮模型处理。
+                self._end_turn_requested = False
 
             # 工具请求本轮收尾（ToolResult.end_turn）：不再发起下一轮 API 调用
             if getattr(self, "_end_turn_requested", False):
-                self._add_log("progress", "工具要求本轮收尾，提前结束子智能体循环")
+                self._add_log("progress", "工具要求本轮收尾，提前结束子代理循环")
                 if current_reasoning:
                     return f"<think>{current_reasoning}</think>\n\n{response_content}"
                 return response_content
@@ -792,11 +1009,18 @@ class SubAgentExecutor(QThread):
             return content
         return _THINKING_PATTERN.sub("", content)
 
-    def _serialize_for_api(self, messages: List[Dict], llm_config: Dict = None):
+    def _serialize_for_api(self, messages: List[Dict], llm_config: Dict = None, revoke_after: bool = True):
         """序列化单入口（Phase C）：adapter flags → serializer_id → 序列化器 → SerializeResult。
 
         与 chat_worker._serialize_for_api 对称；supports_vision 默认 True（subagent 无视觉注入）。
+
+        [方案 A] 出口即回收（revoke_after=True 默认）：revive 产出的 data:image 块
+        在返回前还原为 image_ref 引用块（与 chat_worker 出口回收口径一致）。
+        落盘 session_id 用 _vision_session_ids 候选集合（继承历史的真实 sid，
+        revoke 侧逐目录存在性探测，全部不命中安全降级保留）。
         """
+        # [E4] 单轮序列化耗时打点：源码默认开，PROBE=0/打包版关（诊断守卫纪律）。
+        _diag_t0 = time.perf_counter() if _diag_trace_enabled() else 0.0
         from app.plugins.contracts.message_serializer import SerializeContext
         from app.plugins.registries.serializer_registry import SerializerRegistry
 
@@ -813,8 +1037,29 @@ class SubAgentExecutor(QThread):
 
         config = llm_config if llm_config is not None else getattr(self, "llm_config", None)
         flags = self._protocol_flags(config)
+        # 缓存始终保存消息列表；Responses transport 在最终发送时生成 input_items。
+        if flags.use_responses_api:
+            flags = replace(flags, use_responses_api=False)
         serializer = SerializerRegistry.get_instance().resolve(flags.serializer_id)
-        return serializer.serialize(messages, SerializeContext(flags=flags))
+        result = serializer.serialize(messages, SerializeContext(flags=flags))
+        if revoke_after:
+            # [方案 A] 产出即回收：产物与入参双扫（passthrough 直通二者同引用，
+            # 幂等重复扫零害；拷贝型序列化器两份都可能持有 data URI）
+            try:
+                from app.utils.image_utils import revoke_vision_blocks
+
+                restored = revoke_vision_blocks(result.messages, getattr(self, "_vision_session_ids", None) or "")
+                if result.messages is not messages:
+                    restored += revoke_vision_blocks(messages, getattr(self, "_vision_session_ids", None) or "")
+                if restored:
+                    logger.debug(f"[Memory] 子代理 serialize 出口回收 {restored} 张图片（data URI → image_ref）")
+            except Exception as e:  # noqa: BLE001 — 回收失败保留 data URI，不阻断
+                logger.warning(f"[SubAgentWorker] serialize vision revoke 失败（保留 data URI）: {e}")
+        if _diag_t0:
+            logger.debug(
+                f"[subagent-serialize] 耗时 {(time.perf_counter() - _diag_t0) * 1000:.2f}ms msgs={len(messages)}"
+            )
+        return result
 
     def _protocol_flags(self, llm_config: Dict = None):
         """经 ModelAdapterRegistry 解析完整协议开关（含 serializer_id，冷启动防御同 Task 1）"""
@@ -887,6 +1132,13 @@ class SubAgentExecutor(QThread):
                 ctx["project_root"] = self.tool_executor.get_workdir() or ""
         except Exception:
             pass
+        # window_id：本子智能体所属窗口。hook 内无 ctx 的 caps_for 会回落到
+        # 活跃窗口，缺这个字段时定向类能力（session.send）会串到别的窗口。
+        try:
+            _backend = getattr(self.tool_executor, "_backend", None) if self.tool_executor else None
+            ctx["window_id"] = str(getattr(_backend, "_window_id", "") or "")
+        except Exception:
+            ctx["window_id"] = ""
         if extra:
             ctx.update(extra)
         return ctx
@@ -971,9 +1223,12 @@ class SubAgentExecutor(QThread):
                     from app.core.infra.token_estimator import count_messages_tokens as _count
                     from app.core.modelmeta.model_capabilities import resolve_context_limit as _resolve_limit
 
-                    token_count = _count(current_messages)
-                    token_limit = 0
+                    # [T-B] model 口径：显式传实际模型名，旧默认 "gpt-4" 与真实
+                    # 模型编码不符导致估算偏差（同 chat_worker 主链路口径）。
                     llm_config = getattr(self, "llm_config", None)
+                    _model = str((llm_config or {}).get("model", "") or "gpt-4")
+                    token_count = _count(current_messages, model=_model)
+                    token_limit = 0
                     if llm_config:
                         token_limit = _resolve_limit(llm_config)
                     ctx["token_count"] = token_count
@@ -1011,48 +1266,17 @@ class SubAgentExecutor(QThread):
             # ★ 只注入标记为 add_to_context=true 的 hook 结果
             from app.core.conversation.backend import _make_hook_message
 
-            injected = 0
+            injected_msgs: List[Dict[str, Any]] = []
             for r in results:
                 if r.success and r.output and r.add_to_context:
                     msg = _make_hook_message(event_name, r.output, r.status_message)
                     current_messages.append(msg)
-                    injected += 1
-            if injected:
-                logger.debug(f"[SubAgent] Hook '{event_name}' injected {injected} msg(s) into messages")
+                    injected_msgs.append(msg)
+            if injected_msgs:
+                self._append_to_api_cache(injected_msgs)
+                logger.debug(f"[SubAgent] Hook '{event_name}' injected {len(injected_msgs)} msg(s) into messages")
         except Exception as e:
             logger.debug(f"[SubAgent] Hook '{event_name}' trigger failed: {e}")
-
-    def _drain_hook_queues(self) -> List[Dict[str, Any]]:
-        """消费 backend 的 _pre_tool_message_queue 和 _hook_message_queue
-
-        tool_executor.execute() 内部已同步触发 PreToolUse/PostToolUse，
-        对应消息已分别进 _pre_tool_message_queue 和 _hook_message_queue。
-        这里把两个队列的消息全取出来，由调用方按需插入到 tool_result 之前/之后。
-        """
-        msgs: List[Dict[str, Any]] = []
-        try:
-            backend = getattr(self.tool_executor, "_backend", None) if self.tool_executor else None
-            if not backend:
-                return msgs
-            for q_attr in ("_pre_tool_message_queue", "_hook_message_queue"):
-                q = getattr(backend, q_attr, None)
-                if q is None:
-                    continue
-                while True:
-                    try:
-                        msgs.append(q.get_nowait())
-                    except Exception:
-                        break
-            # PluginChanged 净零合并：连续开关插件（中间无消费）时整批不注入
-            try:
-                from app.core.hooks.hook_manager import filter_net_zero_plugin_messages
-
-                msgs = filter_net_zero_plugin_messages(msgs)
-            except Exception as e:
-                logger.debug(f"[SubAgent] 净零合并判定跳过: {e}")
-        except Exception as e:
-            logger.debug(f"[SubAgent] drain hook queues failed: {e}")
-        return msgs
 
     def _collect_vision_session_ids(self, messages: List[Dict]) -> List[str]:
         """[方案 A] 收集消息中 image_ref 块的真实落盘 session_id（revive 前调用）。"""
@@ -1089,6 +1313,109 @@ class SubAgentExecutor(QThread):
         except Exception as e:  # noqa: BLE001 — 回收失败保留 data URI
             logger.warning(f"[SubAgentWorker] vision revoke 失败（保留 data URI）: {e}")
 
+    # [B1] cache 是否含 vision 引用块：None=未知（materialize 首次快筛兜底收敛），
+    # False=无图可直通，True=有图走拷贝路径。必须与 cache 内容严格同步。
+    @staticmethod
+    def _scan_vision_refs(messages: List[Any]) -> bool:
+        """块级快筛是否含 vision 引用块（image_ref 或未回收的 data:image）。
+        与 persist/revive 的命中条件一致（session_repository 同款判定）；
+        只做类型/前缀检查，无 stat 系统调用，O(块数)。
+        """
+        for msg in messages or []:
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "image_ref":
+                    return True
+                if block.get("type") == "image_url":
+                    img = block.get("image_url")
+                    url = img.get("url") if isinstance(img, dict) else None
+                    if isinstance(url, str) and url.startswith("data:image"):
+                        return True
+        return False
+
+    def _set_api_messages_cache(self, msgs: List[Dict[str, Any]]) -> None:
+        """写入 API 消息缓存并同步 vision 引用标志（唯一授权写入口，防漏记）。"""
+        self._api_messages_cache = msgs
+        self._api_cache_has_vision_refs = self._scan_vision_refs(msgs)
+
+    def _append_to_api_cache(self, new_messages: List[Dict[str, Any]]) -> None:
+        """将新增段追加进 API 缓存（cache 未建时整段 serialize 后作为初值）。
+        只转换新增段并追加，避免每轮重处理整个列表；vision 标志仅按新增段
+        增量维护（True/None 不降级，None 由 materialize 惰性快筛收敛）。
+        """
+        if self._api_messages_cache is None:
+            self._set_api_messages_cache(self._serialize_for_api(new_messages).messages)
+            return
+        for api_msg in self._serialize_for_api(new_messages).messages:
+            self._api_messages_cache.append(api_msg)
+            if self._api_cache_has_vision_refs is False and self._scan_vision_refs([api_msg]):
+                self._api_cache_has_vision_refs = True
+
+    def _invalidate_api_cache(self) -> None:
+        """[B1] 防御性失效：置空 cache 与 vision 标志，下一轮全量重建。
+        不变式（T4g 定稿）：cache 只反映「内部格式 messages 经 serializer 的
+        确定性投影」。既有写点清单（loop 基线 set + 5 处 append 挂钩）全部
+        天然安全；未来任何绕过写点的 messages 突变——直接改写历史段、外部
+        持引用改写、serializer 配置热切换——都必须先调本方法回退全量。
+        宁可多一次全量 serialize，绝不冒 cache 与实况不一致的险。
+        """
+        self._api_messages_cache = None
+        self._api_cache_has_vision_refs = None
+
+    def _materialize_for_send(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """[方案 A] 发送前物化（对称 chat_worker._materialize_for_send）。
+
+        _serialize_for_api 出口回收把产物图片块还原为 image_ref；直接外发会
+        触发 OpenAI 协议 400（type=image_ref 非法），responses transport 从内部
+        格式 messages 重新序列化时同样只认 image_url 形态（不识别即丢图）。
+
+        浅拷贝消息骨架（msg dict + content list + 块 dict 三层）后 revive 幂等
+        读回，data URI 只在本请求作用域存在；已回收的原 messages 不被二次污染。
+        副本随请求结束 GC。
+        """
+        # [B1] P4 无图直通：标志确认无 vision 引用块时跳过三级浅拷贝与 revive
+        # 全扫（纯文字任务此前 100% 为无效功），返回原引用零拷贝。True/None
+        # 一律走拷贝路径——None 不在此快筛，直通只认「明确无图」；拿不准
+        # 回退拷贝，绝不把 image_ref 发给 provider（红线）。
+        if self._api_cache_has_vision_refs is False:
+            return messages
+        # [E4] 物化耗时打点（守卫同 serialize）。
+        _diag_t0 = time.perf_counter() if _diag_trace_enabled() else 0.0
+        out: List[Dict[str, Any]] = []
+        for msg in messages:
+            if not isinstance(msg, dict):
+                out.append(msg)
+                continue
+            m2 = dict(msg)
+            content = msg.get("content")
+            if isinstance(content, list):
+                # content 必须拷贝：revive 就地按索引替换块，会污染共享列表
+                m2["content"] = [dict(b) if isinstance(b, dict) else b for b in content]
+            out.append(m2)
+        try:
+            from app.core.store.session_repository import revive_vision_image_refs
+
+            _rv = revive_vision_image_refs(out)
+            if _diag_t0:
+                logger.debug(
+                    f"[subagent-materialize] 耗时 {(time.perf_counter() - _diag_t0) * 1000:.2f}ms msgs={len(messages)}"
+                )
+            return _rv
+        except Exception as e:  # noqa: BLE001 — 物化失败按副本发送（image_ref 会被 provider 拒，走重试/报错链路）
+            logger.warning(f"[SubAgentWorker] materialize revive 失败（按副本发送）: {e}")
+            if _diag_t0:
+                logger.debug(
+                    f"[subagent-materialize] 耗时(降级) {(time.perf_counter() - _diag_t0) * 1000:.2f}ms msgs={len(messages)}"
+                )
+            return out
+
+    @_in_flight
     def _make_api_call(self, messages: List[Dict], tools: List[Dict] = None, llm_config: Dict = None) -> tuple:
         """调用 LLM API（流式发起 + 事件聚合，子智能体后台执行无需逐字渲染）。
 
@@ -1116,7 +1443,22 @@ class SubAgentExecutor(QThread):
 
         # chat 形态消息：chat transport 直接用它发请求；responses transport 忽略它，
         # 从内部格式 messages 自行序列化 input_items
-        api_messages = self._serialize_for_api(messages, config).messages
+        # [B1] 增量缓存：命中直接用（写点已 append 增量段），跳过每轮全量
+        # revive+serialize+revoke；未建才全量 serialize 并落 cache。落点在
+        # 调用点而非 _serialize_for_api 内部——与 chat_worker 对齐（后者
+        # serialize 无条件真实执行，append 新段也依赖它）。
+        if self._api_messages_cache is not None:
+            api_messages = self._api_messages_cache
+        else:
+            api_messages = self._serialize_for_api(messages, config).messages
+            self._set_api_messages_cache(api_messages)
+        # [方案 A] 发送前物化（对称 chat_worker）：出口回收后 api_messages 的图片块
+        # 是 image_ref 形态，chat transport 原样外发必触发 400；responses transport
+        # 忽略 api_messages、从内部格式 messages 重新序列化，同样只认 image_url ——
+        # 因此两路统一改传物化副本（data URI 只在本请求作用域存在，已回收的原
+        # current_messages 不被二次污染，副本随请求结束 GC）。
+        materialized = self._materialize_for_send(api_messages)
+        check_request_budget(materialized, tools, config)
 
         from app.core.workers.error_handler import create_api_call_with_retry
         from app.core.workers.protocol_dispatch import resolve_transport_target
@@ -1131,28 +1473,72 @@ class SubAgentExecutor(QThread):
         else:
             transport = TransportRegistry.get_instance().resolve()
         if transport is None:
-            raise RuntimeError("未注册协议传输器（system-transports 插件未启用），子智能体无法发起请求")
+            raise RuntimeError("未注册协议传输器（system-transports 插件未启用），子代理无法发起请求")
 
-        client = build_openai_client(api_key=api_key, base_url=base_url, timeout=120.0)
-        auth_headers = resolve_extra_headers(config, getattr(self, "_task_session_id", None) or "")
+        # 超时口径与主对话一致（chat_worker 600s/connect 60s）：
+        # 子智能体任务通常更长（读大文件、跑命令、长工具链），120s 读超时会让
+        # 正常的慢响应（长思考 / 首 token 慢）直接判失败。真死锁由 stall 看门狗
+        # 的 IN_FLIGHT_MAX_SECONDS(1800s) 兜底，不靠读超时兜。
+        import httpx
 
-        def create_stream():
-            return transport.create_stream(
+        # perf(net): per-task 复用 client——此前每次 API 调用新建 OpenAI client
+        # （免 key 路径还新建 httpx.Client+transport）= N 轮工具循环 N 次
+        # TCP+TLS 握手（远端 https ~100-300ms/轮，10 轮 ≈ 1-3s 纯握手）。
+        # llm_config 任务内恒定（仅 __init__/run() 防御两处写入），缓存安全；
+        # 任务结束由 run() finally 在本 worker 线程内 close（对齐 chat_worker
+        # _close_http_client 惯例：client 留给主线程 gc 析构会卡主线程 695ms）
+        if self._api_client is None:
+            self._api_client = build_openai_client(
+                api_key=api_key,
+                base_url=base_url,
+                timeout=httpx.Timeout(600.0, connect=60.0),
+            )
+        client = self._api_client
+        # 会话标识缺失时以 task_id 兜底：OpenCode Zen/Go 网关对无 x-opencode-session
+        # 的请求直接 400 MissingSessionID，而派发方（斜杠命令/第三方插件经
+        # subagent.run 能力）不保证传 session_id；任务 id 在同一任务内稳定，满足
+        # 网关的路由要求。
+        auth_headers = resolve_extra_headers(config, _request_session_id(self, self.task_id))
+
+        def create_and_consume():
+            """建流 + 消费流一体：SSE 读超时/断流发生在迭代期，只包住建流等于没重试。"""
+            stream = transport.create_stream(
                 config,
-                messages,
+                materialized,
                 tools=tools,
                 auth_headers=auth_headers or None,
-                api_messages=api_messages,
+                api_messages=materialized,
                 client=client,
                 cap_max_tokens=lambda m, v: self._cap_max_output_tokens(m, v, config),
             )
+            try:
+                return self._aggregate_events(stream)
+            finally:
+                # 重试会重建连接，旧流必须显式关闭，否则泄漏 socket
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
 
-        events = create_api_call_with_retry(
+        return create_api_call_with_retry(
             client,
-            create_stream,
+            create_and_consume,
+            max_retries=_SUBAGENT_API_MAX_RETRIES,
+            retry_delay=5.0,
             cancel_check=lambda: self._is_cancelled,
+            on_retry=self._notify_api_retry,
         )
-        return self._aggregate_events(events)
+
+    def _notify_api_retry(self, err: Exception, attempt: int, max_retries: int, wait_time: float) -> None:
+        """重试状态上报：进任务日志 + 推面板行，避免重试期面板只有计时器在动。"""
+        msg = f"模型请求失败（{type(err).__name__}），第 {attempt}/{max_retries} 次重试，{wait_time:.0f}s 后继续"
+        self._add_log("progress", msg)
+        try:
+            self.retry_status.emit(self.task_id, msg)
+        except Exception as e:  # noqa: BLE001 - 信号失败不得影响重试
+            logger.warning(f"[SubAgentWorker] 重试状态上报失败: {e}")
 
     def _aggregate_events(self, events) -> tuple:
         """StreamEvent 流 → (content, tool_calls, reasoning)（协议无关聚合）。
@@ -1307,6 +1693,7 @@ class SubAgentExecutor(QThread):
         # 4. 只做绝对上限保护（避免明显错误的极值）
         return min(requested_int, absolute_limit)
 
+    @_in_flight
     def _execute_tools(self, tool_calls: List[Dict]) -> tuple:
         """执行工具调用
 
@@ -1316,16 +1703,29 @@ class SubAgentExecutor(QThread):
           应在所有 tool_results 被 extend 之后再 extend，避免插入 assistant(tool_calls)
           和 tool 消息之间导致 API 2013 错误
 
-        同步执行所有 tool_executor.execute()，并在末尾消费 backend 的 hook 队列：
-        - _pre_tool_message_queue → PreToolUse 消息（role="user"）
-        - _hook_message_queue    → PostToolUse 消息（role="user"）
+        同步工具 hook 写入本次调用的 hook_messages，不消费主会话队列。
         """
         if not tool_calls or not self.tool_executor:
             return [], []
 
         tool_results = []
         hook_messages = []
+        from app.tools.registry import ToolRegistry
+
         for tc in tool_calls:
+            if not self._wait_if_paused():
+                tool_results.append({"role": "tool", "tool_call_id": tc["id"], "content": "任务已停止，工具未执行"})
+                continue
+            resolved = ToolRegistry.get_instance().resolve_forwarded_call(tc)
+            if resolved is not tc:
+                wrapper = tc["function"]["name"]
+                outer = tc["function"]["arguments"]
+                outer = json.loads(outer) if isinstance(outer, str) else outer
+                policy = self._check_ui_tool_permission(wrapper, outer)
+                if policy == "deny" or (policy == "ask" and not self._ask_permission(wrapper, outer)):
+                    tool_results.append({"role": "tool", "tool_call_id": tc["id"], "content": "工具中转权限被拒绝"})
+                    continue
+                tc = resolved
             tool_name = tc["function"]["name"]
             arguments = tc["function"]["arguments"]
 
@@ -1364,21 +1764,12 @@ class SubAgentExecutor(QThread):
             # 沙箱关闭（默认）时 sandbox_check_tool 早返回 ALLOW → 零行为变化。
             _sandbox_verdict = None
             try:
-                from pathlib import Path
+                from app.tools.sandbox import executor_sandbox_verdict
 
-                from app.tools.sandbox import sandbox_check_tool
-
-                _wd = None
-                if self.tool_executor and hasattr(self.tool_executor, "get_workdir"):
-                    _wd = self.tool_executor.get_workdir()
-                # 显式传 workdir：避免 _current_workdir() 读全局单例导致多窗口串味
-                _sandbox_verdict = sandbox_check_tool(
-                    tool_name,
-                    dict(arguments or {}),
-                    workdir=Path(_wd) if _wd else None,
-                )
-            except Exception as e:  # noqa: BLE001 - 安全增强不可阻断正常使用（fail-open）
-                logger.warning(f"[SubAgent] 沙箱检查失败放行: {e}")
+                _sandbox_verdict = executor_sandbox_verdict(self.tool_executor, tool_name, arguments)
+            except Exception as e:  # noqa: BLE001
+                _sandbox_verdict = "deny"
+                logger.warning(f"[SubAgent] 沙箱检查失败，已拒绝工具 {tool_name}: {e}")
             if _sandbox_verdict in ("deny", "confirm"):
                 logger.info(f"[SubAgent] tool={tool_name} 被沙箱拦截（{_sandbox_verdict}），跳过执行")
 
@@ -1415,22 +1806,31 @@ class SubAgentExecutor(QThread):
                         False,
                         error=(
                             f"工具 {tool_name} 被安全中心拦截（沙箱判定：{_sandbox_verdict}）。"
-                            "子智能体无法弹审批窗，请改为让主对话代为执行此操作，"
+                            "子代理无法弹审批窗，请改为让主对话代为执行此操作，"
                             "或改用不触碰沙箱边界的替代方案。"
                         ),
                     )
                 else:
                     result = ToolResult(False, error=f"工具 {tool_name} 已被禁用或拒绝")
             else:
-                # tool_executor.execute() 内部已同步触发 PreToolUse 和 PostToolUse，
-                # 消息分别进 backend 的 _pre_tool_message_queue / _hook_message_queue
-                # 传入 hook_context 覆盖默认角色，防止 subagent 工具调用误用 primary 角色
+                if not self._wait_if_paused():
+                    tool_results.append(
+                        {"role": "tool", "tool_call_id": tool_call_id, "content": "任务已停止，工具未执行"}
+                    )
+                    continue
+                if getattr(self, "thread_cwd", None) is not None and hasattr(self.tool_executor, "get_workdir"):
+                    if str(self.tool_executor.get_workdir() or "") != self.thread_cwd:
+                        raise RuntimeError("子线程工作目录已切换，工具执行已停止")
+                # 工具结果与本次工具 hook 分开收集，不读父会话收件箱。
                 result = self.tool_executor.execute(
                     tool_name,
                     arguments,
+                    hook_messages=hook_messages,
                     hook_context={
+                        "parent_messenger": self.send_parent,
                         "current_role": "subagent",
                         "is_subagent_call": True,
+                        "agent_name": self.agent_name,
                     },
                 )
             result_content = str(result) if result else ""
@@ -1440,11 +1840,6 @@ class SubAgentExecutor(QThread):
             self._add_log("tool_result", tool_name, {"result": result_content, "success": success})
             # [T4-3] 已删除 `QCoreApplication.processEvents()`：子线程无 Qt 事件
             # 循环，该调用是纯空转。勿回加。
-
-            # 消费 PreToolUse 队列（role="user" 消息），放入 hook_messages 而非 tool_results
-            pretool_msgs = self._drain_pretool_queue()
-            if pretool_msgs:
-                hook_messages.extend(pretool_msgs)
 
             raw_result = {
                 "role": "tool",
@@ -1461,14 +1856,7 @@ class SubAgentExecutor(QThread):
             # 不再发起下一轮 API 调用，直接拿已产出的文本收工。
             if getattr(result, "end_turn", False):
                 self._end_turn_requested = True
-            # 用 to_api_message 标准化：仅保留 role/tool_call_id/name/content，避免非标字段混淆API
-            serialized = self._serialize_for_api([raw_result]).messages
-            tool_results.append(serialized[0] if serialized else raw_result)
-
-            # 消费 PostToolUse 队列（role="user" 消息），放入 hook_messages 而非 tool_results
-            posttool_msgs = self._drain_posttool_queue()
-            if posttool_msgs:
-                hook_messages.extend(posttool_msgs)
+            tool_results.append(raw_result)
 
         return tool_results, hook_messages
 
@@ -1488,7 +1876,13 @@ class SubAgentExecutor(QThread):
         """
         from app.tools.registry import ToolRegistry
 
-        if tool_name in ToolRegistry.get_instance().team_only_tools():
+        registry = ToolRegistry.get_instance()
+        from app.tools.tool_name_mapper import ToolNameMapper
+
+        definition = registry.get(ToolNameMapper.to_native(tool_name))
+        if definition and definition.group in {"子代理", "子智能体"}:
+            return "deny"
+        if tool_name in registry.team_only_tools():
             return "allow"
         check_name = tool_name
         if tool_name.startswith("mcp__"):
@@ -1520,7 +1914,8 @@ class SubAgentExecutor(QThread):
             return resolve_tool_off_policy(check_name, controller, policies, behavior)
 
         # ★ T28：UI 显式开启（用户调整过该工具）→ UI 为准，放行（覆盖模板 deny）
-        if controller is not None and controller.is_user_modified(check_name):
+        # 本地同名工具的显式开启不能代替 MCP 工具的角色授权。
+        if controller is not None and check_name == tool_name and controller.is_user_modified(check_name):
             return "allow"
 
         # 未调整（默认开启）→ 模板 PermissionResolver（模板 deny 执行层拦截）
@@ -1542,6 +1937,8 @@ class SubAgentExecutor(QThread):
                     check_result = resolver.resolve(tool_name, arg)
                 else:
                     check_result = resolver.resolve(tool_name)
+                if check_result == "ask" and tool_name.startswith("mcp__"):
+                    return "ask"
                 if check_result == "deny":
                     return "deny"
         except Exception as e:
@@ -1571,47 +1968,34 @@ class SubAgentExecutor(QThread):
         self._permission_answered = True
         self._permission_event.set()
 
-    def _drain_pretool_queue(self) -> List[Dict[str, Any]]:
-        """仅消费 backend 的 _pre_tool_message_queue（PreToolUse 消息）"""
-        msgs: List[Dict[str, Any]] = []
-        try:
-            backend = getattr(self.tool_executor, "_backend", None) if self.tool_executor else None
-            if not backend:
-                return msgs
-            q = getattr(backend, "_pre_tool_message_queue", None)
-            if q is None:
-                return msgs
-            while True:
-                try:
-                    msgs.append(q.get_nowait())
-                except Exception:
-                    break
-        except Exception as e:
-            logger.debug(f"[SubAgent] drain pretool queue failed: {e}")
-        return msgs
 
-    def _drain_posttool_queue(self) -> List[Dict[str, Any]]:
-        """仅消费 backend 的 _hook_message_queue（PostToolUse 消息）"""
-        msgs: List[Dict[str, Any]] = []
-        try:
-            backend = getattr(self.tool_executor, "_backend", None) if self.tool_executor else None
-            if not backend:
-                return msgs
-            q = getattr(backend, "_hook_message_queue", None)
-            if q is None:
-                return msgs
-            while True:
-                try:
-                    msgs.append(q.get_nowait())
-                except Exception:
-                    break
-            # PluginChanged 净零合并：连续开关插件（中间无消费）时整批不注入
-            try:
-                from app.core.hooks.hook_manager import filter_net_zero_plugin_messages
+class ExternalSubAgentExecutor(SubAgentExecutor):
+    """插件实现 execute_turn；宿主负责线程、检查点、收件箱与终态通知。"""
 
-                msgs = filter_net_zero_plugin_messages(msgs)
-            except Exception as e:
-                logger.debug(f"[SubAgent] 净零合并判定跳过: {e}")
-        except Exception as e:
-            logger.debug(f"[SubAgent] drain posttool queue failed: {e}")
-        return msgs
+    def __init__(self, *, executor_spec: dict, **kwargs):
+        super().__init__(**kwargs)
+        self.executor_spec = executor_spec
+
+    @property
+    def cancelled(self) -> bool:
+        """适配器等待外部进程期间可据此发送取消请求并回收资源。"""
+        return self._is_cancelled
+
+    def execute_turn(self, messages: List[Dict], model: str) -> str:
+        """在工作线程执行外部对话，返回最终文本，协议失败时抛出异常。"""
+        raise NotImplementedError
+
+    def _execute_agent_loop(self, messages: List[Dict], tools: List[Dict], llm_config: Dict) -> str:
+        if not self._wait_if_paused():
+            return ""
+        history = messages.copy()
+        if self.thread_store is not None:
+            self.thread_store.checkpoint(self.task_id, history)
+            self._consume_thread_input(history)
+        with self._in_flight_phase():
+            result = self.execute_turn(history, llm_config.get("model") or "")
+        if not isinstance(result, str):
+            raise TypeError("外部执行器须返回文本")
+        if self.thread_store is not None and not self.cancelled:
+            self.thread_store.checkpoint(self.task_id, [*history, {"role": "assistant", "content": result}])
+        return result

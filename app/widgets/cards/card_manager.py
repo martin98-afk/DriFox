@@ -23,6 +23,49 @@ from typing import Any, Callable, Dict, List, Optional
 from loguru import logger
 
 
+def _animate_card_popup(widget) -> None:
+    """浮动卡弹入过渡：淡入（ENTER_MS / EASE_ENTER），消灭「凭空弹出」。
+
+    仅在「从隐藏到可见」时调用（show_card 已可见路径早退，天然幂等）。
+    动画结束摘除 opacity effect，不给卡留常驻离屏合成开销（I4 同则）。
+    预置 opacity=0 后再 fade：fade_widget 复用现有 effect 的实测值起步，
+    不预置则 current=1.0、差值为 0，retarget 直接置终值无动画。
+    """
+    try:
+        from PySide6.QtWidgets import QGraphicsOpacityEffect
+
+        from app.utils.design_tokens import Animations
+        from app.utils.motion import fade_widget
+
+        effect = QGraphicsOpacityEffect(widget)
+        effect.setOpacity(0.0)
+        widget.setGraphicsEffect(effect)
+        widget._fade_effect = effect  # 预置给 fade_widget 复用（含动画对象）
+
+        def _cleanup() -> None:
+            try:
+                widget.setGraphicsEffect(None)
+            except RuntimeError:
+                pass  # C++ 对象已销毁（动画期内卡被关/卸载）
+            # effect 已随 setGraphicsEffect(None) 销毁：引用与动画对象一并失效，
+            # 残留会让下一次弹出复用 target 已死的动画（整卡透明，见 fade_widget）。
+            anim = getattr(widget, "_fade_anim", None)
+            if anim is not None:
+                try:
+                    anim.deleteLater()
+                except RuntimeError:
+                    pass
+            widget._fade_effect = None
+            widget._fade_anim = None
+
+        fade_widget(widget, 1.0, duration=Animations.ENTER_MS, curve=Animations.EASE_ENTER,
+                    on_finished=_cleanup)
+    except RuntimeError:
+        raise
+    except Exception as e:  # noqa: BLE001 — 过渡失败不影响弹出本身
+        logger.debug(f"[CardManager] 弹出过渡跳过: {e}")
+
+
 class ContainerType(Enum):
     """卡片容器类型（全项目唯一权威定义）
 
@@ -385,6 +428,7 @@ class CardManager:
                 return
             for cb in win_data["shown_callbacks"].get(card_id, []):
                 cb(card_id)
+            self._publish_card_visibility(card_id, window_id, True)
             return
 
         # ── Question 最高优先级：如果 question 已显示，其他非 question 卡片不能打断 ──
@@ -457,6 +501,9 @@ class CardManager:
                     card_widget.setVisible(True)
             else:
                 card_widget.setVisible(True)
+            # [A2] 弹出过渡：仅覆盖层/补全弹出路径（本分支），dock 停靠分支
+            # （上方早退）是侧栏嵌入形态、不做弹出动画。已可见卡早退不重放。
+            _animate_card_popup(card_widget)
         except RuntimeError:
             # 竞态条件：检测后 widget 被删除了
             self._check_and_remove_deleted_card(window_id, card_id, container_type, card_widget)
@@ -728,6 +775,8 @@ class CardManager:
                 if card_id in win_data["hidden_callbacks"]:
                     for cb in win_data["hidden_callbacks"][card_id]:
                         cb(card_id)
+                if container_type in DOCK_CONTAINER_TYPES:
+                    self._publish_card_visibility(card_id, window_id, False)
 
     def is_card_visible(self, card_id: str, window_id: str) -> bool:
         if window_id not in self._window_data:
@@ -924,24 +973,23 @@ class CardManager:
         if len(widgets) < 2:
             return
         try:
-            container = widgets[0].parentWidget()
-            layout = container.layout() if container is not None else None
-            if layout is None:
-                return
-            indices = [
-                i
-                for i in range(layout.count())
-                if layout.itemAt(i) is not None and layout.itemAt(i).widget() in widgets
-            ]
-            if len(indices) < 2:
-                return
-            base = min(indices)
-            if [layout.itemAt(i).widget() for i in sorted(indices)] == widgets:
-                return
-            for w in widgets:
-                layout.removeWidget(w)
-            for idx, w in enumerate(widgets):
-                layout.insertWidget(base + idx, w)
+            # 同一逻辑层可以分布在输入框托盘和底部停靠区，只在各自的布局中排序。
+            groups = {}
+            for widget in widgets:
+                groups.setdefault(widget.parentWidget(), []).append(widget)
+            for parent, group in groups.items():
+                if parent is None or len(group) < 2:
+                    continue
+                layout = parent.layout()
+                if layout is None:
+                    continue
+                positions = [layout.indexOf(w) for w in group]
+                if min(positions) < 0 or positions == sorted(positions):
+                    continue
+                for widget in group:
+                    layout.removeWidget(widget)
+                for index, widget in zip(sorted(positions), group):
+                    layout.insertWidget(index, widget)
         except (RuntimeError, AttributeError, TypeError):
             pass
 

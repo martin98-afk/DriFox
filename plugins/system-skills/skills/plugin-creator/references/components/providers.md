@@ -94,7 +94,6 @@ def register(registry):
 ### 参考
 
 - 完整开发指南：`plugins/system-providers/providers/README.md`
-- 注册表实现：`app/plugins/registries/provider_registry.py`
-- 测试：`python -m pytest tests/core/test_provider_registry.py -v`
+- 注册表：`app.plugins.registries.provider_registry`（可 import）
 
 ---

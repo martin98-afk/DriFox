@@ -4,8 +4,6 @@
 行为契约
 --------
 - 主程序通过 CardManager 显隐本卡片；队列空时主程序 hide_card；
-- 视觉：卡片自绘表面（底色 + 1px 中性边框 + 圆角），页眉条独立底色，
-  条目区用「序号 + 文本 + 三个图标按钮」紧凑单行；
 - 每条排队消息一行：「插入」「编辑」「删除」三个图标按钮；
 - 「插入」→ insertRequested(msg_id)：立即注入当前对话流（不停 worker）；
 - 「编辑」→ 行内编辑，回车/失焦保存 emit editRequested(msg_id, new_text)，Esc 取消；
@@ -14,33 +12,24 @@
 - 高度精确跟随内容：提供 heightForWidth + heightChanged（见下方"高度契约"）；
 - 无 TTL（区别于 UndoDeleteCard）。
 
-设计说明（2026-09-12 视觉重做）
-旧版用 ``REALTIME_BG`` 作底 + 1px 饱和蓝（``REALTIME_BORDER`` #2563eb）做全宽
-行分隔线。在浅色主题下 ``realtime_bg`` 与对话区底色几乎同色（lumia: #f5f5f5 vs
-#ffffff），卡片没有任何可见边界，整块区域只剩两根高饱和蓝线 —— 实测像素对比度
-2.47，是画面里最抢眼的元素，于是观感就是"一堆悬浮的文字 + 两根蓝线"。
-
-重做后：
-1. 卡片自绘表面（``CARD_BG`` + ``BORDER`` + 圆角），与对话区形成明确边界；
-2. 页眉独立底色（``CARD_BG_DIM``）+ 下边框，建立"卡片起止"认知；
-3. 去掉饱和蓝分隔线，改用序号列 + 行 hover 底色表达条目结构；
-4. 层级重排：标题 13px/600 → 计数 pill → hint 降为 11px 次要色；
-   条目文本 14px 常规字重（旧版 15px bold，比标题还重）。
+托盘负责底色和圆角，队列只绘制标题、消息与操作。
 """
 
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QSize, Signal
 from PySide6.QtWidgets import (
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
-from app.utils.design_tokens import Colors, font_size_css
+from app.utils.design_tokens import Colors, font_size_css, get_unified_scrollbar_style
 from app.utils.utils import get_font_family_css, get_icon
 from app.widgets.cards.card_container import CardContainer
 from app.widgets.elided_label import _ElidedLabel
@@ -59,7 +48,7 @@ class QueueMessageCard(QWidget):
     """排队消息卡片（页眉 + 多条排队消息）"""
 
     # ── 视觉常量（改版集中处，便于与 UndoDeleteCard 保持同族）──
-    RADIUS = 10  # 卡片圆角
+    MAX_VISIBLE_ROWS = 4
     HEADER_H = 34  # 页眉行高
     ROW_H = 32  # 条目行高
     BTN_SIZE = 24  # 图标按钮边长
@@ -96,24 +85,9 @@ class QueueMessageCard(QWidget):
     def refresh_style(self):
         """刷新样式（主题切换 / 字号变更时调用）"""
         Colors.refresh()
-        # 卡片表面：自绘底色 + 中性边框 + 圆角（旧版靠 REALTIME_BG，浅色主题下不可见）
-        self.setStyleSheet(f"""
-            QueueMessageCard {{
-                background-color: {Colors.CARD_BG.format(alpha=250)};
-                border: 1px solid {Colors.BORDER};
-                border-radius: {self.RADIUS}px;
-            }}
-        """)
-        self._icon_label.setPixmap(get_icon("todo").pixmap(16, 16))
-        # 页眉：浅色分区条 + 下边框，建立"卡片起止"认知
-        self._header.setStyleSheet(f"""
-            QWidget#queueHeader {{
-                background: {Colors.CARD_BG_DIM};
-                border-bottom: 1px solid {Colors.BORDER};
-                border-top-left-radius: {self.RADIUS - 1}px;
-                border-top-right-radius: {self.RADIUS - 1}px;
-            }}
-        """)
+        self.setStyleSheet("QueueMessageCard { background: transparent; border: none; }")
+        self._icon_label.setPixmap(get_icon("todo").pixmap(14, 14))
+        self._scroll.verticalScrollBar().setStyleSheet(get_unified_scrollbar_style(4))
         self._title_label.setStyleSheet(f"""
             QLabel {{
                 color: {Colors.TEXT_PRIMARY};
@@ -122,15 +96,12 @@ class QueueMessageCard(QWidget):
                 background: transparent;
             }}
         """)
-        # 计数 pill：主题色底 + 描边，替代旧版与标题同色的 "· 2 条"
+        # 数量与自动发送提示都使用次要文字色。
         self._count_label.setStyleSheet(f"""
             QLabel#queueCount {{
-                color: {Colors.TAG_ACCENT_TEXT};
+                color: {Colors.TEXT_SECONDARY};
                 {get_font_family_css()} {font_size_css(11)};
-                background: {Colors.REALTIME_TAG_BG};
-                border: 1px solid {Colors.REALTIME_TAG_BORDER};
-                border-radius: 8px;
-                padding: 1px 6px;
+                background: transparent;
             }}
         """)
         # hint 降级：11px 次要色（旧版 13px 与标题同色，主次不分）
@@ -174,7 +145,7 @@ class QueueMessageCard(QWidget):
                 label.setStyleSheet(f"""
                     QLabel#queueRowText {{
                         color: {Colors.TEXT_PRIMARY};
-                        {get_font_family_css()} {font_size_css(14)};
+                        {get_font_family_css()} {font_size_css(13)};
                         background: transparent;
                     }}
                 """)
@@ -185,7 +156,7 @@ class QueueMessageCard(QWidget):
                     border: 1px solid {Colors.TAG_ACCENT};
                     border-radius: 6px;
                     padding: 3px 8px;
-                    {get_font_family_css()} {font_size_css(14)};
+                    {get_font_family_css()} {font_size_css(13)};
                     color: {Colors.TEXT_PRIMARY};
                 }}
                 QLineEdit:focus {{
@@ -232,7 +203,7 @@ class QueueMessageCard(QWidget):
 
         self._count_label = QLabel("", self._header)
         self._count_label.setObjectName("queueCount")
-        self._count_label.setFixedHeight(22)  # 胶囊独立高度，避免被页眉拉伸上下贴满
+        self._count_label.setFixedHeight(22)
         self._count_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self._count_label.setVisible(False)
         header_layout.addWidget(self._count_label)
@@ -250,7 +221,16 @@ class QueueMessageCard(QWidget):
         self._list_layout = QVBoxLayout(self._list_container)
         self._list_layout.setContentsMargins(6, 4, 6, 6)
         self._list_layout.setSpacing(1)
-        root.addWidget(self._list_container)
+        self._scroll = QScrollArea(self)
+        self._scroll.setFrameShape(QFrame.NoFrame)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self._scroll.setWidget(self._list_container)
+        self._list_container.setAutoFillBackground(False)
+        self._scroll.viewport().setAutoFillBackground(False)
+        self._scroll.setFixedHeight(self._list_height())
+        root.addWidget(self._scroll)
 
         # 样式必须在子控件创建后应用（refresh_style 直接引用这些属性）
         self.refresh_style()
@@ -259,18 +239,11 @@ class QueueMessageCard(QWidget):
     # 高度契约（容器 follow_content 分支取高接口）
     # ───────────────────────────────────────────────────────────
 
-    def _content_height(self) -> int:
-        """按当前行数直算精确卡片高度（不读 Qt 布局缓存）
-
-        布局口径（与 _setup_ui 一致）：页眉 HEADER_H + 条目区上下 margin +
-        n 行 × ROW_H + 行间距。实测 1/2/3/5 行 = 76/109/142/208，与
-        sizeHint 收敛值一致；不读 sizeHint 是刻意的——它带布局缓存，
-        set_entries 同 tick 内是残值（实测 44 vs 真值 109）。
-        """
-        n = self._list_layout.count()
-        m = self._list_layout.contentsMargins()
-        spacing = self._list_layout.spacing() * max(0, n - 1)
-        return self.HEADER_H + m.top() + m.bottom() + n * self.ROW_H + spacing
+    def _list_height(self) -> int:
+        """短队列按内容取高；长队列在托盘内部滚动。"""
+        n = min(self.MAX_VISIBLE_ROWS, self._list_layout.count())
+        margins = self._list_layout.contentsMargins()
+        return margins.top() + margins.bottom() + n * self.ROW_H + self._list_layout.spacing() * max(0, n - 1)
 
     def hasHeightForWidth(self):
         # 与 CommandCard 同款：供容器 _follow_content_natural_h 精确取高
@@ -278,7 +251,7 @@ class QueueMessageCard(QWidget):
 
     def heightForWidth(self, w):
         """按行数返回卡片目标高度（容器 follow_content 分支的直接输入）"""
-        return self._content_height()
+        return self.HEADER_H + self._list_height()
 
     # ───────────────────────────────────────────────────────────
     # 对外 API
@@ -319,11 +292,12 @@ class QueueMessageCard(QWidget):
         for row in by_id.values():
             row.deleteLater()
 
-        # 计数 pill：仅多条目时显示（单条时 "1 条" 属冗余信息）
+        # 队列数量：仅多条目时显示（单条时 "1 条" 属冗余信息）
         self._count_label.setText(f"{len(entries)} 条" if len(entries) > 1 else "")
         self._count_label.setVisible(len(entries) > 1)
         # 布局缓存失效，再主动通知容器重算：容器读 heightForWidth（按行数直算），
         # 不读 sizeHint 缓存，故本 tick 内 emit 也拿到正确新高度。
+        self._scroll.setFixedHeight(self._list_height())
         self.updateGeometry()
         self.adjustSize()
         self.heightChanged.emit()

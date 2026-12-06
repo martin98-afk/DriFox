@@ -70,8 +70,9 @@ def test_append_text_skips_immediate_when_disabled(qapp):
     """append_text(immediate_render=False)：自然边界处不派 immediate 全量渲染。"""
     from app.widgets.message_card import MessageCard
 
-    card = MessageCard.__new__(MessageCard)
+    card = MessageCard(role="assistant")
     viewer = MagicMock()
+    viewer._fence_text_streaming = False
     viewer._has_reached_clean_boundary.return_value = True
     viewer._think_text_streaming_started = False
     viewer._tag_text_streaming = False
@@ -96,8 +97,9 @@ def test_append_text_immediate_by_default(qapp):
     """append_text 默认仍在自然边界处派发 immediate 全量渲染（行为不变）。"""
     from app.widgets.message_card import MessageCard
 
-    card = MessageCard.__new__(MessageCard)
+    card = MessageCard(role="assistant")
     viewer = MagicMock()
+    viewer._fence_text_streaming = False
     viewer._has_reached_clean_boundary.return_value = True
     viewer._think_text_streaming_started = False
     viewer._tag_text_streaming = False

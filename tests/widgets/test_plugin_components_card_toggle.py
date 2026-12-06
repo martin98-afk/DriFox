@@ -36,6 +36,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from app.plugins.component_items import ComponentItem  # noqa: E402
 from app.widgets.cards.settings.plugin_components_card import (  # noqa: E402
+    _SIDE_EFFECT_ONLY_TEXT,
+    _SIDE_EFFECT_ONLY_TIP,
     ComponentRow,
     PluginComponentsCard,
     PluginSectionWidget,
@@ -94,7 +96,7 @@ def env(monkeypatch, qapp):
     monkeypatch.setattr("app.core.services.plugin_host_service.PluginHostService.get_instance", staticmethod(lambda: fake_host))
 
     monkeypatch.setattr(
-        "app.widgets.cards.settings.plugin_components_card.estimate_component_tokens", lambda p, c: (10, 2)
+        "app.widgets.cards.settings.plugin_components_card.estimate_component_tokens", lambda p, c: (10, 2, 2)
     )
 
     card = PluginComponentsCard(components=("tools",))
@@ -245,3 +247,60 @@ class TestEmptyStateHint:
             assert self._empty_text(row) == ["该组件没有可单独配置的细项"]
         finally:
             row.deleteLater()
+
+
+class TestSideEffectOnlyRow:
+    """零工具插件（node-runtime / python-runtime）不提供整类开关
+
+    这类插件的 tools/ 不注册可调用工具，register() 只在加载期注入 PATH。
+    开关留着会被误关，连带把注入关掉。
+    """
+
+    def test_row_hides_switch_and_swap_text(self, qapp):
+        row = ComponentRow("tools", True)
+        try:
+            row.set_tokens(0, 0)
+            row.set_side_effect_only(True)
+            assert not row.switch.isVisible() or row.switch.isHidden()
+            assert row._expand_btn.isHidden()
+            assert row._token_label.text() == _SIDE_EFFECT_ONLY_TEXT
+            assert row._token_label.toolTip() == _SIDE_EFFECT_ONLY_TIP
+        finally:
+            row.deleteLater()
+
+    def test_row_restores_switch_and_tokens(self, qapp):
+        row = ComponentRow("tools", True)
+        try:
+            row.set_tokens(120, 3)
+            row.set_side_effect_only(True)
+            row.set_side_effect_only(False)
+            assert not row.switch.isHidden()
+            assert not row._expand_btn.isHidden()
+            assert row._token_label.text() == "3 项 · ≈120 tokens"
+            assert row._token_label.toolTip() == ""
+        finally:
+            row.deleteLater()
+
+    def test_apply_state_marks_zero_tool_plugin(self, env, monkeypatch, qapp):
+        card, _state, pm = env
+        monkeypatch.setattr(
+            "app.widgets.cards.settings.plugin_components_card.estimate_component_tokens", lambda p, c: (0, 0, 0)
+        )
+        section = card._pool[_PLUGIN]
+        card._apply_state(section, (_PLUGIN, True, "", [_COMP]), None, pm)
+        row = _row(card)
+        assert row._side_effect_only is True
+        assert row.switch.isHidden()
+
+    def test_disabled_component_keeps_switch(self, env, monkeypatch, qapp):
+        """组件本身被关掉时枚举必然为空，但仍要留开关让用户能打开"""
+        card, state, pm = env
+        state["component_enabled"] = False
+        monkeypatch.setattr(
+            "app.widgets.cards.settings.plugin_components_card.estimate_component_tokens", lambda p, c: (0, 0, 0)
+        )
+        section = card._pool[_PLUGIN]
+        card._apply_state(section, (_PLUGIN, True, "", [_COMP]), None, pm)
+        row = _row(card)
+        assert row._side_effect_only is False
+        assert not row.switch.isHidden()

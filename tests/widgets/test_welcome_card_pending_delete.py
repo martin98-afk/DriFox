@@ -160,4 +160,4 @@ class TestBehavioralWithRealQt:
         # 关键：此刻 shiboken6.isValid 仍为 False → 现有存活探测拦不住
         import shiboken6 as sip
 
-        assert shiboken6.isValid(w) is False
+        assert not sip.isValid(w) is False

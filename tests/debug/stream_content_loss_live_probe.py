@@ -34,7 +34,7 @@ from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
-_app = QApplication.instance() or QApplication(sys.argv)
+_app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
 # 探针参数（可 env 覆盖，便于扫参数找触发窗口）
 FEED_INTERVAL_MS = int(os.environ.get("PROBE_INTERVAL_MS", "30"))

@@ -26,7 +26,19 @@ LOG_FORMAT = "{time:YYYY-MM-DD HH:mm:ss} | {level} | {message}"
 # 排查场景见各条目注释；后续增删子系统只需调整本表。
 LOG_ROUTES: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
     # 平台消息收发（QQ/微信/钉钉等网关）
-    ("gateway.log", ("app.gateway", "app.core.services.gateway_service"), ()),
+    # drifox_rt_gateways：插件网关组件模块名（runtime_component_loader 拼成
+    # drifox_rt_<comp_dir>_<plugin>_<stem>，下划线分段）。不纳入此路由时，
+    # 飞书/微信等插件内的连接与消息日志只落 all.log，排查时误判"平台没启动"。
+    (
+        "gateway.log",
+        (
+            "app.gateway",
+            "app.core.services.gateway_access",
+            "system_im_",
+            "drifox_rt_gateways_",
+        ),
+        (),
+    ),
     # MCP 连接与工具调用
     ("mcp.log", ("app.tools.mcp_tools",), ()),
     # 语言服务（LSP）
@@ -47,8 +59,25 @@ LOG_ROUTES: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
         ),
         ("app.tools.mcp_tools",),
     ),
-    # 插件加载/热更/插件宿主/系统插件代码
-    ("plugins.log", ("app.plugins", "app.core.services.plugin_host_service", "plugins"), ()),
+    # 插件加载/热更/插件宿主/系统插件代码 + 用户插件的运行时模块
+    # 后两个前缀是用户插件被 import 后的真实模块名（loader 拼的）：
+    #   _plugin_tool_<插件>_<文件>        ← plugin_tool_loader
+    #   drifox_rt_<组件>_<插件>_<文件>    ← runtime_component_loader（ui/gateways/...）
+    # 不纳入时插件自身日志只会落 all.log，与宿主其他模块混在一起，开发时无法定位。
+    (
+        "plugins.log",
+        (
+            "app.plugins",
+            "app.core.services.plugin_host_service",
+            "plugins",
+            "_plugin_tool_",
+            "drifox_rt_",
+            # plugin.log 能力产出的记录：name 形如 plugin.<插件名>
+            # 用字面前缀（尾下划线规则不适用点号分隔，故直接给完整段）
+            "plugin",
+        ),
+        (),
+    ),
     # UI 组件与窗口
     (
         "ui.log",
@@ -93,8 +122,17 @@ def _match_prefix(name: str, prefixes: tuple[str, ...]) -> bool:
     """按路径段匹配模块名前缀：精确相等，或以 ``prefix + "."`` 开头。
 
     避免子串误匹配（如 ``app.core.services.gateway_service`` 不应命中 ``app.core.gateway``）。
+
+    例外：以 ``_`` 结尾的前缀视为字面前缀（用于插件运行时模块名，如
+    ``drifox_rt_gateways_``——插件模块名用下划线拼接，点号分段匹配不到）。
+    显式书写尾下划线，避免 ``app.gateway`` 误吞 ``app.gateway_x``。
     """
-    return any(name == p or name.startswith(p + ".") for p in prefixes)
+    return any(
+        name == p
+        or name.startswith(p + ".")
+        or (p.endswith("_") and name.startswith(p))
+        for p in prefixes
+    )
 
 
 def make_module_filter(include: tuple[str, ...], exclude: tuple[str, ...] = ()) -> Callable[[Any], bool]:
@@ -192,6 +230,36 @@ def _resolve_sink_level() -> str:
     return "INFO" if getattr(sys, "frozen", False) else "DEBUG"
 
 
+def _memoize_exception_formatter_lib_dirs() -> None:
+    """记忆化 loguru 的 ExceptionFormatter._get_lib_dirs（每个 sink 调一次）。
+
+    loguru 每个 sink 建一个 ExceptionFormatter（``_logger.py:986``），其
+    ``__init__`` 调 ``_get_lib_dirs()``（``_better_exceptions.py:170``），
+    内部对 ``sysconfig.get_scheme_names()`` × 4 种 path 名做全量展开——本机实测
+    单次 ~2.6ms，11 个 sink 合计 ~28ms 纯浪费（结果只取决于进程启动时的
+    sys.path，运行期不变）。
+
+    只在本模块内打补丁，不修改第三方包（升级 loguru 不受影响，补丁失效时
+    只是退回原开销）。幂等。
+    """
+    try:
+        from loguru._better_exceptions import ExceptionFormatter
+    except Exception:  # noqa: BLE001 - 补丁失败只是不回本，不影响日志功能
+        return
+    original = ExceptionFormatter._get_lib_dirs
+    if getattr(original, "_drifox_memoized", False):
+        return
+    cached: list[str] = []
+
+    def _cached_lib_dirs() -> list[str]:
+        if not cached:
+            cached.extend(original())
+        return cached
+
+    _cached_lib_dirs._drifox_memoized = True  # type: ignore[attr-defined]
+    ExceptionFormatter._get_lib_dirs = staticmethod(_cached_lib_dirs)
+
+
 def setup_logging(log_dir: Path, mem_diag_enabled: bool = False) -> None:
     """配置全量日志 + 分系统日志 + 内存诊断日志。
 
@@ -204,6 +272,10 @@ def setup_logging(log_dir: Path, mem_diag_enabled: bool = False) -> None:
     既不格式化也不入队，所以降级后高频 DEBUG 调用的成本基本只剩参数拼接。
     """
     log_dir.mkdir(parents=True, exist_ok=True)
+
+    # 每个 sink 会新建 ExceptionFormatter（各自重算 sysconfig 路径展开），
+    # 记忆化后再装 sink，省 ~20ms（见 _memoize_exception_formatter_lib_dirs）。
+    _memoize_exception_formatter_lib_dirs()
 
     sink_level = _resolve_sink_level()
 
@@ -224,6 +296,7 @@ def setup_logging(log_dir: Path, mem_diag_enabled: bool = False) -> None:
     _degraded: list[str] = []
 
     def _add_sink(name: str, **kwargs: Any) -> None:
+        kwargs["diagnose"] = False  # 保留调用栈，不展开可能含凭据的局部变量。
         try:
             logger.add(**kwargs)
             return
@@ -246,10 +319,13 @@ def setup_logging(log_dir: Path, mem_diag_enabled: bool = False) -> None:
     # enqueue=True：写盘转 loguru 内部后台线程，调用线程只格式化入队。
     # 背景：主线程槽内高频 logger.info（工具结果/流式节拍）同步写 all.log，
     # DEBUG 全量 + 10MB 轮转下每条都摊文件 IO，累积成可感卡顿。
+    # retention 判定线（与分系统日志对齐 7 days）：10MB 轮转 × 7 天留存，
+    # 目录总量 ≤50MB 有界（dev 基线 13.7MB）——长跑无上限累积的最后一道。
     _add_sink(
         "all.log",
         sink=log_dir / "all.log",
         rotation="10 MB",
+        retention="7 days",
         level=sink_level,
         format=LOG_FORMAT,
         enqueue=True,
@@ -269,11 +345,14 @@ def setup_logging(log_dir: Path, mem_diag_enabled: bool = False) -> None:
         )
 
     # 单独的内存诊断日志文件
+    # retention 同 all.log：7 days 对齐分系统日志，防止长跑 mem_diag 轮转
+    # 文件无限累积（目录总量判定线 ≤50MB，dev 基线 13.7MB）
     if mem_diag_enabled:
         _add_sink(
             "mem_diag.log",
             sink=log_dir / "mem_diag.log",
             rotation="10 MB",
+            retention="7 days",
             level=sink_level,
             format=LOG_FORMAT,
             filter=lambda r: "[MEM]" in r["message"],

@@ -208,6 +208,7 @@ def test_reasoning_delta_goes_to_tool_container(monkeypatch):
     reasoning = "思考内容很长的一段。" * 60  # > _LIVE_MIN_CHARS 走尾态
     blocks = [{"type": "reasoning", "content": reasoning}]
     v = _make_viewer(monkeypatch, blocks)
+    monkeypatch.setattr(CodeWebViewer, "_v2_render_ctx", lambda self: RenderCtx(streaming=True, compact=True))
     assert v._perform_update_v2() is True
 
     v._page.js_calls.clear()
@@ -241,7 +242,7 @@ def test_tool_container_has_live_text_style():
     """
     src = __import__("pathlib").Path(__file__).resolve().parents[2] / "app" / "widgets" / "card_viewers.py"
     code = src.read_text(encoding="utf-8")
-    i = code.find("#tool-content .v2-live-text {{")
+    i = code.find("#tool-content .v2-live-text.think-compact {{")
     assert i > 0, "缺少 #tool-content .v2-live-text 样式规则"
     block = code[i : code.find("}}", i)]
     assert "pre-wrap" in block, "工具区 live 尾态必须保留换行（pre-wrap）"
@@ -376,3 +377,27 @@ def test_tail_refresh_renders_only_unsliced_tail(monkeypatch):
     tail_arg = js[js.index("_v2LiveTailHtml") :]
     assert "第一段标记内容" not in tail_arg, "已切片前缀不得进入 live 尾"
     assert "echart-" not in tail_arg, "已渲染图表不得在 live 尾重复"
+
+
+def test_tool_completion_and_live_slice_arrive_together(monkeypatch):
+    text = _long_paragraph(900)
+    blocks = [
+        {"type": "tool_streaming", "name": "read", "tool_call_id": "t1", "preview": "old"},
+        {"type": "text", "text": text},
+    ]
+    viewer = _make_viewer(monkeypatch, blocks)
+    assert viewer._perform_update_v2()
+    viewer._page.js_calls.clear()
+    blocks[0] = {
+        "type": "tool_result", "name": "read", "tool_call_id": "t1",
+        "arguments": {"file_path": "finished-result.py"}, "result": "ok",
+    }
+    blocks[1]["text"] += "\n\n next"
+    assert viewer._perform_update_v2()
+    js = _all_js(viewer)
+    assert "patchBlocks" in js and "finished-result" in js
+    assert "_v2LiveSplit(" not in js
+    viewer._page.js_calls.clear()
+    blocks[1]["text"] += "\n\n last"
+    assert viewer._perform_update_v2()
+    assert "_v2LiveSplit(" in _all_js(viewer)

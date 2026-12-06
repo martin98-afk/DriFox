@@ -28,7 +28,7 @@ from qfluentwidgets.components.widgets.info_bar import InfoBarManager
 def _cpp_alive(bar) -> bool:
     """C++ 对象存活判定（wrapper 可能是已析构的空壳）"""
     try:
-        return not shiboken6.isValid(bar)
+        return sip.isValid(bar)
     except Exception:  # noqa: BLE001
         return False
 

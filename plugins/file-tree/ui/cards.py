@@ -24,9 +24,21 @@ from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 from loguru import logger
-from PySide6.QtCore import QEvent, QItemSelectionModel, QModelIndex, QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QIcon
+from PySide6.QtCore import (
+    QEvent,
+    QItemSelectionModel,
+    QModelIndex,
+    QPoint,
+    QRectF,
+    QSize,
+    Qt,
+    QThread,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import QColor, QCursor, QFont, QIcon
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QFrame,
     QHBoxLayout,
@@ -34,25 +46,44 @@ from PySide6.QtWidgets import (
     QLabel,
     QMenu,
     QMessageBox,
+    QProxyStyle,
+    QSplitter,
     QStackedWidget,
+    QStyle,
     QVBoxLayout,
     QWidget,
 )
 from qfluentwidgets import (
     BodyLabel,
-    FluentIcon,
-    IconWidget,
     MaskDialogBase,
     ScrollArea,
     SmoothScrollDelegate,
-    StrongBodyLabel,
     TransparentPushButton,
     TransparentToolButton,
     isDarkTheme,
 )
+from qfluentwidgets import FluentIcon, FluentIconBase
+from app.plugins.sdk import caps_for
 
-from .preview import FilePreviewPage, detect_kind
+from .global_preview import GlobalPreviewDialog
+from .openwith import (
+    DEFAULT_SUFFIX,
+    icon_for_exe,
+    launch,
+    list_folder_openers,
+    list_openers,
+)
+from .quote import quote_to_input
+from .preview import (
+    FilePreviewPage,
+    QuickPreviewPanel,
+    _ElidedLabel,
+    _SplitButton,
+    _wrap_icon,
+    detect_kind,
+)
 from .scanner import _DirEntry, _TreeScanner
+from .sticky_scroll import StickyScrollOverlay
 from .tree_widget import (
     FileTreeFilterProxy,
     FileTreeModel,
@@ -60,6 +91,8 @@ from .tree_widget import (
     RenameDelegate,
 )
 from .watcher import _DirWatcher
+
+icons = caps_for("ui.icons", plugin="file-tree", surface="ui") or FluentIcon
 
 # ── 常量 ──────────────────────────────────────────────────
 
@@ -70,6 +103,14 @@ _EXPAND_WAIT_TIMEOUT_S = 3.0
 _PAGE_TREE = 0
 _PAGE_PLACEHOLDER = 1
 _PAGE_PREVIEW = 2
+
+# 系统文件管理器叫法（菜单 / 提示文案；mac 是访达）
+if os.name == "nt":
+    _FILE_MANAGER = "资源管理器"
+elif sys.platform == "darwin":
+    _FILE_MANAGER = "访达"
+else:
+    _FILE_MANAGER = "文件管理器"
 
 
 def _same_path(a: str, b: str) -> bool:
@@ -102,6 +143,12 @@ def _text_color(secondary: bool = False) -> str:
         return "rgba(255,255,255,0.55)" if secondary else "rgba(255,255,255,0.9)"
     return "rgba(0,0,0,0.45)" if secondary else "rgba(0,0,0,0.85)"
 
+
+def _file_tree_context(ctx: dict) -> dict:
+    # 工作台页可能比会话窗口长寿。仅保留绘制和目录定位用到的值，
+    # backend 只作 WorkbenchPanel 的就绪标志，不持有后端实例。
+    fields = ("colors", "is_dark", "card_bg", "font_family", "font_size", "project_root")
+    return {**{k: ctx[k] for k in fields if k in ctx}, "backend": bool(ctx.get("backend"))}
 
 def _ctx_text_color(ctx: dict, secondary: bool = False) -> str:
     colors = ctx.get("colors", {})
@@ -153,10 +200,35 @@ def _make_colors_from_context(ctx: dict) -> dict:
     }
 
 
-def _menu_icon(icon: FluentIcon, color: QColor) -> QIcon:
+class _MenuIconStyle(QProxyStyle):
+    """菜单样式代理：图标尺寸 + 禁画原生面板
+
+    1. QMenu 没有 setIconSize，只能改 PM_SmallIconSize。默认值随系统 DPI 放大
+       （150% 屏上 16→24），菜单项会被图标和行高一起撑胖。
+    2. ★ 原生 PE_PanelMenu 会先画一块**矩形底板**，QSS 的 border-radius 只裁
+       内容、裁不掉底板，四角就留方角（暗色主题下是黑角）。拦掉面板绘制后，
+       圆角完全由 QSS 背景决定，配合透明窗口四角才真透明。
+    """
+
+    def __init__(self, icon_size: int = 16):
+        super().__init__()
+        self._icon_size = int(icon_size)
+
+    def pixelMetric(self, metric, option=None, widget=None):  # noqa: N802 (Qt 命名)
+        if metric == QStyle.PM_SmallIconSize:
+            return self._icon_size
+        return super().pixelMetric(metric, option, widget)
+
+    def drawPrimitive(self, element, option, painter, widget=None):  # noqa: N802
+        if element == QStyle.PE_PanelMenu:
+            return
+        super().drawPrimitive(element, option, painter, widget)
+
+
+def _menu_icon(icon: FluentIconBase, color: QColor) -> QIcon:
     """按主题文字色给菜单图标着色（菜单项用 icon 代替 emoji）
 
-    FluentIcon 资源是 SVG，``icon(theme=..., color=...)`` 才会重新着色；
+    AppIcon 资源是 SVG，``icon(theme=..., color=...)`` 才会重新着色；
     裸 ``icon()`` 取的是固定黑/白版，在亮底或暗底菜单里会看不清。
     """
     try:
@@ -164,6 +236,50 @@ def _menu_icon(icon: FluentIcon, color: QColor) -> QIcon:
     except Exception:
         return icon.icon()
 
+_OBJC_BRIDGE = None  # (objc_lib, msg, msg1) mac ObjC 桥接缓存
+
+def _objc_bridge():
+    global _OBJC_BRIDGE
+    if _OBJC_BRIDGE is None:
+        import ctypes
+        import ctypes.util
+        lib = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
+        lib.objc_getClass.restype = ctypes.c_void_p
+        lib.sel_registerName.restype = ctypes.c_void_p
+        msg = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(
+            ("objc_msgSend", lib)
+        )
+        msg1 = ctypes.CFUNCTYPE(
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+        )(("objc_msgSend", lib))
+        _OBJC_BRIDGE = (lib, msg, msg1)
+    return _OBJC_BRIDGE
+
+def _mac_clear_window_bg(widget) -> None:
+    """mac：把菜单窗口的 NSWindow.backgroundColor 设为 clearColor
+
+    ★ WA_TranslucentBackground 只把窗口标记为非 opaque，
+    backgroundColor 照旧填充默认窗底色（浅色外观=白灰），从 QSS 圆角外的
+    四角露出来 → 白角。必须显式 clearColor。渲染层与 isOpaque 都查不出：
+    menu.grab() 四角 alpha=0、isOpaque=False，白角在合成层。
+    实测（screencapture 像素统计）：四角白色 2% → 0%。仅 darwin 生效。
+
+    ★ 时机必须在外层菜单 Show 之后（Qt 已按 popup 路径建好原生窗口）：
+    提前用 winId() 强创窗口会绕开 Qt 的 popup 管理路径，菜单关闭后
+    grab 不释放，整个界面僵死（点击无响应、不重绘）。已踩坑。
+    """
+    if sys.platform != "darwin" or QApplication.platformName() != "cocoa":
+        return
+    try:
+        import ctypes
+        lib, msg, msg1 = _objc_bridge()
+        view = ctypes.c_void_p(int(widget.winId()))
+        window = ctypes.c_void_p(msg(view, lib.sel_registerName(b"window")))
+        nscolor = ctypes.c_void_p(lib.objc_getClass(b"NSColor"))
+        clear = ctypes.c_void_p(msg(nscolor, lib.sel_registerName(b"clearColor")))
+        msg1(window, lib.sel_registerName(b"setBackgroundColor:"), clear)
+    except Exception as e:
+        logger.warning(f"[FileTree] 清除菜单窗口底色失败: {e}")
 
 # ══════════════════════════════════════════════════════════
 # 主题对话框辅助
@@ -316,12 +432,12 @@ class FileTreeCard(QWidget):
         # 浮动卡的取数链路（project_root / 主题色 / 字体等字段同构）
         # 挂到实例属性：WorkbenchPanel._page_context_incomplete 据此检测
         # 「启动早期宿主未就绪 → 拿到残缺 context」的坏页并触发重建
-        self._context = context if isinstance(context, dict) else {}
+        self._context = _file_tree_context(context) if isinstance(context, dict) and context else {}
         # 宿主上下文拉取入口（工作台页由 WorkbenchPanel._make_page_widget 注入）：
         # 构造时的 context 是快照，项目切换后 project_root 会过期，refresh_data
         # 时经此重取最新上下文。
         self._host_context_provider: Optional[Callable[[], dict]] = (
-            self._context.get("context_provider") if self._context else None
+            context.get("context_provider") if self._context else None
         )
         if not callable(self._host_context_provider):
             self._host_context_provider = None
@@ -358,8 +474,20 @@ class FileTreeCard(QWidget):
         self._pending_scroll: int = 0
         # 队首目录扫描请求发起时刻（monotonic）：超时跳过防单层拖死整队
         self._pending_expand_since: float = 0.0
+        # 外部投递预览的「待定位路径」：首次打开工作台时页刚构建、根扫描尚未
+        # 落地，此刻树里还没有该节点。记下来，根条目落地后补一次定位。
+        self._pending_reveal_path: str = ""
+        # 待定位链路已请求过扫描的目录（防 populate 失败时反复重扫 → 递归）
+        self._pending_reveal_scanned: set = set()
         # 主题签名缓存（_apply_latest_theme 产出全等时跳过全部 set，切页高频路径）
         self._theme_signature: Optional[tuple] = None
+
+        # 快捷预览（树下方面板）：按钮开关状态 + 关闭前的分隔高度
+        self._quick_preview_on = False
+        self._quick_sizes: List[int] = []
+
+        # 全局面板（遮罩式图片/文本预览）：同一时刻只留一个
+        self._global_preview: Optional[GlobalPreviewDialog] = None
 
         # 剪贴板: [(路径, 是否剪切)]
         self._clipboard: List[Tuple[str, bool]] = []
@@ -384,29 +512,6 @@ class FileTreeCard(QWidget):
         self._vbox.setContentsMargins(0, 0, 0, 0)
         self._vbox.setSpacing(0)
 
-        # ── 顶栏 ──
-        self._top_bar = QFrame(self)
-        self._top_bar.setObjectName("file-tree-top-bar")
-        self._top_bar.setFixedHeight(48)
-        top_layout = QHBoxLayout(self._top_bar)
-        top_layout.setContentsMargins(16, 0, 12, 0)
-        top_layout.setSpacing(8)
-
-        self._icon_widget = IconWidget(FluentIcon.FOLDER, self._top_bar)
-        self._icon_widget.setFixedSize(20, 20)
-
-        self._title_label = StrongBodyLabel("文件树", self._top_bar)
-        self._title_label.setObjectName("file-tree-title")
-
-        self._refresh_btn = TransparentToolButton(FluentIcon.SYNC, self._top_bar)
-        self._refresh_btn.setFixedSize(32, 32)
-        self._refresh_btn.setToolTip("刷新文件树")
-
-        top_layout.addWidget(self._icon_widget)
-        top_layout.addWidget(self._title_label)
-        top_layout.addStretch()
-        top_layout.addWidget(self._refresh_btn)
-
         # ── 树控件区域 ──
         self._scroll_area = ScrollArea(self)
         self._scroll_area.setObjectName("file-tree-scroll")
@@ -419,13 +524,25 @@ class FileTreeCard(QWidget):
         # 滚轮实际落点是内层 QTreeView（外层 ScrollArea 不滚），平滑引擎必须挂在它身上
         SmoothScrollDelegate(self._tree_view)
 
+        # 吸顶滚动：顶部可见行的祖先链显示在树**上方一行区域**（真实占位，
+        # 不遮挡任何内容）。条高变化时由 StickyScrollOverlay 内部做双向对称
+        # 补偿（条高与滚动值同进同退），并在拖拽滚动条期间冻结刷新 —— 细节
+        # 见 sticky_scroll.py 的 _apply_height / _is_dragging。
+        self._tree_host = QWidget(self._scroll_area)
+        _tree_host_layout = QVBoxLayout(self._tree_host)
+        _tree_host_layout.setContentsMargins(0, 0, 0, 0)
+        _tree_host_layout.setSpacing(0)
+        self._sticky = StickyScrollOverlay(self._tree_view, self._tree_host)
+        self._sticky.context_menu_requested.connect(self._on_sticky_context_menu)
+        _tree_host_layout.addWidget(self._sticky)
+        _tree_host_layout.addWidget(self._tree_view, 1)
+
         # 占位页面（QStackedWidget 切换，避免子控件无布局时左上角残留）
         # ★ 外层 stack：0=树区（含 ScrollArea）/ 1=居中占位页 / 2=文件预览页。
         # 预览页不能放进 ScrollArea：图片自绘缩放与文本自身滚动都会被外层
         # 滚动拦截，且预览页需要自己填满高度。
         self._stack = QStackedWidget(self)
         self._stack.setObjectName("file-tree-stack")
-        self._stack.addWidget(self._scroll_area)  # index 0: 文件树视图
 
         self._placeholder = QLabel("正在加载文件树...")
         self._placeholder.setAlignment(Qt.AlignCenter)
@@ -434,17 +551,99 @@ class FileTreeCard(QWidget):
         _ph_layout = QVBoxLayout(self._ph_page)
         _ph_layout.setAlignment(Qt.AlignCenter)
         _ph_layout.addWidget(self._placeholder)
-        self._stack.addWidget(self._ph_page)  # index 1: 居中占位页
+        # 先挂初始页。Qt 会保留当前 widget，避免启动时切页触发布局与字体计算。
+        self._stack.addWidget(self._ph_page)
+        self._stack.insertWidget(_PAGE_TREE, self._scroll_area)
+        self._preview_page: Optional[FilePreviewPage] = None
+        # 预览页自带顶栏（返回 + 文件名 + 视图开关）；切页时树顶栏让位。
+        # 用 currentChanged 统一控制可见性，所有切页入口（预览 / 返回 / 占位）都覆盖。
+        self._stack.currentChanged.connect(self._on_page_changed)
 
-        self._preview_page = FilePreviewPage(self)
-        self._preview_page.back_requested.connect(self._close_preview)
-        self._stack.addWidget(self._preview_page)  # index 2: 文件预览页
-        # 初始显示占位页，等待扫描完成
-        self._stack.setCurrentIndex(1)
+        # ── 树模式顶栏（路径 + 刷新 + 打开方式）──
+        # 高度/底色/分隔线与预览页顶栏同口径，两页切换时观感连续。
+        self._tree_header = QFrame(self)
+        self._tree_header.setObjectName("file-tree-header")
+        self._tree_header.setFixedHeight(38)
+        head = QHBoxLayout(self._tree_header)
+        head.setContentsMargins(10, 0, 6, 0)
+        head.setSpacing(2)
 
-        self._scroll_area.setWidget(self._tree_view)
-        self._vbox.addWidget(self._top_bar)
-        self._vbox.addWidget(self._stack, 1)
+        self._root_label = _ElidedLabel("", self._tree_header)
+        self._root_label.setMinimumWidth(36)
+
+        # 快捷预览开关（眼睛）：开启后树下方展开面板，随选中项实时预览
+        self._quick_btn = TransparentToolButton(icons.VIEW, self._tree_header)
+        self._quick_btn.setFixedSize(26, 26)
+        self._quick_btn.setCheckable(True)
+        self._quick_btn.setToolTip("快捷预览：选中文件即在下方预览")
+        self._quick_btn.toggled.connect(self._on_quick_preview_toggled)
+        self._refresh_btn = TransparentToolButton(icons.SYNC, self._tree_header)
+        self._refresh_btn.setFixedSize(26, 26)
+        self._refresh_btn.setToolTip("刷新文件树")
+        self._refresh_btn.clicked.connect(self._on_refresh)
+
+        # 分裂按钮：左半直接交给系统默认程序，右半拉候选列表
+        self._folder_btn = _SplitButton(self._tree_header)
+        self._folder_btn.set_icon(icons.FOLDER.icon())
+        self._folder_btn.set_tooltip(f"在{_FILE_MANAGER}中打开")
+        self._folder_btn.default_clicked.connect(self._open_root_folder)
+        self._folder_btn.menu_clicked.connect(self._show_root_open_with_menu)
+
+        head.addWidget(self._root_label, 1)
+        head.addWidget(self._quick_btn)
+        head.addWidget(self._refresh_btn)
+        head.addWidget(self._folder_btn)
+
+        self._scroll_area.setWidget(self._tree_host)
+
+        # ── 树下方快捷预览（可拖拽分隔条调高度，眼睛按钮开关）──
+        self._quick_panel = QuickPreviewPanel(self)
+        self._quick_panel.hide()
+        # 快手预览内容区右键：菜单由卡片统一构建（全局面板 / 引用 / 打开方式）
+        self._quick_panel.context_menu_requested.connect(
+            lambda pos: self._on_preview_context_menu(self._quick_panel.page(), pos)
+        )
+        # 防抖：键盘连续导航时合并加载（单次文本高亮 ~170ms，逐项加载会卡）
+        self._quick_timer = QTimer(self)
+        self._quick_timer.setSingleShot(True)
+        self._quick_timer.setInterval(120)
+        self._quick_timer.timeout.connect(self._load_quick_preview)
+
+        self._split = QSplitter(Qt.Vertical, self)
+        self._split.setObjectName("file-tree-split")
+        self._split.setChildrenCollapsible(False)
+        self._split.setHandleWidth(4)
+        self._split.addWidget(self._stack)
+        self._split.addWidget(self._quick_panel)
+        self._split.setStretchFactor(0, 3)
+        self._split.setStretchFactor(1, 2)
+        self._split.setSizes([600, 260])
+
+        self._vbox.addWidget(self._tree_header)
+        self._vbox.addWidget(self._split, 1)
+
+    def _on_page_changed(self, index: int) -> None:
+        """树顶栏只在树/占位页显示：预览页自带顶栏，不重复占一行
+
+        全屏预览页占满整块区域，快捷面板让位；返回树页时按开关状态恢复，
+        并补一次渲染（预览期间选中项可能已经变了）。
+        """
+        self._tree_header.setVisible(index != _PAGE_PREVIEW)
+        if index != _PAGE_PREVIEW and self._preview_page is not None:
+            self._preview_page.release_image()
+        panel = getattr(self, "_quick_panel", None)
+        if panel is None:
+            return
+        if index != _PAGE_PREVIEW and self._quick_preview_on:
+            panel.show()
+            self._split.setSizes(self._quick_sizes or [600, 260])
+            self._load_quick_preview()
+        else:
+            if panel.isVisible():
+                self._quick_sizes = self._split.sizes()  # 全屏预览后返回时还原高度
+            self._quick_timer.stop()
+            panel.hide()
+            panel.clear()
 
     def _setup_model(self):
         """创建 Model → Proxy → View 链路"""
@@ -452,6 +651,7 @@ class FileTreeCard(QWidget):
         self._proxy_model = FileTreeFilterProxy(self)
         self._proxy_model.setSourceModel(self._source_model)
         self._tree_view.setModel(self._proxy_model)
+        self._sticky.bind_model(self._proxy_model)
 
         # RenameDelegate
         self._rename_delegate = RenameDelegate(self._tree_view)
@@ -462,9 +662,6 @@ class FileTreeCard(QWidget):
         self._watcher.dir_changed.connect(self._on_dir_changed_externally)
 
     def _setup_connections(self):
-        # 顶栏按钮
-        self._refresh_btn.clicked.connect(self._on_refresh)
-
         # Model 信号
         self._source_model.need_scan.connect(self._on_lazy_scan)
 
@@ -485,6 +682,8 @@ class FileTreeCard(QWidget):
 
         # RenameDelegate
         self._rename_delegate.rename_requested.connect(self._on_rename_file)
+        # 树选中项变化 → 快捷预览跟随（selectionModel 已在 _setup_model 就位）
+        self._tree_view.selectionModel().currentChanged.connect(self._on_tree_current_changed)
 
     def _setup_shortcuts(self):
         """快捷键已通过 FileTreeView 信号处理（clipboard_copy/cut/paste）"""
@@ -503,14 +702,15 @@ class FileTreeCard(QWidget):
         """
         if not isinstance(context, dict) or not context:
             return
-        self._context = context
-        self._context_provider = lambda: context
+        if callable(context.get("context_provider")):
+            self._host_context_provider = context["context_provider"]
+        self._context = _file_tree_context(context)
+        self._context_provider = lambda ctx=self._context: ctx
         if self.isVisible():
             self.show_card()
 
     def show_card(self):
         self._apply_latest_theme()
-        self._apply_plugin_icon()
         self._async_load_tree()
         self.setVisible(True)
 
@@ -672,6 +872,11 @@ class FileTreeCard(QWidget):
         self._apply_latest_theme()
         self._async_load_tree()
 
+    def refresh_style(self) -> None:
+        """只更新外观，保留树模型、展开项和当前预览。"""
+        self._refresh_host_context()
+        self._apply_latest_theme()
+
     def _refresh_host_context(self) -> None:
         """向宿主拉最新上下文（拿不到时保持旧 context，不抛）"""
         provider = self._host_context_provider
@@ -682,21 +887,8 @@ class FileTreeCard(QWidget):
         except Exception:
             return
         if isinstance(ctx, dict) and ctx:
-            self._context = ctx
-            self._context_provider = lambda _ctx=ctx: _ctx
-
-    def _apply_plugin_icon(self):
-        if self._context_provider is None or self._icon_widget is None:
-            return
-        try:
-            ctx = self._context_provider()
-            icon_info = ctx.get("plugin_icon", {})
-            theme = "dark" if isDarkTheme() else "light"
-            icon_path = icon_info.get(theme, "")
-            if icon_path:
-                self._icon_widget.setIcon(QIcon(icon_path))
-        except Exception:
-            pass
+            self._context = _file_tree_context(ctx)
+            self._context_provider = lambda _ctx=self._context: _ctx
 
     # ── 主题色 ──
 
@@ -710,11 +902,11 @@ class FileTreeCard(QWidget):
 
         self._colors = _make_colors_from_context(ctx)
         self._project_root = ctx.get("project_root", "")
+        self._root_label.setText(self._project_root)
         self._tree_view.project_root = self._project_root
         self._watcher.set_root(self._project_root)
 
         tc = _ctx_text_color(ctx)
-        border_c = self._colors.get("border", QColor(255, 255, 255, 30))
         font_family = ctx.get("font_family", "Microsoft YaHei")
         font_size = ctx.get("font_size", 14)
 
@@ -730,20 +922,6 @@ class FileTreeCard(QWidget):
             scrollbar_style = ""
         self._scrollbar_qss = scrollbar_style
 
-        title_style = (
-            f"color: {tc}; background: transparent; "
-            f"font-family: '{font_family}'; font-size: {font_size}px; font-weight: bold;"
-        )
-        top_bar_style = (
-            f"#file-tree-top-bar {{"
-            f"  background: transparent;"
-            # ★ QSS/QColor 的 8 位 hex 是 #AARRGGBB（实测 #ffffff1e → rgb(255,255,30)），
-            # 直接 name()+alpha 拼接会把 alpha 写进蓝通道 → 分隔线变黄/洋红亮线。
-            # 主题 border 本身不透明（如 #bcc7d6），压到 ~35% 才不抢眼。
-            f"  border-bottom: 1px solid "
-            f"rgba({border_c.red()},{border_c.green()},{border_c.blue()},90);"
-            f"}}"
-        )
         accent_tint = (
             f"rgba({self._colors['accent'].red()},{self._colors['accent'].green()},"
             f"{self._colors['accent'].blue()},64)"
@@ -766,19 +944,61 @@ class FileTreeCard(QWidget):
             f"color: {ph_color}; background: transparent; font-family: '{font_family}'; font-size: {font_size}px;"
         )
 
+        # 树顶栏：与预览页顶栏同口径（透明底 + 1px 分隔线）
+        border = self._colors["border"]
+        header_style = (
+            f"#file-tree-header {{ background: transparent;"
+            f"  border-bottom: 1px solid rgba({border.red()},{border.green()},{border.blue()},90); }}"
+        )
+        root_style = (
+            f"color: {tc_hex}; background: transparent;"
+            f"  font-family: '{font_family}'; font-size: {font_size}px;"
+        )
+        # 快捷预览分隔条：2px 冷线，悬停延迟点亮为强调色（属性 splitterHot
+        # 由主程序全局角点控制器维护；插件侧只写样式，不重复实现延迟逻辑）
+        accent = self._colors["accent"]
+        split_style = "#file-tree-split { background: transparent; }"
+        quick_handle_qss = (
+            "QSplitterHandle {"
+            "  background: transparent;"
+            f"  border-top: 2px solid rgba({border.red()},{border.green()},{border.blue()},90);"
+            "  margin: 0; border-radius: 1px;"
+            "}"
+            "QSplitterHandle[splitterHot=\"true\"] {"
+            f"  border-top: 2px solid {accent.name()};"
+            "}"
+        )
+
         # ★ 签名缓存：产出（全部样式串 + 字体）与上次全等时跳过所有 set。
         # 切工作台页 / 项目联动高频走这里，对整棵 QTreeView 重复
         # setStyleSheet + setFont 会触发整树 unpolish/polish + 全量重绘
         # （树 2000+ 行时单次 40-130ms，实测），而主题 / 字体 / 颜色未变时
         # 产出必然不变 —— 跳过后切页路径零成本。
-        signature = (title_style, top_bar_style, tree_style, placeholder_style, font_family, font_size)
+        signature = (
+            tree_style, placeholder_style, header_style, root_style, split_style, quick_handle_qss,
+            font_family, font_size, self._colors["text_secondary"].rgba(), self._colors["card_bg"].rgba(),
+        )
         if signature == self._theme_signature:
             return
         self._theme_signature = signature
 
-        self._title_label.setStyleSheet(title_style)
-        self._top_bar.setStyleSheet(top_bar_style)
         self._tree_view.setStyleSheet(tree_style)
+        self._tree_header.setStyleSheet(header_style)
+        self._root_label.setStyleSheet(root_style)
+        secondary = self._colors.get("text_secondary", QColor(150, 150, 150))
+        self._refresh_btn.setIcon(icons.SYNC.icon(color=secondary))
+        self._quick_btn.setIcon(
+            icons.VIEW.icon(
+                color=self._colors["accent"] if self._quick_preview_on else secondary
+            )
+        )
+        # 主图标与刷新钮同口径显式带色：icon() 无 color 时按 qfluentwidgets
+        # isDarkTheme() 翻转，深色模式下翻转未命中 → 图标仍是黑色
+        self._folder_btn.set_icon(icons.FOLDER.icon(color=secondary))
+        self._folder_btn.set_icon_color(secondary)
+        self._folder_btn.set_hover_color(
+            QColor(255, 255, 255, 26) if is_dark else QColor(0, 0, 0, 18)
+        )
 
         self._scroll_area.setStyleSheet("#file-tree-scroll { background: transparent; border: none;}")
         self._scroll_area.viewport().setStyleSheet("background: transparent; border: none;")
@@ -789,15 +1009,34 @@ class FileTreeCard(QWidget):
         self._placeholder.setStyleSheet(placeholder_style)
         self._ph_page.setStyleSheet("background: transparent;")
         self._stack.setStyleSheet("background: transparent;")
+        self._split.setStyleSheet(split_style)
+        # handle 样式下沉到 handle 自身（与主程序同口径，避免 splitter 子树 repolish）
+        for idx in range(self._split.count() + 1):
+            handle = self._split.handle(idx)
+            if handle is None:
+                continue
+            handle.setAttribute(Qt.WA_StyledBackground, True)
+            handle.setStyleSheet(quick_handle_qss)
 
         # 通知 delegate 更新主题色
         self._rename_delegate.set_colors(self._colors)
-        self._preview_page.set_colors(
+        self._sticky.apply_colors(self._colors)
+        if self._preview_page is not None:
+            self._preview_page.set_colors(
+                self._colors,
+                font_family=font_family,
+                font_size=font_size,
+                scrollbar_qss=scrollbar_style,
+            )
+        self._quick_panel.set_colors(
             self._colors,
             font_family=font_family,
             font_size=font_size,
             scrollbar_qss=scrollbar_style,
         )
+
+        if self._global_preview is not None:
+            self._global_preview.set_colors(self._colors, scrollbar_style)
 
     # ── 异步加载 ──
 
@@ -960,20 +1199,43 @@ class FileTreeCard(QWidget):
         回到该根时还原，故 A→B→A 来回切不丢用户展开的层级。
         """
         model_root = self._source_model.project_root()
+        # 页面首次拿到项目根（model_root 为空）时是**初始装载**而非换项目：
+        # 外部投递的预览（工具卡路径点击 → preview_path）可能先于根扫描结果
+        # 落地，此时不得把预览页抢回树页，否则「点开文件却看到文件树」。
+        is_initial_load = not model_root
         if _same_path(scan_dir, model_root):
             self._source_model.refresh_root(entries)
+            if self._stack.currentIndex() == _PAGE_PREVIEW:
+                self._flush_pending_reveal()
+                return  # 同根刷新不抢页面（预览中保留当前阅读内容）
         else:
             self._live_expanded.clear()  # 旧根的实时展开路径不写进新根条目
             self._stash_view_state(model_root)  # 必须先存：reset 后旧状态已不可取
             self._source_model.set_project(scan_dir, entries)
+            # 换根：旧根的预览内容不再属于当前上下文（同根刷新保留）
+            self._quick_timer.stop()
+            self._quick_panel.clear()
             cached = self._view_state_cache.get(os.path.normcase(os.path.normpath(scan_dir)))
             if cached:
                 self._restore_view_state(cached)
-        if self._stack.currentIndex() == _PAGE_PREVIEW:
-            return  # 预览态不抢页面（换项目时保留当前阅读内容）
+            # 换根（切对话标签页 / 换项目）：旧预览已不属于当前上下文，
+            # 必须退出预览态，否则每个标签页都停在同一个旧预览（串台）
+            if is_initial_load and self._stack.currentIndex() == _PAGE_PREVIEW:
+                self._flush_pending_reveal()
+                return  # 初始装载：保留外部投递的预览
         self._stack.setCurrentIndex(0 if entries else 1)
         if not entries:
             self._placeholder.setText("项目目录为空")
+        self._flush_pending_reveal()
+
+    def _flush_pending_reveal(self) -> None:
+        """根条目落地后补一次树内定位（外部投递预览早于根扫描的场景）
+
+        首次打开工作台点开文件时页刚构建、根扫描尚未落地，``_reveal_in_tree``
+        找不到节点只能跳过；不补这一步，用户点返回箭头回来会看到「树里没有
+        任何选中」，不知道刚才看的是哪个文件。
+        """
+        self._advance_pending_reveal()
 
     def _show_error(self, message: str):
         if self._stack.currentIndex() == _PAGE_PREVIEW:
@@ -995,6 +1257,9 @@ class FileTreeCard(QWidget):
         dt = (time.perf_counter() - t0) * 1000
         if dt > 50:
             logger.warning(f"[FileTree] 子目录落地慢: {dir_path} populate+watch {dt:.0f}ms ({len(entries)} 条)")
+        # 外部投递的深层文件定位：每落一层就往前推一步（未投递时为零操作）
+        if self._pending_reveal_path:
+            self._advance_pending_reveal()
         self._process_expand_queue()  # 恢复队列：本层加载完成，展开下一层
 
     # ── 展开/折叠 ──
@@ -1066,6 +1331,8 @@ class FileTreeCard(QWidget):
                 self._stack.setCurrentIndex(1)
         else:
             self._source_model.refresh_children(dir_path, entries)
+        # 磁盘变更后，当前预览的正是该目录下的文件则重读，保持内容与磁盘一致
+        self._refresh_quick_preview_for_dir(dir_path)
 
     # ── 剪贴板操作 ──
 
@@ -1419,43 +1686,84 @@ class FileTreeCard(QWidget):
         except Exception as e:
             logger.error(f"[FileTree] 刷新目录失败: {e}")
 
-    # ── 右键菜单 ──
+    # ── 菜单样式 ──
 
-    def _on_context_menu(self, src_idx: QModelIndex, global_pos):
-        menu = QMenu(self)
-        # 应用统一字体和主题样式
+    def _style_menu(self, menu: QMenu) -> None:
+        """右键 / 打开方式菜单统一主题样式
+
+        ★ 原生 QMenu 默认度量很难看：图标按 style 的 PM_SmallIconSize 放大到 20-32px、
+        行高跟字体一起膨胀、圆角吃不到窗口层。这里把字号收敛到 12-14px、图标固定
+        16px、item 加圆角悬浮块，并开透明窗口让 10px 圆角真生效。
+        """
         ff = self._colors.get("font_family", "Microsoft YaHei")
         fs = self._colors.get("font_size", 14)
         bg = self._colors.get("card_bg", QColor(33, 33, 38))
         tc = self._colors.get("text", QColor(255, 255, 255))
         border = self._colors.get("border", QColor(255, 255, 255, 30))
         is_dark = self._colors.get("is_dark", True)
-        hover_bg = bg.lighter(120) if is_dark else bg.darker(110)
-        sep_color = border.name()
+        # 菜单比卡片亮/暗一档，才能从内容区“浮”出来；悬浮块用中性色不抢强调色
+        menu_bg = bg.lighter(118) if is_dark else bg.darker(103)
+        hover_bg = bg.lighter(150) if is_dark else bg.darker(112)
+        disabled = tc.darker(190) if is_dark else tc.lighter(190)
+        sep = f"rgba({border.red()},{border.green()},{border.blue()},{110 if is_dark else 90})"
+        menu_fs = max(12, min(14, fs - 4))
 
+        # ★ QWidget.setStyle 不接管所有权：必须把 style 挂到菜单上，
+        # 否则 Python GC 后菜单持有已析构的 style 指针（悬空 → 绘制时崩）
+        icon_style = _MenuIconStyle(16)
+        icon_style.setParent(menu)
+        menu.setStyle(icon_style)
+        menu.setAttribute(Qt.WA_TranslucentBackground, True)
+        # mac 上 popup 窗口透明未生效时，NSWindow 会拿默认底色（浅色外观=白）
+        # 从 QSS 圆角外的四角露出来；禁掉系统背景填充才不漏
+        menu.setAttribute(Qt.WA_NoSystemBackground, True)
+        # 系统方角阴影会在透明圆角外画一圈黑灰边，直接关掉
+        menu.setWindowFlag(Qt.NoDropShadowWindowHint, True)
         menu.setStyleSheet(f"""
             QMenu {{
-                background-color: {bg.name()};
-                border: 1px solid {sep_color};
-                border-radius: 8px;
-                padding: 4px;
+                background-color: {menu_bg.name()};
+                border: 1px solid {sep};
+                border-radius: 12px;
+                padding: 6px;
             }}
             QMenu::item {{
-                padding: 6px 24px 6px 10px;
+                padding: 7px 26px 7px 10px;
+                margin: 1px 3px;
+                border-radius: 8px;
                 color: {tc.name()};
                 font-family: '{ff}';
-                font-size: {fs - 2}px;
+                font-size: {menu_fs}px;
             }}
             QMenu::item:selected {{
                 background-color: {hover_bg.name()};
-                border-radius: 4px;
+                color: {tc.name()};
+            }}
+            QMenu::item:disabled {{
+                color: {disabled.name()};
             }}
             QMenu::separator {{
                 height: 1px;
-                background-color: {sep_color};
-                margin: 4px 8px;
+                background-color: {sep};
+                margin: 4px 10px;
             }}
         """)
+        # mac：默认窗底色会从 QSS 圆角外四角露出（白角），设 clearColor 消除。
+        # 不能在这里直接调：winId() 提前强创原生窗口会绕开 Qt popup 管理，
+        # 菜单关闭后 grab 残留导致全界面僵死；挂 filter 等菜单 Show 时再设
+        if sys.platform == "darwin":
+            menu.installEventFilter(self)
+
+    # ── 右键菜单 ──
+
+    def _on_sticky_context_menu(self, proxy_idx: QModelIndex, global_pos):
+        """吸顶条右键 → 复用树的右键菜单（映射 proxy → source 后走同一链路）"""
+        src_idx = self._proxy_model.mapToSource(proxy_idx)
+        self._on_context_menu(src_idx, global_pos)
+
+    def _on_context_menu(self, src_idx: QModelIndex, global_pos):
+        menu = QMenu(self)
+        self._style_menu(menu)
+        tc = self._colors.get("text", QColor(255, 255, 255))
 
         # 获取右键目标路径
         if src_idx.isValid():
@@ -1473,86 +1781,97 @@ class FileTreeCard(QWidget):
         # 菜单图标按主题文字色着色（裸 icon() 是固定黑白版，暗底/亮底会看不清）
         icon_color = tc
 
-        def _act(icon: FluentIcon, text: str):
+        def _act(icon: FluentIconBase, text: str):
             action = menu.addAction(_menu_icon(icon, icon_color), text)
             return action
 
         # 系统操作置顶：打开类动作是右键最高频入口，不再埋到菜单底部
         if item_path:
             if not is_dir:
-                _act(FluentIcon.APPLICATION, "用默认程序打开").triggered.connect(
+                _act(icons.APPLICATION, "用默认程序打开").triggered.connect(
                     lambda: self._open_file(item_path)
                 )
             _act(
-                FluentIcon.FOLDER,
-                "在资源管理器中打开" if is_dir else "打开所在文件夹",
+                icons.FOLDER,
+                f"在{_FILE_MANAGER}中打开" if is_dir else "打开所在文件夹",
             ).triggered.connect(lambda: self._open_in_explorer(item_path))
+            # 可预览文件：预览 / 全局面板 / 引用三件套（图片同样适用）
+            # ★ QAction.triggered 会带一个 checked(bool)：lambda 必须先用 *_) 吃掉它，
+            #   否则默认参数 p 会被覆盖成 False，动作静默失灵（踩过）
             if not is_dir and detect_kind(item_path):
-                _act(FluentIcon.VIEW, "预览").triggered.connect(lambda: self._open_preview(item_path))
+                _act(icons.VIEW, "预览").triggered.connect(
+                    lambda *_, p=item_path: self._open_preview(p)
+                )
+                _act(icons.FULL_SCREEN, "全局预览").triggered.connect(
+                    lambda *_, p=item_path: self._open_global_preview(p)
+                )
+                _act(icons.SHARE, "引用到输入框").triggered.connect(
+                    lambda *_, p=item_path: self._quote_file(p)
+                )
             menu.addSeparator()
 
         # 信息类
         if item_path:
-            _act(FluentIcon.LINK, "复制路径").triggered.connect(lambda: self._copy_to_clipboard(item_path))
+            _act(icons.LINK, "复制路径").triggered.connect(lambda: self._copy_to_clipboard(item_path))
 
         if item_name:
-            _act(FluentIcon.LABEL, "复制文件名").triggered.connect(lambda: self._copy_to_clipboard(item_name))
+            _act(icons.LABEL, "复制文件名").triggered.connect(lambda: self._copy_to_clipboard(item_name))
 
         if item_path:
             menu.addSeparator()
 
         # 剪贴板操作
         has_selection = bool(self._tree_view.selected_source_paths())
-        action_cut = _act(FluentIcon.CUT, "剪切")
+        action_cut = _act(icons.CUT, "剪切")
         action_cut.setEnabled(has_selection)
         action_cut.triggered.connect(self.cut_to_clipboard)
 
-        action_copy = _act(FluentIcon.COPY, "复制")
+        action_copy = _act(icons.COPY, "复制")
         action_copy.setEnabled(has_selection)
         action_copy.triggered.connect(self.copy_to_clipboard)
 
         # 粘贴：剪贴板空时不显示（禁用态只添噪音，用户无内容可贴时也不需要入口）
         if self._clipboard:
-            _act(FluentIcon.PASTE, "粘贴").triggered.connect(self.paste_from_clipboard)
+            _act(icons.PASTE, "粘贴").triggered.connect(self.paste_from_clipboard)
 
         menu.addSeparator()
 
         # 编辑操作
         if item_path:
-            _act(FluentIcon.EDIT, "重命名").triggered.connect(
+            _act(icons.EDIT, "重命名").triggered.connect(
                 lambda: self._tree_view.start_rename_at_index(src_idx)
             )
 
-            _act(FluentIcon.DELETE, "删除").triggered.connect(
+            _act(icons.DELETE, "删除").triggered.connect(
                 lambda: self._on_delete_requested([item_path])
             )
 
-        menu.addSeparator()
+        # 新建与刷新仅在目录（含空白→根目录）上出现，文件右键不显示
+        if is_dir:
+            menu.addSeparator()
 
-        # 新建（在目录内操作）
-        _act(FluentIcon.DOCUMENT, "新建文件...").triggered.connect(
-            lambda: self._create_new_file(parent_path)
-        )
-
-        _act(FluentIcon.FOLDER_ADD, "新建文件夹...").triggered.connect(
-            lambda: self._create_new_dir(parent_path)
-        )
-
-        menu.addSeparator()
-
-        # 刷新
-        if item_path and is_dir:
-            _act(FluentIcon.SYNC, "刷新").triggered.connect(
-                lambda: self._refresh_dir_in_model(item_path)
+            _act(icons.DOCUMENT, "新建文件...").triggered.connect(
+                lambda: self._create_new_file(parent_path)
             )
 
-        menu.exec_(global_pos)
+            _act(icons.FOLDER_ADD, "新建文件夹...").triggered.connect(
+                lambda: self._create_new_dir(parent_path)
+            )
+
+            menu.addSeparator()
+
+            # 刷新（原顶栏刷新按钮入口，顶栏已移除）
+            _act(icons.SYNC, "刷新").triggered.connect(self._on_refresh)
+
+        menu.adjustSize()
+        self._round_menu(menu)
+        menu.exec(global_pos)
 
     # ── 刷新与关闭 ──
 
     def _on_refresh(self):
         # 预览态：刷新当前预览文件（文件被外部改动可即时看），不动目录树
-        if self._stack.currentIndex() == _PAGE_PREVIEW:
+        if self._preview_page is not None and self._stack.currentIndex() == _PAGE_PREVIEW:
             if not self._preview_page.reload_current():
                 self._close_preview()
             return
@@ -1568,11 +1887,13 @@ class FileTreeCard(QWidget):
             self._watcher.add_path(path)
 
     def _on_close(self):
+        self._release_global_preview()
         self._cleanup_worker()
         self._watcher.clear()
         self.closed.emit()
 
     def deleteLater(self):
+        self._release_global_preview()
         self._cleanup_worker()
         self._watcher.clear()
         super().deleteLater()
@@ -1623,7 +1944,325 @@ class FileTreeCard(QWidget):
         except Exception as e:
             logger.error(f"[FileTree] 打开文件失败: {e}")
 
+    # ── 打开方式 ──
+
+    def _show_open_with_menu(self, path: str, anchor: Optional[QPoint] = None) -> None:
+        """「打开方式」菜单：系统注册的程序 + 系统默认 + 显示位置
+
+        候选来自注册表（与资源管理器右键菜单同源）；非 Windows 或无关联时
+        只剩后两项，不会出现空菜单。
+        """
+        if not path:
+            return
+        if not os.path.exists(path):
+            self._show_error(f"文件不存在: {path}")
+            return
+        if anchor is None and self._preview_page is not None and self._stack.currentIndex() == _PAGE_PREVIEW:
+            anchor = self._preview_page.open_with_anchor()
+        menu = QMenu(self)
+        self._style_menu(menu)
+        icon_color = self._colors.get("text", QColor(255, 255, 255))
+
+        def _act(icon: FluentIconBase, text: str):
+            return menu.addAction(_menu_icon(icon, icon_color), text)
+
+        is_dir = os.path.isdir(path)
+        openers = list_folder_openers(path) if is_dir else list_openers(path)
+        for opener in openers:
+            label = opener.label + (DEFAULT_SUFFIX if opener.is_default else "")
+            action = menu.addAction(icon_for_exe(opener.exe), label)
+            action.triggered.connect(lambda _checked=False, o=opener: self._launch_with(o, path))
+        if is_dir:
+            # 目录候选首项就是文件管理器（默认），再列通用项会重复
+            if not openers:
+                _act(icons.FOLDER, f"在{_FILE_MANAGER}中显示").triggered.connect(
+                    lambda: self._open_in_explorer(path)
+                )
+            menu.exec(self._menu_position(menu, anchor))
+            return
+        if openers:
+            menu.addSeparator()
+
+        _act(icons.APPLICATION, "用系统默认程序打开").triggered.connect(
+            lambda: self._open_file(path)
+        )
+        _act(icons.FOLDER, f"在{_FILE_MANAGER}中显示").triggered.connect(
+            lambda: self._open_in_explorer(path)
+        )
+        menu.exec(self._menu_position(menu, anchor))
+
+    # ── 树顶栏：根目录打开方式 ──
+
+    def _root_open_anchor(self) -> QPoint:
+        """分裂按钮右下角的全局坐标（菜单右对齐，不会向右溢出卡片）"""
+        btn = self._folder_btn
+        return btn.mapToGlobal(QPoint(btn.width(), btn.height()))
+
+    def _open_root_folder(self):
+        """左半：用系统默认程序（资源管理器）打开项目根目录"""
+        if self._project_root and os.path.isdir(self._project_root):
+            self._open_in_explorer(self._project_root)
+
+    def _show_root_open_with_menu(self):
+        """右半：根目录的候选程序列表"""
+        root = self._project_root
+        if not root or not os.path.isdir(root):
+            self._show_error("项目目录不存在，请先设置工作目录")
+            return
+        self._show_open_with_menu(root, self._root_open_anchor())
+
+    @staticmethod
+    def _round_menu(menu: QMenu, radius: int = 12) -> None:
+        """把菜单窗口本身裁成圆角
+
+        ★ Windows 下 QMenu 的 WA_TranslucentBackground 并不会让四角真透明：
+        窗口仍是矩形，四角由系统填成纯黑（实测 rgba(0,0,0,255)），QSS 的
+        border-radius 只影响绘制、遮不住窗口。setMask 直接把窗口形状裁圆，
+        四角连像素都不存在，才不会露黑边（代价是边缘 1px 锯齿）。
+        """
+        from PySide6.QtGui import QPainterPath, QRegion
+
+        rect = menu.rect()
+        if rect.isEmpty():
+            return
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(rect), radius, radius)
+        menu.setMask(QRegion(path.toFillPolygon().toPolygon()))
+
+    def _menu_position(self, menu: QMenu, anchor: Optional[QPoint] = None) -> QPoint:
+        """算出菜单左上角：右对齐锚点 + 夹在窗口与屏幕内
+
+        ★ 直接 ``QCursor.pos()`` 弹菜单，在窄卡片上会向右溢出到软件窗口之外。
+        这里以锚点为**右边界**反向对齐，再由窗口与屏幕边界夹回来。
+        """
+        menu.adjustSize()
+        self._round_menu(menu)
+        point = anchor or QCursor.pos()
+        x = point.x() - menu.width()
+        y = point.y() + 4
+        win = self.window()
+        if win is not None and win.isVisible():
+            tl = win.mapToGlobal(QPoint(0, 0))
+            x = max(tl.x() + 8, min(x, tl.x() + win.width() - menu.width() - 8))
+            y = max(tl.y() + 8, min(y, tl.y() + win.height() - menu.height() - 8))
+        screen = QApplication.screenAt(point) or QApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            x = max(geo.left() + 4, min(x, geo.right() - menu.width() - 4))
+            y = max(geo.top() + 4, min(y, geo.bottom() - menu.height() - 4))
+        return QPoint(int(x), int(y))
+
+    def _launch_with(self, opener, path: str) -> None:
+        if not launch(opener, path):
+            logger.error(f"[FileTree] 用 {opener.label} 打开失败: {path}")
+
+    def _on_preview_context_menu(self, page, global_pos: QPoint) -> None:
+        """预览区右键：接管 QPlainTextEdit 自带的原生英文黑菜单
+
+        page 由调用方传入：卡片内预览页与全局面板共用同一套菜单。
+        """
+        if page is None or not page.current_path():
+            return
+        menu = QMenu(self)
+        self._style_menu(menu)
+        icon_color = self._colors.get("text", QColor(255, 255, 255))
+
+        def _act(icon: FluentIconBase, text: str):
+            return menu.addAction(_menu_icon(icon, icon_color), text)
+
+        if page.current_kind() == "image":
+            image_path = page.current_path()
+            # triggered(bool) 会把默认参数覆盖掉：一律用 *_ 吃掉 checked
+            _act(icons.SHARE, "引用到输入框").triggered.connect(
+                lambda *_, p=image_path: self._quote_file(p)
+            )
+            if not self._is_global_preview_page(page):
+                _act(icons.FULL_SCREEN, "全局预览").triggered.connect(
+                    lambda *_, p=image_path: self._open_global_preview(p)
+                )
+            _act(icons.LINK, "复制路径").triggered.connect(
+                lambda *_, p=image_path: self._copy_to_clipboard(p)
+            )
+            menu.addSeparator()
+            _act(icons.APPLICATION, "用默认程序打开").triggered.connect(
+                lambda *_, p=image_path: self._open_file(p)
+            )
+            _act(icons.SYNC, "重新加载").triggered.connect(lambda *_: page.reload_current())
+            menu.exec(self._menu_position(menu, global_pos))
+            return
+
+        path, _start, _end, selected = page.quote_payload()
+        if path:
+            label = "引用选中内容到输入框" if selected else "引用文件到输入框"
+            _act(icons.SHARE, label).triggered.connect(
+                lambda *_, p=page: self._quote_from_page(p)
+            )
+            menu.addSeparator()
+
+        copy_act = _act(icons.COPY, "复制")
+        copy_act.setEnabled(page.has_selection())
+        copy_act.triggered.connect(page.copy_selection)
+        _act(icons.ACCEPT, "全选").triggered.connect(page.select_all_text)
+        menu.addSeparator()
+
+        wrap_act = menu.addAction(
+            _wrap_icon(self._colors.get("accent", icon_color) if page.wrap_enabled() else icon_color),
+            f"自动换行：{'开' if page.wrap_enabled() else '关'}",
+        )
+        wrap_act.triggered.connect(page.toggle_wrap)
+        highlight_text = f"语法高亮：{'开' if page.highlight_enabled() else '关'}"
+        highlight_act = menu.addAction(_menu_icon(icons.CODE, icon_color), highlight_text)
+        highlight_act.triggered.connect(page.toggle_highlight)
+        menu.addSeparator()
+
+        _act(icons.SYNC, "重新加载").triggered.connect(page.reload_current)
+        menu.exec(self._menu_position(menu, global_pos))
+
     # ── 预览 ──
+
+    def preview_path(self, path: str, meta: Optional[dict] = None) -> bool:
+        """外部投递（宿主 / 其它插件）预览指定文件，返回是否已展示
+
+        供主程序的「打开本地文件」接管链使用：点击工具卡里的文件地址时，
+        可预览的文件直接开在本页，不跳出应用。
+
+        两条路径：
+        - 文件在**当前项目树内**：展开祖先 → 选中 → 滚动到可见，再进预览页。
+          用户返回树页时能直接看到自己在哪。
+        - 不在树内 / 项目外临时文件：只进预览页，不动树的展开状态（避免为
+          一个目录外的文件把整棵树展开到无关分支）。
+
+        Args:
+            path: 目标文件路径
+            meta: 可选投递信息。``diff``（编辑类工具结果里的 unified diff）存在
+                时预览页直接跳到首个变更行并渲染差异；``line`` 存在时跳到该行。
+                缺省 / 解析失败都退化为普通预览，不影响打开本身。
+
+        ★ 不做 ``detect_kind`` 判定以外的兜底：预览失败返回 False，由调用方
+          决定是否降级（宿主会继续交系统默认程序）。
+        """
+        if not path or not os.path.isfile(path):
+            return False
+        if not detect_kind(path):
+            return False
+        self._pending_reveal_path = os.path.normpath(path)
+        self._pending_reveal_scanned.clear()
+        self._advance_pending_reveal()
+        if not self._render_preview(path):
+            return False
+        self._apply_preview_meta(meta)
+        return True
+
+    def _apply_preview_meta(self, meta: Optional[dict]) -> None:
+        """把宿主投递的差异 / 行号落到预览页（任何失败都不影响已完成的预览）"""
+        if not isinstance(meta, dict) or self._preview_page is None:
+            return
+        try:
+            diff = meta.get("diff")
+            if isinstance(diff, str) and diff.strip():
+                self._preview_page.show_diff(diff)
+                return  # 有差异时已在首个变更行，无需再按 line 跳
+            line = meta.get("line")
+            if isinstance(line, int) and line > 0:
+                self._preview_page.jump_to_line(line)
+        except Exception as e:
+            logger.debug(f"[FileTree] 预览投递差异/行号失败（忽略）: {e}")
+
+    def _advance_pending_reveal(self) -> None:
+        """推进「待定位路径」：逐层展开未加载的祖先目录，就绪后定位选中
+
+        首次打开工作台时页面刚构建、根扫描尚未落地，树里连目标节点都还没有；
+        深层文件（``app/core/store/x.py``）更要逐层扫描才能建出节点。所以定位
+        是异步的：这里只推进一层（请求扫描最深未加载的祖先目录），由扫描回调
+        ``_on_lazy_scan_done`` 再次推进，直到 ``_reveal_in_tree`` 命中。
+
+        树外文件（项目根之外）直接放弃：树里本就没有它，定位无意义。
+        """
+        path = self._pending_reveal_path
+        if not path:
+            return
+        if self._reveal_in_tree(path):
+            self._pending_reveal_path = ""
+            self._pending_reveal_scanned.clear()
+            return
+        root = self._source_model.project_root()
+        if not root:
+            return  # 根尚未落地：等 _apply_root_entries 里的 flush 再推进
+        try:
+            rel = os.path.relpath(path, root)
+        except ValueError:
+            rel = ""
+        if not rel or rel.startswith(".."):
+            self._pending_reveal_path = ""  # 项目外文件：树里没有，放弃
+            self._pending_reveal_scanned.clear()
+            return
+        parts = rel.split(os.sep)
+        for depth in range(1, len(parts)):
+            dir_path = os.path.join(root, *parts[:depth])
+            if self._source_model.node_is_failed(dir_path):
+                self._pending_reveal_path = ""  # 目录扫描已熔断，不再重试
+                self._pending_reveal_scanned.clear()
+                return
+            node = self._source_model.find_node(dir_path)
+            if node is None:
+                return  # 父级还没建出子节点，等其扫描回调再推
+            if not node.is_dir:
+                self._pending_reveal_path = ""  # 路径中间是文件，树里不存在该目标
+                self._pending_reveal_scanned.clear()
+                return
+            if node.loaded:
+                continue
+            key = os.path.normcase(os.path.normpath(dir_path))
+            if key in self._pending_reveal_scanned:
+                return  # 该层已请求过（扫描失败/被过滤）：等下一次触发，不重排
+            self._pending_reveal_scanned.add(key)
+            self._request_scan(
+                dir_path, lambda entries, _d=dir_path: self._on_lazy_scan_done(entries, _d)
+            )
+            return
+        # 祖先全部已加载但目标仍不存在（已被删除 / 被过滤规则隐藏）
+        self._pending_reveal_path = ""
+        self._pending_reveal_scanned.clear()
+
+    def _reveal_in_tree(self, path: str) -> bool:
+        """若目标在已加载的树内：展开祖先、选中并滚动到可见
+
+        Returns:
+            True 已定位；False 节点尚未加载 / 定位失败（调用方可稍后重试）。
+        """
+        try:
+            target = os.path.normpath(path)
+            node = self._source_model.find_node(target)
+            if node is None:
+                return False
+            # 祖先链自顶向下展开：父级未展开时子节点没有有效 proxy 索引
+            ancestors: List[str] = []
+            parent = getattr(node, "parent_node", None)
+            while parent is not None and getattr(parent, "is_dir", False):
+                ancestors.append(parent.path)
+                parent = getattr(parent, "parent_node", None)
+            for dir_path in reversed(ancestors):
+                dir_node = self._source_model.find_node(dir_path)
+                if dir_node is None or not dir_node.loaded:
+                    continue
+                src_idx = self._source_model._index_for_node(dir_node)
+                if not src_idx.isValid():
+                    continue
+                proxy_idx = self._proxy_model.mapFromSource(src_idx)
+                if proxy_idx.isValid() and not self._tree_view.isExpanded(proxy_idx):
+                    self._tree_view.expand(proxy_idx)
+            src_idx = self._source_model._index_for_node(node)
+            if not src_idx.isValid():
+                return False
+            proxy_idx = self._proxy_model.mapFromSource(src_idx)
+            if not proxy_idx.isValid():
+                return False
+            self._tree_view.setCurrentIndex(proxy_idx)
+            self._tree_view.scrollTo(proxy_idx, QAbstractItemView.PositionAtCenter)
+            return True
+        except Exception as e:  # 定位失败不影响预览本身
+            logger.debug(f"[FileTree] 树内定位失败（忽略）: {path} -> {e}")
+            return False
 
     def _open_preview(self, path: str) -> None:
         """卡片内预览（双击 / 右键菜单入口）；预览不了回退到默认程序"""
@@ -1633,23 +2272,203 @@ class FileTreeCard(QWidget):
         if not detect_kind(path):
             self._open_file(path)
             return
-        self._preview_page.set_colors(
-            self._colors,
-            font_family=self._colors.get("font_family", ""),
-            font_size=self._colors.get("font_size", 0),
-            scrollbar_qss=self._scrollbar_qss,
-        )
-        if not self._preview_page.load(path):
+        if not self._render_preview(path):
             # 预览失败（超大 / 损坏 / 含二进制内容）→ 回树页并交系统默认程序
             self._close_preview()
             self._open_file(path)
-            return
+
+    def _render_preview(self, path: str) -> bool:
+        """把文件渲染进预览页并切到预览态；返回是否成功（不含任何降级动作）"""
+        if self._preview_page is None:
+            self._preview_page = FilePreviewPage(self)
+            self._preview_page.back_requested.connect(self._close_preview)
+            self._preview_page.open_with_requested.connect(self._show_open_with_menu)
+            self._preview_page.open_default_requested.connect(self._open_file)
+            self._preview_page.context_menu_requested.connect(
+                lambda pos: self._on_preview_context_menu(self._preview_page, pos)
+            )
+            self._stack.addWidget(self._preview_page)  # index 2: 文件预览页
+            # 此后主题变更由 refresh_style 投递，连续切文件复用已应用的样式。
+            self._preview_page.set_colors(
+                self._colors,
+                font_family=self._colors.get("font_family", ""),
+                font_size=self._colors.get("font_size", 0),
+                scrollbar_qss=self._scrollbar_qss,
+            )
+        if not self._preview_page.load(path):
+            return False
         self._stack.setCurrentIndex(_PAGE_PREVIEW)
+        return True
 
     def _close_preview(self) -> None:
         """返回文件树（树页未销毁，展开 / 选中 / 滚动原样保留）"""
         self._stack.setCurrentIndex(_PAGE_TREE if self._source_model.rowCount(QModelIndex()) else _PAGE_PLACEHOLDER)
         self._tree_view.setFocus()
+        # 返回树页时补一次外部投递定位：用户可能在根扫描落地前就点了返回，
+        # 那次定位因节点尚不存在被跳过，这里立刻接上（无待办时为零操作）
+        self._advance_pending_reveal()
+
+    # ── 全局预览 / 引用到输入框 ──
+
+    def _open_global_preview(self, path: str) -> bool:
+        """遮罩式全局面板：不受工作台页宽度限制，图片可自由拖拽
+
+        与卡片内预览页互不影响：同一套渲染链路换个宿主，卡片内选中/展开不变。
+        """
+        if not path or not os.path.isfile(path) or not detect_kind(path):
+            return False
+        self._release_global_preview()
+        overlay = GlobalPreviewDialog(
+            path,
+            colors=self._colors,
+            parent=self.window(),
+            scrollbar_qss=self._scrollbar_qss,
+        )
+        page = overlay.page()
+        page.open_with_requested.connect(self._show_open_with_menu)
+        page.open_default_requested.connect(self._open_file)
+        page.context_menu_requested.connect(
+            lambda pos, p=page: self._on_preview_context_menu(p, pos)
+        )
+        # finished 在淡出结束后发：此刻释放引用，面板对象才真正回收
+        overlay.finished.connect(lambda *_: self._release_global_preview(overlay))
+        self._global_preview = overlay
+        overlay.show_overlay()
+        return True
+
+    def _is_global_preview_page(self, page) -> bool:
+        """该预览页是否承载在全局面板里（决定菜单是否给「全局预览」入口）"""
+        overlay = self._global_preview
+        return overlay is not None and overlay.page() is page
+
+    def _release_global_preview(self, overlay=None) -> None:
+        """释放全局面板：传对象时只回收该对象，不传则连同引用一起清掉
+
+        面板淡出结束（finished）后由信号调到这里 —— 此时对象已不可见，
+        deleteLater 不会打断动画；新旧面板交替时旧对象也能走到回收。
+        """
+        target = overlay if overlay is not None else self._global_preview
+        if target is None:
+            return
+        if self._global_preview is target:
+            self._global_preview = None
+        try:
+            target.deleteLater()
+        except Exception:
+            pass
+
+    def _close_global_preview(self) -> None:
+        overlay = self._global_preview
+        if overlay is None:
+            return
+        try:
+            overlay.reject()
+        except Exception:
+            self._release_global_preview()
+
+    def _quote_file(self, path: str) -> None:
+        """树里右键引用整个文件（图片走胶囊，文本走胶囊或 @路径）"""
+        if not path:
+            return
+        ok, how = quote_to_input(path, root=self._project_root)
+        if not ok:
+            self._notify("引用失败：输入框不可用")
+            return
+        if how == "text":
+            self._notify("输入框胶囊不可用，已改用纯文本 @路径")
+        # 引用即收起全局面板（从面板里的右键菜单进来时遮罩还挡着输入框）
+        self._close_global_preview()
+
+    def _quote_from_page(self, page) -> None:
+        """预览页（卡片内 / 全局面板）引用：有选中则带内容与行号"""
+        path, start, end, text = page.quote_payload()
+        self._on_quote_requested(path, start, end, text)
+
+    def _on_quote_requested(self, path: str, start: int, end: int, text: str) -> None:
+        if not path:
+            return
+        ok, _how = quote_to_input(
+            path, start=start, end=end, text=text, root=self._project_root
+        )
+        if not ok:
+            self._notify("引用失败：输入框不可用")
+            return
+        # 引用即收起全局面板：写入会把对话视图切回来，遮罩留着反而挡路
+        self._close_global_preview()
+
+    def _notify(self, message: str, kind: str = "warning") -> None:
+        """轻提示（ui.notify 不可用时只记日志，不弹原生框打断）"""
+        try:
+            from app.plugins.sdk import caps_for
+
+            notify = caps_for("ui.notify", plugin="file-tree", surface="ui")
+            if notify is not None:
+                notify("引用到输入框", message, kind=kind)
+                return
+        except Exception:
+            pass
+        logger.warning(f"[file-tree] {message}")
+
+    # ── 快捷预览（树下方常驻面板） ──
+
+    def _on_quick_preview_toggled(self, checked: bool) -> None:
+        """眼睛按钮：展开 / 收起树下方快捷预览面板"""
+        self._quick_preview_on = bool(checked)
+        secondary = self._colors.get("text_secondary", QColor(150, 150, 150))
+        self._quick_btn.setIcon(
+            icons.VIEW.icon(
+                color=self._colors.get("accent", QColor(80, 150, 220)) if checked else secondary
+            )
+        )
+        if not checked:
+            self._quick_timer.stop()
+            if self._quick_panel.isVisible():
+                self._quick_sizes = self._split.sizes()  # 记住用户拖过的高度
+            self._quick_panel.hide()
+            self._quick_panel.clear()
+            return
+        self._quick_panel.show()
+        self._split.setSizes(self._quick_sizes or [600, 260])
+        self._load_quick_preview()
+
+    def _on_tree_current_changed(self, current: QModelIndex, previous: QModelIndex) -> None:
+        """树选中项变化 → 防抖刷新快捷预览（连按方向键只加载最后一屏）"""
+        if not self._quick_preview_on or not self._quick_panel.isVisible():
+            return
+        if not current.isValid():
+            return  # 树刷新导致选中暂时失效：保留上一屏，避免闪烁
+        self._quick_timer.start()
+
+    def _selected_tree_path(self) -> Tuple[str, bool]:
+        """当前选中项 → (路径, 是否目录)；无有效选中返回 ("", False)"""
+        idx = self._tree_view.currentIndex()
+        if not idx.isValid():
+            return "", False
+        src = self._proxy_model.mapToSource(idx)
+        if not src.isValid():
+            return "", False
+        return src.data(FileTreeModel.COL_PATH) or "", bool(src.data(FileTreeModel.COL_IS_DIR))
+
+    def _load_quick_preview(self) -> None:
+        """按当前选中项渲染快捷预览（目录/不支持类型给一行说明）"""
+        if not self._quick_preview_on:
+            return
+        self._quick_timer.stop()
+        path, is_dir = self._selected_tree_path()
+        if not path:
+            self._quick_panel.show_hint("选中文件即可在此预览")
+        elif is_dir:
+            self._quick_panel.show_hint("选中项是文件夹")
+        else:
+            self._quick_panel.show_path(path)
+
+    def _refresh_quick_preview_for_dir(self, dir_path: str) -> None:
+        """目录内容变化后，当前预览文件在该目录内则重读"""
+        path = self._quick_panel.current_path()
+        if not path or not os.path.isfile(path):
+            return
+        if _same_path(os.path.dirname(path), dir_path):
+            self._quick_panel.show_path(path)
 
     def _on_file_activated(self, path: str) -> None:
         """双击分流：可预览类型进预览，其余仍交系统默认程序"""
@@ -1702,4 +2521,7 @@ class FileTreeCard(QWidget):
     def eventFilter(self, obj, event):
         if obj is self.window() and event.type() == QEvent.Resize:
             self.updateGeometry()
+        elif event.type() == QEvent.Show:
+            # 菜单原生窗口此刻已由 Qt 按 popup 路径正常创建，设底色不干扰其生命周期
+            _mac_clear_window_bg(obj)
         return super().eventFilter(obj, event)

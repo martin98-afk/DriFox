@@ -98,7 +98,7 @@ class TestDebouncedReloadDispatch:
         host._do_debounced_reload()
         assert full_calls == [1]
 
-    def test_multiple_targets_executed_and_merged(self, monkeypatch):
+    def test_multiple_targets_keep_plugin_identity(self, monkeypatch):
         host = _make_host()
         host._pending_reload_targets = {("p1", "agents"), ("p2", "commands")}
         results = {("p1", "agents"): {"agents": 2}, ("p2", "commands"): {"commands": True}}
@@ -109,13 +109,14 @@ class TestDebouncedReloadDispatch:
         )
         captured = []
         monkeypatch.setattr(
-            PluginHostService, "emit_plugin_changed", lambda self, r: captured.append(r)
+            PluginHostService,
+            "emit_plugin_changed",
+            lambda self, r, name="": captured.append((name, r)),
         )
         monkeypatch.setattr(PluginHostService, "_rebuild_watcher_prefixes", lambda self: None)
 
         host._do_debounced_reload()
-        assert captured and captured[0].get("agents") == 2
-        assert captured[0].get("commands") is True
+        assert captured == [("p1", {"agents": 2}), ("p2", {"commands": True})]
 
     def test_empty_targets_falls_back_to_full(self, monkeypatch):
         """无目标（理论不该发生）兜底全量，不空转"""

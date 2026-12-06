@@ -42,7 +42,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.widgets.anim_background import AnimationRegistry, BackgroundClock
+from app.widgets.anim_background import AnimationRegistry, BackgroundClock, _contain_size, _cover_source_rect, _scale_frame_for
 
 # 适配 _chat_frame 的 8px 圆角；SceneLayer 自身和内部图片标签都按此设置
 _CHAT_FRAME_RADIUS = 8
@@ -171,6 +171,9 @@ class _AnimRenderMixin:
         # 预缩放缓存：(_scaled 与 _frame 一一对应，几何变化时置空重算)
         self._scaled: Optional[QImage] = None
         self._scaled_key: Optional[tuple] = None
+        # perf: O1 解码线程预缩放成品（几何 key → 缩放图），随帧经
+        # on_animation_frame 下发；None/缺 key 时走同步兜底
+        self._pending_scaled: Optional[dict] = None
 
     def configure(self, fit: str, position: str) -> None:
         self._fit = fit or "cover"
@@ -179,9 +182,33 @@ class _AnimRenderMixin:
         self._scaled_key = None
         self.update()
 
-    def set_frame(self, image: Optional[QImage]) -> None:
+    def set_frame(self, image: Optional[QImage], dirty: Optional[QRect] = None) -> None:
+        if image is not self._frame:
+            self._scaled = self._scaled_key = None
         self._frame = image
-        self.update()
+        if dirty is None or image is None or self._fit == "tile" or image.devicePixelRatio() != 1:
+            self.update()
+            return
+        target = self.rect()
+        if target.isEmpty():
+            return
+        if self._fit == "contain":
+            src = image.rect()
+            w, h = _contain_size(src.width(), src.height(), target.width(), target.height())
+            target = QRect((target.width() - w) // 2, (target.height() - h) // 2, w, h)
+        else:
+            src = self.source_rect((image.width(), image.height()), (target.width(), target.height()))
+        # 平滑缩放会采样相邻像素，源端和目标端都留边，并向外取整。
+        visible = dirty.adjusted(-2, -2, 2, 2).intersected(src)
+        if not visible.isEmpty():
+            sx, sy = target.width() / src.width(), target.height() / src.height()
+            mapped = QRectF(
+                target.x() + (visible.x() - src.x()) * sx,
+                target.y() + (visible.y() - src.y()) * sy,
+                visible.width() * sx,
+                visible.height() * sy,
+            ).toAlignedRect()
+            self.update(mapped.adjusted(-1, -1, 1, 1).intersected(target))
 
     def set_opacity(self, opacity: float) -> None:
         """动画层透明度（QGraphicsOpacityEffect 的 painter 等价物）。
@@ -210,21 +237,19 @@ class _AnimRenderMixin:
         iw, ih = img.width(), img.height()
         if iw <= 0 or ih <= 0:
             return None
+        # perf: O1 短路——解码线程预缩放成品（key 不含 id(img)，随帧到达），
+        # 命中即直取；快照空/几何过期/isNull 一律落下方同步兜底（原逻辑不动）
+        pending = self._pending_scaled
+        if pending:
+            hit = pending.get(
+                (iw, ih, target.width(), target.height(), self._fit, self._position)
+            )
+            if hit is not None and not hit.isNull():
+                return hit
         key = (id(img), iw, ih, target.width(), target.height(), self._fit, self._position)
         if self._scaled is not None and self._scaled_key == key:
             return self._scaled
-        if self._fit == "contain":
-            scale = min(target.width() / iw, target.height() / ih)
-            w = max(1, int(iw * scale))
-            h = max(1, int(ih * scale))
-            scaled = img.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-        else:
-            # cover：先按可见段裁切，再缩放到目标尺寸（先裁后缩，省掉不可见
-            # 区域的重采样；与 drawImage(target, img, src) 的最终像素一致）
-            src = self.source_rect((iw, ih), (target.width(), target.height()))
-            scaled = img.copy(src).scaled(
-                target.width(), target.height(), Qt.IgnoreAspectRatio, Qt.SmoothTransformation
-            )
+        scaled = _scale_frame_for(img, target.width(), target.height(), self._fit, self._position)
         self._scaled = scaled
         self._scaled_key = key
         return scaled
@@ -262,18 +287,7 @@ class _AnimRenderMixin:
         """cover 模式下从源帧取的矩形（只取可见那段，不做整帧缩放）"""
         iw, ih = int(image_size[0]), int(image_size[1])
         tw, th = int(target_size[0]), int(target_size[1])
-        if iw <= 0 or ih <= 0 or tw <= 0 or th <= 0:
-            return QRect(0, 0, max(1, iw), max(1, ih))
-        scale = max(tw / iw, th / ih)
-        sw, sh = tw / scale, th / scale
-        sx = (iw - sw) / 2
-        if self._position == "top":
-            sy = 0.0
-        elif self._position == "bottom":
-            sy = ih - sh
-        else:
-            sy = (ih - sh) / 2
-        return QRect(int(sx), int(sy), max(1, int(sw)), max(1, int(sh)))
+        return _cover_source_rect(iw, ih, tw, th, self._position)
 
 
 class _AnimView(_AnimRenderMixin, QWidget):
@@ -366,6 +380,18 @@ class SceneLayer(QWidget):
         # 单例，不触碰 Qt 对象，事件循环内/外均安全）。重复 release 幂等。
         scene_pixmap_cache.acquire()
         self.destroyed.connect(scene_pixmap_cache.release)
+        # [历史] 曾在此用 self.destroyed.connect(...) 归还 AnimationRegistry 引用，
+        # 已证伪并移除：Qt 在 QWidget::~QWidget 链内部发射 destroyed，此时 Python
+        # wrapper 处于半销毁状态，槽体内任何真实 C-API 调用（weakref 解引用、
+        # 属性查找、QTimer.singleShot）都会 SIGSEGV。A/B 两版共 6 次验证。
+        #
+        # 正常路径（宿主主题/背景/动画切换）走 clear() → _clear() → unsubscribe()，
+        # 实测 10 次交替切换后 sources 稳态归零、预解码线程回落到基线。
+        #
+        # Qt 直接析构时由背景时钟在下一拍检查 sip.isdeleted 并回收源。
+        #
+        # 注意 scene_pixmap_cache.release 那个 destroyed 直连是安全的——零参数 bound
+        # method，PyQt 丢弃信号实参，不做任何对象求值。
 
     def set_canvas_provider(self, provider) -> None:
         """注入跨宿主画布求值函数（幂等，可重复调用）
@@ -414,7 +440,17 @@ class SceneLayer(QWidget):
         self._clear()
 
         if not cfg or not cfg.get("enabled", True):
+            # 切纯色主题/关壁纸：立即释放进程级壁纸位图组（4K 63~127MB/组，
+            # _MAX_SETS=2 极端 254MB）。其他窗口已持有的 pixmap 走 Qt 隐式共享
+            # 不受影响，代价仅切回壁纸时重解码一次（一次性 200-400ms）。
+            scene_pixmap_cache.clear()
             return
+
+        # 纯色形态（无 image 且无 anim）同理释放位图组
+        anim = cfg.get("animation")
+        has_anim = isinstance(anim, dict) and anim.get("enabled", True) and anim.get("src")
+        if not (cfg.get("image") and image_resolver) and not has_anim:
+            scene_pixmap_cache.clear()
 
         # 1. 整体透明度先读（传导给 color 底 / dim 蒙版 / 各图层）。
         # 原实现把 QGraphicsOpacityEffect 挂在整个 SceneLayer 上——effect
@@ -440,6 +476,11 @@ class SceneLayer(QWidget):
         image = cfg.get("image")
         if image and image_resolver:
             resolved = image_resolver(image)
+            # [M3] blur 先解析：它决定 premult 是过渡副本还是最终显示副本
+            try:
+                blur = float(cfg.get("blur", 0) or 0)
+            except (TypeError, ValueError):
+                blur = 0.0
             # [T43] source 与预乘副本走跨窗口共享缓存：同壁纸同参数全进程一份，
             # QLabel.setPixmap 走 Qt 隐式共享（引用计数），零复制。
             pix = scene_pixmap_cache.get_pixmap(
@@ -449,16 +490,23 @@ class SceneLayer(QWidget):
                 self._image_label = QLabel(self)
                 self._image_source_pixmap = pix
                 self._image_source_path = resolved
-                # 整体透明度预乘进图片 alpha（QGraphicsOpacityEffect 等价物）
-                pix = scene_pixmap_cache.get_pixmap(
-                    "premult",
-                    resolved,
-                    load=lambda p, o=self._layer_opacity: SceneLayer._load_premult(
-                        p, "source", o
-                    ),
-                    opacity_255=int(round(self._layer_opacity * 255)),
-                )
-                self._image_label.setPixmap(pix)
+                # 整体透明度预乘进图片 alpha（QGraphicsOpacityEffect 等价物）。
+                # [M3+] blur>0：本函数末尾同步烘 baked 并 setPixmap 顶替，premult
+                # 从不进入 paint（同一函数内无事件循环），故不构造也不挂未预乘
+                # source；几何未定导致烘焙早返回时 label 留空，resize 后
+                # _sync_content_geometry 重走烘焙。blur==0：premult 是最终显示
+                # 副本，仍走共享缓存。
+                if blur <= 0:
+                    self._image_label.setPixmap(
+                        scene_pixmap_cache.get_pixmap(
+                            "premult",
+                            resolved,
+                            load=lambda p, o=self._layer_opacity: SceneLayer._load_premult(
+                                p, "source", o
+                            ),
+                            opacity_255=int(round(self._layer_opacity * 255)),
+                        )
+                    )
                 self._image_label.setScaledContents(True)
                 self._sync_content_geometry()
                 # 图片也设圆角（避免溢出到 _chat_frame 圆角外）
@@ -467,10 +515,6 @@ class SceneLayer(QWidget):
                 )
                 self._image_label.show()
                 # blur 效果：离屏烘焙一次（加载时），之后 label 直接画烘焙结果
-                try:
-                    blur = float(cfg.get("blur", 0) or 0)
-                except (TypeError, ValueError):
-                    blur = 0.0
                 if blur > 0:
                     self._image_blur_radius = min(blur, 30.0)
                     self._blur_pad = int(self._image_blur_radius) * 2
@@ -479,8 +523,7 @@ class SceneLayer(QWidget):
 
         # 4. 动画层（动画 WebP / GIF，Qt 内置解码，不依赖系统媒体栈）
         # Z 序：静态图之上、dim 之下（dim 是给文字提可读性的压暗层）
-        anim = cfg.get("animation")
-        if isinstance(anim, dict) and anim.get("enabled", True) and anim.get("src"):
+        if has_anim:
             self._apply_animation(anim, image_resolver, self._layer_opacity)
 
         # 5. 前景图层（壁纸拆出的全画布图层，如人物）
@@ -593,13 +636,24 @@ class SceneLayer(QWidget):
         view.set_frame(first_frame)
         self._sync_content_geometry()
         view.show()
+        # perf: O1 挂载即登记几何给解码线程（幂等；首挂时 _anim_source 尚未
+        # 赋值，真正生效点在 _apply_animation 末尾 _sync_content_geometry）
+        if self._anim_source is not None:
+            geo = self._content_geometry()
+            self._anim_source.register_geometry(
+                id(self), (geo[2], geo[3], view._fit, view._position)
+            )
 
-    def on_animation_frame(self, image) -> None:
+    def on_animation_frame(self, image, pending=None) -> None:
         """帧源回调（主线程，由全局时钟驱动）"""
         view = self._anim_view
         if view is None or image is None:
             return
-        view.set_frame(image)
+        # 新帧没有预缩放结果时也要清掉上一帧，否则同尺寸下会画出旧画面。
+        view._pending_scaled = pending
+        source = self._anim_source
+        dirty = source.changed_rect_since(view._frame) if source is not None and source.current is image else None
+        view.set_frame(image, dirty)
 
     def clear(self) -> None:
         """清除所有内容层（公开入口，供宿主主题切换时释放动画订阅）"""
@@ -610,6 +664,8 @@ class SceneLayer(QWidget):
         if self._anim_view is not None:
             if self._anim_source is not None:
                 self._anim_source.unsubscribe(self)
+                # perf: O1 注销解码线程的预缩放几何（快照只持数值不持引用）
+                self._anim_source.unregister_geometry(id(self))
                 self._anim_source = None
             self._anim_view.hide()
             self._anim_view.deleteLater()
@@ -679,6 +735,12 @@ class SceneLayer(QWidget):
                 label.setGeometry(x, y, w, h)
         if self._anim_view is not None:
             self._anim_view.setGeometry(x, y, w, h)
+            # perf: O1 几何定版即登记预缩放目标（resize/configure 变更经此覆盖）
+            if self._anim_source is not None:
+                self._anim_source.register_geometry(
+                    id(self),
+                    (w, h, self._anim_view._fit, self._anim_view._position),
+                )
         # 几何变化后 blur 烘焙结果尺寸不再匹配 → 防抖重烘
         self._schedule_image_bake()
 
@@ -712,7 +774,8 @@ class SceneLayer(QWidget):
         """
         if self._image_label is None or self._image_blur_radius <= 0:
             return
-        if self._image_source_pixmap is None:
+        source = self._image_source_pixmap
+        if source is None:
             return
         geo = self._image_label.geometry()
         if geo.width() <= 0 or geo.height() <= 0:
@@ -720,21 +783,19 @@ class SceneLayer(QWidget):
         key = (geo.width(), geo.height(), self._image_blur_radius)
         if key == self._image_bake_key:
             return
-        scaled = self._image_source_pixmap.scaled(
-            geo.width(), geo.height(),
-            Qt.IgnoreAspectRatio, Qt.SmoothTransformation,
-        )
-        # [T43] baked（blur+预乘）副本走共享缓存：同壁纸同几何同 blur 同 opacity
-        # 的窗口（共享画布下两栏几何一致）全进程只烘一份。
+
+        def bake(_path):
+            scaled = source.scaled(
+                geo.width(), geo.height(), Qt.IgnoreAspectRatio, Qt.SmoothTransformation
+            )
+            blurred = _bake_blur(scaled, self._image_blur_radius)
+            return QPixmap.fromImage(_premultiply_opacity(blurred.toImage(), self._layer_opacity))
+
+        # 跨窗或拖回旧尺寸命中时，连缩放所需的临时全幅位图也无需分配。
         baked = scene_pixmap_cache.get_pixmap(
             "baked",
             self._image_source_path or "",
-            load=lambda p: QPixmap.fromImage(
-                _premultiply_opacity(
-                    _bake_blur(scaled, self._image_blur_radius).toImage(),
-                    self._layer_opacity,
-                )
-            ),
+            load=bake,
             width=geo.width(),
             height=geo.height(),
             opacity_255=int(round(self._layer_opacity * 255)),
@@ -758,6 +819,19 @@ class SceneLayer(QWidget):
         if event.type() == QEvent.Resize and watched is self.parent():
             self._sync_geometry()
         return super().eventFilter(watched, event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._anim_source is not None:
+            # 从隐藏恢复时立即预热，免等空闲时钟的 500 ms 下一拍。
+            self.on_animation_frame(self._anim_source.current)
+            BackgroundClock.instance().track(self._anim_source)
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        view = self._anim_view
+        if view is not None:
+            view._scaled = view._scaled_key = view._pending_scaled = None
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

@@ -10,15 +10,15 @@ R6 修复：4 处过滤条件改为"跳过非 TeamMail 的 hook 事件"，邮件
 （_hook_event="TeamMail"）视为真实用户问题。
 
 本测试覆盖：
-- ① mail-only session 的 user_msg_count==1 → 触发 _maybe_generate_topic_summary
-- ② _maybe_generate_topic_summary 对 mail 会话不提前 return（user_messages 非空）
+- ① mail-only session 的 user_msg_count==1 → 触发标题生成
+- ② 标题生成守卫对 mail 会话不提前 return（user_messages 非空）
 - ③ 历史问题卡片包含 TeamMail 邮件
 - ④ 非邮件 hook（SessionStart 等）仍跳过
 - ⑤ 徽章计数含邮件
 
 测试风格参考 test_team_mail_hook_event.py（mock 风格 + 过滤逻辑直接验证）。
 
-注：4 处过滤逻辑的"内容"（_on_send_clicked / _maybe_generate_topic_summary /
+注：4 处过滤逻辑的"内容"（_on_send_clicked / 标题生成守卫 /
 _toggle_history_questions_popup / _update_history_questions_badge）在 main_widget.py
 中被各种 GUI / 业务逻辑包裹。本测试聚焦过滤条件本身（核心修复点），避免依赖
 重型 main_widget 初始化（OpenAIChatToolWindow.__init__ 涉及 PyQt5 C++ + 重依赖）。
@@ -111,11 +111,11 @@ class TestOnSendClickedMailCount:
         assert user_msg_count == 2
 
 
-# ── ② _maybe_generate_topic_summary：mail 会话 user_messages 非空 ─────
+# ── ② 标题生成守卫：mail 会话 user_messages 非空 ─────
 
 
 class TestMaybeGenerateTopicSummaryMailPath:
-    """_maybe_generate_topic_summary 对 mail-only 会话：user_messages 非空（不提前 return）"""
+    """标题生成守卫对 mail-only 会话：user_messages 非空（不提前 return）"""
 
     def test_mail_only_yields_user_messages(self):
         """mail-only 会话 → user_messages 应非空（避免'No user messages found, skipping'）"""
@@ -246,80 +246,53 @@ class TestConsistencyAcrossAllFourSites:
     而不是复制过滤代码到测试（复制等于测自己的复制）。
     """
 
-    @staticmethod
-    def _count_team_mail_filters() -> int:
-        """用 AST 解析 main_widget.py，统计含 TeamMail 例外的 user 消息过滤点
+    def test_question_edge_uses_displayable_users_and_version_cache(self, qapp):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from app.main_widget import OpenAIChatToolWindow
+        from app.widgets.question_edge_navigator import QuestionEdgeNavigator
+        from PySide6.QtWidgets import QWidget
 
-        精确匹配两种过滤模式（均为 R6/R7 修复后的"含 TeamMail"逻辑）：
-        - 正向包含：`(not msg.get("_hook_event") or msg.get("_hook_event") == "TeamMail")`
-        - 反向跳过：`if msg.get("_hook_event") and msg.get("_hook_event") != "TeamMail": continue`
-        """
-        import ast
-        from pathlib import Path
-
-        src = Path("app/main_widget.py").read_text(encoding="utf-8")
-        tree = ast.parse(src)
-
-        # 统计正向包含模式：比较表达式中含 `_hook_event` 与 `TeamMail` 的 equality
-        pos_count = 0
-        neg_count = 0
-        for node in ast.walk(tree):
-            # 正向包含：Compare 含 == "TeamMail"（在 or 分支中）
-            if isinstance(node, ast.Compare):
-                for op, comp in zip(node.ops, node.comparators):
-                    if isinstance(op, ast.Eq) and isinstance(comp, ast.Constant) and comp.value == "TeamMail":
-                        pos_count += 1
-            # 反向跳过：NotEq "TeamMail"
-            if isinstance(node, ast.Compare):
-                for op, comp in zip(node.ops, node.comparators):
-                    if isinstance(op, ast.NotEq) and isinstance(comp, ast.Constant) and comp.value == "TeamMail":
-                        neg_count += 1
-        return pos_count + neg_count
-
-    def test_main_widget_team_mail_filter_count_exact(self):
-        """main_widget.py 中含 TeamMail 的过滤点数量应精确为 12（R6 4 + R7 5 + F1 1 + F4 Bug1 1 + 空白会话守卫 1）
-
-        计数演进（均为合理新增，语义见各自提交）：
-        - R6/R7 修复：9 处（标题生成/历史问题卡片 4 + 自动保存/归档/worker 识别 5）
-        - F1（停止重触发修复）：+1 处（_check_and_process_pending 停止冷却判定附近）
-        - F4 Bug1（round_index 口径统一）：+1 处（_get_current_user_round_index
-          改为含 TeamMail 例外，与全仓口径一致）
-        - 团队解散空白会话守卫：+1 处（_save_current_session_to_history 新增
-          has_user_message 守卫，拦截仅含 SessionStart hook 消息的空白会话落库）
-        """
-        count = self._count_team_mail_filters()
-        assert count == 12, f"含 TeamMail 的过滤点应精确为 12（R6 4 + R7 5 + F1 1 + F4 1 + 守卫 1），实际 {count} 处"
+        viewport = QWidget()
+        edge = QuestionEdgeNavigator(viewport)
+        session = SimpleNamespace(session_id="s", _messages_version=1, messages=[
+            {"role": "user", "content": "第一问"},
+            {"role": "user", "content": "内部通知", "_hook_event": "SessionStart"},
+            {"role": "user", "content": "团队邮件", "_hook_event": "TeamMail"},
+        ])
+        host = SimpleNamespace(_question_edge=edge, session_manager=Mock())
+        host.session_manager.get_current_session.return_value = session
+        OpenAIChatToolWindow._update_history_questions_badge(host)
+        assert [row.title for row in edge.rows] == ["第一问", "团队邮件"]
+        before = edge.rows
+        OpenAIChatToolWindow._update_history_questions_badge(host)
+        assert edge.rows is before
+        host._message_batch = [[session.messages[0]], [session.messages[2]]]
+        host.chat_layout = Mock()
+        host.chat_layout.count.return_value = 0
+        host._visible_batch_start = len(host._message_batch)
+        host._locate_and_scroll_to_batch = Mock(return_value=False)
+        host._scroll_to_target_node_index = Mock()
+        OpenAIChatToolWindow._jump_to_history_question(host, 1)
+        host._scroll_to_target_node_index.assert_called_once_with(1, 1, question_key=edge.rows[1].key)
 
     def test_no_bare_hook_event_filter_remains(self):
-        """main_widget.py 不应再残留裸 `not msg.get("_hook_event")`（不含 TeamMail 例外）的 **user 消息** 过滤
+        """main_widget.py 不应残留裸 `not msg.get("_hook_event")` 的 **user 消息** 过滤
 
-        允许保留的例外：
-        - assistant 消息过滤（`role == "assistant" and not _hook_event`）：TeamMail 是 user 角色，
-          与 assistant 过滤无关
-        - `_get_current_user_round_index`（round_index 语义 = 渲染的 user 卡片数；TeamMail 不渲染
-          卡片（_is_hook_message 跳过），故维持原过滤——见子任务 #10 判定理由）
+        显示/round 侧统一用 `_is_hook_message`（区分流式注入邮件与非流式普通邮件）；
+        保存/标题侧的 4 处 `not _hook_event or _hook_event == "TeamMail"` 是数据
+        语义（邮件触发的对话要保存/触发标题），不属于显示过滤，允许保留。
         """
         import re
         from pathlib import Path
 
         src = Path("app/main_widget.py").read_text(encoding="utf-8")
-        # 找裸 user 过滤（role == "user" + not _hook_event，无 TeamMail 例外）
+        # 裸 user 过滤（role == "user" + not _hook_event，无 TeamMail 例外）
         bare_user_patterns = re.findall(r'msg\.get\("role"\) == "user" and not msg\.get\("_hook_event"\)', src)
-        # 含 TeamMail 例外的正向模式（R6/R7 修复后）
-        with_exception = re.findall(r'not msg\.get\("_hook_event"\) or msg\.get\("_hook_event"\) == "TeamMail"', src)
-        # 裸 user 过滤只剩 round_index 1 处（判定保留，见 docstring）；其余必须全部含 TeamMail 例外
-        assert len(bare_user_patterns) <= 1, (
-            f"存在未修复的裸 user 过滤：{len(bare_user_patterns)} 处（允许最多 1 处 = "
-            f"_get_current_user_round_index 判定保留），含 TeamMail 例外 {len(with_exception)} 处"
+        assert len(bare_user_patterns) == 0, (
+            f"存在裸 user 过滤：{len(bare_user_patterns)} 处；"
+            "显示/round 路径应改用 _is_hook_message（区分注入邮件与普通邮件）"
         )
-        if bare_user_patterns:
-            # 确认这 1 处确实是 _get_current_user_round_index（L9366 附近）
-            idx = src.find(bare_user_patterns[0])
-            line = src[:idx].count("\n") + 1
-            assert 9360 <= line <= 9390, (
-                f"裸 user 过滤出现在 L{line}（应为 L9375 的 _get_current_user_round_index，"
-                f"该处判定保留：round 语义 = 渲染的 user 卡片数，TeamMail 不渲染卡片）"
-            )
 
     def test_all_four_sites_agree_on_mail_session(self):
         """mail-only session：所有过滤点一致认为有 1 个真实用户问题"""

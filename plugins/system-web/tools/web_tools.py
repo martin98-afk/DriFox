@@ -8,7 +8,10 @@ webfetch 优先走 TinyFish Fetch API（真浏览器渲染，JS 动态页面可�
 未配置 key 或请求失败时回退本地 httpx/bs4 实现。
 """
 
+import hashlib
 import re
+import threading
+from collections import OrderedDict
 from typing import TYPE_CHECKING, Optional
 
 from loguru import logger
@@ -100,14 +103,21 @@ def _api_key(tool_ctx, name: str) -> str:
     """读取搜索服务 API key：环境变量 → 插件配置 → schema 默认（E1 三级链）
 
     - 环境变量：TAVILY_API_KEY / TINYFISH_API_KEY（最高优先级）
-    - 插件配置：PluginConfigStore（plugin.json config_schema 声明，设置面板自动渲染）
+    - 插件配置：plugin.config.read 能力（plugin.json config_schema 声明）
     - 默认值：plugin.json config_schema.default（内置兜底）
+
+    取值链由宿主 PluginConfigStore 实现，插件不直连该模块。
     """
     _ensure_migrated()
-    from app.plugins.managers.plugin_config_store import PluginConfigStore
+    from app.plugins.sdk import caps_for
 
     key = "tavily_api_key" if name == "TAVILY_API_KEY" else "tinyfish_api_key"
-    val = PluginConfigStore().get(_PLUGIN_NAME, key)
+    try:
+        read = caps_for("plugin.config.read")
+        val = read(key, "")
+    except Exception as e:  # noqa: BLE001 - 能力不可用时按未配置处理
+        logger.warning(f"[system-web] 读取插件配置失败: {e}")
+        return ""
     return str(val or "")
 
 
@@ -210,12 +220,15 @@ _WEBFETCH_SCHEMA = {
     "type": "function",
     "function": {
         "name": "webfetch",
-        "description": "获取网页内容",
+        "description": "读取网页正文。长页按 next_offset 续读；传 snapshot 复用同一版正文。",
         "parameters": {
             "type": "object",
             "properties": {
                 "url": {"type": "string", "description": "网页URL"},
-                "format": {"type": "string", "description": "返回格式: html/text/markdown"},
+                "format": {"type": "string", "enum": ["html", "text", "markdown"]},
+                "offset": {"type": "integer", "minimum": 0, "description": "正文字符偏移，默认 0"},
+                "max_chars": {"type": "integer", "minimum": 1, "description": "每页正文字符数，默认 6000"},
+                "snapshot": {"type": "string", "description": "续读时传上一页返回的版本号"},
             },
             "required": ["url"],
         },
@@ -223,10 +236,39 @@ _WEBFETCH_SCHEMA = {
 }
 
 
-def _tinyfish_fetch(tool_ctx, url: str, fmt: str, max_chars: int):
+# 只缓存需要续读的页面，按会话、URL、格式和正文版本隔离。
+_pages = OrderedDict()
+_pages_lock = threading.Lock()
+_CACHE_CHARS = 2_000_000
+
+
+def _web_page(text, offset, size, scope, requested, cached=False):
+    end = offset + size
+    if not requested and offset == 0 and end >= len(text):
+        return ToolResult(True, content=text)
+    digest = requested if cached else hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
+    if requested and requested != digest:
+        return ToolResult(False, error="网页正文已更新，请从 offset=0 开始读取新版")
+    if offset > len(text):
+        return ToolResult(False, error=f"offset 超出正文长度 {len(text)}")
+    if end < len(text):
+        if scope[0] and len(text) <= _CACHE_CHARS:
+            with _pages_lock:
+                key = (*scope, digest)
+                _pages[key] = text
+                _pages.move_to_end(key)
+                while len(_pages) > 16 or sum(map(len, _pages.values())) > _CACHE_CHARS:
+                    _pages.popitem(last=False)
+        header = f"next_offset={end} snapshot={digest}"
+    else:
+        header = "has_more=false"
+    return ToolResult(True, content=f"[{header}]\n{text[offset:end]}")
+
+
+def _tinyfish_fetch(tool_ctx, url: str, fmt: str):
     """TinyFish Fetch API 抓取（真浏览器渲染，JS 动态页面可抓）。
 
-    成功返回 ToolResult；未配置 key、请求失败或结果为空返回 None（调用方回退本地实现）。
+    成功返回完整正文；未配置 key、请求失败或结果为空返回 None（调用方回退本地实现）。
     """
     key = _api_key(tool_ctx, "TINYFISH_API_KEY")
     if not key:
@@ -252,7 +294,7 @@ def _tinyfish_fetch(tool_ctx, url: str, fmt: str, max_chars: int):
         text = (results[0].get("text") or "") if results else ""
         if not text:
             return None
-        return ToolResult(True, content=text[:max_chars])
+        return text
     except Exception as e:
         logger.warning(f"[WebTools] TinyFish fetch error: {e}")
         return None
@@ -260,15 +302,29 @@ def _tinyfish_fetch(tool_ctx, url: str, fmt: str, max_chars: int):
 def _webfetch_impl(tool_ctx, **kwargs):
     url = kwargs.get("url", "")
     fmt = kwargs.get("format", "markdown")
-    max_chars = int(kwargs.get("max_chars") or 26000)
+    try:
+        offset = int(kwargs.get("offset", 0))
+        max_chars = int(kwargs.get("max_chars", 6000))
+    except (ValueError, TypeError):
+        return ToolResult(False, error="offset 和 max_chars 必须是整数")
+    if offset < 0 or max_chars < 1 or fmt not in ("markdown", "text", "html"):
+        return ToolResult(False, error="需要 offset ≥ 0、max_chars ≥ 1，格式为 markdown/text/html")
     if not url:
         return ToolResult(False, error="url 不能为空")
 
+    scope = (tool_ctx.get("session_id", ""), url, fmt)
+    requested = kwargs.get("snapshot", "")
+    if requested:
+        with _pages_lock:
+            cached = _pages.get((*scope, requested))
+        if scope[0] and cached is not None:
+            return _web_page(cached, offset, max_chars, scope, requested, cached=True)
+
     # TinyFish 优先；text 无对应输出格式，直接走本地实现
     if fmt in ("markdown", "html"):
-        result = _tinyfish_fetch(tool_ctx, url, fmt, max_chars)
-        if result is not None:
-            return result
+        text = _tinyfish_fetch(tool_ctx, url, fmt)
+        if text is not None:
+            return _web_page(text, offset, max_chars, scope, requested)
         logger.warning("[WebTools] TinyFish fetch unavailable, falling back to local fetch")
 
     import html2text
@@ -280,14 +336,14 @@ def _webfetch_impl(tool_ctx, **kwargs):
         response.raise_for_status()
         html_content = response.text
         if fmt == "html":
-            return ToolResult(True, content=html_content[:max_chars])
+            return _web_page(html_content, offset, max_chars, scope, requested)
         soup = BeautifulSoup(html_content, "html.parser")
         for element in soup(["script", "style", "nav", "footer", "header", "aside", "iframe", "noscript"]):
             element.decompose()
         if fmt == "text":
             text = soup.get_text(separator="\n")
             clean_text = _NEWLINE_PATTERN.sub("\n", text).strip()
-            return ToolResult(True, content=clean_text[:max_chars])
+            return _web_page(clean_text, offset, max_chars, scope, requested)
         # markdown
         h = html2text.HTML2Text()
         h.ignore_links = False
@@ -296,7 +352,7 @@ def _webfetch_impl(tool_ctx, **kwargs):
         h.ignore_emphasis = False
         md = h.handle(str(soup))
         md = _NEWLINE_PATTERN.sub("\n\n", md).strip()
-        return ToolResult(True, content=md[:max_chars])
+        return _web_page(md, offset, max_chars, scope, requested)
     except httpx.HTTPStatusError as e:
         return ToolResult(False, error=f"HTTP {e.response.status_code}: {url}")
     except Exception as e:

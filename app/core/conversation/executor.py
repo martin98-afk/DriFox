@@ -353,7 +353,7 @@ class ConversationExecutor:
                 for signal_name in ("retry_status", "error_occurred",
                                     "content_received", "reasoning_content_received",
                                      "tool_call_started", "tool_args_updated", "tool_result_received",
-                                     "question_asked", "permission_approval_requested", "thinking_started",
+                                     "question_asked", "permission_approval_requested", "thinking_started", "output_phase_finished",
                                      "retry_resolved", "compaction_status_changed"):
                     try:
                         signal = getattr(worker, signal_name, None)
@@ -461,6 +461,7 @@ class ConversationExecutor:
         safe_connect("content_received", "content_received")
         safe_connect("reasoning_content_received", "reasoning_content_received")
         safe_connect("thinking_started", "thinking_started")
+        safe_connect("output_phase_finished", "output_phase_finished")
         safe_connect("tool_call_started", "tool_call_started")
         safe_connect("tool_args_updated", "tool_args_updated")
         safe_connect("tool_result_received", "tool_result_received")

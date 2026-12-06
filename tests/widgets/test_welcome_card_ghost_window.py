@@ -33,8 +33,8 @@ SRC = (REPO_ROOT / "app" / "widgets" / "message_card.py").read_text(encoding="ut
 _TREE = ast.parse(SRC, filename="message_card.py")
 
 
-def _class(name: str) -> ast.ClassDef:
-    for node in ast.walk(_TREE):
+def _class(name: str, tree=_TREE) -> ast.ClassDef:
+    for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef) and node.name == name:
             return node
     raise AssertionError(f"未找到类 {name}")
@@ -135,7 +135,8 @@ def test_schedule_render_also_guards_invisible():
     对称性：MessageCard.ensure_rendered（创建 viewer 路径）与 CodeWebViewer.
     _schedule_render（setContent 渲染路径）都必须在不可见时推迟，避免弹出幽灵窗口。
     """
-    cv = _class("CodeWebViewer")
+    src = (REPO_ROOT / "app/widgets/card_viewers.py").read_text(encoding="utf-8")
+    cv = _class("CodeWebViewer", ast.parse(src))
     sr = _method(cv, "_schedule_render")
     # _schedule_render 内含 `if not self.isVisible(): self._render_deferred = True; return`
     found = False
@@ -176,7 +177,7 @@ def _build_tab_manager_like_tree():
     return content_stack, content_area, overlay_page, window_page, card
 
 
-def test_effectively_visible_all_stacked_layers_must_pass(_qt_app):
+def test_effectively_visible_all_stacked_layers_must_pass(qapp):
     """多层 QStackedWidget 嵌套时，`_is_effectively_visible` 必须遍历全部层级。
 
     回归：切换项目/新建标签页出现幽灵窗口（2026-08-20）。根因：原实现沿父链
@@ -197,7 +198,10 @@ def test_effectively_visible_all_stacked_layers_must_pass(_qt_app):
     # 覆盖层关闭 → 恢复可见
     content_stack.setCurrentWidget(content_area)
     assert card._is_effectively_visible() is True
-    content_stack.deleteLater()
+    import shiboken6 as sip
+
+    content_stack.close()
+    sip.delete(content_stack)
 
 
 # ══════════════════════════════════════════════════════════
@@ -210,7 +214,7 @@ def _method_src(cls: ast.ClassDef, name: str) -> str:
     return _method_text(m)
 
 
-def test_invalidate_welcome_card_hides_before_setparent_none(_qt_app):
+def test_invalidate_welcome_card_hides_before_setparent_none(qapp):
     """失效欢迎卡片时，必须在 setParent(None) 之前 hide()。
 
     回归（2026-08-20）：切换项目/新建标签页 → _invalidate_welcome_card →
@@ -234,18 +238,18 @@ def test_invalidate_welcome_card_hides_before_setparent_none(_qt_app):
     top.deleteLater()
 
 
-def test_invalidate_welcome_card_ast_hide_before_setparent(_qt_app):
+def test_invalidate_welcome_card_ast_hide_before_setparent(qapp):
     """AST：_invalidate_welcome_card 必须在 setParent(None) 之前调用 hide()。"""
     src = _get_main_widget_src_ast()
     text = _extract_method_text(src, "OpenAIChatToolWindow", "_invalidate_welcome_card")
-    idx_hide = text.find("hide()")
-    idx_setparent = text.find("setParent(None)")
+    idx_hide = text.find("cached.hide()")
+    idx_setparent = text.find("cached.setParent(None)")
     assert idx_hide != -1, "_invalidate_welcome_card 缺少 hide() 调用"
     assert idx_setparent != -1, "_invalidate_welcome_card 缺少 setParent(None)"
     assert idx_hide < idx_setparent, "setParent(None) 必须在 hide() 之后（防白窗一闪）"
 
 
-def test_clear_chat_area_hides_before_setparent(_qt_app):
+def test_clear_chat_area_hides_before_setparent(qapp):
     """AST：_clear_chat_area 的删除分支必须在 setParent(None) 之前 hide()。"""
     src = _get_main_widget_src_ast()
     text = _extract_method_text(src, "OpenAIChatToolWindow", "_clear_chat_area")

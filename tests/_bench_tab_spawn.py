@@ -83,7 +83,7 @@ def make_app():
         QCoreApplication.setAttribute(Qt.AA_UseOpenGLES)
     if _RENDER_SETTINGS.get("share_gl_contexts", True):
         QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
-    app = QApplication.instance() or QApplication([])
+    app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
     from app.utils.config import Settings
     from app.core.infra.webengine_profile import init_shared_web_profile
     from qfluentwidgets import setFontFamilies, setTheme, Theme

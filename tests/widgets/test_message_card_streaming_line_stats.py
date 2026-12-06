@@ -7,6 +7,7 @@
 
 import sys
 
+from bs4 import BeautifulSoup
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
@@ -60,10 +61,11 @@ def test_badge_shows_line_stats_and_hides_chars():
         add_lines=8,
         del_lines=3,
     )
-    assert 'class="tool-diff-stats tool-streaming-badge"' in html, "行数徽标必须复用完成框胶囊且为独立元素"
-    assert 'class="tool-diff-stats__add">+8</span>' in html
-    assert 'class="tool-diff-stats__del">-3</span>' in html
-    assert 'class="tool-diff-stats__sep">/</span>' in html
+    badge = BeautifulSoup(html, "html.parser").select_one(".tool-diff-stats.tool-streaming-badge")
+    assert badge is not None
+    assert [span.get_text() for span in badge.select(".tool-diff-stats__add")] == ["+8"]
+    assert [span.get_text() for span in badge.select(".tool-diff-stats__del")] == ["-3"]
+    assert [span.get_text() for span in badge.select(".tool-diff-stats__sep")] == ["/"]
     assert "字符" not in html
 
 
@@ -78,8 +80,10 @@ def test_badge_renders_zero_deletions_like_completed_card():
         add_lines=68,
         del_lines=0,
     )
-    assert 'class="tool-diff-stats__add">+68</span>' in html
-    assert 'class="tool-diff-stats__del">-0</span>' in html
+    badge = BeautifulSoup(html, "html.parser").select_one(".tool-diff-stats.tool-streaming-badge")
+    assert badge is not None
+    assert [span.get_text() for span in badge.select(".tool-diff-stats__add")] == ["+68"]
+    assert [span.get_text() for span in badge.select(".tool-diff-stats__del")] == ["-0"]
 
 
 def test_badge_keeps_char_count_for_other_tools():

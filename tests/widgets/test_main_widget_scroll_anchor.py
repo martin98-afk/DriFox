@@ -38,6 +38,7 @@ def _make_window(**overrides):
     # getattr 兜不住这个异常。凡走 _is_destroyed 守卫的方法都要靠它。
     win._is_destroyed = False
     win._pending_lazy_cards = []
+    win._batch_cards = []
     win._loading_session = False
     win._lazy_batch_timer_active = False
     win._is_widget_alive = lambda card: True
@@ -48,6 +49,11 @@ def _make_window(**overrides):
     # 裸 __new__ 实例 getattr 未定义属性会抛 RuntimeError —— 必须预置
     win._last_quota_log_at = 0.0
     win._initial_scroll_to_bottom = False
+    # [FIX-1] _ensure_height_batch 是「风暴主修 1a」新增调用：getattr 未定义属性
+    # 对裸 __new__ 实例抛 RuntimeError（同 _is_destroyed 先例）。预置 MagicMock
+    # 模拟「batch 已存在」→ 直接返回，begin() 幂等；不能用 None（chat_scroll_area
+    # 是 MagicMock 非 None，会走创建分支把 MagicMock 传给 QTimer(parent) 崩）。
+    win._height_batch = MagicMock()
     win._user_intentionally_away_from_bottom = False
     win._scroll_to_bottom = MagicMock()
     # _on_scroll_changed 依赖（滚动同步/定时器/历史加载）
@@ -421,6 +427,10 @@ class _AnchorHarness(QObject):
     # 跟随态贴底（invokeMethod 排队版，2026-10-15 折叠栏抖动修复引入）
     _schedule_bottom_snap = OpenAIChatToolWindow._schedule_bottom_snap
     _snap_bottom_queued = OpenAIChatToolWindow._snap_bottom_queued
+    # [FIX-1] 跳转置底压制锁：_snap_bottom_queued 执行前复查新增调用，
+    # 桩必须同步（方法自身 try/except AttributeError 兜底，类属性置 0 = 默认未锁）
+    _is_jump_scroll_locked = OpenAIChatToolWindow._is_jump_scroll_locked
+    _jump_scroll_lock_until = 0.0
     # _make_anchor_window 运行时注入的实例属性（类型声明供 pyright 收窄）
     _programmatic_scroll_depth: int
     _sync_scroll_maximum: Callable[[], int]
@@ -496,6 +506,18 @@ def _make_anchor_window(card_top, card_height, value, maximum=5000, streaming=Fa
 
     card.heightChanged.connect(win._on_message_card_height_changed)
     return win, card, bar
+
+
+def test_settled_height_resumes_quota_without_rebuilding_neighbors(qapp):
+    win, card, _ = _make_anchor_window(card_top=0, card_height=1200, value=300, away=True)
+    win._quota_waiting_for_height = True
+    win._schedule_quota_recheck = MagicMock()
+    win._virtual_scroll_timer = MagicMock()
+    win._virtual_scroll_timer.isActive.return_value = False
+    card.heightChanged.emit(1200)
+    card.heightChanged.emit(1200)
+    win._schedule_quota_recheck.assert_called_once_with(16)
+    win._virtual_scroll_timer.start.assert_not_called()
 
 
 def test_streaming_card_not_compensated_when_user_scrolled_away(qapp):
@@ -1014,3 +1036,191 @@ def test_flush_without_programmatic_ctx_still_works(qapp):
     batch.flush()
 
     bar.setValue.assert_called_once_with(1000)
+
+
+def test_scroll_button_fade_is_continuous_and_ends_hidden(qtbot, monkeypatch):
+    from PySide6.QtWidgets import QScrollArea, QWidget
+    from app.utils.design_tokens import Animations
+    from app.widgets.scroll_to_bottom_button import ScrollToBottomButton
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    host = QWidget()
+    qtbot.addWidget(host)
+    scroll = QScrollArea(host)
+    button = ScrollToBottomButton(host, anchor=scroll)
+    host.show()
+    scroll.verticalScrollBar().setRange(0, 100)
+    button.set_visible_pref(False)
+    assert button.graphicsEffect() is None
+    button.set_visible_pref(True)
+    anim = button._fade_anim
+    anim.setCurrentTime(anim.duration() // 2)
+    opacity = button.graphicsEffect().opacity()
+    assert 0 < opacity < 1
+    button.set_visible_pref(False)
+    assert button.graphicsEffect().opacity() == opacity
+    anim.setCurrentTime(anim.duration() // 2)
+    elapsed = anim.currentTime()
+    button.set_visible_pref(False)
+    assert anim.currentTime() == elapsed
+    button.set_visible_pref(True)
+    anim.setCurrentTime(anim.duration())
+    assert button.graphicsEffect().opacity() == 1
+    scroll.verticalScrollBar().setRange(0, 0)
+    button.set_visible_pref(True)
+    anim.setCurrentTime(anim.duration())
+    assert button.isHidden()
+
+def test_continuous_scroll_keeps_pending_viewport_update(qtbot):
+    from PySide6.QtCore import QTimer
+
+    timer = QTimer()
+    timer.setSingleShot(True)
+    timer.setInterval(60)
+    win = _make_window(_scroll_sync_timer=timer)
+    updates = []
+    timer.timeout.connect(lambda: updates.append(True))
+    # 确保在松手之前也能看到更新；真定时器测滚动信号对排期的影响。
+    wheel = QTimer()
+    wheel.setInterval(10)
+    wheel.timeout.connect(lambda: win._on_scroll_changed(150))
+    wheel.start()
+    try:
+        qtbot.waitUntil(lambda: len(updates) >= 2, timeout=1000)
+    finally:
+        wheel.stop()
+        timer.stop()
+
+
+def test_user_scroll_during_lazy_load_keeps_reading_position():
+    win = _make_window(_loading_session=True, _pending_lazy_cards=[_make_card()])
+    bar = win.chat_scroll_area.verticalScrollBar()
+    bar.value.return_value = 600
+    win._mark_user_scroll_input()
+    win._on_scroll_changed(600)
+    win._process_next_lazy_batch()
+    bar.setValue.assert_not_called()
+    win._scroll_to_bottom.assert_not_called()
+    assert win._user_intentionally_away_from_bottom
+
+
+def test_history_restore_after_initial_load_does_not_restart_sticky_scroll():
+    win = _make_window(_initial_scroll_to_bottom=True, _pending_lazy_cards=[_make_card()])
+    win._process_next_lazy_batch()
+    win._scroll_to_bottom.assert_not_called()
+
+
+def test_wheel_requests_visible_cards_while_scrolling(qtbot):
+    from PySide6.QtCore import QPoint, QTimer, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QApplication, QScrollArea
+
+    from app.utils.scroll_tuning import install_fast_wheel, set_wheel_input_hook
+
+    win, container, layout = _make_placeholder_window()
+    area = QScrollArea()
+    qtbot.addWidget(area)
+    win.chat_scroll_area = area
+    area.setWidgetResizable(True)
+    win._message_batch = [[{"role": "assistant", "content": f"回复 {idx}"}] for idx in range(64)]
+    for idx in range(len(win._message_batch)):
+        assert win._install_batch_placeholder(idx, 100, layout.count())
+    area.setWidget(container)
+    area.resize(400, 320)
+    area.show()
+    qtbot.waitUntil(lambda: area.verticalScrollBar().maximum() > 6000)
+    bar = area.verticalScrollBar()
+    bar.setValue(bar.maximum())
+    install_fast_wheel(area)
+    set_wheel_input_hook(area, win._mark_user_scroll_input)
+    timer = QTimer(area)
+    timer.setSingleShot(True)
+    win._scroll_sync_timer = timer
+    landings = []
+    timer.timeout.connect(lambda: landings.append(win._viewport_reading_position()))
+    bar.valueChanged.connect(lambda value: win._on_scroll_changed(value))
+    viewport = area.viewport()
+    pos = viewport.rect().center()
+    for _ in range(12):
+        wheel = QWheelEvent(
+            pos, viewport.mapToGlobal(pos), QPoint(0, 48), QPoint(), Qt.NoButton, Qt.NoModifier, Qt.ScrollUpdate, False
+        )
+        QApplication.sendEvent(viewport, wheel)
+        qtbot.wait(15)
+    assert bar.value() == bar.maximum() - 12 * 48
+    # _scroll_sync_timer 滚动中同步拍已从 32ms 收敛到 100ms（singleShot）：
+    # 12×15ms=180ms 的滚轮突发内只够 1 拍，不再要求 >=2。真正的正确性由
+    # 下方「停手后末拍收敛到最终视口位置」保证（跟手由 Qt 原生滚动条负责）。
+    assert len(landings) >= 1
+    expected = win._viewport_reading_position()
+    qtbot.waitUntil(lambda: landings[-1] == expected)
+
+
+def test_small_wheel_up_survives_delayed_layout_at_bottom(qtbot):
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QApplication, QScrollArea, QWidget
+
+    from app.utils.scroll_tuning import install_fast_wheel, set_wheel_input_hook
+
+    win = _make_window(_loading_session=True)
+    area = win.chat_scroll_area = QScrollArea()
+    qtbot.addWidget(area)
+    content = QWidget()
+    content.setFixedHeight(2400)
+    area.setWidget(content)
+    area.show()
+    bar = area.verticalScrollBar()
+    qtbot.waitUntil(lambda: bar.maximum() > 1000)
+    bar.setValue(bar.maximum())
+    install_fast_wheel(area)
+    set_wheel_input_hook(area, win._mark_chat_wheel_input, with_event=True)
+    bar.valueChanged.connect(lambda value: win._on_scroll_changed(value))
+    viewport = area.viewport()
+
+    def wheel(dy):
+        pos = viewport.rect().center()
+        event = QWheelEvent(
+            pos, viewport.mapToGlobal(pos), QPoint(0, dy), QPoint(), Qt.NoButton, Qt.NoModifier, Qt.ScrollUpdate, False
+        )
+        QApplication.sendEvent(viewport, event)
+
+    for _ in range(4):
+        wheel(3)
+        value = bar.value()
+        assert not win._should_follow_bottom()
+        win._pending_lazy_cards = [_make_card()]
+        win._process_next_lazy_batch()
+        assert bar.value() == value
+    # Qt 自发钳到新上界，随后布局再次增长。上滚意图应一直有效。
+    bar.setMaximum(bar.value() - 2)
+    assert not win._should_follow_bottom()
+    content.setFixedHeight(2500)
+    qtbot.waitUntil(lambda: bar.value() < bar.maximum())
+    assert not win._should_follow_bottom()
+    wheel(-1000)
+    assert win._should_follow_bottom()
+
+
+def test_reading_offset_stays_in_reply_after_estimated_height_shrinks(qtbot):
+    from PySide6.QtWidgets import QScrollArea, QWidget
+
+    win, container, layout = _make_placeholder_window()
+    area = win.chat_scroll_area = QScrollArea()
+    qtbot.addWidget(area)
+    area.setWidgetResizable(True)
+    area.resize(400, 320)
+    for height in (500, 3400, 4000):
+        widget = QWidget(container)
+        widget.setFixedHeight(height)
+        layout.addWidget(widget)
+    card = layout.itemAt(1).widget()
+    area.setWidget(container)
+    area.show()
+    bar = area.verticalScrollBar()
+    bar.setValue(card.y() + 2800)
+    win._viewport_reading_anchor = (card, card.y() - bar.value())
+    card.setFixedHeight(140)
+    layout.activate()
+    win._restore_reading_offset()
+    assert bar.value() == card.y()

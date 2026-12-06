@@ -21,10 +21,12 @@ from __future__ import annotations
 
 import json
 import re
+from itertools import islice
 from typing import Any, Dict, List
 
-from app.plugins.contracts.context_policy import ALL_STAGES, CACHE_NONE, TierOutcome
-from app.plugins.sdk import cfg_int, count_messages_tokens
+from app.core.context import TextTransformMemo
+from app.plugins.contracts.context_policy import CACHE_NONE, STAGE_INGEST, TierOutcome, needs_tool_projection
+from app.plugins.sdk import cfg_int
 
 # 触发骨架化的 JSON 正文长度（字符）
 _DEFAULT_MAX_CHARS = 8000
@@ -42,6 +44,9 @@ _MAX_DEPTH = 6
 # 判断内容是否以 JSON 容器开头（避免 lstrip 复制大字符串）
 _JSON_START_RE = re.compile(r"\s*[\{\[]")
 
+_SHAPE_MEMO_MAX = 512
+_shape_memo = TextTransformMemo(_SHAPE_MEMO_MAX, max_bytes=4 * 1024 * 1024)
+
 
 def _shrink(value: Any, depth: int = 0) -> Any:
     """递归骨架化：返回值仍是可 JSON 序列化的结构。"""
@@ -57,12 +62,11 @@ def _shrink(value: Any, depth: int = 0) -> Any:
         # 已骨架化的对象：带省略标记且键数在上限内，原样返回（保证幂等）
         if "_omitted_keys" in value and len(value) <= _MAX_KEYS + 1:
             return value
-        items = list(value.items())
         out: Dict[str, Any] = {}
-        for k, v in items[:_MAX_KEYS]:
+        for k, v in islice(value.items(), _MAX_KEYS):
             out[str(k)] = _shrink(v, depth + 1)
-        if len(items) > _MAX_KEYS:
-            out["_omitted_keys"] = len(items) - _MAX_KEYS
+        if len(value) > _MAX_KEYS:
+            out["_omitted_keys"] = len(value) - _MAX_KEYS
         return out
     if isinstance(value, list):
         # 已骨架化的数组：头 + {"_omitted"} + 尾，原样返回（保证幂等）
@@ -81,19 +85,22 @@ def _shrink(value: Any, depth: int = 0) -> Any:
 
 
 def shape_json_text(text: str) -> str:
-    """骨架化 JSON 文本；非 JSON 或无法缩短时原样返回。"""
-    stripped = text.strip()
-    if not stripped or stripped[0] not in "{[":
-        return text
+    """骨架化 JSON 文本；非 JSON 或无法缩短时原样返回（纯函数、幂等）。"""
+    hit = _shape_memo.get(text)
+    if hit is not None:
+        return hit
+    if not _JSON_START_RE.match(text):
+        return _shape_memo.put(text, text)
     try:
-        data = json.loads(stripped)
+        data = json.loads(text.strip())
     except Exception:
-        return text
+        return _shape_memo.put(text, text)
     try:
         shaped = json.dumps(_shrink(data), ensure_ascii=False, separators=(",", ":"))
     except Exception:
-        return text
-    return shaped if len(shaped) < len(text) else text
+        return _shape_memo.put(text, text)
+    out = shaped if len(shaped) < len(text) else text
+    return _shape_memo.put(text, out)
 
 
 class ToolResultShapeTier:
@@ -102,7 +109,7 @@ class ToolResultShapeTier:
     order = 18
     # 设置页细项行副标题（component_items 走 AST 静态读取，仅支持字面量）
     description = "超长 JSON 工具结果保留结构骨架（键名、数组头尾、长串截断），输出仍是合法 JSON，避免字符截断切碎结构；非 JSON 内容不动"
-    stages = frozenset(ALL_STAGES)
+    stages = frozenset({STAGE_INGEST})
     cache_impact = CACHE_NONE
 
     def _limit(self) -> int:
@@ -111,7 +118,7 @@ class ToolResultShapeTier:
     def should_apply(self, view) -> bool:
         limit = self._limit()
         for m in view.messages:
-            if m.get("role") != "tool":
+            if not needs_tool_projection(m):
                 continue
             c = m.get("content")
             if isinstance(c, str) and len(c) > limit and _JSON_START_RE.match(c):
@@ -124,7 +131,7 @@ class ToolResultShapeTier:
         changed = 0
         for m in view.messages:
             c = m.get("content")
-            if m.get("role") == "tool" and isinstance(c, str) and len(c) > limit:
+            if needs_tool_projection(m) and isinstance(c, str) and len(c) > limit:
                 new_content = shape_json_text(c)
                 if new_content != c:
                     m = {**m, "content": new_content}
@@ -132,11 +139,8 @@ class ToolResultShapeTier:
             result.append(m)
         if changed == 0:
             return TierOutcome(messages=list(view.messages), saved_tokens=0, note="无超长 JSON")
-        try:
-            saved = max(0, view.used_tokens - count_messages_tokens(result))
-        except Exception:
-            saved = 0
-        return TierOutcome(messages=result, saved_tokens=saved, note=f"骨架化 {changed} 条 JSON 结果")
+        # [#R6] saved 由 pipeline 统一增量计（同 tool_prune），不再全量 count。
+        return TierOutcome(messages=result, saved_tokens=0, note=f"骨架化 {changed} 条 JSON 结果")
 
 
 def register(registry):

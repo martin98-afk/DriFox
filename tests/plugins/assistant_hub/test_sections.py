@@ -12,7 +12,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6.QtWidgets")
 
-from PySide6.QtWidgets import QApplication, QWidget  # noqa: E402
+from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget  # noqa: E402
 
 _APP = QApplication.instance() or QApplication([])
 
@@ -124,6 +124,43 @@ def test_experience_section_reload(qtbot=None):
     chip.clicked.emit()
     assert opened == ["工作流"]
 
+def test_experience_reload_shrinks_height_without_resize(qtbot=None):
+    """回归：分类减少后钉高立即收缩，不依赖后续 resize 事件。
+
+    根因：新 chip addWidget 后处于 hidden（WA_WState_Hidden，布局激活才 show），
+    布局 item 对 hidden widget 返回空 sizeHint → heightForWidth=0 → 钉高守卫
+    跳过，容器 min/max 滞留旧值，外层滚动区留大片空白。修法=addWidget 后立即
+    show() + invalidate 父链（同 MemorySection.set_sections）。
+    """
+    s = sections.ExperienceSection()
+    # 宿主里点刷新时布局已激活、宽度已定：测试用激活布局的 host 模拟该状态
+    W = 900
+    host = QWidget()
+    host.resize(W, 400)
+    lay = QVBoxLayout(host)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.addWidget(s)
+    lay.activate()
+    real_w = max(1, s._chips_host.width())
+    many = [{"category": f"分类{i:02d}", "count": 1} for i in range(31)]
+    few = [{"category": f"分类{i:02d}", "count": 1} for i in range(5)]
+    s.reload_categories(many)
+    hfw_many = s._chips_row.heightForWidth(real_w)
+    assert hfw_many > 0
+    assert s._chips_host.minimumHeight() == hfw_many
+
+    s.reload_categories(few)
+    hfw_few = s._chips_row.heightForWidth(real_w)
+    assert 0 < hfw_few < hfw_many
+    # 修复前：sync 因 rows_h=0 跳过钉高，host 的 min/max 滞留 hfw_many
+    assert s._chips_host.minimumHeight() == hfw_few
+    assert s._chips_host.maximumHeight() == hfw_few
+
+    # 清空后高度归零（empty 提示行接手，不留滞留高度）
+    s.reload_categories([])
+    assert s._chips_host.minimumHeight() <= 1
+
+
 
 def test_experience_section_delete_signal(qtbot=None):
     s = sections.ExperienceSection()
@@ -177,3 +214,39 @@ def test_text_view_overlay_readonly(qtbot=None):
     d = overlays.TextViewOverlay("查看", "内容文本", editable=False, parent=host)
     assert d._edit.toPlainText() == "内容文本"
     assert d._edit.isReadOnly()
+
+
+def test_subagent_editor_round_trips_external_profile(tmp_path, monkeypatch):
+    from app.plugins.registries.contribution_registry import ContributionRegistry
+    from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
+
+    page = _load("subagent_page", "subagent_page.py")
+    monkeypatch.setattr(page, "_persona_choices", lambda: ["none"])
+    registry = SubAgentExecutorRegistry()
+    registry.register("acp", lambda **kw: None, "demo")
+    monkeypatch.setattr(SubAgentExecutorRegistry, "get_instance", lambda: registry)
+    contributions = ContributionRegistry()
+    monkeypatch.setattr(ContributionRegistry, "get_instance", lambda: contributions)
+    mgr = sys.modules["assistant_hub_manager"].AssistantManager
+    mgr.reset_instance()
+    store, core = mgr.get_instance(root_dir=str(tmp_path / "hub")).subagent_store()
+    original = store.create(name="审阅", description="检查结果", yuan="legacy", permission={"custom": "ask"})
+    parent = QWidget()
+    dialog = page._Editor(store, core, original, parent)
+    dialog.cb_tier.setCurrentIndex(dialog.cb_tier.findData("medium"))
+    dialog.cb_executor.setCurrentIndex(dialog.cb_executor.findData("acp"))
+    dialog.ed_options.setText("[]")
+    dialog._save()
+    assert store.get(original.id) == original
+    dialog.ed_options.setText('{"provider":"demo"}')
+    dialog.ed_steps.setText("8")
+    dialog._save()
+    edited = store.get(original.id)
+    assert edited.permission == {"custom": "ask"} and edited.yuan == "legacy"
+    assert edited.executor == {"kind": "acp", "provider": "demo"} and edited.steps == 8
+    assert edited.model_tier == "medium"
+    registry.unregister_plugin("demo")
+    reopened = page._Editor(store, core, edited, parent)
+    reopened.ed_desc.setText("新的说明")
+    reopened._save()
+    assert store.get(original.id).executor == edited.executor

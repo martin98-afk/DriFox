@@ -169,7 +169,7 @@ class TestSearchInfrastructure:
         assert _visible_names(card) == ["智谱AI"], "过滤结果应生效"
 
     def test_empty_label_text_switches_by_context(self, card):
-        """R1-3：无关键词时文案是「暂无服务商」，有词时才是「未找到匹配…」"""
+        """R1-3：无关键词时文案是「暂无供应商」，有词时才是「未找到匹配…」"""
         _search(card, "zzz")
         assert "未找到匹配「zzz」" in card._empty_label.text()
 
@@ -177,7 +177,7 @@ class TestSearchInfrastructure:
         card.providers = {}
         _search(card, "")
         assert not card._empty_label.isHidden()
-        assert card._empty_label.text() == "暂无服务商", f"实际 {card._empty_label.text()!r}"
+        assert card._empty_label.text() == "暂无供应商", f"实际 {card._empty_label.text()!r}"
 
     def test_search_bar_survives_rebuild(self, card):
         """回归：搜索框不得在重建中被摘出布局（否则用户无法继续输入）"""

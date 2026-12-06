@@ -27,7 +27,7 @@ from PySide6.QtCore import QCoreApplication, Qt  # noqa: E402
 QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-_app = QApplication.instance() or QApplication(sys.argv)
+_app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
 from app.widgets import card_render_core as mc  # noqa: E402
 from app.widgets import card_viewers as _cv  # noqa: E402

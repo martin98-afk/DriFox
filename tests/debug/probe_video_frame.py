@@ -39,7 +39,7 @@ class ProbeSink(QVideoSink):
 
 
 def main():
-    app = QApplication(sys.argv)
+    app = QApplication([*sys.argv, "-platform", "offscreen"])
     sink = ProbeSink()
     player = QMediaPlayer()
     player.setVideoOutput(sink)

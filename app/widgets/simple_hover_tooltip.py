@@ -24,7 +24,7 @@
 
 from typing import Optional
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, Slot
 from PySide6.QtGui import (
     QColor,
     QCursor,
@@ -171,7 +171,7 @@ def _prune_dead_tooltips():
     alive = []
     for tt in _tooltip_instances:
         try:
-            if tt is None or shiboken6.isValid(tt):
+            if tt is None or not sip.isValid(tt):
                 continue
             alive.append(tt)
         except RuntimeError:
@@ -600,6 +600,7 @@ class _HoverTooltipFilter(QObject):
             except RuntimeError:
                 pass
 
+    @Slot()
     def _cleanup(self):
         # 幂等防重入：触发路径唯一（parent.destroyed），重入安全保底
         if getattr(self, "_cleaned", False):

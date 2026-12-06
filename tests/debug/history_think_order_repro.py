@@ -45,7 +45,7 @@ PROBE = """
 
 
 def main() -> None:
-    app = QApplication(sys.argv)
+    app = QApplication([*sys.argv, "-platform", "offscreen"])
     init_shared_web_profile()
 
     card = MessageCard(role="assistant")

@@ -14,7 +14,7 @@ your-plugin/
 └── loop_policies/*.py           ← 每个文件暴露 register(registry)
 ```
 
-### 契约接口（app/plugins/contracts/loop_policy.py）
+### 契约接口（`app.plugins.contracts.loop_policy`，可 import）
 
 ```python
 class LoopDecision(Enum): CONTINUE = "continue"; STOP = "stop"
@@ -69,6 +69,6 @@ def register(registry):
 
 ### 参考
 
-- 契约：`app/plugins/contracts/loop_policy.py`；注册表：`app/plugins/registries/loop_policy_registry.py`
+- 契约：`app.plugins.contracts.loop_policy`；注册表：`app.plugins.registries.loop_policy_registry`（均可 import）
 - 系统案例：`plugins/system-loop-policies/loop_policies/`
 - 引擎级案例：`plugins/assistant_hub/loop_policies/single_turn.py`（单回合钳制，记忆整理场景）

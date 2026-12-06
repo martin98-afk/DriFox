@@ -40,6 +40,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from app.core.conversation.chat_session import ChatSession
+
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 _SRC_PATH = _REPO_ROOT / "app" / "main_widget.py"
 
@@ -113,6 +115,24 @@ class TestWelcomeCardTeamFilter:
             "_refresh_welcome_card_data 必须经 _collect_welcome_sessions 收集推荐列表。"
         )
 
+    def test_team_leave_saves_before_clearing_markers(self):
+        """_handle_team_leave 必须先保存会话再清团队标记
+
+        2026-11-29 实证：模板团队新建窗口以分支方式复制会话（新 session_id，
+        尚未入库），解散团队时 _handle_team_leave 先清 _team_run_id，随后关窗
+        的 _auto_save 走「新会话首次入库」，team_* 全空 → 成员会话副本混进
+        欢迎卡片「最近会话」（5 个窗口一次解散产出 5 条）。
+        """
+        tree = _load_module_ast()
+        cls = _get_class(tree, "OpenAIChatToolWindow")
+        method = _get_method(cls, "_handle_team_leave")
+        src = ast.unparse(method)
+        save_pos = src.find("_auto_save_current_session")
+        clear_pos = src.find("self._team_run_id")
+        assert save_pos != -1, "_handle_team_leave 必须在离队前落盘当前会话（否则团队元数据丢失）"
+        assert clear_pos != -1
+        assert save_pos < clear_pos, "离队前保存必须早于清空 _team_run_id，否则落库时团队字段已丢"
+
     def test_switch_to_session_syncs_team_markers(self):
         """_switch_to_session_by_id 加载会话后必须同步团队标记（F4）"""
         tree = _load_module_ast()
@@ -128,7 +148,7 @@ class TestWelcomeCardTeamFilter:
         tree = _load_module_ast()
         cls = _get_class(tree, "OpenAIChatToolWindow")
         method = _get_method(cls, "_switch_to_session_by_id")
-        assert _source_contains(method, "interrupted = self.backend.stop_streaming()"), (
+        assert _source_contains(method, "interrupted = self.backend.stop_streaming("), (
             "_switch_to_session_by_id 必须接收 stop_streaming() 返回值（中断消息），否则切换会话时被打断的回复丢失。"
         )
         assert _source_contains(method, "self._apply_interrupted_messages_to_session(interrupted)"), (
@@ -139,7 +159,7 @@ class TestWelcomeCardTeamFilter:
         )
         # 顺序：stop_streaming 在 _save_current_session_to_history 之前
         src = ast.unparse(method)
-        stop_pos = src.find("self.backend.stop_streaming()")
+        stop_pos = src.find("self.backend.stop_streaming(")
         save_pos = src.find("self._save_current_session_to_history()")
         assert stop_pos != -1 and save_pos != -1
         assert stop_pos < save_pos, "必须先停止流式（应用中断消息）再保存，否则保存的是缺 partial 的旧消息。"
@@ -160,13 +180,13 @@ class TestLoadSessionFromRecordInterrupt:
         tree = _load_module_ast()
         cls = _get_class(tree, "OpenAIChatToolWindow")
         method = _get_method(cls, "_load_session_from_record")
-        assert _source_contains(method, "self.backend.finalize_stop()"), (
+        assert _source_contains(method, "self.backend.finalize_stop("), (
             "_load_session_from_record 打断流式时必须同步 finalize_stop() 拿中断消息，"
             "否则 deferred finalize 被 _session_switched 哨兵拦截 → partial 丢失。"
         )
         # 顺序：同步 finalize 在 _session_switched = True 之前
         src = ast.unparse(method)
-        fin_pos = src.find("self.backend.finalize_stop()")
+        fin_pos = src.find("self.backend.finalize_stop(")
         sentinel_pos = src.find("self._session_switched = True")
         assert fin_pos != -1 and sentinel_pos != -1
         assert fin_pos < sentinel_pos, "同步 finalize 必须在哨兵置位之前"
@@ -274,15 +294,7 @@ class TestTeamDisbandBlankSessionGuard:
         cls = _get_class(tree, "OpenAIChatToolWindow")
         method = _get_method(cls, "_save_current_session_to_history")
         src = ast.unparse(method)
-        assert "_hook_event" in src, (
-            "_save_current_session_to_history 必须按 _hook_event 过滤 hook 消息，"
-            "否则团队解散时仅含 SessionStart 指引的空白会话会被落库。"
-        )
-        assert "'TeamMail'" in src or '"TeamMail"' in src, (
-            "守卫必须放行 TeamMail 消息（团队邮件触发的对话应正常保存）。"
-        )
-        # 守卫必须在 _session_dirty 检查之前（先判定有没有真实用户消息）
-        guard_pos = src.find("_hook_event")
+        guard_pos = src.find("self._session_has_history_to_save(session)")
         dirty_pos = src.find("self._session_dirty")
         assert guard_pos != -1 and dirty_pos != -1, "守卫与脏标记检查均需存在"
         assert guard_pos < dirty_pos, (
@@ -294,7 +306,7 @@ class TestTeamDisbandBlankSessionGuard:
         from app.main_widget import OpenAIChatToolWindow
 
         inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
-        session = MagicMock()
+        session = ChatSession()
         session.messages = [
             {"role": "user", "content": "<session-start-hook>团队指引", "_hook_event": "SessionStart"},
         ]
@@ -311,14 +323,14 @@ class TestTeamDisbandBlankSessionGuard:
         inst._save_current_session_to_history()
 
         inst.history_manager.save_session.assert_not_called()
-        inst.history_manager.update_session.assert_not_called()
+        inst.history_manager.update_session_by_id.assert_not_called()
 
     def test_team_mail_session_saved(self):
         """TeamMail 消息（团队邮件触发的对话）→ 正常保存"""
         from app.main_widget import OpenAIChatToolWindow
 
         inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
-        session = MagicMock()
+        session = ChatSession()
         session.messages = [
             {"role": "user", "content": "📨 **来自 [build@win_1] 的任务邮件：**", "_hook_event": "TeamMail"},
             {"role": "assistant", "content": "收到，开始处理"},
@@ -328,7 +340,7 @@ class TestTeamDisbandBlankSessionGuard:
         inst.session_manager = MagicMock()
         inst.session_manager.get_current_session.return_value = session
         inst.history_manager = MagicMock()
-        inst.history_manager.find_index_by_session_id.return_value = None
+        inst.history_manager.update_session_by_id.return_value = False
         inst._session_dirty = True
         inst._current_session_id = "mail_1"
         inst._current_project = "默认项目"
@@ -338,8 +350,8 @@ class TestTeamDisbandBlankSessionGuard:
         inst._get_team_members_snapshot_json = lambda: ""
         inst._resolve_session_project_fallback = lambda *a, **k: "默认项目"
         inst._get_current_worktree_path = lambda: ""
-        inst._history_card = None
-        inst._refresh_history_page_if_active = None
+        inst._window_id = "test-window"
+        inst._notify_history_data_changed = MagicMock()
         inst._update_node_preview = MagicMock()
 
         inst._save_current_session_to_history()
@@ -351,7 +363,7 @@ class TestTeamDisbandBlankSessionGuard:
         from app.main_widget import OpenAIChatToolWindow
 
         inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
-        session = MagicMock()
+        session = ChatSession()
         session.messages = [
             {"role": "user", "content": "帮我分析这段代码"},
             {"role": "assistant", "content": "好的"},
@@ -361,7 +373,7 @@ class TestTeamDisbandBlankSessionGuard:
         inst.session_manager = MagicMock()
         inst.session_manager.get_current_session.return_value = session
         inst.history_manager = MagicMock()
-        inst.history_manager.find_index_by_session_id.return_value = None
+        inst.history_manager.update_session_by_id.return_value = False
         inst._session_dirty = True
         inst._current_session_id = "real_1"
         inst._current_project = "默认项目"
@@ -371,8 +383,8 @@ class TestTeamDisbandBlankSessionGuard:
         inst._get_team_members_snapshot_json = lambda: ""
         inst._resolve_session_project_fallback = lambda *a, **k: "默认项目"
         inst._get_current_worktree_path = lambda: ""
-        inst._history_card = None
-        inst._refresh_history_page_if_active = None
+        inst._window_id = "test-window"
+        inst._notify_history_data_changed = MagicMock()
         inst._update_node_preview = MagicMock()
 
         inst._save_current_session_to_history()
@@ -392,7 +404,7 @@ class TestTeamDisbandBlankSessionGuard:
         from app.main_widget import OpenAIChatToolWindow
 
         inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
-        session = MagicMock()
+        session = ChatSession()
         session.messages = [
             {"role": "user", "content": "任务", "_hook_event": "TeamMail"},
             {"role": "assistant", "content": "收到"},
@@ -402,7 +414,7 @@ class TestTeamDisbandBlankSessionGuard:
         inst.session_manager = MagicMock()
         inst.session_manager.get_current_session.return_value = session
         inst.history_manager = MagicMock()
-        inst.history_manager.find_index_by_session_id.return_value = None
+        inst.history_manager.update_session_by_id.return_value = False
         inst._session_dirty = True
         inst._current_session_id = "mail_2"
         inst._current_project = "默认项目"
@@ -411,8 +423,8 @@ class TestTeamDisbandBlankSessionGuard:
         inst._team_agent_name = "build"
         inst._resolve_session_project_fallback = lambda *a, **k: "默认项目"
         inst._get_current_worktree_path = lambda: ""
-        inst._history_card = None
-        inst._refresh_history_page_if_active = None
+        inst._window_id = "test-window"
+        inst._notify_history_data_changed = MagicMock()
         inst._update_node_preview = MagicMock()
         # 模拟快照生成：含本团队全部成员（含没对话的 review）
         inst._get_team_members_snapshot_json = lambda: (
@@ -437,7 +449,7 @@ class TestTeamDisbandBlankSessionGuard:
         from app.main_widget import OpenAIChatToolWindow
 
         inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
-        session = MagicMock()
+        session = ChatSession()
         session.messages = [
             {"role": "user", "content": "真实问题"},
         ]
@@ -455,17 +467,18 @@ class TestTeamDisbandBlankSessionGuard:
         inst._get_team_members_snapshot_json = lambda: '[{"agent_name": "plan", "window_id": "win_1"}]'
         inst._resolve_session_project_fallback = lambda *a, **k: "默认项目"
         inst._get_current_worktree_path = lambda: ""
-        inst._history_card = None
-        inst._refresh_history_page_if_active = None
+        inst._window_id = "test-window"
+        inst._notify_history_data_changed = MagicMock()
         inst._update_node_preview = MagicMock()
         # PyQt 子类用 __new__ 构造时访问普通属性触发 super 检查，用 __dict__ 注入
         inst.__dict__["_current_provider_name"] = ""
         inst.__dict__["_valid_configs"] = {}
+        inst._last_known_worktree = ""
 
         inst._auto_save_current_session()
 
-        inst.history_manager.update_session.assert_called_once()
-        _, kwargs = inst.history_manager.update_session.call_args
+        inst.history_manager.update_session_by_id.assert_called_once()
+        _, kwargs = inst.history_manager.update_session_by_id.call_args
         assert kwargs.get("team_members") == '[{"agent_name": "plan", "window_id": "win_1"}]', (
             f"_auto_save 必须携带 team_members 快照，实际 {kwargs.get('team_members')!r}"
         )

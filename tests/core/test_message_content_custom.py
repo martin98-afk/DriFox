@@ -94,3 +94,39 @@ def test_content_to_markdown_fallback_for_unregistered_type():
     blocks = [{"type": "custom", "custom_type": "unknown", "data": {}}]
     md = content_to_markdown(blocks)
     assert "unknown" in md
+
+def test_large_tool_preview_preserves_complete_json_values_inside_first_field():
+    import orjson
+
+    from app.core.conversation.message_content import _safe_truncate_json_array_or_object, content_to_markdown
+
+    # 特殊字符都在字符串内，显示预算可能落在引号或转义符中间。
+    data = {"rows": [{"label": '键",]}\\', "i": i} for i in range(5000)]}
+    encoded = orjson.dumps(data).decode()
+    for limit in (2, 8, 9, 10, 24, 31, 250, 50000):
+        preview = _safe_truncate_json_array_or_object(encoded, limit)
+        assert len(preview) <= limit
+        visible = orjson.loads(preview).get("rows", [])
+        assert visible == data["rows"][:len(visible)]
+    block = {"type": "tool_result", "name": "bulk", "arguments": {"payload": data}, "result": "结果"}
+    protocol = content_to_markdown([block])
+    args_line = next(line for line in protocol.splitlines() if line.startswith("args: "))
+    visible = orjson.loads(args_line[6:])["payload"]["rows"]
+    assert 0 < len(visible) < len(data["rows"])
+    assert visible == data["rows"][:len(visible)] and len(data["rows"]) == 5000
+    assert _safe_truncate_json_array_or_object('[1,2,333]', 5) == '[1,2]'
+
+
+def test_tool_preview_orders_short_fields_without_formatting_the_only_container():
+    import orjson
+
+    class Rows(list):
+        def __str__(self):
+            raise AssertionError("单一结构化参数无需转换为 Python 字符串")
+
+    args = {"rows": Rows([{"qty": 3}]), "description": "long text", "path": "x"}
+    block = {"type": "tool_result", "name": "bulk", "arguments": args}
+    line = next(line for line in content_to_markdown([block]).splitlines() if line.startswith("args: "))
+    decoded = orjson.loads(line[6:])
+    assert list(decoded) == ["path", "description", "rows"]
+    assert decoded["rows"] == [{"qty": 3}]

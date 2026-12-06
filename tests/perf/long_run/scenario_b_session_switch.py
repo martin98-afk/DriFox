@@ -114,7 +114,7 @@ def run_session_switch_scenario(
 if __name__ == "__main__":
     from PySide6.QtWidgets import QApplication
 
-    _app = QApplication.instance() or QApplication(sys.argv)
+    _app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
     duration = 30.0
     if env_full_mode():

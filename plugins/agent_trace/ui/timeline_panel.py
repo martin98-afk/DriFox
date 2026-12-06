@@ -552,15 +552,16 @@ class TimelinePanel(QWidget):
         f = self._font(-2)
         painter.setFont(f)
         painter.setPen(QColor(self._pal.text_muted))
-        painter.drawText(QRect(0, int(y), LANE_LABEL_W - 8, int(h)), Qt.AlignVCenter | Qt.AlignRight, lane.value)
+        painter.drawText(QRect(0, int(y), LANE_LABEL_W - 8, int(h)), Qt.AlignVCenter | Qt.AlignLeft,
+                         {Lane.INPUT: "输入", Lane.MODEL: "模型", Lane.TOOLS: "工具"}[lane])
 
         # 泳道底轨
         track = QRect(track_x, int(y + 3), track_w, int(h - 6))
         painter.setPen(Qt.NoPen)
-        painter.setBrush(self._pal.track)
+        painter.setBrush(self._pal.line_at(8))
         painter.drawRoundedRect(QRectF(track), 4, 4)
 
-        bar_h = min(16, max(10, track.height() - 8))
+        bar_h = min(18, max(12, track.height() - 2))
         bar_y = track.y() + (track.height() - bar_h) // 2
         for idx, rec in enumerate(recs):
             if rec.lane != lane:
@@ -585,14 +586,11 @@ class TimelinePanel(QWidget):
             instant = raw_w <= 4
             bar = QRect(int(bx0), bar_y, max(3, raw_w), bar_h)
             color = self._pal.danger if rec.is_error else kind_color(rec.kind)
-            if idx == self._hover_idx:
-                painter.setBrush(color)
-            elif rec.is_pending:
-                painter.setBrush(with_alpha(color, 110))
-            else:
-                painter.setBrush(with_alpha(color, 205))
+            painter.setBrush(with_alpha(color, 86 if idx == self._hover_idx else 42))
             painter.setPen(Qt.NoPen)
-            painter.drawRoundedRect(QRectF(bar), 1 if instant else 3, 1 if instant else 3)
+            painter.drawRoundedRect(QRectF(bar), 1 if instant else 4, 1 if instant else 4)
+            painter.setBrush(color)
+            painter.drawRoundedRect(QRectF(bar.x(), bar.y() + 2, min(3, bar.width()), bar.height() - 4), 1, 1)
             self._hit_areas.append((QRect(bar), idx))
 
             # in-flight：右端加一个走动的省略号点
@@ -602,14 +600,11 @@ class TimelinePanel(QWidget):
                 painter.drawEllipse(bar.right() - d - 2, bar.center().y() - d // 2, d, d)
 
             if bar.width() > 54:
-                txt = QColor("#101010") if _is_light(color) else QColor("#FFFFFF")
-                painter.setPen(txt)
+                painter.setPen(self._pal.text)
                 fm = QFontMetrics(f)
-                # 条内数字用占用时长（与条带宽度一致）；封顶时带 ≥ 前缀
-                span_txt = f"≥{format_duration_compact(rec.span_ms)}" if rec.meta.get(
-                    "span_capped"
-                ) else format_duration_compact(rec.span_ms)
-                label = f"{rec.label} {span_txt}" if rec.span_ms > 0 else rec.label
+                label = rec.label
+                if rec.duration_ms > 0:
+                    label += f" {format_duration_compact(rec.duration_ms)}"
                 painter.drawText(
                     bar.adjusted(6, 0, -4, 0),
                     Qt.AlignVCenter | Qt.AlignLeft,

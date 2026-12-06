@@ -174,14 +174,19 @@ def _tool_history(long_content: str):
 
 
 class TestBuildMessagesPrune:
-    def test_long_tool_result_truncated_in_context(self):
+    def test_long_tool_result_not_truncated_in_context(self):
+        """send 投影不再裁剪历史 tool 结果（P0-1：裁剪只在 ingest 生效）。
+
+        旧断言是「超长结果被截断到 TOOL_RESULT_MAX_LEN 以下」。P0-1 后
+        send 阶段不碰历史（否则每轮按运行时窗口重裁会击穿前缀缓存），
+        未定稿存量靠一次性回填处理。本用例守住「消息仍保留且内容原样」。
+        """
         long_content = "R" * 30000
         session = _FakeSession(_tool_history(long_content))
         messages = _allocator().build_messages(session, {"max_tokens": 8000}, current_agent="build")
         tool_msgs = [m for m in messages if m.get("role") == "tool"]
         assert tool_msgs, "应保留 tool 消息"
-        assert len(tool_msgs[0]["content"]) < TOOL_RESULT_MAX_LEN
-        assert "已截断中间" in tool_msgs[0]["content"]
+        assert tool_msgs[0]["content"] == long_content, "send 投影不应改写历史 tool 结果"
 
     def test_short_tool_result_untouched_in_context(self):
         short_content = "ok"
@@ -193,18 +198,21 @@ class TestBuildMessagesPrune:
         tool_msgs = [m for m in messages if m.get("role") == "tool"]
         assert tool_msgs[0]["content"] == "ok"
 
-    def test_token_usage_drops_quantified(self):
-        """量化：同会话组装前后 token 对比，超长 tool 结果触发截断后显著下降"""
+    def test_token_usage_not_dropped(self):
+        """量化：send 不再裁剪后，组装前后 token 应相等（不再下降）。
+
+        P0-1 前该用例断言「裁剪省一半以上 token」；现在省 token 的职责在
+        ingest（落盘 + 截断），send 链路只做投影，不应改变 token 总量。
+        """
         long_content = "T" * 50000
         session = _FakeSession(_tool_history(long_content))
         allocator = _allocator()
         raw_msgs = _tool_history(long_content)
         raw_tokens = count_messages_tokens(raw_msgs)
-        pruned_msgs = allocator.build_messages(session, {"max_tokens": 8000}, current_agent="build")
-        pruned_tokens = count_messages_tokens(pruned_msgs)
-        # 截断后整个上下文 token 应低于原始（含 system prompt 也远小于 50k 字符差异）
-        assert pruned_tokens < raw_tokens, f"截断后 token 应下降: raw={raw_tokens}, pruned={pruned_tokens}"
-        saved = raw_tokens - pruned_tokens
-        assert saved > 0
-        # 记录量化数字（供报告）
-        assert pruned_tokens < raw_tokens * 0.5, "截断应至少省一半 token"
+        projected_msgs = allocator.build_messages(session, {"max_tokens": 8000}, current_agent="build")
+        projected_tokens = count_messages_tokens(projected_msgs)
+        assert projected_tokens >= raw_tokens, (
+            f"send 投影不应削减 tool 内容: raw={raw_tokens}, projected={projected_tokens}"
+        )
+        tool_msgs = [m for m in projected_msgs if m.get("role") == "tool"]
+        assert tool_msgs and tool_msgs[0]["content"] == long_content

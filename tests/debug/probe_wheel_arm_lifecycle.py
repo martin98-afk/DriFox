@@ -7,11 +7,15 @@
   S3 点击正文 → 内层容器可滚但鼠标在正文区 → 滚轮（黑洞？）
 """
 
-import ctypes
 import sys
 import time
 
 sys.stdout.reconfigure(encoding="utf-8")
+
+if __package__:
+    from ._wheel_events import send_wheel
+else:
+    from _wheel_events import send_wheel
 
 from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QMouseEvent
@@ -20,29 +24,8 @@ from PySide6.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
 from app.core.infra.webengine_profile import init_shared_web_profile
 from app.widgets.card_viewers import CodeWebViewer
 
-app = QApplication([])
+app = QApplication(["probe", "-platform", "offscreen"])
 init_shared_web_profile()
-user32 = ctypes.windll.user32
-
-
-class MOUSEINPUT(ctypes.Structure):
-    _fields_ = [("dx", ctypes.c_long), ("dy", ctypes.c_long),
-                ("mouseData", ctypes.c_ulong), ("dwFlags", ctypes.c_ulong),
-                ("time", ctypes.c_ulong), ("dwExtraInfo", ctypes.c_void_p)]
-
-
-class INPUT(ctypes.Structure):
-    class _U(ctypes.Union):
-        _fields_ = [("mi", MOUSEINPUT), ("pad", ctypes.c_byte * 32)]
-    _anonymous_ = ("u",)
-    _fields_ = [("type", ctypes.c_ulong), ("u", _U)]
-
-
-def send_wheel(dy):
-    inputs = (INPUT * 1)()
-    inputs[0].type = 0
-    inputs[0].mi = MOUSEINPUT(0, 0, ctypes.c_ulong(dy & 0xFFFFFFFF), 0x0800, 0, None)
-    user32.SendInput(1, inputs, ctypes.sizeof(INPUT))
 
 
 class DummyHost:
@@ -118,7 +101,7 @@ def wheel_ticks(area, view, n=5, dy=-120):
     moved = 0
     for _ in range(n):
         v0 = vbar.value()
-        send_wheel(dy)
+        send_wheel(view, dy)
         pump(450)
         moved += vbar.value() != v0
     return moved
@@ -129,8 +112,8 @@ def s1():
     area, view, card = build(None)
     click_delegate(view)
     print(f"点击后: {state(view)}")
-    # 鼠标移到卡片外（窗口右上角外）
-    user32.SetCursorPos(ctypes.c_int(900), ctypes.c_int(120))
+    QApplication.sendEvent(view, QEvent(QEvent.Leave))
+
     pump(600)
     print(f"移出后: {state(view)}")
     m = wheel_ticks(area, view)

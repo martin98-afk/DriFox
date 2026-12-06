@@ -144,6 +144,35 @@ def test_recycle_path_render_is_counted_toward_quota(monkeypatch):
     assert win._rendered_card_count == 2, "补渲染必须把计数从 0 写回实况 2"
 
 
+def test_idle_sweep_reclaims_offscreen_cards_after_height_settles():
+    settled = False
+    win = _make_window(
+        _batch_cards=[[_card(idx=i)] for i in range(6)],
+        _rendered_card_count=6,
+        _effective_max_rendered_cards=lambda: 4,
+        _incremental_visible_batch_count=8,
+        _virtual_scroll_buffer=1,
+        _resolve_viewport_range=lambda vp=None: (4, 5),
+        _restore_window_batches=lambda: 1,
+        _batch_fully_rendered=lambda cards: settled,
+    )
+
+    def unload(idx):
+        win._batch_cards[idx] = None
+        win._decr_rendered_count(1)
+        return 0
+
+    win._unload_batch = unload
+    win._recycle_out_of_view_batches()
+    assert win._quota_waiting_for_height
+    assert win._rendered_card_count == 6
+
+    settled = True
+    win._recycle_out_of_view_batches()
+    assert win._rendered_card_count == 4
+    assert [i for i, cards in enumerate(win._batch_cards) if cards is None] == [0, 1]
+
+
 def test_recount_helper_uses_batch_cards_and_lazy_flag():
     """`_recount_rendered_cards` 是漂移兜底：按实况重算并同步全局计数。"""
     text = _src()
@@ -182,14 +211,14 @@ def test_stale_zero_count_recovers_before_quota_check():
         _batch_fully_rendered=lambda cards_: all(
             getattr(c, "_lazy_rendered", False) for c in cards_
         ),
-        _batch_is_protected=lambda idx, vp_range: False,
+        _batch_is_protected=lambda idx, vp_range, restore_win: False,
         _batch_distance=lambda idx, vp_range: 10 + idx,
         _resolve_viewport_range=lambda: (0, 1),
         _batch_is_streaming_or_welcome=lambda idx: False,
         _virtual_buffer_batches=lambda: 2,
     )
 
-    def _fake_unload(idx):
+    def _fake_unload(idx, force=False):
         win._batch_cards[idx] = None
         unloaded.append(idx)
         win._rendered_card_count -= 1
@@ -299,7 +328,7 @@ def test_streaming_and_welcome_batches_never_eligible():
     assert win._batch_is_streaming_or_welcome(2) is False
 
 
-def test_lru_recycle_degrades_when_all_batches_protected():
+def test_lru_recycle_degrades_when_all_batches_protected(monkeypatch):
     """全部批次落在可视区 ±1 内时，仍要按距离降级淘汰到配额内。
 
     修复前：candidates 为空 → 循环不执行 → 计数永久停在超配额状态。
@@ -307,7 +336,11 @@ def test_lru_recycle_degrades_when_all_batches_protected():
     T42 语义收紧后：降级候选只有 dist > _virtual_buffer_batches()（桩上回退 1）
     才会被真的卸载，dist ≤ buffer 的仍被「卸了立刻被建回」护栏挡住。故视口取
     (3,4)：dist(0)=2 > 1 是唯一可降级批次，dist(5)=0 在视口邻域守住。
+
+    [T-006] 本用例锁定的是**旧策略**的护栏语义（DRIFOX_RENDER_QUOTA_HARD=0）；
+    新策略（默认开）按距离就近保留到配额，由 test_hard_quota_converges_to_quota 覆盖。
     """
+    monkeypatch.setenv("DRIFOX_RENDER_QUOTA_HARD", "0")
     win = _make_window()
     win._batch_cards = [[_card()] for _ in range(6)]
     win._rendered_card_count = 6
@@ -319,7 +352,7 @@ def test_lru_recycle_degrades_when_all_batches_protected():
         batch[0].height.return_value = 3000
     unloaded = []
 
-    def _fake_unload(idx):
+    def _fake_unload(idx, force=False):
         win._batch_cards[idx] = None
         unloaded.append(idx)
         win._rendered_card_count -= 1
@@ -344,7 +377,7 @@ def test_lru_recycle_never_unloads_viewport_batches():
     win._viewport_batch_range = lambda: (1, 1)
     unloaded = []
 
-    def _fake_unload(idx):
+    def _fake_unload(idx, force=False):
         win._batch_cards[idx] = None
         unloaded.append(idx)
         win._rendered_card_count -= 1
@@ -464,6 +497,7 @@ def test_unload_batch_counts_before_detach_pooled_success(monkeypatch):
             return self._height
 
     monkeypatch.setattr(mw, "MessageCard", _PoolableCard)
+    monkeypatch.setattr(mw, "delete_widgets_from_layout", MagicMock())
     cards = [_PoolableCard(idx=i) for i in range(4)]
     win = _make_window(
         _batch_cards=[cards],
@@ -533,6 +567,7 @@ def test_above_batches_decrement_on_recycle(monkeypatch):
             return self._height
 
     monkeypatch.setattr(mw, "MessageCard", _FakeMessageCard)
+    monkeypatch.setattr(mw, "delete_widgets_from_layout", MagicMock())
     cards_by_batch = [
         [_FakeMessageCard(0)],
         [_FakeMessageCard(1)],
@@ -606,6 +641,7 @@ def test_restore_step_counts_new_cards(monkeypatch):
             return True  # 已落定（缺此探针 _batch_fully_rendered 判 False 整批跳过）
 
     monkeypatch.setattr(mw, "MessageCard", _FakeLazyCard)
+    monkeypatch.setattr(mw, "delete_widgets_from_layout", MagicMock())
     cards_by_batch = [
         [_FakeLazyCard(0)],
         [_FakeLazyCard(1)],
@@ -662,3 +698,243 @@ def test_restore_step_counts_new_cards(monkeypatch):
     win._recount_rendered_cards()
     post = win._rendered_card_count
     assert pre == post, f"记账与实况漂移：pre={pre} post={post}"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# [T-006] 配额硬约束：按「距视口由近到远」保留到配额，不再受缓冲下限约束
+# ══════════════════════════════════════════════════════════════════════
+
+
+def test_hard_quota_converges_to_quota():
+    """40 批会话：活跃页必须收敛到配额内（旧策略因 dist<=buffer 恒 break 不收敛）。
+
+    复现 T-002 实测场景：24-40 批会话、配额 6、视口 8 批；旧链降级循环的
+    `if dist <= _buffer(16): break` 使淘汰一次都不执行（日志 rendered=26 quota=6）。
+    """
+    win = _make_window()
+    win._batch_cards = [[_card()] for _ in range(40)]
+    win._rendered_card_count = 40
+    win._effective_max_rendered_cards = lambda: 6
+    # 视口 3 批（0-2）：配额 6 必须装得下视口，否则物理上不可能收敛
+    win._resolve_viewport_range = lambda vp=None: (0, 2)
+    win._batch_fully_rendered = lambda cards: True
+    win._batch_is_streaming_or_welcome = lambda idx: False
+    unloaded = []
+
+    def _fake_unload(idx, force=False):
+        win._batch_cards[idx] = None
+        unloaded.append(idx)
+        win._rendered_card_count -= 1
+        return 0
+
+    win._unload_batch = _fake_unload
+    win._recycle_lru_batches()
+
+    assert win._rendered_card_count <= 6, (
+        f"活跃页未收敛到配额：rendered={win._rendered_card_count} quota=6"
+    )
+    assert all(i > 3 for i in unloaded), f"视口及近邻批次不得卸载，实际卸载 {unloaded}"
+    # 最近优先：被卸的都是远端的批（20-39），近端应保留
+    assert min(unloaded) >= 5, f"应优先保留近视口批次，实际卸载 {sorted(unloaded)[:5]}"
+
+
+def test_hard_quota_keeps_viewport_and_streaming():
+    """视口内批次与流式卡批次永不卸载（即使超配额）。"""
+    win = _make_window()
+    win._batch_cards = [[_card()] for _ in range(10)]
+    win._rendered_card_count = 10
+    win._effective_max_rendered_cards = lambda: 2
+    win._resolve_viewport_range = lambda vp=None: (0, 1)
+    win._batch_fully_rendered = lambda cards: True
+    # 批 5 是流式卡所在批次 → 必须守住
+    win._batch_is_streaming_or_welcome = lambda idx: idx == 5
+    unloaded = []
+
+    def _fake_unload(idx, force=False):
+        win._batch_cards[idx] = None
+        unloaded.append(idx)
+        win._rendered_card_count -= 1
+        return 0
+
+    win._unload_batch = _fake_unload
+    win._recycle_lru_batches()
+    assert 0 not in unloaded and 1 not in unloaded, "视口内批次不得卸载"
+    assert 5 not in unloaded, "流式卡批次不得卸载"
+
+
+def test_hard_quota_respects_recent_unload_cooldown():
+    """2 秒内卸载过的批次不再重复卸载（防卸载-重建抖动）。"""
+    import time as _t
+
+    win = _make_window()
+    win._batch_cards = [[_card()] for _ in range(8)]
+    win._rendered_card_count = 8
+    win._effective_max_rendered_cards = lambda: 4
+    win._resolve_viewport_range = lambda vp=None: (0, 1)
+    win._batch_fully_rendered = lambda cards: True
+    win._batch_is_streaming_or_welcome = lambda idx: False
+    win._recent_unload_at = {7: _t.time(), 6: _t.time()}
+    win._schedule_quota_recheck = MagicMock()
+    unloaded = []
+
+    def _fake_unload(idx, force=False):
+        win._batch_cards[idx] = None
+        unloaded.append(idx)
+        win._rendered_card_count -= 1
+        return 0
+
+    win._unload_batch = _fake_unload
+    win._recycle_lru_batches()
+    win._schedule_quota_recheck.assert_called_once()
+    assert 0 < win._schedule_quota_recheck.call_args.args[0] <= 2001
+    assert 6 not in unloaded and 7 not in unloaded, f"冷却期批次不得重复卸载：{unloaded}"
+
+
+def test_hard_quota_switch_off_falls_back_to_legacy(monkeypatch):
+    """DRIFOX_RENDER_QUOTA_HARD=0 时回退旧策略（可用旧降级语义）。"""
+    monkeypatch.setenv("DRIFOX_RENDER_QUOTA_HARD", "0")
+    win = _make_window()
+    assert win._hard_quota_active() is False
+    win._batch_cards = [[_card()] for _ in range(6)]
+    win._rendered_card_count = 6
+    win._effective_max_rendered_cards = lambda: 3
+    win._viewport_batch_range = lambda: (3, 4)
+    for batch in win._batch_cards:
+        batch[0].height.return_value = 3000
+    unloaded = []
+
+    def _fake_unload(idx, force=False):
+        win._batch_cards[idx] = None
+        unloaded.append(idx)
+        win._rendered_card_count -= 1
+        return 0
+
+    win._unload_batch = _fake_unload
+    win._recycle_lru_batches()
+    assert unloaded == [0], f"开关关闭应回到旧降级语义，实际 {unloaded}"
+
+
+def test_quota_slice_rechecks_current_viewport(monkeypatch):
+    import app.main_widget as main_widget
+
+    win = _make_window()
+    win._batch_cards = [[_card()] for _ in range(10)]
+    win._rendered_card_count = 10
+    viewport = [0, 0]
+    win._resolve_viewport_range = lambda vp=None: vp if vp is not None else tuple(viewport)
+    win._restore_window_batches = lambda: 0
+    win._batch_fully_rendered = lambda cards: True
+    win._batch_is_streaming_or_welcome = lambda idx: False
+    win._schedule_quota_recheck = MagicMock()
+    elapsed = 0.0
+    monkeypatch.setattr(main_widget.time, "perf_counter", lambda: elapsed)
+
+    def unload(idx, force=False):
+        nonlocal elapsed
+        elapsed += 0.010
+        win._batch_cards[idx] = None
+        win._rendered_card_count -= 1
+        return 0
+
+    win._unload_batch = unload
+    win._enforce_render_quota(3)
+    assert win._rendered_card_count == 9
+    assert win._batch_cards[9] is None
+    win._schedule_quota_recheck.assert_called_once_with(16)
+    viewport[:] = [8, 8]
+    for _ in range(6):
+        win._enforce_render_quota(3)
+    assert win._rendered_card_count == 3
+    assert win._batch_cards[8] is not None
+
+@pytest.mark.parametrize("scroll_during_prepend", [False, True])
+def test_prepend_creates_one_screen_and_keeps_original_batch_indices(qtbot, scroll_during_prepend):
+    from PySide6.QtWidgets import QScrollArea, QVBoxLayout, QWidget
+
+    win = _make_window(_visible_batch_start=8, _incremental_visible_batch_count=8)
+    area = win.chat_scroll_area = QScrollArea()
+    qtbot.addWidget(area)
+    area.resize(400, 450)
+    container = win.chat_container = QWidget()
+    layout = win.chat_layout = QVBoxLayout(container)
+    first = QWidget(container)
+    first.setFixedHeight(800)
+    layout.addWidget(first)
+    tail = QWidget(container)
+    tail.setFixedHeight(600)
+    layout.addWidget(tail)
+    area.setWidget(container)
+    area.setWidgetResizable(True)
+    area.show()
+    bar = area.verticalScrollBar()
+    qtbot.waitUntil(lambda: bar.maximum() > 800)
+    bar.setValue(80)
+    before = first.y() - bar.value()
+    win._message_batch = [[{"role": "user", "content": str(i)}] for i in range(8)]
+    win._message_batch[3] = None
+    win._batch_cards = [None] * 8
+    win._estimate_batch_height = lambda batch: 300
+    slots = []
+
+    def add_slot(idx, kind):
+        widget = QWidget(container)
+        widget.setFixedHeight(300)
+        layout.insertWidget(0, widget)
+        widget.show()
+        slots.insert(0, (idx, kind))
+
+    def install(idx, height, at):
+        if idx == 4:
+            return False
+        add_slot(idx, "placeholder")
+        return True
+
+    def render(batches, *, insert_at_top, batch_offset):
+        assert insert_at_top and batches == [win._message_batch[batch_offset]]
+        add_slot(batch_offset, "card")
+        if batch_offset == 7:
+            # 另一张屏下卡片同时落高，不能把这 500px 算到阅读位置上。
+            tail.setFixedHeight(1100)
+
+    win._install_batch_placeholder = install
+    win._render_message_to_card = render
+    win._recycle_lru_batches = MagicMock()
+    win._load_more_history_batches()
+    if scroll_during_prepend:
+        bar.setValue(bar.value() - 25)
+    qtbot.waitUntil(lambda: not win._is_loading_history_batches)
+    assert first.y() - bar.value() == before + (25 if scroll_during_prepend else 0)
+    assert win._visible_batch_start == 0
+    assert slots == [(0, "placeholder"), (1, "placeholder"), (2, "placeholder"), (4, "card"),
+                     (5, "placeholder"), (6, "card"), (7, "card")]
+
+
+@pytest.mark.parametrize("heights,expected", [
+    ([100] * 8 + [1000] * 4, (7, 1)),
+    ([1000] * 4 + [100] * 8, (1, 7)),
+])
+def test_restore_margins_budget_each_side_independently(heights, expected):
+    visible = 7 if heights[0] == 100 else 4
+    win = _make_window(
+        _batch_cards=[None] * len(heights),
+        _batch_height_estimate=heights.__getitem__,
+        _incremental_visible_batch_count=8,
+        _virtual_scroll_buffer=1,
+    )
+    assert win._restore_batch_margins(visible, visible) == expected
+
+
+def test_idle_tail_prebuilds_nearby_reply_for_short_drag():
+    win = _make_window(
+        _batch_cards=[None, [_card(idx=1)]],
+        _batch_placeholders={0: MagicMock()},
+        _message_batch=[[{"role": "assistant", "content": "屏外旧回复"}], [{"role": "user", "content": "尾屏"}]],
+        _rendered_card_count=1,
+        _resolve_viewport_range=lambda: (1, 1),
+        _incremental_visible_batch_count=8,
+        _virtual_scroll_buffer=1,
+        _render_message_to_card=MagicMock(),
+    )
+    win.chat_layout.indexOf.return_value = 0
+    win._recycle_out_of_view_batches()
+    win._render_message_to_card.assert_called_once_with(win._message_batch[:1], batch_offset=0, anchor_layout_index=0)

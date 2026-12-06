@@ -1,0 +1,125 @@
+"""单轮 CLI，复用桌面聊天引擎的工具与会话格式。"""
+import hashlib
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+from PySide6.QtCore import QEventLoop, QLockFile
+
+
+def run_oneshot(backend, args):
+    from app.core.conversation.chat_session import ChatSession
+
+    prompt = args.oneshot
+    validator = None
+    if args.output_schema:
+        from jsonschema.validators import validator_for
+        from referencing import Registry
+
+        schema = json.loads(Path(args.output_schema).read_text(encoding="utf-8-sig"))
+        cls = validator_for(schema)
+        cls.check_schema(schema)
+        validator = cls(schema, registry=Registry())
+        prompt += "\n最终回复请输出符合以下 JSON Schema 的 JSON 值。\n" + json.dumps(schema, ensure_ascii=False)
+
+    storage = backend.get_session_storage()
+    source = args.resume or args.fork
+    lock = None
+    if args.resume:
+        name = hashlib.sha256(args.resume.encode()).hexdigest()
+        lock = QLockFile(str(Path(tempfile.gettempdir()) / f"drifox-cli-{name}.lock"))
+        if not lock.tryLock():
+            raise ValueError("另一个 CLI 正在续跑该会话")
+    record = {}
+    if source:
+        record = storage.get(source)
+        if not record:
+            raise ValueError(f"未找到会话 {source}")
+        data = dict(record)
+        full = getattr(storage, "get_full_messages", None)
+        if callable(full):
+            data["messages"] = full(source)
+        if args.fork:
+            data["session_id"] = backend.get_current_session().session_id
+        backend.set_current_session(ChatSession.from_dict(data))
+
+    session = backend.get_current_session()
+    sid = session.session_id
+    loop = QEventLoop()
+    chunks = []
+    calls = []
+    error = None
+    finished = False
+    final = ""
+    machine = args.json or args.jsonl
+
+    def event(kind, **values):
+        if args.jsonl:
+            print(json.dumps({"type": kind, "session_id": sid, **values}), file=args.output, flush=True)
+
+    def content(chunk):
+        chunks.append(chunk)
+        event("text.delta", text=chunk)
+        if not machine:
+            print(chunk, end="", file=args.output, flush=True)
+
+    def tool_started(call_id, name, arguments, round_id=None):
+        calls.append({"name": name, "arguments": arguments})
+        event("tool.started", call_id=call_id, name=name, arguments=arguments)
+        if not machine:
+            print(f"\n工具 {name}", file=sys.stderr)
+
+    def tool_finished(call_id, name, arguments, result):
+        event("tool.finished", call_id=call_id, name=name, success=getattr(result, "success", True))
+
+    def done(response):
+        nonlocal finished, final
+        if not finished:
+            final = response or "".join(chunks)
+            finished = True
+            loop.quit()
+
+    def failed(message):
+        nonlocal error
+        if not finished:
+            error = str(message)
+            done("")
+
+    backend.set_all_callbacks({
+        "content_received": content,
+        "reasoning_content_received": lambda text: None if machine else print(text, end="", file=sys.stderr),
+        "messages_updated": lambda messages: session.set_messages(messages, preserve_compaction=True),
+        "tool_call_started": tool_started,
+        "tool_result_received": tool_finished,
+        "stream_finished": done,
+        "error": failed,
+        "question_asked": lambda *_: backend.provide_question_answer("N/A"),
+        "permission_approval_requested": lambda call_id, *_: backend.deny_tool_permission(call_id, "非交互式运行"),
+    })
+    event("turn.started")
+    if not backend.send_message_to_engine(prompt):
+        failed("无法发送消息")
+    if not finished:
+        loop.exec()
+    if not error and validator is not None:
+        try:
+            validator.validate(json.loads(final))
+        except Exception as exc:
+            error = f"最终输出不符合 JSON Schema：{exc}"
+    data = {**record, **session.to_dict()}
+    data["worktree_path"] = str(Path(args.workdir or ".").resolve())
+    if not storage.save(data):
+        error = error or "保存会话失败"
+    if error:
+        event("turn.failed", error=error)
+    else:
+        event("turn.completed", content=final)
+    if args.json:
+        print(json.dumps({"content": "".join(chunks) or final, "tool_calls": calls, "error": error,
+                          "session_id": sid}, ensure_ascii=False, indent=2), file=args.output)
+    elif not machine:
+        print(file=args.output)
+    if error:
+        print(error, file=sys.stderr)
+    return int(error is not None)

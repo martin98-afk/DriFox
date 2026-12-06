@@ -22,6 +22,7 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QFontMetrics,
+    QGuiApplication,
     QImage,
     QLinearGradient,
     QPainter,
@@ -29,8 +30,10 @@ from PySide6.QtGui import (
     QPen,
 )
 from PySide6.QtWidgets import QGridLayout, QLabel, QSizePolicy, QWidget
-from qfluentwidgets import ExpandSettingCard, FluentIcon
+from qfluentwidgets import ExpandSettingCard
+from app.utils.app_icon import AppIcon
 
+from app.utils.color_parse import parse_color as _parse_color_shared
 from app.utils.design_tokens import Colors, _get_global_font, scale_font_size
 from app.utils import theme_mode
 from app.utils.theme_manager import theme_manager
@@ -47,6 +50,34 @@ _NAME_PAD_V = 5  # 名称条上下留白
 _RADIUS = 8
 _MARGIN_L = 48  # 与 ExpandSettingCard 的展开区左缩进（对齐单选项历史缩进）
 _MARGIN_R = 24
+_PREVIEW_CACHE_TILE_W = 480  # 单格逻辑宽上限：_relayout 最坏推导——4 列宽弹窗单格随弹窗宽增长（宽屏可达 ~400+），取 400 最坏 ×1.2 余量；禁回全分辨率无界缓存
+_PREVIEW_CACHE_TILE_H = 140  # tile 总高上界：_PREVIEW_MIN_H 72 + 名称条极档字号（~35）+ 余量
+
+def _preview_cache_target_size(dpr: float) -> QSize:
+    """预览缓存条目目标像素尺寸（公式化，可测）。
+
+    宽 = 单格最坏逻辑宽 × dpr；高 = tile 总高上界 × dpr。
+
+    内存上限公式：W_px × H_px × 4 字节（QImage ARGB32）
+    - 最坏条目（dpr=3.0）：480×3 × 140×3 × 4B ≈ 2.42MB
+    - 主流 dpr=2 屏：960×280 × 4B ≈ 1.07MB/条
+    - 条目数 = 已加载预览图的主题数（典型 ≤40）→ 缓存总量有界可控
+      （dpr=3 全量 ≈ 97MB 上界、dpr=2 ≈ 43MB；禁回全分辨率无界缓存）
+    """
+    d = max(1.0, float(dpr))
+    return QSize(round(_PREVIEW_CACHE_TILE_W * d), round(_PREVIEW_CACHE_TILE_H * d))
+
+def _max_screen_dpr() -> float:
+    """全部屏幕的最大 dpr（缓存按 source 单条目，无法按 tile 所在屏分键）。
+
+    取 max 保证任意屏上的 tile 绘制都足够清晰（_draw_cover 按 tile 所在屏 dpr
+    再缩放，缓存不足会小图放大模糊——ff17da1a0 画质回归根因之一：原实现只取
+    primaryScreen，副屏 dpr 更高时整屏预览都糊）。无屏（离屏测试）回退 1.0。
+    """
+    screens = QGuiApplication.screens()
+    if not screens:
+        return 1.0
+    return max(1.0, max(s.devicePixelRatio() for s in screens))
 
 # 名称字体与其撑出的条高按 (字族, 像素) 缓存：paint 每次都要用，
 # 字族/字号变化时 key 自然失效重建（design_tokens 侧缓存同步失效）
@@ -84,39 +115,10 @@ def _parse_color(value, fallback: str = "#2a2a2e") -> QColor:
     """解析主题色串为 QColor。
 
     QColor 只认 #rrggbb / #aarrggbb，主题 yaml 里大量是 CSS 的 rgba(r,g,b,a)
-    （有时还带引号），直接丢给 QColor 会退化成黑色。
+    （有时还带引号），直接丢给 QColor 会退化成黑色。已收敛到
+    app.utils.color_parse.parse_color（语义并集，含引号剥离）。
     """
-    if isinstance(value, QColor):
-        return value
-    s = str(value or "").strip().strip("'\"")
-    try:
-        if s.startswith("#"):
-            color = QColor(s)
-            if color.isValid():
-                return color
-        elif s.lower().startswith(("rgba(", "rgb(")):
-            inner = s[s.index("(") + 1 : s.rindex(")")]
-            parts = [p.strip() for p in inner.split(",")]
-            if len(parts) >= 3:
-                r, g, b = (int(round(float(parts[i]))) for i in range(3))
-                a = 255
-                if len(parts) >= 4:
-                    av = float(parts[3])
-                    a = int(round(av * 255)) if av <= 1 else int(round(av))
-                return QColor(
-                    max(0, min(255, r)),
-                    max(0, min(255, g)),
-                    max(0, min(255, b)),
-                    max(0, min(255, a)),
-                )
-        else:
-            color = QColor(s)
-            if color.isValid():
-                return color
-    except Exception:
-        pass
-    fallback_color = QColor(fallback)
-    return fallback_color if fallback_color.isValid() else QColor(42, 42, 46)
+    return _parse_color_shared(value, fallback)
 
 
 def _luminance(color: QColor) -> float:
@@ -127,7 +129,21 @@ def _luminance(color: QColor) -> float:
 # 预览图缓存：键为解析后的图像源。多套主题共用同一张 fox_bg，按源缓存能
 # 让 13 个格子只持一份 QImage；用 QImage 而非 QPixmap，避免模块级 QPixmap
 # 在 QApplication 析构后销毁造成退出崩。
+#
+# ⚠️ 必须封顶：值是缩放到屏幕尺寸的 QImage，dpr=2 时单条实测 1.07MB。主题
+# 可跨会话累积（用户轮换主题、主题包更新换图），无上限就是纯泄漏。24 条在
+# dpr=3 下上界约 29MB（原注释自述「≤40 条 → dpr2 ≈ 43MB」只是经验假设，
+# 代码里从无强制）。淘汰按 dict 插入序做 LRU，从头部 pop 最久未用。
 _IMAGE_CACHE: dict = {}
+_IMAGE_CACHE_MAX = 24
+
+
+def _cache_put_theme_image(source: str, result) -> None:
+    """写预览图缓存并维持 LRU 上限（缺图的 None 同样入缓存）。"""
+    _IMAGE_CACHE.pop(source, None)
+    _IMAGE_CACHE[source] = result
+    while len(_IMAGE_CACHE) > _IMAGE_CACHE_MAX:
+        _IMAGE_CACHE.pop(next(iter(_IMAGE_CACHE)), None)
 
 
 # 异步加载队列：背景图解码挪出卡片构建关键路径。首次打开设置弹窗时 13 个
@@ -172,6 +188,8 @@ def _request_theme_image(entry: dict, on_ready) -> None:
     if not source:
         return
     if source in _IMAGE_CACHE:
+        # LRU 触碰：pop 后重插即移到插入序末尾，避免热点图被后来的冷图挤掉
+        _IMAGE_CACHE[source] = _IMAGE_CACHE.pop(source)
         on_ready(_IMAGE_CACHE[source])
         return
     _pending_cbs.setdefault(source, []).append(on_ready)
@@ -189,8 +207,13 @@ def _load_next_theme_image() -> None:
     source = _load_queue.pop(0)
     callbacks = _pending_cbs.pop(source, [])
     image = QImage(source)
-    result = None if image.isNull() else image
-    _IMAGE_CACHE[source] = result
+    if image.isNull():
+        result = None  # 缺图也写 None 防重复探盘
+    else:
+        target = _preview_cache_target_size(_max_screen_dpr())
+        scaled = image.scaled(target, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+        result = scaled if not scaled.isNull() else image  # 极端小源图兜底
+    _cache_put_theme_image(source, result)
     for callback in callbacks:
         callback(result)
     if _load_queue:
@@ -437,9 +460,9 @@ class _ThemeTile(QWidget):
         """左上角媒体角标：视频 / 音乐（两者可同时存在，横向排列）"""
         icons = []
         if self._entry.get("has_video"):
-            icons.append(FluentIcon.MOVIE)
+            icons.append(AppIcon.MOVIE)
         if self._entry.get("has_music"):
-            icons.append(FluentIcon.MUSIC)
+            icons.append(AppIcon.MUSIC)
         if not icons:
             return
 
@@ -519,7 +542,7 @@ class ThemeStyleCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
 
     def __init__(self, configItem, entries: list[dict], settings, is_light: bool = False, icon=None, parent=None):
         # icon 不能传 None：SettingIconWidget 的重载解析会直接抛 TypeError
-        super().__init__(icon or FluentIcon.PALETTE, "主题风格", "选择界面卡片配色方案", parent)
+        super().__init__(icon or AppIcon.PALETTE, "主题风格", "选择界面卡片配色方案", parent)
         self.configItem = configItem
         self.configName = configItem.name
         self._settings = settings

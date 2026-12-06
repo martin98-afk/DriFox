@@ -18,7 +18,7 @@
 
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from PySide6.QtCore import QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
@@ -63,15 +63,15 @@ FILTER_CHIPS = (
 # 列宽按「紧凑优先」：Time 列已并入 Waterfall（条 + 右侧占用时长），
 # Size 列换成更短的 Tokens（占用）。
 _COLUMNS = (
-    ("name", "Name", 0, Qt.AlignLeft),  # 0 = 自适应
-    ("type", "Type", 78, Qt.AlignLeft),  # 实际宽由 set_type_width 按最长标签实测
+    ("name", "消息", 0, Qt.AlignLeft),  # 0 = 自适应
+    ("type", "角色", 78, Qt.AlignLeft),  # 实际宽由 set_type_width 按最长标签实测
     ("tokens", "Tokens", 58, Qt.AlignRight),
-    ("waterfall", "Waterfall", 176, Qt.AlignLeft),
+    ("waterfall", "时间分布", 150, Qt.AlignLeft),
 )
-_PAD_L = 12
+_PAD_L = 15
 _PAD_R = 12
-_HEADER_H = 28
-_FILTER_H = 36
+_HEADER_H = 30
+_FILTER_H = 45
 
 
 class _Columns:
@@ -130,7 +130,9 @@ class _HeaderWidget(QFrame):
         f = QFont(pal.font_family)
         f.setPixelSize(max(9, base_px - 2))
         f.setBold(True)
-        self._cols.set_type_width(QFontMetrics(f).horizontalAdvance("ASSISTANT") + 18)
+        fm = QFontMetrics(f)
+        self._cols.set_type_width(fm.horizontalAdvance("ASSISTANT") + 18)
+        self._cols.fixed["tokens"] = max(60, fm.horizontalAdvance("≈999.9K") + 16)
         self.update()
 
     def set_sort(self, key: Optional[str], desc: bool) -> None:
@@ -234,7 +236,7 @@ class _RowDelegate(QStyledItemDelegate):
 
     @property
     def row_h(self) -> int:
-        return max(24, self._base_px + 13)
+        return max(40, 2 * self._base_px + 16)
 
     def _font(self, delta_px: int = 0, bold: bool = False) -> QFont:
         """正文用**系统 UI 字体**（Name 列 / 类型徽章 / Turn 徽章）。"""
@@ -296,17 +298,10 @@ class _RowDelegate(QStyledItemDelegate):
 
             # 行背景
             if selected:
-                painter.fillRect(rect, QColor(pal.selected_bg))
-                painter.fillRect(QRect(rect.x(), rect.y(), 3, rect.height()), QColor(pal.accent))
+                painter.fillRect(rect, with_alpha(pal.accent, 26))
+                painter.fillRect(QRect(rect.x(), rect.y() + 8, 3, rect.height() - 16), pal.accent)
             elif hovered:
-                painter.fillRect(rect, pal.line_at(14))
-            elif index.row() % 2 == 1:
-                painter.fillRect(rect, pal.line_at(7))
-
-            # turn 分组线
-            if rec.meta.get("turn_start"):
-                painter.setPen(QPen(with_alpha(QColor(pal.accent), 90), 1))
-                painter.drawLine(rect.x(), rect.y(), rect.right(), rect.y())
+                painter.fillRect(rect, pal.line_at(12))
 
             main_font = self._font()
             small_font = self._font(-2, bold=True)  # 徽章：小号加粗 UI 字体
@@ -316,66 +311,34 @@ class _RowDelegate(QStyledItemDelegate):
             # ── Name 列 ──
             name_rect = cols.rect_of("name", rect.width(), rect.y(), rect.height())
             x = name_rect.x()
-            # 状态点
-            dot_d = 6
-            dot_y = rect.y() + (rect.height() - dot_d) // 2
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor(pal.danger if rec.is_error else (pal.warning if rec.is_pending else pal.success)))
-            painter.drawEllipse(x, dot_y, dot_d, dot_d)
-            x += dot_d + 8
-
-            # Turn 前缀徽章（矩形由 _turn_badge_geometry 统一算出，点击命中共用）
             badge_rect = _turn_badge_geometry(rec, rect.y(), rect.height(), _PAD_L, small_font)
             if badge_rect is not None:
-                painter.setBrush(with_alpha(QColor(pal.accent), 36))
-                painter.drawRoundedRect(QRectF(badge_rect), 3, 3)
-                painter.setPen(QColor(pal.accent))
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(with_alpha(pal.accent, 26))
+                painter.drawRoundedRect(QRectF(badge_rect), 4, 4)
+                painter.setPen(pal.text_secondary)
                 painter.setFont(small_font)
-                painter.drawText(
-                    QRect(badge_rect.x(), rect.y(), badge_rect.width(), rect.height()),
-                    Qt.AlignCenter,
-                    f"T{rec.turn_no}",
-                )
-                x += badge_rect.width() + 6
+                painter.drawText(badge_rect, Qt.AlignCenter, f"T{rec.turn_no}")
+                x = badge_rect.right() + 7
 
-            # 思维链标记：有 reasoning → 详情面板有 Thinking tab，列表给个入口暗示
-            if rec.meta.get("reasoning"):
-                tfm = QFontMetrics(small_font)
-                tag = "思考"
-                tw = tfm.horizontalAdvance(tag) + 10
-                painter.setBrush(with_alpha(QColor(pal.warning), 36))
-                painter.drawRoundedRect(QRectF(x, dot_y - 2, tw, dot_d + 4), 3, 3)
-                painter.setPen(QColor(pal.warning))
-                painter.setFont(small_font)
-                painter.drawText(QRect(x, rect.y(), tw, rect.height()), Qt.AlignCenter, tag)
-                x += tw + 6
-
-            # 主文本：label（亮） + preview（暗）
-            avail = max(30, name_rect.right() - x)
+            # 第一行读内容，第二行定位时间与来源。工具名保留作标题，入参作副标题。
+            preview = rec.preview.replace("\n", " ").strip()
+            heading = rec.label if rec.kind in (EntryKind.TOOL, EntryKind.CONTEXT) else preview or rec.label
+            secondary = preview if rec.kind in (EntryKind.TOOL, EntryKind.CONTEXT) else rec.meta.get("model", "")
+            subline = "  ·  ".join(part for part in (rec.absolute_time if rec.start_ts else "", secondary) if part)
+            avail = max(20, name_rect.right() - x - 8)
+            mid = rect.y() + rect.height() // 2
+            title_rect = QRect(x, rect.y() + 3, avail, rect.height() // 2)
             painter.setFont(main_font)
+            painter.setPen(pal.text)
             fm = QFontMetrics(main_font)
-            head = rec.label + "  "
-            painter.setPen(QColor(pal.text))
-            head_w = fm.horizontalAdvance(head)
-            if head_w > avail:
-                painter.drawText(
-                    QRect(x, rect.y(), avail, rect.height()),
-                    Qt.AlignVCenter | Qt.AlignLeft,
-                    fm.elidedText(rec.label, Qt.ElideRight, avail),
-                )
-            else:
-                painter.drawText(QRect(x, rect.y(), head_w, rect.height()), Qt.AlignVCenter | Qt.AlignLeft, head)
-                rest = avail - head_w
-                if rest > 20:
-                    painter.setPen(QColor(pal.text_muted))
-                    preview = rec.preview.replace("\n", " ")
-                    elided = fm.elidedText(preview, Qt.ElideRight, rest)
-                    self._paint_search_highlight(painter, fm, QRect(x + head_w, rect.y(), rest, rect.height()), elided)
-                    painter.drawText(
-                        QRect(x + head_w, rect.y(), rest, rect.height()),
-                        Qt.AlignVCenter | Qt.AlignLeft,
-                        elided,
-                    )
+            self._paint_search_highlight(painter, fm, title_rect, heading)
+            painter.drawText(title_rect, Qt.AlignVCenter, fm.elidedText(heading, Qt.ElideRight, avail))
+            subfont = self._font(-2)
+            painter.setFont(subfont)
+            painter.setPen(pal.text_muted)
+            painter.drawText(QRect(x, mid, avail, rect.height() // 2 - 2), Qt.AlignVCenter,
+                             QFontMetrics(subfont).elidedText(subline, Qt.ElideRight, avail))
 
             # ── Type 列：类型徽章 ──
             type_rect = cols.rect_of("type", rect.width(), rect.y(), rect.height())
@@ -386,14 +349,18 @@ class _RowDelegate(QStyledItemDelegate):
             painter.setPen(Qt.NoPen)
             painter.setBrush(with_alpha(color, 34))
             painter.drawRoundedRect(QRectF(badge), 3, 3)
-            painter.setPen(color)
+            painter.setPen(color if pal.is_dark else color.darker(175))
             painter.drawText(badge, Qt.AlignCenter, rec.kind.label)
 
             # ── Tokens 列（占用）──
             tk_rect = cols.rect_of("tokens", rect.width(), rect.y(), rect.height())
             painter.setFont(num_font)
             painter.setPen(QColor(pal.text_muted))
-            painter.drawText(tk_rect.adjusted(0, 0, -8, 0), Qt.AlignVCenter | Qt.AlignRight, format_tokens(rec.tokens))
+            tokens = rec.tokens
+            token_label = format_tokens(tokens) if tokens else "—"
+            if tokens and not rec.meta.get("tokens_exact"):
+                token_label = f"≈{token_label}"
+            painter.drawText(tk_rect.adjusted(0, 0, -8, 0), Qt.AlignVCenter | Qt.AlignRight, token_label)
 
             # ── Waterfall 列（条 + 右侧占用时长；点列头按时间排序）──
             wf_rect = cols.rect_of("waterfall", rect.width(), rect.y(), rect.height())
@@ -451,7 +418,7 @@ class _RowDelegate(QStyledItemDelegate):
         painter.drawText(
             QRect(rect.x() + track_w + 8, rect.y(), label_w, rect.height()),
             Qt.AlignVCenter | Qt.AlignLeft,
-            rec.span_label,
+            format_duration(rec.duration_ms) if rec.duration_ms > 0 else "—",
         )
 
         if rec.start_ts <= 0:
@@ -481,6 +448,15 @@ def _copy(text: str) -> None:
         cb.setText(str(text))
 
 
+def _content_key(rec: TraceRecord) -> str:
+    """身份二次确认用的内容指纹（label + 预览前缀）。
+
+    只用于「同一条记录」的判定，不做唯一性约束：同名的两次工具调用可能指纹
+    相同，调用方会在多命中时放弃恢复。预览本身会被截断到 140 字符，这里再
+    收紧到 120，避免尾部差异（timing/状态）影响指纹稳定性。
+    """
+    return f"{rec.label}\x00{(rec.preview or '')[:120]}"
+
 def _turn_badge_geometry(rec: TraceRecord, row_y: int, row_h: int, pad_l: int, font: QFont) -> Optional[QRect]:
     """行首 ``T{n}`` 徽章的命中矩形（绘制与点击共用，保证像素级一致）。
 
@@ -491,10 +467,8 @@ def _turn_badge_geometry(rec: TraceRecord, row_y: int, row_h: int, pad_l: int, f
         return None
     fm = QFontMetrics(font)
     tw = fm.horizontalAdvance(f"T{rec.turn_no}") + 10
-    dot_d = 6
-    dot_y = row_y + (row_h - dot_d) // 2
-    x = pad_l + dot_d + 8
-    return QRect(x, dot_y - 2, tw, dot_d + 4)
+    h = min(row_h - 4, fm.height() + 2)
+    return QRect(pad_l, row_y + (row_h - h) // 2, tw, h)
 
 
 class TurnListWidget(QWidget):
@@ -535,8 +509,10 @@ class TurnListWidget(QWidget):
     # ──────────────────── 搭建 ────────────────────
 
     def _build_ui(self) -> None:
+        self.setObjectName("traceList")
+        self.setAttribute(Qt.WA_StyledBackground)
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setContentsMargins(1, 1, 1, 6)
         outer.setSpacing(0)
 
         # ① 类型过滤条（时间线下方、列表上方 —— 顶栏只留搜索/视图/操作）
@@ -636,16 +612,21 @@ class TurnListWidget(QWidget):
         base = len(self._records)
         self._records.extend(records)
         self._append_if_visible(list(range(base, len(self._records))))
+        if any(rec.is_error for rec in records):
+            self._update_error_chip()
 
-    def update_records(self, start: int, count: int) -> None:
-        """回填变化 → 刷新对应可见行的数据（不重建 item）。"""
-        for i in range(start, min(start + count, len(self._records))):
-            row = self._row_of_record(i)
-            if row is not None:
-                item = self._list.item(row)
-                if item is not None:
-                    item.setData(Qt.UserRole, self._records[i])
-        self._list.viewport().update()
+    def update_records(self, start: int, records: List[TraceRecord]) -> None:
+        end = start + len(records)
+        before = self._records[start:end]
+        self._records[start:end] = records
+        if self._sort_key != "index" or any(self._match(a) != self._match(b) for a, b in zip(before, records)):
+            self._refilter()
+            return
+        for row, idx in enumerate(self._visible_map):
+            if start <= idx < end:
+                self._list.item(row).setData(Qt.UserRole, self._records[idx])
+        if any(a.is_error != b.is_error for a, b in zip(before, records)):
+            self._update_error_chip()
 
     def set_tail(self, tail: List[TraceRecord]) -> None:
         """增量化：只调整尾部 in-flight 行，主列表 items 不动、滚动不跳。"""
@@ -791,6 +772,38 @@ class TurnListWidget(QWidget):
     def selected_record_idx(self) -> Optional[int]:
         return self._selected_rec_idx
 
+    def selected_identity(self) -> Optional[Tuple[EntryKind, int, str]]:
+        """当前选中记录的稳定身份 ``(kind, msg_index, 内容指纹)``。
+
+        全量重置后不能按索引找回：reset 的索引空间是重新投影出来的，压缩 /
+        截断 / 头部改写都会让同一条消息整体前移。``meta["msg_index"]`` 是
+        messages 里的绝对序号，只要消息位置没动就找得回来；内容指纹用于确认
+        「这个序号现在还是不是同一条」，并给整体前移的场景做兜底。
+        """
+        rec = self._selected_record()
+        if rec is None:
+            return None
+        mi = rec.meta.get("msg_index")
+        if not isinstance(mi, int):
+            return None
+        return (rec.kind, mi, _content_key(rec))
+
+    def index_of_identity(self, ident: Optional[Tuple[EntryKind, int, str]]) -> Optional[int]:
+        """把身份键换回当前 ``_records`` 索引（找不到返回 None）。
+
+        两步：序号 + 内容双命中（最可信）；否则按内容指纹唯一命中（上下文
+        压缩把前面的消息换成 summary，序号整体前移）。多条内容相同则不认，
+        宁可收起详情也不能显示成另一条。
+        """
+        if ident is None:
+            return None
+        kind, mi, key = ident
+        for i, rec in enumerate(self._records):
+            if rec.kind == kind and rec.meta.get("msg_index") == mi and _content_key(rec) == key:
+                return i
+        hits = [i for i, rec in enumerate(self._records) if rec.kind == kind and _content_key(rec) == key]
+        return hits[0] if len(hits) == 1 else None
+
     def clear(self) -> None:
         self._records = []
         self._tail = []
@@ -802,10 +815,13 @@ class TurnListWidget(QWidget):
         self._list.clear()
         self._update_empty()
 
-    def select_record(self, idx: int) -> None:
+    def select_record(self, idx: int) -> bool:
+        """选中指定记录；该记录被当前筛选挡住时返回 False（调用方需回退）。"""
         row = self._row_of_record(idx)
-        if row is not None:
-            self._list.setCurrentRow(row)
+        if row is None:
+            return False
+        self._list.setCurrentRow(row)
+        return True
 
     @property
     def shown_count(self) -> int:
@@ -877,11 +893,11 @@ class TurnListWidget(QWidget):
             f" border-bottom: 1px solid {pal.q('border')}; }}"
             f"QFrame#agentTraceFilterBar QPushButton {{"
             f"  background: transparent; color: {pal.q('text_secondary')};"
-            f"  border: 1px solid transparent; border-radius: 5px; padding: 0 10px;"
+            f"  border: 1px solid transparent; border-radius: 5px; padding: 0 8px;"
             f"  font-family: '{pal.font_family}'; font-size: {max(10, fs - 1)}px; }}"
             f"QFrame#agentTraceFilterBar QPushButton:hover {{ background: {pal.q('line', 22)}; }}"
             f"QFrame#agentTraceFilterBar QPushButton:checked {{"
-            f"  color: {pal.q('accent')}; border: 1px solid {pal.q('accent')};"
+            f"  color: {pal.q('text')}; border: 1px solid transparent;"
             f"  background: {pal.q('accent', 26)}; }}"
             # 时间区间 chip：虚线边框 + 更具体的选择器（盖掉上面的通用规则）
             f"QFrame#agentTraceFilterBar QPushButton#agentTraceRangeChip {{"
@@ -968,9 +984,12 @@ class TurnListWidget(QWidget):
 
     def _refilter(self) -> None:
         self._update_error_chip()
+        selected = self._selected_rec_idx
         self._visible_map = self._sorted_indices()
         self._rebuild_items()
         self._restore_selection()
+        if selected is not None and self._selected_rec_idx is None:
+            self.cleared.emit()
 
     def _rebuild_items(self) -> None:
         self._list.clear()
@@ -1129,8 +1148,8 @@ class TurnListWidget(QWidget):
             menu.addSeparator()
         act_name = menu.addAction("复制名称")
         act_summary = menu.addAction("复制摘要（名称 + 预览）")
-        act_args = menu.addAction("复制入参")
-        act_result = menu.addAction("复制结果")
+        act_args = menu.addAction("复制入参") if rec.meta.get("arguments") else None
+        act_result = menu.addAction("复制结果") if rec.meta.get("result") else None
         act_raw = menu.addAction("复制完整内容")
         menu.addSeparator()
         act_turn = menu.addAction(f"只看 Turn {rec.turn_no}") if rec.turn_no > 0 else None

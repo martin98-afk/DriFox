@@ -11,8 +11,10 @@
 """
 
 import atexit
+import os
 import threading
 from copy import deepcopy
+from contextlib import contextmanager
 from enum import Enum
 from typing import Any, Callable, List
 import uuid
@@ -46,6 +48,27 @@ class ListDictValidator(ConfigValidator):
         if isinstance(value, list):
             return value
         return []
+
+class OptionalFolderPathValidator(ConfigValidator):
+    """可空目录路径：空 = 用内置默认；非空时按存在性校验，但**不自动建目录**。
+
+    不用 qfluentwidgets 的 FolderValidator：它的 correct() 会就地 mkdir。配置可能
+    随云同步落到另一台机器，加载时就地建目录会在别人的盘符上造出一堆空目录。
+    路径失效时不改值（保留用户设置），运行时由 get_default_workspaces_dir()
+    回退内置默认。
+    """
+
+    def validate(self, value):
+        text = str(value or "").strip()
+        if not text:
+            return True
+        try:
+            return os.path.isdir(os.path.expanduser(text))
+        except OSError:
+            return False
+
+    def correct(self, value):
+        return str(value or "").strip()
 
 
 # 配置迁移注册表（P0-7）：启动时由 Settings._run_migrations 串行执行。
@@ -108,10 +131,47 @@ def _migrate_theme_mode_entry(instance) -> bool:
     return _migrate_theme_mode(instance)
 
 
+_LEGACY_TITLE_GEN_CONFIG_KEY = ("LLM", "TitleGenDefaultModel")
+_TITLE_GEN_PLUGIN_NAME = "system-title-generator"
+_TITLE_GEN_MODEL_KEY = "title_model"
+
+
+def _migrate_title_gen_default_model(instance) -> bool:
+    """旧全局标题生成模型 → system-title-generator 插件设置（一次性）。
+
+    值为空或插件已配置时不迁移；写入成功后由 instance.save() 全量回写，
+    旧键因不再是 ConfigItem 而自然消失。迁移失败不阻断启动。
+    """
+    path = getattr(instance, "file", None)
+    if path is None or not path.exists():
+        return False
+    try:
+        import orjson as json
+
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        legacy = str((raw.get("LLM") or {}).get("TitleGenDefaultModel") or "").strip()
+        if not legacy:
+            return False
+        from app.plugins.managers.plugin_config_store import PluginConfigStore
+
+        store = PluginConfigStore()
+        if str(store.get(_TITLE_GEN_PLUGIN_NAME, _TITLE_GEN_MODEL_KEY) or "").strip():
+            return False
+        if not store.set_values(_TITLE_GEN_PLUGIN_NAME, {_TITLE_GEN_MODEL_KEY: legacy}):
+            return False
+        instance.save()
+        logger.info(f"[配置迁移] 标题生成默认模型已迁入 {_TITLE_GEN_PLUGIN_NAME}.{_TITLE_GEN_MODEL_KEY}")
+        return True
+    except Exception:
+        logger.exception("[配置迁移] 标题生成默认模型迁移失败（已跳过）")
+        return False
+
+
 _MIGRATIONS: List[Callable[[Any], bool]] = [
     _migrate_saved_providers_entry,
     _migrate_remove_opencode_free_provider_entry,
     _migrate_theme_mode_entry,
+    _migrate_title_gen_default_model,
 ]
 
 
@@ -124,6 +184,7 @@ DEFAULT_DARK_THEME = "true-black"
 
 class Settings(QConfig):
     _instance = None
+    _suppress_since: float | None = None
     # 类级别关闭标志 — 一旦设置，任何实例的 save() 都会跳过
     _closing_down = False
     # 进程内写盘互斥：token 刷新（同步后台线程）与主线程 UI 可能并发 save，
@@ -140,7 +201,27 @@ class Settings(QConfig):
             cls._instance._secrets_locked = False  # 密码模式下密钥未解锁
             cls._instance._cipher_backup = {}  # config_id → 密文（locked 期间落盘回写用）
             cls._instance._secret_password = ""  # 本次会话已解锁的密码（仅内存）
+            # 云同步合并写盘期间的落盘保护：合并结果由后台线程直接写文件，
+            # 此刻内存还是合并前的旧值。这段窗口里任何 save() 都会用旧内存态
+            # 整文件覆盖磁盘上的合并结果（真实事故：合并后 21 秒被插件迁移的
+            # save() 覆盖，云端配置项全丢）。置位期间 save() 改为丢弃本次写入。
+            cls._instance._suppress_save_reason = ""
         return cls._instance
+
+    @contextmanager
+    def suppress_save(self, reason: str = ""):
+        """在 with 块内丢弃 save() 写入（用于同步合并写盘与内存重载之间的窗口）。
+
+        合并由后台线程直接写文件，Settings 内存要到主线程重载时才跟上。这段
+        窗口里任何 save() 都会把旧内存态整文件写回，覆盖掉刚合并的云端配置。
+        嵌套调用安全：内层结束后恢复到外层的原因，全部退出才真正解除。
+        """
+        prev = getattr(self, "_suppress_save_reason", "")
+        self._suppress_save_reason = reason or prev or "sync-merge"
+        try:
+            yield
+        finally:
+            self._suppress_save_reason = prev
 
     @classmethod
     def _set_closing_down(cls):
@@ -394,6 +475,12 @@ class Settings(QConfig):
             return
         if getattr(self, "_closing", False):
             return
+        # 云同步合并写盘期间：内存是合并前旧值，此刻落盘会覆盖磁盘上的合并
+        # 结果。丢弃本次写入（值仍在内存，合并后的重载会以磁盘为准覆盖回来）。
+        _suppress = getattr(self, "_suppress_save_reason", "")
+        if _suppress:
+            logger.debug(f"[Settings] 同步合并写盘期间跳过一次保存: {_suppress}")
+            return
         try:
             from PySide6.QtWidgets import QApplication
 
@@ -441,9 +528,15 @@ class Settings(QConfig):
                     from app.utils.secret_store import SecretStore, seal_secrets, strip_secrets
 
                     if mode == MODE_PASSWORD:
-                        # 密码模式：明文加密落盘；locked 期间用备份密文原样回写
+                        # 密码模式：明文加密落盘；locked 期间用备份密文原样回写。
+                        # 备份 = 磁盘现有密文 ∪ 内存备份：内存备份可能不完整
+                        # （切模式 / 跨设备同步后的中间态），只靠它会在缺密码时
+                        # 无处可取，最终把已有密钥置空。磁盘值是最后一道保险。
                         seal_secrets(
-                            data, self._secret_password, self._cipher_backup, kdf_salt=self._password_kdf_salt()
+                            data,
+                            self._secret_password,
+                            self._disk_cipher_backup() | dict(self._cipher_backup),
+                            kdf_salt=self._password_kdf_salt(),
                         )
                     else:
                         strip_secrets(data, SecretStore(), mode=mode)
@@ -590,6 +683,22 @@ class Settings(QConfig):
                 return True
         return False
 
+    def _disk_cipher_backup(self) -> Dict[str, str]:
+        """磁盘文件里现存的密文（config_id → 密文），作为落盘时的最后兜底。
+
+        内存的 ``_cipher_backup`` 只在 load 读到密文时才填充；切模式、跨设备
+        同步等中间态下它可能为空，此刻若既无密码又无备份，密钥就无处可取。
+        磁盘值不依赖内存状态，始终可用。
+        """
+        try:
+            with open(self.file, encoding="utf-8") as f:
+                raw = json.load(f)
+        except Exception:
+            return {}
+        from app.utils.secret_store import collect_ciphertexts
+
+        return collect_ciphertexts(raw)
+
     def _password_kdf_salt(self) -> str:
         """密码模式批量 KDF salt（持久化复用，避免每次保存重复付 scrypt；nonce 仍每次随机）"""
         value = str(self.secret_kdf_salt.value or "")
@@ -726,13 +835,19 @@ class Settings(QConfig):
     auto_start = ConfigItem("General", "AutoStart", False, BoolValidator())
 
     # 版本信息
-    current_version = "v0.7.1"
+    current_version = "v0.7.10"
     # 构建变体：pyqt5 | pyside6。同一 Release 同时挂两套安装包，更新器据此选包，
     # 插件市场据此选官方插件库分支（pyqt5 → main，pyside6 → pyside6）。
     # CI 构建期由 release.yml 的 Inject build_variant 步骤按 matrix 覆写，缺省取本分支值。
     # 注意：这是构建期注入的类属性，不是用户配置项，勿手改——改错会拉到跨 Qt 绑定的包。
     build_variant = "pyside6"
     # 通用设置
+    # 默认项目目录根：未绑定根目录的项目在此自动建目录（空 = 内置默认
+    # ~/.drifox/workspaces；指定 DRIFOX_DATA_DIR 时随实例隔离）。
+    # 只影响之后自动创建的目录，不迁移已有项目的已持久化工作目录。
+    default_workspaces_dir = ConfigItem(
+        "General", "DefaultWorkspacesDir", "", OptionalFolderPathValidator()
+    )
     auto_check_update = ConfigItem("General", "AutoCheckUpdate", True, BoolValidator())
     # 接收 Beta 更新：开启后检查更新拉 releases 列表（含 prerelease），否则仅走正式版 latest
     allow_beta_update = ConfigItem("General", "AllowBetaUpdate", False, BoolValidator())
@@ -799,8 +914,6 @@ class Settings(QConfig):
     llm_selected_model = ConfigItem("LLM", "SelectedModel", "")
     # 子智能体默认模型（用于 subagent_para，空字符串表示使用主模型）
     llm_subagent_default_model = ConfigItem("LLM", "SubagentDefaultModel", "")
-    # 标题生成默认模型（用于 topic_summary，空字符串表示使用主模型）
-    llm_title_gen_default_model = ConfigItem("LLM", "TitleGenDefaultModel", "")
     # 启用的技能列表
     llm_enabled_skills = ConfigItem(
         "LLM",
@@ -810,6 +923,7 @@ class Settings(QConfig):
             "visualization",
             "writing-plans",
             "find-skills",
+            "drifox-help",
             "skill-creator",
             "git-commit",
             "plugin-creator",
@@ -838,10 +952,11 @@ class Settings(QConfig):
         "interject",
         OptionsValidator(["interject", "queue"]),
     )
-    # 全局字体设置
-    llm_font_family = ConfigItem("LLM", "FontFamily", "楷体")
+    # 对话正文；沿用原存储键，空字符串表示跟随系统字体。
+    llm_font_family = ConfigItem("LLM", "FontFamily", "")
 
     # ========== UI appearance ==========
+    ui_font_family = ConfigItem("UI", "FontFamily", "")
     # 界面字号档位：delta 键 "-5".."10"（实际字号 = 14 + delta，步进 1px）
     class _FontSizeValidator(OptionsValidator):
         """字号档位校验：旧档位键（small/medium/large/superlarge）读取时自动迁移到 delta 键"""
@@ -893,6 +1008,10 @@ class Settings(QConfig):
 
     # 消息身份行：每条消息顶部显示发送者头像 + 名称（插件可覆盖身份）
     ui_message_identity = ConfigItem("UI", "MessageIdentity", True, BoolValidator())
+
+    # 系统「减少动态效果」关闭时是否仍播放动效（外观页「始终播放动效」）。
+    # 默认 False = 尊重系统辅助功能偏好；True 时不查询系统开关。
+    ui_motion_always_on = ConfigItem("UI", "MotionAlwaysOn", False, BoolValidator())
 
     # 对话页（TabPanel）显示模式：list=列表 / tree=工作区树
     tab_panel_mode = OptionsConfigItem("UI", "TabPanelMode", "list", OptionsValidator(["list", "tree"]))
@@ -999,8 +1118,10 @@ class Settings(QConfig):
 
     # ========== Tab 管理器 ==========
     enable_tab_manager = ConfigItem("UI", "EnableTabManager", True, BoolValidator())
-    # 窗口几何/面板宽度不做记忆（打开时固定默认 960x640 居中 + panel 280），
+    # 窗口几何/面板宽度不做记忆（打开时固定默认 1100x800 居中 + 侧边栏 187），
     # 原 tab_panel_width / tab_panel_collapsed / tab_manager_geometry 配置项已移除
+    # 实际值来源：tab_manager_window.py:_restore_geometry（1100x800 居中）、
+    # ：_DEFAULT_PANEL_WIDTH = 187（content 宽）
     window_always_on_top = ConfigItem("UI", "WindowAlwaysOnTop", False, BoolValidator())
 
     # ========== 渲染与性能（Webview）==========

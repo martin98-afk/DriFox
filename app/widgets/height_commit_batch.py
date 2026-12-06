@@ -37,8 +37,8 @@ ResizeObserver + 解锁补报）。旧链路是「谁先回来谁立刻 ``setFix
 import contextlib
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QPoint, QTimer
-from PySide6.QtWidgets import QWidget
+from PySide6.QtCore import QEvent, QPoint, QTimer
+from PySide6.QtWidgets import QApplication, QWidget
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型检查
     from app.widgets.message_card import MessageCard
@@ -75,8 +75,6 @@ class HeightCommitBatch:
         self._pending: Dict[int, Tuple["MessageCard", int]] = {}
         self._scheduled = False
         self._active = False
-        self._anchor_card: Optional[QWidget] = None
-        self._anchor_offset = 0
         # 父对象挂 scroll_area：随聊天区一起销毁，避免定时器泄漏到已释放对象
         self._idle_timer = QTimer(scroll_area)
         self._idle_timer.setSingleShot(True)
@@ -90,8 +88,6 @@ class HeightCommitBatch:
             self._idle_timer.start(_IDLE_CLOSE_MS)
             return
         self._active = True
-        self._anchor_card = None
-        self._anchor_offset = 0
         self._idle_timer.start(_IDLE_CLOSE_MS)
 
     def end(self) -> None:
@@ -99,8 +95,6 @@ class HeightCommitBatch:
         self._idle_timer.stop()
         self.flush()
         self._active = False
-        self._anchor_card = None
-        self._anchor_offset = 0
 
     @property
     def active(self) -> bool:
@@ -114,8 +108,6 @@ class HeightCommitBatch:
             return
         # 每次提交都续期空闲计时器：离屏卡片是分批恢复的，中途空档不能提前收尾
         self._idle_timer.start(_IDLE_CLOSE_MS)
-        if self._anchor_card is None:
-            self._capture_anchor()
         self._pending[id(card)] = (card, height)
         # 注：_last_applied_viewer_height 必须在 flush **真正应用后**才写。
         # 提前写会让后续同值上报被 _apply_viewer_height 的等值短路吞掉；本条一旦
@@ -135,6 +127,8 @@ class HeightCommitBatch:
         with contextlib.suppress(RuntimeError):
             sb = self._sa.verticalScrollBar()
             follow = bool(self._follow_bottom())
+            # submit 到 flush 之间也可能滚动，锚定本拍修改布局前的阅读位置。
+            anchor = None if follow else self._capture_anchor()
             # 冻结绘制：期间 N 次布局只会在解冻后 paint 一次，避免逐张闪跳
             was_enabled = self._sa.updatesEnabled()
             if was_enabled:
@@ -166,24 +160,25 @@ class HeightCommitBatch:
                 # 程序滚动豁免上下文，否则这些 setValue 参与 away 判定 → resize 恢复期
                 # 把用户误判为「主动滚离」→ 滚底守卫卡死。
                 with self._prog_ctx() if self._prog_ctx else contextlib.nullcontext():
+                    # 新高度已写入 viewer，同一帧内排好卡片并让滚动区更新容器尺寸，
+                    # 再按实际位置贴底或恢复阅读偏移。预抬上界会让正文提前移动一帧。
+                    layout = self._container.layout()
+                    if layout is not None:
+                        layout.activate()
+                        QApplication.sendEvent(self._sa, QEvent(QEvent.LayoutRequest))
                     if follow:
-                        # 🐛 同 main_widget._sync_scroll_maximum：卡片 setFixedHeight 之后
-                        # 布局尚未传播，sb.maximum() 仍是旧值 → setValue(maximum) 只会停在
-                        # "上一拍的底"。用即时计算的 sizeHint 校正上界后再置底。
-                        with contextlib.suppress(RuntimeError):
-                            real = self._container.sizeHint().height() - self._sa.viewport().height()
-                            if real > sb.maximum():
-                                sb.setMaximum(max(0, real))
                         sb.setValue(sb.maximum())
-                    elif self._anchor_card is not None:
-                        top = self._anchor_card.mapTo(self._container, QPoint(0, 0)).y()
-                        sb.setValue(max(0, top - self._anchor_offset))
+                    elif anchor is not None:
+                        widget, offset = anchor
+                        with contextlib.suppress(RuntimeError):
+                            if widget.parentWidget() is self._container:
+                                sb.setValue(max(0, widget.y() - offset))
                 if was_enabled:
                     self._sa.setUpdatesEnabled(True)
 
     # ── 内部 ────────────────────────────────────────────────────────
 
-    def _capture_anchor(self) -> None:
+    def _capture_anchor(self) -> tuple[QWidget, int] | None:
         """记录锚点：视口顶部所在的那张卡 + 它相对视口顶部的偏移。
 
         之后无论卡片高度怎么变、按什么顺序变，都把这张卡拉回同一偏移，
@@ -201,8 +196,7 @@ class HeightCommitBatch:
                     continue
                 y = widget.mapTo(self._container, QPoint(0, 0)).y()
                 if y + widget.height() > top:
-                    self._anchor_card = widget
-                    self._anchor_offset = y - top
-                    return
+                    return widget, y - top
         except RuntimeError:
-            self._anchor_card = None
+            pass
+        return None

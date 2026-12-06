@@ -13,6 +13,8 @@
 
 from typing import Any, Dict, List, Optional, Tuple
 
+import time
+
 from loguru import logger
 from PySide6.QtCore import QObject, QTimer
 
@@ -167,13 +169,15 @@ class SubAgentRunBridge(QObject):
 
         self._tasks[task_id] = {
             "window_id": window_id,
-            "agent_name": agent_name,
+            "agent_name": getattr(executor, "display_name", "") or agent_name,
             "description": task_description,
             "model_name": model_name,
             "tool_count": 0,
             "context": "",
             "finished": False,
             "success": True,
+            # 计时基线（优先 executor 真起点）：迁卡后新行按此回拨，耗时连续不归零
+            "started_at": float(getattr(executor, "start_time", None) or time.time()),
         }
 
         # 执行器实时信号：工具计数与上下文用量（连接随执行器销毁自动失效）
@@ -187,6 +191,12 @@ class SubAgentRunBridge(QObject):
             try:
                 executor.token_usage_updated.connect(
                     lambda tid, pt, ct, tt, _wid=window_id: self._on_token_usage(_wid, tid, tt)
+                )
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                executor.retry_status.connect(
+                    lambda tid, msg, _wid=window_id: self._on_retry_status(_wid, tid, msg)
                 )
             except (RuntimeError, TypeError):
                 pass
@@ -215,6 +225,19 @@ class SubAgentRunBridge(QObject):
         if panel is not None:
             try:
                 panel.set_task_context(task_id, rec["context"])
+            except (RuntimeError, AttributeError):
+                pass
+
+    def _on_retry_status(self, window_id: str, task_id: str, message: str) -> None:
+        """API 重试状态 → 面板行提示位。
+
+        重试期间主线程收不到其他事件，行内只剩计时器在动；把状态写出来
+        才能区分「真在跑」和「在退避等待」。
+        """
+        panel = self._panel_or_project(window_id, task_id)
+        if panel is not None:
+            try:
+                panel.set_task_status(task_id, message)
             except (RuntimeError, AttributeError):
                 pass
 
@@ -286,7 +309,9 @@ class SubAgentRunBridge(QObject):
         if panel is None:
             return None
         try:
-            panel.add_task(task_id, rec["agent_name"], rec["description"], rec["model_name"])
+            started_at = rec.get("started_at")
+            elapsed_seconds = max(0, int(time.time() - started_at)) if started_at else 0
+            panel.add_task(task_id, rec["agent_name"], rec["description"], rec["model_name"], elapsed_seconds)
             if rec["tool_count"]:
                 panel.set_task_tool_count(task_id, rec["tool_count"])
             if rec["context"]:
@@ -321,4 +346,4 @@ class SubAgentRunBridge(QObject):
         try:
             self._host.stop_task(window_id, task_id)
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"[system-subagent] 停止子智能体失败: {e}")
+            logger.warning(f"[system-subagent] 停止子代理失败: {e}")

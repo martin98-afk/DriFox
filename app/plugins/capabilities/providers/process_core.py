@@ -38,6 +38,30 @@ from app.tools.self_guard import check_self_kill_argv
 _CONFIRM_TIMEOUT_S = 120.0
 
 
+def process_policy(host: Any):
+    """为插件自己的终端准备启动参数和 Job，进程生命周期由插件管理。"""
+    import os
+    from pathlib import Path
+
+    from app.tools.command_runtime import _prepare_windows_encoding, create_quota_job
+    from app.tools.command_safety import classify_command
+    from app.tools.sandbox import restricted_level, sandbox_argv
+
+    def prepare(command: str, cwd: Path, workspace: Path):
+        if classify_command(command) == "block":
+            raise ValueError(f"命令被安全策略拦截: {command}")
+        level = restricted_level()
+        if sys.platform == "win32":
+            shell = os.environ.get("COMSPEC", "cmd.exe")
+            return shell, ' /D /S /C "' + _prepare_windows_encoding(command, cwd) + '"'
+        argv = ["/bin/bash" if level else "/bin/sh", "-c", command]
+        if level:
+            argv = sandbox_argv(argv, cwd, workspace, level)
+        return argv[0], argv[1:]
+
+    return {"prepare": prepare, "create_job": create_quota_job}
+
+
 def process_start(host: Any, ctx: Any):
     """返回 ``start(cmd, *, cwd="", env=None, name="") -> {"pid": int, "name": str}``。
 

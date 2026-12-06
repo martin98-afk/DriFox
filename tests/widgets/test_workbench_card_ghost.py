@@ -39,6 +39,7 @@ def _get_card_widget(reg, card_id):
 @pytest.fixture()
 def tm_window(qtbot):
     tm_window = TabManagerWindow.create_instance()
+    tm_window.complete_construction()
     tm_window.show()
     qtbot.wait(50)
     yield tm_window
@@ -60,7 +61,8 @@ def test_projection_restore_keeps_card_hidden(qtbot, tm_window):
     widget = _get_card_widget(reg, card_id)
     assert widget is not None, "卡片实例应已创建"
     assert panel.has_card_tab(card_id), "卡片 tab 应挂载"
-    assert panel._stack.currentWidget() is widget, "打开后当前页应为卡片"
+    qtbot.waitUntil(lambda: panel._stack.currentWidget() is widget)
+    assert panel._stack.indexOf(widget) == panel._tab_ids.index(card_id)
     assert widget.isVisible(), "打开后卡片应可见（此为正常路径）"
 
     # 2) 用户在工作台内切到常驻页签（写入窗口页签记忆）
@@ -80,9 +82,8 @@ def test_projection_restore_keeps_card_hidden(qtbot, tm_window):
             )
         ]
     )
-    panel.set_current_tab_by_id("home", user=True)
-    QApplication.processEvents()
-    assert panel._stack.currentWidget() is not widget
+    assert panel.set_current_tab_by_id("home", user=True)
+    qtbot.waitUntil(lambda: panel._stack.currentWidget() is panel.get_plugin_page("home"))
 
     # 3) 切到其他对话 tab：投影摘除卡片
     reg.sync_floating_cards_to_tab("other-window-id")

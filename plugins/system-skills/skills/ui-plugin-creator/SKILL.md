@@ -42,15 +42,18 @@ b) 跳过设计稿直接实现，但动手前必须用 question 确认三要素�
 | 用户说 | 组件类型 | 必读 references |
 |--------|---------|-----------------|
 | "加个卡片""设置界面""统计面板""管理界面" | **浮动卡片** | `templates-cards.md` |
-| "加个图表""柱状图""折线图""水平条形图" | **图表控件** | `widgets-charts.md` |
+| "加个图表""柱状图""折线图""水平条形图" | **图表控件** | `widgets-charts.md`（先读 §〇 硬规则；快起用 `assets/charts_refined.py`） |
 | "统计卡片""数字指标""KPI 卡" | **统计卡片** | `widgets-statcard.md` |
 | "读 SQLite""查 14 天数据""字段 fallback" | **SQLite 读取** | `widgets-sqlite.md` |
 | "主题色跟着变""深浅色适配" | **主题色映射** | `widgets-theme.md` |
 | "聊天里显示 HTML""渲染自定义内容""消息卡片样式" | **内容块渲染器** | `templates-renderers.md` |
 | "欢迎卡片加 tab""会话初始卡片" | **欢迎卡片 tab** | `templates-welcome-tab.md` |
 | "欢迎卡片加 echarts/统计趋势 tab" | **欢迎 tab + echarts** | `templates-welcome-tab.md`（§8.5） |
+| "折叠工具执行过程" "只展开最终答复" | **消息输出分组** | `templates-renderers.md` §四 |
+| "自定义消息卡片正文""接管整块渲染""按文件汇总工具调用" | **输出方式 view_factory** | `templates-renderers.md` §4.5 |
 | "替换消息气泡""自定义消息控件" | **消息元素工厂** | `templates-renderers.md` |
 | "输入框加按钮""截图/快捷发图按钮" | **输入框按钮** | `templates-entries.md`（全屏窗口见 `patterns.md` §10） |
+| "顶部 tab 展示自定义列表""替换会话列表区域" | **标题栏配套列表** | `templates-entries.md` §11 |
 | "标题栏加常驻 tab""顶部 tab 入口" | **标题栏常驻 tab** | `templates-entries.md` |
 | "右侧加个页""工作台加 tab""常驻内容页" | **右侧工作台页** | `templates-workbench.md` |
 | "独立弹窗""弹出窗口""独立出软件窗口""工具窗" | **独立弹窗** | `templates-window.md` |
@@ -76,10 +79,11 @@ b) 跳过设计稿直接实现，但动手前必须用 question 确认三要素�
 | 2 开发流程 | workflow.md | scaffold→迭代→验证 |
 | 3 卡片骨架 | templates-cards.md | 浮动卡片 |
 | 3 卡片快起 | assets/card_template.py | 单文件骨架直接复制 |
+| 3 图表快起 | assets/charts_refined.py | 柱/折线开箱即用（实测轴留白/自绘 tooltip/空态），可直接复制或 `python charts_refined.py` 看效果 |
 | 3 核心模式 | patterns.md | 上下文/比例高度/异步/热重载/信号链/_vendor/全屏覆盖窗 |
-| 3 渲染器 | templates-renderers.md | 内容渲染器/消息工厂 |
+| 3 渲染器 | templates-renderers.md | 内容渲染器/消息工厂/输出分组 |
 | 3 欢迎 tab | templates-welcome-tab.md | 欢迎 tab/echarts |
-| 3 入口动作 | templates-entries.md | 输入框按钮/标题栏 tab |
+| 3 入口动作 | `templates-entries.md` | 输入框按钮/标题栏 tab/标题栏配套列表 |
 | 3 声明式配置 | plugin-config.md | 设置项/config_schema/API Key 存储 |
 | 3 工作台页 | templates-workbench.md | 右侧工作台页 |
 | 3 独立弹窗 | templates-window.md | 独立顶级窗口（register_window） |
@@ -111,6 +115,7 @@ python ../plugin-creator/scripts/check_skill_package.py .
 ```
 
 运行时验证（主题色实测 / 性能 / 跨环境 / 打包）按 `references/checklist.md` 执行；静态可判项已由脚本覆盖，人工只做运行时部分。
+**改样式/布局/重做卡片 → 先读 `references/checklist.md` §16「视觉自优化闭环」**：合成数据 → 独立预览进程连拍 → 读图 + 读数字 → 改 → 重拍，两三轮再交付。
 
 ## 6. 闭环
 

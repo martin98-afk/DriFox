@@ -1,9 +1,15 @@
 # -*- coding: utf-8 -*-
 """批5 回归门：壳先行时序预算 + ctor 栈净化 + 5b 排队 + 5c 壳期关闭守卫。"""
 
+import os
 import time
 
 import pytest
+
+# 壳先行基准会初始化共享 WebEngine Profile。离屏进程只验证逻辑与纯 Qt
+# 渲染路径，避免该基准创建桌面窗口或触发 WebEngine 原生层。
+if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+    pytest.skip("壳先行 WebEngine 基准不在桌面隔离测试进程中运行", allow_module_level=True)
 
 from PySide6.QtCore import QEvent, QEventLoop, QTimer
 
@@ -37,7 +43,7 @@ def shell_env(qapp):
     from app.core.store.session_store import SessionStore
 
     orig_repair = SessionStore._check_and_repair_database
-    orig_find = _guard_mod._find_sys_modules_writes_in_tree
+    orig_find = _guard_mod._scan_module_tree
 
     def wrap_repair(self, *a, **k):
         calls["repair"] += 1
@@ -48,12 +54,12 @@ def shell_env(qapp):
         return orig_find(*a, **k)
 
     SessionStore._check_and_repair_database = wrap_repair
-    _guard_mod._find_sys_modules_writes_in_tree = wrap_find
+    _guard_mod._scan_module_tree = wrap_find
 
     yield {"tm": tm, "calls": calls}
 
     SessionStore._check_and_repair_database = orig_repair
-    _guard_mod._find_sys_modules_writes_in_tree = orig_find
+    _guard_mod._scan_module_tree = orig_find
 
 
 def test_shell_to_ctor_start_under_budget(shell_env):
@@ -102,7 +108,7 @@ def test_first_ctor_stack_clean_after_preheat(shell_env):
     SessionStore.get_instance()
     assert calls["repair"] == before, "SessionStore 单例未命中（repair 在构造栈重复执行）"
     # AST 审计守卫存在性（符号可引用即证明 wrap 生效）
-    assert callable(_guard_mod._find_sys_modules_writes_in_tree)
+    assert callable(_guard_mod._scan_module_tree)
 
 
 def test_new_tab_guard_queues_once(shell_env, monkeypatch):

@@ -1,0 +1,105 @@
+"""文件搜索与按行读取使用同一套行号，预览截断时仍统计全部命中文件。"""
+
+from importlib import import_module
+
+import pytest
+
+ft = import_module("plugins.system-core.tools.file_tools")
+
+
+def test_read_uses_grep_line_numbers(tmp_path):
+    (tmp_path / "example.py").write_bytes(b"first\nneedle\nlast\n")
+    (tmp_path / "skip.txt").write_bytes(b"needle\n")
+    ctx = {"workdir": str(tmp_path)}
+    found = ft._grep_impl(ctx, pattern="needle", include="*.py")
+    assert found.success and found.content.splitlines()[-1] == "2:needle"
+    assert "skip.txt" not in found.content
+    result = ft._read_impl(ctx, path="example.py", startline=2, endline=3, show_line_numbers=True)
+    assert result.success and result.content.splitlines()[1:] == ["2:needle", "3:last"]
+
+
+def test_grep_counts_files_after_preview_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(ft, "_MAX_GREP_CONTENT_LENGTH", 30)
+    for name in ("one", "two", "three"):
+        (tmp_path / name).write_bytes(b"needle\n")
+    result = ft._grep_impl({"workdir": str(tmp_path)}, pattern="needle")
+    assert result.success
+    header, preview = result.content.split("\n", 1)
+    assert header == "搜索到 3 个文件:"
+    assert len(preview) == 30
+
+
+def test_grep_context_merges_overlaps_and_marks_matches(tmp_path):
+    (tmp_path / "a.py").write_bytes(b"one\r\nhit\r\nthree\r\nhit\r\nfive")
+    found = ft._grep_impl({"workdir": str(tmp_path)}, path="a.py", pattern="^hit$", context=1)
+    assert found.content.splitlines() == ["匹配文件: a.py", "1-one", "2:hit", "3-three", "4:hit", "5-five"]
+
+
+@pytest.mark.parametrize("files_only", [False, True])
+def test_grep_global_limit_probes_one_more_hit(tmp_path, monkeypatch, files_only):
+    ctx = {"workdir": str(tmp_path)}
+    for name in ("a", "b", "c"):
+        (tmp_path / name).write_bytes(b"hit\n")
+    visited = []
+    search = ft._grep_file
+
+    def record(fp, *args):
+        visited.append(fp.name)
+        return search(fp, *args)
+
+    monkeypatch.setattr(ft, "_grep_file", record)
+    result = ft._grep_impl(ctx, pattern="hit", files_only=files_only, max_matches=1)
+    assert visited == ["a", "b"] and "结果未全部展示" in result.content
+    assert result.content.splitlines()[0] == ("a" if files_only else "匹配文件: a")
+    assert ("1:hit" in result.content) is not files_only
+
+    result = ft._grep_impl(ctx, pattern="hit", files_only=files_only, max_matches=3)
+    assert "结果未全部展示" not in result.content
+    if files_only:
+        assert result.content.splitlines()[1:] == ["a", "b", "c"]
+
+
+def test_grep_limited_context_keeps_trailing_lines(tmp_path):
+    (tmp_path / "a").write_bytes(b"hit\nhit\nlast\n")
+    ctx = {"workdir": str(tmp_path)}
+    result = ft._grep_impl(ctx, path="a", pattern="hit", max_matches=1, context=2)
+    assert result.content.splitlines()[1:4] == ["1:hit", "2-hit", "3-last"]
+    assert "结果未全部展示" in result.content
+    result = ft._grep_impl(ctx, path="a", pattern="hit", files_only=True, max_matches=1)
+    assert result.content == "a"
+
+
+@pytest.mark.parametrize("count", [0, 499, 500, 501])
+def test_read_default_page_reports_real_eof(tmp_path, count):
+    ctx = {"workdir": str(tmp_path)}
+    (tmp_path / "a").write_bytes(b"x\n" * count)
+    page = ft._read_impl(ctx, path="a").content.splitlines()
+    assert len(page[1:]) == min(500, count)
+    if count == 501:
+        assert page[0].endswith("has_more=true next_startline=501")
+        last = ft._read_impl(ctx, path="a", startline=501).content.splitlines()
+        assert last == ["#File: a (Lines 501-501 of 501) has_more=false", "x"]
+    else:
+        assert page[0].endswith("has_more=false")
+    past = ft._read_impl(ctx, path="a", startline=count + 2).content
+    assert "EOF" in past and "has_more=false" in past
+
+
+def test_paginated_read_retains_line_recovery_after_pruning(tmp_path):
+    from app.core.context.tool_prune import prune_tool_result
+
+    ctx = {"workdir": str(tmp_path)}
+    (tmp_path / "a").write_bytes((b"x" * 60 + b"\n") * 600)
+    page = ft._read_impl(ctx, path="a").content
+    pruned = prune_tool_result(page, max_len=800, head_keep=400, tail_keep=200)
+    assert "next_startline=501" in pruned and "read a startline=" in pruned
+
+
+def test_grep_file_list_drops_partial_path_at_character_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(ft, "_MAX_GREP_CONTENT_LENGTH", 60)
+    names = ["a.py", "b" * 45 + ".py", "c" * 45 + ".py"]
+    for name in names:
+        (tmp_path / name).write_bytes(b"hit\n")
+    result = ft._grep_impl({"workdir": str(tmp_path)}, pattern="hit", files_only=True)
+    header, *paths, marker = result.content.splitlines()
+    assert header == "搜索到 3 个文件:" and paths == ["a.py"] and "结果未全部展示" in marker

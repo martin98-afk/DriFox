@@ -53,6 +53,10 @@ def card(qapp):
     c = SubAgentSessionCard()
     yield c
     c.deleteLater()
+    # 离屏测试没有持续运行的事件循环，须在 WebEngine profile 析构之前释放页面。
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 def test_card_loads_logs_and_summary(card):
@@ -68,6 +72,33 @@ def test_card_loads_logs_and_summary(card):
     assert card._task_id == "t1"
     assert card._agent_name == "coder"
     assert len(card._logs) == 1
+
+def test_lazy_webview_lifecycle(card):
+    """懒创建 + 隐藏硬释放：构造 None → load 建成 → hideEvent 释放 → load 重建。"""
+    assert card._web_view is None  # 构造即建是旧盲区，现在必须懒
+    card.load(
+        "t1",
+        "coder",
+        [{"type": "progress", "content": "开始", "timestamp": 0}],
+        {"status": "finished"},
+    )
+    assert card._web_view is not None  # load 懒创建
+    old = card._web_view
+    card.hideEvent(None)  # 互斥隐藏派发（QHideEvent 不可手工构造，签名允许 None）
+    assert card._web_view is None  # 硬释放（renderer 进程随页面销毁收敛）
+    card.load("t1", "coder", [], {"status": "finished"})
+    assert card._web_view is not None and card._web_view is not old  # 重建为全新实例
+
+def test_runJavaScript_guards_after_release(card):
+    """释放后轮询消费点早退不崩（_check_and_update / _apply_update 路径）。"""
+    card.load("t1", "coder", [], {"status": "running"})
+    card._web_view = None  # 模拟释放后的轮询竞态
+    card._logs_provider = lambda: {
+        "found": True,
+        "logs": [{"type": "progress", "content": "新日志", "timestamp": 1}],
+        "summary": {"status": "running"},
+    }
+    card._poll_update()  # 不抛异常即守卫生效
 
 
 class _FakeWidget:
@@ -157,7 +188,7 @@ def test_recover_loads_latest_task_of_current_session(card, monkeypatch):
             "task_id": "t9",
             "agent_name": "explore",
             "logs": [{"type": "progress", "content": "开始", "timestamp": 0}],
-            "summary": {"status": "finished"},
+            "summary": {"status": "finished", "display_name": "研发<审阅>"},
         }
     )
     monkeypatch.setattr(_session_card_mod, "_current_facade", lambda: (facade, "sess-1"))
@@ -165,7 +196,8 @@ def test_recover_loads_latest_task_of_current_session(card, monkeypatch):
     card._recover_for_current_session()
 
     assert card._task_id == "t9"
-    assert card._agent_name == "explore"
+    assert card.title_label.text() == "研发<审阅> — 会话日志"
+    assert "<title>研发&lt;审阅&gt; - 会话日志</title>" in card._build_html()
     assert card._bound_session_id == "sess-1"
     assert len(card._logs) == 1
 
@@ -181,6 +213,38 @@ def test_recover_skips_when_same_session_already_bound(card, monkeypatch):
 
     assert card._task_id == "t1"
 
+def test_recover_rebuilds_webview_after_hard_release(card, monkeypatch):
+    """守卫命中且 _web_view 已被 hideEvent 硬释放：重建并重渲染（二次显示空白回归）。
+
+    触发路径：卡片同会话恢复过一次（_bound_session_id 已赋）→ 打开另一系统卡
+    互斥隐藏（hideEvent deleteLater WebView）→ 再点开。守卫命中只跳过数据重灌，
+    不得跳过 WebView 重建，否则摘要栏在、日志区永久空白。
+    """
+    card.load(
+        "t1",
+        "coder",
+        [{"type": "progress", "content": "开始", "timestamp": 0}],
+        {"status": "finished"},
+    )
+    card._bound_session_id = "sess-1"
+    card.hideEvent(None)  # 互斥隐藏：硬释放 WebView（QHideEvent 不可手工构造，签名允许 None）
+    assert card._web_view is None
+
+    facade = _FakeFacade({"found": True, "task_id": "t9", "agent_name": "x", "logs": [], "summary": {}})
+    monkeypatch.setattr(_session_card_mod, "_current_facade", lambda: (facade, "sess-1"))
+    card._recover_for_current_session()
+
+    # 守卫命中：不重灌数据（仍绑定原任务）
+    assert card._task_id == "t1"
+    # 但 WebView 必须重建且渲染链已执行（_load_html 写临时文件为渲染发生物证）
+    assert card._web_view is not None
+    assert card._tmp_files, "守卫命中分支应触发 _render_logs 重灌日志区"
+
+    # _web_view 存活时再次恢复：不重复创建（不闪屏不重载）
+    kept = card._web_view
+    card._recover_for_current_session()
+    assert card._web_view is kept
+
 
 def test_recover_noop_without_facade(card, monkeypatch):
     monkeypatch.setattr(_session_card_mod, "_current_facade", lambda: (None, ""))
@@ -188,3 +252,96 @@ def test_recover_noop_without_facade(card, monkeypatch):
     card._recover_for_current_session()
 
     assert card._task_id == ""
+
+def test_result_is_failure_distinguishes_states():
+    """失败判定：error 非空 / 失败终态 / 历史「执行出错:」正文都算失败。"""
+    f = _session_card_mod._result_is_failure
+    assert f("", "Task stalled: no log activity", "stalled") is True
+    assert f("完成", "SubAgent execution error: boom", "error") is True
+    # 修复前的伪成功数据：DB 状态 finished、error 为空，正文是异常字符串
+    assert f("执行出错: The read operation timed out", "", "finished") is True
+    assert f("正常结果", "", "finished") is False
+    assert f("", "", "running") is False
+
+def test_build_html_renders_failure_when_result_is_error_string(card):
+    """历史伪成功数据在会话卡不再显示 ✅（截图场景回归）。"""
+    card.load(
+        "t1",
+        "code-reviewer",
+        [],
+        {"status": "finished", "result": "执行出错: The read operation timed out", "error": ""},
+    )
+    html = card._build_html()
+    assert "❌ 执行失败" in html
+    assert "✅ 执行结果" not in html
+    assert "#F44336" in html
+
+def test_build_html_renders_success_for_normal_result(card):
+    """正常结果仍走绿色成功态（防矫枉过正）。"""
+    card.load("t2", "explore", [], {"status": "finished", "result": "一切正常", "error": ""})
+    html = card._build_html()
+    assert "✅ 执行结果" in html
+    assert "❌ 执行失败" not in html
+
+
+def test_thread_card_sends_to_current_thread_and_rejects_session_switch(card, monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+
+    def control(session, action, thread, **kwargs):
+        calls.append((session, action, thread, kwargs))
+        return {"queued": True}
+
+    facade = SimpleNamespace(
+        thread_store=SimpleNamespace(find_turn=lambda *args: {"thread_id": "thread"}), control_thread=control
+    )
+    monkeypatch.setattr(_session_card_mod, "_current_facade", lambda: (facade, "session"))
+    card.load("turn", "explore", [], {"status": "paused"})
+    assert not card._thread_controls.isHidden()
+    card._message.setText("check caller")
+    card._message.returnPressed.emit()
+    assert calls == [("session", "send", "thread", {"message": "check caller"})]
+    assert not card._message.text()
+    monkeypatch.setattr(_session_card_mod, "_current_facade", lambda: (facade, "other"))
+    card._message.setText("new message")
+    card._message.returnPressed.emit()
+    assert len(calls) == 1
+    assert card._message.text() == "new message"
+
+
+def test_card_theme_controls_and_targeted_reply(card, monkeypatch):
+    from types import SimpleNamespace
+    from qfluentwidgets import ComboBox, LineEdit, PrimaryPushButton, Theme, setTheme, qconfig
+
+    previous = qconfig.theme
+    try:
+        for theme in (Theme.LIGHT, Theme.DARK):
+            setTheme(theme)
+            assert isinstance(card._action, ComboBox) and isinstance(card._message, LineEdit)
+            assert card._thread_controls.findChild(PrimaryPushButton).text() == "执行"
+            assert card._action.itemText(card._action.findData("answer")) == "答复问题"
+    finally:
+        setTheme(previous)
+
+    calls = []
+
+    def control(session, action, thread, **arguments):
+        calls.append((session, action, thread, arguments))
+        if action == "status":
+            return {"questions": [{"event_id": "q1", "body": "哪个目录？"}, {"event_id": "q2", "body": "哪个文件？"}]}
+        return {"answered": arguments["question_id"]}
+
+    facade = SimpleNamespace(
+        control_thread=control, thread_store=SimpleNamespace(find_turn=lambda *a: {"thread_id": "thread"})
+    )
+    monkeypatch.setattr(_session_card_mod, "_current_facade", lambda: (facade, "parent"))
+    monkeypatch.setattr(
+        _session_card_mod.QInputDialog, "getItem", lambda _w, _title, _label, items, *args: (items[1], True)
+    )
+    card.load("turn", "explore", [], {"status": "running"})
+    card._action.setCurrentIndex(card._action.findData("answer"))
+    card._message.setText("main.py")
+    card._thread_controls.findChild(PrimaryPushButton).click()
+    assert calls[-1] == ("parent", "send", "thread", {"turn_id": "turn", "question_id": "q2", "message": "main.py"})
+    assert not card._message.text()

@@ -16,7 +16,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
 from app.widgets.height_commit_batch import HeightCommitBatch
@@ -41,6 +41,12 @@ def _make_card(qapp, model_name="glm-5.3-flash", width=860):
     return container, card
 
 
+def _close_container(container):
+    container.close()
+    container.deleteLater()
+    QCoreApplication.sendPostedEvents(container, QEvent.DeferredDelete)
+
+
 def _footer_h(card: MessageCard) -> int:
     return card._footer_bar.geometry().height()
 
@@ -57,8 +63,7 @@ class TestPinStretchRepro:
             # 未解除时：多余空间被气泡+页脚平分，页脚远超自然高度（~19px）
             assert _footer_h(card) > base_h * 3
         finally:
-            container.deleteLater()
-            qapp.processEvents()
+            _close_container(container)
 
     def test_unpin_restores_footer(self, qapp):
         container, card = _make_card(qapp)
@@ -72,8 +77,7 @@ class TestPinStretchRepro:
             assert card.minimumHeight() == 0
             assert card.maximumHeight() == _QWIDGETSIZE_MAX
         finally:
-            container.deleteLater()
-            qapp.processEvents()
+            _close_container(container)
 
 
 class TestUnpinTriggers:
@@ -90,8 +94,7 @@ class TestUnpinTriggers:
             assert card.maximumHeight() == _QWIDGETSIZE_MAX
             assert card.viewer.height() == 500
         finally:
-            container.deleteLater()
-            qapp.processEvents()
+            _close_container(container)
 
     def test_batch_flush_unpins(self, qapp):
         from PySide6.QtWidgets import QScrollArea
@@ -111,15 +114,17 @@ class TestUnpinTriggers:
 
             batch = HeightCommitBatch(scroll, container, lambda: False)
             batch.begin()
-            batch.submit(card, 600)
+            card._height_batch = batch
+            card._commit_viewer_height(600)
+            assert card._layout_height_pinned and card.minimumHeight() == 900
             batch.flush()
 
             assert card._layout_height_pinned is False
             assert card.maximumHeight() == _QWIDGETSIZE_MAX
             assert card.viewer.height() == 600
         finally:
-            container.deleteLater()
-            qapp.processEvents()
+            card._height_batch = None
+            _close_container(container)
 
     def test_unpin_idempotent(self, qapp):
         container, card = _make_card(qapp)
@@ -129,8 +134,7 @@ class TestUnpinTriggers:
             assert card.minimumHeight() == 0
             assert card.maximumHeight() == _QWIDGETSIZE_MAX
         finally:
-            container.deleteLater()
-            qapp.processEvents()
+            _close_container(container)
 
 
 class TestPinHelper:
@@ -151,8 +155,7 @@ class TestPinHelper:
             assert card._layout_height_pinned is False
             assert card.height() == card.sizeHint().height()
         finally:
-            container.deleteLater()
-            qapp.processEvents()
+            _close_container(container)
 
 
 class _StubViewer:

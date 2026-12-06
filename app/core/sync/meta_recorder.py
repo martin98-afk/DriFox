@@ -14,7 +14,7 @@ import hashlib
 import json
 import threading
 from contextlib import contextmanager
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional, TypedDict
 
 from app.core.sync.lww import (
     COLLECTION_KEYS,
@@ -33,7 +33,21 @@ META_VERSION = 1
 # 不得进入同步条目表的配置项路径：
 # - System.SyncMeta：元数据自身（否则每次 dump 改变自身内容 → 无限自激）
 # - LLM.SelectedModel：本机上次选中的模型，存 cache/app_state.json，不参与 LWW
-META_ITEM_PATHS = frozenset({"System.SyncMeta", "LLM.SelectedModel"})
+# - Gitee.UserToken / UserRefreshToken / TokenExpiresAt：设备本地 OAuth 凭证。
+#   上传时已被 ``_strip_gitee_token_bytes`` 从文件里剔除，但 SyncMeta 若不排除
+#   它们，条目表里仍留着「本机 token 比云端新」的记录，每轮合并都被
+#   ``lift_session_touched`` 抬到云端 clock 之上并回传 —— 日志里表现为
+#   「本次会话有 N 个条目改动，已抬到远端版本之上: Gitee.TokenExpiresAt,
+#   Gitee.UserRefreshToken, Gitee.UserToken」，纯噪声且会让多端互相制造假更新。
+META_ITEM_PATHS = frozenset(
+    {
+        "System.SyncMeta",
+        "LLM.SelectedModel",
+        "Gitee.UserToken",
+        "Gitee.UserRefreshToken",
+        "Gitee.TokenExpiresAt",
+    }
+)
 
 
 def value_hash(value: object) -> str:
@@ -44,9 +58,15 @@ def value_hash(value: object) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+class SyncState(TypedDict):
+    version: int
+    clock: int
+    entries: dict[str, Entry]
+
+
 class SyncMetaRecorder:
     def __init__(self, device: str = "") -> None:
-        self.state: Dict[str, object] = {"version": META_VERSION, "clock": 0, "entries": {}}
+        self.state: SyncState = {"version": META_VERSION, "clock": 0, "entries": {}}
         # 本设备标识：写进条目，供 t 相同时做确定性裁决
         self.device = device
         # path（group.name）→ 该配置项当前值，用于 diff 出集合条目的增删
@@ -200,6 +220,11 @@ class SyncMetaRecorder:
     def on_item_changed(self, path: str, old: object, new: object) -> None:
         if self._suppress_depth:
             return
+        if path in META_ITEM_PATHS:
+            # 不上云的条目（元数据自身 / 本机模型选择 / 设备本地凭证）不得记账：
+            # 进了 _session_touched 就会被 lift_session_touched 抬到云端 clock
+            # 之上，每轮同步都制造一次「本机更新」的假象。
+            return
         with self._lock:
             kind = COLLECTION_KEYS.get(path)
             if kind == "dict":
@@ -291,7 +316,7 @@ def _item_values(config: object) -> Dict[str, object]:
     return out
 
 
-def load_state(raw: object) -> Dict[str, object]:
+def load_state(raw: object) -> SyncState:
     if isinstance(raw, str):
         try:
             raw = json.loads(raw or "{}")
@@ -310,18 +335,14 @@ def load_state(raw: object) -> Dict[str, object]:
 def merge_clock(local: object, remote: object) -> int:
     """合并两份元数据的 Lamport 计数：取大者。"""
     try:
-        a = int((load_state(local) or {}).get("clock") or 0)
+        a = load_state(local)["clock"]
     except Exception:
         a = 0
     try:
-        b = int((load_state(remote) or {}).get("clock") or 0)
+        b = load_state(remote)["clock"]
     except Exception:
         b = 0
     return max(a, b)
-
-
-def is_tombstone_entry(entry: Optional[Entry]) -> bool:
-    return is_tombstone(entry)
 
 
 # ── Settings 接线 ───────────────────────────────────────
@@ -366,7 +387,7 @@ def bind_settings(cfg, device: str = "") -> SyncMetaRecorder:
     return rec
 
 
-def _make_handler(rec: SyncMetaRecorder, item) -> object:
+def _make_handler(rec: SyncMetaRecorder, item) -> Callable[[object], None]:
     def _handler(_new):
         try:
             path = item.key

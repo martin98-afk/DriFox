@@ -91,6 +91,16 @@ class TestBorrowReturn:
         fresh_pool.release(v)
         assert v.reset_calls == 1
 
+    def test_release_stamps_idle_timestamp(self, fresh_pool, qapp):
+        """T31 空闲回收读 _pool_idle_since：release 必须打点，否则兜底语义反转。"""
+        import time
+
+        before = time.time()
+        v = _StubViewer()
+        assert not hasattr(v, "_pool_idle_since")
+        assert fresh_pool.release(v) is True
+        assert before <= v._pool_idle_since <= time.time()
+
     def test_host_is_offscreen(self, fresh_pool, qapp):
         """隐藏宿主必须 WA_DontShowOnScreen —— 否则会弹幽灵窗口"""
         v = _StubViewer()
@@ -196,6 +206,8 @@ class TestSignalPairing:
         "codeActionRequested",
         "contextActionRequested",
         "contentHeightChanged",
+        "groupHeightChanged",
+        "groupToggleRequested",
         "toolDiffRequested",
         "subAgentLogRequested",
         "saveFileRequested",
@@ -203,6 +215,7 @@ class TestSignalPairing:
         "saveChartPngRequested",
         "saveWidgetFileRequested",
         "previewImageRequested",
+        "openFileRequested",
         "contextLost",
         "contextRestored",
         "needRecreate",
@@ -214,13 +227,15 @@ class TestSignalPairing:
         tree = ast.parse(textwrap.dedent(src))
         names = set()
         for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Attribute)
-                and isinstance(node.value, ast.Name)
-                and node.value.id == "v"
-                and not node.attr.startswith("_")
-            ):
-                names.add(node.attr)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "connect":
+                signal = node.func.value
+            elif isinstance(node, ast.Tuple) and len(node.elts) == 2:
+                # 断开端逐对消费 (signal, slot)。
+                signal = node.elts[0]
+            else:
+                continue
+            if isinstance(signal, ast.Attribute) and isinstance(signal.value, ast.Name) and signal.value.id == "v":
+                names.add(signal.attr)
         return names
 
     def test_connect_and_disconnect_cover_same_signals(self):

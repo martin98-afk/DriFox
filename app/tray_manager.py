@@ -13,9 +13,11 @@ from pathlib import Path
 
 import keyboard
 from loguru import logger
-from PySide6.QtCore import QAbstractNativeEventFilter, QObject, QTimer, QUrl, Signal
+from PySide6.QtCore import QAbstractNativeEventFilter, QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
+
+from app.utils.safe_mode import SAFE_MODE_FLAG, is_safe_mode
 
 
 class _HotkeyBridge(QObject):
@@ -94,8 +96,11 @@ class TrayManager(QObject):
 
     # 信号：当窗口数量变为0时发出
     allWindowsClosed = Signal()
+    _chat_notification_activated = Signal(str, str, object)
 
     _instance = None
+    _reply_toaster = None
+    _hotkey_generation = 0
 
     @classmethod
     def get_instance(cls) -> "TrayManager":
@@ -134,6 +139,7 @@ class TrayManager(QObject):
         self._windows: list = []  # 已注册的 ToolPopupDialog 列表
         self._pending_notification: dict = {}  # 当前待处理的托盘通知 {notification_id: window}
         self._last_notification_tab_index: int = -1  # 最近通知关联的 tab 索引（Tab 模式）
+        self._chat_notification_activated.connect(self._on_chat_notification, Qt.QueuedConnection)
 
         # 创建托盘图标
         self._tray_icon = QSystemTrayIcon(self)
@@ -163,19 +169,24 @@ class TrayManager(QObject):
         self._hotkey_failed_once = False
         self._hotkey_failed_hotkey = None
         self._registered_hotkey = None
+        self._hotkey_retrying = False  # 非Windows异步重试链进行中标志（与 5min 周期 timer 互斥）
+        self._darwin_hotkey_warned = False  # macOS 跳过全局热键的只记一次标志
         self._last_toggle_time = 0.0  # 防重复触发时间戳
         # Windows: 安装 WM_HOTKEY 原生事件过滤器（需在 QApplication 存在后）
-        if platform.system() == "Windows":
+        self._desktop_hotkeys_enabled = QApplication.platformName() not in {"offscreen", "minimal"}
+        if self._desktop_hotkeys_enabled and platform.system() == "Windows":
             self._install_hotkey_filter()
         # T5-4：热键注册延后一个事件循环轮次，移出主窗口构造关键路径
         # （keyboard 兜底场景同步探测耗时 ~0.35s）。幂等机制不变：
         # _setup_global_hotkey 内 _registered_hotkey 短路 + 5min 健康检查重试。
-        QTimer.singleShot(0, self._setup_global_hotkey)
+        if self._desktop_hotkeys_enabled:
+            QTimer.singleShot(0, self._setup_global_hotkey)
 
         # 定时重建全局热键（应对 sleep/resume 等导致的钩子丢失）
         self._hotkey_health_timer = QTimer(self)
         self._hotkey_health_timer.timeout.connect(self._health_check_hotkey)
-        self._hotkey_health_timer.start(300000)  # 5分钟
+        if self._desktop_hotkeys_enabled:
+            self._hotkey_health_timer.start(300000)  # 5分钟
 
         # ========== 多窗口选中管理 ==========
         self._selected_windows: list = []  # 当前选中的 ToolPopupDialog 列表
@@ -199,6 +210,12 @@ class TrayManager(QObject):
         显式 hide() 让 Shell 注销图标，再 deleteLater 交给事件循环回收；
         各步独立容错，已删除对象（shiboken6.isValid）直接跳过。
         """
+        if self._reply_toaster is not None:
+            try:
+                self._reply_toaster.close()
+            except OSError as exc:
+                logger.debug(f"清理会话通知失败: {exc}")
+            self._reply_toaster = None
         icon = self._tray_icon
         if icon is None:
             return
@@ -207,7 +224,7 @@ class TrayManager(QObject):
 
             # shiboken6.isValid 只接受 sip 包装对象；拿到的不是（替身/异常态）
             # 时抛 TypeError，此处一并归入「不可用」处理。
-            if shiboken6.isValid(icon):
+            if not sip.isValid(icon):
                 self._tray_icon = None
                 return
         except (ImportError, TypeError):
@@ -232,35 +249,30 @@ class TrayManager(QObject):
         app/widgets/modules/tray_menu.py 模块注释。
         """
         # 延迟导入：qfluentwidgets 较重，不占用启动关键路径
-        from qfluentwidgets import Action, FluentIcon
+        from app.utils.app_icon import AppIcon
 
         from app.widgets.modules.tray_menu import TrayContextMenu
 
         menu = TrayContextMenu()
 
-        main_action = Action(FluentIcon.HOME, "打开主界面", menu)
-        main_action.triggered.connect(self._show_main_window)
-        menu.addAction(main_action)
+        menu.add_icon_action(AppIcon.HOME, "打开主界面", self._show_main_window)
 
         menu.addSeparator()
 
         # 右侧显示当前版本号，点击走手动检查更新
-        menu.add_hint_action(FluentIcon.UPDATE, "检查更新", self._current_version(), self._check_update)
-        log_action = Action(FluentIcon.DOCUMENT, "打开日志", menu)
-        log_action.triggered.connect(self._open_current_log)
-        menu.addAction(log_action)
-        log_dir_action = Action(FluentIcon.FOLDER, "打开日志文件夹", menu)
-        log_dir_action.triggered.connect(self._open_log_folder)
-        menu.addAction(log_dir_action)
+        menu.add_hint_action(AppIcon.UPDATE, "检查更新", self._current_version(), self._check_update)
+        menu.add_icon_action(AppIcon.DOCUMENT, "打开日志", self._open_current_log)
+        menu.add_icon_action(AppIcon.FOLDER, "打开日志文件夹", self._open_log_folder)
 
         menu.addSeparator()
 
-        restart_action = Action(FluentIcon.SYNC, "重启", menu)
-        restart_action.triggered.connect(self._restart_application)
-        menu.addAction(restart_action)
-        quit_action = Action(FluentIcon.POWER_BUTTON, "退出", menu)
-        quit_action.triggered.connect(self._quit_application)
-        menu.addAction(quit_action)
+        menu.add_icon_action(AppIcon.SYNC, "重启", self._restart_application)
+        # 安全模式入口：正常模式显示进入，安全模式进程内显示退出
+        if is_safe_mode():
+            menu.add_icon_action(AppIcon.VPN, "退出安全模式重启", self._restart_normal_mode)
+        else:
+            menu.add_icon_action(AppIcon.VPN, "安全模式重启", self._restart_in_safe_mode)
+        menu.add_icon_action(AppIcon.POWER_BUTTON, "退出", self._quit_application)
 
         return menu
 
@@ -571,6 +583,41 @@ class TrayManager(QObject):
             self._update_selection_visuals()
         logger.debug(f"窗口已从 TrayManager 注销: {window.windowTitle()}")
 
+    def notify_chat_completion(self, title: str, message: str, chat, session_id: str) -> bool:
+        """原生快捷回复不可用时，交由调用方发送普通托盘通知。"""
+        if platform.system() != "Windows" or not self._tray_icon.isVisible():
+            return False
+        try:
+            if self._reply_toaster is None:
+                from app.utils.windows_reply_toast import WindowsReplyToaster
+
+                self._reply_toaster = WindowsReplyToaster(self._chat_notification_activated.emit)
+            self._reply_toaster.show(title, message, chat._window_id, session_id)
+            return True
+        except Exception as exc:
+            logger.warning(f"快捷回复通知不可用，回退到托盘通知: {exc}")
+            return False
+
+    def _on_chat_notification(self, window_id: str, session_id: str, reply: str | None) -> None:
+        from app.core.infra.window_registry import alive_window_instances
+
+        for chat in alive_window_instances():
+            if chat._window_id != window_id or getattr(chat, "_is_destroyed", False):
+                continue
+            session = chat.session_manager.get_current_session()
+            if session is None or session.session_id != session_id:
+                break
+            if reply is None:
+                self._show_window(chat)
+                tm = self._tab_manager_window
+                if tm is not None and (idx := tm._window_to_index.get(id(chat), -1)) >= 0:
+                    tm._tab_panel.set_active_index(idx)
+            elif reply.strip():
+                chat._on_send_clicked(user_text=reply.strip(), preserve_input=True)
+            return
+        if reply and reply.strip():
+            self.notify("快捷回复未发送", "原会话已关闭或切换。")
+
     def notify(self, title: str, message: str, window: QObject = None, tab_index: int = -1) -> None:
         """发送 Windows 通知
 
@@ -731,8 +778,12 @@ class TrayManager(QObject):
 
             cmd_mgr = CommandManager.get_instance()
             toggle_cmd = cmd_mgr.get_command("toggle-window")
-            if toggle_cmd and toggle_cmd.shortcut:
-                return toggle_cmd.shortcut
+            if toggle_cmd is not None:
+                return (toggle_cmd.shortcut or "").strip()
+            from app.core.commands.builtin_commands import commands_registered
+
+            if commands_registered():
+                return ""
         except Exception:
             pass
 
@@ -773,10 +824,15 @@ class TrayManager(QObject):
         Args:
             hotkey_str: 热键字符串，如 'alt+z'。None 则从命令定义读取。
         """
+        if not self._desktop_hotkeys_enabled:
+            return
         if hotkey_str is None:
             hotkey_str = self._read_hotkey_from_command()
+        self._hotkey_retrying = False
+        self._hotkey_generation += 1
         if not hotkey_str:
-            hotkey_str = "alt+z"
+            self._release_global_hotkey()
+            return
 
         hotkey_str = hotkey_str.lower()
 
@@ -801,6 +857,8 @@ class TrayManager(QObject):
         """释放已注册的全局热键（兼容 win / kbd 两种模式）"""
         if platform.system() == "Windows":
             self._win_unregister_hotkey()
+        self._hotkey_generation += 1
+        self._hotkey_retrying = False
         self._kbd_release()
         self._hotkey_mode = None
         self._registered_hotkey = None
@@ -893,6 +951,14 @@ class TrayManager(QObject):
             and getattr(self, "_registered_hotkey", None) == hotkey_str
             and getattr(self, "_hotkey_handle", None) is not None
         ):
+            return
+        if platform.system() == "Darwin":
+            # keyboard 库在 macOS 上解析不了字母键名（'Unrecognized character: z'），
+            # CGEventTap 监听还需 root / 辅助功能权限（listen 抛 OSError 13）。
+            # 注册必然失败，直接跳过：不再刷警告，也不启动注定报错的监听线程。
+            if not getattr(self, "_darwin_hotkey_warned", False):
+                self._darwin_hotkey_warned = True
+                logger.info("[TrayManager] macOS 无可用全局热键实现，已跳过注册（不影响托盘）")
             return
         self._kbd_release()
         try:
@@ -1187,10 +1253,15 @@ class TrayManager(QObject):
           若后续组合键空闲（占用方关闭），此处会重新升级为原生热键。
         其它平台(keyboard LL 钩子): 确认监听线程存活（否则重启）后无竞态重建。
         """
+        if not self._desktop_hotkeys_enabled:
+            return
         try:
+            if platform.system() == "Darwin":
+                return  # macOS 无可用实现（见 _kbd_register_hotkey），不重试不刷警告
             hotkey_str = self._read_hotkey_from_command()
             if not hotkey_str:
-                hotkey_str = "alt+z"
+                self._release_global_hotkey()
+                return
             hotkey_str = hotkey_str.lower()
 
             if platform.system() == "Windows":
@@ -1201,31 +1272,20 @@ class TrayManager(QObject):
                 self._ensure_listener_alive()
                 return
 
-            # 非 Windows：沿用 keyboard 库的重建逻辑
+            # 非 Windows：沿用 keyboard 库的重建逻辑。
+            # 重试链异步化（QTimer.singleShot 串行）：原同步 sleep(1)×2 最长阻塞
+            # 主线程 ~2s（槽挂 5min 周期主线程 timer）。终态语义不变：成功→移除
+            # old_handle 换新；全败→保留旧热键。
             self._ensure_listener_alive()
+
+            if self._hotkey_retrying:
+                logger.debug("[TrayManager] 热键异步重试进行中，跳过本轮健康检查")
+                return
 
             old_handle = self._hotkey_handle
             old_hotkey = self._registered_hotkey
 
-            new_handle = None
-            for attempt in range(3):
-                try:
-                    new_handle = keyboard.add_hotkey(
-                        hotkey_str,
-                        self._hotkey_bridge.toggle_all_windows.emit,
-                        suppress=True,
-                    )
-                    break  # 成功
-                except Exception as exc:
-                    if attempt < 2:
-                        logger.warning(f"[TrayManager] 热键注册失败（第{attempt + 1}次），1s后重试: {exc}")
-                        import time as _time
-
-                        _time.sleep(1)
-                    else:
-                        logger.warning(f"[TrayManager] 热键注册失败（已重试3次）: {exc}")
-
-            if new_handle is not None:
+            def _finalize_success(new_handle):
                 if old_handle is not None:
                     try:
                         keyboard.remove_hotkey(old_handle)
@@ -1233,21 +1293,73 @@ class TrayManager(QObject):
                         pass
                 self._hotkey_handle = new_handle
                 self._registered_hotkey = hotkey_str
+                self._hotkey_retrying = False
                 logger.debug(f"[TrayManager] 热键健康检查完成: {hotkey_str}")
-            else:
+
+            def _finalize_failure():
                 if self._hotkey_handle is None and old_handle is not None:
                     self._hotkey_handle = old_handle
                     self._registered_hotkey = old_hotkey
                     logger.debug("[TrayManager] 热键健康检查失败，保留旧热键")
+                self._hotkey_retrying = False
+
+            generation = self._hotkey_generation
+
+            def _attempt(attempt):
+                if not self._hotkey_retrying or generation != self._hotkey_generation:
+                    return
+                try:
+                    new_handle = keyboard.add_hotkey(
+                        hotkey_str,
+                        self._hotkey_bridge.toggle_all_windows.emit,
+                        suppress=True,
+                    )
+                except Exception as exc:
+                    if attempt < 2:
+                        logger.warning(f"[TrayManager] 热键注册失败（第{attempt + 1}次），1s后重试: {exc}")
+                        QTimer.singleShot(1000, lambda: _attempt(attempt + 1))
+                        return
+                    logger.warning(f"[TrayManager] 热键注册失败（已重试3次）: {exc}")
+                    _finalize_failure()
+                    return
+                _finalize_success(new_handle)
+
+            self._hotkey_retrying = True
+            _attempt(0)
         except Exception as exc:
             logger.debug(f"[TrayManager] 健康检查异常（非致命）: {exc}")
 
     def _restart_application(self) -> None:
-        """托盘菜单重启：拉起新进程替换当前实例（与设置页「立即重启」同源）"""
+        """托盘菜单重启：拉起新进程替换当前实例（与设置页「立即重启」同源）
+
+        安全模式只由「安全模式重启」入口进入，普通重启一律回正常模式，
+        避免「任何打开方式都是正常打开」被重启绕过。
+        """
         from app.utils.app_restart import restart_application
 
-        if not restart_application():
-            self._tray_icon.showMessage("Drifox", "重启失败：无法拉起新进程", QSystemTrayIcon.MessageIcon(3), 4000)
+        drop = [SAFE_MODE_FLAG] if is_safe_mode() else []
+        if not restart_application(drop_args=drop):
+            self._notify_restart_failed()
+
+    def _restart_in_safe_mode(self) -> None:
+        """安全模式重启：新进程带 --safe-mode，只加载系统插件"""
+        from app.utils.app_restart import restart_application
+
+        if not restart_application(extra_args=[SAFE_MODE_FLAG]):
+            self._notify_restart_failed()
+
+    def _restart_normal_mode(self) -> None:
+        """退出安全模式重启：从新进程命令行剥离 --safe-mode"""
+        from app.utils.app_restart import restart_application
+
+        if not restart_application(drop_args=[SAFE_MODE_FLAG]):
+            self._notify_restart_failed()
+
+    def _notify_restart_failed(self) -> None:
+        """重启拉起的失败提示（与原有 Toast 文案保持一致）"""
+        self._tray_icon.showMessage(
+            "Drifox", "重启失败：无法拉起新进程", QSystemTrayIcon.MessageIcon(3), 4000
+        )
 
     def _quit_application(self) -> None:
         """退出应用：强制关闭所有窗口后退出"""

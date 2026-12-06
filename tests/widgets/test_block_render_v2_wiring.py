@@ -189,8 +189,8 @@ def test_first_render_full_reset_and_two_containers(monkeypatch):
     tool_ops = _patch_ops(js, "tool-content")
     assert len(content_ops) == 1 and content_ops[0]["base"] == 0
     assert len(tool_ops) == 1
-    # 收尾通道必须被调用
-    assert "window._v2AfterPatch(false)" in js
+    # 已结束、双容器模式：收尾同时接收 streaming 和 inline_groups。
+    assert "window._v2AfterPatch(false,false)" in js
 
 
 def test_streaming_char_count_node_present_then_removed(monkeypatch):

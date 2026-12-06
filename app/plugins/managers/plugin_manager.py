@@ -37,6 +37,7 @@
     - user 插件：命令/智能体添加命名空间前缀（/my-plugin:command）
 """
 
+import ast
 import json
 import re
 import sys
@@ -52,13 +53,20 @@ from app.plugins.kernel import KNOWN_COMPONENTS
 # 插件平台声明与 deps 统一加载（设计：docs/superpowers/specs/2026-08-27-plugin-platform-deps-design.md）
 from app.plugins.deps_loader import check_platform, ensure_deps_on_path
 from app.utils._startup_probe import mark as _probe
+from app.utils.safe_mode import is_safe_mode as _safe_mode_active
+from app.core.services.mcp_sdk_bootstrap import (
+    mark_deps_ready as _mark_mcp_deps_ready,
+    mcp_sdk_available,
+    start_warmup as _start_mcp_warmup,
+    wait_warmup as _wait_mcp_warmup,
+)
 
 # 插件名合法字符：首字符必须为字母或数字，后续允许字母数字与 _ . -
 # 严禁路径分隔符与 `..`（plugin_name 会参与配置存储路径拼接，见 plugin_config_store）
 _PLUGIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 # [T26/H2] 插件发现缓存 schema 版本：缓存结构变化时递增（整体失效）
-_DISCOVERY_CACHE_SCHEMA_VERSION = 1
+_DISCOVERY_CACHE_SCHEMA_VERSION = 2
 
 # [T25] config_schema 解析结果缓存：key = (plugin_name, manifest_mtime_ns, size)，
 # value = parse_config_schema() 的返回值（None 也缓存，表示"无合法 schema"）。
@@ -117,6 +125,31 @@ def _assert_writable_plugin_target(path: Path) -> None:
 # 组件物理探测谓词：按 kernel.KNOWN_COMPONENTS 顺序遍历，物理目录/根文件命中即标记
 # 探测规则差异：hooks 需 hooks.json、ui 需 __init__.py、tools/providers 需 *.py、
 # team_templates 需 *.yaml、其余只看子目录是否存在
+def _has_tool_register(path: Path) -> bool:
+    """Return whether a tools directory contains a loadable register entry.
+
+    A plugin may keep helper scripts, probes, or documentation generators under
+    ``tools/``.  The tool loader ignores those files because they do not expose
+    the required ``register(registry)`` entry.  Component discovery must use the
+    same contract, otherwise every edit to a helper is misclassified as a tool
+    reload.
+    """
+    candidates = [path] if path.is_file() else sorted(path.glob("*.py")) if path.is_dir() else []
+    for source in candidates:
+        if source.name.startswith("_") or source.name.startswith("test_") or source.name.endswith("_test.py"):
+            continue
+        try:
+            tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            continue
+        if any(
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "register"
+            for node in tree.body
+        ):
+            return True
+    return False
+
+
 _COMPONENT_PROBES: Dict[str, Callable[[Path], bool]] = {
     "commands": lambda d: (d / "commands").exists(),
     "agents": lambda d: (d / "agents").exists(),
@@ -126,7 +159,7 @@ _COMPONENT_PROBES: Dict[str, Callable[[Path], bool]] = {
     "mcp": lambda d: (d / ".mcp.json").exists(),
     "lsp": lambda d: (d / ".lsp.json").exists(),
     "ui": lambda d: (d / "ui").exists() and (d / "ui" / "__init__.py").exists(),
-    "tools": lambda d: (d / "tools").exists() and any((d / "tools").glob("*.py")),
+    "tools": lambda d: _has_tool_register(d / "tools"),
     "providers": lambda d: (d / "providers").exists() and any((d / "providers").glob("*.py")),
     "team_templates": lambda d: (d / "team_templates").exists() and any((d / "team_templates").glob("*.yaml")),
     "model_adapters": lambda d: (d / "model_adapters").exists() and any((d / "model_adapters").glob("*.py")),
@@ -381,6 +414,10 @@ class PluginManager:
 
     _instance: Optional["PluginManager"] = None
 
+    # 安全模式（--safe-mode）：本进程只加载系统插件。类属性给 __new__ 构造的
+    # 测试实例提供默认值，真实实例在 __init__ 中按命令行开关覆盖。
+    _safe_mode: bool = False
+
     # 插件搜索路径（按优先级）
     # 系统插件：项目根目录 plugins/（打包在 exe 中；P1-6：onedir 下解析 _MEIPASS/plugins）
     _SYSTEM_PLUGIN_DIR = _resolve_system_plugin_dir()
@@ -392,7 +429,7 @@ class PluginManager:
     # plugin-marketplace/ui/installer.py 状态分类与本名单保持单一数据源。
     _NON_DISABLEABLE = frozenset(
         {
-            "system-tools",
+            "system-interact",
             "system-core",
             "system-question",
             "system-serializers",
@@ -406,6 +443,7 @@ class PluginManager:
             "system-agents",
             "system-transports",
             "system-stream-sinks",
+            "system-title-generator",
             "plugin-marketplace",
         }
     )
@@ -417,8 +455,11 @@ class PluginManager:
 
     def __init__(self):
         self._plugins: Dict[str, PluginInfo] = {}
+        self._discovery_candidates: dict[str, dict[str, PluginInfo]] = {}
         self._initialized = False
         self._app_data_dir: Optional[Path] = None
+        # 安全模式：托盘「安全模式重启」注入 --safe-mode，只加载系统插件
+        self._safe_mode = _safe_mode_active()
         # 组件/细项禁用集缓存（None = 未加载）。Settings 里该项变更极低频，
         # 但 hooks 触发等热路径会高频查询，故缓存到进程内，写操作同步更新。
         self._disabled_components_cache: Optional[frozenset] = None
@@ -452,9 +493,29 @@ class PluginManager:
             return
 
         self._app_data_dir = app_data_dir
+        # mcp SDK 首次导入串行化（见 services/mcp_sdk_bootstrap）：扫描结束后再放行
+        if mcp_sdk_available():
+            _start_mcp_warmup()
 
         # 0. 一次性迁移：system 单体插件拆分为 system-* 系列后的旧状态键改写
         self._migrate_split_system_states()
+
+        # 安全模式：只扫系统插件，跳过发现缓存与 Claude/用户插件目录。
+        # 缓存不能读也不能写：缓存 key 只含磁盘目录签名，与加载范围无关，
+        # 读写会让正常启动命中「仅 system」的缓存并丢掉用户插件。
+        if self._safe_mode:
+            logger.warning("[PluginManager] 安全模式：仅加载系统插件（跳过 Claude/用户插件）")
+            self._discover_system_plugins()
+            _mark_mcp_deps_ready()
+            logger.info(f"[PluginManager] Safe mode loaded {len(self._plugins)} system plugins")
+            self._initialized = True
+            self._restore_enabled_from_settings()
+            try:
+                self._last_scan_signature = self._plugins_dir_signature(include_mtime=False)
+            except Exception:
+                self._last_scan_signature = None
+            self._schedule_preload_plugin_tools()
+            return
 
         # [T26/H2] 插件发现缓存命中 → 跳过三连全扫（热态 -0.8~2.5s）。
         # 命中路径复用 _merge_discovered 合并语义 + 重放幂等副作用
@@ -463,24 +524,32 @@ class PluginManager:
         hit = self._try_load_from_discovery_cache()
         _probe(f"p3.cache_probe_end(hit={hit})")
         if hit:
+            _mark_mcp_deps_ready()
             self._initialized = True
             self._restore_enabled_from_settings()
+            # perf: (#31) 命中路径不再同步算目录签名（67 插件 ≈134 stat，估
+            # 7-40ms 白占启动关键路径）：置 None 后延迟 2s 后台补算；签名唯一
+            # 用途是启动 3 秒后的 rescan 短路，补算前 rescan 入口现场算兜底
+            # （最坏打穿一次全扫，检测语义不变）
+            self._last_scan_signature = None
             try:
-                self._last_scan_signature = self._plugins_dir_signature(include_mtime=False)
+                from PySide6.QtCore import QTimer
+
+                QTimer.singleShot(2000, self._backfill_scan_signature)
             except Exception:
-                self._last_scan_signature = None
+                self._backfill_scan_signature()
+            # perf: 优化点（#5a）：工具预载后台化——同步段实测 161ms（T3c 弹着点），
+            # 照 _backfill_scan_signature 同款 QTimer 2s 延迟，启动段直减
+            self._schedule_preload_plugin_tools()
             return
 
-        # 1. 扫描系统插件
-        self._discover_system_plugins()
+        selected, _ = self._scan_selected_plugins()
+        self._plugins.update(selected)
+        self._apply_deps_conflict_gate(self._plugins)
+        for plugin in self._plugins.values():
+            self._activate_discovery(plugin)
 
-        # 2. 扫描 Claude Code 插件（优先级介于系统和用户之间）
-        self._discover_claude_plugins()
-
-        # 3. 扫描用户插件（最高优先级，可覆盖前两者）
-        if app_data_dir:
-            self._discover_user_plugins(app_data_dir)
-
+        _mark_mcp_deps_ready()
         logger.info(f"[PluginManager] Loaded {len(self._plugins)} plugins: {', '.join(self._plugins.keys())}")
         self._initialized = True
 
@@ -497,6 +566,52 @@ class PluginManager:
 
         # [T26] 全扫成功 → 回写发现缓存（下次启动命中；含损坏自修复）
         self._save_discovery_cache()
+        # perf: 优化点（#5a）：同命中路径，预载后台化
+        self._schedule_preload_plugin_tools()
+
+    def _schedule_preload_plugin_tools(self):
+        """[#5a] 工具预载后台化调度：QTimer 2s 后主线程执行（照 _backfill_scan_signature 模式）。
+
+        perf: T3c 实测同步预载 161ms 挡在 plugin_scan 段；延迟后启动段直减。
+        选主线程 QTimer 而非后台线程：插件工具 import 含 bs4 等重依赖，与
+        main_widget 级联 import 争 Python import 锁有负收益前科（实测拖慢主线程
+        26%），2s 时点级联早已完成。幂等互斥语义不变：2s 内保险丝先行触发则
+        本调度 0ms 短路；预载失败时保险丝仍可按 60s 节流重试兜底。
+        """
+        try:
+            from PySide6.QtCore import QTimer
+
+            QTimer.singleShot(2000, self._preload_plugin_tools)
+        except Exception:
+            self._preload_plugin_tools()
+
+    def _preload_plugin_tools(self):
+        """[S1-C] 插件工具加载归位：initialize 末尾预调一次（幂等）。
+
+        perf: 原 ToolNameMapper.is_known 的 _ensure_plugin_tools_loaded 保险丝
+        会在首个 agent md 解析时隐式同步加载全部插件工具模块（实测冷 188ms），
+        把这笔成本藏进 reload_agents 段（#35 归因）。预调后成本显形归位到
+        plugin_scan 段，agent 解析回归毫秒级；重复调用零开销。
+        """
+        try:
+            from app.tools import _ensure_plugin_tools_loaded
+
+            _ensure_plugin_tools_loaded()
+        except Exception as e:
+            logger.debug(f"[PluginManager] 插件工具预载失败（跳过，后续保险丝兑底）: {e}")
+
+    def _backfill_scan_signature(self) -> None:
+        """延迟补算目录签名（#31 命中路径专用）。
+
+        rescan 若已先行写回（非 None）则跳过，幂等；异常静默置 None（rescan
+        入口现场算兜底，与命中路径改前行为一致）。
+        """
+        if self._last_scan_signature is not None:
+            return
+        try:
+            self._last_scan_signature = self._plugins_dir_signature(include_mtime=False)
+        except Exception:
+            self._last_scan_signature = None
 
     def _restore_enabled_from_settings(self):
         """从 Settings 恢复已启用插件状态，新发现的插件默认启用（D8：跳过禁用集）"""
@@ -504,7 +619,11 @@ class PluginManager:
             from app.utils.config import Settings
 
             cfg = Settings.get_instance()
-            saved = cfg.enabled_plugins.value or []
+            # 必须拷贝：ConfigItem.value 返回的是内部 list 本体，原地 append 会让
+            # Settings.set 的「值未变化」比较恒成立 → valueChanged 不发、云同步
+            # 记账器打不出 live 时间戳，稍后合并时云端旧墓碑反把插件从启用名单删掉
+            # （表现为「没停用却显示已停用」，实测 2026-12-02 17 个插件中招）。
+            saved = list(cfg.enabled_plugins.value or [])
             saved_set = set(saved)
             disabled_set = set(cfg.disabled_plugins.value or [])
             for name in self._plugins:
@@ -533,15 +652,19 @@ class PluginManager:
         "serializers": "system-serializers",
         "transports": "system-transports",
         "stream_sinks": "system-stream-sinks",
-        "tools": "system-tools",
+        "tools": "system-interact",  # 2026-11-12 由 system-tools 更名
         "context_tiers": "system-context",
         "budget_resolvers": "system-context",
-        # 「ui」组件的系统插件锚点：产物页（工作树/历史已拆分为独立插件）
+        # 「ui」组件的系统插件锚点：v0.5.9 单体拆分迁移的一次性承继映射。
+        # ⚠ 不可删除：老版本用户升级时按此把旧 ui 组件归入 artifacts-manager；
+        # 该插件现已改为卡片成果栏（2026-11-17），映射对已迁移用户无副作用。
         "ui": "artifacts-manager",
         "team_templates": "system-team-templates",
         "mcp": "system-mcp",
     }
-    # 旧单体插件 config_schema（网页搜索 API Key）的承继插件
+    # 旧单体插件 config_schema（网页搜索 API Key）的承继插件。
+    # 保持历史名 "system-tools"：system-web 的 _ensure_migrated 也按该历史路径读，
+    # 与现插件名 system-interact 无关，改名不能动这个锚点。
     _SPLIT_CONFIG_HEIR = "system-tools"
 
     # 工具级禁用键迁移：`system-tools:tools:<tool>` → `<拆分后插件>:tools:<tool>`
@@ -564,7 +687,7 @@ class PluginManager:
         "scan_repo": "system-core",
         "stage_files": "system-core",
         "bash": "system-core",
-        "background_task": "system-core",
+        "background_task": "terminal",
         "todowrite": "system-core",
         "todoread": "system-core",
         "websearch": "system-web",
@@ -572,8 +695,16 @@ class PluginManager:
         "question": "system-question",
         "team_send_message": "system-team",
         "team_manage": "system-team",
+        "team_task": "system-team",
         "get_diagnostics": "system-diagnostics",
         "lsp": "system-diagnostics",
+        # 拆分时留守在 system-tools（2026-11-12 更名 system-interact）的工具：
+        # 旧禁用键不改写会在更名后指向不存在的插件，已禁用工具回魂
+        "skill": "system-interact",
+        "manage_skill": "system-interact",
+        "upload_file": "system-interact",
+        "mcp_manage": "system-interact",
+        "mcp_list_servers": "system-interact",  # mcp_manage 更名前的旧工具名
     }
 
     def _migrate_split_system_states(self) -> None:
@@ -606,6 +737,10 @@ class PluginManager:
             # 1b. 工具级禁用键改写：system-tools:tools:<tool> → <拆分后插件>:tools:<tool>
             remapped: List[str] = []
             for key in mapped:
+                if key == "system-core:tools:background_task":
+                    remapped.append("terminal:tools:background_task")
+                    changed = True
+                    continue
                 if isinstance(key, str) and key.startswith("system-tools:tools:"):
                     tool = key[len("system-tools:tools:") :]
                     owner = self._SPLIT_TOOL_TO_PLUGIN.get(tool)
@@ -664,10 +799,15 @@ class PluginManager:
     def reset(self):
         """重置（主要用于测试）"""
         self._plugins.clear()
+        self._discovery_candidates = {}
         self._initialized = False
 
     def is_initialized(self) -> bool:
         return self._initialized
+
+    def is_safe_mode(self) -> bool:
+        """本进程是否为安全模式（只加载系统插件，由 --safe-mode 决定）"""
+        return bool(self._safe_mode)
 
     # ============================================================
     # 运行时重扫
@@ -824,13 +964,24 @@ class PluginManager:
             return None
 
     def _save_discovery_cache(self) -> None:
-        """原子回写发现缓存（tmp + replace）；写失败吞异常（缓存永不致命）。"""
+        """原子回写发现缓存（tmp + replace）；写失败吞异常（缓存永不致命）。
+
+        [T10g] 空插件守卫：_plugins 为空时（如测试隔离目录实例）直接不写，
+        避免空缓存文件落盘污染——真实路径靠 key 不匹配兜底，但空缓存文件
+        本身不应存在。
+
+        安全模式不写：缓存 key 与加载范围无关，落盘后正常启动会命中
+        「仅 system」缓存，用户插件在正常运行中消失。
+        """
+        if self._safe_mode:
+            return
+        if not self._plugins:
+            return
         try:
             groups: Dict[str, list] = {"system": [], "claude": [], "user": []}
-            for p in self._plugins.values():
-                bucket = groups.get(p.plugin_type)
-                if bucket is not None:
-                    bucket.append(self._serialize_plugin_info(p))
+            for group in self._discovery_candidates.values():
+                for plugin in group.values():
+                    groups[plugin.plugin_type].append(self._serialize_plugin_info(plugin))
             payload = {"key": self._discovery_cache_key(), "groups": groups}
             cache_file = self._discovery_cache_path()
             cache_file.parent.mkdir(parents=True, exist_ok=True)
@@ -848,6 +999,9 @@ class PluginManager:
         验收日志：命中打 "from cache"、全扫不打（键不等打 "full scan"）。
         """
         try:
+            if self._safe_mode:
+                # 缓存里含 Claude/用户插件，安全模式必须走全扫（只扫系统）
+                return False
             cache_file = self._discovery_cache_path()
             if not cache_file.exists():
                 return False
@@ -873,25 +1027,17 @@ class PluginManager:
             if not rebuilt["system"]:
                 return False
             # 合并重跑（与 rescan 同源语义，[T26]）
-            allow_user_override = True
-            try:
-                from app.utils.config import Settings
-
-                allow_user_override = bool(Settings.get_instance().allow_user_override.value)
-            except Exception:
-                pass
+            self._discovery_candidates = rebuilt
             new_plugins, _changed = self._merge_discovered(
-                rebuilt["system"], rebuilt["claude"], rebuilt["user"], allow_user_override
+                rebuilt["system"], rebuilt["claude"], rebuilt["user"], self._allow_user_override()
             )
-            self._plugins = new_plugins
+            self._plugins.update(new_plugins)
             # L2：先跑依赖冲突裁决，replay 注入循环会自然跳过被裁为让出方的插件
             self._apply_deps_conflict_gate(new_plugins)
             # 副作用重放（幂等）：deps 注入仅门禁通过插件（G3 对齐）；config_schema 注册
             _probe("p2.replay.start")
             for p in self._plugins.values():
-                if not p.load_blocked:
-                    ensure_deps_on_path(p.path)
-                self._register_config_schema(p.name, p.manifest, self._manifest_file_for(p.path))
+                self._activate_discovery(p)
             _probe("p2.replay.end")
             logger.info(
                 f"[PluginManager] 插件发现命中缓存 from cache: {len(self._plugins)} 个插件（跳过全扫）"
@@ -910,6 +1056,35 @@ class PluginManager:
                 logger.debug("[PluginManager] 发现缓存已作废（文件已删除）")
         except Exception as e:
             logger.warning(f"[PluginManager] 发现缓存删除失败（忽略）: {e}")
+
+    @staticmethod
+    def _allow_user_override() -> bool:
+        try:
+            from app.utils.config import Settings
+
+            return bool(Settings.get_instance().allow_user_override.value)
+        except Exception:
+            return True
+
+    def _discovery_roots(self):
+        yield "system", self._SYSTEM_PLUGIN_DIR
+        if not self._safe_mode:
+            yield "claude", self._CLAUDE_USER_SKILLS_DIR
+            yield "claude", self._CLAUDE_PLUGIN_CACHE_DIR
+            if self._app_data_dir:
+                yield "user", self._app_data_dir / self._USER_PLUGIN_DIR_NAME
+
+    def _scan_selected_plugins(self):
+        groups: dict[str, dict[str, PluginInfo]] = {"system": {}, "claude": {}, "user": {}}
+        for kind, root in self._discovery_roots():
+            groups[kind].update((p.name, p) for p in self._scan_plugins(root, kind))
+        self._discovery_candidates = groups
+        return self._merge_discovered(groups["system"], groups["claude"], groups["user"], self._allow_user_override())
+
+    def _activate_discovery(self, plugin: PluginInfo):
+        if not plugin.load_blocked:
+            ensure_deps_on_path(plugin.path)
+        self._register_config_schema(plugin.name, plugin.manifest, self._manifest_file_for(plugin.path))
 
     def _merge_discovered(
         self,
@@ -933,9 +1108,11 @@ class PluginManager:
         changed: List[PluginInfo] = []
         # 先加系统插件
         for name, p in current_system.items():
+            p.overridden_by = ""
             new_plugins[name] = p
         # Claude 插件同名覆盖系统（同名覆盖显性化：warning + overridden_by 标记）
         for name, p in current_claude.items():
+            p.overridden_by = ""
             if name in new_plugins:
                 overridden = new_plugins[name]
                 logger.warning(
@@ -944,11 +1121,10 @@ class PluginManager:
                 )
                 p.overridden_by = overridden.plugin_type
                 changed.append(p)
-                # 顺手修正：写回 _plugins，覆盖后的新实例立即生效于运行时查询
-                self._plugins[name] = p
             new_plugins[name] = p
         # 用户插件同名覆盖前两者（最高优先级）
         for name, p in current_user.items():
+            p.overridden_by = ""
             if name in new_plugins:
                 if not allow_user_override:
                     logger.warning(
@@ -963,8 +1139,6 @@ class PluginManager:
                 )
                 p.overridden_by = overridden.plugin_type
                 changed.append(p)
-                # 顺手修正：写回 _plugins，覆盖后的新实例立即生效于运行时查询
-                self._plugins[name] = p
             new_plugins[name] = p
         return new_plugins, changed
 
@@ -1057,37 +1231,12 @@ class PluginManager:
 
         result: Dict[str, list] = {"added": [], "removed": [], "changed": []}
         old_names = set(self._plugins.keys())
-
-
-        # 1. 重新扫描系统插件
-        system_plugins = self._scan_plugins(self._SYSTEM_PLUGIN_DIR, "system")
-        current_system = {p.name: p for p in system_plugins}
-
-        # 2. 重新扫描用户插件
-        user_plugins = []
-        if self._app_data_dir:
-            user_plugin_dir = self._app_data_dir / self._USER_PLUGIN_DIR_NAME
-            user_plugins = self._scan_plugins(user_plugin_dir, "user")
-        current_user = {p.name: p for p in user_plugins}
-
-        # 2.5 重新扫描 Claude Code 插件
-        claude_plugins = []
-        for claude_dir in (self._CLAUDE_USER_SKILLS_DIR, self._CLAUDE_PLUGIN_CACHE_DIR):
-            claude_plugins.extend(self._scan_plugins(claude_dir, "claude"))
-        current_claude = {p.name: p for p in claude_plugins}
-
-        # 3. 优先级合并（公共函数：rescan 与发现缓存命中路径共用同一语义，[T26]）
-        # allow_user_override=false 时用户目录同名插件跳过，系统版生效
-        allow_user_override = True
-        try:
-            from app.utils.config import Settings
-
-            allow_user_override = bool(Settings.get_instance().allow_user_override.value)
-        except Exception:
-            pass
-        new_plugins, changed_list = self._merge_discovered(
-            current_system, current_claude, current_user, allow_user_override
-        )
+        old_plugins = self._plugins.copy()
+        new_plugins, _ = self._scan_selected_plugins()
+        changed_list = [
+            p for name, p in new_plugins.items()
+            if name in old_plugins and (p.path != old_plugins[name].path or p.manifest != old_plugins[name].manifest)
+        ]
         # L2：全量扫完后裁决跨插件依赖冲突（注入已在扫描阶段完成，此处撤销让出方）
         self._apply_deps_conflict_gate(new_plugins)
         result["changed"] = changed_list
@@ -1097,6 +1246,10 @@ class PluginManager:
         # 4. 检测新增和移除
         added_names = new_names - old_names
         removed_names = old_names - new_names
+
+        for plugin in new_plugins.values():
+            self._plugins[plugin.name] = plugin
+            self._activate_discovery(plugin)
 
         for name in added_names:
             result["added"].append(new_plugins[name])
@@ -1119,6 +1272,12 @@ class PluginManager:
         logger.info(f"[PluginManager] Rescan done: added={len(added_names)}, removed={len(removed_names)}")
         # MCP 配置可能因插件增删而变更，失效缓存（列表刷新/连接清理依赖最新数据）
         self.invalidate_mcp_cache()
+        # S7：diff 非空时失效能力池声明缓存（S1 去 stat 后的 manifest 变更感知
+        # 通道之一；热重载主通道在 plugin_host_service.reload_plugin_subsystems）
+        if added_names or removed_names or changed_list:
+            changed_names = {p.name for p in changed_list}
+            for _name in set(added_names) | set(removed_names) | changed_names:
+                self.invalidate_capability_declared(_name)
         # [T26] 全量重扫成功 → 回写发现缓存（短路路径不回写，缓存仍有效）
         self._save_discovery_cache()
         return result
@@ -1136,85 +1295,63 @@ class PluginManager:
             name: 插件名称。如果插件不存在且目录被删除，则静默返回。
         """
         old = self._plugins.get(name)
-        if not old:
-            # 新插件：在已知插件目录中搜索并注册
-            self._discover_and_register(name)
-            # 新插件可能带入 MCP 配置，失效缓存（否则列表/断连逻辑读到旧数据）
-            self.invalidate_mcp_cache()
-            # [T26] 热扫描作废发现缓存（内存态已变，缓存不再可信）
-            self._invalidate_discovery_cache()
-            return
-
-        plugin_dir = old.path
-        if not plugin_dir.exists():
+        selected = self._discover_and_register(name)
+        if old is not None and selected is None:
             self._unload_plugin_ui(name)
             self._unregister_config_schema(name)
             del self._plugins[name]
-            logger.info(f"[PluginManager] Plugin removed during rescan: {name}")
-            # 插件被移除，其 MCP 配置需从缓存中剔除
-            self.invalidate_mcp_cache()
-            # [T26] 热扫描作废发现缓存（内存态已变，缓存不再可信）
-            self._invalidate_discovery_cache()
-            return
-
-        # 只扫描这一个插件目录，不走全量遍历
-        new_info = self._scan_one_plugin_dir(plugin_dir, old.plugin_type)
-        if new_info:
-            self._plugins[name] = new_info
-            logger.debug(f"[PluginManager] Rescanned plugin: {name}")
-        else:
-            # manifest 已不存在
-            self._unload_plugin_ui(name)
-            self._unregister_config_schema(name)
-            del self._plugins[name]
-            logger.info(f"[PluginManager] Plugin removed during rescan (manifest gone): {name}")
-        # 无论更新还是移除，MCP 配置都可能变化，失效缓存
         self.invalidate_mcp_cache()
-        # [T26] 热扫描作废发现缓存
         self._invalidate_discovery_cache()
 
     def _discover_and_register(self, name: str) -> Optional[PluginInfo]:
-        """在已知插件目录中按名称搜索新插件，找到后扫描并注册到 _plugins
+        """对目标名称的各来源复用全量扫描的覆盖规则。"""
+        if not _normalize_plugin_name(name, ""):
+            return None
+        groups: dict[str, dict[str, PluginInfo]] = {"system": {}, "claude": {}, "user": {}}
+        old = self._plugins.get(name)
+        known = getattr(self, "_discovery_candidates", {})
+        paths = {}
+        for kind, root in self._discovery_roots():
+            previous = known.get(kind, {}).get(name)
+            if previous and previous.path.parent == root:
+                paths[previous.path] = kind
+            paths[root / name] = kind
+        if old and old.plugin_type in groups and (not self._safe_mode or old.plugin_type == "system"):
+            paths.setdefault(old.path, old.plugin_type)
+        for path, kind in paths.items():
+            if path.is_dir():
+                plugin = self._scan_one_plugin_dir(path, kind, activate=False)
+                if plugin is not None and plugin.name == name:
+                    groups[kind][name] = plugin
+        selected, _ = self._merge_discovered(
+            groups["system"], groups["claude"], groups["user"], self._allow_user_override()
+        )
+        plugin = selected.get(name)
+        if known:
+            for kind, group in groups.items():
+                known[kind].pop(name, None)
+                known[kind].update(group)
+        if old is not None and (plugin is None or old.path != plugin.path):
+            from app.plugins.deps_loader import remove_deps_from_path
 
-        搜索顺序：系统插件 → Claude 插件 → 用户插件（优先级同 rescan）。
-        找到第一个匹配目录即停止。
+            remove_deps_from_path(old.path)
+        if plugin is not None:
+            from app.plugins.deps_loader import resolve_pip_deps
 
-        Args:
-            name: 插件名称
-
-        Returns:
-            注册后的 PluginInfo，未找到返回 None
-        """
-        # 定义搜索目录及对应类型（按优先级从低到高）
-        search_dirs: List[tuple] = [
-            (self._SYSTEM_PLUGIN_DIR, "system"),
-        ]
-        for d in (self._CLAUDE_USER_SKILLS_DIR, self._CLAUDE_PLUGIN_CACHE_DIR):
-            search_dirs.append((d, "claude"))
-        if self._app_data_dir:
-            search_dirs.append((self._app_data_dir / self._USER_PLUGIN_DIR_NAME, "user"))
-
-        for base_dir, plugin_type in search_dirs:
-            if not base_dir.exists():
-                continue
-            target = base_dir / name
-            if not target.is_dir():
-                continue
-            info = self._scan_one_plugin_dir(target, plugin_type)
-            if info is not None:
-                self._plugins[name] = info
-                # 同步 Settings 启用状态（新插件默认启用）
+            self._plugins[name] = plugin
+            old_specs = resolve_pip_deps(old.manifest) if old else []
+            new_specs = resolve_pip_deps(plugin.manifest)
+            if (old_specs or new_specs) and (
+                old_specs != new_specs or old is None or old.path != plugin.path
+                or _hard_gate_blocked(old) != _hard_gate_blocked(plugin) or old.version != plugin.version
+            ):
+                self._apply_deps_conflict_gate(self._plugins)
+            elif old is not None:
+                plugin.deps_conflict_reason = old.deps_conflict_reason
+            self._activate_discovery(plugin)
+            if old is None:
                 self._restore_enabled_from_settings()
-                logger.info(f"[PluginManager] 发现并注册新插件 '{name}' ({plugin_type})")
-                # [T26] 新插件注册 → 发现缓存作废
-                self._invalidate_discovery_cache()
-                return info
-            # 目录存在但没有 manifest（.drifox-plugin/plugin.json）
-            # 此时目录存在但插件格式不对，继续搜索其他目录
-            continue
-
-        # 循环结束未找到 → 注册未发生，无需同步 Settings
-        return None
+        return plugin
 
     # ============================================================
     # 启用/禁用
@@ -1229,8 +1366,16 @@ class PluginManager:
         """检查插件是否启用"""
         return name in self._get_enabled_set()
 
-    def enable_plugin(self, name: str):
-        """启用插件（配置持久化，调用方需触发各子系统 reload）"""
+    def enable_plugin(self, name: str, load_components: bool = True):
+        """启用插件（配置持久化，调用方需触发各子系统 reload）
+
+        Args:
+            load_components: True（默认）= 联动加载全部组件并触发 plugin_changed
+                hook（完整语义，user-custom 自动创建等路径依赖）；False = 只写
+                配置，组件加载与 hook 由主线程补载链完成（plugin-marketplace
+                cards._on_manage_done）——worker 线程完整加载与主线程补载曾形成
+                双通道（UI 组件被完整 exec 两轮），False 口径消除之。
+        """
         if name not in self._plugins:
             logger.warning(f"[PluginManager] Plugin not found: {name}")
             return
@@ -1245,16 +1390,21 @@ class PluginManager:
                 disabled.discard(name)
                 self._save_disabled_set(disabled)
             self.invalidate_mcp_cache()  # 启用插件可能带入新 MCP 配置
+            # S7：启用后组件重载，该插件声明可见性变化，能力池声明缓存同步失效
+            self.invalidate_capability_declared(name)
             logger.info(f"[PluginManager] Enabled plugin: {name}")
             state_changed = True
         # 联动加载全部组件（与禁用路径对称）：只补 UI + 工具会让 providers /
         # model_adapters / lsp / hooks 在「禁用→启用」后不再生效，直到重启。
-        self._load_plugin_components(name)
-        # 状态实际变化才触发（幂等跳过重复启用）；置于末尾保证 diff 拿到注册后状态
-        if state_changed:
-            self._trigger_plugin_changed_hook("enabled", name)
+        # 🔴 历史 bug 防回归：严禁只补 UI 单组件，必须全组件口径。
+        # [双通道拆除] load_components=False：组件加载由主线程补载链完成。
+        if load_components:
+            self._load_plugin_components(name)
+            # 状态实际变化才触发（幂等跳过重复启用）；置于末尾保证 diff 拿到注册后状态
+            if state_changed:
+                self._trigger_plugin_changed_hook("enabled", name)
 
-    def disable_plugin(self, name: str):
+    def disable_plugin(self, name: str, load_components: bool = True):
         """禁用插件（配置持久化，调用方需触发各子系统 reload）
 
         系统插件保护改为名单制：仅 _NON_DISABLEABLE（system / plugin-marketplace）
@@ -1266,6 +1416,10 @@ class PluginManager:
         判定依据是插件名名单而非 manifest type / PluginInfo.is_system（plugin_type）：
         项目根 plugins/ 下所有插件在扫描时 plugin_type 均为 "system"（目录位置
         判定），用 is_system 会把内置插件全部拒绝；type 字段回归纯元数据语义。
+
+        Args:
+            load_components: 语义同 enable_plugin（False = 只写配置，组件卸载与
+                hook 由主线程补载链完成，消除 worker/主线程双通道）。
         """
         p = self._plugins.get(name)
         if p is None:
@@ -1291,19 +1445,28 @@ class PluginManager:
             disabled.add(name)
             self._save_disabled_set(disabled)
             self.invalidate_mcp_cache()  # 禁用插件需剔除其 MCP 配置
+            # S7：禁用后组件卸载，该插件声明可见性变化，能力池声明缓存同步失效
+            self.invalidate_capability_declared(name)
             logger.info(f"[PluginManager] Disabled plugin: {name}")
             state_changed = True
         # 联动卸载全部组件（不只是 UI/tools）：禁用语义 = 该插件的一切都不再生效。
         # 历史实现只清 UI + tools + 贡献项，providers / model_adapters / storages /
         # serializers / gateways / lsp / hooks / agents / commands 全部留在注册表里
         # 继续生效——禁用后仍会被调用，且这类残留没有自愈轮询，只能重启进程。
-        self._unload_plugin_components(name)
-        # 状态实际变化才触发（幂等跳过重复禁用）；置于末尾保证 diff 拿到注销后状态
-        if state_changed:
-            self._trigger_plugin_changed_hook("disabled", name)
+        # 🔴 历史 bug 防回归：严禁只清 UI 单组件，必须全组件口径。
+        # [双通道拆除] load_components=False：组件卸载由主线程补载链完成。
+        if load_components:
+            self._unload_plugin_components(name)
+            # 状态实际变化才触发（幂等跳过重复禁用）；置于末尾保证 diff 拿到注销后状态
+            if state_changed:
+                self._trigger_plugin_changed_hook("disabled", name)
 
     def _load_plugin_components(self, name: str) -> None:
         """启用路径：按 manifest 全组件加载（与 _unload_plugin_components 对称）。"""
+        # 插件组件导入可能首导 mcp（如 bili-scroll 的 vendor 在导入期 import
+        # mcp.server.fastmcp），必须等预热完成，见 services/mcp_sdk_bootstrap。
+        _mark_mcp_deps_ready()
+        _wait_mcp_warmup()
 
         def _run() -> None:
             from app.core.services.plugin_host_service import PluginHostService
@@ -1394,6 +1557,9 @@ class PluginManager:
 
     def _load_plugin_ui(self, name: str):
         """加载指定插件的 UI 组件"""
+        # UI 导入同样可能首导 mcp（bili-scroll 的实现层在 ui 包里），先等预热完成
+        _mark_mcp_deps_ready()
+        _wait_mcp_warmup()
         try:
             from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
         except ImportError:
@@ -1405,7 +1571,7 @@ class PluginManager:
         if not self.is_component_enabled(name, "ui"):
             logger.debug(f"[PluginManager] ui 组件已停用，跳过加载: {name}")
             return
-        UIPluginRegistry.get_instance().load_plugin(name, plugin.path)
+        UIPluginRegistry.get_instance().ensure_plugin_loaded(name, plugin.path)
 
     def _unload_plugin_ui(self, name: str):
         """卸载指定插件的 UI 组件"""
@@ -1589,103 +1755,16 @@ class PluginManager:
         每个子目录如果包含 .drifox-plugin/plugin.json，即视为一个插件。
         """
         discovered = []
-        # 启动期逐条 Discovered DEBUG 最多 90+ 条，每条一次管道写入（10 个 enqueue
-        # sink 串行 put），管道满时会阻塞主线程（2026-11-06 实测 500ms）。改为循环
-        # 后聚合一次 emit：内容不变，管道往返从 N 次降到 1 次。
-        discovered_log_lines: list[str] = []
-
-        if not base_dir.exists():
-            return discovered
-
-        for item in base_dir.iterdir():
-            if not item.is_dir():
-                continue
-            if item.name.startswith(".") or item.name.startswith("_"):
-                continue
-
-            # 支持两种清单格式：.drifox-plugin/plugin.json（优先）和 .claude-plugin/plugin.json
-            manifest_path = item / ".drifox-plugin" / "plugin.json"
-            manifest_format = "drifox"
-            if not manifest_path.exists():
-                manifest_path = item / ".claude-plugin" / "plugin.json"
-                manifest_format = "claude"
-            if not manifest_path.exists():
-                continue
-
-            try:
-                manifest, schema_warnings = _load_manifest_file(manifest_path)
-                if manifest is None:
+        if base_dir.is_dir():
+            for directory in base_dir.iterdir():
+                if directory.name.startswith((".", "_")):
                     continue
-                for _w in schema_warnings:
-                    logger.warning(f"[PluginManager] {_w}")
-                plugin_name = _normalize_plugin_name(manifest.get("name"), item.name)
-                if plugin_name is None:
-                    logger.error(
-                        f"[PluginManager] 插件名非法（须匹配 [A-Za-z0-9][A-Za-z0-9_.-]* 且"
-                        f"不含路径分隔符），跳过: {manifest_path} -> {manifest.get('name')!r}"
-                    )
-                    continue
-
-                # .claude-plugin 格式：补全 type（version 缺省已由 manifest_schema 契约层提供）
-                if manifest_format == "claude":
-                    manifest.setdefault("type", plugin_type)
-
-                # 自动检测组件：扫描目录结构（两种格式都做，保证新增目录能被识别）
-                # 探测规则见 _COMPONENT_PROBES，按 kernel.KNOWN_COMPONENTS 顺序遍历
-                # 组件以物理目录检测结果为准（覆盖 manifest 声明）：
-                # 防止 manifest 声明了实际不存在的组件（如 browser 声明 commands
-                # 但无 commands/ 目录）导致热更新触发全量命令重载
-                manifest["components"] = _detect_components(item)
-
-                # —— 平台兼容检查 + deps 统一注入（幂等，热重载 rescan 同样覆盖）——
-                compatible, reason = check_platform(manifest)
-                if not compatible:
-                    logger.warning(f"[PluginManager] {plugin_name} 平台不兼容: {reason}")
-
-                # —— P1 版本契约：min_host_version 与宿主版本比对 ——
-                from app.plugins.version_gate import check_api_version, check_host_version
-
-                ver_ok, ver_reason = check_host_version(manifest, plugin_name)
-                api_ok, api_reason = check_api_version(manifest, plugin_name)
-
-                # —— G3 安全对齐：deps 注入延后到门禁之后 ——
-                # deps 目录被 insert 到 sys.path[0]（优先于 stdlib），注入即等于
-                # 赋予该插件劫持全进程导入的能力。故平台不兼容 / 版本契约未通过的
-                # 插件一律不注入，避免"未启用的插件仍能污染宿主"。
-                if compatible and ver_ok and api_ok:
-                    ensure_deps_on_path(item)
-
-                # —— E1 声明式插件配置：解析 config_schema 并注册（含自动设置卡）——
-                self._register_config_schema(plugin_name, manifest, manifest_path)
-
-                discovered.append(
-                    PluginInfo(
-                        name=plugin_name,
-                        manifest=manifest,
-                        path=item,
-                        plugin_type=plugin_type,
-                        platform_compatible=compatible,
-                        version_compatible=ver_ok,
-                        version_reason=ver_reason,
-                        api_compatible=api_ok,
-                        api_reason=api_reason,
-                        manifest_warnings=schema_warnings,
-                    )
-                )
-                discovered_log_lines.append(
-                    f"{plugin_name} (type={plugin_type}, format={manifest_format}) at {item}"
-                )
-            except Exception as e:
-                logger.error(f"[PluginManager] Failed to load plugin at {item}: {e}")
-
-        if discovered_log_lines:
-            logger.debug(
-                f"[PluginManager] Discovered plugins ({len(discovered_log_lines)}):\n  "
-                + "\n  ".join(discovered_log_lines)
-            )
+                plugin = self._scan_one_plugin_dir(directory, plugin_type, activate=False)
+                if plugin is not None:
+                    discovered.append(plugin)
         return discovered
 
-    def _scan_one_plugin_dir(self, plugin_dir: Path, plugin_type: str) -> Optional[PluginInfo]:
+    def _scan_one_plugin_dir(self, plugin_dir: Path, plugin_type: str, *, activate: bool = True) -> Optional[PluginInfo]:
         """扫描单个插件目录，返回 PluginInfo
 
         与 _scan_plugins 的单目录版本，复用相同逻辑但不遍历兄弟目录。
@@ -1703,12 +1782,15 @@ class PluginManager:
             return None
 
         try:
-            manifest, schema_warnings = _load_manifest_file(manifest_path)
-            if manifest is None:
+            parsed = _load_manifest_file(manifest_path)
+            if parsed is None:
                 return None
+            manifest, schema_warnings = parsed
             for _w in schema_warnings:
                 logger.warning(f"[PluginManager] {_w}")
-            plugin_name = manifest.get("name", plugin_dir.name)
+            plugin_name = _normalize_plugin_name(manifest.get("name"), plugin_dir.name)
+            if plugin_name is None:
+                return None
 
             if manifest_format == "claude":
                 manifest.setdefault("type", plugin_type)
@@ -1733,15 +1815,6 @@ class PluginManager:
             ver_ok, ver_reason = check_host_version(manifest, plugin_name)
             api_ok, api_reason = check_api_version(manifest, plugin_name)
 
-            # —— G3 安全对齐：deps 注入延后到门禁之后（与 _scan_plugins 同版式）——
-            # 本函数在热路径（热重载/安装/更新）：先注入会让平台/版本不符的插件
-            # 依然拿到 sys.path 劫持能力，绕过门禁
-            if compatible and ver_ok and api_ok:
-                ensure_deps_on_path(plugin_dir)
-
-            # —— E1 声明式插件配置：解析 config_schema 并注册（含自动设置卡）——
-            self._register_config_schema(plugin_name, manifest, manifest_path)
-
             info = PluginInfo(
                 name=plugin_name,
                 manifest=manifest,
@@ -1754,9 +1827,8 @@ class PluginManager:
                 api_reason=api_reason,
                 manifest_warnings=schema_warnings,
             )
-            logger.debug(
-                f"[PluginManager] Rescanned plugin: {plugin_name} (type={plugin_type}, format={manifest_format})"
-            )
+            if activate:
+                self._activate_discovery(info)
             return info
         except Exception as e:
             logger.error(f"[PluginManager] Failed to rescan plugin at {plugin_dir}: {e}")
@@ -1791,7 +1863,7 @@ class PluginManager:
             st = manifest_path.stat()
         except OSError:
             return None
-        return (plugin_name, st.st_mtime_ns, st.st_size)
+        return (plugin_name, manifest_path, st.st_mtime_ns, st.st_size)
 
     def _register_config_schema(
         self, plugin_name: str, manifest: dict, manifest_path: Optional[Path] = None
@@ -1919,18 +1991,21 @@ class PluginManager:
         plugins = self._scan_plugins(self._SYSTEM_PLUGIN_DIR, "system")
         for p in plugins:
             self._plugins[p.name] = p
+            self._activate_discovery(p)
 
     def _discover_user_plugins(self, app_data_dir: Path):
-        """扫描用户插件目录 ~/.drifox6/plugins/"""
+        """扫描用户插件目录 ~/.drifox6/plugins/（安全模式下跳过）"""
+        if self._safe_mode:
+            return
         user_plugin_dir = app_data_dir / self._USER_PLUGIN_DIR_NAME
-        plugins = self._scan_plugins(user_plugin_dir, "user")
-        for p in plugins:
-            # 用户插件同名覆盖系统插件（优先级高）
-            if p.name in self._plugins:
-                existing = self._plugins[p.name]
-                if existing.is_system:
-                    logger.info(f"[PluginManager] User plugin '{p.name}' overrides system plugin")
-            self._plugins[p.name] = p
+        for plugin in self._scan_plugins(user_plugin_dir, "user"):
+            previous = self._plugins.get(plugin.name)
+            if previous is not None and previous.plugin_type != "user" and not self._allow_user_override():
+                continue
+            if previous is not None:
+                plugin.overridden_by = previous.overridden_by if previous.plugin_type == "user" else previous.plugin_type
+            self._plugins[plugin.name] = plugin
+            self._activate_discovery(plugin)
 
     def _discover_claude_plugins(self):
         """扫描 Claude Code 插件目录
@@ -1941,7 +2016,11 @@ class PluginManager:
 
         优先级介于系统插件和 DriFox 用户插件之间，即：
         系统 → Claude → DriFox 用户（最高）
+
+        安全模式下跳过（Claude 插件也是用户安装的外部插件）。
         """
+        if self._safe_mode:
+            return
         for base_dir in (self._CLAUDE_USER_SKILLS_DIR, self._CLAUDE_PLUGIN_CACHE_DIR):
             plugins = self._scan_plugins(base_dir, "claude")
             for p in plugins:
@@ -1950,10 +2029,23 @@ class PluginManager:
                     if existing.is_system:
                         logger.info(f"[PluginManager] Claude plugin '{p.name}' overrides system plugin")
                 self._plugins[p.name] = p
+                self._activate_discovery(p)
 
     # ============================================================
     # 插件查询
     # ============================================================
+
+    def invalidate_capability_declared(self, name: str) -> None:
+        """S7：启停/卸载路径的能力池声明缓存失效（委托 CapabilityRegistry）。
+
+        禁用后组件卸载、启用后重载，该插件的声明可见性变化，声明缓存同步失效。
+        """
+        try:
+            from app.plugins.capabilities.registry import CapabilityRegistry
+
+            CapabilityRegistry.get_instance().invalidate_declared(name)
+        except Exception as e:
+            logger.warning(f"[PluginManager] 能力池声明缓存失效失败 ({name}): {e}")
 
     def get_plugin(self, name: str) -> Optional[PluginInfo]:
         """获取指定插件"""
@@ -2046,17 +2138,19 @@ class PluginManager:
                     result.append(md_file)
 
         # 始终包含 user-custom 命令目录（最高优先级，覆盖所有其他插件）
-        from app.utils.utils import get_app_data_dir
+        # 安全模式只加载系统插件，user-custom 也是用户侧内容
+        if not self._safe_mode:
+            from app.utils.utils import get_app_data_dir
 
-        user_custom_cmd = get_app_data_dir() / "plugins" / "user-custom" / "commands"
-        if user_custom_cmd.exists():
-            for md_file in sorted(user_custom_cmd.glob("*.md")):
-                if md_file.stem in name_order:
-                    idx = name_order[md_file.stem]
-                    result[idx] = md_file
-                else:
-                    name_order[md_file.stem] = len(result)
-                    result.append(md_file)
+            user_custom_cmd = get_app_data_dir() / "plugins" / "user-custom" / "commands"
+            if user_custom_cmd.exists():
+                for md_file in sorted(user_custom_cmd.glob("*.md")):
+                    if md_file.stem in name_order:
+                        idx = name_order[md_file.stem]
+                        result[idx] = md_file
+                    else:
+                        name_order[md_file.stem] = len(result)
+                        result.append(md_file)
 
         return result
 
@@ -2074,6 +2168,8 @@ class PluginManager:
         result: List[Path] = []
 
         if plugin_name == "user-custom":
+            if self._safe_mode:
+                return result
             from app.utils.utils import get_app_data_dir
 
             cmd_dir = get_app_data_dir() / "plugins" / "user-custom" / "commands"
@@ -2179,7 +2275,8 @@ class PluginManager:
                     logger.warning(f"[PluginManager] 解析 {lsp_file} 失败: {e}")
 
         # 2. 额外扫描：用户插件目录下没有 manifest 但有 .lsp.json 的目录
-        if self._app_data_dir:
+        # 安全模式只加载系统插件，这里也一并跳过
+        if self._app_data_dir and not self._safe_mode:
             disabled_components = self._get_disabled_components()
             user_plugins_dir = self._app_data_dir / self._USER_PLUGIN_DIR_NAME
             if user_plugins_dir.exists():
@@ -2254,6 +2351,9 @@ class PluginManager:
                     files[idx] = md_file
 
         # 始终包含 user-custom 对应子目录（最高优先级，覆盖所有其他插件）
+        # 安全模式只加载系统插件，跳过用户自定义内容
+        if self._safe_mode:
+            return files
         from app.utils.utils import get_app_data_dir
 
         user_custom_sub = get_app_data_dir() / "plugins" / "user-custom" / subdir

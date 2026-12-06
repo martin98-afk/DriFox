@@ -64,7 +64,6 @@ session = services["create_engine_session"]("my-engine", hook_policy_id="my_sele
 
 ### 参考
 
-- 契约：`app/plugins/contracts/hook_policy.py`；注册表：`app/plugins/registries/hook_policy_registry.py`
+- 契约：`app.plugins.contracts.hook_policy`；注册表：`app.plugins.registries.hook_policy_registry`（均可 import）
 - 系统案例：`plugins/system-hook-policies/hook_policies/`（all/none/tool_only/subagent_default/team_member）
 - 配置驱动案例：`drifox-plugins2` 仓库 `plugins/cron-tasks/hook_policies/cron_selective.py`
-- 引擎侧触发实现：`app/core/conversation/engine_session.py` 的 `_trigger_engine_hook`

@@ -33,6 +33,10 @@ Thumbs.db
 /docs/*
 !docs/plugin-architecture.md
 !docs/plugins/
+# [E13] perf 台账单文件入库（docs/perf 其余诊断文档保持本地）
+!docs/perf/
+docs/perf/*
+!docs/perf/perf-ledger.md
 docs/plugins/*
 !docs/plugins/gateway-platforms.md
 !docs/plugins/runtime-engines.md
@@ -41,6 +45,8 @@ docs/plugins/*
 !docs/plugins/ui-workspace.md
 !docs/plugins/mcp-oauth.md
 !docs/plugins/capabilities.md
+!docs/plugins/coding-tools.md
+!docs/plugins/subagents.md
 
 # Build artifacts
 dist/
@@ -49,12 +55,14 @@ dist/
 !dist/ChineseSimplified.isl
 !dist/drifox.ico
 *.spec
+!/Drifox-release.spec
 debug_*.py
 _diag*.py
 _spec*
 _extract*
 *.json
 !/marketplace.json
+!tests/plugins/e2e/acp-echo/.drifox-plugin/plugin.json
 !plugins/**/.drifox-plugin/
 !plugins/**/.drifox-plugin/**
 # 插件源文件白名单（hooks 配置、persona 模板，勿被 *.json / build/ 误伤）
@@ -104,3 +112,7 @@ $RECYCLE.BIN/
 
 # sdd 编排台账（brief/report/ledger，不提交）
 .superpowers/
+
+# 探针输出（体积可达 GB 级，禁止入库）
+tests/debug/_*.txt
+tests/debug/*.log

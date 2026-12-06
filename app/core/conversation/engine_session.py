@@ -82,6 +82,26 @@ _HOOK_POLICY_IDS = {
 }
 
 
+def _dedup_duplicate_system(history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """[用户裁决 #33/#P2 修正] system 去重（规范化，非截断）。
+
+    产品语义：system 仅会话开头一条（会话开始时缓存），会话内不会变化，
+    不存在「中途换 system」场景 → 非首条 system 一律不入史（不再比对内容）。
+    历史其余条目原序原样保留，永不因条数/字节被裁。
+    """
+    seen_first = False
+    out: List[Dict[str, Any]] = []
+    for m in history:
+        if isinstance(m, dict) and m.get("role") == "system":
+            if not seen_first:
+                seen_first = True
+                out.append(m)
+                continue
+            continue  # 非首条 system：一律忽略
+        out.append(m)
+    return out
+
+
 class EngineSessionImpl:
     """EngineSession 契约实现（同步阻塞驱动原语）
 
@@ -104,6 +124,9 @@ class EngineSessionImpl:
         self.engine_name = engine_name
         self._is_cancelled = False
         self._history: List[Dict[str, Any]] = []
+        # [用户裁决 #33] 历史不做任何按条数/字节截断，全量发送，超模型窗口由
+        # provider API 报错（用户明确接受）。仅保留 system 去重（规范化，
+        # 非 #33 撤销范围）。
 
         # 模型配置覆盖：插件可强制关思考/降温度等（如象棋插件关掉 reasoning 提速）。
         # 实时包裹 get_model_config，保留「模型切换后即时生效」语义，仅在顶层叠加。
@@ -161,6 +184,12 @@ class EngineSessionImpl:
         # SessionStart 预对话事件（此前插件引擎无此触发点，UI 主对话专属）
         self._session_start_injections: List[str] = []
         self._trigger_session_start_hook()
+        # [E8-H] SessionStart + BuildSystemPrompt 合并注入缓存（照 builder.py 的
+        # session.system_prompt 形态）。主对话同产品语义：BuildSystemPrompt 产物
+        # 会话内不变（builder 缓存 + system 去重注释双证）；实例生命周期即会话
+        # 生命周期（cron/gateway 每任务新建），会话重建自然失效；agent/技能/
+        # 项目笔记热变可调 invalidate_prompt_injections() 显式失效。
+        self._prewarm_injections_cache: Optional[List[str]] = None
 
     # ========== 逃生舱（公开完整对话执行栈） ==========
 
@@ -191,7 +220,6 @@ class EngineSessionImpl:
     ) -> ChatResult:
         """执行一轮对话（阻塞）。见 contracts/engine_session.py 契约文档。"""
         from app.plugins.contracts.hook_policy import (
-            BuildSystemPromptEvent,
             PostUserMessageEvent,
             PreUserMessageEvent,
         )
@@ -206,16 +234,11 @@ class EngineSessionImpl:
         if auto_history:
             msgs = self._history + msgs
 
-        # 引擎 hook 事件统一拼接：SessionStart（会话初始化时触发）+
-        # BuildSystemPrompt / PreUserMessage（本轮触发）→ 全部拼进 system。
+        # 引擎 hook 事件统一拼接：SessionStart（会话初始化时触发，缓存）+
+        # BuildSystemPrompt（缓存，首次构建后复用）→ 拼进 system；
+        # PreUserMessage（含本轮 user 消息）每轮实时触发。
         # cron 等插件对话不读 session.messages，注入必须进 prompt 才对 LLM 生效
-        injections = list(self._session_start_injections)
-        injections.extend(
-            self._trigger_engine_hook(
-                "BuildSystemPrompt",
-                BuildSystemPromptEvent(),
-            )
-        )
+        injections = self._get_prewarm_injections()
         if user:
             injections.extend(
                 self._trigger_engine_hook(
@@ -260,7 +283,7 @@ class EngineSessionImpl:
             # 超时：非阻塞取消，让 turn() 尽快返回
             self.cancel()
             if auto_history:
-                self._history = msgs + self._round_messages
+                self._commit_history(msgs)
             return ChatResult(
                 timed_out=True,
                 messages=self._round_messages,
@@ -268,7 +291,7 @@ class EngineSessionImpl:
             )
 
         if auto_history:
-            self._history = msgs + self._round_messages
+            self._commit_history(msgs)
 
         if self._is_cancelled:
             return ChatResult(cancelled=True, messages=self._round_messages)
@@ -336,6 +359,28 @@ class EngineSessionImpl:
         except Exception:
             pass
         return ctx
+
+    def _get_prewarm_injections(self) -> List[str]:
+        """[E8-H] SessionStart + BuildSystemPrompt 注入缓存读径。
+
+        首次调用构建并缓存，后续 turn 直接复用（跳过 BuildSystemPrompt hook 链）。
+        PreUserMessage 不入缓存（含本轮 user 消息，必须实时）。返回防御性拷贝——
+        turn() 会对返回值 extend 拼接，不得污染缓存本体。
+        """
+        if self._prewarm_injections_cache is None:
+            from app.plugins.contracts.hook_policy import BuildSystemPromptEvent
+
+            bsp = self._trigger_engine_hook("BuildSystemPrompt", BuildSystemPromptEvent())
+            self._prewarm_injections_cache = list(self._session_start_injections) + bsp
+        return list(self._prewarm_injections_cache)
+
+    def invalidate_prompt_injections(self) -> None:
+        """[E8-H] 显式失效提示词注入缓存。
+
+        agent 切换/技能变化/项目笔记（AGENTS.md）编辑等热变场景由插件侧调用；
+        不确定是否受影响时调用无害（下次 turn 重算，开销 = 原每轮成本）。
+        """
+        self._prewarm_injections_cache = None
 
     def _trigger_engine_hook(self, event_name: str, event, ctx_extra: Dict[str, Any] = None) -> List[str]:
         """按引擎 hook policy 判定并同步触发一个 hook 事件
@@ -410,7 +455,17 @@ class EngineSessionImpl:
         except Exception as e:
             logger.warning(f"[EngineSession:{self.engine_name}] cleanup: {e}")
 
-    # ========== 内部防御 ==========
+    def _commit_history(self, msgs: List[Dict[str, Any]]) -> None:
+        """auto_history 提交：完整累积 + system 去重（规范化）。
+
+        正常完成与超时取消两条路径共用。历史永不因条数被裁（用户裁决 #33）。
+        system 去重口径（用户裁决 #33/#P2）：产品语义下 system 仅会话开头
+        一条且会话内不变，「中途换 system」场景不存在 → 非首条 system 一律
+        不入史（不比对内容），防多数 API 对多条 system 报错/行为未定义；
+        历史其余条目原序原样保留。
+        """
+        history = list(msgs) + list(self._round_messages)
+        self._history = _dedup_duplicate_system(history)
 
     def _on_messages_updated(self, messages: List[Dict[str, Any]]):
         """收集本轮完整消息流（含工具调用轮次）"""

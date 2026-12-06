@@ -32,16 +32,13 @@ import re
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import QApplication
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 try:
-    from PySide6.QtWebEngineWidgets import (  # noqa: F401
-        QWebEnginePage,
-        QWebEngineSettings,
-        QWebEngineView,
-    )
+    from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings  # noqa: F401
+    from PySide6.QtWebEngineWidgets import QWebEngineView  # noqa: F401
 except Exception:
     pass
 
@@ -62,10 +59,21 @@ class _StubPage:
         self.js_calls.append(js_code)
 
 
-class _StubViewer:
+class _StubViewer(QObject):
     """CodeWebViewer 桩：cleanup / tool-body 路径所需最小接口（无 WebEngine）"""
 
+    from app.widgets.card_viewers import CodeWebViewer
+
+    toolBodyDone = Signal(str, object, object)
+    _find_tool_body_segment = CodeWebViewer._find_tool_body_segment
+    _on_tool_body_done = CodeWebViewer._on_tool_body_done
+    _fill_tool_body = CodeWebViewer._fill_tool_body
+
     def __init__(self):
+        super().__init__()
+        self._render_v2 = False
+        self._tool_body_pending = {}
+        self.toolBodyDone.connect(self._on_tool_body_done)
         self._streaming = True
         self._render_seq = 0
         self._render_pending = None
@@ -177,7 +185,7 @@ def test_cleanup_keeps_existing_cb():
 # 2. _serve_tool_body 反查源为空时走懒回调兜底
 # ─────────────────────────────────────────────
 
-def test_serve_tool_body_falls_back_to_lazy_cb():
+def test_serve_tool_body_falls_back_to_lazy_cb(qtbot):
     """cleanup 清空 _markdown_text 后点击完成框，必须经懒回调恢复反查。
 
     旧行为：双源全空 → 回空 html → JS _fillToolBody 不展开且 2s 兜底失效
@@ -207,6 +215,7 @@ def test_serve_tool_body_falls_back_to_lazy_cb():
     # 终渲染落地前的点击窗口（_markdown_text 仍空）
     v._serve_tool_body(tid)
 
+    qtbot.waitUntil(lambda: any("_fillToolBody" in js for js in v._page.js_calls))
     assert v._page.js_calls, "_serve_tool_body 必须回填 _fillToolBody"
     js = v._page.js_calls[-1]
     assert "_fillToolBody" in js, f"应调用 _fillToolBody: {js[:120]}"

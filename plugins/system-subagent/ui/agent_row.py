@@ -23,8 +23,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.utils.design_tokens import Colors, readable_text_on
-from app.utils.utils import _is_current_theme_light, get_font_family_css, get_unified_font
+from qfluentwidgets import IconWidget, isDarkTheme
+
+from app.plugins.sdk import Colors, get_font_family_css, get_unified_font, readable_text_on
+from qfluentwidgets import FluentIcon
+from app.plugins.sdk import caps_for
+
+icons = caps_for("ui.icons", plugin="system-subagent", surface="ui") or FluentIcon
 
 class RotatingIcon(QWidget):
     """用 QPainter 原地旋转 SVG，消除 QPixmap.transform 的 bounding-box 抖动"""
@@ -100,7 +105,7 @@ class AgentTaskRow(QFrame):
 
         # 旋转图标（浅色主题时叠加半透明黑色以适配亮背景）
         self._rotating_icon = RotatingIcon(":/icons/执行中.svg", size=16, parent=self)
-        if _is_current_theme_light():
+        if not isDarkTheme():
             self._rotating_icon.set_tint("#88000000")
         # 成功后显示的静态图标
         self._success_pixmap = QPixmap(16, 16)
@@ -152,6 +157,10 @@ class AgentTaskRow(QFrame):
                 color: {Colors.REALTIME_TEXT_SECONDARY};
                 background: transparent;
             }}
+            QLabel#agentStatusHint {{
+                color: {Colors.REALTIME_ACCENT_WARM};
+                background: transparent;
+            }}
             QLabel#agentTaskSuccessLabel {{
                 background: transparent;
                 border: none;
@@ -200,6 +209,7 @@ class AgentTaskRow(QFrame):
 
         # Agent 名称标签
         self.agent_label = QLabel(f" {self.agent_name} ", self._header_widget)
+        self.agent_label.setTextFormat(Qt.PlainText)
         self.agent_label.setFont(get_unified_font(9))
         Colors.refresh()
         self.agent_label.setStyleSheet(
@@ -221,6 +231,13 @@ class AgentTaskRow(QFrame):
         self.desc_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.desc_label.setMinimumWidth(20)
         header_layout.addWidget(self.desc_label, 1)
+        # 运行期提示（API 重试等异常进度；默认隐藏，不让常规任务多占宽度）
+        self.status_label = QLabel("", self._header_widget)
+        self.status_label.setObjectName("agentStatusHint")
+        self.status_label.setFont(get_unified_font(9))
+        self.status_label.setWordWrap(False)
+        self.status_label.setVisible(False)
+        header_layout.addWidget(self.status_label)
 
         # 工具调用次数
         self.tool_count_label = QLabel("🔧0", self._header_widget)
@@ -252,10 +269,10 @@ class AgentTaskRow(QFrame):
         detail_layout.setContentsMargins(28, 4, 8, 4)
         detail_layout.setSpacing(6)
 
-        def _make_item(icon_char: str, text: str, text_color: str = None) -> tuple:
+        def _make_item(glyph, text: str, text_color: str = None) -> tuple:
             """返回 (icon_widget, label_widget)"""
-            icon = QLabel(icon_char, self._detail_panel)
-            icon.setFont(get_unified_font(9))
+            icon = IconWidget(glyph, self._detail_panel)
+            icon.setFixedSize(14, 14)
             label = QLabel(text, self._detail_panel)
             label.setFont(get_unified_font(8))
             # 默认色路径必须挂 objectName，Row 级聚合 QSS 才能命中文字色规则；
@@ -274,24 +291,24 @@ class AgentTaskRow(QFrame):
         # Row 1: 📊 上下文    | ⏱ 耗时
         # Row 2: 🔗 进入会话  | ⏹ 停止
 
-        mdl_icon, self._model_label_detail = _make_item("🧠", self.model_name or "未指定")
+        mdl_icon, self._model_label_detail = _make_item(icons.ROBOT, self.model_name or "未指定")
         detail_layout.addWidget(mdl_icon, 0, 0)
         detail_layout.addWidget(self._model_label_detail, 0, 1)
 
-        tool_icon, self._tool_label_detail = _make_item("🔧", "0 次调用")
+        tool_icon, self._tool_label_detail = _make_item(icons.DEVELOPER_TOOLS, "0 次调用")
         detail_layout.addWidget(tool_icon, 0, 2)
         detail_layout.addWidget(self._tool_label_detail, 0, 3)
 
-        ctx_icon, self._ctx_label_detail = _make_item("📊", "—")
+        ctx_icon, self._ctx_label_detail = _make_item(icons.LAYOUT, "—")
         detail_layout.addWidget(ctx_icon, 1, 0)
         detail_layout.addWidget(self._ctx_label_detail, 1, 1)
 
-        elp_icon, self._elapsed_label_detail = _make_item("⏱", "00:00")
+        elp_icon, self._elapsed_label_detail = _make_item(icons.HISTORY, "00:00")
         detail_layout.addWidget(elp_icon, 1, 2)
         detail_layout.addWidget(self._elapsed_label_detail, 1, 3)
 
         # 进入会话按钮
-        self._enter_session_btn = QPushButton("🔗 进入会话", self._detail_panel)
+        self._enter_session_btn = QPushButton(icons.LINK.qicon(), "进入会话", self._detail_panel)
         self._enter_session_btn.setFont(get_unified_font(8))
         self._enter_session_btn.setFixedHeight(22)
         Colors.refresh()
@@ -316,7 +333,7 @@ class AgentTaskRow(QFrame):
         detail_layout.addWidget(self._enter_session_btn, 2, 0, 1, 2)
 
         # 停止按钮（运行中可见）
-        self._stop_btn_detail = QPushButton("⏹ 停止", self._detail_panel)
+        self._stop_btn_detail = QPushButton(icons.PAUSE.qicon(), "停止", self._detail_panel)
         self._stop_btn_detail.setFont(get_unified_font(8))
         self._stop_btn_detail.setFixedHeight(22)
         Colors.refresh()
@@ -403,12 +420,24 @@ class AgentTaskRow(QFrame):
         if self._ctx_label_detail:
             self._ctx_label_detail.setText(info)
 
+    def set_status_hint(self, text: str):
+        """设置运行期提示文案（如 API 重试进度）；空串隐藏。"""
+        if self._is_finished:
+            return
+        text = (text or "").replace("\r", " ").replace("\n", " ").strip()
+        if len(text) > 42:
+            text = text[:42] + "..."
+        self.status_label.setText(text)
+        self.status_label.setVisible(bool(text))
+
     def finish(self, success: bool = True):
         """标记任务完成（正常完成或中止）"""
         if self._is_finished:
             return
         self.is_running = False
         self._is_finished = True
+        self.status_label.setText("")
+        self.status_label.setVisible(False)
         self.update_elapsed()
         self._rotating_icon.setVisible(False)
 
@@ -426,7 +455,7 @@ class AgentTaskRow(QFrame):
             self._header_widget.layout().removeWidget(self._rotating_icon)
             self._header_widget.layout().insertWidget(idx, self._success_label)
         else:
-            self._error_label = QLabel("❌", self._header_widget)
+            self._error_label = IconWidget(icons.INFO, self._header_widget)
             self._error_label.setObjectName("agentTaskErrorLabel")
             self._error_label.setFixedSize(16, 16)
             idx = self._header_widget.layout().indexOf(self._rotating_icon)
@@ -470,7 +499,7 @@ class AgentTaskRow(QFrame):
         Colors.refresh()
         # 更新旋转图标叠加色（浅色主题下加深图标）
         if self.is_running and hasattr(self, "_rotating_icon"):
-            self._rotating_icon.set_tint("#88000000" if _is_current_theme_light() else None)
+            self._rotating_icon.set_tint("#88000000" if not isDarkTheme() else None)
         # [PERF T35] 保留：动态项单控件重设（作用域限自身，不影响聚合表）；
         # Row 级聚合规则必须随主题重建 → 复用 _build_row_qss()。
         self.setStyleSheet(self._build_row_qss())

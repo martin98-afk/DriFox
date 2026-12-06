@@ -273,6 +273,24 @@ class TestL1HeightCommitBatch:
         sb = h.scroll_area.verticalScrollBar()
         assert sb.value() == sb.maximum()
 
+    def test_follow_aligns_visible_card_in_same_flush(self, harness):
+        """批量落高返回时，底部可见卡的位置应已与滚动条同步。"""
+        h = harness([240, 240, 100], viewport_height=200)
+        bar = h.scroll_area.verticalScrollBar()
+        bar.setValue(bar.maximum())
+        last = h.cards[-1]
+        top = last.y() - bar.value()
+        old_maximum = bar.maximum()
+        first = h.cards[0]
+        first.heightChanged.connect(first.setFixedHeight)
+        batch = h.batch(follow_bottom=True)
+        batch.begin()
+        batch.submit(first, 277)
+        batch.flush()
+        assert bar.maximum() == old_maximum + 37
+        assert last.y() - bar.value() == top
+        assert h.container.height() - h.scroll_area.viewport().height() == bar.maximum()
+
     def test_submit_ignored_when_inactive(self, harness, qapp):
         """未 begin 时提交不生效（避免影响非 resize 期的正常路径）"""
         h = harness([100])

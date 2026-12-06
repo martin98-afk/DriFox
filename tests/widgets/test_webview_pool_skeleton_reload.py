@@ -44,6 +44,7 @@ from unittest.mock import MagicMock, patch
 
 from PySide6.QtWidgets import QApplication, QWidget
 
+from app.widgets.card_viewers import CodeWebViewer
 from app.widgets.message_card import MessageCard
 
 
@@ -64,7 +65,10 @@ class _FakePooledViewer(QWidget):
         super().__init__()
         self._is_js_ready = True
         self._light_skeleton = False
+        self._context_lost = False
         self.skeleton_reload_count = 0
+
+    reset_for_reuse = CodeWebViewer.reset_for_reuse
 
     def _load_skeleton(self):
         self.skeleton_reload_count += 1
@@ -113,7 +117,7 @@ def test_pooled_viewer_keeps_skeleton_and_clears_content():
     card._pending_content = "你好"
 
     with (
-        patch("app.widgets.message_card._qt_renderer_enabled", return_value=False),
+        patch("app.widgets.message_card._should_use_qt_renderer", return_value=False),
         patch.object(MessageCard, "_is_effectively_visible", lambda self: True),
     ):
         card.ensure_rendered()
@@ -150,7 +154,7 @@ def test_pooled_viewer_reloads_skeleton_when_missing():
     card._pending_content = "你好"
 
     with (
-        patch("app.widgets.message_card._qt_renderer_enabled", return_value=False),
+        patch("app.widgets.message_card._should_use_qt_renderer", return_value=False),
         patch.object(MessageCard, "_is_effectively_visible", lambda self: True),
     ):
         card.ensure_rendered()

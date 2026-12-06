@@ -15,6 +15,7 @@ drifox-dev/
 ├── references/
 │   ├── architecture.md            # 分层架构 + 目录速查 + 插件内核（2026-09 实勘）
 │   ├── rendering-pipeline.md      # 流式渲染 / WebView 池 / 骨架屏 / 高度与滚动锚定
+│   ├── window-debugging.md       # 真实窗口启动 / 手势 / PNG 与 MP4 / 回放与性能对照
 │   ├── perf-playbook.md           # 卡顿定位 / 崩溃诊断 / 线程与 Qt 生命周期
 │   ├── known-pitfalls.md          # 已踩坑点提炼（渲染·性能·热重载·打包·状态同步）
 │   ├── dev-ui.md                  # 通用 UI / 卡片 / 布局坑 / 主题
@@ -28,6 +29,7 @@ drifox-dev/
 ├── state/
 │   └── state.json                 # 持久化状态（运行时生成，坑点上限 50）
 └── scripts/
+    ├── record_ui.py               # 按测试窗口 HWND 录制 PNG 序列与时间轴
     ├── state_manager.py           # 状态读写（CLI + API）
     └── snapshot_project.py        # 项目快照 + GitHub issues
 ```
@@ -40,6 +42,7 @@ drifox-dev/
 | 报错 / 回归 | `diagnose` | `scenarios.md` §二 |
 | 卡 / 慢 / 内存涨 | `diagnose` + 建基线 | `perf-playbook.md` |
 | 崩溃 / 闪退 / 0xC0000005 | `diagnose` + 取 dmp | `perf-playbook.md` §四 |
+| 操作 / 截屏 / 录制 / 回放 | 从现成用例启动 | [真实窗口调试手册](references/window-debugging.md) |
 | 渲染 / 流式 / 滚动 / 空白卡 | 直读 | `rendering-pipeline.md` |
 | 加 UI / 卡片 / 主题 | 直读 | `dev-ui.md` |
 | 写插件 / 加工具 | `plugin-creator` | `dev-tools-hooks.md` |
@@ -49,8 +52,19 @@ drifox-dev/
 
 ## 快速开始
 
+从仓库根目录复现「左键拖长会话滑块」。Windows PowerShell 中运行以下命令，测试会自己启动窗口、造历史、拖动并检查落点。
+
+```powershell
+$py = '.\.venv\Scripts\python.exe'
+$env:QT_QPA_PLATFORM = 'windows'
+$env:DRIFOX_UI_RENDER_BACKEND = 'hardware'
+& $py -m pytest -q 'tests/ui/test_history_first_paint.py::test_long_history_scrollbar_drag_reaches_first_round[opening]'
+```
+
+要看用户在拖动时看到的画面，按[真实窗口调试手册](references/window-debugging.md)把同一节点交给 `scripts/record_ui.py`。要接续上次开发任务，可读取技能状态。
+
+
 ```bash
-cd D:/work/DriFox
 S=plugins/system-skills/skills/drifox-dev/scripts
 
 python $S/state_manager.py init                 # 首次

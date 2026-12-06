@@ -33,7 +33,7 @@ def svc_and_mocks(monkeypatch):
     mock_cfg = MagicMock()
 
     monkeypatch.setattr(
-        "app.gateway.auth.gitee.GiteeOAuthBackend",
+        "app.core.auth.gitee.GiteeOAuthBackend",
         lambda: mock_backend,
     )
     monkeypatch.setattr(
@@ -100,7 +100,7 @@ class TestInitialSyncOrdering:
         mock_cfg.gitee_user_owner = MagicMock(value="owner")
         mock_cfg.gitee_token_expires_at = MagicMock(value=9999999999.0)  # 有效
 
-        monkeypatch.setattr("app.gateway.auth.gitee.GiteeOAuthBackend", lambda: mock_backend)
+        monkeypatch.setattr("app.core.auth.gitee.GiteeOAuthBackend", lambda: mock_backend)
         monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: mock_cfg)
 
         # 记录 _sync_token 是否被调用（下载前刷新是本次要根治的误清绑根因）
@@ -109,9 +109,10 @@ class TestInitialSyncOrdering:
         svc._check_remote = MagicMock(return_value=True)
         svc._do_download = MagicMock(return_value=True)
         svc._refresh_and_upload_after_download = MagicMock()
-        svc._refresh_local_and_upload = MagicMock()
+        svc._refresh_for_initial_sync = MagicMock()
         svc._do_upload = MagicMock(return_value=True)
         svc._mark_dir_meta_migration = MagicMock(return_value=False)
+        svc._schedule_initial_sync_retry = MagicMock()
 
         return svc, mock_backend, mock_cfg
 
@@ -126,10 +127,10 @@ class TestInitialSyncOrdering:
         svc._prepare_read_token.assert_called()
         svc._do_download.assert_called_once()
         svc._refresh_and_upload_after_download.assert_called_once()
-        svc._refresh_local_and_upload.assert_not_called()
+        svc._refresh_for_initial_sync.assert_not_called()
 
-    def test_expired_token_local_refresh_upload(self, svc_initial):
-        """access_token 过期 + 远端有配置：无法读取 → 本地刷新使本地权威并上传（不下载覆盖）"""
+    def test_expired_token_refreshes_before_retry(self, svc_initial):
+        """access_token 过期时先刷新，后续重试完整同步"""
         svc, backend, cfg = svc_initial
         cfg.gitee_token_expires_at.value = 0.0  # 过期
 
@@ -137,7 +138,7 @@ class TestInitialSyncOrdering:
 
         svc._do_download.assert_not_called()  # 不下载（读不了）
         svc._refresh_and_upload_after_download.assert_not_called()
-        svc._refresh_local_and_upload.assert_called_once()  # 本地刷新 + 上传
+        svc._refresh_for_initial_sync.assert_called_once()  # 本地刷新 + 上传
 
     def test_remote_empty_uploads_current(self, svc_initial):
         """远端无配置：直接上传当前配置（token 有效时不刷新）"""
@@ -159,7 +160,7 @@ class TestInitialSyncOrdering:
 
         svc._do_download.assert_not_called()
         svc._do_upload.assert_not_called()
-        svc._refresh_local_and_upload.assert_not_called()
+        svc._refresh_for_initial_sync.assert_not_called()
 
     def test_network_unknown_skips_upload(self, svc_initial):
         """远端状态无法确认（网络异常）：保守跳过，不上传不下载"""
@@ -183,22 +184,22 @@ class TestTokenRevokedDetection:
 
 class TestRefreshAccessTokenErrors:
     def test_invalid_grant_marked_revoked(self, monkeypatch):
-        import app.gateway.auth.gitee as g
+        import app.core.auth.gitee as g
 
         fake_resp = MagicMock()
         fake_resp.status_code = 400
         fake_resp.json.return_value = {"error": "invalid_grant", "error_description": "bad"}
 
-        with patch("app.gateway.auth.gitee.requests.post", return_value=fake_resp):
+        with patch("app.core.auth.gitee.requests.post", return_value=fake_resp):
             data, err = g.refresh_access_token("rt", "cid", "sec")
 
         assert data is None
         assert "TOKEN_REVOKED::" in err
 
     def test_network_error_not_marked_revoked(self, monkeypatch):
-        import app.gateway.auth.gitee as g
+        import app.core.auth.gitee as g
 
-        with patch("app.gateway.auth.gitee.requests.post", side_effect=Exception("network down")):
+        with patch("app.core.auth.gitee.requests.post", side_effect=Exception("network down")):
             data, err = g.refresh_access_token("rt", "cid", "sec")
 
         assert data is None

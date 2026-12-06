@@ -82,6 +82,7 @@ class OpenAIResponsesTransport:
     """Responses API 传输器（请求组装 + SDK 流 + 事件归一）"""
 
     id = "openai_responses"
+    supports_input_capture = True
     supports_streaming = True
     display_name = "Responses API"
 
@@ -95,6 +96,7 @@ class OpenAIResponsesTransport:
         api_messages: Optional[List[Dict[str, Any]]] = None,
         client: Any = None,
         cap_max_tokens: Any = None,
+        request_observer=None,
     ) -> Any:
         """序列化 → responses.create(stream=True) → 事件流。
 
@@ -109,12 +111,14 @@ class OpenAIResponsesTransport:
             )
         caps = resolve_model_capabilities(llm_config)
         input_items, instructions = messages_to_responses_input(
-            messages, bool(caps.get("supports_vision", True))
+            messages, bool(caps.get("supports_vision", True)), flags=self._protocol_flags(llm_config)
         )
         kwargs = self.build_request_kwargs(
             llm_config, input_items, instructions, tools, auth_headers, cap_max_tokens
         )
         try:
+            if request_observer is not None:
+                request_observer(kwargs)
             response = client.responses.create(**kwargs)
         except Exception as exc:
             # 第三方网关可能不认 reasoning.summary：去掉该可选参数重发一次
@@ -123,10 +127,30 @@ class OpenAIResponsesTransport:
             reasoning = kwargs.get("reasoning") or {}
             if reasoning.get("summary") and ("summary" in lowered or "reasoning" in lowered):
                 reasoning.pop("summary", None)
+                if request_observer is not None:
+                    request_observer(kwargs)
                 response = client.responses.create(**kwargs)
             else:
                 raise
         return _EventStream(self.to_events(response), response)
+
+    @staticmethod
+    def _protocol_flags(llm_config: Dict[str, Any]) -> Any:
+        """adapter 解析出的 ProtocolFlags（reasoning 回传等协议开关）。
+
+        transport 是通用通道，不知道 provider 差异；由 ModelAdapter 单一来源判定
+        （DeepSeek 家族置 replay_reasoning_text=True）。未注册/异常时返回 None，
+        序列化器按默认 flags（全关）处理，保持旧行为。
+        """
+        try:
+            from app.plugins.registries.model_adapter_registry import ModelAdapterRegistry
+
+            adapter = ModelAdapterRegistry.get_instance().resolve(llm_config or {})
+            if adapter is not None:
+                return adapter.protocol_flags(llm_config or {})
+        except Exception:
+            pass
+        return None
 
     def build_request_kwargs(
         self,

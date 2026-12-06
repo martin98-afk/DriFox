@@ -937,10 +937,10 @@ def mark_distilled(workdir: str | Path, aid: str, date: str) -> Dict:
 # ── 写 ───────────────────────────────────────────────────
 
 
-def _atomic_write(path: Path, text: str) -> None:
+def _atomic_write(path: Path, text: str, *, newline=None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
+    tmp.write_text(text, encoding="utf-8", newline=newline)
     os.replace(tmp, path)
 
 
@@ -979,8 +979,7 @@ def append_memory_file(path: Path, text: str, section: str = "") -> Dict:
 
     section 非空时插入到对应 "## 分区" 块末尾（块不存在则在文件末尾新建该块），
     空则退化为文件末尾追加。已有内容原样保留。
-    组装新增换行一律用 \n，交由 _atomic_write 的 write_text 按 os.linesep
-    翻译，与既有文件的 CRLF 现状保持一致。
+    追加时沿用既有文件的换行符。
     返回 {ok, chars}（写后总字符）或 {ok: False, error}。
     """
     body = (text or "").strip()
@@ -988,12 +987,17 @@ def append_memory_file(path: Path, text: str, section: str = "") -> Dict:
         return {"ok": False, "error": "empty"}
     with _lock_for(path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        old = read_text(path)
+        try:
+            with path.open(encoding="utf-8", newline=None) as stream:
+                old = stream.read()
+                newline = stream.newlines
+        except FileNotFoundError:
+            old, newline = "", None
         if section:
             new = insert_into_section(old, section, body)
         else:
             new = (old.rstrip("\r\n") + "\n" + body + "\n") if old.strip() else (body + "\n")
-        _atomic_write(path, new)
+        _atomic_write(path, new, newline=newline if isinstance(newline, str) else None)
         try:
             chars = len(path.read_text(encoding="utf-8").strip())
         except Exception:

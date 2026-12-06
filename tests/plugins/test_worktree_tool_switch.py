@@ -153,3 +153,48 @@ class TestReceiverRoutesBySession:
         with pytest.raises(TypeError):
             bridge.switchRequested.emit("only-path")
         bridge.switchRequested.emit("path", "session")  # 不抛即通过
+
+class TestListCurrentWorktree:
+    """回归：worktree 建在主仓库 .worktrees/ 下，list 的前缀判定会误标主仓库。"""
+
+    def _stub_repo(self, monkeypatch, mod, main: str, wt: str):
+        info = SimpleNamespace(
+            worktrees=[
+                SimpleNamespace(path=main, branch="main", is_main=True, ahead_main=0, behind_main=0),
+                SimpleNamespace(path=wt, branch="feat-x", is_main=False, ahead_main=0, behind_main=0),
+            ]
+        )
+        monkeypatch.setattr(mod.GitWorktreeDetector, "detect_git", staticmethod(lambda p: main))
+        monkeypatch.setattr(mod.GitWorktreeDetector, "is_worktree", staticmethod(lambda p: False))
+        monkeypatch.setattr(mod.GitWorktreeDetector, "get_repo_info", staticmethod(lambda root: info))
+        monkeypatch.setattr(mod, "_merge_preview", lambda root, branch: "")
+
+    def test_current_mark_uses_longest_match(self, tools, monkeypatch, tmp_path):
+        mod, _fake = tools
+        main = str(tmp_path / "repo")
+        wt = os.path.join(main, ".worktrees", "x")
+        os.makedirs(wt)
+        self._stub_repo(monkeypatch, mod, main, wt)
+
+        ctx = {"workdir": os.path.join(wt, "sub"), "session_id": "s-1"}
+        os.makedirs(os.path.join(wt, "sub"))
+        result = mod._worktree_manage_impl(ctx, action="list")
+        assert result.success, getattr(result, "error", "")
+        lines = result.content.splitlines()
+        main_line = next(line for line in lines if line.startswith(f"- {main}"))
+        wt_line = next(line for line in lines if line.startswith(f"- {wt}"))
+        assert "当前会话" not in main_line, f"worktree 内 cwd 误标到主仓库: {main_line}"
+        assert "当前会话" in wt_line, f"worktree 未标记当前会话: {wt_line}"
+
+    def test_list_accepts_path_when_workdir_invalid(self, tools, monkeypatch, tmp_path):
+        """会话 cwd 指向已删目录时，显式 path 必须能兜底列出工作树。"""
+        mod, _fake = tools
+        main = str(tmp_path / "repo")
+        wt = os.path.join(main, ".worktrees", "x")
+        os.makedirs(wt)
+        self._stub_repo(monkeypatch, mod, main, wt)
+
+        ctx = {"workdir": str(tmp_path / "deleted-dir"), "session_id": "s-1"}
+        result = mod._worktree_manage_impl(ctx, action="list", path=main)
+        assert result.success, getattr(result, "error", "")
+        assert wt in result.content

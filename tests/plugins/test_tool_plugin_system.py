@@ -168,7 +168,7 @@ class TestSystemPluginTools:
             "todoread",
             "get_diagnostics",
             "lsp",
-            "subagent_para",
+            "subagent",
             "subagent_status",
             "team_send_message",
             "team_manage",
@@ -190,7 +190,7 @@ class TestSystemPluginTools:
         assert reg.get_danger("bash") == DANGER_DANGEROUS
         assert reg.get_danger("read") == DANGER_SAFE
         assert reg.get_danger("websearch") == DANGER_SAFE
-        assert reg.get_danger("subagent_para") == DANGER_DANGEROUS
+        assert reg.get_danger("subagent") == DANGER_DANGEROUS
         assert reg.get_danger("subagent_status") == DANGER_SAFE
 
     def test_icon_cn_name_group(self):
@@ -1710,6 +1710,36 @@ class TestWebFetchTinyFishFallback:
         assert client.post_calls == []
 
 
+    @pytest.mark.parametrize("fmt", ["html", "markdown", "text"])
+    def test_web_pages_reuse_snapshot_and_detect_changed_content(self, monkeypatch, fmt):
+        import re
+
+        mod = self._load()
+        content = "甲乙丙丁戊己"
+        client = self._make_client(
+            post_resp=self._make_resp(payload={"results": [{"text": content}]}),
+            get_resp=self._make_resp(text=content),
+        )
+        monkeypatch.setattr(mod, "_api_key", lambda ctx, name: "tf")
+        monkeypatch.setattr(mod, "_get_client", lambda: client)
+        ctx = {"session_id": "reader"}
+        args = {"url": "https://example.com", "format": fmt, "max_chars": 3}
+        first = mod._webfetch_impl(ctx, **args).content
+        assert "next_offset=3" in first and first.endswith(content[:3])
+        digest = re.search(r"snapshot=([0-9a-f]+)", first).group(1)
+        second = mod._webfetch_impl(ctx, **args, offset=3, snapshot=digest)
+        assert second.content == "[has_more=false]\n" + content[3:]
+        assert len(client.post_calls) + len(client.get_calls) == 1
+        # 模拟快照已淘汰，重新抓取的内容与上次不一致。
+        mod._pages.clear()
+        changed = self._make_client(
+            post_resp=self._make_resp(payload={"results": [{"text": "new"}]}),
+            get_resp=self._make_resp(text="new"),
+        )
+        monkeypatch.setattr(mod, "_get_client", lambda: changed)
+        assert not mod._webfetch_impl(ctx, **args, offset=3, snapshot=digest).success
+
+
 class TestSelfContained:
     """自包含验证：纯逻辑工具 impl 不依赖主程序工具模块"""
 
@@ -1887,7 +1917,11 @@ class TestSelfContained:
         reg = ToolRegistry.get_instance()
         assert reg.get_danger("team_send_message") == "safe"
         assert reg.get_danger("stage_files") == "safe"
-        assert reg.is_team_only("team_send_message")
+        # team_manage / team_send_message 设计上允许非团队窗口使用（发起组队/向成员派单），
+        # 故 team_only=False；team_task 才是仅团队成员可见的 team_only 工具。
+        assert reg.is_team_only("team_task")
+        assert not reg.is_team_only("team_send_message")
+        assert not reg.is_team_only("team_manage")
 
     def test_services_injected(self):
         """平台服务工具：services 缺失优雅降级；todo 自包含（不依赖 services）"""
@@ -2056,7 +2090,7 @@ class TestRegistryMetadata:
         load_plugin_tools()
         reg = ToolRegistry.get_instance()
         kept = reg.keep_in_content_tools()
-        assert "subagent_para" in kept
+        assert "subagent" in kept
         assert "write" in kept, "文件写入工具应常驻正文"
         assert "question" in kept, "提问工具应常驻正文"
         # 纯 metadata 语义键（interactive/subagent_task）不再隐式驱动留正文

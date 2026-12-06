@@ -211,8 +211,8 @@ def register_ui(registry) -> None:
         metadata={
             "icon_dark": str(icons_dir / "icon.svg"),
             "icon_light": str(icons_dir / "icon_light.svg"),
-            "full_card": True,     # 可被标题栏 full tab 接管（同设置卡）
             "hide_sidebar": True,  # 入口只有标题栏 tab，侧边栏不重复列出
+            # 全窗口卡判据在 container="full" 本身；full_card=True 是全仓零消费方遗留键，勿写
             # 主入口声明：框架自动派生标题栏 tab（label 缺省用卡 title）
             "primary_entry": {"kind": "titlebar", "label": "我的功能", "priority": 0},
         },
@@ -260,3 +260,25 @@ def register_ui(registry) -> None:
 
 ---
 
+## 十一、标题栏常驻 tab 配套列表
+
+参考实现：[`examples/titlebar-list/`](../examples/titlebar-list/)，会议纪要列表示例。适用于点击顶部常驻 tab 后，在左侧会话列表区域显示插件自己的列表；点击内置「对话」tab 返回对话。
+
+```python
+registry.register_titlebar_list(
+    plugin_name="meeting-notes-example",
+    tab_id="meeting-notes-example",
+    label="\u4f1a\u8bae\u7eaa\u8981",
+    widget_factory=lambda parent, context: MeetingNotesList(parent, context),
+)
+```
+
+- `widget_factory(parent, context)` 首次选中时惰性调用，必须返回 `QWidget`。
+- 宿主会缓存 widget，热重载和插件卸载时销毁旧实例。
+- context 包含 `tab_id`、`list_id`、`panel`、`main_widget`、`window_id`、`services` 和 `capabilities`。
+- 宿主隐藏「新建对话」，将账户栏上方的会话列表区域交给 widget。可实现 `set_compact(bool)` 自绘折叠窄栏，省略时宿主显示插件图标，点击展开原列表。
+- 标题、行文字和选中态使用 context 的主题色，在 `refresh_style()` 中用 `context["context_provider"]()` 读取最新值。
+- 传 `card_id` 绑定右侧详情卡片，或用 `on_click` 打开自定义页面。点击、命令及其快捷键共用页面激活入口；纯列表也有命令。创建工厂异常会记录插件名和堆栈，列表位置显示失败提示。
+- 也支持既有 `register_titlebar_tab(..., list_factory=...)` 形式，新插件建议使用意图更清晰的 `register_titlebar_list`。
+
+验证工厂仅调用一次、「对话」可回到原生列表、插件热重载会重建 widget，以及收起侧栏和工作区树模式下的显示。

@@ -11,9 +11,10 @@ import markdown
 import os
 import subprocess
 from datetime import datetime
+from functools import partial
 from typing import Any, Dict, List
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -21,16 +22,18 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 from qfluentwidgets import InfoBar, InfoBarPosition, ScrollArea
 
-from app.utils.design_tokens import Colors, current_theme, get_unified_scrollbar_style
+from app.core.infra.ui_event_bus import EV_SESSION_EXPORTED, UIEventBus
+from app.utils.app_paths import get_app_data_dir
+from app.utils.design_tokens import Colors, current_theme, font_size_css, get_unified_scrollbar_style, readable_text_on
+from app.utils.scroll_tuning import install_fast_wheel
 from app.utils.theme_manager import theme_manager
-from app.utils.utils import get_unified_font
-
-from app.utils.share_records import ensure_dirs, get_sessions_dir, insert_record
+from app.utils.utils import get_font_family_css, get_icon, get_unified_font
 
 
 # ── 导出工具函数 ──────────────────────────────────────────────────
@@ -57,7 +60,7 @@ def _content_to_plain(content: Any) -> str:
                 t = block.get("type", "")
                 if t == "text":
                     texts.append(str(block.get("text", "")))
-                elif t in ("image_url", "input_image", "image"):
+                elif t in ("image_url", "input_image", "image", "image_ref"):
                     texts.append("[图片]")
                 elif t == "reasoning":
                     texts.append(f"【思考过程】\n{block.get('content', '')}")
@@ -86,6 +89,19 @@ def _get_session_title(messages: List[Dict]) -> str:
             if text:
                 return text[:40] + ("…" if len(text) > 40 else "")
     return "对话分享"
+
+
+def _session_export_notice(record, message_count, title, fmt):
+    """固定这次导出的来源，保存对话框和后台上传都可能跨越会话切换。"""
+    return partial(
+        UIEventBus.get_instance().publish,
+        EV_SESSION_EXPORTED,
+        session_id=record.get("session_id", ""),
+        project=record.get("project", ""),
+        message_count=message_count,
+        title=title,
+        format=fmt,
+    )
 
 
 # ── Markdown 导出 ─────────────────────────────────────────────────
@@ -210,7 +226,7 @@ def _render_message_body(blocks: List[Dict]) -> str:
                 f'<div class="reasoning-body md">{_md_to_html(content)}</div>'
                 "</details>"
             )
-        elif bt in ("image_url", "input_image", "image"):
+        elif bt in ("image_url", "input_image", "image", "image_ref"):
             parts.append('<div class="image-block">🖼️ 图片内容</div>')
         elif bt == "tool_result":
             name = block.get("name", "tool")
@@ -732,8 +748,9 @@ details.reasoning summary {{ font-weight: 600; color: var(--text-muted); cursor:
 class ShareCardContent(QWidget):
     """分享卡片的内容（格式选择 + 预览 + 操作按钮），由 BaseSettingsCard 包裹"""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, header_label=None):
         super().__init__(parent)
+        self._header_label = header_label
         self._messages: List[Dict] = []
         self._record: Dict = {}
         self._selected_format = "json"
@@ -743,76 +760,92 @@ class ShareCardContent(QWidget):
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
 
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(6)
+        main_layout.setContentsMargins(4, 4, 4, 6)
+        main_layout.setSpacing(10)
+        heading = QVBoxLayout()
+        heading.setSpacing(3)
+        self._title = QLabel(self)
+        self._title.setTextFormat(Qt.PlainText)
+        self._title.setWordWrap(True)
+        self._meta = QLabel(self)
+        self._meta.setTextFormat(Qt.PlainText)
+        heading.addWidget(self._title)
+        heading.addWidget(self._meta)
+        main_layout.addLayout(heading)
 
         # ── 格式选择 ──
         self._format_btns = {}
-        fmt_layout = QHBoxLayout()
-        fmt_layout.setSpacing(4)
+        formats = QWidget(self)
+        formats.setObjectName("shareFormats")
+        fmt_layout = QHBoxLayout(formats)
+        fmt_layout.setContentsMargins(3, 3, 3, 3)
+        fmt_layout.setSpacing(2)
         Colors.refresh()
         for fmt_id, fmt_name in [
-            ("json", "📊 JSON"),
-            ("markdown", "📝 Markdown"),
-            ("html", "🌐 HTML"),
+            ("json", "JSON"),
+            ("markdown", "Markdown"),
+            ("html", "HTML"),
         ]:
             btn = QPushButton(fmt_name, self)
             btn.setCursor(Qt.PointingHandCursor)
-            btn.setFixedHeight(30)
-            btn.setFont(get_unified_font(11))
-            btn.setStyleSheet(self._btn_style(False))
+            btn.setObjectName("shareFormat")
+            btn.setCheckable(True)
+            btn.setAutoExclusive(True)
             btn.clicked.connect(lambda checked, f=fmt_id: self._select_format(f))
             self._format_btns[fmt_id] = btn
-            fmt_layout.addWidget(btn)
-        main_layout.addLayout(fmt_layout)
+            fmt_layout.addWidget(btn, 1)
+        main_layout.addWidget(formats)
 
         # ── 预览区 ──
+        self._preview_toggle = QToolButton(self)
+        self._preview_toggle.setObjectName("sharePreviewToggle")
+        self._preview_toggle.setText("文件预览")
+        self._preview_toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self._preview_toggle.setArrowType(Qt.RightArrow)
+        self._preview_toggle.setCheckable(True)
+        self._preview_toggle.setCursor(Qt.PointingHandCursor)
+        self._preview_toggle.toggled.connect(self._toggle_preview)
+        main_layout.addWidget(self._preview_toggle, 0, Qt.AlignLeft)
         self._preview_area = ScrollArea(self)
         self._preview_area.setWidgetResizable(True)
+        install_fast_wheel(self._preview_area)
         self._preview_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._preview_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self._preview_area.setFrameShape(ScrollArea.NoFrame)
-        self._preview_area.setFixedHeight(160)
-        self._preview_area.setStyleSheet(
-            f"QScrollArea {{ background: {Colors.CONTENT_BG}; border: 1px solid {Colors.BORDER}; "
-            f"border-radius: 6px; }}" + get_unified_scrollbar_style(4)
-        )
 
         self._preview_content = QLabel()
         self._preview_content.setWordWrap(True)
-        self._preview_content.setFont(get_unified_font(10))
-        self._preview_content.setStyleSheet(f"color: {Colors.TEXT_SECONDARY}; background: transparent; padding: 8px;")
+        self._preview_content.setTextFormat(Qt.PlainText)
+        self._preview_content.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self._preview_content.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self._preview_area.setWidget(self._preview_content)
         main_layout.addWidget(self._preview_area)
+        self._preview_area.hide()
 
         # ── 操作按钮 ──
         actions_layout = QHBoxLayout()
         actions_layout.setSpacing(6)
 
-        self._copy_btn = QPushButton("📋 复制内容", self)
+        self._copy_btn = QPushButton(get_icon("复制"), "复制", self)
+        self._copy_btn.setToolTip("复制导出内容")
         self._copy_btn.setCursor(Qt.PointingHandCursor)
-        self._copy_btn.setFixedHeight(34)
-        self._copy_btn.setFont(get_unified_font(11, bold=True))
-        self._copy_btn.setStyleSheet(self._btn_style(False))
         self._copy_btn.clicked.connect(self._on_copy)
 
-        self._save_btn = QPushButton("💾 保存文件", self)
+        self._save_btn = QPushButton(get_icon("save"), "保存", self)
+        self._save_btn.setToolTip("保存到文件")
         self._save_btn.setCursor(Qt.PointingHandCursor)
-        self._save_btn.setFixedHeight(34)
-        self._save_btn.setFont(get_unified_font(11, bold=True))
-        self._save_btn.setStyleSheet(self._btn_style(False))
         self._save_btn.clicked.connect(self._on_save_file)
 
-        self._upload_btn = QPushButton("🔗 生成链接", self)
+        self._upload_btn = QPushButton(get_icon("link"), "生成链接", self)
         self._upload_btn.setCursor(Qt.PointingHandCursor)
-        self._upload_btn.setFixedHeight(34)
-        self._upload_btn.setFont(get_unified_font(11, bold=True))
-        self._upload_btn.setStyleSheet(self._btn_style(False))
+        self._upload_btn.setObjectName("sharePrimary")
         self._upload_btn.clicked.connect(self._on_upload)
+        for btn in (self._copy_btn, self._save_btn, self._upload_btn):
+            btn.setIconSize(QSize(16, 16))
 
         actions_layout.addWidget(self._copy_btn)
         actions_layout.addWidget(self._save_btn)
+        actions_layout.addStretch()
         actions_layout.addWidget(self._upload_btn)
         main_layout.addLayout(actions_layout)
 
@@ -824,57 +857,94 @@ class ShareCardContent(QWidget):
         main_layout.addWidget(self._empty_label)
         self._empty_label.hide()
 
+        self.refresh_style()
         self._select_format(self._selected_format)
 
-    def _btn_style(self, selected: bool) -> str:
-        Colors.refresh()
-        if selected:
-            return (
-                f"QPushButton {{ background: {Colors.SELECTED_BG}; border: 1px solid {Colors.TAB_ACTIVE_BG}; "
-                f"border-radius: 5px; padding: 4px 10px; color: {Colors.TEXT_PRIMARY}; }}"
-            )
-        return (
-            f"QPushButton {{ background: {Colors.CONTENT_BG}; border: 1px solid {Colors.BORDER}; "
-            f"border-radius: 5px; padding: 4px 10px; color: {Colors.TEXT_PRIMARY}; }}"
-            f"QPushButton:hover {{ background: {Colors.HOVER_BG_STRONG}; border: 1px solid {Colors.TEXT_ACCENT}; }}"
-        )
-
     def refresh_style(self):
-        """主题切换时刷新按钮样式"""
         Colors.refresh()
-        for fid, btn in self._format_btns.items():
-            btn.setStyleSheet(self._btn_style(fid == self._selected_format))
-        self._copy_btn.setStyleSheet(self._btn_style(False))
-        self._save_btn.setStyleSheet(self._btn_style(False))
-        self._upload_btn.setStyleSheet(self._btn_style(False))
+        accent = Colors.TEXT_ACCENT
+        foreground = readable_text_on(accent, Colors.BUTTON_TEXT_ON_ACCENT, min_ratio=4.5)
+        self.setStyleSheet(f"""
+            QLabel, QPushButton, QToolButton {{ {get_font_family_css()} {font_size_css(13)} color: {Colors.TEXT_PRIMARY}; }}
+            QToolButton#sharePreviewToggle {{ border: none; padding: 2px; color: {Colors.TEXT_SECONDARY}; }}
+            QToolButton#sharePreviewToggle:hover {{ color: {Colors.TEXT_PRIMARY}; }}
+            QWidget#shareFormats {{ background: {Colors.HOVER_BG}; border-radius: 7px; }}
+            QPushButton {{ padding: 6px 10px; border: 1px solid {Colors.BORDER}; border-radius: 5px;
+                           background: transparent; }}
+            QPushButton:hover {{ background: {Colors.HOVER_BG}; }}
+            QPushButton#shareFormat {{ border-color: transparent; color: {Colors.TEXT_SECONDARY}; }}
+            QPushButton#shareFormat:checked {{ background: {Colors.CONTENT_BG}; color: {Colors.TEXT_PRIMARY};
+                                               border-color: {Colors.BORDER}; font-weight: 600; }}
+            QPushButton#sharePrimary {{ background: {accent}; color: {foreground}; border-color: transparent;
+                                       font-weight: 600; }}
+            QPushButton:focus {{ border-color: {Colors.BORDER_ACCENT}; }}
+        """)
+        if self._header_label is not None:
+            self._header_label.setStyleSheet(
+                f"{get_font_family_css()} {font_size_css(14)} color: {Colors.TEXT_SECONDARY}; font-weight: 500;"
+            )
+        self._title.setStyleSheet(f"{font_size_css(16)} font-weight: 600;")
+        self._meta.setStyleSheet(f"{font_size_css(12)} color: {Colors.TEXT_MUTED};")
         self._preview_area.setStyleSheet(
-            f"QScrollArea {{ background: {Colors.CONTENT_BG}; border: 1px solid {Colors.BORDER}; "
-            f"border-radius: 6px; }}" + get_unified_scrollbar_style(4)
+            f"QScrollArea {{ border: none; background: {Colors.CONTENT_BG}; }}" + get_unified_scrollbar_style(4)
         )
-        self._preview_content.setStyleSheet(f"color: {Colors.TEXT_SECONDARY}; background: transparent; padding: 8px;")
-        self._empty_label.setStyleSheet(f"color: {Colors.INPUT_PLACEHOLDER}; background: transparent; padding: 20px;")
+        self._preview_content.setStyleSheet(
+            f"color: {Colors.TEXT_SECONDARY}; background: {Colors.HOVER_BG}; border-radius: 5px; padding: 8px 12px;"
+        )
+        self._preview_area.setFixedHeight(self._preview_content.fontMetrics().height() * 4 + 20)
+
+    def _toggle_preview(self, expanded: bool):
+        self._preview_toggle.setArrowType(Qt.DownArrow if expanded else Qt.RightArrow)
+        self._preview_area.setVisible(expanded)
+        if expanded:
+            self._update_preview()
+        self._sync_card_height()
+
+    def _sync_card_height(self):
+        """预览区显隐后按新内容高度重新展开外层卡片
+
+        SystemCardFrame 没有 heightChanged 信号，CardContainer 只在窗口 resize
+        或卡片整体显隐时重算高度；预览区展开/收起只改卡片内部布局，容器高度
+        会冻结在旧值（展开时卡片底部被裁，收起时留白）。
+
+        展开必须走 QTimer(0) 延迟：QBoxLayout 给每个 item 缓存 sizeHint，
+        同步 invalidate()/activate() 都不清该缓存，直接 _schedule_expand 时
+        _do_expand 读到的仍是旧高度（实测展开停在 219、收起停在 321）。
+        LayoutRequest 先于 timer(0) 投递，事件循环处理后再展开读到新值。
+        """
+        self.updateGeometry()
+        w = self.parentWidget()
+        while w is not None:
+            lay = w.layout()
+            if lay is not None:
+                lay.invalidate()
+            if hasattr(w, "_schedule_expand"):
+                QTimer.singleShot(0, w._schedule_expand)
+                return
+            w = w.parentWidget()
 
     def _select_format(self, fmt_id: str):
         self._selected_format = fmt_id
-        for fid, btn in self._format_btns.items():
-            btn.setStyleSheet(self._btn_style(fid == fmt_id))
+        self._format_btns[fmt_id].setChecked(True)
 
         # HTML 走 EdgeOne 在线渲染，按钮语义与其它格式不同
-        self._upload_btn.setText("🌐 发布网页" if fmt_id == "html" else "🔗 生成链接")
+        if self._upload_btn.isEnabled():
+            self._upload_btn.setIcon(get_icon("websearch" if fmt_id == "html" else "link"))
+            self._upload_btn.setText("发布网页" if fmt_id == "html" else "生成链接")
 
+        self._empty_label.setVisible(not self._messages)
+        if self._preview_toggle.isChecked():
+            self._update_preview()
+
+    def _update_preview(self):
         if not self._messages:
-            self._preview_content.setText("")
-            self._empty_label.show()
+            self._preview_content.clear()
             return
-        self._empty_label.hide()
-
+        fmt_id = self._selected_format
         try:
             if fmt_id == "html":
-                self._preview_content.setText(
-                    f"🌐 HTML 文档　·　{len(self._messages)} 条消息\n"
-                    f"标题：{self._record.get('title') or _get_session_title(self._messages)}\n"
-                    f"已套用当前主题卡片样式，复制/保存后在浏览器查看完整效果。"
-                )
+                message = next((m for m in self._messages if m.get("role") == "user"), self._messages[0])
+                self._preview_content.setText(_message_snippet(message, limit=200))
             else:
                 text = self._get_export_text(fmt_id)
                 self._preview_content.setText(text[:400] + ("…" if len(text) > 400 else ""))
@@ -894,6 +964,9 @@ class ShareCardContent(QWidget):
     def set_messages(self, record: Dict, title: str = ""):
         self._record = record or {}
         self._messages = self._record.get("messages", []) or []
+        self._title.setText(self._record.get("title") or title or _get_session_title(self._messages))
+        project = self._record.get("project") or ""
+        self._meta.setText("  ·  ".join(filter(None, (project, f"{len(self._messages)} 条消息"))))
         self._select_format(self._selected_format)
 
     def _on_copy(self):
@@ -921,9 +994,10 @@ class ShareCardContent(QWidget):
         ext = ".md" if fmt == "markdown" else f".{fmt}"
         title = (self._record.get("title") or _get_session_title(self._messages) or "对话分享").strip()
         safe_title = "".join(c for c in title if c not in r'<>:"/\|?*').rstrip(". ") or "对话分享"
-        shared_dir = get_sessions_dir()
-        ensure_dirs()
+        shared_dir = get_app_data_dir() / "share" / "sessions"
+        shared_dir.mkdir(parents=True, exist_ok=True)
         default_path = str(shared_dir / f"{safe_title}_{datetime.now().strftime('%Y%m%d_%H%M%S')}{ext}")
+        notify = _session_export_notice(self._record, len(self._messages), title, fmt)
         path, _ = QFileDialog.getSaveFileName(self, "保存文件", default_path, filter_str)
         if not path:
             return
@@ -931,19 +1005,7 @@ class ShareCardContent(QWidget):
             with open(path, "w", encoding="utf-8") as f:
                 f.write(text)
             self._show_info(f"已保存到 {path}", "success")
-            # ── 写入分享记录 ──
-            fmt_name = {"markdown": "md", "json": "json", "html": "html"}.get(fmt, fmt)
-            insert_record(
-                type_="session",
-                title=self._record.get("title") or _get_session_title(self._messages) or "对话分享",
-                format_=fmt_name,
-                file_path=path,
-                ref_id=self._record.get("session_id", ""),
-                extra_info={
-                    "msg_count": len(self._messages),
-                    "project": self._record.get("project", ""),
-                },
-            )
+            notify(path=path, url="")
             # ── 自动打开文件夹并选中文件 ──
             try:
                 if os.name == "nt":
@@ -973,11 +1035,11 @@ class ShareCardContent(QWidget):
 
         # 自动保存到 ~/.drifox6/share/sessions/
         try:
-            ensure_dirs()
+            shared_dir = get_app_data_dir() / "share" / "sessions"
+            shared_dir.mkdir(parents=True, exist_ok=True)
         except Exception as e:
             self._show_info(f"创建分享目录失败: {e}", "error")
             return
-        shared_dir = get_sessions_dir()
 
         title = (self._record.get("title") or _get_session_title(self._messages) or "对话分享").strip()
         safe_title = "".join(c for c in title if c not in r'<>:"/\|?*').rstrip(". ") or "对话分享"
@@ -990,139 +1052,43 @@ class ShareCardContent(QWidget):
             self._show_info(f"保存分享文件失败: {e}", "error")
             return
 
-        # HTML 走 EdgeOne 匿名部署（Gitee raw 对 HTML 返回 text/plain，浏览器只显示源码）
-        if fmt == "html":
-            self._on_deploy_html(text, save_path, title)
-            return
-
+        notify = _session_export_notice(self._record, len(self._messages), title, fmt)
+        html = fmt == "html"
         try:
-            from app.gateway.utils.gitee_uploader import GiteeUploader
+            if html:
+                worker = _EdgeOneDeployThread(text, title)
+            else:
+                from app.core.net.gitee_uploader import GiteeUploader
 
-            uploader = GiteeUploader.get_instance()
-            if not uploader.is_configured():
-                self._show_info("Gitee 未配置（缺少 token/owner/repo）", "warning")
-                # 已保存到本地，写入记录
-                fmt_name = {"markdown": "md", "json": "json", "html": "html"}.get(fmt, fmt)
-                insert_record(
-                    type_="session",
-                    title=title,
-                    format_=fmt_name,
-                    file_path=str(save_path),
-                    ref_id=self._record.get("session_id", ""),
-                    extra_info={
-                        "msg_count": len(self._messages),
-                        "project": self._record.get("project", ""),
-                    },
-                )
-                return
-            # ── M3：异步上传，避免点击"生成链接"后 UI 冻结（后台线程）──
+                uploader = GiteeUploader.get_instance()
+                if not uploader.is_configured():
+                    notify(path=str(save_path), url="")
+                    self._show_info("Gitee 未配置（缺少 token/owner/repo）", "warning")
+                    return
+                worker = _ShareUploadThread(uploader, str(save_path))
+
             self._upload_btn.setEnabled(False)
-            self._upload_btn.setText("⏳ 上传中…")
-            self._pending_upload_path = save_path
-            self._pending_title = title
-            self._pending_fmt = fmt
-            try:
-                self._upload_thread = _ShareUploadThread(uploader, str(save_path))
-                self._upload_thread.finished_signal.connect(self._on_upload_finished)
-                self._upload_thread.finished.connect(self._upload_thread.deleteLater)
-                self._upload_thread.start()
-            except Exception as e:
-                self._upload_btn.setEnabled(True)
-                self._upload_btn.setText("🔗 生成链接")
-                self._show_info(f"上传启动失败: {e}（文件已保存到本地）", "warning")
+            self._upload_btn.setIcon(get_icon("执行中"))
+            self._upload_btn.setText("发布中…" if html else "上传中…")
+            self._upload_thread = worker
+            worker.finished_signal.connect(partial(self._on_upload_finished, notify, save_path, html))
+            worker.finished.connect(worker.deleteLater)
+            worker.start()
         except Exception as e:
-            self._upload_btn.setEnabled(True)
-            self._upload_btn.setText("🔗 生成链接")
-            self._show_info(f"上传异常: {e}（文件已保存到本地）", "warning")
+            self._on_upload_finished(notify, save_path, html, ("", str(e)))
 
-    def _on_deploy_html(self, html_text: str, save_path, title: str):
-        """把 HTML 部署到 EdgeOne 匿名站点（后台线程，链 30 分钟内有效）"""
-        self._upload_btn.setEnabled(False)
-        self._upload_btn.setText("⏳ 发布中…")
-        self._pending_upload_path = save_path
-        self._pending_title = title
-        self._pending_fmt = "html"
-        try:
-            self._deploy_thread = _EdgeOneDeployThread(html_text, title)
-            self._deploy_thread.finished_signal.connect(self._on_deploy_finished)
-            self._deploy_thread.finished.connect(self._deploy_thread.deleteLater)
-            self._deploy_thread.start()
-        except Exception as e:
-            self._upload_btn.setEnabled(True)
-            self._upload_btn.setText("🌐 发布网页")
-            self._show_info(f"发布启动失败: {e}（文件已保存到本地）", "warning")
-
-    def _on_deploy_finished(self, result):
+    def _on_upload_finished(self, notify, save_path, html, result):
         url, err = result
-        save_path = self._pending_upload_path
-        title = self._pending_title
+        notify(path=str(save_path), url="" if err else url)
         self._upload_btn.setEnabled(True)
-        self._upload_btn.setText("🌐 发布网页")
+        self._select_format(self._selected_format)
         if err:
-            self._show_info(f"发布失败: {err}（文件已保存到本地）", "warning")
-            insert_record(
-                type_="session",
-                title=title,
-                format_="html",
-                file_path=str(save_path),
-                ref_id=self._record.get("session_id", ""),
-                extra_info={
-                    "msg_count": len(self._messages),
-                    "project": self._record.get("project", ""),
-                },
-            )
+            action = "发布" if html else "上传"
+            self._show_info(f"{action}失败: {err}（文件已保存到本地）", "warning")
             return
         QApplication.clipboard().setText(url)
-        self._show_info(f"链接已复制到剪贴板（30 分钟内有效）\n本地备份: {save_path.name}", "success")
-        insert_record(
-            type_="session",
-            title=title,
-            format_="html",
-            file_path=str(save_path),
-            upload_url=url,
-            ref_id=self._record.get("session_id", ""),
-            extra_info={
-                "msg_count": len(self._messages),
-                "project": self._record.get("project", ""),
-            },
-        )
-
-    def _on_upload_finished(self, result):
-        url, err = result
-        save_path = self._pending_upload_path
-        title = self._pending_title
-        fmt = self._pending_fmt
-        fmt_name = {"markdown": "md", "json": "json", "html": "html"}.get(fmt, fmt)
-        self._upload_btn.setEnabled(True)
-        self._upload_btn.setText("🔗 生成链接")
-        if err:
-            self._show_info(f"上传失败: {err}（文件已保存到本地）", "warning")
-            insert_record(
-                type_="session",
-                title=title,
-                format_=fmt_name,
-                file_path=str(save_path),
-                ref_id=self._record.get("session_id", ""),
-                extra_info={
-                    "msg_count": len(self._messages),
-                    "project": self._record.get("project", ""),
-                },
-            )
-            return
-        QApplication.clipboard().setText(url)
-        self._show_info(f"链接已复制到剪贴板\n本地备份: {save_path.name}", "success")
-        insert_record(
-            type_="session",
-            title=title,
-            format_=fmt_name,
-            file_path=str(save_path),
-            upload_url=url,
-            ref_id=self._record.get("session_id", ""),
-            extra_info={
-                "msg_count": len(self._messages),
-                "project": self._record.get("project", ""),
-            },
-        )
+        expiry = "（30 分钟内有效）" if html else ""
+        self._show_info(f"链接已复制到剪贴板{expiry}\n本地备份: {save_path.name}", "success")
 
     def _show_info(self, message: str, level: str = "info"):
         from app.widgets.tab_manager_window import TabManagerWindow
@@ -1181,7 +1147,7 @@ class _EdgeOneDeployThread(QThread):
 
     def run(self):
         try:
-            from app.gateway.utils.edgeone_deployer import EdgeOneDeployer
+            from app.core.net.edgeone_deployer import EdgeOneDeployer
 
             self._result = EdgeOneDeployer.get_instance().deploy_html(self._html_text, self._title)
         except Exception as e:

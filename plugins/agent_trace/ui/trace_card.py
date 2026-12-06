@@ -44,11 +44,23 @@ from typing import Any, Dict, List, Optional, Tuple
 from loguru import logger
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter
-from PySide6.QtGui import QShortcut
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton, QSplitter, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSplitter,
+    QVBoxLayout,
+    QWidget,
+)
+from PySide6.QtGui import (
+    QShortcut,
+)
 from qfluentwidgets import SearchLineEdit
 
 from .detail_panel import DetailPanel
+from .request_inspector import RequestInspector
 from .timeline_panel import MODE_DURATION, MODE_EQUAL, MODE_TOKEN, TimelinePanel
 from .trace_collector import TraceCollector, TraceCollectorHub
 from .trace_models import (
@@ -61,9 +73,10 @@ from .trace_models import (
     with_alpha,
 )
 from .turn_list_widget import TurnListWidget
+
 from app.plugins.sdk import tool_registry_api
 
-TOP_BAR_H = 46
+TOP_BAR_H = 54
 BOTTOM_BAR_H = 30
 
 # 卡片窄于此值时隐藏底部汇总栏：统计文本自然宽 ~300px，再窄只会挤压列表/详情
@@ -72,9 +85,6 @@ _FOOTER_HIDE_BELOW = 420
 _PLUGIN_NAME = "agent_trace"
 
 # 类型过滤 chips 已下放到 TurnListWidget（时间线下方、列表上方），顶栏不再承载
-
-# tools schema 拉取节流（秒）— 每次都拉会把 AgentManager 拉起来，卡 UI
-_SCHEMA_TTL = 60.0
 
 
 def _caps(cap_id):
@@ -97,13 +107,11 @@ def _tool_api(kind: str = "read"):
 # 慢」）；每次重建还附带一次长会话全量投影（watchdog 542ms 阻塞来源之一）。
 # 共享 hub 让 collector 跨 widget 生命周期常驻：重建卡片只换绑信号，数据与
 # 计时连续。已关闭窗口的 collector 由 cleanup_closed 在切换时回收。
-_SHARED_HUB: Optional[TraceCollectorHub] = None
-
 def _shared_hub() -> TraceCollectorHub:
-    global _SHARED_HUB
-    if _SHARED_HUB is None:
-        _SHARED_HUB = TraceCollectorHub()
-    return _SHARED_HUB
+    from . import _footer_hub
+
+    return _footer_hub(TraceCollectorHub)
+
 
 class _StatusDot(QWidget):
     """状态指示点：绿=空闲/完成，金=有 in-flight，红=最近有失败。"""
@@ -160,7 +168,6 @@ class TraceCardWidget(QWidget):
         self._context_limit: int = 0
         self._pal = ThemePalette()
         self._fs = 13
-        self._schema_ts = 0.0
         self._aux_dirty = False  # 有 O(N) 辅助刷新待补（见 _flush_aux_refresh）
         # (widget, 原最小宽)：卡片可见期间临时放开的宿主对话区下限（_relax_chat_min_width）
         self._chat_min_saved: Optional[Tuple[QWidget, int]] = None
@@ -171,15 +178,32 @@ class TraceCardWidget(QWidget):
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
+        self.setObjectName("traceWorkbench")
+        self.setAttribute(Qt.WA_StyledBackground)
+        outer.setContentsMargins(16, 8, 16, 6)
+        outer.setSpacing(10)
 
         # ① 工具条（独占一行）
         outer.addWidget(self._build_top_bar())
 
         # ② 时间线（独占一行，全宽）
-        self._timeline = TimelinePanel(self)
-        outer.addWidget(self._timeline)
+        self._timeline_frame = QFrame(self)
+        self._timeline_frame.setObjectName("traceSurface")
+        tl = QVBoxLayout(self._timeline_frame)
+        tl.setContentsMargins(16, 9, 16, 3)
+        tl.setSpacing(5)
+        ruler = QHBoxLayout()
+        ruler.setContentsMargins(0, 0, 0, 0)
+        heading = QLabel("调用时间线", self._timeline_frame)
+        heading.setObjectName("traceSectionTitle")
+        ruler.addWidget(heading)
+        ruler.addStretch()
+        for btn in (self._duration_btn, self._token_btn):
+            ruler.addWidget(btn)
+        tl.addLayout(ruler)
+        self._timeline = TimelinePanel(self._timeline_frame)
+        tl.addWidget(self._timeline)
+        outer.addWidget(self._timeline_frame)
 
         # ③ 列表 + 详情（同一行）
         splitter = QSplitter(Qt.Horizontal, self)
@@ -196,8 +220,10 @@ class TraceCardWidget(QWidget):
         splitter.setStretchFactor(1, 2)
         # 默认给列表更多宽度（详情一展开就吃掉 37% 宽会让 Name 列被压得很窄），
         # 要看详情再往左拖
-        splitter.setSizes([1080, 320])
+        splitter.setSizes([650, 450])
         outer.addWidget(splitter, 1)
+        self._input_view = None
+        self._body_layout = outer
         self._splitter = splitter
         self._detail_sizes: Optional[List[int]] = None  # 详情收起前的宽度（展开时恢复）
         self._detail.hide()  # 初始无选中 → 详情收起，点选条目再展开
@@ -215,61 +241,92 @@ class TraceCardWidget(QWidget):
         self._turn_list.cleared.connect(self._on_detail_dismissed)
         self._turn_list.turnFilterChanged.connect(self._on_turn_filter_changed)
         self._turn_list.branchRequested.connect(self._on_branch_requested)
+        self._detail.toolsRequested.connect(self._refresh_tools)
         self._detail.dismissRequested.connect(self._on_detail_dismissed)
         self._detail.turnFilterRequested.connect(self._turn_list.set_turn_filter)
         self._search_box.textChanged.connect(self._turn_list.set_search)
         self._search_box.returnPressed.connect(self._on_search_enter)
         # Ctrl+F 聚焦搜索（装在整个卡片上：焦点在列表/详情时都能一键跳过来）
-        for w in (self, self._turn_list, self._detail, self._timeline):
-            act = QShortcut(QKeySequence.Find, w)
-            act.setContext(Qt.WidgetWithChildrenShortcut)
-            act.activated.connect(self._focus_search)
+        act = QShortcut(QKeySequence.Find, self)
+        act.setContext(Qt.WidgetWithChildrenShortcut)
+        act.activated.connect(self._focus_search)
 
     def _build_top_bar(self) -> QWidget:
         bar = QFrame(self)
         bar.setFixedHeight(TOP_BAR_H)
         bar.setObjectName("agentTraceTopBar")
         layout = QHBoxLayout(bar)
-        layout.setContentsMargins(14, 0, 12, 0)
-        layout.setSpacing(8)
-
-        # 顶栏只放状态 + 操作；类型过滤 chips 挪到「时间线下方、列表上方」，
-        # 否则一行塞 11 个控件在窄窗口下会互相挤压。
-        self._dot = _StatusDot(bar)
-        layout.addWidget(self._dot, 0, Qt.AlignVCenter)
-        self._status_label = QLabel("记录中", bar)
-        layout.addWidget(self._status_label)
-
+        layout.setContentsMargins(2, 0, 2, 0)
+        layout.setSpacing(12)
+        self._heading = QLabel("消息检查器", bar)
+        self._heading.setObjectName("traceHeading")
+        layout.addWidget(self._heading)
+        switch = QFrame(bar)
+        switch.setObjectName("traceViewSwitch")
+        nav = QHBoxLayout(switch)
+        nav.setContentsMargins(3, 3, 3, 3)
+        nav.setSpacing(2)
+        self._views = QButtonGroup(switch)
+        self._views.setExclusive(True)
+        self._list_btn = QPushButton("消息轨迹", switch)
+        self._input_btn = QPushButton("最近模型输入", switch)
+        for btn in (self._list_btn, self._input_btn):
+            btn.setCheckable(True)
+            btn.setFixedHeight(28)
+            btn.setCursor(Qt.PointingHandCursor)
+            self._views.addButton(btn)
+            nav.addWidget(btn)
+        self._list_btn.setChecked(True)
+        self._input_btn.setToolTip("检查本会话最近一次采集到的模型请求")
+        self._input_btn.toggled.connect(self._toggle_input)
+        switch.setFixedHeight(36)
+        layout.addWidget(switch, 0, Qt.AlignVCenter)
         layout.addStretch(1)
 
         # 宽度模式三态（互斥）：等宽（默认）/ Duration（时间比例）/ Token（token 占比）
         # ⚠️ 三者互斥：两个都开会让宽度语义无定义，互斥靠 _on_mode_toggled 取消另一个。
-        self._duration_btn = QPushButton("Duration", bar)
+        self._duration_btn = QPushButton("按耗时", bar)
         self._duration_btn.setCheckable(True)
         self._duration_btn.setChecked(False)
         self._duration_btn.setFixedHeight(26)
         self._duration_btn.setCursor(Qt.PointingHandCursor)
         self._duration_btn.setToolTip("开：条带宽度按真实时间比例（与 Token 互斥）；关：等宽铺满")
         self._duration_btn.toggled.connect(self._on_mode_toggled)
-        layout.addWidget(self._duration_btn)
 
-        self._token_btn = QPushButton("Token", bar)
+        self._token_btn = QPushButton("按 Token", bar)
         self._token_btn.setCheckable(True)
         self._token_btn.setChecked(False)
         self._token_btn.setFixedHeight(26)
         self._token_btn.setCursor(Qt.PointingHandCursor)
         self._token_btn.setToolTip("开：条带宽度按 token 占比（与 Duration 互斥）；关：等宽铺满")
         self._token_btn.toggled.connect(self._on_mode_toggled)
-        layout.addWidget(self._token_btn)
 
         self._search_box = SearchLineEdit(bar)
         self._search_box.setPlaceholderText("搜索内容 / 工具名…")
         # 宽度封顶 220，不设下限（QLayout 链上 min 0 压不住 hint，交给外层裁剪）
         self._search_box.setMaximumWidth(220)
-        self._search_box.setFixedHeight(28)
+        self._search_box.setFixedHeight(32)
         self._search_box.setClearButtonEnabled(True)
         layout.addWidget(self._search_box)
         return bar
+
+    def _toggle_input(self, checked: bool) -> None:
+        if checked and self._input_view is None:
+            self._input_view = RequestInspector(self)
+            self._input_view.set_palette(self._pal)
+            self._body_layout.insertWidget(self._body_layout.indexOf(self._splitter) + 1, self._input_view, 1)
+        for widget in (self._timeline_frame, self._splitter, self._search_box):
+            widget.setVisible(not checked)
+        if self._input_view is not None:
+            self._input_view.setVisible(checked)
+            self._refresh_input()
+
+    def _refresh_input(self) -> None:
+        if self._input_view is None:
+            return
+        sample = self._collector.latest_input if self._collector else None
+        source_key = (self._active_wid, self._collector._active_session_id) if self._collector else None
+        self._input_view.set_sample(sample if self._input_btn.isChecked() else None, source_key)
 
     def _build_bottom_bar(self) -> QWidget:
         bar = QFrame(self)
@@ -278,6 +335,12 @@ class TraceCardWidget(QWidget):
         layout = QHBoxLayout(bar)
         layout.setContentsMargins(14, 0, 14, 0)
         layout.setSpacing(0)
+        self._dot = _StatusDot(bar)
+        self._status_label = QLabel("已就绪", bar)
+        layout.addWidget(self._dot)
+        layout.addSpacing(5)
+        layout.addWidget(self._status_label)
+        layout.addSpacing(18)
         self._stats_turns = QLabel("0 条", bar)
         self._stats_time = QLabel("LLM - · 工具 -", bar)
         self._stats_ctx = QLabel("上下文 -", bar)
@@ -296,6 +359,7 @@ class TraceCardWidget(QWidget):
         self._stats_errors.hide()
         self._stats_errors.mousePressEvent = self._on_stats_errors_clicked  # type: ignore[method-assign]
         layout.addWidget(self._stats_errors)
+        layout.addSpacing(12)
         layout.addWidget(self._stats_total)
         self._bottom_bar = bar
         return bar
@@ -331,7 +395,7 @@ class TraceCardWidget(QWidget):
         if main_widget is not None:
             self._switch_collector(main_widget)
         else:
-            self._pull_records()
+            self._pull_records(keep_selection=False)
 
     def _subscribe_events(self) -> None:
         """订阅 EV_TAB_SWITCHED（幂等；weakref 防悬挂回调引用已销毁卡片）。"""
@@ -383,6 +447,9 @@ class TraceCardWidget(QWidget):
         bar = getattr(self, "_bottom_bar", None)
         if bar is not None:
             bar.setVisible(self.width() >= _FOOTER_HIDE_BELOW)
+            self._splitter.setOrientation(Qt.Vertical if self.width() < 760 else Qt.Horizontal)
+            self._heading.setVisible(self.width() >= 520)
+            self._stats_total.setVisible(self.width() >= 760)
 
     # ──────────────── 宿主对话区宽度联动 ────────────────
 
@@ -456,12 +523,18 @@ class TraceCardWidget(QWidget):
         self._fs = max(10, int(self._ctx.get("font_size") or 13))
         self._pal = ThemePalette.from_theme(colors, is_dark, font_px=self._fs)
         # ⚠️ UI 字体一律取 ctx.font_family（系统字体），只有代码区用 mono_family
-        self._pal.font_family = self._ctx.get("font_family") or self._pal.font_family
+        # 检查器使用平台界面字体，正文阅读字体可能是楷体或衬线体。
+        import sys
+        from PySide6.QtGui import QFontDatabase
+
+        self._pal.font_family = "Microsoft YaHei UI" if sys.platform == "win32" else QFontDatabase.systemFont(QFontDatabase.GeneralFont).family()
 
         self._timeline.set_palette(self._pal)
         self._turn_list.set_palette(self._pal)
         self._detail.set_palette(self._pal)
         self._dot.set_palette(self._pal)
+        if self._input_view is not None:
+            self._input_view.set_palette(self._pal)
         self._style_bars()
 
         f = QFont(self._pal.font_family)
@@ -475,26 +548,23 @@ class TraceCardWidget(QWidget):
         pal = self._pal
         fs = self._fs
         small = max(10, fs - 2)
-        top = self.findChild(QFrame, "agentTraceTopBar")
-        if top is not None:
-            top.setStyleSheet(
-                f"QFrame#agentTraceTopBar {{ background: transparent;"
-                f" border-bottom: 1px solid {pal.q('border')}; }}"
-                f"QFrame#agentTraceTopBar QPushButton {{"
-                f"  background: transparent; color: {pal.q('text_secondary')};"
-                f"  border: 1px solid transparent; border-radius: 5px; padding: 0 10px;"
-                f"  font-family: '{pal.font_family}'; font-size: {max(10, fs - 1)}px; }}"
-                f"QFrame#agentTraceTopBar QPushButton:hover {{ background: {pal.q('line', 22)}; }}"
-                f"QFrame#agentTraceTopBar QPushButton:checked {{"
-                f"  color: {pal.q('accent')}; border: 1px solid {pal.q('accent')};"
-                f"  background: {pal.q('accent', 26)}; }}"
-                f"QFrame#agentTraceTopSep {{ background: {pal.q('border')}; }}"
-            )
-        self._status_label.setStyleSheet(
-            f"color: {pal.q('text_muted')}; font-family: '{pal.font_family}'; font-size: {small}px;"
+        canvas = "#0e141c" if pal.is_dark else "#f1f4f8"
+        surface = pal.card_bg.name()
+        self.setStyleSheet(
+            f"#traceWorkbench {{background: {canvas};}} QWidget {{font-family: '{pal.font_family}';}}"
+            f"QFrame#traceSurface, QWidget#traceList, QWidget#traceDetails {{background: {surface}; "
+            f"border: 1px solid {pal.q('line', 25)}; border-radius: 10px;}}"
+            f"QLabel#traceHeading {{color: {pal.q('text')}; font-size: {fs + 7}px; font-weight: 650;}}"
+            f"QLabel#traceSectionTitle {{color: {pal.q('text')}; font-size: {fs + 1}px; font-weight: 600;}}"
+            f"QFrame#traceViewSwitch {{background: {surface}; border: 1px solid {pal.q('line', 28)}; border-radius: 9px;}}"
+            f"QFrame#traceViewSwitch QPushButton, QFrame#traceSurface QPushButton {{color: {pal.q('text_muted')}; "
+            f"border: none; border-radius: 6px; padding: 0 10px; font-size: {fs - 1}px;}}"
+            f"QFrame#traceViewSwitch QPushButton:checked, QFrame#traceSurface QPushButton:checked {{"
+            f"background: {pal.q('accent', 35)}; color: {pal.q('text')}; font-weight: 600;}}"
+            f"QFrame#traceViewSwitch QPushButton:hover, QFrame#traceSurface QPushButton:hover {{background: {pal.q('line', 18)};}}"
         )
         self._search_box.setStyleSheet(
-            f"SearchLineEdit {{ background: {pal.q('line', 14)}; border: 1px solid {pal.q('border')};"
+            f"SearchLineEdit {{ background: {surface}; border: 1px solid {pal.q('line', 30)};"
             f"  border-radius: 5px; color: {pal.q('text')};"
             f"  font-family: '{pal.font_family}'; font-size: {max(10, fs - 1)}px; }}"
         )
@@ -553,7 +623,7 @@ class TraceCardWidget(QWidget):
             # 都不发**。而 _active_sid 此刻已更新为新值 → 心跳判据变假 →
             # UI 永久停在上一个会话（用户报「轨迹面板整个不对」，实测卡片
             # 停在刚新建的空会话上：2 条 0 轮、SYSTEM 显示无提示词）。
-            self._pull_records()
+            self._pull_records(keep_selection=False)
             return
 
         self._unbind_collector_signals()
@@ -569,17 +639,17 @@ class TraceCardWidget(QWidget):
             except Exception as e:  # noqa: BLE001 — 同上，退化重试
                 logger.warning(f"[agent_trace] 切换 collector 后重投影失败（等心跳重试）: {e}")
                 self._active_sid = ""
-                self._pull_records()
+                self._pull_records(keep_selection=False)
                 return
             self._active_sid = sid
             self._bind_collector_signals(self._collector)
             self._bind_backend_stats_signals(main_widget)
-            self._pull_records()
+            self._pull_records(keep_selection=False)
             self._hub.cleanup_closed(self._active_window_ids())
         else:
             # backend 未就绪：清空展示，等下次 show/tab 切换重试
             self._active_sid = ""
-            self._pull_records()
+            self._pull_records(keep_selection=False)
 
     @staticmethod
     def _session_id_of(main_widget: Any) -> str:
@@ -608,6 +678,8 @@ class TraceCardWidget(QWidget):
         c.recordsAppended.connect(self._on_records_appended)
         c.recordsUpdated.connect(self._on_records_updated)
         c.tailChanged.connect(self._on_tail_changed)
+        c.inputCaptured.connect(self._refresh_input)
+        c.previewChanged.connect(self._on_preview_changed)
 
     def _unbind_collector_signals(self) -> None:
         if self._collector is None:
@@ -617,6 +689,8 @@ class TraceCardWidget(QWidget):
             ("recordsAppended", self._on_records_appended),
             ("recordsUpdated", self._on_records_updated),
             ("tailChanged", self._on_tail_changed),
+            ("inputCaptured", self._refresh_input),
+            ("previewChanged", self._on_preview_changed),
         ):
             try:
                 getattr(self._collector, sig).disconnect(slot)
@@ -681,8 +755,22 @@ class TraceCardWidget(QWidget):
             return []
         return self._collector.records
 
-    def _pull_records(self) -> None:
-        """全量推送（首次显示 / reset / 切换标签页）。"""
+    def _pull_records(self, keep_selection: bool = True) -> None:
+        """全量推送（首次显示 / reset / 切换标签页）。
+
+        ``keep_selection=True``（默认）时按**记录身份**保住当前详情：
+        ``recordsReset`` 大多来自上下文压缩 / hook 注入改写头部，用户正在读
+        的条目没变，没有理由把详情面板关掉（旧实现不分青红皂白 ``_hide_detail``
+        导致「看着详情跑着跑着面板自动消失」）。会话真的切了就传 False。
+        """
+        # 身份必须在任何重建之前取：clear_time_range / set_records 都会重建
+        # items，旧索引那时的含义已经变了。
+        self._refresh_input()
+        ident = self._turn_list.selected_identity() if keep_selection else None
+        # 旧索引在新投影里可能指向另一条记录 → 先摘掉选中，重建后按身份恢复
+        # （否则 _restore_selection 会把「A 的索引」当成「A」重选到 B 上）。
+        self._turn_list.clear_selection()
+
         # 全量重置（切会话 / 切标签页 / 清除）时丢掉时间选区：旧区间在新会话里没意义。
         # 两处都直接设空值、不 emit，避免互相回环。
         # ⚠️ 必须在 set_records **之前**清：否则列表先按旧选区过滤建一遍、
@@ -694,16 +782,18 @@ class TraceCardWidget(QWidget):
         stable = self._stable()
         self._timeline.set_records(vis)
         self._turn_list.set_records(stable)
+        self._turn_list.set_tail(vis[len(stable):])
         self._sync_bounds(vis)
-        # ⚠️ 先 clear 再 set_records：clear() 会把 _records 清空并回到 idle 态，
-        # 反过来写等于把刚推入的数据抹掉（详情面板恒显示"未选中条目"）。
         # 详情用 vis（含 tail）：列表 idx 是 stable = vis 的前缀，直接对齐。
-        self._detail.clear()
+        # ⚠️ clear() 会把 _current_idx 抹掉并回到 idle 态，只能在确认要收起时调；
+        # 保留场景直接 set_records + 重选，否则用户会看到面板闪一下"未选中条目"。
         self._detail.set_records(vis)
-        self._hide_detail()  # 全量重置后回到无选中态 → 详情收起
+        idx = self._turn_list.index_of_identity(ident)
+        # 记录不在新投影里（真被压缩掉 / 截断掉）或被当前筛选挡住 → 才收起
+        if idx is None or not self._turn_list.select_record(idx):
+            self._detail.clear()
+            self._hide_detail()  # 全量重置后回到无选中态 → 详情收起
         self._refresh_stats(vis)
-        self._maybe_refresh_schema(force=self._schema_ts <= 0)
-        self._refresh_system_sections()
 
     def _on_records_reset(self) -> None:
         self._pull_records()
@@ -711,21 +801,25 @@ class TraceCardWidget(QWidget):
     def _on_records_appended(self, start: int, count: int) -> None:
         # ⚠️ start/count 是 stable（纯落盘）空间 → 切片也必须用 stable：
         # vis[start:start+count] 会把 tail 头几条错当增量行插进主列表。
-        self._turn_list.append_records(self._stable()[start : start + count])
+        self._turn_list.append_records(self._collector.record_slice(start, count))
         self._schedule_aux_refresh()
 
     def _on_records_updated(self, start: int, count: int) -> None:
-        self._turn_list.update_records(start, count)
-        # 选中行被回填 → 同步详情（单条 O(1)，留同步；O(N) 部分走防抖）
-        sel = self._turn_list.selected_record_idx
-        if sel is not None and start <= sel < start + count:
-            self._detail.select(sel)
+        self._turn_list.update_records(start, self._collector.record_slice(start, count))
+        if self._detail.current_idx is not None and self._turn_list.selected_record_idx is None:
+            self._on_detail_dismissed()
+        elif self._detail.current_idx is not None and start <= self._detail.current_idx < start + count:
+            self._detail.set_records(self._visible())
         self._schedule_aux_refresh()
 
     def _on_tail_changed(self) -> None:
         tail = self._collector.tail if self._collector else []
         self._turn_list.set_tail(tail)
         self._schedule_aux_refresh()
+
+    def _on_preview_changed(self) -> None:
+        if self.isVisible():
+            self._turn_list.repaint_pending()
 
     def _on_context_updated(self, tokens: int, limit: int) -> None:
         self._context_tokens, self._context_limit = tokens, limit
@@ -791,54 +885,30 @@ class TraceCardWidget(QWidget):
             self._turn_list.repaint_pending()
         if c is not None:
             self._dot.set_state("busy" if c.has_pending else "idle")
+            self._status_label.setText("进行中" if c.has_pending else "已就绪")
 
     # ──────────────────── 工具 schema / 系统提示词 ────────────────────
 
-    def _maybe_refresh_schema(self, force: bool = False) -> None:
-        """拉取当前 agent 的工具 schema（节流 60s）→ 详情面板 Tools Schema tab。"""
-        now = time.time()
-        if not force and now - self._schema_ts < _SCHEMA_TTL:
-            return
-        self._schema_ts = now
-        schemas = self._fetch_tools_schema()
-        if schemas:
-            self._detail.set_tools_schema(schemas)
+    def _refresh_tools(self) -> None:
+        self._detail.set_tools_schema(self._fetch_tools_schema())
 
     def _fetch_tools_schema(self) -> List[Dict[str, Any]]:
-        """优先走 ``ctx.services.get_tools_schema(agent)``（带 deny 过滤），
-        失败回退全局 ``ToolRegistry.schemas()``。"""
-        services = self._ctx.get("services") or {}
-        getter = services.get("get_tools_schema")
-        if callable(getter):
-            try:
+        """走 ``model.schema`` 能力（带 deny 过滤），失败回退全局 ``ToolRegistry.schemas()``。"""
+        try:
+            schema_fn = _caps("model.schema")
+            if callable(schema_fn):
                 mw = self._ctx.get("main_widget")
                 agent = getattr(mw, "_current_agent", "") if mw is not None else ""
-                schemas = getter(agent or "build")
-                if schemas:
-                    return list(schemas)
-            except Exception as e:
-                logger.debug(f"[agent_trace] services.get_tools_schema 失败: {e}")
+                schemas = schema_fn(agent or "build")
+                return list(schemas or [])
+        except Exception as e:
+            logger.debug(f"[agent_trace] model.schema 能力取工具 schema 失败: {e}")
         try:
             api = _tool_api("read")
             return list(api["schemas"]()) if api else []
         except Exception as e:
             logger.debug(f"[agent_trace] ToolRegistry.schemas 失败: {e}")
             return []
-
-    def _refresh_system_sections(self) -> None:
-        """System Prompt tab 的分段内容：仅会话 system_prompt（已含智能体身份，不再追加）。"""
-        sections: List[Tuple[str, str]] = []
-        c = self._collector
-        sys_prompt = ""
-        if c is not None:
-            try:
-                session = c._current_session()
-                sys_prompt = (getattr(session, "system_prompt", "") or "").strip()
-            except Exception:
-                pass
-        if sys_prompt:
-            sections.append(("Session System Prompt", sys_prompt))
-        self._detail.set_system_sections(sections)
 
     # ──────────────────── 联动 ────────────────────
 
@@ -851,8 +921,7 @@ class TraceCardWidget(QWidget):
     def _on_record_selected(self, idx: int) -> None:
         self._show_detail()
         vis = self._visible()
-        self._detail.set_records(vis)
-        self._detail.select(idx)
+        self._detail.select_from(vis, idx)
         self._timeline.set_selected(idx)
 
     def _on_record_clicked(self, idx: int) -> None:
@@ -863,7 +932,7 @@ class TraceCardWidget(QWidget):
         if self._detail.isVisible():
             return
         self._detail.show()
-        sizes = self._detail_sizes or [1080, 320]
+        sizes = self._detail_sizes or [650, 450]
         total = sum(self._splitter.sizes()) or sum(sizes)
         scale = total / sum(sizes)
         self._splitter.setSizes([round(sizes[0] * scale), round(sizes[1] * scale)])
@@ -933,6 +1002,7 @@ class TraceCardWidget(QWidget):
 
     def _focus_search(self) -> None:
         """Ctrl+F：聚焦搜索框并全选（再打即替换旧关键词）。"""
+        self._list_btn.setChecked(True)
         self._search_box.setFocus(Qt.ShortcutFocusReason)
         self._search_box.selectAll()
 
@@ -986,7 +1056,7 @@ class TraceCardWidget(QWidget):
         # ⚠️ 时长必须用**区间并集**（墙钟），不能 Σ duration_ms：
         # 宿主把一次 API 响应的 N 个并行 tool_calls 拆成 N 条 assistant 消息
         # 落盘（同 elapsed_ms、同刻写入），求和会把同一次调用计时 N 遍。
-        llm_ms, llm_calls = merge_overlapping([r for r in records if r.kind == EntryKind.ASSISTANT])
+        llm_ms, _ = merge_overlapping([r for r in records if r.kind == EntryKind.ASSISTANT])
         tool_ms, _ = merge_overlapping([r for r in records if r.kind == EntryKind.TOOL])
         total = self._turn_list.total_count
         shown = self._turn_list.shown_count
@@ -996,8 +1066,6 @@ class TraceCardWidget(QWidget):
             self._stats_turns.setText(f"{shown} / {total} 条 · {turns} 轮")
         if records:
             llm_text = f"LLM {format_duration(llm_ms)}"
-            if llm_calls > 1:
-                llm_text += f" · {llm_calls} 次调用"
             self._stats_time.setText(f"{llm_text} · 工具 {format_duration(tool_ms)}")
         else:
             self._stats_time.setText("LLM - · 工具 -")
@@ -1010,7 +1078,7 @@ class TraceCardWidget(QWidget):
             self._stats_ctx.setText("上下文 -")
         # Network 面板风格：右侧「完成」总耗时（首尾时间跨度，不是各项之和）
         t0, t1 = time_bounds(records)
-        self._stats_total.setText(f"完成 {format_duration(int((t1 - t0) * 1000))}" if records else "")
+        self._stats_total.setText(f"时间跨度 {format_duration(int((t1 - t0) * 1000))}" if t0 > 0 and records else "")
 
     # ──────────────────── 生命周期 ────────────────────
 

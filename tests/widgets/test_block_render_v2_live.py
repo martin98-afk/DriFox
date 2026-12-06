@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json as stdlib_json
+import re
 import sys
 from typing import Any, Dict, List, Optional
 
@@ -111,7 +112,50 @@ def _long_text(n: int = 600) -> str:
     return "段落内容测试。" * (n // 7 + 1)
 
 
+def test_prose_markup_matches_streaming_prefixes():
+    reference = re.compile(r"[`~*#<>\[\]_|$\\&]|(?:^|\n)\s*(?:[-+=>:]|\d+[.)]\s| {4}|\t)")
+    for lead in ("", "正文", "正文\n\n", "\r\n \n\u3000", "\n   "):
+        for token in ("１2)\u00a0", "1. ", "-", "+", "=", ":", "    ", "\t", *"`~*#<>[]_|$\\&"):
+            text = lead + token + "余文"
+            for end in range(len(lead), len(text) + 1):
+                prefix = text[:end]
+                assert CodeWebViewer._has_prose_markup(prefix) == bool(reference.search(prefix)), repr(prefix)
+    assert not CodeWebViewer._has_prose_markup("段落" + "\n" * 1500 + "继续")
+
+
+def test_clean_boundary_matches_trimmed_suffix():
+    for ending in ("", "\n\n", "</think>", "```", "~~~", "~~~x", "``", "正文"):
+        for trailing in ("", "\n", " \r\n", "\u3000\u00a0", "\t", "\n\n"):
+            text = "中间有 ``` 和 </think> 的长正文。" * 100 + ending + trailing
+            expected = text.endswith("\n\n") or text.rstrip().endswith(("</think>", "```", "~~~"))
+            assert CodeWebViewer._has_reached_clean_boundary(text) == expected
+
+
 # ── 1. render 层：live key 恒定，内容增长不产生 patch ────────────────
+
+
+def test_compact_first_burst_reveals_only_new_message(monkeypatch):
+    text = '首段内容' * 14
+    blocks = [{'type': 'text', 'text': text}]
+    v = _make_viewer(monkeypatch, blocks)
+    monkeypatch.setattr(CodeWebViewer, '_tool_compact_mode', property(lambda self: True))
+    monkeypatch.setattr(CodeWebViewer, '_v2_render_ctx', lambda self: RenderCtx(compact=True, streaming=True))
+    assert v._perform_update_v2()
+    js = ''.join(v._page.js_calls)
+    assert text[:8] in js and text not in js
+    assert f'''window._v2LiveAppend('content-placeholder',"live:0","{text[8:]}",false)''' in js
+
+    v._page.js_calls.clear()
+    blocks[0]['text'] += '续写'
+    assert v._perform_update_v2()
+    assert '''window._v2LiveAppend('content-placeholder',"live:0","续写",false)''' in ''.join(v._page.js_calls)
+    assert "_v2AfterPatch" not in "".join(v._page.js_calls)
+
+    v._page.js_calls.clear()
+    v._needs_full_render = True
+    assert v._perform_update_v2()
+    js = ''.join(v._page.js_calls)
+    assert text + '续写' in js and "window._v2LiveAppend('" not in js
 
 
 def test_live_block_identity_stable_across_growth():
@@ -163,7 +207,10 @@ def test_reasoning_live_active_detection(monkeypatch):
     assert v._v2_live_active(blocks, 0) == 0, "reasoning 活动块应被 live 通道接受"
 
     short = [{"type": "reasoning", "content": "短"}]
-    assert v._v2_live_active(short, 0) is None, "短内容仍走常规路径"
+    assert v._v2_live_active(short, 0) == 0
+    assert v._v2_live_active([{"type": "reasoning", "content": ""}], 0) is None
+    inline = [{"type": "text", "text": "<think>" + "长思考" * 200}]
+    assert v._v2_live_active(inline, 0) is None
 
 
 def test_finalize_incremental_skips_container_clear(monkeypatch):
@@ -267,6 +314,25 @@ def test_formalize_on_boundary_then_append_again(monkeypatch):
     assert "_v2LiveAppend(" in js or "_v2LiveSplit(" in js or "patchBlocks" in js
 
 
+@pytest.mark.parametrize('reasoning', [False, True])
+def test_formalize_patch_matches_live_key(monkeypatch, reasoning):
+    field = 'content' if reasoning else 'text'
+    blocks = [{'type': 'reasoning' if reasoning else 'text', field: '首段' * 300}]
+    v = _make_viewer(monkeypatch, blocks)
+    monkeypatch.setattr(CodeWebViewer, '_v2_render_ctx', lambda self: RenderCtx(streaming=True, compact=True))
+    assert v._perform_update_v2()
+    v._page.js_calls.clear()
+    blocks[0][field] += '**重点**' + '续写' * 220
+    assert v._perform_update_v2()
+    js = ''.join(v._page.js_calls)
+    ops = _patch_ops(js, 'content-placeholder') + _patch_ops(js, 'tool-content')
+    if reasoning:
+        assert not ops
+        assert """_v2LiveAppend('tool-content',"live:0","**重点**""" in js
+        return
+    assert [item['key'] for op in ops for item in op['items']] == ['live:0']
+
+
 # ── 5. 文本回退 → 整卡重落地 ──────────────────────────────────────
 
 
@@ -288,14 +354,16 @@ def test_rollback_forces_full_reload(monkeypatch):
 # ── 6. 门槛以下不启用 ─────────────────────────────────────────────
 
 
-def test_short_text_keeps_regular_path(monkeypatch):
+def test_compact_short_prose_enters_live_path(monkeypatch):
     blocks = [{"type": "text", "text": "短文本"}]
     v = _make_viewer(monkeypatch, blocks)
+    monkeypatch.setattr(CodeWebViewer, "_tool_compact_mode", True)
+    monkeypatch.setattr(CodeWebViewer, "_v2_render_ctx", lambda self: RenderCtx(streaming=True, compact=True))
     assert v._perform_update_v2() is True
     js = "".join(v._page.js_calls)
     ops = _patch_ops(js, "content-placeholder")
-    assert ops and ops[0]["items"][0]["key"] != "live:0"
-    assert v._v2_live_key == ""
+    assert ops and ops[0]["items"][0]["key"] == "live:0"
+    assert v._v2_live_active([{'type': 'text', 'text': '**短文本**'}], 0) is None
 
 
 # ── 7. 骨架 JS 防线：新增的两个函数必须真实存在且语法有效 ──────────
@@ -381,7 +449,8 @@ def _build_skeleton_html() -> str:
     v._streaming = False
     v._v2_last = None
     v.page = lambda: page
-    v.setHtml = lambda html, url=None: captured.setdefault("html", html)
+    v._show_skeleton = lambda document: captured.setdefault("html", document.inline_html)
+    v._doc_resize_quiet_timer = None
     v.ensure_transparent_composition = lambda: None
     v._load_skeleton()
     return captured.get("html", "")
@@ -413,3 +482,15 @@ def test_skeleton_scripts_compile(tmp_path):
         r = subprocess.run([_node_available(), str(f)], capture_output=True, text=True, timeout=60)
         assert r.returncode == 0, f"骨架脚本块 {i} 语法错误: {r.stdout[:300]} {r.stderr[:300]}"
         assert r.stdout.strip() == "OK", r.stdout
+
+def test_skeleton_stays_inline_when_script_cannot_be_cached(monkeypatch):
+    from app.widgets.render import web_skeleton
+
+    def unwritable_directory(*args, **kwargs):
+        raise OSError("read-only")
+
+    monkeypatch.setattr(web_skeleton, "TemporaryDirectory", unwritable_directory)
+    html = '<div id="content-placeholder"></div><script>window.ready = true;</script>'
+    document = web_skeleton.WebSkeleton(html)
+    assert document.page_html == html
+    assert document.script_url == ""

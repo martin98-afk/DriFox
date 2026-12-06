@@ -13,7 +13,6 @@
 # [PERF] asyncio/httpx/requests/yaml 均为重导入（requests 95ms/httpx 75ms/asyncio 62ms），
 # 且仅在各自动态检查/更新路径用到，全部延迟到使用点导入（见各函数内 import）
 import os
-import re
 import socket
 import sys
 import time
@@ -27,7 +26,6 @@ from loguru import logger
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QFont, QIcon, QIconEngine
 
-from app.utils.config import Settings
 from app.utils import update_proxy
 
 # ICON_NAME_TO_FILE 延迟到 _ThemeIconEngine._find_icon_file() 中导入，
@@ -51,70 +49,11 @@ def _get_light_icon_map():
     return _ICON_NAME_TO_FILE_LIGHT
 
 
-# ANSI 颜色代码映射
-ANSI_COLOR_MAP = {
-    "30": "#000000",  # 黑色
-    "31": "#ff0000",  # 红色
-    "32": "#00ff00",  # 绿色
-    "33": "#ffff00",  # 黄色
-    "34": "#0000ff",  # 蓝色
-    "35": "#ff00ff",  # 紫色
-    "36": "#00ffff",  # 青色
-    "37": "#ffffff",  # 白色
-    "90": "#808080",  # 亮黑
-    "91": "#ff5555",  # 亮红
-    "92": "#50fa7b",  # 亮绿
-    "93": "#f1fa8c",  # 亮黄
-    "94": "#8be9fd",  # 亮蓝
-    "95": "#ff79c6",  # 亮紫
-    "96": "#8be9fd",  # 亮青
-    "97": "#ffffff",  # 亮白
-}
-
-
-# PySide6 版应用数据根目录名。PyQt5 版用的是 '.drifox'，两版插件（含依赖各自 Qt 绑定
-# 的 UI 代码与编译扩展）互不兼容，共用一个目录会让用户在两版之间切换时加载到错版
-# 插件，因此这里整体改名隔离；新目录首次启动即为空环境，刻意不做旧数据迁移。
-# 注意：app/utils/render_env.py、app/utils/share_records.py 以及若干插件因各自的
-# 导入约束复制了同一段定位逻辑，其中的目录名字面量必须与本常量保持一致。
-APP_DATA_DIR_NAME = '.drifox6'
-
-
-def get_app_data_dir() -> Path:
-    """获取应用数据目录（跨平台兼容）
-
-    目录名见 APP_DATA_DIR_NAME：
-    开发环境: 当前目录/.drifox6
-    PyInstaller打包: ~/.drifox6（用户 home 目录，可写）
-    macOS .app: ~/Library/Application Support/Drifox/.drifox6
-
-    测试/多实例隔离: 设置环境变量 DRIFOX_DATA_DIR 后一律使用该目录
-    （优先级最高，置于 frozen 判断之前，UI 驱动库与测试脚手架依赖此隔离）。
-    """
-    env_dir = os.environ.get("DRIFOX_DATA_DIR")
-    if env_dir:
-        path = Path(env_dir)
-        path.mkdir(parents=True, exist_ok=True)
-        return path
-
-    # 开发环境
-    if not hasattr(sys, '_MEIPASS') and not getattr(sys, 'frozen', False):
-        return Path(APP_DATA_DIR_NAME)
-
-    # macOS .app: 使用 Application Support（用户可写）
-    if sys.platform == 'darwin':
-        from AppKit import NSApplicationSupportDirectory, NSFileManager, NSUserDomainMask
-        paths = NSFileManager.defaultManager().URLsForDirectory_inDomains_(
-            NSApplicationSupportDirectory, NSUserDomainMask
-        )
-        if paths:
-            app_support_path = paths[0].fileSystemRepresentation().decode('utf-8')
-            app_support = Path(app_support_path) / 'Drifox'
-            app_support.mkdir(parents=True, exist_ok=True)
-            return app_support / APP_DATA_DIR_NAME
-
-    # Windows/Linux 打包: 使用 ~/.drifox6（用户 home，不受安装位置限制）
-    return Path.home() / APP_DATA_DIR_NAME
+# get_app_data_dir 实现已拆至 app.utils.app_paths（纯路径模块）：
+# utils 顶层 import Settings → qfluentwidgets → AppKit，无 GUI 场景（core.store）
+# 经此模块取路径会被动拉起 AppKit（实测 import 期 RSS +134MB）。此处保留符号
+# re-export 兼容既有 from app.utils.utils import get_app_data_dir 调用点。
+from app.utils.app_paths import get_app_data_dir  # noqa: E402
 
 
 _MIGRATED_FLAG = False  # 防止重复迁移
@@ -200,66 +139,6 @@ def migrate_app_data_if_needed():
         logger.warning("[迁移] sessions.db 未找到，数据可能是空的")
 
 
-
-
-
-
-# 预编译 ANSI 处理正则表达式
-_ANSI_CURSOR_PATTERN = re.compile(r"\x1b\[[0-9;]*[ABCDHfJKmnsu]")
-_ANSI_COLOR_PATTERN = re.compile(r"\x1b\[([0-9;]*)m")
-_ANSI_RESET_PATTERN = re.compile(r"\x1b\[0m")
-_ANSI_REMAINS_PATTERN = re.compile(r"\x1b\[[0-9;]*m")
-
-
-def ansi_to_html(text):
-    """
-    将 ANSI 颜色代码转换为 HTML span 标签
-    """
-    if not text:
-        return ""
-
-    # 移除光标控制序列（如 \x1b[2K）
-    text = _ANSI_CURSOR_PATTERN.sub("", text)
-
-    # 处理颜色代码
-    def replace_ansi(match):
-        codes = match.group(1).split(";")
-        color = None
-        bold = False
-
-        for code in codes:
-            if code in ANSI_COLOR_MAP:
-                color = ANSI_COLOR_MAP[code]
-            elif code == "1":
-                bold = True
-
-        if color:
-            style = f"color: {color};"
-            if bold:
-                style += " font-weight: bold;"
-            return f'<span style="{style}">'
-        elif bold:
-            return '<span style="font-weight: bold;">'
-        else:
-            return "<span>"
-
-    # 替换 ANSI 开始序列 \x1b[...m
-    text = _ANSI_COLOR_PATTERN.sub(replace_ansi, text)
-
-    # 替换 ANSI 结束序列 \x1b[0m 为 </span>
-    text = _ANSI_RESET_PATTERN.sub("</span>", text)
-
-    # 处理剩余的 ANSI 序列（清理）
-    text = _ANSI_REMAINS_PATTERN.sub("", text)
-
-    # 转换换行符
-    text = text.replace("\n", "<br>")
-
-    return text
-
-
-
-
 def resource_path(relative_path) -> str:
     """获取打包后资源文件的绝对路径"""
     if hasattr(sys, "_MEIPASS"):
@@ -340,8 +219,8 @@ class _ThemeIconEngine(QIconEngine):
 
         # fallback
         try:
-            from qfluentwidgets import FluentIcon
-            return FluentIcon.APPLICATION.icon()
+            from app.utils.app_icon import AppIcon
+            return AppIcon.APPLICATION.icon()
         except Exception:
             pass
         return QIcon()
@@ -537,6 +416,12 @@ _skills_cache_key: tuple = ()
 _SKILLS_KEY_TTL = 30.0  # 秒
 _skills_key_cache: tuple | None = None
 _skills_key_cached_at: float = 0.0
+# [E7-I] 动态源签名段同窗口 TTL 缓存（原每次现算 iterdir+stat）。单槽
+# (project_dir, contrib_parts)，project_dir 变化即重算；即时感知由
+# invalidate_skills_cache 承担（插件变更钩子已接）；TTL 窗口内手动放进
+# watched_dirs 的新技能最长 30s 不可见（用户已接受的折衷）。
+_contrib_key_cache: tuple | None = None
+_contrib_key_cached_at: float = 0.0
 
 
 def _compute_skills_cache_key(project_dir: str | None = None) -> tuple:
@@ -544,55 +429,24 @@ def _compute_skills_cache_key(project_dir: str | None = None) -> tuple:
 
     project_dir 纳入 key：多标签页开不同项目时，动态技能源按项目求值，切项目自动失效。
     动态源签名：每个 skill_source 的 watched_dirs 内技能文件的
-    (目录存在数, 文件数, max_mtime)，每次现算不吃 TTL（目录小、量级 ms；
-    吃 TTL 会让项目内新技能最长 30s 不可见，违背「放进目录即被发现」）。
-    静态部分保留二级 TTL 窗口内复用（原有机制不变）。
+    (目录存在数, 文件数, max_mtime)，与静态部分共用 30s TTL 窗口（[E7-I]），
+    窗口内手动放入文件靠 invalidate_skills_cache 即时生效。
     """
-    global _skills_key_cache, _skills_key_cached_at
+    global _skills_key_cache, _skills_key_cached_at, _contrib_key_cache, _contrib_key_cached_at
     now = time.monotonic()
 
-    # ---- 动态源签名：每次现算 ----
-    contrib_parts: list[tuple] = []
-    if project_dir:
-        try:
-            from app.plugins.registries.contribution_registry import ContributionRegistry
-
-            wd = Path(project_dir)
-            for c_plugin, c_name, c_entry in ContributionRegistry.get_instance().iter_skill_sources():
-                wf = c_entry.get("watched_dirs")
-                c_dirs: list[Path] = []
-                if wf is not None:
-                    try:
-                        c_dirs = [Path(d) for d in (wf(wd) or [])]
-                    except Exception:
-                        c_dirs = []
-                c_exists = 0
-                c_files = 0
-                c_mtime = 0.0
-                for c_base in c_dirs:
-                    if not c_base.exists():
-                        continue
-                    c_exists += 1
-                    try:
-                        for c_skill in c_base.iterdir():
-                            if not c_skill.is_dir():
-                                continue
-                            if c_skill.name.startswith(("_", ".")):
-                                continue
-                            for c_fname in ("SKILL.md", "skill.md"):
-                                c_f = c_skill / c_fname
-                                if c_f.exists():
-                                    c_files += 1
-                                    try:
-                                        c_mtime = max(c_mtime, c_f.stat().st_mtime)
-                                    except OSError:
-                                        pass
-                                    break
-                    except OSError:
-                        pass
-                contrib_parts.append((c_plugin, c_name, c_exists, c_files, c_mtime))
-        except ImportError:
-            contrib_parts.append(("contrib", "unavailable"))
+    # ---- 动态源签名：同窗口 TTL 缓存（[E7-I]）----
+    proj_key = project_dir or ""
+    if (
+        _contrib_key_cache is not None
+        and _contrib_key_cache[0] == proj_key
+        and now - _contrib_key_cached_at < _SKILLS_KEY_TTL
+    ):
+        contrib_parts = list(_contrib_key_cache[1])
+    else:
+        contrib_parts = _scan_contrib_parts(project_dir)
+        _contrib_key_cache = (proj_key, tuple(contrib_parts))
+        _contrib_key_cached_at = now
 
     # ---- 静态部分：二级 TTL 缓存 ----
     if _skills_key_cache is not None and now - _skills_key_cached_at < _SKILLS_KEY_TTL:
@@ -651,12 +505,60 @@ def _compute_skills_cache_key(project_dir: str | None = None) -> tuple:
     return (project_dir or "", tuple(contrib_parts), *key)
 
 
+def _scan_contrib_parts(project_dir: str | None) -> list[tuple]:
+    """动态源签名现算（原 _compute_skills_cache_key 内联段，逻辑原样搬移）。"""
+    contrib_parts: list[tuple] = []
+    if not project_dir:
+        return contrib_parts
+    try:
+        from app.plugins.registries.contribution_registry import ContributionRegistry
+
+        wd = Path(project_dir)
+        for c_plugin, c_name, c_entry in ContributionRegistry.get_instance().iter_skill_sources():
+            wf = c_entry.get("watched_dirs")
+            c_dirs: list[Path] = []
+            if wf is not None:
+                try:
+                    c_dirs = [Path(d) for d in (wf(wd) or [])]
+                except Exception:
+                    c_dirs = []
+            c_exists = 0
+            c_files = 0
+            c_mtime = 0.0
+            for c_base in c_dirs:
+                if not c_base.exists():
+                    continue
+                c_exists += 1
+                try:
+                    for c_skill in c_base.iterdir():
+                        if not c_skill.is_dir():
+                            continue
+                        if c_skill.name.startswith(("_", ".")):
+                            continue
+                        for c_fname in ("SKILL.md", "skill.md"):
+                            c_f = c_skill / c_fname
+                            if c_f.exists():
+                                c_files += 1
+                                try:
+                                    c_mtime = max(c_mtime, c_f.stat().st_mtime)
+                                except OSError:
+                                    pass
+                                break
+                except OSError:
+                    pass
+            contrib_parts.append((c_plugin, c_name, c_exists, c_files, c_mtime))
+    except ImportError:
+        contrib_parts.append(("contrib", "unavailable"))
+    return contrib_parts
+
+
 def invalidate_skills_cache() -> None:
     """手动失效 skills 缓存。插件启用/禁用后如需立即生效可调用。"""
-    global _skills_cache, _skills_cache_key, _skills_key_cache
+    global _skills_cache, _skills_cache_key, _skills_key_cache, _contrib_key_cache
     _skills_cache = None
     _skills_cache_key = ()
     _skills_key_cache = None
+    _contrib_key_cache = None
 
 
 def _parse_skill_dir(skill_dir: Path, plugin_name: str | None = None,
@@ -804,15 +706,9 @@ def load_skill(name: str, project_dir: str | None = None) -> tuple[bool, str, st
 
 def get_unified_font(size=10, bold=False):
     """Get font with unified font family configured by user"""
-    from app.utils.design_tokens import scale_font_size
-    try:
-        font_family = Settings.get_instance().llm_font_family.value
-    except Exception:
-        try:
-            font_family = Settings.get_instance().canvas_font_selected.value
-        except Exception:
-            font_family = "Segoe UI"
-    font = QFont(font_family, scale_font_size(size))
+    from app.utils.design_tokens import _get_global_font, scale_font_size
+
+    font = QFont(_get_global_font(), scale_font_size(size))
     if bold:
         font.setBold(True)
     return font
@@ -829,14 +725,9 @@ def get_font_family_css() -> str:
     global _cached_font_family_css
     if _cached_font_family_css is not None:
         return _cached_font_family_css
-    try:
-        font_family = Settings.get_instance().llm_font_family.value
-    except Exception:
-        try:
-            font_family = Settings.get_instance().canvas_font_selected.value
-        except Exception:
-            font_family = "Segoe UI"
-    _cached_font_family_css = f"font-family: '{font_family}';"
+    from app.utils.design_tokens import _get_global_font
+
+    _cached_font_family_css = f"font-family: '{_get_global_font()}';"
     return _cached_font_family_css
 
 

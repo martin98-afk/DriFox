@@ -112,10 +112,8 @@ def compress_data_uri(data_uri: str, max_bytes: int = 5 * 1024 * 1024) -> str:
     header_end = data_uri.find(",")
     if header_end == -1:
         return data_uri
-    b64_data = data_uri[header_end + 1 :]
-
-    # 检查是否需要压缩
-    if len(b64_data) <= max_bytes:
+    # 普通附件直接复用原字符串，避免仅为测长就复制完整图片。
+    if len(data_uri) - header_end - 1 <= max_bytes:
         return data_uri
 
     digest = _data_uri_digest(data_uri)
@@ -133,10 +131,6 @@ def compress_data_uri(data_uri: str, max_bytes: int = 5 * 1024 * 1024) -> str:
             while len(_COMPRESS_CACHE) > _COMPRESS_CACHE_MAX:
                 _COMPRESS_CACHE.popitem(last=False)
     return compressed
-
-
-# 设计卡 §2 命名（revive 链路语义等价别名：压缩体已内置 LRU）
-compress_data_uri_cached = compress_data_uri
 
 
 def revoke_vision_blocks(
@@ -171,7 +165,7 @@ def revoke_vision_blocks(
     import hashlib as _hashlib
 
     if root_dir is None:
-        from app.utils.utils import get_app_data_dir
+        from app.utils.app_paths import get_app_data_dir  # 与 revive 读侧同源（app_paths）
 
         root_dir = get_app_data_dir()
     sid_list = [str(s or "") for s in (session_id if isinstance(session_id, (list, tuple, set)) else [session_id])]

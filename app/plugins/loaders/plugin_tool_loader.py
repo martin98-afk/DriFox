@@ -34,13 +34,17 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from loguru import logger
 
+from app.plugins.loaders._roots import _is_selected_plugin_dir
+from app.plugins.loaders._roots import (
+    _ROOT_KIND_PRIORITY,
+    _ROOT_KIND_SYSTEM,
+    _ROOT_KIND_USER,
+    _plugin_roots,
+    _root_kind,
+)
+from app.plugins.loaders._roots import _is_plugin_load_blocked as _roots_load_blocked
 from app.tools.registry import ToolRegistry
 
-
-# 插件根等级：system < user。低等级根注册的同名工具可被高等级根覆盖
-_ROOT_KIND_SYSTEM = "system"  # 项目工作树 plugins/（含 plugins/system/）
-_ROOT_KIND_USER = "user"  # 用户数据目录 <app_data>/plugins/
-_ROOT_KIND_PRIORITY: Dict[str, int] = {_ROOT_KIND_SYSTEM: 0, _ROOT_KIND_USER: 1}
 
 # 跨根覆盖记账：{plugin_name: {被其覆盖的低等级根同名工具名}}
 # 用途：reload/unload 的跨根恢复原为无条件重扫所有低等级根（把 system 根下
@@ -52,36 +56,6 @@ _ROOT_KIND_PRIORITY: Dict[str, int] = {_ROOT_KIND_SYSTEM: 0, _ROOT_KIND_USER: 1}
 _CROSS_ROOT_OVERRIDES: Dict[str, Set[str]] = {}
 
 
-def _plugin_roots() -> List[Path]:
-    """插件工具扫描根：项目 plugins/（含 system）+ 用户插件目录"""
-    roots = [Path(__file__).resolve().parent.parent.parent.parent / "plugins"]
-    try:
-        from app.utils.utils import get_app_data_dir
-
-        roots.append(get_app_data_dir() / "plugins")
-    except Exception:
-        pass
-    return roots
-
-
-def _root_kind(root: Optional[Path]) -> str:
-    """识别 root 等级：项目工作树 → system；app_data/plugins → user
-
-    测试场景传入自定义 root（既非工作树也非 app_data），按 system 兜底。
-    """
-    if root is None:
-        return _ROOT_KIND_SYSTEM
-    try:
-        from app.utils.utils import get_app_data_dir
-
-        user_root = get_app_data_dir() / "plugins"
-        if root == user_root:
-            return _ROOT_KIND_USER
-    except Exception:
-        pass
-    return _ROOT_KIND_SYSTEM
-
-
 _PLUGIN_ROOTS: List[Path] = _plugin_roots()
 
 
@@ -90,7 +64,7 @@ def _iter_tool_modules(plugin_root: Path):
     if not plugin_root.is_dir():
         return
     for plugin_dir in sorted(plugin_root.iterdir()):
-        if not plugin_dir.is_dir():
+        if not plugin_dir.is_dir() or not _is_selected_plugin_dir(plugin_dir):
             continue
         tools_dir = plugin_dir / "tools"
         if tools_dir.is_dir():
@@ -270,7 +244,15 @@ def _load_module(plugin_name: str, path: Path, root_kind: str = ""):
             f"[PluginToolLoader] [AST审计] 插件 {plugin_name} 工具模块含模块级危险 import"
             f"（已放行，仅告警）: {_audit_detail} ({path}) kind={root_kind or 'unknown'}"
         )
-    code = compile(source, str(path), "exec")
+    # [PERF] 编译产物跨进程缓存：compile 与源码体积线性相关（实测约 120 ns/byte，
+    # 19 个工具模块合计 35~38ms），是 load_plugin_tools 的主要成本；exec 本身只占 3.8ms。
+    # 缓存键用源码 sha256 + 解释器版本 + schema，**不用 mtime**——本函数上方注释
+    # 记录的 pyc 事故正是 mtime 精度不足导致误复用旧字节码，自建缓存不能重蹈。
+    from app.plugins.loaders import _code_cache
+
+    code, _hit = _code_cache.get_code(source, str(path))
+    if not _hit:
+        _code_cache.schedule_flush()
     try:
         exec(code, module.__dict__)
     except Exception:
@@ -321,22 +303,9 @@ def _is_plugin_enabled(plugin_name: str) -> bool:
 def _is_plugin_load_blocked(plugin_name: str) -> bool:
     """P1/P2：检查插件是否被版本/平台门禁拦截（load_blocked）。
 
-    仅在 PluginManager 已初始化且能查到插件时检查；否则视为不拦截（放行）。
     拦截的插件其工具不进 registry——已注册过的会在后续重扫中被清理。
     """
-    try:
-        from app.plugins.managers.plugin_manager import PluginManager
-
-        pm = PluginManager.get_instance()
-        if not pm.is_initialized():
-            return False
-        plugin = pm.get_plugin(plugin_name)
-        if plugin is None:
-            return False
-        return bool(getattr(plugin, "load_blocked", False))
-    except Exception as e:
-        logger.warning(f"[PluginToolLoader] 门禁检查失败，默认放行 {plugin_name}: {e}")
-        return False
+    return _roots_load_blocked(plugin_name, log_tag="[PluginToolLoader]")
 
 
 def _is_component_enabled(plugin_name: str, component: str = "tools") -> bool:
@@ -391,6 +360,10 @@ def _run_register(
     的 _loaded 漏记被覆盖工具，用户插件删除后系统插件无法恢复。
     """
     module = _load_module(plugin_name, py_path, root_kind=_root_kind(root))
+    return _register_module(registry, plugin_name, module, root, root_tracker)
+
+
+def _register_module(registry, plugin_name, module, root, root_tracker) -> Set[str]:
     register_fn = getattr(module, "register", None) if module else None
     if not callable(register_fn):
         return set()
@@ -513,6 +486,14 @@ def unload_plugin_tools(
             if root_tracker is not None:
                 root_tracker.pop(name, None)
             logger.debug(f"[PluginToolLoader] 注销插件工具: {name} ({plugin_name})")
+    # 兜底：运行时经能力池 tool.register 注册的工具不在 tool_names 清单里，
+    # 只能按 source 反查清掉，否则会残留指向已卸载插件代码的工具。
+    try:
+        extra = registry.unregister_by_source(f"plugin:{plugin_name}")
+        if extra:
+            logger.debug(f"[PluginToolLoader] 按来源清理能力池注册工具 {extra} 个: {plugin_name}")
+    except Exception as e:  # noqa: BLE001 - 清理失败不阻断卸载
+        logger.warning(f"[PluginToolLoader] 按来源清理工具失败: {plugin_name} {e}")
     # 记账同步清理：本插件已不再持有任何工具，其覆盖关系随之失效
     _CROSS_ROOT_OVERRIDES.pop(plugin_name, None)
 
@@ -693,6 +674,15 @@ class PluginToolWatcher:
                 removed_rank = _ROOT_KIND_PRIORITY.get(_root_kind(removed_root), 0)
                 # 记账快照：unload_plugin_tools 会清空该插件的覆盖记录，须先读
                 had_overrides = bool(_CROSS_ROOT_OVERRIDES.get(plugin_name))
+                for name in tool_names:
+                    entry = self._registry.get(name)
+                    if entry and entry.source == f"plugin:{plugin_name}":
+                        cleanup = entry.metadata.get("on_plugin_unload")
+                        if callable(cleanup):
+                            try:
+                                cleanup()
+                            except Exception as exc:
+                                logger.warning(f"[PluginToolLoader] 回收工具 {name} 资源失败: {exc}")
                 if tool_names:
                     unload_plugin_tools(plugin_name, tool_names, self._registry, root_tracker=self._root_tracker)
                 self._loaded.pop(plugin_name, None)
@@ -729,14 +719,15 @@ class PluginToolWatcher:
                     if pname != plugin_name:
                         continue
                     try:
-                        _load_module(plugin_name, py, root_kind=_root_kind(root_path))
+                        module = _load_module(plugin_name, py, root_kind=_root_kind(root_path))
                     except Exception as e:
                         logger.warning(
                             f"[PluginToolLoader] 插件 {plugin_name} 新模块加载失败，"
                             f"保留旧注册（last-known-good）: {e}"
                         )
                         return
-                    pending.append((root_path, py))
+                    if module is not None:
+                        pending.append((root_path, module))
 
             with self._registry.notify_batch():
                 tool_names = set(self._loaded.get(plugin_name, set()))
@@ -775,10 +766,11 @@ class PluginToolWatcher:
                     logger.warning(f"[PluginToolLoader] 跳过被门禁拦截插件的工具: {plugin_name}")
                     return
                 new_names: Set[str] = set()
-                for root_path, py in pending:
+                for root_path, module in pending:
+                    sys.modules[module.__name__] = module
                     try:
                         new_names.update(
-                            _run_register(self._registry, plugin_name, py, root_path, self._root_tracker)
+                            _register_module(self._registry, plugin_name, module, root_path, self._root_tracker)
                         )
                     except Exception as e:
                         # exec 已在试加载阶段验证通过；此处失败属 register 期错误，

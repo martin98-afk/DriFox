@@ -22,12 +22,12 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import (
     BodyLabel,
     ExpandSettingCard,
-    FluentIcon,
     isDarkTheme,
     PushButton,
     SwitchButton,
     ToolButton,
 )
+from app.utils.app_icon import AppIcon
 
 from typing import Dict
 
@@ -41,7 +41,10 @@ from app.utils.design_tokens import (
     scale_font_size,
 )
 from app.utils.utils import get_app_data_dir, get_font_family_css
-from app.widgets.cards.settings.mcp_setting_card import NoWheelComboBox, _make_row
+# [PERF L3/#34] 顶层 import 曾指向 mcp_setting_card（NoWheelComboBox/_make_row 的旧居所）
+# → 构造 hooks 卡连带拉起 mcp_setting_card → app.tools.mcp_tools = mcp SDK 全家桶
+# （cum ~600ms + mcp-eventloop 常驻线程），主卡构造期即付。改引公共控件模块解耦。
+from app.widgets.cards.settings.settings_form_widgets import NoWheelComboBox, _make_row
 from app.widgets.elided_label import _ElidedLabel
 
 # 事件顺序定义（按实际会话触发先后排列）
@@ -301,12 +304,12 @@ class HookItem(QWidget):
         self.switch.setChecked(self._hook_data.get("enabled", True))
 
         # 编辑/删除按钮（所有来源都可用）
-        self.editBtn = ToolButton(FluentIcon.EDIT)
+        self.editBtn = ToolButton(AppIcon.EDIT)
         self.editBtn.setFixedSize(Sizes.TOOL_BUTTON_SZ)
         self.editBtn.setStyleSheet(ButtonStyles.tool_button())
         self.editBtn.clicked.connect(lambda: self.edited.emit(self.hook_id))
 
-        self.delBtn = ToolButton(FluentIcon.CLOSE)
+        self.delBtn = ToolButton(AppIcon.CLOSE)
         self.delBtn.setFixedSize(Sizes.TOOL_BUTTON_SZ)
         self.delBtn.setStyleSheet(ButtonStyles.tool_button())
         self.delBtn.clicked.connect(lambda: self.removed.emit(self.hook_id))
@@ -465,19 +468,9 @@ class HookEditCard(QWidget):
     @staticmethod
     def _parse_placeholder_color() -> "QColor":
         """解析 Colors.INPUT_PLACEHOLDER 为 QColor（兼容 rgba/css 格式）"""
-        from PySide6.QtGui import QColor
+        from app.utils.color_parse import parse_color
 
-        s = Colors.INPUT_PLACEHOLDER.strip()
-        if s.startswith("rgba("):
-            parts = s[5:-1].split(",")
-            r, g, b = int(parts[0].strip()), int(parts[1].strip()), int(parts[2].strip())
-            a = int(float(parts[3].strip()) * 255)
-            return QColor(r, g, b, a)
-        if s.startswith("rgb("):
-            parts = s[4:-1].split(",")
-            r, g, b = int(parts[0].strip()), int(parts[1].strip()), int(parts[2].strip())
-            return QColor(r, g, b)
-        return QColor(s)
+        return parse_color(Colors.INPUT_PLACEHOLDER)
 
     def refresh_style(self):
         """主题切换时刷新编辑卡片的所有样式"""
@@ -716,7 +709,7 @@ class HookEditCard(QWidget):
     def _update_matcher_placeholder(self, event_name: str):
         """根据事件类型更新 matcher 输入框的占位提示"""
         placeholders = {
-            "BuildSystemPrompt": ("匹配智能体角色：primary（主智能体）| subagent（子智能体）"),
+            "BuildSystemPrompt": ("匹配智能体角色：primary（主智能体）| subagent（子代理）"),
             "SessionStart": (
                 "匹配会话状态：startup（启动）| resume（恢复）| clear（清理）| compact（压缩）；#team_member 仅团队成员窗口触发（与其他互斥）"
             ),
@@ -1138,7 +1131,7 @@ class HookListSettingCard(ExpandSettingCard):
         self.viewLayout.setAlignment(Qt.AlignTop)
         self.viewLayout.setContentsMargins(8, 0, 8, 0)
 
-        self.addButton = PushButton("添加", self, FluentIcon.ADD)
+        self.addButton = PushButton("添加", self, AppIcon.ADD)
         self.addButton.setObjectName("_hook_add_btn")
         self.addButton.clicked.connect(self.showAddHookCard.emit)
 

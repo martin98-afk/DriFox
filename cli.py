@@ -10,14 +10,17 @@ DriFox CLI — 命令行入口
     python cli.py chat -z "帮我写个二分查找"
     python cli.py chat  # 交互模式
 """
+import multiprocessing
 import sys
-import os
 
-# 添加项目根到 path
-project_root = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, project_root)
-
-from app.cli import main
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
+    if getattr(sys, "frozen", False):
+        # 管道和 JSONL 在 Windows 各系统区域设置下统一用 UTF-8。
+        for stream in (sys.stdin, sys.stdout, sys.stderr):
+            if stream is not None and not stream.isatty():
+                stream.reconfigure(encoding="utf-8")
+    from app.cli import main
+
     main()

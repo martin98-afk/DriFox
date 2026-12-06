@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[2]
-_MODULE = _ROOT / "plugins" / "system-tools" / "tools" / "interaction_tools.py"
+_MODULE = _ROOT / "plugins" / "system-interact" / "tools" / "interaction_tools.py"
 
 spec = importlib.util.spec_from_file_location("test_system_tools_interaction_mod", str(_MODULE))
 m = importlib.util.module_from_spec(spec)
@@ -69,3 +69,53 @@ def test_auth_expired_rendered_with_reauth_hint():
     assert "授权失效" in out
     assert "重新授权" in out
     assert "auth_expired" not in out
+
+
+def test_bundled_help_loads_index_and_selected_reference(monkeypatch):
+    from app.plugins.managers.plugin_manager import PluginManager
+    from app.utils.utils import get_local_skills, invalidate_skills_cache
+
+    class BundledSkills:
+        def is_initialized(self):
+            return True
+
+        def get_skills_with_plugin(self):
+            return [{"path": _ROOT / "plugins/system-skills/skills", "plugin_name": "system-skills", "is_system": True}]
+
+    monkeypatch.setattr(PluginManager, "get_instance", staticmethod(BundledSkills))
+    invalidate_skills_cache()
+    try:
+        assert any(s["name"] == "drifox-help" for s in get_local_skills())
+        index = m._skill_impl({}, name="drifox-help")
+        assert index.success and "mcp.md" in index.content
+        for topic in ("mcp", "customization"):
+            page = m._skill_impl({}, name="drifox-help", reference=f"{topic}.md")
+            path = _ROOT / f"plugins/system-skills/skills/drifox-help/references/{topic}.md"
+            assert page.success and page.content == path.read_text(encoding="utf-8")
+            assert page.content not in index.content
+        # 空串是模型对可选参数的常见占位，等同未传，返回主正文
+        for blank in ("", "   "):
+            assert m._skill_impl({}, name="drifox-help", reference=blank).success
+        # 正文里写 references/x.md，模型照抄也要能读
+        prefixed = m._skill_impl({}, name="drifox-help", reference="references/mcp.md")
+        mcp_path = _ROOT / "plugins/system-skills/skills/drifox-help/references/mcp.md"
+        assert prefixed.success and prefixed.content == mcp_path.read_text(encoding="utf-8")
+        # 技能文件不只在 references/：根目录文件也要能读
+        root_page = m._skill_impl({}, name="drifox-help", reference="SKILL.md")
+        root_path = _ROOT / "plugins/system-skills/skills/drifox-help/SKILL.md"
+        assert root_page.success and root_page.content == root_path.read_text(encoding="utf-8")
+        for invalid in ("../SKILL.md", str(_ROOT / "AGENTS.md"), "missing.md", "nope.py"):
+            failed = m._skill_impl({}, name="drifox-help", reference=invalid)
+            assert not failed.success
+            assert "customization.md" in failed.error, "传错路径时须列出可用文件，便于模型自纠"
+    finally:
+        invalidate_skills_cache()
+
+def test_skill_preview_shows_reference_path():
+    """读技能内文件时卡片头要区分于纯粹加载技能正文。"""
+    assert m._preview_skill({"name": "ui-plugin-creator"}) == '加载技能 "ui-plugin-creator"'
+    assert m._preview_skill({"name": "ui-plugin-creator", "reference": "  "}) == '加载技能 "ui-plugin-creator"'
+    for ref in ("references/workflow.md", "assets/card_template.py"):
+        assert m._preview_skill({"name": "ui-plugin-creator", "reference": ref}) == (
+            f'加载技能 "ui-plugin-creator" · {ref}'
+        )

@@ -23,6 +23,9 @@ from app.tools.tool_name_mapper import ToolNameMapper
 # 预编译正则表达式
 _FILE_PREFIX_PATTERN = re.compile(r"^file:/{1,3}")
 
+# 插件工具在主线程执行超过此毫秒数即告警（见 _execute_registered_tool 的 _run）
+_MAIN_THREAD_TOOL_WARN_MS = 50.0
+
 from app.core.lsp.lsp_manager import get_lsp_manager
 from app.tools import BuiltinTools, ToolResult
 from app.utils.utils import resolve_path
@@ -37,6 +40,30 @@ from app.utils.file_operation_recorder import (
 # ============================================================
 
 
+# 旧 services 键的工具面投影键表：进程首次调用时按「tool ∈ spec.surfaces」
+# 过滤 LEGACY_MAP 后冻结为 tuple（顺序即 LEGACY_MAP 顺序）。只缓存 (old, cap)
+# 键对、不缓存任何能力值：pool.legacy(_old, _cap) 与 "cap in pool" 仍每次调用
+#（host 相关值随窗口变化，不可缓存）。惰性构建以避开模块加载期对 catalog 的
+# 顶层 import 耦合。
+_TOOL_LEGACY_PROJECTION = None
+
+
+def _tool_legacy_projection():
+    """返回工具面投影键表 (old, cap) 元组；首次调用冻结，之后复用。"""
+    global _TOOL_LEGACY_PROJECTION
+    if _TOOL_LEGACY_PROJECTION is None:
+        from app.plugins.capabilities.catalog import CATALOG as _CAP_CATALOG
+        from app.plugins.capabilities.catalog import LEGACY_MAP as _CAP_LEGACY
+
+        _TOOL_LEGACY_PROJECTION = tuple(
+            (_old, _cap)
+            for _old, _cap in _CAP_LEGACY.items()
+            if _CAP_CATALOG.get(_cap) is not None
+            and "tool" in _CAP_CATALOG[_cap].surfaces
+        )
+    return _TOOL_LEGACY_PROJECTION
+
+
 def _plugin_label_from_source(source: str) -> str:
     """从注册 source（plugin:<名>）提取插件名，非插件源返回原值。"""
     try:
@@ -45,30 +72,6 @@ def _plugin_label_from_source(source: str) -> str:
     except Exception:
         pass
     return source or "builtin"
-
-
-def _get_declared_capabilities(reg) -> Optional[set]:
-    """读插件 manifest 的可选 "capabilities" 声明。
-
-    返回 None = 未声明 / 查询失败 / 非插件源 → services 全量注入（现状不变）；
-    返回集合 = 按清单裁剪（空数组即全裁高权限服务）。
-    """
-    try:
-        source = reg.source or ""
-        if not source.startswith("plugin:"):
-            return None
-        plugin_name = source.split(":", 1)[1].strip()
-        if not plugin_name:
-            return None
-        from app.plugins.managers.plugin_manager import PluginManager
-
-        plugin = PluginManager.get_instance().get_plugin(plugin_name)
-        caps = (getattr(plugin, "manifest", None) or {}).get("capabilities")
-        if isinstance(caps, list):
-            return {str(c) for c in caps}
-    except Exception:
-        pass
-    return None
 
 
 class _AuditedService:
@@ -181,7 +184,7 @@ class ToolExecutor:
             # 如果对象已删除，尝试访问 sip 会有异常
             import shiboken6 as sip
 
-            if shiboken6.isValid(self._builtin_tools):
+            if not sip.isValid(self._builtin_tools):
                 return False
         except Exception:
             pass
@@ -444,7 +447,15 @@ class ToolExecutor:
 
         return snapshot_usage_for_hooks(self._backend, session=session)
 
-    def _trigger_post_tool_use(self, tool_name: str, args: dict, result=None, enabled: bool = True) -> None:
+    def _trigger_post_tool_use(
+        self,
+        tool_name: str,
+        args: dict,
+        result=None,
+        enabled: bool = True,
+        current_message_text: Optional[str] = None,
+        hook_messages: Optional[List[Dict]] = None,
+    ) -> None:
         """触发 PostToolUse hook（统一方法，减少重复代码）
 
         Args:
@@ -452,6 +463,8 @@ class ToolExecutor:
             args: 工具参数
             result: 工具执行结果（ToolResult 或 None），用于回填结果信息
             enabled: 是否触发（引擎 HookPolicy.NONE 时 False，跳过工具级 hooks）
+            current_message_text: 末条用户消息文本。execute() PreToolUse 段已算过同一值时
+                直接传入复用；None（外部调用方）时保持旧路径就地重扫。
         """
         if not enabled:
             return
@@ -496,8 +509,8 @@ class ToolExecutor:
             "tool_input": _normalized_input,
             "session_id": local_session_id,
             # 【新增】让 hook 能识别当前执行角色（与 subagent_worker._build_hook_context 对齐）
-            "current_role": "primary",
-            "is_subagent_call": False,
+            "current_role": "subagent" if hook_messages is not None else "primary",
+            "is_subagent_call": hook_messages is not None,
         }
 
         # 注入工具结果信息（PostToolUse 最核心的增强）
@@ -534,15 +547,19 @@ class ToolExecutor:
         if file_path:
             context["file"] = file_path
 
-        # 获取最后一条用户消息（用于 hook matcher 匹配上下文）
-        current_message_text = ""
-        if self._backend.session_manager:
-            session = self._backend.get_current_session()
-            if session and hasattr(session, "messages"):
-                for msg in reversed(session.messages):
-                    if msg.get("role") == "user":
-                        current_message_text = content_to_text(msg.get("content", ""))
-                        break
+        # 获取最后一条用户消息（用于 hook matcher 匹配上下文）。[Q2] 复用
+        # execute() PreToolUse 段已算好的同一值：两计算点间 session.messages 无
+        # 合法变更路径（Post hook 自身的 session 注入发生在本函数返回之后），
+        # 重复的 reversed 全扫 + content_to_text 全量抽取是纯浪费；未传时才重扫。
+        if current_message_text is None:
+            current_message_text = ""
+            if self._backend.session_manager:
+                session = self._backend.get_current_session()
+                if session and hasattr(session, "messages"):
+                    for msg in reversed(session.messages):
+                        if msg.get("role") == "user":
+                            current_message_text = content_to_text(msg.get("content", ""))
+                            break
 
         # ====== 注入上下文使用量信息（供 auto-compact hook 检测）======
         token_count, token_limit = self._get_context_usage_info()
@@ -561,83 +578,38 @@ class ToolExecutor:
             context=context,
             current_message=current_message_text,
             trigger_async=False,
+            skip_finished_callback=True,
         )
 
-        # ====== PostToolUse 纯文本输出直接入队（不依赖 HookManager 完成回调）======
-        # 回调 `_on_finished_callback` 在多窗口/多 HookManager 实例下可能设在别的
-        # 实例上，hook 明明返回了文本却无人接（实测全天日志 0 条 "queued for worker"）。
-        # 这里按 add_to_context 语义自己入队：纯文本注入上下文，JSON 交给下方
-        # replaceContent 约定处理，不重复注入。
-        try:
-            from app.core.conversation.backend import _format_hook_output
+        # 返回值是唯一来源；替换指令作用于工具结果，普通输出交给调用方。
+        from app.core.conversation.backend import _format_hook_output
 
-            _queue = getattr(self._backend, "_hook_message_queue", None)
-            for _r in results or ():
-                if not _r.success or not _r.output:
+        replaced = False
+        for r in results or ():
+            if not r.success or not r.output or not (text := r.output.strip()):
+                continue
+            if text.startswith("{"):
+                try:
+                    hso = _json.loads(text).get("hookSpecificOutput")
+                except ValueError:
+                    hso = None
+                if isinstance(hso, dict) and hso.get("hookEventName") == "PostToolUse" and "replaceContent" in hso:
+                    if not replaced and result is not None and result.success and isinstance(result.content, str):
+                        result.content = str(hso["replaceContent"])
+                        replaced = True
+                        logger.debug(f"[ToolExecutor] PostToolUse hook 替换了 {tool_name} 结果内容")
                     continue
-                _text = _r.output.strip()
-                if not _text or _text.startswith("{"):
+                if not r.add_to_context:
                     continue
-                if _queue is not None:
-                    _queue.put(
-                        {
-                            "role": "user",
-                            "content": _format_hook_output("PostToolUse", _text, _r.status_message),
-                            "_hook_event": "PostToolUse",
-                        }
-                    )
-                    self._backend._hook_messages_updated.emit()
-        except Exception:
-            pass
-
-        # ====== PostToolUse hook 替换工具结果内容（hookSpecificOutput 约定）======
-        # 适用场景：hook 需要对工具结果做脱敏/过滤/加密，再给大模型。
-        #
-        # 约定：PostToolUse hook 的返回值 JSON 中包含
-        #   hookSpecificOutput.hookEventName == "PostToolUse"
-        #   hookSpecificOutput.replaceContent == "替换后的内容"
-        # 时才触发替换。普通文本输出或其他 JSON 输出不触发。
-        #
-        # 替换后清空 _hook_message_queue 防止双重注入（替换内容已反映在 result.content 中）。
-        if result is not None and result.success and isinstance(result.content, str):
-            _replaced = False
-            for _r in results:
-                if _r.success and _r.output:
-                    try:
-                        _data = _json.loads(_r.output)
-                        if isinstance(_data, dict):
-                            _hso = _data.get("hookSpecificOutput")
-                            if (
-                                isinstance(_hso, dict)
-                                and _hso.get("hookEventName") == "PostToolUse"
-                                and "replaceContent" in _hso
-                            ):
-                                result.content = str(_hso["replaceContent"])
-                                _replaced = True
-                                logger.debug(
-                                    f"[ToolExecutor] PostToolUse hook 替换了 {tool_name}"
-                                    f" 结果内容 ({len(result.content)} chars, replaceContent)"
-                                )
-                                break
-                    except Exception:
-                        pass  # 非 JSON 或无法解析 → 不触发替换
-            if _replaced:
-                # 清空 hook 队列：替换后的内容已在 result.content 中，
-                # 队列中的副本会导致 worker 在下一轮循环中再次注入，造成双重注入。
-                _q2 = getattr(self._backend, "_hook_message_queue", None)
-                if _q2 is not None:
-                    import queue as _queue2
-
-                    while True:
-                        try:
-                            _q2.get_nowait()
-                        except _queue2.Empty:
-                            break
-                    logger.debug(
-                        "[ToolExecutor] PostToolUse 替换后已清空 _hook_message_queue，"
-                        "防止 result.content 与队列消息双重注入"
-                    )
-        # ============================================================
+            msg = {
+                "role": "user", "_hook_event": "PostToolUse",
+                "content": _format_hook_output("PostToolUse", text, r.status_message),
+            }
+            if hook_messages is not None:
+                hook_messages.append(msg)
+            elif (q := getattr(self._backend, "_hook_message_queue", None)) is not None:
+                q.put(msg)
+                self._backend._hook_messages_updated.emit()
 
     # ========== 自动 LSP 诊断（文件编辑后） ==========
 
@@ -799,6 +771,7 @@ class ToolExecutor:
         call_id: str = None,
         hook_context: Optional[Dict] = None,
         trigger_hooks: bool = True,
+        hook_messages: Optional[List[Dict]] = None,
     ) -> ToolResult:
         """
         执行工具调用
@@ -847,7 +820,10 @@ class ToolExecutor:
             return ToolResult(False, error=_self_kill_reason)
 
         # Trigger PreToolUse hook（同步执行，支持跳过和输出回填）
-        # trigger_hooks=False 时整体跳过（引擎 HookPolicy.NONE）
+        # trigger_hooks=False 时整体跳过（引擎 HookPolicy.NONE）。
+        # [Q2] Pre 段算出的末条用户消息在此初始化（条件块不满足时为空串），
+        # 供 Pre/Post 两段 hook 复用；条件不满足时两段 hook 均早退，不会消费该值。
+        current_message_text = ""
         if trigger_hooks and self._backend and self._backend.hook_manager:
             # 创建标准化 tool_input 副本（兼容 Claude Code 字段命名）
             _normalized_input = dict(args)  # 浅拷贝，不污染原始 args
@@ -919,6 +895,7 @@ class ToolExecutor:
                 context=context,
                 current_message=current_message_text,
                 trigger_async=False,  # 关键：同步执行，才能检测 BLOCK 决策
+                skip_finished_callback=hook_messages is not None,
             )
 
             # 检查是否有 hook 要求跳过工具执行（exit 2 或 JSON {"decision":"block"}）
@@ -934,7 +911,7 @@ class ToolExecutor:
                     # _build_response_message_sequence(tool_results) 双重注入。
                     # 清空队列中本应属于此 BLOCK hook 的输出（如果 add_output_to_context=True）。
                     _q = getattr(self._backend, "_pre_tool_message_queue", None)
-                    if _q is not None:
+                    if hook_messages is None and _q is not None:
                         import queue as _queue
 
                         while True:
@@ -950,6 +927,16 @@ class ToolExecutor:
                         or f"Tool '{tool_name}' was blocked by PreToolUse hook (exit code 2 / decision:block).",
                     )
 
+            if hook_messages is not None:
+                from app.core.conversation.backend import _format_hook_output
+
+                for r in results:
+                    if r.success and r.add_to_context and r.output and r.output.strip():
+                        hook_messages.append({
+                            "role": "user", "_hook_event": "PreToolUse",
+                            "content": _format_hook_output("PreToolUse", r.output, r.status_message),
+                        })
+
         # 校验必需参数（单一数据源：注册工具从 registry schema 的 function.required 读取；
         required = self._get_required_args(tool_name)
         missing = [p for p in required if not args.get(p)]
@@ -961,7 +948,11 @@ class ToolExecutor:
 
         # MCP 工具调用：工具名以 "mcp__" 开头
         if tool_name.startswith("mcp__") and self._builtin_tools:
-            return self._execute_mcp_tool(tool_name, args, trigger_hooks=trigger_hooks)
+            # MCP 分支在下方 PreToolUse 计算段之前返回，此处尚无
+            # current_message_text，传 None 让 _trigger_post_tool_use 走就地重扫兜底。
+            return self._execute_mcp_tool(
+                tool_name, args, trigger_hooks=trigger_hooks, current_message_text=None, hook_messages=hook_messages
+            )
 
         # ========== 工具执行前的有效性检查 ==========
         # 在 UI 关闭场景下，即使方法开头检查通过，
@@ -976,7 +967,7 @@ class ToolExecutor:
         _reg = ToolRegistry.get_instance().get(tool_name)
         executor = None
         if _reg is not None and _reg.impl is not None:
-            executor = self._execute_registered_tool(_reg, args, local_session_id)
+            executor = self._execute_registered_tool(_reg, args, local_session_id, hook_context)
 
         if executor:
             try:
@@ -1000,7 +991,10 @@ class ToolExecutor:
                     result = self._try_auto_lsp_diagnose(tool_name, args, result)
 
                 # Trigger PostToolUse hook（统一方法，含结果回填）
-                self._trigger_post_tool_use(tool_name, args, result, enabled=trigger_hooks)
+                self._trigger_post_tool_use(
+                    tool_name, args, result, enabled=trigger_hooks, current_message_text=current_message_text,
+                    hook_messages=hook_messages,
+                )
 
                 return result
             except Exception as e:
@@ -1008,7 +1002,8 @@ class ToolExecutor:
                 if self._is_write_group(tool_name):
                     self._cleanup_backup_on_failure(local_session_id, local_call_id)
                 err_result = ToolResult(False, error=f"Execution error: {str(e)}")
-                self._trigger_post_tool_use(tool_name, args, err_result)
+                self._trigger_post_tool_use(tool_name, args, err_result, enabled=trigger_hooks,
+                                            current_message_text=current_message_text, hook_messages=hook_messages)
                 return err_result
 
         return ToolResult(False, error=f"Unknown tool: {tool_name}")
@@ -1027,7 +1022,32 @@ class ToolExecutor:
             pass
         return []
 
-    def _execute_registered_tool(self, reg, args: dict, session_id: str) -> Callable:
+    def _current_agent_name(self, hook_context: Optional[Dict] = None) -> str:
+        """当前执行角色名：调用方显式传入优先，否则读引擎当前 agent。"""
+        name = str((hook_context or {}).get("agent_name") or "")
+        if name:
+            return name
+        try:
+            return str(getattr(self._backend.chat_engine, "_current_agent", "") or "")
+        except Exception:
+            return ""
+
+    def _denied_tools_for_call(self, hook_context: Optional[Dict] = None) -> frozenset:
+        """当前角色明确 deny 的工具名（schema 层已裁，插件搜索层同口径过滤）。"""
+        agent_name = self._current_agent_name(hook_context)
+        if not agent_name:
+            return frozenset()
+        try:
+            from app.core.conversation.agent import resolve_denied_tools
+
+            return resolve_denied_tools(getattr(self._backend, "_agent_manager", None), agent_name)
+        except Exception as e:
+            logger.warning(f"[ToolExecutor] denied_tools 计算失败，退化为不过滤: {e}")
+            return frozenset()
+
+    def _execute_registered_tool(
+        self, reg, args: dict, session_id: str, hook_context: Optional[Dict] = None
+    ) -> Callable:
         """构造注册工具（插件）的执行闭包。
 
         工具插件 impl 签名：
@@ -1087,15 +1107,10 @@ class ToolExecutor:
             pass
 
         # 旧 services 键由能力池投影：只有一份实现（providers/tool_core.py）。
-        # 按 surface 过滤，避免把 ui-only 能力投影进工具上下文。
-        from app.plugins.capabilities.catalog import CATALOG as _CAP_CATALOG
-        from app.plugins.capabilities.catalog import LEGACY_MAP as _CAP_LEGACY
-
+        # 键表进程级冻结（_tool_legacy_projection），只消除重复的静态过滤；
+        # pool.legacy / "cap in pool" 仍每次调用，host 相关值不缓存。
         services = {}
-        for _old, _cap in _CAP_LEGACY.items():
-            _spec = _CAP_CATALOG.get(_cap)
-            if _spec is None or "tool" not in _spec.surfaces:
-                continue
+        for _old, _cap in _tool_legacy_projection():
             if _cap in pool:
                 # 用 pool.legacy 而非 pool[_cap]：一个能力可对应多个语义不同的
                 # 旧键（如 agent.read → get_agent_manager / get_agent_prompt），
@@ -1117,6 +1132,7 @@ class ToolExecutor:
             "session_id": session_id,
             "call_id": self._call_id,
             "sub_agent_manager": sub_agent,
+            "window_id": getattr(self._backend, "_window_id", "") or getattr(bt, "_team_window_id", ""),
             "team_window_id": getattr(bt, "_team_window_id", "") if bt else "",
             "team_agent_name": getattr(bt, "_team_agent_name", "") if bt else "",
             # #4（team_create 回填通道）：工具 impl 经此引用调
@@ -1126,7 +1142,13 @@ class ToolExecutor:
             "env": env,
             "services": services,
             "capabilities": pool,
+            # schema 层已按角色裁过；tool_search 的搜索/名录/精确三条路径
+            # 用同一集合过滤，避免「搜到但调不动」的误导。
+            "denied_tools": self._denied_tools_for_call(hook_context),
         }
+
+        if (hook_context or {}).get("is_subagent_call") and reg.name == "send_parent":
+            ctx["parent_messenger"] = hook_context.get("parent_messenger")
 
         # 签名检测：是否接受 tool_ctx（无法检测时尝试注入）
         try:
@@ -1135,17 +1157,34 @@ class ToolExecutor:
             has_ctx = True
 
         def _run():
-            if has_ctx:
-                result = impl(tool_ctx=ctx, **args)
-            else:
-                result = impl(**args)
+            # 主线程守卫：工具 impl 的正常执行面是 worker 线程 / 工具线程池，
+            # 落到主线程就是 UI 冻结源（hook、能力池构建也在 _run 外，这里只量
+            # impl 本身）。只告警不改行为——存量调用点（如插件自动化工具）会
+            # 立刻炸，需要逐个改造而不是拦死。
+            _t0 = time.monotonic()
+            try:
+                if has_ctx:
+                    result = impl(tool_ctx=ctx, **args)
+                else:
+                    result = impl(**args)
+            finally:
+                if threading.current_thread() is threading.main_thread():
+                    _ms = (time.monotonic() - _t0) * 1000
+                    if _ms > _MAIN_THREAD_TOOL_WARN_MS:
+                        logger.warning(
+                            f"[ToolOnMainThread] tool={tool_name} 在主线程执行 {_ms:.0f}ms"
+                            "（应走 worker/工具线程池，长时间持有会冻结界面）"
+                        )
             if isinstance(result, ToolResult):
                 return result
             return ToolResult(True, content=str(result))
 
         return _run
 
-    def _execute_mcp_tool(self, tool_name: str, args: dict, trigger_hooks: bool = True) -> ToolResult:
+    def _execute_mcp_tool(
+        self, tool_name: str, args: dict, trigger_hooks: bool = True, current_message_text: Optional[str] = None,
+        hook_messages: Optional[List[Dict]] = None,
+    ) -> ToolResult:
         """执行 MCP 工具调用"""
         # 执行前检查 ToolExecutor 有效性
         if not self.is_valid():
@@ -1162,20 +1201,28 @@ class ToolExecutor:
             logger.error("[ToolExecutor] _mcp_manager not accessible")
             return ToolResult(False, error="MCP 管理器不可用")
 
-        if not mcp_manager or not mcp_manager.is_connected:
-            return ToolResult(False, error="MCP 未连接，请先配置并连接 MCP 服务器")
+        if not mcp_manager:
+            return ToolResult(False, error="MCP 未连接，请先配置并启用 MCP 连接器")
+        if not mcp_manager.is_connected:
+            return ToolResult(False, error="MCP 未连接。请用 mcp_manage 的 list 查看配置，再用 enable 请求启动目标服务器。")
 
         try:
             result = mcp_manager.call_tool_sync(tool_name, args)
         except TimeoutError as e:
             logger.error(f"[ToolExecutor] MCP tool '{tool_name}' timeout: {e}")
             err_result = ToolResult(False, error="MCP 工具调用超时，请稍后重试")
-            self._trigger_post_tool_use(tool_name, args, err_result, enabled=trigger_hooks)
+            self._trigger_post_tool_use(
+                tool_name, args, err_result, enabled=trigger_hooks, current_message_text=current_message_text,
+                hook_messages=hook_messages,
+            )
             return err_result
         except Exception as e:
             logger.error(f"[ToolExecutor] MCP tool '{tool_name}' raised exception: {e}")
             err_result = ToolResult(False, error=f"MCP 工具执行异常: {str(e)}")
-            self._trigger_post_tool_use(tool_name, args, err_result, enabled=trigger_hooks)
+            self._trigger_post_tool_use(
+                tool_name, args, err_result, enabled=trigger_hooks, current_message_text=current_message_text,
+                hook_messages=hook_messages,
+            )
             return err_result
 
         # 执行后检查 ToolExecutor 有效性（MCP 调用可能耗时较长）
@@ -1184,7 +1231,8 @@ class ToolExecutor:
             # 不再尝试修改 result，避免访问已删除的 QObject 属性
 
         # Trigger PostToolUse hook for MCP tools
-        self._trigger_post_tool_use(tool_name, args, result, enabled=trigger_hooks)
+        self._trigger_post_tool_use(tool_name, args, result, enabled=trigger_hooks,
+                                    current_message_text=current_message_text, hook_messages=hook_messages)
 
         return result
 

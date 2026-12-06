@@ -37,8 +37,10 @@ def _make_main_widget_instance():
     inst._window_id = "win_test"
     inst._exclusive_ui_modes = set()
     inst._attachments = []
+    inst._session_start_hook_ready = None
     inst._session_switched = False
     inst._is_streaming = False
+    inst._deferred_send_pending = 0
     inst._truncation_sentinel = None
     inst._current_assistant_card = None
     inst._current_model_name = "test-model"
@@ -132,6 +134,61 @@ def test_on_send_clicked_preserve_input_keeps_input_area(qapp):
     # 消息仍正常进入对话流
     inst._append_user_message.assert_called_once()
     inst._append_assistant_message.assert_called_once()
+    turn_id = inst._append_user_message.return_value._turn_id
+    assert isinstance(turn_id, str) and inst._append_assistant_message.return_value._turn_id == turn_id
+
+
+@pytest.mark.parametrize("event", ["SessionSend", "SubAgentFinished", "PluginReminder"])
+def test_idle_plugin_send_has_navigable_turn_after_reload(qapp, event):
+    from app.core.conversation.chat_session import ChatSession
+    from app.core.conversation.message_content import find_turn_index, get_user_round_ranges, group_messages_for_display
+    from app.widgets.question_edge_navigator import locate_question_batch, question_previews
+
+    inst = _make_main_widget_instance()
+    session = ChatSession()
+    session.add_user_message("继续")
+    session.add_assistant_message("上一轮")
+    with _patch_send_dependencies():
+        inst._on_send_clicked("继续", hook_event=event, preserve_input=True)
+    user_card = inst._append_user_message.return_value
+    turn_id = user_card._turn_id
+    assert turn_id and inst._append_assistant_message.return_value._turn_id == turn_id
+
+    # 走后台预处理的真实会话写入路径，替代外部模型请求。
+    from app.core.engines.ui.engine import _PreSendWorker
+
+    def send(text, **kwargs):
+        worker = _PreSendWorker(
+            hook_mgr=None, session=session, user_text=text, content_to_store=text, user_prompt_ctx=None,
+            pre_user_ctx=None, post_user_ctx=None, llm_config={}, adapter=MagicMock(), current_agent=None,
+            window_workdir=".", agent_manager=None, tool_executor=None, tools_provider=lambda _: [],
+            turn_id=kwargs["_turn_id"], hook_event=kwargs["_hook_event"],
+        )
+        worker.run()
+        assert worker._error is None
+        return True
+
+    inst.backend = MagicMock()
+    inst.backend.chat_engine.is_streaming = False
+    inst.backend.send_message_to_engine.side_effect = send
+    inst.session_manager.get_current_session.return_value = session
+    for name in ("_sync_batch_structures", "_fix_new_card_message_index", "_advance_visible_batch_window",
+                 "_register_new_cards_into_batches", "_publish_title_request", "_update_history_questions_badge"):
+        setattr(inst, name, MagicMock())
+    inst._send_epoch = 0
+    inst._finish_deferred_send("继续", event, None, None, None, session, inst._append_assistant_message.return_value,
+                               None, user_card=user_card)
+    session.add_assistant_message("本轮")
+    restored = ChatSession.from_dict(session.to_dict())
+    messages = restored.messages
+    assert messages[2]["_turn_id"] == turn_id and messages[2]["_hook_event"] == event
+    assert find_turn_index(messages, turn_id) == 1
+    assert get_user_round_ranges(messages) == [(0, 2), (2, 4)]
+    rows = question_previews(messages)
+    assert len(rows) == 2 and rows[1].key == f"turn:{turn_id}"
+    assert locate_question_batch(group_messages_for_display(messages), rows[1].key) == 2
+    assert inst._count_user_messages(messages) == 2
+    assert inst._find_round_index_from_card_source(restored, inst._append_assistant_message.return_value) == 1
 
 
 def test_on_send_clicked_preserve_input_skips_attachment_merge(qapp):

@@ -8,6 +8,23 @@ import pytest
 
 from loguru import logger
 
+from tests._desktop_isolation import isolate_desktop
+
+isolate_desktop()
+
+
+@pytest.fixture
+def output_config_schema(monkeypatch):
+    import json
+    from app.plugins.contracts.plugin_config import parse_config_schema
+    from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
+
+    name = 'system-message-output'
+    path = Path(__file__).resolve().parents[1] / 'plugins' / name / '.drifox-plugin' / 'plugin.json'
+    registry = PluginConfigRegistry()
+    registry.register(parse_config_schema(name, json.loads(path.read_text(encoding='utf-8'))['config_schema']))
+    monkeypatch.setattr(PluginConfigRegistry, 'get_instance', lambda: registry)
+
 # ⚠️ 必须模块级（收集期生效）：pytest 收集测试文件即触发 app 模块链式
 # import → provider 加载 → codebuddy._bootstrap 启动守护线程；session
 # fixture 首测试前才运行，届时线程已在 urlopen 阻塞（退出期竞态 0x8001010D）。
@@ -21,6 +38,44 @@ os.environ["DRIFOX_NO_CODEBUDDY_REFRESH"] = "1"
 os.environ.setdefault(
     "DRIFOX_DATA_DIR", str(Path(__file__).resolve().parent.parent / ".drifox-test")
 )
+
+
+def _bootstrap_system_im_modules() -> None:
+    """system-im 插件模块预注册（收集期生效）。
+
+    IM 网关实现已从 ``app/gateway/{manager,session_manager,...}``、
+    ``app/core/services/gateway_service.py``、``app/core/engines/gateway``
+    迁入 ``plugins/system-im``。测试按固定模块名 import 插件实现
+    （``system_im_core.*`` / ``system_im_service`` / ``system_im_engine``），
+    必须在测试模块 import 之前完成注册，故放在 conftest 模块级。
+    加载失败不影响其余测试（相关用例会自行报 import 错误）。
+    """
+    import importlib.util
+    import sys
+
+    loader_path = (
+        Path(__file__).resolve().parent.parent / "plugins" / "system-im" / "ui" / "core_loader.py"
+    )
+    try:
+        spec = importlib.util.spec_from_file_location("_system_im_core_loader", str(loader_path))
+        if spec is None or spec.loader is None:
+            return
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        for name in ("core", "engine", "service"):
+            if name == "core":
+                module.load_core()
+            else:
+                try:
+                    module.load_root_module(name)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+_bootstrap_system_im_modules()
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -47,7 +102,9 @@ def _ensure_split_system_plugins_enabled():
             "system-handoff",
             "system-subagent",
             "system-timer",
+            "system-im",
             "worktree-manager",
+            "terminal",
         )
         missing = [
             n
@@ -161,3 +218,48 @@ def plugin_enabled():
         return restore
 
     return _enable
+
+
+@pytest.fixture
+def plugin_reload_host(tmp_path, monkeypatch, qapp):
+    """真实宿主分派与插件发现，所有插件、发现缓存和注册表均隔离。"""
+    from app.core.services.plugin_host_service import PluginHostService
+    from app.plugins import kernel
+    from app.plugins.builtin_reloaders import register_builtin_reloaders
+    from app.plugins.managers.plugin_manager import PluginManager
+    from PySide6.QtCore import QObject
+
+    pm = PluginManager()
+    pm._SYSTEM_PLUGIN_DIR = tmp_path / "system"
+    pm._CLAUDE_USER_SKILLS_DIR = tmp_path / "claude"
+    pm._CLAUDE_PLUGIN_CACHE_DIR = tmp_path / "claude-cache"
+    pm._app_data_dir = tmp_path / "data"
+    pm._initialized = True
+    monkeypatch.setattr(pm, "_discovery_cache_path", lambda: tmp_path / "cache.json")
+    monkeypatch.setattr(pm, "_restore_enabled_from_settings", lambda: None)
+    monkeypatch.setattr(pm, "is_enabled", lambda name: True)
+    monkeypatch.setattr(PluginManager, "_instance", pm)
+    dispatcher = kernel.ComponentReloaderRegistry()
+    monkeypatch.setattr(kernel, "_registry", dispatcher)
+    # 隔离幂等登记簿，避免临时 dispatcher 被进程单例持有。
+    monkeypatch.setattr("app.plugins.builtin_reloaders._BUILTIN_REGISTERED", [])
+    register_builtin_reloaders(dispatcher)
+    svc = PluginHostService.__new__(PluginHostService)
+    QObject.__init__(svc)
+    return pm, svc
+
+
+@pytest.fixture
+def share_file_provider(monkeypatch):
+    """通过正式插件入口注册文件策略和导出事件，并在测试结束时卸载。"""
+    from app.core.sync.config_sync import list_sync_content_providers
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+    registry = UIPluginRegistry()
+    monkeypatch.setattr(UIPluginRegistry, "_instance", registry)
+    plugin = Path(__file__).resolve().parents[1] / "plugins" / "share-history"
+    assert registry.load_plugin("share-history", plugin)
+    try:
+        yield next(p for p in list_sync_content_providers() if p.provider_id == "file:share_records")
+    finally:
+        registry.unload_plugin("share-history")

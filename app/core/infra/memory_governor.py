@@ -12,8 +12,11 @@
 禁止 from-import 这两个名字（int 值拷贝会与真实计数脱钩，闸门/防抖失效）。
 """
 
+import contextlib
 import gc
 import time
+
+from loguru import logger
 
 import shiboken6 as sip
 def _is_sip_deleted(obj) -> bool:
@@ -24,7 +27,7 @@ def _is_sip_deleted(obj) -> bool:
     用于 destroyed 回调 / 清理路径的入口守卫，静默返回 False 兜底。
     """
     try:
-        return shiboken6.isValid(obj)
+        return not sip.isValid(obj)
     except Exception:
         return False
 
@@ -80,7 +83,7 @@ _MIN_RENDERED_CARDS_PER_WINDOW_FLOOR = 3
 # 让子进程涨 216MB、主进程只涨 4MB —— 并发对话的内存主体全在 renderer 子进程，
 # 拿主进程 RSS 当门槛等于永远够不着，强回收永不触发 → 子进程一路涨到 4GB。
 _WEB_MEM_THRESHOLD_MB = 600  # 非活跃窗口：WebEngine 子进程 RSS 触发阈值
-_WEB_MEM_THRESHOLD_MB_ACTIVE = 1000  # 活跃窗口：阈值更高，避免滚动回看时重建抖动
+_WEB_MEM_THRESHOLD_MB_ACTIVE = 800  # 活跃窗口：阈值更高，避免滚动回看时重建抖动
 # 兜底：子进程采样不可用时（无 psutil / 尚未创建 view）退回主进程 RSS 判据
 _MEM_THRESHOLD_TOTAL_MB = 900
 _LRU_RENDERER_KEEP = 8  # 强回收后保留最近活跃 renderer 数
@@ -155,11 +158,11 @@ def _cleanup_global_lru_caches():
     except Exception:
         pass
     try:
-        from app.core.infra.token_estimator import estimate_tokens
+        from app.core.infra.token_estimator import clear_session_token_caches
 
-        estimate_tokens.cache_clear()
-    except Exception:
-        pass
+        clear_session_token_caches()
+    except (ImportError, AttributeError) as e:
+        logger.warning(f"[memory_governor] token 估算缓存清理失败: {e}")
     try:
         from app.widgets.message_card import _render_tool_block_content
 
@@ -172,18 +175,9 @@ def _cleanup_global_lru_caches():
         invalidate_render_caches()
     except Exception:
         pass
-    try:
-        from app.utils.utils import invalidate_icon_cache
-
-        invalidate_icon_cache()
-    except Exception:
-        pass
-    try:
-        from app.utils.provider_icons import invalidate_provider_icon_cache
-
-        invalidate_provider_icon_cache()
-    except Exception:
-        pass
+    # [E2-R] 图标缓存（utils._ICON_CACHE / provider_icons._ICON_CACHE）不再随会话清理：
+    # 两者键空间均与会话无关（前者键=图标名且 QIcon 持主题感知 engine，后者键含
+    # provider 名与主题位），切会话清掉只会导致图标重载；主题切换由键/engine 自行适配。
 
 
 def _compact_process_heap_after_cleanup():
@@ -222,7 +216,6 @@ _GC_FULL_MIN_INTERVAL_S = 120.0
 _gc_partial_count = 0
 _last_gc_full_at = 0.0
 
-
 # ═══════════════ T22 动态阈值闸门（按 RSS 决策，不只按页数） ═══════════════
 
 # 阈值实测依据（T1 外部基线 + T21 静态闭环，2026-11-10）：
@@ -239,6 +232,7 @@ RENDERER_RSS_GATE_HARD_MB = 1200  # renderer 硬阈：kill 重且离屏远的 re
 # 每轮上限/离屏护栏/冷却沿用既有常量（_KILL_BATCH_MAX=12、8/12 批、60s）。
 RENDERER_RSS_GATE_MIN_OFFSCREEN = _OFFSCREEN_BATCHES_FOR_KILL            # 8
 RENDERER_RSS_GATE_MIN_OFFSCREEN_ACTIVE = _OFFSCREEN_BATCHES_FOR_KILL_ACTIVE  # 12
+_T6_DEFICIT_KILL_MB = 300  # T6 差额升级：软阈超出 ≥300MB（≈2 个 renderer）才追加 kill，防抖动下限
 # 活跃视口 ±2 批豁免：min_offscreen(8/12) ≥ 2 已完全覆盖「视口 ±2 批绝不回收」。
 
 def _pid_used_by_alive_windows(pid: int, exclude=None) -> bool:
@@ -337,11 +331,18 @@ def _gate_kill_heavy(host, active: bool) -> int:
     for _rss, _dist, pid in entries[:_KILL_BATCH_MAX]:
         if _pid_used_by_alive_windows(pid, exclude=host):
             continue  # T16 全局护栏：其他窗口在用，跳过
+        # perf(memory): 记账 viewer 多已随卡片 cleanup→detach_viewer 入池，kill
+        # 前同样抑制自愈链（P1-2 与 P1-1 同根，方案 a）
+        viewer = _pool_viewer_for_pid(pid)
+        suppressed = _suppress_viewer_heal(viewer)
         try:
             if host._kill_renderer(pid):
                 killed += 1
                 kill_set.add(pid)
+            elif suppressed:
+                _restore_viewer_after_failed_kill(viewer)
         except Exception:
+            _restore_viewer_after_failed_kill(viewer)
             continue
     if kill_set:
         try:
@@ -407,7 +408,47 @@ def enforce_renderer_rss_gate(host) -> str:
             if web_mb >= RENDERER_RSS_GATE_HARD_MB:
                 actions.append(f"kill({_gate_kill_heavy(host, active)})")
             else:
-                actions.append(f"soft-unload({_gate_soft_unload(host, active)})")
+                # T6 差额升级：deficit ≥300MB 时 soft-unload 之外追加 LRU kill
+                # （单 renderer 均值 170MB，多杀 floor(deficit/170) 个）；
+                # <300 维持纯温和卸载防抖动。记账空（全活跃）时 kill 返回 0 属设计边界。
+                deficit = web_mb - RENDERER_RSS_GATE_SOFT_MB
+                killed = 0
+                if deficit >= _T6_DEFICIT_KILL_MB:
+                    keep = max(
+                        2,
+                        len(getattr(host, "_unloaded_pids", None) or [])
+                        - int(deficit // 170),
+                    )
+                    try:
+                        # [ALERT] L3：kill 动作前埋点（DRIFOX_GOVERNOR_TRACE=1 才落盘）
+                        from app.core.infra.alert_manager import note_governor_action
+
+                        note_governor_action("pre_kill", f"deficit={deficit:.0f}MB active={active}")
+                        killed = int(
+                            host._kill_lru_unloaded_renderers(
+                                keep=keep, min_offscreen=_gate_min_offscreen(active)
+                            )
+                            or 0
+                        )
+                        if killed > 0:
+                            # Y1: 写冷却戳，否则 gate 入口冷却检查对本路径永不生效
+                            host._last_kill_at = time.time()
+                            note_governor_action("post_kill", f"killed={killed}")
+                    except Exception as e:
+                        # Y2: 不静默吞错，对齐 _kill_lru 本体日志惯例
+                        logger.warning(f"[T6] deficit-kill 调用失败: {e}")
+                        killed = 0
+                tag = f"soft-unload({_gate_soft_unload(host, active)})"
+                actions.append(tag + (f"+deficit-kill({killed})" if killed else ""))
+        if actions:
+            # [ALERT] L2：闸门软限触发点（复用既有触发链，不新增动作；InfoBar 投递
+            # 走 alert_manager 内部主线程桥，10min 限频 + 恢复不重弹由其状态机管）
+            try:
+                from app.core.infra.alert_manager import note_gate_soft
+
+                note_gate_soft(main_mb, web_mb, "+".join(actions))
+            except Exception:
+                pass
         return "+".join(actions) if actions else "idle"
     except Exception:
         return "error"
@@ -419,24 +460,130 @@ def enforce_renderer_rss_gate(host) -> str:
 # 累计 +357MB 全部滞留；8 个合计 493MB 低于 RSS 软阈 800 → RSS 闸门不触发
 # （总量应急的设计边界）。本回收器与 enforce_renderer_rss_gate 互补：
 # 闸门管「总量超限」（症状驱动），本函数管「单页空闲」（时间驱动），判据正交。
-RENDERER_IDLE_RECLAIM_S = 600.0  # 空闲 10 分钟。定稿取 600 而非 300：用户切会话
-                                 # 间隔可低至几十秒，300s 会造成「切回即回收」锯齿
+RENDERER_IDLE_RECLAIM_S = 90.0  # 空闲 90s（#37 条 2：420→180，2026-11-15；[#R3] 180→90 压到达下限时间）
+                                  # 依据 t33 §6.2 静置实测：8 个 renderer 静置
+                                  # 合计 540MB 全滞留（池内 pid 占大头）。keep-tab 保留期
+                                  # 与 LRU keep 兜底仍在（活跃视口 ±2 批豁免 +
+                                  # _kept_session_tab 切回复用）。
+                                  # perf: #26 下调 420→180——池侧已有 60s 延迟清池
+                                  # （DRIFOX_WEBVIEW_POOL_IDLE_GC）只清对象不 kill pid，
+                                  # 本参数是 kill pid 的另一层兜底；下调使池侧 env=关
+                                  # 的用户同样受益。两机制正交自洽：清池先行则
+                                  # _idle_pool_pids 候选消失；同拍竞态无害（clear
+                                  # 销毁 viewer 对象，T31 kill pid，互不引用对方状态）
 RENDERER_IDLE_RECLAIM_BATCH_MAX = 6  # 每拍 ≤6 个：常态动作宁慢勿抖（kill 上限 12 的一半）
+
+def _pid_alive(pid: int) -> bool:
+    """perf(memory): 回收路径的 pid 存活探测（45s 低频，允许直接 psutil）。
+
+    与 _kill_renderer 内部直用 psutil 同先例；闸门判定的流式热路径仍走 rss_sampler。
+    """
+    try:
+        import psutil
+
+        psutil.Process(pid)
+        return True
+    except Exception:
+        return False
+
+def _pool_viewer_for_pid(pid: int):
+    """perf(memory): 反查池内持有该 renderer pid 的 viewer（kill 前置抑制用）。"""
+    try:
+        from app.widgets.webview_pool import WebViewPool
+
+        return WebViewPool.get_instance().viewer_for_pid(pid)
+    except Exception:
+        return None
+
+def _suppress_viewer_heal(viewer) -> bool:
+    """perf(memory): kill 前置位 viewer 自愈抑制 + 上下文丢失（P1-1/P1-2）。
+
+    置位后 renderCrashed 自愈链被入口守卫拦截（card_viewers._on_render_crashed），
+    刚 kill 的 renderer 不会被 ~500ms 内拉回；_context_lost=True 让下次 acquire
+    走池的既有 evict 分支销毁死进程实例（复用语义与池禁用/命中失效一致）。
+    返回是否成功置位（失败=viewer 状态不可触碰，调用方按无 viewer 处理）。
+    """
+    if viewer is None:
+        return False
+    try:
+        viewer._heal_suppressed = True
+        viewer._context_lost = True
+        return True
+    except Exception:
+        return False
+
+def _restore_viewer_after_failed_kill(viewer) -> None:
+    """perf(memory): kill 失败（进程仍活，如 AccessDenied/校验拒）回滚抑制与健康态。
+
+    viewer 继续正常参与复用与自愈；属性写入失败时静默（对象可能已销毁）。
+    """
+    if viewer is None:
+        return
+    try:
+        viewer._heal_suppressed = False
+        viewer._context_lost = False
+    except Exception:
+        pass
+
+def _idle_pool_pids() -> list:
+    """#37 条 1：池内空闲 viewer 的 renderer PID 候选（按归还时刻排序，LRU keep 语义）。
+
+    原候选域只有 _unloaded_pids；WebViewPool.pids() 的池内进程（8 个静置
+    540MB 实测）不受空闲回收管辖。读池内 viewer 的归还时间戳
+    （_pool_idle_since，release 时打点；无打点=老实例，跳过不回收）。
+    keep-tab / 在用 pid 的排除在 reclaim_idle_renderers 统一护栏层完成。
+    ⚠️ 兜底不可写成「已空闲足够久」：release 漏打点时每个池内 viewer 一归还
+    即成 kill 候选，2026-11-13 实测每 90s 误杀共享 renderer 触发白底/空白卡。
+    """
+    try:
+        from app.widgets.webview_pool import WebViewPool
+
+        pool = WebViewPool.get_instance()
+    except Exception:
+        return []
+    now = time.time()
+    out = []
+    seen = set()
+    for bucket in pool._idle.values():
+        for viewer in bucket:
+            try:
+                pid = int(getattr(viewer, "_renderer_pid", 0) or 0)
+            except Exception:
+                continue
+            if pid <= 0 or pid in seen:
+                continue
+            seen.add(pid)
+            ts = float(getattr(viewer, "_pool_idle_since", 0) or 0)
+            if not ts:
+                continue  # 无打点（升级前老实例）：宁可不回收，不误判为已超时
+            if now - ts <= RENDERER_IDLE_RECLAIM_S:
+                continue  # 刚归还（LRU keep 新鲜期），不动
+            out.append((ts, pid))
+    return out
 
 def reclaim_idle_renderers(host) -> int:
     """T31：回收记账里空闲超过阈值的离屏 renderer（一期，零打点改动）。
 
-    候选域=本窗口 _unloaded_pids，时间戳直接用登记时的 ts（_unload_batch
-    登记时刻），一期不需要页面 hide 打点。三条判据同时满足才回收：
-    1. 批次距离 ≥ 离屏护栏（8/12 批，覆盖活跃视口 ±2 豁免）
+    候选域（#37 条 1）= 本窗口 _unloaded_pids ∪ WebViewPool 池内空闲 pid
+    （池内进程曾完全不受空闲回收管辖，8 个静置 540MB 全滞留）。
+    记账 ts 沿用 _unload_batch 登记时刻；池内候选 ts=_pool_idle_since（release
+    打点，缺省兼容老实例）。keep-tab/LRU keep 语义保留：池内候选 kill 后由
+    WebViewPool.acquire 的 _is_usable 兜底剔除失效 viewer（kill 前置
+    _heal_suppressed 阻断 renderCrashed 自愈链，否则 ~500ms 内 renderer 被
+    重建回来抵消回收，P1-1），且本窗口 keep-tab
+    （_kept_session_tab）与流式卡片仍由 _pid_still_in_use 护栏保护。
+    三条判据同时满足才回收：
+    1. 批次距离 ≥ 离屏护栏（8/12 批，覆盖活跃视口 ±2 豁免）——仅记账候选适用
     2. 全局护栏：未被任何存活窗口的在用卡片占用（_pid_still_in_use
        实例级检查含流式 _current_assistant_card + 全局跨窗口检查）
     3. 空闲时长 now - ts > RENDERER_IDLE_RECLAIM_S
     动作复用 _kill_renderer（cmdline 双校验），成功后从记账移除并写
     _last_kill_at 冷却（与 RSS 闸门共用 60s）。
 
-    Returns:
-        成功 kill 数量（日志用）。
+    ⚠️ _pid_still_in_use 对池内 pid 恒 True（防止强回收误杀可复用 viewer）——
+    空闲回收路径（本函数）刻意绕过该池护栏：池内 pid 正是本轮要回收的候选，
+    其余护栏（keep-tab / 跨窗口在用 / 流式卡）由 _pid_used_by_alive_windows 与
+    keep-tab 检查承担，二者语义不冲突。
     """
     try:
         now = time.time()
@@ -462,29 +609,80 @@ def reclaim_idle_renderers(host) -> int:
                 continue
             try:
                 if host._pid_still_in_use(pid):
-                    continue  # 本窗口护栏（含流式卡片）
+                    continue  # 本窗口护栏（含流式卡片、keep-tab）
             except Exception:
                 continue
             victims.append((float(ts), pid))  # ts 小 = 空闲最久优先
+        # #37 条 1：池内空闲候选（池护栏只在强回收闸门生效，本路径可收）
+        pool_victims = []
+        keep_pids = set()
+        try:
+            kept = getattr(host, "_kept_session_tab", None)
+            if kept is not None:
+                for card in kept.get("widgets", []):
+                    with contextlib.suppress(Exception):
+                        p = int(getattr(card, "_renderer_pid", 0) or 0)
+                        if p > 0:
+                            keep_pids.add(p)
+        except Exception:
+            pass
+        for ts, pid in _idle_pool_pids():
+            if pid in keep_pids:
+                continue  # keep-tab 保留期：活跃切回复用语义，绝不回收
+            # 🛡️ 池候选刻意绕过 _pid_still_in_use（它对池 pid 恒 True），但必须
+            # 保留其中「卡片共享」判据：renderer-process-limit 下 kill 一个池 pid
+            # 会同时打死用同一 renderer 的可见/流式卡（2026-11-13 kill(n) 同秒崩 n）。
+            # 单独方法只查卡片，不查池，避免自指恒真。
+            try:
+                if host._pid_used_by_cards(pid):
+                    continue
+            except Exception:
+                continue
+            pool_victims.append((float(ts), pid))
+        victims.extend(pool_victims)
         victims.sort()
         killed = 0
         kill_set = set()
+        dead_pids = set()
         for _ts, pid in victims[:RENDERER_IDLE_RECLAIM_BATCH_MAX]:
             if _pid_used_by_alive_windows(pid, exclude=host):
                 continue  # T16/T22 全局护栏
+            viewer = _pool_viewer_for_pid(pid)
+            if viewer is not None and not _pid_alive(pid):
+                # perf(memory): pid 已死（此前已被回收）→ 清池内死 pid（P2-1），
+                # 消除每 45s 重复无效 kill 尝试与 pids() 护栏死条目
+                try:
+                    viewer._renderer_pid = 0
+                except Exception:
+                    pass
+                dead_pids.add(pid)
+                continue
+            suppressed = _suppress_viewer_heal(viewer)
             try:
                 if host._kill_renderer(pid):
                     killed += 1
                     kill_set.add(pid)
+                elif not _pid_alive(pid):
+                    # perf(memory) I2 点位①：kill 失败且进程已不存在（典型：池 clear
+                    # 已销毁 viewer，Chromium 已自行退出）→ 死条目移出记账。P2-1 只
+                    # 覆盖 viewer 在池场景；viewer=None 时 kill 恒 False 且
+                    # suppressed=False，旧实现什么都不做 → 死条目每拍重复探测。
+                    # 活进程 kill 失败（AccessDenied/校验拒）仍保留记账下拍重试。
+                    dead_pids.add(pid)
+                elif suppressed:
+                    _restore_viewer_after_failed_kill(viewer)
             except Exception:
+                _restore_viewer_after_failed_kill(viewer)
                 continue
-        if kill_set:
+        purge = kill_set | dead_pids
+        if purge:
             try:
-                host._unloaded_pids = [e for e in entries if e[0] not in kill_set]
+                host._unloaded_pids = [e for e in entries if e[0] not in purge]
             except Exception:
                 pass
+        if kill_set:
             try:
-                host._last_kill_at = now  # 与 RSS 闸门共用 60s 冷却
+                host._last_kill_at = now  # 与 RSS 闸门共用 60s 冷却；死条目清理（I2）非 kill 动作，不写冷却
             except Exception:
                 pass
         return killed

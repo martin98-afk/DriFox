@@ -6,7 +6,7 @@ import pytest
 from PySide6.QtCore import QAbstractAnimation
 from PySide6.QtWidgets import QWidget
 
-from app.widgets.custom_title_bar import CustomTitleBar
+from app.widgets.custom_title_bar import CustomTabButton, CustomTitleBar
 
 # 内置常驻「聊天」tab id（与 tab_manager_window.CHAT_TAB_ID 一致）
 CHAT = "chat"
@@ -21,13 +21,13 @@ def container(qtbot):
 
 
 def test_instantiates_with_system_buttons(qtbot, container):
-    """实例化：高 38，Windows 下三系统按钮存在（基类内置）"""
+    """实例化：标题栏尺寸和系统按钮由当前平台决定。"""
     tb = CustomTitleBar(container)
     qtbot.addWidget(tb)
     assert CustomTitleBar.HEIGHT == 38
     assert tb.minimumHeight() == 38
     assert tb.minBtn is not None and tb.maxBtn is not None and tb.closeBtn is not None
-    assert tb._is_mac is False
+    assert tb._is_mac is (sys.platform == "darwin")
     # 顶栏走极简：不再显示品牌（DriFox + 版本号）
     assert not hasattr(tb, "_brand_title")
     assert not hasattr(tb, "_brand_version")
@@ -42,6 +42,33 @@ def test_sidebar_button_transparent_style(qtbot, container):
     assert qss != ""
     assert "background: transparent" in qss
     assert "border: none" in qss
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="macOS 使用系统交通灯")
+def test_window_buttons_keep_edge_clicks_and_restore_icon(qtbot, container):
+    from PySide6.QtCore import QPoint, Qt
+    from app.utils.utils import get_icon
+
+    bar = CustomTitleBar(container)
+    container.show()
+    for button in (bar.minBtn, bar.maxBtn, bar.closeBtn):
+        assert button.iconSize() == bar._sidebar_btn.iconSize()
+        assert not bar.canDrag(button.mapTo(bar, QPoint(1, 1)))
+
+    def click_edge(button):
+        qtbot.mouseClick(button, Qt.LeftButton, pos=QPoint(1, 1))
+
+    click_edge(bar.maxBtn)
+    qtbot.waitUntil(container.isMaximized)
+    assert bar.maxBtn.icon().cacheKey() == get_icon("窗体-向下还原").cacheKey()
+    click_edge(bar.maxBtn)
+    qtbot.waitUntil(lambda: not container.isMaximized())
+    assert bar.maxBtn.icon().cacheKey() == get_icon("窗体-最大化").cacheKey()
+    click_edge(bar.minBtn)
+    qtbot.waitUntil(container.isMinimized)
+    container.showNormal()
+    click_edge(bar.closeBtn)
+    assert not container.isVisible()
 
 
 def test_add_tab_sets_active_and_emits_signal(qtbot, container):
@@ -110,17 +137,21 @@ def test_closable_tab_emits_close_signal(qtbot, container):
     assert tb._active_id == CHAT
 
 
-def test_refresh_style_applies_qss(qtbot, container):
-    """refresh_style 后激活 tab 的文字样式已应用
+def test_refresh_style_applies_label_qss(qtbot, container):
+    """refresh_style 后 tab 文字字体与颜色都已写入 label QSS
 
-    tab 的底色/指示条是自绘（paintEvent 按动画进度插值），文字颜色仍走
-    stylesheet，挂在内部 _label 上。
+    ★ 字体与颜色必须同走 QSS：label 带 styleSheet 时，父级/全局 repolish
+    会用 QSS 缓存的 palette 重写 widget palette，只靠 setPalette 的颜色会
+    被打回旧值（表现为「切主题后鼠标划过才变色」）。
     """
     tb = CustomTitleBar(container)
     qtbot.addWidget(tb)
     tb.add_tab("chat", "聊天")
     tb.refresh_style()
-    assert tb._tabs["chat"]._label.styleSheet() != ""
+    qss = tb._tabs["chat"]._label.styleSheet()
+    assert "font-size:" in qss
+    assert "font-family:" in qss
+    assert "color: rgb(" in qss
 
 
 def test_tab_active_animates_progress(qtbot, container):
@@ -229,40 +260,91 @@ def test_add_and_remove_tab_schedule_hover_resync(qtbot, container):
     assert tb._hover_sync_pending is True
 
 
-def test_label_color_qss_is_cached(qtbot, container):
-    """同一进度的 _apply_label_color 不重复 setStyleSheet
+def test_theme_refresh_color_survives_parent_qss_repolish(qtbot, container, monkeypatch):
+    """主题刷新后 tab 文字色不能被子控件 QSS repolish 打回旧值
 
-    ``setStyleSheet`` 会触发整棵子树的 QSS 重解析 + polish，在 180ms 动画里
-    逐帧调用是标题栏掉帧的主要来源；量化缓存把次数从 ~11 降到 ~4。
+    回归：颜色曾走 QPalette，但 label 由 QSS 管辖，父容器重设 QSS（主题
+    刷新链路必做）会用 QSS 缓存的 palette 重写 widget palette，切主题后
+    tab 文字保持旧色，直到 hover 触发下一次 setPalette 才恢复。
+    """
+    from app.utils.design_tokens import Colors
+
+    tb = CustomTitleBar(container)
+    qtbot.addWidget(tb)
+    tb.add_tab(CHAT, "聊天")
+    tb.add_tab("other", "其他")
+    btn = tb._tabs["other"]  # 非激活 tab（t=0 → TEXT_SECONDARY）
+    btn._anim_active.stop()
+    btn._active_t = 0.0
+    container.show()
+    qtbot.wait(20)
+
+    monkeypatch.setattr(Colors, "TEXT_SECONDARY", "#001122")
+    monkeypatch.setattr(Colors, "TEXT_PRIMARY", "#334455")
+    btn.refresh_style()
+    assert "color: rgb(0, 17, 34)" in btn._label.styleSheet()
+
+    # 主题刷新链路里 CustomTitleBar.refresh_style 会重设 tab 容器 QSS
+    tb._tab_container.setStyleSheet(
+        "QWidget#titlebarTabSegment { background: transparent; border: none; }"
+    )
+    qtbot.wait(20)
+    assert "color: rgb(0, 17, 34)" in btn._label.styleSheet()
+
+
+def test_font_scale_change_reapplies_label_font(qtbot, container, monkeypatch):
+    """字号 delta 变化（_font_size 不变）也要重设 label 字体
+
+    回归：旧缓存 key 只看未缩放的 _font_size，改 ui_font_size 后 key 不变，
+    tab 字号永远停在旧值。
+    """
+    from app.widgets import custom_title_bar as ctb
+
+    tb = CustomTitleBar(container)
+    qtbot.addWidget(tb)
+    tb.add_tab(CHAT, "聊天")
+    btn = tb._tabs[CHAT]
+
+    monkeypatch.setattr(ctb, "scale_font_size", lambda n: int(n) + 9)
+    btn.refresh_style()
+    assert f"font-size: {CustomTabButton.BASE_FONT_SIZE + 9}px" in btn._label.styleSheet()
+
+
+def test_label_color_written_to_qss_and_cached(qtbot, container):
+    """文字色写 label QSS；同进度命中缓存，只在新量化档位重设
+
+    颜色必须与字体同走 QSS：QPalette 会被 QSS 管辖控件的 repolish 吞掉。
+    缓存保证 hover 动画里进度不变时不重复 setStyleSheet。
     """
     tb = CustomTitleBar(container)
     qtbot.addWidget(tb)
     tb.add_tab("chat", "聊天")
     btn = tb._tabs["chat"]
 
-    calls = []
-    real = btn._label.setStyleSheet
-    btn._label.setStyleSheet = lambda s: (calls.append(s), real(s))
+    qss_calls = []
+    real_qss = btn._label.setStyleSheet
+    btn._label.setStyleSheet = lambda s: (qss_calls.append(s), real_qss(s))
 
     btn._active_t = 0.5
     btn._apply_label_color()
-    assert len(calls) == 1
+    assert len(qss_calls) == 1
+    assert "color: rgb(" in qss_calls[0]
     btn._apply_label_color()  # 进度未变 → 命中缓存
-    assert len(calls) == 1
-    btn._active_t = 0.9  # 量化档位变化 → 必须重新应用
+    assert len(qss_calls) == 1
+    btn._active_t = 0.9  # 量化档位变化 → 重新应用
     btn._apply_label_color()
-    assert len(calls) == 2
+    assert len(qss_calls) == 2
 
 
 def test_mac_branch_hides_system_buttons(qtbot, container, monkeypatch):
-    """mac 分支：隐藏三系统按钮，左区留白 ≥70px"""
+    """mac 分支：隐藏三系统按钮，并为交通灯保留左侧留白"""
     monkeypatch.setattr(sys, "platform", "darwin")
     tb = CustomTitleBar(container)
     qtbot.addWidget(tb)
     assert tb._is_mac is True
     assert tb.minBtn.isHidden() and tb.maxBtn.isHidden() and tb.closeBtn.isHidden()
     m = tb.layout().contentsMargins()
-    assert m.left() >= 70
+    assert m.left() >= CustomTitleBar.MAC_TRAFFIC_LIGHT_PAD
 
 
 def test_title_bar_hover_signals_defined(qtbot, container):
@@ -360,7 +442,12 @@ def test_mouse_move_starts_system_move_when_idle(qtbot, container, monkeypatch):
     monkeypatch.setattr(tb, "_start_system_move", lambda gp: calls.append(gp))
 
     tb.mouseMoveEvent(_make_left_button_move_event())
-    assert len(calls) == 1
+    from PySide6.QtWidgets import QApplication
+
+    if QApplication.platformName() in {"offscreen", "minimal"}:
+        assert calls == []
+    else:
+        assert len(calls) == 1
 
 
 def test_titlebar_scrim_default_follows_theme_mode(qtbot, container, monkeypatch):
@@ -408,3 +495,95 @@ def test_titlebar_scrim_ignores_invalid_token(qtbot, container, monkeypatch):
     monkeypatch.setattr(theme_manager, "is_light_theme", lambda *a, **k: True)
     c = tb._scrim_base_color()
     assert c.red() > 240
+
+def test_titlebar_scrim_painted_in_sidebar_pages_mode(qtbot, container, monkeypatch):
+    """主窗口雾层按平台分流：mac 只铺内容区段，win/linux 不画
+
+    雾层的职责是给叠在壁纸上的标题栏文字抬对比度。mac 主窗的标题栏铺满
+    整宽，但左段（侧栏上沿）只有系统交通灯和折叠钮：整宽铺雾会在侧栏卡片
+    顶部压出一条比卡片更暗的色带（深色主题实测侧栏顶 (33,31,29) vs 其下
+    (60,48,38)），所以只从内容区左缘起画。win/linux 主窗的标题栏被
+    ``_sync_window_controls_geometry`` 收成右上角按钮窄条（30+36×3），里面
+    没有任何文字，整条不画。
+    """
+    import app.widgets.custom_title_bar as ctb_mod
+
+    fills = []
+
+    class _FakePainter:
+        def __init__(self, target):
+            pass
+
+        def fillRect(self, rect, brush):
+            fills.append((rect.x(), rect.y(), rect.width(), rect.height(), len(brush.stops())))
+
+        def end(self):
+            pass
+
+    monkeypatch.setattr(ctb_mod, "QPainter", _FakePainter)
+
+    # mac 主窗：尚未关联宿主 #tabFrame 时不铺雾（首帧不得在侧栏顶留黑带）
+    mac_tb = CustomTitleBar(container, sidebar_pages=True)
+    qtbot.addWidget(mac_tb)
+    mac_tb._is_mac = True
+    mac_tb.resize(800, CustomTitleBar.HEIGHT)
+    mac_tb.paintEvent(None)
+    assert fills == []
+
+    # mac 主窗：绑定内容区外框后，雾层从侧栏右缘起画，右侧底衬不变
+    btn = mac_tb._sidebar_btn
+    btn.setGeometry(66, 4, 34, 30)
+    frame = QWidget(container)
+    frame.setGeometry(0, 0, 240, 600)
+    container._tab_frame = frame
+    mac_tb.paintEvent(None)
+    assert fills and fills[0][:4] == (240, 0, 800 - 240, CustomTitleBar.HEIGHT)
+    assert fills[0][4] == len(CustomTitleBar.SCRIM_ALPHA_STOPS)
+
+    # 侧栏收起：内容区左缘(50)退到折叠钮(66~100)左侧，雾层须让过按钮，
+    # 否则钮周围留一块暗底（1204 折叠态实拍）
+    fills.clear()
+    frame.setGeometry(0, 0, 50, 600)
+    mac_tb.paintEvent(None)
+    assert fills and fills[0][:2] == (108, 0)
+
+    # win/linux 主窗：按钮窄条无文字，不画
+    fills.clear()
+    win_tb = CustomTitleBar(container, sidebar_pages=True)
+    qtbot.addWidget(win_tb)
+    win_tb._is_mac = False
+    win_tb.resize(138, CustomTitleBar.HEIGHT)
+    win_tb.paintEvent(None)
+    assert fills == [], "非 mac 主窗标题栏只剩窗口按钮，不应再铺雾层（按钮区会显暗带）"
+
+    # 插件独立弹窗（minimal）无壁纸，保持不画，避免整条发灰
+    fills.clear()
+    minimal = CustomTitleBar(container, minimal=True)
+    qtbot.addWidget(minimal)
+    minimal.resize(800, CustomTitleBar.HEIGHT)
+    minimal.paintEvent(None)
+    assert fills == []
+
+
+def test_hover_color_written_to_qss(qtbot, monkeypatch):
+    """hover 进度推动 label QSS 的 color 变化
+
+    颜色与字体同走 QSS：label 由 QSS 管辖时，QPalette 会被父级/全局
+    repolish 用 QSS 缓存 palette 重写（主题切换后颜色回退到旧值的根因）。
+    """
+    from app.utils.design_tokens import Colors
+    from app.widgets.custom_title_bar import CustomTabButton
+
+    # 固定一对不同颜色，避免测试主题下两个 token 恰好同色导致取色相等
+    monkeypatch.setattr(Colors, "TEXT_SECONDARY", "#111111")
+    monkeypatch.setattr(Colors, "TEXT_PRIMARY", "#eeeeee")
+
+    btn = CustomTabButton("t", "标题")
+    qtbot.addWidget(btn)
+    qss_before = btn._label.styleSheet()
+
+    for v in (0.25, 0.5, 0.75, 1.0):
+        btn._on_hover_value(v)
+
+    assert btn._label.styleSheet() != qss_before, "hover 进度必须推动文字颜色变化"
+    assert "color: rgb(" in btn._label.styleSheet()

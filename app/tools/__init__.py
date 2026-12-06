@@ -147,7 +147,7 @@ class BuiltinTools(QObject):
 
     def gitee_upload(self, local_path: str) -> ToolResult:
         """将本地文件上传至 Gitee 仓库，返回公开下载链接（平台能力，供 upload_file 工具服务调用）"""
-        from app.gateway.utils.gitee_uploader import GiteeUploader
+        from app.core.net.gitee_uploader import GiteeUploader
         from app.utils.utils import resolve_path
 
         full_path = resolve_path(self.workdir, local_path)
@@ -242,6 +242,15 @@ def _ensure_plugin_tools_loaded() -> None:
         logger.warning(f"[BuiltinTools] 插件工具加载失败（60s 后可重试）: {e}")
 
 
+def plugin_tools_ready() -> bool:
+    """只读判定：系统插件工具是否已加载（不触发加载，不碰保险丝本体）
+
+    [PERF #5f] 供启动期消费方（tool_permission_controller._complete_toggles）
+    短路同步加载：首窗构造段不付 163ms 保险丝成本，完整补全由注册完成后
+    的 on_change 补跑链负责。
+    """
+    return _plugin_tools_loaded
+
 def _invalidate_schema_cache(version: int) -> None:
     """ToolRegistry 变更监听：registry 版本变化时失效 get_builtin_tools_schema 缓存"""
     global _CACHE_RESULT
@@ -295,7 +304,7 @@ def get_builtin_tools_schema(agent_manager=None, builtin_tools=None, session_id:
         and _CACHE_VERSION == current_version
         and _CACHE_AGENT_REF is agent_manager  # 引用比对：agent 实例更换即失效（多窗口隔离）
     ):
-        result = copy.deepcopy(_CACHE_RESULT)
+        result = _shallow_clone_schemas(_CACHE_RESULT)
         # 对话前 schema 过滤（缓存之后应用，助手权限档位等按 owner 裁剪）
         try:
             result = ToolRegistry.get_instance().apply_schema_filters(result, {"session_id": session_id})
@@ -333,24 +342,13 @@ def get_builtin_tools_schema(agent_manager=None, builtin_tools=None, session_id:
         except Exception as e:
             logger.warning(f"[BuiltinTools] 读取动态描述构造器失败: {e}")
 
-    # 动态生成 subagent_para 工具描述
-    # 委托消息自包含纪律（源自 WorkBuddy A2A 协议）：子智能体默认看不到主对话，
-    # 委托方必须在 description 里写全背景/目标/约束/期望产出，否则任务必然跑偏。
-    subagent_para_desc = (
-        "批量分发子智能体任务(并行执行)。调完不可等，继续调其他工具或结束本轮；"
-        "完成后系统发[后台任务状态]，届时用 subagent_status 查。"
-        "\n委托消息自包含：子智能体看不到当前对话。description 须写全背景/目标/约束/期望产出，"
-        "大段资料放 context，含糊指代换成具体名称/路径/结论。"
-    )
-    if subagent_names:
-        subagent_para_desc += "\n\n可用子智能体见系统提示 ## Available Subagents。"
-
     for schema in schemas:
         name = schema.get("function", {}).get("name", "")
-        if name == "subagent_para":
-            schema["function"]["description"] = subagent_para_desc
-        elif name == "bash":
+        if name == "bash":
             schema["function"]["description"] += f"\n\n当前平台: {platform.system()}。"
+        elif name == "lsp":
+            # 静态文案：不拼已启动 LSP 清单（启停会改 tools 前缀）
+            schema["function"]["description"] += "\n\n用 lsp 工具查询当前 LSP 状态。"
         else:
             builder = description_builders.get(name)
             if callable(builder):
@@ -367,22 +365,6 @@ def get_builtin_tools_schema(agent_manager=None, builtin_tools=None, session_id:
         except Exception:
             pass
 
-    # 动态注入 LSP 服务器状态到 lsp 工具描述
-    try:
-        from app.core.lsp.lsp_manager import get_lsp_manager
-
-        lsp_mgr = get_lsp_manager()
-        clients = lsp_mgr._clients
-        if clients:
-            running = [n for n, c in clients.items() if c.is_running]
-            status_text = f"已启动LSP: {', '.join(running) if running else '(无)'}。"
-            for schema in schemas:
-                if schema.get("function", {}).get("name", "") == "lsp":
-                    schema["function"]["description"] += f"\n\n{status_text}"
-                    break
-    except Exception:
-        pass
-
     # 写入缓存
     _CACHE_RESULT = schemas
     _CACHE_TIMESTAMP = now
@@ -396,3 +378,36 @@ def get_builtin_tools_schema(agent_manager=None, builtin_tools=None, session_id:
     except Exception as e:
         logger.warning(f"[BuiltinTools] schema 过滤失败，返回全量: {e}")
     return result
+
+
+def compact_tool_schemas(schemas: List[Dict], *, is_subagent_call: bool = False) -> List[Dict]:
+    """投影本次调用的工具，替代工具可见时才收起兼容入口。"""
+    visible = {schema["function"]["name"] for schema in schemas}
+    hidden = {
+        entry.name for entry in ToolRegistry.get_instance().list()
+        if entry.metadata.get("superseded_by") in visible
+    }
+    if not is_subagent_call and "send_parent" in visible:
+        hidden.add("send_parent")
+    return [schema for schema in schemas if schema["function"]["name"] not in hidden] if hidden else schemas
+
+
+def _shallow_clone_schemas(schemas: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """schema 两层浅克隆（O(n) 指针级）：新 list + 每项顶层 dict 克隆 + 其
+    "function" 子 dict 克隆，parameters/description 等叶子共享。
+
+    [PERF] 2026-11-19 #12：替换每轮 LLM 调用的全量 deepcopy（35+ 工具规模
+    下递归深拷贝是主线程热点）。唯一已知写点（get_builtin_tools_schema 内
+    description 注入 / lsp 状态追加 / schema 过滤器裁剪）均落在克隆层，
+    不穿透 _CACHE_RESULT 与 registry 原始注册数据；叶子共享依赖约定：
+    调用方不得原地改 parameters 等叶子（未来新增写点须同步扩层）。
+    """
+    out: List[Dict[str, Any]] = []
+    for s in schemas:
+        if isinstance(s, dict):
+            s = dict(s)
+            fn = s.get("function")
+            if isinstance(fn, dict):
+                s["function"] = dict(fn)
+        out.append(s)
+    return out

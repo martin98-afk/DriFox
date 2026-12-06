@@ -43,7 +43,7 @@ def fresh_registry():
 class _FakeBuiltinTools:
     """ToolExecutor.is_valid/_try_recover_mcp_prefix 所需的最小编成对象。
 
-    非 QObject：shiboken6.isValid() 抛异常 → is_valid 走 except pass → True。
+    非 QObject：not shiboken6.isValid() 抛异常 → is_valid 走 except pass → True。
     _mcp_manager 提供 is_connected=False 的假 MCP 管理器（生产单例恒存在）。
     """
 
@@ -107,10 +107,12 @@ class TestPluginDispatch:
         _register("t_ctx", _schema("t_ctx"), impl)
         ex = _new_executor(workdir="/proj", session_id="s9", call_id="c9")
 
+        ex._builtin_tools._team_window_id = "chat-a"
         r = ex.execute("t_ctx", {})
         assert r.success
         ctx = captured["ctx"]
         assert ctx["workdir"] == "/proj"
+        assert ctx["window_id"] == "chat-a"
         assert ctx["session_id"] == "s9"
         assert ctx["call_id"] == "c9"
         # services 注入窗口级状态容器（插件自包含关键）

@@ -8,9 +8,12 @@
 
 import ctypes
 import sys
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from PySide6.QtCore import QEasingCurve, QSize
+
+if TYPE_CHECKING:
+    from PySide6.QtGui import QColor
 
 
 # ─── 字体/字号缓存 ──────────────────────────────────────────
@@ -54,21 +57,41 @@ def invalidate_font_cache() -> None:
         pass
 
 
+def system_font_family() -> str:
+    """系统界面字体；Windows 的菜单字体能正确解析本地化字体。"""
+    from PySide6.QtGui import QFontDatabase, QGuiApplication
+    from PySide6.QtWidgets import QApplication
+
+    if not isinstance(QGuiApplication.instance(), QGuiApplication):
+        return "sans-serif"
+    if sys.platform == "win32" and isinstance(QGuiApplication.instance(), QApplication):
+        return QApplication.font("QMenu").family()
+    return QFontDatabase.systemFont(QFontDatabase.GeneralFont).family()
+
+
 def _get_global_font() -> str:
-    """获取全局字体名称，用于样式表（缓存）"""
+    """当前界面字体族名（用户设置优先，缺省用系统字体）。
+
+    插件拼样式表时用；SDK 里以 global_font_family 导出。
+    QSS 里的字体族必须显式写出，部分控件会被父级 QSS 覆盖。
+    """
     global _cached_font_family
-    if _cached_font_family is not None:
-        return _cached_font_family
-    try:
+    if _cached_font_family is None:
         from app.utils.config import Settings
 
-        _cached_font_family = Settings.get_instance().llm_font_family.value
-    except Exception:
-        try:
-            _cached_font_family = Settings.get_instance().canvas_font_selected.value
-        except Exception:
-            _cached_font_family = "Segoe UI"
+        _cached_font_family = Settings.get_instance().ui_font_family.value or system_font_family()
     return _cached_font_family
+
+
+def chat_font_family() -> str:
+    """正文独立选取字体，沿用旧版保存的字体。"""
+    from app.utils.config import Settings
+
+    return Settings.get_instance().llm_font_family.value or system_font_family()
+
+
+def chat_font_css() -> str:
+    return f"font-family: '{chat_font_family()}';"
 
 
 def _get_font_family_css() -> str:
@@ -135,6 +158,11 @@ def get_ui_font_size() -> int:
 
 def scale_font_size(size: int) -> int:
     # 确保缓存已填充（首次调用时），后续直接用缓存值
+    """按用户字号设置缩放字体尺寸（最小 8px）。
+
+    插件自绘界面时用：scale_font_size(14) 得到当前应显示的像素值。
+    不要硬编码 px——用户改字号后硬编码不会跟随。
+    """
     if _cached_font_size_key is None:
         get_ui_font_size_key()
     return max(8, int(size) + _cached_font_size_delta)
@@ -151,6 +179,10 @@ def scale_icon_size(size: int) -> int:
 
 
 def font_size_css(size: int) -> str:
+    """返回可拼进样式表的 font-size 片段（已按用户字号缩放）。
+
+    例：QLabel.setStyleSheet(font_size_css(14)) → 'font-size: 16px;'。
+    """
     return f"font-size: {scale_font_size(size)}px;"
 
 
@@ -189,6 +221,7 @@ def apply_font_size_to_widget(widget, base_size: int = 14):
     from qfluentwidgets.components.settings.setting_card import SettingCard
     from qfluentwidgets.components.settings.expand_setting_card import ExpandSettingCard
     from qfluentwidgets.components.widgets.switch_button import SwitchButton
+    from qfluentwidgets.components.widgets.info_badge import InfoBadge
 
     setting_cards = []
     switches = []
@@ -203,6 +236,16 @@ def apply_font_size_to_widget(widget, base_size: int = 14):
         if id(child) in _seen:
             continue
         _seen.add(id(child))
+        # 角标不跟随正文字号：InfoBadge 是图标级微排版，qfluentwidgets 构造时固定
+        # setFont(11)，其 qss 只有 padding/color（无 font-size），一旦被下面统一
+        # setFont 覆盖，胶囊会按正文字号撑大（UI.FontSize=5 时 11px→19px，宽度
+        # 44px 挂到 28px 按钮上盖住相邻图标）。这里钉回 11px，幂等。
+        if isinstance(child, InfoBadge):
+            bf = child.font()
+            if bf.pixelSize() != 11:
+                bf.setPixelSize(11)
+                child.setFont(bf)
+            continue
         # setFont 覆盖递归字体
         # [PERF] 仅当像素大小/字族与目标不一致时才 setFont：
         # 全树可达数千控件（长会话消息卡），无变化时 setFont 仍触发
@@ -494,6 +537,13 @@ class Colors:
     ARCHIVED_CARD_BG = "rgba(255, 180, 100, 0.08)"
     ARCHIVED_CARD_BORDER = "rgba(255, 150, 80, 0.2)"
 
+    # ── 工具调用卡标题色（三态语义） ──────────────────
+    # 折叠头标题（工具名/意图说明）的颜色，可经主题 YAML 同名小写键覆盖：
+    # tool_title / tool_title_mcp / tool_title_subagent
+    TOOL_TITLE = "#FFA500"  # 普通工具
+    TOOL_TITLE_MCP = "#00BCD4"  # MCP 工具
+    TOOL_TITLE_SUBAGENT = "#9C27B0"  # 子智能体任务
+
     # ── 语法高亮色 ────────────────────────────────────
     SYNTAX_STEP = "#4EC9B0"
     SYNTAX_TOOL = "#DCDCAA"
@@ -582,6 +632,10 @@ class Colors:
             return
         cls._cached_theme_items = current_items
 
+        # YAML 的可选项未声明时使用类定义的默认值，避免沿用上一个主题的覆盖值。
+        for attr, default in _THEME_TOKEN_DEFAULTS.items():
+            setattr(cls, attr, default)
+
         # 1. 特殊处理：CARD_BG 需要 {alpha} 模板
         if "card_bg" in theme:
             cls.CARD_BG = (
@@ -660,6 +714,9 @@ class Colors:
         return True
 
 
+_THEME_TOKEN_DEFAULTS = {attr: getattr(Colors, attr) for attr in Colors._get_theme_sourced_attrs()}
+
+
 # Colors.refresh() 已延迟到首次调用时执行（ThemeManager 懒加载），
 # 在 setup_ui 等入口点由显式 Colors.refresh() 调用触发。
 # 移除模块级调用以加速 import 阶段。
@@ -729,23 +786,59 @@ class Animations:
     def motion_enabled(cls) -> bool:
         """系统未开启「减少动态效果」时返回 True。
 
+        应用内「始终播放动效」（外观页）为真时无条件返回 True：系统级辅助
+        功能偏好常被优化工具/精简镜像改成关闭，用户看不到任何过渡动画时
+        需要一个显式逃生口。
+
         消费方约定：返回 False 时跳过动画、直接把属性置为终值
-        （保留状态反馈，去掉运动过程）。结果进程内缓存一次。
+        （保留状态反馈，去掉运动过程）。系统检测结果进程内缓存一次。
         """
+        if cls._motion_override():
+            return True
         if cls._reduce_motion is None:
             cls._reduce_motion = cls._detect_reduce_motion()
         return not cls._reduce_motion
 
     @staticmethod
+    def _motion_override() -> bool:
+        """读外观设置「始终播放动效」；配置层不可用时按未开启处理"""
+        try:
+            from app.utils.config import Settings
+
+            instance = Settings._instance  # 不触发懒初始化（无配置即无覆盖）
+            if instance is None:
+                return False
+            return bool(instance.ui_motion_always_on.value)
+        except Exception:
+            return False
+
+    @classmethod
+    def refresh_reduce_motion(cls) -> None:
+        """丢弃系统偏好探测缓存（系统开关在运行期被改动后重新探测）"""
+        cls._reduce_motion = None
+
+    @staticmethod
     def _detect_reduce_motion() -> bool:
-        """读取系统动画偏好；仅实现 Windows，其他平台视为开启动画。"""
+        """读取系统动画偏好；Windows/macOS 实现，其他平台视为开启动画。"""
         if sys.platform == "win32":
             try:
-                # SPI_GETCLIENTAREAANIMATION = 0x1042：pvParam 收到 BOOL，
-                # True = 客户区动画开启。查询失败按「开启动画」处理。
-                v = ctypes.c_bool(True)
-                ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(v), 0)
-                return not v.value
+                # SPI_GETCLIENTAREAANIMATION = 0x1042：pvParam 收 BOOL。Win32 的
+                # BOOL 是 4 字节 int，用 c_bool（1 字节）会被越界写 3 字节。
+                # 返回 0 = 查询失败，按「开启动画」处理。
+                v = ctypes.c_int(0)
+                ok = ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(v), 0)
+                if not ok:
+                    return False
+                return v.value == 0
+            except Exception:
+                return False
+        if sys.platform == "darwin":
+            try:
+                # macOS「减少动态效果」辅助功能偏好。AppKit（pyobjc）缺失
+                # 或查询失败按「开启动画」处理（与旧 Windows 失败分支同口径）。
+                from AppKit import NSWorkspace
+
+                return bool(NSWorkspace.sharedWorkspace().accessibilityDisplayShouldReduceMotion())
             except Exception:
                 return False
         return False
@@ -1190,6 +1283,76 @@ class ComboBoxStyles:
 
 
 
+def get_icon_button_style(radius: int = 6) -> str:
+    """图标按钮统一样式：透明底 + 主题 hover 圆角块
+    标题栏「切换页面」与侧栏「新建对话」行尾三点共用，避免两处各写一份
+    QSS 后颜色/圆角漂移。
+    """
+    Colors.refresh()
+    return f"""
+        QPushButton {{
+            background: transparent;
+            border: none;
+            border-radius: {int(radius)}px;
+            padding: 0;
+            outline: none;
+        }}
+        QPushButton:hover {{
+            background: {Colors.TAB_HOVER_BG};
+        }}
+    """
+
+
+def get_popup_menu_container_style(min_width: int = 0) -> str:
+    """弹窗菜单容器样式：10px 圆角 + 实底卡片 + 1px 边框
+
+    只含 QMenu 块。自绘行（QWidgetAction）的菜单只能用这一层：一旦再叠加
+    QMenu::item padding 或 QSS min-width，QMenu 的窗口宽度会和 action 行宽度
+    脱钩，选中行底色填不满。
+    Args:
+        min_width: 菜单最小宽度（px），0 表示不限制。
+    """
+    Colors.refresh()
+    width_css = f"min-width: {int(min_width)}px;" if min_width else ""
+    return f"""
+        QMenu {{
+            background: {Colors.CARD_BG.format(alpha=255)};
+            border: 1px solid {Colors.BORDER};
+            border-radius: 10px;
+            padding: 5px;
+            {width_css}
+        }}
+    """
+
+
+def get_popup_menu_style(min_width: int = 0) -> str:
+    """动作菜单（QAction）统一样式：容器 + 行高亮 + 分隔线
+
+    左 padding 24 留出 checkable 项的对勾列。
+    Args:
+        min_width: 菜单最小宽度（px），0 表示不限制。
+    """
+    return get_popup_menu_container_style(min_width) + f"""
+        QMenu::item {{
+            padding: 7px 14px 7px 24px;
+            border-radius: 6px;
+            color: {Colors.TEXT_PRIMARY};
+            {font_size_css(13)}
+        }}
+        QMenu::item:selected {{
+            background: {Colors.TAB_HOVER_BG};
+        }}
+        QMenu::item:disabled {{
+            color: {Colors.TEXT_MUTED};
+        }}
+        QMenu::separator {{
+            height: 1px;
+            background: {Colors.BORDER};
+            margin: 4px 8px;
+        }}
+    """
+
+
 def get_unified_scrollbar_style(width: int = 6) -> str:
     """全局统一的滚动条样式 — 现代简约、薄而精致、主题感知
 
@@ -1586,8 +1749,11 @@ def make_card_content_opaque(content, container_alpha: int = 246) -> bool:
     try:
         from PySide6.QtGui import QPalette
 
+        content._drifox_card_surface_alpha = container_alpha
         color = card_container_surface_color(container_alpha)
         pal = content.palette()
+        if content.autoFillBackground() and pal.color(QPalette.Window) == color:
+            return True
         pal.setColor(QPalette.Window, color)
         content.setPalette(pal)
         content.setAutoFillBackground(True)
@@ -1616,6 +1782,8 @@ def make_scroll_content_opaque(content, fg: str, alpha: int, backdrop: str) -> b
     try:
         color = opaque_surface_color(fg, alpha, backdrop)
         pal = content.palette()
+        if content.autoFillBackground() and pal.color(content.backgroundRole()) == color:
+            return True
         pal.setColor(content.backgroundRole(), color)
         content.setPalette(pal)
         content.setAutoFillBackground(True)

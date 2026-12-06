@@ -12,7 +12,8 @@ from typing import Any
 
 from loguru import logger
 
-from app.plugins.capabilities.providers import model_meta, net_sync, process_core
+from app.plugins.capabilities.providers import model_meta, net_sync, plugin_host, process_core
+from app.plugins.capabilities.providers._shared_policy import tool_policy_api as _tool_policy_api
 from app.utils.info_bar_guard import post_to_main
 
 
@@ -128,6 +129,130 @@ def _window_active(host: Any):
     return current
 
 
+def _live_session(window_id, session_id):
+    """只解析当前确实承载该会话的窗口，过期动作直接失效。"""
+    if not window_id or not session_id:
+        return None
+    win = _resolve_window_by_id(window_id)
+    if win is None:
+        from app.core.infra.window_registry import alive_window_instances
+
+        win = next((w for w in alive_window_instances() if w._window_id == window_id), None)
+    if win is None or getattr(win, "_is_destroyed", False):
+        return None
+    current = win.session_manager.get_current_session()
+    return win if current and current.session_id == session_id else None
+
+
+def _raise_main_window(top):
+    if top is None:
+        return False
+    if top.isMinimized():
+        top.showNormal()
+    top.show()
+    top.raise_()
+    top.activateWindow()
+    return True
+
+
+def _window_focus_main(host: Any):
+    """在点击桌面入口时恢复主壳，保留用户当前选中的标签。"""
+    def focus():
+        top = _resolve_tab_window()
+        if top is None:
+            from app.plugins.capabilities.resolve import active_main_widget
+
+            win = active_main_widget()
+            top = win.window() if win is not None else None
+        return _raise_main_window(top)
+
+    return focus
+
+
+def _session_focus(host: Any):
+    def focus(window_id: str, session_id: str, *, reopen: bool = False) -> bool:
+        if not window_id or not session_id:
+            return False
+        win = _live_session(window_id, session_id)
+        tm = _resolve_tab_window()
+        if win is None and reopen:
+            from app.core.infra.window_registry import alive_window_instances
+            from app.utils.history_manager import HistoryManager
+
+            for candidate in alive_window_instances():
+                if _live_session(candidate._window_id, session_id):
+                    win = candidate
+                    break
+            if win is None and tm and tm.get_current_window():
+                history = HistoryManager.get_instance()
+                record = history.peek_session_record(session_id)
+                if record is None:
+                    record = history.get_session_by_session_id(session_id, cache_messages=False)
+                if record:
+                    win = tm.spawn_tab(tm.get_current_window(), session_record=record, project=record.get("project"))
+        if win is None:
+            return False
+        if tm and (index := tm._window_to_index.get(id(win), -1)) >= 0:
+            tm._tab_panel.set_active_index(index)
+            tm._show_conversation_view()
+        return _raise_main_window(win.window())
+
+    return focus
+
+
+def _conversation_activity(host: Any, ctx: Any):
+    """跨窗口对话活动通知栈，事件由主程序写入 UIEventBus 历史。"""
+    from app.core.conversation.activity_feed import EV_CONVERSATION_ACTIVITY, activity_bus as bus, snapshot
+
+    def subscribe(callback) -> bool:
+        if not callable(callback):
+            return False
+        bus.subscribe(EV_CONVERSATION_ACTIVITY, callback, plugin_name=ctx.plugin or None)
+        ctx.registry.track_subscription(ctx.plugin, _BusSignal(bus, EV_CONVERSATION_ACTIVITY), callback)
+        return True
+
+    def sessions():
+        from app.core.infra.window_registry import alive_window_instances
+
+        rows = []
+        for win in alive_window_instances():
+            if getattr(win, "_is_destroyed", False):
+                continue
+            session = win.session_manager.get_current_session()
+            if session:
+                rows.append({"window_id": win._window_id, "session_id": session.session_id,
+                             "title": session.name, "state": win._ai_state,
+                             "question_id": win._question_tool_call_id or "",
+                             "permission_id": win.__dict__.get("_manual_permission_id") or ""})
+        return rows
+
+    return {"subscribe": subscribe, "snapshot": snapshot, "sessions": sessions}
+
+
+def _permission_control(host: Any):
+    """绑定窗口当前待决审批，允许伙伴从通知栈代用户决策。"""
+
+    def snapshot(window_id, session_id, call_id):
+        win = _live_session(window_id, session_id)
+        if (not win or not call_id or win._pending_permission_id != call_id
+                or win.__dict__.get("_manual_permission_id") != call_id):
+            return {}
+        return dict(win._pending_permission_tool or {})
+
+    def answer(window_id, session_id, call_id, decision):
+        if decision not in ("allow", "deny") or not snapshot(window_id, session_id, call_id):
+            return False
+        win = _live_session(window_id, session_id)
+        widget = win._permission_floating_widget
+        if widget is None:
+            return False
+        # 复用原生卡的防重放、防误触延迟和人工决策通道。
+        widget._decide(decision, "", "")
+        return win._pending_permission_id != call_id
+
+    return {"snapshot": snapshot, "answer": answer}
+
+
 def _window_host(host: Any):
     """宿主顶层窗口（弹窗 / InfoBar 的合适 parent）。
 
@@ -164,7 +289,7 @@ def _window_current(host: Any):
     def snapshot():
         # host 必须是对话窗口（有 backend）；__global__ 容器 / popout 壳这类
         # 带 _window_id 的非窗口宿主不算，否则拿到空快照还静默回落错窗口
-        win = host if (getattr(host, "_window_id", "") and hasattr(host, "backend")) else None
+        win = host if (getattr(host, "_window_id", "") and getattr(host, "backend", None) is not None) else None
         if win is None:
             tm = _resolve_tab_window()
             win = tm.get_current_window() if tm is not None else None
@@ -192,15 +317,24 @@ def _window_current(host: Any):
 
 
 def _window_workbench(host: Any):
-    """打开 / 刷新右侧工作台页。"""
+    """打开 / 刷新右侧工作台页，或按 key 取页面实例。"""
 
     def open_page(key: str) -> None:
         tm = _resolve_tab_window()
         if tm is None:
             return
-        fn = getattr(tm, "open_workbench_memory", None)
+        fn = getattr(tm, "open_workbench_tab", None)
         if callable(fn):
             fn(key)
+
+    def page(key: str) -> Any:
+        """取工作台页实例（插件对自己的页做原位操作：预选文件 / 滚动到底等）。
+
+        页面不存在 / 无工作台时返回 None；返回的 QWidget 只能主线程使用。
+        """
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        return UIPluginRegistry.get_instance().open_workbench_page(key)
 
     def refresh() -> None:
         tm = _resolve_tab_window()
@@ -210,7 +344,7 @@ def _window_workbench(host: Any):
         if callable(fn):
             fn()
 
-    return {"open": open_page, "refresh": refresh}
+    return {"open": open_page, "page": page, "refresh": refresh}
 
 
 def _ui_events(host: Any, ctx: Any):
@@ -255,20 +389,27 @@ def _question_control(host: Any, ctx: Any):
     调用侧 ``pool["question.control"]["answer"](...)``。
     """
     real = host if host is not None else _resolve_active_host(None)
+    signal = _QuestionSignal(real)
 
     def subscribe(callback):
         if real is None or not hasattr(real, "question_control_subscribe"):
             raise RuntimeError("宿主窗口不支持提问控制")
         if not real.question_control_subscribe(callback):
             return False
-        ctx.registry.track_subscription(ctx.plugin, _QuestionSignal(real, callback), callback)
+        ctx.registry.track_subscription(ctx.plugin, signal, callback)
         return True
 
-    def snapshot() -> dict:
-        return dict(real.question_control_snapshot() or {}) if real is not None else {}
+    def snapshot(window_id="", session_id="") -> dict:
+        target = _live_session(window_id, session_id) if window_id or session_id else real
+        return dict(target.question_control_snapshot() or {}) if target is not None else {}
 
-    def answer(text: str) -> bool:
-        return bool(real.question_control_answer(str(text or ""))) if real is not None else False
+    def answer(text: str, *, window_id="", session_id="", call_id="") -> bool:
+        target = real
+        if window_id or session_id or call_id:
+            target = _live_session(window_id, session_id)
+            if not target or not call_id or target._question_tool_call_id != call_id:
+                return False
+        return bool(target.question_control_answer(str(text or ""))) if target is not None else False
 
     def countdown(seconds: int) -> bool:
         return bool(real.question_control_countdown(int(seconds or 0))) if real is not None else False
@@ -277,7 +418,10 @@ def _question_control(host: Any, ctx: Any):
         return bool(real.question_control_stop_countdown()) if real is not None else False
 
     def unsubscribe(callback) -> bool:
-        return bool(real.question_control_unsubscribe(callback)) if real is not None else False
+        try:
+            return bool(real.question_control_unsubscribe(callback)) if real is not None else False
+        finally:
+            ctx.registry.forget_subscription(ctx.plugin, signal, callback)
 
     return {
         "subscribe": subscribe,
@@ -292,13 +436,12 @@ def _question_control(host: Any, ctx: Any):
 class _QuestionSignal:
     """把「从宿主监听者列表移除」适配成 signal.disconnect 形状（供能力注册表退订）。"""
 
-    def __init__(self, widget: Any, callback: Any):
+    def __init__(self, widget: Any):
         self._widget = widget
-        self._callback = callback
 
-    def disconnect(self, *_args) -> None:  # noqa: D401 - 与 Qt signal 同形
+    def disconnect(self, callback) -> None:  # noqa: D401 - 与 Qt signal 同形
         try:
-            self._widget.question_control_unsubscribe(self._callback)
+            self._widget.question_control_unsubscribe(callback)
         except Exception:  # noqa: BLE001 - 窗口已销毁时静默
             pass
 
@@ -320,18 +463,21 @@ def _window_events(host: Any, ctx: Any):
 
 
 def _resolve_active_host(host: Any):
-    """host 为空时（无窗口的调用点）解析一个活跃主窗口。
+    """host 可用则原样返回，否则解析一个活跃主窗口。
 
     工具/hook 类调用点没有 MainWidget，而模型配置只存在于主窗口内存态
     （密钥模式下磁盘 app.config 是密文）。
 
+    ★ host 已销毁时也必须回落：能力池把建池瞬间的 host 固化进闭包，窗口
+    重建后旧引用仍是具体对象（非 None），不判活就会用死对象取配置——实证为
+    标题生成抛 "OpenAIChatToolWindow has been deleted" 后回退成命令前缀。
     ★ 走 ``resolve.active_main_widget``：多标签下必须取用户此刻所在标签页。
     ``UIPluginRegistry._main_widget`` 是「最后构造的窗口」，切标签页不更新。
     """
-    if host is not None:
-        return host
-    from app.plugins.capabilities.resolve import active_main_widget
+    from app.plugins.capabilities.resolve import active_main_widget, host_alive
 
+    if host_alive(host):
+        return host
     return active_main_widget()
 
 
@@ -357,6 +503,8 @@ def _model_config(host: Any):
 
 
 def _provider_config(host: Any):
+    """[已退役] get_provider_config 旧通道专属实现（兼容层清理时删除注册）。
+    保留定义备查；能力面统一走 model.config / model.config_for。"""
     real = _resolve_active_host(host)
 
     def resolve(provider: str = "", model: str = "") -> dict:
@@ -409,7 +557,7 @@ def _subagent_manager(host: Any):
 
         return get_window_services().get("subagent", str(getattr(host, "_window_id", "") or ""))
     except Exception as e:  # noqa: BLE001 - 服务表不可用按未加载处理
-        logger.debug(f"[Capability] 子智能体服务查询失败: {e}")
+        logger.debug(f"[Capability] 子代理服务查询失败: {e}")
         return None
 
 
@@ -537,6 +685,12 @@ def _project_workdir(host: Any):
 # ──────────────────── 上下文 / 引擎 ────────────────────
 
 
+def _ui_icons(host: Any):
+    from app.utils.app_icon import AppIcon
+
+    return AppIcon
+
+
 def _theme_read(host: Any):
     return host._resolve_theme_snapshot
 
@@ -565,6 +719,62 @@ def _engine_session(host: Any):
         )
 
     return create
+
+
+def _engine_session_resume(host: Any):
+    """按 session_id 恢复已有会话（IM 等 headless 会话跨轮/跨进程续用）。
+
+    EngineSessionImpl 默认自建 SessionManager + 一个 ``plugin:<name>`` 会话；
+    恢复路径把目标 ChatSession 换进去，后续 turn() 直接续写这份历史。
+    会话落库由调用方经 ``session.persist`` 负责（宿主不猜持久化时机）。
+    """
+
+    def resume(session_id: str, engine_name: str = "im", **kwargs):
+        from app.core.conversation.chat_session import ChatSession
+        from app.core.conversation.engine_session import EngineSessionImpl
+        from app.core.store import SessionStore
+
+        data = SessionStore.get_instance().get_session(str(session_id))
+        if not data:
+            raise KeyError(f"session {session_id} not found")
+        session = ChatSession.from_dict(data)
+        backend = getattr(host, "backend", None)
+        impl = EngineSessionImpl(
+            engine_name=engine_name,
+            get_model_config=host._get_current_model_config,
+            tool_executor=getattr(backend, "tool_executor", None) if backend else None,
+            agent_manager=getattr(backend, "agent_manager", None) if backend else None,
+            backend=backend,
+            **kwargs,
+        )
+        sm = impl.core.session_manager
+        sm.sessions.clear()
+        sm.sessions.append(session)
+        sm.current_index = 0
+        sm._touch_session(session.session_id)
+        return impl
+
+    return resume
+
+
+def _session_persist(host: Any):
+    """把会话快照落库（不依赖窗口；IM 等 headless 会话每轮结束调用）。
+
+    snapshot 为 ``ChatSession.to_dict()`` 形态；返回是否写入成功。
+    """
+
+    def persist(snapshot: Dict[str, Any]) -> bool:
+        if not isinstance(snapshot, dict) or not snapshot.get("session_id"):
+            return False
+        try:
+            from app.core.store import SessionStore
+
+            return bool(SessionStore.get_instance().save_session(snapshot))
+        except Exception as e:  # noqa: BLE001 — 落库失败不抛给插件
+            logger.warning(f"[Capability] session.persist 失败: {e}")
+            return False
+
+    return persist
 
 
 def _session_read(host: Any):
@@ -773,7 +983,14 @@ def _send_with_mode(
                     logging.getLogger(__name__).warning(f"[session.send] hook 注入失败，退化排队: {e}")
         elif mode == "skip":
             pass  # 空闲：skip 与 queue 同路径
-    return queue.enqueue(wid, "send", {"text": text, "ephemeral": bool(ephemeral)})
+    # hook_event 必须随队列入参一起带过去：空闲降级为普通发送时，主窗口
+    # 经 _on_send_clicked 重建这条消息，标记丢了就会被当成真实用户发言
+    # （用户气泡 + 参与标题/历史指纹）。流式分支已直接写进 _hook_event。
+    return queue.enqueue(
+        wid,
+        "send",
+        {"text": text, "ephemeral": bool(ephemeral), "hook_event": hook_event},
+    )
 
 
 def _session_control(host: Any):
@@ -790,11 +1007,22 @@ def _session_control(host: Any):
     queue = get_action_queue()
     backend = getattr(host, "backend", None)
 
-    def interrupt() -> bool:
+    def interrupt(*, window_id="", expected_session_id="") -> bool:
+        if window_id or expected_session_id:
+            target = _live_session(window_id, expected_session_id)
+            if not target or not target._is_streaming:
+                return False
+            target._on_stop_clicked()
+            return True
         return queue.enqueue(wid, "interrupt", {})
 
-    def new_session() -> bool:
-        return queue.enqueue(wid, "new", {})
+    def new_session(title: str = "", *, window_id="", expected_session_id="") -> bool:
+        payload = {"title": str(title or "").strip()}
+        if window_id or expected_session_id:
+            if not _live_session(window_id, expected_session_id):
+                return False
+            payload["expected_session_id"] = expected_session_id
+        return queue.enqueue(window_id or wid, "new", payload)
 
     def send(
         text: str,
@@ -803,7 +1031,54 @@ def _session_control(host: Any):
         mode: str = "queue",
         hook_event: str = "SessionSend",
         window_id: str = "",
+        expected_session_id: str = "",
+        attachments=None,
+        event_id: str = "",
     ) -> bool:
+        if event_id:
+            if not expected_session_id or not str(text or "").strip():
+                return False
+            target = _live_session(window_id or wid, expected_session_id)
+            if not target:
+                return False
+            if _engine_busy(target.backend):
+                import queue as queue_module
+
+                try:
+                    target.backend._hook_message_queue.put_nowait(
+                        {
+                            "role": "user",
+                            "content": text,
+                            "_hook_event": hook_event,
+                            "_turn_id": event_id,
+                            "_delivery_session_id": expected_session_id,
+                        }
+                    )
+                except queue_module.Full:
+                    return False
+                return True
+            return queue.enqueue(
+                window_id or wid,
+                "send",
+                {
+                    "text": text,
+                    "expected_session_id": expected_session_id,
+                    "hook_event": hook_event,
+                    "event_id": event_id,
+                },
+            )
+        if expected_session_id:
+            if not str(text or "").strip() and not attachments:
+                return False
+            if mode != "queue" or not _live_session(window_id or wid, expected_session_id):
+                return False
+            return queue.enqueue(window_id or wid, "send", {
+                "text": text, "expected_session_id": expected_session_id,
+                "attachments": list(attachments or ()), "ephemeral": ephemeral,
+                "hook_event": None,
+            })
+        if attachments:
+            return False
         target_wid = str(window_id or "").strip() or wid
         if not target_wid:
             return False
@@ -936,6 +1211,15 @@ def _input_write(host: Any):
     return write
 
 
+def _ui_edge_navigator(host: Any):
+    def create(viewport, *, item_unit="项", accessible_name="条目刻度"):
+        from app.widgets.edge_navigator import EdgeNavigator
+
+        return EdgeNavigator(viewport, item_unit=item_unit, accessible_name=accessible_name)
+
+    return create
+
+
 def _ui_dialog(host: Any):
     """标准对话框（跟随主题，parent 由主程序解析）。
 
@@ -999,6 +1283,109 @@ def _ui_dialog(host: Any):
         }
 
     return api
+
+
+def _file_open(host: Any, ctx: Any):
+    """本地文件打开面：注册接管项 + 把路径交给接管链。
+    接口（value_style="value"，pool 值为 dict，直接下标记取）::
+
+        api = caps_for("file.open")
+        api["register_opener"]("preview", can_open, open_file, priority=10)
+        api["open"](path)                    # 接管链 → 无人接管降级系统程序
+        api["open"](path, fallback=False)    # 只走接管链，返回 False 表示无人接管
+
+    接管项存于 UIPluginRegistry（注册面单一真相：宿主调用点、卸载清理、
+    优先级链都在那边），本 provider 只做三件事：把 plugin_name 强制归因成
+    ``ctx.plugin``（插件不能替别人注册）、后台线程派回主线程、把「无人接管」
+    的降级显式化。授权判定（是否声明 file.open）由注册表侧门控。
+    """
+    plugin_name = _plugin_name_of(ctx)
+
+    def _reg():
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        return UIPluginRegistry.get_instance()
+
+    def register_opener(
+        opener_id: str,
+        can_open: Any,
+        open_file: Any,
+        priority: int = 0,
+        accepts_meta: bool = False,
+    ) -> bool:
+        if not plugin_name or not str(opener_id or "").strip() or not callable(can_open) or not callable(open_file):
+            logger.warning(
+                f"[Capability] file.open 注册参数不合法（plugin={plugin_name!r} opener={opener_id!r}）"
+            )
+            return False
+        try:
+            return bool(
+                _reg().register_file_opener(
+                    plugin_name=plugin_name,
+                    opener_id=str(opener_id),
+                    can_open=can_open,
+                    open_file=open_file,
+                    priority=int(priority),
+                    accepts_meta=bool(accepts_meta),
+                )
+            )
+        except Exception as e:
+            logger.warning(f"[Capability] file.open 注册接管项失败 {opener_id}（{plugin_name}）: {e}")
+            return False
+
+    def unregister_opener(opener_id: str) -> bool:
+        if not plugin_name or not opener_id:
+            return False
+        try:
+            return bool(_reg().unregister_file_opener(plugin_name, str(opener_id)))
+        except Exception as e:
+            logger.warning(f"[Capability] file.open 注销接管项失败 {opener_id}（{plugin_name}）: {e}")
+            return False
+
+    def openers() -> list:
+        """当前全部接管项（plugin / opener_id / priority），排查「为什么没接管」用。"""
+        try:
+            return [
+                {"plugin": i.plugin_name, "opener_id": i.opener_id, "priority": i.priority}
+                for i in _reg().get_file_openers()
+            ]
+        except Exception as e:
+            logger.debug(f"[Capability] file.open 读取接管项失败: {e}")
+            return []
+
+    def open_path(path: str, fallback: bool = True, meta: dict = None) -> bool:
+        target = str(path or "").strip()
+        if not target:
+            return False
+
+        def _apply() -> bool:
+            try:
+                if _reg().try_open_local_file(target, meta):
+                    return True
+            except Exception as e:
+                logger.warning(f"[Capability] file.open 接管链异常，按降级处理: {e}")
+            if not fallback:
+                return False
+            try:
+                from PySide6.QtCore import QUrl
+                from PySide6.QtGui import QDesktopServices
+
+                return bool(QDesktopServices.openUrl(QUrl.fromLocalFile(target)))
+            except Exception as e:
+                logger.warning(f"[Capability] file.open 交系统程序失败 {target}: {e}")
+                return False
+
+        if threading.current_thread() is threading.main_thread():
+            return _apply()
+        # 后台线程：接管项都是 QWidget 操作，只能在主线程碰；投递成功即返回
+        return bool(post_to_main(_apply))
+
+    return {
+        "open": open_path,
+        "register_opener": register_opener,
+        "unregister_opener": unregister_opener,
+        "openers": openers,
+    }
 
 
 def _ui_card_show(host: Any):
@@ -1076,16 +1463,15 @@ def _ui_artifacts_show(host: Any):
             if card is None:
                 logger.warning("[Capability] artifacts.show 未找到目标卡片，丢弃")
                 return 0
-            updater = getattr(card, "update_artifact_list", None)
-            if not callable(updater):
+            pusher = getattr(card, "push_inline_items", None)
+            if not callable(pusher):
                 return 0
             try:
-                updater(payload)
+                return int(pusher("artifacts", payload) or 0)
             except RuntimeError:
                 # deleted wrapper：卡片已销毁，静默丢弃（P029 教训）
                 logger.warning("[Capability] artifacts.show 目标卡片已销毁")
                 return 0
-            return len(payload)
 
         if threading.current_thread() is threading.main_thread():
             # 主线程直跑：返回实际挂载数（未找到卡片 → 0，契约可测）
@@ -1139,8 +1525,15 @@ def _command_read(host: Any):
     def api() -> dict:
         from app.core.commands.command_manager import CommandManager
 
-        mgr = CommandManager.get_instance()
-        return {"all": mgr.get_all_commands}
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry, load_ui_command_shortcuts
+
+        registry = UIPluginRegistry.get_instance()
+        return {
+            "all": CommandManager.get_instance().get_all_commands,
+            "ui_names": registry.get_ui_command_names,
+            "ui_version": registry.get_ui_commands_version,
+            "shortcuts": load_ui_command_shortcuts,
+        }
 
     return api
 
@@ -1154,7 +1547,9 @@ def _command_reload(host: Any):
 
             reload_all_commands()
 
-        return {"reload": reload_all}
+        from app.plugins.registries.ui_plugin_registry import save_ui_command_shortcut
+
+        return {"reload": reload_all, "save_shortcut": save_ui_command_shortcut}
 
     return api
 
@@ -1163,22 +1558,40 @@ def _plugin_control(host: Any):
     """插件启停 / 重载控制（含 watcher 抑制）。"""
 
     def api() -> dict:
-        def suppress_watcher() -> None:
-            from app.core.services.plugin_host_service import suppress_plugin_watcher
+        from app.core.services.plugin_host_service import resume_plugin_watcher, suppress_plugin_watcher
 
-            suppress_plugin_watcher()
+        def reload(name: str, action=None, *, wait=True, timeout=25.0) -> bool:
+            from app.core.services.plugin_host_service import PluginHostService, run_on_main_thread
 
-        def resume_watcher() -> None:
-            from app.core.services.plugin_host_service import resume_plugin_watcher
+            return run_on_main_thread(
+                lambda: PluginHostService.get_instance().reload_plugin_targeted(name, action=action),
+                wait=wait, timeout=timeout,
+            )
 
-            resume_plugin_watcher()
+        def unload_ui(name: str, *, timeout=15.0) -> bool:
+            from app.core.services.plugin_host_service import run_on_main_thread
+            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
-        def reload(name: str) -> None:
-            from app.core.services.plugin_host_service import PluginHostService
+            return run_on_main_thread(lambda: UIPluginRegistry.get_instance().unload_plugin(name), wait=True, timeout=timeout)
 
-            PluginHostService.get_instance().reload_plugin_targeted(name)
+        def stop_gateways(name: str, *, wait=False) -> None:
+            from app.core.services.gateway_access import get_platform_manager
+            from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
 
-        return {"suppress_watcher": suppress_watcher, "resume_watcher": resume_watcher, "reload": reload}
+            try:
+                manager = get_platform_manager()
+                if manager is not None:
+                    manager.stop_plugin_platforms(name, wait=wait)
+            finally:
+                GatewayPlatformRegistry.get_instance().unregister_source(f"plugin:{name}")
+
+        return {
+            "suppress_watcher": suppress_plugin_watcher,
+            "resume_watcher": resume_plugin_watcher,
+            "reload": reload,
+            "unload_ui": unload_ui,
+            "stop_gateways": stop_gateways,
+        }
 
     return api
 
@@ -1195,33 +1608,6 @@ def _plugin_read(host: Any):
             "enabled": pm.get_enabled_plugins,
             "is_enabled": pm.is_enabled,
         }
-
-    return api
-
-
-def _tool_policy_api():
-    """工具权限策略只读面（toggles / policy / off_behavior 的判定）。"""
-
-    def api() -> dict:
-        from app.core.tools.tool_permission_controller import resolve_tool_off_policy
-        from app.utils.config import Settings
-
-        def off_policy(name: str) -> str:
-            s = Settings.get_instance()
-            toggles = dict(s.tool_toggles.value or {})
-            if toggles.get(name, True) is not False:
-                return "allow"
-            policies = dict(s.tool_permission_policy.value or {})
-            behavior = s.tool_off_behavior.value or "deny"
-            try:
-                return str(resolve_tool_off_policy(name, None, policies, behavior) or "")
-            except Exception:
-                return ""
-
-        def toggles() -> dict:
-            return dict(Settings.get_instance().tool_toggles.value or {})
-
-        return {"off_policy": off_policy, "toggles": toggles}
 
     return api
 
@@ -1249,6 +1635,101 @@ def _tool_read(host: Any):
 
     return api
 
+
+def _tool_register(host: Any, ctx: Any):
+    """运行时注册插件工具。
+
+    source 强制 ``plugin:<name>``（不能冒充 builtin），danger 必须由插件显式
+    声明；卸载/热重载时 PluginToolLoader 按 source 兜底清理，插件也可主动
+    调 tool.unregister。
+    """
+    plugin_name = _plugin_name_of(ctx)
+
+    def register(
+        name: str,
+        schema: Any,
+        impl: Any = None,
+        danger: str = "safe",
+        description: str = "",
+        group: str = "",
+        cn_name: str = "",
+        icon: str = "",
+        icon_dir: str = "",
+        aliases: Any = None,
+    ) -> bool:
+        if not plugin_name or not name or not isinstance(schema, dict):
+            return False
+        try:
+            from app.tools.registry import ToolRegistry
+
+            return bool(
+                ToolRegistry.get_instance().register(
+                    name=str(name),
+                    schema=schema,
+                    impl=impl,
+                    danger=danger,
+                    description=description,
+                    group=group or plugin_name,
+                    cn_name=cn_name,
+                    icon=icon,
+                    icon_dir=icon_dir,
+                    source=f"plugin:{plugin_name}",
+                    aliases=list(aliases) if aliases else None,
+                )
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Capability] tool.register 失败 {name}（{plugin_name}）: {e}")
+            return False
+
+    return register
+
+def _tool_unregister(host: Any, ctx: Any):
+    """注销本插件注册的工具（只认 source 为自己）。"""
+    plugin_name = _plugin_name_of(ctx)
+
+    def unregister(name: str) -> bool:
+        if not plugin_name or not name:
+            return False
+        try:
+            from app.tools.registry import ToolRegistry
+
+            reg = ToolRegistry.get_instance()
+            entry = reg.get(name)
+            if entry is None or entry.source != f"plugin:{plugin_name}":
+                return False
+            return bool(reg.unregister(name))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Capability] tool.unregister 失败 {name}（{plugin_name}）: {e}")
+            return False
+
+    return unregister
+
+def _plugin_deps(host: Any, ctx: Any):
+    """查询本插件依赖安装状态（只读；安装仍由插件市场流程负责）。"""
+    plugin_name = _plugin_name_of(ctx)
+
+    def status() -> dict:
+        if not plugin_name:
+            return {"ok": False, "missing": [], "issues": []}
+        try:
+            from pathlib import Path
+
+            from app.plugins.deps_loader import describe_dep_issues, missing_pip_deps
+            from app.plugins.managers.plugin_manager import PluginManager
+
+            info = PluginManager.get_instance().get_plugin(plugin_name)
+            if info is None:
+                return {"ok": False, "missing": [], "issues": ["插件未安装"]}
+            plugin_dir = Path(str(getattr(info, "path", "") or ""))
+            manifest = dict(getattr(info, "manifest", {}) or {})
+            missing = list(missing_pip_deps(plugin_dir, manifest) or [])
+            issues = list(describe_dep_issues(plugin_dir, manifest) or [])
+            return {"ok": not missing and not issues, "missing": missing, "issues": issues}
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Capability] plugin.deps 查询失败（{plugin_name}）: {e}")
+            return {"ok": False, "missing": [], "issues": [str(e)]}
+
+    return status
 
 def _tool_inject(host: Any):
     """向工具注册表注入 schema 过滤器（改变 LLM 可见工具集）。"""
@@ -1283,7 +1764,17 @@ def _state_kv(host: Any):
 
 
 def _plugin_log(host: Any, ctx: Any):
-    return logger.bind(plugin=ctx.plugin or "(builtin)")
+    """插件专属 logger：name 恒为 ``plugin.<插件名>``，便于按插件分离日志。
+
+    - 记录名带 ``plugin.`` 前缀 → logging_setup 的 LOG_ROUTES 把它路由进
+      plugins.log（无论插件从哪个模块/线程调用，都归到插件日志文件）
+    - 同时 bind(plugin=...) 保留在 record["extra"]，便于按插件名精确定位
+    - 保持 loguru 原生级别语义：插件用 .info() 就按 INFO 落盘
+      （打包版 sink 级别是 INFO，.debug() 会被过滤——诊断请用 .info()）
+    """
+    name = ctx.plugin or "(builtin)"
+    base = logger.bind(plugin=name)
+    return base.patch(lambda r: r.update(name=f"plugin.{name}"))
 
 
 # ──────────────────── 逃生舱 ────────────────────
@@ -1314,6 +1805,55 @@ def _cache_purge(host: Any):
             return False
 
     return purge
+
+
+def _app_restart(host: Any, ctx: Any = None):
+    """重启宿主程序：拉起新进程并退出当前实例。
+
+    返回 ``restart(message="") -> bool``：
+
+    - 成功：当前实例随后退出，返回值一般来不及被插件读取
+    - 失败：返回 False，调用方应恢复 UI 并自己提示用户
+
+    必须**在主线程**调用（``restart_application`` 内部要拿 QApplication 并
+    走 ``app.quit()``）。插件从后台线程请求时走 ui_bridge 的 ``run_on_main``
+    投递，这里直接拒绝并记日志，避免 Qt 对象跨线程访问。
+    """
+
+    def restart(message: str = "") -> bool:
+        from PySide6.QtCore import QThread
+
+        app = None
+        try:
+            from PySide6.QtWidgets import QApplication
+
+            app = QApplication.instance()
+        except Exception:
+            app = None
+
+        if app is not None and QThread.currentThread() is not app.thread():
+            logger.warning(
+                f"[Capability:app.restart] plugin={getattr(ctx, 'plugin', '?')} "
+                "在非主线程请求重启，已拒绝（需经 ui_bridge.run_on_main 投递）"
+            )
+            return False
+
+        try:
+            from app.utils.app_restart import restart_application
+
+            ok = restart_application()
+        except Exception as e:
+            logger.error(f"[Capability:app.restart] 重启失败: {e}")
+            return False
+
+        if ok:
+            logger.info(
+                f"[Capability:app.restart] plugin={getattr(ctx, 'plugin', '?')} "
+                f"已重启{('：' + message) if message else ''}"
+            )
+        return ok
+
+    return restart
 
 
 def _config_read(host: Any):
@@ -1391,22 +1931,133 @@ def _model_config_for(host: Any):
     模型名（当前服务商模糊匹配）/ 服务商名（config_id、display_name、provider_name
     皆可）/ ``服务商:模型名``。解析逻辑留在宿主窗口（`_resolve_model_config_by_query`）：
     它依赖窗口内的 ``_valid_configs`` 与模型列表缓存，插件侧没有等价数据源。
-    """
 
-    def config_for(query: str) -> Any:
-        if not query:
+    capability_type 由调用方按意图传入（缺省 chat）；宿主解析器据此过滤候选集。
+    """
+    real = _resolve_active_host(host)
+
+    def config_for(query: str, capability_type: str = "chat") -> Any:
+        if not query or real is None:
             return None
-        resolver = getattr(host, "_resolve_model_config_by_query", None)
+        resolver = getattr(real, "_resolve_model_config_by_query", None)
         if not callable(resolver):
             logger.debug("[Capability] model.config_for 宿主无模型解析器")
             return None
         try:
-            return resolver(query, show_error=False)
+            config = resolver(query, show_error=False, capability_type=capability_type)
+            if isinstance(config, dict):
+                config.setdefault("capability_type", capability_type)
+            return config
+        except TypeError:
+            # 旧宿主解析器不接受新参数：退回原签名，避免能力池整体不可用
+            try:
+                return resolver(query, show_error=False)
+            except Exception as e:
+                logger.warning(f"[Capability] model.config_for 解析失败 {query!r}: {e}")
+                return None
         except Exception as e:
             logger.warning(f"[Capability] model.config_for 解析失败 {query!r}: {e}")
             return None
 
     return config_for
+
+def _model_complete(host: Any):
+    """model.complete：用当前/指定模型做一次性补全，返回完整文本。
+
+    不带工具与历史上下文，供插件做「要一段模型输出、不需要完整对话栈」的
+    轻量调用（超时代答 / 文本改写 / 看图问答），免去自己拼 client。
+    ``prompt`` 支持纯文本与 OpenAI content blocks（多模态）两种形态。
+
+    请求头经 resolve_extra_headers 统一组装：OpenCode 等网关要求每个请求
+    携带会话标识（x-opencode-session），缺头即 400 MissingSessionID。插件
+    自建 client 拿不到这一层（sdk 只暴露裸的 build_openai_client），故收口
+    到能力面。失败只记日志并返回空串，不向插件抛异常（能力面统一语义）。
+    """
+    real = _resolve_active_host(host)
+
+    def complete(
+        prompt: Any,
+        model_query: str = "",
+        system: str = "",
+        temperature: float = 0.3,
+        max_tokens: int = 2000,
+        timeout: float = 60.0,
+    ) -> str:
+        """prompt 两种形态：
+
+        - ``str``：纯文本，内部包成单条 text content
+        - ``list``：OpenAI content blocks 原样透传（多模态：text + image_url）。
+          图片由调用方自己转 data URL / 公网 URL，宿主不代转。
+        """
+        if real is None:
+            return ""
+        if isinstance(prompt, str):
+            text = prompt.strip()
+            if not text:
+                return ""
+            user_content: Any = text
+        elif isinstance(prompt, (list, tuple)):
+            user_content = list(prompt)
+            if not user_content:
+                return ""
+        else:
+            logger.warning(
+                f"[Capability] model.complete prompt 需为 str 或 content blocks 列表，收到 {type(prompt).__name__}"
+            )
+            return ""
+        try:
+            if model_query:
+                cfg = dict(_model_config_for(real)(model_query) or {})
+            else:
+                cfg = dict(real._get_current_model_config() or {})
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Capability] model.complete 取模型配置失败: {e}")
+            return ""
+        model_name = str(cfg.get("模型名称") or cfg.get("model") or "")
+        base_url = str(cfg.get("API_URL") or "")
+        if not model_name or not base_url:
+            logger.warning("[Capability] model.complete 模型配置不完整（缺模型名或 API_URL）")
+            return ""
+        session_id = ""
+        try:
+            backend = getattr(real, "backend", None)
+            session = backend.get_current_session() if backend is not None else None
+            session_id = str(getattr(session, "session_id", "") or "")
+        except Exception:  # noqa: BLE001 - 会话不可用则不注入会话头
+            session_id = ""
+        messages = []
+        if system:
+            messages.append({"role": "system", "content": str(system)})
+        messages.append({"role": "user", "content": user_content})
+        try:
+            from app.core.modelmeta.provider_profile import resolve_extra_headers
+            from app.utils.http_client import build_openai_client, chat_completion_text
+
+            client = build_openai_client(
+                api_key=str(cfg.get("API_KEY", "") or ""),
+                base_url=base_url,
+                timeout=timeout,
+                extra_headers=resolve_extra_headers(cfg, session_id),
+            )
+            try:
+                return chat_completion_text(
+                    client,
+                    model=model_name,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+            finally:
+                # 每次代答都新建 client，不关就按调用次数泄连接池
+                try:
+                    client.close()
+                except Exception:  # noqa: BLE001 — 关闭失败不影响返回值
+                    pass
+        except Exception as e:  # noqa: BLE001 - 代答失败由调用方降级
+            logger.warning(f"[Capability] model.complete 调用失败（{model_name}）: {e}")
+            return ""
+
+    return complete
 
 def _model_set(host: Any):
     """model.set：设置当前窗口的服务商与模型（只改窗口实例态，不写全局默认）。
@@ -1414,7 +2065,7 @@ def _model_set(host: Any):
     解析复用宿主 ``_resolve_history_model_target``（config_id 直查 → provider
     反查 → 模型名唯一匹配；多匹配不明确返回 None），该函数是纯解析，复用安全。
     成功后刷新模型按钮与上下文用量；不置 ``_user_manually_selected_model``
-    （插件选择不视为用户偏好，云端同步仍可覆盖）、不写 ``cfg.llm_selected_model``。
+    （插件选择不视为手动选择）、不写 ``cfg.llm_selected_model``。
     流式中调用允许：本轮 worker 已持有 llm_config，下一轮生效。
     """
 
@@ -1433,7 +2084,7 @@ def _model_set(host: Any):
             logger.warning(f"[Capability] model.set 解析失败: {e}")
             return {"ok": False, "error": "not_found", "detail": str(e)}
         if not target:
-            return {"ok": False, "error": "not_found", "detail": "无法解析到唯一的服务商/模型组合"}
+            return {"ok": False, "error": "not_found", "detail": "无法解析到唯一的供应商/模型组合"}
         resolved_cid, resolved_model = target
         target_host._current_provider_name = resolved_cid
         target_host._current_model_name = resolved_model
@@ -1467,22 +2118,314 @@ def _storage_data_dir(host: Any):
 
     return get_app_data_dir()
 
+# ── 插件自有配置 / 凭据 / 通用 HTTP / 后台任务 ──────────────────
+# 这四条的共同点：以前插件只能直连宿主内部模块（PluginConfigStore /
+# SecretStore / httpx / threading），审计看不见、卸载收不干净、各写一套。
+
+def _plugin_name_of(ctx: Any) -> str:
+    return str(getattr(ctx, "plugin", "") or "")
+
+def _plugin_config_read(host: Any, ctx: Any):
+    """读本插件自己的配置（环境变量 → 存储值 → config_schema 默认）。"""
+    plugin_name = _plugin_name_of(ctx)
+
+    def read(key: str = "", default: Any = None) -> Any:
+        if not plugin_name:
+            return {} if not key else default
+        try:
+            from app.plugins.managers.plugin_config_store import PluginConfigStore
+
+            store = PluginConfigStore()
+            if key:
+                value = store.get(plugin_name, key)
+                return default if value is None else value
+            values = store.effective_values(plugin_name)
+            if not values:
+                # schema 未注册（插件刚装/加载时序早于 PluginManager 注册）：
+                # 退回存储原始值，别让消费方把「读不到 schema」当成「用户没配置」
+                values = store.stored_values(plugin_name)
+            return values
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Capability] plugin.config.read 失败（{plugin_name}）: {e}")
+            return {} if not key else default
+
+    return read
+
+def _plugin_config_write(host: Any, ctx: Any):
+    """写本插件自己的配置。只允许 config_schema 已声明字段（防写垃圾键）。"""
+    plugin_name = _plugin_name_of(ctx)
+
+    def write(key: str, value: Any) -> bool:
+        if not plugin_name or not key:
+            return False
+        try:
+            from app.plugins.managers.plugin_config_store import PluginConfigStore
+
+            store = PluginConfigStore()
+            if key not in store.effective_values(plugin_name):
+                logger.warning(f"[Capability] plugin.config.write 拒绝未声明字段 {plugin_name}.{key}")
+                return False
+            if not store.set_values(plugin_name, {key: value}):
+                return False
+            from app.core.infra.ui_event_bus import UIEventBus
+
+            UIEventBus.get_instance().publish("plugin.config.changed", plugin_name=plugin_name, key=key)
+            return True
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Capability] plugin.config.write 失败（{plugin_name}）: {e}")
+            return False
+
+    return write
+
+def _secret_account(plugin_name: str, key: str) -> str:
+    """系统密钥库 account：强制 plugin:<name>: 前缀，插件间不可互读。"""
+    k = str(key or "").strip()
+    if not plugin_name or not k:
+        return ""
+    return f"plugin:{plugin_name}:{k}"
+
+def _secret_read(host: Any, ctx: Any):
+    """读本插件自己的凭据（系统密钥库）。
+
+    可选 ``fallback_config_key``：密钥库未命中时回退读旧的插件配置项（明文
+    时代的存量数据）。命中且密钥库可用时做一次懒迁移——写进密钥库并把配置
+    里的明文清空。密钥库不可用（如无 keyring 的 Linux）时只回退不迁移，
+    否则用户已配置的 key 会凭空消失。
+    """
+    plugin_name = _plugin_name_of(ctx)
+
+    def read(key: str, default: str = "", fallback_config_key: str = "") -> str:
+        account = _secret_account(plugin_name, key)
+        if not account:
+            return default
+        try:
+            from app.utils.secret_store import SecretStore
+
+            store = SecretStore()
+            value = store.get(account)
+            if value:
+                return value
+            if not fallback_config_key:
+                return default
+            legacy = str(_plugin_config_read(host, ctx)(fallback_config_key, "") or "")
+            if not legacy:
+                return default
+            if store.available and store.set(account, legacy):
+                try:
+                    from app.plugins.managers.plugin_config_store import PluginConfigStore
+
+                    PluginConfigStore().set_values(plugin_name, {fallback_config_key: ""})
+                    logger.info(
+                        f"[Capability] secret.read 已将 {plugin_name}.{fallback_config_key} 迁移进密钥库"
+                    )
+                except Exception:  # noqa: BLE001 - 迁移失败不影响本次读取
+                    pass
+            return legacy
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Capability] secret.read 失败（{plugin_name}）: {e}")
+            return default
+
+    return read
+
+def _secret_write(host: Any, ctx: Any):
+    """写本插件自己的凭据；value 为空串 = 删除。密钥库不可用时不落明文。"""
+    plugin_name = _plugin_name_of(ctx)
+
+    def write(key: str, value: str = "") -> bool:
+        account = _secret_account(plugin_name, key)
+        if not account:
+            return False
+        try:
+            from app.utils.secret_store import SecretStore
+
+            store = SecretStore()
+            if not str(value or ""):
+                store.delete(account)
+                return True
+            return bool(store.set(account, str(value)))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Capability] secret.write 失败（{plugin_name}）: {e}")
+            return False
+
+    return write
+
+_NET_HTTP_MAX_BYTES = 10 * 1024 * 1024
+
+def _net_http(host: Any, ctx: Any):
+    """通用 HTTP(S) 请求（数据外发）。
+
+    宿主统一超时 / 重定向 / 证书链 / 响应上限：插件自建 httpx 各写一套，
+    代理与系统证书信任只有这一层修得动。
+    """
+
+    def request(
+        url: str,
+        method: str = "GET",
+        headers: Any = None,
+        params: Any = None,
+        json_body: Any = None,
+        data: Any = None,
+        timeout: float = 30.0,
+        max_bytes: int = _NET_HTTP_MAX_BYTES,
+    ) -> dict:
+        target = str(url or "").strip()
+        if not target.lower().startswith(("http://", "https://")):
+            return {"ok": False, "error": "仅支持 http/https"}
+        try:
+            import httpx
+
+            from app.utils.tls_trust import system_ssl_context
+
+            limit = max(1024, min(int(max_bytes or _NET_HTTP_MAX_BYTES), _NET_HTTP_MAX_BYTES))
+            ssl_ctx = system_ssl_context()
+            with httpx.Client(
+                timeout=float(timeout or 30.0),
+                follow_redirects=True,
+                verify=ssl_ctx if ssl_ctx is not None else True,
+            ) as client:
+                with client.stream(
+                    str(method or "GET").upper(),
+                    target,
+                    headers=headers or None,
+                    params=params or None,
+                    json=json_body,
+                    data=data,
+                ) as resp:
+                    buf = bytearray()
+                    for chunk in resp.iter_bytes():
+                        buf.extend(chunk)
+                        if len(buf) >= limit:
+                            break
+                    text = bytes(buf[:limit]).decode(resp.encoding or "utf-8", errors="replace")
+                    return {
+                        "ok": True,
+                        "status": resp.status_code,
+                        "headers": dict(resp.headers),
+                        "text": text,
+                        "truncated": len(buf) >= limit,
+                    }
+        except Exception as e:  # noqa: BLE001 - 网络失败由调用方降级
+            logger.warning(f"[Capability] net.http 请求失败 {target}: {e}")
+            return {"ok": False, "error": str(e)}
+
+    return request
+
+_BG_POOL: Any = None
+_BG_TASKS: Dict[str, Any] = {}
+_BG_LOCK = threading.Lock()
+_BG_MAX_KEPT = 32
+
+class _PluginBackgroundTask:
+    """插件后台任务句柄：工作线程读状态，主线程建/取消。"""
+
+    __slots__ = ("task_id", "name", "plugin", "_cancel", "_state", "_future")
+
+    def __init__(self, task_id: str, name: str, plugin: str):
+        self.task_id = task_id
+        self.name = name
+        self.plugin = plugin
+        self._cancel = threading.Event()
+        self._state: Dict[str, Any] = {"status": "running", "progress": "", "error": ""}
+        self._future: Any = None
+
+    def cancelled(self) -> bool:
+        """工作线程内检查是否已请求取消（协作式，宿主不杀线程）。"""
+        return self._cancel.is_set()
+
+    def progress(self, value: Any) -> None:
+        """记录进度文本（工作线程安全，不碰 UI）。"""
+        self._state["progress"] = str(value)
+
+    def cancel(self) -> bool:
+        self._cancel.set()
+        future = self._future
+        # 任务还在队列里没开跑时能直接取消掉，此时不会进 _work，状态得在这里落
+        if future is not None and future.cancel():
+            self._state["status"] = "cancelled"
+        return True
+
+    def snapshot(self) -> dict:
+        out = dict(self._state)
+        out.update({"task_id": self.task_id, "name": self.name, "plugin": self.plugin})
+        return out
+
+def _bg_pool() -> Any:
+    global _BG_POOL
+    if _BG_POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        _BG_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="plugin-task")
+    return _BG_POOL
+
+def _bg_prune_locked() -> None:
+    """超出保留上限时先丢最老的已完成任务（防任务表无界增长）。"""
+    if len(_BG_TASKS) <= _BG_MAX_KEPT:
+        return
+    finished = [tid for tid, t in _BG_TASKS.items() if t._state["status"] != "running"]
+    for tid in finished[: max(0, len(_BG_TASKS) - _BG_MAX_KEPT)]:
+        _BG_TASKS.pop(tid, None)
+
+def _task_background(host: Any, ctx: Any):
+    """在宿主线程池跑插件后台任务。
+
+    fn 接收任务句柄（可查 cancelled / 报 progress）；on_done / on_error
+    由宿主派回主线程执行，插件不必自己碰 Qt 线程。
+    """
+    plugin_name = _plugin_name_of(ctx)
+
+    def run(fn: Any, name: str = "", on_done: Any = None, on_error: Any = None) -> Any:
+        if not callable(fn):
+            return None
+        import uuid
+
+        task = _PluginBackgroundTask(uuid.uuid4().hex[:12], str(name or "")[:60], plugin_name)
+        with _BG_LOCK:
+            _BG_TASKS[task.task_id] = task
+            _bg_prune_locked()
+
+        def _work() -> None:
+            try:
+                result = fn(task)
+            except Exception as e:  # noqa: BLE001 - 任务异常不拖垮线程池
+                task._state.update(status="error", error=str(e))
+                logger.warning(f"[Capability] 后台任务失败 {task.task_id}（{plugin_name}）: {e}")
+                if callable(on_error):
+                    post_to_main(lambda: on_error(e))
+                return
+            if task.cancelled():
+                task._state["status"] = "cancelled"
+                return
+            task._state["status"] = "done"
+            if callable(on_done):
+                post_to_main(lambda: on_done(result))
+
+        task._future = _bg_pool().submit(_work)
+        return task
+
+    return run
+
 
 def register(registry) -> None:
     reg = registry
     # 对话流 / 窗口
     reg.register("stream.subscribe", _stream_subscribe, surface="ui", owner="core:ui")
     reg.register("stream.errors", _stream_errors, surface="ui", owner="core:ui")
+    reg.register("window.focus_main", _window_focus_main, surface="ui", owner="core:ui")
     reg.register("window.active", _window_active, surface="ui", owner="core:ui")
+    reg.register("session.focus", _session_focus, surface="ui", owner="core:ui")
+    reg.register("conversation.activity", _conversation_activity, surface="ui", owner="core:ui")
+    reg.register("permission.control", _permission_control, surface="ui", owner="core:ui")
     reg.register("window.host", _window_host, surface="ui", owner="core:ui")
     reg.register("window.current", _window_current, surface="ui", owner="core:ui")
     reg.register("window.list", _window_list, surface="ui", owner="core:ui")
     reg.register("window.workbench", _window_workbench, surface="ui", owner="core:ui")
     reg.register("window.events", _window_events, surface="ui", owner="core:ui")
     # 模型 / 智能体
+    # _provider_config（get_provider_config 旧通道的专属实现）已随兼容层退役删除注册：
+    # LEGACY_MAP 不再有该键，投影循环永不触达；能力面统一走 model.config / model.config_for。
     reg.register("model.config", _model_config, surface="ui", owner="core:ui")
-    reg.register("model.config", _provider_config, surface="ui", owner="core:ui", legacy_key="get_provider_config")
     reg.register("model.config_for", _model_config_for, surface="ui", owner="core:ui")
+    reg.register("model.complete", _model_complete, surface="ui", owner="core:ui")
     reg.register("model.set", _model_set, surface="ui", owner="core:ui")
     reg.register("model.schema", _model_schema, surface="ui", owner="core:ui")
     reg.register("model.metadata", _model_metadata, surface="ui", owner="core:ui")
@@ -1501,15 +2444,26 @@ def register(registry) -> None:
     )
     # 存储
     reg.register("storage.data_dir", _storage_data_dir, surface="ui", owner="core:ui")
+    reg.register("secret.read", _secret_read, surface="ui", owner="core:ui")
+    reg.register("secret.write", _secret_write, surface="ui", owner="core:ui")
+    reg.register("net.http", _net_http, surface="ui", owner="core:ui")
+    reg.register("task.background", _task_background, surface="ui", owner="core:ui")
+    reg.register("plugin.config.read", _plugin_config_read, surface="ui", owner="core:ui")
+    reg.register("plugin.config.write", _plugin_config_write, surface="ui", owner="core:ui")
     reg.register("storage.db", _storage_db, surface="ui", owner="core:ui")
     # 上下文 / 引擎
     reg.register("theme.read", _theme_read, surface="ui", owner="core:ui")
+    reg.register("ui.icons", _ui_icons, surface="ui", owner="core:ui")
     reg.register("engine.stack", _engine_stack, surface="ui", owner="core:ui")
     reg.register("engine.session", _engine_session, surface="ui", owner="core:ui")
+    reg.register(
+        "engine.session.resume", _engine_session_resume, surface="ui", owner="core:ui"
+    )
     reg.register("session.read", _session_read, surface="ui", owner="core:ui")
     reg.register("session.list", _session_list, surface="ui", owner="core:ui")
     reg.register("session.invalidate", _session_invalidate, surface="ui", owner="core:ui")
     reg.register("session.write", _session_write, surface="ui", owner="core:ui")
+    reg.register("session.persist", _session_persist, surface="ui", owner="core:ui")
     reg.register("session.interrupt", _session_interrupt, surface="ui", owner="core:ui")
     reg.register("session.new", _session_new, surface="ui", owner="core:ui")
     reg.register("session.send", _session_send, surface="ui", owner="core:ui")
@@ -1517,22 +2471,29 @@ def register(registry) -> None:
     reg.register("input.read", _input_read, surface="ui", owner="core:ui")
     reg.register("input.write", _input_write, surface="ui", owner="core:ui")
     reg.register("ui.notify", _ui_notify, surface="ui", owner="core:ui")
+    reg.register("ui.widgets.edge_navigator", _ui_edge_navigator, surface="ui", owner="core:ui")
     reg.register("ui.dialog", _ui_dialog, surface="ui", owner="core:ui")
     reg.register("ui.card.show", _ui_card_show, surface="ui", owner="core:ui")
     reg.register("ui.card.hide", _ui_card_hide, surface="ui", owner="core:ui")
     reg.register("ui.artifacts.show", _ui_artifacts_show, surface="ui", owner="core:ui")
+    reg.register("file.open", _file_open, surface="ui", owner="core:ui")
     reg.register("ui.events", _ui_events, surface="ui", owner="core:ui")
     reg.register("question.control", _question_control, surface="ui", owner="core:ui")
     reg.register("command.read", _command_read, surface="ui", owner="core:ui")
     reg.register("command.reload", _command_reload, surface="ui", owner="core:ui")
     reg.register("plugin.read", _plugin_read, surface="ui", owner="core:ui")
     reg.register("plugin.control", _plugin_control, surface="ui", owner="core:ui")
+    # B 项双通道拆除：启停补载/补卸载收口能力池（插件侧禁直接 import 主程序包）
+    reg.register("plugin.reload_components", plugin_host.reload_components, surface="ui", owner="core:plugin_host")
     reg.register("ui.exclusive", _ui_exclusive, surface="ui", owner="core:ui")
     reg.register("ui.exclusive", _enter_exclusive, surface="ui", owner="core:ui", legacy_key="enter_exclusive_ui_mode")
     reg.register("ui.exclusive", _exit_exclusive, surface="ui", owner="core:ui", legacy_key="exit_exclusive_ui_mode")
     # 工具
     reg.register("tool.execute", _tool_execute, surface="ui", owner="core:ui")
     reg.register("tool.read", _tool_read, surface="ui", owner="core:ui")
+    reg.register("tool.register", _tool_register, surface="ui", owner="core:ui")
+    reg.register("tool.unregister", _tool_unregister, surface="ui", owner="core:ui")
+    reg.register("plugin.deps", _plugin_deps, surface="ui", owner="core:ui")
     reg.register("tool.inject", _tool_inject, surface="ui", owner="core:ui")
     # 基础
     reg.register("state.kv", _state_kv, surface="ui", owner="core:ui")
@@ -1541,7 +2502,9 @@ def register(registry) -> None:
     reg.register("team.read", _team_read, surface="ui", owner="core:ui")
     # 进程级
     reg.register("cache.purge", _cache_purge, surface="ui", owner="core:ui")
+    reg.register("process.policy", process_core.process_policy, surface="ui", owner="core:ui")
     reg.register("process.start", process_core.process_start, surface="ui", owner="core:ui")
+    reg.register("app.restart", _app_restart, surface="ui", owner="core:ui")
     # process.start 首启确认框从插件后台线程走 _dispatch：_Dispatcher 单例必须
     # 在此（主线程）预热，否则由后台线程首建 QObject 再 moveToThread 会损坏
     # Qt 同步状态（实测确认框模态循环内堆崩溃，magpie 0.5.2/0.5.3）。

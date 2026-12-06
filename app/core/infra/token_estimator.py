@@ -18,6 +18,7 @@ from typing import Dict, List, Optional
 # tiktoken 优先，否则降级
 try:
     import tiktoken
+
     _TIKTOKEN_AVAILABLE = True
 except ImportError:
     _TIKTOKEN_AVAILABLE = False
@@ -25,7 +26,25 @@ except ImportError:
 
 
 # 预编译正则表达式
-_CHINESE_PATTERN = re.compile(r'[\u4e00-\u9fff]')
+_CHINESE_PATTERN = re.compile(r"[\u4e00-\u9fff]")
+_CHINESE_RUN = re.compile(r"[\u4e00-\u9fff]+")
+
+
+def _count_chinese_chars(text: str) -> int:
+    if text.isascii() or not _CHINESE_PATTERN.search(text):
+        return 0
+    # 连续汉字整段删除，长度差就是汉字数；调用方已把输入限制在 50 Ki 字符内。
+    return len(text) - len(_CHINESE_RUN.sub('', text))
+
+# [PERF] G1 冷建档抽样参数（2026-11-19 #11）：>阈值走首/中/尾窗口抽样外推，
+# 本就是字符/4 粗算口径，6×250KB 全量 finditer 实测 leader 环境 103ms
+# （ingest 占 20%）；×1.05 保守系数向预算安全侧（宁略高估勿低估；
+# #11 leader 裁决 1.02→1.05：估算服务预算门控，低估有溢出风险，
+# 高估仅浪费少量预算且 tier cascade 有熔断兑底）。
+# 阈值以下维持全量（小文本全量更快更准，行为零变化）。
+_FAST_SAMPLE_THRESHOLD = 50 * 1024
+_FAST_SAMPLE_WINDOW = 4 * 1024
+_FAST_SAMPLE_SAFETY = 1.05
 
 # 编码映射
 ENCODING_MAPPING = {
@@ -77,8 +96,15 @@ _MODEL_TOKEN_RATIOS: Dict[str, float] = {
 }
 
 
+@lru_cache(maxsize=8)
 def _get_model_token_ratio(model: str) -> float:
-    """获取模型 token 校正系数"""
+    """获取模型 token 校正系数。
+
+    [PERF] lru_cache：纯函数（同输入恒同输出），每次调用做 11 项子串线性
+    扫描 + model.lower()；count_messages_tokens 每条消息、快照每 2N 个文本
+    各调一次，模型名会话内不变 → 缓存命中即免重复扫描。maxsize=8 覆盖
+    单会话常用模型数（一般 1~2 个）。
+    """
     model_lower = model.lower()
     for key, ratio in _MODEL_TOKEN_RATIOS.items():
         if key in model_lower:
@@ -117,14 +143,14 @@ def blend_calibration(old: Optional[float], observed_ratio: float) -> float:
     """
     try:
         ratio = float(observed_ratio)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return 1.0
     if ratio <= 0 or ratio != ratio:  # 非正 / NaN
         return 1.0
 
     try:
         prev = float(old or 0.0)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         prev = 0.0
     if prev <= 0:
         blended = ratio
@@ -145,7 +171,7 @@ def resolve_calibration(
     """
     try:
         value = float(stored or 0.0)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return 1.0
     if value <= 0:
         return 1.0
@@ -199,8 +225,23 @@ def _fast_estimate_tokens(text: str) -> int:
 
     text_len = len(text)
 
-    # 统计中文字符
-    chinese_chars = len(_CHINESE_PATTERN.findall(text))
+    if text_len > _FAST_SAMPLE_THRESHOLD:
+        if text.isascii():
+            return max(1, int((text_len / 4.0) * _FAST_SAMPLE_SAFETY))
+        # [PERF] G1 分层抽样：均匀 9 处各 4 Ki 字符统计中文占比按比例外推总量。
+        # est 对中文占比线性（est ≈ L/4 + ch×0.95），占比误差直接映射为估算
+        # 误差。9 窗口 = 每窗口代表 11% 区间的分层采样：均匀混合文本占比
+        # 误差 ~±1%，分段不均匀（多语言块拼接）时窗口覆盖偏差 bounded 于
+        # ±1 个窗口（11%），实测病理样本转为轻度高估（预算安全侧）；
+        # 三窗口 4KB 版病理样本曾低估 -16%（2026-11-19 #11 验证）。
+        w = _FAST_SAMPLE_WINDOW
+        sampled = "".join(text[i * (text_len - w) // 8 : i * (text_len - w) // 8 + w] for i in range(9))
+        ratio = _count_chinese_chars(sampled) / len(sampled)
+        chinese_chars = int(text_len * ratio)
+        estimated = int((chinese_chars * 1.2 + (text_len - chinese_chars) / 4.0) * _FAST_SAMPLE_SAFETY)
+        return max(1, estimated)
+
+    chinese_chars = _count_chinese_chars(text)
     non_chinese = text_len - chinese_chars
 
     # 中文 ~1.2 token/字；英文/其他 ~1 token/4 字符
@@ -208,8 +249,6 @@ def _fast_estimate_tokens(text: str) -> int:
 
     # 极短文本至少 1 token，避免 0 值
     return max(1, estimated)
-
-
 
 
 def estimate_tokens(text: str, model: str = "gpt-4") -> int:
@@ -242,18 +281,25 @@ def estimate_tokens(text: str, model: str = "gpt-4") -> int:
     if not text:
         return 0
     _cache_text_reg.text = text
-    return _estimate_tokens_cached(hash(text), len(text), model)
+    try:
+        return _estimate_tokens_cached(hash(text), len(text), model)
+    finally:
+        _cache_text_reg.text = None
 
 
 # 内层缓存的原文寄存器：thread-local（各线程独立，无锁）
 _cache_text_reg = threading.local()
 
 
-@lru_cache(maxsize=2048)
+@lru_cache(maxsize=8192)
 def _estimate_tokens_cached(text_hash: int, text_len: int, model: str) -> int:
     """内层缓存实现：键为 (hash, len, model)，不持消息全文。
 
     仅在 MISS 时从 _cache_text_reg 取原文计算；命中时完全不触碰寄存器。
+    容量实测（任务 B，N 档长会话 bench）：2048 在 msgs≈2135（N=800 档）
+    触发 LRU 抖动全 miss，单次全量估算 1.4→91.5ms（65 倍劣化），pipeline
+    单次投影被放大到 500ms+；8192 覆盖 ~4000 条消息，键轻量（hash+len+model
+    +int 值），内存增量可忽略。
     """
     text = getattr(_cache_text_reg, "text", "") or ""
     # 尝试使用 tiktoken
@@ -264,20 +310,6 @@ def _estimate_tokens_cached(text_hash: int, text_len: int, model: str) -> int:
             return len(tokens)
         except Exception:
             pass
-    # 降级到快速估算
-    return _fast_estimate_tokens(text)
-    if not text:
-        return 0
-
-    # 尝试使用 tiktoken
-    encoder = _get_encoder(_get_encoding_name(model))
-    if encoder:
-        try:
-            tokens = encoder.encode(text, disallowed_special=())
-            return len(tokens)
-        except Exception:
-            pass
-
     # 降级到快速估算
     return _fast_estimate_tokens(text)
 
@@ -301,28 +333,212 @@ def _get_token_cache() -> list:
     return cache
 
 
-def _set_token_cache(messages: list, model: str, tools_sig: int, result: int):
+def _content_sig(messages: list, model: str = "") -> tuple:
+    """内容敏感签名：消息数 + 末条消息对象身份 + 末条内容指纹（与
+    usage.py:_snapshot_sig 同法）。
+
+    is 身份缓存的正确性补丁：同列表对象 in-place 累积（chat_worker 的
+    current_messages 跨工具迭代 extend）时对象身份不变、内容已变，仅靠 `is`
+    判定会恒命中首轮旧值 → 圆环/token_usage 全程旧值（2026-11-17 诊断证实）。
+    [B4] 第三维末条 raw：原地改写（流式更新同对象同 id，len 也不变）
+    用 id 检测不到 → 重算末条 token 对比（O(末条)，微秒级）兜住该盲区。
+    """
+    return (
+        len(messages),
+        id(messages[-1]) if messages else 0,
+        _compute_message_tokens(messages[-1], model) if messages else 0,
+    )
+
+
+def _set_token_cache(messages: list, model: str, tools_sig: int, result: int, *, last_raw: int | None = None, ratio: float | None = None):
     """写入 is 列表缓存；超上限时逐出最旧条目"""
     cache = _get_token_cache()
     # 移除同一对象的旧条目（若有）
     cache[:] = [e for e in cache if e[0] is not messages]
-    cache.append((messages, model, tools_sig, result))
+    sig = _content_sig(messages, model) if last_raw is None else (len(messages), id(messages[-1]), last_raw)
+    cache.append((messages, model, tools_sig, sig, result, ratio))
     if len(cache) > _MAX_TOKEN_CACHE_ENTRIES:
         cache.pop(0)
 
 
-def _lookup_token_cache(messages: list, model: str, tools_sig: int) -> int | None:
-    """is 身份扫描；命中时返回缓存结果"""
+def _lookup_token_cache(messages: list, model: str, tools_sig: int, ratio: float | None = None) -> int | None:
+    """is 身份扫描 + 内容签名校验；命中时返回缓存结果。
+
+    [正确性] 同列表对象内容增长（append/extend）后签名失配 → 视为 MISS
+    走重算，由 _set 刷新条目；内容未变的重复查询仍命中（缓存语义不变）。
+    """
+    if ratio is None:
+        ratio = _get_model_token_ratio(model)
     for entry in _get_token_cache():
-        obj, m, ts, result = entry
-        if obj is messages and m == model and ts == tools_sig:
+        obj, m, ts, sig, result, cached_ratio = entry
+        if obj is messages and m == model and ts == tools_sig and cached_ratio == ratio:
+            if _content_sig(messages, model) != sig:
+                return None
             # 命中后移到末尾保活（LRU）
             cache = _get_token_cache()
             cache.remove(entry)
             cache.append(entry)
             return result
     return None
+
+
 # ==========
+
+
+# ========== [B4] 前缀游标增量估算（无 usage 供应商场景）==========
+# 现状（T3-C）：chat_worker 每轮 extend 后 content_sig 必 MISS → 每轮 O(全部
+# 消息) 重分词，已算前缀无增量复用（MiniMax 类不返 usage 的供应商每轮付出）。
+# 方案（T4f）：按「已计前缀 id 元组 + raw 累计」记游标，新请求前缀一致时仅对
+# 新增段增量分词；缩短/前缀位变化/末条被原地改写（id 不变内容变——流式更新
+# 场景，用「末条重算对比游标值」检测）一律全量重算兜底。
+# 等价性红线：游标存 ratio 应用前、tools 之外的 raw 前缀和——与全量路径同一
+# 累加顺序（从头按序），浮点位模式一致，增量续加与全量重算严格同值；
+# tools tokens 每次重算（有 P1 指纹缓存，廉价）。
+# 已知边界：非末条的原地改写检测不到（append-only 场景不存在该形态，
+# T4g 定论接受）；游标挂 estimator 内部 thread-local，对调用方透明，
+# chat_worker / subagent_worker 的全量估算调用点自动受益。
+_prefix_cursor_cache_local = threading.local()
+_PREFIX_CURSOR_MAX_ENTRIES = 4  # 活跃 messages 列表数少，与 is 缓存同级
+
+
+def _get_prefix_cursors() -> dict:
+    """thread-local 游标表：键 (id(messages), model, tools_sig) → (ids 元组, raw 前缀和, 末条 raw)"""
+    c = getattr(_prefix_cursor_cache_local, "cursors", None)
+    if c is None:
+        c = {}
+        _prefix_cursor_cache_local.cursors = c
+    return c
+
+
+def clear_session_token_caches() -> None:
+    """清理调用线程持有的消息列表和对应游标，以及进程共享的文本估算。"""
+    _get_token_cache().clear()
+    _get_prefix_cursors().clear()
+    _estimate_tokens_cached.cache_clear()
+
+
+def _prefix_cursor_store(messages: list, model: str, tools_sig: int, raw_total: int) -> None:
+    """全量重算后建/刷新游标（FIFO 有界，与 is 缓存同法）。"""
+    cursors = _get_prefix_cursors()
+    cursors[(id(messages), model, tools_sig)] = (
+        tuple(id(m) for m in messages),
+        raw_total,
+        _compute_message_tokens(messages[-1], model) if messages else 0,
+    )
+    while len(cursors) > _PREFIX_CURSOR_MAX_ENTRIES:
+        cursors.pop(next(iter(cursors)))
+
+
+def _prefix_cursor_lookup(
+    messages: list,
+    model: str,
+    tools_sig: int,
+    tools: Optional[List[Dict]],
+    ratio: Optional[float],
+) -> Optional[int]:
+    """前缀游标命中：增量估算最终结果（含 tools 与 ratio，与全量同式）。
+
+    Returns:
+        int  = 增量成功（游标已推进）
+        None = 任一兜底条件命中（缩短/前缀位变化/末条改写/无游标），
+               调用方走全量重算并由全量路径重建游标。
+    """
+    cursors = _get_prefix_cursors()
+    key = (id(messages), model, tools_sig)
+    cur = cursors.get(key)
+    if cur is None:
+        return None
+    ids, raw_total, last_raw = cur
+    n = len(ids)
+    if len(messages) < n:
+        return None
+    for i in range(n):
+        if id(messages[i]) != ids[i]:
+            return None
+    # 末条改写检测：重算末条 raw 与游标值对比（O(末条)，微秒级）
+    if n:
+        if _compute_message_tokens(messages[n - 1], model) != last_raw:
+            return None
+    added_ids = []
+    for i in range(n, len(messages)):
+        msg = messages[i]
+        added_ids.append(id(msg))
+        last_raw = _compute_message_tokens(msg, model)
+        raw_total += last_raw
+    total_raw = raw_total
+    if ratio is None:
+        ratio = _get_model_token_ratio(model)
+    if tools:
+        total_raw += count_tools_tokens(tools, model, ratio)
+    result = max(0, int(total_raw * ratio))
+    # 游标推进（新增段拼接 + raw 累计；无新增时末条未变，last_raw 保持）
+    if added_ids:
+        cursors[key] = (ids + tuple(added_ids), raw_total, last_raw)
+        _set_token_cache(messages, model, tools_sig, result, last_raw=last_raw, ratio=ratio)
+    return result
+
+
+# ========== 工具 schema 指纹缓存（P1）==========
+# 旧实现 count_messages_tokens 每次调用都 hash(str(tools))：对 35+ 工具的
+# 100KB 级 schema 全量序列化只为算缓存键，每轮固定多付 5-30ms + 等量临时字符串。
+# 快照对象在会话内不变（engine 的 _tools_snap 同一思路），故按对象身份缓存指纹：
+# id 做不了键（复用脏命中风险），沿用上方 4-entry `is` 身份比较模式，FIFO 逐出。
+_tools_sig_cache_local = threading.local()
+_MAX_TOOLS_SIG_CACHE_ENTRIES = 4
+
+
+def _tools_signature(tools: Optional[List[Dict]]) -> int:
+    """工具列表指纹（带 is 身份缓存）：同一列表对象重复调用不再 str() 全量序列化。"""
+    if not tools:
+        return 0
+    cache = getattr(_tools_sig_cache_local, "cache", None)
+    if cache is None:
+        cache = []
+        _tools_sig_cache_local.cache = cache
+    for i, entry in enumerate(cache):
+        obj, sig = entry
+        if obj is tools:
+            # 命中后移到末尾保活（LRU）
+            cache.append(cache.pop(i))
+            return sig
+    sig = hash(str(tools))
+    cache.append((tools, sig))
+    if len(cache) > _MAX_TOOLS_SIG_CACHE_ENTRIES:
+        cache.pop(0)
+    return sig
+
+
+# ========== 工具定义 tokens 缓存（P2）==========
+# count_tools_tokens 逐工具对 name/description/parameters 跑 tiktoken 编码，
+# 35+ 工具单次约 10-50ms；worker 兜底估算路径每轮调用且此前无缓存下沉
+# （engine.py 的快照级缓存只覆盖 UI 快照）。键 (指纹, 模型, ratio)，
+# 快照换代或切模型自动错开；指纹相等即内容等价（与旧 hash(str) 口径一致），数值不变。
+_tools_tokens_cache_local = threading.local()
+_MAX_TOOLS_TOKENS_CACHE_ENTRIES = 4
+
+
+def _lookup_tools_tokens_cache(sig: int, model: str, ratio: float) -> Optional[int]:
+    """按 (指纹, 模型, ratio) 查工具 tokens 缓存；thread-local 无锁。"""
+    cache = getattr(_tools_tokens_cache_local, "cache", None)
+    if not cache:
+        return None
+    for i, entry in enumerate(cache):
+        s, m, r, tokens = entry
+        if s == sig and m == model and r == ratio:
+            cache.append(cache.pop(i))  # LRU 保活
+            return tokens
+    return None
+
+
+def _set_tools_tokens_cache(sig: int, model: str, ratio: float, tokens: int) -> None:
+    """写入工具 tokens 缓存；超上限 FIFO 逐出最旧条目。"""
+    cache = getattr(_tools_tokens_cache_local, "cache", None)
+    if cache is None:
+        cache = []
+        _tools_tokens_cache_local.cache = cache
+    cache.append((sig, model, ratio, tokens))
+    if len(cache) > _MAX_TOOLS_TOKENS_CACHE_ENTRIES:
+        cache.pop(0)
 
 
 def _compute_message_tokens(msg: Dict, model: str) -> int:
@@ -452,10 +668,21 @@ def count_messages_tokens(
 
     # 多入口 is 缓存：身份比较，彻底防 id 复用脏命中
     # 循环内 [msg] 临时列表每次全新对象 → 必然 MISS → 正确
-    tools_sig = hash(str(tools)) if tools else 0
-    cached = _lookup_token_cache(messages, model, tools_sig)
-    if cached is not None:
-        return cached
+    # P1：指纹经 is 身份缓存，同一 tools 列表对象不再每轮 str() 全量序列化
+    tools_sig = _tools_signature(tools)
+    # [B4] 游标先于 is 缓存：content_sig（len+id(last)）检测不到末条原地
+    # 改写（流式更新同对象同 id），游标的末条重算对比能兜住该盲区；
+    # is 缓存退为游标表 FIFO 挤出场景的兜底。
+    incremental = _prefix_cursor_lookup(messages, model, tools_sig, tools, ratio)
+    if incremental is not None:
+        return incremental
+    if ratio is None:
+        ratio = _get_model_token_ratio(model)
+    # 只有游标被逐出才用备用缓存；游标明确拒绝时必须全量重算。
+    if (id(messages), model, tools_sig) not in _get_prefix_cursors():
+        cached = _lookup_token_cache(messages, model, tools_sig, ratio)
+        if cached is not None:
+            return cached
 
     total = 0
 
@@ -464,18 +691,20 @@ def count_messages_tokens(
     for msg in messages:
         total += _compute_message_tokens(msg, model)
 
+    # [B4] ratio 前的纯消息 raw 和（游标重建材料；游标不含 tools、未乘 ratio）
+    raw_msgs_total = total
+
     # 工具定义 tokens
     if tools:
         total += count_tools_tokens(tools, model, ratio)
 
-    # 模型 tokenizer 校正系数（cl100k_base → 实际模型编码补偿，除数）
-    if ratio is None:
-        ratio = _get_model_token_ratio(model)
     total = int(total * ratio)
 
     # 确保返回值非负（防御性编程）
     result = max(0, total)
-    _set_token_cache(messages, model, tools_sig, result)
+    _set_token_cache(messages, model, tools_sig, result, ratio=ratio)
+    # [B4] 全量重算后重建游标（增量路径的基线）
+    _prefix_cursor_store(messages, model, tools_sig, raw_msgs_total)
     return result
 
 
@@ -499,6 +728,15 @@ def count_tools_tokens(
     """
     if not tools:
         return 0
+
+    # P2：先解析 ratio（兜底值确定），再按 (指纹, 模型, ratio) 查缓存；
+    # tools 列表即便每轮重建（内容等价），指纹相等也直接命中，不再全量重分词
+    if ratio is None:
+        ratio = _get_model_token_ratio(model)
+    sig = _tools_signature(tools)
+    cached_tokens = _lookup_tools_tokens_cache(sig, model, ratio)
+    if cached_tokens is not None:
+        return cached_tokens
 
     total = 0
 
@@ -527,28 +765,22 @@ def count_tools_tokens(
                 params_str = str(params)
                 total += estimate_tokens(params_str, model)
 
-    if ratio is None:
-        ratio = _get_model_token_ratio(model)
-    return int(total * ratio)
+    # 应用模型校正系数并写入缓存（P2）：同一 (指纹, 模型, ratio) 直接复用
+    result = int(total * ratio)
+    _set_tools_tokens_cache(sig, model, ratio, result)
+    return result
 
 
-
-
-def truncate_text_to_token_limit(
-    text: str,
-    max_tokens: int,
-    model: str = "gpt-4",
-    suffix: str = "..."
-) -> str:
+def truncate_text_to_token_limit(text: str, max_tokens: int, model: str = "gpt-4", suffix: str = "...") -> str:
     """
     将文本截断到指定的 token 限制
-    
+
     Args:
         text: 原始文本
         max_tokens: 最大 token 数
         model: 模型名称
         suffix: 截断后缀
-    
+
     Returns:
         截断后的文本
     """
@@ -616,11 +848,7 @@ class TokenCounter:
 
         return tokens
 
-    def count_messages(
-        self,
-        messages: List[Dict],
-        tools: Optional[List[Dict]] = None
-    ) -> int:
+    def count_messages(self, messages: List[Dict], tools: Optional[List[Dict]] = None) -> int:
         """计数消息列表"""
         return count_messages_tokens(messages, self.model, tools)
 
@@ -631,8 +859,4 @@ class TokenCounter:
         self._hit_count = 0
 
 
-
-
 # 全局默认实例
-
-

@@ -208,7 +208,7 @@ class ModelCapabilityEditDialog(MaskDialogBase):
         layout.addWidget(title)
 
         hint = BodyLabel(self.widget)
-        hint.setText(f"服务商: {self.provider_name or '未指定'} · 留空 = 跟随自动识别，右侧显示当前自动值与来源")
+        hint.setText(f"供应商: {self.provider_name or '未指定'} · 留空 = 跟随自动识别，右侧显示当前自动值与来源")
         hint.setWordWrap(True)
         hint.setStyleSheet(
             f"color: {Colors.TEXT_MUTED}; background: transparent; {get_font_family_css()} {font_size_css(11)};"

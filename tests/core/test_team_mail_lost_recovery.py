@@ -174,3 +174,21 @@ class TestCooldownRecheck:
         win._is_destroyed = True
         # 不应抛异常
         win._pending_recheck_fire()
+
+def test_assigned_shared_task_reaches_idle_member_after_mailbox_recovers(team_manager, monkeypatch):
+    tm = team_manager
+    tm.join_team("win_01", "leader", run_id="release")
+    tm.join_team("win_02", "bob", run_id="release")
+    win = _make_window(tm)
+    with monkeypatch.context() as patch:
+
+        def unavailable(*args):
+            raise OSError("收件箱暂时无法写入")
+
+        patch.setattr(tm, "_write_mail", unavailable)
+        item = tm.save_team_task("win_01", title="验证发布包", assignee="bob")
+        assert item["notification"] == "queued"
+    win._rearm_team_watcher()
+    win._on_team_mailbox_changed("")
+    win._on_team_mailbox_changed("")
+    assert win._processed == [item["assignment_mail_id"]]

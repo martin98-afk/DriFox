@@ -58,6 +58,7 @@ def retarget(
     target: float,
     *,
     duration: Optional[int] = None,
+    epsilon: float = _EPSILON,
     curve: Optional[QEasingCurve.Type] = None,
     on_finished: Optional[Callable[[], None]] = None,
 ) -> bool:
@@ -77,6 +78,7 @@ def retarget(
         anim: 复用的动画对象（构造时已挂 parent）
         current: 当前实际值（务必实测，不要用 ``anim.currentValue()``）
         target: 目标值
+        epsilon: 属性最小可见差值（默认按像素；透明度按 1/255）。
         duration: 时长（ms），None → ``Animations.ENTER_MS``
         curve: 缓动曲线，None → ``Animations.EASE_OUT``
         on_finished: 结束回调（重定向前会先断开上一次的回调，避免叠加）
@@ -85,8 +87,6 @@ def retarget(
         True = 已启动动画；False = 无需动画，调用方应直接置终值
     """
     d = Animations.ENTER_MS if duration is None else duration
-    if not Animations.motion_enabled() or d <= 0 or abs(float(target) - float(current)) < _EPSILON:
-        return False
     try:
         # ★ finished 必须无条件先断开：上一次重定向挂的回调（典型是「收起完
         # 成后回收/reparent」）若留着，本次打断后会误触发，把还在用的控件
@@ -95,9 +95,11 @@ def retarget(
             anim.finished.disconnect()
         except (TypeError, RuntimeError):
             pass
+        anim.stop()
+        if not Animations.motion_enabled() or d <= 0 or abs(float(target) - float(current)) < epsilon:
+            return False
         if on_finished is not None:
             anim.finished.connect(on_finished)
-        anim.stop()
         anim.setDuration(int(d))
         anim.setEasingCurve(QEasingCurve(Animations.EASE_OUT if curve is None else curve))
         anim.setStartValue(float(current))
@@ -222,6 +224,7 @@ def fade_widget(
     target: float,
     *,
     duration: Optional[int] = None,
+    curve: Optional[QEasingCurve.Type] = None,
     on_finished: Optional[Callable[[], None]] = None,
 ) -> bool:
     """淡入/淡出到 ``target``（0.0–1.0），复用同一个 opacity effect
@@ -229,18 +232,45 @@ def fade_widget(
     结束回调里自行决定是否 ``hide()``：淡出必须等动画跑完再隐藏，否则
     末帧「内容还在就突然消失」。
 
+    Args:
+        curve: 缓动曲线，None → ``Animations.EASE_OUT``（retarget 同款默认）。
     Returns:
         True = 已在动画中；False = 未启动，调用方需自行写 opacity
     """
     from PySide6.QtWidgets import QGraphicsOpacityEffect
 
     effect = getattr(widget, "_fade_effect", None)
+    if effect is not None:
+        try:
+            effect.opacity()
+        except RuntimeError:
+            # setGraphicsEffect(None) 已销毁 C++ 对象，Python wrapper 仍挂着
+            effect = None
     if effect is None:
         effect = QGraphicsOpacityEffect(widget)
         widget.setGraphicsEffect(effect)
         widget._fade_effect = effect
-        widget._fade_anim = QPropertyAnimation(effect, b"opacity", widget)
-    anim = widget._fade_anim
+    # 动画对象独立兜底：调用方可预置 _fade_effect（如先置 opacity=0 再淡入），
+    # 此时 _fade_anim 尚未创建（既有契约假设两者同生，实测会 AttributeError）。
+    # ★ 目标校验：effect 被摘除重建后，旧 anim 的 target 已是野指针，复用它
+    # 会 start 即停摆、finished 永不发射——调用方预置的 opacity=0 就永久留下
+    # （浮动卡第二次弹出整卡透明的根因）。绑定对象不符一律重建。
+    anim = getattr(widget, "_fade_anim", None)
+    if anim is not None:
+        try:
+            stale = anim.targetObject() is not effect
+        except RuntimeError:
+            stale = True
+        if stale:
+            try:
+                anim.stop()
+                anim.deleteLater()
+            except RuntimeError:
+                pass
+            anim = None
+    if anim is None:
+        anim = QPropertyAnimation(effect, b"opacity", widget)
+        widget._fade_anim = anim
     current = float(effect.opacity())
     if duration is None:
         duration = Animations.ENTER_MS if target > current else Animations.EXIT_MS
@@ -249,7 +279,7 @@ def fade_widget(
         if on_finished is not None:
             on_finished()
 
-    if not retarget(anim, current, float(target), duration=duration, on_finished=_finish):
+    if not retarget(anim, current, float(target), duration=duration, curve=curve, epsilon=1 / 255, on_finished=_finish):
         effect.setOpacity(float(target))
         if on_finished is not None:
             on_finished()

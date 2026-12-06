@@ -17,7 +17,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-app = QApplication([])
+app = QApplication(["probe", "-platform", "offscreen"])
 
 from app.utils.utils import get_app_data_dir  # noqa: E402
 

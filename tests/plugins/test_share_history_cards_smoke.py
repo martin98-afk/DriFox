@@ -4,7 +4,7 @@
 覆盖：
 - 模块导入 / 图标常量类型
 - _RecordItem 三态按钮构建（有文件 / 有链接 / 缺失）
-- 删除按钮类型为 TransparentToolButton
+- 删除按钮类型为 QToolButton
 - 主题刷新不抛异常（浅色 + 深色）
 """
 
@@ -50,16 +50,16 @@ def _theme():
     }
 
 
-def test_type_icons_are_fluent_icons(qt_app):
-    """类型图标应为 FluentIcon，不再是 emoji 字符串"""
-    from qfluentwidgets import FluentIcon
+def test_type_icons_are_app_icons(qt_app):
+    """类型图标应支持 Fluent 图标接口，不再是 emoji 字符串"""
+    from qfluentwidgets import FluentIconBase
 
     from ui.cards import _TYPE_ICONS, _TYPE_ICON_FALLBACK
 
     assert set(_TYPE_ICONS) == {"session", "project"}
     for icon in _TYPE_ICONS.values():
-        assert isinstance(icon, FluentIcon)
-    assert isinstance(_TYPE_ICON_FALLBACK, FluentIcon)
+        assert isinstance(icon, FluentIconBase)
+    assert isinstance(_TYPE_ICON_FALLBACK, FluentIconBase)
 
 
 def test_no_emoji_in_source():
@@ -73,8 +73,12 @@ def test_no_emoji_in_source():
 
 
 def test_record_item_with_local_file(qt_app, tmp_path):
-    """有本地文件时应构建打开按钮 + 复制链接按钮"""
-    from qfluentwidgets import FluentIcon, TransparentPushButton, TransparentToolButton
+    """有本地文件时应构建打开按钮 + 复制链接按钮
+
+    行内按钮用轻量 Qt 控件（QPushButton/QToolButton）：Fluent 版每次构造
+    ~0.5ms，50 行列表里是渲染主成本（实测 191ms → 74ms）。
+    """
+    from PySide6.QtWidgets import QPushButton, QToolButton
 
     from ui.cards import _RecordItem
 
@@ -93,14 +97,14 @@ def test_record_item_with_local_file(qt_app, tmp_path):
     item = _RecordItem(rec, theme=_theme())
 
     assert item._open_btn is not None
-    assert isinstance(item._open_btn, TransparentPushButton)
+    assert isinstance(item._open_btn, QPushButton)
     assert item._open_btn.text() == "打开"
     assert item._open_btn.icon().isNull() is False
     assert item._copy_btn is not None and item._copy_btn.text() == "复制链接"
     assert item._download_btn is None
     assert item._missing_btn is None
     # 删除按钮改为图标按钮
-    assert isinstance(item._delete_btn, TransparentToolButton)
+    assert isinstance(item._delete_btn, QToolButton)
     assert not item._delete_btn.icon().isNull()
     # 类型图标为 IconWidget
     from qfluentwidgets import IconWidget
@@ -196,7 +200,7 @@ def test_refresh_theme_light_dark(qt_app):
 
 
 def test_full_card_renders(qt_app):
-    """完整卡片渲染 + 搜索图标为 IconWidget"""
+    """完整卡片渲染 + 搜索图标为 IconWidget（头部不再重复页面标题）"""
     from qfluentwidgets import IconWidget
 
     from ui.cards import ShareHistoryCard
@@ -213,7 +217,7 @@ def test_full_card_renders(qt_app):
     card._all_records = []
     card._render_records([], update_search=False)
     assert isinstance(card._search_icon, IconWidget)
-    assert isinstance(card._header_icon, IconWidget)
+    assert not hasattr(card, "_header_icon")
 
 # ── 导入按钮 + 行内刷新（下载完成后不重载列表） ──
 

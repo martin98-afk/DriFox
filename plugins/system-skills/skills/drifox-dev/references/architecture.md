@@ -1,4 +1,4 @@
-# DriFox 架构参考（2026-09 实勘版）
+﻿# DriFox 架构参考（2026-09 实勘版）
 
 > 在 SKILL.md 把任务分派到「架构理解 / 模块定位」时加载。
 > 路径以实际仓库为准；行数一律从 `state.json.auto_snapshot.key_files_lines` 读。
@@ -71,7 +71,7 @@ app/tools/
 ├── result.py            # ToolResult
 ├── tool_classifier.py   # 工具分类器（danger 分级）
 ├── tool_name_mapper.py  # ToolNameMapper + 元类（别名映射）
-├── bg_manager.py        # BackgroundTask / BackgroundTaskManager
+├── command_runtime.py   # 命令输出解码、Windows 编码与进程配额
 ├── command_safety.py    # 命令执行白名单
 ├── process_job.py / pty_session.py   # 进程与伪终端会话
 ├── task_state.py        # 任务状态
@@ -94,12 +94,13 @@ app/tools/
 | `bottom_input_area.py` | 输入区 |
 | `cards/` `modules/` | 卡片组件 / 主窗口拆分模块 |
 
-## 六、`plugins/` 插件族（24 个）
+## 六、`plugins/` 插件族（25 个）
 
 | 插件 | 提供组件 |
 |------|---------|
-| `system-tools` | `tools/` |
-| `artifacts-manager` | `ui/`（工作台产物页，`register_workbench_tab` 通道） |
+| `system-interact` | `tools/` |
+| `system-title-generator` | `ui/`（订阅 title.request 事件，调 model.complete 生成会话标题，模型可在插件设置选） |
+| `artifacts-manager` | `ui/`（卡片成果栏，`register_card_inline_panel` 通道）+ `tools/`（`show_artifacts`） |
 | `system-hooks` | `hooks/` |
 | `system-hook-policies` | `hook_policies/` |
 | `system-commands` | `commands/` |
@@ -114,6 +115,8 @@ app/tools/
 | `system-team-templates` | `team_templates/` |
 | `system-mcp` | `.mcp.json` |
 | `system-cleaner` | `ui/`（缓存清理） |
+
+> 标题面能力 `session.title.commit` 的 provider 在 `app/plugins/capabilities/providers/title_core.py`；`title.request` 事件由宿主 `_publish_title_request()` 发布。
 | `assistant_hub` | 人格 / 记忆 / Dream 编译（独立大插件） |
 | `agent_trace` `context-usage-stats` `file-tree` `plugin-marketplace` `share-history` `shortcut-manager` `welcome_changelog` | 功能插件 |
 

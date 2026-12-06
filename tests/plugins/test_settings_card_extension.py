@@ -173,7 +173,7 @@ def _make_sync_stub_card(qtbot):
     card._nav_buttons = {}
     card._pages_stack = QStackedWidget()
     qtbot.addWidget(card._pages_stack)
-    card._page_scrolls = {}
+    card._page_widgets = {}
     card._page_layouts = {}
     card._nav_frame = QFrame()
     qtbot.addWidget(card._nav_frame)
@@ -240,7 +240,7 @@ class TestSettingsTabSync:
         card._sync_plugin_tabs()
         key = "tab:demo:adv"
         assert key in card._nav_buttons
-        assert key in card._page_scrolls
+        assert key in card._page_widgets
         assert card._pages_stack.count() == 2
         # 懒构造：sync 只建骨架，不实例化插件页面
         assert card._plugin_tab_pages == {}
@@ -267,7 +267,7 @@ class TestSettingsTabSync:
         fresh_registry.unload_plugin("demo")
         card._sync_plugin_tabs()
         assert key not in card._nav_buttons
-        assert key not in card._page_scrolls
+        assert key not in card._page_widgets
         assert card._current_tab == "plugins"
         assert card._pages_stack.count() == 1
         assert key not in card._page_ready
@@ -384,6 +384,31 @@ class TestFullwidthMode:
         qtbot.wait(60)
         assert not card._nav_frame.isHidden()
         assert card._nav_frame.maximumWidth() == 160
+
+    def test_reverse_plugin_nav_from_current_width(self, qtbot, monkeypatch):
+        from PySide6.QtCore import QPropertyAnimation
+        from app.utils.design_tokens import Animations
+
+        card = self._make_fullwidth_stub(qtbot, monkeypatch)
+        monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+        nav = card._nav_frame
+        nav.setFixedWidth(160)
+        nav.show()
+        card._set_nav_collapsed(True)
+        anim = card._nav_anim
+        anim.setCurrentTime(anim.duration() // 2)
+        w = nav.width()
+        assert 0 < w < 160
+        card._set_nav_collapsed(False)
+        assert nav.width() == w
+        assert anim.startValue() == w
+        for _ in range(5):
+            card._set_nav_collapsed(True)
+            card._set_nav_collapsed(False)
+        assert len(nav.findChildren(QPropertyAnimation)) == 1
+        card._set_nav_collapsed(False, animate=False)
+        assert nav.width() == 160
+
 
 if __name__ == "__main__":
     import sys

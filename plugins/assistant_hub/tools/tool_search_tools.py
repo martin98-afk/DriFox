@@ -8,8 +8,8 @@ MCP 工具），返回完整定义（name + description + parameters）；mode=l
 
 tool_execute：中转执行搜到的工具。为什么需要：API 层只允许模型调用本次
 请求 tools 列表里的工具，未注入 schema 的工具模型发不出调用（实测确认），
-必须经本工具中转。执行时走 registry impl / MCP call_tool_sync，与直接
-调用同一条分发链；全局 deny 策略的工具中转也拒绝（安全网保留）。
+必须经本工具中转。宿主将其解析成目标工具调用，
+经同一套权限、沙箱、插件上下文和执行器分发。
 
 对齐 CodeBuddy ToolSearchTool（queries 全文搜索 + tool_names 精确查找 +
 top_k 截断）；其中转执行即 CodeBuddy 的 DeferExecuteTool。
@@ -18,9 +18,7 @@ top_k 截断）；其中转执行即 CodeBuddy 的 DeferExecuteTool。
 import json
 
 from app.plugins.sdk import ToolResult
-from app.plugins.sdk import tool_registry_api
-# 模块级符号：测试注入点（tool_registry_api 会优先用它）
-from app.tools.registry import ToolRegistry  # noqa: E402
+from app.plugins.sdk import normalize_tool_name, tool_registry_api
 
 GROUP_TOOL_SEARCH = "工具搜索"
 
@@ -103,12 +101,22 @@ def _best_score(fields: list, queries: list) -> int:
     return best
 
 
-def _search_registry(queries: list) -> list:
+def _denied_hit(name: str, denied: frozenset) -> bool:
+    """工具是否被当前角色 deny（原生小写；MCP 以 "mcp" 代表全体）。"""
+    if not denied:
+        return False
+    native = normalize_tool_name(name).lower()
+    return native in denied or ("mcp" in denied and native.startswith("mcp__"))
+
+
+def _search_registry(queries: list, denied: frozenset = frozenset()) -> list:
     """搜索 registry 工具，返回 [(score, schema)] 按 score 降序。"""
     scored = []
     _api = _tool_api("read")
     for r in (_api["list"]() if _api else []):
         if r.name in (_SELF_NAME, "tool_execute"):
+            continue
+        if _denied_hit(r.name, denied):
             continue
         fields = [
             ("name", r.name),
@@ -124,23 +132,21 @@ def _search_registry(queries: list) -> list:
     return scored
 
 
-def _search_mcp(services: dict, queries: list) -> list:
-    """搜索 MCP 工具 schema（services["mcp"] 不可用时静默为空）。
-
-    含临时开启（ephemeral）的服务器：它们的定义不进常驻列表（省 token），
-    若上下文压缩后 schema 丢失，搜索是模型找回定义的唯一入口——搜不到
-    等于白开。旧宿主无 include_ephemeral 参数时回退原行为。
-    """
-    mcp = services.get("mcp") if isinstance(services, dict) else None
+def _mcp_schemas(services: dict) -> list:
+    """查询当前连接（含临时开启）的工具快照，兼容旧 MCP 服务接口。"""
+    mcp = services.get("mcp")
     if mcp is None:
         return []
     try:
         try:
-            schemas = mcp.get_tool_schemas(include_ephemeral=True) or []
+            return mcp.get_tool_schemas(include_ephemeral=True) or []
         except TypeError:
-            schemas = mcp.get_tool_schemas() or []
+            return mcp.get_tool_schemas() or []
     except Exception:
         return []
+
+
+def _search_mcp(schemas: list, queries: list) -> list:
     scored = []
     for schema in schemas:
         fn = schema.get("function", {}) or {}
@@ -148,12 +154,33 @@ def _search_mcp(services: dict, queries: list) -> list:
         if not name:
             continue
         bare = name.split("__", 2)[-1] if name.startswith("mcp__") else name
-        fields = [("name", name), ("name", bare), ("desc", fn.get("description", ""))]
+        fields = [
+            ("name", name),
+            ("name", bare),
+            ("group", f"MCP·{_mcp_server_of(name)}"),
+            ("desc", fn.get("description", "")),
+        ]
         s = _best_score(fields, queries)
         if s > 0:
             scored.append((s, schema))
     scored.sort(key=lambda t: -t[0])
     return scored
+
+
+def _offline_hint(services: dict, terms: list) -> str:
+    """未命中工具时提示匹配的已配置服务；只读状态，不触发连接。"""
+    mcp = services.get("mcp")
+    if mcp is None:
+        return ""
+    try:
+        offline = [row["name"] for row in mcp.get_status() if not row.get("connected") and row.get("name")]
+    except Exception:
+        return ""
+    tokens = [token.casefold() for term in terms for token in term.split()]
+    matches = sorted(name for name in offline if any(token in name.casefold() for token in tokens))
+    if not matches:
+        return ""
+    return " 匹配到尚未连接的 MCP 服务：" + "、".join(matches[:8]) + "。可查 mcp_manage 的 list 操作了解状态。"
 
 
 def _fname(schema: dict) -> str:
@@ -165,7 +192,7 @@ def _format_entry(schema: dict) -> list:
     lines = [f"## {fn.get('name', '?')}", (fn.get("description") or "（无描述）").strip()]
     params = fn.get("parameters")
     if params:
-        lines += ["", "Parameters:", "```json", json.dumps(params, ensure_ascii=False, indent=2), "```"]
+        lines += ["", "Parameters:", "```json", json.dumps(params, ensure_ascii=False, separators=(",", ":")), "```"]
     return lines
 
 
@@ -181,23 +208,15 @@ def _mcp_server_of(name: str) -> str:
     return name.split("__", 2)[1] if name.startswith("mcp__") else "mcp"
 
 
-def _list_impl(services: dict) -> str:
+def _list_impl(services: dict, denied: frozenset = frozenset()) -> str:
     """mode=list：列出全部可用工具名录（分组 + 名称 + 一句话描述，不含参数）。"""
     _api = _tool_api("read")
     entries = [
-        r for r in (_api["list"]() if _api else []) if r.name not in (_SELF_NAME, "tool_execute")
+        r
+        for r in (_api["list"]() if _api else [])
+        if r.name not in (_SELF_NAME, "tool_execute") and not _denied_hit(r.name, denied)
     ]
-    mcp_schemas: list = []
-    mcp = services.get("mcp") if isinstance(services, dict) else None
-    if mcp is not None:
-        try:
-            try:
-                schemas = mcp.get_tool_schemas(include_ephemeral=True) or []
-            except TypeError:
-                schemas = mcp.get_tool_schemas() or []
-            mcp_schemas = [s for s in schemas if _fname(s)]
-        except Exception:
-            mcp_schemas = []
+    mcp_schemas = [] if "mcp" in denied else [s for s in _mcp_schemas(services) if _fname(s)]
     total = len(entries) + len(mcp_schemas)
     header = f"共 {total} 个可用工具（名录；完整定义用 tool_search 的 tool_names 获取）："
 
@@ -230,9 +249,12 @@ def _list_impl(services: dict) -> str:
 
 
 def _search_impl(tool_ctx=None, **kw):
+    # schema 层已按角色裁过：搜索/名录/精确三条路径同口径过滤，
+    # 避免「搜到但调不动」的误导（MCP 以 "mcp" 代表全体）。
+    denied = frozenset((tool_ctx or {}).get("denied_tools") or ())
     mode = str(kw.get("mode") or "search").strip().lower()
     if mode == "list":
-        return ToolResult(True, content=_list_impl((tool_ctx or {}).get("services") or {}))
+        return ToolResult(True, content=_list_impl((tool_ctx or {}).get("services") or {}, denied))
     queries = _as_str_list(kw.get("queries"))
     tool_names = _as_str_list(kw.get("tool_names"))
     top_k = _clamp_top_k(kw.get("top_k"))
@@ -245,41 +267,60 @@ def _search_impl(tool_ctx=None, **kw):
             ),
         )
     services = (tool_ctx or {}).get("services") or {}
+    mcp_schemas = [] if "mcp" in denied else _mcp_schemas(services)
     results: list = []
     candidates: list = []
 
     # 精确查找优先（registry → 别名 → MCP）
     if tool_names:
-        reg = ToolRegistry.get_instance()
-        mcp_all = _search_mcp(services, [""])
-        mcp_by_name = {_fname(s): s for s in mcp_all}
+        registry = _tool_api("read")
+        reg_has = registry["has"] if registry is not None else None
+        reg_get = registry["get"] if registry is not None else None
+        reg_list = registry["list"] if registry is not None else None
+        mcp_by_name = {_fname(s): s for s in mcp_schemas}
         for raw in tool_names:
             name = raw.strip()
             if not name:
                 continue
             hit = None
-            if name != _SELF_NAME and reg.has(name):
-                hit = reg.get(name).schema
-            else:
-                for target in reg.list():
+            if (
+                not _denied_hit(name, denied)
+                and name != _SELF_NAME
+                and callable(reg_has)
+                and reg_has(name)
+            ):
+                entry = reg_get(name) if callable(reg_get) else None
+                hit = entry.schema if entry is not None else None
+            elif not _denied_hit(name, denied):
+                for target in reg_list() if callable(reg_list) else []:
+                    if _denied_hit(target.name, denied):
+                        continue
                     if name.lower() in [a.lower() for a in (target.aliases or [])]:
                         hit = target.schema
                         break
             if hit is None:
                 hit = mcp_by_name.get(name)
-            if hit is not None and _fname(hit) not in {_fname(x) for x in results}:
-                results.append(hit)
+            if hit is not None:
+                if _fname(hit) not in {_fname(x) for x in results}:
+                    results.append(hit)
                 continue
             # 精确未命中 → 单条搜索兜底
-            fallback = (_search_registry([name]) + _search_mcp(services, [name]))[:1]
+            fallback = sorted(
+                _search_registry([name], denied) + _search_mcp(mcp_schemas, [name]),
+                key=lambda item: -item[0],
+            )[:1]
             if fallback and _fname(fallback[0][1]) not in {_fname(x) for x in results}:
                 results.append(fallback[0][1])
             else:
                 candidates.append(name)
 
+    detail_count = len(results)
     # 关键词搜索
     if queries:
-        scored = _search_registry(queries) + _search_mcp(services, queries)
+        scored = sorted(
+            _search_registry(queries, denied) + _search_mcp(mcp_schemas, queries),
+            key=lambda item: -item[0],
+        )
         have = {_fname(x) for x in results}
         matched = []
         for _s, schema in scored:
@@ -289,98 +330,54 @@ def _search_impl(tool_ctx=None, **kw):
             have.add(fname)
             matched.append(schema)
         results.extend(matched[:top_k])
-        candidates.extend(_fname(x) for x in matched[top_k:])
+        if matched:
+            detail_count += 1
 
     if not results:
         return ToolResult(
             True,
-            content="没有找到匹配的工具。换关键词试试（中英文各写一份效果更好），或改用 tool_names 精确查找。",
+            content="没有找到匹配的工具。可换中英文关键词或用 tool_names 精确查找。"
+            + _offline_hint(services, queries + tool_names),
         )
 
-    lines: list = [
-        f"找到 {len(results)} 个工具（完整定义如下；当前工具列表里没有它们，请用 tool_execute(tool_name=工具名, arguments=参数对象) 中转调用）："
-    ]
-    for schema in results:
-        lines += ["", *_format_entry(schema)]
-    shown = [c for c in candidates if c][:10]
-    if shown:
-        lines += [
-            "",
-            f"其他候选（共 {len(candidates)} 个，可用 tool_names 获取完整定义）：",
-            *[f"- {c}" for c in shown],
-        ]
-    content = "\n".join(lines)
-    if len(content) > _MAX_OUTPUT_CHARS:
-        content = content[:_MAX_OUTPUT_CHARS] + "\n... [输出超长已截断，请用更精确的 queries 或 tool_names 缩小范围]"
-    return ToolResult(True, content=content)
+    header = "已列工具直接调用，其余用 tool_execute。只列名称的候选可用 tool_names 获取完整参数。"
+    sections = [header]
+    used = len(header)
+    deferred = []
+    for index, schema in enumerate(results):
+        fn = schema["function"]
+        name = fn["name"]
+        brief = f"## {name}\n{_brief_desc(fn.get('description', ''))}"
+        entry = "\n".join(_format_entry(schema)) if index < detail_count else brief
+        # 精确单查必须能取回超大定义；多项按完整条目装入，不切断参数 JSON。
+        exact_single = len(tool_names) == 1 and not queries and len(results) == 1
+        if not exact_single and used + len(entry) + 2 > _MAX_OUTPUT_CHARS:
+            deferred.append(name)
+            continue
+        sections.append(entry)
+        used += len(entry) + 2
+    if deferred:
+        sections.append("用 tool_names 单独获取：" + "、".join(deferred[:10]))
+    if candidates:
+        sections.append("未找到：" + "、".join(candidates[:10]))
+    return ToolResult(True, content="\n\n".join(sections))
 
 
-def _truncate(content: str) -> str:
-    if len(content) <= _MAX_OUTPUT_CHARS:
-        return content
-    return content[:_MAX_OUTPUT_CHARS] + "\n... [输出超长已截断]"
+def _resolve_execute(arguments: dict):
+    """仅解析调用意图。宿主审批、调度并执行目标工具。"""
+    name = arguments.get("tool_name")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("需要精确的 tool_name")
+    args = arguments.get("arguments")
+    if isinstance(args, str):
+        args = json.loads(args) if args.strip() else {}
+    if args is not None and not isinstance(args, dict):
+        raise ValueError("arguments 必须是 JSON 对象")
+    return name.strip(), args or {}
 
 
 def _execute_impl(tool_ctx=None, **kw):
-    """中转执行：调用 tool_search 搜到但未注入 schema 的工具。"""
-    import inspect
-
-    name = str(kw.get("tool_name") or "").strip()
-    args = kw.get("arguments")
-    if args is None or args == "":
-        args = {}
-    if isinstance(args, str):
-        try:
-            args = json.loads(args) if args.strip() else {}
-        except Exception:
-            return ToolResult(False, error="arguments 必须是 JSON 对象（或对象字符串）")
-    if not isinstance(args, dict):
-        return ToolResult(False, error="arguments 必须是对象（键值对形式）")
-    if not name:
-        return ToolResult(True, content="请提供 tool_name（精确工具名）与 arguments（参数对象，无参传 {}）。")
-    if name in (_SELF_NAME, "tool_execute"):
-        return ToolResult(True, content="不能中转调用元工具自身。")
-
-    services = (tool_ctx or {}).get("services") or {}
-
-    # 安全网：用户在权限卡片显式关掉的工具（toggles=False 且 deny 策略），中转也拒绝
-    try:
-        api = _tool_api("read")
-        policy = api["policy"]() if api is not None and "policy" in api else None
-        if policy is not None and policy["off_policy"](name) == "deny":
-            return ToolResult(True, content=f"工具 {name} 已被用户禁用（deny 策略），不能中转执行。")
-    except Exception:
-        pass  # 检查失败不阻塞执行（与执行层兜底口径一致）
-
-    reg = ToolRegistry.get_instance()
-    if reg.has(name):
-        entry = reg.get(name)
-        impl = entry.impl
-        if impl is None:
-            return ToolResult(False, error=f"工具 {name} 没有可执行的实现。")
-        try:
-            has_ctx = "tool_ctx" in inspect.signature(impl).parameters
-            result = impl(tool_ctx=tool_ctx, **args) if has_ctx else impl(**args)
-        except TypeError as e:
-            return ToolResult(False, error=f"参数不匹配：{e}。请用 tool_search 核对该工具的 Parameters 定义。")
-        except Exception as e:
-            return ToolResult(False, error=f"工具 {name} 执行失败: {e}")
-    elif name.startswith("mcp__"):
-        mcp = services.get("mcp")
-        if mcp is None:
-            return ToolResult(False, error="MCP 服务不可用，无法中转执行 MCP 工具。")
-        result = mcp.call_tool_sync(name, args)
-    else:
-        return ToolResult(
-            True,
-            content=f"没有找到工具 {name}。先用 tool_search 搜索（queries 关键词或 tool_names 精确名）确认工具存在及参数。",
-        )
-
-    if isinstance(result, ToolResult):
-        if result.success and isinstance(result.content, str):
-            result.content = _truncate(result.content)
-        return result
-    return ToolResult(True, content=_truncate(str(result)))
+    return ToolResult(False, error="中转调用需要经宿主审批。请核对目标名称和参数。")
 
 
 _EXECUTE_SCHEMA = {
@@ -389,9 +386,9 @@ _EXECUTE_SCHEMA = {
         "name": "tool_execute",
         "description": (
             "中转执行工具：调用 tool_search 搜到但不在当前工具列表里的工具"
-            "(API 只允许调用本次请求 tools 列表里的工具，未注入 schema 的必须经此中转)。"
+            "(API 只允许调本次请求 tools 列表里的工具，未注入 schema 的必须经此中转)。"
             "tool_name 给精确名(含别名、MCP 全名 mcp__服务__工具)，arguments 按 schema 的 Parameters 传，无参传 {}。"
-            "已在列表里的工具直接调用，勿走中转。"
+            "已在列表里的工具直接调用。"
         ),
         "parameters": {
             "type": "object",
@@ -413,9 +410,10 @@ _SCHEMA = {
     "function": {
         "name": _SELF_NAME,
         "description": (
-            "按名称或描述搜工具，返回完整定义(schema)。搜到后用 tool_execute(tool_name, arguments) 调用。"
+            "按精确名取完整参数；关键词搜索展开最佳匹配并简列其他候选。搜到后用 tool_execute(tool_name, arguments) 调用。"
             "需要的能力不在当前工具列表(被权限档位裁剪或 MCP 未列出)时先用它：queries 给中英文关键词，tool_names 给精确名。"
-            "不确定有哪些工具时 mode=list 先列名录。"
+            "任务涉及外部服务时，先按服务名和动作搜索；未命中可查 mcp_manage 查看连接状态。"
+            "回答 DriFox 用法或设置问题时，搜索 skill 并加载 drifox-help。mode=list 可列工具名录。"
         ),
         "parameters": {
             "type": "object",
@@ -423,7 +421,7 @@ _SCHEMA = {
                 "mode": {
                     "type": "string",
                     "enum": ["search", "list"],
-                    "description": "search=按条件搜并返回完整定义(默认)；list=列全部工具名录(分组+名称+一句话描述)",
+                    "description": "search=按名称或关键词查找(默认)；list=列全部工具名录(分组+名称+一句话描述)",
                 },
                 "queries": {
                     "type": "array",
@@ -435,7 +433,7 @@ _SCHEMA = {
                     "items": {"type": "string"},
                     "description": "精确工具名数组(含别名；MCP 用全名 mcp__服务__工具)",
                 },
-                "top_k": {"type": "integer", "description": "返回完整定义的数量上限(默认 5，最大 20)"},
+                "top_k": {"type": "integer", "description": "关键词候选数量上限(默认 5，最大 20)"},
             },
         },
     },
@@ -454,11 +452,13 @@ def register(registry):
         group=GROUP_TOOL_SEARCH,
         description="搜索可用工具并返回完整 schema（含被档位裁剪的与 MCP 工具）",
         aliases=["工具搜索", "搜索工具", "tool search"],
+        metadata={"no_prune": True},
     )
     registry.register(
         "tool_execute",
         _EXECUTE_SCHEMA,
         impl=_execute_impl,
+        metadata={"resolve_call": _resolve_execute},
         danger="safe",
         icon="工具",
         cn_name="调用工具",

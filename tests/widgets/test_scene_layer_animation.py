@@ -1,13 +1,16 @@
 # -*- coding: utf-8 -*-
 """SceneLayer 动画背景层测试
 
-不依赖真实动画素材：用假 source 验证挂载、订阅、清理与降级路径。
-真实动画 WebP 的解码由 anim_background 单测覆盖。
+假 source 验证挂载、订阅与降级路径，局部重绘用真实 WebP 对照整帧绘制。
 """
+
+import base64
+import math
+import time
 
 import pytest
 from PySide6.QtCore import QSize
-from PySide6.QtGui import QImage, QResizeEvent
+from PySide6.QtGui import QColor, QImage, QPainter, QResizeEvent
 from PySide6.QtWidgets import QApplication, QWidget
 
 class _FakeSource:
@@ -16,6 +19,19 @@ class _FakeSource:
         self.fps = 12
         self.current = None if failed else QImage(4, 4, QImage.Format_ARGB32)
         self.subs = []
+        # O1 预缩放几何登记：生产 AnimationSource 的主线程接口同签名
+        self.geometries = {}
+        self.unregistered = []
+
+    def changed_rect_since(self, previous):
+        return None
+
+    def register_geometry(self, key, geo):
+        self.geometries[key] = geo
+
+    def unregister_geometry(self, key):
+        self.unregistered.append(key)
+        self.geometries.pop(key, None)
 
     def subscribe(self, layer):
         if layer not in self.subs:
@@ -77,6 +93,21 @@ class TestAnimationMount:
         img = QImage(8, 8, QImage.Format_ARGB32)
         layer.on_animation_frame(img)
         assert layer._anim_view._frame is img
+
+    def test_new_frame_without_prescale_replaces_previous_pixels(self, harness):
+        _host, layer, _source, _clock = harness
+        layer.apply_config({"animation": _anim()}, image_resolver=lambda p: p)
+        view = layer._anim_view
+        target = view.rect()
+        first = QImage(8, 8, QImage.Format_ARGB32)
+        first.fill(0xFFA02020)
+        second = first.copy()
+        second.fill(0xFF20A020)
+        key = (8, 8, target.width(), target.height(), view._fit, view._position)
+        layer.on_animation_frame(first, {key: first.scaled(target.size())})
+        assert view._scaled_frame(target).pixel(0, 0) == first.pixel(0, 0)
+        layer.on_animation_frame(second)
+        assert view._scaled_frame(target).pixel(0, 0) == second.pixel(0, 0)
 
     def test_reapply_without_animation_unsubscribes(self, harness):
         _host, layer, source, _clock = harness
@@ -186,3 +217,80 @@ class TestAnimViewFit:
             painter = QPainter(canvas)
             view.render(painter)
             painter.end()
+
+@pytest.mark.parametrize(
+    "fit, position, width, height, dpr",
+    [
+        ("cover", "center", 251, 183, 1.25),
+        ("cover", "top", 153, 41, 1),
+        ("cover", "bottom", 23, 81, 1),
+        ("contain", "center", 57, 43, 1.5),
+        ("tile", "center", 121, 89, 1),
+    ],
+)
+def test_partial_webp_repaint_matches_full_frame(qapp, tmp_path, monkeypatch, fit, position, width, height, dpr):
+    from app.widgets.anim_background import AnimationRegistry, BackgroundClock
+    from app.widgets.scene_layer import SceneLayer
+
+    # 100 × 70 的透明 WebP，五个移动的半透明色块。前四帧指定显示后清除，
+    # 因此只更新新色块的位置会留下旧色块。固定编码避免依赖测试机的 WebP 编码器。
+    path = tmp_path / "moving.webp"
+    path.write_bytes(base64.b64decode(
+        "UklGRigBAABXRUJQVlA4WAoAAAASAAAAYwAARQAAQU5JTQYAAAAAAAAAAABBTk1GNAAAABIAAAoAAAgAABAAAFAAAANWUDhM"
+        "GwAAAC8IAAQQDzAPgzdQAx/wEBIQ/B8texDR/4CcAgBBTk1GKgAAABUAAAwAAAgAAA8AAFAAAANWUDhMEQAAAC8IwAMQB9CR"
+        "4hWq8IGI6H8AAEFOTUYqAAAAIwAADQAACAAADwAAUAAAA1ZQOEwRAAAALwjAAxAH0JviFarwgYjofwAAQU5NRioAAAAmAAAP"
+        "AAAIAAAPAABQAAADVlA4TBEAAAAvCMADEAfQpeIVqvCBiOh/AABBTk1GKgAAABIAAAoAAAgAAA8AAFAAAAJWUDhMEQAAAC8I"
+        "wAMQB9Cv4hWq8IGI6H8AAA=="
+    ))
+    registry = AnimationRegistry()
+    host = QWidget()
+    host.resize(width, height)
+    layer = SceneLayer(host)
+    monkeypatch.setattr(BackgroundClock, "instance", classmethod(lambda cls: _FakeClock()))
+    monkeypatch.setattr(AnimationRegistry, "instance", classmethod(lambda cls: registry))
+    layer.apply_config({"animation": _anim(str(path), fit=fit, position=position, opacity=0.7)}, lambda p: p)
+    source = layer._anim_source
+    view = layer._anim_view
+    updates = []
+    monkeypatch.setattr(view, "update", lambda rect=None: updates.append(view.rect() if rect is None else rect))
+    canvas = QImage(math.ceil(width * dpr), math.ceil(height * dpr), QImage.Format_ARGB32_Premultiplied)
+    canvas.setDevicePixelRatio(dpr)
+    canvas.fill(0)
+    reference = canvas.copy()
+
+    def paint(surface, rect):
+        painter = QPainter(surface)
+        painter.setClipRect(rect)
+        painter.fillRect(view.rect(), QColor("#447788"))
+        view._render_frame(painter)
+        painter.end()
+
+    try:
+        paint(canvas, view.rect())
+        source._start_prefetch()
+        partial_updates = 0
+        for index in range(1, 13):
+            deadline = time.monotonic() + 2
+            while not source._prefetch:
+                assert time.monotonic() < deadline
+                time.sleep(0.002)
+            assert source.advance(index * 1000)
+            if index == 6:
+                continue  # 模拟视图错过一帧后恢复
+            updates.clear()
+            source.notify([layer])
+            if index in (1, 5, 7, 10) or fit == "tile":
+                assert updates == [view.rect()]
+            if updates != [view.rect()]:
+                partial_updates += 1
+            for rect in updates:
+                paint(canvas, rect)
+            paint(reference, view.rect())
+            assert canvas == reference, f"第 {index} 帧局部重绘留下了错误像素"
+        if fit != "tile":
+            assert partial_updates > 0
+    finally:
+        layer.clear()
+        registry.clear()
+        if source._prefetch_thread is not None:
+            source._prefetch_thread.join(2)

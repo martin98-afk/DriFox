@@ -1,6 +1,7 @@
 ---
-description: 通过 Playwright 辅助抓取火山方舟的套餐用量查询配置（cookie / csrf_token 等），避免手动从浏览器 DevTools 复制
-（OpenCode Go 已改用官方 Bearer 接口，用服务商 API Key 即可查询，无需抓取）
+description: >-
+  通过 Playwright 辅助抓取火山方舟的套餐用量查询配置（cookie / csrf_token 等），避免手动从浏览器 DevTools 复制
+  （OpenCode Go 已改用官方 Bearer 接口，用供应商 API Key 即可查询，无需抓取）
 type: prompt
 argument-hint:
   "[--volcengine]": "抓取火山方舟的 cookie + csrf_token + x-web-id"
@@ -116,7 +117,7 @@ prompt_sections:
 
 **字段填充提示**：
 
-| 抓取字段 | DriFox 服务商配置字段 |
+| 抓取字段 | DriFox 供应商配置字段 |
 |---------|---------------------|
 | `cookie` | `套餐用量查询 → Cookie` |
 | `csrf_token` | `套餐用量查询 → CSRF Token` |

@@ -142,7 +142,7 @@ def run(app, text: str, cap: int, vw: int, vh: int) -> dict:
 
 
 def main():
-    app = QApplication.instance() or QApplication(sys.argv[:1])
+    app = QApplication.instance() or QApplication([*sys.argv[:1], "-platform", "offscreen"])
     text_len = int(sys.argv[1]) if len(sys.argv) > 1 else 280
     vw = int(sys.argv[2]) if len(sys.argv) > 2 else 440
 

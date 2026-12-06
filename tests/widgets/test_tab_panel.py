@@ -326,6 +326,19 @@ class TestTeamLeaderFirst:
 class TestUIPluginRowPositionMenu:
     """UIPluginRow 右键插入方位菜单"""
 
+    def test_clicking_plugin_title_activates_row(self, panel, qtbot):
+        row = UIPluginRow("测试插件", None, panel, plugin_name="test", card_id="card_x")
+        panel.layout().addWidget(row)
+        panel.resize(280, 80)
+        panel.show()
+        row.show()
+        received = []
+        row.clicked.connect(lambda: received.append(True))
+
+        qtbot.mouseClick(row._title_label, Qt.LeftButton)
+
+        assert received == [True]
+
     def test_context_menu_policy(self, panel):
         """右键策略为 CustomContextMenu（右键不吞事件、走 customContextMenuRequested）"""
         row = UIPluginRow("测试插件", None, panel, plugin_name="test", card_id="card_x")
@@ -635,6 +648,28 @@ class TestUIPluginRowPinMenu:
         assert labels == ["固定到常驻区"]
 
 
+class TestTabItemTitleHoverScroll:
+    """侧栏会话标题：超宽从右侧省略 + 悬停横向滚动播放全文"""
+
+    def test_title_label_right_elided(self, qtbot):
+        item = TabItem("超长会话标题" * 20)
+        qtbot.addWidget(item)
+        lbl = item._title_label
+        assert lbl._elide_mode == Qt.ElideRight, "会话标题应从尾部省略（前段辨识度最高）"
+        lbl.resize(60, 20)
+        lbl._update_elided()
+        assert lbl.text() != lbl._full_text
+        assert lbl.text().endswith("…"), f"右侧省略应以省略号收尾：{lbl.text()!r}"
+
+    def test_title_label_hover_scroll_enabled(self, qtbot):
+        item = TabItem("超长会话标题" * 20)
+        qtbot.addWidget(item)
+        lbl = item._title_label
+        assert lbl._hover_scroll is True, "会话标题应开启 hover 滚动播放"
+        lbl.resize(60, 20)
+        assert lbl._scroll_overflow_px() > 0, "超长标题应算得出可滚距离"
+
+
 class TestPluginPinFlow:
     """固定端到端：行信号（已连接）→ app_state 落盘 → 刷新分区 → 取消固定回落"""
 
@@ -667,3 +702,23 @@ class TestPluginPinFlow:
             panel._system_plugin_buttons[0].pinToggled.emit("custom_plugin")
             assert isolated_app_state.get("pinned_plugins") == []
             assert [r._card_id for r in panel._custom_plugin_buttons] == ["custom_card"]
+
+    def test_custom_plugin_row_has_single_tooltip_filter(self, panel):
+        """插件扩展行只挂行级一份 tooltip filter，图标不得再单独挂（双 tooltip 回归）
+
+        UIPluginRow 构造时给图标 setToolTip，全局 monkey-patch 会自动装一个
+        filter；插件扩展行又在父行 install_hover_tooltip。鼠标落在图标上时两个
+        filter 同时触发，同屏弹两个气泡。项目惯例（见「新建对话」行）是只挂
+        行级一份，子控件不挂。
+        """
+        from app.widgets.simple_hover_tooltip import _filters
+
+        row = panel._custom_plugin_row
+        icon = row._icon_label
+        title = row._title_label
+        assert id(row) in _filters, "插件扩展行应有行级 tooltip filter"
+        assert id(icon) not in _filters, "图标不应单独挂 tooltip filter（双 tooltip）"
+        assert not icon.toolTip(), "图标 tooltip 应清空，提示统一由行级 filter 承担"
+        # 真正的第二来源：_ElidedLabel 构造时 setToolTip(全文)，全局 monkey-patch
+        # 给它装了 filter；鼠标压在文字上时和行级 filter 弹两个气泡。
+        assert not title.toolTip(), "文字标签 tooltip 应清空（_ElidedLabel 默认挂的），否则行级 + 标签双 tooltip"

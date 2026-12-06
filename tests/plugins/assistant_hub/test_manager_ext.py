@@ -194,9 +194,15 @@ def test_prompt_blocks_assemble_sections(tmp_path):
     assert "人工提示" in pinned and "回复保持简短" in pinned
 
     mem = mgr.memory_system_block(a.id, str(tmp_path / "proj"))
-    assert "memory_read" in mem and "memory_write" in mem  # 指针级说明书
-    assert "<global_memory>" in mem and "用户偏好简洁" in mem
-    assert "<project_memory>" in mem and "DriFox 重构中" in mem
+    # 新契约：system block 只含静态纪律（指针级说明书），记忆内容走 snapshot 通道
+    assert "memory_read" in mem and "memory_write" in mem
+    assert "<global_memory>" not in mem and "用户偏好简洁" not in mem
+    assert "<project_memory>" not in mem and "DriFox 重构中" not in mem
+
+    # 记忆内容在 SessionStart 快照（memory_snapshot_block）出现
+    snap = mgr.memory_snapshot_block(a.id, str(tmp_path / "proj"))
+    assert "<global_memory>" in snap and "用户偏好简洁" in snap
+    assert "<project_memory>" in snap and "DriFox 重构中" in snap
 
 
 def test_memory_system_block_memory_off(tmp_path):
@@ -221,6 +227,9 @@ def test_tool_access_for_session_override(tmp_path):
     mgr.set_session_override("s1", a2.id)
     assert mgr.tool_access_for("s1") == "readonly"  # override 助手档生效
     assert mgr.tool_access_for("s2") == "full"  # 其他会话不受影响
+    a2.tool_access = "coding"
+    mgr.update(a2)
+    assert mgr.tool_access_for("s1") == "coding"
 
 
 def test_prompt_stats_counts_chars(tmp_path):
@@ -265,3 +274,55 @@ def test_invalidate_session_prompt_is_static(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "_caps", _fake_caps)
     mgr._invalidate_session_prompt("sid-x")
     assert called == ["sid-x"]
+
+
+def test_subagent_edit_conflicts_and_atomic_save(tmp_path, monkeypatch):
+    from app.plugins.registries.contribution_registry import ContributionRegistry
+
+    contributions = ContributionRegistry()
+    monkeypatch.setattr(ContributionRegistry, "get_instance", lambda: contributions)
+    store, core = _fresh_manager(tmp_path).subagent_store()
+    spec = {"kind": "acp", "provider": "demo"}
+    profile = store.create(name="审阅", description="旧说明", steps=4, executor=spec, model_tier="high")
+    other = store.create(name="校对", description="文字")
+    import pytest
+
+    with pytest.raises(ValueError):
+        store.update(profile, name=other.name)
+    updated = store.update(profile, name="新名字", description="新说明", avatar=(b"image", "png"))
+    assert store.avatar_path(profile.id).read_bytes() == b"image"
+    assert updated.executor == spec and updated.steps == 4 and updated.model_tier == "high"
+    with pytest.raises(ValueError):
+        store.update(profile, description="过期编辑")
+    with pytest.raises(ValueError):
+        store.update(updated, description="写入失败", avatar=(b"invalid", "bad"))
+    assert store.get(profile.id) == updated
+    assert core.SubAgentStore(store.root).get(profile.id) == updated
+    definition = contributions.get_agent_def(profile.id)
+    assert definition is not None and definition["description"] == "新说明"
+    assert store.delete(updated.id)
+    with pytest.raises(ValueError):
+        store.update(updated, description="已删除")
+    assert contributions.get_agent_def(updated.id) is None
+
+
+def test_create_tool_publishes_difficulty_for_dispatch(tmp_path, monkeypatch):
+    from app.core.conversation.agent import AgentManager
+    from app.plugins.registries.contribution_registry import ContributionRegistry
+
+    contributions = ContributionRegistry()
+    monkeypatch.setattr(ContributionRegistry, "get_instance", lambda: contributions)
+    monkeypatch.setitem(sys.modules, "assistant_hub_manager", m)
+    manager = _fresh_manager(tmp_path)
+    tool_path = _MODULE.parent / "tools" / "subagent_tools.py"
+    spec = importlib.util.spec_from_file_location("test_subagent_create", tool_path)
+    assert spec is not None and spec.loader is not None
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    assert tool._create_impl({}, name="审查", description="多模块审查", model_tier="high", steps=8).success
+    profile = manager.subagent_store()[0].find("审查")
+    agent = AgentManager().get_agent(profile.id)
+    assert agent is not None and agent.model_tier == "high" and agent.steps == 8
+    assert agent.display_name == "审查"
+    assert not tool._create_impl({}, name="无效档", description="检查", model_tier="invalid").success
+    assert manager.subagent_store()[0].find("无效档") is None

@@ -20,7 +20,7 @@ from PySide6.QtCore import QCoreApplication, Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication, QWidget  # noqa: E402
 
 QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
-app = QApplication(["repro"])
+app = QApplication(["repro", "-platform", "offscreen"])
 
 import test_left_card_sidebar_embed as T  # noqa: E402
 

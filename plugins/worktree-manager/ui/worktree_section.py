@@ -269,10 +269,33 @@ def _invalidate_repo_cache(folder: str) -> None:
 
     `_info_cache` 只是最外层；`_worktrees_cache` / `_branch_cache` 各有
     30s TTL，不清会拿回删除前的列表（表现为已删的 worktree 仍在行里）。
+
+    ⚠️ `_is_worktree_cache` 必须一起清（TTL 已从 30s 提到 300s）：不清的话
+    用户在 UI 里删掉 worktree 后，5 分钟内 `is_worktree(已删路径)` 仍返回
+    True → 会话的 `worktree_path` 会写进已删除的目录。
+    与 `tools/worktree_tools.py:_invalidate_info_cache` 保持同一清缓存集合。
+
+    `_info_cache` 用**全清**而不是按键精确 pop：它的键是 `(path, with_counts)`
+    元组，历史版本这里写的 `pop(folder, None)` 是字符串键，对元组永远 miss
+    ——等于 `_info_cache` 从未被清过。后果是新建/删除工作树后 `get_repo_info`
+    在 30s TTL 内直接返回旧 `GitRepoInfo`，连 `list_worktrees` 都不重跑
+    （下面 `_worktrees_cache.clear()` 清了也没用），表现为「新建的工作树
+    刷新不出来」，且只在距上次探测不到 30s 时复现，即用户说的「偶尔」。
+    精确匹配还漏另一类条目：以子工作树为 key 探测时 `info.root` 是子工作树
+    自身，按主仓库根比较命中不到。条目数等于被探测过的路径数（个位数），
+    全清代价可忽略；worktree 增删本就是低频操作。
     """
-    GitWorktreeDetector._info_cache.pop(folder, None)
+    GitWorktreeDetector._info_cache.clear()
     GitWorktreeDetector._worktrees_cache.clear()
     GitWorktreeDetector._branch_cache.clear()
+    GitWorktreeDetector._is_worktree_cache.clear()
+    # `_detect_cache` 以原始 path 为键（300s TTL，负结果存空串）：删除 worktree
+    # 后不清，`detect_git(已删路径)` 5 分钟内仍返回旧 git root → UI 把已删目录
+    # 当有效仓库。与 tools/worktree_tools.py:_invalidate_info_cache 保持同一
+    # 清缓存集合（按 abspath 匹配键，兼容不同写法的同一路径）。
+    for key in list(GitWorktreeDetector._detect_cache):
+        if os.path.abspath(key) == os.path.abspath(folder):
+            GitWorktreeDetector._detect_cache.pop(key, None)
 
 
 def _find_git_root_for(wt_path: str) -> str:
@@ -749,6 +772,7 @@ class _AddWorktreeRow(QWidget):
         layout.setContentsMargins(10, 2, 8, 2)
         layout.setSpacing(6)
 
+        layout.addStretch()  # 右对齐：入口贴右下，与列表行操作区同一右边界
         icon = ThemeIconLabel("新建", 13, self)
         layout.addWidget(icon)
 
@@ -761,7 +785,6 @@ class _AddWorktreeRow(QWidget):
         add_label.mousePressEvent = lambda e: self._on_add()
         icon.mousePressEvent = lambda e: self._on_add()
         layout.addWidget(add_label)
-        layout.addStretch()
 
     def _on_add(self):
         from app.plugins.sdk import SingleInputDialog
@@ -916,11 +939,8 @@ class WorktreeSectionWidget(QWidget):
     def _restore_workdir(self, original_path: str):
         """工作目录回退到主仓库根（被删路径恰是当前 workdir 时）"""
         try:
-            from app.core.conversation.memory_manager import MemoryManagerCore
-
-            mm = MemoryManagerCore.get_instance()
-            if mm and self._project:
-                mm.set_working_directory(self._project, original_path)
+            workdir = _caps("project.workdir")
+            if self._project and workdir and workdir["set_only"](self._project, original_path):
                 self._current_workdir = original_path
                 self.workingDirRestored.emit(original_path)
         except Exception:

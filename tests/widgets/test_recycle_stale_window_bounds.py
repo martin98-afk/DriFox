@@ -37,6 +37,8 @@ def _make_win(n_batches: int = 5):
     """
     win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     win._is_virtual_recycling = False
+    win._rendered_card_count = 0
+    win._max_rendered_cards = n_batches
     win._batch_cards = [None] * n_batches
     win._message_batch = [[{"role": "assistant", "content": "x"}] for _ in range(n_batches)]
     win._batch_placeholders = {}

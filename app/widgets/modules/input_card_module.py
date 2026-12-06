@@ -33,12 +33,9 @@ class InputCardModule(UIModule):
         from PySide6.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
         from qfluentwidgets import setFont
 
-        from app.utils.config import Settings as _Cfg
         from app.utils.design_tokens import scale_font_size
         from app.widgets.bottom_input_area import SendableTextEdit
         from app.widgets.cards import ContainerType
-        from app.widgets.cards.floating.command_card import CommandCard
-        from app.widgets.cards.floating.file_mention_card import FileMentionCard
         from app.widgets.cards.floating.undo_delete_card import UndoDeleteCard
         from app.widgets.cards.floating.undo_delete_store import UndoDeleteStore
         from app.widgets.flow_layout import FlowLayout
@@ -126,8 +123,12 @@ class InputCardModule(UIModule):
         host.input_area.atTriggered.connect(host._on_at_triggered)
         host.input_area.atDismissed.connect(host._on_at_dismissed)
         host.input_area.files_dropped.connect(host._on_files_dropped)
-        # 粘贴图片异步落盘完成 → 重建芯片（芯片创建早于文件写入，避免"文件不存在"误报）
-        host.input_area.paste_image_saved.connect(host._rebuild_attachment_chips)
+        host.input_area.imagePreviewRequested.connect(host._preview_input_image, Qt.QueuedConnection)
+        host.input_area.imageReferenceReplaced.connect(host._replace_image_attachment)
+        # @路径 + 空格确认折叠 → 只登记附件（正文胶囊已由输入框自行插入）
+        host.input_area.fileMentionConfirmed.connect(host._on_file_mention_confirmed)
+        # 粘贴图片异步落盘完成 → 补缩略图并解除「文件不存在」误报
+        host.input_area.paste_image_saved.connect(host._on_paste_image_saved)
         host.input_area.enteringHistoryMode.connect(host._on_entering_history_mode)
         host.input_area.historyAttachmentsRestored.connect(host._on_history_attachments_restored)
         host.input_area.historyModeExited.connect(host._on_history_mode_exited)
@@ -138,46 +139,84 @@ class InputCardModule(UIModule):
         # 加载输入历史
         host._load_input_history()
 
-        # 命令卡片（必须是输入框创建后）
-        host._command_card = CommandCard(host._bottom_input_container, host=host)
-        host._command_card.setVisible(False)
-        host.input_area.set_command_card(host._command_card)
-        mgr = host._card_manager
-        # 命令卡片：注册到 L1 补全容器（ContainerType.COMPLETION），不再与
-        # BOTTOM 里的状态卡/系统卡同桶 —— 这是"命令卡参数态与排队卡抢高度、
-        # 排队卡被压在参数行上"的结构性修复（见 card_manager.ContainerType 注释）。
-        # 注：不再压制 sub_agent_compact —— L2 状态层（子智能体/排队/撤销）表达的是
-        # "系统正在发生的事"，与输入补全语义正交；压制它会让"子智能体运行中打 /"
-        # 之后状态卡再也不回来（CardManager 有压制声明但无恢复栈）。
-        mgr.register_card(
-            host._window_id,
-            ContainerType.COMPLETION,
-            "command",
-            host._command_card,
-            suppress_others=["tool", "sub_agent"],
-            layer="completion",
-        )
-        host._completion_container.add_card("command", host._command_card)
+        # 命令卡片 / 文件提及卡片（P1-1 懒实例化）：两卡合计数千行组件
+        # （CommandCard ~3253 行 / FileMentionCard ~2330 行，含 QFileSystemWatcher
+        # + 后台扫描线程），构造段同步创建估 50-150ms，占首帧关键路径。
+        # 改为延迟装配（_install_lazy_cards，singleShot 50ms 错开 critical 批次）：
+        # - 构造段零实例化、零 import（两卡模块的 import 级联也随装配延迟）；
+        # - 装配完成前属性不存在：main_widget 全部消费点为 `if not hasattr(...): return`
+        #   守卫（:7365/:7448/:7475 等）安全跳过；input_area._get_card()/_get_file_mention_card()
+        #   返回 None 且消费点判空（bottom_input_area.py:547/:714）；主题/插件侧
+        #   getattr(card, None) 同样安全 → 窗口期内 slash/@ 菜单暂不可用，无崩溃路径
+        #   （用户最早输入 / 至少数百 ms 后，无感知）。
+        # - 装配完成后属性/注册/信号拓扑与原同步版完全一致（见 _install_lazy_cards）。
+        # 注意：不能用「属性置 None」语义 —— main_widget 守卫是 hasattr 而非判空，
+        # None 会在 :7370 self._command_card.show_card(...) 处 AttributeError。
+        def _install_lazy_cards():
+            """延迟装配命令卡与文件提及卡（P1-1）。
 
-        # 文件提及卡片（输入 @ 时显示文件列表）
-        host._file_mention_card = FileMentionCard(host._bottom_input_container)
-        host._file_mention_card.setVisible(False)
-        host.input_area.set_file_mention_card(host._file_mention_card)
-        host._file_mention_card.fileSelected.connect(host._on_file_mention_selected)
-        host._file_mention_card.mentionSelected.connect(host._on_mention_selected)
-        mgr.register_card(
-            host._window_id,
-            ContainerType.COMPLETION,
-            "file_mention",
-            host._file_mention_card,
-            layer="completion",
-        )
-        host._completion_container.add_card("file_mention", host._file_mention_card)
+            挂到 host 供测试同步触发（tests/plugins/test_input_card_module.py）。
+            host 已销毁时静默跳过（启动后立即关窗的窗口期）。
+            """
+            try:
+                import shiboken6 as sip
+
+                if not sip.isValid(host):
+                    return
+            except Exception:
+                pass
+            if getattr(host, "_is_destroyed", False):
+                return
+            from app.widgets.cards.floating.command_card import CommandCard
+            from app.widgets.cards.floating.file_mention_card import FileMentionCard
+
+            mgr = host._card_manager
+            # 命令卡片（必须是输入框创建后）
+            host._command_card = CommandCard(host._bottom_input_container, host=host)
+            host._command_card.setVisible(False)
+            host.input_area.set_command_card(host._command_card)
+            # 命令卡片：注册到 L1 补全容器（ContainerType.COMPLETION），不再与
+            # BOTTOM 里的状态卡/系统卡同桶 —— 这是"命令卡参数态与排队卡抢高度、
+            # 排队卡被压在参数行上"的结构性修复（见 card_manager.ContainerType 注释）。
+            # 注：不再压制 sub_agent_compact —— L2 状态层（子智能体/排队/撤销）表达的是
+            # "系统正在发生的事"，与输入补全语义正交；压制它会让"子智能体运行中打 /"
+            # 之后状态卡再也不回来（CardManager 有压制声明但无恢复栈）。
+            mgr.register_card(
+                host._window_id,
+                ContainerType.COMPLETION,
+                "command",
+                host._command_card,
+                suppress_others=["tool", "sub_agent"],
+                layer="completion",
+            )
+            host._completion_container.add_card("command", host._command_card)
+
+            # 文件提及卡片（输入 @ 时显示文件列表）
+            host._file_mention_card = FileMentionCard(host._bottom_input_container)
+            host._file_mention_card.setVisible(False)
+            host.input_area.set_file_mention_card(host._file_mention_card)
+            host._file_mention_card.fileSelected.connect(host._on_file_mention_selected)
+            host._file_mention_card.mentionSelected.connect(host._on_mention_selected)
+            host._file_mention_card.sessionSelected.connect(host._on_session_selected)
+            mgr.register_card(
+                host._window_id,
+                ContainerType.COMPLETION,
+                "file_mention",
+                host._file_mention_card,
+                layer="completion",
+            )
+            host._completion_container.add_card("file_mention", host._file_mention_card)
+
+        host._install_lazy_cards = _install_lazy_cards
+        # 50ms：错开启动 critical 批次（会话创建等 0ms 任务），早于 200ms 的
+        # _ensure_file_mention_cache（装配先于预缓存，顺序不变）。
+        QTimer.singleShot(50, _install_lazy_cards)
 
         # 预缓存文件列表：延迟到事件循环空闲后执行，不阻塞 UI 初始化
         QTimer.singleShot(200, host._ensure_file_mention_cache)
 
         # 撤销删除卡片
+        mgr = host._card_manager
         host._undo_delete_card = UndoDeleteCard(host._bottom_input_container)
         host._undo_delete_card.setVisible(False)
         host._undo_delete_card.restoreRequested.connect(host._restore_deleted_message)
@@ -197,7 +236,6 @@ class InputCardModule(UIModule):
             # 条目清空即窗口关闭；被系统模态卡压制时条目保留 → 关闭后自动恢复。
             visible_when=lambda: bool(host._undo_store().peek()),
         )
-        host._bottom_card_container.add_card("undo_delete", host._undo_delete_card)
 
         # 排队消息卡片（繁忙时排队发送；无 TTL，队列空时由 main_widget 隐藏）
         from app.widgets.cards.floating.queue_message_card import QueueMessageCard
@@ -219,7 +257,6 @@ class InputCardModule(UIModule):
             # 不再手写 show/hide 组合。
             visible_when=lambda: bool(host._pending_message_queue),
         )
-        host._bottom_card_container.add_card("message_queue", host._queue_message_card)
 
         # 撤销删除条目栈（替代原单步裸 dict `_undo_delete_cache` 与死代码
         # `_undo_delete_stack`；支持连续删除逐步回退，上限见 UndoDeleteStore.MAX_ENTRIES）
@@ -238,11 +275,4 @@ class InputCardModule(UIModule):
         host._pending_send_after_truncation = False
         host._pending_send_user_text = None  # 截断后发送的用户消息文本（用于指纹比对）
 
-        # （内置命令已在上方注册）更新命令 --model= 参数描述
-        # /subagents 的描述由 system-subagent 插件在注册 handler 时自己回填
-        host._update_title_gen_param_description()
-
-        # 监听配置变更，配置同步时自动刷新命令卡参数描述和 UI
-        # （子智能体默认模型的描述刷新由插件监听，主程序不持有该业务）
-        _cfg = _Cfg.get_instance()
-        _cfg.llm_title_gen_default_model.valueChanged.connect(host._on_title_gen_model_config_changed)
+        # （内置命令已在上方注册）命令 --model= 参数描述由各插件在注册 handler 时自回填

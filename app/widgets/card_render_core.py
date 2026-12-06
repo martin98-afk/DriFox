@@ -16,7 +16,10 @@ import threading
 from collections import OrderedDict
 from functools import lru_cache
 from html import escape, unescape
-from typing import Any, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
+
+if TYPE_CHECKING:
+    from app.widgets.render.web_skeleton import WebSkeleton
 import orjson as json
 from loguru import logger
 from markdown import Markdown
@@ -31,7 +34,6 @@ from PySide6.QtCore import (
     QRect,
     QSize,
     QThread,
-    Qt,
     QTimer,
     QTimerEvent,
     QUrl,
@@ -40,17 +42,13 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QBrush,
-    QColor,
     QFontMetrics,
     QLinearGradient,
-    QPainter,
     QPainterPath,
     QPen,
-    QPixmap,
     QTextDocument,
     QWheelEvent,
 )
-from PySide6.QtSvg import QSvgRenderer
 from app.utils.design_tokens import (
     Animations,
     BorderRadius,
@@ -74,8 +72,16 @@ from app.widgets.flow_layout import FlowLayout
 from app.widgets.modules.message_bubble import MessageBubble, ensure_bubble_contrast
 
 # 懒渲染占位 QSS（welcome / assistant 两条路径共用，T35 去重）：
-# 依赖 scale_font_size / get_font_family_css，故在 import 之后求值。
-_PLACEHOLDER_QSS = f"color: #888888; font-size: {scale_font_size(14)}px; padding: 8px; {get_font_family_css()}"
+# [PERF L1] 惰性化：原模块级 f-string 在 import 期求值，级联触发 scale_font_size /
+# get_font_family_css → design_tokens → config.Settings → 主题校验器 → theme_manager
+# 全量解析 70 个主题 YAML（cProfile 1.036s，无 profile 口径 350-400ms），
+# 占 import main_widget 的一半——启动关键路径为一条 placeholder 颜色字符串
+# 付出整个主题系统冷加载。改首次调用时求值并缓存（首帧渲染期，时机后移、
+# 功能不变）。
+@lru_cache(maxsize=1)
+def _placeholder_qss() -> str:
+    return f"color: #888888; font-size: {scale_font_size(14)}px; padding: 8px; {get_font_family_css()}"
+
 # resize 占位幽灵框 QSS（两处共用）
 _RESIZE_GHOST_QSS = """
                 QFrame {
@@ -153,7 +159,6 @@ _md_instance = None
 ACTION_COLOR_MAP = {
     "ask": "#FF6347",
 }
-DEFAULT_COLOR = "#888888"
 
 # ======== B3: 渲染线程池（md.convert 等纯计算移出主线程） ========
 # 线程池 worker 只做纯 CPU 渲染（sanitize→inject→md.convert→wrap→resolve），
@@ -207,8 +212,6 @@ _ASK_MAX_ITEMS = 4
 # 追问模板占位词：stop 追问预测 hook 的提示词里出现过「<ask>原话</ask>」这类示例，
 # 模型偶尔照抄字面输出成一个假追问项。渲染阶段兜底丢弃，历史消息同样受益。
 _ASK_PLACEHOLDER_TEXTS = frozenset({"原话", "追问", "问题", "xxx", "某问题"})
-_CODE_BLOCK_CODE_PATTERN = re.compile(r"```[\w]*\n")
-_CODE_BLOCK_END_PATTERN = re.compile(r"```\n")
 _CODE_BLOCK_FINAL_PATTERN = re.compile(r"```")
 # 预编译常用正则
 _LINK_DETECTION_PATTERN = re.compile(r"\[[^\[\]]+\]\([^)\s]+\)")
@@ -219,14 +222,10 @@ _TOOL_NAME_PATTERN = re.compile(r"^name:\s*(.+?)\s*$", re.MULTILINE)
 # 未闭合 `<tool>` 是否真的是协议块：真实块由 content_to_markdown 生成，恒以
 # `name:` 行起首；模型正文里的字面 `<tool>` 后面接普通句子。判据只认首个非空行。
 _TOOL_PROTOCOL_HEAD_RE = re.compile(r"^name:\s*\S", re.MULTILINE)
-_TOOL_ARGS_LINE_PATTERN = re.compile(r"args:\s*(\{[^}]*\})")
 _TOOL_SUCCESS_PATTERN = re.compile(r"^success:\s*(.+?)\s*$", re.MULTILINE)
 _TOOL_ID_PATTERN = re.compile(r"^tool_call_id:\s*(.+?)\s*$", re.MULTILINE)
-_TOOL_RESULT_PATTERN = re.compile(r"^result:\s*(.*)$", re.MULTILINE)
 # 只匹配实际字段名，避免日志内容中的“状态: running”等屏蔽结果
 _NEXT_FIELD_PATTERN = re.compile(r"\n(?:success|tool_call_id|diff|echarts):")
-# 性能优化：正则提取后备方案使用的预编译模式
-_EXTRACT_KEY_VALUE_PATTERN = re.compile(r'"([^"\\]+)"\s*:\s*"([^"]*)"', re.DOTALL)
 
 # ===== Pygments lexer/formatter 缓存（避免每个代码块每周期重建） =====
 _LEXER_CACHE: dict = {}
@@ -241,31 +240,28 @@ _PYGMENTS_CSS_CACHE: dict = {}
 # 生成时带上 pre 才能同时命中 pre 自身（前景/背景）与内部 span。
 _PYGMENTS_CSS_SCOPE = ".code-content pre"
 
-# ======== 流式态单色 tint（替代原彩虹循环色板）========
-# 旧 _RAINBOW_NORMAL 为 10 色高饱和绕卡循环，色相跳变（青→紫→粉→橙→绿）
-# 过于抢眼；现流式指示统一走单色（accent / 警示红），运动只保留底部光块。
-_STREAM_TINT_RETRY = "#ff2222"
-
-# ======== 流式底部光块运动参数 ========
-# 单程时长(ms)：往返一趟 = 2 × _STREAM_BAND_SWEEP_MS
-_STREAM_BAND_SWEEP_MS = 1600.0
-# 单拍最大推进(ms)：主线程被内容渲染占满时 Qt 定时器会延迟触发，若按真实 dt
-# 全额推进，恢复后光块会一次瞬移到新位置（观感「跳变」）。钳到一帧多的量，
-# 掉帧只表现为动画变慢，不瞬移、也不在恢复时集中补帧（观感「卡住后猛冲」）。
-_STREAM_BAND_MAX_DT_MS = 100.0
-_STREAM_BAND_H = 3  # 光块高度(px)
-_STREAM_BAND_BOTTOM = 3  # 光块距卡片底边(px)
-# 动画帧脏区在光块上下的纵向余量(px)。必须让脏区保持在内壁描边**之上**：
-# 脏区一旦覆盖底部描边，重绘会先擦掉该带内的描边、而窄带重绘只画光块，
-# 描边就在「整卡重绘画出」与「动画帧擦掉」之间反复 —— 表现为下边框闪烁。
-_STREAM_BAND_REPAINT_PAD = 1
-
 # ===== 性能缓存：图标前缀和字号（避免每块代码都查主题和计算字号） =====
 # ⚠️ 默认值按「深色」写（`qrc:/icons` 是白图标）；浅色主题下必须由
 # `_update_icon_prefix()` 换成 `qrc:/icons_light`，**且只能经 `current_icon_prefix()`
 # 读**——见其 docstring 的导入陷阱。
 _ICON_PREFIX_CACHE: str = "qrc:/icons"
-_CODE_FONT_SIZE: int = scale_font_size(13)
+
+@lru_cache(maxsize=1)
+def _code_font_size() -> int:
+    """代码块字号（用户字号档位缩放，基线 13）。
+
+    [PERF L1] 惰性化：原模块级 ``_CODE_FONT_SIZE = scale_font_size(13)`` 在
+    import 期触发 config.Settings 装配 → 主题校验 → 70 主题 YAML 全量解析
+    （cProfile 0.918s）。改首次调用求值；字号/主题切换链经
+    ``_refresh_code_font_size()`` 失效后新值立即生效（语义等价原 global 重绑定）。
+    """
+    return scale_font_size(13)
+
+
+def _refresh_code_font_size() -> None:
+    """字号/主题切换后失效代码字号缓存并立即重算（切换后新值立即可读）。"""
+    _code_font_size.cache_clear()
+    _code_font_size()
 
 
 def _update_icon_prefix():
@@ -354,6 +350,30 @@ def _get_formatter_cached():
     return _FORMATTER_CACHE["formatter"]
 
 
+# [R6] 块粒度高亮产物缓存：formalize / v1 重渲会对已闭合代码块整块重新 highlight
+# （实测 60KB 文档 pygments 高亮 84.8ms，占整帧 92%，formalize 单次 95~110ms）。
+# highlight 是纯函数（内容 + lang + formatter 决定产物），缓存 key 含 formatter
+# 实例：主线程全局 _get_formatter_cached（由 style+font_size 重建）与 worker 线程
+# 局部 formatter（B3）各自实例稳定，实例变即 key 变，不会旧产物假命中。
+# 流式活动块内容每批增长 → key 每批变属预期 miss（活动块走尾部 4000 降级路径）；
+# 收益集中在已闭合块 = formalize / v1 重渲场景，二次起直接命中。
+# 128 条上限：高亮产物约为源码 10~15 倍（B3 注释实测 12KB→154KB），超限 LRU
+# 淘汰；异常不入缓存（lru_cache 默认行为），失败由调用侧兜底为 escape 纯文本。
+@lru_cache(maxsize=128)
+def _highlight_block_cached(code_text: str, lang: str, formatter) -> str:
+    """单代码块高亮并提取 <pre> 内部 HTML（产物完整非截断）。
+
+    供 _wrap_code_blocks_with_copy_button_web 的 replacer 调用；异常直接上抛，
+    由调用侧 try/except 兜底（不缓存失败结果）。
+    """
+    lexer = _get_lexer_cached(lang)
+    highlighted = highlight(code_text, lexer, formatter)
+    pre_match = _PRE_CONTENT_PATTERN.search(highlighted)
+    if pre_match:
+        return pre_match.group(1)
+    return escape(code_text)
+
+
 def _keep_token_rules(css: str, scope: str) -> list[str]:
     """从 Pygments 输出里只挑 token 规则（``<scope> .k`` 一类）
 
@@ -404,14 +424,7 @@ def get_pygments_css(style_name: str | None = None) -> str:
 
 
 # ======== 滚动行为常量 ========
-SCROLL_BOUNDARY_TOLERANCE = 5.0  # 滚动边界判定容差(px)，用于判断是否到达顶部/底部
 AUTO_SCROLL_THRESHOLD = 80  # "接近底部"判定阈值(px)：仅真接近底部才恢复自动跟随；过大会把用户阅读位置反复拉回底部
-# 🐛 滚动自愈：内部被判定为"可滚"却始终滚不动时，连续多少次后强制转发外部。
-# 兜底所有几何缓存滞后场景，消除"怎么滚都没反应"的粘性失效。
-WHEEL_STUCK_LIMIT = 4
-# 两次滚轮间隔小于该值时不计入 stuck（Chromium 滚动与 reportHeight 上报均有
-# 帧级延迟，密集滚动期间 scrollTop 未刷新属正常，不得误判为卡死）。
-WHEEL_STUCK_MIN_INTERVAL = 0.1
 
 # ======== 结束态卡片高度过渡（默认开，出问题可一键关）========
 # 背景：流式结束时卡片高度会从"坞态限高"收敛到自然高度（常是数百 px 的突变），
@@ -441,14 +454,6 @@ FINISH_HEIGHT_ANIM_MAX_USES = 2  # 窗口内最多缓动几次（归位+重排�
 TOOL_SECTION_REPORT_MS = 50
 DOCK_COLLAPSE_SETTLE_MS = 280  # 200ms 过渡 + 260ms 兜底上报 + 余量
 DOCK_COLLAPSE_TRACK_WINDOW_S = 0.5
-
-# ======== 流式期「坞态预算」高度上限（起步跳变兜底）========
-# [T44] 已废弃：原兜底场景 = 坞态把正文限高 600px，渲染路径抢在坞态 CSS 落地前
-# 完成时正文按自然高度排版、坞态到达再压回 → 起步「先胀大再缩回」。
-# T44 移除坞态正文限高（工具区始终居顶、正文自然高度）后，坞态生效前后正文
-# 都是自然高度（只影响工具区 264px 限高），竞态窗口不复存在。常量保留仅供
-# 回滚参考，使用点已移除（message_card._update_height）。
-STREAM_DOCK_BUDGET_PX = 900
 
 # ======== 流式期高度追踪（默认开，出问题可一键关）========
 # 背景：流式期间卡片高度是「台阶式落地」——上报延迟（打字机节流 + Python 侧
@@ -511,6 +516,13 @@ STREAM_HEIGHT_TRACK_EPSILON = 2
 # 不存在「常开空转」问题（那是 MIN_DELTA 存在的历史原因，已被 epsilon
 # 停拍机制覆盖）。
 STREAM_HEIGHT_ANIM_MIN_DELTA = 2
+# 落后续隙（px）：目标比当前 viewer 高出这么多时**直接对齐**，不再走插值追踪。
+# 背景（用户可见）：大量正文流式输出时，JS 上报本身已是 80ms 级台阶，追踪再
+# 用 50ms/84% 逼近 → 卡片高度持续落后内容 1~2 拍（约 20~40px）。落后期间正文
+# 底部顶在 viewer 视口边缘（被裁）或被裁后突然蹦出 = 「与气泡高度不同步 / 局部
+# 空白」的体感来源。跨过一行的余隙就直接 snap，把「落后窗口」从 ~150ms 压到
+# 一拍；小步增长（< 该值）仍走追踪，保持连续生长的观感。
+STREAM_HEIGHT_SNAP_GAP_PX = 32
 # 结束态（FINISH 窗口）追踪的逼近比例：比流式更缓——结束态的高度变化
 # 与页面内 CSS 过渡（200ms）/ FLIP（220ms）同量级，追踪太快会"Qt 侧先到、
 # 页面还在动"的两段感，即丝绸尾音。[T34] 0.28 → 0.12：按 τ 不变重算
@@ -791,6 +803,15 @@ def _plugin_fence_placeholder(info, code_content_raw: str) -> str:
     return _CHART_SKELETON_HTML
 
 
+def _chart_failure(message: str, source: str) -> str:
+    # 已识别为图表的围栏不再落入普通代码路径；源码仍可通过复制按钮取回。
+    raw = _unescape_html(source)
+    payload = base64.b64encode(raw.encode('utf-8')).decode('ascii')
+    return (f'<div class="chart-failure" role="note"><span>{escape(message)}</span>'
+            f'<button type="button" class="code-btn" data-action="copy" data-copy="{payload}" '
+            'aria-label="复制图表源码" data-tooltip="复制图表源码"><span class="ci ci-copy"></span></button></div>')
+
+
 def _render_render_fence(lang: str, code_content_raw: str) -> Optional[str]:
     """渲染型 fence → 图表/卡片容器 HTML；非渲染型返回 None。
 
@@ -806,7 +827,10 @@ def _render_render_fence(lang: str, code_content_raw: str) -> Optional[str]:
     # <lang>-streaming。这里必须在此之前拦截：残缺 JSON 若照常包成
     # .echarts-container，其 b64 每轮随内容增长而变化 → vault key 每轮都不同，
     # 节点被反复塞进 vault 迅速膨胀（多图白屏的次因）。骨架不入 vault、不 init。
-    if lang in ("echarts-streaming", "mermaid-streaming", "html-streaming", "widget-streaming"):
+    lang = lang.lower()
+    if lang.endswith('-incomplete') and _is_render_fence_lang(lang[:-11]):
+        return _chart_failure('内容未显示：输出结束时，渲染块尚未闭合。', code_content_raw)
+    if lang in ("echarts-streaming", "mermaid-streaming", "html-streaming", "widget-streaming", "svg-streaming"):
         return _CHART_SKELETON_HTML
     # 插件注册的 fence 在流式期同样降级为占位：半截源码交给 render_func
     # 必然产出残缺节点，且内容每轮变化会让产物反复变更、高度抖动。
@@ -830,16 +854,16 @@ def _render_render_fence(lang: str, code_content_raw: str) -> Optional[str]:
         try:
             # 解码 HTML 实体（&quot; → " 等），确保 JSON 可解析
             json_text = _unescape_html(code_content_raw)
-            json.loads(json_text)  # 校验：非法 JSON 降级为普通代码块，不留空洞容器
+            if not isinstance(json.loads(json_text), dict):
+                return _chart_failure('图表未显示：配置必须是 JSON 对象。', code_content_raw)
             # base64 编码防止 HTML 属性转义问题
             b64_json = base64.b64encode(json_text.encode("utf-8")).decode("ascii")
             chart_id = "echart-" + hashlib.sha1(json_text.encode("utf-8")).hexdigest()[:12]
             return f'''
                 <div id="{chart_id}" class="echarts-container" data-echarts-json="{b64_json}" style="width: 100%; height: 400px; margin: 12px 0; border-radius: 10px; overflow: hidden;"></div>
                 '''
-        except Exception:
-            # JSON 解析失败，降级为普通代码块
-            return None
+        except (ValueError, TypeError, RecursionError):
+            return _chart_failure('图表未显示：配置不是有效的 JSON。', code_content_raw)
 
     # ===== Mermaid 代码块：渲染为矢量图表 =====
     # 这里只产出占位容器，真正的 vendor（polyfill + mermaid 10.9.1）
@@ -858,7 +882,7 @@ def _render_render_fence(lang: str, code_content_raw: str) -> Optional[str]:
                 )
         except Exception:
             pass
-        return None
+        return _chart_failure('流程图未显示：图表描述为空或无法读取。', code_content_raw)
 
     # ===== SVG 代码块：透传 raw HTML，浏览器直渲 =====
     # 协议上 SVG 应内联正文（visualization skill），但模型习惯性输出 ```svg 围栏，
@@ -947,11 +971,11 @@ def _wrap_code_blocks_with_copy_button_web(
         html: markdown 渲染后的 HTML
         icon_prefix: 已废弃占位参数（保留签名兼容线程池快照）；图标已改 CSS mask，
                   不再写主题相关的 qrc 前缀进 HTML
-        font_size: 代码字号（None=用全局 _CODE_FONT_SIZE，主线程默认）
+        font_size: 代码字号（None=用全局代码字号缓存，主线程默认）
         formatter: Pygments formatter（None=用全局缓存 formatter，主线程默认；
                    B3 线程池 worker 必须传入线程局部 formatter，避免跨线程共享）
     """
-    _font_size = font_size if font_size is not None else _CODE_FONT_SIZE
+    _font_size = font_size if font_size is not None else _code_font_size()
 
     def replacer(match):
         lang = (match.group(1) or "").replace("language-", "").strip()
@@ -976,16 +1000,15 @@ def _wrap_code_blocks_with_copy_button_web(
         line_count = len(lines)
 
         # 高亮代码（获取 <pre> 内部 HTML）
+        # [R6] 单块级规模降级：超长代码块（> _TAIL_CODE_WRAP_MAX_CHARS，与尾部
+        # 路径同口径）跳过 pygments 改 escape 纯文本——200 行 ≈ 5.7ms，数千行块
+        # 单次即数十 ms 且逐轮重复。容器/行号/复制按钮保留，仅失高亮色，内容完整。
         try:
-            lexer = _get_lexer_cached(lang)
-            _fmt = formatter if formatter is not None else _get_formatter_cached()
-            highlighted = highlight(copy_text, lexer, _fmt)
-            # 提取 <pre> 内部内容
-            pre_match = _PRE_CONTENT_PATTERN.search(highlighted)
-            if pre_match:
-                inner_code_html = pre_match.group(1)
-            else:
+            if len(copy_text) > _TAIL_CODE_WRAP_MAX_CHARS:
                 inner_code_html = escape(copy_text)
+            else:
+                _fmt = formatter if formatter is not None else _get_formatter_cached()
+                inner_code_html = _highlight_block_cached(copy_text, lang, _fmt)
         except Exception:
             inner_code_html = escape(copy_text)
 
@@ -1042,14 +1065,162 @@ def _wrap_code_blocks_with_copy_button_web(
     return _CODE_BLOCK_WITH_LANG_PATTERN.sub(replacer, html)
 
 
-def _sanitize_incomplete_markdown(md_text: str) -> str:
+# 表格分隔行：`|---|---|` / `| :--- | :---: |` / `---|---`（GFM 允许单横线，Python-Markdown
+# 的 tables 扩展接受 set('|:- ') 内的字符）。
+def _looks_like_table_separator(line: str) -> bool:
+    """判定一行是否是 markdown 表格的分隔行。"""
+    stripped = line.strip()
+    if "-" not in stripped or "|" not in stripped:
+        return False
+    if not set(stripped) <= set("|:- \t"):
+        return False
+    return len(stripped.strip("|").split("|")) >= 2
+
+
+def _normalize_table_blocks(md_text: str) -> str:
+    """给缺失空行的 markdown 表格补前后空行。
+
+    模型经常写成「段落文字下一行直接跟表格」，中间不给空行。Python-Markdown
+    的 tables 扩展只在**独立块**上生效（BlockProcessor.test 拿到的 block 必须
+    以表格头行开头），GFM 规范同样要求表格不能打断段落（只有 1-6 类 HTML 块
+    例外）。结果是整张表格退化成一行行带 `|` 的普通文本加 `<br>`，用户看到的
+    就是「表格渲染不出来」。
+
+    规则（保守，只填空行不删内容）：
+    - 行 i 含 `|` 且行 i+1 是分隔行 → 认定 i 起是表格；若 i 前面紧贴非空行，
+      插一个空行把表格从段落里切出来
+    - 表格体逐行吞掉后续含 `|` 的行，遇到第一行不含 `|` 的 → 在其前插空行，
+      避免正文被吞成表格行（`| 1 | 2 |` 后面直接跟「在途：#33」时，
+      后者会被 tables 扩展当成缺列的行）
+    - ``` / ~~~ 围栏内原样不动
+
+    幂等：已经有空行的输入不产生任何改动。
+    """
+    if "|" not in md_text:
+        return md_text
+    lines = md_text.split("\n")
+    out: list = []
+    in_fence = False
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        if line.lstrip(" \t")[:3] in ("```", "~~~"):
+            in_fence = not in_fence
+            out.append(line)
+            i += 1
+            continue
+        if (
+            not in_fence
+            and "|" in line
+            and i + 1 < n
+            and _looks_like_table_separator(lines[i + 1])
+        ):
+            if out and out[-1].strip():
+                out.append("")
+            out.append(line)
+            out.append(lines[i + 1])
+            i += 2
+            while i < n and lines[i].strip() and "|" in lines[i]:
+                out.append(lines[i])
+                i += 1
+            # 表格后紧跟正文（无空行）→ 补空行，防止被当作表格行吞掉
+            if i < n and lines[i].strip():
+                out.append("")
+            continue
+        out.append(line)
+        i += 1
+    return "\n".join(out)
+
+
+# 「裸井号」编号：行首（含列表/引用标记之后）1-6 个 `#` 紧跟非空白字符。
+# Python-Markdown 的 ATX 标题规则不要求 `#` 后必须有空格（CommonMark 要求），
+# 于是 `#56 审计…`、`#T1 完成…`、`##状态盘点` 全被判成 `<h1>`/`<h2>`：
+# 字号暴涨、原始 `#` 消失、列表项里还嵌一层标题。真实语料统计行首裸井号
+# 1700+ 处（`#56` 编号 1511 / `#T1` 167 / `##状态盘点` 57），是主噪源。
+#
+# 判据只认「`#` 后不跟空白」这一条，天然放过真标题（`# 标题`、`## 二级`）
+# 与围栏内代码；转义而非删除，原文 `#` 得以保留。
+_BARE_HASH_HEADER_PATTERN = re.compile(
+    r"^(?P<pre>[ ]{0,3}(?:>[ ]?)*(?:(?:[-*+]|\d{1,9}[.)])[ ]+)?)(?P<hashes>#{1,6})(?=[^\s#])",
+    re.MULTILINE,
+)
+# HTML 原样块（<style>/<script>）：内容不是 markdown，里面的行首 `#` 只可能是
+# CSS ID 选择器 / JS 片段，转义会直接破坏功能 —— 插件卡片把 `<style>` 拼进
+# 片段走同一条 markdown 管线，`#tu-tip {` 被转成 `\#tu-tip {` 后 CSS 解析成
+# 元素名选择器（永不匹配）→ 自绘 tooltip 的 display:none/position:fixed 全失效，
+# 文本以普通正文形式堆在卡片末尾（2026-11-17 用户截图：热力图 tooltip 变正文）。
+_HTML_RAW_BLOCK_TAG_RE = re.compile(r"<(style|script)\b", re.IGNORECASE)
+
+
+def _escape_bare_hash_headers(md_text: str) -> str:
+    """把「裸井号编号」转义成字面 `#`，避免被当成 ATX 标题。
+
+    `#56 审计判定` → `\\#56 审计判定`（渲染成正文 `#56 审计判定`）。
+    围栏（``` / ~~~）内原样不动：代码里的 `#include` 不能改。
+    `<style>` / `<script>` 块内原样不动：CSS ID 选择器不能被转义（见上方注释）。
+    幂等：已转义的行首是 `\\#`，不再匹配。
+    """
+    if "#" not in md_text:
+        return md_text
+    out: list = []
+    in_fence = False
+    raw_tag = ""  # 非空 = 正处于 <style>/<script> 原样块内
+    for line in md_text.split("\n"):
+        if line.lstrip(" \t")[:3] in ("```", "~~~"):
+            in_fence = not in_fence
+            out.append(line)
+            continue
+        if in_fence:
+            out.append(line)
+            continue
+        if raw_tag:
+            out.append(line)
+            if f"</{raw_tag}" in line.lower():
+                raw_tag = ""
+            continue
+        _raw_m = _HTML_RAW_BLOCK_TAG_RE.search(line)
+        if _raw_m and f"</{_raw_m.group(1).lower()}" not in line.lower():
+            raw_tag = _raw_m.group(1).lower()
+            out.append(line)
+            continue
+        out.append(
+            _BARE_HASH_HEADER_PATTERN.sub(
+                lambda m: m.group("pre") + "\\" + m.group("hashes"), line
+            )
+        )
+    return "\n".join(out)
+
+
+def _sanitize_incomplete_markdown(md_text: str, *, final: bool = False) -> str:
     if not md_text:
         return ""
+    # 裸井号编号转义：`#56 …` 会被 Python-Markdown 当成 ATX 标题（它不要求
+    # `#` 后有空格），字号暴涨且 `#` 被吃掉。放在所有渲染管线（全量/差量/
+    # 尾部/worker/viewer/block）的共同入口做一次。
+    md_text = _escape_bare_hash_headers(md_text)
+    # 表格补空行：模型常把表格紧贴在正文下一行，tables 扩展要求表格是独立块
+    # （GFM 同样不允许表格打断段落），缺空行整张表退化成带 | 的普通文本。
+    # 放在所有渲染管线（全量/差量/尾部/worker/viewer/block）的共同入口做一次。
+    md_text = _normalize_table_blocks(md_text)
     # 只处理 markdown 代码块的不完整情况
     # 不再删除尾随的 <，因为它可能是 HTML/工具标签的一部分
-    if md_text.count("```") % 2 == 1:
+    # 行扫描判定末尾未闭合 fence（``` / ~~~，同 marker 闭合，行内标记不计数，
+    # 与 _last_para_break_outside_fence 同语义）。旧 count("```")%2 看不见 ~~~
+    # 围栏：未闭合 ~~~ 图表 fence 既不补闭合也不改标 → 开栏行以裸 <p> 显示、
+    # 半截 HTML 直接透传（<style> 污染主文档 DOM）。
+    fence_marker = ""
+    fence_open_line = -1
+    for _li, _line in enumerate(md_text.split("\n")):
+        _tok = _line.lstrip(" \t")[:3]
+        if fence_marker:
+            if _tok == fence_marker:
+                fence_marker = ""
+        elif _tok in ("```", "~~~"):
+            fence_marker = _tok
+            fence_open_line = _li
+    if fence_marker:
         # 流式中间态：末尾未闭合 fence 若是图表语言，改语言标记降级为骨架占位。
-        #
         # mermaid：半截源码必然 parse 失败，mermaid 10 失败时会向 body 追加 error
         #   bomb SVG（innerHTML 全量重建清不掉，且占位 id 随内容 hash 变化无法去重，
         #   逐轮累积成消息结尾一串「Syntax error in text」）。
@@ -1058,21 +1229,20 @@ def _sanitize_incomplete_markdown(md_text: str) -> str:
         #   每轮都变，未渲染节点被反复塞进 vault 快速膨胀（多图白屏次因）。
         # 两者统一改标为 <lang>-streaming，由 _wrap_code_blocks_with_copy_button_web
         # 产出等高骨架；fence 闭合后语言标记复原，自动切换为真实图表。
+        # html 同样需要骨架：半截 HTML 透传会因标签未闭合破坏页面结构。
+        # 插件注册的 fence 也要改标（否则半截源码会被当成品渲染）。
         lines = md_text.split("\n")
-        for i in range(len(lines) - 1, -1, -1):
-            stripped = lines[i].strip()
-            if stripped.startswith("```"):
-                lang_token = stripped[3:].strip()
-                # html 同样需要骨架：半截 HTML 透传会因标签未闭合破坏页面结构。
-                # 插件注册的 fence 也要改标（否则半截源码会被当成品渲染）。
-                if (
-                    lang_token.lower() in ("mermaid", "echarts", "html", "widget")
-                    or _get_plugin_fence_renderer(lang_token.lower()) is not None
-                ):
-                    lines[i] = lines[i].replace(lang_token, f"{lang_token}-streaming", 1)
-                    md_text = "\n".join(lines)
-                break
-        md_text += "\n```"
+        stripped = lines[fence_open_line].strip()
+        lang_token = stripped[3:].strip()
+        if (
+            lang_token.lower() in ("mermaid", "echarts", "html", "widget", "svg")
+            or _get_plugin_fence_renderer(lang_token.lower()) is not None
+        ):
+            lines[fence_open_line] = lines[fence_open_line].replace(
+                lang_token, f"{lang_token}-{'incomplete' if final else 'streaming'}", 1
+            )
+            md_text = "\n".join(lines)
+        md_text += "\n" + fence_marker
     return md_text
 
 
@@ -1100,7 +1270,10 @@ def _protect_inline_svg_blocks(md_text: str) -> str:
     for line in lines:
         stripped = line.strip()
         if not in_svg:
-            if stripped.startswith("```"):
+            # fix: 补 ~~~ 形态（对齐 _sanitize_incomplete_markdown 双形态口径）：
+            # SVG 保护圈的 fence 翻转此前只认 ```，~~~ 围栏内的 SVG 会被误撕。
+            # 保持既有「行首三连翻转」简化语义，不引入 marker 配对。
+            if stripped.startswith("```") or stripped.startswith("~~~"):
                 in_fence = not in_fence
             if not in_fence and stripped[:4].lower() == "<svg" and "</svg>" not in stripped.lower():
                 in_svg = True
@@ -1139,11 +1312,6 @@ def _get_think_block_styles() -> str:
     return f"{get_font_family_css()} font-size: {scale_font_size(13)}px;"
 
 
-# 预览采样目标长度：未达此值则继续拼接下一句（上限仍是 max_length）
-_PREVIEW_TARGET_LEN: int = 60
-# 结论标记之后的正文最小长度：短于此说明标记紧贴文末，不构成摘要，退回开头采样
-_PREVIEW_MIN_CONCLUSION_BODY: int = 8
-
 # Responses 思考摘要的小节标题：summary_text 首行的 `**标题**`。
 # 服务端没有独立 title 字段（事件只带 delta / summary_index），ChatGPT 与
 # Codex 客户端那个分段标题就是这一行加粗文本（2026-11-07 实测 OpenCode Go）。
@@ -1165,184 +1333,86 @@ def _split_think_title(content: str) -> tuple:
     return match.group(1).strip(), (rest.lstrip("\n") if sep else "")
 
 
-def _get_think_preview(content: str, max_length: int = 160) -> str:
-    """生成思考内容折叠框的预览文本
-
-    策略（连贯优先）：
-      1. 结论标记 → 展示从该标记起的连续内容（取文中**最早**出现的标记）
-      2. 无结论（或结论片段过短）→ 从开头取连续句，拼到 60 字或 max_length 为止
-      3. 末尾未覆盖全文时追加省略号
-
-    刻意不做跳跃采样：预览是单行 ellipsis 显示，中间插 " ... " 的三段式
-    采样读起来是三句不相干的话，信息量低于等长的连续开头片段。
-    """
-    if not content:
-        return ""
-
-    text = content.strip()
-    if not text:
-        return ""
-
-    # 预览单行显示（CSS nowrap），换行塌成空格
-    flat = text.replace("\n", " ")
-    norm_len = len(flat.replace(" ", ""))
-
-    def _is_full(preview_len: int) -> bool:
-        """预览是否已覆盖完整内容（忽略空白、换行差异）"""
-        return preview_len >= norm_len
-
-    def _finish(preview: str) -> str:
-        """收尾：超长则从句边界回退截断，未覆盖全文则补省略号"""
-        if len(preview) > max_length:
-            for i in range(max_length, 0, -1):
-                if preview[i - 1] in "。！？.!?；;":
-                    preview = preview[:i]
-                    break
-            else:
-                preview = preview[:max_length]
-        return preview if _is_full(len(preview)) else preview + "..."
-
-    # ── 策略1: 结论优先（按文中最早出现的标记，而非 markers 元组顺序）──
-    best_idx = -1
-    best_marker = ""
-    for marker in _CONCLUSION_MARKERS:
-        idx = flat.find(marker)
-        if idx != -1 and (best_idx == -1 or idx < best_idx):
-            best_idx, best_marker = idx, marker
-    if best_idx != -1:
-        conclusion = flat[best_idx:].strip()
-        # 标记后必须有实质内容才认（排除「…最终。」这类紧贴文末的退化命中）
-        if len(conclusion) - len(best_marker) >= _PREVIEW_MIN_CONCLUSION_BODY:
-            return _finish(conclusion)
-
-    # ── 策略2: 从开头取连续句 ──
-    # 中文按句末标点切；英文为主时按「标点 + 空格 + 大写」切，避免 1. / U.S. / v2.5
-    # 被误判成句子边界
-    cjk_count = sum(1 for c in flat if "\u4e00" <= c <= "\u9fff")
-    is_english_heavy = cjk_count < len(flat) * 0.3
-    if is_english_heavy:
-        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+(?=[A-Z])", flat) if s.strip()]
-    else:
-        sentences = []
-        current = ""
-        for ch in flat:
-            current += ch
-            if ch in "。！？.!?；;":
-                if current.strip():
-                    sentences.append(current.strip())
-                current = ""
-        if current.strip():
-            sentences.append(current.strip())
-
-    if not sentences:
-        # 无句边界（纯短语 / 列表式思考）：直接按字符截断
-        if len(flat) <= max_length:
-            return flat
-        for i in range(max_length, 0, -1):
-            if flat[i - 1] in " ，,、；;：:.":
-                return flat[:i].rstrip(" ，,、.") + "..."
-        return flat[:max_length] + "..."
-
-    preview = ""
-    for s in sentences:
-        # 英文句子的分隔符（空格）已被 strip 吃掉，拼回来否则 "a.B" 粘连
-        preview += (s if not preview else (s if not is_english_heavy else " " + s))
-        if len(preview) >= _PREVIEW_TARGET_LEN or len(preview) >= max_length:
-            break
-
-    return _finish(preview)
-
-
-# 结论标记（中英文，优先级最高）
-_CONCLUSION_MARKERS = (
-    "因此",
-    "所以",
-    "综上",
-    "综上所述",
-    "总而言之",
-    "总的来说",
-    "建议",
-    "推荐",
-    "结论是",
-    "答案是",
-    "总结一下",
-    "也就是说",
-    "最终",
-    "therefore",
-    "in conclusion",
-    "overall",
-    "the answer is",
-    "the solution is",
-    "i recommend",
-    "i suggest",
-    "so the answer",
+# 按句评估；英文句点后需有空白，保留文件名和版本号中的点。
+_THINK_SENTENCE_BREAK = re.compile(r"(?<=[。！？])(?=[^。！？])|(?<=[!?])[^\S\n]+|(?<=\.)[^\S\n]+(?=[A-Z])|\n+")
+_THINK_LIST_PREFIX = re.compile(r"^[^\S\n]*(?:[-*+]|\d{1,9}[.)])(?:[^\S\n]+|$)", re.M)
+_THINK_WORD = re.compile(r"[^\W_]")
+_THINK_FINDING = re.compile(
+    r"根因(?:是|在|为|[：:])|原因(?:是|在于|[：:])|已(?:经)?(?:确认|定位|验证|修复)|"
+    r"结论(?:是|为|[：:])|答案(?:是|为|[：:])|问题(?:出在|在于)|结果(?:显示|表明)|"
+    r"\b(?:root cause|the (?:cause|answer|solution) is|confirmed that|turns out|in conclusion)\b",
+    re.I,
+)
+_THINK_ACTION = re.compile(
+    r"^(?:因此|所以|综上|最终|建议|推荐|下一步|接下来|决定|改为|采用|"
+    r"(?:therefore|so|overall|next|instead|i recommend|we should)\b)",
+    re.I,
+)
+_THINK_TENTATIVE = re.compile(
+    r"^(?:如果|假如|假设|也许|可能|(?:首先|先)(?:看|分析|检查|确认)|让我|我需要先|用户(?:希望|想要)|"
+    r"(?:if|maybe|perhaps|let me|i need to|the user wants)\b)",
+    re.I,
 )
 
 
-_THINK_SNAKE_SIZE: int = scale_icon_size(12)
+def _think_sentence_rank(sentence: str) -> int:
+    if sentence.endswith(("?", "？", ":", "：")) or _THINK_TENTATIVE.match(sentence):
+        return -1
+    if _THINK_FINDING.search(sentence):
+        return 2
+    if _THINK_ACTION.match(sentence):
+        return 1
+    return 0
+
+
+def _get_think_preview(content: str, max_length: int = 160) -> str:
+    """摘出一句原文，优先结论或发现，其次是决定或下一步。"""
+    if not content or max_length <= 0:
+        return ""
+
+    best = ""
+    best_rank = -2
+    prose = _CODE_BLOCK_REMOVE_PATTERN.sub("\n", content) if "```" in content else content
+    # 纯代码块仍可摘出一行代码，跳过围栏和语言名；列表编号不能成为单独的句子。
+    if not prose.strip():
+        prose = "\n".join(line for line in content.splitlines() if not line.lstrip().startswith("```"))
+    for raw in _THINK_SENTENCE_BREAK.split(_THINK_LIST_PREFIX.sub("", prose)):
+        sentence = " ".join(raw.split())
+        if not _THINK_WORD.search(sentence):
+            continue
+        rank = _think_sentence_rank(sentence)
+        # 多次修订时取较晚的发现或决定；无明确信号时保留首个陈述。
+        if rank > best_rank or (rank == best_rank and rank > 0):
+            best, best_rank = sentence, rank
+
+    if len(best) <= max_length:
+        return best
+    suffix = "..."[:max_length]
+    prefix = best[: max_length - len(suffix)]
+    return prefix.rstrip() + suffix
+
+
 # ★ 着色用 #RRGGBB + stroke-opacity：QtSvg（QSvgRenderer）不支持 CSS rgba() 函数——
 # 解析失败后 stroke 无效，整个图标渲染成 0 像素全透明（原生 spinner 全空白）。
 # WebEngine 两种写法等价；stroke-opacity 对浏览器与 QtSvg 双兼容。
-_THINK_SNAKE_SVG = (
-    f'<svg xmlns="http://www.w3.org/2000/svg" width="{_THINK_SNAKE_SIZE}" height="{_THINK_SNAKE_SIZE}" viewBox="0 0 24 24">'
-    '<circle cx="12" cy="12" r="8" fill="none" stroke="#ffc832" stroke-opacity="0.06" stroke-width="2.5" />'
-    '<circle cx="12" cy="12" r="8" fill="none" stroke="#ffc832" stroke-opacity="0.2" stroke-width="2.5"'
-    ' stroke-linecap="round" stroke-dasharray="20 30" class="think-snake-arc" />'
-    '<circle cx="12" cy="12" r="8" fill="none" stroke="#ffc832" stroke-opacity="0.55" stroke-width="2.5"'
-    ' stroke-linecap="round" stroke-dasharray="12 38" class="think-snake-arc think-snake-body" />'
-    '<circle cx="12" cy="12" r="8" fill="none" stroke="#ffc832" stroke-opacity="1" stroke-width="2.5"'
-    ' stroke-linecap="round" stroke-dasharray="6 44" class="think-snake-arc think-snake-head" />'
-    "</svg>"
-)
-
-
-# 页脚 Review 按钮 SVG：放大镜 + 对勾，象征"审查"。
-# 使用 currentColor 让 QPainter 在渲染时统一着色以匹配主题。
-_REVIEW_SVG = (
-    '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" '
-    'fill="none" stroke="currentColor" stroke-width="2.2" '
-    'stroke-linecap="round" stroke-linejoin="round">'
-    '<circle cx="11" cy="11" r="6.5"/>'
-    '<line x1="20" y1="20" x2="15.8" y2="15.8"/>'
-    '<polyline points="8.2 11.2 10.4 13.4 13.8 9.6"/>'
-    "</svg>"
-)
-
-
-def _render_svg_pixmap(
-    svg_str: str,
-    size: int,
-    color: str,
-    dpr: float = 1.0,
-) -> "QPixmap":
-    """把内嵌 SVG 渲染为指定颜色的 QPixmap（用于 QLabel 显示）。
-
-    Args:
-        svg_str: 完整 SVG 字符串（内部使用 stroke="currentColor"）
-        size: 逻辑像素尺寸（正方形）
-        color: 应用颜色（与 _theme["accent"] 保持一致）
-        dpr: devicePixelRatio（HiDPI 屏上 >1.0）。默认 1.0。
-
-    Returns:
-        已着色的 QPixmap，背景透明。物理像素 = size*dpr，已 setDevicePixelRatio(dpr)。
-    """
-    dpr = dpr if dpr > 0 else 1.0
-    physical = max(1, int(round(size * dpr)))
-    pixmap = QPixmap(physical, physical)
-    pixmap.setDevicePixelRatio(dpr)
-    pixmap.fill(Qt.transparent)
-    renderer = QSvgRenderer(svg_str.encode("utf-8"))
-    painter = QPainter(pixmap)
-    try:
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setRenderHint(QPainter.SmoothPixmapTransform)
-        renderer.render(painter)
-        # 用 SourceIn 模式把 currentColor 替换为目标颜色
-        painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
-        painter.fillRect(pixmap.rect(), QColor(color))
-    finally:
-        painter.end()
-    return pixmap
+# [PERF L1] 惰性化：原模块级链 _THINK_SNAKE_SIZE = scale_icon_size(12) → SVG f-string
+# 在 import 期触发 config.Settings 装配 → 70 主题 YAML 全量解析（与 _CODE_FONT_SIZE
+# 同构，第三触发点）。改首次调用求值并缓存；缓存语义与原「模块级冻结值」等价
+#（不随字号切换更新，为既有行为，非本次变更引入）。
+@lru_cache(maxsize=1)
+def _think_snake_svg() -> str:
+    size = scale_icon_size(12)
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24">'
+        '<circle cx="12" cy="12" r="8" fill="none" stroke="#ffc832" stroke-opacity="0.06" stroke-width="2.5" />'
+        '<circle cx="12" cy="12" r="8" fill="none" stroke="#ffc832" stroke-opacity="0.2" stroke-width="2.5"'
+        ' stroke-linecap="round" stroke-dasharray="20 30" class="think-snake-arc" />'
+        '<circle cx="12" cy="12" r="8" fill="none" stroke="#ffc832" stroke-opacity="0.55" stroke-width="2.5"'
+        ' stroke-linecap="round" stroke-dasharray="12 38" class="think-snake-arc think-snake-body" />'
+        '<circle cx="12" cy="12" r="8" fill="none" stroke="#ffc832" stroke-opacity="1" stroke-width="2.5"'
+        ' stroke-linecap="round" stroke-dasharray="6 44" class="think-snake-arc think-snake-head" />'
+        "</svg>"
+    )
 
 
 # 编辑类工具在 progress 阶段（path 尚未到达）的兜底文案：避免运行框空窗成「准备中...」
@@ -1425,22 +1495,22 @@ def _render_tool_streaming_block(
     if not display_name:
         display_name = "工具调用中"
 
-    # 图标与颜色：与 render_tool_block 保持一致
+    # 图标与颜色：与 render_tool_block 保持一致（颜色走主题 token）
     if is_mcp:
         icon_name = "websearch"
-        title_color = "#00BCD4"
+        title_color = Colors.TOOL_TITLE_MCP
     elif is_sub_agent_task:
         icon_name = "设置-subagent"
-        title_color = "#9C27B0"
+        title_color = Colors.TOOL_TITLE_SUBAGENT
     else:
         icon_name = _get_tool_icon(tool_name)
-        title_color = "#FFA500"
+        title_color = Colors.TOOL_TITLE
 
     icon_html = _get_tool_icon_html(icon_name, tool_name=tool_name if not is_mcp else None)
     cn_name = _get_tool_cn_name(tool_name) if not is_mcp else display_name
 
     # spinner
-    spinner_html = f'<span class="tool-streaming-spinner">{_THINK_SNAKE_SVG}</span>'
+    spinner_html = f'<span class="tool-streaming-spinner">{_think_snake_svg()}</span>'
 
     # 预览文本（右侧徽标是独立兄弟节点，避免长文本 ellipsis 把徽标裁掉）
     preview_display = escape(preview) if preview else "准备中..."
@@ -1471,7 +1541,7 @@ def _render_tool_streaming_block(
             <span style="position:relative;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex:0 0 auto;">
                 {icon_html}
             </span>
-            <span style="white-space: nowrap; flex: 0 0 auto; color: {title_color}; font-size: {scale_font_size(13)}px; font-weight: 500; line-height: 22px;">{escape(cn_name)}</span>
+            <span style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; color: {title_color}; font-size: {scale_font_size(13)}px; font-weight: 500; line-height: 22px;">{escape(cn_name)}</span>
             {spinner_html}
         </span>
         <span class="tool-streaming-preview" style="flex: 0 1 auto; min-width: 0; text-align: left; color: var(--text-secondary); font-size: {scale_font_size(11)}px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: 12px;">
@@ -1492,33 +1562,33 @@ def _render_think_block(content: str, completed: bool = True, compact: bool = Fa
         # Responses 摘要自带小节标题（首行 **标题**）：标题进 summary 行、正文去掉该行，
         # 避免展开后重复一行带星号的标题。无标题时回到旧行为（预览采样）。
         think_title, think_body = _split_think_title(content)
+
+        # ── 简洁模式：纯文本行，不走折叠框（避免 save/restore 导致的消失→重现闪烁）──
+        # 带标题的摘要同时显示正文摘句。
+        if compact:
+            title = think_title if _THINK_WORD.search(think_title) else ""
+            sample = _get_think_preview(think_body)
+            preview = " · ".join(part for part in (title, sample) if part) or "思考已结束"
+            label = escape(sample or preview)
+            if title:
+                label = f"<strong>{escape(title)}</strong>" + (f" · {escape(sample)}" if sample else "")
+            block_seed = f"{content}|1"
+            block_key = "think-" + hashlib.sha1(block_seed.encode("utf-8")).hexdigest()[:12]
+            # 图标与文字用固定宽图标框 + margin 对齐：Qt WebEngine 5.15(Chromium 83)
+            # 布局层不支持 flex gap（CSS.supports 报 true 但盒宽不变），靠 gap 撑的
+            # 间距全部失效 → 思考行文字贴图标右缘，比工具行少 14px。
+            _icon_box = scale_icon_size(14)
+            return (
+                f'<div class="think-compact" data-block-key="{block_key}"{_flip_attr}>'
+                f'<span class="think-compact__icon">{_get_think_icon_html(_icon_box)}</span>'
+                f'<span class="think-preview-text">{label}</span></div>'
+            )
+
+        # ── 非简洁模式：完整折叠框UI（图标标签 + 预览 + 可展开全文）──
         body_source = think_body or content
         think_icon = _get_think_icon_html()
         status_text = f'<span class="think-bulb">{think_icon}</span>'
         font_style = _get_think_block_styles()
-
-        # ── 简洁模式：纯文本行，不走折叠框（避免 save/restore 导致的消失→重现闪烁）──
-        # 带标题特例（Responses API）必须拼「标题 · 正文片段」：单行形态正文无处可见，
-        # 只显示标题会让思考内容彻底不可见（088c365e 回归）。无标题保持原预览采样。
-        if compact:
-            if think_title:
-                body_sample = _get_think_preview(think_body) if think_body.strip() else ""
-                preview = f"{think_title} · {body_sample}" if body_sample else think_title
-            else:
-                preview = _get_think_preview(content)
-            preview_weight = "500" if think_title else "normal"
-            block_seed = f"{content}|1"
-            block_key = "think-" + hashlib.sha1(block_seed.encode("utf-8")).hexdigest()[:12]
-            preview_right = (
-                f'<span style="color: var(--text-secondary); font-weight: {preview_weight}; margin-left: 8px; font-size: {scale_font_size(11)}px;">'
-                f"{escape(preview)}</span>"
-            )
-            return f"""<div class="think-compact" data-block-key="{block_key}"{_flip_attr} style="margin: 2px 0; padding: 4px 8px; {font_style} display: flex; align-items: baseline; gap: 6px; border-radius: 4px;">
-    <span style="white-space: nowrap; flex-shrink: 0;">{status_text}</span>
-    {preview_right}
-</div>"""
-
-        # ── 非简洁模式：完整折叠框UI（图标标签 + 预览 + 可展开全文）──
         # 标题进 summary 行、正文在展开区完整可见，preview 用标题（无标题退回采样）。
         preview = think_title or _get_think_preview(body_source)
         preview_weight = '500' if think_title else 'normal'
@@ -1544,16 +1614,11 @@ def _render_think_block(content: str, completed: bool = True, compact: bool = Fa
     </div>
 </div>"""
 
-    # ── 流式态：无 spinner 头部行，直接展示实时思考文字（live 区）──
-    # live 区由 append_reasoning 节流推送增量文本（textNode append，不重建 DOM），
-    # 高度封顶不撑卡片，不触发外部滚动。文字为空时 CSS :empty 占位提示。
-    # 样式见 card_viewers.py 骨架 CSS。
-    font_style_inline = f"{get_font_family_css()} font-size: {scale_font_size(13)}px;"
-    return f"""<div class="think-streaming"{_flip_attr} data-streaming="true" style="margin: 4px 0; padding: 6px 10px; border: none; border-radius: 6px;">
-    <div class="think-streaming-live" style="{font_style_inline}">
-        <div class="think-streaming-live-text"></div>
-    </div>
-</div>"""
+    # 首帧及重新挂载时直接使用当前快照，HTML 中只插入转义后的文本。
+    return (
+        f'<div class="think-streaming"{_flip_attr} data-streaming="true">'
+        f'<div class="think-streaming-live"><div class="think-streaming-live-text">{escape(content)}</div></div></div>'
+    )
 
 
 def _render_think_block_lightweight(content: str, completed: bool = True) -> str:
@@ -1592,13 +1657,7 @@ def _render_think_block_lightweight(content: str, completed: bool = True) -> str
     </div>
 </div>"""
 
-    # ── 流式态：同 _render_think_block，直接展示实时思考文字 ──
-    font_style_inline = f"{get_font_family_css()} font-size: {scale_font_size(13)}px;"
-    return f"""<div class="think-streaming" data-streaming="true" style="margin: 4px 0; padding: 6px 10px; border: none; border-radius: 6px;">
-    <div class="think-streaming-live" style="{font_style_inline}">
-        <div class="think-streaming-live-text"></div>
-    </div>
-</div>"""
+    return _render_think_block(content, completed=False)
 
 
 def _has_unclosed_think(text: str) -> bool:
@@ -1670,7 +1729,9 @@ def _has_unclosed_registered_tag(text: str) -> bool:
 # 由全量渲染分发为图表/卡片。半截 fence 的代码若以生肉形式增量注入 DOM，
 # 观感是"代码流式打出来、fence 闭合后被替换消失"（与 think/mood 泄漏同族）。
 # 未闭合期间静默累积，闭合后由全量渲染落地（chart-streaming 骨架/真图）。
-_CHART_FENCE_OPEN_RE = re.compile(r"^\s*(```|~~~)\s*(\w+)")
+_CHART_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*([\w+.-]+)", re.MULTILINE)
+# 只枚举行首围栏；正文行交给 C 层跳过，不再逐行切片、strip 和匹配。
+_CHART_FENCE_LINE_RE = re.compile(r"^[^\S\n]*(?:`{3}|~{3})[^\n]*", re.MULTILINE)
 _CHART_FENCE_LANGS = frozenset({"echarts", "mermaid", "html", "widget", "svg"})
 # chunk 边界切开标记的半截尾巴：行尾 1-3 个反引号/波浪（可能正在写 fence 开标记）
 # ⚠️ 本正则**禁止**直接对全文 search：`(?:^|\n)...$` 这类前缀分支 + 尾锚定，
@@ -1777,6 +1838,29 @@ def _registered_fence_langs() -> Optional[frozenset]:
         return None
 
 
+# 渲染通道 reason 打点开关：默认 DEBUG（零噪音）；排查时设
+# DRIFOX_RENDER_REASON=1 → INFO 输出，无需改全局日志级别。
+_RENDER_REASON_LOG = os.environ.get("DRIFOX_RENDER_REASON", "").strip().lower() not in (
+    "",
+    "0",
+    "false",
+    "no",
+)
+
+
+def _log_render_reason(reason: str) -> None:
+    """打一行渲染通道判定原因（只在判定走 WebEngine 时调用）。
+
+    `DRIFOX_RENDER_REASON=1` → INFO，用于排查「为什么这张卡走了 WebEngine」；
+    默认 DEBUG，不污染常规日志。
+    """
+    line = f"[render-channel] reason={reason}"
+    if _RENDER_REASON_LOG:
+        logger.info(line)
+    else:
+        logger.debug(line)
+
+
 def _content_needs_webengine(content: Any) -> bool:
     """判定内容是否**必须**走 WebEngine（纯 Qt 渲染器渲染不了）。
 
@@ -1796,6 +1880,7 @@ def _content_needs_webengine(content: Any) -> bool:
         True = 必须走 WebEngine；False = 纯 Qt 渲染器可胜任。
     """
     if content is None:
+        _log_render_reason("invalid_type")
         return True
     if isinstance(content, list):
         # content blocks：只认得 text 块的降级判定——list 中出现任何「非 text」
@@ -1805,31 +1890,46 @@ def _content_needs_webengine(content: Any) -> bool:
         # 原样进 content_to_markdown 会落空；此处返 True 是冗余保护而非渲染必需。
         for block in content:
             if not (isinstance(block, dict) and block.get("type") == "text"):
+                _log_render_reason("nontext_block")
                 return True
         try:
             from app.core.conversation.message_content import content_to_text
 
             text = content_to_text(content) or ""
         except Exception:
+            _log_render_reason("text_extract_error")
             return True
         if not isinstance(text, str):
+            _log_render_reason("text_extract_error")
             return True
         if not text:
             # list 非空但仅取文本为空（tool_result 等块被丢弃）→ 仍有可渲染内容，
             # 保守走 WebEngine；空列表无内容可降级，与空 str 同语义走 Qt
-            return bool(content)
+            if content:
+                _log_render_reason("empty_text")
+                return True
+            return False
     elif isinstance(content, str):
         text = content
     else:
+        _log_render_reason("invalid_type")
         return True
 
     if not text:
         # 空内容没有可降级的东西（仅 str 路径能到这里）
         return False
 
+    # 旧历史也会把思考和工具作为协议文本保存。简洁模式的分组、摘要和展开态由网页插件绘制。
+    if "<think>" in text or "<tool>" in text:
+        _, outside_fences = _extract_fenced_code(text)
+        if "<think>" in outside_fences or "<tool>" in outside_fences:
+            _log_render_reason("activity_markup")
+            return True
+
     # 插件注册的 fence lang：拿不到表 → 保守
     plugin_langs = _registered_fence_langs()
     if plugin_langs is None:
+        _log_render_reason("plugin_fence_not_ready")
         return True
 
     # 渲染型 fence（内置 echarts/mermaid/html/widget/svg + 插件注册）
@@ -1838,20 +1938,25 @@ def _content_needs_webengine(content: Any) -> bool:
         if not lang:
             continue
         if lang in _CHART_FENCE_LANGS or lang in plugin_langs:
+            _log_render_reason(f"fence:{lang}")
             return True
         # 插件表可能滞后注册（热加载时序）：动态查询兜底
         try:
             if _is_render_fence_lang(lang):
+                _log_render_reason(f"fence:{lang}")
                 return True
         except Exception:
+            _log_render_reason(f"fence:{lang}")
             return True
 
     # LaTeX 公式
     if _LATEX_DOLLAR_RE.search(text) or _LATEX_BRACKET_RE.search(text):
+        _log_render_reason("latex")
         return True
 
     # markdown 正文图片
     if _MD_IMAGE_RE.search(text):
+        _log_render_reason("image")
         return True
 
     return False
@@ -1907,6 +2012,7 @@ def _should_use_qt_renderer(content: Any, streaming: bool = False) -> bool:
         return _qt_renderer_enabled()
     if streaming:
         # 内容不全，漏判风险不可接受 → 保守走 WebEngine
+        _log_render_reason("streaming")
         return False
     if _content_needs_webengine(content):
         return False
@@ -1931,31 +2037,21 @@ def _has_unclosed_chart_fence(text: str) -> bool:
     inside = False
     chart = False
     marker = ""
-    # [PERF] 状态机只关心行首标记，用 find 跳跃扫描而非 split("\n") 全量切分
-    # （后者在流式每批都执行，按文本长度线性分配）+ 逐行 strip 拷贝。
-    pos = 0
-    n = len(text)
-    while pos <= n:
-        nl = text.find("\n", pos)
-        line_end = n if nl == -1 else nl
-        line = text[pos:line_end]
-        stripped = line.strip()
+    for fence_line in _CHART_FENCE_LINE_RE.finditer(text):
+        stripped = fence_line.group().strip()
         if not inside:
             m = _CHART_FENCE_OPEN_RE.match(stripped)
             if m:
                 inside = True
                 marker = m.group(1)
                 chart = _is_render_fence_lang(m.group(2))
-            elif stripped.startswith("```") or stripped.startswith("~~~"):
+            else:
                 inside = True
                 marker = stripped[:3]
                 chart = False
         elif marker and stripped.startswith(marker):
             inside = False
             chart = False
-        if nl == -1:
-            break
-        pos = nl + 1
     return inside and chart
 
 
@@ -2192,6 +2288,10 @@ def _iter_think_segments(md_text: str) -> list[tuple[int, str, bool]]:
 
 
 def _inject_think_cards(md_text: str, completed: bool = True, compact: bool = False) -> str:
+    return _inject_numbered_think_cards(md_text, completed, compact, 0)[0]
+
+
+def _inject_numbered_think_cards(md_text: str, completed: bool, compact: bool, first_ordinal: int) -> tuple[str, int]:
     """注入思考框HTML。
 
     关键逻辑：<think> 匹配到下一个 <think> 之前的最后一个 </think>，
@@ -2201,7 +2301,7 @@ def _inject_think_cards(md_text: str, completed: bool = True, compact: bool = Fa
     i = 0
     # 消息内思考块序号：作为 FLIP 位置键（data-flip-key），流式态与完成态共用，
     # 结束态重排时 FLIP 才能把"第 N 个思考块"的位移补间成动画。
-    think_ordinal = 0
+    think_ordinal = first_ordinal
     while i < len(md_text):
         start_idx = md_text.find("<think>", i)
         if start_idx == -1:
@@ -2242,7 +2342,7 @@ def _inject_think_cards(md_text: str, completed: bool = True, compact: bool = Fa
                 think_ordinal += 1
             # 空且未闭合也跳过
             i = search_end
-    return "".join(parts)
+    return "".join(parts), think_ordinal - first_ordinal
 
 
 def _render_tag_block(tag: str, content: str, completed: bool, compact: bool = False) -> str:
@@ -2350,7 +2450,9 @@ def find_tool_segment_by_call_id(md_text: str, tool_call_id: str) -> str | None:
         i = end + len("</tool>")
 
 
-@lru_cache(maxsize=128)
+# perf: maxsize 128→64（#21 裁决）：条目 40KB 级大 HTML 常驻内存减半；64 槽覆盖
+# 历史重绘/主题切换的 50 条 replay 全命中（16 槽会全 miss），现实占用 ~0.2MB
+@lru_cache(maxsize=64)
 def _render_tool_block_content(
     content: str, compact: bool = False, heavy_caps=None, lazy_body: bool = False, body_only: bool = False
 ) -> str:
@@ -2829,19 +2931,6 @@ def _extract_args_by_regex(content: str) -> dict:
     return args if args else {}
 
 
-def _extract_by_regex_fallback(content: str) -> dict:
-    """正则提取后备方案 - 很少使用（使用预编译正则）"""
-    args = {}
-    for match in _EXTRACT_KEY_VALUE_PATTERN.finditer(content):
-        key = match.group(1)
-        value = match.group(2)
-        quote_count = value.count('"')
-        if quote_count % 2 != 0:
-            continue
-        args[key] = value
-    return args
-
-
 def _tool_fingerprint(name: str, args: dict) -> str:
     """工具调用指纹：sha1(name + 规范化 args)。用于协议段与真实已完成工具对账去重。"""
     try:
@@ -2907,8 +2996,11 @@ def _inject_tool_blocks(
             # 渲染成卡会与真实完成块内容重复，且空 id 使去重/清理判据失效、
             # 每次全量渲染累积一张（probe4 实证终态 3 块）。一律丢弃。
             if _TOOL_ID_PATTERN.search(content):
+                # perf: 流式（completed=False）bypass lru：递增 content key 永不命中，
+                # 直算省 40KB 级 hash 与缓存槽污染（#6 实测启用 0.692s vs 禁用 0.029s）
+                _tool_fn = _render_tool_block_content if completed else _render_tool_block_content.__wrapped__
                 parts.append(
-                    _render_tool_block_content(
+                    _tool_fn(
                         content, compact=compact, heavy_caps=heavy_caps, lazy_body=lazy_body
                     )
                 )
@@ -3230,11 +3322,29 @@ def _extract_fenced_code(md_text: str) -> tuple[list[str], str]:
     return fences, "\n".join(out_lines)
 
 
+_FENCED_SENTINEL_RE = re.compile("\\x00F(\\d+)\\x00")
+
 def _restore_fenced_code(md_text: str, fences: list[str]) -> str:
-    """_extract_fenced_code 提取的 fence 原文放回（md.convert 前）。"""
-    for i, src in enumerate(fences):
-        md_text = md_text.replace(f"\x00F{i}\x00", src)
-    return md_text
+    """_extract_fenced_code 提取的 fence 原文放回（md.convert 前）。
+
+    [R2-H6] 单趟 find 循环切 parts 一次拼回（O(n)），替代逐哨兵全文 replace
+    （O(n·k)）。等价性：哨兵互不为子串（\x00F1\x00 不命中 \x00F11\x00），
+    逐哨兵替换相互独立 → 产出与旧实现逐字节一致；超范围伪哨兵（无对应
+    fence 下标）旧 replace 不消费，此处同样原样保留。"""
+    if not fences:
+        return md_text
+    # perf: 逐哨兵全文 replace O(n·k) → 单趟哨兵切段一次拼回 O(n)（[R2-H6]）
+    parts: list[str] = []
+    pos = 0
+    n_fences = len(fences)
+    for m in _FENCED_SENTINEL_RE.finditer(md_text):
+        idx = int(m.group(1))
+        if idx < n_fences:
+            parts.append(md_text[pos : m.start()])
+            parts.append(fences[idx])
+            pos = m.end()
+    parts.append(md_text[pos:])
+    return "".join(parts)
 
 
 # 缓存大小阈值（KB）：超过此大小的文本不缓存，防止内存膨胀
@@ -3355,15 +3465,26 @@ def _render_markdown_to_html_worker(snapshot: dict) -> str:
     font_size = snapshot["code_font_size"]
     fmt_key = (style, font_size)
     if getattr(tls, "formatter_key", None) != fmt_key:
-        pre_color = "#1a1a1a" if style != "dracula" else "#D4D4D4"
+        # fix: noclasses=False 对齐主通道 _get_formatter_cached（2026-10-30 主题
+        # 切换重构口径）——线程池通道此前 noclasses=True + prestyles 内联 color
+        # （pre_color 即深浅主题前景色），把主题色固化进 HTML：主题切换后长卡
+        # （≥6000 字符走 worker 通道）代码块保持旧配色，内联 style 压过骨架
+        # #hl-css，同屏与短卡配色不一致；class 化后产物主题无关，换 CSS 即换色。
+        # perf(render): 载荷实测同量级（class 化较内联 +2%~15%，span 合并行为
+        # 随 formatter 口径有差异）；真实收益是主题零重渲（免 40~120ms/卡重跑），
+        # 长卡走 lazy_body 折叠注入，增量对 IPC 无感知。12KB diff → 154KB 的
+        # 「12.7 倍」注释指高亮产物 vs 源码，与 noclasses 口径无关。
+        # font-size 是用户布局常量（非主题相关）保留内联，与主通道对称；
+        # pre 主体实际被 _wrap_code_blocks_with_copy_button_web 换成项目容器，
+        # prestyles 仅存在于 Pygments 原始输出。
         tls.formatter = HtmlFormatter(
             style=style,
             linenos=False,
-            noclasses=True,
+            noclasses=False,
             cssclass="code-block",
             prestyles=(
                 f"margin:0; padding:0; background:transparent; "
-                f"font-family: Consolas, monospace; font-size:{font_size}px; color:{pre_color};"
+                f"font-family: Consolas, monospace; font-size:{font_size}px;"
             ),
         )
         tls.formatter_key = fmt_key
@@ -3478,11 +3599,9 @@ def _dispatch_final_render_done(seq: int, fut, wself, md_len: int = 0) -> None:
         pass  # viewer C++ 对象已销毁（sip deleted），丢弃
 
 
-# ── Skeleton 全局缓存：_load_skeleton 返回的 HTML 字符串（~54KB）在
-# 多张卡片间共享，避免每张卡片独立构造大段 CSS/JS 模板。
-# 缓存键：(is_light, theme_fingerprint, font_family, ...)
-# OrderedDict LRU：超限时淘汰最久未用条目（骨架 ~54KB/条，48 条 ≈ 2.6MB 上限）
-_skeleton_cache: "OrderedDict[tuple, str]" = OrderedDict()
+# 骨架模板按主题、字体、显示模式及插件资源缓存。视图保留当前模板引用，
+# 确保条目即使从 LRU 淘汰，在途导航仍能读取其脚本。
+_skeleton_cache: "OrderedDict[tuple, WebSkeleton]" = OrderedDict()
 _SKELETON_CACHE_MAX = 48
 # 🆕 方案 A（#33）：骨架缓存版本号——骨架 JS/DOM 结构变更时必须递增，
 # 强制旧缓存失效。教训：#26 data-order 修复依赖骨架 JS 的 getPos 逻辑，
@@ -3695,7 +3814,102 @@ _SKELETON_CACHE_MAX = 48
 # _SKELETON_CACHE_VERSION +1（v77）：ECharts vendor 加载失败兜底——
 # _echLoadScript 的 onerror 清 _echLibLoading/_echLibQueue、给容器打失败标记，
 # _echartsEnsure 加 _echLibFailed 熔断。旧骨架 CDN 断时容器永久停在 400px 空框。
-_SKELETON_CACHE_VERSION = 77
+# _SKELETON_CACHE_VERSION +1（v78）：图标 mask 改内联 data URI——
+# `.ci-save/.ci-copy/.ci-max/.ci-think` 原写 qrc: 路径，WebEngine 对该 scheme
+# 做 CORS 拦截（只放行 http/data/chrome/https），取图失败 → 遮罩全透明，
+# 代码块右上角两个按钮只剩空白热区。改由 `_code_icon_mask_css` 从 qrc 读字节
+# 内联为 data:image/svg+xml，颜色仍由 --text-muted 控制。
+# _SKELETON_CACHE_VERSION +1（v79）：「工具与思考」头部计数拆分——
+# 单一「N 项」改为「N 次思考 · N 次操作 · N 次失败操作」三段（0 值段隐藏），
+# 失败数按工具块根节点 data-tool-success="false" 统计（render_helpers 渲染时打标）。
+# 旧骨架仍是合并计数，须失效缓存。
+# _SKELETON_CACHE_VERSION +1（v80）：工具完成框里的文件地址可点——render_helpers
+# 给路径打 data-open-path（折叠头右侧整段路径 / inline 卡预览里的路径片段），
+# 骨架 click 委托在 .cm-collapsible__summary 之前抢断，转
+# `pywebview_action:open_file:<encodeURIComponent(path)>` 交宿主按 workdir 打开。
+# 旧骨架没有该委托，须失效缓存。
+# _SKELETON_CACHE_VERSION +1（v81）：路径链接去掉常驻虚下划线——密集工具卡里
+# 点线是视觉噪音；改默认无装饰、hover 变主题强调色（--accent）+ 实线下划线，
+# cursor 仍为 pointer。
+# +1（v82）：renderWidgetToolbars 穿透 <div data-block-wrapper>，v2 通道下
+# svg / .html-widget 右上角工具栏不再漏挂；旧骨架缓存须失效。
+# +1（v83）：内嵌 echarts 的 ResizeObserver resize 合并到 rAF 一帧一次
+# （card_viewers._initOneEcharts JS 变更）；旧骨架缓存须失效。
+# +1（v84）：[UX] 连续 resize 冻结——html.dfx-resizing 冻结页内过渡/动画并把
+# iframe/svg/canvas 隔离出主重排；window._dfxSetResizing / _dfxApplyWidgetH
+# （```widget iframe 高度 4px 死区 + resize 期延迟应用）/ _dfxRestoreFade
+# （占位恢复淡入）。CSS + JS 双资产变更，旧骨架缓存须失效。
+# +1（v85）：[UX] 摘除思考块头部轮播提示（16 条假进度文案 3.5s 轮换 + 
+# think-streaming-tip 脉冲渐变动画 + MutationObserver 启停）——live 区已实时
+# 滚动真实思考文字，轮播为装饰性噪音；.think-streaming-live:empty::before 
+# 占位保留（首文字 flush 前的空窗提示）。CSS + JS 双资产变更，旧骨架缓存须失效。
+# +1（v86）：[PERF] 蛇形思考动画重构——arc 列表缓存化（rAF 帧内不再全文档
+# querySelectorAll，由 MutationObserver 驱动重查 + 失联过滤）+ prefers-reduced-motion
+# 豁免（matchMedia 命中时置静态相位 0 并停 rAF）；差量渲染路径补 think-content
+# loading 清理（对齐全量，消除折叠块 shimmer 滞留）；删死代码 _streamingPulse
+# keyframes；reduced-motion 列表补 think-shimmer 两处覆盖。
+# CSS + JS 双资产变更，旧骨架缓存须失效。
+# +1（v87）：流式卡内跟随标志复位链加固——下滚输入记录方向并连续数帧检测
+# 贴底解封（_dfxReleaseFollowOnDown / body 版）、scroll 置位只认上滚方向、
+# 自动置底前按几何自愈、内层标志翻转即时上报、复用清理复位容器 expando。
+# 修「已滚到底但流式不再自动跟随」（内容在 scroll 事件派发前增长导致 atBottom
+# 判定失真，标志被误置为上滚阅读后永久卡住）。JS 资产变更，旧骨架缓存须失效。
+# v88：简洁阅读样式和图表状态变更，池化前的旧骨架不可复用。
+# v89：简洁正文揭示加入视口反馈，换行后按真实布局上报。
+# v90：工具完成框头部与运行行同边距（图标右侧 6px 间距、行高 22px、左右 10px），
+# 流式块→完成块替换时标题不再左移/下移；参数行与结果区分隔线降为弱对比，
+# 折叠框内不再出现硬表格线叠围栏；完成块可点标题补 hover 浅底。CSS 资产变更，
+# 旧骨架缓存须失效。
+# v91：流式期折叠工具栏相对已落地的 WebView 视口对齐。
+# v92：向 Qt 同步底部工具区的实际显隐，用于流式表面限高。
+# v93：恢复图表占位柱条和扫光；长正文不按聊天区一屏截高。
+# v94：简洁模式的原位分组按钮与有序块布局。
+# v95：展示方式按消息绑定，摘要样式由系统插件提供。
+# v96：摘要文字独立于失败计数，鼠标和键盘焦点分离。
+# v97：简洁摘要的内容高度过渡与中途反向。
+# v98：分组内容共享流式滚动窗口，完成后按自然高度展开。
+# v99：分组模式无旧工具页脚，不以延迟到达的 Qt 视口高度限制正文。
+# v100：已完成分组的标题带动作图标和右侧箭头。
+# v102：分组流式工具栏的跟随态加固——程序置底改深度令牌识别（_followGroupTail /
+# _progDepth，替代 _lastFollowTop 等值比较），scroll 判定容差 4px→24px，新一轮
+# 流式重置 _followTail，搬移/重排后补一次置底。修「没动滚轮，工具栏自己就不置底」。
+# v103：简洁思考预览按内容宽度排版，最多两行；原位更新保留图标和文字样式。
+# v104：两种思考流共用预览样式，移除空预览提示。
+# v105：分组只忽略与程序写入位置相同的滚动事件，同帧手动上翻可以退出跟随。
+# v106：仅在有注入工具框时去重，覆盖已折叠分组中的正式块。
+# +1（v110）：欢迎卡片会话列表摘除进入动画（session-item-in keyframes +
+# 逐条 animation-delay 内联；列表项插入即定态）。CSS 资产变更，旧骨架缓存须失效。
+# +1（v111）：简洁模式/原始模式的工具与思考折叠框，展开后的内容区
+# （.tool-expanded-content / .think-content）补浅色底与圆角，标题行保持透明。
+# +1（v112）：简洁模式展开后的分组栏（.dfx-group-body）整体补浅底与圆角，
+# 组内思考行改透明避免叠第二层底；分组标题行（.dfx-group-button）保持透明。
+# +1（v113）：简洁模式组内各行统一到同一竖线——思考行改用 22px 固定图标框 +
+# margin 间距（Qt WebEngine 5.15 布局层不支持 flex gap，靠 gap 撑的间距全失效），
+# padding / 行高 / 字号与工具行对齐。
+# +1（v114）：简洁模式分组的失败计数，前导逗号归还摘要色，只给计数与「失败」标红。
+# +1（v115）：思考流式预览补左右内边距（原 padding:0 贴边），分组内与各行文字同竖线。
+# +1（v116）：折叠框开合分档——大块（>1200px 或刚注入的大 body）直接落终态，
+# 小块 160ms 只动 height（opacity 交 CSS）；去掉无效的 will-change: height。
+# +1（v117）：欢迎卡片 hero 移到会话网格下方，间距改由相邻选择器给；
+# hero 元信息首位改用户消息预览（.welcome-hero-meta-lead）。
+# 分组内工具按需加载正文，收起和重新展开直接提交最终高度。
+# +1（v120）：欢迎页会话标题行去掉「会话记录」，只留「展开/收起历史会话」
+# 动作按钮（撤销原生 title tooltip，鼠标点击不再抢焦点）；开合文案由
+# body.welcome-history-open 切换，避免按钮文字与面板状态相反。
+# +1（v121）：欢迎会话搜索框鼠标点击蓝框——pointerdown 打 .pointer-focus 标记，
+# CSS :focus-visible 排除鼠标来源焦点，键盘 Tab 路径保留。
+# +1（v122）：欢迎会话引用按钮默认透明、悬浮整行或键盘聚焦才显示，
+# 保留占位避免布局跳变。不用 pointer-events:none/visibility:hidden——
+# Qt 5.15 WebEngine 下二者不参与 hover 命中链，祖先 :hover 不触发。
+# +1（v123）：v122 首版误带 pointer-events:none 导致 hover 永不显示，
+# 改为纯 opacity-only；升版本强制旧骨架缓存失效。
+# +1（v124）：[DIAG-probe] 引用按钮常显探针，验证按钮是否渲染。
+# +1（v125）：根因 = QtWebEngine 5.15 / Chrome 83 不支持 :focus-visible。
+#   该伪类出现在任何选择器列表里会让整条规则块被丢弃（CSS.supports 实测
+#   False，规则块 rule_count 直接少一条）——hover 显隐与 :focus-visible
+#   同组书写 → hover 规则从未生效，引用按钮永远 opacity:0，焦点处退回
+#   原生黄框。全部改 :focus + .pointer-focus 排除鼠标来源焦点。
+_SKELETON_CACHE_VERSION = 125
 
 
 def _js_literal(value) -> str:
@@ -3814,8 +4028,7 @@ def _has_unclosed_think_or_tool(md: str) -> bool:
     """md 中是否存在未闭合的 ``<think>`` / ``<tool>`` / 插件注册 tag 块（开标签数 > 闭合标签数）。
 
     用途：全量渲染应用后决定是否推进差量基线 `_stable_md_len`。
-    首次流式迭代的 `append_reasoning` 首 chunk 会触发全量渲染（显示
-    "深度思考中" spinner），此时 md 是**部分**的思考内容（未闭合 think）。
+    首次渲染思考预览时，md 可能只包含尚未闭合的部分思考内容。
     若基线照常推进到该位置（think 块内部），后续差量扫描的切片会以
     `内容</think>` 开头（无 `<think>` 配对）→ 配对守卫不触发 →
     残段被当普通正文渲染 → 思考内容泄漏到正文。
@@ -3909,7 +4122,8 @@ def _extract_closed_segments(md: str):
         - stable_md_len: 最后一个完整闭合段结束后的字符偏移
         - segments: 闭合段列表（完整段落/代码块 markdown 原文）
     """
-    if not md:
+    # 空行是唯一切段边界。长段落仍在增长时，可直接跳过协议标签扫描。
+    if not md or "\n\n" not in md:
         return 0, []
 
     # 🐛 起点防护：扫描起点可能位于未闭合 `<think>`/`<tool>` 块内部
@@ -3939,7 +4153,8 @@ def _extract_closed_segments(md: str):
     stable_len = 0
     i = 0
     n = len(md)
-    fence_open = False  # 是否在 ``` 代码块内（跨段累计）
+    fence_open = False  # 是否在代码块内（跨段累计）
+    fence_marker = ""  # 开栏标记（``` / ~~~）：同 marker 才闭合
     fence_start = 0  # fence 开启段起点偏移（fence 跨 \n\n 时闭合段需回溯到此）
     while i < n:
         # 硬边界：空行 \n\n（markdown 段落分隔）——闭合段**唯一**切段边界。
@@ -3955,14 +4170,33 @@ def _extract_closed_segments(md: str):
             # 空段（连续空行 / 段首恰为分隔符）：跳过，不产出
             i = seg_end + boundary_len
             continue
-        fence_count = seg.count("```")
-
+        # fence 状态推进：段内逐行扫行首标记，与 _last_para_break_outside_fence /
+        # _has_unclosed_chart_fence 同语义（行首 ``` / ~~~ 开栏，同 marker 闭合，
+        # fence 内内容不计数）。fence 内源码也可能含空行（HTML 常态）→ 开栏后
+        # 仍需逐段推进状态。
+        # 🐛 旧实现 count("```") 奇偶：①看不见 ~~~ 围栏——图表 fence 用 ~~~
+        # 开栏（HTML 内容含 ``` 时模型常换 ~~~ 避冲突）时内容被当普通段落
+        # 逐段产出，_render_stable_segment 独立 convert 失去 fence 上下文 →
+        # CSS 生肉以裸文本泄露到正文（流式结束全量渲染才消失）；②行内 ```
+        # 也计数，与行首状态机口径漂移。
+        was_open = fence_open
+        if "`" in seg or "~" in seg:
+            for line in seg.split("\n"):
+                tok = line.lstrip(" \t")[:3]
+                if fence_open:
+                    if tok == fence_marker:
+                        fence_open = False
+                        fence_marker = ""
+                elif tok in ("```", "~~~"):
+                    fence_open = True
+                    fence_marker = tok
+                    fence_start = i
         if fence_open:
-            # 在 fence 内：偶数个 ``` → 仍在 fence 内（不切）；奇数个 → fence 闭合
-            if fence_count % 2 == 0:
-                i = seg_end + boundary_len
-                continue
-            fence_open = False
+            # fence 开启未闭合（本段开栏 / fence 内延续 / 闭后又开）→ 不产出，
+            # fence 状态延续到下一段
+            i = seg_end + boundary_len
+            continue
+        if was_open:
             # 🐛 修复（流式闪现孤立空代码块）：fence 跨 \n\n 时闭合段只是代码块
             # 尾部，若单独产出：①开启段/中间段落在 stable 内却从未追加
             # （updateContentAppend 删增量节点时连带删掉 tail 行内渲染的完整
@@ -3970,13 +4204,6 @@ def _extract_closed_segments(md: str):
             # 「半截正文 + 空 Plain Text 代码块」，全量渲染才恢复。
             # 回溯到 fence 开启段起点，把整个 fence 区间作为完整闭合段产出。
             seg = md[fence_start:seg_end]
-        else:
-            if fence_count % 2 == 1:
-                # 段内 fence 打开（未闭合）→ 不产出，fence 状态延续到下一段
-                fence_open = True
-                fence_start = i
-                i = seg_end + boundary_len
-                continue
 
         # fence 已闭合（或与 fence 无关）：检查 think/tool 配对是否闭合
         # think 配对守卫必须用真实标签 `<think>` / `</think>`（与 _build_incremental_md
@@ -4094,7 +4321,33 @@ def _render_plain_tail(text: str) -> str:
     return "".join(parts)
 
 
+# [P0-候选7] 单槽结果缓存：同输入（len + 首尾 16 字节抽样 + compact）同输出，
+# 纯函数结果缓存天然等价。命中场景：resize 重渲 / 同拍多处调用 / tail 未变的
+# 重复渲染。流式每帧 tail 增长 → 天然 miss，正常转换不受影响。
+# ⚠️ 完整「行内块边界增量缓存」与 _md_to_html_incremental 同族复杂度（需
+# 数百组 fuzz 等价论证），建议二期；现调用侧已有 _TAIL_INLINE_MIN_DELTA(512)
+# + 1.5s 旁路降载（card_viewers），本 memo 补齐重复输入路径。
+_INLINE_TAIL_MEMO: dict = {'key': None, 'out': ''}
+
+
 def _render_inline_tail(md_text: str, compact: bool = False) -> str:
+    # [审计建议4] 键用全文 sha256：len+首尾抽样对「同长度同首尾、中间不同」
+    # 的输入会结构性假命中（渲染旧内容），hash 后键唯一。O(len) C 级，
+    # 相对 tail convert（markdown 全管线）成本可忽略。
+    key = (
+        compact,
+        hashlib.sha256(md_text.encode('utf-8')).hexdigest() if md_text else '',
+    )
+    memo = _INLINE_TAIL_MEMO
+    if memo['key'] == key:
+        return memo['out']
+    out = _render_inline_tail_uncached(md_text, compact)
+    memo['key'] = key
+    memo['out'] = out
+    return out
+
+
+def _render_inline_tail_uncached(md_text: str, compact: bool = False) -> str:
     """渲染流式未闭合尾部为行内 HTML（差量渲染的即时格式化路径）。
 
     解决：无空行分隔的长段落（大模型常见输出，尤其中文）在流式期间
@@ -4176,6 +4429,16 @@ _STREAMING_DOCK_CSS = """
                    流式期间工具/思考条目数量不可控，不限高会把正文一路顶出视口；
                    264px ≈ 9-10 行，常规工具序列可看到实时进度，且卡片总高不随
                    流式膨胀。 */
+                /* 只约束当前已落地的视口；scrollHeight 仍保留真实文档高度用于 Qt 上报。 */
+                .compact-reading body.streaming-dock.dock-collapsed-footer:not(.dfx-grouped) {
+                    max-height: min(100vh, var(--dfx-body-max-h, 3000px));
+                    box-sizing: border-box;
+                }
+                .compact-reading body.streaming-dock.dock-collapsed-footer:not(.dock-reading) #content-placeholder + #tool-section {
+                    position: sticky;
+                    bottom: 0;
+                    background-color: var(--bg);
+                }
                 body.streaming-dock #tool-content {
                     max-height: 264px;
                 }
@@ -4184,7 +4447,7 @@ _STREAMING_DOCK_CSS = """
                    可见内容，仍会占一段空白；判据由 reportHeight 维护
                    （body.cp-blank）：正文无可见文本且无图片/公式/表格等实体内容时
                    置位，有内容即摘除。 */
-                body.streaming-dock.cp-blank #content-placeholder {
+                body.streaming-dock.cp-blank:not(.dfx-grouped) #content-placeholder {
                     display: none;
                 }
 """
@@ -4222,6 +4485,7 @@ _STREAMING_DOCK_JS = """
                         // 注：工具区高度变化引起的正文位移由外层聊天列表的
                         // HeightCommitBatch 锚点补偿承接（卡片自身不做 scrollTop 调整）。
                         var tc = document.getElementById('tool-content');
+                        if (tc && tc._userScrolledUp && _dfxNearBottom(tc)) tc._userScrolledUp = false;
                         if (tc && !tc._userScrolledUp) { _progScroll(tc, tc.scrollHeight); }
                     }
                     // 高度变化（工具区自然高度 ↔ 264px 限高）后报告文档高度。
@@ -4243,12 +4507,20 @@ _STREAMING_DOCK_JS = """
 # 内存与 CPU 成本显著下降。
 _RESET_CONTENT_FOR_REUSE_JS = """
                 (function () {
+                    // 摘录控件可能先于复用页面销毁，清掉随正文提交的交接底色。
+                    document.head.querySelector('style[id^="dfx-history-backdrop-"]')?.remove();
                     var c = document.getElementById('content-placeholder');
-                    if (c) { c.innerHTML = ''; c.removeAttribute('data-pending-break'); c.scrollTop = 0; }
+                    if (c) { c.innerHTML = ''; c.removeAttribute('data-pending-break'); c.scrollTop = 0;
+                        delete c._groupOverrides; }
+                    document.body.classList.remove('dfx-grouped');
                     var t = document.getElementById('tool-content');
                     if (t) { t.innerHTML = ''; t.scrollTop = 0; }
+                    // 计数药丸复位：清空工具区不等于清空头部文本，不复位会让
+                    // 复用卡在新内容到达前顶着上一张卡的「N 次思考 · N 次操作」
+                    var _tsc = document.querySelector('#tool-separator > .ts-count');
+                    if (_tsc) { _tsc.textContent = ''; _tsc.style.display = 'none'; }
                     var ts = document.getElementById('tool-section');
-                    if (ts) { ts.removeAttribute('data-collapsed'); ts.style.display = ''; }
+                    if (ts) { ts.removeAttribute('data-collapsed'); ts.style.display = 'none'; }
                     // 坞态/滚动跟随等易失标志复位（避免沿用上一张卡片的阅读状态）
                     document.body.classList.remove('streaming-dock');
                     // [T38] 空正文折叠标志同样复位：上一张卡可能停在 cp-blank，
@@ -4256,6 +4528,31 @@ _RESET_CONTENT_FOR_REUSE_JS = """
                     document.body.classList.remove('cp-blank');
                     var _cpR = document.getElementById('content-placeholder');
                     if (_cpR) _cpR._blankState = undefined;
+                    // 容器 expando 复位：容器元素跨卡片存活（只清 innerHTML），
+                    // _userScrolledUp/_progDepth 等挂在元素上不会随内容清空消失。
+                    // 上一张卡停在上滚阅读时，复用方一开始就带 true → 自动置底
+                    // 全程跳过（新卡「滚到底也不跟随」的来源之一）。
+                    if (_cpR) {
+                        if (_cpR._dfxSettleTimer) clearTimeout(_cpR._dfxSettleTimer);
+                        _cpR._dfxSettleTimer = 0;
+                        _cpR._userScrolledUp = false;
+                        _cpR._progDepth = 0;
+                        _cpR._lastInputAt = 0;
+                        _cpR._lastInputDir = 0;
+                        _cpR._downScrollBaseMax = 0;
+                        _cpR._dfxReleaseRaf = 0;
+                    }
+                    var _tcR0 = document.getElementById('tool-content');
+                    if (_tcR0) {
+                        if (_tcR0._dfxSettleTimer) clearTimeout(_tcR0._dfxSettleTimer);
+                        _tcR0._dfxSettleTimer = 0;
+                        _tcR0._userScrolledUp = false;
+                        _tcR0._progDepth = 0;
+                        _tcR0._lastInputAt = 0;
+                        _tcR0._lastInputDir = 0;
+                        _tcR0._downScrollBaseMax = 0;
+                        _tcR0._dfxReleaseRaf = 0;
+                    }
                     document.body.scrollTop = 0;
                     window._userScrolledWithin = false;
                     window._userScrolledUp = false;
@@ -4889,10 +5186,110 @@ _CONTENT_AUTOSCROLL_JS = """
                     _progBegin(el);
                     el.scrollTop = value;
                 }
+                // 底部判定：容差统一 30px（与 cp/tc 的 scroll 监听同口径）。
+                function _dfxNearBottom(el, tol) {
+                    return !!el && (el.scrollHeight - el.scrollTop - el.clientHeight) < (tol || 30);
+                }
+                // 下滚静默判定：向下滚只在**滚动停止后**才决定归属。
+                // 滚到底 → 跟随（不置位）；停在中间 → 用户要在那里读，置上滚态。
+                // 判据同样扣除本次下滚之后的内容增长（growth）：流式新内容把
+                // 「原本已到底」的位置顶开，不应被当成「停在中间」而停止跟随。
+                function _dfxSettleDownScroll(el, tol) {
+                    if (!el) return;
+                    if (el._dfxSettleTimer) clearTimeout(el._dfxSettleTimer);
+                    var _tol = tol || 30;
+                    el._dfxSettleTimer = setTimeout(function () {
+                        el._dfxSettleTimer = 0;
+                        if (!el || el._lastInputDir !== 1) return;
+                        var _max = Math.max(0, el.scrollHeight - el.clientHeight);
+                        var _growth = Math.max(0, _max - (el._downScrollBaseMax || 0));
+                        if ((el.scrollHeight - el.scrollTop - el.clientHeight) >= (_tol + _growth)) {
+                            el._userScrolledUp = true;
+                            if (typeof reportHeightDebounced === 'function') reportHeightDebounced();
+                        }
+                    }, 180);
+                }
+                // 下滚解封：向下滚 = 用户要看更新的内容，滚到容器底即恢复跟随。
+                // 不能只靠 scroll 事件的 atBottom 判定：流式内容常在 scroll 事件
+                // 派发之前又长高，事件读到的距底恒 > 阈值 → 「已抵底」被判成
+                // 「用户在上方阅读」→ _userScrolledUp 永久卡 true，自动置底从此
+                // 失效（症状：明明滚到底了，流式新内容却不再跟随）。
+                // 判据：以「最后一次下滚输入时的可滚量」为基准，把之后内容增长
+                // （growth）从距底值里扣掉——用户停在原地被新内容顶开的部分不算
+                // 离开底部；仍差着一屏就不算（正常阅读态不受影响）。
+                // 滚轮应用是异步的，到底那一刻本帧还读不到 → 连续 6 帧复查
+                // （≈100ms，覆盖平滑滚动尾巴），任一帧命中即解封。
+                function _dfxReleaseFollowOnDown(el, tol) {
+                    if (!el) return;
+                    el._dfxReleaseFrames = 0;
+                    if (el._dfxReleaseRaf) return;
+                    var _tol = tol || 30;
+                    var tick = function () {
+                        el._dfxReleaseRaf = 0;
+                        if (el._userScrolledUp && el._lastInputDir === 1) {
+                            var _max = Math.max(0, el.scrollHeight - el.clientHeight);
+                            var _growth = Math.max(0, _max - (el._downScrollBaseMax || 0));
+                            if ((el.scrollHeight - el.scrollTop - el.clientHeight) < (_tol + _growth)) {
+                                el._userScrolledUp = false;
+                                _progScroll(el, el.scrollHeight);
+                                if (typeof reportHeightDebounced === 'function') reportHeightDebounced();
+                                else if (typeof reportHeight === 'function') reportHeight();
+                                return;
+                            }
+                        }
+                        el._dfxReleaseFrames = (el._dfxReleaseFrames || 0) + 1;
+                        if (el._dfxReleaseFrames < 6) el._dfxReleaseRaf = requestAnimationFrame(tick);
+                    };
+                    el._dfxReleaseRaf = requestAnimationFrame(tick);
+                }
+                // body 版静默判定（语义同 _dfxSettleDownScroll，标志在 window 上）。
+                function _dfxSettleBodyDownScroll(tol) {
+                    if (window._dfxSettleBodyTimer) clearTimeout(window._dfxSettleBodyTimer);
+                    var _tol = tol || 30;
+                    window._dfxSettleBodyTimer = setTimeout(function () {
+                        window._dfxSettleBodyTimer = 0;
+                        var b = document.body;
+                        if (!b || b._lastInputDir !== 1) return;
+                        var _max = Math.max(0, b.scrollHeight - b.clientHeight);
+                        var _growth = Math.max(0, _max - (b._downScrollBaseMax || 0));
+                        if ((b.scrollHeight - b.scrollTop - b.clientHeight) >= (_tol + _growth)) {
+                            window._userScrolledWithin = true;
+                            if (typeof reportHeightDebounced === 'function') reportHeightDebounced();
+                        }
+                    }, 180);
+                }
+                // body 版（标志挂在 window 上，不在元素 expando）。
+                function _dfxReleaseBodyFollowOnDown(tol) {
+                    window._dfxReleaseBodyFrames = 0;
+                    if (window._dfxReleaseBodyRaf) return;
+                    var _tol = tol || 30;
+                    var tick = function () {
+                        window._dfxReleaseBodyRaf = 0;
+                        var b = document.body;
+                        if (window._userScrolledWithin && b._lastInputDir === 1) {
+                            var _max = Math.max(0, b.scrollHeight - b.clientHeight);
+                            var _growth = Math.max(0, _max - (b._downScrollBaseMax || 0));
+                            if ((b.scrollHeight - b.scrollTop - b.clientHeight) < (_tol + _growth)) {
+                                window._userScrolledWithin = false;
+                                b.scrollTop = b.scrollHeight;
+                                if (typeof reportHeightDebounced === 'function') reportHeightDebounced();
+                                return;
+                            }
+                        }
+                        window._dfxReleaseBodyFrames = (window._dfxReleaseBodyFrames || 0) + 1;
+                        if (window._dfxReleaseBodyFrames < 6) {
+                            window._dfxReleaseBodyRaf = requestAnimationFrame(tick);
+                        }
+                    };
+                    window._dfxReleaseBodyRaf = requestAnimationFrame(tick);
+                }
                 // 用户滚动意图：只由**真实输入**驱动（wheel / 触摸 / 键盘）。scroll 事件
                 // 不再承担置位职责 —— 程序性滚动与浏览器钳制同样派发 scroll，用它推断
                 // 意图必然误判（P033）。置位同步完成，用于抢占「滚轮 → 在途渲染 JS 拉底」
                 // 的竞争窗口（scroll 事件异步派发，抢不过渲染 JS）。
+                // 方向（_lastInputDir）：-1 上滚 / 1 下滚。scroll 监听只允许**上滚**
+                // 置位 —— 下滚输入若也参与置位，滚到底途中遇到的任何一次「内容又长
+                // 高了」都会被记成上滚阅读，跟随随即停摆。
                 function _bindUserScrollIntent(el) {
                     if (!el || el._intentBound) return;
                     el._intentBound = true;
@@ -4902,6 +5299,7 @@ _CONTENT_AUTOSCROLL_JS = """
                         // innerHTML 重建钳制）时也会改 scrollTop 并派发 scroll，
                         // 那不是用户意图。
                         el._lastInputAt = performance.now();
+                        el._lastInputDir = -1;
                         // 🐛 门控：仅当容器实际可滚（内容溢出）才记为上滚 —— 无溢出时 wheel
                         // 本应转发外层聊天列表，页面内收到的事件属冒泡残留，置位会让
                         // 跟随被无关操作误锁死。
@@ -4913,10 +5311,20 @@ _CONTENT_AUTOSCROLL_JS = """
                         }
                     };
                     var stamp = function () { el._lastInputAt = performance.now(); };
-                    el.addEventListener('wheel', function (e) { if (e.deltaY < 0) mark(); else stamp(); }, {passive: true});
+                    var markDown = function () {
+                        stamp();
+                        el._lastInputDir = 1;
+                        // 解封基准：本次下滚输入时的可滚量。之后内容增长的部分
+                        // 是「用户没动、内容顶上来的」，不算离开底部。
+                        el._downScrollBaseMax = Math.max(0, el.scrollHeight - el.clientHeight);
+                        _dfxSettleDownScroll(el);
+                        _dfxReleaseFollowOnDown(el);
+                    };
+                    el.addEventListener('wheel', function (e) { if (e.deltaY < 0) mark(); else if (e.deltaY > 0) markDown(); else stamp(); }, {passive: true});
                     el.addEventListener('touchstart', mark, {passive: true});
                     el.addEventListener('keydown', function (e) {
                         if (e.key === 'ArrowUp' || e.key === 'PageUp' || e.key === 'Home') mark();
+                        else if (e.key === 'ArrowDown' || e.key === 'PageDown' || e.key === 'End') markDown();
                         else stamp();
                     });
                 }
@@ -4955,8 +5363,12 @@ _CONTENT_AUTOSCROLL_JS = """
                             var cWant = Math.min(s.cp.top, cMax);
                             if (Math.abs(cp.scrollTop - cWant) >= 1) _progScroll(cp, cWant);
                         }
-                        // 恢复用户上滚意图：重建期的钳制不得反过来改写跟随态
-                        cp._userScrolledUp = s.cp.up;
+                        // 恢复用户上滚意图：重建期的钳制不得反过来改写跟随态。
+                        // 但快照是重建前的：用户在重建窗口内（scroll 事件被
+                        // _suppressScrollEvent 抑制）滚到底时，盲目写回 true 会
+                        // 覆盖「已回到底」的事实，跟随随即停摆直到下次滚动。
+                        // 此刻几何已贴底 → 不恢复上滚态。
+                        cp._userScrolledUp = s.cp.up && !_dfxNearBottom(cp);
                     }
                     if (tc && s.tc) {
                         // [#12 R1] display:none 期间节点在渲染树外，clientHeight/
@@ -4972,7 +5384,7 @@ _CONTENT_AUTOSCROLL_JS = """
                                 if (Math.abs(tc.scrollTop - tWant) >= 1) _progScroll(tc, tWant);
                             }
                         }
-                        tc._userScrolledUp = s.tc.up;
+                        tc._userScrolledUp = s.tc.up && !_tsGone && !_dfxNearBottom(tc);
                     }
                 }
                 function _autoScrollStreamingBody(bodyOnly) {
@@ -4985,6 +5397,13 @@ _CONTENT_AUTOSCROLL_JS = """
                     // 代码块/图表」等仍可能内滚的容器状态，不做位置调换。
                     var _cp = document.getElementById('content-placeholder');
                     if (document.body.classList.contains('streaming-dock') && _cp) {
+                        // 自愈：标志说「用户在上方阅读」，几何却说「已贴底」时以几何
+                        // 为准。流式内容增长会让最后一次 scroll 事件的 atBottom 判定
+                        // 失真，标志一旦错置，这里若不纠正就再没有自动复位的机会。
+                        if (_cp._userScrolledUp && _dfxNearBottom(_cp)) {
+                            _cp._userScrolledUp = false;
+                            if (typeof reportHeightDebounced === 'function') reportHeightDebounced();
+                        }
                         if (!_cp._userScrolledUp) {
                             _progScroll(_cp, _cp.scrollHeight);
                         }
@@ -5020,22 +5439,31 @@ _CONTENT_AUTOSCROLL_JS = """
                     // 一旦间隔 >800ms 标志卡死为"已离开"→ 内容更新时跟随失效、
                     // 视口被 _cpPrevTop 还原拖回旧阅读位置（弹回中间的根因）。
                     var atBottom = Math.abs(cp.scrollHeight - cp.scrollTop - cp.clientHeight) < 30;
-                    // 贴底任何时候都恢复跟随；置位「用户上滚」需近期真实输入证据，
+                    // 贴底任何时候都恢复跟随；置位「用户上滚」需近期**上滚**输入证据，
                     // 否则几何变化引起的 scroll（切回标签页 / 重建钳制）会把跟随
                     // 永久锁死（卡内停在旧位置的根因）。
-                    if (atBottom) cp._userScrolledUp = false;
-                    else if (_recentUserScrollInput(cp)) cp._userScrolledUp = true;
+                    // 方向门控：下滚时方向焦点在下方的 _dfxReleaseFollowOnDown；
+                    // 此处若因内容高度又增长而置位，会把「正在滚向最新内容」误判
+                    // 成「已在上面阅读」，从此停止跟随。
+                    if (atBottom) {
+                        if (cp._userScrolledUp) {
+                            cp._userScrolledUp = false;
+                            // 阅读态翻转必须立即回传：外层只看这份标志决定是否让位，
+                            // 等到下一次高度上报才刷新会让贴底被白白跳过一拍。
+                            if (typeof reportHeightDebounced === 'function') reportHeightDebounced();
+                        }
+                    } else if (cp._lastInputDir === -1 && _recentUserScrollInput(cp)) {
+                        cp._userScrolledUp = true;
+                    }
                 });
                 // 异步渲染（mermaid/katex/echarts/widget iframe）完成后补滚底。
                 // 这些渲染在 updateContent 置底**之后**才完成并增高内容 →
                 // _cp（坞态正文容器）停在旧位置，下一个 chunk 的 updateContent
                 // 又拉回底部 → 视口在「固定位置 ↔ 底部」往返抖动（图表卡片
                 // 滚轮来回跳的根因）。增高完成后立即补滚。
-                // 守卫：仅坞态流式生效；用户上滚阅读（_userScrolledUp）不拉底，
-                // 由 _autoScrollStreamingBody 内部判定；非流式（历史卡片懒渲染
-                // 图表）绝不滚动。
-                function _autoScrollAfterAsyncRender() {
-                    if (window._streamingActive && typeof _autoScrollStreamingBody === 'function') {
+                // 终帧之后仍可能有图表落高。只延续布局变化前的贴底位置。
+                function _autoScrollAfterAsyncRender(wasAtBottom) {
+                    if (window._streamingActive || wasAtBottom) {
                         _autoScrollStreamingBody();
                     }
                 }
@@ -5075,6 +5503,55 @@ _BODY_HEIGHT_CAP_JS = """
                         }
                     } catch (e) {}
                     if (typeof reportHeight === 'function') reportHeight();
+                };
+
+                // ===== [UX] 连续 resize 期冻结 / 延迟 =====
+                // 拖窗口、侧栏/工作台动画都会逐帧改变文档宽度。此时：
+                //  ① 冻结 CSS 过渡与动画（dfx-resizing 类），避免元素自带的
+                //     transition 每帧被重启，产生拖尾与抖动；
+                //  ② ```widget 沙箱 iframe 只记最新高度，静默后一次性应用，
+                //     切断「宽度变 → iframe 重排 → 高度回传 → 整卡改高」的
+                //     逐帧反馈链（连续拖动时整卡高度会跟着抽动）。
+                window._dfxResizing = false;
+                window._dfxApplyWidgetH = function (f) {
+                    var h = f && f._dfxPendingH;
+                    if (!h) return;
+                    var prev = parseInt(f.getAttribute('data-dfx-h') || '0', 10) || 0;
+                    if (Math.abs(h - prev) < 4) return;  // 4px 死区：抑制重排噪声
+                    var wasAtBottom = _dfxNearBottom(document.body);
+                    f.setAttribute('data-dfx-h', String(h));
+                    f.style.height = h + 'px';
+                    _autoScrollAfterAsyncRender(wasAtBottom);
+                    if (typeof reportHeightDebounced === 'function') reportHeightDebounced();
+                };
+                window._dfxSetResizing = function (on) {
+                    on = !!on;
+                    if (window._dfxResizing === on) return;
+                    window._dfxResizing = on;
+                    try {
+                        document.documentElement.classList.toggle('dfx-resizing', on);
+                    } catch (e) {}
+                    if (on) return;
+                    // 退出 resize：一次性落地所有被延迟的 iframe 高度
+                    var fs = document.querySelectorAll('.drifox-widget iframe');
+                    for (var i = 0; i < fs.length; i++) window._dfxApplyWidgetH(fs[i]);
+                };
+
+                // ===== [UX] 占位恢复时的内容淡入 =====
+                // 只由 Python 在 resize 恢复链里调用。opacity 走合成层，不触发布局；
+                // 先置 0 → 强制样式落定 → 下一拍过渡到 1，保证从透明起跑。
+                window._dfxRestoreFade = function () {
+                    var root = document.documentElement;
+                    try {
+                        window._dfxSetResizing(false);
+                        root.classList.remove('dfx-restore-fade');
+                        root.style.opacity = '0';
+                        void root.offsetWidth;
+                        root.classList.add('dfx-restore-fade');
+                        root.style.opacity = '1';
+                    } catch (e) {
+                        root.style.opacity = '1';
+                    }
                 };
 """
 
@@ -5149,17 +5626,26 @@ def _collect_and_strip_asks(md_text: str) -> tuple[str, list[str]]:
     #   - 缩进代码块（4 空格 / Tab）：markdown 的另一种代码块形态
     #   - 行内代码：同理
     #   - 协议块（think/tool/hook/system-reminder/plan/mood/注册 tag）：块内不是正文
-    proto_pattern = _ask_proto_block_pattern()
-    protected = [
+    code_spans = [
         (m.start(), m.end())
         for p in (
             _CODE_BLOCK_PATTERN,
             _ASK_TILDE_FENCE_PATTERN,
             _ASK_INDENTED_CODE_PATTERN,
             _ASK_INLINE_CODE_PATTERN,
-            proto_pattern,
         )
         for m in p.finditer(md_text)
+    ]
+
+    def _in_code(pos: int) -> bool:
+        return any(s <= pos < e for s, e in code_spans)
+
+    # 协议块起点落在代码区间内 → 那是正文里写出来的标签名（如表格里的 `` `<tool>` ``），
+    # 不是真的协议块。否则它会被当成未闭合块一路吞到文末，把真正的提问也保护掉。
+    protected = code_spans + [
+        (m.start(), m.end())
+        for m in _ask_proto_block_pattern().finditer(md_text)
+        if not _in_code(m.start())
     ]
 
     def _in_protected(pos: int) -> bool:
@@ -5280,6 +5766,11 @@ def _inject_context_links(md_text: str) -> str:
 
 # ===== _resolve_image_src 模块级常量（避免每次渲染重编译正则+重算路径） =====
 _IMG_SRC_PATTERN = re.compile(r'(<img\s[^>]*?src\s*=\s*["\'])([^"\']+)(["\'][^>]*?>)', re.IGNORECASE)
+
+# perf: [R2-H4] 图片存在性 memo（dict 超容量整体清空）——流式重渲免重复 isfile；
+# 键为 normpath 后的候选路径，渲染期同路径存在性不变（历史重渲不进 resolve）
+_IMG_EXISTS: dict = {}
+_IMG_EXISTS_CAP = 4096
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # 正文图片懒加载属性：http(s) 远程图在长会话里会随滚动/重渲染反复请求，
 # 一次性打开几十张卡会瞬间打出 N 个并发连接。loading=lazy 让浏览器只在图
@@ -5338,7 +5829,15 @@ def _resolve_image_src(html_content: str) -> str:
             # 相对路径：以项目根目录为基准拼接
             candidate = os.path.normpath(os.path.join(_PROJECT_ROOT, src))
 
-        if os.path.isfile(candidate):
+        # perf: memo 命中免重复 isfile（[R2-H4]，容量与键定义见模块头 _IMG_EXISTS）
+        if candidate in _IMG_EXISTS:
+            exists = _IMG_EXISTS[candidate]
+        else:
+            exists = os.path.isfile(candidate)
+            if len(_IMG_EXISTS) >= _IMG_EXISTS_CAP:
+                _IMG_EXISTS.clear()
+            _IMG_EXISTS[candidate] = exists
+        if exists:
             # 本地文件存在，转为 file:/// 路径
             file_url = QUrl.fromLocalFile(candidate).toString()
             return f"{prefix}{file_url}{new_suffix}"

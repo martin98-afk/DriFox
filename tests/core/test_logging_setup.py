@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """logging_setup 路由逻辑测试。
 
-只测纯函数与路由表结构，不做真实文件 IO（避免污染全局 loguru 状态）。
+路由规则在进程内验证；异常日志落盘在独立进程中验证。
 """
 
 from app.core.infra.logging_setup import LOG_ROUTES, _match_prefix, make_module_filter
@@ -13,13 +13,14 @@ def test_match_prefix_exact():
 
 
 def test_match_prefix_submodule():
-    """子模块按路径段命中。"""
+    """子模块按路径段命中；尾下划线字面前缀（插件网关模块名）同样生效。"""
     assert _match_prefix("app.gateway.manager", ("app.gateway",))
+    assert _match_prefix("system_im_core.manager", ("system_im_",))
 
 
 def test_match_prefix_no_substring_false_positive():
     """子串不误命中：gateway_service 不是 gateway 子模块。"""
-    assert not _match_prefix("app.core.services.gateway_service", ("app.core.gateway",))
+    assert not _match_prefix("system_im_service", ("app.core.gateway",))
 
 
 def test_match_prefix_multiple_prefixes():
@@ -66,7 +67,7 @@ def test_key_modules_routed():
     """关键子系统模块均应命中对应分文件。"""
     expectations = {
         "app.core.conversation.backend": "llm.log",
-        "app.gateway.manager": "gateway.log",
+        "system_im_core.manager": "gateway.log",
         "app.tools.mcp_tools": "mcp.log",
         "app.core.lsp.lsp_client": "lsp.log",
         "app.core.tools.tool_executor": "tools.log",
@@ -82,3 +83,55 @@ def test_key_modules_routed():
             if make_module_filter(include, exclude)({"name": module_name})
         ]
         assert expected_file in routed, f"{module_name} 未命中 {expected_file}（实际: {routed}）"
+
+
+def test_match_prefix_underscore_literal():
+    """尾下划线前缀字面匹配：插件运行时模块名（下划线拼接）可被路由。"""
+    assert _match_prefix(
+        "drifox_rt_gateways_gateway-feishu_feishu", ("drifox_rt_gateways_",)
+    )
+    # 不带尾下划线的普通前缀仍按点号分段，不误吞同前缀兄弟模块
+    assert not _match_prefix("app.gateway_manager", ("app.gateway",))
+
+
+def test_plugin_gateway_modules_routed_to_gateway_log():
+    """插件网关组件日志须落 gateway.log（否则平台启动/消息日志只在 all.log）。"""
+    routed = [
+        file_name
+        for file_name, include, exclude in LOG_ROUTES
+        if make_module_filter(include, exclude)(
+            {"name": "drifox_rt_gateways_gateway-wechat_wechat"}
+        )
+    ]
+    assert "gateway.log" in routed
+
+
+def _log_error_with_private_config(config):
+    from loguru import logger
+
+    try:
+        int(config["model"])
+    except ValueError:
+        logger.exception("model configuration error")
+
+
+def test_exception_files_omit_frame_locals(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    marker = "synthetic-private-setting-123"
+    code = """
+import runpy, sys
+from pathlib import Path
+from loguru import logger
+from app.core.infra.logging_setup import setup_logging
+logger.remove()
+setup_logging(Path(sys.argv[1]))
+runpy.run_path(sys.argv[2])["_log_error_with_private_config"]({"model": "test", "private": sys.argv[3]})
+logger.complete()
+"""
+    subprocess.run([sys.executable, "-c", code, str(tmp_path), str(Path(__file__).resolve()), marker], check=True)
+    output = (tmp_path / "all.log").read_text("utf8")
+    assert "model configuration error" in output and "ValueError" in output
+    assert marker not in output

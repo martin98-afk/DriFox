@@ -26,7 +26,7 @@ class _SignalStub:
 
 
 def _make_worker(hook_queue: queue.Queue) -> OpenAIChatWorker:
-    w = OpenAIChatWorker.__new__(OpenAIChatWorker)  # 绕过 __init__
+    w = OpenAIChatWorker(messages=[], session_messages=[], llm_config={})
     w.messages = [{"role": "user", "content": "你好"}]
     w.session_messages = [{"role": "user", "content": "你好"}]
     w.llm_config = {"API_KEY": "k", "API_URL": "https://x/v1", "模型名称": "gpt-4o"}

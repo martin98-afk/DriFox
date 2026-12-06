@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt
 
-app = QApplication(sys.argv)
+app = QApplication([*sys.argv, "-platform", "offscreen"])
 
 scroll = QScrollArea()
 scroll.setWidgetResizable(True)

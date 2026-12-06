@@ -130,11 +130,9 @@ def _on_mention_selected(entry: dict, ctx: dict) -> None:
         logger.warning(f"[assistant_hub] 会话临时切换助手失败: {e}")
 
 
-def _register_mention_provider() -> None:
+def _register_mention_provider(registry) -> None:
     try:
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-        UIPluginRegistry.get_instance().register_mention_provider(
+        registry.register_mention_provider(
             plugin_name="assistant_hub",
             provider_id=_MENTION_PROVIDER_ID,
             list_func=_mention_list_func,
@@ -205,11 +203,8 @@ def _identity_avatar(ctx: dict) -> str:
         return ""
 
 
-def _register_identity_providers() -> None:
+def _register_identity_providers(registry) -> None:
     try:
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-        registry = UIPluginRegistry.get_instance()
         registry.register_identity_name_provider(
             plugin_name="assistant_hub",
             provider_id=_IDENTITY_PROVIDER_ID,
@@ -230,172 +225,212 @@ def _register_identity_providers() -> None:
 # ── 欢迎卡片「助手」tab ──────────────────────────────────────────
 
 _WELCOME_TAB_MODE = "assistants"
-_WELCOME_ACTION_INSERT = "assistant-hub-insert"
-
-# 头像 data-URI 缓存：{(path, mtime): data_uri}
-_avatar_uri_cache: Dict[str, str] = {}
 
 
-def _avatar_data_uri(aid: str, mgr) -> str:
-    """助手头像 → base64 data URI（mtime 入键，头像更换自动失效）"""
+def _welcome_panel_module():
+    """懒加载 welcome_panel（失败返回 None，欢迎卡片降级为空）。"""
     try:
-        p = mgr.assistant_avatar_path(aid)
-        if not p:
-            return ""
-        key = f"{p}:{int(p.stat().st_mtime)}"
-        cached = _avatar_uri_cache.get(key)
-        if cached:
-            return cached
-        mime = mimetypes.guess_type(str(p))[0] or "image/png"
-        uri = f"data:{mime};base64,{base64.b64encode(p.read_bytes()).decode('ascii')}"
-        if len(_avatar_uri_cache) > 64:
-            _avatar_uri_cache.clear()
-        _avatar_uri_cache[key] = uri
-        return uri
-    except Exception:
-        return ""
+        from . import welcome_panel
+
+        return welcome_panel
+    except Exception as e:
+        logger.warning(f"[assistant_hub] 欢迎卡片面板模块加载失败: {e}")
+        return None
 
 
 def _render_assistants_welcome(ctx: Optional[dict] = None) -> str:
-    """欢迎卡片「助手」tab：助手卡片网格，点击填助手胶囊到输入区。
-
-    视觉对齐会话导览 tab（CSS 变量 / hover 滑入 / stagger 动画），每张卡以
-    助手主色为个性色（头像描边环 + hover 边框与光晕）；字号与头像尺寸走
-    scale_font_size / scale_icon_size，随系统字号设置缩放。
-    """
+    """欢迎卡片「助手」tab：上记忆/经验预览，下助手条（实现见 welcome_panel）。"""
+    mod = _welcome_panel_module()
+    if mod is None:
+        return ""
     try:
-        from assistant_hub_manager import AssistantManager
-
-        mgr = AssistantManager.get_instance()
-        assistants = mgr.list_assistants_sorted_by_stable()
+        return mod.render_welcome_panel(ctx)
     except Exception as e:
-        logger.debug(f"[assistant_hub] 欢迎卡片助手数据读取失败: {e}")
+        logger.warning(f"[assistant_hub] 欢迎卡片渲染失败: {e}")
         return ""
 
-    if not assistants:
-        return '<div class="welcome-empty">暂无助手，可在标题栏「助手」中创建。</div>'
 
-    _ACCESS_LABELS = {"full": "全量", "readonly": "只读", "minimal": "极简", "search": "仅搜索", "none": "无工具"}
+def _notify_welcome_refresh() -> None:
+    """让欢迎卡片重渲染当前 mode（选中态/开关变更后回显）。
 
-    def _fmt_tokens(n: int) -> str:
-        return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+    延迟到下一轮事件循环：点击回调处在 WebEngine 的 context-tag 分发栈里，
+    栈内直接 innerHTML 替换欢迎卡片会重入同一张 WebEngine 视图。
+    """
+
+    def _emit() -> None:
+        try:
+            from app.plugins.sdk import EV_WELCOME_TAB_REFRESHED, UIEventBus
+
+            UIEventBus.get_instance().publish(EV_WELCOME_TAB_REFRESHED, mode_key=_WELCOME_TAB_MODE)
+        except Exception as e:
+            logger.debug(f"[assistant_hub] 欢迎卡片刷新事件发送失败: {e}")
 
     try:
-        from app.plugins.sdk import scale_font_size, scale_icon_size
+        from PySide6.QtCore import QTimer
 
-        name_fs = scale_font_size(14)
-        desc_fs = scale_font_size(11)
-        badge_fs = scale_font_size(10)
-        avatar_initial_fs = scale_font_size(15)
-        avatar_px = scale_icon_size(38)
+        QTimer.singleShot(0, _emit)
     except Exception:
-        name_fs, desc_fs, badge_fs, avatar_initial_fs, avatar_px = 14, 11, 10, 15, 38
+        _emit()
 
-    cards = []
-    for idx, a in enumerate(assistants):
-        name = a.name or a.id
-        uri = _avatar_data_uri(a.id, mgr)
-        color = a.color or "#7C3AED"
-        if uri:
-            avatar_html = (
-                f'<img class="ah-avatar" src="{uri}" alt="" '
-                f'style="width:{avatar_px}px;height:{avatar_px}px;border-color:{color}88"/>'
-            )
-        else:
-            avatar_html = (
-                f'<div class="ah-avatar ah-avatar-fallback" style="width:{avatar_px}px;height:{avatar_px}px;'
-                f"font-size:{avatar_initial_fs}px;background:{color}1f;color:{color};"
-                f'border:2px solid {color}66">{(name[:1] or "?").upper()}</div>'
-            )
-        badge = '<span class="ah-badge">主助手</span>' if a.primary else ""
-        desc = (a.public_description or "").strip()
-        desc_html = f'<span class="ah-desc">{escape(desc)}</span>' if desc else ""
-        access = _ACCESS_LABELS.get(getattr(a, "tool_access", "") or "full", "完全权限")
+
+def _split_content(content: str) -> tuple:
+    """「aid|kind」→ (aid, kind)；无分隔符时 kind 为空串。"""
+    raw = (content or "").strip()
+    if "|" in raw:
+        aid, _, kind = raw.rpartition("|")
+        return aid.strip(), kind.strip()
+    return raw, ""
+
+
+def _with_manager():
+    from assistant_hub_manager import AssistantManager
+
+    return AssistantManager.get_instance()
+
+
+def _on_welcome_select(content: str, ctx: dict) -> None:
+    """单击助手卡：记住选中并重渲卡片（只切配置，不填输入框）。"""
+    mod = _welcome_panel_module()
+    aid, _ = _split_content(content)
+    if mod is None or not aid:
+        return
+    try:
+        mgr = _with_manager()
+        if not mgr.has(aid):
+            return
+        mod.remember_selection(str((ctx or {}).get("window_id") or ""), aid)
+        _notify_welcome_refresh()
+    except Exception as e:
+        logger.warning(f"[assistant_hub] 欢迎卡片切换助手失败: {e}")
+
+
+_NEW_ASSISTANT_PROMPT = (
+    "/assistant-creator{root_arg}\n"
+    "帮我新建一个助手。先问我 2~3 个问题把需求问清楚，再按技能流程落盘，不要自行假设。"
+    "创建完告诉我 id，并说明是否建议设为主助手。"
+)
+
+
+def _on_welcome_new(content: str, ctx: dict) -> None:
+    """新建助手：把 /assistant-creator 技能提示词填进输入框（不自动发送）。"""
+    mw = (ctx or {}).get("main_widget")
+    if mw is None or not hasattr(mw, "input_area"):
+        return
+    try:
+        # 落盘目录随提示词传给技能：打包版 bash 里的 python 可能 import 不到 app，
+        # 技能自己算路径会算错；这里拿到的 root 恒为绝对路径。
         try:
-            tokens_est = mgr.prompt_stats(a.id).get("tokens_est", 0)
+            root_arg = f" 落盘目录：{_with_manager().root}"
         except Exception:
-            tokens_est = 0
-        meta_html = f'<span class="ah-meta">{access} · 约 {_fmt_tokens(tokens_est)} tokens 上下文</span>'
-        anim = f"animation-delay:{idx * 55}ms"
-        cards.append(
-            f'<div class="ah-card context-tag" style="--ah-c:{color};--ah-glow:{color}59;{anim}" '
-            f'data-type="{_WELCOME_ACTION_INSERT}" data-content="{escape(name)}" '
-            f'data-action="{_WELCOME_ACTION_INSERT}">'
-            f"{avatar_html}"
-            f'<span class="ah-info"><span class="ah-name">{escape(name)}{badge}</span>{desc_html}{meta_html}</span>'
-            f'<span class="ah-arrow">›</span>'
-            f"</div>"
-        )
+            root_arg = ""
+        mw.input_area.setPlainText(_NEW_ASSISTANT_PROMPT.format(root_arg=root_arg))
+        try:
+            mw.input_area.setFocus()
+        except Exception:
+            pass
+    except Exception as e:
+        logger.warning(f"[assistant_hub] 欢迎卡片填入新建助手提示词失败: {e}")
 
-    style = f"""
-<style>
-.ah-hint {{
-  font-size: {desc_fs}px; color: var(--text-muted); opacity: .85;
-  margin-top: 10px;
-}}
-.ah-grid {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 10px; }}
-.ah-card {{
-  display: flex; align-items: center; gap: 11px; min-width: 0; max-width: 100%;
-  box-sizing: border-box; padding: 10px 12px; border-radius: 11px;
-  background: var(--accent-soft); border: 1px solid var(--border);
-  cursor: pointer;
-  transition: background .18s ease, border-color .18s ease, transform .18s ease, box-shadow .18s ease;
-  animation: ah-card-in .32s ease backwards;
-}}
-.ah-card:hover {{
-  background: var(--accent-soft-strong);
-  border-color: var(--ah-c, var(--accent));
-  transform: translateX(2px);
-  box-shadow: 0 2px 12px var(--ah-glow, var(--accent-glow));
-}}
-.ah-avatar {{
-  flex: 0 0 auto; border-radius: 50%; object-fit: cover;
-  border: 2px solid transparent; background: var(--accent-soft-strong);
-  box-sizing: border-box;
-}}
-.ah-avatar-fallback {{
-  display: flex; align-items: center; justify-content: center; font-weight: 700;
-}}
-.ah-info {{ flex: 1; min-width: 0; }}
-.ah-name {{
-  display: flex; align-items: center; gap: 6px;
-  font-size: {name_fs}px; font-weight: 600; color: var(--text);
-  white-space: nowrap; overflow: hidden;
-}}
-.ah-badge {{
-  flex: none; margin-left: auto; font-size: {badge_fs}px; font-weight: 500; line-height: 1.6;
-  padding: 0 7px; border-radius: 999px;
-  background: var(--accent-soft-strong); color: var(--accent-text);
-  border: 1px solid var(--accent-border-weak);
-}}
-.ah-desc {{
-  display: block; font-size: {desc_fs}px; color: var(--text-muted); margin-top: 2px;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}}
-.ah-meta {{
-  display: block; font-size: {badge_fs}px; color: var(--text-muted); opacity: .8; margin-top: 3px;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}}
-.ah-arrow {{
-  flex: 0 0 auto; font-size: {name_fs}px; color: var(--text-muted);
-  opacity: 0; transform: translateX(-4px); line-height: 1;
-  transition: opacity .18s ease, transform .18s ease;
-}}
-.ah-card:hover .ah-arrow {{ opacity: 1; transform: translateX(0); }}
-@keyframes ah-card-in {{
-  from {{ opacity: 0; transform: translateY(6px); }}
-  to {{ opacity: 1; transform: translateY(0); }}
-}}
-@media (prefers-reduced-motion: reduce) {{
-  .ah-card {{ animation: none; }}
-}}
-</style>
-"""
-    return (
-        f'<div class="ah-grid">{"".join(cards)}</div>'
-        '<div class="ah-hint">点击填入助手胶囊，发送后临时切换为该助手对话（仅当前会话有效）</div>'
-        f"{style}"
-    )
+
+def _on_welcome_tab(content: str, ctx: dict) -> None:
+    """记忆分段切换：只记状态供重渲复用（radio 的即时切换由 CSS 完成）。"""
+    mod = _welcome_panel_module()
+    if mod is None:
+        return
+    mod.remember_tab(str((ctx or {}).get("window_id") or ""), (content or "").strip())
+
+
+def _on_welcome_toggle(content: str, ctx: dict) -> None:
+    """开关记忆/经验：只改注入开关，预览照常（改完重渲回显状态）。"""
+    aid, kind = _split_content(content)
+    if not aid or kind not in ("memory", "experience"):
+        return
+    try:
+        mgr = _with_manager()
+        a = mgr.get(aid)
+        if a is None:
+            return
+        if kind == "memory":
+            a.memory_enabled = not bool(a.memory_enabled)
+        else:
+            a.experience_enabled = not bool(a.experience_enabled)
+        mgr.update(a)
+        # 重渲后的新 DOM 没有旧状态可过渡，transition 不播；标记一次让
+        # 下次渲染给该开关打 .anim 补出滑动过程。
+        mod = _welcome_panel_module()
+        if mod is not None:
+            mod.mark_toggle(str((ctx or {}).get("window_id") or ""), aid, kind)
+        _notify_welcome_refresh()
+    except Exception as e:
+        logger.warning(f"[assistant_hub] 欢迎卡片切换 {kind} 开关失败: {e}")
+
+
+def _on_welcome_organize(content: str, ctx: dict) -> None:
+    """整理记忆/经验：把提示词写进输入框（不自动发送）。"""
+    _aid, kind = _split_content(content)
+    mw = (ctx or {}).get("main_widget")
+    if mw is None or not hasattr(mw, "input_area"):
+        return
+    try:
+        from .assistant_card import AssistantCardWidget
+
+        prompt = AssistantCardWidget._ORGANIZE_PROMPT if kind == "memory" else AssistantCardWidget._CONSOLIDATE_PROMPT
+        mw.input_area.setPlainText(prompt)
+        try:
+            mw.input_area.setFocus()
+        except Exception:
+            pass
+    except Exception as e:
+        logger.warning(f"[assistant_hub] 欢迎卡片填入整理提示词失败: {e}")
+
+
+def _on_welcome_open(content: str, ctx: dict) -> None:
+    """唤出助手中心并定位到该助手的编辑页。
+
+    走 ``reveal_floating_card``（单向唤出）：原先用 ``w.isVisible()`` 判可见再
+    toggle，widget 可见性与 CardManager 记账不一致时会判成不可见、toggle 反而
+    把卡片关掉，用户视角就是「点了没反应」。
+
+    卡片内部有「助手 / 子代理」两个页签，上次停在子代理时直接 _reload_all 会
+    把编辑区绑在看不见的那一页上——同样表现为点了没反应，所以显式切回助手页。
+    """
+    aid, _kind = _split_content(content)
+    mw = (ctx or {}).get("main_widget")
+    logger.debug(f"[assistant_hub] 编辑助手点击：aid={aid!r} registry={_ui_registry is not None}")
+    try:
+        if _ui_registry is None:
+            logger.warning("[assistant_hub] 编辑助手点击时 _ui_registry 为空（插件未注册 UI？）")
+            return
+        _ui_registry.reveal_floating_card(CARD_ID, main_widget=mw)
+        w = _ui_registry.get_floating_card_widget(CARD_ID, main_widget=mw)
+        logger.debug(f"[assistant_hub] 编辑助手唤出后 widget={w!r} visible={getattr(w, 'isVisible', lambda: None)() if w is not None else None}")
+        if w is None or not aid:
+            logger.warning(f"[assistant_hub] 编辑助手定位中止：widget={w is not None} aid={aid!r}")
+            return
+        try:
+            w._switch_page("assistant")
+        except Exception:
+            pass
+        try:
+            w._reload_all(select_aid=aid)
+        except Exception:
+            pass
+    except Exception as e:
+        logger.warning(f"[assistant_hub] 打开助手中心失败: {e}")
+
+def _on_welcome_primary(content: str, ctx: dict) -> None:
+    """欢迎卡片上直接设主助手：改完重渲（主助手徽章 + 星标跟着变）。"""
+    aid = (content or "").strip()
+    if not aid:
+        return
+    try:
+        mgr = _with_manager()
+        if not mgr.has(aid):
+            return
+        mgr.set_primary(aid)
+        _notify_welcome_refresh()
+    except Exception as e:
+        logger.warning(f"[assistant_hub] 欢迎卡片设主助手失败: {e}")
 
 
 def _on_welcome_insert_action(content: str, ctx: dict) -> None:
@@ -419,11 +454,13 @@ def _on_welcome_insert_action(content: str, ctx: dict) -> None:
         logger.warning(f"[assistant_hub] 欢迎卡片填入 @助手名 失败: {e}")
 
 
-def _register_welcome_tab() -> None:
+def _register_welcome_tab(reg) -> None:
+    """注册「助手」tab 与全部点击动作（选中 / 开关 / 整理 / 打开 / 填胶囊）。"""
+    mod = _welcome_panel_module()
+    if mod is None:
+        logger.warning("[assistant_hub] 欢迎卡片面板模块不可用，跳过 tab 注册")
+        return
     try:
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-        reg = UIPluginRegistry.get_instance()
         reg.register_welcome_tab(
             plugin_name="assistant_hub",
             mode_key=_WELCOME_TAB_MODE,
@@ -431,12 +468,26 @@ def _register_welcome_tab() -> None:
             render_func=_render_assistants_welcome,
             priority=10,
         )
-        reg.register_welcome_action(
-            plugin_name="assistant_hub",
-            action=_WELCOME_ACTION_INSERT,
-            handler=_on_welcome_insert_action,
+        actions = (
+            (mod.ACTION_INSERT, _on_welcome_insert_action),
+            (mod.ACTION_SELECT, _on_welcome_select),
+            (mod.ACTION_TOGGLE, _on_welcome_toggle),
+            (mod.ACTION_TAB, _on_welcome_tab),
+            (mod.ACTION_NEW, _on_welcome_new),
+            (mod.ACTION_ORGANIZE, _on_welcome_organize),
+            (mod.ACTION_OPEN, _on_welcome_open),
+            (mod.ACTION_PRIMARY, _on_welcome_primary),
         )
-        logger.debug("[assistant_hub] 已注册欢迎卡片「助手」tab + 点击动作")
+        for action, handler in actions:
+            reg.register_welcome_action(
+                plugin_name="assistant_hub",
+                action=action,
+                handler=handler,
+            )
+        logger.debug(
+            "[assistant_hub] 已注册欢迎卡片「助手」tab + 动作: "
+            + ", ".join(a for a, _ in actions)
+        )
     except Exception as e:
         logger.warning(f"[assistant_hub] 注册欢迎卡片 tab 失败: {e}")
 
@@ -692,9 +743,7 @@ def refresh_persona_tag_renderers() -> None:
     新 tag（如 SNAP）即刻获得渲染卡，无需重启。
     """
     try:
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-        reg = UIPluginRegistry.get_instance()
+        reg = _ui_registry
         registered = set(reg.get_registered_tag_names())
         for tag in _persona_block_tags():
             if tag in registered:
@@ -710,8 +759,21 @@ def refresh_persona_tag_renderers() -> None:
         logger.warning(f"[assistant_hub] 补注册 tag renderer 失败: {e}")
 
 
+_ui_registry = None
+
+
+def _hide_assistant_card():
+    if _ui_registry is not None:
+        _ui_registry.hide_floating_card_globally(CARD_ID)
+
+
 def register_ui(registry) -> None:
     """注册 assistant_hub 的 UI 组件。"""
+    global _ui_registry
+    _ui_registry = registry
+    store, _ = sys.modules[_SHARED_MANAGER_MODULE].AssistantManager.get_instance().subagent_store()
+    for profile in store.list():
+        store.publish(profile)
     # 热重载兼容
     prefix = "ui_plugin_assistant_hub."
     stale = [k for k in sys.modules if k.startswith(prefix)]
@@ -744,6 +806,9 @@ def register_ui(registry) -> None:
         },
     )
 
+    # 子代理管理不再是独立页：作为「助手 / 子代理」页签内嵌在助手中心卡片里
+    # （AssistantCardWidget 内部切换），避免额外占一个标题栏 tab。
+
     # ── 人格块标签卡（mood/plan/snap 等，按 persona frontmatter tag 动态注册）──
     refresh_persona_tag_renderers()
 
@@ -766,13 +831,13 @@ def register_ui(registry) -> None:
     _threading.Thread(target=_preheat_gitee_avatar, daemon=True, name="ah-gitee-avatar-preheat").start()
 
     # ── @ 卡片智能体区（mention provider，选中后会话级临时切换）──
-    _register_mention_provider()
+    _register_mention_provider(registry)
 
     # ── 消息身份覆盖（助手名/头像 + 用户侧称呼）──
-    _register_identity_providers()
+    _register_identity_providers(registry)
 
     # ── 欢迎卡片「助手」tab + 点击填 @助手名 ──
-    _register_welcome_tab()
+    _register_welcome_tab(registry)
 
     logger.info(
         f"[assistant_hub] UI 组件已注册：floating_card(assistant_hub/full"

@@ -49,7 +49,7 @@ class _StubPanel:
         self._animating = False
         self._left_card_present = False
         self._auto_collapse_suppressed = False
-        self._collapsed_min_width = 46  # 收起态窄宽（_COLLAPSED_PANEL_WIDTH）
+        self._collapsed_min_width = _COLLAPSED_PANEL_WIDTH
         self._auto_collapse_width = _EXPANDED_MIN_CONTENT_WIDTH  # 折叠线（content 宽）
         self.sync_calls = 0
 
@@ -309,10 +309,14 @@ def test_restore_runs_without_card_snapshot(qapp):
 
 
 def test_card_slot_chrome_extra_constant(qapp):
-    """卡片槽位→frame 换算补偿常量存在且为正（防回退成 0 引入逐轮递减）"""
+    """卡片槽位→frame 换算补偿常量存在且为正（防回退成 0 引入逐轮递减）
+
+    取值 = sidebarSplitter handle 宽（4）。QSS margin-left 已含在
+    _FRAME_PADDING_X 内，不再重复计入（2026-11-18 左栏改贴边后为 4）。
+    """
     from app.widgets.tab_manager_window import _CARD_SLOT_CHROME_EXTRA
 
-    assert _CARD_SLOT_CHROME_EXTRA == 8
+    assert _CARD_SLOT_CHROME_EXTRA == 4
 
 
 # ── Bug 2：left 卡片 frame 目标宽 ──
@@ -348,6 +352,35 @@ def test_frame_target_chat_absolute_floor(qapp):
     # 聊天区不低于绝对下限
     assert 500 - target >= _CHAT_ABSOLUTE_MIN_WIDTH - 1
     assert target - _BASE_FRAME_W < _MIN_CHAT_WIDTH  # 确属妥协路径
+
+
+# ── Bug 3：挤压折叠右侧工作台后卡片未展开到应有宽度 ──
+# 场景：窄窗口开 left 卡片 → 协调收工作台（hide 已调）→ QSplitter sizes()
+# 在布局激活前仍报隐藏前旧占位宽 → cap 照抄旧值把卡片钳成窄条，工作台
+# 让出的空间全落对话区。修复：工作台不可见即按 0 占宽参与 cap。
+class _StubWBFrame:
+    """工作台 frame 替身：isVisible 模拟 hide 已调用但布局未刷新的瞬态"""
+    def __init__(self, visible):
+        self._visible = visible
+    def isVisible(self):
+        return self._visible
+
+
+def test_frame_target_ignores_stale_workbench_sizes(qapp):
+    """工作台不可见但 sizes 仍报旧占位宽（494）：cap 按 wb=0，卡片满宽"""
+    win = _StubTargetWindow([60, 546, 494])  # 总宽 1100，494 为 hide 前旧值
+    win._workbench_frame = _StubWBFrame(visible=False)
+    # 旧实现：free=606 → cap=300 → target=300（窄条）；修复后 free=1100 → 不钳
+    assert TabManagerWindow._left_card_frame_target(win, 360) == _BASE_FRAME_W + 360
+
+
+def test_frame_target_counts_visible_workbench(qapp):
+    """留足聊天区绝对下限时，可见工作台会把卡片钳制到最小可用宽。"""
+    win = _StubTargetWindow([_BASE_FRAME_W, 546, 494])
+    win._workbench_frame = _StubWBFrame(visible=True)
+    assert TabManagerWindow._left_card_frame_target(win, 360) == (
+        _BASE_FRAME_W + _LEFT_CARD_MIN_VISIBLE_WIDTH
+    )
 
 
 def test_restore_aborts_when_card_deactivates(qapp):
@@ -404,3 +437,24 @@ def test_restore_keeps_collapsed_when_workbench_blocks_space(qapp):
     assert win._tab_panel._collapsed is True
     assert win._tab_panel._collapsed_by_squeeze is True  # 空间恢复后仍需自动展开
     assert win._tab_panel.sync_calls == 0
+
+def test_restore_aborts_stale_startup_snapshot(qapp):
+    """启动期快照作废：快照拍在启动恢复折叠之前，迟到执行不得翻回展开
+
+    实测启动日志：「restore 执行 prev=191 collapsed=False 50->191」——
+    折叠已按存档恢复（50），切页保宽携默认展开态快照把它翻回 191。
+    """
+    win = _StubWindow([60, 1040, 0])
+    win._tab_panel._collapsed = True  # 启动恢复已落位折叠
+    win._startup_sidebar_target = True  # 存档要求折叠
+    TabManagerWindow._restore_tab_frame_after_tab_switch(win, 191, False)
+    assert win._splitter.sizes()[0] == 60  # 不被拉到展开宽
+    assert win._tab_panel._collapsed is True
+
+def test_restore_not_blocked_after_user_expand(qapp):
+    """守卫不误拦运行期：当前态已偏离启动目标（用户手动展开）时照常恢复"""
+    win = _StubWindow([160, 1040, 0])
+    win._tab_panel._collapsed = False
+    win._startup_sidebar_target = True  # 启动时存档是折叠，用户已手动展开
+    TabManagerWindow._restore_tab_frame_after_tab_switch(win, 414, False)
+    assert win._splitter.sizes()[0] == 414

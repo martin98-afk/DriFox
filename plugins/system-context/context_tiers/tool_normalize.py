@@ -17,8 +17,8 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List
 
-from app.plugins.contracts.context_policy import ALL_STAGES, CACHE_NONE, TierOutcome
-from app.plugins.sdk import count_messages_tokens
+from app.core.context import TextTransformMemo
+from app.plugins.contracts.context_policy import CACHE_NONE, STAGE_INGEST, TierOutcome, needs_tool_projection
 
 # 只处理长内容：短结果清洗收益低，复制开销反而显眼
 _MIN_LEN = 1024
@@ -39,16 +39,22 @@ _BLANK_RUN_RE = re.compile(r"\n{3,}")
 # 覆盖关系：`[ \t]+(?=\n)` 命中必然以空格或制表符收尾 → 含 " \n" 或 "\t\n"。
 _CLEAN_HINTS = ("\x1b", " \n", "\t\n", "\n\n\n")
 
+_NORM_MEMO_MAX = 512
+_norm_memo = TextTransformMemo(_NORM_MEMO_MAX, max_bytes=4 * 1024 * 1024)
+
 
 def normalize_text(text: str) -> str:
     """无损规范化（纯函数、幂等）：ANSI / 控制字符 / 行尾空白 / 连续空行。"""
+    hit = _norm_memo.get(text)
+    if hit is not None:
+        return hit
     if not any(h in text for h in _CLEAN_HINTS) and _CTRL_RE.search(text) is None:
-        return text
+        return _norm_memo.put(text, text)
     out = _ANSI_RE.sub("", text)
     out = _CTRL_RE.sub("", out)
     out = _TRAILING_WS_RE.sub("", out)
     out = _BLANK_RUN_RE.sub("\n\n", out)
-    return out
+    return _norm_memo.put(text, out)
 
 
 class ToolNormalizeTier:
@@ -57,12 +63,12 @@ class ToolNormalizeTier:
     order = 12
     # 设置页细项行副标题（component_items 走 AST 静态读取，仅支持字面量）
     description = "剥离 ANSI 转义与控制字符、压缩连续空行、去行尾空白；不删任何有效信息，每轮投影一致，不破坏 prompt cache"
-    stages = frozenset(ALL_STAGES)
+    stages = frozenset({STAGE_INGEST})
     cache_impact = CACHE_NONE
 
     def should_apply(self, view) -> bool:
         for m in view.messages:
-            if m.get("role") != "tool":
+            if not needs_tool_projection(m):
                 continue
             c = m.get("content")
             if isinstance(c, str) and len(c) >= _MIN_LEN:
@@ -74,7 +80,7 @@ class ToolNormalizeTier:
         changed = 0
         for m in view.messages:
             c = m.get("content")
-            if m.get("role") == "tool" and isinstance(c, str) and len(c) >= _MIN_LEN:
+            if needs_tool_projection(m) and isinstance(c, str) and len(c) >= _MIN_LEN:
                 new_content = normalize_text(c)
                 if new_content != c:
                     m = {**m, "content": new_content}
@@ -82,11 +88,8 @@ class ToolNormalizeTier:
             result.append(m)
         if changed == 0:
             return TierOutcome(messages=list(view.messages), saved_tokens=0, note="无需规范化")
-        try:
-            saved = max(0, view.used_tokens - count_messages_tokens(result))
-        except Exception:
-            saved = 0
-        return TierOutcome(messages=result, saved_tokens=saved, note=f"规范化 {changed} 条工具结果")
+        # [#R6] saved 由 pipeline 统一增量计（同 tool_prune），不再全量 count。
+        return TierOutcome(messages=result, saved_tokens=0, note=f"规范化 {changed} 条工具结果")
 
 
 def register(registry):

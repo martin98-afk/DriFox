@@ -8,13 +8,15 @@
 ## 一、先建基线（不要凭感觉）
 
 ```bash
-python scripts/snapshot_project.py          # 记录 commit / 分支 / 未提交变更
+python plugins/system-skills/skills/drifox-dev/scripts/snapshot_project.py --no-network          # 记录 commit / 分支 / 未提交变更
 python scripts/measure_perf.py --help       # 性能测量脚本（scripts/）
 python scripts/perf_regression.py --help    # 回归对比
 python scripts/tab_cycle_bench.py --help    # 切标签基准
 python scripts/mem_track.py --help          # 内存采样
-pytest tests/ -m perf                       # perf 标记基准（≥30s 的走 perf_long，需 QApplication）
+pytest tests/perf -m perf                       # perf 标记基准（≥30s 的走 perf_long，需 QApplication）
 ```
+
+滚动、动画和白闪从[真实窗口调试手册](window-debugging.md)选场景。`measure_perf.py` 各子命令使用代理负载，真实窗口另行采样。
 
 参考文档：`docs/perf/performance-notes.md`、`scripts/measure_perf.md`。
 
@@ -43,12 +45,12 @@ pytest tests/ -m perf                       # perf 标记基准（≥30s 的走 
 
 | 工具 | 位置 | 用途 |
 |------|------|------|
-| `app/core/crash_handler.py` | 崩溃处理入口 |
+| `app/core/infra/crash_handler.py` | 崩溃处理入口 |
 | `app/utils/veh_minidump.py` | VEH 异常捕获 + minidump；日志含全线程 Python 栈（崩溃线程★ + native_id 对照）、寄存器、libffi/_ctypes/Qt/sip 模块路径审计 |
-| `tests/test_veh_selfcheck.py` | 自检 |
+| `tests/utils/veh_selfcheck.py` | 独立子进程的主动崩溃自检 |
 
 **排查顺序**
-1. 取 `logs/` 与 dmp（非零 300KB 才算有效）。
+1. 取本次运行的日志和 dmp，核对进程、时间和故障栈。
 2. 看崩溃线程的 Python 栈——ctypes/libffi 层崩溃只有 Python 栈能点名发起 FFI 调用的槽。
 3. 模块路径审计：多副本 `libffi-8.dll` 错载是经典根因。
 4. 启动崩溃 / 黑屏先看显卡：OpenGL ANGLE 路径（`libGLESv2.dll` / `d3dcompiler_47.dll`），无桌面 GL 的机器缺这两个 DLL 直接崩。
@@ -67,7 +69,7 @@ pytest tests/ -m perf                       # perf 标记基准（≥30s 的走 
 
 - 卡片配额 `_MAX_RENDERED_CARDS` 与 viewer 池是主要闸门，不要绕过。
 - WebEngine renderer 进程被 kill 后复用会白屏；强回收前问 `WebViewPool.pids()`。
-- 长时间会话：历史压缩走 `app/core/history_compactor.py`。
+- 长会话拖动分开量主进程私有提交、工作集和 WebEngine 子进程 RSS，同时记录复用池和活动卡数。
 
 ## 七、收尾
 
@@ -75,5 +77,5 @@ pytest tests/ -m perf                       # perf 标记基准（≥30s 的走 
 1. 记录数字对比（优化前 → 优化后）
 2. 加防回归测试（pytest -m perf 或专项脚本）
 3. state_manager.py pitfall 记录 symptom/cause/fix
-4. 同步 docs/perf/performance-notes.md
+4. 可复现的前后对照及测试条件记入 docs/perf/perf-ledger.md
 ```

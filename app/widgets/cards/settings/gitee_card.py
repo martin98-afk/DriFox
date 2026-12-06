@@ -25,10 +25,11 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import FluentIcon, InfoBar, InfoBarPosition, MaskDialogBase, SettingCard, SwitchButton
+from qfluentwidgets import InfoBar, InfoBarPosition, MaskDialogBase, SettingCard, SwitchButton
+from app.utils.app_icon import AppIcon
 
 from app.core.infra import window_registry
-from app.gateway.auth.base import CANCEL_MESSAGE
+from app.core.auth.base import CANCEL_MESSAGE
 from app.utils import theme_mode
 from app.utils.config import Settings
 from app.utils.design_tokens import Colors, font_size_css, scale_font_size
@@ -106,8 +107,8 @@ def _fetch_avatar_bytes() -> bytes | None:
     绝不能进主线程。账户行与设置卡共用，避免两套拉取逻辑漂移。
     """
     try:
-        from app.gateway.auth import get_oauth_backend
-        from app.gateway.auth.gitee import fetch_user_avatar_url
+        from app.core.auth import get_oauth_backend
+        from app.core.auth.gitee import fetch_user_avatar_url
 
         info = get_oauth_backend("gitee").get_bound_info()
         if not info:
@@ -363,7 +364,7 @@ class _RepoVisibilityDialog(MaskDialogBase):
         layout.setContentsMargins(24, 24, 24, 20)
         layout.setSpacing(12)
 
-        title_label = QLabel("🔒 仓库可见性", self.widget)
+        title_label = QLabel("仓库可见性", self.widget)
         title_label.setStyleSheet(
             f"color: {Colors.TEXT_PRIMARY}; background: transparent; "
             f"{get_font_family_css()} {font_size_css(16)}; font-weight: bold;"
@@ -400,7 +401,7 @@ class _RepoVisibilityDialog(MaskDialogBase):
         )
 
         # ── 公开按钮 ──
-        public_btn = QPushButton("🌐  公开仓库", self.widget)
+        public_btn = QPushButton(get_icon("websearch"), "公开仓库", self.widget)
         public_btn.setCursor(Qt.PointingHandCursor)
         public_btn.setFixedHeight(56)
         public_btn.setStyleSheet(btn_style)
@@ -412,7 +413,7 @@ class _RepoVisibilityDialog(MaskDialogBase):
         layout.addWidget(public_hint)
 
         # ── 私有按钮 ──
-        private_btn = QPushButton("🔒  私有仓库", self.widget)
+        private_btn = QPushButton(get_icon("锁定"), "私有仓库", self.widget)
         private_btn.setCursor(Qt.PointingHandCursor)
         private_btn.setFixedHeight(56)
         private_btn.setStyleSheet(btn_style)
@@ -494,7 +495,7 @@ class GiteeAccountRow(QFrame):
         self._name_label = _ClickableElidedLabel("", self)
         layout.addWidget(self._name_label, 1)
 
-        from qfluentwidgets import FluentIcon as _FIF
+        from app.utils.app_icon import AppIcon as _FIF
         from qfluentwidgets import TransparentToolButton as _TransparentToolButton
 
         # popup 关闭时刻（monotonic 秒）：防抖用，见 _toggle_popup
@@ -553,7 +554,7 @@ class GiteeAccountRow(QFrame):
     def _connect_uploader_signals(self):
         """监听 GiteeUploader.tokenInvalid：上传 401 重试失败 → 失效标识"""
         try:
-            from app.gateway.utils.gitee_uploader import GiteeUploader
+            from app.core.net.gitee_uploader import GiteeUploader
 
             uploader = GiteeUploader.get_instance()
             try:
@@ -637,7 +638,7 @@ class GiteeAccountRow(QFrame):
         self._apply_style()
         # 浮层操作按钮同步进行中态：绑定等待时变「中止授权」可点
         # 必须 sip.isdeleted 硬判：C++ 对象已删除时引用仍非 None
-        if self._popup is not None and sip.isValid(self._popup):
+        if self._popup is not None and not sip.isValid(self._popup):
             self._popup._refresh_account_state()
 
     # ── 真实头像拉取（绑定态：API 拿 avatar_url → 下载 → 圆形渲染） ──
@@ -673,7 +674,7 @@ class GiteeAccountRow(QFrame):
         self._avatar.set_image(pm)
         self._avatar_owner_loaded = self._bound_owner
         # 弹窗大头像同步（可能未创建）
-        if self._popup is not None and sip.isValid(self._popup):
+        if self._popup is not None and not sip.isValid(self._popup):
             self._popup._popup_avatar.set_image(pm)
         try:
             cache = _avatar_cache_path(self._bound_owner)
@@ -696,7 +697,7 @@ class GiteeAccountRow(QFrame):
             f"{get_font_family_css()} {font_size_css(12)}; font-weight: 500;"
         )
         # 图标染灰（弱于前景色）；主题/字号变化经 refresh_style → _refresh_ui → 本方法重染
-        from qfluentwidgets import FluentIcon as _FIF
+        from app.utils.app_icon import AppIcon as _FIF
 
         muted = QColor(Colors.TEXT_MUTED)
         self._settings_btn.setIcon(_FIF.SETTING.colored(muted, muted))
@@ -716,12 +717,8 @@ class GiteeAccountRow(QFrame):
             return
 
         dialog = _RepoVisibilityDialog(self.window())
-        dialog.chosen.connect(self._start_oauth_with_backup)
-        dialog.exec_()
-
-    def _start_oauth_with_backup(self, repo_private: bool):
-        self._sync_svc.backup_local()
-        self._start_oauth(repo_private)
+        dialog.chosen.connect(self._start_oauth)
+        dialog.exec()
 
     def _start_oauth(self, repo_private: bool):
         self._binding = True
@@ -742,8 +739,11 @@ class GiteeAccountRow(QFrame):
 
     def _do_oauth(self, repo_private: bool, cancel_event=None):
         try:
-            from app.gateway.auth import get_oauth_backend
+            from app.core.auth import get_oauth_backend
 
+            # 绑定前备份本地配置：copytree user-custom 约 6s，必须在后台线程
+            # 做（曾在主线程执行，选完仓库类型后 UI 冻结到授权页弹出）
+            self._sync_svc.backup_local()
             success, message = get_oauth_backend("gitee").bind(
                 repo_private=repo_private, cancel_event=cancel_event
             )
@@ -756,7 +756,7 @@ class GiteeAccountRow(QFrame):
         self._binding = False
         self._bind_cancel = None
         if success:
-            from app.gateway.utils.gitee_uploader import GiteeUploader
+            from app.core.net.gitee_uploader import GiteeUploader
 
             GiteeUploader.get_instance().reset_config()
             self._refresh_ui()
@@ -790,14 +790,15 @@ class GiteeAccountRow(QFrame):
         )
 
     def _auto_enable_sync(self):
-        if self._sync_svc._state != "disabled":
-            return
-        from app.gateway.auth import get_oauth_backend
+        """绑定成功后自动 enable（重启恢复 / 点设置补触发）。
 
-        bound_info = get_oauth_backend("gitee").get_bound_info()
-        if bound_info and bound_info.get("token") and bound_info.get("owner"):
-            logger.info("[GiteeAccountRow] 检测到已绑定，自动启动配置同步")
-            self._sync_svc.enable(bound_info["token"], bound_info["owner"])
+        [PERF #37 条 3 分支 B] 与启动链共用 auto_enable_if_bound（幂等）：
+        启动后 8s 已自动启的，这里 _state 判重零操作；未启的（如冷启动
+        8s 前点设置）即时补启，不缓。
+        """
+        from app.core.sync.config_sync import auto_enable_if_bound
+
+        auto_enable_if_bound(self._sync_svc)
 
     def _on_unbind(self):
         owner = str(self.cfg.gitee_user_owner.value or "")
@@ -813,8 +814,8 @@ class GiteeAccountRow(QFrame):
 
     def _do_unbind(self):
         try:
-            from app.gateway.auth import get_oauth_backend
-            from app.gateway.utils.gitee_uploader import GiteeUploader
+            from app.core.auth import get_oauth_backend
+            from app.core.net.gitee_uploader import GiteeUploader
 
             self._sync_svc.disable()
             success, message = get_oauth_backend("gitee").unbind()
@@ -850,24 +851,65 @@ class GiteeAccountRow(QFrame):
         self._avatar_only = avatar_only
         self._settings_btn.setVisible(not avatar_only)
         self._name_label.setVisible(not avatar_only)
-        # 仅头像形态左右 margin 对称（5px）：46px 窄条下头像放大后不贴边、水平居中
-        # 上下边距与展开态同规则：top 6 / bottom 0（底距由 #tabFrame padding 统一给 6）
-        self.layout().setContentsMargins(5, 6, 5, 0) if avatar_only else self.layout().setContentsMargins(
-            6, 6, 6, 0
-        )
-        self._avatar.set_size(self._desired_avatar_size())
+        if avatar_only:
+            self._fit_avatar_only()
+        else:
+            self.layout().setContentsMargins(6, 6, 6, 0)
+            self._avatar.set_size(self._desired_avatar_size())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # 收起态宽度随折叠动画变化：逐帧按实际行宽收头像，避免最后一帧溢出
+        if self._avatar_only:
+            self._fit_avatar_only()
+
+    def _fit_avatar_only(self):
+        """仅头像形态：按行实际宽收头像，保证头像完整落在可视区内。
+
+        不能按 rail 常量推算：mac 收起态主布局左右边距不对称（左 6 右 10，
+        抵消 #tabFrame 左侧 QSS margin），行宽只有 rail - 16。沿用 rail - 4
+        估出的 42px 头像会超出行的右边界，被父控件裁掉右边一角。
+        """
+        layout = self.layout()
+        if layout is None:
+            return
+        width = self.width() if self.width() > 1 else self._rail_wide() - 4
+        size = self._desired_avatar_size()
+        pad = max(0, (width - size) // 2)
+        margins = layout.contentsMargins()
+        if (margins.left(), margins.right()) != (pad, pad):
+            layout.setContentsMargins(pad, 6, pad, 0)
+        if self._avatar.width() != size:
+            self._avatar.set_size(size)
+            # 头像变小后行高 hint 跟着变，通知父布局立即重排（否则残留旧行高，
+            # 头像与底边之间多出一截空白）
+            self.updateGeometry()
+
+    @staticmethod
+    def _rail_wide() -> int:
+        """侧栏收起态内容宽（与 tab_manager_window._COLLAPSED_PANEL_WIDTH 同口径）"""
+        from app.widgets.tab_manager_window import _COLLAPSED_PANEL_WIDTH
+
+        return _COLLAPSED_PANEL_WIDTH
 
     def _desired_avatar_size(self) -> int:
-        """头像尺寸：展开态跟随字号档放大；折叠窄条 clamp 到 36（46 - 对称 margin 10）
+        """头像尺寸：展开态跟随字号档放大；折叠窄条按行实际宽 clamp
 
         真实头像可读性高，展开基准从 26 提到 32（用户要求）。
+        收起态留左右各 3px 呼吸区，上限 40。
         """
         base = scale_font_size(32)
-        return min(base, 36) if self._avatar_only else base
+        if not self._avatar_only:
+            return base
+        width = self.width() if self.width() > 1 else self._rail_wide() - 4
+        return max(1, min(scale_font_size(40), width - 6))
 
     def refresh_style(self):
         """主题或字号变化后重建头像、尺寸和样式。"""
-        self._avatar.set_size(self._desired_avatar_size())
+        if self._avatar_only:
+            self._fit_avatar_only()
+        else:
+            self._avatar.set_size(self._desired_avatar_size())
         btn_size = scale_font_size(20)
         self._settings_btn.setFixedSize(btn_size, btn_size)
         self._settings_btn.setIconSize(QSize(scale_font_size(13), scale_font_size(13)))
@@ -966,7 +1008,7 @@ class GiteeAccountRow(QFrame):
 
 
 def _menu_icon_pixmap(icon_src, size: int) -> QPixmap:
-    """菜单行图标 → QPixmap：字符串走主题感知资源图标，FluentIcon 枚举走动态主题图标"""
+    """菜单行图标 → QPixmap：字符串走主题感知资源图标，AppIcon 枚举走动态主题图标"""
     if isinstance(icon_src, str):
         return get_icon(icon_src).pixmap(size, size)
     if hasattr(icon_src, "qicon"):
@@ -1151,7 +1193,7 @@ class _GiteeMorePopup(QWidget):
         self._mode_selector.set_mode(theme_mode.current_mode(), emit=False, animate=False)
         self._mode_selector.modeChanged.connect(self._on_theme_mode_changed)
         self._appearance_mode_row = _MenuRow(
-            FluentIcon.BRIGHTNESS, "外观模式", right=self._mode_selector, parent=self._container
+            AppIcon.BRIGHTNESS, "外观模式", right=self._mode_selector, parent=self._container
         )
         layout.addWidget(self._appearance_mode_row)
 
@@ -1161,7 +1203,7 @@ class _GiteeMorePopup(QWidget):
         topmost_switch.label.setVisible(False)
         topmost_switch.setChecked(bool(self._cfg.window_always_on_top.value))
         topmost_switch.checkedChanged.connect(self._on_topmost_toggled)
-        self._topmost_row = _MenuRow(FluentIcon.PIN, "窗口置顶", right=topmost_switch, parent=self._container)
+        self._topmost_row = _MenuRow(AppIcon.PIN, "窗口置顶", right=topmost_switch, parent=self._container)
         layout.addWidget(self._topmost_row)
         # 保持 Python 引用，防止 SwitchButton 被提前 GC 回收
         self._switch_refs = [self._mode_selector, topmost_switch]
@@ -1176,14 +1218,14 @@ class _GiteeMorePopup(QWidget):
         layout.addWidget(self._appearance_row)
 
         self._plugins_row = _MenuRow(
-            FluentIcon.APPLICATION, "插件设置", right=self._make_chevron(), parent=self._container
+            AppIcon.APPLICATION, "插件设置", right=self._make_chevron(), parent=self._container
         )
         self._plugins_row.clicked.connect(lambda: self._open_settings_tab("plugins"))
         layout.addWidget(self._plugins_row)
 
         # ── 帮助与反馈 ──
         self._feedback_row = _MenuRow(
-            FluentIcon.FEEDBACK, "帮助与反馈", right=self._make_chevron(), parent=self._container
+            AppIcon.FEEDBACK, "帮助与反馈", right=self._make_chevron(), parent=self._container
         )
         self._feedback_row.clicked.connect(self._on_help_feedback)
         layout.addWidget(self._feedback_row)
@@ -1194,7 +1236,7 @@ class _GiteeMorePopup(QWidget):
             f"color: {Colors.TEXT_MUTED}; background: transparent; {get_font_family_css()} {font_size_css(11)};"
         )
         self._version_lbl.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        self._update_row = _MenuRow(FluentIcon.UPDATE, "检查更新", right=self._version_lbl, parent=self._container)
+        self._update_row = _MenuRow(AppIcon.UPDATE, "检查更新", right=self._version_lbl, parent=self._container)
         self._update_row.clicked.connect(self._on_check_update)
         layout.addWidget(self._update_row)
 
@@ -1584,16 +1626,6 @@ class GiteeCard(SettingCard):
         self._bind_btn.setFixedWidth(76)
         self._bind_btn.setMinimumHeight(30)
         self._bind_btn.setCursor(Qt.PointingHandCursor)
-        self._bind_btn.setStyleSheet(
-            f"QPushButton {{"
-            f"background-color: #0078d4; color: #ffffff; border: none;"
-            f"border-radius: 5px; padding: 5px 16px; {font_size_css(13)}"
-            f"font-weight: bold;"
-            f"}}"
-            f"QPushButton:hover {{ background-color: {Colors.BORDER_ACCENT}; }}"
-            f"QPushButton:pressed {{ background-color: {Colors.SELECTED_BG}; }}"
-            f"QPushButton:disabled {{ background-color: #444; color: #888; }}"
-        )
         self._bind_btn.clicked.connect(self._on_bind_clicked)
         self.hBoxLayout.addWidget(self._bind_btn)
 
@@ -1643,15 +1675,7 @@ class GiteeCard(SettingCard):
             self._load_avatar_async(owner)
             self._bind_btn.setText("解绑")
             self._bind_btn.setCursor(Qt.PointingHandCursor)
-            self._bind_btn.setStyleSheet(
-                f"QPushButton {{"
-                f"color: #fa5151; border: 1px solid #fa5151; border-radius: 6px;"
-                f"padding: 5px 12px; font-size: {scale_font_size(12)}px;"
-                f"background: transparent;"
-                f"}}"
-                f"QPushButton:hover {{ background-color: rgba(250, 81, 81, 0.1); }}"
-            )
-            # 已绑定 → 自动启动同步（如尚未启动）
+            # 已绑定 → 自动启用同步（如尚未启动）；与启动链共用幂等函数
             self._auto_enable_sync()
         else:
             self._bound_owner = ""
@@ -1662,6 +1686,22 @@ class GiteeCard(SettingCard):
             self._avatar.setToolTip("未绑定")
             self._bind_btn.setText("绑定")
             self._bind_btn.setCursor(Qt.PointingHandCursor)
+            self._sync_dot.hide()
+
+        self.refresh_style()
+
+    def refresh_style(self):
+        """单独更新按钮配色，避免外观变化触发同步或头像请求。"""
+        if self._bound_owner:
+            self._bind_btn.setStyleSheet(
+                f"QPushButton {{"
+                f"color: #fa5151; border: 1px solid #fa5151; border-radius: 6px;"
+                f"padding: 5px 12px; font-size: {scale_font_size(12)}px;"
+                f"background: transparent;"
+                f"}}"
+                f"QPushButton:hover {{ background-color: rgba(250, 81, 81, 0.1); }}"
+            )
+        else:
             self._bind_btn.setStyleSheet(
                 f"QPushButton {{"
                 f"background-color: #0078d4; color: #ffffff; border: none;"
@@ -1672,7 +1712,6 @@ class GiteeCard(SettingCard):
                 f"QPushButton:pressed {{ background-color: {Colors.SELECTED_BG}; }}"
                 f"QPushButton:disabled {{ background-color: #444; color: #888; }}"
             )
-            self._sync_dot.hide()
 
     # ── 真实头像拉取（与 GiteeAccountRow 共用模块级 helpers） ──
 
@@ -1715,22 +1754,24 @@ class GiteeCard(SettingCard):
             logger.warning(f"[GiteeCard] 头像缓存写盘失败: {e}")
 
     def _auto_enable_sync(self):
-        """如果已绑定且同步未启动，自动 enable（重启恢复场景）"""
-        if self._sync_svc._state != "disabled":
-            return
-        # 通过 OAuth 后端获取有效 token（支持自动刷新）
-        from app.gateway.auth import get_oauth_backend
+        """如果已绑定且同步未启动，自动 enable（重启恢复场景）。
 
-        bound_info = get_oauth_backend("gitee").get_bound_info()
-        if bound_info and bound_info.get("token") and bound_info.get("owner"):
-            logger.info("[GiteeCard] 检测到已绑定，自动启动配置同步")
-            self._sync_svc.enable(bound_info["token"], bound_info["owner"])
-        elif bool(self.cfg.gitee_bound.value):
-            # ★ T8B 断点① 修复：get_bound_info 返回 None 但 cfg 仍标记已绑定
-            # （refresh_token 被吊销，_ensure_valid_token 返回 None）→ 之前静默
-            # 跳过导致 ConfigSync 永不启动、syncDone 永不发。此处主动执行失效处理。
-            logger.warning("[GiteeCard] 绑定已失效（token 无法刷新），清除绑定并提示重新绑定")
-            self._handle_binding_invalid()
+        [PERF #37 条 3 分支 B] 与启动链共用 auto_enable_if_bound（幂等）：
+        启动后 8s 已自动启的，这里零操作；未启的即时补启（不重复拉线程）。
+        """
+        from app.core.sync.config_sync import auto_enable_if_bound
+
+        if auto_enable_if_bound(self._sync_svc):
+            return
+        # ★ T8B 断点① 保留：已标记绑定但 get_bound_info 拿不到有效 token
+        # （refresh_token 被吊销）→ 公共函数返 False，此处主动失效处理，
+        # 否则 ConfigSync 永不启动、syncDone 永不发（历史缺陷回归防护）
+        if self._sync_svc._state == "disabled" and bool(self.cfg.gitee_bound.value):
+            from app.core.auth import get_oauth_backend
+
+            if get_oauth_backend("gitee").get_bound_info() is None:
+                logger.warning("[GiteeCard] 绑定已失效（token 无法刷新），清除绑定并提示重新绑定")
+                self._handle_binding_invalid()
 
     def _handle_binding_invalid(self):
         """绑定失效处理：清绑定 + 账户行失效红标 + 全局失效提醒"""
@@ -1866,15 +1907,8 @@ class GiteeCard(SettingCard):
             return
 
         dialog = _RepoVisibilityDialog(self.window())
-        dialog.chosen.connect(self._start_oauth_with_backup)
-        dialog.exec_()
-
-    def _start_oauth_with_backup(self, repo_private: bool):
-        """绑定前先备份本地配置"""
-        from app.core.sync.config_sync import ConfigSyncService
-
-        ConfigSyncService.get_instance().backup_local()
-        self._start_oauth(repo_private)
+        dialog.chosen.connect(self._start_oauth)
+        dialog.exec()
 
     def _start_oauth(self, repo_private: bool):
         self._binding = True
@@ -1899,8 +1933,13 @@ class GiteeCard(SettingCard):
 
     def _do_oauth(self, repo_private: bool, cancel_event=None):
         try:
-            from app.gateway.auth import get_oauth_backend
+            from app.core.auth import get_oauth_backend
 
+            # 绑定前备份本地配置：copytree user-custom 约 6s，必须在后台线程
+            # 做（曾在主线程执行，选完仓库类型后 UI 冻结到授权页弹出）
+            from app.core.sync.config_sync import ConfigSyncService
+
+            ConfigSyncService.get_instance().backup_local()
             success, msg = get_oauth_backend("gitee").bind(
                 repo_private=repo_private, cancel_event=cancel_event
             )
@@ -1916,7 +1955,7 @@ class GiteeCard(SettingCard):
         self._bind_btn.setToolTip("")
 
         if success:
-            from app.gateway.utils.gitee_uploader import GiteeUploader
+            from app.core.net.gitee_uploader import GiteeUploader
 
             GiteeUploader.get_instance().reset_config()
             self._refresh_ui()
@@ -1965,8 +2004,8 @@ class GiteeCard(SettingCard):
 
     def _do_unbind(self):
         try:
-            from app.gateway.auth import get_oauth_backend
-            from app.gateway.utils.gitee_uploader import GiteeUploader
+            from app.core.auth import get_oauth_backend
+            from app.core.net.gitee_uploader import GiteeUploader
 
             # 先停止同步，再解绑
             self._sync_svc.disable()

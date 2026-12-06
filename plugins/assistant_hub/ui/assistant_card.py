@@ -28,10 +28,17 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import InfoBar, InfoBarPosition, MaskDialogBase, SingleDirectionScrollArea
+from qfluentwidgets import (
+    InfoBar,
+    InfoBarPosition,
+    MaskDialogBase,
+    SegmentedWidget,
+    SingleDirectionScrollArea,
+)
 
 from loguru import logger
 
@@ -198,6 +205,31 @@ class AssistantCardWidget(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
 
+        # 0. 页签：助手 / 子代理。两页共用同一张卡，子代理不单独占标题栏 tab。
+        self._pivot = SegmentedWidget()
+        self._pivot.addItem(
+            routeKey="assistant",
+            text="助手",
+            onClick=lambda: self._switch_page("assistant"),
+        )
+        self._pivot.addItem(
+            routeKey="subagents",
+            text="子代理",
+            onClick=lambda: self._switch_page("subagents"),
+        )
+        outer.addWidget(self._pivot)
+
+        self._page_stack = QStackedWidget()
+        outer.addWidget(self._page_stack, 1)
+
+        # ── 助手页（原有全部内容）──
+        assistant_page = QWidget()
+        assistant_page.setStyleSheet("background: transparent;")
+        aid_v = QVBoxLayout(assistant_page)
+        aid_v.setContentsMargins(0, 0, 0, 0)
+        aid_v.setSpacing(0)
+        self._page_stack.addWidget(assistant_page)
+
         scroll = SingleDirectionScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
@@ -207,9 +239,9 @@ class AssistantCardWidget(QWidget):
         self._stack = ArcCardStack()
         self._stack.selectionChanged.connect(self._on_select)
         self._stack.createRequested.connect(self._on_create)
-        outer.addWidget(self._stack)
+        aid_v.addWidget(self._stack)
 
-        outer.addWidget(scroll, 1)
+        aid_v.addWidget(scroll, 1)
 
         # 内容容器透明（对齐主程序对话区 chat_container 做法）
         content = QWidget()
@@ -330,6 +362,49 @@ class AssistantCardWidget(QWidget):
         # 白色面板的根因，原生 QScrollArea 的后代选择器盖不住它）
         scroll.enableTransparentBackground()
 
+        # ── 子代理页（与助手页同卡互斥，外层自带滚动）──
+        try:
+            from .subagent_page import SubAgentPage
+
+            sub_page = QWidget()
+            sub_page.setStyleSheet("background: transparent;")
+            sub_v = QVBoxLayout(sub_page)
+            sub_v.setContentsMargins(24, 8, 24, 20)
+            sub_v.setSpacing(0)
+
+            sub_inner = QWidget()
+            sub_inner.setMaximumWidth(1000)
+            sub_iv = QVBoxLayout(sub_inner)
+            sub_iv.setContentsMargins(0, 0, 0, 0)
+            sub_iv.setSpacing(0)
+            self._subagent_page = SubAgentPage()
+            sub_iv.addWidget(self._subagent_page)
+            sub_iv.addStretch(1)
+
+            sub_center = QHBoxLayout()
+            sub_center.addWidget(sub_inner, 1)
+            sub_v.addLayout(sub_center, 1)
+            self._page_stack.addWidget(sub_page)
+        except Exception as e:
+            logger.warning(f"[assistant_hub] 子代理面板加载失败: {e}")
+            self._subagent_page = None
+
+        self._pivot.setCurrentItem("assistant")
+        self._page_stack.setCurrentIndex(0)
+
+    def _switch_page(self, key: str) -> None:
+        """页签切换：助手(0) / 子代理(1)。"""
+        if key == "subagents" and self._page_stack.count() > 1:
+            self._page_stack.setCurrentIndex(1)
+            page = getattr(self, "_subagent_page", None)
+            if page is not None:
+                try:
+                    page.reload()
+                except Exception as e:
+                    logger.debug(f"[assistant_hub] 子代理页刷新失败: {e}")
+        else:
+            self._page_stack.setCurrentIndex(0)
+
     # ══════════════════════════════════════════════════
     #  数据绑定
     # ══════════════════════════════════════════════════
@@ -408,9 +483,9 @@ class AssistantCardWidget(QWidget):
         """
         target = self._persona_save_dir()
         try:
-            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+            from . import _hide_assistant_card
 
-            UIPluginRegistry.get_instance().hide_floating_card_globally(CARD_ID)
+            _hide_assistant_card()
         except Exception as e:
             logger.warning(f"[assistant_hub] 关闭助手中心失败: {e}")
         try:
@@ -423,6 +498,8 @@ class AssistantCardWidget(QWidget):
             self._notify_error(f"无法跳转对话：{e}")
 
     def _reload_all(self, select_aid: str = "") -> None:
+        # 助手可能由技能直接写盘创建：先按根目录 mtime 增量重载
+        self._mgr.ensure_fresh()
         self.refresh_personas_only()
         assistants = self._mgr.list_assistants()
         self._stack.set_assistants(
@@ -846,9 +923,9 @@ class AssistantCardWidget(QWidget):
         if not self._active_aid:
             return
         try:
-            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+            from . import _hide_assistant_card
 
-            UIPluginRegistry.get_instance().hide_floating_card_globally(CARD_ID)
+            _hide_assistant_card()
         except Exception as e:
             logger.warning(f"[assistant_hub] 关闭助手中心失败: {e}")
         try:
@@ -1064,9 +1141,9 @@ class AssistantCardWidget(QWidget):
         if not self._active_aid:
             return
         try:
-            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+            from . import _hide_assistant_card
 
-            UIPluginRegistry.get_instance().hide_floating_card_globally(CARD_ID)
+            _hide_assistant_card()
         except Exception as e:
             logger.warning(f"[assistant_hub] 关闭助手中心失败: {e}")
         try:
@@ -1113,3 +1190,9 @@ class AssistantCardWidget(QWidget):
         """主题切换后刷新（宿主契约）"""
         Colors.refresh()
         self._reload_all(select_aid=self._active_aid)
+        page = getattr(self, "_subagent_page", None)
+        if page is not None:
+            try:
+                page.rebuild_styles()
+            except Exception as e:
+                logger.debug(f"[assistant_hub] 子代理页主题刷新失败: {e}")

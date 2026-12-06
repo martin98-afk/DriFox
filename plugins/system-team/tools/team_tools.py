@@ -7,7 +7,12 @@ team_*：经 team.read / team.send / team.manage 能力调用主程序 TeamManag
 #4（一句话组队）：team_manage 单工具 + action 分发（list/create/add/remove/leave），
 team_only=False → 非团队窗口可发起组队；权限按 action 在 impl 内分层。
 create 不再把调用窗口入队：leader 与成员全部新开窗，调用窗口保持非团队成员，
-可直接用 team_send_message 给成员派任务（非成员发送标识为 user；群发需 leader）。
+可直接用 team_send_message 给成员派任务（非成员发送标识为 user）。
+
+🚪 外部消息统一经 leader（用户定案）：非成员窗口的任何消息不得直投内部成员——
+单发成员改投 leader 转交；单发 leader 本身直投（leader 即外部入口）；群发整体
+打包一封改投 leader 分发；团队未登记 leader 时回退直投并提示。团队内部成员间
+自由交流不受限。
 
 子智能体工具（subagent_para / subagent_status + 结果注入器）已迁
 ``plugins/system-subagent/tools/subagent_tools.py``。
@@ -74,30 +79,6 @@ def _spawn_facade() -> Optional[dict]:
         return None
     facade = sp
     return facade if isinstance(facade, dict) else None
-
-def _leader_gate(tm, window_id: str) -> Optional[ToolResult]:
-    """leader 门禁单点（remove_member / 群发；不进 PermissionResolver）。
-
-    Returns:
-        None=放行；否则返回 deny 结果。leader_window_id 为空（非
-        team_manage(action=create) 建团的老团队）同样拒绝，避免管理操作悬空。
-    """
-    try:
-        leader_wid = str(tm.get_leader_window_id() or "")
-    except Exception:
-        leader_wid = ""
-    if not leader_wid:
-        return ToolResult(False, error="当前团队未登记 leader（仅 team_manage(action=create) 建团支持管理操作），已拒绝")
-    if window_id == leader_wid:
-        return None
-    leader_label = leader_wid
-    try:
-        name = tm.get_member_agent_name(leader_wid)
-        if name:
-            leader_label = f"{name}@{leader_wid}"
-    except Exception:
-        pass
-    return ToolResult(False, error=f"仅团队 leader 可执行该操作（当前 leader: {leader_label}）")
 
 
 def _format_capability(cap: dict) -> str:
@@ -225,30 +206,29 @@ def _team_list_members(tool_ctx) -> ToolResult:
             my_label = "未归属"
             other_teams = list(by_run.items())
     else:
-        # 单团队（含 legacy 兼容）：全部视为本团队
-        my_members = list(members)
-        my_label = _safe_team_label()
-        other_teams = []
+        if not _is_member_view and by_run:
+            # 🆕 非成员只读视角（多团队常态）：按团队分段并列展示，
+            # 每段用各自 team_label 命名，不再混排成单个 default 组。
+            my_members = []
+            my_label = ""
+            other_teams = list(by_run.items())
+            if legacy_members:
+                my_members = list(legacy_members)
+                my_label = "未归属"
+        else:
+            # 单团队（含 legacy 兼容）：全部视为本团队
+            my_members = list(members)
+            my_label = _safe_team_label()
+            other_teams = []
 
     def _render_member(m: dict) -> str:
         suffix = ""
         if m["window_id"] == window_id and m["agent_name"] == agent_name:
             suffix = " ← 你"
-        status = tm.get_member_busy_status(m["window_id"])
-        running_tasks = tm.get_running_tasks(m["window_id"])
-        pending_tasks = tm.get_pending_tasks(m["window_id"])
-        if running_tasks:
-            status_label = _STATUS_LABELS.get("running", "🟡 执行任务中")
-            task_summary = running_tasks[0].get("subject", "")[:40]
-            if task_summary:
-                status_label += f" 「{task_summary}」"
-        elif pending_tasks:
-            status_label = _STATUS_LABELS.get("pending", "⏳ 等待处理")
-            task_summary = pending_tasks[0].get("subject", "")[:40]
-            if task_summary:
-                status_label += f" 「{task_summary}」"
-        else:
-            status_label = _STATUS_LABELS.get(status, "🟢 空闲")
+        summary = tm.get_member_task_summary(m["window_id"])
+        status_label = _STATUS_LABELS.get(summary["status"], "🟢 空闲")
+        if summary["subject"]:
+            status_label += f" 「{summary['subject'][:40]}」"
         # 🛡️ M1：行格式「agent_name: agent_name@window_id」便于按角色扫读；
         # 同时保留 @window_id 以满足现有按 window_id 标识成员的调用方式。
         line = f"  - {m['agent_name']}: {m['agent_name']}@{m['window_id']}  {status_label}{suffix}"
@@ -264,20 +244,25 @@ def _team_list_members(tool_ctx) -> ToolResult:
             line += f"\n      权限: {_format_capability(cap)}"
         return line
 
-    lines: list = [f"团队「{my_label}」 ({len(my_members)} 人):"]
-    for m in my_members:
-        lines.append(_render_member(m))
+    lines: list = []
+    if my_members:
+        lines.append(f"团队「{my_label}」 ({len(my_members)} 人):")
+        for m in my_members:
+            lines.append(_render_member(m))
 
     if other_teams:
-        lines.append("")
-        lines.append(f"其他团队 ({len(other_teams)} 个):")
+        if lines:
+            lines.append("")
+        if _is_member_view:
+            lines.append(f"其他团队 ({len(other_teams)} 个):")
         for rid, info in other_teams:
             label = info.get("label") or _safe_team_label_by_run(rid) or rid
-            lines.append(f"  团队「{label}」({len(info['members'])} 人):")
+            lines.append(f"团队「{label}」({len(info['members'])} 人):")
             for m in info["members"]:
                 lines.append(_render_member(m))
-        lines.append("")
-        lines.append("⚠ 团队间沟通：你只能向本团队成员发送任务；如需联系其他团队，只通过各自 leader 传递团队间消息。")
+        if _is_member_view:
+            lines.append("")
+            lines.append("⚠ 团队间沟通：角色名和 * 仅投本团队；跨团队请指定 角色@窗口ID，建议经各自 leader 协调。")
 
     # P1③：pending 开窗回执（防模型把「团队 (1 人)」误判为全员就绪）
     try:
@@ -286,25 +271,29 @@ def _team_list_members(tool_ctx) -> ToolResult:
         pending_roles = []
     if pending_roles:
         lines.append("")
-        lines.append(f"开窗中成员: [{', '.join(pending_roles)}]（本轮结束后拉起，尚不在上方成员表内）")
+        lines.append(f"开窗中成员: [{', '.join(pending_roles)}]（成员登记后可派单）")
 
     return ToolResult(True, content="\n".join(lines))
 
 
-def _team_send_message(tool_ctx, to_agent, message: str) -> ToolResult:
+def _team_send_message(tool_ctx, to_agent, message: str, task_id: str = "") -> ToolResult:
     """向团队成员发送任务邮件（to_agent: str | list[str]；"*"/["*"]=全队群发）
 
     单目标路径行为不变（向后兼容）；群发走 team.manage.send_task_broadcast
-    （leader 门禁单点在本函数内），targets 原样透传（"*" 展开语义由
-    TeamManager 侧负责，工具层不先展开，保住「未登记 leader → skipped」语义）。
+    （任意成员/外部窗口可群发，发件人=调用窗口，不再限 leader），targets
+    原样透传（"*" 展开语义由 TeamManager 侧负责，工具层不先展开）。
 
     🛡️ M1（user 拍板放行+打标）：跨团队消息**不再硬拦截**，改为放行+打标——
     mail dict 写 from_run_id / to_run_id 字段，返回成功结果后追加「⚠ 跨团队
     消息已发送（run_a → run_b）」提示，由接收方/历史面板决定如何呈现。
 
-    🆕 非团队成员（外部发起）也可发送：发送方标识记为 "user"，任务照常投递
-    到成员邮箱并由成员 watcher 自动拉起执行；成员无法直接回复到外部窗口
-    （成员只能发团队内部），执行状态用 team_manage(action="list") 查看。
+    🆕 非团队成员（外部发起）也可发送：发送方标识记为 "user"。
+
+    🚪 外部消息统一经 leader（用户定案）：非成员窗口的任何消息不得直投内部
+    成员——单发成员自动改投 leader 邮箱（正文标注原目标），由 leader 转交；
+    单发 leader 本身直投（leader 即外部入口）；群发整体打包一封改投 leader。
+    团队未登记 leader 时回退直投并提示（避免死路）。团队内部成员间交流不受限；
+    成员无法直接回复到外部窗口，执行状态用 team_manage(action="list") 查看。
     """
     window_id = str(tool_ctx.get("team_window_id", "") or "")
     from_agent = str(tool_ctx.get("team_agent_name", "") or "")
@@ -329,20 +318,123 @@ def _team_send_message(tool_ctx, to_agent, message: str) -> ToolResult:
         is_member = bool(tm.is_team_member(window_id))
     except Exception:
         is_member = False
+    if task_id and not is_member:
+        return ToolResult(False, error="只有团队成员可以关联团队任务")
+    link = {"task_id": task_id} if task_id else {}
     if not is_member:
         from_agent = "user"
 
-    # ── 群发分支：list 或 "*"（leader 门禁；单目标行为完全不变）──
+    # ── 🚪 外部消息统一经 leader（用户定案）：非成员窗口的任何消息不得直投
+    # 内部成员——单发成员改投 leader 转交；单发 leader 本身直投（leader 即
+    # 外部入口）；群发整体打包一封改投 leader 分发。团队未登记 leader 时
+    # 回退直投并提示。团队内部成员间交流不受限。──
+    leader_wid = ""
+    if not is_member:
+        try:
+            leader_wid = str(tm.get_leader_window_id() or "")
+        except Exception:
+            leader_wid = ""
+    is_group = isinstance(to_agent, list) or to_agent == "*"
+    if not is_member:
+        members = tm.get_members()
+        if len({m.get("run_id", "") for m in members}) > 1:
+            # 外部窗口没有默认团队。显式解析目标，避免投给另一个团队的 leader。
+            ids = to_agent if isinstance(to_agent, list) else [to_agent]
+            target_runs = set()
+            resolved = []
+            for ident in ids:
+                matches = [m for m in members if ident in (m["agent_name"], f"{m['agent_name']}@{m['window_id']}")]
+                if not matches:
+                    return ToolResult(False, error="请用 team_manage(action=list) 查看目标团队，指定 角色@窗口ID。")
+                target_runs.update(m.get("run_id", "") for m in matches)
+                resolved.extend(f"{m['agent_name']}@{m['window_id']}" for m in matches)
+            if len(target_runs) != 1:
+                return ToolResult(False, error="请按团队分别派单，用 角色@窗口ID 指定收件人。")
+            team_members = [m for m in members if m.get("run_id", "") in target_runs]
+            if not any(m["window_id"] == leader_wid for m in team_members):
+                leader_wid = next((m["window_id"] for m in team_members if m["agent_name"] == "leader"), "")
+            to_agent = resolved if is_group else resolved[0]
+
+    if not is_member and leader_wid:
+        leader_agent = tm.get_member_agent_name(leader_wid) or "leader"
+        leader_ident = f"{leader_agent}@{leader_wid}"
+        text = str(message or "")
+
+        if is_group:
+            # 群发：整体改投 leader 一封，由 leader 分发
+            targets_desc = "全队(*)" if (to_agent == "*" or not to_agent) else ", ".join(str(t) for t in to_agent)
+            wrapped = f"【外部群发改投·请分发】\n原目标: {targets_desc}\n来自: 外部窗口(user)\n---\n{text}"
+            sender0 = _get_team_sender()
+            if sender0 is None:
+                return ToolResult(False, error="团队派单能力不可用（缺少 team.send 能力声明）")
+            mail_id0 = sender0.send_task(
+                from_window=window_id,
+                from_agent="user",
+                to_identifier=leader_ident,
+                task_description=wrapped,
+            )
+            if not mail_id0:
+                return ToolResult(False, error=f"改投 leader 失败（{leader_ident} 不在成员表）")
+            return ToolResult(
+                True,
+                content=(
+                    f"团队外消息须经 leader：群发已整体改投 leader「{leader_ident}」分发 (#{mail_id0})，"
+                    f"原目标: {targets_desc}。\n执行状态用 team_manage(action=\"list\") 查看。"
+                ),
+            )
+
+        # 单发：目标即 leader → 直投（落下方原路径）；目标为其他成员 → 改投
+        single = str(to_agent or "")
+        target_pre = None
+        try:
+            target_pre = tm.find_member(single)
+        except Exception:
+            target_pre = None
+        if (target_pre or {}).get("window_id", "") != leader_wid:
+            if target_pre is None:
+                members = tm.get_members()
+                available = ", ".join(f"{m['agent_name']}@{m['window_id']}" for m in members)
+                return ToolResult(False, error=f"未找到目标「{single}」。当前团队成员: {available}")
+            wrapped = (
+                f"【外部消息改投·请转交】\n"
+                f"原目标: {target_pre.get('agent_name', '?')}@{target_pre.get('window_id', '?')}\n"
+                f"来自: 外部窗口(user)\n---\n{text}"
+            )
+            sender0 = _get_team_sender()
+            if sender0 is None:
+                return ToolResult(False, error="团队派单能力不可用（缺少 team.send 能力声明）")
+            mail_id0 = sender0.send_task(
+                from_window=window_id,
+                from_agent="user",
+                to_identifier=leader_ident,
+                task_description=wrapped,
+            )
+            if not mail_id0:
+                return ToolResult(False, error=f"改投 leader 失败（{leader_ident} 不在成员表）")
+            return ToolResult(
+                True,
+                content=(
+                    f"团队外消息须经 leader：已改投 leader「{leader_ident}」转交 (#{mail_id0})，"
+                    f"原目标「{target_pre.get('agent_name', '?')}@{target_pre.get('window_id', '?')}」。"
+                    f"\n执行状态用 team_manage(action=\"list\") 查看。"
+                ),
+            )
+        # 目标即 leader → 直投原路径
+
+    # 团队未登记 leader 的外部消息提示（回退直投场景，正常路径为空串）
+    leader_fallback_notice = ""
+    if not is_member and not leader_wid:
+        leader_fallback_notice = "\n⚠ 团队未登记 leader：消息已直投目标成员（建议建团登记 leader，外部消息统一经 leader 转交）"
+
+    # ── 群发分支：list 或 "*"（任何成员/外部窗口可群发，发件人=调用窗口；
+    # 单目标行为完全不变）──
     if isinstance(to_agent, list) or to_agent == "*":
-        gate = _leader_gate(tm, window_id)
-        if gate is not None:
-            return gate
         mg = _get_team_manage()
         if mg is None:
             return ToolResult(False, error="团队管理能力不可用（缺少 team.manage 能力声明）")
         targets = [str(t) for t in to_agent] if isinstance(to_agent, list) else None
         text = str(message or "")
-        result = mg.send_task_broadcast(subject=text[:80], body=text, targets=targets)
+        result = mg.send_task_broadcast(subject=text[:80], body=text, targets=targets, from_window=window_id, **link)
         sent = result.get("sent", []) or []
         skipped = result.get("skipped", []) or []
         lines = [f"群发完成：成功 {len(sent)} 封，跳过 {len(skipped)} 个目标。"]
@@ -351,7 +443,8 @@ def _team_send_message(tool_ctx, to_agent, message: str) -> ToolResult:
             lines.append(f"  ✓ {s.get('identifier', '?')} (#{s.get('mail_id', '?')}){mark}")
         for ident, reason in skipped:
             lines.append(f"  ⊘ {ident}：{reason}")
-        return ToolResult(True, content="\n".join(lines))
+        report = "\n".join(lines) + leader_fallback_notice
+        return ToolResult(True, content=report) if sent else ToolResult(False, error=report)
 
     # ── 单目标原路径（保持不变）──
     to_agent = str(to_agent or "")
@@ -374,20 +467,15 @@ def _team_send_message(tool_ctx, to_agent, message: str) -> ToolResult:
     except Exception:
         pass  # 成员表不可用时保持 tool_ctx 原值
 
-    # 🛡️ M1（user 拍板放行+打标）：跨团队判定用于附加提示，不再拦截发件。
-    # 双方 run_id 均非空且不同 → 跨团队消息，追加「⚠ 跨团队消息已发送」提示。
-    from_run_id: str = ""
-    to_run_id: str = ""
-    cross_team_notice: str = ""
-    try:
-        from_run_id = tm.get_member_run_id(window_id) or ""
-        target_pre = tm.find_member(to_agent)
-        to_run_id = ((target_pre or {}).get("run_id") or "") if target_pre else ""
-        if from_run_id and to_run_id and from_run_id != to_run_id:
-            cross_team_notice = f"\n⚠ 跨团队消息已发送（{from_run_id} → {to_run_id}）：建议经双方 leader 协调任务边界"
-    except Exception:
-        # 跨团队判定失败不影响正常发件（兜底：仅放行不报）
-        pass
+    from_run_id = tm.get_member_run_id(window_id) if is_member else ""
+    target = tm.find_member(to_agent, run_id=from_run_id if is_member else None)
+    if target is None:
+        return ToolResult(False, error=f"未找到目标「{to_agent}」。请用 team_manage(action=list) 确认成员已就绪及窗口 ID。")
+    to_run_id = target.get("run_id", "")
+    target_label = f"{target['agent_name']}@{target['window_id']}"
+    cross_team_notice = ""
+    if from_run_id and to_run_id and from_run_id != to_run_id:
+        cross_team_notice = f"\n⚠ 跨团队消息已发送（{from_run_id} → {to_run_id}）：建议经双方 leader 协调任务边界"
 
     sender = _get_team_sender()
     if sender is None:
@@ -396,16 +484,13 @@ def _team_send_message(tool_ctx, to_agent, message: str) -> ToolResult:
     mail_id = sender.send_task(
         from_window=window_id,
         from_agent=from_agent,
-        to_identifier=to_agent,
+        to_identifier=target_label,
         task_description=message,
         from_run_id=from_run_id,
         to_run_id=to_run_id,
+        **link,
     )
     if mail_id:
-        target = tm.find_member(to_agent)
-        target_label = to_agent
-        if target:
-            target_label = f"{target['agent_name']}@{target['window_id']}"
         cap_hint = ""
         target_agent_name = (target or {}).get("agent_name", "")
         try:
@@ -419,7 +504,7 @@ def _team_send_message(tool_ctx, to_agent, message: str) -> ToolResult:
             external_notice = '\n⚠ 外部发起（你不在团队中）：成员无法直接回复到本窗口；执行状态用 team_manage(action="list") 查看。'
         return ToolResult(
             True,
-            content=f"任务邮件已发送给「{target_label}」(#{mail_id}){cap_hint}{cross_team_notice}{external_notice}",
+            content=f"任务邮件已发送给「{target_label}」(#{mail_id}){cap_hint}{cross_team_notice}{external_notice}{leader_fallback_notice}",
         )
     else:
         members = tm.get_members()
@@ -529,7 +614,7 @@ def _team_create(tool_ctx, team_name: str, team_role: str, members) -> ToolResul
             if _receipt.get("submitted"):
                 queued = int(_receipt.get("queued", 0))
                 pending_window = list(_receipt.get("pending_window") or [])
-                spawn_note = "\nleader 与成员窗口已开始实时创建（本轮对话期间拉起；当前窗口保持非团队成员）。"
+                spawn_note = "\n" + (_receipt.get("note") or "开窗请求已提交，请用 list 确认目标已登记后派单。")
             else:
                 spawn_note = f'\n⚠ note: "团队已建，窗口未拉起（{_receipt.get("error", "开窗请求被拒")}），稍后可用 action=add 重试"'
         else:
@@ -555,22 +640,85 @@ def _team_create(tool_ctx, team_name: str, team_role: str, members) -> ToolResul
         ),
     )
 
-def _team_leave(tool_ctx) -> ToolResult:
-    """调用者退出当前团队（数据层直接改；无 leader 判定）"""
+def _resolve_target_run(tm, team_name: str):
+    """按团队名（team_label）定位目标团队的 run_id（多团队并存寻址）。
+
+    add/remove/leave 写 team_name 时把对外展示名翻译成内部 run_id。
+    匹配顺序：先扫各 run 的成员归属 label，再扫 run 模板槽 name
+    （覆盖刚 create、尚无成员的团队），最后回退顶层 template.name
+    （老单团队）。未命中返回 ("", "")。
+    """
+    want = str(team_name or "").strip()
+    if not want:
+        return "", ""
+    getter_ids = getattr(tm, "get_team_run_ids", None)
+    if callable(getter_ids):
+        try:
+            for rid in getter_ids() or []:
+                label = ""
+                getter = getattr(tm, "get_team_label_by_run", None)
+                if callable(getter):
+                    got = str(getter(rid) or "").strip()
+                    # 反查回退返回 run_id 本身时视为无归属 label
+                    if got and got != rid:
+                        label = got
+                if not label:
+                    slot_getter = getattr(tm, "get_template_for_run_id", None)
+                    if callable(slot_getter):
+                        slot = slot_getter(rid)
+                        if isinstance(slot, dict):
+                            label = str(slot.get("name") or "").strip()
+                if label == want:
+                    return rid, want
+        except Exception:
+            pass
+    try:
+        if str(tm.get_team_label() or "").strip() == want:
+            return tm.get_team_run_id(), want
+    except Exception:
+        pass
+    return "", ""
+
+def _team_leave(tool_ctx, team_name: str = "") -> ToolResult:
+    """调用者退出团队（数据层直接改；无 leader 判定）
+
+    目标团队：team_name 缺省=本团队（须已入队，非成员直接报错）；
+    写 team_name=退出指定团队（校验归属，防写错团队名误退别队）。
+    """
     window_id = tool_ctx.get("team_window_id", "")
-    if not window_id:
-        return ToolResult(False, error="当前不在团队上下文中，无需退出")
 
     tm = _get_team_manager()
     mg = _get_team_manage()
     if mg is None:
         return ToolResult(False, error="团队管理能力不可用（缺少 team.manage 能力声明）")
 
+    target_team = str(team_name or "").strip()
     was_leader = False
-    try:
-        was_leader = tm.get_leader_window_id() == window_id
-    except Exception:
-        pass
+    if window_id:
+        try:
+            was_leader = tm.get_leader_window_id() == window_id
+        except Exception:
+            pass
+
+    if target_team:
+        if not window_id:
+            return ToolResult(False, error="leave 退出的是调用者所在团队：当前窗口无团队上下文，无从退出")
+        # 归属校验：调用者须确实属于指定团队
+        try:
+            my_rid = tm.get_member_run_id(window_id)
+            my_label = (tm.get_team_label_by_run(my_rid) if my_rid else "") or tm.get_team_label()
+        except Exception:
+            my_label = ""
+        if str(my_label or "").strip() != target_team:
+            return ToolResult(False, error=f"你不在团队「{target_team}」中，无法退出该团队")
+    else:
+        if not window_id:
+            return ToolResult(False, error="当前不在团队上下文中，无需退出")
+        try:
+            if not tm.is_team_member(window_id):
+                return ToolResult(False, error="调用者不在团队成员表中，无需退出")
+        except Exception:
+            pass  # 成员表不可用时保持旧行为（leave_team 幂等）
 
     mg.leave_team(window_id)
 
@@ -670,16 +818,16 @@ def _team_pending_window_snapshot(window_id: str) -> list:
     except Exception:
         return []
 
-def _team_add_member(tool_ctx, agent_name: str, role: str) -> ToolResult:
+def _team_add_member(tool_ctx, agent_name: str, role: str, team_name: str = "") -> ToolResult:
     """拉人入队（入队开窗请求语义；成员可拉人，无 leader 限制）
 
     - 不自己 join_team（新成员的 members 写入由开窗路径前置完成，防孤儿记录）
-    - 校验角色存在（P0①）→ 校验调用者已入队 → 调 team.spawn 能力入队开窗
+    - 校验角色存在（P0①）→ 解析目标团队 → 调 team.spawn 能力入队开窗
+    - 目标团队：team_name 缺省=本团队（须已入队，非成员报错）；写 team_name=
+      指定团队（非成员也能拉，主窗口管理指定团队由此支持）
     - team.spawn 未注册（本轮）→ 结构化「能力未就绪」，不写 members/槽位
     """
     window_id = tool_ctx.get("team_window_id", "")
-    if not window_id:
-        return ToolResult(False, error="当前不在团队上下文中，请先执行 /team --join=<agent> 加入团队")
     agent_name = str(agent_name or "").strip()
     if not agent_name:
         return ToolResult(False, error="agent_name 不能为空")
@@ -691,12 +839,31 @@ def _team_add_member(tool_ctx, agent_name: str, role: str) -> ToolResult:
     if invalid is not None:
         return invalid
 
-    # 调用者必须已入队（成员表核查）
-    try:
-        if not tm.is_team_member(window_id):
-            return ToolResult(False, error="调用者不在团队成员表中，请先 team_manage(action=create) 建团或 /team --join 入队")
-    except Exception:
-        return ToolResult(False, error="成员表不可用，无法校验调用者身份")
+    # 目标团队解析：缺省=本团队（成员专属）；写 team_name=指定团队（非成员可拉）
+    target_team = str(team_name or "").strip()
+    if target_team:
+        run_id, team_label = _resolve_target_run(tm, target_team)
+        if not team_label:
+            return ToolResult(
+                False,
+                error=f'团队「{target_team}」不存在：用 team_manage(action="list") 查看现存团队，或确认团队名拼写',
+            )
+    else:
+        if not window_id:
+            return ToolResult(False, error="非团队成员调用 add 必须写 team_name（目标团队名）；不写则仅团队成员可向本团队拉人")
+        # 调用者必须已入队（成员表核查）
+        try:
+            if not tm.is_team_member(window_id):
+                return ToolResult(False, error="调用者不在团队成员表中：非成员拉人必须写 team_name（目标团队名）；成员缺省操作本团队")
+        except Exception:
+            return ToolResult(False, error="成员表不可用，无法校验调用者身份")
+        run_id = ""
+        team_label = ""
+        try:
+            run_id = tm.get_member_run_id(window_id) or tm.get_team_run_id()
+            team_label = (tm.get_team_label_by_run(run_id) if run_id else "") or tm.get_team_label()
+        except Exception:
+            pass
 
     # team.spawn 能力（#10 注册；本轮未注册 → 结构化未就绪，不产生假成功）
     try:
@@ -726,17 +893,15 @@ def _team_add_member(tool_ctx, agent_name: str, role: str) -> ToolResult:
             error='{"submitted": false, "error": "team.spawn 返回形态异常（预期 dict.spawn_members），成员未加入"}',
         )
 
-    run_id = ""
-    team_label = ""
     try:
-        run_id = tm.get_member_run_id(window_id) or tm.get_team_run_id()
-        team_label = (tm.get_team_label_by_run(run_id) if run_id else "") or tm.get_team_label()
-    except Exception:
-        pass
-
-    try:
+        # keep_current_active=True：拉人入队同样不抢当前焦点 tab——成员窗口在
+        # 后台拉起，调用方（leader 或其他成员）视角停在原会话。与 create 路径
+        # 对齐（原先默认 False 会切到新成员 tab）。
         receipt = facade["spawn_members"](
-            [{"agent_name": agent_name, "description": str(role or "").strip()}], run_id, team_label
+            [{"agent_name": agent_name, "description": str(role or "").strip()}],
+            run_id,
+            team_label,
+            keep_current_active=True,
         )
     except TypeError as e:
         # 只兜 provider 签名漂移；形态错误已在上方 isinstance 拦截并明示
@@ -752,38 +917,61 @@ def _team_add_member(tool_ctx, agent_name: str, role: str) -> ToolResult:
         return ToolResult(False, error=f'{{"submitted": false, "error": "{err}"}}')
 
     # P0②：状态回执（pending_window 由 provider 从 action_queue.peek 现算）
-    receipt["note"] = receipt.get("note") or "窗口正在实时创建（本轮对话期间拉起），下一轮用 team_manage(action=list) 验证。"
+    receipt["note"] = receipt.get("note") or "开窗请求已提交。请用 team_manage(action=list) 确认成员已登记后派单。"
+    team_note = f" → 团队「{team_label}」" if str(team_label or "").strip() else ""
     lines = [
-        f"开窗请求已提交：{agent_name}" + (f"（{role}）" if str(role or "").strip() else ""),
+        f"开窗请求已提交：{agent_name}{team_note}" + (f"（{role}）" if str(role or "").strip() else ""),
         f"回执: {json.dumps(receipt, ensure_ascii=False)}",
     ]
     return ToolResult(True, content="\n".join(lines))
 
-def _team_remove_member(tool_ctx, agent_name: str) -> ToolResult:
-    """按 agent_name 移除成员（leader 门禁；多同名全移并在返回里说明）"""
+def _team_remove_member(tool_ctx, agent_name: str, team_name: str = "") -> ToolResult:
+    """按 agent_name 移除成员（任意成员可调；多同名全移并在返回里说明）
+
+    目标团队：team_name 缺省=本团队（须已入队，非成员报错）；写 team_name=
+    限定指定团队内移除（非成员也可调，同名只删目标团队内的窗口）。
+    """
     window_id = tool_ctx.get("team_window_id", "")
-    if not window_id:
-        return ToolResult(False, error="当前不在团队上下文中，请先执行 /team --join=<agent> 加入团队")
     agent_name = str(agent_name or "").strip()
     if not agent_name:
         return ToolResult(False, error="agent_name 不能为空")
 
     tm = _get_team_manager()
-    gate = _leader_gate(tm, window_id)
-    if gate is not None:
-        return gate
     mg = _get_team_manage()
     if mg is None:
         return ToolResult(False, error="团队管理能力不可用（缺少 team.manage 能力声明）")
 
-    # 防呆：不能移除自己（退出用 team_manage(action=leave)）
-    try:
-        if tm.get_member_agent_name(window_id) == agent_name:
+    target_team = str(team_name or "").strip()
+    if target_team:
+        # 限定目标团队：按 label 定位 run，只移除该 run 内的同名成员窗口
+        run_id, team_label = _resolve_target_run(tm, target_team)
+        if not team_label:
+            return ToolResult(
+                False,
+                error=f'团队「{target_team}」不存在：用 team_manage(action="list") 查看现存团队',
+            )
+        members = tm.get_members(run_id=run_id)
+        targets = [m.get("window_id", "") for m in members if m.get("agent_name") == agent_name]
+        targets = [t for t in targets if t]
+        if not targets:
+            return ToolResult(False, error=f'团队「{team_label}」中未找到名为「{agent_name}」的成员')
+        if window_id and window_id in targets:
             return ToolResult(False, error="不能移除自己；如需退出请用 team_manage(action=leave)")
-    except Exception:
-        pass
-
-    removed = mg.remove_member(agent_name=agent_name)
+        removed: list = []
+        for wid in targets:
+            removed.extend(mg.remove_member(window_id=wid))
+    else:
+        if not window_id:
+            return ToolResult(False, error="非团队成员调用 remove 必须写 team_name（目标团队名）；不写则仅团队成员可移除本团队成员")
+        # 防呆：不能移除自己（退出用 team_manage(action=leave)）
+        try:
+            if tm.get_member_agent_name(window_id) == agent_name:
+                return ToolResult(False, error="不能移除自己；如需退出请用 team_manage(action=leave)")
+            if not tm.is_team_member(window_id):
+                return ToolResult(False, error="调用者不在团队成员表中：非成员移除成员必须写 team_name（目标团队名）；成员缺省操作本团队")
+        except Exception:
+            pass
+        removed = mg.remove_member(agent_name=agent_name)
     if not removed:
         return ToolResult(False, error=f"未找到名为「{agent_name}」的团队成员")
 
@@ -806,7 +994,9 @@ def _team_remove_member(tool_ctx, agent_name: str) -> ToolResult:
         lines.append("被移除窗口的标签页已自动关闭。")
     try:
         new_leader = str(tm.get_leader_window_id() or "")
-        if new_leader and new_leader != window_id:
+        # 顶层 leader_window_id 无 run 维度，多团队并存时可能指向别队 leader；
+        # team_name 分支（跨团队管理）跳过该提示，避免误导。
+        if not target_team and new_leader and new_leader != window_id:
             lines.append(f"leader 已自动接任: {tm.get_member_agent_name(new_leader) or '?'}@{new_leader}")
     except Exception:
         pass
@@ -821,16 +1011,17 @@ _TEAM_SEND_SCHEMA = {
     "type": "function",
     "function": {
         "name": "team_send_message",
-        "description": "向团队智能体发任务邮件(成员与非成员均可发；对方串行执行并自动开始)。非成员发送标识为 user；成员无法回复外部窗口，状态用 team_manage(action=list) 查。群发仅 leader。",
+        "description": "向团队智能体发任务邮件(成员与非成员均可；对方串行执行并自动开始)。非成员发送标识为 user；团队外消息一律经 leader：非成员发给成员自动改投 leader 转交(发给 leader 直投)，群发整体改投。成员无法回复外部窗口，状态用 team_manage(action=list) 查。",
         "parameters": {
             "type": "object",
             "properties": {
                 "to_agent": {
                     "type": ["string", "array"],
                     "items": {"type": "string"},
-                    "description": "目标成员。单个成员名为私聊(任何成员可用)；数组/ [\"*\"] 为群发(仅 leader，* 跳过自己)。单个支持 agent_name 或 agent_name@window_id，用 team_manage(list) 查",
+                    "description": "目标成员。单个=私聊(非成员发出自动经 leader 转交)；数组或 [\"*\"]=群发(* 仅本团队并跳过自己，跨团队写 角色@窗口ID；非成员群发改投目标团队 leader)。支持 agent_name 或 agent_name@window_id，用 team_manage(list) 查",
                 },
                 "message": {"type": "string", "description": "消息内容"},
+                "task_id": {"type": "string", "description": "可选，关联本团队已有任务编号。普通沟通省略。"},
             },
             "required": ["to_agent", "message"],
         },
@@ -843,12 +1034,12 @@ _TEAM_MANAGE_SCHEMA = {
     "function": {
         "name": "team_manage",
         "description": (
-            "团队管理统一入口(action 分发)。"
-            "list=查成员(任何窗口可用，非成员也可只读，返回 agent_name@window_id)；"
-            "create=创建团队(任何窗口可用，team_name/team_role 必填，members 可选)，leader 与成员全新建窗口、当前窗口不切标签页；create 后即可用 team_send_message 派任务，成员自动执行；"
-            "add=拉成员入队(提交开窗请求，本轮结束后开窗；须已在团队中，成员可调用；agent_name/role 必填，下一轮用 list 验证)；"
-            "remove=移出成员(仅 leader，agent_name 必填，同名全移除，不能移除自己)；"
-            "leave=退出(须已在团队中，leader 退出自动移交)。"
+            "团队管理(action 分发)。"
+            "list=查成员(任何窗口可只读，返回 agent_name@window_id)；"
+            "create=建团队(team_name/team_role 必填，members 可选；leader 与成员全新建窗口，当前窗口不切标签)；"
+            "add=拉成员入队(异步开窗；默认本团队，非成员须写 team_name；agent_name/role 必填；queued/pending_window=已提交)；"
+            "remove=移出成员(agent_name 必填，同名全移除，不能移自己；非成员须写 team_name)；"
+            "leave=退出(leader 退出自动移交；指定团队须写 team_name)。用 list 确认登记后再派单。"
         ),
         "parameters": {
             "type": "object",
@@ -858,22 +1049,22 @@ _TEAM_MANAGE_SCHEMA = {
                     "enum": ["list", "create", "add", "remove", "leave"],
                     "description": "操作类型",
                 },
-                "team_name": {"type": "string", "description": "action=create 必填：团队名（对外展示标签）"},
-                "team_role": {"type": "string", "description": "action=create 必填：团队定位（一句话职责与目标）"},
+                "team_name": {"type": "string", "description": "create 必填：团队名(对外展示)。add/remove/leave 可选：目标团队名(非成员必写)"},
+                "team_role": {"type": "string", "description": "create 必填：团队定位(一句话职责与目标)"},
                 "members": {
                     "type": "array",
                     "description": "action=create 可选：初始成员角色清单 [{agent_name, description}]",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "agent_name": {"type": "string", "description": "角色名（系统中存在的子智能体名）"},
+                            "agent_name": {"type": "string", "description": "角色名（系统中存在的子代理名）"},
                             "description": {"type": "string", "description": "该角色在团队中的职责描述"},
                         },
                         "required": ["agent_name"],
                     },
                 },
-                "agent_name": {"type": "string", "description": "action=add/remove 必填：角色名（系统中存在的子智能体名）"},
-                "role": {"type": "string", "description": "action=add 必填：该成员在本次任务中的具体分工，会用于权限推导与上下文注入"},
+                "agent_name": {"type": "string", "description": "action=add/remove 必填：角色名（系统中存在的子代理名）"},
+                "role": {"type": "string", "description": "action=add 必填：本次分工，用于权限推导与上下文注入"},
             },
             "required": ["action"],
         },
@@ -887,7 +1078,10 @@ _TEAM_MANAGE_SCHEMA = {
 
 
 def _team_send_impl(tool_ctx, **kwargs):
-    return _team_send_message(tool_ctx, kwargs.get("to_agent", ""), kwargs.get("message", ""))
+    try:
+        return _team_send_message(tool_ctx, kwargs.get("to_agent", ""), kwargs.get("message", ""), kwargs.get("task_id", ""))
+    except ValueError as exc:
+        return ToolResult(False, error=str(exc))
 
 
 def _team_manage_list(tool_ctx):
@@ -925,18 +1119,73 @@ def _team_manage_impl(tool_ctx, **kwargs):
     if action == "create":
         return _team_create(tool_ctx, kwargs.get("team_name", ""), kwargs.get("team_role", ""), kwargs.get("members"))
     if action == "add":
-        return _team_add_member(tool_ctx, kwargs.get("agent_name", ""), kwargs.get("role", ""))
+        return _team_add_member(tool_ctx, kwargs.get("agent_name", ""), kwargs.get("role", ""), kwargs.get("team_name", ""))
     if action == "remove":
-        return _team_remove_member(tool_ctx, kwargs.get("agent_name", ""))
+        return _team_remove_member(tool_ctx, kwargs.get("agent_name", ""), kwargs.get("team_name", ""))
     if action == "leave":
-        return _team_leave(tool_ctx)
+        return _team_leave(tool_ctx, kwargs.get("team_name", ""))
     return ToolResult(False, error=f'未知 action: {action!r}。可用: list / create / add / remove / leave')
 
 
+def _team_task_impl(tool_ctx, action="", task_id=None, title=None, assignee=None, status=None, progress=None):
+    wid = _resolve_window_id(tool_ctx)
+    try:
+        if action == "list":
+            data = _get_team_manager().get_team_tasks(wid)["items"]
+        elif action in ("create", "update", "claim", "delete"):
+            data = _get_team_manage().save_team_task(
+                wid, action=action, task_id=task_id, title=title, assignee=assignee, status=status, progress=progress
+            )
+        else:
+            raise ValueError("action 应为 list / create / update / claim / delete")
+    except (ValueError, OSError) as exc:
+        return ToolResult(False, error=str(exc))
+    return ToolResult(True, content=json.dumps(data, ensure_ascii=False))
+
+
 def register(registry):
+    registry.register(
+        "team_task",
+        {
+            "type": "function",
+            "function": {
+                "name": "team_task",
+                "description": "维护全队共享任务清单。创建或改派给他人会自动通知。空闲成员用 claim 认领；用 update 报进度。改派会通知原负责人并记录 assignment_history。完成回执 outcome=completed 表示本次完成；already_completed 表示此前已完成，按 completed_by 和 completed_at 汇报。completed 锁定任务，delete 按编号清理。",
+                "parameters": {
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": {"type": "string", "enum": ["list", "create", "update", "claim", "delete"]},
+                        "task_id": {
+                            "type": "string",
+                            "description": "update / claim / delete 必填，如 T-001。claim 由认领人自己调用",
+                        },
+                        "title": {"type": "string", "description": "创建必填，更新时可改名"},
+                        "assignee": {"type": "string", "description": "本团队角色或 角色@窗口ID，空字符串为待认领"},
+                        "status": {"type": "string", "enum": ["pending", "in_progress", "blocked", "completed"]},
+                        "progress": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 100,
+                            "description": "实际进度百分比。显式提交 completed 自动记 100%",
+                        },
+                    },
+                },
+            },
+        },
+        impl=_team_task_impl,
+        danger="safe",
+        icon="todo",
+        cn_name="团队任务清单",
+        group=GROUP_TEAM,
+        description="查看、创建或更新全队共享的任务",
+        metadata={"ordered_calls": True},
+        team_only=True,
+    )
+
     # team_manage：team_only=False —— 非团队窗口（主窗口）可 action=create/list
     # 发起「一句话组队」，否则会被 agent.py 的 team_only schema 过滤拦在第一步；
-    # 权限按 action 在 impl 内分层（add 须成员、remove 须 leader、leave 须成员）
+    # 权限按 action 在 impl 内分层（add 须成员、remove 须成员、leave 须成员）
     registry.register(
         "team_manage",
         _TEAM_MANAGE_SCHEMA,
@@ -958,5 +1207,5 @@ def register(registry):
         icon="邮件-发送",
         cn_name="发送邮件",
         group=GROUP_TEAM,
-        description="向团队成员发送任务（非成员也可发送；数组/[\"*\"] 群发仅 leader）",
+        description="向团队成员发送任务（非成员也可发送，外部消息自动经 leader 转交；数组/[\"*\"] 群发）",
     )

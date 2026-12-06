@@ -16,6 +16,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.plugins.capabilities.providers import model_meta, net_sync, process_core
+from app.plugins.capabilities.providers._shared_policy import tool_policy_api as _tool_policy_api
 
 
 def register(registry) -> None:
@@ -90,6 +91,25 @@ def register(registry) -> None:
         if real is None:
             return lambda query: None
         from app.plugins.capabilities.providers.ui_core import _model_config_for as _impl
+
+        return _impl(real)
+
+    def _model_complete(host: Any):
+        """tool 面的 model.complete：委托 ui_core 实现。
+
+        ToolExecutor 自身没窗口的模型配置与后端会话，取不到窗口时返回恒空实现
+        （后台工具无窗口是正常态，非错误）。
+        """
+        real = None
+        try:
+            from app.plugins.capabilities.resolve import active_main_widget
+
+            real = active_main_widget()
+        except Exception:  # noqa: BLE001 - 无窗口场景退化为空实现
+            real = None
+        if real is None:
+            return lambda *args, **kwargs: ""
+        from app.plugins.capabilities.providers.ui_core import _model_complete as _impl
 
         return _impl(real)
 
@@ -181,12 +201,13 @@ def register(registry) -> None:
             agent_perms = agent.permission if agent else {}
             denied = {name for name, val in agent_perms.items() if val in ("deny", False)}
             try:
-                from app.tools import get_builtin_tools_schema
+                from app.tools import compact_tool_schemas, get_builtin_tools_schema
 
                 all_tools = get_builtin_tools_schema(agent_manager=am, builtin_tools=_builtin(host))
             except Exception:
                 return []
-            return [t for t in all_tools if t.get("function", {}).get("name", "") not in denied]
+            allowed = [t for t in all_tools if t.get("function", {}).get("name", "") not in denied]
+            return compact_tool_schemas(allowed)
 
         return schema
 
@@ -251,7 +272,9 @@ def register(registry) -> None:
         工具 impl 跑在 worker 线程，直接停流会杀掉自己所在的 worker，
         所以只入队，由 main_widget 在本轮结束时 drain。
         window_id 从 backend 精确取，拿不到一律拒绝入队（防多窗口串窗）。
-        send 支持三模式（queue/skip/hook），见 ui_core._send_with_mode。
+        send 支持三模式（queue/skip/hook），见 ui_core._send_with_mode；另支持
+        显式 window_id 定向——hook 无 ctx、host 是活跃窗口，不指定就会把消息
+        发进用户正看着的窗口。
         """
         from app.core.conversation.action_queue import get_action_queue
 
@@ -262,17 +285,34 @@ def register(registry) -> None:
         def interrupt() -> bool:
             return queue.enqueue(wid, "interrupt", {})
 
-        def new_session() -> bool:
-            return queue.enqueue(wid, "new", {})
+        def new_session(title: str = "") -> bool:
+            """新建会话；title 非空时新会话直接用它作标题（交接沿用源会话主题）"""
+            return queue.enqueue(wid, "new", {"title": str(title or "").strip()})
 
-        def send(text: str, *, ephemeral: bool = False, mode: str = "queue", hook_event: str = "SessionSend") -> bool:
+        def send(
+            text: str,
+            *,
+            ephemeral: bool = False,
+            mode: str = "queue",
+            hook_event: str = "SessionSend",
+            window_id: str = "",
+        ) -> bool:
             # 三模式复用 ui_core 同实现（先例：_ui_artifacts_show 跨 provider 复用）
-            from app.plugins.capabilities.providers.ui_core import _send_with_mode
+            # window_id 定向：hook 无 ctx、host 常是活跃窗口，不给定向就会把消息
+            # 发进用户正看着的窗口（多窗口交接实测：A 窗口超阈值，B 窗口开始写交接）。
+            from app.plugins.capabilities.providers.ui_core import _resolve_window_by_id, _send_with_mode
+
+            target_wid = str(window_id or "").strip() or wid
+            target_backend = backend
+            if target_wid != wid or (backend is None and str(mode).strip().lower() in ("hook", "skip")):
+                # 定时器仅提供 window_id；按目标窗口的引擎状态决定是否开新轮。
+                target_win = _resolve_window_by_id(target_wid)
+                target_backend = getattr(target_win, "backend", None) if target_win is not None else None
 
             return _send_with_mode(
-                backend,
+                target_backend,
                 queue,
-                wid,
+                target_wid,
                 text,
                 ephemeral=ephemeral,
                 mode=mode,
@@ -310,11 +350,58 @@ def register(registry) -> None:
 
         return get_app_data_dir()
 
+    def _secret_read(host: Any, ctx: Any):
+        """tool 面凭据读取：与 ui 面同一实现（不依赖窗口）。"""
+        from app.plugins.capabilities.providers.ui_core import _secret_read as _impl
+
+        return _impl(host, ctx)
+
+    def _secret_write(host: Any, ctx: Any):
+        from app.plugins.capabilities.providers.ui_core import _secret_write as _impl
+
+        return _impl(host, ctx)
+
+    def _net_http(host: Any, ctx: Any):
+        from app.plugins.capabilities.providers.ui_core import _net_http as _impl
+
+        return _impl(host, ctx)
+
+    def _task_background(host: Any, ctx: Any):
+        from app.plugins.capabilities.providers.ui_core import _task_background as _impl
+
+        return _impl(host, ctx)
+
+    def _tool_register(host: Any, ctx: Any):
+        from app.plugins.capabilities.providers.ui_core import _tool_register as _impl
+
+        return _impl(host, ctx)
+
+    def _tool_unregister(host: Any, ctx: Any):
+        from app.plugins.capabilities.providers.ui_core import _tool_unregister as _impl
+
+        return _impl(host, ctx)
+
+    def _plugin_deps(host: Any, ctx: Any):
+        from app.plugins.capabilities.providers.ui_core import _plugin_deps as _impl
+
+        return _impl(host, ctx)
+
+    def _plugin_config_read(host: Any, ctx: Any):
+        """tool 面读配置：工具执行时要拿插件自己的 key（system-web 典型）。"""
+        from app.plugins.capabilities.providers.ui_core import _plugin_config_read as _impl
+
+        return _impl(host, ctx)
+
     def _plugin_log(host: Any, ctx: Any):
-        """带 plugin=<name> 前缀的 logger（与 ui_core 同实现）。"""
+        """插件专属 logger：name 恒为 ``plugin.<插件名>``（与 ui_core 同实现）。
+
+        记录名带 ``plugin.`` 前缀 → 路由进 plugins.log，不再混入 all.log。
+        诊断信息用 ``.info()``：打包版 sink 级别是 INFO，``.debug()`` 会被过滤。
+        """
         from loguru import logger
 
-        return logger.bind(plugin=ctx.plugin or "(builtin)")
+        name = ctx.plugin or "(builtin)"
+        return logger.bind(plugin=name).patch(lambda r: r.update(name=f"plugin.{name}"))
 
     def _tool_execute(host: Any):
         """工具执行入口（与 ui_core 同口径：backend.tool_executor）。
@@ -417,7 +504,7 @@ def register(registry) -> None:
                     "submitted": True,
                     "queued": len(names),
                     "pending_window": list(names),
-                    "note": "窗口正在实时创建（本轮对话期间拉起）",
+                    "note": "窗口正在实时创建，请用 team_manage(action=list) 确认目标已登记后派单",
                 }
             queue = get_action_queue()
             ok = queue.enqueue(target, "team_spawn", payload)
@@ -432,7 +519,7 @@ def register(registry) -> None:
                 "submitted": True,
                 "queued": len(names),
                 "pending_window": [a for sub in pending for a in sub],
-                "note": "成员窗口在本轮对话结束后拉起；下一轮用 team_manage(action=list) 验证",
+                "note": "成员窗口在本轮对话结束后拉起。请在下一轮用 team_manage(action=list) 确认目标已登记后派单",
             }
 
         def ensure_leader_watch(window_id: str = "", run_id: str = "", team_label: str = "", team_name: str = ""):
@@ -498,32 +585,6 @@ def register(registry) -> None:
             "clear_caller_context": clear_caller_context,
         }
 
-    def _tool_policy_api():
-        """工具权限策略只读面（与 ui_core 同构）。"""
-
-        def api() -> dict:
-            from app.core.tools.tool_permission_controller import resolve_tool_off_policy
-            from app.utils.config import Settings
-
-            def off_policy(name: str) -> str:
-                s = Settings.get_instance()
-                toggles = dict(s.tool_toggles.value or {})
-                if toggles.get(name, True) is not False:
-                    return "allow"
-                policies = dict(s.tool_permission_policy.value or {})
-                behavior = s.tool_off_behavior.value or "deny"
-                try:
-                    return str(resolve_tool_off_policy(name, None, policies, behavior) or "")
-                except Exception:
-                    return ""
-
-            def toggles() -> dict:
-                return dict(Settings.get_instance().tool_toggles.value or {})
-
-            return {"off_policy": off_policy, "toggles": toggles}
-
-        return api
-
     def _tool_read(host: Any):
         """工具注册表只读面（与 ui_core 的同名能力语义一致）。"""
 
@@ -568,6 +629,7 @@ def register(registry) -> None:
     registry.register("model.schema", _model_schema, surface="tool", owner="core:tool")
     registry.register("model.config", _model_config, surface="tool", owner="core:tool")
     registry.register("model.config_for", _model_config_for, surface="tool", owner="core:tool")
+    registry.register("model.complete", _model_complete, surface="tool", owner="core:tool")
     registry.register("agent.read", _agent_read, surface="tool", owner="core:tool")
     registry.register(
         "agent.read", _agent_prompt, surface="tool", owner="core:tool", legacy_key="get_agent_prompt"
@@ -579,11 +641,19 @@ def register(registry) -> None:
     registry.register("session.send", _session_send, surface="tool", owner="core:tool")
     registry.register("workdir.read", _workdir_read, surface="tool", owner="core:tool")
     registry.register("storage.data_dir", _storage_data_dir, surface="tool", owner="core:tool")
+    registry.register("secret.read", _secret_read, surface="tool", owner="core:tool")
+    registry.register("secret.write", _secret_write, surface="tool", owner="core:tool")
+    registry.register("net.http", _net_http, surface="tool", owner="core:tool")
+    registry.register("task.background", _task_background, surface="tool", owner="core:tool")
     registry.register("storage.db", _storage_db, surface="tool", owner="core:tool")
     registry.register("tool.execute", _tool_execute, surface="tool", owner="core:tool")
     registry.register("provider.list", model_meta.provider_list, surface="tool", owner="core:tool")
     registry.register("model.enumerate", model_meta.model_enumerate, surface="tool", owner="core:tool")
     registry.register("tool.read", _tool_read, surface="tool", owner="core:tool")
+    registry.register("tool.register", _tool_register, surface="tool", owner="core:tool")
+    registry.register("tool.unregister", _tool_unregister, surface="tool", owner="core:tool")
+    registry.register("plugin.deps", _plugin_deps, surface="tool", owner="core:tool")
+    registry.register("plugin.config.read", _plugin_config_read, surface="tool", owner="core:tool")
     registry.register("tool.inject", _tool_inject, surface="tool", owner="core:tool")
     registry.register("team.read", _team_read, surface="tool", owner="core:tool")
     registry.register("team.send", _team_send, surface="tool", owner="core:tool")
@@ -595,5 +665,6 @@ def register(registry) -> None:
     registry.register("net.upload", _gitee, surface="tool", owner="core:tool")
     registry.register("net.download", net_sync.net_download, surface="tool", owner="core:net")
     registry.register("subagent.run", _subagent, surface="tool", owner="core:tool")
+    registry.register("process.policy", process_core.process_policy, surface="tool", owner="core:tool")
     registry.register("process.start", process_core.process_start, surface="tool", owner="core:tool")
     registry.register("ui.artifacts.show", _artifacts_show, surface="tool", owner="core:tool")

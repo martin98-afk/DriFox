@@ -134,7 +134,7 @@ CASES = [
 
 
 def main() -> None:
-    app = QApplication(sys.argv)
+    app = QApplication([*sys.argv, "-platform", "offscreen"])
 
     from PySide6.QtWebEngineWidgets import QWebEngineView
 

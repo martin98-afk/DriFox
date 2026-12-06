@@ -93,6 +93,14 @@ def test_withdraw_interject_no_match_keeps_queue():
     assert [m.get("_interject_text") for m in _drain(q)] == ["还留在队列"]
 
 
+def test_withdraw_interject_identifies_older_duplicate():
+    q = queue.Queue()
+    q.put(_interject("继续", _turn_id="first"))
+    q.put(_interject("继续", _turn_id="second"))
+    assert _make_backend(q).withdraw_interject("继续", turn_id="first") == 1
+    assert [item["_turn_id"] for item in _drain(q)] == ["second"]
+
+
 def test_withdraw_interject_takes_latest_duplicate():
     """同文本多条插话：倒序取最近入队的一条（与幽灵卡倒序定位口径一致）"""
     q = queue.Queue()

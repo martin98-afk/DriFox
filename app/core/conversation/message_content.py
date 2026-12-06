@@ -2,6 +2,7 @@
 import collections
 import re
 import threading
+import weakref
 from typing import Any, Dict, List, Optional
 
 import orjson as json
@@ -45,6 +46,41 @@ _MAX_CONSOLIDATE_ENTRIES = 4
 _TAIL_CHECK_W = 16  # 尾部校验窗口：检测流式收尾对末尾消息的原地补写
 _consolidate_cache_local = threading.local()
 
+# ── TLS 投影失效登记表 ──────────────────────────────────────
+# _consolidate_cache_local 是 threading.local：主线程（如 ChatSession.release_messages
+# / messages.setter）无法直清 worker 线程 TLS 里的旧投影。被释放/替换的列表其缓存
+# key（id(list), …）永不再被查询 → 登记失效 id，各线程在下次 consolidate 入口
+# 无条件按登记 id 剔除**自己 TLS** 里命中条目（与传入列表无关：真实序列传入的
+# 是重载后的新列表，id 已不同）。登记不随单线程消费删除（worker A 清掉后
+# worker B 的同 id 条目仍需清），容量封顶 _PENDING_INVALIDATE_MAX 防无限增长；
+# 超限时 set.pop() 任意挤出兜底（无序，非 FIFO），极端场景退回旧滞留行为，
+# 单条登记 16B 无害。id 复用误剔最坏多一次
+# 毫秒级重算，结果恒正确，无害。
+_pending_invalidate: set = set()      # 元素 (id(list), len(list))
+_invalidate_lock = threading.Lock()
+_PENDING_INVALIDATE_MAX = 256
+
+def invalidate_consolidate_cache(messages: list) -> None:
+    """登记一个已失效的消息列表，各线程下次 consolidate 入口剔除其 TLS 投影。"""
+    with _invalidate_lock:
+        if len(_pending_invalidate) >= _PENDING_INVALIDATE_MAX:
+            _pending_invalidate.pop()
+        _pending_invalidate.add((id(messages), len(messages)))
+
+
+def _weak_owner_ref(owner: Any) -> Optional["weakref.ReferenceType"]:
+    """[B1] 宿主探针：可弱引用宿主（如 ChatSession QObject）建 weakref。
+
+    None / 不可弱引用对象（内建容器、str 等）返回 None → 条目退化为
+    无探针模式（行为与旧实现一致，仅失去自动失效能力，容量仍封顶）。
+    """
+    if owner is None:
+        return None
+    try:
+        return weakref.ref(owner)
+    except TypeError:
+        return None
+
 
 def _msg_feature(msg: Any):
     """单条消息的缓存特征（Bug9 防脏命中：覆盖原地可变的元数据字段 + 内容长度）。
@@ -66,11 +102,15 @@ def _msg_feature(msg: Any):
             content_len = None
         return (
             msg.get("role", ""),
+            user_turn_id(msg),
+            str(msg.get("timestamp") or ""),
+            msg.get("ts_ms") if isinstance(msg.get("ts_ms"), (int, str)) else None,
             msg.get("_hook_event", ""),
             msg.get("model_name", ""),
             msg.get("provider_name", ""),
             msg.get("config_id", ""),
             msg.get("elapsed"),
+            msg.get("_context_ingested", False),
             content_len,
         )
     return None
@@ -111,17 +151,22 @@ def _get_consolidate_cache() -> dict:
     return cache
 
 
-def _set_consolidate_cache(cache_key: tuple, list_len: int, result: list, tail_features: tuple):
+def _set_consolidate_cache(cache_key: tuple, list_len: int, result: list, tail_features: tuple, owner_ref=None):
     """写入 LRU 缓存；超上限时逐出最久未命中条目
+
+    [B1] ``owner_ref``：宿主探针（weakref.ref，可 None）。主表宿主释放后
+    （release_messages / evict / GC），下次命中路径探测到 ref() is None
+    即剔除条目，worker 线程 TLS 里的旧会话投影不再滞留到 FIFO 逐出。
 
     Args:
         cache_key: 完整主键 (id(list), 首部特征)
         list_len: 写入时列表长度
         result: 归一化结果
         tail_features: 写入时列表尾部窗口特征（下次命中校验用）
+        owner_ref: 宿主弱引用探针（可 None）
     """
     entries = _get_consolidate_cache()["_entries"]
-    entries[cache_key] = (list_len, tail_features, result)
+    entries[cache_key] = (list_len, tail_features, result, owner_ref)
     entries.move_to_end(cache_key)
     if len(entries) > _MAX_CONSOLIDATE_ENTRIES:
         entries.popitem(last=False)  # FIFO 逐出最旧条目
@@ -147,6 +192,30 @@ _SENSITIVE_MARKERS = [
 _SANITIZE_PATTERN = re.compile('|'.join(re.escape(marker) for marker in _SENSITIVE_MARKERS))
 
 
+# [候选4] render_mode 查询 memo：registry 单例 + version 号键，version 未变时
+# 按 name 直取缓存（省掉每 block 一次 import 查找 + registry 锁读）。
+# 失效钩子=版本号键：register/unregister/clear 自增 _version → key 不匹配整表
+# 重建；含 id(registry) 防 reset_instance 后 version 归零的陈旧命中。
+# 表容量=工具数，天然有界。
+_render_mode_memo: dict = {}
+
+def _lookup_render_mode(name: str) -> str:
+    try:
+        from app.tools.registry import ToolRegistry
+
+        registry = ToolRegistry.get_instance()
+        key = (id(registry), registry.version)
+        if _render_mode_memo.get("key") != key:
+            _render_mode_memo.clear()
+            _render_mode_memo["key"] = key
+            _render_mode_memo["modes"] = {}
+        modes = _render_mode_memo["modes"]
+        if name not in modes:
+            modes[name] = registry.get_render_mode(name)
+        return modes[name]
+    except Exception:
+        return ""
+
 def _sanitize_rendering_string(text: str) -> str:
     """
     清理字符串中的渲染敏感标记。
@@ -159,6 +228,8 @@ def _sanitize_rendering_string(text: str) -> str:
     if not text or not isinstance(text, str):
         return str(text) if text is not None else ""
 
+    if "<" not in text and "```" not in text:
+        return text
     return _SANITIZE_PATTERN.sub("", text)
 
 
@@ -205,7 +276,8 @@ def _extract_content_for_api(content: Any, supports_vision: bool = True) -> Any:
     if isinstance(content, list):
         # 是否有图片块？
         has_image = any(
-            isinstance(b, dict) and b.get("type") in ("image_url", "input_image", "image")
+            isinstance(b, dict)
+            and b.get("type") in ("image_url", "input_image", "image", "image_ref")
             for b in content
         )
         if not has_image:
@@ -222,7 +294,8 @@ def _extract_content_for_api(content: Any, supports_vision: bool = True) -> Any:
 def _strip_image_blocks(content: list) -> str:
     """将含图片块的内容列表转为纯文本，图片块替换为 [图片] 占位符。
 
-    用于不支持视觉输入的模型：发送请求前过滤掉 image_url/input_image/image 块。
+    用于不支持视觉输入的模型：发送请求前过滤掉
+    image_url/input_image/image/image_ref 块。
     """
     parts: List[str] = []
     for block in content:
@@ -233,7 +306,7 @@ def _strip_image_blocks(content: list) -> str:
             text = str(block.get("text", ""))
             if text:
                 parts.append(text)
-        elif btype in ("image_url", "input_image", "image"):
+        elif btype in ("image_url", "input_image", "image", "image_ref"):
             parts.append("[图片]")
     return "\n".join(parts) if parts else ""
 
@@ -268,82 +341,57 @@ def _safe_truncate_json_array_or_object(serialized: str, max_len: int = 50000) -
     if len(serialized) <= max_len:
         return serialized
 
-    # 判断是数组还是对象
-    is_array = serialized.startswith("[")
-    closer = "]" if is_array else "}"
+    if max_len < 2:
+        raise ValueError("JSON 容器至少需要两个字符")
 
-    # 从 max_len 往前找，找到完整的元素边界
-    # 遍历到 max_len 位置，用状态机找到深度为 1 的第一个逗号
-    depth = 0
-    in_string = False
-    escape_next = False
-    last_comma_at_depth1 = -1
-
-    for pos in range(len(serialized)):
-        if pos > max_len - len(closer) - 1:
-            break
-        c = serialized[pos]
-        if escape_next:
-            escape_next = False
-            continue
-        if c == "\\":
-            escape_next = True
-            continue
-        if c == '"':
-            in_string = not in_string
-            continue
+    # 每个未闭合容器保留最后一个能与祖先一起闭合的位置。优先保留完整的顶层
+    # 成员；第一项本身太大时，可保留其内部已完成的成员。只扫描显示预算内的字符。
+    closers = []
+    cuts = []
+    starts = []
+    in_string = escaped = False
+    for pos, char in enumerate(serialized[:max_len]):
         if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
             continue
-        if c in ("{", "["):
-            depth += 1
-        elif c in ("}", "]"):
-            depth -= 1
-            if depth == 0:
-                # 到达顶层闭合，说明整个 JSON 恰好在这个范围内完整
+        if char == '"':
+            in_string = True
+        elif char in "[{":
+            # 当前容器若连空壳都容不下，祖先已记录可用的截断点。
+            if pos + 2 + len(closers) > max_len:
+                break
+            closers.append("]" if char == "[" else "}")
+            cuts.append(pos + 1)
+            starts.append(pos + 1)
+        elif char == "," and closers:
+            if pos + len(closers) <= max_len:
+                cuts[-1] = pos
+        elif char in "]}":
+            if not closers or char != closers[-1]:
+                break
+            closers.pop()
+            cuts.pop()
+            starts.pop()
+            if not closers:
                 return serialized[: pos + 1]
-        elif c == "," and depth == 1:
-            last_comma_at_depth1 = pos
+            # 完整的子容器也是一个完整值，不必等到后续的逗号才记录。
+            if pos + 1 + len(closers) <= max_len:
+                cuts[-1] = pos + 1
 
-    if last_comma_at_depth1 > 0:
-        truncated = serialized[:last_comma_at_depth1] + closer
-        return truncated
-
-    # 兜底：在目标位置截断并补闭合括号，必须验证合法性
-    fallback = serialized[: max_len - len(closer)] + closer
-    if not _is_json_balanced(fallback):
-        # 再兜底：从末尾反向找最近的开括号，补闭合括号后重建
-        for pos in range(len(serialized) - 1, 0, -1):
-            if serialized[pos] in ("{", "["):
-                fallback = serialized[:pos] + closer
-                if _is_json_balanced(fallback):
-                    return fallback
-    return fallback
-
-
-def _is_json_balanced(text: str) -> bool:
-    """检查 JSON 文本的括号是否平衡"""
-    depth = 0
-    in_string = False
-    escape_next = False
-    for c in text:
-        if escape_next:
-            escape_next = False
-            continue
-        if c == "\\":
-            escape_next = True
-            continue
-        if c == '"':
-            in_string = not in_string
-            continue
-        if in_string:
-            continue
-        if c in ("{", "["):
-            depth += 1
-        elif c in ("}", "]"):
-            depth -= 1
-            if depth < 0:
-                return False
-    return depth == 0
+    if not closers:
+        return "{}"
+    depth = 1
+    for i, cut in enumerate(cuts):
+        # 数组中的行必须完整；连第一行都装不下时只显示空数组。
+        if cut > starts[i] or closers[i] == "]":
+            depth = i + 1
+            break
+    return serialized[:cuts[depth - 1]] + "".join(reversed(closers[:depth]))
 
 
 def _sanitize_tool_args(args: Any) -> Any:
@@ -412,7 +460,7 @@ def ensure_content_blocks(content: Any) -> List[Dict[str, Any]]:
     """
     将任意格式的内容转换为标准 blocks 列表。
 
-    支持类型：text, reasoning, tool_result, image_url, input_image, image
+    支持类型：text, reasoning, tool_result, image_url, input_image, image, image_ref
 
     性能优化：简化类型检查逻辑，减少重复代码。
     """
@@ -427,9 +475,12 @@ def ensure_content_blocks(content: Any) -> List[Dict[str, Any]]:
                 if item_type == "text":
                     text = str(item.get("text", ""))
                     if text:
-                        blocks.append({"type": "text", "text": text})
-                elif item_type in ("image_url", "input_image", "image"):
-                    # 图片块直接透传
+                        block = {"type": "text", "text": text}
+                        if item.get("_output_phase") in ("process", "final", "stop_continuation"):
+                            block["_output_phase"] = item["_output_phase"]
+                        blocks.append(block)
+                elif item_type in ("image_url", "input_image", "image", "image_ref"):
+                    # 图片块直接透传（含方案 1 落盘引用块，导出链不丢图）
                     blocks.append(dict(item))
                 elif item_type == "reasoning":
                     reasoning_content = str(item.get("content", "") or "")
@@ -498,6 +549,11 @@ def build_assistant_content(
 
 
 def append_text_block(content: Any, text: Any) -> List[Dict[str, Any]]:
+    """向 content 追加一段文本块，返回新的 block 列表。
+
+    content 为 None 或空时返回只含该文本的列表；已是 list 且末项是 text block 时就地追加
+    （流式高频调用，避免整体复制）。text 为空时原样返回规范化后的 content。
+    """
     text_value = str(text or "")
     if not text_value:
         return ensure_content_blocks(content)
@@ -513,7 +569,9 @@ def append_text_block(content: Any, text: Any) -> List[Dict[str, Any]]:
     return blocks
 
 
-def content_to_text(content: Any, include_tool_results: bool = False) -> str:
+def content_to_text(
+    content: Any, include_tool_results: bool = False, include_image_placeholder: bool = True
+) -> str:
     if isinstance(content, str):
         return content
 
@@ -524,9 +582,11 @@ def content_to_text(content: Any, include_tool_results: bool = False) -> str:
             text = str(block.get("text", ""))
             if text:
                 texts.append(text)
-        elif block_type in ("image_url", "input_image", "image", "image_ref"):
-            # 图片块转为文本占位符
-            continue
+        elif include_image_placeholder and block_type in ("image_url", "input_image", "image", "image_ref"):
+            # 图片块输出占位符（导出/纯文本视图不丢图）。
+            # include_image_placeholder=False：语义消费者（如审批弹窗的
+            # user_goal）只要目标文本，占位符反而污染断言/展示（C2-3）。
+            texts.append("[图片]")
         elif include_tool_results and block_type == "tool_result":
             name = str(block.get("name", "tool"))
             result = str(block.get("result", ""))
@@ -574,8 +634,8 @@ def content_to_markdown(content: Any) -> str:
             reasoning_content = str(block.get("content", "") or "")
             if reasoning_content:
                 parts.append(f"<think>{reasoning_content}</think>")
-        elif block_type in ("image_url", "input_image", "image"):
-            # 图片块转为 markdown 图片引用
+        elif block_type in ("image_url", "input_image", "image", "image_ref"):
+            # 图片块转为 markdown 图片引用（image_ref 无 url 走 [图片] 占位）
             image_url = ""
             if block_type == "image_url":
                 image_data = block.get("image_url", {}) or {}
@@ -596,12 +656,7 @@ def content_to_markdown(content: Any) -> str:
             # UI 完全不展示结果内容 —— 结果只服务模型上下文。这类字段（result/diff/
             # echarts）不进渲染用 markdown：markdown 变短 → 每轮重渲染少扫一遍。
             # 形态由插件注册的 render_mode 声明，主程序不按工具名写死。
-            try:
-                from app.tools.registry import ToolRegistry
-
-                _render_mode = ToolRegistry.get_instance().get_render_mode(block.get("name", ""))
-            except Exception:
-                _render_mode = ""
+            _render_mode = _lookup_render_mode(block.get("name", ""))
             if _render_mode == "none":
                 continue
             _hide_payload = _render_mode == "inline"
@@ -612,9 +667,16 @@ def content_to_markdown(content: Any) -> str:
             if isinstance(args, dict) and args:
                 # 按 value 类型排序：字符串优先显示（如 path），复杂类型（list/dict）放后面
                 # 这样即使 JSON 被截断，关键短字段如 path 也不会丢失
-                sorted_items = sorted(args.items(), key=lambda x: (0 if isinstance(x[1], str) else 1, len(str(x[1]))))
+                strings = []
+                others = []
+                for item in args.items():
+                    (strings if isinstance(item[1], str) else others).append(item)
+                strings.sort(key=lambda item: len(item[1]))
+                # path + 大型 payload 很常见。仅在多个非字符串字段之间需要比较长度。
+                if len(others) > 1:
+                    others.sort(key=lambda item: len(str(item[1])))
                 args_parts = []
-                for k, v in sorted_items:
+                for k, v in (*strings, *others):
                     if isinstance(v, str):
                         if len(v) > 200:
                             # 截断长字符串但保留 JSON 合法性
@@ -700,14 +762,18 @@ def normalize_tool_call(tool_call: Any) -> Optional[Dict[str, Any]]:
     function_name = str(function.get("name", "") or "").strip()
     function_arguments = function.get("arguments", "{}")
     if isinstance(function_arguments, dict):
-        function_arguments = json.dumps(function_arguments).decode("utf-8")
+        # [候选1] dict 入参直用：跳过 dumps→loads round-trip（序列化次数 2→1）。
+        # 等价性：原链路 dumps(dict)→loads 的 JSON round-trip 对 int/float/str/
+        # None/bool/嵌套容器/键序均幂等；tuple 经 dumps 已转 array，直用同结果。
+        # 非法值（如 datetime）原链路在首个 dumps 即抛 TypeError，现推迟到最终
+        # dumps 处抛出，异常类型与消息一致。
+        parsed_arguments = function_arguments
     else:
         function_arguments = str(function_arguments or "{}")
-
-    try:
-        parsed_arguments = json.loads(function_arguments)
-    except Exception:
-        parsed_arguments = {}
+        try:
+            parsed_arguments = json.loads(function_arguments)
+        except Exception:
+            parsed_arguments = {}
 
     if not isinstance(parsed_arguments, dict):
         parsed_arguments = {}
@@ -773,6 +839,37 @@ def normalize_artifact_items(raw: Any) -> List[Dict[str, Any]]:
     return out
 
 
+def user_turn_id(message) -> str | None:
+    """读取用户提问的持久标识，兼容没有标识的历史消息。"""
+    if isinstance(message, dict) and message.get("role") == "user":
+        value = message.get("_turn_id")
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def counts_as_session_input(msg: dict) -> bool:
+    """保存和历史计数沿用旧 TeamMail 规则，同时接纳能力池独立发送的轮次。"""
+    return msg.get("role") == "user" and (
+        not msg.get("_hook_event") or msg.get("_hook_event") == "TeamMail" or user_turn_id(msg) is not None
+    )
+
+
+def find_turn_index(messages, turn_id: str) -> int | None:
+    """在规范消息中解析当前轮号；失效或重复的标识都无法唯一定位。"""
+    found = None
+    index = 0
+    for message in messages:
+        if message.get("role") != "user" or _is_hook_message(message):
+            continue
+        if user_turn_id(message) == turn_id:
+            if found is not None:
+                return None
+            found = index
+        index += 1
+    return found
+
+
 def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(message, dict):
         return None
@@ -782,6 +879,8 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         return None
 
     normalized: Dict[str, Any] = {"role": role}
+    if turn_id := user_turn_id(message):
+        normalized["_turn_id"] = turn_id
 
     if message.get("timestamp"):
         normalized["timestamp"] = str(message.get("timestamp"))
@@ -831,6 +930,8 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         ]
         if tool_calls:
             normalized["tool_calls"] = tool_calls
+        if message.get("_output_phase") in ("process", "final", "stop_continuation"):
+            normalized["_output_phase"] = message["_output_phase"]
         # DeepSeek V4 thinking mode: 保留 reasoning_content
         reasoning = message.get("reasoning_content")
         # 保留显式空值：DeepSeek/Console thinking + tool_calls 协议要求字段存在。
@@ -895,6 +996,8 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         if "arguments" in message:
             normalized["arguments"] = message.get("arguments")
         normalized["success"] = bool(message.get("success", True))
+        if message.get("_context_ingested"):
+            normalized["_context_ingested"] = True
         if message.get("round_id"):
             normalized["round_id"] = str(message.get("round_id"))
         if message.get("diff"):
@@ -953,7 +1056,26 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
     return normalized
 
 
-def consolidate_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _purge_invalidated(messages: list) -> None:
+    """消费失效登记：剔除**本线程 TLS** 中命中登记 id 的条目（同 id 不同长度一并清）。
+
+    与传入列表无关：真实序列传入的是重载后的新列表（id 已不同），
+    传入仅作为触发时机。登记项不被消费删除——worker A 清掉后 worker B
+    的同 id 条目仍需清理；容量由 _PENDING_INVALIDATE_MAX 封顶。
+    """
+    with _invalidate_lock:
+        pending = set(_pending_invalidate)
+    if not pending:
+        return
+    pids = {pid for pid, _plen in pending}
+    entries = _get_consolidate_cache()["_entries"]
+    stale = [k for k in entries if k[0] in pids]
+    if not stale:
+        return
+    for key in stale:
+        del entries[key]
+
+def consolidate_messages(messages: List[Dict[str, Any]], *, owner: Any = None) -> List[Dict[str, Any]]:
     """
     保持消息列表平坦，不再合并。
     每个 assistant 消息只包含自己的内容和 tool_calls。
@@ -963,10 +1085,16 @@ def consolidate_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     对末尾消息元数据的原地补写（流式收尾）会触发全量重算，不会返回脏数据。
     消息列表只追加（长度增加）或整体替换（id 变化），不原地修改历史条目。
 
+    [B1] ``owner``：主表宿主（如持有 messages 的 ChatSession）。提供后缓存
+    条目挂 weakref 探针，宿主释放后条目自动失效（下次访问即剔除），消除
+    worker 线程 TLS 里的旧会话投影滞留。不传时行为与旧实现完全一致。
+
     详见模块顶部 ``_MAX_CONSOLIDATE_ENTRIES`` 处的缓存策略说明。
     """
     if messages is None:
         return []
+    if _pending_invalidate:  # GIL 下布尔检查原子，空集合零成本
+        _purge_invalidated(messages)
 
     entries = _get_consolidate_cache()["_entries"]
     cache_key = (id(messages), _msg_head_key(messages))
@@ -974,7 +1102,13 @@ def consolidate_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]
 
     cached = entries.get(cache_key)
     if cached is not None:
-        cached_n, cached_tail, cached_norm = cached
+        # [B1] 宿主探针失效检查：宿主已释放 → 条目即刻剔除（视为未命中）
+        cached_owner_ref = cached[3]
+        if cached_owner_ref is not None and cached_owner_ref() is None:
+            del entries[cache_key]
+            cached = None
+    if cached is not None:
+        cached_n, cached_tail, cached_norm = cached[0], cached[1], cached[2]
         if n == cached_n:
             # 长度未变：仅校验尾部窗口（O(W)），命中则复用同一列表对象
             if _msg_tail_features(messages, n) == cached_tail:
@@ -990,7 +1124,7 @@ def consolidate_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]
                     item = normalize_message(message)
                     if item:
                         normalized.append(item)
-                _set_consolidate_cache(cache_key, n, normalized, _msg_tail_features(messages, n))
+                _set_consolidate_cache(cache_key, n, normalized, _msg_tail_features(messages, n), _weak_owner_ref(owner))
                 return normalized
         # 变短（删除/回退/截断）或尾部校验失败 → 落到下面的全量重算
 
@@ -1000,7 +1134,7 @@ def consolidate_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]
         if item:
             normalized.append(item)
 
-    _set_consolidate_cache(cache_key, n, normalized, _msg_tail_features(messages, n))
+    _set_consolidate_cache(cache_key, n, normalized, _msg_tail_features(messages, n), _weak_owner_ref(owner))
 
     return normalized
 
@@ -1079,7 +1213,9 @@ def truncate_messages_at(messages: List[Dict[str, Any]], index: int) -> List[Dic
     return out
 
 
-def get_user_round_ranges(messages: List[Dict[str, Any]]) -> List[tuple[int, int]]:
+def get_user_round_ranges(
+    messages: List[Dict[str, Any]], *, consolidated: bool = False
+) -> List[tuple[int, int]]:
     """
     计算每个 user round 的起止索引。
 
@@ -1094,19 +1230,16 @@ def get_user_round_ranges(messages: List[Dict[str, Any]]) -> List[tuple[int, int
     再用下一个 round 的 start 作为本 round 的 end，
     避免 hook 消息同时属于两个 round。
     """
-    canonical_messages = consolidate_messages(messages or [])
+    canonical_messages = messages if consolidated else consolidate_messages(messages or [])
     # 跳过 hook 合成消息（如 Stop block 续命注入的 user 消息），
     # 不作为 round 起点。续命回复纳入前一个真实 user round 范围，
     # 与 build_node_preview_data 的节点过滤保持一致。
-    # 🆕 例外：TeamMail（_hook_event="TeamMail"）视为独立 user round 起点——
-    # 与 UI 渲染 batch（_is_hook_message 放行 TeamMail 独立成卡）和卡片
-    # round_index（_get_user_round_index_for_batch_index 计入 TeamMail）口径一致。
-    # 此前此处排除 TeamMail 导致三者口径漂移：会话 [A, X(TeamMail), B] 时
-    # B 卡片 round_index=2 但 round_ranges 只有 2 个 → 撤回静默失败 +
-    # 差异统计 cannot determine valid round_index（TeamMail 撤回/统计双杀）。
+    # TeamMail 分两种形态：流式 hook 注入的邮件不渲染也不占 round（口径与
+    # 渲染 batch 一致，否则撤回/删除按 round_index 定位会错删）；非流式的
+    # 普通任务邮件是真实用户消息，照常占 round。判据见 _is_hook_message。
     user_indices = [
         idx for idx, msg in enumerate(canonical_messages)
-        if msg.get("role") == "user" and (not msg.get("_hook_event") or msg.get("_hook_event") == "TeamMail")
+        if msg.get("role") == "user" and not _is_hook_message(msg)
     ]
 
     # 第一遍：计算每个 round 的 start
@@ -1150,6 +1283,11 @@ _SYSTEM_REMINDER_BLOCK_PATTERN = re.compile(
     re.DOTALL,
 )
 
+# 流式 hook 注入的团队邮件标签：_format_hook_output("TeamMail", ..., 
+# wrap_system_reminder=False) 生成 `<team-mail-hook>…</team-mail-hook>`。
+# 非流式的普通任务邮件是纯文本 `📨 …`，不带该标签（仍应渲染）。
+_TEAM_MAIL_HOOK_TAG = re.compile(r"<team-mail-hook>", re.IGNORECASE)
+
 
 def strip_system_reminder(text: str) -> str:
     """剥除文本中混入的 <system-reminder>...</system-reminder> 注入段
@@ -1165,8 +1303,9 @@ def _is_team_mail_text(text: str) -> bool:
     """判断文本是否为 TeamMail 消息内容（Bug11 迁移识别特征）。
 
     新消息注入路径已带 `_hook_event="TeamMail"` 标记（F1 相关），此处仅用于
-    迁移**无标记的历史 TeamMail 消息**（恢复/加载旧数据时），使其 round 口径
-    与 F2/F4 统一（TeamMail 计入 user round）。
+    迁移**无标记的历史 TeamMail 消息**（恢复/加载旧数据时），让其 round 口径
+    与显示/保存判定一致：非流式普通邮件计入 user round；流式注入形态另由
+    内容里的 `<team-mail-hook>` 标签识别为 hook（不渲染、不占 round）。
 
     实际消息格式（两种已知变体均以 📨 开头 + 含"任务邮件"）：
     - main_widget._process_team_task（非流式）：`📨 **来自 [build@win_01] 的任务邮件：**`
@@ -1196,7 +1335,7 @@ def _check_hook_content(content: Any, include_team_mail: bool = False) -> Option
         或 None（不匹配 hook 格式）
     """
     if isinstance(content, str):
-        m = _HOOK_CONTENT_PATTERN.search(content)
+        m = _HOOK_CONTENT_PATTERN.search(content) if "<" in content else None
         if m:
             tag = m.group(1)  # e.g., "pre-user-message-hook"
             return tag
@@ -1207,7 +1346,7 @@ def _check_hook_content(content: Any, include_team_mail: bool = False) -> Option
         for block in content:
             if isinstance(block, dict) and block.get("type") == "text":
                 text = str(block.get("text", ""))
-                m = _HOOK_CONTENT_PATTERN.search(text)
+                m = _HOOK_CONTENT_PATTERN.search(text) if "<" in text else None
                 if m:
                     tag = m.group(1)  # e.g., "pre-user-message-hook"
                     return tag
@@ -1217,42 +1356,86 @@ def _check_hook_content(content: Any, include_team_mail: bool = False) -> Option
     return None
 
 
+def _is_hook_injected_team_mail(msg: Dict[str, Any]) -> bool:
+    """是否为流式 hook 注入的团队邮件（内容带 <team-mail-hook> 包裹）。
+
+    TeamMail 标记同时用于两种形态，显示语义相反：
+    - _inject_team_mail_as_hook（流式中）：_format_hook_output 生成
+      `<team-mail-hook>…</team-mail-hook>`，系统投递的任务输入——不渲染卡片、
+      不进提问刻度/时间线、不占 user round；
+    - _process_team_task（非流式）：纯文本 `📨 **来自 […] 的任务邮件：**`，
+      作为真实用户消息正常渲染。
+
+    只按 _hook_event 判断无法区分两者，必须看内容是否被 hook 标签包裹。
+    """
+    if msg.get("_hook_event") != "TeamMail" or user_turn_id(msg):
+        return False
+    content = msg.get("content", "")
+    if isinstance(content, str):
+        return bool(_TEAM_MAIL_HOOK_TAG.search(content))
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                if _TEAM_MAIL_HOOK_TAG.search(str(block.get("text", ""))):
+                    return True
+    return False
+
+def _has_hook_markup(text: str) -> bool:
+    return "<" in text and bool(_HOOK_CONTENT_PATTERN.search(text) or _TEAM_MAIL_HOOK_TAG.search(text))
+
+
 def _is_hook_message(msg: Dict[str, Any]) -> bool:
     """判断消息是否为 hook 内部通知消息
 
-    两层判断：
-    1. 首选 _hook_event 字段（精确标记，新消息都有）
+    带轮次 ID 的用户消息属于独立发送。其余消息沿用两层判断：
+    1. 首选 _hook_event 字段；TeamMail 例外：
+       仅流式 hook 注入形态算 hook（不渲染），非流式的普通任务邮件仍渲染
     2. 兜底内容格式匹配（<system-reminder><xxx-hook>...</xxx-hook></system-reminder>）
        用于旧数据或字段丢失的极端情况
 
     Returns:
         True 表示是 hook 消息，应跳过渲染
     """
-    if msg.get("_hook_event") and msg.get("_hook_event") != "TeamMail":
+    # 独立发送的提问有持久 ID；能力池的事件名只记录来源。流式注入直接追加到上下文。
+    if user_turn_id(msg):
+        return False
+    event = msg.get("_hook_event")
+    if event == "TeamMail":
+        return _is_hook_injected_team_mail(msg)
+    if event:
         return True
-    # 兜底：检查内容格式
+    # 兜底：检查内容格式（双标签 hook 包裹，或无标记的 <team-mail-hook> 裸标签）
     content = msg.get("content", "")
-    if isinstance(content, str) and _HOOK_CONTENT_PATTERN.search(content):
-        return True
+    if isinstance(content, str):
+        return _has_hook_markup(content)
     if isinstance(content, list):
         for block in content:
             if isinstance(block, dict) and block.get("type") == "text":
                 text = str(block.get("text", ""))
-                if _HOOK_CONTENT_PATTERN.search(text):
+                if _has_hook_markup(text):
                     return True
     return False
 
 
 def group_messages_for_display(
-        messages: List[Dict[str, Any]],
+    messages: List[Dict[str, Any]], *, consolidated: bool = False
 ) -> List[List[Dict[str, Any]]]:
-    canonical_messages = consolidate_messages(messages or [])
+    canonical_messages = messages if consolidated else consolidate_messages(messages or [])
     batches: List[List[Dict[str, Any]]] = []
     current_batch: List[Dict[str, Any]] = []
 
     for msg in canonical_messages:
         role = msg.get("role")
         if role == "system":
+            continue
+        if _is_hook_injected_team_mail(msg):
+            # 流式 hook 注入的团队邮件不显示为卡片，但仍作为回复批次边界：
+            # 否则多轮邮件触发的 assistant 回复会被合并进同一张卡片
+            # （模型/耗时/操作全混在一起）。非流式的普通任务邮件不在此列，
+            # 会走下面的 user 分支正常渲染。
+            if current_batch:
+                batches.append(current_batch)
+                current_batch = []
             continue
         # 跳过 hook 内部通知消息（如 SessionStart、PostToolUse 等），
         # 不显示为消息卡片。
@@ -1488,15 +1671,24 @@ def _extract_responses_content(content: Any, supports_vision: bool = True) -> Li
 def messages_to_responses_input(
     messages: List[Dict[str, Any]],
     supports_vision: bool = True,
+    flags: Any = None,
 ) -> tuple:
     """将内部消息列表转换为 Responses API 请求参数（薄壳：委托默认序列化器）。
 
     返回形态 (input_items, instructions) 不变；use_responses_api=True 语义
     注入 ctx.flags；逻辑与旧实现逐点等价（instructions 提取 / function_call /
     function_call_output / images→文本 / S1 截断）。
+
+    ``flags`` 可传 adapter 解析出的 ProtocolFlags（transport 侧注入），用于
+    replay_reasoning_text 等协议开关；缺省按默认 flags（全部关闭）。
     """
+    from app.plugins.contracts.message_serializer import SerializeContext
+
     serializer = _resolve_serializer()
-    ctx = _default_ctx(supports_vision)
+    if flags is None:
+        ctx = _default_ctx(supports_vision)
+    else:
+        ctx = SerializeContext(supports_vision=supports_vision, flags=flags)
     ctx.flags.use_responses_api = True
     result = serializer.serialize(messages, ctx)
     return result.input_items, result.instructions

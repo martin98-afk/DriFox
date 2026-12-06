@@ -209,6 +209,35 @@ def test_transform_model_missing_context():
 # ============================================================
 # _parse_models_dev_data
 # ============================================================
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16", "utf-32"])
+def test_catalog_keeps_last_provider_and_nested_values(encoding):
+    raw = r''' { "ignore": {"nested": ["}", ",", "\""]}, "自定义": false, "\u81ea定义": {"models": {}} } '''
+    assert sync._decode_provider_catalog(raw.encode(encoding), {"自定义"}) == {"自定义": {"models": {}}}
+
+
+def test_catalog_validates_ignored_provider_utf8():
+    with pytest.raises(UnicodeDecodeError):
+        sync._decode_provider_catalog(b'{"p":{},"unused":"\xff"}', {"p"})
+
+
+def test_catalog_keeps_legacy_stdlib_values():
+    import math
+
+    data = sync._decode_provider_catalog(br'{"p":[1e1000,NaN,"\ud800"]}', {"p"})
+    overflow, nan, surrogate = data["p"]
+    assert overflow == float("inf") and math.isnan(nan) and surrogate == "\ud800"
+
+
+@pytest.mark.parametrize("bad_catalog", [b"[]", b'{"x":1,}', b'{"x":{"y":}}', b'{"x":1}junk', b'{"x" 1}', b'{"x":1'])
+def test_invalid_remote_catalog_uses_next_source(monkeypatch, bad_catalog):
+    replies = iter([bad_catalog, b'{"p":{"models":{"m":{"limit":{"context":123}}}}}'])
+    monkeypatch.setattr(sync, "_fetch_url", lambda url, timeout: next(replies))
+    monkeypatch.setattr(sync, "_get_models_dev_map", lambda: {"Custom": "p"})
+    catalog, source = sync._fetch_remote()
+    assert source == sync.MODELS_DEV_API_URL
+    assert catalog[0] == {"Custom": ["m"]}
+
+
 def test_parse_models_dev_data_filters_whitelist(monkeypatch):
     # 白名单来自 providers 插件（运行时变化），mock 固定映射避免依赖插件环境
     monkeypatch.setattr(sync, "_get_models_dev_map", lambda: {"OpenAI": "openai", "OpenCode Zen": "opencode"})
@@ -552,7 +581,7 @@ def test_load_dynamic_models_refetches_when_content_stale(monkeypatch, tmp_path:
         }
     }
     monkeypatch.setattr(sync, "_get_models_dev_map", lambda: {"OpenAI": "openai"})
-    monkeypatch.setattr(sync, "_fetch_remote", lambda timeout=30.0: (remote_data, "https://fake"))
+    monkeypatch.setattr(sync, "_fetch_url", lambda url, timeout: json.dumps(remote_data).encode())
     result = sync.load_dynamic_models(cache_path=tmp_path / "cache.json")
     # 内容版本偏低 → 忽略旧缓存、拉取远程新数据
     assert result.provider_models["OpenAI"] == ["gpt-new"]
@@ -653,7 +682,7 @@ def test_load_dynamic_models_fetches_when_expired(monkeypatch, tmp_path: Path):
         }
     }
     monkeypatch.setattr(sync, "_get_models_dev_map", lambda: {"OpenAI": "openai"})
-    monkeypatch.setattr(sync, "_fetch_remote", lambda timeout=30.0: (remote_data, "https://fake"))
+    monkeypatch.setattr(sync, "_fetch_url", lambda url, timeout: json.dumps(remote_data).encode())
     result = sync.load_dynamic_models(cache_path=tmp_path / "cache.json")
     assert "gpt-new" in result.provider_models["OpenAI"]
 
@@ -789,7 +818,7 @@ def test_refresh_dynamic_models_async_fills_memory_cache(monkeypatch, tmp_path: 
         }
     }
     monkeypatch.setattr(sync, "_get_models_dev_map", lambda: {"OpenAI": "openai"})
-    monkeypatch.setattr(sync, "_fetch_remote", lambda: (remote_data, "https://fake"))
+    monkeypatch.setattr(sync, "_fetch_url", lambda url, timeout: json.dumps(remote_data).encode())
     monkeypatch.setattr(sync, "_get_cache_path", lambda: tmp_path / "cache.json")
 
     done = threading.Event()
@@ -835,7 +864,7 @@ def test_load_dynamic_models_empty_parse_keeps_old_cache(monkeypatch, tmp_path: 
     cache_path.write_text(json.dumps(old_cache), encoding="utf-8")
 
     remote_data = {"openai": {"models": {"gpt-x": {"limit": {"context": 8000}}}}}
-    monkeypatch.setattr(sync, "_fetch_remote", lambda timeout=30.0: (remote_data, "https://fake"))
+    monkeypatch.setattr(sync, "_fetch_url", lambda url, timeout: json.dumps(remote_data).encode())
     # 模拟启动早期：providers 插件未加载 → 映射为空 → 解析产出全空
     monkeypatch.setattr(sync, "_get_models_dev_map", lambda: {})
 
@@ -869,7 +898,7 @@ def test_refresh_dynamic_models_async_singleton_dedup(monkeypatch, tmp_path: Pat
     def _slow_fetch():
         call_count.append(True)
         time.sleep(0.3)
-        return {}, "https://fake"
+        return None, "https://fake"
 
     monkeypatch.setattr(sync, "_fetch_remote", _slow_fetch)
     monkeypatch.setattr(sync, "_get_cache_path", lambda: tmp_path / "cache.json")

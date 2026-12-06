@@ -559,6 +559,22 @@ class HookMatchRule:
     def __post_init__(self):
         if self.hooks is None:
             self.hooks = []
+        # 正则预编译（N3 性能优化）：坏正则在加载期即暴露（warning + 置 None），
+        # 匹配期不再逐次 try/except。工具名匹配走大小写不敏感版本
+        # （compiled.match 第二参数是 pos 而非 flags，IGNORECASE 必须编进 pattern）
+        self._compiled = None
+        self._compiled_ic = None
+        if self.matcher:
+            try:
+                self._compiled = re.compile(self.matcher)
+                self._compiled_ic = re.compile(self.matcher, re.IGNORECASE)
+            except re.error as e:
+                self._compiled = None
+                self._compiled_ic = None
+                logger.warning(
+                    f"[HookMatchRule] 正则编译失败，该规则不参与正则匹配: "
+                    f"skill={self.skill_name!r} matcher={self.matcher!r} error={e}"
+                )
 
     def matches(self, context: Dict[str, Any]) -> bool:
         """检查规则是否匹配当前上下文"""
@@ -628,35 +644,33 @@ class HookMatchRule:
 
             return ToolNameMapper.to_native(pattern) == ToolNameMapper.to_native(actual)
 
+        # 正则匹配段：matcher 为坏正则时 _compiled 为 None，直接早退 False
+        # （与改前三连 try/except re.error → return False 行为等价）
+        if self._compiled is None:
+            return False
+
         # 正则匹配用户消息
         message = context.get("message", "")
-        try:
-            if re.match(self.matcher, message):
-                return True
-        except re.error:
-            pass
+        if self._compiled.match(message):
+            return True
 
         # 对于 PostAssistantMessage/Stop 等事件，也尝试匹配 assistant 回复内容
         # context["response"] 是 DriFoxx 自有格式，context["assistant_response"] 是 Claude Code 兼容格式
         # 两个字段通常指向同一内容，取第一个非空值即可
         resp_text = context.get("assistant_response") or context.get("response", "")
         if resp_text:
-            try:
-                if re.match(self.matcher, resp_text):
-                    return True
-            except re.error:
-                pass
+            # 超长护栏：64KB 截断，仅防 DoS 级超长回复拖垮匹配，正常回复永不触发
+            resp_text = resp_text[:65536]
+            if self._compiled.match(resp_text):
+                return True
 
         # 对于工具相关事件，也尝试匹配工具名（大小写不敏感）
         # 这样 "Write|Edit" 这样的 matcher 可以直接匹配工具名
         if event_name in ("PreToolUse", "PostToolUse"):
             tool_name = context.get("tool_name", "")
             if tool_name:
-                try:
-                    if re.match(self.matcher, tool_name, re.IGNORECASE):
-                        return True
-                except re.error:
-                    pass
+                if self._compiled_ic.match(tool_name):
+                    return True
 
         return False
 
@@ -727,6 +741,8 @@ class HookWorker(QRunnable):
         timeout: int = 300,
         stdin_data: Optional[str] = None,
         extra_env: Optional[Dict[str, str]] = None,
+        event_name: Optional[str] = None,
+        plugin: Optional[str] = None,
     ) -> tuple:
         """
         统一的命令同步执行方法（公共提取，避免代码重复）。
@@ -734,6 +750,7 @@ class HookWorker(QRunnable):
         处理 echo 快捷方式、Windows 编码回退、路径分隔符转换。
         stdin_data: 可选的 stdin 输入（传递给脚本的 JSON 上下文）
         extra_env: 额外环境变量，合并到当前环境后传递给子进程
+        event_name/plugin: 可选观测上下文（慢执行 WARNING 日志用，T7-obs）
         """
         # echo 快捷方式 — 仅对纯单行 echo 有效，无任何命令分隔符
         # 排除换行/&&/||/;/&/| 等，避免截胡多命令（如 echo "msg"\nexit 2）
@@ -788,6 +805,7 @@ class HookWorker(QRunnable):
         else:
             subprocess_kwargs["stdin"] = subprocess.DEVNULL
 
+        t0 = time.monotonic()
         if os.name == "nt":
             import locale
 
@@ -803,15 +821,20 @@ class HookWorker(QRunnable):
             except (UnicodeDecodeError, LookupError):
                 # 解码失败时回退到 UTF-8 with errors='replace'
                 result = subprocess.run(command, encoding="utf-8", **subprocess_kwargs)
-            exit_code = result.returncode
-            if exit_code != 0:
-                # exit code 2: Claude Code BLOCK 约定，用 stdout 作为 output
-                if exit_code == 2:
-                    return result.stdout or "", False, exit_code
-                return result.stderr or f"Command failed with exit code {exit_code}", False, exit_code
-            return result.stdout or "", True, exit_code
         else:
             result = subprocess.run(command, encoding="utf-8", **subprocess_kwargs)
+
+        # T7-obs：慢 hook 可观测先行（数据驱动是否立项异步化）。
+        # >2s 的 COMMAND 执行打 WARNING：event/plugin/耗时/离 timeout 上限的接近度。
+        elapsed_ms = (time.monotonic() - t0) * 1000
+        if elapsed_ms > 2000:
+            limit_ms = max(float(timeout), 0.001) * 1000
+            ratio = elapsed_ms / limit_ms
+            proximity = "，接近 timeout 上限" if ratio >= 0.8 else ""
+            logger.warning(
+                f"[HookSlowCommand] plugin={plugin or 'unknown'} event={event_name or 'unknown'} "
+                f"耗时 {elapsed_ms:.0f}ms (timeout {timeout}s，占 {ratio:.0%}){proximity} cmd={command[:80]!r}"
+            )
 
         exit_code = result.returncode
         if exit_code != 0:
@@ -881,6 +904,8 @@ class HookWorker(QRunnable):
             self.hook.timeout,
             stdin_data=stdin_data,
             extra_env=extra_env,
+            event_name=self.event_name,
+            plugin=_hook_owner_name(self.hook),
         )
         return output, success
 
@@ -1894,6 +1919,7 @@ class HookManager:
         current_message: str = "",
         trigger_async: bool = True,
         skip_finished_callback: bool = False,
+        only_matchers: Optional[set] = None,
     ) -> List[HookExecutionResult]:
         """
         触发事件，执行所有匹配的 Hooks（支持同事件内 Hook 级并行）
@@ -1908,6 +1934,10 @@ class HookManager:
                 的返回值已由调用方直接从 results 注入消息列表，完成回调再入队
                 属于重复投递；置 True 可从根上避免重复，无需事后按队列长度差排出
                 （该排出会误伤同期入队的用户插话等外部消息）。
+            only_matchers: 非 None 时只执行 matcher 命中该集合的规则组（如
+                {"#team_member"}），无 matcher 的规则组恒被跳过。供中途状态变化
+                补触发场景（手动加入团队后补注入团队 SessionStart hook）使用，
+                避免整事件重放导致技能/子智能体列表等已注入内容重复。
 
         Returns:
             执行结果列表（按原始注册顺序返回）
@@ -1925,6 +1955,9 @@ class HookManager:
         disabled_keys = self._disabled_component_keys()
         all_hooks: List[Hook] = []
         for rule in self._hooks[event_name]:
+            # only_matchers 过滤优先于常规匹配：供中途补触发只跑指定规则组
+            if only_matchers is not None and rule.matcher not in only_matchers:
+                continue
             if not rule.matches(context):
                 continue
             if disabled_keys is not None:
@@ -1971,16 +2004,32 @@ class HookManager:
         # Phase 2: 同步阶段 hook（PROMPT + PYTHON 注入型）按序执行，输出需立即注入
         for idx in sync_indices:
             hook = all_hooks[idx]
+            # T7-obs 注入型补强（#A1 发现 #3 观测缺口）：注入型 hook 在主线程
+            # 发消息/建窗路径同步执行，慢 hook 吃主线程此前不可见（COMMAND 已有
+            # [HookSlowCommand] 打点）。对齐其口径补 [HookSlowInjected]；
+            # 仅观测，不改变任何执行行为。
+            _t0 = time.monotonic()
             results[idx] = self._execute_hook(
                 hook, context, trigger_async=False, skip_finished_callback=skip_finished_callback
             )
+            elapsed_ms = (time.monotonic() - _t0) * 1000
+            if elapsed_ms > 2000:
+                limit_ms = max(float(hook.timeout), 0.001) * 1000
+                ratio = elapsed_ms / limit_ms
+                proximity = "，接近 timeout 上限" if ratio >= 0.8 else ""
+                logger.warning(
+                    f"[HookSlowInjected] plugin={_hook_owner_name(hook)} event={event_name} "
+                    f"type={hook.type} fn={hook.function or hook.prompt or 'unknown'!r} "
+                    f"耗时 {elapsed_ms:.0f}ms (timeout {hook.timeout}s，占 {ratio:.0%}){proximity}"
+                )
 
         # Phase 3: 非 PROMPT hook 并行执行
         if parallel_indices:
             parallel_hooks = [all_hooks[i] for i in parallel_indices]
             # 🛡️ W1：trigger_async=True（UI 线程 SessionStart）时，command/非注入型
             # hook 改走后台异步执行 + 回调回补，主线程不被外部进程/网络阻塞。
-            parallel_results = self._execute_hooks_parallel(parallel_hooks, context, trigger_async=trigger_async)
+            parallel_results = self._execute_hooks_parallel(parallel_hooks, context, trigger_async=trigger_async,
+                                                            skip_finished_callback=skip_finished_callback)
             for orig_idx, result in zip(parallel_indices, parallel_results):
                 results[orig_idx] = result
 
@@ -2018,7 +2067,8 @@ class HookManager:
                 results[i] = HookExecutionResult(success=False, output="Unknown parallel hook error")
 
     def _execute_hooks_parallel(
-        self, hooks: List[Hook], context: Dict[str, Any], trigger_async: bool = False
+        self, hooks: List[Hook], context: Dict[str, Any], trigger_async: bool = False,
+        skip_finished_callback: bool = False,
     ) -> List[HookExecutionResult]:
         """并行执行多个 Hook（非 PROMPT 类型），返回结果列表（顺序与输入一致）
 
@@ -2053,12 +2103,14 @@ class HookManager:
                 # 请求异步但该 hook 不可后台（http/python 注入型）：线程池执行 +
                 # UI 线程事件循环保活等待（最长 hook.timeout，界面不冻结）。
                 executor = _get_parallel_executor()
-                future = executor.submit(self._execute_hook, hook, dict(context), trigger_async=False)
+                future = executor.submit(self._execute_hook, hook, dict(context), trigger_async=False,
+                                         skip_finished_callback=skip_finished_callback)
                 results: List[Optional[HookExecutionResult]] = [None]
                 self._collect_futures({future: 0}, results)
                 return results  # type: ignore[return-value]
             # 非异步请求：保持历史语义，在调用线程同步执行（减少线程调度开销）
-            return [self._execute_hook(hook, dict(context), trigger_async=False)]
+            return [self._execute_hook(hook, dict(context), trigger_async=False,
+                                       skip_finished_callback=skip_finished_callback)]
 
         logger.debug(f"[HookManager] Executing {n} hooks in parallel")
         results: List[Optional[HookExecutionResult]] = [None] * n
@@ -2073,7 +2125,8 @@ class HookManager:
             else:
                 # 浅拷贝 context：保证每个 hook 有自己的 context 副本，
                 # _execute_hook 中的 context["skill_root"] = ... 等写入不影响其他 hook
-                future = executor.submit(self._execute_hook, hook, dict(context), trigger_async=False)
+                future = executor.submit(self._execute_hook, hook, dict(context), trigger_async=False,
+                                         skip_finished_callback=skip_finished_callback)
                 future_to_idx[future] = i
 
         if future_to_idx:
@@ -2255,6 +2308,8 @@ class HookManager:
                         hook.timeout,
                         stdin_data=json.dumps(context),
                         extra_env=extra_env,
+                        event_name=context.get("event_name"),
+                        plugin=_hook_owner_name(hook),
                     )
                     _exit2_skip = exit_code == 2
 

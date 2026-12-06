@@ -16,7 +16,7 @@
 | `tool_classifier.py` | 工具分类（danger 分级） |
 | `tool_name_mapper.py` | `ToolNameMapper` 别名映射（含元类） |
 | `result.py` | `ToolResult` |
-| `bg_manager.py` | `BackgroundTaskManager` 后台任务 |
+| `plugins/terminal/drifox_terminal/tasks.py` | 终端插件的后台任务进程与执行记录 |
 | `command_safety.py` | 命令白名单 |
 | `process_job.py` / `pty_session.py` | 进程 / 伪终端会话 |
 | `mcp_tools.py` | MCP 工具桥 |
@@ -25,7 +25,7 @@
 registry 驱动 LLM schema / 图标 / 分组 / 别名映射，**增删改热生效**，不要在应用层硬编码工具清单。
 
 新增工具三步：
-1. 在 `plugins/<name>/tools/<模块>.py` 写实现 + `register(registry)`；系统工具放 `plugins/system-tools/tools/`。
+1. 在 `plugins/<name>/tools/<模块>.py` 写实现 + `register(registry)`；系统工具放 `plugins/system-interact/tools/`。
 2. 校验 schema 与 danger 分级（走 `tool_classifier`）。
 3. 更新 Agent 的 `tools:` 权限（`.drifox/plugins/<p>/agents/*.md` 或 `plugins/system-agents/agents/`）。
 

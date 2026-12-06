@@ -11,7 +11,7 @@ VIDEO = r"D:/work/DriFox/.drifox/plugins/crema-leaves/themes/leaves-overlay.mp4"
 
 
 def main():
-    app = QApplication(sys.argv)
+    app = QApplication([*sys.argv, "-platform", "offscreen"])
     host = QWidget()
     host.resize(1200, 700)
     host.setStyleSheet("background-color: #F5EFE4;")

@@ -14,7 +14,7 @@ import threading
 from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
-from PySide6.QtCore import QEventLoop, QThread
+from PySide6.QtCore import QEventLoop, QThread, QTimer
 
 from app.core.conversation.agent import PermissionResolver
 from app.core.conversation.chat_session import (
@@ -34,14 +34,14 @@ from app.core.infra.token_estimator import (
     resolve_calibration,
 )
 from app.core.modelmeta.provider_profile import resolve_token_ratio
-from app.tools import get_builtin_tools_schema
+from app.tools import compact_tool_schemas, get_builtin_tools_schema
 
 
 def _tools_schema_hash(tools: List[Dict]) -> str:
     """工具 schema 内容指纹（日志对账用，方便定位「哪一轮前缀变了」）"""
     try:
         blob = json.dumps(tools, sort_keys=True, ensure_ascii=False)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         blob = repr(tools)
     return hashlib.md5(blob.encode("utf-8")).hexdigest()[:8]
 
@@ -124,6 +124,7 @@ class UIEngine(BaseEngine):
         self._adapter.content_received.connect(lambda p: self._emit("content_received", p))
         self._adapter.reasoning_content_received.connect(lambda p: self._emit("reasoning_content_received", p))
         self._adapter.thinking_started.connect(lambda: self._emit("thinking_started"))
+        self._adapter.output_phase_finished.connect(lambda phase: self._emit("output_phase_finished", phase))
         self._adapter.tool_call_started.connect(lambda i, n, a, r: self._emit("tool_call_started", i, n, a, r))
         self._adapter.tool_args_updated.connect(lambda i, n, p: self._emit("tool_args_updated", i, n, p))
         self._adapter.tool_result_received.connect(lambda i, n, a, r: self._emit("tool_result_received", i, n, a, r))
@@ -202,6 +203,8 @@ class UIEngine(BaseEngine):
         # 团队工具在 schema 层已按 is_in_team 过滤（get_agent_tools_schema），
         # 仅团队成员可见。因此到执行层的工具调用必然来自团队成员，
         # 无需再经过工具开关和 Agent 权限检查，直接放行。
+        # 与角色裁剪互补：schema 层还按 agent 静态 permission/tools 裁 deny
+        # （resolve_denied_tools），运行态权限仍由本函数实时拦，两层不重叠。
         from app.tools.registry import ToolRegistry
 
         if tool_name in ToolRegistry.get_instance().team_only_tools():
@@ -242,7 +245,8 @@ class UIEngine(BaseEngine):
             return policy
         # ★ T28：UI 显式开启（用户调整过该工具）→ UI 为准，放行（跳过模板 deny）
         # 与子智能体 _check_ui_tool_permission 语义一致："UI 覆盖模板"
-        if controller is not None and controller.is_user_modified(check_name):
+        # 本地同名工具的显式开启不能代替 MCP 工具的角色授权。
+        if controller is not None and check_name == tool_name and controller.is_user_modified(check_name):
             logger.debug(f"[ToolToggle] tool={tool_name} 用户显式开启，放行（覆盖模板）")
             return "allow"
         # ========== 工具开关过滤结束 ==========
@@ -307,9 +311,7 @@ class UIEngine(BaseEngine):
         else:
             logger.warning(f"[Permission] 无法投递 deny：worker 不存在 id={tool_call_id}")
 
-    def decide_tool_permission(
-        self, tool_call_id: str, decision: str, remember: str = "", reason: str = ""
-    ) -> None:
+    def decide_tool_permission(self, tool_call_id: str, decision: str, remember: str = "", reason: str = "") -> None:
         """结构化审批决策回传（替代文本标签反解析）。
 
         - decision="allow" + remember="tool"    → 仅当前工具调用放行（不写缓存）
@@ -418,7 +420,8 @@ class UIEngine(BaseEngine):
                 builtin_tools=builtin_tools,
                 session_id=session_id,
             )
-        return get_builtin_tools_schema(agent_manager, builtin_tools=builtin_tools, session_id=session_id)
+        schemas = get_builtin_tools_schema(agent_manager, builtin_tools=builtin_tools, session_id=session_id)
+        return compact_tool_schemas(schemas)
 
     def _get_tools_snapshot(self, session_id: str) -> Dict[str, Any]:
         """取（或建立）当前会话的工具 schema 快照，返回快照字典（调用方只读）"""
@@ -449,6 +452,8 @@ class UIEngine(BaseEngine):
         插件工具增删改、热重载、MCP 启停均不影响快照——新工具经 PluginChanged
         hook 注入 schema 后用 tool_execute 中转调用，调用时按注入的最新 schema 传参。
         唯一例外：切会话 / 切 agent / 进出团队（_tools_snapshot_key）。
+        角色裁剪（agent.permission/tools → denied）只读静态配置，同一 key 下
+        结果确定，不会让同一会话的快照内容漂移。
         """
         snap = self._get_tools_snapshot(session_id)
         return copy.deepcopy(snap["tools"])
@@ -517,6 +522,10 @@ class UIEngine(BaseEngine):
             # ⚠️ metadata.pop 必须在主线程（避免与 worker 线程竞态）
             pending_cmd = session.metadata.pop("_pending_command", None) if session else None
             pending_skill = session.metadata.pop("_pending_skill", None) if session else None
+            # 引用历史会话（@ 卡片「会话」分类）：同款 metadata pending 机制，
+            # 由 inject_session_reference hook 加载并浓缩注入（只保留用户问题
+            # 与助手正式回答，剔除工具/思考内容）
+            pending_session_refs = session.metadata.pop("_pending_session_refs", None) if session else None
 
             pre_user_ctx = {
                 "message": user_text,
@@ -528,6 +537,8 @@ class UIEngine(BaseEngine):
                 pre_user_ctx["pending_command"] = pending_cmd
             if pending_skill:
                 pre_user_ctx["pending_skill"] = pending_skill
+            if pending_session_refs:
+                pre_user_ctx["pending_session_refs"] = pending_session_refs
 
         post_user_ctx = {"message": user_text, "session_id": _session_id} if hook_mgr else None
         if post_user_ctx and _user_content is not None and _user_content != user_text:
@@ -552,18 +563,61 @@ class UIEngine(BaseEngine):
             hook_event=hook_event,
             image_attachments=_image_attachments,
             input_attachments=_input_attachments,
+            turn_id=kwargs.pop("_turn_id", None),
             raw_input_text=_raw_input_text,
             ephemeral=_ephemeral,
         )
         worker.start()
 
         # ---- QEventLoop 等待：主线程不阻塞，可处理 UI 事件 ----
+        # [I11] 超时兜底：原实现无任何超时——预处理 worker 卡死（hook 死锁 /
+        # 同步 IO 挂起）时 loop.exec() 永不返回，发送路径永久挂起且 worker
+        # 永不 deleteLater。预处理实际耗时毫秒级（hook 注入类，团队加载实测
+        # 上界 ~2s，见 hook_manager._wait_futures_ui_safe 注释），取 30s
+        # （10 倍余量）只兜死挂起，不改正常路径行为。模式对照
+        # _wait_futures_ui_safe 的超时保护（QTimer + loop.quit）。
         loop = QEventLoop()
         worker.finished.connect(loop.quit)
-        loop.exec()  # 处理 UI 事件直到 worker 完成
+        _PRESEND_TIMEOUT_MS = 30_000
+        _presend_timeout_hit = False
+        _presend_timer = QTimer()
+        _presend_timer.setSingleShot(True)
 
-        # T6-A: 释放 _PreSendWorker 的 QThread C++ 对象（loop.exec 返回时线程已结束）。
-        # 统一放在这里，正常路径与下方 _error 提前 return 分支都覆盖。
+        def _on_presend_timeout():
+            nonlocal _presend_timeout_hit
+            _presend_timeout_hit = True
+            loop.quit()
+
+        _presend_timer.timeout.connect(_on_presend_timeout)
+        _presend_timer.start(_PRESEND_TIMEOUT_MS)
+        loop.exec()  # 处理 UI 事件直到 worker 完成（或超时）
+        _presend_timer.stop()  # 正常完成路径停表，防同拍定时器误标（超时路径已触发，无害）
+
+        if _presend_timeout_hit and worker.isRunning():
+            # 超时且 worker 仍卡死：请求中断（线程内检查点自行退出，不
+            # terminate——强杀 OS 线程可能损坏解释器状态），上报错误并中止
+            # 本次发送（预处理结果不完整，不得继续对话流程）。
+            # ⚠️ 卡死线程**不可立即 deleteLater**：deleteLater 事件派发时线程
+            # 仍在运行 → "QThread: Destroyed while thread is still running"
+            # qFatal（0xC0000409 fail-fast）。改挂 finished 延迟回收：
+            # requestInterruption 促其自退，退出时由 finished 信号安全析构。
+            try:
+                worker.requestInterruption()
+            except Exception:
+                pass
+            try:
+                worker.finished.connect(worker.deleteLater)
+            except RuntimeError:
+                pass
+            logger.error(f"[ChatEngine] PreSendWorker timeout after {_PRESEND_TIMEOUT_MS}ms, aborting send")
+            self._emit(
+                "error",
+                f"消息预处理超时（{_PRESEND_TIMEOUT_MS // 1000}s），已中止本次发送",
+            )
+            return False
+
+        # T6-A: 释放 _PreSendWorker 的 QThread C++ 对象（走到这里线程必已结束，
+        # 直接 deleteLater 安全；正常路径与 _error 提前 return 分支都覆盖）。
         try:
             worker.deleteLater()
         except RuntimeError:
@@ -678,6 +732,7 @@ class UIEngine(BaseEngine):
                     # 缓存回 session，与 context_builder.build_messages 行为一致
                     if system_prompt and not getattr(session, "system_prompt", ""):
                         try:
+                            session._system_prompt_workdir = str(extra_context.get("project_root") or "")
                             session.system_prompt = system_prompt
                         except Exception:
                             pass
@@ -686,14 +741,20 @@ class UIEngine(BaseEngine):
         model = str(llm_config.get("模型名称", "gpt-4o") or "gpt-4o")
         # 本地估算校正系数（除数）：服务商能力 > app.config 覆盖 > 模型名兜底
         ratio = resolve_token_ratio(llm_config, model)
+        # 预算先行：既是缓存键的一部分（见下），也是 percent 分母
+        budget_tokens = max(1, self._conversation_core.context_builder.get_context_budget(llm_config))
 
-        # [PERF] 快照级缓存：键含消息版本/模型/权威值/系统提示，命中即返回拷贝。
+        # [PERF] 快照级缓存：键含消息版本/模型/权威值/系统提示/预算，命中即返回拷贝。
         # 背景：下方 project_for_ui（全量消息过 8 层 tier）+ 逐条 token 估算 +
         # breakdown 重算全部在主线程；消费方 _refresh_context_usage_indicator
         # 每轮落定/每工具结果后都调（500ms 节流只限频不限量），长会话线性劣化。
         # session._messages_version 由 set_messages/append 等写入口 bump，
         # 键不匹配即失效，无 TTL 也正确；校准因子 EMA 写回属副作用，同版本
         # 重复调用跳过无碍（同一观测不二次并入）。
+        # ⚠ budget_tokens / ratio 必须入键：二者来自 llm_config（用户改「上下文长度」/
+        # 声明_上下文长度），与消息版本、模型名、系统提示都不挂钩。漏掉会让改配置后
+        # 未发新消息时永久命中旧快照，圆环预算停在旧值，只有新建标签页（新 engine →
+        # 空缓存）才恢复（2026-11-16 用户实测）。
         _cache_key = (
             id(session),
             getattr(session, "_messages_version", 0),
@@ -702,16 +763,25 @@ class UIEngine(BaseEngine):
             from_api,
             len(session.messages),
             hash(system_prompt),
+            budget_tokens,
+            ratio,
         )
-        _cached = getattr(self, "_ctx_usage_cache", None)
-        if _cached and _cached.get("key") == _cache_key and _cached.get("value") is not None:
-            _snap = _cached["value"]
-            # 浅重建：防消费方（ring.set_usage）原地修改缓存内的 breakdown/compaction
-            return {
-                **_snap,
-                "compaction": dict(_snap.get("compaction", {}) or {}),
-                "breakdown": [dict(b) for b in (_snap.get("breakdown") or [])],
-            }
+        # [B3] 命中读走 hooks/UI 统一 store（键与 usage.py 同构）：同状态
+        # 的 hook 取用不再迫使 UI 侧失效重算，反之亦然。
+        from app.core.context.usage import _unified_snap_store, _unified_snapshot_key, _store_snapshot
+
+        _unified_key = _unified_snapshot_key(
+            session,
+            llm_config,
+            backend=self._backend,
+            api_prompt_tokens=api_prompt_tokens,
+            from_api=from_api,
+            budget_tokens=budget_tokens,
+            ratio=ratio,
+        )
+        _cached = _unified_snap_store.get(_unified_key)
+        if _cached is not None:
+            return self._snapshot_copy(_cached)
 
         # S2: 上下文投影（ui stage）— 与 send stage 共用同一 cascade，
         # 保证「UI 估算 = 实际发送量」是结构性一致，不再手工重复截断。
@@ -746,8 +816,6 @@ class UIEngine(BaseEngine):
         else:
             tools_tokens = int(count_tools_tokens(available_tools, model, ratio)) if available_tools else 0
             _cache.update({"key": _token_key, "tokens": tools_tokens, "timestamp": _time.monotonic()})
-
-        budget_tokens = max(1, self._conversation_core.context_builder.get_context_budget(llm_config))
         # 估算总量：系统提示 + 全部消息 + 工具定义（含模型分词校正系数）
         # est_total = sum(per_message_tokens) + tools_tokens，保证与下方 breakdown 之和
         # 内部自洽（scale 等比缩放基线准确）。
@@ -875,8 +943,25 @@ class UIEngine(BaseEngine):
             "breakdown": breakdown,
             "pruned_tokens": pruned_tokens,
         }
-        self._ctx_usage_cache = {"key": _cache_key, "value": snapshot}
-        return snapshot
+        # [B3] 写入统一 store（engine 旧 _ctx_usage_cache 退役）：hooks 侧
+        # 同键取用直接复用本产物。
+        _store_snapshot(_unified_key, snapshot)
+        return self._snapshot_copy(snapshot)
+
+    @staticmethod
+    def _snapshot_copy(snapshot: Dict[str, Any]) -> Dict[str, Any]:
+        """快照浅重建（含嵌套 breakdown/compaction 拷贝）。
+
+        缓存的写入值与返回值必须隔离：消费方（ring.set_usage / tooltip）会原地
+        改写 breakdown 等字段，直接回传缓存对象会反向污染缓存，之后每个命中者
+        都拿到脏值（2026-11-16 回归测试发现）。
+        """
+        snap = snapshot or {}
+        return {
+            **snap,
+            "compaction": dict(snap.get("compaction", {}) or {}),
+            "breakdown": [dict(b) for b in (snap.get("breakdown") or [])],
+        }
 
     @staticmethod
     def _update_token_calibration(session, model: str, observed_ratio: float) -> None:
@@ -1091,6 +1176,7 @@ class _PreSendWorker(QThread):
         hook_event: str | None = None,
         image_attachments: list | None = None,
         input_attachments: list | None = None,
+        turn_id: str | None = None,
         raw_input_text: str | None = None,
         ephemeral: bool = False,
     ):
@@ -1114,6 +1200,7 @@ class _PreSendWorker(QThread):
         self._hook_event = hook_event
         self._image_attachments = image_attachments
         self._input_attachments = input_attachments
+        self._turn_id = turn_id
         self._raw_input_text = raw_input_text
         self._ephemeral = ephemeral
 
@@ -1140,7 +1227,7 @@ class _PreSendWorker(QThread):
     def _do_hooks_and_build(self):
         """执行 hooks → 注入 session → build_messages → tools"""
         from app.core.conversation.backend import _inject_hook_to_session
-        from app.tools import get_builtin_tools_schema
+        from app.tools import compact_tool_schemas, get_builtin_tools_schema
 
         hook_mgr = self._hook_mgr
         session = self._session
@@ -1178,6 +1265,8 @@ class _PreSendWorker(QThread):
         # ---- 3. 添加用户消息 ----
         with self._lock:
             _add_kwargs = {}
+            if self._turn_id:
+                _add_kwargs["_turn_id"] = self._turn_id
             if self._hook_event:
                 _add_kwargs["_hook_event"] = self._hook_event
             if self._image_attachments:
@@ -1217,8 +1306,9 @@ class _PreSendWorker(QThread):
                 session_id=session_id,
             )
         else:
-            self._available_tools = get_builtin_tools_schema(
+            schemas = get_builtin_tools_schema(
                 self._agent_manager,
                 builtin_tools=self._tool_executor._builtin_tools if self._tool_executor else None,
                 session_id=session_id,
             )
+            self._available_tools = compact_tool_schemas(schemas)

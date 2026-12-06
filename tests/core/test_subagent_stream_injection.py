@@ -139,7 +139,7 @@ def test_register_metadata_exposes_injector():
     reg = _Registry()
     mod.register(reg)
     by_name = dict(reg.registered)
-    meta = by_name["subagent_para"]["metadata"]
+    meta = by_name["subagent"]["metadata"]
     injector = meta.get("subagent_result_injector")
     assert callable(injector), f"metadata 应注册注入器，实际: {meta}"
     assert injector is mod._inject_subagent_result

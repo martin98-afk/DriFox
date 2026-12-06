@@ -1,41 +1,67 @@
 # UI 插件系统架构
 
-> 核心架构概览，帮助理解 UI 插件的工作原理和集成点。
+> 从**插件作者视角**说明「我写的东西怎么被宿主接住」。内部实现细节不在这里——装机环境看不到主程序源码，也不需要看。
 
 ---
 
-## 一、整体架构
+## 一、整体流程
 
 ```
-┌─────────────────────────────────────────────────────────┐
-│  plugins/<plugin-name>/ui/                              │
-│  ├── __init__.py     → register_ui(registry) 入口       │
-│  ├── cards.py        → 浮动卡片 QWidget 子类             │
-│  └── renderers.py    → 内容块 HTML 渲染器函数             │
-└──────────────────────┬──────────────────────────────────┘
-                       │ register_ui(registry)
-                       ▼
-┌─────────────────────────────────────────────────────────┐
-│  app/core/ui_plugin_registry.py                          │
-│  ┌───────────────────────────────────────────────────┐  │
-│  │  UIPluginRegistry (单例)                           │  │
-│  │  ├─ _content_renderers: Dict[str, RendererInfo]   │  │
-│  │  ├─ _message_factories: List[FactoryInfo]         │  │
-│  │  ├─ _floating_cards: Dict[str, CardInfo]          │  │
-│  │  ├─ _welcome_tabs: Dict[str, WelcomeTabInfo]      │  │
-│  │  ├─ load_plugin() / unload_plugin()               │  │
-│  │  └─ _show_floating_card() → 创建/切换卡片         │  │
-│  └───────────────────────────────────────────────────┘  │
-└──────────────────────┬──────────────────────────────────┘
-                       │ 依赖注入
-                       ▼
-┌─────────────────────────────────────────────────────────┐
-│  app/main_widget.py                                      │
-│  ├─ _card_manager (CardManager)                         │
-│  ├─ 浮动卡片容器（BottomCardContainer / TopCardContainer）│
-│  └─ _load_all_ui_plugins() — 启动时批量加载              │
-└─────────────────────────────────────────────────────────┘
+① 你在插件里写                     ② 宿主加载时
+┌────────────────────────┐        ┌──────────────────────────┐
+│ plugins/<name>/ui/     │        │ PluginManager 读 plugin  │
+│ └── __init__.py        │───────▶│ .json 的 components.ui   │
+│     def register_ui(   │        │ → 发现有 ui/ 目录        │
+│         registry):     │        │ → import ui/__init__.py  │
+│       registry.xxx(...)│        │ → 调你的 register_ui()   │
+└────────────────────────┘        └───────────┬──────────────┘
+                                              │
+                                              ▼
+③ 注册表收下你的声明         ④ 运行时按需使用
+┌────────────────────────┐   ┌──────────────────────────┐
+│ UIPluginRegistry 单例  │   │ 用户点按钮/敲命令/开面板 │
+│ 记录：                 │──▶│ → 宿主构造你的 QWidget  │
+│ · 卡片（含方位/标题）  │   │ → 注入 ctx（能力+服务）  │
+│ · 侧栏项 / 输入按钮    │   │ → 挂到对应容器           │
+│ · 渲染器 / 输出方式    │   │                          │
+│ · 设置卡 / 工作台页    │   │ 卸载插件时自动注销全部   │
+└────────────────────────┘   └──────────────────────────┘
 ```
+
+**三个关键点**：
+
+1. **`register_ui(registry)` 是唯一入口**。宿主发现 `ui/__init__.py` 后调它一次，你在里面做完所有注册。
+2. **注册 ≠ 立即构造控件**。`widget_class` 只登记类型，用户第一次打开时才 `widget_class(parent=...)` 实例化。
+3. **卸载自动清理**。宿主按插件名记住你注册的全部条目，热重载/禁用时统一注销——你不需要写反注册逻辑。
+
+---
+
+## 二、插件能拿到什么
+
+注册时拿到的 `registry` 是注册入口；卡片/页面真正显示时拿到的是 **ctx**（context），里面有两层能力：
+
+| 来源 | 内容 | 特点 |
+|------|------|------|
+| `ctx["capabilities"]` | 101 个能力 ID（读会话、弹通知、发 HTTP…） | 按 manifest 声明裁剪，有审计，**优先用** |
+| `ctx["services"]` | 19 个宿主服务函数 | 恒注入不裁剪，贴内部实现，能力不够时才用 |
+
+```python
+def my_context_provider():
+    return {
+        "capabilities": {...},   # 宿主注入
+        "services": {...},       # 宿主注入
+    }
+
+registry.register_floating_card(
+    plugin_name="my-plugin",
+    card_id="my-card",
+    widget_class=MyCard,
+    container="right",
+    context_provider=my_context_provider,
+)
+```
+
+无 ctx 的场景（后台线程、独立弹窗、工具函数里）用 `caps_for(cap_id)` 取能力，见 `plugin-creator` 的 `plugin-surface.md`。
 
 ---
 
@@ -52,6 +78,13 @@ metadata 里声明 `"primary_entry": {"kind": "titlebar" | "sidebar", ...}` 可�
 - `container="top"`：显示在聊天上方（较少使用）
 - `container="left"` / `container="right"`：停靠在 Tab 窗口左右侧停靠区（类似 IDE 侧边栏）
 - `container="full"`：完整覆盖对话区（与系统配置卡片一致，走覆盖层）
+
+> 📌 **扩展点与 metadata 的权威清单位于 `plugin-creator` 技能**：
+> - 全部 34 个 UI 注册方法 → `plugin-creator/references/components/ui.md`
+> - metadata 键总表（含 `hide_sidebar` / `primary_entry` / `sidebar_group` / 工具侧 `protect` 等）→ `plugin-creator/references/components/metadata-keys.md`
+> - 侧栏三档可见性规则 → 同上 `ui.md` 的「侧栏可见性规则」节
+>
+> 本技能只维护「怎么写」的模板与踩坑，不重复维护清单，避免两边漂移。
 
 **生命周期**：
 1. 用户输入 `/card-id` → CommandCard 显示 → 回车执行
@@ -120,16 +153,20 @@ AI 工具返回 {"type": "custom", "custom_type": "xxx", "data": {...}}
 
 ---
 
-## 三、关键文件速查
+## 三、关键机制速查
 
-| 文件 | 职责 |
-|------|------|
-| `app/core/ui_plugin_registry.py` | 注册表单例 + 生命周期管理 |
-| `app/core/plugin_manager.py` | 插件扫描 + `ui` 组件自动检测 |
-| `app/widgets/cards/card_container.py` | CardContainer + 展开/折叠动画 |
-| `app/widgets/cards/card_manager.py` | CardManager 卡片状态管理 |
-| `app/main_widget.py` | `_load_all_ui_plugins()` 批量加载 + 依赖注入 |
-| `app/core/message_content.py` | `ensure_content_blocks()` + `content_to_markdown()` |
+下面这些是**运行时行为**，不是文件路径。装机环境里主程序是编译产物，没有 `.py` 可读；你要知道的是「谁负责什么」，而不是「去哪个文件看」。
+
+| 机制 | 谁负责 | 你能做什么 |
+|------|--------|-----------|
+| 注册表 | `UIPluginRegistry` 单例（`from app.plugins.registries.ui_plugin_registry import UIPluginRegistry`） | `get_instance()` 后调各 `register_*`；查已注册项用 `get_floating_cards()` / `get_sidebar_items()` 等 |
+| 插件扫描 | `PluginManager`（`from app.plugins.managers.plugin_manager import PluginManager`） | `get_instance()` 查已装插件；它按 `plugin.json` 的 `components` 自动发现 `ui/` 目录 |
+| 卡片容器与状态 | CardManager 管理显示/隐藏/互斥/停靠 | 插件不直接调它，用 `register_floating_card` 声明的 `container`；运行时切换方位走 `toggle_floating_card` |
+| 卡片展开/折叠 | 容器自带动画 | 卡片控件自己实现 `set_compact(bool)` 可自绘折叠态 |
+| 上下文注入 | 注册表在卡片显示时调你的 `context_provider` | 返回 dict 给卡片；用 `ctx["capabilities"]` 取能力 |
+| 消息内容归一化 | 宿主把消息转成统一 block 列表 | 你的渲染器/输出方式拿到的就是 block 列表，不用自己解析原始消息 |
+
+**要看真实实现**：`plugins/system-*` 系统插件的 `.py` 是明文的（装机环境可见），那是学写法最实际的材料。主程序内部的 `.py` 看不到，也**不需要看到**——本文列出的注册方法与契约就是全部可用面。
 
 ---
 
@@ -197,6 +234,15 @@ PluginManager.initialize()
   → destroy_all_windows()（独立弹窗统一销毁）
   → 其余清理按既有链路
 ```
+
+### 跨模块导入规则
+
+宿主不把插件的 `ui/` 目录注入 sys.path（曾因各插件 `ui/` 互相顶替 `import ui` 导致
+`No module named 'ui.speakup_ui'` 类事故）。插件运行时代码：
+
+- `ui/` 内部互引：用相对导入（`from .xxx import ...`）。宿主以 `ui_plugin_{name}` 包名加载，相对导入走 `__package__` 解析，不依赖 sys.path。
+- 与 hook / tool / 设置页共享单例或常量：放插件自有顶层包（如 `speakup_core/runtime.py`），或 `importlib.import_module("ui_plugin_{safe}.<mod>")`。
+- 禁止裸 `from ui.xxx import ...` 这类依赖宿主注入的顶层绝对导入（插件自带 tests 不受限）。
 
 ---
 

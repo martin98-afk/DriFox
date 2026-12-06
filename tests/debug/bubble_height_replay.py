@@ -170,5 +170,5 @@ def _patched_update_height(self):
 PlainTextViewer._update_height = _patched_update_height
 
 if __name__ == "__main__":
-    qapp = QApplication.instance() or QApplication(sys.argv)
+    qapp = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
     replay(qapp, SEED)

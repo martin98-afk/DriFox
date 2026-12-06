@@ -7,9 +7,9 @@
 - 重复安装幂等
 """
 
-from PyQt5.QtCore import QPoint, QPointF, Qt
-from PyQt5.QtGui import QWheelEvent
-from PyQt5.QtWidgets import QScrollArea, QWidget
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtGui import QWheelEvent
+from PySide6.QtWidgets import QScrollArea, QWidget
 
 from app.utils import wheel_guard
 
@@ -40,7 +40,7 @@ def test_spinbox_ignores_wheel(qapp):
     spin.setValue(5)
     spin.show()
     # 经应用过滤器分发，才走守卫逻辑
-    from PyQt5.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication
 
     pos = QPointF(spin.width() / 2, spin.height() / 2)
     ev = QWheelEvent(
@@ -73,7 +73,7 @@ def test_wheel_forwards_to_scroll_area(qapp):
     area.resize(300, 200)
     area.show()
 
-    from PyQt5.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication
 
     bar = area.verticalScrollBar()
     before = bar.value()

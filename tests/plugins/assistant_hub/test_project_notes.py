@@ -106,3 +106,51 @@ def test_hook_notes_respects_override(monkeypatch, tmp_path):
         "project_name": tmp_path.name,
     }
     assert m.hook_notes("BuildSystemPrompt", ctx) == ""
+
+
+def _notes(workdir):
+    return m.hook_notes("BuildSystemPrompt", {"project_root": str(workdir), "current_role": "subagent"})
+
+
+def test_notes_follow_worktree_to_cwd_order_and_override(tmp_path):
+    root = tmp_path / "linked"
+    leaf = root / "app" / "ui"
+    leaf.mkdir(parents=True)
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "AGENTS.md").write_bytes(b"outer repository")
+    (root / ".git").write_bytes(b"gitdir: ../.git/worktrees/linked")
+    (root / "AGENTS.md").write_bytes(b"root rules")
+    (leaf.parent / "AGENTS.md").write_bytes(b"shadowed rules")
+    (leaf.parent / "AGENTS.override.md").write_bytes(b"middle override")
+    (leaf / "AGENTS.md").write_bytes(b"local rules")
+    (leaf / "AGENTS.override.md").write_bytes(b"  ")
+    result = _notes(leaf)
+    assert result.index("root rules") < result.index("middle override") < result.index("local rules")
+    assert "[app/AGENTS.override.md]" in result
+    assert "outer repository" not in result and "shadowed rules" not in result
+
+
+def test_notes_do_not_create_template_in_repo_subdir(tmp_path):
+    (tmp_path / ".git").mkdir()
+    subdir = tmp_path / "src"
+    subdir.mkdir()
+    _notes(subdir)
+    assert not list(subdir.iterdir()) and not (tmp_path / "AGENTS.md").exists()
+
+
+def test_notes_standalone_initialization_and_empty_user_file(tmp_path):
+    (tmp_path / "AGENTS.md").write_bytes(b"outside")
+    project = tmp_path / "standalone"
+    project.mkdir()
+    assert m.INITIAL_TEMPLATE in _notes(project)
+    notes = project / "AGENTS.md"
+    notes.write_bytes(b"  ")
+    assert "outside" not in _notes(project)
+    assert notes.read_bytes() == b"  "
+
+
+def test_notes_byte_budget_preserves_utf8(tmp_path):
+    (tmp_path / "AGENTS.md").write_bytes(("甲" * 12000 + "尾部").encode())
+    result = _notes(tmp_path)
+    assert result.count("甲") == m._PROJECT_NOTES_BYTES // 3
+    assert "尾部" not in result and "32 KiB" in result and "�" not in result

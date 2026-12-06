@@ -61,11 +61,17 @@ class TestDetectKind:
         p.write_bytes(b"x")
         assert detect_kind(str(p)) == "image"
 
-    @pytest.mark.parametrize("name", ["a.py", "b.json", "c.md", "d.log", "e.yaml", "f.csv", "g.sh"])
+    @pytest.mark.parametrize("name", ["a.py", "b.json", "d.log", "e.yaml", "f.csv", "g.sh"])
     def test_text_extensions(self, tmp_path, name):
         p = tmp_path / name
         p.write_text("x", encoding="utf-8")
         assert detect_kind(str(p)) == "text"
+
+    @pytest.mark.parametrize("name", ["c.md", "notes.MARKDOWN"])
+    def test_markdown_extensions_open_rendered_view(self, tmp_path, name):
+        path = tmp_path / name
+        path.write_bytes(b"# Title")
+        assert detect_kind(str(path)) == "markdown"
 
     @pytest.mark.parametrize("name", ["Dockerfile", "Makefile", "LICENSE"])
     def test_text_by_bare_name(self, tmp_path, name):
@@ -325,6 +331,32 @@ class TestImageView:
             view.reset_zoom()
             assert view.zoom == pytest.approx(1.0)
             assert view._offset.x() == 0.0 and view._offset.y() == 0.0
+        finally:
+            view.deleteLater()
+
+    def test_pixel_scroll_zooms_and_shift_pans_within_image(self):
+        from PySide6.QtCore import QPoint, QPointF, Qt
+        from PySide6.QtGui import QPixmap, QWheelEvent
+
+        view = preview_mod._ImageView()
+        view.resize(200, 200)
+        view.set_pixmap(QPixmap(400, 100))
+
+        def wheel(pixels, angles, modifiers):
+            event = QWheelEvent(
+                QPointF(100, 100), QPointF(100, 100), pixels, angles, Qt.NoButton, modifiers, Qt.ScrollUpdate, False
+            )
+            view.wheelEvent(event)
+
+        try:
+            wheel(QPoint(0, 60), QPoint(0, 120), Qt.NoModifier)
+            assert view.zoom == pytest.approx(1.2)
+            wheel(QPoint(0, 7), QPoint(), Qt.ShiftModifier)
+            assert view._offset.x() == 7
+            wheel(QPoint(0, 400), QPoint(), Qt.ShiftModifier)
+            assert 7 < view._offset.x() <= 16 and view._offset.y() == 0
+            wheel(QPoint(), QPoint(0, -120), Qt.NoModifier)
+            assert view.zoom == pytest.approx(1.0) and view._offset.isNull()
         finally:
             view.deleteLater()
 

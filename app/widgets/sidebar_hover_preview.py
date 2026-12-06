@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint, QVariantAnimation, Qt, QTimer
+from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import QWidget
 
-from app.utils.design_tokens import Animations, Colors
+from app.utils.design_tokens import Animations
 from app.utils.motion import retarget
 
 
@@ -31,20 +32,19 @@ class HoverPreviewOverlay(QWidget):
     右缘外飞进来（用户实测否决），故内容定位采用右对齐负偏移方案。
     """
 
-    EDGE_INSET = 6  # 贴窗口外缘内缩，避让主窗口边缘 resize 命中区
+    EDGE_INSET = 8
+    MAX_HEIGHT = 520
 
     def __init__(self, window: QWidget, side: str, titlebar_h: int):
-        super().__init__(window, Qt.Tool | Qt.FramelessWindowHint)
+        super().__init__(window, Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
         assert side in ("left", "right")
         self._side = side
         self._titlebar_h = titlebar_h
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
-        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_Hover, True)  # 浮层自身接收 HoverEnter/Leave
+        self.setMouseTracking(True)
         self.setObjectName("hoverPreviewOverlay")
-        # 主题联动背景（task2 遗留项落地）：独立顶层窗口不继承宿主 QSS，
-        # 不设背景时画 palette 默认色（浅色），深色主题下呈白块。
-        self.refresh_style()
         # 不用 layout：动画期内容 frame 由 _place_at_width 手动右对齐定位
         # （reveal 语义，见类 docstring），layout 会强制 frame 等于浮层宽导致内容跟滑
         self._content: QWidget | None = None
@@ -53,18 +53,10 @@ class HoverPreviewOverlay(QWidget):
         self._current_w = 0  # 当前呈现宽度（动画逐帧更新，sync_to_window 用）
         self.hide()
 
-    def refresh_style(self) -> None:
-        """主题切换 / 构造时刷新浮层背景（宿主 _on_theme_changed 调用）
-
-        ★ 用 CONTENT_BG 实色而非 CARD_BG(alpha)：独立顶层窗口未开
-        WA_TranslucentBackground，QSS rgba 会落成不透明底，半透明无意义。
-        """
-        self.setStyleSheet(f"#hoverPreviewOverlay {{ background: {Colors.CONTENT_BG}; }}")
-
     # ── 定位：主窗口局部坐标 → 全局屏幕坐标 ──
 
     def _place_at_width(self, w: int) -> None:
-        """把浮层摆到主窗口边缘：顶接标题栏、底接窗口底、外缘对齐（全局坐标）。
+        """把浮层摆到主窗口边缘：标题栏下方留白，预览高度受可用空间限制（全局坐标）。
 
         reveal 语义：内容 frame 固定在最终屏幕位置（右缘贴浮层右缘、宽度等于
         目标宽，左缘伸出浮层左侧被裁剪），浮层宽度从 0 → 目标宽只改变可见范围，
@@ -73,8 +65,8 @@ class HoverPreviewOverlay(QWidget):
         if win is None:
             return
         ww, wh = win.width(), win.height()
-        top = self._titlebar_h
-        h = max(0, wh - top)
+        top = self._titlebar_h + self.EDGE_INSET
+        h = max(0, min(self.MAX_HEIGHT, wh - top - self.EDGE_INSET))
         w = max(0, min(int(w), ww - self.EDGE_INSET))
         local_x = (ww - self.EDGE_INSET - w) if self._side == "right" else self.EDGE_INSET
         g = win.mapToGlobal(QPoint(local_x, top))
@@ -113,6 +105,7 @@ class HoverPreviewOverlay(QWidget):
             return
         self.clear_content()
         widget.setParent(self)
+        widget.setMouseTracking(True)
         widget.show()
         self._content = widget
         self._layout_content(self.height())
@@ -123,6 +116,9 @@ class HoverPreviewOverlay(QWidget):
         ★ 只清引用、不动 parent：宿主滑出回调里是「clear_content → frame.hide()
         → reparent 回 splitter」的顺序，若此处 setParent(None)，可见的 frame 会
         闪现成独立顶层窗口一帧。parent 交调用方 reparent。"""
+        if self._slide is not None:
+            self._slide.stop()
+        self._current_w = 0
         self._content = None
 
     # ── 显隐（fade 语义保留为直切，动画走 slide_in/slide_out 几何滑入滑出） ──
@@ -155,6 +151,7 @@ class HoverPreviewOverlay(QWidget):
         ``_current_w``。
         """
         self._target_w = int(target_w)
+        self._place_at_width(self._current_w)
         self.show()
         self.raise_()
         if not retarget(
@@ -195,21 +192,34 @@ class HoverPreviewController:
     回调把「进入/退出预览」的具体动作（reparent、落位、还原 splitter）交给宿主。
     """
 
-    def __init__(self, overlay, can_preview, on_enter, on_leave, hide_delay_ms=300, show_delay_ms=250):
+    def __init__(
+        self,
+        overlay,
+        can_preview,
+        on_enter,
+        on_leave,
+        hide_delay_ms=300,
+        show_delay_ms=250,
+        button=None,
+    ):
         self._overlay = overlay
         self._can_preview = can_preview
         self._on_enter = on_enter
         self._on_leave = on_leave
         self._previewing = False
         self._show_pending = False  # 挂起的展开意图（_do_enter 的判据，防迟到触发）
-        self._hide_timer = QTimer()
+        self._hide_timer = QTimer(self._overlay)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.setInterval(int(hide_delay_ms))
         self._hide_timer.timeout.connect(self._do_leave)
-        self._show_timer = QTimer()
+        self._show_timer = QTimer(self._overlay)
         self._show_timer.setSingleShot(True)
         self._show_timer.setInterval(int(show_delay_ms))
         self._show_timer.timeout.connect(self._do_enter)
+        self._button = button
+        self._reconcile_timer = QTimer(self._overlay)
+        self._reconcile_timer.setInterval(80)
+        self._reconcile_timer.timeout.connect(self._reconcile_hover)
 
     def is_previewing(self) -> bool:
         return self._previewing
@@ -217,18 +227,31 @@ class HoverPreviewController:
     def on_button_hover(self, on: bool) -> None:
         if on:
             self._cancel_hide()
-            if not self._previewing and self._can_preview():
+            # ★ 只启动一次：_reconcile_timer 每 80ms 会补发一次 True，若无条件
+            #   start() 会把 250ms 的延时不断重置，计时器永不 timeout——
+            #   表现为 hover 按钮一直不展开（实测 show_timer 常驻 active）。
+            if not self._previewing and not self._show_pending and self._can_preview():
                 self._show_pending = True
                 self._show_timer.start()  # 延时展开：划过不触发，停稳才出
+            self._reconcile_timer.start()
         else:
             self._cancel_show()
             self._start_hide_if_previewing()
+            if not self._previewing:
+                self._reconcile_timer.stop()
 
     def on_overlay_hover(self, on: bool) -> None:
         if on:
             self._cancel_hide()
         else:
             self._start_hide_if_previewing()
+
+    def reset(self) -> None:
+        """宿主切换会话或显式开关时，取消预览及其待执行的计时。"""
+        self._cancel_show()
+        self._cancel_hide()
+        self._previewing = False
+        self._reconcile_timer.stop()
 
     def on_clicked(self) -> None:
         self._cancel_hide()
@@ -237,7 +260,11 @@ class HoverPreviewController:
             self._do_leave()
 
     def _start_hide_if_previewing(self) -> None:
-        if self._previewing:
+        # ★ 计时器已在跑时不重置：_reconcile_timer 每 80ms 会补发一次 False，
+        #   无条件 start() 会让 300ms 的缓收永不 timeout——表现为预览展开后
+        #   离开也不收回。真实往返仍正确：回到按钮/浮层走 _cancel_hide()，
+        #   再次离开时计时器未启动，会重新计满 300ms。
+        if self._previewing and not self._hide_timer.isActive():
             self._hide_timer.start()
 
     def _cancel_hide(self) -> None:
@@ -260,3 +287,21 @@ class HoverPreviewController:
         if self._previewing:
             self._previewing = False
             self._on_leave()
+        if not self._show_pending:
+            self._reconcile_timer.stop()
+
+    def _reconcile_hover(self) -> None:
+        """用全局光标位置补齐顶层窗口切换时丢失的 hover 事件。"""
+        cursor = QCursor.pos()
+        button_hover = False
+        button = self._button
+        if button is not None and button.isVisible():
+            button_hover = button.rect().contains(button.mapFromGlobal(cursor))
+        overlay_hover = self._overlay.isVisible() and self._overlay.frameGeometry().contains(cursor)
+        if button_hover:
+            self.on_button_hover(True)
+        elif overlay_hover:
+            self.on_overlay_hover(True)
+        else:
+            self.on_button_hover(False)
+            self.on_overlay_hover(False)

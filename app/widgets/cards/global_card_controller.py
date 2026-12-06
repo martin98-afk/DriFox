@@ -58,6 +58,7 @@ class GlobalCardController:
         # 若不加保护，会在 _settings_popup 赋值前递归构建多张设置卡（P024：重叠显示）。
         self._settings_popup_building = False
         self._provider_edit_card = None
+        self._return_to_settings_after_picker = True
         self._provider_picker_card = None
         self._provider_picker_popup = None
         # ── 服务商卡导航状态（卡内面包屑，单卡双视图）──
@@ -69,7 +70,7 @@ class GlobalCardController:
         # "settings" → 关卡片 + open_settings("provider")
         self._provider_origin: str = "picker"
         # 面包屑当前项文本（「添加: xxx」/「编辑: xxx」）
-        self._provider_form_title: str = "添加服务商"
+        self._provider_form_title: str = "添加供应商"
         # ── 服务商卡导航状态（卡内面包屑，单卡双视图）──
         # "picker" = 卡片墙；"edit" = 编辑表单。同一张卡（card_id="provider_picker"）
         # 内切换，全流程只占 1 个标题栏 tab。
@@ -187,7 +188,23 @@ class GlobalCardController:
             except Exception:
                 logger.warning(f"[GlobalCard] 移除 {card_id} replace tab 失败")
         self._card_manager.hide_card(card_id, GLOBAL_WINDOW_ID)
-        self._card_manager.show_card("settings", GLOBAL_WINDOW_ID)
+        if card_id in ("provider_picker", "provider_edit"):
+            self._release_provider_edit_form()
+        if card_id != "provider_picker" or self._return_to_settings_after_picker:
+            self._card_manager.show_card("settings", GLOBAL_WINDOW_ID)
+
+    def _release_provider_edit_form(self):
+        """编辑结束即释放一次性表单；下次进入原本就会重新构建。"""
+        form = self._provider_edit_popup
+        if form is None:
+            return
+        self._provider_edit_popup = None
+        for shell in (self._provider_picker_card, self._provider_edit_card):
+            if shell is not None:
+                shell.content_layout.removeWidget(form)
+                shell.clear_save_button()
+        form.hide()
+        form.dispose()
 
     # ───────────────────────────────────────────────────────────
     # 懒构建：系统设置大卡
@@ -233,14 +250,18 @@ class GlobalCardController:
             # 连接服务商添加/编辑信号
             self._settings_popup.llmProviderCard.showAddProviderCard.connect(self._show_provider_add_card)
             self._settings_popup.llmProviderCard.showEditProviderCard.connect(self._show_provider_edit_card)
-            # 连接 Hook 添加/编辑信号
-            self._settings_popup.hookListCard.showAddHookCard.connect(self._show_hook_add_card)
-            self._settings_popup.hookListCard.showEditHookCard.connect(self._show_hook_edit_card)
-            self._settings_popup.hookListCard.hooksChanged.connect(self._on_hook_toggled)
-            self._settings_popup.hookListCard.hookToggled.connect(self._on_hook_toggled_light)
-            # 连接 MCP 添加/编辑信号
-            self._settings_popup.mcpListCard.showAddCard.connect(self._show_mcp_add_card)
-            self._settings_popup.mcpListCard.showEditCard.connect(self._show_mcp_edit_card)
+            # 连接 Hook 添加/编辑信号（#39b）：hooks 页懒构造（主卡构造期
+            # hookListCard=None），改连主卡转发信号（永存在）；卡片在
+            # _build_hooks_page 构建时把自身信号转发到主卡——懒态不炸 + 进页后链路接通
+            self._settings_popup.showAddHookCard.connect(self._show_hook_add_card)
+            self._settings_popup.showEditHookCard.connect(self._show_hook_edit_card)
+            self._settings_popup.hooksChanged.connect(self._on_hook_toggled)
+            self._settings_popup.hookToggled.connect(self._on_hook_toggled_light)
+            # 连接 MCP 添加/编辑信号（#35）：MCP 页懒构造（主卡构造期 mcpListCard=None），
+            # 改连主卡转发信号（永存在）；卡片在 _build_mcp_page 构建时把自身信号
+            # 转发到主卡——懒态不炸 + 进 MCP 页后信号链接通（点「添加/编辑」可达）
+            self._settings_popup.showAddCard.connect(self._show_mcp_add_card)
+            self._settings_popup.showEditCard.connect(self._show_mcp_edit_card)
             # 注意：MCP 服务器开关/增删改均在各操作点（MCPListSettingCard）内自行完成 UI
             # 更新（开关=行级更新，增删改=局部 _refresh），此处不再把 serversChanged 接到
             # _on_mcp_servers_toggled 做全量重建，否则开关 MCP 时整卡闪烁/列表重建。
@@ -294,6 +315,21 @@ class GlobalCardController:
             self._settings_popup.raise_()
             self._settings_popup.activateWindow()
 
+    def open_gitee_settings(self):
+        """从引导页进入同一个账户卡，复用仓库选择、授权中止与结果提示。"""
+        self.open_settings("provider")
+        popup = self._settings_popup
+        popup._page_widgets["provider"].ensureWidgetVisible(popup.giteeCard)
+        if not self.cfg.gitee_bound.value:
+            popup.giteeCard._on_bind()
+
+    def open_secret_settings(self):
+        self.open_settings("provider")
+        popup = self._settings_popup
+        card = popup.secretModeCard
+        card.setExpand(True)
+        popup._page_widgets["provider"].ensureWidgetVisible(card.card)
+
     def on_settings_config_changed(self):
         """外观设置变更 → 刷新所有窗口的模型列表 + 批量主题刷新"""
 
@@ -314,7 +350,7 @@ class GlobalCardController:
         from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
         from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
 
-        self._provider_edit_card = BaseSettingsCard("服务商配置", icon_svg="大模型", parent=self._tab_manager)
+        self._provider_edit_card = BaseSettingsCard("供应商配置", icon_svg="大模型", parent=self._tab_manager)
         self._provider_edit_card.setMinimumHeight(300)
         self._provider_edit_card.set_height_mode("content")
         self._provider_edit_popup = ProviderEditCard(parent=self._provider_edit_card)
@@ -340,7 +376,7 @@ class GlobalCardController:
         from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
         from app.widgets.cards.settings.provider_picker_card import ProviderPickerCard
 
-        self._provider_picker_card = BaseSettingsCard("服务商", icon_svg="大模型", parent=self._tab_manager)
+        self._provider_picker_card = BaseSettingsCard("供应商", icon_svg="大模型", parent=self._tab_manager)
         self._provider_picker_card.setMinimumHeight(300)
         self._provider_picker_card.set_height_mode("content")
         self._provider_picker_popup = ProviderPickerCard(parent=self._provider_picker_card)
@@ -359,8 +395,9 @@ class GlobalCardController:
         )
         self._global_card_container.add_card("provider_picker", self._provider_picker_card)
 
-    def _show_provider_picker_card(self):
+    def _show_provider_picker_card(self, *, return_to_settings: bool = True):
         """显示服务商卡（卡片墙视图；添加服务商的统一入口）"""
+        self._return_to_settings_after_picker = return_to_settings
         self._ensure_provider_picker_card()
         self._provider_view = "picker"
         self._card_manager.hide_card("settings", GLOBAL_WINDOW_ID)
@@ -370,7 +407,7 @@ class GlobalCardController:
     def _mount_provider_view(self):
         """把当前视图 widget 装进服务商卡内容区（卡片墙 ↔ 编辑表单互斥挂载）
 
-        卸载的 widget 不销毁：卡片墙常驻复用（懒构建一次），表单在重建时才销毁。
+        卡片墙常驻复用；回到卡片墙代表丢弃编辑，及时释放一次性表单。
         """
         card = self._provider_picker_card
         layout = card.content_layout
@@ -380,6 +417,7 @@ class GlobalCardController:
             if w is not None:
                 w.hide()
         if self._provider_view == "picker":
+            self._release_provider_edit_form()
             wall = self._provider_picker_popup
             # 每次进入卡片墙视图都按当前注册表重建：provider 插件热装/卸载
             # 后注册表已变，懒构建的旧快照必须丢弃（装完插件再打开必是新内容）
@@ -397,7 +435,7 @@ class GlobalCardController:
                 card.set_save_button_handler(form._on_save)
                 card.set_breadcrumb(
                     [
-                        {"text": "服务商", "handler": self._on_provider_breadcrumb_root},
+                        {"text": "供应商", "handler": self._on_provider_breadcrumb_root},
                         {"text": self._provider_form_title},
                     ]
                 )
@@ -432,7 +470,7 @@ class GlobalCardController:
         """卡片墙选中某服务商 → 带预置参数进编辑表单（只补 API_KEY）"""
         self._enter_provider_edit_view(
             origin="picker",
-            title=f"添加: {provider_name}" if provider_name else "添加服务商",
+            title=f"添加: {provider_name}" if provider_name else "添加供应商",
             provider_name="",
             provider_info={},
             is_new=True,
@@ -440,10 +478,10 @@ class GlobalCardController:
         )
 
     def _show_provider_custom_card(self):
-        """「自定义服务商」→ 原手工表单（全参数自填）"""
+        """「自定义供应商」→ 原手工表单（全参数自填）"""
         self._enter_provider_edit_view(
             origin="picker",
-            title="添加服务商",
+            title="添加供应商",
             provider_name="",
             provider_info={},
             is_new=True,
@@ -470,10 +508,7 @@ class GlobalCardController:
 
         self._ensure_provider_picker_card()
         # 旧表单销毁（每次进入都重建——现状语义，表单状态不跨次保留）
-        old = self._provider_edit_popup
-        if old is not None:
-            old.setParent(None)
-            old.deleteLater()
+        self._release_provider_edit_form()
         self._provider_edit_popup = ProviderEditCard(
             provider_name=provider_name,
             provider_info=provider_info,
@@ -512,6 +547,7 @@ class GlobalCardController:
         display_name = provider_info.get("name", "") or provider_info.get("provider_name", config_id)
         if "provider_name" not in provider_info:
             provider_info["provider_name"] = display_name
+        self._return_to_settings_after_picker = True
         self._enter_provider_edit_view(
             origin="settings",
             title=f"编辑: {display_name}",
@@ -540,7 +576,7 @@ class GlobalCardController:
             _dialog = InfoDialog(
                 title="配置冲突",
                 content="该 (API_URL, API_KEY) 组合已被其他配置占用，请修改后重试。\n\n"
-                "同名服务商可以使用不同 base_url 分别配置（如 coding plan / 普通 plan），\n"
+                "同名供应商可以使用不同 base_url 分别配置（如 coding plan / 普通 plan），\n"
                 "但 (URL, KEY) 必须唯一。",
                 confirm_text="知道了",
                 parent=self._tab_manager,
@@ -578,7 +614,7 @@ class GlobalCardController:
 
         InfoBar.success(
             "已保存",
-            f"服务商 '{provider_name}' 已保存",
+            f"供应商 '{provider_name}' 已保存",
             parent=self._tab_manager,
             duration=2000,
             position=InfoBarPosition.BOTTOM,
@@ -626,7 +662,11 @@ class GlobalCardController:
         self._hook_edit_card.set_title("添加 Hook", icon_svg="hooks")
         hm = None
         if self._settings_popup is not None:
-            hm = self._settings_popup.hookListCard._hook_manager
+            # [懒态守卫 #39b] hooks 页未进入时 hookListCard=None，此时编辑卡无
+            # hook_manager 可用（HookEditCard 自带空管理器降级）
+            hook_card = self._settings_popup.hookListCard
+            if hook_card is not None:
+                hm = hook_card._hook_manager
         self._hook_edit_popup = HookEditCard(parent=self._hook_edit_card, hook_manager=hm)
         self._hook_edit_popup.saved.connect(self._on_hook_edit_saved)
         self._hook_edit_popup.closed.connect(self._on_hook_edit_closed)
@@ -648,7 +688,10 @@ class GlobalCardController:
         self._hook_edit_card.set_title("编辑 Hook", icon_svg="hooks")
         hm = None
         if self._settings_popup is not None:
-            hm = self._settings_popup.hookListCard._hook_manager
+            # [懒态守卫 #39b] 同添加编辑路径
+            hook_card = self._settings_popup.hookListCard
+            if hook_card is not None:
+                hm = hook_card._hook_manager
         self._hook_edit_popup = HookEditCard(hook_data=hook_data, parent=self._hook_edit_card, hook_manager=hm)
         self._hook_edit_popup.saved.connect(self._on_hook_edit_saved)
         self._hook_edit_popup.closed.connect(self._on_hook_edit_closed)
@@ -668,6 +711,10 @@ class GlobalCardController:
         if self._settings_popup is None:
             return
         hook_card = self._settings_popup.hookListCard
+        if hook_card is None:
+            # [懒态守卫 #39b] hooks 页未进入 → 编辑卡无从打开 → 残留回调安全早退
+            self._close_edit_card("hook_edit")
+            return
         original = self._hook_edit_popup.get_original_data()
         hook_id = original.get("id", "") if original else ""
         hm = hook_card._hook_manager
@@ -822,6 +869,10 @@ class GlobalCardController:
         if self._settings_popup is None:
             return
         mcp_card = self._settings_popup.mcpListCard
+        if mcp_card is None:
+            # MCP 页懒态守卫（#35）：编辑卡只能从 MCP 页打开，懒态下本回调
+            # 无从触发；防御时序（进页前收到残留回调）不炸
+            return
         from app.plugins.managers.plugin_manager import PluginManager
 
         pm = PluginManager.get_instance()
@@ -842,8 +893,13 @@ class GlobalCardController:
     def _on_mcp_edit_closed(self):
         """MCP 编辑关闭回调"""
         self._close_edit_card("mcp_edit")
-        if self._settings_popup is not None:
-            self._settings_popup.mcpListCard.refresh_connections()
+        if self._settings_popup is None:
+            return
+        mcp_card = self._settings_popup.mcpListCard
+        if mcp_card is None:
+            # MCP 页懒态守卫（#35）：同 _on_mcp_edit_saved
+            return
+        mcp_card.refresh_connections()
 
     def _on_mcp_edit_card_closed(self):
         """MCP 编辑卡片（SystemCardFrame）关闭回调 → 回到设置面板"""
@@ -937,6 +993,12 @@ class GlobalCardController:
         on_finished(result, selected)
 
     def _show_file_undo_diff(self, html, title):
+        host = self._tab_manager
+        if getattr(host, "workbench_panel", None) is not None and (owner := host.get_current_window()) is not None:
+            from app.widgets.ui_helpers import show_diff_viewer
+
+            show_diff_viewer(owner, html, title)
+            return
         self.show_diff_viewer(html, title)
         # ★ 不能用 type=Qt.UniqueConnection：diff 卡是 ensure_diff_viewer 懒建的复用
         #   单例，本方法每次进入都执行到 connect，重复连接时 UniqueConnection 会抛
@@ -996,6 +1058,9 @@ class GlobalCardController:
         if self._settings_popup is None:
             return
         hook_card = self._settings_popup.hookListCard
+        if hook_card is None:
+            # [懒态守卫 #39b] hooks 页未进入 → 无列表可刷新，安全早退
+            return
         hm = hook_card._hook_manager
         hooks_file = str(hook_card._hooks_config_file)
         if hm:
@@ -1010,8 +1075,13 @@ class GlobalCardController:
 
     def _on_hook_toggled_light(self, hook_id: str, enabled: bool):
         """Hook 单项开关同步 → 仅更新全局列表 Switch 状态"""
-        if self._settings_popup is not None:
-            self._settings_popup.hookListCard.update_toggle_state(hook_id, enabled)
+        if self._settings_popup is None:
+            return
+        hook_card = self._settings_popup.hookListCard
+        if hook_card is None:
+            # [懒态守卫 #39b] hooks 页未进入 → 无 Switch 可同步，安全早退
+            return
+        hook_card.update_toggle_state(hook_id, enabled)
 
     def _on_mcp_servers_toggled(self):
         """MCP 服务器开关变更 → 刷新全局列表
@@ -1048,6 +1118,8 @@ class GlobalCardController:
         from PySide6.QtWidgets import QWidget, QHBoxLayout
         from qfluentwidgets import InfoBar, InfoBarIcon, InfoBarPosition, PrimaryPushButton, PushButton
 
+        from app.widgets.cards.reminder_icon import ReminderIcon
+
         infobar = InfoBar(
             icon=InfoBarIcon.INFORMATION,
             title="绑定 Gitee 账号",
@@ -1058,6 +1130,7 @@ class GlobalCardController:
             position=InfoBarPosition.BOTTOM,
             parent=self._tab_manager,
         )
+        infobar.iconWidget.icon = ReminderIcon()
 
         btn_container = QWidget()
         btn_layout = QHBoxLayout(btn_container)

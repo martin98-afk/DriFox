@@ -234,3 +234,44 @@ class TestToolChangeRefresh:
         assert not svc._branch_cache, "工具侧写操作后分支缓存必须失效"
         assert refreshed == [mw1, mw2], "所有打开窗口都要重检，不只活跃窗口"
 
+class TestSwitchBackToMainRepo:
+    """回归：switch 到主仓库曾被 zombie 过滤静默拦截。
+
+    ``switch_to_worktree`` 对任何路径都跑 ``is_valid_worktree_link``，而主仓库
+    的 .git 是目录 → 恒 False → return。会话 cwd 因此永久停在被删的 worktree，
+    后续工具全部报「工作目录无效」。
+    """
+
+    def _stub_caps(self, monkeypatch):
+        service_mod = sys.modules["ui_plugin_worktree_manager.service"]
+        calls = []
+
+        def _cap(cap, host):
+            if cap == "project.workdir":
+                return {"switch": lambda project, path: calls.append(("persist", path))}
+            if cap == "workdir.write":
+                return lambda path: calls.append(("write", path))
+            return None
+
+        monkeypatch.setattr(service_mod, "_cap", _cap)
+        return calls
+
+    def test_main_repo_layout_skips_zombie_filter(self, svc, tmp_path, monkeypatch):
+        main = tmp_path / "repo"
+        main.mkdir()
+        (main / ".git").mkdir()  # 主仓库布局：.git 是目录
+        calls = self._stub_caps(monkeypatch)
+        mw = _mw(workdir=str(tmp_path / "elsewhere"))
+        monkeypatch.setattr(svc, "update_branch", lambda win: None)
+        assert svc.switch_to_worktree(mw, str(main)) is True
+        assert ("write", str(main)) in calls, "主仓库路径必须真正写入工作目录"
+
+    def test_zombie_worktree_still_rejected(self, svc, tmp_path, monkeypatch):
+        wt = tmp_path / "wt"
+        wt.mkdir()
+        (wt / ".git").write_text(f"gitdir: {tmp_path / 'missing-gitdir'}", encoding="utf-8")
+        calls = self._stub_caps(monkeypatch)
+        mw = _mw(workdir=str(tmp_path))
+        assert svc.switch_to_worktree(mw, str(wt)) is False
+        assert calls == [], "失效 worktree 不得写入工作目录"
+

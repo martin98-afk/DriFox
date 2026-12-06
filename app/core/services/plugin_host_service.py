@@ -19,6 +19,7 @@ PluginHostService — 应用级插件宿主服务（一个应用一个实例）
 import os
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
@@ -258,14 +259,56 @@ class PluginHostService(QObject):
 
             # 记录初始化前的状态，用于判断是否为首次初始化
             was_initialized = pm.is_initialized()
-            pm.initialize(app_data_dir)
+            # perf: 插件启动段子打点——拆黑盒 app_services_start 为
+            # plugin_scan / dir_signature / reload_agents 三段（纯打点零行为），
+            # 供 S2 裁决；dir_signature 段用运行时包装计时（实现体在
+            # plugin_manager.py，所有权在 #31，此处不改其文件）
+            _scan_t0 = time.perf_counter()
+            _sig_total_ms = 0.0
+            _orig_sig = getattr(pm, "_plugins_dir_signature", None)
+            if _orig_sig is not None:
+
+                def _timed_dir_signature(*args, **kwargs):
+                    nonlocal _sig_total_ms
+                    _t0 = time.perf_counter()
+                    try:
+                        return _orig_sig(*args, **kwargs)
+                    finally:
+                        _sig_total_ms += (time.perf_counter() - _t0) * 1000
+
+                pm._plugins_dir_signature = _timed_dir_signature
+            try:
+                pm.initialize(app_data_dir)
+            finally:
+                if _orig_sig is not None:
+                    try:
+                        pm._plugins_dir_signature = _orig_sig
+                    except Exception:
+                        pass
+            logger.debug(f"[StartupMark] plugin_scan 耗时 {(time.perf_counter() - _scan_t0) * 1000:.0f}ms")
+            logger.debug(f"[StartupMark] dir_signature 耗时 {_sig_total_ms:.0f}ms")
+
+            # 首个会话即可解析角色并执行 SessionStart 的技能配置。
+            if self._agent_manager is not None:
+                try:
+                    _t_am = time.perf_counter()
+                    self._agent_manager.reload_agents()
+                    logger.debug(
+                        f"[StartupMark] 同步段 reload_agents 耗时 "
+                        f"{(time.perf_counter() - _t_am) * 1000:.0f}ms"
+                    )
+                except Exception as e:
+                    logger.error(f"[PluginHost] 同步段加载 agents/hooks 失败: {e}")
 
             # 首次初始化时才需要全量重载智能体
             # 后续窗口复用已有的 PluginManager/AgentManager 单例数据
             if not was_initialized:
-                # AgentManager 重新从已启用插件加载智能体（关键路径）
-                if self._agent_manager:
-                    self._agent_manager.reload_agents()
+                # perf: [S1-B] reload_agents 延迟化（#36）：原同步段实测 172ms
+                # （#35 归因：首 agent 解析隐式触发插件工具全量冷加载，C 步已归位）。
+                # 挪入 deferred 队列（idle, 2s）后启动直减；消费方（欢迎页/命令
+                # 面板 agent 列表）由「计划一次」重载链与单例读时兜底补刷
+                # （先例 ：1452 主线程重载改计划一次）
+                self._reload_agents_deferred = True
 
                 # ── 非关键路径：延迟到窗口就绪后执行 ──
                 # 主题刷新、插件热更新监听、LSP 初始化不需要阻塞首帧显示
@@ -311,6 +354,11 @@ class PluginHostService(QObject):
         queue = DeferredTaskQueue()
         self._deferred_queue = queue
         queue.register("reloader", self._deferred_register_reloaders, delay_ms=2000)
+        # perf: [S1-B] reload_agents 延迟任务（#36）：agents/hooks 全量重载挪出启动段；
+        # 放在 reloader 之后执行无强依赖（bind_runtime 只绑实例不读注册表），
+        # 但排在其后可保证重载器注册表先就绪（热更新链一致）
+        queue.register("reload_agents", self._deferred_reload_agents, delay_ms=2000)
+        queue.add_order_constraint("reloader", "reload_agents")
         queue.register("themes", self._deferred_reload_themes, delay_ms=2000)
         queue.register("watcher", self._deferred_start_watcher, delay_ms=2000)
         queue.register("plugin_tools_rescan", self._deferred_rescan_plugin_tools, delay_ms=2000)
@@ -378,6 +426,21 @@ class PluginHostService(QObject):
             register_builtin_reloaders(get_reloader_registry())
         except Exception as e:
             logger.error(f"[PluginHost] 内置 reloader 注册失败: {e}")
+
+    def _deferred_reload_agents(self):
+        """[S1-B] 延迟执行 agents/hooks 全量重载（原 _init_plugin_system 同步段）。
+
+        幂等性：reload_agents 全量刷新（clear + 重装），mtime 缓存命中时 ~1ms。
+        """
+        try:
+            if self._agent_manager:
+                t0 = time.perf_counter()
+                self._agent_manager.reload_agents()
+                logger.debug(
+                    f"[StartupMark] reload_agents 耗时 {(time.perf_counter() - t0) * 1000:.0f}ms（deferred）"
+                )
+        except Exception as e:
+            logger.error(f"[PluginHost] 延迟 reload_agents 失败: {e}")
 
     def _deferred_reload_themes(self):
         """刷新主题"""
@@ -456,9 +519,11 @@ class PluginHostService(QObject):
         同步：对"已注册 + 已启用 + 未连接"的平台补启连接（幂等）。
         修复：初始化时已启用的 gateway 插件必须手动关闭/打开才连接。"""
         try:
-            from app.core.services.gateway_service import GatewayService
+            from app.core.services.gateway_access import get_gateway_service
 
-            GatewayService.get_instance().sync_platforms()
+            svc = get_gateway_service()
+            if svc is not None:
+                svc.sync_platforms()
         except Exception as e:
             logger.error(f"[PluginHost] gateway 平台补启失败: {e}")
 
@@ -769,6 +834,8 @@ class PluginHostService(QObject):
         # 保存 dedup 缓存引用给主线程：插件删除/清理路径需清空对应键，
         # 防止"删除 → 3s 内重装"被 _is_duplicate 误吞（review B3）
         self._watcher_dedup_cache = _dedup_cache
+        self._watcher_pending_changes = []
+        self._watcher_pending_lock = threading.Lock()
 
         def _rebuild_prefixes():
             """重建插件路径索引（在 watch 线程中调用）"""
@@ -828,9 +895,9 @@ class PluginHostService(QObject):
                         # 注册；否则（.drifox6/backups/ 等运行时数据目录）按误判丢弃。
                         # 旧逻辑无条件 break 导致「新装插件的首次变更」永远无法触发
                         # 注册，用户必须手动重启/重载才能看到新插件。
-                        parent_lower = str(parent.resolve()).lower().rstrip(os.sep)
+                        parent_lower = self._normalize_watch_path(parent)
                         in_watch_root = any(
-                            parent_lower.startswith(str(w).lower().rstrip(os.sep) + os.sep) for w in watch_paths
+                            parent_lower.startswith(self._normalize_watch_path(w) + "/") for w in watch_paths
                         )
                         if in_watch_root:
                             found.add(candidate_name)
@@ -841,9 +908,9 @@ class PluginHostService(QObject):
                                 f"插件根目录下，丢弃"
                             )
                         break  # 未注册分支处理完毕，跳出父目录链
-                    plugin_root = str(plugin.path.resolve()).lower()
-                    cp_lower = str(change_path).lower().replace("/", os.sep)
-                    if cp_lower == plugin_root or cp_lower.startswith(plugin_root + os.sep):
+                    plugin_root = self._normalize_watch_path(plugin.path)
+                    cp_lower = self._normalize_watch_path(change_path)
+                    if cp_lower == plugin_root or cp_lower.startswith(plugin_root + "/"):
                         found.add(candidate_name)
                     else:
                         logger.debug(
@@ -879,7 +946,7 @@ class PluginHostService(QObject):
                     # 过滤掉 .git/ __pycache__/ .pyc 等无关变更
                     relevant_changes = []
                     for change_type, change_path in changes:
-                        p = change_path.lower()
+                        p = self._normalize_watch_path(change_path)
                         # 跳过 git/__pycache__/pyc 等无关文件
                         if ".git" in p or "__pycache__" in p or p.endswith(".pyc"):
                             continue
@@ -911,42 +978,69 @@ class PluginHostService(QObject):
                     # reload_plugin_subsystems 兜底加载，pending 事件不丢失。
                     if self._watcher_suppressed():
                         self._watcher_pending_reload = True
+                        with self._watcher_pending_lock:
+                            self._watcher_pending_changes.extend(relevant_changes)
                         logger.info(
                             f"[PluginHost] 抑制窗口内收到 {len(relevant_changes)} 处变更，标记 pending 待合并重载"
                         )
                         _prev_suppressed = True
                         continue
 
-                    # 刚退出抑制窗口：若窗口内累积了 pending 变更，触发一次兜底重载
-                    # （经 _on_hot_reload_requested 去抖合并，仅 reload 一次），
-                    # 使被抑制的变更不丢失，且避免窗口结束后每批真实 emit 形成风暴。
-                    if _prev_suppressed and self._watcher_pending_reload:
-                        self._watcher_pending_reload = False
-                        logger.info("[PluginHost] 抑制窗口结束，合并触发一次兜底重载（消费 pending）")
-                        self._hot_reload_requested.emit("", "")  # 空名 → reload_plugin_subsystems
-                    _prev_suppressed = False
-
                     current_prefixes = _prefixes_ref[0]
+
+                    # 刚退出抑制窗口：消费已保存的路径变更，按插件精准派发。
+                    # 旧实现只保存 bool 并发出空名请求，任何插件安装/同步都会
+                    # 进入全量重载，正在使用的其他插件也随之被销毁重建。
+                    if _prev_suppressed and self._watcher_pending_reload:
+                        with self._watcher_pending_lock:
+                            pending_changes = list(self._watcher_pending_changes)
+                            self._watcher_pending_changes.clear()
+                            self._watcher_pending_reload = False
+                        logger.info(
+                            f"[PluginHost] 抑制窗口结束，消费 {len(pending_changes)} 处变更并精准派发"
+                        )
+                        if not self._emit_precise_known_changes(pending_changes, current_prefixes):
+                            current_prefixes = self._build_plugin_path_index()
+                            _prefixes_ref[0] = current_prefixes
+                        if not self._emit_precise_known_changes(pending_changes, current_prefixes):
+                            for new_name in sorted(_try_identify_new_plugins(pending_changes)):
+                                if _PM.get_instance().has_plugin(new_name):
+                                    continue
+                                self._hot_reload_requested.emit(self._NEW_PLUGIN_SENTINEL, new_name)
+                    _prev_suppressed = False
 
                     # 识别变更所属插件
                     plugin_name = self._identify_plugin_from_changes(relevant_changes, current_prefixes)
 
                     if plugin_name == "__ALL__":
-                        # 跨插件批量变更：整批合并为一次全量重载请求（emit 空名）。
-                        # 历史问题：原实现逐 (插件,组件) emit——39 插件批次实测产生 90+ 个
-                        # 排队信号（22 秒 148 次 emit），主线程「首个同步全量重载 + 300ms
-                        # 去抖合并全量重载」背靠背执行，中间还夹着几十个信号事件排队处理，
-                        # UI 长冻结。逐个 emit 的精准性被下游去抖合并完全抵消，纯增开销。
-                        # 现改为一次 emit("", "") → reload_plugin_subsystems 精准路径：
-                        # rescan diff 对 added/removed/changed 逐插件精准处理（根目录删除
-                        # 必然进 removed 清理），语义覆盖原逐组件 emit + _root_deleted 兜底。
+                        # 跨插件批次仍按插件和组件拆分。把不同插件折叠成空名请求
+                        # 会进入全量重载链，导致无关插件的 UI 和正在进行的对话被重建。
                         affected_plugins = self._identify_all_affected_plugins(relevant_changes, current_prefixes)
                         logger.info(
                             f"[PluginHost] 跨插件文件变更 ({len(relevant_changes)} 处，"
                             f"涉及 {len(affected_plugins)} 个插件: {', '.join(sorted(affected_plugins))})，"
-                            f"合并为一次全量重载请求"
+                            f"按插件精准派发"
                         )
-                        self._hot_reload_requested.emit("", "")
+                        for affected_name in sorted(affected_plugins):
+                            affected_components = self._identify_all_components_from_changes(
+                                relevant_changes, current_prefixes, affected_name
+                            )
+                            if affected_components:
+                                affected_components = self._coalesce_manifest_dispatch(
+                                    affected_components, affected_name
+                                )
+                                for component in sorted(
+                                    affected_components,
+                                    key=lambda c: self._COMPONENT_ORDER.get(c, 99),
+                                ):
+                                    if _is_duplicate(affected_name, component):
+                                        continue
+                                    self._hot_reload_requested.emit(affected_name, component)
+                                continue
+                            if self._confirm_plugin_root_deleted(
+                                affected_name, current_prefixes, relevant_changes
+                            ):
+                                self._hot_reload_requested.emit(affected_name, "")
                     elif plugin_name:
                         # 识别变更所属组件（agents/hooks/commands/themes/skills/mcp/lsp/ui）
                         # 多组件批处理：一次 watchfiles batch 中可能同时修改多个组件目录
@@ -957,6 +1051,9 @@ class PluginHostService(QObject):
                             relevant_changes, current_prefixes, plugin_name
                         )
                         if all_components:
+                            # __manifest__ 覆盖全组件：同批再派发 ui/agents 等具体组件等于白跑
+                            # 一遍（ui 会被完整 import 两次），见 _coalesce_manifest_dispatch。
+                            all_components = self._coalesce_manifest_dispatch(all_components, plugin_name)
                             # 按优先级排序（agents 先于 commands 先于 skills 等）
                             ordered = sorted(all_components, key=lambda c: self._COMPONENT_ORDER.get(c, 99))
                             for component in ordered:
@@ -1008,6 +1105,8 @@ class PluginHostService(QObject):
                                         new_name, relevant_changes
                                     )
                                     if _identified:
+                                        # 同批含 __manifest__ → 全量分支已覆盖，丢弃其余组件
+                                        _identified = self._coalesce_manifest_dispatch(_identified, new_name)
                                         for _comp in _identified:
                                             if _is_duplicate(new_name, _comp):
                                                 continue
@@ -1039,10 +1138,13 @@ class PluginHostService(QObject):
                                     # 仅运行时数据文件变更（如 bridge.json 等 Modified/已存在目录）
                                     # 不算新增，继续走已知插件增量/跳过，避免全量加载。
                                     _plugin = _PM.get_instance().get_plugin(new_name)
-                                    _root_path = str(_plugin.path.resolve()).lower().rstrip("\\/")
+                                    _root_path = self._normalize_watch_path(_plugin.path)
                                     _is_fresh_install = any(
                                         ct == 1
-                                        and (cp.lower() == _root_path or cp.lower().startswith(_root_path + os.sep))
+                                        and (
+                                            self._normalize_watch_path(cp) == _root_path
+                                            or self._normalize_watch_path(cp).startswith(_root_path + "/")
+                                        )
                                         for ct, cp in relevant_changes
                                     )
                                     if _is_fresh_install:
@@ -1067,6 +1169,8 @@ class PluginHostService(QObject):
                                         new_name, relevant_changes
                                     )
                                     if _identified:
+                                        # 同批含 __manifest__ → 全量分支已覆盖，丢弃其余组件
+                                        _identified = self._coalesce_manifest_dispatch(_identified, new_name)
                                         for _comp in _identified:
                                             if _is_duplicate(new_name, _comp):
                                                 continue
@@ -1116,6 +1220,72 @@ class PluginHostService(QObject):
             or time.time() < self._suppress_watcher_until
             or time.time() < self._watcher_baseline_until
         )
+
+    def consume_watcher_pending(self) -> bool:
+        """Consume suppressed file changes without falling back to a global reload."""
+        lock = self.__dict__.get("_watcher_pending_lock")
+        if lock is None:
+            if not getattr(self, "_watcher_pending_reload", False):
+                return False
+            pending_changes = list(self.__dict__.get("_watcher_pending_changes", []))
+            self.__dict__.get("_watcher_pending_changes", []).clear()
+        else:
+            with lock:
+                if not self._watcher_pending_reload:
+                    return False
+                pending_changes = list(self._watcher_pending_changes)
+                self._watcher_pending_changes.clear()
+                self._watcher_pending_reload = False
+        if lock is None:
+            self._watcher_pending_reload = False
+        if not pending_changes:
+            return False
+        prefixes_ref = self.__dict__.get("_watcher_prefixes_ref")
+        prefixes = prefixes_ref[0] if prefixes_ref else self._build_plugin_path_index()
+        if self._emit_precise_known_changes(pending_changes, prefixes):
+            return True
+        prefixes = self._build_plugin_path_index()
+        if prefixes_ref is not None:
+            prefixes_ref[0] = prefixes
+        if self._emit_precise_known_changes(pending_changes, prefixes):
+            return True
+        for new_name in sorted(self._identify_new_plugin_names(pending_changes)):
+            from app.plugins.managers.plugin_manager import PluginManager
+
+            if PluginManager.get_instance().has_plugin(new_name):
+                continue
+            self._hot_reload_requested.emit(self._NEW_PLUGIN_SENTINEL, new_name)
+        return True
+
+    def _identify_new_plugin_names(self, changes) -> set[str]:
+        """Find newly written plugin manifests in a suppressed batch."""
+        import json
+
+        names: set[str] = set()
+        from app.plugins.managers.plugin_manager import PluginManager
+
+        pm = PluginManager.get_instance()
+        watch_roots = []
+        if getattr(pm, "_SYSTEM_PLUGIN_DIR", None) is not None:
+            watch_roots.append(Path(pm._SYSTEM_PLUGIN_DIR))
+        if getattr(pm, "_app_data_dir", None) is not None:
+            watch_roots.append(Path(pm._app_data_dir) / pm._USER_PLUGIN_DIR_NAME)
+        for _, change_path in changes:
+            path = Path(change_path)
+            for parent in (path, *path.parents):
+                manifest = parent / ".drifox-plugin" / "plugin.json"
+                if not manifest.exists():
+                    manifest = parent / ".claude-plugin" / "plugin.json"
+                if not manifest.exists():
+                    continue
+                try:
+                    name = json.loads(manifest.read_text(encoding="utf-8")).get("name", parent.name)
+                except (OSError, ValueError):
+                    name = parent.name
+                if any(self._normalize_watch_path(parent).startswith(self._normalize_watch_path(root) + "/") for root in watch_roots):
+                    names.add(name)
+                break
+        return names
 
     def finish_watcher_baseline(self) -> None:
         """启动装载完成，提前收口 watcher 基线期（留 2s 缓冲后恢复即时热更新）。
@@ -1183,7 +1353,11 @@ class PluginHostService(QObject):
         for path, name in plugin_prefixes.items():
             if name != plugin_name:
                 continue
-            if not any(ct == 3 and cp.lower() == path for ct, cp in relevant_changes):
+            normalized_path = PluginHostService._normalize_watch_path(path)
+            if not any(
+                ct == 3 and PluginHostService._normalize_watch_path(cp) == normalized_path
+                for ct, cp in relevant_changes
+            ):
                 continue
             # prefix 为小写路径；Windows 文件系统大小写不敏感，isdir 可直接核实
             if os.path.isdir(path):
@@ -1207,9 +1381,14 @@ class PluginHostService(QObject):
         pm = PluginManager.get_instance()
         prefixes = {}
         for plugin in pm.list_plugins():
-            path = str(plugin.path.resolve()).lower().rstrip("\\/")
+            path = self._normalize_watch_path(plugin.path)
             prefixes[path] = plugin.name
         return prefixes
+
+    @staticmethod
+    def _normalize_watch_path(path: Any) -> str:
+        """Normalize watchfiles paths before plugin-prefix comparisons."""
+        return str(path).replace("\\", "/").rstrip("/").lower()
 
     def _identify_plugin_from_changes(self, changes: list, plugin_prefixes: Dict[str, str]) -> Optional[str]:
         """从变更文件路径识别所属插件名称
@@ -1228,10 +1407,11 @@ class PluginHostService(QObject):
 
         found = set()
         for _, change_path in changes:
-            cp = change_path.lower()
+            cp = self._normalize_watch_path(change_path)
             for prefix in sorted_prefixes:
+                prefix = self._normalize_watch_path(prefix)
                 # 精确匹配目录本身 或 匹配目录内文件
-                if cp == prefix or cp.startswith(prefix + os.sep):
+                if cp == prefix or cp.startswith(prefix + "/"):
                     found.add(plugin_prefixes[prefix])
                     break
 
@@ -1262,9 +1442,10 @@ class PluginHostService(QObject):
         sorted_prefixes = sorted(plugin_prefixes.keys(), key=len, reverse=True)
         found: set = set()
         for _, change_path in changes:
-            cp = change_path.lower()
+            cp = self._normalize_watch_path(change_path)
             for prefix in sorted_prefixes:
-                if cp == prefix or cp.startswith(prefix + os.sep):
+                prefix = self._normalize_watch_path(prefix)
+                if cp == prefix or cp.startswith(prefix + "/"):
                     found.add(plugin_prefixes[prefix])
                     break
         return found
@@ -1326,16 +1507,26 @@ class PluginHostService(QObject):
             return set()
 
         from app.plugins.kernel import KNOWN_COMPONENTS, ROOT_FILE_COMPONENTS
+        from app.plugins.managers.plugin_manager import PluginManager
 
         components: set = set()
+        pm = PluginManager.get_instance()
+        plugin = pm.get_plugin(plugin_name) if hasattr(pm, "get_plugin") else None
+        plugin_root = Path(plugin.path) if plugin is not None else Path(plugin_path)
         for _, change_path in changes:
-            cp = change_path.lower()
-            if cp == plugin_path:
+            cp = self._normalize_watch_path(change_path)
+            normalized_plugin_path = self._normalize_watch_path(plugin_path)
+            if cp == normalized_plugin_path:
                 continue  # 插件根目录本身变更，留给后续逻辑判断
-            if cp.startswith(plugin_path + os.sep):
-                rel = cp[len(plugin_path) + 1 :]  # 去掉 "plugin_path\"
-                first_seg = rel.split(os.sep)[0] if os.sep in rel else rel
+            if cp.startswith(normalized_plugin_path + "/"):
+                rel = cp[len(normalized_plugin_path) + 1 :]
+                first_seg = rel.split("/")[0]
                 if first_seg in KNOWN_COMPONENTS:
+                    if first_seg == "tools":
+                        from app.plugins.managers.plugin_manager import _has_tool_register
+
+                        if not _has_tool_register(plugin_root / "tools"):
+                            continue
                     components.add(first_seg)
                     continue
                 # 根目录的关键文件（如 .mcp.json）映射到对应组件
@@ -1365,18 +1556,23 @@ class PluginHostService(QObject):
         if not plugin:
             return []
 
-        plugin_path = str(plugin.path.resolve()).lower().rstrip("\\/")
+        plugin_path = self._normalize_watch_path(plugin.path)
         from app.plugins.kernel import KNOWN_COMPONENTS, ROOT_FILE_COMPONENTS
 
         components: set = set()
         for _, change_path in changes:
-            cp = change_path.lower()
+            cp = self._normalize_watch_path(change_path)
             if cp == plugin_path:
                 continue
-            if cp.startswith(plugin_path + os.sep):
+            if cp.startswith(plugin_path + "/"):
                 rel = cp[len(plugin_path) + 1 :]
-                first_seg = rel.split(os.sep)[0] if os.sep in rel else rel
+                first_seg = rel.split("/")[0]
                 if first_seg in KNOWN_COMPONENTS:
+                    if first_seg == "tools":
+                        from app.plugins.managers.plugin_manager import _has_tool_register
+
+                        if not _has_tool_register(Path(plugin.path) / "tools"):
+                            continue
                     components.add(first_seg)
                     continue
                 if first_seg in ROOT_FILE_COMPONENTS:
@@ -1385,6 +1581,68 @@ class PluginHostService(QObject):
         if not components:
             return []
         return sorted(components, key=lambda c: self._COMPONENT_ORDER.get(c, 99))
+
+    @staticmethod
+    def _coalesce_manifest_dispatch(components, plugin_name: str = ""):
+        """同批变更含 __manifest__ 时归并为一次全量派发
+
+        __manifest__ 分支会遍历该插件**全部**已声明组件逐个重载（见
+        _reload_single_plugin），同批再派发 ui/agents 等具体组件等于白跑一遍。
+        实测 29 文件批量保存同时命中 ui+__manifest__：ui 被完整 import 两次
+        （rmtree __pycache__ + exec 整个 ui 包），主线程双倍占用。
+
+        Returns:
+            与入参同类型（set 或 list）；含 __manifest__ 时只保留它
+        """
+        if "__manifest__" not in components or len(components) <= 1:
+            return components
+        if plugin_name:
+            logger.debug(
+                f"[PluginHost] 插件 [{plugin_name}] 同批含 __manifest__，"
+                f"归并派发（丢弃 {sorted(c for c in components if c != '__manifest__')}）"
+            )
+        return ["__manifest__"] if isinstance(components, list) else {"__manifest__"}
+
+    def _emit_precise_known_changes(self, changes, prefixes) -> bool:
+        """Emit per-plugin requests for a batch whose paths are already known."""
+        identified = self._identify_plugin_from_changes(changes, prefixes)
+        if identified == "__ALL__":
+            names = self._identify_all_affected_plugins(changes, prefixes)
+        elif identified:
+            names = {identified}
+        else:
+            return False
+        for name in sorted(names):
+            components = self._identify_all_components_from_changes(changes, prefixes, name)
+            if components:
+                components = self._coalesce_manifest_dispatch(components, name)
+                for component in sorted(components, key=lambda c: self._COMPONENT_ORDER.get(c, 99)):
+                    if not self._is_watcher_duplicate(name, component):
+                        self._hot_reload_requested.emit(name, component)
+            elif self._confirm_plugin_root_deleted(name, prefixes, changes):
+                self._hot_reload_requested.emit(name, "")
+        return True
+
+    def _is_watcher_duplicate(self, plugin_name: str, component: str) -> bool:
+        """Check and stamp a watcher request in a thread-safe way."""
+        cache = self.__dict__.get("_watcher_dedup_cache")
+        lock = self.__dict__.get("_watcher_dedup_lock")
+        if cache is None:
+            return False
+        now = time.time()
+        key = (plugin_name, component)
+        if lock is None:
+            previous = cache.get(key, 0.0)
+            if now - previous < 10.0:
+                return True
+            cache[key] = now
+            return False
+        with lock:
+            previous = cache.get(key, 0.0)
+            if now - previous < 10.0:
+                return True
+            cache[key] = now
+        return False
 
     def _on_hot_reload_requested(self, plugin_name: str, component: str):
         """主线程中执行的插件热更新
@@ -1614,47 +1872,70 @@ class PluginHostService(QObject):
         targets = getattr(self, "_pending_reload_targets", set())
         self._pending_reload_targets = set()
         try:
-            # 精准目标与全量目标共存时，精准目标不能被丢弃：全量路径的 rescan diff
-            # 对「仅组件内部文件变更」恒为空（目录签名短路），兜底探测只覆盖
-            # tools/providers/ui —— agents/hooks/commands/themes/skills 的改动
-            # 在同批混合场景下会被整批吞掉。此处先逐个精准执行，再补一次全量。
-            # 排序：targets 是 set，遍历序不定会让「同插件多组件」的执行顺序随机
-            # （root 分支与具体组件分支互相覆盖 result）。
+            # 精准目标与全量目标共存时，精准目标不能被丢弃。按插件聚合结果，
+            # 这样同一插件的一批组件只广播一次，同时保留每个插件的归属。
             global_full = ("", "") in targets
             precise = sorted(t for t in targets if t != ("", ""))
-            result: dict = {}
+            results_by_plugin: dict[str, dict] = {}
             for plugin_name, component in precise:
                 sub = self._do_single_reload(plugin_name, component)
-                if not result:
-                    result = sub
+                current = results_by_plugin.get(plugin_name)
+                if current is None:
+                    results_by_plugin[plugin_name] = dict(sub)
                 else:
-                    self._merge_reload_result(result, sub, tuple(sub.keys()))
+                    self._merge_reload_result(current, sub, tuple(sub.keys()))
             if global_full or not targets:
                 full = self.reload_plugin_subsystems()
-                if not result:
-                    result = full
-                else:
-                    self._merge_reload_result(result, full, tuple(full.keys()))
-            self.emit_plugin_changed(result)
+                self.emit_plugin_changed(full)
+            for plugin_name, result in results_by_plugin.items():
+                self._emit_targeted_plugin_changed(result, plugin_name)
         except Exception as e:
             logger.error(f"[PluginHost] 插件热更新失败: {e}")
         finally:
             self._rebuild_watcher_prefixes()
 
+    def _emit_targeted_plugin_changed(self, result: dict, plugin_name: str) -> None:
+        """Broadcast a debounced result with its plugin identity.
+
+        A few headless callers replace ``emit_plugin_changed`` with a one-argument
+        probe.  Keep those probes usable while the production signal receives the
+        precise plugin name.
+        """
+        import inspect
+
+        emitter = self.emit_plugin_changed
+        try:
+            inspect.signature(emitter).bind(result, plugin_name)
+        except (TypeError, ValueError):
+            emitter(result)
+        else:
+            emitter(result, plugin_name)
+
     def _do_single_reload(self, plugin_name: str, component: str) -> dict:
         """执行单条增量重载（不含 emit / 广播 / 索引重建，由 _flush_reload_intents 统一处理）"""
-        if plugin_name == self._NEW_PLUGIN_SENTINEL:
-            # 新增插件：只扫描这一个插件目录，增量加载其组件。
-            # 不再"已注册则降级为空组件跳过"——watch 线程可能在 emit 前
-            # 对全新安装的插件做过 rescan 注册（组件尚未加载），此时
-            # 降级为空组件（""）会全 False 跳过，导致重装后的插件组件
-            # 永不生效。_reload_new_plugin 对已注册插件幂等（组件错重载，
-            # UI/LSP 先卸载后加载），可直接复用。
-            return self._reload_new_plugin(component)
-        elif plugin_name:
-            return self._reload_single_plugin(plugin_name, component)
-        else:
-            return self.reload_plugin_subsystems()
+        t0 = time.perf_counter()
+        try:
+            if plugin_name == self._NEW_PLUGIN_SENTINEL:
+                # 新增插件：只扫描这一个插件目录，增量加载其组件。
+                # 不再"已注册则降级为空组件跳过"——watch 线程可能在 emit 前
+                # 对全新安装的插件做过 rescan 注册（组件尚未加载），此时
+                # 降级为空组件（""）会全 False 跳过，导致重装后的插件组件
+                # 永不生效。_reload_new_plugin 对已注册插件幂等（组件错重载，
+                # UI/LSP 先卸载后加载），可直接复用。
+                return self._reload_new_plugin(component)
+            elif plugin_name:
+                return self._reload_single_plugin(plugin_name, component)
+            else:
+                return self.reload_plugin_subsystems()
+        finally:
+            # 热重载性能定位：主线程同步执行的整段后端耗时（模块 import / 解析 /
+            # 注册表重建），是热重载卡顿的第一段；广播段另见 main_widget。
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+            if elapsed_ms >= 20.0:
+                logger.info(
+                    f"[HotReload-Perf] 后端重载 {plugin_name or '(全量)'}"
+                    f" / {component or '(全部组件)'} 耗时 {elapsed_ms:.0f}ms"
+                )
 
     def _rebuild_watcher_prefixes(self):
         """重建 watchfiles 线程的插件路径索引（主线程调用）"""
@@ -1726,10 +2007,18 @@ class PluginHostService(QObject):
             # 不清理则 hooks/agents/commands/lsp 沿用旧注册（旧模块闭包），
             # 重装后仍能被旧代码执行，且新代码的 hooks 可能被去重跳过。
             if legacy_components:
+                from app.plugins.loaders.runtime_component_loader import _LOADER_SPECS
+
+                # 仍存在的运行时组件自行事务替换；预先卸载会丢掉失败时可用的旧版。
+                legacy_components = {
+                    key: present for key, present in legacy_components.items()
+                    if key not in _LOADER_SPECS or not comps.get(key)
+                }
                 _scratch = {k: (0 if k == "agents" else False) for k in _KC}
-                self._cleanup_removed_plugin_components(
-                    plugin_name, legacy_components, _scratch, tuple(_KC), manifest=legacy_manifest
-                )
+                if any(legacy_components.values()):
+                    self._cleanup_removed_plugin_components(
+                        plugin_name, legacy_components, _scratch, tuple(_KC), manifest=legacy_manifest
+                    )
                 logger.info(f"[PluginHost] 新插件「{plugin_name}」存在旧注册，已先执行完整卸载")
             logger.info(f"[PluginHost] 检测到新插件「{plugin_name}」，执行增量加载")
 
@@ -1806,9 +2095,7 @@ class PluginHostService(QObject):
                 try:
                     from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
-                    UIPluginRegistry.get_instance().load_plugin(plugin_name, plugin.path)
-                    result["ui"] = True
-                    logger.info(f"[PluginHost] Plugin '{plugin_name}' UI 组件已加载")
+                    result["ui"] = UIPluginRegistry.get_instance().ensure_plugin_loaded(plugin_name, plugin.path)
                 except Exception as e:
                     logger.error(f"[PluginHost] Plugin '{plugin_name}' UI 加载失败: {e}")
 
@@ -1922,23 +2209,53 @@ class PluginHostService(QObject):
         return out
 
     @staticmethod
-    def _purge_module_prefixes(prefixes: list) -> list:
+    def _purge_module_prefixes(prefixes: list, plugin_dir=None) -> list:
         """按声明前缀清理 sys.modules 中的手动加载模块（返回被清理的模块名）。
 
         通用化 purge：插件 plugin.json 声明 "module_prefixes" 后，热重载时
         其 importlib 手动注册的模块（如 assistant_hub_core.*）统一摘除，
         后续加载自然回到磁盘最新代码。前缀按 startswith 匹配（带点声明精确到包）。
+
+        plugin_dir：归属校验根目录。前缀是裸匹配（插件名 openai 会连宿主 SDK 的
+        openai.* 一起命中），传入后只摘除 __file__ 落在该目录内的模块，
+        避免「装/改一个插件把宿主正在用的同名包清掉」。None 保持旧行为。
         """
         import gc
         import importlib
         import sys as _sys
+
+        root = None
+        if plugin_dir:
+            try:
+                from pathlib import Path
+
+                root = Path(plugin_dir).resolve()
+            except Exception:  # noqa: BLE001 —— 路径异常退化为旧行为
+                root = None
+
+        def _owned(module) -> bool:
+            if root is None:
+                return True
+            file = getattr(module, "__file__", None)
+            if not file:
+                return False
+            try:
+                from pathlib import Path
+
+                return Path(file).resolve().is_relative_to(root)
+            except (OSError, ValueError):
+                return False
 
         removed: list = []
         for pref in prefixes:
             pref = str(pref)
             if not pref:
                 continue
-            hit = [m for m in list(_sys.modules.keys()) if m == pref or m.startswith(pref)]
+            hit = [
+                m
+                for m in list(_sys.modules.keys())
+                if (m == pref or m.startswith(pref)) and _owned(_sys.modules.get(m))
+            ]
             for m in hit:
                 _sys.modules.pop(m, None)
             removed.extend(hit)
@@ -1952,7 +2269,11 @@ class PluginHostService(QObject):
         """P2-3：purge 自动化——目录名为合法 Python 标识符时，等价隐式声明
         module_prefixes=[目录名]（importlib 手动注册的同名前缀模块统一摘除）；
         非法标识符目录名（如 voice-input 含连字符，不可能被 import）不触发。
-        声明前缀照常合并（声明优先，去重保序）。"""
+        声明前缀照常合并（声明优先，去重保序）。
+
+        注意：自动前缀是裸名字（插件目录 openai → "openai"），会命中宿主
+        同名包。调用方必须把插件目录传给 _purge_module_prefixes 做归属校验，
+        只摘 __file__ 落在该目录内的模块。"""
         auto = [plugin_name] if plugin_name.isidentifier() else []
         return list(dict.fromkeys(list(declared_prefixes or []) + auto))
 
@@ -2023,6 +2344,16 @@ class PluginHostService(QObject):
                 logger.info(f"[PluginHost] 已摘除插件 '{plugin_name}' 窗口服务 {len(drained)} 个")
         except Exception as e:
             logger.warning(f"[PluginHost] 摘除插件窗口服务失败 ({plugin_name}): {e}")
+        # 6) 子代理执行器：外部执行器（ACP 等）由插件注册，卸载后必须摘掉，
+        #    否则残留工厂会被已删插件的类继续调用（幽灵执行器）。
+        try:
+            from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
+
+            n = SubAgentExecutorRegistry.get_instance().unregister_plugin(plugin_name)
+            if n:
+                logger.info(f"[PluginHost] 已摘除插件 '{plugin_name}' 子代理执行器 {n} 个")
+        except Exception as e:
+            logger.warning(f"[PluginHost] 摘除插件子代理执行器失败 ({plugin_name}): {e}")
 
     def _cleanup_removed_plugin_components(
         self,
@@ -2231,6 +2562,11 @@ class PluginHostService(QObject):
         # result / result_keys 基于 KNOWN_COMPONENTS 动态生成：新增组件类型零改动（Task 7）
         result: dict = {k: (0 if k == "agents" else False) for k in _KC}
         result_keys = tuple(_KC)
+        # 热重载性能定位：rescan（磁盘扫描/manifest 解析）与 purge（模块缓存清理）
+        # 都跑在主线程，与组件分派一起构成后端耗时；异常路径也保留已采集值。
+        _t_start = time.perf_counter()
+        _t_rescan_done = _t_start
+        _t_purge_done = _t_start
 
         try:
             from app.plugins.managers.plugin_manager import PluginManager
@@ -2259,6 +2595,7 @@ class PluginHostService(QObject):
             )
 
             pm.rescan_plugin(plugin_name)
+            _t_rescan_done = time.perf_counter()
 
             # 1.5 通用模块缓存清理（热重载机制通用化）：插件可在 plugin.json 声明
             # "module_prefixes"（如 assistant_hub 手动 importlib 注册的 assistant_hub_core.*），
@@ -2266,16 +2603,21 @@ class PluginHostService(QObject):
             # 在 rescan（拿到最新 manifest）之后、组件分派之前统一清除，
             # 防旧模块对象滞留导致热更新代码不生效。
             plugin_rescanned = pm.get_plugin(plugin_name)
+            if plugin_before and plugin_rescanned and getattr(plugin_before, "path", None) != getattr(plugin_rescanned, "path", None):
+                component = "__manifest__"
             declared_prefixes = (getattr(plugin_rescanned, "manifest", None) or {}).get("module_prefixes") or []
             purge_prefixes = self._resolve_purge_prefixes(plugin_name, declared_prefixes)
             if purge_prefixes:
-                purged = self._purge_module_prefixes(purge_prefixes)
+                purged = self._purge_module_prefixes(
+                    purge_prefixes, getattr(plugin_rescanned, "path", None)
+                )
                 if purged:
                     logger.info(
                         f"[PluginHost] 已清理插件 '{plugin_name}' 模块缓存 {len(purged)} 个: {purged[:5]}"
                     )
 
             plugin = pm.get_plugin(plugin_name)
+            _t_purge_done = time.perf_counter()
             if not plugin:
                 # 插件已被删除（目录或 manifest 已不存在）—— 删除清理段并入 reloader 分派
                 # 仅清理该插件实际含有的组件（按 kernel.KNOWN_COMPONENTS 优先级遍历）
@@ -2454,6 +2796,15 @@ class PluginHostService(QObject):
                 f"providers={result.get('providers', False)}, "
                 f"team_templates={result.get('team_templates', False)}"
             )
+            _t_end = time.perf_counter()
+            if (_t_end - _t_start) * 1000 >= 20.0:
+                logger.info(
+                    f"[HotReload-Perf] {plugin_name} 后端分段: "
+                    f"rescan={(_t_rescan_done - _t_start) * 1000:.0f}ms "
+                    f"purge={(_t_purge_done - _t_rescan_done) * 1000:.0f}ms "
+                    f"组件分派={(_t_end - _t_purge_done) * 1000:.0f}ms "
+                    f"合计={(_t_end - _t_start) * 1000:.0f}ms"
+                )
         except Exception as e:
             logger.error(f"[PluginHost] Failed to reload plugin '{plugin_name}': {e}")
 
@@ -2593,6 +2944,20 @@ class PluginHostService(QObject):
             removed = diff.get("removed", [])
             changed = diff.get("changed", [])
 
+            # S7：diff 点失效声明缓存——S1 去 stat 后 manifest 变更的唯一感知
+            # 通道（原靠 resolve_declared 每次取用 os.stat(path) 的 mtime 签名）。
+            # added/removed/changed 逐插件精细失效；_pool_specs 键含 declared
+            # 签名，签名不变则旧 spec 仍正确，无需全量失效。
+            if added or removed or changed:
+                try:
+                    from app.plugins.capabilities.registry import CapabilityRegistry
+
+                    _cap_reg = CapabilityRegistry.get_instance()
+                    for _p in list(added) + list(removed) + list(changed):
+                        _cap_reg.invalidate_declared(_p.name)
+                except Exception as e:
+                    logger.warning(f"[PluginHost] 能力池声明缓存失效失败: {e}")
+
             if force_full:
                 # ── 全量路径：设置面板「重载插件」显式语义 ──
                 return self._reload_all_subsystems(pm, result, result_keys)
@@ -2725,6 +3090,24 @@ class PluginHostService(QObject):
 
     def _reload_all_subsystems(self, pm, result: dict, result_keys: tuple) -> dict:
         """全量重载所有子系统（设置面板「重载插件」显式语义，force_full=True）"""
+        # S7：全量重载 = 能力池缓存与宿主绑定全面失效。invalidate_declared("")
+        # 清 declared/池规格/无 host 特例池三缓存并递增注册表版本戳；
+        # bootstrap 就绪标记复位（providers 等将随重载重新注册，原无产品调用点，
+        # 此处是 S7 补上的接线）；插件→窗口绑定登记随全量重载作废，
+        # 避免 _resolve_host 复用旧窗口死引用。
+        try:
+            from app.plugins.capabilities.bootstrap import reset_bootstrap
+            from app.plugins.capabilities.registry import CapabilityRegistry
+            from app.plugins.capabilities.resolve import forget_host
+
+            CapabilityRegistry.get_instance().invalidate_declared("")
+            reset_bootstrap()
+            for _p in pm.list_plugins():
+                forget_host(_p.name)
+            logger.info("[PluginHost] 全量重载：能力池三缓存已失效，bootstrap 已复位")
+        except Exception as e:
+            logger.warning(f"[PluginHost] 全量重载能力池失效失败: {e}")
+
         # 2. 重载 AgentManager（智能体 + hooks）
         if self._agent_manager:
             self._agent_manager.reload_agents()
@@ -2803,6 +3186,12 @@ class PluginHostService(QObject):
 
         # 已处理过则跳过
         if cfg.mcp_discovered.value:
+            return
+
+        # 安全模式只加载系统插件：不向 user-custom 写入，也不消耗一次性标记
+        from app.utils.safe_mode import is_safe_mode
+
+        if is_safe_mode():
             return
 
         from app.tools.mcp_tools import discover_and_merge

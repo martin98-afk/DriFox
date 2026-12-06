@@ -56,9 +56,13 @@ def vision_env(tmp_path, monkeypatch):
     """落盘根目录指向临时目录（不污染真实 AppData），并清空压缩 LRU。"""
     root = tmp_path / "appdata"
     root.mkdir()
+    import app.utils.app_paths as apaths
     import app.utils.utils as uutils
 
+    # 双模块同 patch：revive/revoke 读侧已切 app_paths（T14/T17），utils
+    # re-export 仍被个别旧调用点消费；缺一即落真实 AppData 致断言失败
     monkeypatch.setattr(uutils, "get_app_data_dir", lambda: str(root))
+    monkeypatch.setattr(apaths, "get_app_data_dir", lambda: str(root))
     _COMPRESS_CACHE.clear()
     yield root
     _COMPRESS_CACHE.clear()
@@ -225,6 +229,56 @@ class TestCompressLRU:
         assert len(_COMPRESS_CACHE) == 4
         assert image_utils._data_uri_digest(uris[0]) not in _COMPRESS_CACHE  # 最早被驱逐
         assert image_utils._data_uri_digest(uris[-1]) in _COMPRESS_CACHE  # 最新保留
+
+
+class TestReviveCrossCallCache:
+    """跨调用 revive 缓存：每轮工具循环重新 materialize 同一批图不重复读盘编码。"""
+
+    def test_second_revive_hits_cache(self, vision_env, monkeypatch):
+        """同一落盘图第二次 revive 不再读盘（mtime+size 键命中）。"""
+        import app.core.store.session_repository as repo
+
+        repo._REVIVE_CACHE.clear()
+        try:
+            persisted = _persist_vision_image_blocks_impl(_make_messages(1), SESSION_ID, str(vision_env))
+            first = revive_vision_image_refs(json.loads(json.dumps(persisted)))
+            uri_first = _data_uri_blocks(first)[0]["image_url"]["url"]
+
+            def _boom(self):
+                raise AssertionError("第二次 revive 不应再读盘")
+
+            monkeypatch.setattr("pathlib.Path.read_bytes", _boom)
+            second = revive_vision_image_refs(json.loads(json.dumps(persisted)))
+            assert _data_uri_blocks(second)[0]["image_url"]["url"] == uri_first
+        finally:
+            repo._REVIVE_CACHE.clear()
+
+    def test_cache_invalidated_on_file_change(self, vision_env, monkeypatch):
+        """落盘文件 size/mtime 变化 → 缓存键 miss，重新读盘编码。"""
+        from pathlib import Path
+
+        import app.core.store.session_repository as repo
+
+        repo._REVIVE_CACHE.clear()
+        try:
+            persisted = _persist_vision_image_blocks_impl(_make_messages(1), SESSION_ID, str(vision_env))
+            revive_vision_image_refs(json.loads(json.dumps(persisted)))
+            ref = _image_ref_blocks(persisted)[0]["image_ref"]
+            fpath = Path(vision_env) / "screenshots" / "persisted" / SESSION_ID / ref["file"]
+            fpath.write_bytes(fpath.read_bytes() + b"\x00")
+
+            reads = []
+            orig = Path.read_bytes
+
+            def counting(self):
+                reads.append(self)
+                return orig(self)
+
+            monkeypatch.setattr(Path, "read_bytes", counting)
+            revive_vision_image_refs(json.loads(json.dumps(persisted)))
+            assert reads, "文件变化后必须重新读盘"
+        finally:
+            repo._REVIVE_CACHE.clear()
 
 
 class TestChatWorkerMaterialize:

@@ -18,7 +18,6 @@ import orjson as json
 from loguru import logger
 from PySide6.QtCore import QObject, QThreadPool, Signal, QTimer
 
-from app.constants import IMAGE_EXTENSIONS
 
 # Auto-compact 防重复触发冷却（秒）
 _AUTO_COMPACT_COOLDOWN = 30.0
@@ -143,46 +142,6 @@ def _inject_hook_to_session(session, event_name: str, output: str, status_messag
     session._update_timestamp()
 
 
-def _extract_markdown_images(content: str) -> tuple[str, list[str]]:
-    """
-    从 Markdown 内容中提取本地图片文件路径。
-
-    检测 ![alt](path) 语法，只提取本地存在的图片文件。
-    对远程 URL、不存在的文件、非图片文件均不提取。
-
-    Args:
-        content: Markdown 文本内容
-
-    Returns:
-        (clean_content, image_paths) - 清理后的文本和本地图片路径列表
-    """
-    image_paths: list[str] = []
-
-    def _replace_img(match: re.Match) -> str:
-        path = match.group(1).strip()
-        if os.path.isfile(path):
-            ext = os.path.splitext(path)[1].lower()
-            if ext in IMAGE_EXTENSIONS:
-                image_paths.append(path)
-                return ""  # 移除图片标记
-        return match.group(0)  # 保留原样
-
-    cleaned = re.sub(r"!\[.*?\]\((.+?)\)", _replace_img, content)
-    return cleaned, image_paths
-
-
-def _gw_str_platform(platform: Any):
-    """Gateway 平台入参归一：枚举内平台转 Platform；第三方 str 平台 id 原样直通（Phase E 契约）。"""
-    from app.gateway.base import Platform as GatewayPlatform
-
-    if isinstance(platform, GatewayPlatform):
-        return platform
-    try:
-        return GatewayPlatform(platform)
-    except ValueError:
-        return platform
-
-
 # 报错文本 → 粗分类（conversation_error.error_type 字段）。
 # worker 侧重试耗尽后最终错误只剩 str，按关键词首命中分类；
 # 后续如需精确分类可在 worker 侧透传 retry error_type。
@@ -192,6 +151,39 @@ _ERROR_TYPE_PATTERNS: tuple = (
     ("auth", re.compile(r"401|403|unauthorized|invalid.{0,12}(?:key|credential)|api.?key", re.IGNORECASE)),
     ("network", re.compile(r"connection|network|unreachable|refused|reset|ssl", re.IGNORECASE)),
 )
+
+
+def _resolve_hook_queue_maxsize() -> int:
+    """[⑤] hook 队列容量：env DRIFOX_HOOK_QUEUE_MAXSIZE 可配，非法/缺失回退 256，下限 16。"""
+    try:
+        v = int(os.environ.get("DRIFOX_HOOK_QUEUE_MAXSIZE", "256"))
+    except (TypeError, ValueError):
+        v = 256
+    return max(16, v)
+
+
+def _put_hook_message(q: "queue.Queue", msg: Dict[str, Any]) -> None:
+    """[⑤] 满时丢最旧保新的非阻塞入队。
+
+    queue.Queue.put 在满时会**阻塞 hook 回调线程**，这里换 nowait：正常路径
+    （队列未满）与 put 逐字节等价；仅异常兜底场景丢弃最旧条目（worker 卡死
+    时 hook 输出本就无法被消费，保新弃旧让最新上下文存活）。drain 路径
+    （withdraw_interject / reclaim_pending_interjects）用 get_nowait，不受影响。
+    """
+    try:
+        q.put_nowait(msg)
+        return
+    except queue.Full:
+        pass
+    try:
+        q.get_nowait()  # 丢最旧
+    except queue.Empty:
+        pass
+    try:
+        q.put_nowait(msg)
+    except queue.Full:
+        # 理论不可达（刚腾出一格）；并发极端下放弃本条，绝不阻塞回调线程
+        logger.warning("[ChatBackend] hook 队列满且腾格失败，丢弃当前 hook 消息")
 
 
 def _classify_error_text(message: str) -> str:
@@ -230,6 +222,7 @@ class ChatBackend(QObject):
     # 参数不透传（arity=0）：消费者需要消息时自己从 session 读，避免跨线程
     # 传递大列表；与 _hook_messages_updated 同风格的空信号。
     messages_updated = Signal()
+    model_input_captured = Signal(str, str, object)  # 会话、协议、发送前的输入字段
     stream_started = Signal()
     stream_chunk = Signal(str)  # 流式内容片段
     # ⚠️ 签名与引擎侧一致（response: str），不再是旧的 dict —— 见 _TRACE_SIGNAL_ARITY
@@ -274,6 +267,8 @@ class ChatBackend(QObject):
 
         # 窗口标识（用于 per-window 隔离，如 hook 预设）
         self._window_id: str = window_id
+        # 当前流所属会话快照。窗口切换会话后，迟到的工具事件仍归到原流。
+        self._activity_session = None
 
         # 核心组件（后端自己创建）
         self._session_manager: Optional[SessionManager] = None
@@ -434,8 +429,14 @@ class ChatBackend(QObject):
         # _pre_tool_message_queue: PreToolUse（同步触发，在 tool 执行后立即消费）
         # 预对话 hook（SessionStart/PreUserMessage/PostUserMessage 等）由 engine.py 直接注入
         # chat_worker 内部 hook（PreAssistant/PostAssistant/Stop）由 worker 直接注入
-        self._hook_message_queue: "queue.Queue[Dict]" = queue.Queue()
-        self._pre_tool_message_queue: "queue.Queue[Dict]" = queue.Queue()
+        # [⑤内存治理] maxsize 可配（env DRIFOX_HOOK_QUEUE_MAXSIZE，≥16）：
+        # 正常消费路径（worker loop 顶部/tool 后立即）远快于生产，队列常态为空；
+        # 上限只兜底「worker 卡死时 hook 线程被无界 put 拖入内存堆积」。满时
+        # 走 _put_hook_message 丢最旧保新（与 queue 语义的差异仅发生在
+        # 异常兜底场景，正常路径逐字节等价）。
+        _q_maxsize = _resolve_hook_queue_maxsize()
+        self._hook_message_queue: "queue.Queue[Dict]" = queue.Queue(maxsize=_q_maxsize)
+        self._pre_tool_message_queue: "queue.Queue[Dict]" = queue.Queue(maxsize=_q_maxsize)
 
         # 繁忙时插话消息的取消回收：worker 取消排空 hook 队列时，未消费的用户插话
         # 收集到此（供停止后回填输入框，不丢失）；queue.Queue 无法删项，只能取回。
@@ -522,13 +523,11 @@ class ChatBackend(QObject):
             # prompt hooks → 主队列
             if event_name == "PreToolUse":
                 hook_output = _format_hook_output(event_name, output, status_message)
-                self._pre_tool_message_queue.put(
-                    {
-                        "role": "user",
-                        "content": hook_output,
-                        "_hook_event": event_name,
-                    }
-                )
+                _put_hook_message(self._pre_tool_message_queue, {
+                    "role": "user",
+                    "content": hook_output,
+                    "_hook_event": event_name,
+                })
                 logger.debug("[HookManager] PreToolUse queued to pre-tool queue")
             elif is_prompt_hook or event_name in ("PostToolUse", "PluginChanged"):
                 hook_output = _format_hook_output(event_name, output, status_message)
@@ -540,7 +539,7 @@ class ChatBackend(QObject):
                 # 结构化 diff 随消息入队：worker 消费时批内合并，开关抵消（净零）整批不注入
                 if event_name == "PluginChanged" and diff:
                     msg["_plugin_diff"] = diff
-                self._hook_message_queue.put(msg)
+                _put_hook_message(self._hook_message_queue, msg)
                 self._hook_messages_updated.emit()
                 logger.debug(f"[HookManager] Hook queued for worker: {event_name}")
 
@@ -568,7 +567,10 @@ class ChatBackend(QObject):
         from app.plugins.managers.plugin_manager import PluginManager
 
         pm = PluginManager.get_instance()
-        if pm.is_initialized():
+        # 全局 hooks 存在 user-custom 插件目录，安全模式只加载系统插件
+        from app.utils.safe_mode import is_safe_mode
+
+        if pm.is_initialized() and not is_safe_mode():
             global_hooks_file = pm.get_global_hooks_file()
             if global_hooks_file.exists() and "user-custom" not in self._hook_manager._skill_to_hooks:
                 try:
@@ -801,6 +803,7 @@ class ChatBackend(QObject):
     # 在注册时统一包一层：先跑原回调，再把事件原样 emit 到 Qt 信号供插件订阅。
     _TRACE_SIGNAL_ARITY: Dict[str, int] = {
         "stream_started": 0,
+        "content_received": 1,
         "stream_finished": 1,  # (response,)
         "tool_call_started": 3,  # (tool_call_id, tool_name, arguments)；引擎第 4 参 round_id 不透传
         "tool_result_received": 4,  # (tool_call_id, name, arguments, result)
@@ -818,6 +821,7 @@ class ChatBackend(QObject):
     # 就永远收不到"这一轮结束了"的兜底通知 —— 表现为 in-flight 计时永不停。
     _TRACE_SIGNAL_ALIAS: Dict[str, str] = {
         "error": "error_occurred",
+        "content_received": "stream_chunk",
     }
 
     def _wrap_trace_callback(self, name: str, callback: Callable) -> Callable:
@@ -832,6 +836,12 @@ class ChatBackend(QObject):
             return callback
 
         def wrapped(*args, **kwargs):
+            # 在 UI 收尾回调可能切换会话或发起下一轮之前锁定归属。
+            if name in ("stream_started", "tool_call_started", "tool_result_received", "error", "stream_finished"):
+                try:
+                    self._publish_conversation_activity(name, args)
+                except Exception as exc:
+                    logger.debug(f"[ChatBackend] 活动通知失败: {exc}")
             try:
                 return callback(*args, **kwargs)
             finally:
@@ -859,6 +869,56 @@ class ChatBackend(QObject):
                         logger.debug(f"[ChatBackend] conversation_error emit 失败: {e}")
 
         return wrapped
+
+    def _publish_conversation_activity(self, name: str, args: tuple) -> None:
+        """把窗口级流事件投影到全局总线，供跨会话插件使用。"""
+        from app.core.conversation.activity_feed import publish
+
+        if name == "stream_started":
+            self._activity_session = self.get_current_session()
+        session = self._activity_session
+        if session is None:
+            return
+        kind, summary, call_id = "started", "正在回复", ""
+        if name in ("tool_call_started", "tool_result_received"):
+            call_id, tool_name = args[:2]
+            kind = "tool_started" if name == "tool_call_started" else "tool_finished"
+            from app.core.conversation.activity_feed import tool_summary
+
+            summary = tool_summary(kind, tool_name, args)
+        elif name in ("error", "stream_finished"):
+            self._activity_session = None
+            from app.utils.session_preview import get_reply_preview
+
+            kind = "failed" if name == "error" else "finished"
+            summary = get_reply_preview(args[0], max_len=2000) if args else ""
+            summary = summary or ("回复已完成" if kind == "finished" else "会话出错")
+        publish(self._window_id, session, kind, summary, call_id)
+
+    def capture_model_input(self, session_id: str, protocol: str, body: dict) -> None:
+        """在 transport 线程取输入快照。无人订阅时跳过遍历，采集失败不影响发送。"""
+        try:
+            if not session_id or not self.receivers(self.model_input_captured):
+                return
+            # SDK 的 extra_body 可覆盖同名字段。只取模型输入，认证头和客户端配置留在传输层。
+            extra = body.get("extra_body") or {}
+            keys = ("model", "instructions", "system", "messages", "input", "tools")
+            fields = {key: extra.get(key, body.get(key)) for key in keys if key in extra or key in body}
+
+            def snapshot(value):
+                if isinstance(value, dict):
+                    if value.get("type") == "base64" and isinstance(value.get("data"), str):
+                        return {**value, "data": f"（已省略 Base64 数据，{len(value['data']):,} 字符）"}
+                    return {k: snapshot(v) for k, v in value.items()}
+                if isinstance(value, list):
+                    return [snapshot(v) for v in value]
+                if isinstance(value, str) and value.startswith("data:") and ";base64," in value[:128]:
+                    return f"（已省略 {value[5:value.index(';')]} 数据，{len(value):,} 字符）"
+                return value
+
+            self.model_input_captured.emit(session_id, protocol, snapshot(fields))
+        except Exception as exc:
+            logger.debug(f"[ChatBackend] 模型输入采集失败: {type(exc).__name__}")
 
     def _build_conversation_error_payload(self, message: str) -> dict:
         """组装结构化报错上下文（纯取值，不发信号）。
@@ -978,17 +1038,24 @@ class ChatBackend(QObject):
         if self._chat_engine:
             self._chat_engine.cancel_streaming()
 
-    def finalize_stop(self) -> List[Dict]:
+    def finalize_stop(self, timeout_ms: Optional[int] = 400) -> List[Dict]:
         """完成停止流程（阻塞操作，获取中断消息并清理）
 
         在 cancel_streaming() 调用后执行。
         此方法是阻塞的，应在 UI 更新后（或在后台线程中）调用。
 
+        Args:
+            timeout_ms: 等待 worker 退出的总预算（ms），透传给 engine.finalize_stop
+                → executor。**默认 400**（I10：原无参默认走 executor 3000+1000，
+                切历史会话等主线程热路径曾实测阻塞可达 4s——docstring 自证）。
+                后台/关闭路径请显式传 None（= executor 历史默认 3000+1000，
+                不限短时语义），见 main_widget._launch_background_finalize。
+
         Returns:
             被中断的消息列表
         """
         if self._chat_engine:
-            return self._chat_engine.finalize_stop()
+            return self._chat_engine.finalize_stop(timeout_ms=timeout_ms)
         return []
 
     def cleanup_worker(self):
@@ -1149,7 +1216,7 @@ class ChatBackend(QObject):
         if self._chat_engine:
             self._chat_engine.provide_question_answer(answer)
 
-    def withdraw_interject(self, text: str) -> int:
+    def withdraw_interject(self, text: str, *, turn_id: str | None = None) -> int:
         """从 hook 队列摘除尚未被 worker 消费的插话（撤回/删除幽灵插话卡）
 
         插话入队即出用户卡片（``_interject_entry``），worker 消费前消息不在
@@ -1183,6 +1250,7 @@ class ChatBackend(QObject):
                 and isinstance(item, dict)
                 and item.get("_interject") is True
                 and item.get("_interject_text") == text
+                and (turn_id is None or item.get("_turn_id") == turn_id)
             ):
                 removed = 1
                 continue
@@ -1338,7 +1406,13 @@ class ChatBackend(QObject):
             from app.utils.git_worktree import GitWorktreeDetector
 
             if project_root:
-                repo_info = GitWorktreeDetector.get_repo_info_stale_while_revalidate(project_root)
+                # [PERF] with_counts=False：本段只用 root / current_branch /
+                # worktrees[].branch / is_current，**不用 ahead-behind**。
+                # 传 False 让 list_worktrees 走纯文件快速路径（零 git 子进程，
+                # 原本 FULL refresh 要 8+N 个子进程 / 12.3~16.3s）。
+                repo_info = GitWorktreeDetector.get_repo_info_stale_while_revalidate(
+                    project_root, with_counts=False
+                )
                 if repo_info and repo_info.worktrees:
                     ctx["worktree"] = {
                         "repo_name": os.path.basename(repo_info.root),
@@ -1432,37 +1506,55 @@ class ChatBackend(QObject):
         """
         session = self._session_manager.create_new_session()
         self.session_created.emit(session.session_id)
+        self._publish_session_activity("created", session)
 
         # Trigger SessionStart hook — 同步执行，直接注入 session.messages
-        if trigger_hook and self._hook_manager:
-            context = self._build_session_context("startup")
-            context["session_id"] = session.session_id  # Claude Code 兼容字段
-            # 🛡️ W1：UI 线程（新建/分支会话等 GUI 场景）→ trigger_async=True，
-            # command/http 类型 hook 后台执行 + finished 回调回补注入，主线程不被
-            # 外部进程/网络阻塞（PROMPT 类型仍同步顺序注入，语义不变）。
-            # 非 UI 线程（CLI 等无 Qt 事件循环，异步回调无处回补）→ 保持同步。
-            from app.core.hooks.hook_manager import _is_ui_thread
-
-            trigger_async = _is_ui_thread()
-            results = self._hook_manager.trigger_event(
-                "SessionStart",
-                context=context,
-                current_message="",
-                trigger_async=trigger_async,
-            )
-            for r in results:
-                if r.success and r.output:
-                    _inject_hook_to_session(session, "SessionStart", r.output, r.status_message)
-            self._hook_messages_updated.emit()
+        if trigger_hook:
+            self.trigger_session_start_hook(session)
 
         return session
 
-    def trigger_session_event(self, state: str, extra_context: dict = None):
+    def trigger_session_start_hook(self, session: ChatSession) -> None:
+        """补触发 SessionStart hook 并注入 session.messages（create_session 的 hook 段独立出口）。
+
+        供启动路径异步化（R5）：create_session(trigger_hook=False) 先建会话保
+        可交互判定点不等 hook 同步段（实测 575ms），本方法在后台线程补触发。
+        线程语义：_is_ui_thread()=False（后台线程）时 command/http hook 同步执行
+        （阻塞发生在调用线程，不阻塞主线程）；完成后 _hook_messages_updated
+        信号 queued 回主线程。
+        """
+        if not self._hook_manager:
+            return
+        context = self._build_session_context("startup")
+        context["session_id"] = session.session_id  # Claude Code 兼容字段
+        # 🛡️ W1：UI 线程（新建/分支会话等 GUI 场景）→ trigger_async=True，
+        # command/http 类型 hook 后台执行 + finished 回调回补注入，主线程不被
+        # 外部进程/网络阻塞（PROMPT 类型仍同步顺序注入，语义不变）。
+        # 非 UI 线程（CLI 等无 Qt 事件循环，异步回调无处回补）→ 保持同步。
+        from app.core.hooks.hook_manager import _is_ui_thread
+
+        trigger_async = _is_ui_thread()
+        results = self._hook_manager.trigger_event(
+            "SessionStart",
+            context=context,
+            current_message="",
+            trigger_async=trigger_async,
+        )
+        for r in results:
+            if r.success and r.output:
+                _inject_hook_to_session(session, "SessionStart", r.output, r.status_message)
+        self._hook_messages_updated.emit()
+
+    def trigger_session_event(
+        self, state: str, extra_context: dict = None, only_matchers: Optional[set] = None
+    ):
         """触发 SessionStart hook，带会话状态
 
         Args:
             state: 会话状态，可选 startup/resume/clear/compact
             extra_context: 额外上下文信息
+            only_matchers: 非 None 时只执行 matcher 命中该集合的规则组（透传
+                hook_manager.trigger_event，供中途补触发只跑指定组，如团队加入）
         """
         if not self._hook_manager:
             return
@@ -1481,6 +1573,7 @@ class ChatBackend(QObject):
             context=ctx,
             current_message="",
             trigger_async=_is_ui_thread(),
+            only_matchers=only_matchers,
         )
         if session:
             for r in results:
@@ -1498,12 +1591,21 @@ class ChatBackend(QObject):
         session = self.get_current_session()
         if session:
             self.session_changed.emit(session.session_id)
+            self._publish_session_activity("changed", session)
 
     def set_current_session(self, session: ChatSession):
         """设置当前会话"""
         self._session_manager.set_current_session(session)
         if session:
             self.session_changed.emit(session.session_id)
+            self._publish_session_activity("changed", session)
+
+    def _publish_session_activity(self, event_type: str, session: ChatSession) -> None:
+        """发布会话切换/创建活动，供通知栈更新会话索引。"""
+        from app.core.conversation.activity_feed import publish
+
+        self._activity_session = None
+        publish(self._window_id, session, event_type)
 
     def delete_session(self, index: int) -> bool:
         """删除会话"""

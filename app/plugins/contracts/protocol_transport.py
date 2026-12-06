@@ -30,6 +30,7 @@ class ProtocolTransport(Protocol):
     由 StreamEventSink.consume 消费驱动 worker 状态机。
 
     可选能力（worker 经 hasattr 探测，未实现则用默认行为）：
+    - supports_input_capture：声明后 create_stream 可接收 request_observer(body)，在每次实际发送前报告协议输入。
     - sink_id：声明配套 sink 的 id（缺省回退 StreamSinkRegistry 默认实现）
 
     **无状态纪律（per-request 注入）**：复用型资源（HTTP 客户端、token 钳制函数）

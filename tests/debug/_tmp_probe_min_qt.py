@@ -10,7 +10,7 @@ from PySide6.QtCore import Qt
 
 from PySide6.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
 
-app = QApplication.instance() or QApplication([])
+app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
 area = QScrollArea()
 container = QWidget()

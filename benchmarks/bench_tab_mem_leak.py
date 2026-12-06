@@ -5,11 +5,10 @@
 在【单进程内】反复执行「开 N 标签 → 采样 RSS/堆 → 删除全部/部分 → GC → 再采样」，
 用跨轮 RSS 斜率判定「删除后内存是否回落」，定位反复开关 tab 的残留泄漏。
 
-为何用真实平台而非 offscreen
----------------------------
-bench_session_leak.py 实测：offscreen 下 design_tokens._apply_tooltip_style 会 0xC0000005
-访问冲突；真实平台 QApplication + 手动 pump 事件（不 app.exec_ 阻塞）即可 headless 跑通，
-且不触发该崩溃。故本脚本【不设置】 QT_QPA_PLATFORM=offscreen。
+测试平台隔离
+------------
+基准统一使用 Qt offscreen 与手动事件泵。窗口对象仍按真实标签页链路构造，
+但不会显示到用户桌面，也不会接管系统焦点。
 
 运行
 ----
@@ -40,6 +39,7 @@ os.environ.pop("MEM_TRACE", None)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bench_common as bc  # noqa: E402
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
 from PySide6.QtCore import QCoreApplication, QEvent, Qt, QTimer  # noqa: E402
@@ -147,10 +147,20 @@ def run(rounds: int, tabs_per_round: int, keep: int, track_objects: bool, object
     mw._compact_process_heap_after_cleanup = lambda: None
 
     fake_page = FakePage()
-    first_window = OpenAIChatToolWindow(fake_page)
+    # 两阶段构造（与 main.py _show_popup 生产路径一致）：壳基座 → 占位 → 补建
+    # 容器树/signals/workbench，之后 add_window 才能消费 _content_area。
     tm = TabManagerWindow.create_instance()
-    tm.add_window(first_window)
     tm.show()
+    tm.show_boot_placeholder()
+    try:
+        tm.repaint()
+    except Exception:
+        pass
+    tm.complete_construction()
+    first_window = OpenAIChatToolWindow(fake_page)
+    tm.add_window(first_window)
+    tm.remove_boot_placeholder()
+    tm._mark_first_window_ready()
     # 等延迟组件（QTimer 0/200/400/600ms 错峰创建）完成
     bc.spin_qt_events(app, 2500)
 

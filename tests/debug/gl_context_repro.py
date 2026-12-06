@@ -29,7 +29,7 @@ if MODE == "angle":
 from PySide6.QtWebEngineWidgets import QWebEngineView  # noqa: E402,F401
 
 print(f"[repro] MODE={MODE} starting QApplication", flush=True)
-app = QApplication(sys.argv)
+app = QApplication([*sys.argv, "-platform", "offscreen"])
 view = QWebEngineView()
 view.resize(400, 300)
 view.setHtml("<html><body><h1>repro</h1></body></html>")

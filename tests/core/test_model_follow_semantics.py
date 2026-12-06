@@ -1,25 +1,18 @@
 # -*- coding: utf-8 -*-
-"""
-子任务 #4 语义回归：gitee 同步后模型跟随语义。
-
-- 本窗口用户「手动选过模型」(_user_manually_selected_model=True) → 同步时保持自身选择，
-  不跟随云端（_load_model_configs 走默认分支，保留窗口选择）。
-- 本窗口「从未手动选过」→ 同步时跟随云端 SelectedModel（force_global=True）。
-
-用 OpenAIChatToolWindow.__new__ stub 隔离，直接验证 _apply_synced_model_selection 的分支语义。
-"""
+"""Gitee 同步后已有选择的窗口保留模型，尚无选择的窗口使用同步后的默认值。"""
 
 from types import MethodType
 
 from app.main_widget import OpenAIChatToolWindow
 
 
-def _make_stub(manually_selected: bool):
+def _make_stub(manually_selected: bool, provider: str = "cid-a"):
     """构造最小窗口 stub：记录 _load_model_configs 的 force_global 参数。"""
     calls = []
 
     inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     inst._is_destroyed = False
+    inst._current_provider_name = provider
     inst._user_manually_selected_model = manually_selected
 
     def _log_load(self, force_global: bool = False):
@@ -49,11 +42,11 @@ def test_manual_window_keeps_selection_on_sync():
     assert ("load_model_configs", True) not in calls, "不应强制跟随云端"
 
 
-def test_never_selected_window_follows_cloud_on_sync():
-    """从未手动选过的窗口 → 同步时跟随云端（force_global=True）"""
-    stub, calls = _make_stub(manually_selected=False)
+def test_window_without_provider_follows_cloud_on_sync():
+    """尚无服务商选择的窗口从同步后的默认值初始化。"""
+    stub, calls = _make_stub(manually_selected=False, provider="")
     _apply(stub)
-    assert ("load_model_configs", True) in calls, "未选过的窗口应强制跟随云端 SelectedModel"
+    assert ("load_model_configs", True) in calls, "尚无选择时应读取同步后的默认值"
 
 
 def test_apply_skips_destroyed_window():

@@ -32,6 +32,12 @@
       "expected_route": "ui-plugin-creator:标题栏常驻 tab（templates-entries.md）"
     },
     {
+      "id": "T10",
+      "type": "positive",
+      "query": "顶部常驻 tab 点击后，想在会话列表区域显示我自己的会议纪要列表",
+      "expected_route": "ui-plugin-creator:标题栏配套列表（templates-entries.md section 11）"
+    },
+    {
       "id": "T06",
       "type": "positive",
       "query": "用 StatCard 显示近 14 天消息总数，数据从本地 SQLite 读",

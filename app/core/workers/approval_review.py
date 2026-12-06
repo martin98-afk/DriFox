@@ -15,6 +15,7 @@ import orjson as json
 from loguru import logger
 from PySide6.QtCore import QRunnable, Slot
 
+from app.core.modelmeta.provider_profile import resolve_extra_headers
 from app.core.workers.error_handler import create_api_call_with_retry
 
 # decision 白名单：白名单外一律视为解析失败（宁回落人工，不猜）
@@ -166,6 +167,7 @@ class ApprovalReviewTask(QRunnable):
         cancel_check: Optional[Callable[[], bool]] = None,
         timeout: int = APPROVAL_REVIEW_TIMEOUT_SEC,
         context: Optional[dict] = None,
+        session_id: str = "",
     ):
         super().__init__()
         self.tool_name = tool_name
@@ -177,6 +179,8 @@ class ApprovalReviewTask(QRunnable):
         self.cancel_check = cancel_check or (lambda: False)
         self.timeout = timeout
         self.context = context
+        # 网关会话标识（OpenCode Zen/Go 缺 x-opencode-session 报 400 MissingSessionID）
+        self.session_id = session_id or ""
         self.setAutoDelete(True)
 
     @Slot()
@@ -192,11 +196,20 @@ class ApprovalReviewTask(QRunnable):
 
             from app.utils.http_client import build_openai_client, chat_completion_text
 
+            # 服务商能力头走通用入口（伪装头 + 网关会话头），与 chat_worker /
+            # subagent_worker 同源：审核自建 client 若不注入，OpenCode 直接
+            # 400 MissingSessionID → 审核失败回落人工。解析失败降级为无头。
+            try:
+                extra_headers = resolve_extra_headers(self.llm_config, self.session_id)
+            except Exception as e:  # noqa: BLE001 - 头解析失败不得拖垮审核
+                logger.debug(f"[ApprovalReview] 能力头解析失败: {e}")
+                extra_headers = {}
             # 显式短超时：openai SDK 默认 600s，端点挂起会把审批链拖死
             client = build_openai_client(
                 api_key=self.llm_config.get("API_KEY", ""),
                 base_url=self.llm_config.get("API_URL"),
                 timeout=self.timeout,
+                extra_headers=extra_headers or None,
             )
 
             def create_task():
@@ -211,15 +224,23 @@ class ApprovalReviewTask(QRunnable):
                     max_tokens=2000,
                 )
 
-            raw = create_api_call_with_retry(
-                client,
-                create_task,
-                # 审批场景收紧：单次短输出调用，失败快速回落人工，
-                # 不能继承主对话默认的 15 次 × 5s 重试节奏
-                max_retries=1,
-                retry_delay=2.0,
-                cancel_check=self.cancel_check,
-            )
+            try:
+                raw = create_api_call_with_retry(
+                    client,
+                    create_task,
+                    # 审批场景收紧：单次短输出调用，失败快速回落人工，
+                    # 不能继承主对话默认的 15 次 × 5s 重试节奏
+                    max_retries=1,
+                    retry_delay=2.0,
+                    cancel_check=self.cancel_check,
+                )
+            finally:
+                # 审核是短命任务，client 不关就每次审核泄一个连接池（对齐 chat_worker
+                # _close_http_client：openai __del__ 会同步 close，留在 gc 里可能落主线程）
+                try:
+                    client.close()
+                except Exception as close_err:  # noqa: BLE001 — 关闭失败不影响审核结果
+                    logger.debug(f"[ApprovalReview] 关闭 client 失败: {close_err}")
             if not raw or not raw.strip():
                 # 空响应单列：与「输出了但格式不对」区分，便于定位
                 # （典型：reasoning 模型思考占满 max_tokens / 端点异常）

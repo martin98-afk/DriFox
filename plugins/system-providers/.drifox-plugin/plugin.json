@@ -5,9 +5,9 @@
   },
   "name": "system-providers",
   "display_name": {
-      "zh": "内置服务商"
+      "zh": "内置供应商"
   },
-  "description": "DriFox 内置服务商定义：DeepSeek / 智谱 / 通达 / 阿里 / 火山 / MiniMax / SiliconFlow / Gemini / 百度 / OpenCode / CodeBuddy",
+  "description": "DriFox 内置供应商定义：DeepSeek / 智谱 / 通达 / 阿里 / 火山 / MiniMax / SiliconFlow / Gemini / 百度 / OpenCode / CodeBuddy",
   "version": "1.2.0",
   "author": {
     "name": "DriFoxx Team"

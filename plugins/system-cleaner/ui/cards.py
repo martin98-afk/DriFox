@@ -32,7 +32,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from qfluentwidgets import (
-    FluentIcon,
     IconWidget,
     SmoothScrollDelegate,
     StrongBodyLabel,
@@ -40,6 +39,8 @@ from qfluentwidgets import (
     TransparentToolButton,
     isDarkTheme,
 )
+from qfluentwidgets import FluentIcon
+from app.plugins.sdk import caps_for
 from loguru import logger
 
 from .cleaner import _CacheItemRow, _on_accent_text, _styled_cleaner_confirm, _styled_cleaner_info
@@ -55,6 +56,8 @@ from .scanner import (
     _release_memory_deep_core,
     _release_memory_light,
 )
+
+icons = caps_for("ui.icons", plugin="system-cleaner", surface="ui") or FluentIcon
 
 
 # ── 主题色/字体辅助 ──────────────────────────────────────
@@ -99,6 +102,27 @@ def _adjust_color(hex_color: str, amount: int) -> str:
         return f"#{r:02x}{g:02x}{b:02x}"
     except ValueError:
         return hex_color
+
+
+def _own_qss(widget):
+    """把控件从 qfluentwidgets 样式管理器摘除：本卡 QSS 由插件完全接管
+
+    背景（2026-12-02 实测）：PushButton / StrongBodyLabel 构造时注册进
+    qfw styleSheetManager。主题切换走 setTheme(lazy=True)，不可见控件只置
+    dirty-qss；卡片重新显示时宿主补刷 refresh_style 写入本卡 QSS，但同一轮
+    首次 paint 触发框架的 DirtyStyleSheetWatcher，用 BUTTON/LABEL 的 qss
+    整段覆盖（按钮退化成透明原生样式、灰底黑字），dirty 清零后无人再刷。
+    摘除注册后 watcher 不再介入，插件每轮 refresh_style 独占写入。
+    """
+    if widget is None:
+        return widget
+    try:
+        from qfluentwidgets.common.style_sheet import styleSheetManager
+
+        styleSheetManager.deregister(widget)
+    except Exception:
+        pass
+    return widget
 
 
 # ══════════════════════════════════════════════════════════
@@ -293,9 +317,12 @@ class SystemCleanerCard(QWidget):
     def set_context_provider(self, provider: Callable[[], dict]):
         self._context_provider = provider
 
-    def show_card(self):
+    def refresh_style(self):
         self._apply_latest_theme()
         self._apply_plugin_icon()
+
+    def show_card(self):
+        self.refresh_style()
         self._async_scan()
         self._refresh_memory()  # 内存值到达后水位环经 set_ratio 缓动到实际水位
         self.setVisible(True)
@@ -593,12 +620,13 @@ class SystemCleanerCard(QWidget):
         hly.setContentsMargins(16, 12, 16, 4)
         hly.setSpacing(8)
 
-        self._header_icon = IconWidget(FluentIcon.BROOM, header)
+        self._header_icon = IconWidget(icons.BROOM, header)
         self._header_icon.setFixedSize(22, 22)
         hly.addWidget(self._header_icon)
 
         self._header_title = StrongBodyLabel("系统清理", header)
         self._header_title.setStyleSheet(f"color: {_tc}; background: transparent;")
+        _own_qss(self._header_title)
         hly.addWidget(self._header_title)
 
         self._spinner = _Spinner(header)
@@ -611,12 +639,12 @@ class SystemCleanerCard(QWidget):
 
         hly.addStretch(1)
 
-        self._refresh_btn = TransparentToolButton(FluentIcon.SYNC, header)
+        self._refresh_btn = TransparentToolButton(icons.SYNC, header)
         self._refresh_btn.setToolTip("刷新")
         self._refresh_btn.clicked.connect(self._on_refresh)
         hly.addWidget(self._refresh_btn)
 
-        close_btn = TransparentToolButton(FluentIcon.CLOSE, header)
+        close_btn = TransparentToolButton(icons.CLOSE, header)
         close_btn.setFixedSize(24, 24)
         close_btn.setToolTip("关闭")
         close_btn.clicked.connect(self._on_close)
@@ -662,6 +690,7 @@ class SystemCleanerCard(QWidget):
         self._mem_release_btn.setFixedHeight(34)
         self._mem_release_btn.setMinimumWidth(112)
         self._mem_release_btn.setStyleSheet(self._mem_release_btn_style(self._ctx_accent, fs, isDarkTheme()))
+        _own_qss(self._mem_release_btn)
         self._mem_release_btn.clicked.connect(self._on_memory_release)
         hly.addWidget(self._mem_release_btn, 0, Qt.AlignVCenter)
 
@@ -705,6 +734,7 @@ class SystemCleanerCard(QWidget):
         self._clean_cache_btn.setCursor(Qt.PointingHandCursor)
         self._clean_cache_btn.setMinimumHeight(46)
         self._clean_cache_btn.setStyleSheet(self._clean_cache_btn_style(self._ctx_accent, fs, isDarkTheme()))
+        _own_qss(self._clean_cache_btn)
         self._clean_cache_btn.clicked.connect(self._on_clean_cache_clicked)
         btn_layout.addWidget(self._clean_cache_btn)
 

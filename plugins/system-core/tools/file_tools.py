@@ -18,12 +18,14 @@ import fnmatch
 import os
 import re
 from uuid import uuid4
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from itertools import islice
 from pathlib import Path
 from typing import Dict, Optional
 
-from app.plugins.sdk import ToolResult
+from app.plugins.sdk import ToolResult, check_restricted_write
 
 # ========== 共享路径工具（同目录 _path_utils.py，下划线前缀 → loader 跳过） ==========
 _path_utils_module = None
@@ -37,12 +39,12 @@ def _to_rel_path_loader():
     import importlib.util
 
     plugin_path = Path(__file__).resolve().parent / "_path_utils.py"
-    if not plugin_path.exists():
+    spec = importlib.util.spec_from_file_location("_plugin_path_utils", plugin_path)
+    if spec is None or spec.loader is None or not plugin_path.exists():
         def _fallback(path: str) -> str:
             return path
         _path_utils_module = _fallback
         return _path_utils_module
-    spec = importlib.util.spec_from_file_location("_plugin_path_utils", plugin_path)
     mod = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(mod)
@@ -66,10 +68,10 @@ def _tool_desc_loader():
     import importlib.util
 
     plugin_path = Path(__file__).resolve().parent / "_tool_desc.py"
-    if not plugin_path.exists():
+    spec = importlib.util.spec_from_file_location("_plugin_tool_desc", plugin_path)
+    if spec is None or spec.loader is None or not plugin_path.exists():
         _tool_desc_module = False
         return _tool_desc_module
-    spec = importlib.util.spec_from_file_location("_plugin_tool_desc", plugin_path)
     mod = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(mod)
@@ -79,12 +81,21 @@ def _tool_desc_loader():
     return _tool_desc_module
 
 
-def _desc_param(example: str, required: bool = False) -> dict:
-    """生成 description 参数的 schema 片段（模块缺失时返回空 dict，schema 退化为原样）"""
+def _desc_param(example: str) -> dict:
+    """生成 description 参数的 schema 片段（模块缺失时返回空 dict，schema 退化为原样）
+    编辑类工具一律 required=True：参数可选时模型会成批省略（实测 deepseek 系
+    编辑调用近乎全空），折叠头退回原始文件路径，用户看不出这一步在做什么。
+    """
     mod = _tool_desc_loader()
     if not mod:
         return {}
-    return mod.description_param(example, required=required)
+    return mod.description_param(example, required=True)
+
+
+def _desc_required(base: list) -> list:
+    """required 数组按 description 参数是否真的注入来决定是否追加
+    （共享模块缺失时 schema 里没有该参数，required 里就不能点名它）"""
+    return [*base, "description"] if _tool_desc_loader() else list(base)
 
 
 def _desc_preview(preview_fn, tail_fn=None):
@@ -137,10 +148,14 @@ def _looks_like_image(data: bytes, ext: str) -> bool:
     return any(data[off : off + len(m)] == m for off, m in magics)
 _MAX_GREP_CONTENT_LENGTH = 15000
 
+# 无命中上限的 grep 是否走线程池并行扫描。实测并行 72.55ms vs 串行 59.28ms
+# （4 线程 + GIL 下 pool.map 开销高于预期），默认关闭；置 True 可回退到并行分支。
+_GREP_PARALLEL = False
+
 _GREP_EXCLUDE_DIRS = frozenset(
     {
-        ".drifox6", ".mypy_cache", ".git", "node_modules", "__pycache__",
-        "venv", ".venv", "dist", "build", ".idea", ".vscode",
+        ".drifox*", ".mypy_cache", ".git", "node_modules", "__pycache__",
+        "venv", ".venv", "dist", "build", ".idea", ".vscode", "logs",
     }
 )
 
@@ -282,12 +297,24 @@ def _is_binary(file_path: Path) -> bool:
         return True
 
 
-def _excluded_dir(name: str, patterns: frozenset) -> bool:
-    """目录排除判断（fnmatch 通配符）"""
+@lru_cache(maxsize=8)
+def _exclude_matchers(patterns: frozenset) -> tuple[frozenset, tuple]:
+    """拆分排除模式：无通配项归入 normcase 归一集合，其余保留通配元组。"""
+    exact, globs = set(), []
     for pat in patterns:
-        if fnmatch.fnmatch(name, pat):
-            return True
-    return False
+        if any(ch in pat for ch in "*?["):
+            globs.append(pat)
+        else:
+            exact.add(os.path.normcase(pat))
+    return frozenset(exact), tuple(globs)
+
+
+def _excluded_dir(name: str, patterns: frozenset) -> bool:
+    """目录排除判断：精确集合先短路，剩余模式再走 fnmatch。"""
+    exact, globs = _exclude_matchers(patterns)
+    if os.path.normcase(name) in exact:
+        return True
+    return any(fnmatch.fnmatch(name, pat) for pat in globs)
 
 
 def _compile_grep_pattern(pattern: str) -> re.Pattern:
@@ -303,13 +330,13 @@ _READ_SCHEMA = {
     "type": "function",
     "function": {
         "name": "read",
-        "description": "读文件原文，可选行号。默认读 500 行，大文件给 endline 分段。支持文本与图片(png/jpg/jpeg/gif/webp/bmp，转 base64 供视觉模型看)。只读文件，列目录用 list。改文件前必先 read 取原文；多个独立文件同轮并行读。",
+        "description": "读文件原文，可选行号。默认读 500 行，按 next_startline 续读。支持文本与图片(png/jpg/jpeg/gif/webp/bmp，转 base64 供视觉模型看)。只读文件，列目录用 list。改文件前必先 read 取原文；多个独立文件同轮并行读。",
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "文件路径"},
                 "startline": {"type": "integer", "description": "起始行号 (从1开始)", "default": 1},
-                "endline": {"type": "integer", "description": "结束行号(从1起,含)。缺省 startline+500"},
+                "endline": {"type": "integer", "description": "结束行号(从1起,含)。默认读取从 startline 起的 500 行"},
                 "show_line_numbers": {"type": "boolean", "description": "是否显示行号，默认 False", "default": False},
             },
             "required": ["path"],
@@ -321,8 +348,6 @@ _READ_SCHEMA = {
 def _read_impl(tool_ctx, **kwargs):
     workdir = Path(tool_ctx["workdir"]) if tool_ctx.get("workdir") else None
     path = kwargs.get("path", "")
-    startline = int(kwargs.get("startline") or 1)
-    endline = kwargs.get("endline")
     show_line_numbers = kwargs.get("show_line_numbers", False)
     try:
         full_path = _resolve(workdir, path)
@@ -349,17 +374,24 @@ def _read_impl(tool_ctx, **kwargs):
                 return ToolResult(True, content=preview, image_data={"mime": mime, "data": img_b64})
             # 内容与扩展名不符（伪装图，如 HTML 存成 .png）：按文本读取，避免污染视觉注入链路
 
+        startline = max(1, int(kwargs.get("startline") or 1))
+        endline = kwargs.get("endline")
+        read_end = startline + 499 if endline is None else int(endline)
+        if read_end < startline:
+            return ToolResult(False, error="endline 必须大于或等于 startline")
         _record_mtime(tool_ctx, full_path)
-        start_idx = max(0, startline - 1)
-        read_end = endline if endline is not None else start_idx + 500
         with open(full_path, "r", encoding="utf-8", errors="replace") as f:
-            content_slice = list(islice(f, start_idx, read_end))
-        end_idx = start_idx + len(content_slice)
-        total_lines = end_idx if len(content_slice) < (read_end - start_idx) else f"{end_idx}+"
-        header = f"#File: {display} (Lines {startline}-{end_idx} of {total_lines})"
+            content_slice = list(islice(f, startline - 1, read_end))
+            has_more = bool(f.read(1))
+        if not content_slice:
+            return ToolResult(True, content=f"#File: {display} (EOF, startline={startline}) has_more=false")
+        end_idx = startline + len(content_slice) - 1
+        total_lines = f"{end_idx}+" if has_more else str(end_idx)
+        page = f"has_more=true next_startline={end_idx + 1}" if has_more else "has_more=false"
+        header = f"#File: {display} (Lines {startline}-{end_idx} of {total_lines}) {page}"
         if show_line_numbers:
             body = "\n".join(
-                f"{start_idx + i}:{line.rstrip(chr(10))}" for i, line in enumerate(content_slice)
+                f"{lineno}:{line.rstrip(chr(10))}" for lineno, line in enumerate(content_slice, startline)
             )
         else:
             body = "".join(content_slice).rstrip(chr(10))
@@ -382,7 +414,7 @@ _WRITE_SCHEMA = {
                 "content": {"type": "string", "description": "完整的文件内容"},
                 **_desc_param("新增 token 估算缓存模块"),
             },
-            "required": ["path", "content"],
+            "required": _desc_required(["path", "content"]),
         },
     },
 }
@@ -393,7 +425,7 @@ def _write_impl(tool_ctx, **kwargs):
     path = kwargs.get("path", "")
     content = kwargs.get("content", "")
     try:
-        full_path = _resolve(workdir, path)
+        full_path = check_restricted_write(workdir, _resolve(workdir, path))
         # 外部修改检测 + 旧内容（diff 计算用）
         check = _check_modified(tool_ctx, workdir, full_path, path)
         if check:
@@ -463,7 +495,7 @@ _EDIT_SCHEMA = {
                 "replaceAll": {"type": "boolean", "description": "替换全部匹配(默认 False)。oldString 重复时用", "default": False},
                 **_desc_param("修掉空列表导致的崩溃"),
             },
-            "required": ["path", "oldString", "newString"],
+            "required": _desc_required(["path", "oldString", "newString"]),
         },
     },
 }
@@ -476,7 +508,7 @@ def _edit_impl(tool_ctx, **kwargs):
     new_string = kwargs.get("newString", "")
     replace_all = kwargs.get("replaceAll", False)
     try:
-        full_path = _resolve(workdir, path)
+        full_path = check_restricted_write(workdir, _resolve(workdir, path))
         if not full_path.exists():
             return ToolResult(False, error=f"File not found: {path}")
         check = _check_modified(tool_ctx, workdir, full_path, path)
@@ -540,7 +572,7 @@ _MULTI_EDIT_SCHEMA = {
                 },
                 **_desc_param("把 token 估算抽成独立函数并加缓存"),
             },
-            "required": ["path", "edits"],
+            "required": _desc_required(["path", "edits"]),
         },
     },
 }
@@ -571,7 +603,7 @@ def _multi_edit_impl(tool_ctx, **kwargs):
     cleanup_note = ""  # tmp 清理结果说明；必须在 try 之前初始化——try 前段
     # （_resolve/read/_check_modified/定位/自校验）任何异常都会走 except 并引用它
     try:
-        full_path = _resolve(workdir, path)
+        full_path = check_restricted_write(workdir, _resolve(workdir, path))
         if not full_path.exists():
             return ToolResult(False, error=f"File not found: {path}")
         check = _check_modified(tool_ctx, workdir, full_path, path)
@@ -714,13 +746,16 @@ _GREP_SCHEMA = {
     "type": "function",
     "function": {
         "name": "grep",
-        "description": "递归正则搜索内容，返回命中行。找文件名用 glob，列目录用 list。include 过滤文件(如 '*.py')，path 默认当前目录。不知位置先 grep 关键标识符再 read。",
+        "description": "正则搜索文件内容。看实现用 context，找引用文件用 files_only，宽泛搜索用 max_matches 提前结束。默认跳过 .drifox*/logs 等目录，需要时显式指定 path。",
         "parameters": {
             "type": "object",
             "properties": {
                 "pattern": {"type": "string", "description": "正则表达式"},
                 "path": {"type": "string", "description": "起始搜索目录 (默认当前目录)", "default": "."},
                 "include": {"type": "string", "description": "文件过滤模式 (如 '*.py')"},
+                "context": {"type": "integer", "minimum": 0, "maximum": 50, "description": "每处匹配前后各取几行，默认 0"},
+                "files_only": {"type": "boolean", "description": "仅返回命中文件的路径"},
+                "max_matches": {"type": "integer", "minimum": 1, "description": "最多返回的命中行数，files_only 时按文件计"},
             },
             "required": ["pattern"],
         },
@@ -728,25 +763,49 @@ _GREP_SCHEMA = {
 }
 
 
-def _grep_single(workdir: Optional[Path], file_path: Path, pattern: re.Pattern, original: str) -> Optional[ToolResult]:
-    """单文件 grep（含行号匹配）"""
+def _grep_file(file_path: Path, display: str, pattern: re.Pattern, context: int, files_only: bool, limit: int | None):
+    """逐行扫描，返回已取命中数、文本和是否还有未展示的结果。"""
     if _is_binary(file_path):
-        return None
+        return 0, "", False
+    before = deque(maxlen=context)
+    lines = [f"匹配文件: {display}"]
+    size = len(lines[0])
+    hits = 0
+    trailing_end = 0
+    omitted = False
     try:
-        lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        with file_path.open(encoding="utf-8", errors="replace") as stream:
+            for number, raw in enumerate(stream, 1):
+                line = raw.rstrip("\n")
+                match = pattern.search(line) is not None
+                if match and files_only:
+                    return (0, "", True) if limit == 0 else (1, display, False)
+                if match and limit is not None and hits >= limit:
+                    omitted = True
+                    match = False
+                if match:
+                    hits += 1
+                    trailing_end = number + context
+                    lines.extend(before)
+                    size += sum(len(entry) + 1 for entry in before)
+                    before.clear()
+                    entry = f"{number}:{line[:200]}"
+                elif number <= trailing_end:
+                    entry = f"{number}-{line[:200]}"
+                elif omitted:
+                    break
+                else:
+                    if context:
+                        before.append(f"{number}-{line[:200]}")
+                    continue
+                lines.append(entry)
+                size += len(entry) + 1
+                if size > _MAX_GREP_CONTENT_LENGTH or (omitted and number >= trailing_end):
+                    omitted = True
+                    break
     except OSError:
-        return None
-    matches = []
-    for i, line in enumerate(lines, 1):
-        if pattern.search(line):
-            matches.append(f"{i}:{line[:200]}")
-    if not matches:
-        return None
-    display = _display_path(workdir, file_path, original)
-    content = "\n".join(matches)
-    if len(content) > _MAX_GREP_CONTENT_LENGTH:
-        content = content[:_MAX_GREP_CONTENT_LENGTH] + "\n...(截断)"
-    return ToolResult(True, content=f"匹配文件: {display}\n{content}")
+        return 0, "", False
+    return hits, "\n".join(lines) if hits else "", omitted
 
 
 def _grep_impl(tool_ctx, **kwargs):
@@ -755,40 +814,77 @@ def _grep_impl(tool_ctx, **kwargs):
     path = kwargs.get("path", "") or "."
     include = kwargs.get("include")
     try:
+        context = int(kwargs.get("context", 0))
+        if not 0 <= context <= 50:
+            return ToolResult(False, error="context 必须在 0 到 50 之间")
+        limit = kwargs.get("max_matches")
+        if limit is not None:
+            limit = int(limit)
+            if limit < 1:
+                return ToolResult(False, error="max_matches 至少为 1")
+        files_only = kwargs.get("files_only", False)
         search_root = _resolve(workdir, path)
         if not search_root.exists():
             return ToolResult(False, error=f"Path not found: {path}")
         pattern = _compile_grep_pattern(pattern_str)
-        if search_root.is_file():
-            result = _grep_single(workdir, search_root, pattern, path)
-            return result or ToolResult(True, content="无匹配")
+        single_file = search_root.is_file()
 
-        # 目录：递归搜索（并行收集）
-        def _search_file(fp: Path):
-            if _excluded_dir(fp.name, _GREP_EXCLUDE_DIRS) and fp.is_dir():
-                return None
-            if include and not fnmatch.fnmatch(fp.name, include):
-                return None
-            return _grep_single(workdir, fp, pattern, str(fp))
+        def candidates():
+            if single_file:
+                yield search_root
+                return
+            for root, dirs, names in os.walk(search_root):
+                dirs[:] = sorted(d for d in dirs if not _excluded_dir(d, _GREP_EXCLUDE_DIRS))
+                for name in sorted(names):
+                    if not include or fnmatch.fnmatch(name, include):
+                        yield Path(root) / name
 
-        results = []
-        files = []
-        for root, dirs, names in os.walk(search_root):
-            dirs[:] = [d for d in dirs if not _excluded_dir(d, _GREP_EXCLUDE_DIRS)]
-            for name in names:
-                files.append(Path(root) / name)
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            futures = [pool.submit(_search_file, fp) for fp in files]
-            for fut in as_completed(futures):
-                r = fut.result()
-                if r:
-                    results.append(r)
-        if not results:
-            return ToolResult(True, content=f"无匹配（pattern: {pattern_str}）")
-        return ToolResult(
-            True,
-            content=f"搜索到 {len(results)} 个文件:\n" + "\n".join(str(r.content) for r in results)[:_MAX_GREP_CONTENT_LENGTH],
-        )
+        def search_file(fp, remaining=None):
+            display = _display_path(workdir, fp, path if single_file else str(fp))
+            return _grep_file(fp, display, pattern, context, files_only, remaining)
+
+        def results():
+            if limit is None and not single_file and _GREP_PARALLEL:
+                # 无命中上限时保留并行扫描和精确的命中文件总数。
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    yield from pool.map(search_file, candidates(), buffersize=16)
+                return
+            remaining = limit
+            for fp in candidates():
+                result = search_file(fp, remaining)
+                yield result
+                if remaining is not None:
+                    remaining -= result[0]
+
+        count = 0
+        chunks = []
+        room = _MAX_GREP_CONTENT_LENGTH
+        truncated = False
+        for hits, block, omitted in results():
+            if hits:
+                count += 1
+                chunk = ("\n" if chunks else "") + block
+                if len(chunk) > room:
+                    truncated = True
+                if room:
+                    chunks.append(chunk[:room])
+                    room -= len(chunks[-1])
+            truncated |= omitted
+            if limit is not None and truncated:
+                break
+        if not count:
+            return ToolResult(True, content="无匹配" if single_file else f"无匹配（pattern: {pattern_str}）")
+        preview = "".join(chunks)
+        if truncated:
+            marker = "\n…（结果未全部展示，请缩小 path 或 pattern）"
+            available = max(0, _MAX_GREP_CONTENT_LENGTH - len(marker))
+            if files_only and len(preview) > available:
+                # 路径要能直接用于下一次 read，保留整条。
+                preview = preview[: available + 1].rpartition("\n")[0]
+            preview = preview[:available] + marker[:_MAX_GREP_CONTENT_LENGTH]
+        if not single_file and not (limit is not None and truncated):
+            preview = f"搜索到 {count} 个文件:\n" + preview
+        return ToolResult(True, content=preview)
     except re.error as e:
         return ToolResult(False, error=f"无效正则: {e}")
     except Exception as e:
@@ -806,10 +902,23 @@ _LIST_SCHEMA = {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "目录路径", "default": "."},
+                "offset": {"type": "integer", "minimum": 0, "description": "跳过条数，续页用 next_offset"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "每页条数，默认 100"},
             },
         },
     },
 }
+
+
+def _path_page(entries, label, kwargs):
+    offset = int(kwargs.get("offset", 0))
+    limit = int(kwargs.get("limit", 100))
+    if offset < 0 or not 1 <= limit <= 500:
+        return ToolResult(False, error="offset ≥ 0，limit 范围为 1–500")
+    page = list(islice(entries, offset, offset + limit + 1))
+    more = len(page) > limit
+    marker = f"next_offset={offset + limit}" if more else "has_more=false"
+    return ToolResult(True, content="\n".join([f"{label} ({marker})", *page[:limit]]))
 
 
 def _list_impl(tool_ctx, **kwargs):
@@ -822,12 +931,9 @@ def _list_impl(tool_ctx, **kwargs):
         if not target.is_dir():
             return ToolResult(False, error=f"Not a directory: {path}")
         display = _display_path(workdir, target, path)
-        items = sorted(target.iterdir(), key=lambda p: (p.is_file(), p.name.lower()))
-        lines = []
-        for item in items:
-            marker = "[DIR] " if item.is_dir() else ""
-            lines.append(f"{marker}{item.name}")
-        return ToolResult(True, content=f"目录: {display}\n" + "\n".join(lines))
+        items = sorted(target.iterdir(), key=lambda p: (p.is_file(), p.name.casefold(), p.name))
+        entries = (("[DIR] " if p.is_dir() else "") + p.name for p in items)
+        return _path_page(entries, f"目录: {display}", kwargs)
     except Exception as e:
         return ToolResult(False, error=f"List error: {str(e)}")
 
@@ -844,11 +950,70 @@ _GLOB_SCHEMA = {
             "properties": {
                 "pattern": {"type": "string", "description": "匹配模式，如 *.py、src/**/*.ts"},
                 "path": {"type": "string", "description": "搜索起始路径 (默认当前目录)", "default": "."},
+                "offset": {"type": "integer", "minimum": 0, "description": "跳过条数，续页用 next_offset"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "每页条数，默认 100"},
             },
             "required": ["pattern"],
         },
     },
 }
+
+
+def _glob_paths(root: Path, pattern: str):
+    """按路径段遍历，排除目录在进入前剪枝；同一路径只返回一次。"""
+    pat = Path(pattern.replace("\\", "/"))
+    if pat.is_absolute():
+        try:
+            pat = pat.relative_to(root)
+        except ValueError:
+            return
+    parts = pat.parts
+    dirs_only = pattern.replace("\\", "/").endswith("/")
+    if not parts:
+        if pattern:
+            yield root
+        return
+    if ".." in parts:
+        return
+    # 多个 ** 才可能重复到达同一状态；普通递归只缓存最近读取的目录。
+    seen = set() if parts.count("**") > 1 else None
+
+    @lru_cache(maxsize=8)
+    def entries_of(folder):
+        # scandir 一次拿目录项，is_dir/is_symlink 走 DirEntry 的 stat 缓存；
+        # 返回 DirEntry 而非 Path，命中判定与递归判断都不再重复 stat。
+        try:
+            with os.scandir(folder) as it:
+                items = list(it)
+        except OSError:
+            return ()
+        return sorted(items, key=lambda e: (e.name.casefold(), e.name))
+
+    def visit(folder, index):
+        if seen is not None:
+            state = (folder, index)
+            if state in seen:
+                return
+            seen.add(state)
+        part = parts[index]
+        last = index + 1 == len(parts)
+        if part == "**" and not last:
+            yield from visit(folder, index + 1)
+        for entry in entries_of(folder):
+            if _excluded_dir(entry.name, _GREP_EXCLUDE_DIRS) or (entry.name.startswith(".") and not part.startswith(".")):
+                continue
+            if not fnmatch.fnmatch(entry.name, part):
+                continue
+            if last and (not dirs_only or entry.is_dir()):
+                yield Path(entry.path)
+            if (not last or part == "**") and entry.is_dir():
+                if part == "**" and (entry.is_symlink() or entry.is_junction()):
+                    continue
+                # 递归入参必须是 Path：seen 去重与 entries_of 缓存都以路径值
+                # 为键，DirEntry 按对象身份比较，多 ** 模式会去重失效并重复遍历。
+                yield from visit(Path(entry.path), index if part == "**" else index + 1)
+
+    yield from visit(root, 0)
 
 
 def _glob_impl(tool_ctx, **kwargs):
@@ -861,34 +1026,11 @@ def _glob_impl(tool_ctx, **kwargs):
             return ToolResult(False, error=f"Path not found: {path}")
         if not search_path.is_dir():
             return ToolResult(False, error=f"Not a directory: {path}")
-        # 标准 glob 语义（glob.glob recursive=True）：
-        # - '*' 只匹配单个目录层级（不跨路径分隔符）
-        # - '**' 匹配零或多个目录层级（recursive=True 时）
-        # - '?' 匹配单字符
-        # - Windows 反斜杠模式（sub\*.txt）兼容：转正斜杠
-        import glob as _std_glob
-
-        norm_pattern = pattern.replace("\\", "/")
-        full_pattern = str(search_path / norm_pattern)
-        raw_matches = _std_glob.glob(full_pattern, recursive=True)
-        matches = []
-        for fp_str in raw_matches:
-            fp = Path(fp_str)
-            try:
-                rel = fp.relative_to(search_path)
-            except ValueError:
-                continue
-            # 排除目录过滤（逐级检查相对路径）
-            if any(_excluded_dir(part, _GREP_EXCLUDE_DIRS) for part in rel.parts[:-1]):
-                continue
-            if _excluded_dir(fp.name, _GREP_EXCLUDE_DIRS):
-                continue
-            matches.append(fp_str.replace("\\", "/"))
-            if len(matches) >= 100:
-                break
-        if not matches:
+        paths = (_display_path(workdir, p, str(p)).replace("\\", "/") for p in _glob_paths(search_path, pattern))
+        page = _path_page(paths, "匹配路径:", kwargs)
+        if page.success and "\n" not in page.content and not kwargs.get("offset"):
             return ToolResult(True, content=f"未找到匹配: {pattern}")
-        return ToolResult(True, content=f"找到 {len(matches)} 个文件:\n" + "\n".join(matches))
+        return page
     except Exception as e:
         return ToolResult(False, error=f"Glob error: {str(e)}")
 
@@ -903,7 +1045,8 @@ _SCAN_REPO_SCHEMA = {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "扫描路径"},
-                "max_depth": {"type": "integer", "description": "最大扫描深度"},
+                "max_depth": {"type": "integer", "minimum": 0, "maximum": 32, "description": "深度，根为 0，默认 2"},
+                "max_entries": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "总条数，默认 150"},
             },
         },
     },
@@ -913,51 +1056,39 @@ _SCAN_REPO_SCHEMA = {
 def _scan_repo_impl(tool_ctx, **kwargs):
     workdir = Path(tool_ctx["workdir"]) if tool_ctx.get("workdir") else None
     path = kwargs.get("path") or ""
-    max_depth = int(kwargs.get("max_depth") or 2)
     try:
         target = _resolve(workdir, path) if path else (workdir or Path.cwd())
         if not target.exists():
             return ToolResult(False, error=f"Path not found: {target}")
         display = _display_path(workdir, target, path or str(target))
 
-        def _walk(dirp: Path, depth: int):
-            """返回 (dirs, files) 摘要"""
-            dirs, files = [], []
+        if not target.is_dir():
+            return ToolResult(False, error=f"Not a directory: {path}")
+        depth_limit = int(kwargs.get("max_depth", 2))
+        budget = int(kwargs.get("max_entries", 150))
+        if not 0 <= depth_limit <= 32 or not 1 <= budget <= 1000:
+            return ToolResult(False, error="max_depth 范围为 0–32，max_entries 范围为 1–1000")
+        # 广度优先，先展示根层；限制整个扫描的返回量。
+        pending = deque([(target, 0)])
+        lines = [f"# {display}"]
+        while pending:
+            folder, depth = pending.popleft()
+            if depth == depth_limit:
+                continue
             try:
-                entries = sorted(dirp.iterdir(), key=lambda p: p.name.lower())
+                entries = sorted(folder.iterdir(), key=lambda p: (p.name.casefold(), p.name))
             except OSError:
-                return dirs, files
+                continue
             for entry in entries:
-                if entry.is_dir():
-                    if not _excluded_dir(entry.name, _SCAN_EXCLUDE_DIRS):
-                        dirs.append(entry)
-                else:
-                    files.append(entry)
-            return dirs, files
-
-        dirs, files = _walk(target, 0)
-        lines = [f"# {display}", ""]
-        if dirs:
-            lines.append("## 目录")
-            for d in dirs:
-                lines.append(f"- {d.name}/")
-                if max_depth > 1:
-                    sub_dirs, sub_files = _walk(d, 1)
-                    for sd in sub_dirs[:30]:
-                        lines.append(f"  - {sd.name}/")
-                    if len(sub_dirs) > 30:
-                        lines.append(f"  - ... 等 {len(sub_dirs)} 个子目录")
-        lines.append("")
-        if files:
-            lines.append(f"## 文件 ({len(files)})")
-            for f in files[:100]:
-                try:
-                    size = f.stat().st_size
-                except OSError:
-                    size = 0
-                lines.append(f"- {f.name} ({size} B)")
-            if len(files) > 100:
-                lines.append(f"- ... 等 {len(files)} 个文件")
+                directory = entry.is_dir()
+                if directory and _excluded_dir(entry.name, _SCAN_EXCLUDE_DIRS):
+                    continue
+                if len(lines) > budget:
+                    lines.append("… 达到 max_entries，请指定子目录继续扫描")
+                    return ToolResult(True, content="\n".join(lines))
+                lines.append(entry.relative_to(target).as_posix() + ("/" if directory else ""))
+                if directory and depth + 1 < depth_limit and not entry.is_symlink() and not entry.is_junction():
+                    pending.append((entry, depth + 1))
         return ToolResult(True, content="\n".join(lines))
     except Exception as e:
         return ToolResult(False, error=f"ScanRepo error: {str(e)}")

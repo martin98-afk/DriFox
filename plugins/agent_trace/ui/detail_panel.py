@@ -1,30 +1,5 @@
 # -*- coding: utf-8 -*-
-"""agent_trace.DetailPanel — 右侧详情面板。
-
-**不再对所有条目套同一组 Summary/Preview/Raw/Source**（旧版问题），改为按条目
-类型给出**该类型真正有的内容**，对齐 DeepSeek Harness 的轨迹详情 + Chrome
-DevTools Network 的 Request/Response/Timing 三段式：
-
-| 条目类型 | Tabs |
-|---|---|
-| SYSTEM | ``System Prompt`` / ``Tools Schema`` / ``Headers`` |
-| TOOL | ``Request`` / ``Response`` / ``Raw`` / ``Timing`` |
-| ASSISTANT | ``Preview`` / ``Raw`` / ``Timing`` |
-| USER / HOOK | ``Content`` / ``Raw`` / ``Headers`` |
-
-页面是**固定 6 个实例**、tab 只是切换映射（避免每次选中都销毁重建 widget，
-也规避了 QStackedWidget 反复 add/remove 的闪烁）：
-
-- ``_page_text``：通用长文本（System Prompt / Content / Preview）
-- ``_page_request``：工具入参
-- ``_page_response``：工具结果
-- ``_page_raw``：完整原始内容
-- ``_page_tools``：工具目录（左列表 + 右 JSON schema）
-- ``_page_kv``：键值面板（Headers / Timing 共用，内容动态填充）
-
-⚠️ 颜色一律走 :class:`ThemePalette`（QColor 已解析 rgba），禁止
-``QColor(colors["text_secondary"])`` —— 主题里它是 rgba 字符串，解析失败变黑。
-"""
+"""按消息类型呈现正文、思考、结构化字段、工具参数与执行统计。"""
 
 from __future__ import annotations
 
@@ -47,8 +22,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import SegmentedWidget
 
+from .field_inspector import FieldInspector
+from .inspector_tabs import InspectorTabs
 from .trace_models import (
     EntryKind,
     ThemePalette,
@@ -69,42 +45,18 @@ _SLOT_OF_TAB = {
     "thinking": "text",
     "request": "request",
     "response": "response",
-    "raw": "raw",
+    "fields": "fields",
     "tools": "tools",
-    "headers": "kv",
     "timing": "kv",
 }
 
-_TABS_BY_KIND: Dict[EntryKind, Tuple[Tuple[str, str], ...]] = {
-    EntryKind.SYSTEM: (
-        ("system", "System Prompt"),
-        ("tools", "Tools Schema"),
-        ("headers", "Info"),
-    ),
-    EntryKind.TOOL: (
-        ("request", "Request"),
-        ("response", "Response"),
-        ("raw", "Raw"),
-        ("timing", "Timing"),
-    ),
-    EntryKind.ASSISTANT: (
-        ("preview", "Preview"),
-        ("raw", "Raw"),
-        ("timing", "统计"),
-    ),
-    EntryKind.USER: (
-        ("content", "Content"),
-        ("raw", "Raw"),
-        ("headers", "Info"),
-    ),
-    EntryKind.CONTEXT: (
-        ("content", "Content"),
-        ("raw", "Raw"),
-        ("headers", "Info"),
-    ),
+_TABS_BY_KIND = {
+    EntryKind.SYSTEM: (("system", "系统提示"), ("tools", "当前工具")),
+    EntryKind.TOOL: (("response", "结果"), ("request", "入参"), ("fields", "字段"), ("timing", "耗时")),
+    EntryKind.ASSISTANT: (("preview", "正文"), ("fields", "字段"), ("timing", "统计")),
+    EntryKind.USER: (("content", "正文"), ("fields", "字段")),
+    EntryKind.CONTEXT: (("content", "正文"), ("fields", "字段")),
 }
-
-_SEG_HEIGHT = 32
 
 # 详情正文是否对 JSON 用等宽字体。
 # ⚠️ 默认 False —— 用户明确要求「全部应用系统字体」；改成 True 即恢复
@@ -321,17 +273,11 @@ class _ToolsPage(QWidget):
                 {
                     "name": str(name),
                     "description": str(fn.get("description") or "").strip(),
-                    "json": pretty_json(json.dumps(fn, ensure_ascii=False)),
+                    "schema": fn,
                     "params": len((fn.get("parameters") or {}).get("properties") or {}),
                 }
             )
         items.sort(key=lambda d: d["name"])
-        # 签名去重：_fill_active_tab 每次切到 Tools tab 都会调这里，
-        # schema 没变就别重建（保住用户在左列表的选中行和滚动位置）。
-        sig = tuple((it["name"], it["params"], len(it["json"])) for it in items)
-        if sig == getattr(self, "_sig", None):
-            return
-        self._sig = sig
         self._items = items
         self._list.clear()
         for it in items:
@@ -355,7 +301,8 @@ class _ToolsPage(QWidget):
         if 0 <= row < len(self._items):
             it = self._items[row]
             head = f"// {it['name']}" + (f" — {it['description']}" if it["description"] else "")
-            self._json.setPlainText(f"{head}\n\n{it['json']}")
+            body = json.dumps(it["schema"], ensure_ascii=False, indent=2)
+            self._json.setPlainText(f"{head}\n\n{body}")
 
     def _apply_theme(self) -> None:
         pal = self._pal
@@ -397,6 +344,7 @@ class DetailPanel(QWidget):
     dismissRequested = Signal()  # 点击 × → 清除选中
     # 点标题里的 Turn 徽章 → 只看该轮（0 = 清除）
     turnFilterRequested = Signal(int)
+    toolsRequested = Signal()
 
     def __init__(self, parent: QWidget = None) -> None:
         super().__init__(parent)
@@ -409,7 +357,6 @@ class DetailPanel(QWidget):
         self._active_tab = ""
         self._rebuilding = False
         self._tools_schemas: List[Dict[str, Any]] = []
-        self._system_sections: List[Tuple[str, str]] = []
         self._bounds = (0.0, 1.0)
         self._build_ui()
 
@@ -417,16 +364,18 @@ class DetailPanel(QWidget):
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
+        self.setObjectName("traceDetails")
+        self.setAttribute(Qt.WA_StyledBackground)
+        outer.setContentsMargins(1, 1, 1, 5)
         outer.setSpacing(0)
 
         # 标题行：徽章 + 标题 + 状态/时长 + ×
         self._title_bar = QFrame(self)
         self._title_bar.setObjectName("agentTraceDetailTitle")
-        self._title_bar.setFixedHeight(46)
+        self._title_bar.setFixedHeight(64)
         title = QVBoxLayout(self._title_bar)
         # 内容向上贴齐：上边距 6、行间距 1（旧版 52px 高 + 6/2 留白看起来"浮在中间"）
-        title.setContentsMargins(16, 6, 8, 4)
+        title.setContentsMargins(14, 9, 8, 7)
         title.setSpacing(1)
 
         row1 = QHBoxLayout()
@@ -458,9 +407,8 @@ class DetailPanel(QWidget):
         outer.addWidget(self._title_bar)
 
         # tabs
-        self._segmented = SegmentedWidget(self)
-        self._segmented.setFixedHeight(_SEG_HEIGHT)
-        self._segmented.currentItemChanged.connect(self._on_tab_changed)
+        self._segmented = InspectorTabs(self)
+        self._segmented.currentChanged.connect(lambda i: self._on_tab_changed(self._segmented.tabData(i)) if i >= 0 else None)
         outer.addWidget(self._segmented)
 
         self._stack = QStackedWidget(self)
@@ -472,14 +420,13 @@ class DetailPanel(QWidget):
         self._page_text = self._build_text_page(wrap=True)
         self._page_request: Optional[QPlainTextEdit] = None
         self._page_response: Optional[QPlainTextEdit] = None
-        self._page_raw: Optional[QPlainTextEdit] = None
         self._page_tools = _ToolsPage(self)
         self._page_kv = _KVPage(self)
         self._slots: Dict[str, Optional[QWidget]] = {
             "text": self._page_text,
             "request": None,
             "response": None,
-            "raw": None,
+            "fields": None,
             "tools": self._page_tools,
             "kv": self._page_kv,
         }
@@ -494,9 +441,15 @@ class DetailPanel(QWidget):
         page = self._slots.get(slot)
         if page is not None:
             return page
-        if slot not in ("request", "response", "raw"):
+        if slot == "fields":
+            page = FieldInspector(self)
+            page.set_palette(self._pal)
+            self._slots[slot] = page
+            self._stack.addWidget(page)
+            return page
+        if slot not in ("request", "response"):
             return None
-        page = self._build_text_page(wrap=(slot != "raw"))
+        page = self._build_text_page(wrap=True)
         self._slots[slot] = page
         setattr(self, f"_page_{slot}", page)
         self._stack.addWidget(page)
@@ -516,12 +469,20 @@ class DetailPanel(QWidget):
     # ──────────────────── 公开 API ────────────────────
 
     def set_records(self, records: List[TraceRecord]) -> None:
-        self._records = list(records)
+        idx = self._current_idx
+        previous = self._records[idx] if idx is not None and idx < len(self._records) else None
+        self._records = records
+        if idx is None or (idx < len(records) and previous is records[idx] and self._active_tab != "timing"):
+            return
         if self._current_idx is not None and self._current_idx >= len(self._records):
             self._current_idx = None
             self._apply_idle()
         else:
             self._refresh_current()
+
+    def select_from(self, records: List[TraceRecord], idx: int) -> None:
+        self._records = records
+        self.select(idx)
 
     def select(self, idx: Optional[int]) -> None:
         self._current_idx = idx
@@ -538,14 +499,9 @@ class DetailPanel(QWidget):
 
     def set_tools_schema(self, schemas: List[Dict[str, Any]]) -> None:
         """注入当前可用工具的 function schema（SYSTEM → Tools Schema tab）。"""
-        self._tools_schemas = list(schemas or [])
-        self._page_tools.set_schemas(self._tools_schemas)
-
-    def set_system_sections(self, sections: List[Tuple[str, str]]) -> None:
-        """注入系统提示词分段 [(标题, 正文)]（SYSTEM → System Prompt tab）。"""
-        self._system_sections = list(sections or [])
-        if self._current_idx is not None:
-            self._refresh_current()
+        if self._tools_schemas != schemas:
+            self._tools_schemas = list(schemas or [])
+            self._page_tools.set_schemas(self._tools_schemas)
 
     def set_bounds(self, t0: float, t1: float) -> None:
         """会话时间边界（Timing tab 的相对位置条）。"""
@@ -574,52 +530,34 @@ class DetailPanel(QWidget):
             self._pal.font_family = fam
         self._apply_theme()
         self._refresh_current()
-        try:  # SegmentedWidget 内部硬编码 setFont(widget, 18)，只能用专用 API
-            from PySide6.QtGui import QColor as _QColor
-
-            self._segmented.setItemFontSize(max(10, self._base_px - 2))
-            self._segmented.setIndicatorColor(_QColor(self._pal.accent), _QColor(self._pal.accent))
-        except Exception:
-            pass
-
     # ──────────────────── 主题 ────────────────────
-
-    def paintEvent(self, _event) -> None:  # noqa: N802
-        """面板底色 + 左侧 1px 分隔线：列表区全透明，靠底色差异区分两栏。"""
-        p = QPainter(self)
-        try:
-            p.setPen(Qt.NoPen)
-            p.setBrush(with_alpha(self._pal.line, 8))
-            p.drawRect(self.rect())
-            p.setBrush(QColor(self._pal.border))
-            p.drawRect(0, 0, 1, self.height())
-        finally:
-            p.end()
 
     def _apply_theme(self) -> None:
         pal = self._pal
         fs = max(9, self._base_px - 1)
         ui = pal.font_family  # 一律系统 UI 字体（_MONO_FOR_JSON 时才对 JSON 用等宽）
-        self.setStyleSheet("QWidget { background: transparent; }")
+        self._segmented.set_palette(pal)
         self._title_bar.setStyleSheet(
             f"QFrame#agentTraceDetailTitle {{ background: transparent; border-bottom: 1px solid {pal.q('border')}; }}"
         )
         self._close_btn.set_palette(pal)
         self._turn_chip.set_palette(pal)
-        self._title_label.setStyleSheet(f"color: {pal.q('text')}; font-family: '{ui}'; font-size: {self._base_px}px;")
+        self._title_label.setStyleSheet(f"color: {pal.q('text')}; font-size: {self._base_px + 2}px; font-weight: 600;")
         self._meta_label.setStyleSheet(f"color: {pal.q('text_muted')}; font-family: '{ui}'; font-size: {fs}px;")
         for edit in self._existing_text_pages():
             # 正文一律**系统 UI 字体**；padding-top 8 → 与标题栏、键值面板「向上贴齐」
             edit.setStyleSheet(self._edit_qss(edit))
         self._page_tools.set_palette(pal, self._base_px)
         self._page_kv.set_palette(pal, self._base_px)
+        if self._slots.get("fields") is not None:
+            self._slots["fields"].set_palette(pal)
         self._badge.setStyleSheet(self._badge_qss(QColor("#888888")))
         self._refresh_badge()
 
     def _existing_text_pages(self):
         """已建的全部文本页（懒页未建的不在列，主题刷新只刷现存控件）。"""
         pages = [self._page_text]
-        for slot in ("request", "response", "raw"):
+        for slot in ("request", "response"):
             page = self._slots.get(slot)
             if page is not None:
                 pages.append(page)
@@ -662,7 +600,7 @@ class DetailPanel(QWidget):
         fs = max(9, self._base_px - 3)
         return (
             "QLabel {"
-            f" color: {color.name()};"
+            f" color: {(color if pal.is_dark else color.darker(175)).name()};"
             f" background-color: rgba({color.red()},{color.green()},{color.blue()},0.14);"
             " border-radius: 3px; padding: 0 8px;"
             f" font-family: '{pal.mono_family}'; font-size: {fs}px; font-weight: 700; letter-spacing: 0.5px;"
@@ -686,9 +624,10 @@ class DetailPanel(QWidget):
         self._tabs = tabs
         self._rebuilding = True
         try:
-            self._segmented.clear()
+            while self._segmented.count():
+                self._segmented.removeTab(0)
             for key, title in tabs:
-                self._segmented.addItem(key, title)
+                self._segmented.setTabData(self._segmented.addTab(title), key)
         finally:
             self._rebuilding = False
         self._tab_keys = [k for k, _t in tabs]
@@ -701,7 +640,7 @@ class DetailPanel(QWidget):
         key = self._active_tab
 
         if key == "system":
-            self._set_content(self._page_text, self._system_prompt_text(rec))
+            self._set_content(self._page_text, rec.raw or "（当前会话没有系统提示词）")
         elif key in ("content", "preview"):
             self._set_content(self._page_text, rec.raw or "（空）")
         elif key == "thinking":
@@ -713,12 +652,10 @@ class DetailPanel(QWidget):
             self._set_content(self._ensure_slot_page("request"), self._tool_request(rec))
         elif key == "response":
             self._set_content(self._ensure_slot_page("response"), self._tool_response(rec))
-        elif key == "raw":
-            self._set_content(self._ensure_slot_page("raw"), pretty_json(rec.raw or "（空）"))
+        elif key == "fields":
+            self._ensure_slot_page("fields").set_fields(rec.message, f"messages[{rec.meta['msg_index']}]")
         elif key == "tools":
-            self._page_tools.set_schemas(self._tools_schemas)
-        elif key == "headers":
-            self._page_kv.set_rows(self._headers_rows(rec))
+            self.toolsRequested.emit()
         elif key == "timing":
             self._page_kv.set_rows(self._timing_rows(rec), timing=self._timing(rec))
 
@@ -734,7 +671,15 @@ class DetailPanel(QWidget):
         reasoning_text = self._reasoning_text(rec)
         has_reasoning = bool(reasoning_text.strip())
         if rec.kind == EntryKind.ASSISTANT and has_reasoning:
-            tabs.insert(1, ("thinking", "Thinking"))
+            tabs.insert(1, ("thinking", "思考"))
+        if rec.kind == EntryKind.SYSTEM and rec.message is not None:
+            tabs.insert(1, ("fields", "字段"))
+        if rec.kind == EntryKind.ASSISTANT and not rec.raw.strip() and rec.message is not None:
+            tabs = [tab for tab in tabs if tab[0] != "preview"]
+        if rec.kind == EntryKind.TOOL and "arguments" not in rec.meta:
+            tabs = [tab for tab in tabs if tab[0] != "request"]
+        if rec.message is None:
+            tabs = [tab for tab in tabs if tab[0] != "fields"]
         self._rebuild_tabs(tuple(tabs))
         # 切换条目类型后原 tab 可能不存在 → 回落到第一个 tab。
         # ⚠️ clear() 会把 currentRouteKey 置空但不发信号，所以**每次重建后都要
@@ -743,7 +688,7 @@ class DetailPanel(QWidget):
             self._active_tab = self._tab_keys[0]
         self._rebuilding = True
         try:
-            self._segmented.setCurrentItem(self._active_tab)
+            self._segmented.setCurrentIndex(self._tab_keys.index(self._active_tab))
         finally:
             self._rebuilding = False
         slot = _SLOT_OF_TAB.get(self._active_tab)
@@ -751,14 +696,13 @@ class DetailPanel(QWidget):
             self._stack.setCurrentWidget(self._ensure_slot_page(slot))
 
         self._refresh_badge()
-        turn_part = f"Turn {rec.turn_no} · " if rec.turn_no > 0 else ""
         self._turn_chip.set_turn(rec.turn_no)
-        self._title_label.setText(f"{turn_part}{rec.label}")
-        bits = [
-            rec.status,
-            format_duration(rec.duration_ms) if rec.duration_ms > 0 else "—",
-            rec.absolute_time,
-        ]
+        self._title_label.setText(rec.meta.get("model") or rec.label)
+        bits = [rec.status] if rec.is_error or rec.is_pending else []
+        if rec.duration_ms > 0:
+            bits.append(format_duration(rec.duration_ms))
+        if rec.start_ts > 0:
+            bits.append(rec.absolute_time)
         # 工具调用 / hook 注入类消息本来就没有正文 —— 显示「0 字符」是噪音，
         # 换成 token 数（真正占用上下文的量）。
         # 字符数 = 正文 + 思考内容（思维链也是模型输出的一部分）。
@@ -793,7 +737,7 @@ class DetailPanel(QWidget):
         self._active_tab = "content"
         self._rebuilding = True
         try:
-            self._segmented.setCurrentItem("content")
+            self._segmented.setCurrentIndex(0)
         finally:
             self._rebuilding = False
         self._stack.setCurrentWidget(self._page_text)
@@ -804,28 +748,15 @@ class DetailPanel(QWidget):
         self._meta_label.setText("点击左侧任意条目查看完整内容")
         for edit in self._existing_text_pages():
             self._set_content(edit, "")
+        if self._slots.get("fields") is not None:
+            self._slots["fields"].set_fields(None, "")
         self._page_kv.set_rows([])
 
     # ──────────────────── 内容拼装 ────────────────────
 
-    def _system_prompt_text(self, rec: TraceRecord) -> str:
-        """SYSTEM → System Prompt：会话系统提示词 + agent 提示词分段。"""
-        parts: List[str] = []
-        sections = [(t, b) for t, b in self._system_sections if (b or "").strip()]
-        if sections:
-            for title, body in sections:
-                parts.append(f"── {title} ──\n\n{body.strip()}\n")
-        elif (rec.raw or "").strip():
-            parts.append(rec.raw.strip())
-        else:
-            parts.append("（当前会话没有系统提示词）")
-        return "\n\n".join(parts)
-
     @staticmethod
     def _tool_request(rec: TraceRecord) -> str:
         args = rec.meta.get("arguments") or ""
-        if not args and rec.raw:
-            args = rec.raw.split("\n\n── result ──\n")[0]
         if args:
             return pretty_json(args)
         # 入参为空：区分「占位（流式还没接收完）」和「真的没有参数」
@@ -860,15 +791,6 @@ class DetailPanel(QWidget):
         """内容体量文案：正文 + 思考内容合计字符数（与标题栏口径一致）。"""
         total = len(rec.raw or "") + len(self._reasoning_text(rec))
         return f"{total:,} 字符" if total > 0 else "—"
-
-    def _headers_rows(self, rec: TraceRecord) -> List[Tuple[str, str]]:
-        """Info 页（原 Headers）：只留有用的三行，元杂项（Kind/Status/Source 等）全部砍掉。"""
-        return [
-            ("开始时间", self._full_ts(rec.start_ts)),
-            ("Turn", str(rec.turn_no) if rec.turn_no > 0 else "-"),
-            ("大小", self._content_size_text(rec)),
-            ("Tokens", format_tokens(rec.tokens)),
-        ]
 
     def _llm_stat_rows(self, rec: TraceRecord) -> List[Tuple[str, str]]:
         """ASSISTANT 统计页：开始时间 / 总时长 / 首 token 延迟 / 生成 / 吞吐量。
@@ -910,34 +832,25 @@ class DetailPanel(QWidget):
         # ASSISTANT：LLM 调用统计（开始时间/总时长/首 token/生成/吞吐量）
         if rec.kind == EntryKind.ASSISTANT:
             return self._llm_stat_rows(rec)
-        t0, _t1 = self._bounds
-        offset_ms = max(0.0, (rec.start_ts - t0) * 1000) if rec.start_ts > 0 and t0 > 0 else 0.0
-        rows = [
-            ("Start", rec.absolute_time),
-            # Duration = 真实耗时（TOOL/ASSISTANT 由实时信号回填；消息类为 0）
-            ("Duration", format_duration(rec.duration_ms) if rec.duration_ms > 0 else "—"),
-            # Span = 时间线上的占用宽度（瞬时项 —，封顶项 ≥3.00 s）
-            ("Span", rec.span_label),
-            ("Offset", format_duration(int(offset_ms)) if offset_ms > 0 else "—"),
-            ("End", _hms(rec.span_end_ts) if rec.span_end_ts > 0 else "—"),
-            ("Status", rec.status),
-        ]
+        rows = [("开始时间", self._full_ts(rec.start_ts)), ("状态", rec.status)]
+        if rec.duration_ms > 0:
+            rows.append(("执行耗时", format_duration(rec.duration_ms)))
+        if rec.end_ts > 0:
+            rows.append(("结束时间", self._full_ts(rec.end_ts)))
         # 分阶段耗时（仅 TOOL）：perm 里包含权限弹窗等待用户点确认的时间，
         # 这段原本完全不可见（worker 侧是 sleep(0.1) 轮询）。
         phases = rec.meta.get("phases")
         if isinstance(phases, dict) and phases:
-            rows.append(("── 分阶段 ──", ""))
             for key, title in (
                 ("perm", "权限等待"),
                 ("exec", "执行"),
                 ("other", "其它"),
-                ("total", "合计"),
             ):
                 val = phases.get(key)
                 if isinstance(val, (int, float)):
                     rows.append((title, format_duration(int(val))))
         if rec.meta.get("tool_call_id"):
-            rows.append(("Tool Call", str(rec.meta["tool_call_id"])))
+            rows.append(("调用 ID", str(rec.meta["tool_call_id"])))
         return rows
 
     def _timing(self, rec: TraceRecord) -> Tuple[float, float, float]:

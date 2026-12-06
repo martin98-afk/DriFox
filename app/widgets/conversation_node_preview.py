@@ -6,6 +6,7 @@ from app.widgets.simple_hover_tooltip import SimpleHoverTooltip
 
 class ConversationNodePreview(QWidget):
     nodeClicked = Signal(int)
+    refreshRequested = Signal()
 
     # 主题颜色缓存
     _colors_initialized = False
@@ -37,6 +38,7 @@ class ConversationNodePreview(QWidget):
         super().__init__(parent)
         self._ensure_colors()
         self._nodes = []
+        self._session_version = None
         self._selected_index = -1
         self._hovered_index = -1
         self._visible_index = -1
@@ -46,6 +48,10 @@ class ConversationNodePreview(QWidget):
         self.setFixedHeight(8)
         self.setStyleSheet("background-color: transparent;")
         self.setMouseTracking(True)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refreshRequested.emit()
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -158,6 +164,7 @@ class ConversationNodePreview(QWidget):
         super().mousePressEvent(event)
 
     def clear_nodes(self):
+        self._session_version = None
         self._nodes.clear()
         self._selected_index = -1
         self._hovered_index = -1
@@ -171,8 +178,7 @@ class ConversationNodePreview(QWidget):
 
     def update_nodes(self, node_data: list):
         self.clear_nodes()
-        for preview, timestamp in node_data:
-            self.add_node(0, preview, timestamp)
+        self._nodes.extend(preview for preview, _timestamp in node_data)
 
     def set_visible_node(self, index: int):
         if 0 <= index < len(self._nodes):

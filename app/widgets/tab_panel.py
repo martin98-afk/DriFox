@@ -10,39 +10,41 @@ import hashlib
 import math as _math
 import os
 import re
+import sys
+from functools import lru_cache
 
 # ── 模块级缓存：避免 paintEvent 中反复解析 rgba 字符串 ──
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from loguru import logger
-from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal, Property, QPropertyAnimation
-from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap, QPen, QPolygonF, QTransform
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal, Property, QPropertyAnimation, QVariantAnimation
+from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap, QPen, QPolygonF
 from PySide6.QtGui import (
     QColor as _QColor,
-)
-from PySide6.QtGui import (
-    QLinearGradient as _QLinearGradient,
-)
-from PySide6.QtGui import (
-    QPainterPath as _QPainterPath,
 )
 from PySide6.QtGui import (
     QPen as _QPen,
 )
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QMenu,
+    QPushButton,
+    QScrollArea,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 from qfluentwidgets import (
-    FluentIcon as FIF,
     ScrollArea,
 )
+from app.utils.app_icon import AppIcon as FIF
 from qfluentwidgets import (
     TransparentToolButton,
     isDarkTheme,
@@ -50,27 +52,30 @@ from qfluentwidgets import (
 
 from app.utils.app_state import get as _state_get
 from app.utils.app_state import set as _state_set
+from app.utils.color_parse import parse_color as _parse_color_shared
 from app.utils.config import Settings
 from app.utils.design_tokens import (
     Animations,
     BorderRadius,
     Colors,
     font_size_css,
+    get_icon_button_style,
+    get_popup_menu_style,
     get_unified_scrollbar_style,
+    make_scroll_content_opaque,
     scale_font_size,
     scale_icon_size,
     set_style_sheet_if_changed,
 )
 from app.utils.motion import retarget
-from app.utils.theme_manager import theme_manager
+from app.utils.scroll_tuning import install_fast_wheel
 from app.utils.utils import get_font_family_css, get_icon, get_unified_font
 from app.widgets.cards.settings.gitee_card import GiteeAccountRow
 from app.widgets.elided_label import _ElidedLabel
+from app.widgets.rounded_menu import RoundedMenu
 from app.widgets.simple_hover_tooltip import install_hover_tooltip
 from app.widgets.workspace_tree import (
     _SCROLLBAR_RESERVE,
-    HOVER_DARK,
-    HOVER_LIGHT,
     KIND_PROJECT,
     KIND_SESSION,
     KIND_WIDGET,
@@ -86,11 +91,11 @@ def _stable_text_hue(text: str) -> int:
     return int(hashlib.md5(text.encode("utf-8")).hexdigest(), 16) % 360
 
 
+_IS_MAC = sys.platform == "darwin"
+
+
 # hsl 串（角色胶囊色 ``hsl(204, 65%, 50%)``）：QSS 认，QColor(str) 不认，
-# 必须自己换算成 fromHsl 的 0-359 / 0-255 / 0-255 整数口径。
-_HSL_RE = re.compile(r"hsla?\s*\(\s*([\d.]+)\s*,\s*([\d.]+)%\s*,\s*([\d.]+)%", re.IGNORECASE)
-
-
+# 统一解析已收敛到 app.utils.color_parse.parse_color（语义并集，含 hsl 分支）。
 def _parse_rgba(rgba_str: str) -> _QColor:
     """将 'rgba(r,g,b,a)' / 'hsl(h, s%, l%)' / '#rgb' 字符串解析为 QColor
 
@@ -98,34 +103,11 @@ def _parse_rgba(rgba_str: str) -> _QColor:
     QColor 会退成黑色；QSS 能解析 hsl 而 QPainter 不能，这是两套解析器。
     之前缺这条分支，折叠态团队角色块全部退成灰色兜底（128,128,128）。
     """
-    if not isinstance(rgba_str, str):
-        return _QColor(128, 128, 128)
-    try:
-        if rgba_str.startswith("rgba("):
-            parts = rgba_str.strip("rgba() ").split(",")
-            r, g, b = int(parts[0]), int(parts[1]), int(parts[2])
-            a_raw = parts[3].strip()
-            a = int(float(a_raw) * 255) if float(a_raw) <= 1 else int(a_raw)
-            return _QColor(r, g, b, a)
-        if rgba_str.lstrip().lower().startswith("hsl"):
-            m = _HSL_RE.match(rgba_str.strip())
-            if m:
-                h = int(round(float(m.group(1)))) % 360
-                s = int(round(float(m.group(2)) * 255 / 100))
-                light = int(round(float(m.group(3)) * 255 / 100))
-                return _QColor.fromHsl(h, max(0, min(255, s)), max(0, min(255, light)))
-    except Exception:
-        pass
-    return _QColor(rgba_str)
+    return _parse_color_shared(rgba_str, fallback="#808080")
 
 
-# 预解析常用颜色（首次导入时计算一次，后续通过 _invalidate_cached_colors() 刷新）
-_CACHED_SELECTED_BG = _parse_rgba(Colors.SELECTED_BG)
-
-# 树行化选中底色：淡靛蓝（深 22% / 浅 17%），比列表模式青蓝 35% 弱一档；
-# hover 色值复用 workspace_tree 的 HOVER_DARK / HOVER_LIGHT（树节点头同源）
-_TREE_ROW_SELECTED_DARK = _QColor(99, 102, 241, 56)
-_TREE_ROW_SELECTED_LIGHT = _QColor(99, 102, 241, 43)
+# 主题前景色同时用于页签和侧栏行的低透明度底色。
+_ROW_TINT = _parse_rgba(Colors.TEXT_PRIMARY)
 
 # ── 对话页面板显示模式 ──
 PANEL_MODE_LIST = "list"  # 列表模式（默认）：已打开对话页 + 团队框平铺
@@ -140,14 +122,6 @@ _TREE_INDENT_TAB = 14
 _TREE_INDENT_SESSION = 42
 # 单个项目下最多渲染的非置顶历史会话条数（侧栏窄，防止一次性构建上百行；置顶不受限）
 _TREE_MAX_SESSIONS = 50
-
-
-# 顶部标题文案随模式切换（列表模式=「对话页」/树模式=「工作区」）
-# 顶栏改版后暂无消费方（「新建对话」行替代标题），保留常量供模式语义参考
-_PANEL_MODE_TITLES = {
-    PANEL_MODE_LIST: "对话页",
-    PANEL_MODE_TREE: "工作区",
-}
 
 
 # 项目头像（缩写 + 稳定色）缓存：颜色由 crc32(name) 决定，与会话无关，可安全缓存。
@@ -186,8 +160,8 @@ def _invalidate_cached_colors():
 
     含项目头像缓存：其颜色现为主题感知，切主题必须整体作废重算。
     """
-    global _CACHED_SELECTED_BG
-    _CACHED_SELECTED_BG = _parse_rgba(Colors.SELECTED_BG)
+    global _ROW_TINT
+    _ROW_TINT = _parse_rgba(Colors.TEXT_PRIMARY)
     _PROJECT_ICON_CACHE.clear()
     try:
         from app.utils.project_meta import invalidate_color_cache
@@ -199,10 +173,6 @@ def _invalidate_cached_colors():
 
 # 团队 leader 角色名：团队框内默认置顶
 _LEADER_AGENT = "leader"
-
-# 悬停渐层颜色常量（避免 paintEvent 中反复创建 QColor）
-_HOVER_DARK_COLORS = (_QColor(99, 102, 241, 32), _QColor(139, 92, 246, 18))
-_HOVER_LIGHT_COLORS = (_QColor(99, 102, 241, 22), _QColor(139, 92, 246, 12))
 
 # 错误态红条颜色
 _CACHED_ERROR_RED = _QColor(220, 50, 50)
@@ -233,6 +203,37 @@ def _stream_ring_hue(phase: float) -> float:
     不会像随时间变色那样闪烁。取互补起步（青 185°）与方块常见的绿/蓝/橙/紫都拉开。
     """
     return (185.0 + phase) % 360.0
+
+
+@lru_cache(maxsize=128)
+def _ring_solid_pen(rgb: int, alpha: int) -> QPen:
+    """状态环整环 pen 缓存（streaming 慢底 / question / error 三处共用）。"""
+    c = _QColor(rgb)
+    c.setAlpha(alpha)
+    pen = _QPen(c)
+    pen.setWidth(3)
+    pen.setJoinStyle(Qt.RoundJoin)
+    return pen
+
+
+@lru_cache(maxsize=512)
+def _ring_segment_pen(hue_deg: int, alpha: int, width: int, cap_style: int, dark: bool) -> QPen:
+    """状态环拖尾分段的 QPen 缓存（消除逐帧 20 次 QPen/QColor 构造）。
+
+    streaming 状态环以 15fps 逐帧重绘，每帧原本 new 20 个 QPen + 20 个 QColor。
+    分段颜色只取决于「整数色相 + alpha + 线宽 + 端点样式 + 明暗档」，全部离散，
+    故按这些维度缓存。hue_deg 由调用方量化到整数度（360 档封顶），配合
+    maxsize=512 保证缓存有界，不会随连续相位无限增长。
+    """
+    light = 0.80 if dark else 0.55
+    if 45.0 <= hue_deg <= 190.0:
+        light -= 0.14 if dark else 0.08
+    c = _QColor.fromHslF((hue_deg % 360) / 360.0, 0.92, light)
+    c.setAlpha(alpha)
+    pen = _QPen(c)
+    pen.setWidth(width)
+    pen.setCapStyle(cap_style)
+    return pen
 
 
 def _status_ring_color(state: str, phase: float) -> QColor:
@@ -266,6 +267,15 @@ def _status_ring_color(state: str, phase: float) -> QColor:
     return c
 
 
+@lru_cache(maxsize=32)
+def _status_ring_points(x: float, y: float, width: float, height: float, radius: float):
+    """缓存固定环形的等弧长点列；相位和主题不影响几何。调用方只读点列。"""
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(x, y, width, height), radius, radius)
+    total_len = path.length()
+    return tuple(path.pointAtPercent(path.percentAtLength(total_len * i / 240)) for i in range(240))
+
+
 def _paint_status_ring_on(painter, rect, state: str, phase: float, radius: float = 5.0) -> None:
     """状态环绘制原语：icon 方块（_TabProjectIcon）与团队角色胶囊（TabItem 行层）共用
 
@@ -287,9 +297,6 @@ def _paint_status_ring_on(painter, rect, state: str, phase: float, radius: float
     if not state:
         return
     painter.setBrush(Qt.NoBrush)
-    pen = QPen()
-    pen.setWidth(3)
-    pen.setJoinStyle(Qt.RoundJoin)
 
     inset = 1.5
     if state == "question":
@@ -299,23 +306,17 @@ def _paint_status_ring_on(painter, rect, state: str, phase: float, radius: float
 
     if state == "streaming":
         # 慢底：整环极淡同色，避免亮块转到背面时环「消失」
-        base = _QColor(_STREAM_RING_COLOR)
-        base.setAlpha(56 if isDarkTheme() else 46)
-        pen.setColor(base)
-        painter.setPen(pen)
+        base_alpha = 56 if isDarkTheme() else 46
+        painter.setPen(_ring_solid_pen(_QColor(_STREAM_RING_COLOR).rgb(), base_alpha))
         painter.drawRoundedRect(ring, radius, radius)
 
         # 亮块 = 沿路径的拖尾。不用 QConicalGradient：26px 圆角路径上 Qt 会把
         # 锥形渐变量化成肉眼可见的分段色块，实测像贴了几块补丁。也不用
         # drawArc：那是外接椭圆，与圆角方环形状不符。
         # 做法：把路径按百分比离散成点列，沿点列取段绘制，每段独立 alpha。
-        path = _QPainterPath()
-        path.addRoundedRect(ring, radius, radius)
-        # 按弧长均匀取点（pointAtPercent 按参数百分比，圆角处会疏密不均，
-        # 26px 上表现为拖尾有锯齿）
-        total_len = path.length()
+        # 按弧长均匀取点，固定几何复用缓存，避免每帧重复计算贝塞尔弧长。
         samples = 240
-        pts = [path.pointAtPercent(path.percentAtLength(total_len * i / samples)) for i in range(samples)]
+        pts = _status_ring_points(ring.x(), ring.y(), ring.width(), ring.height(), radius)
         # 角度 = 匀速相位 + sin 调制 → 视觉上快慢交替（一圈约 1.8s）
         head_deg = _ring_head_angle(phase)
         head_idx = int(round(((head_deg % 360.0) / 360.0) * samples)) % samples
@@ -329,16 +330,12 @@ def _paint_status_ring_on(painter, rect, state: str, phase: float, radius: float
         for k in range(seg_total):
             fade = 1.0 - k / seg_total
             hue = (hue0 + k * 7.5) % 360.0
-            # 黄绿区（60~180°）在 HSL 里天然最亮，深色主题下会发白显脏：
-            # 按色相压一档明度，让整条拖尾的视觉重量均匀
-            light = 0.80 if dark else 0.55
-            if 45.0 <= hue <= 190.0:
-                light -= 0.14 if dark else 0.08
-            c = _QColor.fromHslF(hue / 360.0, 0.92, light)
-            c.setAlpha(int(255 * fade**1.2))
-            seg_pen = QPen(c)
-            seg_pen.setWidth(3)
-            seg_pen.setCapStyle(Qt.RoundCap if k == 0 else Qt.FlatCap)
+            # 色相量化到整数度：连续浮点会让缓存键随相位无限增长；1° 步进
+            # 在 3px 线上肉眼不可辨，但把键空间压到 360 档。
+            seg_pen = _ring_segment_pen(
+                int(hue), int(255 * fade**1.2), 3,
+                Qt.RoundCap if k == 0 else Qt.FlatCap, dark,
+            )
             painter.setPen(seg_pen)
             poly = [
                 pts[(head_idx - k * tail_samples - m) % samples] for m in range(tail_samples + 1)
@@ -348,32 +345,12 @@ def _paint_status_ring_on(painter, rect, state: str, phase: float, radius: float
             painter.drawPolyline(QPolygonF(poly))
         return
 
-    pen.setColor(_status_ring_color(state, phase))
-    painter.setPen(pen)
+    ring_color = _status_ring_color(state, phase)
+    painter.setPen(_ring_solid_pen(ring_color.rgb(), ring_color.alpha()))
     painter.drawRoundedRect(ring, radius, radius)
 
 
 # ── 绘制原语（模块级）──────────────────────────────────────────────
-def _vertical_more_icon() -> QIcon:
-    """竖向「⋯」图标：把主题感知的「更多」图标旋转 90°
-
-    icons/ 里只有横向三点（更多.svg），竖向版本通过 pixmap 旋转得到。代价是
-    图标被烘焙成位图、不再随主题自动变色 —— 因此 _refresh_top_bar_style()
-    （主题/字号刷新路径）里必须重新生成并 setIcon。
-    """
-    from PySide6.QtCore import QSize as _QSize
-
-    base = get_icon("更多")
-    icon = QIcon()
-    transform = QTransform().rotate(90)
-    for size in (16, 20, 24, 32):
-        pixmap = base.pixmap(_QSize(size, size))
-        if pixmap.isNull():
-            continue
-        icon.addPixmap(pixmap.transformed(transform, Qt.SmoothTransformation))
-    return base if icon.isNull() else icon
-
-
 class _TabProjectIcon(QWidget):
     """标签页项目图标 — 与 _SquareAvatar（project_selector_card.py）一致的 DPI 感知方案
 
@@ -467,7 +444,7 @@ class _TabProjectIcon(QWidget):
         if self._initials:
             inset = self._block_inset
             block = rect.adjusted(inset, inset, -inset, -inset) if inset else rect
-            radius = 4 if inset else 5
+            radius = min(7, block.height() // 3)
             painter.setPen(Qt.NoPen)
             painter.setBrush(self._color)
             painter.drawRoundedRect(block, radius, radius)
@@ -508,7 +485,236 @@ class _TabProjectIcon(QWidget):
             return
         _paint_status_ring_on(painter, rect, self._ring_state, self._ring_phase, radius=5)
 
-class TabItem(QFrame):
+
+class _SidebarRow(QFrame):
+    """插件、新建对话与会话行复用同一套圆角与悬停过渡。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._selected = False
+        self._hovered = False
+        self._tint_alpha = 0.0
+        self._tint_anim = None
+
+    def _set_tint_alpha(self, alpha):
+        self._tint_alpha = alpha
+        self.update()
+
+    def _refresh_tint(self):
+        target = 0.14 if self._selected else 0.06 if self._hovered else 0.0
+        if not self.isVisible():
+            if self._tint_anim is not None:
+                self._tint_anim.stop()
+            self._set_tint_alpha(target)
+            return
+        if self._tint_anim is None:
+            self._tint_anim = QVariantAnimation(self)
+            self._tint_anim.valueChanged.connect(self._set_tint_alpha)
+        if not retarget(
+            self._tint_anim, self._tint_alpha, target, duration=Animations.HOVER_MS,
+            epsilon=0.002, curve=Animations.EASE_HOVER,
+        ):
+            self._set_tint_alpha(target)
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self._refresh_tint()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self._refresh_tint()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._tint_alpha > 0:
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.Antialiasing)
+            tint = QColor(_ROW_TINT)
+            tint.setAlphaF(self._tint_alpha)
+            painter.setBrush(tint)
+            painter.setPen(Qt.NoPen)
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 7, 7)
+
+
+class _PluginGridMenu(RoundedMenu):
+    """自定义插件弹窗：网格（图标 + 名称）+ 底部「创建自己的插件」。
+
+    列数按条目数收敛（2~3 列），每格 104×76；弹窗左缘对齐窗口左缘、从
+    触发按钮下缘向下展开——弹窗与按钮同一条竖轴，点完按钮鼠标只往下移。
+    列数上限压到 3 而不再铺 4 列：网格越宽，最右条目离触发按钮越远，
+    点完「插件扩展」还要横向追着鼠标跑（用户反馈）。宁可往下多排一行。
+    条目多到网格高度超过屏幕可用高度 60% 时，网格区限高 + 滚轮滚动，
+    「创建自己的插件」固定在顶部不随滚动移出。
+    """
+
+    CELL_W = 104
+    CELL_H = 76
+    PAD = 10
+    GAP = 6
+    MAX_COLS = 3
+    MAX_HEIGHT_RATIO = 0.6
+    MAX_HEIGHT_PX = 640
+    # 网格以外的固定占高（上下内边距 + 顶部创建按钮），外部限高时要从总高里扣掉
+    CHROME_H = 52
+
+    def __init__(self, anchor, items, on_pick, on_create, on_context=None, max_height=None):
+        super().__init__(anchor)
+        self._on_pick = on_pick
+        self._on_create = on_create
+        self._on_context = on_context  # 网格条目右键菜单动作回调（payload, (动作, 参数)）
+        panel = QWidget(self)
+        panel.setObjectName("pluginGridPanel")
+        panel.setAttribute(Qt.WA_StyledBackground, True)
+        outer = QVBoxLayout(panel)
+        outer.setContentsMargins(self.PAD, self.PAD, self.PAD, 8)
+        outer.setSpacing(0)
+
+        # 网格放进滚动区：条目多时只滚网格，底部创建按钮固定
+        scroll = QScrollArea(panel)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setFrameShape(QFrame.NoFrame)
+        install_fast_wheel(scroll)
+        scroll.setStyleSheet(
+            f"""
+            QScrollArea {{ background: transparent; border: none; }}
+            QScrollArea > QWidget > QWidget {{ background: transparent; }}
+            {get_unified_scrollbar_style(6)}
+            """
+        )
+        scroll.viewport().setStyleSheet(
+            f"background: {Colors.CARD_BG.format(alpha=255)};"
+        )
+
+        content = QWidget()
+        content.setStyleSheet(f"background: {Colors.CARD_BG.format(alpha=255)};")
+        # 格子背景显式用不透明卡色：transparent 在深色 palette 下会把
+        # QToolButton 默认底透成黑色（浅色主题下出现黑块、文字不可见）。
+        cell_bg = Colors.CARD_BG.format(alpha=255)
+        grid = QGridLayout(content)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(self.GAP)
+        grid.setVerticalSpacing(self.GAP)
+        cols = max(2, min(self.MAX_COLS, len(items)))
+        # 格子样式必须设在 cell 自身：样式表挂在祖先 panel 上时，Qt 只把字体
+        # 继承下去，背景/hover 的绘制规则不进入 cell 的绘制路径（QToolButton
+        # 仍按默认 palette 画按钮底：深色下黑块、hover 是默认描边）。实测
+        # cell 自身 setStyleSheet 后背景/hover/字体三者都生效。
+        cell_qss = (
+            f"QToolButton {{ background: {cell_bg}; border: none; border-radius: 6px;"
+            f" color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(12)}; padding: 4px 2px; }}"
+            f"QToolButton:hover {{ background: {Colors.TAB_ACTIVE_BG}; color: {Colors.TEXT_PRIMARY}; }}"
+        )
+        for i, (icon, title, payload) in enumerate(items):
+            cell = QToolButton(content)
+            cell.setObjectName("pluginGridCell")
+            cell.setStyleSheet(cell_qss)
+            cell.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+            cell.setText(title)
+            cell.setIcon(icon if icon is not None and not icon.isNull() else get_icon("工具"))
+            cell.setIconSize(QSize(22, 22))
+            cell.setFixedSize(self.CELL_W, self.CELL_H)
+            # 关掉 QToolButton 默认按钮描边（右下 1px 阴影线），浅色底上会显脏
+            cell.setAutoRaise(True)
+            cell.setCursor(Qt.PointingHandCursor)
+            cell.clicked.connect(lambda _checked=False, p=payload: self._pick(p))
+            # 右键：自己弹菜单，不让事件继续传到父级 QMenu——QMenu 收到右键
+            # 会关闭自身（用户反馈「右键完弹窗就消失了」）。eventFilter 拦
+            # press/release 两拍，release 时按格子内坐标弹菜单。
+            cell.setProperty("pluginPayload", payload)
+            # WA_Hover：QSS 的 :hover 只有在控件带 WA_Hover 时才进入
+            # styleOption.State_MouseOver。样式来自祖先 panel，Qt 不会为后代
+            # 自动开这个属性，不设则 hover 永远不生效。
+            cell.setAttribute(Qt.WA_Hover, True)
+            cell.setContextMenuPolicy(Qt.NoContextMenu)
+            cell.installEventFilter(self)
+            grid.addWidget(cell, i // cols, i % cols)
+        scroll.setWidget(content)
+
+        rows = (len(items) + cols - 1) // cols
+        content_h = rows * self.CELL_H + max(0, rows - 1) * self.GAP
+        screen_h = QApplication.primaryScreen().availableGeometry().height()
+        limit = min(int(screen_h * self.MAX_HEIGHT_RATIO), self.MAX_HEIGHT_PX)
+        if max_height is not None:
+            # max_height 是「整个弹窗允许的最大高度」：扣掉顶部按钮与内边距，
+            # 剩下的给网格——窗口矮于屏幕时弹窗不出窗口
+            limit = min(limit, int(max_height) - self.CHROME_H)
+        max_h = max(self.CELL_H, limit)
+        scroll.setFixedHeight(min(content_h, max_h))
+
+        create = QPushButton("＋   创建自己的插件", panel)
+        create.setObjectName("pluginGridCreate")
+        # 入口固定在顶部（分隔线在下）：条目多要滚动时依然一眼可见，
+        # 不用滚到底部才能新建
+        create.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: none; border-bottom: 1px solid {Colors.DIVIDER_COLOR};"
+            f" border-radius: 0px; color: {Colors.TEXT_SECONDARY}; text-align: left; padding-left: 10px;"
+            f" {get_font_family_css()} {font_size_css(12)}; }}"
+            f"QPushButton:hover {{ background: {Colors.TAB_ACTIVE_BG}; color: {Colors.TEXT_PRIMARY}; }}"
+        )
+        create.setCursor(Qt.PointingHandCursor)
+        create.setMinimumHeight(34)
+        create.clicked.connect(self._create)
+        outer.addWidget(create)
+        outer.addWidget(scroll)
+
+        # 需要滚动时预留滚动条宽度（QSS 6px + 2px 容差），避免固定宽格子被挤压
+        scrollbar_w = 8 if content_h > max_h else 0
+        panel.setFixedWidth(
+            cols * self.CELL_W + (cols - 1) * self.GAP + self.PAD * 2 + scrollbar_w
+        )
+        action = QWidgetAction(self)
+        action.setDefaultWidget(panel)
+        self.addAction(action)
+        self.setStyleSheet("QMenu { background: transparent; border: none; padding: 0; }")
+        panel.setStyleSheet(
+            f"#pluginGridPanel {{ background: {Colors.CARD_BG.format(alpha=255)};"
+            f" border: 1px solid {Colors.BORDER}; border-radius: 10px; }}"
+        )
+
+    def eventFilter(self, obj, event):
+        """拦截网格格子的右键：父级 QMenu 收到右键会关闭整个弹窗"""
+        if event.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease) and event.button() == Qt.RightButton:
+            if event.type() == QEvent.MouseButtonRelease:
+                payload = obj.property("pluginPayload")
+                if payload is not None:
+                    self._show_cell_context(obj, payload, event.pos())
+            return True
+        return super().eventFilter(obj, event)
+
+    def _pick(self, payload):
+        self.close()
+        self._on_pick(payload)
+
+    def _show_cell_context(self, cell, payload, pos):
+        """网格条目右键菜单：与侧栏插件行同一套项（方位/弹出/固定）"""
+        if self._on_context is None:
+            return
+        kind, key, _title, plugin_name = payload
+
+        def _dispatch(handler):
+            # 方位/弹出：菜单 triggered 立即分发；先关弹窗再执行
+            self.close()
+            self._on_context(payload, handler)
+
+        menu, handlers = _build_plugin_context_menu(self, kind, key, plugin_name, _dispatch)
+        action = menu.exec(cell.mapToGlobal(pos))
+        menu.deleteLater()
+        handler = handlers.get(action)
+        # 固定项未挂 triggered，等菜单关闭后分发（会重建侧栏行）
+        if handler is not None and handler[0] == "pin":
+            self.close()
+            self._on_context(payload, handler)
+
+    def _create(self):
+        self.close()
+        self._on_create()
+
+
+class TabItem(_SidebarRow):
     """单个 Tab 项的 UI 组件
 
     树模式（v2）下为两行式：标题 / 预览·时间（与历史会话行同构）；
@@ -526,17 +732,18 @@ class TabItem(QFrame):
         self._project_initials = project_initials
         self._project_color = project_color
         self._project_text_color = ""  # 语义常量色的固定字色（空=按亮度自适应）
-        self._selected = False
         self._streaming = False
         self._stream_error = False
         self._question = False  # AI 提问等待用户回答（橙黄脉动）
-        self._hovered = False  # 鼠标悬停态
         self._team_mode = False  # 团队模式：隐藏项目 icon（项目 icon 移到团队标题处）
         self._compact = False  # 紧凑模式（侧边栏折叠态）：仅图标 + 状态指示条
         # 树行化（列表模式复位）：28px / 无图标 / 淡靛蓝选中 / 关闭钮 hover 才显。
         # 单入口 set_tree_row 收敛，由 TabPanel 在树/列表两个重建点调用。
         self._tree_row = False
-        self._capsule_color = ""  # 胶囊颜色（紧凑态首字符图标用同色）
+        self._capsule_color = ""  # 胶囊颜色（无项目数据时兜底首字图标用同色）
+        self._member_time_text = ""  # 团队模式成员行右侧「最后活动时间」（替代标题）
+        self._role_text = ""  # 团队角色名原文（标签省略后 text() 不回原文，取首字/提示用这个）
+        self._unified_title = ""  # 团队统一任务标题（折叠态 tooltip / 成员行标题统一用）
         self._compact_saved = None  # 紧凑态恢复现场（展开时逐控件配对还原）
         self._panel = panel  # TabPanel 引用，用于读取 _anim_phase
         # ── 关闭按钮二次确认（内联确认，参照 worktree_section）──
@@ -545,16 +752,13 @@ class TabItem(QFrame):
         self._close_timer.setSingleShot(True)
         self._close_timer.setInterval(3000)
         self._close_timer.timeout.connect(self._cancel_close_confirm)
-        # ── paintEvent 缓存：当尺寸/树行化状态未变时复用 QPainterPath ──
-        self._cached_rect_key = (-1, -1, None)
-        self._cached_round_rect = None
         # 树行化副行（预览 · 时间）与置顶态（由 TabPanel 逐帧同步）
         self._sub_text = ""
         self._pinned = False
         self._setup_ui()
 
     def _setup_ui(self):
-        self.setFixedHeight(40)  # 行高分档由 _refresh_row_height 决定（树行 28 / 团队列表态 32 / 其余 40）
+        self.setFixedHeight(40)  # 行高分档由 _refresh_row_height 决定（树行 44 / 团队行 32 / 其余 40，均随头像外框下限抬高）
         self.setCursor(Qt.PointingHandCursor)
 
         # 图标尺寸：跟随系统字体缩放
@@ -564,7 +768,8 @@ class TabItem(QFrame):
         # 左右 2：选中/hover 块已改为贴 widget 缘（paintEvent），块内 pad = margin 2
         # + 图标环位 3 = 5px（原 margin 8 + 内缩叠加达 9px，用户反馈过大）。
         # 左 4 与系统插件行（uiPluginRow 行内 4）对齐的旧约定由块贴缘方案取代
-        layout.setContentsMargins(2, 4, 4, 4)
+        row_pad = 2 if _IS_MAC else 4
+        layout.setContentsMargins(2, row_pad, 4, row_pad)
         layout.setSpacing(6)
 
         # 图标 — _TabProjectIcon 直接 QPainter 绘制圆角矩形+文字，与 _SquareAvatar 一致
@@ -575,11 +780,16 @@ class TabItem(QFrame):
         # 外框恒留状态环位（折叠/展开都画环），方块尺寸由 block_inset 恒定
         self._apply_compact_icon_box(False)
 
-        # ── 团队角色胶囊（默认隐藏）──
-        self._capsule_label = QLabel(self)
+        # ── 团队成员身份文字（默认隐藏）──
+        # 用 _ElidedLabel 而非 QLabel：角色名可长达 root-cause-analyst /
+        # regression-guard，QLabel(Minimum) 的 minimumSizeHint=完整文本宽，
+        # 会把行撑出面板可视区（时间/header hover 按钮被裁、按不到）。
+        # ElidedLabel(Ignored) 超宽自动省略，tooltip 保留全名。
+        # 角色名超宽省略保留**后缀**（…-analyst / …-guard）：团队角色的区分点
+        # 在尾段，中间/末尾省略会把差异最大的部分吃掉。
+        self._capsule_label = _ElidedLabel("", self, elide_mode=Qt.ElideLeft)
         self._capsule_label.setVisible(False)
         self._capsule_label.setFixedHeight(20)
-        self._capsule_label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
         layout.addWidget(self._capsule_label)
 
         # 文本区（两行式主体）：标题 / 副行（树行化时显示预览·时间）
@@ -590,8 +800,10 @@ class TabItem(QFrame):
         body_layout.setSpacing(2)
         self._body_layout = body_layout
 
-        # 标题（使用 _ElidedLabel 自动省略，保证关闭按钮始终可见）
-        self._title_label = _ElidedLabel(self._title, self._body)
+        # 标题：超宽从尾部省略（会话名前段辨识度最高，尾部多是时间/编号等
+        # 可丢信息），保证关闭按钮始终可见；悬停时全文横向滚动播放，
+        # 不必再靠 tooltip 遮住行内容（全局开关 UI/HoverScrollText 可关）
+        self._title_label = _ElidedLabel(self._title, self._body, elide_mode=Qt.ElideRight, hover_scroll=True)
         body_layout.addWidget(self._title_label)
 
         # 副行（树行化才显示）：预览·工作树名 | 相对时间（右对齐）
@@ -610,6 +822,14 @@ class TabItem(QFrame):
         self._sub_row.setVisible(False)
         body_layout.addWidget(self._sub_row)
         layout.addWidget(self._body, 1)
+
+        # 团队模式成员行右侧时间（替代标题：整个团队只保留一个任务标题，
+        # 成员行用最后活动时间表达「谁刚干过活」，标题文本交给团队框 header）
+        self._member_time = QLabel("", self)
+        self._member_time.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        self._member_time.setStyleSheet("background: transparent;")
+        self._member_time.setVisible(False)
+        layout.addWidget(self._member_time)
         self._apply_title_style()
 
         # 图钉（树行化才显示）：置顶后常显，否则 hover 才显；点击切置顶
@@ -622,7 +842,7 @@ class TabItem(QFrame):
         self._pin_btn.clicked.connect(lambda *_a: self.pinToggleRequested.emit())
         layout.addWidget(self._pin_btn)
 
-        # 关闭按钮（与主标题栏一致的 FluentIcon.CLOSE，支持内联二次确认）
+        # 关闭按钮（与主标题栏一致的 AppIcon.CLOSE，支持内联二次确认）
         self._close_btn = TransparentToolButton(self)
         self._close_btn.setIcon(FIF.CLOSE)
         self._close_btn.setFixedSize(20, 20)
@@ -631,6 +851,8 @@ class TabItem(QFrame):
         self._close_btn_orig_ss = self._close_btn.styleSheet()  # 保存 qfluentwidgets 全局样式，确认态恢复时还原
         self._close_btn.clicked.connect(self._on_close_btn_clicked)
         layout.addWidget(self._close_btn)
+        if _IS_MAC:
+            self._refresh_row_height()
 
     def _apply_title_style(self):
         """应用标题样式：使用系统字体 + 缩放字号 + 当前主题色
@@ -671,6 +893,23 @@ class TabItem(QFrame):
             self._sub_time,
             f"color: {Colors.TEXT_MUTED}; background: transparent; {get_font_family_css()} {font_size_css(10)};",
         )
+        if self._member_time.font() != _sf:
+            self._member_time.setFont(_sf)
+        set_style_sheet_if_changed(
+            self._member_time,
+            f"color: {Colors.TEXT_MUTED}; background: transparent; {get_font_family_css()} {font_size_css(10)};",
+        )
+        # 团队身份文字（原彩色胶囊改为普通文字：角色名半透明，不抢标题/时间）
+        _role_font = get_unified_font(12)
+        if self._capsule_label.font() != _role_font:
+            self._capsule_label.setFont(_role_font)
+        set_style_sheet_if_changed(
+            self._capsule_label,
+            f"color: {Colors.TEXT_SECONDARY}; background: transparent; "
+            f"{get_font_family_css()} {font_size_css(12)};",
+        )
+        # 行尾文案按当前状态重新上色（主题刷新会抹掉状态色）
+        self._sync_member_tail()
 
     def refresh_style(self):
         """主题 / 字体变更后刷新样式，重新调整图标尺寸与文字字号/颜色"""
@@ -683,6 +922,9 @@ class TabItem(QFrame):
             self._apply_project_to_icon()
         self._refresh_tree_indent()
         self._apply_title_style()
+        if _IS_MAC:
+            self._refresh_row_height()
+        self._sync_member_tail()
         # 紧凑态团队模式：字号缩放后幂等重刷首字符图标（补充点 3）
         if self._compact and self._team_mode:
             self._apply_compact_icon()
@@ -690,20 +932,22 @@ class TabItem(QFrame):
 
     def set_selected(self, selected: bool):
         self._selected = selected
-        self.update()
+        self._refresh_tint()
 
     def set_streaming(self, streaming: bool, error: bool = False):
         self._streaming = streaming
         self._stream_error = error
         self._sync_compact_ring()
         self._sync_icon_tooltip()
+        self._sync_member_tail()
         self.update()
 
     def set_question(self, question: bool):
-        """设置"提问等待回答"态：仅点亮橙色脉动指示条"""
+        """设置"提问等待回答"态：头像橙黄脉动 + 行尾状态字"""
         self._question = question
         self._sync_compact_ring()
         self._sync_icon_tooltip()
+        self._sync_member_tail()
         self.update()
 
     def set_title(self, title: str):
@@ -715,10 +959,16 @@ class TabItem(QFrame):
         """折叠态 icon tooltip = 标题 + 状态文案（hover 即确认状态，零视觉成本）
 
         折叠窄条只有方块可见，标题不可见；环只表达「有事在发生」，
-        具体是流式/待答/报错靠 tooltip 补全。展开态标题本身就可见，不重复。
+        具体是流式/待答/报错靠 tooltip 补全。团队模式下图标与普通 Tab 同为
+        项目 icon（成员不可由图标区分），tooltip 前置角色名 + 统一任务标题。
         """
+        title = self._unified_title or self._title
+        if self._team_mode:
+            role = self._role_text.strip()
+            if role:
+                title = f"{role} · {title}"
         if not self._compact:
-            self._icon_widget.setToolTip(self._title)
+            self._icon_widget.setToolTip(title)
             return
         if self._stream_error:
             state = "上次运行出错"
@@ -728,7 +978,7 @@ class TabItem(QFrame):
             state = "等待你的回答"
         else:
             state = ""
-        self._icon_widget.setToolTip(f"{self._title}\n{state}" if state else self._title)
+        self._icon_widget.setToolTip(f"{title}\n{state}" if state else title)
 
     def _apply_project_to_icon(self):
         """将项目信息交给 _TabProjectIcon 绘制；无项目数据时隐藏色块（对齐团队框惯例）"""
@@ -741,21 +991,24 @@ class TabItem(QFrame):
         """设置项目头像（缩写+颜色）；initials 为空时隐藏色块图标（如临时对话页）
 
         text_color：语义常量色的固定字色（如临时紫配白），空=按亮度自适应。
+        团队模式成员行不用项目 icon（显示角色单字母头像），数据照写不显。
         """
         self._project_initials = initials
         self._project_color = color_rgba
         self._project_text_color = text_color
         self._apply_project_to_icon()
-        # 树行化：无图标形态（归属由工作树节点表达），数据照常写入但色块保持隐藏
+        # 树行化无图标形态
         if self._tree_row:
             self._icon_widget.setVisible(False)
             return
-        # 有项目数据：确保色块可见（隐藏仅由空数据/团队模式触发）
-        if initials and color_rgba:
-            self._icon_widget.setVisible(True)
-        # 紧凑态非团队：保持图标显示（项目 icon 为折叠态唯一标识）
-        if self._compact and not self._team_mode and initials:
-            self._icon_widget.setVisible(True)
+        if self._team_mode:
+            # 团队行：头像由角色决定，项目数据变化只影响退出团队后的展示
+            self._apply_member_icon()
+        else:
+            self._icon_widget.setVisible(bool(initials and color_rgba))
+            if self._compact:
+                self._apply_compact_icon()
+        self._sync_team_row_visible()
 
     def set_icon(self, icon):
         """设置通用 icon（QPixmap/QIcon 兜底）"""
@@ -785,11 +1038,17 @@ class TabItem(QFrame):
             self._close_btn.setVisible(False)  # hover 才显（enterEvent）
             self._sync_pin()
         else:
-            self.layout().setContentsMargins(8, 4, 4, 4)
-            # 图标恢复现行语义：团队模式 / 无项目数据 → 隐藏
-            self._icon_widget.setVisible(bool(self._project_initials and self._project_color) and not self._team_mode)
+            row_pad = 2 if _IS_MAC else 4
+            self.layout().setContentsMargins(8, row_pad, 4, row_pad)
             self._sub_row.setVisible(False)
             self._pin_btn.setVisible(False)
+            if self._team_mode:
+                # 团队行：角色单字母头像（与折叠态同一套）
+                self._apply_member_icon()
+            else:
+                self._icon_widget.setVisible(bool(self._project_initials and self._project_color))
+            # 标题/角色文字/时间按团队模式重新裁决
+            self._sync_team_row_visible()
         self._apply_title_style()
         self._refresh_row_height()
         self.update()
@@ -822,79 +1081,180 @@ class TabItem(QFrame):
         self._pin_btn.setVisible(self._pinned or self._hovered)
 
     def set_capsule(self, text: str, color: str = ""):
-        """显示团队角色胶囊"""
+        """设置团队成员身份（角色名 + 角色色）
+
+        成员行不再显示彩色胶囊：角色名以普通文字显示，角色色只用于单字母
+        头像（展开/折叠同一套，流式/待答光效也画在这个头像上）。
+        """
         if not color:
             # 从 agent 名 hash 生成稳定色（md5 稳定 hash，跨进程恒定）
             h = _stable_text_hue(text)
             color = f"hsl({h}, 65%, 50%)"
-        self._capsule_color = color  # 紧凑态首字符图标用同色（矩阵 B4）
+        self._capsule_color = color
+        self._role_text = text
         self._capsule_label.setText(text)
-        self._capsule_label.setStyleSheet(f"""
-            QLabel {{
-                background: {color};
-                color: white;
-                border-radius: 4px;
-                padding: 1px 4px;
-                font-size: 11px;
-                font-weight: bold;
-            }}
-        """)
-        self._capsule_label.setVisible(True)
-        # 紧凑态：无条件隐藏胶囊（P1 修复——set_capsule 先于 set_team_mode(True)
-        # 执行时 _team_mode 仍为 False，旧条件会漏隐藏导致折叠态显示胶囊文字）；
-        # 团队模式再幂等重刷首字符图标，非团队模式不刷（无胶囊语义）。
-        if self._compact:
-            if self._team_mode:
-                self._apply_compact_icon()
-            self._capsule_label.setVisible(False)
+        self._apply_title_style()  # 角色文字样式随主题/字号刷新
+        self._sync_icon_tooltip()
+        # 团队模式：角色变了 → 单字母头像首字/颜色同步重绘
+        if self._team_mode:
+            if self._compact:
+                self._apply_member_icon()
+                self._capsule_label.setVisible(False)
+            else:
+                self._apply_member_icon()
+                self._sync_team_row_visible()
+        else:
+            # 非团队态保持旧 API 语义（update_tab_capsule 显示角色名），
+            # 紧凑态仍隐藏（窄条只留头像）
+            self._capsule_label.setVisible(not self._compact)
+
+    def set_unified_title(self, title: str):
+        """团队统一任务标题（整个团队共用一个标题：header 展示，成员行只进 tooltip）
+
+        空串回退成员自身会话标题（非团队 / 标题未生成场景）。
+        """
+        title = str(title or "").strip()
+        if self._unified_title == title:
+            return
+        self._unified_title = title
+        self._sync_icon_tooltip()
+
+    def set_member_time(self, text: str):
+        """团队成员行行尾文案的数据源（最后活动时间，相对时间字符串）
+
+        实际显示由 _sync_member_tail 决定：空闲时才显示时间，忙时行尾让
+        给状态文案（生成中/待回答/出错）。
+        """
+        text = str(text or "")
+        if self._member_time_text == text:
+            return
+        self._member_time_text = text
+        self._sync_member_tail()
+
+    def _sync_member_tail(self):
+        """成员行行尾语义：忙时显示状态文案，空闲显示最后活动时间
+
+        状态是扫列表时的注意力落点，行尾直接写「生成中…/待回答/出错」
+        比看头像外环快；状态文案配色与头像状态环同一套（青蓝/橙黄/红）。
+        忙时时间退到 tooltip，不丢信息。
+        """
+        if not (self._team_mode and not self._compact and not self._tree_row):
+            return
+        if self._stream_error:
+            text, state = "出错", "error"
+        elif self._streaming:
+            text, state = "生成中…", "streaming"
+        elif self._question:
+            text, state = "待回答", "question"
+        else:
+            text, state = self._member_time_text, ""
+        if not text:
+            self._member_time.setVisible(False)
+            return
+        if self._member_time.text() != text:
+            self._member_time.setText(text)
+        self._member_time.setVisible(True)
+        color = _status_ring_color(state, 0.0).name() if state else Colors.TEXT_MUTED
+        set_style_sheet_if_changed(
+            self._member_time,
+            f"color: {color}; background: transparent; {get_font_family_css()} {font_size_css(10)};",
+        )
+        self._member_time.setToolTip(
+            ("最后活动：" + self._member_time_text) if state and self._member_time_text else ""
+        )
+
+    def _sync_team_row_visible(self):
+        """团队模式成员行文字区：角色名（普通文字）+ 最后活动时间；标题让位
+
+        整个团队只显示一个任务标题（团队框 header），成员行改为
+        「角色单字母头像 + 角色名 + 最后活动时间」。角色名占剩余宽度并自动
+        省略（长名如 root-cause-analyst 不得撑破面板），body 让位给时间。
+        """
+        if self._tree_row or self._compact:
+            return
+        lay = self.layout()
+        self._title_label.setVisible(not self._team_mode)
+        has_role = bool(self._role_text.strip())
+        self._capsule_label.setVisible(bool(self._team_mode and has_role))
+        self._sync_member_tail()
+        # 团队行：角色名吃剩余宽度（超长省略），标题体让位；非团队相反
+        if self._team_mode:
+            lay.setStretchFactor(self._capsule_label, 1)
+            lay.setStretchFactor(self._body, 0)
+        else:
+            lay.setStretchFactor(self._capsule_label, 0)
+            lay.setStretchFactor(self._body, 1)
 
     def set_team_mode(self, team_mode: bool):
-        """设置团队模式：隐藏项目 icon（项目 icon 移到团队标题处显示）
+        """设置团队模式：成员行用角色单字母头像，不复用项目 icon
 
-        True：TabItem 只显示角色胶囊 + 标题 + 关闭按钮（项目 icon 隐藏）；
-        False：恢复显示项目 icon（非团队模式回归不变）。
-        与胶囊共存：团队模式下胶囊照常显示，二者互不干扰。
-        紧凑态（折叠）：仅切换图标内容——团队模式切角色首字符、非团队切项目
-        icon，不改变文字类控件可见性（矩阵 D3）。
+        True：角色单字母头像 + 角色名（普通文字）+ 最后活动时间；标题让位，
+              整个团队只显示一个任务标题（团队框 header 承担）；
+        False：恢复项目 icon + 标题（非团队模式回归不变）。
+        紧凑态（折叠）：同样用角色单字母头像（状态光效画在头像上）。
         """
         if self._team_mode == team_mode:
             return
         self._team_mode = team_mode
+        if team_mode:
+            # 团队成员行不显示单个关闭按钮（右键菜单「关闭标签页」仍可关）
+            self._close_btn.setVisible(False)
+        else:
+            # 退出团队：清团队专属状态（统一标题 / 成员时间），避免非团队行残留
+            self._unified_title = ""
+            self._member_time_text = ""
+            if self._member_time.text():
+                self._member_time.setText("")
+                self._member_time.setVisible(False)
         if self._compact:
-            if team_mode:
-                self._apply_compact_icon()
-            else:
-                self._apply_project_to_icon()
-                self._icon_widget.setVisible(True)
+            self._apply_compact_icon()
             # 团队/非团队行高不同（32 / 40），紧凑态外框随之换档
             self._apply_compact_icon_box(True)
         else:
-            # 树行化：无图标形态，不因模式切换重新点亮色块
-            self._icon_widget.setVisible(not team_mode and not self._tree_row)
+            if team_mode:
+                self._apply_member_icon()
+            else:
+                # 退出团队：恢复项目 icon（旧行为：非团队行退出后必有可见色块）
+                self._apply_project_to_icon()
+                self._icon_widget.setVisible(True)
+            # 团队/非团队外框档位不同（24 / 26），展开态同样要换档：
+            # 只在紧凑分支换会让展开态团队行沿用 26 档外框，行高按 24 档算不够，
+            # 首字母头像上下各溢出 1px（实测）。
+            self._apply_compact_icon_box(False)
+            self._sync_team_row_visible()
         self._sync_compact_ring()
         # 行高分档跟随模式：团队模式（列表态）成员行 32px
         self._refresh_row_height()
         self.update()
 
     def _refresh_row_height(self):
-        """行高分档：树行 44px（两行式）/ 团队模式（列表态）成员行 32px / 其余 40px
+        """行高分档：树行 44px（两行式）/ 团队模式成员行 32px / 其余 40px
 
-        paintEvent 缓存按 (w, h, _tree_row) 自适应，行高变化无需额外失效。
 
-        折叠态下限跟随缩放：icon 外框 scale_icon_size(24/26) 随字号档放大（+10 档
-        外框 34/36），行高若仍写死 32/40，内容区（高 - margin 4×2）装不下外框，
-        布局把 icon 挤离行中心 → hover 底 (2,2,w-4,h-4) 与方块错位（实测）。故折叠
-        行高取「分档基线与框+8margin 的较大者」，展开态 icon 隐藏/有富余不受益于此。
+        全档位取「分档基线与框+8margin 的较大者」：icon 外框 scale_icon_size(24/26)
+        随字号档放大（默认档团队行即 28），行高若写死 32/40，内容区（高 - margin 4×2）
+        装不下外框，头像顶出选中底/hover 底（(2,2,w-4,h-4) 与方块错位，实测）。
+        团队行首字母头像比项目 icon 更常驻可见，溢出尤其显眼，必须由外框撑开行高。
         """
         if self._tree_row:
             self.setFixedHeight(44)
             return
-        in_list = self._panel is None or getattr(self._panel, "_mode", PANEL_MODE_LIST) != PANEL_MODE_TREE
-        if self._compact:
-            box = scale_icon_size(self._ICON_BOX_TEAM if self._team_mode else self._ICON_BOX)
-            self.setFixedHeight(max(32 if self._team_mode else 40, box + 8))
+        # 紧凑态不分树/列表（折叠窄条只有头像，无树行两行式可言）
+        in_list = self._compact or self._panel is None or getattr(self._panel, "_mode", PANEL_MODE_LIST) != PANEL_MODE_TREE
+        # 取实际外框尺寸而非重算 scale_icon_size(...)：外框档位在 _apply_compact_icon_box
+        # 里按团队/紧凑档位决定，两处各算一次必然再踩「行高按 24 档、控件按 26 档」的偏差。
+        box = self._icon_widget.width()
+        # 紧凑态只留头像：行高压到 32（icon 外框 26 + 上下 3px），
+        # 与插件行 30 的节奏接近；仍保持 40 会让 rail 底部会话列表
+        # 两个头像之间空出接近一行的高度。
+        if _IS_MAC and in_list:
+            # 给字号和头像状态环留够实际高度。
+            self.setFixedHeight(max(30, box + 4, self._title_label.fontMetrics().height() + 4))
             return
-        self.setFixedHeight(32 if (self._team_mode and in_list) else 40)
+        if self._compact:
+            self.setFixedHeight(max(32, box + 6))
+            return
+        self.setFixedHeight(max(32 if (self._team_mode and in_list) else 40, box + 8))
 
     def _refresh_tree_indent(self):
         """树行化内容左缩进随缩放档位重算（字号缩放后对齐点会变）"""
@@ -906,7 +1266,7 @@ class TabItem(QFrame):
             self.layout().setContentsMargins(left, m[1], m[2], m[3])
 
     _ICON_BOX = 26  # 图标外框（方块 20px + 外环 3px + 间隙 1px）
-    _ICON_BOX_TEAM = 24  # 团队模式列表态成员行仅 32px 高，外框收一档
+    _ICON_BOX_TEAM = 24  # 团队模式成员行基线 32px 高，外框收一档（行高按框+8 抬高）
 
     def _apply_compact_icon_box(self, compact: bool) -> None:
         """图标容器给状态环留位：容器放大、方块尺寸恒定
@@ -924,14 +1284,15 @@ class TabItem(QFrame):
             self._icon_widget.setFixedSize(box, box)
         self._icon_widget.set_block_inset(max(0, (box - self._icon_size) // 2))
 
-    def _apply_compact_icon(self):
-        """紧凑态团队模式：用角色胶囊首字符 + 胶囊色绘制图标（折叠态成员可区分）
+    def _apply_member_icon(self):
+        """团队身份头像：角色首字母 + 角色色（折叠/展开同一套）
 
-        胶囊为空（异常时序）时回退标题首字，避免裸 "?" 无法区分成员。
-        非中文字符统一大写（leader→L / coder→C）：26px 方块里小写字母
-        只剩 x-height，视觉上明显偏小偏轻。
+        成员行唯一的身份/状态锚点：流式彩虹 / 待答呼吸 / 报错快闪都画在
+        这个头像外侧。胶囊为空（异常时序）回退标题首字，避免裸 "?"。
+        非中文字符统一大写（leader→L / coder→C）：方块里小写字母只剩
+        x-height，视觉上明显偏小偏轻。
         """
-        text = (self._capsule_label.text() or "").strip()
+        text = self._role_text.strip()
         if not text:
             text = (self._title or "").strip()
         ch = text[0].upper() if text else "?"
@@ -941,6 +1302,21 @@ class TabItem(QFrame):
             color = f"hsl({h}, 65%, 50%)"
         self._icon_widget.set_project(ch, color)
         self._icon_widget.setVisible(True)
+        self._sync_compact_ring()
+
+    def _apply_compact_icon(self):
+        """紧凑态图标：团队成员 = 角色单字母头像；非团队 = 项目 icon
+
+        项目数据缺失的非团队行隐藏色块（与普通 Tab 无项目惯例一致）。
+        """
+        if self._team_mode:
+            self._apply_member_icon()
+            return
+        if self._project_initials and self._project_color and not self._tree_row:
+            self._apply_project_to_icon()
+            self._icon_widget.setVisible(True)
+        else:
+            self._icon_widget.setVisible(False)
         self._sync_compact_ring()
 
     def _sync_compact_ring(self) -> None:
@@ -969,10 +1345,10 @@ class TabItem(QFrame):
         """切换紧凑模式（侧边栏折叠态）：仅保留图标 + 状态指示条
 
         compact=True：保存恢复现场（标题/胶囊/关闭/图标可见性 + margins），
-            隐藏 title/capsule/close，margin 收紧为 (4,4,4,4)；团队模式用角色
-            首字符图标（矩阵 B4），非团队保留项目 icon。
-        compact=False：按保存的现场逐控件配对恢复（矩阵 D1 对称性），
-            含团队模式 icon 恢复隐藏、margin 还原。
+            隐藏 title/capsule/time/close，margin 收紧；团队与非团队统一
+            用项目 icon（无数据时团队回退角色首字）。
+        compact=False：按当前语义恢复可见性（icon/标题/时间/胶囊），
+            margin 还原。
         幂等：相同状态重复调用直接返回。
         """
         if self._compact == compact:
@@ -992,6 +1368,7 @@ class TabItem(QFrame):
             # 隐藏文字类控件，仅留图标
             self._title_label.setVisible(False)
             self._sub_row.setVisible(False)
+            self._member_time.setVisible(False)
             # _body 以 stretch=1 占位（_setup_ui），只藏子控件会把 icon 推到
             # 最左侧：新建对话行/插件行无 stretch，QHBoxLayout 富余空间整体
             # 居中；TabItem 富余全被 _body 吃掉 → icon 中心 18 vs 面板中线 23
@@ -1005,33 +1382,33 @@ class TabItem(QFrame):
             # 4px，TabItem 最小宽 42 叠加团队框 margins+边框后超出 46 窄条 → 团队
             # 框右缘被裁 5px（实测）。归零后行最小宽=外框宽，团队框装得下；居中对
             # 齐使 icon 中心恒在面板中线（23），不再依赖 margin 对称。
-            self.layout().setContentsMargins(0, 4, 0, 4)
+            row_pad = 2 if _IS_MAC else 4
+            self.layout().setContentsMargins(0, row_pad, 0, row_pad)
             self.layout().setAlignment(self._icon_widget, Qt.AlignHCenter)
             # 紧凑态图标外框放大（方块恒定 20px + 外侧 2px 环 + 1px 间隙）。
             # 只放大容器不放大方块：状态来去时方块几何与缩写字号零变化。
             self._apply_compact_icon_box(True)
             # 行高下限跟随外框缩放（否则框装不下、icon 被挤离行中心与 hover 底错位）
             self._refresh_row_height()
-            if self._team_mode:
-                self._apply_compact_icon()
-            elif self._project_initials and self._project_color and not self._tree_row:
-                # 无项目数据（如临时对话页）保持色块隐藏；树行化无图标形态同样保持隐藏
-                self._icon_widget.setVisible(True)
+            # 团队与非团队统一：项目 icon 优先，无数据时团队回退角色首字
+            self._apply_compact_icon()
             self._sync_icon_tooltip()
         else:
             self._apply_compact_icon_box(False)
             saved = self._compact_saved or {}
-            # 团队模式 / 树行化：icon 恒隐藏；其余恢复原可见性
-            if self._team_mode or self._tree_row:
-                self._icon_widget.setVisible(False)
-            else:
-                self._icon_widget.setVisible(bool(saved.get("icon_visible", True)))
             # 还原图标数据（compact 期间可能被 set_project/set_icon 更新）
             self._apply_project_to_icon()
+            if self._tree_row:
+                self._icon_widget.setVisible(False)
+            elif self._team_mode:
+                # 团队行：角色单字母头像（与折叠态同一套）
+                self._apply_member_icon()
+            else:
+                self._icon_widget.setVisible(bool(saved.get("icon_visible", True)))
             # 展开态按当前语义恢复（非折叠前现场）：折叠期间可能加入团队/设置胶囊，
-            # 旧现场会漏显示——标题恒显、副行按树行化态、胶囊按团队模式+文本、close 恒隐（hover 再显）
+            # 旧现场会漏显示——标题/时间/图标可见性按团队模式重新裁决，
+            # 胶囊按团队模式+文本，close 恒隐（hover 再显）
             self._body.setVisible(True)
-            self._title_label.setVisible(True)
             self._sub_row.setVisible(bool(self._tree_row))
             has_capsule_text = bool((self._capsule_label.text() or "").strip())
             self._capsule_label.setVisible(self._team_mode and has_capsule_text)
@@ -1044,14 +1421,20 @@ class TabItem(QFrame):
             self.layout().setAlignment(self._icon_widget, Qt.Alignment())
             self._compact_saved = None
             self._refresh_row_height()
+            self._sync_team_row_visible()
             self._sync_compact_ring()
             self._sync_icon_tooltip()
         self.update()
 
     def clear_capsule(self):
-        """隐藏团队角色胶囊"""
+        """清空团队角色身份（文字 + 角色色），头像回退标题首字"""
         self._capsule_label.setVisible(False)
         self._capsule_label.setText("")
+        self._capsule_color = ""
+        self._role_text = ""
+        if self._team_mode and not self._tree_row:
+            self._apply_member_icon()
+        self._sync_icon_tooltip()
 
     def _on_close_btn_clicked(self):
         """关闭按钮点击：内联二次确认（参照 worktree_section 删除按钮）。
@@ -1072,7 +1455,6 @@ class TabItem(QFrame):
             self._confirming_close = True
             self._close_btn.setIcon(QIcon())  # 清除图标，文字占位
             self._close_btn.setText("确认关闭")
-            self._close_btn.setFixedSize(64, 20)
             # ⚠️ 必须显式透明背景 + TextOnly：局部 stylesheet 会覆盖 qfluentwidgets
             # 全局样式（原背景半透明白），若只设 color 则 Qt 回退默认深色底 → 全黑；
             # 且 ToolButton 默认 IconOnly 不绘制 setText 文字。
@@ -1082,6 +1464,11 @@ class TabItem(QFrame):
                 f"color: #f85149; font-weight: 600; {get_font_family_css()} {font_size_css(11)} "
                 "}"
             )
+            # 宽度按确认态字体度量：字号随配置档缩放（11 基准 + delta，大字号档
+            # 可到 17px），固定 64px 放不下四个字 → Qt elide 成「确...闭」。
+            # fontMetrics 须在 setStyleSheet 之后取（polish 后才反映确认态字体）。
+            text_w = self._close_btn.fontMetrics().horizontalAdvance("确认关闭")
+            self._close_btn.setFixedSize(max(64, text_w + 12), 20)
             self._close_btn.setToolTip("正在对话，再次点击确认关闭，3秒后自动取消")
             self._close_timer.start()
         else:
@@ -1109,16 +1496,15 @@ class TabItem(QFrame):
         self._close_btn.setToolTip("")
 
     def enterEvent(self, event):
-        # 紧凑态守卫：折叠态不弹关闭按钮/图钉，避免撑破小容器（矩阵 C3）
-        if not self._compact:
+        # 紧凑态 / 团队模式守卫：折叠态不弹关闭按钮（矩阵 C3），团队成员行
+        # 也不弹单个关闭按钮（右键菜单可关，悬停按钮破坏列表齐整）
+        if not self._compact and not self._team_mode:
             self._close_btn.setVisible(True)
-        self._hovered = True
-        self._sync_pin()
-        self.update()
         super().enterEvent(event)
+        self._sync_pin()
 
     def leaveEvent(self, event):
-        self._hovered = False
+        super().leaveEvent(event)
         # 移出 Tab 时若处于关闭确认态：取消确认（防止悬停残留误删）
         self._cancel_close_confirm()
         if self._tree_row:
@@ -1129,89 +1515,19 @@ class TabItem(QFrame):
             # 列表模式：未选中或紧凑态恢复隐藏
             self._close_btn.setVisible(False)
         self._sync_pin()
-        self.update()
-        super().leaveEvent(event)
 
     def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-
-        w, h = self.width(), self.height()
-
-        # ── 构建统一圆角路径（列表 8px 圆角 / 树行 6px）──
-        # 列表模式左右贴 widget 缘（右留 2 给滚动条）：原整体 2px 内缩叠加
-        # 行 margin + 图标环位，使选中块内左右 pad 达 9px（用户反馈过大）。
-        # 树行保留 2px 内缩：左侧有从属引导竖线，块贴边会盖线。
-        # ★ 缓存：尺寸与树行化状态未变时复用 QPainterPath（用 tuple key 避免 mutable 污染）
-        _key = (w, h, self._tree_row)
-        if _key != self._cached_rect_key:
-            self._cached_round_rect = _QPainterPath()
-            if self._tree_row:
-                self._cached_round_rect.addRoundedRect(2, 2, w - 4, h - 4, 6, 6)
-            else:
-                self._cached_round_rect.addRoundedRect(0, 2, w - 2, h - 4, 8, 8)
-            self._cached_rect_key = _key
-        _round_rect = self._cached_round_rect
-
-        # ── 选中背景（圆角矩形，视觉与 hover 统一） ──
-        if self._selected:
-            if self._tree_row:
-                # 树行：淡靛蓝（比列表模式青蓝 35% 弱一档），无左指示条
-                painter.fillPath(_round_rect, _TREE_ROW_SELECTED_DARK if isDarkTheme() else _TREE_ROW_SELECTED_LIGHT)
-            else:
-                painter.fillPath(_round_rect, _CACHED_SELECTED_BG)
-
-        # ── 悬停：列表渐变 / 树行纯色（与树节点头同款） ──
-        if self._hovered and not self._selected:
-            if self._tree_row:
-                painter.fillPath(_round_rect, HOVER_DARK if isDarkTheme() else HOVER_LIGHT)
-            else:
-                hover_grad = _QLinearGradient(0, 0, w, 0)
-                if isDarkTheme():
-                    hover_grad.setColorAt(0.0, _HOVER_DARK_COLORS[0])
-                    hover_grad.setColorAt(1.0, _HOVER_DARK_COLORS[1])
-                else:
-                    hover_grad.setColorAt(0.0, _HOVER_LIGHT_COLORS[0])
-                    hover_grad.setColorAt(1.0, _HOVER_LIGHT_COLORS[1])
-                painter.fillPath(_round_rect, hover_grad)
-
-        # ── 状态表达：只由 icon 外侧状态环承担 ──
-        # 整行流光与左侧指示条全部移除：
-        #   ① 折叠窄条下流光只会糊成一片；
-        #   ② 左侧那条 3px 粗边（选中蓝条 / 随相位变色的状态条）在圆角处外凸，
-        #      是侧栏最显眼的视觉脏点，用户明确要求去掉；
-        #   ③ 状态集中于 icon 一个锚点，扫视成本最低，且与选中底色互不干扰。
-        # 选中态完全由圆角底色表达（见上方 fillPath）。
-
-        # ── 团队模式（列表态展开）：状态环画在角色胶囊外沿 ──
-        # 环唯一载体 _icon_widget 在团队模式下隐藏（胶囊是唯一角色标识），环改由
-        # 行层承担：以胶囊 geometry 外扩 3px 定位，内缘 1.5px 被后画的胶囊盖住，
-        # 可见环带宽约 1.5px 且不占布局——有环无环胶囊几何零跳变。
-        # 相位现取现用（_ring_spec 读 panel 帧相位），_on_anim_tick 的 item.update()
-        # 已覆盖重绘驱动，无需额外定时器。
-        capsule_ring = self._capsule_ring_spec()
-        if capsule_ring is not None:
-            rect, state, phase = capsule_ring
-            _paint_status_ring_on(painter, rect, state, phase, radius=6)
-
-        # ── 树行化：左侧从属引导竖线（最后画，不被选中底色盖住）──
-        if self._tree_row:
-            draw_tree_guide(painter, 0, h)
-
         super().paintEvent(event)
+        if self._tree_row:
+            painter = QPainter(self)
+            draw_tree_guide(painter, 0, self.height())
 
     def _capsule_ring_spec(self):
-        """展开团队行胶囊环绘制决策：返回 (环 rect, state, phase) 或 None
+        """已停用：团队行不在行层给角色名套状态环（状态只由头像外侧环承担）
 
-        抽成纯决策方法便于单测（离屏 render 在跨文件测试环境下不稳，实测
-        access violation，见 tests/widgets 崩溃基线），paintEvent 只消费结果。
+        保留方法名返回 None，供旧测试/外部调用兼容；新代码不要再用。
         """
-        if not (self._team_mode and not self._compact and not self._capsule_label.isHidden()):
-            return None
-        state, phase = self._ring_spec()
-        if not state or not (self._capsule_label.text() or "").strip():
-            return None
-        return self._capsule_label.geometry().adjusted(-3, -3, 3, 3), state, phase
+        return None
 
 
 # ── 插入方位菜单图标：2x2 方块，黑=卡片显示位置，白=空白区域 ──
@@ -1293,6 +1609,66 @@ def _make_popout_icon() -> QIcon:
     _POPOUT_ICON_CACHE.append(icon)
     return icon
 
+def _build_plugin_context_menu(parent, kind: str, card_id: str, plugin_name: str, dispatch):
+    """构建插件条目右键菜单（侧栏行与插件扩展弹窗网格共用）。
+
+    dispatch(handler) 在方位/弹出项 triggered 时立即调用（与旧行为一致，
+    这两类动作不会重建触发源）；固定项不挂 triggered，由调用方在 exec_
+    返回后按 handlers 分发——它会重建侧栏行，必须等菜单关闭。
+    handlers 把 QAction 映射到 (动作, 参数)：
+      ("position", container) / ("popout", card_id) / ("pin", plugin_name)。
+    """
+    menu = QMenu(parent)
+    menu.setStyleSheet(f"""
+        QMenu {{
+            background: {Colors.CARD_BG.format(alpha=180)};
+            border: 1px solid {Colors.BORDER};
+            border-radius: 6px;
+            padding: 4px;
+        }}
+        QMenu::item {{
+            padding: 6px 20px;
+            border-radius: 4px;
+            color: {Colors.TEXT_PRIMARY};
+            {get_font_family_css()} {font_size_css(13)}
+        }}
+        QMenu::item:selected {{
+            background: {Colors.HOVER_BG};
+        }}
+    """)
+    handlers = {}
+
+    def _bind(action, handler):
+        handlers[action] = handler
+        if handler[0] != "pin":
+            action.triggered.connect(lambda checked=False, h=handler: dispatch(h))
+
+    if kind == "card":
+        # 图标：2x2 方块，黑=卡片显示位置（下/左/右为半黑，替换=全黑）
+        positions = (
+            ("下", "bottom", {(0, 1), (1, 1)}),
+            ("左", "left", {(0, 0), (0, 1)}),
+            ("右", "right", {(1, 0), (1, 1)}),
+            ("替换", "full", {(0, 0), (1, 0), (0, 1), (1, 1)}),
+        )
+        for label, container, black_cells in positions:
+            _bind(menu.addAction(_make_position_icon(black_cells), label), ("position", container))
+        menu.addSeparator()
+    if kind != "sidebar":
+        _bind(menu.addAction(_make_popout_icon(), "弹出"), ("popout", card_id))
+        menu.addSeparator()
+    # 固定到常驻区（用户级，写 app_state）
+    if plugin_name:
+        is_pinned = plugin_name in _get_pinned_plugins()
+        _bind(
+            menu.addAction(
+                FIF.UNPIN.icon() if is_pinned else FIF.PIN.icon(),
+                "取消固定" if is_pinned else "固定到常驻区",
+            ),
+            ("pin", plugin_name),
+        )
+    return menu, handlers
+
 
 class _RotatableArrow(QWidget):
     """可旋转 chevron 折叠指示箭头：0° 指向右(折叠)，90° 指向下(展开)。
@@ -1355,7 +1731,7 @@ class _RotatableArrow(QWidget):
         p.end()
 
 
-class UIPluginRow(QFrame):
+class UIPluginRow(_SidebarRow):
     """TabPanel 中的 UI 插件行，固定图标和文本的相对位置。"""
 
     clicked = Signal()
@@ -1374,24 +1750,36 @@ class UIPluginRow(QFrame):
         kind: str = "card",
     ):
         super().__init__(parent)
-        self._title = title  # 存储标题，图标 tooltip 使用（侧边栏收起时只剩图标）
+        self._title = title  # 存储标题（收起态行级 tooltip 由调用方按此标题挂）
         self._plugin_name = plugin_name  # 存储插件名，主题刷新时重新获取图标
+        # 主题感知原始图标（get_icon 的 _ThemeIconEngine）。无 plugin_name 的
+        # 行（如「插件扩展」入口）不能从插件配置重取，靠这份 QIcon 在明暗
+        # 翻转时重新 pixmap 化——构造期 set_icon 已把 pixmap 固化进 QLabel，
+        # 不重取就会一直显示首帧主题颜色。
+        self._icon_source = icon
         self._card_id = card_id  # 存储卡片/窗口 ID，右键菜单定位用
         self._enable_position_menu = enable_position_menu  # 独立 sidebar 项无卡片方位概念，禁用右键菜单
         self._kind = kind  # "sidebar" | "card" | "window"（决定右键菜单构成）
         self._pin_action = None  # 菜单固定项 QAction（构建于 _build_context_menu，exec_ 返回值分发用）
+        self._context_handlers = {}  # QAction → (动作, 参数)，菜单关闭后分发
         self._icon_label = QLabel(self)
         self._icon_label.setFixedSize(scale_icon_size(16), scale_icon_size(16))
-        # 图标 tooltip：收起态只有图标时悬浮可见插件名（与 TabItem 一致）
-        self._icon_label.setToolTip(title)
+        # tooltip 统一挂整行（见 _setup_ui / refresh_ui_plugins），图标不再单独挂：
+        # 全局 setToolTip monkey-patch 会给图标装独立 filter，父行再挂就成双 tooltip。
+        # 收起态行几何仍覆盖图标，行级 filter 照样出提示。
         # 使用与 TabItem 同款的 _ElidedLabel，收起时自动省略文本
         self._title_label = _ElidedLabel(title, self)
+        # _ElidedLabel 构造时按默认行为 setToolTip(全文)，全局 monkey-patch 会给它
+        # 装独立 filter；行级 tooltip 已覆盖整行几何，标签再挂一份就是双 tooltip。
+        # 清空 tooltip 后其 filter 的 Enter 分支读到空串不再弹（无须卸载 filter）。
+        self._title_label.setToolTip("")
         self._compact = False  # 紧凑模式（侧边栏折叠态：只保留图标）
         self._compact_saved: Optional[dict] = None  # 紧凑态恢复现场
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(4, 2, 4, 2)
-        layout.setSpacing(6)
+        layout.setContentsMargins(6, 1 if _IS_MAC else 3, 6, 1 if _IS_MAC else 3)
+        layout.setSpacing(8)
+        self.setMinimumHeight(26 if _IS_MAC else 30)
         layout.addWidget(self._icon_label)
         layout.addWidget(self._title_label, 1)
         self.setCursor(Qt.PointingHandCursor)
@@ -1433,10 +1821,15 @@ class UIPluginRow(QFrame):
                 "margins": self.layout().getContentsMargins(),
             }
             self._title_label.setVisible(False)
-            self.layout().setContentsMargins(4, 4, 4, 4)
+            # 折叠 rail 图标轴：行宽即 rail 宽，图标水平居中（内边距归零，
+            # 仅留给上下的 4px）。不居中时 16px 图标贴左 4px，整列在 56 宽里
+            # 偏左 18px，和其他已居中的行错开。
+            self.layout().setContentsMargins(0, 4, 0, 4)
+            self.layout().setAlignment(self._icon_label, Qt.AlignHCenter)
         else:
             saved = self._compact_saved or {}
             self._title_label.setVisible(bool(saved.get("title_visible", True)))
+            self.layout().setAlignment(self._icon_label, Qt.Alignment())
             if "margins" in saved:
                 self.layout().setContentsMargins(*saved["margins"])
             self._compact_saved = None
@@ -1460,34 +1853,26 @@ class UIPluginRow(QFrame):
             self._title_label, f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(12)}"
         )
         set_style_sheet_if_changed(self._icon_label, "background: transparent;")
-        set_style_sheet_if_changed(
-            self,
-            f"""
-            #uiPluginRow {{
-                background: transparent;
-                border-radius: 5px;
-            }}
-            #uiPluginRow:hover {{
-                background: {Colors.HOVER_BG};
-            }}
-        """,
-        )
-
         # 重新获取主题相关图标（浅/深色主题图标不同）——仅明暗模式确实翻转时
         _is_dark = isDarkTheme()
-        if self._plugin_name and getattr(self, "_icon_theme_is_dark", None) != _is_dark:
+        if getattr(self, "_icon_theme_is_dark", None) != _is_dark:
             self._icon_theme_is_dark = _is_dark
-            try:
-                from app.plugins.managers.plugin_manager import PluginManager
+            if self._plugin_name:
+                try:
+                    from app.plugins.managers.plugin_manager import PluginManager
 
-                pm = PluginManager.get_instance()
-                plugin = pm.get_plugin(self._plugin_name)
-                icon_config = getattr(plugin, "icon_config", None) if plugin else None
-                icon_path = icon_config.get("dark" if _is_dark else "light") if icon_config else None
-                if icon_path:
-                    self.set_icon(QIcon(str(icon_path)))
-            except Exception:
-                pass
+                    pm = PluginManager.get_instance()
+                    plugin = pm.get_plugin(self._plugin_name)
+                    icon_config = getattr(plugin, "icon_config", None) if plugin else None
+                    icon_path = icon_config.get("dark" if _is_dark else "light") if icon_config else None
+                    if icon_path:
+                        self.set_icon(QIcon(str(icon_path)))
+                except Exception:
+                    pass
+            elif self._icon_source is not None:
+                # 无插件名的入口行：重走一次 pixmap，让 _ThemeIconEngine 按
+                # 新主题取色（QIcon 缓存键含主题，不会拿到旧图）。
+                self.set_icon(self._icon_source)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -1496,53 +1881,23 @@ class UIPluginRow(QFrame):
 
     def _build_context_menu(self) -> QMenu:
         """右键菜单：card → 插入方位（下/左/右/替换，仅内存生效）+ 弹出独立窗口；
-        window → 弹出独立窗口。样式与 TabPanel.contextMenuEvent 保持一致（运行时插值，跟随主题色）"""
-        menu = QMenu(self)
-        menu.setStyleSheet(f"""
-            QMenu {{
-                background: {Colors.CARD_BG.format(alpha=180)};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 6px;
-                padding: 4px;
-            }}
-            QMenu::item {{
-                padding: 6px 20px;
-                border-radius: 4px;
-                color: {Colors.TEXT_PRIMARY};
-                {get_font_family_css()} {font_size_css(13)}
-            }}
-            QMenu::item:selected {{
-                background: {Colors.HOVER_BG};
-            }}
-        """)
-        if self._kind == "card":
-            # 图标：2x2 方块，黑=卡片显示位置（下/左/右为半黑，替换=全黑）
-            positions = (
-                ("下", "bottom", {(0, 1), (1, 1)}),
-                ("左", "left", {(0, 0), (0, 1)}),
-                ("右", "right", {(1, 0), (1, 1)}),
-                ("替换", "full", {(0, 0), (1, 0), (0, 1), (1, 1)}),
-            )
-            for label, container, black_cells in positions:
-                action = menu.addAction(_make_position_icon(black_cells), label)
-                action.triggered.connect(
-                    lambda checked=False, c=container: self.positionRequested.emit(self._card_id, c)
-                )
-            menu.addSeparator()
-        if self._kind != "sidebar":
-            menu.addAction(_make_popout_icon(), "弹出").triggered.connect(
-                lambda checked=False: self.popoutRequested.emit(self._card_id)
-            )
-            menu.addSeparator()
-        # 固定到常驻区（用户级，写 app_state；触发经 exec_ 返回值路径，见 _activate_menu_action）
-        self._pin_action = None
-        if self._plugin_name:
-            is_pinned = self._plugin_name in _get_pinned_plugins()
-            self._pin_action = menu.addAction(
-                FIF.UNPIN.icon() if is_pinned else FIF.PIN.icon(),
-                "取消固定" if is_pinned else "固定到常驻区",
-            )
+        window → 弹出独立窗口。菜单构建抽到模块级 _build_plugin_context_menu，
+        与插件扩展弹窗网格共用同一套项与样式。"""
+        menu, self._context_handlers = _build_plugin_context_menu(
+            self, self._kind, self._card_id, self._plugin_name, self._dispatch_menu_action
+        )
+        self._pin_action = next(
+            (a for a, h in self._context_handlers.items() if h[0] == "pin"), None
+        )
         return menu
+
+    def _dispatch_menu_action(self, handler):
+        """方位/弹出项：菜单 triggered 时立即分发（不重建触发源行）"""
+        name, value = handler
+        if name == "position":
+            self.positionRequested.emit(self._card_id, value)
+        elif name == "popout":
+            self.popoutRequested.emit(self._card_id)
 
     def _show_context_menu(self, pos):
         """显示右键菜单（方位/弹出仅内存生效；固定项写 app_state）"""
@@ -1550,10 +1905,11 @@ class UIPluginRow(QFrame):
         self._activate_menu_action(menu.exec_(self.mapToGlobal(pos)))
 
     def _activate_menu_action(self, action):
-        """菜单关闭后的动作分发（走 exec_ 返回值，不在 triggered 同步栈内发信号：
-        固定项的 handler 会重建行，触发源行与菜单同 parent 链，需等菜单关闭）"""
-        if action is not None and action is self._pin_action:
-            self.pinToggled.emit(self._plugin_name)
+        """菜单关闭后的分发：只处理固定项（会重建侧栏行，必须等菜单关闭）；
+        方位/弹出已由 triggered 同步分发，此处不重复。"""
+        handler = self._context_handlers.get(action) if action is not None else None
+        if handler is not None and handler[0] == "pin":
+            self.pinToggled.emit(handler[1])
 
 
 # ── 侧边栏插件固定（pin）──
@@ -1641,9 +1997,8 @@ class TabPanel(QWidget):
         self._plugin_infos: list[tuple[str, str, str, str, int]] = []  # (kind, key, title, plugin_name, priority)
         self._system_plugin_layout: Optional[QVBoxLayout] = None
         self._system_plugin_buttons: list[UIPluginRow] = []
-        self._custom_plugin_layout: Optional[QVBoxLayout] = None
-        self._custom_plugin_buttons: list[UIPluginRow] = []
-        self._custom_plugin_saved_state: Optional[dict] = None  # 折叠态保存卡片 scroll 现场
+        self._custom_plugin_entries: list[tuple] = []  # 弹窗数据（kind, key, title, plugin_name, is_card）
+        self._sidebar_items_snapshot: list = []
         self._gitee_account_row: Optional[GiteeAccountRow] = None
         self._anim_phase: float = 0.0  # 彩虹动画相位
         self._question_phase: float = 0.0  # question 脉动相位（独立，避免与彩虹冲突）
@@ -1701,11 +2056,14 @@ class TabPanel(QWidget):
         self._mode: str = PANEL_MODE_LIST
         self._tree_scroll: Optional[ScrollArea] = None
         self._tree_widget: Optional[WorkspaceTree] = None
+        # 标题栏常驻 tab 配套的插件列表，惰性挂载到会话列表区域。
+        self._titlebar_list_host: Optional[QWidget] = None
+        self._titlebar_list_widgets: Dict[str, QWidget] = {}
+        self._titlebar_list_infos: Dict[str, Any] = {}
+        self._active_titlebar_list_id: Optional[str] = None
         self._tree_snapshot = None  # 树节点签名，用于跳过无变化的重建
         self._plugin_divider: Optional[QFrame] = None  # 常驻区 pin ↔ 非 pin 的分隔线（重建时重建）
         self._setup_ui()
-        # 注册主题刷新回调：主题/字体变更后刷新所有 Tab 项样式
-        theme_manager.register_refresh_target(self)
 
     # ══════════════════════════════════════════════════════════
     # 分隔线 QSS（三条共用一个生成入口）
@@ -1745,14 +2103,16 @@ class TabPanel(QWidget):
         # ── 系统 UI 插件（常驻显示，无滚动） ──
         self._system_plugin_section = QWidget(self)
         system_plugin_layout = QVBoxLayout(self._system_plugin_section)
-        system_plugin_layout.setContentsMargins(6, 0, 6, 4)
-        system_plugin_layout.setSpacing(2)
+        system_plugin_layout.setContentsMargins(3, 3, 5, 5)
+        system_plugin_layout.setSpacing(1 if _IS_MAC else 2)
         self._system_plugin_layout = system_plugin_layout
         self._system_plugin_section.setStyleSheet("background: transparent;")
         self._system_plugin_section.setVisible(False)
         layout.addWidget(self._system_plugin_section)
 
-        # ── 自定义 UI 插件：卡片式分组（折叠头 + 滚动列表，对齐团队分组框）──
+        # ── 自定义 UI 插件：单行入口 + 弹窗（旧实现是折叠头 + 内嵌滚动列表）──
+        # 列表搬进弹窗（网格，见 _PluginGridMenu）：侧栏只占一行，与系统插件
+        # 行同构，展开侧栏时不再把下方会话列表整体往下顶。
         self._custom_plugin_card = QFrame(self)
         self._custom_plugin_card.setObjectName("customPluginCard")
         card_layout = QVBoxLayout(self._custom_plugin_card)
@@ -1761,61 +2121,21 @@ class TabPanel(QWidget):
         self._custom_plugin_card.setVisible(False)
         layout.addWidget(self._custom_plugin_card)
 
-        # 折叠头（卡片内顶部，点击切换展开/折叠）
-        self._custom_plugin_header = QWidget(self._custom_plugin_card)
-        self._custom_plugin_header.setObjectName("customPluginHeader")
-        self._custom_plugin_header.setCursor(Qt.PointingHandCursor)
-        custom_header_layout = QHBoxLayout(self._custom_plugin_header)
-        custom_header_layout.setContentsMargins(6, 5, 6, 5)
-        custom_header_layout.setSpacing(6)
-        self._custom_plugin_arrow = _RotatableArrow(self._custom_plugin_header, size=14)
-        custom_header_layout.addWidget(self._custom_plugin_arrow)
-        self._custom_plugin_label = QLabel("自定义插件", self._custom_plugin_header)
-        self._custom_plugin_label.setObjectName("customPluginTitle")
-        custom_header_layout.addWidget(self._custom_plugin_label, 1)
-        self._custom_plugin_badge = QLabel("0", self._custom_plugin_header)
+        # 直接复用系统插件行：字号/颜色/行高/缩进/紧凑态全部同构，
+        # 弹窗入口只挂 clicked（不注册 card_id，所以没有右键浮卡菜单）。
+        self._custom_plugin_row = UIPluginRow(
+            "插件扩展",
+            get_icon("插件扩展"),
+            self._custom_plugin_card,
+            enable_position_menu=False,
+            kind="sidebar",
+        )
+        self._custom_plugin_row.clicked.connect(self._show_custom_plugin_menu)
+        self._custom_plugin_badge = QLabel("0", self._custom_plugin_row)
         self._custom_plugin_badge.setObjectName("customPluginBadge")
-        custom_header_layout.addWidget(self._custom_plugin_badge)
-        self._custom_plugin_header.mousePressEvent = lambda ev: self._on_custom_plugin_toggle()
-        card_layout.addWidget(self._custom_plugin_header)
-
-        # 滚动列表（卡片内，默认折叠）
-        self._custom_plugin_scroll = ScrollArea(self._custom_plugin_card)
-        self._custom_plugin_scroll.setWidgetResizable(True)
-        self._custom_plugin_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self._custom_plugin_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self._custom_plugin_scroll.setFrameShape(QFrame.NoFrame)
-        self._custom_plugin_scroll.setMaximumHeight(200)
-        self._custom_plugin_scroll.setStyleSheet(
-            f"""
-            QScrollArea {{
-                background: transparent;
-                border: none;
-            }}
-            QScrollArea > QWidget > QWidget {{
-                background: transparent;
-            }}
-            {get_unified_scrollbar_style(4)}
-            """
-        )
-        self._custom_plugin_scroll.viewport().setStyleSheet("background: transparent;")
-        self._custom_plugin_section = QWidget(self._custom_plugin_scroll)
-        custom_plugin_layout = QVBoxLayout(self._custom_plugin_section)
-        custom_plugin_layout.setContentsMargins(2, 2, 2, 2)
-        custom_plugin_layout.setSpacing(2)
-        self._custom_plugin_layout = custom_plugin_layout
-        self._custom_plugin_section.setStyleSheet("background: transparent;")
-        self._custom_plugin_scroll.setWidget(self._custom_plugin_section)
-        # 内容层不透明实底：启用 Qt 滚动位块传输（blit），否则每滚动一步全视口
-        # 重绘（实测 200 行列表 30 次 paint/步 → 4 次）。必须在 setWidget 之后。
-        # 底色 = #tabFrame(CARD_BG a150) 叠窗口 CONTENT_BG 的等价实色，视觉不变。
-        from app.utils.design_tokens import Colors, make_scroll_content_opaque
-
-        make_scroll_content_opaque(
-            self._custom_plugin_section, Colors.CARD_BG.format(alpha=255), 150, Colors.CONTENT_BG
-        )
-        self._custom_plugin_scroll.setVisible(False)
-        card_layout.addWidget(self._custom_plugin_scroll)
+        self._custom_plugin_row.layout().addWidget(self._custom_plugin_badge)
+        card_layout.addWidget(self._custom_plugin_row)
+        install_hover_tooltip(self._custom_plugin_row, "插件扩展")
 
         self._apply_custom_card_style()
 
@@ -1835,15 +2155,17 @@ class TabPanel(QWidget):
         # ★ 分支入口已迁移到助手消息卡片页脚（用户可在任意一条消息处分支）。
         self._top_bar = QWidget(self)
         top_layout = QHBoxLayout(self._top_bar)
-        top_layout.setContentsMargins(6, 4, 4, 2)
+        # 新建对话与上方插件行共用左右留白。
+        top_layout.setContentsMargins(3, 4, 5, 2)
         top_layout.setSpacing(4)
 
-        self._new_chat_row = QFrame(self._top_bar)
+        self._new_chat_row = _SidebarRow(self._top_bar)
         self._new_chat_row.setObjectName("uiPluginRow")
         self._new_chat_row.setCursor(Qt.PointingHandCursor)
         new_row_layout = QHBoxLayout(self._new_chat_row)
-        new_row_layout.setContentsMargins(4, 2, 4, 2)
-        new_row_layout.setSpacing(6)
+        new_row_layout.setContentsMargins(6, 1 if _IS_MAC else 3, 6, 1 if _IS_MAC else 3)
+        new_row_layout.setSpacing(8)
+        self._new_chat_row.setMinimumHeight(26 if _IS_MAC else 30)
         self._new_chat_icon = QLabel(self._new_chat_row)
         self._new_chat_icon.setFixedSize(scale_icon_size(16), scale_icon_size(16))
         self._new_chat_icon.setStyleSheet("background: transparent;")
@@ -1851,10 +2173,12 @@ class TabPanel(QWidget):
         self._new_chat_label = _ElidedLabel("新建对话", self._new_chat_row)
         new_row_layout.addWidget(self._new_chat_label, 1)
         # 行尾三点：更多新建方式（临时对话页收在菜单里，不再单独占一个按钮）
-        self._new_more_btn = TransparentToolButton(self._new_chat_row)
-        self._new_more_btn.setIcon(_vertical_more_icon())
-        self._new_more_btn.setIconSize(QSize(scale_icon_size(14), scale_icon_size(14)))
-        self._new_more_btn.setFixedSize(20, 20)
+        # 与标题栏「切换页面」同一外观：24×24 点击区、16px 横向三点、同款 hover。
+        self._new_more_btn = QPushButton(self._new_chat_row)
+        self._new_more_btn.setIcon(get_icon("更多"))
+        self._new_more_btn.setIconSize(QSize(scale_icon_size(16), scale_icon_size(16)))
+        self._new_more_btn.setFixedSize(24, 24)
+        self._new_more_btn.setStyleSheet(get_icon_button_style())
         self._new_more_btn.setCursor(Qt.PointingHandCursor)
         self._new_more_btn.clicked.connect(self._show_new_chat_menu)
         new_row_layout.addWidget(self._new_more_btn)
@@ -1867,10 +2191,10 @@ class TabPanel(QWidget):
         install_hover_tooltip(self._new_chat_row, "新建对话")
 
         layout.addWidget(self._top_bar)
-
         # ── 中间：Tab 列表 ──
         self._scroll_area = ScrollArea(self)
         self._scroll_area.setWidgetResizable(True)
+        install_fast_wheel(self._scroll_area)
         self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self._scroll_area.setFrameShape(QFrame.NoFrame)
@@ -1894,19 +2218,13 @@ class TabPanel(QWidget):
         self._list_widget.setStyleSheet("background: transparent;")
         self._list_layout = QVBoxLayout(self._list_widget)
         # 左 0：tab 行 hover/选中块左缘与上方菜单行对齐（都从 frame padding 6px 处起）；
-        # 原左 2 叠 frame 6 = 8px，用户感知「对话列表外部 pad 太多」。右 2 保留给滚动条
-        self._list_layout.setContentsMargins(0, 0, 2, 0)
+        # 原左 2 叠 frame 6 = 8px，用户感知「对话列表外部 pad 太多」。右 6 与左侧同拍
+        # （此前右 2，行块右缘距边栏右缘 6px，视觉比左侧窄）
+        self._list_layout.setContentsMargins(0, 0, 6, 0)
         self._list_layout.setSpacing(2)
         self._list_layout.addStretch()
         self._scroll_area.setWidget(self._list_widget)
-        # 内容层不透明实底：启用 Qt 滚动位块传输（blit），否则每滚动一步全视口
-        # 重绘（实测 200 行列表 30 次 paint/步 → 4 次）。必须在 setWidget 之后。
-        # 底色 = #tabFrame(CARD_BG a150) 叠窗口 CONTENT_BG 的等价实色，视觉不变。
-        from app.utils.design_tokens import Colors, make_scroll_content_opaque
-
-        make_scroll_content_opaque(
-            self._list_widget, Colors.CARD_BG.format(alpha=255), 150, Colors.CONTENT_BG
-        )
+        self._apply_scroll_surface(self._list_widget)
         layout.addWidget(self._scroll_area, 1)
 
         # ── 中间（树模式）：工作区树 项目 → 工作树 → 会话 ──
@@ -1914,6 +2232,7 @@ class TabPanel(QWidget):
         # QLayout.addWidget 会自动 reparent，两个重建函数各摆各的容器。
         self._tree_scroll = ScrollArea(self)
         self._tree_scroll.setWidgetResizable(True)
+        install_fast_wheel(self._tree_scroll)
         self._tree_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._tree_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self._tree_scroll.setFrameShape(QFrame.NoFrame)
@@ -1959,16 +2278,28 @@ class TabPanel(QWidget):
         self._refresh_tree_header_style()
         self._tree_header.setVisible(False)
         self._tree_scroll.setWidget(self._tree_widget)
-        # 内容层不透明实底：启用 Qt 滚动位块传输（blit），否则每滚动一步全视口
-        # 重绘（实测 200 行列表 30 次 paint/步 → 4 次）。必须在 setWidget 之后。
-        # 底色 = #tabFrame(CARD_BG a150) 叠窗口 CONTENT_BG 的等价实色，视觉不变。
-        from app.utils.design_tokens import Colors, make_scroll_content_opaque
-
-        make_scroll_content_opaque(
-            self._tree_widget, Colors.CARD_BG.format(alpha=255), 150, Colors.CONTENT_BG
-        )
+        self._apply_scroll_surface(self._tree_widget)
         self._tree_scroll.setVisible(False)
         layout.addWidget(self._tree_scroll, 1)
+
+        # ── 标题栏 tab 配套列表区域 ──
+        # 与原生会话列表 / 工作区树共用同一块伸缩空间，保留上方「新建对话」
+        # 与下方账户栏。插件列表自行决定内容和滚动策略。
+        self._titlebar_list_host = QWidget(self)
+        self._titlebar_list_host.setObjectName("titlebarListHost")
+        self._titlebar_list_host.setStyleSheet("background: transparent;")
+        _titlebar_list_layout = QVBoxLayout(self._titlebar_list_host)
+        _titlebar_list_layout.setContentsMargins(0, 0, 0, 0)
+        _titlebar_list_layout.setSpacing(0)
+        self._list_expand_button = QToolButton(self._titlebar_list_host)
+        self._list_expand_button.setAutoRaise(True)
+        self._list_expand_button.setCursor(Qt.PointingHandCursor)
+        self._list_expand_button.setFixedSize(32, 32)
+        self._list_expand_button.clicked.connect(self._expand_titlebar_list)
+        _titlebar_list_layout.addWidget(self._list_expand_button, 0, Qt.AlignHCenter | Qt.AlignTop)
+        self._list_expand_button.hide()
+        self._titlebar_list_host.setVisible(False)
+        layout.addWidget(self._titlebar_list_host, 1)
 
         # ── 分隔线 ──
         self._separator = QFrame(self)
@@ -1979,6 +2310,9 @@ class TabPanel(QWidget):
         # ── 底部：Gitee 账户（头像/名称右侧为 ⚙ 设置按钮） ──
         self._gitee_account_row = GiteeAccountRow(self)
         layout.addWidget(self._gitee_account_row)
+
+        if _IS_MAC:
+            self._apply_platform_compact_style(False)
 
         # 顶部行样式（标题颜色/字体、图标尺寸）首帧应用
         self._refresh_top_bar_style()
@@ -2010,7 +2344,7 @@ class TabPanel(QWidget):
         阈值区间，若在此触发会与动画互相打断。
 
         ★★ 坐标系：本方法比较的 self.width() 是 **content 宽**（TabPanel 自身
-        宽度 = #tabFrame 宽 − 14 padding），因此 _auto_collapse_width /
+        宽度 = #tabFrame 宽 − _FRAME_PADDING_X），因此 _auto_collapse_width /
         _auto_expand_width 都必须是 content 口径（见 __init__ 注释）。
         默认值：折叠线 150、展开线 156（滞回区 6px，仅吸收手抖/量化误差）。
         滞回区不可放大：用户拉宽是连续动作，滞回区一大就变成"明显拉宽了却
@@ -2153,7 +2487,10 @@ class TabPanel(QWidget):
             try:
                 title = (info.title or "").strip() or card_id
                 entry = ("card", card_id, title, info.plugin_name, 0)
-                if _resolve_plugin_entry_group(info.plugin_name, "", pm, pinned) == "system":
+                # 注册 metadata 可显式声明 sidebar_group 覆盖插件归属：
+                # 内置工具卡（快捷键管理/系统清理等）收进「插件扩展」弹窗，不占常驻区
+                group = str(info.metadata.get("sidebar_group") or "")
+                if _resolve_plugin_entry_group(info.plugin_name, group, pm, pinned) == "system":
                     system_infos.append(entry)
                 else:
                     custom_infos.append(entry)
@@ -2229,6 +2566,9 @@ class TabPanel(QWidget):
                 row.positionRequested.connect(self._on_ui_plugin_position_requested)
                 row.popoutRequested.connect(lambda cid=key: self._on_ui_plugin_popout_requested(cid))
             row.pinToggled.connect(self._on_ui_plugin_pin_toggled)
+            # tooltip 只挂行级一份（图标已不单独挂，避免双 tooltip）；
+            # 行几何覆盖图标，收起态悬浮仍能出插件名。
+            install_hover_tooltip(row, title)
             self._system_plugin_layout.addWidget(row)
             self._system_plugin_buttons.append(row)
             if plugin_name in pinned:
@@ -2236,55 +2576,13 @@ class TabPanel(QWidget):
         has_system = bool(system_infos)
         self._system_plugin_section.setVisible(has_system)
 
-        # ── 自定义插件区 ──
-        while self._custom_plugin_layout.count() > 0:
-            item = self._custom_plugin_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
-        self._custom_plugin_buttons = []
-        for kind, key, title, plugin_name, _priority in custom_infos:
-            # ★ T3 修复：单行构造异常不中断整体刷新（同系统插件区）。
-            try:
-                row = UIPluginRow(
-                    title,
-                    self._get_plugin_icon(pm, plugin_name),
-                    self._custom_plugin_section,
-                    plugin_name=plugin_name,
-                    card_id=key,
-                    enable_position_menu=(kind == "card"),
-                    kind=kind,
-                )
-            except Exception as e:
-                logger.warning("[refresh_ui_plugins] 跳过异常插件 %s: %s", plugin_name, e)
-                continue
-            if kind == "sidebar":
-                info = next((s for s in sidebar_items if s.item_id == key), None)
-                row.clicked.connect(lambda cid=key, sid=info: self._on_sidebar_item_clicked(sid))
-            elif kind == "window":
-                row.clicked.connect(lambda cid=key: self._on_ui_plugin_window_clicked(cid))
-                row.popoutRequested.connect(lambda cid=key: self._on_ui_plugin_popout_requested(cid))
-            else:
-                row.clicked.connect(lambda cid=key: self._on_ui_plugin_clicked(cid))
-                row.positionRequested.connect(self._on_ui_plugin_position_requested)
-                row.popoutRequested.connect(lambda cid=key: self._on_ui_plugin_popout_requested(cid))
-            row.pinToggled.connect(self._on_ui_plugin_pin_toggled)
-            self._custom_plugin_layout.addWidget(row)
-            # 显式 show：清除 Qt 的 hidden 标志。折叠/展开态刷新时 scroll 被强制
-            # 隐藏重建，未 show 的新行会被 QWidgetItem 视为空（sizeHint 贡献 0），
-            # section.sizeHint 塌成 margins 高（4px），刷新末尾
-            # _update_custom_plugin_scroll_height 读到 4 把列表高度锁死为"最矮"，
-            # 需手动折叠/展开才能恢复。show() 仅清标志，父链隐藏时不会实际显示。
-            row.show()
-            self._custom_plugin_buttons.append(row)
+        # ── 自定义插件区：只存条目数据，弹窗打开时再建控件 ──
+        self._sidebar_items_snapshot = list(sidebar_items)
+        self._custom_plugin_entries = [
+            (kind, key, title, plugin_name, kind == "card") for kind, key, title, plugin_name, _priority in custom_infos
+        ]
         has_custom = bool(custom_infos)
         self._custom_plugin_card.setVisible(has_custom)
-        # 重建前记录用户当前展开/折叠选择（展开态刷新后需恢复，见末尾）
-        prev_custom_expanded = not self._custom_plugin_scroll.isHidden()
-        # 默认折叠
-        self._custom_plugin_scroll.setVisible(False)
-        self._custom_plugin_arrow.set_expanded(False, animate=False)
-        self._custom_plugin_label.setText("自定义插件")
         self._custom_plugin_badge.setText(str(len(custom_infos)))
 
         # ── 分隔符可见性 ──
@@ -2292,28 +2590,8 @@ class TabPanel(QWidget):
 
         self._refresh_plugin_style()
 
-        # 重建后重新应用紧凑 UI：
-        # - 折叠态：按 saved_state 应用（上面 scroll 被重置为默认折叠，新行未 compact）
-        # - 展开态：无 saved_state 时 _update_toggle_button 保持当前状态不变；
-        #   但上面已强制 setVisible(False)，需用重建前的用户选择恢复，
-        #   避免手动展开的自定义插件列表在刷新（热更新/新增插件）后被强制折叠
+        # 重建后重新应用紧凑 UI（单行形态：折叠态只藏 label/badge）
         self._update_toggle_button()
-        if not self._collapsed and getattr(self, "_custom_plugin_saved_state", None) is None:
-            self._custom_plugin_scroll.setVisible(prev_custom_expanded)
-            self._custom_plugin_arrow.set_expanded(prev_custom_expanded)
-        # 行重建后按内容自适应高度（重载/安装/卸载插件后行数变化）
-        self._update_custom_plugin_scroll_height()
-
-    def _update_custom_plugin_scroll_height(self):
-        """自定义插件列表高度自适应：未达上限时贴合内容，超出上限(200px)时封顶滚动
-
-        QScrollArea 默认 sizeHint 不随内容变化，重建行后需手动按内容高度
-        重设固定高度，否则插件重载/安装后出现内容变少仍占高、变多不扩展。
-        """
-        if not hasattr(self, "_custom_plugin_scroll"):
-            return
-        content_h = self._custom_plugin_section.sizeHint().height()
-        self._custom_plugin_scroll.setFixedHeight(min(content_h, 200))
 
     def _on_sidebar_item_clicked(self, info):
         """独立侧边栏项点击：组上下文（当前窗口 + item_id）派发 info.on_click"""
@@ -2434,19 +2712,25 @@ class TabPanel(QWidget):
         button = self._title_bar_toggle_btn()
         if button is not None:
             button.setIcon(get_icon("侧边栏"))
-            button.setToolTip("展开侧边栏" if self._collapsed else "收起侧边栏")
+            action = "展开侧边栏" if self._collapsed else "收起侧边栏"
+            button.setToolTip(action)
+            button.setAccessibleName(action)
 
         # switch_ui=False（按钮点击走宽度动画）时只更新按钮图标/tooltip，
         # 紧凑/展开 UI 由动画跨阈值时驱动，避免文字在窄条里被挤压。
         if not switch_ui:
             return
 
+        self._apply_platform_compact_style(self._collapsed)
+
         if self._collapsed:
             # 收起时新建行只剩 icon（46px 窄条容不下文案与三点）
             if getattr(self, "_new_chat_row", None) is not None:
                 self._new_chat_label.setVisible(False)
                 self._new_more_btn.setVisible(False)
-                self._new_chat_row.layout().setContentsMargins(4, 4, 4, 4)
+                # 图标居中（与插件行同一图标轴），内边距归零让行宽 = rail 宽
+                self._new_chat_row.layout().setContentsMargins(0, 4, 0, 4)
+                self._new_chat_row.layout().setAlignment(self._new_chat_icon, Qt.AlignHCenter)
             # 收起时 Gitee 仅显示头像
             self._gitee_account_row.set_show_only_avatar(True)
         else:
@@ -2454,7 +2738,8 @@ class TabPanel(QWidget):
             if getattr(self, "_new_chat_row", None) is not None:
                 self._new_chat_label.setVisible(True)
                 self._new_more_btn.setVisible(True)
-                self._new_chat_row.layout().setContentsMargins(4, 2, 4, 2)
+                self._new_chat_row.layout().setAlignment(self._new_chat_icon, Qt.Alignment())
+                self._new_chat_row.layout().setContentsMargins(6, 1 if _IS_MAC else 3, 6, 1 if _IS_MAC else 3)
             # 展开时恢复 Gitee 完整显示
             self._gitee_account_row.set_show_only_avatar(False)
 
@@ -2467,63 +2752,158 @@ class TabPanel(QWidget):
         for grp in self._team_groups.values():
             self._apply_team_compact(grp, compact)
 
-        # ── UI 插件区紧凑同步（矩阵 D5）：折叠时尊重折叠前状态 ──
-        # 折叠态：header 简化为只显 arrow（label/badge 隐藏，46px 窄条容得下），
-        #         scroll 保持折叠前可见性（不强制展开——用户手动展开过则保持
-        #         展开，折叠过则保持折叠，由 saved_state 记录）；
-        # 展开态：按 saved_state 恢复 label/badge/scroll 可见性。
-        if hasattr(self, "_custom_plugin_card"):
-            if compact:
-                if getattr(self, "_custom_plugin_saved_state", None) is None:
-                    self._custom_plugin_saved_state = {
-                        "scroll_visible": not self._custom_plugin_scroll.isHidden(),
-                        "label_visible": not self._custom_plugin_label.isHidden(),
-                        "badge_visible": not self._custom_plugin_badge.isHidden(),
-                    }
-                # header 简化：只留 arrow（46px 窄条 label/badge 放不下）
-                self._custom_plugin_label.setVisible(False)
-                self._custom_plugin_badge.setVisible(False)
-                # scroll 保持折叠前状态（不强制展开）
-                self._custom_plugin_scroll.setVisible(bool(self._custom_plugin_saved_state["scroll_visible"]))
-                self._custom_plugin_arrow.set_expanded(self._custom_plugin_scroll.isVisible())
-                self._apply_custom_card_style(compact=True)
-                self._update_custom_plugin_scroll_height()
-            else:
-                # 展开恢复：按 saved_state 恢复折叠前现场（saved_state 为 None 时
-                # 保持当前 scroll 可见性——避免 refresh_ui_plugins 在展开态刷新
-                # 后 scroll 被强制折叠）
-                saved = getattr(self, "_custom_plugin_saved_state", None)
-                if saved is not None:
-                    self._custom_plugin_label.setVisible(bool(saved.get("label_visible", True)))
-                    self._custom_plugin_badge.setVisible(bool(saved.get("badge_visible", True)))
-                    self._custom_plugin_scroll.setVisible(bool(saved.get("scroll_visible", False)))
-                    self._custom_plugin_arrow.set_expanded(self._custom_plugin_scroll.isVisible())
-                    self._custom_plugin_saved_state = None
-                    self._update_custom_plugin_scroll_height()
-                self._apply_custom_card_style(compact=False)
-        for row in self._custom_plugin_buttons:
+        # ── 插件扩展单行：复用插件行的紧凑切换，徽标单独显隐 ──
+        if hasattr(self, "_custom_plugin_row"):
+            self._custom_plugin_row.set_compact(compact)
+            self._custom_plugin_badge.setVisible(not compact)
+            self._apply_custom_card_style(compact=compact)
+        for row in self._system_plugin_buttons:
             row.set_compact(compact)
 
         # 46px 窄条放不下工作区树 → 收起态统一降级为列表渲染，展开后恢复用户选择
         self._apply_mode_visibility()
 
-    def _on_custom_plugin_toggle(self):
-        """切换自定义插件折叠/展开状态"""
-        # 用 isHidden()（显式隐藏状态）判断当前态：当前隐藏(True)→展开，
-        # 当前显示(False)→折叠。isVisible() 依赖父链显示，折叠态/未显示窗口
-        # 下恒 False 会导致 toggle 永远判为"展开"而无法折叠。
-        expanded = self._custom_plugin_scroll.isHidden()
-        self._custom_plugin_scroll.setVisible(expanded)
-        self._custom_plugin_arrow.set_expanded(expanded)
-        # 折叠态下手动切换 scroll：同步 saved_state，展开侧边栏时按最新
-        # 状态恢复（避免回到"折叠前"旧状态造成体验割裂）
-        if self._collapsed and getattr(self, "_custom_plugin_saved_state", None) is not None:
-            self._custom_plugin_saved_state["scroll_visible"] = expanded
-        # 展开时刷新样式，确保折叠期间的主题变更被应用；并按内容自适应高度
-        if expanded:
-            self._update_custom_plugin_scroll_height()
-            for row in self._custom_plugin_buttons:
-                row.refresh_style()
+    def _apply_platform_compact_style(self, compact: bool) -> None:
+        """应用平台侧栏呈现层。
+
+        macOS 收起态采用独立的垂直 rail 节奏，图标分组之间保留明确呼吸区，
+        让它和交通灯/标题栏形成两层导航结构。Windows/Linux 保持原布局节奏。
+
+        ★ 收起态有三件平台无关的事（不跟 mac 节奏走，所有平台都必须生效）：
+        1. 内容整体右缩 4px：#tabFrame QSS 有 margin-left 4px、右侧没有对应
+           留白，不补偿时图标列相对窗口左缘的间距比相对面板右缘多 4px
+           （用户反馈「左边 pad 比右边多，是不是软件边框」——就是这 4px）。
+           主布局补同宽右内边距后，图标中心在可视区域内左右等距。
+        2. 列表内容边距清零：展开态右侧留 6px 让位滚动条，窄条里这 6px 会把
+           会话图标整体推左 3px，与新建行/页签胶囊/Gitee 头像不同轴。
+        3. 垂直滚动条改为隐藏：AsNeeded 出现时 viewport 少 8px，会话图标
+           偏移 4px（实测 56 宽：图标中心 23，面板中线 27.5）。收起态只剩
+           图标，滚轮/触控板照常滚动，8px 滚动条在窄条里也没有拖拽价值。
+        """
+        self._scroll_area.setVerticalScrollBarPolicy(
+            Qt.ScrollBarAlwaysOff if compact else Qt.ScrollBarAsNeeded
+        )
+        # 收起态主布局右缩 4px，抵消 #tabFrame 左侧 4px QSS margin（见上 1）。
+        if _IS_MAC:
+            inset = 6 if compact else 8
+            self.layout().setContentsMargins(inset, 5, inset + 4, 5)
+        else:
+            self.layout().setContentsMargins(0, 0, 4 if compact else 0, 0)
+        self._list_layout.setContentsMargins(
+            0, 1 if (compact and _IS_MAC) else 0, 0 if compact else 6, 0
+        )
+        if compact:
+            # 左右归零：图标与页签托盘的居中由行自身 AlignHCenter 完成，
+            # 残余单边 margin 会让 42px 内容区里的图标再偏 1px。
+            self._top_bar.layout().setContentsMargins(0, 2 if _IS_MAC else 4, 0, 2)
+            # macOS 6 而非 2：页签托盘底缘与插件区之间要有一道比组内 gap
+            # 更宽的呼吸区，否则托盘看起来只是「第一行插件」加了背景。
+            self._system_plugin_layout.setContentsMargins(
+                0, 6 if _IS_MAC else 3, 0, 2 if _IS_MAC else 5
+            )
+        elif _IS_MAC:
+            self._top_bar.layout().setContentsMargins(3, 2, 5, 1)
+            self._system_plugin_layout.setContentsMargins(3, 2, 5, 2)
+        else:
+            # Windows/Linux 展开态恢复初始节奏（_setup_ui 的建值）
+            self._top_bar.layout().setContentsMargins(3, 4, 5, 2)
+            self._system_plugin_layout.setContentsMargins(3, 3, 5, 5)
+        if _IS_MAC:
+            self._list_layout.setSpacing(1)
+
+    def _show_custom_plugin_menu(self):
+        """自定义插件弹窗：网格展示全部条目 + 创建入口（左对齐窗口、按钮下方展开）"""
+        entries = list(getattr(self, "_custom_plugin_entries", []))
+        if not entries:
+            return
+        from app.plugins.managers.plugin_manager import PluginManager
+
+        pm = PluginManager.get_instance()
+        anchor = self._custom_plugin_row
+        # 位置：左缘对齐窗口（侧栏）左缘，从按钮下缘向下展开。弹窗与按钮同
+        # 一条竖轴，点完按钮鼠标只需往下移；下方放不下时翻到按钮上方。
+        row_top = anchor.mapTo(self, QPoint(0, 0)).y()
+        row_top_global = self.mapToGlobal(QPoint(0, row_top)).y()
+        row_bottom = self.mapToGlobal(QPoint(0, row_top + anchor.height())).y()
+        x = self.mapToGlobal(QPoint(0, 0)).x()
+        # 可用范围 = 屏幕可用区 ∩ 窗口矩形：弹窗既不出窗口（用户要求），
+        # 也不出屏。下方不够就翻上方；两侧都不够高时按较大一侧限高，
+        # 网格内部滚动，保证底边永远在窗口内。
+        screen = QApplication.screenAt(QPoint(x, row_bottom)) or QApplication.primaryScreen()
+        win = self.window()
+        bounds = screen.availableGeometry().intersected(QRect(win.mapToGlobal(QPoint(0, 0)), win.size()))
+        margin, gap = 6, 4
+        below_h = bounds.bottom() - margin - (row_bottom + gap)
+        above_h = (row_top_global - gap) - (bounds.top() + margin)
+        use_above = above_h > below_h
+        max_menu_h = above_h if use_above else below_h
+        menu = _PluginGridMenu(
+            anchor,
+            [(self._get_plugin_icon(pm, plugin_name), title, (kind, key, title, plugin_name)) for kind, key, title, plugin_name, _p in entries],
+            self._activate_custom_plugin,
+            self._on_create_plugin_clicked,
+            self._on_custom_plugin_context,
+            max_height=max_menu_h,
+        )
+        menu.adjustSize()
+        pos = QPoint(x, row_top_global - gap - menu.height() if use_above else row_bottom + gap)
+        # 极端矮窗/窄窗兜底：贴边夹紧，绝不越过窗口边线
+        pos.setX(max(bounds.left() + margin, min(pos.x(), bounds.right() - menu.width() - margin + 1)))
+        pos.setY(max(bounds.top() + margin, min(pos.y(), bounds.bottom() - menu.height() - margin + 1)))
+        menu.exec(pos)
+        menu.deleteLater()
+
+    def _activate_custom_plugin(self, entry):
+        """弹窗条目点击：按 kind 分发到与插件行一致的处理器"""
+        kind, key, _title, plugin_name = entry
+        if kind == "sidebar":
+            info = next((s for s in getattr(self, "_sidebar_items_snapshot", []) if s.item_id == key), None)
+            if info is not None:
+                self._on_sidebar_item_clicked(info)
+            return
+        if kind == "window":
+            self._on_ui_plugin_window_clicked(key)
+            return
+        self._on_ui_plugin_clicked(key)
+
+    def _on_custom_plugin_context(self, entry, handler):
+        """弹窗条目右键：把菜单动作转成与插件行信号一致的处理器调用"""
+        kind, key, _title, plugin_name = entry
+        name, value = handler
+        if name == "position":
+            self._on_ui_plugin_position_requested(key, value)
+        elif name == "popout":
+            self._on_ui_plugin_popout_requested(key)
+        elif name == "pin":
+            self._on_ui_plugin_pin_toggled(value)
+
+    def _on_create_plugin_clicked(self):
+        """创建自己的插件：写入 /plugin-creator 命令 + 默认提示词并聚焦"""
+        parent = self._resolve_tab_host()
+        window = parent.get_current_window() if parent is not None else None
+        if window is None or not hasattr(window, "input_area"):
+            logger.warning("[TabPanel] 创建插件：找不到当前窗口输入框")
+            return
+        input_area = window.input_area
+        trigger = (
+            "/plugin-creator 帮我创建一个插件：先问清我要的功能、入口形态"
+            "（侧栏项/浮动卡/设置页）和需要哪些配置项，再按项目插件规范"
+            "生成完整插件目录，并验证能正常加载。"
+        )
+        existing = input_area.toPlainText()
+        input_area.blockSignals(True)
+        input_area.setPlainText(f"{existing}\n{trigger}" if existing.strip() else trigger)
+        cursor = input_area.textCursor()
+        cursor.movePosition(cursor.End)
+        input_area.setTextCursor(cursor)
+        input_area.blockSignals(False)
+        input_area.setFocus()
+        # blockSignals 期间 textChanged 没发出：输入框高度自适应与发送按钮
+        # 可用态都挂在该槽上。不补这一下，多行提示词会被裁在第一行。
+        on_changed = getattr(input_area, "_on_text_changed", None)
+        if callable(on_changed):
+            on_changed()
+        input_area.ensureCursorVisible()
 
     @staticmethod
     def _get_plugin_icon(plugin_manager, plugin_name):
@@ -2556,7 +2936,7 @@ class TabPanel(QWidget):
         """
         import shiboken6 as sip
 
-        rows = list(self._system_plugin_buttons) + list(self._custom_plugin_buttons)
+        rows = list(self._system_plugin_buttons)
         if not rows:
             return True
         return not any(not sip.isValid(row) for row in rows)
@@ -2649,13 +3029,10 @@ class TabPanel(QWidget):
         # 系统插件
         for row in self._system_plugin_buttons:
             row.refresh_style()
-        # 自定义插件（即使折叠也需刷新，否则展开后样式仍为旧主题）
-        for row in self._custom_plugin_buttons:
-            row.refresh_style()
-        # 自定义插件卡片 / 折叠头 / 标题 / 计数徽章（颜色随主题刷新）
+        # 插件扩展单行（主题/字号随面板刷新；行本身复用插件行的刷新逻辑）
+        if hasattr(self, "_custom_plugin_row"):
+            self._custom_plugin_row.refresh_style()
         self._apply_custom_card_style(compact=self._collapsed)
-        if hasattr(self, "_custom_plugin_arrow"):
-            self._custom_plugin_arrow.update()
         # ── 顶部：「对话页」标题 + 新建/模式图标按钮随主题/字号刷新 ──
         self._refresh_top_bar_style()
 
@@ -2680,10 +3057,12 @@ class TabPanel(QWidget):
         """行尾三点菜单：更多新建方式 + 对话页显示模式切换
 
         原 _mode_btn（模式切换）已并入本菜单 —— 顶栏只保留一个三点入口。
+        定位与样式对齐标题栏「切换页面」菜单：右缘对齐锚点、下沉 5px；
+        RoundedMenu 保证 macOS 不走原生 NSMenu，QSS 圆角/行高才能生效。
         """
         from PySide6.QtCore import QPoint
 
-        menu = QMenu(self._new_more_btn)
+        menu = RoundedMenu(self._new_more_btn)
         menu.setStyleSheet(self._tab_menu_stylesheet())
         temp_action = menu.addAction("新建临时对话页")
         menu.addSeparator()
@@ -2693,8 +3072,10 @@ class TabPanel(QWidget):
         tree_action.setCheckable(True)
         list_action.setChecked(self._mode != PANEL_MODE_TREE)
         tree_action.setChecked(self._mode == PANEL_MODE_TREE)
+        pos = self._new_more_btn.rect().bottomRight() + QPoint(1 - menu.sizeHint().width(), 5)
+        pos.setX(max(pos.x(), -self._new_more_btn.x()))
         try:
-            action = menu.exec_(self._new_more_btn.mapToGlobal(QPoint(0, self._new_more_btn.height())))
+            action = menu.exec(self._new_more_btn.mapToGlobal(pos))
         finally:
             pass
         if action == temp_action:
@@ -2707,24 +3088,10 @@ class TabPanel(QWidget):
     def _refresh_top_bar_style(self):
         """刷新顶部行样式：「新建对话」行（颜色/字体/图标）+ 图标按钮（主题图标/图标尺寸）
 
-        [PERF] QSS 走同串短路；图标（新建会话 pixmap / 竖向「⋯」旋转位图）
+        [PERF] QSS 走同串短路；图标（新建会话 pixmap / 「⋯」）
         仅在明暗模式翻转或图标尺寸变化时重建——主题刷新会每轮走到这里，
         纯色切换下图标本身不变。
         """
-        # 「新建对话」行：复用插件行样式惯例（hover 背景 + 圆角），随主题刷新
-        if getattr(self, "_new_chat_row", None) is not None:
-            set_style_sheet_if_changed(
-                self._new_chat_row,
-                f"""
-                #uiPluginRow {{
-                    background: transparent;
-                    border-radius: 5px;
-                }}
-                #uiPluginRow:hover {{
-                    background: {Colors.HOVER_BG};
-                }}
-            """,
-            )
         if getattr(self, "_new_chat_label", None) is not None:
             _tf = get_unified_font(12)
             if self._new_chat_label.font() != _tf:
@@ -2733,14 +3100,14 @@ class TabPanel(QWidget):
                 self._new_chat_label,
                 f"color: {Colors.TEXT_PRIMARY}; background: transparent; {get_font_family_css()} {font_size_css(12)}",
             )
-        _icon_px = scale_icon_size(14)
+        _icon_px = scale_icon_size(16)
         _icon_sig = (isDarkTheme(), _icon_px)
         if getattr(self, "_top_bar_icon_sig", None) != _icon_sig:
             self._top_bar_icon_sig = _icon_sig
             self._update_new_chat_icon()
-            # 竖向「⋯」是旋转位图（不随主题自动变色），主题/字号变更时必须重新生成
+            # 「⋯」是主题感知图标：明暗翻转时重取，避免位图缓存停留在旧配色
             if getattr(self, "_new_more_btn", None) is not None:
-                self._new_more_btn.setIcon(_vertical_more_icon())
+                self._new_more_btn.setIcon(get_icon("更多"))
         for _btn in (getattr(self, "_new_more_btn", None),):
             if _btn is not None:
                 _btn.setIconSize(QSize(_icon_px, _icon_px))
@@ -2880,14 +3247,15 @@ class TabPanel(QWidget):
         self._rebuild_layout()
 
     def set_team_label(self, team_id: str, name: str):
-        """设置指定 team 框 header 的团队名称
+        """设置指定 team 框 header 的团队统一任务标题
 
         Args:
             team_id: Tab 分组 key（与 set_tab_team 使用的 team_id 一致）
-            name: 团队显示名称（空串兜底为"团队"）
+            name: 统一任务标题（空串兜底为"团队"）
 
-        用法：TabManagerWindow 在 add_window / refresh_capsule_for_window 时
-        调用，传入窗口的 _team_name，确保团队框 header 与实际团队名同步。
+        用法：TabManagerWindow 在 add_window / refresh_capsule_for_window /
+        成员标题变化时调用，传入团队 run 内最早生成的真实标题（未生成时
+        回退团队名）。整个团队只在这里展示一个任务标题，成员行不再重复。
         """
         grp = self._team_groups.get(team_id)
         if grp is None:
@@ -2897,6 +3265,28 @@ class TabPanel(QWidget):
             return
         # 空名兜底（与 _get_or_create_team_group 中占位文本一致）
         label.setText(name.strip() if name and name.strip() else "团队")
+        # 折叠态：header 是本团队的唯一可见入口（tooltip / 无项目时的首字占位）
+        if getattr(grp, "_team_compact", False):
+            header = getattr(grp, "_team_header", None)
+            if header is not None:
+                header.setToolTip(label.text())
+            icon = getattr(grp, "_team_icon", None)
+            if icon is not None and not getattr(grp, "_team_icon_key", None):
+                ch = (label.text() or "?")[0]
+                icon.set_project(ch, Colors.INFO)
+
+    def set_team_unified_title(self, team_id: str, title: str):
+        """把统一任务标题下发给该团队全部成员行（折叠态 tooltip 用）
+
+        成员行标题已不显示（让位给最后活动时间），但折叠窄条只有图标方块，
+        hover 时需要「角色 · 任务标题」才能辨认；各成员会话标题仍是默认
+        占位，统一标题才能表达团队任务。
+        """
+        title = (title or "").strip()
+        for _i, _tid in list(self._item_team.items()):
+            if _tid != team_id or not (0 <= _i < len(self._items)):
+                continue
+            self._items[_i].set_unified_title(title)
 
     def set_team_project(self, team_id: str, initials: str, color: str):
         """设置团队框 header 的项目 icon（缩写 + 颜色，复用 _TabProjectIcon）
@@ -2933,7 +3323,7 @@ class TabPanel(QWidget):
         grp._team_icon_key = key
 
     def set_tab_team_mode(self, index: int, team_mode: bool):
-        """设置指定 Tab 的团队模式（隐藏/显示项目 icon）"""
+        """设置指定 Tab 的团队模式（成员行改用项目 icon + 胶囊 + 时间）"""
         if 0 <= index < len(self._items):
             self._items[index].set_team_mode(team_mode)
 
@@ -2993,7 +3383,7 @@ class TabPanel(QWidget):
         arrow.setToolTip("折叠/展开团队")
         header_layout.addWidget(arrow)
 
-        team_icon = _TabProjectIcon(header, size=16)
+        team_icon = _TabProjectIcon(header, size=scale_icon_size(20))
         team_icon.setVisible(False)
         # 高度恒定：隐藏时仍保留布局占位，项目 icon 异步加载完成显示后
         # header 不 reflow（否则 icon 计入/移出布局导致标题栏高度跳变）
@@ -3004,18 +3394,20 @@ class TabPanel(QWidget):
 
         from app.widgets.elided_label import _ElidedLabel as _ELLabel
 
-        name_label = _ELLabel("", header)
+        name_label = _ELLabel("", header, elide_mode=Qt.ElideRight, hover_scroll=True)
         name_label.setObjectName("teamGroupName")
         name_label.setText("团队")
 
-        # 聚合信息 badge：待答 WARNING > 运行 INFO > 空闲（成员数），语义态走动态属性。
-        # 位于团队名**左侧**（用户定案）：左侧元素（arrow/icon/badge）不参与 hover
+        # 聚合状态 badge：仅在待答 / 运行态出现（人数不展示——用户定案：
+        # 团队人数不需要，idle 态不占位）。语义态走动态属性。
+        # 位于团队名**左侧**：左侧元素（arrow/icon/badge）不参与 hover
         # 挤压→恒定不动；右侧全留给按钮区。宽度自适应（不加 setFixedSize）：
         # 「待答 N」「运行 N」文案完整不裁断，与 QSS padding 共同决定尺寸。
         badge = QLabel("0", header)
         badge.setObjectName("teamGroupBadge")
         badge.setProperty("state", "idle")
         badge.setAlignment(Qt.AlignCenter)
+        badge.setVisible(False)
         header_layout.addWidget(badge)
 
         header_layout.addWidget(name_label, 1)
@@ -3047,18 +3439,8 @@ class TabPanel(QWidget):
         new_task_btn.clicked.connect(lambda *_args, _tid=team_id: self.teamNewTaskRequested.emit(_tid))
         btn_area_layout.addWidget(new_task_btn)
 
-        # 快速新建成员按钮：hover 显示（与 new_task/close 联动），点击 → teamAddMemberRequested(team_id)
-        # 🎨 图标：与子智能体卡片 title 一致的 设置-subagent.svg
-        add_btn = TransparentToolButton(btn_area)
-        add_btn.setObjectName("teamGroupAddBtn")
-        add_btn.setIcon(get_icon("设置-subagent"))
-        add_btn.setFixedSize(20, 20)
-        add_btn.setToolTip("快速新建成员（可重复角色）")
-        add_btn.setVisible(False)
-        add_btn.setAttribute(Qt.WA_NoMousePropagation, True)
-        # clicked 信号会带 bool 参数（checked 状态），用 *args 忽略
-        add_btn.clicked.connect(lambda *_args, _tid=team_id: self.teamAddMemberRequested.emit(_tid))
-        btn_area_layout.addWidget(add_btn)
+        # 快速新建成员入口只保留右键菜单（header 只留「新建任务」与「解散」两个
+        # 按钮：三按钮 hover 区在窄栏下拥挤且图标辨识差，用户定案去掉）
 
         close_btn = TransparentToolButton(btn_area)
         close_btn.setObjectName("teamGroupCloseBtn")
@@ -3093,7 +3475,6 @@ class TabPanel(QWidget):
         grp._team_name_label = name_label
         grp._team_close_btn = close_btn
         grp._team_new_task_btn = new_task_btn
-        grp._team_add_btn = add_btn
         grp._team_icon = team_icon
         grp._team_btn_area = btn_area  # 占位容器访问器（_apply_team_compact 折叠态隐藏用）
         grp._team_icon_key = None  # 值相等跳过缓存（initials, color）
@@ -3109,30 +3490,28 @@ class TabPanel(QWidget):
         grp._team_close_confirming = False  # 解散二次确认态（TabItem 同范式）
         grp._team_close_timer = None
 
-        # hover 控制 new_task/add/close 按钮可见性（紧凑态守卫：折叠态不弹按钮，矩阵 C3）
-        def _enter(_e, _h=header, _btn=close_btn, _add=add_btn, _task=new_task_btn):
+        # hover 控制 new_task/close 按钮可见性（紧凑态守卫：折叠态不弹按钮，矩阵 C3）
+        def _enter(_e, _h=header, _btn=close_btn, _task=new_task_btn):
             if not getattr(grp, "_team_compact", False):
                 _task.setVisible(True)
-                _add.setVisible(True)
                 _btn.setVisible(True)
-                # 🛡️ 问题A 修复：三按钮由隐藏→显示时，若鼠标已停在某按钮上方，
+                # 🛡️ 问题A 修复：按钮由隐藏→显示时，若鼠标已停在某按钮上方，
                 # Qt 不会为"显示后才在鼠标下"的控件补发 Enter → 该按钮的
                 # _HoverTooltipFilter 收不到 Enter，tooltip 计时不启动（hover
-                # 无提示）。手动查询鼠标所在控件，命中任一按钮则补发
+                # 无提示）。手动查询鼠标所在控件，命中按钮则补发
                 # QEnterEvent，让 tooltip 计时正常启动。
                 from PySide6.QtCore import QPointF as _QPointF
                 from PySide6.QtGui import QCursor as _QCursor, QEnterEvent as _QEnterEvent
                 from PySide6.QtWidgets import QApplication as _QApp
 
                 _w = _QApp.widgetAt(_QCursor.pos())
-                if _w in (_task, _add, _btn):
+                if _w in (_task, _btn):
                     _lp = _w.mapFromGlobal(_QCursor.pos())
                     _gp = _QCursor.pos()
                     _QApp.sendEvent(_w, _QEnterEvent(_QPointF(_lp), _QPointF(_lp), _QPointF(_gp)))
 
-        def _leave(_e, _h=header, _btn=close_btn, _add=add_btn, _task=new_task_btn, _panel=self, _tid=team_id):
+        def _leave(_e, _h=header, _btn=close_btn, _task=new_task_btn, _panel=self, _tid=team_id):
             _btn.setVisible(False)
-            _add.setVisible(False)
             _task.setVisible(False)
             # 移出 header：取消解散确认态（防悬停残留误解散，同 TabItem.leaveEvent）
             _panel._cancel_team_close_confirm(_tid)
@@ -3217,42 +3596,16 @@ class TabPanel(QWidget):
             pass
 
     def _update_team_badge(self, grp: "QFrame"):
-        """按 grp 增量计数刷新 header 聚合 badge（仅状态迁移分支调用）
+        """团队 header 聚合 badge 已停用（状态改由成员行行尾表达）
 
-        文案优先级：待回答（question，WARNING）> 运行中（streaming/error，INFO）
-        > 空闲（成员总数，muted）。error 并入运行口径、不单列文案（对齐
-        main_widget._sync_team_member_runtime_status：error 不覆盖 busy）。
-        三重守卫：文本/属性态/tooltip 变了才写，避免 repolish 进高频路径；
-        badge 数字静态不逐帧动画，减动效环境下天然可见。
+        人数不需要（用户定案）；待答/运行也已由成员行行尾「生成中…/待回答/
+        出错」直接表达，header 再放聚合 badge 只会挤压任务标题（窄栏下标题
+        只剩一个字）。保留方法名与计数属性（_team_streaming_count 等）供既有
+        调用点继续复用，badge 控件始终隐藏。
         """
         badge = getattr(grp, "_team_badge", None)
-        if badge is None:
-            return
-        q = getattr(grp, "_team_question_count", 0)
-        running = getattr(grp, "_team_streaming_count", 0) + getattr(grp, "_team_error_count", 0)
-        total = getattr(grp, "_team_total", 0)
-        if q > 0:
-            text, state, tooltip = f"{q} 待答", "warn", f"{total} 名成员，{q} 个待回答"
-        elif running > 0:
-            text, state, tooltip = f"{running} 运行", "run", f"{total} 名成员，{running} 个运行中"
-        else:
-            text, state, tooltip = str(total), "idle", f"{total} 名成员"
-        if badge.text() != text:
-            badge.setText(text)
-        if badge.property("state") != state:
-            badge.setProperty("state", state)
-            badge.style().unpolish(badge)
-            badge.style().polish(badge)
-        # #13：按当前文案同步最小宽（含 QSS padding 1px 6px）——窄栏 + hover 时
-        # 布局会压缩 badge（实测「12 运行」73→48 裁字），最小宽钉住后不被压缩；
-        # 挤压转嫁给团队名（_ElidedLabel 有 elide 保护，显示省略号属预期）。
-        # ⚠️ 必须放在 unpolish/polish 之后：repolish 会重新应用 QSS 的
-        # min-width 覆盖掉此处设置（实测放在前面 minW 被重置回 26）
-        needed = badge.fontMetrics().horizontalAdvance(text) + 12
-        if badge.minimumWidth() != needed:
-            badge.setMinimumWidth(needed)
-        if badge.toolTip() != tooltip:
-            badge.setToolTip(tooltip)
+        if badge is not None and not badge.isHidden():
+            badge.setVisible(False)
 
     def _on_team_close_clicked(self, team_id: str):
         """解散团队按钮：内联二次确认（TabItem._on_close_btn_clicked 同范式）
@@ -3414,10 +3767,10 @@ class TabPanel(QWidget):
         """团队框 header 紧凑模式（侧边栏折叠态）：仅保留团队 icon
 
         compact=True：
-          - 隐藏团队名 label 与 new_task/add/close 按钮；
-          - icon 无内容时用团队名首字 + 主题强调色绘制占位并显示（矩阵 C1）；
-          - header 设置 tooltip=团队名（矩阵 C2）。
-        compact=False：逐控件配对恢复——name 显示、new_task/add/close 恢复 hover 逻辑、
+          - 隐藏标题 label 与 new_task/add/close 按钮；
+          - icon 无内容时用团队标题首字 + 主题强调色绘制占位并显示（矩阵 C1）；
+          - header 设置 tooltip=团队标题（矩阵 C2）。
+        compact=False：逐控件配对恢复——标题显示、new_task/add/close 恢复 hover 逻辑、
           icon 恢复原可见性与原数据（矩阵 D1 对称性）、tooltip 清空。
         幂等：相同状态重复调用直接返回。
         """
@@ -3434,7 +3787,7 @@ class TabPanel(QWidget):
         team_icon = getattr(grp, "_team_icon", None)
         arrow = getattr(grp, "_team_arrow", None)
         badge = getattr(grp, "_team_badge", None)
-        team_name = (name_label.text() if name_label else "").strip() or "团队"
+        team_title = (name_label.text() if name_label else "").strip() or "团队"
 
         if compact:
             # 记录恢复现场（icon 可见性 + 数据；用 isHidden 逆，与父链显示无关）
@@ -3451,8 +3804,8 @@ class TabPanel(QWidget):
                     # icon，不替换为团队名首字母（折叠/展开 icon 统一为项目 icon）
                     team_icon.setVisible(True)
                 else:
-                    # 无项目数据 → 占位：团队名首字 + 主题强调色
-                    ch = team_name[0] if team_name else "?"
+                    # 无项目数据 → 占位：任务标题首字 + 主题强调色
+                    ch = team_title[0] if team_title else "?"
                     team_icon.set_project(ch, Colors.INFO)
                     team_icon.setVisible(True)
             if name_label is not None:
@@ -3472,7 +3825,7 @@ class TabPanel(QWidget):
             if btn_area is not None:
                 # 占位容器折叠态整体隐藏：窄条不放按钮区（C3），也避免 68px 空白
                 btn_area.setVisible(False)
-            header.setToolTip(team_name)
+            header.setToolTip(team_title)
             # 折叠态：团队框边距从 (6,4,6,4) 收紧到 (1,3,1,3)。46px 窄条下
             # 6+6 侧边距 + 列表 2+2 已吃掉 16px，成员块只能挤在 34px 里且整体
             # 偏右 3px（实测块中心 x=21 vs 面板中线 x=23）；收紧后右侧与顶栏
@@ -3496,7 +3849,8 @@ class TabPanel(QWidget):
             if arrow is not None:
                 arrow.setVisible(True)
             if badge is not None:
-                badge.setVisible(True)
+                # 聚合 badge 停用：展开/折叠都保持隐藏（状态由成员行行尾表达）
+                badge.setVisible(False)
             btn_area = getattr(grp, "_team_btn_area", None)
             if btn_area is not None:
                 btn_area.setVisible(True)
@@ -3742,6 +4096,19 @@ class TabPanel(QWidget):
             rebuild: 是否立即重建布局。构造期传 False —— 见 _setup_ui 末尾
                 的延后构建说明（宿主 TabManagerWindow 可能还没初始化完）。
         """
+        custom_list_active = self._active_titlebar_list_id is not None
+        self._top_bar.setVisible(not custom_list_active)
+        if custom_list_active:
+            if self._tree_scroll is not None:
+                self._tree_scroll.setVisible(False)
+            if self._tree_header is not None:
+                self._tree_header.setVisible(False)
+            if self._scroll_area is not None:
+                self._scroll_area.setVisible(False)
+            if self._titlebar_list_host is not None:
+                self._titlebar_list_host.setVisible(True)
+            self._apply_titlebar_list_mode()
+            return
         tree_active = self._mode == PANEL_MODE_TREE and not self._collapsed
         if self._tree_scroll is not None:
             self._tree_scroll.setVisible(tree_active)
@@ -3806,13 +4173,132 @@ class TabPanel(QWidget):
             pass
 
     def _active_list_container(self) -> QWidget:
-        """当前生效的行容器（树模式 → 树 widget；否则列表 widget）
-
-        右键菜单命中测试需要按屏幕坐标找子控件，必须先确定搜哪棵树。
-        """
+        """当前生效的列表容器。"""
+        if self._active_titlebar_list_id is not None:
+            widget = self._titlebar_list_widgets.get(self._active_titlebar_list_id)
+            if widget is not None:
+                return widget
         if self._tree_widget is not None and self._mode == PANEL_MODE_TREE and not self._collapsed:
             return self._tree_widget
         return self._list_widget
+
+    @property
+    def active_titlebar_list_id(self) -> Optional[str]:
+        """当前显示的标题栏配套列表 ID。"""
+        return self._active_titlebar_list_id
+
+    def _expand_titlebar_list(self) -> None:
+        if self._collapsed:
+            self._toggle_sidebar()
+
+    def _apply_titlebar_list_mode(self) -> None:
+        tab_id = self._active_titlebar_list_id
+        if tab_id is None:
+            return
+        widget = self._titlebar_list_widgets[tab_id]
+        info = self._titlebar_list_infos[tab_id]
+        compact = getattr(widget, "set_compact", None)
+        has_compact = callable(compact)
+        if callable(compact):
+            try:
+                compact(self._collapsed)
+            except Exception:
+                logger.exception(f"[TabPanel] {info.plugin_name}/{tab_id} 切换列表折叠态失败")
+                has_compact = False
+        use_button = self._collapsed and not has_compact
+        widget.setVisible(not use_button)
+        button = self._list_expand_button
+        if use_button:
+            from app.plugins.managers.plugin_manager import PluginManager
+
+            icon = QIcon(info.icon_path)
+            if icon.isNull():
+                icon = self._get_plugin_icon(PluginManager.get_instance(), info.plugin_name)
+            button.setIcon(icon if icon and not icon.isNull() else get_icon("tab切换"))
+            label = f"展开{info.label or tab_id}列表"
+            button.setToolTip(label)
+            button.setAccessibleName(label)
+        button.setVisible(use_button)
+
+    def has_titlebar_list(self, tab_id: str) -> bool:
+        return tab_id in self._titlebar_list_infos
+
+    def sync_titlebar_lists(self, infos) -> None:
+        """同步注册表中的标题栏配套列表，并清理热卸载的 widget。"""
+        incoming = {info.tab_id: info for info in infos or ()}
+        active_id = self._active_titlebar_list_id
+        for tab_id in list(self._titlebar_list_infos):
+            if tab_id in incoming and self._titlebar_list_infos[tab_id] is incoming[tab_id]:
+                continue
+            widget = self._titlebar_list_widgets.pop(tab_id, None)
+            if widget is not None:
+                widget.hide()
+                widget.deleteLater()
+            self._titlebar_list_infos.pop(tab_id, None)
+        self._titlebar_list_infos.update(incoming)
+        if active_id not in incoming:
+            self.show_conversation_list()
+        elif active_id not in self._titlebar_list_widgets:
+            self._active_titlebar_list_id = None
+            self.show_titlebar_list(active_id)
+
+    def show_titlebar_list(self, tab_id: str) -> bool:
+        """显示指定标题栏 tab 的插件列表，首次显示时惰性创建。"""
+        info = self._titlebar_list_infos.get(tab_id)
+        if info is None:
+            return False
+        widget = self._titlebar_list_widgets.get(tab_id)
+        if widget is None:
+            host = self._resolve_tab_host()
+            from app.plugins.registries.ui_plugin_registry import callback_context
+
+            def list_context():
+                window = host.get_current_window() if host is not None else None
+                snapshot = getattr(window, "_resolve_theme_snapshot", None)
+                theme = snapshot() if callable(snapshot) else {"is_dark": isDarkTheme()}
+                return callback_context(
+                    info.plugin_name, window, {**theme, "tab_id": tab_id, "list_id": tab_id, "panel": self}
+                )
+
+            try:
+                if info.accepts_context:
+                    context = list_context()
+                    context["context_provider"] = list_context
+                    widget = info.widget_factory(self._titlebar_list_host, context)
+                else:
+                    widget = info.widget_factory(self._titlebar_list_host)
+                if not isinstance(widget, QWidget):
+                    raise TypeError("列表工厂必须返回 QWidget")
+            except Exception:
+                logger.exception(f"[TabPanel] {info.plugin_name}/{tab_id} 创建列表失败")
+                widget = QLabel(f"{info.label or tab_id}列表加载失败", self._titlebar_list_host)
+                widget.setWordWrap(True)
+                widget.setAlignment(Qt.AlignTop | Qt.AlignHCenter)
+            self._titlebar_list_widgets[tab_id] = widget
+            self._titlebar_list_host.layout().addWidget(widget)
+        refresh_data = getattr(widget, "refresh_data", None)
+        if callable(refresh_data):
+            try:
+                refresh_data()
+            except Exception:
+                logger.exception(f"[TabPanel] {info.plugin_name}/{tab_id} 刷新列表失败")
+        for current_id, current in self._titlebar_list_widgets.items():
+            if current_id != tab_id:
+                current.hide()
+        self._active_titlebar_list_id = tab_id
+        self._apply_mode_visibility(rebuild=False)
+        return True
+
+    def show_conversation_list(self) -> None:
+        """回到内置会话列表区域。"""
+        if self._active_titlebar_list_id is None:
+            return
+        self._active_titlebar_list_id = None
+        for widget in self._titlebar_list_widgets.values():
+            widget.setVisible(False)
+        if self._titlebar_list_host is not None:
+            self._titlebar_list_host.setVisible(False)
+        self._apply_mode_visibility(rebuild=False)
 
     # ── 工作区树：数据编排 + 布局重建 ───────────────────────────────
     def _tab_owners(self, windows) -> List[tuple]:
@@ -4190,11 +4676,13 @@ class TabPanel(QWidget):
         """移除指定索引的 Tab"""
         if 0 <= index < len(self._items):
             item = self._items.pop(index)
-            # 如果该 tab 正在流式/报错，递减计数
+            # 移除标签时同步全部动画状态，避免等待回答计数残留导致空闲定时器空转。
             if item._streaming:
                 self._streaming_count = max(0, self._streaming_count - 1)
             if item._stream_error:
                 self._error_count = max(0, self._error_count - 1)
+            if item._question:
+                self._question_count = max(0, self._question_count - 1)
             if self._streaming_count + self._question_count + self._error_count == 0:
                 self._stop_anim_timer()
             self._list_layout.removeWidget(item)
@@ -4292,6 +4780,11 @@ class TabPanel(QWidget):
             if (old == _LEADER_AGENT) != (text == _LEADER_AGENT):
                 self._rebuild_layout()
 
+    def update_tab_member_time(self, index: int, text: str):
+        """更新团队模式成员行右侧「最后活动时间」（非团队行无效果）"""
+        if 0 <= index < len(self._items):
+            self._items[index].set_member_time(text)
+
     def clear_tab_capsule(self, index: int):
         """隐藏团队角色胶囊"""
         if 0 <= index < len(self._items):
@@ -4361,7 +4854,7 @@ class TabPanel(QWidget):
         装饰性**的无限循环动画，关掉后仍有静态状态色与图标反馈，不需要运动。
         放在这个唯一入口上，``set_resizing(False)`` 的恢复路径也自动受控。
         """
-        if not Animations.motion_enabled():
+        if self._is_resizing or not self.isVisible() or not Animations.motion_enabled():
             return
         if self._anim_timer is None:
             from PySide6.QtCore import QTimer
@@ -4379,6 +4872,16 @@ class TabPanel(QWidget):
         if self._anim_timer and self._anim_timer.isActive():
             self._anim_timer.stop()
         self._anim_phase = 0.0
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if self._anim_timer is not None:
+            self._anim_timer.stop()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._streaming_count + self._question_count + self._error_count:
+            self._ensure_anim_timer()
 
     def set_resizing(self, active: bool):
         """设置 resize 活跃状态
@@ -4412,6 +4915,47 @@ class TabPanel(QWidget):
                 item._icon_widget.set_status_ring(*item._ring_spec())
                 item.update()
 
+    @staticmethod
+    def _region_backdrop_visible() -> bool:
+        """窗口 / sidebar 区域是否配了可见背景（壁纸 / 动画 / 底色）
+
+        ★ 判据必须看**实际挂载点**：sidebar 背景 label 挂在 #tabFrame 上、
+        window 背景挂在窗口自身，两者都在本面板之下。任一存在时，滚动内容
+        层刷不透明实底就会把背景整块压掉（表现为标签页列表背景变成实心色块）。
+        """
+        try:
+            from app.utils.theme_manager import theme_manager
+
+            bgs = theme_manager.get_theme_backgrounds(theme_manager.get_current_theme_id())
+        except Exception:
+            return False
+        for area in ("sidebar", "window"):
+            cfg = bgs.get(area) or {}
+            if not cfg.get("enabled", True):
+                continue
+            if cfg.get("image") or cfg.get("color") or cfg.get("animation"):
+                return True
+        return False
+
+    @staticmethod
+    def _apply_scroll_surface(content) -> None:
+        """滚动内容层底色：无区域背景时刷等价实底启用 blit，有背景时保持透明
+
+        实底值 = CARD_BG a150 叠 CONTENT_BG 的预合成色，只在面板下方是纯色
+        时视觉等价；一旦主题给 window / sidebar 配了背景，合成色就对不上，
+        只能放弃 blit 优化换取半透明穿透。
+        """
+        if TabPanel._region_backdrop_visible():
+            try:
+                content.setAutoFillBackground(False)
+                pal = content.palette()
+                pal.setColor(content.backgroundRole(), QColor(0, 0, 0, 0))
+                content.setPalette(pal)
+            except RuntimeError:
+                pass  # widget 已销毁
+            return
+        make_scroll_content_opaque(content, Colors.CARD_BG.format(alpha=255), 150, Colors.CONTENT_BG)
+
     def _reapply_scroll_styles(self):
         """重新应用侧边两个滚动区的滚动条 QSS（含滚动条颜色跟随主题）。
 
@@ -4420,20 +4964,7 @@ class TabPanel(QWidget):
         重建就会停留在旧主题的滚动条颜色。此方法在 refresh_style 中调用，
         与 model_selector_card / project_selector_card 的统一模式保持一致。
         """
-        # 自定义 UI 插件滚动区
-        if hasattr(self, "_custom_plugin_scroll"):
-            self._custom_plugin_scroll.setStyleSheet(
-                f"""
-                QScrollArea {{
-                    background: transparent;
-                    border: none;
-                }}
-                QScrollArea > QWidget > QWidget {{
-                    background: transparent;
-                }}
-                {get_unified_scrollbar_style(4)}
-                """
-            )
+        # 自定义 UI 插件旧滚动区已移除（列表搬进弹窗），只剩侧边 Tab 列表滚动区
         # 侧边 Tab 列表滚动区
         if hasattr(self, "_scroll_area"):
             self._scroll_area.setStyleSheet(
@@ -4504,6 +5035,17 @@ class TabPanel(QWidget):
         # 重新应用侧边两个滚动区的滚动条 QSS（滚动条颜色随主题）
         _TRC.timer_start("tab_scroll")
         self._reapply_scroll_styles()
+        for content in (self._list_widget, self._tree_widget):
+            self._apply_scroll_surface(content)
+        if self._list_expand_button.isVisible():
+            self._apply_titlebar_list_mode()
+        for tab_id, widget in self._titlebar_list_widgets.items():
+            refresh = getattr(widget, "refresh_style", None)
+            if callable(refresh):
+                try:
+                    refresh()
+                except Exception:
+                    logger.exception(f"[TabPanel] {self._titlebar_list_infos[tab_id].plugin_name}/{tab_id} 刷新列表主题失败")
         _TRC.timer_end("tab_scroll")
         # 「工作区」标题行样式（颜色/字号随主题与字体缩放）
         _TRC.timer_start("tab_header")
@@ -4534,45 +5076,24 @@ class TabPanel(QWidget):
         _TRC.timer_end("tab_plugin")
 
     def _apply_custom_card_style(self, compact: bool = False):
-        """应用自定义插件卡片分组样式（二级菜单风：去边框 + 极淡底色块）。
+        """插件扩展单行样式（与系统插件行同构，容器不画底）。
 
-        分组感由淡底色块承担，层级靠组标题弱化 + 行 hover 反馈，不再描边。
-        颜色取自主题 Colors，主题切换时由 _refresh_plugin_style 重新调用。
-        compact=True：折叠态紧凑样式——margin 收紧，窄条下只容纳 icon 行。
+        margin 与 _system_plugin_layout 的 contentsMargins 保持一致，
+        保证这一行与上方插件市场/系统清理共用同一条左缘。
         """
-        if not hasattr(self, "_custom_plugin_card"):
+        if not hasattr(self, "_custom_plugin_row"):
             return
         Colors.refresh()
-        # 右边距刻意收紧（非对称四值 "上 右 下 左"）：滚动条由 qfluentwidgets
-        # 自绘，其右缘距面板右缘 = 本值 + 1px(vbar 内缩) + 3px(handle 内缩)，
-        # 原 6px 右边距让滚动条悬在离右缘 10px 处、明显比主 tab 列表(4px)空旷；
-        # 左值保持 6/4 不动，维持与系统插件区行的左对齐
-        margin = "3px 2px 3px 4px" if compact else "4px 2px 4px 6px"
+        # 容器不画底：它要和系统插件区一样是「裸行」，分组底会让这一行看起来
+        # 像另开了一张卡片（用户反馈：与上方插件市场/系统清理不是同一套样式）。
+        # 折叠态必须四边全 0：QSS 单边 margin 会把 38px 行整体推偏，图标不再
+        # 落在 rail 中线上（展开态才跟随系统插件区的 3/2/5/2 缩进）。
+        margin = "0px" if compact else "3px 2px 5px 2px"
         self._custom_plugin_card.setStyleSheet(f"""
             #customPluginCard {{
-                background: {Colors.CARD_BG.format(alpha=25)};
+                background: transparent;
                 border: none;
-                border-radius: 8px;
                 margin: {margin};
-            }}
-            #customPluginHeader {{
-                background: transparent;
-                border: none;
-                /* 嵌套圆角：顶部两角与外壳同心(8px)，底角独立(6px) */
-                border-top-left-radius: 8px;
-                border-top-right-radius: 8px;
-                border-bottom-left-radius: 6px;
-                border-bottom-right-radius: 6px;
-            }}
-            #customPluginHeader:hover {{
-                background: {Colors.HOVER_BG};
-            }}
-            #customPluginTitle {{
-                color: {Colors.TEXT_SECONDARY};
-                background: transparent;
-                {get_font_family_css()} {font_size_css(11)}
-                font-weight: 600;
-                padding: 0px;
             }}
             #customPluginBadge {{
                 color: {Colors.TEXT_MUTED};
@@ -4642,24 +5163,12 @@ class TabPanel(QWidget):
                 pass
 
     def _tab_menu_stylesheet(self) -> str:
-        """右键菜单统一样式（TabItem 菜单与团队框菜单共用）"""
-        return f"""
-            QMenu {{
-                background: {Colors.CARD_BG.format(alpha=180)};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 6px;
-                padding: 4px;
-            }}
-            QMenu::item {{
-                padding: 6px 20px;
-                border-radius: 4px;
-                color: {Colors.TEXT_PRIMARY};
-                {get_font_family_css()} {font_size_css(13)}
-            }}
-            QMenu::item:selected {{
-                background: {Colors.HOVER_BG};
-            }}
+        """右键菜单统一样式（TabItem 菜单、团队框菜单与「新建对话」三点菜单共用）
+
+        外观由 get_popup_menu_style 统一：与标题栏「切换页面」弹窗同圆角、
+        同底、同行高亮，避免同一侧栏里两个「⋯」弹出两种风格。
         """
+        return get_popup_menu_style(min_width=168)
 
     def _show_team_context_menu(self, team_id: str, global_pos):
         """团队框 header 右键菜单：折叠/展开、新建任务、快速新建成员、解散

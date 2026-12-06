@@ -15,34 +15,45 @@ key 设计（七元组，见 get_pixmap）：
   显示结果逐像素等同各自构建。
 
 淘汰策略：按「壁纸组」整体 LRU（path+mtime 为组键），_MAX_SETS=2 组封顶
-（当前主题 + 上一主题），一套 ~103MB → 缓存上界 ~206MB。
+（I4：scene 层与 window/sidebar 层接入后允许「场景图 + 区块图」两组共存，
+共图主题仍合为 1 组；_MAX_SETS=1 时 scene 层 resize 烘焙热路径会被
+area 冷组挤掉反复重解码）。原图按路径共享；每组的透明度变体、模糊变体分别限量，单份超预算时仅保留该份。
 不提供显式 invalidate：换壁纸 = path/mtime 变化 → 新组进、旧组出；
 同壁纸换主题但渲染参数未变时命中缓存恰是正确行为（显示本就该一致）。
 
 生命周期（引用计数）：每个活跃 SceneLayer 在构造时 acquire、析构时 release。
-计数归零（全部窗口关闭）不立刻丢弃，起 _GRACE_SECONDS 宽限定时器，到点 clear；
-宽限期内任一 acquire（重开窗口/切回主题）取消定时器并命中缓存，零重解码。
-窗口仍打开时计数 >0，任何路径都不会提前淘汰。
+计数归零（全部窗口关闭）立即 clear，不等宽限：托盘驻留（setQuitOnLastWindow-
+Closed(False)，关全部窗进程仍在）下缓存 103-127MB 不再滞留；代价是重开窗
+需重解码一次。切换到纯色主题时也会清理缓存；已显示的位图仍由各窗口持有。
 """
 
 from __future__ import annotations
 
 import os
 from collections import OrderedDict
-from typing import Callable, Optional
+from typing import Callable
 
-# 缓存组数上界：当前主题 + 上一主题。一套全副本 ≈ 103-127MB（T40 核算），
-# 2 组 ≈ 206-254MB 封顶——用 ~25% 的常驻上限换掉 10 窗 ×103MB 的线性膨胀。
+# 区块图和场景图可共存。一个组内的模糊结果与透明度结果分开限额，
+# 防止窗口拖动挤出常用透明度，同时避免连续调参留下所有历史位图。
 _MAX_SETS = 2
+_MAX_VARIANTS_PER_GROUP = 4
+_VARIANT_BUDGET_BYTES = 48 * 1024 * 1024
+_OPACITY_KINDS = frozenset(("premult", "fg_premult", "area_premult"))
+_BAKED_KINDS = frozenset(("baked",))
 
-# 全部窗口关闭后的宽限秒数：到点才 clear。换来「快关快开」零重解码
-# （重解码一份含 blur 烘焙的壁纸是主线程同步操作，秒级耗时不可接受）。
-_GRACE_SECONDS = 30.0
 
-# 每组 baked 条目上限（M2）：blur 壁纸拖拽 resize 按 (w,h,blur,pad) 逐帧写入，
-# 实测 40 步拖拽堆 40 份/330MB（1080p）且相邻几何命中率 0/39。取 4 = 覆盖
-# ≤3 窗活跃几何 + 1 份回弹缓冲；最坏驻留 1080p 约 34MB / 4K 约 131MB。
-_MAX_BAKED_PER_GROUP = 4
+def baked_cap(width: int, height: int, budget: int = _VARIANT_BUDGET_BYTES) -> int:
+    """按单份 baked 像素面积反算组内条目上限（纯函数，便于单测）。
+
+    ARGB32 单份字节 = w×h×4；非法/非正尺寸按硬上限处理（不因脏参数缩容）。
+    """
+    try:
+        per = int(width) * int(height) * 4
+    except (TypeError, ValueError):
+        return _MAX_VARIANTS_PER_GROUP
+    if per <= 0:
+        return _MAX_VARIANTS_PER_GROUP
+    return max(1, min(_MAX_VARIANTS_PER_GROUP, int(budget // per)))
 
 
 class _ScenePixmapCache:
@@ -52,20 +63,15 @@ class _ScenePixmapCache:
         self._max_sets = max_sets
         # group_key -> OrderedDict[sub_key -> QPixmap]
         self._groups: "OrderedDict[tuple, OrderedDict[tuple, object]]" = OrderedDict()
-        # 引用计数：活跃使用者（SceneLayer）数；归零后宽限期结束 clear
+        # 引用计数：活跃使用者（SceneLayer）数；归零即 clear
         self._users = 0
-        self._evict_timer = None  # QTimer，归零时起，acquire 取消
 
     def acquire(self) -> None:
-        """活跃使用者 +1（SceneLayer 构造时调用）。取消未到期的归零宽限。"""
+        """活跃使用者 +1（SceneLayer 构造时调用）。"""
         self._users += 1
-        if self._evict_timer is not None:
-            self._evict_timer.stop()
-            self._evict_timer.deleteLater()
-            self._evict_timer = None
 
     def release(self) -> None:
-        """活跃使用者 -1（SceneLayer 析构时调用）；归零起宽限定时器，到点 clear。
+        """活跃使用者 -1（SceneLayer 析构时调用）；归零立即 clear。
 
         幂等：计数已归零时忽略（destroyed 信号最多发一次，此保护使重复
         release 也不会把计数打负）。
@@ -74,29 +80,12 @@ class _ScenePixmapCache:
             return
         self._users -= 1
         if self._users == 0:
-            self._schedule_eviction()
-
-    def _schedule_eviction(self) -> None:
-        """归零后起一次性宽限定时器（幂等：已有 pending 不重复起）。"""
-        if self._evict_timer is not None:
-            return
-        try:
-            from PySide6.QtCore import QTimer
-
-            timer = QTimer()
-            timer.setSingleShot(True)
-            timer.timeout.connect(self._evict)
-            timer.start(int(_GRACE_SECONDS * 1000))
-        except RuntimeError:
-            # QApplication 已销毁（teardown/解释器关闭）：QTimer 无法创建，
-            # 宽限释放丢失属可接受（进程退出由 OS 兜底），静默即可
-            return
-        self._evict_timer = timer
-
-    def _evict(self) -> None:
-        """宽限期到点：此时计数必为 0（acquire 会取消定时器），安全清空。"""
-        self._evict_timer = None
-        self._groups.clear()
+            try:
+                self._groups.clear()
+            except RuntimeError:
+                # QApplication 已销毁（teardown/解释器关闭）：QPixmap 析构不可用，
+                # 进程退出由 OS 兜底，静默即可
+                pass
 
     @staticmethod
     def _group_key(resolved_path: str):
@@ -143,8 +132,7 @@ class _ScenePixmapCache:
         bucket = self._groups.get(group)
         if bucket is not None and sub in bucket:
             self._groups.move_to_end(group)  # LRU 触碰
-            if sub[0] == "baked":
-                bucket.move_to_end(sub)  # baked 子键触碰：热几何不被淘汰（M2）
+            bucket.move_to_end(sub)
             return bucket[sub]
         pix = load(resolved_path)
         try:
@@ -152,30 +140,33 @@ class _ScenePixmapCache:
                 return pix  # 加载失败不缓存（下次重试）
         except AttributeError:
             return pix
-        if bucket is None:
-            bucket = OrderedDict()
-            self._groups[group] = bucket
-            # 超 _MAX_SETS：整体淘汰最旧组
-            while len(self._groups) > self._max_sets:
-                self._groups.popitem(last=False)
-        elif sub[0] == "baked":
-            # baked 组内上限（M2）：只淘汰最旧 baked，跳过非 baked 条目
-            # （source/premult 每组固定 ≤5 份，不能被 baked 挤掉）
-            baked_count = 0
-            for k in bucket:
-                if k[0] == "baked":
-                    baked_count += 1
-            while baked_count >= _MAX_BAKED_PER_GROUP:
-                for k in bucket:
-                    if k[0] == "baked":
-                        del bucket[k]
-                        break
-                baked_count -= 1
+        # 派生图的 load 可以递归装入原图，必须在构建完成后再取当前组。
+        bucket = self._groups.setdefault(group, OrderedDict())
+        self._groups.move_to_end(group)
+        while len(self._groups) > self._max_sets:
+            self._groups.popitem(last=False)
         bucket[sub] = pix
+        if kind == "baked":
+            self._trim_variants(bucket, _BAKED_KINDS, baked_cap(width, height))
+        elif kind in _OPACITY_KINDS:
+            self._trim_variants(bucket, _OPACITY_KINDS, _MAX_VARIANTS_PER_GROUP)
         return pix
 
+    @staticmethod
+    def _trim_variants(bucket, kinds, limit: int) -> None:
+        # 按最近使用顺序保留；最新结果自身超预算时也可供第二个窗口复用。
+        keys = [k for k in reversed(bucket) if k[0] in kinds]
+        used = 0
+        for i, key in enumerate(keys):
+            pix = bucket[key]
+            used += pix.width() * pix.height() * 4
+            if i and (i >= limit or used > _VARIANT_BUDGET_BYTES):
+                for stale in keys[i:]:
+                    del bucket[stale]
+                break
+
     def clear(self) -> None:
-        """清空全部缓存（当前无调用方：失效靠 key 语义；保留供调试/未来挂 EV）。"""
+        """清理不再使用的壁纸组。"""
         self._groups.clear()
 
     def stats(self) -> dict:

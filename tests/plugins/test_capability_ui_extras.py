@@ -108,7 +108,7 @@ def test_window_current_workdir_falls_back_to_resolver(monkeypatch):
 
 def test_window_workbench_open_and_refresh(monkeypatch):
     tm = _Tm()
-    tm.open_workbench_memory = lambda key: tm.opened.append(key)
+    tm.open_workbench_tab = lambda key: tm.opened.append(key)
     tm.refresh_workbench = lambda: setattr(tm, "refreshed", tm.refreshed + 1)
     pool = _pool({"window.workbench"}, monkeypatch, tm=tm)
     api = pool["window.workbench"]
@@ -123,6 +123,20 @@ def test_window_workbench_without_tm_is_noop(monkeypatch):
     api = pool["window.workbench"]
     api["open"]("docs")  # 不应抛异常
     api["refresh"]()
+    assert api["page"]("docs") is None
+
+
+def test_window_workbench_page_returns_plugin_page(monkeypatch):
+    """page(key)：插件取自己的页面实例做原位操作（file-tree 预览定位用）。"""
+    page = object()
+    tm = _Tm()
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+    monkeypatch.setattr(UIPluginRegistry, "open_workbench_page", lambda self, key: page if key == "file-tree" else None)
+    pool = _pool({"window.workbench"}, monkeypatch, tm=tm)
+    api = pool["window.workbench"]
+    assert api["page"]("file-tree") is page
+    assert api["page"]("other") is None
 
 
 # ──────────────── ui.events ────────────────
@@ -189,7 +203,7 @@ def test_command_reload(monkeypatch):
 def test_plugin_control_watcher_and_reload(monkeypatch):
     pool = _pool({"plugin.control"}, monkeypatch)
     api = pool["plugin.control"]()
-    assert set(api) == {"suppress_watcher", "resume_watcher", "reload"}
+    assert set(api) == {"suppress_watcher", "resume_watcher", "reload", "unload_ui", "stop_gateways"}
     api["suppress_watcher"]()
     api["resume_watcher"]()
     api["reload"]("some-plugin")

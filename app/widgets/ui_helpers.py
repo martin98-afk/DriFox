@@ -14,14 +14,16 @@ UI 辅助模块 - 从 main_widget.py 提取的 UI 辅助方法
 - 循环导入通过延迟导入解决
 """
 
+import copy
 import re
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, List, Optional, Tuple
 
 from loguru import logger
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QPainter, QPixmap
+from PySide6.QtCore import QEvent, Qt, Signal
+from PySide6.QtGui import QFontMetrics, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QLineEdit, QWidget
 
 from app.utils.design_tokens import Colors, font_size_css
@@ -39,10 +41,10 @@ __all__ = [
     # 样式常量
     "WINDOW_STYLE",
     "CHAT_SCROLL_STYLE",
-    "TITLE_STYLE",
+    "TITLE_STYLE",  # noqa: F822 —— PEP 562 惰性属性，由模块级 __getattr__ 提供
     "TitleEditWidget",
-    "MODEL_BTN_STYLE",
-    "MODEL_BTN_TEXT_STYLE",
+    "MODEL_BTN_STYLE",  # noqa: F822
+    "MODEL_BTN_TEXT_STYLE",  # noqa: F822
     # UI 辅助函数
     "setup_background_label",
     "is_widget_alive",
@@ -306,10 +308,23 @@ def _get_model_btn_text_style():
     return f"color: {Colors.TEXT_PRIMARY}; {font_size_css(13)} font-weight: bold; background: transparent;"
 
 
-# 兼容旧引用
-TITLE_STYLE = _get_title_style()
-MODEL_BTN_STYLE = _get_model_btn_style()
-MODEL_BTN_TEXT_STYLE = _get_model_btn_text_style()
+# 兼容旧引用（PEP 562 模块级惰性属性）：模块导入不再触发主题解析链
+# （Colors.refresh → config.load → secret_store.unwrap_secrets，暖启动 -213ms）。
+# 首次属性访问时经原 _get_* 函数构建并缓存进模块 globals，返回值与原实现
+# 逐字节一致（同一函数、同一三级链语义），from import 与属性访问两种用法
+# 均兼容；主题切换刷新路径不受影响（消费方持有的仍是 import/首访时固值，
+# 与原实现固值语义相同）。
+def __getattr__(name: str):
+    if name == "TITLE_STYLE":
+        value = _get_title_style()
+    elif name == "MODEL_BTN_STYLE":
+        value = _get_model_btn_style()
+    elif name == "MODEL_BTN_TEXT_STYLE":
+        value = _get_model_btn_text_style()
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = value
+    return value
 
 
 # ==================== 预编译正则 ====================
@@ -359,7 +374,7 @@ def is_widget_alive(widget: Optional[object]) -> bool:
     try:
         import shiboken6 as sip
 
-        return not shiboken6.isValid(widget)
+        return sip.isValid(widget)
     except Exception:
         return True
 
@@ -484,6 +499,125 @@ def truncate_text(text: str, max_length: int = 300) -> str:
     return text[:max_length] + "..."
 
 
+_BULK_JSON_ITEMS = 256
+
+
+class RestoredHistoryBatches(list):
+    """批次只读引用已恢复的会话消息，随布局保留，建卡时才交付私有副本。"""
+
+    __slots__ = ("bulk_json_batches", "_copy_json")
+
+    def __init__(self, batches):
+        super().__init__(batches)
+        self.bulk_json_batches = {}
+
+    def prepare_tool_copies(self, indices):
+        for idx in indices:
+            batch = self[idx]
+            for msg in batch:
+                args = msg.get("arguments")
+                if type(args) not in (dict, list):
+                    continue
+                values = args.values() if type(args) is dict else args
+                if len(args) < _BULK_JSON_ITEMS and not any(type(v) in (dict, list) for v in values):
+                    continue
+                if _is_bulk_json_tree(batch):
+                    self.bulk_json_batches[idx] = batch
+                break
+        if self.bulk_json_batches:
+            # 仅含大参数的后台恢复任务加载复制器，首次建卡时不在 GUI 线程导入扩展。
+            from msgspec import to_builtins
+
+            self._copy_json = to_builtins
+
+    def copy_for_card(self, batch, index, prepared, session):
+        if (
+            self.bulk_json_batches.get(index) is batch
+            and prepared is not None
+            and prepared.batches is self
+            and prepared.matches(session)
+        ):
+            # JSON 原生容器在 C 层重建；字符串仍共享，插件可独立修改任意嵌套列表。
+            return self._copy_json(batch)
+        return copy.deepcopy(batch)
+
+
+def _is_bulk_json_tree(root):
+    """后台识别大 JSON 树。自定义类型、循环和共享容器沿用 deepcopy 的对象语义。"""
+    pending = [root]
+    seen = set()
+    bulk = False
+    while pending:
+        container = pending.pop()
+        identity = id(container)
+        if identity in seen:
+            return False
+        seen.add(identity)
+        bulk = bulk or len(container) >= _BULK_JSON_ITEMS
+        if type(container) is dict:
+            if any(type(key) is not str for key in container):
+                return False
+            children = container.values()
+        else:
+            children = container
+        for child in children:
+            kind = type(child)
+            if kind is dict or kind is list:
+                pending.append(child)
+            elif child is not None and kind not in (str, int, float, bool):
+                return False
+    return bulk
+
+
+@dataclass(slots=True)
+class PreparedHistory:
+    session: Any
+    version: int
+    message_count: int
+    batches: list
+    previews: list
+    calls_by_batch: dict[int, list]
+
+    def matches(self, session):
+        return (
+            session is self.session
+            and session._messages_version == self.version
+            and len(session.messages) == self.message_count
+        )
+
+
+def prepare_history_display(session, *, consolidated=False):
+    """从同一规范快照分组，为历史回复索引它所属整轮的工具调用。"""
+    from app.core.conversation.message_content import (
+        consolidate_messages, get_user_round_ranges, group_messages_for_display,
+    )
+    from app.widgets.question_edge_navigator import question_previews
+
+    # 刚从记录恢复的会话由 ChatSession.from_dict 完成规范化，此时尚未发布给窗口。
+    messages = session.messages if consolidated else consolidate_messages(session.messages, owner=session)
+    batches = group_messages_for_display(messages, consolidated=True)
+    if consolidated:
+        batches = RestoredHistoryBatches(batches)
+    by_batch = {}
+    if any(msg.get("tool_calls") or msg.get("tool_call_id") for msg in messages):
+        # 同一用户轮可被隐藏的团队邮件分成多张卡。按首条消息在规范序列中的身份定位，
+        # 所有属于这轮的卡共用同一列表；虚拟滚动重建布局不会改变批次序号。
+        cards = {id(batch[0]): idx for idx, batch in enumerate(batches) if batch[0]["role"] != "user"}
+        if isinstance(batches, RestoredHistoryBatches):
+            batches.prepare_tool_copies(cards.values())
+        for row, (start, end) in enumerate(get_user_round_ranges(messages, consolidated=True)):
+            ids = collect_tool_call_ids(messages, start, end)
+            if ids:
+                # 首问之前的无主回复沿用卡片原有的第 0 轮兜底。
+                for i in range(start if row else 0, end):
+                    idx = cards.get(id(messages[i]))
+                    if idx is not None:
+                        by_batch[idx] = ids
+    return PreparedHistory(
+        session, session._messages_version, len(session.messages), batches, question_previews(messages), by_batch
+    )
+
+
 def collect_tool_call_ids(messages: list, start_idx: int, end_idx: int) -> list:
     """
     收集指定范围内的 tool_call_id
@@ -585,7 +719,7 @@ def read_backup_files(backup_path: str) -> tuple:
     return old_content, new_content, backup_file
 
 
-def generate_diff_html(old_content: str, new_content: str, backup_file) -> str:
+def generate_diff_html(old_content: str, new_content: str, backup_file, *, file_path=None) -> str:
     """
     生成 diff HTML 报告
 
@@ -599,22 +733,23 @@ def generate_diff_html(old_content: str, new_content: str, backup_file) -> str:
     """
     import difflib
 
-    from app.utils.diff_viewer import DiffHtmlGenerator
+    from app.utils.diff_html import DiffHtmlGenerator
 
     old_lines = normalize_lines(old_content)
     new_lines = normalize_lines(new_content)
 
+    path = str(file_path or backup_file.name)
     diff = difflib.unified_diff(
-        old_lines, new_lines, fromfile=backup_file.name, tofile=backup_file.name, lineterm="\n", n=10
+        old_lines, new_lines, fromfile=path, tofile=path, lineterm="\n", n=10
     )
 
     diff_output = "".join(diff)
     return DiffHtmlGenerator.generate_html_report(diff_output, "")
 
 
-def generate_multi_file_diff_html(operations: list) -> str:
+def generate_multi_file_diff_html(operations: list, *, working_tree: bool = False) -> str:
     """
-    为多个文件生成合并的 diff HTML 报告
+    为多个文件生成合并的 diff HTML 报告；working_tree 使用当前磁盘内容作为新版
 
     Args:
         operations: 文件操作列表，每个元素包含 backup_path
@@ -624,29 +759,36 @@ def generate_multi_file_diff_html(operations: list) -> str:
     """
     import difflib
 
-    from app.utils.diff_viewer import DiffHtmlGenerator
+    from pathlib import Path
+
+    from app.utils.diff_html import DiffHtmlGenerator
+
+    # 同一文件多次修改时，用首次编辑前与末次编辑后的快照保留回合净差异。
+    snapshots = {}
+    for op in operations:
+        if backup := op.get("backup_path"):
+            before = Path(backup)
+            path = str(op.get("file_path") or before.name)
+            first = snapshots.get(path, (before, None))[0]
+            snapshots[path] = (first, before.with_suffix(".after.bak"))
 
     diff_parts = []
-
-    for op in operations:
-        backup_path = op.get("backup_path", "")
-        if not backup_path:
-            continue
-
+    for path, (before, after) in snapshots.items():
         try:
-            old_content, new_content, backup_file = read_backup_files(backup_path)
-        except Exception:
+            old = before.read_text(encoding="utf-8", errors="replace")
+            target = Path(path) if working_tree else after
+            destination = path
+            try:
+                new = target.read_text(encoding="utf-8", errors="replace")
+            except FileNotFoundError:
+                if not working_tree:
+                    raise
+                new, destination = "", "/dev/null"
+        except OSError as exc:
+            logger.warning(f"[DiffViewer] 无法读取 {path} 的回合快照: {exc}")
             continue
-
-        old_lines = normalize_lines(old_content)
-        new_lines = normalize_lines(new_content)
-
-        diff = difflib.unified_diff(
-            old_lines, new_lines, fromfile=f"a/{backup_file.name}", tofile=f"b/{backup_file.name}", lineterm="\n", n=10
-        )
-        diff_output = "".join(diff)
-        if diff_output:
-            diff_parts.append(diff_output)
+        diff = difflib.unified_diff(normalize_lines(old), normalize_lines(new), fromfile=path, tofile=destination, n=10)
+        diff_parts.extend(diff)
 
     combined_diff = "".join(diff_parts)
     return DiffHtmlGenerator.generate_html_report(combined_diff, "")
@@ -670,16 +812,18 @@ def build_node_preview_data(messages: list, content_getter: Optional[Callable] =
     if content_getter is None:
         content_getter = _get_content_to_text()
 
+    from app.core.conversation.message_content import _is_hook_message
+
     node_data = []
     current_user_msg = None
 
     for msg in messages:
         if msg.get("role") == "user":
-            # 跳过 hook 合成消息（如 Stop block 续命注入的 user 消息），
-            # 不在时间线显示为节点。与 group_messages_for_display 的
-            # _is_hook_message 过滤保持一致，避免节点数与批次映射错位。
-            # TeamMail 是团队邮件消息（R7 标记），须放行与问题列表 index 对齐。
-            if msg.get("_hook_event") and msg.get("_hook_event") != "TeamMail":
+            # 跳过 hook 合成消息（如 Stop block 续命注入的 user 消息）与流式
+            # hook 注入的团队邮件，不在时间线显示为节点。与
+            # group_messages_for_display 的 _is_hook_message 过滤保持一致，
+            # 避免节点数与批次映射错位；非流式普通任务邮件仍生成节点。
+            if _is_hook_message(msg):
                 continue
             content = content_getter(msg.get("content", ""))[:max_len]
             current_user_msg = content
@@ -1076,26 +1220,22 @@ def compute_diff_stats(operations: list) -> dict:
                 with open(resolved, "r", encoding="utf-8", errors="replace") as f:
                     new_content = f.read()
 
-            old_lines = old_content.splitlines(True) if old_content else []
-            new_lines = new_content.splitlines(True) if new_content else []
-
-            diff = list(
-                difflib.unified_diff(
-                    old_lines,
-                    new_lines,
-                    fromfile="a",
-                    tofile="b",
-                    n=0,  # 不显示上下文
-                )
-            )
-
-            additions = sum(1 for line in diff if line.startswith("+") and not line.startswith("+++"))
-            deletions = sum(1 for line in diff if line.startswith("-") and not line.startswith("---"))
-
-            if additions > 0 or deletions > 0:
-                total_files += 1
-                total_additions += additions
-                total_deletions += deletions
+            if old_content == new_content:
+                continue
+            if not old_content:
+                total_additions += len(new_content.splitlines())
+            elif not new_content:
+                total_deletions += len(old_content.splitlines())
+            else:
+                # 复用 unified_diff 的行匹配规则，直接从区间取数量，省去构造整份补丁。
+                changes = difflib.SequenceMatcher(
+                    None, old_content.splitlines(True), new_content.splitlines(True)
+                ).get_opcodes()
+                for tag, old_start, old_end, new_start, new_end in changes:
+                    if tag != "equal":
+                        total_deletions += old_end - old_start
+                        total_additions += new_end - new_start
+            total_files += 1
 
         except Exception:
             continue
@@ -1118,10 +1258,9 @@ def get_round_message_indices(session, round_index: int) -> tuple:
     Returns:
         (start_idx, end_idx) 或 (None, None)
     """
-    from app.core import consolidate_messages, get_user_round_ranges
+    from app.core import get_user_round_ranges
 
-    canonical_messages = consolidate_messages(session.messages)
-    round_ranges = get_user_round_ranges(canonical_messages)
+    round_ranges = get_user_round_ranges(session.messages)
 
     if round_index < 0 or round_index >= len(round_ranges):
         return None, None
@@ -1168,7 +1307,12 @@ def is_session_empty(session) -> bool:
     Returns:
         是否为空
     """
-    return not session or not session.messages
+    from app.core.conversation.message_content import _is_hook_message
+
+    return not session or not any(
+        msg.get("role") in ("user", "assistant", "tool") and not _is_hook_message(msg)
+        for msg in session.messages
+    )
 
 
 def truncate_messages_at_round(session, round_index: int, round_ranges: list) -> bool:
@@ -1258,6 +1402,17 @@ def save_or_archive_session(
     if resolved_project is None:
         resolved_project = project_fallback
 
+    # 🛡️ 会话 ID 以 session 本体为权威：current_session_id 只是调用方缓存，
+    # 后台 finalize / 多标签页并发下可能滞后。旧实现优先用它定位记录，
+    # 一旦两者不一致，A 会话的消息会被写进 B 会话（标题保留、内容串台）。
+    source_session_id = getattr(session, "session_id", None) if session is not None else None
+    if current_session_id and source_session_id and current_session_id != source_session_id:
+        logger.warning(
+            f"[SessionSave] session_id 不一致，以会话本体为准: cached={current_session_id[:8]} "
+            f"session={source_session_id[:8]}"
+        )
+    target_session_id = source_session_id or current_session_id
+
     save_kwargs = dict(compaction_info)
     if resolved_project is not None:
         save_kwargs["project"] = resolved_project
@@ -1265,17 +1420,14 @@ def save_or_archive_session(
     if session is not None and hasattr(session, "api_usage_dict"):
         save_kwargs.update(session.api_usage_dict())
 
-    if current_session_id is not None:
-        idx = history_manager.find_index_by_session_id(current_session_id)
-        if idx is not None:
-            history_manager.update_session(idx, session.messages, **save_kwargs)
-            return current_session_id
-        else:
-            history_manager.save_session(session.messages, session_id=session.session_id, **save_kwargs)
-            return session.session_id
-    else:
-        history_manager.save_session(session.messages, session_id=session.session_id, **save_kwargs)
-        return session.session_id
+    if target_session_id:
+        if history_manager.update_session_by_id(target_session_id, session.messages, **save_kwargs):
+            return target_session_id
+        history_manager.save_session(session.messages, session_id=target_session_id, **save_kwargs)
+        return target_session_id
+    # 无任何可用 id（理论不可达）：交给 history_manager 生成新 id
+    history_manager.save_session(session.messages, session_id=None, **save_kwargs)
+    return getattr(session, "session_id", "") or ""
 
 
 def truncate_and_remove_round(session, round_index, round_ranges, remove_cards_func=None) -> tuple:
@@ -1307,18 +1459,20 @@ def truncate_and_remove_round(session, round_index, round_ranges, remove_cards_f
     return True, old_count, new_count
 
 
-def show_diff_viewer(parent, html, title: str = "文件差异对比") -> Any:
-    """
-    显示差异查看器（内嵌卡片模式，覆盖右侧对话区域；无全局卡片容器时回退弹窗）
+def show_diff_viewer(parent, html, title: str = "差异审阅", *, project_root=None) -> Any:
+    """聊天差异优先在右侧工作台打开。"""
+    from app.widgets.tab_manager_window import TabManagerWindow
 
-    Args:
-        parent: 父控件
-        html: HTML 内容
-        title: 窗口标题
+    host = TabManagerWindow.get_instance()
+    if host is not None and getattr(host, "workbench_panel", None) is not None:
+        from app.widgets.diff_review_tab import DiffReviewTab
 
-    Returns:
-        DiffViewerWindow 实例 或 GlobalCardController 实例
-    """
+        return DiffReviewTab.open_report(host, parent, html, title, project_root or parent._get_current_workdir())
+    return show_html_preview(parent, html, title)
+
+
+def show_html_preview(parent, html, title: str) -> Any:
+    """在全局预览卡中显示 HTML，独立窗口回退为弹窗。"""
     logger.debug(f"[DiffViewer] show_diff_viewer title={title}, html_len={len(html or '')}")
 
     # 内嵌卡片模式：与系统设置一致，覆盖右侧对话区域
@@ -1490,9 +1644,10 @@ _HOOK_CONTENT_PATTERN = re.compile(
 def _is_hook_message_ui(msg: dict) -> bool:
     """判断消息是否为 hook 内部通知消息（UI 层兜底检查）
 
-    与 message_content._is_hook_message 保持逻辑一致，
-    用于渲染路径的防御性检查（正常情况下 batch 已被 group_messages_for_display 过滤）。
-    TeamMail 标记放行（团队邮件是用户可见消息，非 hook 内部通知）。
+    仅服务 assistant/tool 批次的渲染兜底；user 侧的 hook 过滤（含 TeamMail
+    两种形态的区分）统一由 message_content._is_hook_message /
+    group_messages_for_display 完成。此处 TeamMail 放行不会让注入邮件显示：
+    TeamMail 是 user 角色，进不了 assistant 批次。
     """
     if msg.get("_hook_event") and msg.get("_hook_event") != "TeamMail":
         return True
@@ -1562,7 +1717,7 @@ def render_batch_to_assistant_card(assistant_card, batch: list, immediate_render
         immediate_render: 批量加载路径传 False（T11 错峰），避免 N 卡同帧
             全量重渲；交互路径保持默认 True。
     """
-    artifacts: list = []
+    phase_aware = getattr(getattr(assistant_card, "_output_mode", None), "uses_phases", False)
     for msg in batch:
         if msg.get("role") == "assistant":
             # 跳过 hook 消息（内部通知不显示到 UI，仅用于 LLM 上下文）
@@ -1581,12 +1736,18 @@ def render_batch_to_assistant_card(assistant_card, batch: list, immediate_render
                 assistant_card.append_reasoning(
                     reasoning_content, defer_render=True, force_new_block=True
                 )
-            if content:
+            if isinstance(content, list):
+                # 历史消息可直接存储结构化块，保留自定义类型供插件渲染。
+                phase = msg.get("_output_phase")
+                if phase_aware and phase:
+                    content = [dict(b, _output_phase=phase) if isinstance(b, dict) and b.get("type") == "text" else b
+                               for b in content]
+                assistant_card.append_history_blocks(content)
+            elif phase_aware and content and msg.get("_output_phase"):
+                assistant_card.append_text(content, immediate_render=immediate_render, output_phase=msg["_output_phase"])
+            elif content:
                 assistant_card.append_text(content, immediate_render=immediate_render)
         elif msg.get("role") == "tool":
-            # 成果条目与展示内容独立：无正文的 tool 消息也可能带成果
-            if msg.get("artifacts"):
-                artifacts.extend(msg["artifacts"])
             if msg.get("content", ""):
                 assistant_card.append_tool_result(
                     tool_name=msg.get("name", ""),
@@ -1597,9 +1758,6 @@ def render_batch_to_assistant_card(assistant_card, batch: list, immediate_render
                     diff=msg.get("diff"),
                     echarts=msg.get("echarts"),
                 )
-    if artifacts:
-        # 成果属于产生它的那一轮，重开会话后仍要能看到（数据来自 tool 消息落库）
-        assistant_card.update_artifact_list(artifacts)
     _hydrate_inline_panels(assistant_card, batch)
     assistant_card.finish_streaming(history=True, immediate=immediate_render)
 
@@ -1730,16 +1888,17 @@ def find_user_round_index(
         return -1
 
     from app.core import consolidate_messages
+    from app.core.conversation.message_content import _is_hook_message
 
     canonical = consolidate_messages(session.messages or [])
 
     rounds: List[Tuple[int, dict]] = []
     round_index = 0
     for msg in canonical:
-        # 口径与全仓统一（Bug1）：TeamMail 算作 user round（渲染为卡片），
-        # 其他 hook（SessionStart 等）不算——与 _get_current_user_round_index 对齐。
-        hook_event = msg.get("_hook_event")
-        if hook_event and hook_event != "TeamMail":
+        # 口径与 _is_hook_message 一致：流式 hook 注入的团队邮件与其他 hook
+        # （SessionStart 等）都不渲染卡片/刻度，不占 round；非流式的普通任务
+        # 邮件是真实用户消息，照常占 round。
+        if _is_hook_message(msg):
             continue
         if msg.get("role") != "user":
             continue
@@ -1889,7 +2048,10 @@ def init_after_loading_session(self_widget, session, session_id, title=None, bac
         title: 会话标题
         backend: ChatBackend 实例
     """
-    self_widget.session_manager.set_current_session(session)
+    if backend:
+        backend.set_current_session(session)
+    else:
+        self_widget.session_manager.set_current_session(session)
     self_widget._history_preview_messages = None
     self_widget._current_session_id = session_id
     self_widget.title_edit.setText(title or "历史对话")
@@ -2100,6 +2262,7 @@ def create_assistant_card_widget(
     on_action=None,
     on_context_action=None,
     on_tool_diff=None,
+    on_open_file=None,
     on_card_diff=None,
     on_save_file=None,
     on_review=None,
@@ -2107,12 +2270,15 @@ def create_assistant_card_widget(
     immediate_render: bool = False,
     identity=None,
     source_message: Optional[dict] = None,
+    animate_entry: bool = True,
+    chat_host=None,
 ) -> Any:
     """
     创建助手消息卡片（带标准配置）
 
     Args:
-        parent: 父控件
+        parent: 布局父控件
+        chat_host: 承载消息操作的聊天窗口，省略时使用 parent
         timestamp: 时间戳
         round_index: 轮次索引
         model_name: 模型名称（显示在卡片头部）
@@ -2133,6 +2299,7 @@ def create_assistant_card_widget(
     """
     card = MessageCard(
         parent=parent,
+        chat_host=chat_host,
         role="assistant",
         timestamp=timestamp,
         model_name=model_name,
@@ -2140,6 +2307,7 @@ def create_assistant_card_widget(
         config_id=config_id,
         identity=identity,
         source_message=source_message,
+        animate_entry=animate_entry,
     )
     card._round_index = round_index
     if immediate_render:
@@ -2154,6 +2322,8 @@ def create_assistant_card_widget(
         card.contextActionRequested.connect(on_context_action)
     if on_tool_diff:
         card.toolDiffRequested.connect(on_tool_diff)
+    if on_open_file:
+        card.openFileRequested.connect(on_open_file)
     if on_card_diff:
         card.cardDiffRequested.connect(on_card_diff)
     if on_save_file:
@@ -2182,7 +2352,9 @@ def add_message_to_layout(widget, chat_layout, is_alive_func=None) -> None:
         return
     widget.show()
     if hasattr(widget, "role"):
-        if widget.role == "user":
+        if widget.role == "welcome":
+            chat_layout.addWidget(widget, 1)
+        elif widget.role == "user":
             chat_layout.addWidget(widget, 0, Qt.AlignRight)
         else:
             chat_layout.addWidget(widget, 0, Qt.AlignLeft)
@@ -2194,7 +2366,7 @@ def add_message_to_layout(widget, chat_layout, is_alive_func=None) -> None:
 
 
 class TitleEditWidget(QWidget):
-    """标题编辑控件：显示时用 _ElidedLabel（中间省略），点击切换到 QLineEdit 行内编辑
+    """标题编辑控件：显示时用 _ElidedLabel（中间省略），由会话菜单开启 QLineEdit 行内编辑
 
     对外暴露 text() / setText() / setStyleSheet() 等兼容 QLineEdit 的 API，
     使得 main_widget.py 中 self.title_edit 的引用几乎无需修改。
@@ -2203,10 +2375,19 @@ class TitleEditWidget(QWidget):
     returnPressed = Signal()
     editingFinished = Signal()
 
+    #: 高度下限。28px = 窗口按钮图标中线所在带（标题栏 38 高时按钮图标
+    #: 中线在 18~19），Windows 上标题行中线要与按钮组同带（2026-12-03）。
+    #: 只作下限：QSS 字号（15 + 字号档 delta）与大行高字族会把行高顶到 28
+    #: 以上，钉死高度就把文字上下裁掉（2026-12-04 截图反馈「标题文字上下
+    #: 有超出可视区的小边缘」——高 28 减 QSS 垂直 padding 12 后只剩 16px
+    #: 可用，21px 字的行高 24 必然溢出）。实际高度按行高 + 上下呼吸算。
+    MIN_HEIGHT = 28
+    #: 文字上下呼吸（QSS 垂直 padding 已归 0，由控件高度承担）
+    TITLE_VPAD = 4
+
     def __init__(self, text: str = "", parent=None):
         super().__init__(parent)
         self._full_text = text
-        self._editing = False
         self._label_style_cache = ""  # 存 QSS 中 QLabel 部分
         self._edit_style_cache = ""  # 存 QSS 中 QLineEdit 部分
 
@@ -2216,7 +2397,6 @@ class TitleEditWidget(QWidget):
 
         # 显示标签 — 使用 _ElidedLabel 实现中间省略，与 TabItem 风格一致
         self._label = _ElidedLabel(text, self)
-        self._label.setCursor(Qt.IBeamCursor)
         self._label.setMinimumWidth(0)  # 允许缩窄以触发省略
         self._layout.addWidget(self._label)
 
@@ -2229,7 +2409,26 @@ class TitleEditWidget(QWidget):
         self._layout.addWidget(self._edit)
 
         self.setReadOnly(True)  # 默认显示模式
-        self.setFixedHeight(32)
+        self._label.installEventFilter(self)
+        self._edit.installEventFilter(self)
+        self._sync_height()
+
+    # ── 高度自适应 ──
+    def _sync_height(self) -> None:
+        """按标签实际字体行高设定高度（不低于 MIN_HEIGHT）。
+
+        字体来自 QSS `font-size`（15 + 字号档 delta），字族来自 ui_font_family；
+        行高只有样式落地后才拿得到，故 setStyleSheet 与 FontChange 都触发重算。
+        """
+        fm = QFontMetrics(self._label.font())
+        height = max(self.MIN_HEIGHT, fm.height() + 2 * self.TITLE_VPAD)
+        if self.minimumHeight() != height or self.maximumHeight() != height:
+            self.setFixedHeight(height)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.FontChange and obj in (self._label, self._edit):
+            self._sync_height()
+        return super().eventFilter(obj, event)
 
     # ── 对外兼容 API ──
 
@@ -2290,24 +2489,17 @@ class TitleEditWidget(QWidget):
 
         self._label_style_cache = label_part or style_sheet
         self._edit_style_cache = edit_part
+        # QSS 字号决定行高：样式落地后重算高度，否则固定高度会把字裁在上下边
+        self._sync_height()
 
     # ── 事件处理 ──
 
-    def mouseDoubleClickEvent(self, event):
-        """双击标签进入编辑模式"""
-        if event.button() == Qt.LeftButton:
-            self._editing = True
-            self.setReadOnly(False)
-        super().mouseDoubleClickEvent(event)
-
     def _on_edit_return(self):
-        self._editing = False
         changed = self._apply_edit()
         if changed:
             self.returnPressed.emit()
 
     def _on_edit_finished(self):
-        self._editing = False
         changed = self._apply_edit()
         if changed:
             self.editingFinished.emit()

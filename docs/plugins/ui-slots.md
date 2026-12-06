@@ -130,8 +130,16 @@ def register_ui(registry):
     # 标题栏常驻 tab（无 × 关闭钮；点击走 on_click 回调自展示，主程序不接管内容区）
     registry.register_titlebar_tab(
         plugin_name, tab_id, label, icon_path="",
-        on_click=None, priority=0, metadata=None,
+        on_click=None, priority=0, metadata=None, list_factory=None,
     )
+
+    # 标题栏常驻 tab + 左侧当前会话列表区域的插件列表
+    registry.register_titlebar_list(
+        plugin_name, tab_id, label, widget_factory,
+        icon_path="", on_click=None, priority=0, metadata=None, card_id="",
+    )  # widget_factory: (parent, context) -> QWidget；首次点击时惰性创建
+       # 列表替换「新建对话」和当前会话列表，点击「对话」tab 返回内置列表。
+       # context 含 tab_id/list_id、main_widget、window_id、services、capabilities。
 
     # 右侧工作台 page（WorkbenchPanel 页签：按 order_hint 排序，注册即得 /{page_id} 命令）
     registry.register_workbench_tab(
@@ -144,15 +152,96 @@ def register_ui(registry):
         plugin_name, page_id, title, widget_class,
         icon_path="", icon_light_path="", order_hint=500, metadata=None,
     )
+
+    # 本地文件打开接管（宿主「交系统默认程序」之前的插件优先链）
+    registry.register_file_opener(
+        plugin_name, opener_id,
+        can_open=lambda path: True,     # (path) -> bool，纯判断无副作用（主线程）
+        open_file=lambda path: True,    # (path) -> bool，True=已展示；False=放弃接管
+        priority=0, metadata=None,
+    )  # 宿主入口：registry.try_open_local_file(path) -> bool
+       # 优先级降序逐个问 can_open，命中即调 open_file；返回 False 继续问下一家，
+       # 全都没接（或全都抛异常）才走 QDesktopServices。单插件异常只让它自己出局。
+       # 现网消费点：app/main_widget.py::_on_open_file_requested（工具卡文件地址点击）
+       # 现网实现：plugins/file-tree（图片/markdown/文本 → 工作台文件树页预览）
 ```
 
 详见 [`docs/plugin-architecture.md`](../plugin-architecture.md) 466-477 行。
+
+> **标题栏列表槽位**：`register_titlebar_list` 会同时注册一个常驻标题栏 tab 和一个配套列表。插件列表显示期间，宿主隐藏「新建对话」，保留底部账户栏。传入 `card_id` 可在点击时同步打开详情卡片。插件可以实现 `set_compact(bool)` 自绘窄栏；省略时宿主显示展开列表的图标按钮并保留列表实例。工厂支持 `(parent, context)` 和旧式 `(parent)`，每次创建只调用一次。创建失败时显示错误提示，插件热重载可重新创建。列表可通过 `context["context_provider"]()` 获取当前主题。列表实例按 tab 惰性创建，插件卸载或热重载时自动销毁。
 
 > **标题栏 tab 两类形态**：
 > - **常驻**（`register_titlebar_tab`）：始终显示在标题栏 tab 区（「聊天」右侧），不可关闭，点击触发插件回调。
 > - **非常驻**（`register_floating_card(container="full")`）：卡片打开时动态出现在标题栏（带 × 关闭钮），关闭即从标题栏移除；点击 tab 切换覆盖层显示。
 
+空会话中，欢迎卡片占满输入区上方的聊天视口，输入框上沿的内缩托盘靠左依次显示项目名和当前 Git 分支。点击项目名向上打开搜索菜单，项目列表上下各有一条分隔线。列表下方依次是临时会话、新建项目和管理项目。再次点击分支标签或「管理项目」会关闭对应面板。临时会话在独立标签页中打开，不进入历史；在临时页选择项目会打开普通项目标签页。通过 `register_welcome_tab` 注册的页面共用该视口，短内容贴近底部页签，长内容从顶部开始独立滚动，图表随可用宽度伸缩。开始对话或打开已有消息的会话后，项目选择器回到会话标题行。撤销提示和消息队列共用输入框上沿的托盘，可同时显示。队列超过四条时可在托盘内滚动。
+
+切换深浅主题时，工作台、工作区和设置中已经打开的插件页会就地刷新，后台页在下次显示时补刷。Qt 页面可实现无参 `refresh_style()`，或通过 SDK 的 `bind_theme_qss` 为控件登记样式。工作台页需要宿主颜色时，可调用 `context["context_provider"]()` 获取当前配色。欢迎页插件的 HTML 会用新的 `is_dark` 重新渲染。
+
 > **工作台 tab（`register_workbench_tab`）**：注册到右侧工作台（WorkbenchPanel）的页签条。★ 面板**零保留槽位、零 page_id 语义**：页序 = `(metadata["order_hint"], 注册序)`，默认落点 = `metadata["default_landing"]` 标记页（缺省顺序第一页），一个页都没注册时空态页。宿主在 `refresh_workbench` 时调 `panel.sync_plugin_pages(tabs)` reconcile；页签一律按 **tab_id** 定位（`set_current_tab_by_id` / `current_tab_id`），宿主不得假设 index。**注册即联动注册 `/{page_id}` 命令**。数据由页面**自拉**：面板只发无参 `refresh_current_page_data()`，页面实现可选协议 `refresh_data()`（从 `context` / 活跃窗口取数）。参考实现：`plugins/artifacts-manager/ui/artifacts_page.py`、`plugins/worktree-manager/ui/worktree_page.py`、`plugins/history-manager/ui/history_page.py`。
+
+> **向工作台页定向投递**（插件 A 把内容交给插件 B 的页）：`registry.open_workbench_page(page_id)` 展开工作台、定位该页并**返回页面实例**（不可用返回 `None`），拿不到副作用时用 `registry.get_workbench_page(page_id)` 只查询已挂载实例。面板侧对应 `WorkbenchPanel.get_plugin_page(page_id)`，外部不要直接摸 `_plugin_widgets`。页面自行暴露接收方法（如文件树页的 `preview_path(path) -> bool`）。注意首次打开工作台时页面刚构建、`sync_plugin_pages` 尚未跑过，`open_workbench_page` 内部会先 reconcile 再展开；页面自身的定位/加载很可能仍是异步的（如文件树页的根扫描），接收方法不该假设「调用返回时内容已就绪」。
+
+### 1.3 页脚 / 弹窗 / 身份 / 模块（其余扩展点）
+
+```python
+def register_ui(registry):
+    # 消息身份「显示名」提供者（渲染期高频调用：须纯函数、禁止 I/O 与阻塞）
+    registry.register_identity_name_provider(
+        plugin_name, provider_id, resolve_func,
+        priority=0, metadata=None,
+    )  # resolve_func: (ctx) -> str，空串/None=未提供；ctx 含 role/session_id/team_agent/window_id
+       # 同 provider_id 重复注册视为同一插件刷新（去重）；priority 高者先问
+
+    # 消息身份「头像」提供者（约束同上）
+    registry.register_identity_avatar_provider(
+        plugin_name, provider_id, resolve_func,
+        priority=0, metadata=None,
+    )  # resolve_func 返回头像「引用」：本地图片绝对路径 / "builtin:drifox" 内置图标；
+       # 空串 → 渲染层用显示名派生色块 + 首字母
+
+    # 标题栏内嵌 widget（同 slot 高优先级覆盖低者；窗口 build 时装配）
+    registry.register_titlebar_widget(
+        plugin_name, slot, widget_factory,
+        priority=0, metadata=None,
+    )  # widget_factory: (宿主) -> QWidget
+
+    # 助手页脚左侧依次显示模型、耗时、插件统计。插件决定统计文本、文字颜色和悬停提示。
+    # provider 在卡片构建/回合落定/流式节拍时回调，主线程。
+    registry.register_footer_stat(
+        plugin_name, stat_id, provider,
+        priority=0, metadata=None,
+    )  # provider: (ctx) -> Optional[{"text","color","tooltip"}]；须纯内存快速计算，不得阻塞或弹 UI
+
+    # 助手页脚右侧操作组常显，与内置分支/复制同排。用户气泡的操作行在悬停时显示。
+    registry.register_footer_action(
+        plugin_name, action_id, icon_path="", icon_light_path="", tooltip="",
+        on_click=None, priority=0, role="assistant", metadata=None,
+    )  # on_click: (ctx) -> None；role: "assistant"|"user"|"both"（非法值回退 "assistant"）
+
+    # 插件独立弹窗（顶级窗口，壳复用 FramelessWindow + CustomTitleBar）
+    registry.register_window(
+        plugin_name, window_id, widget_class,
+        title="", icon_path="", width=640, height=480,
+        min_width=0, min_height=0, context_provider=None,
+        metadata=None, register_command=True, group="",
+    )  # 自动入左侧自定义插件栏（TabPanel）点击开/关切换；同 window_id 后注册覆盖；
+       # 生命周期随应用退出 / 插件卸载销毁；register_command=True 联动注册 /<window_id> 命令；
+       # group: "system"|"custom"|""（空串跟随插件归属）
+
+    # UI 模块实现（Phase F 模块级：多实现并存，胜者=最高 priority）
+    registry.register_ui_module(
+        module_id, factory,
+        plugin_name="system", priority=0,
+    )  # factory: 无参可调用，延迟到 get_ui_module 时构造返回 UIModule 实例；
+       # 同 module_id 多实现并存，priority 高者胜（系统基线 0，插件覆盖建议 >= 100）
+
+    # UI 命令账本唯一登记入口（register_* 联动命令亦走此账本，卸载/重放自动管理）
+    registry.register_ui_command(
+        name, description, handler,
+        owner="", *, override_external=True,
+    )  # handler: (name: str) -> None
+```
 
 ### UI 扩展点 → 自动命令（联动矩阵）
 
@@ -169,6 +258,7 @@ def register_ui(registry):
 | `register_sidebar_item` | 等价点击侧边栏项（派发 `on_click(context)`） | 无回调时不注册 |
 | `register_input_button` | 等价点击输入区按钮（派发 `on_click(context)`） | 无回调时不注册 |
 | `register_titlebar_tab` | 等价点击标题栏常驻 tab（`on_click()`） | 无回调时不注册 |
+| `register_titlebar_list` | 点击、命令及其快捷键使用同一入口激活页面和配套列表 | 纯列表也注册命令 |
 
 **刻意不联动命令**的扩展点（非独立可触发界面，或需上下文）：
 `register_context_menu_action`（依赖右键目标上下文）、`register_settings_card`
@@ -178,7 +268,8 @@ def register_ui(registry):
 且携带内容参数）、`register_card_inline_panel`（挂进消息卡内部，无独立界面）、
 `register_content_renderer` / `register_tag_renderer` /
 `register_fence_renderer` / `register_message_factory` / `register_mention_provider` /
-`register_ui_module`（渲染/装配类，无用户可触发界面）。
+`register_ui_module`（渲染/装配类，无用户可触发界面）、`register_file_opener`
+（接管的是别人的打开动作，本身无入口）。
 
 ---
 

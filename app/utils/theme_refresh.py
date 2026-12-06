@@ -16,12 +16,12 @@ import time
 
 from PySide6.QtGui import QPixmap
 
+from app.utils.design_tokens import readable_text_on
+
 logger = logging.getLogger(__name__)
 
 # ── 常量 ──
 _VERSION_MAX: int = 2**30  # 版本号上界（≈10亿，wrap 保护）
-_MAX_BG_CACHE: int = 10  # 背景缓存最大条目数
-_BG_OPACITY_PRECISION: int = 3  # 缓存 key 中 opacity 的小数精度
 
 
 def _perf_enabled() -> bool:
@@ -89,6 +89,13 @@ class ThemeRefreshCoordinator:
         with cls._lock:
             cls._refresh_cycle += 1
             return cls._refresh_cycle
+
+    @staticmethod
+    def pending_window_scope(window, scope: str | None) -> str | None:
+        """不同的待刷项合并为全量；同类变更仍只刷一次。"""
+        if getattr(window, "_theme_needs_refresh", False) and window._theme_needs_refresh_scope != scope:
+            return None
+        return scope
 
     @classmethod
     def get_refresh_cycle(cls) -> int:
@@ -288,6 +295,7 @@ def _build_css_var_js(theme: dict, is_light: bool) -> str:
         f"r.style.setProperty('--accent-soft-strong','{_js_str(theme.get('selected_bg'))}');"
         f"r.style.setProperty('--accent-border-weak','{_accent_rgba(theme.get('accent'), 0.22)}');"
         f"r.style.setProperty('--accent-glow','{_accent_rgba(theme.get('accent'), 0.10)}');"
+        f"r.style.setProperty('--accent-on','{_js_str(readable_text_on(theme.get('accent') or ''))}');"
         f"r.style.setProperty('--row-alt','{'rgba(15, 23, 42, 0.03)' if is_light else 'rgba(255, 255, 255, 0.02)'}');"
         f"r.style.setProperty('--row-hover','{'rgba(15, 23, 42, 0.05)' if is_light else 'rgba(255, 255, 255, 0.05)'}');"
         f"r.style.setProperty('--row-header','{'rgba(15, 23, 42, 0.06)' if is_light else 'rgba(255, 255, 255, 0.04)'}');"

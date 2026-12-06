@@ -300,6 +300,22 @@ class ToolRegistry:
         self._notify_change()
         return True
 
+    def unregister_by_source(self, source: str) -> int:
+        """按来源批量注销（插件卸载/热重载清理，幂等）。返回注销数量。
+
+        运行时经能力池注册的工具不经过 PluginToolLoader 的工具名清单，
+        卸载时只能按 source 反查，否则会留下指向已卸载插件代码的残留工具。
+        """
+        with self._lock:
+            names = [n for n, reg in self._tools.items() if reg.source == source]
+            for name in names:
+                del self._tools[name]
+            if names:
+                self._version += 1
+        if names:
+            self._notify_change()
+        return len(names)
+
     def clear(self) -> None:
         """清空全部注册（测试用）"""
         with self._lock:
@@ -315,6 +331,53 @@ class ToolRegistry:
         with self._lock:
             return self._tools.get(name)
 
+    def preview_target(self, name: str, args: dict, result: str):
+        if result and (entry := self.get(name)):
+            resolve = entry.metadata.get("preview_target")
+            if callable(resolve):
+                try:
+                    return resolve(args, result)
+                except Exception as exc:
+                    logger.warning(f"工具 {name} 预览目标解析失败: {exc}")
+        return None
+
+    def open_preview(self, name: str, target: str):
+        entry = self.get(name)
+        activate = entry.metadata.get("open_preview") if entry else None
+        if callable(activate):
+            try:
+                activate(target)
+            except Exception as exc:
+                logger.warning(f"工具 {name} 打开预览失败: {exc}")
+
+    def resolve_forwarded_call(self, call: dict) -> dict:
+        """解析注册的中转工具，保留原始消息和 call ID。无效调用交给中转入口报错。"""
+        import json
+
+        from app.tools.tool_name_mapper import ToolNameMapper
+
+        fn = call["function"]
+        entry = self.get(ToolNameMapper.to_native(fn["name"]))
+        resolver = (entry.metadata or {}).get("resolve_call") if entry else None
+        if not callable(resolver):
+            return call
+        try:
+            payload = fn.get("arguments", {})
+            if isinstance(payload, str):
+                payload = json.loads(payload)
+            if not isinstance(payload, dict):
+                return call
+            name, args = resolver(payload)
+            name = ToolNameMapper.to_native(name)
+            target = self.get(name)
+            if target is None and not name.startswith("mcp__"):
+                return call
+            if target and (target.metadata or {}).get("resolve_call"):
+                return call
+            return {**call, "function": {**fn, "name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+        except (ValueError, TypeError, KeyError):
+            return call
+
     def has(self, name: str) -> bool:
         with self._lock:
             return name in self._tools
@@ -329,9 +392,24 @@ class ToolRegistry:
             return list(self._tools.values())
 
     def schemas(self) -> List[Dict[str, Any]]:
-        """返回全部 schema 深拷贝（给 LLM 用）"""
+        """返回全部 schema 副本（给 LLM 用）。
+
+        [PERF] 2026-11-19 #12：锁内仅取 values 快照（解掉持锁深拷贝与高频
+        get()/has() 争锁），锁外做两层浅克隆（顶层 dict + "function" 子 dict，
+        O(n) 指针级替换全量 deepcopy）。唯一已知写点（description 注入）落在
+        克隆层，不穿透 registry 原始数据；parameters 等叶子共享依赖约定：
+        调用方不得原地改叶子（未来新增写点须同步扩层）。
+        """
         with self._lock:
-            return [copy.deepcopy(r.schema) for r in self._tools.values()]
+            snapshot = list(self._tools.values())
+        out: List[Dict[str, Any]] = []
+        for reg in snapshot:
+            s = dict(reg.schema)
+            fn = s.get("function")
+            if isinstance(fn, dict):
+                s["function"] = dict(fn)
+            out.append(s)
+        return out
 
     def snapshot(self) -> Dict[str, ToolRegistration]:
         """执行快照：工具执行前取用，热重载（unregister）不影响已启动调用。"""
@@ -462,6 +540,8 @@ class ToolRegistry:
         meta = (reg.metadata or {}) if reg is not None else {}
         arguments = arguments or {}
         if meta.get("permission_task"):
+            if meta.get("permission_task_agent"):
+                return "task", arguments.get("agent") or "build"
             tasks = arguments.get("tasks", [])
             first_agent = tasks[0].get("agent", "") if tasks and len(tasks) > 0 else ""
             return "task", first_agent
@@ -711,7 +791,7 @@ def _classify_fallback(tool_name: str) -> str:
         "upload",
         "mouse",
         "keyboard",
-        "subagent_para",
+        "subagent",
         "todowrite",
         "stage_files",
         "background_task",

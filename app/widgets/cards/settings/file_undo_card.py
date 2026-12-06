@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """内嵌文件撤销预览卡片。"""
 from pathlib import Path
-import difflib
 from typing import Dict, List
 
 from PySide6.QtCore import QEventLoop, Qt, Signal
@@ -9,7 +8,6 @@ from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QLabel, QListWidget, QList
 from qfluentwidgets import PrimaryPushButton, PushButton, ToolButton, TransparentToolButton
 
 from app.utils.design_tokens import Colors, font_size_css
-from app.utils.diff_viewer import DiffHtmlGenerator
 from app.utils.utils import get_font_family_css, get_icon, get_unified_font
 from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
 
@@ -123,8 +121,11 @@ class FileUndoCard(BaseSettingsCard):
         try:
             old = Path(op["backup_path"]).read_text(encoding="utf-8", errors="replace")
             new = Path(op["file_path"]).read_text(encoding="utf-8", errors="replace")
-            diff = ''.join(difflib.unified_diff(old.splitlines(True), new.splitlines(True), fromfile=Path(op["file_path"]).name, tofile=Path(op["file_path"]).name, lineterm="\n", n=10))
-            self.diffRequested.emit(DiffHtmlGenerator.generate_html_report(diff, ""), "文件差异对比")
+            from app.widgets.ui_helpers import generate_diff_html
+
+            path = Path(op["file_path"])
+            html = generate_diff_html(old, new, path, file_path=path)
+            self.diffRequested.emit(html, "差异审阅")
         except Exception:
             return
 

@@ -23,6 +23,8 @@ import sys
 from unittest.mock import MagicMock
 
 import pytest
+import shiboken6 as sip
+from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
 from app.main_widget import OpenAIChatToolWindow
@@ -132,6 +134,8 @@ def test_unload_batch_still_unloads_rendered_batch(qapp):
     assert removed == 0, "等高占位安装成功时净高度为 0"
     assert win._batch_cards[0] is None
     win._install_batch_placeholder.assert_called_once()
+    QCoreApplication.sendPostedEvents(card, QEvent.DeferredDelete)
+    assert not sip.isValid(card)
 
 
 def test_unload_batch_mixed_batch_is_atomic(qapp):
@@ -175,6 +179,32 @@ def test_restore_placeholders_only_in_viewport(qapp):
 
     assert n == 1
     assert calls == [(5, 7)], "视口内批次按原布局位重建；视口外占位留给防抖路径"
+
+
+def test_restore_resumes_in_current_viewport(qapp, monkeypatch):
+    import app.main_widget as mw_mod
+
+    win = _make_restore_win((2, 3))
+    win._has_recent_user_scroll_input = lambda: True
+    win._scroll_sync_timer = MagicMock()
+    win._batch_placeholders = {idx: MagicMock() for idx in (2, 3, 8)}
+    elapsed = 0.0
+    calls = []
+    monkeypatch.setattr(mw_mod.time, "perf_counter", lambda: elapsed)
+
+    def restore(batches, batch_offset, anchor_layout_index):
+        nonlocal elapsed
+        elapsed += 0.005
+        calls.append(batch_offset)
+        win._batch_placeholders.pop(batch_offset)
+
+    win._render_message_to_card = restore
+    assert win._restore_placeholders_in_viewport() == 1
+    win._scroll_sync_timer.start.assert_called_once()
+    win._viewport_batch_range = lambda: (8, 8)
+    assert win._restore_placeholders_in_viewport() == 1
+    assert calls == [2, 8]
+    assert set(win._batch_placeholders) == {3}
 
 
 def test_restore_placeholders_skips_rendered_or_empty_batches(qapp):

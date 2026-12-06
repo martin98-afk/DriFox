@@ -30,10 +30,9 @@ _TIMER_SCHEMA = {
     "function": {
         "name": "timer",
         "description": (
-            "定时/事件任务管理：到期或命中事件后自动向当前会话发触发消息(开启新一轮对话)。"
-            "时间触发用 delay_seconds / fire_at / interval_minutes；"
-            "事件触发用 trigger=event + event + watch(可监听指定窗口/会话/团队成员的回答结束)。"
-            "任务仅存内存，重启失效。仅当前会话生效，切换会话即自动取消。"
+            "定时/事件任务：到期或命中事件后自动向当前会话发消息(开启新一轮对话)。"
+            "时间触发用 delay_seconds/fire_at/interval_minutes；事件触发用 trigger=event + event + watch。"
+            "任务仅存内存，重启失效；仅当前会话生效，切换会话即取消。"
         ),
         "parameters": {
             "type": "object",
@@ -43,33 +42,32 @@ _TIMER_SCHEMA = {
                     "enum": ["create", "list", "cancel"],
                     "description": "create=创建任务；list=列出当前会话的任务；cancel=取消任务",
                 },
-                "prompt": {"type": "string", "description": "create 必填：到期后发给会话的触发消息"},
+                "prompt": {"type": "string", "description": "create 必填：到期后发给会话的消息"},
                 "delay_seconds": {
                     "type": "integer",
-                    "description": "create(一次性)：延迟秒数，触发一次后终结",
+                    "description": "create 一次性：延迟秒数",
                 },
                 "fire_at": {
                     "type": "string",
                     "description": (
-                        "create(一次性)：触发时刻，'YYYY-MM-DD HH:MM[:SS]'(已过去报错)"
-                        "或纯 'HH:MM[:SS]'(今天已过转明天)"
+                        "create 一次性：'YYYY-MM-DD HH:MM[:SS]'(已过去报错)"
+                        "或 'HH:MM[:SS]'(今天已过转明天)"
                     ),
                 },
-                "interval_minutes": {"type": "integer", "description": "create（循环）：触发间隔分钟数"},
+                "interval_minutes": {"type": "integer", "description": "create 循环：间隔分钟数"},
                 "mode": {
                     "type": "string",
                     "enum": ["queue", "skip", "hook"],
                     "description": (
-                        "create(可选)：触发方式。queue=流式中排队(默认)；"
-                        "skip=流式中忽略；hook=流式中静默注入上下文(不打断)"
+                        "create 可选：queue=流式中排队(默认)；skip=忽略；hook=静默注入上下文"
                     ),
                 },
-                "task_id": {"type": "string", "description": "cancel：任务 ID（创建时返回）"},
-                "all": {"type": "boolean", "description": "cancel：true 时取消当前会话的全部任务"},
+                "task_id": {"type": "string", "description": "cancel：任务 ID(创建时返回)"},
+                "all": {"type": "boolean", "description": "cancel：true=取消当前会话全部任务"},
                 "trigger": {
                     "type": "string",
                     "enum": ["time", "event"],
-                    "description": "create(可选)：time=时间触发(默认)；event=事件触发",
+                    "description": "create 可选：time(默认)/event",
                 },
                 "event": {
                     "type": "string",
@@ -81,29 +79,28 @@ _TIMER_SCHEMA = {
                         "session_changed",
                     ],
                     "description": (
-                        "create(trigger=event 必填)：stream_finished=一轮回答结束；"
-                        "stream_started=开始回答；messages_updated=消息落盘；"
-                        "error_occurred=本轮出错；session_changed=窗口切换会话"
+                        "create(trigger=event 必填)：stream_finished=回答结束；stream_started=开始回答；"
+                        "messages_updated=消息落盘；error_occurred=出错；session_changed=切会话"
                     ),
                 },
                 "watch": {
                     "type": "string",
                     "description": (
-                        "create(trigger=event 可选)：监听对象。留空=当前会话；"
-                        "session:<id> / window:<id> / agent:<角色名>[@window_id] / *（所有窗口）"
+                        "create(trigger=event 可选)：留空=当前会话；"
+                        "session:<id> / window:<id> / agent:<角色名>[@窗口ID] / *"
                     ),
                 },
                 "repeat": {
                     "type": "boolean",
-                    "description": "create(trigger=event 可选)：true=每次命中都触发；默认只触发一次",
+                    "description": "create(trigger=event 可选)：true=每次命中都触发，默认一次",
                 },
                 "cooldown_seconds": {
                     "type": "integer",
-                    "description": "create(trigger=event 可选)：repeat=true 时的最小触发间隔，默认 5 秒",
+                    "description": "repeat=true 时最小触发间隔，默认 5 秒",
                 },
                 "max_fires": {
                     "type": "integer",
-                    "description": "create(trigger=event 可选)：repeat=true 时的最大触发次数，默认 100，上限 1000",
+                    "description": "repeat=true 时最大触发次数，默认 100，上限 1000",
                 },
             },
             "required": ["action"],

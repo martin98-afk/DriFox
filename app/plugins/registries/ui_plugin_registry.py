@@ -6,6 +6,7 @@
 """
 
 import functools
+import inspect
 import json
 import os
 import re
@@ -68,16 +69,32 @@ def _services_for(plugin_name: str, win) -> dict:
         return {}
 
 
+# 各 surface 的投影键表：进程首次遇到某 surface 时按口径
+# CATALOG.get(cap) is not None and surface in CATALOG[cap].surfaces
+# 过滤 LEGACY_MAP 后冻结为 tuple（顺序即 LEGACY_MAP 顺序）。只缓存 (old, cap)
+# 键对、不缓存任何能力值：pool.legacy(old, cap) 与 "cap in pool" 仍每次调用。
+_UI_LEGACY_PROJECTION: Dict[str, tuple] = {}
+
+
 def project_services(pool, surface: str = "ui") -> dict:
     """把能力池投影成旧 services 字典（唯一投影实现，主程序各处共用）。"""
     from app.plugins.capabilities.catalog import CATALOG, LEGACY_MAP
 
+    keys = _UI_LEGACY_PROJECTION.get(surface)
+    if keys is None:
+        # 首次遇到该 surface 时冻结键表；同 surface 后续调用直接复用，
+        # 消除每次调用的重复静态过滤。键表口径与 tool_executor 同源。
+        keys = tuple(
+            (old, cap)
+            for old, cap in LEGACY_MAP.items()
+            if CATALOG.get(cap) is not None
+            and surface in CATALOG[cap].surfaces
+        )
+        _UI_LEGACY_PROJECTION[surface] = keys
     return {
         old: pool.legacy(old, cap)
-        for old, cap in LEGACY_MAP.items()
-        if CATALOG.get(cap) is not None
-        and surface in CATALOG[cap].surfaces
-        and cap in pool
+        for old, cap in keys
+        if cap in pool
     }
 
 
@@ -480,7 +497,9 @@ class FloatingCardInfo:
         title: 卡片标题（用于命令列表显示）
         default_visible: 默认是否可见
         metadata: 附加元数据；支持 hide_sidebar=True（卡片不进 Tab 侧边栏
-                  插件列表，仅经命令/输入按钮/代码弹出——如 autoloop 双卡）
+                  插件列表，仅经命令/输入按钮/代码弹出——如 autoloop 双卡）；
+                  sidebar_group="custom"（内置插件也收进「插件扩展」弹窗，
+                  不占侧栏常驻区——如快捷键管理/系统清理）
         context_provider: 可选，卡片专属上下文提供者。不传则使用全局 context_provider。
     """
 
@@ -501,9 +520,40 @@ def _widget_alive(widget: Any) -> bool:
     try:
         import shiboken6 as sip
 
-        return not sip.isValid(widget)
+        return sip.isValid(widget)
     except Exception:
         return True
+
+@dataclass(frozen=True)
+class FileOpenerInfo:
+    """本地文件打开接管项
+
+    宿主在「用系统默认程序打开本地文件」之前先问一遍接管项：``can_open``
+    命中即调 ``open``，返回 True 表示已接管（宿主不再走系统程序），False
+    表示放弃接管、继续问下一家，最终全都没接才交系统默认程序。
+
+    Attributes:
+        plugin_name: 所属插件名
+        opener_id: 插件内唯一 ID
+        can_open: ``(path) -> bool``，能否接管该文件（须为纯判断，不产生副作用；
+                  不要在后台线程调用（接管判定常需碰 Qt），宿主入口在主线程）
+        open_file: ``(path) -> bool`` 或 ``(path, meta) -> bool``，实际接管
+                  （主线程）；返回 True 表示已展示。meta 为可选的第二参：
+                  宿主在 ``accepts_meta=True`` 时附带 ``{"tool_call_id", "diff",
+                  "line", "tool_name"}``（编辑类工具点路径时带上差异），未声明
+                  的旧接管项仍按单参调用，行为不变。
+        priority: 同路径多插件可接管时高者优先（降序尝试）
+        metadata: 附加元数据
+        accepts_meta: 是否接受 ``open_file`` 的第二参 meta（默认 False = 单参）
+    """
+
+    plugin_name: str
+    opener_id: str
+    can_open: Callable[[str], bool]
+    open_file: Callable[..., bool]
+    priority: int = 0
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    accepts_meta: bool = False
 
 @dataclass(frozen=True)
 class CardInlinePanelInfo:
@@ -559,6 +609,43 @@ class TitlebarTabInfo:
     card_id: str = ""
     priority: int = 0
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+def _list_factory_accepts_context(factory: Callable[..., Any]) -> bool:
+    """优先双参契约。只有签名明确只接受 parent 时才使用旧调用方式。"""
+    try:
+        signature = inspect.signature(factory)
+    except (TypeError, ValueError):
+        return True
+    try:
+        signature.bind(None, {})
+        return True
+    except TypeError:
+        pass
+    try:
+        signature.bind(None)
+        return False
+    except TypeError:
+        return True  # 无效签名在创建时记录原始调用异常
+
+
+@dataclass(frozen=True)
+class TitlebarListInfo:
+    """标题栏常驻 tab 配套的左侧列表区域。
+
+    插件注册后，点击对应的标题栏 tab 会把列表 widget 挂到当前
+    会话列表所在区域。``widget_factory`` 接收 ``(parent, context)``，
+    context 与其它 UI 回调一致，包含当前窗口、services 和 capabilities。
+    """
+
+    plugin_name: str
+    tab_id: str
+    widget_factory: Callable[..., Any]
+    priority: int = 0
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    accepts_context: bool = True
+    label: str = ""
+    icon_path: str = ""
 
 
 @dataclass(frozen=True)
@@ -884,11 +971,15 @@ class UIPluginRegistry:
         self._input_buttons: Dict[str, InputButtonInfo] = {}
         self._context_actions: Dict[str, ContextMenuActionInfo] = {}
         self._settings_cards: Dict[str, SettingsCardInfo] = {}
+        # 本地文件打开接管项：{key("{plugin}:{opener_id}"): FileOpenerInfo}
+        self._file_openers: Dict[str, FileOpenerInfo] = {}
         # 插件独立设置大 tab：{key("{plugin_name}:{tab_id}"): SettingsTabInfo}
         self._settings_tabs: Dict[str, SettingsTabInfo] = {}
         # 标题栏常驻 tab 槽位：{tab_id: TitlebarTabInfo}
         self._titlebar_tabs: Dict[str, TitlebarTabInfo] = {}
         self._titlebar_widgets: Dict[str, TitlebarWidgetInfo] = {}
+        # 标题栏常驻 tab 配套的当前列表区域：{tab_id: TitlebarListInfo}
+        self._titlebar_lists: Dict[str, TitlebarListInfo] = {}
         # 消息卡片页脚扩展点：左区信息项 + 右区 hover 按钮
         self._footer_stats: Dict[str, FooterStatInfo] = {}
         self._footer_actions: Dict[str, FooterActionInfo] = {}
@@ -896,6 +987,8 @@ class UIPluginRegistry:
         self._windows: Dict[str, WindowInfo] = {}
         self._open_windows: Dict[str, Any] = {}  # {window_id: PluginWindow}
         self._window_command_names: Dict[str, str] = {}
+        self._sync_directories: dict[str, tuple[str, Any]] = {}
+        self._sync_files: dict[str, tuple[str, Any]] = {}
         self._services: Dict[str, tuple] = {}  # name -> (plugin_name, instance)
         # 右侧工作台页签槽位：{page_id: WorkbenchTabInfo}
         self._workbench_tabs: Dict[str, WorkbenchTabInfo] = {}
@@ -1689,7 +1782,7 @@ class UIPluginRegistry:
 
         与 ``attach_card_inline_panel``（运行态投影，恒迁到最新卡）互补：本方法
         **不迁卡**，只为「产生该数据的那张卡」重建面板——语义同成果栏
-        （``update_artifact_list`` 追加到所属卡片）。面板缺失时不创建无数据的空面板：
+        （``push_inline_items`` 增量追加到所属卡片）。面板缺失时不创建无数据的空面板：
         loader 返回空即跳过。
 
         Args:
@@ -1912,6 +2005,7 @@ class UIPluginRegistry:
         card_id: str = "",
         priority: int = 0,
         metadata: Optional[Dict[str, Any]] = None,
+        list_factory: Optional[Callable[[Any, Dict[str, Any]], Any]] = None,
     ) -> None:
         """注册标题栏常驻 tab（无 × 关闭钮；点击自展示）
 
@@ -1947,8 +2041,73 @@ class UIPluginRegistry:
         if existing is not None and existing.priority > priority:
             return
         self._titlebar_tabs[tab_id] = info
+        if list_factory is None:
+            self._titlebar_lists.pop(tab_id, None)
+        else:
+            list_info = TitlebarListInfo(
+                plugin_name=plugin_name,
+                tab_id=tab_id,
+                widget_factory=list_factory,
+                accepts_context=_list_factory_accepts_context(list_factory),
+                label=label,
+                icon_path=icon_path,
+                priority=priority,
+                metadata=metadata,
+            )
+            existing_list = self._titlebar_lists.get(tab_id)
+            if existing_list is None or existing_list.priority <= priority:
+                self._titlebar_lists[tab_id] = list_info
         # 联动命令：注册即获得「等价于点击该 tab」的命令（有回调时）
         self._register_command_for_titlebar_tab(info)
+
+    def reveal_floating_card(self, card_id: str, main_widget=None) -> None:
+        """显示浮动卡片（幂等）：已真可见则拉到前台，否则显示。
+
+        与 ``toggle_floating_card`` 的区别是「不关闭」：用于欢迎卡片里的
+        「编辑助手 ›」这类单向入口。原先插件自己写 ``if not w.isVisible(): toggle``，
+        而 widget 可见性与 CardManager 记账会不一致，判成不可见后 toggle 反而
+        把它关掉，用户视角就是「点了没反应」。
+
+        三条路径都要覆盖，缺一条就是「点了没反应」：
+        1. 未建卡 / 已关闭 → 走 ``_show_floating_card``（含懒创建 + toggle 显示）；
+        2. 记账可见但覆盖层停在对话页 → 把 ``_content_stack`` 切回覆盖层页；
+        3. 记账可见但容器已折叠（切页断链）→ 先清假状态再显示。
+        """
+        host = self._resolve_global_host()
+        mw = host or main_widget or self._main_widget
+        if mw is None:
+            return
+        card_manager = getattr(mw, "_card_manager", None)
+        window_id = getattr(mw, "_window_id", None)
+
+        visible = False
+        if card_manager is not None and window_id:
+            try:
+                visible = card_manager.is_card_visible(card_id, window_id)
+            except Exception:
+                visible = False
+            if visible and self._card_state_visually_broken(card_manager, mw, window_id, card_id):
+                # 记账可见但视觉不可见（容器折叠/切页断链）：先清假状态再显示。
+                try:
+                    card_manager.hide_card(card_id, window_id)
+                except Exception:
+                    pass
+                visible = False
+
+        if not visible:
+            self._show_floating_card(card_id, main_widget=mw)
+            return
+
+        # 已可见：卡片记账在前台，但用户可能停在对话页（切页后容器被隐藏而
+        # 记账未翻转）。这里把覆盖层拉回来，否则与「没反应」无法区分。
+        stack = getattr(mw, "_content_stack", None)
+        if stack is None or not callable(getattr(stack, "currentIndex", None)):
+            return
+        try:
+            if stack.currentIndex() != 1:
+                stack.setCurrentIndex(1, direction=1)
+        except Exception:
+            pass
 
     def _make_card_tab_callback(self, card_id: str) -> Callable[[], None]:
         """生成「tab 语义」的卡片唤出回调：已可见则忽略（不关闭），否则显示。
@@ -1960,27 +2119,7 @@ class UIPluginRegistry:
         """
 
         def _on_tab_click() -> None:
-            host = self._resolve_global_host()
-            mw = host or self._main_widget
-            if mw is None:
-                return
-            card_manager = getattr(mw, "_card_manager", None)
-            window_id = getattr(mw, "_window_id", None)
-            if card_manager is None or not window_id:
-                return
-            try:
-                if card_manager.is_card_visible(card_id, window_id):
-                    # ★ 死锁自愈：状态层可见但视觉不可见（TOP 覆盖层容器折叠/
-                    # 切页断链，webview 类卡片首显时实测）时，「已可见忽略」
-                    # 会永久锁死入口——先清假状态再走 show，一次点击完成自愈
-                    # + 显示；真可见则维持「再点不关闭」直觉。
-                    if self._card_state_visually_broken(card_manager, mw, window_id, card_id):
-                        card_manager.hide_card(card_id, window_id)
-                    else:
-                        return
-            except Exception:
-                pass
-            self._show_floating_card(card_id, main_widget=mw)
+            self.reveal_floating_card(card_id)
 
         return _on_tab_click
 
@@ -2006,7 +2145,7 @@ class UIPluginRegistry:
     def unregister_titlebar_tabs(self, plugin_name: str) -> None:
         """注销某插件的全部常驻 tab（插件卸载时调用）"""
         for tab_id in [tid for tid, v in self._titlebar_tabs.items() if v.plugin_name == plugin_name]:
-            del self._titlebar_tabs[tab_id]
+            self.unregister_titlebar_tab(plugin_name, tab_id)
 
     def unregister_titlebar_tab(self, plugin_name: str, tab_id: str) -> None:
         """精确注销单个常驻 tab（校验归属防误删同 id 他插件 tab；联动命令同步注销）
@@ -2018,8 +2157,11 @@ class UIPluginRegistry:
         if info is None or info.plugin_name != plugin_name:
             return
         del self._titlebar_tabs[tab_id]
-        if getattr(info, "on_click", None) is not None:
-            self.unregister_ui_command(self._ui_command_name(info.tab_id, info.plugin_name))
+        listing = self._titlebar_lists.pop(tab_id, None)
+        if info.on_click is not None or listing is not None:
+            name = self._ui_command_name(info.tab_id, info.plugin_name)
+            if name != self._card_command_names.get(tab_id):
+                self.unregister_ui_command(name)
 
     def get_titlebar_tabs(self) -> List[TitlebarTabInfo]:
         """获取全部常驻 tab（按注册序返回，tab 栏位置即注册顺序）"""
@@ -2081,6 +2223,241 @@ class UIPluginRegistry:
         """获取全部工作台页签（按注册序返回）"""
         return list(self._workbench_tabs.values())
 
+    # ── 工作台页实例定向投递（插件向插件页送内容的统一出口） ──
+
+    def _workbench_panel(self):
+        """当前工作台面板单例（不可用时返回 None）"""
+        try:
+            from app.widgets.tab_manager_window import TabManagerWindow
+
+            tm = TabManagerWindow.get_instance()
+            return getattr(tm, "workbench_panel", None) if tm is not None else None
+        except Exception:
+            return None
+
+    def get_workbench_page(self, page_id: str) -> Optional[Any]:
+        """取**已挂载**的插件页实例（未展开过工作台时返回 None，不产生副作用）
+
+        面板只在其可见时 reconcile 页集合，故「工作台从未打开过」时页面尚未
+        构建。需要强制拿到实例时用 ``open_workbench_page``。
+        """
+        panel = self._workbench_panel()
+        if panel is None:
+            return None
+        try:
+            return panel.get_plugin_page(page_id)
+        except Exception:
+            return None
+
+    def open_workbench_page(self, page_id: str) -> Optional[Any]:
+        """展开右侧工作台、定位到指定插件页，返回该页实例（不可用返回 None）
+
+        与 ``open_workbench_tab`` 的差别：后者只做「展开 + 切页」，本方法额外
+        返回页面 widget，供插件向**别的插件的页**投递内容（如把文件交给文件树
+        页预览）。展开路径复用宿主既有入口，不做任何页面语义特判。
+
+        ★ 必须先 reconcile 再展开：``set_workbench_visible(True)`` 默认走 200ms
+          展开动画，而 ``sync_plugin_pages`` 挂在动画收尾才跑 —— 工作台首次
+          打开时页面此刻还没构建，调用方拿到 None 会静默降级成系统程序。
+          ``sync_plugin_pages`` 幂等（签名未变只重算页签条），提前调无副作用。
+
+        ★ reconcile **无条件**先跑（不只「页缺失时」）：``sync_plugin_pages``
+          里的「残缺 context 自愈」会销毁重建插件页，而展开动画收尾还会再跑一次
+          ``refresh_workbench``。若自愈落在调用方投递内容**之后**（如把文件交给
+          文件树页预览），刚渲染的内容会被重建吃掉 —— 表现为「首击只打开文件树、
+          再点一次才预览」。提前 reconcile 让自愈先于投递发生。
+        """
+        panel = self._workbench_panel()
+        if panel is None:
+            return None
+        try:
+            panel.sync_plugin_pages(self.get_workbench_tabs())
+        except Exception as e:
+            logger.warning(f"[UIPluginRegistry] 工作台页 reconcile 失败（{page_id}）: {e}")
+        try:
+            from app.widgets.tab_manager_window import TabManagerWindow
+
+            tm = TabManagerWindow.get_instance()
+            if tm is not None:
+                tm.open_workbench_tab(page_id)
+        except Exception as e:
+            logger.warning(f"[UIPluginRegistry] open_workbench_page({page_id}) 失败: {e}")
+        return self.get_workbench_page(page_id)
+
+    # ── 本地文件打开接管（系统默认程序之前的插件优先链） ──
+
+    def register_file_opener(
+        self,
+        plugin_name: str,
+        opener_id: str,
+        can_open: Callable[[str], bool],
+        open_file: Callable[..., bool],
+        priority: int = 0,
+        metadata: Optional[Dict[str, Any]] = None,
+        accepts_meta: bool = False,
+    ) -> bool:
+        """注册本地文件打开接管项
+
+        宿主在把文件交系统默认程序之前，按 priority 降序询问各接管项的
+        ``can_open``，命中即调其 ``open_file``；后者返回 False 视为放弃接管，
+        继续问下一家，全都没接才走系统默认程序。
+
+        ★ 授权门控：接管项位于宿主的打开路径上（priority 高 + can_open 恒真
+          就能静默接管所有文件打开），故要求插件在 manifest 里声明能力
+          ``file.open``。兼容期语义与能力池一致：未写 capabilities 清单的旧
+          插件（api_version < 2）按全量放行，空清单（api_version >= 2）收紧。
+          拒绝时返回 False 并记 warning，不抛异常打崩插件加载。
+
+        Args:
+            plugin_name: 所属插件名
+            opener_id: 插件内唯一 ID（同 ID 重复注册即覆盖，热重载幂等）
+            can_open: ``(path) -> bool`` 是否接管（纯判断，无副作用）
+            open_file: ``(path) -> bool``（或声明 accepts_meta 后 ``(path, meta) -> bool``）
+                实际接管（主线程，True=已展示）
+            priority: 高者优先
+            metadata: 附加元数据
+            accepts_meta: True = 接管项接受第二参 meta（差异 / 行号），宿主投递时带上；
+                False（默认）= 旧单参语义，宿主只传 path
+
+        Returns:
+            True = 已登记；False = 未声明 file.open 能力，拒绝登记。
+        """
+        if not self.declared_allows(plugin_name, "file.open"):
+            logger.warning(
+                f"[UIPluginRegistry] 插件 {plugin_name} 未声明能力 file.open，"
+                f"拒绝注册文件打开接管项 {opener_id}（在 .drifox-plugin/plugin.json "
+                f'的 capabilities 数组加入 "file.open" 后重载插件）'
+            )
+            return False
+        key = f"{plugin_name}:{opener_id}"
+        self._file_openers[key] = FileOpenerInfo(
+            plugin_name=plugin_name,
+            opener_id=opener_id,
+            can_open=can_open,
+            open_file=open_file,
+            priority=priority,
+            metadata=metadata or {},
+            accepts_meta=bool(accepts_meta),
+        )
+        return True
+
+    def declared_allows(self, plugin_name: str, cap_id: str) -> bool:
+        """插件是否获授权某能力（沿用能力池的声明口径，不另立一套）。
+
+        返回 True 的三种情况：内置调用方（plugin_name 为空）、旧插件未写清单
+        （declared is None，兼容期全量放行）、清单里含该能力。解析异常时按
+        最严口径拒绝，避免能力模块故障静默放大权限。
+        """
+        if not plugin_name:
+            return True
+        try:
+            from app.plugins.capabilities.registry import CapabilityRegistry
+
+            declared = CapabilityRegistry.get_instance().resolve_declared(plugin_name)
+        except Exception as e:
+            logger.warning(f"[UIPluginRegistry] 解析 {plugin_name} 能力声明失败，按最严口径拒绝: {e}")
+            return False
+        if declared is None:
+            return True
+        return cap_id in declared
+
+    def unregister_file_opener(self, plugin_name: str, opener_id: str) -> bool:
+        """注销单个接管项（能力面 file.open 的 unregister_opener 用）"""
+        return self._file_openers.pop(f"{plugin_name}:{opener_id}", None) is not None
+
+    def unregister_file_openers(self, plugin_name: str) -> None:
+        """注销某插件的全部文件打开接管项（插件卸载时调用）"""
+        for key in [k for k, v in self._file_openers.items() if v.plugin_name == plugin_name]:
+            del self._file_openers[key]
+
+    def get_file_openers(self) -> List[FileOpenerInfo]:
+        """全部接管项（priority 降序 → 注册序），供诊断与降级排障"""
+        return sorted(self._file_openers.values(), key=lambda i: -i.priority)
+
+    def try_open_local_file(self, path: str, meta: Optional[Dict[str, Any]] = None) -> bool:
+        """按优先级尝试让插件接管打开本地文件
+
+        Args:
+            path: 目标文件绝对路径
+            meta: 附加投递信息（``{"tool_call_id", "diff", "line", "tool_name"}``）；
+                仅对声明 ``accepts_meta=True`` 的接管项附带，其余按旧单参调用。
+
+        Returns:
+            True 表示已有接管方展示成功，调用方不要再交系统程序；
+            False 表示无人接管（调用方按原逻辑走 QDesktopServices）。
+
+        ★ 单个接管项抛异常只让它自己出局，不影响后续接管项，也不影响最终
+          降级 —— 插件 bug 不该把「点一下文件打不开」升级成完全失效。
+        """
+        if not path:
+            return False
+        for info in self.get_file_openers():
+            try:
+                if not info.can_open(path):
+                    continue
+            except Exception as e:
+                logger.warning(
+                    f"[UIPluginRegistry] file opener {info.plugin_name}:{info.opener_id} "
+                    f"can_open 异常，跳过: {e}"
+                )
+                continue
+            try:
+                if info.accepts_meta:
+                    opened = bool(info.open_file(path, dict(meta or {})))
+                else:
+                    opened = bool(info.open_file(path))
+                if opened:
+                    return True
+            except Exception as e:
+                logger.warning(
+                    f"[UIPluginRegistry] file opener {info.plugin_name}:{info.opener_id} "
+                    f"open 失败，继续降级: {e}"
+                )
+                continue
+        return False
+
+    # ── 标题栏常驻 tab 配套列表槽位 ──
+
+    def register_titlebar_list(
+        self,
+        plugin_name: str,
+        tab_id: str,
+        label: str,
+        widget_factory: Callable[[Any, Dict[str, Any]], Any],
+        icon_path: str = "",
+        on_click: Optional[Callable[[], None]] = None,
+        priority: int = 0,
+        metadata: Optional[Dict[str, Any]] = None,
+        card_id: str = "",
+    ) -> None:
+        """注册标题栏常驻 tab 及其配套的左侧列表区域。
+
+        ``widget_factory`` 在列表首次打开时惰性调用，签名为
+        ``(parent, context) -> QWidget``。列表 widget 由宿主负责挂载和销毁，
+        插件卸载后会自动摘除。
+        """
+        metadata = dict(metadata or {})
+        self.register_titlebar_tab(
+            plugin_name=plugin_name,
+            tab_id=tab_id,
+            label=label,
+            icon_path=icon_path,
+            on_click=on_click,
+            card_id=card_id,
+            priority=priority,
+            metadata={**metadata, "titlebar_list": True},
+            list_factory=widget_factory,
+        )
+
+    def unregister_titlebar_lists(self, plugin_name: str) -> None:
+        """注销某插件的全部标题栏配套列表。"""
+        for tab_id in [tid for tid, v in self._titlebar_lists.items() if v.plugin_name == plugin_name]:
+            del self._titlebar_lists[tab_id]
+
+    def get_titlebar_lists(self) -> List[TitlebarListInfo]:
+        """获取标题栏常驻 tab 配套列表，按注册序返回。"""
+        return list(self._titlebar_lists.values())
+
     # ── 标题栏内嵌 widget 槽位 ──
 
     def register_titlebar_widget(
@@ -2123,6 +2500,37 @@ class UIPluginRegistry:
         """按名取服务；未注册返回 None（主程序门面据此降级）"""
         entry = self._services.get(name)
         return entry[1] if entry else None
+
+    def register_sync_directory(self, plugin_name: str, provider: Any) -> bool:
+        if not self.declared_allows(plugin_name, "sync.register"):
+            return False
+        self._sync_directories[provider.provider_id] = (plugin_name, provider)
+        return True
+
+    @classmethod
+    def registered_sync_directories(cls) -> list:
+        if cls._instance is None:
+            return []
+        return [provider for _, provider in cls._instance._sync_directories.copy().values()]
+
+    def register_sync_file(self, plugin_name: str, provider_id: str, adapter: Any) -> None:
+        """登记文件路径和合并策略，所有权随插件生命周期。"""
+        if self.declared_allows(plugin_name, "sync.register"):
+            self._sync_files[f"file:{provider_id}"] = (plugin_name, adapter)
+
+    @classmethod
+    def registered_sync_files(cls) -> dict[str, Any]:
+        """后台同步线程只读取已加载的策略，UI 单例由主线程初始化。"""
+        if cls._instance is None:
+            return {}
+        return {name: entry[1] for name, entry in cls._instance._sync_files.copy().items()}
+
+    def subscribe_event(self, plugin_name: str, event: str, callback: Callable) -> None:
+        """订阅宿主事件，随插件卸载退订。"""
+        from app.core.infra.ui_event_bus import UIEventBus
+
+        if self.declared_allows(plugin_name, "ui.events"):
+            UIEventBus.get_instance().subscribe(event, callback, plugin_name)
 
     # ── Phase G：WorkspacePage 页面槽 ──
 
@@ -2729,6 +3137,23 @@ class UIPluginRegistry:
 
     SYSTEM_MODULE_PRIORITY = 0  # 系统模块基线；插件覆盖须 >= 100
 
+    def register_output_mode(self, mode_id, name, description, *, groups=None, css='', summary=None, plan=None,
+                             view_factory=None, streaming_layout=None, plugin_name):
+        from app.plugins.contracts.message_layout import PREFIX, OutputMode, register_output_mode
+
+        live = None
+        if streaming_layout is not None:
+            live = self.get_ui_module(PREFIX + streaming_layout)
+            if not isinstance(live, OutputMode) or live.streaming_layout is not None or live.view_factory is not None:
+                raise ValueError(f"流式分组须引用已注册的单阶段排版方式：{streaming_layout}")
+        mode = OutputMode(mode_id, name, description, groups, css, summary, plan, view_factory, live)
+        register_output_mode(self, mode, plugin_name=plugin_name)
+
+    def output_mode_choices(self):
+        from app.plugins.contracts.message_layout import output_modes
+
+        return tuple((m.id, m.name, m.description) for m in output_modes(self))
+
     def register_ui_module(
         self,
         module_id: str,
@@ -2983,7 +3408,11 @@ class UIPluginRegistry:
             cmd_name = f"{card_info.plugin_name}:{card_info.card_id}"
 
         def _handler(args: str, cid=card_info.card_id):
-            self._show_floating_card(cid)
+            listing = self._titlebar_lists.get(cid)
+            if listing is not None and listing.plugin_name == card_info.plugin_name:
+                self.invoke_titlebar_tab(cid)
+            else:
+                self._show_floating_card(cid)
 
         self._card_command_names[card_info.card_id] = cmd_name
         self.register_ui_command(
@@ -3109,12 +3538,16 @@ class UIPluginRegistry:
 
     def _register_command_for_titlebar_tab(self, info: "TitlebarTabInfo") -> None:
         """为标题栏常驻 tab 注册命令（等价于点击该 tab）"""
-        if getattr(info, "on_click", None) is None:
+        if info.on_click is None and info.tab_id not in self._titlebar_lists:
             return
         cmd_name = self._ui_command_name(info.tab_id, info.plugin_name)
 
         def _handler(args: str, tid=info.tab_id):
-            self.invoke_titlebar_tab(tid)
+            if tid in self._titlebar_tabs:
+                self.invoke_titlebar_tab(tid)
+            elif self._card_command_names.get(tid) == cmd_name:
+                # tab 先于同名卡注册时，两者共用本处理器。单独移除 tab 后保留卡片命令。
+                self._show_floating_card(tid)
 
         self.register_ui_command(
             cmd_name,
@@ -3127,12 +3560,23 @@ class UIPluginRegistry:
     def invoke_titlebar_tab(self, tab_id: str) -> None:
         """命令处理器：等价点击标题栏常驻 tab（主线程，on_click() 无参）"""
         info = self._titlebar_tabs.get(tab_id)
-        if info is None or getattr(info, "on_click", None) is None:
+        if info is None:
             return
+        from app.widgets.tab_manager_window import TabManagerWindow
+
+        window = TabManagerWindow.get_instance()
+        if window is not None:
+            window.activate_registered_titlebar_tab(tab_id)
+        elif info.on_click is not None:
+            self.dispatch_titlebar_callback(info)
+
+    @staticmethod
+    def dispatch_titlebar_callback(info: TitlebarTabInfo) -> None:
         try:
-            info.on_click()
-        except Exception as e:
-            logger.warning(f"[UIPluginRegistry] 标题栏 tab {tab_id} 命令派发失败: {e}")
+            if info.on_click is not None:
+                info.on_click()
+        except Exception:
+            logger.exception(f"[UIPluginRegistry] {info.plugin_name}/{info.tab_id} 标题栏回调失败")
 
     def open_workbench_tab(self, page_id: str) -> None:
         """命令处理器：展开右侧工作台并定位到指定插件页（主线程）"""
@@ -3437,13 +3881,23 @@ class UIPluginRegistry:
         # 重试 2 次放弃），用户视角「点了打不开」；且 dock 容器不发
         # overlayStateChanged，没有任何机制自动切回对话页，此后每次点击
         # 只在记账与视觉错位间翻转。
-        # 两步都无条件执行（幂等）：
-        # 1) 内容栈不在对话页时切回；
-        # 2) 每次显示都踢容器 _schedule_expand——隐藏页期间容器展开会被
-        #    natural_h<=0 重试放弃，仅切页时踢一次不够（切页可能早已发生）。
+        # ★ 2026-11-16 收窄：该兜底只对 bottom 保留。left 卡片宿主已从对话区
+        #   左停靠区迁到侧边栏内部（_sidebar_splitter ⊂ #tabFrame，见
+        #   TabManagerWindow._complete_setup_ui），不再住对话页里，切页前提
+        #   不成立。无条件切页反而制造「卡片页 → 对话页」整页滑动：用户在
+        #   full 卡页时打开侧边栏卡，对话区先滑回对话，随后覆层容器因对话区
+        #   被挤窄重发 overlayStateChanged 又滑回去，表现为来回切换。（回归：
+        #   tools/debug/probe_left_card_switch.py）
+        # _schedule_expand 仍对两者执行：隐藏页期间容器展开会被 natural_h<=0
+        # 重试放弃，每次显示都踢一次是幂等兜底。
         if card_info.container in ("left", "bottom") and host is not None:
             stack = getattr(host, "_content_stack", None)
-            if stack is not None and callable(getattr(stack, "currentIndex", None)) and stack.currentIndex() != 0:
+            if (
+                card_info.container == "bottom"
+                and stack is not None
+                and callable(getattr(stack, "currentIndex", None))
+                and stack.currentIndex() != 0
+            ):
                 stack.setCurrentIndex(0, direction=-1)
             for _dock_attr in ("_left_card_container", "_bottom_card_container"):
                 _cont = getattr(host, _dock_attr, None)
@@ -3457,7 +3911,8 @@ class UIPluginRegistry:
         widget_now = win_instances.get(card_id)
         if widget_now is not None:
             try:
-                if widget_now.isVisible():
+                is_visible = getattr(widget_now, "isVisible", None)
+                if callable(is_visible) and is_visible():
                     from app.utils.theme_style import ensure_theme_fresh
 
                     ensure_theme_fresh(widget_now)
@@ -3762,6 +4217,15 @@ class UIPluginRegistry:
                     continue
 
     @_serialized
+    def ensure_plugin_loaded(self, plugin_name: str, plugin_path) -> bool:
+        """普通启用复用已成功注册的同目录插件；显式热重载仍重新执行模块。"""
+        if plugin_path is not None and self.is_loaded(plugin_name) and plugin_name in self._ui_signatures:
+            loaded_path = self._plugin_paths.get(plugin_name)
+            if loaded_path and Path(loaded_path) == plugin_path and (plugin_path / "ui" / "__init__.py").is_file():
+                return True
+        return self.load_plugin(plugin_name, plugin_path)
+
+    @_serialized
     def load_plugin(self, plugin_name: str, plugin_path) -> bool:
         """加载插件的 ui 组件
 
@@ -3786,10 +4250,7 @@ class UIPluginRegistry:
             return False
         # 记录插件根路径：fence 渲染器的 assets 以插件根为基准声明，
         # 宿主注入时要按此拼成 file:// URL（见 resolve_fence_assets）。
-        try:
-            self._plugin_paths[str(plugin_name)] = str(plugin_path)
-        except Exception:
-            pass
+        old_path = self._plugin_paths.get(plugin_name)
 
         # 先卸载旧版本。卸载前备份旧模块引用：register 失败时回滚恢复旧注册
         # （避免插件陷入「已卸载未加载」且 result[ui]=False 导致窗口零刷新的黑洞态）。
@@ -3812,9 +4273,6 @@ class UIPluginRegistry:
             import sys
 
             ui_path = str(plugin_path / "ui")
-            # 添加 ui 目录到 sys.path 以支持 from .renderers 等相对导入
-            if ui_path not in sys.path:
-                sys.path.insert(0, ui_path)
 
             # 清理字节码缓存（__pycache__），确保修改后的 .py 文件被重新编译，
             # 而不是使用旧的 .pyc 缓存（Python 的 mtime 检查在同一秒内可能失效）
@@ -3876,14 +4334,12 @@ class UIPluginRegistry:
                 )
                 return False
             module = importlib.util.module_from_spec(spec)
+            self._plugin_paths[plugin_name] = str(plugin_path)
             sys.modules[module_name] = module
             spec.loader.exec_module(module)
             register_func = getattr(module, "register_ui", None)
             if register_func is None:
-                logger.error(
-                    f"[UIPluginRegistry] Plugin {plugin_name} ui/__init__.py missing register_ui(registry) function"
-                )
-                return False
+                raise ValueError(f"Plugin {plugin_name} ui/__init__.py missing register_ui(registry) function")
             # 刷新欢迎卡片：只要该插件注册过/注册着 welcome tab 就失效缓存——
             # 仅改渲染函数实现（tab 集合不变）也须刷新已打开窗口的快照，
             # 否则「热重载前打开的标签页」永远显示旧 tab 内容。
@@ -3914,6 +4370,9 @@ class UIPluginRegistry:
             return True
         except Exception as e:
             logger.error(f"[UIPluginRegistry] Failed to load UI for {plugin_name}: {e}")
+            # exec/register 中途失败也可能已建定时器、子模块和注册项。
+            if module_name in _sys_backup.modules:
+                self.unload_plugin(plugin_name)
             # P4：回滚——恢复旧模块与旧注册，保持插件上一版本状态可用。
             # 目标场景：插件文件短暂语法错误时已加载的工作树页等 UI 不消失，
             # 修好后下次重载自动恢复。回滚失败时也至少保 _loaded_plugins + sys.modules，
@@ -3923,6 +4382,8 @@ class UIPluginRegistry:
                     import sys as _sys_rollback
 
                     _sys_rollback.modules[module_name] = old_module
+                    if old_path is not None:
+                        self._plugin_paths[plugin_name] = old_path
                     reg = getattr(old_module, "register_ui", None)
                     if callable(reg):
                         reg(self)
@@ -3950,6 +4411,12 @@ class UIPluginRegistry:
                     f"用户修复文件后下次 watchfiles 重载将自动重试"
                 )
             return False
+
+    def register_subagent_executor(self, plugin_name: str, kind: str, factory) -> bool:
+        """登记本 UI 插件拥有的子代理执行器，在组件卸载时自动摘除。"""
+        from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
+
+        return SubAgentExecutorRegistry.get_instance().register(kind, factory, plugin_name)
 
     def reload_plugin(self, plugin_name: str, plugin_path) -> bool:
         """重新加载插件 UI（先卸载后加载）"""
@@ -4043,6 +4510,9 @@ class UIPluginRegistry:
                     unload_ui(self)
         except Exception as e:
             logger.warning(f"[UIPluginRegistry] unload_ui 回调失败 ({plugin_name}): {e}")
+        from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
+
+        SubAgentExecutorRegistry.get_instance().unregister_plugin(plugin_name)
         # 清理 content renderers
         self._content_renderers = {k: v for k, v in self._content_renderers.items() if v.plugin_name != plugin_name}
         # 清理 tag renderers
@@ -4122,6 +4592,9 @@ class UIPluginRegistry:
         # 清理消息卡片页脚扩展点
         self._footer_stats = {k: v for k, v in self._footer_stats.items() if v.plugin_name != plugin_name}
         self._footer_actions = {k: v for k, v in self._footer_actions.items() if v.plugin_name != plugin_name}
+        # 清理本地文件打开接管项：插件卸载后其接管能力已不存在，
+        # 残留条目会让「打开文件」静默失败（open_file 里全是旧模块引用）
+        self.unregister_file_openers(plugin_name)
         # 清理插件独立弹窗：销毁已开实例 + 移除注册 + 注销联动命令（幂等）
         for wid in [k for k, v in self._windows.items() if v.plugin_name == plugin_name]:
             self.close_window(wid)
@@ -4146,9 +4619,12 @@ class UIPluginRegistry:
         self.unregister_ui_commands(plugin_name)
         # 清理标题栏常驻 tab 槽位
         self.unregister_titlebar_tabs(plugin_name)
-        # 清理标题栏内嵌 widget 槽位
+        # 清理标题栏配套列表与内嵌 widget 槽位
+        self.unregister_titlebar_lists(plugin_name)
         self.unregister_titlebar_widgets(plugin_name)
         # 清理服务槽
+        self._sync_directories = {k: v for k, v in self._sync_directories.items() if v[0] != plugin_name}
+        self._sync_files = {k: v for k, v in self._sync_files.items() if v[0] != plugin_name}
         self._services = {k: v for k, v in self._services.items() if v[0] != plugin_name}
         # 清理进程内 MCP gateway 中该插件登记的 handler
         try:
@@ -4219,17 +4695,36 @@ class UIPluginRegistry:
 
     @staticmethod
     def _compute_ui_signature(plugin_path) -> float:
-        """ui/ 目录 mtime 签名（全部文件 mtime 最大值；目录不存在返回 -1）。"""
+        """ui/ 目录 mtime 签名（全部文件 mtime 最大值；目录不存在返回 -1）。
+
+        遍历用 os.scandir 手工递归而非 Path.rglob，签名语义与旧实现一致：
+        - 目录判定 entry.is_dir(follow_symlinks=False)：软链接目录不递归
+          （同 rglob 默认行为），目录条目零 stat；
+        - 文件判定 entry.is_file()（跟随软链接，同 Path.is_file），随后
+          entry.stat() 复用枚举阶段已拿到的 DirEntry 信息，不再为每个
+          条目单独发起一次 stat（Windows 上 stat 直接来自 FindFirstFile
+          的 WIN32_FIND_DATA，POSIX 上命中 d_type/stat 缓存）；
+        - 不可读目录或条目静默跳过，与 rglob 对 PermissionError 的处理一致。
+        """
         ui_dir = Path(plugin_path) / "ui"
         if not ui_dir.is_dir():
             return -1.0
         latest = -1.0
-        for f in ui_dir.rglob("*"):
-            if f.is_file():
-                try:
-                    latest = max(latest, f.stat().st_mtime)
-                except OSError:
-                    continue
+        pending = [str(ui_dir)]
+        while pending:
+            current = pending.pop()
+            try:
+                with os.scandir(current) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                pending.append(entry.path)
+                            elif entry.is_file():
+                                latest = max(latest, entry.stat().st_mtime)
+                        except OSError:
+                            continue
+            except OSError:
+                continue
         return latest
 
     def poll_silent_ui_changes(self) -> list:
@@ -4319,7 +4814,7 @@ class UIPluginRegistry:
                 try:
                     import shiboken6 as sip
 
-                    if shiboken6.isValid(mw):
+                    if not sip.isValid(mw):
                         skipped_no_method += 1
                         continue
                 except Exception:
@@ -4402,11 +4897,14 @@ class UIPluginRegistry:
             # 窗口白闪，且可见性变化会同步联动 Chromium renderer——摘除若发生在
             # 该联动栈内会走进 Qt5WebEngineWidgets 销毁链读 0x0 崩溃。收敛顺序
             # 必须为 hide → 容器摘除 → setParent(None) → deleteLater。
-            try:
-                widget.hide()
-            except RuntimeError:
-                pass
-            parent_container = widget.parent()
+            hide = getattr(widget, "hide", None)
+            if callable(hide):
+                try:
+                    hide()
+                except RuntimeError:
+                    pass
+            parent_getter = getattr(widget, "parent", None)
+            parent_container = parent_getter() if callable(parent_getter) else None
             if parent_container is not None and hasattr(parent_container, "remove_card"):
                 try:
                     parent_container.remove_card(card_id)
@@ -4414,8 +4912,12 @@ class UIPluginRegistry:
                     pass
 
             # 3. 标记为待删除
-            widget.setParent(None)
-            widget.deleteLater()
+            set_parent = getattr(widget, "setParent", None)
+            if callable(set_parent):
+                set_parent(None)
+            delete_later = getattr(widget, "deleteLater", None)
+            if callable(delete_later):
+                delete_later()
 
             # ── 兜底恢复：强制检查并恢复输入区 ──
             # 场景：上述 hide_card 可能因 RuntimeError（widget 已被销毁）提前返回
@@ -4464,7 +4966,7 @@ class UIPluginRegistry:
         """
         count = 0
         for name, path in plugin_dirs:
-            if self.load_plugin(name, path):
+            if self.ensure_plugin_loaded(name, path):
                 count += 1
         return count
 
@@ -4689,23 +5191,70 @@ class UIPluginRegistry:
 
     def reset(self) -> None:
         """清空所有状态（仅供测试使用）"""
+        # reset 也要执行宿主级事件退订。这里的两个订阅没有 plugin_name，
+        # 不能依赖 unload_plugin 的 unsubscribe_plugin 清理，否则旧 registry
+        # 会继续被 UIEventBus 持有，重建单例后仍会收到事件。
+        try:
+            from app.core.infra.ui_event_bus import EV_PROJECT_CHANGED, EV_THEME_CHANGED, UIEventBus
+
+            bus = UIEventBus.get_instance()
+            bus.unsubscribe(EV_PROJECT_CHANGED, self._on_project_changed_event)
+            bus.unsubscribe(EV_THEME_CHANGED, self._on_theme_changed_event)
+        except Exception:
+            pass
+        # UI 注册表是 UI 命令的账本，清空账本前先注销已实际接管的命令，
+        # 否则 CommandManager 会留下指向旧插件闭包的命令。
+        for command_name in list(self._ui_commands):
+            self.unregister_ui_command(command_name)
         self._content_renderers.clear()
+        self._tag_renderers.clear()
         self._fence_renderers.clear()
         self._plugin_paths.clear()
         self._message_factories.clear()
         self._floating_cards.clear()
+        self._card_inline_panels.clear()
+        self._inline_panel_cards.clear()
         self._welcome_tabs.clear()
         self._welcome_actions.clear()
-        self._settings_tabs.clear()
         self._mention_providers.clear()
+        self._identity_name_providers.clear()
+        self._identity_avatar_providers.clear()
+        self._sidebar_items.clear()
+        self._input_buttons.clear()
+        self._context_actions.clear()
+        self._settings_cards.clear()
+        self._file_openers.clear()
+        self._settings_tabs.clear()
+        self._titlebar_tabs.clear()
+        self._titlebar_lists.clear()
+        self._titlebar_widgets.clear()
+        self._footer_stats.clear()
+        self._footer_actions.clear()
+        self._sync_directories.clear()
+        self._sync_files.clear()
+        self._services.clear()
+        self._workbench_tabs.clear()
+        self._workbench_card_tabs.clear()
+        self._workbench_card_scopes.clear()
+        self._workspace_pages.clear()
+        for region in self._regions.values():
+            region.get("entries", {}).clear()
+        self._ui_modules.clear()
         self._loaded_plugins.clear()
         self._main_widget = None
         self._ui_command_names.clear()
+        self._ui_commands.clear()
+        self._ui_applied_names.clear()
+        self._card_command_names.clear()
+        self._workbench_tab_command_names.clear()
         self._card_widget_instances.clear()
         self._context_provider = None
         self._window_main_widgets.clear()
         self._context_providers.clear()
         self._welcome_refresh_pending = False
+        self._ui_signatures.clear()
+        self._signature_watch_started = False
+        self._pending_card_restore.clear()
         self._tab_card_visibility.clear()
         self._active_tab_scope = None
         self._tab_sync_in_progress = False
@@ -4819,6 +5368,11 @@ def _declare_builtin_slots() -> None:
         scopes=(SCOPE_COMMAND, SCOPE_HOTKEY),
     )
     declare_slot(
+        "titlebar_list",
+        lambda r: r._titlebar_lists.items(),
+        scopes=(SCOPE_COMMAND, SCOPE_HOTKEY),
+    )
+    declare_slot(
         "sidebar_item",
         lambda r: r._sidebar_items.items(),
         scopes=(SCOPE_COMMAND,),
@@ -4828,6 +5382,8 @@ def _declare_builtin_slots() -> None:
     # 这些槽位目前没有对应的「热重载后必须重建」视图；若将来出现，补上 scopes 即可。
     declare_slot("titlebar_widget", lambda r: r._titlebar_widgets.items())
     declare_slot("context_menu", lambda r: r._context_actions.items())
+    # 本地文件打开接管：无独立界面（接管结果是其它视图），仅登记占位
+    declare_slot("file_opener", lambda r: r._file_openers.items())
     declare_slot("settings_card", lambda r: r._settings_cards.items())
     declare_slot("settings_tab", lambda r: r._settings_tabs.items())
     declare_slot("mention_provider", lambda r: r._mention_providers.items())
@@ -4847,6 +5403,8 @@ def _declare_builtin_slots() -> None:
         lambda r: enumerate(r._identity_avatar_providers),
         scopes=(SCOPE_MESSAGES,),
     )
+    declare_slot("sync_directory", lambda r: r._sync_directories.items(), owner=lambda e: e[0])
+    declare_slot("sync_file", lambda r: r._sync_files.items(), owner=lambda e: e[0])
     declare_slot("service", lambda r: r._services.items(), owner=lambda e: e[0])
     declare_slot(
         "ui_module",

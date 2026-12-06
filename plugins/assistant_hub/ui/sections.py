@@ -50,9 +50,7 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import BodyLabel, LineEdit, MaskDialogBase, SwitchButton
 
-from app.plugins.sdk import Colors, font_size_css, readable_text_on, scale_font_size
-from app.plugins.sdk import get_font_family_css
-from app.utils.design_tokens import _get_global_font
+from app.plugins.sdk import Colors, font_size_css, get_font_family_css, global_font_family, readable_text_on, scale_font_size
 
 
 from .assistant_avatar import RoundAvatar
@@ -398,9 +396,9 @@ class _SectionChip(QFrame):
         必须用 QSS 实际字体族（_get_global_font，与 get_font_family_css 同源）的真实
         metrics 现算，与 H 取较大者兜底。
         """
-        f_name = QFont(_get_global_font())
+        f_name = QFont(global_font_family())
         f_name.setPixelSize(scale_font_size(11))
-        f_small = QFont(_get_global_font())
+        f_small = QFont(global_font_family())
         f_small.setPixelSize(scale_font_size(9))
         ls_name = QFontMetrics(f_name).lineSpacing()
         ls_small = QFontMetrics(f_small).lineSpacing()
@@ -425,6 +423,9 @@ class _SectionChip(QFrame):
     ):
         super().__init__(parent)
         self._tone = tone if str(tone) in ("rational", "emotional") else "rational"
+        self.section_name = str(name or "")
+        self._chars = int(chars)
+        self._quota = int(quota or 0)
         self.setObjectName("sectionChip")
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedSize(self.W, self.preferred_height())
@@ -470,7 +471,7 @@ class _SectionChip(QFrame):
         #（族与 QSS 不同，行高系数差 15%+），按它算的 fixed height 会被三行文字溢出。
         self._intro = QLabel()
         self._intro.setWordWrap(False)
-        fm = QFont(_get_global_font())
+        fm = QFont(global_font_family())
         fm.setPixelSize(scale_font_size(9))
         metrics = QFontMetrics(fm)
         flat = " ".join(str(intro or "").split())
@@ -488,19 +489,31 @@ class _SectionChip(QFrame):
         # 当作顶层窗口弹出来（每张卡一个，实测变成一排幽灵小窗），然后才被 addWidget 收养。
         self._usage = QLabel(self)
         self._usage.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        if chars >= 0:
-            over = bool(quota) and chars > quota
-            text = f"{chars} / {quota} 字" if quota else f"{chars} 字"
-            self._usage.setText(text)
-            self._usage.setStyleSheet(
-                f"color: {Colors.ERROR if over else Colors.TEXT_MUTED};"
-                f"background: transparent; border: none;"
-                f"{get_font_family_css()} {font_size_css(9)}; {'font-weight:600;' if over else ''}"
-            )
         v.addWidget(self._usage)
-        self._usage.setVisible(chars >= 0)
+        self._render_usage()
         self.setToolTip(f"{intro or name}\n\n点击查看该分区的记忆内容")
         self._apply_style()
+
+    def _render_usage(self) -> None:
+        """底部角标：已用 / 配额，超配额转红。配额随感性滑杆变化时只改文案，不重建卡片。"""
+        chars, quota = self._chars, self._quota
+        if chars < 0:
+            self._usage.setVisible(False)
+            return
+        over = bool(quota) and chars > quota
+        text = f"{chars} / {quota} 字" if quota else f"{chars} 字"
+        self._usage.setText(text)
+        self._usage.setStyleSheet(
+            f"color: {Colors.ERROR if over else Colors.TEXT_MUTED};"
+            f"background: transparent; border: none;"
+            f"{get_font_family_css()} {font_size_css(9)}; {'font-weight:600;' if over else ''}"
+        )
+        self._usage.setVisible(True)
+
+    def set_quota(self, quota: int) -> None:
+        """更新配额并重渲染角标（滑轨拖动后同侧各区的额度都会变）。"""
+        self._quota = int(quota or 0)
+        self._render_usage()
 
     def _apply_style(self) -> None:
         edge = _tone_color(self._tone, 110)
@@ -1245,7 +1258,7 @@ class ProjectSection(_Section):
 
     def __init__(self, parent=None):
         super().__init__("项目", parent)
-        self.body().addWidget(_hint("注入到系统提示词的项目信息，子智能体不受开关影响。"))
+        self.body().addWidget(_hint("注入到系统提示词的项目信息，子代理不受开关影响。"))
 
         # 项目笔记
         notes_row = QHBoxLayout()
@@ -1610,12 +1623,14 @@ class SectionEditDialog(MaskDialogBase):
         v.addWidget(self._hint_edit)
 
         # 基调：决定该区吃哪个配额池（理性池/感性池由记忆区滑杆分配）
+        # 竖排而非横排：两条文案都带解释，横排在窄弹窗里必被裁掉尾巴；
+        # 内容完整优先于紧凑，高度多一行不影响使用。
         tone_lab = QLabel("基调", self.widget)
         tone_lab.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(12)}")
         v.addWidget(tone_lab)
-        tone_row = QHBoxLayout()
+        tone_row = QVBoxLayout()
         tone_row.setContentsMargins(0, 0, 0, 0)
-        tone_row.setSpacing(18)
+        tone_row.setSpacing(6)
         radio_qss = (
             f"QRadioButton {{ color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(12)};"
             " spacing: 6px; background: transparent; }"
@@ -1626,8 +1641,8 @@ class SectionEditDialog(MaskDialogBase):
         for rb in (self._tone_rational, self._tone_emotional):
             rb.setStyleSheet(radio_qss)
             rb.setCursor(Qt.PointingHandCursor)
+            rb.setMinimumWidth(0)
             tone_row.addWidget(rb)
-        tone_row.addStretch()
         self._tone_rational.setChecked(str(tone) != "emotional")
         self._tone_emotional.setChecked(str(tone) == "emotional")
         v.addLayout(tone_row)
@@ -1899,13 +1914,21 @@ class MemorySection(_Section):
             self._tone_loading = False
 
     def set_section_quotas(self, quotas: Dict[str, int]) -> None:
-        """分区标题行摘要：理性池/感性池的实际字符配额（随滑杆与区数变化）。"""
+        """分区标题行摘要 + 每张卡片的配额角标（随滑杆与区数变化）。
+
+        卡片角标必须一起刷：滑杆改的是同侧各区的额度，只更新标题行数字会让
+        「x / 1400 字」停在旧配额上，用户以为滑杆没生效。
+        """
         if not self._sections:
             return
         tones = {str(s.get("name") or ""): str(s.get("tone") or "rational") for s in self._sections}
         rat = sum(int(v) for k, v in (quotas or {}).items() if tones.get(k) == "rational")
         emo = sum(int(v) for k, v in (quotas or {}).items() if tones.get(k) == "emotional")
         self._sec_head.set_desc(f"{len(self._sections)} 个 · 理性 {rat} / 感性 {emo}")
+        for i in range(self._chips_row.count()):
+            w = self._chips_row.itemAt(i).widget()
+            if isinstance(w, _SectionChip):
+                w.set_quota(int((quotas or {}).get(w.section_name, 0)))
 
     def set_sections(
         self,
@@ -1950,9 +1973,13 @@ class MemorySection(_Section):
             chip.editRequested.connect(lambda i=idx: self._edit_section(i))
             chip.deleteRequested.connect(lambda i=idx: self._delete_section(i))
             self._chips_row.addWidget(chip)
+            # 布局激活前新 chip 是 hidden（布局 item 对 hidden widget 返回空 sizeHint，
+            # heightForWidth=0 钉高守卫跳过）：与 ExperienceSection.reload_categories 同根因，显式 show
+            chip.show()
         new_chip = _NewSectionChip()
         new_chip.clicked.connect(self._on_add_section)
         self._chips_row.addWidget(new_chip)
+        new_chip.show()
         self._sec_head.set_desc("" if not self._sections else f"{len(self._sections)} 个 · 指导蒸馏关注点")
         # 显隐切换后布局项高度会滞留旧值（实测 empty_row 隐藏后仍占 480px），
         # invalidate 强制父链重算；notify 让外层滚动区同步收缩。
@@ -1970,9 +1997,11 @@ class MemorySection(_Section):
         if w <= 1:
             w = max(1, self._chips_host.sizeHint().width())
         rows_h = self._chips_row.heightForWidth(w)
-        if rows_h > 0 and rows_h != self._chips_host.height():
+        if rows_h != self._chips_host.height():
             # 不用 setFixedHeight：那会把高度锁死，后续宽度变化时 heightForWidth
             # 算出的新行高无法生效（一开始宽度为 0，被钉成单行后永远只显一行）。
+            # 守卫只判「与当前高度不等」：rows_h=0（分类清空）同样需要钉 0，
+            # 否则 min/max 滞留旧值撑出空白
             self._chips_host.setMinimumHeight(rows_h)
             self._chips_host.setMaximumHeight(rows_h)
             self._chips_host.updateGeometry()
@@ -2145,6 +2174,14 @@ class ExperienceSection(_Section):
             chip.clicked.connect(lambda c=cat: self.viewCategory.emit(c))
             chip.deleteRequested.connect(lambda c=cat: self.deleteCategoryRequested.emit(c))
             self._chips_row.addWidget(chip)
+            # 布局激活前新 chip 处于 hidden（WA_WState_Hidden）：布局 item 对 hidden
+            # widget 返回空 sizeHint → heightForWidth=0 → 钉高守卫跳过，容器 min/max
+            # 滞留旧值，外层滚动区留大片空白。show() 让 item 立即可算。
+            chip.show()
+        # 显隐切换/换卡后布局项 geometry 与父链 sizeHint 缓存滞留（同 MemorySection：
+        # 实测隐藏行滞留 480px 撑出空白），invalidate 强制重算
+        self._wrap_v.invalidate()
+        self._chips_row.invalidate()
         self._sync_chips_height()
 
     def _sync_chips_height(self) -> None:
@@ -2153,7 +2190,8 @@ class ExperienceSection(_Section):
         if w <= 1:
             w = max(1, self._chips_host.sizeHint().width())
         rows_h = self._chips_row.heightForWidth(w)
-        if rows_h > 0 and rows_h != self._chips_host.height():
+        if rows_h != self._chips_host.height():
+            # rows_h=0（分类清空）也要钉 0：只判不等，否则 min/max 滞留旧值撑出空白
             self._chips_host.setMinimumHeight(rows_h)
             self._chips_host.setMaximumHeight(rows_h)
             self._chips_host.updateGeometry()
@@ -2168,6 +2206,7 @@ class ExperienceSection(_Section):
 # 工具 schema，不影响可用性（未注入的可经 tool_search 搜索后照常调用）
 _TOOL_MODES = (
     ("full", "全量", "初始注入全部工具", "[FULL]"),
+    ("coding", "编码", "文件和终端直接调用，其余按需搜索", "[CODE]"),
     ("readonly", "只读", "初始只注入安全类工具", "[READ-ONLY]"),
     ("minimal", "极简", "bash+write+edit，其余不可用", "[MINIMAL]"),
     ("search", "仅搜索", "仅搜索+中转执行，其余搜索后调用", "[SEARCH]"),
@@ -2249,7 +2288,7 @@ class _ToolModeChip(QFrame):
 
 
 class ToolAccessSection(_Section):
-    """预置工具：三档 chips 卡快捷切换（控制初始注入的工具 schema，不影响可用性）。"""
+    """预置工具：档位卡快捷切换（控制初始注入的工具 schema，不影响可用性）。"""
 
     modeChangeRequested = Signal(str)
 

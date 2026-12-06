@@ -8,11 +8,15 @@
   V3 普通卡（无溢出）路径回归：外层照常动
 """
 
-import ctypes
 import sys
 import time
 
 sys.stdout.reconfigure(encoding="utf-8")
+
+if __package__:
+    from ._wheel_events import send_wheel
+else:
+    from _wheel_events import send_wheel
 
 from PySide6.QtCore import QEvent, QObject, Qt, QPoint
 from PySide6.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
@@ -20,29 +24,8 @@ from PySide6.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
 from app.core.infra.webengine_profile import init_shared_web_profile
 from app.widgets.card_viewers import CodeWebViewer
 
-app = QApplication([])
+app = QApplication(["probe", "-platform", "offscreen"])
 init_shared_web_profile()
-user32 = ctypes.windll.user32
-
-
-class MOUSEINPUT(ctypes.Structure):
-    _fields_ = [("dx", ctypes.c_long), ("dy", ctypes.c_long),
-                ("mouseData", ctypes.c_ulong), ("dwFlags", ctypes.c_ulong),
-                ("time", ctypes.c_ulong), ("dwExtraInfo", ctypes.c_void_p)]
-
-
-class INPUT(ctypes.Structure):
-    class _U(ctypes.Union):
-        _fields_ = [("mi", MOUSEINPUT), ("pad", ctypes.c_byte * 32)]
-    _anonymous_ = ("u",)
-    _fields_ = [("type", ctypes.c_ulong), ("u", _U)]
-
-
-def send_wheel(dy):
-    inputs = (INPUT * 1)()
-    inputs[0].type = 0
-    inputs[0].mi = MOUSEINPUT(0, 0, ctypes.c_ulong(dy & 0xFFFFFFFF), 0x0800, 0, None)
-    user32.SendInput(1, inputs, ctypes.sizeof(INPUT))
 
 
 class DummyHost:
@@ -87,7 +70,7 @@ def build(body_max_h, outer_content_lines=40):
     lay.addStretch(1)
     area.setWidgetResizable(True)
     area.setWidget(host_w)
-    area.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)  # 防被桌面其它窗口吃掉 SendInput 滚轮
+    area.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)  # 防被桌面其它窗口吃掉 Qt 滚轮事件 滚轮
     area.move(100, 100)
     area.show()
     area.activateWindow()
@@ -102,7 +85,7 @@ def run_case(tag, body_max_h, dys, cx=380, cy=420):
     fp = view.focusProxy()
     print(f"focusProxy={None if fp is None else fp.metaObject().className()} "
           f"filter_target={'已装' if view._wheel_filter_target is fp else view._wheel_filter_target}")
-    user32.SetCursorPos(ctypes.c_int(cx), ctypes.c_int(cy))
+
     pump(400)
     hit = QApplication.widgetAt(QPoint(cx, cy))
     print(f"widgetAt(鼠标点)={None if hit is None else hit.metaObject().className()} "
@@ -126,7 +109,7 @@ def run_case(tag, body_max_h, dys, cx=380, cy=420):
     for dy in dys:
         v0 = vbar.value()
         trace.clear()
-        send_wheel(dy)
+        send_wheel(view, dy)
         pump(300)
         m = vbar.value() != v0
         moved += m

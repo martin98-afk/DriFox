@@ -150,12 +150,12 @@ def test_tray_manager_cleanup_swallows_deleted_icon():
     icon = MagicMock()
     tm._tray_icon = icon
 
-    _orig_isdeleted = shiboken6.isValid
-    shiboken6.isValid = lambda obj: True
+    _orig_isdeleted = sip.isValid
+    sip.isValid = lambda obj: True
     try:
         tm.cleanup()
     finally:
-        shiboken6.isValid = _orig_isdeleted
+        sip.isValid = _orig_isdeleted
 
     icon.hide.assert_not_called()
     assert tm._tray_icon is None

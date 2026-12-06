@@ -85,7 +85,7 @@ def _measure(panel, pixmap, rounds: int = 7) -> float:
 
 
 def main() -> int:
-    app = QApplication.instance() or QApplication([])
+    app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
     panel = _panel.TimelinePanel()
     panel.resize(1600, panel.height())
     panel.show()

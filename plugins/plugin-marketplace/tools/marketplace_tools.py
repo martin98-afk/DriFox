@@ -143,36 +143,38 @@ def _resolve_local_name(name: str, inst) -> str:
 
 # ── 主线程投递（UI 卸载 / 组件重载） ─────────────────────
 
-def _run_on_main(fn, timeout: float = 15.0) -> bool:
-    try:
-        from app.core.services.plugin_host_service import run_on_main_thread
+def _unload_ui_on_main(name: str, *, timeout: float = 15.0) -> bool:
+    """在主线程卸载插件 UI，返回是否确认执行完成。
 
-        return bool(run_on_main_thread(fn, wait=True, timeout=timeout))
-    except Exception as e:  # 无 GUI（CLI）或主线程忙：记录后继续，删除仍有 relocate 兜底
-        logger.debug(f"[MarketplaceTool] 主线程投递失败: {e}")
+    返回 False = 投递失败或主线程等待超时（``run_on_main_thread`` 两种失败
+    同一个返回值）。调用方**必须**据此中止后续目录删除/替换：主线程仍持有
+    旧 UI 的 QWidget 与模块引用，先删目录会留下悬空对象。
+    """
+    try:
+        return bool(_ui_module("installer").plugin_control()["unload_ui"](name, timeout=timeout))
+    except Exception as e:
+        logger.debug(f"[MarketplaceTool] 卸载 UI 失败: {e}")
         return False
 
 
-def _unload_ui_on_main(name: str) -> bool:
-    """删除/移动/替换插件目录前，主线程卸载其 UI 组件（显示中卡片自动关闭）"""
+def _reload_plugin_on_main(
+    name: str, action: str, *, wait: bool = False, timeout: float = 25.0
+) -> bool:
+    """请求主线程重载插件组件。
 
-    def _do():
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-        UIPluginRegistry.get_instance().unload_plugin(name)
-
-    return _run_on_main(_do)
-
-
-def _reload_plugin_on_main(name: str, action: str) -> bool:
-    """启用后精准重载插件全部组件（UI/工具/命令），不触发全量重载"""
-
-    def _do():
-        from app.core.services.plugin_host_service import PluginHostService
-
-        PluginHostService.get_instance().reload_plugin_targeted(name, action=action)
-
-    return _run_on_main(_do, timeout=25.0)
+    默认 ``wait=False``：重载要跑全组件 import + 主题重载 + 快捷键重建，
+    实测可达十余秒；工具线程同步等待只会把主线程的慢变成工具调用的慢。
+    调用方需要「重载完成才继续」时才显式传 ``wait=True``。
+    """
+    try:
+        return bool(
+            _ui_module("installer").plugin_control()["reload"](
+                name, action=action, wait=wait, timeout=timeout
+            )
+        )
+    except Exception as e:
+        logger.debug(f"[MarketplaceTool] 重载插件失败: {e}")
+        return False
 
 
 # ── 状态与格式化 ────────────────────────────────────────
@@ -484,7 +486,17 @@ def _uninstall_impl(tool_ctx, **kwargs):
                     "需要停用请用 marketplace_set_enabled（enabled=false）"
                 ),
             )
-        ui_ok = _unload_ui_on_main(name)
+        if not _unload_ui_on_main(name):
+            # 主线程没确认卸载完（投递失败或等待超时）就删目录，会把仍被引用的
+            # 旧 UI 模块/QWidget 变成悬空对象（后续操作崩在 C++ 侧）。宁可中止。
+            return ToolResult(
+                False,
+                error=(
+                    f"{name} 的 UI 未能在主线程卸载完成（投递失败或 15s 超时），"
+                    "已中止删除插件目录。主线程可能正忙于其他任务，请稍后重试；"
+                    "也可让用户在插件市场手动卸载。"
+                ),
+            )
         ok = inst.uninstall(name)
     except Exception as e:
         logger.warning(f"[MarketplaceTool] 卸载 {name} 失败: {e}")
@@ -492,13 +504,11 @@ def _uninstall_impl(tool_ctx, **kwargs):
 
     if not ok:
         return ToolResult(False, error=f"卸载 {name} 失败：目录删除不完整，请重启后重试或让用户在插件市场处理")
-    extra = "" if ui_ok else "\n（UI 未能在主线程卸载，重启后完全生效）"
     return ToolResult(
         True,
         content=(
             f"已卸载 {name}。插件数据目录（plugin_data/{name}）保留未删（重装可复用）。"
             "该插件的工具/命令从下一轮请求起不再出现。"
-            f"{extra}"
         ),
     )
 
@@ -527,7 +537,15 @@ def _update_impl(tool_ctx, **kwargs):
             )
         # 启用中先卸载 UI；禁用中的插件目录在 plugins-disabled，UI 未加载
         if status in ("enabled", "builtin_enabled", "system"):
-            _unload_ui_on_main(name)
+            if not _unload_ui_on_main(name):
+                # 同卸载：旧 UI 仍被主线程引用时就替换目录，会留下悬空 QWidget
+                return ToolResult(
+                    False,
+                    error=(
+                        f"{name} 的 UI 未能在主线程卸载完成（投递失败或 15s 超时），"
+                        "已中止更新。请稍后重试，或让用户在插件市场手动更新。"
+                    ),
+                )
         started = time.time()
         ok = inst.update(meta)
     except Exception as e:
@@ -570,7 +588,18 @@ def _set_enabled_impl(tool_ctx, **kwargs):
             if status in ("disabled", "builtin_disabled"):
                 return ToolResult(True, content=f"{name} 已是禁用状态，未做改动")
             was_builtin = False
-            _unload_ui_on_main(name)
+            # 用户插件禁用要移动目录（installer.disable），必须先确认 UI 已在主线程
+            # 卸载，否则移动后旧 QWidget 悬空 —— 未确认就中止。内置插件只写配置、
+            # 不移动目录，UI 卸载失败只记日志不阻断（与改动前行为一致）。
+            ui_ok = bool(_unload_ui_on_main(name))
+            if status == "enabled" and not ui_ok:
+                return ToolResult(
+                    False,
+                    error=(
+                        f"{name} 的 UI 未能在主线程卸载完成（投递失败或 15s 超时），"
+                        "已中止禁用。请稍后重试，或让用户在插件市场手动禁用。"
+                    ),
+                )
             ok = inst.disable(name)
     except Exception as e:
         logger.warning(f"[MarketplaceTool] 启停 {name} 失败: {e}")

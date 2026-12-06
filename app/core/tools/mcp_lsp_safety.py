@@ -3,11 +3,12 @@
 
 三态状态机：
 - proceed：放行（系统插件源 / 非内置但已在确认白名单）
-- need_confirm：非内置源首次启动，等待用户确认（确认前不启动）
-- denied：shell 元字符命中拒启（warning + 原因），或用户本次会话已拒绝
+- need_confirm：非内置源尚未确认，等待用户确认（确认前不启动）
+- denied：shell 元字符命中拒启（warning + 原因）
 
 确认记录存 Settings.confirmed_plugin_servers（["mcp:<plugin>:<server>", ...]）；
-用户点拒绝（confirm_plugin_server(allow=False)）→ 会话禁用集合，不写 Settings。
+用户点「本次拒绝」（confirm_plugin_server(allow=False)）只结束当前连接尝试，
+下一次用户主动重试仍会重新询问。永久放行才写入 Settings。
 
 来源判定：source 路径解析后位于系统插件根（项目 plugins/）下即内置；
 未知来源 / 特殊标识（claude_desktop / cursor 等外部导入）按非内置处理。
@@ -23,7 +24,7 @@ from loguru import logger
 # args/command 任一元素命中即拒启（正经 server args 不需要 shell 元字符）
 _SHELL_METACHAR_RE = re.compile(r"[;&|`]|\$\(")
 
-# 会话级拒绝（用户点拒绝后本会话内不再提示/启动，不落盘）
+# MCP 用于抑制后台补连；LSP 维持会话内拒绝。
 _SESSION_DENIED: set = set()
 
 # 会话级待确认（need_confirm 后置位：自动补连路径跳过该服务器，
@@ -67,6 +68,25 @@ def is_builtin_source(source) -> bool:
         return Path(source).resolve().is_relative_to(_SYSTEM_PLUGIN_ROOT)
     except (OSError, ValueError):
         return False
+
+def derive_gate_key(kind: str, server: str, config: dict) -> str:
+    """按服务器配置推导门禁 key（与 _lifespan_stdio 的调用口径逐项对齐）。
+
+    供没有 UI 侧推导逻辑的调用方使用：MCPClientManager 的自动开启路径在
+    need_confirm 时用同一 key 写白名单，否则指纹错位会让「允许」写了也白写。
+
+    config 须先按实际启动口径展开 ${PLUGIN_ROOT} 并做 python3→python 回落，
+    否则与 conn.config 的指纹不一致。
+    """
+    from app.tools.mcp_tools import _resolve_plugin_paths, _resolve_stdio_command
+
+    cfg = _resolve_plugin_paths(dict(config or {}))
+    command = cfg.get("command", "") or ""
+    args = list(cfg.get("args") or [])
+    if cfg.get("type", "stdio") == "stdio":
+        command, args = _resolve_stdio_command(command, args)
+    source = cfg.get("_source", "")
+    return server_key(kind, plugin_from_source(source), server, config_hash(command, [command] + args))
 
 
 def gate_server_launch(
@@ -130,11 +150,11 @@ def gate_server_launch(
                 f"[{tag}] plugin={plugin or '?'} server={server} 旧格式确认已迁移绑定 command+args 指纹"
             )
             return "proceed"
-        if legacy_key in _SESSION_DENIED or key in _SESSION_DENIED:
-            logger.warning(
-                f"[{tag}] plugin={plugin or '?'} server={server} 本次会话已被用户拒绝，跳过启动"
-            )
+        if kind == "lsp" and (key in _SESSION_DENIED or legacy_key in _SESSION_DENIED):
             return "denied"
+        if kind == "mcp":
+            _SESSION_DENIED.discard(key)
+            _SESSION_DENIED.discard(legacy_key)
         logger.warning(
             f"[{tag}] plugin={plugin or '?'} server={server} 非内置源首次启动，需用户确认 "
             f"(source={source}; command={command!r}; args=[{summary}]；确认后绑定配置指纹)"
@@ -189,9 +209,23 @@ def is_session_denied(key: str) -> bool:
     return key in _SESSION_DENIED
 
 
+def clear_pending_confirm(key: str) -> None:
+    """结束当前指纹对应的待确认状态，同时清理旧接口使用的别名。"""
+    _PENDING_CONFIRM.discard(key)
+    identity, separator, suffix = key.rpartition(":")
+    if separator and re.fullmatch("[0-9a-f]{8}", suffix):
+        _PENDING_CONFIRM.discard(identity)
+
+
 def confirm_by_key(key: str, allow: bool = True) -> None:
-    """按 key 提交确认结果：allow=True 写永久白名单；False 会话禁用（不落盘）。均清除待确认标记。"""
+    """提交一次确认结果。
+
+    allow=True 写入绑定启动配置指纹的永久白名单。
+    allow=False 只记录本次拒绝，下一次用户重试仍会重新询问。
+    两种结果都清除旧 key 与新 key 的待确认别名，避免残留状态卡住 UI。
+    """
     if allow:
+        _SESSION_DENIED.discard(key)
         try:
             from app.utils.config import Settings
 
@@ -204,7 +238,7 @@ def confirm_by_key(key: str, allow: bool = True) -> None:
             logger.warning(f"[mcp_lsp_safety] 写入确认记录失败: {e}")
     else:
         _SESSION_DENIED.add(key)
-    _PENDING_CONFIRM.discard(key)
+    clear_pending_confirm(key)
 
 
 def confirm_plugin_server(kind: str, plugin: str, server: str, allow: bool = True) -> None:

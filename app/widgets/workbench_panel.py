@@ -11,11 +11,10 @@
 page_id 语义，全部页由插件通过
 ``UIPluginRegistry.register_workbench_tab(plugin_name, page_id, label, widget_class, metadata=...)``
 注册：
-- ``page_id="worktree-manager"``  → ``plugins/worktree-manager/ui/worktree_page.py``（order_hint=0，默认落点）
-- ``page_id="artifacts-manager"`` → ``plugins/artifacts-manager/ui/artifacts_page.py``（order_hint=10）
-- ``page_id="history-manager"``   → ``plugins/history-manager/ui/history_page.py``（order_hint=20）
+- ``page_id="file-tree"``           → ``plugins/file-tree/ui/cards.py``（order_hint=15，default_landing）
+- ``page_id="history-manager"``  → 已迁浮动卡，不再注册工作台页
 页序 = ``(metadata["order_hint"], 注册序)``；默认落点页 = ``metadata["default_landing"]``
-标记页，缺省为顺序第一页；一个页都没注册时显示空态页。页签一律按 **tab_id**
+标记页，缺省为顺序第一页（仅首次挂载页集合时生效一次，之后保留用户当前页）一个页都没注册时显示空态页。页签一律按 **tab_id**
 定位（``set_current_tab_by_id`` / ``current_tab_id``），宿主不得假设 index。
 
 数据由页面**自拉**：面板只提供无参 ``refresh_current_page_data()``（切页 /
@@ -23,7 +22,7 @@ refresh_workbench 时调用），页面自行实现可选协议 ``refresh_data()
 ``context`` / 活跃窗口取数 —— 面板不承载任何页面专属逻辑、不持有 backend 引用。
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QCursor
@@ -49,14 +48,12 @@ PANEL_WIDTH_MAX = 820  # 拖拽最大宽
 
 
 # 注：_EmptyHint 已迁移到 app.widgets._workbench_helpers 共享模块，
-# 被本模块与 plugins/artifacts-manager/ui/artifacts_page.py 共用。
+# 被本模块与各插件工作台页共用。
 
 
 class _PagePlaceholder(QWidget):
     """页签占位页：插件页未注册 / 已卸载时的兜底内容
 
-    产物页（page_id="artifacts-manager"）已完全插件化——面板不再内置实现，
-    由 plugins/artifacts-manager/ui/artifacts_page.py 的 SystemArtifactsPage 提供。
     插件未加载时显示本占位，避免出现空白页。
     """
 
@@ -66,12 +63,6 @@ class _PagePlaceholder(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         self._hint = _EmptyHint(text, self)
         layout.addWidget(self._hint)
-
-    def set_operations(self, operations) -> None:
-        """宿主数据入口的空实现（插件版会覆盖；占位页无数据可渲染）"""
-
-    def set_diff_all_callback(self, callback) -> None:
-        """差异回调注入的空实现（占位页无差异入口）"""
 
     def refresh_style(self) -> None:
         self._hint.refresh_style()
@@ -107,8 +98,6 @@ class WorkbenchPanel(QWidget):
     # 本页面板内任一页请求「切换工作目录」（页面自带 workingDirChanged 信号时由
     # 面板通用转发，见 _wire_page_signals）→ 宿主转发给活跃窗口
     workingDirChanged = Signal(str)
-    # 差异请求：file_paths 为 None 表示「查看所有产物差异」
-    diff_requested = Signal(object)  # Optional[List[str]]
     # 卡片 tab × 关闭钮点击（registry 连接本信号，同步清理卡片归属状态并摘 tab）
     card_tab_close_requested = Signal(str)  # card_id
     # 当前页签变化（含程序化切换）：宿主用于按对话窗口独立记忆页签
@@ -128,9 +117,12 @@ class WorkbenchPanel(QWidget):
         # ★ 面板不认任何 page_id 语义、不保留槽位：worktree / artifacts / history
         #   与其它插件页一视同仁，顺序由 metadata["order_hint"] 决定。
         self._page_order: List[str] = []
+        # 动态卡片 tab（right 容器 UI 插件卡片，见 open_card_tab）
+        # {card_id: {"label": str, "widget": QWidget}}；widget 生命周期归 registry 管
+        self._card_tabs: Dict[str, Dict[str, Any]] = {}
         self._default_page_id: Optional[str] = None
         # 空态页（未注册任何插件页时占位，无对应页签）
-        self._empty_page: QWidget = _PagePlaceholder(parent=None)
+        self._empty_page = _PagePlaceholder(parent=None)
         # 宿主窗口缓存（见 _host_window：hover 预览期间 window() 会取到浮层）
         self._host_window_ref: Optional[QWidget] = None
         # 页签记忆：None = 面板尚未打开过（首次打开默认第一个页签，之后恢复上次关闭时页签）
@@ -142,7 +134,8 @@ class WorkbenchPanel(QWidget):
         self._logical_index: int = -1
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 8, 8, 8)
+        # 插件页内容贴边（无缝填充）：边距只留给顶部页签条自身
+        root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(6)
 
         # ── 顶部：页签条（右对齐 + 自动换行）──
@@ -152,7 +145,9 @@ class WorkbenchPanel(QWidget):
         tab_bar_host.setObjectName("workbenchTabBarHost")
         tab_bar_host.setStyleSheet("background: transparent;")
         # FlowLayout：tab 多时自动折行；AlignRight 整体右对齐（每行独立计算）
-        self._tab_bar_layout = FlowLayout(tab_bar_host, spacing=2, alignment=Qt.AlignRight, margins=0)
+        self._tab_bar_layout = FlowLayout(
+            tab_bar_host, spacing=2, alignment=Qt.AlignRight, margins=(10, 8, 8, 0)
+        )
         root.addWidget(tab_bar_host)
         # 页签滑动指示器：与标题栏顶栏 tab 同款（先于任何按钮创建，天然垫在底层）
         self._indicator_ctl = TabIndicatorController(
@@ -191,6 +186,12 @@ class WorkbenchPanel(QWidget):
 
         # 内容栈：索引 = _page_order 顺序（全部由插件注册），卡片 tab 追加在后
         self._stack = QStackedWidget(self._bottom)
+        # 内容页最小宽不向宿主演播（见 _ContentStack 同类处理）：
+        # QStackedWidget 的 minimumSizeHint 取**所有页**最大值，单个内容宽的插件页
+        # （如团队任务板按钮行 minHint=624）会把工作台窗格下限整体顶大，
+        # 拖窄中间对话区时被它卡住，且与当前显示哪一页无关。
+        # Ignored 让布局最小宽回到 0，页面内容由自身滚动/裁剪吸收。
+        self._stack.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._bottom_layout.addWidget(self._stack, 1)
         # 页签切换滑动（长条模型两段式，与标题栏顶栏 tab 同款体验）
         self._slide = SlideTabAnimator(self._stack, self._bottom_layout, self)
@@ -206,9 +207,6 @@ class WorkbenchPanel(QWidget):
         self._page_owner: Dict[str, str] = {}
         self._plugin_infos: Dict[str, Any] = {}
         self._plugin_sig: Optional[tuple] = None
-        # 动态卡片 tab（right 容器 UI 插件卡片，见 open_card_tab）
-        # {card_id: {"label": str, "widget": QWidget}}；widget 生命周期归 registry 管
-        self._card_tabs: Dict[str, Dict[str, Any]] = {}
 
         self._rebuild_tab_bar()
         # 初始默认选中第一个页签（非「默认工作树」特判；当前首个页签恰为工作树）
@@ -250,19 +248,11 @@ class WorkbenchPanel(QWidget):
     def is_panel_visible(self) -> bool:
         return self.isVisible()
 
-    # ── 差异信号（产物页 → 宿主） ──
-
-    def _emit_diff(self, file_paths: Optional[List[str]] = None) -> None:
-        """产物页差异按钮回调：转发 file_paths 到宿主的 diff_requested 信号
-
-        None 表示「查看所有产物差异」（由宿主从当前 ops 重新计算）。
-        """
-        self.diff_requested.emit(file_paths)
-
     # ── 动态卡片 tab（right 容器 UI 插件卡片） ──
 
     def open_card_tab(
-        self, card_id: str, label: str, widget: QWidget, *, activate: bool = True
+        self, card_id: str, label: str, widget: QWidget, *,
+        activate: bool = True, on_close: Optional[Callable[[], None]] = None
     ) -> None:
         """打开/激活一张卡片 tab（已存在则仅激活；同 id 换新实例则替换页内容）
 
@@ -271,6 +261,7 @@ class WorkbenchPanel(QWidget):
         本面板只负责挂载/摘除（摘除不销毁，重复打开零重建）。
 
         Args:
+            on_close: 临时页可提供自己的关闭回调；插件卡默认通知 registry。
             activate: True（默认）= 挂载并激活为当前页，且走用户路径写入
                 per-window 页签记忆（用户主动打开卡片 = 切页，切走再切回应
                 停留在此）。False = 仅挂载/重建页签条，不改变当前页签也不
@@ -295,6 +286,8 @@ class WorkbenchPanel(QWidget):
         else:
             self._card_tabs[card_id] = {"label": label, "widget": widget}
             self._stack.addWidget(widget)
+            self._sync_empty_page()
+        self._card_tabs[card_id]["on_close"] = on_close
         self._rebuild_tab_bar()
         if not activate:
             return
@@ -339,11 +332,19 @@ class WorkbenchPanel(QWidget):
             except RuntimeError:
                 # wrapper 已被并发析构：Qt 侧条目自清，只走下方簿记收尾
                 pass
+        self._sync_empty_page()
         self._rebuild_tab_bar()
         # 当前页被移除时 QStackedWidget 已自动切到邻近页，这里同步按钮高亮；
-        # 极端情况（空栈）回落产物页
+        # 极端情况（空栈）回落第一页
         self.set_current_tab(max(0, self._stack.currentIndex()))
         return True
+
+    def _on_card_tab_close(self, card_id: str) -> None:
+        callback = self._card_tabs.get(card_id, {}).get("on_close")
+        if callback is None:
+            self.card_tab_close_requested.emit(card_id)
+        else:
+            callback()
 
     def has_card_tab(self, card_id: str) -> bool:
         return card_id in self._card_tabs
@@ -404,7 +405,7 @@ class WorkbenchPanel(QWidget):
             btn = CustomTabButton(tab_id, label, self, closable=closable, indicator_managed=True)
             btn.clicked.connect(self._on_tab_clicked)
             if closable:
-                btn.close_clicked.connect(self.card_tab_close_requested.emit)
+                btn.close_clicked.connect(self._on_card_tab_close)
             self._tab_bar_layout.addWidget(btn)
             self._tab_buttons.append(btn)
             self._tab_ids.append(tab_id)
@@ -567,20 +568,11 @@ class WorkbenchPanel(QWidget):
         #   宿主 refresh_workbench 时驱动；单窗口场景用户不开工作台就
         #   不会触发。面板 show 时补检一次，检出坏页即定向重建。
         try:
-            broken = [w for w in self._plugin_widgets.values() if self._page_context_incomplete(w)]
-            if not broken:
-                return
-            try:
-                probe_ctx = self._host_window()._build_ui_context()
-            except Exception:
-                probe_ctx = {}
-            if (probe_ctx or {}).get("backend"):
-                for widget in broken:
-                    try:
-                        if hasattr(widget, "set_context"):
-                            widget.set_context(dict(probe_ctx))
-                    except RuntimeError:
-                        continue  # C++ 对象已销毁
+            for page_id, widget in self._plugin_widgets.items():
+                if self._page_context_incomplete(widget) and hasattr(widget, "set_context"):
+                    context = self._build_page_context(self._page_owner.get(page_id, ""))
+                    if context.get("backend"):
+                        widget.set_context(context)
         except Exception:
             pass
 
@@ -671,14 +663,21 @@ class WorkbenchPanel(QWidget):
         #   检出这种坏页时，即便 (page_id,label) 签名未变也强制重建；仅在
         #   「宿主此刻确实能提供 backend」时触发，避免无 backend 的测试/降级
         #   环境下反复销毁重建。
-        context_broken = False
+        # ★ 只重建**确实残缺**的页（与 force_plugin 的精准重建同口径）：旧实现
+        #   一旦命中就销毁全部插件页，会连带吃掉别的页刚收到的外部投递内容
+        #   （如文件树页刚渲染的预览），表现为「首击只开树、再点一次才预览」。
+        broken_pages: List[str] = []
         if not force and self._plugin_widgets:
-            if any(self._page_context_incomplete(w) for w in self._plugin_widgets.values()):
+            broken_pages = [
+                pid for pid, w in self._plugin_widgets.items() if self._page_context_incomplete(w)
+            ]
+            if broken_pages:
                 try:
                     probe_ctx = self._host_window()._build_ui_context()
                 except Exception:
                     probe_ctx = {}
-                context_broken = bool((probe_ctx or {}).get("backend"))
+                if not (probe_ctx or {}).get("backend"):
+                    broken_pages = []  # 宿主此刻也拿不出 backend：重建无意义
 
         if force_plugin:
             # 定向重建：销毁归属该插件的全部页（含已从注册表注销的页）。
@@ -690,9 +689,13 @@ class WorkbenchPanel(QWidget):
                 self._plugin_sig = None
                 for page_id in targets:
                     self._destroy_plugin_page(page_id)
-        if force or context_broken:
+        if force:
             self._plugin_sig = None
             for page_id in list(self._plugin_widgets.keys()):
+                self._destroy_plugin_page(page_id)
+        elif broken_pages:
+            self._plugin_sig = None
+            for page_id in broken_pages:
                 self._destroy_plugin_page(page_id)
         elif sig == self._plugin_sig and set(order) == set(self._plugin_widgets.keys()):
             # 页集合与 (page_id,label) 签名均未变：只补一次页签条 reconcile
@@ -737,10 +740,25 @@ class WorkbenchPanel(QWidget):
         """默认落点页 id（工作台首次打开 / 无页签记忆时使用）"""
         return getattr(self, "_default_page_id", None)
 
+    def apply_default_landing(self) -> bool:
+        """切到默认落点页（幂等；未注册页/无此页时返回 False）
+
+        宿主在「当前对话窗口没有页签记忆」时调用：初次打开工作台应落插件声明的
+        默认页，而不是依赖 ``_stack.currentIndex()``——插件分批注册与 reconcile
+        重排会让当前索引漂移，曾导致首次打开落到非预期页。
+
+        ★ user=False：不发射 current_tab_changed、不写 per-window 记忆，
+          用户主动切页后才锁定其选择。
+        """
+        pid = self._default_page_id
+        if pid is None:
+            return False
+        return self.set_current_tab_by_id(pid)
+
     def _sync_empty_page(self) -> None:
         """页集合为空时挂上空态页（无页签），非空时移除"""
         empty = self._empty_page
-        has_pages = bool(self._page_order)
+        has_pages = bool(self._page_order or self._card_tabs)
         if not has_pages:
             if self._stack.indexOf(empty) < 0:
                 self._stack.addWidget(empty)
@@ -784,7 +802,7 @@ class WorkbenchPanel(QWidget):
         ★ 不能用裸 window()：hover 悬浮预览期间工作台 frame 会被 setParent
         到 HoverPreviewOverlay（Qt.Tool 顶层 owned 窗口），此时 panel.window()
         返回的是**浮层**而不是主窗口。浮层没有 _build_ui_context → 插件页拿到
-        的 context 只剩 diff_requested_callback（backend 缺失 → 工作树页空列表、
+        的 context 只剩最小宿主快照（backend 缺失 → 工作树页空列表、
         添加/删除/切换全部静默失效）。因此这里按"能构建 UI context 的顶层窗口"
         解析：先看缓存宿主，再按 window() → 全部顶层窗口的顺序找第一个具备
         _build_ui_context 的窗口。
@@ -866,23 +884,27 @@ class WorkbenchPanel(QWidget):
             window_id=payload.get("window_id", ""),
         )
 
-    def _make_page_widget(self, info: Any) -> Optional[QWidget]:
-        """构建插件页 widget（构造 parent + context，兼容无 context 的老签名）"""
-        context: Dict[str, Any] = {}
-        parent_win = None
+    def _build_page_context(self, plugin_name: str = "") -> Dict[str, Any]:
+        """页面创建、补注和后续操作都从当前宿主取得该插件的上下文。"""
+        from app.plugins.registries.ui_plugin_registry import callback_context
+
+        def current_context() -> Dict[str, Any]:
+            win = self._host_window()
+            if win is None or not hasattr(win, "_build_ui_context"):
+                return {}
+            context = win._build_ui_context()
+            # 顶层工作台委托当前聊天页提供上下文，能力池也须绑定该页的窗口。
+            owner = context.get("main_widget") or win
+            return callback_context(plugin_name, owner, context) if plugin_name else context
+
         try:
-            parent_win = self._host_window()
-            if parent_win is not None and hasattr(parent_win, "_build_ui_context"):
-                context = parent_win._build_ui_context()
+            context = current_context()
         except Exception:
             context = {}
-        # 差异回调注入 context，供插件版产物页触发
-        context.setdefault("diff_requested_callback", self._emit_diff)
-        # 插件页拉取最新宿主上下文的入口：工作台页的 context 是构造时快照，
-        # 项目切换后 project_root 会过期（文件树页曾因此显示旧项目目录）。
-        # 老页面不读该键，行为完全不变。
-        if parent_win is not None and hasattr(parent_win, "_build_ui_context"):
-            context["context_provider"] = lambda _w=parent_win: _w._build_ui_context()
+        return {**context, "context_provider": current_context}
+
+    def _make_page_widget(self, info: Any) -> Optional[QWidget]:
+        context = self._build_page_context(getattr(info, "plugin_name", ""))
         try:
             widget = info.widget_class(parent=self._stack, context=context)
         except TypeError:
@@ -900,14 +922,9 @@ class WorkbenchPanel(QWidget):
         # 挂载点补刷：页面构造可能早于主题应用（启动期插件加载先于 Colors 就绪），
         # 构造期固化的 QSS 是旧主题色；此后无人再通知它。
         # 刷完记纪元，切页补刷时不会对同一页白刷第二遍。
-        if hasattr(widget, "refresh_style"):
-            widget.refresh_style()
-        try:
-            from app.utils.theme_style import stamp_theme_epoch
+        from app.utils.theme_style import ensure_theme_fresh
 
-            stamp_theme_epoch(widget)
-        except Exception:
-            pass
+        ensure_theme_fresh(widget)
         # 通用信号接线（页面若定义 workingDirChanged 则转发为面板同名信号）
         self._wire_page_signals(widget)
 
@@ -936,7 +953,7 @@ class WorkbenchPanel(QWidget):
 
         ★ 切页后统一触发当前页 ``refresh_data()``（通用自拉，见
         ``refresh_current_page_data``）：宿主不识别页面语义，页面自己决定
-        要不要重建（如产物页按数据签名跳过、历史页按子页签分流）。
+        要不要重建（如历史页按数据签名跳过、按子页签分流）。
 
         ★ 「当前页」以 ``_logical_index`` 为准，不看 ``_stack.currentIndex()``：
         滑动段1 阶段 stack 仍是旧页，读实际页会误判 changed、把胶囊目标钉回。
@@ -955,6 +972,7 @@ class WorkbenchPanel(QWidget):
         if direction != 0:
             switched = self._slide.switch(index, direction, on_switched=self.refresh_current_page_data)
         if not switched:
+            self._slide.finish_now()
             self._stack.setCurrentIndex(index)
         # 逻辑选中先于高亮/胶囊写入：两者都读它，且滑动段1 stack 仍是旧页
         self._logical_index = index
@@ -992,50 +1010,48 @@ class WorkbenchPanel(QWidget):
         """
         return self._tab_id_at(self.current_tab())
 
+    def get_plugin_page(self, page_id: str) -> Optional[QWidget]:
+        """按 page_id 取已挂载的插件页实例（未挂载 / 已销毁返回 None）
+
+        供宿主与其它插件定向投递（如把某文件交给文件树页预览）：调用前须
+        保证页已 reconcile（``refresh_workbench`` 或 ``sync_plugin_pages``），
+        否则页尚未构建。外部不要直接摸 ``_plugin_widgets``。
+        """
+        widget = self._plugin_widgets.get(page_id)
+        if widget is None:
+            return None
+        try:
+            import shiboken6 as sip
+
+            if not sip.isValid(widget):
+                return None
+        except Exception:
+            pass
+        return widget
+
     # ── 主题 ──
 
     def refresh_style(self) -> None:
         Colors.refresh()
         # 嵌入式：背景透明（由外层 #workbenchFrame 圆角矩形容器提供背景）
         self.setStyleSheet("QWidget#workbenchPanel { background: transparent; border: none; }")
+        self._empty_page.refresh_style()
         for btn in self._tab_buttons:
             btn.refresh_style()
-        # 插件页签 / 卡片 tab（right 容器 UI 插件卡片）：外部不广播主题事件，
-        # 面板统一分发；无 refresh_style 的插件页跳过。
-        # 分发后追加 replay_theme_qss 兜底：重放页面上登记过的 QSS 工厂，
-        # 覆盖渲染期动态创建、refresh_style 未枚举到的控件（空态标签/分页按钮等）。
-        #
-        # [PERF] 可见性分流：只有当前页付整棵子树 repolish，隐藏页仅置脏
-        # （QStackedWidget 非当前页 isVisible() 为 False，判据可靠）。隐藏页
-        # 在 set_current_tab 切到时由 ensure_theme_fresh 补刷，正确性由外观
-        # 纪元比对保证——不再需要「全量刷」来兕住隐藏页不自愈的问题。
-        from app.utils.theme_style import ensure_theme_fresh, mark_theme_dirty
+        from app.utils.theme_style import refresh_page_theme
 
         for widget in self._plugin_widgets.values():
-            try:
-                if widget.isVisible():
-                    ensure_theme_fresh(widget)
-                else:
-                    mark_theme_dirty(widget)
-            except RuntimeError:
-                continue  # C++ 对象已销毁
+            refresh_page_theme(widget)
         for entry in self._card_tabs.values():
             widget = entry.get("widget")
-            if widget is None:
-                continue
-            try:
-                if widget.isVisible():
-                    ensure_theme_fresh(widget)
-                else:
-                    mark_theme_dirty(widget)
-            except RuntimeError:
-                continue
+            if widget is not None:
+                refresh_page_theme(widget)
 
     def refresh_theme(self) -> None:
         """ThemeManager 协议入口（dispatch_refresh 只认 refresh_theme）
 
         ★ 此前只实现 refresh_style：register_refresh_target 注册了本面板，
         但 dispatch 的 hasattr(widget, "refresh_theme") 探测落空 → 静默跳过，
-        主题切换时整面板（含工作树/产物插件页）都不刷新。
+        主题切换时整面板（含工作树/文件树插件页）都不刷新。
         """
         self.refresh_style()

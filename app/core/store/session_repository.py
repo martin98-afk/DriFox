@@ -5,9 +5,11 @@
 从 SessionStore 中提取的会话 CRUD 逻辑。
 """
 
+import hashlib
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
-from threading import RLock
+from threading import RLock, Thread
 from typing import Any, Dict, List, Optional, Tuple
 
 from loguru import logger
@@ -27,6 +29,7 @@ OFFLOAD_FIELDS = ("reasoning_content", "arguments", "diff")
 # 保活窗：尾部 N 条消息不剥离（活跃轮次参与 API 请求，DeepSeek thinking
 # 连续推理依赖最近上下文的 reasoning_content）。
 KEEP_RECENT_ROUNDS = 3
+_EXTRAS_BASELINE_SESSIONS = 32
 # 剥离哨兵：轻量消息携带的绝对索引（int）。渲染/轨迹懒读据此定位 extras 行；
 # 老消息与保活窗内消息无哨兵 → 字段本就在消息里，无需查表。
 OFFLOAD_IDX_FIELD = "_x_idx"
@@ -59,6 +62,262 @@ def merge_extras_into(messages: List[Any], extras: Dict[int, Dict[str, Any]]) ->
 # ── vision base64 落盘（方案 1，T1d 底稿）──
 
 
+# 嵌套结构递归哈希的预算：防止深/大结构把指纹成本跑到 str() 之上
+_FP_MAX_DEPTH = 6
+_FP_MAX_NODES = 2000
+_FP_CHUNK = 2048
+# 降级摘要采样窗口（字节）：短于 3×窗口时直接整串哈希（零碰撞）；更长时
+# 取头/中/尾各一窗。按 UTF-8 字节切片：1024 字节 ≈ 341 个中文汉字或
+# 256 emoji，与旧实现的 `str(val)[:1024]` **字符**口径不等价（实际窗口更小）。
+# 三窗合计 3KB，成本可忽略；只看头部会让「同长度、前 1KB 相同」的差异漏判。
+_FP_TRUNC_SAMPLE = 1024
+# 小消息快速路径阈值（粗估字节）：低于此值直接走 `hash(str(msg))`。
+# 分片递归只在「大到 str() 明显吃亏」时才划算 —— 实测拐点约 32KB：
+#   8KB 的 content list：str() 2.2ms vs 分片 4.6ms（分片更慢）
+#   1MB tool_result：   str() 70ms   vs 分片 1.6ms（分片快 44x）
+# 取 32KB：覆盖绝大多数普通消息与中等流式内容，只对真正的大消息启用分片。
+_FP_FAST_PATH_BYTES = 32768
+
+
+def _fp_has_long_child(container: Any, depth: int = 3) -> bool:
+    """容器内是否含超阈值的长 str/bytes（递归 depth 层，成本仍很低）。
+
+    只下探一层会漏掉 `{role, content:短, tool_result:{payload:{data:500KB}}}`
+    这类常见嵌套：它会误走 small 路径（实测 1.58ms vs 分片 0.02ms，差 79x）。
+    下探 3 层能覆盖 tool_result / message / block 三级嵌套的惯用结构，且因为
+    每层元素数通常很少，总成本仍在微秒级。
+    """
+    if depth <= 0:
+        return False
+    values = container.values() if isinstance(container, dict) else container
+    try:
+        for item in values:
+            if isinstance(item, (str, bytes, bytearray)):
+                if len(item) >= _FP_FAST_PATH_BYTES:
+                    return True
+            elif isinstance(item, (dict, list, tuple)):
+                if _fp_has_long_child(item, depth - 1):
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def _fp_needs_chunking(msg: dict) -> bool:
+    """快速判定是否需要分片指纹（浅层扫描，成本 ~1μs）。
+
+    分片只在「内容总量大到 str() 明显吃亏」时才划算。判据按**浅层累加长度**：
+    - str/bytes 字段累加其长度
+    - 容器字段累加其直接元素的 str/bytes 长度（只下探一层）
+
+    累加超过 `_FP_FAST_PATH_BYTES` 即走分片。普通消息累加只有几百字节 →
+    走 `str()` 快速路径，与原实现同速；`{content:短, tool_result:{data:500KB}}`
+    浅层就能累出 500KB → 走分片拿 20~50x 收益。
+
+    实现上优先走「单字段快判」（含 3 层下探），避免普通消息为累加付出完整遍历。
+    """
+    for v in msg.values():
+        if isinstance(v, (str, bytes, bytearray)):
+            if len(v) >= _FP_FAST_PATH_BYTES:
+                return True
+        elif isinstance(v, (list, tuple, dict)):
+            if len(v) >= 128:  # 元素多到一定程度，str() 开销就值得改用分片
+                return True
+            if _fp_has_long_child(v):
+                return True
+    # 单字段都不够大：累加浅层长度，覆盖「多个中等字段凑成大内容」
+    total = 0
+    for v in msg.values():
+        if isinstance(v, (str, bytes, bytearray)):
+            total += len(v)
+        elif isinstance(v, dict):
+            for inner in v.values():
+                total += len(inner) if isinstance(inner, (str, bytes, bytearray)) else 16
+        elif isinstance(v, (list, tuple)):
+            for item in v:
+                if isinstance(item, (str, bytes, bytearray)):
+                    total += len(item)
+                elif isinstance(item, dict):
+                    for inner in item.values():
+                        total += len(inner) if isinstance(inner, (str, bytes, bytearray)) else 16
+                else:
+                    total += 16
+        else:
+            total += 16
+        if total >= _FP_FAST_PATH_BYTES:
+            return True
+    return False
+
+
+def _fp_hash_value(val: Any, depth: int, budget: list) -> Any:
+    """把任意值折叠成内容敏感的哈希片段（递归，带深度与节点预算）。
+
+    **必须内容敏感**：末条 content / tool_calls 常为 list[dict]，流式增长发生在
+    中间元素的文本上。只取 `(n, head_type, tail_type)` 会漏判这类变化 → 跳过
+    保存 → 崩溃窗口丢流式中间态。
+
+    预算耗尽后降级为**内容敏感**的摘要 `(len, hash(str(val)[:1024]))`：
+    只取长度的话，同长度的不同内容会得到相同指纹 = 漏判（review 实测
+    `DEPTH_TRUNC_SAME` / `NODES_TRUNC_SAME` 均为 True）。降级只发生在前
+    1024 字符也相同且长度相同时，真实消息几乎不会触发。
+
+    边界（非绝对保证）：正常结构下内容变化都能被指纹捕捉。降级摘要对 3KB
+    以内的值整串哈希（零碰撞）；更长的值取长度 + 头/中/尾各 1KB 哈希，只有
+    三窗与长度都相同、变化恰好落在采样间隙时才可能漏判（概率极低，非零）。
+    设计取向是「宁可多写一次」，碰撞发生时仍会少写一次。
+    """
+    budget[0] -= 1
+    if budget[0] <= 0 or depth > _FP_MAX_DEPTH:
+        try:
+            if isinstance(val, (str, bytes, bytearray, memoryview)):
+                if isinstance(val, str):
+                    b = val.encode("utf-8", "replace")
+                elif isinstance(val, memoryview):
+                    b = val.tobytes()
+                else:
+                    b = bytes(val)
+            else:
+                b = str(val).encode("utf-8", "replace")
+            n = len(b)
+            if n <= 3 * _FP_TRUNC_SAMPLE:
+                # 短结构整串哈希：与长度的双元组零碰撞，成本同旧实现同量级
+                return ("~trunc", n, hashlib.blake2b(b, digest_size=16).hexdigest())
+            mid = n // 2
+            half = _FP_TRUNC_SAMPLE // 2
+            return (
+                "~trunc",
+                n,
+                hashlib.blake2b(b[:_FP_TRUNC_SAMPLE], digest_size=16).hexdigest(),
+                hashlib.blake2b(b[mid - half : mid + half], digest_size=16).hexdigest(),
+                hashlib.blake2b(b[-_FP_TRUNC_SAMPLE:], digest_size=16).hexdigest(),
+            )
+        except Exception:
+            return ("~trunc", 0, 0)
+    if isinstance(val, str):
+        b = val.encode("utf-8", "replace")
+        return ("s", len(b), hash(b[:_FP_CHUNK]), hash(b[-_FP_CHUNK:]))
+    if isinstance(val, (bytes, bytearray)):
+        b = bytes(val)
+        return ("b", len(b), hash(b[:_FP_CHUNK]), hash(b[-_FP_CHUNK:]))
+    if isinstance(val, dict):
+        # 逐键递归（键排序保证顺序无关），键本身也进指纹
+        return (
+            "d",
+            len(val),
+            tuple((str(k), _fp_hash_value(val[k], depth + 1, budget)) for k in sorted(val, key=str)),
+        )
+    if isinstance(val, (list, tuple)):
+        # 逐元素递归：中间元素文本增长会改变对应片段
+        return ("l" if isinstance(val, list) else "t", len(val), tuple(
+            _fp_hash_value(v, depth + 1, budget) for v in val
+        ))
+    if isinstance(val, (int, float, bool, type(None))):
+        return ("v", type(val).__name__, val)
+    try:
+        return ("o", type(val).__name__, str(val)[:64])
+    except Exception:
+        return ("o", type(val).__name__, "")
+
+
+def _light_msg_fingerprint(msg: Any) -> tuple:
+    """末条消息的轻量内容指纹（避免 str() 全量序列化）。
+
+    原实现 `hash(str(last_msg))` 对末条做**全量**字符串化：末条带大 tool_result
+    或 base64 图片时，每次保存都要复制并哈希 1MB 级文本。
+
+    ⚠️ **不能用 `id(msg)` 做分量**：`history_manager` 每次保存都
+    `copy.deepcopy(messages)`，末条每次都是新对象、新 id，指纹永不相等 →
+    「内容未变则跳过写盘」的短路永久失效（实测：比原实现更慢）。
+
+    故只能用**内容派生量**：字段数 + 每字段递归内容哈希（`_fp_hash_value`）。
+    字符串/字节取长度 + 首尾 2KB；list/dict 递归到标量叶子，带深度与节点预算。
+
+    保证（按强度递减）：
+    - 内容相同 → 指纹相同（去重能生效）
+    - 内容不同 → 指纹几乎必然不同。**已知例外（极端）**：
+      1) 嵌套超过 `_FP_MAX_DEPTH`(6) 层或超过 `_FP_MAX_NODES`(2000) 个节点，
+         且超出部分长度相同、头/中/尾各 1KB 采样窗也相同 → 可能漏判
+      2) str/bytes 长度相同、首尾 2KB 相同、中间不同
+      两类都要求极端结构，真实消息基本触不到。
+    - 小消息不比原实现慢：体积低于 `_FP_FAST_PATH_BYTES` 直接走 `str()`
+
+    例外发生时的后果链：save() 在 `_content_hash_cache` 命中相同 content_key
+    时直接 `return True`，跳过序列化与写盘，且不更新缓存（同键会持续命中）；
+    后续内容变化若突破指纹差异，会整篇补写（写的是完整 session，之前的变更
+    一并落库）。因此这里不是零成本：**若进程在下次成功写盘前退出/崩溃，
+    这段未落库的变更会丢失**。
+    """
+    if not isinstance(msg, dict):
+        return ("non-dict", type(msg).__name__, _fp_hash_value(msg, 0, [_FP_MAX_NODES]))
+    # 极快路径：字段数少且没有任何长内容 → 直接 str()，零额外开销。
+    # 下探 3 层（见 _fp_has_long_child）：单层下探会漏掉
+    # {role, content:短, tool_result:{payload:{data:500KB}}} 这类常见嵌套，
+    # 导致它误走 str() 慢路径（实测 1.58ms vs 分片 0.02ms）。
+    if len(msg) <= 8:
+        small = True
+        for v in msg.values():
+            if isinstance(v, (str, bytes, bytearray)):
+                if len(v) >= _FP_FAST_PATH_BYTES:
+                    small = False
+                    break
+            elif isinstance(v, dict):
+                if len(v) >= 128 or _fp_has_long_child(v):
+                    small = False
+                    break
+            elif isinstance(v, (list, tuple)):
+                if len(v) >= 128 or _fp_has_long_child(v):
+                    small = False
+                    break
+        if small:
+            try:
+                return ("small", len(msg), hash(str(msg)))
+            except Exception:
+                pass
+    # 小消息快速路径：分片递归只在单项内容很大时才划算
+    if not _fp_needs_chunking(msg):
+        try:
+            return ("small", len(msg), hash(str(msg)))
+        except Exception:
+            pass
+    budget = [_FP_MAX_NODES]
+    return ("n", len(msg), tuple(
+        (str(k), _fp_hash_value(msg[k], 1, budget)) for k in sorted(msg, key=str)
+    ))
+
+
+def _persist_inline_image(url: str, out_dir: Path, saved: dict[tuple[str, bytes], str]) -> tuple[str, str]:
+    """临时解码缓冲只存活一张图，成功发布后仅缓存文件名。"""
+    import base64
+    import os
+    import tempfile
+
+    header_end = url.index(",")
+    meta = url[5:header_end]
+    payload = url[header_end + 1 :].encode("ascii")
+    key = (meta, hashlib.sha256(payload).digest())
+    name = saved.get(key)
+    if name is None:
+        raw = base64.b64decode(payload)
+        del payload
+        ext = ".png" if "png" in meta else (".jpg" if "jpeg" in meta or "jpg" in meta else ".bin")
+        name = hashlib.sha1(raw).hexdigest()[:16] + ext
+        target = out_dir / name
+        if not target.exists():
+            out_dir.mkdir(parents=True, exist_ok=True)
+            # 每个写入者独占临时文件，并发保存相同截图也只发布完整内容。
+            tmp = tempfile.NamedTemporaryFile(dir=out_dir, suffix=".tmp", delete=False)
+            try:
+                with tmp:
+                    tmp.write(raw)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                os.replace(tmp.name, target)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+        saved[key] = name
+    return name, meta
+
+
 def _persist_vision_image_blocks_impl(messages: List[Any], session_id: str, root_dir) -> List[Any]:
     """把消息 content 中 data:image 块替换为 image_ref 引用块（就地修改）。
 
@@ -67,11 +326,8 @@ def _persist_vision_image_blocks_impl(messages: List[Any], session_id: str, root
     - 已是 ``type=image_ref`` 的块跳过（幂等：二次 save 不重复落盘）
     - 单块失败隔离：该块保留原样（对齐 save 链既有逐段 try 风格）
     """
-    import base64 as _base64
-    import hashlib as _hashlib
-    import os as _os
-
     out_dir = Path(root_dir) / "screenshots" / "persisted" / session_id
+    saved: dict[tuple[str, bytes], str] = {}
     for msg in messages:
         if not isinstance(msg, dict):
             continue
@@ -86,32 +342,46 @@ def _persist_vision_image_blocks_impl(messages: List[Any], session_id: str, root
             if not isinstance(url, str) or not url.startswith("data:image"):
                 continue
             try:
-                header_end = url.find(",")
-                if header_end == -1:
-                    continue
-                meta = url[len("data:") : header_end]  # image/png;base64
-                ext = ".png" if "png" in meta else (".jpg" if "jpeg" in meta or "jpg" in meta else ".bin")
-                b64 = url[header_end + 1 :]
-                raw = _base64.b64decode(b64)
-                digest = _hashlib.sha1(raw).hexdigest()[:16]
-                out_dir.mkdir(parents=True, exist_ok=True)
-                fpath = out_dir / f"{digest}{ext}"
-                if not fpath.exists():  # 幂等：同图（同 sha1）不重复写
-                    # 原子写：先写同目录 .tmp 再 os.replace，避免进程中断留下
-                    # 半截文件（revive 侧读到损坏文件 → QImage 解码失败丢图）。
-                    tmp = out_dir / f".{digest}{ext}.tmp"
-                    with open(tmp, "wb") as _fh:
-                        _fh.write(raw)
-                        _fh.flush()
-                        _os.fsync(_fh.fileno())
-                    _os.replace(tmp, fpath)
+                name, meta = _persist_inline_image(url, out_dir, saved)
                 content[bi] = {
                     "type": "image_ref",
-                    "image_ref": {"file": fpath.name, "meta": meta, "session_id": session_id},
+                    "image_ref": {"file": name, "meta": meta, "session_id": session_id},
                 }
             except Exception:  # noqa: BLE001 — 单块失败保留原样
                 continue
     return messages
+
+
+def _has_inline_data_image_blocks(messages: List[Any]) -> bool:
+    """块级快筛：是否存在未迁移的 data:image 内嵌块（与 persist 链命中条件一致）。
+
+    注：不能用 blob 字符串快筛——serialize 走 zstd 压缩，DB 里的 blob 是
+    压缩 bytes，b"data:image/" in blob 永不命中（实测踩坑）。
+    """
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "image_url":
+                continue
+            img = block.get("image_url")
+            url = img.get("url") if isinstance(img, dict) else None
+            if isinstance(url, str) and url.startswith("data:image"):
+                return True
+    return False
+
+# 跨调用 revive 缓存：键=(session_id, file, mtime_ns, size)，值=data URI。
+# 每轮工具循环都会重新 materialize 同一批图（chat_worker/subagent 的
+# _materialize_for_send），此前每次都 read_bytes+b64encode（1MB≈6ms、
+# 5MB≈30ms/张）；落盘图 persist 后不再变，mtime+size 命中即安全。
+# 容量 4（与 image_utils._COMPRESS_CACHE_MAX 同口径）：data URI 单条可达数 MB，
+# 上限 ≈20MB，防长会话多图常驻。
+_REVIVE_CACHE: "OrderedDict[tuple, str]" = OrderedDict()
+_REVIVE_CACHE_MAX = 4
+_REVIVE_CACHE_LOCK = RLock()
 
 
 def revive_vision_image_refs(messages: List[Any], root_dir=None) -> List[Any]:
@@ -127,10 +397,15 @@ def revive_vision_image_refs(messages: List[Any], root_dir=None) -> List[Any]:
     import base64 as _base64
 
     if root_dir is None:
-        from app.utils.utils import get_app_data_dir
+        from app.utils.app_paths import get_app_data_dir
 
         root_dir = get_app_data_dir()
     base_dir = Path(root_dir) / "screenshots" / "persisted"
+    # 优化点：原行为=每个 image_ref 块都重复 read_bytes+b64encode+压缩（同一
+    # 落盘图被多条消息引用时全量重编）；新行为=同一次 revive 调用内按
+    # (session_id, file, mime) 复用编码结果，失败/空结果分支不缓存保持逐块
+    # 重试语义；根因=同一 ref 的编码结果确定性，重复编码纯浪费。
+    encode_cache: Dict[tuple, str] = {}
     for msg in messages:
         if not isinstance(msg, dict):
             continue
@@ -145,15 +420,41 @@ def revive_vision_image_refs(messages: List[Any], root_dir=None) -> List[Any]:
             sid = str(ref.get("session_id") or "")
             data_uri = ""
             try:
-                fpath = base_dir / sid / fname
-                if fname and fpath.exists():
-                    raw = fpath.read_bytes()
-                    mime = str(ref.get("meta") or "image/png").split(";")[0]
-                    b64 = _base64.b64encode(raw).decode("ascii")
-                    data_uri = f"data:{mime};base64,{b64}"
-                    from app.utils.image_utils import compress_data_uri
+                cache_key = (sid, fname, str(ref.get("meta") or "image/png").split(";")[0])
+                cached_uri = encode_cache.get(cache_key)
+                cached_hit = cache_key in encode_cache
+                if cached_hit:
+                    data_uri = cached_uri or ""
+                else:
+                    fpath = base_dir / sid / fname
+                    if fname and fpath.exists():
+                        # 跨调用缓存：mtime+size 变了自动 miss（文件被替换即重编）
+                        try:
+                            _st = fpath.stat()
+                            rkey = (sid, fname, _st.st_mtime_ns, _st.st_size)
+                        except OSError:
+                            rkey = None
+                        if rkey is not None:
+                            with _REVIVE_CACHE_LOCK:
+                                cached = _REVIVE_CACHE.get(rkey)
+                                if cached is not None:
+                                    _REVIVE_CACHE.move_to_end(rkey)
+                                    data_uri = cached
+                        if not data_uri:
+                            raw = fpath.read_bytes()
+                            mime = cache_key[2]
+                            b64 = _base64.b64encode(raw).decode("ascii")
+                            data_uri = f"data:{mime};base64,{b64}"
+                            from app.utils.image_utils import compress_data_uri
 
-                    data_uri = compress_data_uri(data_uri)
+                            data_uri = compress_data_uri(data_uri)
+                            if rkey is not None:
+                                with _REVIVE_CACHE_LOCK:
+                                    _REVIVE_CACHE[rkey] = data_uri
+                                    while len(_REVIVE_CACHE) > _REVIVE_CACHE_MAX:
+                                        _REVIVE_CACHE.popitem(last=False)
+                    if data_uri:
+                        encode_cache[cache_key] = data_uri
             except OSError:
                 data_uri = ""
             except Exception:  # noqa: BLE001 — 解码失败降级占位
@@ -340,6 +641,11 @@ class SessionRepository:
         # 内容地址缓存：session_id -> (message_count, last_msg_hash)
         # 用于跳过内容未变的重复持久化，节省全量序列化+zstd压缩开销
         self._content_hash_cache: Dict[str, tuple] = {}
+        # [E10] extras 行集基线缓存：session_id -> {(msg_idx, field): 指纹}，最近使用的会话排在末尾
+        # _write_extras 差异 upsert 的比对基线（流式拍 extras 集合不变 → 0 写 SQL）。
+        # 缓存缺失（重启首拍/写入失败）→ 退化为旧全删全插并重建基线；delete 清理。
+        # DB extras 仅本仓储写（唯一 INSERT 点），单实例下行集缓存与 DB 一致。
+        self._extras_written: OrderedDict[str, dict[tuple[int, str], bytes]] = OrderedDict()
         # 保护 _content_hash_cache 的读写原子性。
         # Gateway（异步写入）+ UI（同步 save）跨线程访问同一缓存时，
         # 裸 dict 的复合判断+赋值在 GIL 释放窗口内可能丢失更新或脏命中，
@@ -357,8 +663,14 @@ class SessionRepository:
             return False, "数据库未初始化"
         return self._db.execute_sql(sql, params)
 
-    def _row_to_session(self, row) -> Dict:
-        """将数据库行转换为会话字典"""
+    def _row_to_session(self, row, keep_raw_blob: bool = False) -> Dict:
+        """将数据库行转换为会话字典。
+        keep_raw_blob：额外带出库内 messages 原始字节（键 ``_raw_messages_blob``）。
+        旧图 blob 迁移的 CAS 条件必须是库内那一份字节 —— 键序 / 压缩器版本任一
+        不同都会让 ``serialize(msgs)`` 产出不同字节，CAS 恒不命中（2026-07-13
+        引入 ``OPT_SORT_KEYS`` 后，早于该日期落库的会话全部踩中）。调用方用完即
+        pop，不得把它带进任何序列化链路（bytes 不能 JSON 化，且 100MB 级白占内存）。
+        """
         if not row:
             return {}
 
@@ -403,7 +715,7 @@ class SessionRepository:
 
         # 统一字段名：DB 的 title 列映射到 name 和 topic_summary
         raw_title = d.get("title", "") or ""
-        return {
+        result = {
             "session_id": d.get("session_id", ""),
             "name": raw_title,  # ChatSession.name
             "title": raw_title,  # HistoryManager 兼容
@@ -440,6 +752,13 @@ class SessionRepository:
             "saved_at": d.get("saved_at") or d.get("created_at", ""),
             "user_edited_title": d.get("user_edited_title", False),
         }
+        if keep_raw_blob:
+            raw_messages = d.get("messages")
+            # 保留原始类型（TEXT/BLOB）：CAS 的 WHERE messages = ? 是类型敏感比较
+            result["_raw_messages_blob"] = (
+                raw_messages if isinstance(raw_messages, (bytes, str)) else None
+            )
+        return result
 
     def save(self, session: Dict) -> bool:
         """
@@ -461,15 +780,21 @@ class SessionRepository:
             return False
 
         # 增量内容指纹：消息流式过程中只追加/修改最后一条消息，
-        # 用 (len, last_msg_hash) 二元组替代 hash(str(全量)) 避免 O(n) 字符串化。
+        # 用 (len, 末条轻量指纹) 二元组替代 hash(str(全量)) 避免 O(n) 字符串化。
         # 对于"修改历史消息"的非常规场景（如 compaction），后续 serialize 会覆盖写入。
         # 🛡️ R5（T3）：元组追加 team_members 指纹——消息未变但快照变了
         # （如 join 新成员后 _get_team_members_snapshot_json 内容更新）时
         # hash 不同不跳过，保证新快照落库（否则恢复仍丢新成员）。
+        # [PERF] 末条指纹走 _light_msg_fingerprint：原 `hash(str(last_msg))` 在
+        # 末条含大 tool_result/base64 时每次保存都全量复制 1MB 级文本。轻量版
+        # 只取字段数 + 每字段递归内容哈希（字符串取长度 + 首尾 2KB）。
+        # 极端结构（depth>6 / nodes>2000）降级为长度 + 头/中/尾各 1KB 采样，
+        # 仅采样间隙内变化可能碰撞 → 本次写盘被跳过；
+        # 后续变化会整篇补写，但崩溃窗口内的变更会丢（详见函数 docstring）。
         messages = session.get("messages", [])
         if messages:
             last_msg = messages[-1]
-            content_key = (len(messages), hash(str(last_msg)))
+            content_key = (len(messages), _light_msg_fingerprint(last_msg))
         else:
             content_key = (0, 0)
         content_key = content_key + (hash(session.get("team_members") or ""),)
@@ -491,16 +816,37 @@ class SessionRepository:
             backfill_extras_failed = True
         # [方案 1] vision base64 落盘：data:image 块 → image_ref 文件引用
         try:
-            from app.utils.utils import get_app_data_dir
+            from app.utils.app_paths import get_app_data_dir
 
             messages = _persist_vision_image_blocks_impl(messages, session_id, get_app_data_dir())
         except Exception as e:
             logger.warning(f"[SessionRepository] vision 落盘失败，按原消息继续保存: {e}")
-        try:
-            extras, light_messages = extract_offload_fields(messages)
-        except Exception as e:
-            logger.warning(f"[SessionRepository] extract_offload_fields 失败，按全量保存: {e}")
+        # [E12] 方案 α：流式拍跳过剥离，blob 直接存全量消息。
+        # 声明通道：尾条 _partial（main_widget._maybe_flush_partial_reply 每 25s
+        # 维护的流式残缺回复标记，落定拍该标记消失）——调用方已声明的流式拍，
+        # 无需新增签名参数。窗口判定：len 不减且增量 ≤ KEEP_RECENT_ROUNDS
+        # （新增全在保活窗内 → 窗外消息集合结构性不变 → extras 差异必为空），
+        # 复用 _content_hash_cache 的 len 分量，零新增结构。基线缺失/get 失效/
+        # 超窗/截断一律走全链（保守正确）。blob 全量使崩溃窗口内（一个流式拍
+        # 周期 25s）强退恢复零丢失成为结构保证；落定拍走完整链恢复剥离。
+        skip_offload = False
+        _tail = messages[-1] if messages else None
+        if isinstance(_tail, dict) and _tail.get("_partial"):
+            with self._cache_lock:
+                _cached_key = self._content_hash_cache.get(session_id)
+            if _cached_key is not None:
+                _prev_len = _cached_key[0]
+                if len(messages) >= _prev_len and len(messages) - _prev_len <= KEEP_RECENT_ROUNDS:
+                    skip_offload = True
+                    logger.debug(f"[SessionRepository] 流式拍跳过剥离（blob 全量，session={session_id[:8]}）")
+        if skip_offload:
             extras, light_messages = {}, messages
+        else:
+            try:
+                extras, light_messages = extract_offload_fields(messages)
+            except Exception as e:
+                logger.warning(f"[SessionRepository] extract_offload_fields 失败，按全量保存: {e}")
+                extras, light_messages = {}, messages
 
         try:
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -612,6 +958,9 @@ class SessionRepository:
                         f"[SessionRepository] backfill 读失败，跳过本轮 extras 写入"
                         f"（保留库内旧值，session={session_id[:8]}）"
                     )
+                elif skip_offload:
+                    # [E12] 流式拍：blob 已全量自含字段，extras 表与本会话基线不动
+                    pass
                 else:
                     try:
                         self._write_extras(session_id, extras)
@@ -634,7 +983,7 @@ class SessionRepository:
         （50KB~500KB）持续制造不可复用空闲页。用户截断/子任务清理等大型
         DELETE 操作一次性释放数千页，必须及时回收。
 
-        每次最多回收 reclaim_pages 页（≈2MB @ 4KB page），避免阻塞 UI。
+        每次最多回收 reclaim_pages 页（≈2MB @ 4KB page）。
         incremental_vacuum 仅在 auto_vacuum=INCREMENTAL 时实际回收，
         否则静默跳过。
 
@@ -642,32 +991,163 @@ class SessionRepository:
             threshold_pages: freelist 超过此页数才触发回收（默认 5000 页 ≈ 20MB）
             reclaim_pages:  单次回收最多页数（默认 500 页 ≈ 2MB）
         """
+        # 优化点：原行为=save 主路径同步 PRAGMA freelist_count，超阈值再同步
+        # incremental_vacuum（needs_clean_tx 先强制同步 flush 全部挂起写再全库
+        # 整理）——每次保存都付一次读锁查询，超阈值时保存直接被 vacuum 卡住；
+        # 新行为=主路径只登记 pending + 起 daemon 后台线程，攒批窗口落地后再
+        # 检查/回收（窗口常量从 db_manager 动态读取，不硬编码），保存热路径零
+        # SQL 零锁；根因=vacuum 全库整理属重活，不该卡在每次保存的热路径上。
+        # 回收机会不静默丢失：pending 标志 + worker 收尾复查（覆盖执行期间
+        # 的新 save）；进程退出丢的那次由退出链 mark_clean_shutdown 全量回收
+        # 兜底，且下一次 save 会重新触发。回收只整理空闲页，数据读回内容不变。
         try:
-            ok, rows = self._execute("PRAGMA freelist_count")
-            if not ok or not rows:
+            self._reclaim_pending = True
+            t = getattr(self, "_reclaim_thread", None)
+            if t is not None and t.is_alive():
                 return
-            freelist = list(rows[0].values())[0] if isinstance(rows[0], dict) else rows[0]
-            if freelist < threshold_pages:
-                return
-            self._execute(f"PRAGMA incremental_vacuum({reclaim_pages})")
+            t = Thread(
+                target=self._reclaim_freelist_worker,
+                args=(threshold_pages, reclaim_pages),
+                daemon=True,
+                name="session-repo-reclaim-freelist",
+            )
+            self._reclaim_thread = t
+            t.start()
         except Exception:
-            pass  # auto_vacuum 未启用时静默跳过，不阻塞保存流程
+            pass  # 调度失败不阻塞保存流程（与原静默跳过语义一致）
+
+    def _reclaim_freelist_worker(self, threshold_pages: int, reclaim_pages: int) -> None:
+        """后台攒批窗口侧的回收执行体（含「机会不丢失」的收尾复查循环）。
+
+        竞态说明：双 save 同时看到无存活线程会起双 worker——vacuum 幂等无害，
+        最坏多做一次检查；pending 由两 worker 交替消费，机会仍被覆盖。
+        """
+        try:
+            import time
+
+            # 等当前攒批窗口落地再查：避免 vacuum 触发 needs_clean_tx 把窗口内
+            # 挂起写提前 flush（破坏攒批合并收益）。窗口常量动态读取不硬编码。
+            delay = float(getattr(type(self._db), "COMMIT_DELAY_SECONDS", 0.5)) + 0.1
+            while True:
+                self._reclaim_pending = False
+                time.sleep(delay)
+                try:
+                    ok, rows = self._execute("PRAGMA freelist_count")
+                    if not ok or not rows:
+                        return
+                    freelist = list(rows[0].values())[0] if isinstance(rows[0], dict) else rows[0]
+                    if freelist >= threshold_pages:
+                        self._execute(f"PRAGMA incremental_vacuum({reclaim_pages})")
+                except Exception:
+                    return  # auto_vacuum 未启用等异常静默跳过，不重试（与原语义一致）
+                if not self._reclaim_pending:
+                    return  # 执行期间无新 save，本轮机会已覆盖
+        except Exception:
+            pass
+
 
     def _write_extras(self, session_id: str, extras: Dict[int, Dict[str, bytes]]) -> None:
-        """全删全插该会话的剥离字段（失败不阻塞主保存，仅记日志）。"""
-        try:
-            self._execute("DELETE FROM session_msg_extras WHERE session_id = ?", (session_id,))
-            if not extras:
-                return
-            for i, fields in extras.items():
-                for f, v in fields.items():
-                    self._execute(
-                        "INSERT OR REPLACE INTO session_msg_extras (session_id, msg_idx, field, value) "
-                        "VALUES (?, ?, ?, ?)",
-                        (session_id, i, f, v),
-                    )
-        except Exception as e:
-            logger.error(f"[SessionRepository] write_extras 异常: {e}")
+        """把本次 extract 的剥离字段同步进 DB（差异 upsert；失败不阻塞主保存）。
+
+        [E10] 旧实现全删全插（DELETE 全会话行 + executemany 重插），流式拍
+        extras 集合不变也要付 104ms@16K（E3 曲线 59-65%）。现按
+        (session_id, msg_idx, field) 行集与基线缓存 diff：
+        - 新增/变更行 → executemany INSERT OR REPLACE（短值直接比较，其余按全量 SHA-256 比较）
+        - 消失行（截断/清空）→ executemany 精确 DELETE，idx 复用不串字段
+        - 无变化拍 → 0 写 SQL（流式拍主收益）
+        - 基线缓存缺失（重启首拍/历史写入失败）→ 退化为旧全删全插并重建基线，
+          保证与旧行为严格等价；compaction 索引漂移由「同 idx 比值不等 → 覆盖、
+          旧行消失 → 删除」天然覆盖（与全删全插最终状态一致，回归锁定）。
+        语义契约不变：调用后 DB extras ≡ 本次 extract 产物（旧字段整体消失）。
+        [E16 C1] 并发防护：基线「读 cached → diff → SQL → 写回 new_rows」必须
+        原子——A 删行后 B 按旧基线 diff 会产生基线与 DB 失配（后续 diff 永不
+        重插 → 静默丢行）。持 _cache_lock（与 _content_hash_cache 同锁，RLock
+        可重入覆盖 save 主路径）。嵌套顺序核查：本锁内 SQL 经 db._write_lock，
+        方向恒为 cache_lock → db_write_lock（db_manager 不持有 repo 引用，
+        无反向路径），全局单向无死锁；锁内 IO 最坏为全删全插量级（104ms@16K），
+        与写库本就串行于 _write_lock 的现状一致。
+        """
+        with self._cache_lock:
+            try:
+                if self._write_extras_locked(session_id, extras):
+                    return
+                logger.error(f"[SessionRepository] write_extras 失败: {session_id}")
+            except Exception as e:
+                logger.error(f"[SessionRepository] write_extras 异常: {e}")
+            # 部分写入后，下一次相同内容的 save 也要重新同步。
+            self._extras_written.pop(session_id, None)
+            self._content_hash_cache.pop(session_id, None)
+
+    def _write_extras_locked(self, session_id: str, extras: Dict[int, Dict[str, bytes]]) -> bool:
+        """持锁比较行指纹，全部 SQL 成功后才发布新的差异基线。"""
+        signatures = {
+            (i, field): value if len(value) < 32 else hashlib.sha256(value).digest()
+            for i, fields in extras.items()
+            for field, value in fields.items()
+        }
+        cached = self._extras_written.get(session_id)
+        if cached == signatures:
+            self._extras_written.move_to_end(session_id)
+            return True
+
+        deleted = cached.keys() - signatures.keys() if cached is not None else set()
+        if cached is None or len(deleted) > 512:
+            ok, _ = self._execute("DELETE FROM session_msg_extras WHERE session_id = ?", (session_id,))
+            if not ok:
+                return False
+            changed = signatures.keys()
+        else:
+            if deleted:
+                sql = "DELETE FROM session_msg_extras WHERE session_id = ? AND msg_idx = ? AND field = ?"
+                if not self._executemany_extras(sql, [(session_id, i, field) for i, field in deleted]):
+                    return False
+            changed = [key for key, signature in signatures.items() if cached.get(key) != signature]
+
+        if changed:
+            sql = "INSERT OR REPLACE INTO session_msg_extras (session_id, msg_idx, field, value) VALUES (?, ?, ?, ?)"
+            rows = [(session_id, i, field, extras[i][field]) for i, field in changed]
+            if not self._executemany_extras(sql, rows):
+                return False
+
+        self._extras_written[session_id] = signatures
+        self._extras_written.move_to_end(session_id)
+        if len(self._extras_written) > _EXTRAS_BASELINE_SESSIONS:
+            self._extras_written.popitem(last=False)
+        return True
+
+    def _executemany_extras(self, sql: str, rows: list) -> bool:
+        """批量下发 extras SQL（SAVEPOINT 包裹，失败降级逐条）。
+
+        Returns:
+            True=批量或降级全部成功；False=彻底失败（调用方清基线缓存）。
+        """
+        db = self._db
+        conn = getattr(db, "_conn", None)
+        if conn is not None:
+            try:
+                with db._write_lock:
+                    cursor = conn.cursor()
+                    cursor.execute("SAVEPOINT sp_exec")
+                    try:
+                        cursor.executemany(sql, rows)
+                    except Exception:
+                        cursor.execute("ROLLBACK TO sp_exec")
+                        cursor.execute("RELEASE sp_exec")
+                    else:
+                        cursor.execute("RELEASE sp_exec")
+                        db._schedule_commit()
+                        return True
+            except Exception:
+                pass  # 落到降级逐条
+        for row in rows:
+            try:
+                ok, _ = self._execute(sql, row)
+                if not ok:
+                    return False
+            except Exception:  # noqa: BLE001 — 单条失败静默跳过（既有语义）
+                return False
+        db._schedule_commit()
+        return True
 
     def load_extras_for_session(
         self, session_id: str, idxs: Optional[List[int]] = None
@@ -719,18 +1199,123 @@ class SessionRepository:
         get() 每次返回新反序列化的消息列表，就地合并无副作用。
         extras 读失败（None）→ WARNING + 返回轻量消息（降级不炸）。
         """
-        sess = self.get(session_id)
+        sess = self.get(session_id, keep_raw_blob=True)
         if not sess:
             return []
         msgs = sess.get("messages", [])
+        raw_blob = sess.pop("_raw_messages_blob", None)
+        # [T3] 旧 blob 防御迁移：persist 链引入前的存量 / persist 失败降级残留
+        # 仍内嵌 data:image，后台线程堵洞（快筛不命中零开销）
+        # raw_blob：CAS 条件用库内原始字节（见 _row_to_session 的讨论）
+        self._schedule_legacy_image_blob_migration(session_id, msgs, raw_blob)
         extras = self.load_extras_for_session(session_id)
         if extras is None:
             logger.warning(f"[SessionRepository] get_full_messages: {session_id} extras 读取失败，降级返回轻量消息")
             return msgs
         return merge_extras_into(msgs, extras)
 
-    def get(self, session_id: str) -> Optional[Dict]:
-        """根据 ID 获取单个会话（同时失效内容 hash 缓存）"""
+    def get_messages_with_lazy_extras(
+        self, session_id: str, first_idxs: List[int]
+    ) -> Tuple[List[Dict[str, Any]], List[int]]:
+        """[E14] 打开链专用懒 merge：blob 读 + 首屏 idxs 的 extras 合并。
+
+        与 get_full_messages（全量语义，导出/深读专用）的差异：extras 只载
+        ``first_idxs`` 里「带 _x_idx 哨兵的轻量消息」（缺字段者），其余 idx
+        作为 pending 返回，由调用方后台分批补载（load_extras_for_session +
+        merge_extras_into，幂等）。E12 方案 α 的全量 blob 无哨兵 → 零查询零
+        pending，天然共存。
+
+        Returns:
+            (messages, pending_idxs)；会话不存在 → ([], [])。
+            pending 为「尚未补载 extras 的消息下标」升序表。
+        """
+        sess = self.get(session_id, keep_raw_blob=True)
+        if not sess:
+            return [], []
+        msgs = sess.get("messages", [])
+        raw_blob = sess.pop("_raw_messages_blob", None)
+        self._schedule_legacy_image_blob_migration(session_id, msgs, raw_blob)
+        first_set = set(first_idxs or [])
+        need = [
+            i
+            for i in first_set
+            if 0 <= i < len(msgs) and isinstance(msgs[i], dict) and msgs[i].get(OFFLOAD_IDX_FIELD) is not None
+        ]
+        extras = self.load_extras_for_session(session_id, need) if need else {}
+        if extras:
+            merge_extras_into(msgs, extras)
+        pending = [
+            i
+            for i, m in enumerate(msgs)
+            if isinstance(m, dict) and m.get(OFFLOAD_IDX_FIELD) is not None and i not in first_set
+        ]
+        return msgs, pending
+
+    def _schedule_legacy_image_blob_migration(
+        self, session_id: str, msgs: List[Any], raw_blob: Any = None
+    ) -> None:
+        """读侧防御迁移：blob 内嵌 data:image → 后台落盘图并回写 ref 形态 blob。
+        persist 链引入前的存量 blob、persist 单块失败降级残留，在每次全量读时
+        触发一次后台迁移（复用 _persist_vision_image_blocks_impl 幂等链：sha1
+        去重 + 原子写，已落盘则跳过）。
+        - 快筛：块级扫描（与 persist 链命中条件一致）不命中直接返回（零开销）
+        - CAS 条件用**库内原始字节**（raw_blob）：serialize(msgs) 受 OPT_SORT_KEYS
+          （2026-07-13 引入）与压缩器版本影响，与落库时的字节可能不等 —— 早于该
+          改动的存量会话用它做条件恒不命中（0 行更新 + 静默丢弃，白烧一次 100MB
+          级序列化）。raw_blob 缺失（非读路径调用）才回退 serialize(msgs)。
+        - rowcount 非 1 记 WARNING：并发写覆盖 / 键序不一致过去都是静默失败
+        - 内存侧不就地换 ref：读路径原样返回，UI 链由既有出口 revoke 兜底
+        """
+        try:
+            if not _has_inline_data_image_blocks(msgs):
+                return
+            # 优先用库内原始字节；缺失才回退当前序列化产物（见 docstring）
+            if isinstance(raw_blob, (bytes, str)) and raw_blob:
+                blob = raw_blob
+            else:
+                blob = serialize(msgs)
+        except Exception:  # noqa: BLE001 — 快筛失败按无需迁移
+            return
+
+        def _migrate(blob=blob) -> None:
+            try:
+                from app.utils.app_paths import get_app_data_dir
+
+                work = deserialize(blob)
+                _persist_vision_image_blocks_impl(work, session_id, get_app_data_dir())
+                new_blob = serialize(work)
+                # 仅 bytes 快照可做字节等值短路（str 原值是旧未压缩格式，
+                # serialize 后必然变压缩格式，属于格式升级，不短路）
+                if isinstance(blob, (bytes, bytearray)) and new_blob == blob:
+                    return  # 无 data:image 块（快筛误命中），避免无谓写
+                # CAS：blob 已被 worker save 覆盖即放弃（防旧快照回写吞新保存），
+                # 未命中即放弃本轮，下次读时快筛自然再触发
+                ok, affected = self._execute(
+                    f"UPDATE {self.TABLE_NAME} SET messages = ? "
+                    f"WHERE session_id = ? AND messages = ?",
+                    (new_blob, session_id, blob),
+                )
+                if not ok:
+                    logger.warning(
+                        f"[SessionRepository] 旧图 blob 迁移写回失败 {session_id}: {affected}"
+                    )
+                elif affected != 1:
+                    # 0 行 = CAS 未命中（并发写覆盖 / 条件字节与库内不一致）；
+                    # 过去这里丢弃返回值，问题被完全静默，故必须留痕。
+                    logger.warning(
+                        f"[SessionRepository] 旧图 blob 迁移未命中 "
+                        f"(rowcount={affected}) {session_id}：blob 已被并发写覆盖或键序不一致，"
+                        f"本轮放弃，下次读再试"
+                    )
+            except Exception as e:  # noqa: BLE001 — 迁移失败保留原 blob 下次重试
+                logger.warning(f"[SessionRepository] 旧图 blob 迁移失败 {session_id}: {e}")
+
+        Thread(target=_migrate, daemon=True, name=f"migrate-img-blob-{session_id[:8]}").start()
+
+    def get(self, session_id: str, keep_raw_blob: bool = False) -> Optional[Dict]:
+        """根据 ID 获取单个会话（同时失效内容 hash 缓存）。
+        keep_raw_blob：见 :meth:`_row_to_session`（旧图 blob 迁移 CAS 需要）。
+        """
         if not self.is_initialized:
             return None
 
@@ -738,13 +1323,66 @@ class SessionRepository:
             success, rows = self._execute(f"SELECT * FROM {self.TABLE_NAME} WHERE session_id = ?", (session_id,))
             if success and rows and len(rows) > 0:
                 # 外部加载了最新数据，失效内容缓存，下次 save 会重建
+                # [E10] extras 行集基线同步失效：外部读意味着可能存在绕过 repo 层的
+                # DB 直改（老数据迁移/修复脚本），缓存与库可能失配 → 下拍 save 退化
+                # 全删全插重新校准（一次性成本，与 hash 缓存同触发点同语义）。
                 with self._cache_lock:
                     self._content_hash_cache.pop(session_id, None)
-                return self._row_to_session(rows[0])
+                    self._extras_written.pop(session_id, None)
+                return self._row_to_session(rows[0], keep_raw_blob=keep_raw_blob)
             return None
         except Exception as e:
             logger.error(f"[SessionRepository] get_session 异常: {e}")
             return None
+
+    def get_by_ids(self, session_ids: List[str]) -> Dict[str, Dict]:
+        """按 ID 批量取回会话（session_id IN 一次查询，I6 引用会话 N+1 消除）。
+
+        每个 get() 都是 SELECT * 全 blob + 解压 + 浓缩前置读，N 个引用会话
+        串行执行时发送首字延迟线性叠加（session_reference 的 N+1 场景）。
+        本方法一次 IN 查询取回全部；分批防 SQLite 变量数上限（999/批，
+        老版 SQLITE_MAX_VARIABLE_NUMBER 固有行为）。
+
+        与 get() 语义对齐：成功取回的 sid 同样失效内容 hash 缓存（外部
+        加载最新数据，下次 save 重建）。
+
+        Returns:
+            {session_id: session dict}；查不到 / 反序列化失败的 id 不出现。
+            未初始化 / SQL 失败返回 {}（调用方降级逐个读）。
+        """
+        ids = [sid for sid in (session_ids or []) if sid]
+        if not ids or not self.is_initialized:
+            return {}
+        out: Dict[str, Dict] = {}
+        try:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start : start + 500]
+                placeholders = ",".join("?" * len(chunk))
+                success, rows = self._execute(
+                    f"SELECT * FROM {self.TABLE_NAME} WHERE session_id IN ({placeholders})",
+                    tuple(chunk),
+                )
+                if not success:
+                    return {}
+                for row in rows:
+                    try:
+                        session = self._row_to_session(row)
+                    except Exception as e:  # noqa: BLE001 — 单行坏数据不拖垮整批
+                        logger.warning(f"[SessionRepository] get_by_ids 行反序列化失败: {e}")
+                        continue
+                    if isinstance(session, dict):
+                        sid = str(session.get("session_id", "") or "")
+                        if sid:
+                            out[sid] = session
+        except Exception as e:
+            logger.error(f"[SessionRepository] get_by_ids 异常: {e}")
+            return {}
+        if out:
+            with self._cache_lock:
+                for sid in out:
+                    self._content_hash_cache.pop(sid, None)
+                    self._extras_written.pop(sid, None)  # [E10] 同步失效（同 get 语义）
+        return out
 
     def get_all(self, limit: int = 100, offset: int = 0) -> List[Dict]:
         """获取所有会话（按更新时间倒序）"""
@@ -985,11 +1623,10 @@ class SessionRepository:
         try:
             success, rows = self._execute(
                 f"""
-                SELECT DISTINCT project FROM (
-                    SELECT project FROM {self.TABLE_NAME}
-                    UNION
-                    SELECT project FROM project_workdir
-                ) ORDER BY project
+                SELECT DISTINCT project FROM {self.TABLE_NAME}
+                UNION
+                SELECT project FROM project_workdir
+                ORDER BY project
                 """
             )
             if success and rows:
@@ -1011,6 +1648,7 @@ class SessionRepository:
 
         try:
             self._content_hash_cache.pop(session_id, None)
+            self._extras_written.pop(session_id, None)  # [E10] 行集基线随会话删除清理
             success, _ = self._execute(f"DELETE FROM {self.TABLE_NAME} WHERE session_id = ?", (session_id,))
             if success:
                 # message_extras 级联清理（后删子表）：主表失败则整体未删保持一致；
@@ -1086,12 +1724,12 @@ class SessionRepository:
             return 0
 
     def get_session_counts(self) -> Dict[str, int]:
-        """获取所有项目（非归档）的会话数量（COUNT DISTINCT session_id 去重）"""
+        """获取所有项目（非归档）的会话数量；session_id 为主键，COUNT 忽略 NULL。"""
         if not self.is_initialized:
             return {}
         try:
             success, rows = self._execute(
-                f"SELECT project, COUNT(DISTINCT session_id) as cnt FROM {self.TABLE_NAME} "
+                f"SELECT project, COUNT(session_id) as cnt FROM {self.TABLE_NAME} "
                 f"WHERE project NOT LIKE '__archived__%' GROUP BY project"
             )
             if success and rows:

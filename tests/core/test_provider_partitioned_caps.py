@@ -201,7 +201,7 @@ class TestCacheFileShape:
                 }
             }
         }
-        monkeypatch.setattr(sync, "_fetch_remote", lambda: (remote, "http://fake"))
+        monkeypatch.setattr(sync, "_fetch_url", lambda url, timeout: json.dumps(remote).encode())
         path = tmp_path / "cache.json"
         sync.load_dynamic_models(force=True, cache_path=path)
 

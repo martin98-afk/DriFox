@@ -153,6 +153,7 @@ _gateway: Optional[LocalMcpGateway] = None
 
 
 def get_gateway() -> LocalMcpGateway:
+    """取进程内 MCP 网关单例（插件调本地 MCP server 用）。首次调用时创建。"""
     global _gateway
     if _gateway is None:
         _gateway = LocalMcpGateway()

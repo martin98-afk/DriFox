@@ -93,7 +93,7 @@ def _qconfig_alive() -> bool:
 
         import shiboken6 as sip
 
-        return not shiboken6.isValid(qconfig)
+        return sip.isValid(qconfig)
     except Exception:
         return False
 

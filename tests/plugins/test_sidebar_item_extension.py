@@ -73,11 +73,11 @@ def test_refresh_ui_plugins_renders_sidebar_items(panel, qtbot, host, fresh_regi
 
     panel.refresh_ui_plugins()
 
-    # 自定义区渲染 2 行：插件项 + 存量卡片
-    assert len(panel._custom_plugin_buttons) == 2
-    # 点击插件项行（按 card_id 定位）→ on_click 触发且 context 含 item_id
-    sidebar_row = next(r for r in panel._custom_plugin_buttons if r._card_id == "item-1")
-    sidebar_row.clicked.emit()
+    # 自定义区登记 2 条：插件项 + 存量卡片（列表已改为弹窗，此处只校验数据）
+    assert len(panel._custom_plugin_entries) == 2
+    # 点击插件项（弹窗回调同一入口）→ on_click 触发且 context 含 item_id
+    entry = next(e for e in panel._custom_plugin_entries if e[1] == "item-1")
+    panel._activate_custom_plugin(entry[0:4])
     assert len(clicks) == 1
     assert clicks[0]["item_id"] == "item-1"
     assert clicks[0]["window_id"] == "w1"
@@ -94,8 +94,8 @@ def test_sidebar_item_skips_duplicate_card(panel, fresh_registry):
     fresh_registry.register_floating_card("other", "other-card", _FakeCard, container="left", title="其他卡片")
 
     panel.refresh_ui_plugins()
-    # 只有 2 行：item-1（sidebar）+ other-card（存量派生）；demo-card 被跳过
-    assert len(panel._custom_plugin_buttons) == 2
+    # 只有 2 条：item-1（sidebar）+ other-card（存量派生）；demo-card 被跳过
+    assert len(panel._custom_plugin_entries) == 2
     assert {entry[0:2] for entry in panel._plugin_infos} == {("sidebar", "item-1"), ("card", "other-card")}
 
 
@@ -105,6 +105,24 @@ def test_system_group_renders_in_system_section(panel, fresh_registry):
     panel.refresh_ui_plugins()
     assert len(panel._system_plugin_buttons) == 1
     assert panel._plugin_infos == [("sidebar", "s1", "系统项", "demo", 0)]
+
+def test_metadata_sidebar_group_overrides_system_plugin(panel, fresh_registry):
+    """浮卡 metadata.sidebar_group="custom" 覆盖插件归属：内置工具卡收进「插件扩展」
+
+    regression：快捷键管理/系统清理等内置插件曾被 is_system 判定常驻侧栏，
+    用户要求不占常驻区；判定顺序 pin > 显式 group > 插件归属。
+    """
+    class _FakeCard:
+        pass
+
+    fresh_registry.register_floating_card(
+        "shortcut-manager", "sm-card", _FakeCard, container="left",
+        title="快捷键管理", metadata={"sidebar_group": "custom"},
+    )
+    panel.refresh_ui_plugins()
+    assert panel._plugin_infos == [("card", "sm-card", "快捷键管理", "shortcut-manager", 0)]
+    assert panel._system_plugin_buttons == []
+    assert [e[3] for e in panel._custom_plugin_entries] == ["shortcut-manager"]
 
 
 # ---------- Phase E：priority 排序失效修复 ----------

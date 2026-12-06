@@ -28,12 +28,13 @@ from PySide6.QtCore import QCoreApplication, QEventLoop, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QWidget
 
 QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
-app = QApplication(["test"])
+app = QApplication.instance() or QApplication(["test"])
 
 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 from app.widgets.tab_manager_window import (
     _COLLAPSED_PANEL_WIDTH,
     _FRAME_PADDING_X,
+    _PANEL_WIDTH_UNBOUNDED,
     _TAB_PANEL_MAX_CONTENT_WIDTH,
     TabManagerWindow,
 )
@@ -59,6 +60,7 @@ def _make_tm():
     tm = TabManagerWindow.create_instance()
     tm.resize(1400, 900)
     tm.show()
+    tm.complete_construction()
     _pump(300)
     # 等足启动补射（_restore_sidebar_collapsed 排了 80/200/400/700ms 四档，
     # 补射会在卡片区未展开时按存档态重设 frame 宽度，把用例内的拖拽结果冲掉）
@@ -78,7 +80,7 @@ def _make_tm():
     if sp.count() == 2 and not tm._left_card_area_active():
         total_in = sum(sp.sizes())
         sp.setSizes([_COLLAPSED_PANEL_WIDTH, max(0, total_in - _COLLAPSED_PANEL_WIDTH)])
-        tm._tab_frame.setMaximumWidth(_TAB_PANEL_MAX_CONTENT_WIDTH + _FRAME_PADDING_X)
+        tm._tab_frame.setMaximumWidth(_PANEL_WIDTH_UNBOUNDED)
         tm._on_sidebar_toggled(False, animate=False)
         for _ in range(4):
             QApplication.processEvents()
@@ -316,17 +318,17 @@ class TestInnerSplitterDrag:
 
 class TestFrameCap:
     def test_frame_cap_expanded_after_open(self):
-        """卡片打开后 frame 上限放宽（可容纳卡片宽）"""
+        """卡片打开后 frame 上限仍保留容纳卡片的放宽空间（>= 静态基准）"""
         tm = _make_tm()
         _show_left_card(tm, "tp-left-cap")
         _pump(400)
         from app.widgets.tab_manager_window import _TAB_PANEL_MAX_CONTENT_WIDTH, _FRAME_PADDING_X
 
         static_cap = _TAB_PANEL_MAX_CONTENT_WIDTH + _FRAME_PADDING_X
-        assert tm._tab_frame.maximumWidth() > static_cap, "卡片打开后 frame 上限应放宽"
+        assert tm._tab_frame.maximumWidth() >= static_cap, "卡片打开后 frame 上限不得低于静态基准"
 
     def test_frame_cap_restored_after_close(self):
-        """卡片关闭后 frame 上限回到静态值"""
+        """卡片关闭后 frame 上限回到无限制（手动拖拽可把对话区压到任意窄）"""
         tm = _make_tm()
         _show_left_card(tm, "tp-left-cap-close")
         _pump(400)
@@ -336,7 +338,7 @@ class TestFrameCap:
         _pump(400)
         from app.widgets.tab_manager_window import _TAB_PANEL_MAX_CONTENT_WIDTH, _FRAME_PADDING_X
 
-        assert tm._tab_frame.maximumWidth() == _TAB_PANEL_MAX_CONTENT_WIDTH + _FRAME_PADDING_X
+        assert tm._tab_frame.maximumWidth() > _TAB_PANEL_MAX_CONTENT_WIDTH + _FRAME_PADDING_X
 
 
 class TestCollapsedRoundTrip:
@@ -357,11 +359,17 @@ class TestCollapsedRoundTrip:
         _pump(400)
         assert tm._tab_panel._collapsed is True, "卡片打开期 TabPanel 应保持折叠（卡片区仍展开）"
 
-        UIPluginRegistry.get_instance().toggle_floating_card("tp-left-fracollapse")
-        for _ in range(6):
-            QApplication.processEvents()
-        _pump(400)
+        transitions = []
+        tm._global_left_wrapper.expandedChanged.connect(transitions.append)
+        try:
+            UIPluginRegistry.get_instance().toggle_floating_card("tp-left-fracollapse")
+            for _ in range(6):
+                QApplication.processEvents()
+            _pump(400)
+        finally:
+            tm._global_left_wrapper.expandedChanged.disconnect(transitions.append)
 
+        assert transitions == [False], "一次关闭只应通知宿主恢复一次"
         assert tm._tab_panel._collapsed is True, "关闭卡片后应回到折叠态（打开前就是折叠）"
         assert abs(tm._splitter.sizes()[0] - collapsed_frame_w) <= 20, (
             f"frame 应回到折叠宽 {collapsed_frame_w}，实际 {tm._splitter.sizes()[0]}"

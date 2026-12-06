@@ -12,14 +12,15 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import (
     ConfigItem,
     ExpandSettingCard,
-    FluentIcon,
     IconWidget,
     PushButton,
     SearchLineEdit,
     ToolButton,
     qconfig,
 )
+from app.utils.app_icon import AppIcon
 
+from app.core.modelmeta.provider_save_plan import filter_disabled_models
 from app.plugins.registries.provider_registry import ProviderRegistry
 from app.utils.design_tokens import ButtonStyles, Colors, Sizes, font_size_css, scale_font_size, scale_icon_size
 from app.utils.provider_icons import get_provider_icon
@@ -168,8 +169,8 @@ class ProviderItem(QWidget):
         btn_layout = QHBoxLayout(btn_widget)
         btn_layout.setContentsMargins(0, 0, 0, 0)
         btn_layout.setSpacing(4)
-        self.editButton = ToolButton(FluentIcon.EDIT)
-        self.removeButton = ToolButton(FluentIcon.CLOSE)
+        self.editButton = ToolButton(AppIcon.EDIT)
+        self.removeButton = ToolButton(AppIcon.CLOSE)
         self.editButton.setFixedSize(Sizes.TOOL_BUTTON_SZ)
         self.removeButton.setFixedSize(Sizes.TOOL_BUTTON_SZ)
         self.editButton.setIconSize(Sizes.TOOL_ICON_SZ)
@@ -181,14 +182,17 @@ class ProviderItem(QWidget):
         main_layout.addWidget(btn_widget, 0, Qt.AlignRight | Qt.AlignVCenter)
 
     def _subtitle_text(self) -> str:
-        """副标题：「N 个模型」。
+        """副标题：「N 个模型 · M 启用」。
 
+        M 为启用数（「模型列表」扣除「模型关闭列表」），口径与选择器/装配链
+        复用同一个 filter_disabled_models；无「模型关闭列表」键即全部启用。
         默认模型语义已随星标退役（「模型名称」由保存链自动维护，对用户无意义），
         不再展示；无「模型列表」键（词典兜底态）返回空串。
         """
         models = self.provider_info.get("模型列表")
         if isinstance(models, list):
-            return f"{len(models)} 个模型"
+            enabled = len(filter_disabled_models(models, self.provider_info))
+            return f"{len(models)} 个模型 · {enabled} 启用"
         return ""
 
     def _has_refresh_capability(self) -> bool:
@@ -307,6 +311,28 @@ _GROUP_COLORS = {
     "API": "#0078d4",
 }
 
+# 能力类型 → 中文组头文案。只是显示名映射，不是白名单：任意新字符串自动成组。
+_CAPABILITY_LABELS = {
+    "image_generation": "图像生成",
+    "video_generation": "视频生成",
+    "speech_generation": "语音合成",
+    "speech_recognition": "语音识别",
+}
+
+
+def capability_sections_for_wall() -> list:
+    """[(capability_type, 组头文案)]，来自注册表动态收集；未知值原样显示。
+
+    直接引用模块级 ProviderRegistry（勿函数内 re-import：那会绑定到 registries
+    模块的真实类，绕过测试对模块属性的 monkeypatch）。
+    """
+    try:
+        types = ProviderRegistry.get_instance().capability_types()
+    except Exception as e:
+        logger.warning(f"capability_sections_for_wall 异常，能力组降级为空: {e}")
+        return []
+    return [(t, _CAPABILITY_LABELS.get(t, t)) for t in types]
+
 
 def _group_of(provider_name: str, info: dict) -> str:
     """判定一条服务商配置所属分组
@@ -362,7 +388,7 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         self.title = title
         self.configItem = configItem
         self.defaultProviderItem = defaultProviderItem
-        self.addProviderButton = PushButton("添加", self, FluentIcon.ADD)
+        self.addProviderButton = PushButton("添加", self, AppIcon.ADD)
         self.providers = qconfig.get(configItem).copy() if isinstance(qconfig.get(configItem), dict) else {}
         self.default_provider = qconfig.get(defaultProviderItem) or ""
         # 搜索关键词（空 = 不过滤）与无匹配空态标签（惰性创建）
@@ -432,18 +458,26 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             self._empty_label.hide()
         self._group_headers.clear()
 
-        # 过滤 + 按组归集（保持配置字典插入序）
+        # 过滤 + 按组归集（保持配置字典插入序）。非 chat 能力实例另收能力组，
+        # 不进凭据四组（凭据分组判据只对 chat 有意义）
+        from app.core.modelmeta.provider_profile import resolve_capability_type
+
         grouped: dict[str, list[tuple[str, dict]]] = {}
+        capability_rows: dict[str, list[tuple[str, dict]]] = {}
         for config_id, info in self.providers.items():
             # 附加后缀索引到 info（供 ProviderItem 显示使用，不持久化到配置）
             display_info = dict(info)
             display_info["_suffix_index"] = suffix_map.get(config_id, 0)
             if not self._match_keyword(display_info, config_id):
                 continue
+            cap = resolve_capability_type(info)
+            if cap != "chat":
+                capability_rows.setdefault(cap, []).append((config_id, display_info))
+                continue
             group = _group_of(info.get("provider_name", config_id), info)
             grouped.setdefault(group, []).append((config_id, display_info))
 
-        if not grouped:
+        if not grouped and not capability_rows:
             self._show_empty_state()
             self._adjust_view_size()
             return
@@ -460,12 +494,25 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
                     info.get("provider_name") == self.default_provider
                 )
                 self._add_provider_item(config_id, display_info, is_default)
+
+        # 能力组（按注册表动态收集，非 chat 实例），排在凭据四组之后
+        for cap_type, label in capability_sections_for_wall():
+            rows = capability_rows.get(cap_type)
+            if not rows:
+                continue
+            self.viewLayout.addWidget(self._make_group_header(label, len(rows)))
+            for config_id, display_info in rows:
+                info = self.providers[config_id]
+                is_default = (config_id == self.default_provider) or (
+                    info.get("provider_name") == self.default_provider
+                )
+                self._add_provider_item(config_id, display_info, is_default)
         self._adjust_view_size()
 
     def _build_search_bar(self):
         """搜索框：按显示名 / 服务商名 / 模型名过滤（150ms 防抖，与技能卡同款）"""
         self._search_bar = SearchLineEdit(self)
-        self._search_bar.setPlaceholderText("搜索服务商 / 模型")
+        self._search_bar.setPlaceholderText("搜索供应商 / 模型")
         self._search_bar.setClearButtonEnabled(True)
         self._search_bar.setFixedHeight(32)
         self._search_timer = QTimer(self)
@@ -517,7 +564,11 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
 
         anchor = QWidget(header)
         anchor.setFixedSize(3, 12)
-        anchor.setStyleSheet(f"background: {_GROUP_COLORS[group]}; border: none; border-radius: 1px;")
+        # 能力组（语音合成等）不在凭据四组颜色表内，用中性色兜底（与
+        # provider_picker_card color=None 的弱化色一致），不中断渲染
+        anchor.setStyleSheet(
+            f"background: {_GROUP_COLORS.get(group, Colors.TEXT_MUTED)}; border: none; border-radius: 1px;"
+        )
         layout.addWidget(anchor)
 
         label = QLabel(f"{group}（{count}）", header)
@@ -536,18 +587,21 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
     def _group_label_style() -> str:
         return f"color: {Colors.TEXT_MUTED}; {font_size_css(12)} font-weight: 600; {get_font_family_css()}"
 
+    def _apply_empty_style(self):
+        self._empty_label.setStyleSheet(
+            f"color: {Colors.TEXT_MUTED}; {font_size_css(12)} {get_font_family_css()}; padding: 16px 0;"
+        )
+
     def _show_empty_state(self):
         """空态提示：区分「库中本无服务商」与「关键词无匹配」两种文案"""
         if self._empty_label is None:
             self._empty_label = QLabel("", self.view)
             self._empty_label.setAlignment(Qt.AlignCenter)
-        self._empty_label.setStyleSheet(
-            f"color: {Colors.TEXT_MUTED}; {font_size_css(12)} {get_font_family_css()}; padding: 16px 0;"
-        )
+        self._apply_empty_style()
         if self._keyword:
-            self._empty_label.setText(f"未找到匹配「{self._keyword}」的服务商")
+            self._empty_label.setText(f"未找到匹配「{self._keyword}」的供应商")
         else:
-            self._empty_label.setText("暂无服务商")
+            self._empty_label.setText("暂无供应商")
         self.viewLayout.addWidget(self._empty_label)
         self._empty_label.show()
 
@@ -590,8 +644,8 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             _confirmed[0] = True
 
         dialog = ConfirmDialog(
-            title="删除服务商",
-            content=f"确定要删除服务商「{item.provider_name}」吗？\n删除后将不再出现在列表中。",
+            title="删除供应商",
+            content=f"确定要删除供应商「{item.provider_name}」吗？\n删除后将不再出现在列表中。",
             confirm_text="删除",
             cancel_text="取消",
             parent=self.window(),
@@ -615,6 +669,15 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             self._adjust_view_size()
             # 同步清理该条目的凭证库残留（历史上只删配置，keyring 条目永久驻留）
             self._purge_credentials(item.config_id)
+            # [长跑 #40] 删除配置后把该 config_id 从 UsageService 活跃轮询退出：
+            # _active_plan_keys/_active_balance_keys 只在 invalidate 时清理，
+            # 保存/删除路径漏调会让已删配置每 60s 继续抓用量/余额（残留轮询）
+            try:
+                from app.core.infra.usage_service import UsageService
+
+                UsageService.get_instance().invalidate(item.config_id)
+            except Exception as e:
+                logger.warning(f"[ProviderList] UsageService 失效失败 config_id={item.config_id}: {e}")
             self.providerChanged.emit(self.providers)
             # 如果删除的是默认服务商，则更新默认服务商
             if self.default_provider == item.config_id or self.default_provider == item.provider_name:
@@ -679,6 +742,8 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
     def refresh_style(self):
         """主题/字体变更时刷新所有服务商行与组头的字体颜色"""
         Colors.refresh()
+        if self._empty_label is not None:
+            self._apply_empty_style()
         for label in self._group_headers:
             try:
                 label.setStyleSheet(self._group_label_style())

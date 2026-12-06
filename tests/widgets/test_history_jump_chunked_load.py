@@ -63,9 +63,14 @@ def _instrument(win, monkeypatch):
     fired: list = []
     monkeypatch.setattr(QTimer, "singleShot", lambda ms, cb: fired.append((ms, cb)))
     calls: list = []
-    win._render_message_to_card = lambda batches, insert_at_top=False, batch_offset=0: calls.append(
-        (batch_offset, len(batches), insert_at_top)
-    )
+    win._estimate_batch_height = lambda batch: 120
+
+    def install(index, height, pos):
+        calls.append(("slot", index, pos))
+        return True
+
+    win._install_batch_placeholder = install
+    win._render_message_to_card = MagicMock()
     win._scroll_to_pending_target = lambda: calls.append(("scroll",))
     return calls, fired
 
@@ -84,9 +89,10 @@ def test_load_history_prepends_one_chunk_per_tick(monkeypatch):
 
     win._load_history_to_index(0)
 
-    assert calls == [(52, 8, True)], "首拍只补 8 批，且插到布局顶部"
+    assert calls == [("slot", i, 0) for i in range(59, 51, -1)]
+    win._render_message_to_card.assert_not_called()
     assert win._visible_batch_start == 52
-    assert [ms for ms, _cb in fired] == [0, 100], "0ms 锚点回补 + 100ms 续拍"
+    assert [ms for ms, _cb in fired] == [0, 8]
 
 
 def test_load_history_drains_to_target_then_scrolls(monkeypatch):
@@ -103,9 +109,8 @@ def test_load_history_drains_to_target_then_scrolls(monkeypatch):
 
     assert win._visible_batch_start == 0
     assert calls[-1] == ("scroll",)
-    assert sum(1 for c in calls if c[0] != "scroll") == 8, "60 批 / 每拍 8 批 = 8 拍"
-    chunks = [c for c in calls if c[0] != "scroll"]
-    assert all(n <= 8 for _off, n, _top in chunks), "任何一拍都不超过步长"
+    assert calls[:-1] == [("slot", i, 0) for i in range(59, -1, -1)]
+    win._render_message_to_card.assert_not_called()
 
 
 def test_load_history_prepend_compensates_scroll_anchor(monkeypatch):
@@ -138,8 +143,20 @@ def test_load_history_tail_chunk_is_clamped(monkeypatch):
 
     win._load_history_to_index(57)
 
-    assert calls == [(57, 3, True)]
+    assert calls == [("slot", i, 0) for i in range(59, 56, -1)]
     assert win._visible_batch_start == 57
+
+
+def test_cancelled_jump_does_not_prepend_more_batches(monkeypatch):
+    win = _make_win(batch_count=60, visible_start=60)
+    calls, fired = _instrument(win, monkeypatch)
+    win._jump_token = object()
+    win._load_history_to_index(0)
+    win._jump_token = object()
+    while fired:
+        _tick(fired)
+    assert win._visible_batch_start == 52
+    assert calls == [("slot", i, 0) for i in range(59, 51, -1)]
 
 
 def test_load_history_already_loaded_scrolls_directly(monkeypatch):
@@ -170,18 +187,30 @@ def test_remove_placeholder_hides_before_reparent(qapp):
     assert layout.indexOf(ph) < 0
 
 
-def test_detach_viewer_hides_before_reparent_in_source():
-    """源码断言：CodeWebViewer detach 先 hide() 再 setParent(None)。
+def test_detach_viewer_is_hidden_before_pool_takes_ownership(qapp, monkeypatch):
+    from app.widgets import message_card
+    from app.widgets.webview_pool import WebViewPool
 
-    构造真实 QWebEngineView 代价高（需 Chromium 初始化），且不可见时行为与
-    实机不一致，故锁源码顺序而非行为。
-    """
-    with open("app/widgets/message_card.py", encoding="utf-8") as f:
-        src = f.read()
-    start = src.index("def detach_viewer(")
-    body = src[start : src.index("self.viewer = None", start)]
-    assert "viewer.hide()" in body, "detach 前必须隐藏 viewer"
-    assert body.index("viewer.hide()") < body.index("viewer.setParent(None)"), "hide 必须在断父之前"
+    container = QWidget()
+    layout = QVBoxLayout(container)
+    viewer = QWidget(container)
+    layout.addWidget(viewer)
+    container.show()
+    card = MagicMock(viewer=viewer, role="assistant", _streaming=False, _viewer_layout=layout)
+    monkeypatch.setattr(message_card, "CodeWebViewer", QWidget)
+
+    def accept_return(widget, light):
+        assert widget is viewer and widget.isHidden()
+        assert widget.parentWidget() is container
+        return True
+
+    monkeypatch.setattr(WebViewPool.get_instance(), "release", accept_return)
+    try:
+        assert MessageCard.detach_viewer(card)
+        assert card.viewer is None and layout.indexOf(viewer) == -1
+    finally:
+        container.close()
+        container.deleteLater()
 
 
 def _make_scroll_win():
@@ -189,9 +218,8 @@ def _make_scroll_win():
     win = _make_win(batch_count=6, visible_start=0)
     win._is_virtual_recycling = False
     win._is_widget_alive = lambda w: True
-    win.chat_layout = MagicMock()
-    win.chat_layout.count.return_value = 0
-    win.chat_layout.itemAt.return_value = None
+    win._test_parent = QWidget()
+    win.chat_layout = QVBoxLayout(win._test_parent)
     sb = MagicMock()
     area = MagicMock()
     area.verticalScrollBar.return_value = sb
@@ -202,20 +230,22 @@ def _make_scroll_win():
 def test_restore_unloaded_batch_before_scroll():
     """目标批次只剩占位时先原位重建再定位（点最后一个历史问题的静默失败）。"""
     win, sb = _make_scroll_win()
-    card = MessageCard(role="user")
+    card = MessageCard(role="user", parent=win._test_parent)
     card._message_index = 5
-    win._batch_placeholders[5] = MagicMock()
-    win.chat_layout.indexOf.return_value = 4
+    ph = QWidget(win._test_parent)
+    win._batch_placeholders[5] = ph
+    win.chat_layout.addWidget(ph)
     rendered = []
 
     def _render(batches, insert_at_top=False, batch_offset=0, anchor_layout_index=None):
+        win.chat_layout.insertWidget(anchor_layout_index, card)
         win._batch_cards[batch_offset] = [card]
         rendered.append((batch_offset, anchor_layout_index))
 
     win._render_message_to_card = _render
     win._scroll_to_batch_index(5, node_index=3)
 
-    assert rendered == [(5, 4)], "按占位所在布局位原位重建，不得追加到末尾"
+    assert rendered == [(5, 0)], "按占位所在布局位原位重建，不得追加到末尾"
     assert sb.setValue.called, "重建后必须定位到目标卡片"
 
 
@@ -228,15 +258,17 @@ def test_pending_target_restores_unloaded_batch():
     回收后，两条查找路径全落空，跳最前面的消息永远失败。
     """
     win, sb = _make_scroll_win()
-    card = MessageCard(role="user")
+    card = MessageCard(role="user", parent=win._test_parent)
     card._message_index = 0
-    win._batch_placeholders[0] = MagicMock()
-    win.chat_layout.indexOf.return_value = 0
+    ph = QWidget(win._test_parent)
+    win._batch_placeholders[0] = ph
+    win.chat_layout.addWidget(ph)
     win._pending_scroll_to_index = 0
     win._pending_scroll_to_batch = 0
     rendered = []
 
     def _render(batches, insert_at_top=False, batch_offset=0, anchor_layout_index=None):
+        win.chat_layout.insertWidget(anchor_layout_index, card)
         win._batch_cards[batch_offset] = [card]
         rendered.append((batch_offset, anchor_layout_index))
 
@@ -250,8 +282,9 @@ def test_pending_target_restores_unloaded_batch():
 def test_scroll_skips_restore_when_cards_alive():
     """卡片仍在时直接定位，不做多余重建。"""
     win, sb = _make_scroll_win()
-    card = MessageCard(role="user")
+    card = MessageCard(role="user", parent=win._test_parent)
     card._message_index = 2
+    win.chat_layout.addWidget(card)
     win._batch_cards[2] = [card]
     win._render_message_to_card = MagicMock()
 
@@ -259,6 +292,32 @@ def test_scroll_skips_restore_when_cards_alive():
 
     win._render_message_to_card.assert_not_called()
     assert sb.setValue.called
+
+
+def test_jump_repairs_first_batch_without_card_or_placeholder(qapp):
+    win, _ = _make_scroll_win()
+    target = win._message_batch[0][0]
+    target["_turn_id"] = "first"
+    after = MessageCard(role="assistant", parent=win._test_parent)
+    after._message_index = 1
+    win.chat_layout.addWidget(after)
+    win._batch_cards[1] = [after]
+
+    def render(batches, *, batch_offset, anchor_layout_index):
+        assert batches == [[target]] and batch_offset == 0
+        card = MessageCard(role="user", parent=win._test_parent)
+        card._turn_id = target["_turn_id"]
+        card._message_index = batch_offset
+        win.chat_layout.insertWidget(anchor_layout_index, card)
+        win._batch_cards[batch_offset] = [card]
+
+    win._render_message_to_card = MagicMock(side_effect=render)
+    win._start_question_card_jump = MagicMock()
+    for _ in range(2):
+        assert win._locate_and_scroll_to_batch(0)
+    win._render_message_to_card.assert_called_once()
+    assert win.chat_layout.indexOf(after) == 1
+    win._start_question_card_jump.assert_called_with(win.chat_layout.itemAt(0).widget())
 
 
 def test_restore_batch_ui_noop_without_placeholder():
@@ -271,9 +330,64 @@ def test_restore_batch_ui_noop_without_placeholder():
     assert win._restore_batch_ui(1) is False, "已渲染批次不重复重建"
     win._message_batch[2] = []
     win._batch_placeholders[2] = MagicMock()
-    win.chat_layout.indexOf.return_value = 1
     assert win._restore_batch_ui(2) is False, "空数据批次不重建"
     win._render_message_to_card.assert_not_called()
+
+
+def test_initial_history_keeps_distant_batches_as_restorable_slots(monkeypatch):
+    win = _make_win(batch_count=6, visible_start=0)
+    win.session_manager = MagicMock()
+    win._visible_batch_end = 6
+    win._reset_bottom_follow = MagicMock()
+    win._first_paint_batch_count = lambda: 2
+    win.chat_layout = MagicMock()
+    win._estimate_batch_height = lambda batch: 120
+    win._install_batch_placeholder = MagicMock(side_effect=[True, False, True, True])
+    win._render_message_to_card = MagicMock()
+    win._update_node_preview = MagicMock()
+    win._refresh_context_usage_indicator = MagicMock()
+    monkeypatch.setattr(QTimer, "singleShot", lambda *args: None)
+
+    win._load_message_batch(initial=True)
+    assert [call.args[0] for call in win._install_batch_placeholder.call_args_list] == [0, 1, 2, 3]
+    calls = win._render_message_to_card.call_args_list
+    assert [(c.kwargs["batch_offset"], len(c.args[0])) for c in calls] == [(1, 1), (4, 2)]
+
+
+def test_estimated_height_ignores_embedded_image_bytes(qapp):
+    from app.widgets.card_viewers import PlainTextViewer
+
+    win = _make_win()
+    viewport = QWidget()
+    viewport.resize(960, 700)
+    win.chat_scroll_area.viewport = lambda: viewport
+
+    def estimate(size, text, attachments=None):
+        blocks = [
+            {"type": "text", "text": text},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * size}},
+        ]
+        return win._estimate_batch_height([{"role": "user", "content": blocks, "_image_attachments": attachments}])
+
+    short = estimate(40, "说明")
+    assert 0 < short < 600
+    assert estimate(4_000_000, "说明") == short
+    assert short < estimate(40, "说明" * 3000) <= PlainTextViewer.MAX_HEIGHT + 150
+    assert estimate(40, "说明", ["a.png", "b.png"]) == estimate(40, "说明", ["a.png"]) > short
+
+
+def test_grouped_tool_results_share_one_reply_height_cap(qapp, monkeypatch):
+    from app.widgets.card_viewers import CodeWebViewer
+
+    win = _make_win()
+    viewport = QWidget()
+    win.chat_scroll_area.viewport = lambda: viewport
+    reply = [{"role": "assistant", "content": "说明"}, {"role": "tool", "content": "结果\n" * 2000}]
+    height = win._estimate_batch_height(reply)
+    assert CodeWebViewer.MAX_HEIGHT <= height < CodeWebViewer.MAX_HEIGHT + 300
+    assert win._estimate_batch_height(reply * 20) == height
+    monkeypatch.setenv("DRIFOX_QT_RENDERER", "1")
+    assert win._estimate_batch_height([{"role": "assistant", "content": "原生长回复\n" * 2000}]) > height
 
 
 if __name__ == "__main__":

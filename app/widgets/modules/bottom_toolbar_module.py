@@ -31,7 +31,7 @@ class BottomToolbarModule(UIModule):
     module_id = "bottom_toolbar"
 
     def build(self, host) -> None:
-        from PySide6.QtCore import Qt
+        from PySide6.QtCore import QSize, Qt
         from PySide6.QtGui import QColor
         from PySide6.QtWidgets import (
             QGraphicsDropShadowEffect,
@@ -218,8 +218,6 @@ class BottomToolbarModule(UIModule):
 
         host._current_provider_name = ""
         host._current_model_name = ""
-        # #4 语义：本窗口用户是否手动选过模型（_on_model_selected_from_popup 置位）。
-        # 同步跟随判定：True → 保持自身选择；False（首次加载/默认态）→ 跟随云端 SelectedModel。
         host._user_manually_selected_model = False
 
         # ===== 工具开关双色分段按钮 =====
@@ -251,7 +249,9 @@ class BottomToolbarModule(UIModule):
         tt_layout.addWidget(host._tool_count_label)
 
         # 恢复按钮（仅 agent 覆盖时显示，不打开卡片即可恢复）
-        host._tool_restore_btn = QPushButton("↺", host._tool_toggle_btn)
+        host._tool_restore_btn = QPushButton(host._tool_toggle_btn)
+        host._tool_restore_btn.setIcon(get_icon("还原"))
+        host._tool_restore_btn.setIconSize(QSize(14, 14))
         host._tool_restore_btn.setObjectName("toolRestoreBtn")
         host._tool_restore_btn.setFixedSize(20, 20)
         host._tool_restore_btn.setCursor(Qt.PointingHandCursor)

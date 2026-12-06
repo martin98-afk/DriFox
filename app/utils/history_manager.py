@@ -26,8 +26,9 @@ import orjson as json
 from loguru import logger
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal
 
-from app.core.conversation.message_content import consolidate_messages, content_to_text
+from app.core.conversation.message_content import consolidate_messages, content_to_text, counts_as_session_input
 from app.core.infra.token_estimator import count_messages_tokens
+from app.plugins.contracts.storage import SessionBulkGetCapability
 from app.utils.utils import deserialize_from_json, get_app_data_dir, serialize_for_json
 
 
@@ -226,6 +227,28 @@ class _ArchiveScanSignals(QObject):
     finished = Signal(int, list)  # request_id, enriched_list
 
 
+# 归档元数据缓存上限。归档目录本身没有条数上限（文件只增不减），缓存若不封顶
+# 会随归档数量线性增长；文件被删除时 _ArchiveScanTask 阶段 3 会反向对账 pop，
+# 但那是「文件消失才释放」，不是上限。512 条 ≈ 300~400KB，超出按插入序淘汰
+# 最旧条目，代价是下一轮扫描重读被淘汰的 JSON（后台线程，单文件毫秒级）。
+_ARCHIVE_META_CACHE_MAX = 512
+
+
+def _archive_meta_put(cache: Dict[str, Tuple[float, Dict]], key: str, value: Tuple[float, Dict]) -> None:
+    """写入归档元数据缓存并按上限淘汰最旧条目。
+
+    调用方必须已持有 cache_lock（threading.Lock 不可重入，故本函数不自锁）。
+    已存在的 key 先 pop 再写，刷新插入序；淘汰按 dict 插入序 FIFO。
+    """
+    cache.pop(key, None)
+    cache[key] = value
+    while len(cache) > _ARCHIVE_META_CACHE_MAX:
+        try:
+            cache.pop(next(iter(cache)))
+        except (StopIteration, KeyError):
+            break
+
+
 class _HistoryLoadSignals(QObject):
     """历史首次加载完成信号：后台预热线程 → 主线程（queued 连接）。
 
@@ -318,7 +341,7 @@ class _ArchiveScanTask(QRunnable):
                     "project": parsed.get("project", ""),
                 }
                 with self._cache_lock:
-                    self._cache[fp_str] = (mtime, info)
+                    _archive_meta_put(self._cache, fp_str, (mtime, info))
                 enriched.append(self._enrich_from_info(fp_str, fp_path, mtime, info))
 
             # 阶段 3：反向对账——归档文件已删除的缓存条目清除（原实现只 add
@@ -364,13 +387,7 @@ class _ArchiveScanTask(QRunnable):
         messages = data.get("messages", []) or []
         msg_count = data.get(
             "message_count",
-            len(
-                [
-                    m
-                    for m in messages
-                    if m.get("role") == "user" and (not m.get("_hook_event") or m.get("_hook_event") == "TeamMail")
-                ]
-            ),
+            sum(map(counts_as_session_input, messages)),
         )
         last_time = data.get("last_time") or data.get("saved_at", "")
         return {
@@ -432,6 +449,13 @@ class HistoryManager:
         # 在写 SQLite；_save_seq 递增序号用于丢弃已被更新请求超越的陈旧快照
         # （防抖 timer 到期与 flush 交叉时，旧快照后完成会覆盖新内容）。
         self._save_write_lock = threading.Lock()
+        # 🛡️ 内存缓存结构锁（跨窗口/跨线程）：HistoryManager 是全局单例，
+        # 多标签页关窗时各自的后台 finalize 线程 + 主线程会并发
+        # pop/insert `_history_sessions`。旧实现按「调用方传入的 index」
+        # 定位替换，下标在并发插入下会漂移 → A 会话的消息被写进 B 会话记录
+        # （标题保留、内容串台，2026-11-27 多标签页实机事故）。
+        # 所有结构变更必须持此锁，且替换一律按 session_id 重新定位。
+        self._history_lock = threading.RLock()
         self._save_seq = 0
         # 🛡️ 在飞写盘计数：_do_save 起线程前把自己登记进来，线程结束（含失败/早退）
         # 时注销。flush / flush_async / 关窗路径据此等待「已交给后台但还没落盘」的写，
@@ -455,7 +479,8 @@ class HistoryManager:
 
         # === 异步归档扫描（性能优化）===
         # _archive_meta_cache：file_path → (mtime, info_dict)
-        # 仅在后台 _ArchiveScanTask 线程内访问，访问路径都用 _archive_cache_lock 保护。
+        # 后台 _ArchiveScanTask 与同步 get_archived_sessions 两处访问，均以
+        # _archive_cache_lock 保护（#41 接入同步缓存复用后语义已变）。
         self._archive_meta_cache: Dict[str, Tuple[float, Dict]] = {}
         self._archive_cache_lock = threading.Lock()
         # 每次发起扫描自增；主线程接收结果时对比 _current_scan_request_id 丢弃过期数据。
@@ -495,20 +520,21 @@ class HistoryManager:
         列表本身已按 updated_at DESC 排序（最新在索引 0），
         因此正向遍历首次出现的即为最新，保留即可。
         """
-        seen_ids = set()
-        unique_sessions = []
-        for session in self._history_sessions:
-            session_id = session.get("session_id")
-            if session_id and session_id not in seen_ids:
-                seen_ids.add(session_id)
-                unique_sessions.append(session)
-        removed = len(self._history_sessions) - len(unique_sessions)
-        if removed > 0:
-            logger.warning(f"[HistoryManager] 移除了 {removed} 个重复会话")
-            self._history_sessions = unique_sessions
-            self._mark_cache_dirty()
-        else:
-            self._history_sessions = unique_sessions
+        with self._history_lock:
+            seen_ids = set()
+            unique_sessions = []
+            for session in self._history_sessions:
+                session_id = session.get("session_id")
+                if session_id and session_id not in seen_ids:
+                    seen_ids.add(session_id)
+                    unique_sessions.append(session)
+            removed = len(self._history_sessions) - len(unique_sessions)
+            if removed > 0:
+                logger.warning(f"[HistoryManager] 移除了 {removed} 个重复会话")
+                self._history_sessions = unique_sessions
+                self._mark_cache_dirty()
+            else:
+                self._history_sessions = unique_sessions
 
     def _init_storage(self):
         """初始化存储层（经 backend 门面获取活跃引擎，行为等价 SessionStore）"""
@@ -590,13 +616,34 @@ class HistoryManager:
         # 首次打开历史面板又用数据库快照覆盖内存记录，导致延迟保存找不到目标。
         self._ensure_history_loaded()
 
+        # perf: 会话查询合并——原 team/pinned/usage/partial-hint 四分支各自调
+        # get_session_by_session_id，每轮保存最多重复 3~4 次全量扫描/SQLite 读。
+        # 四个查询点之间无任何写库动作，同一保存事务窗口内会话状态不变，
+        # 首次查询结果贯穿复用即可；None（无现有记录）语义在各分支照旧。
+        _existing_shared = None
+        _existing_queried = False
+        if session_id and (
+            team_run_id is None
+            or team_name is None
+            or agent_name is None
+            or team_members is None
+            or pinned is None
+            or last_api_prompt_tokens is None
+            or last_api_message_count is None
+            or last_api_prompt_from_usage is None
+            or token_calibration is None
+            or token_calibration_model is None
+        ):
+            _existing_shared = self.get_session_by_session_id(session_id)
+            _existing_queried = True
+
         # 🛡️ None→保留现值：与 update_session 语义对齐，避免 save 分支
         # （会话被挤出 _history_limit 后走 INSERT OR REPLACE）用空串覆盖
         # 团队元数据，导致团队会话从历史分组消失（数据损坏，不可逆）。
         if team_run_id is None or team_name is None or agent_name is None or team_members is None:
             existing = None
             if session_id:
-                existing = self.get_session_by_session_id(session_id)
+                existing = _existing_shared  # perf: 复用合并查询（原为重复查询）
             if existing:
                 if team_run_id is None:
                     team_run_id = existing.get("team_run_id", "") or ""
@@ -617,7 +664,7 @@ class HistoryManager:
         if pinned is None:
             existing_for_pin = None
             if session_id:
-                existing_for_pin = self.get_session_by_session_id(session_id)
+                existing_for_pin = _existing_shared  # perf: 复用合并查询（原为重复查询）
             pinned = bool(existing_for_pin.get("pinned", False)) if existing_for_pin else False
 
         # API 用量字段「None→保留现值」：高频保存路径不带这些字段时，沿用会话
@@ -631,7 +678,7 @@ class HistoryManager:
         }
         _existing_for_usage = None
         if any(v is None for v in _usage_provided.values()) and session_id:
-            _existing_for_usage = self.get_session_by_session_id(session_id)
+            _existing_for_usage = _existing_shared  # perf: 复用合并查询（原为重复查询）
         _usage = self._resolve_api_usage_fields(_usage_provided, _existing_for_usage)
 
         merged_messages = merge_session_messages(messages)
@@ -640,9 +687,13 @@ class HistoryManager:
         # 沿用库里现值，避免占用显示被清零。
         _ctx_hint = None
         if merged_messages and merged_messages[-1].get("_partial") and session_id:
-            _existing_for_hint = self.get_session_by_session_id(session_id)
-            if _existing_for_hint:
-                _ctx_hint = _existing_for_hint.get("context_usage", 0)
+            # perf: 复用合并查询；仅当开头判据未覆盖（全显式保存 + partial 尾巴）
+            # 才补查一次（原实现此处独立查询，查询次数不变）
+            if not _existing_queried:
+                _existing_shared = self.get_session_by_session_id(session_id)
+                _existing_queried = True
+            if _existing_shared:
+                _ctx_hint = _existing_shared.get("context_usage", 0)
         session_record = self._build_session_record(
             merged_messages,
             title,
@@ -662,21 +713,22 @@ class HistoryManager:
         )
         new_session_id = session_record["session_id"]
 
-        # 更新内存缓存
-        existing_index = None
-        for i, s in enumerate(self._history_sessions):
-            if s.get("session_id") == new_session_id:
-                existing_index = i
-                break
+        # 更新内存缓存（结构锁内完成查找+替换，防并发插入导致误删他条记录）
+        with self._history_lock:
+            existing_index = None
+            for i, s in enumerate(self._history_sessions):
+                if s.get("session_id") == new_session_id:
+                    existing_index = i
+                    break
 
-        if existing_index is not None:
-            # 更新现有会话时，移动到列表开头以保持与 SQLite ORDER BY updated_at DESC 一致
-            self._history_sessions.pop(existing_index)
-            self._history_sessions.insert(0, session_record)
-        else:
-            self._history_sessions.insert(0, session_record)
+            if existing_index is not None:
+                # 更新现有会话时，移动到列表开头以保持与 SQLite ORDER BY updated_at DESC 一致
+                self._history_sessions.pop(existing_index)
+                self._history_sessions.insert(0, session_record)
+            else:
+                self._history_sessions.insert(0, session_record)
 
-        self._history_sessions = self._history_sessions[: self._history_limit]
+            self._history_sessions = self._history_sessions[: self._history_limit]
         self._mark_cache_dirty()
 
         # 持久化到 SQLite
@@ -801,20 +853,23 @@ class HistoryManager:
         }
 
     def get_current_title(self, index: int) -> str:
-        if 0 <= index < len(self._history_sessions):
-            return self._history_sessions[index].get("title", "")
+        with self._history_lock:
+            if 0 <= index < len(self._history_sessions):
+                return self._history_sessions[index].get("title", "")
         return ""
 
     def update_session_title(self, index: int, new_title: str):
-        if 0 <= index < len(self._history_sessions):
-            self._history_sessions[index]["title"] = new_title
-            self._cache_dirty = True
+        with self._history_lock:
+            if 0 <= index < len(self._history_sessions):
+                self._history_sessions[index]["title"] = new_title
+                self._cache_dirty = True
 
     def set_user_edited_title(self, index: int, edited: bool = True):
         """标记会话标题已被用户编辑"""
-        if 0 <= index < len(self._history_sessions):
-            self._history_sessions[index]["user_edited_title"] = edited
-            self._cache_dirty = True
+        with self._history_lock:
+            if 0 <= index < len(self._history_sessions):
+                self._history_sessions[index]["user_edited_title"] = edited
+                self._cache_dirty = True
 
 
     def update_topic_summary(self, index: int, summary: str):
@@ -825,16 +880,7 @@ class HistoryManager:
 
 
     def _count_conversation_pairs(self, messages: List[Dict]) -> int:
-        count = 0
-        for msg in messages:
-            # 🛡️ P1 修复（T2）：TeamMail（_hook_event="TeamMail"）视为真实用户轮次，
-            # 与 group_messages_for_display / get_user_round_ranges / batch 前缀计数
-            # 口径一致——此前排除 TeamMail 导致团队会话 message_count 少计（邮件轮次
-            # 不计入），合并条目 message_count 累加也随之偏小。普通会话无 TeamMail
-            # 行为不变；其他 hook（SessionStart 等）仍被排除。
-            if msg.get("role") == "user" and (not msg.get("_hook_event") or msg.get("_hook_event") == "TeamMail"):
-                count += 1
-        return count
+        return sum(map(counts_as_session_input, messages))
 
 
 
@@ -873,7 +919,8 @@ class HistoryManager:
                 # 二次检查 + 条件赋值：查询期间外部可能已加载/注入，
                 # 以外部数据为准，不覆盖（GIL 内条件赋值原子）
                 elif not self._history_loaded:
-                    self._history_sessions = sessions
+                    with self._history_lock:
+                        self._history_sessions = sessions
                     self._deduplicate_history_sessions()
                     self._migrate_if_needed()
                     self._history_loaded = True
@@ -1016,7 +1063,8 @@ class HistoryManager:
                     # 查询失败保留内存现有数据，不得把 _history_sessions 污染成 None
                     logger.warning("[HistoryManager] 跨进程重载查询失败，保留内存现有数据")
                     return
-                self._history_sessions = sessions
+                with self._history_lock:
+                    self._history_sessions = sessions
                 self._deduplicate_history_sessions()
                 self._migrate_if_needed()
                 self._history_loaded = True
@@ -1301,22 +1349,24 @@ class HistoryManager:
 
     def move_to_project(self, index: int, project: str) -> bool:
         """将会话移动到指定项目"""
-        if 0 <= index < len(self._history_sessions):
-            self._history_sessions[index]["project"] = project
+        with self._history_lock:
+            if not (0 <= index < len(self._history_sessions)):
+                return False
             session = self._history_sessions[index]
-            if self._use_sqlite and self._session_store:
-                self._session_store.update_session_project(session.get("session_id"), project)
-            self._persist_session(session)
-            self._mark_cache_dirty()
-            return True
-        return False
+            session["project"] = project
+        if self._use_sqlite and self._session_store:
+            self._session_store.update_session_project(session.get("session_id"), project)
+        self._persist_session(session)
+        self._mark_cache_dirty()
+        return True
 
     def archive_sessions_by_project(self, project: str) -> int:
         """批量归档指定项目的所有会话"""
         if self._use_sqlite and self._session_store:
             count = self._session_store.archive_sessions_by_project(project)
             # 同步内存缓存
-            self._history_sessions = [s for s in self._history_sessions if s.get("project", "默认项目") != project]
+            with self._history_lock:
+                self._history_sessions = [s for s in self._history_sessions if s.get("project", "默认项目") != project]
             self._mark_cache_dirty()
             return count
         return 0
@@ -1354,7 +1404,8 @@ class HistoryManager:
                 continue
 
             # 从内存缓存移除
-            self._history_sessions = [s for s in self._history_sessions if s.get("session_id") != session_id]
+            with self._history_lock:
+                self._history_sessions = [s for s in self._history_sessions if s.get("session_id") != session_id]
 
             # 从 SQLite 删除
             if self._use_sqlite and self._session_store:
@@ -1401,7 +1452,8 @@ class HistoryManager:
         # 🛡️ 守卫 session_id="unknown"（轻量记录缺失 id 时的兜底值）：
         # 避免误删多条无 id 会话的内存记录。
         if session_id != "unknown":
-            self._history_sessions = [s for s in self._history_sessions if s.get("session_id") != session_id]
+            with self._history_lock:
+                self._history_sessions = [s for s in self._history_sessions if s.get("session_id") != session_id]
         self._mark_cache_dirty()
 
         # 从 SQLite 删除
@@ -1412,9 +1464,30 @@ class HistoryManager:
 
     def archive_history(self, index: int) -> bool:
         """归档历史记录"""
-        if 0 <= index < len(self._history_sessions):
-            return self._archive_session_record(self._history_sessions[index])
-        return False
+        with self._history_lock:
+            if not (0 <= index < len(self._history_sessions)):
+                return False
+            record = self._history_sessions[index]
+        return self._archive_session_record(record)
+
+    def delete_history_by_id(self, session_id: str, *, missing_ok: bool = False) -> bool:
+        """永久删除历史记录。等待已交给后台的旧快照，避免删除后被写回。"""
+        self._ensure_history_loaded()
+        if not self._wait_inflight_saves():
+            return False
+        with self._history_lock:
+            index = self.find_index_by_session_id(session_id)
+            if index is None and not missing_ok:
+                return False
+            if self._use_sqlite and (self._session_store is None or not self._session_store.delete_session(session_id)):
+                return False
+            if self._pending_save_session_id == session_id:
+                self._pending_save_session_id = None
+                self._cancel_save_timer()
+            if index is not None:
+                self._history_sessions.pop(index)
+            self._mark_cache_dirty()
+            return True
 
     def remove_session(self, session_id: str, release_messages_only: bool = True) -> bool:
         """从内存缓存移除会话记录（或仅释放其消息体）。
@@ -1435,19 +1508,20 @@ class HistoryManager:
         if not session_id:
             return False
         self._ensure_history_loaded()
-        for i, s in enumerate(self._history_sessions):
-            if s.get("session_id") == session_id:
-                if release_messages_only:
-                    if s.get("messages"):
-                        s["messages"] = []
-                        # 🛡️ 释放态标记：_do_save / flush_async 的空消息守卫据此
-                        # 区分「内存已释放、无数据可写」与「显式清空、就是要写空」。
-                        # 由 _build_session_record 重建记录时自然清除。
-                        s["_messages_released"] = True
-                else:
-                    self._history_sessions.pop(i)
-                    self._mark_cache_dirty()
-                return True
+        with self._history_lock:
+            for i, s in enumerate(self._history_sessions):
+                if s.get("session_id") == session_id:
+                    if release_messages_only:
+                        if s.get("messages"):
+                            s["messages"] = []
+                            # 🛡️ 释放态标记：_do_save / flush_async 的空消息守卫据此
+                            # 区分「内存已释放、无数据可写」与「显式清空、就是要写空」。
+                            # 由 _build_session_record 重建记录时自然清除。
+                            s["_messages_released"] = True
+                    else:
+                        self._history_sessions.pop(i)
+                        self._mark_cache_dirty()
+                    return True
         return False
 
     def release_messages_except(self, active_session_ids: set, extra_skip: "set | None" = None) -> int:
@@ -1543,11 +1617,14 @@ class HistoryManager:
             # 检查是否已存在相同 session_id 的会话
             existing_session_id = session.get("session_id")
             if existing_session_id:
-                existing_index = self.find_index_by_session_id(existing_session_id)
-                if existing_index is not None:
+                if self.find_index_by_session_id(existing_session_id) is not None:
                     # 更新已存在的会话，移动到列表开头以保持与 SQLite ORDER BY updated_at DESC 一致
-                    self._history_sessions.pop(existing_index)
-                    self._history_sessions.insert(0, session)
+                    with self._history_lock:
+                        for i, s in enumerate(self._history_sessions):
+                            if s.get("session_id") == existing_session_id:
+                                self._history_sessions.pop(i)
+                                break
+                        self._history_sessions.insert(0, session)
                     self._mark_cache_dirty()
                     self._schedule_save(existing_session_id)
                     logger.info(f"[HistoryManager] 更新已存在的会话: {existing_session_id}")
@@ -1566,16 +1643,18 @@ class HistoryManager:
                         session["title"] = f"[导入] {session.get('title', '新对话')}"
 
                     # 添加到内存缓存顶部
-                    self._history_sessions.insert(0, session)
-                    self._history_sessions = self._history_sessions[: self._history_limit]
+                    with self._history_lock:
+                        self._history_sessions.insert(0, session)
+                        self._history_sessions = self._history_sessions[: self._history_limit]
                     self._mark_cache_dirty()
                     self._schedule_save(session["session_id"])
                     logger.info(f"[HistoryManager] 导入新会话: {session['session_id']}")
             else:
                 # 没有 session_id，生成一个新的
                 session["session_id"] = uuid.uuid4().hex[:8]
-                self._history_sessions.insert(0, session)
-                self._history_sessions = self._history_sessions[: self._history_limit]
+                with self._history_lock:
+                    self._history_sessions.insert(0, session)
+                    self._history_sessions = self._history_sessions[: self._history_limit]
                 self._mark_cache_dirty()
                 self._schedule_save(session["session_id"])
 
@@ -1687,36 +1766,66 @@ class HistoryManager:
     def get_archived_sessions(self) -> List[Dict]:
         """同步获取归档列表（兼容旧调用方，UI 层请优先使用 scan_archives_async）。
 
-        该方法阻塞主线程：先调用 get_archived_session_count 提示归零，
-        实际读取仍走 N 次文件 I/O。仅在插件/测试场景下使用。
+        该方法阻塞主线程：先调用 get_archived_session_count 提示归零。
+        仅在插件/测试场景下使用。
         """
         archived_files: List[Dict] = []
         if not self.archive_dir.exists():
             return archived_files
 
         try:
+            # (mtime, item) 局部收集：排序复用循环里已 stat 的 mtime，
+            # 免去排序阶段对每条再 getmtime 一次（N 次 stat → 0 次重复 stat）。
+            staged: List[Tuple[float, Dict]] = []
             for json_file in self.archive_dir.glob("*.json"):
+                fp_str = str(json_file)
                 try:
-                    with open(json_file, "r", encoding="utf-8") as f:
-                        data = json.loads(f.read())
-                    archived_files.append(
-                        {
-                            "path": str(json_file),
-                            "name": json_file.name,
+                    mtime = os.path.getmtime(fp_str)
+                except OSError:
+                    mtime = 0.0
+                # 优化点：原行为每次调用都 open+read+parse 全部归档 JSON（主线程
+                # N 次全量读盘，归档一多插件侧每次取列表都是整目录 I/O）；新行为
+                # 按 mtime 复用解析结果——文件未变（mtime 相等）直接取缓存，只有
+                # 新增/变更文件才读盘。缓存写入与后台 _ArchiveScanTask 同结构
+                # （含 last_time/message_count/preview/project 全键），双写者键集
+                # 一致，避免窄缓存污染异步扫描的 enrich 字段；坏文件不进缓存，
+                # mtime 变化后仍会重试（读回内容与原实现逐字段一致）。
+                with self._archive_cache_lock:
+                    cached = self._archive_meta_cache.get(fp_str)
+                info: Optional[Dict] = None
+                if cached is not None and cached[0] == mtime:
+                    info = cached[1]
+                if info is None:
+                    try:
+                        with open(json_file, "r", encoding="utf-8") as f:
+                            data = json.loads(f.read())
+                        info = {
                             "session_id": data.get("session_id", ""),
                             "title": data.get("title", json_file.stem[:50]),
+                            "last_time": data.get("last_time", ""),
+                            "message_count": data.get("message_count", 0),
+                            "preview": data.get("preview", ""),
+                            "project": data.get("project", ""),
                         }
-                    )
-                except Exception:
-                    logger.error(f"[HistoryManager] 读取归档文件失败: {json_file}")
-                    continue
+                        with self._archive_cache_lock:
+                            _archive_meta_put(self._archive_meta_cache, fp_str, (mtime, info))
+                    except Exception:
+                        logger.error(f"[HistoryManager] 读取归档文件失败: {json_file}")
+                        continue
+                archived_files.append(
+                    {
+                        "path": fp_str,
+                        "name": json_file.name,
+                        "session_id": info.get("session_id", ""),
+                        "title": info.get("title", json_file.stem[:50]),
+                    }
+                )
+                staged.append((mtime, archived_files[-1]))
         except Exception:
             pass
 
-        archived_files.sort(
-            key=lambda x: os.path.getmtime(x["path"]),
-            reverse=True,
-        )
+        staged.sort(key=lambda x: x[0], reverse=True)
+        archived_files = [item for _, item in staged]
         return archived_files
 
     def get_session_by_index(self, index: int) -> Optional[List[Dict]]:
@@ -1738,6 +1847,13 @@ class HistoryManager:
             )
         return None
 
+
+    def get_pin_state(self, session_id: str) -> Optional[bool]:
+        """只读历史元数据，None 表示当前对话尚未进入历史。"""
+        self._ensure_history_loaded()
+        with self._history_lock:
+            index = self.find_index_by_session_id(session_id)
+            return None if index is None else bool(self._history_sessions[index].get("pinned"))
 
     def set_session_pinned(self, session_id: str, pinned: bool) -> bool:
         """设置会话置顶标记（改内存 + 持久化 pinned 列，不动消息）
@@ -1778,56 +1894,83 @@ class HistoryManager:
         return sorted(projects)
 
     def find_index_by_session_id(self, session_id: str) -> Optional[int]:
-        """根据 session_id 查找索引"""
+        """根据 session_id 查找索引（仅供展示/判定，写入请用 update_session_by_id）"""
         if not session_id:
             return None
-        for i, session in enumerate(self._history_sessions):
-            if session.get("session_id") == session_id:
-                return i
+        with self._history_lock:
+            for i, session in enumerate(self._history_sessions):
+                if session.get("session_id") == session_id:
+                    return i
         return None
 
-    def get_session_by_session_id(self, session_id: str) -> Optional[Dict]:
-        """根据 session_id 获取会话（内存优先，SQLite 兜底）
+    def peek_session_record(self, session_id: str) -> Optional[Dict]:
+        """读取内存索引，可含完整消息；缺失时不补读正文。"""
+        with self._history_lock:
+            return next((s for s in self._history_sessions if s.get("session_id") == session_id), None)
 
-        💡 内存优化：如果内存缓存的 messages 为空（轻量模式），
-        自动从 SQLite 按需加载并回填，避免启动时一次性反序列化所有消息。
-        """
+    def peek_session_messages(self, session_id: str) -> Optional[List[Dict]]:
+        """仅查当前内存记录，未命中交由聊天窗口的后台读取路径处理。"""
+        record = self.peek_session_record(session_id)
+        return (record.get("messages") or None) if record is not None else None
+
+    def get_session_by_session_id(self, session_id: str, *, cache_messages: bool = True) -> Optional[Dict]:
+        """内存优先读取记录。打开聊天时由调用方持有从磁盘读取的正文，列表可继续只持有元数据。"""
         if not session_id:
             return None
-        # 1. 先从内存缓存查找（快速路径）
-        for session in self._history_sessions:
-            if session.get("session_id") == session_id:
-                # 如果 messages 为空（轻量模式），从 SQLite 懒加载
-                if not session.get("messages") and self._session_store and self._session_store.is_initialized:
-                    full = self._session_store.get_session(session_id)
-                    if full:
-                        messages = full.get("messages", [])
-                        # [T2f 修复 a] 懒回填改全量物化：主 blob 是轻量消息
-                        # （剥离字段在 session_msg_extras 表），必须按 _x_idx
-                        # 合并回填；轻量消息进保存链会丢历史 extras（2026-09-12
-                        # 根因的读取侧一半）。
-                        extras = self._session_store.load_msg_extras(session_id)
-                        if extras:
-                            from app.core.store.session_repository import merge_extras_into
+        record = self.peek_session_record(session_id)
+        if record is not None and record.get("messages"):
+            return record
+        store = self._session_store
+        if not store or not store.is_initialized:
+            return record
+        get_record = getattr(store, "get_session", None) or store.get
+        full = get_record(session_id)
+        if not full:
+            return record
+        if record is None:
+            deep_read = getattr(store, "get_full_messages", None)
+            if not cache_messages and self._use_sqlite and callable(deep_read):
+                # 列表外的老会话沿用深读入口，保留旧版内嵌图片的落盘迁移。
+                messages = deep_read(session_id)
+                if messages:
+                    full["messages"] = messages
+                return full
+            if cache_messages:
+                return full
+        messages = full.get("messages", [])
+        load_extras = getattr(store, "load_msg_extras", None)
+        extras = load_extras(session_id) if callable(load_extras) else None
+        if extras:
+            from app.core.store.session_repository import merge_extras_into
 
-                            merge_extras_into(messages, extras)
-                        session["messages"] = messages
-                        session["message_count"] = full.get("message_count", len(messages))
-                        # system_prompt 轻量列表不再加载，借这次全量查询回填
-                        # （full 已含该字段，零额外 I/O）
-                        if session.get("system_prompt") is None:
-                            session["system_prompt"] = full.get("system_prompt", "")
-                return session
-        # 2. 内存没有则直接查 SQLite（跨窗口同步最新数据）
-        if self._session_store and self._session_store.is_initialized:
-            return self._session_store.get_session(session_id)
-        return None
+            merge_extras_into(messages, extras)
+        if record is None:
+            return full
+        target = record if cache_messages else dict(record)
+        target["messages"] = messages
+        target["message_count"] = full.get("message_count", len(messages))
+        # 轻量索引的压缩状态和摘要缓存都是空占位，真正打开时跟随完整记录。
+        for key in ("compaction_state", "compaction_cache"):
+            if key in full:
+                target[key] = full[key]
+        if target.get("system_prompt") is None:
+            target["system_prompt"] = full.get("system_prompt", "")
+        return target
 
     def get_session_messages(self, session_id: str) -> Optional[List[Dict]]:
         """根据 session_id 获取会话的消息列表
 
         💡 内存优化：委托 get_session_by_session_id 处理懒加载，
         避免启动时一次性反序列化所有消息。
+
+        [I8] 双读去重：切会话路径先调 get_session_by_session_id（懒回填后
+        内存记录即合并 extras 的全量消息），紧随的本次调用原实现会再走
+        get_full_messages 把同一会话大 blob 完整重读解压一遍。现在优先复用
+        _history_sessions 内已持有非空 messages 的记录（懒回填/本窗口保存
+        写入，均为全量形态）；⚠ 只信任内存列表内的记录——
+        get_session_by_session_id 的 SQLite 直查分支返回未合并 extras 的
+        剥离态，不能当全量用。跨窗口一致性权衡：内存记录可能落后于他窗
+        刚写入的 DB（多窗同会话并发写为边界场景），换取砍掉一整次全量 I/O。
 
         🛡️ 必须返回全量消息（主 blob + session_msg_extras 合并）：
         SQLite 主 blob 的历史消息已被剥离 arguments/diff/reasoning_content
@@ -1841,6 +1984,10 @@ class HistoryManager:
         if not session_id:
             return None
         if self._use_sqlite and self._session_store and self._session_store.is_initialized:
+            # [I8] 内存命中复用（懒回填/保存链写入的全量形态）
+            messages = self.peek_session_messages(session_id)
+            if messages is not None:
+                return messages
             full = self._session_store.get_full_messages(session_id)
             if full:
                 return full
@@ -1848,6 +1995,56 @@ class HistoryManager:
         if session:
             return session.get("messages", [])
         return None
+
+    def get_sessions_messages_bulk(self, session_ids: List[str]) -> Dict[str, List[Dict]]:
+        """[I8] 批量取多会话全量消息（团队恢复循环读批量化）。
+
+        引擎实现 SessionBulkGetCapability（get_by_ids）时：主 blob 1~2 次
+        IN 查询取回全部成员会话（原 N 次 SELECT * 全 blob 读），extras 仍按
+        会话 load_msg_extras 小查询补合并（行数少、走 idx_msg_extras_session，
+        非瓶颈）。引擎不支持或批量失败时回退逐会话 get_session_messages
+        （与原循环单读语义一致，第三方引擎零波及）。
+
+        Returns:
+            {session_id: 全量消息列表}；查不到/失败的 sid 不出现在结果中。
+        """
+        ids = [sid for sid in (session_ids or []) if sid]
+        if not ids:
+            return {}
+        store = self._session_store
+        if not (self._use_sqlite and store and store.is_initialized):
+            return {}
+        bulk: Dict[str, Dict] = {}
+        try:
+            if isinstance(store, SessionBulkGetCapability):
+                bulk = store.get_by_ids(ids) or {}
+        except Exception as e:
+            logger.warning(f"[HistoryManager] 批量取会话失败，回退逐会话读取: {e}")
+            bulk = {}
+        if not bulk:
+            # 能力缺失或批量失败：回退逐会话单读（原语义）
+            out: Dict[str, List[Dict]] = {}
+            for sid in ids:
+                msgs = self.get_session_messages(sid)
+                if msgs:
+                    out[sid] = msgs
+            return out
+        out = {}
+        for sid in ids:
+            sess = bulk.get(sid)
+            if not sess:
+                continue
+            messages = sess.get("messages", []) or []
+            try:
+                extras = store.load_msg_extras(sid)
+                if extras:
+                    from app.core.store.session_repository import merge_extras_into
+
+                    merge_extras_into(messages, extras)
+            except Exception as e:  # noqa: BLE001 — 单会话 extras 失败降级轻量，不拖垮整批
+                logger.warning(f"[HistoryManager] 批量 extras 合并失败 {sid[:8]}: {e}")
+            out[sid] = messages
+        return out
 
     def get_team_sessions_by_run_id(self, run_id: str) -> List[Dict]:
         """按团队 run_id 获取全部成员会话（轻量，不含 messages）。
@@ -2001,7 +2198,62 @@ class HistoryManager:
         agent_name: str = None,
         team_members: str = None,
     ):
-        """更新会话
+        """更新会话（index 兼容入口）。
+
+        ⚠️ index 只用来取一次目标 session_id，真正的替换由
+        ``update_session_by_id`` 在结构锁内按 session_id 重新定位。
+        HistoryManager 是全局单例：多标签页关窗时，各窗口的后台 finalize
+        线程与主线程会并发 pop/insert ``_history_sessions``，调用方算出的
+        index 在到达这里时可能已经指向别的会话（2026-11-27 实机事故：
+        消石灰会话内容被写进「欢迎卡片插件评估」记录，标题保留内容串台）。
+        新代码请直接调 ``update_session_by_id``。
+        """
+        self._ensure_history_loaded()
+        with self._history_lock:
+            if not (0 <= index < len(self._history_sessions)):
+                return
+            session_id = self._history_sessions[index].get("session_id")
+        if not session_id:
+            return
+        self.update_session_by_id(
+            session_id,
+            messages,
+            compaction_state=compaction_state,
+            compaction_cache=compaction_cache,
+            system_prompt=system_prompt,
+            project=project,
+            worktree_path=worktree_path,
+            last_api_prompt_tokens=last_api_prompt_tokens,
+            last_api_message_count=last_api_message_count,
+            last_api_prompt_from_usage=last_api_prompt_from_usage,
+            token_calibration=token_calibration,
+            token_calibration_model=token_calibration_model,
+            team_run_id=team_run_id,
+            team_name=team_name,
+            agent_name=agent_name,
+            team_members=team_members,
+        )
+
+    def update_session_by_id(
+        self,
+        session_id: str,
+        messages: List[Dict],
+        compaction_state: Dict = None,
+        compaction_cache: Dict = None,
+        system_prompt: str = None,
+        project: str = None,
+        worktree_path: str = None,
+        last_api_prompt_tokens: Optional[int] = None,
+        last_api_message_count: Optional[int] = None,
+        last_api_prompt_from_usage: Optional[bool] = None,
+        token_calibration: Optional[float] = None,
+        token_calibration_model: Optional[str] = None,
+        team_run_id: str = None,
+        team_name: str = None,
+        agent_name: str = None,
+        team_members: str = None,
+    ) -> bool:
+        """按 session_id 更新会话（并发安全的唯一写入口，命中返回 True）。
 
         team_run_id/team_name/agent_name/team_members 为 None 时保留现有值
         （最小侵入，不传则不触碰团队元数据），传入非 None 才更新——避免
@@ -2011,50 +2263,71 @@ class HistoryManager:
         每轮消息都跑的高频路径，不带这些字段时必须沿用，否则 API 返回的精确
         上下文占用会在第一轮保存后即被清零。
         """
-        if 0 <= index < len(self._history_sessions):
-            merged_messages = merge_session_messages(messages)
-            # 🛡️ 落地前清理孤立 tool_calls，保证下一轮加载时消息天然干净
-            merged_messages = _clean_orphan_tool_calls(merged_messages)
-            existing = self._history_sessions[index]
-            _usage = self._resolve_api_usage_fields(
-                {
-                    "last_api_prompt_tokens": last_api_prompt_tokens,
-                    "last_api_message_count": last_api_message_count,
-                    "last_api_prompt_from_usage": last_api_prompt_from_usage,
-                    "token_calibration": token_calibration,
-                    "token_calibration_model": token_calibration_model,
-                },
-                existing,
-            )
-            updated = self._build_session_record(
-                merged_messages,
-                title=existing.get("title"),
-                session_id=existing.get("session_id"),
-                compaction_state=(
-                    compaction_state if compaction_state is not None else existing.get("compaction_state", {})
-                ),
-                compaction_cache=(
-                    compaction_cache if compaction_cache is not None else existing.get("compaction_cache", {})
-                ),
-                system_prompt=(
-                    system_prompt
-                    if system_prompt is not None
-                    else self._resolve_existing_system_prompt(existing)
-                ),
-                project=project if project is not None else existing.get("project", "默认项目"),
-                worktree_path=worktree_path if worktree_path is not None else existing.get("worktree_path", ""),
-                **_usage,
-                team_run_id=team_run_id if team_run_id is not None else existing.get("team_run_id", ""),
-                team_name=team_name if team_name is not None else existing.get("team_name", ""),
-                agent_name=agent_name if agent_name is not None else existing.get("agent_name", ""),
-                team_members=team_members if team_members is not None else existing.get("team_members", ""),
-                context_usage_hint=existing.get("context_usage", 0),
-            )
-            # 移动到列表开头以保持与 SQLite ORDER BY updated_at DESC 一致
-            self._history_sessions.pop(index)
-            self._history_sessions.insert(0, updated)
-            self._mark_cache_dirty()
-            self._schedule_save(existing.get("session_id"))
+        if not session_id:
+            return False
+        self._ensure_history_loaded()
+        # 1) 锁内取目标记录引用。只读其元数据（title/project/team_*），
+        #    构造期间即使主线程把它替换掉，旧 dict 内容也不会被改写。
+        with self._history_lock:
+            existing = None
+            for s in self._history_sessions:
+                if s.get("session_id") == session_id:
+                    existing = s
+                    break
+        if existing is None:
+            return False
+
+        merged_messages = merge_session_messages(messages)
+        # 🛡️ 落地前清理孤立 tool_calls，保证下一轮加载时消息天然干净
+        merged_messages = _clean_orphan_tool_calls(merged_messages)
+        _usage = self._resolve_api_usage_fields(
+            {
+                "last_api_prompt_tokens": last_api_prompt_tokens,
+                "last_api_message_count": last_api_message_count,
+                "last_api_prompt_from_usage": last_api_prompt_from_usage,
+                "token_calibration": token_calibration,
+                "token_calibration_model": token_calibration_model,
+            },
+            existing,
+        )
+        updated = self._build_session_record(
+            merged_messages,
+            title=existing.get("title"),
+            session_id=session_id,
+            compaction_state=(
+                compaction_state if compaction_state is not None else existing.get("compaction_state", {})
+            ),
+            compaction_cache=(
+                compaction_cache if compaction_cache is not None else existing.get("compaction_cache", {})
+            ),
+            system_prompt=(
+                system_prompt if system_prompt is not None else self._resolve_existing_system_prompt(existing)
+            ),
+            project=project if project is not None else existing.get("project", "默认项目"),
+            worktree_path=worktree_path if worktree_path is not None else existing.get("worktree_path", ""),
+            **_usage,
+            team_run_id=team_run_id if team_run_id is not None else existing.get("team_run_id", ""),
+            team_name=team_name if team_name is not None else existing.get("team_name", ""),
+            agent_name=agent_name if agent_name is not None else existing.get("agent_name", ""),
+            team_members=team_members if team_members is not None else existing.get("team_members", ""),
+            context_usage_hint=existing.get("context_usage", 0),
+        )
+        # 2) 锁内按 id 重新定位并替换（移动到列表头，保持与 SQLite
+        #    ORDER BY updated_at DESC 一致）。期间不会有别的线程插入导致错位。
+        with self._history_lock:
+            replaced = False
+            for i, s in enumerate(self._history_sessions):
+                if s.get("session_id") == session_id:
+                    self._history_sessions.pop(i)
+                    self._history_sessions.insert(0, updated)
+                    replaced = True
+                    break
+            if not replaced:
+                # 构造期间被移除（归档/删除/历史重载）：写回内存，避免静默丢失
+                self._history_sessions.insert(0, updated)
+        self._mark_cache_dirty()
+        self._schedule_save(session_id)
+        return True
 
     def save_cleared_session(
         self,
@@ -2091,12 +2364,15 @@ class HistoryManager:
             return False
         if not session_id:
             return False
-        index = self.find_index_by_session_id(session_id)
-        if index is None:
+        with self._history_lock:
+            existing = None
+            for s in self._history_sessions:
+                if s.get("session_id") == session_id:
+                    existing = s
+                    break
+        if existing is None:
             logger.warning(f"[HistoryManager] 清空会话不在内存记录中，跳过落库: {session_id[:8]}...")
             return False
-
-        existing = self._history_sessions[index]
         _usage = self._resolve_api_usage_fields(
             {
                 "last_api_prompt_tokens": api_usage_kwargs.get("last_api_prompt_tokens"),
@@ -2127,8 +2403,16 @@ class HistoryManager:
             team_members=existing.get("team_members", ""),
             pinned=existing.get("pinned", False),
         )
-        self._history_sessions.pop(index)
-        self._history_sessions.insert(0, cleared)
+        with self._history_lock:
+            replaced = False
+            for i, s in enumerate(self._history_sessions):
+                if s.get("session_id") == session_id:
+                    self._history_sessions.pop(i)
+                    self._history_sessions.insert(0, cleared)
+                    replaced = True
+                    break
+            if not replaced:
+                self._history_sessions.insert(0, cleared)
         self._mark_cache_dirty()
 
         # 该会话若已有排队中的延迟保存，先作废：目标记录已被替换为清空版，
@@ -2258,10 +2542,11 @@ class HistoryManager:
 
         # 主线程捕获待保存快照引用（列表遍历不与后台写盘并发）
         target = None
-        for session in self._history_sessions:
-            if session.get("session_id") == pending_id:
-                target = session
-                break
+        with self._history_lock:
+            for session in self._history_sessions:
+                if session.get("session_id") == pending_id:
+                    target = session
+                    break
         self._pending_save_session_id = None
         if target is None:
             logger.debug(f"[HistoryManager] 待保存会话不在列表中: {pending_id[:8]}...")
@@ -2377,13 +2662,18 @@ class HistoryManager:
                 self._save_inflight -= 1
             self._save_cond.notify_all()
 
-    def _wait_inflight_saves(self, timeout: float = 5.0) -> bool:
+    def _wait_inflight_saves(self, timeout: float = 2.0) -> bool:
         """等待所有已交给后台线程的写盘结束（返回 False = 超时）。
 
         为什么需要：_do_save / flush_async 都在**起线程之前**就把
         _pending_save_session_id 置 None，flush() 只看 pending 会判定「无事可做」
         直接跳过 → 进程退出时 daemon 写线程被静默杀掉，最后一次保存丢失。
         本方法补上「等已交出去的写」这一环，flush() 之后才能安全地穿透提交。
+
+        [I1] 超时 5s→2s：本方法在调用线程同步等待（含主线程停止路径），
+        5s 上限意味着最坏卡 UI 一拍 5 秒；大会话写盘常态 700ms 级、带 3 次
+        重试也在 2s 内可完成，2s 足够覆盖正常在飞写。超时仍走 ERROR 告警
+        （下方日志），退出链后续由 DatabaseManager.close 的 flush 兜底。
         """
         deadline = time.monotonic() + timeout
         with self._save_cond:
@@ -2613,10 +2903,7 @@ class HistoryManager:
         safe_name = sanitize_filename(project_name[:50])
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         zip_filename = f"{safe_name}_{timestamp}.drifox_project"
-        from app.utils.share_records import ensure_dirs, get_projects_dir
-
-        ensure_dirs()
-        zip_dir = get_projects_dir()
+        zip_dir = get_app_data_dir() / "share" / "projects"
         zip_dir.mkdir(parents=True, exist_ok=True)
         zip_path = zip_dir / zip_filename
 
@@ -2874,10 +3161,13 @@ class HistoryManager:
                         # 检查是否已存在
                         existing_id = session.get("session_id", "")
                         if existing_id:
-                            existing_index = self.find_index_by_session_id(existing_id)
-                            if existing_index is not None:
-                                # 更新已存在会话
-                                self._history_sessions[existing_index] = session
+                            if self.find_index_by_session_id(existing_id) is not None:
+                                # 更新已存在会话（锁内按 id 重新定位，防下标漂移）
+                                with self._history_lock:
+                                    for i, s in enumerate(self._history_sessions):
+                                        if s.get("session_id") == existing_id:
+                                            self._history_sessions[i] = session
+                                            break
                                 self._schedule_save(existing_id)
                                 imported_count += 1
                                 continue
@@ -2885,7 +3175,8 @@ class HistoryManager:
                         # 新会话
                         if not existing_id:
                             session["session_id"] = uuid.uuid4().hex[:8]
-                        self._history_sessions.insert(0, session)
+                        with self._history_lock:
+                            self._history_sessions.insert(0, session)
                         self._schedule_save(session["session_id"])
                         imported_count += 1
                     except Exception as e:

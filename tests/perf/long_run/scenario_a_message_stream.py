@@ -189,7 +189,7 @@ if __name__ == "__main__":
     # 独立运行（需先有 QApplication）
     from PySide6.QtWidgets import QApplication
 
-    _app = QApplication.instance() or QApplication(sys.argv)
+    _app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
     duration = 30.0
     if env_full_mode():

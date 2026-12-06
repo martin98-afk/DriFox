@@ -1,24 +1,102 @@
 # -*- coding: utf-8 -*-
 """TabManagerWindow 组件测试"""
 
+import gc
 from types import SimpleNamespace
 
 import pytest
+from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import QLabel
 
 from app.widgets.tab_manager_window import TabManagerWindow, EmptyStateWidget
 
 
+# 本文件每个用例各建一个 TabManagerWindow（含全量子 widget），统一登记到此处，
+# 由 reset_singleton 的 teardown 集中销毁
+_CREATED_WINDOWS = []
+
+
+def _destroy_created_windows():
+    """显式销毁本用例创建的窗口，并泵到 DeferredDelete 落地
+
+    qtbot.addWidget 只调 deleteLater：事件只是投递，processEvents() 不消费
+    DeferredDelete，必须 sendPostedEvents(None, QEvent.DeferredDelete)。
+    之后还要清掉 Python 侧强引用（_instance / TrayManager / 登记表）并
+    gc.collect()，否则 wrapper 留在 gc 里，探针（gc.get_objects）数得到。
+    """
+    if not _CREATED_WINDOWS:
+        return
+    for tm in _CREATED_WINDOWS:
+        try:
+            tm.hide()
+            tm.setParent(None)
+            tm.deleteLater()
+        except RuntimeError:
+            continue  # C++ 对象已销毁
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    QCoreApplication.processEvents()
+    _CREATED_WINDOWS.clear()
+    TabManagerWindow._instance = None
+    try:
+        from app.tray_manager import TrayManager
+
+        TrayManager.get_instance()._tab_manager_window = None
+    except Exception:
+        pass
+    # GlobalCardController 是模块级单例，持有 _tab_manager 强引用：不清它，
+    # 被删 window 的 wrapper 仍从单例可达，gc 收不掉（实测残留 1~2 个）
+    try:
+        from app.widgets.cards import global_card_controller as _gcc
+
+        _gcc._controller = None
+    except Exception:
+        pass
+    gc.collect()
+    QCoreApplication.processEvents()
+
+
 @pytest.fixture(autouse=True)
 def reset_singleton():
-    """每个测试前后重置单例与 TrayManager 引用"""
+    """每个测试前后重置单例与 TrayManager 引用
+
+    teardown 里销毁本用例创建的窗口：本 fixture 最先 setup，因而最后
+    teardown，此时 qtbot 已释放它对 widget 的引用，gc.collect() 才能真正
+    回收 wrapper（放在后 setup 的 fixture 里会因 qtbot 仍持有而收不掉，
+    实测 alive 停在 1~3 不归零）。
+    """
     from app.tray_manager import TrayManager
 
     TabManagerWindow._instance = None
     TrayManager.get_instance()._tab_manager_window = None
     yield
+    _destroy_created_windows()
     TabManagerWindow._instance = None
     TrayManager.get_instance()._tab_manager_window = None
+
+
+@pytest.fixture(autouse=True)
+def two_phase_construction_complete(monkeypatch):
+    """两阶段构造契约适配（T6b）：create_instance 后补建阶段二。
+
+    T6b 后 create_instance 只产出壳期实例（基座+标题栏+空骨架），TabPanel/
+    _content_area/_splitter 等由 complete_construction() 补建（生产路径由
+    main._show_popup 驱动）。本文件测试均为完整态行为测试，在 fixture 层
+    统一包装 create_instance 驱动 complete，模拟主路径；幂等 flag 保证
+    兜底路径重复驱动零开销。
+
+    ★ 建出的实例登记到 _CREATED_WINDOWS，由 reset_singleton 的 teardown
+    统一销毁（该 fixture 最后 teardown，那时 qtbot 引用已释放）。
+    """
+    original = TabManagerWindow.create_instance.__func__
+
+    def create_and_complete(cls, parent=None):
+        tm = original(cls, parent)
+        tm.complete_construction()
+        _CREATED_WINDOWS.append(tm)
+        return tm
+
+    monkeypatch.setattr(TabManagerWindow, "create_instance", classmethod(create_and_complete))
+    yield
 
 
 class TestEmptyStateWidget:
@@ -215,20 +293,14 @@ class TestChatWrapperWheelForward:
         assert tm._forward_wheel_to_scroll_area(ev) is True
         assert chat_area.verticalScrollBar().value() > 0
 
-    def test_event_filter_wheel_accepted(self, qtbot):
-        """eventFilter 收到 Wheel 且转发成功时返回 True 并 accept"""
-        from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    @staticmethod
+    def _wheel_at(x: int, y: int):
+        from PySide6.QtCore import QPoint, QPointF, Qt
         from PySide6.QtGui import QWheelEvent
 
-        tm = TabManagerWindow.create_instance()
-        qtbot.addWidget(tm)
-        chat_area = self._make_scroll_area(qtbot)
-        win = SimpleNamespace(chat_scroll_area=chat_area)
-        tm.get_current_window = lambda: win
-
-        ev = QWheelEvent(
-            QPointF(10, 10),
-            QPointF(10, 10),
+        return QWheelEvent(
+            QPointF(x, y),
+            QPointF(x, y),
             QPoint(0, 0),
             QPoint(0, -120),
             Qt.NoButton,
@@ -236,10 +308,61 @@ class TestChatWrapperWheelForward:
             Qt.NoScrollPhase,
             False,
         )
+
+    @staticmethod
+    def _prepare_padded_wrapper(tm, pad: int = 60):
+        """让 wrapper 左右各留 pad 空白，返回 (留白点, 内容点)（wrapper 局部坐标）"""
+        from PySide6.QtCore import QPoint
+        from PySide6.QtWidgets import QApplication
+
+        tm._chat_wrapper.resize(400, 300)
+        QApplication.processEvents()
+        tm._chat_wrapper_layout.setContentsMargins(pad, 0, pad, 0)
+        tm._chat_wrapper_layout.activate()
+        QApplication.processEvents()
+        geo = tm._content_stack.geometry()
+        assert geo.left() >= pad, f"内容区未按留白内缩: {geo}"
+        padding_pt = QPoint(max(1, geo.left() // 2), 10)
+        return padding_pt, geo.center()
+
+    def test_event_filter_wheel_accepted(self, qtbot):
+        """留白区 Wheel：转发到 chat_scroll_area 并 accept"""
+        tm = TabManagerWindow.create_instance()
+        qtbot.addWidget(tm)
+        chat_area = self._make_scroll_area(qtbot)
+        win = SimpleNamespace(chat_scroll_area=chat_area)
+        tm.get_current_window = lambda: win
+
+        padding_pt, content_pt = self._prepare_padded_wrapper(tm)
+        assert tm._chat_wrapper.childAt(padding_pt) is None
+        assert tm._chat_wrapper.childAt(content_pt) is not None
+
+        ev = self._wheel_at(padding_pt.x(), padding_pt.y())
         handled = tm.eventFilter(tm._chat_wrapper, ev)
         assert handled is True
         assert ev.isAccepted() is True
         assert chat_area.verticalScrollBar().value() > 0
+
+    def test_event_filter_wheel_from_child_not_forwarded(self, qtbot):
+        """回归：子控件冒泡上来的 Wheel 不得转发给消息列表
+
+        输入框（或卡片内滚动体）滚到顶/底后未消费的 Wheel 沿父链冒泡到
+        _chat_wrapper，此时 pos 落在子控件上；此前被无差别转发给
+        chat_scroll_area，表现为输入框滚动带动消息列表一起滚。
+        """
+        tm = TabManagerWindow.create_instance()
+        qtbot.addWidget(tm)
+        chat_area = self._make_scroll_area(qtbot)
+        win = SimpleNamespace(chat_scroll_area=chat_area)
+        tm.get_current_window = lambda: win
+
+        _padding_pt, content_pt = self._prepare_padded_wrapper(tm)
+        assert tm._chat_wrapper.childAt(content_pt) is not None
+
+        ev = self._wheel_at(content_pt.x(), content_pt.y())
+        handled = tm.eventFilter(tm._chat_wrapper, ev)
+        assert handled is False
+        assert chat_area.verticalScrollBar().value() == 0
 
     def test_event_filter_other_widget_ignored(self, qtbot):
         """非 wrapper 对象上的 Wheel 不拦截"""
@@ -266,15 +389,9 @@ class TestChatWrapperWheelForward:
 
 
 class TestSidebarAutoExpandAfterSqueeze:
-    """回归：折叠态拉宽窗口应退出折叠（含手动按钮折叠来源）
+    """窗口或卡片改变布局后，保留用户手动折叠的左栏。"""
 
-    原 bug：手动拖窄自动折叠可退出，但点击折叠按钮(_collapsed_by_squeeze=False)
-    后拉宽退不出——窗口拉宽路径(_maybe_auto_expand_after_squeeze,
-    growth_required=True) 的 _collapsed_by_squeeze 守卫把手动折叠挡掉。
-    """
-
-    def test_button_collapse_then_window_widen_expands(self, qtbot):
-        """点击折叠按钮后主动拉宽窗口应退出折叠（修复核心场景）"""
+    def test_button_collapse_then_window_widen_stays_collapsed(self, qtbot):
         from unittest.mock import MagicMock, patch
 
         tm = TabManagerWindow.create_instance()
@@ -294,10 +411,8 @@ class TestSidebarAutoExpandAfterSqueeze:
 
         with patch.object(tm, "_on_sidebar_toggled") as m_toggle:
             tm._maybe_auto_expand_after_squeeze(growth_required=True)
-            qtbot.wait(20)
-
-        assert panel._collapsed is False, "点击折叠按钮后拉宽窗口应自动退出折叠"
-        m_toggle.assert_called_once_with(False)
+        assert panel._collapsed is True
+        m_toggle.assert_not_called()
 
     def test_button_collapse_then_overlay_close_keeps_collapsed(self, qtbot):
         """手动折叠 + 关闭卡片 relayout(growth_required=False) 不应被动撑开

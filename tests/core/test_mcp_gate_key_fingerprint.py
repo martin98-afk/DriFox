@@ -35,6 +35,9 @@ def _no_settings_disk_write(monkeypatch):
     """确认白名单写入禁止落盘，只改内存态（防污染真实 app.config）。"""
     from app.utils.config import Settings
 
+    monkeypatch.setattr(mcp_lsp_safety, "_PENDING_CONFIRM", set())
+    monkeypatch.setattr(mcp_lsp_safety, "_SESSION_DENIED", set())
+    monkeypatch.setattr(Settings.get_instance().confirmed_plugin_servers, "value", [])
     monkeypatch.setattr(Settings, "set", lambda self, attr, value, save=False: setattr(attr, "value", value))
 
 
@@ -148,8 +151,8 @@ def test_confirm_via_card_key_unblocks_gate(tmp_path):
         cfg.confirmed_plugin_servers.value = saved
 
 
-def test_deny_via_card_key_blocks_session(tmp_path):
-    """拒绝闭环：用卡片 key 提交 deny 后，门禁同会话判 denied 而非再次 need_confirm。"""
+def test_deny_via_card_key_suppresses_refresh_but_allows_retry(tmp_path):
+    """后台刷新跳过刚拒绝的配置，主动启动重新询问。"""
     src = _user_source(tmp_path)
     srv = {
         "name": "browser",
@@ -164,8 +167,12 @@ def test_deny_via_card_key_blocks_session(tmp_path):
         assert verdict == "need_confirm"
         card = _make_card(servers=[srv])
         confirm_by_key(card._mcp_gate_key("browser"), allow=False)
+        mgr = _FakeMgr([])
+        card._get_mcp_manager = lambda: mgr
+        card.refresh_connections()
+        assert not mgr._connect_calls
         verdict2, _ = _gate_launch_like_lifespan(src, "python3", ["mcp/server.py"])
-        assert verdict2 == "denied"
+        assert verdict2 == "need_confirm"
     finally:
         mcp_lsp_safety._SESSION_DENIED.discard("mcp:browser:browser")
         mcp_lsp_safety._PENDING_CONFIRM.discard("mcp:browser:browser")

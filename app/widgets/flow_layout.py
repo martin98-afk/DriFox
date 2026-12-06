@@ -86,7 +86,10 @@ class FlowLayout(QLayout):
 
     def sizeHint(self) -> QSize:
         if self._last_width > 0:
-            return QSize(self.minimumWidth(), self.heightForWidth(self._last_width))
+            # 宽高必须自洽：height 按 _last_width 算，width 若报「最宽单项」，
+            # 外层 QWidget::sizeHint 会用这个窄宽再算一次 hfw，
+            # 得到「每个子项独占一行」的高度（附件栏 1 行被算成 N 行，下方多一截空白）。
+            return QSize(self._last_width, self.heightForWidth(self._last_width))
         return self.minimumSize()
 
     def minimumSize(self) -> QSize:

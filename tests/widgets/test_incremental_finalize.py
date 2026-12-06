@@ -14,14 +14,16 @@
 1. `_iter_think_segments` 的 ordinal 必须与 `_inject_think_cards` 完全一致
    （错一位 = 把 A 思考块的内容替换到 B 块上）；
 2. `_should_incremental_finalize` 的判定门槛；
-3. 开关默认关闭（先合代码不行为）。
+3. 差量收尾开关沿用环境配置。
 """
 
+import os
 from unittest.mock import MagicMock
 
 import pytest
 
-import app.widgets.message_card as mw
+import app.widgets.card_viewers as viewers
+from app.widgets.card_render_core import _inject_think_cards
 from app.widgets.message_card import (  # noqa: E402
     CodeWebViewer,
     _iter_think_segments,
@@ -66,7 +68,7 @@ def test_iter_think_segments_empty_block_does_not_take_ordinal():
 def test_iter_think_segments_matches_inject_flip_key():
     """端到端对齐：同一段 md 里，第 N 个块拿到的 ordinal 就是 DOM 上的 flip-key"""
     md = "前<think>A</think>中<think>B</think>后<think>C</think>"
-    html = mw._inject_think_cards(md, completed=False)
+    html = _inject_think_cards(md, completed=False)
     ordinals = [o for o, _c, _cl in _iter_think_segments(md)]
     assert ordinals == [0, 1, 2]
     for o in ordinals:
@@ -76,39 +78,38 @@ def test_iter_think_segments_matches_inject_flip_key():
 # ─── 2. 判定门槛 ─────────────────────────────────────────────────
 
 
-def test_finalize_disabled_by_default():
-    """开关默认关闭：差量收尾不得在未经实机验证的情况下生效"""
-    assert mw.INCREMENTAL_FINALIZE_ENABLED is False
+def test_finalize_uses_environment_setting():
+    assert viewers.INCREMENTAL_FINALIZE_ENABLED is (os.getenv("DRIFOX_INCREMENTAL_FINALIZE", "1") != "0")
 
 
 def test_finalize_requires_switch_on(monkeypatch):
-    monkeypatch.setattr(mw, "INCREMENTAL_FINALIZE_ENABLED", False)
+    monkeypatch.setattr(viewers, "INCREMENTAL_FINALIZE_ENABLED", False)
     v = _make_viewer(_stable_md_len=120)
     assert v._should_incremental_finalize() is False
 
 
 def test_finalize_requires_stable_region(monkeypatch):
     """流式期间一次差量都没走过 → 没有可保留的稳定区，必须走全量"""
-    monkeypatch.setattr(mw, "INCREMENTAL_FINALIZE_ENABLED", True)
+    monkeypatch.setattr(viewers, "INCREMENTAL_FINALIZE_ENABLED", True)
     v = _make_viewer(_stable_md_len=0)
     assert v._should_incremental_finalize() is False
 
 
 def test_finalize_rejected_when_tool_dom_active(monkeypatch):
     """有活跃工具运行框 → 回退全量（工具块需要整页重排归位）"""
-    monkeypatch.setattr(mw, "INCREMENTAL_FINALIZE_ENABLED", True)
+    monkeypatch.setattr(viewers, "INCREMENTAL_FINALIZE_ENABLED", True)
     v = _make_viewer(_stable_md_len=120, _has_active_tool_dom=MagicMock(return_value=True))
     assert v._should_incremental_finalize() is False
 
 
 def test_finalize_rejected_when_pending_injected_tools(monkeypatch):
-    monkeypatch.setattr(mw, "INCREMENTAL_FINALIZE_ENABLED", True)
+    monkeypatch.setattr(viewers, "INCREMENTAL_FINALIZE_ENABLED", True)
     v = _make_viewer(_stable_md_len=120, _injected_pending_tools=["t1"])
     assert v._should_incremental_finalize() is False
 
 
 def test_finalize_allowed_when_all_conditions_met(monkeypatch):
-    monkeypatch.setattr(mw, "INCREMENTAL_FINALIZE_ENABLED", True)
+    monkeypatch.setattr(viewers, "INCREMENTAL_FINALIZE_ENABLED", True)
     v = _make_viewer(_stable_md_len=120)
     assert v._should_incremental_finalize() is True
 
