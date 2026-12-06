@@ -24,7 +24,7 @@
               声明式工具编排：点击 → 调注册工具（args）→ image_data 弹窗展示 +
               content 作状态文案 → 可选 poll 声明按模板轮询至终止条件。通用机制，
               宿主不含任何平台/插件专属逻辑。
-    model     模型选择下拉（ComboBox，首项「跟随当前会话模型」= 空值）。
+    model     模型选择（服务商下拉 + 模型下拉两级，首项「跟随当前会话模型」= 空值）。
               选项由宿主经 provider.list × model.enumerate 能力动态填充，
               存储值「display_name:模型名」（与 model.config_for 同语义）；
               插件需在 capabilities 声明这两个能力。

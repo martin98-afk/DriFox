@@ -373,7 +373,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `action` | action 必配 | 工具编排配置（见下） |
 | `required` | 可选 | 必填标记（默认 `false`）。为 `true` 时表单字段名后显示星号，值为空即计入「待配置」：插件在设置列表置顶，详情页顶部提示待填项，搜索筛选项可只看待配置 |
 
-### type 全集（8 种）
+### type 全集（9 种）
 
 | type | 控件 | default 示例 |
 |------|------|-------------|
@@ -385,6 +385,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `textarea` | 多行文本 | `"line1\nline2"` |
 | `link` | 链接（打开浏览器，不存值场景） | `"https://..."` |
 | `action` | 动作按钮（编排插件注册的工具，点击即调用） | 无 |
+| `model` | 服务商 + 模型两级下拉（首项「跟随当前会话模型」= 空值）。存储值 `服务商显示名:模型名`，与 `model.config_for` 同语义；需在 capabilities 声明 `provider.list` + `model.enumerate` | `""` |
 
 ### select 的 options 三形态
 

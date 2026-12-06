@@ -19,7 +19,6 @@ from PyQt5.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
-    ComboBox,
     StrongBodyLabel,
     SwitchButton,
     TransparentPushButton,
@@ -28,12 +27,13 @@ from qfluentwidgets import (
 
 from app.plugins.contracts.subagent import MODEL_TIERS, normalize_model_profiles
 from app.plugins.sdk import bind_theme_qss, caps_for, font_size_css, get_icon, replay_theme_qss
+from app.widgets.cards.settings.model_picker import ModelPickerRow, build_model_tree
 
 _PLUGIN_NAME = "system-subagent"
 # 与 app.plugins.contracts.subagent._PROFILE_ID_RE 同口径：小写字母开头，最长 48
 _ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
 _FOLLOW_UNIFIED = "跟随统一模型"
-_MODEL_MIN_W = 210
+_MODEL_MIN_W = 320
 
 
 def _hint_style(widget: QWidget) -> None:
@@ -42,13 +42,6 @@ def _hint_style(widget: QWidget) -> None:
         widget,
         lambda colors: f"color: {colors.TEXT_SECONDARY}; background: transparent; {font_size_css(12)}",
     )
-
-
-class _NoWheelComboBox(ComboBox):
-    """禁用滚轮切换（列表在滚动区里，滚轮应滚页面而不是改模型）"""
-
-    def wheelEvent(self, event):  # noqa: N802 - Qt 命名
-        event.ignore()
 
 
 def _field_row(label_text: str, hint_text: str, control: QWidget, parent: QWidget) -> QHBoxLayout:
@@ -86,7 +79,7 @@ class _ProfileRow(QWidget):
     def __init__(
         self,
         profile: Dict[str, str],
-        options: tuple,
+        tree: list,
         is_new: bool = False,
         parent: Optional[QWidget] = None,
     ):
@@ -95,12 +88,12 @@ class _ProfileRow(QWidget):
         self._is_new = is_new
         self.setObjectName("subagentProfileRow")
         self._id_edit: Optional[QLineEdit] = None
-        self._build(options)
+        self._build(tree)
         bind_theme_qss(self, self._qss)
 
     # ── UI ──────────────────────────────────────────────
 
-    def _build(self, options: tuple) -> None:
+    def _build(self, tree: list) -> None:
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 7, 0, 7)
         layout.setSpacing(16)
@@ -143,14 +136,10 @@ class _ProfileRow(QWidget):
         right.setSpacing(4)
         layout.addLayout(right, 2)
 
-        self._model = _NoWheelComboBox(self)
-        # 不固定宽度：固定值会把「服务商:模型名」截成半截，右列拉伸后能看全
+        self._model = ModelPickerRow(tree, follow_label=_FOLLOW_UNIFIED, parent=self)
+        # 不固定宽度：固定值会把「服务商 + 模型名」截成半截，右列拉伸后能看全
         self._model.setMinimumWidth(_MODEL_MIN_W)
-        self._model.addItem(_FOLLOW_UNIFIED, userData="")
-        for value, text_ in options:
-            if value:
-                self._model.addItem(text_, userData=value)
-        self._model.setCurrentIndex(max(0, self._model.findData(self._profile.get("model", ""))))
+        self._model.setCurrentData(self._profile.get("model", ""))
         right.addWidget(self._model, 1)
 
         if self._is_new:
@@ -173,7 +162,7 @@ class _ProfileRow(QWidget):
             right.addWidget(remove)
             self._name.editingFinished.connect(self._commit)
             self._desc.editingFinished.connect(self._commit)
-            self._model.currentIndexChanged.connect(lambda _index: self._commit())
+            self._model.valueChanged.connect(lambda _value: self._commit())
 
     def _qss(self, colors) -> str:
         return f"""
@@ -234,7 +223,7 @@ class ModelProfilesCard(QWidget):
         self._read = caps_for("plugin.config.read", plugin=_PLUGIN_NAME, surface="ui")
         self._write = caps_for("plugin.config.write", plugin=_PLUGIN_NAME, surface="ui")
         self._profiles: List[Dict[str, str]] = []
-        self._options = self._load_model_options()
+        self._tree = self._load_model_tree()
         self._editor: Optional[_ProfileRow] = None
         self._build()
         self._load()
@@ -249,11 +238,9 @@ class ModelProfilesCard(QWidget):
         title = StrongBodyLabel("模型档案", self)
         layout.addWidget(title)
 
-        self._unified = _NoWheelComboBox(self)
+        self._unified = ModelPickerRow(self._tree, follow_label=_FOLLOW_UNIFIED, parent=self)
         self._unified.setMinimumWidth(_MODEL_MIN_W)
-        for value, label_text in self._options:
-            self._unified.addItem(label_text, userData=value)
-        self._unified.currentIndexChanged.connect(lambda _index: self._save_general())
+        self._unified.valueChanged.connect(lambda _value: self._save_general())
         layout.addLayout(
             _field_row(
                 "统一模型",
@@ -309,28 +296,13 @@ class ModelProfilesCard(QWidget):
 
     # ── 配置读写 ────────────────────────────────────────
 
-    def _load_model_options(self) -> tuple:
-        options = [("", "跟随当前会话模型")]
-        seen = {""}
-        try:
-            list_providers = caps_for("provider.list", plugin=_PLUGIN_NAME, surface="ui")
-            enumerate_models = caps_for("model.enumerate", plugin=_PLUGIN_NAME, surface="ui")
-            if not callable(list_providers) or not callable(enumerate_models):
-                return tuple(options)
-            for provider in list_providers() or []:
-                provider_id = str(provider.get("id") or "").strip()
-                display = str(provider.get("display_name") or provider_id).strip()
-                if not provider_id or not display:
-                    continue
-                for model in enumerate_models(provider_id) or []:
-                    name = str(model.get("name") or "").strip()
-                    value = f"{display}:{name}" if name else ""
-                    if value and value not in seen:
-                        seen.add(value)
-                        options.append((value, value))
-        except Exception:
-            return tuple(options)
-        return tuple(options)
+    def _load_model_tree(self) -> list:
+        """服务商树（provider.list × model.enumerate，按插件 manifest 授权裁剪）。"""
+        list_providers = caps_for("provider.list", plugin=_PLUGIN_NAME, surface="ui")
+        enumerate_models = caps_for("model.enumerate", plugin=_PLUGIN_NAME, surface="ui")
+        if not callable(list_providers) or not callable(enumerate_models):
+            return []
+        return build_model_tree(list_providers, enumerate_models)
 
     def _read_value(self, key: str, default: Any = "") -> Any:
         if not callable(self._read):
@@ -347,8 +319,7 @@ class ModelProfilesCard(QWidget):
         self._enabled.setChecked(bool(self._read_value("tiered_models", False)))
         self._enabled.blockSignals(False)
         self._unified.blockSignals(True)
-        unified = str(self._read_value("subagent_model", "") or "")
-        self._unified.setCurrentIndex(max(0, self._unified.findData(unified)))
+        self._unified.setCurrentData(str(self._read_value("subagent_model", "") or ""))
         self._unified.blockSignals(False)
         self._render()
 
@@ -395,7 +366,7 @@ class ModelProfilesCard(QWidget):
                 widget.deleteLater()
         self._editor = None
         for profile in self._profiles:
-            row = _ProfileRow(profile, self._options, parent=self._rows_host)
+            row = _ProfileRow(profile, self._tree, parent=self._rows_host)
             row.changed.connect(self._on_row_changed)
             row.removed.connect(self._remove_profile)
             self._rows_layout.addWidget(row)
@@ -418,7 +389,7 @@ class ModelProfilesCard(QWidget):
         self._error.setVisible(False)
         self._editor = _ProfileRow(
             {"id": f"custom_{index}", "label": "", "description": "", "model": ""},
-            self._options,
+            self._tree,
             is_new=True,
             parent=self._rows_host,
         )

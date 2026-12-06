@@ -791,12 +791,14 @@ class PluginSettingsPage(QWidget):
 
         sidebar_layout.addWidget(self._search)
         self._status_combo = ComboBox(self._sidebar)
+        # 下限 32 对齐搜索框；上限不锁，字号调大时按 sizeHint 长高，避免裁字
+        self._status_combo.setMinimumHeight(32)
         self._status_combo.setAccessibleName("配置状态")
         for key, title in _STATUS_FILTERS.items():
             self._status_combo.addItem(title, userData=key)
         self._status_combo.currentIndexChanged.connect(self._on_status_changed)
         self._type_combo = ComboBox(self)
-        self._type_combo.setFixedHeight(32)
+        self._type_combo.setMinimumHeight(32)
         self._type_combo.setAccessibleName("组件类型")
         self._type_combo.setMaxVisibleItems(_TYPE_COMBO_MAX_VISIBLE_ITEMS)
         self._type_combo.addItem("全部类型")

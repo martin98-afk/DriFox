@@ -64,6 +64,7 @@ gateway-teams/
 | `textarea` | 多行文本 | `rows`（显示行数，默认 3）、`placeholder` |
 | `link` | 外链按钮 | **必填** `url`（强制 http/https，纯展示不存储） |
 | `action` | 声明式工具调用按钮 | **必填** `action`（ToolActionSpec：tool + args + 可选 poll，见 README §4.1） |
+| `model` | 服务商 + 模型两级下拉 | `placeholder` 改服务商首项文案；需声明 `provider.list` + `model.enumerate` 能力 |
 
 `select` 的 `options` 三种声明形态（value 为存储值，label 为显示名）：
 

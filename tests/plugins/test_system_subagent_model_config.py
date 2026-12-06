@@ -180,7 +180,9 @@ def test_tier_fields_save_and_reopen(qapp, tmp_path, monkeypatch):
     registry = PluginConfigRegistry()
     monkeypatch.setattr(PluginConfigRegistry, "get_instance", lambda: registry)
     monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: str(tmp_path))
-    monkeypatch.setattr(PluginConfigForm, "_load_model_options", lambda self: (("", "跟随当前会话模型"), ("P:M", "P:M")))
+    monkeypatch.setattr(
+        PluginConfigForm, "_load_model_tree", lambda self: [("P", [("M", False)])]
+    )
     manifest = json.loads((_MANAGER_PATH.parent / ".drifox-plugin/plugin.json").read_text(encoding="utf-8"))
     schema = parse_config_schema("system-subagent", manifest["config_schema"])
     assert schema is not None
@@ -190,7 +192,7 @@ def test_tier_fields_save_and_reopen(qapp, tmp_path, monkeypatch):
     assert not switch.isChecked()
     switch.setChecked(True)
     for tier in MODEL_TIERS:
-        picker = form._rows[f"model_{tier}"]._combo
+        picker = form._rows[f"model_{tier}"].provider_combo
         assert picker.currentText() == "跟随统一模型"
         picker.setCurrentIndex(1)
     reopened = PluginConfigForm("system-subagent")
@@ -227,7 +229,7 @@ def test_model_profiles_card_writes_through_two_argument_capability(qapp, monkey
         }.get(capability)
 
     monkeypatch.setattr(model_profiles_card, "caps_for", caps_for)
-    monkeypatch.setattr(model_profiles_card.ModelProfilesCard, "_load_model_options", lambda _self: (("", "跟随当前会话模型"),))
+    monkeypatch.setattr(model_profiles_card.ModelProfilesCard, "_load_model_tree", lambda _self: [])
 
     card = model_profiles_card.ModelProfilesCard()
 
