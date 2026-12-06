@@ -1,6 +1,6 @@
-## [v0.7.10] - 2026-12-06
+## [v0.7.10] - 2026-12-06 (重新发布 #2)
 
-自 v0.7.9 以来的变更 | 提交数：9 · 文件变更：50 · +1371/-448 | 贡献者：dingma, drifox-bot
+自 v0.7.9 以来的变更 | 提交数：21 · 文件变更：116 · +5057/-1138 | 贡献者：dingma, drifox-bot
 
 ### ✨ 新功能 (New Features)
 
@@ -22,6 +22,28 @@
 ### 🔧 其他 (Chores & Build)
 
 - **插件市场索引重生成** (`marketplace.json`): 从 plugin.json 自动重建。
+
+### ✨ 新功能 (New Features) · 重新发布 #2 追加
+- **插件前置依赖与加载门** (`app/plugins/plugin_deps.py` · `app/plugins/loaders/` · `app/plugins/managers/plugin_manager.py`): `dependencies.plugins` 声明前置插件与版本约束，缺前置、被禁用、被拦截或版本不符的插件不加载，并按拓扑序注册保证前置先就位；启用与禁用后立即重算门禁，安全模式同样过门。
+- **市场递归安装前置插件** (`plugins/plugin-marketplace/ui/installer.py` · `plugins/plugin-marketplace/tools/marketplace_tools.py`): 安装前按拓扑序递归安装前置，已装但版本不满足约束的自动升级；市场源里找不到前置或前置被禁用时中止并说明原因。
+- **子代理模型档案** (`app/plugins/contracts/subagent.py` · `plugins/system-subagent/` · `app/core/team/team_manager.py`): 新增档案管理设置卡，可增删档案并为每档指定模型，内置 `top`/`high`/`medium`/`basic` 兼容旧版档位；`subagent` 与 `team_manage` 支持 `model_profile`，团队成员窗口按档案应用模型，`subagent_list` 返回可用档案清单。
+- **服务商与模型两级下拉** (`app/widgets/cards/settings/model_picker.py`): 单行「服务商:模型」合并下拉改为两级选择，选项统一走能力层 `provider.list` × `model.enumerate`，主程序与插件设置卡看到同一份清单；存储值仍是合并字符串，换服务商时按该服务商清单重填。
+- **MCP 非内置来源启动确认** (`app/tools/mcp_tools.py` · `app/widgets/mcp_confirm_bar.py` · `app/core/tools/mcp_lsp_safety.py`): 非内置来源的 MCP 服务在执行启动命令前必须经用户确认，确认条与请求一一对应，连接超时或取消会一并撤销；拒绝只作用于本次请求，重试可再次确认。
+- **插件设置页「涉及模型」筛选** (`app/widgets/cards/settings/plugin_settings_page.py`): 按 manifest 能力（含 `model.*` 通配展开）推断插件运行期是否取用大模型，新增对应状态筛选与计数。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #2 追加
+- **用户插件热重载静默失效** (`app/core/services/plugin_host_service.py`): 开发环境插件路径为相对路径、watcher 侧为绝对路径，前缀永不相等导致变更被判为「不属于任何插件」而丢弃；归一化时先绝对化，空路径输入返回空串。
+- **已关闭模型被「当前模型豁免」复活** (`app/core/modelmeta/provider_save_plan.py` · `app/core/modelmeta/selector_data.py` · `app/main_widget.py`): 新增 `is_model_disabled`，豁免只补「列表里漏写」，不把用户显式关闭的模型塞回选择器与工具下拉。
+- **插件依赖门边界** (`app/plugins/plugin_deps.py` · `app/plugins/managers/plugin_manager.py`): 任意版本约束不再拒绝不可解析的目标版本；环检测区分真正的环成员与下游依赖方；恰好等于上限的声明不再误报截断；禁用或卸载被启用插件依赖时默认拒绝，需 `force` 放行。
+- **输入框与卡片内滚步长偏慢** (`app/widgets/bottom_input_area.py` · `app/widgets/card_viewers.py`): `step_ratio` 由 0.4 提到 1.0，恢复 Qt 原生每格 60px，翻一屏从 12 格降到约 5 格。
+- **普通输入框提示落回原生 QToolTip** (`app/widgets/simple_hover_tooltip.py`): 跳过类型只保留滚动区，输入框改走自绘提示，与按钮、标签样式一致。
+- **长模型名撑宽下拉挤掉字段名列** (`app/widgets/cards/settings/model_picker.py`): 自绘省略 ComboBox，宽度交回布局并按可用宽度截断，完整值放 tooltip；已存但不在可用列表的模型标注「（不在可用列表）」。
+
+### ♻️ 代码重构 (Refactoring) · 重新发布 #2 追加
+- **MCP 确认条改为主线程信号桥** (`app/widgets/mcp_confirm_bar.py`): 任意线程的确认请求经 Qt 队列投递到主线程，每张确认条只回答创建它的请求，不再依赖 MCP 设置卡接线。
+
+### 🎨 样式改进 (Style) · 重新发布 #2 追加
+- **工作台 hover 预览高度** (`app/widgets/sidebar_hover_preview.py`): 预览浮层上限由 520px 提到 720px，常见窗口高度下基本铺满可用区；实际高度仍按窗口可用高度钳制。
 
 ## [v0.7.9] - 2026-12-05 (重新发布 #4)
 
