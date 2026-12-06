@@ -210,18 +210,72 @@ class TestEnableEphemeral:
         assert mgr.ephemeral_names() == set()
         assert "temp" not in mgr._busy_names, "失败后必须释放防重锁，否则该服务器永久不可再开"
 
-    def test_enable_need_confirm_gives_actionable_hint(self, mgr, patch_pm):
-        """门禁要确认时，错误信息要指向设置页（模型不能弹窗打断对话）"""
-        patch_pm([{"name": "temp", "enabled": False}])
+    @pytest.mark.parametrize("decision", ["deny", "once", "always", "changed", "timeout", None])
+    def test_enable_waits_for_launch_decision(self, mgr, patch_pm, monkeypatch, tmp_path, decision):
+        from contextlib import asynccontextmanager
+        from types import SimpleNamespace
+        from mcp.client import session, stdio
+        from app.widgets import mcp_confirm_bar
+        from app.core.tools import mcp_lsp_safety
+        from app.utils.config import Settings
 
-        async def _fake_connect(name, config):
-            return False, "连接失败: 启动被安全门禁拦截（need_confirm）"
+        cfg = {"name": "temp", "enabled": False, "command": "node", "args": ["server.js"],
+               "_source": str(tmp_path / "plugin" / ".mcp.json")}
+        if decision == "timeout":
+            cfg["timeout"] = 0.05
+        patch_pm([cfg])
+        latest = dict(cfg)
+        mgr._configured_servers = lambda: [latest]
+        settings = Settings.get_instance()
+        monkeypatch.setattr(settings.confirmed_plugin_servers, "value", [])
+        monkeypatch.setattr(Settings, "set", lambda self, attr, value, **kw: setattr(attr, "value", value))
+        monkeypatch.setattr(mcp_lsp_safety, "_SESSION_DENIED", set())
+        monkeypatch.setattr(mcp_lsp_safety, "_PENDING_CONFIRM", set())
+        monkeypatch.setattr("app.tools.mcp_tools._stderr_log_path", lambda name: None)
+        actions = []
 
-        mgr._connect_single = _fake_connect
-        ok, err = mgr.enable_ephemeral("temp")
+        async def ask(name, argv, source):
+            assert argv == ["node", "server.js"] and source == cfg["_source"]
+            actions.append("ask")
+            if decision == "changed":
+                latest["args"] = ["other.js"]
+                return "always"
+            if decision == "timeout":
+                await asyncio.Future()
+            return decision
 
-        assert ok is False
-        assert "设置" in str(err) and "MCP" in str(err)
+        @asynccontextmanager
+        async def transport(*args, **kwargs):
+            actions.append("launch")
+            yield (None, None)
+
+        async def initialize():
+            pass
+
+        async def list_tools():
+            return SimpleNamespace(tools=[_FakeTool("query")])
+
+        @asynccontextmanager
+        async def client(*args):
+            yield SimpleNamespace(initialize=initialize, list_tools=list_tools)
+
+        monkeypatch.setattr(mcp_confirm_bar, "ask_mcp_launch", ask)
+        monkeypatch.setattr(stdio, "stdio_client", transport)
+        monkeypatch.setattr(session, "ClientSession", client)
+        with asyncio.Runner() as runner:
+            mgr._loop = runner.get_loop()
+            mgr._run_async = lambda coro, timeout=None: runner.run(coro)
+            ok, payload = mgr.enable_ephemeral("temp")
+            if decision in ("once", "always"):
+                assert ok and [s["function"]["name"] for s in payload] == ["mcp__temp__query"]
+                assert actions == ["ask", "launch"]
+            else:
+                expected = {"deny": "拒绝", "changed": "变更", "timeout": "超时", None: "设置"}
+                assert not ok and expected[decision] in payload
+                assert actions == ["ask"] and not mgr.ephemeral_names()
+            assert bool(settings.confirmed_plugin_servers.value) == (decision == "always")
+            assert not mcp_lsp_safety._PENDING_CONFIRM
+            runner.run(mgr._disconnect_single("temp"))
 
 
 class TestDisableEphemeral:

@@ -327,6 +327,8 @@ class PermissionResolver:
         # 遍历所有 key 的别名变体，保证匹配
         for config in (self._global, self._config):
             tool_config = self._get_any_key(config, tool)
+            if tool_config == {} and tool.startswith("mcp__"):
+                tool_config = self._get_any_key(config, "mcp")
             if tool_config == {}:
                 # 【修复】_get_any_key 返回 {} 表示该 tool 在 config 中没有具体规则。
                 # 此时收集通配符 `*` 配置作为兜底（_get_any_key 不处理通配符 key），

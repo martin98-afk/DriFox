@@ -955,6 +955,9 @@ class MCPClientManager:
                 conn._connect_error = ValueError(f"不支持的 MCP 服务器类型: {server_type}")
                 conn._ready_event.set()
         except asyncio.CancelledError:
+            if not conn._ready_event.is_set():
+                conn._connect_error = RuntimeError("MCP 启动已取消")
+                conn._ready_event.set()
             logger.debug(f"[MCP] 服务器 '{conn.name}' 的生命周期 Task 被取消")
         except Exception as e:
             if not conn._ready_event.is_set():
@@ -1037,6 +1040,51 @@ class MCPClientManager:
                 if not future.done():
                     future.set_result(result)
 
+    async def _confirm_launch(self, conn: MCPServerConnection, command: str, args: list) -> None:
+        """在执行本次启动命令前等待用户决定。连接超时或取消会一并撤销弹窗。"""
+        from app.core.tools.mcp_lsp_safety import (
+            clear_pending_confirm,
+            config_hash,
+            confirm_by_key,
+            derive_gate_key,
+            gate_server_launch,
+            plugin_from_source,
+            server_key,
+        )
+
+        source = conn.config.get("_source")
+        plugin = plugin_from_source(source)
+        argv = [command, *args]
+        verdict = gate_server_launch("mcp", plugin, conn.name, argv, source=source, command=command)
+        if verdict == "proceed":
+            return
+        if verdict == "denied":
+            raise PermissionError("启动命令或参数被 MCP 安全策略拒绝")
+
+        key = server_key("mcp", plugin, conn.name, config_hash(command, argv))
+        try:
+            from app.widgets.mcp_confirm_bar import ask_mcp_launch
+
+            decision = await ask_mcp_launch(conn.name, argv, source)
+            if decision == "deny":
+                confirm_by_key(key, allow=False)
+                raise PermissionError("用户拒绝了本次 MCP 启动。请等待用户再次要求使用此服务器。")
+            if decision not in ("once", "always"):
+                raise PermissionError("当前无法完成启动确认，请在桌面设置 → MCP 连接器中重新开启")
+            latest = next((s for s in self._configured_servers() if s.get("name") == conn.name), None)
+            if (
+                latest is None
+                or latest.get("_source") != source
+                or latest.get("type", "stdio") != conn.server_type
+                or latest.get("enabled", True) != conn.enabled
+                or derive_gate_key("mcp", conn.name, latest) != key
+            ):
+                raise PermissionError("等待确认期间 MCP 配置已变更，请按当前配置重新开启")
+            if decision == "always":
+                confirm_by_key(key, allow=True)
+        finally:
+            clear_pending_confirm(key)
+
     async def _lifespan_stdio(self, conn: MCPServerConnection) -> None:
         command = conn.config.get("command", "")
         args = list(conn.config.get("args") or [])
@@ -1044,25 +1092,7 @@ class MCPClientManager:
         command, args = _resolve_stdio_command(command, args)
         env = conn.config.get("env")
 
-        # P1-3：启动门禁（审计 + shell 元字符拒启 + 非内置源确认流）
-        from app.core.tools.mcp_lsp_safety import gate_server_launch
-
-        source = conn.config.get("_source")
-        plugin_name = Path(source).parent.name if source and Path(source).suffix == ".json" else ""
-        verdict = gate_server_launch(
-            "mcp",
-            plugin_name,
-            conn.name,
-            [command] + list(args or []),
-            source=source,
-            command=command,
-        )
-        if verdict != "proceed":
-            conn._connect_error = RuntimeError(
-                f"MCP 服务器启动被安全门禁拦截（{verdict}）：需用户确认或 args 含非法字符"
-            )
-            conn._ready_event.set()
-            return
+        await self._confirm_launch(conn, command, args)
 
         from mcp.client.session import ClientSession
         from mcp.client.stdio import StdioServerParameters, stdio_client
@@ -1160,25 +1190,7 @@ class MCPClientManager:
         env = conn.config.get("env")
         merged_env = _build_stdio_env(env)
 
-        # P1-3：启动门禁（两阶段 stdio→http 同样过门禁）
-        from app.core.tools.mcp_lsp_safety import gate_server_launch
-
-        source = conn.config.get("_source")
-        plugin_name = Path(source).parent.name if source and Path(source).suffix == ".json" else ""
-        verdict = gate_server_launch(
-            "mcp",
-            plugin_name,
-            conn.name,
-            [command] + list(args or []),
-            source=source,
-            command=command,
-        )
-        if verdict != "proceed":
-            conn._connect_error = RuntimeError(
-                f"MCP 服务器启动被安全门禁拦截（{verdict}）：需用户确认或 args 含非法字符"
-            )
-            conn._ready_event.set()
-            return
+        await self._confirm_launch(conn, command, args)
 
         logger.info(f"[MCP] '{conn.name}' 启动进程中获取 URL...")
 
@@ -1294,6 +1306,7 @@ class MCPClientManager:
             self._connect_all_names = {
                 s.get("name") for s in servers_config if s.get("name") and s.get("enabled", True)
             }
+            self._connect_all_names -= self._busy_names
             self._busy_names |= self._connect_all_names
 
         def _worker():
@@ -1337,8 +1350,15 @@ class MCPClientManager:
             if not server_cfg.get("enabled", True):
                 logger.debug(f"[MCP] 跳过已禁用的服务器: {name}")
                 continue
-            enabled_servers.append(server_cfg)
             enabled_names.add(name)
+            if self._connect_all_running and name not in self._connect_all_names:
+                continue
+            if server_cfg.get("command"):
+                from app.core.tools.mcp_lsp_safety import derive_gate_key, is_session_denied
+
+                if is_session_denied(derive_gate_key("mcp", name, server_cfg)):
+                    continue
+            enabled_servers.append(server_cfg)
 
         # 已被配置层打开（enabled=true）的服务器不再算临时：用户已把它转为常驻
         with self._lock:
@@ -1820,7 +1840,7 @@ class MCPClientManager:
         with self._lock:
             conn = self._connections.get(server_name)
         if not conn or not conn.session:
-            return ToolResult(False, error=f"MCP 服务器 '{server_name}' 未连接")
+            return ToolResult(False, error=f"MCP 服务器 '{server_name}' 未连接。请用 mcp_manage 的 list 核对服务名，再用 enable 请求启动。")
 
         # session 有 Task 亲和性，必须在 lifespan Task 内调用。
         # call_tool_sync 已在后台循环的独立 Task 里跑本协程，此处再经队列
@@ -1954,22 +1974,6 @@ class MCPClientManager:
                 with self._lock:
                     self._ephemeral.discard(name)
                 msg = error or "连接失败"
-                if "need_confirm" in msg:
-                    # 确认 UI 原先只接在设置卡的连接回调里，插件直连本方法的路径
-                    # 撞门禁就成了死路。这里投递全局确认条（可跨线程调用）。
-                    shown = False
-                    try:
-                        from app.core.tools.mcp_lsp_safety import derive_gate_key
-                        from app.widgets.mcp_confirm_bar import request_mcp_confirm
-
-                        shown = request_mcp_confirm(name, derive_gate_key("mcp", name, config))
-                    except Exception as e:  # noqa: BLE001
-                        logger.debug(f"[MCP] '{name}' 确认条接线失败: {e}")
-                    hint = "已在界面弹出确认条" if shown else "请到「设置 → MCP 连接器」点一次开启"
-                    return False, (
-                        f"MCP 服务器 '{name}' 来自用户级插件，首次启动需确认放行一次"
-                        f"（{hint}）；确认后重试即可，之后模型可随时临时开启。"
-                    )
                 return False, msg
             # 配置层本就开启的服务器：救活后归常驻，不留在临时集合里
             if already_enabled:

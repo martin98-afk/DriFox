@@ -724,3 +724,13 @@ class TestAgentManagerWithAgents:
     def test_list_subagents_include_hidden(self, mod, mgr_with_agents):
         names = [a.name for a in mgr_with_agents.list_subagents(include_hidden=True)]
         assert "hidden-agent" in names
+
+
+def test_mcp_permission_checks_exact_name_then_group():
+    from app.core.conversation.agent import PermissionResolver
+
+    rules = PermissionResolver({"*": "deny", "mcp": "ask", "mcp__demo__remove": "deny"})
+    assert rules.resolve("mcp__demo__query") == "ask"
+    assert rules.resolve("mcp__demo__remove") == "deny"
+    assert rules.resolve("mcp_manage") == "deny"
+    assert PermissionResolver({"*": "allow", "mcp": "deny"}).resolve("mcp__other__query") == "deny"

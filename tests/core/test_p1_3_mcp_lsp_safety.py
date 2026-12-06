@@ -27,10 +27,12 @@ def _no_settings_disk_write(monkeypatch):
     （实测残留过测试条目 mcp:my-plug:fetch:<chash>）。全部改内存态。"""
     from app.utils.config import Settings
 
+    monkeypatch.setattr(mcp_lsp_safety, "_PENDING_CONFIRM", set())
+    monkeypatch.setattr(mcp_lsp_safety, "_SESSION_DENIED", set())
+    monkeypatch.setattr(Settings.get_instance().confirmed_plugin_servers, "value", [])
     monkeypatch.setattr(
         Settings, "set", lambda self, attr, value, save=False: setattr(attr, "value", value)
     )
-
 
 
 @pytest.fixture()
@@ -82,10 +84,10 @@ def test_non_builtin_source_need_confirm(tmp_path, log_capture):
     verdict = gate_server_launch("mcp", "my-plug", "fetch", ["npx", "fetch"], source=src)
     assert verdict == "need_confirm"
     assert any("非内置源首次启动" in r and "需用户确认" in r for r in log_capture)
-    # 用户拒绝 → 本次会话禁用（denied）
+    # 用户拒绝只结束当前尝试，下一次主动重试重新询问
     confirm_plugin_server("mcp", "my-plug", "fetch", allow=False)
     try:
-        assert gate_server_launch("mcp", "my-plug", "fetch", ["npx", "fetch"], source=src) == "denied"
+        assert gate_server_launch("mcp", "my-plug", "fetch", ["npx", "fetch"], source=src) == "need_confirm"
     finally:
         mcp_lsp_safety._SESSION_DENIED.discard("mcp:my-plug:fetch")
 
@@ -182,7 +184,7 @@ def test_legacy_key_migrated_on_hit(tmp_path, monkeypatch):
 
 
 def test_need_confirm_sets_pending_and_deny_clears(tmp_path):
-    """need_confirm 置位待确认集合；拒绝后清除并会话禁用（自动补连据此跳过）。"""
+    """need_confirm 置位待确认集合；拒绝后清除，主动启动重新确认。"""
     src = str(tmp_path / "my-plug" / ".mcp.json")
     key = server_key("mcp", "my-plug", "fetch")
     try:
@@ -190,8 +192,8 @@ def test_need_confirm_sets_pending_and_deny_clears(tmp_path):
         assert is_pending_confirm_by_key(key)
         confirm_by_key(key, allow=False)
         assert not is_pending_confirm_by_key(key)
-        # 拒绝后同会话内直接 denied，不再 need_confirm
-        assert gate_server_launch("mcp", "my-plug", "fetch", ["npx", "fetch"], source=src) == "denied"
+        # 拒绝后再次主动启动仍需新的确认
+        assert gate_server_launch("mcp", "my-plug", "fetch", ["npx", "fetch"], source=src) == "need_confirm"
     finally:
         mcp_lsp_safety._SESSION_DENIED.discard(key)
         mcp_lsp_safety._PENDING_CONFIRM.discard(key)

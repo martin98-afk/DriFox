@@ -1201,21 +1201,10 @@ class ToolExecutor:
             logger.error("[ToolExecutor] _mcp_manager not accessible")
             return ToolResult(False, error="MCP 管理器不可用")
 
-        if not mcp_manager or not mcp_manager.is_connected:
-            server_name = ""
-            parts = tool_name.split("__", 2)
-            if len(parts) == 3:
-                server_name = parts[1]
-            if server_name:
-                return ToolResult(
-                    False,
-                    error=(
-                        f"MCP 服务器 '{server_name}' 当前未连接。"
-                        f"请先调用 mcp_manage(action=\"enable\", name=\"{server_name}\")，"
-                        "等待启用成功后再用 tool_execute 调用该工具。"
-                    ),
-                )
-            return ToolResult(False, error="MCP 未连接，请先调用 mcp_manage(action=\"list\") 查看服务器状态")
+        if not mcp_manager:
+            return ToolResult(False, error="MCP 未连接，请先配置并启用 MCP 连接器")
+        if not mcp_manager.is_connected:
+            return ToolResult(False, error="MCP 未连接。请用 mcp_manage 的 list 查看配置，再用 enable 请求启动目标服务器。")
 
         try:
             result = mcp_manager.call_tool_sync(tool_name, args)

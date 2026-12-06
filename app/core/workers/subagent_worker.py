@@ -1914,7 +1914,8 @@ class SubAgentExecutor(QThread):
             return resolve_tool_off_policy(check_name, controller, policies, behavior)
 
         # ★ T28：UI 显式开启（用户调整过该工具）→ UI 为准，放行（覆盖模板 deny）
-        if controller is not None and controller.is_user_modified(check_name):
+        # 本地同名工具的显式开启不能代替 MCP 工具的角色授权。
+        if controller is not None and check_name == tool_name and controller.is_user_modified(check_name):
             return "allow"
 
         # 未调整（默认开启）→ 模板 PermissionResolver（模板 deny 执行层拦截）
@@ -1936,6 +1937,8 @@ class SubAgentExecutor(QThread):
                     check_result = resolver.resolve(tool_name, arg)
                 else:
                     check_result = resolver.resolve(tool_name)
+                if check_result == "ask" and tool_name.startswith("mcp__"):
+                    return "ask"
                 if check_result == "deny":
                     return "deny"
         except Exception as e:
