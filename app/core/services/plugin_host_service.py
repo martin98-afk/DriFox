@@ -1383,8 +1383,22 @@ class PluginHostService(QObject):
 
     @staticmethod
     def _normalize_watch_path(path: Any) -> str:
-        """Normalize watchfiles paths before plugin-prefix comparisons."""
-        return str(path).replace("\\", "/").rstrip("/").lower()
+        """Normalize watchfiles paths before plugin-prefix comparisons.
+
+        相对路径必须绝对化：开发环境 get_app_data_dir() 返回 Path(".drifox")，
+        PluginInfo.path 因此是相对的（.drifox/plugins/<name>），而 watcher 侧
+        watch_paths 用 resolve() 注册，watchfiles 吐出的 change_path 是绝对路径。
+        只做斜杠/大小写归一，两侧前缀永不相等——用户插件变更被 _identify_plugin
+        判为「不属于任何已知插件」，再被 _try_identify_new_plugins 判为「不在
+        plugin.path 子树下」丢弃，热重载静默失效（系统插件因 _SYSTEM_PLUGIN_DIR
+        本就是绝对路径而不受影响）。
+        """
+        if path is None:
+            return ""
+        p = Path(str(path))
+        if not p.is_absolute():
+            p = p.resolve()
+        return str(p).replace("\\", "/").rstrip("/").lower()
 
     def _identify_plugin_from_changes(self, changes: list, plugin_prefixes: Dict[str, str]) -> Optional[str]:
         """从变更文件路径识别所属插件名称

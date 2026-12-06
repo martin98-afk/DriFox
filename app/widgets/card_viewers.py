@@ -13176,11 +13176,12 @@ class PlainTextViewer(QWidget):
         self.text_edit.setLineWrapMode(QTextEdit.WidgetWidth)
         self._apply_text_style()
         # [I3] QTextEdit 内部滚轮改走 install_fast_wheel：关 qfw SmoothScrollDelegate
-        # 400ms/24 帧平滑动画（T5 实证内滚叠加透明层 667 paint/格），一次到位 +
-        # step_ratio 0.4（内滚小容器小步长）。到顶/到底放行语义保留：边界冒泡
-        # 仍靠外层 MessageCard.wheelEvent 接管；CodeWebViewer 的 Chromium 内部
-        # 滚动是引擎边界（事件被子进程拦截），维持原状。
-        install_fast_wheel(self.text_edit, step_ratio=0.4)
+        # 400ms/24 帧平滑动画（T5 实证内滚叠加透明层 667 paint/格），一次到位。
+        # step_ratio 1.0 = Qt 原生速度（20px×3 行×1.0 = 60px/格，约 5 格翻一屏）；
+        # 曾用 0.4 压缩重绘，代价是每格 24px、翻一屏要 12 格，与输入框同病。
+        # 到顶/到底放行语义保留：边界冒泡仍靠外层 MessageCard.wheelEvent 接管；
+        # CodeWebViewer 的 Chromium 内部滚动是引擎边界（事件被子进程拦截），维持原状。
+        install_fast_wheel(self.text_edit, step_ratio=1.0)
         layout.addWidget(self.text_edit)
 
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)

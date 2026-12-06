@@ -247,14 +247,16 @@ class SendableTextEdit(TextEdit):
         # 口径，T5：内滚叠加透明层 667 paint/格）。delegate 本体保留——Fluent
         # 滚动条按需显隐逻辑挂在它的 vScrollBar 上（上方 rangeChanged 链），
         # 不可移除；只关两方向平滑引擎，滚轮改走 _FastWheelFilter 一次到位
-        # （step_ratio 0.4，输入框小容器）。native_scrollbar=False：换原生条会
-        # 摧毁 delegate 滚动条显隐链，且小容器不需要 blit 优化。
+        # （step_ratio 1.0 = Qt 原生速度：20px×3 行×1.0 = 60px/格。曾用 0.4
+        # 压缩重绘，代价是每格仅 24px、翻一屏要 12 格，手感明显偏慢）。
+        # native_scrollbar=False：换原生条会摧毁 delegate 滚动条显隐链，
+        # 且小容器不需要 blit 优化。
         try:
             self.scrollDelegate.verticalSmoothScroll.setSmoothMode(SmoothMode.NO_SMOOTH)
             self.scrollDelegate.horizonSmoothScroll.setSmoothMode(SmoothMode.NO_SMOOTH)
         except (AttributeError, RuntimeError):
             pass
-        install_fast_wheel(self, step_ratio=0.4, native_scrollbar=False)
+        install_fast_wheel(self, step_ratio=1.0, native_scrollbar=False)
         # placeholder 仅用 tips 轮播，不用通用提示语
         self.setPlaceholderText(random.choice(PLACEHOLDER_TIPS))
         self.setAcceptRichText(False)
