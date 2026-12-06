@@ -43,6 +43,7 @@ from app.plugins.loaders._roots import (
     _root_kind,
 )
 from app.plugins.loaders._roots import _is_plugin_load_blocked as _roots_load_blocked
+from app.plugins.loaders._roots import _ordered_plugin_dirs
 from app.tools.registry import ToolRegistry
 
 
@@ -63,7 +64,7 @@ def _iter_tool_modules(plugin_root: Path):
     """遍历插件目录下所有 tools/*.py（含 <name>/tools/ 与 <name>/<name>.py 结构）"""
     if not plugin_root.is_dir():
         return
-    for plugin_dir in sorted(plugin_root.iterdir()):
+    for plugin_dir in _ordered_plugin_dirs(plugin_root):
         if not plugin_dir.is_dir() or not _is_selected_plugin_dir(plugin_dir):
             continue
         tools_dir = plugin_dir / "tools"

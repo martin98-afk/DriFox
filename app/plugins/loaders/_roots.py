@@ -87,6 +87,31 @@ def _is_selected_plugin_dir(directory: Path) -> bool:
     return selected is None or selected.path == directory or selected.path.resolve() == directory.resolve()
 
 
+def _ordered_plugin_dirs(plugin_root: Path) -> List[Path]:
+    """列出插件根下的子目录，按前置依赖拓扑序排列。
+
+    无依赖声明时与 ``sorted(plugin_root.iterdir())`` 逐项一致（现状零变化）。
+    PluginManager 未初始化 / 查询失败 → 退回字典序（loader 可独立运行）。
+    """
+    try:
+        entries = sorted(plugin_root.iterdir())
+    except OSError:
+        return []
+    try:
+        from app.plugins.managers.plugin_manager import PluginManager
+
+        pm = PluginManager.get_instance()
+        if not pm.is_initialized():
+            return entries
+        rank = {p.name: i for i, p in enumerate(pm.iter_load_order())}
+    except Exception:
+        return entries
+    if not rank:
+        return entries
+    # 未在 PluginManager 登记的目录（独立 loader 场景）排在后面，保持字典序
+    return sorted(entries, key=lambda d: (rank.get(d.name, len(rank)), d.name))
+
+
 def _is_plugin_load_blocked(plugin_name: str, *, log_tag: str) -> bool:
     """P1/P2：检查插件是否被版本/平台门禁拦截（load_blocked）。
 

@@ -1,0 +1,318 @@
+# -*- coding: utf-8 -*-
+"""插件依赖（前置插件）：解析、门禁判定、加载顺序。
+
+契约见 docs/plugins/plugin-dependencies.md。本模块只做纯计算，不碰磁盘、
+不碰 Settings、不 import PluginManager（避免循环依赖）：调用方把插件集合、
+禁用集合、已拦截集合作为参数传进来。
+
+三件事：
+1. ``normalize_declared``：manifest → {name: PluginDep}（宽容，非法条目丢弃 + warning）
+2. ``evaluate``：算出「谁的依赖不满足」，返回 {插件名: 原因}；含环检测与传播
+3. ``topo_order``：稳定拓扑排序（无依赖时输出与输入顺序逐项一致）
+"""
+
+from __future__ import annotations
+
+import heapq
+import re
+from dataclasses import dataclass
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Set
+
+from loguru import logger
+
+from app.plugins.version_gate import parse_semver
+
+# 与 PluginManager._PLUGIN_NAME_RE 同源（后者不能在此导入：会形成循环）。
+# tests/plugins/test_plugin_deps.py 有断言守卫两处一致。
+PLUGIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+# 单插件可声明的前置上限（对齐 manifest 既有资源上限口径，超限截断不拒载）
+MAX_DECLARED = 32
+
+# 版本约束：只认这几种，其余拒载（契约3：声明即契约，格式非法 = 契约不可信）
+_CONSTRAINT_RE = re.compile(r"^(>=|<=|==|>|<|\^|~)?\s*v?(\d+(?:\.\d+){0,2})$")
+
+
+@dataclass(frozen=True)
+class PluginDep:
+    """一条前置插件声明。"""
+
+    name: str
+    constraint: str = "*"  # 原始约束串，"" / "*" 表示任意版本
+    optional: bool = False  # 目标缺失时不拦截（版本不满足仍拦截）
+    reason: str = ""  # 仅用于 UI 提示文案
+
+
+@dataclass(frozen=True)
+class _ParsedConstraint:
+    """解析后的约束：lower <= v < upper。"""
+
+    lower: tuple = (0, 0, 0)
+    lower_inclusive: bool = True
+    upper: Optional[tuple] = None
+    upper_inclusive: bool = False
+
+
+def _parse_constraint(raw: str) -> Optional[_ParsedConstraint]:
+    """解析约束串；非法返回 None（调用方按拒载处理）。"""
+    text = (raw or "").strip()
+    if not text or text == "*":
+        return _ParsedConstraint()
+    m = _CONSTRAINT_RE.match(text)
+    if not m:
+        return None
+    op = m.group(1) or "=="
+    ver = parse_semver(m.group(2))
+    if ver is None:
+        return None
+    major, minor, patch = ver
+    if op == ">=":
+        return _ParsedConstraint(lower=ver, lower_inclusive=True)
+    if op == ">":
+        return _ParsedConstraint(lower=ver, lower_inclusive=False)
+    if op == "<=":
+        return _ParsedConstraint(upper=ver, upper_inclusive=True)
+    if op == "<":
+        return _ParsedConstraint(upper=ver, upper_inclusive=False)
+    if op == "==":
+        return _ParsedConstraint(lower=ver, lower_inclusive=True, upper=ver, upper_inclusive=True)
+    if op == "^":
+        return _ParsedConstraint(lower=ver, lower_inclusive=True, upper=(major + 1, 0, 0))
+    if op == "~":
+        return _ParsedConstraint(lower=ver, lower_inclusive=True, upper=(major, minor + 1, 0))
+    return None  # 不可达，正则已限定
+
+
+def satisfies(version: str, constraint: str) -> bool:
+    """版本是否满足约束。版本或约束任一解析失败 → False（调用方区分原因）。"""
+    parsed = _parse_constraint(constraint)
+    if parsed is None:
+        return False
+    ver = parse_semver(version)
+    if ver is None:
+        return False
+    if parsed.lower_inclusive:
+        if ver < parsed.lower:
+            return False
+    elif ver <= parsed.lower:
+        return False
+    if parsed.upper is not None:
+        if parsed.upper_inclusive:
+            if ver > parsed.upper:
+                return False
+        elif ver >= parsed.upper:
+            return False
+    return True
+
+
+def normalize_declared(manifest: Mapping[str, Any], self_name: str) -> Dict[str, PluginDep]:
+    """从 manifest 提取 ``dependencies.plugins``，宽容规范化。
+
+    丢弃项（记 warning，不拒载）：值类型不符、插件名非法、自依赖、约束串非法。
+    超 MAX_DECLARED 截断。
+    """
+    deps = (manifest or {}).get("dependencies")
+    if not isinstance(deps, dict):
+        return {}
+    raw = deps.get("plugins")
+    if not isinstance(raw, dict):
+        return {}
+
+    out: Dict[str, PluginDep] = {}
+    for key, val in raw.items():
+        name = str(key or "").strip()
+        if not PLUGIN_NAME_RE.match(name):
+            logger.warning(f"[PluginDeps] {self_name} 的前置插件名非法 {key!r}，已丢弃")
+            continue
+        if name == self_name:
+            logger.warning(f"[PluginDeps] {self_name} 声明依赖自身，已丢弃")
+            continue
+        if isinstance(val, str):
+            dep = PluginDep(name=name, constraint=val.strip() or "*")
+        elif isinstance(val, dict):
+            constraint = str(val.get("version") or "*").strip() or "*"
+            dep = PluginDep(
+                name=name,
+                constraint=constraint,
+                optional=bool(val.get("optional", False)),
+                reason=str(val.get("reason") or ""),
+            )
+        else:
+            logger.warning(
+                f"[PluginDeps] {self_name} 的前置 {name} 声明类型不符"
+                f"（期望 str/dict，实际 {type(val).__name__}），已丢弃"
+            )
+            continue
+        if _parse_constraint(dep.constraint) is None:
+            logger.warning(f"[PluginDeps] {self_name} 的前置 {name} 版本约束非法 {dep.constraint!r}，已丢弃")
+            continue
+        out[name] = dep
+        if len(out) >= MAX_DECLARED:
+            logger.warning(f"[PluginDeps] {self_name} 前置声明超过 {MAX_DECLARED} 条，已截断")
+            break
+    return out
+
+
+def declared_of(plugin: Any) -> Dict[str, PluginDep]:
+    """取某插件的已解析前置声明（鸭子类型：只要求 manifest 属性）。
+
+    结果缓存在 PluginInfo 的 ``_declared_deps_cache`` 上：``iter_load_order``
+    与每个 loader 的目录排序都会调用本函数，重复解析纯属浪费；PluginInfo
+    在热重载/重扫时整体重建，缓存随旧实例丢弃，无需主动失效。
+    """
+    cached = getattr(plugin, "_declared_deps_cache", None)
+    if cached is not None:
+        return cached
+    manifest = getattr(plugin, "manifest", None)
+    if not isinstance(manifest, dict):
+        return {}
+    out = normalize_declared(manifest, str(getattr(plugin, "name", "")))
+    try:
+        plugin._declared_deps_cache = out
+    except AttributeError, TypeError:
+        pass  # 只读对象/测试假对象，不缓存
+    return out
+
+
+def _version_of(plugin: Any) -> str:
+    version = getattr(plugin, "version", "")
+    return str(version or "")
+
+
+def evaluate(
+    plugins: Mapping[str, Any],
+    *,
+    disabled: Iterable[str] = (),
+    blocked: Iterable[str] = (),
+) -> Dict[str, str]:
+    """算出依赖不满足的插件。
+
+    Args:
+        plugins: {插件名: PluginInfo}（合并后的最终集合，user 覆盖 system 之后）
+        disabled: 显式禁用的插件名集合（读 disabled_plugins，不读 enabled_plugins——
+            新插件尚未写进 enabled 名单，用 enabled 判定会把它们误判为禁用）
+        blocked: 已被其它门禁（平台/版本/api/依赖冲突）拦截的插件名集合
+
+    Returns:
+        {插件名: 原因}，空 dict 表示全部通过。原因形如 ``未安装 X`` /
+        ``X 已禁用`` / ``X 版本 v1.0.0 不满足 >=2.0.0``。
+    """
+    disabled_set = set(disabled)
+    blocked_set = set(blocked)
+    declared = {name: declared_of(p) for name, p in plugins.items()}
+    reasons: Dict[str, str] = {}
+
+    # 1) 逐条核对
+    for name, deps in declared.items():
+        for dep in deps.values():
+            target = plugins.get(dep.name)
+            if target is None:
+                if not dep.optional:
+                    # 用户插件禁用是移出 plugins/ 目录，此时它根本不在集合里，
+                    # 无法区分「没装」与「被禁用」，文案两者都覆盖
+                    reasons[name] = f"未安装或已禁用 {dep.name}"
+                    break
+                continue
+            if dep.name in disabled_set:
+                reasons[name] = f"前置 {dep.name} 已禁用"
+                break
+            if dep.name in blocked_set:
+                reasons[name] = f"前置 {dep.name} 被拦截"
+                break
+            if not satisfies(_version_of(target), dep.constraint):
+                reasons[name] = f"前置 {dep.name} 版本 v{_version_of(target) or '?'} 不满足 {dep.constraint}"
+                break
+
+    # 2) 环检测：在「本地已通过」的子图上跑拓扑，剩余节点成环
+    alive = [n for n in plugins if n not in reasons]
+    alive_set = set(alive)
+    indeg = {n: 0 for n in alive}
+    children: Dict[str, List[str]] = {n: [] for n in alive}
+    for n in alive:
+        for dep in declared.get(n, {}).values():
+            if dep.name in alive_set and dep.name != n:
+                children[dep.name].append(n)
+                indeg[n] += 1
+    queue = [n for n in alive if indeg[n] == 0]
+    seen = 0
+    while queue:
+        cur = queue.pop()
+        seen += 1
+        for child in children[cur]:
+            indeg[child] -= 1
+            if indeg[child] == 0:
+                queue.append(child)
+    if seen < len(alive):
+        cyclic = [n for n in alive if indeg[n] > 0]
+        chain = _describe_cycle(cyclic[0], declared, alive_set)
+        for n in cyclic:
+            reasons[n] = f"循环依赖: {chain}"
+        logger.warning(f"[PluginDeps] 检测到循环依赖，已拦截 {len(cyclic)} 个插件: {chain}")
+
+    # 3) 传播：被拦插件的依赖方也拦，迭代到不动点
+    changed = True
+    while changed:
+        changed = False
+        for name, deps in declared.items():
+            if name in reasons:
+                continue
+            for dep in deps.values():
+                if dep.name in reasons:
+                    reasons[name] = f"前置 {dep.name} 被拦截"
+                    changed = True
+                    break
+    return reasons
+
+
+def _describe_cycle(start: str, declared: Mapping[str, Dict[str, PluginDep]], alive: Set[str]) -> str:
+    """从 start 沿依赖走一圈，拼出 ``A → B → A`` 便于定位。"""
+    path: List[str] = []
+    seen: Dict[str, int] = {}
+    cur = start
+    while cur not in seen and len(path) < MAX_DECLARED + 1:
+        seen[cur] = len(path)
+        path.append(cur)
+        nxt = ""
+        for dep in declared.get(cur, {}).values():
+            if dep.name in alive:
+                nxt = dep.name
+                break
+        if not nxt:
+            break
+        cur = nxt
+    if cur in seen:
+        path = path[seen[cur] :] + [cur]
+    return " → ".join(path) if path else start
+
+
+def topo_order(names: Iterable[str], deps: Mapping[str, Iterable[str]]) -> List[str]:
+    """稳定拓扑排序：被依赖方在前。
+
+    - 无依赖时输出与输入顺序逐项一致（回归保护：loader 现状即字典序）
+    - 成环节点按输入顺序追加到末尾（不丢插件，拦截由 evaluate 负责）
+    - 依赖指向集合外的名字一律忽略（跨根/未安装由门禁负责）
+    """
+    ordered = list(names)
+    index = {n: i for i, n in enumerate(ordered)}
+    indeg = {n: 0 for n in ordered}
+    children: Dict[str, List[str]] = {n: [] for n in ordered}
+    for n in ordered:
+        for dep in deps.get(n, ()) or ():
+            if dep in indeg and dep != n:
+                children[dep].append(n)
+                indeg[n] += 1
+
+    heap = [index[n] for n in ordered if indeg[n] == 0]
+    heapq.heapify(heap)
+    out: List[str] = []
+    while heap:
+        cur = ordered[heapq.heappop(heap)]
+        out.append(cur)
+        for child in children[cur]:
+            indeg[child] -= 1
+            if indeg[child] == 0:
+                heapq.heappush(heap, index[child])
+    if len(out) < len(ordered):
+        done = set(out)
+        out.extend(n for n in ordered if n not in done)
+    return out

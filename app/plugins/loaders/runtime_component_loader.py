@@ -27,6 +27,7 @@ from app.plugins.loaders._roots import (
     _root_kind,
 )
 from app.plugins.loaders._roots import _is_plugin_load_blocked as _roots_load_blocked
+from app.plugins.loaders._roots import _ordered_plugin_dirs
 
 
 def _is_plugin_load_blocked(plugin_name: str) -> bool:
@@ -240,7 +241,7 @@ class RuntimeComponentLoader:
                 kind = _root_kind(root)
                 if not root.is_dir():
                     continue
-                for plugin_dir in sorted(root.iterdir()):
+                for plugin_dir in _ordered_plugin_dirs(root):
                     if not plugin_dir.is_dir() or not _is_selected_plugin_dir(plugin_dir):
                         continue
                     comp = plugin_dir / self._comp_dir
