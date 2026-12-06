@@ -1395,7 +1395,10 @@ class PluginHostService(QObject):
         """
         if path is None:
             return ""
-        p = Path(str(path))
+        raw = str(path)
+        if not raw.strip():
+            return ""
+        p = Path(raw)
         if not p.is_absolute():
             p = p.resolve()
         return str(p).replace("\\", "/").rstrip("/").lower()
