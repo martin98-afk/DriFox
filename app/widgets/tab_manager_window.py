@@ -4629,9 +4629,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 open_dict[card_id] = title
                 self.titleBar.add_tab(card_id, title, closable=True, plugin_name=getattr(info, "plugin_name", ""))
             elif open_dict[card_id] != title:
-                # 卡片隐藏期间注册表 title 变过（如侧栏计数「插件市场 (N)」）
+                # 卡片隐藏期间注册表 title 变过
                 open_dict[card_id] = title
                 self.titleBar.set_tab_text(card_id, title)
+            # 行尾胶囊：新挂的 tab 与运行期计数变化都走这里（文本不进 title）
+            from app.plugins.contracts.ui_slots import parse_sidebar_badge
+
+            self.titleBar.set_tab_badge(card_id, parse_sidebar_badge(getattr(info, "metadata", None)))
             self._set_replace_active(card_id)
             # 覆盖层内互斥切换（页已在前台且无在途切换动画）：整页按 tab 位置差
             # 方向滑入（助手→左侧的轨迹 tab = 从左滑出），无事件时兜底右滑。
@@ -4858,10 +4862,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 self.titleBar.remove_tab(cid)
         for cid, title in open_dict.items():
             if cid not in self.titleBar._tabs:
+                from app.plugins.contracts.ui_slots import parse_sidebar_badge
                 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
                 info = UIPluginRegistry.get_instance().get_floating_cards().get(cid)
                 self.titleBar.add_tab(cid, title, closable=True, plugin_name=getattr(info, "plugin_name", ""))
+                self.titleBar.set_tab_badge(cid, parse_sidebar_badge(getattr(info, "metadata", None)))
         self.titleBar.set_active_tab(active or CHAT_TAB_ID)
         self._sync_titlebar_list(active or CHAT_TAB_ID)
 
@@ -6719,18 +6725,18 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._sync_plugin_titlebar_tabs()
 
     def _sync_replace_tab_titles(self) -> None:
-        """把注册表里最新的卡片标题同步到已挂的标题栏 tab
+        """把注册表里最新的卡片标题 / 行尾胶囊同步到已挂的标题栏 tab
 
-        replace 卡（插件 full 卡）的标题会随运行状态变化：插件市场把待更新数
-        写进 title（「插件市场 (N)」↔「插件市场」）。tab 文字在 add_tab 时
-        固化，注册表变化不会自己传过去（用户视角：更新完插件 tab 文字没变）。
-        这里按注册表现状逐个纠正，open 集合里存的标题同步更新，供后续
-        ``_refresh_titlebar_cards`` 重建时复用。
+        replace 卡（插件 full 卡）的状态会随运行变化：标题在 add_tab 时固化，
+        注册表变化不会自己传过去。这里按注册表现状逐个纠正：
+        - title → set_tab_text（open 集合同步更新，供重建时复用）
+        - metadata.sidebar_badge → set_tab_badge（纯文本胶囊，不进 title）
         """
         replace_open = getattr(self, "_replace_open", None)
         if not replace_open:
             return
         try:
+            from app.plugins.contracts.ui_slots import parse_sidebar_badge
             from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
             cards = UIPluginRegistry.get_instance().get_floating_cards()
@@ -6743,10 +6749,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     new_title = (info.title or "").strip() or card_id
                 else:
                     new_title = GLOBAL_REPLACE_TITLES.get(card_id, card_id)
-                if new_title == old_title:
-                    continue
-                open_dict[card_id] = new_title
-                self.titleBar.set_tab_text(card_id, new_title)
+                if new_title != old_title:
+                    open_dict[card_id] = new_title
+                    self.titleBar.set_tab_text(card_id, new_title)
+                self.titleBar.set_tab_badge(card_id, parse_sidebar_badge(getattr(info, "metadata", None)))
 
     @staticmethod
     def _create_fake_page():

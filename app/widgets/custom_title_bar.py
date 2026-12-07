@@ -55,7 +55,7 @@ from app.utils.design_tokens import (
     Colors,
     font_size_css,
     get_icon_button_style,
-    readable_text_on,
+    get_sidebar_badge_style,
     scale_font_size,
     scale_icon_size,
 )
@@ -437,11 +437,21 @@ class CustomTabButton(QWidget):
             painter.setBrush(c)
             painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), self.RADIUS, self.RADIUS)
 
-    def set_badge(self, text: str, tooltip: str = "") -> None:
-        """设置页签文本徽标（插件 slot region 挂载；text 空串隐藏）
+    def set_badge(
+        self,
+        text: str,
+        tooltip: str = "",
+        *,
+        tone: str = "accent",
+        dot: bool = False,
+        color: str = "",
+        bg: str = "",
+    ) -> None:
+        """设置页签徽标（text 空串且 dot=False 时隐藏）
 
         徽标固定在文字右侧、关闭钮左侧，随主题色刷新（refresh_style 统一设样式）。
         与 set_widget 互斥：设置文本徽标时清掉已挂的自定义 widget。
+        tone / dot / color / bg 语义同 ui_slots.SidebarBadge（dot=True 只画圆点）。
         """
         self._drop_custom_widget()
         if self._badge_label is None:
@@ -454,7 +464,19 @@ class CustomTabButton(QWidget):
             layout.insertWidget(idx, self._badge_label)
         text = str(text or "").strip()
         self._badge_text = text
-        if text:
+        self._badge_tone = tone or "accent"
+        self._badge_dot = bool(dot)
+        self._badge_color = color or ""
+        self._badge_bg = bg or ""
+        if self._badge_dot:
+            size = 8
+            self._badge_label.setFixedSize(size, size)
+            self._badge_label.setText("")
+            self._badge_label.setToolTip(tooltip or "")
+            self._badge_label.setVisible(True)
+        elif text:
+            self._badge_label.setMinimumSize(0, 0)
+            self._badge_label.setMaximumSize(16777215, 16777215)
             # 超长截断：徽标是圆点性质的小元素，超过 3 字符会挤爆页签
             self._badge_label.setText(text if len(text) <= 3 else "…")
             self._badge_label.setToolTip(tooltip or "")
@@ -495,10 +517,15 @@ class CustomTabButton(QWidget):
         if self._badge_label is None:
             return
         self._badge_label.setStyleSheet(
-            f"QLabel {{ color: {readable_text_on(Colors.TEXT_ACCENT, Colors.BUTTON_TEXT_ON_ACCENT)};"
-            f" background: {Colors.TEXT_ACCENT};"
-            " border-radius: 6px; font-size: 9px; font-weight: 600;"
-            " padding: 0 4px; min-height: 12px; }"
+            get_sidebar_badge_style(
+                getattr(self, "_badge_tone", "accent"),
+                dot=getattr(self, "_badge_dot", False),
+                color=getattr(self, "_badge_color", ""),
+                bg=getattr(self, "_badge_bg", ""),
+                radius=4 if getattr(self, "_badge_dot", False) else 6,
+                font_px=scale_font_size(9),
+                bold=True,
+            )
         )
 
     def refresh_style(self):
@@ -610,6 +637,9 @@ class SidebarPageButton(CustomTabButton):
         self._label.setVisible(active)
         if self._close_btn is not None:
             self._close_btn.setVisible(active)
+        # 侧栏页签非激活态只留图标：胶囊同文字一起隐藏，否则数字孤零零挂在图标旁
+        if self._badge_label is not None and (self._badge_text or getattr(self, "_badge_dot", False)):
+            self._badge_label.setVisible(active)
 
 
 class _TabSegment(QWidget):
@@ -1654,13 +1684,35 @@ class CustomTitleBar(TitleBarBase):
     def set_tab_text(self, tab_id: str, text: str) -> None:
         """更新已挂 tab 的文案（tab 不存在时静默跳过；新增仍走 add_tab）
 
-        场景：插件市场把待更新数写进卡片 title（「插件市场 (N)」↔「插件市场」），
-        已打开 tab 的文字在 add_tab 时固化，不跟随注册表变化。
+        场景：插件把运行状态写进卡片 title，已打开 tab 的文字在 add_tab 时
+        固化，不跟随注册表变化。
         """
         btn = self._tabs.get(tab_id)
         if btn is None:
             return
         btn.set_text(text)
+
+    def set_tab_badge(self, tab_id: str, badge=None) -> None:
+        """更新已挂 tab 的胶囊（badge=None = 移除；tab 不存在时静默跳过）
+
+        badge 为 ``ui_slots.SidebarBadge``：与 set_tab_text 同一类同步入口，
+        插件在注册 metadata 声明 ``sidebar_badge`` 后由宿主同步到标题栏 tab
+        （不写进 title）。tone / dot / color / bg 全部透传。
+        """
+        btn = self._tabs.get(tab_id)
+        if btn is None:
+            return
+        if badge is None:
+            btn.set_badge("")
+            return
+        btn.set_badge(
+            badge.text,
+            badge.tooltip,
+            tone=badge.tone,
+            dot=badge.dot,
+            color=badge.color,
+            bg=badge.bg,
+        )
 
     def remove_tab(self, tab_id: str, *, reactivate: bool = True) -> None:
         """移除 tab；reactivate=True 且移除的是激活 tab 时自动激活剩余第一个

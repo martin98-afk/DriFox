@@ -1303,6 +1303,48 @@ def get_icon_button_style(radius: int = 6) -> str:
     """
 
 
+def get_sidebar_badge_style(
+    tone: str = "muted",
+    *,
+    dot: bool = False,
+    color: str = "",
+    bg: str = "",
+    radius: int = 8,
+    font_px: int = 10,
+    bold: bool = False,
+) -> str:
+    """侧栏 / 标题栏行尾胶囊样式（唯一来源）
+
+    tone 预设色：muted（灰，默认）/ accent / success / warning / danger。
+    color / bg 直接覆盖 tone（空 = 用 tone）。dot=True 时渲染成小圆点：
+    无文字、定宽定高、圆角收成 50%，由调用方设 fixedSize。
+    """
+    Colors.refresh()
+    tone_bg = {
+        "muted": Colors.HOVER_BG,
+        "accent": Colors.TEXT_ACCENT,
+        "success": Colors.SUCCESS,
+        "warning": Colors.WARNING,
+        "danger": Colors.ERROR,
+    }
+    background = bg or tone_bg.get(tone, Colors.HOVER_BG)
+    if color:
+        fg = color
+    elif tone == "muted":
+        fg = Colors.TEXT_MUTED
+    else:
+        # 实心底 + 文字：按底色亮度选前景（主题 accent 可能是纯白）
+        fg = readable_text_on(background, Colors.BUTTON_TEXT_ON_ACCENT)
+    weight = " font-weight: 600;" if bold else ""
+    if dot:
+        return f"QLabel {{ background: {background}; border-radius: {int(radius)}px; border: none; }}"
+    return (
+        f"QLabel {{ color: {fg}; background: {background};"
+        f" border-radius: {int(radius)}px; padding: 1px 7px; min-width: 14px;"
+        f" {_get_font_family_css()} font-size: {int(font_px)}px;{weight} }}"
+    )
+
+
 def get_popup_menu_container_style(min_width: int = 0) -> str:
     """弹窗菜单容器样式：10px 圆角 + 实底卡片 + 1px 边框
 

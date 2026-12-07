@@ -20,6 +20,7 @@ description: metadata 键总表——register_* 各扩展点支持的附加元�
 | `icon_dark` / `icon_light` | str | 多处图标解析 | 双主题卡片图标路径，`icon_light` 缺省回退 `icon_dark` |
 | `stack` | bool | `ui_plugin_registry.py:3807`、`:3991` | 卡片进 dock 时置 `stackInDock` 属性，参与堆叠布局 |
 | `auto_config_card` | bool | `ui_plugin_registry.py:3060`、`:4610` 等 | 标记「由 config_schema 自动生成」的设置卡，插件卸载时按此识别清理 |
+| `sidebar_badge` | int \| str \| dict | `ui_slots.parse_sidebar_badge`、`tab_panel.py` `_apply_plugin_badges`、`tab_manager_window.py` `_sync_replace_tab_titles` | 侧栏行与标题栏 tab 的行尾胶囊。`int`/`str` = 文本；`{"text", "tooltip", "tone", "dot", "color", "bg"}` 自定义：`tone` ∈ `muted`（默认灰）/`accent`/`success`/`warning`/`danger`，`dot=True` 只画圆点不显示文字，`color`/`bg` 直接给 `#rrggbb` 覆盖 tone。值为 `0`/空串 = 不显示。改它只更新胶囊文本，不重建侧栏行 |
 | `full_card` | bool | **无消费方** | ⚠️ 见下方「常见误区」 |
 
 **`container` 与 `full_card` 的关系**：实际判据是 `info.container == "full"`（`tab_manager_window.py:4611`）。`full_card=True` 是历史遗留键，全仓零读取（已用 `grep full_card` 核实：只在 `plugins/agent_trace`、`plugins/assistant_hub` 的注册处出现，无任何消费方）。新代码只写 `container="full"`。

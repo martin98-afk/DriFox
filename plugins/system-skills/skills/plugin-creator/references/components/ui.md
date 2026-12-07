@@ -112,6 +112,15 @@ def register_ui(registry):
 **主入口声明（推荐，一处注册多处分发）**：在 `register_floating_card` 的 metadata 里声明
 `"primary_entry": {"kind": "titlebar" | "sidebar", "label": str, "priority": int, "icon_path": str}`
 （或简写 `"primary_entry": "titlebar"`），框架自动派生常驻入口，插件无需手写 tab/侧栏注册与回调绑定。派生入口随插件卸载自动注销。旧写法（手写 `on_click` + `toggle_floating_card`）仍然兼容，但新代码一律用声明式。
+**行尾胶囊（计数/状态点）**：同一份 metadata 里写 `"sidebar_badge"`，侧栏行与标题栏 tab 都会显示：
+```python
+metadata={"sidebar_badge": 3}                                   # 灰色数字胶囊
+metadata={"sidebar_badge": {"text": "NEW", "tone": "danger"}}    # 预设色文本
+metadata={"sidebar_badge": {"dot": True}}                        # 只画圆点，不显示数字
+metadata={"sidebar_badge": {"dot": True, "bg": "#22c55e"}}       # 自定义颜色
+```
+`tone` 取 `muted`/`accent`/`success`/`warning`/`danger`；`0` 或空串 = 不显示。改它的值只需重新
+`register_floating_card`（同 card_id 覆盖），宿主只更新胶囊文本，不重建侧栏行。
 
 ### 不在 `ui/` 里的注册表
 
