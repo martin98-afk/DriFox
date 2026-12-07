@@ -1,5 +1,5 @@
-## [v0.7.11] - 2026-12-07 (重新发布 #3)
-自 v0.7.10 以来的变更 | 提交数：12 · 文件变更：53 · +3722/-641 | 贡献者：dingma, martin98-afk
+## [v0.7.11] - 2026-12-08 (重新发布 #4)
+自 v0.7.10 以来的变更 | 提交数：13 · 文件变更：59 · +3946/-657 | 贡献者：dingma, martin98-afk
 ### ✨ 新功能 (New Features)
 - **侧栏与页签徽标** (`app/plugins/contracts/ui_slots.py` · `app/widgets/tab_panel.py` · `app/widgets/custom_title_bar.py` · `app/utils/design_tokens.py`): 插件可在注册 metadata 写 `sidebar_badge` 在侧栏行与标题栏页签行尾显示胶囊，取值支持纯数字/文本，或 `{text, tooltip, tone, dot, color, bg}` 对象；`tone` 五档预设色、`dot=True` 只画圆点、`color`/`bg` 逐条覆盖。宿主按纯文本状态刷新，不重建控件。插件市场待更新计数由标题拼 `(N)` 改为胶囊，标题固定。
 - **页签悬停信息卡** (`app/widgets/tab_hover_card.py`): 侧栏页签悬停弹出专用卡片，展示会话标题、项目、运行状态、Git 分支与工作树；顶层 owned 窗口，不占客户区、不抢焦点、可压住对话区 WebEngine。
@@ -24,6 +24,12 @@
 
 ### 🐛 问题修复 (Bug Fixes) · 重新发布 #3 追加
 - **内存治理与批量卸载保护** (`app/core/infra/memory_governor.py` · `app/main_widget.py` · `app/widgets/message_card.py`): 软卸载统一走 `_batch_must_stay_loaded` 判据，把正在接收回调的卡片、欢迎卡与缺少重建数据的临时槽位整批保留，卸完以实际 `_batch_cards` 为空计数，避免计数不回落；卸载距离改用视口区间预算。消息卡异常塌缩判定改用钉住高度作参照，布局高度钉住期间禁用结束态高度动画，防重建 40px 起步高被误判塌缩或滚动区瞬移。
+
+### ✨ 新功能 (New Features) · 重新发布 #4 追加
+- **上下文溢出自动裁剪重试** (`app/core/workers/chat_worker.py`): 新增 provider 上下文超限错误识别（覆盖 `prompt is too long` / `context length` / token 数超限等标记及数字比较模式），命中后保留系统提示与最新消息裁剪消息列表重试一次，避免整段对话直接失败；错误独立归类为「[上下文超限]」，不再与「工具参数」过长混淆。附 `test_prompt_token_overflow_reports_context_limit` 回归。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #4 追加
+- **图片附件缩略图丢失与序号错位** (`app/widgets/card_viewers.py` · `app/widgets/message_card.py` · `app/main_widget.py` · `app/core/workers/chat_worker.py`): 插话绕过 PreSendWorker 时在注入前补回 `_image_attachments` 持久化字段，否则历史/动态重建不建缩略图条、图片直接消失；兜底来源把内联 data URI 与 `image_ref` 落盘副本合成单序列，消除两套序列各自计数造成的错位；修复前落库但无标记的历史消息按 content 图片块顺序出图，并对 `image_ref` 路径做转义防护；缩略图来源不可用时正文保留图片占位符，避免附件静默消失。路径失效仍按序取兜底，注入块天然不进预览。附 `test_plan_skips_empty_path_without_shifting_fallback`、`test_plan_without_attachment_paths_uses_persisted_image_ref`、`test_plan_rejects_persisted_image_ref_path_escape` 回归。
 
 ## [v0.7.10] - 2026-12-06 (重新发布 #2)
 
