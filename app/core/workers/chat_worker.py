@@ -123,6 +123,19 @@ def _get_openai_errors() -> Dict[str, type]:
                 }
     return _OPENAI_ERRORS
 
+def _make_stream_idle_timeout(idle_limit: float) -> BaseException:
+    """构造「流式空闲超时」异常，复用 httpx 超时族以走既有重试判定。
+
+    不自定义新类型的原因：重试循环的判据是
+    `isinstance(e, (httpx.TimeoutException, httpcore.TimeoutException))`
+    （见 _make_api_call），自定义类需要额外改判定分支；而语义上这确实是一次
+    读超时，只是阈值由我们定而非 SDK。httpx 延迟导入（T16-B1：顶层 import
+    会在启动关键路径拉起 httpx 约 0.3s），本函数仅在空闲超时的异常路径调用。
+    """
+    import httpx
+
+    return httpx.ReadTimeout(f"流式响应空闲超过 {idle_limit:.0f}s，连接视为失效")
+
 from app.core.context.budget import check_request_budget, resolve_context_budget
 from app.core.conversation.config import HookPolicy, PermissionCache
 from app.core.conversation.message_content import append_text_block, consolidate_messages
@@ -321,6 +334,25 @@ class OpenAIChatWorker(QThread):
     _stream_abort_pending = False
     _current_response = None
 
+    # ========== 流式空闲看门狗（P1）==========
+    # 背景：读超时固定 600s（见 _get_http_client 的 httpx.Timeout），服务端保持
+    # TCP 连接但不发 chunk 时 worker 会静默卡到 600s，期间 UI 只有转圈、停止按钮
+    # 也因无法 shutdown socket 而失效（P0 已修）。
+    # 阈值依据（2026-12-07 实测 25551 条历史 ttft_ms 分布）：
+    #   ≤15s 94.4% / 15-30s 3.9% / 30-60s 1.2% / 60-120s 0.36% /
+    #   120-300s 0.04% / ≥300s 0.05%（后者几乎全是 600s 读超时的重试残留）
+    # 首字前 180s：比正常长思考的 60s 档留 3 倍余量；输出开始后 90s：
+    # 已经吐过字的流静默 90s 基本必是连接死亡，不必再等 600s。
+    _STREAM_IDLE_TIMEOUT_FIRST = _env_float("DRIFOX_STREAM_IDLE_TIMEOUT_FIRST", 180.0)
+    _STREAM_IDLE_TIMEOUT_STREAMING = _env_float("DRIFOX_STREAM_IDLE_TIMEOUT_STREAMING", 90.0)
+    _STREAM_IDLE_POLL_S = 1.0  # 看门狗轮询步长，同时是「活动点」最小粒度
+    # 类级默认值（同 _stream_lock 理由：__new__ 构造的测试桩不跑 __init__）
+    _stream_last_chunk_ts = 0.0
+    _stream_saw_output = False
+    _stream_idle_aborted = False
+    _stream_watchdog_stop = None
+    _stream_watchdog_thread = None
+
     def __init__(
         self,
         messages: List[Dict],
@@ -445,6 +477,10 @@ class OpenAIChatWorker(QThread):
         self._stream_lock = threading.RLock()
         self._stream_in_read = False
         self._stream_abort_pending = False
+        # 流式空闲看门狗（P1）：最后收包时间 / 是否已收到首个内容事件 / 已放弃标记
+        self._stream_last_chunk_ts = 0.0
+        self._stream_saw_output = False
+        self._stream_idle_aborted = False
 
         # ========== 内存诊断 ==========
         self._mem_diag_logged = False  # 防止重复日志刷屏
@@ -1756,32 +1792,67 @@ class OpenAIChatWorker(QThread):
 
     # ========== 流式响应安全中断（跨线程 close 修复）==========
 
+    # socket 挖掘的属性表。顺序无关，广度优先的等价效果由递归保证。
+    # ⚠️ 这张表必须与 SDK 实际属性名对齐，漏一个就整条链断掉（见下方实测记录）：
+    #   transport._EventStream._response → openai.Stream
+    #   openai.Stream.response          → httpx.Response
+    #   httpx.Response.stream           → BoundSyncStream
+    #   BoundSyncStream._stream         → ResponseStream
+    #   ResponseStream._httpcore_stream → PoolByteStream
+    #   PoolByteStream._stream          → HTTP11ConnectionByteStream
+    #   HTTP11ConnectionByteStream._connection → HTTP11Connection
+    #   HTTP11Connection._network_stream → SyncStream.get_extra_info("socket")
+    # 2026-12-07 实测（openai 2.44.0 + httpx 0.28.1）：旧表只有 _sock/_socket/
+    # _connection/_stream/stream/_raw_stream 且 depth>5 截断，跨越 _httpcore_stream 的
+    # 三层全部够不到 → 恒返回 None → 取消时无法 shutdown，停止按钮对阻塞读完全无效
+    # （日志：Interject 停止后 worker 仍「已 656s 无活动」）。
+    _SOCKET_ATTRS = (
+        "_sock", "_socket", "_connection", "_stream", "stream", "_raw_stream",
+        "_response", "response", "_httpcore_stream", "_network_stream",
+    )
+    _SOCKET_MAX_DEPTH = 12  # 实测链路需 8 层，留 4 层余量给 SDK 版本演进
+    _SOCKET_MAX_NODES = 200  # 节点预算：属性链可能成环（A→B→A），visited + 上限双保险
+
     @staticmethod
     def _find_stream_socket(obj: Any, depth: int = 0) -> Any:
         """从 openai/httpx/httpcore 响应对象里尽力挖出底层 socket。
 
         用途仅限于「唤醒正阻塞在 read 的读线程」，不持有也不释放任何对象。
         挖不到就返回 None，调用方降级为等待 worker 线程自行退出。
+
+        实现为显式栈 + id() visited：调用方是 UI 线程（停止按钮），属性图成环时
+        纯递归会指数级重复访问，把点停止的代价变成冻结主线程。
         """
-        if obj is None or depth > 5:
-            return None
-        if isinstance(obj, socket.socket):
-            return obj
-        getter = getattr(obj, "get_extra_info", None)
-        if callable(getter):
-            try:
-                found = getter("socket")
-            except Exception:
-                found = None
-            if isinstance(found, socket.socket):
-                return found
-        for attr in ("_sock", "_socket", "_connection", "_stream", "stream", "_raw_stream"):
-            nxt = getattr(obj, attr, None)
-            if nxt is None or nxt is obj:
+        stack: list[tuple[Any, int]] = [(obj, depth)]
+        seen: set[int] = set()
+        budget = OpenAIChatWorker._SOCKET_MAX_NODES
+        while stack and budget > 0:
+            node, node_depth = stack.pop()
+            if node is None or node_depth > OpenAIChatWorker._SOCKET_MAX_DEPTH:
                 continue
-            found = OpenAIChatWorker._find_stream_socket(nxt, depth + 1)
-            if found is not None:
-                return found
+            marker = id(node)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            budget -= 1
+            if isinstance(node, socket.socket):
+                return node
+            getter = getattr(node, "get_extra_info", None)
+            if callable(getter):
+                try:
+                    found = getter("socket")
+                except Exception:
+                    found = None
+                if isinstance(found, socket.socket):
+                    return found
+            for attr in OpenAIChatWorker._SOCKET_ATTRS:
+                try:
+                    nxt = getattr(node, attr, None)
+                except Exception:
+                    continue  # 属性惰性求值可能抛（sip 包装体/SDK 属性代理）
+                if nxt is None or nxt is node:
+                    continue
+                stack.append((nxt, node_depth + 1))
         return None
 
     @staticmethod
@@ -1832,6 +1903,74 @@ class OpenAIChatWorker(QThread):
         except Exception:
             pass
 
+    def _stream_idle_seconds(self) -> float:
+        """当前生效的空闲秒数：首字前用宽档，已输出后用窄档。0 = 看门狗关闭。"""
+        first = self._STREAM_IDLE_TIMEOUT_FIRST
+        streaming = self._STREAM_IDLE_TIMEOUT_STREAMING
+        if first <= 0 or streaming <= 0:
+            return 0.0
+        return streaming if self._stream_saw_output else first
+
+    def _start_stream_idle_watchdog(self) -> None:
+        """起守护线程监听「多久没收到 chunk」，超限则 shutdown socket 唤醒阻塞读。
+
+        为何不用 socket.settimeout 或 SDK 的 read timeout：
+        httpcore 每次 read 都会自己 `self._sock.settimeout(timeout)`（见
+        httpcore/_backends/sync.py:82/127），外部设置的 socket 超时立刻被覆盖；
+        SDK 的 timeout 是整次 read 的上限（600s），不表达「空闲」。
+        故只能在外侧计时，到点复用 P0 修好的 socket 通道做唤醒。
+        """
+        if self._stream_idle_seconds() <= 0:
+            return
+        stop_event = threading.Event()
+        self._stream_watchdog_stop = stop_event
+        worker = self
+
+        def _watch() -> None:
+            last_seen = worker._stream_last_chunk_ts
+            while not stop_event.wait(worker._STREAM_IDLE_POLL_S):
+                if worker._is_cancelled or worker._stream_abort_pending:
+                    return
+                limit = worker._stream_idle_seconds()
+                if limit <= 0:
+                    return
+                # 仍在收包：刷新基线，不算空闲
+                current = worker._stream_last_chunk_ts
+                if current != last_seen:
+                    last_seen = current
+                    continue
+                idle = time.monotonic() - current
+                if idle < limit:
+                    continue
+                # 到点：标记为「空闲中断」，再唤醒阻塞读。顺序不可颠倒——
+                # 读线程醒来要看这个标记决定是抛可重试异常还是当正常结束。
+                worker._stream_idle_aborted = True
+                with worker._stream_lock:
+                    resp = worker._current_response
+                logger.warning(
+                    f"[Stream] 空闲 {idle:.0f}s 超过阈值 {limit:.0f}s（"
+                    f"{'已输出' if worker._stream_saw_output else '首字前'}），主动断开连接"
+                )
+                if resp is None or not worker._shutdown_stream_socket(resp):
+                    logger.warning("[Stream] 空闲断开未定位到底层 socket，等读超时兜底")
+
+        thread = threading.Thread(target=_watch, name="stream-idle-watchdog", daemon=True)
+        self._stream_watchdog_thread = thread
+        thread.start()
+
+    def _stop_stream_idle_watchdog(self) -> None:
+        """停看门狗（不清断状态位）。
+
+        状态位（_stream_saw_output / _stream_last_chunk_ts / _stream_idle_aborted）
+        不在这里重置：_guarded_stream_iter 的 except 分支还要用它们判断「这次中断
+        是不是看门狗干的」以及该报哪个阈值。重置发生在下一轮流式开始时。
+        """
+        stop_event = getattr(self, "_stream_watchdog_stop", None)
+        if stop_event is not None:
+            stop_event.set()
+        self._stream_watchdog_stop = None
+        self._stream_watchdog_thread = None
+
     def _finish_stream_response(self, response: Any) -> None:
         """在 worker 线程内收尾流式响应（同线程关闭，杜绝跨线程释放）。
 
@@ -1842,6 +1981,7 @@ class OpenAIChatWorker(QThread):
             if self._current_response is response:
                 self._current_response = None
             self._stream_abort_pending = False
+        self._stop_stream_idle_watchdog()
         try:
             response.close()
         except Exception:
@@ -1852,25 +1992,46 @@ class OpenAIChatWorker(QThread):
         # 取证用：崩溃 dump 里的线程名常与代码直觉不符（见 crash_handler），
         # 记录真实执行线程便于核对「哪个线程在做流式读取」。
         logger.debug(f"[Stream] 开始流式读取 thread={threading.current_thread().name} cancelled={self._is_cancelled}")
-        it = iter(response)
-        while True:
-            if self._stream_abort_pending:
-                return
-            self._stream_in_read = True
-            try:
-                item = next(it)
-            except StopIteration:
-                return
-            except Exception:
-                # 取消时 shutdown 了底层 socket，读会抛各类底层异常
-                # （httpx.ReadError / ssl.SSLEOFError / OSError ...）。
-                # 这里当作流结束处理，避免用户主动停止被误判成网络故障弹窗。
-                if self._stream_abort_pending or self._is_cancelled:
+        # 看门狗需要能从 response 里挖出底层 socket；这里重置每轮计时基准。
+        self._stream_last_chunk_ts = time.monotonic()
+        self._stream_idle_aborted = False
+        self._stream_saw_output = False
+        self._start_stream_idle_watchdog()
+        try:
+            it = iter(response)
+            while True:
+                if self._stream_abort_pending:
                     return
-                raise
-            finally:
-                self._stream_in_read = False
-            yield item
+                self._stream_in_read = True
+                try:
+                    item = next(it)
+                except StopIteration:
+                    return
+                except Exception:
+                    # 看门狗主动 shutdown 引发的中断：与用户取消同路径处理，
+                    # 但要在 worker 线程内改成可重试的网络异常（上抛给重试循环），
+                    # 否则会被当成「流正常结束」→ 空响应，白白丢掉半截回复。
+                    if self._stream_idle_aborted and not (self._stream_abort_pending or self._is_cancelled):
+                        raise _make_stream_idle_timeout(self._stream_idle_seconds()) from None
+                    # 取消时 shutdown 了底层 socket，读会抛各类底层异常
+                    # （httpx.ReadError / ssl.SSLEOFError / OSError ...）。
+                    # 这里当作流结束处理，避免用户主动停止被误判成网络故障弹窗。
+                    if self._stream_abort_pending or self._is_cancelled:
+                        return
+                    raise
+                finally:
+                    self._stream_in_read = False
+                # 收到任意事件（含 usage / finish / 工具参数 delta）即视为链路存活
+                self._stream_last_chunk_ts = time.monotonic()
+                if not self._stream_saw_output:
+                    # 「输出已开始」以内容类事件为准：仅 usage/finish 不算（有些网关先发 usage）
+                    etype = getattr(item, "type", "")
+                    if etype in ("content_delta", "reasoning_delta", "tool_call_begin", "tool_args_delta"):
+                        self._stream_saw_output = True
+                mark_thread_active(self)  # 流式期间持续打点，避免被 ThreadGuard 误报卡死
+                yield item
+        finally:
+            self._stop_stream_idle_watchdog()
 
     def get_interrupted_messages(self) -> List[Dict]:
         """
@@ -4110,6 +4271,11 @@ class OpenAIChatWorker(QThread):
                 # 沿用上一次的 ttft 会出现 ttft>elapsed（生成秒为负）。
                 self._llm_req_t0 = time.monotonic()
                 self._last_ttft_ms = 0.0
+                # 新一次请求 = 新连接：空闲计时与「已输出」判定都要从零开始，
+                # 否则上一次已产出内容会让本轮首字前就用窄档阈值（90s 而非 180s）。
+                self._stream_saw_output = False
+                self._stream_idle_aborted = False
+                self._stream_last_chunk_ts = time.monotonic()
                 response = active_transport.create_stream(
                     self.llm_config,
                     messages,
@@ -4284,8 +4450,16 @@ class OpenAIChatWorker(QThread):
                         logger.info("[API] 检测到取消，放弃重试")
                         return None, None
 
-                    # 🛡️ 流式协议错误重试：清除已接收的部分响应状态
-                    if is_retryable_protocol:
+                    # 🛡️ 重试前清理已接收的半截内容（否则重试成功的文本会拼到旧内容
+                    # 后头，用户看到重复段落）。需要清理的场景：
+                    # - 协议错误：流在中途解析失败，已有部分内容
+                    # - 空闲超时 / 读超时（P1）：连接死了但服务端此前已吐过内容
+                    # 判据用「是否已收到过内容」而非异常类型：只要有半截内容，
+                    # 重试就会重复；没有内容时清理是空操作，无副作用。
+                    _has_partial = bool(
+                        self.__dict__.get("_response_content_blocks") or self.__dict__.get("_response_chunks")
+                    )
+                    if is_retryable_protocol or _has_partial:
                         # ⚠️ 备份已接收的流式内容，防止重试全部失败后内容丢失
                         # 见 _make_api_call 方法顶部的说明
                         self._partial_content_backup = {
@@ -4302,6 +4476,8 @@ class OpenAIChatWorker(QThread):
                     elif is_internal_server_error:
                         retry_reason = "InternalServerError"
                     elif is_retryable_timeout:
+                        # 空闲超时也归 Timeout：UI 直接显示该标识（无中文映射层），
+                        # 新造标识会露出不友好的英文串，且语义上它确实是读超时
                         retry_reason = "Timeout"
                     elif is_retryable_protocol:
                         retry_reason = "ProtocolError"
