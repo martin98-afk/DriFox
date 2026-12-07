@@ -14256,7 +14256,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 if self._batch_cards[batch_idx] is not None:
                     cards = self._batch_cards[batch_idx]
                     # 如果批次包含当前流式输出的助手卡片，跳过整个批次
-                    if cards and self._current_assistant_card in cards:
+                    if cards and self._batch_must_stay_loaded(batch_idx):
                         continue
                     # 含未渲染卡的批次整批保留：按 40px 起步高装占位会把失真高度
                     # 钉进布局，重建后长高把视口拽走（滚轮跳动）；且无 viewer
@@ -14320,7 +14320,7 @@ class OpenAIChatToolWindow(ToolWindow):
                     break
                 if self._batch_cards[batch_idx] is not None:
                     cards = self._batch_cards[batch_idx]
-                    if cards and self._current_assistant_card in cards:
+                    if cards and self._batch_must_stay_loaded(batch_idx):
                         continue
                     # 同上方批次：未渲染批次整批保留（占位高度失真风险）
                     if cards and not self._batch_fully_rendered(cards):
@@ -14542,7 +14542,7 @@ class OpenAIChatToolWindow(ToolWindow):
         if not (0 <= batch_idx < len(self._batch_cards)):
             return 0
         cards = self._batch_cards[batch_idx]
-        if not cards:
+        if not cards or self._batch_must_stay_loaded(batch_idx):
             return 0
         # 含未渲染卡的批次默认整批跳过：高度失真 + 不占配额（见 _batch_fully_rendered）。
         # [T-006] force=True 用于「远离视口的超配额批次」：部分渲染的卡同样持有
@@ -14851,14 +14851,14 @@ class OpenAIChatToolWindow(ToolWindow):
             restore_win = self._restore_window_batches()
         if self._batch_distance(batch_idx, vp_range) <= restore_win:
             return True
-        # 当前流式卡
-        if self._current_assistant_card is not None and self._current_assistant_card in cards:
+        return self._batch_must_stay_loaded(batch_idx)
+
+    def _batch_must_stay_loaded(self, batch_idx: int) -> bool:
+        """正在接收回调的卡片和缺少重建数据的临时槽位必须保留。"""
+        if self._batch_is_streaming_or_welcome(batch_idx):
             return True
-        # 欢迎卡
-        for card in cards:
-            if getattr(card, "_is_welcome", False):
-                return True
-        return False
+        batches = self.__dict__.get("_message_batch")
+        return batches is not None and (batch_idx >= len(batches) or not batches[batch_idx])
 
     def _batch_is_streaming_or_welcome(self, batch_idx: int) -> bool:
         """「绝对不淘汰」判据：含流式输出卡片或欢迎卡片。
@@ -15080,7 +15080,7 @@ class OpenAIChatToolWindow(ToolWindow):
             dist = self._batch_distance(idx, vp_range)
             try:
                 protected = (
-                    dist <= restore_win or (scrolling and not fully) or self._batch_is_streaming_or_welcome(idx)
+                    dist <= restore_win or (scrolling and not fully) or self._batch_must_stay_loaded(idx)
                 )
             except (RuntimeError, TypeError):
                 protected = True
@@ -15226,7 +15226,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 # 少 + 缓冲）仍可能把全部批次判为受保护 → 候选为空 → 计数永不
                 # 回落。这里留一份「仅排除流式卡/欢迎卡」的降级候选，主候选耗尽
                 # 而计数仍超配额时才启用（其下限见下方 T42 注释）。
-                if self._batch_is_streaming_or_welcome(idx):
+                if self._batch_must_stay_loaded(idx):
                     continue
                 fallback_candidates.append((self._batch_distance(idx, vp_range), idx))
                 continue

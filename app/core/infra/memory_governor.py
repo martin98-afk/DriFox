@@ -275,14 +275,14 @@ def _gate_soft_unload(host, active: bool) -> int:
     """
     min_off = _gate_min_offscreen(active)
     batch_cards = getattr(host, "_batch_cards", None) or []
+    if not batch_cards:
+        return 0
+    viewport = host._resolve_viewport_range()
     cands = []
-    for idx in range(len(batch_cards)):
-        if not batch_cards[idx]:
+    for idx, cards in enumerate(batch_cards):
+        if not cards or host._batch_must_stay_loaded(idx):
             continue
-        try:
-            dist = host._batch_distance(idx)
-        except Exception:
-            continue
+        dist = host._batch_distance(idx, viewport)
         if dist >= min_off:
             cands.append((dist, idx))
     cands.sort(reverse=True)  # 最远的先卸
@@ -290,7 +290,8 @@ def _gate_soft_unload(host, active: bool) -> int:
     for _, idx in cands[:_KILL_BATCH_MAX]:
         try:
             host._unload_batch(idx)  # 保数据：只卸 UI，_message_batch 原样保留
-            done += 1
+            if not batch_cards[idx]:
+                done += 1
         except Exception:
             continue
     return done

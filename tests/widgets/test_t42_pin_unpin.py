@@ -96,6 +96,36 @@ class TestUnpinTriggers:
         finally:
             _close_container(container)
 
+    def test_cold_viewer_height_report_keeps_tall_placeholder(self, qapp):
+        container, card = _make_card(qapp)
+        try:
+            card.viewer = QWidget(card)
+            card.viewer.setFixedHeight(40)
+            card.pin_layout_height(1900, content_overhead=100)
+            card._update_height(40)
+            assert card._layout_height_pinned
+            assert card.height() == 1900
+            card._update_height(1800)
+            assert not card._layout_height_pinned
+            assert card.viewer.height() == 1800
+        finally:
+            _close_container(container)
+
+    def test_confirmed_short_content_releases_tall_placeholder(self, qapp):
+        container, card = _make_card(qapp)
+        try:
+            card.viewer = QWidget(card)
+            card.viewer.setFixedHeight(40)
+            card.pin_layout_height(1900, content_overhead=100)
+            card._update_height(40)
+            card._land_collapsed_report()
+            assert card._layout_height_pinned
+            card._land_collapsed_report()
+            assert not card._layout_height_pinned
+            assert card.viewer.height() == 40
+        finally:
+            _close_container(container)
+
     def test_batch_flush_unpins(self, qapp):
         from PyQt5.QtWidgets import QScrollArea
 

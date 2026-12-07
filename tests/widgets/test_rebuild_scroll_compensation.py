@@ -65,6 +65,8 @@ _REAL_METHODS = (
     "_clear_batch_placeholders",
     "_recount_rendered_cards",
     "_decr_rendered_count",
+    "_batch_is_streaming_or_welcome",
+    "_batch_must_stay_loaded",
     "_unload_batch",
     "_render_message_to_card",
 )
@@ -286,6 +288,26 @@ def test_above_viewport_rebuild_still_compensates(host, qapp):
     delta_v, card = _rebuild_and_report(host, qapp, 2, 720, pump_before_report=False)
     assert card._layout_height_pinned is False
     assert delta_v == 120, f"上方重建卡真实增高 120px，补偿却是 {delta_v}px"
+
+
+def test_cold_page_above_reader_does_not_move_scroll_position(host, qapp):
+    target = 5
+    bar = host.chat_scroll_area.verticalScrollBar()
+    reader = host._batch_cards[20][0]
+    bar.setValue(reader.y() + 20)
+    before = reader.y() - bar.value()
+    host._unload_batch(target)
+    qapp.processEvents()
+    ph = host._batch_placeholders[target]
+    host._render_message_to_card(
+        [host._message_batch[target]], batch_offset=target, anchor_layout_index=host.chat_layout.indexOf(ph)
+    )
+    card = host._batch_cards[target][0]
+    for height in (40, VIEWER_H):
+        card._update_height(height)
+        qapp.processEvents()
+        assert reader.y() - bar.value() == before
+    assert not card._layout_height_pinned
 
 
 def test_rebuild_marker_consumed_once(host, qapp):

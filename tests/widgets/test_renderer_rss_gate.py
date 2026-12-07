@@ -50,7 +50,13 @@ class _FakeWindow:
     def _is_active_window_for_recycle(self):
         return self.active
 
-    def _batch_distance(self, idx):
+    def _resolve_viewport_range(self):
+        return (0, 0)
+
+    def _batch_must_stay_loaded(self, idx):
+        return False
+
+    def _batch_distance(self, idx, viewport=None):
         return self.distances.get(idx, 10 ** 9)
 
     def _pid_still_in_use(self, pid):
@@ -62,6 +68,7 @@ class _FakeWindow:
 
     def _unload_batch(self, idx):
         self.unloaded_batches.append(idx)
+        self._batch_cards[idx] = None
         return 0
 
 

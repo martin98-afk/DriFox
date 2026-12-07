@@ -3308,7 +3308,7 @@ class MessageCard(SimpleCardWidget):
         current_height = self.viewer.height() or self.viewer.minimumHeight() or 40
         # 异常塌缩判定必须早于下方「宽度→高度缓存」写入：被丢弃的中间态高度
         # （40px）不得进缓存，否则 resize 预测会按它把卡片复原成一条。
-        abnormal_collapse = _is_abnormal_collapse(target_height, current_height)
+        abnormal_collapse = _is_abnormal_collapse(target_height, self._collapse_reference_height(current_height))
         # 🆕 [自写回环抑制] 本次 setFixedHeight 引起的 Chromium 视口变化，会在
         # 20~60ms 内以「与已应用值几乎相同」的高度经 ResizeObserver 回传。流式期
         # 这条回传会重启 16ms 防抖 timer、再排一次追踪，形成「写 → 回传 → 重排 →
@@ -3442,7 +3442,11 @@ class MessageCard(SimpleCardWidget):
         # 🆕 结束态高度过渡：坞态归位 + 最终重排会让卡片高度一次跳几百 px，
         # snap 会让外层滚动区瞬移（页面内已由 FLIP 补间，唯独 Qt 侧没有）。
         # 仅在"流式结束后第一次收敛"的窗口内启用，且变化足够大才值得动画。
-        if self._in_finish_height_window() and abs(target_height - current_height) >= FINISH_HEIGHT_ANIM_MIN_DELTA:
+        if (
+            not self.__dict__.get("_layout_height_pinned")
+            and self._in_finish_height_window()
+            and abs(target_height - current_height) >= FINISH_HEIGHT_ANIM_MIN_DELTA
+        ):
             self._start_finish_height_anim(current_height, target_height)
             return
 
@@ -3721,6 +3725,13 @@ class MessageCard(SimpleCardWidget):
         except RuntimeError:
             pass  # 析构窗口：timer 随父对象销毁，无需再停
 
+    def _collapse_reference_height(self, viewer_height: int) -> int:
+        # 重建的网页从 40px 起步，此时列表仍按回收前的卡高排版。
+        overhead = self.__dict__.get("_pinned_overhead")
+        if self.__dict__.get("_layout_height_pinned") and overhead is not None:
+            return max(0, self._pinned_height - overhead)
+        return viewer_height
+
     def _land_collapsed_report(self):
         """异常塌缩复核到期：两阶段确认后才按真实变短落地。"""
         target = self.__dict__.pop("_collapsed_report_height", None)
@@ -3736,7 +3747,7 @@ class MessageCard(SimpleCardWidget):
             current = int(self.viewer.height() or 0)
         except (RuntimeError, TypeError):
             return
-        if not _is_abnormal_collapse(target, current):
+        if not _is_abnormal_collapse(target, self._collapse_reference_height(current)):
             return
         # 第一阶段：主动让 viewer 重测真实 scrollHeight，再等短窗。
         # 低配机中间态可能跨数百 ms，一次到期就落地会把假塌缩写成终值。
