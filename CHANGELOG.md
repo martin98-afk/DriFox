@@ -1,5 +1,5 @@
-## [v0.7.11] - 2026-12-07
-自 v0.7.10 以来的变更 | 提交数：7 · 文件变更：27 · +2213/-85 | 贡献者：martin98-afk
+## [v0.7.11] - 2026-12-07 (重新发布 #2)
+自 v0.7.10 以来的变更 | 提交数：10 · 文件变更：33 · +2789/-97 | 贡献者：dingma, martin98-afk
 ### ✨ 新功能 (New Features)
 - **侧栏与页签徽标** (`app/plugins/contracts/ui_slots.py` · `app/widgets/tab_panel.py` · `app/widgets/custom_title_bar.py` · `app/utils/design_tokens.py`): 插件可在注册 metadata 写 `sidebar_badge` 在侧栏行与标题栏页签行尾显示胶囊，取值支持纯数字/文本，或 `{text, tooltip, tone, dot, color, bg}` 对象；`tone` 五档预设色、`dot=True` 只画圆点、`color`/`bg` 逐条覆盖。宿主按纯文本状态刷新，不重建控件。插件市场待更新计数由标题拼 `(N)` 改为胶囊，标题固定。
 - **页签悬停信息卡** (`app/widgets/tab_hover_card.py`): 侧栏页签悬停弹出专用卡片，展示会话标题、项目、运行状态、Git 分支与工作树；顶层 owned 窗口，不占客户区、不抢焦点、可压住对话区 WebEngine。
@@ -10,6 +10,15 @@
 ### 📚 文档 (Documentation)
 - **工作台页贴边吃掉外框描边** (`plugins/system-skills/skills/ui-plugin-creator/`): 新增 §40 坑位（症状/原因/修法/验证），`checklist.md` 与 `templates-workbench.md` 同步要求页面根布局 `setContentsMargins(1, 0, 1, 1)`。
 - **插件元数据与 UI 扩展点文档** (`plugins/system-skills/skills/plugin-creator/references/`): `metadata-keys.md`、`ui.md` 补充 `sidebar_badge` 键与用法。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #2 追加
+- **排队消息卡二次编辑回填旧文本** (`app/widgets/cards/floating/queue_message_card.py`): 编辑按钮在构建时把当时文本闭包进 lambda，行控件按 `msg_id` 复用后再次编辑会回填首次入队内容；改为点击时从行属性取 `msg_id`、从标签 `tooltip`/`text` 取当前文本，`_begin_edit` 签名收敛为 `(row)`，附 `test_queue_message_card_incremental.py` 回归。
+- **页签悬停卡过早弹出干扰切页** (`app/widgets/tab_panel.py`): 悬停延迟 400ms → 800ms，鼠标划过侧栏不再误弹；与标题栏 hover 滚动（250ms 起滚）错开，滚动先撤、卡片后到。
+- **悬停卡字号被 pt 解释放大 40%** (`app/widgets/tab_hover_card.py`): `get_unified_font(size)` 内部按 pt 解释，本卡为纯 `QPainter` 自绘无 QSS 覆盖，14pt 行高 29px 远超侧栏行标题 19px；新增 `_card_font` 走 `setPixelSize(scale_font_size(size))`，与 `square_avatar`/`tab_panel` 头像同一写法。
+
+### 📚 文档 (Documentation) · 重新发布 #2 追加
+- **混合 Web UI 开发参考** (`plugins/system-skills/skills/plugin-creator/references/hybrid-web-ui.md`): 新增 513 行参考，覆盖 QWebEngine 承载的插件界面开发路径；`plugin-creator` 与 `ui-plugin-creator` 的 `SKILL.md` 同步挂载入口，`evals/trigger-eval.json` 补触发样例。
+
 ## [v0.7.10] - 2026-12-06 (重新发布 #2)
 
 自 v0.7.9 以来的变更 | 提交数：21 · 文件变更：116 · +5057/-1138 | 贡献者：dingma, drifox-bot
