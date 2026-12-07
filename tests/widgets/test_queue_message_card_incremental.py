@@ -86,11 +86,27 @@ def test_updates_text_for_reused_row(qapp):
     card.deleteLater()
 
 
+def test_reopen_editor_uses_latest_text_after_edit_save(qapp):
+    """编辑保存后再次进入编辑：编辑器回填最新文本（行复用不得固化构建时文本）"""
+    card = _make_card()
+    card.set_entries([{"id": "q1", "text": "最初内容"}])
+    # 模拟编辑保存后的刷新路径：同 id 复用行，只更新文本
+    card.set_entries([{"id": "q1", "text": "编辑后的新内容"}])
+    row = card._rows()[0]
+    from qfluentwidgets import TransparentToolButton
+
+    edit_btn = next(b for b in row.findChildren(TransparentToolButton) if b.toolTip() == "编辑消息")
+    edit_btn.click()
+    assert card._editor is not None
+    assert card._editor.text() == "编辑后的新内容", "再次编辑必须回填最新文本，不能是首次入队内容"
+    card.deleteLater()
+
+
 def test_editing_survives_entries_refresh(qapp):
     """编辑中的行在 set_entries 后编辑态保留（旧全量重建会打断编辑）"""
     card = _make_card()
     card.set_entries(_entries(2))
-    card._begin_edit(card._rows()[0], "q1", "消息内容 1")
+    card._begin_edit(card._rows()[0])
     editor = card._editor
     assert editor is not None
     # 追加第 3 条：编辑态不受影响
@@ -109,7 +125,7 @@ def test_cancel_edit_restores_label_and_reuses_row(qapp):
     card.set_entries(_entries(1))
     row = card._rows()[0]
     label = row.findChild(QLabel, "queueRowText")
-    card._begin_edit(row, "q1", "消息内容 1")
+    card._begin_edit(row)
     assert label.isHidden(), "进入编辑后文本 label 应隐藏"
     card._cancel_edit()
     assert card._editor is None
