@@ -1306,7 +1306,7 @@ class OpenAIChatToolWindow(ToolWindow):
     _reload_ctx_ready = pyqtSignal(int, str, object, str)
     # 冷打开在后台读完正文和工具附加字段，一次交给主线程。
     _history_load_ready = pyqtSignal(object, object)
-    _interrupt_complete = pyqtSignal(object)  # 中断完成后主线程回调
+    _interrupt_complete = pyqtSignal(object, object)  # 中断完成后主线程回调
     # [T4-4] diff 统计后台计算结果回主线程：tool_call_id, stats(dict|None)
     _diff_stats_ready = pyqtSignal(str, object)
     # [PERF] 落定路径整轮 diff 统计后台计算结果回主线程：card, stats(dict|None)
@@ -1701,9 +1701,8 @@ class OpenAIChatToolWindow(ToolWindow):
         self._diff_stats_ready.connect(self._on_diff_stats_ready)
         self._round_diff_stats_ready.connect(self._on_round_diff_stats_ready)
         self._deferred_send_ready.connect(self._on_deferred_send_ready)
-        # ★ B5：停止/关窗后台 finalize 幂等锁（防止 stop 按钮与 closeEvent 双触发双 finalize）
-        self._bg_finalize_lock = threading.Lock()
-        self._bg_finalize_started = False
+        self._reply_token = object()
+        self._finalized_reply = None
         # ★ B4 温和层：WebEngine 并发页上限（本窗口已渲染未卸载卡片数）
         self._rendered_card_count: int = 0
         # [MEM] 配额按本机 dpr 收缩：单卡合成表面成本 ∝ 宽×高×dpr²（实测
@@ -8328,6 +8327,22 @@ class OpenAIChatToolWindow(ToolWindow):
             return matched, model_name
         return None
 
+    def _reply_messages(self, messages):
+        """定位当前回复的助手消息，预处理尚未写入本轮提问时返回空列表。"""
+        card = self._current_assistant_card
+        turn_id = getattr(card, "_turn_id", None)
+        start = getattr(card, "_ephemeral_message_start", 0)
+        replies = []
+        for index in range(len(messages) - 1, start - 1, -1):
+            msg = messages[index]
+            if msg.get("role") == "user" and not _is_hook_message(msg):
+                if turn_id and user_turn_id(msg) != turn_id:
+                    return []
+                return replies
+            if msg.get("role") == "assistant":
+                replies.append(msg)
+        return [] if turn_id else replies
+
     def _round_model_snapshot(self) -> tuple:
         """本轮回复真实使用的 (model_name, config_id)。
 
@@ -12574,30 +12589,40 @@ class OpenAIChatToolWindow(ToolWindow):
             if hasattr(self, "_agent_buttons") and agent_name in self._agent_buttons:
                 self._agent_buttons[agent_name]["btn"].setToolTip(tooltip)
 
-    def _ensure_session_start_hook_ready(self) -> "_threading.Event":
-        """[R5] 启动首会话 SessionStart hook 就绪哨兵（惰性建，缺省置位=无 defer 不阻塞发送）"""
-        import threading as _threading
-
-        ev = getattr(self, "_session_start_hook_ready", None)
-        if ev is None:
-            ev = _threading.Event()
-            ev.set()  # 缺省已就绪：非启动路径 / 历史恢复路径发送零成本直通
-            self._session_start_hook_ready = ev
-        return ev
-
-    def _run_deferred_session_start_hook(self, session):
-        """[R5] 后台线程补触发启动首会话的 SessionStart hook（可交互关键路径外）。
-
-        失败兜底：异常仅日志 + Event 复位——会话本身已可用（缺 hook 只少注入
-        上下文），不白屏不挂死；发送守卫等 Event 超时后放行。
-        """
+    def _run_deferred_session_start_hook(self, session, ready):
         try:
             self.backend.trigger_session_start_hook(session)
-            logger.info("[R5] 启动首会话 SessionStart hook 后台注入完成")
         except Exception:
-            logger.exception("[R5] 启动首会话 SessionStart hook 后台触发失败（已放行发送）")
+            logger.exception("后台执行 SessionStart hook 失败")
         finally:
-            self._ensure_session_start_hook_ready().set()
+            ready.set()
+
+    def _schedule_session_send(self, session, assistant_card, user_card, callback):
+        """下一拍发送；新页启动 hook 尚未完成时，仅延后这一轮的引擎调用。"""
+        pending = self.__dict__.get("_session_start_hook_ready")
+        if not pending or session is None or pending[0] != session.session_id or pending[1].is_set():
+            QTimer.singleShot(0, callback)
+            return
+
+        ready = pending[1]
+        token = self._reply_token
+        deadline = time.monotonic() + 15
+
+        def check():
+            if self._is_destroyed:
+                return
+            if token is not self._reply_token:
+                self._discard_deferred_cards(assistant_card, user_card)
+                return
+            if ready.is_set():
+                callback()
+            elif time.monotonic() >= deadline:
+                logger.warning("SessionStart hook 仍未完成，放行本轮发送")
+                callback()
+            else:
+                QTimer.singleShot(30, check)
+
+        QTimer.singleShot(0, check)
 
     def _create_new_session(
         self,
@@ -12716,6 +12741,8 @@ class OpenAIChatToolWindow(ToolWindow):
             logger.exception("Failed to auto-save current session before creating a new session")
         _t1 = _time.perf_counter()
 
+        previous_session = self.session_manager.get_current_session()
+        had_messages = bool(previous_session and previous_session.messages)
         self._cache_current_session_cards()
         _t2 = _time.perf_counter()
         # 清空批量渲染索引，避免虚拟滚动定时器触发时遍历到已移出布局的旧卡片产生虚假警告
@@ -12726,9 +12753,6 @@ class OpenAIChatToolWindow(ToolWindow):
         # 停止虚拟滚动定时器，防止 processEvents 或其他时机触发回收旧卡片
         self._virtual_scroll_timer.stop()
 
-        # 💡 内存优化：新建会话时清理全局 LRU 缓存，释放旧会话渲染/估算数据
-        _cleanup_global_lru_caches()
-
         # 🛡️ 标记待注入：create_session 内部会同步触发 SessionStart hook 并
         # 通过 _hook_messages_updated → _on_messages_updated 回传，此时
         # _session_switched=True 会误拦截合法输出。置此标记让 _on_messages_updated 放行。
@@ -12736,17 +12760,14 @@ class OpenAIChatToolWindow(ToolWindow):
             import threading as _threading
 
             if defer_session_start_hook:
-                # [R5] 启动路径异步化：trigger_hook=False 先建会话（可交互判定点
-                # 不等 SessionStart hook 同步段，实测 575ms）；hook 后台线程补触发
-                # （_run_deferred_session_start_hook，失败仅日志不阻塞），注入完成前
-                # 发送守卫在 _on_send_clicked 侧等 Event（上限 15s，超时放行并告警）。
-                self._ensure_session_start_hook_ready().clear()
                 session = self.backend.create_session(trigger_hook=False)
+                ready = _threading.Event()
+                self._session_start_hook_ready = (session.session_id, ready)
                 _threading.Thread(
-                    target=self._run_deferred_session_start_hook, args=(session,), daemon=True
+                    target=self._run_deferred_session_start_hook, args=(session, ready), daemon=True
                 ).start()
             else:
-                self._ensure_session_start_hook_ready().set()
+                self._session_start_hook_ready = None
                 self._pending_session_hook = True
                 session = self.backend.create_session()
         finally:
@@ -12776,7 +12797,8 @@ class OpenAIChatToolWindow(ToolWindow):
             self._permission_floating_widget.clear()
         self._pending_permission_id = None
         self._load_agent_list()
-        self._release_inactive_session_messages()
+        if had_messages:
+            self._release_inactive_session_messages()
         _t4 = _time.perf_counter()
 
         logger.info(
@@ -12797,7 +12819,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # 🆕 会话数据变更统一通知：建新会话时旧会话已被 _auto_save_current_session
         # 入库，历史面板 UI 需同步最新数据（旧会话缺失修复）+ 欢迎卡片失效
         # （_schedule_initial_welcome 已调度重建，notify 只补历史卡片与跨窗口广播）
-        self._notify_history_data_changed()
+        self._notify_history_data_changed(broadcast=had_messages)
 
     def _release_inactive_session_messages(self):
         """释放非活跃会话在 HistoryManager 中的消息数据。
@@ -15803,7 +15825,9 @@ class OpenAIChatToolWindow(ToolWindow):
         # 立刻撤罩，避免残留一轮等待在空聊天区上超时后才揭开。
         self._history_drag_full = False
         self._cancel_history_first_paint()
+        self._reply_token = object()
         self._current_assistant_card = None
+        self._deferred_send_pending = 0
         self._displayed_session_id = None
         # [A3-2] 工具卡映射清理：键=tool_call_id 无界增长、值持 MessageCard
         # 引用（卡销毁后成 sip 死 wrapper 常驻）。切会话后 tool_call_id 全新，
@@ -15839,6 +15863,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # → _invalidate_welcome_card → _schedule_initial_welcome →
         # _show_initial_welcome → 本函数。
         # _welcome_card_cache 已 pop 掉该项（invalidate 内），故此处不会再被复用。
+        had_widgets = bool(widgets)
         alive_widgets = [w for w in widgets if not getattr(w, "_pending_delete", False)]
         for w in widgets:
             if getattr(w, "_pending_delete", False):
@@ -15884,47 +15909,23 @@ class OpenAIChatToolWindow(ToolWindow):
                 widget.hide()
         if deferred_destroy:
             self._finish_destroy_after_reveal(deferred_destroy)
-        # 清理全局 LRU 渲染缓存
-        if delete_widgets:
-            clear_global_render_cache()
-        # GC 钩子：防抖触发全局缓存清理 + 堆回收
-        if delete_widgets:
-            self._schedule_gc_hook()
-        # [PERF] next-tick 强制消费 DeferredDelete：deleteLater() 只是把销毁事件
-        # 排进队列，Qt 真正析构 QWebEnginePage 时 renderer 进程才退出。
-        # 实测（#39 四分支对照，10 卡 → 11 renderer）：
-        #   deleteLater 后立即计数          → 11 不回落
-        #   + processEvents() 300ms         → 11 不回落
-        #   + processEvents() 2s + sleep 2s → 11 不回落
-        #   + sendPostedEvents(DeferredDelete) → 1 立即回落
-        # 即 processEvents 不消费 DeferredDelete，「让事件循环转一圈」不会回收。
-        # 目的：切会话后旧会话活卡的 renderer（~100MB/个）立即退出，避免
-        # 「待销毁但未销毁」窗口内的 RSS 峰值叠加（实测 1136.6MB → 1671.8MB）。
-        # ⚠️ 必须 next-tick，禁止同拍：sendPostedEvents 会一并销毁同一队列里
-        # 别处刚排入的对象（当前调用栈可能仍持有引用 → sip-deleted wrapper）。
-        # 半死卡（_pending_delete，已 setParent(None)）也会被一并消费——这是
-        # 期望行为，但同样要求当前栈先出栈（2026-10-15 两次 access violation
-        # 的成因正是「对半死 QWebEngineView 操作原生 HWND」）。
-        # 纪律：整段吞异常，诊断设施不得反噬主流程。
-        if delete_widgets:
+        # 新标签页的空布局只需复位窗口状态，无须清理其他标签页的缓存和堆。
+        if not delete_widgets or not had_widgets:
+            return
+        clear_global_render_cache()
+        self._schedule_gc_hook()
+        QTimer.singleShot(0, self._flush_deleted_chat_widgets)
 
-            def _pump_deferred_delete() -> None:
-                try:
-                    from PyQt5.QtCore import QCoreApplication
+    @staticmethod
+    def _flush_deleted_chat_widgets():
+        """在下一拍消费 deleteLater，释放已摘除卡片持有的 Chromium renderer。"""
+        from PyQt5.QtCore import QCoreApplication
 
-                    # [T-011 §1] 全代 gc.collect() 在对象图大时 p50 19.6ms / max 41.6ms，
-                    # 是切会话 EL 阻塞（103.8ms 中约 25ms）的主因。改走既有堆回收
-                    # 节流：默认 gen1（毫秒级），全代仅 8 次/120s 一次。
-                    # sendPostedEvents 必须保留——renderer 退出依赖它。
-                    try:
-                        _compact_process_heap_after_cleanup()
-                    except Exception:
-                        gc.collect(1)
-                    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-                except Exception:
-                    pass
-
-            QTimer.singleShot(0, _pump_deferred_delete)
+        try:
+            _compact_process_heap_after_cleanup()
+        except Exception:
+            gc.collect(1)
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
     # ── [A3-C] 方案 C：非活动标签卡片延迟销毁（DRIFOX_TAB_KEEP_SECS，默认 0） ──
 
@@ -16045,7 +16046,9 @@ class OpenAIChatToolWindow(ToolWindow):
     def _take_chat_widgets(self) -> List[QWidget]:
         """从布局中取出所有 widgets，返回列表（不删除，由调用方负责删除）"""
         widgets: List[QWidget] = []
+        self._reply_token = object()
         self._current_assistant_card = None
+        self._deferred_send_pending = 0
         self._displayed_session_id = None
         while self.chat_layout.count():
             item = self.chat_layout.takeAt(0)
@@ -16121,17 +16124,16 @@ class OpenAIChatToolWindow(ToolWindow):
                 pass
             widget.deleteLater()
 
+        if not widgets:
+            return
         # 推迟到下一事件循环：清理 Markdown 渲染 LRU 缓存 + 压缩进程堆。
         # 这两个操作虽各自不重，但 merge 进主线程后会切走 ~50-100ms；
         # 切项目这一帧只先释放 widget 引用，把重活放到下一帧。
-        QTimer.singleShot(
-            0,
-            lambda: (
-                clear_global_render_cache(),
-                _cleanup_global_lru_caches(),
-                _compact_process_heap_after_cleanup(),
-            ),
-        )
+        def release_card_resources():
+            _cleanup_global_lru_caches()
+            self._flush_deleted_chat_widgets()
+
+        QTimer.singleShot(0, release_card_resources)
 
     def _cleanup_session_card_cache(self):
         from app.constants import (
@@ -16282,8 +16284,8 @@ class OpenAIChatToolWindow(ToolWindow):
             return False
         if not OpenAIChatToolWindow._qt_widget_alive(cached):
             return False
-        if not before_show and self._displayed_session_id is not None and cached.isHidden():
-            # 已从聊天布局摘除，等欢迎卡再次取用时再读最新列表，避免为隐藏卡创建网页。
+        if not before_show and (not self.isVisible() or cached.isHidden()):
+            # 后台页和已摘除的欢迎卡只记脏；切回标签页或重新挂载时刷新。
             cached._welcome_history_dirty = True
             return True
         try:
@@ -18208,19 +18210,9 @@ class OpenAIChatToolWindow(ToolWindow):
         self._cancel_history_first_paint()
 
         if self._is_streaming:
-            self._on_stop_clicked()
-            # 🐛 修复（加载历史打断对话 partial 丢失）：_on_stop_clicked 是异步
-            # 两阶段停止（cancel + deferred finalize），deferred finalize 在本方法
-            # 设置 _session_switched 哨兵**之后**才执行，_on_finalize_complete 会
-            # 因哨兵丢弃中断消息 → 最后 partial 回复永久丢失。
-            # 此处同步补齐：立即 finalize_stop 拿中断消息应用回 session（幂等——
-            # _finalize_worker 单次消费，deferred 再跑拿到空列表无害），
-            # 确保下方 _auto_save_current_session 保存的是完整会话。
+            self._on_stop_clicked(finalize_in_background=False)
+            # 切会话前同步取出部分回复，随后保存原会话。主线程最多等待 400ms。
             try:
-                # [T4-1] 主线程热路径：切会话不能有秒级同步等待。给 finalize_stop
-                # 传 400ms 总预算（历史默认 3000+1000 会让切历史会话卡 ~4s）。
-                # 拿不到中断消息也无害——deferred finalize 仍会兜底，且下方
-                # _auto_save_current_session 保存的也不会比旧行为更差。
                 from PyQt5.QtCore import QElapsedTimer as _QET
 
                 _t0 = _QET()
@@ -18232,6 +18224,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 if interrupted:
                     self._apply_interrupted_messages_to_session(interrupted)
                     self._session_dirty = True
+                self._persist_stop_elapsed()
             except Exception as e:
                 logger.warning(f"[MainWidget] 加载历史前同步 finalize 失败: {e}")
 
@@ -23468,18 +23461,8 @@ class OpenAIChatToolWindow(ToolWindow):
         if getattr(self, "_is_destroyed", False):
             return
 
-        # [R5] SessionStart hook 异步注入守卫：启动首会话 hook 后台补触发期间发送
-        # 需等注入完成（否则本次请求缺 SessionStart 上下文——技能/agents 注入丢失）。
-        # Event 已置位（常态/非启动路径）时 wait 立即返回零成本；上限 15s，超时放行
-        # 并告警——不白屏不挂死，用户始终可发送，仅本次可能缺注入上下文。
-        _hook_ev = getattr(self, "_session_start_hook_ready", None)
-        if _hook_ev is not None and not _hook_ev.wait(15):
-            logger.warning("[R5] SessionStart hook 注入超时 15s，放行发送（本次可能缺注入上下文）")
-
         # 用户已选择在当前会话发送，迟到的历史读取不得再切走。
         self._pending_history_load = None
-
-        from PyQt5.QtCore import QTimer  # 推迟 send_message 用
 
         # 🛡️ 清零会话切换哨兵：用户即将发起新 AI 请求，worker 的旧回调通道已无意义，
         # 后续 _on_messages_updated / _do_post_stream_cleanup 应正常处理新会话。
@@ -23736,6 +23719,7 @@ class OpenAIChatToolWindow(ToolWindow):
         assistant_card._turn_id = turn_id
 
         # 先设置当前卡片（必须在 send_message 之前，否则回调触发时 _current_assistant_card 为 None）
+        self._reply_token = object()
         self._current_assistant_card = assistant_card
         # 记录响应开始时间（供 _on_stream_finished 计算持续时间）
         self._response_start_time = time.time()
@@ -23745,6 +23729,8 @@ class OpenAIChatToolWindow(ToolWindow):
 
         # 捕获 session 引用（推迟到下一 tick 时仍能取到当前会话）
         session = self.session_manager.get_current_session()
+        if ephemeral and session is not None:
+            assistant_card._ephemeral_message_start = len(session.messages)
 
         # 推迟 send_message 到下一 event loop tick：
         # 让 Qt 先把刚刚创建的 user/assistant 卡片 + STOP 按钮绘制到屏幕，
@@ -23762,9 +23748,8 @@ class OpenAIChatToolWindow(ToolWindow):
             # 旧 worker 的 finalize 回调（_interrupt_complete）由 `_on_finalize_complete`
             # 中的同一标志直接丢弃。
 
-            # 关键修复：确保 ToolExecutor 使用正确的 session_id
-            if session and self.backend.tool_executor:
-                self.backend.set_session_context(session.session_id)
+            if not self._owns_deferred_send(assistant_card, user_card):
+                return
 
             # [PERF] 图片 base64 编码（读文件+base64/压缩/降采样，5MB≈30ms/张）
             # 移后台线程：多张大图时主线程卡一段（原实现有意推迟到 UI 渲染后
@@ -23809,11 +23794,12 @@ class OpenAIChatToolWindow(ToolWindow):
                 assistant_card=assistant_card,
                 user_card=user_card,
                 user_content=None,
+                expect_session_id=session.session_id if session else None,
                 ephemeral=ephemeral,
             )
 
         self._deferred_send_pending += 1
-        QTimer.singleShot(0, _do_deferred_send)
+        self._schedule_session_send(session, assistant_card, user_card, _do_deferred_send)
 
     def _on_deferred_send_ready(self, ctx: dict):
         """[PERF] 图片后台编码完成，回主线程继续发送"""
@@ -23831,6 +23817,20 @@ class OpenAIChatToolWindow(ToolWindow):
             ephemeral=bool(ctx.get("ephemeral")),
         )
 
+    def _owns_deferred_send(self, assistant_card, user_card) -> bool:
+        if self._is_streaming and self._current_assistant_card is assistant_card:
+            return True
+        self._discard_deferred_cards(assistant_card, user_card)
+        return False
+
+    def _discard_deferred_cards(self, assistant_card, user_card):
+        if self._current_assistant_card is assistant_card:
+            self._current_assistant_card = None
+        for card in (assistant_card, user_card):
+            if card is not None:
+                with contextlib.suppress(RuntimeError):
+                    card.deleteLater()
+
     def _finish_deferred_send(
         self,
         user_text: str,
@@ -23847,26 +23847,22 @@ class OpenAIChatToolWindow(ToolWindow):
     ):
         """_do_deferred_send 的发送收尾段（编码完成后主线程执行）
 
-        expect_session_id 非空时（图片异步编码路径）校验当前会话未切换：
-        编码期间用户切会话则放弃发送并回滚 UI，防把旧会话的图发进新会话。
+        延迟发送和图片编码均按发起时的会话校验归属。
         ephemeral=True 时消息只进本轮请求，不写 session、不渲染气泡。
         """
-        # 进入收尾即脱离「待启动」清单：本函数同步执行到 send_message_to_engine，
-        # 期间主线程不会再插入另一条 send 的复核。
-        self._deferred_send_pending = max(0, self._deferred_send_pending - 1)
-        if getattr(self, "_is_destroyed", False):
+        if getattr(self, "_is_destroyed", False) or not self._owns_deferred_send(assistant_card, user_card):
             return
+        self._deferred_send_pending = max(0, self._deferred_send_pending - 1)
 
-        def _rollback_cards():
-            """摘除本轮占位卡（写 session 之前调用，无副作用）"""
-            for _card in (user_card, assistant_card):
-                if _card is None:
-                    continue
-                try:
-                    _card.deleteLater()
-                except RuntimeError:
-                    pass
-            self._current_assistant_card = None
+        if expect_session_id is not None:
+            session = self.session_manager.get_current_session() if self.session_manager else None
+            cur_sid = session.session_id if session else None
+            if cur_sid != expect_session_id:
+                logger.info("[Session] 延迟发送期间会话已切换，取消本次发送")
+                self._is_streaming = False
+                self._toggle_send_stop(False)
+                self._discard_deferred_cards(assistant_card, user_card)
+                return
 
         # 🛡️ 写 session 之前复核 worker 真实状态（2026-11-13 子智能体注入半死态）：
         # 本方法到 send_message 之间隔着一次事件循环 tick，worker 可能已被其它
@@ -23891,7 +23887,7 @@ class OpenAIChatToolWindow(ToolWindow):
             except Exception:  # noqa: BLE001 - 状态读取失败按空闲处理，维持原直发路径
                 _other_worker_busy = False
         if _other_worker_busy:
-            _rollback_cards()
+            self._discard_deferred_cards(assistant_card, user_card)
             self._is_streaming = False
             self._toggle_send_stop(False)
             if ephemeral:
@@ -23906,19 +23902,8 @@ class OpenAIChatToolWindow(ToolWindow):
             self._schedule_busy_send(user_text, list(image_paths or []), _behavior, True, hook_event)
             return
 
-        if expect_session_id is not None:
-            session = self.session_manager.get_current_session() if self.session_manager else None
-            cur_sid = session.session_id if session else None
-            if cur_sid != expect_session_id:
-                logger.warning("[ImageAttach] 编码期间会话已切换，放弃本次发送并回滚 UI")
-                self._is_streaming = False
-                self._toggle_send_stop(False)
-                _rollback_cards()
-                return
-            # 编码期间间隔较长，重设 tool_executor 的 session 上下文（同步路径
-            # 在 _do_deferred_send 开头已设；此处对齐该行为）
-            if session and self.backend.tool_executor:
-                self.backend.set_session_context(session.session_id)
+        if session and self.backend.tool_executor:
+            self.backend.set_session_context(session.session_id)
 
         # 图片附件路径透传给引擎：session 消息打 _image_attachments 标记，
         # 恢复会话时渲染缩略图预览条（此前漏传导致历史加载不显示图片预览）
@@ -23954,7 +23939,16 @@ class OpenAIChatToolWindow(ToolWindow):
         # add_user_message 修改 session.messages。即使后续被 / 命令拦截
         # 或引擎报错提前返回，脏标记也能确保关闭窗口/新建会话时不会漏存。
         self._session_dirty = True
-        if not self.backend.send_message_to_engine(user_text, **engine_kwargs):
+        reply_token = self._reply_token
+        sent = self.backend.send_message_to_engine(user_text, **engine_kwargs)
+        # 预处理期间被取消的请求可能尚未写入会话。只摘这种占位，保留已经落定的提问。
+        if self._reply_token is not reply_token or self._current_assistant_card is not assistant_card:
+            if not sent and not (session and turn_id and any(user_turn_id(msg) == turn_id for msg in session.messages)):
+                self._discard_deferred_cards(assistant_card, user_card)
+            return
+        if not self._is_streaming:
+            return
+        if not sent:
             self._is_streaming = False
             self._toggle_send_stop(False)
             assistant_card.deleteLater()
@@ -24006,14 +24000,14 @@ class OpenAIChatToolWindow(ToolWindow):
     def _schedule_busy_send(
         self, user_text: str, image_paths: list, behavior: str, preserve_input: bool, hook_event: Optional[str] = None
     ) -> None:
-        """延迟一 tick 派发繁忙发送（供 _dispatch_busy_send 复核 worker 真实状态）
+        """下一拍派发时验证发起消息的会话。"""
+        session = self.session_manager.get_current_session()
 
-        ⚠️ QTimer.singleShot 只接受 (msec, receiver, callable) 位置参数，业务参数
-        直接跟在 callable 后面会抛 “expected at most 4 arguments”，必须用 lambda 包一层。
-        """
-        QTimer.singleShot(
-            0, lambda: self._dispatch_busy_send(user_text, image_paths, behavior, preserve_input, hook_event)
-        )
+        def dispatch():
+            if not self._is_destroyed and self.session_manager.get_current_session() is session:
+                self._dispatch_busy_send(user_text, image_paths, behavior, preserve_input, hook_event)
+
+        QTimer.singleShot(0, dispatch)
 
     def _dispatch_busy_send(
         self,
@@ -24332,6 +24326,7 @@ class OpenAIChatToolWindow(ToolWindow):
             config_id=self._current_provider_name,
         )
         assistant_card._turn_id = turn_id
+        self._reply_token = object()
         self._current_assistant_card = assistant_card
         self._response_start_time = time.time()
         assistant_card.start_elapsed_tracking()
@@ -24340,10 +24335,12 @@ class OpenAIChatToolWindow(ToolWindow):
         session = self.session_manager.get_current_session()
 
         def _do_deferred_send():
-            self._deferred_send_pending = max(0, self._deferred_send_pending - 1)
-            if getattr(self, "_is_destroyed", False):
+            if getattr(self, "_is_destroyed", False) or not self._owns_deferred_send(assistant_card, user_card):
                 return
-            if entry.get("event_id") and not self._can_deliver_session_event(entry):
+            self._deferred_send_pending = max(0, self._deferred_send_pending - 1)
+            if self.session_manager.get_current_session() is not session or (
+                entry.get("event_id") and not self._can_deliver_session_event(entry)
+            ):
                 user_card.deleteLater()
                 assistant_card.deleteLater()
                 if getattr(self, "_current_assistant_card", None) is assistant_card:
@@ -24357,11 +24354,10 @@ class OpenAIChatToolWindow(ToolWindow):
             # 在发送前拦下：条目回队首等本轮结束续发，UI 保持流式态。
             if self._worker_actually_busy():
                 assistant_card.deleteLater()
-                if getattr(self, "_current_assistant_card", None) is assistant_card:
-                    self._current_assistant_card = None
+                user_card.deleteLater()
+                self._current_assistant_card = None
                 if entry.get("event_id"):
                     # 收件箱会重试；不把绑定会话的通知变成可编辑或跨会话续发的普通消息。
-                    user_card.deleteLater()
                     return
                 self._pending_message_queue.insert(0, entry)
                 self._refresh_queue_card()
@@ -24372,21 +24368,35 @@ class OpenAIChatToolWindow(ToolWindow):
             engine_kwargs = {"_turn_id": turn_id}
             if _user_content is not None:
                 engine_kwargs["_user_content"] = _user_content
+            if image_paths:
+                engine_kwargs["_image_attachments"] = list(image_paths)
             # 系统注入消息（SubAgentFinished / TeamMail 等）保留身份标记，
             # 否则落库后被当成用户亲口说的话（用户气泡 + 进标题/历史指纹）
             if hook_event:
                 engine_kwargs["_hook_event"] = hook_event
             self._session_dirty = True
-            if not self.backend.send_message_to_engine(user_text, **engine_kwargs):
+            reply_token = self._reply_token
+            sent = self.backend.send_message_to_engine(user_text, **engine_kwargs)
+            if not sent:
+                stored = session and any(user_turn_id(msg) == turn_id for msg in session.messages)
+                if self._reply_token is not reply_token or self._current_assistant_card is not assistant_card:
+                    if not stored:
+                        self._discard_deferred_cards(assistant_card, user_card)
+                    return
+                # 同步错误已经呈现在卡片上，提问也已写入历史。
+                if stored and not self._is_streaming:
+                    return
                 self._is_streaming = False
                 self._toggle_send_stop(False)
                 assistant_card.deleteLater()
                 self._current_assistant_card = None
                 # 🛡️ 条目放回队首：出队后若发送失败会静默丢弃（用户已看到气泡却
                 # 永远等不到回复），放回后可由下次续发或卡片「立即插入」重试
+                # 预处理可能已写入用户消息；此时保留已发送的气泡，避免重试重复写入。
+                if stored:
+                    return
+                user_card.deleteLater()
                 if entry.get("event_id"):
-                    # 收件箱会重试；不把绑定会话的通知变成可编辑或跨会话续发的普通消息。
-                    user_card.deleteLater()
                     return
                 self._pending_message_queue.insert(0, entry)
                 self._refresh_queue_card()
@@ -24400,6 +24410,8 @@ class OpenAIChatToolWindow(ToolWindow):
                     parent=TabManagerWindow.get_instance() or self.window(),
                 )
                 return
+            if self._reply_token is not reply_token or self._current_assistant_card is not assistant_card:
+                return
             self._sync_batch_structures()
             self._fix_new_card_message_index(user_text=user_text)
             self._advance_visible_batch_window()
@@ -24410,7 +24422,7 @@ class OpenAIChatToolWindow(ToolWindow):
             self._update_history_questions_badge()
 
         self._deferred_send_pending += 1
-        QTimer.singleShot(0, _do_deferred_send)
+        self._schedule_session_send(session, assistant_card, user_card, _do_deferred_send)
 
     def _clear_pending_message_queue(self):
         """切会话/新建会话时清空排队消息（内存态不跨会话）"""
@@ -24899,14 +24911,14 @@ class OpenAIChatToolWindow(ToolWindow):
                     # 🐛 修复：只更新最近一条 assistant 消息，避免每次新对话把历史消息的
                     # model_name/provider_name/config_id 都覆盖成当前轮的，导致之前卡片
                     # 的页脚模型显示全部变成最后那次对话的模型。
-                    for msg in reversed(session.messages):
-                        if msg.get("role") == "assistant":
-                            msg["model_name"] = round_model
-                            if not msg.get("provider_name"):
-                                msg["provider_name"] = provider_display
-                            if not msg.get("config_id") and round_config_id:
-                                msg["config_id"] = round_config_id
-                            break
+                    replies = self._reply_messages(session.messages)
+                    if replies:
+                        msg = replies[0]
+                        msg["model_name"] = round_model
+                        if not msg.get("provider_name"):
+                            msg["provider_name"] = provider_display
+                        if not msg.get("config_id") and round_config_id:
+                            msg["config_id"] = round_config_id
         # 计算流式耗时并设置到卡片底部栏
         elapsed = None
         if self._response_start_time is not None:
@@ -26069,12 +26081,11 @@ class OpenAIChatToolWindow(ToolWindow):
         if self._response_start_time is not None:
             # 🛡️ 用卡片快照（本轮真实配置）而非此刻窗口状态，防流式期间切换模型导致归属错乱
             _round_model, _round_cfg = self._round_model_snapshot()
-            for msg in reversed(messages):
-                if msg.get("role") == "assistant":
-                    if "elapsed" not in msg:
-                        msg["elapsed"] = round(time.time() - self._response_start_time, 1)
-                    if not msg.get("config_id") and _round_cfg:
-                        msg["config_id"] = _round_cfg
+            for msg in self._reply_messages(messages):
+                if "elapsed" not in msg:
+                    msg["elapsed"] = round(time.time() - self._response_start_time, 1)
+                if not msg.get("config_id") and _round_cfg:
+                    msg["config_id"] = _round_cfg
 
         # 身份快照补写：worker 线程构造的消息拿不到 UI 状态（团队角色名、插件
         # manager 调用），在主线程统一补 `_identity` 后再落 session。已带快照的
@@ -26173,12 +26184,11 @@ class OpenAIChatToolWindow(ToolWindow):
             if session and session.messages:
                 # 🛡️ 卡片快照优先（本轮真实配置），防流式期间切换模型导致归属错乱
                 _round_model, _round_cfg = self._round_model_snapshot()
-                for msg in reversed(session.messages):
-                    if msg.get("role") == "assistant":
-                        if "elapsed" not in msg:
-                            msg["elapsed"] = round(elapsed, 1)
-                        if not msg.get("config_id") and _round_cfg:
-                            msg["config_id"] = _round_cfg
+                for msg in self._reply_messages(session.messages):
+                    if "elapsed" not in msg:
+                        msg["elapsed"] = round(elapsed, 1)
+                    if not msg.get("config_id") and _round_cfg:
+                        msg["config_id"] = _round_cfg
             self._response_start_time = None
 
         # 🔧 异常时保存已生成的部分消息到历史记录
@@ -29515,7 +29525,7 @@ class OpenAIChatToolWindow(ToolWindow):
         else:
             self.input_area.toggle_send_button(True)
 
-    def _on_stop_clicked(self):
+    def _on_stop_clicked(self, *, finalize_in_background=True):
         if getattr(self, "_is_destroyed", False):
             return
         # 🛡️ 取消正在进行的标题生成任务，防止停止后仍继续重试
@@ -29524,10 +29534,9 @@ class OpenAIChatToolWindow(ToolWindow):
         # 否则卡继续显示、输入区继续隐藏，界面卡在失效请求上）
         self._dismiss_pending_overlay_cards()
 
-        # 🛡️ 防止重复点击停止按钮
-        if getattr(self, "_stop_deferred_pending", False):
+        if not (self._is_streaming or self._worker_actually_busy() or self._deferred_send_pending):
             return
-        self._stop_deferred_pending = True
+        self._reply_token = object()
 
         # 🛡️ 记录手动停止时刻（F1 P1-3）：停止后 1s 冷却期内不自动拉起 pending 邮件
         self._last_stop_time = time.monotonic()
@@ -29558,6 +29567,7 @@ class OpenAIChatToolWindow(ToolWindow):
             logger.warning(f"[Interject] 停止链路回收插话失败: {e}")
 
         self._is_streaming = False
+        self._deferred_send_pending = 0
         self._publish_request_activity("stopped", "已停止回复")
         self._set_ai_state("idle")
 
@@ -29595,52 +29605,23 @@ class OpenAIChatToolWindow(ToolWindow):
         # 🆕 手动停止时同步团队邮件状态
         self._sync_team_mail_on_stop()
 
-        # ===== 第二阶段：延迟执行阻塞操作（等待 worker + 收集中断消息）=====
-        # 使用 QTimer.singleShot 延迟到 UI 事件处理完成后执行，
-        # 避免 worker.wait() 等阻塞操作影响界面响应
-        QTimer.singleShot(0, self._deferred_stop_handler)
-
-    def _deferred_stop_handler(self):
-        """延迟停止处理：等待 worker 结束 + 收集中断消息 + 保存会话
-
-        此方法在 _on_stop_clicked() 的 UI 更新完成后执行，
-        包含可能会阻塞的 worker.wait() 和 I/O 操作。
-
-        B5 加固：统一委托 _launch_background_finalize（幂等锁 + engine_ref 判空），
-        closeEvent 并发时 backend.chat_engine 可能被置 None。
-        """
-        if getattr(self, "_is_destroyed", False):
-            return
-
-        self._stop_deferred_pending = False
-
-        # 🛡️ B5：后台 finalize（幂等；daemon 闭包对 engine_ref 判空）
-        self._launch_background_finalize()
+        if finalize_in_background:
+            self._launch_background_finalize()
 
     def _launch_background_finalize(self):
-        """B5：停止/关窗路径后台 finalize（幂等，不阻塞主线程）。
-
-        由两处调用：
-        - closeEvent（关窗路径，_is_destroyed=True）：后台线程直接应用中断消息
-          + 持久化（窗口已销毁，主线程回调全 return，无并发写）。
-        - _deferred_stop_handler（停止按钮路径，_is_destroyed=False）：
-          emit _interrupt_complete 回主线程（原 _on_finalize_complete 语义不变）。
-
-        幂等锁：_bg_finalize_started 防止「停止按钮 → 关窗」双触发时启动两个
-        finalize 线程（双 finalize / 重复保存）。
-        """
-        with self._bg_finalize_lock:
-            if self._bg_finalize_started:
-                return
-            self._bg_finalize_started = True
-
-        # 🛡️ engine_ref 提前捕获并判空（closeEvent 并发时 backend.chat_engine 可能被置 None）
+        """主线程领取本轮已取消的 worker，后台等待并取回中断消息。"""
+        reply_token = self._reply_token
+        if self._finalized_reply is reply_token:
+            return
         engine_ref = self.backend.chat_engine if self.backend else None
         if engine_ref is None:
-            # 无 chat_engine：关窗路径由 _auto_save_current_session 兜底；停止路径更新时间线
             if not getattr(self, "_is_destroyed", False):
                 self._update_node_preview()
             return
+
+        self._finalized_reply = reply_token
+        executor = engine_ref.conversation_executor
+        worker = executor.take_stopped_worker()
 
         import threading
         import traceback
@@ -29650,12 +29631,14 @@ class OpenAIChatToolWindow(ToolWindow):
                 # [I10] 后台/关窗路径显式 None（= executor 历史默认 3000+1000）：
                 # 门面默认值已收紧为 400（主线程安全预算），后台线程不受限短时，
                 # 这里必须显式 None 覆盖默认，保持宽松等待语义。
-                interrupted_messages = engine_ref.finalize_stop(timeout_ms=None) or []
+                interrupted_messages = executor.finalize_stopped_worker(worker, timeout_ms=None) or []
             except Exception as e:
                 logger.error(f"[ChatWindow] _launch_background_finalize error: {e}\n{traceback.format_exc()}")
                 interrupted_messages = []
             try:
                 if getattr(self, "_is_destroyed", False):
+                    if reply_token is not self._reply_token:
+                        return
                     # 关窗路径：窗口已销毁，后台线程直接应用中断消息 + 持久化。
                     # 主线程回调（_on_finalize_complete 等）检测 _is_destroyed 全 return，
                     # 无并发写；SessionStore 每线程独立连接（threading.local），
@@ -29672,7 +29655,7 @@ class OpenAIChatToolWindow(ToolWindow):
                         self.history_manager.flush()
                 else:
                     # 停止按钮路径：跨线程信号回主线程（daemon 线程无事件循环）
-                    self._interrupt_complete.emit(interrupted_messages)
+                    self._interrupt_complete.emit(interrupted_messages, reply_token)
             except Exception as e:
                 logger.error(f"[ChatWindow] _launch_background_finalize 应用/保存失败: {e}\n{traceback.format_exc()}")
 
@@ -29692,12 +29675,11 @@ class OpenAIChatToolWindow(ToolWindow):
             return
         # 🛡️ 卡片快照优先（本轮真实配置），防流式期间切换模型导致归属错乱
         _round_model, _round_cfg = self._round_model_snapshot()
-        for msg in reversed(session.messages):
-            if msg.get("role") == "assistant":
-                if "elapsed" not in msg:
-                    msg["elapsed"] = round(self._stop_elapsed, 1)
-                if not msg.get("config_id") and _round_cfg:
-                    msg["config_id"] = _round_cfg
+        for msg in self._reply_messages(session.messages):
+            if "elapsed" not in msg:
+                msg["elapsed"] = round(self._stop_elapsed, 1)
+            if not msg.get("config_id") and _round_cfg:
+                msg["config_id"] = _round_cfg
 
     def _apply_interrupted_messages_to_session(self, interrupted_messages: List[Dict[str, Any]]) -> bool:
         """将 worker 中断时的快照应用到当前 session（同步）。
@@ -29739,12 +29721,15 @@ class OpenAIChatToolWindow(ToolWindow):
         session.set_messages(interrupted_messages, preserve_compaction=False)
         return True
 
-    def _on_finalize_complete(self, interrupted_messages: List[Dict[str, Any]]):
+    def _on_finalize_complete(self, interrupted_messages: List[Dict[str, Any]], reply_token=None):
         """主线程回调：处理 finalize_stop 异步完成后的消息保存
 
         由 _interrupt_complete 信号触发。
         """
         if getattr(self, "_is_destroyed", False):
+            return
+
+        if reply_token is not None and reply_token is not self._reply_token:
             return
 
         # 🛡️ 会话切换哨兵：用户在 AI 流式期间切换了项目或新建了会话，

@@ -70,7 +70,7 @@ def test_background_finalize_path_explicit_none():
     src = (Path(__file__).resolve().parents[2] / "app" / "main_widget.py").read_text(
         encoding="utf-8"
     )
-    assert "engine_ref.finalize_stop(timeout_ms=None)" in src, (
+    assert "executor.finalize_stopped_worker(worker, timeout_ms=None)" in src, (
         "后台 finalize 必须显式 timeout_ms=None（= executor 历史默认 3000+1000），"
         "不得依赖门面默认值"
     )

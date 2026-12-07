@@ -221,3 +221,42 @@ def test_on_send_clicked_default_still_clears_input(qapp):
     inst.input_area.clear.assert_called_once()
     inst._clear_attachments.assert_called_once()
     inst._record_input_history.assert_called_once()
+@pytest.mark.parametrize("cancel", [False, True])
+def test_first_send_on_new_tab_keeps_event_loop_responsive(qtbot, cancel):
+    import threading
+
+    from PyQt5.QtCore import QTimer
+
+    inst = _make_main_widget_instance()
+    session = MagicMock(session_id="new-tab")
+    inst.session_manager.get_current_session.return_value = session
+    ready = threading.Event()
+    inst._session_start_hook_ready = (session.session_id, ready)
+    inst._finish_deferred_send = MagicMock()
+
+    # hook 只能在下一次 Qt 事件分派后才能完成，模拟它需要主线程响应。
+    processed = []
+
+    def while_waiting():
+        processed.append(True)
+        if cancel:
+            inst._reply_token = object()
+            inst._is_streaming = False
+            inst._deferred_send_pending = 0
+        ready.set()
+
+    with patch("app.main_widget.CommandManager.get_instance") as commands:
+        commands.return_value.execute.return_value = None
+        inst._on_send_clicked("第一条消息", preserve_input=True)
+    assert inst._deferred_send_pending == 1 and not ready.is_set()
+    inst._finish_deferred_send.assert_not_called()
+    QTimer.singleShot(0, while_waiting)
+    assistant = inst._append_assistant_message.return_value
+    if cancel:
+        qtbot.waitUntil(lambda: assistant.deleteLater.called)
+        inst._finish_deferred_send.assert_not_called()
+        assert inst._current_assistant_card is None
+    else:
+        qtbot.waitUntil(lambda: inst._finish_deferred_send.called)
+        assert inst._finish_deferred_send.call_args.kwargs["session"] is session
+    assert processed == [True]

@@ -19,6 +19,9 @@ def _make_widget(*, ui_streaming: bool, engine_streaming):
     engine = None if engine_streaming is None else type("E", (), {"is_streaming": engine_streaming})()
     w.backend = type("B", (), {"chat_engine": engine})()
     w._is_streaming = ui_streaming
+    from unittest.mock import Mock
+
+    w.session_manager = Mock()
     w._is_destroyed = False
     w._toggle_send_stop = lambda flag: None
     w._clear_input_area = lambda: None
@@ -68,6 +71,12 @@ class TestScheduleBusySend:
         assert captured["msec"] == 0
         assert captured["extra"] == (), "业务参数不能作为 singleShot 位置参数直传"
         assert callable(captured["fn"])
+        dispatched = []
+        w._dispatch_busy_send = lambda *args: dispatched.append(args)
+        captured["fn"]()
+        w.session_manager.get_current_session.return_value = object()
+        captured["fn"]()
+        assert dispatched == [("文本", ["a.png"], "queue", True, None)]
 
 
 class TestDispatchBusySend:

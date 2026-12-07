@@ -52,16 +52,16 @@ def _footer_h(card: MessageCard) -> int:
 
 
 class TestPinStretchRepro:
-    """根因固化：钉死高度 ≠ 内容高度 → 页脚被拉伸。"""
+    """卡片守恒期间保持页脚自然高度。"""
 
-    def test_pinned_card_stretches_footer(self, qapp):
+    def test_pinned_card_keeps_footer_natural_height(self, qapp):
         container, card = _make_card(qapp)
         try:
             base_h = _footer_h(card)
             card.pin_layout_height(900)  # 模拟 T42 钉死（回收瞬间实高）
             qapp.processEvents()
-            # 未解除时：多余空间被气泡+页脚平分，页脚远超自然高度（~19px）
-            assert _footer_h(card) > base_h * 3
+            assert card.height() == 900
+            assert _footer_h(card) == base_h
         finally:
             _close_container(container)
 
