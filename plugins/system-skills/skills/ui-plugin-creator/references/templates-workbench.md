@@ -39,6 +39,7 @@ def register_ui(registry) -> None:
 - 宿主上下文注入：`context["backend"]`（ChatBackend 门面）、
   `context["working_dir_changed_callback"]`（工作目录变更上报）等，构造参数收 `context`。
 - 主题样式用 `app.utils.design_tokens.Colors` + `get_font_family_css()`（同卡片规范）。
+- **根布局留 `setContentsMargins(1, 0, 1, 1)`**：工作台外框 `_ThemedPanel.paintEvent` 自绘 1px 描边，而外框布局零边距；页面（尤其内嵌 QWebEngineView）铺满会把左右下三边描边盖掉，看起来像内容超出了工作台边界。详见 `pitfalls.md` §40。
 - 卸载后槽位显示占位页（主程序行为），插件无需自己清理槽位。
 
 ### 11.3 workbench_tab vs workspace_page（别选错扩展点）
@@ -57,6 +58,7 @@ def register_ui(registry) -> None:
 2. 切到页时无卡顿（数据未阻塞构造）？          → 懒加载/异步（patterns.md §3）
 3. 插件卸载后槽位显示占位页，无崩溃？          → 主程序行为，注册失败降级
 4. 保留槽位 id 冲突时优先级行为正确？          → worktree/artifacts 同 id 覆盖规则
+5. 页面左右下三边的外框描边还在？              → 根布局 (1, 0, 1, 1)，见 pitfalls.md §40
 ```
 
 > 完整验证清单见 `checklist.md §14.2`；其他低频扩展点速查表见 `checklist.md §14.3`。

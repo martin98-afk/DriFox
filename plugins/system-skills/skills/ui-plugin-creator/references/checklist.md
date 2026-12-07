@@ -471,6 +471,8 @@ git commit -m "feat(<plugin-name>): <功能描述>"
 - [ ] 宿主上下文经 `context["backend"]`、`context["working_dir_changed_callback"]` 注入
 - [ ] 注册失败降级：try/except + 占位页提示（system/ui 同款模式），不拖垮其他组件
 - [ ] 卸载后槽位显示占位页，无崩溃
+- [ ] 页面根布局 `setContentsMargins(1, 0, 1, 1)`：外框 1px 描边在页面左右下三边仍可见
+      （外框 `_ThemedPanel.paintEvent` 自绘、外框布局零边距，铺满即被盖，见 pitfalls.md §40）
 - [ ] 区分 `register_workspace_page`（Phase G 工作区面板页面槽，order_hint 升序，
       icon 深浅两套）——两者是不同扩展点，按目标面板选对
 
