@@ -96,6 +96,18 @@
       "type": "ambiguous",
       "query": "帮我做个卡片",
       "expected_route": "ambiguous:先确认载体（主程序内置 UI / 已有插件扩展 / 新 UI 插件）再路由"
+    },
+    {
+      "id": "T08",
+      "type": "positive",
+      "query": "插件界面想用 HTML 和 JS 写，内嵌一个网页，Python 只做壳和桥，接一个 JS 图表库",
+      "expected_route": "plugin-creator:混合 UI（Qt 壳 + QWebEngineView + QWebChannel 桥）→ references/hybrid-web-ui.md"
+    },
+    {
+      "id": "M03",
+      "type": "near-miss",
+      "query": "参考 terminal 插件那样，用 xterm.js 做前端、Python 管 PTY，做成新插件",
+      "expected_route": "near-miss:混合 UI 路线，但先分清扩展点（工作台页签 vs 浮动卡）与桥的调用面"
     }
   ]
 }

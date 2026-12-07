@@ -40,6 +40,7 @@ allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 | "配置 LSP 语言服务器" | LSP | references/components/lsp.md |
 | "做个主题""改配色""换区域放视频背景""主题带音乐" | Themes | references/components/themes.md |
 | "做 UI 卡片""浮动卡""顶部 tab 注册自定义列表" | UI | → 调用 ui-plugin-creator 技能 |
+| "界面用 HTML/JS 写""内嵌网页""接 xterm/播放器/图表库" | 混合 UI | references/hybrid-web-ui.md |
 | "替换整个对话区/模块级改宿主布局" | UI 模块级替换 | references/components/ui-modules.md |
 | "加个工具""做个 AI 工具" | Tools | references/components/tools.md |
 | "加个服务商""接新模型厂商" | Providers | references/components/providers.md |
@@ -71,6 +72,7 @@ allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 | 路由决策 | 本 SKILL.md（只读这一个） | 任务进入时 |
 | 脚手架与流程 | references/workflow.md | 新建插件、迭代循环、版本策略（SemVer） |
 | 组件实现 | references/components.md | 开发任一组件（模板+约束+真实案例） |
+| 混合 UI | references/hybrid-web-ui.md | Qt 壳 + QWebEngineView + QWebChannel 桥 + 前端 JS |
 | manifest 与配置 | references/manifest.md | 新建/修改 plugin.json、config_schema/E1 契约 |
 | 设置卡 UI | references/settings-card.md | 自绘设置卡（布局口径/联动/回显/折叠/连通性测试） |
 | 测试验证 | references/testing.md | 热更新测试、validate_plugins.py、除错 |
@@ -91,6 +93,7 @@ your-plugin/
 ├── hooks/hooks.json + *.py      ← 事件钩子
 ├── themes/<name>/*.yaml         ← 配色
 ├── ui/__init__.py + *.py        ← UI 组件（register_ui）
+├── web/ + <core_pkg>/           ← 混合 UI：前端资源 / 业务包（禁 import PyQt，须进 module_prefixes）
 ├── tools/*.py + icons/          ← 工具（register(registry)）
 ├── providers/*.py + icons/      ← 服务商（register(registry)）
 ├── team_templates/*.yaml        ← 团队模板
@@ -101,19 +104,15 @@ your-plugin/
 ├── engines/*.py                 ← 对话引擎替换（进阶）
 ├── gateways/*.py                ← 消息网关平台适配器
 ├── model_adapters/*.py          ← 模型协议适配器
-├── transports/*.py             ← 协议传输器（register(registry)）
-├── stream_sinks/*.py            ← 流事件消费器（register(registry)）
-├── context_tiers/*.py          ← 上下文降级层（register(registry)）
-├── budget_resolvers/*.py       ← 预算解析器（register(registry)）
+├── transports/*.py + stream_sinks/*.py   ← 协议传输器 / 流事件消费器（register(registry)）
+├── context_tiers/*.py + budget_resolvers/*.py ← 上下文降级层 / 预算解析器（register(registry)）
 ├── .mcp.json / .lsp.json        ← MCP / LSP（插件根）
 └── README.md / __init__.py      ← 说明 / 包标记（可选）
 ```
 
 > 第三方 pip 依赖一律写在 manifest `dependencies.pip`，仓库不放 `deps/` 目录：市场 CI 打包时按声明自动构建进按平台分发的 tarball（详见 references/manifest.md、publishing.md）。本地开发装依赖到 `deps/<platform>/` 仅用于自测。
 
-> 若插件要分发的是**可执行运行时**（解释器、命令行工具、动态库闭包）而非 pip 包，
-> 走另一条通道：manifest 声明 `deps.prepare.<platform>.script`，CI 在对应平台 runner
-> 上执行该脚本产出 `deps/<platform>/`，运行期由插件的 `tools/*.py` 把它注入进程 PATH。
+> 若插件要分发的是**可执行运行时**（解释器、命令行工具、动态库闭包）而非 pip 包，走另一条通道：manifest 声明 `deps.prepare.<platform>.script`，CI 在对应平台 runner 上执行该脚本产出 `deps/<platform>/`，运行期由插件的 `tools/*.py` 把它注入进程 PATH。
 > 两条通道互不干扰（`--deps-source pip` 只影响 pip 通道）。约定与三个 Windows 坑
 > （cp1252 stdout、PowerShell 无续行、API Set 虚拟 DLL）见 drifox-plugins 仓库
 > `docs/runtime-plugins.md`，参考实现 `plugins/git-runtime/`、`plugins/python-runtime/`。
@@ -155,6 +154,7 @@ your-plugin/
 6. `validate_plugins.py` 未通过 → 禁止提 PR
 7. 想用的 manifest 字段 / registry 方法在 references 清单里找不到 → 停，它不存在。如实告知并给最接近的真实形态，禁止编造或从其他生态移植
 8. 验证没跑或跑不了 → 停，如实报告「未验证」+ 缺什么、怎么补；禁止把「没报错」当「验证通过」
+9. 混合 UI 在 `@pyqtSlot` 里直接做网络/磁盘/进程等待 → 停，槽跑在 GUI 线程，必须走线程池 + request id 回传
 
 ### 能力边界（清单之外不存在，别造）
 

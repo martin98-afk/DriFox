@@ -15,6 +15,7 @@ allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 | 需求 | 归属 |
 |------|------|
 | 插件内 UI 载体（浮动卡/渲染器/工厂/欢迎 tab/输入按钮/工作台页） | **本技能** |
+| 插件界面用 HTML/JS 写、需 QWebEngineView + QWebChannel 桥 | **本技能定壳，桥接与前端工程转 plugin-creator** `plugin-creator/references/hybrid-web-ui.md` |
 | 完整 UI 插件的骨架、manifest、发布 | plugin-creator（本包只管 UI 载体） |
 | 纯工具 / hook / provider / 命令等非 UI 组件 | plugin-creator |
 | 改 app/ 主程序内的 widget | drifox-dev |
@@ -56,6 +57,7 @@ b) 跳过设计稿直接实现，但动手前必须用 question 确认三要素�
 | "顶部 tab 展示自定义列表""替换会话列表区域" | **标题栏配套列表** | `templates-entries.md` §11 |
 | "标题栏加常驻 tab""顶部 tab 入口" | **标题栏常驻 tab** | `templates-entries.md` |
 | "右侧加个页""工作台加 tab""常驻内容页" | **右侧工作台页** | `templates-workbench.md` |
+| "界面用 HTML/JS 写""内嵌网页""接 xterm/播放器/图表库" | **混合 UI（Qt 壳 + WebEngine）** | 转 plugin-creator 的 `plugin-creator/references/hybrid-web-ui.md` |
 | "独立弹窗""弹出窗口""独立出软件窗口""工具窗" | **独立弹窗** | `templates-window.md` |
 | "消息卡片加按钮""用户消息按钮""页脚加信息""页脚统计" | **消息卡片槽位** | `templates-card-slots.md` |
 | "做个插件市场""安装/管理插件" | **完整插件** | `templates-plugins.md` + `architecture.md` |
