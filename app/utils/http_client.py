@@ -14,11 +14,55 @@
 import threading
 
 import httpx
+from loguru import logger
 
 from app.utils.tls_trust import system_ssl_context
 
 # 占位值：SDK 构造 client 要求非空 api_key，剥头后该值不会出现在请求中
 _PLACEHOLDER_API_KEY = "not-needed"
+
+# 版本一致性自检（只做一次，进程级）
+_VERSION_HYGIENE_CHECKED = False
+
+
+def _check_http_stack_hygiene() -> None:
+    """检测 httpx / httpcore 是否来自同一处安装，不一致时告警一次。
+
+    背景（2026-12-07 线上事故）：插件 deps 目录可能装着另一份 httpx。两份同存
+    时，一侧构造的 ``httpx.Timeout`` 交给另一侧的 ``Timeout()``/``Client()``，
+    ``isinstance`` 判断失配 → 整个 Timeout 对象被塞进 ``read``/``connect`` 槽
+    → httpcore 调 ``socket.settimeout(Timeout)`` 抛 TypeError：
+        'httpx.Timeout' object cannot be interpreted as an integer or float
+    openai 的 ``_base_client`` 把它包成 ``APIConnectionError("Connection error.")``，
+    真实原因只在 ``__cause__`` 里。表象是「所有模型对话一律 connection error，
+    重启才恢复」，线上排查成本极高（本次耗时数小时）。
+
+    本检查不做修复（修复在 deps_loader 的注入顺序与安装器 constraint），
+    只保证下次出现同类问题时日志能一眼指明方向。
+    """
+    global _VERSION_HYGIENE_CHECKED
+    if _VERSION_HYGIENE_CHECKED:
+        return
+    _VERSION_HYGIENE_CHECKED = True
+    try:
+        import httpcore
+        from pathlib import Path as _Path
+
+        httpx_dir = _Path(getattr(httpx, "__file__", "") or "").resolve().parent
+        core_dir = _Path(getattr(httpcore, "__file__", "") or "").resolve().parent
+        httpx_site = httpx_dir.parent
+        core_site = core_dir.parent
+        if httpx_site == core_site:
+            return  # 同一 site-packages（或同一 deps 目录）：正常
+        logger.warning(
+            f"[HTTP] httpx 与 httpcore 来自不同安装位置，可能出现跨副本类型失配"
+            f"（socket.settimeout TypeError → APIConnectionError）："
+            f"httpx={httpx.__version__} @ {httpx_site}；"
+            f"httpcore={getattr(httpcore, '__version__', '?')} @ {core_site}。"
+            f"通常由插件 deps 目录自带的 httpx 副本引起，可删除该副本或让注入顺序靠后。"
+        )
+    except Exception:
+        pass  # 自检本身绝不能影响建 client
 
 # openai resources 子模块预导入锁：防止多线程首次访问 client.chat/client.responses
 # 时并发 import 子模块，触发 Python 3.14 import 锁死锁检测
@@ -119,6 +163,8 @@ def build_openai_client(api_key: str, base_url: str, timeout=None, extra_headers
 
     # 兜底：构造 client 前确保 resources 子模块已加载（主线程已预导入时无开销）
     preload_openai_resources()
+    # 版本一致性自检（进程级一次）：插件 deps 带进第二份 httpx 时提前留痕
+    _check_http_stack_hygiene()
 
     api_key = (api_key or "").strip()
     kwargs: dict = {"api_key": api_key or _PLACEHOLDER_API_KEY, "base_url": base_url}

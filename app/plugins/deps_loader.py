@@ -382,6 +382,51 @@ def deps_paths(plugin_dir: Path) -> List[Path]:
 
 _STDLIB_TOPLEVEL: Optional[frozenset] = None
 
+# ── 宿主核心包版本钉死（L3）────────────────────────────────────────────
+# 背景（2026-12-07 线上事故）：插件 bili-scroll 声明 `httpx>=0.27`（无上限），
+# 装机时 uv 装了 0.29.0 到它自己的 deps/，ensure_deps_on_path 把该目录插到
+# sys.path[0]。此后进程里同时存在两份 httpx（宿主 0.28.1 + 插件 0.29.0），
+# 一侧的 Timeout 交给另一侧的 Timeout()/Client() 时 isinstance 失配，对象被
+# 当数值塞进 read/connect 槽 → httpcore 调 socket.settimeout(Timeout) 抛
+# TypeError，被 openai 包成 APIConnectionError("Connection error.")。
+# 表象是「所有模型对话一律 connection error，只能重启恢复」，而真实原因只
+# 藏在 __cause__ 里，极难归因。
+#
+# 这类「纯 Python、跨插件共享、对象在进程内互传」的包必须全进程唯一。
+# 此处列出宿主已自带且被多个链路共享的核心包：插件 deps 里出现的同名副本
+# 一律不参与 sys.path 注入（见 _shadowing_entries），装机侧则用
+# host_core_constraints() 把它们钉到宿主版本。
+HOST_CORE_PACKAGES: tuple = ("httpx", "httpcore", "openai", "pydantic", "anyio", "h11")
+
+
+def host_core_versions() -> Dict[str, str]:
+    """宿主已加载的核心包版本（规范化分发名 → 版本）。
+
+    只统计「已经 import 进本进程」的包：未加载说明宿主没真用它，插件自带
+    副本不会造成双份互传，不必钉。读 sys.modules 而非 importlib.metadata，
+    因为要的正是「运行中这份」的版本（多副本场景下 metadata 可能指向另一份）。
+    """
+    import sys as _sys
+
+    out: Dict[str, str] = {}
+    for name in HOST_CORE_PACKAGES:
+        mod = _sys.modules.get(name)
+        if mod is None:
+            continue
+        ver = str(getattr(mod, "__version__", "") or "").strip()
+        if ver:
+            out[canonical_pkg_name(name)] = ver
+    return out
+
+
+def host_core_constraints() -> List[str]:
+    """宿主核心包版本约束（pip constraint 格式，如 ``httpx==0.28.1``）。
+
+    供插件依赖安装器以 ``--constraint`` 形式传入，让 uv/pip 在解析插件自身
+    依赖时优先选中与宿主一致的版本，而不是拉到最新的不兼容大版本。
+    """
+    return [f"{name}=={ver}" for name, ver in sorted(host_core_versions().items())]
+
 
 def _stdlib_toplevel_names() -> frozenset:
     """stdlib 顶层模块名集合（sys.stdlib_module_names，3.10+）。
@@ -472,20 +517,93 @@ def remove_deps_from_path(plugin_dir: Path) -> List[str]:
     return removed
 
 
+def _host_core_copies(dep_dir: Path) -> List[str]:
+    """返回 dep_dir 里与「宿主已加载核心包」同名的顶层包名。
+
+    这些包一旦被插件 deps 目录抢先命中，进程里就会出现两份同名模块：一侧的
+    对象交给另一侧的类型判断必然 isinstance 失配（见 HOST_CORE_PACKAGES 注释里
+    的 httpx.Timeout 事故）。故这类目录不能排在 sys.path 前部。
+    """
+    loaded = set(host_core_versions())
+    if not loaded:
+        return []
+    hits: List[str] = []
+    try:
+        for entry in dep_dir.iterdir():
+            name = entry.name
+            if entry.is_dir():
+                if not (entry / "__init__.py").exists():
+                    continue
+            elif entry.is_file() and entry.suffix == ".py":
+                name = entry.stem
+            else:
+                continue
+            if canonical_pkg_name(name) in loaded:
+                hits.append(name)
+    except OSError:
+        pass
+    return sorted(set(hits))
+
+
+def _preload_host_core_before_injection() -> None:
+    """注入插件 deps 之前，先把宿主自己的核心包 import 进 sys.modules。
+
+    为什么必须先占位：deps 一旦进入 sys.path，插件代码里的 ``import httpx``
+    就可能先于宿主执行。``sys.modules`` 是先到先得——被插件那份占了之后，宿主
+    后续所有 ``import httpx`` 都拿到插件版本，两类对象互传即失配（2026-12-07
+    httpx.Timeout 事故）。
+
+    本函数在每次注入前调用，成本是几次字典查表（已加载时直接返回）。
+    """
+    import importlib
+
+    for name in HOST_CORE_PACKAGES:
+        if name in sys.modules:
+            continue
+        try:
+            importlib.import_module(name)
+        except Exception:
+            # 宿主没装这个包：插件自带副本不会与宿主互传对象，无需占位
+            continue
+
+
 def ensure_deps_on_path(plugin_dir: Path) -> List[str]:
     """幂等注入插件的 deps 路径到 sys.path（平台目录优先）。
+
+    含宿主核心包副本（httpx/openai 等）的目录会被降级插入到 sys.path 末尾：
+    既保留插件对其它依赖的可用性，又保证宿主已加载的那份先被命中，避免同名
+    双份模块导致的跨副本类型失配（2026-12-07 httpx.Timeout 事故）。
 
     Returns:
         本次实际注入的路径列表（已在 sys.path 中的不重复注入）。
     """
+    # 先占位宿主核心包：deps 进 sys.path 后，插件代码可能抢先 import 同名包
+    _preload_host_core_before_injection()
     injected: List[str] = []
     for p in reversed(deps_paths(plugin_dir)):
         s = str(p)
-        if s not in sys.path:
+        if s in sys.path:
+            # 可能在更早的注入里排在前面：核心包副本目录要确保落到末尾
+            if _host_core_copies(p) and sys.path.index(s) < len(sys.path) - 1:
+                sys.path.remove(s)
+                sys.path.append(s)
+                logger.warning(
+                    f"[deps_loader] {plugin_dir.name} 的 {p.name} 含宿主核心包副本 "
+                    f"{_host_core_copies(p)}，已降级到 sys.path 末尾（防同名双份模块）"
+                )
+            continue
+        if _host_core_copies(p):
+            # 附在末尾：宿主已 import 的核心包仍然优先命中
+            sys.path.append(s)
+            logger.warning(
+                f"[deps_loader] {plugin_dir.name} 的 {p.name} 含宿主核心包副本 "
+                f"{_host_core_copies(p)}，注入到 sys.path 末尾（防同名双份模块）"
+            )
+        else:
             # 倒序插入（先 deps/ 后 deps/<platform>/）：后插者排 sys.path 更前，
             # 保证平台目录优先于公共目录
             sys.path.insert(0, s)
-            injected.append(s)
+        injected.append(s)
         if all(s != item[0] for item in _INJECTED):
             _INJECTED.append((s, plugin_dir.name))
     injected.reverse()  # 返回按优先级排序（平台在前）
