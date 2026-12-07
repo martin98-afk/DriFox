@@ -1,5 +1,5 @@
-## [v0.7.11] - 2026-12-07 (重新发布 #2)
-自 v0.7.10 以来的变更 | 提交数：10 · 文件变更：33 · +2789/-97 | 贡献者：dingma, martin98-afk
+## [v0.7.11] - 2026-12-07 (重新发布 #3)
+自 v0.7.10 以来的变更 | 提交数：12 · 文件变更：53 · +3722/-641 | 贡献者：dingma, martin98-afk
 ### ✨ 新功能 (New Features)
 - **侧栏与页签徽标** (`app/plugins/contracts/ui_slots.py` · `app/widgets/tab_panel.py` · `app/widgets/custom_title_bar.py` · `app/utils/design_tokens.py`): 插件可在注册 metadata 写 `sidebar_badge` 在侧栏行与标题栏页签行尾显示胶囊，取值支持纯数字/文本，或 `{text, tooltip, tone, dot, color, bg}` 对象；`tone` 五档预设色、`dot=True` 只画圆点、`color`/`bg` 逐条覆盖。宿主按纯文本状态刷新，不重建控件。插件市场待更新计数由标题拼 `(N)` 改为胶囊，标题固定。
 - **页签悬停信息卡** (`app/widgets/tab_hover_card.py`): 侧栏页签悬停弹出专用卡片，展示会话标题、项目、运行状态、Git 分支与工作树；顶层 owned 窗口，不占客户区、不抢焦点、可压住对话区 WebEngine。
@@ -18,6 +18,12 @@
 
 ### 📚 文档 (Documentation) · 重新发布 #2 追加
 - **混合 Web UI 开发参考** (`plugins/system-skills/skills/plugin-creator/references/hybrid-web-ui.md`): 新增 513 行参考，覆盖 QWebEngine 承载的插件界面开发路径；`plugin-creator` 与 `ui-plugin-creator` 的 `SKILL.md` 同步挂载入口，`evals/trigger-eval.json` 补触发样例。
+
+### ✨ 新功能 (New Features) · 重新发布 #3 追加
+- **会话停止与预处理健壮性** (`app/core/conversation/executor.py` · `app/core/engines/ui/engine.py`): 停止线程通过 `_executor_finalizing` 标记独占 worker，取消操作在调用线程领取待收尾 worker，避免后台任务误取下一轮 worker 清空消息；worker 收尾加 `_executor_cleaned` 幂等守卫防重复清理。UIEngine 新增 30s 预处理看门狗与请求失效令牌，忙态发送、延迟发送、停止后消息归属与新会话保存均有回归覆盖。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #3 追加
+- **内存治理与批量卸载保护** (`app/core/infra/memory_governor.py` · `app/main_widget.py` · `app/widgets/message_card.py`): 软卸载统一走 `_batch_must_stay_loaded` 判据，把正在接收回调的卡片、欢迎卡与缺少重建数据的临时槽位整批保留，卸完以实际 `_batch_cards` 为空计数，避免计数不回落；卸载距离改用视口区间预算。消息卡异常塌缩判定改用钉住高度作参照，布局高度钉住期间禁用结束态高度动画，防重建 40px 起步高被误判塌缩或滚动区瞬移。
 
 ## [v0.7.10] - 2026-12-06 (重新发布 #2)
 
