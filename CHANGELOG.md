@@ -1,3 +1,15 @@
+## [v0.7.11] - 2026-12-07
+自 v0.7.10 以来的变更 | 提交数：7 · 文件变更：27 · +2213/-85 | 贡献者：martin98-afk
+### ✨ 新功能 (New Features)
+- **侧栏与页签徽标** (`app/plugins/contracts/ui_slots.py` · `app/widgets/tab_panel.py` · `app/widgets/custom_title_bar.py` · `app/utils/design_tokens.py`): 插件可在注册 metadata 写 `sidebar_badge` 在侧栏行与标题栏页签行尾显示胶囊，取值支持纯数字/文本，或 `{text, tooltip, tone, dot, color, bg}` 对象；`tone` 五档预设色、`dot=True` 只画圆点、`color`/`bg` 逐条覆盖。宿主按纯文本状态刷新，不重建控件。插件市场待更新计数由标题拼 `(N)` 改为胶囊，标题固定。
+- **页签悬停信息卡** (`app/widgets/tab_hover_card.py`): 侧栏页签悬停弹出专用卡片，展示会话标题、项目、运行状态、Git 分支与工作树；顶层 owned 窗口，不占客户区、不抢焦点、可压住对话区 WebEngine。
+### 🐛 问题修复 (Bug Fixes)
+- **插件 deps 自带同名核心包导致进程内双份模块** (`app/plugins/deps_loader.py` · `plugins/plugin-marketplace/ui/deps_installer.py` · `app/utils/http_client.py`): 插件声明无上限依赖时装出第二份 httpx/httpcore，一侧对象交给另一侧 `isinstance` 失配，被当数值传给 `socket.settimeout` 抛 `TypeError`，再被 openai 包成 `APIConnectionError("Connection error.")`，表现为所有模型对话报连接错误且只能重启恢复。修复三层：安装器用 `--constraint` 把宿主核心包钉到宿主版本；deps 注入前占位宿主包并把含副本目录降级到 `sys.path` 末尾；建 client 时比对安装目录，跨副本告警一次。
+- **流式响应静默卡死到 600s 读超时** (`app/core/workers/chat_worker.py`): 新增流式空闲看门狗，首字前 180s、已出字后 90s 无任何事件即判连接失效，异常复用 `httpx.ReadTimeout` 走既有重试；socket 挖掘属性表补齐 `_httpcore_stream`/`_network_stream`/`_response` 并改为显式栈 + visited（实测链路需 8 层），停止按钮对阻塞读恢复生效；重试前按「是否已收到内容」清理半截回复，避免重复段落。
+- **uv.lock 被改写成阿里云 http 镜像** (`uv.lock`): 上一提交把全部源改成 `http://mirrors.aliyun.com` 并丢失 `size`/`upload-time` 字段，海外 CI 拉包会失败；按 v0.7.10 锁文件还原官方 PyPI 源，包版本清单逐项一致。
+### 📚 文档 (Documentation)
+- **工作台页贴边吃掉外框描边** (`plugins/system-skills/skills/ui-plugin-creator/`): 新增 §40 坑位（症状/原因/修法/验证），`checklist.md` 与 `templates-workbench.md` 同步要求页面根布局 `setContentsMargins(1, 0, 1, 1)`。
+- **插件元数据与 UI 扩展点文档** (`plugins/system-skills/skills/plugin-creator/references/`): `metadata-keys.md`、`ui.md` 补充 `sidebar_badge` 键与用法。
 ## [v0.7.10] - 2026-12-06 (重新发布 #2)
 
 自 v0.7.9 以来的变更 | 提交数：21 · 文件变更：116 · +5057/-1138 | 贡献者：dingma, drifox-bot

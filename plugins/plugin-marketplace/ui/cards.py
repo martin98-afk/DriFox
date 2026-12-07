@@ -328,29 +328,32 @@ class _MarketFetchWorker(QObject):
 ui_registry = None
 
 
-def _sync_sidebar_title_count(n: int):
-    """侧栏/标题栏条目同步待更新计数：覆盖注册 floating card（title 带 (N)）
+def _sync_sidebar_badge_count(n: int):
+    """把待更新数写进注册表 metadata.sidebar_badge（侧栏行与标题栏 tab 胶囊）
 
-    纯插件方案：SidebarItemInfo 无 badge 通道，行 widget 实例也在宿主内，
-    改用 title 文本计数（副作用：标题栏 tab 文案同步带计数，语义一致）。
-    title 未变化时不重复注册（避免无谓的侧栏全量重建）。
-    供卡片渲染与后台定时检查两路调用（后台路径让计数不依赖打开过市场）。
+    宿主读该键渲染行尾数字胶囊（tab_panel.UIPluginRow / CustomTabButton），
+    title 固定「插件市场」——计数不再拼进文案。值未变化时不重注册（避免
+    无谓的侧栏刷新）。供卡片渲染与后台定时检查两路调用（后台路径让计数
+    不依赖打开过市场）。
     """
     try:
         reg = ui_registry
         info = reg.get_floating_cards().get("plugin-marketplace")
         if info is None:
             return
-        new_title = f"插件市场 ({n})" if n > 0 else "插件市场"
-        if info.title == new_title:
+        badge = str(n) if n > 0 else ""
+        metadata = dict(info.metadata or {})
+        if str(metadata.get("sidebar_badge") or "") == badge:
             return
+        metadata["sidebar_badge"] = badge
         reg.register_floating_card(
             plugin_name="plugin-marketplace",
             card_id="plugin-marketplace",
             widget_class=MarketplaceCard,
             container="full",
-            title=new_title,
+            title="插件市场",
             default_visible=False,
+            metadata=metadata,
         )
         reg.refresh_sidebar_launcher()
     except Exception as e:
@@ -6106,7 +6109,7 @@ class MarketplaceCard(QWidget):
                     self._update_all_badge.setVisible(False)
         except RuntimeError:
             pass
-        _sync_sidebar_title_count(n)
+        _sync_sidebar_badge_count(n)
 
     def _on_update_all(self):
         """一键全部更新：把当前全部待更新插件逐个入队（队列串行+并发上限）"""

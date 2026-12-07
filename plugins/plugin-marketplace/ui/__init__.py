@@ -28,7 +28,7 @@ def register_ui(registry):
 
 
 # ── 后台更新检查（应用启动后低频执行；侧栏计数依赖本检查） ──
-# 语义拆分：检查始终执行（侧栏「插件市场 (N)」计数不依赖打开过市场）；
+# 语义拆分：检查始终执行（侧栏「插件市场」胶囊计数不依赖打开过市场）；
 # 是否自动安装由插件设置卡 auto_update_enabled 开关决定。
 
 _timer = None
@@ -103,10 +103,10 @@ def _on_auto_update_done(updated: int, failed: int, summary: str, pending: int, 
     global _auto_busy
     _auto_busy = False
     try:
-        from .cards import _sync_sidebar_title_count, notify_auto_update_done
+        from .cards import _sync_sidebar_badge_count, notify_auto_update_done
 
         if checked > 0:
-            _sync_sidebar_title_count(pending)
+            _sync_sidebar_badge_count(pending)
         notify_auto_update_done(updated, failed, summary)
     except Exception as e:
         logger.debug(f"[plugin-marketplace] update check notify failed: {e}")

@@ -1057,4 +1057,27 @@ return provider, model
 
 ---
 
+## 40. 工作台页内容贴边 → 吃掉外框 1px 描边
+
+**症状**：插件页在工作台里打开后，页面左右下三边看不出外框描边，内容和相邻的工作树 / 历史页比少一圈线，像是「顶到边框外面」。内嵌 `QWebEngineView` 的页最明显（左右两条竖线整段消失），纯 Qt 控件页在浅色底上仅表现为边缘少 1px 灰线，不易察觉。
+
+**原因**：工作台外框 `_WorkbenchFrame(_ThemedPanel)` 用 `paintEvent` 自绘圆角底 + **1px 边框**（`app/widgets/tab_manager_window.py` 的 `_ThemedPanel.paintEvent`，`QRectF(bounds).adjusted(0.5, 0.5, -0.5, -0.5)`），而外框布局是 `setContentsMargins(0, 0, 0, 0)`（用户要求内容无缝填充）。描边因此落在窗格最外那一列像素上；父 `paintEvent` 先执行、子控件后绘制，页面根布局留 0 边距就会把描边盖掉。`QWebEngineView` 走原生 / 独立合成层，不是「可能盖」，是必然盖。
+
+**修法**：工作台页（含 `register_floating_card(container="right")` 被挂成工作台动态 tab 的卡片）根布局留 **左右下各 1px**，上边不用留（页签条在 stack 之外，macOS 另有 header spacer）。宿主内置终端页就是这个写法。
+
+```python
+class MyPage(QWidget):
+    def __init__(self, parent=None, context=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        # 工作台外框自绘 1px 描边，页面及 WebEngine 子控件必须留在描边内，
+        # 否则左右下三边的边框被内容覆盖（表现为页面边界超出工作台）。
+        layout.setContentsMargins(1, 0, 1, 1)
+        layout.setSpacing(0)
+```
+
+**验证**：页显示后横向取一条像素行 —— 页签条区域最外侧那列是描边色，进入页面内容区后同一列**必须仍是同一描边色**；若变成页面底色即被覆盖。用宿主截图逐列比对颜色，比肉眼可靠。
+
+---
+
 > 新坑写回格式：`## N. 标题` + **症状/原因/修法** 三段 + 可运行代码片段。

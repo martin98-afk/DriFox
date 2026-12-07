@@ -32,7 +32,11 @@ from typing import List, Optional
 
 from loguru import logger
 
-from app.plugins.deps_loader import current_platform_key, resolve_pip_deps  # noqa: F401 (resolve 供复用)
+from app.plugins.deps_loader import (  # noqa: F401 (resolve 供复用)
+    current_platform_key,
+    host_core_constraints,
+    resolve_pip_deps,
+)
 
 # uv 安装使用的 Python 版本（与 DriFox 发版一致；uv 会按需自管下载解释器）
 TARGET_PYTHON = "3.14"
@@ -186,6 +190,32 @@ class DepsInstaller:
             logger.warning(f"[DepsInstaller] 缺失检测异常，按全量处理: {e}")
             return resolve_pip_deps(manifest)
 
+    def _write_constraint_file(self) -> Optional[Path]:
+        """把宿主核心包版本写成 pip constraint 文件（临时，调用方用后删）。
+
+        为什么用文件：uv/pip 的 ``--constraint`` 只接受文件路径，不接受内联值。
+        为什么只钉「已加载」的包：宿主没真正 import 的包，插件自带副本不会与
+        宿主互传对象，钉死反而会挡住插件合理的新版本需求。
+        """
+        constraints = host_core_constraints()
+        if not constraints:
+            return None
+        import os as _os
+        import tempfile
+
+        fd, cpath = tempfile.mkstemp(prefix="drifox-constraints-", suffix=".txt")
+        try:
+            with _os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(constraints) + "\n")
+        except OSError:
+            try:
+                _os.close(fd)
+            except OSError:
+                pass
+            return None
+        logger.debug(f"[DepsInstaller] 宿主核心包约束: {constraints}")
+        return Path(cpath)
+
     def _install_with_uv(self, specs: List[str], target: Path) -> InstallResult:
         uv = shutil.which("uv")
         if not uv:
@@ -202,8 +232,17 @@ class DepsInstaller:
             "--target",
             str(target),
             "--quiet",
-            *specs,
         ]
+        # 宿主核心包版本钉死：插件声明 "httpx>=0.27"（无上限）时 uv 会拉最新
+        # 0.29+，而宿主自带 0.28.1。两份 httpx 同存时，一侧的 Timeout 交给另一侧
+        # 的 isinstance 判断会失配，被当数值传给 socket.settimeout → TypeError，
+        # 再被 openai 包成 APIConnectionError("Connection error.")，表象是全部模型
+        # 对话连接失败且只能重启恢复（2026-12-07 事故）。
+        # 用 constraint 而非改插件清单：插件作者无需感知宿主版本。
+        constraint_file: Optional[Path] = self._write_constraint_file()
+        if constraint_file is not None:
+            cmd.extend(["--constraint", str(constraint_file)])
+        cmd.extend(specs)
         try:
             proc = subprocess.run(
                 cmd,
@@ -221,6 +260,12 @@ class DepsInstaller:
             return InstallResult(success=False, missing=specs, log=[f"uv 安装超时(>{DEFAULT_TIMEOUT}s)"])
         except OSError as e:
             return InstallResult(success=False, missing=specs, log=[f"uv 启动失败: {e}"])
+        finally:
+            if constraint_file is not None:
+                try:
+                    constraint_file.unlink()
+                except OSError:
+                    pass
 
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or "").strip().splitlines()

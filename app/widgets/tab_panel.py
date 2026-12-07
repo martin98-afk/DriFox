@@ -61,6 +61,7 @@ from app.utils.design_tokens import (
     font_size_css,
     get_icon_button_style,
     get_popup_menu_style,
+    get_sidebar_badge_style,
     get_unified_scrollbar_style,
     make_scroll_content_opaque,
     scale_font_size,
@@ -84,6 +85,23 @@ from app.widgets.workspace_tree import (
     draw_tree_guide,
     tree_content_left,
 )
+
+
+def _detach_native_hover_tooltip(widget) -> None:
+    """摘掉全局自绘 hover tooltip filter（保留 toolTip 文本本身）
+
+    标签页改用专用信息卡（tab_hover_card）承载悬浮提示：全局 filter 会在
+    同一位置再弹一个系统风格气泡，与卡片同屏双弹。toolTip 文本保留，
+    供无障碍读取与既有测试断言。
+    """
+    try:
+        from app.widgets.simple_hover_tooltip import _filters
+
+        f = _filters.pop(id(widget), None)
+        if f is not None:
+            widget.removeEventFilter(f)
+    except Exception:
+        pass
 
 
 def _stable_text_hue(text: str) -> int:
@@ -751,7 +769,23 @@ class TabItem(_SidebarRow):
         # 树行化副行（预览 · 时间）与置顶态（由 TabPanel 逐帧同步）
         self._sub_text = ""
         self._pinned = False
+        # ── hover 信息卡（专用浮层，替代系统 tooltip）──
+        # 懒建：只有真正 hover 过的行才持有顶层窗口；延迟 400ms 与标题
+        # hover 滚动（350ms 起滚）错开，两者不抢同一时刻的视觉焦点。
+        self._hover_card = None
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setSingleShot(True)
+        self._hover_timer.setInterval(400)
+        self._hover_timer.timeout.connect(self._show_hover_card)
+        # 收起延迟：光标从行内移到卡片上（跨 8px 间隙）时不至于闪断
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.setInterval(140)
+        self._hide_timer.timeout.connect(self._maybe_hide_hover_card)
         self._setup_ui()
+        # 团队模式下标题隐藏、角色名（_capsule_label）接管文本区，两者都要监听
+        for _w in (self._icon_widget, self._title_label, self._capsule_label):
+            _w.installEventFilter(self)
 
     def _setup_ui(self):
         self.setFixedHeight(40)  # 行高分档由 _refresh_row_height 决定（树行 44 / 团队行 32 / 其余 40，均随头像外框下限抬高）
@@ -771,6 +805,7 @@ class TabItem(_SidebarRow):
         # 图标 — _TabProjectIcon 直接 QPainter 绘制圆角矩形+文字，与 _SquareAvatar 一致
         self._icon_widget = _TabProjectIcon(self, size=self._icon_size)
         self._icon_widget.setToolTip(self._title)
+        _detach_native_hover_tooltip(self._icon_widget)
         self._apply_project_to_icon()
         layout.addWidget(self._icon_widget)
         # 外框恒留状态环位（折叠/展开都画环），方块尺寸由 block_inset 恒定
@@ -965,6 +1000,7 @@ class TabItem(_SidebarRow):
                 title = f"{role} · {title}"
         if not self._compact:
             self._icon_widget.setToolTip(title)
+            _detach_native_hover_tooltip(self._icon_widget)
             return
         if self._stream_error:
             state = "上次运行出错"
@@ -975,6 +1011,141 @@ class TabItem(_SidebarRow):
         else:
             state = ""
         self._icon_widget.setToolTip(f"{title}\n{state}" if state else title)
+        _detach_native_hover_tooltip(self._icon_widget)
+
+    # ── hover 信息卡（专用浮层，替代系统 tooltip）──────────────
+
+    def eventFilter(self, obj, event):
+        """项目 icon / 标题的进入离开 → 启停信息卡（不拦截事件本身）
+
+        标题 label 自带 hover 横向滚动（_ElidedLabel hover_scroll），这里只
+        旁听 Enter/Leave，绝不 consume 事件，滚动照常工作。
+        """
+        if obj is self._icon_widget or obj is self._title_label or obj is self._capsule_label:
+            t = event.type()
+            if t in (QEvent.Enter, QEvent.HoverEnter):
+                self._hide_timer.stop()
+                self._hover_timer.start()
+            elif t in (QEvent.Leave, QEvent.HoverLeave):
+                self._hover_timer.stop()
+                self._hide_timer.start()
+            elif t == QEvent.ToolTip:
+                return True  # 拦截原生 tooltip：本行改用专用信息卡
+        return super().eventFilter(obj, event)
+
+    def _cursor_over_card(self) -> bool:
+        """光标是否落在信息卡上（卡片在侧栏右侧，鼠标可移过去读）"""
+        card = self._hover_card
+        if card is None:
+            return False
+        try:
+            from PyQt5.QtGui import QCursor
+
+            return card.isVisible() and card.frameGeometry().contains(QCursor.pos())
+        except RuntimeError:
+            return False
+
+    def _maybe_hide_hover_card(self) -> None:
+        """延迟到期：光标已不在行内也不在卡片上才收起"""
+        if self._cursor_over_card():
+            return
+        try:
+            from PyQt5.QtGui import QCursor
+
+            if self.rect().contains(self.mapFromGlobal(QCursor.pos())):
+                return
+        except RuntimeError:
+            pass
+        self._hide_hover_card()
+
+    def _show_hover_card(self) -> None:
+        """延迟到期：弹出信息卡（数据从宿主窗口现取，不缓存）"""
+        if not self.isVisible() or self._panel is None:
+            return
+        payload = self._hover_payload()
+        if not payload:
+            return
+        try:
+            from app.widgets.tab_hover_card import TabHoverCard
+
+            if self._hover_card is None:
+                # 卡片是 parent=None 的独立顶层窗口（同 SimpleHoverTooltip），
+                # 不进入本行子对象树；行销毁时显式释放，避免顶层窗口泄漏。
+                self._hover_card = TabHoverCard()
+                self.destroyed.connect(self._hover_card.deleteLater)
+            self._hover_card.show_for(self, self._panel, payload)
+        except Exception:
+            logger.debug("[TabItem] hover 信息卡显示失败", exc_info=True)
+
+    def _hide_hover_card(self) -> None:
+        if self._hover_card is not None:
+            try:
+                self._hover_card.hide_card()
+            except RuntimeError:
+                self._hover_card = None
+
+    def _hover_payload(self) -> dict:
+        """信息卡数据：标题 / 状态 / 项目 / 分支 / 工作树
+
+        标题与状态取行内既有字段（与 icon tooltip 同源）；项目/分支/工作树
+        从宿主窗口实例现取——用户中途切项目/切工作树后 hover 立即反映最新值。
+        """
+        title = self._unified_title or self._title
+        if self._stream_error:
+            state = "error"
+        elif self._streaming:
+            state = "streaming"
+        elif self._question:
+            state = "question"
+        else:
+            state = "idle"
+
+        project = ""
+        workdir = ""
+        worktree = ""
+        branch = ""
+        panel = self._panel
+        if panel is not None:
+            try:
+                idx = panel._items.index(self)
+                host = panel._resolve_tab_host()
+                windows = list(getattr(host, "_windows", []) or []) if host is not None else []
+                win = windows[idx] if 0 <= idx < len(windows) else None
+            except Exception:
+                win = None
+            if win is not None:
+                project = (getattr(win, "_current_project", "") or "").strip()
+                try:
+                    workdir = (getattr(win, "_current_workdir", {}) or {}).get(project, "") or ""
+                except Exception:
+                    workdir = ""
+                if not workdir:
+                    try:
+                        workdir = win._get_current_workdir() or ""
+                    except Exception:
+                        workdir = ""
+                if workdir:
+                    try:
+                        from app.utils.git_worktree import GitWorktreeDetector
+
+                        if GitWorktreeDetector.detect_git(workdir):
+                            branch = GitWorktreeDetector.get_current_branch(workdir) or ""
+                            if GitWorktreeDetector.is_worktree(workdir):
+                                worktree = os.path.basename(str(workdir).rstrip("/\\")) or ""
+                    except Exception:
+                        branch = ""
+
+        return {
+            "title": title,
+            "state": state,
+            "project": project,
+            "branch": branch,
+            "worktree": worktree,
+            "role": self._role_text if self._team_mode else "",
+            "initials": self._project_initials,
+            "color": self._project_color,
+            "text_color": self._project_text_color,
+        }
 
     def _apply_project_to_icon(self):
         """将项目信息交给 _TabProjectIcon 绘制；无项目数据时隐藏色块（对齐团队框惯例）"""
@@ -1503,6 +1674,9 @@ class TabItem(_SidebarRow):
         super().leaveEvent(event)
         # 移出 Tab 时若处于关闭确认态：取消确认（防止悬停残留误删）
         self._cancel_close_confirm()
+        # 整行移出：起收起延迟（光标可能正移向右侧卡片）
+        self._hover_timer.stop()
+        self._hide_timer.start()
         if self._tree_row:
             # 树行：hover 才显、移出即隐（选中不保持；选中态由底色表达）
             if not self._compact:
@@ -1517,6 +1691,14 @@ class TabItem(_SidebarRow):
         if self._tree_row:
             painter = QPainter(self)
             draw_tree_guide(painter, 0, self.height())
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        # 行被隐藏（切树模式 / 团队折叠 / 列表重建）→ 卡片必须同步消失，
+        # 否则会留在屏幕上指向一个已不可见的行
+        self._hover_timer.stop()
+        self._hide_timer.stop()
+        self._hide_hover_card()
 
     def _capsule_ring_spec(self):
         """已停用：团队行不在行层给角色名套状态环（状态只由头像外侧环承担）
@@ -1769,6 +1951,11 @@ class UIPluginRow(_SidebarRow):
         # 装独立 filter；行级 tooltip 已覆盖整行几何，标签再挂一份就是双 tooltip。
         # 清空 tooltip 后其 filter 的 Enter 分支读到空串不再弹（无须卸载 filter）。
         self._title_label.setToolTip("")
+        # 行尾胶囊（插件经 metadata["sidebar_badge"] 声明，见 set_badge）：
+        # 懒建，无声明时不占位。可显示文本、只显示圆点、自定义色。
+        self._badge_label: Optional[QLabel] = None
+        self._badge_spec = None  # ui_slots.SidebarBadge
+        self._badge_text = ""
         self._compact = False  # 紧凑模式（侧边栏折叠态：只保留图标）
         self._compact_saved: Optional[dict] = None  # 紧凑态恢复现场
 
@@ -1800,6 +1987,58 @@ class UIPluginRow(_SidebarRow):
         else:
             self._icon_label.clear()
 
+    def set_badge(self, badge=None):
+        """设置行尾胶囊（None = 移除）
+
+        参数是 ``ui_slots.SidebarBadge``（插件在注册 metadata 写
+        ``sidebar_badge`` 后由 refresh_ui_plugins 解析传入）。只改 QLabel
+        文本/样式，不重建行（签名短路不会因徽标变化失效）。
+        紧凑态（侧栏折叠）下胶囊随标题一起隐藏：46px 窄条放不下。
+        """
+        self._badge_spec = badge
+        self._badge_text = badge.text if badge is not None and not badge.dot else ""
+        if badge is None:
+            if self._badge_label is not None:
+                self._badge_label.setVisible(False)
+            return
+        if self._badge_label is None:
+            self._badge_label = QLabel(self)
+            self._badge_label.setObjectName("uiPluginRowBadge")
+            self._badge_label.setAlignment(Qt.AlignCenter)
+            # 标题 label 带 stretch=1，胶囊加在末尾即贴行右缘
+            self.layout().addWidget(self._badge_label)
+        if badge.dot:
+            # 纯圆点：定宽定高 + 50% 圆角，不占文字宽度（尺寸不随字号缩放）
+            size = 8
+            self._badge_label.setFixedSize(size, size)
+            self._badge_label.setText("")
+        else:
+            self._badge_label.setMinimumSize(0, 0)
+            self._badge_label.setMaximumSize(16777215, 16777215)
+            self._badge_label.setText(badge.text)
+        self._badge_label.setToolTip(badge.tooltip or "")
+        self._apply_badge_style()
+        self._badge_label.setVisible(not self._compact)
+
+    def _apply_badge_style(self):
+        """胶囊样式（主题/字号变化时重刷；样式唯一来源 design_tokens）"""
+        if self._badge_label is None:
+            return
+        spec = getattr(self, "_badge_spec", None)
+        if spec is None:
+            return
+        set_style_sheet_if_changed(
+            self._badge_label,
+            get_sidebar_badge_style(
+                spec.tone,
+                dot=spec.dot,
+                color=spec.color,
+                bg=spec.bg,
+                radius=4 if spec.dot else 8,
+                font_px=scale_font_size(10),
+            ),
+        )
+
     def set_compact(self, compact: bool):
         """切换紧凑模式（侧边栏折叠态）：仅保留图标
 
@@ -1817,6 +2056,8 @@ class UIPluginRow(_SidebarRow):
                 "margins": self.layout().getContentsMargins(),
             }
             self._title_label.setVisible(False)
+            if self._badge_label is not None:
+                self._badge_label.setVisible(False)
             # 折叠 rail 图标轴：行宽即 rail 宽，图标水平居中（内边距归零，
             # 仅留给上下的 4px）。不居中时 16px 图标贴左 4px，整列在 56 宽里
             # 偏左 18px，和其他已居中的行错开。
@@ -1825,6 +2066,8 @@ class UIPluginRow(_SidebarRow):
         else:
             saved = self._compact_saved or {}
             self._title_label.setVisible(bool(saved.get("title_visible", True)))
+            if self._badge_label is not None:
+                self._badge_label.setVisible(self._badge_spec is not None)
             self.layout().setAlignment(self._icon_label, Qt.Alignment())
             if "margins" in saved:
                 self.layout().setContentsMargins(*saved["margins"])
@@ -1849,6 +2092,7 @@ class UIPluginRow(_SidebarRow):
             self._title_label, f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(12)}"
         )
         set_style_sheet_if_changed(self._icon_label, "background: transparent;")
+        self._apply_badge_style()
         # 重新获取主题相关图标（浅/深色主题图标不同）——仅明暗模式确实翻转时
         _is_dark = isDarkTheme()
         if getattr(self, "_icon_theme_is_dark", None) != _is_dark:
@@ -1943,6 +2187,15 @@ def _resolve_plugin_entry_group(plugin_name: str, explicit_group: str, pm, pinne
     if plugin_info is not None and (plugin_info.is_system or getattr(plugin_info, "overridden_by", "") == "system"):
         return "system"
     return "custom"
+
+
+def _collect_sidebar_badge(badges: dict, kind: str, key: str, metadata) -> None:
+    """从注册 metadata 收集行尾胶囊声明（解析口径见 ui_slots.parse_sidebar_badge）"""
+    from app.plugins.contracts.ui_slots import parse_sidebar_badge
+
+    badge = parse_sidebar_badge(metadata)
+    if badge is not None:
+        badges[(kind, key)] = badge
 
 
 def _sort_plugin_entries(entries: list, pinned: frozenset = frozenset()) -> list:
@@ -2440,6 +2693,9 @@ class TabPanel(QWidget):
         # 统一条目：(kind, key, title, plugin_name, priority)；kind ∈ {"sidebar", "card", "window"}
         system_infos: list[tuple[str, str, str, str, int]] = []
         custom_infos: list[tuple[str, str, str, str, int]] = []
+        # 行尾胶囊：{(kind, key): (text, tooltip)}。插件在注册 metadata 写
+        # sidebar_badge 声明（FloatingCardInfo / WindowInfo / SidebarItemInfo 均可）。
+        badges: dict[tuple[str, str], tuple[str, str]] = {}
         for info in sidebar_items:
             entry = (
                 "sidebar",
@@ -2448,6 +2704,7 @@ class TabPanel(QWidget):
                 info.plugin_name,
                 info.priority,
             )
+            _collect_sidebar_badge(badges, "sidebar", info.item_id, info.metadata)
             if _resolve_plugin_entry_group(info.plugin_name, info.group, pm, pinned) == "system":
                 system_infos.append(entry)
             else:
@@ -2464,6 +2721,7 @@ class TabPanel(QWidget):
                 info.plugin_name,
                 0,
             )
+            _collect_sidebar_badge(badges, "window", info.window_id, info.metadata)
             # group 注册参数覆盖插件归属（"system" 常驻 / "custom" 自定义 / 空跟随）
             group = getattr(info, "group", "") or ""
             if _resolve_plugin_entry_group(info.plugin_name, group, pm, pinned) == "system":
@@ -2481,6 +2739,7 @@ class TabPanel(QWidget):
             try:
                 title = (info.title or "").strip() or card_id
                 entry = ("card", card_id, title, info.plugin_name, 0)
+                _collect_sidebar_badge(badges, "card", card_id, info.metadata)
                 # 注册 metadata 可显式声明 sidebar_group 覆盖插件归属：
                 # 内置工具卡（快捷键管理/系统清理等）收进「插件扩展」弹窗，不占常驻区
                 group = str(info.metadata.get("sidebar_group") or "")
@@ -2496,6 +2755,10 @@ class TabPanel(QWidget):
         system_infos = _sort_plugin_entries(system_infos, frozenset(pinned))
         custom_infos = _sort_plugin_entries(custom_infos)
         self._plugin_infos = system_infos + custom_infos
+
+        # 签名短路前先把胶囊同步到现有行：徽标是纯文本状态，变化不该触发
+        # 全量重建（插件市场每 30 分钟检查一次更新，重建一次侧栏 500ms+）。
+        self._apply_plugin_badges(badges)
 
         # [PERF] 数据签名短路：本方法被窗口 showEvent / 插件注册表变更 / pin
         # 切换反复调用，而多数调用时插件数据并无变化。全量销毁重建 N 行实测
@@ -2584,6 +2847,8 @@ class TabPanel(QWidget):
 
         self._refresh_plugin_style()
 
+        # 重建后重新应用胶囊（上面那次同步只作用于旧行）与紧凑 UI
+        self._apply_plugin_badges(badges)
         # 重建后重新应用紧凑 UI（单行形态：折叠态只藏 label/badge）
         self._update_toggle_button()
 
@@ -2934,6 +3199,18 @@ class TabPanel(QWidget):
         if not rows:
             return True
         return not any(sip.isdeleted(row) for row in rows)
+
+    def _apply_plugin_badges(self, badges: dict) -> None:
+        """把 metadata 声明的胶囊同步到现有行（不重建控件）
+
+        badges: {(kind, key): SidebarBadge}。行按自身 _kind/_card_id 认领，
+        未声明的行显式清空（撤销后不留残影）。
+        """
+        for row in self._system_plugin_buttons:
+            try:
+                row.set_badge(badges.get((row._kind, row._card_id)))
+            except RuntimeError:  # 行已被 deleteLater
+                continue
 
     def _on_ui_plugin_clicked(self, card_id: str):
         """在当前活动 Tab 中打开 UI 插件卡片"""
