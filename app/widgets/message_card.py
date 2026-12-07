@@ -2544,7 +2544,9 @@ class MessageCard(SimpleCardWidget):
             fallback_content: 恢复会话时的原始消息 content（multimodal list），
                    传给 plan_image_attachment_sources 做路径失效兑底。
         """
-        if not isinstance(paths, list) or not paths:
+        if not isinstance(paths, list):
+            paths = []
+        if not plan_image_attachment_sources(paths, fallback_content):
             return
         from app.widgets.attachment_thumbnails import AttachmentThumbnails
 
@@ -4876,7 +4878,9 @@ class MessageCard(SimpleCardWidget):
         if self.role == "assistant":
             rendered = content_to_markdown(self._content_data)
         elif isinstance(self._content_data, list):
-            rendered = content_to_text(self._content_data)
+            # 用户气泡的图片由下方缩略图条承载（set_image_attachments），正文只保留
+            # 文本块。缩略图来源不可用时保留占位符，避免附件静默消失。
+            rendered = content_to_text(self._content_data, include_image_placeholder=self._image_strip is None)
         else:
             rendered = self._content_data
         if self.role == "welcome" and isinstance(self.viewer, _EmptyWelcomeViewer):

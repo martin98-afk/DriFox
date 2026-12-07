@@ -18478,11 +18478,12 @@ class OpenAIChatToolWindow(ToolWindow):
         card._round_index = user_round_index
         if live:
             card._question_live_round = user_round_index
-        card.update_content(content)
         # 图片附件预览：正文上方缩略图条（恢复会话时 content 为 multimodal list，
         # 传入作路径失效兑底；发送当下 content 是纯文本，路径必然有效）
-        if image_attachments:
-            card.set_image_attachments(image_attachments, fallback_content=content)
+        # 不再以 image_attachments 非空为前提：修复前落库的历史消息（插话等）
+        # 缺 _image_attachments 标记，但 content 里有 image_ref 块，仍应出图。
+        card.set_image_attachments(image_attachments, fallback_content=content)
+        card.update_content(content)
         card.finish_streaming()
 
         # 设置卡片信号

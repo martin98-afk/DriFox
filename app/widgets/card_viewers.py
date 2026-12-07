@@ -13712,8 +13712,8 @@ def plan_image_attachment_sources(paths, fallback_content=None) -> list:
     """规划图片附件缩略图渲染来源（纯函数，无 Qt 依赖，便于测试）。
 
     路径优先；路径失效（如粘贴图 temp 被系统清理）时按序取 fallback_content
-    中前 N 个 image 块的 data URI 兜底——附件块在前、工具注入块在后追加，
-    序号对齐可靠，注入块天然不进入预览。
+    中前 N 个 image 块的 data URI / image_ref 落盘副本兜底——附件块在前、
+    工具注入块在后追加，序号对齐可靠，注入块天然不进入预览。
 
     Returns:
         list[tuple[source, data_uri, path]]：source 为本地路径（data_uri 为 None）
@@ -13725,17 +13725,91 @@ def plan_image_attachment_sources(paths, fallback_content=None) -> list:
 
 
 def iter_image_attachment_sources(paths, fallback_content):
-    image_uris = None
-    for i, path in enumerate(paths):
+    if not isinstance(paths, list) or not paths:
+        # 无 _image_attachments 标记（修复前落库的历史消息 / 插话旧数据）：
+        # 直接按 content 中的图片块顺序渲染全部兜底来源，避免整条缩略图条消失。
+        for idx, (data_uri, ref_path) in enumerate(iter_fallback_image_sources(fallback_content)):
+            if data_uri or ref_path:
+                yield ref_path, data_uri, ref_path or f"image_{idx + 1}"
+        return
+    fallbacks = None
+    attachment_index = 0
+    for path in paths:
         if not isinstance(path, str) or not path:
             continue
+        i = attachment_index
+        attachment_index += 1
         if os.path.exists(path):
             yield path, None, path
+            continue
+        if fallbacks is None:
+            fallbacks = iter_fallback_image_sources(fallback_content)
+        if i < len(fallbacks):
+            data_uri, ref_path = fallbacks[i]
+            if data_uri or ref_path:
+                yield ref_path, data_uri, path
+
+
+def iter_fallback_image_sources(content) -> list:
+    """按 content 顺序产出每个图片块的兜底来源 ``(data_uri, ref_path)``。
+
+    两套来源合成一条序列，避免「data URI 序列」与「image_ref 序列」各自
+    计数导致的序号错位：
+    - ``image_url`` / ``input_image`` / ``image``：内联 data URI
+    - ``image_ref``：save 链落盘的 persist 副本（paste 原图被清理后仍在）
+    无法取到字节的块产出 ``(None, None)``，保持与附件路径的序号对齐。
+    """
+    if not isinstance(content, list):
+        return []
+    from pathlib import Path as _Path
+
+    def _resolve_ref_path(ref):
+        if not isinstance(ref, dict):
+            return None
+        fname = str(ref.get("file", "") or "")
+        sid = str(ref.get("session_id", "") or "")
+        # image_ref is persisted application data. Only single path components
+        # are accepted so malformed history cannot escape the persisted root.
+        if not fname or not sid or _Path(fname).name != fname or _Path(sid).name != sid:
+            return None
+        if fname in (".", "..") or sid in (".", ".."):
+            return None
+        if base is None:
+            from app.utils.app_paths import get_app_data_dir
+
+            root = (_Path(get_app_data_dir()).resolve() / "screenshots" / "persisted").resolve()
         else:
-            if image_uris is None:
-                image_uris = extract_image_data_uris(fallback_content)
-            if i < len(image_uris):
-                yield None, image_uris[i], path
+            root = base
+        candidate = (root / sid / fname).resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError:
+            return None
+        return str(candidate) if os.path.isfile(candidate) else None
+
+    base = None
+    out = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype in ("image_url", "input_image", "image"):
+            url = ""
+            if btype == "image_url":
+                img = block.get("image_url", {}) or {}
+                url = str(img.get("url", "") or "") if isinstance(img, dict) else str(img)
+            elif btype == "input_image":
+                url = str(block.get("image_url", "") or "")
+            else:
+                src = block.get("source", {}) or {}
+                if isinstance(src, dict) and src.get("type") == "base64":
+                    url = f"data:{src.get('media_type', 'image/png')};base64,{src.get('data', '')}"
+            out.append((url if url.startswith("data:image") else None, None))
+        elif btype == "image_ref":
+            ref = block.get("image_ref") or {}
+            ref_path = _resolve_ref_path(ref)
+            out.append((None, ref_path))
+    return out
 
 
 def _decode_image_url_to_pixmap(url_str: str):
