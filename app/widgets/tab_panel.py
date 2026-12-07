@@ -770,12 +770,13 @@ class TabItem(_SidebarRow):
         self._sub_text = ""
         self._pinned = False
         # ── hover 信息卡（专用浮层，替代系统 tooltip）──
-        # 懒建：只有真正 hover 过的行才持有顶层窗口；延迟 400ms 与标题
-        # hover 滚动（350ms 起滚）错开，两者不抢同一时刻的视觉焦点。
+        # 懒建：只有真正 hover 过的行才持有顶层窗口；延迟 800ms 让鼠标划过
+        # 侧栏时不误弹（400ms 时几乎一停就弹，切行操作被遮挡），同时与标题
+        # hover 滚动（350ms 起滚）错开，滚动先播、卡片后到，不抢视觉焦点。
         self._hover_card = None
         self._hover_timer = QTimer(self)
         self._hover_timer.setSingleShot(True)
-        self._hover_timer.setInterval(400)
+        self._hover_timer.setInterval(800)
         self._hover_timer.timeout.connect(self._show_hover_card)
         # 收起延迟：光标从行内移到卡片上（跨 8px 间隙）时不至于闪断
         self._hide_timer = QTimer(self)
