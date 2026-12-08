@@ -120,7 +120,7 @@ body.picker-open .sidebar {display:flex; position:absolute; left:8px; top:43px; 
 .note-status {color:var(--muted); margin-right:auto;}
 .note-body {white-space:pre-wrap; overflow-wrap:anywhere; user-select:text;}
 </style>
-<script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+<script>{{webchannel_js}}</script>
 <script>
 (function() {
 
@@ -198,7 +198,6 @@ body.picker-open .sidebar {display:flex; position:absolute; left:8px; top:43px; 
         setPicker(false);
     }
     picker.onclick = function() { setPicker(!document.body.classList.contains('picker-open')); };
-    open.onclick = function() { openFile(files[selected].path); };
     tree.addEventListener('click', function(e) {
         const item = e.target.closest('.tree-item');
         if (!item) return;
@@ -250,10 +249,10 @@ body.picker-open .sidebar {display:flex; position:absolute; left:8px; top:43px; 
     }, true);
     selectFile(0);
 
-    if (!window.qt || !window.QWebChannel) return;
-    new QWebChannel(qt.webChannelTransport, function(channel) {
+    function bindReview(channel) {
+        open.onclick = function() { channel.objects.review.openFile(files[selected].path); };
         copy.onclick = function() {
-            channel.objects.review.copyPath(files[selected].path);
+            channel.objects.review.copyText(files[selected].path);
             copy.textContent = '✓';
             setTimeout(function() { copy.innerHTML = '<i class="copy-icon" aria-hidden="true"></i>'; }, 1000);
         };
@@ -340,7 +339,51 @@ body.picker-open .sidebar {display:flex; position:absolute; left:8px; top:43px; 
         document.querySelector('.view-tgl').addEventListener('click', function() {
             notes.forEach(function(rows, form) { rows[window._cv].after(form); });
         });
-    });
+    }
+    let reviewChannel;
+    window.connectDiffReview = function(transport) {
+        if (!reviewChannel) reviewChannel = new QWebChannel(transport, bindReview);
+    };
+    if (window.qt && qt.webChannelTransport) window.connectDiffReview(qt.webChannelTransport);
 })();
 </script>
 """
+
+
+PREVIEW_CONTROLS = r"""
+<script>{{webchannel_js}}</script>
+<script>
+window.connectDiffReview = function(transport) {
+    new QWebChannel(transport, function(channel) {
+        const bridge = channel.objects.review;
+        document.addEventListener('click', function(event) {
+            const anchor = event.target.closest('a[href^="drifox://open-file?"]');
+            if (!anchor) return;
+            event.preventDefault();
+            const path = new URL(anchor.href).searchParams.get('path');
+            if (path) bridge.openFile(path);
+        });
+        const payload = document.getElementById('payload');
+        const copy = document.querySelector('button.cbtn');
+        if (payload && copy) {
+            copy.onclick = function() {
+                bridge.copyText(payload.textContent, function() {
+                    const tip = document.getElementById('copied');
+                    tip.style.display = 'inline';
+                    setTimeout(function() { tip.style.display = 'none'; }, 1400);
+                });
+            };
+        }
+    });
+};
+</script>
+"""
+
+
+def review_document(html: str, *, review: bool = True) -> str:
+    from app.utils.web_channel_client import web_channel_script
+
+    controls = (REVIEW_CONTROLS if review else PREVIEW_CONTROLS).replace("{{webchannel_js}}", web_channel_script())
+    policy = '<meta http-equiv="Content-Security-Policy" content="default-src &apos;none&apos;; script-src &apos;unsafe-inline&apos;; style-src &apos;unsafe-inline&apos;; img-src data:; form-action &apos;none&apos;; base-uri &apos;none&apos;">'
+    html = html.replace("<head>", "<head>" + policy, 1)
+    return html.removesuffix("</body></html>") + controls + "</body></html>"

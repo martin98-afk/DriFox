@@ -46,7 +46,7 @@ def main() -> int:
     for r in sorted((root / "references").glob("*.md")):
         body = r.read_text(encoding="utf-8")
         for inner in set(re.findall(r"`?([\w-]+\.md)`?", body)):
-            if inner.endswith(".md") and inner != r.name and not (root / "references" / inner).exists():
+            if inner != skill_md.name and inner != r.name and not (root / "references" / inner).exists():
                 # 引用路径形如 html-widget.md 时视为同级引用
                 if f"{inner}" in body and not (root / "references" / inner).exists():
                     errors.append(f"references/{r.name} 悬空引用 {inner}")

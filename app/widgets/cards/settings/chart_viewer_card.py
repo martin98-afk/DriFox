@@ -2,7 +2,7 @@
 """
 ChartViewerCard — 内嵌图表查看卡片，覆盖右侧对话区域（card_id=chart_viewer）
 
-与 DiffViewerCard 同构（BaseSettingsCard + QWebEngineView + proportional 高度），
+与 DiffViewerCard 同构（BaseSettingsCard + ServoView + proportional 高度），
 复用 CardManager / TabManagerWindow 覆盖层栈机制（类似系统设置/差异对比）。
 
 - echarts 模式：HTML 引用本地 vendor echarts.min.js（缺失降级 CDN），全幅重渲
@@ -13,27 +13,23 @@ ChartViewerCard — 内嵌图表查看卡片，覆盖右侧对话区域（card_i
 
 导出：头部「导出 PNG」按钮 → runJavaScript 触发 window._exportChartPng(3) →
 JS 生成 dataURL 后经 console.log('pywebview_action:save_chart_png:...') 回传 →
-page 拦截发信号 → 弹保存框（与消息卡小图导出共用 ui_helpers.save_png_from_b64）。
+宿主接收 consoleMessage → 弹保存框（与消息卡小图导出共用 ui_helpers.save_png_from_b64）。
 
-HTML 加载走 diff_viewer._load_html_to_webview（临时文件 + setUrl），
-规避 setHtml 对较大内容不可靠的问题（同 DiffViewerCard）。
+ServoView 持有临时 HTML 文档，导航或销毁时回收。
 """
 
 import base64
 import binascii
+import json
 import os
 import sys
-from typing import List
 
 from loguru import logger
-from PyQt5.QtCore import QBuffer, QIODevice, Qt, QUrl, pyqtSignal
-from PyQt5.QtWebEngineWidgets import QWebEnginePage
-from PyQt5.QtWebEngineWidgets import QWebEngineView
+from PyQt5.QtCore import QBuffer, QIODevice, QUrl
 from PyQt5.QtWidgets import QDialog, QVBoxLayout
 
-from app.core.infra.webengine_profile import create_transient_web_profile
-from app.utils.diff_viewer import _cleanup_temp_files, _load_html_to_webview
 from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
+from app.widgets.servo_view import ServoView
 
 # payload b64 上限（与消息卡 JS 侧拦截一致，防御异常大图打爆 console 通道）
 _MAX_PAYLOAD_B64 = 8 * 1024 * 1024
@@ -87,7 +83,7 @@ _END_HEAD = _close("head")
 _SCRIPT_OPEN = "<" + "script" + ">"
 
 
-_EXPORT_JS = """
+_EXPORT_JS = r"""
 function _b64EncodeUtf8(str) {
     return btoa(unescape(encodeURIComponent(str)));
 }
@@ -101,30 +97,86 @@ function _exportEchartsPng(scale) {
     chart.resize();  // 强制按当前容器尺寸重算，防止实例内部宽度过期导致导出畸形
     _emitPng(chart.getDataURL({ type: 'png', pixelRatio: scale, backgroundColor: '%(bg)s' }));
 }
-function _exportMermaidPng(scale) {
+function _chartSvgSize(svg) {
+    var box = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+    function pixels(name) {
+        var value = svg.getAttribute(name) || '';
+        return /^([0-9.]+)(px)?$/.test(value.trim()) ? parseFloat(value) : 0;
+    }
+    var width = pixels('width'), height = pixels('height');
+    if (width > 0 && height > 0) return [width, height];
+    if (box.length === 4 && box[2] > 0 && box[3] > 0) return [box[2], box[3]];
+    return [width || 300, height || 150];
+}
+function _fitChartSvg(container, svg) {
+    var size = _chartSvgSize(svg);
+    function fit() {
+        var style = getComputedStyle(container);
+        var width = container.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+        var height = container.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+        var scale = Math.min(1, width / size[0], height / size[1]);
+        if (scale > 0) {
+            svg.style.width = size[0] * scale + 'px';
+            svg.style.height = size[1] * scale + 'px';
+        }
+    }
+    fit();
+    window.addEventListener('resize', fit);
+}
+// 由宿主用系统字体排版。只替换可见字形，保留原始 SVG 的布局、动画和导出图源。
+function _labelsForOutlining() {
+    const svg = document.querySelector('.chart-body svg');
+    if (!svg || !svg.querySelector('text')) return null;
+    const copy = svg.cloneNode(true);
+    const labels = [...copy.querySelectorAll('text')];
+    labels.forEach((label, i) => { label.id = 'dfx-outline-label-' + i; });
+    copy.style.removeProperty('width');
+    copy.style.removeProperty('height');
+    copy.style.removeProperty('transform');
+    return new XMLSerializer().serializeToString(copy);
+}
+function _applyLabelOutlines(data) {
+    const svg = document.querySelector('.chart-body svg');
+    if (!svg) return;
+    const xml = new TextDecoder().decode(Uint8Array.from(atob(data), c => c.charCodeAt(0)));
+    const outlined = new DOMParser().parseFromString(xml, 'image/svg+xml');
+    [...svg.querySelectorAll('text')].forEach((label, i) => {
+        const glyphs = outlined.getElementById('dfx-outline-label-' + i);
+        if (!glyphs || !glyphs.querySelector('path')) return;
+        const group = document.importNode(glyphs, true);
+        group.removeAttribute('id');
+        group.setAttribute('data-dfx-glyphs', '');
+        for (const key of ['class', 'transform', 'opacity', 'visibility', 'clip-path', 'mask', 'filter']) {
+            if (label.hasAttribute(key)) group.setAttribute(key, label.getAttribute(key));
+        }
+        for (const key of ['transform', 'transform-origin', 'animation', 'opacity', 'visibility']) {
+            if (label.style.getPropertyValue(key)) group.style.setProperty(key, label.style.getPropertyValue(key));
+        }
+        label.after(group);
+        label.setAttribute('data-dfx-outlined', '');
+    });
+}
+function _svgForExport() {
     var svg = document.querySelector('.chart-body svg');
     if (!svg) return;
-    var serialized = new XMLSerializer().serializeToString(svg);
-    var vb = svg.viewBox && svg.viewBox.baseVal;
-    var num = function (v) { var n = parseFloat(v); return (n && String(v).indexOf('%%') === -1) ? n : 0; };
-    var w = (vb && vb.width) || num(svg.getAttribute('width')) || 800;
-    var h = (vb && vb.height) || num(svg.getAttribute('height')) || 600;
-    var img = new Image();
-    img.onload = function () {
-        var canvas = document.createElement('canvas');
-        canvas.width = Math.round(w * scale);
-        canvas.height = Math.round(h * scale);
-        var ctx = canvas.getContext('2d');
-        ctx.fillStyle = '%(bg)s';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        _emitPng(canvas.toDataURL('image/png'));
-    };
-    img.src = 'data:image/svg+xml;base64,' + _b64EncodeUtf8(serialized);
+    var size = _chartSvgSize(svg), w = size[0], h = size[1];
+    var exportSvg = svg.cloneNode(true);
+    exportSvg.querySelectorAll('[data-dfx-glyphs]').forEach(g => g.remove());
+    exportSvg.querySelectorAll('[data-dfx-outlined]').forEach(t => t.removeAttribute('data-dfx-outlined'));
+    exportSvg.style.removeProperty('transform');
+    exportSvg.style.removeProperty('transform-origin');
+    exportSvg.style.removeProperty('max-width');
+    exportSvg.style.removeProperty('max-height');
+    exportSvg.style.removeProperty('width');
+    exportSvg.style.removeProperty('height');
+    exportSvg.setAttribute('width', w);
+    exportSvg.setAttribute('height', h);
+    var serialized = new XMLSerializer().serializeToString(exportSvg);
+    return [serialized, '%(bg)s'];
 }
 window._exportChartPng = function (scale) {
     if (window._chartType === 'echarts') _exportEchartsPng(scale);
-    else _exportMermaidPng(scale);  // mermaid/svg
+    else return _svgForExport();
 };
 // 容器级平移缩放（mermaid SVG / 饼图等 dataZoom 不适用的图表）：
 // Ctrl+滚轮以鼠标为中心缩放 · 拖拽平移 · 双击复位
@@ -133,23 +185,28 @@ function _enablePanZoom(container, content) {
     container._panZoom = true;
     var scale = 1, tx = 0, ty = 0, dragging = false, lx = 0, ly = 0;
     function apply() {
+        container.style.cursor = dragging ? 'grabbing' : (scale > 1 ? 'grab' : '');
         content.style.transformOrigin = '0 0';
         content.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + scale + ')';
     }
+    window._chartZoomAt = function (factor, clientX, clientY) {
+        var ns = Math.min(8, Math.max(0.4, scale * factor));
+        var rect = content.getBoundingClientRect();
+        tx += (clientX - rect.left) * (1 - ns / scale);
+        ty += (clientY - rect.top) * (1 - ns / scale);
+        scale = ns;
+        apply();
+        return true;
+    };
     container.addEventListener('wheel', function (ev) {
         if (!ev.ctrlKey) return;
         ev.preventDefault();
-        var factor = ev.deltaY < 0 ? 1.15 : 1 / 1.15;
-        var ns = Math.min(8, Math.max(0.4, scale * factor));
-        var rect = container.getBoundingClientRect();
-        var mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
-        tx = mx - (mx - tx) * (ns / scale);
-        ty = my - (my - ty) * (ns / scale);
-        scale = ns;
-        apply();
+        window._chartZoomAt(ev.deltaY < 0 ? 1.15 : 1 / 1.15, ev.clientX, ev.clientY);
     }, { passive: false });
     container.addEventListener('mousedown', function (ev) {
         if (scale <= 1) return;
+        if (ev.button !== 0) return;
+        ev.preventDefault();
         dragging = true; lx = ev.clientX; ly = ev.clientY;
         container.style.cursor = 'grabbing';
     });
@@ -159,7 +216,9 @@ function _enablePanZoom(container, content) {
         lx = ev.clientX; ly = ev.clientY;
         apply();
     });
-    window.addEventListener('mouseup', function () { dragging = false; container.style.cursor = ''; });
+    window.addEventListener('mouseup', function () {
+        if (dragging) { dragging = false; apply(); }
+    });
     container.addEventListener('dblclick', function () { scale = 1; tx = 0; ty = 0; apply(); });
     var tip = document.createElement('div');
     tip.textContent = 'Ctrl+滚轮缩放 · 拖拽平移 · 双击复位';
@@ -378,17 +437,8 @@ def build_chart_viewer_html(chart_type: str, payload_b64: str, is_dark: bool = T
             + "        var svgHtml = new TextDecoder('utf-8').decode(bytes);\n"
             + "        if (/<script/i.test(svgHtml)) throw new Error('svg contains script');\n"
             + "        wrap.innerHTML = svgHtml;\n"
-            + "        // 兜底：无 width/height 属性、只有 viewBox 的内联 SVG，在旧 Chromium\n"
-            + "        // （Qt5 WebEngine）里 intrinsic size 按 0 算 → flex 下 0x0 整图不可见；\n"
-            + "        // 按 viewBox 补显式像素属性，CSS max-width:100% + height:auto 继续管自适应\n"
-            + "        var _el = wrap.firstElementChild;\n"
-            + "        if (_el && _el.tagName && _el.tagName.toLowerCase() === 'svg') {\n"
-            + "            var _vb = _el.viewBox && _el.viewBox.baseVal;\n"
-            + "            if (_vb && _vb.width > 0 && _vb.height > 0 && !_el.getAttribute('width') && !_el.getAttribute('height')) {\n"
-            + "                _el.setAttribute('width', _vb.width);\n"
-            + "                _el.setAttribute('height', _vb.height);\n"
-            + "            }\n"
-            + "        }\n"
+            + "        var svg = wrap.querySelector('svg');\n"
+            + "        if (svg) _fitChartSvg(wrap, svg);\n"
             + "        window._enablePanZoom(wrap, wrap.firstElementChild || wrap);\n"
             + "    } catch (e) {\n"
             + "        wrap.innerHTML = '<pre style=\"color:#e06c75;padding:16px;\">图表渲染失败: ' + e + '" + pre_end + "';\n"
@@ -402,8 +452,11 @@ def build_chart_viewer_html(chart_type: str, payload_b64: str, is_dark: bool = T
         )
         style = (
             "html, body { margin: 0; padding: 0; width: 100%%; height: 100%%; background: %(bg)s; overflow: auto; }"
-            " .chart-body { display: flex; align-items: center; justify-content: center; width: 100%%; height: 100%%; padding: 16px; box-sizing: border-box; }"
-            " .chart-body svg { max-width: 100%%; height: auto; }"
+            " html, body, .chart-body { overflow: hidden; }"
+            " .chart-body { display: flex; align-items: center; justify-content: center; width: 100%%; height: 100%%;"
+            " padding: 16px; box-sizing: border-box; user-select: none; }"
+            " .chart-body svg text[data-dfx-outlined] { display: none !important; }"
+            " .chart-body > svg { max-width: 100%% !important; max-height: 100%% !important; height: auto; }"
         )
 
     # 内联 SVG / html widget 样式依赖骨架 :root 变量（var(--text) 等），
@@ -437,25 +490,6 @@ _HTML_OPEN = "<" + "html" + ">"
 _BODY_OPEN = "<" + "body" + ">"
 
 
-class _ChartViewerPage(QWebEnginePage):
-    """图表查看页：拦截 pywebview_action:save_chart_png: 导出回传"""
-
-    exportPngRequested = pyqtSignal(str, str)  # (name, png_b64)
-
-    def javaScriptConsoleMessage(self, level, message, lineNumber, sourceID):
-        msg = message.strip()
-        if msg.startswith("pywebview_action:save_chart_png:"):
-            try:
-                rest = msg.split("pywebview_action:save_chart_png:", 1)[1]
-                name_b64, png_b64 = rest.split(":", 1)
-                if len(png_b64) > _MAX_PAYLOAD_B64:
-                    logger.warning("[ChartViewer] 导出 PNG 超过大小上限，已拒绝")
-                    return
-                self.exportPngRequested.emit(decode_chart_payload(name_b64), png_b64)
-            except Exception as e:
-                logger.warning(f"[ChartViewer] 导出消息解析失败: {e}")
-
-
 class ChartViewerCard(BaseSettingsCard):
     """内嵌图表查看卡片，用法类似文件差异对比面板"""
 
@@ -463,13 +497,12 @@ class ChartViewerCard(BaseSettingsCard):
         super().__init__("图表查看", icon_svg="chart", parent=parent)
         self.setMinimumHeight(200)
         self.set_height_mode("proportional")
-        self._tmp_files: List[str] = []
-
-        self._webview = QWebEngineView()
-        self._profile = create_transient_web_profile(self)
-        self._page = _ChartViewerPage(self._profile, self._webview)
-        self._webview.setPage(self._page)
-        self._page.exportPngRequested.connect(self._save_png)
+        self._export_ready = False
+        self._export_requested = False
+        self._webview = ServoView(self)
+        self._webview.controlWheel.connect(self._on_control_wheel)
+        self._webview.consoleMessage.connect(self._on_console_message)
+        self._webview.loadFinished.connect(self._on_load_finished)
         self.content_layout.addWidget(self._webview, 1)
 
         from app.utils.app_icon import AppIcon
@@ -477,14 +510,29 @@ class ChartViewerCard(BaseSettingsCard):
         self._export_btn = self.add_header_button(AppIcon.SAVE, "导出 PNG（3x 高清）", self._on_export_clicked)
         self._chart_type = ""
 
+    def _on_console_message(self, message: str):
+        msg = message.strip()
+        if self._export_requested and msg.startswith("pywebview_action:save_chart_png:"):
+            self._export_requested = False
+            try:
+                rest = msg.split("pywebview_action:save_chart_png:", 1)[1]
+                name_b64, png_b64 = rest.split(":", 1)
+                if len(png_b64) > _MAX_PAYLOAD_B64:
+                    logger.warning("[ChartViewer] 导出 PNG 超过大小上限，已拒绝")
+                    return
+                self._save_png(decode_chart_payload(name_b64), png_b64)
+            except Exception as e:
+                logger.warning(f"[ChartViewer] 导出消息解析失败: {e}")
+
     def load_chart(self, chart_type: str, payload_b64: str, title: str = ""):
         """加载图表（echarts option b64 / mermaid、svg 的 outerHTML b64）"""
         self.set_title_text(title or {"svg": "SVG 查看", "html": "HTML 查看"}.get(chart_type, "图表查看"))
         self._chart_type = chart_type
         # html 走 Qt 抓图（视口物理像素），无 3x 矢量重画，tooltip 如实标注
-        if chart_type == "html" and getattr(self, "_export_btn", None) is not None:
-            self._export_btn.setToolTip("导出 PNG（当前视图）")
-        _cleanup_temp_files(self._tmp_files)
+        if self._export_btn is not None:
+            self._export_btn.setToolTip("导出 PNG（当前视图）" if chart_type == "html" else "导出 PNG（3x 高清）")
+        self._export_ready = False
+        self._export_requested = False
         try:
             from app.utils.theme_manager import theme_manager
 
@@ -506,18 +554,41 @@ class ChartViewerCard(BaseSettingsCard):
                 + _END_HTML
             )
             html = err_html
-        _load_html_to_webview(self._webview, html, self._tmp_files)
-
-        # 导出依赖 window._chartType 就绪；页面 load 完成后再放行导出（防点击空跑）
-        self._export_ready = False
-        self._webview.loadFinished.connect(self._on_load_finished, Qt.ConnectionType.UniqueConnection)  # type: ignore[attr-defined]
+        self._webview.setHtml(html)
 
     def _on_load_finished(self, ok: bool):
-        try:
-            self._webview.loadFinished.disconnect(self._on_load_finished)  # type: ignore[attr-defined]
-        except (TypeError, RuntimeError):
-            pass
-        self._export_ready = bool(ok)
+        self._export_ready = ok and bool(self._chart_type)
+        if not ok or self._chart_type not in ("svg", "mermaid"):
+            return
+        view = self._webview
+        document = view.url()
+
+        def apply(outline):
+            if outline and view.url() == document:
+                view.runJavaScript(f"_applyLabelOutlines({json.dumps(outline)})")
+
+        def outline_labels(svg):
+            if svg and view.url() == document:
+                view.outlineSvg(svg, apply)
+
+        view.runJavaScript("_labelsForOutlining()", outline_labels)
+
+    def _on_control_wheel(self, factor, x, y):
+        if not self._export_ready:
+            return
+        if self._chart_type == "html":
+            self._webview.zoomPage(factor)
+            return
+        current = self._webview.url()
+
+        def zoom_if_unhandled(handled):
+            if handled is False and current == self._webview.url():
+                self._webview.zoomPage(factor)
+
+        self._webview.runJavaScript(
+            f"Boolean(window._chartZoomAt && window._chartZoomAt({factor}, {x}, {y}))",
+            zoom_if_unhandled,
+        )
 
     def _on_export_clicked(self):
         if not getattr(self, "_export_ready", False):
@@ -525,7 +596,35 @@ class ChartViewerCard(BaseSettingsCard):
         if getattr(self, "_chart_type", "") == "html":
             self._export_widget_png()
             return
-        self._webview.page().runJavaScript("window._exportChartPng && window._exportChartPng(3);")
+        if self._chart_type == "echarts":
+            self._export_requested = True
+            self._webview.runJavaScript("window._exportChartPng(3)")
+            return
+        if self._export_requested:
+            return
+        self._export_requested = True
+        url = self._webview.url()
+
+        def save(result):
+            if url != self._webview.url():
+                return
+            self._export_requested = False
+            if result and result.get("png"):
+                self._save_png("chart", result["png"])
+            else:
+                logger.warning(f"[ChartViewer] SVG 导出失败：{result}")
+
+        def export(document):
+            if url != self._webview.url():
+                return
+            if not document:
+                save(None)
+                return
+            svg, color = document
+            rgb = [int(color[i : i + 2], 16) for i in (1, 3, 5)]
+            self._webview.exportSvg(svg, rgb, save)
+
+        self._webview.runJavaScript("window._exportChartPng(3)", export)
 
     def _export_widget_png(self):
         """html widget 导出 PNG：成型布局非 echarts 实例、无 html2canvas，
@@ -551,8 +650,10 @@ class ChartViewerCard(BaseSettingsCard):
             logger.info(f"[ChartViewer] 图表已导出: {path}")
 
     def clear(self):
-        _cleanup_temp_files(self._tmp_files)
-        self._webview.setHtml("")
+        self._chart_type = ""
+        self._export_ready = False
+        self._export_requested = False
+        self._webview.clear()
 
 
 class ChartViewerWindow(QDialog):

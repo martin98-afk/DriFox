@@ -45,7 +45,7 @@ def test_upper_group_keeps_reading_position(ui_app, qtbot):
         assert 0 <= header_y() < area.viewport().height() // 2
         initial_y = header_y()
         collapsed = viewer.height()
-        target = viewer.focusProxy()
+        target = viewer
         qtbot.mouseClick(target, Qt.LeftButton, pos=header)
         qtbot.waitUntil(lambda: viewer.height() > collapsed + 10)
         qtbot.wait(350)
@@ -84,3 +84,50 @@ def test_upper_group_keeps_reading_position(ui_app, qtbot):
     finally:
         delete_widgets_from_layout([card], mw.chat_layout)
         qtbot.waitUntil(lambda: sip.isdeleted(card))
+
+
+@pytest.mark.ui
+def test_servo_card_height_after_content_recovers_and_tool_folds(ui_app, qtbot):
+    from tests.ui.test_history_first_paint import _reset_to_empty_session, _seed_history
+
+    mw = ui_app["chat_window"]
+    _reset_to_empty_session(mw)
+    messages = [
+        {"role": "user", "content": "测试高度"},
+        {"role": "assistant", "content": "一段正文。\n\n" * 24, "model_name": "test"},
+    ]
+    sid = _seed_history(mw, messages, "card-height")
+    mw._switch_to_session_by_id(sid)
+    qtbot.waitUntil(lambda: bool(len(mw._batch_cards) > 1 and mw._batch_cards[1]))
+    card = mw._batch_cards[1][0]
+    qtbot.waitUntil(lambda: bool(card.viewer and card.viewer._is_js_ready and card.is_layout_height_settled()))
+    viewer = card.viewer
+    viewer._run_js_sync("""
+        const cp = document.getElementById('content-placeholder');
+        cp.innerHTML = '<div class="cm-collapsible" data-expanded="true">' +
+            '<button class="cm-collapsible__summary">收起</button>' +
+            '<div class="cm-collapsible__body" style="height:1200px"><pre>diff</pre></div></div>';
+        reportHeight();
+    """)
+    qtbot.waitUntil(lambda: viewer.height() >= 1200 and card.height() == card.sizeHint().height())
+    before = viewer.height()
+    overhead = card.height() - before
+    commits = []
+    card.heightChanged.connect(commits.append)
+    viewer._run_js_sync("""
+        cp.style.display = 'none';
+        reportHeight();
+        cp.style.display = '';
+        reportHeight();
+    """)
+    qtbot.wait(800)
+    assert viewer.height() == before and all(h == before for h in commits)
+    measured = []
+    viewer.groupHeightChanged.connect(measured.append)
+    viewer._run_js_sync("cp.querySelector('button').click();")
+    def height_matches():
+        return bool(measured and viewer.height() == measured[-1] and card.height() == overhead + measured[-1])
+
+    qtbot.waitUntil(height_matches)
+    assert viewer.height() < 100
+    assert card.is_layout_height_settled()

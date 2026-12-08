@@ -4,7 +4,7 @@ description: 混合 UI 插件开发流程——Qt 宿主壳 + QWebEngineView + Q
 
 # 混合 UI 插件：Qt 宿主壳 + WebEngine 前端
 
-> 适用：插件界面用 HTML/CSS/JS 写，Python 只做壳、桥和业务逻辑。
+> 当前标准发行包使用 Servo。新插件从 `app.plugins.sdk` 导入 `WebView`，调用 `load(QUrl.fromLocalFile(...))` 或 `setHtml(html, baseUrl)` 加载本地资源。接口及旧插件自动路由范围见 `docs/plugins/ui-workspace.md`「插件 WebView」。下文有关 QWebEngineProfile、自定义 Page 和 Chromium 83 的说明适用于选装旧后端的插件。
 > 参考实现：`drifox-plugins2/plugins/music-studio`（工作台浮动卡）、`plugins/terminal`（工作台页签 + 工具）。
 > 纯 Qt 控件插件看 `ui-plugin-creator/references/templates-cards.md`，本文只讲混合形态多出来的那几层。
 

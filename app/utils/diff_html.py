@@ -9,8 +9,7 @@ Diff 纯 HTML 生成面（自 app/utils/diff_viewer.py 拆出，零 Qt 依赖）
   4. 主题 CSS / 客户端高亮 JS / 语言映射等纯文本模板与常量
 
 拆分动机：启动链（message_card / diff_review_tab 等）只需 HTML 生成，
-不应连带加载 QtWebEngine。Web 侧（_DiffWebPage / DiffViewerWindow /
-临时文件加载）仍留在 diff_viewer.py。本模块禁止 import 任何 Qt 符号。
+可独立使用本模块，窗口入口见 diff_viewer.py。本模块禁止 import 任何 Qt 符号。
 """
 
 import ast

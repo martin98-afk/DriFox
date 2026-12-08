@@ -72,8 +72,7 @@ function attachScrollbar(term) {
     new ResizeObserver(sync).observe(rail);
 }
 
-new QWebChannel(qt.webChannelTransport, function (channel) {
-    const bridge = channel.objects.terminal;
+function attachTerminal(bridge) {
     const host = document.getElementById("terminal");
     const scrollport = document.getElementById("terminal-scroll");
     const term = new Terminal({
@@ -129,6 +128,14 @@ new QWebChannel(qt.webChannelTransport, function (channel) {
         applyAppearance();
         fitToHost();
     });
+    // xterm 的 keypress 路径读取旧式 charCode。Servo 0.8 提供 key，但 charCode 为零。
+    host.addEventListener("keypress", event => {
+        if (!event.isComposing && event.charCode === 0 && event.key.length === 1) {
+            Object.defineProperty(event, "charCode", {value: event.key.charCodeAt(0)});
+            // xterm 从 keypress 发送字符，阻止同一字符继续写入隐藏输入框。
+            if (!event.ctrlKey && !event.metaKey && !event.altKey) event.preventDefault();
+        }
+    }, true);
     term.open(host);
     attachScrollbar(term);
     fitToHost();
@@ -184,4 +191,13 @@ new QWebChannel(qt.webChannelTransport, function (channel) {
     }
     bridge.outputReady.connect(read);
     read();
-});
+}
+
+// 原生宿主可在本地终端文档加载完成后提供传输对象。
+let terminalChannel;
+function connectTerminal(transport) {
+    if (!terminalChannel) {
+        terminalChannel = new QWebChannel(transport, channel => attachTerminal(channel.objects.terminal));
+    }
+}
+if (window.qt && qt.webChannelTransport) connectTerminal(qt.webChannelTransport);

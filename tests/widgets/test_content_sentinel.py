@@ -27,9 +27,6 @@ def qapp():
 
 @pytest.fixture()
 def viewer(qapp):
-    from app.core.infra.webengine_profile import init_shared_web_profile
-
-    init_shared_web_profile()
     from app.widgets.card_viewers import CodeWebViewer
 
     v = CodeWebViewer()
@@ -39,12 +36,9 @@ def viewer(qapp):
 
 @pytest.fixture()
 def page(qapp):
-    from app.core.infra.webengine_profile import get_shared_web_profile, init_shared_web_profile
-
-    init_shared_web_profile()
     from app.widgets.card_viewers import ConsoleMonitorPage
 
-    p = ConsoleMonitorPage(get_shared_web_profile())
+    p = ConsoleMonitorPage()
     yield p
     p.deleteLater()
 

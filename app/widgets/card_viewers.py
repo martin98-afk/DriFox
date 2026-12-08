@@ -12,6 +12,7 @@ import math
 import os
 import time
 import re
+import secrets
 import urllib.parse
 import weakref
 from datetime import datetime
@@ -51,10 +52,6 @@ from PyQt5.QtGui import (
     QTextDocument,
     QWheelEvent,
 )
-# [T11] WebEngine 顶层 import 保留：ConsoleMonitorPage/CodeWebViewer 类继承基类
-# 必须在类定义时可用（无法函数内下沉）；main.py QApp 创建前已强制 import
-# QtWebEngineWidgets（架构硬约束），此处 import 实为 sys.modules 字典查找 <1μs
-from PyQt5.QtWebEngineWidgets import QWebEnginePage, QWebEngineSettings, QWebEngineView
 from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
@@ -70,7 +67,8 @@ from qfluentwidgets import (
     TransparentToolButton,
 )
 from app.core.infra.telemetry import perf_jsonl
-from app.core.infra.webengine_profile import get_shared_web_profile
+from app.widgets.servo_view import ServoView
+from app.widgets.message_png_export import CaptureStep
 from app.utils.design_tokens import (
     Animations,
     BorderRadius,
@@ -89,6 +87,7 @@ from app.utils.design_tokens import (
 from app.utils.scroll_tuning import install_fast_wheel, scroll_wheel_to
 from app.utils.utils import get_font_family_css, get_icon
 from app.utils._startup_probe import trace_enabled as _diag_trace_enabled
+from app.widgets.chart_svg import CHART_SVG_SCRIPT
 from app.widgets.render import (
     HOME_CONTENT,
     KIND_TEXT,
@@ -114,6 +113,7 @@ from app.widgets.card_render_core import (
     RenderCrashQueue,
     TOOL_SECTION_REPORT_MS,
     _BODY_HEIGHT_CAP_JS,
+    _QWIDGETSIZE_MAX,
     _BORDER_RADIUS_CSS_VARS,
     _BUILTIN_FENCE_PERMS,
     _CHAR_COUNT_HTML,
@@ -133,6 +133,9 @@ from app.widgets.card_render_core import (
     _STREAMING_DOCK_CSS,
     _STREAMING_DOCK_JS,
     _TYPEWRITER_JS,
+    _WIDGET_BASE_CSS_JS,
+    _WIDGET_CSP_JS,
+    _WIDGET_PRELUDE_JS,
     _accent_rgba,
     _chart_ids_in,
     _compute_stream_stable_len,
@@ -249,17 +252,6 @@ def _code_icon_mask_uri(icon_file: str) -> str:
         logger.warning(f"[code-icon] 读取 qrc 图标 {icon_file} 失败：{e}")
         return ""
 
-def _code_icon_mask_css(icon_file: str, prop: str = "mask-image") -> str:
-    """生成 ``mask-image`` 声明（webkit 前缀 + 标准）。
-
-    资源缺失时返回 ``display: none``：mask 为 none 会让 span 按
-    ``background-color`` 铺成实心方块，比没有图标更糟。
-    """
-    uri = _code_icon_mask_uri(icon_file)
-    if not uri:
-        return "display: none;"
-    return f'-webkit-{prop}: url("{uri}"); {prop}: url("{uri}");'
-
 def _seg_has_protocol_block(seg: str) -> bool:
     """差量段是否含流式协议块（think / tool / 插件注册 tag）。
 
@@ -343,7 +335,7 @@ def _parse_open_file_message(msg: str) -> tuple:
     return urllib.parse.unquote(path_part).strip(), urllib.parse.unquote(call_part).strip()
 
 
-class ConsoleMonitorPage(QWebEnginePage):
+class ConsoleMonitorPage(QObject):
     codeActionRequested = pyqtSignal(str, str)
     contextActionRequested = pyqtSignal(str, str)
     heightReported = pyqtSignal(int)
@@ -378,29 +370,19 @@ class ConsoleMonitorPage(QWebEnginePage):
     openFileRequested = pyqtSignal(str, str)  # (path, tool_call_id) — 工具卡路径点击 → 宿主打开
     renderCrashed = pyqtSignal()  # renderer 进程崩溃（GPU OOM/崩溃），宿主卡片自愈
 
-    def __init__(self, profile=None, parent=None):
-        """创建一个 ConsoleMonitorPage。
-
-        Args:
-            profile: QWebEngineProfile 实例。传入 None 则使用默认 profile。
-            parent: 父 QObject。
-        """
-        if profile is not None:
-            super().__init__(profile, parent)
-        else:
-            super().__init__(parent)
-        # [族⑤-3] 高频几何/阅读信号的直投对象（CodeWebViewer，弱引用）。
-        # 生产侧**不再**把 viewer 挂在 page 的 Qt 连接表上：Chromium 回调栈内
-        # 同步 emit 一旦撞上「连接在、receiver 已失效」的窗口，PyQt 的槽代理
-        # 直接读空指针 → ACCESS_VIOLATION（2026-11-30 00:50:03 实机：
-        # RIP=QtCore.pyd+0x14C342，QMetaObject::activate → 槽代理 → READ 0x0；
-        # 22:47 同栈已复现过一次）。直投走 Python 调用 + sip.isdeleted 检查，
-        # 不存在 Qt 连接表这条可失效链路。
+    def __init__(self, parent=None):
+        super().__init__(parent)
         self._geom_target_ref = None
-        # renderer 进程崩溃（多图 GPU 内存压力下 Chromium 渲染进程 OOM/崩溃）。
-        # 此前只有 JS 侧 webglcontextlost 上报路径（console "context_lost"），
-        # renderer 真崩溃时 JS 已死、信号永不来 → 卡片永久白屏无人管。
-        self.renderProcessTerminated.connect(self._on_render_process_terminated)
+        self._selected_text = ""
+
+    def runJavaScript(self, source, callback=None):
+        self.parent().runJavaScript(source, callback)
+
+    def selectedText(self):
+        return self._selected_text
+
+    def renderProcessPid(self):
+        return self.parent()._process.processId()
 
     def set_geometry_target(self, target) -> None:
         """登记几何/阅读信号的直投对象（CodeWebViewer）。None 取消登记。
@@ -479,19 +461,6 @@ class ConsoleMonitorPage(QWebEnginePage):
             except Exception:  # noqa: BLE001 - 观测不得反噬自愈链
                 pass
         self.renderCrashed.emit()
-
-    def acceptNavigationRequest(self, url, nav_type, is_main_frame):
-        """拦截 file:// 链接点击：用系统默认程序打开（不导航）。
-
-        用 PyQt 原生 navigation 钩子（不写 JS 拦截），符合"浏览器自带"语义。
-        """
-        from PyQt5.QtGui import QDesktopServices
-        from PyQt5.QtWebEngineWidgets import QWebEnginePage
-
-        if url.scheme() == "file" and nav_type == QWebEnginePage.NavigationTypeLinkClicked:
-            QDesktopServices.openUrl(url)
-            return False
-        return super().acceptNavigationRequest(url, nav_type, is_main_frame)
 
     def javaScriptConsoleMessage(self, level, message, lineNumber, sourceID):
         """Chromium 控制台消息分发。
@@ -674,6 +643,39 @@ class ConsoleMonitorPage(QWebEnginePage):
                         self.saveFileRequested.emit(code, lang)
                 except Exception:
                     pass
+            elif msg.startswith("pywebview_action:outline_mermaid:"):
+                token, _, data = msg.removeprefix("pywebview_action:outline_mermaid:").partition(":")
+                if not token.isascii() or not token.isdigit() or len(token) > 12 or len(data) > _MAX_CHART_PAYLOAD_B64:
+                    return
+                try:
+                    svg = base64.b64decode(data, validate=True).decode("utf-8")
+                except (ValueError, UnicodeError):
+                    return
+                view = self.parent()
+                url = view.url()
+
+                def outlined(result):
+                    if result and not sip.isdeleted(self) and view.url() == url:
+                        args = json.dumps([token, result]).decode("utf-8")
+                        view.runJavaScript(f"window._showMermaidOutline?.(...{args})")
+
+                view.outlineSvg(svg, outlined)
+            elif msg.startswith("pywebview_action:export_mermaid:"):
+                data = msg.removeprefix("pywebview_action:export_mermaid:")
+                if len(data) <= _MAX_CHART_PAYLOAD_B64:
+                    try:
+                        svg = base64.b64decode(data, validate=True).decode("utf-8")
+                    except (ValueError, UnicodeError):
+                        return
+                    view = self.parent()
+                    url = view.url()
+                    from app.utils.theme_manager import theme_manager
+
+                    color = [255, 255, 255] if theme_manager.is_light_theme() else [27, 30, 36]
+                    def ready(result):
+                        if not sip.isdeleted(self) and view.url() == url and result and result.get("png"):
+                            self.saveChartPngRequested.emit("Y2hhcnQ=", result["png"])
+                    view.exportSvg(svg, color, ready)
             elif msg.startswith("pywebview_action:chart_expand:"):
                 # 图表/Widget 放大查看请求：console.log('pywebview_action:chart_expand:<type>:<b64>')
                 try:
@@ -943,11 +945,10 @@ def _logical_height_cap_for_area(width_logical, dpr, area_mpx) -> int:
 def _logical_height_cap(dpr, physical_limit: int = _PHYSICAL_TEXTURE_LIMIT) -> int:
     """DPR → 不超物理纹理上限的逻辑高度（纯函数，供单测复用）。
 
-    Chromium 离屏表面按「逻辑尺寸 × DPR」分配物理纹理，逻辑上限必须随本机
-    缩放收缩。异常 DPR（0/负数）按 1.0 处理；结果保底 2000 保证可用性。
+    Servo 离屏表面的物理高度按逻辑高度乘缩放系数计算。
     """
     dpr = float(dpr) if dpr and float(dpr) > 0 else 1.0
-    return max(2000, int(physical_limit / dpr))
+    return max(1, int(physical_limit / dpr))
 
 
 def _export_segment_offsets(total_height: int, viewport_height: int, overlap: int = 48) -> list[int]:
@@ -990,7 +991,7 @@ def _show_export_info_bar(widget, ok: bool, title: str, msg: str) -> None:
         pass
 
 
-class CodeWebViewer(QWebEngineView):
+class CodeWebViewer(ServoView):
     contentHeightChanged = pyqtSignal(int)
     groupHeightChanged = pyqtSignal(int)
     groupToggleRequested = pyqtSignal()
@@ -1016,50 +1017,20 @@ class CodeWebViewer(QWebEngineView):
     renderDone = pyqtSignal(int, object)  # (seq, html)
     toolBodyDone = pyqtSignal(str, object, object)  # 调用 ID、请求标记、正文
 
-    # WebEngine 最大尺寸限制，防止 GPU 内存溢出
-    # 降低 MAX_HEIGHT 可大幅减少每个 Chromium 实例的离屏渲染缓冲区
-    # 4000→2000 将单视图 GPU 缓冲区从 ~28.8MB 降至 ~14.4MB
-    #
-    # 📐 3000px = 消息卡片最高高度（2026-10-13 用户要求下调）：
-    # 超过 3000px 的长回复回退「卡片内部滚动」，卡片不再撑满整屏。
-    # 历史：2026-08-30 曾从 3000 抬到 10000 —— 当年卡内滚动是「滚动发黏」的
-    # 根因（滚轮要先问「里面还能滚吗」再转发，且 Chromium 吞掉卡内到边界的
-    # 事件、不向 Qt 宿主 scroll-chaining）。2026-10-13 修复 wheel 转发
-    # （delegate eventFilter 抢断，见 _ensure_wheel_filter_installed 与坑点 P045）
-    # 后卡内滚动已可靠，3000 上限的代价重新变得可接受。
-    # 保留上限兜底的原因（**不能删**）：这是 Chromium 合成表面的硬约束 ——
-    # 成本 ∝ 宽×高×dpr²（实测见 MAX_SURFACE_MPX 注释），上限是第一道闸。
+    # 限制离屏 RGBA 画面的尺寸。消息正文的逻辑高度独立于这项预算。
     MAX_WIDTH = 1800
-    MAX_HEIGHT = 3000
-
-    # [MEM] 单 view 物理面积上限（百万像素）。为什么单边上限不够：
-    # Chromium 离屏合成表面按「逻辑尺寸 × dpr」分配，**成本只与宽×高×dpr² 有关**
-    # —— 实测（tools/diag_webengine_mem_probe.py --show，线性拟合截距≈0）
-    # 9.2MB / 百万物理像素：549×2000 逻辑 @dpr2.25 → 50.5MB/view，
-    # 244×2000 逻辑 @dpr2.25 → 22.1MB/view（面积比 2.25×，成本比 2.29×）。
-    # 当前值下 MAX_HEIGHT=3000 是**主闸**，本上限只在 DPR ≥ 2.4 时先咬：
-    #   dpr=2.25 + 700 逻辑宽 → 面积上限 ≈3387 逻辑（>3000，不生效）；
-    #   dpr=3.0 + 700 逻辑宽 → ≈1905 逻辑（<3000，先咬）。
-    # 保留原因（**不能删**）：高 DPI + 宽卡片的组合下成本仍能失控 ——
-    # 若只留单边上限，1800×3000 逻辑 @dpr2.25 = 4050×6750 ≈ 27Mpx ≈ 250MB 单卡。
-    # 超限内容回退卡内滚动（wheelEvent 内外转发的安全网，见 MAX_HEIGHT 注释）。
+    MAX_HEIGHT = _PHYSICAL_TEXTURE_LIMIT
     MAX_SURFACE_MPX = 12.0
 
     def __init__(self, parent=None, light=False):
-        super().__init__(parent)
+        super().__init__(parent, transparent=True)
+        self._full_card_height = False
+        self._band_pending = None
+        self._band_input = []
+        self._console_prefix = ""
+        self._zoom = 1.0
+        self._document_loaded = False
         self._output_mode = getattr(parent, '_output_mode', ORIGINAL)
-        # 🛡️ 物理纹理上限钳制：Chromium 离屏表面按「逻辑尺寸 × DPR」分配物理纹理，
-        # D3D11/WARP 单纹理硬上限 16384px。逻辑上限随本机 DPR 收缩，保物理
-        # ≤ 16000（留 384 余量）。历史案例：10000 逻辑 @DPR2.25 → 22500 物理 →
-        # ResizeOffscreenFramebuffer 分配失败 → GPU 上下文丢失（gles2_cmd_decoder
-        # "excessive dimensions" → MakeCurrent failed for GetTextureQt）。
-        # 现行 MAX_HEIGHT=3000 下该钳制在 DPR ≤ 5.3 时不再先咬（3000×2.25=6750），
-        # 保留作结构性兜底（防上限再被调大 + 极端 DPR 机器）。
-        # 实例属性覆盖类常量：下方 resize/setFixedHeight 钳制与骨架 CSS
-        # max-height 均按 self.MAX_HEIGHT 取值，全部自动生效。
-        self.MAX_HEIGHT = min(
-            CodeWebViewer.MAX_HEIGHT, _logical_height_cap(self.devicePixelRatioF())
-        )
         # [MEM-2] 文档滚动容器上限的同步状态：
         # _body_max_h_applied = 最近一次下发给 JS 的值（幂等判据，避免每次高度
         # 应用都发一条 IPC）；_body_max_h_pending = JS 未就绪时挂起的待推标记
@@ -1353,20 +1324,11 @@ class CodeWebViewer(QWebEngineView):
         # （原 _resize_timer(100ms → _safe_report_height) 从未 start()，死代码已移除；
         #   resize 期高度上报统一由 _resize_unlock_timer(150ms) 兜底。）
 
-        # 共享全局 profile：所有消息卡片复用同一 Chromium 进程池，
-        # 避免每个卡片独立匿名 profile 触发独立进程组初始化（加载慢的根因）。
-        self._profile = get_shared_web_profile()
-        self._page = ConsoleMonitorPage(self._profile, self)
-        self.setPage(self._page)
-
-        # 启用本地文件访问，支持 markdown 图片显示
-        ws = self.settings()
-        ws.setAttribute(QWebEngineSettings.LocalContentCanAccessRemoteUrls, True)
-        ws.setAttribute(QWebEngineSettings.LocalContentCanAccessFileUrls, True)
-
-        # 透明背景
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.page().setBackgroundColor(Qt.transparent)
+        self._page = ConsoleMonitorPage(self)
+        self.consoleMessage.connect(self._receive_document_message)
+        self.renderFailed.connect(self._renderer_failed)
+        self.loadFinished.connect(self._restore_zoom)
+        self.ensure_transparent_composition()
         # 使用自定义右键菜单（不是浏览器默认的）
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_context_menu)
@@ -1838,6 +1800,12 @@ class CodeWebViewer(QWebEngineView):
             pass
         return super().event(event)
 
+    @classmethod
+    def surface_height_limit(cls, width, dpr) -> int:
+        """给定宽度和缩放，限制单帧的像素面积及最长边。"""
+        area_limit = _logical_height_cap_for_area(width, dpr, cls.MAX_SURFACE_MPX)
+        return min(cls.MAX_HEIGHT, _logical_height_cap(dpr), area_limit)
+
     def _surface_area_height_cap(self, width_logical) -> int:
         """给定逻辑宽度，返回「不超物理面积上限」的最大逻辑高度。"""
         dpr = 1.0
@@ -1847,18 +1815,100 @@ class CodeWebViewer(QWebEngineView):
             pass
         if not width_logical:
             width_logical = self.MAX_WIDTH
-        return _logical_height_cap_for_area(width_logical, dpr, self.MAX_SURFACE_MPX)
+        return self.surface_height_limit(width_logical, dpr)
+
+    def set_full_card_height(self, enabled):
+        if self._full_card_height == enabled:
+            return
+        self._full_card_height = enabled
+        self.sync_body_max_height(force=True)
+        self._resize_page()
+        self.update()
+
+    def _surface_height(self):
+        if not self.__dict__.get("_full_card_height"):
+            return min(self.height(), self._surface_area_height_cap(self.width()))
+        # 为外层滚动预绘上下各半屏。宽度和 DPR 决定单张画面的像素预算。
+        return min(self.height(), max(400, self.window().height() * 2), self._surface_area_height_cap(self.width()))
+
+    def _sync_visible_band(self):
+        if not self._is_js_ready or self._band_pending is not None or self.__dict__.get("_exporting_image"):
+            return
+        self._resize_page()  # 外层窗口改变高度时，正文控件的逻辑尺寸可能完全不变。
+        surface = self._surface_height()
+        visible = self.visibleRegion().boundingRect()
+        if visible.isEmpty():
+            return
+        limit = max(0, self.height() - surface)
+        current = self._paint_y
+        margin = max(0, surface - visible.height()) // 4
+        start = current + (margin if current else 0)
+        end = current + surface - (margin if current < limit else 0)
+        if current <= limit and visible.top() >= start and visible.bottom() < end:
+            return
+        top = max(0, min(limit, visible.top() - max(0, surface - visible.height()) // 2))
+        if top == current:
+            return
+        pending = (top, object())
+        self._band_pending = pending
+        # 保留旧画面的位置直到新分段确已合成，滚动中的重叠部分仍然可画。
+        def positioned(ok):
+            if sip.isdeleted(self) or self._band_pending is not pending:
+                return
+            if ok:
+                self.captureFrame(painted)
+            else:
+                self._band_pending = None
+                self._band_input.clear()
+
+        def painted(frame):
+            if sip.isdeleted(self) or self._band_pending is not pending:
+                return
+            self._band_pending = None
+            if frame is not None and not frame.isNull():
+                self._paint_y = top
+                self._image = frame.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+                self._image.setDevicePixelRatio(self.devicePixelRatioF())
+                if self._band_input:
+                    self._sync_visible_band()
+                    if self._band_pending is None:
+                        for command, point, fields in self._band_input:
+                            super(CodeWebViewer, self)._send_pointer(command, point, **fields)
+                        self._band_input.clear()
+            else:
+                self._band_input.clear()
+            self.update()
+
+        self.runJavaScript(
+            f"document.documentElement.style.setProperty('--dfx-page-top', '-{top / self._zoom}px'); true", positioned
+        )
+
+    def _send_pointer(self, command, point, **fields):
+        if self._full_card_height:
+            self._sync_visible_band()
+            if self._band_pending is not None:
+                # 滚动与点击可能发生在同一轮 Qt 事件内，等新画面合成后再命中网页。
+                if command == "move" and self._band_input and self._band_input[-1][0] == "move":
+                    self._band_input.pop()
+                self._band_input.append((command, point, fields))
+                return
+        super()._send_pointer(command, point, **fields)
+
+    def _present_frame(self, pixels, width, height):
+        if self._band_pending is not None:
+            self._send("presented")
+            return
+        super()._present_frame(pixels, width, height)
+
+    def paintEvent(self, event):
+        if self.__dict__.get("_full_card_height") or self._paint_y:
+            self._sync_visible_band()
+        super().paintEvent(event)
 
     def body_max_height_cap(self) -> int:
-        """本 view 的高度上限（= 文档滚动容器 body 的 max-height 上限）。
-
-        ⚠️ **单一真相**：`clamp_surface_height`（widget 落地高度）与
-        `sync_body_max_height`（文档滚动容器上限）必须取同一个值。若两者不等，
-        超出 widget 的那一段内容既不在视口内、也没有任何滚动手径 ——
-        html{overflow:hidden} 关闭了文档级滚动，body 只有在「内容高 > 自身
-        max-height」时才是滚动容器。这正是 2026-10-11「文本内容超出可视区域
-        造成文本遮挡」的根因（面积上限引入后 widget 变小、body 上限没跟着变小）。
-        """
+        """消息卡片使用 Qt 的逻辑尺寸范围，独立查看页使用单帧预算。"""
+        if self.__dict__.get("_full_card_height"):
+            return _QWIDGETSIZE_MAX
         max_h = getattr(self, "MAX_HEIGHT", CodeWebViewer.MAX_HEIGHT)
         return int(min(max_h, self._surface_area_height_cap(self.width() or self.MAX_WIDTH)))
 
@@ -1888,7 +1938,7 @@ class CodeWebViewer(QWebEngineView):
                 except (RuntimeError, AttributeError, TypeError):
                     # 已析构/取不到 dpr：打点失败绝不能影响高度钳制
                     pass
-        return max(40, min(h, cap))
+        return max(1 if self._is_js_ready else 40, min(h, cap))
 
     def sync_body_max_height(self, force: bool = False) -> int:
         """把「文档滚动容器上限」同步给页面（幂等，仅变化时下发）。
@@ -1910,42 +1960,27 @@ class CodeWebViewer(QWebEngineView):
         try:
             page = self.page()
             if page is not None:
-                page.runJavaScript(f"window._dfxSetBodyMaxH && window._dfxSetBodyMaxH({cap});")
+                mode = ", true" if self.__dict__.get("_full_card_height") else ""
+                page.runJavaScript(f"window._dfxSetBodyMaxH && window._dfxSetBodyMaxH({cap}{mode});")
         except (RuntimeError, AttributeError):
             pass
         return cap
 
-    def setFixedSize(self, *args, **kwargs):
-        """限制最大尺寸，防止 GPU 内存溢出（单边上限 + 物理面积上限）"""
-        # 计算安全尺寸
-        w = args[0] if len(args) > 0 else kwargs.get("width", self.MAX_WIDTH)
-        h = args[1] if len(args) > 1 else kwargs.get("height", self.MAX_HEIGHT)
+    def _bounded_size(self, width, height):
+        if isinstance(width, QSize):
+            width, height = width.width(), width.height()
+        safe_w = min(width, self.MAX_WIDTH)
+        cap = self.body_max_height_cap() if self._full_card_height else self._surface_area_height_cap(safe_w)
+        return QSize(safe_w, min(height, cap))
 
-        # 限制最大尺寸
-        safe_w = min(w, self.MAX_WIDTH) if isinstance(w, int) else w
-        if isinstance(safe_w, int) and isinstance(h, int):
-            safe_h = min(h, self.MAX_HEIGHT, self._surface_area_height_cap(safe_w))
-        else:
-            safe_h = min(h, self.MAX_HEIGHT) if isinstance(h, int) else h
+    def setFixedSize(self, width, height=None):
+        super().setFixedSize(self._bounded_size(width, height))
 
-        super().setFixedSize(safe_w, safe_h)
-
-    def resize(self, *args, **kwargs):
-        """限制 resize 尺寸，防止过大导致 GPU 内存溢出（单边上限 + 物理面积上限）"""
-        w = args[0] if len(args) > 0 else kwargs.get("width", self.MAX_WIDTH)
-        h = args[1] if len(args) > 1 else kwargs.get("height", self.MAX_HEIGHT)
-
-        # 限制最大尺寸
-        safe_w = min(w, self.MAX_WIDTH) if isinstance(w, int) else w
-        if isinstance(safe_w, int) and isinstance(h, int):
-            safe_h = min(h, self.MAX_HEIGHT, self._surface_area_height_cap(safe_w))
-        else:
-            safe_h = min(h, self.MAX_HEIGHT) if isinstance(h, int) else h
-
-        super().resize(safe_w, safe_h)
+    def resize(self, width, height=None):
+        super().resize(self._bounded_size(width, height))
 
     def setFixedHeight(self, height):
-        """限制最大高度，防止 GPU 内存溢出（面积上限按当前宽度换算）"""
+        """应用当前布局模式允许的逻辑高度。"""
         safe_h = self.clamp_surface_height(height)
         super().setFixedHeight(safe_h)
 
@@ -1958,25 +1993,60 @@ class CodeWebViewer(QWebEngineView):
         """注册到全局单例事件过滤器（注册表方式，不再每 viewer 安装一个过滤器）"""
         _dialog_event_filter.register(self)
 
-    def ensure_transparent_composition(self) -> None:
-        """池化复用跨顶层 reparent 后重申透明合成属性。
+    def page(self):
+        return self._page
 
-        Windows 上 QWebEngineView 是原生 HWND 子窗口；池化 release/acquire 各做
-        一次跨顶层窗口的 setParent（卡片 → WA_DontShowOnScreen 隐藏宿主 → 新卡
-        片），原生窗口迁移后 Chromium 合成面的透明属性**偶发**丢失 → page 回退
-        默认白底，此后 setHtml 不再恢复（白底固化：气泡是 Qt 自绘不受影响，
-        仅 HTML 内容区变白）。
+    def ensure_transparent_composition(self):
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
 
-        两条 reparent 路径后各重申一次；backgroundColor 在下一次加载生效，
-        复用后首次渲染（setHtml）天然满足时序。幂等，代价两条属性写入。
-        """
-        try:
-            self.setAttribute(Qt.WA_TranslucentBackground, True)
-            page = self.page()
-            if page is not None:
-                page.setBackgroundColor(Qt.transparent)
-        except RuntimeError:
-            pass
+    def zoomFactor(self):
+        return self._zoom
+
+    def setZoomFactor(self, factor):
+        zoom = min(8.0, max(0.4, factor))
+        if self._document_loaded:
+            self.zoomPage(zoom / self._zoom)
+        self._zoom = zoom
+
+    def _restore_zoom(self, ok):
+        self._document_loaded = ok
+        if ok and self._zoom != 1:
+            self.zoomPage(self._zoom)
+
+    def _renderer_failed(self, reason):
+        if self._page is not None:
+            logger.warning(f"[聊天网页] {reason}")
+            self._page._on_render_process_terminated(self._process.exitStatus(), self._process.exitCode())
+
+    def _receive_document_message(self, text):
+        if not self._console_prefix or not text.startswith(self._console_prefix) or self._page is None:
+            return
+        message = text[len(self._console_prefix):]
+        if message.startswith("selection:"):
+            self._page._selected_text = message[len("selection:"):]
+        else:
+            self._page.javaScriptConsoleMessage(0, message, 0, self._url)
+
+    def setHtml(self, html, baseUrl=QUrl()):
+        self._console_prefix = secrets.token_hex(24) + ":"
+        self._page._selected_text = ""
+        # 只给顶层骨架打上本次导航的标记。沙箱 iframe 的 console 仍是独立对象。
+        bootstrap = (
+            "<script>(()=>{const emit=console.log.bind(console), prefix='" + self._console_prefix + "';"
+            "console.log=(...args)=>{if(typeof args[0]==='string' && args[0].startsWith('pywebview_'))"
+            " emit(prefix+args[0]); else emit(...args);};"
+            "document.addEventListener('selectionchange',()=>emit(prefix+'selection:'+String(getSelection())));"
+            "})();</script>"
+        )
+        if not baseUrl.isEmpty():
+            bootstrap = '<base href="' + escape(baseUrl.toString(QUrl.FullyEncoded), quote=True) + '">' + bootstrap
+        self._document_loaded = False
+        if html:
+            head = re.search(r"<head\b[^>]*>", html, re.IGNORECASE)
+            prefix = re.match(r"\s*(?:<!doctype\s+html[^>]*>\s*)?(?:<html\b[^>]*>\s*)?", html, re.IGNORECASE)
+            pos = head.end() if head else prefix.end()
+            html = html[:pos] + (bootstrap if head else "<head>" + bootstrap + "</head>") + html[pos:]
+        super().setHtml(html)
 
     def reset_for_reuse(self):
         """归还 ``WebViewPool`` 前的重置：**保留骨架**，只清空内容与卡片状态。
@@ -1997,6 +2067,9 @@ class CodeWebViewer(QWebEngineView):
         保留，池中 viewer 的 PID 要交给 B4 强回收护栏做「在用」判定，
         清零会让该进程被误杀。
         """
+        self._band_pending = None
+        self._band_input.clear()
+        self._paint_y = 0
         self._cancel_pending_export()
         self._tool_body_pending = {}
         try:
@@ -2057,6 +2130,10 @@ class CodeWebViewer(QWebEngineView):
         self._webgl_ctx_lost_count = 0
         RenderCrashQueue.get_instance().discard(self)
         self._document_height = 0
+        self.__dict__.pop("_last_reported_target", None)
+        self.__dict__.pop("_confirmed_toggle_height", None)
+        self._empty_report_blocked_until = 0.0
+        self._empty_report_streak = (None, 0)
         self._body_client_height = 0
         self._body_scroll_top = 0
         self._body_geom_valid = False
@@ -2238,7 +2315,7 @@ class CodeWebViewer(QWebEngineView):
         # 上报直接吞掉（不发 contentHeightChanged），风暴接断；期内高度变化
         # （真实内容到达）立即解禁，静默损失仅限「确实还在报同值」的时段。
         _now = time.monotonic()
-        if _now < getattr(self, "_empty_report_blocked_until", 0.0):
+        if not group_motion and _now < getattr(self, "_empty_report_blocked_until", 0.0):
             if h == getattr(self, "_empty_report_blocked_value", None):
                 return
             # 高度变化 = 真实内容到达，立即解禁（连报计数一并清零）
@@ -2247,7 +2324,7 @@ class CodeWebViewer(QWebEngineView):
         else:
             last_h, streak = getattr(self, "_empty_report_streak", (None, 0))
             streak = streak + 1 if last_h == h else 1
-            if h < 40 and streak >= 3:
+            if not group_motion and h < 40 and streak >= 3:
                 self._empty_report_blocked_until = _now + 5.0
                 self._empty_report_blocked_value = h
                 self._empty_report_streak = (h, 0)
@@ -2271,13 +2348,19 @@ class CodeWebViewer(QWebEngineView):
                     f"[dock-blank] viewer 虚高 {vh_now - h}px (viewer={vh_now} scrollHeight={h} "
                     f"pending_shrink={getattr(self, '_pending_shrink_height', None)}) → 折叠框下空白"
                 )
-        final_h = h + 2
+        cap = self.__dict__.get("_body_max_h_applied") or self.MAX_HEIGHT
+        final_h = min(h + 2, cap)
+        previous = self.__dict__.get("_last_reported_target")
+        self._last_reported_target = final_h
+        if previous != final_h:
+            self.__dict__.pop("_confirmed_toggle_height", None)
         if group_motion:
+            self._confirmed_toggle_height = final_h
             self.groupHeightChanged.emit(final_h)
-        elif abs(self.height() - final_h) > 2 or (
+        elif previous != final_h or abs(vh_now - final_h) > 2 or (
             (page := self.__dict__.get("_page")) is not None and page.__dict__.get("_history_cover") is not None
         ):
-            # 正文恰与估高相同也要通知卡片解除固定高度。
+            # 正文恢复到当前控件高度时也要撤销先前的收缩，历史卡片还需解除占位。
             self.contentHeightChanged.emit(final_h)
 
     def _rdiag_hit(self, key: str) -> None:
@@ -2704,6 +2787,12 @@ class CodeWebViewer(QWebEngineView):
         max_scroll = max(0, self._document_height - self._body_client_height)
         return self._body_scroll_top, max_scroll
 
+    def remeasure_pinned_layout(self):
+        """占位高度由外层卡片保存，正文等高回报也需要提交一次。"""
+        self.__dict__.pop("_last_reported_target", None)
+        if self._is_js_ready:
+            self.update_height()
+
     def update_height(self):
         """主动触发一次高度/几何上报（供外部宽度同步后驱动）。
 
@@ -2745,28 +2834,11 @@ class CodeWebViewer(QWebEngineView):
             pass
 
     def _freeze_page_if_hidden(self) -> None:
-        """到点仍不可见则冻结页面（幂等；异常静默，绝不阻断渲染）。"""
-        try:
-            if self.isVisible() or getattr(self, "_streaming", False):
-                return
-            page = self.page()
-            if page is None:
-                return
-            if page.lifecycleState() == QWebEnginePage.LifecycleState.Active:
-                page.setLifecycleState(QWebEnginePage.LifecycleState.Frozen)
-        except Exception:
-            pass
+        if not self.isVisible() and not getattr(self, "_streaming", False):
+            self.setFramesPaused(True)
 
     def _thaw_page_if_frozen(self) -> None:
-        """恢复 Active（须在任何 setHtml / runJavaScript 之前调用）。"""
-        try:
-            page = self.page()
-            if page is None:
-                return
-            if page.lifecycleState() != QWebEnginePage.LifecycleState.Active:
-                page.setLifecycleState(QWebEnginePage.LifecycleState.Active)
-        except Exception:
-            pass
+        self.setFramesPaused(False)
 
     def showEvent(self, event):
         """[V1] 可见性恢复：隐藏 tab 期间被门控的渲染请求在此补渲。
@@ -2903,6 +2975,9 @@ class CodeWebViewer(QWebEngineView):
         self.page().runJavaScript(f"document.body.classList.toggle('welcome-history-open', {str(opened).lower()});")
 
     def _on_js_ready(self):
+        self._band_input = []
+        self._band_pending = None
+        self._paint_y = 0
         self._is_js_ready = True
         if self._light_skeleton:
             self._sync_welcome_history_panel()
@@ -3189,10 +3264,16 @@ class CodeWebViewer(QWebEngineView):
         mono_font = "Consolas, Menlo, monospace"
         # 代码块工具栏 / 思考图标：mask 图统一内联为 data URI（qrc: 会被
         # WebEngine 的 CORS 策略拦掉，图标整片不绘制，见 _code_icon_mask_uri）
-        _ci_mask_save = _code_icon_mask_css("导入.svg")
-        _ci_mask_copy = _code_icon_mask_css("复制.svg")
-        _ci_mask_max = _code_icon_mask_css("最大化.svg")
-        _ci_mask_think = _code_icon_mask_css("思考过程.svg")
+        icon_files = {"save": "导入.svg", "copy": "复制.svg", "max": "最大化.svg", "think": "思考过程.svg"}
+        def icon_variables(color):
+            declarations = []
+            for key, filename in icon_files.items():
+                uri = _code_icon_mask_uri(filename)
+                if uri:
+                    svg = base64.b64decode(uri.partition(",")[2]).replace(b"#ffffff", color.encode())
+                    data = base64.b64encode(svg).decode("ascii")
+                    declarations.append(f'--dfx-icon-{key}: url("data:image/svg+xml;base64,{data}");')
+            return " ".join(declarations)
 
         html = f"""
         <!DOCTYPE html>
@@ -3284,14 +3365,8 @@ class CodeWebViewer(QWebEngineView):
                     /* 右侧 8px = 14px 视觉边距 - 6px 常驻滚动轨道：轨道占位使
                        内容右视觉边距比左侧多 6px，扣减后左右对称 */
                     padding: 6px 8px 0 14px;
-                    /* ⚠️ 长内容回退卡内滚动是**预期行为**：MAX_HEIGHT=3000px
-                       （见类常量注释），超过即出现内滚条；wheelEvent 的内外
-                       转发逻辑（含 delegate eventFilter 抢断）保证体感可用。
-                       [MEM-2] 上限改走 CSS 变量，由 Python 下发 **widget 的高度上限**
-                       （随 dpr / 卡片宽度收缩的面积上限，见 MAX_SURFACE_MPX）：
-                       两者必须同值，否则被 widget 裁掉的那段既不可见也不可滚
-                       （2026-10-11「文本内容超出可视区域造成文本遮挡」根因）。
-                       变量未下发时走静态 fallback（= 改动前行为）。 */
+                    /* 上限包含内边距，使滚到底时正文尾部仍在 Qt 视口内。 */
+                    box-sizing: border-box;
                     max-height: var(--dfx-body-max-h, {self.MAX_HEIGHT}px);
                     /* 🛡️ 稳定性修复：滚动条轨道常驻，内容可用宽度恒定。
                        overflow-y:auto 时滚动条出现/消失会使内容宽度 ±6px 波动 →
@@ -3301,6 +3376,19 @@ class CodeWebViewer(QWebEngineView):
                     overflow-y: scroll;
                     overflow-x: hidden;
                     overflow-anchor: auto;
+                }}
+                html.dfx-full-card body {{
+                    max-height: none;
+                    overflow: hidden;
+                    position: relative;
+                    top: var(--dfx-page-top, 0px);
+                    padding-right: 14px;
+                }}
+                html.dfx-full-card :is(.think-content,.result-content,.dfx-group-body[data-live]),
+                html.dfx-full-card .table-scroll-wrapper td,
+                html.dfx-full-card #tool-section:not([data-collapsed="true"]) #tool-content {{
+                    max-height: none;
+                    overflow-y: hidden;
                 }}
                 body.welcome-page {{
                     box-sizing: border-box;
@@ -3391,8 +3479,8 @@ class CodeWebViewer(QWebEngineView):
                 strong {{ color: var(--text) !important; font-weight: 600; }}
                 em {{ color: var(--text-secondary) !important; font-style: italic; }}
                 code:not(.code-content *):not(pre code) {{ 
-                    background: var(--accent-glow) !important; 
-                    color: var(--accent-text) !important;
+                    background: var(--panel-soft) !important;
+                    color: var(--text) !important;
                     padding: 2px 6px; 
                     border-radius: var(--r-sm); 
                     font-family: var(--dfx-font-mono, {mono_font});
@@ -3464,14 +3552,7 @@ class CodeWebViewer(QWebEngineView):
                     width: {scale_icon_size(14)}px;
                     height: {scale_icon_size(14)}px;
                     margin-top: {-scale_icon_size(14) // 2}px;
-                    background-color: var(--text-muted, #8b949e);
-                    {_ci_mask_think}
-                    -webkit-mask-repeat: no-repeat;
-                    -webkit-mask-position: center;
-                    -webkit-mask-size: contain;
-                    mask-repeat: no-repeat;
-                    mask-position: center;
-                    mask-size: contain;
+                    background: var(--dfx-icon-think) center / contain no-repeat;
                     pointer-events: none;
                 }}
                 /* v2 前缀切片产物：已闭合段落的 markdown 正式渲染结果。
@@ -3994,36 +4075,20 @@ class CodeWebViewer(QWebEngineView):
                    span class，颜色全由独立的 #hl-css 样式块决定（在本块之后）。
                    主题切换只替换那段 CSS，无需重跑 markdown + 高亮。 */
 
-                /* 主题图标：单色 SVG 走 mask，颜色取 CSS 变量。
-                   一份 HTML 在深浅主题下通用，切主题无需重渲（原先按
-                   qrc:/icons vs qrc:/icons_light 前缀固化在 <img src> 里）。
-                   mask 图必须内联为 data URI：WebEngine 对 qrc: 做 CORS 拦截，
-                   直接 url("qrc:/...") 取不到图 → 遮罩全透明，图标整个不可见。 */
+                :root {{ {icon_variables("#596779")} }}
+                :root.chart-dark {{ {icon_variables("#aebaca")} }}
                 .ci {{
                     display: inline-block;
                     width: 22px;
                     height: 22px;
-                    background-color: var(--text-muted, #8b949e);
-                    -webkit-mask-repeat: no-repeat;
-                    -webkit-mask-position: center;
-                    -webkit-mask-size: contain;
-                    mask-repeat: no-repeat;
-                    mask-position: center;
-                    mask-size: contain;
+                    background: transparent center / contain no-repeat;
                     pointer-events: none;
                 }}
-                .ci-save {{
-                    {_ci_mask_save}
-                }}
-                .ci-copy {{
-                    {_ci_mask_copy}
-                }}
-                .ci-max {{
-                    {_ci_mask_max}
-                }}
+                .ci-save {{ background-image: var(--dfx-icon-save); }}
+                .ci-copy {{ background-image: var(--dfx-icon-copy); }}
+                .ci-max {{ background-image: var(--dfx-icon-max); }}
                 .ci-think {{
-                    {_ci_mask_think}
-                    background-color: var(--text-muted, #8b949e);
+                    background-image: var(--dfx-icon-think);
                     vertical-align: middle;
                 }}
 
@@ -4156,24 +4221,9 @@ class CodeWebViewer(QWebEngineView):
                     color: var(--text-secondary);
                     font-weight: 600;
                 }}
-                @keyframes think-tip-sweep {{
-                    0% {{ background-position: 200% 0; }}
-                    100% {{ background-position: -200% 0; }}
-                }}
-                /* 工具运行卡片的参数预览 — 流式态脉冲渐变色动画 */
+                /* 运行状态由同行转圈图标提示，参数文字保持可读。 */
                 .tool-streaming-block[data-streaming="true"] .tool-streaming-preview {{
-                    background: linear-gradient(
-                        90deg,
-                        var(--text-secondary) 0%,
-                        var(--accent) 45%,
-                        var(--accent-warm) 55%,
-                        var(--text-secondary) 100%
-                    );
-                    background-size: 200% 100%;
-                    background-clip: text;
-                    -webkit-background-clip: text;
-                    -webkit-text-fill-color: transparent;
-                    animation: think-tip-sweep 2.5s ease-in-out infinite;
+                    color: var(--text-secondary);
                 }}
                 .think-content {{
                     /* 右 4px = 10px - 6px 滚动轨道：轨道常驻后内容宽度稳定，右侧视觉边距与左对称 */
@@ -4246,8 +4296,11 @@ class CodeWebViewer(QWebEngineView):
                     vertical-align: middle;
                     margin-right: 2px;
                 }}
-                .think-snake-arc {{
-                    transform-origin: 12px 12px;
+                /* 旋转 HTML 布局中的 SVG 整体，Servo 可以复用已光栅化的圆弧。 */
+                .dfx-ring-turn {{ display: inline-flex; animation: dfx-ring-turn 1.5s linear infinite; }}
+                @keyframes dfx-ring-turn {{ to {{ transform: rotate(360deg); }} }}
+                @media (prefers-reduced-motion: reduce) {{
+                    .dfx-ring-turn {{ animation: none; }}
                 }}
 
                 /* 工具流式调用块 — 金色圆环动画背景 */
@@ -4792,6 +4845,7 @@ class CodeWebViewer(QWebEngineView):
                     opacity: 1;
                     z-index: 100;
                 }}
+                :root:not(.chart-dark) .chart-toolbar button img {{ filter: invert(1); }}
                 .chart-toolbar button img {{
                     width: 16px;
                     height: 16px;
@@ -4815,6 +4869,8 @@ class CodeWebViewer(QWebEngineView):
                     max-width: 100%;
                     height: auto;
                 }}
+                .mermaid-block.mermaid-outlined > svg {{ display: none; }}
+                .mermaid-preview {{ height: auto; vertical-align: middle; }}
                 .mermaid-block.mermaid-pending {{
                     min-height: 42px;
                     color: var(--text-muted, #8b949e);
@@ -5264,8 +5320,7 @@ class CodeWebViewer(QWebEngineView):
                         body.style.height = expand ? 'auto' : '0px';
                         body.style.opacity = expand ? '1' : '0';
                         _collapsibleHeightReporting = false;
-                        if (block.closest('.dfx-group-body')) _groupHeightSync = true;
-                        reportHeight();
+                        reportHeight(true);
                         return;
                     }}
 
@@ -5296,7 +5351,7 @@ class CodeWebViewer(QWebEngineView):
                         body.style.height = expand ? 'auto' : '0px';
                         body.style.opacity = expand ? '1' : '0';
                         body.style.overflow = expand ? '' : 'hidden';
-                        reportHeight();
+                        reportHeight(true);
                         _collapsibleHeightReporting = false;
                         return;
                     }}
@@ -5340,8 +5395,8 @@ class CodeWebViewer(QWebEngineView):
                             // 折叠后保持 overflow hidden，防止内容溢出导致文档高度波动
                             if (!expand) body.style.overflow = 'hidden';
                             else body.style.overflow = '';
-                            // 强制重排确保布局已稳定，然后立即报告最终高度
-                            reportHeight();
+                            // 折叠已落位，外层卡片同步采用实测高度。
+                            reportHeight(true);
                             // ⚠️ 最后释放高度报告抑制，避免 ResizeObserver 在布局计算期间
                             // 被 overflow 等属性变化触发二次报告（50ms 后 viewer 再跳一次）
                             _collapsibleHeightReporting = false;
@@ -5450,14 +5505,14 @@ class CodeWebViewer(QWebEngineView):
                 var _tsTransitionToken = 0;
                 // 过渡期间中间高度上报的节拍句柄（见 _beginToolSectionTransition）
                 var _tsTransitionMidTimer = 0;
-                function _finishToolSectionTransition() {{
+                function _finishToolSectionTransition(userToggle) {{
                     if (_tsTransitionDone) return;
                     _tsTransitionDone = true;
                     if (_tsTransitionMidTimer) {{ clearInterval(_tsTransitionMidTimer); _tsTransitionMidTimer = 0; }}
-                    reportHeight();          // 终值直报（不经 debounced，且此时抑制已可释放）
+                    reportHeight(userToggle); // 终值直报（不经 debounced，且此时抑制已可释放）
                     _collapsibleHeightReporting = false;
                 }}
-                function _beginToolSectionTransition() {{
+                function _beginToolSectionTransition(userToggle) {{
                     _collapsibleHeightReporting = true;   // 抑制 ResizeObserver + reportHeightDebounced
                     _tsTransitionDone = false;
                     var token = ++_tsTransitionToken;     // 轮次令牌：连续切换时旧 timer 失效
@@ -5473,21 +5528,21 @@ class CodeWebViewer(QWebEngineView):
                             _tsTransitionMidTimer = 0;
                             return;
                         }}
-                        reportHeight();
+                        reportHeight(userToggle);
                     }}, {TOOL_SECTION_REPORT_MS});
                     var _onTsEnd = function(ev) {{
                         // 只认 max-height 过渡结束（同元素 opacity 过渡会额外触发一次）
                         if (ev && ev.propertyName && ev.propertyName !== 'max-height') return;
                         if (token !== _tsTransitionToken) return;
                         if (_tcEl) _tcEl.removeEventListener('transitionend', _onTsEnd);
-                        _finishToolSectionTransition();
+                        _finishToolSectionTransition(userToggle);
                     }};
                     if (_tcEl) _tcEl.addEventListener('transitionend', _onTsEnd);
                     // 兜底：display:none 等场景 transitionend 不触发
                     setTimeout(function() {{
                         if (token !== _tsTransitionToken) return;
                         if (_tcEl) _tcEl.removeEventListener('transitionend', _onTsEnd);
-                        _finishToolSectionTransition();
+                        _finishToolSectionTransition(userToggle);
                     }}, 260);
                 }}
 
@@ -5617,7 +5672,8 @@ class CodeWebViewer(QWebEngineView):
                                 // 内容来自 LLM，不可信：strict 会 sanitize 标签、禁用交互
                                 securityLevel: 'strict',
                                 theme: 'base',
-                                themeVariables: window._MMD_THEME_VARS
+                                flowchart: {{htmlLabels: false}},
+                                themeVariables: Object.assign({{fontFamily: '"Microsoft YaHei","微软雅黑","PingFang SC","Noto Sans CJK SC",sans-serif'}}, window._MMD_THEME_VARS)
                             }});
                         }}
                     }} catch (e) {{
@@ -5639,7 +5695,10 @@ class CodeWebViewer(QWebEngineView):
                         for (var qi = 0; qi < q.length; qi++) {{ q[qi](); }}
                     }}
                     _mmdLoadScript(_MMD_POLYFILL, function () {{
-                        _mmdLoadScript(_MMD_LIB, function () {{ window._mmdApplyTheme(); settle(); }}, settle);
+                        const loadMermaid = () => _mmdLoadScript(_MMD_LIB, function () {{ window._mmdApplyTheme(); settle(); }}, settle);
+                        if (_MMD_POLYFILL && !document.createElementNS('http://www.w3.org/2000/svg','text').getBBox)
+                            _mmdLoadScript(new URL('mermaid-svg-metrics.js', _MMD_POLYFILL).href, loadMermaid, settle);
+                        else loadMermaid();
                     }}, settle);
                 }}
 
@@ -5660,6 +5719,24 @@ class CodeWebViewer(QWebEngineView):
 
                 // roots：差量路径传入新增节点区间，只渲染新增的图（见 _scopeQuery 说明）。
                 // 省略时退化为全文档扫描，供全量 updateContent 路径使用。
+                let _mermaidPreviewId = 0;
+                window._showMermaidOutline = function(token, data) {{
+                    const el = document.querySelector('.mermaid-block[data-preview-id="' + token + '"]');
+                    const svg = el?.querySelector('svg');
+                    if (!svg) return;
+                    const image = document.createElement('img');
+                    image.className = 'mermaid-preview';
+                    image.alt = Array.from(svg.querySelectorAll('text'), t => t.textContent).filter(Boolean).join('，');
+                    image.style.width = '100%';
+                    image.style.maxWidth = svg.style.maxWidth || '100%';
+                    image.onload = function() {{
+                        if (!el.isConnected || el.querySelector('svg') !== svg) return;
+                        el.insertBefore(image, svg);
+                        el.classList.add('mermaid-outlined');
+                        reportHeightDebounced();
+                    }};
+                    image.src = 'data:image/svg+xml;base64,' + data;
+                }};
                 function renderMermaidBlocks(roots) {{
                     var blocks = window._scopeQuery(roots, '.mermaid-block[data-mermaid-src]');
                     if (!blocks.length) return;
@@ -5692,6 +5769,10 @@ class CodeWebViewer(QWebEngineView):
                                     var wasAtBottom = _dfxNearBottom(document.body);
                                     el.classList.remove('mermaid-pending');
                                     el.innerHTML = svg;
+                                    const previewId = String(++_mermaidPreviewId);
+                                    el.dataset.previewId = previewId;
+                                    console.log('pywebview_action:outline_mermaid:' + previewId + ':' +
+                                        _b64EncodeUtf8(new XMLSerializer().serializeToString(el.querySelector('svg'))));
                                     window._chartKeyOf(el); // 清空载荷前保留身份，供后续块级替换复用
                                     el.setAttribute('data-mermaid-src', '');   // 渲染完释放 b64
                                     if (window._attachChartToolbar) window._attachChartToolbar(el, 'mermaid');
@@ -7266,7 +7347,7 @@ class CodeWebViewer(QWebEngineView):
                     setTimeout(() => reportHeightDebounced(), 30);
                 }}
                 {_CONTENT_AUTOSCROLL_JS}
-                function reportHeight() {{
+                function reportHeight(explicitToggle) {{
                     // 用 body.scrollHeight 获取完整内容高度。
                     // getBoundingClientRect 在 html{{overflow:hidden}} 下
                     // 返回视口高度而非内容高度，导致卡片无法完全展开。
@@ -7337,10 +7418,10 @@ class CodeWebViewer(QWebEngineView):
                         );
                         for (var _ti = 0; _ti < _tcs.length; _ti++) {{
                             var _te = _tcs[_ti];
-                            if (_te.scrollHeight - _te.clientHeight > 1) _ins = 1;
+                            if (_te.scrollHeight - _te.clientHeight > 1) {{ _ins = 1; break; }}
                         }}
                     }} catch (_e4) {{}}
-                    var prefix = _groupHeightSync ? 'pywebview_group_height:' : 'pywebview_height:';
+                    var prefix = (explicitToggle === true || _groupHeightSync) ? 'pywebview_group_height:' : 'pywebview_height:';
                     if (_groupHeightSync && !document.querySelector('[data-group-motion]')) _groupHeightSync = false;
                     console.log(prefix + h + '|' + (_b.scrollTop|0) + '|' + (_b.clientHeight|0) + '|' + (_rd ? '1' : '0') + '|' + _cl + '|' + _ins);
                 }}
@@ -7730,11 +7811,12 @@ class CodeWebViewer(QWebEngineView):
                     );
                     toolSection.setAttribute('data-heavy', heavySection ? 'true' : 'false');
                     // 过渡期间抑制中间态高度报告，结束后终值单报（替代旧 transitionend+setTimeout 双报告）
-                    _beginToolSectionTransition();
+                    if (!heavySection) _beginToolSectionTransition(true);
                     toolSection.setAttribute('data-collapsed', collapsed ? 'false' : 'true');
                     sep.setAttribute('aria-expanded', collapsed ? 'true' : 'false');
                     // 展开工具区：区内懒注入块的 body 内容此刻才需要构造
                     if (collapsed) window._requestLazyToolBodiesIn(document.getElementById('tool-content'));
+                    if (heavySection) reportHeight(true);
                     try {{ sessionStorage.setItem('_toolSectionCollapsed', collapsed ? '0' : '1'); }} catch(_err) {{}}
                 }}
                 // SVG 图形节点也要能挂 .context-tag：<g class="context-tag"
@@ -7884,9 +7966,11 @@ class CodeWebViewer(QWebEngineView):
                     }}
                     const link = e.target.closest('a');
                     if (link) {{
-                        // file:// 链接：交给 QWebEnginePage.acceptNavigationRequest 处理（系统打开）
+                        // 本地文件链接只响应用户点击。
                         if (link.href && link.href.startsWith('file://')) {{
-                            return;  // 不拦截，触发默认 navigation
+                            e.preventDefault();
+                            if (e.isTrusted) console.log('pywebview_action:open_url:' + link.href);
+                            return;
                         }}
                         console.log('pywebview_action:link_found:' + link.href);
                     }}
@@ -7974,7 +8058,8 @@ class CodeWebViewer(QWebEngineView):
                     if (typeof window._refreshWidgetVars === 'function') window._refreshWidgetVars();
                     // icon 目录与按钮底色同源（_CHART_IS_DARK），避免主题切换时
                     // prefix 缓存滞后致白底白 icon
-                    window._ICON_BASE = isDark ? 'qrc:/icons' : 'qrc:/icons_light';
+                    document.documentElement.classList.toggle('chart-dark', !!isDark);
+                    document.querySelectorAll('.svg-widget-host > svg').forEach(_resolveWidgetSvg);
                 }};
                 window._applyChartTheme({str(not _is_light).lower()});
                 function _b64EncodeUtf8(str) {{
@@ -7988,6 +8073,7 @@ class CodeWebViewer(QWebEngineView):
                     if (!b64 || b64.length > 8 * 1024 * 1024) {{ console.error('[chart] png too large or empty'); return; }}
                     console.log('pywebview_action:save_chart_png:' + _b64EncodeUtf8('chart') + ':' + b64);
                 }}
+                {CHART_SVG_SCRIPT}
                 function _svgIntrinsicSize(svg) {{
                     // mermaid 输出 svg 带 width="100%"：parseFloat 会得 100 导致导出窄条，必须排除百分比、viewBox 优先
                     var vb = svg.viewBox && svg.viewBox.baseVal;
@@ -7996,23 +8082,8 @@ class CodeWebViewer(QWebEngineView):
                     var h = (vb && vb.height) || num(svg.getAttribute('height')) || 600;
                     return [w, h];
                 }}
-                function _exportMermaidSvgPng(svg, scale) {{
-                    if (!svg) return;
-                    var serialized = new XMLSerializer().serializeToString(svg);
-                    var wh = _svgIntrinsicSize(svg);
-                    var w = wh[0], h = wh[1];
-                    var img = new Image();
-                    img.onload = function () {{
-                        var canvas = document.createElement('canvas');
-                        canvas.width = Math.round(w * scale);
-                        canvas.height = Math.round(h * scale);
-                        var ctx = canvas.getContext('2d');
-                        ctx.fillStyle = _CHART_BG;
-                        ctx.fillRect(0, 0, canvas.width, canvas.height);
-                        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-                        _emitChartPng(canvas.toDataURL('image/png'));
-                    }};
-                    img.src = 'data:image/svg+xml;base64,' + _b64EncodeUtf8(serialized);
+                function _exportMermaidSvgPng(svg) {{
+                    if (svg) console.log('pywebview_action:export_mermaid:' + _b64EncodeUtf8(new XMLSerializer().serializeToString(svg)));
                 }}
                 window._attachChartToolbar = function (el, type) {{
                     if (!el || el._toolbarAttached) return;
@@ -8023,10 +8094,10 @@ class CodeWebViewer(QWebEngineView):
                     bar.className = 'chart-toolbar';
                     var btnExpand = document.createElement('button');
                     btnExpand.setAttribute('data-tooltip', '放大查看');
-                    btnExpand.innerHTML = '<img src="' + _ICON_BASE + '/最大化.svg" />';
+                    btnExpand.innerHTML = '<img src="{_code_icon_mask_uri("最大化.svg")}" />';
                     var btnExport = document.createElement('button');
                     btnExport.setAttribute('data-tooltip', (type === 'svg' || type === 'html') ? '保存源文件' : '导出 PNG（3x）');
-                    btnExport.innerHTML = '<img src="' + _ICON_BASE + '/导入.svg" />';
+                    btnExport.innerHTML = '<img src="{_code_icon_mask_uri("导入.svg")}" />';
                     bar.appendChild(btnExpand);
                     bar.appendChild(btnExport);
                     el.appendChild(bar);
@@ -8039,11 +8110,11 @@ class CodeWebViewer(QWebEngineView):
                             }} else if (type === 'mermaid') {{
                                 var svg = el.querySelector('svg');
                                 if (!svg) return;
-                                console.log('pywebview_action:chart_expand:mermaid:' + _b64EncodeUtf8(svg.outerHTML));
+                                console.log('pywebview_action:chart_expand:mermaid:' + _b64EncodeUtf8(new XMLSerializer().serializeToString(svg)));
                             }} else if (type === 'svg') {{
                                 var node = (el.tagName === 'svg' || el.tagName === 'SVG') ? el : el.querySelector('svg');
                                 if (!node) return;
-                                console.log('pywebview_action:chart_expand:svg:' + _b64EncodeUtf8(node.outerHTML));
+                                console.log('pywebview_action:chart_expand:svg:' + _b64EncodeUtf8(_standaloneChartSvg(node)));
                             }} else if (type === 'html') {{
                                 // html widget（```html fence 净化产物）：放大查看走
                                 // chart_viewer_card 的独立渲染页。
@@ -8067,7 +8138,7 @@ class CodeWebViewer(QWebEngineView):
                             }} else if (type === 'svg') {{
                                 var node = (el.tagName === 'svg' || el.tagName === 'SVG') ? el : el.querySelector('svg');
                                 if (!node) return;
-                                console.log('pywebview_action:save_widget_file:svg:' + _b64EncodeUtf8(node.outerHTML));
+                                console.log('pywebview_action:save_widget_file:svg:' + _b64EncodeUtf8(node._chartSource || node.outerHTML));
                             }} else if (type === 'html') {{
                                 // 导出源文件同样摘除工具栏，还原纯净净化产物
                                 var _bar = el.querySelector(':scope > .chart-toolbar');
@@ -8146,6 +8217,7 @@ class CodeWebViewer(QWebEngineView):
                         wrap.style.cssText = 'position:relative;margin:12px 0;';
                         el.parentNode.replaceChild(wrap, el);  // svg-only 容器整个替换，避免 div>wrap 双层嵌套
                         wrap.appendChild(svg);
+                        _resolveWidgetSvg(svg);
                         window._attachChartToolbar(wrap, 'svg');
                     }}
                 }};
@@ -8295,9 +8367,9 @@ class CodeWebViewer(QWebEngineView):
                 }}
                 function _widgetBuildDoc(srcHtml) {{
                     return '<!DOCTYPE html><html><head><meta charset="utf-8">'
-                        + '<meta http-equiv="Content-Security-Policy" content=' + _WIDGET_CSP_JS + '>'
-                        + '<style>' + _WIDGET_BASE_CSS_JS + '</style></head><body>'
-                        + '<script>' + _WIDGET_PRELUDE_JS + '</scr' + 'ipt>'
+                        + '<meta http-equiv="Content-Security-Policy" content="' + {_WIDGET_CSP_JS} + '">'
+                        + '<style>' + {_WIDGET_BASE_CSS_JS} + '</style></head><body>'
+                        + '<script>' + {_WIDGET_PRELUDE_JS} + '</scr' + 'ipt>'
                         + _widgetStripShell(srcHtml)
                         + '</body></html>';
                 }}
@@ -8316,8 +8388,8 @@ class CodeWebViewer(QWebEngineView):
                     f.setAttribute('frameborder', '0');
                     f.style.cssText = 'width:100%;height:120px;border:0;display:block;overflow:hidden;background:transparent;';
                     f.onload = function () {{ _widgetPushVars(f.contentWindow); }};
+                    f.srcdoc = _widgetBuildDoc(src);
                     node.appendChild(f);
-                    try {{ f.setAttribute('srcdoc', _widgetBuildDoc(src)); }} catch (e) {{}}
                 }}
                 window._initWidgets = function (roots) {{
                     // [T28] roots 为 null/undefined 时退化全文档（全量路径兼容）
@@ -8466,78 +8538,6 @@ class CodeWebViewer(QWebEngineView):
                     if (typeof reportHeightDebounced === 'function') reportHeightDebounced();
                 }});
                 // ======================================================
-
-                // ===== JS驱动的蛇形思考动画（替代CSS animation）=====
-                // 使用 requestAnimationFrame 持续更新 stroke-dashoffset，
-                // 即使 updateContent 重建DOM，新SVG元素在下一帧立即获得正确偏移，
-                // 不再因 CSS animation 重启而导致视觉跳跃。
-                let _snakeStartTime = null;
-                let _snakeRafId = null;
-                let _snakeArcs = [];  // 缓存的 arc 元素列表：帧内不再全文档查询
-                function _refreshSnakeArcs() {{
-                    _snakeArcs = [];
-                    const nodes = document.querySelectorAll('.think-snake-arc');
-                    for (let i = 0; i < nodes.length; i++) _snakeArcs.push(nodes[i]);
-                    return _snakeArcs.length;
-                }}
-                function _applySnakeStatic() {{
-                    // 减少动效：跳过运动过程，dashoffset 固定相位 0（保留转圈图标的状态反馈）
-                    for (let i = 0; i < _snakeArcs.length; i++) {{
-                        if (_snakeArcs[i].isConnected) _snakeArcs[i].setAttribute('stroke-dashoffset', '0');
-                    }}
-                }}
-                function _animateThinkSnake() {{
-                    // [PERF] 帧内只滤失联节点，不重新全文档查询——新增节点由
-                    // MutationObserver 驱动的 _ensureThinkSnake 重查缓存。
-                    if (_snakeArcs.some(el => !el.isConnected)) {{
-                        _snakeArcs = _snakeArcs.filter(el => el.isConnected);
-                    }}
-                    if (!_snakeArcs.length) {{
-                        // 蛇形图标已从 DOM 移除（思考结束 / 内容重建）：停掉 rAF。
-                        // 旧实现在此仍无条件 requestAnimationFrame，形成**永不停止**
-                        // 的 60fps 空转 + 每帧全表扫描，思考结束后白烧主线程。
-                        // 元素重新出现时由下方 MutationObserver 自动唤醒。
-                        _snakeRafId = null;
-                        _snakeStartTime = null;
-                        return;
-                    }}
-                    if (_snakeStartTime === null) _snakeStartTime = performance.now();
-                    const elapsed = performance.now() - _snakeStartTime;
-                    // 周期 1.5s，完整一圈对应 stroke-dashoffset: 0→-50.265（周长 2π×8 ≈ 50.265）
-                    for (let i = 0; i < _snakeArcs.length; i++) {{
-                        const el = _snakeArcs[i];
-                        let extraDelay = 0;
-                        if (el.classList.contains('think-snake-head')) extraDelay = 350;
-                        else if (el.classList.contains('think-snake-body')) extraDelay = 180;
-                        const phase = (elapsed + extraDelay) % 1500;
-                        const offset = -(phase / 1500) * 50.265;
-                        el.setAttribute('stroke-dashoffset', offset);
-                    }}
-                    _snakeRafId = requestAnimationFrame(_animateThinkSnake);
-                }}
-                function _ensureThinkSnake() {{
-                    // 幂等：rAF 已在跑时立即返回（成本 = 一次空判断）。
-                    // [PERF] arc 列表缓存在 _snakeArcs，本函数（MutationObserver
-                    // 驱动）负责重查；rAF 帧内只做失联过滤。
-                    // 减少动效：不启动 rAF，arc 置静态相位 0；已在跑的先停。
-                    const hasArc = _refreshSnakeArcs() > 0;
-                    if (!hasArc) return;
-                    try {{
-                        if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {{
-                            if (_snakeRafId !== null) {{
-                                cancelAnimationFrame(_snakeRafId);
-                                _snakeRafId = null;
-                                _snakeStartTime = null;
-                            }}
-                            _applySnakeStatic();
-                            return;
-                        }}
-                    }} catch (e) {{ /* matchMedia 不可用按开启动画处理 */ }}
-                    if (_snakeRafId === null) _animateThinkSnake();
-                }}
-                window._ensureThinkSnake = _ensureThinkSnake;
-                new MutationObserver(_ensureThinkSnake).observe(document.body, {{ childList: true, subtree: true }});
-                _ensureThinkSnake();
 
                 // ===== 工具区（#tool-content）自动滚底 =====
                 // 当工具/思考区有新内容时，自动滚动到底部，让用户始终看到最新状态。
@@ -12320,7 +12320,7 @@ class CodeWebViewer(QWebEngineView):
             return self._grab_render_widget()
         return result
 
-    def _capture_full_content(self) -> Generator[str | None, Any, QImage]:
+    def _capture_full_content(self) -> Generator[str | CaptureStep | None, Any, QImage]:
         """以当前排版抓取 body 的可滚动内容，在物理像素坐标中逐段拼接。"""
         # 每次 yield 把控制权还给 Qt：字符串请求 JS 回调，None 等待下一帧。
         # html 接管 viewport 的 overflow，body 单独滚动。border-box 确保 padding
@@ -12341,7 +12341,7 @@ class CodeWebViewer(QWebEngineView):
                 style.textContent = `
                     html { overflow: hidden !important; }
                     body {
-                        box-sizing: border-box !important; height: auto !important;
+                        box-sizing: border-box !important; height: auto !important; top: 0 !important;
                         max-height: min(100vh, 1200px) !important;
                         overflow-y: scroll !important; scroll-behavior: auto !important;
                     }
@@ -12358,10 +12358,8 @@ class CodeWebViewer(QWebEngineView):
                     style.remove();
                     body.scrollTop = 0;
                     for (const [el, top, left] of scroll) {
-                        // Chromium 会把浮点 scrollTop 换回整数设备像素时向零截断。
-                        const bias = 0.01 / window.devicePixelRatio;
-                        el.scrollTop = top + Math.sign(top) * bias;
-                        el.scrollLeft = left + Math.sign(left) * bias;
+                        el.scrollTop = top;
+                        el.scrollLeft = left;
                     }
                     window.scrollTo(...rootScroll);
                     window._suppressScrollEvent = suppressScroll;
@@ -12418,7 +12416,9 @@ class CodeWebViewer(QWebEngineView):
                         raise RuntimeError("等待消息画面刷新超时")
                     yield None
                 top, visible, height = sample
-                frame = self._grab_render_widget().toImage()
+                frame = yield CaptureStep.FRAME
+                if not isinstance(frame, QImage) or frame.isNull():
+                    raise RuntimeError("抓帧失败")
                 start = round(top * scale)
                 visible_px = min(round((top + visible) * scale) - start, frame.height())
                 # CSSOM 把 scrollHeight / clientHeight 取整，最大 scrollTop 可以是小数。
@@ -12668,6 +12668,9 @@ class CodeWebViewer(QWebEngineView):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        # 内容落高只改变视口高度；文档的宽度没有变化，无需冻结或再排一次复测。
+        if event.oldSize().width() == event.size().width():
+            return
         # [UX] 宽度连续变化期冻结文档过渡/动画（详见 __init__ 的 timer 注释）。
         # 必须在下面的 _streaming 早退之前：流式期间窗口同样会被拖动。
         self._set_doc_resizing(True)
@@ -12795,7 +12798,13 @@ class CodeWebViewer(QWebEngineView):
                     break
                 node = node.parent()
             scroll_area = card._parent.chat_scroll_area if card is not None else None
-            if scroll_area and scroll_wheel_to(scroll_area, event):
+            if scroll_area is None:
+                return False
+            dy = event.pixelDelta().y() or event.angleDelta().y()
+            bar = scroll_area.verticalScrollBar()
+            if dy == 0 or (dy > 0 and bar.value() <= bar.minimum()) or (dy < 0 and bar.value() >= bar.maximum()):
+                return False
+            if scroll_wheel_to(scroll_area, event):
                 event.accept()
                 return True
         except Exception:
@@ -12864,25 +12873,25 @@ class CodeWebViewer(QWebEngineView):
                     return True
         return super().eventFilter(obj, ev)
 
+    def mousePressEvent(self, event):
+        self._wheel_inner_armed = True
+        super().mousePressEvent(event)
+
+    def leaveEvent(self, event):
+        self._wheel_inner_armed = False
+        super().leaveEvent(event)
+
     def wheelEvent(self, event: QWheelEvent):
-        # 仅在 Chromium 不消费 wheel（body 无溢出）事件上抛时被调，作第二道转发；
-        # 首道裁决见 _ensure_wheel_filter_installed() 装上的 delegate 抢断。
-        # 激活态走同一裁决函数，保证两路语义一致（不双重滚动）。
+        if self._full_card_height and (event.pixelDelta().y() or event.angleDelta().y()):
+            if event.modifiers() & Qt.ControlModifier:
+                super().wheelEvent(event)
+            elif not self._route_wheel_to_chat_area(event):
+                event.ignore()
+            return
         route = self._route_wheel_armed if self._wheel_inner_armed else self._route_wheel_to_chat_area
         if route(event):
             return
-        if self._wheel_inner_armed:
-            # [WHEEL-ARM] 事件上抛到此处 = delegate 放行后 Chromium 谁也不消费
-            # （内层容器同样不可滚）→ 必须接手转发外层。若仍走 super()，事件被喂回
-            # Chromium 而终结传播，外层滚动区永远收不到：表现为"点击过卡片正文的
-            # 无内滚条消息，滚轮彻底失效"（2026-10-14 修，探针见
-            # tests/debug/probe_wheel_armed.py B2：几何有效 max_scroll=0 时外层 0/5）。
-            # ⚠️ 二道不再查 _wheel_belongs_to_outer：该判据在几何未回传时
-            # （_body_geom_valid=False，历史渲染路径 JS 回报可能不达）恒 False，
-            # 保守放行 → super() 又把事件喂回 Chromium 终结 → 武装态黑洞
-            # （2026-10-15 修，探针 probe_wheel_real_host.py W2：外层 0/5）。
-            # 二道被调本身就证明卡内无人消费（body / 内层容器 Chromium 都判过），
-            # 转发外层不会抢走任何内部滚轮；"防折叠框滚轮被抢"只在首道有意义。
+        if self._wheel_inner_armed and (not self._body_geom_valid or self._wheel_belongs_to_outer(event.angleDelta().y())):
             if self._route_wheel_to_chat_area(event):
                 return
         super().wheelEvent(event)
@@ -12964,30 +12973,12 @@ class CodeWebViewer(QWebEngineView):
         self._height_report_pending = False
         self._resize_locked = False
 
-        # 清理页面：先停加载并卸载到空白页（比 setHtml("") 更轻，避免 WebEngine 异步导航竞态）
-        try:
-            self.stop()  # 停止页面加载
-            from PyQt5.QtCore import QUrl
-
-            self.setUrl(QUrl("about:blank"))  # 卸载，比 setHtml("") 更轻
-        except RuntimeError:
-            pass
-        # 幂等守卫：二次 cleanup 不重复 deleteLater
-        if getattr(self, "_page", None) is not None:
-            # 先注销几何直投目标：销毁窗口期内页面若仍收到 console 回调，
-            # 弱引用目标已失效直接跳过，不会反向调用已拆卸的 viewer。
-            try:
-                self._page.set_geometry_target(None)
-            except RuntimeError:
-                pass
+        self._console_prefix = ""
+        if self._page is not None:
+            self._page.set_geometry_target(None)
             self._page.deleteLater()
             self._page = None
-        self.setPage(None)  # 断开 view→page，避免 view 析构再引用已删 page
-
-        # 共享 profile 为全局单例，不可销毁；仅解除引用。
-        # page 已在上方单独 deleteLater 释放渲染资源（DOM/JS heap/图层）。
-        if hasattr(self, "_profile"):
-            self._profile = None
+        self.shutdownRenderer()
 
         # 清理代码块缓存
         if hasattr(self, "_code_block_cache"):

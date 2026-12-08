@@ -1510,7 +1510,7 @@ def _render_tool_streaming_block(
     cn_name = _get_tool_cn_name(tool_name) if not is_mcp else display_name
 
     # spinner
-    spinner_html = f'<span class="tool-streaming-spinner">{_think_snake_svg()}</span>'
+    spinner_html = f'<span class="tool-streaming-spinner"><span class="dfx-ring-turn">{_think_snake_svg()}</span></span>'
 
     # 预览文本（右侧徽标是独立兄弟节点，避免长文本 ellipsis 把徽标裁掉）
     preview_display = escape(preview) if preview else "准备中..."
@@ -3909,7 +3909,8 @@ _SKELETON_CACHE_MAX = 48
 #   False，规则块 rule_count 直接少一条）——hover 显隐与 :focus-visible
 #   同组书写 → hover 规则从未生效，引用按钮永远 opacity:0，焦点处退回
 #   原生黄框。全部改 :focus + .pointer-focus 排除鼠标来源焦点。
-_SKELETON_CACHE_VERSION = 125
+# 手动开合的最终高度直接同步到外层卡片。
+_SKELETON_CACHE_VERSION = 132
 
 
 def _js_literal(value) -> str:
@@ -4430,7 +4431,7 @@ _STREAMING_DOCK_CSS = """
                    264px ≈ 9-10 行，常规工具序列可看到实时进度，且卡片总高不随
                    流式膨胀。 */
                 /* 只约束当前已落地的视口；scrollHeight 仍保留真实文档高度用于 Qt 上报。 */
-                .compact-reading body.streaming-dock.dock-collapsed-footer:not(.dfx-grouped) {
+                .compact-reading:not(.dfx-full-card) body.streaming-dock.dock-collapsed-footer:not(.dfx-grouped) {
                     max-height: min(100vh, var(--dfx-body-max-h, 3000px));
                     box-sizing: border-box;
                 }
@@ -4507,6 +4508,7 @@ _STREAMING_DOCK_JS = """
 # 内存与 CPU 成本显著下降。
 _RESET_CONTENT_FOR_REUSE_JS = """
                 (function () {
+                    document.documentElement.style.removeProperty('--dfx-page-top');
                     // 摘录控件可能先于复用页面销毁，清掉随正文提交的交接底色。
                     document.head.querySelector('style[id^="dfx-history-backdrop-"]')?.remove();
                     var c = document.getElementById('content-placeholder');
@@ -5488,9 +5490,10 @@ _CONTENT_AUTOSCROLL_JS = """
 _BODY_HEIGHT_CAP_JS = """
                 // ===== [MEM-2] 文档滚动容器上限同步（Python 下发）=====
                 // px 必须等于 widget 的高度上限，否则被裁内容不可达（见 Python 侧注释）。
-                window._dfxSetBodyMaxH = function (px) {
+                window._dfxSetBodyMaxH = function (px, fullCard) {
                     var v = Math.max(200, px | 0);
                     var root = document.documentElement;
+                    root.classList.toggle("dfx-full-card", Boolean(fullCard));
                     if (root.style.getPropertyValue('--dfx-body-max-h') === (v + 'px')) return;
                     root.style.setProperty('--dfx-body-max-h', v + 'px');
                     // 上限变化 ⇒ body 的 clientHeight（可滚动量）变化：

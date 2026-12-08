@@ -16,12 +16,11 @@ from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
 from PyQt5.QtCore import Qt, QTimer
-from PyQt5.QtWebEngineWidgets import QWebEngineView
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QInputDialog, QLabel, QSizePolicy, QWidget
 from qfluentwidgets import ComboBox, LineEdit, PrimaryPushButton
 
 from app.utils.design_tokens import Colors, scale_font_size
-from app.utils.diff_viewer import _cleanup_temp_files, _load_html_to_webview
+from app.plugins.sdk import WebView
 from app.utils.utils import get_font_family_css, get_icon, get_unified_font
 from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
 
@@ -140,9 +139,8 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._last_log_count = 0
         self._result_appended = False
         self._poll_timer: Optional[QTimer] = None
-        self._tmp_files: List[str] = []
         # 懒创建：构造不建 WebView（隐藏互斥后硬释放，renderer 是进程级开销）
-        self._web_view: Optional[QWebEngineView] = None
+        self._web_view: Optional[WebView] = None
 
         self._setup_ui()
 
@@ -232,7 +230,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         """懒创建日志 WebView（幂等）：首次 load 才建，隐藏硬释放后重建。"""
         if self._web_view is not None:
             return
-        self._web_view = QWebEngineView(self)
+        self._web_view = WebView(self)
         self._web_view.setMinimumHeight(200)
         self._web_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         Colors.refresh()
@@ -324,7 +322,6 @@ class SubAgentSessionCard(BaseSettingsCard):
                 self._web_view.setHtml("")
             except RuntimeError:
                 pass
-        _cleanup_temp_files(self._tmp_files)
 
     # ── 生命周期 ──
 
@@ -632,9 +629,8 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._load_html(html)
 
     def _load_html(self, html: str):
-        """加载 HTML（临时文件 + setUrl，规避 setHtml 对大内容 JS 失效的问题）"""
-        _cleanup_temp_files(self._tmp_files)
-        _load_html_to_webview(self._web_view, html, self._tmp_files)
+        if self._web_view is not None:
+            self._web_view.setHtml(html)
 
     def _build_empty_html(self, msg: str = "") -> str:
         """构建无日志时的 HTML"""

@@ -29,9 +29,6 @@ def qapp():
 
 @pytest.fixture()
 def viewer(qapp):
-    from app.core.infra.webengine_profile import init_shared_web_profile
-
-    init_shared_web_profile()
     from app.widgets.card_viewers import CodeWebViewer
 
     v = CodeWebViewer()
@@ -61,6 +58,14 @@ class TestGeometryDirectDispatch:
         viewer._on_height_reported = lambda h: hits.append(h)
         page._dispatch_geometry("height", 1234)
         assert hits == [1234]
+
+    def test_restored_document_height_reaches_card_before_resize(self, viewer):
+        viewer.setFixedHeight(615)
+        reports = []
+        viewer.contentHeightChanged.connect(reports.append)
+        for h in (613, 6, 613, 613):
+            viewer._page.javaScriptConsoleMessage(0, f"pywebview_height:{h}|0|{h}|0|10|0", 0, "")
+        assert reports == [615, 8, 615]
 
     def test_dispatch_survives_missing_target(self, viewer):
         """target 已注销时静默跳过，不得抛（销毁窗口期容忍）。"""

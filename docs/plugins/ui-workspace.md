@@ -271,3 +271,31 @@ registry.register_card_inline_panel("my-plugin", "my-report", ReportPanel, title
 输入 `/diff` 可以审阅本会话记录过的文件从首次编辑到当前磁盘内容的改动。从工具卡或回复卡打开「查看差异」，右侧工作台会展开「差异审阅」。在「工作树 → 回合改动」中选好文件后，点「在右侧审阅」可打开所选回合的快照。相同会话重复打开同一份报告会回到原标签，点标签上的 × 可关闭。
 
 审阅正文透出工作区背景。点击页首文件路径可搜索和切换文件，并查看增删统计。上下箭头定位当前文件的改动，右侧按钮可切换单栏或并排、打开文件和复制路径。单栏保留一列行号，并排视图用斜纹标识空侧，长行随面板宽度换行。单栏和并排视图都可以点击行号写评论。「加入对话草稿」会追加文件路径、旧版或新版行号、代码和评论，支持连续评论多行，再从聊天输入框统一发送。关闭审阅标签会丢弃尚未加入草稿的行评论。
+
+工作台终端将 xterm、FitAddon、样式和 WebChannel 客户端打包到单个本地 HTML 文档。CSP 使用脚本内容的 SHA-256 摘要；页面只允许导航到本次创建的文档。关闭终端时随视图释放临时文件。终端页由 ServoView 加载，经本地文档专用的 WebChannel 传输接入 PTY。
+
+差异审阅页也内嵌 WebChannel 客户端。宿主在内部页面加载完成后可调用 `connectDiffReview(transport)` 或 `connectTerminal(transport)` 连接审阅或终端对象。
+
+### Servo 聊天卡片和图表查看页
+
+聊天正文、工具参数与差异预览、图表查看卡片及其弹窗使用 DriFox 的 Rust 宿主嵌入 Servo 0.8。源码开发时，在项目根目录运行 `cargo build --locked --release --manifest-path native/servo-host/Cargo.toml`。需要 Rust、C/C++ 工具链、CMake、Ninja 和 Python。使用自定义 Cargo 输出目录时，`DRIFOX_SERVO_HOST` 可指定可执行文件的绝对路径。PyInstaller 发行配置在打包时构建对应平台的宿主并收集到 `native/bin`。
+
+Windows 宿主使用 GUI 子系统，内置 Surfman 0.14.0 回移了上游 #427 的隐藏 WGL 初始化窗口修复。Windows 帧使用分页文件共享内存传给 Qt，宿主收到绘制回执后复用该内存。隐藏卡片暂停画面回读。整张消息的 PNG 导出分段等待 Servo 合成完毕后再截图。每个视图在系统已知文件夹 LocalAppDataLow 下创建独立的临时存储，视图销毁时回收。中文字体回退采用 DirectWrite 返回的已安装字体本地化名称。
+
+滚动和流式输出由可视区渲染配额控制。离屏卡片保留占位高度，可复用的视图进入有容量上限和空闲期限的池。销毁视图时，主线程通过管道请求其专属 Servo 宿主退出，随后继续处理界面事件。若宿主在一秒后仍未退出，仅终止该视图的进程。宿主退出后释放临时文档和存储目录。切换会话时释放旧消息引用，并保留有界的 Markdown 渲染缓存与文本 token 估算缓存，供下次打开时复用。主程序默认关闭用于诊断的进程树周期采样。
+
+Linux 发行构建检测到 GStreamer 开发库时会启用媒体后端。手动构建可在 Cargo 命令末尾加 `--features media-gstreamer`。Debian 12 编译环境需要 `pkg-config`、`libgstreamer1.0-dev`、`libgstreamer-plugins-base1.0-dev` 和 `libgstreamer-plugins-bad1.0-dev`。播放 H.264 MP4 需要运行环境提供 GStreamer 的 base、good、bad 插件与 libav 解码器。
+
+历史卡片恢复占位高度时会重测一次正文，即使正文高度与上次相同，也会恢复卡片的自然高度。简洁模式的工具分组标题直接绘制 SVG 图标。运行中的工具圆环使用 CSS 旋转动画，并遵循系统减少动态效果的设置。助手消息卡片按完整正文高度布局，由外层聊天列表滚动。Servo 绘制可见区域及其上下预留区，每帧的预算为 1200 万物理像素、单边 16000 物理像素。长图导出按段绘制。
+
+聊天卡片在工具块折叠或展开后同步采用正文实测高度。仅窗口宽度变化时暂停文档动画并延迟复测；网页恢复原高度会撤销待处理的收缩。
+
+在图表查看页，鼠标悬停后按 Ctrl 滚轮即可放大或缩小。SVG 和 Mermaid 使用页面内的矢量缩放，HTML 使用 Servo 页面缩放；普通滚轮仍交给页面。HTML 的按钮、链接等元素保留浏览器的鼠标命中行为。
+
+点击聊天卡片的「放大查看」时，SVG 会带上聊天页实际使用的填充色、描边、字体和箭头引用。Mermaid 先用 SVG 文本排版节点和分支标签。聊天内预览由宿主用系统字体将文字转为矢量轮廓，图表工具仍能读取含文本的原始 SVG。普通 SVG 的保存源文件保留原始主题变量。图表查看页用系统字体把 SVG 文字转换成显示用的字形路径，缩放、拖动时保留节点文字；导出继续使用带文本的图源。窗口大小改变时才重新适配图表，SVG 和 Mermaid 的 PNG 由宿主用 resvg 按原图尺寸的三倍绘制，平移和缩放不影响导出范围。
+
+### 插件 WebView
+
+新插件可通过 `from app.plugins.sdk import WebView` 创建 Servo 视图。支持 `setHtml(html, baseUrl)`、`load(QUrl)`、`setUrl(QUrl)`、`url()`、`title()`、`reload()`、`urlChanged(QUrl)`、`titleChanged(str)`、`loadStarted()`、`loadFinished(bool)` 和 `page().runJavaScript / toHtml / toPlainText`。本地生成文档与 HTTP(S) 页面使用不同进程。HTML 的 baseUrl 用于解析相对地址，文档自身的安全源仍是临时文件。对于多文件页面，可直接加载 HTML 文件，或把以斜杠结尾的素材目录 URL 传给 `setHtml`。CSS、普通脚本与图片均按页面的基址解析。鼠标悬停时，Servo 将网页命中的光标形状传给 Qt，包括链接手形、文本插入符、抓手和调整尺寸光标。
+
+UI 加载器在插件入口及其包内导入的 Python 子模块中识别旧的 `from PyQt5.QtWebEngineWidgets import QWebEngineView`。首次遇到旧导入时检查该插件的 UI 源码，支持的用法自动走 Servo。发现 Profile、自定义 Page、WebChannel 等专属 API 或本机缺少宿主时，加载器会记录所需的旧接口。标准发行包只包含 Servo 宿主。源码环境需要运行这些旧插件时可用 `uv sync --extra legacy-webengine` 安装 Qt 后端。热重载会重新检查。动态生成的代码、用 importlib 单独加载的外部模块，以及运行时决定调用的方法超出这项静态检查的范围。

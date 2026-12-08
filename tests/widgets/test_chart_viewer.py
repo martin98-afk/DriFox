@@ -57,7 +57,7 @@ class TestBuildHtml:
         svg = '<svg width="800" height="600">'
         html = build_chart_viewer_html("mermaid", _b64(svg))
         assert "echarts.min.js" not in html
-        assert "new Image" in html  # SVG → Image → canvas 导出链路
+        assert "serializeToString(exportSvg)" in html  # SVG 由原生宿主导出 PNG
         assert "max-width: 100%" in html
         assert "_enablePanZoom(wrap" in html  # mermaid 用容器级平移缩放（dataZoom 不适用）
         assert "chart.setOption({ dataZoom:" not in html  # 不注入 echarts dataZoom
@@ -100,17 +100,13 @@ class TestBuildHtml:
         assert "background: #1B1E24" in html_dark
 
     def test_svg_mode_injects_viewbox_size_fallback(self):
-        """无 width/height 属性、只有 viewBox 的内联 SVG 必须注入按 viewBox 补尺寸的兜底 JS。
-
-        回归：旧 Chromium（Qt5 WebEngine）对无 width/height 属性的 svg intrinsic
-        size 按 0 算，flex 容器下 0x0 整图不可见（visualization 内联 SVG 常只给
-        viewBox；mermaid 产物自带尺寸不受影响）。"""
+        """按 viewBox 或显式尺寸等比缩放，同时约束预览区域的宽高。"""
         svg = '<svg viewBox="0 0 680 280" xmlns="http://www.w3.org/2000/svg"></svg>'
         for ctype in ("svg", "mermaid"):
             html = build_chart_viewer_html(ctype, _b64(svg))
-            assert "setAttribute('width'" in html, f"{ctype} 缺 viewBox 补宽兜底"
-            assert "setAttribute('height'" in html, f"{ctype} 缺 viewBox 补高兜底"
-            assert "getAttribute('width')" in html, f"{ctype} 缺已有尺寸判断（勿覆盖显式尺寸）"
+            assert "svg.getAttribute('viewBox')" in html
+            assert "_fitChartSvg(wrap, svg)" in html
+            assert "window.addEventListener('resize', fit)" in html
 
 
 class TestSavePngFromB64:

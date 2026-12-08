@@ -47,6 +47,7 @@ from typing import Any
 # 符号 → (来源模块, 模块内符号名)
 _SYMBOLS: dict[str, tuple[str, str]] = {
     # ── 常量 / 纯函数（无 Qt） ──
+    "WebView": ("app.widgets.plugin_webview", "WebView"),
     "PARAM_SCHEMA": ("app.constants", "PARAM_SCHEMA"),
     "provider_quota_exclude_keys": ("app.constants", "provider_quota_exclude_keys"),
     "LINE_ESTIMATE_STEP": ("app.core.tools.tool_arg_lines", "LINE_ESTIMATE_STEP"),

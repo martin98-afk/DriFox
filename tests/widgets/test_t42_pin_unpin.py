@@ -83,6 +83,27 @@ class TestPinStretchRepro:
 class TestUnpinTriggers:
     """viewer 真实高度到达的每条链路都必须解除钉死。"""
 
+    def test_stable_servo_height_unpins_recycled_card(self, qapp, qtbot):
+        from app.widgets.servo_view import servo_host_path
+        import pytest
+
+        if servo_host_path() is None:
+            pytest.skip("需要构建 drifox-servo-host")
+        container, card = _make_card(qapp)
+        try:
+            card.append_text("正文\n\n" * 8)
+            card.ensure_rendered()
+            view = card.viewer
+            qtbot.waitUntil(lambda: view._is_js_ready, timeout=15000)
+            card.finish_streaming(history=True)
+            qtbot.waitUntil(lambda: view.height() > 100 and view.height() == view._last_reported_target)
+            initial = card.height()
+            card.pin_layout_height(initial + 350, initial - view.height())
+            qtbot.waitUntil(lambda: not card._layout_height_pinned)
+            assert abs(card.height() - initial) <= 2
+        finally:
+            _close_container(container)
+
     def test_commit_viewer_height_unpins(self, qapp):
         container, card = _make_card(qapp)
         try:

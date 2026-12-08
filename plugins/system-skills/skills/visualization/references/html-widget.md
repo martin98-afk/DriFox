@@ -8,14 +8,14 @@
 
 ## Host API（交互桥）
 
-JS→Python 唯一通道是 `console.log('pywebview_action:...')` + `javaScriptConsoleMessage` 拦截。可用的是 document 级**事件委托**（innerHTML 替换后依然有效）：
+消息卡片通过 document 级**事件委托**识别以下标记。Servo 宿主把骨架发出的动作交给 Python，替换正文后事件委托仍然有效。
 
 | 写法 | 效果 |
 |------|------|
 | `<span class="context-tag" data-type="ask" data-action="ask" data-content="问题文本">问题文本</span>` | 点击即以该文本发送提问（`send_preset_question`） |
 | `<button data-action="copy" data-copy="Base64文本">复制</button>` | 复制 Base64 解码后的文本 |
 | `<a href="https://...">链接</a>` | 系统浏览器打开 |
-| `<a href="file:///...">打开</a>` | 走 `acceptNavigationRequest` 系统打开 |
+| `<a href="file:///...">打开</a>` | 用户点击后由宿主调用系统关联程序打开 |
 
 - `data-copy` 必须 Base64（JS 侧 `atob` 解码）。
 - 没有 `sendPrompt` 函数调用；SVG 里的 `onclick="sendPrompt(...)"` 在 DriFox 不可用，追问入口一律 `context-tag[data-type="ask"]`。
@@ -41,10 +41,12 @@ JS→Python 唯一通道是 `console.log('pywebview_action:...')` + `javaScriptC
 - HTML widget 界面色一律用上述变量，禁硬编码 hex 界面色。
 - 9-ramp 调色板是 **SVG 数据编码专用**（区分数据系列），不承担界面色。
 
-### Chromium 83 内核限制
+### Servo 布局与本地资源
 
-- 不可用：`stroke="context-stroke"`、CSS `:has()`、`subgrid`、`aspect-ratio`。
-- 可用：`flex`、`grid`、CSS 变量、`border-radius`、`<style>` 标签。
+- Servo 0.8 实测支持 flex `gap`。用显式类选择父元素，普通 grid 自行定义列。当前宿主的 `:has()` 和 `subgrid` 探测未通过。
+- 对需要精确尺寸的组件，给出高度或 SVG `viewBox`。本版可以解析 `aspect-ratio: 2`，但实测 84px 宽的普通块仍按内容高度布局。
+- 消息里展示本地图片可用 Markdown 图片语法。独立插件页面可用 `WebView.load(QUrl.fromLocalFile(...))` 打开 HTML，或用 `setHtml(html, baseUrl)` 指定素材目录（目录 URL 保留结尾斜杠）。这两种入口都支持相对路径的 CSS、普通脚本和图片，包括带中文和空格的目录。
+- 消息中的 `widget` 围栏仍由宿主生成带 CSP 的沙箱 iframe。将数据和脚本内联，图片可用 data URL。普通消息的 HTML / SVG 继续走正文净化和事件委托。
 
 ## 9-ramp 色板（数据编码专用）
 

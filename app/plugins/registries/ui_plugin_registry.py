@@ -4343,6 +4343,9 @@ class UIPluginRegistry:
             module = importlib.util.module_from_spec(spec)
             self._plugin_paths[plugin_name] = str(plugin_path)
             sys.modules[module_name] = module
+            from app.plugins.loaders.webview_imports import bind_ui_webview_imports
+
+            bind_ui_webview_imports(module, ui_init.parent)
             spec.loader.exec_module(module)
             register_func = getattr(module, "register_ui", None)
             if register_func is None:

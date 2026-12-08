@@ -289,55 +289,19 @@ def test_alive_pid_kill_failure_keeps_entry(monkeypatch):
     assert reclaim_idle_renderers(host) == 0
     assert len(host._unloaded_pids) == 1, "活进程 kill 失败保留记账（与旧行为一致）"
 
-def test_pool_clear_hands_over_pids_to_ledger():
-    """I2②：池 clear 后池内 renderer pid 移交活窗口记账（进入 T31 候选域）。
-
-    旧实现 clear 只 deleteLater：pid 随 viewer 销毁离开所有候选域，进程若未
-    被 Chromium 自行回收则 ~60MB 无兜底滞留。修复后 clear 把 _renderer_pid
-    经 _register_unloaded_pid 移交活窗口（复用其去重/背压），T31 按记账 ts
-    在下拍兜底回收。无 pid 的 viewer（_renderer_pid=0）不得产生移交条目。
-    """
-    from types import SimpleNamespace
-
+def test_pool_clear_disposes_idle_views_in_both_buckets(monkeypatch):
     from app.widgets.webview_pool import WebViewPool
 
     pool = WebViewPool.get_instance()
     pool.clear()
-    registered = []
-    win = _FakeWindow()
-    win._register_unloaded_pid = lambda pid, ts, idx: registered.append((pid, ts, idx))
-    window_registry.window_instances.clear()
-    window_registry.register_window(win)
-    pool._idle[False] = [
-        SimpleNamespace(_renderer_pid=921),
-        SimpleNamespace(_renderer_pid=922),
-        SimpleNamespace(_renderer_pid=0),  # 无 pid：不移交
-    ]
-    try:
-        pool.clear()
-        assert [p for p, _, _ in registered] == [921, 922], "clear 后池内 pid 必须进入记账候选域"
-        assert pool._idle[False] == [], "池对象照常销毁"
-        assert all(idx == -1 for _, _, idx in registered), "移交条目 idx=-1（批次视为足够远，T31 可回收）"
-    finally:
-        window_registry.window_instances.clear()
-        pool.clear()
-
-def test_pool_clear_handover_silent_without_alive_window():
-    """I2② 保底：无活窗口（退出期）移交静默跳过，clear 不炸不残留。"""
-    from types import SimpleNamespace
-
-    from app.widgets.webview_pool import WebViewPool
-
-    pool = WebViewPool.get_instance()
+    first, second = object(), object()
+    pool._idle[False].append(first)
+    pool._idle[True].append(second)
+    disposed = []
+    monkeypatch.setattr(pool, "_safe_delete", disposed.append)
     pool.clear()
-    window_registry.window_instances.clear()
-    pool._idle[True] = [SimpleNamespace(_renderer_pid=931)]
-    try:
-        pool.clear()
-        assert pool._idle[True] == []
-    finally:
-        window_registry.window_instances.clear()
-        pool.clear()
+    assert set(disposed) == {first, second}
+    assert not any(pool._idle.values())
 
 
 def test_pool_candidate_blocked_by_other_window(monkeypatch):

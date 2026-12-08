@@ -219,7 +219,6 @@ for _name in (
     "_stop_team_watcher",
     "_launch_background_finalize",
     "_auto_save_current_session",
-    "_schedule_gc_hook",
 ):
     if hasattr(OpenAIChatToolWindow, _name):
         _wrap_timed(OpenAIChatToolWindow, _name, f"wB.{_name}")

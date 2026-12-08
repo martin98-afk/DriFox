@@ -70,7 +70,7 @@ SVG 前放一段标准 style：
 </defs>
 ```
 
-`var()` 使箭头随主题变色；`stroke="context-stroke"` 在 Chromium 83 静默失效，禁用。
+箭头颜色用显式主题变量，便于聊天预览、放大查看和 PNG 导出使用同一填充色。
 
 ## 结构嵌套（结构图）
 
@@ -86,7 +86,7 @@ SVG 前放一段标准 style：
 
 `<script>` 死代码，SMIL 无法响应 reduced-motion，动效一律 CSS：动画写在图内 `<style>`，全部 keyframes 与 animation 包进 `@media (prefers-reduced-motion: no-preference)`。
 
-**origin 规则（最大坑）**：禁 `transform-box: fill-box`，Chromium 83 对 SVG 静默失效（元素不动或绕错心转）。origin 一律写 view-box 显式坐标，每个元素各自的 origin 用内联 style 覆盖：
+**旋转中心**：当前 Servo 宿主未识别 `transform-box: fill-box`。使用 viewBox 内的显式坐标，每个元素按需覆盖自己的 origin。
 
 ```html
 <path class="wing" style="transform-origin:264px 79px" d="..."/>

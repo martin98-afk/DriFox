@@ -285,8 +285,6 @@ dependencies = [
     { name = "pyqt-fluent-widgets" },
     { name = "pyqt5" },
     { name = "pyqt5-qt5", version = "5.15.2", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'win32'" },
-    { name = "pyqtwebengine" },
-    { name = "pyqtwebengine-qt5", version = "5.15.2", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'win32'" },
     { name = "pywin32", marker = "sys_platform == 'win32'" },
     { name = "pywinpty", marker = "sys_platform == 'win32'" },
     { name = "pyyaml" },
@@ -295,6 +293,12 @@ dependencies = [
     { name = "uvicorn" },
     { name = "watchfiles" },
     { name = "windows-toasts", marker = "sys_platform == 'win32'" },
+]
+
+[package.optional-dependencies]
+legacy-webengine = [
+    { name = "pyqtwebengine" },
+    { name = "pyqtwebengine-qt5", version = "5.15.2", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'win32'" },
 ]
 
 [package.dev-dependencies]
@@ -356,8 +360,8 @@ requires-dist = [
     { name = "pyqt-fluent-widgets" },
     { name = "pyqt5", specifier = ">=5.15.0,<5.15.16" },
     { name = "pyqt5-qt5", marker = "sys_platform == 'win32'", specifier = ">=5.15.2,<5.15.3" },
-    { name = "pyqtwebengine", specifier = ">=5.15.0,<5.15.7" },
-    { name = "pyqtwebengine-qt5", marker = "sys_platform == 'win32'", specifier = ">=5.15.2,<5.15.3" },
+    { name = "pyqtwebengine", marker = "extra == 'legacy-webengine'", specifier = ">=5.15.0,<5.15.7" },
+    { name = "pyqtwebengine-qt5", marker = "sys_platform == 'win32' and extra == 'legacy-webengine'", specifier = ">=5.15.2,<5.15.3" },
     { name = "pywin32", marker = "sys_platform == 'win32'", specifier = ">=306" },
     { name = "pywinpty", marker = "sys_platform == 'win32'", specifier = ">=3.0.5" },
     { name = "pyyaml", specifier = ">=6.0" },
@@ -367,6 +371,7 @@ requires-dist = [
     { name = "watchfiles", specifier = ">=1.0.0" },
     { name = "windows-toasts", marker = "sys_platform == 'win32'", specifier = ">=1.4,<2" },
 ]
+provides-extras = ["legacy-webengine"]
 
 [package.metadata.requires-dev]
 all = [

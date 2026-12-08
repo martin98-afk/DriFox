@@ -232,54 +232,6 @@ if os.name == "nt":
         pass  # 捕获器失败绝不阻塞启动
 
 
-def _maybe_create_webengine_preheat(app) -> None:
-    """[PERF L4] 首帧后缓拉 WebEngine 预热视图（与真实渲染互斥）。
-
-    原行为：_deferred_startup 启动期立即创建隐藏 QWebEngineView——Chromium
-    子进程拉起 + GPU 上下文 + 15-30MB 空白 renderer，启动内存峰值直接垫高
-    （-60~90MB 量级）且与首帧渲染争 CPU。
-    新行为：首窗 show 后 1.5s 才创建。互斥规则：
-    - 真实渲染（欢迎卡/首条消息）先发生：任意 QWebEngineView 实例已存在 →
-      Chromium 基础设施已就绪，预热目的已达成 → 跳过创建
-    - 预热先创建：真实渲染复用同一 Chromium 基础设施（browser process 级
-      共享），两者互不冲突
-    保底语义不变：空闲时仍预热，消除首次 WebEngine 卡顿的目的保留。5s 后仍
-    销毁空白 renderer（无保留价值），释放时机从创建时刻顺延。
-    """
-    try:
-        from loguru import logger
-
-        from PyQt5.QtCore import QTimer
-        from PyQt5.QtWebEngineWidgets import QWebEngineView
-        from PyQt5.QtWidgets import QApplication
-
-        # 互斥检测：真实渲染已发生（任意 WebEngineView 实例在册）→ 跳过
-        if any(isinstance(w, QWebEngineView) for w in QApplication.allWidgets()):
-            logger.info("[DeferredStartup] 检测到真实 WebEngine 视图已存在，预热跳过（互斥）")
-            return
-
-        _preheat_view = QWebEngineView()
-        _preheat_view.setHtml("<html><body></body></html>")
-        _preheat_view.hide()
-        # 保持引用，防止 GC 回收导致进程退出
-        app._preheat_webengine = _preheat_view
-
-        # [MEM] 预热完成后销毁视图本身：Chromium 基础设施（browser process /
-        # profile）此时已初始化完毕且随 app 级 profile 常驻，空白 renderer
-        # 约占 15-30MB 无保留价值。延时 5s（自创建时刻起）。
-        def _release_preheat():
-            try:
-                _preheat_view.deleteLater()
-                app._preheat_webengine = None
-            except Exception:
-                pass
-
-        QTimer.singleShot(5000, _release_preheat)
-        logger.debug("[DeferredStartup] WebEngine 预热视图已创建（首帧后 1.5s 缓拉，5s 后释放）")
-    except Exception:
-        logger.exception("[DeferredStartup] WebEngine 预热失败（非致命）")
-
-
 def main():
     """启动 LLM Chatter"""
 
@@ -370,12 +322,6 @@ def main():
     # 出问题时关掉即可验证是否由它引起。
     if RENDER_SETTINGS.get("share_gl_contexts", True):
         QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
-
-    # ========== 导入可能触发 WebEngine 的模块（在 QApplication 创建之前）==========
-    # 必须在 QApplication 创建之前导入所有 QWebEngine 类，
-    # 否则后续模块（如 message_card.py）中延迟导入会导致：
-    #   ImportError: QtWebEngineWidgets must be imported before a QCoreApplication instance is created
-    from PyQt5.QtWebEngineWidgets import QWebEngineView, QWebEnginePage, QWebEngineSettings  # noqa: F401
 
     # 创建应用 — 尽早创建 QApplication，让 Qt 事件循环尽快就绪
     app = QApplication(sys.argv)
@@ -608,25 +554,13 @@ def main():
             logger.exception("[DeferredStartup] 启动备份清理线程失败")
         _mark("backup_limit_cleanup(dispatch)")
 
-        # 初始化共享 WebEngine Profile（轻量，不启动 Chromium 进程）
-        # [PERF] 从主线程关键路径移到这里，首帧不再阻塞
-        try:
-            from app.core.infra.webengine_profile import init_shared_web_profile
+        # 诊断模式按需采样；常规聊天无需周期遍历后台进程。
+        from app.core.infra.telemetry.perf_jsonl import env_flag
 
-            init_shared_web_profile(parent=app)
-        except Exception:
-            logger.exception("[DeferredStartup] init_shared_web_profile 失败")
-        _mark("init_shared_web_profile")
-
-        # 启动后台 RSS 采样器：把 psutil 进程表遍历从主线程搬走。
-        # 采样结果供 B4 强回收阈值判定使用（原为每 content chunk 同步采样，
-        # 单次 20-80ms，是流式卡顿主因之一）。
-        try:
+        if env_flag("DRIFOX_HANDLE_TRACE") or env_flag("DRIFOX_GOVERNOR_TRACE"):
             from app.core.infra.rss_sampler import rss_sampler
 
             rss_sampler.ensure_started()
-        except Exception:
-            logger.exception("[DeferredStartup] rss_sampler 启动失败（降级为同步采样）")
 
         # 预热纯 Qt 块级渲染器（仅灰度开启时）。
         # [PERF] markdown_block_viewer 已从启动关键路径移除（延迟导入），
@@ -640,15 +574,6 @@ def main():
                 prewarm_markdown_block_viewer()
         except Exception:
             logger.exception("[DeferredStartup] prewarm_markdown_block_viewer 失败")
-
-        # [PERF L4] 预热 WebEngine Chromium 进程：原实现启动期即创建隐藏
-        # QWebEngineView（Chromium 子进程拉起 + GPU 上下文 + 15-30MB 空白
-        # renderer），启动内存峰值直接垫高且与首帧渲染争 CPU。改首窗 show 后
-        # 1.5s 缓拉；真实渲染（欢迎卡/首条消息）先行则跳过（互斥——预热目的
-        # 已达成），预热先创建时真实渲染复用同一 Chromium 基础设施，互不冲突。
-        # 保底语义不变：空闲时仍预热，消除首次 WebEngine 卡顿的目的保留。
-        QTimer.singleShot(1500, lambda: _maybe_create_webengine_preheat(app))
-        _mark("webengine_preheat(deferred 1.5s)")
 
         # 后台同步 models.dev 最新模型元数据（不阻塞 UI）
         def _sync_models_dev():

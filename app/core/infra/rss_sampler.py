@@ -236,7 +236,7 @@ class RssSampler:
             for child in self_proc.children(recursive=True):
                 try:
                     name = (child.name() or "").lower()
-                    if "qwebengine" in name or "webengine" in name or "chrome" in name:
+                    if name.removesuffix(".exe") == "drifox-servo-host" or "webengine" in name or "chrome" in name:
                         mb = child.memory_info().rss / (1024 * 1024)
                         web_total += mb
                         web_by_pid[child.pid] = mb

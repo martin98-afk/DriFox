@@ -3141,7 +3141,8 @@ class MessageCard(SimpleCardWidget):
                 cache.pop(key, None)
 
     def _apply_group_height(self, h):
-        """分组已在 WebView 内插值，卡片逐帧采用实测高度。"""
+        """用户开合工具区或分组后，直接采用页面已落位的高度。"""
+        self._reset_collapse_guard()
         self._stream_height_timer.stop()
         self._cancel_pending_shrink()
         if self._stream_height_anim_active:
@@ -3178,6 +3179,8 @@ class MessageCard(SimpleCardWidget):
         # 异常塌缩判定必须早于下方「宽度→高度缓存」写入：被丢弃的中间态高度
         # （40px）不得进缓存，否则 resize 预测会按它把卡片复原成一条。
         abnormal_collapse = _is_abnormal_collapse(target_height, self._collapse_reference_height(current_height))
+        if not abnormal_collapse and self._collapsed_report_height is not None:
+            self._reset_collapse_guard()
         # 🆕 [自写回环抑制] 本次 setFixedHeight 引起的 Chromium 视口变化，会在
         # 20~60ms 内以「与已应用值几乎相同」的高度经 ResizeObserver 回传。流式期
         # 这条回传会重启 16ms 防抖 timer、再排一次追踪，形成「写 → 回传 → 重排 →
@@ -3276,15 +3279,6 @@ class MessageCard(SimpleCardWidget):
         # 非流式异常塌缩守卫：首次丢弃并挂复核窗；期间真实高度恢复会撤销标记，
         # 否则复核到期按真实变短落地。同值重复上报只续期、不立即落地：DOM
         # 中间态常跨多帧且读数相近，「两拍相同」不是真实变短的可靠证据。
-        if not abnormal_collapse:
-            self._collapsed_report_height = None
-            self.__dict__.pop("_collapse_first_at", None)
-            self.__dict__.pop("_collapse_rechecked", None)
-            self.__dict__.pop("_collapse_streaming_origin", None)
-            confirm = self.__dict__.get("_collapse_confirm_timer")
-            if confirm is not None and confirm.isActive():
-                confirm.stop()
-
         # [B1 噪声死区] 非流式 ±2px 以内的上报（字体度量/亚像素取整/
         # ResizeObserver 重测抖动）直接忽略。原逻辑对 <10px 双向立即 snap，
         # 「应用 → 重测 → 反向噪声」会形成持续振荡 = 静态卡片底边忽高忽低
@@ -3564,6 +3558,7 @@ class MessageCard(SimpleCardWidget):
         if prev is None or abs(int(prev) - int(target)) > _COLLAPSE_GUARD_SAME_EPS_PX:
             self._collapsed_report_height = int(target)
             self.__dict__["_collapse_first_at"] = now
+            self.__dict__.pop("_collapse_rechecked", None)
             # 记录来源是否流式：流式来源的复核到期后允许落地（真实工具区
             # 收缩）；非流式来源若期间重新进入流式则作废（旧读数已被新内容取代）。
             self.__dict__["_collapse_streaming_origin"] = bool(self._streaming)
@@ -3580,7 +3575,9 @@ class MessageCard(SimpleCardWidget):
             confirm.setSingleShot(True)
             confirm.timeout.connect(self._land_collapsed_report)
             self._collapse_confirm_timer = confirm
-        confirm.start(_COLLAPSE_GUARD_CONFIRM_MS)
+        # 复测本身也会上报相同值；保留短确认窗，避免重新等待完整稳定窗。
+        if not self.__dict__.get("_collapse_rechecked"):
+            confirm.start(_COLLAPSE_GUARD_CONFIRM_MS)
 
     def _reset_collapse_guard(self) -> None:
         """内容整体替换/销毁：作废待确认的塌缩读数与复核定时器。"""
@@ -3770,7 +3767,9 @@ class MessageCard(SimpleCardWidget):
                 return False
             applied = int(getattr(self, "_last_applied_viewer_height", 40) or 40)
             if applied <= 40:
-                return False
+                # 手动折叠后的正文可以比起步骨架更矮，落位后允许离屏回收。
+                if viewer.__dict__.get("_confirmed_toggle_height") != applied:
+                    return False
             return abs(int(viewer.height()) - applied) <= 2
         except RuntimeError:
             return False
@@ -3809,6 +3808,8 @@ class MessageCard(SimpleCardWidget):
             self._layout_height_pinned = True
             self._pinned_height = int(height)
             self._pinned_overhead = content_overhead
+            if isinstance(self.viewer, CodeWebViewer):
+                self.viewer.remeasure_pinned_layout()
         except (RuntimeError, AttributeError):
             pass
 
@@ -3909,7 +3910,11 @@ class MessageCard(SimpleCardWidget):
             self.viewer.sync_body_max_height()
         except Exception:
             pass
-        if height == self._last_applied_viewer_height and not getattr(self, "_layout_height_pinned", False):
+        if (
+            height == self._last_applied_viewer_height
+            and self.viewer.height() == height
+            and not getattr(self, "_layout_height_pinned", False)
+        ):
             return
         # 🐛 记录本次高度增量：外层聊天列表（main_widget）据此做滚动锚定补偿
         # （Qt 滚动区无 scroll anchoring，卡片高度变化时视口内容会被推走）。
@@ -4394,6 +4399,8 @@ class MessageCard(SimpleCardWidget):
         v = self.viewer
         if v is None:
             return
+        if isinstance(v, CodeWebViewer):
+            v.set_full_card_height(self.role == "assistant")
         v.codeActionRequested.connect(self.actionRequested)
         v.contextActionRequested.connect(self.contextActionRequested)
         if self.role == "welcome":

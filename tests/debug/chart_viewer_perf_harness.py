@@ -62,7 +62,7 @@ QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)  # WebEngine/qfluentw
 app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
 from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
-from app.utils.diff_viewer import _load_html_to_webview  # noqa: E402
+from PyQt5.QtCore import QDir, QTemporaryFile, QUrl  # noqa: E402
 from app.widgets.cards.settings.chart_viewer_card import build_chart_viewer_html  # noqa: E402
 
 # ── 常量 ──────────────────────────────────────────────────────────────────────
@@ -219,10 +219,14 @@ class Group:
 
 
 def load_html(view, html: str):
-    """生产同路径加载（diff_viewer._load_html_to_webview：临时文件 + setUrl），返回 (load_ms, ok)"""
-    tmp_files: list = []
+    """在旧 Qt 对照视图中用本地文件加载，避免 setHtml 的尺寸限制。"""
     t0 = time.perf_counter()
-    _load_html_to_webview(view, html, tmp_files)
+    document = QTemporaryFile(QDir.temp().filePath("chart-probe-XXXXXX.html"), view)
+    content = html.encode("utf-8")
+    if not document.open() or document.write(content) != len(content):
+        raise OSError(document.errorString())
+    document.close()
+    view.setUrl(QUrl.fromLocalFile(document.fileName()))
     loop = QEventLoop()
     state = {"ok": None}
 

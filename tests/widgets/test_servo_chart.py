@@ -1,0 +1,419 @@
+"""验证工作台图表页通过原生 Servo 进程加载、绘制、调整视口和回传 PNG。"""
+
+import base64
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+from PyQt5 import sip
+from PyQt5.QtCore import QCoreApplication, QEvent, QPoint, QPointF, Qt
+from PyQt5.QtGui import QColor, QImage, QMouseEvent, QWheelEvent
+import psutil
+import pytest
+
+from app.widgets.chart_svg import CHART_SVG_SCRIPT
+from tools.eol_guard import write_text_keep_eol
+from app.widgets.cards.settings.chart_viewer_card import ChartViewerCard
+from app.widgets.servo_view import servo_host_path
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_chart_view_uses_native_servo(qtbot, qapp):
+    card = ChartViewerCard()
+    card.resize(600, 420)
+    card.show()
+    view = card._webview
+    failures = []
+    view.renderFailed.connect(failures.append)
+
+    def evaluate(script):
+        result = []
+        view.runJavaScript(script, result.append)
+        qtbot.waitUntil(lambda: bool(result or failures), timeout=10000)
+        assert not failures, failures
+        return result[0]
+
+    def load(mode, data):
+        with qtbot.waitSignal(view.loadFinished, timeout=30000) as signal:
+            card.load_chart(mode, base64.b64encode(data.encode()).decode())
+        assert signal.args == [True], failures
+
+    try:
+        svg = '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="80"><rect width="160" height="80" fill="red"/></svg>'
+        load("svg", svg)
+        pid = view._process.processId()
+        assert evaluate("window._chartType") == "svg"
+
+        def red_center():
+            image = view.grab().toImage()
+            return image.pixelColor(image.rect().center()) == QColor("red")
+
+        qtbot.waitUntil(red_center, timeout=10000)
+        initial_width = evaluate("innerWidth")
+        card.resize(card.width() + 80, card.height())
+        qtbot.waitUntil(lambda: evaluate("innerWidth") == initial_width + 80, timeout=10000)
+
+        def scroll(amount, modifiers):
+            center = view.rect().center()
+            qapp.sendEvent(
+                view,
+                QWheelEvent(
+                    QPointF(center),
+                    QPointF(view.mapToGlobal(center)),
+                    QPoint(),
+                    QPoint(0, amount),
+                    Qt.NoButton,
+                    modifiers,
+                    Qt.ScrollUpdate,
+                    False,
+                ),
+            )
+
+        # 鼠标悬停在页面上，键盘焦点仍在卡片头部。只有滚轮事件携带 Ctrl。
+        card._export_btn.setFocus()
+        assert not view.hasFocus()
+        scroll(120, Qt.ControlModifier)
+        qtbot.waitUntil(
+            lambda: "scale(1.15)" in evaluate("document.querySelector('svg').style.transform"), timeout=5000
+        )
+        scroll(-120, Qt.ControlModifier)
+        qtbot.waitUntil(lambda: "scale(1)" in evaluate("document.querySelector('svg').style.transform"), timeout=5000)
+
+        exported = []
+        card._save_png = lambda name, data: exported.append(QImage.fromData(base64.b64decode(data), "PNG"))
+        card._on_export_clicked()
+        qtbot.waitUntil(lambda: bool(exported), timeout=10000)
+        assert not exported[0].isNull()
+        assert exported[0].width() > 160
+
+        load("html", '<button style="width:100px;height:40px">查看差异</button>')
+        center = evaluate("""(() => {
+            const button = document.querySelector("button");
+            button.onclick = () => {window.clicked = true};
+            const r = button.getBoundingClientRect();
+            return [r.x + r.width / 2, r.y + r.height / 2];
+        })()""")
+        qtbot.mouseClick(view, Qt.LeftButton, pos=QPoint(*map(round, center)))
+        qtbot.waitUntil(lambda: evaluate("window.clicked") is True, timeout=5000)
+        card._export_btn.setFocus()
+        original = evaluate("innerWidth")
+        scroll(120, Qt.NoModifier)
+        assert evaluate("innerWidth") == original
+        scroll(120, Qt.ControlModifier)
+        qtbot.waitUntil(lambda: evaluate("innerWidth") < original, timeout=5000)
+        scroll(-120, Qt.ControlModifier)
+        qtbot.waitUntil(lambda: evaluate("innerWidth") == original, timeout=5000)
+
+        load("echarts", '{"series":[{"type":"pie","data":[{"value":4,"name":"A"}]}]}')
+        assert evaluate("document.querySelectorAll('canvas').length") >= 1
+        with qtbot.waitSignal(view.loadFinished, timeout=10000):
+            card.clear()
+        assert not card._export_ready
+        assert evaluate("location.href") == "about:blank"
+    finally:
+        card.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    assert sip.isdeleted(view)
+    qtbot.waitUntil(lambda: not psutil.pid_exists(pid), timeout=5000)
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_expanded_svg_keeps_visible_text_and_stable_frames_when_zoomed(qtbot, qapp):
+    import hashlib
+
+    card = ChartViewerCard()
+    qtbot.addWidget(card)
+    card.resize(580, 340)
+    card.show()
+    view = card._webview
+    svg = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 120">
+        <rect width="280" height="120" fill="white"/>
+        <rect x="40" y="15" width="200" height="85" rx="9" fill="#d8e8ff"/>
+        <text x="140" y="65" fill="#172445" text-anchor="middle" font-size="24">节点文字</text></svg>"""
+    with qtbot.waitSignal(view.loadFinished, timeout=10000):
+        card.load_chart("svg", base64.b64encode(svg.encode()).decode())
+
+    def js(script):
+        result = []
+        view.runJavaScript(script, result.append)
+        qtbot.waitUntil(lambda: bool(result))
+        return result[0]
+
+    qtbot.waitUntil(lambda: js("!!document.querySelector('[data-dfx-glyphs] path')"))
+    for delta in (0, 120, 120, -120):
+        if delta:
+            old = js("document.querySelector('svg').style.transform")
+            center = view.rect().center()
+            wheel = QWheelEvent(QPointF(center), QPointF(view.mapToGlobal(center)), QPoint(), QPoint(0, delta),
+                                Qt.NoButton, Qt.ControlModifier, Qt.ScrollUpdate, False)
+            qapp.sendEvent(view, wheel)
+            qtbot.waitUntil(lambda: js("document.querySelector('svg').style.transform") != old)
+        x, y, w, h = js("""(() => {
+            const r = document.querySelector('svg').getBoundingClientRect();
+            return [r.x+r.width*0.26, r.y+r.height*0.32, r.width*0.48, r.height*0.28];
+        })()""")
+        dpr = view.devicePixelRatioF()
+
+        def glyph_frame():
+            tile = view.grab().toImage().copy(*(round(n*dpr) for n in (x,y,w,h)))
+            dark = sum(tile.pixelColor(col,row).lightness() < 105
+                       for col in range(0,tile.width(),2) for row in range(0,tile.height(),2))
+            return dark, hashlib.sha256(tile.constBits().asstring(tile.byteCount())).digest()
+
+        qtbot.waitUntil(lambda: glyph_frame()[0] > 16)
+        qtbot.wait(120)
+        count, pixels = glyph_frame()
+        assert count > 16
+        for _ in range(4):
+            qtbot.wait(60)
+            assert glyph_frame()[1] == pixels
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_widget_fence_executes_with_theme_bridge_and_reports_height(qtbot):
+    from app.widgets.card_render_core import _WIDGET_CSP
+    from app.widgets.card_viewers import CodeWebViewer
+
+    view = CodeWebViewer()
+    qtbot.addWidget(view)
+    view.resize(520, 260)
+    view.show()
+    qtbot.waitUntil(lambda: view._is_js_ready, timeout=15000)
+    js = view._run_js_sync
+    js("window.addEventListener('message', e => { if (e.data.demo) window.demo = e.data.demo });")
+    widget = ("<article style='height:175px'>互动</article><script>__drifoxBridge.getTheme()"
+              ".then(t => parent.postMessage({demo: typeof t.isDark}, '*'));</script>")
+    view.append_chunk("```widget\n" + widget + "\n```")
+    qtbot.waitUntil(lambda: js("window.demo") == "boolean")
+    qtbot.waitUntil(lambda: js("document.querySelector('iframe')?.style.height") == "175px")
+    assert js("""(() => {
+        const frame = document.querySelector('iframe');
+        const doc = new DOMParser().parseFromString(frame.srcdoc, 'text/html');
+        return [frame.sandbox.value, doc.querySelector('meta[http-equiv]').content];
+    })()""") == ["allow-scripts", _WIDGET_CSP]
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_running_tool_ring_changes_visible_pixels(qtbot):
+    import json
+
+    from app.widgets.card_render_core import _render_tool_streaming_block
+    from app.widgets.card_viewers import CodeWebViewer
+
+    chat = CodeWebViewer()
+    qtbot.addWidget(chat)
+    chat.resize(440, 140)
+    chat.show()
+    qtbot.waitUntil(lambda: chat._is_js_ready, timeout=15000)
+    tool = _render_tool_streaming_block("pending", "read", "example.py")
+    js = chat._run_js_sync
+    js(f"document.querySelector('#content-placeholder').innerHTML = {json.dumps(tool)}")
+    if js("matchMedia('(prefers-reduced-motion: reduce)').matches"):
+        assert js("getComputedStyle(document.querySelector('.dfx-ring-turn')).animationName") == "none"
+        return
+    x, y, w, h = js("""(() => {
+        const r = document.querySelector('.tool-streaming-spinner').getBoundingClientRect();
+        return [r.x, r.y, r.width, r.height];
+    })()""")
+    scale = chat.devicePixelRatioF()
+    rect = [round(v * scale) for v in (x, y, w, h)]
+    assert min(rect[2:]) > 0
+
+    def pixels():
+        frames = []
+        chat.captureFrame(frames.append)
+        qtbot.waitUntil(lambda: bool(frames))
+        image = frames[0].copy(*rect)
+        return image.constBits().asstring(image.byteCount())
+
+    first = pixels()
+    qtbot.waitUntil(lambda: pixels() != first, timeout=2000)
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_expanded_flowcharts_preserve_labels_colors_and_aspect(qtbot, tmp_path):
+    chrome = shutil.which("chromium") or shutil.which("google-chrome")
+    if not chrome:
+        candidates = [
+            Path(os.environ.get("ProgramFiles", "")) / "Google/Chrome/Application/chrome.exe",
+            Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        ]
+        chrome = next((str(p) for p in candidates if p.is_file()), None)
+    if not chrome:
+        pytest.skip("需要 headless Chromium 生成已完成布局的原始聊天图表")
+
+    mermaid = (Path(__file__).resolve().parents[2] / "app/resources/web/vendor/mermaid.min.js").as_uri()
+    page = tmp_path / "chat.html"
+    write_text_keep_eol(
+        page,
+        f"""<!doctype html><meta charset="utf-8"><script src="{mermaid}"></script>
+<style>:root{{--panel:#aaccdd;--line:#2752ae}} .box{{fill:var(--panel)}} .wire{{stroke:var(--line)}}</style>
+<svg id="inline" viewBox="0 0 220 100"><rect class="box" width="220" height="70"/>
+<text x="10" y="38">Markdown 正文</text><path class="wire" d="M110 70v25"/></svg>
+<div id="diagram"></div><pre id="result"></pre><script>{CHART_SVG_SCRIPT}
+mermaid.initialize({{startOnLoad:false,securityLevel:'strict',theme:'base'}});
+mermaid.render('flow', 'flowchart TD\\n A[提问] -->|检查| B{{内容有结构吗}}; B --> C[完成]').then(r=>{{
+    diagram.innerHTML=r.svg;
+    result.textContent=[diagram.firstElementChild, inline].map(el=>
+        btoa(unescape(encodeURIComponent(_standaloneChartSvg(el))))).join(' ');
+}});
+</script>""",
+    )
+    output = subprocess.run(
+        [
+            chrome,
+            "--headless",
+            "--disable-gpu",
+            "--disable-extensions",
+            "--no-first-run",
+            "--user-data-dir=" + str(tmp_path / "profile"),
+            "--virtual-time-budget=7000",
+            "--dump-dom",
+            page.as_uri(),
+        ],
+        capture_output=True,
+        timeout=30,
+        check=True,
+    )
+    match = re.search(rb'<pre id="result">([A-Za-z0-9+/=]+) ([A-Za-z0-9+/=]+)</pre>', output.stdout)
+    assert match, "未生成两个放大预览载荷"
+    card = ChartViewerCard()
+    qtbot.addWidget(card)
+    card.resize(520, 260)
+    card.show()
+    view = card._webview
+    for mode, data in zip(("mermaid", "svg"), match.groups(), strict=True):
+        with qtbot.waitSignal(view.loadFinished, timeout=30000) as loaded:
+            card.load_chart(mode, data.decode())
+        assert loaded.args == [True]
+        results = []
+        view.runJavaScript(
+            """(() => {
+            const svg = document.querySelector('svg'), r = svg.getBoundingClientRect();
+            const [x,y,w,h] = svg.getAttribute('viewBox').trim().split(/[ ,]+/).map(Number);
+            return [svg.textContent, svg.querySelectorAll('foreignObject').length,
+                    r.width/r.height, w/h, r.top >= 0 && r.bottom <= innerHeight, w, h];
+        })()""",
+            results.append,
+        )
+        qtbot.waitUntil(lambda: bool(results))
+        labels, foreign, ratio, expected_ratio, fitted, w, h = results[0]
+        assert foreign == 0 and fitted and ratio == pytest.approx(expected_ratio, abs=0.01)
+        exported = []
+        card._save_png = lambda name, data: exported.append(QImage.fromData(base64.b64decode(data), "PNG"))
+        card._on_export_clicked()
+        qtbot.waitUntil(lambda: bool(exported), timeout=10000)
+        png = exported[0]
+        assert (png.width(), png.height()) == (round(w * 3), round(h * 3))
+        if mode == "mermaid":
+            assert all(label in labels for label in ["提问", "检查", "内容有结构吗", "完成"])
+            # 首个节点内必须有实际暗色字形，DOM 上存在文字不足以证明已绘制。
+            top = png.copy(png.width() // 2 - 28, 30, 56, 55)
+            assert any(top.pixelColor(x, y).lightness() < 110 for x in range(top.width()) for y in range(top.height()))
+        else:
+            assert "Markdown 正文" in labels
+            assert png.pixelColor(8, 8) == QColor("#aaccdd")
+            assert png.pixelColor(330, 240).blue() > png.pixelColor(330, 240).red() + 70
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_chat_chart_toolbar_uses_servo_styles_and_preserves_source(qtbot, qapp):
+    from xml.etree import ElementTree
+    from app.widgets.card_viewers import CodeWebViewer
+
+    chat = CodeWebViewer()
+    qtbot.addWidget(chat)
+    chat.resize(560, 350)
+    chat.show()
+    qtbot.waitUntil(lambda: chat._is_js_ready, timeout=15000)
+    chat.append_chunk("""正文
+
+```mermaid
+flowchart TD
+A[提问] -->|检查| B{内容有结构吗}
+B --> C[完成]
+```
+
+```svg
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="160" viewBox="0 0 300 160">
+<style>.wire{stroke:var(--line);stroke-width:4}</style>
+<rect width="300" height="80" fill="var(--box)"/><text x="20" y="38">内联图</text>
+<foreignObject x="165" y="95" width="95" height="32">
+<div xmlns="http://www.w3.org/1999/xhtml" style="text-align:center">流程说明</div></foreignObject>
+<path class="wire" d="M150 80v60"/></svg>
+```""")
+    chat.finish_streaming()
+    js = chat._run_js_sync
+    qtbot.waitUntil(lambda: bool(js("document.querySelectorAll('#content-placeholder .chart-toolbar').length === 2")))
+    preview = ".mermaid-block.mermaid-outlined > .mermaid-preview"
+    qtbot.waitUntil(lambda: bool(js(f"document.querySelector('{preview}')?.naturalWidth")), timeout=15000)
+    # 用原图节点定位预览中的文字区域，排除边框与箭头。
+    center = js("""(() => {
+        const block = document.querySelector('.mermaid-block'), svg = block.querySelector('svg');
+        block.classList.remove('mermaid-outlined');
+        const r = svg.getBoundingClientRect(), n = svg.querySelector('.node rect').getBoundingClientRect();
+        block.classList.add('mermaid-outlined');
+        const p = block.querySelector('img').getBoundingClientRect();
+        return [p.x + (n.x + n.width/2 - r.x) / r.width * p.width,
+                p.y + (n.y + n.height/2 - r.y) / r.height * p.height];
+    })()""")
+    frames = []
+    chat.captureFrame(frames.append)
+    qtbot.waitUntil(lambda: bool(frames), timeout=5000)
+    frame = frames[0]
+    scale = chat.devicePixelRatioF()
+    cx, cy = (round(v * scale) for v in center)
+    glyphs = [frame.pixelColor(x, y)
+              for x in range(cx - round(10 * scale), cx + round(10 * scale))
+              for y in range(cy - round(5 * scale), cy + round(5 * scale))]
+    assert sum(c.alpha() > 200 and c.lightness() < 120 for c in glyphs) >= 7
+    # 命中工具栏真实按钮时，聊天 WebView 应显示手形光标。
+    chat.resize(560, 850)
+    qtbot.wait(150)
+    pos = js("""(() => {
+        const r = document.querySelector('.mermaid-block .chart-toolbar button').getBoundingClientRect();
+        return [r.left + r.width / 2, r.top + r.height / 2];
+    })()""")
+    qapp.sendEvent(chat, QMouseEvent(QEvent.MouseMove, QPointF(*pos), Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+    qtbot.waitUntil(lambda: chat.cursor().shape() == Qt.PointingHandCursor)
+    expanded = []
+    saved = []
+    direct_png = []
+    chat.chartExpandRequested.connect(lambda kind, payload: expanded.append((kind, payload)))
+    chat.saveWidgetFileRequested.connect(lambda _, payload: saved.append(base64.b64decode(payload).decode()))
+    chat.saveChartPngRequested.connect(lambda _, data: direct_png.append(QImage.fromData(base64.b64decode(data))))
+    card = ChartViewerCard()
+    qtbot.addWidget(card)
+    card.resize(560, 360)
+    card.show()
+    for dark, box, line in [(False, "#aaccdd", "#2752ae"), (True, "#304250", "#f88a30")]:
+        js(f"document.documentElement.style.setProperty('--box','{box}');"
+           f"document.documentElement.style.setProperty('--line','{line}');window._applyChartTheme({str(dark).lower()})")
+        js("document.querySelectorAll('.svg-widget-host button').forEach(b => b.click())")
+        qtbot.waitUntil(lambda: bool(expanded and saved))
+        kind, data = expanded.pop()
+        assert kind == "svg"
+        assert "var(--box)" in saved.pop()
+        diagram = ElementTree.fromstring(base64.b64decode(data))
+        assert diagram.find(".//{*}foreignObject") is None
+        assert "流程说明" in [el.text for el in diagram.findall(".//{*}text")]
+        with qtbot.waitSignal(card._webview.loadFinished, timeout=15000):
+            card.load_chart(kind, data)
+        images = []
+        card._save_png = lambda _, data: images.append(QImage.fromData(base64.b64decode(data)))
+        card._on_export_clicked()
+        qtbot.waitUntil(lambda: bool(images), timeout=10000)
+        assert images[0].pixelColor(18, 18) == QColor(box)
+        assert images[0].pixelColor(450, 350) == QColor(line)
+
+    js("document.querySelectorAll('.mermaid-block button').forEach(b => b.click())")
+    qtbot.waitUntil(lambda: bool(expanded and direct_png), timeout=15000)
+    kind, data = expanded.pop()
+    diagram = ElementTree.fromstring(base64.b64decode(data))
+    assert kind == "mermaid"
+    labels = set(diagram.itertext())
+    assert {"提问", "检查", "内容有结构吗", "完成"} <= labels
+    png = direct_png[0]
+    assert png.width() > 100 and png.height() > png.width()

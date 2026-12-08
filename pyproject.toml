@@ -23,7 +23,6 @@ classifiers = [
 # 核心运行时依赖
 dependencies = [
     "PyQt5>=5.15.0,<5.15.16",
-    "PyQtWebEngine>=5.15.0,<5.15.7",
     "PyQt-Fluent-Widgets",
     "loguru>=0.7.0",
     "openai>=1.0.0",
@@ -52,9 +51,8 @@ dependencies = [
     # LSP 集成 (Language Server Protocol)
     "pygls>=2.0.0",
     "lsprotocol",
-    # Windows 平台上 pyqt5-qt5 / pyqtwebengine-qt5 仅 5.15.2 提供 win_amd64 wheel
+    # Windows 平台上 pyqt5-qt5 仅 5.15.2 提供 win_amd64 wheel
     "pyqt5-qt5>=5.15.2,<5.15.3; sys_platform == 'win32'",
-    "pyqtwebengine-qt5>=5.15.2,<5.15.3; sys_platform == 'win32'",
     "pywinpty>=3.0.5 ; sys_platform == 'win32'",
     "keyring>=25.0.0",
     # keyring 的 Windows 凭证库后端（WinVaultKeyring）需要 win32cred。keyring 会优先
@@ -62,6 +60,12 @@ dependencies = [
     # 回退，直接提供 pywin32 走回退分支最稳
     "pywin32>=306 ; sys_platform == 'win32'",
     "windows-toasts>=1.4,<2; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+legacy-webengine = [
+    "PyQtWebEngine>=5.15.0,<5.15.7",
+    "pyqtwebengine-qt5>=5.15.2,<5.15.3; sys_platform == 'win32'",
 ]
 
 # 依赖组（供 uv sync --group / --all-groups 使用）

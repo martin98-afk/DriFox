@@ -376,18 +376,17 @@ def test_estimated_height_ignores_embedded_image_bytes(qapp):
     assert estimate(40, "说明", ["a.png", "b.png"]) == estimate(40, "说明", ["a.png"]) > short
 
 
-def test_grouped_tool_results_share_one_reply_height_cap(qapp, monkeypatch):
-    from app.widgets.card_viewers import CodeWebViewer
+def test_grouped_tool_results_share_one_placeholder_estimate(qapp):
+    from app.main_widget import _MAX_ESTIMATED_CARD_H
 
     win = _make_win()
     viewport = QWidget()
     win.chat_scroll_area.viewport = lambda: viewport
     reply = [{"role": "assistant", "content": "说明"}, {"role": "tool", "content": "结果\n" * 2000}]
     height = win._estimate_batch_height(reply)
-    assert CodeWebViewer.MAX_HEIGHT <= height < CodeWebViewer.MAX_HEIGHT + 300
+    assert height == _MAX_ESTIMATED_CARD_H + 150
     assert win._estimate_batch_height(reply * 20) == height
-    monkeypatch.setenv("DRIFOX_QT_RENDERER", "1")
-    assert win._estimate_batch_height([{"role": "assistant", "content": "原生长回复\n" * 2000}]) > height
+    assert win._estimate_batch_height([{"role": "assistant", "content": "长回复\n" * 2000}]) == height
 
 
 if __name__ == "__main__":

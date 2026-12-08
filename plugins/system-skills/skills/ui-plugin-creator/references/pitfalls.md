@@ -452,36 +452,9 @@ def test_css_has_single_brace(render_mod):
 
 ---
 
-## 22. Chromium 83 禁用特性（Qt 5.15.2 的 WebEngine）
+## 22. 用嵌入的 Servo 验证网页布局
 
-**症状**：本机 Chrome 预览一切正常，宿主 QWebEngineView 里布局错乱 / 横向溢出。
-
-**原因**：Qt 5.15.2 内置 **Chromium 83**（2020 年版本），比当下浏览器落后数代。
-宿主已知约束：mermaid 10 需 polyfill（因缺
-`structuredClone`）。
-
-**禁用清单与替代**：
-
-| 不可用 | 最低版本 | 替代方案 |
-|--------|---------|---------|
-| flex `gap` | 84 | 用 `margin`（`.col { margin-right: 2px }`） |
-| `aspect-ratio` | 84 | `width:100%; padding-bottom:100%` 撑正方形 |
-| `:has()` | 105 | JS 加类 |
-| CSS 嵌套 | 112 | 展平写 |
-| `min()` / `max()` | 79 / 75 | 可用但混用易踩，尺寸统一 px |
-| `::-webkit-tooltip` | — | **不存在**，原生 tooltip 无法定制（见第 24 条） |
-
-**可用**：`flex` 全部属性、`grid`、`@media`、`::after` + `attr()`、
-`transform`、CSS 变量、`position: sticky`。
-
-```python
-# ❌ Chromium 83 下 gap 无效（元素贴边）
-.tu-week { display: flex; gap: 2px; }
-
-# ✅ 用 margin
-.tu-week { display: flex; }
-.tu-cell { margin-right: 2px; margin-bottom: 2px; }
-```
+标准发行包使用 Servo 0.8。flex `gap` 已通过实际元素间距验证。对需要精确尺寸的元素，检查 `getBoundingClientRect()` 或截图。当前普通块的 `aspect-ratio` 能解析，但仍可能按内容高度布局。使用显式父元素类和独立网格列，当前宿主未通过 `:has()` 和 `subgrid` 探测。
 
 ---
 
@@ -507,7 +480,7 @@ def test_css_has_single_brace(render_mod):
 ```
 
 **月/日标签的窄屏处理**：标签宽度固定、容器宽度运行时才知道，只能靠媒体查询近似
-（Chromium 83 支持 `@media`）：
+：
 
 ```html
 <span class="tu-month">10<span class="tu-month-suffix">月</span></span>
@@ -524,7 +497,7 @@ def test_css_has_single_brace(render_mod):
 且明暗跟随操作系统而非 Qt 主题。
 
 **原因**：`title` 属性由 **OS 绘制**，插件无法控制其任何样式
-（Chromium 83 无 `::-webkit-tooltip` 可覆盖，见第 22 条）。
+。
 `prefers-color-scheme` 跟随 OS 而非 `theme_manager`，Qt 暗色 + OS 亮色时不生效。
 
 **修法**：`data-tip` + `::after`：

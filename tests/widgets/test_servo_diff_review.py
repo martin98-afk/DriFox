@@ -1,0 +1,103 @@
+"""通过 Servo 中的审阅按钮验证路径、复制和评论的宿主回调。"""
+
+import json
+from pathlib import Path
+
+import pytest
+from PyQt5.QtGui import QDesktopServices
+from PyQt5.QtWidgets import QApplication, QTextEdit, QWidget
+
+from app.utils.diff_html import DiffHtmlGenerator, ToolPayloadHtmlGenerator
+from app.utils.diff_viewer import DiffViewerWindow
+from app.widgets.cards.settings.diff_viewer_card import DiffViewerCard
+from app.widgets.diff_review_bridge import ReviewBridge
+from app.widgets.diff_review_tab import DiffReviewView
+from app.widgets.servo_view import servo_host_path
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_review_actions_in_servo(qtbot, tmp_path, monkeypatch):
+    host = QWidget()
+    qtbot.addWidget(host)
+    owner = QWidget(host)
+    owner.input_area = QTextEdit(owner)
+    owner._current_session_id = "chat"
+    host.get_current_window = lambda: owner
+    view = DiffReviewView(owner, tmp_path, lambda parent: ReviewBridge(host, owner, "chat", parent))
+    view.resize(420, 280)
+    view.show()
+    opened = []
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: opened.append(url.toLocalFile()))
+    source = tmp_path / "a.py"
+    source.touch()
+    html = DiffHtmlGenerator.generate_html_report("--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-old\n+new\n")
+    with qtbot.waitSignal(view.loadFinished, timeout=30000):
+        view.load_report(html)
+
+    def evaluate(script):
+        result = []
+        view.runJavaScript(script, result.append)
+        qtbot.waitUntil(lambda: bool(result), timeout=5000)
+        return result[0]
+
+    qtbot.waitUntil(lambda: evaluate("!!document.querySelector('.line-action')"), timeout=10000)
+    evaluate("""document.querySelector('.open-source').click();
+        document.querySelector('.copy-path').click(); document.querySelector('.line-action').click();
+        const note=document.querySelector('textarea'); note.value='补充边界检查';
+        note.dispatchEvent(new Event('input')); document.querySelector('[type=submit]').click()""")
+    qtbot.waitUntil(lambda: "补充边界检查" in owner.input_area.toPlainText())
+    assert opened and source.samefile(opened[0])
+    assert QApplication.clipboard().text() == "a.py"
+
+@pytest.mark.parametrize("window", [False, True], ids=["card", "dialog"])
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_preview_link_copy_and_document_cleanup(qtbot, tmp_path, monkeypatch, window):
+    monkeypatch.chdir(tmp_path)
+    preview = DiffViewerWindow() if window else DiffViewerCard()
+    qtbot.addWidget(preview.widget if window else preview)
+    view = preview._webview
+    preview.show()
+
+    def evaluate(script):
+        results = []
+        view.runJavaScript(script, results.append)
+        qtbot.waitUntil(lambda: bool(results), timeout=5000)
+        return results[0]
+
+    name = "a%20+b.py"
+    target = tmp_path / name
+    target.touch()
+    opened = []
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: opened.append(Path(url.toLocalFile())))
+    report = DiffHtmlGenerator.generate_html_report(f"--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-old\n+new")
+    with qtbot.waitSignal(view.loadFinished, timeout=30000):
+        preview.load_html(report)
+    first = Path(view.url().toLocalFile())
+
+    def click_file():
+        evaluate("document.querySelector('.fh-path').click()")
+        return bool(opened)
+
+    qtbot.waitUntil(click_file, timeout=5000)
+    assert opened[0] == target
+    args = {"内容": "<script>plain text only</script>" + "图表" * 60000, "count": 3}
+    report = ToolPayloadHtmlGenerator.generate_html_report("write", "abc", args, light=True)
+    with qtbot.waitSignal(view.loadFinished, timeout=30000):
+        preview.load_html(report)
+    qtbot.waitUntil(lambda: not first.exists())
+    second = Path(view.url().toLocalFile())
+
+    def click_copy():
+        evaluate("document.querySelector('.cbtn').click()")
+        return QApplication.clipboard().text().startswith("{")
+
+    QApplication.clipboard().clear()
+    qtbot.waitUntil(click_copy, timeout=5000)
+    assert json.loads(QApplication.clipboard().text()) == args
+    if window:
+        preview.close()
+        qtbot.waitUntil(lambda: preview.widget is None)
+        assert preview not in DiffViewerWindow._instances
+    else:
+        preview.clear()
+    qtbot.waitUntil(lambda: not second.exists(), timeout=5000)

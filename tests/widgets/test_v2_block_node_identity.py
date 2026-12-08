@@ -39,10 +39,8 @@ def test_block_nodes_only_counts_wrappers():
 
 def test_after_patch_deduplicates_only_matching_injected_nodes(qtbot):
     """同一真实页面覆盖分组、自身/后代 ID、合法但与 Object 原型重名的 ID。"""
-    from app.core.infra.webengine_profile import init_shared_web_profile
     from app.widgets.card_viewers import CodeWebViewer
 
-    init_shared_web_profile()
     viewer = CodeWebViewer()
     qtbot.addWidget(viewer)
     viewer.show()

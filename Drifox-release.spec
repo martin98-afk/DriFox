@@ -1,7 +1,10 @@
 # -*- mode: python ; coding: utf-8 -*-
 """DriFox 桌面发行包。"""
+import json
 import os
 import platform
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -17,6 +20,35 @@ if sys.platform == "win32":
     binaries = [(str(Path(winpty_dir) / name), "winpty") for name in ("OpenConsole.exe", "winpty-agent.exe")]
 
 root = Path(SPECPATH)
+
+# Cargo 的产物消息包含实际可执行文件路径，兼容 CARGO_TARGET_DIR。
+manifest = root / "native" / "servo-host" / "Cargo.toml"
+build_env = os.environ.copy()
+build_env.setdefault("PYTHON3", sys.executable)
+build_env.setdefault("PYTHON", sys.executable)
+cargo_args = ["cargo", "build", "--release", "--locked", "--manifest-path", str(manifest),
+              "--message-format=json-render-diagnostics"]
+if sys.platform == "linux":
+    # 带开发库的构建机使用同一个 Servo 宿主渲染聊天和视频。
+    pkg_config = shutil.which("pkg-config")
+    media_modules = ["gstreamer-play-1.0", "gstreamer-webrtc-1.0", "gstreamer-gl-egl-1.0",
+                     "gstreamer-app-1.0", "gstreamer-audio-1.0", "gstreamer-video-1.0"]
+    if pkg_config and subprocess.run([pkg_config, "--exists", *media_modules]).returncode == 0:
+        cargo_args.extend(["--features", "media-gstreamer"])
+        print("Servo 宿主启用系统 GStreamer 媒体后端", flush=True)
+    else:
+        print("未检测到 GStreamer 开发库，Servo 宿主使用无视频解码的构建", flush=True)
+artifacts = subprocess.run(
+    cargo_args,
+    check=True, stdout=subprocess.PIPE, encoding="utf-8", env=build_env,
+)
+for line in artifacts.stdout.splitlines():
+    artifact = json.loads(line)
+    if artifact.get("executable") and artifact["target"]["name"] == "drifox-servo-host":
+        binaries.append((artifact["executable"], "native/bin"))
+        break
+else:
+    raise RuntimeError("Cargo 未生成 drifox-servo-host")
 a = Analysis(
     [str(root / "main.py")],
     pathex=[SPECPATH],

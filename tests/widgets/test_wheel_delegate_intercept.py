@@ -36,9 +36,6 @@ QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
 @pytest.fixture()
 def viewer(qtbot):
-    from app.core.infra.webengine_profile import init_shared_web_profile
-
-    init_shared_web_profile()
     from app.widgets.card_viewers import CodeWebViewer
 
     try:

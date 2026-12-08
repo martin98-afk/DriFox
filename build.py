@@ -203,6 +203,9 @@ _hidden_imports = [
 # 打包排除：由插件自包含 deps/ 提供（codegraph-tools / desktop-automation），
 # 不打进主程序，运行时靠插件 sys.path 注入加载
 _exclude_modules = [
+    "PyQt5.QtWebEngine",
+    "PyQt5.QtWebEngineWidgets",
+    "PyQt5.QtWebEngineCore",
     "codegraph",
     "pynput",
     "mss",
@@ -240,7 +243,7 @@ vendor_dir = "app/resources/web/vendor"
 bundle_data = [
     ("plugins", "plugins"),
     *((f"{vendor_dir}/{name}", vendor_dir) for name in (
-        "chromium83-polyfill.js", "mermaid.min.js", "echarts.min.js", "echarts-wordcloud.min.js",
+        "chromium83-polyfill.js", "mermaid-svg-metrics.js", "mermaid.min.js", "echarts.min.js", "echarts-wordcloud.min.js",
     )),
     (f"{vendor_dir}/katex", f"{vendor_dir}/katex"),
 ]

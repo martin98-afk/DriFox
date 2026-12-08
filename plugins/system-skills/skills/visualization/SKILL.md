@@ -5,7 +5,7 @@ description: 可视化优先输出技能。凡回答涉及以下场景必须先�
 
 # DriFox 可视化输出规范
 
-> 架构事实：消息卡片是 **innerHTML 注入 + Chromium 83**，不是完整 web 沙箱。
+> DriFox 用 Servo 0.8 渲染消息卡片。宿主把静态 HTML 与 SVG 注入正文，把交互脚本装入独立的 widget iframe。
 > 需要执行脚本时唯一通道是 ` ```widget ` 围栏（沙箱 iframe + `__drifoxBridge` 白名单）；` ```html ` 与内联 SVG 里的 `<script>` 一律不执行。
 
 ## 第一动作：先想视觉，再想文字
@@ -52,14 +52,14 @@ description: 可视化优先输出技能。凡回答涉及以下场景必须先�
 |------|--------|
 | `references/svg-guide.md` | 画任何 SVG 前**必读**：示意图三分法、CJK 字宽公式（不读中文必溢出）、间距公式、字体 style、arrow marker；带动画必读「CSS 动画」节 |
 | `references/echarts-mermaid.md` | 用 echarts/mermaid 前必读：图型路由总表、纯 JSON 约束（禁 formatter/回调/注释）、容器 400px 写死、流式行为 |
-| `references/html-widget.md` | HTML 带交互、UI 效果稿或用主题色前必读：UI 设计专项、Host API 交互桥、CSS 变量、9-ramp 色板、Chromium 83 限制 |
+| `references/html-widget.md` | HTML 带交互、UI 效果稿或用主题色前必读：UI 设计专项、Host API 交互桥、CSS 变量、9-ramp 色板、本地资源和 Servo 布局兼容性 |
 | `references/templates.md` | 套指标卡/对比卡/数据记录卡/交互解释器/决策矩阵/时间线/进度清单/sparkline/状态徽章模板时 |
 | `references/playbooks.md` | 命中监控总览/选型报告/性能排查/数据周报等复合场景，或多图叙事排版时 |
 
 ## 硬约束（任何通道，常驻）
 
 1. **`` ```html `` 与内联 SVG 里的 `<script>` 永不执行**（innerHTML 注入后是死代码），交互走 Host API。要真执行脚本必须换 ` ```widget ` 围栏（沙箱 iframe，见「交互通道」节）。
-2. **Chromium 83**：`context-stroke`、`:has()`、`subgrid`、`aspect-ratio`、`transform-box: fill-box` 不可用（fill-box 使动画 origin 静默失效）；flex/grid/CSS 变量/圆角可用。
+2. HTML 组件可用 flex `gap` 排列元素。依赖宽高比、父选择器或 SVG 变换时，按 `references/html-widget.md` 和 `references/svg-guide.md` 的实测结果选写法。
 3. 禁 `position: fixed`；外层容器透明，背景由宿主提供。
 4. SVG 里不引用外部资源。
 5. 宿主已深浅主题自适配（echarts init、CSS 变量注入），不写死背景色。
@@ -74,7 +74,7 @@ description: 可视化优先输出技能。凡回答涉及以下场景必须先�
 | 要滑块、输入联动、实时计算、点节点改状态 | ` ```widget ` |
 | 数据是表格/序列/层级 | ` ```echarts ` |
 
-` ```widget ` 内容跑在沙箱 iframe 里（源为 opaque，拿不到宿主 DOM / 本地文件 / 网络）。可用能力只有：
+` ```widget ` 内容跑在沙箱 iframe 里（独立 opaque origin，资源类型由 CSP 控制）。可用能力只有：
 
 - `window.__drifoxBridge.getTheme()` → Promise，返回 `{isDark, chartBg, textColor, vars}`
 - `window.__drifoxBridge.sendPrompt(text)` → 把文本当追问发出

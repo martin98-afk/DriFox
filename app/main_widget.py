@@ -4,7 +4,6 @@ from __future__ import annotations
 import contextlib
 import copy
 import ctypes
-import gc
 import heapq
 import os
 import re
@@ -122,12 +121,11 @@ from app.core.infra.memory_governor import (
     _LRU_RENDERER_KEEP_ACTIVE,
     _MAIN_RSS_GATE_SOFT_MB,
     _cleanup_global_lru_caches,
-    _compact_process_heap_after_cleanup,
     _is_sip_deleted,
     effective_render_quota,
-    _run_gc_hook,
 )
 from app.core.infra.rss_sampler import rss_sampler
+from app.core.infra.token_estimator import clear_session_token_caches
 from app.core.tools.tool_permission_controller import ToolPermissionController
 from app.core.infra import window_registry
 
@@ -1756,16 +1754,6 @@ class OpenAIChatToolWindow(ToolWindow):
         # 0 = 现状（切走即走 _clear_chat_area 销毁链，本槽恒 None 无任何副作用）；
         # >0 = 切走时保留最近一个会话的卡片（单名额），快速切回零重建。
         self._kept_session_tab: Optional[dict] = None
-        # [T28 L3] 强回收空闲兜底：_maybe_strong_recycle 原仅事件驱动（流式 chunk /
-        # 流式结束 / 温和层尾部 / 滚动链），用户空闲（不滚动不流式）时即便子进程
-        # RSS 已超阈值也不回收，只能等下一次交互。45s 低频兜底（自身幂等：队列空/
-        # 冷却中/未超阈值均快速返回），覆盖空闲盲区。QTimer(self) 随窗口销毁。
-        self._strong_recycle_timer = QTimer(self)
-        self._strong_recycle_timer.setInterval(45 * 1000)
-        # [T22] 回调改为 _on_strong_recycle_tick：既有强回收之后追加动态阈值闸门
-        # （主进程/renderer 双判据），不新增 timer。
-        self._strong_recycle_timer.timeout.connect(self._on_strong_recycle_tick)
-        self._strong_recycle_timer.start()
         self.toolStartUiSyncRequested.connect(self._handle_tool_start_ui_sync, type=Qt.QueuedConnection)
         self._is_streaming = False
         self._ai_state = "idle"  # 当前 AI 状态（驱动 Tab 边框动画）
@@ -13558,9 +13546,6 @@ class OpenAIChatToolWindow(ToolWindow):
         # 节点预览在懒渲染完成后处理（时间线 widget 已不显示，仅维持数据）
         self._update_node_preview()
         self._refresh_context_usage_indicator()
-        # gc.collect(1)：仅扫年轻代（微秒级）。全代 collect 会 stop-the-world 20~80ms，
-        # 是切会话/翻历史顿挫的根因（与 chat_worker MEM_DIAG 先例同源）
-        QTimer.singleShot(500, lambda: gc.collect(1))
 
     def _first_paint_batch_count(self) -> int:
         """[T-011 §3] 首屏保留的 tail 批次数；2 = 默认（explore T-019 实测 -55.7%），0 = 关闭（旧行为）。"""
@@ -13574,8 +13559,7 @@ class OpenAIChatToolWindow(ToolWindow):
         """估算历史批次对应的一张卡片，给估高留出 15% 余量。"""
         try:
             from app.utils.design_tokens import get_ui_font_size, scale_font_size
-            from app.widgets.card_render_core import _should_use_qt_renderer
-            from app.widgets.card_viewers import CodeWebViewer, PlainTextViewer
+            from app.widgets.card_viewers import PlainTextViewer
 
             viewport = self.chat_scroll_area.viewport()
             viewport_w = max(320, viewport.width() - 40) if viewport is not None else 320
@@ -13583,7 +13567,8 @@ class OpenAIChatToolWindow(ToolWindow):
             cols = max(8, viewport_w // px)
             first = batch[0] if batch and isinstance(batch[0], dict) else {}
             overhead = 150
-            body_cap = CodeWebViewer.MAX_HEIGHT
+            # 首次占位估算与单帧的物理像素预算无关。重建已有卡片时使用实测高度。
+            body_cap = _MAX_ESTIMATED_CARD_H
             if first.get("role") == "user":
                 body_cap = PlainTextViewer.MAX_HEIGHT
                 if first.get("_image_attachments"):
@@ -13597,9 +13582,6 @@ class OpenAIChatToolWindow(ToolWindow):
                 lines = sum(max(1, -(-len(seg) // cols)) for seg in text.split("\n"))
                 body += lines * int(px * 1.65)
                 if body >= body_cap:
-                    # 纯 Qt 长回复按内容展开，只对可能超过网页上限的单条回复检查渲染通道。
-                    if len(batch) == 1 and first.get("role") == "assistant" and _should_use_qt_renderer(content):
-                        body_cap = _MAX_ESTIMATED_CARD_H
                     break
             return min(int((overhead + body) * 1.15), overhead + body_cap)
         except Exception:  # noqa: BLE001 - 估算失败退回保守值
@@ -14274,8 +14256,6 @@ class OpenAIChatToolWindow(ToolWindow):
                     # 新卡可能复用同一地址，残留集合会让新卡被误判「已在视口」
                     # 而永久跳过宽度同步（表现为宽度不跟随窗口）。
                     self._last_visible_card_ids -= recycled_card_ids
-                    # 同上：降为年轻代回收，避免滚动中全代 GC 停顿
-                    QTimer.singleShot(100, lambda: gc.collect(1))
 
         finally:
             self._is_virtual_recycling = False
@@ -14404,8 +14384,7 @@ class OpenAIChatToolWindow(ToolWindow):
     def _unload_batch(self, batch_idx: int, force: bool = False) -> int:
         """卸载一个批次的 UI（释放 WebEngine renderer），保留 _message_batch 数据。
 
-        B4 强回收层：卸载前收集本批 renderer PID 入 _unloaded_pids 队列
-        （温和层只登记不 kill；内存超阈值时由 _maybe_strong_recycle 统一 kill）。
+        可复用视图归还池，其余视图随卡片销毁并释放自己的 Servo 进程。
 
         Args:
             batch_idx: 批次索引
@@ -14482,18 +14461,8 @@ class OpenAIChatToolWindow(ToolWindow):
                 removed_h = _est_h
 
         # ── 第二步：高度已记录，安全摘下 WebView 归还复用池 ──
-        detached_ids = {id(c) for c in alive_cards if self._try_detach_card_viewer(c)}
-
-        # ── 第三步：只对**未能池化**的卡片登记 renderer PID ──
-        # 池中 viewer 的 renderer 仍存活且随时会被取出复用，登记进
-        # _unloaded_pids 会被强回收 kill → 复用时卡片直接白屏。
-        now = time.time()
         for card in alive_cards:
-            if id(card) in detached_ids:
-                continue
-            pid = getattr(card, "_renderer_pid", 0) or 0
-            if pid > 0:
-                self._register_unloaded_pid(pid, now, batch_idx)
+            self._try_detach_card_viewer(card)
 
         placeholder_ok = False
         if alive_cards:
@@ -15071,7 +15040,6 @@ class OpenAIChatToolWindow(ToolWindow):
         # 开关 DRIFOX_RENDER_QUOTA_HARD=0 可一键回退到下面的旧逻辑。
         try:
             if self._hard_quota_active() and self._enforce_render_quota(quota):
-                self._maybe_strong_recycle()
                 return
         except Exception as exc:  # noqa: BLE001 - 新策略异常不得阻断旧链
             logger.warning(f"[render-quota] hard-enforce 失败，回退旧策略: {exc}")
@@ -15151,8 +15119,6 @@ class OpenAIChatToolWindow(ToolWindow):
         finally:
             self._is_virtual_recycling = False
 
-        # ★ B4 强回收层：温和淘汰后接续检查内存阈值，超限则 kill 离屏 renderer
-        self._maybe_strong_recycle()
 
     # ── B4 强回收层：内存超阈值时 kill 离屏 renderer 进程（T13 蓝图） ──
 
@@ -15374,27 +15340,6 @@ class OpenAIChatToolWindow(ToolWindow):
         )
         return offscreen and self._rendered_card_count > self._max_rendered_cards
 
-    def _on_strong_recycle_tick(self):
-        """[T28 L3 + T22] 45s 兑底拍：既有强回收 → 动态阈值闸门。
-
-        两个动作各自幂等（队列空/冷却中/未超阈均快速返回），合并到同一
-        timer 拍不新增定时器。闸门异常兑底不冒泡，不影响既有强回收。
-        """
-        self._maybe_strong_recycle()
-        try:
-            memory_governor.enforce_renderer_rss_gate(self)
-        except Exception:
-            # 闸门任何异常都不能打断兑底拍（退化 = 本拍不动作）
-            pass
-        # [T31] 空闲超时回收（与 RSS 闸门互补：时间驱动 vs 总量应急），
-        # 独立 try 兜底，日志标记 idle-kill(n) 与闸门的 kill(n) 区分。
-        try:
-            _idle_killed = memory_governor.reclaim_idle_renderers(self)
-            if _idle_killed:
-                logger.info(f"[T31] idle-kill({_idle_killed}): 回收空闲超时 renderer")
-        except Exception:
-            pass
-
     def _kill_lru_unloaded_renderers(self, keep: int = None, min_offscreen: int = 0) -> int:
         """按卸载时间升序（最老在前）kill 超 keep 部分，每轮 ≤ _KILL_BATCH_MAX。
 
@@ -15608,29 +15553,6 @@ class OpenAIChatToolWindow(ToolWindow):
                 position=InfoBarPosition.TOP_RIGHT,
             )
 
-    # [PERF] 同进程 GC 钩子最小间隔：gc.collect() 全代回收在对象图大时
-    # 实测 100ms+ 主线程停顿（加载历史会话 profile：gc.collect 118ms）。
-    # 原实现每次清空聊天区（新建/切换会话都走）后 150ms 必回收一次，
-    # 连续新建多个标签页 = 连续卡顿。改为 15s 窗口内至多一次：LRU/渲染
-    # 缓存清理不受影响（_cleanup_global_lru_caches 在切换路径同步执行），
-    # 只是堆回收延后，对象暂留十几秒无功能影响。
-    _GC_HOOK_MIN_INTERVAL_S = 15.0
-
-    def _schedule_gc_hook(self):
-        """GC 钩子（T9）：防抖合并触发全局缓存清理 + 堆回收。
-
-        150ms singleShot 合并高频路径（清空聊天区/关闭窗口/清空快捷键），
-        只在窗口相关大块内存释放后触发一次，避免每帧同步执行。
-        """
-        if memory_governor._gc_hook_pending:
-            return
-        now = time.monotonic()
-        if now - getattr(memory_governor, "_last_gc_hook_at", 0.0) < self._GC_HOOK_MIN_INTERVAL_S:
-            return
-        memory_governor._last_gc_hook_at = now
-        memory_governor._gc_hook_pending = True
-        QTimer.singleShot(150, memory_governor._run_gc_hook)
-
     def _defer_destroy_enabled(self) -> bool:
         """[T-018] 销毁链延后开关：**默认关**（=1 启用）。
 
@@ -15766,18 +15688,13 @@ class OpenAIChatToolWindow(ToolWindow):
         if not delete_widgets or not had_widgets:
             return
         clear_global_render_cache()
-        self._schedule_gc_hook()
         QTimer.singleShot(0, self._flush_deleted_chat_widgets)
 
     @staticmethod
     def _flush_deleted_chat_widgets():
-        """在下一拍消费 deleteLater，释放已摘除卡片持有的 Chromium renderer。"""
+        """在下一拍消费 deleteLater，销毁已摘除的卡片并释放它们的视图。"""
         from PyQt5.QtCore import QCoreApplication
 
-        try:
-            _compact_process_heap_after_cleanup()
-        except Exception:
-            gc.collect(1)
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
     # ── [A3-C] 方案 C：非活动标签卡片延迟销毁（DRIFOX_TAB_KEEP_SECS，默认 0） ──
@@ -15979,14 +15896,8 @@ class OpenAIChatToolWindow(ToolWindow):
 
         if not widgets:
             return
-        # 推迟到下一事件循环：清理 Markdown 渲染 LRU 缓存 + 压缩进程堆。
-        # 这两个操作虽各自不重，但 merge 进主线程后会切走 ~50-100ms；
-        # 切项目这一帧只先释放 widget 引用，把重活放到下一帧。
-        def release_card_resources():
-            _cleanup_global_lru_caches()
-            self._flush_deleted_chat_widgets()
-
-        QTimer.singleShot(0, release_card_resources)
+        clear_session_token_caches(keep_text_estimates=True)
+        QTimer.singleShot(0, self._flush_deleted_chat_widgets)
 
     def _cleanup_session_card_cache(self):
         from app.constants import (
@@ -17460,8 +17371,6 @@ class OpenAIChatToolWindow(ToolWindow):
         self._build_user_prefix_cache()
         self._persist_session_after_mutation()
         self._finalize_local_session_mutation()
-        # GC 钩子：清空聊天区后防抖触发全局缓存清理 + 堆回收
-        self._schedule_gc_hook()
 
     def _fade_in_new_card(self, card) -> None:
         """[ANIM #A1] 新轮次首卡淡入（ENTER_MS/OutCubic），消灭「凭空出现」。
@@ -18099,8 +18008,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
         self.backend.reset_session_state()
 
-        # 💡 内存优化：加载历史会话时清理 LRU 缓存
-        _cleanup_global_lru_caches()
+        clear_session_token_caches(keep_text_estimates=True)
 
         # 通过 session_id 获取会话消息，确保即使列表顺序变化也能加载正确的会话
         # 短会话内存命中可即时显示。上千轮即使已经在内存，规范化也会阻塞输入。
@@ -22297,8 +22205,6 @@ class OpenAIChatToolWindow(ToolWindow):
 
         # 清理旧会话的卡片
         self._cache_current_session_cards()
-        # 💡 内存优化：会话切换时清理 LRU 缓存
-        _cleanup_global_lru_caches()
         # 只重置会话状态，保留 tool_executor
         self.backend.reset_session_state()
 
@@ -23886,8 +23792,6 @@ class OpenAIChatToolWindow(ToolWindow):
         # 内容已由 MessageCard.append_chunk 内部累加，无需主窗口冗余存储
         # 🛡️ 周期落盘（P1）：崩溃/强杀时至少保住已生成的部分回复
         self._maybe_flush_partial_reply()
-        # ★ B4 强回收层（低频触发）：流式内容到达时顺带检查内存阈值
-        self._maybe_strong_recycle()
 
     def _on_reasoning_content_received(self, reasoning_piece: str):
         """处理 DeepSeek 思考内容（流式接收）"""
@@ -24347,8 +24251,6 @@ class OpenAIChatToolWindow(ToolWindow):
         # 延后到下一轮事件循环，不抢终渲染的主线程；缓存命中时零 git 开销。
         QTimer.singleShot(0, self._update_branch)
 
-        # ★ B4 强回收层（低频触发）：流式结束后顺带检查内存阈值
-        self._maybe_strong_recycle()
 
         # 团队任务：流式完成后清理邮件状态 + 注入 Stop 提示
         if getattr(self, "_current_team_mail", None):
@@ -28271,8 +28173,6 @@ class OpenAIChatToolWindow(ToolWindow):
             "_resize_debounce_timer",
             "_resize_complete_timer",
             "_scroll_sync_timer",
-            # [T28 L3] 强回收兜底定时器（窗口销毁后不得再触发）
-            "_strong_recycle_timer",
         ):
             timer = getattr(self, timer_attr, None)
             if timer is not None:
@@ -28532,29 +28432,6 @@ class OpenAIChatToolWindow(ToolWindow):
         memory_governor._global_rendered_pages = max(
             0, memory_governor._global_rendered_pages - self._rendered_card_count
         )
-        # ★ B4 强回收层（T16 修复）：关窗时回收本窗口名下的离屏 renderer。
-        # 旧实现直接 clear()，注释假设「renderer 随 WebEngine profile 自动退出」；
-        # 但 profile 是进程级单例（webengine_profile OTR 共享 profile 永不销毁），
-        # 多窗口场景下关掉一个窗口，其已卸载批次的 renderer 进程成为孤儿：
-        # kill 记账被丢弃、强回收永不触发，实测 1h 内 3 个 → 13 个（1371MB）。
-        # 现改为：取出记账 → 延后一拍（QTimer.singleShot(0)，不拖慢关窗路径）
-        # 逐 pid 过全局护栏后 kill；最后一个窗口关闭 = 应用退出，renderer 随
-        # 进程退出，不 kill（与旧行为一致）。异常兜底：任何失败都退化为旧的
-        # clear() 行为，绝不阻断关窗。
-        try:
-            stale_pids = [entry[0] for entry in self._unloaded_pids]
-        except Exception:
-            stale_pids = []
-        self._unloaded_pids = []
-        if stale_pids and window_registry.alive_window_instances():
-            try:
-                QTimer.singleShot(
-                    0, lambda pids=tuple(stale_pids): OpenAIChatToolWindow._kill_unloaded_pids_deferred(pids)
-                )
-            except Exception:
-                # 延后调度失败（事件循环即将退出等）：放弃 kill，退化为旧行为
-                pass
-
         # 最后一个窗口关闭 → 应用退出，保存工作目录到 DB，下次启动时自动恢复
         if not window_registry.alive_window_instances():
             try:
@@ -28569,9 +28446,6 @@ class OpenAIChatToolWindow(ToolWindow):
         # 单次连接，应用生命周期常驻，批量保存所有窗口脏会话，见 19657）。
         # 历史：此处曾 disconnect(self._auto_save_current_session)，但该槽从未
         # 被 connect 过 —— 纯死代码已删除；类级连接按设计不随单窗断开。
-
-        # GC 钩子：closeEvent 末尾防抖触发全局缓存清理 + 堆回收
-        self._schedule_gc_hook()
 
         super().closeEvent(event)
 

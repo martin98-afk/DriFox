@@ -1,0 +1,216 @@
+"""Servo 视图进程边界与导航回归测试。"""
+
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
+from pathlib import Path
+import struct
+import sys
+import threading
+
+from PyQt5.QtCore import QCoreApplication, QEvent, QPointF, QProcess, Qt, QTimer, QUrl
+from PyQt5.QtGui import QColor, QImage, QMouseEvent
+import pytest
+
+from app.widgets.servo_view import ServoView, servo_host_path
+
+
+def test_local_and_remote_navigation_are_separate(qapp, tmp_path):
+    remote = ServoView(remote=True)
+    with pytest.raises(ValueError):
+        remote.setUrl(QUrl.fromLocalFile(str(tmp_path / "page.html")))
+    with pytest.raises(ValueError):
+        remote.setHtml("<p>local</p>")
+    local = ServoView()
+    with pytest.raises(ValueError):
+        local.setUrl(QUrl("https://example.org/"))
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_hover_uses_the_page_cursor(qtbot, qapp):
+    view = ServoView()
+    qtbot.addWidget(view)
+    view.resize(320, 100)
+    view.show()
+    with qtbot.waitSignal(view.loadFinished, timeout=15000):
+        view.setHtml("""<style>body{margin:0;display:flex}a,div{display:block;width:60px;height:50px}</style>
+            <a href="#test">link</a><div style="cursor:text"></div><div style="cursor:grab"></div>
+            <div style="cursor:default"></div>""")
+    for x, shape in [(15, Qt.PointingHandCursor), (85, Qt.IBeamCursor), (145, Qt.OpenHandCursor),
+                     (205, Qt.ArrowCursor), (15, Qt.PointingHandCursor)]:
+        qapp.sendEvent(view, QMouseEvent(QEvent.MouseMove, QPointF(x, 20), Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+        qtbot.waitUntil(lambda: view.cursor().shape() == shape, timeout=3000)
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+@pytest.mark.parametrize("from_file", [False, True])
+def test_local_page_loads_relative_assets(qtbot, tmp_path, from_file):
+    from app.widgets.plugin_webview import WebView
+    from tools.eol_guard import write_text_keep_eol
+
+    directory = tmp_path / "中文 空格"
+    directory.mkdir()
+    image = QImage(17, 11, QImage.Format_RGB32)
+    image.fill(QColor("#112233"))
+    assert image.save(str(directory / "色块.png"))
+    write_text_keep_eol(directory / "主题.css", "#target{color:rgb(1,2,3)}")
+    write_text_keep_eol(directory / "组件.js", "window.scriptLoaded = true")
+    html = ('<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="主题.css">'
+            '<script src="组件.js"></script><img id="target" src="色块.png">')
+    page = directory / "预览.html"
+    write_text_keep_eol(page, html)
+    view = WebView()
+    qtbot.addWidget(view)
+    with qtbot.waitSignal(view.loadFinished, timeout=15000) as loaded:
+        if from_file:
+            view.load(QUrl.fromLocalFile(str(page)))
+        else:
+            view.setHtml(html, QUrl.fromLocalFile(str(directory) + os.sep))
+    assert loaded.args == [True]
+    result = []
+    view.page().runJavaScript("[window.scriptLoaded, target.naturalWidth, getComputedStyle(target).color]", result.append)
+    qtbot.waitUntil(lambda: bool(result))
+    assert result == [[True, 17, "rgb(1, 2, 3)"]]
+
+
+def test_start_failure_is_reported_and_document_released(qtbot, tmp_path):
+    view = ServoView(executable=tmp_path / "missing-helper")
+    qtbot.addWidget(view)
+    with qtbot.waitSignal(view.renderFailed, timeout=3000):
+        view.setHtml("<p>Servo</p>")
+    document = Path(view._document.fileName())
+    assert document.read_text(encoding="utf-8") == "<p>Servo</p>"
+    view.deleteLater()
+    qtbot.waitUntil(lambda: not document.exists(), timeout=3000)
+
+
+@pytest.mark.parametrize("explicit_cleanup", [False, True])
+def test_destroying_unresponsive_host_keeps_event_loop_responsive(qapp, qtbot, explicit_cleanup):
+    view = ServoView()
+    profile = Path(view._profile.path())
+    process = view._process
+    process.start(sys.executable, ["-c", "import time; time.sleep(30)"])
+    qtbot.waitUntil(lambda: process.state() == QProcess.Running)
+    finished = []
+    process.finished.connect(lambda code, status: finished.append(status))
+    if explicit_cleanup:
+        view.shutdownRenderer()
+        view.shutdownRenderer()
+    view.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    heartbeat = []
+    QTimer.singleShot(0, lambda: heartbeat.append(process.state()))
+    qtbot.waitUntil(lambda: bool(heartbeat))
+    assert heartbeat == [QProcess.Running]
+    qtbot.waitUntil(lambda: bool(finished) and not profile.exists(), timeout=5000)
+    assert finished == [QProcess.CrashExit]
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_batch_dispose_preserves_live_view(qtbot):
+    views = [ServoView() for _ in range(3)]
+    for view in views:
+        with qtbot.waitSignal(view.loadFinished, timeout=15000) as loaded:
+            view.setHtml("<title>still live</title>")
+        assert loaded.args == [True]
+    live, *closed = views
+    qtbot.addWidget(live)
+    profiles = [Path(view._profile.path()) for view in closed]
+    finished = []
+    for view in closed:
+        view._process.finished.connect(lambda code, status: finished.append(status))
+        view.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    results = []
+    live.runJavaScript("document.title", results.append)
+    qtbot.waitUntil(lambda: bool(results) and len(finished) == 2, timeout=10000)
+    assert results == ["still live"]
+    assert finished == [QProcess.NormalExit, QProcess.NormalExit]
+    assert all(not profile.exists() for profile in profiles)
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_remote_redirect_does_not_forward_console_to_host(qtbot):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "/document")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html;charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"<title>remote page</title><script>console.log('host-action')</script>")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    worker = threading.Thread(target=server.serve_forever)
+    worker.start()
+    try:
+        view = ServoView(remote=True)
+        qtbot.addWidget(view)
+        messages = []
+        view.consoleMessage.connect(messages.append)
+        with qtbot.waitSignal(view.loadFinished, timeout=30000) as loaded:
+            view.setUrl(QUrl(f"http://127.0.0.1:{server.server_port}/redirect"))
+        assert loaded.args == [True]
+        result = []
+        view.runJavaScript("[location.pathname, document.title]", result.append)
+        qtbot.waitUntil(lambda: bool(result), timeout=5000)
+        assert result == [["/document", "remote page"]]
+        assert messages == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join()
+
+
+@pytest.mark.skipif(sys.platform != "win32" or servo_host_path() is None, reason="需要 Windows Servo 宿主")
+def test_gui_host_subsystem():
+    with servo_host_path().open("rb") as binary:
+        binary.seek(0x3C)
+        (pe_offset,) = struct.unpack("<I", binary.read(4))
+        binary.seek(pe_offset)
+        assert binary.read(4) == b"PE\0\0"
+        binary.seek(pe_offset + 24 + 68)
+        assert struct.unpack("<H", binary.read(2)) == (2,)  # IMAGE_SUBSYSTEM_WINDOWS_GUI
+
+
+@pytest.mark.skipif(sys.platform != "win32" or servo_host_path() is None, reason="需要 Windows Servo 宿主")
+def test_chinese_fallback_renders_distinct_glyphs(qtbot):
+    fonts = Path(os.environ["WINDIR"]) / "Fonts"
+    if not any((fonts / file).exists() for file in ("msyh.ttc", "simsun.ttc", "NotoSansSC-VF.ttf")):
+        pytest.skip("系统未安装测试所需的简体中文字体")
+    chars = "现状按钮撤销图标查看差异快速复制降噪宽度"
+    view = ServoView()
+    qtbot.addWidget(view)
+    view.resize(len(chars) * 32, 96)
+    view.show()
+    css = (
+        "body{margin:0;background:white;color:black}div{height:32px}"
+        "span,button{display:inline-block;width:32px;height:32px;margin:0;padding:0;"
+        "border:0;background:white;color:black;text-align:center;font:24px/32px Arial}"
+        ".bold span{font-weight:bold}"
+    )
+    rows = "".join(
+        f'<div class="{mode}">' + "".join(f"<{tag}>{c}</{tag}>" for c in chars) + "</div>"
+        for tag, mode in (("span", "normal"), ("span", "bold"), ("button", "button"))
+    )
+    with qtbot.waitSignal(view.loadFinished, timeout=10000):
+        view.setHtml(f'<meta charset="utf-8"><style>{css}</style>{rows}')
+
+    def all_glyphs_are_distinct():
+        picture = view.grab().toImage()
+        scale = view.devicePixelRatioF()
+        for row in range(3):
+            glyphs = set()
+            for col in range(len(chars)):
+                image = picture.copy(
+                    round(col * 32 * scale), round(row * 32 * scale), round(32 * scale), round(32 * scale)
+                )
+                glyphs.add(hashlib.sha256(image.constBits().asstring(image.byteCount())).digest())
+            if len(glyphs) < len(chars):
+                return False
+        return True
+
+    qtbot.waitUntil(all_glyphs_are_distinct, timeout=5000)

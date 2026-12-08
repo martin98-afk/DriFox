@@ -27,16 +27,8 @@ CSS 侧选择器改回与 HTML 一致的完整类名（同文件 `tool-name` / `
 """
 
 import re
-import sys
 
-from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import QApplication
-
-# 必须在导入 diff_viewer（其导入 QWebEngineWidgets）之前设置
-QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
-QApplication.instance() or QApplication(sys.argv)
-
-from app.utils.diff_viewer import ToolPayloadHtmlGenerator  # noqa: E402
+from app.utils.diff_html import ToolPayloadHtmlGenerator
 
 # 字段区（左侧栏）相关的类名前缀：断言范围只覆盖本次事故区域，
 # 不牵扯 diff 视图（file-block / du-row 等）的类名体系

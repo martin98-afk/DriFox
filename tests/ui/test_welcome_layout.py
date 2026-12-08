@@ -100,7 +100,7 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
 
         view = card.viewer
         qtbot.waitUntil(lambda: view._inner_scroll_range()[1] > view.height(), timeout=10000)
-        target = view.focusProxy()
+        target = view
         pos = target.rect().center()
         wheel = QWheelEvent(
             pos, target.mapToGlobal(pos), QPoint(), QPoint(0, -120), Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False

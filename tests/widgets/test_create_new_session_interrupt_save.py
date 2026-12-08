@@ -360,7 +360,7 @@ def test_replaced_cards_release_resources_on_next_tick(qtbot, monkeypatch, has_c
     completed = []
     QTimer.singleShot(0, lambda: completed.append(True))
     qtbot.waitUntil(lambda: bool(completed))
-    assert clean.call_count == int(has_card)
+    clean.assert_not_called()
     assert host._flush_deleted_chat_widgets.call_count == int(has_card)
 
 
