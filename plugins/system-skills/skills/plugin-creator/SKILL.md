@@ -75,7 +75,7 @@ allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 | 混合 UI | references/hybrid-web-ui.md | Qt 壳 + QWebEngineView + QWebChannel 桥 + 前端 JS |
 | manifest 与配置 | references/manifest.md | 新建/修改 plugin.json、config_schema/E1 契约 |
 | 设置卡 UI | references/settings-card.md | 自绘设置卡（布局口径/联动/回显/折叠/连通性测试） |
-| 测试验证 | references/testing.md | 热更新测试、validate_plugins.py、除错 |
+| 测试验证 | references/testing.md | 脱离宿主测试（`assets/offline_testkit`）、热更新、validate_plugins.py |
 | 发布 | references/publishing.md | Fork→PR 上架官方市场 |
 | 排障 | references/troubleshooting.md | 报错、不加载、CI 失败 |
 | 参考成品 | examples/ 与 ui-plugin-creator/examples/（浮动卡/欢迎 tab） | 工具插件、config_schema 最小骨架；UI 骨架在对方包 |

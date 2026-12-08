@@ -8,6 +8,27 @@ description: 插件测试、验证与除错指南
 
 ---
 
+## 脱离宿主
+
+把技能的 `assets/offline_testkit` 放在测试环境的模块搜索路径，安装 `loguru>=0.7`。验证 Qt 内容控件时再安装 PyQt5，并在创建 QApplication 前设置 `QT_QPA_PLATFORM=offscreen`。在插件自己的目录中运行，例如 macOS/Linux 的 `PYTHONPATH="$KIT" QT_QPA_PLATFORM=offscreen python -m pytest tests/`，其中 `KIT` 指向该资源目录的绝对路径。
+
+```python
+from plugin_testkit import make_context
+
+# plugin_dir 指向待测插件，实际 manifest 声明了 input.read。
+ctx = make_context(plugin_dir, surface="ui", values={
+    "input.read": lambda: {"text": "示例", "attachments": []},
+})
+# 将 ctx 传给插件的实际回调。
+assert ctx["capabilities"]["input.read"]()["text"] == "示例"
+```
+
+测试只提供本用例需要的能力。真实目录与池实现负责通配声明、按界面裁剪和拒绝访问；替身负责调用参数和返回值。可调用能力应使用显式签名的函数，终值按文档给出对象或字典。对比允许和拒绝两种 manifest，并检查插件行为。使用 `caps_for` 的入口可把取得能力后的业务逻辑提为接受服务参数的函数，供独立测试调用。
+
+验证回复底部面板时，从 `panel_registry` 导入 `PanelRegistry`，将其实例传给插件的 `register_ui`，用 `get_card_inline_panel(id)` 检查标题、图标与内容类。此替身支持内嵌面板登记。用真实 Qt 控件验证 `restore_items`、`panel_summary` 与 `summaryChanged`。窗口挂载、宿主折叠动画、真实服务副作用、SDK 导入和热卸载仍走下方宿主测试。测试工具放在开发环境，发布插件时排除。
+
+维护者在仓库中运行 `scripts/sync_offline_testkit.py`（相对本技能目录）从当前源码刷新，传 `--check` 检测漂移。已安装的技能携带生成物，插件开发者可以直接使用。
+
 ## 1. 本地热更新测试
 
 DriFox 使用 **watchfiles** 实现插件热更新：

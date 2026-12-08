@@ -73,7 +73,7 @@ def register_ui(registry):
 | 标题栏 tab | `register_titlebar_tab(plugin_name, tab_id, label, icon_path, on_click, card_id, priority)`；icon 无主题感知，建议纯文字 label；`card_id` 声明式绑定浮动卡（框架生成唤出回调，已可见忽略不关闭） |
 | 消息身份显示名 | `register_identity_name_provider(plugin_name, provider_id, resolve_func(ctx)->str, priority, metadata)`；ctx 含 role / session_id / team_agent / window_id；返回空串表示未提供 |
 | 消息身份头像 | `register_identity_avatar_provider(plugin_name, provider_id, resolve_func, priority, metadata)`；与显示名独立通道，同 id 去重 |
-| 消息卡片内嵌面板 | `register_card_inline_panel(plugin_name, panel_id, widget_class, order, metadata, history_loader)`；attach 时懒创建并缓存；实现 `heightChanged` 信号会被接到卡片高度补偿；`history_loader(batch, host)` 供会话重载回看 |
+| 消息卡片内嵌面板 | `register_card_inline_panel(plugin_name, panel_id, widget_class, order=100, metadata=None, history_loader=None, *, title="", icon="")`；传 title 后宿主绘制可折叠标题，内容可用 panel_summary() 与 summaryChanged() 更新摘要；attach 时懒创建并缓存；实现 `heightChanged` 信号会被接到卡片高度补偿；`history_loader(batch, host)` 供会话重载回看 |
 | 页脚统计 | `register_footer_stat(plugin_name, stat_id, provider, priority, metadata)`；消息卡片页脚左区信息项；回调在主线程，须纯内存快速计算，禁阻塞/弹 UI |
 | 页脚按钮 | `register_footer_action(plugin_name, action_id, icon_path, icon_light_path, tooltip, on_click, priority, role, metadata)`；页脚右侧 hover 按钮组；`role` ∈ `assistant` / `user` / `both`，非法值回退 assistant |
 | 文件打开接管 | `register_file_opener(plugin_name, opener_id, can_open, open_file, priority, metadata, accepts_meta)`；交系统默认程序前按 priority 问 `can_open`，命中调 `open_file`，返回 False 放弃接管继续问下一家。**须声明能力 `file.open`** |
