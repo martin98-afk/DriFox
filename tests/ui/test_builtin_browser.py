@@ -82,3 +82,48 @@ def test_reload_removes_legacy_unregistered_browser(ui_app, qtbot):
     qtbot.waitUntil(lambda: sip.isdeleted(orphan))
     assert other.parent() is panel
     other.deleteLater()
+
+
+@pytest.mark.ui
+def test_video_routing_accepts_only_bilibili_playback_pages(ui_app):
+    from PyQt5.QtCore import QUrl
+
+    registry = UIPluginRegistry.get_instance()
+    if "browser" not in registry._floating_cards:
+        assert registry.load_plugin("browser", Path(__file__).resolve().parents[2] / "plugins" / "browser")
+    from ui_plugin_browser.browser_view import is_video_page
+
+    for url in ("https://www.bilibili.com/video/BV1Ntxr6xE7Y/", "https://m.bilibili.com/bangumi/play/ep1"):
+        assert is_video_page(QUrl(url))
+    for url in ("https://www.bilibili.com/", "https://www.youtube.com/watch?v=example",
+                "https://www.bilibili.com.example.org/video/id", "file:///video/index.html"):
+        assert not is_video_page(QUrl(url))
+
+
+@pytest.mark.ui
+def test_history_panel_delivers_results_and_query_errors(qtbot, monkeypatch, tmp_path):
+    from PyQt5 import sip
+
+    registry = UIPluginRegistry.get_instance()
+    if "browser" not in registry._floating_cards:
+        assert registry.load_plugin("browser", Path(__file__).resolve().parents[2] / "plugins" / "browser")
+    from ui_plugin_browser import data
+    from ui_plugin_browser.browser_window import BrowserWindowCard
+
+    monkeypatch.setattr(data, "data_dir", lambda: tmp_path)
+    card = BrowserWindowCard()
+    data.record_history("https://example.org/test-history", "历史面板回归")
+    card._toggle_history()
+    panel = card._history_panel
+    qtbot.waitUntil(lambda: panel._list.count() == 1)
+    assert panel._items_cache[0]["title"] == "历史面板回归"
+
+    def broken_query(**kwargs):
+        raise OSError("测试读取失败")
+
+    monkeypatch.setattr(data, "query_history", broken_query)
+    panel._reload()
+    qtbot.waitUntil(lambda: "失败" in panel._message.text())
+    assert panel._results.currentWidget() is panel._message
+    card.deleteLater()
+    qtbot.waitUntil(lambda: sip.isdeleted(card))

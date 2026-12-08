@@ -452,6 +452,7 @@ def _build_skeleton_html() -> str:
     v._show_skeleton = lambda document: captured.setdefault("html", document.inline_html)
     v._doc_resize_quiet_timer = None
     v.ensure_transparent_composition = lambda: None
+    v._frames_paused = False
     v._load_skeleton()
     return captured.get("html", "")
 

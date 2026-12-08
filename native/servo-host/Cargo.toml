@@ -8,6 +8,8 @@ publish = false
 media-gstreamer = ["servo/media-gstreamer"]
 
 [dependencies]
+# 上游将 Servo 所需的 TCP 连接器拆成独立 feature。
+hyper-util = { version = "0.1.21", features = ["client-legacy-http-connector"] }
 base64 = "0.22"
 resvg = { version = "0.48", default-features = false, features = ["text", "system-fonts"] }
 dpi = "0.1"
@@ -26,6 +28,8 @@ surfman = "0.14"
 # Surfman 0.14 的发布包会在 Windows 查询 WGL 扩展时短暂显示一个 640×480 窗口。
 [patch.crates-io]
 surfman = { path = "vendor/surfman" }
+# 0.1.21 的代理隧道把普通 HTTP 的默认端口设为 443，固定到上游 #351 的修复。
+hyper-util = { git = "https://github.com/hyperium/hyper-util.git", rev = "b50228d56e06194115d613d78d0f26dd79c96e29" }
 
 [profile.dev]
 debug = 0

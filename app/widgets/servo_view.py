@@ -197,6 +197,7 @@ class ServoView(QWidget):
         self._frame_generation = 0
         self._frame_pending = False
         self._paint_y = 0
+        self._image_y = 0
         self._last_resize = None
         self._frames_paused = False
         self._ready = False
@@ -442,6 +443,7 @@ class ServoView(QWidget):
     def _present_frame(self, pixels, width, height):
         # 一帧只做一次格式转换，外层聊天滚动区重绘时可直接按设备像素复制。
         image = QImage(pixels, width, height, width * 4, QImage.Format_RGBA8888_Premultiplied)
+        self._image_y = self._paint_y
         self._image = image.convertToFormat(QImage.Format_ARGB32_Premultiplied)
         self._image.setDevicePixelRatio(self.devicePixelRatioF())
         self._frame_pending = True
@@ -524,7 +526,7 @@ class ServoView(QWidget):
         if self._error:
             painter.drawText(self.rect(), Qt.AlignCenter | Qt.TextWordWrap, self._error)
         elif not self._image.isNull():
-            painter.drawImage(QPoint(0, self._paint_y), self._image)
+            painter.drawImage(QPoint(0, self._image_y), self._image)
         painter.end()
         if self._frame_pending:
             self._frame_pending = False

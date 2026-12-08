@@ -351,6 +351,19 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut preferences = font_preferences();
     #[cfg(not(windows))]
     let mut preferences = servo::Preferences::default();
+    let remote = std::env::args().nth(1).as_deref() == Some("--remote");
+    if remote {
+        // 外部网页沿用启动环境的 HTTP CONNECT 代理；本地消息渲染不经过代理。
+        let env_proxy = |key: &str| {
+            std::env::var(key.to_ascii_lowercase())
+                .or_else(|_| std::env::var(key))
+                .unwrap_or_default()
+        };
+        preferences.network_http_proxy_uri = env_proxy("HTTP_PROXY");
+        preferences.network_https_proxy_uri = env_proxy("HTTPS_PROXY");
+        let bypass = env_proxy("NO_PROXY");
+        preferences.network_http_no_proxy = format!("localhost,127.0.0.1,::1,{bypass}");
+    }
     if std::env::args().any(|arg| arg == "--transparent") {
         preferences.shell_background_color_rgba = [0.0; 4];
     }
@@ -367,7 +380,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         .build();
     let page = Rc::new(Page {
         document: RefCell::new(Some(Url::parse("about:blank")?)),
-        remote: std::env::args().nth(1).as_deref() == Some("--remote"),
+        remote,
         ..Page::default()
     });
     let view = WebViewBuilder::new(&engine, context.clone())

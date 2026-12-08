@@ -2667,6 +2667,8 @@ class MessageCard(SimpleCardWidget):
         if self._streaming:
             return
         self._streaming = True
+        if self._resize_preview_mode:
+            self.set_resize_preview_mode(False)
         if self.role == "assistant" and getattr(self, "_stream_text_parts", None) is None:
             self._stream_text_clear()
         # 新一轮开始：清除上一轮的"已完成流式"标记，使本轮重新按流式语义
@@ -4064,6 +4066,10 @@ class MessageCard(SimpleCardWidget):
         只做显隐、不套占位块与高度记账（见下方 welcome 分支）。
         """
         if enabled == self._resize_preview_mode:
+            return
+
+        # 当前回复在拖拽期间仍会换行和追加内容，固定高占位会遮住真实正文。
+        if enabled and self.role == "assistant" and self._streaming:
             return
 
         # user 卡片使用 PlainTextViewer，weight 很轻，不需要 placeholder

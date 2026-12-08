@@ -1849,39 +1849,37 @@ class CodeWebViewer(ServoView):
         top = max(0, min(limit, visible.top() - max(0, surface - visible.height()) // 2))
         if top == current:
             return
-        pending = (top, object())
-        self._band_pending = pending
-        # 保留旧画面的位置直到新分段确已合成，滚动中的重叠部分仍然可画。
+        token = secrets.token_hex(8)
+        self._band_pending = token
+
         def positioned(ok):
-            if sip.isdeleted(self) or self._band_pending is not pending:
+            if sip.isdeleted(self) or self._band_pending != token:
                 return
             if ok:
-                self.captureFrame(painted)
+                self._paint_y = top
             else:
                 self._band_pending = None
                 self._band_input.clear()
-
-        def painted(frame):
-            if sip.isdeleted(self) or self._band_pending is not pending:
-                return
-            self._band_pending = None
-            if frame is not None and not frame.isNull():
-                self._paint_y = top
-                self._image = frame.convertToFormat(QImage.Format_ARGB32_Premultiplied)
-                self._image.setDevicePixelRatio(self.devicePixelRatioF())
-                if self._band_input:
-                    self._sync_visible_band()
-                    if self._band_pending is None:
-                        for command, point, fields in self._band_input:
-                            super(CodeWebViewer, self)._send_pointer(command, point, **fields)
-                        self._band_input.clear()
-            else:
-                self._band_input.clear()
             self.update()
 
+        # 普通帧继续绘制。等页面走过一次渲染周期后，才对新位置发鼠标事件。
+        # take_screenshot 会等所有字体、图片等资源就绪，不能用它同步流式页。
         self.runJavaScript(
-            f"document.documentElement.style.setProperty('--dfx-page-top', '-{top / self._zoom}px'); true", positioned
+            f"document.documentElement.style.setProperty('--dfx-page-top', '-{top / self._zoom}px'); "
+            f"requestAnimationFrame(() => requestAnimationFrame(() => console.log('pywebview_band:{token}'))); true",
+            positioned,
         )
+
+    def _band_ready(self, token):
+        if token != self._band_pending:
+            return
+        self._band_pending = None
+        self._sync_visible_band()
+        if self._band_pending is None:
+            for command, point, fields in self._band_input:
+                super()._send_pointer(command, point, **fields)
+            self._band_input.clear()
+        self.update()
 
     def _send_pointer(self, command, point, **fields):
         if self._full_card_height:
@@ -1893,12 +1891,6 @@ class CodeWebViewer(ServoView):
                 self._band_input.append((command, point, fields))
                 return
         super()._send_pointer(command, point, **fields)
-
-    def _present_frame(self, pixels, width, height):
-        if self._band_pending is not None:
-            self._send("presented")
-            return
-        super()._present_frame(pixels, width, height)
 
     def paintEvent(self, event):
         if self.__dict__.get("_full_card_height") or self._paint_y:
@@ -2022,7 +2014,9 @@ class CodeWebViewer(ServoView):
         if not self._console_prefix or not text.startswith(self._console_prefix) or self._page is None:
             return
         message = text[len(self._console_prefix):]
-        if message.startswith("selection:"):
+        if message.startswith("pywebview_band:"):
+            self._band_ready(message.removeprefix("pywebview_band:"))
+        elif message.startswith("selection:"):
             self._page._selected_text = message[len("selection:"):]
         else:
             self._page.javaScriptConsoleMessage(0, message, 0, self._url)
@@ -2820,6 +2814,7 @@ class CodeWebViewer(ServoView):
     def hideEvent(self, event):
         """[MEM] 隐藏后延迟冻结页面，离屏卡片不再持有 GPU/渲染资源。"""
         super().hideEvent(event)
+        self._band_input.clear()
         try:
             if getattr(self, "_streaming", False):
                 return
@@ -12671,20 +12666,11 @@ class CodeWebViewer(ServoView):
         # 内容落高只改变视口高度；文档的宽度没有变化，无需冻结或再排一次复测。
         if event.oldSize().width() == event.size().width():
             return
-        # [UX] 宽度连续变化期冻结文档过渡/动画（详见 __init__ 的 timer 注释）。
-        # 必须在下面的 _streaming 早退之前：流式期间窗口同样会被拖动。
         self._set_doc_resizing(True)
         self._doc_resize_quiet_timer.start()
-        # [MEM-2] 宽度变化 → 面积上限变化 → 文档滚动容器上限必须跟着变。
-        # 必须放在下面的 `_streaming` 早退之前：流式期间同样会 resize（窗口拖拽、
-        # 面板开合），漏掉就会在流式全程维持一个不匹配的上限（文字被裁且不可滚）。
-        try:
-            self.sync_body_max_height()
-        except Exception:
-            pass
-        if self._streaming:
-            return
+        self.sync_body_max_height()
 
+        # 流式也要按新宽度复测，即使下一批文本尚未到达。
         # 性能优化：resize 锁（trailing debounce）——每次 resize 都续期，
         # 保证「最后一次 resize 之后 150ms」才上报高度。
         # 🐛 旧实现只在 `not _resize_locked` 时上锁（即只有第一次 resize 生效），

@@ -180,3 +180,41 @@ def test_unmodified_plugin_renders_local_remote_then_local(plugin, qtbot):
         server.shutdown()
         server.server_close()
         worker.join()
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+def test_remote_servo_uses_explicit_connect_proxy(qtbot, monkeypatch):
+    tunnels = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_CONNECT(self):
+            tunnels.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.close_connection = False
+
+        def do_GET(self):
+            body = b"<title>Loaded via proxy</title>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+    proxy = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+    thread = Thread(target=proxy.serve_forever)
+    thread.start()
+    try:
+        monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{proxy.server_port}")
+        monkeypatch.setenv("no_proxy", "")
+        view = WebView()
+        qtbot.addWidget(view)
+        view.setUrl(QUrl("http://proxy-test.invalid/page"))
+        qtbot.waitUntil(lambda: view.title() == "Loaded via proxy", timeout=15000)
+        assert "proxy-test.invalid:80" in tunnels
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+        thread.join()

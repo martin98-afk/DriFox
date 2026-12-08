@@ -61,6 +61,20 @@ if windows_gst:
     media_runtime = collect_media_runtime(Path(host), sdk, servo_source)
 else:
     binaries.append((host, "native/bin"))
+if sys.platform in ("win32", "darwin"):
+    player_manifest = root / "native" / "browser-webview2" / "Cargo.toml"
+    player_build = subprocess.run(
+        ["cargo", "build", "--release", "--locked", "--manifest-path", str(player_manifest),
+         "--message-format=json-render-diagnostics"],
+        check=True, stdout=subprocess.PIPE, encoding="utf-8", env=build_env,
+    )
+    player_dll = next(
+        name for line in player_build.stdout.splitlines()
+        for name in json.loads(line).get("filenames", [])
+        if Path(name).name in {"drifox_browser_webview2.dll", "libdrifox_browser_webview2.dylib"}
+    )
+    binaries.append((player_dll, "native/bin"))
+
 a = Analysis(
     [str(root / "main.py")],
     pathex=[SPECPATH],

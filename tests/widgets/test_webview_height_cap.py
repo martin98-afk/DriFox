@@ -110,6 +110,8 @@ def test_full_reply_scrolls_with_chat_and_hits_visible_content(qtbot):
         ratio = image.devicePixelRatioF()
         return image.pixelColor(round(point.x() * ratio), round(point.y() * ratio)).name()
 
+    # 模拟页面一直有待完成的渲染资源；普通画面仍可提交，稳定截图会等待。
+    js("document.documentElement.classList.add('reftest-wait')")
     for y, color, row in [(19000, "#18eb18", "1"), (47000, "#1818eb", "2"), (0, "#eb1818", "0")]:
         area.verticalScrollBar().setValue(y)
         qtbot.mouseClick(view, Qt.LeftButton, pos=view.mapFrom(area.viewport(), point))
@@ -117,6 +119,32 @@ def test_full_reply_scrolls_with_chat_and_hits_visible_content(qtbot):
         qtbot.waitUntil(lambda: js("window.lastRow") == row)
         assert js("[document.body.scrollTop]") == [0]
         assert view._image.height() <= round(2 * area.height() * view.devicePixelRatioF())
+
+    js("""(() => {
+        const content = document.querySelector('#content-placeholder');
+        content.insertAdjacentHTML('beforeend',
+            '<details style="background:#23bc45"><summary style="height:90px">工具详情</summary>' +
+            '<div style="height:250px">已展开</div></details>');
+        reportHeight();
+    })()""")
+    qtbot.waitUntil(lambda: view.height() > 48070)
+    area.verticalScrollBar().setValue(area.verticalScrollBar().maximum())
+    qtbot.waitUntil(lambda: view._paint_y > 46000 and view._band_pending is None)
+    # summary 在 Qt 整卡中的位置固定，展开会改变可见分段的起点。
+    xy = js("""(() => {
+        const r = document.querySelector('summary').getBoundingClientRect();
+        const top = parseFloat(document.documentElement.style.getPropertyValue('--dfx-page-top')) || 0;
+        return [r.x + 8, r.y - top + 18];
+    })()""")
+    summary_point = QPoint(round(xy[0]), round(xy[1]))
+    qtbot.mouseClick(view, Qt.LeftButton, pos=summary_point)
+    qtbot.waitUntil(lambda: js("document.querySelector('details').open") is True)
+    qtbot.waitUntil(lambda: view.height() > 48320)
+    qtbot.mouseClick(view, Qt.LeftButton, pos=summary_point)
+    qtbot.waitUntil(lambda: js("[document.querySelector('details').open]") == [False])
+    qtbot.waitUntil(lambda: view.height() < 48320)
+    js("document.documentElement.classList.remove('reftest-wait')")
+    area.verticalScrollBar().setValue(0)
 
     # 正文已被点击，普通纵向滚轮仍应交给聊天列表。
     original_host = card._parent
@@ -132,3 +160,45 @@ def test_full_reply_scrolls_with_chat_and_hits_visible_content(qtbot):
     js("document.querySelector('#content-placeholder').innerHTML = '<p>完成</p>'; reportHeight()")
     qtbot.waitUntil(lambda: view.height() < 100 and area.verticalScrollBar().maximum() == 0)
     assert card.height() < 250
+
+
+def test_streaming_card_reflows_during_window_resize(qtbot):
+    import pytest
+    from PyQt5.QtWidgets import QVBoxLayout, QWidget
+
+    from app.widgets.message_card import MessageCard
+    from app.widgets.servo_view import servo_host_path
+
+    if servo_host_path() is None:
+        pytest.skip("需要构建 drifox-servo-host")
+    host = QWidget()
+    qtbot.addWidget(host)
+    layout = QVBoxLayout(host)
+    card = MessageCard(role="assistant", model_name="test")
+    layout.addWidget(card)
+    layout.addStretch()
+    host.resize(760, 500)
+    host.show()
+    card.start_streaming_anim()
+    card.ensure_rendered()
+    view = card.viewer
+    qtbot.waitUntil(lambda: view._is_js_ready, timeout=15000)
+    card.sync_width(target_width=720)
+    card.append_text("这是一段用于检查宽度改变后自动换行的回复。 " * 24)
+    qtbot.waitUntil(lambda: view.height() > 90)
+    js = view._run_js_sync
+
+    def fits():
+        return abs(view.height() - (js("document.body.scrollHeight") + 2)) <= 2
+
+    qtbot.waitUntil(fits)
+    original = view.height()
+    card.set_resize_preview_mode(True)
+    assert view.isVisible()
+    for width in (340, 720):
+        host.resize(width + 40, 500)
+        card.sync_width(target_width=width)
+        qtbot.waitUntil(lambda: view.height() > original * 1.5 if width == 340 else abs(view.height() - original) <= 2)
+        qtbot.waitUntil(fits)
+        assert card.height() >= view.height()
+    card.set_resize_preview_mode(False)

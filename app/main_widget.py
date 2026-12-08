@@ -9978,6 +9978,16 @@ class OpenAIChatToolWindow(ToolWindow):
                 and not getattr(self, "_suppress_resize_preview", False)
                 and not (state_guard is not None and state_guard.isActive())):
             self._set_cards_resize_preview_mode(True)
+        # 当前回复保持可见，拖动窗口时即时同步这一张的宽度；其余卡片继续批量恢复。
+        live_card = self._current_assistant_card
+        if (
+            event.oldSize().width() != event.size().width()
+            and live_card is not None
+            and not _is_sip_deleted(live_card)
+            and live_card._streaming
+            and live_card.isVisible()
+        ):
+            self._sync_single_card_width(live_card, force=False)
         # resize 期间持续重置防抖，避免在拖拽过程中提前批量重排
         self._resize_debounce_timer.stop()
         self._resize_debounce_timer.start()
