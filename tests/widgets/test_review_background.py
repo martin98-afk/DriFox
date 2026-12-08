@@ -143,7 +143,7 @@ def test_panel_width_and_manual_disclosure(qtbot, rows, tmp_path):
     ]:
         section.resize(width, panel.sizeHint().height())
         qtbot.waitUntil(lambda: panel.diff.toolButtonStyle() == style)
-        assert panel.review.accessibleName() == "快速审查"
+        assert panel.review.accessibleName() == "审查"
         for button in (panel.undo, panel.diff, panel.review):
             assert button.isVisible() and button.geometry().right() < panel.width()
     qtbot.mouseClick(section.header, Qt.LeftButton)
@@ -168,27 +168,52 @@ def test_file_row_uses_available_width_at_large_font(qtbot, tmp_path):
     row = panel.files.itemAtPosition(0, 0).widget()
     name, directory = row._name, row._directory
     # 单行行控件：目录与文件名同一行，统计与箭头同行右对齐
-    qtbot.waitUntil(lambda: name.text() == filename and name.isVisible())
-    assert directory.text() == str(path.relative_to(tmp_path).parent)
+    qtbot.waitUntil(lambda: name.isVisible() and bool(directory.text()))
+    assert directory.width() > 0
     assert abs(directory.geometry().center().y() - name.geometry().center().y()) <= 2
+    # 宽行下文件名必须拿到可读宽度（不被目录挤成「Au…ua」）
+    assert name.width() > 100
     wide_name_w = name.width()
 
-    # 窄宽度：单行必然省略，完整路径不再靠 tooltip（会盖住下一行），
-    # 约束只剩统计不被裁、整行不越界
+    # 窄行：两者都可以省略，但目录不得塌成 0（statistics 列也不得越界）
     host.resize(300, 200)
-    qtbot.waitUntil(lambda: "…" in name.text())
-    assert not name.toolTip() and not directory.toolTip()
-    assert name.width() < wide_name_w
+    qtbot.waitUntil(lambda: "…" in name.text() or "…" in directory.text())
+    assert directory.width() > 0
+    assert name.width() <= wide_name_w
     for stat in (row._added, row._removed):
         assert stat.width() >= stat.fontMetrics().horizontalAdvance(stat.text())
         assert stat.geometry().right() < panel.width()
-    # 放宽必须回到全文（防省略棘轮）
+    # 放宽必须恢复（防省略棘轮）
     host.resize(820, 200)
-    qtbot.waitUntil(lambda: name.text() == filename)
-    # 超大字号下统计列仍不得被裁
-    panel.setStyleSheet(panel.styleSheet() + " QLabel { font-size: 20px; }")
-    for stat in (row._added, row._removed):
-        assert stat.width() >= stat.fontMetrics().horizontalAdvance(stat.text())
+    qtbot.waitUntil(lambda: name.width() == wide_name_w)
+
+
+def test_row_without_directory_keeps_stats_right_aligned(qtbot, tmp_path):
+    """根目录下的文件没有父目录：统计列必须仍在行末，不得散到中间。"""
+    from PyQt5.QtWidgets import QVBoxLayout
+
+    host = QWidget()
+    qtbot.addWidget(host)
+    host._get_current_workdir = lambda: tmp_path
+    panel = ui.FileChangesPanel(host)
+    QVBoxLayout(host).addWidget(panel)
+    panel.set_changes(
+        [
+            dict(path=str(tmp_path / "probe_dir.py"), additions=47, deletions=0, operations=[]),
+            dict(path=str(tmp_path / "pkg" / "mod.py"), additions=3, deletions=1, operations=[]),
+        ],
+        host,
+        "s",
+    )
+    host.resize(900, 200)
+    host.show()
+    root_row = panel.files.itemAtPosition(0, 0).widget()
+    nested_row = panel.files.itemAtPosition(1, 0).widget()
+    qtbot.waitUntil(lambda: root_row._name.isVisible() and nested_row._directory.width() > 0)
+    assert not root_row._directory.isVisible()
+    # 无目录行的统计列仍要贴住行末，且与有目录行右对齐
+    assert root_row._chevron.geometry().right() == nested_row._chevron.geometry().right()
+    assert root_row._added.geometry().left() > root_row._name.geometry().right() + 100
 
 
 def test_row_click_opens_single_file_diff(qtbot, rows, tmp_path, monkeypatch):

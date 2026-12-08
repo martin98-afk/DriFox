@@ -49,14 +49,33 @@ class _FileChangeRow(QFrame):
         self._directory.setObjectName("directory")
         self._directory.setTextFormat(Qt.PlainText)
         self._directory.setVisible(bool(directory_text))
-        # ElidedLabel 构造时会自动挂全文 tooltip，这里统一清空：行内已有目录+文件名，
+        # 宽度分配（纯布局，实测勿再改）：
+        # - 文件名 Preferred + stretch 0：sizeHint 是全文宽，布局优先满足，
+        #   长路径不会把文件名挤成「Au…ua」；
+        # - 目录 Ignored + stretch 1：不参与 sizeHint 竞争，只吃文件名剩下的空间。
+        # 反面结论（均已实测）：两项都 Ignored 会按比例平分；目录改 Preferred 会因
+        # sizeHint=全文宽 而撑满整行；在 resizeEvent 里用 setFixedWidth/setMaximumWidth
+        # 手算会与 layout 二次分配打架，出现目录压住统计列或宽度棘轮。
+        # ElidedLabel 构造时会自动挂全文 tooltip，这里清空：行内已有目录+文件名，
         # 悬停弹全路径会盖住下面的行。
         self._directory.setToolTip("")
+        # 目录守一个最小可读宽度：长文件名 + 短目录（tests\widgets 这类）在窄行时
+        # 会被布局压到 0，连 “te…” 都看不到。
+        self._directory.setMinimumWidth(44)
         self._name = ElidedLabel(path.name, self)
         self._name.setTextFormat(Qt.PlainText)
         self._name.setToolTip("")
-        row.addWidget(self._directory, 0)
-        row.addWidget(self._name, 1)
+        self._name.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        # 文件名是识别文件的主键：守一个最小可读宽度。
+        self._name.setMinimumWidth(72)
+        row.addWidget(self._name, 0)
+        if directory_text:
+            row.addWidget(self._directory, 1)
+        else:
+            # 无父目录（如项目根下文件）：目录整项不入布局，改加弹性 spacer，
+            # 否则剩余空间无人接收，统计列会被顶到行中间散开（实测 +47/−0 分离）。
+            self._directory.setVisible(False)
+            row.addStretch(1)
         self._added = QLabel(f"+{change['additions']}", self)
         self._added.setObjectName("added")
         self._removed = QLabel(f"−{change['deletions']}", self)
@@ -68,11 +87,6 @@ class _FileChangeRow(QFrame):
         row.addWidget(self._added, 0)
         row.addWidget(self._removed, 0)
         row.addWidget(self._chevron, 0)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        # 目录最多占半行：超长路径优先让文件名保留可读宽度
-        self._directory.setMaximumWidth(max(0, int(event.size().width() * 0.45)))
 
     def enterEvent(self, event):
         super().enterEvent(event)
@@ -138,8 +152,8 @@ class FileChangesPanel(QFrame):
         self.review = QToolButton(self)
         self._actions = (
             (self.undo, "撤销", "撤销", self.undo_changes),
-            (self.diff, "查看差异", "差异对比", self.view_changes),
-            (self.review, "快速审查", "Search", self.start_review),
+            (self.diff, "查看", "差异对比", self.view_changes),
+            (self.review, "审查", "Search", self.start_review),
         )
         for button, label, _, callback in self._actions:
             button.setText(label)
@@ -152,7 +166,7 @@ class FileChangesPanel(QFrame):
             button.clicked.connect(callback)
             actions.addWidget(button)
         self.diff.setToolTip("查看本回合所有文件的合并差异（点击单行可只看该文件）")
-        self.review.setToolTip("使用 code-reviewer 子代理快速审查")
+        self.review.setToolTip("使用 code-reviewer 子代理审查本回合改动")
         self.footer.addWidget(self.actions, 0, 1, Qt.AlignRight)
         self.reviewReady.connect(self._review_ready, Qt.QueuedConnection)
         self.refresh_style()
