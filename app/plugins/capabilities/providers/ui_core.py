@@ -1662,6 +1662,18 @@ def _plugin_entries(host: Any):
         def pinned() -> list:
             return sorted(get_pinned_plugins())
 
+        def move(kind: str, key: str, container: str) -> bool:
+            """按条目迁移卡片方位（仅 card 类；container=top/bottom/left/right/full）"""
+            if kind != "card":
+                return False
+            try:
+                from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+                return UIPluginRegistry.get_instance().move_floating_card(key, container)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[plugin.entries] 条目 {key} 迁移方位失败：{e}")
+                return False
+
         def set_pinned(plugin_name: str, value: bool = True) -> list:
             """写固定标记并刷新主程序侧栏（返回新集合）"""
             fresh = set_plugin_pinned(plugin_name, value)
@@ -1677,6 +1689,7 @@ def _plugin_entries(host: Any):
             "entries": entries,
             "grouped": grouped,
             "activate": activate,
+            "move": move,
             "icon_path": icon_path,
             "pinned": pinned,
             "set_pinned": set_pinned,

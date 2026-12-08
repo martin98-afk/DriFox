@@ -305,7 +305,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
         _spec(
             "plugin.entries",
             _L,
-            "侧栏插件条目快照（已分组常驻/插件扩展弹窗）+ 激活 + 固定标记读写",
+            "侧栏插件条目快照（已分组常驻/插件扩展弹窗）+ 激活 + 方位迁移 + 固定标记读写",
             _UI,
         ),
         _spec(

@@ -421,7 +421,7 @@ caps["stream.subscribe"]({
 | ID | level | 说明 |
 |---|---|---|
 | `plugin.read` | low | 已安装插件列表 / 元数据 |
-| `plugin.entries` | low | 侧栏插件条目快照（已按常驻区 / 插件扩展弹窗分组，含 `pinned` 标记）、按条目激活、读插件主题图标、固定标记读写。分组口径与主程序侧栏同源，插件不得自行重算 `is_system` |
+| `plugin.entries` | low | 侧栏插件条目快照（已按常驻区 / 插件扩展弹窗分组，含 `pinned` 标记）、按条目激活、卡片方位迁移（仅 `card` 类）、读插件主题图标、固定标记读写。分组口径与主程序侧栏同源，插件不得自行重算 `is_system`。接管内置入口：在 `register_sidebar_item` 的 `metadata["replaces_builtin_entry"]="custom_plugins"` 即可替换写死的「插件扩展」行（位置与样式仍由宿主维护，条目不进常驻/自定义分组） |
 | `plugin.config.read` | low | 读本插件自己的配置（env → 存储值 → `config_schema` 默认） |
 | `plugin.config.write` | medium | 写本插件自己的配置（仅 `config_schema` 已声明字段） |
 | `plugin.deps` | low | 查询本插件依赖安装状态（缺失清单 / 环境问题；安装仍由市场流程负责） |

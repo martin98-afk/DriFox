@@ -17,6 +17,12 @@ from loguru import logger
 
 PINNED_PLUGINS_KEY = "pinned_plugins"
 
+# 内置入口接管声明（写在 register_sidebar_item 的 metadata 里）：
+# 值 = 内置入口 ID，宿主据此把内置行隐藏、改为渲染该条目。
+# 目前支持的入口："custom_plugins"（侧栏「插件扩展」行）。
+REPLACES_BUILTIN_KEY = "replaces_builtin_entry"
+BUILTIN_ENTRY_CUSTOM_PLUGINS = "custom_plugins"
+
 
 def get_pinned_plugins() -> set:
     """读取固定在常驻区的插件名集合（异常/脏数据回退空集）"""
@@ -122,8 +128,10 @@ def _make_entry(
 def collect_sidebar_entries(pm: Any = None) -> Dict[str, Any]:
     """采集侧栏插件条目快照
 
-    返回 {"entries": [...], "system": [...], "custom": [...], "pinned": [...]}：
-    entries 为全量（常驻在前、各自组内已排序），system/custom 为分组切片。
+    返回 {"entries": [...], "system": [...], "custom": [...], "pinned": [...],
+    "replacements": {...}}：
+    entries 为全量（常驻在前、各自组内已排序），system/custom 为分组切片，
+    replacements 为声明接管内置入口的条目（按入口 ID 索引，不进上述分组）。
     条目字段：kind / key / title / plugin_name / group / priority /
     icon_path / badge / pinned。
     """
@@ -144,6 +152,7 @@ def collect_sidebar_entries(pm: Any = None) -> Dict[str, Any]:
 
     system: List[Dict[str, Any]] = []
     custom: List[Dict[str, Any]] = []
+    replacements: Dict[str, Dict[str, Any]] = {}
 
     def _append(entry: Dict[str, Any]) -> None:
         if entry["group"] == "system":
@@ -153,6 +162,21 @@ def collect_sidebar_entries(pm: Any = None) -> Dict[str, Any]:
 
     for info in sidebar_items:
         plugin_name = info.plugin_name
+        # 接管内置入口的条目只占槽位、不作为独立条目渲染（否则会双份/自引用）
+        builtin_id = str((info.metadata or {}).get(REPLACES_BUILTIN_KEY) or "").strip()
+        if builtin_id:
+            replacements[builtin_id] = _make_entry(
+                "sidebar",
+                info.item_id,
+                (info.label or "").strip() or info.item_id,
+                plugin_name,
+                "builtin",
+                info.priority,
+                str(info.icon_path or ""),
+                parse_sidebar_badge(info.metadata),
+                plugin_name in pinned,
+            )
+            continue
         group = resolve_entry_group(plugin_name, info.group, pm, pinned)
         _append(
             _make_entry(
@@ -226,6 +250,7 @@ def collect_sidebar_entries(pm: Any = None) -> Dict[str, Any]:
         "system": system,
         "custom": custom,
         "pinned": sorted(pinned),
+        "replacements": replacements,
     }
 
 

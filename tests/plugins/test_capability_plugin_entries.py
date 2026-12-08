@@ -127,6 +127,26 @@ class TestCollectSidebarEntries:
         badge = snap["entries"][0]["badge"]
         assert badge is not None and badge.text == "3" and badge.tone == "accent"
 
+    def test_replaces_builtin_entry_lands_in_replacements(self, isolated_app_state):
+        """声明接管内置入口的条目只占槽位：不进常驻/自定义分组，也不自引用"""
+        reg, pm = _fake_env(
+            sidebar_items=[
+                _sidebar_item(
+                    "plugin-hub",
+                    "plugin-hub",
+                    group="system",
+                    label="插件扩展",
+                    metadata={"replaces_builtin_entry": "custom_plugins"},
+                )
+            ],
+            plugins={"plugin-hub": (True, "")},
+        )
+        snap = _collect(reg, pm)
+        assert snap["entries"] == []
+        assert snap["system"] == [] and snap["custom"] == []
+        assert snap["replacements"]["custom_plugins"]["key"] == "plugin-hub"
+        assert snap["replacements"]["custom_plugins"]["title"] == "插件扩展"
+
 
 class TestActivateSidebarEntry:
     def test_sidebar_entry_invokes_on_click_with_context(self, isolated_app_state):
@@ -173,7 +193,29 @@ class TestPluginEntriesProvider:
         from app.plugins.capabilities.providers.ui_core import _plugin_entries
 
         api = _plugin_entries(host=MagicMock(_window_id="w1"))()
-        assert set(api) == {"entries", "grouped", "activate", "icon_path", "pinned", "set_pinned"}
+        assert set(api) == {
+            "entries",
+            "grouped",
+            "activate",
+            "move",
+            "icon_path",
+            "pinned",
+            "set_pinned",
+        }
+
+    def test_move_only_applies_to_cards(self, isolated_app_state):
+        from app.plugins.capabilities.providers.ui_core import _plugin_entries
+
+        reg, _pm = _fake_env()
+        reg.move_floating_card.return_value = True
+        with patch(
+            "app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance",
+            return_value=reg,
+        ):
+            api = _plugin_entries(host=MagicMock(_window_id="w1"))()
+            assert api["move"]("sidebar", "solo", "left") is False
+            assert api["move"]("card", "some_card", "left") is True
+        reg.move_floating_card.assert_called_once_with("some_card", "left")
 
     def test_set_pinned_writes_state_and_refreshes_sidebar(self, isolated_app_state):
         from app.plugins.capabilities.providers.ui_core import _plugin_entries

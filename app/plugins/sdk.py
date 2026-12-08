@@ -176,6 +176,7 @@ _SYMBOLS: dict[str, tuple[str, str]] = {
     "EV_WELCOME_TAB_REFRESHED": ("app.core.infra.ui_event_bus", "EV_WELCOME_TAB_REFRESHED"),
     "EV_PROJECT_CHANGED": ("app.core.infra.ui_event_bus", "EV_PROJECT_CHANGED"),
     "EV_THEME_CHANGED": ("app.core.infra.ui_event_bus", "EV_THEME_CHANGED"),
+    "EV_PLUGIN_ENTRIES_CHANGED": ("app.core.infra.ui_event_bus", "EV_PLUGIN_ENTRIES_CHANGED"),
     # ── 团队与模板（插件读团队/模板状态） ──
     "TeamManager": ("app.core.team.team_manager", "TeamManager"),
     "TemplateManager": ("app.core.team.template_manager", "TemplateManager"),
@@ -331,6 +332,7 @@ _STABLE: frozenset[str] = frozenset(
         "EV_WELCOME_TAB_REFRESHED",
         "EV_PROJECT_CHANGED",
         "EV_THEME_CHANGED",
+        "EV_PLUGIN_ENTRIES_CHANGED",
         "TeamManager",
         "TemplateManager",
         "get_family",
