@@ -44,6 +44,14 @@ from PyQt5.QtWidgets import (
 from qfluentwidgets import (
     ScrollArea,
 )
+from app.plugins.registries.sidebar_entries import (
+    PINNED_PLUGINS_KEY as _PINNED_PLUGINS_KEY,
+    collect_sidebar_entries as _collect_sidebar_entries,
+    get_pinned_plugins as _get_pinned,
+    resolve_entry_group as _resolve_group,
+    set_plugin_pinned as _set_plugin_pinned,
+    sort_plugin_entries as _sort_entries,
+)
 from app.utils.app_icon import AppIcon as FIF
 from qfluentwidgets import (
     TransparentToolButton,
@@ -2156,38 +2164,18 @@ class UIPluginRow(_SidebarRow):
 # ── 侧边栏插件固定（pin）──
 # 固定状态存 app_state.json 的 pinned_plugins 键（元素为插件名），
 # 与命令卡处置顶（command_pins）同范式：固定项置常驻区最顶部。
-PINNED_PLUGINS_KEY = "pinned_plugins"
+PINNED_PLUGINS_KEY = _PINNED_PLUGINS_KEY
 
 
 def _get_pinned_plugins() -> set:
     """读取固定在常驻区的插件名集合（异常/脏数据回退空集）"""
-    try:
-        pinned = _state_get(PINNED_PLUGINS_KEY, [])
-        return set(pinned) if isinstance(pinned, list) else set()
-    except Exception:  # noqa: BLE001
-        return set()
+    return _get_pinned()
 
 
 # ── 侧边栏插件归属判定 ──
 def _resolve_plugin_entry_group(plugin_name: str, explicit_group: str, pm, pinned: set) -> str:
-    """侧边栏条目归属区判定：返回 "system"（常驻区）| "custom"（自定义折叠区）
-
-    优先序：用户固定（pin）> 显式注册 group > 插件归属。
-    插件归属 = is_system（仓库内置）或 overridden_by == "system"——后者是
-    「用户根同名副本覆盖内置版」（插件市场更新内置插件的影子副本策略），
-    不消费该标记时更新后的内置插件条目会从常驻区掉进自定义区。
-    """
-    if plugin_name in pinned:
-        return "system"
-    if explicit_group in ("system", "custom"):
-        return explicit_group
-    try:
-        plugin_info = pm.get_plugin(plugin_name)
-    except Exception:  # noqa: BLE001
-        plugin_info = None
-    if plugin_info is not None and (plugin_info.is_system or getattr(plugin_info, "overridden_by", "") == "system"):
-        return "system"
-    return "custom"
+    """侧边栏条目归属区判定（实现见 registries/sidebar_entries.resolve_entry_group）"""
+    return _resolve_group(plugin_name, explicit_group, pm, pinned)
 
 
 def _collect_sidebar_badge(badges: dict, kind: str, key: str, metadata) -> None:
@@ -2200,12 +2188,8 @@ def _collect_sidebar_badge(badges: dict, kind: str, key: str, metadata) -> None:
 
 
 def _sort_plugin_entries(entries: list, pinned: frozenset = frozenset()) -> list:
-    """插件条目统一排序：固定项置顶 → priority 降序 → title 字母序兜底（稳定）
-
-    regression：refresh_ui_plugins 曾直接 `sort(key=title.lower())`
-    导致 SidebarItemInfo.priority 失效（注册优先级被字母序覆盖）。
-    """
-    return sorted(entries, key=lambda e: (0 if e[3] in pinned else 1, -e[4], e[2].lower()))
+    """插件条目统一排序（实现见 registries/sidebar_entries.sort_plugin_entries）"""
+    return _sort_entries(entries, pinned)
 
 
 class TabPanel(QWidget):
@@ -2674,87 +2658,30 @@ class TabPanel(QWidget):
         try:
             from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
-            registry = UIPluginRegistry.get_instance()
-            sidebar_items = registry.get_sidebar_items()
-            cards = registry.get_floating_cards()
-            window_infos = registry.get_window_infos()
+            sidebar_items = UIPluginRegistry.get_instance().get_sidebar_items()
         except Exception:
-            sidebar_items, cards, window_infos = [], {}, []
+            sidebar_items = []
 
         from app.plugins.managers.plugin_manager import PluginManager
 
         pm = PluginManager.get_instance()
 
-        # 用户固定（pin）：优先级最高，固定项置常驻区顶部（_sort_plugin_entries 消费）
-        pinned = _get_pinned_plugins()
-
-        # 兼容映射：已注册独立 sidebar 项的插件 → 跳过其 container="left" 卡片派生
-        sidebar_plugin_names = {info.plugin_name for info in sidebar_items}
-
+        # 用户固定（pin）：优先级最高，固定项置常驻区顶部
+        # 条目采集/分组/排序与能力池 plugin.entries 共用同一实现（registries/sidebar_entries）
+        snapshot = _collect_sidebar_entries(pm)
+        pinned = set(snapshot["pinned"])
         # 统一条目：(kind, key, title, plugin_name, priority)；kind ∈ {"sidebar", "card", "window"}
-        system_infos: list[tuple[str, str, str, str, int]] = []
-        custom_infos: list[tuple[str, str, str, str, int]] = []
-        # 行尾胶囊：{(kind, key): (text, tooltip)}。插件在注册 metadata 写
+        system_infos: list[tuple[str, str, str, str, int]] = [
+            (e["kind"], e["key"], e["title"], e["plugin_name"], e["priority"]) for e in snapshot["system"]
+        ]
+        custom_infos: list[tuple[str, str, str, str, int]] = [
+            (e["kind"], e["key"], e["title"], e["plugin_name"], e["priority"]) for e in snapshot["custom"]
+        ]
+        # 行尾胶囊：{(kind, key): SidebarBadge}。插件在注册 metadata 写
         # sidebar_badge 声明（FloatingCardInfo / WindowInfo / SidebarItemInfo 均可）。
-        badges: dict[tuple[str, str], tuple[str, str]] = {}
-        for info in sidebar_items:
-            entry = (
-                "sidebar",
-                info.item_id,
-                (info.label or "").strip() or info.item_id,
-                info.plugin_name,
-                info.priority,
-            )
-            _collect_sidebar_badge(badges, "sidebar", info.item_id, info.metadata)
-            if _resolve_plugin_entry_group(info.plugin_name, info.group, pm, pinned) == "system":
-                system_infos.append(entry)
-            else:
-                custom_infos.append(entry)
-        # 独立弹窗条目（register_window）：左侧栏点击开/关切换，右键可弹出
-        for info in window_infos:
-            # 合成弹窗（popout_card 生成）不出现在左侧栏，避免与源卡片重复条目
-            if info.window_id.startswith("popout:"):
-                continue
-            entry = (
-                "window",
-                info.window_id,
-                (info.title or "").strip() or info.window_id,
-                info.plugin_name,
-                0,
-            )
-            _collect_sidebar_badge(badges, "window", info.window_id, info.metadata)
-            # group 注册参数覆盖插件归属（"system" 常驻 / "custom" 自定义 / 空跟随）
-            group = getattr(info, "group", "") or ""
-            if _resolve_plugin_entry_group(info.plugin_name, group, pm, pinned) == "system":
-                system_infos.append(entry)
-            else:
-                custom_infos.append(entry)
-        for card_id, info in cards.items():
-            # 兼容映射：插件已注册独立 sidebar 项 → 跳过其卡片派生（sidebar 优先）
-            if info.plugin_name in sidebar_plugin_names:
-                continue
-            # 声明 hide_sidebar 的卡片不进侧边栏（如 autoloop 的 config/running
-            # 仅经输入按钮/控制器弹出，避免侧边栏冗余条目）
-            if info.metadata.get("hide_sidebar"):
-                continue
-            try:
-                title = (info.title or "").strip() or card_id
-                entry = ("card", card_id, title, info.plugin_name, 0)
-                _collect_sidebar_badge(badges, "card", card_id, info.metadata)
-                # 注册 metadata 可显式声明 sidebar_group 覆盖插件归属：
-                # 内置工具卡（快捷键管理/系统清理等）收进「插件扩展」弹窗，不占常驻区
-                group = str(info.metadata.get("sidebar_group") or "")
-                if _resolve_plugin_entry_group(info.plugin_name, group, pm, pinned) == "system":
-                    system_infos.append(entry)
-                else:
-                    custom_infos.append(entry)
-            except Exception:
-                continue
-        # Phase E：按 priority 降序 → title 字母序兜底（regression: 旧 sort
-        # 只看 title.lower() 抹平了 priority，导致高优先级插件被字母序压在后面）
-        # 用户固定项置顶（pin > priority 降序 > title 字母序）
-        system_infos = _sort_plugin_entries(system_infos, frozenset(pinned))
-        custom_infos = _sort_plugin_entries(custom_infos)
+        badges: dict[tuple[str, str], object] = {
+            (e["kind"], e["key"]): e["badge"] for e in snapshot["entries"] if e["badge"] is not None
+        }
         self._plugin_infos = system_infos + custom_infos
 
         # 签名短路前先把胶囊同步到现有行：徽标是纯文本状态，变化不该触发
@@ -2852,6 +2779,16 @@ class TabPanel(QWidget):
         self._apply_plugin_badges(badges)
         # 重建后重新应用紧凑 UI（单行形态：折叠态只藏 label/badge）
         self._update_toggle_button()
+        # 条目快照已变：通知自行渲染插件入口的消费方（能力池 plugin.entries）
+        try:
+            from app.core.infra.ui_event_bus import EV_PLUGIN_ENTRIES_CHANGED, UIEventBus
+
+            UIEventBus.get_instance().publish(
+                EV_PLUGIN_ENTRIES_CHANGED,
+                window_id=getattr(self.window(), "_window_id", None),
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[TabPanel] 插件条目变更事件发布失败：{e}")
 
     def _on_sidebar_item_clicked(self, info):
         """独立侧边栏项点击：组上下文（当前窗口 + item_id）派发 info.on_click"""
@@ -3258,12 +3195,7 @@ class TabPanel(QWidget):
         """侧边栏插件行右键「固定到常驻区/取消固定」：写 app_state 后整表刷新"""
         if not plugin_name:
             return
-        pinned = set(_get_pinned_plugins())
-        if plugin_name in pinned:
-            pinned.discard(plugin_name)
-        else:
-            pinned.add(plugin_name)
-        _state_set(PINNED_PLUGINS_KEY, sorted(pinned))
+        _set_plugin_pinned(plugin_name, plugin_name not in _get_pinned_plugins())
         self.refresh_ui_plugins()
 
     def _on_ui_plugin_position_requested(self, card_id: str, container: str):

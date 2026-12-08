@@ -1032,132 +1032,6 @@ class _CtxUsageSnapshotTask(QRunnable):
                 pass  # 宿主窗口已析构
 
 
-def _compute_review_task(file_recorder, session_id: str, all_call_ids: list, write_tools: set) -> dict:
-    """后台纯计算：收集当轮文件操作 → 读备份/实时文件 → unified diff → 拼 review 任务描述。
-
-    不访问任何 UI 对象（InfoBar / 窗口），因此可在 _gen_thread_pool 线程安全执行；
-    异常向调用方抛出，由 _CtxUsageSnapshotTask 捕获并经 _review_task_ready 回主线程。
-    UI 提示（三处 InfoBar.warning / success / error）全部留在主线程回调里。
-    返回值：
-      {"kind": "no_operations"}                             无可用文件操作
-      {"kind": "no_diff"}                                   有操作但无可对比差异
-      {"kind": "ok", "task_description", "file_count",
-       "truncated", "max_diff_chars"}                       可触发审查
-    """
-    import difflib
-
-    from app.widgets.ui_helpers import collect_operations_for_round, normalize_lines
-
-    all_operations = collect_operations_for_round(file_recorder, session_id, all_call_ids)
-    if not all_operations:
-        return {"kind": "no_operations"}
-
-    # 按文件路径分组：同一文件在当轮的多次连续编辑合并为一份累积 diff
-    file_ops: dict = {}
-    for op in all_operations:
-        backup_path = op.get("backup_path", "")
-        file_path = op.get("file_path", "")
-        tool_name = op.get("tool_name", "")
-        if not backup_path:
-            continue
-        if tool_name not in write_tools:
-            continue
-        key = file_path or Path(backup_path).name
-        if key not in file_ops:
-            file_ops[key] = []
-        file_ops[key].append(op)
-
-    diff_text_parts: list[str] = []
-    file_summaries: list[str] = []
-
-    for file_key, ops in file_ops.items():
-        first_bp = ops[0].get("backup_path", "")
-        last_bp = ops[-1].get("backup_path", "")
-        last_file_path = ops[-1].get("file_path", "") or file_key
-
-        # 编辑前内容：直接读首操作的前置备份（不强制 .after.bak 存在）
-        old_content = ""
-        try:
-            if first_bp and Path(first_bp).exists():
-                with open(first_bp, "r", encoding="utf-8", errors="replace") as f:
-                    old_content = f.read()
-        except Exception as exc:
-            logger.warning(f"[card-review] 跳过文件 {file_key}: 读取编辑前备份失败 {exc}")
-            continue
-
-        # 编辑后内容：优先 .after.bak，缺失时回退实时文件（与 compute_diff_stats 同口径）
-        new_content = None
-        last_after = str(Path(last_bp).with_suffix(".after.bak")) if last_bp else ""
-        try:
-            if last_after and Path(last_after).exists():
-                with open(last_after, "r", encoding="utf-8", errors="replace") as f:
-                    new_content = f.read()
-            elif last_file_path and Path(last_file_path).exists():
-                with open(last_file_path, "r", encoding="utf-8", errors="replace") as f:
-                    new_content = f.read()
-                logger.debug(f"[card-review] {file_key}: .after.bak 缺失，回退读实时文件")
-        except Exception as exc:
-            logger.warning(f"[card-review] 跳过文件 {file_key}: 读取编辑后内容失败 {exc}")
-            continue
-
-        if new_content is None:
-            logger.warning(f"[card-review] 跳过文件 {file_key}: 编辑后内容不可得（.after.bak 与实时文件均缺失）")
-            continue
-
-        old_lines = normalize_lines(old_content)
-        new_lines = normalize_lines(new_content)
-        diff_text = "".join(difflib.unified_diff(
-            old_lines, new_lines,
-            fromfile=f"a/{file_key}", tofile=f"b/{file_key}", lineterm="\n",
-        ))
-        if diff_text:
-            diff_text_parts.append(diff_text)
-            file_summaries.append(file_key)
-
-    if not diff_text_parts:
-        return {"kind": "no_diff"}
-
-    combined_diff = "\n\n".join(diff_text_parts)
-    max_diff_chars = 60_000
-    truncated = len(combined_diff) > max_diff_chars
-    truncation_note = ""
-    if truncated:
-        original_len = len(combined_diff)
-        combined_diff = combined_diff[:max_diff_chars] + "\n\n... (diff 已截断，仅展示前 60KB)"
-        truncation_note = f"\n\n> ⚠️ 差异已截断（原始 {original_len:,} 字符，仅展示前 {max_diff_chars:,} 字符）"
-
-    files_bullet = "\n".join(f"- `{p}`" for p in file_summaries[:50])
-    if len(file_summaries) > 50:
-        files_bullet += f"\n... 及其他 {len(file_summaries) - 50} 个文件"
-
-    task_description = (
-        "请对以下 `code-reviewer` 任务进行快速代码审查：\n\n"
-        "## 范围\n"
-        "本轮（user round）涉及以下文件修改：\n"
-        f"{files_bullet}\n\n"
-        "## 审查重点\n"
-        "1. 计划对齐：实现是否符合本轮用户意图？\n"
-        "2. 代码质量：命名、错误处理、类型安全、可维护性\n"
-        "3. 架构与设计：是否遵循现有架构与 SOLID 原则\n"
-        "4. 安全/性能：潜在漏洞、明显的性能问题\n"
-        "5. 文档与规范：注释、命名是否符合项目规范\n\n"
-        "## 文件差异（unified diff）\n"
-        "```diff\n"
-        f"{combined_diff}\n"
-        "```"
-        f"{truncation_note}\n\n"
-        "请按 Critical / Important / Suggestions 三档分类输出结论，"
-        "并对每条问题给出具体文件:行号与可执行的修复建议。"
-    )
-    return {
-        "kind": "ok",
-        "task_description": task_description,
-        "file_count": len(file_summaries),
-        "truncated": truncated,
-        "max_diff_chars": max_diff_chars,
-    }
-
-
 class OpenAIChatToolWindow(ToolWindow):
     name = "飘狐"
     icon = get_icon("drifox")
@@ -1297,8 +1171,6 @@ class OpenAIChatToolWindow(ToolWindow):
     skillExecutionRequested = pyqtSignal(str, dict)
     # AI 审核结果桥接（后台线程 → 主线程）：tool_call_id, result(dict|None), error
     _approval_review_ready = pyqtSignal(str, object, str)
-    # 页脚 Review 后台计算桥接（后台线程 → 主线程）：session_id, result(dict|None), error
-    _review_task_ready = pyqtSignal(str, object, str)
     # 上下文占用快照后台化桥接（A 优化）：快照线程池 → 主线程画圆环
     _ctx_usage_ready = pyqtSignal(int, str, object, str)
     # [PERF] 重载上下文快照后台化桥接（P1）：_restore_meta_from_batch 首算
@@ -1307,10 +1179,6 @@ class OpenAIChatToolWindow(ToolWindow):
     # 冷打开在后台读完正文和工具附加字段，一次交给主线程。
     _history_load_ready = pyqtSignal(object, object)
     _interrupt_complete = pyqtSignal(object, object)  # 中断完成后主线程回调
-    # [T4-4] diff 统计后台计算结果回主线程：tool_call_id, stats(dict|None)
-    _diff_stats_ready = pyqtSignal(str, object)
-    # [PERF] 落定路径整轮 diff 统计后台计算结果回主线程：card, stats(dict|None)
-    _round_diff_stats_ready = pyqtSignal(object, object)
     # [PERF] 图片附件后台编码完成回主线程：上下文打包 dict（含 user_content）
     _deferred_send_ready = pyqtSignal(object)
     userInterventionRequested = pyqtSignal(dict)
@@ -1404,9 +1272,6 @@ class OpenAIChatToolWindow(ToolWindow):
         # 窗口初始化早期 _valid_configs 尚未加载，此时先暂存，配置就绪后补应用。
         self._pending_model_restore: Optional[tuple] = None
         self._is_destroyed = False
-        # 页脚 Review 后台任务在飞标志：连点去重，防多次子代理 + 多次 success。
-        # 提交任务前置位，_on_review_task_ready 入口（含销毁态早退）清位。
-        self._review_in_flight = False
         # 多窗口隔离：窗口唯一标识（持久化 ID，跨重启稳定）
         from app.core.team.team_manager import TeamManager
 
@@ -1687,8 +1552,6 @@ class OpenAIChatToolWindow(ToolWindow):
         self._gen_thread_pool = _get_gen_thread_pool()
         # AI 审核结果桥接：审核任务后台线程 → 主线程落决策
         self._approval_review_ready.connect(self._on_approval_review_ready)
-        # 页脚 Review 后台计算 → 主线程落 UI（session_id 校验防串会话）
-        self._review_task_ready.connect(self._on_review_task_ready)
         # 上下文占用快照桥接：快照后台线程 → 主线程画圆环（A 优化）
         self._ctx_usage_ready.connect(self._on_ctx_usage_ready)
         self._reload_ctx_ready.connect(self._on_reload_ctx_ready)
@@ -1698,8 +1561,6 @@ class OpenAIChatToolWindow(ToolWindow):
         # 线程安全桥接：中断完成后回到主线程保存会话
         self._interrupt_complete.connect(self._on_finalize_complete)
         # [T4-4] diff 统计后台计算完成 → 主线程校验卡片存活后落数字
-        self._diff_stats_ready.connect(self._on_diff_stats_ready)
-        self._round_diff_stats_ready.connect(self._on_round_diff_stats_ready)
         self._deferred_send_ready.connect(self._on_deferred_send_ready)
         self._reply_token = object()
         self._finalized_reply = None
@@ -1839,14 +1700,6 @@ class OpenAIChatToolWindow(ToolWindow):
         self._jump_scroll_lock_until = 0.0
         self._pending_lazy_cards: List[MessageCard] = []  # 待处理的懒渲染卡片队列
         self._lazy_batch_timer_active = False  # 懒批量渲染定时器是否已激活，防止重复调度
-        # 差异统计延迟队列：[（入队时会话 ID, 卡片）, ...]。历史加载时每张
-        # assistant 卡都曾各排一个 QTimer.singleShot(0) 去做「读备份文件 +
-        # difflib」，N 卡 = N 个事件循环回调，与懒渲染节拍互相抢主线程；
-        # 合并为单队列 + 时间片批量消费（见 _drain_pending_diff_stats）。
-        self._pending_diff_stats_queue: List[tuple[str, MessageCard]] = []
-        self._pending_diff_stats_ids: set = set()
-        self._pending_round_diff_cards: dict[int, str] = {}
-        self._diff_stats_timer_active = False
         # resize 防抖定时器 - 性能优化：32ms（~30fps）已足够覆盖感知刷新率
         # 每帧比 16ms 少一次布局重算，在慢速 resize 拖拽场景下人眼不会感知差异
         self._resize_debounce_timer = QTimer(self)
@@ -15842,7 +15695,7 @@ class OpenAIChatToolWindow(ToolWindow):
         self._is_loading_history_batches = False
         self._pending_lazy_cards.clear()
         self._lazy_batch_timer_active = False
-        self._clear_pending_diff_stats()
+        self._prepared_history = None
         # 🐛 清空聊天区 = 会话上下文已切换，必须复位底部跟随。
         # 否则上一个会话遗留的 away=True 会让新会话首屏停在历史中间。
         self._reset_bottom_follow()
@@ -15984,7 +15837,7 @@ class OpenAIChatToolWindow(ToolWindow):
         self._is_loading_history_batches = False
         self._pending_lazy_cards.clear()
         self._lazy_batch_timer_active = False
-        self._clear_pending_diff_stats()
+        self._prepared_history = None
         self._reset_bottom_follow()
         self._sync_global_rendered_pages(0)
         return True
@@ -16087,7 +15940,7 @@ class OpenAIChatToolWindow(ToolWindow):
         widgets = self._take_chat_widgets()
         self._pending_lazy_cards.clear()
         self._lazy_batch_timer_active = False
-        self._clear_pending_diff_stats()
+        self._prepared_history = None
 
         current_session = self.session_manager.get_current_session()
         if current_session:
@@ -17141,10 +16994,9 @@ class OpenAIChatToolWindow(ToolWindow):
                     render_batch_to_assistant_card(assistant_card, batch, immediate_render=False)
                     # 从 batch 中恢复元信息（耗时和 token）
                     self._restore_meta_from_batch(assistant_card, batch)
-                    # 延迟恢复差异统计（避免文件 I/O 阻塞首屏渲染）：
-                    # 并入统一队列（不再每卡一个 QTimer(0)，见队列初始化处注释）。
-                    # 记录入队时会话 ID，消费前校验仍是当前会话，防切会话串算。
-                    self._enqueue_card_diff_stats(assistant_card)
+                    UIEventBus.get_instance().publish(
+                        "assistant_card.restored", host=self, card=assistant_card, messages=batch
+                    )
                 if insert_index is not None and assistant_card:
                     insert_index += 1
 
@@ -18575,9 +18427,7 @@ class OpenAIChatToolWindow(ToolWindow):
             on_context_action=self._on_assistant_context_action,
             on_tool_diff=self._on_tool_diff_requested,
             on_open_file=self._on_open_file_requested,
-            on_card_diff=self._on_card_diff_clicked,
             on_save_file=self._on_save_file_requested,
-            on_review=self._on_review_requested,
             on_branch=self._on_branch_from_card_requested,
             animate_entry=round_index is None,
             immediate_render=scroll,  # 流式(scroll=True)立即渲染，加载(scroll=False)走懒渲染队列
@@ -20678,79 +20528,6 @@ class OpenAIChatToolWindow(ToolWindow):
         # 使用辅助函数收集剩余的 tool_call_id
         return collect_tool_call_ids(canonical_messages, start_idx, len(canonical_messages))
 
-    def _get_tool_call_ids_in_round(self, round_index: int) -> List[str]:
-        """获取指定 round 范围内的所有 tool_call_id"""
-        session = self.session_manager.get_current_session()
-        if not session:
-            return []
-
-        start_idx, end_idx = get_round_message_indices(session, round_index)
-        if start_idx is None:
-            logger.warning(f"[card-diff] get_round_message_indices returned None for round_index={round_index}")
-            return []
-
-        canonical_messages = consolidate_messages(session.messages)
-        logger.debug(
-            f"[card-diff] round_index={round_index}, start_idx={start_idx}, end_idx={end_idx}, total_msgs={len(canonical_messages)}"
-        )
-
-        # 使用辅助函数收集 tool_call_id
-        return collect_tool_call_ids(canonical_messages, start_idx, end_idx)
-
-    def _find_round_index_from_card_source(self, session, card) -> Optional[int]:
-        """由卡片的消息源反查它所属的 user round（数据侧定位，不依赖 UI 簿记）
-
-        `card._round_index` 由 `_refresh_all_cards_round_index` 按 `_batch_cards`
-        下标回写，而该下标会被 `_rebuild_batch_cards_from_layout` 在虚拟滚动下
-        按「布局中存活卡片顺序」重编号（必然偏小）→ 页脚「整轮差异统计」把撤销点
-        之前的改动一起算进来（2026-11-06 真机）。这里改用 `card._source_message`
-        的 ts_ms / 时间戳在 canonical session 中定位消息下标，
-        再由 `get_user_round_ranges` 判定归属。
-
-        Returns:
-            round_index；无法唯一确定返回 None
-        """
-        turn_id = getattr(card, "_turn_id", None)
-        if isinstance(turn_id, str) and turn_id:
-            return find_turn_index(consolidate_messages(session.messages), turn_id)
-        src = getattr(card, "_source_message", None)
-        if not isinstance(src, dict):
-            return None
-
-        canonical = consolidate_messages(session.messages)
-        if not canonical:
-            return None
-
-        msg_idx: Optional[int] = None
-        # 对象身份：卡片 source_message 与 canonical 共享同一批 dict（consolidate
-        # 缓存浅拷贝），命中即绝对正确。缓存被重建时退回 ts_ms / 时间戳。
-        for i, m in enumerate(canonical):
-            if m is src:
-                msg_idx = i
-                break
-        ts_ms = src.get("ts_ms")
-        if msg_idx is None and ts_ms is not None:
-            hit = [i for i, m in enumerate(canonical) if m.get("ts_ms") == ts_ms]
-            if len(hit) == 1:
-                msg_idx = hit[0]
-        if msg_idx is None:
-            ts = str(src.get("timestamp") or "").strip()
-            if ts:
-                hit = [
-                    i
-                    for i, m in enumerate(canonical)
-                    if str(m.get("timestamp") or "").strip() == ts
-                ]
-                if len(hit) == 1:
-                    msg_idx = hit[0]
-        if msg_idx is None:
-            return None
-
-        for round_idx, (start, end) in enumerate(get_user_round_ranges(canonical, consolidated=True)):
-            if start <= msg_idx < end:
-                return round_idx
-        return None
-
     def _show_undo_result(self, result):
         """显示撤销结果"""
         if result.failed_count > 0:
@@ -20992,214 +20769,6 @@ class OpenAIChatToolWindow(ToolWindow):
                 position=InfoBarPosition.BOTTOM,
             )
 
-    def _show_diff_from_messages_in_round(self, session, round_index: int, call_ids: List[str]) -> bool:
-        """从 round 范围内 tool 消息提取内嵌 diff 并展示（file_recorder call_id 不匹配时的 fallback）
-
-        团队/subagent 场景：主消息 tool_call_id = subagent_para 派发 id，
-        子智能体执行工具（write/edit）时的 call_id 是子智能体自己的工具调用 id，
-        两者不匹配 → file_recorder 按 (session_id, call_id) 精确查询匹配不到 →
-        collect_operations_for_round 返回空 → 卡片差异误报"没有差异"。
-
-        此方法遍历 round 范围内 tool 消息提取内嵌 `diff` 字段（多 call_id 匹配），
-        生成合并 HTML 报告展示。直接工具调用（非 subagent）的 tool 消息也带
-        diff 字段，故普通会话的备份缺失场景同样受益。
-
-        Args:
-            session: 当前会话
-            round_index: 用户回合索引
-            call_ids: 该 round 范围内的 tool_call_id 列表
-
-        Returns:
-            True 找到并展示了内嵌 diff；False 无内嵌 diff
-        """
-        from app.utils.diff_html import DiffHtmlGenerator
-
-        start_idx, end_idx = get_round_message_indices(session, round_index)
-        if start_idx is None:
-            return False
-
-        canonical = consolidate_messages(session.messages)
-        call_ids_set = set(call_ids or [])
-        diff_parts: List[str] = []
-
-        for i in range(start_idx, min(end_idx, len(canonical))):
-            msg = canonical[i]
-            if msg.get("role") != "tool":
-                continue
-            # 匹配 round 内任一 call_id（含 content 字符串格式中的 tool_call_id）
-            tid = msg.get("tool_call_id", "")
-            content = msg.get("content", "")
-            matched = False
-            if tid and tid in call_ids_set:
-                matched = True
-            elif isinstance(content, str):
-                for cid in call_ids_set:
-                    if f"tool_call_id: {cid}" in content:
-                        matched = True
-                        break
-            if not matched:
-                continue
-            diff_content = msg.get("diff")
-            if not diff_content:
-                continue
-            # 🆕 review#30-#1：normalize_message（message_content.py L748）把任何
-            # dict/list diff 序列化为 Python repr 字符串
-            # （normalized["diff"] = str(message.get("diff"))），故 canonical 消息的
-            # diff 恒为 str，直接 isinstance(dict/list) 分支不可达（此前实现陷阱）。
-            # 为兼容未来工具/worker 产出 dict/list diff（避免 repr 垃圾串塞进
-            # generate_html_report 产出空白 diff 视图、短路方案 C 会话级真实 diff），
-            # 对 repr 字符串尝试 ast.literal_eval 恢复：解析出 dict 则取其 "diff" 键值、
-            # 解析出 list 则逐项拼接；解析失败（纯字符串 diff，真实现状）保持原样。
-            # literal_eval 只解析字面量（str/dict/list/tuple/数字/None），不执行代码，无注入风险。
-            _candidate = str(diff_content)
-            if _candidate.startswith(("{", "[")):
-                try:
-                    import ast as _ast
-
-                    _parsed = _ast.literal_eval(_candidate)
-                    if isinstance(_parsed, dict) and _parsed.get("diff"):
-                        _candidate = str(_parsed.get("diff"))
-                    elif isinstance(_parsed, list):
-                        _candidate = "\n".join(str(x) for x in _parsed if x)
-                except (ValueError, SyntaxError):
-                    pass  # 非字面量 repr，保持原样
-            diff_parts.append(_candidate)
-
-        if not diff_parts:
-            return False
-
-        try:
-            combined = "\n".join(diff_parts)
-            html = DiffHtmlGenerator.generate_html_report(combined, "")
-            show_diff_viewer(self, html)
-            return True
-        except Exception as e:
-            logger.error(f"[LLMChatter] 消息内嵌 diff（round 范围）显示失败: {e}")
-            return False
-
-    def _on_card_diff_clicked(self, round_index: int, message_index: int):
-        card = self.sender()
-        turn_id = getattr(card, "_turn_id", None)
-        if turn_id:
-            session = self.session_manager.get_current_session()
-            resolved = find_turn_index(consolidate_messages(session.messages), turn_id) if session else None
-            if resolved is None:
-                return
-            round_index = resolved
-        self._on_card_diff_requested(round_index, message_index)
-
-    def _on_card_diff_requested(self, round_index: int, message_index: int = -1):
-        """
-        处理卡片级差异对比请求，汇总一次对话中所有工具调用的文件修改。
-
-        Args:
-            round_index: 用户回合索引
-            message_index: 消息在 _message_batch 中的索引（用于 fallback）
-        """
-        if round_index < 0 and message_index < 0:
-            return
-
-        session = self.session_manager.get_current_session()
-        if not session:
-            return
-
-        # 验证 round_index 是否有效，如果无效则尝试从 message_index 重新计算
-        canonical_messages = consolidate_messages(session.messages)
-        round_ranges = get_user_round_ranges(canonical_messages)
-        if round_index < 0 or round_index >= len(round_ranges):
-            logger.debug(f"[card-diff] round_index={round_index} out of range ({len(round_ranges)}), recomputing")
-            round_index = -1
-
-        if round_index < 0 and 0 <= message_index < len(self._message_batch):
-            round_index = self._get_user_round_index_for_batch_index(message_index)
-
-        if round_index < 0 or round_index >= len(round_ranges):
-            logger.warning("[card-diff] cannot determine valid round_index")
-            return
-
-        session_id = session.session_id
-        logger.debug(
-            f"[card-diff] requested round_index={round_index}, session_id={session_id}, msg_count={len(session.messages)}"
-        )
-
-        # 检查是否有 file_recorder
-        if not self.backend.tool_executor or not self.backend.file_recorder:
-            logger.warning("[LLMChatter] file_recorder 未初始化")
-            return
-
-        try:
-            # 获取该 round 范围内的所有 tool_call_id
-            all_call_ids = self._get_tool_call_ids_in_round(round_index)
-            logger.debug(f"[card-diff] found call_ids: {all_call_ids}")
-
-            if not all_call_ids:
-                InfoBar.warning(
-                    "无差异信息",
-                    "此对话没有修改任何文件",
-                    duration=3000,
-                    parent=TabManagerWindow.get_instance() or self.window(),
-                    position=InfoBarPosition.BOTTOM,
-                )
-                return
-
-            # 使用辅助函数收集所有工具的文件操作
-            all_operations = collect_operations_for_round(self.backend.file_recorder, session_id, all_call_ids)
-
-            if not all_operations:
-                # 🆕 方案 A：file_recorder 按 (session_id, call_id) 精确查询匹配不到
-                # （团队/subagent 场景 call_id 漂移）→ 回退到 round 范围内消息内嵌
-                # diff 字段（subagent_worker 写回的 tool 消息 / 直接工具调用消息都带 diff）。
-                if self._show_diff_from_messages_in_round(session, round_index, all_call_ids):
-                    return
-                # 🆕 方案 C：兜底引导——不再单纯误报"没有差异"。
-                # 展示会话级 diff 汇总（get_all_operations_for_session 按 session 全量查
-                # 不受 call_id 漂移影响），并提示用户可点工具运行框查看单工具差异。
-                session_ops = []
-                try:
-                    session_ops = self.backend.file_recorder.get_all_operations_for_session(session_id)
-                except Exception as _e:
-                    logger.warning(f"[card-diff] 会话级查询失败: {_e}")
-                    session_ops = []
-                if session_ops:
-                    try:
-                        html = generate_multi_file_diff_html(session_ops)
-                        show_diff_viewer(self, html)
-                        InfoBar.info(
-                            "会话级差异",
-                            "卡片级未精确匹配到文件操作，已展示整个会话的差异汇总。\n"
-                            "提示：团队/子代理场景 call_id 可能不匹配，可点击工具运行框查看单工具差异。",
-                            duration=5000,
-                            parent=TabManagerWindow.get_instance() or self.window(),
-                            position=InfoBarPosition.BOTTOM,
-                        )
-                        return
-                    except Exception as _e2:
-                        logger.error(f"[card-diff] 会话级 diff 展示失败: {_e2}")
-                InfoBar.warning(
-                    "无差异信息",
-                    "此对话没有修改任何文件，或备份信息已丢失。\n提示：可点击工具运行框查看单工具差异。",
-                    duration=4000,
-                    parent=TabManagerWindow.get_instance() or self.window(),
-                    position=InfoBarPosition.BOTTOM,
-                )
-                return
-
-            # 使用辅助函数生成合并的 diff HTML
-            html = generate_multi_file_diff_html(all_operations)
-
-            # 显示差异
-            show_diff_viewer(self, html)
-
-        except Exception as e:
-            logger.error(f"[LLMChatter] 显示卡片差异失败: {e}")
-            InfoBar.error(
-                "差异显示失败",
-                str(e),
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-                position=InfoBarPosition.BOTTOM,
-            )
-
     def branch_session_from_message(self, message_index: int, source_window=None):
         """消息级「从这里分支」：以**选中的那一条消息**为界复制成新会话。
 
@@ -21294,7 +20863,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
         resolved_round = round_index
         if resolved_round < 0 or resolved_round >= len(round_ranges):
-            # fallback：从 _message_batch 位置反推（与 _on_card_diff_requested 同口径）
+            # 从消息批次位置反推所属回合。
             resolved_round = -1
         if resolved_round < 0 and message_index >= 0:
             computed = 0
@@ -21339,192 +20908,6 @@ class OpenAIChatToolWindow(ToolWindow):
             logger.warning("[card-branch] spawn_tab 返回 None，分支未创建")
             return
         logger.info(f"[card-branch] 已在 round {resolved_round} 处分支，消息数 {len(branch_messages)}")
-
-    def _on_review_requested(self, round_index: int, message_index: int = -1):
-        """
-        处理页脚 Review 按钮点击：收集该 round 内所有工具的文件修改，
-        生成统一 diff 文本，作为任务描述触发 code-reviewer 子智能体快速审查。
-
-        文件 IO + difflib 在 _gen_thread_pool 后台线程完成（_compute_review_task），
-        主线程只做前置校验 + 三处 InfoBar.warning，结果经 _review_task_ready 回主线程。
-
-        Args:
-            round_index: 用户回合索引
-            message_index: 消息在 _message_batch 中的索引（fallback）
-        """
-        if round_index < 0 and message_index < 0:
-            return
-
-        session = self.session_manager.get_current_session()
-        if not session:
-            return
-
-        # 复用 _on_card_diff_requested 的 round_index 合法性校验 + fallback 推导
-        from app.core.conversation.message_content import consolidate_messages, get_user_round_ranges
-
-        canonical_messages = consolidate_messages(session.messages)
-        round_ranges = get_user_round_ranges(canonical_messages)
-        if round_index < 0 or round_index >= len(round_ranges):
-            logger.debug(f"[card-review] round_index={round_index} out of range ({len(round_ranges)}), recomputing")
-            round_index = -1
-
-        if round_index < 0 and message_index >= 0:
-            computed = 0
-            for idx in range(message_index):
-                if (
-                    idx < len(self._message_batch)
-                    and self._message_batch[idx]
-                    and self._message_batch[idx][0].get("role") == "user"
-                ):
-                    computed += 1
-            if computed < len(round_ranges):
-                round_index = computed
-
-        if round_index < 0 or round_index >= len(round_ranges):
-            logger.warning("[card-review] cannot determine valid round_index")
-            return
-
-        session_id = session.session_id
-
-        if not self.backend.tool_executor or not self.backend.file_recorder:
-            InfoBar.error(
-                "审查失败",
-                "file_recorder 未初始化",
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-                position=InfoBarPosition.BOTTOM,
-            )
-            return
-
-        # 前置校验（主线程）：无 tool_call_id 直接提示，不值得起后台任务
-        all_call_ids = self._get_tool_call_ids_in_round(round_index)
-        logger.debug(f"[card-review] round_index={round_index}, call_ids={all_call_ids}")
-        if not all_call_ids:
-            InfoBar.warning(
-                "无差异信息",
-                "此对话没有可审查的文件修改",
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-                position=InfoBarPosition.BOTTOM,
-            )
-            return
-
-        # 写工具白名单（registry 派生，主线程取值后作为参数传入纯计算函数，避免后台碰注册表）
-        try:
-            from app.tools.registry import ToolRegistry
-
-            write_tools = set(ToolRegistry.get_instance().tools_in_group("文件写入"))
-        except Exception:
-            write_tools = {"write", "edit", "multi_edit", "str_replace_editor", "apply_patch"}
-
-        # 连点去重：已有审查任务在飞时直接忽略本次点击，避免多次子代理 + 多次 success。
-        # 标志只在「前置校验全部通过、即将提交任务」时置位；校验失败早退不置位，
-        # 故不会因一次无效点击把后续有效点击永久挡住。
-        if getattr(self, "_review_in_flight", False):
-            logger.debug("[card-review] 审查任务进行中，忽略连点")
-            return
-        self._review_in_flight = True
-
-        file_recorder = self.backend.file_recorder
-
-        def _fn():
-            return _compute_review_task(file_recorder, session_id, all_call_ids, write_tools)
-
-        def _bridge(result, error=""):
-            # 后台线程 → 主线程（QueuedConnection）；窗口已析构时静默丢弃
-            if getattr(self, "_is_destroyed", False):
-                return
-            try:
-                self._review_task_ready.emit(session_id, result, error or "")
-            except RuntimeError:
-                pass
-
-        try:
-            self._gen_thread_pool.start(_CtxUsageSnapshotTask(_fn, _bridge))
-        except Exception as e:
-            # 调度失败不会有回调落点，必须清位否则后续点击永久被挡
-            self._review_in_flight = False
-            logger.error(f"[card-review] 后台 review 任务调度失败: {e}")
-            InfoBar.error(
-                "Review 失败",
-                str(e),
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-                position=InfoBarPosition.BOTTOM,
-            )
-
-    def _on_review_task_ready(self, session_id: str, result, error: str):
-        """Review 后台计算落点（主线程）：会话过期丢弃 → 三处提示/触发子代理"""
-        # 入口无条件清位（含销毁态早退）：任何到达的结果都代表本轮任务已结束，
-        # 不清位会让下一次点击被永久挡住。
-        self._review_in_flight = False
-        if getattr(self, "_is_destroyed", False):
-            return
-        cur = self.session_manager.get_current_session()
-        if cur is None or session_id != cur.session_id:
-            logger.info(f"[card-review] 会话已切换，丢弃过期 review 结果 (sid={session_id})")
-            return
-        if error or not isinstance(result, dict):
-            logger.error(f"[card-review] 后台 review 计算失败: {error}")
-            InfoBar.error(
-                "Review 失败",
-                error or "计算审查内容失败",
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-                position=InfoBarPosition.BOTTOM,
-            )
-            return
-
-        kind = result.get("kind")
-        if kind == "no_operations":
-            InfoBar.warning(
-                "无差异信息",
-                "此对话没有可审查的文件修改，或备份信息已丢失",
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-                position=InfoBarPosition.BOTTOM,
-            )
-            return
-        if kind == "no_diff":
-            InfoBar.warning(
-                "无可审查内容",
-                "本轮所有文件修改均无可对比的差异",
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-                position=InfoBarPosition.BOTTOM,
-            )
-            return
-
-        # kind == "ok"：触发 review 子智能体
-        try:
-            self._execute_subagent_task(
-                agent_name="code-reviewer",
-                task_description=result["task_description"],
-                with_context=False,
-            )
-        except Exception as e:
-            logger.error(f"[LLMChatter] 触发 review 子代理失败: {e}")
-            InfoBar.error(
-                "Review 失败",
-                str(e),
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-                position=InfoBarPosition.BOTTOM,
-            )
-            return
-
-        # InfoBar 提示也带上截断信息，避免用户误以为审查了完整 diff
-        max_diff_chars = result.get("max_diff_chars", 60_000)
-        success_msg = f"code-reviewer 子代理正在审查 {result['file_count']} 个文件"
-        if result.get("truncated"):
-            success_msg += f"（diff 已截断至 {max_diff_chars // 1000}KB）"
-        InfoBar.success(
-            "Review 已启动",
-            success_msg,
-            duration=2500,
-            parent=TabManagerWindow.get_instance() or self.window(),
-            position=InfoBarPosition.BOTTOM,
-        )
 
     def _on_save_file_requested(self, code: str, lang: str):
         """
@@ -23756,7 +23139,7 @@ class OpenAIChatToolWindow(ToolWindow):
             # 移后台线程：多张大图时主线程卡一段（原实现有意推迟到 UI 渲染后
             # 仅为降低感知，未消除阻塞）。编码是纯数据转换（QImage 为非 QObject
             # 值类，非 GUI 线程可用），完成经信号回主线程继续发送（daemon 线程
-            # 无事件循环，不能在 worker 里 QTimer.singleShot，同 _diff_stats_ready
+            # 无事件循环，不能在 worker 里 QTimer.singleShot
             # 的既有模式）。无图片时直接同步收尾，路径行为不变。
             if _image_paths:
                 _ctx = {
@@ -24783,17 +24166,14 @@ class OpenAIChatToolWindow(ToolWindow):
                 echarts=echarts_val,
             )
 
+            UIEventBus.get_instance().publish(
+                "assistant_card.tool_result", host=self, card=target_card, tool_call_id=tool_call_id, tool_name=tool_name
+            )
+
         # 🐛 工具结果回填是流式期间最高频的强制滚底源（长任务一次跑十几轮工具，
         # 每轮一次），此前完全不看用户位置 → 「强制滚动太多」的主要来源之一。
         if self._should_follow_bottom():
             self._scroll_to_bottom()
-
-        # 字段驱动：任何工具结果携带 diff 时实时更新差异统计（插件声明，主程序不写死工具名）
-        # [T4-4] 改走后台线程：>200KB 文件的 edit 工具完成后，同步版
-        # （get_operations_for_preview 读文件 + difflib）会让主线程单次阻塞
-        # 远超一帧预算。语义不变：仍是单 call 增量。
-        if diff_val:
-            self._schedule_card_diff_stats_for_call(tool_call_id)
 
     def _find_latest_assistant_card(self) -> Optional[MessageCard]:
         for i in range(self.chat_layout.count() - 1, -1, -1):
@@ -25277,331 +24657,6 @@ class OpenAIChatToolWindow(ToolWindow):
 
         # 对话完成后刷新余额显示
         self._refresh_balance()
-
-        # 更新当前助手卡片差异统计（[PERF] 后台线程计算，主线程只落数字）
-        self._update_card_diff_stats(background=True)
-
-    def _update_card_diff_stats_for_call(self, tool_call_id: str, card=None):
-        """单个工具完成后增量更新卡片差异统计（直接用 call_id 查 file_recorder，不依赖 session.messages）
-
-        Args:
-            tool_call_id: 刚刚完成的工具调用 ID
-            card: 可选，目标卡片；不传则用 _current_assistant_card
-        """
-        if card is None:
-            card = getattr(self, "_current_assistant_card", None)
-        if not card or card.role != "assistant":
-            return
-        if not self.backend.file_recorder:
-            return
-
-        from app.widgets.ui_helpers import compute_diff_stats
-
-        try:
-            session = self.session_manager.get_current_session()
-            if not session:
-                return
-            session_id = session.session_id
-
-            ops = self.backend.file_recorder.get_operations_for_preview(session_id, tool_call_id)
-            if not ops:
-                return
-
-            stats = compute_diff_stats(ops)
-            if stats["files"] > 0 or stats["additions"] > 0 or stats["deletions"] > 0:
-                # 提取本次涉及的文件路径用于去重
-                seen = {op.get("file_path", "") for op in ops if op.get("file_path")}
-                card.add_diff_stats(
-                    files_count=stats["files"],
-                    additions=stats["additions"],
-                    deletions=stats["deletions"],
-                    seen_files=seen,
-                )
-        except Exception as e:
-            logger.warning(f"[DiffStats] 增量更新统计失败: {e}")
-
-    def _schedule_card_diff_stats_for_call(self, tool_call_id: str, card=None) -> None:
-        """[T4-4] 后台线程算单个工具完成的 diff 统计，避免主线程阻塞。
-
-        背景：`get_operations_for_preview` + `compute_diff_stats` 要读备份文件与
-        当前文件再跑 difflib，>200KB 文件上会突破单帧预算（16ms），流式工具
-        回填时表现为一次可见卡顿。
-
-        ⚠️ 刻意**不**复用 `_enqueue_card_diff_stats`（批量时间片队列）：那是整轮
-        覆盖语义 + 懒渲染推迟消费，会把页脚数字推迟到懒渲染排空后，单 call 的
-        实时增量语义丢失。本方法保留「每完成一个 call 就更新一次」的语义，
-        只把**计算**挪到后台线程，主线程只做卡片存活校验 + 落数字。
-
-        防线程堆积：同一 tool_call_id 有未完成的计算时直接跳过新任务（标记在
-        计算完成时清除），长任务连续跑工具不会攒出一堆线程。
-        """
-        if card is None:
-            card = getattr(self, "_current_assistant_card", None)
-        if not card or card.role != "assistant":
-            return
-        if not self.backend.file_recorder:
-            return
-        try:
-            session = self.session_manager.get_current_session()
-        except Exception:
-            return
-        if not session:
-            return
-        session_id = session.session_id
-
-        pending = getattr(self, "_pending_diff_call_ids", None)
-        if pending is None:
-            pending = set()
-            self._pending_diff_call_ids = pending
-        if tool_call_id in pending:
-            return  # 上一次还没算完，跳过（防线程堆积）
-        pending.add(tool_call_id)
-
-        recorder = self.backend.file_recorder
-
-        def _worker():
-            stats = None
-            try:
-                from app.widgets.ui_helpers import compute_diff_stats
-
-                ops = recorder.get_operations_for_preview(session_id, tool_call_id)
-                if ops:
-                    stats = compute_diff_stats(ops)
-                    # 本次涉及的文件路径用于页脚去重（同步版同款）
-                    stats["_seen_files"] = {op.get("file_path", "") for op in ops if op.get("file_path")}
-            except Exception as e:
-                logger.warning(f"[DiffStats] 后台计算差异统计失败: {e}")
-                stats = None
-            # 跨线程信号回主线程（daemon 线程无事件循环，与 _interrupt_complete 同款）
-            try:
-                self._diff_stats_ready.emit(tool_call_id, stats)
-            except RuntimeError:
-                # 窗口已销毁：清标记避免泄漏
-                pending.discard(tool_call_id)
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _on_diff_stats_ready(self, tool_call_id: str, stats) -> None:
-        """[T4-4] 主线程槽：校验卡片仍然存活后才落 diff 数字。"""
-        pending = getattr(self, "_pending_diff_call_ids", None)
-        if pending is not None:
-            pending.discard(tool_call_id)
-        if not stats:
-            return
-        if not (stats.get("files") or stats.get("additions") or stats.get("deletions")):
-            return
-        card = getattr(self, "_current_assistant_card", None)
-        if not card or card.role != "assistant":
-            return
-        try:
-            # 卡片存活校验：sip 包装对象被 C++ 侧销毁后访问会 RuntimeError
-            if not sip.isdeleted(card):
-                card.add_diff_stats(
-                    files_count=stats.get("files", 0),
-                    additions=stats.get("additions", 0),
-                    deletions=stats.get("deletions", 0),
-                    seen_files=stats.get("_seen_files") or set(),
-                )
-        except RuntimeError:
-            pass
-        except Exception as e:
-            logger.warning(f"[DiffStats] 应用后台统计失败: {e}")
-
-    def _update_card_diff_stats(self, card=None, background: bool = False):
-        """计算助手卡片的文件修改统计并更新到页脚
-
-        Args:
-            card: 可选，指定要更新的卡片；不传则使用 _current_assistant_card
-            background: 将文件读取和行数计算提交给共享线程池，结果回主线程更新页脚。
-                历史队列每个窗口只派发一张卡，流式收尾也异步执行。
-        """
-        if card is None:
-            card = getattr(self, "_current_assistant_card", None)
-        if not card or card.role != "assistant":
-            return
-        session = self.session_manager.get_current_session()
-        if not session:
-            return
-
-        if not self.backend.tool_executor or not self.backend.file_recorder:
-            return
-        try:
-            prepared = self.__dict__.get("_prepared_history")
-            call_ids = None
-            if prepared is not None:
-                idx = getattr(card, "_message_index", -1)
-                if not prepared.matches(session) or prepared.batches is not self._message_batch:
-                    self._prepared_history = None
-                elif isinstance(idx, int) and 0 <= idx < len(self._batch_cards) and card in (self._batch_cards[idx] or ()):
-                    call_ids = prepared.calls_by_batch.get(idx, ())
-            if call_ids is None:
-                # 流式卡、已编辑会话或布局重新归属的卡片仍从消息源定位整轮。
-                round_index = self._find_round_index_from_card_source(session, card)
-                if round_index is None and not isinstance(getattr(card, "_turn_id", None), str):
-                    round_index = getattr(card, "_round_index", None)
-                if round_index is None or round_index < 0:
-                    return
-                call_ids = self._get_tool_call_ids_in_round(round_index)
-            if not call_ids:
-                return
-        except Exception as e:
-            logger.warning(f"[DiffStats] 收集 call_ids 失败: {e}")
-            return
-
-        if not background:
-            self._apply_round_diff_stats_sync(card, session.session_id, call_ids)
-            return
-
-        card_key = id(card)
-        if card_key in self._pending_round_diff_cards:
-            return
-        recorder = self.backend.file_recorder
-        session_id = session.session_id
-        self._pending_round_diff_cards[card_key] = session_id
-
-        def compute():
-            from app.widgets.ui_helpers import collect_operations_for_round, compute_diff_stats
-
-            operations = collect_operations_for_round(recorder, session_id, call_ids)
-            return compute_diff_stats(operations) if operations else None
-
-        def ready(stats, error):
-            if error:
-                logger.warning(f"[DiffStats] 后台整轮统计失败: {error}")
-            self._round_diff_stats_ready.emit(card, stats)
-
-        try:
-            # 首屏等默认优先级任务先于尚未开始的页脚统计。
-            self._gen_thread_pool.start(_CtxUsageSnapshotTask(compute, ready), -1)
-        except Exception as e:
-            self._pending_round_diff_cards.pop(card_key, None)
-            logger.warning(f"[DiffStats] 后台整轮统计未能调度: {e}")
-
-    def _apply_round_diff_stats_sync(self, card, session_id: str, call_ids):
-        """同步计算并落地整轮 diff 统计（原 _update_card_diff_stats 主体）"""
-        try:
-            from app.widgets.ui_helpers import (
-                collect_operations_for_round,
-                compute_diff_stats,
-            )
-
-            operations = collect_operations_for_round(self.backend.file_recorder, session_id, call_ids)
-            if not operations:
-                return
-
-            stats = compute_diff_stats(operations)
-            if stats["files"] > 0 or stats["additions"] > 0 or stats["deletions"] > 0:
-                card.set_diff_stats(
-                    files_count=stats["files"],
-                    additions=stats["additions"],
-                    deletions=stats["deletions"],
-                )
-        except Exception as e:
-            logger.warning(f"[DiffStats] 计算差异统计失败: {e}")
-
-    def _on_round_diff_stats_ready(self, card, stats) -> None:
-        """[PERF] 后台整轮 diff 统计落地：校验卡片存活后覆盖式设置（原语义）"""
-        session_id = self._pending_round_diff_cards.pop(id(card), None)
-        if self._is_destroyed:
-            return
-        self._schedule_pending_diff_stats()
-        if not stats or session_id != self._current_session_id_for_extras():
-            return
-        if not (stats.get("files") or stats.get("additions") or stats.get("deletions")):
-            return
-        try:
-            if sip.isdeleted(card):
-                return
-            card.set_diff_stats(
-                files_count=stats["files"],
-                additions=stats["additions"],
-                deletions=stats["deletions"],
-            )
-        except RuntimeError:
-            pass
-        except Exception as e:
-            logger.warning(f"[DiffStats] 应用后台整轮统计失败: {e}")
-
-    # 主线程预算只覆盖卡片校验与消息定位。文件 I/O 与 diff 在后台完成。
-    _DIFF_STATS_SLICE_MS = 16
-    # 懒渲染队列未排空时的重试间隔：先把主线程让给卡片构造/渲染，全排空再算。
-    _DIFF_STATS_DEFER_MS = 120
-
-    def _enqueue_card_diff_stats(self, card) -> None:
-        """把卡片的差异统计计算排队（同一卡片去重，统一批量消费）。
-
-        历史加载时每张 assistant 卡都曾各排一个 QTimer.singleShot(0) 直接
-        算差异（读备份文件 + 当前文件 + difflib）。N 卡 = N 个事件循环回调
-        在懒渲染节拍之间抢主线程，且多为屏幕外卡片白算。此处改为去重入队 +
-        时间片批量消费，且懒渲染队列排空后才开始，避免与卡片构造互抢。
-        """
-        try:
-            if card is None:
-                return
-            card_id = id(card)
-            if card_id in self._pending_diff_stats_ids:
-                return
-            session_id = self._current_session_id_for_extras()
-            if not session_id:
-                return
-            self._pending_diff_stats_ids.add(card_id)
-            self._pending_diff_stats_queue.append((session_id, card))
-            self._schedule_pending_diff_stats()
-        except Exception as e:
-            logger.debug(f"[DiffStats] 入队失败（不影响渲染）: {e}")
-
-    def _schedule_pending_diff_stats(self, delay=0):
-        if self._pending_diff_stats_queue and not self._pending_round_diff_cards and not self._diff_stats_timer_active:
-            self._diff_stats_timer_active = True
-            QTimer.singleShot(delay, self._drain_pending_diff_stats)
-
-    def _drain_pending_diff_stats(self):
-        """批量消费差异统计队列（时间片 + 懒渲染优先 + 会话/存活双重校验）。
-
-        - 懒渲染队列未排空时整体推迟：先让卡片构造/渲染用完主线程；
-        - 单时间片最多 16ms，超预算的部分下拍继续；
-        - 每张卡消费前校验：卡片仍在 + 仍是入队时的会话（切会话后旧卡
-          的数字不得写回/串算）。
-        """
-        try:
-            if getattr(self, "_is_destroyed", False):
-                self._clear_pending_diff_stats()
-                return
-            if self._pending_lazy_cards:
-                # 懒渲染优先：整体推迟一拍再试（渲染完再算差异，互不抢主线程）
-                QTimer.singleShot(self._DIFF_STATS_DEFER_MS, self._drain_pending_diff_stats)
-                return
-            deadline = time.monotonic() + self._DIFF_STATS_SLICE_MS / 1000.0
-            while self._pending_diff_stats_queue and not self._pending_round_diff_cards:
-                if time.monotonic() >= deadline:
-                    break
-                try:
-                    session_id, card = self._pending_diff_stats_queue.pop(0)
-                except IndexError:
-                    break
-                self._pending_diff_stats_ids.discard(id(card))
-                if not self._is_widget_alive(card):
-                    continue
-                if self._current_session_id_for_extras() != session_id:
-                    continue  # 已切会话：丢弃（避免给旧卡写错数字）
-                try:
-                    self._update_card_diff_stats(card, background=True)
-                except Exception as e:
-                    logger.debug(f"[DiffStats] 单卡统计失败（跳过）: {e}")
-            # 有在途统计时等结果回主线程再取下一张，避免每张历史卡都堆一个后台任务。
-            self._diff_stats_timer_active = False
-            self._schedule_pending_diff_stats(self._DIFF_STATS_SLICE_MS)
-        except Exception as e:
-            # 任何异常都不打断：清标志退场（队列残留不会洩漏主线程）
-            self._diff_stats_timer_active = False
-            logger.debug(f"[DiffStats] 批量消费异常终止: {e}")
-
-    def _clear_pending_diff_stats(self) -> None:
-        """清空待算差异统计队列（会话切换/清空聊天区/关窗时调用）。"""
-        self._prepared_history = None
-        self._pending_diff_stats_queue.clear()
-        self._pending_diff_stats_ids.clear()
-        self._diff_stats_timer_active = False
 
     def _refresh_balance(self):
         """刷新余额显示（对话完成后调用）— 用量聚合 T6：委托 UsageService 单例"""
@@ -29434,7 +28489,7 @@ class OpenAIChatToolWindow(ToolWindow):
             self._message_batch = []
             self._batch_cards = []
             self._pending_lazy_cards.clear()
-            self._clear_pending_diff_stats()
+            self._prepared_history = None
             wc = self._welcome_card_cache.pop(self._window_id, None)
             if wc is not None and OpenAIChatToolWindow._qt_widget_alive(wc):
                 if hasattr(wc, "cleanup"):

@@ -39,14 +39,14 @@ file   徽标+名   双击系统程序；左键拖拽导出；右键菜单
 import os
 from typing import Any, Dict, List, Optional
 
-from PyQt5.QtCore import QAbstractAnimation, QEvent, QEasingCurve, QMargins, QPropertyAnimation, QSize, Qt, QTimer, pyqtProperty, pyqtSignal
+from PyQt5.QtCore import QAbstractAnimation, QEvent, QEasingCurve, QMargins, QPropertyAnimation, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QDesktopServices, QImageReader, QMouseEvent, QPainter, QPainterPath, QPixmap
 from PyQt5.QtCore import QUrl
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from app.plugins.sdk import (
-    Animations, BorderRadius, BoundedLRUCache, Colors, DisclosureButton, ElidedLabel,
-    font_size_css, get_font_family_css, get_icon, is_light_theme, opaque_surface_color, parse_color, scale_font_size,
+    Animations, BorderRadius, BoundedLRUCache, Colors, ElidedLabel, InlinePanelHeader,
+    font_size_css, get_font_family_css, is_light_theme, opaque_surface_color, scale_font_size,
 )
 
 
@@ -66,7 +66,6 @@ _THUMB_W, _THUMB_H = 40, 40
 _LIST_GAP = 2
 # 图片缩略图不叠类型角标（18×14 装不下 "IMG"，review 视觉复核裁定删除）；
 # 类型信息由摘要行与非图片徽标表达。
-_HEADER_H = 34
 # 展开列表限高放行值（Qt 伪无限，同 markdown 折叠卡惯例）
 _QWIDGETSIZE_MAX = 16777215
 
@@ -302,149 +301,18 @@ class _KindBadge(QLabel):
         )
 
 
-class _ArtifactHeader(QFrame):
-    """标题行：图标 + 「成果」 + 右侧计数 + chevron（整行可点，hover 120ms）"""
+class _ArtifactHeader(InlinePanelHeader):
+    """成果展开后显示排序选项。"""
 
-    clicked = pyqtSignal()
     optionsClicked = pyqtSignal()
 
     def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setObjectName("artifactHeader")
-        self.setFixedHeight(_HEADER_H)
-        self._hover = 0.0
-        self._hover_anim = QPropertyAnimation(self, b"hoverProgress", self)
-        self._hover_anim.setDuration(Animations.HOVER_MS)
-        self._hover_anim.setEasingCurve(QEasingCurve(Animations.EASE_HOVER))
-        self.setCursor(Qt.PointingHandCursor)
-
-        layout = QHBoxLayout(self)
-        # 用紧凑的标题栏建立卡片层级，内容区继续与消息正文左缘对齐。
-        layout.setContentsMargins(8, 5, 8, 5)
-        layout.setSpacing(0)
-
-        self._accent_bar = QFrame(self)
-        self._accent_bar.setObjectName("artifactAccent")
-        self._accent_bar.setFixedSize(3, 18)
-        layout.addWidget(self._accent_bar)
-        layout.addSpacing(8)
-
-        self._icon_label = QLabel(self)
-        self._icon_label.setObjectName("artifactHeaderIcon")
-        self._icon_label.setFixedSize(24, 24)
-        self._icon_label.setScaledContents(True)
-        self._title_label = QLabel("成果", self)
-        self._title_label.setObjectName("artifactTitle")
-        self._extra_label = QLabel("", self)
-        self._extra_label.setObjectName("artifactCount")
-        self._extra_label.setVisible(False)
+        super().__init__("成果", "upload-file", parent)
         self._options_btn = QPushButton("选项", self)
-        self._options_btn.setObjectName("artifactOptionsButton")
-        self._options_btn.setFixedHeight(26)
         self._options_btn.setCursor(Qt.PointingHandCursor)
-        self._options_btn.setVisible(False)
+        self._options_btn.hide()
         self._options_btn.clicked.connect(self.optionsClicked)
-        layout.addWidget(self._icon_label)
-        layout.addSpacing(7)
-        layout.addWidget(self._title_label)
-        layout.addStretch(1)
-        layout.addWidget(self._options_btn)
-        layout.addSpacing(8)
-        layout.addWidget(self._extra_label)
-        layout.addSpacing(6)
-        self._collapse_btn = DisclosureButton(self)
-        self._collapse_btn.setToolTip("展开成果列表")
-        self._collapse_btn.clicked.connect(self.clicked)
-        layout.addWidget(self._collapse_btn)
-        self.refresh_style()
-
-    # ── hover 动画（paintEvent 自绘圆角底，QSS :hover 无法补间）──
-    def _get_hover(self) -> float:
-        return self._hover
-
-    def _set_hover(self, value: float) -> None:
-        self._hover = float(value)
-        self.update()
-
-    hoverProgress = pyqtProperty(float, fget=_get_hover, fset=_set_hover)
-
-    def enterEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        super().enterEvent(event)
-        self._animate_hover(1.0)
-
-    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        super().leaveEvent(event)
-        self._animate_hover(0.0)
-
-    def _animate_hover(self, target: float) -> None:
-        self._hover_anim.stop()
-        if not Animations.motion_enabled():
-            self._set_hover(target)
-            return
-        self._hover_anim.setStartValue(self._hover)
-        self._hover_anim.setEndValue(target)
-        self._hover_anim.start()
-
-    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        if event.button() == Qt.LeftButton and self.rect().contains(event.pos()):
-            self.clicked.emit()
-        super().mouseReleaseEvent(event)
-
-    def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        if self._hover > 0.001:
-            base = parse_color(Colors.HOVER_BG)
-            alpha = int(round(base.alpha() * self._hover))
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(base.red(), base.green(), base.blue(), alpha))
-            radius = int(BorderRadius.SM.rstrip("px"))
-            p.drawRoundedRect(self.rect().adjusted(1, 0, -1, 0), radius, radius)
-        # 低对比度底线把标题区与内容区分开，避免整张成果卡片看起来像一块空白。
-        p.setPen(QColor(_with_alpha(Colors.BORDER, 80)))
-        p.drawLine(8, self.height() - 1, self.width() - 8, self.height() - 1)
-        p.end()
-        super().paintEvent(event)
-
-    def set_extra(self, text: str) -> None:
-        self._extra_label.setText(text)
-        self._extra_label.setVisible(bool(text))
-
-    def set_expanded(self, expanded: bool) -> None:
-        tip = "折叠成果列表" if expanded else "展开成果列表"
-        self._collapse_btn.setToolTip(tip)
-        self._options_btn.setVisible(expanded)
-        self.setToolTip(tip)
-
-    def refresh_style(self) -> None:
-        Colors.refresh()
-        self._icon_label.setPixmap(get_icon("upload-file").pixmap(18, 18))
-        self._accent_bar.setStyleSheet(
-            f"QFrame#artifactAccent {{ background: {Colors.BORDER_ACCENT};"
-            f" border-radius: 2px; border: none; }}"
-        )
-        self.setStyleSheet(
-            f"QFrame#artifactHeader {{ background: transparent; border: none; }}"
-            f" QLabel {{ color: {Colors.TEXT_PRIMARY}; background: transparent;"
-            f" {get_font_family_css()} {font_size_css(13)}; font-weight: 650; }}"
-            f" QLabel#artifactHeaderIcon {{ background: {_with_alpha(Colors.BORDER_ACCENT, 14)};"
-            f" border-radius: 6px; padding: 3px; }}"
-            f" QLabel#artifactCount {{ color: {Colors.BORDER_ACCENT};"
-            f" background: {_with_alpha(Colors.BORDER_ACCENT, 16)};"
-            f" border: 1px solid {_with_alpha(Colors.BORDER_ACCENT, 42)};"
-            f" border-radius: 9px; padding: 2px 8px;"
-            f" {get_font_family_css()} {font_size_css(11)}; font-weight: 650; }}"
-            f" QPushButton#artifactOptionsButton {{ color: {Colors.TEXT_SECONDARY};"
-            f" background: transparent; border: 1px solid {_with_alpha(Colors.BORDER, 100)};"
-            f" border-radius: {BorderRadius.SM}; padding: 2px 9px;"
-            f" {get_font_family_css()} {font_size_css(11)}; }}"
-            f" QPushButton#artifactOptionsButton:hover {{ color: {Colors.BORDER_ACCENT};"
-            f" background: {_with_alpha(Colors.BORDER_ACCENT, 12)};"
-            f" border-color: {_with_alpha(Colors.BORDER_ACCENT, 90)}; }}"
-        )
-        # 对象名变更后重新 polish，保证 #artifactCount 选择器生效
-        self._extra_label.style().unpolish(self._extra_label)
-        self._extra_label.style().polish(self._extra_label)
+        self.add_accessory(self._options_btn)
 
 
 class InlineArtifactPanel(QWidget):
@@ -488,13 +356,13 @@ class InlineArtifactPanel(QWidget):
         self._list_natural_h = 0
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 4, 0, 4)
-        layout.setSpacing(6)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
 
         self._header = _ArtifactHeader(self)
         self._header.clicked.connect(self._on_collapse_clicked)
         self._header.optionsClicked.connect(self._show_options_menu)
-        self._collapse_btn = self._header._collapse_btn
+        self._collapse_btn = self._header.disclosure
         layout.addWidget(self._header)
 
         # 折叠态画廊：浅底圆角容器 = 缩略图行 +（可选）非图片摘要行。
@@ -572,6 +440,7 @@ class InlineArtifactPanel(QWidget):
     def _on_collapse_clicked(self) -> None:
         self._collapsed = not self._collapsed
         self._header.set_expanded(not self._collapsed)
+        self._header._options_btn.setVisible(not self._collapsed)
         if self._collapsed:
             # 折叠：先重建画廊拿目标占高（保持隐藏），列表收到同高后无缝换回画廊
             self._rebuild_thumb_strip()
@@ -780,7 +649,7 @@ class InlineArtifactPanel(QWidget):
         self._items = normalized
         self._rebuild()
         self.show()
-        self._header.set_extra(f"{len(normalized)} 项" if len(normalized) > 1 else "")
+        self._header.set_extra(f"{len(normalized)} 项")
         lay = self.layout()
         if lay is not None:
             lay.invalidate()

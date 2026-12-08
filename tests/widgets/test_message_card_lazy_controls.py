@@ -16,24 +16,6 @@ def card(qtbot):
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
-def test_file_diff_controls_created_once(card):
-    card.set_diff_stats()
-    assert card._footer_diff_stats_label is None
-
-    card.add_diff_stats(additions=3, seen_files={"a"})
-    card.add_diff_stats(deletions=2, seen_files={"a", "b"})
-    parts = tuple(card._footer_diff_parts)
-    assert [p.text() for p in parts] == ["2 文件 ", "+3", "/", "-2"]
-    assert not card._footer_review_icon.isHidden()
-
-    card.set_diff_stats()
-    assert all(p.isHidden() for p in parts)
-    assert card._footer_review_icon.isHidden()
-    card.set_diff_stats(files_count=1, deletions=7)
-    assert tuple(card._footer_diff_parts) == parts
-    assert [p.text() for p in parts] == ["1 文件 ", "", "", "-7"]
-
-
 def test_retry_and_error_share_one_status_bar(card):
     card.set_error_state(False)
     assert card._retry_status_widget is None

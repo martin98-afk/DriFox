@@ -21,6 +21,9 @@ def _file_state(path):
 
 class FileUndoReview(QWidget):
     confirmed = pyqtSignal(list)
+    keep_label = "只撤销消息"
+    restore_label = "还原所选并撤销"
+
 
     def __init__(self, host, owner, operations):
         super().__init__(owner)
@@ -51,11 +54,10 @@ class FileUndoReview(QWidget):
             item.setData(Qt.UserRole, path)
             try:
                 state = self._state(path)
-                if state[1] is None:
-                    raise FileNotFoundError
                 self.states[path] = state
-            except OSError, ValueError:
-                item.setText(f"{label}（备份或文件不可读）")
+            except (OSError, ValueError) as exc:
+                reason = str(exc) if isinstance(exc, ValueError) else "备份或文件不可读"
+                item.setText(f"{label}（{reason}）")
                 item.setFlags(item.flags() & ~Qt.ItemIsUserCheckable)
             else:
                 item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
@@ -77,8 +79,9 @@ class FileUndoReview(QWidget):
 
         buttons = QHBoxLayout()
         self.cancel = PushButton("取消", self)
-        self.keep = PushButton("只撤销消息", self)
-        self.restore = PrimaryPushButton("还原所选并撤销", self)
+        self.keep = PushButton(self.keep_label, self)
+        self.keep.setVisible(bool(self.keep_label))
+        self.restore = PrimaryPushButton(self.restore_label, self)
         self.cancel.clicked.connect(self.close_review)
         self.keep.clicked.connect(lambda: self._submit(set()))
         self.restore.clicked.connect(lambda: self._submit(self._selected_paths()))
@@ -127,7 +130,10 @@ class FileUndoReview(QWidget):
 
     def _state(self, path):
         backup = self.first_operations[path].get("backup_path")
-        return _file_state(Path(path)), _file_state(Path(backup)) if backup else None
+        backup_state = _file_state(Path(backup)) if backup else None
+        if backup_state is None:
+            raise FileNotFoundError
+        return _file_state(Path(path)), backup_state
 
     def _selected_paths(self):
         return {
@@ -167,18 +173,18 @@ class FileUndoReview(QWidget):
         path = item.data(Qt.UserRole)
         self.preview_title.setText("当前内容 → 还原后")
         if path not in self.states:
-            self._show_notice("无法读取文件或备份，可继续撤销消息。")
+            self._show_notice(item.text())
             return
         target = Path(path)
         backup = Path(self.first_operations[path]["backup_path"])
         try:
-            current_state, backup_state = self.states[path]
-            if backup_state[0] == 0:
+            current_state, backup_state = self.states[path][:2]
+            if backup_state[0] == 0 and not backup.name.endswith(".empty.bak"):
                 self.preview_title.setText("还原后将删除此文件")
             elif current_state is None:
                 self.preview_title.setText("还原后将重新创建此文件")
             if current_state and current_state[0] > self.owner.FILE_SNAPSHOT_MAX_BYTES:
-                self._show_notice("当前文件超过快照上限，恢复消息时无法写回当前内容。")
+                self._show_notice("当前文件较大，省略文本差异预览。")
                 return
             if backup_state[0] > self.owner.FILE_SNAPSHOT_MAX_BYTES:
                 self._show_notice("备份较大，省略文本差异预览。")
@@ -186,7 +192,7 @@ class FileUndoReview(QWidget):
             current = target.read_bytes() if current_state is not None else b""
             before = backup.read_bytes()
             if not current and not before:
-                self._show_notice("还原后将删除此文件。" if target.exists() else "文件已不存在。")
+                self._show_notice(self.preview_title.text())
                 return
             if b"\x00" in current or b"\x00" in before:
                 raise UnicodeError
@@ -208,7 +214,7 @@ class FileUndoReview(QWidget):
             return
         try:
             stale = any(self._state(path) != self.states[path] for path in paths)
-        except OSError:
+        except (OSError, ValueError):
             stale = True
         if stale:
             self._show_notice("所选文件或备份已变化，请从消息重新打开撤销更改。")

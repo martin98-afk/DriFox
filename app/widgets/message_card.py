@@ -457,8 +457,6 @@ class MessageCard(SimpleCardWidget):
     toolDiffRequested = pyqtSignal(str)  # tool_call_id
     openFileRequested = pyqtSignal(str, str)  # (path, tool_call_id) — 工具卡路径点击 → 宿主打开
     subAgentLogRequested = pyqtSignal(str)  # task_ids (comma-separated)
-    cardDiffRequested = pyqtSignal(int, int)  # round_index, message_index（消息在 _message_batch 中的索引）
-    reviewRequested = pyqtSignal(int, int)  # round_index, message_index — 用户点击页脚 Review 按钮时触发
     branchRequested = pyqtSignal(int, int)  # round_index, message_index — 用户点击页脚「分支」按钮时触发
     saveFileRequested = pyqtSignal(str, str)  # code, lang
     lazyRenderCompleted = pyqtSignal()  # 懒渲染完成信号，用于通知滚动保持
@@ -570,10 +568,6 @@ class MessageCard(SimpleCardWidget):
         self._footer_bar: Optional[QWidget] = None
         self._footer_model_label: Optional[QLabel] = None
         self._footer_elapsed_label: Optional[QLabel] = None
-        self._footer_diff_stats_label: Optional[QLabel] = None  # 差异统计首段（N 文件）
-        # 差异统计分段（N 文件 / +N / / / -N）：多段纯文本而非单个 RichText
-        # （富文本 sizeHint 与基线同纯文本不同，与左区并排会垂直错位）
-        self._footer_diff_parts: List[QLabel] = []
         # 左区成员表 [(标记或 None, label)]：模型、耗时、插件统计
         self._footer_left_items: List[Tuple[Optional[QLabel], QLabel]] = []
         # 插件注册的页脚信息项（footer_stat 槽位）：{stat_id: QLabel}
@@ -1201,114 +1195,6 @@ class MessageCard(SimpleCardWidget):
 
         timer.timeout.connect(_run)
         timer.start(delay_ms)
-
-    def _build_diff_controls(self):
-        layout = self._footer_bar.layout()
-        actions = self._assistant_action_btns
-        index = layout.indexOf(actions) - 1  # 放在操作按钮组的留白之前
-        # 多段纯文本共享页脚基线，保留 +/- 配色。
-        diff_parts: List[QLabel] = []
-        for _color in (None, "#2ea043", None, "#f85149"):
-            p = QLabel("", self)
-            if _color:
-                p.setStyleSheet(f"color: {_color};")
-            p.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
-            p.setTextFormat(Qt.PlainText)
-            p.setVisible(False)
-            p.setCursor(Qt.PointingHandCursor)
-            p.mousePressEvent = lambda e: self._emit_card_diff_requested()
-            install_hover_tooltip(p, "点击查看当条消息的文件差异详情")
-            layout.insertWidget(index + len(diff_parts), p)
-            diff_parts.append(p)
-        self._footer_diff_stats_label = diff_parts[0]
-        self._footer_diff_add_label = diff_parts[1]
-        self._footer_diff_slash_label = diff_parts[2]
-        self._footer_diff_del_label = diff_parts[3]
-        self._footer_diff_parts = diff_parts
-        self._footer_diff_stats_label.setContentsMargins(8, 0, 0, 0)
-
-        # 审查按钮：与分支/复制同排；仅在有 diff 时显示（set_diff_stats 控制），
-        # 点击触发 code-reviewer 子智能体快速审查本次修改
-        review_icon = self._make_footer_button(get_icon("Search"), "用 code-reviewer 子代理快速审查本次修改")
-        review_icon.setObjectName("footer_review_icon")
-        review_icon.clicked.connect(lambda: self._emit_review_requested())
-        review_icon.setVisible(False)
-        self._footer_review_icon = review_icon
-        actions.layout().insertWidget(0, review_icon)
-
-    def set_diff_stats(self, files_count: int = 0, additions: int = 0, deletions: int = 0):
-        """设置差异徽章：N 文件 +N/-N（点击弹出差异弹窗）
-
-        Args:
-            files_count: 修改的文件数
-            additions: 新增行数
-            deletions: 删除行数
-        """
-        if self.role != "assistant":
-            return
-        if files_count == 0 and additions == 0 and deletions == 0:
-            if self._footer_diff_stats_label is None:
-                return
-            # 无 diff：收起差异文本与审查按钮
-            for p in getattr(self, "_footer_diff_parts", []):
-                p.setText("")
-                p.setVisible(False)
-            if getattr(self, "_footer_review_icon", None):
-                self._footer_review_icon.setVisible(False)
-            return
-
-        if self._footer_diff_stats_label is None:
-            self._build_diff_controls()
-        # 逐段纯文本着色，保持与模型名一致的基线。
-        # 空格挂在首段尾部：分段 label 间距为 0，靠它维持「4 文件 +26/-2」排版
-        # （挂尾部可保证只有 -N 时也显示「4 文件 -2」）
-        self._footer_diff_stats_label.setText(f"{files_count} 文件 ")
-        self._footer_diff_add_label.setText(f"+{additions}" if additions > 0 else "")
-        self._footer_diff_slash_label.setText("/" if additions > 0 and deletions > 0 else "")
-        self._footer_diff_del_label.setText(f"-{deletions}" if deletions > 0 else "")
-        for p in self._footer_diff_parts:
-            p.setVisible(bool(p.text()))
-
-        # 审查按钮随 diff 出现
-        if getattr(self, "_footer_review_icon", None):
-            self._footer_review_icon.setVisible(True)
-
-    def add_diff_stats(self, files_count: int = 0, additions: int = 0, deletions: int = 0, seen_files: set = None):
-        """增量累加差异统计（工具执行时实时调用，文件级去重避免多次编辑同一文件重复计数）
-
-        Args:
-            files_count: 本次新增的文件数
-            additions: 本次新增的行数
-            deletions: 本次删除的行数
-            seen_files: 本次操作涉及的文件路径集合（用于去重）
-        """
-        if self.role != "assistant":
-            return
-        # 懒初始化累积计数器
-        if not hasattr(self, "_diff_seen_files"):
-            self._diff_seen_files = set()
-        if not hasattr(self, "_diff_files_total"):
-            self._diff_files_total = 0
-        if not hasattr(self, "_diff_additions_total"):
-            self._diff_additions_total = 0
-        if not hasattr(self, "_diff_deletions_total"):
-            self._diff_deletions_total = 0
-
-        if seen_files:
-            new_files = seen_files - self._diff_seen_files
-            self._diff_seen_files.update(seen_files)
-        else:
-            new_files = set()
-
-        self._diff_files_total += len(new_files) if seen_files else files_count
-        self._diff_additions_total += additions
-        self._diff_deletions_total += deletions
-
-        self.set_diff_stats(
-            files_count=self._diff_files_total,
-            additions=self._diff_additions_total,
-            deletions=self._diff_deletions_total,
-        )
 
     def _on_footer_model_clicked(self, event):
         """用户点击页脚模型标签时，发出 modelLabelClicked(model_name, config_id, provider_name)"""
@@ -3226,26 +3112,6 @@ class MessageCard(SimpleCardWidget):
         「底部对齐」固定姿态（正文阅读位置反复被推走的根因）。
         """
         return bool(getattr(self.viewer, "_user_reading_inside", False))
-
-    def _emit_card_diff_requested(self):
-        """发射卡片差异请求信号
-
-        Signal:
-            cardDiffRequested(int round_index, int message_index)
-        """
-        round_idx = self._round_index if self._round_index is not None else -1
-        msg_idx = self._message_index if self._message_index is not None else -1
-        self.cardDiffRequested.emit(round_idx, msg_idx)
-
-    def _emit_review_requested(self):
-        """发射页脚 Review 按钮点击信号（触发 code-reviewer 子智能体快速审查）
-
-        Signal:
-            reviewRequested(int round_index, int message_index)
-        """
-        round_idx = self._round_index if self._round_index is not None else -1
-        msg_idx = self._message_index if self._message_index is not None else -1
-        self.reviewRequested.emit(round_idx, msg_idx)
 
     def _emit_branch_requested(self):
         """发射页脚「分支」按钮点击信号（以本条消息为界开新会话）
@@ -6347,6 +6213,18 @@ class MessageCard(SimpleCardWidget):
 
     # ── 插件内嵌面板（通用槽位；任务看板/成果栏是内置的同位面板）──
 
+    def _insert_inline_panel(self, layout, panel, key):
+        """正文和任务看板之后按 (order, panel_id) 插入，异步到达不改变阅读顺序。"""
+        panel.setProperty("inlinePanelOrder", key[0])
+        panel.setProperty("inlinePanelId", key[1])
+        for index in range(layout.count()):
+            sibling = layout.itemAt(index).widget()
+            order = sibling.property("inlinePanelOrder") if sibling is not None else None
+            if order is not None and key < (order, sibling.property("inlinePanelId")):
+                layout.insertWidget(index, panel)
+                return
+        layout.addWidget(panel)
+
     def ensure_inline_panel(self, panel_id: str):
         """按插件注册表懒创建内嵌面板并挂进气泡布局末尾。
 
@@ -6360,7 +6238,7 @@ class MessageCard(SimpleCardWidget):
         if panel is not None:
             host = self._inline_panel_host
             if host is not None and host.indexOf(panel) < 0:
-                host.addWidget(panel)
+                self._insert_inline_panel(host, panel, (panel.property("inlinePanelOrder"), panel_id))
             return panel
         bubble = self._assistant_bubble
         if bubble is None:
@@ -6388,7 +6266,7 @@ class MessageCard(SimpleCardWidget):
             preview_signal.connect(self._on_preview_image)
         bubble_lay = bubble.layout()
         if bubble_lay is not None:
-            bubble_lay.addWidget(panel)
+            self._insert_inline_panel(bubble_lay, panel, (info.order, panel_id))
             self._inline_panel_host = bubble_lay
         self._inline_panels[panel_id] = panel
         return panel
@@ -6449,7 +6327,7 @@ class MessageCard(SimpleCardWidget):
         if self._todo_panel is not None:
             host = self._todo_panel_host
             if host is not None and host.indexOf(self._todo_panel) < 0:
-                host.addWidget(self._todo_panel)
+                host.insertWidget(1, self._todo_panel)
             return self._todo_panel
         try:
             from app.widgets.inline_todo_panel import InlineTodoPanel
@@ -6462,7 +6340,7 @@ class MessageCard(SimpleCardWidget):
         panel.heightChanged.connect(lambda _p=panel: self._on_todo_panel_height_changed())
         bubble_lay = self._assistant_bubble.layout()
         if bubble_lay is not None:
-            bubble_lay.addWidget(panel)
+            bubble_lay.insertWidget(1, panel)
             self._todo_panel_host = bubble_lay
         self._todo_panel = panel
         return panel
@@ -7012,8 +6890,6 @@ class MessageCard(SimpleCardWidget):
             self.interventionRequested,
             self.toolDiffRequested,
             self.subAgentLogRequested,
-            self.cardDiffRequested,
-            self.reviewRequested,
             self.saveFileRequested,
             self.lazyRenderCompleted,
             self.modelLabelClicked,

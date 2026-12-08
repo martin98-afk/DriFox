@@ -1,9 +1,10 @@
 """消息底部面板共用的高度过渡与键盘折叠按钮。"""
 from PyQt5.QtCore import QAbstractAnimation, QEasingCurve, QObject, QPointF, Qt, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter, QPen, QPolygonF
-from PyQt5.QtWidgets import QToolButton
+from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QToolButton
 
-from app.utils.design_tokens import Animations, Colors, qcolor_from_token
+from app.utils.design_tokens import Animations, BorderRadius, Colors, font_size_css, qcolor_from_token
+from app.utils.utils import get_font_family_css, get_icon
 
 
 class DisclosureButton(QToolButton):
@@ -44,6 +45,82 @@ class DisclosureButton(QToolButton):
         painter.rotate(90 * self._progress)
         painter.setPen(QPen(color, 1.65, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         painter.drawPolyline(QPolygonF([QPointF(-2, -4), QPointF(2, 0), QPointF(-2, 4)]))
+
+
+class InlinePanelHeader(QFrame):
+    """回复底部面板共用的标题、摘要与键盘折叠入口。"""
+
+    clicked = pyqtSignal()
+
+    def __init__(self, title, icon, parent=None, *, summary_beside_title=False):
+        super().__init__(parent)
+        self.setObjectName("inlinePanelHeader")
+        self.setCursor(Qt.PointingHandCursor)
+        self._icon = icon
+        self._title = title
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 5, 6, 5)
+        layout.setSpacing(8)
+        self._icon_label = QLabel(self)
+        self._icon_label.setFixedSize(16, 16)
+        layout.addWidget(self._icon_label)
+        self._title_label = QLabel(title, self)
+        self._title_label.setObjectName("sectionTitle")
+        layout.addWidget(self._title_label)
+        if not summary_beside_title:
+            layout.addStretch(1)
+        self._extra_label = QLabel(self)
+        self._extra_label.setObjectName("sectionSummary")
+        layout.addWidget(self._extra_label)
+        if summary_beside_title:
+            self._extra_label.setMinimumWidth(1)
+            layout.addStretch(1)
+        self.disclosure = DisclosureButton(self)
+        self.disclosure.clicked.connect(self.clicked)
+        layout.addWidget(self.disclosure)
+        self.set_expanded(False)
+        self.refresh_style()
+
+    def add_accessory(self, widget):
+        """附加操作或进度放在摘要之前，保留摘要与箭头的对齐。"""
+        self.layout().insertWidget(self.layout().indexOf(self._extra_label), widget)
+
+    def set_extra(self, text, *, description=None):
+        self._extra_label.setText(text)
+        if description is not None:
+            self._extra_label.setToolTip(description)
+            self._extra_label.setAccessibleName(description)
+            self.disclosure.setAccessibleDescription(description)
+
+    def set_expanded(self, expanded):
+        tip = ("折叠" if expanded else "展开") + self._title
+        self.setToolTip(tip)
+        self.disclosure.setAccessibleName(tip)
+        self.disclosure.setToolTip(tip)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(event.pos()):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def refresh_style(self):
+        Colors.refresh()
+        self._icon_label.setPixmap(get_icon(self._icon).pixmap(16, 16))
+        rule = qcolor_from_token(Colors.TEXT_SECONDARY)
+        self.setStyleSheet(f"""
+            QFrame#inlinePanelHeader {{ background: transparent; border: none;
+                border-top: 1px solid rgba({rule.red()}, {rule.green()}, {rule.blue()}, 40); }}
+            QFrame#inlinePanelHeader:hover {{ background: {Colors.HOVER_BG}; }}
+            QLabel {{ border: none; background: transparent; {get_font_family_css()} }}
+            QLabel#sectionTitle {{ color: {Colors.TEXT_PRIMARY}; {font_size_css(13)}; font-weight: 600; }}
+            QLabel#sectionSummary {{ color: {Colors.TEXT_SECONDARY}; {font_size_css(11)}; }}
+            QPushButton {{ color: {Colors.TEXT_SECONDARY}; {font_size_css(11)};
+                background: transparent; border: 1px solid transparent; border-radius: {BorderRadius.SM}; padding: 2px 6px; }}
+            QPushButton:hover {{ background: {Colors.HOVER_BG}; color: {Colors.TEXT_PRIMARY}; }}
+            QPushButton:focus {{ border-color: {Colors.TEXT_ACCENT}; }}
+        """)
 
 
 class DisclosureMotion(QObject):

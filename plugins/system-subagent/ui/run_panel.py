@@ -18,13 +18,12 @@
 
 from typing import Any, Dict, List, Optional
 
-from PyQt5.QtCore import QEvent, Qt, pyqtSignal
+from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 
-from app.utils.design_tokens import BorderRadius, Colors
 from app.utils.motion import LoopTimer
-from app.widgets._workbench_helpers import _SectionHeader
-from app.widgets.inline_disclosure import DisclosureButton, DisclosureMotion
+from app.plugins.sdk import InlinePanelHeader
+from app.widgets.inline_disclosure import DisclosureMotion
 
 from .agent_row import AgentTaskRow
 
@@ -59,21 +58,14 @@ class SubAgentRunPanel(QWidget):
         self._time_timer = LoopTimer(self, 1000, self._tick_elapsed, gate=self._needs_tick)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 2, 0, 2)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
 
         # ── 头部：图标 + 标题 + 统计 + 折叠按钮 ──
-        self._header = _SectionHeader("子代理", "设置-subagent", self)
-        # 悬停底色的内缩边距（原 (2,0,2,0) 贴字太紧）
-        self._header.layout().setContentsMargins(6, 0, 4, 0)
-        self._collapse_btn = DisclosureButton(self._header)
-        self._collapse_btn.setToolTip("折叠子代理列表")
-        self._collapse_btn.clicked.connect(self._on_collapse_clicked)
-        hdr_layout = self._header.layout()
-        hdr_layout.insertWidget(hdr_layout.count(), self._collapse_btn)
-        self._header.setCursor(Qt.PointingHandCursor)
-        self._header.setToolTip("点击折叠子代理列表")
-        self._apply_header_style()
+        self._header = InlinePanelHeader("子代理", "设置-subagent", self)
+        self._collapse_btn = self._header.disclosure
+        self._header.clicked.connect(self._on_collapse_clicked)
+        self._header.set_expanded(True)
         layout.addWidget(self._header)
 
         # ── 行容器（展开态可见，全量展示不限高）──
@@ -87,7 +79,6 @@ class SubAgentRunPanel(QWidget):
         self._motion = DisclosureMotion(self._body_wrap, self._emit_height)
         self._motion.progressChanged.connect(self._collapse_btn.set_progress)
         self._collapse_btn.set_progress(1.0)
-        self._header.installEventFilter(self)
 
         self.hide()  # 无任务整区隐藏
 
@@ -315,17 +306,10 @@ class SubAgentRunPanel(QWidget):
 
     # ── 视觉刷新 ──
 
-    def _apply_header_style(self) -> None:
-        self._header.refresh_style()
-        self._header.setStyleSheet(self._header.styleSheet() + (
-            f"QFrame#workbenchSectionHeader:hover {{ background: {Colors.HOVER_BG}; border-radius: {BorderRadius.SM}; }}"
-        ))
-        self._header._title_label.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; font-weight: 600;")
-
     def refresh_style(self) -> None:
         """主题切换：头部与所有行重放固定 QSS（宿主在主题切换时调用）。"""
         try:
-            self._apply_header_style()
+            self._header.refresh_style()
             for row in self._rows.values():
                 row.refresh_row_style()
         except RuntimeError:
@@ -333,21 +317,13 @@ class SubAgentRunPanel(QWidget):
 
     # ── 内部：折叠 / 可见性 / 统计 ──
 
-    def eventFilter(self, obj, event) -> bool:
-        """header 整行左键点击 = 折叠/展开（按钮自身消费点击，不冒泡到这）"""
-        if obj is self._header and event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
-            self._on_collapse_clicked()
-            return True
-        return super().eventFilter(obj, event)
-
     def _on_collapse_clicked(self) -> None:
         self._set_collapsed(not self._collapsed, animate=True)
 
     def _set_collapsed(self, collapsed: bool, animate: bool = False) -> None:
         self._collapsed = collapsed
         self._motion.set_expanded(not collapsed, animate=animate)
-        self._collapse_btn.setToolTip("展开子代理列表" if collapsed else "折叠子代理列表")
-        self._header.setToolTip("点击展开子代理列表" if collapsed else "点击折叠子代理列表")
+        self._header.set_expanded(not collapsed)
 
     def _ensure_expanded(self) -> None:
         """有任务在跑就展开（新批次到达不沿用上一批的折叠意愿）。"""
@@ -364,7 +340,7 @@ class SubAgentRunPanel(QWidget):
         if running > 0:
             self._header.set_extra(f"{running} 个执行中 / {total} 个任务")
         elif total > 0:
-            self._header.set_extra(f"全部完成 · {total} 个任务")
+            self._header.set_extra(f"{total} 个已完成")
         else:
             self._header.set_extra("")
 

@@ -188,7 +188,9 @@ def test_idle_plugin_send_has_navigable_turn_after_reload(qapp, event):
     assert len(rows) == 2 and rows[1].key == f"turn:{turn_id}"
     assert locate_question_batch(group_messages_for_display(messages), rows[1].key) == 2
     assert inst._count_user_messages(messages) == 2
-    assert inst._find_round_index_from_card_source(restored, inst._append_assistant_message.return_value) == 1
+    from importlib import import_module
+
+    assert import_module("plugins.system-file-changes.ui.card_diff").find_card_round(restored, inst._append_assistant_message.return_value) == 1
 
 
 def test_on_send_clicked_preserve_input_skips_attachment_merge(qapp):

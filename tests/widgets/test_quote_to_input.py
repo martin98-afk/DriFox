@@ -130,8 +130,8 @@ class _FakeViewer:
     def _resolve_window_id(self):
         return None
 
-    def _request_view_diff(self):
-        pass
+    def parent(self):
+        return None
 
     def _copy_to_clipboard(self, copy_selection=True):
         pass

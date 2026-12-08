@@ -190,3 +190,18 @@ def test_hydrate_empty_batch_leaves_card_clean(card, registry):
     registry.hydrate_inline_panels(card, [])
 
     assert card.get_inline_panel("panel") is None
+
+
+def test_panels_stay_ordered_on_late_arrival_and_reattach(card, registry):
+    for name, order in (("review", 110), ("changes", 30), ("extra", 30), ("artifacts", 20)):
+        registry.register_card_inline_panel(name, name, _DemoPanel, order=order)
+    panels = {key: card.ensure_inline_panel(key) for key in ("review", "extra", "changes", "artifacts")}
+    todo = card._ensure_todo_panel()
+    layout = card._assistant_bubble.layout()
+    expected = [card._viewer_container, todo, *(panels[key] for key in ("artifacts", "changes", "extra", "review"))]
+    assert [layout.itemAt(i).widget() for i in range(layout.count())] == expected
+    layout.removeWidget(panels["changes"])
+    layout.removeWidget(todo)
+    assert card.ensure_inline_panel("changes") is panels["changes"]
+    assert card._ensure_todo_panel() is todo
+    assert [layout.itemAt(i).widget() for i in range(layout.count())] == expected

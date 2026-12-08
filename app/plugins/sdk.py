@@ -113,6 +113,7 @@ _SYMBOLS: dict[str, tuple[str, str]] = {
     "get_unified_font": ("app.utils.utils", "get_unified_font"),
     # ── 可继承 UI 基类 ──
     "BoundedLRUCache": ("app.widgets._bounded_caches", "_BoundedLRUCache"),
+    "InlinePanelHeader": ("app.widgets.inline_disclosure", "InlinePanelHeader"),
     "DisclosureButton": ("app.widgets.inline_disclosure", "DisclosureButton"),
     "parse_color": ("app.utils.color_parse", "parse_color"),
     "opaque_surface_color": ("app.utils.design_tokens", "opaque_surface_color"),

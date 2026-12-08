@@ -387,6 +387,28 @@
             }
         },
         {
+            "name": "system-file-changes",
+            "description": "在助手回复中查看本轮文件更改、还原文件和发起快速审查。",
+            "version": "1.0.0",
+            "author": "DriFox Team",
+            "license": "GPL-3.0-or-later",
+            "categories": [
+                "ui"
+            ],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/system-file-changes",
+                "ref": "master"
+            },
+            "components": {
+                "ui": true
+            },
+            "display_name": {
+                "zh": "更改栏"
+            }
+        },
+        {
             "name": "system-handoff",
             "description": "会话交接：上下文接近上限时把工作状态写成交接文档，切新会话继续，不断档",
             "version": "1.0.0",

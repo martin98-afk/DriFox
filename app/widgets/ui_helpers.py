@@ -576,7 +576,6 @@ class PreparedHistory:
     message_count: int
     batches: list
     previews: list
-    calls_by_batch: dict[int, list]
 
     def matches(self, session):
         return (
@@ -587,9 +586,9 @@ class PreparedHistory:
 
 
 def prepare_history_display(session, *, consolidated=False):
-    """从同一规范快照分组，为历史回复索引它所属整轮的工具调用。"""
+    """从同一规范快照构建历史回复批次和提问预览。"""
     from app.core.conversation.message_content import (
-        consolidate_messages, get_user_round_ranges, group_messages_for_display,
+        consolidate_messages, group_messages_for_display,
     )
     from app.widgets.question_edge_navigator import question_previews
 
@@ -598,23 +597,10 @@ def prepare_history_display(session, *, consolidated=False):
     batches = group_messages_for_display(messages, consolidated=True)
     if consolidated:
         batches = RestoredHistoryBatches(batches)
-    by_batch = {}
-    if any(msg.get("tool_calls") or msg.get("tool_call_id") for msg in messages):
-        # 同一用户轮可被隐藏的团队邮件分成多张卡。按首条消息在规范序列中的身份定位，
-        # 所有属于这轮的卡共用同一列表；虚拟滚动重建布局不会改变批次序号。
-        cards = {id(batch[0]): idx for idx, batch in enumerate(batches) if batch[0]["role"] != "user"}
-        if isinstance(batches, RestoredHistoryBatches):
-            batches.prepare_tool_copies(cards.values())
-        for row, (start, end) in enumerate(get_user_round_ranges(messages, consolidated=True)):
-            ids = collect_tool_call_ids(messages, start, end)
-            if ids:
-                # 首问之前的无主回复沿用卡片原有的第 0 轮兜底。
-                for i in range(start if row else 0, end):
-                    idx = cards.get(id(messages[i]))
-                    if idx is not None:
-                        by_batch[idx] = ids
+    if isinstance(batches, RestoredHistoryBatches):
+        batches.prepare_tool_copies(i for i, batch in enumerate(batches) if batch[0]["role"] != "user")
     return PreparedHistory(
-        session, session._messages_version, len(session.messages), batches, question_previews(messages), by_batch
+        session, session._messages_version, len(session.messages), batches, question_previews(messages)
     )
 
 
@@ -747,7 +733,7 @@ def generate_diff_html(old_content: str, new_content: str, backup_file, *, file_
     return DiffHtmlGenerator.generate_html_report(diff_output, "")
 
 
-def generate_multi_file_diff_html(operations: list, *, working_tree: bool = False) -> str:
+def generate_multi_file_diff_html(operations: list, *, working_tree: bool = False, fallback_to_disk: bool = False) -> str:
     """
     为多个文件生成合并的 diff HTML 报告；working_tree 使用当前磁盘内容作为新版
 
@@ -776,7 +762,7 @@ def generate_multi_file_diff_html(operations: list, *, working_tree: bool = Fals
     for path, (before, after) in snapshots.items():
         try:
             old = before.read_text(encoding="utf-8", errors="replace")
-            target = Path(path) if working_tree else after
+            target = Path(path) if working_tree or (fallback_to_disk and not after.exists()) else after
             destination = path
             try:
                 new = target.read_text(encoding="utf-8", errors="replace")
@@ -1126,89 +1112,6 @@ def collect_operations_for_round(file_recorder, session_id: str, call_ids: list)
         ops = file_recorder.get_operations_for_preview(session_id, call_id)
         operations.extend(ops)
     return deduplicate_operations(operations)
-
-
-def compute_diff_stats(operations: list) -> dict:
-    """从操作列表计算差异统计（文件数、新增行、删除行）
-
-    对比备份文件（编辑前）与当前文件内容，统计新增和删除的行数。
-    多个操作涉及同一文件时只计算一次（按文件路径去重）。
-
-    Args:
-        operations: 从 file_recorder 获取的操作列表
-
-    Returns:
-        {"files": int, "additions": int, "deletions": int}
-    """
-    import difflib
-    from pathlib import Path
-
-    # 文件写入组工具（registry 派生，与 tool_executor._is_write_group 同源；异常回退旧名单）
-    try:
-        from app.tools.registry import ToolRegistry
-
-        write_tools = ToolRegistry.get_instance().tools_in_group("文件写入")
-    except Exception:
-        write_tools = ["write", "edit", "multi_edit"]
-
-    seen_files = set()
-    total_files = 0
-    total_additions = 0
-    total_deletions = 0
-
-    for op in operations:
-        file_path = op.get("file_path", "")
-        backup_path = op.get("backup_path", "")
-        tool_name = op.get("tool_name", "")
-
-        # 跳过非编辑类操作
-        if tool_name not in write_tools:
-            continue
-        # 按文件路径去重
-        if file_path in seen_files:
-            continue
-        seen_files.add(file_path)
-
-        try:
-            old_content = ""
-            new_content = ""
-
-            # 读取备份（编辑前）
-            if backup_path and Path(backup_path).exists():
-                with open(backup_path, "r", encoding="utf-8", errors="replace") as f:
-                    old_content = f.read()
-
-            # 读取当前文件（编辑后）
-            resolved = Path(file_path)
-            if resolved.exists():
-                with open(resolved, "r", encoding="utf-8", errors="replace") as f:
-                    new_content = f.read()
-
-            if old_content == new_content:
-                continue
-            if not old_content:
-                total_additions += len(new_content.splitlines())
-            elif not new_content:
-                total_deletions += len(old_content.splitlines())
-            else:
-                # 复用 unified_diff 的行匹配规则，直接从区间取数量，省去构造整份补丁。
-                changes = difflib.SequenceMatcher(
-                    None, old_content.splitlines(True), new_content.splitlines(True)
-                ).get_opcodes()
-                for tag, old_start, old_end, new_start, new_end in changes:
-                    if tag != "equal":
-                        total_deletions += old_end - old_start
-                        total_additions += new_end - new_start
-            total_files += 1
-
-        except Exception:
-            continue
-
-    return {
-        "files": total_files,
-        "additions": total_additions,
-        "deletions": total_deletions,
-    }
 
 
 def get_round_message_indices(session, round_index: int) -> tuple:
@@ -2227,9 +2130,7 @@ def create_assistant_card_widget(
     on_context_action=None,
     on_tool_diff=None,
     on_open_file=None,
-    on_card_diff=None,
     on_save_file=None,
-    on_review=None,
     on_branch=None,
     immediate_render: bool = False,
     identity=None,
@@ -2251,9 +2152,7 @@ def create_assistant_card_widget(
         on_action: 动作回调
         on_context_action: 上下文动作回调
         on_tool_diff: 工具差异回调
-        on_card_diff: 卡片差异回调
         on_save_file: 保存文件回调
-        on_review: 页脚 Review 按钮回调（收到信号时触发 code-reviewer 子智能体）
         on_branch: 页脚「分支」按钮回调（以该条助手消息为界开新会话）
         immediate_render: 是否立即创建 QWebEngineView。流式输出需要 True；
                          会话加载设为 False，由懒渲染队列统一控制。
@@ -2288,12 +2187,8 @@ def create_assistant_card_widget(
         card.toolDiffRequested.connect(on_tool_diff)
     if on_open_file:
         card.openFileRequested.connect(on_open_file)
-    if on_card_diff:
-        card.cardDiffRequested.connect(on_card_diff)
     if on_save_file:
         card.saveFileRequested.connect(on_save_file)
-    if on_review:
-        card.reviewRequested.connect(on_review)
     if on_branch:
         card.branchRequested.connect(on_branch)
 

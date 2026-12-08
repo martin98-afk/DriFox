@@ -10,7 +10,7 @@
 3. **无任务整区隐藏**：会话无待办时不占任何高度（与旧实现一致）。
 
 视觉与数据契约保持原样：分隔条（图标 + 标题 + 完成统计 + 折叠按钮）、
-4px 细进度条、进行中置顶常驻条（折叠态仍可见）、行式任务清单（单行省略，
+标题内的进度条、进行中置顶常驻条（折叠态仍可见）、行式任务清单（单行省略，
 悬浮看全文）。新任务到达不强制展开，不打断用户的折叠意愿。
 
 数据入口 ``update_todos(todos)``，接 todowrite 回传的列表
@@ -21,16 +21,15 @@
 import json
 from typing import Any, Dict, List, Optional
 
-from PyQt5.QtCore import QEvent, Qt, pyqtSignal
+from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QProgressBar, QVBoxLayout, QWidget
 
 from app.utils.design_tokens import BorderRadius, Colors, font_size_css
 from app.utils.motion import LoopTimer
 from app.utils.utils import _is_current_theme_light, get_font_family_css
-from app.widgets._workbench_helpers import _SectionHeader
 from app.widgets.cards.floating.sub_agent_compact_widget import _RotatingIcon
 from app.widgets.elided_label import _ElidedLabel
-from app.widgets.inline_disclosure import DisclosureButton, DisclosureMotion
+from app.widgets.inline_disclosure import DisclosureMotion, InlinePanelHeader
 from app.widgets.status_dot import StatusDot
 
 
@@ -63,32 +62,23 @@ class InlineTodoPanel(QWidget):
         self._last_todos_sig: Optional[str] = None
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 2, 0, 2)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
 
         # ── 头部：图标 + 标题 + 统计 + 折叠按钮 ──
-        self._header = _SectionHeader("任务列表", "todo", self)
-        self._header.layout().setContentsMargins(6, 0, 4, 0)
-        self._collapse_btn = DisclosureButton(self._header)
-        self._collapse_btn.setToolTip("展开任务列表")
-        self._collapse_btn.clicked.connect(self._on_collapse_clicked)
-        # 折叠按钮插入到 header 末尾（统计之后）
-        hdr_layout = self._header.layout()
-        hdr_layout.insertWidget(hdr_layout.count(), self._collapse_btn)
-        # 整行 header 可点折叠（按钮自身消费点击，不会重复触发 eventFilter）
-        self._header.installEventFilter(self)
-        self._header.setCursor(Qt.PointingHandCursor)
-        self._header.setToolTip("点击展开任务列表")
+        self._header = InlinePanelHeader("任务列表", "todo", self)
+        self._header.clicked.connect(self._on_collapse_clicked)
+        self._collapse_btn = self._header.disclosure
         layout.addWidget(self._header)
 
         # ── 进度条：细横条，显示完成比例 ──
         self._progress = QProgressBar(self)
         self._progress.setObjectName("taskProgressBar")
-        self._progress.setFixedHeight(4)
+        self._progress.setFixedSize(36, 3)
         self._progress.setTextVisible(False)
         self._progress.setRange(0, 100)
         self._progress.setValue(0)
-        layout.addWidget(self._progress)
+        self._header.add_accessory(self._progress)
 
         # ── 进行中常驻条：脱离列表置顶，折叠态也可见 ──
         self._running_wrap = QFrame(self)
@@ -128,15 +118,7 @@ class InlineTodoPanel(QWidget):
         """只收起清单；进行中常驻条始终保留。"""
         self._collapsed = collapsed
         self._motion.set_expanded(not collapsed, animate=animate)
-        self._collapse_btn.setToolTip("展开任务列表" if collapsed else "折叠任务列表")
-        self._header.setToolTip("点击展开任务列表" if collapsed else "点击折叠任务列表")
-
-    def eventFilter(self, obj, event) -> bool:
-        """header 整行左键点击 = 折叠/展开切换（按钮自身消费点击，不冒泡到这）"""
-        if obj is self._header and event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
-            self._on_collapse_clicked()
-            return True
-        return super().eventFilter(obj, event)
+        self._header.set_expanded(not collapsed)
 
     def showEvent(self, event) -> None:
         """变为可见时补 emit：挂载/恢复可见导致的占高变化没有数据路径可 emit
@@ -213,9 +195,9 @@ class InlineTodoPanel(QWidget):
         pct = int(round(done * 100 / total)) if total else 0
 
         # 头部统计 + 进度条 + 折叠按钮
-        self._header.set_extra(f"{pct}% · {done}/{total}" if todos else "")
+        self._header.set_extra(f"{done}/{total} 已完成" if todos else "")
         self._progress.setValue(pct)
-        self._progress.setVisible(bool(todos))
+        self._progress.setVisible(0 < done < total)
         self._collapse_btn.setVisible(bool(todos))
         self.setVisible(bool(todos))
 
@@ -368,10 +350,6 @@ class InlineTodoPanel(QWidget):
     def refresh_style(self) -> None:
         """主题刷新（宿主在主题切换时调用）"""
         self._header.refresh_style()
-        self._header.setStyleSheet(self._header.styleSheet() + (
-            f"QFrame#workbenchSectionHeader:hover {{ background: {Colors.HOVER_BG}; border-radius: {BorderRadius.SM}; }}"
-        ))
-        self._header._title_label.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; font-weight: 600;")
         # 置顶常驻区：淡琥珀底卡，与下方普通列表视觉区分
         self._running_wrap.setStyleSheet(
             "QFrame#taskRunningWrap { background: rgba(245, 158, 11, 0.10);"

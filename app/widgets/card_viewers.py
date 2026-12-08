@@ -11795,12 +11795,6 @@ class CodeWebViewer(QWebEngineView):
             }}
         """)
 
-        # 查看差异
-        diff_action = menu.addAction(get_icon("差异对比"), "查看差异")
-        diff_action.triggered.connect(self._request_view_diff)
-
-        menu.addSeparator()
-
         # 复制
         # ⚠️ 必须 lambda 转接：QAction.triggered 带一个 bool(checked) 实参，
         # 直连 self._copy_to_clipboard 会把该 bool 灌进首个形参 copy_selection，
@@ -11829,8 +11823,12 @@ class CodeWebViewer(QWebEngineView):
         export_action = menu.addAction(get_icon("导入"), "导出")
         export_action.triggered.connect(self._export_message, Qt.QueuedConnection)
 
-        # Phase D：插件右键菜单项（target="message_card"）
+        # 传所属卡片，插件可按卡片的数据源定位历史回合。
+        card = self.parent()
+        while card is not None and not hasattr(card, "get_inline_panel"):
+            card = card.parent()
         context = {
+            "card": card,
             "round_index": getattr(self, "_round_index", None),
             "message_index": getattr(self, "_message_index", None),
             "window_id": self._resolve_window_id(),
@@ -11911,17 +11909,6 @@ class CodeWebViewer(QWebEngineView):
                     menu.close()
             except Exception:
                 pass
-
-    def _request_view_diff(self):
-        """请求查看差异 - 向上查找 MessageCard 并发出 cardDiffRequested 信号"""
-        parent = self.parent()
-        while parent:
-            if hasattr(parent, "cardDiffRequested"):
-                # 通知父组件显示卡片差异
-                if parent._round_index is not None and parent._message_index is not None:
-                    parent.cardDiffRequested.emit(parent._round_index, parent._message_index)
-                break
-            parent = parent.parent()
 
     def _copy_to_clipboard(self, copy_selection: bool = True):
         """复制内容到剪贴板（使用系统原生 API）
