@@ -19,7 +19,17 @@ thread_local! {
 
 #[cfg(target_os = "windows")]
 static EGL_LIBRARY: LazyLock<EGLLibraryWrapper> = LazyLock::new(|| unsafe {
-    let module = libloaderapi::LoadLibraryA(c"libEGL.dll".as_ptr());
+    use std::os::windows::ffi::OsStrExt;
+    let module = match std::env::var_os("DRIFOX_ANGLE_LIBRARY") {
+        Some(path) => {
+            let wide: Vec<_> = path.encode_wide().chain(Some(0)).collect();
+            libloaderapi::LoadLibraryExW(
+                wide.as_ptr(), std::ptr::null_mut(),
+                libloaderapi::LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | libloaderapi::LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            )
+        }
+        None => libloaderapi::LoadLibraryA(c"libEGL.dll".as_ptr()),
+    };
     EGLLibraryWrapper(module)
 });
 

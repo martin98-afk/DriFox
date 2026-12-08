@@ -14,7 +14,7 @@ from weakref import WeakSet
 
 from PyQt5 import sip
 from PyQt5.QtCore import (
-    QCoreApplication, QDir, QPoint, QProcess, QProcessEnvironment, Qt, QTemporaryDir, QTemporaryFile, QTimer, QUrl,
+    QCoreApplication, QDir, QLibraryInfo, QPoint, QProcess, QProcessEnvironment, Qt, QTemporaryDir, QTemporaryFile, QTimer, QUrl,
     pyqtSignal, pyqtSlot,
 )
 from PyQt5.QtGui import QImage, QPainter
@@ -180,6 +180,9 @@ class ServoView(QWidget):
         self._process = _ServoProcess(self._profile)
         environment = QProcessEnvironment.systemEnvironment()
         environment.insert("DRIFOX_SERVO_PROFILE", self._profile.path())
+        if sys.platform == "win32":
+            directory = QLibraryInfo.location(QLibraryInfo.BinariesPath)
+            environment.insert("DRIFOX_ANGLE_LIBRARY", str(Path(directory, "libEGL.dll").resolve()))
         self._process.setProcessEnvironment(environment)
         self.destroyed.connect(self._process.close_view)
         self._process.readyReadStandardOutput.connect(self._read)

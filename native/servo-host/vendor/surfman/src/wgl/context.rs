@@ -174,7 +174,9 @@ fn extension_loader_thread() -> WGLExtensionFunctions {
             lpszClassName: window_class_name,
         };
         let window_class_atom = winuser::RegisterClassA(&window_class);
-        assert_ne!(window_class_atom, 0);
+        if window_class_atom == 0 {
+            return WGLExtensionFunctions::default();
+        }
 
         let mut extension_functions = WGLExtensionFunctions::default();
         // The `lpClassName` parameter of `CreateWindowExA()` takes either
@@ -245,13 +247,18 @@ extern "system" fn extension_loader_window_proc(
                 // Create a false GL context.
                 let dc = winuser::GetDC(hwnd);
                 let pixel_format = wingdi::ChoosePixelFormat(dc, &pixel_format_descriptor);
-                assert_ne!(pixel_format, 0);
-                let mut ok = wingdi::SetPixelFormat(dc, pixel_format, &pixel_format_descriptor);
-                assert_ne!(ok, FALSE);
+                if pixel_format == 0 || wingdi::SetPixelFormat(dc, pixel_format, &pixel_format_descriptor) == FALSE {
+                    winuser::ReleaseDC(hwnd, dc);
+                    return -1;
+                }
                 let gl_context = wglCreateContext(dc);
-                assert!(!gl_context.is_null());
-                ok = wglMakeCurrent(dc, gl_context);
-                assert_ne!(ok, FALSE);
+                if gl_context.is_null() || wglMakeCurrent(dc, gl_context) == FALSE {
+                    if !gl_context.is_null() {
+                        wglDeleteContext(gl_context);
+                    }
+                    winuser::ReleaseDC(hwnd, dc);
+                    return -1;
+                }
 
                 // Detect extensions.
                 let create_struct = lParam as *mut CREATESTRUCTA;
@@ -315,7 +322,9 @@ extern "system" fn extension_loader_window_proc(
                     }
                 }
 
+                wglMakeCurrent(ptr::null_mut(), ptr::null_mut());
                 wglDeleteContext(gl_context);
+                winuser::ReleaseDC(hwnd, dc);
                 0
             }
             _ => winuser::DefWindowProcA(hwnd, uMsg, wParam, lParam),

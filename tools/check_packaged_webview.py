@@ -100,7 +100,7 @@ def register_ui(registry):
             def read_page(ok):
                 if view.url() == url:
                     if not ok:
-                        report("文档加载失败")
+                        report("Servo 文档加载失败：" + (view._view._error or view._view._stderr or url.toString()))
                         return
                     view.page().runJavaScript(
                         "[document.title, document.querySelector('p').textContent]",

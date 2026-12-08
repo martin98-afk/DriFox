@@ -23,7 +23,7 @@ url = { version = "2", features = ["serde"] }
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = ["memoryapi", "handleapi", "winnt"] }
 dwrote = "0.11"
-surfman = "0.14"
+surfman = { version = "0.14", features = ["sm-angle"] }
 
 # Surfman 0.14 的发布包会在 Windows 查询 WGL 扩展时短暂显示一个 640×480 窗口。
 [patch.crates-io]
