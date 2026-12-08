@@ -1,7 +1,7 @@
 """消息底部面板共用的高度过渡与键盘折叠按钮。"""
 from PyQt5.QtCore import QAbstractAnimation, QEasingCurve, QObject, QPointF, Qt, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter, QPen, QPolygonF
-from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QToolButton
+from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QToolButton, QVBoxLayout
 
 from app.utils.design_tokens import Animations, BorderRadius, Colors, font_size_css, qcolor_from_token
 from app.utils.utils import get_font_family_css, get_icon
@@ -107,12 +107,14 @@ class InlinePanelHeader(QFrame):
 
     def refresh_style(self):
         Colors.refresh()
-        self._icon_label.setPixmap(get_icon(self._icon).pixmap(16, 16))
+        self._icon_label.setVisible(bool(self._icon))
+        if self._icon:
+            self._icon_label.setPixmap(get_icon(self._icon).pixmap(16, 16))
         rule = qcolor_from_token(Colors.TEXT_SECONDARY)
         self.setStyleSheet(f"""
             QFrame#inlinePanelHeader {{ background: transparent; border: none;
                 border-top: 1px solid rgba({rule.red()}, {rule.green()}, {rule.blue()}, 40); }}
-            QFrame#inlinePanelHeader:hover {{ background: {Colors.HOVER_BG}; }}
+            QFrame#inlinePanelHeader:hover {{ background: {Colors.HOVER_BG}; border-radius: {BorderRadius.SM}; }}
             QLabel {{ border: none; background: transparent; {get_font_family_css()} }}
             QLabel#sectionTitle {{ color: {Colors.TEXT_PRIMARY}; {font_size_css(13)}; font-weight: 600; }}
             QLabel#sectionSummary {{ color: {Colors.TEXT_SECONDARY}; {font_size_css(11)}; }}
@@ -190,3 +192,64 @@ class DisclosureMotion(QObject):
         if self._settled is not None:
             self._settled(self._expanded)
         self._changed()
+
+
+class InlinePanelSection(QFrame):
+    """宿主管理标题与折叠，插件通过内容控件提供数据。"""
+
+    heightChanged = pyqtSignal()
+
+    def __init__(self, content, title, icon, *, collapsed, parent):
+        super().__init__(parent)
+        self.content = content
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        self.header = InlinePanelHeader(title, icon, self)
+        layout.addWidget(self.header)
+        layout.addWidget(content)
+        self.collapsed = collapsed
+        self.motion = DisclosureMotion(content, self._notify_height)
+        self.motion.progressChanged.connect(self.header.disclosure.set_progress)
+        self.header.clicked.connect(self._toggle)
+        self.header.set_expanded(not collapsed)
+        self.motion.set_expanded(not collapsed, animate=False)
+        if hasattr(content, "heightChanged"):
+            content.heightChanged.connect(self._content_resized)
+        if hasattr(content, "summaryChanged"):
+            content.summaryChanged.connect(self._refresh_summary)
+        self._refresh_summary()
+
+    def _refresh_summary(self):
+        getter = getattr(self.content, "panel_summary", None)
+        if getter is None:
+            return
+        summary = getter()
+        if isinstance(summary, dict):
+            self.header._extra_label.setTextFormat(Qt.RichText)
+            self.header.set_extra(summary["html"], description=summary["description"])
+        else:
+            self.header._extra_label.setTextFormat(Qt.PlainText)
+            self.header.set_extra(summary, description=summary)
+
+    def _notify_height(self):
+        self.layout().invalidate()
+        self.updateGeometry()
+        self.heightChanged.emit()
+
+    def _content_resized(self):
+        self.motion.refresh_target()
+        self._notify_height()
+
+    def _toggle(self):
+        self.collapsed = not self.collapsed
+        self.header.set_expanded(not self.collapsed)
+        self.motion.set_expanded(not self.collapsed)
+
+    def refresh_style(self):
+        self.header.refresh_style()
+        refresh = getattr(self.content, "refresh_style", None)
+        if callable(refresh):
+            refresh()
+        self._refresh_summary()

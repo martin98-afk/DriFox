@@ -205,3 +205,39 @@ def test_panels_stay_ordered_on_late_arrival_and_reattach(card, registry):
     assert card.ensure_inline_panel("changes") is panels["changes"]
     assert card._ensure_todo_panel() is todo
     assert [layout.itemAt(i).widget() for i in range(layout.count())] == expected
+
+
+def test_registered_title_wraps_plain_qt_content(card, registry):
+    from PyQt5.QtWidgets import QLabel
+
+    class Report(QLabel):
+        summaryChanged = pyqtSignal()
+
+        def panel_summary(self):
+            return self.text()
+
+        def restore_items(self, items):
+            self.setText(str(len(items)))
+            self.summaryChanged.emit()
+
+    registry.register_card_inline_panel(
+        "demo", "report", Report, title="报告", history_loader=lambda batch, host: batch,
+    )
+    registry.hydrate_inline_panels(card, ["first", "second"])
+    content = card.get_inline_panel("report")
+    assert isinstance(content, Report)
+    section = content.parentWidget()
+    assert section.header._title_label.text() == "报告"
+    assert section.header._icon_label.isHidden()
+    assert section.header._extra_label.text() == "2"
+    assert section.collapsed and content.isHidden()
+    section.header.disclosure.click()
+    registry.hydrate_inline_panels(card, ["updated"])
+    assert card.ensure_inline_panel("report") is content
+    assert section.header._extra_label.text() == "1"
+    assert not section.collapsed and not content.isHidden()
+    section.refresh_style()
+    layout = card._assistant_bubble.layout()
+    assert layout.indexOf(section) >= 0
+    card.remove_inline_panel("report")
+    assert layout.indexOf(section) == -1 and card.get_inline_panel("report") is None

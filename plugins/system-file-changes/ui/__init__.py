@@ -13,7 +13,7 @@ _controller = None
 def register_ui(registry):
     global _controller
     registry.register_card_inline_panel(
-        plugin_name=_PLUGIN, panel_id="file-changes", widget_class=FileChangesPanel, order=30
+        plugin_name=_PLUGIN, panel_id="file-changes", widget_class=FileChangesPanel, order=30, title="更改", icon="差异对比"
     )
     registry.register_context_menu_action(
         _PLUGIN,

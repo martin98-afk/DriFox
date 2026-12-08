@@ -2559,6 +2559,7 @@ def register(registry) -> None:
     reg.register("plugin.control", _plugin_control, surface="ui", owner="core:ui")
     # B 项双通道拆除：启停补载/补卸载收口能力池（插件侧禁直接 import 主程序包）
     reg.register("plugin.reload_components", plugin_host.reload_components, surface="ui", owner="core:plugin_host")
+    reg.register("plugin.enable", plugin_host.enable_disable, surface="ui", owner="core:plugin_host")
     reg.register("ui.exclusive", _ui_exclusive, surface="ui", owner="core:ui")
     reg.register("ui.exclusive", _enter_exclusive, surface="ui", owner="core:ui", legacy_key="enter_exclusive_ui_mode")
     reg.register("ui.exclusive", _exit_exclusive, surface="ui", owner="core:ui", legacy_key="exit_exclusive_ui_mode")

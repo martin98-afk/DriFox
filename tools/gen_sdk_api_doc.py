@@ -287,7 +287,15 @@ def main() -> int:
         "与实现同源，不会漂移。"
     )
     lines.append("")
-    lines.append("**先查这份表，再查能力池（101 个 ID），最后才考虑越界 import。**")
+    try:
+        from app.plugins.capabilities.catalog import CATALOG as _CAP_CATALOG
+
+        _cap_count = len(_CAP_CATALOG)
+    except Exception:  # noqa: BLE001 - 文档生成不应因导入失败中断
+        _cap_count = 0
+    lines.append(
+        f"**先查这份表，再查能力池（{_cap_count} 个 ID），最后才考虑越界 import。**"
+    )
     lines.append("")
 
     covered: set[str] = set()
@@ -347,7 +355,10 @@ def main() -> int:
         Path(__file__).resolve().parent.parent
         / "plugins/system-skills/skills/plugin-creator/references/sdk-api.md"
     )
-    target.write_text(out, encoding="utf-8")
+    # 行尾按目标文件现状保留：仓库里这份文档是 CRLF，text 模式整篇重写会翻成 LF
+    # 产生 238 行全量 diff（见项目约定「CRLF 文件禁 text 模式整篇重写」）。
+    eol = b"\r\n" if target.exists() and b"\r\n" in target.read_bytes() else b"\n"
+    target.write_bytes(out.replace("\n", eol.decode()).encode("utf-8"))
     print(f"生成 {target}")
     print(f"覆盖 {total} 个 stable 符号（_STABLE 共 {len(_STABLE)} 个）")
     return 0

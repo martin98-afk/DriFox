@@ -911,8 +911,8 @@ def test_history_edit_diff_keeps_scrollbar_interactive(ui_app, qtbot, monkeypatc
         card = mw._batch_cards[-1][0]
         qtbot.waitUntil(lambda: card.get_inline_panel("file-changes") is not None)
         panel = card.get_inline_panel("file-changes")
-        assert panel.disclosure.accessibleDescription() == f"1 个文件，新增 {rows} 行，删除 {rows} 行"
-        assert panel.collapsed and panel.body.isHidden()
+        assert panel.parentWidget().header.disclosure.accessibleDescription() == f"1 个文件，新增 {rows} 行，删除 {rows} 行"
+        assert panel.parentWidget().collapsed and panel.isHidden()
         assert [(row["additions"], row["deletions"]) for row in panel.rows] == [(rows, rows)]
         assert any(block.get("tool_call_id") == call_id for block in card._content_data)
     finally:

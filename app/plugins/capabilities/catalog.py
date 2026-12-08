@@ -322,6 +322,12 @@ CATALOG: Dict[str, CapabilitySpec] = {
         ),
         _spec("plugin.control", _H, "重载/启停其他插件", _UI),
         _spec(
+            "plugin.enable",
+            _H,
+            "启用/禁用其他插件（写配置 + 主线程全组件补载 + plugin_changed；拒绝对自身禁用）",
+            _UI,
+        ),
+        _spec(
             "plugin.reload_components",
             _H,
             "插件启停后的全组件补载/补卸载（含 plugin_changed 广播，宿主侧封装）",

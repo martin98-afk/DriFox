@@ -578,6 +578,8 @@ class CardInlinePanelInfo:
     order: int = 100
     metadata: Dict[str, Any] = field(default_factory=dict)
     history_loader: Optional[Callable[..., Any]] = None
+    title: str = ""
+    icon: str = ""
 
 @dataclass(frozen=True)
 class TitlebarTabInfo:
@@ -1700,6 +1702,9 @@ class UIPluginRegistry:
         order: int = 100,
         metadata: Optional[Dict[str, Any]] = None,
         history_loader: Optional[Callable[..., Any]] = None,
+        *,
+        title: str = "",
+        icon: str = "",
     ) -> None:
         """注册消息卡片内嵌面板（同 panel_id 后注册覆盖）。
 
@@ -1722,6 +1727,8 @@ class UIPluginRegistry:
             order=order,
             metadata=metadata or {},
             history_loader=history_loader,
+            title=title,
+            icon=icon,
         )
 
     def get_card_inline_panel(self, panel_id: str) -> Optional[CardInlinePanelInfo]:
@@ -1806,7 +1813,7 @@ class UIPluginRegistry:
             ensure = getattr(card, "ensure_inline_panel", None)
             if not callable(ensure):
                 return
-            panel = ensure(info.panel_id)
+            panel = ensure(info.panel_id, collapsed=True) if info.title else ensure(info.panel_id)
             if panel is None:
                 continue
             restore = getattr(panel, "restore_items", None)

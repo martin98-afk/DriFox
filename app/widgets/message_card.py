@@ -112,6 +112,7 @@ from app.utils.utils import get_font_family_css, get_icon
 from app.widgets.custom_title_bar import CustomTabButton, TabHoverSyncHost, TabIndicatorController
 from app.widgets.elided_label import _ElidedLabel
 from app.widgets.flow_layout import FlowLayout
+from app.widgets.inline_disclosure import InlinePanelSection
 from app.widgets.modules.message_bubble import MessageBubble, ensure_bubble_contrast
 from app.widgets.render_helpers import (
     _format_natural_preview,
@@ -6225,7 +6226,7 @@ class MessageCard(SimpleCardWidget):
                 return
         layout.addWidget(panel)
 
-    def ensure_inline_panel(self, panel_id: str):
+    def ensure_inline_panel(self, panel_id: str, *, collapsed: bool = False):
         """按插件注册表懒创建内嵌面板并挂进气泡布局末尾。
 
         面板类与排布顺序由插件在 ``register_card_inline_panel`` 声明，本方法只负责
@@ -6239,7 +6240,7 @@ class MessageCard(SimpleCardWidget):
             host = self._inline_panel_host
             if host is not None and host.indexOf(panel) < 0:
                 self._insert_inline_panel(host, panel, (panel.property("inlinePanelOrder"), panel_id))
-            return panel
+            return self.get_inline_panel(panel_id)
         bubble = self._assistant_bubble
         if bubble is None:
             return None
@@ -6253,7 +6254,11 @@ class MessageCard(SimpleCardWidget):
         if info is None:
             return None
         try:
-            panel = info.widget_class(bubble)
+            content = info.widget_class(bubble)
+            if info.title:
+                panel = InlinePanelSection(content, info.title, info.icon, collapsed=collapsed, parent=bubble)
+            else:
+                panel = content
         except Exception as e:  # noqa: BLE001 - 插件面板构造失败不拖垮卡片
             logger.warning(f"[MessageCard] 内嵌面板创建失败 {panel_id}: {e}")
             return None
@@ -6261,7 +6266,7 @@ class MessageCard(SimpleCardWidget):
         if height_signal is not None and hasattr(height_signal, "connect"):
             height_signal.connect(lambda *_, _pid=panel_id: self._on_inline_panel_height_changed(_pid))
         # 图片单击 → 内置预览（与正文图片同一通道；面板可选提供该信号）
-        preview_signal = getattr(panel, "previewImageRequested", None)
+        preview_signal = getattr(content, "previewImageRequested", None)
         if preview_signal is not None and hasattr(preview_signal, "connect"):
             preview_signal.connect(self._on_preview_image)
         bubble_lay = bubble.layout()
@@ -6269,11 +6274,12 @@ class MessageCard(SimpleCardWidget):
             self._insert_inline_panel(bubble_lay, panel, (info.order, panel_id))
             self._inline_panel_host = bubble_lay
         self._inline_panels[panel_id] = panel
-        return panel
+        return content
 
     def get_inline_panel(self, panel_id: str):
         """取本卡已创建的内嵌面板（未创建返回 None，不触发创建）。"""
-        return self._inline_panels.get(panel_id)
+        panel = self._inline_panels.get(panel_id)
+        return panel.content if isinstance(panel, InlinePanelSection) else panel
 
     def remove_inline_panel(self, panel_id: str) -> None:
         """摘除并销毁内嵌面板（迁卡/插件卸载路径）。"""

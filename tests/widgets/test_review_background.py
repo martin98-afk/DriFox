@@ -54,7 +54,7 @@ def test_review_button_dispatches_once_to_own_session(qtbot, rows, tmp_path, mon
     panel = ui.FileChangesPanel(host)
     panel.set_changes(rows, host, "original")
     assert panel.files.itemAtPosition(2, 0) and panel.files.itemAtPosition(3, 0) is None
-    assert panel.disclosure.accessibleDescription() == "4 个文件，新增 5 行，删除 1 行"
+    assert panel.panel_summary()["description"] == "4 个文件，新增 5 行，删除 1 行"
     panel.more.click()
     assert panel.files.itemAtPosition(3, 0) is not None
     panel.more.click()
@@ -109,7 +109,7 @@ def test_plugin_events_coalesce_and_unload(qtbot, rows, monkeypatch, tmp_path):
                 and len(card.get_inline_panel("file-changes").rows) == 4
             )
         )
-        assert card._assistant_bubble.layout().indexOf(card.get_inline_panel("file-changes")) >= 0
+        assert card._assistant_bubble.layout().indexOf(card.get_inline_panel("file-changes").parentWidget()) >= 0
     finally:
         ui.unload_ui(registry)
         bus.unsubscribe_plugin("system-file-changes")
@@ -122,29 +122,32 @@ def test_panel_width_and_manual_disclosure(qtbot, rows, tmp_path):
     host = QWidget()
     host._get_current_workdir = lambda: tmp_path
     qtbot.addWidget(host)
+    from app.widgets.inline_disclosure import InlinePanelSection
+
     panel = ui.FileChangesPanel(host)
+    section = InlinePanelSection(panel, "更改", "差异对比", collapsed=True, parent=host)
     host.show()
-    panel.set_changes(rows, host, "s", history=True)
-    assert panel.body.isHidden()
-    summary = panel.header._extra_label
+    panel.set_changes(rows, host, "s")
+    assert panel.isHidden()
+    summary = section.header._extra_label
     assert summary.isVisible()
-    assert panel.disclosure.x() == summary.geometry().right() + 1 + panel.header.layout().spacing()
+    assert section.header.disclosure.x() == summary.geometry().right() + 1 + section.header.layout().spacing()
     assert "+5</span>" in summary.text() and "−1</span>" in summary.text()
-    qtbot.keyClick(panel.disclosure, Qt.Key_Return)
-    qtbot.waitUntil(lambda: panel.body.isVisible() and panel.body.maximumHeight() > 10000)
+    qtbot.keyClick(section.header.disclosure, Qt.Key_Return)
+    qtbot.waitUntil(lambda: panel.isVisible() and panel.maximumHeight() > 10000)
     for width, style in [
         (600, Qt.ToolButtonTextBesideIcon),
         (172, Qt.ToolButtonIconOnly),
         (600, Qt.ToolButtonTextBesideIcon),
     ]:
-        panel.resize(width, panel.sizeHint().height())
+        section.resize(width, panel.sizeHint().height())
         qtbot.waitUntil(lambda: panel.diff.toolButtonStyle() == style)
         assert panel.review.accessibleName() == "快速审查"
         for button in (panel.undo, panel.diff, panel.review):
-            assert button.isVisible() and button.geometry().right() < panel.body.width()
-    qtbot.mouseClick(panel.header, Qt.LeftButton)
+            assert button.isVisible() and button.geometry().right() < panel.width()
+    qtbot.mouseClick(section.header, Qt.LeftButton)
     panel.set_changes(rows[:2], host, "s")
-    qtbot.waitUntil(panel.body.isHidden)
+    qtbot.waitUntil(panel.isHidden)
     assert summary.text().startswith("2 个文件") and "+3</span>" in summary.text() and "−1</span>" in summary.text()
 
 
@@ -159,7 +162,7 @@ def test_file_row_uses_available_width_at_large_font(qtbot, tmp_path):
     filename = "drifox_workspace_changes_display_probe.md"
     path = tmp_path / "private" / "tmp" / filename
     panel.set_changes([dict(path=str(path), additions=12345, deletions=6789, operations=[])], host, "s")
-    panel.body.setStyleSheet(panel.body.styleSheet() + " QLabel { font-size: 20px; }")
+    panel.setStyleSheet(panel.styleSheet() + " QLabel { font-size: 20px; }")
     host.resize(820, 200)
     host.show()
     info = panel.files.itemAtPosition(0, 0).widget()
@@ -174,6 +177,6 @@ def test_file_row_uses_available_width_at_large_font(qtbot, tmp_path):
     for column in (1, 2):
         stat = panel.files.itemAtPosition(0, column).widget()
         assert stat.width() >= stat.fontMetrics().horizontalAdvance(stat.text())
-        assert info.geometry().right() < stat.x() and stat.geometry().right() < panel.body.width()
+        assert info.geometry().right() < stat.x() and stat.geometry().right() < panel.width()
     host.resize(820, 200)
     qtbot.waitUntil(lambda: name.text() == filename)

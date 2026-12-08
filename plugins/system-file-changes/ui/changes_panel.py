@@ -11,7 +11,6 @@ from qfluentwidgets import InfoBar
 from app.plugins.sdk import (
     BorderRadius,
     Colors,
-    InlinePanelHeader,
     ElidedLabel,
     is_light_theme,
     TabManagerWindow,
@@ -20,7 +19,6 @@ from app.plugins.sdk import (
     get_icon,
     pool_for,
 )
-from app.widgets.inline_disclosure import DisclosureMotion
 from app.widgets.ui_helpers import generate_multi_file_diff_html, show_diff_viewer
 
 from .snapshots import compute_review_task
@@ -29,6 +27,7 @@ from .undo import ChangesUndoReview
 
 class FileChangesPanel(QFrame):
     heightChanged = pyqtSignal()
+    summaryChanged = pyqtSignal()
     reviewReady = pyqtSignal(object, str)
 
     def __init__(self, parent=None):
@@ -38,19 +37,9 @@ class FileChangesPanel(QFrame):
         self.session_id = None
         self.rows = []
         self.expanded = False  # 是否显示前三项之外的文件
-        self.collapsed = False
         self.undo_view = None
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
-        self.header = InlinePanelHeader("更改", "差异对比", self)
-        self.header.clicked.connect(self.toggle_section)
-        self.disclosure = self.header.disclosure
-        layout.addWidget(self.header)
-
-        self.body = QFrame(self)
-        self.body.setObjectName("changesBody")
-        body_layout = QVBoxLayout(self.body)
+        self.setObjectName("changesBody")
+        body_layout = QVBoxLayout(self)
         body_layout.setContentsMargins(10, 3, 10, 8)
         body_layout.setSpacing(4)
         self.files = QGridLayout()
@@ -58,7 +47,7 @@ class FileChangesPanel(QFrame):
         self.files.setHorizontalSpacing(8)
         self.files.setVerticalSpacing(4)
         body_layout.addLayout(self.files)
-        self.more = QPushButton(self.body)
+        self.more = QPushButton(self)
         self.more.setObjectName("moreFiles")
         self.more.setCursor(Qt.PointingHandCursor)
         self.more.clicked.connect(self.toggle_files)
@@ -70,14 +59,14 @@ class FileChangesPanel(QFrame):
         self.footer.addWidget(self.more, 0, 0, Qt.AlignLeft)
         self._stacked_actions = None
 
-        self.actions = QWidget(self.body)
+        self.actions = QWidget(self)
         actions = QHBoxLayout(self.actions)
         actions.setContentsMargins(0, 0, 0, 0)
         actions.setSpacing(4)
         actions.addStretch(1)
-        self.diff = QToolButton(self.body)
-        self.undo = QToolButton(self.body)
-        self.review = QToolButton(self.body)
+        self.diff = QToolButton(self)
+        self.undo = QToolButton(self)
+        self.review = QToolButton(self)
         self._actions = (
             (self.undo, "撤销", "撤销", self.undo_changes),
             (self.diff, "查看差异", "差异对比", self.view_changes),
@@ -95,17 +84,13 @@ class FileChangesPanel(QFrame):
             actions.addWidget(button)
         self.review.setToolTip("使用 code-reviewer 子代理快速审查")
         self.footer.addWidget(self.actions, 0, 1, Qt.AlignRight)
-        layout.addWidget(self.body)
-        self.motion = DisclosureMotion(self.body, self._notify_height)
-        self.motion.progressChanged.connect(self.disclosure.set_progress)
         self.reviewReady.connect(self._review_ready, Qt.QueuedConnection)
         self.refresh_style()
 
     def refresh_style(self):
-        self.header.refresh_style()
         self._added_color, self._removed_color = ("#217348", "#ac4046") if is_light_theme() else ("#83c9a0", "#eb9699")
-        self._update_summary()
-        self.body.setStyleSheet(f"""
+        self.summaryChanged.emit()
+        self.setStyleSheet(f"""
             QFrame#changesBody {{ background: {Colors.CARD_BG_DIM}; border: none;
                                   border-radius: {BorderRadius.MD}; }}
             QLabel {{ color: {Colors.TEXT_PRIMARY}; background: transparent;
@@ -144,40 +129,30 @@ class FileChangesPanel(QFrame):
         super().resizeEvent(event)
         self._fit_actions(event.size().width())
 
-    def toggle_section(self):
-        self._set_collapsed(not self.collapsed, animate=True)
-
-    def _set_collapsed(self, collapsed, animate=False):
-        self.collapsed = collapsed
-        self.header.set_expanded(not collapsed)
-        self.motion.set_expanded(not collapsed, animate=animate)
-
     def _notify_height(self):
         self.layout().invalidate()
         self.updateGeometry()
         self.heightChanged.emit()
 
-    def set_changes(self, rows, host, sid, *, history=False):
+    def set_changes(self, rows, host, sid):
         self.host, self.session_id = host, sid
         if self.rows == rows:
             return
-        first = not self.rows
         self.rows = rows
-        self._update_summary()
+        self.summaryChanged.emit()
         self._render_rows()
-        self.show()
-        if first:
-            self._set_collapsed(history)
 
-    def _update_summary(self):
+    def panel_summary(self):
         count = len(self.rows)
         additions = sum(row["additions"] for row in self.rows)
         deletions = sum(row["deletions"] for row in self.rows)
-        self.header.set_extra(
-            f'{count} 个文件&nbsp;&nbsp; <span style="color: {self._added_color}">+{additions}</span>'
-            f'&nbsp; <span style="color: {self._removed_color}">−{deletions}</span>',
-            description=f"{count} 个文件，新增 {additions} 行，删除 {deletions} 行",
-        )
+        return {
+            "html": (
+                f'{count} 个文件&nbsp;&nbsp; <span style="color: {self._added_color}">+{additions}</span>'
+                f'&nbsp; <span style="color: {self._removed_color}">−{deletions}</span>'
+            ),
+            "description": f"{count} 个文件，新增 {additions} 行，删除 {deletions} 行",
+        }
 
     def toggle_files(self):
         self.expanded = not self.expanded
@@ -193,7 +168,7 @@ class FileChangesPanel(QFrame):
         for index, change in enumerate(visible_rows):
             path = Path(change["path"])
             display = path.relative_to(root) if root and path.is_relative_to(root) else path
-            file_info = QWidget(self.body)
+            file_info = QWidget(self)
             info_layout = QVBoxLayout(file_info)
             info_layout.setContentsMargins(0, 0, 0, 0)
             info_layout.setSpacing(1)
@@ -211,13 +186,12 @@ class FileChangesPanel(QFrame):
             for column, (name, value) in enumerate(
                 (("added", f"+{change['additions']}"), ("removed", f"−{change['deletions']}")), start=1
             ):
-                stat = QLabel(value, self.body)
+                stat = QLabel(value, self)
                 stat.setObjectName(name)
                 self.files.addWidget(stat, index, column, Qt.AlignRight | Qt.AlignTop)
         self.more.setVisible(len(self.rows) > 3)
         self.more.setText("收起" if self.expanded else f"展开其余 {len(self.rows) - 3} 个文件")
         self._fit_actions(self.width())
-        self.motion.refresh_target()
         self._notify_height()
 
     def _is_current(self):

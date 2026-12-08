@@ -61,3 +61,81 @@ def reload_components(host: Any):
             return {}
 
     return _reload
+
+def enable_disable(host: Any, ctx: Any = None):
+    """插件启用/禁用宿主封装：``plugin.enable`` 的 provider。
+
+    把「写配置（load_components=False）→ 全组件补载/清理 → plugin_changed
+    → 刷新侧栏」这条编排收敛在宿主侧，调用方插件不必自己实现补载链
+    （自实现会出现「worker 完整加载 + 主线程补载」双通道，UI 组件被 exec 两轮）。
+
+    返回 ``(name: str, enabled: bool) -> dict``：
+        {"ok": bool, "name": str, "enabled": bool, "reason": str}
+    reason: "" 成功 / missing 插件不存在 / self 拒绝禁用自身 /
+            protected 核心插件不可禁用 / no_change 状态未变化（幂等）/
+            timeout 主线程投递等待超时 / unavailable 无主线程投递桥 /
+            error 编排抛异常（detail 带原始消息）
+    """
+    caller = str(getattr(ctx, "plugin", "") or "")
+
+    def set_enabled(name: str, enabled: bool = True) -> dict:
+        target = str(name or "").strip()
+        want = bool(enabled)
+        if not target:
+            return {"ok": False, "name": "", "enabled": want, "reason": "missing"}
+        # 禁用自身会被连带卸载调用方 UI（回调仍在栈上），直接拒绝
+        if caller and target == caller and not want:
+            return {"ok": False, "name": target, "enabled": False, "reason": "self"}
+
+        box: dict = {}
+
+        def _apply() -> None:
+            try:
+                _apply_inner()
+            except Exception as e:  # noqa: BLE001 - 异常转成可诊断的 reason，不吞成 timeout
+                logger.warning(f"[Capability:plugin.enable] 启停编排失败 ({target}, enabled={want}): {e}")
+                box.update(ok=False, name=target, enabled=want, reason="error", detail=str(e)[:200])
+
+        def _apply_inner() -> None:
+            from app.plugins.managers.plugin_manager import PluginManager
+
+            pm = PluginManager.get_instance()
+            if pm.get_plugin(target) is None:
+                box.update(ok=False, name=target, enabled=want, reason="missing")
+                return
+            before = pm.is_enabled(target)
+            if before == want:
+                box.update(ok=True, name=target, enabled=want, reason="no_change")
+                return
+            if want:
+                pm.enable_plugin(target, load_components=False)
+            else:
+                pm.disable_plugin(target, load_components=False)
+            after = pm.is_enabled(target)
+            if after == before:
+                # _NON_DISABLEABLE 拒绝禁用时只记 warning 不抛异常，靠状态比对识别
+                box.update(ok=False, name=target, enabled=before, reason="protected")
+                return
+            # 全组件补载/清理 + plugin_changed（与插件市场同一封装，避免双通道）
+            reload_components(host)(target, want)
+            try:
+                from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+                UIPluginRegistry.get_instance().refresh_sidebar_launcher()
+            except Exception as e:  # noqa: BLE001 - 侧栏刷新失败不影响启停结果
+                logger.warning(f"[Capability:plugin.enable] 刷新侧栏失败 ({target}): {e}")
+            box.update(ok=True, name=target, enabled=want, reason="")
+
+        from app.core.services.plugin_host_service import run_on_main_thread
+
+        dispatched = run_on_main_thread(_apply, wait=True, timeout=25.0)
+        if box:
+            return box
+        return {
+            "ok": False,
+            "name": target,
+            "enabled": want,
+            "reason": "timeout" if dispatched else "unavailable",
+        }
+
+    return set_enabled
