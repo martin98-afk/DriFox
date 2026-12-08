@@ -21,6 +21,7 @@ permissions:
   contents: write                   # 创建 Release 必需
 
 env:
+  PYTHONUTF8: "1"
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
