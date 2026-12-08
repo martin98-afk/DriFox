@@ -145,6 +145,33 @@
             }
         },
         {
+            "name": "plugin-hub",
+            "description": "侧栏「插件扩展」入口：集中列出用户安装的插件，点击直接打开，支持固定到常驻区与切换卡片方位",
+            "version": "0.1.0",
+            "author": "DriFox Contributors",
+            "license": "GPL-3.0-or-later",
+            "categories": [
+                "ui"
+            ],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/plugin-hub",
+                "ref": "master"
+            },
+            "components": {
+                "ui": true
+            },
+            "display_name": {
+                "zh": "插件扩展"
+            },
+            "homepage": "https://github.com/martin98-afk/DriFox",
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
             "name": "plugin-marketplace",
             "description": "DriFox 官方插件市场 — 浏览、安装、管理插件，并把搜索/安装/卸载/更新/启停开放给 AI 工具",
             "version": "0.6.1",
