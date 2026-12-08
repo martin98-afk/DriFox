@@ -1,0 +1,84 @@
+"""通过工作台侧栏打开内置浏览器，覆盖旧插件 setPage 崩溃的实际入口。"""
+
+from pathlib import Path
+
+import pytest
+
+from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from app.widgets.plugin_webview import WebView
+from app.widgets.servo_view import servo_host_path
+from app.widgets.tab_panel import TabPanel
+
+
+@pytest.mark.ui
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+def test_browser_sidebar_and_navigation(ui_app, qtbot, tmp_path):
+    registry = UIPluginRegistry.get_instance()
+    if "browser" not in registry._floating_cards:
+        plugin_path = Path(__file__).resolve().parents[2] / "plugins" / "browser"
+        assert registry.load_plugin("browser", plugin_path)
+    sidebar = ui_app["tm"].findChild(TabPanel)
+    sidebar._on_ui_plugin_clicked("browser")
+    from ui_plugin_browser.browser_window import _get_current_card
+
+    card = _get_current_card()
+    assert card is not None
+    first = card._current_view()
+    assert isinstance(first, WebView)
+    qtbot.waitUntil(lambda: first.title() == "新标签页", timeout=30000)
+    assert first.url().toString() == "about:blank"
+    example = tmp_path / "example.html"
+    example.write_bytes(b"<title>Browser integration</title><p>local page</p>")
+    card.handle_browser_command(example.as_uri())
+    qtbot.waitUntil(lambda: first.title() == "Browser integration", timeout=30000)
+    card.handle_browser_new("")
+    assert card._current_view() is not first
+    card._close_tab(card._tab_bar.currentIndex())
+    assert card._current_view() is first
+    assert card._stack.currentWidget() is first
+
+
+@pytest.mark.ui
+def test_failed_card_constructor_releases_widget(qtbot):
+    from PyQt5 import sip
+    from PyQt5.QtCore import QCoreApplication, QEvent
+    from PyQt5.QtWidgets import QWidget
+
+    from app.plugins.registries.ui_plugin_registry import _create_floating_card
+
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    attempted = []
+
+    class BrokenCard(QWidget):
+        def __init__(self, parent):
+            super().__init__(parent)
+            attempted.append(self)
+            if len(attempted) > 1:
+                raise RuntimeError("旧版插件初始化失败")
+
+    retained = _create_floating_card(BrokenCard, parent)
+    with pytest.raises(RuntimeError, match="旧版插件初始化失败"):
+        _create_floating_card(BrokenCard, parent)
+    assert parent.findChildren(BrokenCard) == [retained]
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    assert sip.isdeleted(attempted[1])
+
+
+@pytest.mark.ui
+def test_reload_removes_legacy_unregistered_browser(ui_app, qtbot):
+    from PyQt5 import sip
+    from PyQt5.QtWidgets import QWidget
+
+    registry = UIPluginRegistry.get_instance()
+    panel = registry._workbench_panel()
+    assert panel is not None
+    legacy_class = type("BrowserWindowCard", (QWidget,), {
+        "__module__": "ui_plugin_browser.browser_window", "_apply_tab_limits": lambda self: None,
+    })
+    orphan = legacy_class(panel)
+    other = QWidget(panel)
+    registry.reload_plugin("browser", Path(__file__).resolve().parents[2] / "plugins" / "browser")
+    qtbot.waitUntil(lambda: sip.isdeleted(orphan))
+    assert other.parent() is panel
+    other.deleteLater()
