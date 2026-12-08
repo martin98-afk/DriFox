@@ -333,6 +333,37 @@ class TestInitialLoadKeepsPreview:
         finally:
             _cleanup(card)
 
+    def test_preview_survives_root_switch(self, tmp_path, monkeypatch):
+        """根已落地后换根：外部投递的预览（文件不在旧根内）不得被抢回树页
+
+        真实链路（日志实证）：工具卡点路径 → preview_path 渲染成功 → 工作台
+        展开动画收尾 refresh_workbench → 页面 refresh_data → 根扫描落地。
+        根扫描晚一拍到达时旧实现无条件 setCurrentIndex(0)，
+        表现为「第一次点只打开文件树，再点一次才出预览」。
+        """
+        root_a = tmp_path / "A"
+        root_b = tmp_path / "B"
+        root_a.mkdir()
+        root_b.mkdir()
+        target = root_b / "SKILL.md"
+        target.write_text("# skill\n", encoding="utf-8")
+        card = _make_card(root_a, monkeypatch)
+        try:
+            card._async_load_tree()  # 模型先落到旧根
+            assert card._stack.currentIndex() != cards_mod._PAGE_PREVIEW
+            assert card.preview_path(str(target)) is True
+            assert card._stack.currentIndex() == cards_mod._PAGE_PREVIEW
+
+            card._project_root = str(root_b)
+            card._tree_view.project_root = str(root_b)
+            card._watcher.set_root(str(root_b))
+            card._async_load_tree()  # 换根扫描落地
+
+            assert card._stack.currentIndex() == cards_mod._PAGE_PREVIEW
+            assert card._preview_page.current_path() == str(target)
+        finally:
+            _cleanup(card)
+
     def test_reveal_lands_after_first_tree_load(self, tmp_path, monkeypatch):
         """首点预览时树还没建：根扫描落地后必须补上定位，返回树页能看到选中"""
         root = tmp_path / "proj"

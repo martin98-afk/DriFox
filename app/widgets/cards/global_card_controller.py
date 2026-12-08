@@ -86,7 +86,6 @@ class GlobalCardController:
         self._mcp_edit_popup = None
         self._diff_viewer_card = None
         self._chart_viewer_card = None
-        self._file_undo_card = None
         # Gitee 绑定提醒去重标记：仅 tab 管理器初始化后提示一次，不随每个对话窗口重复弹出
         self._gitee_reminder_shown = False
         # Gitee token 失效提醒去重标记：与 _gitee_reminder_shown 独立并存，
@@ -125,7 +124,6 @@ class GlobalCardController:
             self._mcp_edit_card,
             self._diff_viewer_card,
             self._chart_viewer_card,
-            self._file_undo_card,
         ):
             if card is None:
                 continue
@@ -966,57 +964,6 @@ class GlobalCardController:
         self._card_manager.hide_card("settings", GLOBAL_WINDOW_ID)
         self._card_manager.hide_card("diff_viewer", GLOBAL_WINDOW_ID)
         self._card_manager.show_card("chart_viewer", GLOBAL_WINDOW_ID)
-
-    def show_file_undo(self, operations, file_recorder, on_finished):
-        """显示文件撤销卡片；差异关闭后返回此卡片。"""
-        from app.widgets.cards.settings.file_undo_card import FileUndoCard
-
-        if self._file_undo_card is not None:
-            self._card_manager.hide_card("file_undo", GLOBAL_WINDOW_ID)
-            self._global_card_container.remove_card("file_undo")
-            self._file_undo_card.deleteLater()
-        self._file_undo_card = FileUndoCard(operations, file_recorder, self._tab_manager)
-        self._file_undo_card.finished.connect(
-            lambda result, selected: self._finish_file_undo(on_finished, result, selected)
-        )
-        self._file_undo_card.diffRequested.connect(self._show_file_undo_diff)
-        self._file_undo_card.closed.connect(lambda: self._finish_file_undo(on_finished, FileUndoCard.CANCEL, []))
-        self._card_manager.register_card(
-            GLOBAL_WINDOW_ID, ContainerType.TOP, "file_undo", self._file_undo_card, system_card=True
-        )
-        self._global_card_container.add_card("file_undo", self._file_undo_card)
-        self._card_manager.show_card("file_undo", GLOBAL_WINDOW_ID)
-
-    def _finish_file_undo(self, on_finished, result, selected):
-        """关闭撤销卡片并把用户选择交回原撤销流程。"""
-        self._card_manager.hide_card("file_undo", GLOBAL_WINDOW_ID)
-        on_finished(result, selected)
-
-    def _show_file_undo_diff(self, html, title):
-        host = self._tab_manager
-        if getattr(host, "workbench_panel", None) is not None and (owner := host.get_current_window()) is not None:
-            from app.widgets.ui_helpers import show_diff_viewer
-
-            show_diff_viewer(owner, html, title)
-            return
-        self.show_diff_viewer(html, title)
-        # ★ 不能用 type=Qt.UniqueConnection：diff 卡是 ensure_diff_viewer 懒建的复用
-        #   单例，本方法每次进入都执行到 connect，重复连接时 UniqueConnection 会抛
-        #   TypeError（PyQt5）/静默拒连（PySide6），两种绑定下都不是正确写法。
-        #   标志挂在 card 实例上：万一 card 被重建，标志随之复位，不会留下「以为连过」的谎。
-        #   （同步 pyside6 ad524790）
-        card = self._diff_viewer_card
-        if card is not None and not getattr(card, "_file_undo_wired", False):
-            card.closed.connect(self._return_to_file_undo)
-            card._file_undo_wired = True
-
-    def _return_to_file_undo(self):
-        self._card_manager.hide_card("diff_viewer", GLOBAL_WINDOW_ID)
-        if self._file_undo_card is not None:
-            self._card_manager.show_card("file_undo", GLOBAL_WINDOW_ID)
-
-    def hide_file_undo(self):
-        self._card_manager.hide_card("file_undo", GLOBAL_WINDOW_ID)
 
     def hide_diff_viewer(self):
         """隐藏内嵌差异对比面板"""

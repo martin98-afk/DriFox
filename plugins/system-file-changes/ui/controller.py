@@ -28,16 +28,23 @@ class ChangesController(QObject):
         session = host.session_manager.get_current_session()
         if not session or not host.backend.file_recorder:
             return
+        # 卡片自身在流式期间按调用序记录过全量 tool_call_id（update_tool_streaming
+        # 写入 _tool_call_order）。热重载补回时 _message_batch 里的当前回合 batch
+        # 仍是空列表（消息只在落盘后才进 batch），只靠 messages 会拿到空集 →
+        # 整个回合的编辑丢失。以卡片表为基座，messages 与事件 id 追加。
+        ids = list(getattr(card, "_tool_call_order", None) or ())
         if "messages" in event:
-            messages = event["messages"]
-            ids = collect_tool_call_ids(messages, 0, len(messages))
+            ids.extend(collect_tool_call_ids(event["messages"], 0, len(event["messages"])))
         else:
-            ids = [event["tool_call_id"]]
+            ids.append(event["tool_call_id"])
+        ids = list(dict.fromkeys(ids))
         if not ids:
             return
         calls = self.calls.setdefault(card, {})
         calls.update(dict.fromkeys(ids))
-        self.pending[ref(card)] = (ref(host), session.session_id, tuple(calls), "messages" in event)
+        # 空 messages 属流式中的补回，不按历史折叠面板
+        history = bool(event.get("messages"))
+        self.pending[ref(card)] = (ref(host), session.session_id, tuple(calls), history)
         self._start_next()
 
     def restore_open_cards(self):
@@ -47,11 +54,12 @@ class ChangesController(QObject):
         for host in alive_window_instances():
             batches = getattr(host, "_message_batch", ())
             for index, cards in enumerate(getattr(host, "_batch_cards", ())):
-                if index >= len(batches):
-                    break
+                # 超出 batches 的是流式追加的空槽位，不能中断循环：
+                # 否则后面真实存在的卡片全被漏补。
+                batch = batches[index] if index < len(batches) else []
                 for card in cards or ():
                     if not sip.isdeleted(card) and card.role == "assistant":
-                        self.on_card({"host": host, "card": card, "messages": batches[index]})
+                        self.on_card({"host": host, "card": card, "messages": batch})
 
     def _start_next(self):
         if self.busy or not self.active:

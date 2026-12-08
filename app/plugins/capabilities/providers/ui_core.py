@@ -8,7 +8,7 @@ provider 是纯函数，不持有窗口引用（host 由 build_pool 传入）。
 from __future__ import annotations
 
 import threading
-from typing import Any
+from typing import Any, Dict
 
 from loguru import logger
 

@@ -46,12 +46,9 @@ from qfluentwidgets import (
 )
 from app.plugins.registries.sidebar_entries import (
     BUILTIN_ENTRY_CUSTOM_PLUGINS as _BUILTIN_ENTRY_CUSTOM_PLUGINS,
-    PINNED_PLUGINS_KEY as _PINNED_PLUGINS_KEY,
     collect_sidebar_entries as _collect_sidebar_entries,
     get_pinned_plugins as _get_pinned,
-    resolve_entry_group as _resolve_group,
     set_plugin_pinned as _set_plugin_pinned,
-    sort_plugin_entries as _sort_entries,
 )
 from app.utils.app_icon import AppIcon as FIF
 from qfluentwidgets import (
@@ -1868,7 +1865,7 @@ def _build_plugin_context_menu(parent, kind: str, card_id: str, plugin_name: str
         menu.addSeparator()
     # 固定到常驻区（用户级，写 app_state）
     if plugin_name:
-        is_pinned = plugin_name in _get_pinned_plugins()
+        is_pinned = plugin_name in _get_pinned()
         _bind(
             menu.addAction(
                 FIF.UNPIN.icon() if is_pinned else FIF.PIN.icon(),
@@ -2189,37 +2186,6 @@ class UIPluginRow(_SidebarRow):
         handler = self._context_handlers.get(action) if action is not None else None
         if handler is not None and handler[0] == "pin":
             self.pinToggled.emit(handler[1])
-
-
-# ── 侧边栏插件固定（pin）──
-# 固定状态存 app_state.json 的 pinned_plugins 键（元素为插件名），
-# 与命令卡处置顶（command_pins）同范式：固定项置常驻区最顶部。
-PINNED_PLUGINS_KEY = _PINNED_PLUGINS_KEY
-
-
-def _get_pinned_plugins() -> set:
-    """读取固定在常驻区的插件名集合（异常/脏数据回退空集）"""
-    return _get_pinned()
-
-
-# ── 侧边栏插件归属判定 ──
-def _resolve_plugin_entry_group(plugin_name: str, explicit_group: str, pm, pinned: set) -> str:
-    """侧边栏条目归属区判定（实现见 registries/sidebar_entries.resolve_entry_group）"""
-    return _resolve_group(plugin_name, explicit_group, pm, pinned)
-
-
-def _collect_sidebar_badge(badges: dict, kind: str, key: str, metadata) -> None:
-    """从注册 metadata 收集行尾胶囊声明（解析口径见 ui_slots.parse_sidebar_badge）"""
-    from app.plugins.contracts.ui_slots import parse_sidebar_badge
-
-    badge = parse_sidebar_badge(metadata)
-    if badge is not None:
-        badges[(kind, key)] = badge
-
-
-def _sort_plugin_entries(entries: list, pinned: frozenset = frozenset()) -> list:
-    """插件条目统一排序（实现见 registries/sidebar_entries.sort_plugin_entries）"""
-    return _sort_entries(entries, pinned)
 
 
 class TabPanel(QWidget):
@@ -3265,7 +3231,7 @@ class TabPanel(QWidget):
         """侧边栏插件行右键「固定到常驻区/取消固定」：写 app_state 后整表刷新"""
         if not plugin_name:
             return
-        _set_plugin_pinned(plugin_name, plugin_name not in _get_pinned_plugins())
+        _set_plugin_pinned(plugin_name, plugin_name not in _get_pinned())
         self.refresh_ui_plugins()
 
     def _on_ui_plugin_position_requested(self, card_id: str, container: str):

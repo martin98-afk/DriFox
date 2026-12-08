@@ -1,6 +1,7 @@
 """文件更改插件的后台计算、会话归属与按钮回归。"""
 
 from importlib import import_module
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -162,21 +163,92 @@ def test_file_row_uses_available_width_at_large_font(qtbot, tmp_path):
     filename = "drifox_workspace_changes_display_probe.md"
     path = tmp_path / "private" / "tmp" / filename
     panel.set_changes([dict(path=str(path), additions=12345, deletions=6789, operations=[])], host, "s")
-    panel.setStyleSheet(panel.styleSheet() + " QLabel { font-size: 20px; }")
     host.resize(820, 200)
     host.show()
-    info = panel.files.itemAtPosition(0, 0).widget()
-    name = info.layout().itemAt(0).widget()
-    directory = info.layout().itemAt(1).widget()
+    row = panel.files.itemAtPosition(0, 0).widget()
+    name, directory = row._name, row._directory
+    # 单行行控件：目录与文件名同一行，统计与箭头同行右对齐
     qtbot.waitUntil(lambda: name.text() == filename and name.isVisible())
     assert directory.text() == str(path.relative_to(tmp_path).parent)
-    assert directory.y() > name.geometry().bottom()
+    assert abs(directory.geometry().center().y() - name.geometry().center().y()) <= 2
+    wide_name_w = name.width()
+
+    # 窄宽度：单行必然省略，完整路径不再靠 tooltip（会盖住下一行），
+    # 约束只剩统计不被裁、整行不越界
     host.resize(300, 200)
     qtbot.waitUntil(lambda: "…" in name.text())
-    assert name.toolTip() == str(path)
-    for column in (1, 2):
-        stat = panel.files.itemAtPosition(0, column).widget()
+    assert not name.toolTip() and not directory.toolTip()
+    assert name.width() < wide_name_w
+    for stat in (row._added, row._removed):
         assert stat.width() >= stat.fontMetrics().horizontalAdvance(stat.text())
-        assert info.geometry().right() < stat.x() and stat.geometry().right() < panel.width()
+        assert stat.geometry().right() < panel.width()
+    # 放宽必须回到全文（防省略棘轮）
     host.resize(820, 200)
     qtbot.waitUntil(lambda: name.text() == filename)
+    # 超大字号下统计列仍不得被裁
+    panel.setStyleSheet(panel.styleSheet() + " QLabel { font-size: 20px; }")
+    for stat in (row._added, row._removed):
+        assert stat.width() >= stat.fontMetrics().horizontalAdvance(stat.text())
+
+
+def test_row_click_opens_single_file_diff(qtbot, rows, tmp_path, monkeypatch):
+    """整行点击只打开该文件的差异，页脚按钮仍是全量合并差异。"""
+    host = QWidget()
+    qtbot.addWidget(host)
+    host._get_current_workdir = lambda: tmp_path
+    host._current_session_id_for_extras = lambda: "s"
+    panel = ui.FileChangesPanel(host)
+    panel.set_changes(rows, host, "s")
+    viewer = Mock()
+    monkeypatch.setattr(panel_module, "show_diff_viewer", viewer)
+
+    row = panel.files.itemAtPosition(1, 0).widget()
+    row.activated.emit(row._change)
+    assert viewer.call_count == 1
+    single = viewer.call_args.args[1]
+    assert viewer.call_args.kwargs["title"] == Path(row._change["path"]).name
+    panel.diff.click()
+    assert viewer.call_count == 2
+    assert len(viewer.call_args.args[1]) > len(single)
+
+
+def test_restore_uses_card_call_ids_when_batch_empty(qtbot, rows, tmp_path, monkeypatch):
+    """热重载补回：当前回合 batch 为空时仍要按卡片记录的工具调用补齐。"""
+    recorder = Mock()
+    recorder.get_operations_for_preview.side_effect = lambda sid, call: rows[int(call)]["operations"] if call.isdigit() else []
+    host = QWidget()
+    qtbot.addWidget(host)
+    host._get_current_workdir = lambda: tmp_path
+    host._current_session_id_for_extras = lambda: "s"
+    host.session_manager = SimpleNamespace(get_current_session=lambda: SimpleNamespace(session_id="s"))
+    host.backend = SimpleNamespace(file_recorder=recorder)
+
+    card = ui.FileChangesPanel(host)  # 占位，仅为保持 host 生命周期语义
+    card.deleteLater()
+
+    card = ui.FileChangesPanel(host)  # 占位，仅为保持 host 生命周期语义
+    card.deleteLater()
+
+    class _FakeCard(QWidget):
+        role = "assistant"
+        _tool_call_order = {"0": 0, "1": 1, "2": 2, "3": 3}
+
+        def ensure_inline_panel(self, panel_id, collapsed=False):
+            self.panel = ui.FileChangesPanel(host)
+            return self.panel
+
+        def get_inline_panel(self, panel_id):
+            return getattr(self, "panel", None)
+
+        def remove_inline_panel(self, panel_id):
+            self.panel = None
+
+    fake = _FakeCard(host)
+    ctl = ui.ChangesController()
+    host._message_batch = [[]]  # 流式中的当前回合：batch 仍空
+    host._batch_cards = [[fake]]
+    monkeypatch.setattr("app.core.infra.window_registry.alive_window_instances", lambda: [host])
+    ctl.restore_open_cards()
+    qtbot.waitUntil(lambda: getattr(fake, "panel", None) is not None)
+    assert len(fake.panel.rows) > 0
+    ctl.close()

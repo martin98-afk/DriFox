@@ -25,6 +25,75 @@ from .snapshots import compute_review_task
 from .undo import ChangesUndoReview
 
 
+class _FileChangeRow(QFrame):
+    """单行文件变更条目：整行 hover 高亮，点击/回车打开该文件的差异。"""
+
+    activated = pyqtSignal(object)
+
+    def __init__(self, path: Path, display: Path, change: dict, parent=None):
+        super().__init__(parent)
+        self._change = change
+        self.setObjectName("fileChangeRow")
+        # 自定义 QWidget 子类不设 WA_StyledBackground 时 QSS 背景一行都不绘制；
+        # WA_Hover 是 QSS :hover 伪状态对自定义控件生效的前提。
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setAttribute(Qt.WA_Hover, True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(8, 3, 6, 3)
+        row.setSpacing(6)
+        directory_text = str(display.parent) if display.parent != Path(".") else ""
+        self._directory = ElidedLabel(directory_text, self, elide_mode=Qt.ElideRight)
+        self._directory.setObjectName("directory")
+        self._directory.setTextFormat(Qt.PlainText)
+        self._directory.setVisible(bool(directory_text))
+        # ElidedLabel 构造时会自动挂全文 tooltip，这里统一清空：行内已有目录+文件名，
+        # 悬停弹全路径会盖住下面的行。
+        self._directory.setToolTip("")
+        self._name = ElidedLabel(path.name, self)
+        self._name.setTextFormat(Qt.PlainText)
+        self._name.setToolTip("")
+        row.addWidget(self._directory, 0)
+        row.addWidget(self._name, 1)
+        self._added = QLabel(f"+{change['additions']}", self)
+        self._added.setObjectName("added")
+        self._removed = QLabel(f"−{change['deletions']}", self)
+        self._removed.setObjectName("removed")
+        self._chevron = QLabel("›", self)
+        self._chevron.setObjectName("chevron")
+        self._chevron.setFixedWidth(12)
+        self._chevron.setAlignment(Qt.AlignCenter)
+        row.addWidget(self._added, 0)
+        row.addWidget(self._removed, 0)
+        row.addWidget(self._chevron, 0)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # 目录最多占半行：超长路径优先让文件名保留可读宽度
+        self._directory.setMaximumWidth(max(0, int(event.size().width() * 0.45)))
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self._chevron.setStyleSheet(f"color: {Colors.TEXT_ACCENT}; background: transparent;")
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self._chevron.setStyleSheet("")  # 清空内联样式，回落到面板 QSS
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(event.pos()):
+            self.activated.emit(self._change)
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self.activated.emit(self._change)
+            return
+        super().keyPressEvent(event)
+
+
 class FileChangesPanel(QFrame):
     heightChanged = pyqtSignal()
     summaryChanged = pyqtSignal()
@@ -82,6 +151,7 @@ class FileChangesPanel(QFrame):
             button.setFocusPolicy(Qt.StrongFocus)
             button.clicked.connect(callback)
             actions.addWidget(button)
+        self.diff.setToolTip("查看本回合所有文件的合并差异（点击单行可只看该文件）")
         self.review.setToolTip("使用 code-reviewer 子代理快速审查")
         self.footer.addWidget(self.actions, 0, 1, Qt.AlignRight)
         self.reviewReady.connect(self._review_ready, Qt.QueuedConnection)
@@ -96,8 +166,14 @@ class FileChangesPanel(QFrame):
             QLabel {{ color: {Colors.TEXT_PRIMARY}; background: transparent;
                       {get_font_family_css()} {font_size_css(12)}; }}
             QLabel#directory {{ color: {Colors.TEXT_SECONDARY}; {font_size_css(11)}; }}
+            QLabel#added, QLabel#removed {{ {font_size_css(11)}; }}
             QLabel#added {{ color: {self._added_color}; }}
             QLabel#removed {{ color: {self._removed_color}; }}
+            QLabel#chevron {{ color: {Colors.TEXT_MUTED}; {font_size_css(13)}; }}
+            QFrame#fileChangeRow {{ background: transparent; border: 1px solid transparent;
+                                    border-radius: {BorderRadius.SM}; }}
+            QFrame#fileChangeRow:hover {{ background: {Colors.HOVER_BG}; }}
+            QFrame#fileChangeRow:focus {{ border-color: {Colors.TEXT_ACCENT}; }}
             QToolButton, QPushButton#moreFiles {{ color: {Colors.TEXT_SECONDARY}; border: 1px solid transparent;
                 border-radius: {BorderRadius.SM}; padding: 3px 5px; background: transparent; {font_size_css(11)}; }}
             QToolButton:hover, QPushButton#moreFiles:hover {{ background: {Colors.HOVER_BG}; color: {Colors.TEXT_PRIMARY}; }}
@@ -168,27 +244,9 @@ class FileChangesPanel(QFrame):
         for index, change in enumerate(visible_rows):
             path = Path(change["path"])
             display = path.relative_to(root) if root and path.is_relative_to(root) else path
-            file_info = QWidget(self)
-            info_layout = QVBoxLayout(file_info)
-            info_layout.setContentsMargins(0, 0, 0, 0)
-            info_layout.setSpacing(1)
-            label = ElidedLabel(path.name, file_info)
-            label.setTextFormat(Qt.PlainText)
-            label.setToolTip(str(path))
-            info_layout.addWidget(label)
-            if display.parent != Path("."):
-                directory = ElidedLabel(str(display.parent), file_info)
-                directory.setObjectName("directory")
-                directory.setTextFormat(Qt.PlainText)
-                directory.setToolTip(str(path))
-                info_layout.addWidget(directory)
-            self.files.addWidget(file_info, index, 0)
-            for column, (name, value) in enumerate(
-                (("added", f"+{change['additions']}"), ("removed", f"−{change['deletions']}")), start=1
-            ):
-                stat = QLabel(value, self)
-                stat.setObjectName(name)
-                self.files.addWidget(stat, index, column, Qt.AlignRight | Qt.AlignTop)
+            row = _FileChangeRow(path, display, change, self)
+            row.activated.connect(self._open_row_diff)
+            self.files.addWidget(row, index, 0, 1, 3)
         self.more.setVisible(len(self.rows) > 3)
         self.more.setText("收起" if self.expanded else f"展开其余 {len(self.rows) - 3} 个文件")
         self._fit_actions(self.width())
@@ -203,6 +261,13 @@ class FileChangesPanel(QFrame):
 
     def _operations(self):
         return [op for row in self.rows for op in row["operations"]]
+
+    def _open_row_diff(self, change):
+        """单行点击：只渲染该文件的回合净差异。"""
+        if not self._is_current():
+            return
+        html = generate_multi_file_diff_html(change["operations"], fallback_to_disk=True)
+        show_diff_viewer(self.host, html, title=Path(change["path"]).name)
 
     def view_changes(self):
         if self._is_current():

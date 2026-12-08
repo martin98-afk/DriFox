@@ -83,7 +83,6 @@ KNOWN_GLOBAL_REPLACE_CARDS = frozenset(
         "mcp_edit",
         "diff_viewer",
         "sub_agent_session",
-        "file_undo",
         "chart_viewer",
     }
 )
@@ -95,7 +94,6 @@ GLOBAL_REPLACE_TITLES = {
     "mcp_edit": "MCP 编辑",
     "diff_viewer": "文件差异对比",
     "sub_agent_session": "子代理会话",
-    "file_undo": "文件撤销",
     "chart_viewer": "图表查看",
 }
 
