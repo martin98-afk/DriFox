@@ -18,12 +18,19 @@ def register_ui(registry):
 
     result = Path(os.environ["DRIFOX_WEBVIEW_CHECK_RESULT"])
 
+    def stage(message):
+        with result.with_suffix(".stages").open("a", encoding="utf-8") as log:
+            print(message, file=log)
+
+    stage("插件已注册")
+
     def report(text):
         pending = result.with_suffix(".tmp")
         pending.write_text(text, encoding="utf-8")
         pending.replace(result)
 
     def verify_document(value, card, view):
+        stage(f"Servo 返回正文 {value!r}")
         clip = os.environ.get("DRIFOX_WEBVIEW_CHECK_VIDEO")
         if value != ["Servo", "已渲染"] or not clip:
             report(json.dumps(value))
@@ -32,7 +39,9 @@ def register_ui(registry):
 
         card.show()
         player = view._select_view(_PLAYER)
+        stage("创建原生播放器")
         player.setUrl(QUrl("about:blank"))
+        stage("已送出原生导航")
         if player._error_label is not None:
             report(player._error_label.text())
             return
@@ -55,6 +64,7 @@ def register_ui(registry):
         deadline = time.monotonic() + 25
 
         def decoded(state):
+            stage(f"视频状态 {state!r}")
             if isinstance(state, list) and len(state) == 5:
                 ready, position, width, height, error = state
                 if error:
@@ -92,23 +102,41 @@ def register_ui(registry):
             assert (root / "app/resources/web/servo-scrollbars.js").is_file()
             assert not any(root.rglob("*Qt5WebEngineCore*"))
             assert not any(root.rglob("QtWebEngineCore.framework"))
+            stage(f"加载包内宿主 {host}")
             card = BrowserWindowCard()
             registry._package_check_card = card
             view = card._current_view()
             url = QUrl.fromLocalFile(str(result.with_suffix(".html")))
 
+            stage(f"创建浏览器 {url.toString()}")
+
             def read_page(ok):
-                if view.url() == url:
-                    if not ok:
-                        report("Servo 文档加载失败：" + (view._view._error or view._view._stderr or url.toString()))
-                        return
-                    view.page().runJavaScript(
-                        "[document.title, document.querySelector('p').textContent]",
-                        lambda value: verify_document(value, card, view),
-                    )
+                stage(f"导航结束 {ok}, {view.url().toString()}")
+                if not ok and getattr(view._view, "_error", ""):
+                    report("Servo 文档加载失败：" + view._view._error)
+                    return
+                if view.url() != url:
+                    return
+                if not ok:
+                    report("Servo 文档加载失败：" + (view._view._stderr or url.toString()))
+                    return
+                view.page().runJavaScript(
+                    "[document.title, document.querySelector('p').textContent]",
+                    lambda value: verify_document(value, card, view),
+                )
 
             view.loadFinished.connect(read_page)
             view.setUrl(url)
+
+            def inspect_host():
+                engine = view._view
+                if not result.exists() and hasattr(engine, "_process"):
+                    stage(
+                        f"Servo pid={engine._process.processId()} ready={engine._ready} "
+                        f"error={engine._error!r} stderr={engine._stderr!r}"
+                    )
+
+            QTimer.singleShot(12000, inspect_host)
         except Exception:
             report(traceback.format_exc())
 
@@ -117,7 +145,7 @@ def register_ui(registry):
 
 def check(executable, video=None):
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
-        root = Path(directory)
+        root = Path(directory).resolve()
         plugin = root / "plugins/package-check"
         (plugin / "ui").mkdir(parents=True)
         (plugin / ".drifox-plugin").mkdir()
@@ -143,8 +171,14 @@ def check(executable, video=None):
                 while not result.exists() and proc.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.1)
                 if not result.exists():
-                    tail = (root / "startup.log").read_text(encoding="utf-8", errors="replace")[-3000:]
-                    raise RuntimeError(f"打包浏览器未返回结果（exit={proc.poll()}）\n{tail}")
+                    logs = (root / "startup.log").read_text(encoding="utf-8", errors="replace").splitlines()
+                    relevant = [line for line in logs if any(
+                        word in line.lower() for word in ("package-check", "servo", "traceback", "exception")
+                    )]
+                    tail = "\n".join(relevant)[-5000:] + "\n" + "\n".join(logs[-4:])
+                    stages = result.with_suffix(".stages")
+                    progress = stages.read_text(encoding="utf-8")[-1500:] if stages.exists() else "插件未运行"
+                    raise RuntimeError(f"打包浏览器未返回结果（exit={proc.poll()}）\n{progress}\n{tail}")
                 data = result.read_text(encoding="utf-8")
                 try:
                     content = json.loads(data)
