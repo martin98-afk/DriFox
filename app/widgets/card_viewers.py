@@ -3869,10 +3869,10 @@ class CodeWebViewer(ServoView):
                     color: var(--text);
                     border-bottom-color: currentColor;
                 }}
-                #welcome-sort-recent:focus ~ .welcome-sessions-head label[for="welcome-sort-recent"],
-                #welcome-sort-top:focus ~ .welcome-sessions-head label[for="welcome-sort-top"],
-                #welcome-sessions-root .context-tag:focus,
-                .welcome-session-search:not(.pointer-focus):focus {{
+                #welcome-sort-recent:focus-visible ~ .welcome-sessions-head label[for="welcome-sort-recent"],
+                #welcome-sort-top:focus-visible ~ .welcome-sessions-head label[for="welcome-sort-top"],
+                #welcome-sessions-root .context-tag:focus-visible,
+                .welcome-session-search:not(.pointer-focus):focus-visible {{
                     outline: 2px solid var(--accent);
                     outline-offset: 1px;
                 }}
@@ -3880,12 +3880,6 @@ class CodeWebViewer(ServoView):
                 #welcome-sessions-root .welcome-hero:focus.pointer-focus {{
                     outline: none;
                 }}
-                /* QtWebEngine 5.15 / Chrome 83 不支持 :focus-visible（CSS.supports
-                   实测 False），且它出现在任何选择器列表里会让**整条规则块被丢弃**
-                   —— 曾把 hover 显隐和 :focus-visible 写在同一组，导致 hover 规则
-                   从未生效、引用按钮永远 opacity:0（黄框=原生焦点框）。
-                   统一改用 :focus + .pointer-focus（见下方 pointerdown 打标），
-                   鼠标来源的焦点由该类排除。 */
                 .welcome-session-list {{
                     display: grid;
                     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -7842,8 +7836,8 @@ class CodeWebViewer(ServoView):
                     }}
                     return null;
                 }}
-                // 鼠标点击不抢焦点：本 WebEngine（Chrome 83）不支持 :focus-visible，
-                // 统一用 :focus + .pointer-focus 排除鼠标来源。若不处理，鼠标点击
+                // 搜索框可以通过鼠标或键盘聚焦。文本输入框会匹配 :focus-visible，
+                // 用 .pointer-focus 区分鼠标来源。若不处理，鼠标点击
                 // 后会话卡/按钮会残留一圈焦点描边。键盘 Tab 聚焦路径不受影响。
                 // 图标是 SVG，命中判断走 _closestTag（SVGElement.closest 不可靠）。
                 document.addEventListener('mousedown', e => {{

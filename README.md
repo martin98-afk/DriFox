@@ -440,7 +440,7 @@ Windows 上，`bash` 可直接运行 Git 和构建程序，管道与重定向采
 | 技术 | 用途 |
 |------|------|
 | PyQt5 + PyQt-Fluent-Widgets | GUI 框架 |
-| PyQtWebEngine | HTML / Markdown / ECharts / 图片渲染 |
+| Servo 0.8 + DriFox Rust 宿主 | 聊天正文、Mermaid、ECharts、插件网页视图 |
 | ECharts 5 | 交互式图表、词云 |
 | SQLite | 持久化存储 |
 | OpenAI Python Client | LLM API 调用 |
@@ -460,8 +460,8 @@ Windows 上，`bash` 可直接运行 Git 和构建程序，管道与重定向采
 | 平台 | 状态 |
 |------|------|
 | Windows | 已支持（PyInstaller + Inno Setup 安装包）|
-| macOS (Apple Silicon / Intel) | 已支持（DMG）|
-| Linux | 已支持（AppImage）|
+| macOS (Apple Silicon) | arm64 DMG |
+| Linux (x86_64) | tar.gz，内嵌视频使用 X11 或 XWayland |
 
 ---
 
@@ -473,10 +473,11 @@ ruff check . && ruff format --check .    # 代码检查（行宽 120）
 pytest tests/ -x                         # 单元测试
 pytest tests/perf -v                     # 性能基准（默认不收集）
 pytest tests/ui -m ui                    # 全链 UI 测试（默认不收集）
-python build.py                          # 打包（Win / Linux）
+cargo build --locked --release --manifest-path native/servo-host/Cargo.toml  # 源码运行前构建网页宿主
+python build.py                          # 构建原生组件并打包当前平台
 ```
 
-Windows 安装包保留 Qt WebEngine 和 ANGLE，省去 PythonWin、Qt XML Patterns 及 KaTeX 的备用字体。离线公式从包内的 `app/resources/web/vendor/katex` 加载 WOFF2 字体。
+安装包内置 Servo 宿主，用户运行时无需安装 Rust。B 站视频标签在 Windows 使用系统 WebView2 Runtime，在 macOS 使用 WKWebView，在 Linux 使用系统 WebKitGTK 4.1、Python GI 和 GStreamer 解码器。离线公式从包内的 `app/resources/web/vendor/katex` 加载 WOFF2 字体。
 
 CI：`.github/workflows/release.yml`（tag 触发三平台构建）、`.github/workflows/marketplace.yml`（插件市场自动同步）。
 
