@@ -90,7 +90,11 @@ def check(executable):
                     tail = (root / "startup.log").read_text(encoding="utf-8", errors="replace")[-3000:]
                     raise RuntimeError(f"打包浏览器未返回结果（exit={proc.poll()}）\n{tail}")
                 data = result.read_text(encoding="utf-8")
-                if json.loads(data) != ["Servo", "已渲染"]:
+                try:
+                    content = json.loads(data)
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError(data) from exc
+                if content != ["Servo", "已渲染"]:
                     raise RuntimeError(data)
             finally:
                 if proc.poll() is None:

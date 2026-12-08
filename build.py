@@ -281,6 +281,10 @@ def build_native_webviews(root: Path):
             print("Servo 宿主启用系统 GStreamer 媒体后端", flush=True)
         else:
             print("未检测到 GStreamer 开发库，Servo 宿主使用无视频解码的构建", flush=True)
+    if sys.platform == "linux":
+        # 只剥离发行宿主的符号表，保留开发构建的符号和 Cargo 依赖缓存。
+        cargo_args[1] = "rustc"
+        cargo_args.extend(["--bin", "drifox-servo-host", "--", "-C", "strip=symbols"])
     artifacts = subprocess.run(
         cargo_args,
         check=True, stdout=subprocess.PIPE, encoding="utf-8", env=build_env,

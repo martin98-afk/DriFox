@@ -5617,10 +5617,7 @@ class CodeWebViewer(ServoView):
                     }};
                 }}
 
-                // ===== Mermaid 渲染（Chromium 83 兼容：polyfill + mermaid 10.9.1 懒加载） =====
-                // Qt 5.15.2 的 WebEngine 是 Chromium 83，缺 structuredClone / Object.hasOwn /
-                // replaceAll / Array.prototype.at；mermaid 10 在模块顶层就会用到，缺一个即
-                // 整体 undefined。故必须先加载 polyfill，再加载 mermaid。见 docs/mermaid-chromium83.md。
+                // Mermaid 首次使用时只加载当前引擎缺失的 API。
                 var _MMD_POLYFILL = '{_mmd_polyfill_url}';
                 var _MMD_LIB = '{_mmd_lib_url}';
 
@@ -5691,7 +5688,9 @@ class CodeWebViewer(ServoView):
                         var q = window._mmdQueue || []; window._mmdQueue = [];
                         for (var qi = 0; qi < q.length; qi++) {{ q[qi](); }}
                     }}
-                    _mmdLoadScript(_MMD_POLYFILL, function () {{
+                    const hasNativeApis = typeof structuredClone === "function" && typeof Object.hasOwn === "function"
+                        && typeof String.prototype.replaceAll === "function" && typeof Array.prototype.at === "function";
+                    _mmdLoadScript(hasNativeApis ? "" : _MMD_POLYFILL, function () {{
                         const loadMermaid = () => _mmdLoadScript(_MMD_LIB, function () {{ window._mmdApplyTheme(); settle(); }}, settle);
                         if (_MMD_POLYFILL && !document.createElementNS('http://www.w3.org/2000/svg','text').getBBox)
                             _mmdLoadScript(new URL('mermaid-svg-metrics.js', _MMD_POLYFILL).href, loadMermaid, settle);
