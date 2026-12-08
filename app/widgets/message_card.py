@@ -3602,7 +3602,8 @@ class MessageCard(SimpleCardWidget):
 
     def _land_collapsed_report(self):
         """异常塌缩复核到期：两阶段确认后才按真实变短落地。"""
-        target = self.__dict__.pop("_collapsed_report_height", None)
+        target = self._collapsed_report_height
+        self._collapsed_report_height = None
         if target is None:
             return
         # 非流式来源的复核遇到卡片重新进入流式：旧读数已被新内容取代。

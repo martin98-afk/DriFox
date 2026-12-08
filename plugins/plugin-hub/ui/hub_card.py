@@ -79,21 +79,22 @@ class PluginHubCard(QWidget):
     def _close_self(self) -> None:
         """收起本卡
 
-        主路径走 ``closed`` 信号（宿主首建时已接 ``CardManager.hide_card``）；
-        信号无人接线时（热重载时序、测试宿主）用 ``ui.card.hide`` 兜底，
-        避免「点完没反应」——两条路径对已隐藏卡都幂等。
+        主路径走 ``closed`` 信号（宿主首建时已接 ``CardManager.hide_card``，
+        窗口作用域 GLOBAL_WINDOW_ID 正确）；信号无人接线时（热重载时序、
+        测试宿主）退到注册表公开面 ``hide_floating_card_globally``。
+
+        不用 ``ui.card.hide``：它的 host 解析成当前对话窗口，而本卡注册在
+        GLOBAL_WINDOW_ID 下，``hide_card`` 会因找不到 card_id 而静默返回。
         """
         if self.receivers(self.closed) > 0:
             self.closed.emit()
             return
-        hide = caps_for("ui.card.hide", plugin=_PLUGIN, surface="ui")
-        if callable(hide):
-            try:
-                hide(_CARD_ID)
-                return
-            except Exception as e:  # noqa: BLE001
-                logger.debug(f"[plugin-hub] ui.card.hide 兜底失败: {e}")
-        self.closed.emit()
+        try:
+            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+            UIPluginRegistry.get_instance().hide_floating_card_globally(_CARD_ID)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[plugin-hub] 隐藏自身失败: {e}")
 
     # ── 能力面 ──
     def _entries_api(self):

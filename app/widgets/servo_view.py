@@ -2,6 +2,7 @@
 
 import atexit
 from collections.abc import Callable
+from functools import cache
 import mmap
 import secrets
 import json
@@ -20,6 +21,11 @@ from PyQt5.QtGui import QImage, QPainter
 from PyQt5.QtWidgets import QWidget
 
 from app.utils.app_paths import get_app_data_dir
+
+
+@cache
+def _scrollbar_script():
+    return (Path(__file__).resolve().parents[1] / "resources/web/servo-scrollbars.js").read_text(encoding="utf-8")
 
 
 # Servo 的光标枚举由原生宿主通过 JSON 传回。Qt 5 没有单独的缩放光标。
@@ -408,6 +414,7 @@ class ServoView(QWidget):
                 ):
                     if event["ok"]:
                         self._commit_url(event["url"])
+                        self.runJavaScript(_scrollbar_script())
                     self.loadFinished.emit(event["ok"])
             case "frame":
                 width, height = event["width"], event["height"]

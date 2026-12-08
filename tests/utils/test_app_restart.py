@@ -12,7 +12,8 @@ import sys
 
 import pytest
 
-from app.utils.app_restart import RENDER_ENV_KEYS, build_restart_command
+from app.utils import render_env
+from app.utils.app_restart import build_restart_command
 
 
 def test_source_run_command_keeps_entry_script(monkeypatch):
@@ -46,18 +47,19 @@ def test_frozen_run_uses_executable_only(monkeypatch):
     assert argv == [sys.executable, "--x"]
 
 
-def test_render_env_keys_are_stripped_from_child_env(monkeypatch):
-    """子进程环境去掉全部渲染键，且不污染当前进程环境"""
-    for key in RENDER_ENV_KEYS:
-        monkeypatch.setenv(key, "stale")
-    monkeypatch.setenv("KEEP_ME", "1")
-    monkeypatch.setattr(sys, "argv", ["main.py"])
+def test_restart_preserves_external_render_overrides(monkeypatch, tmp_path):
+    monkeypatch.setattr(render_env.sys, "platform", "win32")
+    monkeypatch.setattr(render_env, "_generated_env", {})
+    monkeypatch.delenv("QT_OPENGL", raising=False)
+    monkeypatch.setenv("QT_ANGLE_PLATFORM", "d3d11")
+    monkeypatch.setenv("QTWEBENGINE_CHROMIUM_FLAGS", "--external")
+    render_env.apply_render_env(tmp_path / "missing.config")
 
     _, _, env = build_restart_command()
-    for key in RENDER_ENV_KEYS:
-        assert key not in env
-    assert env["KEEP_ME"] == "1"
-    assert os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] == "stale"
+    assert "QT_OPENGL" not in env
+    assert os.environ["QT_OPENGL"] == "angle"
+    assert env["QT_ANGLE_PLATFORM"] == "d3d11"
+    assert env["QTWEBENGINE_CHROMIUM_FLAGS"] == "--external"
 
 
 def test_extra_args_appended_without_duplication(monkeypatch):

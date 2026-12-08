@@ -1124,28 +1124,14 @@ class Settings(QConfig):
     # ：_DEFAULT_PANEL_WIDTH = 187（content 宽）
     window_always_on_top = ConfigItem("UI", "WindowAlwaysOnTop", False, BoolValidator())
 
-    # ========== 渲染与性能（Webview）==========
-    # 说明：本组配置在 main.py 启动最早期由 app/utils/render_env.py 裸 JSON
-    # 读取并换算为环境变量，QtWebEngine 初始化后修改无效 —— **所有项均重启生效**。
-    # 默认值 = 历史 main.py 硬编码行为；"auto" 档沿用旧检测链
-    # （DRIFOX_SOFTWARE_RENDER / DRIFOX_ENABLE_WEBGL 环境变量 → ~/.drifox 标记文件）。
-    # 渲染后端（**已移除 auto 档** —— 它不检测机器，只是读 ~/.drifox/software_render
-    # 标记文件，名不副实）。默认 = software（WARP，CPU 光栅，不碰显卡驱动）：
-    # 出厂即最稳路径，硬件档由用户显式选择。
-    # vulkan / d3d9 / swiftshader 是三个排障档（见 render_env._ANGLE_PLATFORM 注释）：
-    # 仅「显卡驱动有问题」时试 —— 驱动支持不全可能黑屏（vulkan / d3d9）；
-    # swiftshader = Qt 走 WARP + Chromium 走自带 CPU 光栅的双保险。
-    # 兼容：历史配置里残留的 "auto"、手改的非法值一律按出厂默认 software 处理
-    # （render_env 裸读原始值，旧检测链已删除）。
-    # hardware 档默认附加 --disable-gpu-compositing（GPU 光栅 + CPU 合成，规避
-    # 双合成器纹理交换闪烁，2026-09-11），ExtraChromiumFlags 可覆盖。
+    # Qt 桌面图形后端。历史 SwiftShader 档在 Qt 侧使用默认的 WARP。
     render_backend = OptionsConfigItem(
         "Render",
         "RenderBackend",
         "software",
-        OptionsValidator(["software", "hardware", "software_gl", "vulkan", "d3d9", "swiftshader"]),
+        OptionsValidator(["software", "hardware", "software_gl", "vulkan", "d3d9"]),
     )
-    # WebGL 解禁（3D 图形需要）：auto / on / off
+    # 兼容旧配置的序列化，以下 Chromium 选项不参与启动。
     render_webgl = OptionsConfigItem(
         "Render",
         "WebglEnabled",
@@ -1170,8 +1156,7 @@ class Settings(QConfig):
     # 追加 --disable-renderer-backgrounding + --disable-backgrounding-occluded-windows。
     # 长对话里离屏卡片被降优先级导致的流式卡顿可开，代价是离屏卡片回收变慢。
     render_disable_background_throttling = ConfigItem("Render", "DisableBackgroundThrottling", False, BoolValidator())
-    # 共享 GL 上下文（Qt.AA_ShareOpenGLContexts）：默认开，省约 12.7% per-view 常驻
-    # 内存；代价是全部消息卡共用一个 GL 上下文。多卡/图表闪烁排查时可关掉验证。
+    # Qt 桌面界面的上下文共享开关。
     render_share_gl_contexts = ConfigItem("Render", "ShareGLContexts", True, BoolValidator())
     # 禁用的 Chromium feature 列表（翻译/媒体路由/优化提示/窗口遮挡计算）
     render_disabled_features = ConfigItem(

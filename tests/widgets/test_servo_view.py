@@ -8,8 +8,8 @@ import struct
 import sys
 import threading
 
-from PyQt5.QtCore import QCoreApplication, QEvent, QPointF, QProcess, Qt, QTimer, QUrl
-from PyQt5.QtGui import QColor, QImage, QMouseEvent
+from PyQt5.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QProcess, Qt, QTimer, QUrl
+from PyQt5.QtGui import QColor, QImage, QMouseEvent, QWheelEvent
 import pytest
 
 from app.widgets.servo_view import ServoView, servo_host_path
@@ -153,7 +153,8 @@ def test_remote_redirect_does_not_forward_console_to_host(qtbot):
             self.send_response(200)
             self.send_header("Content-Type", "text/html;charset=utf-8")
             self.end_headers()
-            self.wfile.write(b"<title>remote page</title><script>console.log('host-action')</script>")
+            self.wfile.write(b"<!doctype html><title>remote page</title><body style='height:1800px'>"
+                             b"<script>console.log('host-action')</script></body>")
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     worker = threading.Thread(target=server.serve_forever)
@@ -161,6 +162,8 @@ def test_remote_redirect_does_not_forward_console_to_host(qtbot):
     try:
         view = ServoView(remote=True)
         qtbot.addWidget(view)
+        view.resize(320, 180)
+        view.show()
         messages = []
         view.consoleMessage.connect(messages.append)
         with qtbot.waitSignal(view.loadFinished, timeout=30000) as loaded:
@@ -170,6 +173,13 @@ def test_remote_redirect_does_not_forward_console_to_host(qtbot):
         view.runJavaScript("[location.pathname, document.title]", result.append)
         qtbot.waitUntil(lambda: bool(result), timeout=5000)
         assert result == [["/document", "remote page"]]
+        def has_thumb():
+            ratio = view.devicePixelRatioF()
+            return not view._image.isNull() and view._image.pixelColor(round(314*ratio), round(10*ratio)).name() == "#777f8b"
+
+        qtbot.waitUntil(has_thumb)
+        view.runJavaScript("window.scrollTo(0, 1200)")
+        qtbot.waitUntil(lambda: not has_thumb())
         assert messages == []
     finally:
         server.shutdown()
@@ -226,3 +236,61 @@ def test_chinese_fallback_renders_distinct_glyphs(qtbot):
         return True
 
     qtbot.waitUntil(all_glyphs_are_distinct, timeout=5000)
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+@pytest.mark.parametrize("nested", [False, True])
+def test_scrollbar_draws_and_drags(qtbot, qapp, nested):
+    view = ServoView()
+    qtbot.addWidget(view)
+    view.resize(320, 180)
+    view.show()
+    style = "width:200px;height:120px;overflow:auto" if nested else ""
+    with qtbot.waitSignal(view.loadFinished, timeout=15000):
+        view.setHtml(f'<!doctype html><body style="margin:0;background:white"><section style="{style}">'
+                     '<div style="height:1200px;width:700px;background:#fff"></div></section></body>')
+    x, y = (194, 12) if nested else (314, 12)
+
+    def move(x, y, buttons):
+        qapp.sendEvent(view, QMouseEvent(QEvent.MouseMove, QPointF(x, y), Qt.NoButton, buttons, Qt.NoModifier))
+
+    def color_at(x, y):
+        ratio = view.devicePixelRatioF()
+        return not view._image.isNull() and view._image.pixelColor(round(x*ratio), round(y*ratio)).name() == "#777f8b"
+
+    move(x - 20, y, Qt.NoButton)
+    qtbot.waitUntil(lambda: color_at(x, y), timeout=7000)
+    qtbot.mousePress(view, Qt.LeftButton, pos=QPoint(x, y))
+    move(x, y + 60, Qt.LeftButton)
+    qtbot.mouseRelease(view, Qt.LeftButton, pos=QPoint(x, y + 60))
+    target = "document.querySelector('section')" if nested else "document.scrollingElement"
+    qtbot.waitUntil(lambda: color_at(x, y + 60))
+    result = []
+    view.runJavaScript(f"{target}.scrollTop", result.append)
+    qtbot.waitUntil(lambda: bool(result))
+    assert result[0] > 200
+    assert not color_at(x, y)
+
+    x, y = (12, 114) if nested else (12, 174)
+    qtbot.waitUntil(lambda: color_at(x, y))
+    qtbot.mousePress(view, Qt.LeftButton, pos=QPoint(x, y))
+    move(x + 65, y, Qt.LeftButton)
+    qtbot.mouseRelease(view, Qt.LeftButton, pos=QPoint(x + 65, y))
+    qtbot.waitUntil(lambda: color_at(x + 65, y) and not color_at(x, y))
+    result.clear()
+    view.runJavaScript(f"{target}.scrollLeft", result.append)
+    qtbot.waitUntil(lambda: bool(result))
+    assert result[0] > 100
+
+    view.runJavaScript(f"{target}.scrollTop = 0")
+    x, y = (194, 12) if nested else (314, 12)
+    qtbot.waitUntil(lambda: color_at(x, y))
+    point = QPointF(80, 58)
+    move(point.x(), point.y(), Qt.NoButton)
+    for _ in range(4):
+        qapp.sendEvent(view, QWheelEvent(point, point, QPoint(), QPoint(0, -120),
+                                         Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False))
+    qtbot.waitUntil(lambda: not color_at(x, y))
+    result.clear()
+    view.runJavaScript(f"{target}.scrollTop", result.append)
+    qtbot.waitUntil(lambda: bool(result))
+    assert result[0] > 0

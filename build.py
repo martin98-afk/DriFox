@@ -241,6 +241,7 @@ def hidden_imports():
 
 vendor_dir = "app/resources/web/vendor"
 bundle_data = [
+    ("app/resources/web/servo-scrollbars.js", "app/resources/web"),
     ("plugins", "plugins"),
     *((f"{vendor_dir}/{name}", vendor_dir) for name in (
         "chromium83-polyfill.js", "mermaid-svg-metrics.js", "mermaid.min.js", "echarts.min.js", "echarts-wordcloud.min.js",
