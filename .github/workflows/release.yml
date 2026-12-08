@@ -199,7 +199,7 @@ jobs:
           $base = "Drifox-Windows-Setup-$tag$fileSuffix"
           $installer = "dist/output/$base.exe"
           $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()
-          Set-Content -Path "dist/output/SHA256SUMS" -Value "$hash  $base.exe"
+          Set-Content -NoNewline -Encoding utf8NoBOM -Path "dist/output/SHA256SUMS" -Value "$hash  $base.exe`n"
           Write-Host "✅ SHA256: $hash"
 
       - name: Upload artifact (Windows)
@@ -454,8 +454,7 @@ jobs:
   # Job 4: 发布 GitHub Release（仅 push tag 时触发）
   # ════════════════════════════════════════════════
   release:
-    name: Publish GitHub Release
-    if: github.event_name == 'push'
+    name: Verify release assets and publish tagged builds
     needs: [build-windows, build-macos, build-linux]
     runs-on: ubuntu-latest
     permissions:
@@ -494,7 +493,7 @@ jobs:
           import os, re, sys
           with open('CHANGELOG.md') as f:
               content = f.read()
-          tag = os.environ['GITHUB_REF_NAME']
+          tag = os.environ['RELEASE_TAG']
           # Extract the version entry matching current tag (## [vX.Y.Z] ...)
           tag_escaped = re.escape(tag)
           match = re.search(rf'## \[{tag_escaped}\].*?(?=\n## |\Z)', content, re.DOTALL)
@@ -532,6 +531,7 @@ jobs:
           tail -n 14 release_body.txt
 
       - name: Create / Update Release
+        if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
@@ -571,6 +571,7 @@ jobs:
       # 这里不依赖 action 的内部回退，直接比对远端正文与本地 release_body.txt，
       # 不一致就覆盖，把「静默沿用旧正文」变成可观测、可自愈的动作。
       - name: Ensure release body matches changelog
+        if: github.event_name == 'push'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
