@@ -187,6 +187,60 @@ def test_required_field_save_updates_hint_and_pending_results(env, qapp):
     assert page._detail._form._rows["api_key"].text() == "test-value"
 
 
+def test_schema_change_refreshes_without_force(env, qapp):
+    """热重载改了 config_schema 字段：非 force reload 也必须重建详情表单
+
+    回归背景（2026-12-08）：签名只含 (name, enabled, state, 组件数, uses_model)，
+    热重载只加配置字段时签名不变 → 打开设置走非 force reload 被判定「无变化」
+    → 详情页停在旧表单。
+    """
+    page = page_mod.PluginSettingsPage()
+    page.reload(force=True)
+    _pump(qapp)
+    assert page._current == "voice-reply"
+    assert "engine" in page._detail._form._rows
+    PluginConfigRegistry.get_instance().register(
+        parse_config_schema(
+            "voice-reply",
+            {
+                "title": "语音播报配置",
+                "fields": [
+                    {"key": "api_key", "label": "在线 Key", "type": "password", "required": True},
+                    {"key": "engine", "label": "引擎", "type": "text", "default": "edge"},
+                    {"key": "speed", "label": "语速", "type": "number", "default": 1},
+                ],
+            },
+        )
+    )
+    page.reload(force=False)
+    _pump(qapp)
+    assert "speed" in page._detail._form._rows
+
+
+def test_custom_card_class_change_refreshes_without_force(env, qapp, fresh_ui_registry):
+    """热重载换了自定义设置卡类：非 force reload 也要重建详情页（旧类实例不残留）"""
+
+    class _CardV1(QWidget):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+
+    class _CardV2(QWidget):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+
+    fresh_ui_registry.register_settings_card("browser", "browser-config", "浏览器自定义配置", _CardV1)
+    page = page_mod.PluginSettingsPage()
+    page.reload(force=True)
+    _pump(qapp)
+    page._select("browser", force=True)
+    _pump(qapp)
+    assert page._detail._pages["config"].widget().findChild(_CardV1) is not None
+    fresh_ui_registry.register_settings_card("browser", "browser-config", "浏览器自定义配置", _CardV2)
+    page.reload(force=False)
+    _pump(qapp)
+    assert page._detail._pages["config"].widget().findChild(_CardV2) is not None
+
+
 def test_plugin_panes_fill_settings_and_scroll_independently(env, qapp, qtbot, monkeypatch):
     from PyQt5.QtCore import QPoint, QPointF, Qt
     from PyQt5.QtGui import QWheelEvent

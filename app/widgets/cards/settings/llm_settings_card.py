@@ -501,6 +501,10 @@ class LLMSettingsCard(SystemCardFrame):
     _plugin_cards_sig: tuple | None = None
     # 同上：__new__ 桩（测试 fixture）不走 __init__，读该实例属性需类级默认兜底
     _plugin_cards_built: bool = False
+    # 热重载事件在面板不可见时不能丢：热重载可能只改了插件设置卡实现或
+    # config_schema，清单签名不变，下次打开设置的非 force reload 会判定
+    # 「无变化」跳过重建。置脏后由 rebuild_plugin_cards 消费为强制重建。
+    _plugin_refresh_pending: bool = False
     # 懒构造分页 → 构造方法：首开不同步构建（~340ms 主体），见 _setup_content 注释
     _LAZY_PAGE_BUILDERS = {
         "common": "_build_common_page",
@@ -547,6 +551,8 @@ class LLMSettingsCard(SystemCardFrame):
         self._plugin_cards_sig = None
         # 插件设置分区是否已真正实例化（未实例化时只同步导航显隐，不构造 widget）
         self._plugin_cards_built = False
+        # 不可见期收到的热重载事件（见 _on_plugin_changed / rebuild_plugin_cards）
+        self._plugin_refresh_pending = False
         # 插件注册的独立设置大 tab：当前挂载清单与已实例化页面（懒构造，见
         # _sync_plugin_tabs / _build_plugin_tab_page）
         self._plugin_tab_infos: dict = {}
@@ -1099,6 +1105,13 @@ class LLMSettingsCard(SystemCardFrame):
         首次构建延迟到「插件设置页首次进入」：读清单 + 60+ 行挂载是一笔一次性
         开销，不该在打开设置的那一帧同步付。
         """
+        # 不可见期的热重载事件在这里兑现：清单签名只覆盖骨架，插件设置卡实现
+        # 与 config_schema 字段的变化不在签名里，非 force 会漏刷（2026-12-08）。
+        # 页面从未建过时无需强制：首次进页走 _ensure_page_ready 的 force 路径。
+        if getattr(self, "_plugin_refresh_pending", False):
+            if self._plugin_cards_built:
+                force = True
+            self._plugin_refresh_pending = False
         self._sync_plugin_tabs()
         if not force and not self._plugin_cards_built:
             # 未进过插件页：容器与列表都还不该建（toggle_settings 每次打开都会走到这里）
@@ -1326,8 +1339,13 @@ class LLMSettingsCard(SystemCardFrame):
             logger.warning(f"[LLMSettingsCard] 订阅插件热重载广播失败: {e}")
 
     def _on_plugin_changed(self, payload: dict):
-        """插件变更广播回调（去重后统一刷新）"""
+        """插件变更广播回调（去重后统一刷新）
+        面板不可见时不能直接丢弃：热重载可能只改了设置卡实现或 config_schema，
+        清单签名不变，下次打开设置的非 force reload 会判定「无变化」跳过重建。
+        置脏标记，由 rebuild_plugin_cards 消费为强制重建。
+        """
         if not self.isVisible():
+            self._plugin_refresh_pending = True
             return
         self._hot_reload_timer.start()
 
@@ -1344,6 +1362,8 @@ class LLMSettingsCard(SystemCardFrame):
 
     def _refresh_after_hot_reload(self):
         if not self.isVisible():
+            # 去抖窗口内面板被关掉：事件同样不能丢，转成下次打开时的强制重建
+            self._plugin_refresh_pending = True
             return
         try:
             # force=True：热重载后插件设置卡必须重建，避免卡片实例仍持有旧类；
@@ -1357,6 +1377,7 @@ class LLMSettingsCard(SystemCardFrame):
                 if card is not None:
                     card.refresh_components(force=True)
             logger.info("[LLMSettingsCard] 插件热重载后已刷新设置面板")
+            self._plugin_refresh_pending = False
         except Exception as e:
             logger.warning(f"[LLMSettingsCard] 热重载后刷新设置面板失败: {e}")
 
