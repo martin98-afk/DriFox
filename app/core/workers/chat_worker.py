@@ -4513,10 +4513,17 @@ class OpenAIChatWorker(QThread):
                 is_conn_error = isinstance(e, _OE["api_connection"])
                 # 通用 5xx：服务端临时故障（如 MiniMax 的 999/1000、OpenAI 500）应重试
                 is_internal_server_error = isinstance(e, _OE["internal_server"])
+                # 流内瞬态错误：transport/sink 插件在 StreamInterruptedError 上声明
+                # retryable（HTTP 200 + SSE error 事件，SDK 不抛 APIError，如网关的
+                # upstream_error / server_error）。截断/过滤/空响应默认 False。
+                is_stream_transient = isinstance(e, StreamInterruptedError) and bool(
+                    getattr(e, "retryable", False)
+                )
 
                 should_retry = (
                     is_rate_limit
                     or is_server_overload
+                    or is_stream_transient
                     or is_conn_error
                     or is_retryable_network
                     or is_retryable_timeout
@@ -4552,6 +4559,8 @@ class OpenAIChatWorker(QThread):
                     if is_rate_limit:
                         retry_reason = "RateLimit"
                     elif is_server_overload:
+                        retry_reason = "ServerOverload"
+                    elif is_stream_transient:
                         retry_reason = "ServerOverload"
                     elif is_internal_server_error:
                         retry_reason = "InternalServerError"

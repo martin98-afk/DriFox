@@ -43,10 +43,19 @@ class StreamInterruptedError(RuntimeError):
     - 收到 chunk 但无任何输出内容（无 content/reasoning/tool_calls）
     抛出后由 _handle_error 给出明确提示，避免静默当正常完成。
 
+    retryable 由抛出方（transport/sink 插件）声明：该错误是否为服务端瞬态故障，
+    值得 worker 按网络类错误退避重试。默认 False——截断/过滤/空响应等语义上
+    重试无意义的错误不重试；HTTP 200 + 流内 error 事件（如网关的
+    ``upstream_error``/``server_error``）属瞬态，抛出方应置 True。
+
     契约归属：截断/过滤/空响应是 sink.consume 的异常语义（见 StreamEventSink），
     异常类型必须在契约层定义——原置于 chat_worker 迫使 sink 插件 import 5000 行
     worker 模块链（lazy import 只掩盖循环，不消除耦合）。
     """
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
 
 
 @dataclass
