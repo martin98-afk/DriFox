@@ -53,8 +53,12 @@ pub use hardware_buffer as default;
 pub use unix as default;
 #[cfg(wayland_default)]
 pub use wayland as default;
-#[cfg(all(windows_platform, not(angle_default)))]
+#[cfg(all(windows_platform, not(feature = "sm-angle")))]
 pub use wgl as default;
+#[cfg(all(windows_platform, feature = "sm-angle", not(angle_default)))]
+mod windows;
+#[cfg(all(windows_platform, feature = "sm-angle", not(angle_default)))]
+pub use windows::backend as default;
 
 pub use crate::context::{ContextAttributeFlags, ContextAttributes, ContextID};
 pub use crate::error::{Error, WindowingApiError};

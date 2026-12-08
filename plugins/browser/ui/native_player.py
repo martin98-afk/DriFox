@@ -84,6 +84,9 @@ class NativePlayerView(QWidget):
         self._zoom = 1.0
         self._next_id = 0
         self._callbacks = {}
+        # WKWebView 首次提交文档前，wry 仅缓存脚本文本，会丢掉结果回调。
+        self._first_document_ready = sys.platform != "darwin"
+        self._waiting_scripts = []
         self._error_label = None
         self.setFocusPolicy(Qt.StrongFocus)
         if sys.platform == "win32":
@@ -116,6 +119,7 @@ class NativePlayerView(QWidget):
         return _Controller()
 
     def setUrl(self, url):
+        self._cancel_waiting_scripts()
         self._address = QUrl(url)
         try:
             if not self._controller.ptr:
@@ -135,7 +139,14 @@ class NativePlayerView(QWidget):
         except (OSError, RuntimeError) as exc:
             self._show_error(str(exc))
 
+    def _cancel_waiting_scripts(self):
+        waiting, self._waiting_scripts = self._waiting_scripts, []
+        for _, callback in waiting:
+            if callback is not None:
+                callback(None)
+
     def _show_error(self, message):
+        self._cancel_waiting_scripts()
         if self._error_label is None:
             self._error_label = QLabel(self)
             self._error_label.setWordWrap(True)
@@ -152,6 +163,11 @@ class NativePlayerView(QWidget):
         for item in self._controller.events():
             event = item["event"]
             if event in ("started", "loaded"):
+                if not self._first_document_ready:
+                    self._first_document_ready = True
+                    waiting, self._waiting_scripts = self._waiting_scripts, []
+                    for source, callback in waiting:
+                        self.runJavaScript(source, callback)
                 url = QUrl(item["url"])
                 if url.scheme() not in ("https", "http"):
                     continue
@@ -199,6 +215,9 @@ class NativePlayerView(QWidget):
         self._controller.command("focus")
 
     def runJavaScript(self, source, callback=None):
+        if self._controller.ptr and not self._first_document_ready:
+            self._waiting_scripts.append((source, callback))
+            return
         request_id = 0
         if callback is not None:
             self._next_id += 1

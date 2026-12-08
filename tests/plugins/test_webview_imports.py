@@ -218,3 +218,36 @@ def test_remote_servo_uses_explicit_connect_proxy(qtbot, monkeypatch):
         proxy.shutdown()
         proxy.server_close()
         thread.join()
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_local_webchannel_handshake_and_detach(qtbot, tmp_path):
+    from PyQt5.QtCore import QObject, pyqtSlot
+    from PyQt5.QtWebChannel import QWebChannel
+
+    class Bridge(QObject):
+        @pyqtSlot(str, result=str)
+        def echo(self, value):
+            return value
+
+    view = WebView()
+    qtbot.addWidget(view)
+    page = view.page()
+    channel = QWebChannel(page)
+    bridge = Bridge(channel)
+    channel.registerObject("test", bridge)
+    page.setWebChannel(channel)
+    assert page.webChannel() is channel
+    for title in ("首次加载", "切换文档"):
+        html = (
+            '<script src="qrc:///qtwebchannel/qwebchannel.js"></script>'
+            '<script>new QWebChannel(qt.webChannelTransport, ch => '
+            f'ch.objects.test.echo("{title}", value => document.title = value))</script>'
+        )
+        view.setHtml(html)
+        qtbot.waitUntil(lambda: view.title() == title, timeout=15000)
+    outside = tmp_path / "outside.html"
+    write_text_keep_eol(outside, "<script>document.title = typeof window.qt</script>")
+    view.load(QUrl.fromLocalFile(str(outside)))
+    qtbot.waitUntil(lambda: view.title() == "undefined", timeout=15000)
+    page.setWebChannel(None)
+    assert page.webChannel() is None

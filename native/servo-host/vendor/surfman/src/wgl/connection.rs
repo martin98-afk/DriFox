@@ -29,6 +29,17 @@ impl Connection {
     /// Connects to the default display.
     #[inline]
     pub fn new() -> Result<Connection, Error> {
+        #[cfg(feature = "sm-angle")]
+        {
+            use super::context::WGL_EXTENSION_FUNCTIONS as extensions;
+            if std::env::var("DRIFOX_SERVO_GRAPHICS").as_deref() == Ok("warp")
+                || extensions.dx_interop_functions.is_none()
+                || extensions.pixel_format_functions.is_none()
+                || extensions.CreateContextAttribsARB.is_none()
+            {
+                return Err(Error::RequiredExtensionUnavailable);
+            }
+        }
         Ok(Connection)
     }
 

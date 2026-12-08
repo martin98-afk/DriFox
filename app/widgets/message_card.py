@@ -7154,27 +7154,9 @@ def _render_sessions_body(
     hero 会话从两个列表剔除，避免同一会话首屏出现两次。
     """
 
-    def _icon(paths: str, cls: str) -> str:
-        return (
-            f'<svg class="{cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
-            'stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" '
-            f'aria-hidden="true">{paths}</svg>'
-        )
-
-    # lucide 风格线性图标（历史 / 文件夹 / chevron），随 currentColor 走主题色
-    history_glyph = _icon(
-        '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>'
-        '<path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>',
-        "welcome-session-glyph",
-    )
-    folder_glyph = _icon(
-        '<path d="M4 7a2 2 0 0 1 2-2h3l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/>',
-        "welcome-hero-meta-glyph",
-    )
-    message_glyph = _icon(
-        '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
-        "welcome-hero-meta-glyph",
-    )
+    history_glyph = '<span class="welcome-session-glyph" aria-hidden="true"></span>'
+    folder_glyph = '<span class="welcome-hero-meta-glyph welcome-folder" aria-hidden="true"></span>'
+    message_glyph = '<span class="welcome-hero-meta-glyph welcome-message" aria-hidden="true"></span>'
 
     def _render_quote_button(s: dict, class_name: str = "welcome-session-quote") -> str:
         title = str(s.get("title") or "未命名会话")
@@ -7271,7 +7253,7 @@ def _render_sessions_body(
         )
         recent_rows = "".join(_render_item(s) for s in recent_items) or empty_hint
         top_rows = "".join(_render_item(s) for s in top_items) or empty_hint
-        panel_icon = _icon('<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/>', "welcome-panel-icon")
+        panel_icon = '<span class="welcome-panel-icon" aria-hidden="true"></span>'
         # 默认态不设分区标题：整个区块只留「展开历史会话」动作按钮；
         # 搜索态才补「搜索结果」，否则过滤后看不出当前处于搜索。
         section_title = (

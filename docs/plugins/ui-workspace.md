@@ -278,7 +278,7 @@ registry.register_card_inline_panel("my-plugin", "my-report", ReportPanel, title
 
 ### Servo 聊天卡片和图表查看页
 
-聊天正文、工具参数与差异预览、图表查看卡片及其弹窗使用 DriFox 的 Rust 宿主嵌入 Servo 0.8。源码开发时，在项目根目录运行 `cargo build --locked --release --manifest-path native/servo-host/Cargo.toml`。需要 Rust、C/C++ 工具链、CMake、Ninja 和 Python。使用自定义 Cargo 输出目录时，`DRIFOX_SERVO_HOST` 可指定可执行文件的绝对路径。PyInstaller 发行配置在打包时构建对应平台的宿主并收集到 `native/bin`。
+聊天正文、工具参数与差异预览、图表查看卡片及其弹窗使用 DriFox 的 Rust 宿主嵌入 Servo 0.8。源码开发时，在项目根目录运行 `cargo build --locked --release --manifest-path native/servo-host/Cargo.toml`。需要 Rust、C/C++ 工具链、CMake、Ninja 和 Python。使用自定义 Cargo 输出目录时，`DRIFOX_SERVO_HOST` 可指定可执行文件的绝对路径。PyInstaller 发行配置在打包时构建对应平台的宿主并收集到 `native/bin`。Windows 优先使用驱动提供的 WGL/DX 互操作，缺少扩展时通过已有的 ANGLE 库和系统 WARP 渲染。设置 `DRIFOX_SERVO_GRAPHICS=warp` 可以验证软件渲染路径。
 
 Windows 宿主使用 GUI 子系统，内置 Surfman 0.14.0 回移了上游 #427 的隐藏 WGL 初始化窗口修复。Windows 帧使用分页文件共享内存传给 Qt，宿主收到绘制回执后复用该内存。隐藏卡片暂停画面回读。整张消息的 PNG 导出分段等待 Servo 合成完毕后再截图。每个视图在系统已知文件夹 LocalAppDataLow 下创建独立的临时存储，视图销毁时回收。中文字体回退采用 DirectWrite 返回的已安装字体本地化名称。
 
@@ -305,6 +305,8 @@ Servo 的普通网页在内容溢出时显示可拖动的横向或纵向滑块�
 ### 插件 WebView
 
 新插件可通过 `from app.plugins.sdk import WebView` 创建 Servo 视图。支持 `setHtml(html, baseUrl)`、`load(QUrl)`、`setUrl(QUrl)`、`url()`、`title()`、`reload()`、`urlChanged(QUrl)`、`titleChanged(str)`、`loadStarted()`、`loadFinished(bool)` 和 `page().runJavaScript / toHtml / toPlainText`。本地生成文档与 HTTP(S) 页面使用不同进程。HTML 的 baseUrl 用于解析相对地址，文档自身的安全源仍是临时文件。对于多文件页面，可直接加载 HTML 文件，或把以斜杠结尾的素材目录 URL 传给 `setHtml`。CSS、普通脚本与图片均按页面的基址解析。鼠标悬停时，Servo 将网页命中的光标形状传给 Qt，包括链接手形、文本插入符、抓手和调整尺寸光标。
+
+插件可在调用 `setHtml` 前通过 `view.page().setWebChannel(channel)` 注册 Qt WebChannel。宿主为生成的文档提供 `qt.webChannelTransport` 和 Qt 自带的 qwebchannel.js 客户端，重新导航会断开旧文档。HTTP(S) 网页与直接打开的文件均在通道之外。大文档可直接传入 `setHtml`，相对资源可通过本地目录基址解析。
 
 HTTP(S) 页面可用 `back()`、`forward()` 以及 `history().canGoBack() / canGoForward()` 实现导航工具栏。导航状态来自 Servo，覆盖页面跳转、重定向和页面内的 History API。切换到本地文档时开始独立的浏览上下文。视图和 `page()` 都支持 `setZoomFactor()` 与 `zoomFactor()`，范围 0.25 到 5；切换页面保留插件设置的比例。
 

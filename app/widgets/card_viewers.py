@@ -3259,6 +3259,8 @@ class CodeWebViewer(ServoView):
         mono_font = "Consolas, Menlo, monospace"
         # 代码块工具栏 / 思考图标：mask 图统一内联为 data URI（qrc: 会被
         # WebEngine 的 CORS 策略拦掉，图标整片不绘制，见 _code_icon_mask_uri）
+        from app.utils.theme_refresh import welcome_icon_css
+
         icon_files = {"save": "导入.svg", "copy": "复制.svg", "max": "最大化.svg", "think": "思考过程.svg"}
         def icon_variables(color):
             declarations = []
@@ -3276,6 +3278,7 @@ class CodeWebViewer(ServoView):
         <head>
             <meta charset="utf-8">
             {cdn_libs}
+            <style id="welcome-icon-css">{welcome_icon_css(theme["text_secondary"], theme["text_muted"]) if self._light_skeleton else ""}</style>
             <style>
                 :root {{
                     --bg: transparent;
@@ -3839,8 +3842,7 @@ class CodeWebViewer(ServoView):
                     white-space: nowrap;
                     cursor: pointer;
                 }}
-                /* Qt 5 WebEngine 的 flex 布局不支持 gap。 */
-                .welcome-seg-item + .welcome-seg-item {{ margin-left: 1em; }}
+                .welcome-seg {{ column-gap: 1em; }}
                 .welcome-sessions-heading .welcome-sessions-more {{
                     display: inline-flex;
                     align-items: center;
@@ -3867,10 +3869,10 @@ class CodeWebViewer(ServoView):
                     color: var(--text);
                     border-bottom-color: currentColor;
                 }}
-                #welcome-sort-recent:focus ~ .welcome-sessions-head label[for="welcome-sort-recent"],
-                #welcome-sort-top:focus ~ .welcome-sessions-head label[for="welcome-sort-top"],
-                #welcome-sessions-root .context-tag:focus,
-                .welcome-session-search:not(.pointer-focus):focus {{
+                #welcome-sort-recent:focus-visible ~ .welcome-sessions-head label[for="welcome-sort-recent"],
+                #welcome-sort-top:focus-visible ~ .welcome-sessions-head label[for="welcome-sort-top"],
+                #welcome-sessions-root .context-tag:focus-visible,
+                .welcome-session-search:not(.pointer-focus):focus-visible {{
                     outline: 2px solid var(--accent);
                     outline-offset: 1px;
                 }}
@@ -3878,12 +3880,6 @@ class CodeWebViewer(ServoView):
                 #welcome-sessions-root .welcome-hero:focus.pointer-focus {{
                     outline: none;
                 }}
-                /* QtWebEngine 5.15 / Chrome 83 不支持 :focus-visible（CSS.supports
-                   实测 False），且它出现在任何选择器列表里会让**整条规则块被丢弃**
-                   —— 曾把 hover 显隐和 :focus-visible 写在同一组，导致 hover 规则
-                   从未生效、引用按钮永远 opacity:0（黄框=原生焦点框）。
-                   统一改用 :focus + .pointer-focus（见下方 pointerdown 打标），
-                   鼠标来源的焦点由该类排除。 */
                 .welcome-session-list {{
                     display: grid;
                     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -5615,10 +5611,7 @@ class CodeWebViewer(ServoView):
                     }};
                 }}
 
-                // ===== Mermaid 渲染（Chromium 83 兼容：polyfill + mermaid 10.9.1 懒加载） =====
-                // Qt 5.15.2 的 WebEngine 是 Chromium 83，缺 structuredClone / Object.hasOwn /
-                // replaceAll / Array.prototype.at；mermaid 10 在模块顶层就会用到，缺一个即
-                // 整体 undefined。故必须先加载 polyfill，再加载 mermaid。见 docs/mermaid-chromium83.md。
+                // Mermaid 首次使用时只加载当前引擎缺失的 API。
                 var _MMD_POLYFILL = '{_mmd_polyfill_url}';
                 var _MMD_LIB = '{_mmd_lib_url}';
 
@@ -5689,7 +5682,9 @@ class CodeWebViewer(ServoView):
                         var q = window._mmdQueue || []; window._mmdQueue = [];
                         for (var qi = 0; qi < q.length; qi++) {{ q[qi](); }}
                     }}
-                    _mmdLoadScript(_MMD_POLYFILL, function () {{
+                    const hasNativeApis = typeof structuredClone === "function" && typeof Object.hasOwn === "function"
+                        && typeof String.prototype.replaceAll === "function" && typeof Array.prototype.at === "function";
+                    _mmdLoadScript(hasNativeApis ? "" : _MMD_POLYFILL, function () {{
                         const loadMermaid = () => _mmdLoadScript(_MMD_LIB, function () {{ window._mmdApplyTheme(); settle(); }}, settle);
                         if (_MMD_POLYFILL && !document.createElementNS('http://www.w3.org/2000/svg','text').getBBox)
                             _mmdLoadScript(new URL('mermaid-svg-metrics.js', _MMD_POLYFILL).href, loadMermaid, settle);
@@ -7841,8 +7836,8 @@ class CodeWebViewer(ServoView):
                     }}
                     return null;
                 }}
-                // 鼠标点击不抢焦点：本 WebEngine（Chrome 83）不支持 :focus-visible，
-                // 统一用 :focus + .pointer-focus 排除鼠标来源。若不处理，鼠标点击
+                // 搜索框可以通过鼠标或键盘聚焦。文本输入框会匹配 :focus-visible，
+                // 用 .pointer-focus 区分鼠标来源。若不处理，鼠标点击
                 // 后会话卡/按钮会残留一圈焦点描边。键盘 Tab 聚焦路径不受影响。
                 // 图标是 SVG，命中判断走 _closestTag（SVGElement.closest 不可靠）。
                 document.addEventListener('mousedown', e => {{
@@ -9234,7 +9229,13 @@ class CodeWebViewer(ServoView):
         """
         from app.utils.theme_refresh import ThemeRefreshCoordinator
 
-        js = ThemeRefreshCoordinator.get_or_build_js(current_theme(), is_light)
+        theme = current_theme()
+        js = ThemeRefreshCoordinator.get_or_build_js(theme, is_light)
+        if self.__dict__.get("_light_skeleton", False):
+            from app.utils.theme_refresh import welcome_icon_css
+
+            icons = json.dumps(welcome_icon_css(theme["text_secondary"], theme["text_muted"])).decode()
+            js += f"document.getElementById('welcome-icon-css').textContent={icons};"
         try:
             from json import dumps as _json_dumps
 
