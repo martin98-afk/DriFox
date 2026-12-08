@@ -81,7 +81,11 @@ def register_ui(registry):
         def check_frame():
             player.runJavaScript(script, decoded)
 
-        QTimer.singleShot(300, check_frame)
+        if sys.platform == "darwin":
+            # 在首次导航回调前提交 JS，验证桥接层保留首次求值的回调。
+            check_frame()
+        else:
+            QTimer.singleShot(300, check_frame)
 
     def open_browser():
         try:
