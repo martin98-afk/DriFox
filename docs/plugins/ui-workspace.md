@@ -284,6 +284,8 @@ Windows 宿主使用 GUI 子系统，内置 Surfman 0.14.0 回移了上游 #427 
 
 滚动和流式输出由可视区渲染配额控制。离屏卡片保留占位高度，可复用的视图进入有容量上限和空闲期限的池。销毁视图时，主线程通过管道请求其专属 Servo 宿主退出，随后继续处理界面事件。若宿主在一秒后仍未退出，仅终止该视图的进程。宿主退出后释放临时文档和存储目录。切换会话时释放旧消息引用，并保留有界的 Markdown 渲染缓存与文本 token 估算缓存，供下次打开时复用。主程序默认关闭用于诊断的进程树周期采样。
 
+Windows x64 媒体版在构建时读取 `GSTREAMER_1_0_ROOT_MSVC_X86_64`。将它设为 GStreamer MSVC x86_64 的 SDK 根目录（需同时具备 runtime 和 devel），再运行 `python build.py`。发行包在 `native/bin` 随 Servo 一起携带上游插件清单对应的 DLL、运行依赖和许可证。用户可以直接播放由这些编解码器支持的 HTML 音视频。未设置 SDK 路径时构建体积较小的基础版。Servo 0.8 的 MediaSource API 仍未实现，需要它的播放器可能只显示页面。
+
 Linux 发行构建检测到 GStreamer 开发库时会启用媒体后端。手动构建可在 Cargo 命令末尾加 `--features media-gstreamer`。Debian 12 编译环境需要 `pkg-config`、`libgstreamer1.0-dev`、`libgstreamer-plugins-base1.0-dev` 和 `libgstreamer-plugins-bad1.0-dev`。播放 H.264 MP4 需要运行环境提供 GStreamer 的 base、good、bad 插件与 libav 解码器。
 
 历史卡片恢复占位高度时会重测一次正文，即使正文高度与上次相同，也会恢复卡片的自然高度。简洁模式的工具分组标题直接绘制 SVG 图标。运行中的工具圆环使用 CSS 旋转动画，并遵循系统减少动态效果的设置。助手消息卡片按完整正文高度布局，由外层聊天列表滚动。Servo 绘制可见区域及其上下预留区，每帧的预算为 1200 万物理像素、单边 16000 物理像素。长图导出按段绘制。
@@ -298,4 +300,6 @@ Linux 发行构建检测到 GStreamer 开发库时会启用媒体后端。手动
 
 新插件可通过 `from app.plugins.sdk import WebView` 创建 Servo 视图。支持 `setHtml(html, baseUrl)`、`load(QUrl)`、`setUrl(QUrl)`、`url()`、`title()`、`reload()`、`urlChanged(QUrl)`、`titleChanged(str)`、`loadStarted()`、`loadFinished(bool)` 和 `page().runJavaScript / toHtml / toPlainText`。本地生成文档与 HTTP(S) 页面使用不同进程。HTML 的 baseUrl 用于解析相对地址，文档自身的安全源仍是临时文件。对于多文件页面，可直接加载 HTML 文件，或把以斜杠结尾的素材目录 URL 传给 `setHtml`。CSS、普通脚本与图片均按页面的基址解析。鼠标悬停时，Servo 将网页命中的光标形状传给 Qt，包括链接手形、文本插入符、抓手和调整尺寸光标。
 
-UI 加载器在插件入口及其包内导入的 Python 子模块中识别旧的 `from PyQt5.QtWebEngineWidgets import QWebEngineView`。首次遇到旧导入时检查该插件的 UI 源码，支持的用法自动走 Servo。发现 Profile、自定义 Page、WebChannel 等专属 API 或本机缺少宿主时，加载器会记录所需的旧接口。标准发行包只包含 Servo 宿主。源码环境需要运行这些旧插件时可用 `uv sync --extra legacy-webengine` 安装 Qt 后端。热重载会重新检查。动态生成的代码、用 importlib 单独加载的外部模块，以及运行时决定调用的方法超出这项静态检查的范围。
+HTTP(S) 页面可用 `back()`、`forward()` 以及 `history().canGoBack() / canGoForward()` 实现导航工具栏。导航状态来自 Servo，覆盖页面跳转、重定向和页面内的 History API。切换到本地文档时开始独立的浏览上下文。视图和 `page()` 都支持 `setZoomFactor()` 与 `zoomFactor()`，范围 0.25 到 5；切换页面保留插件设置的比例。
+
+插件 UI 入口和包内子模块的普通 `QWebEngineView` 导入直接返回 SDK 的 `WebView`，支持别名、延迟导入和继承。插件可监听 `renderProcessTerminated(status, exitCode)` 处理宿主退出。加载器按实际导入解析接口，未执行的可选功能可以和已适配的界面共存。如果代码导入尚未适配的 Qt WebEngine 类，异常会指明插件和接口。标准依赖和发行包使用 Servo。通过 importlib 独立加载的外部模块请从 SDK 导入视图。

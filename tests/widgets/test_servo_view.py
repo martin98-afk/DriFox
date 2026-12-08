@@ -84,6 +84,18 @@ def test_start_failure_is_reported_and_document_released(qtbot, tmp_path):
     qtbot.waitUntil(lambda: not document.exists(), timeout=3000)
 
 
+@pytest.mark.parametrize("start_fails", [False, True])
+def test_dispose_during_startup(qtbot, tmp_path, start_fails):
+    view = ServoView()
+    profile = Path(view._profile.path())
+    executable = str(tmp_path / "missing-helper") if start_fails else sys.executable
+    view._process.start(executable, ["-c", "import sys; sys.stdin.read()"])
+    view.shutdownRenderer()
+    view.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    qtbot.waitUntil(lambda: not profile.exists(), timeout=5000)
+
+
 @pytest.mark.parametrize("explicit_cleanup", [False, True])
 def test_destroying_unresponsive_host_keeps_event_loop_responsive(qapp, qtbot, explicit_cleanup):
     view = ServoView()

@@ -28,6 +28,14 @@ build_env.setdefault("PYTHON3", sys.executable)
 build_env.setdefault("PYTHON", sys.executable)
 cargo_args = ["cargo", "build", "--release", "--locked", "--manifest-path", str(manifest),
               "--message-format=json-render-diagnostics"]
+windows_gst = os.environ.get("GSTREAMER_1_0_ROOT_MSVC_X86_64") if sys.platform == "win32" else None
+media_runtime = []
+if windows_gst:
+    sdk = Path(windows_gst).resolve()
+    build_env["PATH"] = str(sdk / "bin") + os.pathsep + build_env["PATH"]
+    build_env["PKG_CONFIG"] = str(sdk / "bin" / "pkg-config.exe")
+    build_env["PKG_CONFIG_PATH"] = str(sdk / "lib" / "pkgconfig")
+    cargo_args.extend(["--features", "media-gstreamer"])
 if sys.platform == "linux":
     # 带开发库的构建机使用同一个 Servo 宿主渲染聊天和视频。
     pkg_config = shutil.which("pkg-config")
@@ -42,13 +50,17 @@ artifacts = subprocess.run(
     cargo_args,
     check=True, stdout=subprocess.PIPE, encoding="utf-8", env=build_env,
 )
-for line in artifacts.stdout.splitlines():
-    artifact = json.loads(line)
-    if artifact.get("executable") and artifact["target"]["name"] == "drifox-servo-host":
-        binaries.append((artifact["executable"], "native/bin"))
-        break
-else:
+packages = [json.loads(line) for line in artifacts.stdout.splitlines()]
+host = next((p["executable"] for p in packages if p.get("executable") and p["target"]["name"] == "drifox-servo-host"), None)
+if not host:
     raise RuntimeError("Cargo 未生成 drifox-servo-host")
+if windows_gst:
+    from tools.windows_servo_media import collect_media_runtime
+
+    servo_source = next(Path(p["manifest_path"]).parent for p in packages if p.get("target", {}).get("name") == "servo")
+    media_runtime = collect_media_runtime(Path(host), sdk, servo_source)
+else:
+    binaries.append((host, "native/bin"))
 a = Analysis(
     [str(root / "main.py")],
     pathex=[SPECPATH],
@@ -63,7 +75,7 @@ icon = str(root / "icons" / "drifox.ico") if sys.platform in ("win32", "darwin")
 arch = os.environ.get("PYINSTALLER_ARCH") or platform.machine()
 options = dict(exclude_binaries=True, icon=icon, target_arch=arch if sys.platform == "darwin" else None)
 gui = EXE(pyz, a.scripts, [], name="Drifox", console=False, **options)
-coll = COLLECT(gui, a.binaries, a.datas, name="Drifox")
+coll = COLLECT(gui, a.binaries, a.datas, media_runtime, name="Drifox")
 
 if sys.platform == "darwin":
     app = BUNDLE(gui, coll, name="Drifox.app", icon=icon)

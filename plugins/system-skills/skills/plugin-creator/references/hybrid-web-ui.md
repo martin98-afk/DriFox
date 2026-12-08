@@ -4,7 +4,7 @@ description: 混合 UI 插件开发流程——Qt 宿主壳 + QWebEngineView + Q
 
 # 混合 UI 插件：Qt 宿主壳 + WebEngine 前端
 
-> 当前标准发行包使用 Servo。新插件从 `app.plugins.sdk` 导入 `WebView`，调用 `load(QUrl.fromLocalFile(...))` 或 `setHtml(html, baseUrl)` 加载本地资源。接口及旧插件自动路由范围见 `docs/plugins/ui-workspace.md`「插件 WebView」。下文有关 QWebEngineProfile、自定义 Page 和 Chromium 83 的说明适用于选装旧后端的插件。
+> 当前标准发行包使用 Servo。新插件从 `app.plugins.sdk` 导入 `WebView`，调用 `load(QUrl.fromLocalFile(...))` 或 `setHtml(html, baseUrl)` 加载本地资源。接口及旧插件自动路由范围见 `docs/plugins/ui-workspace.md`「插件 WebView」。下文涉及 QWebEngineProfile、自定义 Page 和 Chromium 83 的段落记录旧插件的实现，迁移时可据此识别依赖。
 > 参考实现：`drifox-plugins2/plugins/music-studio`（工作台浮动卡）、`plugins/terminal`（工作台页签 + 工具）。
 > 纯 Qt 控件插件看 `ui-plugin-creator/references/templates-cards.md`，本文只讲混合形态多出来的那几层。
 
@@ -101,13 +101,14 @@ from music_studio_core.store import Store      # 不是 from ..core.store
 python tests/preview.py --width 420 --shot /tmp/shot.png --wait 6
 ```
 
-四条启动顺序不能错（否则黑屏或崩溃）：
+独立预览创建 QApplication 后即可构造 SDK 视图，开发环境需已构建 Servo 宿主。
 
 ```python
-os.environ.setdefault("QT_OPENGL", "angle")
-QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)   # 必须在 QApplication 之前
-from PyQt5.QtWebEngineWidgets import QWebEngineView     # 提前 import，同样在之前
+from PyQt5.QtWidgets import QApplication
+from app.plugins.sdk import WebView
+
 app = QApplication(sys.argv)
+view = WebView()
 ```
 
 插件目录不是 Python 包，用 `importlib.util.spec_from_file_location` 注册成包，相对 import 才生效：

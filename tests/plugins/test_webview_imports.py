@@ -50,25 +50,32 @@ def plugin(tmp_path):
         registry.unload_plugin("test-webview")
 
 
-def test_reload_rechecks_whole_plugin_and_keeps_host_imports(plugin, monkeypatch):
-    # 默认开发依赖不安装旧内核。用独立模块验证插件路由不会改写进程级导入。
+def test_plugin_routes_old_imports_even_when_qt_engine_is_installed(plugin, monkeypatch):
     legacy = ModuleType("PyQt5.QtWebEngineWidgets")
-    legacy.QWebEngineView = QWebEngineView = type("QWebEngineView", (), {})
+    legacy.QWebEngineView = type("QWebEngineView", (), {})
     monkeypatch.setitem(sys.modules, legacy.__name__, legacy)
 
     path, registry = plugin
-    monkeypatch.setattr("app.widgets.servo_view.servo_host_path", lambda: path / "host")
-    assert registry.load_plugin("test-webview", path)
-    module = sys.modules["ui_plugin_test_webview"]
-    assert module.EntryView is WebView
-    assert QWebEngineView is not WebView
     child = path / "ui" / "nested" / "views.py"
-    write_text_keep_eol(child, _CHILD + "\ndef profile(view):\n    return view.page().profile()\n")
+    write_text_keep_eol(child, _CHILD + """
+class Player(widgets.QWebEngineView):
+    pass
+
+def optional_profile():
+    from PyQt5.QtWebEngineWidgets import QWebEngineProfile
+    return QWebEngineProfile()
+""")
     assert registry.load_plugin("test-webview", path)
-    assert sys.modules[module.__name__].EntryView is QWebEngineView
-    write_text_keep_eol(child, _CHILD)
+    entry = sys.modules["ui_plugin_test_webview"]
+    assert entry.EntryView is WebView
+    from ui_plugin_test_webview.nested import views
+
+    assert issubclass(views.Player, WebView)
+    with pytest.raises(ImportError, match="QWebEngineProfile"):
+        views.optional_profile()
+    assert sys.modules[legacy.__name__] is legacy
     assert registry.load_plugin("test-webview", path)
-    assert sys.modules[module.__name__].EntryView is WebView
+    assert sys.modules[entry.__name__].EntryView is WebView
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
@@ -79,6 +86,11 @@ def test_unmodified_plugin_renders_local_remote_then_local(plugin, qtbot):
     assert type(view) is WebView
     qtbot.addWidget(view)
     page = view.page()
+    history = view.history()
+    assert history is page.history()
+    view.resize(600, 300)
+    view.show()
+    view.setZoomFactor(1.5)
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -123,6 +135,13 @@ def test_unmodified_plugin_renders_local_remote_then_local(plugin, qtbot):
         qtbot.waitUntil(lambda: bool(text), timeout=5000)
         assert text == ["served over HTTP"]
         assert starts and view.visited[-1].path() == "/final"
+        assert not history.canGoBack() and not history.canGoForward()
+        width = evaluate("innerWidth")
+        page.setZoomFactor(3.0)
+        assert page.zoomFactor() == view.zoomFactor() == 3.0
+        qtbot.waitUntil(lambda: abs(evaluate("innerWidth") * 2 - width) <= 2)
+        view.setZoomFactor(1.5)
+
         qtbot.waitUntil(lambda: view.titles[-1:] == ["remote"])
         evaluate("document.title = '新标题'; history.pushState(null, '', '#updated'); true")
         qtbot.waitUntil(lambda: view.visited[-1].fragment() == "updated" and view.title() == "新标题")
@@ -132,13 +151,31 @@ def test_unmodified_plugin_renders_local_remote_then_local(plugin, qtbot):
         assert starts == [True, True]
         qtbot.waitUntil(lambda: view.title() == "remote")
         assert evaluate("location.hash") == "#updated"
+        qtbot.waitUntil(history.canGoBack)
+        history.back()
+        qtbot.waitUntil(lambda: not view.url().fragment() and history.canGoForward())
+        assert not history.canGoBack()
+        view.forward()
+        qtbot.waitUntil(lambda: view.url().fragment() == "updated" and not history.canGoForward())
+        with qtbot.waitSignal(view.loadFinished, timeout=10000):
+            view.load(QUrl(f"http://127.0.0.1:{server.server_port}/second"))
+        assert view.url().path() == "/second"
+        view.back()
+        qtbot.waitUntil(lambda: view.url().path() == "/final" and history.canGoForward())
+        assert evaluate("location.hash") == "#updated"
         with qtbot.waitSignal(view.loadFinished, timeout=30000) as loaded:
             view.setHtml("<h1>返回本地</h1>")
         assert loaded.args == [True]
+        assert not history.canGoBack() and not history.canGoForward()
+        assert page.zoomFactor() == 1.5
+        qtbot.waitUntil(lambda: abs(evaluate("innerWidth") - width) <= 1)
         html = []
         page.toHtml(html.append)
         qtbot.waitUntil(lambda: bool(html), timeout=5000)
         assert "<h1>返回本地</h1>" in html[0]
+        with qtbot.waitSignal(view.renderProcessTerminated, timeout=5000) as exited:
+            view._view._process.kill()
+        assert exited.args[0] == 2
     finally:
         server.shutdown()
         server.server_close()

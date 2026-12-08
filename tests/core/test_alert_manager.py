@@ -133,6 +133,8 @@ def test_default_no_env_l1_rss_still_works(mgr, warnings, monkeypatch):
     for k in ("DRIFOX_EL_METRICS", "DRIFOX_HANDLE_TRACE", "PERF_TRACE_MALLOC",
               "DRIFOX_GOVERNOR_TRACE"):
         monkeypatch.delenv(k, raising=False)
+    mgr.tick(now=699940.0)
+    assert mgr._rss_series[-1][0] == 699940.0 and mgr._rss_series[-1][1] > 0
     _feed_rss_slope(mgr, now=700000.0, slope_mb_h=9.0)
     _feed_rss_slope(mgr, now=700060.0, slope_mb_h=9.0)
     assert any("[alert][L1] rss_slope" in w for w in warnings)

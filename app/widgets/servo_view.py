@@ -155,6 +155,7 @@ class ServoView(QWidget):
     consoleMessage = pyqtSignal(str)
     controlWheel = pyqtSignal(float, float, float)
     renderFailed = pyqtSignal(str)
+    renderProcessTerminated = pyqtSignal(int, int)
     _header = struct.Struct("<III")
     _max_bytes = 128 * 1024 * 1024
 
@@ -163,6 +164,9 @@ class ServoView(QWidget):
         self._executable = executable
         self._remote = remote
         self._transparent = transparent
+        self._page_zoom = 1.0
+        self.can_go_back = False
+        self.can_go_forward = False
         self._document: QTemporaryFile | None = None
         profile_root = _profile_root()
         profile_root.mkdir(parents=True, exist_ok=True)
@@ -245,13 +249,26 @@ class ServoView(QWidget):
                 arguments.append("--transparent")
             self._process.start(str(executable), arguments)
         elif self._ready and self._process.state() == QProcess.Running:
-            self._send("load", url=self._url)
+            self._send("load", url=self._url, zoom=self._page_zoom)
 
     def url(self) -> QUrl:
         return QUrl(self._url)
 
     def title(self) -> str:
         return self._title
+
+    def setPageZoom(self, factor: float):
+        self._page_zoom = factor
+        if self._ready:
+            self._send("set_zoom", factor=factor)
+
+    def back(self):
+        if self.can_go_back:
+            self._send("back")
+
+    def forward(self):
+        if self.can_go_forward:
+            self._send("forward")
 
     def reload(self):
         if self._ready:
@@ -311,10 +328,13 @@ class ServoView(QWidget):
 
     def _finished(self, code, status):
         self._frame_pending = False
+        termination = 2 if status == QProcess.CrashExit else int(code != 0)
+        self.renderProcessTerminated.emit(termination, code)
         if not self._error:
             self._fail(self._stderr.strip() or f"Servo 渲染进程退出（{code}）")
 
     def _fail(self, error):
+        self.can_go_back = self.can_go_forward = False
         self._error = error
         self._image = QImage()
         callbacks, self._callbacks = self._callbacks, {}
@@ -366,7 +386,7 @@ class ServoView(QWidget):
                 self._ready = True
                 if self._frames_paused:
                     self._send("pause_frames", paused=True)
-                self._send("load", url=self._url)
+                self._send("load", url=self._url, zoom=self._page_zoom)
             case "load_started":
                 self.loadStarted.emit()
             case "cursor":
@@ -376,6 +396,8 @@ class ServoView(QWidget):
                     self._title = event["title"]
                     self.titleChanged.emit(self._title)
             case "url":
+                self.can_go_back = event.get("can_back", False)
+                self.can_go_forward = event.get("can_forward", False)
                 address = QUrl(event["url"])
                 if self._remote or address.matches(self.url(), QUrl.RemoveFragment):
                     self._commit_url(event["url"])

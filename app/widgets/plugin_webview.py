@@ -9,9 +9,32 @@ from PyQt5.QtWidgets import QVBoxLayout, QWidget
 from app.widgets.servo_view import ServoView
 
 
+class WebHistory(QObject):
+    def canGoBack(self):
+        return self.parent()._view.can_go_back
+
+    def canGoForward(self):
+        return self.parent()._view.can_go_forward
+
+    def back(self):
+        self.parent().back()
+
+    def forward(self):
+        self.parent().forward()
+
+
 class WebPage(QObject):
     def runJavaScript(self, source, callback=None):
         self.parent()._view.runJavaScript(source, callback)
+
+    def history(self):
+        return self.parent().history()
+
+    def setZoomFactor(self, factor):
+        self.parent().setZoomFactor(factor)
+
+    def zoomFactor(self):
+        return self.parent().zoomFactor()
 
     def toHtml(self, callback):
         self.runJavaScript("document.documentElement.outerHTML", callback)
@@ -25,6 +48,7 @@ class WebView(QWidget):
     loadFinished = pyqtSignal(bool)
     urlChanged = pyqtSignal(QUrl)
     titleChanged = pyqtSignal(str)
+    renderProcessTerminated = pyqtSignal(int, int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -32,15 +56,19 @@ class WebView(QWidget):
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._remote = False
+        self._zoom = 1.0
+        self._history = WebHistory(self)
         self._view = self._create_view(False)
         self._page = WebPage(self)
 
     def _create_view(self, remote):
         view = ServoView(self, remote=remote)
+        view.setPageZoom(self._zoom)
         view.loadStarted.connect(self.loadStarted)
         view.loadFinished.connect(self.loadFinished)
         view.urlChanged.connect(self.urlChanged)
         view.titleChanged.connect(self.titleChanged)
+        view.renderProcessTerminated.connect(self.renderProcessTerminated)
         self._layout.addWidget(view)
         self.setFocusProxy(view)
         return view
@@ -52,6 +80,7 @@ class WebView(QWidget):
             old.loadFinished.disconnect(self.loadFinished)
             old.urlChanged.disconnect(self.urlChanged)
             old.titleChanged.disconnect(self.titleChanged)
+            old.renderProcessTerminated.disconnect(self.renderProcessTerminated)
             self._layout.removeWidget(old)
             old.hide()
             old.deleteLater()
@@ -82,6 +111,23 @@ class WebView(QWidget):
 
     def load(self, url):
         self.setUrl(url)
+
+    def history(self):
+        return self._history
+
+    def back(self):
+        self._view.back()
+
+    def forward(self):
+        self._view.forward()
+
+    def setZoomFactor(self, factor):
+        if 0.25 <= factor <= 5.0 and self._zoom != factor:
+            self._zoom = float(factor)
+            self._view.setPageZoom(self._zoom)
+
+    def zoomFactor(self):
+        return self._zoom
 
     def reload(self):
         self._view.reload()

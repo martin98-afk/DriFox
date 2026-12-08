@@ -62,12 +62,6 @@ dependencies = [
     "windows-toasts>=1.4,<2; sys_platform == 'win32'",
 ]
 
-[project.optional-dependencies]
-legacy-webengine = [
-    "PyQtWebEngine>=5.15.0,<5.15.7",
-    "pyqtwebengine-qt5>=5.15.2,<5.15.3; sys_platform == 'win32'",
-]
-
 # 依赖组（供 uv sync --group / --all-groups 使用）
 # 注意：CI 中 Windows：uv sync --all-groups，macOS：uv sync --group build --group mac-build，Linux：uv sync --group linux-build
 [dependency-groups]

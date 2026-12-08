@@ -102,6 +102,9 @@ def test_servo_card_height_after_content_recovers_and_tool_folds(ui_app, qtbot):
     card = mw._batch_cards[1][0]
     qtbot.waitUntil(lambda: bool(card.viewer and card.viewer._is_js_ready and card.is_layout_height_settled()))
     viewer = card.viewer
+    # Qt 会先提交 viewer 高度，随后一拍才更新父布局。
+    qtbot.waitUntil(lambda: card.height() == card.sizeHint().height() and card.height() > viewer.height())
+    overhead = card.height() - viewer.height()
     viewer._run_js_sync("""
         const cp = document.getElementById('content-placeholder');
         cp.innerHTML = '<div class="cm-collapsible" data-expanded="true">' +
@@ -109,9 +112,8 @@ def test_servo_card_height_after_content_recovers_and_tool_folds(ui_app, qtbot):
             '<div class="cm-collapsible__body" style="height:1200px"><pre>diff</pre></div></div>';
         reportHeight();
     """)
-    qtbot.waitUntil(lambda: viewer.height() >= 1200 and card.height() == card.sizeHint().height())
+    qtbot.waitUntil(lambda: viewer.height() >= 1200 and card.height() == overhead + viewer.height())
     before = viewer.height()
-    overhead = card.height() - before
     commits = []
     card.heightChanged.connect(commits.append)
     viewer._run_js_sync("""
