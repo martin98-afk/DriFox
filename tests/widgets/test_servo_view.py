@@ -294,3 +294,30 @@ def test_scrollbar_draws_and_drags(qtbot, qapp, nested):
     view.runJavaScript(f"{target}.scrollTop", result.append)
     qtbot.waitUntil(lambda: bool(result))
     assert result[0] > 0
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_welcome_glyph_repaints_in_theme_color(qtbot):
+    from collections import Counter
+    from app.utils.theme_refresh import welcome_icon_css
+
+    view = ServoView()
+    qtbot.addWidget(view)
+    view.resize(80, 60)
+    view.show()
+    with qtbot.waitSignal(view.loadFinished, timeout=15000):
+        view.setHtml("<style>body{margin:0;background:white}span{display:block;width:40px;height:40px}</style>"
+                     "<style id='icons'></style><span class='welcome-session-glyph'></span>")
+    import json
+    for color in ("#112233", "#ddbb99"):
+        done = []
+        css = welcome_icon_css(color, color)
+        view.runJavaScript("document.getElementById('icons').textContent=" + json.dumps(css), done.append)
+        qtbot.waitUntil(lambda: bool(done))
+        def has_stroke():
+            frames = []
+            view.captureFrame(frames.append)
+            qtbot.waitUntil(lambda: bool(frames))
+            image = frames[0]
+            colors = Counter(image.pixelColor(x, y).name() for x in range(40) for y in range(40))
+            return colors[color] > 5
+        qtbot.waitUntil(has_stroke, timeout=8000)

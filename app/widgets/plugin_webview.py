@@ -3,6 +3,7 @@
 from html import escape
 import re
 
+from PyQt5 import sip
 from PyQt5.QtCore import QObject, Qt, QUrl, pyqtSignal
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
@@ -24,6 +25,40 @@ class WebHistory(QObject):
 
 
 class WebPage(QObject):
+    def __init__(self, view):
+        super().__init__(view)
+        self._channel = None
+        self._transport = None
+
+    def webChannel(self):
+        if self._channel is not None and sip.isdeleted(self._channel):
+            self._channel = None
+        return self._channel
+
+    def setWebChannel(self, channel, worldId=0):
+        if worldId != 0:
+            raise ValueError("Servo WebChannel 仅支持主世界")
+        if self.webChannel() is not channel:
+            self.disconnect_document()
+            self._channel = channel
+
+    def disconnect_document(self):
+        transport, self._transport = self._transport, None
+        if transport is not None and not sip.isdeleted(transport):
+            transport.bind_document(QUrl())
+            if channel := self.webChannel():
+                channel.disconnectFrom(transport)
+            transport.deleteLater()
+
+    def bind_document(self, view):
+        from app.widgets.servo_channel import LocalDocumentTransport
+
+        channel = self.webChannel()
+        if channel is not None:
+            self._transport = LocalDocumentTransport(view, channel, "__drifoxConnectChannel")
+            self._transport.setParent(view)
+            self._transport.bind_document(view.url())
+
     def runJavaScript(self, source, callback=None):
         self.parent()._view.runJavaScript(source, callback)
 
@@ -44,6 +79,7 @@ class WebPage(QObject):
 
 
 class WebView(QWidget):
+    supportsLocalHtmlChannel = True
     loadStarted = pyqtSignal()
     loadFinished = pyqtSignal(bool)
     urlChanged = pyqtSignal(QUrl)
@@ -75,6 +111,7 @@ class WebView(QWidget):
 
     def _select_view(self, remote):
         if remote != self._remote:
+            self._page.disconnect_document()
             old = self._view
             old.loadStarted.disconnect(self.loadStarted)
             old.loadFinished.disconnect(self.loadFinished)
@@ -94,18 +131,50 @@ class WebView(QWidget):
         return self._page
 
     def setHtml(self, html, baseUrl=QUrl()):
+        self._page.disconnect_document()
+        channel = self._page.webChannel()
+        prefix = ""
+        if channel is not None:
+            from app.utils.web_channel_client import web_channel_script
+
+            # 页面解析期间 Qt 客户端可立即握手，当前文档加载成功后再送给宿主。
+            prefix = """<script>(() => {
+                const pending = [];
+                const transport = {send: message => pending.push(message)};
+                window.qt = {webChannelTransport: transport};
+                window.__drifoxConnectChannel = host => {
+                    host.onmessage = event => transport.onmessage?.(event);
+                    transport.send = host.send;
+                    pending.splice(0).forEach(host.send);
+                };
+            })();</script>"""
+            # 放在页面首段脚本前，使 head 中先声明的 CSP 同样约束启动脚本。
+            first_script = re.search(r"<script\b", html, flags=re.IGNORECASE)
+            offset = first_script.start() if first_script else len(html)
+            html = html[:offset] + prefix + html[offset:]
+            prefix = ""
+            html = re.sub(
+                r"""<script\s+src=["']qrc:///qtwebchannel/qwebchannel\.js["']\s*>\s*</script>""",
+                lambda _: "<script>" + web_channel_script() + "</script>", html, flags=re.IGNORECASE,
+            )
         if not baseUrl.isEmpty():
             base = '<base href="' + escape(bytes(baseUrl.toEncoded()).decode("ascii"), quote=True) + '">'
+            prefix = base + prefix
+        if prefix:
             head = re.search(r"<head(?:\s[^>]*)?>", html, flags=re.IGNORECASE)
             if head:
-                html = html[: head.end()] + base + html[head.end() :]
+                html = html[: head.end()] + prefix + html[head.end() :]
             else:
                 start = re.match(r"\s*(?:<!doctype[^>]*>\s*)?(?:<html(?:\s[^>]*)?>\s*)?", html, flags=re.IGNORECASE)
                 index = start.end() if start else 0
-                html = html[:index] + base + html[index:]
-        self._select_view(False).setHtml(html or "<!doctype html><html></html>")
+                html = html[:index] + prefix + html[index:]
+        view = self._select_view(False)
+        view.setHtml(html or "<!doctype html><html></html>")
+        if channel is not None:
+            self._page.bind_document(view)
 
     def setUrl(self, url):
+        self._page.disconnect_document()
         remote = url.scheme() in {"http", "https"} or (url.toString() == "about:blank" and self._remote)
         self._select_view(remote).setUrl(url)
 

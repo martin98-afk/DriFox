@@ -3259,6 +3259,8 @@ class CodeWebViewer(ServoView):
         mono_font = "Consolas, Menlo, monospace"
         # 代码块工具栏 / 思考图标：mask 图统一内联为 data URI（qrc: 会被
         # WebEngine 的 CORS 策略拦掉，图标整片不绘制，见 _code_icon_mask_uri）
+        from app.utils.theme_refresh import welcome_icon_css
+
         icon_files = {"save": "导入.svg", "copy": "复制.svg", "max": "最大化.svg", "think": "思考过程.svg"}
         def icon_variables(color):
             declarations = []
@@ -3276,6 +3278,7 @@ class CodeWebViewer(ServoView):
         <head>
             <meta charset="utf-8">
             {cdn_libs}
+            <style id="welcome-icon-css">{welcome_icon_css(theme["text_secondary"], theme["text_muted"]) if self._light_skeleton else ""}</style>
             <style>
                 :root {{
                     --bg: transparent;
@@ -3839,8 +3842,7 @@ class CodeWebViewer(ServoView):
                     white-space: nowrap;
                     cursor: pointer;
                 }}
-                /* Qt 5 WebEngine 的 flex 布局不支持 gap。 */
-                .welcome-seg-item + .welcome-seg-item {{ margin-left: 1em; }}
+                .welcome-seg {{ column-gap: 1em; }}
                 .welcome-sessions-heading .welcome-sessions-more {{
                     display: inline-flex;
                     align-items: center;
@@ -9234,7 +9236,13 @@ class CodeWebViewer(ServoView):
         """
         from app.utils.theme_refresh import ThemeRefreshCoordinator
 
-        js = ThemeRefreshCoordinator.get_or_build_js(current_theme(), is_light)
+        theme = current_theme()
+        js = ThemeRefreshCoordinator.get_or_build_js(theme, is_light)
+        if self.__dict__.get("_light_skeleton", False):
+            from app.utils.theme_refresh import welcome_icon_css
+
+            icons = json.dumps(welcome_icon_css(theme["text_secondary"], theme["text_muted"])).decode()
+            js += f"document.getElementById('welcome-icon-css').textContent={icons};"
         try:
             from json import dumps as _json_dumps
 

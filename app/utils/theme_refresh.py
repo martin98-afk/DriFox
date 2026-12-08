@@ -9,6 +9,9 @@
   4. 计时日志：debug 级别统计各阶段耗时（DRIFOX_DEBUG_THEME_PERF 环境变量控制）
 """
 
+import base64
+from functools import lru_cache
+from html import escape
 import logging
 import os
 import threading
@@ -229,6 +232,25 @@ class ThemeRefreshCoordinator:
         parts = [f"{k}={v:.0f}ms" for k, v in sorted(snapshot.items(), key=lambda kv: -kv[1])]
         # 必须 warning：logging_setup 把 root 锁在 WARNING，INFO/DEBUG 一律不落盘
         logger.warning("[ThemeRefresh-SLOW] 主题刷新 %.0fms | %s", total, " ".join(parts))
+
+
+@lru_cache(maxsize=16)
+def welcome_icon_css(secondary, muted):
+    """Servo 单独栅格化 SVG，按主题生成四个可复用的背景图。"""
+    icons = (
+        ("session-glyph", secondary, '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8 M3 3v5h5 M12 7v5l4 2"/>'),
+        ("panel-icon", muted, '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/>'),
+        ("folder", muted, '<path d="M4 7a2 2 0 0 1 2-2h3l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/>'),
+        ("message", muted, '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>'),
+    )
+    rules = []
+    for name, color, path in icons:
+        svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
+               f'stroke="{escape(color, quote=True)}" stroke-width="1.7" stroke-linecap="round" '
+               f'stroke-linejoin="round">{path}</svg>')
+        image = base64.b64encode(svg.encode()).decode("ascii")
+        rules.append(f'.welcome-{name}{{background: url("data:image/svg+xml;base64,{image}") center/contain no-repeat}}')
+    return "".join(rules)
 
 
 def _build_css_var_js(theme: dict, is_light: bool) -> str:

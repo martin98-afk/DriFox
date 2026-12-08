@@ -306,6 +306,8 @@ Servo 的普通网页在内容溢出时显示可拖动的横向或纵向滑块�
 
 新插件可通过 `from app.plugins.sdk import WebView` 创建 Servo 视图。支持 `setHtml(html, baseUrl)`、`load(QUrl)`、`setUrl(QUrl)`、`url()`、`title()`、`reload()`、`urlChanged(QUrl)`、`titleChanged(str)`、`loadStarted()`、`loadFinished(bool)` 和 `page().runJavaScript / toHtml / toPlainText`。本地生成文档与 HTTP(S) 页面使用不同进程。HTML 的 baseUrl 用于解析相对地址，文档自身的安全源仍是临时文件。对于多文件页面，可直接加载 HTML 文件，或把以斜杠结尾的素材目录 URL 传给 `setHtml`。CSS、普通脚本与图片均按页面的基址解析。鼠标悬停时，Servo 将网页命中的光标形状传给 Qt，包括链接手形、文本插入符、抓手和调整尺寸光标。
 
+插件可在调用 `setHtml` 前通过 `view.page().setWebChannel(channel)` 注册 Qt WebChannel。宿主为生成的文档提供 `qt.webChannelTransport` 和 Qt 自带的 qwebchannel.js 客户端，重新导航会断开旧文档。HTTP(S) 网页与直接打开的文件均在通道之外。大文档可直接传入 `setHtml`，相对资源可通过本地目录基址解析。
+
 HTTP(S) 页面可用 `back()`、`forward()` 以及 `history().canGoBack() / canGoForward()` 实现导航工具栏。导航状态来自 Servo，覆盖页面跳转、重定向和页面内的 History API。切换到本地文档时开始独立的浏览上下文。视图和 `page()` 都支持 `setZoomFactor()` 与 `zoomFactor()`，范围 0.25 到 5；切换页面保留插件设置的比例。
 
 插件 UI 入口和包内子模块的普通 `QWebEngineView` 导入直接返回 SDK 的 `WebView`，支持别名、延迟导入和继承。插件可监听 `renderProcessTerminated(status, exitCode)` 处理宿主退出。加载器按实际导入解析接口，未执行的可选功能可以和已适配的界面共存。如果代码导入尚未适配的 Qt WebEngine 类，异常会指明插件和接口。标准依赖和发行包使用 Servo。通过 importlib 独立加载的外部模块请从 SDK 导入视图。

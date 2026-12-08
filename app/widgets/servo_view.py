@@ -352,7 +352,7 @@ class ServoView(QWidget):
             callback(None)
 
     def _read(self):
-        self._buffer.extend(bytes(self._process.readAllStandardOutput()))
+        self._buffer.extend(self._process.readAllStandardOutput())
         while len(self._buffer) >= self._header.size:
             length, width, height = self._header.unpack_from(self._buffer)
             if (
@@ -366,20 +366,25 @@ class ServoView(QWidget):
             end = self._header.size + length
             if len(self._buffer) < end:
                 return
-            payload = bytes(memoryview(self._buffer)[self._header.size : end])
-            del self._buffer[:end]
             if width:
-                if self._screenshot_id is not None:
-                    callback = self._callbacks.pop(self._screenshot_id, None)
-                    self._screenshot_id = None
-                    if callback is not None:
-                        callback(QImage(payload, width, height, width * 4, QImage.Format_RGBA8888_Premultiplied).copy())
-                    continue
-                if self._frames_paused:
-                    self._send("presented")
-                    continue
-                self._present_frame(payload, width, height)
+                # 转换/截图在此作用域内完成深拷贝，随后可直接释放协议缓冲。
+                screenshot = None
+                callback = None
+                with memoryview(self._buffer)[self._header.size:end] as pixels:
+                    if self._screenshot_id is not None:
+                        callback = self._callbacks.pop(self._screenshot_id, None)
+                        self._screenshot_id = None
+                        screenshot = QImage(pixels, width, height, width * 4, QImage.Format_RGBA8888_Premultiplied).copy()
+                    elif not self._frames_paused:
+                        self._present_frame(pixels, width, height)
+                    else:
+                        self._send("presented")
+                del self._buffer[:end]
+                if screenshot is not None and callback is not None:
+                    callback(screenshot)
             else:
+                payload = self._buffer[self._header.size:end]
+                del self._buffer[:end]
                 try:
                     self._dispatch(json.loads(payload))
                 except (ValueError, TypeError, KeyError) as exc:
