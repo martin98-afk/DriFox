@@ -156,7 +156,7 @@ jobs:
         run: uv run --no-sync python build.py
 
       - name: Check packaged Servo browser and WebView2 bridge
-        run: uv run --no-sync python tools/check_packaged_webview.py dist/Drifox/Drifox.exe
+        run: uv run --no-sync python tools/check_packaged_webview.py dist/Drifox/Drifox.exe --video tests/fixtures/webview-h264.mp4
 
       # ── Inno Setup ──
       - name: Install Inno Setup
@@ -280,7 +280,7 @@ jobs:
           PYINSTALLER_ARCH: arm64
 
       - name: Check packaged Servo browser and WKWebView bridge
-        run: uv run --no-sync python tools/check_packaged_webview.py dist/Drifox.app/Contents/MacOS/Drifox
+        run: uv run --no-sync python tools/check_packaged_webview.py dist/Drifox.app/Contents/MacOS/Drifox --video tests/fixtures/webview-h264.mp4
 
       # ── DMG ──
       - name: Build DMG
@@ -362,7 +362,7 @@ jobs:
             libxkbcommon-x11-0 libegl1 libgl1-mesa-dri xvfb xauth \
             clang cmake ninja-build pkg-config libfontconfig1-dev libudev-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
-            python3-gi gir1.2-webkit2-4.1
+            python3-gi gir1.2-webkit2-4.1 gstreamer1.0-libav gstreamer1.0-plugins-good
 
       - name: Sync dependencies
         run: uv sync --locked --group linux-build
@@ -404,7 +404,7 @@ jobs:
       - name: Check packaged Servo browser and WebKitGTK runtime
         run: |
           /usr/bin/python3 -c "import gi; gi.require_version('WebKit2', '4.1'); from gi.repository import WebKit2"
-          xvfb-run -a uv run --no-sync python tools/check_packaged_webview.py dist/Drifox/Drifox
+          xvfb-run -a uv run --no-sync python tools/check_packaged_webview.py dist/Drifox/Drifox --video tests/fixtures/webview-h264.mp4
 
       # ── 打包 tar.gz ──
       - name: Package as tar.gz

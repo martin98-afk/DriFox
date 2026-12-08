@@ -1,5 +1,6 @@
 """在独立数据目录中启动打包的 DriFox，验证浏览器插件、Servo 和平台视频桥。"""
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,56 @@ def register_ui(registry):
         pending = result.with_suffix(".tmp")
         pending.write_text(text, encoding="utf-8")
         pending.replace(result)
+
+    def verify_document(value, card, view):
+        clip = os.environ.get("DRIFOX_WEBVIEW_CHECK_VIDEO")
+        if value != ["Servo", "已渲染"] or not clip:
+            report(json.dumps(value))
+            return
+        from ui_plugin_browser.browser_view import _PLAYER
+
+        card.show()
+        player = view._select_view(_PLAYER)
+        player.setUrl(QUrl("about:blank"))
+        if player._error_label is not None:
+            report(player._error_label.text())
+            return
+        encoded = base64.b64encode(Path(clip).read_bytes()).decode("ascii")
+        script = """
+        (() => {
+            if (!document.body) return null;
+            let video = document.querySelector("video");
+            if (!video) {
+                video = document.createElement("video");
+                video.muted = true;
+                video.playsInline = true;
+                video.onloadedmetadata = () => { video.currentTime = 0.5; };
+                document.body.appendChild(video);
+                video.src = "data:video/mp4;base64," + %s;
+            }
+            return [video.readyState, video.currentTime, video.videoWidth, video.videoHeight, video.error?.code || 0];
+        })()
+        """ % json.dumps(encoded)
+        deadline = time.monotonic() + 25
+
+        def decoded(state):
+            if isinstance(state, list) and len(state) == 5:
+                ready, position, width, height, error = state
+                if error:
+                    report(f"系统播放器解码失败，MediaError={error}")
+                    return
+                if ready >= 2 and position >= 0.49 and [width, height] == [48, 32]:
+                    report(json.dumps(value))
+                    return
+            if time.monotonic() >= deadline:
+                report(f"系统播放器未解码测试帧，最后状态 {state!r}")
+                return
+            QTimer.singleShot(200, check_frame)
+
+        def check_frame():
+            player.runJavaScript(script, decoded)
+
+        QTimer.singleShot(300, check_frame)
 
     def open_browser():
         try:
@@ -53,7 +104,7 @@ def register_ui(registry):
                         return
                     view.page().runJavaScript(
                         "[document.title, document.querySelector('p').textContent]",
-                        lambda value: report(json.dumps(value)),
+                        lambda value: verify_document(value, card, view),
                     )
 
             view.loadFinished.connect(read_page)
@@ -64,7 +115,7 @@ def register_ui(registry):
     QTimer.singleShot(1500, open_browser)
 
 
-def check(executable):
+def check(executable, video=None):
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
         root = Path(directory)
         plugin = root / "plugins/package-check"
@@ -78,6 +129,11 @@ def check(executable):
         result.with_suffix(".html").write_bytes("<!doctype html><meta charset=utf-8><title>Servo</title><p>已渲染</p>".encode())
         env = dict(os.environ, DRIFOX_DATA_DIR=directory, DRIFOX_WEBVIEW_CHECK_RESULT=str(result),
                    QT_QPA_PLATFORM="offscreen", LIBGL_ALWAYS_SOFTWARE="1")
+        if video is not None:
+            env["DRIFOX_WEBVIEW_CHECK_VIDEO"] = str(video.resolve(strict=True))
+            env["QT_QPA_PLATFORM"] = {"win32": "windows", "darwin": "cocoa", "linux": "xcb"}[sys.platform]
+        else:
+            env.pop("DRIFOX_WEBVIEW_CHECK_VIDEO", None)
         for key in ("DRIFOX_SERVO_HOST", "PYTHONPATH", "PYTHONHOME"):
             env.pop(key, None)
         with (root / "startup.log").open("wb") as log:
@@ -105,7 +161,15 @@ def check(executable):
                         proc.kill()
                         proc.wait()
         print("打包浏览器已通过 Servo 加载测试文档并回读正文。")
+        if video is not None:
+            print("平台播放器已解码 H.264 测试视频并定位到 0.5 秒。")
 
 
 if __name__ == "__main__":
-    check(Path(sys.argv[1]).resolve())
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("executable", type=Path)
+    parser.add_argument("--video", type=Path, help="在隔离原生桌面中验证平台 H.264 解码")
+    args = parser.parse_args()
+    check(args.executable.resolve(), args.video)
