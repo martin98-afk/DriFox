@@ -1,4 +1,4 @@
-## [v0.8.0-beta] - 2026-12-09 (重新发布 #1)
+## [v0.8.0-beta] - 2026-12-09 (重新发布 #2)
 
 - 聊天、图表和插件网页使用 Servo 0.8。长消息按正文高度布局，按可视区域绘制，流式输出时随窗口宽度调整。
 - 工作台浏览器对 B 站视频页调用系统视频控件。Windows 使用 WebView2，macOS 使用 WKWebView，Linux 使用 WebKitGTK 4.1，需要 X11 或 XWayland 和系统媒体解码器。
@@ -6,7 +6,7 @@
 - Mermaid 在首次绘图时检测原生 JavaScript API，具备这些能力的引擎跳过 Chromium 83 的兼容脚本。
 - 欢迎页的历史、面板和会话信息图标使用当前主题配色。帧数据从管道进入 Qt 图像时减少一次整帧复制。
 
-自 v0.8.0-beta 首发以来的变更 | 提交数：26 · 文件变更：262 · +11616/-8198 | 贡献者：dingma, martin98-afk
+自 v0.8.0-beta 首发以来的变更 | 提交数：27 · 文件变更：264 · +11630/-8199 | 贡献者：dingma, martin98-afk
 
 ### ✨ 新功能 (New Features)
 - **工作台浏览器起始页** (`plugins/browser/ui/start_page.py` · `plugins/browser/ui/browser_window.py`): 新增搜索框、常用站点与最近访问三块。Servo 宿主对非 remote 视图只放行「文档自身 URL」的导航，页内 `<a href>`、`location.assign`、`element.click` 触发的跨页跳转一律被拒，因此所有跳转经 WebChannel 回调 Python 由卡片 `setUrl` 完成；数据用 `runJavaScript` 注入而非重建文档，避免清空用户已输入的搜索词。
@@ -34,6 +34,12 @@
 
 ### 📚 文档 (Documentation)
 - **Servo 可视化能力参考** (`plugins/system-skills/skills/visualization/references/servo-visual-capabilities.md`): 新增 162 行，说明 Servo 下 canvas/SVG/WebGL 的可用边界与降级路径，SKILL.md 与 `html-widget.md`/`svg-guide.md`/`templates.md` 同步挂载。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #2 追加
+- **Servo bindgen 的 LLVM 版本不匹配** (`.github/workflows/release.yml`): Windows 构建安装 LLVM 22.1.8，满足 MSVC 14.52 标准库对 libclang 22 及以上的要求；Linux 改用 `clang-21` 与 `libclang-21-dev`，并经 `CLANG_PATH`/`LIBCLANG_PATH` 让 bindgen 用同一套 clang 与 libclang 解析头文件。
+
+### 📚 文档 (Documentation) · 重新发布 #2 追加
+- **Servo 构建环境说明** (`docs/plugins/ui-workspace.md`): 补充构建机装有多套 LLVM 时 `CLANG_PATH`/`LIBCLANG_PATH` 的指向要求，以及各平台发布任务使用的 LLVM 版本。
 
 ## [v0.7.11] - 2026-12-08 (重新发布 #4)
 自 v0.7.10 以来的变更 | 提交数：13 · 文件变更：59 · +3946/-657 | 贡献者：dingma, martin98-afk
