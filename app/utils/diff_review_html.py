@@ -165,16 +165,21 @@ body.picker-open .sidebar {display:flex; position:absolute; left:8px; top:43px; 
         nav.querySelector('.prev').disabled = currentChange <= 0;
         nav.querySelector('.next').disabled = currentChange >= changes.length - 1;
     }
+    // 文件行加载后固定，替换文件时新的视图节点会重新建立索引。
+    const changeIndexes = new WeakMap();
     function indexChanges(block) {
         const group = block.querySelector('[data-view="' + window._cv + '"]');
-        const rows = group.querySelectorAll('.du-row, .ds-pair');
-        changes = [];
-        let changedBefore = false;
-        rows.forEach(function(row) {
-            const changed = ['added','deleted','modified'].includes(row.dataset.type);
-            if (changed && !changedBefore) changes.push(row);
-            changedBefore = changed;
-        });
+        changes = changeIndexes.get(group);
+        if (!changes) {
+            changes = [];
+            let changedBefore = false;
+            group.querySelectorAll('.du-row, .ds-pair').forEach(function(row) {
+                const changed = ['added','deleted','modified'].includes(row.dataset.type);
+                if (changed && !changedBefore) changes.push(row);
+                changedBefore = changed;
+            });
+            changeIndexes.set(group, changes);
+        }
         currentChange = Math.min(currentChange, Math.max(changes.length - 1, 0));
         updateNav();
     }
@@ -268,7 +273,6 @@ body.picker-open .sidebar {display:flex; position:absolute; left:8px; top:43px; 
                 const sideElement = splitSide || cell;
                 const side = sideElement.previousElementSibling ? '新版' : '旧版';
                 const row = cell.closest('.du-row, .ds-pair');
-                const code = (splitSide || row).querySelector('.du-code, .ds-code').textContent;
                 const view = row.parentElement.dataset.view;
                 const key = [block.id, side, line].join('/');
                 if (!anchors.has(key)) anchors.set(key, {});
@@ -315,6 +319,7 @@ body.picker-open .sidebar {display:flex; position:absolute; left:8px; top:43px; 
                         if (!body || submit.disabled) return;
                         submit.disabled = cancel.disabled = input.disabled = true;
                         const path = window._dm[Number(block.id.slice(5))].path;
+                        const code = (splitSide || row).querySelector('.du-code, .ds-code').textContent;
                         const message = '审阅 ' + path + '（' + label + '）\n' + '> ' + code + '\n' + body;
                         channel.objects.review.appendDraft(message, function(error) {
                             if (error) {

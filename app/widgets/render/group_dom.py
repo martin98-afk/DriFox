@@ -7,6 +7,11 @@ GROUP_CSS = """
 /* 组内思考行原本自带 0.03 底，叠在分组底上会比其他行深一档；统一交给容器底色。 */
 .dfx-group-body .think-compact { background:transparent; }
 .dfx-group-body[data-live] { max-height:264px; overflow-y:auto; overflow-anchor:none; }
+[data-fold-motion] {
+    box-sizing:border-box !important; height:var(--dfx-fold-height) !important;
+    overflow:hidden !important; transition:none !important;
+}
+#tool-section #tool-content[data-fold-motion] { max-height:none !important; opacity:1; }
 .dfx-group-body[data-group-hidden] { display:none !important; }
 body.dfx-grouped #tool-section { display:none !important; }
 """
@@ -58,37 +63,61 @@ function _createGroupPanel() {
 }
 document.addEventListener('keydown', function(e) { if (e.key === 'Tab') document.body.classList.add('dfx-key-focus'); }, true);
 document.addEventListener('mousedown', function() { document.body.classList.remove('dfx-key-focus'); }, true);
-function _setGroupVisibility(node, hidden, animate) {
-    var previous = node._groupMotion;
-    if (previous && !hidden) return;
-    var wasHidden = node.hasAttribute('data-group-hidden');
-    if (!previous && wasHidden === hidden) return;
-    if (previous) {
-        previous.cancel();
-        node._groupMotion = null;
-        node.removeAttribute('data-group-motion');
+// 同一页上的折叠框共享一拍。所有高度写完才读取页面高度并通知 Qt。
+const foldFrames = new Map();
+let foldFrame = 0;
+function cancelFold(node) {
+    foldFrames.delete(node);
+    node.removeAttribute('data-fold-motion');
+    node.style.removeProperty('--dfx-fold-height');
+}
+function stepFolds(now) {
+    foldFrame = 0;
+    let finished = false;
+    for (const [node, motion] of foldFrames) {
+        const t = Math.min(1, Math.max(0, (now - motion.start) / 180));
+        if (!node.isConnected || t === 1) {
+            cancelFold(node);
+            motion.finish();
+            finished = true;
+        } else {
+            const height = motion.to + (motion.from - motion.to) * (1 - t) * (1 - t);
+            node.style.setProperty('--dfx-fold-height', height + 'px');
+        }
     }
-    if (animate) _groupHeightSync = true;
-    // 收起只提交最终高度，避免 WebView 和外层滚动区逐帧交错移动正文。
-    if (hidden || !animate || matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    const height = document.body.scrollHeight;
+    if (finished || height !== lastFoldHeight) reportHeight(true);
+    lastFoldHeight = height;
+    if (foldFrames.size) foldFrame = requestAnimationFrame(stepFolds);
+}
+let lastFoldHeight = -1;
+function startFold(node, from, to, opened, finish) {
+    // 超长卡片避免连续移动数屏内容。减少动态效果时直接应用自然高度。
+    if (Math.abs(from - to) < 1 || Math.max(from, to) > 4000 ||
+        matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        finish();
+        reportHeight(true);
+        return;
+    }
+    node.style.setProperty('--dfx-fold-height', from + 'px');
+    node.setAttribute('data-fold-motion', '');
+    foldFrames.set(node, {from, to, opened, finish, start:performance.now()});
+    if (!foldFrame) foldFrame = requestAnimationFrame(stepFolds);
+}
+function _setGroupVisibility(node, hidden, animate) {
+    const previous = foldFrames.get(node);
+    if (previous ? previous.opened === !hidden : node.hasAttribute('data-group-hidden') === hidden) return;
+    const from = node.getBoundingClientRect().height;
+    cancelFold(node);
+    if (!animate || !node.isConnected) {
         node.toggleAttribute('data-group-hidden', hidden);
         return;
     }
     node.removeAttribute('data-group-hidden');
-    var to = node.getBoundingClientRect().height;
-    if (to < 1) return;
-    var motion = node.animate([
-        {height:'0px', opacity:0, overflow:'hidden'},
-        {height:to+'px', opacity:1, overflow:'hidden'}
-    ], {duration:180, easing:'cubic-bezier(.22,.61,.36,1)', fill:'both'});
-    node._groupMotion = motion;
-    node.setAttribute('data-group-motion', '');
-    motion.onfinish = function() {
-        if (node._groupMotion !== motion) return;
-        node.removeAttribute('data-group-motion');
-        node._groupMotion = null; motion.cancel();
-        if (node.isConnected) reportHeightDebounced();
-    };
+    const to = hidden ? 0 : node.getBoundingClientRect().height;
+    startFold(node, from, to, !hidden, function() {
+        node.toggleAttribute('data-group-hidden', hidden);
+    });
 }
 window._applyMessageGroups = function(groups, streaming, layoutKey) {
     // 完成态布局（含历史回放）已定型，让外层采用本批实测高度。

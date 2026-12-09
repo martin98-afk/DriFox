@@ -77,13 +77,11 @@ def test_compact_grouped_stream(qapp, qtbot, compact_output_plugin):
                 heights = js('window._heights')
                 card.heightChanged.disconnect(viewer_heights.append)
                 bar.valueChanged.disconnect(positions.append)
-                if opening:
-                    assert len(set(heights)) >= 3, heights
-                    assert len(set(viewer_heights)) >= 3, viewer_heights
-                else:
-                    assert set(heights) == {0}, heights
-                    assert len(set(viewer_heights)) == 1, viewer_heights
-                    assert positions == [bar.maximum()], positions
+                assert len(set(heights)) >= 3, heights
+                assert len(set(viewer_heights)) >= 3, viewer_heights
+                if not opening:
+                    assert heights[-1] == 0
+                    assert bar.value() == bar.maximum(), positions
                     def text_viewport_y():
                         origin = card.viewer.mapTo(window.viewport(), QPoint()).y()
                         return origin + js("document.querySelector('[data-block-kind=text]').getBoundingClientRect().top")

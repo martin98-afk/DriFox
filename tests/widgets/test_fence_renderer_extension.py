@@ -270,7 +270,7 @@ class TestFenceAssets:
         # 内置 fence（```widget）无插件替它声明权限，由宿主兜底合入 ——
         # 即便一个插件渲染器都没注册，perms 也必须含 widget 条目，
         # 否则 widget 的桥会全空。
-        assert json.loads(perms_js) == {"widget": ["theme", "sendPrompt", "appendDraft", "storage"]}
+        assert json.loads(perms_js) == {"widget": ["theme", "sendPrompt", "storage"]}
         assert sig == ()
 
     def test_assets_for_skeleton_collects_registered(self, tmp_path):

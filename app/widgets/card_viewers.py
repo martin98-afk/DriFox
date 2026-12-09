@@ -33,7 +33,6 @@ from PyQt5.QtCore import (
     QThread,
     Qt,
     QTimer,
-    QTimerEvent,
     QUrl,
     QVariantAnimation,
     pyqtSignal,
@@ -50,6 +49,7 @@ from PyQt5.QtGui import (
     QPixmap,
     QTextCursor,
     QTextDocument,
+    QTouchDevice,
     QWheelEvent,
 )
 from PyQt5.QtWidgets import (
@@ -550,15 +550,6 @@ class ConsoleMonitorPage(QObject):
                     pass
             elif "context_lost" in msg:
                 self._handle_context_lost()
-            elif msg.startswith("pywebview_action:widget_draft:"):
-                import base64
-
-                try:
-                    draft = base64.b64decode(msg.split(":", 2)[2], validate=True).decode()
-                except (ValueError, UnicodeError):
-                    return
-                if draft.strip() and len(draft) <= 8192:
-                    _defer_emit(self, lambda: self.contextActionRequested.emit(draft, "append_draft"))
             elif "fence_prompt:" in msg:
                 # 插件 fence 的 sendPrompt 桥 → 复用 <ask> 追问管线
                 # （contextActionRequested + "ask"，与 <ask> 标签同一条链路）
@@ -861,6 +852,7 @@ class CodeWebViewer(ServoView):
     def __init__(self, parent=None, light=False, *, _shared_chat_owner=None):
         owner = chat_servo_owner(parent) if _shared_chat_owner is None else _shared_chat_owner
         super().__init__(parent, transparent=True, chat_owner=owner)
+        self._ignore_multi_touch = False
         self._full_card_height = False
         self._band_pending = None
         self._band_input = []
@@ -1467,10 +1459,27 @@ class CodeWebViewer(ServoView):
         RenderCrashQueue.get_instance().enqueue(self)
 
     def event(self, event):
-        """拦截 WebEngine 事件"""
-        # 处理上下文丢失
-        if event.type() == QTimerEvent and hasattr(self, "_context_lost_timer"):
-            pass
+        kind = event.type()
+        if kind == QEvent.NativeGesture and event.gestureType() in (Qt.ZoomNativeGesture, Qt.SmartZoomNativeGesture):
+            event.accept()
+            return True
+        if kind in (QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd, QEvent.TouchCancel):
+            # 触控板滚动由 Qt 单独派发像素滚轮。再把两个触点送进 Servo 会同时触发捏合。
+            device = event.device()
+            if device is not None and device.type() == QTouchDevice.TouchPad:
+                event.accept()
+                return True
+            if kind == QEvent.TouchBegin:
+                self._ignore_multi_touch = False
+            if len(event.touchPoints()) > 1 and not self._ignore_multi_touch:
+                # 触屏仍可单指滚动。第二指加入时取消 Servo 已收到的按下，直到整组抬起。
+                super().event(QEvent(QEvent.TouchCancel))
+                self._ignore_multi_touch = True
+            if self._ignore_multi_touch:
+                if kind in (QEvent.TouchEnd, QEvent.TouchCancel):
+                    self._ignore_multi_touch = False
+                event.accept()
+                return True
         return super().event(event)
 
     @classmethod
@@ -4695,16 +4704,6 @@ class CodeWebViewer(ServoView):
                     /* 折叠过渡：高度 0 时禁用滚动，避免用户看到残留滚动条 */
                     transition: max-height 200ms ease, opacity 160ms ease;
                 }}
-                /* 大型工具区直接切换高度，避免数百个高亮节点参与 200ms 的连续重排。
-                   内容仍保留淡入淡出，用户能感知状态变化。 */
-                #tool-section[data-heavy="true"] #tool-content {{
-                    transition: opacity 120ms ease;
-                }}
-                #tool-section[data-heavy="true"] #tool-content > .tool-block,
-                #tool-section[data-heavy="true"] #tool-content > .think-block,
-                #tool-section[data-heavy="true"] #tool-content > .think-streaming {{
-                    animation: none;
-                }}
                 #tool-section[data-collapsed="true"] #tool-content {{
                     max-height: 0;
                     opacity: 0;
@@ -4867,102 +4866,23 @@ class CodeWebViewer(ServoView):
                     }}
                 }};
 
-                const foldFrames = new Map();
                 function animateCollapsible(block, expand) {{
                     const body = block.querySelector('.cm-collapsible__body');
                     if (!body) return;
-                    if (foldFrames.has(body)) {{
-                        cancelAnimationFrame(foldFrames.get(body));
-                        foldFrames.delete(body);
-                    }}
-
-                    // 分组内只提交一次最终高度，让外层 Qt 卡片和组内滚动区同时落位。
-                    if (block.classList.contains('tool-block') && block.closest('.dfx-group-body, #tool-content')) {{
-                        syncExpandedAttrs(block, expand);
-                        body.style.transition = 'none';
-                        body.style.height = expand ? 'auto' : '0px';
-                        body.style.opacity = expand ? '1' : '0';
-                        reportHeight(true);
-                        return;
-                    }}
-
-                    // 高亮 diff / 终端输出的布局成本远高于普通文本。大块内容直达终态，
-                    // 小块只保留短过渡，避免连续 height 写入拖慢整页重排。
-                    const ANIM_DURATION = 120;
-                    const startTime = performance.now();
-                    const startHeight = body.getBoundingClientRect().height;
-                    // 刚注入的大 body（见 _fillToolBody 的 data-body-bytes）：直接落终态，
-                    // 展开前测 scrollHeight 会为这份新内容多付一次完整布局。
-                    const bigInjected = expand && (parseInt(body.dataset.bodyBytes || '0', 10) > 60000);
-                    const endHeight = (expand && !bigInjected) ? body.scrollHeight : 0;
-                    const heavyVisual = !!body.querySelector(
-                        '.tool-diff-inline, .code-container, .echarts-container, pre'
-                    );
-                    const reducedMotion = !!(
-                        window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches
-                    );
-
-                    // 立即更新展开状态
+                    const from = body.getBoundingClientRect().height;
                     syncExpandedAttrs(block, expand);
-
-                    // 大块瞬时开合：height 逐帧变化会让整块内容重排（实测含 8k span
-                    // 的 diff 块展开掉到 30fps、峰值 66ms），超阈值直接落终态，
-                    // 只付一次布局（30~50ms），不做 220ms 的连续掉帧。
-                    if (reducedMotion || bigInjected || heavyVisual || Math.max(startHeight, endHeight) > 720) {{
-                        body.style.transition = 'none';
-                        body.style.height = expand ? 'auto' : '0px';
-                        body.style.opacity = expand ? '1' : '0';
-                        body.style.overflow = expand ? '' : 'hidden';
-                        reportHeight(true);
-                        return;
-                    }}
-
-                    // height 由下面逐帧写，CSS 的 height transition 必须让位；
-                    // opacity 交给 CSS transition：逐帧写半透明整块文本的重绘成本
-                    // 白给，视觉上也看不出差别。
-                    const isCollapsing = !expand;
-                    body.style.transition = 'opacity ' + ANIM_DURATION + 'ms ease';
-                    body.style.height = startHeight + 'px';
+                    body.style.transition = 'none';
+                    body.style.height = expand ? 'auto' : '0px';
                     body.style.opacity = expand ? '1' : '0';
-                    // 立即设置 overflow 防止内容泄漏
-                    body.style.overflow = 'hidden';
-
-                    // 强制重绘，确保第一帧从正确的 startHeight 开始
-                    void body.offsetHeight;
-
-                    function tick(now) {{
-                        if (!body.isConnected) {{
-                            foldFrames.delete(body);
-                            reportHeightDebounced();
-                            return;
-                        }}
-                        const elapsed = now - startTime;
-                        const progress = Math.min(elapsed / ANIM_DURATION, 1);
-                        // 使用 easeOutQuad 缓动
-                        const eased = 1 - (1 - progress) * (1 - progress);
-
-                        const currentHeight = isCollapsing 
-                            ? startHeight * (1 - eased)  // 从 startHeight 减少到 0
-                            : startHeight + (endHeight - startHeight) * eased;
-                        body.style.height = currentHeight + 'px';
-
-                        if (progress < 1) {{
-                            foldFrames.set(body, requestAnimationFrame(tick));
-                        }} else {{
-                            // 动画结束：设置最终状态
-                            body.style.height = expand ? 'auto' : '0px';
-                            // 交还 CSS 管辖（.cm-collapsible__body 自带 opacity transition）
-                            body.style.transition = '';
-                            // 折叠后保持 overflow hidden，防止内容溢出导致文档高度波动
-                            if (!expand) body.style.overflow = 'hidden';
-                            else body.style.overflow = '';
-                            foldFrames.delete(body);
-                            // 折叠已落位，外层卡片同步采用实测高度。
-                            reportHeight(true);
-                        }}
-                    }}
-
-                    foldFrames.set(body, requestAnimationFrame(tick));
+                    body.style.overflow = expand ? '' : 'hidden';
+                    cancelFold(body);
+                    const to = body.getBoundingClientRect().height;
+                    // 收起过程仍需可见，完成后交还折叠态的透明度。
+                    body.style.opacity = '1';
+                    startFold(body, from, to, expand, function() {{
+                        body.style.opacity = expand ? '1' : '0';
+                        body.style.transition = '';
+                    }});
                 }}
 
                 // ===== 工具块 body 懒注入（折叠态 / 工具区整体折叠时的全部块）=====
@@ -6996,7 +6916,7 @@ class CodeWebViewer(ServoView):
                         }}
                     }} catch (_e4) {{}}
                     var prefix = (explicitToggle === true || _groupHeightSync) ? 'pywebview_group_height:' : 'pywebview_height:';
-                    if (_groupHeightSync && !document.querySelector('[data-group-motion]')) _groupHeightSync = false;
+                    if (_groupHeightSync && !foldFrames.size) _groupHeightSync = false;
                     console.log(prefix + h + '|' + (_b.scrollTop|0) + '|' + (_b.clientHeight|0) + '|' + (_rd ? '1' : '0') + '|' + _cl + '|' + _ins);
                 }}
                 // 批量报告高度：合并同一帧内的多次请求，动画期间仍暂停报告。
@@ -7371,26 +7291,23 @@ class CodeWebViewer(ServoView):
                     // 坞态（流式中）：新条目进入后自动滚底
                     if (window._streamingActive && window._toolCompactMode) _scrollToolContentToBottom();
                 }}
-                // 工具与思考区头部折叠/展开：用 transitionend 精确监听动画结束，
-                // 替代不可靠的 setTimeout(220) —— 动画时长若被 CSS 改动会失准
+                // 手动开合按工具区自然高度插值，自动开合仍走 CSS 过渡。
                 function _toggleToolSection(sep, evt) {{
                     var toolSection = document.getElementById('tool-section');
                     if (!sep || !toolSection) return;
                     if (evt) {{ evt.stopPropagation(); evt.preventDefault(); }}
                     var collapsed = toolSection.getAttribute('data-collapsed') === 'true';
                     var toolContent = document.getElementById('tool-content');
-                    var heavySection = !!toolContent && (
-                        toolContent.scrollHeight > 720 ||
-                        !!toolContent.querySelector('.tool-diff-inline, .code-container, .echarts-container, pre')
-                    );
-                    toolSection.setAttribute('data-heavy', heavySection ? 'true' : 'false');
-                    // 过渡期间抑制中间态高度报告，结束后终值单报（替代旧 transitionend+setTimeout 双报告）
-                    if (!heavySection) _beginToolSectionTransition(true);
-                    toolSection.setAttribute('data-collapsed', collapsed ? 'false' : 'true');
-                    sep.setAttribute('aria-expanded', collapsed ? 'true' : 'false');
-                    // 展开工具区：区内懒注入块的 body 内容此刻才需要构造
-                    if (collapsed) window._requestLazyToolBodiesIn(document.getElementById('tool-content'));
-                    if (heavySection) reportHeight(true);
+                    const from = toolContent.getBoundingClientRect().height;
+                    cancelFold(toolContent);
+                    toolContent.style.transition = 'none';
+                    toolSection.setAttribute('data-collapsed', String(!collapsed));
+                    sep.setAttribute('aria-expanded', String(collapsed));
+                    if (collapsed) window._requestLazyToolBodiesIn(toolContent);
+                    const to = toolContent.getBoundingClientRect().height;
+                    startFold(toolContent, from, to, collapsed, function() {{
+                        toolContent.style.transition = '';
+                    }});
                     try {{ sessionStorage.setItem('_toolSectionCollapsed', collapsed ? '0' : '1'); }} catch(_err) {{}}
                 }}
                 // SVG 图形节点也要能挂 .context-tag：<g class="context-tag"
@@ -7431,6 +7348,26 @@ class CodeWebViewer(ServoView):
                     }}, 240);
                 }});
                 document.addEventListener('click', e => {{
+                    // 保留 summary 内链接和按钮的原生行为。带 name 的互斥组由浏览器处理。
+                    const detailSummary = e.target.closest?.('summary');
+                    const detail = detailSummary?.parentElement;
+                    if (!e.defaultPrevented && detail?.localName === 'details' && !detail.hasAttribute('name') &&
+                        detail.querySelector(':scope > summary') === detailSummary &&
+                        !e.target.closest('a,button,input,select,textarea,[contenteditable]') &&
+                        !matchMedia('(prefers-reduced-motion: reduce)').matches) {{
+                        const previous = foldFrames.get(detail);
+                        const opened = previous ? !previous.opened : !detail.open;
+                        const from = detail.getBoundingClientRect().height;
+                        cancelFold(detail);
+                        e.preventDefault();
+                        detail.open = true;
+                        const box = detail.getBoundingClientRect();
+                        const style = getComputedStyle(detail);
+                        const to = opened ? box.height : detailSummary.getBoundingClientRect().bottom - box.top +
+                            parseFloat(style.paddingBottom) + parseFloat(style.borderBottomWidth);
+                        startFold(detail, from, to, opened, function() {{ detail.open = opened; }});
+                        return;
+                    }}
                     const sep = e.target.closest('#tool-separator');
                     if (sep) {{
                         _toggleToolSection(sep, e);
@@ -7992,9 +7929,7 @@ class CodeWebViewer(ServoView):
                     function _reply(v) {{
                         try {{ f.contentWindow.postMessage({{ __drifoxWidgetHost: 1, t: 'reply', id: msg.id, v: v }}, '*'); }} catch (err) {{}}
                     }}
-                    if (msg.m === 'appendDraft' && G.appendDraft && typeof msg.a === 'string' && msg.a.length <= 8192) {{
-                        console.log('pywebview_action:widget_draft:' + _b64EncodeUtf8(msg.a));
-                    }} else if (msg.m === 'sendPrompt' && G.sendPrompt) {{
+                    if (msg.m === 'sendPrompt' && G.sendPrompt) {{
                         console.log('pywebview_action:fence_prompt:' + _b64EncodeUtf8(String(msg.a || '')));
                         _reply(true);
                         return;
@@ -9672,8 +9607,8 @@ class CodeWebViewer(ServoView):
             # 阶段已经落定，即使尾部只变了元数据也要离开纯文本快路径、重新分组。
             return None
         _text = str(blk.get("text") or "")
-        # 协议思考须经过标签解析，长文本也不能当作普通正文追加。
-        if "<think>" in _text:
+        # 人格卡与思考等协议块须经过渲染器，长文本也不能降级成普通正文。
+        if "<" in _text and _text_has_protocol_tag(_text):
             return None
         if ("<" in _text and any(tag in _text.lower() for tag in ("<svg", "<style"))) or (
             self._tool_compact_mode and ("```" in _text or "~~~" in _text)
@@ -11379,24 +11314,18 @@ class CodeWebViewer(ServoView):
             }}
         """)
 
-        # 复制
-        # ⚠️ 必须 lambda 转接：QAction.triggered 带一个 bool(checked) 实参，
-        # 直连 self._copy_to_clipboard 会把该 bool 灌进首个形参 copy_selection，
-        # 默认值 True 被静默覆盖为 False → 右键永远复制全文（选区形同虚设）。
-        copy_action = menu.addAction(get_icon("复制"), "复制")
-        copy_action.triggered.connect(lambda checked=False: self._copy_to_clipboard(copy_selection=True))
-        # 引用到对话框（参考 codex 的 selection 引用：优先页面选区，无选区引用整条回复）
-        # 选区必须在构建菜单时取快照：菜单弹出/关闭过程中 WebEngine 选区可能被清掉
-        if self._card_role() == "assistant":
+        # 菜单接管焦点时网页选区可能消失；复制和引用共用打开菜单时的快照。
+        try:
+            selected = self.page().selectedText().replace("\u2029", "\n")
+        except (AttributeError, RuntimeError):
             selected = ""
-            try:
-                selected = self.page().selectedText().replace("\u2029", "\n").strip()
-            except Exception:
-                selected = ""
-            quote_text = selected or self.get_plain_text().strip()
+        copy_action = menu.addAction(get_icon("复制"), "复制")
+        copy_action.triggered.connect(lambda checked=False: self._copy_to_clipboard(selection_snapshot=selected))
+        if self._card_role() == "assistant":
+            quote_text = selected.strip() or self.get_plain_text().strip()
             quote_action = menu.addAction(
                 get_icon("message-square-text"),
-                "引用选中内容到对话框" if selected else "引用整条回复到对话框",
+                "引用选中内容到对话框" if selected.strip() else "引用整条回复到对话框",
             )
             quote_action.setEnabled(bool(quote_text))
             quote_action.triggered.connect(
@@ -11494,7 +11423,7 @@ class CodeWebViewer(ServoView):
             except Exception:
                 pass
 
-    def _copy_to_clipboard(self, copy_selection: bool = True):
+    def _copy_to_clipboard(self, copy_selection: bool = True, selection_snapshot: str | None = None):
         """复制内容到剪贴板（使用系统原生 API）
 
         优先复制页面选中文本（右键菜单标准行为），无选中时降级复制全文。
@@ -11512,7 +11441,9 @@ class CodeWebViewer(ServoView):
         # 优先复制选中文本：QWebEnginePage.selectedText() 返回 DOM 选区，
         # 无选中时返回空字符串；\u2029 为 WebEngine 块级换行分隔符，规范化为 \n。
         try:
-            selected = self.page().selectedText() if copy_selection else ""
+            selected = selection_snapshot
+            if selected is None:
+                selected = self.page().selectedText() if copy_selection else ""
             if selected:
                 text = selected.replace("\u2029", "\n")
             else:
@@ -12377,10 +12308,11 @@ class CodeWebViewer(ServoView):
         super().leaveEvent(event)
 
     def wheelEvent(self, event: QWheelEvent):
+        if event.modifiers() & Qt.ControlModifier:
+            event.accept()
+            return
         if self._full_card_height and (event.pixelDelta().y() or event.angleDelta().y()):
-            if event.modifiers() & Qt.ControlModifier:
-                super().wheelEvent(event)
-            elif not self._route_wheel_to_chat_area(event):
+            if not self._route_wheel_to_chat_area(event):
                 event.ignore()
             return
         route = self._route_wheel_armed if self._wheel_inner_armed else self._route_wheel_to_chat_area

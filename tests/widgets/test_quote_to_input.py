@@ -193,3 +193,28 @@ def test_menu_quote_disabled_when_empty(qapp, monkeypatch):
     action = _quote_action(menu)
     assert action is not None and action.enabled is False
 
+
+@pytest.mark.parametrize(
+    ("selection", "expected"),
+    [("    first()\u2029    second()  ", "    first()\n    second()  "), ("", "整条回复")],
+    ids=["indented-selection", "whole-reply"],
+)
+def test_context_menu_copy_uses_selection_at_open(qtbot, selection, expected):
+    from PyQt5.QtCore import QPoint
+    from PyQt5.QtWidgets import QApplication
+
+    from app.widgets.card_viewers import CodeWebViewer
+
+    view = CodeWebViewer()
+    qtbot.addWidget(view)
+    view._markdown_text = "整条回复"
+    view.page()._selected_text = selection
+    view._show_context_menu(QPoint(0, 0))
+    menu = view._current_context_menu
+    try:
+        view.page()._selected_text = "菜单打开之后的选区"
+        next(action for action in menu.actions() if action.text() == "复制").trigger()
+        assert QApplication.clipboard().text() == expected
+    finally:
+        menu.close()
+        view.shutdownRenderer()

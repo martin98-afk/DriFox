@@ -151,3 +151,39 @@ def test_inner_scrollable_signal_wired():
     assert "_wheel_belongs_to_outer" in src, "兜底判据必须含内层容器可滚性"
     # JS 侧必须真的回传第 6 字段（探针验证过 tool-content 能滚但 body 几何不动）
     assert "+ '|' + _ins" in src, "reportHeight 必须携带内层可滚字段"
+
+
+def test_message_card_trackpad_scroll_does_not_send_pinch_or_zoom(viewer, monkeypatch):
+    from PyQt5.QtCore import QEvent
+    from PyQt5.QtGui import QNativeGestureEvent, QTouchDevice, QTouchEvent
+
+    point = QPointF(30, 30)
+    device = QTouchDevice()
+    device.setType(QTouchDevice.TouchPad)
+    commands = []
+    monkeypatch.setattr(viewer, "_send_pointer", lambda cmd, pos, **kw: commands.append((cmd, kw)))
+    viewer.controlWheel.connect(lambda *args: commands.append(("zoom", args)))
+    viewer.set_full_card_height(True)
+    monkeypatch.setattr(
+        viewer, "_route_wheel_to_chat_area", lambda e: commands.append(("scroll", e.pixelDelta().y())) or True
+    )
+
+    class TwoFingers(QTouchEvent):
+        def touchPoints(self):
+            return [
+                SimpleNamespace(state=lambda: Qt.TouchPointPressed, id=lambda i=i: i, pos=lambda: point) for i in (1, 2)
+            ]
+
+    viewer.event(TwoFingers(QEvent.TouchBegin, device))
+    viewer.event(QTouchEvent(QEvent.TouchEnd, device))
+    assert commands == []
+    for delta in (20, -20):
+        for modifiers in (Qt.NoModifier, Qt.ControlModifier):
+            event = QWheelEvent(
+                point, point, QPoint(0, delta), QPoint(), Qt.NoButton, modifiers, Qt.ScrollUpdate, False
+            )
+            QApplication.sendEvent(viewer, event)
+    assert commands == [("scroll", 20), ("scroll", -20)]
+    for gesture in (Qt.ZoomNativeGesture, Qt.SmartZoomNativeGesture):
+        event = QNativeGestureEvent(gesture, device, point, point, point, 0.25, 0, 0)
+        assert viewer.event(event) and event.isAccepted()

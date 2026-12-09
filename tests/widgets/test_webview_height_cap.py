@@ -1,5 +1,7 @@
 """Servo 卡片按物理纹理和整帧内存预算确定实际高度。"""
 
+import pytest
+
 from app.widgets.card_viewers import CodeWebViewer
 from app.widgets.message_card import (
     _PHYSICAL_TEXTURE_LIMIT,
@@ -205,9 +207,10 @@ def test_streaming_card_reflows_during_window_resize(qtbot):
     card.set_resize_preview_mode(False)
 
 
-def test_idle_card_shrinks_on_overflowing_details_toggle(qtbot):
+@pytest.mark.parametrize("streaming", [False, True], ids=["completed", "stream-paused"])
+def test_card_shrinks_on_overflowing_details_toggle(qtbot, streaming):
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
-    import pytest
+
     from app.widgets.message_card import MessageCard
     from app.widgets.servo_view import servo_host_path
 
@@ -221,28 +224,49 @@ def test_idle_card_shrinks_on_overflowing_details_toggle(qtbot):
     layout.addStretch()
     host.resize(750, 600)
     host.show()
+    if streaming:
+        card.start_streaming_anim()
     card.ensure_rendered()
     view = card.viewer
     qtbot.waitUntil(lambda: view._is_js_ready, timeout=15000)
-    js = view._run_js_sync
-    js("""window.foldTestContent = document.querySelector('#content-placeholder');
-          foldTestContent.innerHTML = '<div style="position:relative;height:80px"><details open style="position:absolute">' +
-              '<summary>详情</summary><div style="height:470px">正文</div></details></div>'; reportHeight();""")
-    qtbot.waitUntil(lambda: view.height() > 450 and card.height() >= view.height() and card.height() == card.sizeHint().height())
-    overhead = card.height() - view.height()
-    for opened in (False, True, False):
-        js("foldTestContent.querySelector('summary').click()")
-        target = js("document.body.scrollHeight") + 2
-        assert (target > 450) == opened
-        def settled():
-            assert abs(view.height() - target) <= 2, (opened, view.height(), target, view._document_height)
-            assert abs(card.height() - overhead - target) <= 2, (opened, card.height(), overhead, target)
-        qtbot.waitUntil(settled)
-    card.cleanup()
+    try:
+        js = view._run_js_sync
+        if streaming:
+            card.append_text("第一段正文。\n\n")
+            qtbot.waitUntil(
+                lambda: js("document.querySelector('#content-placeholder').textContent.includes('第一段正文')")
+            )
+        js("""window.foldTestContent = document.querySelector('#content-placeholder');
+              foldTestContent.innerHTML = '<div style="position:relative;height:80px"><details open style="position:absolute">' +
+                  '<summary>详情</summary><div style="height:470px">正文</div></details></div>'; reportHeight();""")
+        qtbot.waitUntil(
+            lambda: view.height() > 450 and card.height() >= view.height() and card.height() == card.sizeHint().height()
+        )
+        overhead = card.height() - view.height()
+        for opened in (False, True, False):
+            js("foldTestContent.querySelector('summary').click()")
+
+            def toggled():
+                state = js("""(() => {
+                    const node = foldTestContent.querySelector('details');
+                    return [node.hasAttribute('open'), node.hasAttribute('data-fold-motion')];
+                })()""")
+                assert state == [opened, False], (opened, state)
+
+            qtbot.waitUntil(toggled)
+            target = js("document.body.scrollHeight") + 2
+            assert (target > 450) == opened
+
+            def settled():
+                assert abs(view.height() - target) <= 2, (opened, view.height(), target, view._document_height)
+                assert abs(card.height() - overhead - target) <= 2, (opened, card.height(), overhead, target)
+
+            qtbot.waitUntil(settled)
+    finally:
+        card.cleanup()
 
 
 def test_consecutive_folds_settle_both_bodies(qtbot):
-    import pytest
     from app.widgets.message_card import MessageCard
     from app.widgets.servo_view import servo_host_path
 
@@ -254,14 +278,26 @@ def test_consecutive_folds_settle_both_bodies(qtbot):
     card.ensure_rendered()
     view = card.viewer
     qtbot.waitUntil(lambda: view._is_js_ready, timeout=15000)
-    js = view._run_js_sync
-    js("""window.foldTestContent = document.querySelector('#content-placeholder');
-          foldTestContent.innerHTML = Array(2).fill('<div class="cm-collapsible" data-expanded="true">' +
-              '<button class="cm-collapsible__summary">收起</button><div class="cm-collapsible__body" style="height:auto">' +
-              '<div style="height:260px">正文</div></div></div>').join(''); reportHeight();""")
-    qtbot.waitUntil(lambda: view.height() > 520)
-    js("foldTestContent.querySelectorAll('button').forEach(b => b.click())")
-    qtbot.waitUntil(lambda: view.height() < 120, timeout=1500)
-    qtbot.waitUntil(lambda: js("Array.from(foldTestContent.querySelectorAll('.cm-collapsible__body'), b => b.offsetHeight)") == [0, 0])
-    qtbot.waitUntil(lambda: abs(view.height() - js("document.body.scrollHeight") - 2) <= 2)
-    card.cleanup()
+    try:
+        js = view._run_js_sync
+        js("""window.foldTestContent = document.querySelector('#content-placeholder');
+              foldTestContent.innerHTML = Array(2).fill('<div class="cm-collapsible" data-expanded="true">' +
+                  '<button class="cm-collapsible__summary">收起</button><div class="cm-collapsible__body" style="height:auto">' +
+                  '<div style="height:260px">正文</div></div></div>').join(''); reportHeight();""")
+        qtbot.waitUntil(lambda: view.height() > 520)
+        js("foldTestContent.querySelectorAll('button').forEach(b => b.click())")
+        qtbot.waitUntil(lambda: view.height() < 120, timeout=1500)
+        heights = "Array.from(foldTestContent.querySelectorAll('.cm-collapsible__body'), b => b.offsetHeight)"
+
+        def wait_for_heights(expected):
+            qtbot.waitUntil(
+                lambda: js(heights) == expected and abs(view.height() - js("document.body.scrollHeight") - 2) <= 2
+            )
+
+        wait_for_heights([0, 0])
+        js("for (let i = 0; i < 3; i++) foldTestContent.querySelector('button').click()")
+        wait_for_heights([260, 0])
+        js("foldTestContent.querySelector('button').click()")
+        wait_for_heights([0, 0])
+    finally:
+        card.cleanup()

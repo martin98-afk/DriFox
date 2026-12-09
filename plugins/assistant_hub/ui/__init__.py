@@ -609,13 +609,12 @@ def _render_kv_tag_card(content: str, ctx: dict, skin: dict) -> str:
     纯函数：可在后台渲染线程调用，禁止触碰 Qt widget。结构为单格
     <table class="layout-table">（主程序全局表格样式与滚动包裹均排除
     layout-table，避免命中斑马纹/边框/圆角外框），td 内 <br> 分行，
-    双端兼容 QLabel 富文本（QTextDocument）与 QWebEngineView。
+    双端兼容 Qt 富文本与 Servo 消息卡。
 
     空值键（值为空/无）不单独占行，收集后合并为末尾一行小灰字
     「风险 / 取舍：无」，压掉零信息行的高度噪音。
 
-    ctx: {tag, completed, compact}；流式未闭合（completed=False）渲染
-    单行占位，避免逐 chunk 闪大卡。
+    流式期间在相同的键值布局内更新，标签闭合时再合并空值键。
     """
     import html as _html
 
@@ -629,17 +628,12 @@ def _render_kv_tag_card(content: str, ctx: dict, skin: dict) -> str:
     key_sz = scale_font_size(12)
     title_sz = scale_font_size(12)
     sub_sz = scale_font_size(11)
-    if not bool(ctx.get("completed", True)):
-        verb = "推演中" if subtitle_esc == "行动推演" else "解析中"
-        return (
-            '<table class="layout-table" border="0" cellspacing="0" cellpadding="0" width="100%" '
-            'style="margin:6px 0; border:none; background:transparent;">'
-            '<tr><td style="border:none; border-left:2px solid '
-            f'{accent}; padding:3px 0 3px 12px; line-height:1.6;">'
-            f'<span style="color:{accent}; font-size:{title_sz}px; font-weight:bold;">{skin["icon"]} {title_esc}</span>'
-            f'<span style="color:{_MUTED}; font-size:{sub_sz}px;"> &#183; {verb}&#8230;</span>'
-            "</td></tr></table>"
-        )
+    completed = ctx.get("completed", True)
+    if not completed:
+        # 结束标签可能被拆在两个 chunk 之间，半个标签不能变成值的一部分。
+        tail = content.rfind("<")
+        if tail >= 0 and ("</" + skin["title"].lower() + ">").startswith(content[tail:].lower()):
+            content = content[:tail]
 
     # 标题 + 副题同一行（不换行），键值行以 <br> 分隔
     header = (
@@ -650,7 +644,7 @@ def _render_kv_tag_card(content: str, ctx: dict, skin: dict) -> str:
     body: List[str] = []
     empty_keys: List[str] = []
     for key, val in _kv_sections(content):
-        if key and val in _EMPTY_VALUES:
+        if completed and key and val in _EMPTY_VALUES:
             empty_keys.append(key)
             continue
         key_esc = _html.escape(key)

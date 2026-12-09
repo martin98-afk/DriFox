@@ -236,7 +236,6 @@ def hidden_imports():
 
 vendor_dir = "app/resources/web/vendor"
 bundle_data = [
-    ("app/resources/web/scatter.html", "app/resources/web"),
     ("app/resources/web/servo-scrollbars.js", "app/resources/web"),
     ("app/resources/web/servo-svg-motion.js", "app/resources/web"),
     ("plugins", "plugins"),

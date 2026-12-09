@@ -21630,11 +21630,7 @@ class OpenAIChatToolWindow(ToolWindow):
         sender._content_just_loaded = False
 
     def handle_recommended_question(self, content: str, action: str):
-        if action == "append_draft":
-            from app.widgets.diff_review_bridge import append_editor_draft
-
-            append_editor_draft(self.input_area, content)
-        elif action == "ask":
+        if action == "ask":
             self._clear_input_area()
             self.send_preset_question(content)
         elif action == "session":

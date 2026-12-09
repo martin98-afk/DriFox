@@ -84,6 +84,7 @@ def _make_card(streaming=True, height=200, applied=200, compact=True):
     card._streaming = streaming
     card.viewer = _ViewerStub(height=height, compact=compact)
     card._last_applied_viewer_height = applied
+    card._collapsed_report_height = None
     card._viewer_write_guard_until = 0.0
     card._stream_height_anim_active = False
     card._is_height_animating = False

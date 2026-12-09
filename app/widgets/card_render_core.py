@@ -831,7 +831,7 @@ def _render_render_fence(lang: str, code_content_raw: str) -> Optional[str]:
     lang = lang.lower()
     if lang.endswith('-incomplete') and _is_render_fence_lang(lang[:-11]):
         return _chart_failure('内容未显示：输出结束时，渲染块尚未闭合。', code_content_raw)
-    if lang in ("echarts-streaming", "mermaid-streaming", "html-streaming", "widget-streaming", "scatter-streaming", "svg-streaming"):
+    if lang in ("echarts-streaming", "mermaid-streaming", "html-streaming", "widget-streaming", "svg-streaming"):
         return _CHART_SKELETON_HTML
     # 插件注册的 fence 在流式期同样降级为占位：半截源码交给 render_func
     # 必然产出残缺节点，且内容每轮变化会让产物反复变更、高度抖动。
@@ -920,27 +920,19 @@ def _render_render_fence(lang: str, code_content_raw: str) -> Optional[str]:
     # widget 保留脚本并放进沙箱 iframe。内容**不**内联进主文档，只以 base64
     # 存在 data 属性里，由 JS 侧装配 —— 主文档开了 file:// 互访，脚本内联
     # 等于任意本地文件读取 + 外传，必须隔离。桥权限与插件 fence 同款。
-    if lang == "scatter":
-        from app.widgets.scatter_plot import scatter_document
-
-        try:
-            raw_widget = scatter_document(_unescape_html(code_content_raw))
-        except (ValueError, OSError) as error:
-            return _chart_failure(f"散点图无法显示：{error}", code_content_raw)
-    elif lang == "widget":
+    if lang == "widget":
         try:
             raw_widget = _unescape_html(code_content_raw)
         except Exception:
             raw_widget = code_content_raw
-        if not _HTML_WIDGET_HEAD_PATTERN.match(raw_widget) or len(raw_widget) > 200_000:
-            return None
-    if lang in {"widget", "scatter"}:
-        b64_widget = base64.b64encode(raw_widget.encode("utf-8")).decode("ascii")
-        widget_id = "wgt-" + hashlib.sha1(raw_widget.encode("utf-8")).hexdigest()[:12]
-        return (
-            f'<div id="{widget_id}" class="drifox-widget" data-fence-renderer="widget" '
-            f'data-widget-src="{b64_widget}" style="margin: 12px 0;"></div>'
-        )
+        if _HTML_WIDGET_HEAD_PATTERN.match(raw_widget) and len(raw_widget) <= 200_000:
+            b64_widget = base64.b64encode(raw_widget.encode("utf-8")).decode("ascii")
+            widget_id = "wgt-" + hashlib.sha1(raw_widget.encode("utf-8")).hexdigest()[:12]
+            return (
+                f'<div id="{widget_id}" class="drifox-widget" data-fence-renderer="widget" '
+                f'data-widget-src="{b64_widget}" style="margin: 12px 0;"></div>'
+            )
+        return None
 
     return None
 
@@ -1788,7 +1780,7 @@ def _has_unclosed_registered_tag(text: str) -> bool:
 _CHART_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*([\w+.-]+)", re.MULTILINE)
 # 只枚举行首围栏；正文行交给 C 层跳过，不再逐行切片、strip 和匹配。
 _CHART_FENCE_LINE_RE = re.compile(r"^[^\S\n]*(?:`{3}|~{3})[^\n]*", re.MULTILINE)
-_CHART_FENCE_LANGS = frozenset({"scatter", "echarts", "mermaid", "html", "widget", "svg"})
+_CHART_FENCE_LANGS = frozenset({"echarts", "mermaid", "html", "widget", "svg"})
 # chunk 边界切开标记的半截尾巴：行尾 1-3 个反引号/波浪（可能正在写 fence 开标记）
 # ⚠️ 本正则**禁止**直接对全文 search：`(?:^|\n)...$` 这类前缀分支 + 尾锚定，
 # expression model 无法跳到串尾，只能从头逐位尝试，实测 390KB 文本 7.4ms/次；
@@ -3966,7 +3958,7 @@ _SKELETON_CACHE_MAX = 48
 #   同组书写 → hover 规则从未生效，引用按钮永远 opacity:0，焦点处退回
 #   原生黄框。全部改 :focus + .pointer-focus 排除鼠标来源焦点。
 # 手动开合的最终高度直接同步到外层卡片。
-_SKELETON_CACHE_VERSION = 137
+_SKELETON_CACHE_VERSION = 138
 
 
 def _js_literal(value) -> str:
@@ -3992,7 +3984,7 @@ def _js_literal(value) -> str:
 # file:// 读取能力；iframe 内再叠一层 CSP 禁 connect-src / form-action /
 # base-uri。宿主能力经 postMessage 白名单暴露，与插件 fence 的 __drifoxBridge
 # 权限模型同款（theme / sendPrompt / storage）。
-_BUILTIN_FENCE_PERMS: dict = {"widget": ["theme", "sendPrompt", "appendDraft", "storage"]}
+_BUILTIN_FENCE_PERMS: dict = {"widget": ["theme", "sendPrompt", "storage"]}
 
 _WIDGET_CSP = (
     "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; "
@@ -4040,7 +4032,6 @@ _WIDGET_PRELUDE = """(function () {
   }
   window.__drifoxBridge = {
     getTheme: function () { return _call('getTheme'); },
-    appendDraft: function (text) { post({ t: 'call', m: 'appendDraft', a: String(text) }); },
     sendPrompt: function (t) { post({ t: 'call', m: 'sendPrompt', a: String(t) }); },
     storage: {
       get: function (k) { return _call('storage.get', k); },

@@ -30,7 +30,9 @@ def test_review_actions_in_servo(qtbot, tmp_path, monkeypatch):
     monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: opened.append(url.toLocalFile()))
     source = tmp_path / "a.py"
     source.touch()
-    html = DiffHtmlGenerator.generate_html_report("--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-old\n+new\n")
+    html = DiffHtmlGenerator.generate_html_report(
+        "--- a/a.py\n+++ b/a.py\n@@ -1,3 +1,3 @@\n-old\n+new\n context\n-last\n+next\n"
+    )
     with qtbot.waitSignal(view.loadFinished, timeout=30000):
         view.load_report(html)
 
@@ -41,11 +43,22 @@ def test_review_actions_in_servo(qtbot, tmp_path, monkeypatch):
         return result[0]
 
     qtbot.waitUntil(lambda: evaluate("!!document.querySelector('.line-action')"), timeout=10000)
+    for layout in ("unified", "split", "unified"):
+        evaluate(f"document.getElementById('btn-{layout}').click()")
+        assert evaluate("document.querySelector('.change-nav output').textContent") == "2"
+    evaluate("document.querySelector('.change-nav .next').click(); document.getElementById('btn-split').click()")
+    assert evaluate("document.querySelector('.change-nav output').textContent") == "1/2"
+    evaluate("document.querySelector('.change-nav .next').click()")
+    assert evaluate("document.querySelector('.change-nav output').textContent") == "2/2"
     evaluate("""document.querySelector('.open-source').click();
-        document.querySelector('.copy-path').click(); document.querySelector('.line-action').click();
+        document.querySelector('.copy-path').click();
+        document.querySelector('.diff-split .ds-pair .ds-side:last-child .line-action').click();
+        document.getElementById('btn-unified').click();
         const note=document.querySelector('textarea'); note.value='补充边界检查';
         note.dispatchEvent(new Event('input')); document.querySelector('[type=submit]').click()""")
     qtbot.waitUntil(lambda: "补充边界检查" in owner.input_area.toPlainText())
+    assert "新版第 1 行" in owner.input_area.toPlainText()
+    assert "> new\n补充边界检查" in owner.input_area.toPlainText()
     assert opened and source.samefile(opened[0])
     assert QApplication.clipboard().text() == "a.py"
 

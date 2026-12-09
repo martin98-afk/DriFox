@@ -46,9 +46,16 @@ def test_upper_group_keeps_reading_position(ui_app, qtbot):
         initial_y = header_y()
         collapsed = viewer.height()
         target = viewer
+        heights = []
+        viewer.groupHeightChanged.connect(heights.append)
+        reduce_motion = viewer._run_js_sync("matchMedia('(prefers-reduced-motion: reduce)').matches")
         qtbot.mouseClick(target, Qt.LeftButton, pos=header)
         qtbot.waitUntil(lambda: viewer.height() > collapsed + 10)
         qtbot.wait(350)
+        opened = viewer.height()
+        if not reduce_motion:
+            assert any(collapsed + 1 < h < opened - 1 for h in heights), heights
+        heights.clear()
         assert abs(header_y() - initial_y) <= 1
         bar.setValue(bar.maximum())
         bar.setValue(bar.value() + header_y() - initial_y)
@@ -73,6 +80,8 @@ def test_upper_group_keeps_reading_position(ui_app, qtbot):
             qtbot.mouseClick(target, Qt.LeftButton, pos=header)
             qtbot.waitUntil(lambda: abs(viewer.height() - collapsed) <= 2)
             qtbot.wait(400)
+            if not reduce_motion:
+                assert any(collapsed + 1 < h < opened - 1 for h in heights), heights
             assert not positions, positions
             assert abs(header_y() - initial_y) <= 1
             assert frames and all(abs(y - initial_avatar_y) <= 1 for y, _, _ in frames), sorted(set(frames))
@@ -128,7 +137,7 @@ def test_servo_card_height_after_content_recovers_and_tool_folds(ui_app, qtbot):
     viewer.groupHeightChanged.connect(measured.append)
     viewer._run_js_sync("cp.querySelector('button').click();")
     def height_matches():
-        return bool(measured and viewer.height() == measured[-1] and card.height() == overhead + measured[-1])
+        return bool(measured and measured[-1] < 100 and viewer.height() == measured[-1] and card.height() == overhead + measured[-1])
 
     qtbot.waitUntil(height_matches)
     assert viewer.height() < 100
