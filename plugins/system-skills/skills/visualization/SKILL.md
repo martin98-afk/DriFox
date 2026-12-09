@@ -1,12 +1,13 @@
 ---
 name: visualization
-description: 可视化优先输出技能。凡回答涉及以下场景必须先加载本技能，跳过本技能直接用纯文字回答是错误行为：讲解/教学/原理（为什么、怎么运作、是什么）、数据与对比（怎么选、区别、优缺点、趋势、曲线、占比、层级、分布）、架构/流程/时序/状态机、UI 设计与界面效果（长什么样、给个样式、怎么改好看）、指标与状态展示/监控总览、金融行情与 K 线、多维评分对比、流量/资金桑基流向、选型象限定位、里程碑时间线、数据周报、数学/物理公式与方程。产出通道：echarts 图表/mermaid 图/SVG 示意图/HTML widget（效果稿/指标卡/对比卡）/正文 LaTeX 公式（宿主 KaTeX 自动渲染）；复杂场景走场景配方。加载后先读通道选择表，各通道技术细节与模板按需读 references/。
+description: 可视化优先输出技能。凡回答涉及以下场景必须先加载本技能，跳过本技能直接用纯文字回答是错误行为：讲解/教学/原理（为什么、怎么运作、是什么）、数据与对比（怎么选、区别、优缺点、趋势、曲线、占比、层级、分布）、架构/流程/时序/状态机、UI 设计与界面效果（长什么样、给个样式、怎么改好看）、指标与状态展示/监控总览、金融行情与 K 线、多维评分对比、流量/资金桑基流向、选型象限定位、里程碑时间线、数据周报、数学/物理公式与方程、3D 立体结构/环形进度/发光光效/粒子着色器。产出通道：echarts 图表/mermaid 图/SVG 示意图/HTML widget（效果稿/指标卡/对比卡/CSS 3D/conic-gradient）/widget+WebGL 粒子与着色器/正文 LaTeX 公式（宿主 KaTeX 自动渲染）；复杂场景走场景配方。加载后先读通道选择表，各通道技术细节与模板按需读 references/。
 ---
 
 # DriFox 可视化输出规范
 
 > DriFox 用 Servo 0.8 渲染消息卡片。宿主把静态 HTML 与 SVG 注入正文，把交互脚本装入独立的 widget iframe。
 > 需要执行脚本时唯一通道是 ` ```widget ` 围栏（沙箱 iframe + `__drifoxBridge` 白名单）；` ```html ` 与内联 SVG 里的 `<script>` 一律不执行。
+> Servo 0.8 已实测支持：CSS 3D 透视（perspective/preserve-3d）、conic-gradient、color-mix、filter 发光、mix-blend-mode、CSS 动画，以及 widget 沙箱内的 WebGL 1/2 与 Canvas2D。能力矩阵与模板见 `references/servo-visual-capabilities.md`。
 
 ## 第一动作：先想视觉，再想文字
 
@@ -34,6 +35,8 @@ description: 可视化优先输出技能。凡回答涉及以下场景必须先�
 | 层级占比/多维评分/仪表盘/热力/桑基/K线/象限定位（中文标签） | ` ```echarts ` 代码块 | → `references/echarts-mermaid.md`（图型路由总表） |
 | 流程/时序/状态机/ER/甘特/象限选型（英文）/分支流/里程碑 | ` ```mermaid ` 代码块 | → `references/echarts-mermaid.md`（图型路由总表） |
 | UI 效果稿/指标卡/对比卡/交互组件 | 内联 HTML | → `references/html-widget.md` |
+| 3D 立体结构/倾斜卡片/空间层级/环形进度/仪表盘/发光光效 | 内联 HTML + CSS 3D/conic-gradient/filter | → `references/servo-visual-capabilities.md`（3D 与 conic 配方） |
+| 粒子/着色器/点云/手绘动画图表 | ` ```widget ` + WebGL/Canvas2D | → `references/servo-visual-capabilities.md`（WebGL 骨架） |
 | 要执行脚本的交互组件（滑块/输入联动/实时计算/stepper/点节点改状态） | ` ```widget ` 代码块 | → `references/html-widget.md`（「交互通道」节） |
 | 数学/物理公式、方程、推导 | 正文 LaTeX 定界符 | 宿主 KaTeX 自动渲染，规则见下节 |
 | 监控总览/选型报告/性能排查/数据周报（复合场景） | 配方组合 | → `references/playbooks.md` |
@@ -53,6 +56,7 @@ description: 可视化优先输出技能。凡回答涉及以下场景必须先�
 | `references/svg-guide.md` | 画任何 SVG 前**必读**：示意图三分法、CJK 字宽公式（不读中文必溢出）、间距公式、字体 style、arrow marker；带动画必读「CSS 动画」节 |
 | `references/echarts-mermaid.md` | 用 echarts/mermaid 前必读：图型路由总表、纯 JSON 约束（禁 formatter/回调/注释）、容器 400px 写死、流式行为 |
 | `references/html-widget.md` | HTML 带交互、UI 效果稿或用主题色前必读：UI 设计专项、Host API 交互桥、CSS 变量、9-ramp 色板、本地资源和 Servo 布局兼容性 |
+| `references/servo-visual-capabilities.md` | 用 3D/conic-gradient/发光/混合/WebGL/Canvas2D 前**必读**：Servo 0.8 实测支持与禁止清单（clip-path polygon、SVG 滤镜、SMIL、backdrop-filter 等写了不渲染） |
 | `references/templates.md` | 套指标卡/对比卡/数据记录卡/交互解释器/决策矩阵/时间线/进度清单/sparkline/状态徽章模板时 |
 | `references/playbooks.md` | 命中监控总览/选型报告/性能排查/数据周报等复合场景，或多图叙事排版时 |
 
@@ -63,6 +67,7 @@ description: 可视化优先输出技能。凡回答涉及以下场景必须先�
 3. 禁 `position: fixed`；外层容器透明，背景由宿主提供。
 4. SVG 里不引用外部资源。
 5. 宿主已深浅主题自适配（echarts init、CSS 变量注入），不写死背景色。
+6. **Servo 不渲染的特性禁止使用**：`clip-path: polygon()/path()`、SVG 滤镜（feGaussianBlur/feTurbulence）、SMIL、`backdrop-filter`、`mask-image`、`:has()`、container queries、`element.animate()`、`IntersectionObserver`、`getBBox()`。完整清单与替代方案见 `references/servo-visual-capabilities.md`。
 
 ## 交互通道（要执行 JS 时改用 widget 围栏）
 
@@ -129,6 +134,7 @@ description: 可视化优先输出技能。凡回答涉及以下场景必须先�
 - [ ] SVG viewBox 680，H 按最底元素算出；中文框宽用 CJK 公式算过
 - [ ] ` ```html ` / SVG 里无 `<script>`、无 `onclick=`、无 `sendPrompt`；追问用 `context-tag[data-type="ask"]`（SVG 图形节点也可挂）
 - [ ] 用 ` ```widget ` 时：脚本内联（禁外链 script）、无 `fetch`/`XHR`、数据写死在内容里
+- [ ] 未使用 Servo 不渲染特性（polygon 裁剪/SVG 滤镜/SMIL/backdrop-filter/:has 等，见能力矩阵）
 - [ ] 界面色用 CSS 变量，无硬编码 hex 界面色
 - [ ] 可视化块在回答后半段，图前有引入文字
 - [ ] 复杂度未超预算（节点数/嵌套层数/色系数）

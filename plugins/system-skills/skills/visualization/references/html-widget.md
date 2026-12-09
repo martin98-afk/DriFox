@@ -43,10 +43,24 @@
 
 ### Servo 布局与本地资源
 
-- Servo 0.8 实测支持 flex `gap`。用显式类选择父元素，普通 grid 自行定义列。当前宿主的 `:has()` 和 `subgrid` 探测未通过。
-- 对需要精确尺寸的组件，给出高度或 SVG `viewBox`。本版可以解析 `aspect-ratio: 2`，但实测 84px 宽的普通块仍按内容高度布局。
+- 布局实测：flex `gap` ✅、grid（`grid-template-columns/areas`、`auto-flow: dense`）✅、`aspect-ratio` 可解析、`position: sticky` ✅、`clamp()`/`dvh`/`inset` ✅。`:has()`、container queries、`subgrid` 不支持（`:is()`/`:where()`/`:focus-visible` 实测支持）；`:has()` 要改用显式类名。
+- 对需要精确尺寸的组件，给出高度或 SVG `viewBox`。`aspect-ratio` 在普通块上可解析，但 flex 子项高度仍建议显式给。
 - 消息里展示本地图片可用 Markdown 图片语法。独立插件页面可用 `WebView.load(QUrl.fromLocalFile(...))` 打开 HTML，或用 `setHtml(html, baseUrl)` 指定素材目录（目录 URL 保留结尾斜杠）。这两种入口都支持相对路径的 CSS、普通脚本和图片，包括带中文和空格的目录。
 - 消息中的 `widget` 围栏仍由宿主生成带 CSP 的沙箱 iframe。将数据和脚本内联，图片可用 data URL。普通消息的 HTML / SVG 继续走正文净化和事件委托。
+
+### 视觉增强（Servo 实测可用）
+
+| 效果 | 写法 | 备注 |
+|------|------|------|
+| 3D 透视/倾斜卡片 | `perspective` + `rotateX/Y` + `preserve-3d` | 真透视投影；角度 ≤25°；文字加 `backface-visibility:hidden` |
+| 环形进度/仪表盘/饼图 | `conic-gradient` | 角度 = 百分比×3.6deg；数据系列用 9-ramp |
+| 主题色派生 | `color-mix(in srgb, var(--accent) 12%, transparent)` | 底 8-12%、边 30-40%、悬停 60-70% |
+| 发光/景深 | `filter: drop-shadow()` / `blur()`、多层 `text-shadow` | 发光层 ≤3 层；亮色主题减半透明度 |
+| 光效叠加 | `mix-blend-mode: multiply/screen` | 容器加 `isolation:isolate` 防串色 |
+| 圆形/椭圆裁剪 | `clip-path: circle()/ellipse()/inset()` | **polygon/path 不渲染**，异形用 SVG `<clipPath>` |
+| 动效 | CSS `@keyframes` + `animation` | 包 `@media (prefers-reduced-motion: no-preference)`；`element.animate()` 不可用 |
+
+完整能力矩阵（含 WebGL/Canvas2D 与禁止清单）见 `servo-visual-capabilities.md`。
 
 ## 9-ramp 色板（数据编码专用）
 
