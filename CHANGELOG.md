@@ -1,4 +1,4 @@
-## [v0.8.0-beta] - 2026-12-09 (重新发布 #2)
+## [v0.8.0-beta] - 2026-12-10 (重新发布 #3)
 
 - 聊天、图表和插件网页使用 Servo 0.8。长消息按正文高度布局，按可视区域绘制，流式输出时随窗口宽度调整。
 - 工作台浏览器对 B 站视频页调用系统视频控件。Windows 使用 WebView2，macOS 使用 WKWebView，Linux 使用 WebKitGTK 4.1，需要 X11 或 XWayland 和系统媒体解码器。
@@ -6,7 +6,7 @@
 - Mermaid 在首次绘图时检测原生 JavaScript API，具备这些能力的引擎跳过 Chromium 83 的兼容脚本。
 - 欢迎页的历史、面板和会话信息图标使用当前主题配色。帧数据从管道进入 Qt 图像时减少一次整帧复制。
 
-自 v0.8.0-beta 首发以来的变更 | 提交数：27 · 文件变更：264 · +11630/-8199 | 贡献者：dingma, martin98-afk
+自 v0.8.0-beta 首发以来的变更 | 提交数：34 · 文件变更：279 · +13127/-8235 | 贡献者：dingma, martin98-afk, DriFox
 
 ### ✨ 新功能 (New Features)
 - **工作台浏览器起始页** (`plugins/browser/ui/start_page.py` · `plugins/browser/ui/browser_window.py`): 新增搜索框、常用站点与最近访问三块。Servo 宿主对非 remote 视图只放行「文档自身 URL」的导航，页内 `<a href>`、`location.assign`、`element.click` 触发的跨页跳转一律被拒，因此所有跳转经 WebChannel 回调 Python 由卡片 `setUrl` 完成；数据用 `runJavaScript` 注入而非重建文档，避免清空用户已输入的搜索词。
@@ -40,6 +40,16 @@
 
 ### 📚 文档 (Documentation) · 重新发布 #2 追加
 - **Servo 构建环境说明** (`docs/plugins/ui-workspace.md`): 补充构建机装有多套 LLVM 时 `CLANG_PATH`/`LIBCLANG_PATH` 的指向要求，以及各平台发布任务使用的 LLVM 版本。
+
+### ✨ 新功能 (New Features) · 重新发布 #3 追加
+- **流式正文不再整块重建** (`app/widgets/render/blocks.py` · `message_render.py` · `block_render.py`): 字符统计从末块 `:cc` 后缀改为固定 key 的独立块；含 think/tool 协议标签的活动文本块按闭合段拆成「稳定段 + 活动尾」，新块插入时上方已定型正文 identity 不变，不再整块删除重建导致重排重绘。
+- **隐藏视图暂停帧** (`app/widgets/servo_view.py` · `native/servo-host/src/main.rs` · `app/widgets/card_viewers.py`): ServoView 在 hide/show 事件切换 `PauseFrames`，宿主对隐藏页 `view.hide()` 停动画、降定时器下限、跳过绘制；暂停期 `_resize_page` 不下发尺寸，只释放帧映射（capacity=0）。子类可置 `_manage_hidden_frame_pause=False` 接管。
+- **分组高度上报节流** (`app/widgets/render/group_dom.py`): 折叠动画期间高度上报按工具区过渡节奏节流，不再每帧上报让可见消息文本随 60 Hz 高度变化抖动。
+- **Servo 网页剪贴板** (`native/servo-host/Cargo.toml`): 开启 servo `clipboard` feature，网页复制/粘贴走系统剪贴板，不再落到宿主进程内存的 fallback 假剪贴板。
+- **Servo 宿主轻量构建脚本** (`tools/build_servo_host.py`): 增量构建 + 自检 + 冒烟，复用 `build.py` 的 cargo 调用与 feature 组合；自动处理 mozjs 归档截断、cc-rs `-out:` LNK1104、bindgen libclang 版本、`UV_CACHE_DIR` 失效四类已知环境坑。
+
+### 🔧 其他 (Chores & Build) · 重新发布 #3 追加
+- **Servo 变体体积探针** (`.github/workflows/servo-host-probe.yml`): 新增 workflow 测量各 feature 变体的宿主体积；bootstrap 步骤不带 `--locked`，让变体改过的 feature 列表能重算 lock（脚本内部 cargo 仍用 `--locked`）。
 
 ## [v0.7.11] - 2026-12-08 (重新发布 #4)
 自 v0.7.10 以来的变更 | 提交数：13 · 文件变更：59 · +3946/-657 | 贡献者：dingma, martin98-afk
