@@ -86,11 +86,19 @@ function stepFolds(now) {
         }
     }
     const height = document.body.scrollHeight;
-    if (finished || height !== lastFoldHeight) reportHeight(true);
+    // Qt applies each group_height report to the viewer's fixed height and relayouts
+    // the chat list. Reporting every animation frame makes all visible message text
+    // shift with the 60 Hz height changes. Match the tool-section transition cadence,
+    // while always sending the exact final height when the fold completes.
+    if (finished || (height !== lastFoldHeight && now - lastFoldReportAt >= 50)) {
+        reportHeight(true);
+        lastFoldReportAt = now;
+    }
     lastFoldHeight = height;
     if (foldFrames.size) foldFrame = requestAnimationFrame(stepFolds);
 }
 let lastFoldHeight = -1;
+let lastFoldReportAt = 0;
 function startFold(node, from, to, opened, finish) {
     // 超长卡片避免连续移动数屏内容。减少动态效果时直接应用自然高度。
     if (Math.abs(from - to) < 1 || Math.max(from, to) > 4000 ||

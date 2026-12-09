@@ -194,7 +194,7 @@ def test_first_render_full_reset_and_two_containers(monkeypatch):
 
 
 def test_streaming_char_count_node_present_then_removed(monkeypatch):
-    """流式渲染末块带字符统计节点（key 带 ":cc"），结束后被替换移除。"""
+    """流式渲染追加独立的字符统计块（CHAR_COUNT_KEY），结束后被替换移除。"""
     blocks = [{"type": "text", "text": "hello"}]
     v = _make_viewer(monkeypatch, blocks, streaming=True)
     assert v._perform_update_v2() is True

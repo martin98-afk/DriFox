@@ -32,6 +32,12 @@ KIND_CUSTOM = "custom"
 HOME_CONTENT = "content"
 HOME_TOOL = "tool"
 
+# 流式字符统计占位块的固定 key（与内容块指纹空间隔离）。
+# 独立成块而非折进末块 key：末块一旦从「最后一块」变成「中间块」，key 里的
+# :cc 后缀被摘掉 → diff 判定 identity 变化 → 整块删除重建。每次工具/思考/
+# 新正文插入都会让上一段已定型正文闪一次（用户可见「上面的内容还在刷新」）。
+CHAR_COUNT_KEY = "meta:char-count"
+
 # 流式活动块（纯文本尾态）的固定 key 前缀。
 # 活动块在流式期间不走 markdown 全量渲染：节点内维护「已正式化段 + live 纯文本尾」，
 # 每批只 append 增量；key 只含块下标（与内容无关）→ identity 恒定 → diff 永远
