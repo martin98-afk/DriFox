@@ -246,6 +246,11 @@ def test_tool_preview_highlight_travels_across_glyphs(qtbot):
     assert left[0] != resting[0] and left[1] == resting[1]
     assert right[0] == resting[0] and right[1] != resting[1]
 
+    # 实际字形上应同时看得到青色前沿和紫色尾迹。
+    colors = [left[0].pixelColor(x, y) for x in range(left[0].width()) for y in range(left[0].height())]
+    assert any(c.green() > c.red() + 25 and c.blue() > c.red() + 30 for c in colors)
+    assert any(c.red() > c.green() + 20 and c.blue() > c.red() + 20 for c in colors)
+
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_tool_preview_sweep_survives_parameter_updates_and_execution(qtbot):

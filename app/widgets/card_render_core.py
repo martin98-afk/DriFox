@@ -1441,6 +1441,8 @@ def _get_think_preview(content: str, max_length: int = 160) -> str:
 TOOL_SWEEP_MS = 1000
 TOOL_SWEEP_PERIOD_MS = 3000
 TOOL_SWEEP_DELAY_MS = 600
+TOOL_SWEEP_VIOLET = "#a36cfa"
+TOOL_SWEEP_CYAN = "#00bdda"
 
 # ★ 着色用 #RRGGBB + stroke-opacity：QtSvg（QSvgRenderer）不支持 CSS rgba() 函数——
 # 解析失败后 stroke 无效，整个图标渲染成 0 像素全透明（原生 spinner 全空白）。
@@ -1561,11 +1563,17 @@ def _render_tool_streaming_block(
 
     # 预览文本（右侧徽标是独立兄弟节点，避免长文本 ellipsis 把徽标裁掉）
     preview_display = escape(preview) if preview else "准备中..."
-    # Servo 尚不支持渐变文字蒙版。用五层同位置的字形裁剪逼近软边，原文仍可选择。
+    # 五层裁剪共用一条时间线。紫色尾迹在后，青色前沿内嵌一束窄高光。
     sweep_layers = "".join(
         f'<span class="tool-sweep-band" aria-hidden="true" data-text="{preview_display}" '
-        f'style="--radius:{radius}%; opacity:{alpha}"></span>'
-        for radius, alpha in ((23, 0.2), (19, 0.25), (15, 0.33), (11, 0.5), (7, 1))
+        f'style="--start:{start}%; --end:{end}%; color:var(--sweep-{tone}); opacity:{alpha}"></span>'
+        for start, end, tone, alpha in (
+            (-24, 16, "violet", 0.40),
+            (-17, 11, "violet", 0.85),
+            (-8, 15, "cyan", 0.55),
+            (-3, 11, "cyan", 0.95),
+            (3, 7, "core", 1),
+        )
     )
     badge_html = "" if completed else _format_tool_progress_badge(char_count, add_lines, del_lines)
 
@@ -3960,7 +3968,7 @@ _SKELETON_CACHE_MAX = 48
 #   同组书写 → hover 规则从未生效，引用按钮永远 opacity:0，焦点处退回
 #   原生黄框。全部改 :focus + .pointer-focus 排除鼠标来源焦点。
 # 手动开合的最终高度直接同步到外层卡片。
-_SKELETON_CACHE_VERSION = 141
+_SKELETON_CACHE_VERSION = 142
 
 
 def _js_literal(value) -> str:

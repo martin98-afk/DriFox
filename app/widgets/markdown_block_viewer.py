@@ -40,9 +40,11 @@ from app.widgets.card_render_core import (
     _get_lexer_cached,
     _format_tool_progress_badge,
     _think_snake_svg,
+    TOOL_SWEEP_CYAN,
     TOOL_SWEEP_DELAY_MS,
     TOOL_SWEEP_MS,
     TOOL_SWEEP_PERIOD_MS,
+    TOOL_SWEEP_VIOLET,
     get_markdown_instance,
 )
 from PyQt5.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPen, QPixmap, QTextCursor, QTextOption
@@ -2006,15 +2008,26 @@ class _ToolSweepLabel(QLabel):
         if width <= 0:
             return
         base = self.palette().color(self.foregroundRole())
-        base.setAlphaF(base.alphaF() * 0.55)
+        base.setAlphaF(base.alphaF() * 0.65)
         painter = QPainter(self)
         painter.setPen(base)
         if self._sweep.state():
             left = rect.left() + width * (-0.5 + 1.75 * self._sweep.currentValue())
             gradient = QLinearGradient(left, 0, left + width / 2, 0)
-            highlight = QColor(Colors.ASSISTANT_CARD_TEXT)
-            for stop, color in ((0, base), (0.4, highlight), (0.6, highlight), (1, base)):
+            ink = QColor(Colors.TEXT_PRIMARY)
+            if not ink.isValid():
+                ink = self.palette().color(self.foregroundRole())
+
+            def tint(accent, weight):
+                rgb = QColor(accent).getRgbF()[:3]
+                return QColor.fromRgbF(*(a * weight + b * (1 - weight) for a, b in zip(rgb, ink.getRgbF()[:3])))
+
+            violet = tint(TOOL_SWEEP_VIOLET, 0.72)
+            cyan = tint(TOOL_SWEEP_CYAN, 0.72)
+            core = tint(TOOL_SWEEP_CYAN, 0.14)
+            for stop, color in ((0, base), (0.22, violet), (0.48, cyan), (0.60, core), (0.68, cyan), (0.85, base)):
                 gradient.setColorAt(stop, color)
+            gradient.setColorAt(1, base)
             painter.setPen(QPen(QBrush(gradient), 1))
         painter.drawText(rect, int(self.alignment()) | int(Qt.TextSingleLine), self.text())
 

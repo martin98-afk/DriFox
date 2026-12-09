@@ -105,9 +105,11 @@ from app.widgets.render.web_skeleton import WebSkeleton
 from app.plugins.contracts.message_layout import ORIGINAL, describe_group, layout_items
 from app.widgets.render_crash_queue import RenderCrashQueue
 from app.widgets.card_render_core import (
+    TOOL_SWEEP_CYAN,
     TOOL_SWEEP_DELAY_MS,
     TOOL_SWEEP_MS,
     TOOL_SWEEP_PERIOD_MS,
+    TOOL_SWEEP_VIOLET,
     ACTION_COLOR_MAP,
     AUTO_SCROLL_THRESHOLD,
     DOCK_COLLAPSE_SETTLE_MS,
@@ -3852,7 +3854,10 @@ class CodeWebViewer(ServoView):
                 }}
                 .tool-streaming-preview {{ position: relative; }}
                 body[data-tool-activity] .tool-streaming-preview {{
-                    color: color-mix(in srgb, var(--text-secondary) 55%, transparent);
+                    --sweep-violet: color-mix(in srgb, {TOOL_SWEEP_VIOLET} 72%, var(--text));
+                    --sweep-cyan: color-mix(in srgb, {TOOL_SWEEP_CYAN} 72%, var(--text));
+                    --sweep-core: color-mix(in srgb, {TOOL_SWEEP_CYAN} 14%, var(--text));
+                    color: color-mix(in srgb, var(--text-secondary) 65%, transparent);
                 }}
                 .tool-sweep-band {{ display: none; }}
                 body[data-tool-activity] .tool-sweep-band {{
@@ -3871,11 +3876,11 @@ class CodeWebViewer(ServoView):
                 .tool-sweep-band::after {{ content: attr(data-text); }}
                 @keyframes tool-preview-sweep {{
                     0% {{
-                        clip-path: inset(0 calc(125% - var(--radius)) 0 calc(-25% - var(--radius)));
+                        clip-path: inset(0 calc(125% - var(--end)) 0 calc(-25% + var(--start)));
                         animation-timing-function: steps(48, end);
                     }}
                     {100 * TOOL_SWEEP_MS / TOOL_SWEEP_PERIOD_MS:.4f}%, 100% {{
-                        clip-path: inset(0 calc(-50% - var(--radius)) 0 calc(150% - var(--radius)));
+                        clip-path: inset(0 calc(-50% - var(--end)) 0 calc(150% + var(--start)));
                     }}
                 }}
                 @media (prefers-reduced-motion: reduce) {{
