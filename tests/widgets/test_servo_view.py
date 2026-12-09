@@ -7,12 +7,60 @@ from pathlib import Path
 import struct
 import sys
 import threading
+from types import SimpleNamespace
 
 from PyQt5.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QProcess, Qt, QTimer, QUrl
-from PyQt5.QtGui import QColor, QImage, QMouseEvent, QWheelEvent
+from PyQt5.QtGui import QColor, QImage, QMouseEvent, QNativeGestureEvent, QTouchDevice, QTouchEvent, QWheelEvent
 import pytest
 
 from app.widgets.servo_view import ServoView, servo_host_path
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Cocoa 单独派发触控板滚动与捏合")
+def test_touchpad_contacts_do_not_reach_servo_or_cancel_a_touchscreen(qtbot, monkeypatch):
+    view = ServoView()
+    qtbot.addWidget(view)
+    pad, screen = QTouchDevice(), QTouchDevice()
+    pad.setType(QTouchDevice.TouchPad)
+    screen.setType(QTouchDevice.TouchScreen)
+    commands = []
+    monkeypatch.setattr(view, "_send_pointer", lambda cmd, pos, **kw: commands.append((cmd, kw["phase"], kw["id"])))
+
+    class Contacts(QTouchEvent):
+        def touchPoints(self):
+            return [SimpleNamespace(id=lambda i=i: i, pos=lambda: QPointF(40, 40), state=lambda: Qt.TouchPointPressed)
+                    for i in (1, 2)]
+
+    view.event(Contacts(QEvent.TouchBegin, screen))
+    view.event(Contacts(QEvent.TouchBegin, pad))
+    view.event(QTouchEvent(QEvent.TouchCancel, pad))
+    assert commands == [("touch", "Down", 1), ("touch", "Down", 2)]
+    view.event(QTouchEvent(QEvent.TouchCancel, screen))
+    assert commands[2:] == [("touch", "Cancel", 1), ("touch", "Cancel", 2)]
+
+
+def test_plugin_page_pinch_can_back_out_of_maximum(qtbot, qapp):
+    from app.widgets.plugin_webview import WebView
+
+    page = WebView()
+    qtbot.addWidget(page)
+    device = QTouchDevice()
+    device.setType(QTouchDevice.TouchPad)
+    point = QPointF(40, 40)
+
+    def pinch(delta):
+        qapp.sendEvent(page._view, QNativeGestureEvent(Qt.ZoomNativeGesture, device, point, point, point, delta, 0, 0))
+
+    page.setZoomFactor(4.8)
+    pinch(0.25)
+    assert page.zoomFactor() == page._view._page_zoom == 5.0
+    pinch(-0.2)
+    assert page.zoomFactor() == page._view._page_zoom == 4.0
+    handled = []
+    page.controlWheel.connect(lambda *args: handled.append(args))
+    pinch(0.25)
+    assert handled == [(1.25, 40, 40)]
+    assert page.zoomFactor() == 4.0
 
 
 def test_local_and_remote_navigation_are_separate(qapp, tmp_path):

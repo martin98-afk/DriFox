@@ -37,17 +37,20 @@ LOG_ICON_NAMES = {
 
 
 def _get_subagent_icon_html(icon_name: str = "设置-subagent", size: int = 18) -> str:
-    """生成子智能体图标的 HTML <img> 标签（主题感知）
+    """生成子智能体图标的 HTML <img> 标签（主题感知，内联 data URI）
 
-    根据当前主题自动选择 qrc:/icons 或 qrc:/icons_light 前缀。
+    不能写 ``qrc:`` 路径：Servo 宿主取不到该 scheme 的图（naturalWidth=0），
+    QtWebEngine 也按 CORS 拦截，页面上只剩破图占位。读不到资源时返回空串。
     """
     try:
-        from app.utils.theme_manager import theme_manager
+        from app.widgets.render_helpers import qrc_icon_data_uri
 
-        prefix = "qrc:/icons_light" if theme_manager.is_light_theme() else "qrc:/icons"
-    except (ImportError, AttributeError):
-        prefix = "qrc:/icons"
-    return f'<img src="{prefix}/{icon_name}.svg" style="width:{size}px;height:{size}px;vertical-align:middle;" />'
+        uri = qrc_icon_data_uri(icon_name)
+    except Exception:
+        uri = ""
+    if not uri:
+        return ""
+    return f'<img src="{uri}" style="width:{size}px;height:{size}px;vertical-align:middle;" />'
 
 
 LOG_COLORS = {

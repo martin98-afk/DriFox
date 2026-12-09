@@ -341,6 +341,8 @@ class SubAgentManager(QObject):
     # （set.add/member 原子，与 _settled_tasks 同级）；_BoundedTaskDict
     # 弹出旧条目不影响本集合（集合管事实、dict 管驻留）。
     _archived_frozen: set = set()
+    # 失败类终态：引擎空闲时不主动开新轮（流式中仍静默注入上下文）。
+    FAILED_TERMINALS = frozenset({"error", "cancelled", "stalled", "interrupted"})
 
     def __init__(self, agent_manager, tool_executor, get_llm_config: Callable):
         super().__init__()
@@ -364,6 +366,7 @@ class SubAgentManager(QObject):
         self._active_session_id = None
         self._current_session = None
         self._session_storage = None
+        self._engine_busy_getter = None
         # 批次计数：本次启动的任务总数
         self._batch_total = 0
         self._batch_completed = 0
@@ -614,8 +617,15 @@ class SubAgentManager(QObject):
         def received(messages):
             return {m.get("_turn_id") for m in messages if m.get("role") == "user" and m.get("_hook_event")}
 
-        saved = received((self._session_storage().get(sid) or {}).get("messages") or [])
+        saved_messages = (self._session_storage().get(sid) or {}).get("messages") or []
+        saved = received(saved_messages)
         live = received(current.messages)
+        # 会话最后一次活动时间：事件早于它说明用户在该任务结束后又继续说过话，
+        # 打开这类历史会话只标记已读，不补发。
+        activity_ts = self._last_activity_ts(saved_messages)
+        live_ts = self._last_activity_ts(current.messages)
+        if live_ts is not None and (activity_ts is None or live_ts > activity_ts):
+            activity_ts = live_ts
         for event in pending:
             key = event["event_id"]
             if key in saved:
@@ -623,6 +633,15 @@ class SubAgentManager(QObject):
                 continue
             if key in live:
                 store.hold_live(key)
+                continue
+            if self._suppress_delivery(event, activity_ts):
+                # 历史/失败终态不作为新消息补发：开新轮会打断用户且浪费模型调用。
+                # 结果仍可在子代理面板与会话卡查看，收件箱只需标记已读。
+                logger.debug(
+                    f"[SubAgentManager] 跳过终态补投 {key} terminal={event.get('terminal')} "
+                    f"created_ts={event.get('created_ts')} activity_ts={activity_ts}"
+                )
+                store.acknowledge(key)
                 continue
             if not store.claim(key):
                 continue
@@ -632,8 +651,9 @@ class SubAgentManager(QObject):
             text = f"{title} [{label}] {event['prompt'][:160]} (thread_id={event['thread_id']}, turn_id={event['turn_id']})"
             if kind == "question":
                 text += f"。请用 subagent_thread(action=send, question_id={key}) 回答。"
-            if event["terminal"]:
-                text += f" [{event['terminal']}]"
+            terminal = str(event.get("terminal") or "")
+            if terminal:
+                text += f" [{terminal}]"
             send = self._get_session_send()
             if send:
                 send(
@@ -643,6 +663,68 @@ class SubAgentManager(QObject):
                     hook_event="SubAgentFinished" if kind == "final" else "SubAgentMessage",
                 )
             break
+
+    def _suppress_delivery(self, event: Dict[str, Any], activity_ts: Optional[float]) -> bool:
+        """终态事件补投门槛（只在收件箱通道生效）。
+
+        - 失败类（error/cancelled/stalled/interrupted）在引擎空闲时不主动
+          发消息开新轮；结果留在子代理面板与会话卡。流式中仍按 hook 静默
+          注入当前轮，不丢信息。
+        - 历史轮次：引擎空闲且事件创建时间早于会话最后一条消息，说明用户
+          在该任务结束后又继续说过话，打开历史会话只标记已读不补发。
+        - 旧库事件没有 created_at：一律按历史处理。
+
+        非终态（report/question）不设门槛：进展与提问需要实时送达。
+        """
+        terminal = str(event.get("terminal") or "")
+        if not terminal:
+            return False
+        created_ts = event.get("created_ts")
+        if created_ts is None:
+            return True
+        if self._engine_busy():
+            return False
+        if terminal in self.FAILED_TERMINALS:
+            return True
+        return activity_ts is not None and created_ts < activity_ts
+
+    @staticmethod
+    def _message_ts(message: Any) -> Optional[float]:
+        """消息时间戳（epoch 秒）。历史消息是本地时间字符串，新消息可能带 ts_ms。"""
+        if not isinstance(message, dict):
+            return None
+        ts = message.get("ts_ms")
+        if isinstance(ts, (int, float)) and ts > 0:
+            return float(ts) / 1000.0
+        ts = message.get("timestamp")
+        if isinstance(ts, (int, float)) and ts > 0:
+            return float(ts)
+        if isinstance(ts, str) and ts:
+            try:
+                from datetime import datetime
+
+                return datetime.strptime(ts, "%Y-%m-%d %H:%M:%S").timestamp()
+            except ValueError:
+                return None
+        return None
+
+    @classmethod
+    def _last_activity_ts(cls, messages: Any) -> Optional[float]:
+        for message in reversed(list(messages or [])):
+            ts = cls._message_ts(message)
+            if ts is not None:
+                return ts
+        return None
+
+    def _engine_busy(self) -> bool:
+        """引擎是否正在流式（未注入回调时保守按繁忙处理，维持原补投行为）。"""
+        getter = self._engine_busy_getter
+        if not callable(getter):
+            return True
+        try:
+            return bool(getter())
+        except Exception:  # noqa: BLE001 - 状态读取失败时不吞通知
+            return True
 
     def _dispatch_result_injection(
         self, task_id: str, result: str, success: bool, agent_name: str, task_description: str
@@ -1958,4 +2040,6 @@ def create_manager(backend: Any, caps: Any = None) -> SubAgentManager:
         manager._current_session = backend.get_current_session
         manager._session_storage = getattr(backend, "get_session_storage", None)
         manager._active_session_id = lambda: getattr(backend.get_current_session(), "session_id", "")
+    # 与 ui_core._engine_busy 同源：只读 chat_engine.is_streaming，引擎未建按空闲处理。
+    manager._engine_busy_getter = lambda: bool(getattr(getattr(backend, "chat_engine", None), "is_streaming", False))
     return manager

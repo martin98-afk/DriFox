@@ -81,6 +81,44 @@ def test_chart_view_uses_native_servo(qtbot, qapp):
         scroll(-120, Qt.ControlModifier)
         qtbot.waitUntil(lambda: "scale(1)" in evaluate("document.querySelector('svg').style.transform"), timeout=5000)
 
+        # mac 默认把 Command 映射成 ControlModifier；关闭交换时是 MetaModifier，同样要缩放
+        scroll(120, Qt.MetaModifier)
+        qtbot.waitUntil(
+            lambda: "scale(1.15)" in evaluate("document.querySelector('svg').style.transform"), timeout=5000
+        )
+
+        # 按住左键拖拽平移：不放大也能拖
+        before = evaluate("document.querySelector('svg').style.transform")
+        start = view.rect().center()
+        end = start + QPoint(60, 40)
+        qapp.sendEvent(
+            view,
+            QMouseEvent(QEvent.MouseButtonPress, QPointF(start), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier),
+        )
+        qapp.sendEvent(
+            view, QMouseEvent(QEvent.MouseMove, QPointF(end), Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
+        )
+        qapp.sendEvent(
+            view, QMouseEvent(QEvent.MouseButtonRelease, QPointF(end), Qt.NoButton, Qt.NoButton, Qt.NoModifier)
+        )
+        qtbot.waitUntil(
+            lambda: evaluate("document.querySelector('svg').style.transform") != before, timeout=5000
+        )
+
+        # 双击复位：Servo 不合成 dblclick，页面按两次 mousedown 间隔识别
+        for _ in range(2):
+            qapp.sendEvent(
+                view,
+                QMouseEvent(QEvent.MouseButtonPress, QPointF(start), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier),
+            )
+            qapp.sendEvent(
+                view,
+                QMouseEvent(QEvent.MouseButtonRelease, QPointF(start), Qt.NoButton, Qt.NoButton, Qt.NoModifier),
+            )
+        qtbot.waitUntil(
+            lambda: "scale(1)" in evaluate("document.querySelector('svg').style.transform"), timeout=5000
+        )
+
         exported = []
         card._save_png = lambda name, data: exported.append(QImage.fromData(base64.b64decode(data), "PNG"))
         card._on_export_clicked()
@@ -105,6 +143,20 @@ def test_chart_view_uses_native_servo(qtbot, qapp):
         qtbot.waitUntil(lambda: evaluate("innerWidth") < original, timeout=5000)
         scroll(-120, Qt.ControlModifier)
         qtbot.waitUntil(lambda: evaluate("innerWidth") == original, timeout=5000)
+
+        load("echarts", '{"xAxis":{},"yAxis":{},"series":[{"type":"line","data":[[0,1],[10,2]]}]}')
+        def data_span():
+            return evaluate("""(() => {
+                const chart = echarts.getInstanceByDom(document.querySelector('[_echarts_instance_]'));
+                const zoom = chart.getOption().dataZoom[0];
+                return zoom.end - zoom.start;
+            })()""")
+
+        assert data_span() == 100
+        scroll(120, Qt.ControlModifier)
+        qtbot.waitUntil(lambda: data_span() < 100, timeout=5000)
+        scroll(-120, Qt.ControlModifier)
+        qtbot.waitUntil(lambda: abs(data_span() - 100) < 0.001, timeout=5000)
 
         load("echarts", '{"series":[{"type":"pie","data":[{"value":4,"name":"A"}]}]}')
         assert evaluate("document.querySelectorAll('canvas').length") >= 1
@@ -976,3 +1028,50 @@ def test_edit_header_wraps_path_and_stats_together(qtbot, request):
     js(f"document.getElementById('content-placeholder').innerHTML = {json.dumps(short)}")
     top, bottom, ptop, pbottom = measure(320)
     assert max(top, ptop) < min(bottom, pbottom)
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_echarts_chart_drag_pans_datazoom_and_double_click_resets(qtbot, qapp):
+    card = ChartViewerCard()
+    qtbot.addWidget(card)
+    card.resize(620, 430)
+    card.show()
+    view = card._webview
+
+    def js(script):
+        result = []
+        view.runJavaScript(script, result.append)
+        qtbot.waitUntil(lambda: bool(result), timeout=10000)
+        return result[0]
+
+    option = ('{"xAxis":{"type":"category","data":["a","b","c","d","e","f"]},'
+              '"yAxis":{"type":"value"},"series":[{"type":"line","data":[1,3,2,5,4,6]}]}')
+    with qtbot.waitSignal(view.loadFinished, timeout=30000) as signal:
+        card.load_chart("echarts", base64.b64encode(option.encode()).decode())
+    assert signal.args == [True]
+    assert js("typeof window._chartZoomAt") == "function"
+
+    def span():
+        return js("(function(){var z=chart.getOption().dataZoom[0];return [z.start,z.end]})()")
+
+    assert js("window._chartZoomAt(1.5, 300, 200)") is True
+    qtbot.waitUntil(lambda: span()[1] - span()[0] < 100, timeout=5000)
+    before = span()
+    center = view.rect().center()
+    end = center + QPoint(70, 0)
+    qapp.sendEvent(
+        view, QMouseEvent(QEvent.MouseButtonPress, QPointF(center), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+    )
+    qapp.sendEvent(view, QMouseEvent(QEvent.MouseMove, QPointF(end), Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+    qapp.sendEvent(
+        view, QMouseEvent(QEvent.MouseButtonRelease, QPointF(end), Qt.NoButton, Qt.NoButton, Qt.NoModifier)
+    )
+    qtbot.waitUntil(lambda: span() != before, timeout=5000)
+
+    for _ in range(2):
+        qapp.sendEvent(
+            view, QMouseEvent(QEvent.MouseButtonPress, QPointF(center), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+        )
+        qapp.sendEvent(
+            view, QMouseEvent(QEvent.MouseButtonRelease, QPointF(center), Qt.NoButton, Qt.NoButton, Qt.NoModifier)
+        )
+    qtbot.waitUntil(lambda: abs(span()[1] - span()[0] - 100) < 0.01, timeout=5000)

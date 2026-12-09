@@ -35,7 +35,8 @@ ResizeObserver + 解锁补报）。旧链路是「谁先回来谁立刻 ``setFix
 """
 
 import contextlib
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
+import time
+from typing import TYPE_CHECKING, Callable, Optional
 
 from PyQt5.QtCore import QEvent, QPoint, QTimer
 from PyQt5.QtWidgets import QApplication, QWidget
@@ -46,6 +47,20 @@ if TYPE_CHECKING:  # pragma: no cover - 仅类型检查
 # 空闲关闭间隔：最后一次 submit 之后这么久没有新提交，就认为本轮恢复结束。
 # 离屏卡片分批恢复是 20 张 / 30ms，150ms 足够覆盖两批之间的空档。
 _IDLE_CLOSE_MS = 150
+
+
+SELF_WRITE_GUARD_S = 0.08
+
+
+def write_viewer_height(card: "MessageCard", height: int) -> None:
+    """在控件真正落高时解除占位并记账，供同步提交和批量提交共用。"""
+    unpin = getattr(card, "_unpin_layout_height", None)
+    if callable(unpin):
+        unpin()
+    card.viewer.setFixedHeight(height)
+    card._last_applied_viewer_height = height
+    card._viewer_write_guard_until = time.monotonic() + SELF_WRITE_GUARD_S
+    card.heightChanged.emit(height)
 
 
 class HeightCommitBatch:
@@ -72,7 +87,7 @@ class HeightCommitBatch:
         self._follow_bottom = follow_bottom_fn
         # T9 away-set 死锁修复：程序滚动豁免上下文工厂（None 兼容测试桩）
         self._prog_ctx = programmatic_scroll_fn
-        self._pending: Dict[int, Tuple["MessageCard", int]] = {}
+        self._pending: dict[int, tuple["MessageCard", QWidget | None, int]] = {}
         self._scheduled = False
         self._active = False
         # 父对象挂 scroll_area：随聊天区一起销毁，避免定时器泄漏到已释放对象
@@ -108,7 +123,8 @@ class HeightCommitBatch:
             return
         # 每次提交都续期空闲计时器：离屏卡片是分批恢复的，中途空档不能提前收尾
         self._idle_timer.start(_IDLE_CLOSE_MS)
-        self._pending[id(card)] = (card, height)
+        self._pending[id(card)] = (card, getattr(card, "viewer", None), height)
+        card._queued_height_batch = self
         # 注：_last_applied_viewer_height 必须在 flush **真正应用后**才写。
         # 提前写会让后续同值上报被 _apply_viewer_height 的等值短路吞掉；本条一旦
         # 在 flush 里因卡片被回收而作废，该高度就永久丢失（无重试）。
@@ -116,13 +132,16 @@ class HeightCommitBatch:
             self._scheduled = True
             QTimer.singleShot(0, self.flush)
 
+    def discard(self, card: "MessageCard") -> None:
+        self._pending.pop(id(card), None)
+        card._queued_height_batch = None
+
     def flush(self) -> None:
         """应用缓冲中的所有高度，并在末尾做**一次**锚定修正。"""
         self._scheduled = False
         if not self._pending:
             return
-        items: List[Tuple["MessageCard", int]] = list(self._pending.values())
-        self._pending.clear()
+        keys = list(self._pending)
 
         with contextlib.suppress(RuntimeError):
             sb = self._sa.verticalScrollBar()
@@ -134,14 +153,18 @@ class HeightCommitBatch:
             if was_enabled:
                 self._sa.setUpdatesEnabled(False)
             try:
-                for card, height in items:
+                for key in keys:
+                    entry = self._pending.pop(key, None)
+                    if entry is None:
+                        continue
+                    card, viewer, height = entry
+                    card._queued_height_batch = None
                     # suppress 必须含 AttributeError：卡片在本轮 submit 之后、flush 之前
                     # 被虚拟滚动池化摘走时 viewer 为 None（detach_viewer 显式置 None），
                     # 旧实现只 suppress RuntimeError → AttributeError 直接穿出于本循环，
                     # 同批后面所有卡片的高度全部不应用（表现为 resize 后一片空白）。
                     with contextlib.suppress(RuntimeError, AttributeError):
-                        viewer = getattr(card, "viewer", None)
-                        if viewer is None:
+                        if viewer is None or card.viewer is not viewer:
                             # 本条作废：卡片重新渲染后会自行上报正确高度
                             continue
                         # 本轮统一走锚定，关闭 per-card 增量补偿
@@ -149,12 +172,7 @@ class HeightCommitBatch:
                         # viewer 真实高度到达 → 解除 T42 起步高度钉死（幂等）：
                         # 不解除的话卡片 min=max=占位高度，与内容的差被布局压给
                         # 气泡 + 页脚（页脚模型胶囊拉伸成竖条的画面畸变）
-                        unpin = getattr(card, "_unpin_layout_height", None)
-                        if callable(unpin):
-                            unpin()
-                        viewer.setFixedHeight(height)
-                        card._last_applied_viewer_height = height
-                        card.heightChanged.emit(height)
+                        write_viewer_height(card, height)
             finally:
                 # T9 away-set 死锁修复：follow 置底与锚定修正都是程序行为，必须包进
                 # 程序滚动豁免上下文，否则这些 setValue 参与 away 判定 → resize 恢复期

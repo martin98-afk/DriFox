@@ -147,18 +147,18 @@ window._exportChartPng = function (scale) {
     else return _svgForExport();
 };
 // 容器级平移缩放（mermaid SVG / 饼图等 dataZoom 不适用的图表）：
-// Ctrl+滚轮以鼠标为中心缩放 · 拖拽平移 · 双击复位
+// Ctrl/⌘+滚轮以鼠标为中心缩放 · 拖拽平移 · 双击复位
 function _enablePanZoom(container, content) {
     if (!container || !content || container._panZoom) return;
     container._panZoom = true;
-    var scale = 1, tx = 0, ty = 0, dragging = false, lx = 0, ly = 0;
+    var scale = 1, tx = 0, ty = 0, dragging = false, lx = 0, ly = 0, lastDown = 0;
     function apply() {
-        container.style.cursor = dragging ? 'grabbing' : (scale > 1 ? 'grab' : '');
+        container.style.cursor = dragging ? 'grabbing' : 'grab';
         content.style.transformOrigin = '0 0';
         content.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + scale + ')';
     }
     window._chartZoomAt = function (factor, clientX, clientY) {
-        var ns = Math.min(8, Math.max(0.4, scale * factor));
+        var ns = Math.min(16, Math.max(0.25, scale * factor));
         var rect = content.getBoundingClientRect();
         tx += (clientX - rect.left) * (1 - ns / scale);
         ty += (clientY - rect.top) * (1 - ns / scale);
@@ -167,16 +167,24 @@ function _enablePanZoom(container, content) {
         return true;
     };
     container.addEventListener('wheel', function (ev) {
-        if (!ev.ctrlKey) return;
+        if (!(ev.ctrlKey || ev.metaKey)) return;
         ev.preventDefault();
         window._chartZoomAt(ev.deltaY < 0 ? 1.15 : 1 / 1.15, ev.clientX, ev.clientY);
     }, { passive: false });
     container.addEventListener('mousedown', function (ev) {
-        if (scale <= 1) return;
         if (ev.button !== 0) return;
         ev.preventDefault();
+        ev.stopPropagation();
+        // Servo 不合成 dblclick：用双击间隔自己识别复位
+        var now = Date.now();
+        if (now - lastDown < 350) {
+            lastDown = 0;
+            scale = 1; tx = 0; ty = 0; apply();
+            return;
+        }
+        lastDown = now;
         dragging = true; lx = ev.clientX; ly = ev.clientY;
-        container.style.cursor = 'grabbing';
+        apply();
     });
     window.addEventListener('mousemove', function (ev) {
         if (!dragging) return;
@@ -187,14 +195,90 @@ function _enablePanZoom(container, content) {
     window.addEventListener('mouseup', function () {
         if (dragging) { dragging = false; apply(); }
     });
-    container.addEventListener('dblclick', function () { scale = 1; tx = 0; ty = 0; apply(); });
+    container.addEventListener('dblclick', function (ev) {
+        ev.preventDefault();
+        scale = 1; tx = 0; ty = 0; apply();
+    });
     var tip = document.createElement('div');
-    tip.textContent = 'Ctrl+滚轮缩放 · 拖拽平移 · 双击复位';
+    tip.textContent = 'Ctrl/⌘+滚轮缩放 · 拖拽平移 · 双击复位';
     tip.style.cssText = 'position:absolute;top:8px;left:12px;font-size:11px;opacity:.5;pointer-events:none;color:%(tip_color)s;z-index:5;';
     container.style.position = 'relative';
     container.appendChild(tip);
 }
 window._enablePanZoom = _enablePanZoom;
+// 直角系 echarts：Ctrl/⌘+滚轮按鼠标位置缩放 dataZoom 窗口，按住拖拽平移。
+// 不用 CSS transform：canvas 放大后会糊，dataZoom 重算轴范围保持矢量清晰。
+function _enableEchartsZoom(chart, el) {
+    function gridRect() {
+        try {
+            var model = chart.getModel && chart.getModel();
+            var grid = model && model.getComponent('grid', 0);
+            var rect = grid && grid.coordinateSystem && grid.coordinateSystem.getRect();
+            return rect && rect.width > 0 && rect.height > 0 ? rect : null;
+        } catch (e) { return null; }
+    }
+    function windows() {
+        var option = chart.getOption() || {};
+        var list = option.dataZoom || [];
+        if (!list.length) return null;
+        var first = list[0];
+        return { start: first.start == null ? 0 : first.start, end: first.end == null ? 100 : first.end };
+    }
+    function dispatch(start, end) {
+        if (start < 0) { end -= start; start = 0; }
+        if (end > 100) { start -= end - 100; end = 100; }
+        start = Math.max(0, start); end = Math.min(100, end);
+        var count = ((chart.getOption() || {}).dataZoom || []).length;
+        // 逐个组件下发同一窗口：inside/slider 各自独立（同 id 会被 echarts 拒绝）
+        for (var i = 0; i < count; i++) {
+            chart.dispatchAction({ type: 'dataZoom', dataZoomIndex: i, start: start, end: end });
+        }
+    }
+    window._chartZoomAt = function (factor, clientX, clientY) {
+        var win = windows();
+        if (!win) return false;
+        var rect = gridRect();
+        var box = el.getBoundingClientRect();
+        var point = rect ? ((clientX - box.left - rect.x) / rect.width) * 100 : (win.start + win.end) / 2;
+        point = Math.max(0, Math.min(100, point));
+        var width = win.end - win.start;
+        var next = Math.max(0.5, Math.min(100, width / factor));
+        var ratio = width > 0 ? (point - win.start) / width : 0.5;
+        var start = point - ratio * next;
+        dispatch(start, start + next);
+        return true;
+    };
+    // 底部 44px 是 dataZoom slider，留给它自己拖拽
+    var dragging = false, startX = 0, base = null, rect = null, lastDown = 0;
+    el.addEventListener('mousedown', function (ev) {
+        if (ev.button !== 0) return;
+        var now = Date.now();
+        if (now - lastDown < 350) {
+            lastDown = 0;
+            dispatch(0, 100);
+            return;
+        }
+        lastDown = now;
+        var box = el.getBoundingClientRect();
+        if (ev.clientY > box.bottom - 44) return;
+        var win = windows();
+        rect = gridRect();
+        if (!win || !rect) return;
+        dragging = true; startX = ev.clientX; base = win;
+        ev.preventDefault();
+    }, true);
+    window.addEventListener('mousemove', function (ev) {
+        if (!dragging) return;
+        var shift = (ev.clientX - startX) / rect.width * 100;
+        dispatch(base.start - shift, base.end - shift);
+    }, true);
+    window.addEventListener('mouseup', function () { dragging = false; }, true);
+    el.addEventListener('dblclick', function (ev) {
+        ev.preventDefault();
+        dispatch(0, 100);
+    });
+}
+window._enableEchartsZoom = _enableEchartsZoom;
 """
 
 
@@ -313,13 +397,16 @@ def build_chart_viewer_html(chart_type: str, payload_b64: str, is_dark: bool = T
             + "                    if (_dzTypes.indexOf(option.series[i].type) >= 0) { _isCartesian = true; break; }\n"
             + "                }\n"
             + "            }\n"
-            + "            if (_isCartesian && !option.dataZoom) {\n"
-            + "                chart.setOption({ dataZoom: [\n"
-            + "                    { type: 'inside', zoomOnMouseWheel: false, moveOnMouseMove: false, moveOnMouseWheel: false },\n"
-            + "                    { type: 'slider', height: 20, bottom: 8 }\n"
-            + "                ]});\n"
-            + "            } else if (!_isCartesian) {\n"
-            + "                // 饱图/仪表盘等非直角系：dataZoom 不适用，走容器级平移缩放\n"
+            + "            if (_isCartesian) {\n"
+            + "                if (!option.dataZoom) {\n"
+            + "                    chart.setOption({ dataZoom: [\n"
+            + "                        { type: 'inside', zoomOnMouseWheel: false, moveOnMouseMove: false, moveOnMouseWheel: false },\n"
+            + "                        { type: 'slider', height: 20, bottom: 8 }\n"
+            + "                    ]});\n"
+            + "                }\n"
+            + "                window._enableEchartsZoom(chart, el);\n"
+            + "            } else {\n"
+            + "                // 饼图/仪表盘等非直角系：dataZoom 不适用，走容器级平移缩放\n"
             + "                window._enablePanZoom(el, el.firstElementChild || el);\n"
             + "            }\n"
             + "        } catch (dzErr) { console.error('[chart] dataZoom init:', dzErr); }\n"

@@ -96,8 +96,20 @@ class AgentThreadStore:
             "event_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL, thread_id TEXT NOT NULL, "
             "turn_id TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, terminal TEXT NOT NULL DEFAULT '', "
             "answer TEXT, acknowledged INTEGER NOT NULL DEFAULT 0, lease_until REAL NOT NULL DEFAULT 0, "
-            "lease_owner TEXT NOT NULL DEFAULT '')"
+            "lease_owner TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         )
+        # 旧库补列：ALTER 不能带 CURRENT_TIMESTAMP 默认值，新写入在 INSERT 里显式给定。
+        # 补列前的旧行 created_at 为 NULL，投递侧按「历史」处理（只标记已读，不补发）。
+        # PRAGMA 在插件 SQL 白名单外，用一次 SELECT 探测列是否存在。
+        try:
+            self.execute(f"SELECT created_at FROM {self.inbox} LIMIT 1")
+        except RuntimeError:
+            try:
+                self.execute(f"ALTER TABLE {self.inbox} ADD COLUMN created_at TEXT")
+            except RuntimeError:
+                # 多窗口/多实例同时升级：另一实例抢先补列。再探测一次确认
+                # 属「列已存在」而非真实失败（否则本窗口 store 整体不可用）。
+                self.execute(f"SELECT created_at FROM {self.inbox} LIMIT 1")
         self.execute(f"CREATE INDEX IF NOT EXISTS {self.inbox}_pending ON {self.inbox} (session_id,acknowledged,seq)")
         self.execute(f"CREATE INDEX IF NOT EXISTS {self.inbox}_turn ON {self.inbox} (turn_id,seq)")
         # 收件箱中的最终事件先落库。若更新轮次前进程退出，在重启时恢复终态。
@@ -123,9 +135,9 @@ class AgentThreadStore:
         if stale:
             marks = ",".join("?" for _ in stale)
             self.execute(
-                f"INSERT OR IGNORE INTO {self.inbox} (event_id,session_id,thread_id,turn_id,kind,body,terminal) "
-                f"SELECT 'final-'||turn_id,session_id,thread_id,turn_id,'final','进程退出，轮次已中断','interrupted' "
-                f"FROM {self.turns} WHERE owner IN ({marks}) AND status IN ('running','paused','stopping')",
+                f"INSERT OR IGNORE INTO {self.inbox} (event_id,session_id,thread_id,turn_id,kind,body,terminal,created_at) "
+                f"SELECT 'final-'||turn_id,session_id,thread_id,turn_id,'final','进程退出，轮次已中断','interrupted',"
+                f"datetime('now') FROM {self.turns} WHERE owner IN ({marks}) AND status IN ('running','paused','stopping')",
                 tuple(stale),
             )
             self.execute(
@@ -223,8 +235,8 @@ class AgentThreadStore:
                 f"(SELECT COALESCE(MAX(seq),0) FROM {self.events} WHERE turn_id=? AND kind='input')"
             )
         rows = self.execute(
-            f"INSERT OR IGNORE INTO {self.inbox} (event_id,session_id,thread_id,turn_id,kind,body,terminal) "
-            f"SELECT 'final-'||turn_id,session_id,thread_id,turn_id,'final',?,? FROM {self.turns} "
+            f"INSERT OR IGNORE INTO {self.inbox} (event_id,session_id,thread_id,turn_id,kind,body,terminal,created_at) "
+            f"SELECT 'final-'||turn_id,session_id,thread_id,turn_id,'final',?,?,datetime('now') FROM {self.turns} "
             f"WHERE turn_id=?{condition}",
             (str(result or ""), status, turn_id) + ((turn_id,) if condition else ()),
         )
@@ -237,8 +249,8 @@ class AgentThreadStore:
             raise ValueError("请提供有效的汇报或问题")
         event_id = uuid.uuid4().hex
         rows = self.execute(
-            f"INSERT INTO {self.inbox} (event_id,session_id,thread_id,turn_id,kind,body) "
-            f"SELECT ?,session_id,thread_id,turn_id,?,? FROM {self.turns} WHERE turn_id=? "
+            f"INSERT INTO {self.inbox} (event_id,session_id,thread_id,turn_id,kind,body,created_at) "
+            f"SELECT ?,session_id,thread_id,turn_id,?,?,datetime('now') FROM {self.turns} WHERE turn_id=? "
             f"AND status IN ('running','paused') AND NOT EXISTS "
             f"(SELECT 1 FROM {self.inbox} WHERE event_id='final-'||{self.turns}.turn_id)",
             (event_id, kind, message.strip(), turn_id),
@@ -281,7 +293,9 @@ class AgentThreadStore:
     def deliveries(self, session_id):
         self.ensure()
         return self.execute(
-            f"SELECT n.*,t.agent,t.prompt FROM {self.inbox} n JOIN {self.turns} t ON t.turn_id=n.turn_id "
+            f"SELECT n.*,t.agent,t.prompt, "
+            "CAST(strftime('%s',n.created_at) AS INTEGER) AS created_ts "
+            f"FROM {self.inbox} n JOIN {self.turns} t ON t.turn_id=n.turn_id "
             "WHERE n.session_id=? AND n.acknowledged=0 ORDER BY n.seq",
             (session_id,),
         )

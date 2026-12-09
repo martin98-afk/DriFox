@@ -150,7 +150,7 @@ class WebView(QWidget):
         view = ServoView(self, remote=remote, storage_dir=self._storage_dir)
         view.setPageZoom(self._zoom)
         view.setUserContent(*self._user_content[remote])
-        view.controlWheel.connect(self.controlWheel)
+        view.controlWheel.connect(self._on_zoom_gesture)
         view.popupRequested.connect(self.popupRequested)
         view.diagnosticMessage.connect(self.diagnosticMessage)
         view.accessibilityTreeUpdated.connect(self.accessibilityTreeUpdated)
@@ -166,6 +166,12 @@ class WebView(QWidget):
         self._layout.addWidget(view)
         self.setFocusProxy(view)
         return view
+
+    def _on_zoom_gesture(self, factor, x, y):
+        if self.receivers(self.controlWheel):
+            self.controlWheel.emit(factor, x, y)
+        else:
+            self.setZoomFactor(min(5.0, max(0.25, self.zoomFactor() * factor)))
 
     def _servo_request(self, command, callback=None, **fields):
         if isinstance(self._view, ServoView):

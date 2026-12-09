@@ -95,6 +95,66 @@ def _qrc_icon_exists(prefix: str, icon_name: str) -> bool:
     return exists
 
 
+# qrc svg → data URI 缓存。HTML 里不能写 qrc: 路径：
+# - Servo 宿主没有 qrc scheme 的取图通路，实测 naturalWidth/naturalHeight 恒为 0；
+# - QtWebEngine 把 qrc: 当非白名单 scheme，按 CORS 拦截（见 _code_icon_mask_uri）。
+# 两种后端下 <img src="qrc:/..."> 都只剩破图占位，故统一内联成 data URI。
+_QRC_ICON_DATA_URI_CACHE: dict = {}
+_QRC_ICON_DATA_URI_CACHE_MAX = 256
+_QRC_REGISTERED = False
+
+
+def _ensure_qrc_registered() -> None:
+    """幂等注册 icons_rc / icons_light_rc。
+
+    main.py 已导入两者，正常链路这里是 sys.modules 命中（零成本）；
+    测试、插件独立加载等未走 main 的链路靠这里补齐，否则读字节全空。
+    """
+    global _QRC_REGISTERED
+    if _QRC_REGISTERED:
+        return
+    _QRC_REGISTERED = True
+    try:
+        from app.utils import icons_light_rc, icons_rc  # noqa: F401
+    except Exception:
+        logger.debug("[icon] qrc 资源注册失败", exc_info=True)
+
+
+def qrc_icon_data_uri(icon_name: str) -> str:
+    """qrc svg 图标 → ``data:image/svg+xml;base64,...``；读不到返回空串。
+
+    主题感知：前缀走 ``get_tool_qrc_prefix()``（qrc:/icons 或 qrc:/icons_light），
+    缓存键含前缀，主题切换后自动命中另一份字节。
+    """
+    prefix = get_tool_qrc_prefix()
+    key = f"{prefix}/{icon_name}.svg"
+    cached = _QRC_ICON_DATA_URI_CACHE.get(key)
+    if cached is not None:
+        return cached
+    _ensure_qrc_registered()
+    uri = ""
+    try:
+        import base64
+
+        from PyQt5.QtCore import QFile
+
+        qrc_path = ":" + prefix[len("qrc:"):] if prefix.startswith("qrc:") else prefix
+        f = QFile(f"{qrc_path}/{icon_name}.svg")
+        if f.open(QFile.ReadOnly):
+            try:
+                uri = "data:image/svg+xml;base64," + base64.b64encode(
+                    bytes(f.readAll())
+                ).decode("ascii")
+            finally:
+                f.close()
+    except Exception:
+        uri = ""
+    if len(_QRC_ICON_DATA_URI_CACHE) >= _QRC_ICON_DATA_URI_CACHE_MAX:
+        _QRC_ICON_DATA_URI_CACHE.clear()
+    _QRC_ICON_DATA_URI_CACHE[key] = uri
+    return uri
+
+
 # 预编译正则表达式（模块级别缓存，避免重复编译）
 _CODE_BLOCK_PATTERN = re.compile(r"```[\w]*\n")
 _CODE_BLOCK_FINAL_PATTERN = re.compile(r"```")
@@ -824,7 +884,12 @@ def _build_tool_icon_html(
             f"[icon] qrc {prefix}/{icon_name}.svg 不存在，回退到 {DEFAULT_FALLBACK_ICON}"
         )
         icon_name = DEFAULT_FALLBACK_ICON
-    return f'<img src="{prefix}/{icon_name}.svg" style="width:{size}px;height:{size}px;pointer-events:none;" />'
+    # HTML 内不能引用 qrc:（Servo 取图失败、QtWebEngine 按 CORS 拦截），内联为 data URI
+    uri = qrc_icon_data_uri(icon_name)
+    if not uri:
+        logger.debug(f"[icon] qrc {prefix}/{icon_name}.svg 读取失败，跳过图标")
+        return ""
+    return f'<img src="{uri}" style="width:{size}px;height:{size}px;pointer-events:none;" />'
 
 
 def _get_tool_icon(tool_name: str, tool_args: dict = None) -> str:

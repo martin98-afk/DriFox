@@ -112,6 +112,8 @@ from app.utils.utils import get_font_family_css, get_icon
 from app.widgets.custom_title_bar import CustomTabButton, TabHoverSyncHost, TabIndicatorController
 from app.widgets.elided_label import _ElidedLabel
 from app.widgets.flow_layout import FlowLayout
+from app.widgets.height_commit_batch import SELF_WRITE_GUARD_S as _SELF_WRITE_GUARD_S
+from app.widgets.height_commit_batch import write_viewer_height
 from app.widgets.inline_disclosure import InlinePanelSection
 from app.widgets.modules.message_bubble import MessageBubble, ensure_bubble_contrast
 from app.widgets.render_helpers import (
@@ -254,11 +256,6 @@ _TOOL_BLOCK_KEY_RE = re.compile(r'data-block-key="([^"]*)"')
 _TOOL_BLOCK_BUTTON_RE = re.compile(r"<button[^>]*>(.*?)</button>", re.DOTALL)
 _TOOL_COLLAPSIBLE_BODY_RE = re.compile(r'<div[^>]*class="cm-collapsible__body"[^>]*>(.*)</div>$', re.DOTALL)
 _TOOL_COLLAPSIBLE_BODY_STYLE_RE = re.compile(r'<div[^>]*class="cm-collapsible__body"[^>]*style="([^"]*)"')
-
-# 自写高度回环抑制窗口（秒）：setFixedHeight → Chromium 视口变化 → ResizeObserver
-# → reportHeight 的往返实测 p50≈2ms、偶发跨进程调度可达数十毫秒。窗口内与已应用
-# 值差 ≤ STREAM_HEIGHT_TRACK_EPSILON 的回传视为自激噪声，直接丢弃。
-_SELF_WRITE_GUARD_S = 0.08
 
 # 异常塌缩守卫（非流式高度通道 / resize preview 退出 / 流式收拢落地）：
 # DOM 重建与工具块迁移会产生瞬时 scrollHeight 塌缩读数（常为起步 40px）。
@@ -3163,6 +3160,10 @@ class MessageCard(SimpleCardWidget):
         except Exception:
             pass
         current_height = self.viewer.height() or self.viewer.minimumHeight() or 40
+        # 同拍内正文恢复到控件现高，撤销尚未落地的旧测量，再进入等值过滤。
+        queued = self.__dict__.get("_queued_height_batch")
+        if queued is not None and abs(target_height - current_height) <= 2 and not self._layout_height_pinned:
+            queued.discard(self)
         # 异常塌缩判定必须早于下方「宽度→高度缓存」写入：被丢弃的中间态高度
         # （40px）不得进缓存，否则 resize 预测会按它把卡片复原成一条。
         abnormal_collapse = _is_abnormal_collapse(target_height, self._collapse_reference_height(current_height))
@@ -3176,6 +3177,9 @@ class MessageCard(SimpleCardWidget):
         # （差值超阈值）照常进入下方追踪/防抖。
         if (
             self._streaming
+            and not self._stream_height_timer.isActive()
+            and not self._stream_height_anim_active
+            and self.__dict__.get("_pending_shrink_height") is None
             and time.monotonic() < self.__dict__.get("_viewer_write_guard_until", 0.0)
             and abs(target_height - int(getattr(self, "_last_applied_viewer_height", 0) or 0))
             <= STREAM_HEIGHT_TRACK_EPSILON
@@ -3643,7 +3647,8 @@ class MessageCard(SimpleCardWidget):
             self._shrink_timer = QTimer(self)
             self._shrink_timer.setSingleShot(True)
             self._shrink_timer.timeout.connect(self._apply_pending_shrink)
-        if compact and same_target and self._shrink_timer.isActive():
+        # 相同测量说明正文持续稳定。反复续期会让静止的卡片一直保留旧高度。
+        if same_target and self._shrink_timer.isActive():
             return
         self._shrink_timer.start(64 if compact else 500)
 
@@ -3748,7 +3753,7 @@ class MessageCard(SimpleCardWidget):
                 return int(viewer.height()) > 40 or int(self.height()) > 40
             if getattr(self, "_resize_preview_mode", False):
                 return False
-            if getattr(self, "_pending_viewer_height", None) is not None:
+            if self.__dict__.get("_queued_height_batch") is not None or getattr(self, "_pending_viewer_height", None) is not None:
                 return False
             tick = getattr(self, "_stream_height_tick", None)
             if tick is not None and tick.isActive():
@@ -3875,9 +3880,7 @@ class MessageCard(SimpleCardWidget):
             batch.submit(self, height)
             return
         # 批量路径由 flush 在写入真实高度时解除占位，两次布局之间保持卡高。
-        self._unpin_layout_height()
-        self.viewer.setFixedHeight(height)
-        self.heightChanged.emit(height)
+        write_viewer_height(self, height)
 
     def _apply_viewer_height(self, value):
         # [DOCK-BLANK 修] 同 _update_height 入口钳：出口不再顶 40 下限
@@ -3903,6 +3906,8 @@ class MessageCard(SimpleCardWidget):
             and self.viewer.height() == height
             and not getattr(self, "_layout_height_pinned", False)
         ):
+            if queued := self.__dict__.get("_queued_height_batch"):
+                queued.discard(self)
             return
         # 🐛 记录本次高度增量：外层聊天列表（main_widget）据此做滚动锚定补偿
         # （Qt 滚动区无 scroll anchoring，卡片高度变化时视口内容会被推走）。
@@ -3918,7 +3923,6 @@ class MessageCard(SimpleCardWidget):
             self._last_height_delta = (height + int(_pinned_oh)) - int(getattr(self, "_pinned_height", 0) or 0)
         else:
             self._last_height_delta = height - self.viewer.height()
-        self._last_applied_viewer_height = height
         # [PERF] resize preview 期间 viewer 已 hide + setUpdatesEnabled(False)，
         # 此时 setFixedHeight 仍会触发 Qt 布局链 → QWebEngineView Chromium
         # 视口大小变化 → 整页 relayout → ResizeObserver → reportHeight →
@@ -3929,9 +3933,6 @@ class MessageCard(SimpleCardWidget):
             self._pending_viewer_height = height
             return
         self._commit_viewer_height(height)
-        # [自写回环抑制] 记录本次写入时刻：紧随其后的等值回传由 _update_height 入口吞掉
-        # （见该处注释）。只在真正写 viewer 的拍设置，resize preview / 等值短路不设。
-        self._viewer_write_guard_until = time.monotonic() + _SELF_WRITE_GUARD_S
         # viewer 高度变化后 body 视口可能改变，仅在用户已处于底部时重新滚动到底部
         # 🐛 修复：当 MAX_HEIGHT 限制导致 body 首次出现溢出时，scrollTop=0，
         # wasAtBottom 永远为 false，auto-scroll 不触发。跟踪用户主动滚动行为，
@@ -4475,6 +4476,8 @@ class MessageCard(SimpleCardWidget):
             viewer.hide()
         except RuntimeError:
             return False
+        if queued := self.__dict__.get("_queued_height_batch"):
+            queued.discard(self)
         self.viewer = None
         # 回到「未渲染」态。消息数据仍留在 _message_batch / _content_data，
         # 批次重建时由上层重新灌入，这里不需要暂存。

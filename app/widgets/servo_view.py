@@ -19,7 +19,7 @@ from PyQt5.QtCore import (
     QCoreApplication, QDir, QEvent, QLibraryInfo, QPoint, QRectF, QProcess, QProcessEnvironment, Qt, QTemporaryDir, QTemporaryFile, QTimer, QUrl,
     pyqtSignal, pyqtSlot,
 )
-from PyQt5.QtGui import QGuiApplication, QImage, QPainter, QPalette
+from PyQt5.QtGui import QGuiApplication, QImage, QPainter, QPalette, QTouchDevice, QTouchEvent
 from PyQt5.QtWidgets import QWidget
 
 from app.utils.app_paths import get_app_data_dir
@@ -973,6 +973,12 @@ class ServoView(QWidget):
         self._send(command, x=point.x() * scale, y=(point.y() - self._paint_y) * scale, **fields)
 
     def event(self, event):
+        # Cocoa 单独派发像素滚动和原生捏合。原始触控板坐标再送 Servo 会叠加独立的视口缩放。
+        if sys.platform == "darwin" and isinstance(event, QTouchEvent):
+            device = event.device()
+            if device is not None and device.type() == QTouchDevice.TouchPad:
+                event.accept()
+                return True
         if event.type() in (QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd):
             phases = {Qt.TouchPointPressed: "Down", Qt.TouchPointMoved: "Move", Qt.TouchPointReleased: "Up"}
             for point in event.touchPoints():
@@ -991,6 +997,15 @@ class ServoView(QWidget):
             self._touch_points.clear()
             event.accept()
             return True
+        if event.type() == QEvent.NativeGesture and event.gestureType() == Qt.ZoomNativeGesture:
+            factor = min(2.0, max(0.5, 1.0 + event.value()))
+            if self.receivers(self.controlWheel):
+                pos = event.localPos()
+                self.controlWheel.emit(factor, pos.x(), pos.y())
+            else:
+                self.setPageZoom(min(5.0, max(0.25, self._page_zoom * factor)))
+            event.accept()
+            return True
         return super().event(event)
 
     def tabletEvent(self, event):
@@ -1001,11 +1016,13 @@ class ServoView(QWidget):
 
     def mouseMoveEvent(self, event):
         self._send_pointer("move", event.localPos())
+        event.accept()
 
     def _mouse_button(self, event, down):
         buttons = {Qt.LeftButton: 0, Qt.MiddleButton: 1, Qt.RightButton: 2}
         if event.button() in buttons:
             self._send_pointer("button", event.localPos(), button=buttons[event.button()], down=down)
+        event.accept()
 
     def mousePressEvent(self, event):
         self._mouse_button(event, True)
@@ -1020,8 +1037,15 @@ class ServoView(QWidget):
         self._send("zoom_page", factor=factor)
 
     def wheelEvent(self, event):
-        if event.modifiers() & Qt.ControlModifier and self.receivers(self.controlWheel):
-            steps = event.angleDelta().y() / 120 or event.pixelDelta().y() / 40
+        # mac 默认把 Command 映射为 ControlModifier；若关闭交换则走 MetaModifier，两者都接。
+        zoom_held = event.modifiers() & (Qt.ControlModifier | Qt.MetaModifier)
+        if zoom_held and self.receivers(self.controlWheel):
+            # 高精度设备（触控板）给出细粒度 pixelDelta，按 40px 一步；
+            # 普通滚轮 pixelDelta 为空或 angleDelta 给出整格，用 angleDelta/120（一格 120）。
+            pixel = event.pixelDelta().y()
+            steps = event.angleDelta().y() / 120.0
+            if pixel and abs(steps) < 0.1:
+                steps = pixel / 40.0
             if steps:
                 pos = event.posF()
                 self.controlWheel.emit(1.15 ** max(-8, min(8, steps)), pos.x(), pos.y())

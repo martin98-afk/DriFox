@@ -97,10 +97,12 @@ class TestUnpinTriggers:
             qtbot.waitUntil(lambda: view._is_js_ready, timeout=15000)
             card.finish_streaming(history=True)
             qtbot.waitUntil(lambda: view.height() > 100 and view.height() == view._last_reported_target)
+            # WebView 先落高，Qt 在下一轮布局更新卡片。用实际落位后的尺寸作基线。
+            qtbot.waitUntil(lambda: card.height() == card.sizeHint().height() and card.height() > view.height())
             initial = card.height()
             card.pin_layout_height(initial + 350, initial - view.height())
             qtbot.waitUntil(lambda: not card._layout_height_pinned)
-            assert abs(card.height() - initial) <= 2
+            qtbot.waitUntil(lambda: abs(card.height() - initial) <= 2)
         finally:
             _close_container(container)
 
