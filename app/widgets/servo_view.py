@@ -366,7 +366,6 @@ class ServoView(QWidget):
         self._image_generation = None
         self._early_ready = False
         self._frame_generation = 0
-        self._frame_pending = False
         self._paint_y = 0
         self._image_y = 0
         self._last_resize = None
@@ -532,7 +531,6 @@ class ServoView(QWidget):
             self._fail(self._process.errorString())
 
     def _finished(self, code, status):
-        self._frame_pending = False
         termination = 2 if status == QProcess.CrashExit else int(code != 0)
         self.renderProcessTerminated.emit(termination, code)
         if not self._error:
@@ -853,7 +851,9 @@ class ServoView(QWidget):
             self.update(0, self._paint_y + top, math.ceil(width / ratio), math.ceil(end / ratio) - top)
         self._image_generation = generation
         self._image_y = self._paint_y
-        self._frame_pending = True
+        # Servo 的共享缓冲区只有在像素复制完成后才可复用。等待 Qt paintEvent
+        # 会被父控件裁剪区域挡住，长卡片不可见区的更新因此卡住整个 Servo 页面。
+        self._send("presented")
 
     def shutdownRenderer(self):
         process = self._process
@@ -883,9 +883,6 @@ class ServoView(QWidget):
         self._send("pause_frames", paused=paused)
         if paused:
             self._image = QImage()
-            if self._frame_pending:
-                self._frame_pending = False
-                self._send("presented")
 
     def _release_frame_mapping(self):
         if self._frame_mapping is not None:
@@ -964,9 +961,6 @@ class ServoView(QWidget):
         elif not self._image.isNull():
             painter.drawImage(QPoint(0, self._image_y), self._image)
         painter.end()
-        if self._frame_pending:
-            self._frame_pending = False
-            self._send("presented")
 
     def _send_pointer(self, command, point, **fields):
         scale = self.devicePixelRatioF()

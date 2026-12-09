@@ -325,7 +325,43 @@ class BrowserWindowCard(QWidget):
             view.show_start_page(build_start_page_html(theme_colors(self)))
             view.loadFinished.connect(lambda ok, v=view: self._push_start_data(v))
             self._push_start_data(view)
+            view.loadFinished.connect(lambda ok, v=view, i=idx: self._diag_dump_start_page(v, i))
         return view
+
+    def _diag_dump_start_page(self, view, idx):
+        """[TEMP-DIAG] 抓同名页面的计算样式与尺寸，定位真实环境差异。"""
+        from loguru import logger as _lg
+
+        js = (
+            "(() => {"
+            "const cs = getComputedStyle(document.documentElement);"
+            "const bs = getComputedStyle(document.body);"
+            "const t = document.querySelector('.tile');"
+            "return JSON.stringify({"
+            "surface: cs.getPropertyValue('--surface').trim(),"
+            "raised: cs.getPropertyValue('--raised').trim(),"
+            "border: cs.getPropertyValue('--border').trim(),"
+            "bodyBg: bs.backgroundColor,"
+            "rootBg: getComputedStyle(document.documentElement).backgroundColor,"
+            "tileBg: t ? getComputedStyle(t).backgroundColor : '-',"
+            "tileBorder: t ? getComputedStyle(t).borderTopColor : '-',"
+            "w: innerWidth, h: innerHeight,"
+            "bodyW: document.body.scrollWidth, bodyH: document.body.scrollHeight,"
+            "tiles: document.querySelectorAll('.tile').length,"
+            "rows: document.querySelectorAll('.row').length,"
+            "dpr: devicePixelRatio,"
+            "css: cs.getPropertyValue('--accent').trim()"
+            "});"
+            "})()"
+        )
+
+        def report(value):
+            _lg.warning(f"[START-DIAG] idx={idx} viewW={view.width()} viewH={view.height()} -> {value}")
+
+        try:
+            view.page().runJavaScript(js, report)
+        except Exception as exc:
+            _lg.warning(f"[START-DIAG] idx={idx} runJavaScript 失败: {exc}")
 
     def _save_link(self, url):
         from .downloads import save_link

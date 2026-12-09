@@ -2029,6 +2029,11 @@ class _ToolSweepLabel(QLabel):
         super().hideEvent(event)
 
     def paintEvent(self, event):
+        # 富文本（含点击链接）交给 QLabel 原生绘制：自绘路径会用 self.text()
+        # 当纯文本 drawText，把 <a href="preview"> 源码画到脸上。
+        if self.textFormat() == Qt.RichText:
+            super().paintEvent(event)
+            return
         if self._active and self._waiting_for_predecessor() and Animations.motion_enabled():
             return
         if not self._entry.state() and not self._pause.isActive() and not self._sweep.state():
@@ -2187,6 +2192,7 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
         )
         self._name_label.setTextFormat(Qt.PlainText)
         self._name_label.linkActivated.connect(self._open_preview)
+        self._preview_label.linkActivated.connect(self._open_preview)
         self._chevron = QLabel(self.CHEVRON_RIGHT, header)
         self._chevron.setStyleSheet(
             f"color:{Colors.ASSISTANT_CARD_MUTED}; font-size:{scale_font_size(12)}px; background:transparent;"
@@ -2275,28 +2281,52 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
     def _apply_title(self, block: Dict[str, Any]) -> None:
         """标题位：有 description 就显它（不截断，宁可右侧路径让位），右侧继续显文件路径；
         无 description 维持「工具名 + 参数预览」。对齐 WebEngine 版 render_tool_block。
+
+        插件声明 metadata["preview_target"] 时点击标记打在右侧**预览文字**上：
+        标题说的是「做了什么」，预览才是目标对象本身（URL / 文件 / 任务号）。
         """
         from app.tools.registry import ToolRegistry
 
         name = block.get("name") or ""
-        target = ToolRegistry.get_instance().preview_target(name, _tool_args_from_block(block), block.get("result"))
+        target = (
+            ToolRegistry.get_instance().preview_target(
+                name, _tool_args_from_block(block), block.get("result")
+            )
+            or ""
+        )
         self._preview_target = target
         title = _tool_desc_from_block(block) or block.get("cn_name") or name or "工具调用"
-        self._name_label.setTextFormat(Qt.RichText if target else Qt.PlainText)
-        self._name_label.setText(f'<a href="preview">{_html_mod.escape(title)}</a>' if target else title)
+        self._name_label.setTextFormat(Qt.PlainText)
+        self._name_label.setText(title)
         desc = _tool_desc_from_block(block)
         if desc:
             # 不截断：宁可右侧路径被挤掉，也要把左侧意图说明完整摆出来
             self._preview_label.setVisible(True)
-            self._preview_label.setText(_tool_path_from_block(block))
+            self._set_preview(_tool_path_from_block(block), target)
             return
         self._preview_label.setVisible(True)
         from app.widgets.render_helpers import _format_natural_preview
 
-        name = block.get("name") or ""
         natural = _format_natural_preview(name, _tool_args_from_block(block))
         preview = natural.removeprefix(title).lstrip() if natural else ""
-        self._preview_label.setText(preview or _format_args_preview_safe(block.get("args_raw") or ""))
+        self._set_preview(
+            preview or _format_args_preview_safe(block.get("args_raw") or ""), target
+        )
+
+    def _set_preview(self, text: str, target: str = "") -> None:
+        """右侧预览文字：插件给了点击目标就整段包成链接（点击 → open_preview）。
+        无目标时退回纯文本交互态，与改动前完全一致。
+        """
+        if target and text.strip():
+            self._preview_label.setTextFormat(Qt.RichText)
+            self._preview_label.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
+            self._preview_label.setText(
+                f'<a href="preview" style="color:{Colors.ASSISTANT_CARD_MUTED};'
+                f'text-decoration:none;">{_html_mod.escape(text)}</a>'
+            )
+            return
+        self._preview_label.setTextFormat(Qt.PlainText)
+        self._preview_label.setText(text)
 
     def _open_preview(self, _link):
         from app.tools.registry import ToolRegistry

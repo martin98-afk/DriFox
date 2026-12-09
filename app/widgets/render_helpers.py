@@ -1222,6 +1222,11 @@ def render_tool_block(
     elif len(preview_text) > 80:
         # 无描述时保持原预览，只对超长串做首尾缩短（尾部通常是文件名）
         preview_text = _shorten_path(preview_text, 80)
+    # 插件声明的点击目标（registry.metadata["preview_target"]）：点击标记打在
+    # 右侧预览文字上——标题说的是「做了什么」，预览才是目标对象本身。
+    preview_target = ""
+    if _sub_reg and success is not False:
+        preview_target = ToolRegistry.get_instance().preview_target(_native, tool_args, result) or ""
     preview_span = ""
     # 只有编辑类工具（edit / multi_edit / write）的路径才带 tool_call_id：宿主据此
     # 反查该次调用的 diff 交给接管方渲染差异。其余工具带 call_id 只会让宿主白查一遍。
@@ -1235,18 +1240,16 @@ def render_tool_block(
             preview_inner = (
                 _linkify_path(preview_text, path_arg, _link_call_id) or escape(preview_text)
             )
+        if preview_target:
+            preview_inner = (
+                f'<span class="tool-path-link" data-preview-tool="{escape(_native)}" '
+                f'data-preview-target="{escape(preview_target)}">{preview_inner}</span>'
+            )
         preview_span = f'''<span class="tool-result-preview" style="color: var(--text-secondary); font-size: {scale_font_size(11)}px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
                 {preview_inner}
             </span>'''
 
     title_html = escape(title_text)
-    if _sub_reg and success is not False:
-        target = ToolRegistry.get_instance().preview_target(_native, tool_args, result)
-        if target:
-            title_html = (
-                f'<span class="tool-path-link" data-preview-tool="{escape(_native)}" '
-                f'data-preview-target="{escape(target)}" title="打开预览">{title_html}</span>'
-            )
 
     # 生成哈希 key（折叠块懒注入的早返回也要用，故提前到内容构造之前）
     block_seed = "|".join(

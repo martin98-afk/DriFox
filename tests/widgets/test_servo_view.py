@@ -522,3 +522,16 @@ def test_shared_frame_updates_only_changed_rows_and_preserves_pixels(qtbot, monk
     view.setFramesPaused(False)
     qtbot.waitUntil(lambda: view._image.height() > y and view._image.pixelColor(x, round(40*dpr)).name() == "#0000ff")
     assert view._image.pixelColor(x, y).alpha() == 0
+
+
+def test_shared_frame_is_acknowledged_after_copy_without_waiting_for_paint(qtbot, monkeypatch):
+    view = ServoView()
+    qtbot.addWidget(view)
+    acknowledgements = []
+    monkeypatch.setattr(view, "_send", lambda command, **fields: acknowledgements.append(command))
+
+    pixels = bytes((255, 0, 0, 255)) * 16
+    view._present_frame(pixels, 4, 4, generation=1)
+
+    assert acknowledgements == ["presented"]
+    assert view._image.pixelColor(1, 1).name() == "#ff0000"
