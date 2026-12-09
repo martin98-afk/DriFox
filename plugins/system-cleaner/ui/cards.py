@@ -44,7 +44,7 @@ from qfluentwidgets import FluentIcon
 from app.plugins.sdk import caps_for
 from loguru import logger
 
-from .cleaner import _CacheItemRow, _on_accent_text, _styled_cleaner_confirm, _styled_cleaner_info
+from .cleaner import _CacheItemRow, _ElidedLabel, _on_accent_text, _styled_cleaner_confirm, _styled_cleaner_info
 from .icons import svg_pixmap
 from .scanner import (
     CACHE_DEFS,
@@ -631,11 +631,10 @@ class SystemCleanerCard(QWidget):
         self._spinner.set_color(self._ctx_accent)
         hly.addWidget(self._spinner)
 
-        self._status_lb = QLabel("", header)
+        self._status_lb = _ElidedLabel("", header)
         self._status_lb.setStyleSheet(f"color: {_tcs}; font-size: 12px; background: transparent;")
-        hly.addWidget(self._status_lb)
-
-        hly.addStretch(1)
+        # 状态文字会跟标题抢宽度（"清理 应用缓存…" 最长），窄卡时省略而不是顶开头部
+        hly.addWidget(self._status_lb, 1)
 
         self._refresh_btn = TransparentToolButton(icons.SYNC, header)
         self._refresh_btn.setToolTip("刷新")
@@ -700,6 +699,9 @@ class SystemCleanerCard(QWidget):
         grid.setColumnStretch(2, 0)
         wl.addWidget(hero)
         self._content_layout.addWidget(wrap)
+        # 先按单行挂一次：_sync_hero_layout 在宽度未定时会提前返回，
+        # 若不预挂，按钮会脱离布局（浮在 hero 左上角）
+        self._apply_hero_layout(False)
         self._sync_hero_layout()
 
     def _sync_hero_layout(self):
