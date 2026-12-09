@@ -144,7 +144,7 @@ class _CacheItemRow(QWidget):
         layout.addWidget(self._icon_chip)
 
         _tc_init = "rgba(255,255,255,0.88)" if self._is_dark else "rgba(0,0,0,0.88)"
-        self._name_label = _ElidedLabel(self._label, self, min_chars=4)
+        self._name_label = _ElidedLabel(self._label, self, min_chars=0)
         self._name_label.setStyleSheet(f"color: {_tc_init}; background: transparent; font-size: 13px;")
         # 名称列吸收多余宽度；窄宽度下允许压到省略号（右侧大小始终保留）
         self._name_label.setToolTip(self._label)
