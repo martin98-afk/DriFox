@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::io::{self, BufRead, Write};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{
     Arc,
@@ -314,7 +314,7 @@ struct Page {
     pending_local_completion: Cell<bool>,
     dirty: Cell<bool>,
     context: RefCell<Option<Rc<SoftwareRenderingContext>>>,
-    popups: RefCell<Vec<WebView>>,
+    popups: Rc<RefCell<Vec<WebView>>>,
     controls: RefCell<controls::Controls>,
     inspecting: Cell<bool>,
     screen: Cell<Option<servo::ScreenGeometry>>,
@@ -322,11 +322,25 @@ struct Page {
 }
 struct PopupPage {
     parent: u32,
+    pending: Weak<RefCell<Vec<WebView>>>,
 }
 impl WebViewDelegate for PopupPage {
-    fn notify_url_changed(&self, _: WebView, url: Url) {
-        if matches!(url.scheme(), "http" | "https") {
-            message(self.parent, json!({"event":"popup","url":url}));
+    fn request_navigation(&self, view: WebView, request: NavigationRequest) {
+        if request.url.as_str() == "about:blank" {
+            // window.open() 可以先创建空窗口，再由脚本设置目标地址。
+            request.allow();
+            return;
+        }
+        let url = request.url.clone();
+        request.deny();
+        if let Some(pending) = self.pending.upgrade() {
+            let mut pending = pending.borrow_mut();
+            if let Some(index) = pending.iter().position(|popup| popup == &view) {
+                pending.remove(index);
+                if matches!(url.scheme(), "http" | "https") {
+                    message(self.parent, json!({"event":"popup","url":url}));
+                }
+            }
         }
     }
 }
@@ -353,7 +367,10 @@ impl WebViewDelegate for Page {
         };
         let view = request
             .builder(context)
-            .delegate(Rc::new(PopupPage { parent: self.id }))
+            .delegate(Rc::new(PopupPage {
+                parent: self.id,
+                pending: Rc::downgrade(&self.popups),
+            }))
             .build();
         let mut popups = self.popups.borrow_mut();
         if popups.len() >= 16 {

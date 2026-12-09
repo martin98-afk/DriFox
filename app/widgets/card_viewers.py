@@ -4025,6 +4025,44 @@ class CodeWebViewer(ServoView):
                     background: {"rgba(15, 23, 42, 0.045)" if _is_light_diff else "rgba(255, 255, 255, 0.05)"};
                     border-radius: 6px;
                 }}
+                .tool-result-icon {{
+                    position: relative;
+                    display: inline-flex;
+                    align-items: center;
+                    justify-content: center;
+                    width: 22px;
+                    height: 22px;
+                    flex: none;
+                    align-self: flex-start;
+                }}
+                .tool-result-labels {{
+                    display: flex;
+                    flex: 1 1 0%;
+                    min-width: 0;
+                    flex-wrap: wrap;
+                    align-items: center;
+                    gap: 2px 12px;
+                    margin-left: 6px;
+                }}
+                .tool-result-labels > .tool-result-title {{
+                    min-width: 0;
+                    max-width: 100%;
+                    white-space: normal;
+                    overflow-wrap: anywhere;
+                    line-height: 22px;
+                }}
+                .tool-result-meta {{
+                    display: inline-flex;
+                    align-items: center;
+                    gap: 8px;
+                    min-width: 0;
+                    max-width: 100%;
+                }}
+                .tool-result-meta > .tool-result-preview {{ min-width: 0; }}
+                /* 路径超长时从目录一端省略，文件名和增删数字仍可辨认。 */
+                .tool-result-meta .tool-result-preview:has(.tool-path-link) {{ direction: rtl; }}
+                .tool-result-meta .tool-path-link {{ direction: ltr; unicode-bidi: isolate; }}
+                .tool-result-meta > .tool-diff-stats {{ flex: none; margin-left: 0; }}
                 .tool-diff-stats {{
                     display: inline-flex;
                     align-items: center;

@@ -1868,6 +1868,13 @@ class CustomTitleBar(TitleBarBase):
             layout.removeItem(spacer)
             self._tab_tail_spacer = None
 
+    def _set_page_alignment(self, button, alignment):
+        # Qt 即使对齐方式相同也会投递 LayoutRequest，下一拍又会触发页签适配。
+        layout = self._tab_layout
+        item = layout.itemAt(layout.indexOf(button))
+        if item.alignment() != alignment:
+            layout.setAlignment(button, alignment)
+
     def _fit_sidebar_pages(self):
         """先给当前页留空间，其余按注册顺序排列。窄条仍可从菜单进入所有页。"""
         width = self._tab_container.width() - 6
@@ -1914,10 +1921,10 @@ class CustomTitleBar(TitleBarBase):
                 btn.setFixedWidth(30)
                 btn.setVisible(btn in visible)
                 # 逐 item 归中：layout 级对齐在 TopToBottom 下会把「更多」推到右缘
-                layout.setAlignment(btn, Qt.AlignHCenter)
+                self._set_page_alignment(btn, Qt.AlignHCenter)
             self._page_menu_btn.setFixedWidth(24)
             self._page_menu_btn.setVisible(show_menu)
-            layout.setAlignment(self._page_menu_btn, Qt.AlignHCenter)
+            self._set_page_alignment(self._page_menu_btn, Qt.AlignHCenter)
             layout.activate()
             # 高度按布局实测：行高由按钮 sizeHint / QSS padding 决定，旧公式
             # 用 active.height()+menu_width 估算，与实际布局差一截，会在页签组
@@ -1936,13 +1943,13 @@ class CustomTitleBar(TitleBarBase):
         self._set_tab_tail_spacer(True)
         self._page_menu_btn.setFixedWidth(24)
         self._page_menu_btn.show()
-        layout.setAlignment(self._page_menu_btn, Qt.Alignment())
+        self._set_page_alignment(self._page_menu_btn, Qt.Alignment())
         if not self._is_mac:
             self._layout_brand_row(False)
         active_width = min(active.sizeHint().width(), max(0, width - 24))
         room = width - 24 - active_width
         for btn in self._tabs.values():
-            layout.setAlignment(btn, Qt.Alignment())
+            self._set_page_alignment(btn, Qt.Alignment())
             if btn is active:
                 btn.setFixedWidth(active_width)
                 btn.show()

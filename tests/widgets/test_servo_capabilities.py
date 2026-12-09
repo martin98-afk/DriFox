@@ -219,6 +219,23 @@ def local_site():
             thread.join()
 
 
+def test_popup_hands_off_each_click_without_loading_in_servo(page, qtbot):
+    # 目标端口监听但不提供 HTTP 响应。新标签的 URL 应在请求网页前交给 Qt。
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}/video/"
+        with qtbot.waitSignal(page.loadFinished, timeout=8000):
+            page.setHtml(f'<a id="video" target="_blank" href="{url}">播放</a>')
+        opened = []
+        page.popupRequested.connect(opened.append)
+        for count in (1, 2):
+            page.page().runJavaScript("document.getElementById('video').click()")
+            qtbot.waitUntil(lambda: len(opened) >= count, timeout=5000)
+        assert opened == [url, url]
+        assert not select.select([listener], [], [], 0)[0]
+
+
 def test_site_data_and_location_denial(page, qtbot, local_site):
     with qtbot.waitSignal(page.loadFinished, timeout=8000):
         page.setUrl(local_site)

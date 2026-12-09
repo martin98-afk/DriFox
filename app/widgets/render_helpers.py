@@ -1146,12 +1146,12 @@ def render_tool_block(
         desc_text = str(tool_args.get("description") or "").strip()
     title_text = desc_text or cn_name
     # 标题位不挂 title：文案与可见文字同文，hover 只是把同一句话再弹一遍。
-    # 描述不截断：宁可右侧路径被挤掉，也要把「这一步做什么」完整摆出来
+    # 标题可换行；空间不足时路径和差异统计作为一组排在它下方。
     path_arg = _tool_path_arg(tool_args)
     preview_text = args_preview
     preview_is_path = False
-    if desc_text:
-        # 有描述时右侧专放文件路径（事实信息），整段可点
+    if desc_text or (_native in _DIFF_LINK_TOOLS and path_arg):
+        # 编辑卡直接显示路径，完整地址保留在点击载荷中。
         preview_text = _shorten_path(path_arg)
         preview_is_path = bool(path_arg)
     elif len(preview_text) > 80:
@@ -1200,29 +1200,29 @@ def render_tool_block(
     #   无折叠态（render_mode="expand"，body 本应常展开）→ 工具区整体折叠时
     #     用户同样看不到，展开工具区时批量注入（历史卡典型场景）。
     # 无 tool_call_id 的块无法反查源文本，不懒化（否则展开后永久空白）。
+    metadata = (
+        f'<span class="tool-result-meta">{preview_span}{diff_stats_html}</span>'
+        if preview_span or diff_stats_html else ""
+    )
+    head_spans = f"""<span class="tool-result-icon">{icon_html}{badge_html}</span>
+        <span class="tool-result-labels">
+            <span class="tool-result-title">{title_html}</span>
+            {metadata}
+        </span>"""
+
     def _lazy_body_shell() -> str:
         """body 内容不构造的空占位骨架（折叠态 / 不可见态共用一份模板）。"""
         _keep_attr = ' data-keep-in-content="true"' if tool_name in _keep_in_content_tools() else ""
-        _head_spans = f"""<span style="display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto;">
-            <span style="position:relative;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex:0 0 auto;">
-                {icon_html}
-                {badge_html}
-            </span>
-            <span class="tool-result-title" style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; line-height: 22px; {_tool_font_css()}">{title_html}</span>
-        </span>
-        <span style="display: flex; align-items: center; gap: 8px; margin-left: 6px; min-width: 0; flex: 1 1 auto; justify-content: flex-start; overflow: hidden;">
-            {preview_span}{diff_stats_html}
-        </span>"""
         if no_collapse:
             return f"""<div class="tool-block tool-block--no-collapse" data-block-key="{block_key}" data-lazy-body="1" data-tool-name="{escape(tool_name)}" data-tool-call-id="{escape(tool_call_id or "")}"{_keep_attr}{_succ_attr} style="margin: 4px 0; background: transparent; border-radius: 6px;">
     <div class="tool-block__header" style="cursor: default; padding: 4px 10px; color: {title_color}; font-size: {scale_font_size(13)}px; font-weight: 500; display: flex; align-items: center; gap: 6px; width: 100%; overflow: hidden; background: transparent; border: none; text-align: left; box-sizing: border-box; {_tool_font_css()}">
-        {_head_spans}
+        {head_spans}
     </div>
     <div class="tool-block__body" style="padding: 0 8px 4px;"></div>
 </div>"""
         return f"""<div class="cm-collapsible tool-block" data-block-key="{block_key}" data-expanded="false" data-lazy-body="1" data-tool-name="{escape(tool_name)}" data-tool-call-id="{escape(tool_call_id or "")}"{_keep_attr}{_succ_attr} style="margin: 4px 0; background: transparent; border-radius: 6px;">
     <button type="button" class="cm-collapsible__summary tool-block__summary" aria-expanded="false" style="cursor: pointer; padding: 4px 10px; color: {title_color}; font-size: {scale_font_size(13)}px; font-weight: 500; display: flex; align-items: center; gap: 6px; width: 100%; overflow: hidden; background: transparent; border: none; text-align: left; box-sizing: border-box; {_tool_font_css()}">
-        {_head_spans}
+        {head_spans}
         <span class="cm-collapsible__chevron" aria-hidden="true" style="flex: 0 0 auto; margin-left: auto;"></span>
     </button>
     <div class="cm-collapsible__body" style="height:0;opacity:0;overflow:hidden;"></div>
@@ -1356,16 +1356,7 @@ def render_tool_block(
         _keep_attr = ' data-keep-in-content="true"' if tool_name in _keep_in_content_tools() else ""
         return f"""<div class="tool-block tool-block--no-collapse" data-tool-name="{escape(tool_name)}" data-tool-call-id="{escape(tool_call_id or "")}"{_keep_attr}{_succ_attr} style="margin: 4px 0; background: transparent; border-radius: 6px;">
     <div class="tool-block__header" style="cursor: default; padding: 4px 10px; color: {title_color}; font-size: {scale_font_size(13)}px; font-weight: 500; display: flex; align-items: center; gap: 6px; width: 100%; overflow: hidden; background: transparent; border: none; text-align: left; box-sizing: border-box; {_tool_font_css()}">
-        <span style="display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto;">
-            <span style="position:relative;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex:0 0 auto;">
-                {icon_html}
-                {badge_html}
-            </span>
-            <span class="tool-result-title" style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; line-height: 22px; {_tool_font_css()}">{title_html}</span>
-        </span>
-        <span style="display: flex; align-items: center; gap: 8px; margin-left: 6px; min-width: 0; flex: 1 1 auto; justify-content: flex-start; overflow: hidden;">
-            {preview_span}{diff_stats_html}
-        </span>
+        {head_spans}
     </div>
     <div class="tool-block__body" style="padding: 0 8px 4px;">
         {expanded_content}
@@ -1375,16 +1366,7 @@ def render_tool_block(
     _keep_attr = ' data-keep-in-content="true"' if tool_name in _keep_in_content_tools() else ""
     return f"""<div class="cm-collapsible tool-block" data-block-key="{block_key}" data-expanded="{expanded_attr}" data-tool-name="{escape(tool_name)}" data-tool-call-id="{escape(tool_call_id or "")}"{_keep_attr}{_succ_attr} style="margin: 4px 0; background: transparent; border-radius: 6px;">
     <button type="button" class="cm-collapsible__summary tool-block__summary" aria-expanded="{expanded_attr}" style="cursor: pointer; padding: 4px 10px; color: {title_color}; font-size: {scale_font_size(13)}px; font-weight: 500; display: flex; align-items: center; gap: 6px; width: 100%; overflow: hidden; background: transparent; border: none; text-align: left; box-sizing: border-box; {_tool_font_css()}">
-        <span style="display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto;">
-            <span style="position:relative;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex:0 0 auto;">
-                {icon_html}
-                {badge_html}
-            </span>
-            <span class="tool-result-title" style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; line-height: 22px; {_tool_font_css()}">{title_html}</span>
-        </span>
-        <span style="display: flex; align-items: center; gap: 8px; margin-left: 6px; min-width: 0; flex: 1 1 auto; justify-content: flex-start; overflow: hidden;">
-            {preview_span}{diff_stats_html}
-        </span>
+        {head_spans}
         <span class="cm-collapsible__chevron" aria-hidden="true" style="flex: 0 0 auto; margin-left: auto;"></span>
     </button>
     <div class="cm-collapsible__body"{body_style}>

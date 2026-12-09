@@ -89,8 +89,9 @@ class NativePlayerView(QWidget):
         self._waiting_scripts = []
         self._error_label = None
         self.setFocusPolicy(Qt.StrongFocus)
-        if sys.platform == "win32":
-            # 让 Qt 把视频子窗口直接挂在工作台的顶层 HWND 下。
+        self._surface = None
+        if sys.platform in {"darwin", "win32"}:
+            # Qt 管理独立视频子窗口的位置和显隐，工作台及兄弟控件继续走普通 QWidget。
             self._surface = QWindow()
             self._container = QWidget.createWindowContainer(self._surface, self)
             layout = QVBoxLayout(self)
@@ -123,7 +124,7 @@ class NativePlayerView(QWidget):
         self._address = QUrl(url)
         try:
             if not self._controller.ptr:
-                handle = self._surface.winId() if sys.platform == "win32" else self.winId()
+                handle = self._surface.winId() if self._surface is not None else self.winId()
                 self._controller.open(int(handle), 0)
                 self._event_timer.start()
                 self._resize_controller()
@@ -132,7 +133,7 @@ class NativePlayerView(QWidget):
                 QTimer.singleShot(0, self._drain)
             if self._error_label is not None:
                 self._error_label.hide()
-                if sys.platform == "win32":
+                if self._surface is not None:
                     self._container.show()
             if not self._controller.command("load", url=url.toString(QUrl.FullyEncoded)):
                 raise RuntimeError("网页导航失败")
@@ -153,7 +154,7 @@ class NativePlayerView(QWidget):
             self._error_label.setTextFormat(Qt.PlainText)
             layout = self.layout() or QVBoxLayout(self)
             layout.addWidget(self._error_label)
-        if sys.platform == "win32":
+        if self._surface is not None:
             self._container.hide()
         self._error_label.show()
         self._error_label.setText(f"系统视频播放器无法启动。可用工具栏在外部浏览器打开。\n{message}")

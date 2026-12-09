@@ -1,6 +1,7 @@
 """通过工作台侧栏打开内置浏览器，覆盖旧插件 setPage 崩溃的实际入口。"""
 
 from pathlib import Path
+import sys
 
 import pytest
 
@@ -127,3 +128,33 @@ def test_history_panel_delivers_results_and_query_errors(qtbot, monkeypatch, tmp
     assert panel._results.currentWidget() is panel._message
     card.deleteLater()
     qtbot.waitUntil(lambda: sip.isdeleted(card))
+
+
+@pytest.mark.ui
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS WKWebView 嵌入")
+def test_video_link_keeps_workbench_non_native(ui_app, qtbot, monkeypatch):
+    from PyQt5.QtCore import Qt
+
+    registry = UIPluginRegistry.get_instance()
+    if "browser" not in registry._floating_cards:
+        assert registry.load_plugin("browser", Path(__file__).resolve().parents[2] / "plugins" / "browser")
+    from ui_plugin_browser.browser_window import _get_current_card
+    from ui_plugin_browser.native_player import NativePlayerView, _Controller
+
+    # offscreen 的 winId 不能传给 AppKit，保留 Qt 创建、挂载原生子控件的实际路径。
+    handles = []
+    monkeypatch.setattr(_Controller, "open", lambda self, handle, message: handles.append(handle))
+    monkeypatch.setattr(_Controller, "command", lambda self, op, **fields: True)
+    panel = registry._workbench_panel()
+    assert panel is not None
+    registry.reveal_floating_card("browser")
+    card = _get_current_card()
+    start = card._current_view()
+    start.openLinkRequested.emit("https://www.bilibili.com/video/BV1NskvzwE7n/")
+    player = card._current_view()._view
+    assert isinstance(player, NativePlayerView)
+    assert handles == [int(player._surface.winId())]
+    assert not panel.testAttribute(Qt.WA_NativeWindow)
+    assert not start.testAttribute(Qt.WA_NativeWindow)
+    card._close_tab(card._tab_bar.currentIndex())
+    qtbot.waitUntil(lambda: card._current_view() is start)

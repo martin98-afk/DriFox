@@ -855,6 +855,8 @@ class _WorkbenchFrame(_ThemedPanel):
     # [T30] 主题切换时不可见即置脏（_apply_theme_stylesheet 跳过重刷），
     # 由 _refresh_theme_dirty_frames 在可见性恢复点补刷
     _theme_needs_refresh: bool = False
+    # 嵌入态内容与圆角外框的间隙，让不透明页签（浏览器等）不盖住圆角。
+    NORMAL_INSET = 4
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent, radius=8)
@@ -863,8 +865,8 @@ class _WorkbenchFrame(_ThemedPanel):
     def set_preview_style(self, preview: bool) -> None:
         self._panel_radius = 12 if preview else 8
         self._panel_bg_alpha = 255 if preview else 150
-        # 工作台从隐藏的 splitter 槽位借出；回挂时恢复该槽位的零边距。
-        inset = 7 if preview else 0
+        # 预览浮层借出时留 7px；回挂嵌入态用 NORMAL_INSET，避免内容盖住圆角。
+        inset = 7 if preview else self.NORMAL_INSET
         self.layout().setContentsMargins(inset, inset, inset, inset)
         self.update()
 
@@ -1544,10 +1546,15 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._workbench_frame.setMinimumSize(PANEL_WIDTH_MIN + 14, 1)
         self._workbench_frame.setMaximumWidth(PANEL_WIDTH_MAX + 14)
         _wb_frame_layout = QVBoxLayout(self._workbench_frame)
-        # 工作台页内容贴边（用户要求无缝填充）：不再留 6px 内边距。
+        # 工作台内容与圆角外框之间留 4px 间隙：浏览器等不透明页直角铺满会盖住
+        # 外框 8px 圆角（视觉上像顶出工作台），缩进后圆角与边框重新可见。
+        # 边距落在外框 layout（直接包住 workbench_panel），一处生效、不叠加。
         # 注：下方 min/max 宽的 +14 是历史补偿（原 12 margins + 2 border），
-        # 现在多出的 12px 只放宽上限、不影响内容贴边，数值保持不动。
-        _wb_frame_layout.setContentsMargins(0, 0, 0, 0)
+        # 4px 边距对拖拽下限影响可忽略，数值保持不动。
+        _wb_frame_layout.setContentsMargins(
+            _WorkbenchFrame.NORMAL_INSET, _WorkbenchFrame.NORMAL_INSET,
+            _WorkbenchFrame.NORMAL_INSET, _WorkbenchFrame.NORMAL_INSET,
+        )
         _wb_frame_layout.setSpacing(0)
         if _IS_MAC:
             _workbench_header_spacer = QWidget(self._workbench_frame)

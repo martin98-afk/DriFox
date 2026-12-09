@@ -3990,7 +3990,7 @@ _SKELETON_CACHE_MAX = 48
 #   原生黄框。全部改 :focus + .pointer-focus 排除鼠标来源焦点。
 # 手动开合的最终高度直接同步到外层卡片。
 # 消息卡 ECharts 按绘图区边界换算鼠标坐标。
-_SKELETON_CACHE_VERSION = 148
+_SKELETON_CACHE_VERSION = 149
 
 
 def _js_literal(value) -> str:

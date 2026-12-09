@@ -903,3 +903,57 @@ def test_message_chart_hover_hits_painted_point_after_scrolling(qtbot, qapp):
             qtbot.waitUntil(tooltip_near_point)
     finally:
         card.cleanup()
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_edit_header_wraps_path_and_stats_together(qtbot):
+    import json
+
+    from app.widgets.card_viewers import CodeWebViewer
+    from app.widgets.render_helpers import render_tool_block
+
+    view = CodeWebViewer()
+    qtbot.addWidget(view)
+    view.resize(920, 240)
+    view.show()
+    qtbot.waitUntil(lambda: view._is_js_ready, timeout=15000)
+    js = view._run_js_sync
+    path = "app/widgets/tab_manager_window.py"
+    desc = "给工作台外框 layout 恢复 4px 内边距，避免浏览器内容盖住圆角"
+    diff = "--- a/demo\n+++ b/demo\n@@ -1 +1,2 @@\n-old\n+new\n+new2"
+    html = render_tool_block("edit", {"path": path, "description": desc}, "完成", True,
+                             collapsed=True, tool_call_id="edit-layout", diff=diff)
+    js(f"document.getElementById('content-placeholder').innerHTML = {json.dumps(html)}")
+    js("""window.measureHeader = width => {
+        const block = document.querySelector('.tool-block');
+        block.style.width = width + 'px';
+        const rect = selector => block.querySelector(selector).getBoundingClientRect();
+        const title = rect('.tool-result-title'), path = rect('.tool-result-preview');
+        const stats = rect('.tool-diff-stats'), arrow = rect('.cm-collapsible__chevron');
+        const badge = block.querySelector('.tool-diff-stats');
+        return [title.top, title.bottom, path.top, path.bottom, path.left, path.right,
+                stats.top, stats.bottom, stats.left, stats.right, arrow.left,
+                badge.scrollWidth, badge.clientWidth];
+    };""")
+    def measure(width):
+        top, bottom, ptop, pbottom, left, right, stop, sbottom, sleft, sright, arrow, scroll, client = js(
+            f"measureHeader({width})"
+        )
+        assert max(ptop, stop) < min(pbottom, sbottom)
+        assert left < right <= sleft < sright <= arrow
+        assert scroll <= client + 1
+        return top, bottom, ptop, pbottom
+
+    for width in (860, 320, 230, 860):
+        top, bottom, ptop, pbottom = measure(width)
+        if width == 860:
+            assert max(top, ptop) < min(bottom, pbottom)
+        else:
+            assert ptop >= bottom
+    assert js("document.querySelector('.tool-path-link').getAttribute('data-open-path')") == path
+    assert js("document.querySelector('.tool-status-badge') !== null")
+    short = render_tool_block("edit", {"path": "app/ui.py", "description": "修正圆角"}, "完成", True,
+                              collapsed=True, tool_call_id="short-edit", diff=diff)
+    js(f"document.getElementById('content-placeholder').innerHTML = {json.dumps(short)}")
+    top, bottom, ptop, pbottom = measure(320)
+    assert max(top, ptop) < min(bottom, pbottom)
