@@ -886,6 +886,17 @@ class ServoView(QWidget):
         if paused:
             self._image = QImage()
 
+    def hideEvent(self, event):
+        """隐藏即暂停帧。子类自带延迟冻结策略时用 ``_manage_hidden_frame_pause=False`` 接管。"""
+        super().hideEvent(event)
+        if self._manage_hidden_frame_pause:
+            self.setFramesPaused(True)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._manage_hidden_frame_pause:
+            self.setFramesPaused(False)
+
     def _release_frame_mapping(self):
         if self._frame_mapping is not None:
             self._frame_mapping.close()
@@ -927,6 +938,12 @@ class ServoView(QWidget):
         return self.height()
 
     def _resize_page(self):
+        # 暂停期（离屏/隐藏）不下发尺寸：宿主的 hide() 会跳过绘制，而 resize 会
+        # 重新唤醒 viewport 更新，等于把刚停下的页面又拉起来。帧映射仍要在这里
+        # 释放（capacity=0），否则共享内存会一直挂在暂停的页面上。
+        if self._frames_paused:
+            self._resize_frame_mapping(0)
+            return
         scale = self.devicePixelRatioF()
         screen = self.screen()
         if screen:

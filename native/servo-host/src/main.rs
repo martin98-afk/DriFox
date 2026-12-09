@@ -707,8 +707,15 @@ impl HostView {
             | Command::CloseView => {}
             Command::PauseFrames { paused } => {
                 self.frames_paused = paused;
-                if !paused {
-                    page.dirty.set(true);
+                // 隐藏视图让 Servo 停掉动画、把定时器下限降到 1s、display list 跳过绘制。
+                // 与 frames_paused 是同一处状态切换，不另设标志：两者语义都是「本页不可见」。
+                // 两个分支都置脏：set_hidden 只提交 display list，不碰本宿主的 page.dirty，
+                // 恢复时靠这一位触发回读，否则隐藏期间的内容变化不会上屏。
+                page.dirty.set(true);
+                if paused {
+                    view.hide();
+                } else {
+                    view.show();
                 }
             }
             Command::FrameBuffer {

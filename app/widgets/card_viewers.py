@@ -89,6 +89,7 @@ from app.utils.utils import get_font_family_css, get_icon
 from app.utils._startup_probe import trace_enabled as _diag_trace_enabled
 from app.widgets.chart_svg import CHART_SVG_SCRIPT, svg_motion_script
 from app.widgets.render import (
+    CHAR_COUNT_KEY,
     HOME_CONTENT,
     KIND_TEXT,
     BlockCache,
@@ -9742,8 +9743,17 @@ class CodeWebViewer(ServoView):
 
         # 切片只改现有活动节点。同期有结构变化时，让常规补丁一并提交。
         # diff 只比较节点身份，此处无需为整段累计文本生成 HTML。
+        # 切片只在流式分支可达（_perform_update_v2），语义即流式；不读
+        # self._streaming：__new__ 构造的测试桩未初始化该属性，访问会落到
+        # 自定义 __getattr__ 抛 "super-class __init__ was never called"。
         mr = render_message(
-            blocks, ctx, active_index=-1, cache=self._block_cache, live_index=live_index, previous=self._v2_last
+            blocks,
+            ctx,
+            active_index=-1,
+            char_count=True,
+            cache=self._block_cache,
+            live_index=live_index,
+            previous=self._v2_last,
         )
         content_ops, tool_ops = diff_message(self._v2_last, mr)
         if not content_ops.is_empty or not tool_ops.is_empty:
@@ -9875,11 +9885,12 @@ class CodeWebViewer(ServoView):
         # 人格卡与思考等协议块须经过渲染器，长文本也不能降级成普通正文。
         if "<" in _text and _text_has_protocol_tag(_text):
             return None
-        if ("<" in _text and any(tag in _text.lower() for tag in ("<svg", "<style"))) or (
-            self._tool_compact_mode and ("```" in _text or "~~~" in _text)
-        ):
-            # 此块已经有结构边界；不能再把累计全文或 delta 当 textContent 送进揭示队列。
-            # 后续批次仍按块 diff，普通代码继续使用正式的高亮/复制控件。
+        if "<" in _text and any(tag in _text.lower() for tag in ("<svg", "<style")):
+            # SVG/Style 源码不能进纯文本揭示队列：切片只吃已闭合段，未闭合部分
+            # 会在尾部以源码铺开，且切片产物没有原生 SVG 的渲染上下文。
+            # 代码块（``` / ~~~）不在此列：切片把已闭合 fence 交给
+            # _render_text_block 出正式高亮块，未闭合尾部由行内渲染显示源码，
+            # 后续批次只推进尾块，上方已闭合段不再整块重建。
             return None
         if not _text or (structured and len(_text) < self._LIVE_MIN_CHARS):
             return None
@@ -9887,15 +9898,16 @@ class CodeWebViewer(ServoView):
 
     @staticmethod
     def _v2_live_html(text: str, reasoning: bool = False) -> str:
-        """live 节点 HTML：纯文本（CSS 保留换行缩进）+ 统计占位（与常规形态同位）。
+        """live 节点 HTML：纯文本（CSS 保留换行缩进），不含统计节点。
 
         reasoning 活动块也走尾态（思考流每批内容增长，整块重渲重传占流式开销大头）：
-        套 ``think-compact`` 样式保持在工具区的观感，但不带字符统计（统计节点只属于
-        正文末块）。
+        套 ``think-compact`` 样式保持在工具区的观感。
+
+        字符统计节点由独立块（``CHAR_COUNT_KEY``）承担，不内嵌进 live 节点：
+        内嵌时它随活动块整体替换/正式化一起消失重建，独立块 key 恒定、位置稳定。
         """
-        if reasoning:
-            return f'<div class="v2-live-text think-compact">{escape(text)}</div>'
-        return f'<div class="v2-live-text">{escape(text)}</div>' + _CHAR_COUNT_HTML
+        cls = "v2-live-text think-compact" if reasoning else "v2-live-text"
+        return f'<div class="{cls}">{escape(text)}</div>'
 
     def _v2_live_tail_html(self, text: str, reasoning: bool) -> str:
         """未闭合尾部的行内渲染 HTML（``.v2-live-text`` 的内容部分）。
@@ -10033,12 +10045,19 @@ class CodeWebViewer(ServoView):
         否则下一批 live 渲染 key 又变化 → diff 判定块被替换 → 每批重新整块
         重传纯文本，O(n²) 又回来了。
         """
-        # 活动块是该容器的末块；历史上可能有文本完全相同的块，不能从头改名。
+        # 活动块是该容器的最后一个内容块；字符统计是独立末块（CHAR_COUNT_KEY），
+        # 先剥离再改名，最后原样拼回。历史上可能有文本完全相同的块，不能从头改名。
         def stable(items):
-            if not items or items[-1].key.removesuffix(":cc").partition("@")[0] != formal_key:
+            if not items:
                 return items
+            tail = ()
+            if items[-1].key == CHAR_COUNT_KEY:
+                tail = (items[-1],)
+                items = items[:-1]
+            if not items or items[-1].key.partition("@")[0] != formal_key:
+                return (*items, *tail)
             it = items[-1]
-            return (*items[:-1], BlockRender(kind=it.kind, key=lk, html=it.html, home=it.home))
+            return (*items[:-1], BlockRender(kind=it.kind, key=lk, html=it.html, home=it.home), *tail)
 
         return MessageRender(content=stable(mr.content), tool=stable(mr.tool))
 
@@ -10229,7 +10248,7 @@ class CodeWebViewer(ServoView):
                 blocks,
                 ctx,
                 active_index=-1,
-                char_count=False,
+                char_count=True,
                 cache=self._block_cache,
                 live_index=live_index,
                 live_html=self._v2_live_html(initial_text, reasoning=live_reasoning),
@@ -10291,6 +10310,9 @@ class CodeWebViewer(ServoView):
         _pending_tail = self.__dict__.get("_v2_live_tail_html_pending")
         groups_js = None
         if ctx.inline_groups:
+            # inline_groups 下 render_message 不追加统计块、render_blocks 不拆段，
+            # 渲染块与源块严格一一对应，可直接按下标取（layout_items 是
+            # zip(strict=True)，长度不等会抛 ValueError）。
             kinds = tuple(
                 r.kind if r.home == 'tool' else
                 'blank' if r.kind == 'text' and not (blocks[i].get('text') or '').strip() else 'body'
