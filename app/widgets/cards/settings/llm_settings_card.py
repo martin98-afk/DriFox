@@ -874,7 +874,7 @@ class LLMSettingsCard(SystemCardFrame):
         if sys.platform == "win32":
             self.renderBackendCard = RenderBackendCard(
                 self.cfg.render_backend,
-                texts=["软件 (WARP)", "硬件 (D3D11)", "软件 OpenGL", "Vulkan", "D3D9"],
+                texts=["自动", "软件 (WARP)", "硬件 (D3D11)", "软件 OpenGL", "Vulkan", "D3D9"],
                 parent=self,
             )
             render_layout.addWidget(self.renderBackendCard)

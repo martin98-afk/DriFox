@@ -221,36 +221,24 @@ def test_native_progress_is_visible_and_retains_reading_position(qtbot):
     assert not section._collapsed
 
 
-def test_native_tool_progress_ring_rotates_about_title_center(qtbot):
-    from app.widgets.markdown_block_viewer import ToolProgressRow, _get_spinner_pixmap
+def test_native_tool_title_pulses_only_while_visible(qtbot, monkeypatch):
+    from app.utils.design_tokens import Animations
+    from app.widgets.markdown_block_viewer import ToolProgressRow
 
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     block = dict(name="read", preview="sample.txt", char_count=12, completed=False, add_lines=0, del_lines=0)
     row = ToolProgressRow(block)
     qtbot.addWidget(row)
     row.show()
-    ring = row._spinner
-    ring._timer.stop()
-    assert _get_spinner_pixmap(ring.devicePixelRatioF()) is not None
-    assert abs(ring.geometry().center().y() - row._name.geometry().center().y()) <= 1
-
-    def bright_center(angle):
-        ring._angle = angle
-        image = ring.grab().toImage()
-        points = []
-        for y in range(image.height()):
-            for x in range(image.width()):
-                color = image.pixelColor(x, y)
-                if color.red() - color.blue() > 120 and color.green() - color.blue() > 60:
-                    points.append((x + 0.5 - image.width() / 2, y + 0.5 - image.height() / 2))
-        assert points
-        return [sum(axis) / len(points) for axis in zip(*points)]
-
-    x1, y1 = bright_center(0)
-    x2, y2 = bright_center(180)
-    assert abs(x1 - x2) + abs(y1 - y2) > 2
-    assert abs(x1 + x2) <= 2 and abs(y1 + y2) <= 2
+    label = row._name
+    qtbot.waitUntil(lambda: label._opacity.opacity() < 0.85)
     row.update_content({**block, "completed": True})
-    assert ring.isHidden() and not ring._timer.isActive()
+    assert label._pulse.state()
+    row.hide()
+    assert not label._pulse.state()
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    row.show()
+    assert not label._opacity.isEnabled()
 
 
 def test_collapsed_diff_builds_latest_details_on_first_open(qtbot):

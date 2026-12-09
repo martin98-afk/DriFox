@@ -4,6 +4,7 @@
 """
 
 import argparse
+import base64
 import json
 import math
 import os
@@ -206,7 +207,7 @@ def measure_diff(runs):
 
 
 def measure_chart(count):
-    from app.widgets.card_viewers import CodeWebViewer
+    from app.widgets.cards.settings.chart_viewer_card import ChartViewerCard
 
     rng = random.Random(9)
     points = [[round(rng.random() * 100, 3), round(rng.random() * 100, 3)] for _ in range(count)]
@@ -218,22 +219,25 @@ def measure_chart(count):
             {
                 "type": "scatter",
                 "large": True,
+                "progressive": 0,
                 "symbolSize": 4,
                 "data": points,
                 "itemStyle": {"color": "#2987a6", "opacity": 1},
             }
         ],
     }
-    markdown = "```echarts\n" + json.dumps(payload, separators=(",", ":")) + "\n```"
-    view = CodeWebViewer()
-    view.setAttribute(Qt.WA_ShowWithoutActivating)
-    view.setWindowFlag(Qt.WindowStaysOnTopHint, True)
-    view.setFixedSize(640, 540)
-    view.show()
+    encoded = base64.b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode()
+    card = ChartViewerCard()
+    card.setAttribute(Qt.WA_ShowWithoutActivating)
+    card.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+    card.resize(640, 540)
+    card.show()
+    view = card._webview
     try:
-        if not QTest.qWaitForWindowExposed(view, 5000):
+        if not QTest.qWaitForWindowExposed(card, 5000):
             raise RuntimeError("图表探针窗口未呈现")
-        until(lambda: view._is_js_ready and not view._image.isNull() and not view._frame_pending)
+        view.setHtml("<html><body></body></html>")
+        until(lambda: view._ready and not view._image.isNull() and not view._frame_pending)
         process = psutil.Process(int(view._process.processId()))
         rss = process.memory_info().rss
         key = None
@@ -257,16 +261,8 @@ def measure_chart(count):
             return False
 
         started = time.perf_counter()
-        view.append_chunk(markdown)
-        view.finish_streaming()
-        try:
-            until(plotted, 15)
-        except TimeoutError as error:
-            state = view._run_js_sync("""(() => ({
-                width: innerWidth, height: innerHeight, canvases: document.querySelectorAll('canvas').length,
-                text: document.body.innerText.slice(0, 120)
-            }))()""")
-            raise RuntimeError(f"散点图采样超时，页面状态 {state}，待绘制 {view._frame_pending}") from error
+        card.load_chart("echarts", encoded)
+        until(plotted, 15)
         first = 1000 * (time.perf_counter() - started)
         QTest.qWait(500)
         return {
@@ -278,9 +274,9 @@ def measure_chart(count):
             "host_rss_change_mib": round((process.memory_info().rss - rss) / 2**20, 1),
         }
     finally:
-        view.close()
+        card.close()
         view.shutdownRenderer()
-        view.deleteLater()
+        card.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 

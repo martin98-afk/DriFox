@@ -15,8 +15,9 @@ from qfluentwidgets import OptionsSettingCard, qconfig
 from app.utils.app_icon import AppIcon
 
 DESCRIPTIONS = {
+    "auto": "Qt 使用 WARP，网页优先使用显卡",
     "hardware": "桌面界面使用 D3D11 显卡驱动",
-    "software": "桌面界面使用 WARP 软件光栅器",
+    "software": "桌面和 Servo 网页均使用 WARP",
     "software_gl": "桌面界面使用软件 OpenGL",
     "vulkan": "请求 ANGLE 使用 Vulkan 后端",
     "d3d9": "请求 ANGLE 使用 D3D9 后端",
@@ -27,7 +28,7 @@ class RenderBackendCard(OptionsSettingCard):
     """渲染后端选择卡：头部说明随档位变化 + 每档 tooltip 详解"""
 
     def __init__(self, configItem, texts, parent=None):
-        super().__init__(configItem, AppIcon.SPEED_HIGH, "Qt 桌面图形后端", content="", texts=texts, parent=parent)
+        super().__init__(configItem, AppIcon.SPEED_HIGH, "Windows 图形后端", content="", texts=texts, parent=parent)
         # 展开后的单选项挂 tooltip（基类只塞了 RadioButton，没有说明）
         for button in self.buttonGroup.buttons():
             button.setToolTip(DESCRIPTIONS.get(button.property(self.configName), ""))

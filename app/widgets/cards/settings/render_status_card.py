@@ -76,6 +76,8 @@ class RenderStatusCard(SettingCard):
         """完整参数文本（tooltip / 复制共用）"""
         s = self._applied or describe_applied()
         lines = ["默认网页内核：Servo"]
+        if s.get("servo_graphics"):
+            lines.append(f"DRIFOX_SERVO_GRAPHICS={s['servo_graphics']}")
         if s["opengl"]:
             lines.append(f"QT_OPENGL={s['opengl']}")
         if s["angle"]:

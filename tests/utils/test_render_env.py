@@ -11,8 +11,9 @@ from app.utils.render_env import apply_render_env, compute_settings, describe_ap
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    for key in ("QT_OPENGL", "QT_ANGLE_PLATFORM", "QTWEBENGINE_CHROMIUM_FLAGS"):
-        monkeypatch.delenv(key, raising=False)
+    for key in ("QT_OPENGL", "QT_ANGLE_PLATFORM", "QTWEBENGINE_CHROMIUM_FLAGS", "DRIFOX_SERVO_GRAPHICS"):
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key)
     monkeypatch.setattr(render_env, "_generated_env", {})
     monkeypatch.setattr(render_env, "_APPLIED", {})
 
@@ -41,6 +42,9 @@ def test_windows_shell_backend(monkeypatch, tmp_path, backend, gl, angle):
     apply_render_env(_write_config(tmp_path, {"RenderBackend": backend}))
     assert os.environ.get("QT_OPENGL") == gl
     assert os.environ.get("QT_ANGLE_PLATFORM") == angle
+    expected_servo = "warp" if backend in ("software", "swiftshader") else None
+    assert os.environ.get("DRIFOX_SERVO_GRAPHICS") == expected_servo
+    assert "DRIFOX_SERVO_GRAPHICS" not in render_env.restart_render_env()
     assert "QTWEBENGINE_CHROMIUM_FLAGS" not in os.environ
 
 
@@ -121,3 +125,22 @@ def test_apply_render_env_records_applied_settings(tmp_path, monkeypatch):
     s = describe_applied({})
     assert s["use_open_gles"] is False
     assert s["share_gl_contexts"] is False
+
+
+def test_external_servo_graphics_survives_settings_restart(tmp_path, monkeypatch):
+    monkeypatch.setattr(render_env.sys, "platform", "win32")
+    monkeypatch.setenv("DRIFOX_SERVO_GRAPHICS", "warp")
+    apply_render_env(_write_config(tmp_path, {"RenderBackend": "hardware"}))
+    assert render_env.restart_render_env()["DRIFOX_SERVO_GRAPHICS"] == "warp"
+
+
+@pytest.mark.parametrize(("backend", "expected"), [("software", "warp"), ("hardware", ""), ("auto", "")])
+def test_servo_process_receives_selected_backend(qtbot, tmp_path, monkeypatch, backend, expected):
+    from app.widgets.servo_view import ServoView
+
+    cfg = _write_config(tmp_path, {"RenderBackend": backend})
+    monkeypatch.setattr(render_env.sys, "platform", "win32")
+    apply_render_env(cfg)
+    view = ServoView(storage_dir=tmp_path / "profile")
+    qtbot.addWidget(view)
+    assert view._process.processEnvironment().value("DRIFOX_SERVO_GRAPHICS") == expected

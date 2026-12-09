@@ -1438,7 +1438,7 @@ def _get_think_preview(content: str, max_length: int = 160) -> str:
     return prefix.rstrip() + suffix
 
 
-TOOL_RING_PERIOD_MS = 1500
+TOOL_PULSE_PERIOD_MS = 1500
 
 # ★ 着色用 #RRGGBB + stroke-opacity：QtSvg（QSvgRenderer）不支持 CSS rgba() 函数——
 # 解析失败后 stroke 无效，整个图标渲染成 0 像素全透明（原生 spinner 全空白）。
@@ -1511,7 +1511,7 @@ def _render_tool_streaming_block(
 ) -> str:
     """渲染工具流式调用块 HTML — 无折叠 inline 卡片。
 
-    布局：[icon] [tool_name] [spinner] | [预览文本 (N字符)]
+    布局：[icon] [tool_name] | [预览文本 (N字符)]
 
     与 _render_inline_tool 风格一致，无折叠/无 body/无可展开内容。
     工具执行完成后由 _append_tool_result_block 原地替换为 render_tool_block。
@@ -1521,7 +1521,7 @@ def _render_tool_streaming_block(
         tool_name: 原始工具名（如 read、mcp__playwright__browser_navigate）
         preview: 预览文本
         char_count: 已接收参数字符数（追加到预览文本后）
-        completed: True=参数接收完成（隐藏蛇形动画），False=流式中
+        completed: True=参数接收完成，隐藏参数徽标。执行结果到达后替换整行。
     """
     # MCP 工具名清理
     is_mcp = tool_name.startswith("mcp__")
@@ -1557,9 +1557,6 @@ def _render_tool_streaming_block(
     icon_html = _get_tool_icon_html(icon_name, tool_name=tool_name if not is_mcp else None)
     cn_name = _get_tool_cn_name(tool_name) if not is_mcp else display_name
 
-    # spinner
-    spinner_html = f'<span class="tool-streaming-spinner"><span class="dfx-ring-turn">{_think_snake_svg()}</span></span>'
-
     # 预览文本（右侧徽标是独立兄弟节点，避免长文本 ellipsis 把徽标裁掉）
     preview_display = escape(preview) if preview else "准备中..."
     badge_html = "" if completed else _format_tool_progress_badge(char_count, add_lines, del_lines)
@@ -1589,8 +1586,7 @@ def _render_tool_streaming_block(
             <span style="position:relative;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex:0 0 auto;">
                 {icon_html}
             </span>
-            <span style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; color: {title_color}; font-size: {scale_font_size(13)}px; font-weight: 500; line-height: 22px;">{escape(cn_name)}</span>
-            {spinner_html}
+            <span class="tool-progress-title" style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; color: {title_color}; font-size: {scale_font_size(13)}px; font-weight: 500; line-height: 22px;">{escape(cn_name)}</span>
         </span>
         <span class="tool-streaming-preview" style="flex: 0 1 auto; min-width: 0; text-align: left; color: var(--text-secondary); font-size: {scale_font_size(11)}px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: 12px;">
             {preview_display}
@@ -3958,7 +3954,7 @@ _SKELETON_CACHE_MAX = 48
 #   同组书写 → hover 规则从未生效，引用按钮永远 opacity:0，焦点处退回
 #   原生黄框。全部改 :focus + .pointer-focus 排除鼠标来源焦点。
 # 手动开合的最终高度直接同步到外层卡片。
-_SKELETON_CACHE_VERSION = 138
+_SKELETON_CACHE_VERSION = 139
 
 
 def _js_literal(value) -> str:
@@ -4512,6 +4508,7 @@ _STREAMING_DOCK_JS = """
                     var on = !!active && !!window._toolCompactMode;
                     var wasOn = document.body.classList.contains('streaming-dock');
                     window._streamingActive = !!active;
+                    document.body.toggleAttribute('data-tool-activity', !!active);
                     if (on === wasOn) return;
                     var ts = document.getElementById('tool-section');
                     document.body.classList.toggle('streaming-dock', on);
@@ -4573,6 +4570,7 @@ _RESET_CONTENT_FOR_REUSE_JS = """
                     if (ts) { ts.removeAttribute('data-collapsed'); ts.style.display = 'none'; }
                     // 坞态/滚动跟随等易失标志复位（避免沿用上一张卡片的阅读状态）
                     document.body.classList.remove('streaming-dock');
+                    document.body.removeAttribute('data-tool-activity');
                     // [T38] 空正文折叠标志同样复位：上一张卡可能停在 cp-blank，
                     // 不复位会让新卡片一开始就隐藏正文区
                     document.body.classList.remove('cp-blank');

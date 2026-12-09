@@ -1,4 +1,4 @@
-"""在 Qt 导入前读取桌面图形配置。Servo 宿主独立选择渲染后端。"""
+"""在 Qt 导入前读取桌面图形配置。Windows 的软件 WARP 档同时应用于 Qt 和 Servo。"""
 
 import json
 import os
@@ -34,9 +34,12 @@ def compute_settings(render: dict) -> dict:
 
 
 def apply_render_env(config_path) -> dict:
-    settings = compute_settings(_read_render_group(config_path))
+    render = _read_render_group(config_path)
+    settings = compute_settings(render)
     _APPLIED.update(settings)
     if sys.platform == "win32":
+        if render.get("RenderBackend") in ("software", "swiftshader"):
+            _set_default_env("DRIFOX_SERVO_GRAPHICS", "warp")
         backend = settings["backend"]
         if backend == "software_gl":
             _set_default_env("QT_OPENGL", "software")
@@ -64,6 +67,7 @@ def describe_applied(env=None) -> dict:
     return {
         "backend": backend,
         "opengl": opengl,
+        "servo_graphics": env.get("DRIFOX_SERVO_GRAPHICS", "") if sys.platform == "win32" else "",
         "angle": angle,
         "share_gl_contexts": _APPLIED.get("share_gl_contexts", True),
         "use_open_gles": _APPLIED.get("use_open_gles", True),

@@ -40,7 +40,7 @@ from app.widgets.card_render_core import (
     _get_lexer_cached,
     _format_tool_progress_badge,
     _think_snake_svg,
-    TOOL_RING_PERIOD_MS,
+    TOOL_PULSE_PERIOD_MS,
     get_markdown_instance,
 )
 from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap, QTextCursor, QTextOption
@@ -48,6 +48,7 @@ from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
     QGridLayout,
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -329,7 +330,7 @@ def _get_spinner_pixmap(dpr: float) -> Optional[QPixmap]:
 
 
 class _ThinkingSpinner(QWidget):
-    """工具与思考进度使用同一金色圆环。"""
+    """原生思考预览的圆环。"""
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -350,7 +351,7 @@ class _ThinkingSpinner(QWidget):
         super().hideEvent(event)
 
     def _tick(self) -> None:
-        self._angle = 360 * ((time.monotonic() * 1000) % TOOL_RING_PERIOD_MS) / TOOL_RING_PERIOD_MS
+        self._angle = 360 * ((time.monotonic() * 1000) % 1500) / 1500
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -1952,6 +1953,44 @@ def _format_args_preview_safe(args_raw: str, max_len: int = 80) -> str:
         return ""
 
 
+class _ToolPulseLabel(QLabel):
+    """只在运行行可见时动画化文字透明度，参数更新沿用同一动画。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self._active = False
+        self._opacity = QGraphicsOpacityEffect(self)
+        self._opacity.setOpacity(1)
+        self._opacity.setEnabled(False)
+        self.setGraphicsEffect(self._opacity)
+        self._pulse = QPropertyAnimation(self._opacity, b"opacity", self)
+        self._pulse.setDuration(TOOL_PULSE_PERIOD_MS)
+        self._pulse.setStartValue(1.0)
+        self._pulse.setKeyValueAt(0.5, 0.55)
+        self._pulse.setEndValue(1.0)
+        self._pulse.setEasingCurve(QEasingCurve.InOutSine)
+        self._pulse.setLoopCount(-1)
+
+    def set_active(self, active):
+        self._active = active
+        if self.isVisible() and active and Animations.motion_enabled():
+            if not self._pulse.state():
+                self._opacity.setEnabled(True)
+                self._pulse.start()
+        else:
+            self._pulse.stop()
+            self._opacity.setEnabled(False)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.set_active(self._active)
+
+    def hideEvent(self, event):
+        self._pulse.stop()
+        self._opacity.setEnabled(False)
+        super().hideEvent(event)
+
+
 class ToolProgressRow(QFrame):
     """与网页共用工具名称、文件预览和进度徽标，参数流期间原位更新。"""
 
@@ -1962,18 +2001,17 @@ class ToolProgressRow(QFrame):
         layout.setSpacing(6)
         self._icon = QLabel(self)
         self._icon.setFixedSize(18, 18)
-        self._name = QLabel(self)
+        self._name = _ToolPulseLabel(self)
         self._name.setTextFormat(Qt.PlainText)
         self._preview = QLabel(self)
         self._preview.setTextFormat(Qt.PlainText)
         self._preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._badge = QLabel(self)
-        self._spinner = _ThinkingSpinner(self)
         layout.addWidget(self._icon)
         layout.addWidget(self._name)
-        layout.addWidget(self._spinner)
         layout.addWidget(self._preview, 1)
         layout.addWidget(self._badge)
+        self._name.set_active(True)
         self.update_content(block)
 
     def update_content(self, block: Dict[str, Any]) -> None:
@@ -1999,7 +2037,7 @@ class ToolProgressRow(QFrame):
         )
         self._badge.setText(badge)
         self._badge.setVisible(bool(badge))
-        self._spinner.setVisible(not block["completed"])
+
 
 
 class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
@@ -2047,7 +2085,7 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
             f"{get_font_family_css()} color:{Colors.ASSISTANT_CARD_MUTED};"
             f" font-size:{scale_font_size(11)}px; background:transparent;"
         )
-        self._status_label = QLabel("", header)
+        self._status_label = _ToolPulseLabel(header)
         self._status_label.setStyleSheet(f"font-size:{scale_font_size(11)}px; background:transparent;")
         # 差异统计胶囊（+N/-N，对齐 WebEngine 版 tool-diff-stats）
         self._diff_stats_label = QLabel("", header)
@@ -2243,8 +2281,9 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
 
     def _apply_status(self) -> None:
         b = self._block
+        self._status_label.set_active(not b.get("closed"))
         if not b.get("closed"):
-            self._status_label.setText("<span style='color:#f59e0b;font-weight:600;'>⟳ 运行中</span>")
+            self._status_label.setText("<span style='color:#f59e0b;font-weight:600;'>运行中</span>")
             if not self._expanded:
                 self.toggle()
         elif b.get("success"):
@@ -2266,8 +2305,9 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
         if prev == state:
             return
         self._stream_state = state
+        self._status_label.set_active(active and not b.get("closed"))
         if active and not b.get("closed"):
-            self._status_label.setText("<span style='color:#f59e0b;font-weight:600;'>⟳ 运行中</span>")
+            self._status_label.setText("<span style='color:#f59e0b;font-weight:600;'>运行中</span>")
             if not self._expanded:
                 self.toggle()
         else:
@@ -2411,6 +2451,8 @@ def reconcile_widgets(
         w = widgets[i]
         if isinstance(w, ThinkCard):
             w.apply_streaming(streaming and not b.get("completed", True))
+        elif isinstance(w, ToolProgressRow):
+            w._name.set_active(streaming)
         elif streaming and isinstance(w, ToolCardWidget):
             w.apply_streaming(not b.get("closed", True))
     return widgets, keys

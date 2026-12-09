@@ -10,6 +10,11 @@ use crate::GLApi;
 use euclid::default::Size2D;
 
 use std::os::raw::c_void;
+#[cfg(feature = "sm-angle")]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(feature = "sm-angle")]
+static WGL_DEVICE_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 
 use winapi::shared::windef::HWND;
 
@@ -32,7 +37,8 @@ impl Connection {
         #[cfg(feature = "sm-angle")]
         {
             use super::context::WGL_EXTENSION_FUNCTIONS as extensions;
-            if std::env::var("DRIFOX_SERVO_GRAPHICS").as_deref() == Ok("warp")
+            if WGL_DEVICE_UNAVAILABLE.load(Ordering::Relaxed)
+                || std::env::var("DRIFOX_SERVO_GRAPHICS").as_deref() == Ok("warp")
                 || extensions.dx_interop_functions.is_none()
                 || extensions.pixel_format_functions.is_none()
                 || extensions.CreateContextAttribsARB.is_none()
@@ -41,6 +47,13 @@ impl Connection {
             }
         }
         Ok(Connection)
+    }
+
+    /// Select ANGLE for new connections after opening the selected WGL device failed.
+    /// Existing contexts retain their original connection and GL API.
+    #[cfg(feature = "sm-angle")]
+    pub fn disable_after_device_open_failure() -> bool {
+        Self::new().is_ok() && !WGL_DEVICE_UNAVAILABLE.swap(true, Ordering::Relaxed)
     }
 
     /// An alias for `Connection::new()`, present for consistency with other backends.

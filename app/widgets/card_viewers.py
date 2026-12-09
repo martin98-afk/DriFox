@@ -105,7 +105,7 @@ from app.widgets.render.web_skeleton import WebSkeleton
 from app.plugins.contracts.message_layout import ORIGINAL, describe_group, layout_items
 from app.widgets.render_crash_queue import RenderCrashQueue
 from app.widgets.card_render_core import (
-    TOOL_RING_PERIOD_MS,
+    TOOL_PULSE_PERIOD_MS,
     ACTION_COLOR_MAP,
     AUTO_SCROLL_THRESHOLD,
     DOCK_COLLAPSE_SETTLE_MS,
@@ -3848,44 +3848,17 @@ class CodeWebViewer(ServoView):
                 .think-block[data-streaming="true"] .think-block__summary {{
                     background: {"rgba(15, 23, 42, 0.05)" if _is_light_diff else "rgba(255, 255, 255, 0.04)"};
                 }}
-                .think-snake {{
-                    display: inline-block;
-                    vertical-align: middle;
-                    margin-right: 2px;
+                /* 只让工具名呼吸，文件路径、参数和进度数字保持清晰。 */
+                body[data-tool-activity] .tool-streaming-block .tool-progress-title {{
+                    animation: tool-text-pulse {TOOL_PULSE_PERIOD_MS}ms ease-in-out infinite;
+                    animation-delay: var(--tool-pulse-delay, 0ms);
                 }}
-                /* 旋转 HTML 布局中的 SVG 整体，Servo 可以复用已光栅化的圆弧。 */
-                .dfx-ring-turn {{
-                    display: flex;
-                    animation: dfx-ring-turn {TOOL_RING_PERIOD_MS}ms linear infinite;
-                    animation-delay: var(--tool-ring-delay, 0ms);
+                @keyframes tool-text-pulse {{
+                    0%, 100% {{ opacity: 1; }}
+                    50% {{ opacity: .55; }}
                 }}
-                @keyframes dfx-ring-turn {{ to {{ transform: rotate(360deg); }} }}
                 @media (prefers-reduced-motion: reduce) {{
-                    .dfx-ring-turn {{ animation: none; }}
-                }}
-
-                /* 工具流式调用块 — 金色圆环动画背景 */
-                .tool-streaming-block .tool-block__summary {{
-                    transition: background-color 220ms ease;
-                }}
-                .tool-streaming-block[data-streaming="true"] .tool-block__summary {{
-                    background: rgba(255, 200, 50, 0.05);
-                }}
-                /* spinner 和状态文字的平滑过渡 */
-                .tool-streaming-spinner {{
-                    display: flex;
-                    align-items: center;
-                    line-height: 0;
-                    transition: opacity 220ms ease, transform 220ms ease;
-                }}
-                .tool-streaming-block[data-streaming="false"] .dfx-ring-turn {{ animation-play-state: paused; }}
-                .tool-streaming-block[data-streaming="false"] .tool-streaming-spinner {{
-                    opacity: 0;
-                    transform: scale(0.7);
-                }}
-                .tool-streaming-block[data-streaming="true"] .tool-streaming-spinner {{
-                    opacity: 1;
-                    transform: scale(1);
+                    body[data-tool-activity] .tool-streaming-block .tool-progress-title {{ animation: none; }}
                 }}
 
                 .tool-block {{
@@ -6149,9 +6122,9 @@ class CodeWebViewer(ServoView):
                         var wrap = document.createElement('div');
                         wrap.setAttribute('data-block-wrapper', '1');
                         wrap.innerHTML = item.html || '';
-                        // 进度补丁会换掉整行，让新圆环从当前文档的旋转相位接着转。
+                        // 重建运行行时延续同一明暗周期，避免密集补丁把文字停在起始亮度。
                         if (item.kind === 'tool' && wrap.firstElementChild?.classList.contains('tool-streaming-block')) {{
-                            wrap.style.setProperty('--tool-ring-delay', -(performance.now() % {TOOL_RING_PERIOD_MS}) + 'ms');
+                            wrap.style.setProperty('--tool-pulse-delay', -(performance.now() % {TOOL_PULSE_PERIOD_MS}) + 'ms');
                         }}
                         if (reuse.size) {{
                             var fresh = wrap.querySelectorAll('.echarts-container,.mermaid-block');

@@ -228,7 +228,12 @@ def test_gui_host_subsystem():
 
 
 @pytest.mark.skipif(sys.platform != "win32" or servo_host_path() is None, reason="需要 Windows Servo 宿主")
-def test_chinese_fallback_renders_distinct_glyphs(qtbot):
+@pytest.mark.parametrize("graphics", ["auto", "warp"])
+def test_chinese_fallback_renders_distinct_glyphs(qtbot, monkeypatch, graphics):
+    if graphics == "warp":
+        monkeypatch.setenv("DRIFOX_SERVO_GRAPHICS", "warp")
+    else:
+        monkeypatch.delenv("DRIFOX_SERVO_GRAPHICS", raising=False)
     fonts = Path(os.environ["WINDIR"]) / "Fonts"
     if not any((fonts / file).exists() for file in ("msyh.ttc", "simsun.ttc", "NotoSansSC-VF.ttf")):
         pytest.skip("系统未安装测试所需的简体中文字体")

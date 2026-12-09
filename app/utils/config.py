@@ -1124,12 +1124,12 @@ class Settings(QConfig):
     # ：_DEFAULT_PANEL_WIDTH = 187（content 宽）
     window_always_on_top = ConfigItem("UI", "WindowAlwaysOnTop", False, BoolValidator())
 
-    # Qt 桌面图形后端。历史 SwiftShader 档在 Qt 侧使用默认的 WARP。
+    # 自动档沿用 Qt WARP 和 Servo 硬件优先；显式软件档让两者都使用 WARP。
     render_backend = OptionsConfigItem(
         "Render",
         "RenderBackend",
-        "software",
-        OptionsValidator(["software", "hardware", "software_gl", "vulkan", "d3d9"]),
+        "auto",
+        OptionsValidator(["auto", "software", "hardware", "software_gl", "vulkan", "d3d9"]),
     )
     # Qt 桌面界面的上下文共享开关。
     render_share_gl_contexts = ConfigItem("Render", "ShareGLContexts", True, BoolValidator())

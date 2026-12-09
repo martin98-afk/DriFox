@@ -986,4 +986,4 @@ macOS Cocoa、2× 缩放。运行 `.venv/bin/python -m tools.bench_servo_desktop
 
 运行 `.venv/bin/python -m tools.bench_servo_desktop --diff --runs 60`，对 2,000 行、100 个连续改动块的同一份报告交替切换单栏和并排视图。两次预热后测 60 次，每次核对改动数。缓存每个视图的改动起点前，切换脚本的 P50 / P95 为 1.49 / 2.71 ms。缓存后两轮分别为 0.85 / 1.19 ms 和 0.69 / 1.22 ms。计时只涵盖同步 JavaScript 事件处理。Servo 离屏回归另行验证切换后的改动导航和行评论引用。
 
-可选 `--scatter` 通过已有 ECharts 渲染器提交 10,000 个样本，观察首批点绘制与宿主 RSS 变化。该探针位于开发工具目录。
+可选 `--scatter` 在现有图表查看卡中向 ECharts 提交 10,000 个样本，观察首批点绘制与宿主 RSS 变化。该探针位于开发工具目录。

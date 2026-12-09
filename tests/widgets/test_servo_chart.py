@@ -196,7 +196,7 @@ def test_widget_fence_executes_with_theme_bridge_and_reports_height(qtbot):
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
-def test_running_tool_ring_changes_visible_pixels(qtbot):
+def test_running_tool_text_changes_visible_pixels(qtbot):
     import json
 
     from app.widgets.card_render_core import _render_tool_streaming_block
@@ -209,12 +209,12 @@ def test_running_tool_ring_changes_visible_pixels(qtbot):
     qtbot.waitUntil(lambda: chat._is_js_ready, timeout=15000)
     tool = _render_tool_streaming_block("pending", "read", "example.py")
     js = chat._run_js_sync
-    js(f"document.querySelector('#content-placeholder').innerHTML = {json.dumps(tool)}")
+    js(f"_setStreamingDock(true); document.querySelector('#content-placeholder').innerHTML = {json.dumps(tool)}")
     if js("matchMedia('(prefers-reduced-motion: reduce)').matches"):
-        assert js("getComputedStyle(document.querySelector('.dfx-ring-turn')).animationName") == "none"
+        assert js("getComputedStyle(document.querySelector('.tool-progress-title')).animationName") == "none"
         return
     x, y, w, h = js("""(() => {
-        const r = document.querySelector('.tool-streaming-spinner').getBoundingClientRect();
+        const r = document.querySelector('.tool-progress-title').getBoundingClientRect();
         return [r.x, r.y, r.width, r.height];
     })()""")
     scale = chat.devicePixelRatioF()
@@ -233,8 +233,7 @@ def test_running_tool_ring_changes_visible_pixels(qtbot):
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
-def test_tool_ring_stays_centered_and_turns_during_progress(qtbot):
-    import math
+def test_tool_title_pulses_through_parameter_updates_and_execution(qtbot):
     from app.widgets.message_card import MessageCard
 
     card = MessageCard("assistant", animate_entry=False)
@@ -247,32 +246,27 @@ def test_tool_ring_stays_centered_and_turns_during_progress(qtbot):
     js = chat._run_js_sync
     try:
         qtbot.waitUntil(lambda: chat._is_js_ready, timeout=15000)
-        card.update_tool_streaming("spin", "write", {"_args_len": 10})
-        qtbot.waitUntil(lambda: js("!!document.querySelector('.dfx-ring-turn')"))
+        card.update_tool_streaming("cmd", "write", {"_args_len": 10})
+        qtbot.waitUntil(lambda: js("!!document.querySelector('.tool-progress-title')"))
+        assert not js("!!document.querySelector('.tool-streaming-spinner,.dfx-ring-turn')")
         reduced = js("matchMedia('(prefers-reduced-motion: reduce)').matches")
-        js("window.runningRing = document.querySelector('.dfx-ring-turn')")
-        sectors = set()
-        offsets = []
+        js("window.toolTitle = document.querySelector('.tool-progress-title')")
+        opacity = "Number(getComputedStyle(toolTitle).opacity)"
+        samples = []
         for count in range(20, 40):
-            card.update_tool_streaming("spin", "write", {"_args_len": count})
+            card.update_tool_streaming("cmd", "write", {"_args_len": count})
             qtbot.waitUntil(lambda: str(count) in (js("document.querySelector('.tool-streaming-badge')?.textContent") or ""))
             qtbot.wait(85)
-            matrix, offset = js("""(() => {
-                const ring = document.querySelector('.dfx-ring-turn');
-                const cy = el => {const r = el.getBoundingClientRect(); return r.y + r.height / 2;};
-                return [getComputedStyle(ring).transform, cy(ring) - cy(ring.parentElement.previousElementSibling)];
-            })()""")
-            assert js("window.runningRing === document.querySelector('.dfx-ring-turn')")
-            offsets.append(offset)
-            if not reduced:
-                a, b = (float(v) for v in matrix[7:-1].split(",")[:2])
-                sectors.add(int((math.atan2(b, a) % math.tau) / (math.pi / 2)))
+            assert js("toolTitle === document.querySelector('.tool-progress-title')")
+            samples.append(js(opacity))
         if not reduced:
-            assert sectors == {0, 1, 2, 3}
-        assert max(map(abs, offsets)) <= 0.5
-        card.finish_tool_streaming("spin", "write", {"path": "example.txt"})
-        qtbot.waitUntil(lambda: js("getComputedStyle(document.querySelector('.tool-streaming-spinner')).opacity") == "0")
-        assert js("getComputedStyle(document.querySelector('.dfx-ring-turn')).animationPlayState") == "paused"
+            assert max(samples) - min(samples) > .3
+        card.finish_tool_streaming("cmd", "write", {"path": "example.txt"})
+        name = "getComputedStyle(document.querySelector('.tool-progress-title')).animationName"
+        qtbot.waitUntil(lambda: js("document.querySelector('.tool-streaming-block')?.dataset.streaming") == "false")
+        assert js(name) == ("none" if reduced else "tool-text-pulse")
+        card.append_tool_result("write", {"path": "example.txt"}, result="完成", tool_call_id="cmd")
+        qtbot.waitUntil(lambda: not js("!!document.querySelector('.tool-progress-title')"))
     finally:
         card.cleanup()
 

@@ -205,7 +205,9 @@ impl Device {
 
             let gl_dx_interop_device =
                 (dx_interop_functions.DXOpenDeviceNV)(d3d11_device.as_raw() as *mut c_void);
-            assert!(!gl_dx_interop_device.is_null());
+            if gl_dx_interop_device.is_null() {
+                return Err(Error::DeviceOpenFailed);
+            }
 
             let hidden_window = HiddenWindow::new();
 

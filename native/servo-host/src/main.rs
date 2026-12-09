@@ -596,10 +596,19 @@ struct HostView {
 
 impl HostView {
     fn new(id: u32, remote: bool, engine: &servo::Servo) -> Result<Self, Box<dyn Error>> {
-        let context = Rc::new(
-            SoftwareRenderingContext::new(PhysicalSize::new(1, 1))
-                .map_err(|e| format!("Servo rendering context: {e:?}"))?,
-        );
+        let size = PhysicalSize::new(1, 1);
+        let context = SoftwareRenderingContext::new(size);
+        #[cfg(windows)]
+        let context = match context {
+            Err(surfman::Error::DeviceOpenFailed)
+                if surfman::wgl::connection::Connection::disable_after_device_open_failure() =>
+            {
+                eprintln!("Servo: WGL could not open the Direct3D device; retrying with ANGLE/WARP");
+                SoftwareRenderingContext::new(size)
+            }
+            result => result,
+        };
+        let context = Rc::new(context.map_err(|e| format!("Servo rendering context: {e:?}"))?);
         context
             .make_current()
             .map_err(|e| format!("Servo graphics context: {e:?}"))?;

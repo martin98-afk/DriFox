@@ -142,3 +142,40 @@ def test_servo_card_height_after_content_recovers_and_tool_folds(ui_app, qtbot):
     qtbot.waitUntil(height_matches)
     assert viewer.height() < 100
     assert card.is_layout_height_settled()
+
+
+@pytest.mark.ui
+def test_long_process_group_releases_chat_height(ui_app, qtbot, compact_output_plugin):
+    from tests.ui.test_history_first_paint import _reset_to_empty_session
+
+    settings = compact_output_plugin.get_settings_cards()[0].widget_class()
+    qtbot.addWidget(settings)
+    settings._choices["focus-summary"].click()
+    mw = ui_app["chat_window"]
+    _reset_to_empty_session(mw)
+    card = mw._append_assistant_message()
+    card.start_streaming_anim()
+    card.append_text("过程正文分段。\n\n" * 180, output_phase="process")
+    card.append_text("这是最终总结。", output_phase="final")
+    card.finish_streaming()
+    qtbot.waitUntil(lambda: bool(card.viewer and card.viewer._is_js_ready))
+    viewer = card.viewer
+    js = viewer._run_js_sync
+    bar = mw.chat_scroll_area.verticalScrollBar()
+    qtbot.waitUntil(lambda: js("!!document.querySelector('.dfx-group-button')"))
+    qtbot.waitUntil(lambda: viewer.height() < 180 and card.height() == card.sizeHint().height())
+    initial = (viewer.height(), card.height(), bar.maximum())
+    js("document.querySelector('.dfx-group-button').click()")
+    qtbot.waitUntil(lambda: viewer.height() > 4000 and card.height() == card.sizeHint().height())
+    bar.setValue(bar.maximum())
+    qtbot.waitUntil(lambda: viewer._paint_y > 0 and viewer._band_pending is None)
+    bar.setValue(bar.minimum())
+    qtbot.waitUntil(lambda: viewer._paint_y == 0 and viewer._band_pending is None)
+    js("document.querySelector('.dfx-group-button').click()")
+
+    def collapsed():
+        dims = js("[document.body.scrollHeight, document.body.offsetHeight, document.querySelector('.dfx-group-body').offsetHeight]")
+        assert dims[-1] == 0
+        assert abs(viewer.height() - initial[0]) <= 2, (dims, initial, viewer.height(), card.height(), bar.maximum())
+        assert abs(card.height() - initial[1]) <= 2 and abs(bar.maximum() - initial[2]) <= 2
+    qtbot.waitUntil(collapsed)
