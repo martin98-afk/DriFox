@@ -40,7 +40,6 @@ import weakref
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
 
 _PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 if _PROJECT_ROOT not in sys.path:
@@ -617,7 +616,6 @@ def _fmt(label: str, snap: Dict[str, Any]) -> str:
 
 
 def run(args: argparse.Namespace) -> int:
-    import PyQt5.QtWebEngineWidgets  # noqa: F401
     from PyQt5.QtWidgets import QApplication  # type: ignore
 
     app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])

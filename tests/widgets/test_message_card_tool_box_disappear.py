@@ -30,14 +30,6 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
-try:
-    from PyQt5.QtWebEngineWidgets import (  # noqa: F401
-        QWebEnginePage,
-        QWebEngineSettings,
-        QWebEngineView,
-    )
-except Exception:
-    pass
 
 
 def _ensure_qapp():
@@ -253,4 +245,6 @@ def test_save_restore_js_restores_finished_block_when_html_missing_it():
     # 排查标记保留：恢复的"已完成"块打 data-restored-finished
     assert "data-restored-finished" in js
     # 未完成时也要恢复（防止回归到"只恢复 streaming=true"）
-    assert "b.streaming==='true'" not in js.replace("data-streaming", "")
+    # 无 ID 的临时占位另有清理条件；这里只检查有 ID 的工具恢复分支。
+    restore_branch = js.split("var _isFinished=", 1)[1]
+    assert "b.streaming==='true'" not in restore_branch

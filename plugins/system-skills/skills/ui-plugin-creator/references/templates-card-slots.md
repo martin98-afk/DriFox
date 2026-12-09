@@ -1,9 +1,9 @@
-﻿# UI 插件代码模板 — 消息卡片槽位（footer_action / footer_stat）
+﻿# UI 插件代码模板 — 消息卡片槽位（页脚与内嵌面板）
 
 > 何时读：要在**消息卡片上加按钮**（助手页脚 or 用户气泡底部操作行），
-> 或在页脚**注入一行信息**（字数/耗时/状态统计等）时。
+> 在助手回复底部添加折叠区，或在页脚**注入一行信息**（字数/耗时/状态统计等）时。
 > 前置依赖：architecture.md（UI 架构总览）。
-> 产出：`register_footer_action` / `register_footer_stat` 注册。
+> 产出：`register_card_inline_panel` / `register_footer_action` / `register_footer_stat` 注册。
 
 ## 十六、消息卡片槽位模板（footer_action / footer_stat）
 
@@ -107,3 +107,33 @@ def _on_user_button(ctx):
 ### 16.6 验证清单
 
 见 `checklist.md §15`（独立弹窗 / 卡片槽位验证）。
+
+### 16.7 回复底部的折叠面板
+
+在 `ui/__init__.py` 里注册普通 Qt 内容控件。传入 `title` 即由宿主提供统一标题、右对齐摘要、圆角悬停和键盘折叠。可选的 `icon` 是主题图标名。已有自绘面板可以继续省略 `title`。
+
+```python
+from PyQt5.QtCore import pyqtSignal
+from PyQt5.QtWidgets import QLabel
+
+
+class ReportPanel(QLabel):
+    summaryChanged = pyqtSignal()
+
+    def panel_summary(self):
+        return f"{len(self.text().splitlines())} 条"
+
+    def restore_items(self, items):
+        self.setText("\n".join(items))
+        self.summaryChanged.emit()
+
+
+def register_ui(registry):
+    registry.register_card_inline_panel(
+        "report-plugin", "report", ReportPanel, title="报告", icon="Search",
+    )
+```
+
+注册只登记类型。运行时用 `registry.attach_card_inline_panel("report", main_widget=host)` 挂到最新助手卡，成功时返回 `ReportPanel`，可直接调用 `restore_items(items)`。需要历史回看时，注册时提供 `history_loader(batch, host)` 返回属于该回合的条目，宿主首次以折叠态回填。刷新内容或摘要保留用户的折叠状态。
+
+`panel_summary()` 可以返回纯文本，或返回含 `html` 与纯文本 `description` 的字典。自行转义富文本里的外部数据。只提供内容时无需导入宿主标题或动画。离线验证登记和摘要信号见 `plugin-creator/references/testing.md` 的「脱离宿主」一节。

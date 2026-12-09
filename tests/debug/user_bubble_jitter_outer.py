@@ -16,11 +16,9 @@ import os
 import sys
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
 from PyQt5.QtCore import Qt, QTimer, QEventLoop  # noqa: E402
-import PyQt5.QtWebEngineWidgets  # noqa: F401,E402  # 必须先于 QApplication 创建
 from PyQt5.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget  # noqa: E402
 
 from app.widgets.message_card import PlainTextViewer  # noqa: E402

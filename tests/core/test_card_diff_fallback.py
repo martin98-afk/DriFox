@@ -45,9 +45,7 @@ def _fresh_consolidate_cache():
 
 def _make_window():
     """构造绕过 __init__ 的轻量窗口实例，仅提供 _show_diff_from_messages_in_round 依赖。"""
-    import app.main_widget as mw
-
-    inst = mw.OpenAIChatToolWindow.__new__(mw.OpenAIChatToolWindow)
+    inst = SimpleNamespace()
     inst.backend = SimpleNamespace(tool_executor=MagicMock(), file_recorder=MagicMock())
     # 生产代码 InfoBar 引导的 parent 参数计算 `TabManagerWindow.get_instance() or self.window()`，
     # __new__ 绕过基类初始化后 QWidget.window() 不可用 → 提供 stub（T8 修复）
@@ -83,7 +81,8 @@ class TestShowDiffFromMessagesInRound:
 
     def test_round_diff_fallback_finds_embedded_diff(self, monkeypatch):
         """round 内 tool 消息带 diff → fallback 生效（返回 True + 展示 HTML）。"""
-        import app.main_widget as mw
+        from importlib import import_module
+        mw = import_module("plugins.system-file-changes.ui.card_diff")
 
         win = _make_window()
         session = _make_session(_BASE_MSGS + [_tool_msg("call_1", diff="--- a/x.py\n+++ b/x.py\n+new line")])
@@ -95,14 +94,15 @@ class TestShowDiffFromMessagesInRound:
 
         monkeypatch.setattr(mw, "show_diff_viewer", _fake_show_diff_viewer)
 
-        result = win._show_diff_from_messages_in_round(session, round_index=0, call_ids=["call_1"])
+        result = mw._show_diff_from_messages_in_round(win, session, round_index=0, call_ids=["call_1"])
         assert result is True, "round 内 tool 消息带 diff 时 fallback 必须生效"
         assert len(shown) == 1, "必须展示 diff viewer"
         assert "new line" in shown[0], "diff 内容必须包含实际差异"
 
     def test_round_diff_fallback_multi_call_ids(self, monkeypatch):
         """多 call_id 匹配：subagent 派发场景 round 内多个 tool 消息，任一 diff 均提取。"""
-        import app.main_widget as mw
+        from importlib import import_module
+        mw = import_module("plugins.system-file-changes.ui.card_diff")
 
         win = _make_window()
         msgs = _BASE_MSGS + [
@@ -119,14 +119,15 @@ class TestShowDiffFromMessagesInRound:
         monkeypatch.setattr(mw, "show_diff_viewer", _fake_show_diff_viewer)
 
         # call_ids 含两个子智能体 call_id（主 session 收集不到时 fallback 仍能命中）
-        result = win._show_diff_from_messages_in_round(session, round_index=0, call_ids=["sub_call_1", "sub_call_2"])
+        result = mw._show_diff_from_messages_in_round(win, session, round_index=0, call_ids=["sub_call_1", "sub_call_2"])
         assert result is True
         assert len(shown) == 1
         assert "sub1" in shown[0] and "sub2" in shown[0], "多个 tool diff 必须合并展示"
 
     def test_round_diff_fallback_no_diff_returns_false(self, monkeypatch):
         """round 内 tool 消息无 diff → fallback 返回 False（走方案 C 兜底）。"""
-        import app.main_widget as mw
+        from importlib import import_module
+        mw = import_module("plugins.system-file-changes.ui.card_diff")
 
         win = _make_window()
         session = _make_session(_BASE_MSGS + [_tool_msg("call_1", diff=None)])
@@ -138,18 +139,19 @@ class TestShowDiffFromMessagesInRound:
 
         monkeypatch.setattr(mw, "show_diff_viewer", _fake_show_diff_viewer)
 
-        result = win._show_diff_from_messages_in_round(session, round_index=0, call_ids=["call_1"])
+        result = mw._show_diff_from_messages_in_round(win, session, round_index=0, call_ids=["call_1"])
         assert result is False, "无内嵌 diff 时 fallback 必须返回 False"
         assert len(shown) == 0, "不应展示 diff viewer"
 
     def test_round_diff_fallback_invalid_round(self, monkeypatch):
         """round_index 越界 → fallback 返回 False（不崩溃）。"""
-        import app.main_widget as mw
+        from importlib import import_module
+        mw = import_module("plugins.system-file-changes.ui.card_diff")
 
         win = _make_window()
         session = _make_session(_BASE_MSGS + [_tool_msg("call_1", diff="x")])
 
-        result = win._show_diff_from_messages_in_round(session, round_index=99, call_ids=["call_1"])
+        result = mw._show_diff_from_messages_in_round(win, session, round_index=99, call_ids=["call_1"])
         assert result is False, "round 越界时 fallback 必须返回 False"
 
 
@@ -160,14 +162,14 @@ class TestCardDiffFallbackAst:
     def _src_text() -> str:
         from pathlib import Path
 
-        p = Path(__file__).resolve().parent.parent.parent / "app" / "main_widget.py"
+        p = Path(__file__).resolve().parent.parent.parent / "plugins/system-file-changes/ui/card_diff.py"
         return p.read_text(encoding="utf-8")
 
     def test_on_card_diff_requested_has_round_fallback(self):
         """AST：_on_card_diff_requested 在 all_operations 空时必须先尝试 round 内嵌 diff fallback。"""
         src = self._src_text()
         # fallback 调用必须存在（方案 A）
-        assert "_show_diff_from_messages_in_round(session, round_index, all_call_ids)" in src, (
+        assert "_show_diff_from_messages_in_round(host, session, round_index, all_call_ids)" in src, (
             "all_operations 空时必须调用 _show_diff_from_messages_in_round fallback（方案 A）"
         )
 
@@ -212,7 +214,8 @@ class TestCardDiffFallbackSimulation:
     def test_simulated_call_id_mismatch_falls_through_to_session_level(self, monkeypatch):
         """file_recorder 有记录但 call_id 不匹配 → all_operations 空 → fallback False →
         会话级 diff 展示（方案 C）。"""
-        import app.main_widget as mw
+        from importlib import import_module
+        mw = import_module("plugins.system-file-changes.ui.card_diff")
 
         win = _make_window()
 
@@ -245,7 +248,7 @@ class TestCardDiffFallbackSimulation:
         monkeypatch.setattr(mw.InfoBar, "info", staticmethod(lambda *a, **k: None))
 
         # 直接调用 fallback：断言会话级路径可用（round 内无 diff → False）
-        result = win._show_diff_from_messages_in_round(session, round_index=0, call_ids=["call_1", "sub_call_1"])
+        result = mw._show_diff_from_messages_in_round(win, session, round_index=0, call_ids=["call_1", "sub_call_1"])
         assert result is False, "round 内无内嵌 diff 时 fallback 返回 False（由 _on_card_diff_requested 走方案 C）"
 
 
@@ -254,7 +257,8 @@ class TestDictListDiffNormalization:
 
     def test_dict_diff_repr_recovered_via_literal_eval(self, monkeypatch):
         """dict diff 经 normalize 成 repr str → literal_eval 恢复 → HTML 含实际 diff。"""
-        import app.main_widget as mw
+        from importlib import import_module
+        mw = import_module("plugins.system-file-changes.ui.card_diff")
 
         win = _make_window()
         # 原始 dict diff（consolidate 后 normalize_message 会 repr 化为 "{'diff': '...'}"）
@@ -267,7 +271,7 @@ class TestDictListDiffNormalization:
 
         monkeypatch.setattr(mw, "show_diff_viewer", _fake_show_diff_viewer)
 
-        result = win._show_diff_from_messages_in_round(session, round_index=0, call_ids=["call_1"])
+        result = mw._show_diff_from_messages_in_round(win, session, round_index=0, call_ids=["call_1"])
         assert result is True, "dict diff（repr str）必须经 literal_eval 恢复后展示"
         assert len(shown) == 1
         assert "dict_line" in shown[0], "恢复后的 HTML 必须含实际 diff 内容（而非 repr 垃圾串）"
@@ -277,7 +281,8 @@ class TestDictListDiffNormalization:
 
     def test_list_diff_repr_recovered_via_literal_eval(self, monkeypatch):
         """list diff 经 normalize 成 repr str → literal_eval 恢复 → 逐项拼接展示。"""
-        import app.main_widget as mw
+        from importlib import import_module
+        mw = import_module("plugins.system-file-changes.ui.card_diff")
 
         win = _make_window()
         session = _make_session(_BASE_MSGS + [_tool_msg("call_1", diff=["--- a/x.py", "+++ b/x.py", "+list_line"])])
@@ -289,14 +294,15 @@ class TestDictListDiffNormalization:
 
         monkeypatch.setattr(mw, "show_diff_viewer", _fake_show_diff_viewer)
 
-        result = win._show_diff_from_messages_in_round(session, round_index=0, call_ids=["call_1"])
+        result = mw._show_diff_from_messages_in_round(win, session, round_index=0, call_ids=["call_1"])
         assert result is True, "list diff（repr str）必须经 literal_eval 恢复后展示"
         assert len(shown) == 1
         assert "list_line" in shown[0], "恢复后的 HTML 必须含实际 diff 内容"
 
     def test_plain_str_diff_unchanged(self, monkeypatch):
         """真实 str diff（真实现状）不以 { [ 开头 → 原样展示，不受 literal_eval 影响。"""
-        import app.main_widget as mw
+        from importlib import import_module
+        mw = import_module("plugins.system-file-changes.ui.card_diff")
 
         win = _make_window()
         session = _make_session(_BASE_MSGS + [_tool_msg("call_1", diff="--- a/x.py\n+++ b/x.py\n+plain_line")])
@@ -308,7 +314,7 @@ class TestDictListDiffNormalization:
 
         monkeypatch.setattr(mw, "show_diff_viewer", _fake_show_diff_viewer)
 
-        result = win._show_diff_from_messages_in_round(session, round_index=0, call_ids=["call_1"])
+        result = mw._show_diff_from_messages_in_round(win, session, round_index=0, call_ids=["call_1"])
         assert result is True
         assert len(shown) == 1
         assert "plain_line" in shown[0], "纯字符串 diff 必须原样展示"
@@ -320,7 +326,8 @@ class TestCardDiffEndToEnd:
     def test_on_card_diff_requested_shows_session_level_diff(self, monkeypatch):
         """file_recorder 按 call_id 全空 + 会话级有数据 → 方案 A fallback False →
         方案 C 会话级 diff 被展示（不误报"没有差异"）。"""
-        import app.main_widget as mw
+        from importlib import import_module
+        mw = import_module("plugins.system-file-changes.ui.card_diff")
 
         win = _make_window()
 
@@ -354,7 +361,7 @@ class TestCardDiffEndToEnd:
         monkeypatch.setattr(mw, "show_diff_viewer", _fake_show)
         monkeypatch.setattr(mw.InfoBar, "info", staticmethod(_fake_info))
 
-        win._on_card_diff_requested(round_index=0)
+        mw._on_card_diff_requested(win, round_index=0)
 
         # 方案 C：会话级 diff 必须被展示
         assert captured.get("html") == "<html>session-level-diff</html>", (

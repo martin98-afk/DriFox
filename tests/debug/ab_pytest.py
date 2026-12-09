@@ -29,11 +29,6 @@ ENV_EXTRA = {
     "QT_QPA_PLATFORM": "offscreen",
     # 不带这组 flags 时 WebEngine 进程在多测试连跑中随机 segfault（无 FAILED 行
     # 直接死掉），会把「崩溃」误判成「全过」。必须与探针环境一致。
-    "QTWEBENGINE_CHROMIUM_FLAGS": (
-        "--disable-gpu --no-sandbox --disable-dev-shm-usage "
-        "--disable-software-rasterizer --disable-smooth-scrolling "
-        "--enable-low-end-device-mode"
-    ),
 }
 
 

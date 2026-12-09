@@ -60,3 +60,37 @@ def test_chat_layout_does_not_replace_body(ui_app, qtbot, monkeypatch, case):
         dock.setVisible(not was_hidden)
         monkeypatch.undo()
         tm._on_chat_width_changed()
+
+
+@pytest.mark.ui
+def test_streaming_reply_tracks_main_window_resize(ui_app, qtbot, monkeypatch):
+    from app.widgets.message_card import MessageCard
+
+    tm, chat = ui_app["tm"], ui_app["chat_window"]
+    tm.set_workbench_visible(False, animate=False)
+    tm.resize(1350, 760)
+    qtbot.waitUntil(lambda: not chat._resize_complete_timer.isActive() and not chat._resize_preview_active)
+    card = MessageCard(role="assistant", parent=chat)
+    chat.chat_layout.insertWidget(0, card)
+    monkeypatch.setattr(chat, "_current_assistant_card", card)
+    card.start_streaming_anim()
+    card.ensure_rendered()
+    qtbot.waitUntil(lambda: card.viewer is not None and card.viewer._is_js_ready, timeout=15000)
+    card.append_text("Window resize must reflow the active reply. " * 52)
+    qtbot.waitUntil(lambda: card.viewer._run_js_sync("document.body.innerText.length > 2100") is True and card.viewer.height() > 80)
+    view = card.viewer
+
+    def measure():
+        return view._run_js_sync("document.body.scrollHeight")
+    qtbot.waitUntil(lambda: abs(measure() + 2 - view.height()) <= 2)
+    wide_height, wide_width = view.height(), view.width()
+    tm.resize(820, 760)
+    qtbot.waitUntil(lambda: view.width() < wide_width and view.height() > wide_height + 50)
+    assert view.isVisible() and not card._resize_preview_mode
+    qtbot.waitUntil(lambda: abs(measure() + 2 - view.height()) <= 2)
+    narrow_height, narrow_width = view.height(), view.width()
+    tm.resize(1350, 760)
+    qtbot.waitUntil(lambda: view.height() < narrow_height - 50)
+    qtbot.waitUntil(lambda: abs(measure() + 2 - view.height()) <= 2)
+    assert view.width() > narrow_width
+    card.deleteLater()

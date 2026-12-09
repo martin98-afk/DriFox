@@ -138,6 +138,46 @@ def test_unload_batch_still_unloads_rendered_batch(qapp):
     assert sip.isdeleted(card)
 
 
+def test_memory_pressure_preserves_reply_between_tool_iterations(qapp):
+    from app.core.infra.memory_governor import _gate_soft_unload
+
+    win = _make_win()
+    container = QWidget()
+    layout = QVBoxLayout(container)
+    win.chat_layout = layout
+    history, live = _card(lazy=True), _card(lazy=True)
+    layout.addWidget(history)
+    layout.addWidget(live)
+    win._current_assistant_card = live
+    win._batch_cards = [[history], [live]]
+    win._message_batch = [[{"role": "assistant", "content": text}] for text in ("old", "partial")]
+    win._viewport_batch_range = MagicMock(return_value=(40, 40))
+    try:
+        assert _gate_soft_unload(win, active=True) == 1
+        win._viewport_batch_range.assert_called_once_with()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        assert sip.isdeleted(history)
+        assert not sip.isdeleted(live)
+        assert win._batch_cards[1] == [live]
+        live.viewer = None
+        live.append_tool_result("read", result="ok", tool_call_id="call-1")
+        assert "call-1" in live._finished_streaming_ids
+        live.start_new_thinking_block()
+    finally:
+        container.deleteLater()
+        QCoreApplication.sendPostedEvents(container, QEvent.DeferredDelete)
+
+
+def test_force_unload_preserves_live_slot_until_history_is_available(qapp):
+    win = _make_win()
+    card = _card(lazy=True)
+    win._batch_cards = [[card]]
+    win._message_batch = [[]]
+    win._unload_batch(0, force=True)
+    assert win._batch_cards[0] == [card]
+    win._install_batch_placeholder.assert_not_called()
+
+
 def test_unload_batch_mixed_batch_is_atomic(qapp):
     """混合批次（含未渲染卡）整批保留，不允许半批次卸载。"""
     win = _make_win()

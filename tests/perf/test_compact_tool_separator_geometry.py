@@ -11,12 +11,10 @@ def test_tool_separator_stays_at_landed_bottom(qapp, qtbot, collapsed, compact_o
     if os.environ.get('DRIFOX_VISIBLE_CADENCE') != '1' or qapp.platformName() == 'offscreen':
         pytest.skip('需要前台真窗')
     from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
-    from app.core.infra.webengine_profile import init_shared_web_profile
     from app.widgets.message_card import MessageCard
 
     # 旧版简洁渲染器使用底部工具栏；当前分组渲染器使用正文中的分组按钮。
     monkeypatch.setattr("app.widgets.card_viewers._render_v2_enabled", lambda: False)
-    init_shared_web_profile()
     area = QScrollArea()
     qtbot.addWidget(area)
     area.setWidgetResizable(True)

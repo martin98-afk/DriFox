@@ -6,7 +6,7 @@ description: SDK 稳定符号 API 参考——106 个可导入符号的签名与
 
 `from app.plugins.sdk import <符号名>`。本表由源码 docstring 自动生成，与实现同源，不会漂移。
 
-**先查这份表，再查能力池（101 个 ID），最后才考虑越界 import。**
+**先查这份表，再查能力池（103 个 ID），最后才考虑越界 import。**
 
 ## 数据契约与结果类型
 

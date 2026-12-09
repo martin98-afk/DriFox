@@ -223,13 +223,14 @@ class TestPersonaTagCards:
         assert "<script>" not in html
         assert "&lt;script&gt;" in html
 
-    def test_streaming_placeholder(self):
+    def test_streaming_values(self):
         from plugins.assistant_hub.ui import _make_tag_renderer
 
-        mood_html = _make_tag_renderer("mood")("感受：开心", {"tag": "mood", "completed": False})
-        assert "解析中" in mood_html
-        plan_html = _make_tag_renderer("plan")("目标：x", {"tag": "plan", "completed": False})
-        assert "推演中" in plan_html
+        render = _make_tag_renderer("plan")
+        live = render("目标：修好动画\n风险：", {"completed": False})
+        assert "修好动画" in live and "风险" in live
+        assert "风险：无" not in live
+        assert "&lt;img&gt;" in render("目标：<img>", {"completed": False})
 
     def test_persona_block_tags_fallback(self):
         """PersonaRegistry 不可用时回退内置 mood/plan。"""
@@ -239,3 +240,42 @@ class TestPersonaTagCards:
         assert isinstance(tags, list) and tags
         for t in tags:
             assert t == t.lower()
+
+
+def test_persona_text_arrives_inside_card_before_closing_tag(qtbot, clean_tag_registry):
+    from app.widgets.message_card import MessageCard
+    from app.widgets.servo_view import servo_host_path
+    from plugins.assistant_hub.ui import _make_tag_renderer
+
+    if servo_host_path() is None:
+        pytest.skip("需要构建 drifox-servo-host")
+    clean_tag_registry.register_tag_renderer("assistant_hub", "plan", _make_tag_renderer("plan"))
+    card = MessageCard("assistant", animate_entry=False)
+    qtbot.addWidget(card)
+    card.show()
+    card.start_streaming_anim()
+    card.ensure_rendered()
+    viewer = card.viewer
+    try:
+        qtbot.waitUntil(lambda: viewer._is_js_ready, timeout=15000)
+        js = viewer._run_js_sync
+
+        def text():
+            return js("document.querySelector('.plugin-tag-block')?.textContent || ''")
+
+        card.append_text("<pl")
+        card.append_text("an>目标：检查动画")
+        qtbot.waitUntil(lambda: "检查动画" in text())
+        addition = "逐步记录每一帧。" * 120
+        card.append_text("\n路径：" + addition)
+        qtbot.waitUntil(lambda: addition in text())
+        card.append_text("完成测量</pl")
+        qtbot.waitUntil(lambda: "完成测量" in text())
+        assert "</pl" not in text()
+        card.append_text("an>\n\n后续正文")
+        qtbot.waitUntil(lambda: js("document.querySelector('#content-placeholder').textContent.endsWith('后续正文')"))
+        assert js("document.querySelectorAll('.plugin-tag-block').length") == 1
+        assert js("document.querySelector('#content-placeholder').textContent").count(addition) == 1
+        assert addition in text()
+    finally:
+        card.cleanup()

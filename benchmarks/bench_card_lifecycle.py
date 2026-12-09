@@ -37,16 +37,12 @@ def run(rounds: int, card_count: int, native_delete: bool) -> None:
     from PyQt5.QtWidgets import QApplication, QVBoxLayout, QWidget
 
     QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
-    from PyQt5 import QtWebEngineWidgets  # noqa: F401
 
     app = QApplication([])
     logger.remove()
-    from app.core.infra.webengine_profile import init_shared_web_profile
-    from app.widgets.card_viewers import _dialog_event_filter
     from app.widgets.message_card import MessageCard
     from app.widgets.webview_pool import WebViewPool
 
-    init_shared_web_profile(app)
     proc = psutil.Process()
     tracked_cards = weakref.WeakSet()
     tracked_viewers = weakref.WeakSet()
@@ -69,7 +65,7 @@ def run(rounds: int, card_count: int, native_delete: bool) -> None:
         children = []
         for child in proc.children(recursive=True):
             try:
-                if "QtWebEngine" in child.name():
+                if child.name().lower().removesuffix(".exe") == "drifox-servo-host":
                     children.append(child.memory_info())
             except psutil.Error:
                 pass
@@ -82,7 +78,6 @@ def run(rounds: int, card_count: int, native_delete: bool) -> None:
             "web_processes": len(children),
             "cards": len(tracked_cards),
             "viewers": len(tracked_viewers),
-            "filter_viewers": len(_dialog_event_filter._viewers),
             "idle": pool.size(),
             **extra,
         }
@@ -127,7 +122,6 @@ def run(rounds: int, card_count: int, native_delete: bool) -> None:
     # 共享 profile 必须晚于所有 page 销毁。
     settle(100)
     app.quit()
-    del app
     gc.collect()
     try:
         isolation.cleanup()

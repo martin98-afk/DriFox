@@ -8,7 +8,7 @@ import queue
 import sys
 from typing import Any
 
-from PyQt5.QtCore import QObject, QSize, Qt, QTimer, QUrl, pyqtSignal, pyqtSlot
+from PyQt5.QtCore import QObject, QSize, Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt5.QtCore import pyqtProperty  # pyright: ignore[reportAttributeAccessIssue]
 from PyQt5.QtGui import QColor, QFont, QFontDatabase, QFontInfo, QKeySequence
 from PyQt5.QtWidgets import (
@@ -108,9 +108,9 @@ def monospace_stack(family):
     """xterm 按单宽字格排版，比例字体（macOS 的 .AppleSystemUIFont）会把字符撑开错位。"""
     resolved = QFontInfo(QFont(family))
     stack = [resolved.family()] if resolved.fixedPitch() else []
-    fixed = QFontDatabase.systemFont(QFontDatabase.FixedFont).family()
-    if fixed and fixed not in stack:
-        stack.append(fixed)
+    fixed = QFontInfo(QFontDatabase.systemFont(QFontDatabase.FixedFont))
+    if fixed.fixedPitch() and fixed.family() and fixed.family() not in stack:
+        stack.append(fixed.family())
     return stack or ["monospace"]
 
 
@@ -148,26 +148,22 @@ class TaskBridge(_ViewBridge):
 
 
 def make_terminal(shell, cwd, appearance, task=None):
-    # 工作台会预先挂载所有插件页，只在真正打开终端时加载 WebEngine。
     from PyQt5.QtWebChannel import QWebChannel
-    from PyQt5.QtWebEngineWidgets import QWebEnginePage, QWebEngineView
 
-    document_url = QUrl.fromLocalFile(str(Path(__file__).resolve().parents[1] / "web" / "terminal.html"))
+    from app.widgets.servo_channel import LocalDocumentTransport
+    from app.widgets.servo_view import ServoView
 
-    class LocalPage(QWebEnginePage):
-        def acceptNavigationRequest(self, url, type, isMainFrame):
-            return isMainFrame and url == document_url
+    from .document import terminal_document_url
 
-    view = QWebEngineView()
+    view = ServoView()
+    document_url = terminal_document_url(view)
     view.setAcceptDrops(False)
-    page = LocalPage(view)
     view.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-    page.setBackgroundColor(QColor(Qt.GlobalColor.transparent))
-    view.setPage(page)
-    channel = QWebChannel(page)
+    channel = QWebChannel(view)
     bridge = TaskBridge(channel, task, appearance) if task else TerminalBridge(channel, shell, cwd, appearance)
     channel.registerObject("terminal", bridge)
-    page.setWebChannel(channel)
+    transport = LocalDocumentTransport(view, channel, "connectTerminal")
+    transport.bind_document(document_url)
     view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
 
     def context_menu(point):

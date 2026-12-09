@@ -88,3 +88,49 @@ def test_message_file_undo(ui_app, ui_session, qtbot, tmp_path, monkeypatch, act
     else:
         assert entry.file_restore_ops == []
         assert (tmp_path / "a").read_bytes() == b"working tree"
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize("action", ["restore", "later_edit", "missing_after", "created", "originally_empty"])
+def test_assistant_changes_undo_preserves_messages(ui_app, ui_session, qtbot, tmp_path, monkeypatch, action):
+    from importlib import import_module
+
+    module = import_module("plugins.system-file-changes.ui.changes_panel")
+    owner = ui_session
+    session = owner.session_manager.get_current_session()
+    count = len(session.messages)
+    path = tmp_path / "sample.py"
+    suffix = {"created": ".created.bak", "originally_empty": ".empty.bak"}.get(action, ".bak")
+    backup = tmp_path / ("first" + suffix)
+    before = b"" if action in {"created", "originally_empty"} else b"previous\r\n"
+    backup.write_bytes(before)
+    path.write_bytes(b"edited")
+    if action != "missing_after":
+        backup.with_suffix(".after.bak").write_bytes(b"edited")
+    if action == "later_edit":
+        path.write_bytes(b"manual")
+    recorder = FileOperationRecorder()
+    monkeypatch.setattr(owner.backend, "_tool_executor", MagicMock(file_recorder=recorder))
+    op = {"file_path": str(path), "backup_path": str(backup)}
+    panel = module.FileChangesPanel(owner)
+    panel.set_changes([{"path": str(path), "additions": 1, "deletions": 1, "operations": [op]}], owner, session.session_id)
+    panel.undo.click()
+    review = owner._pending_file_undo
+    qtbot.waitUntil(review.isVisible)
+    assert review.keep.isHidden()
+    if action == "missing_after":
+        assert not review.restore.isEnabled()
+        review.cancel.click()
+    else:
+        review.restore.click()
+    if action == "later_edit":
+        assert not review.closed and path.read_bytes() == b"manual"
+        review.cancel.click()
+    elif action == "created":
+        assert not path.exists()
+    elif action == "missing_after":
+        assert path.read_bytes() == b"edited"
+    else:
+        assert path.read_bytes() == before
+    assert len(session.messages) == count
+    panel.deleteLater()

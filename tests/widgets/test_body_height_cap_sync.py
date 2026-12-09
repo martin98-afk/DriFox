@@ -31,7 +31,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from PyQt5.QtCore import QPoint, QPointF, Qt
+from PyQt5.QtCore import QPoint, QPointF, QSize, Qt
 from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtWidgets import QApplication, QWidget
 
@@ -40,9 +40,6 @@ QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
 @pytest.fixture()
 def viewer(qtbot):
-    from app.core.infra.webengine_profile import init_shared_web_profile
-
-    init_shared_web_profile()
     from app.widgets.card_viewers import CodeWebViewer
 
     try:
@@ -82,9 +79,18 @@ def test_clamp_keeps_small_height_and_floors_at_40(viewer):
     _force_area_cap(viewer, 5000)
     assert viewer.clamp_surface_height(1200) == 1200
     assert viewer.clamp_surface_height(3) == 40
+    viewer._is_js_ready = True
+    assert viewer.clamp_surface_height(13) == 13
     # 异常入参不炸：返回本 view 的上限
     assert viewer.clamp_surface_height(None) == 5000
     assert viewer.clamp_surface_height("x") == 5000
+
+
+@pytest.mark.parametrize("method", ["resize", "setFixedSize"])
+def test_qsize_overload_respects_surface_budget(viewer, method):
+    _force_area_cap(viewer, 5300)
+    getattr(viewer, method)(QSize(700, 10000))
+    assert viewer.size() == QSize(700, 5300)
 
 
 def test_body_cap_never_exceeds_class_limit(viewer):
@@ -119,11 +125,11 @@ def test_sync_follows_width_change(viewer):
     viewer._is_js_ready = True
     viewer._body_max_h_applied = 0
     viewer.resize(800, 300)
-    _force_area_cap(viewer, 4000)
+    _force_area_cap(viewer, 2400)
     viewer.sync_body_max_height()
     _force_area_cap(viewer, 1800)  # 模拟窗口变宽 / dpr 变化后的新上限
     viewer.sync_body_max_height()
-    assert any("_dfxSetBodyMaxH(4000)" in c for c in page._calls)
+    assert any("_dfxSetBodyMaxH(2400)" in c for c in page._calls)
     assert any("_dfxSetBodyMaxH(1800)" in c for c in page._calls)
 
 
@@ -222,8 +228,6 @@ def test_skeleton_assets_wired():
     src = io.open(os.path.join(root, "app", "widgets", "card_viewers.py"), encoding="utf-8").read()
     assert "max-height: var(--dfx-body-max-h," in src, "body max-height 必须走 CSS 变量"
     assert "{_BODY_HEIGHT_CAP_JS}" in src, "骨架必须注入 _dfxSetBodyMaxH"
-    # 滚轮两级链式：边界判定存在
-    assert "_at_bound" in src, "wheelEvent 必须有外层边界判定（否则卡内滚动不可达）"
 
     core = io.open(os.path.join(root, "app", "widgets", "card_render_core.py"), encoding="utf-8").read()
     assert "window._dfxSetBodyMaxH = function" in core

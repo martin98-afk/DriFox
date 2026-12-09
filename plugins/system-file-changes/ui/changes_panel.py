@@ -1,0 +1,363 @@
+"""回复末尾的文件变更清单。"""
+
+from pathlib import Path
+from uuid import uuid4
+
+from PyQt5 import sip
+from PyQt5.QtCore import QSize, Qt, QThreadPool, pyqtSignal
+from PyQt5.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QToolButton, QVBoxLayout, QWidget
+from qfluentwidgets import InfoBar
+
+from app.plugins.sdk import (
+    BorderRadius,
+    Colors,
+    ElidedLabel,
+    is_light_theme,
+    TabManagerWindow,
+    font_size_css,
+    get_font_family_css,
+    get_icon,
+    pool_for,
+)
+from app.widgets.ui_helpers import generate_multi_file_diff_html, show_diff_viewer
+
+from .snapshots import compute_review_task
+from .undo import ChangesUndoReview
+
+
+class _FileChangeRow(QFrame):
+    """单行文件变更条目：整行 hover 高亮，点击/回车打开该文件的差异。"""
+
+    activated = pyqtSignal(object)
+
+    def __init__(self, path: Path, display: Path, change: dict, parent=None):
+        super().__init__(parent)
+        self._change = change
+        self.setObjectName("fileChangeRow")
+        # 自定义 QWidget 子类不设 WA_StyledBackground 时 QSS 背景一行都不绘制；
+        # WA_Hover 是 QSS :hover 伪状态对自定义控件生效的前提。
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setAttribute(Qt.WA_Hover, True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(8, 3, 6, 3)
+        row.setSpacing(6)
+        directory_text = str(display.parent) if display.parent != Path(".") else ""
+        self._directory = ElidedLabel(directory_text, self, elide_mode=Qt.ElideRight)
+        self._directory.setObjectName("directory")
+        self._directory.setTextFormat(Qt.PlainText)
+        self._directory.setVisible(bool(directory_text))
+        # 宽度分配（纯布局，实测勿再改）：
+        # - 文件名 Preferred + stretch 0：sizeHint 是全文宽，布局优先满足，
+        #   长路径不会把文件名挤成「Au…ua」；
+        # - 目录 Ignored + stretch 1：不参与 sizeHint 竞争，只吃文件名剩下的空间。
+        # 反面结论（均已实测）：两项都 Ignored 会按比例平分；目录改 Preferred 会因
+        # sizeHint=全文宽 而撑满整行；在 resizeEvent 里用 setFixedWidth/setMaximumWidth
+        # 手算会与 layout 二次分配打架，出现目录压住统计列或宽度棘轮。
+        # ElidedLabel 构造时会自动挂全文 tooltip，这里清空：行内已有目录+文件名，
+        # 悬停弹全路径会盖住下面的行。
+        self._directory.setToolTip("")
+        # 目录守一个最小可读宽度：长文件名 + 短目录（tests\widgets 这类）在窄行时
+        # 会被布局压到 0，连 “te…” 都看不到。
+        self._directory.setMinimumWidth(44)
+        self._name = ElidedLabel(path.name, self)
+        self._name.setTextFormat(Qt.PlainText)
+        self._name.setToolTip("")
+        self._name.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        # 文件名是识别文件的主键：守一个最小可读宽度。
+        self._name.setMinimumWidth(72)
+        row.addWidget(self._name, 0)
+        if directory_text:
+            row.addWidget(self._directory, 1)
+        else:
+            # 无父目录（如项目根下文件）：目录整项不入布局，改加弹性 spacer，
+            # 否则剩余空间无人接收，统计列会被顶到行中间散开（实测 +47/−0 分离）。
+            self._directory.setVisible(False)
+            row.addStretch(1)
+        self._added = QLabel(f"+{change['additions']}", self)
+        self._added.setObjectName("added")
+        self._removed = QLabel(f"−{change['deletions']}", self)
+        self._removed.setObjectName("removed")
+        self._chevron = QLabel("›", self)
+        self._chevron.setObjectName("chevron")
+        self._chevron.setFixedWidth(12)
+        self._chevron.setAlignment(Qt.AlignCenter)
+        row.addWidget(self._added, 0)
+        row.addWidget(self._removed, 0)
+        row.addWidget(self._chevron, 0)
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self._chevron.setStyleSheet(f"color: {Colors.TEXT_ACCENT}; background: transparent;")
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self._chevron.setStyleSheet("")  # 清空内联样式，回落到面板 QSS
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(event.pos()):
+            self.activated.emit(self._change)
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self.activated.emit(self._change)
+            return
+        super().keyPressEvent(event)
+
+
+class FileChangesPanel(QFrame):
+    heightChanged = pyqtSignal()
+    summaryChanged = pyqtSignal()
+    reviewReady = pyqtSignal(object, str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        self.host = None
+        self.session_id = None
+        self.rows = []
+        self.expanded = False  # 是否显示前三项之外的文件
+        self.undo_view = None
+        self.setObjectName("changesBody")
+        body_layout = QVBoxLayout(self)
+        body_layout.setContentsMargins(10, 3, 10, 8)
+        body_layout.setSpacing(4)
+        self.files = QGridLayout()
+        self.files.setColumnStretch(0, 1)
+        self.files.setHorizontalSpacing(8)
+        self.files.setVerticalSpacing(4)
+        body_layout.addLayout(self.files)
+        self.more = QPushButton(self)
+        self.more.setObjectName("moreFiles")
+        self.more.setCursor(Qt.PointingHandCursor)
+        self.more.clicked.connect(self.toggle_files)
+        self.footer = QGridLayout()
+        self.footer.setContentsMargins(0, 0, 0, 0)
+        self.footer.setSpacing(2)
+        self.footer.setColumnStretch(0, 1)
+        body_layout.addLayout(self.footer)
+        self.footer.addWidget(self.more, 0, 0, Qt.AlignLeft)
+        self._stacked_actions = None
+
+        self.actions = QWidget(self)
+        actions = QHBoxLayout(self.actions)
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(4)
+        actions.addStretch(1)
+        self.diff = QToolButton(self)
+        self.undo = QToolButton(self)
+        self.review = QToolButton(self)
+        self._actions = (
+            (self.undo, "撤销", "撤销", self.undo_changes),
+            (self.diff, "查看", "差异对比", self.view_changes),
+            (self.review, "审查", "Search", self.start_review),
+        )
+        for button, label, _, callback in self._actions:
+            button.setText(label)
+            button.setAccessibleName(label)
+            button.setToolTip(label)
+            button.setMinimumWidth(24)
+            button.setIconSize(QSize(14, 14))
+            button.setCursor(Qt.PointingHandCursor)
+            button.setFocusPolicy(Qt.StrongFocus)
+            button.clicked.connect(callback)
+            actions.addWidget(button)
+        self.diff.setToolTip("查看本回合所有文件的合并差异（点击单行可只看该文件）")
+        self.review.setToolTip("使用 code-reviewer 子代理审查本回合改动")
+        self.footer.addWidget(self.actions, 0, 1, Qt.AlignRight)
+        self.reviewReady.connect(self._review_ready, Qt.QueuedConnection)
+        self.refresh_style()
+
+    def refresh_style(self):
+        self._added_color, self._removed_color = ("#217348", "#ac4046") if is_light_theme() else ("#83c9a0", "#eb9699")
+        self.summaryChanged.emit()
+        self.setStyleSheet(f"""
+            QFrame#changesBody {{ background: {Colors.CARD_BG_DIM}; border: none;
+                                  border-radius: {BorderRadius.MD}; }}
+            QLabel {{ color: {Colors.TEXT_PRIMARY}; background: transparent;
+                      {get_font_family_css()} {font_size_css(12)}; }}
+            QLabel#directory {{ color: {Colors.TEXT_SECONDARY}; {font_size_css(11)}; }}
+            QLabel#added, QLabel#removed {{ {font_size_css(11)}; }}
+            QLabel#added {{ color: {self._added_color}; }}
+            QLabel#removed {{ color: {self._removed_color}; }}
+            QLabel#chevron {{ color: {Colors.TEXT_MUTED}; {font_size_css(13)}; }}
+            QFrame#fileChangeRow {{ background: transparent; border: 1px solid transparent;
+                                    border-radius: {BorderRadius.SM}; }}
+            QFrame#fileChangeRow:hover {{ background: {Colors.HOVER_BG}; }}
+            QFrame#fileChangeRow:focus {{ border-color: {Colors.TEXT_ACCENT}; }}
+            QToolButton, QPushButton#moreFiles {{ color: {Colors.TEXT_SECONDARY}; border: 1px solid transparent;
+                border-radius: {BorderRadius.SM}; padding: 3px 5px; background: transparent; {font_size_css(11)}; }}
+            QToolButton:hover, QPushButton#moreFiles:hover {{ background: {Colors.HOVER_BG}; color: {Colors.TEXT_PRIMARY}; }}
+            QToolButton:focus, QPushButton#moreFiles:focus {{ border-color: {Colors.TEXT_ACCENT}; }}
+            QToolButton:disabled {{ color: {Colors.TEXT_MUTED}; }}
+        """)
+        for button, _, icon, _ in self._actions:
+            button.setIcon(get_icon(icon))
+            button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        # 依据当前主题与字体的实际按钮宽度切换，避免放大字体或窄分栏时撑宽气泡。
+        self._label_width = sum(button.sizeHint().width() for button, *_ in self._actions) + 26
+        self._fit_actions(self.width())
+
+    def _fit_actions(self, width):
+        more_width = 0 if self.more.isHidden() else self.more.sizeHint().width() + 6
+        style = Qt.ToolButtonIconOnly if width < self._label_width + more_width else Qt.ToolButtonTextBesideIcon
+        for button, *_ in self._actions:
+            button.setToolButtonStyle(style)
+        stacked = width < self.actions.sizeHint().width() + more_width + 22
+        if stacked != self._stacked_actions:
+            self._stacked_actions = stacked
+            self.footer.removeWidget(self.actions)
+            if stacked:
+                self.footer.addWidget(self.actions, 1, 0, 1, 2, Qt.AlignRight)
+            else:
+                self.footer.addWidget(self.actions, 0, 1, Qt.AlignRight)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_actions(event.size().width())
+
+    def _notify_height(self):
+        self.layout().invalidate()
+        self.updateGeometry()
+        self.heightChanged.emit()
+
+    def set_changes(self, rows, host, sid):
+        self.host, self.session_id = host, sid
+        if self.rows == rows:
+            return
+        self.rows = rows
+        self.summaryChanged.emit()
+        self._render_rows()
+
+    def panel_summary(self):
+        count = len(self.rows)
+        additions = sum(row["additions"] for row in self.rows)
+        deletions = sum(row["deletions"] for row in self.rows)
+        return {
+            "html": (
+                f'{count} 个文件&nbsp;&nbsp; <span style="color: {self._added_color}">+{additions}</span>'
+                f'&nbsp; <span style="color: {self._removed_color}">−{deletions}</span>'
+            ),
+            "description": f"{count} 个文件，新增 {additions} 行，删除 {deletions} 行",
+        }
+
+    def toggle_files(self):
+        self.expanded = not self.expanded
+        self._render_rows()
+
+    def _render_rows(self):
+        while self.files.count():
+            widget = self.files.takeAt(0).widget()
+            widget.hide()
+            widget.deleteLater()
+        root = self.host._get_current_workdir()
+        visible_rows = self.rows if self.expanded else self.rows[:3]
+        for index, change in enumerate(visible_rows):
+            path = Path(change["path"])
+            display = path.relative_to(root) if root and path.is_relative_to(root) else path
+            row = _FileChangeRow(path, display, change, self)
+            row.activated.connect(self._open_row_diff)
+            self.files.addWidget(row, index, 0, 1, 3)
+        self.more.setVisible(len(self.rows) > 3)
+        self.more.setText("收起" if self.expanded else f"展开其余 {len(self.rows) - 3} 个文件")
+        self._fit_actions(self.width())
+        self._notify_height()
+
+    def _is_current(self):
+        return (
+            self.host is not None
+            and not sip.isdeleted(self.host)
+            and (self.host._current_session_id_for_extras() == self.session_id)
+        )
+
+    def _operations(self):
+        return [op for row in self.rows for op in row["operations"]]
+
+    def _open_row_diff(self, change):
+        """单行点击：只渲染该文件的回合净差异。"""
+        if not self._is_current():
+            return
+        html = generate_multi_file_diff_html(change["operations"], fallback_to_disk=True)
+        show_diff_viewer(self.host, html, title=Path(change["path"]).name)
+
+    def view_changes(self):
+        if self._is_current():
+            html = generate_multi_file_diff_html(self._operations(), fallback_to_disk=True)
+            show_diff_viewer(self.host, html)
+
+    def undo_changes(self):
+        if not self._is_current():
+            return
+        pending = self.host.__dict__.get("_pending_file_undo")
+        if pending is not None:
+            pending.close_review()
+        review = ChangesUndoReview(TabManagerWindow.get_instance(), self.host, self._operations())
+        review.confirmed.connect(self._restore)
+        self.undo_view = review
+        self.host._pending_file_undo = review
+        review.open()
+
+    def _restore(self, selected):
+        if self._is_current() and selected:
+            result = self.host.backend.file_recorder.rollback_operations(selected, keep_backups=True)
+            self.host._show_undo_result(result)
+
+    def start_review(self):
+        if not self._is_current() or not self.review.isEnabled():
+            return
+        self.review.setEnabled(False)
+        rows = self.rows
+
+        def compute():
+            result, error = None, ""
+            try:
+                result = compute_review_task(rows)
+            except Exception as exc:
+                error = str(exc)
+            if not sip.isdeleted(self):
+                self.reviewReady.emit(result, error)
+
+        QThreadPool.globalInstance().start(compute)
+
+    def _review_ready(self, result, error):
+        self.review.setEnabled(True)
+        if not self._is_current():
+            return
+        if error or not result or result["kind"] != "ok":
+            InfoBar.warning("无法审查", error or "未找到可审查的差异。", parent=self.host.window())
+            return
+        pool = pool_for("system-file-changes", surface="ui", host=self.host)
+        service = pool["subagent.run"] if pool is not None and "subagent.run" in pool else None
+        if service is None:
+            InfoBar.warning("无法审查", "子代理服务尚未就绪。", parent=self.host.window())
+            return
+        try:
+            started = service.execute_task(
+                task_id=f"review_{uuid4().hex}",
+                agent_name="code-reviewer",
+                task_description=result["task_description"],
+                parent_context="",
+                share_context=False,
+                on_finished=None,
+                on_error=None,
+                llm_config=self.host._resolve_model_config_by_query(""),
+                session_id=self.session_id,
+            )
+        except Exception as exc:
+            InfoBar.error("审查启动失败", str(exc), parent=self.host.window())
+            return
+        if started:
+            message = f"code-reviewer 正在审查 {result['file_count']} 个文件"
+            if result["truncated"]:
+                message += "（差异已截断至 60 KB）"
+            InfoBar.success("快速审查", message, parent=self.host.window())
+        else:
+            InfoBar.warning("审查启动失败", "请检查子代理配置。", parent=self.host.window())
+
+    def deactivate(self):
+        if self.undo_view is not None and not sip.isdeleted(self.undo_view):
+            self.undo_view.close_review()
+        self.host = None

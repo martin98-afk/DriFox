@@ -190,3 +190,54 @@ def test_hydrate_empty_batch_leaves_card_clean(card, registry):
     registry.hydrate_inline_panels(card, [])
 
     assert card.get_inline_panel("panel") is None
+
+
+def test_panels_stay_ordered_on_late_arrival_and_reattach(card, registry):
+    for name, order in (("review", 110), ("changes", 30), ("extra", 30), ("artifacts", 20)):
+        registry.register_card_inline_panel(name, name, _DemoPanel, order=order)
+    panels = {key: card.ensure_inline_panel(key) for key in ("review", "extra", "changes", "artifacts")}
+    todo = card._ensure_todo_panel()
+    layout = card._assistant_bubble.layout()
+    expected = [card._viewer_container, todo, *(panels[key] for key in ("artifacts", "changes", "extra", "review"))]
+    assert [layout.itemAt(i).widget() for i in range(layout.count())] == expected
+    layout.removeWidget(panels["changes"])
+    layout.removeWidget(todo)
+    assert card.ensure_inline_panel("changes") is panels["changes"]
+    assert card._ensure_todo_panel() is todo
+    assert [layout.itemAt(i).widget() for i in range(layout.count())] == expected
+
+
+def test_registered_title_wraps_plain_qt_content(card, registry):
+    from PyQt5.QtWidgets import QLabel
+
+    class Report(QLabel):
+        summaryChanged = pyqtSignal()
+
+        def panel_summary(self):
+            return self.text()
+
+        def restore_items(self, items):
+            self.setText(str(len(items)))
+            self.summaryChanged.emit()
+
+    registry.register_card_inline_panel(
+        "demo", "report", Report, title="报告", history_loader=lambda batch, host: batch,
+    )
+    registry.hydrate_inline_panels(card, ["first", "second"])
+    content = card.get_inline_panel("report")
+    assert isinstance(content, Report)
+    section = content.parentWidget()
+    assert section.header._title_label.text() == "报告"
+    assert section.header._icon_label.isHidden()
+    assert section.header._extra_label.text() == "2"
+    assert section.collapsed and content.isHidden()
+    section.header.disclosure.click()
+    registry.hydrate_inline_panels(card, ["updated"])
+    assert card.ensure_inline_panel("report") is content
+    assert section.header._extra_label.text() == "1"
+    assert not section.collapsed and not content.isHidden()
+    section.refresh_style()
+    layout = card._assistant_bubble.layout()
+    assert layout.indexOf(section) >= 0
+    card.remove_inline_panel("report")
+    assert layout.indexOf(section) == -1 and card.get_inline_panel("report") is None

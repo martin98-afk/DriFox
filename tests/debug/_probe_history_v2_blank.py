@@ -36,9 +36,7 @@ apply_render_env(default_config_path())
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
 # CodeWebViewer 依赖共享 Profile（main.py 延迟启动里同款调用）
-from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 
-init_shared_web_profile(parent=app)
 
 DB = _ROOT / ".drifox" / "sessions.db"
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 3

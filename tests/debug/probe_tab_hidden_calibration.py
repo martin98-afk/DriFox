@@ -21,7 +21,6 @@ from PyQt5.QtWidgets import QApplication, QLabel, QStackedWidget, QVBoxLayout, Q
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 QApplication.setAttribute(Qt.AA_UseOpenGLES, True)
 
-from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 from app.widgets.message_card import CodeWebViewer  # noqa: E402
 
 PROBE = """
@@ -85,7 +84,6 @@ def probe(viewer, label: str) -> None:
 
 def main() -> None:
     app = QApplication([*sys.argv, "-platform", "offscreen"])
-    init_shared_web_profile()
 
     stack = QStackedWidget()
     page0 = QWidget()

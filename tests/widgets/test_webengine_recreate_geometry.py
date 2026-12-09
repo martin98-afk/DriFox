@@ -26,9 +26,7 @@ _QWIDGETSIZE_MAX = 16777215
 
 
 def _make_card(old_h: int = 800, viewer_h: int = 600):
-    from app.core.infra.webengine_profile import init_shared_web_profile
 
-    init_shared_web_profile()
     card = MessageCard(role="assistant")
     card.setFixedHeight(old_h)
     try:
@@ -56,6 +54,7 @@ def test_recreate_removes_old_layout_item_and_pins_height():
         height_before = card.height()
         assert count_before >= 1
 
+        original_page = old.page()
         card._on_webengine_need_recreate()
 
         # 重建会清空正文区（含初始 QLabel 占位）后只放新 viewer：
@@ -64,14 +63,14 @@ def test_recreate_removes_old_layout_item_and_pins_height():
         assert card._viewer_layout.itemAt(0).widget() is card.viewer
         assert card.viewer is not old
         assert card.viewer.page()._history_cover is cover
-        old.page().javaScriptConsoleMessage(0, f"pywebview_history_painted:{cover.token}", 1, "")
+        original_page.javaScriptConsoleMessage(0, f"pywebview_history_painted:{cover.token}", 1, "")
         assert not cover.isHidden()
         page = card.viewer.page()
         page.javaScriptConsoleMessage(0, f"pywebview_history_painted:{cover.token}", 1, "")
         if cover._web_surface is not None:
             # 正文合成时保留底下的摘录；旧页面的延迟回执不能把新页面的摘录摘掉。
             assert not cover.isHidden() and cover._web_surface.testAttribute(Qt.WA_AlwaysStackOnTop)
-            old.page().javaScriptConsoleMessage(0, f"pywebview_history_presented:{cover.token}", 1, "")
+            original_page.javaScriptConsoleMessage(0, f"pywebview_history_presented:{cover.token}", 1, "")
             assert not cover.isHidden()
             page.javaScriptConsoleMessage(0, f"pywebview_history_presented:{cover.token}", 1, "")
         assert cover.isHidden()

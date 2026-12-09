@@ -40,6 +40,7 @@ def _make_widget(monkeypatch):
     w._is_destroyed = False
     w._is_streaming = True
     w._deferred_send_pending = 1  # 本条 send 已登记 defer、尚未收尾
+    w._reply_token = object()
     w._current_assistant_card = object()
     w._toggle_send_stop = lambda flag: setattr(w, "_stop_flag", flag)
     w.backend = type("B", (), {"chat_engine": type("E", (), {"is_streaming": True})()})()
@@ -72,6 +73,7 @@ def test_busy_worker_reroutes_instead_of_rolling_back(monkeypatch):
     """worker 真忙：摘占位卡 + 复位按钮 + 按繁忙策略重投（注入标记保留）"""
     w = _make_widget(monkeypatch)
     card, user_card = _FakeCard(), _FakeCard()
+    w._current_assistant_card = card
 
     _call(w, card, user_card)
 
@@ -87,6 +89,7 @@ def test_busy_worker_ephemeral_drops_without_requeue(monkeypatch):
     """ephemeral（交接自动继续）：撞忙只回滚，不进排队队列"""
     w = _make_widget(monkeypatch)
     card, user_card = _FakeCard(), _FakeCard()
+    w._current_assistant_card = card
 
     _call(w, card, user_card, ephemeral=True)
 
@@ -105,6 +108,7 @@ def test_idle_engine_does_not_treat_ui_flag_as_busy(monkeypatch):
     w = _make_widget(monkeypatch)
     w.backend = type("B", (), {"chat_engine": type("E", (), {"is_streaming": False})()})()
     card, user_card = _FakeCard(), _FakeCard()
+    w._current_assistant_card = card
 
     # engine 不忙 → 不应提前 return（后续要碰 send_message，这里用必抛的
     # backend 证明已走到直发段而不是撞忙分支）
@@ -123,3 +127,45 @@ def test_idle_engine_does_not_treat_ui_flag_as_busy(monkeypatch):
         assert "已走到直发段" in str(exc)
     assert w._scheduled == []
     assert card.deleted is False
+
+
+def test_superseded_send_keeps_new_cards_and_pending_count(monkeypatch):
+    w = _make_widget(monkeypatch)
+    owner = w._current_assistant_card
+    old, user = _FakeCard(), _FakeCard()
+    _call(w, old, user)
+    assert old.deleted and user.deleted
+    assert w._current_assistant_card is owner
+    assert w._deferred_send_pending == 1
+    assert w._is_streaming and not w._scheduled
+
+
+def test_stop_during_image_encode_discards_only_placeholders(monkeypatch):
+    w = _make_widget(monkeypatch)
+    card, user = _FakeCard(), _FakeCard()
+    w._current_assistant_card = card
+    w._is_streaming = False
+    w._deferred_send_pending = 0
+    _call(w, card, user)
+    assert card.deleted and user.deleted
+    assert w._current_assistant_card is None
+    assert not w._scheduled
+
+
+def test_failed_send_after_reentrant_switch_leaves_new_reply_intact(monkeypatch):
+    w = _make_widget(monkeypatch)
+    old, user, new = _FakeCard(), _FakeCard(), _FakeCard()
+    w._current_assistant_card = old
+    w.backend.chat_engine.is_streaming = False
+
+    def switch(*args, **kwargs):
+        w._current_assistant_card = new
+        w._deferred_send_pending = 1
+        return False
+
+    w.backend.send_message_to_engine = switch
+    _call(w, old, user)
+    assert old.deleted and user.deleted
+    assert w._current_assistant_card is new
+    assert w._is_streaming and not new.deleted
+    assert w._deferred_send_pending == 1

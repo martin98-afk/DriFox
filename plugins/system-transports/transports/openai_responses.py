@@ -22,6 +22,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, Iterator, List, Optional
 
+import httpx
+
 from app.plugins.contracts.stream_sink import StreamEvent, StreamInterruptedError
 from app.plugins.sdk import (
     build_openai_client,
@@ -38,6 +40,38 @@ _REASONING_DELTA_EVENTS = (
     "response.reasoning.delta",
     "response.reasoning_summary_part.delta",
 )
+
+# 流内 error/failed 事件的「瞬态故障」标记：这类错误 HTTP 层是 200，SDK 不会抛
+# APIError，只能靠事件里的 code/message 识别。命中即标记 retryable，交 worker
+# 按网络类错误退避重试；未命中（如 invalid_prompt / context_length_exceeded）
+# 保持不可重试，避免对确定性失败做无意义重试。
+_TRANSIENT_ERROR_CODE_MARKERS = (
+    "upstream",
+    "server_error",
+    "internal_error",
+    "overload",
+    "rate_limit",
+    "timeout",
+    "unavailable",
+    "service_busy",
+)
+_TRANSIENT_ERROR_MESSAGE_MARKERS = (
+    "temporarily unavailable",
+    "try again",
+    "overloaded",
+    "timed out",
+    "rate limit",
+    "server error",
+    "internal error",
+)
+
+def _is_transient_stream_error(code: Any, message: Any) -> bool:
+    """流内错误是否属服务端瞬态故障（值得 worker 退避重试）。"""
+    code_l = str(code or "").lower()
+    if any(marker in code_l for marker in _TRANSIENT_ERROR_CODE_MARKERS):
+        return True
+    msg_l = str(message or "").lower()
+    return any(marker in msg_l for marker in _TRANSIENT_ERROR_MESSAGE_MARKERS)
 
 
 def _ev_get(obj: Any, key: str, default: Any = None) -> Any:
@@ -116,6 +150,10 @@ class OpenAIResponsesTransport:
         kwargs = self.build_request_kwargs(
             llm_config, input_items, instructions, tools, auth_headers, cap_max_tokens
         )
+        # 等响应头阶段的读超时：worker 注入的 client 默认 read=600s，服务端
+        # 不回响应头时 create() 会静默卡到 600s（重试计数停在上一 attempt）。
+        # 与 worker 首字空闲阈值（180s）同源，流开始后由看门狗兜底。
+        kwargs["timeout"] = httpx.Timeout(180.0, connect=60.0)
         try:
             if request_observer is not None:
                 request_observer(kwargs)
@@ -281,7 +319,10 @@ class OpenAIResponsesTransport:
                 else:
                     message = _ev_get(err, "message", "") or str(err or "")
                     code = _ev_get(err, "code", "") or ""
-                raise StreamInterruptedError(f"模型响应失败: {message} ({code})")
+                raise StreamInterruptedError(
+                    f"模型响应失败: {message} ({code})",
+                    retryable=_is_transient_stream_error(code, message),
+                )
 
     # ---------- 错误映射（与 chat/completions 同口径） ----------
     def classify_error(self, error_str: str) -> Optional[str]:

@@ -45,10 +45,17 @@ def test_upper_group_keeps_reading_position(ui_app, qtbot):
         assert 0 <= header_y() < area.viewport().height() // 2
         initial_y = header_y()
         collapsed = viewer.height()
-        target = viewer.focusProxy()
+        target = viewer
+        heights = []
+        viewer.groupHeightChanged.connect(heights.append)
+        reduce_motion = viewer._run_js_sync("matchMedia('(prefers-reduced-motion: reduce)').matches")
         qtbot.mouseClick(target, Qt.LeftButton, pos=header)
         qtbot.waitUntil(lambda: viewer.height() > collapsed + 10)
         qtbot.wait(350)
+        opened = viewer.height()
+        if not reduce_motion:
+            assert any(collapsed + 1 < h < opened - 1 for h in heights), heights
+        heights.clear()
         assert abs(header_y() - initial_y) <= 1
         bar.setValue(bar.maximum())
         bar.setValue(bar.value() + header_y() - initial_y)
@@ -73,6 +80,8 @@ def test_upper_group_keeps_reading_position(ui_app, qtbot):
             qtbot.mouseClick(target, Qt.LeftButton, pos=header)
             qtbot.waitUntil(lambda: abs(viewer.height() - collapsed) <= 2)
             qtbot.wait(400)
+            if not reduce_motion:
+                assert any(collapsed + 1 < h < opened - 1 for h in heights), heights
             assert not positions, positions
             assert abs(header_y() - initial_y) <= 1
             assert frames and all(abs(y - initial_avatar_y) <= 1 for y, _, _ in frames), sorted(set(frames))
@@ -84,3 +93,248 @@ def test_upper_group_keeps_reading_position(ui_app, qtbot):
     finally:
         delete_widgets_from_layout([card], mw.chat_layout)
         qtbot.waitUntil(lambda: sip.isdeleted(card))
+
+
+@pytest.mark.ui
+def test_servo_card_height_after_content_recovers_and_tool_folds(ui_app, qtbot):
+    from tests.ui.test_history_first_paint import _reset_to_empty_session, _seed_history
+
+    mw = ui_app["chat_window"]
+    _reset_to_empty_session(mw)
+    messages = [
+        {"role": "user", "content": "测试高度"},
+        {"role": "assistant", "content": "一段正文。\n\n" * 24, "model_name": "test"},
+    ]
+    sid = _seed_history(mw, messages, "card-height")
+    mw._switch_to_session_by_id(sid)
+    qtbot.waitUntil(lambda: bool(len(mw._batch_cards) > 1 and mw._batch_cards[1]))
+    card = mw._batch_cards[1][0]
+    qtbot.waitUntil(lambda: bool(card.viewer and card.viewer._is_js_ready and card.is_layout_height_settled()))
+    viewer = card.viewer
+    # Qt 会先提交 viewer 高度，随后一拍才更新父布局。
+    qtbot.waitUntil(lambda: card.height() == card.sizeHint().height() and card.height() > viewer.height())
+    overhead = card.height() - viewer.height()
+    viewer._run_js_sync("""
+        const cp = document.getElementById('content-placeholder');
+        cp.innerHTML = '<div class="cm-collapsible" data-expanded="true">' +
+            '<button class="cm-collapsible__summary">收起</button>' +
+            '<div class="cm-collapsible__body" style="height:1200px"><pre>diff</pre></div></div>';
+        reportHeight();
+    """)
+    qtbot.waitUntil(lambda: viewer.height() >= 1200 and card.height() == overhead + viewer.height())
+    before = viewer.height()
+    commits = []
+    card.heightChanged.connect(commits.append)
+    viewer._run_js_sync("""
+        cp.style.display = 'none';
+        reportHeight();
+        cp.style.display = '';
+        reportHeight();
+    """)
+    qtbot.wait(800)
+    assert viewer.height() == before and all(h == before for h in commits)
+    measured = []
+    viewer.groupHeightChanged.connect(measured.append)
+    viewer._run_js_sync("cp.querySelector('button').click();")
+    def height_matches():
+        return bool(measured and measured[-1] < 100 and viewer.height() == measured[-1] and card.height() == overhead + measured[-1])
+
+    qtbot.waitUntil(height_matches)
+    assert viewer.height() < 100
+    assert card.is_layout_height_settled()
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize("fold_at_bottom", [False, True])
+def test_long_process_group_releases_chat_height(ui_app, qtbot, compact_output_plugin, fold_at_bottom):
+    from tests.ui.test_history_first_paint import _reset_to_empty_session
+
+    settings = compact_output_plugin.get_settings_cards()[0].widget_class()
+    qtbot.addWidget(settings)
+    settings._choices["focus-summary"].click()
+    mw = ui_app["chat_window"]
+    _reset_to_empty_session(mw)
+    card = mw._append_assistant_message()
+    card.start_streaming_anim()
+    card.append_text("过程正文分段。\n\n" * 180, output_phase="process")
+    card.append_text("这是最终总结。", output_phase="final")
+    card.finish_streaming()
+    qtbot.waitUntil(lambda: bool(card.viewer and card.viewer._is_js_ready))
+    viewer = card.viewer
+    js = viewer._run_js_sync
+    bar = mw.chat_scroll_area.verticalScrollBar()
+    qtbot.waitUntil(lambda: js("!!document.querySelector('.dfx-group-button')"))
+    qtbot.waitUntil(
+        lambda: (
+            40 < viewer.height() == js("document.body.scrollHeight") + 2 and card.height() == card.sizeHint().height()
+        )
+    )
+    initial = (viewer.height(), card.height(), bar.maximum())
+    js("document.querySelector('.dfx-group-button').click()")
+    qtbot.waitUntil(lambda: viewer.height() > 4000 and card.height() == card.sizeHint().height())
+    bar.setValue(bar.maximum())
+    qtbot.waitUntil(lambda: viewer._paint_y > 0 and viewer._band_pending is None)
+    if not fold_at_bottom:
+        mw._mark_user_scroll_input()
+        bar.setValue(bar.minimum())
+        qtbot.waitUntil(lambda: viewer._paint_y == 0 and viewer._band_pending is None)
+    js("document.querySelector('.dfx-group-button').click()")
+
+    def collapsed():
+        dims = js(
+            "[document.body.scrollHeight, document.body.offsetHeight, document.querySelector('.dfx-group-body').offsetHeight]"
+        )
+        assert viewer._paint_y == 0 and viewer._band_pending is None
+        assert dims[-1] == 0
+        assert abs(viewer.height() - initial[0]) <= 2, (dims, initial, viewer.height(), card.height(), bar.maximum())
+        assert abs(card.height() - initial[1]) <= 2 and abs(bar.maximum() - initial[2]) <= 2
+
+    qtbot.waitUntil(collapsed)
+
+
+@pytest.mark.ui
+def test_tool_group_collapse_while_reading_near_bottom(ui_app, qtbot, compact_output_plugin):
+    from tests.ui.test_history_first_paint import _reset_to_empty_session
+
+    settings = compact_output_plugin.get_settings_cards()[0].widget_class()
+    qtbot.addWidget(settings)
+    settings._choices["focus-summary"].click()
+    mw = ui_app["chat_window"]
+    _reset_to_empty_session(mw)
+    previous = mw._append_assistant_message()
+    previous.start_streaming_anim()
+    previous.append_text("已经完成的上一条回复。\n\n" * 60, output_phase="final")
+    previous.finish_streaming()
+    card = mw._append_assistant_message()
+    card.start_streaming_anim()
+    for i in range(10):
+        card.append_tool_result(
+            tool_call_id=f"cmd-{i}", tool_name="shell", arguments={"command": "pwd"}, result="ok", success=True
+        )
+    card.append_text("工作目录已确认。", output_phase="final")
+    card.finish_streaming()
+    qtbot.waitUntil(lambda: bool(card.viewer and card.viewer._is_js_ready))
+    viewer = card.viewer
+    js = viewer._run_js_sync
+    area = mw.chat_scroll_area
+    bar = area.verticalScrollBar()
+    qtbot.waitUntil(lambda: bool(js("!!document.querySelector('.dfx-group-body [data-tool-call-id=cmd-9]')")))
+    qtbot.waitUntil(
+        lambda: (
+            bar.maximum() > 500
+            and viewer.height() == js("document.body.scrollHeight") + 2
+            and card.height() == card.sizeHint().height()
+        )
+    )
+    closed_height = viewer.height()
+    card_closed = card.height()
+    bar.setValue(bar.maximum())
+    group_header = QPoint(60, 16)
+    qtbot.mouseClick(viewer, Qt.LeftButton, pos=group_header)
+    qtbot.waitUntil(
+        lambda: bool(
+            js(
+                "document.querySelector('.dfx-group-button').getAttribute('aria-expanded') === 'true' && !foldFrames.size"
+            )
+        )
+    )
+    qtbot.waitUntil(
+        lambda: viewer.height() > closed_height + 200 and viewer.height() == js("document.body.scrollHeight") + 2
+    )
+    card._update_height(viewer.height())
+    assert card._height_cache[card._last_synced_width] == viewer.height()
+    mw._mark_user_scroll_input()
+    bar.setValue(bar.maximum() - 80)
+    assert not mw._should_follow_bottom()
+    # 历史卡稍后落高时，阅读位置保护会提高聊天容器的 minimumHeight。
+    mw._hold_viewport_on_shrink(150, bar.value())
+    assert mw.chat_container.minimumHeight() > 0
+    assert area.viewport().rect().contains(viewer.mapTo(area.viewport(), group_header))
+    qtbot.mouseClick(viewer, Qt.LeftButton, pos=group_header)
+
+    def closed():
+        assert viewer.height() == closed_height and card.height() == card_closed
+        container = mw.chat_container
+        assert container.height() <= max(container.sizeHint().height(), area.viewport().height()) + 2, (
+            container.minimumHeight(),
+            container.sizeHint().height(),
+            container.height(),
+            bar.value(),
+            bar.maximum(),
+        )
+
+    qtbot.waitUntil(closed)
+    assert js("document.querySelector('.dfx-group-body').offsetHeight === 0")
+    card.set_resize_preview_mode(True)
+    card.set_resize_preview_mode(False)
+    assert viewer.height() == closed_height
+
+
+@pytest.mark.ui
+def test_stream_shrinks_while_servo_repeats_the_same_measurement(ui_app, qtbot, monkeypatch):
+    from app.plugins.contracts import message_layout
+    from tests.ui.test_history_first_paint import _reset_to_empty_session
+
+    monkeypatch.setattr(message_layout, "selected_mode", lambda: message_layout.ORIGINAL)
+    mw = ui_app["chat_window"]
+    _reset_to_empty_session(mw)
+    card = mw._append_assistant_message()
+    card.start_streaming_anim()
+    card.append_text("保留的正文。", output_phase="final")
+    viewer = card.viewer
+    js = viewer._run_js_sync
+    qtbot.waitUntil(lambda: bool(viewer._is_js_ready and js("document.body.textContent.includes('保留的正文')")))
+    js("""
+        window.panel = document.createElement('div');
+        panel.style.height = '800px';
+        document.querySelector('#content-placeholder').appendChild(panel);
+    """)
+    qtbot.waitUntil(
+        lambda: viewer.height() >= 800 and card.height() > viewer.height() and card.height() == card.sizeHint().height()
+    )
+    overhead = card.height() - viewer.height()
+    try:
+        js("panel.style.height = '350px'; window.repeatHeight = setInterval(reportHeight, 90)")
+
+        def converged():
+            assert viewer.height() < 600
+            assert abs(viewer.height() - (viewer._document_height + 2)) <= 2
+            assert abs(card.height() - overhead - viewer.height()) <= 2
+
+        qtbot.waitUntil(converged, timeout=2500)
+        assert abs(viewer.height() - int(js("document.body.scrollHeight")) - 2) <= 2
+    finally:
+        js("clearInterval(window.repeatHeight)")
+        card.finish_streaming()
+
+
+@pytest.mark.ui
+def test_latest_servo_height_wins_before_qt_batch_flush(ui_app, qtbot):
+    from tests.ui.test_history_first_paint import _reset_to_empty_session
+
+    mw = ui_app["chat_window"]
+    _reset_to_empty_session(mw)
+    card = mw._append_assistant_message()
+    card.append_text("稳定的正文。\n\n" * 12, output_phase="final")
+    viewer = card.viewer
+    js = viewer._run_js_sync
+    qtbot.waitUntil(lambda: bool(viewer._is_js_ready and js("document.body.textContent.includes('稳定的正文')")))
+    qtbot.waitUntil(
+        lambda: (
+            viewer.height() > 200 and card.height() > viewer.height()
+            and abs(viewer.height() - js("document.body.scrollHeight") - 2) <= 2
+            and card.height() == card.sizeHint().height()
+        )
+    )
+    document_height = viewer.height() - 2
+    initial = (viewer.height(), card.height())
+    batch = mw._height_batch
+    batch.begin()
+    try:
+        # Servo 在同一批 IPC 中交付两份测量。第二份抵达时 Qt 尚未写入第一份。
+        viewer._on_height_reported(document_height + 800)
+        viewer._on_height_reported(document_height)
+        batch.flush()
+        assert (viewer.height(), card.height()) == initial
+    finally:
+        batch.end()

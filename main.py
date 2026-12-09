@@ -86,14 +86,7 @@ except Exception:
 os.environ.setdefault("PYPINYIN_NO_DICT_COPY", "1")
 os.environ["PYTHONIOENCODING"] = "utf-8"
 
-# ========== 渲染配置 → 环境变量（QtWebEngine 首次初始化前一次性生效）==========
-# 原 main.py 硬编码的 QT_OPENGL / QT_ANGLE_PLATFORM / QTWEBENGINE_CHROMIUM_FLAGS
-# 已配置化：设置界面「渲染与性能」→ app.config [Render] 组，重启生效。
-# app/utils/render_env.py 在 Qt 加载前裸 JSON 读取该组并换算环境变量，档位语义、
-# 旧检测链（DRIFOX_SOFTWARE_RENDER / DRIFOX_ENABLE_WEBGL → ~/.drifox 标记文件）、
-# 外部环境变量优先（setdefault）与平台限定（macOS 强设 d3d11 黑屏）见其模块注释。
-# 返回值里还有两个「Qt 属性类」设置（AA_UseOpenGLES / AA_ShareOpenGLContexts）：
-# 它们不是环境变量，只能在 QApplication 创建前 setAttribute，故由 main() 取用。
+# Qt 桌面图形配置须在 QApplication 创建前读取。
 from app.utils.render_env import apply_render_env, default_config_path
 
 RENDER_SETTINGS = apply_render_env(default_config_path())
@@ -232,54 +225,6 @@ if os.name == "nt":
         pass  # 捕获器失败绝不阻塞启动
 
 
-def _maybe_create_webengine_preheat(app) -> None:
-    """[PERF L4] 首帧后缓拉 WebEngine 预热视图（与真实渲染互斥）。
-
-    原行为：_deferred_startup 启动期立即创建隐藏 QWebEngineView——Chromium
-    子进程拉起 + GPU 上下文 + 15-30MB 空白 renderer，启动内存峰值直接垫高
-    （-60~90MB 量级）且与首帧渲染争 CPU。
-    新行为：首窗 show 后 1.5s 才创建。互斥规则：
-    - 真实渲染（欢迎卡/首条消息）先发生：任意 QWebEngineView 实例已存在 →
-      Chromium 基础设施已就绪，预热目的已达成 → 跳过创建
-    - 预热先创建：真实渲染复用同一 Chromium 基础设施（browser process 级
-      共享），两者互不冲突
-    保底语义不变：空闲时仍预热，消除首次 WebEngine 卡顿的目的保留。5s 后仍
-    销毁空白 renderer（无保留价值），释放时机从创建时刻顺延。
-    """
-    try:
-        from loguru import logger
-
-        from PyQt5.QtCore import QTimer
-        from PyQt5.QtWebEngineWidgets import QWebEngineView
-        from PyQt5.QtWidgets import QApplication
-
-        # 互斥检测：真实渲染已发生（任意 WebEngineView 实例在册）→ 跳过
-        if any(isinstance(w, QWebEngineView) for w in QApplication.allWidgets()):
-            logger.info("[DeferredStartup] 检测到真实 WebEngine 视图已存在，预热跳过（互斥）")
-            return
-
-        _preheat_view = QWebEngineView()
-        _preheat_view.setHtml("<html><body></body></html>")
-        _preheat_view.hide()
-        # 保持引用，防止 GC 回收导致进程退出
-        app._preheat_webengine = _preheat_view
-
-        # [MEM] 预热完成后销毁视图本身：Chromium 基础设施（browser process /
-        # profile）此时已初始化完毕且随 app 级 profile 常驻，空白 renderer
-        # 约占 15-30MB 无保留价值。延时 5s（自创建时刻起）。
-        def _release_preheat():
-            try:
-                _preheat_view.deleteLater()
-                app._preheat_webengine = None
-            except Exception:
-                pass
-
-        QTimer.singleShot(5000, _release_preheat)
-        logger.debug("[DeferredStartup] WebEngine 预热视图已创建（首帧后 1.5s 缓拉，5s 后释放）")
-    except Exception:
-        logger.exception("[DeferredStartup] WebEngine 预热失败（非致命）")
-
-
 def main():
     """启动 LLM Chatter"""
 
@@ -354,28 +299,11 @@ def main():
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
-    # OpenGL 走 ANGLE(D3D11)：绕开 Intel OpenGL ICD 缺陷路径（见文件顶部说明）。
-    # 必须在 QApplication 与 WebEngine 导入之前设置。
-    # 由 RenderBackend 推导（见 render_env.compute_settings）：hardware / software
-    # 走 ANGLE 才需要；software_gl 是 Mesa llvmpipe 桌面 GL 兜底档，强制 ES 反而
-    # 与「最慢最稳」的初衷冲突 —— 故该档位下不设这个属性。
+    # Qt 窗口的 OpenGL 属性在 QApplication 构造前生效。
     if RENDER_SETTINGS.get("use_open_gles", True):
         QApplication.setAttribute(Qt.AA_UseOpenGLES)
-    # [MEM] 共享 GL 上下文：默认每个 QWebEngineView 会创建自己的 OpenGL 上下文，
-    # 并发对话下 40+ 张消息卡 = 40+ 个独立上下文，每个都要独立的命令缓冲与合成
-    # 表面后备存储。开启后所有 view 复用同一上下文，per-view 常驻开销下降
-    # （实测 12 个 view 总增量 250MB → 218MB，约 -12.7%）。
-    # 必须在 QApplication 创建之前设置（benchmarks/README.md 同样要求此项）。
-    # [Render] ShareGLContexts 可关：多卡共用上下文被怀疑与卡片/图表闪烁相关，
-    # 出问题时关掉即可验证是否由它引起。
     if RENDER_SETTINGS.get("share_gl_contexts", True):
         QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
-
-    # ========== 导入可能触发 WebEngine 的模块（在 QApplication 创建之前）==========
-    # 必须在 QApplication 创建之前导入所有 QWebEngine 类，
-    # 否则后续模块（如 message_card.py）中延迟导入会导致：
-    #   ImportError: QtWebEngineWidgets must be imported before a QCoreApplication instance is created
-    from PyQt5.QtWebEngineWidgets import QWebEngineView, QWebEnginePage, QWebEngineSettings  # noqa: F401
 
     # 创建应用 — 尽早创建 QApplication，让 Qt 事件循环尽快就绪
     app = QApplication(sys.argv)
@@ -474,6 +402,11 @@ def main():
     from app.utils.click_focus_guard import install_guard as _install_click_focus_guard
 
     _install_click_focus_guard(app)
+    # ⌨️ macOS 原生文本编辑键：Qt5 没有「删到行首/行尾」，QTextEdit/QPlainTextEdit
+    # 对 ⌘⌫ 静默忽略、QLineEdit 只删一个词，输入框里只能逐字退格。应用级过滤器
+    # 补齐 ⌘⌫/⌘⌦/⌃K/⌥⌦（按视觉行，软换行一致）。详见 app/utils/mac_text_keys.py。
+    from app.utils.mac_text_keys import install_guard as _install_mac_text_keys
+    _install_mac_text_keys(app)
     # 🪟 MaskDialog 关闭兜底：qfluentwidgets 的 done() 把真正的关闭推迟到淡出
     # 动画 finished；effect 被替换或 done 被重入打断时该信号永不发射，QDialog.done
     # 不执行 → exec_ 不返回、窗口保持模态，表现为「按钮点不动、遮罩也点不掉」。
@@ -608,25 +541,11 @@ def main():
             logger.exception("[DeferredStartup] 启动备份清理线程失败")
         _mark("backup_limit_cleanup(dispatch)")
 
-        # 初始化共享 WebEngine Profile（轻量，不启动 Chromium 进程）
-        # [PERF] 从主线程关键路径移到这里，首帧不再阻塞
-        try:
-            from app.core.infra.webengine_profile import init_shared_web_profile
+        from app.core.infra.rss_sampler import rss_sampler
+        from app.core.infra.telemetry.perf_jsonl import env_flag
 
-            init_shared_web_profile(parent=app)
-        except Exception:
-            logger.exception("[DeferredStartup] init_shared_web_profile 失败")
-        _mark("init_shared_web_profile")
-
-        # 启动后台 RSS 采样器：把 psutil 进程表遍历从主线程搬走。
-        # 采样结果供 B4 强回收阈值判定使用（原为每 content chunk 同步采样，
-        # 单次 20-80ms，是流式卡顿主因之一）。
-        try:
-            from app.core.infra.rss_sampler import rss_sampler
-
-            rss_sampler.ensure_started()
-        except Exception:
-            logger.exception("[DeferredStartup] rss_sampler 启动失败（降级为同步采样）")
+        diagnostics = env_flag("DRIFOX_HANDLE_TRACE") or env_flag("DRIFOX_GOVERNOR_TRACE")
+        rss_sampler.ensure_started(interval_s=3 if diagnostics else 45)
 
         # 预热纯 Qt 块级渲染器（仅灰度开启时）。
         # [PERF] markdown_block_viewer 已从启动关键路径移除（延迟导入），
@@ -640,15 +559,6 @@ def main():
                 prewarm_markdown_block_viewer()
         except Exception:
             logger.exception("[DeferredStartup] prewarm_markdown_block_viewer 失败")
-
-        # [PERF L4] 预热 WebEngine Chromium 进程：原实现启动期即创建隐藏
-        # QWebEngineView（Chromium 子进程拉起 + GPU 上下文 + 15-30MB 空白
-        # renderer），启动内存峰值直接垫高且与首帧渲染争 CPU。改首窗 show 后
-        # 1.5s 缓拉；真实渲染（欢迎卡/首条消息）先行则跳过（互斥——预热目的
-        # 已达成），预热先创建时真实渲染复用同一 Chromium 基础设施，互不冲突。
-        # 保底语义不变：空闲时仍预热，消除首次 WebEngine 卡顿的目的保留。
-        QTimer.singleShot(1500, lambda: _maybe_create_webengine_preheat(app))
-        _mark("webengine_preheat(deferred 1.5s)")
 
         # 后台同步 models.dev 最新模型元数据（不阻塞 UI）
         def _sync_models_dev():

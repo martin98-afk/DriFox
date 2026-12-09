@@ -11,10 +11,8 @@ import os
 import sys
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--no-sandbox --disable-gpu")
 
 # WebEngine 必须在 QApplication 创建前导入（共享 OpenGL 上下文要求）
-from PyQt5 import QtWebEngineWidgets  # noqa: E402,F401
 from PyQt5.QtCore import QEvent, QPoint, Qt
 from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget

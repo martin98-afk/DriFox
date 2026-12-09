@@ -1,5 +1,48 @@
-## [v0.7.11] - 2026-12-07
-自 v0.7.10 以来的变更 | 提交数：7 · 文件变更：27 · +2213/-85 | 贡献者：martin98-afk
+## [v0.8.0-beta] - 2026-12-09 (重新发布 #2)
+
+- 聊天、图表和插件网页使用 Servo 0.8。长消息按正文高度布局，按可视区域绘制，流式输出时随窗口宽度调整。
+- 工作台浏览器对 B 站视频页调用系统视频控件。Windows 使用 WebView2，macOS 使用 WKWebView，Linux 使用 WebKitGTK 4.1，需要 X11 或 XWayland 和系统媒体解码器。
+- 插件生成的本地 HTML 支持 Qt WebChannel。文件设计器可在文档中拾取元素和添加标注。
+- Mermaid 在首次绘图时检测原生 JavaScript API，具备这些能力的引擎跳过 Chromium 83 的兼容脚本。
+- 欢迎页的历史、面板和会话信息图标使用当前主题配色。帧数据从管道进入 Qt 图像时减少一次整帧复制。
+
+自 v0.8.0-beta 首发以来的变更 | 提交数：27 · 文件变更：264 · +11630/-8199 | 贡献者：dingma, martin98-afk
+
+### ✨ 新功能 (New Features)
+- **工作台浏览器起始页** (`plugins/browser/ui/start_page.py` · `plugins/browser/ui/browser_window.py`): 新增搜索框、常用站点与最近访问三块。Servo 宿主对非 remote 视图只放行「文档自身 URL」的导航，页内 `<a href>`、`location.assign`、`element.click` 触发的跨页跳转一律被拒，因此所有跳转经 WebChannel 回调 Python 由卡片 `setUrl` 完成；数据用 `runJavaScript` 注入而非重建文档，避免清空用户已输入的搜索词。
+- **macOS 原生文本编辑键** (`app/utils/mac_text_keys.py`): 应用级事件过滤器补齐 NSTextView 语义：⌘⌫ 删到视觉行首、⌘⌦ 删到行尾、⌃K 删到行尾、⌥⌦ 删下个词。有选区时任何删除键只删选区；行边界按 layout fragment 的视觉行而非段落。覆盖 qfluentwidgets 与插件内的 QLineEdit/QTextEdit/QPlainTextEdit 子类，其余按键与平台不拦截。
+- **散点图渲染** (`app/resources/web/scatter.html` · `app/widgets/scatter_plot.py`): 新增 scatter 图表通道，接入 fence 扩展与高度上限约束，补 `test_scatter_draft`、`test_webview_height_cap` 回归。
+- **Servo 触控板手势** (`app/widgets/servo_view.py`): macOS 捏合走 `ZoomNativeGesture`（有 `controlWheel` 接收方则转发，否则直接 `setPageZoom`），并拦截 TouchPad 类型的 QTouchEvent，避免原生捏合与原始触控坐标叠加成双倍缩放。
+
+### 🐛 问题修复 (Bug Fixes)
+- **Servo 长卡片不可见区域卡死** (`app/widgets/servo_view.py`): 原实现等 Qt `paintEvent` 才发 `presented` 释放共享缓冲，父控件裁剪会挡住不可见区域的更新，进而卡住整个 Servo 页面。改为像素复制完成即 `_send("presented")`，并移除 `_frame_pending` 状态。
+- **macOS 原生视频子窗口拦截弹层点击** (`plugins/browser/ui/native_player.py`): Cocoa 的窗口遮罩不能阻止 WKWebView 接收被遮住区域的点击。弹层与视频重叠期间收起子窗口，关闭后恢复同一播放页面；错误态下保持子窗口可见。
+- **等待工具时进度动画停摆** (`app/widgets/markdown_block_viewer.py` · `app/widgets/message_card.py`): `reconcile` 新增 `waiting_for_tools`，正文流式结束但工具尚未归位时进度行保持 active，不再提前收起动画。
+- **子代理失败终态补投打断用户** (`plugins/system-subagent/manager.py`): 引擎空闲时不再为 `error`/`cancelled`/`stalled`/`interrupted` 开新轮，只标记已读；接管历史时按会话最后活动时间判断，用户已继续对话的任务不补发。同时迁移收件箱 schema 补 `created_at`。
+- **系统清理卡片窄宽度挤压** (`plugins/system-cleaner/ui/cards.py` · `plugins/system-cleaner/ui/cleaner.py`): 内存列与状态区改 QGridLayout + `_ElidedLabel`，300px 停靠宽度下按钮不再被推出右缘；状态文字在 <270px 时让位（spinner 与行内「扫描中…」仍在）。
+- **工具块点击目标错位** (`app/widgets/render_helpers.py`): 插件声明的 `preview_target` 从标题移到右侧预览文字。标题讲「做了什么」，预览才是操作对象的实体。
+- **打包浏览器校验的 darwin 回调** (`tools/check_packaged_webview.py`): darwin 在首次导航回调前提交 JS，验证桥接层保留首次求值的回调；其他平台仍延迟 300ms。
+- **发布流水线 checksum 与 tag 解析** (`.github/workflows/release.yml`): SHA256SUMS 用 `utf8NoBOM` + 显式换行写入（Linux 侧 `sha256sum -c` 不再因 CRLF/BOM 失败），正文提取改用 `RELEASE_TAG`，`workflow_dispatch` 手动触发时能取到入参 tag。
+
+### 🎨 样式改进 (Style)
+- **工具块扫光动画** (`app/widgets/card_viewers.py` · `app/widgets/card_render_core.py`): pulse 改为 sweep 扫光，新增入场效果与计数时间线：计数首次出现才定起点，节点重建或新数字到达沿用同一时钟；`_SKELETON_CACHE_VERSION` 150。
+
+### ♻️ 代码重构 (Refactoring)
+- **ServoProcess 生命周期** (`app/widgets/servo_view.py` · `app/main_widget.py` · `app/widgets/card_render_core.py`): WeakSet 改普通 set 管理实例，应用退出时显式清理存活宿主，补配额与回收测试。
+- **工具渲染与动画逻辑** (`app/widgets/card_viewers.py` · `app/widgets/render_helpers.py`): 折叠块懒注入、计数分项与动画时钟统一，散点与工具条共用同一套渲染路径。
+- **探针清理** (`tools/` · `tmp/`): 删除已废弃的 webengine/webmatrix 内存探针与 tmp probe 脚本，保留 `diag_servo_memory`/`mem_snapshot`。
+
+### 📚 文档 (Documentation)
+- **Servo 可视化能力参考** (`plugins/system-skills/skills/visualization/references/servo-visual-capabilities.md`): 新增 162 行，说明 Servo 下 canvas/SVG/WebGL 的可用边界与降级路径，SKILL.md 与 `html-widget.md`/`svg-guide.md`/`templates.md` 同步挂载。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #2 追加
+- **Servo bindgen 的 LLVM 版本不匹配** (`.github/workflows/release.yml`): Windows 构建安装 LLVM 22.1.8，满足 MSVC 14.52 标准库对 libclang 22 及以上的要求；Linux 改用 `clang-21` 与 `libclang-21-dev`，并经 `CLANG_PATH`/`LIBCLANG_PATH` 让 bindgen 用同一套 clang 与 libclang 解析头文件。
+
+### 📚 文档 (Documentation) · 重新发布 #2 追加
+- **Servo 构建环境说明** (`docs/plugins/ui-workspace.md`): 补充构建机装有多套 LLVM 时 `CLANG_PATH`/`LIBCLANG_PATH` 的指向要求，以及各平台发布任务使用的 LLVM 版本。
+
+## [v0.7.11] - 2026-12-08 (重新发布 #4)
+自 v0.7.10 以来的变更 | 提交数：13 · 文件变更：59 · +3946/-657 | 贡献者：dingma, martin98-afk
 ### ✨ 新功能 (New Features)
 - **侧栏与页签徽标** (`app/plugins/contracts/ui_slots.py` · `app/widgets/tab_panel.py` · `app/widgets/custom_title_bar.py` · `app/utils/design_tokens.py`): 插件可在注册 metadata 写 `sidebar_badge` 在侧栏行与标题栏页签行尾显示胶囊，取值支持纯数字/文本，或 `{text, tooltip, tone, dot, color, bg}` 对象；`tone` 五档预设色、`dot=True` 只画圆点、`color`/`bg` 逐条覆盖。宿主按纯文本状态刷新，不重建控件。插件市场待更新计数由标题拼 `(N)` 改为胶囊，标题固定。
 - **页签悬停信息卡** (`app/widgets/tab_hover_card.py`): 侧栏页签悬停弹出专用卡片，展示会话标题、项目、运行状态、Git 分支与工作树；顶层 owned 窗口，不占客户区、不抢焦点、可压住对话区 WebEngine。
@@ -10,6 +53,27 @@
 ### 📚 文档 (Documentation)
 - **工作台页贴边吃掉外框描边** (`plugins/system-skills/skills/ui-plugin-creator/`): 新增 §40 坑位（症状/原因/修法/验证），`checklist.md` 与 `templates-workbench.md` 同步要求页面根布局 `setContentsMargins(1, 0, 1, 1)`。
 - **插件元数据与 UI 扩展点文档** (`plugins/system-skills/skills/plugin-creator/references/`): `metadata-keys.md`、`ui.md` 补充 `sidebar_badge` 键与用法。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #2 追加
+- **排队消息卡二次编辑回填旧文本** (`app/widgets/cards/floating/queue_message_card.py`): 编辑按钮在构建时把当时文本闭包进 lambda，行控件按 `msg_id` 复用后再次编辑会回填首次入队内容；改为点击时从行属性取 `msg_id`、从标签 `tooltip`/`text` 取当前文本，`_begin_edit` 签名收敛为 `(row)`，附 `test_queue_message_card_incremental.py` 回归。
+- **页签悬停卡过早弹出干扰切页** (`app/widgets/tab_panel.py`): 悬停延迟 400ms → 800ms，鼠标划过侧栏不再误弹；与标题栏 hover 滚动（250ms 起滚）错开，滚动先撤、卡片后到。
+- **悬停卡字号被 pt 解释放大 40%** (`app/widgets/tab_hover_card.py`): `get_unified_font(size)` 内部按 pt 解释，本卡为纯 `QPainter` 自绘无 QSS 覆盖，14pt 行高 29px 远超侧栏行标题 19px；新增 `_card_font` 走 `setPixelSize(scale_font_size(size))`，与 `square_avatar`/`tab_panel` 头像同一写法。
+
+### 📚 文档 (Documentation) · 重新发布 #2 追加
+- **混合 Web UI 开发参考** (`plugins/system-skills/skills/plugin-creator/references/hybrid-web-ui.md`): 新增 513 行参考，覆盖 QWebEngine 承载的插件界面开发路径；`plugin-creator` 与 `ui-plugin-creator` 的 `SKILL.md` 同步挂载入口，`evals/trigger-eval.json` 补触发样例。
+
+### ✨ 新功能 (New Features) · 重新发布 #3 追加
+- **会话停止与预处理健壮性** (`app/core/conversation/executor.py` · `app/core/engines/ui/engine.py`): 停止线程通过 `_executor_finalizing` 标记独占 worker，取消操作在调用线程领取待收尾 worker，避免后台任务误取下一轮 worker 清空消息；worker 收尾加 `_executor_cleaned` 幂等守卫防重复清理。UIEngine 新增 30s 预处理看门狗与请求失效令牌，忙态发送、延迟发送、停止后消息归属与新会话保存均有回归覆盖。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #3 追加
+- **内存治理与批量卸载保护** (`app/core/infra/memory_governor.py` · `app/main_widget.py` · `app/widgets/message_card.py`): 软卸载统一走 `_batch_must_stay_loaded` 判据，把正在接收回调的卡片、欢迎卡与缺少重建数据的临时槽位整批保留，卸完以实际 `_batch_cards` 为空计数，避免计数不回落；卸载距离改用视口区间预算。消息卡异常塌缩判定改用钉住高度作参照，布局高度钉住期间禁用结束态高度动画，防重建 40px 起步高被误判塌缩或滚动区瞬移。
+
+### ✨ 新功能 (New Features) · 重新发布 #4 追加
+- **上下文溢出自动裁剪重试** (`app/core/workers/chat_worker.py`): 新增 provider 上下文超限错误识别（覆盖 `prompt is too long` / `context length` / token 数超限等标记及数字比较模式），命中后保留系统提示与最新消息裁剪消息列表重试一次，避免整段对话直接失败；错误独立归类为「[上下文超限]」，不再与「工具参数」过长混淆。附 `test_prompt_token_overflow_reports_context_limit` 回归。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #4 追加
+- **图片附件缩略图丢失与序号错位** (`app/widgets/card_viewers.py` · `app/widgets/message_card.py` · `app/main_widget.py` · `app/core/workers/chat_worker.py`): 插话绕过 PreSendWorker 时在注入前补回 `_image_attachments` 持久化字段，否则历史/动态重建不建缩略图条、图片直接消失；兜底来源把内联 data URI 与 `image_ref` 落盘副本合成单序列，消除两套序列各自计数造成的错位；修复前落库但无标记的历史消息按 content 图片块顺序出图，并对 `image_ref` 路径做转义防护；缩略图来源不可用时正文保留图片占位符，避免附件静默消失。路径失效仍按序取兜底，注入块天然不进预览。附 `test_plan_skips_empty_path_without_shifting_fallback`、`test_plan_without_attachment_paths_uses_persisted_image_ref`、`test_plan_rejects_persisted_image_ref_path_escape` 回归。
+
 ## [v0.7.10] - 2026-12-06 (重新发布 #2)
 
 自 v0.7.9 以来的变更 | 提交数：21 · 文件变更：116 · +5057/-1138 | 贡献者：dingma, drifox-bot

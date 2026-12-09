@@ -26,6 +26,7 @@ from PyQt5.QtCore import QRect
 
 # 注意：不得在此插入 "app" 到 sys.path（见 test_main_widget_scroll_anchor.py 注释）
 
+from app.widgets.servo_view import ServoView
 from app.main_widget import OpenAIChatToolWindow  # noqa: E402
 
 _SRC_PATH = "app/main_widget.py"
@@ -80,6 +81,7 @@ def _make_window(**overrides):
 
 def _card(lazy_rendered: bool = True, idx: int = 0):
     card = MagicMock()
+    card.viewer = MagicMock(spec=ServoView)
     card._lazy_rendered = lazy_rendered
     card._message_index = idx
     card._is_welcome = False
@@ -116,6 +118,7 @@ def test_recycle_path_render_is_counted_toward_quota(monkeypatch):
         def __init__(self, idx):
             self._message_index = idx
             self._lazy_rendered = False  # 未渲染（漏记态）
+            self.viewer = MagicMock(spec=ServoView)
             self.render_calls = 0
 
         def ensure_rendered(self):
@@ -178,7 +181,7 @@ def test_recount_helper_uses_batch_cards_and_lazy_flag():
     text = _src()
     start = text.index("def _recount_rendered_cards(")
     body = text[start : text.index("def _recycle_lru_batches(", start)]
-    assert 'getattr(card, "_lazy_rendered", False)' in body
+    assert "_rendered_web_pages(card)" in body
     assert "self._sync_global_rendered_pages(actual)" in body
 
     win = _make_window()
@@ -190,6 +193,24 @@ def test_recount_helper_uses_batch_cards_and_lazy_flag():
 
 # ─── 缺陷 2：保留范围必须基于真实视口 ─────────────────────────
 
+
+
+def test_quota_counts_direct_and_embedded_web_views(qtbot):
+    from types import SimpleNamespace
+    from PyQt5.QtWidgets import QWidget
+
+    native = QWidget()
+    plugin = QWidget()
+    direct = ServoView()
+    for widget in (native, plugin, direct):
+        qtbot.addWidget(widget)
+    embedded = [ServoView(plugin), ServoView(plugin)]
+    plugin_mode = SimpleNamespace(view_factory=QWidget)
+    cards = [SimpleNamespace(_lazy_rendered=True, viewer=viewer) for viewer in (None, native, direct)]
+    cards.append(SimpleNamespace(_lazy_rendered=True, viewer=plugin, _output_mode=plugin_mode))
+    win = _make_window(_batch_cards=[cards])
+    win._recount_rendered_cards()
+    assert win._rendered_card_count == 1 + len(embedded)
 
 
 def test_stale_zero_count_recovers_before_quota_check():
@@ -491,7 +512,7 @@ def test_unload_batch_counts_before_detach_pooled_success(monkeypatch):
             self._lazy_rendered = True
             self._renderer_pid = 0
             self._height = 300
-            self.viewer = None
+            self.viewer = MagicMock(spec=ServoView)
 
         def height(self):
             return self._height
@@ -561,7 +582,7 @@ def test_above_batches_decrement_on_recycle(monkeypatch):
             self._lazy_rendered = True
             self._is_welcome = False
             self._height = 100
-            self.viewer = None
+            self.viewer = MagicMock(spec=ServoView)
 
         def height(self):
             return self._height
@@ -585,7 +606,7 @@ def test_above_batches_decrement_on_recycle(monkeypatch):
         _incremental_visible_batch_count=1,
         _virtual_scroll_buffer=1,
         _resolve_viewport_range=lambda: (8, 9),
-        _message_batch=[None] * 10,
+        _message_batch=[[{"role": "assistant", "content": "历史消息"}]] * 10,
         _current_assistant_card=None,
         _batch_is_protected=lambda idx, vp: False,
         _batch_distance=lambda idx, vp: 10 + idx,
@@ -632,7 +653,7 @@ def test_restore_step_counts_new_cards(monkeypatch):
             self._lazy_rendered = True
             self._is_welcome = False
             self._height = 100
-            self.viewer = None
+            self.viewer = MagicMock(spec=ServoView)
 
         def height(self):
             return self._height
@@ -657,7 +678,7 @@ def test_restore_step_counts_new_cards(monkeypatch):
         _incremental_visible_batch_count=0,
         _virtual_scroll_buffer=0,
         _resolve_viewport_range=lambda: (3, 3),
-        _message_batch=[None, None, None, [{"role": "assistant", "content": "重建批次的消息"}]],
+        _message_batch=[[{"role": "assistant", "content": str(i)}] for i in range(4)],
         _current_assistant_card=None,
         _last_visible_card_ids=set(),
         _virtual_buffer_batches=lambda: 2,

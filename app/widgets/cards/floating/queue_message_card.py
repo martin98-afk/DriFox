@@ -369,7 +369,7 @@ class QueueMessageCard(QWidget):
         edit_btn.setFixedSize(self.BTN_SIZE, self.BTN_SIZE)
         edit_btn.setIconSize(QSize(15, 15))
         edit_btn.setToolTip("编辑消息")
-        edit_btn.clicked.connect(lambda _=False, r=row, mid=msg_id, t=raw_text: self._begin_edit(r, mid, t))
+        edit_btn.clicked.connect(lambda _=False, r=row: self._begin_edit(r))
         layout.addWidget(edit_btn)
 
         # 删除：移出队列
@@ -385,14 +385,20 @@ class QueueMessageCard(QWidget):
     # 行内编辑
     # ───────────────────────────────────────────────────────────
 
-    def _begin_edit(self, row: QWidget, msg_id: str, current_text: str):
-        """把该行文本切换为行内编辑器（回车/失焦保存，Esc 取消）"""
+    def _begin_edit(self, row: QWidget):
+        """把该行文本切换为行内编辑器（回车/失焦保存，Esc 取消）
+
+        文本与 msg_id 从行当前状态读取：行控件在 set_entries 中按 msg_id 复用，
+        构建时捕获的文本会停留在首次入队内容（编辑保存后再次编辑回填旧文本）。
+        """
         if self._editor is not None:
             return
         layout = row.layout()
         label = row.findChild(QLabel, "queueRowText")
         if layout is None or label is None:
             return
+        msg_id = str(row.property("msg_id") or "")
+        current_text = label.toolTip() or label.text()
         editor = QLineEdit(current_text, row)
         editor.returnPressed.connect(lambda: self._commit_edit(editor))
         editor.installEventFilter(self)

@@ -19,6 +19,7 @@ import pytest
 from PyQt5.QtWidgets import QApplication
 
 import app.main_widget as mw_mod
+from app.widgets.servo_view import ServoView
 from app.main_widget import OpenAIChatToolWindow
 
 
@@ -28,6 +29,7 @@ def _ensure_qapp():
 
 def _card(lazy_rendered=True):
     c = MagicMock()
+    c.viewer = MagicMock(spec=ServoView)
     c._lazy_rendered = lazy_rendered
     c.ensure_rendered = MagicMock()
     return c

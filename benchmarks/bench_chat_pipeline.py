@@ -35,15 +35,12 @@ def run(rounds: int, chunks: int, render: bool = True) -> dict:
     from PyQt5.QtWidgets import QApplication
 
     # WebEngine 约束：必须在 QApplication 创建前导入（bench_startup 同款）
-    import PyQt5.QtWebEngineWidgets  # noqa: F401
 
     QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
     app = QApplication(sys.argv)
 
     # CodeWebViewer 依赖共享 WebEngine Profile（同 main.py DeferredStartup）
-    from app.core.infra.webengine_profile import init_shared_web_profile
 
-    init_shared_web_profile(parent=app)
 
     from app.core.conversation.backend import ChatBackend
     from app.core.conversation.message_content import messages_to_api

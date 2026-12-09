@@ -760,7 +760,9 @@ class AnthropicMessagesTransport:
                     headers=headers,
                     json=body,
                     stream=True,
-                    timeout=(30, 600),
+                    # 等响应头阶段与 worker 首字空闲阈值（180s）同源：
+                    # 600s 会让卡死的请求把重试计数钉在上一 attempt。
+                    timeout=(30, 180),
                 )
                 break
             except Exception as exc:
@@ -801,7 +803,7 @@ class AnthropicMessagesTransport:
                         headers=headers,
                         json=body,
                         stream=True,
-                        timeout=(30, 600),
+                        timeout=(30, 180),
                     )
                 except Exception as exc:
                     raise RuntimeError(

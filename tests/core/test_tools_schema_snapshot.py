@@ -139,38 +139,14 @@ def test_presend_worker_uses_tools_provider():
 
     from app.core.engines.ui.engine import _PreSendWorker
 
-    worker = _PreSendWorker.__new__(_PreSendWorker)
-    # QThread 桩：__new__ 跳过 __init__，wrapper 未初始化时 isInterruptionRequested 会抛
-    worker.isInterruptionRequested = lambda: False
-    worker._hook_mgr = None
-    worker._session = MagicMock()
-    worker._session.session_id = "s1"
-    worker._session.messages = []
-    worker._user_text = "hi"
-    worker._content_to_store = "hi"
-    worker._user_prompt_ctx = None
-    worker._pre_user_ctx = None
-    worker._post_user_ctx = None
-    worker._llm_config = {}
-    worker._window_workdir = "."
-    worker._lock = threading.Lock()
-    worker._hook_event = None
-    worker._adapter = MagicMock()
-    worker._adapter.build_messages.return_value = []
-    worker._current_agent = "build"
-    worker._agent_manager = MagicMock()
-    worker._tool_executor = MagicMock()
-    worker._messages = []
-    worker._available_tools = []
-    worker._error = None
-    worker._ephemeral = False
-    worker._image_attachments = None
-    worker._input_attachments = None
-    worker._raw_input_text = None
-
+    session = MagicMock(session_id="s1")
     calls = []
-    worker._tools_provider = lambda sid: calls.append(sid) or [{"sentinel": True}]
-
+    worker = _PreSendWorker(
+        hook_mgr=None, session=session, user_text="hi", content_to_store="hi",
+        user_prompt_ctx=None, pre_user_ctx=None, post_user_ctx=None, llm_config={},
+        adapter=MagicMock(), current_agent="build", window_workdir=".", agent_manager=MagicMock(),
+        tool_executor=MagicMock(), tools_provider=lambda sid: calls.append(sid) or [{"sentinel": True}],
+    )
     worker.run()
 
     assert calls == ["s1"]

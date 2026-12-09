@@ -19,6 +19,10 @@
 - 单图一 SVG。
 - `<script>` 死代码；`<style>` 标签经 innerHTML 注入有效，可定义图内 class。
 - 不引用外部资源（无 sanitizer，但加载会失败）。
+- **SVG 滤镜（`feGaussianBlur`/`feTurbulence`/`feDisplacementMap`）不渲染**，computed filter 为 `none`。需要模糊/发光时用 CSS `filter` 作用在 HTML 元素上，或在 SVG 里叠半透明图形模拟。
+- **`getBBox()` 抛异常**，SVG 文字宽度一律用下方 CJK 公式手算。
+- **`clip-path: polygon()/path()` 不渲染**（CSS 与 SVG 属性均不可靠），SVG 裁剪用 `<clipPath>` 包 circle/ellipse/rect。
+- **SMIL `<animate>` 不可用**，SVG 动效一律 CSS `@keyframes`（见「CSS 动画」节）。
 
 ## CJK 字宽公式（核心差异，不遵守中文必溢出）
 
@@ -70,7 +74,7 @@ SVG 前放一段标准 style：
 </defs>
 ```
 
-`var()` 使箭头随主题变色；`stroke="context-stroke"` 在 Chromium 83 静默失效，禁用。
+箭头颜色用显式主题变量，便于聊天预览、放大查看和 PNG 导出使用同一填充色。
 
 ## 结构嵌套（结构图）
 
@@ -86,7 +90,9 @@ SVG 前放一段标准 style：
 
 `<script>` 死代码，SMIL 无法响应 reduced-motion，动效一律 CSS：动画写在图内 `<style>`，全部 keyframes 与 animation 包进 `@media (prefers-reduced-motion: no-preference)`。
 
-**origin 规则（最大坑）**：禁 `transform-box: fill-box`，Chromium 83 对 SVG 静默失效（元素不动或绕错心转）。origin 一律写 view-box 显式坐标，每个元素各自的 origin 用内联 style 覆盖：
+**能力边界**：SVG 内 CSS 动画实测可用（transform/opacity/keyframes）；`transform-box` 与 `getBBox` 不可用，旋转中心写显式坐标；SVG 滤镜不可用，发光用多层半透明图形叠。
+
+**旋转中心**：当前 Servo 宿主未识别 `transform-box: fill-box`。使用 viewBox 内的显式坐标，每个元素按需覆盖自己的 origin。
 
 ```html
 <path class="wing" style="transform-origin:264px 79px" d="..."/>

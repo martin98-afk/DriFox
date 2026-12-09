@@ -149,6 +149,9 @@ class ConversationExecutor:
         """
         logger.debug(f"[ConversationExecutor] _on_worker_finished called: worker={type(worker).__name__}, current_worker={type(self._current_worker).__name__ if self._current_worker else None}, is_match={worker is self._current_worker}")
         if worker is not self._current_worker:
+            if getattr(worker, "_executor_finalizing", False) is True:
+                # 停止线程拥有该 worker；必须先取中断快照，再清空消息。
+                return
             # 旧 worker 的 finished 信号上线时已不在 _current_worker（新 worker 已创建或
             # cancel_worker 已摘除）。线程已结束，仍需走统一收尾释放 QThread 对象
             # （T6-A：旧 worker 若不 deleteLater 同样残留）。
@@ -175,7 +178,7 @@ class ConversationExecutor:
         Args:
             worker: 待清理的 worker 实例。
         """
-        if worker is None:
+        if worker is None or getattr(worker, "_executor_cleaned", False) is True:
             return
         # 线程必须已退出才安全（避免与 worker 线程访问 _event_bus/消息等数据竞争）
         if worker.isRunning():
@@ -385,11 +388,18 @@ class ConversationExecutor:
         Returns:
             被中断的消息列表
         """
-        # 🛡️ 加锁保护，防止与 daemon 线程的 finalize_stop 并发
+        return self.finalize_stopped_worker(self.take_stopped_worker(), timeout_ms)
+
+    def take_stopped_worker(self):
+        """在取消操作的调用线程领取 worker，避免后台任务拿到下一轮的 worker。"""
         with self._stop_lock:
             worker = getattr(self, '_finalize_worker', None)
             self._finalize_worker = None
+            if worker is not None:
+                worker._executor_finalizing = True
+            return worker
 
+    def finalize_stopped_worker(self, worker, timeout_ms: Optional[int]) -> List[Dict]:
         interrupted: List[Dict] = []
         if not worker:
             return interrupted

@@ -34,7 +34,6 @@ import tracemalloc
 from typing import Any, Callable, Dict, List, Optional
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
 
 _PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 if _PROJECT_ROOT not in sys.path:
@@ -61,8 +60,7 @@ def _obj_counts() -> Dict[str, int]:
         "PyQt5.QtWidgets.QLabel",
         "PyQt5.QtWidgets.QLayout",
         "PyQt5.QtWidgets.QVBoxLayout",
-        "PyQt5.QtWebEngineWidgets.QWebEngineView",
-        "PyQt5.QtWebEngineWidgets.QWebEnginePage",
+        "app.widgets.servo_view.ServoView",
     )
     for obj in gc.get_objects():
         try:
@@ -427,7 +425,6 @@ SCENARIOS: Dict[str, Callable[[Any, int], List[Dict[str, Any]]]] = {
 
 def run(args: argparse.Namespace) -> int:
     from PyQt5.QtCore import Qt  # type: ignore
-    import PyQt5.QtWebEngineWidgets  # noqa: F401
     from PyQt5.QtWidgets import QApplication  # type: ignore
 
     app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])

@@ -4,6 +4,8 @@
 现已迁移到 SystemCardFrame 基类，获得统一头部布局和固定边框
 """
 
+import sys
+
 from loguru import logger
 from PyQt5.QtCore import QEvent, QObject, QPointF, QPropertyAnimation, QRectF, QPoint, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPen
@@ -24,7 +26,6 @@ from qfluentwidgets import (
     SearchLineEdit,
     OptionsSettingCard,
     PrimaryPushButton,
-    RangeSettingCard,
     ScrollArea,
     SettingCard,
     SwitchSettingCard,
@@ -66,7 +67,6 @@ from app.widgets.cards.settings.provider_setting_card import ProviderListSetting
 from app.widgets.cards.settings.secret_mode_card import SecretModeSettingCard
 from app.widgets.cards.settings.render_restart_card import RenderRestartCard
 from app.widgets.cards.settings.theme_mode_card import ThemeModeSettingCard
-from app.widgets.cards.settings.render_advanced_card import RenderAdvancedCard
 from app.widgets.cards.settings.update_proxy_card import UpdateProxyCard
 from app.widgets.cards.settings.workspaces_dir_card import WorkspacesDirCard
 from app.widgets.cards.settings.render_backend_card import RenderBackendCard
@@ -484,7 +484,7 @@ class LLMSettingsCard(SystemCardFrame):
         "mcp": "服务器",
         "lsp": "语言服务器 代码诊断",
         "appearance": "主题 深色 浅色 字体 字号 音乐 动效",
-        "render": "性能 内存 GPU WebGL 滚动 WebEngine",
+        "render": "Servo 网页内核 桌面图形 OpenGL",
         "common": "开机自启 单实例 通知 提示音 锁屏远程 消息身份 Enter 纯 Qt 默认项目目录 工作区",
         "security": "沙箱 黑名单 白名单 删除保护 备份",
         "update": "版本 检查更新 下载代理 Beta",
@@ -501,6 +501,10 @@ class LLMSettingsCard(SystemCardFrame):
     _plugin_cards_sig: tuple | None = None
     # 同上：__new__ 桩（测试 fixture）不走 __init__，读该实例属性需类级默认兜底
     _plugin_cards_built: bool = False
+    # 热重载事件在面板不可见时不能丢：热重载可能只改了插件设置卡实现或
+    # config_schema，清单签名不变，下次打开设置的非 force reload 会判定
+    # 「无变化」跳过重建。置脏后由 rebuild_plugin_cards 消费为强制重建。
+    _plugin_refresh_pending: bool = False
     # 懒构造分页 → 构造方法：首开不同步构建（~340ms 主体），见 _setup_content 注释
     _LAZY_PAGE_BUILDERS = {
         "common": "_build_common_page",
@@ -547,6 +551,8 @@ class LLMSettingsCard(SystemCardFrame):
         self._plugin_cards_sig = None
         # 插件设置分区是否已真正实例化（未实例化时只同步导航显隐，不构造 widget）
         self._plugin_cards_built = False
+        # 不可见期收到的热重载事件（见 _on_plugin_changed / rebuild_plugin_cards）
+        self._plugin_refresh_pending = False
         # 插件注册的独立设置大 tab：当前挂载清单与已实例化页面（懒构造，见
         # _sync_plugin_tabs / _build_plugin_tab_page）
         self._plugin_tab_infos: dict = {}
@@ -847,29 +853,11 @@ class LLMSettingsCard(SystemCardFrame):
         common_layout.addStretch(1)
 
     def _build_render_page(self):
-        """渲染与性能页：WebEngine 环境变量配置卡（全部重启生效）"""
+        """显示网页内核及 Qt 桌面图形配置。"""
         render_layout = self._page_layouts["render"]
-        # 换算逻辑见 app/utils/render_env.py；高级项（DisabledFeatures /
-        # ExtraChromiumFlags）不进 UI，走 app.config [Render] 组直达。
-
-        # 手动重启（首项）：本页全部配置项都是 QtWebEngine 启动时一次性读取的
-        # 环境变量，运行中改无效。卡片同时承担「待生效变更」提示，监控对象为
-        # 下面所有 Render 组 ConfigItem（含未进 UI 的两个高级项）。
-        # 当前生效参数：回显本次进程实际跑的那组值，用于核对「改了有没有生效」
-        # ── Render 组配置项清单（两张卡共用：重启卡的变更计数、回显卡的恢复默认）──
-        render_items = [
-            self.cfg.render_backend,
-            self.cfg.render_webgl,
-            self.cfg.render_renderer_process_limit,
-            self.cfg.render_js_heap_mb,
-            self.cfg.render_low_end_device_mode,
-            self.cfg.render_smooth_scrolling,
-            self.cfg.render_canvas_aa,
-            self.cfg.render_disable_background_throttling,
-            self.cfg.render_share_gl_contexts,
-            self.cfg.render_disabled_features,
-            self.cfg.render_extra_flags,
-        ]
+        render_items = [self.cfg.render_share_gl_contexts]
+        if sys.platform == "win32":
+            render_items.append(self.cfg.render_backend)
 
         self.renderRestartCard = RenderRestartCard(
             render_items=render_items,
@@ -883,113 +871,23 @@ class LLMSettingsCard(SystemCardFrame):
         )
         render_layout.addWidget(self.renderStatusCard)
 
-        # 渲染后端：Qt/Chromium 图形栈档位（说明随所选档位变化，见 render_backend_card）
-        self.renderBackendCard = RenderBackendCard(
-            self.cfg.render_backend,
-            # ⚠️ 顺序必须与 render_backend 的 OptionsValidator 逐一对应
-            texts=[
-                "软件 (WARP)",
-                "硬件 (D3D11)",
-                "软件 GL (最稳)",
-                "Vulkan (排障)",
-                "D3D9 (老机器)",
-                "SwiftShader (双保险)",
-            ],
-            parent=self,
-        )
-        render_layout.addWidget(self.renderBackendCard)
+        if sys.platform == "win32":
+            self.renderBackendCard = RenderBackendCard(
+                self.cfg.render_backend,
+                texts=["自动", "软件 (WARP)", "硬件 (D3D11)", "软件 OpenGL", "Vulkan", "D3D9"],
+                parent=self,
+            )
+            render_layout.addWidget(self.renderBackendCard)
 
-        # WebGL 按需解禁（3D 图形需要）
-        self.renderWebglCard = OptionsSettingCard(
-            self.cfg.render_webgl,
-            AppIcon.GLOBE,
-            "WebGL / 3D 图形",
-            "关闭可省 GPU 进程内存",
-            texts=["自动", "开", "关"],
-            parent=self,
-        )
-        render_layout.addWidget(self.renderWebglCard)
-
-        # Chromium renderer 进程硬上限（内存治理核心项）
-        self.renderProcessLimitCard = RangeSettingCard(
-            self.cfg.render_renderer_process_limit,
-            AppIcon.LAYOUT,
-            "Renderer 进程上限",
-            "消息卡片渲染进程数硬上限",
-            parent=self,
-        )
-        self.renderProcessLimitCard.slider.setFixedWidth(160)  # qfluentwidgets 默认 minWidth=268，压缩滑条长度
-        render_layout.addWidget(self.renderProcessLimitCard)
-
-        # 单 renderer JS 堆上限
-        self.renderJsHeapCard = RangeSettingCard(
-            self.cfg.render_js_heap_mb,
-            AppIcon.CLOUD,
-            "单卡片 JS 堆上限 (MB)",
-            "限制单张消息卡片的内存",
-            parent=self,
-        )
-        self.renderJsHeapCard.slider.setFixedWidth(160)
-        render_layout.addWidget(self.renderJsHeapCard)
-
-        # Chromium 低内存模式
-        self.renderLowEndCard = SwitchSettingCard(
-            AppIcon.REMOVE_FROM,
-            "低内存模式",
-            "压低渲染缓冲/缓存，抗锯齿略降",
-            configItem=self.cfg.render_low_end_device_mode,
-            parent=self,
-        )
-        render_layout.addWidget(self.renderLowEndCard)
-
-        # 合成器平滑滚动
-        self.renderSmoothCard = SwitchSettingCard(
-            AppIcon.TILES,
-            "平滑滚动",
-            "卡内滚动的合成器动画",
-            configItem=self.cfg.render_smooth_scrolling,
-            parent=self,
-        )
-        render_layout.addWidget(self.renderSmoothCard)
-
-        # 后台渲染节流（长对话离屏卡片被降优先级 → 流式卡顿的解药）
-        self.renderThrottleCard = SwitchSettingCard(
-            AppIcon.PAUSE,
-            "关闭后台渲染节流",
-            "离屏卡片不再被降优先级，抗流式卡顿",
-            configItem=self.cfg.render_disable_background_throttling,
-            parent=self,
-        )
-        render_layout.addWidget(self.renderThrottleCard)
-
-        # 2D canvas 抗锯齿
-        self.renderCanvasAACard = SwitchSettingCard(
-            AppIcon.BRUSH,
-            "Canvas 抗锯齿",
-            "开启后 echarts 图表边缘更平滑",
-            configItem=self.cfg.render_canvas_aa,
-            parent=self,
-        )
-        render_layout.addWidget(self.renderCanvasAACard)
-
-        # 共享 GL 上下文：省约 12.7% 内存；共用一个上下文被怀疑与多卡/图表闪烁相关
         self.renderShareGLCard = SwitchSettingCard(
             AppIcon.LAYOUT,
-            "共享 GL 上下文",
-            "省约 12% 内存；渲染闪烁时可尝试关闭",
+            "共享 Qt 图形上下文",
+            "允许桌面界面的 OpenGL 控件共享资源",
             configItem=self.cfg.render_share_gl_contexts,
             parent=self,
         )
         render_layout.addWidget(self.renderShareGLCard)
 
-        # ── 高级配置（折叠）：一条一项 + 右侧开关，扁平列表不分组；
-        # 底层仍写回 DisabledFeatures / ExtraChromiumFlags（此前只能手改 app.config）──
-        self.renderAdvancedCard = RenderAdvancedCard(
-            feature_item=self.cfg.render_disabled_features,
-            flag_item=self.cfg.render_extra_flags,
-            parent=self,
-        )
-        render_layout.addWidget(self.renderAdvancedCard)
         render_layout.addStretch(1)
 
     def _build_security_page(self):
@@ -1099,6 +997,13 @@ class LLMSettingsCard(SystemCardFrame):
         首次构建延迟到「插件设置页首次进入」：读清单 + 60+ 行挂载是一笔一次性
         开销，不该在打开设置的那一帧同步付。
         """
+        # 不可见期的热重载事件在这里兑现：清单签名只覆盖骨架，插件设置卡实现
+        # 与 config_schema 字段的变化不在签名里，非 force 会漏刷（2026-12-08）。
+        # 页面从未建过时无需强制：首次进页走 _ensure_page_ready 的 force 路径。
+        if getattr(self, "_plugin_refresh_pending", False):
+            if self._plugin_cards_built:
+                force = True
+            self._plugin_refresh_pending = False
         self._sync_plugin_tabs()
         if not force and not self._plugin_cards_built:
             # 未进过插件页：容器与列表都还不该建（toggle_settings 每次打开都会走到这里）
@@ -1326,8 +1231,13 @@ class LLMSettingsCard(SystemCardFrame):
             logger.warning(f"[LLMSettingsCard] 订阅插件热重载广播失败: {e}")
 
     def _on_plugin_changed(self, payload: dict):
-        """插件变更广播回调（去重后统一刷新）"""
+        """插件变更广播回调（去重后统一刷新）
+        面板不可见时不能直接丢弃：热重载可能只改了设置卡实现或 config_schema，
+        清单签名不变，下次打开设置的非 force reload 会判定「无变化」跳过重建。
+        置脏标记，由 rebuild_plugin_cards 消费为强制重建。
+        """
         if not self.isVisible():
+            self._plugin_refresh_pending = True
             return
         self._hot_reload_timer.start()
 
@@ -1344,6 +1254,8 @@ class LLMSettingsCard(SystemCardFrame):
 
     def _refresh_after_hot_reload(self):
         if not self.isVisible():
+            # 去抖窗口内面板被关掉：事件同样不能丢，转成下次打开时的强制重建
+            self._plugin_refresh_pending = True
             return
         try:
             # force=True：热重载后插件设置卡必须重建，避免卡片实例仍持有旧类；
@@ -1357,6 +1269,7 @@ class LLMSettingsCard(SystemCardFrame):
                 if card is not None:
                     card.refresh_components(force=True)
             logger.info("[LLMSettingsCard] 插件热重载后已刷新设置面板")
+            self._plugin_refresh_pending = False
         except Exception as e:
             logger.warning(f"[LLMSettingsCard] 热重载后刷新设置面板失败: {e}")
 

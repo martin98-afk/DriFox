@@ -28,9 +28,7 @@ if _RS.get("share_gl_contexts", True):
 
 app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
-from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 
-init_shared_web_profile(app)
 
 from app.main_widget import OpenAIChatToolWindow  # noqa: E402
 from app.utils.config import Settings  # noqa: E402
@@ -219,7 +217,6 @@ for _name in (
     "_stop_team_watcher",
     "_launch_background_finalize",
     "_auto_save_current_session",
-    "_schedule_gc_hook",
 ):
     if hasattr(OpenAIChatToolWindow, _name):
         _wrap_timed(OpenAIChatToolWindow, _name, f"wB.{_name}")

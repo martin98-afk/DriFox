@@ -120,6 +120,45 @@ def test_rebuild_exception_safe(qtbot, settings_card, fresh_registry):
     assert settings_card._plugin_cards_widget._vis_calls[-1] is True
 
 
+class _TimerSpy:
+    def __init__(self):
+        self.started = False
+
+    def start(self):
+        self.started = True
+
+
+def test_hidden_hot_reload_marks_pending(qtbot, settings_card):
+    """热重载时面板不可见：事件置脏，下次打开升级为强制重建
+
+    回归背景（2026-12-08）：原实现不可见直接 return，事件丢失；下次打开设置
+    走非 force reload，清单签名不变（插件设置卡实现/config_schema 不在签名里）
+    → 插件设置停在旧内容。
+    """
+    settings_card.isVisible = lambda: False
+    settings_card._on_plugin_changed({"ui": True})
+    assert settings_card._plugin_refresh_pending is True
+    settings_card.rebuild_plugin_cards()
+    assert settings_card.pluginSettingsPage.last_force is True
+    assert settings_card._plugin_refresh_pending is False
+
+
+def test_visible_hot_reload_keeps_pending_clear(qtbot, settings_card):
+    """面板可见时走 350ms 去抖，不置脏（避免每次打开都全量重建）"""
+    settings_card.isVisible = lambda: True
+    settings_card._hot_reload_timer = _TimerSpy()
+    settings_card._on_plugin_changed({"ui": True})
+    assert settings_card._plugin_refresh_pending is False
+    assert settings_card._hot_reload_timer.started is True
+
+
+def test_debounced_refresh_hidden_marks_pending(qtbot, settings_card):
+    """去抖窗口内面板被关掉：同样置脏，不丢事件"""
+    settings_card.isVisible = lambda: False
+    settings_card._refresh_after_hot_reload()
+    assert settings_card._plugin_refresh_pending is True
+
+
 # ---------- Phase E：section 分区 ----------
 
 

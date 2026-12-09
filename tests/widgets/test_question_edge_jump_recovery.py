@@ -200,7 +200,9 @@ def test_same_text_turn_survives_reload_and_previous_turn_removal():
     restored.set_messages([second])
     assert locate_question_batch(group_messages_for_display(restored.messages), key) == 0
     assert find_turn_index(restored.messages, first["_turn_id"]) is None
-    assert OpenAIChatToolWindow._find_round_index_from_card_source(None, restored, card) == 0
+    from importlib import import_module
+
+    assert import_module("plugins.system-file-changes.ui.card_diff").find_card_round(restored, card) == 0
 
 
 def test_undo_with_removed_turn_id_leaves_replacement_intact():
@@ -213,13 +215,19 @@ def test_undo_with_removed_turn_id_leaves_replacement_intact():
     assert session.messages[0]["_turn_id"] == "new"
 
 
-def test_clicked_diff_resolves_current_index_from_original_turn():
+def test_clicked_diff_resolves_current_index_from_original_turn(monkeypatch):
+    from importlib import import_module
+
+    plugin = import_module("plugins.system-file-changes.ui.card_diff")
     session = SimpleNamespace(messages=[
         {"role": "user", "content": "继续", "_turn_id": "remaining"},
         {"role": "user", "content": "继续", "_turn_id": "next"},
     ])
-    host = SimpleNamespace(session_manager=Mock(), sender=Mock(), _on_card_diff_requested=Mock())
+    host = SimpleNamespace(session_manager=Mock())
     host.session_manager.get_current_session.return_value = session
-    host.sender.return_value = SimpleNamespace(_turn_id="remaining")
-    OpenAIChatToolWindow._on_card_diff_clicked(host, 1, 3)
-    host._on_card_diff_requested.assert_called_once_with(0, 3)
+    card = SimpleNamespace(_turn_id="remaining", _message_index=3, _resolve_footer_host=lambda: host,
+                           get_inline_panel=lambda _: None)
+    show = Mock()
+    monkeypatch.setattr(plugin, "_on_card_diff_requested", show)
+    plugin.open_card_diff({"card": card})
+    show.assert_called_once_with(host, 0, 3)

@@ -41,7 +41,6 @@ QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPo
 QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
 QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
 
-from PyQt5.QtWebEngineWidgets import QWebEngineView  # noqa: E402,F401
 
 _ALL_OPS = ("switch_tab", "new_tab", "close_tab", "workbench", "scroll")
 
@@ -126,12 +125,7 @@ def build_scene(app):
     tm.remove_boot_placeholder()
     tm._mark_first_window_ready()
 
-    from app.core.infra.webengine_profile import init_shared_web_profile
 
-    try:
-        init_shared_web_profile(parent=app)
-    except Exception:
-        pass
     _pump(app, 300)
     _ = Settings.get_instance()
     return tm, chat_window

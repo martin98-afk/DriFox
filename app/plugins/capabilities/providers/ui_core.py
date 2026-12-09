@@ -8,7 +8,7 @@ provider 是纯函数，不持有窗口引用（host 由 build_pool 传入）。
 from __future__ import annotations
 
 import threading
-from typing import Any
+from typing import Any, Dict
 
 from loguru import logger
 
@@ -1610,6 +1610,94 @@ def _plugin_read(host: Any):
     return api
 
 
+def _plugin_entries(host: Any):
+    """侧栏插件条目快照（已分组）+ 激活 + 固定标记读写。
+
+    分组口径与 TabPanel 侧栏同源（registries/sidebar_entries），插件据此自行
+    渲染「插件扩展」入口时不得重算 is_system / pin。
+    """
+
+    def api() -> dict:
+        from app.plugins.registries.sidebar_entries import (
+            activate_sidebar_entry,
+            collect_sidebar_entries,
+            get_pinned_plugins,
+            set_plugin_pinned,
+        )
+
+        def entries() -> list:
+            """全量条目（常驻在前、组内已排序）；字段见 collect_sidebar_entries"""
+            return collect_sidebar_entries()["entries"]
+
+        def grouped() -> dict:
+            """{"system": [...], "custom": [...]} 分组切片"""
+            snap = collect_sidebar_entries()
+            return {"system": snap["system"], "custom": snap["custom"]}
+
+        def activate(kind: str, key: str, context: Any = None) -> bool:
+            """按条目类型激活（sidebar 回调 / window 开关 / card 开关）"""
+            base = {
+                "window_id": getattr(host, "_window_id", None),
+                "main_widget": host,
+            }
+            if isinstance(context, dict):
+                base.update(context)
+            return activate_sidebar_entry(kind, key, base)
+
+        def icon_path(plugin_name: str) -> str:
+            """插件当前主题图标路径（与 TabPanel 侧栏同源解析）"""
+            try:
+                from qfluentwidgets import isDarkTheme
+
+                from app.plugins.managers.plugin_manager import PluginManager
+
+                plugin = PluginManager.get_instance().get_plugin(plugin_name)
+                icon_config = getattr(plugin, "icon_config", None) if plugin else None
+                if not icon_config:
+                    return ""
+                return str(icon_config.get("dark" if isDarkTheme() else "light") or "")
+            except Exception:  # noqa: BLE001
+                return ""
+
+        def pinned() -> list:
+            return sorted(get_pinned_plugins())
+
+        def move(kind: str, key: str, container: str) -> bool:
+            """按条目迁移卡片方位（仅 card 类；container=top/bottom/left/right/full）"""
+            if kind != "card":
+                return False
+            try:
+                from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+                return UIPluginRegistry.get_instance().move_floating_card(key, container)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[plugin.entries] 条目 {key} 迁移方位失败：{e}")
+                return False
+
+        def set_pinned(plugin_name: str, value: bool = True) -> list:
+            """写固定标记并刷新主程序侧栏（返回新集合）"""
+            fresh = set_plugin_pinned(plugin_name, value)
+            try:
+                from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+                UIPluginRegistry.get_instance().refresh_sidebar_launcher()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[plugin.entries] 固定标记后刷新侧栏失败：{e}")
+            return fresh
+
+        return {
+            "entries": entries,
+            "grouped": grouped,
+            "activate": activate,
+            "move": move,
+            "icon_path": icon_path,
+            "pinned": pinned,
+            "set_pinned": set_pinned,
+        }
+
+    return api
+
+
 def _tool_read(host: Any):
     """工具注册表的只读查询面（不含注册/修改，那是 tool.inject）。"""
 
@@ -2480,9 +2568,11 @@ def register(registry) -> None:
     reg.register("command.read", _command_read, surface="ui", owner="core:ui")
     reg.register("command.reload", _command_reload, surface="ui", owner="core:ui")
     reg.register("plugin.read", _plugin_read, surface="ui", owner="core:ui")
+    reg.register("plugin.entries", _plugin_entries, surface="ui", owner="core:ui")
     reg.register("plugin.control", _plugin_control, surface="ui", owner="core:ui")
     # B 项双通道拆除：启停补载/补卸载收口能力池（插件侧禁直接 import 主程序包）
     reg.register("plugin.reload_components", plugin_host.reload_components, surface="ui", owner="core:plugin_host")
+    reg.register("plugin.enable", plugin_host.enable_disable, surface="ui", owner="core:plugin_host")
     reg.register("ui.exclusive", _ui_exclusive, surface="ui", owner="core:ui")
     reg.register("ui.exclusive", _enter_exclusive, surface="ui", owner="core:ui", legacy_key="enter_exclusive_ui_mode")
     reg.register("ui.exclusive", _exit_exclusive, surface="ui", owner="core:ui", legacy_key="exit_exclusive_ui_mode")

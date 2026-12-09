@@ -28,11 +28,9 @@ def log(name, value):
 def main() -> int:
     app = QApplication.instance() or QApplication(sys.argv)
 
-    from app.core.infra.webengine_profile import init_shared_web_profile
     from app.utils.config import Settings
     from app.widgets.message_card import MessageCard
 
-    init_shared_web_profile()
     cfg = Settings.get_instance()
     cfg.set(cfg.ui_compact_tool_area, True, save=False)
 

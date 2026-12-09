@@ -722,3 +722,64 @@ class TestPluginPinFlow:
         # 真正的第二来源：_ElidedLabel 构造时 setToolTip(全文)，全局 monkey-patch
         # 给它装了 filter；鼠标压在文字上时和行级 filter 弹两个气泡。
         assert not title.toolTip(), "文字标签 tooltip 应清空（_ElidedLabel 默认挂的），否则行级 + 标签双 tooltip"
+
+
+class TestCustomEntryTakeover:
+    """内置「插件扩展」行的插件接管：文案/点击由注册信息提供，卸载后回落内置弹窗"""
+
+    @staticmethod
+    def _refresh(panel, sidebar_items):
+        fake_registry = MagicMock()
+        fake_registry.get_floating_cards.return_value = {}
+        fake_registry.get_sidebar_items.return_value = list(sidebar_items)
+        fake_registry.get_window_infos.return_value = []
+        fake_pm = MagicMock()
+        fake_pm.get_plugin.return_value = MagicMock(
+            is_system=True, overridden_by="", icon_config=None
+        )
+        with (
+            patch(
+                "app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance",
+                return_value=fake_registry,
+            ),
+            patch(
+                "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+                return_value=fake_pm,
+            ),
+        ):
+            panel.refresh_ui_plugins()
+
+    @staticmethod
+    def _takeover_item(label="插件扩展", on_click=None):
+        from app.plugins.registries.ui_plugin_registry import SidebarItemInfo
+
+        return SidebarItemInfo(
+            plugin_name="plugin-hub",
+            item_id="plugin-hub",
+            label=label,
+            group="system",
+            on_click=on_click or (lambda ctx: None),
+            metadata={"replaces_builtin_entry": "custom_plugins"},
+        )
+
+    def test_takeover_rebinds_row_and_click(self, panel, monkeypatch):
+        dispatched = []
+        monkeypatch.setattr(
+            panel, "_on_sidebar_item_clicked", lambda info: dispatched.append(info.item_id)
+        )
+        info = self._takeover_item(label="插件扩展")
+        self._refresh(panel, [info])
+        assert panel._custom_entry_takeover is info
+        # 位置不变：仍是同一行控件（宿主维护样式/紧凑态/徽标），只换了数据来源
+        panel._custom_plugin_row.clicked.emit()
+        assert dispatched == ["plugin-hub"]
+
+    def test_takeover_applies_registered_label(self, panel):
+        info = self._takeover_item(label="我的插件")
+        self._refresh(panel, [info])
+        assert panel._custom_plugin_row._title == "我的插件"
+
+    def test_without_takeover_falls_back_to_builtin_row(self, panel):
+        self._refresh(panel, [])
+        assert panel._custom_entry_takeover is None
+        assert panel._custom_plugin_row._title == "插件扩展"

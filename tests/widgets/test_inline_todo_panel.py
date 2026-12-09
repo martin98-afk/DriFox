@@ -146,9 +146,9 @@ def test_progress_bar_reflects_done(panel):
     assert panel._progress.value() == 50
 
 
-def test_stat_label_shows_pct_and_done_over_total(panel):
+def test_stat_label_shows_done_over_total(panel):
     panel.update_todos([{"content": "a", "status": "pending", "priority": "medium"}])
-    assert panel._header._extra_label.text() == "0% · 0/1"
+    assert panel._header._extra_label.text() == "0/1 已完成"
 
 
 def test_same_data_skips_rebuild(panel):

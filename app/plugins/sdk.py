@@ -47,6 +47,7 @@ from typing import Any
 # 符号 → (来源模块, 模块内符号名)
 _SYMBOLS: dict[str, tuple[str, str]] = {
     # ── 常量 / 纯函数（无 Qt） ──
+    "WebView": ("app.widgets.plugin_webview", "WebView"),
     "PARAM_SCHEMA": ("app.constants", "PARAM_SCHEMA"),
     "provider_quota_exclude_keys": ("app.constants", "provider_quota_exclude_keys"),
     "LINE_ESTIMATE_STEP": ("app.core.tools.tool_arg_lines", "LINE_ESTIMATE_STEP"),
@@ -113,6 +114,7 @@ _SYMBOLS: dict[str, tuple[str, str]] = {
     "get_unified_font": ("app.utils.utils", "get_unified_font"),
     # ── 可继承 UI 基类 ──
     "BoundedLRUCache": ("app.widgets._bounded_caches", "_BoundedLRUCache"),
+    "InlinePanelHeader": ("app.widgets.inline_disclosure", "InlinePanelHeader"),
     "DisclosureButton": ("app.widgets.inline_disclosure", "DisclosureButton"),
     "parse_color": ("app.utils.color_parse", "parse_color"),
     "opaque_surface_color": ("app.utils.design_tokens", "opaque_surface_color"),
@@ -175,6 +177,7 @@ _SYMBOLS: dict[str, tuple[str, str]] = {
     "EV_WELCOME_TAB_REFRESHED": ("app.core.infra.ui_event_bus", "EV_WELCOME_TAB_REFRESHED"),
     "EV_PROJECT_CHANGED": ("app.core.infra.ui_event_bus", "EV_PROJECT_CHANGED"),
     "EV_THEME_CHANGED": ("app.core.infra.ui_event_bus", "EV_THEME_CHANGED"),
+    "EV_PLUGIN_ENTRIES_CHANGED": ("app.core.infra.ui_event_bus", "EV_PLUGIN_ENTRIES_CHANGED"),
     # ── 团队与模板（插件读团队/模板状态） ──
     "TeamManager": ("app.core.team.team_manager", "TeamManager"),
     "TemplateManager": ("app.core.team.template_manager", "TemplateManager"),
@@ -330,6 +333,7 @@ _STABLE: frozenset[str] = frozenset(
         "EV_WELCOME_TAB_REFRESHED",
         "EV_PROJECT_CHANGED",
         "EV_THEME_CHANGED",
+        "EV_PLUGIN_ENTRIES_CHANGED",
         "TeamManager",
         "TemplateManager",
         "get_family",

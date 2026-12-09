@@ -147,6 +147,7 @@ from app.widgets.render_helpers import (
     _get_tool_icon_html,
     _reg_metadata_flag,
     _render_inline_tool,
+    _tool_font_css,
     get_tool_qrc_prefix,
     render_tool_block,
 )
@@ -868,8 +869,6 @@ def _render_render_fence(lang: str, code_content_raw: str) -> Optional[str]:
     # ===== Mermaid 代码块：渲染为矢量图表 =====
     # 这里只产出占位容器，真正的 vendor（polyfill + mermaid 10.9.1）
     # 由 JS 侧首次遇到 .mermaid-block 时才动态加载，避免所有卡片都背上 3.3MB。
-    # 背景：Chromium 83 缺 structuredClone，mermaid 10 在模块顶层就炸、
-    #       window.mermaid 直接 undefined，必须先打 polyfill。见 docs/mermaid-chromium83.md。
     if lang == "mermaid":
         try:
             mmd_text = _unescape_html(code_content_raw)
@@ -1246,6 +1245,54 @@ def _sanitize_incomplete_markdown(md_text: str, *, final: bool = False) -> str:
     return md_text
 
 
+# 只扫描可能开始独立图表的行；代码示例内的 SVG 继续交给围栏渲染。
+_SVG_STREAM_MARK = re.compile(r"^ {0,3}(?:`{3,}|~{3,}|<svg(?=[\s/>]|$)|<style(?=[\s>]|$)|<(?:s|sv|st|sty|styl)?\Z)", re.I | re.M)
+_SVG_TAG = re.compile(r"""<!--.*?(?:-->|\Z)|</?svg(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>""", re.I | re.S)
+
+
+def _svg_block_end(text: str, start: int) -> int | None:
+    depth = 0
+    for tag in _SVG_TAG.finditer(text, start):
+        markup = tag.group()
+        if markup.startswith("<!--"):
+            continue
+        depth += -1 if markup.startswith("</") else int(not markup.endswith("/>"))
+        if depth == 0:
+            return tag.end()
+    return None
+
+
+def _svg_stream_prefix(text: str) -> str:
+    """仅返回可排版的前缀。保留完整消息，等待 SVG 或 SVG 围栏闭合。"""
+    if "<" not in text and "```" not in text and "~~~" not in text:
+        return text
+    pos = 0
+    while match := _SVG_STREAM_MARK.search(text, pos):
+        token = match.group().lstrip().lower()
+        start = match.start()
+        if token[0] in "`~":
+            line_end = text.find("\n", match.end())
+            info = text[match.end():line_end if line_end >= 0 else None].strip().lower()
+            close = re.compile(r"^ {0,3}" + token[0] + "{" + str(len(token)) + r",}[ \t]*$", re.M)
+            end = close.search(text, line_end + 1) if line_end >= 0 else None
+            if end is None:
+                return text[:start] if info == "svg" or (line_end < 0 and "svg".startswith(info)) else text
+            pos = end.end()
+        elif token == "<style":
+            end = re.search(r"</style\s*>", text[match.end():], re.I)
+            if end is None:
+                return text[:start]
+            pos = match.end() + end.end()
+        elif token == "<svg":
+            end = _svg_block_end(text, start)
+            if end is None:
+                return text[:start]
+            pos = end
+        else:
+            return text[:start]
+    return text
+
+
 def _protect_inline_svg_blocks(md_text: str) -> str:
     """把独立成段的多行内联 <svg> 包进块级 <div>，防止 markdown 撕碎 SVG 结构。
 
@@ -1257,7 +1304,7 @@ def _protect_inline_svg_blocks(md_text: str) -> str:
     规则：
     - 跳过 ``` 围栏内的行（围栏 SVG 由 _wrap_code_blocks_with_copy_button_web 透传）
     - 行首 <svg 开、</svg> 行闭；单行自闭合的 SVG 不动（无撕碎风险）
-    - 未闭合的 SVG（流式中间态）保持原样，闭合后自然走包裹路径
+    - 输出结束时仍未闭合的图只显示一行提示；原始 SVG 留在消息数据中
     """
     if "<svg" not in md_text.lower():
         return md_text
@@ -1275,14 +1322,14 @@ def _protect_inline_svg_blocks(md_text: str) -> str:
             # 保持既有「行首三连翻转」简化语义，不引入 marker 配对。
             if stripped.startswith("```") or stripped.startswith("~~~"):
                 in_fence = not in_fence
-            if not in_fence and stripped[:4].lower() == "<svg" and "</svg>" not in stripped.lower():
+            if not in_fence and re.match(r"<svg(?=[\s/>]|$)", stripped, re.I) and _svg_block_end(stripped, 0) is None:
                 in_svg = True
                 buf = [line]
                 continue
             out_lines.append(line)
         else:
             buf.append(line)
-            if "</svg>" in stripped.lower():
+            if "</svg" in stripped.lower() and _svg_block_end("\n".join(buf), 0) is not None:
                 in_svg = False
                 out_lines.append("")
                 out_lines.append("<div>")
@@ -1292,8 +1339,7 @@ def _protect_inline_svg_blocks(md_text: str) -> str:
                 buf = []
                 continue
     if in_svg and buf:
-        # 未闭合：原样还回，交给下一次渲染（流式下一轮或全量重渲）
-        out_lines.extend(buf)
+        out_lines.extend(("", "SVG 图表未完整接收。", ""))
     return "\n".join(out_lines)
 
 
@@ -1392,6 +1438,18 @@ def _get_think_preview(content: str, max_length: int = 160) -> str:
     return prefix.rstrip() + suffix
 
 
+TOOL_SWEEP_MS = 1000
+TOOL_SWEEP_PERIOD_MS = 3000
+TOOL_SWEEP_DELAY_MS = 600
+def tool_entry_timing(text: str) -> tuple[int, int]:
+    """短工具名留够辨读时间；长命令按组揭示，避免拖延到结果到达后。"""
+    steps = max(1, min(40, len(text)))
+    return steps, max(227, min(680, steps * 23))
+
+
+TOOL_SWEEP_VIOLET = "#a36cfa"
+TOOL_SWEEP_CYAN = "#00bdda"
+
 # ★ 着色用 #RRGGBB + stroke-opacity：QtSvg（QSvgRenderer）不支持 CSS rgba() 函数——
 # 解析失败后 stroke 无效，整个图标渲染成 0 像素全透明（原生 spinner 全空白）。
 # WebEngine 两种写法等价；stroke-opacity 对浏览器与 QtSvg 双兼容。
@@ -1423,6 +1481,16 @@ _FILE_EDIT_TOOLS_FALLBACK_TEXT = {
 }
 
 
+def _tool_preview_is_placeholder(tool_name: str, text: str, char_count: int) -> bool:
+    if text == "准备中...":
+        return True
+    if not char_count:
+        return False
+    # _path 和计数可能一起到达。已有实际路径的预览不应被当成占位文案再播一次。
+    generic = _format_natural_preview(tool_name, {}) or _FILE_EDIT_TOOLS_FALLBACK_TEXT.get(tool_name)
+    return bool(generic and text == generic + "中")
+
+
 def _format_tool_progress_badge(char_count: int, add_lines: int = 0, del_lines: int = 0) -> str:
     """运行框进度徽标：编辑类工具显示 `+N/-M` 胶囊，其它工具显示 `(N字符)`。
 
@@ -1444,10 +1512,13 @@ def _format_tool_progress_badge(char_count: int, add_lines: int = 0, del_lines: 
             f"</span>"
         )
     if char_count > 0:
+        label = f"({char_count}字符)"
+        steps, duration = tool_entry_timing(label)
         return (
-            f'<span class="tool-streaming-badge" style="color: var(--text); '
+            f'<span class="tool-streaming-badge" data-tool-count="" '
+            f'style="--enter-steps:{steps}; --enter-duration:{duration}ms; color: var(--text); '
             f'font-size: {scale_font_size(10)}px; flex: 0 0 auto; margin-left: 6px;">'
-            f"({char_count}字符)</span>"
+            f"{label}</span>"
         )
     return ""
 
@@ -1463,7 +1534,7 @@ def _render_tool_streaming_block(
 ) -> str:
     """渲染工具流式调用块 HTML — 无折叠 inline 卡片。
 
-    布局：[icon] [tool_name] [spinner] | [预览文本 (N字符)]
+    布局：[icon] [tool_name] | [预览文本 (N字符)]
 
     与 _render_inline_tool 风格一致，无折叠/无 body/无可展开内容。
     工具执行完成后由 _append_tool_result_block 原地替换为 render_tool_block。
@@ -1473,7 +1544,7 @@ def _render_tool_streaming_block(
         tool_name: 原始工具名（如 read、mcp__playwright__browser_navigate）
         preview: 预览文本
         char_count: 已接收参数字符数（追加到预览文本后）
-        completed: True=参数接收完成（隐藏蛇形动画），False=流式中
+        completed: True=参数接收完成，隐藏参数徽标。执行结果到达后替换整行。
     """
     # MCP 工具名清理
     is_mcp = tool_name.startswith("mcp__")
@@ -1509,11 +1580,25 @@ def _render_tool_streaming_block(
     icon_html = _get_tool_icon_html(icon_name, tool_name=tool_name if not is_mcp else None)
     cn_name = _get_tool_cn_name(tool_name) if not is_mcp else display_name
 
-    # spinner
-    spinner_html = f'<span class="tool-streaming-spinner">{_think_snake_svg()}</span>'
-
     # 预览文本（右侧徽标是独立兄弟节点，避免长文本 ellipsis 把徽标裁掉）
-    preview_display = escape(preview) if preview else "准备中..."
+    preview_text = preview or "准备中..."
+    preview_display = escape(preview_text)
+    title_steps, title_ms = tool_entry_timing(cn_name)
+    preview_steps, preview_ms = tool_entry_timing(preview_text)
+    waiting = _tool_preview_is_placeholder(tool_name, preview_text, char_count)
+    pending_params = ' data-awaiting-args=""' if waiting else ""
+    # 五层裁剪共用一条时间线。紫色尾迹在后，青色前沿内嵌一束窄高光。
+    sweep_layers = "".join(
+        f'<span class="tool-sweep-band" aria-hidden="true" data-text="{preview_display}" '
+        f'style="--start:{start}%; --end:{end}%; color:var(--sweep-{tone}); opacity:{alpha}"></span>'
+        for start, end, tone, alpha in (
+            (-24, 16, "violet", 0.40),
+            (-17, 11, "violet", 0.85),
+            (-8, 15, "cyan", 0.55),
+            (-3, 11, "cyan", 0.95),
+            (3, 7, "core", 1),
+        )
+    )
     badge_html = "" if completed else _format_tool_progress_badge(char_count, add_lines, del_lines)
 
     streaming_state = "false" if completed else "true"
@@ -1536,17 +1621,14 @@ def _render_tool_streaming_block(
         _seed = f"{tool_name}|{preview}|{streaming_state}"
         _syn_key_attr = ' data-block-key="syn-' + hashlib.sha1(_seed.encode("utf-8")).hexdigest()[:12] + '"'
 
-    return f"""<div class="tool-block tool-streaming-block" data-tool-name="{escape(tool_name)}" data-tool-call-id="{tool_call_id}" data-streaming="{streaming_state}"{_syn_key_attr}{_keep_attr} style="margin: 4px 0; background: transparent; border: none; border-radius: 6px; box-shadow: none; display: flex; align-items: center; padding: 4px 10px; {get_font_family_css()}">
+    return f"""<div class="tool-block tool-streaming-block" data-tool-name="{escape(tool_name)}" data-tool-call-id="{tool_call_id}" data-streaming="{streaming_state}"{_syn_key_attr}{_keep_attr} style="margin: 4px 0; background: transparent; border: none; border-radius: 6px; box-shadow: none; display: flex; align-items: center; padding: 4px 10px; {_tool_font_css()}">
         <span style="display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto;">
             <span style="position:relative;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex:0 0 auto;">
                 {icon_html}
             </span>
-            <span style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; color: {title_color}; font-size: {scale_font_size(13)}px; font-weight: 500; line-height: 22px;">{escape(cn_name)}</span>
-            {spinner_html}
+            <span class="tool-progress-title" style="--enter-steps:{title_steps}; --enter-duration:{title_ms}ms; white-space: nowrap; flex: 0 0 auto; margin-left: 6px; color: {title_color}; font-size: {scale_font_size(13)}px; font-weight: 500; line-height: 22px;">{escape(cn_name)}</span>
         </span>
-        <span class="tool-streaming-preview" style="flex: 0 1 auto; min-width: 0; text-align: left; color: var(--text-secondary); font-size: {scale_font_size(11)}px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: 12px;">
-            {preview_display}
-        </span>{badge_html}
+        <span class="tool-streaming-preview"{pending_params} style="--enter-steps:{preview_steps}; --enter-duration:{preview_ms}ms; flex: 0 1 auto; min-width: 0; text-align: left; font-size: {scale_font_size(11)}px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: 12px;">{preview_display}{sweep_layers}</span>{badge_html}
     </div>"""
 
 
@@ -3499,7 +3581,7 @@ def _render_markdown_to_html_worker(snapshot: dict) -> str:
 
     if not streaming:
         # 非流式分支（历史加载 / 流式结束调用方已切非流式）
-        safe_md = _sanitize_incomplete_markdown(raw_md)
+        safe_md = _protect_inline_svg_blocks(_sanitize_incomplete_markdown(raw_md))
         safe_md = _extract_formulas(safe_md)  # KaTeX 公式提取
         safe_md = _unwrap_code_blocks_with_context_links(safe_md)
         safe_md = _inject_context_links(safe_md)
@@ -3529,7 +3611,7 @@ def _render_markdown_to_html_worker(snapshot: dict) -> str:
         # 末尾正好是 reasoning 块的闭合标签，去掉它表示该块尚未完成
         streaming_md = streaming_md[: -len("</think>")].rstrip()
 
-    safe_md = _sanitize_incomplete_markdown(streaming_md)
+    safe_md = _protect_inline_svg_blocks(_sanitize_incomplete_markdown(streaming_md))
     safe_md = _extract_formulas(safe_md)  # KaTeX 公式提取
     safe_md = _unwrap_code_blocks_with_context_links(safe_md)
     safe_md = _inject_context_links(safe_md)
@@ -3909,7 +3991,9 @@ _SKELETON_CACHE_MAX = 48
 #   False，规则块 rule_count 直接少一条）——hover 显隐与 :focus-visible
 #   同组书写 → hover 规则从未生效，引用按钮永远 opacity:0，焦点处退回
 #   原生黄框。全部改 :focus + .pointer-focus 排除鼠标来源焦点。
-_SKELETON_CACHE_VERSION = 125
+# 手动开合的最终高度直接同步到外层卡片。
+# 消息卡 ECharts 按绘图区边界换算鼠标坐标。
+_SKELETON_CACHE_VERSION = 150
 
 
 def _js_literal(value) -> str:
@@ -4430,7 +4514,7 @@ _STREAMING_DOCK_CSS = """
                    264px ≈ 9-10 行，常规工具序列可看到实时进度，且卡片总高不随
                    流式膨胀。 */
                 /* 只约束当前已落地的视口；scrollHeight 仍保留真实文档高度用于 Qt 上报。 */
-                .compact-reading body.streaming-dock.dock-collapsed-footer:not(.dfx-grouped) {
+                .compact-reading:not(.dfx-full-card) body.streaming-dock.dock-collapsed-footer:not(.dfx-grouped) {
                     max-height: min(100vh, var(--dfx-body-max-h, 3000px));
                     box-sizing: border-box;
                 }
@@ -4463,6 +4547,7 @@ _STREAMING_DOCK_JS = """
                     var on = !!active && !!window._toolCompactMode;
                     var wasOn = document.body.classList.contains('streaming-dock');
                     window._streamingActive = !!active;
+                    document.body.toggleAttribute('data-tool-activity', !!active);
                     if (on === wasOn) return;
                     var ts = document.getElementById('tool-section');
                     document.body.classList.toggle('streaming-dock', on);
@@ -4507,6 +4592,7 @@ _STREAMING_DOCK_JS = """
 # 内存与 CPU 成本显著下降。
 _RESET_CONTENT_FOR_REUSE_JS = """
                 (function () {
+                    document.documentElement.style.removeProperty('--dfx-page-top');
                     // 摘录控件可能先于复用页面销毁，清掉随正文提交的交接底色。
                     document.head.querySelector('style[id^="dfx-history-backdrop-"]')?.remove();
                     var c = document.getElementById('content-placeholder');
@@ -4523,6 +4609,8 @@ _RESET_CONTENT_FOR_REUSE_JS = """
                     if (ts) { ts.removeAttribute('data-collapsed'); ts.style.display = 'none'; }
                     // 坞态/滚动跟随等易失标志复位（避免沿用上一张卡片的阅读状态）
                     document.body.classList.remove('streaming-dock');
+                    document.body.removeAttribute('data-tool-activity');
+                    window._clearToolEntries?.();
                     // [T38] 空正文折叠标志同样复位：上一张卡可能停在 cp-blank，
                     // 不复位会让新卡片一开始就隐藏正文区
                     document.body.classList.remove('cp-blank');
@@ -5488,9 +5576,10 @@ _CONTENT_AUTOSCROLL_JS = """
 _BODY_HEIGHT_CAP_JS = """
                 // ===== [MEM-2] 文档滚动容器上限同步（Python 下发）=====
                 // px 必须等于 widget 的高度上限，否则被裁内容不可达（见 Python 侧注释）。
-                window._dfxSetBodyMaxH = function (px) {
+                window._dfxSetBodyMaxH = function (px, fullCard) {
                     var v = Math.max(200, px | 0);
                     var root = document.documentElement;
+                    root.classList.toggle("dfx-full-card", Boolean(fullCard));
                     if (root.style.getPropertyValue('--dfx-body-max-h') === (v + 'px')) return;
                     root.style.setProperty('--dfx-body-max-h', v + 'px');
                     // 上限变化 ⇒ body 的 clientHeight（可滚动量）变化：
@@ -5916,20 +6005,7 @@ _mermaid_vendor_urls_cache: Optional[tuple] = None
 
 
 def _get_mermaid_vendor_urls() -> tuple:
-    """返回 (polyfill_url, mermaid_url)，本地优先、缺失时 mermaid 降级 CDN。
-
-    **不并入** `_get_vendor_script_tags()`：那份结果被写进骨架 HTML 并被
-    `_skeleton_cache` 缓存，会让**每条消息**都背上 3.3MB 的 mermaid。
-    mermaid 由 JS 侧在真正遇到 ```mermaid 块时才动态加载，见 `renderMermaidBlocks`。
-
-    polyfill 必须在 mermaid 之前加载：Qt 5.15.2 的 WebEngine 是 Chromium 83
-    （实测 navigator.userAgent 确认），缺 `structuredClone` / `Object.hasOwn` /
-    `String.replaceAll` / `Array.prototype.at`，而 mermaid 10 在**模块顶层**
-    就会用到，缺一个即整体 `undefined`。详见 `docs/mermaid-chromium83.md`。
-
-    polyfill 是项目自带文件，无 CDN 版本；本地缺失时返回空串，
-    JS 侧跳过它（mermaid 大概率仍会失败，但不影响卡片其余部分渲染）。
-    """
+    """返回 Servo 的 SVG 测量脚本和按需加载的 Mermaid 库地址。"""
     global _mermaid_vendor_urls_cache
     if _mermaid_vendor_urls_cache is not None:
         return _mermaid_vendor_urls_cache
@@ -5938,13 +6014,13 @@ def _get_mermaid_vendor_urls() -> tuple:
     if hasattr(sys, "_MEIPASS"):
         base_dirs.append(sys._MEIPASS)
 
-    polyfill_url = ""
+    metrics_url = ""
     mermaid_url = "https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"
 
     for base in base_dirs:
-        candidate = os.path.join(base, "app/resources/web/vendor/chromium83-polyfill.js")
+        candidate = os.path.join(base, "app/resources/web/vendor/mermaid-svg-metrics.js")
         if os.path.isfile(candidate):
-            polyfill_url = QUrl.fromLocalFile(candidate).toString()
+            metrics_url = QUrl.fromLocalFile(candidate).toString()
             break
 
     for base in base_dirs:
@@ -5953,7 +6029,7 @@ def _get_mermaid_vendor_urls() -> tuple:
             mermaid_url = QUrl.fromLocalFile(candidate).toString()
             break
 
-    _mermaid_vendor_urls_cache = (polyfill_url, mermaid_url)
+    _mermaid_vendor_urls_cache = (metrics_url, mermaid_url)
     return _mermaid_vendor_urls_cache
 
 

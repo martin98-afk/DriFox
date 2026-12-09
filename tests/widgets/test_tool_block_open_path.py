@@ -103,6 +103,7 @@ class TestSkeletonWiring:
         v = CodeWebViewer.__new__(CodeWebViewer)
         v._light_skeleton = True
         v._is_js_ready = False
+        v._frames_paused = False
         v._doc_resize_quiet_timer = None
         v._v2_last = None
         v._history_collapse_applied = False
@@ -149,15 +150,13 @@ class TestOpenFileMessage:
 
     def test_open_file_decoded_and_deferred(self, qapp):
         """encodeURIComponent 后的路径（盘符冒号/空格/中文）还原完整，且不在回调栈内 emit。"""
-        from PyQt5.QtWebEngineWidgets import QWebEnginePage
-
         from app.widgets.card_viewers import ConsoleMonitorPage
 
         stub = self._PageStub()
         raw = "C:/工作 目录/app/main.py"
         msg = "pywebview_action:open_file:" + urllib.parse.quote(raw, safe="")
         ConsoleMonitorPage.javaScriptConsoleMessage(
-            stub, QWebEnginePage.JavaScriptConsoleMessageLevel(0), msg, 1, "js"
+            stub, 0, msg, 1, "js"
         )
         assert stub.paths == [], "emit 仍发生在 Chromium 回调栈内（未延迟）"
 

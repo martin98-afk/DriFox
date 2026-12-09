@@ -6,7 +6,7 @@
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 # ── 区域种类（字符串常量而非 Enum：允许宿主自定义扩展值）──
 MENU = "menu"                # 菜单区域（右键菜单/下拉菜单，region_id 约定 "menu:<target>"）

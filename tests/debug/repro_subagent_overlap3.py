@@ -100,9 +100,7 @@ def judge(label, res) -> None:
 def main() -> None:
     app = QApplication([*sys.argv, "-platform", "offscreen"])
 
-    from app.core.infra.webengine_profile import init_shared_web_profile
 
-    init_shared_web_profile()
 
     import app.widgets.message_card as mc
     from app.widgets.message_card import CodeWebViewer, MessageCard

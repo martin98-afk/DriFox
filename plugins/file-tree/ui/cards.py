@@ -124,6 +124,22 @@ def _same_path(a: str, b: str) -> bool:
     return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
 
 
+def _path_within(path: str, root: str) -> bool:
+    """path 是否位于 root 目录之内（跨盘 / 空值 / 非法路径一律 False）
+
+    用于判断「当前预览的文件是否属于换根前的旧项目」：不属于就不构成串台，
+    换根也没必要把它从预览页抢回树页。
+    """
+    if not path or not root:
+        return False
+    try:
+        path_n = os.path.normcase(os.path.abspath(path))
+        root_n = os.path.normcase(os.path.abspath(root))
+        return os.path.commonpath([path_n, root_n]) == root_n
+    except (OSError, ValueError):
+        return False
+
+
 # ── 主题色辅助 ────────────────────────────────────────────
 
 
@@ -1197,12 +1213,15 @@ class FileTreeCard(QWidget):
         未变节点保持原引用），状态天然保留。
         ★ 异根（真换项目）：reset 不可免，走视图状态缓存 —— 离开旧根先存，
         回到该根时还原，故 A→B→A 来回切不丢用户展开的层级。
+        ★ 换根不再无条件退出预览：判断依据是「当前预览的文件属不属于**旧根**」。
+        属于旧根才是真的串台（切到别的项目仍停在旧项目的文件上），必须退出；
+        不属于旧根意味着这份预览来自外部投递（工具卡点路径 → preview_path，
+        文件可能在新根内或项目外），退出等于把刚渲染的内容抢回树页 ——
+        「首击只开文件树、再点一次才预览」正是这条路径（根扫描落地比投递晚一拍）。
+        ★ 初装（model_root 为空）没有旧根，天然落入「不属于旧根」分支，不必再
+        单独判 ``is_initial_load``。
         """
         model_root = self._source_model.project_root()
-        # 页面首次拿到项目根（model_root 为空）时是**初始装载**而非换项目：
-        # 外部投递的预览（工具卡路径点击 → preview_path）可能先于根扫描结果
-        # 落地，此时不得把预览页抢回树页，否则「点开文件却看到文件树」。
-        is_initial_load = not model_root
         if _same_path(scan_dir, model_root):
             self._source_model.refresh_root(entries)
             if self._stack.currentIndex() == _PAGE_PREVIEW:
@@ -1212,17 +1231,21 @@ class FileTreeCard(QWidget):
             self._live_expanded.clear()  # 旧根的实时展开路径不写进新根条目
             self._stash_view_state(model_root)  # 必须先存：reset 后旧状态已不可取
             self._source_model.set_project(scan_dir, entries)
-            # 换根：旧根的预览内容不再属于当前上下文（同根刷新保留）
+            # 换根：旧根的快捷预览内容不再属于当前上下文（同根刷新保留）
             self._quick_timer.stop()
             self._quick_panel.clear()
             cached = self._view_state_cache.get(os.path.normcase(os.path.normpath(scan_dir)))
             if cached:
                 self._restore_view_state(cached)
-            # 换根（切对话标签页 / 换项目）：旧预览已不属于当前上下文，
-            # 必须退出预览态，否则每个标签页都停在同一个旧预览（串台）
-            if is_initial_load and self._stack.currentIndex() == _PAGE_PREVIEW:
+            # 仅当正在预览的文件属于旧根时才退出预览（真串台）；外部投递的内容保留。
+            # 旧根为空（初装）→ 无「旧预览」可言，同样保留。
+            keep_preview = False
+            if self._stack.currentIndex() == _PAGE_PREVIEW:
+                previewed = self._preview_page.current_path() if self._preview_page is not None else ""
+                keep_preview = not (model_root and _path_within(previewed, model_root))
+            if keep_preview:
                 self._flush_pending_reveal()
-                return  # 初始装载：保留外部投递的预览
+                return
         self._stack.setCurrentIndex(0 if entries else 1)
         if not entries:
             self._placeholder.setText("项目目录为空")

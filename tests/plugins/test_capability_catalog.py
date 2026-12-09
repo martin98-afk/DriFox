@@ -8,7 +8,7 @@ import pytest
 def test_catalog_size_and_ids():
     from app.plugins.capabilities import catalog
 
-    assert len(catalog.CATALOG) == 101
+    assert len(catalog.CATALOG) == 103
     for cid, spec in catalog.CATALOG.items():
         assert spec.id == cid
         assert re.fullmatch(r"[a-z]+(\.[a-z][a-z_]*)+", cid), cid
@@ -48,6 +48,7 @@ def test_high_level_set_is_stable():
         "net.upload",
         "sync.register",
         "plugin.control",
+        "plugin.enable",
         "host.raw",
         "process.start",
         # 2026-10-29 历史/项目/团队会话面（一次性收敛 history-manager 的宿主耦合）

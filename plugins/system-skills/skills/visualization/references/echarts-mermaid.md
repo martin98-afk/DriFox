@@ -38,7 +38,7 @@
 
 ## mermaid 通道
 
-- 首次遇到 ` ```mermaid ` 块时宿主动态加载 vendor（3.3MB，含 Chromium 83 polyfill），LLM 无感。
+- 首次遇到 ` ```mermaid ` 块时，宿主加载随包的 Mermaid。流程图用 SVG 文本排版，聊天内预览用系统字体把文字转成轮廓，中文节点可直接写入图源。
 - 图类型路由：
 
 | 需求 | mermaid 类型 |

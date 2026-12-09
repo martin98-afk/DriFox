@@ -835,7 +835,7 @@ class Settings(QConfig):
     auto_start = ConfigItem("General", "AutoStart", False, BoolValidator())
 
     # 版本信息
-    current_version = "v0.7.11"
+    current_version = "v0.8.0-beta"
     # 构建变体：pyqt5 | pyside6。同一 Release 同时挂两套安装包，更新器据此选包，
     # 插件市场据此选官方插件库分支（pyqt5 → main，pyside6 → pyside6）。
     # CI 构建期由 release.yml 的 Inject build_variant 步骤按 matrix 覆写，缺省取本分支值。
@@ -1124,63 +1124,15 @@ class Settings(QConfig):
     # ：_DEFAULT_PANEL_WIDTH = 187（content 宽）
     window_always_on_top = ConfigItem("UI", "WindowAlwaysOnTop", False, BoolValidator())
 
-    # ========== 渲染与性能（Webview）==========
-    # 说明：本组配置在 main.py 启动最早期由 app/utils/render_env.py 裸 JSON
-    # 读取并换算为环境变量，QtWebEngine 初始化后修改无效 —— **所有项均重启生效**。
-    # 默认值 = 历史 main.py 硬编码行为；"auto" 档沿用旧检测链
-    # （DRIFOX_SOFTWARE_RENDER / DRIFOX_ENABLE_WEBGL 环境变量 → ~/.drifox 标记文件）。
-    # 渲染后端（**已移除 auto 档** —— 它不检测机器，只是读 ~/.drifox/software_render
-    # 标记文件，名不副实）。默认 = software（WARP，CPU 光栅，不碰显卡驱动）：
-    # 出厂即最稳路径，硬件档由用户显式选择。
-    # vulkan / d3d9 / swiftshader 是三个排障档（见 render_env._ANGLE_PLATFORM 注释）：
-    # 仅「显卡驱动有问题」时试 —— 驱动支持不全可能黑屏（vulkan / d3d9）；
-    # swiftshader = Qt 走 WARP + Chromium 走自带 CPU 光栅的双保险。
-    # 兼容：历史配置里残留的 "auto"、手改的非法值一律按出厂默认 software 处理
-    # （render_env 裸读原始值，旧检测链已删除）。
-    # hardware 档默认附加 --disable-gpu-compositing（GPU 光栅 + CPU 合成，规避
-    # 双合成器纹理交换闪烁，2026-09-11），ExtraChromiumFlags 可覆盖。
+    # 自动档沿用 Qt WARP 和 Servo 硬件优先；显式软件档让两者都使用 WARP。
     render_backend = OptionsConfigItem(
         "Render",
         "RenderBackend",
-        "software",
-        OptionsValidator(["software", "hardware", "software_gl", "vulkan", "d3d9", "swiftshader"]),
-    )
-    # WebGL 解禁（3D 图形需要）：auto / on / off
-    render_webgl = OptionsConfigItem(
-        "Render",
-        "WebglEnabled",
         "auto",
-        OptionsValidator(["auto", "on", "off"]),
+        OptionsValidator(["auto", "software", "hardware", "software_gl", "vulkan", "d3d9"]),
     )
-    # Chromium renderer 进程硬上限（内存治理核心项）。
-    # 默认 12：须 ≥ 单窗口卡片配额（effective_render_quota 最大值 12），低于配额
-    # 时 Chromium 合并 renderer 进程 → kill 粒度失效（配合批 I PID 修复 ce9bb11d）。
-    render_renderer_process_limit = RangeConfigItem("Render", "RendererProcessLimit", 12, RangeValidator(1, 32))
-    # 单 renderer JS 堆上限（MB），防单页膨胀
-    render_js_heap_mb = RangeConfigItem("Render", "JsHeapMb", 128, RangeValidator(64, 1024))
-    # Chromium 低内存模式：压低渲染缓冲/缓存（省 50-150MB，抗锯齿略降）。
-    # 默认开，但 hardware 档未显式设置时默认关（真实 GPU 光栅下降级 tile 策略
-    # 会加剧合成错位，见 render_env.compute_settings）。
-    render_low_end_device_mode = ConfigItem("Render", "LowEndDeviceMode", True, BoolValidator())
-    # 合成器平滑滚动动画（默认关闭：外层滚动由 Qt 承载，卡内滚动只是安全网场景）
-    render_smooth_scrolling = ConfigItem("Render", "SmoothScrolling", False, BoolValidator())
-    # 2D canvas 抗锯齿（默认关闭：echarts 软件光栅下省内存提速，锯齿微增）
-    render_canvas_aa = ConfigItem("Render", "CanvasAA", False, BoolValidator())
-    # 后台渲染节流：关（默认，Chromium 原生节流）/ 开 ——
-    # 追加 --disable-renderer-backgrounding + --disable-backgrounding-occluded-windows。
-    # 长对话里离屏卡片被降优先级导致的流式卡顿可开，代价是离屏卡片回收变慢。
-    render_disable_background_throttling = ConfigItem("Render", "DisableBackgroundThrottling", False, BoolValidator())
-    # 共享 GL 上下文（Qt.AA_ShareOpenGLContexts）：默认开，省约 12.7% per-view 常驻
-    # 内存；代价是全部消息卡共用一个 GL 上下文。多卡/图表闪烁排查时可关掉验证。
+    # Qt 桌面界面的上下文共享开关。
     render_share_gl_contexts = ConfigItem("Render", "ShareGLContexts", True, BoolValidator())
-    # 禁用的 Chromium feature 列表（翻译/媒体路由/优化提示/窗口遮挡计算）
-    render_disabled_features = ConfigItem(
-        "Render",
-        "DisabledFeatures",
-        "Translate,MediaRouter,optimizeHints,CalculateNativeWinOcclusion",
-    )
-    # 高级：追加任意 Chromium 开关（置于内置 flags 末尾，同 flag 后者覆盖前者）
-    render_extra_flags = ConfigItem("Render", "ExtraChromiumFlags", "")
 
 
 def update_theme_options():

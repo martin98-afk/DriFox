@@ -4,7 +4,7 @@ from threading import Event, get_ident
 
 import pytest
 from PyQt5.QtCore import QPoint, Qt, QTimer
-from PyQt5.QtGui import QImage
+from PyQt5.QtGui import QContextMenuEvent, QImage
 from PyQt5.QtWidgets import QApplication, QDialogButtonBox, QFileDialog, QLineEdit, QMenu
 
 from app.widgets import card_viewers, message_png_export
@@ -15,9 +15,7 @@ pytestmark = pytest.mark.ui
 @pytest.mark.parametrize(("bands", "zoom"), [(1, 1.25), (27, 1.25), (825, 1.25), (29, 1.33)])
 def test_message_png_export(qtbot, monkeypatch, tmp_path, bands, zoom):
     # 用固定色带标出每段的头尾，真实 WebEngine 完成布局、滚动和绘制。
-    from app.core.infra.webengine_profile import init_shared_web_profile
 
-    init_shared_web_profile(QApplication.instance())
     monkeypatch.setattr(card_viewers.CodeWebViewer, "_load_skeleton", lambda self: None)
     view = card_viewers.CodeWebViewer()
     qtbot.addWidget(view)
@@ -66,7 +64,8 @@ def test_message_png_export(qtbot, monkeypatch, tmp_path, bands, zoom):
     monkeypatch.setattr(message_png_export, "_write_png", slow_write)
 
     def choose_png():
-        qtbot.mouseClick(view.focusProxy(), Qt.RightButton, pos=QPoint(20, 20))
+        pos = QPoint(20, 20)
+        QApplication.sendEvent(view, QContextMenuEvent(QContextMenuEvent.Mouse, pos, view.mapToGlobal(pos)))
         qtbot.waitUntil(lambda: isinstance(QApplication.activePopupWidget(), QMenu))
         menu = QApplication.activePopupWidget()
         assert int(view._run_js_sync(view._LIVE_WATCH_PROBE_JS).split("|")[-1]) > 0
@@ -88,10 +87,10 @@ def test_message_png_export(qtbot, monkeypatch, tmp_path, bands, zoom):
         assert not results and not path.exists()
         with monkeypatch.context() as fail:
 
-            def fail_grab():
+            def fail_grab(callback):
                 raise RuntimeError("抓帧失败")
 
-            fail.setattr(view, "_grab_render_widget", fail_grab)
+            fail.setattr(view, "captureFrame", fail_grab)
             qtbot.mouseClick(choose_png(), Qt.LeftButton)
             qtbot.waitUntil(lambda: bool(results))
         assert results.pop() == (False, "抓帧失败")

@@ -202,19 +202,16 @@ def test_streaming_char_count_node_present_then_removed(monkeypatch):
     # payload 走 JSON 转义，引号变 \" ；此处只断言节点 id 存在
     assert "char-count" in js
 
-    # 流式期间内容增长：活动块被替换（非全量），统计节点仍在
+    # 短正文原地续写，同一节点保留字符统计。
     v._page.js_calls.clear()
     blocks[0]["text"] = "hello world"
     v._needs_full_render = False
     assert v._perform_update_v2() is True
     js = "".join(v._page.js_calls)
-    assert "_c1.innerHTML=''" not in js, "非全量帧不得清容器"
-    ops = _patch_ops(js, "content-placeholder")
-    assert len(ops) == 1
-    assert ops[0]["base"] == 0 and ops[0]["delete"] == 1 and len(ops[0]["items"]) == 1
-    assert 'id="char-count"' in ops[0]["items"][0]["html"]
+    assert not _patch_ops(js, "content-placeholder")
+    assert """window._v2LiveAppend('content-placeholder',"live:0"," world",false)""" in js
 
-    # 流式结束：key 从 ":cc" 变回 → 全帧替换后统计节点消失
+    # 流式结束后统计节点消失。
     v._page.js_calls.clear()
     v._streaming = False
     monkeypatch.setattr(CodeWebViewer, "_v2_render_ctx", lambda self: _ctx(False))

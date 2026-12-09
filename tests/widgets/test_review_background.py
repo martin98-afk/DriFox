@@ -1,155 +1,279 @@
-# -*- coding: utf-8 -*-
-"""页脚 Review 后台化回归：纯计算函数三态 + 回调会话竞态丢弃。
+"""文件更改插件的后台计算、会话归属与按钮回归。"""
 
-## 背景
-_on_review_requested 原先在主线程同步跑文件 IO + difflib（大 diff 卡 UI）。
-改为 _compute_review_task 后台计算 + _review_task_ready 信号回主线程。
-本测试锁住两条契约：
-1. 纯计算函数对「无操作 / 有操作无差异 / 有差异」返回正确 kind，且不碰 UI；
-2. 主线程回调在会话已切换 / 窗口已销毁时丢弃结果，不串会话、不崩。
-"""
-import os
-import tempfile
+from importlib import import_module
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import Mock
 
 import pytest
+from PyQt5.QtWidgets import QWidget
 
-from app.main_widget import OpenAIChatToolWindow, _compute_review_task
+from tools.eol_guard import write_text_keep_eol
+
+ui = import_module("plugins.system-file-changes.ui")
+panel_module = import_module("plugins.system-file-changes.ui.changes_panel")
+snapshots = import_module("plugins.system-file-changes.ui.snapshots")
+
+
+def operation(path, backup, old, new):
+    write_text_keep_eol(backup, old)
+    write_text_keep_eol(backup.with_suffix(".after.bak"), new)
+    return {"file_path": str(path), "backup_path": str(backup), "tool_name": "edit"}
 
 
 @pytest.fixture
-def qapp():
-    from PyQt5.QtWidgets import QApplication
+def rows(tmp_path, monkeypatch):
+    from app.tools.registry import ToolRegistry
 
-    app = QApplication.instance() or QApplication([])
-    yield app
-
-
-def _recorder(ops):
-    """最小 file_recorder 桩：get_operations_for_preview 返回给定操作。"""
-    rec = MagicMock()
-    rec.get_operations_for_preview = lambda sid, cid: ops.get(cid, [])
-    return rec
+    monkeypatch.setattr(ToolRegistry, "tools_in_group", lambda *args: ["edit"])
+    ops = [operation(tmp_path / "a.py", tmp_path / "one.bak", "old\n", "middle\n")]
+    ops.extend(operation(tmp_path / name, tmp_path / f"{name}.bak", "", "new\n") for name in ["b", "c", "d"])
+    ops.append(operation(tmp_path / "a.py", tmp_path / "last.bak", "middle\n", "last\nline\n"))
+    write_text_keep_eol(tmp_path / "a.py", "later round\n")
+    return snapshots.compute_file_changes(ops)
 
 
-WRITE = {"write", "edit"}
+def test_snapshot_scope(rows):
+    assert [(r["additions"], r["deletions"]) for r in rows] == [(2, 1), (1, 0), (1, 0), (1, 0)]
+    task = snapshots.compute_review_task(rows)
+    assert task["kind"] == "ok" and task["file_count"] == 4
+    assert "+last" in task["task_description"] and "-old" in task["task_description"]
+    assert "later round" not in task["task_description"] and "middle" not in task["task_description"]
+    assert snapshots.compute_review_task([])["kind"] == "no_diff"
 
 
-def test_no_operations(qapp):
-    result = _compute_review_task(_recorder({}), "sid", ["c1"], WRITE)
-    assert result == {"kind": "no_operations"}
+@pytest.mark.parametrize("switch_session", [False, True])
+def test_review_button_dispatches_once_to_own_session(qtbot, rows, tmp_path, monkeypatch, switch_session):
+    host = QWidget()
+    qtbot.addWidget(host)
+    host._get_current_workdir = lambda: tmp_path
+    host._current_session_id_for_extras = lambda: "original"
+    host._resolve_model_config_by_query = Mock(return_value={})
+    service = Mock()
+    monkeypatch.setattr(panel_module, "pool_for", lambda *a, **kw: {"subagent.run": service})
+    monkeypatch.setattr(panel_module.InfoBar, "success", Mock())
+    panel = ui.FileChangesPanel(host)
+    panel.set_changes(rows, host, "original")
+    assert panel.files.itemAtPosition(2, 0) and panel.files.itemAtPosition(3, 0) is None
+    assert panel.panel_summary()["description"] == "4 个文件，新增 5 行，删除 1 行"
+    panel.more.click()
+    assert panel.files.itemAtPosition(3, 0) is not None
+    panel.more.click()
+    assert panel.files.itemAtPosition(2, 0) and panel.files.itemAtPosition(3, 0) is None
+    viewer = Mock()
+    monkeypatch.setattr(panel_module, "show_diff_viewer", viewer)
+    panel.diff.click()
+    viewer.assert_called_once()
+    assert "later round" not in viewer.call_args.args[1]
+    with qtbot.waitSignal(panel.reviewReady):
+        panel.review.click()
+        panel.review.click()
+        assert not panel.review.isEnabled()
+        if switch_session:
+            host._current_session_id_for_extras = lambda: "next"
+    qtbot.waitUntil(panel.review.isEnabled)
+    if switch_session:
+        service.execute_task.assert_not_called()
+    else:
+        service.execute_task.assert_called_once()
+        args = service.execute_task.call_args.kwargs
+        assert args["agent_name"] == "code-reviewer" and args["session_id"] == "original"
+        assert "+last" in args["task_description"]
 
 
-def test_no_diff_when_no_write_tool(qapp):
-    ops = {"c1": [{"backup_path": "/tmp/a.bak", "file_path": "a.py", "tool_name": "read"}]}
-    result = _compute_review_task(_recorder(ops), "sid", ["c1"], WRITE)
-    assert result == {"kind": "no_diff"}
+def test_plugin_events_coalesce_and_unload(qtbot, rows, monkeypatch, tmp_path):
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from app.plugins.sdk import UIEventBus
+    from app.widgets.message_card import MessageCard
+
+    registry = UIPluginRegistry()
+    monkeypatch.setattr(UIPluginRegistry, "get_instance", lambda: registry)
+    bus = UIEventBus()
+    monkeypatch.setattr(UIEventBus, "get_instance", lambda: bus)
+    ui.register_ui(registry)
+    host = QWidget()
+    qtbot.addWidget(host)
+    host._get_current_workdir = lambda: tmp_path
+    host.session_manager = SimpleNamespace(get_current_session=lambda: SimpleNamespace(session_id="s"))
+    host._current_session_id_for_extras = lambda: "s"
+    recorder = Mock()
+    recorder.get_operations_for_preview.side_effect = lambda sid, call: rows[int(call)]["operations"]
+    host.backend = SimpleNamespace(file_recorder=recorder)
+    card = MessageCard("assistant", parent=host)
+    try:
+        assert not registry.get_footer_actions()
+        for call in ("0", "1", "0", "2", "3"):
+            bus.publish("assistant_card.tool_result", host=host, card=card, tool_call_id=call, tool_name="edit")
+        qtbot.waitUntil(
+            lambda: (
+                card.get_inline_panel("file-changes") is not None
+                and len(card.get_inline_panel("file-changes").rows) == 4
+            )
+        )
+        assert card._assistant_bubble.layout().indexOf(card.get_inline_panel("file-changes").parentWidget()) >= 0
+    finally:
+        ui.unload_ui(registry)
+        bus.unsubscribe_plugin("system-file-changes")
+    assert card.get_inline_panel("file-changes") is None
 
 
-def test_ok_builds_unified_diff(qapp):
-    d = tempfile.mkdtemp()
-    before = os.path.join(d, "a.before.bak")
-    after = os.path.join(d, "a.after.bak")
-    with open(before, "w", encoding="utf-8") as f:
-        f.write("line1\nline2\n")
-    with open(after, "w", encoding="utf-8") as f:
-        f.write("line1\nchanged\n")
-    # backup_path 形如 xxx.bak；with_suffix('.after.bak') 需得到 after 路径
-    bp = os.path.join(d, "a.bak")
-    ops = {"c1": [{"backup_path": bp, "file_path": "a.py", "tool_name": "write"}]}
-    result = _compute_review_task(_recorder(ops), "sid", ["c1"], WRITE)
-    assert result["kind"] == "ok"
-    assert "a.py" in result["task_description"]
-    assert "+changed" in result["task_description"]
-    assert result["file_count"] == 1
-    assert result["truncated"] is False
+def test_panel_width_and_manual_disclosure(qtbot, rows, tmp_path):
+    from PyQt5.QtCore import Qt
+
+    host = QWidget()
+    host._get_current_workdir = lambda: tmp_path
+    qtbot.addWidget(host)
+    from app.widgets.inline_disclosure import InlinePanelSection
+
+    panel = ui.FileChangesPanel(host)
+    section = InlinePanelSection(panel, "更改", "差异对比", collapsed=True, parent=host)
+    host.show()
+    panel.set_changes(rows, host, "s")
+    assert panel.isHidden()
+    summary = section.header._extra_label
+    assert summary.isVisible()
+    assert section.header.disclosure.x() == summary.geometry().right() + 1 + section.header.layout().spacing()
+    assert "+5</span>" in summary.text() and "−1</span>" in summary.text()
+    qtbot.keyClick(section.header.disclosure, Qt.Key_Return)
+    qtbot.waitUntil(lambda: panel.isVisible() and panel.maximumHeight() > 10000)
+    for width, style in [
+        (600, Qt.ToolButtonTextBesideIcon),
+        (172, Qt.ToolButtonIconOnly),
+        (600, Qt.ToolButtonTextBesideIcon),
+    ]:
+        section.resize(width, panel.sizeHint().height())
+        qtbot.waitUntil(lambda: panel.diff.toolButtonStyle() == style)
+        assert panel.review.accessibleName() == "审查"
+        for button in (panel.undo, panel.diff, panel.review):
+            assert button.isVisible() and button.geometry().right() < panel.width()
+    qtbot.mouseClick(section.header, Qt.LeftButton)
+    panel.set_changes(rows[:2], host, "s")
+    qtbot.waitUntil(panel.isHidden)
+    assert summary.text().startswith("2 个文件") and "+3</span>" in summary.text() and "−1</span>" in summary.text()
 
 
-def _make_win(session_id):
-    win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
-    win._is_destroyed = False
-    win._review_in_flight = False
-    session = SimpleNamespace(session_id=session_id)
-    win.session_manager = SimpleNamespace(get_current_session=lambda: session)
-    win._execute_subagent_task = MagicMock()
-    return win, session
+def test_file_row_uses_available_width_at_large_font(qtbot, tmp_path):
+    from PyQt5.QtWidgets import QVBoxLayout
+
+    host = QWidget()
+    qtbot.addWidget(host)
+    host._get_current_workdir = lambda: tmp_path
+    panel = ui.FileChangesPanel(host)
+    QVBoxLayout(host).addWidget(panel)
+    filename = "drifox_workspace_changes_display_probe.md"
+    path = tmp_path / "private" / "tmp" / filename
+    panel.set_changes([dict(path=str(path), additions=12345, deletions=6789, operations=[])], host, "s")
+    host.resize(820, 200)
+    host.show()
+    row = panel.files.itemAtPosition(0, 0).widget()
+    name, directory = row._name, row._directory
+    # 单行行控件：目录与文件名同一行，统计与箭头同行右对齐
+    qtbot.waitUntil(lambda: name.isVisible() and bool(directory.text()))
+    assert directory.width() > 0
+    assert abs(directory.geometry().center().y() - name.geometry().center().y()) <= 2
+    # 宽行下文件名必须拿到可读宽度（不被目录挤成「Au…ua」）
+    assert name.width() > 100
+    wide_name_w = name.width()
+
+    # 窄行：两者都可以省略，但目录不得塌成 0（statistics 列也不得越界）
+    host.resize(300, 200)
+    qtbot.waitUntil(lambda: "…" in name.text() or "…" in directory.text())
+    assert directory.width() > 0
+    assert name.width() <= wide_name_w
+    for stat in (row._added, row._removed):
+        assert stat.width() >= stat.fontMetrics().horizontalAdvance(stat.text())
+        assert stat.geometry().right() < panel.width()
+    # 放宽必须恢复（防省略棘轮）
+    host.resize(820, 200)
+    qtbot.waitUntil(lambda: name.width() == wide_name_w)
 
 
-def _make_dispatch_win(monkeypatch):
-    """可跑到 _on_review_requested 任务提交点的桩：绕开 round 校验与注册表。"""
-    win, session = _make_win("sid")
-    session.messages = []
-    win._message_batch = []
-    win.backend = SimpleNamespace(tool_executor=MagicMock(), file_recorder=MagicMock())
-    win._get_tool_call_ids_in_round = lambda ri: ["c1"]
-    win._gen_thread_pool = MagicMock()
-    # round_index=0 需落在合法 round 范围：patch 掉消息聚合/round 推导
-    monkeypatch.setattr(
-        "app.core.conversation.message_content.consolidate_messages", lambda msgs: msgs
+def test_row_without_directory_keeps_stats_right_aligned(qtbot, tmp_path):
+    """根目录下的文件没有父目录：统计列必须仍在行末，不得散到中间。"""
+    from PyQt5.QtWidgets import QVBoxLayout
+
+    host = QWidget()
+    qtbot.addWidget(host)
+    host._get_current_workdir = lambda: tmp_path
+    panel = ui.FileChangesPanel(host)
+    QVBoxLayout(host).addWidget(panel)
+    panel.set_changes(
+        [
+            dict(path=str(tmp_path / "probe_dir.py"), additions=47, deletions=0, operations=[]),
+            dict(path=str(tmp_path / "pkg" / "mod.py"), additions=3, deletions=1, operations=[]),
+        ],
+        host,
+        "s",
     )
-    monkeypatch.setattr(
-        "app.core.conversation.message_content.get_user_round_ranges", lambda msgs: [(0, 1)]
-    )
-    # 注册表取值返回空集即可（write_tools 只作参数传给纯计算函数，此处不真正执行）
-    reg = MagicMock()
-    reg.tools_in_group.return_value = set()
-    monkeypatch.setattr("app.tools.registry.ToolRegistry.get_instance", lambda: reg)
-    return win
+    host.resize(900, 200)
+    host.show()
+    root_row = panel.files.itemAtPosition(0, 0).widget()
+    nested_row = panel.files.itemAtPosition(1, 0).widget()
+    qtbot.waitUntil(lambda: root_row._name.isVisible() and nested_row._directory.width() > 0)
+    assert not root_row._directory.isVisible()
+    # 无目录行的统计列仍要贴住行末，且与有目录行右对齐
+    assert root_row._chevron.geometry().right() == nested_row._chevron.geometry().right()
+    assert root_row._added.geometry().left() > root_row._name.geometry().right() + 100
 
 
-def test_callback_discards_on_session_switch(qapp, monkeypatch):
-    win, session = _make_win("new-sid")
-    warns = []
-    monkeypatch.setattr("app.main_widget.InfoBar.warning", lambda *a, **k: warns.append(a))
-    # 到达结果属于旧会话 → 丢弃，不触发子代理、不弹提示
-    win._on_review_task_ready("old-sid", {"kind": "no_diff"}, "")
-    win._execute_subagent_task.assert_not_called()
-    assert warns == []
+def test_row_click_opens_single_file_diff(qtbot, rows, tmp_path, monkeypatch):
+    """整行点击只打开该文件的差异，页脚按钮仍是全量合并差异。"""
+    host = QWidget()
+    qtbot.addWidget(host)
+    host._get_current_workdir = lambda: tmp_path
+    host._current_session_id_for_extras = lambda: "s"
+    panel = ui.FileChangesPanel(host)
+    panel.set_changes(rows, host, "s")
+    viewer = Mock()
+    monkeypatch.setattr(panel_module, "show_diff_viewer", viewer)
+
+    row = panel.files.itemAtPosition(1, 0).widget()
+    row.activated.emit(row._change)
+    assert viewer.call_count == 1
+    single = viewer.call_args.args[1]
+    assert viewer.call_args.kwargs["title"] == Path(row._change["path"]).name
+    panel.diff.click()
+    assert viewer.call_count == 2
+    assert len(viewer.call_args.args[1]) > len(single)
 
 
-def test_callback_discards_when_destroyed(qapp):
-    win, _ = _make_win("sid")
-    win._is_destroyed = True
-    win._on_review_task_ready("sid", {"kind": "ok", "task_description": "x", "file_count": 1}, "")
-    win._execute_subagent_task.assert_not_called()
+def test_restore_uses_card_call_ids_when_batch_empty(qtbot, rows, tmp_path, monkeypatch):
+    """热重载补回：当前回合 batch 为空时仍要按卡片记录的工具调用补齐。"""
+    recorder = Mock()
+    recorder.get_operations_for_preview.side_effect = lambda sid, call: rows[int(call)]["operations"] if call.isdigit() else []
+    host = QWidget()
+    qtbot.addWidget(host)
+    host._get_current_workdir = lambda: tmp_path
+    host._current_session_id_for_extras = lambda: "s"
+    host.session_manager = SimpleNamespace(get_current_session=lambda: SimpleNamespace(session_id="s"))
+    host.backend = SimpleNamespace(file_recorder=recorder)
 
+    card = ui.FileChangesPanel(host)  # 占位，仅为保持 host 生命周期语义
+    card.deleteLater()
 
-def test_callback_ok_triggers_subagent(qapp, monkeypatch):
-    win, _ = _make_win("sid")
-    monkeypatch.setattr("app.main_widget.InfoBar.success", lambda *a, **k: None)
-    monkeypatch.setattr("app.main_widget.TabManagerWindow.get_instance", lambda: MagicMock())
-    win._on_review_task_ready("sid", {"kind": "ok", "task_description": "desc", "file_count": 2}, "")
-    win._execute_subagent_task.assert_called_once_with(
-        agent_name="code-reviewer", task_description="desc", with_context=False
-    )
+    card = ui.FileChangesPanel(host)  # 占位，仅为保持 host 生命周期语义
+    card.deleteLater()
 
+    class _FakeCard(QWidget):
+        role = "assistant"
+        _tool_call_order = {"0": 0, "1": 1, "2": 2, "3": 3}
 
-def test_double_click_submits_single_task(qapp, monkeypatch):
-    """连点去重：两次 _on_review_requested 只提交一个后台任务。"""
-    win = _make_dispatch_win(monkeypatch)
-    win._on_review_requested(0)
-    win._on_review_requested(0)  # 第二次应被 in-flight 守卫挡住
-    assert win._gen_thread_pool.start.call_count == 1
-    assert win._review_in_flight is True
+        def ensure_inline_panel(self, panel_id, collapsed=False):
+            self.panel = ui.FileChangesPanel(host)
+            return self.panel
 
+        def get_inline_panel(self, panel_id):
+            return getattr(self, "panel", None)
 
-def test_callback_error_clears_flag_and_shows_error(qapp, monkeypatch):
-    """后台抛异常（error 分支）：InfoBar.error 提示 + in-flight 位清空。"""
-    win, _ = _make_win("sid")
-    win._review_in_flight = True
-    errors = []
-    monkeypatch.setattr("app.main_widget.InfoBar.error", lambda *a, **k: errors.append(a))
-    monkeypatch.setattr("app.main_widget.TabManagerWindow.get_instance", lambda: MagicMock())
-    win._on_review_task_ready("sid", None, "boom")
-    assert errors and errors[0][0] == "Review 失败"
-    assert win._review_in_flight is False
+        def remove_inline_panel(self, panel_id):
+            self.panel = None
 
-
-def test_callback_destroyed_clears_flag(qapp):
-    """销毁态早退也必须清位，否则下次点击被永久挡住。"""
-    win, _ = _make_win("sid")
-    win._is_destroyed = True
-    win._review_in_flight = True
-    win._on_review_task_ready("sid", {"kind": "ok", "task_description": "x", "file_count": 1}, "")
-    assert win._review_in_flight is False
+    fake = _FakeCard(host)
+    ctl = ui.ChangesController()
+    host._message_batch = [[]]  # 流式中的当前回合：batch 仍空
+    host._batch_cards = [[fake]]
+    monkeypatch.setattr("app.core.infra.window_registry.alive_window_instances", lambda: [host])
+    ctl.restore_open_cards()
+    qtbot.waitUntil(lambda: getattr(fake, "panel", None) is not None)
+    assert len(fake.panel.rows) > 0
+    ctl.close()

@@ -18,7 +18,6 @@ from PyQt5.QtWidgets import QApplication
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
-from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 from app.widgets.message_card import MessageCard  # noqa: E402
 
 PROBE = """
@@ -39,7 +38,6 @@ PROBE = """
 
 def main() -> None:
     app = QApplication([*sys.argv, "-platform", "offscreen"])
-    init_shared_web_profile()
 
     card = MessageCard(role="assistant")
     card.resize(700, 520)

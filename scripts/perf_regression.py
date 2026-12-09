@@ -45,7 +45,6 @@ JSON: {"meta": {...}, "rounds": [每轮数据...], "summary": 聚合指标}
 
 注意
 ----
-- 驱动需先 init_shared_web_profile()（否则懒加载 CodeWebViewer 抛 RuntimeError → qFatal）
 - 运行时 patch _compact_process_heap_after_cleanup 规避 HeapCompact access violation
   （--keep-heapcompact 可关闭 patch，用于验证真实 HeapCompact 行为）
 - 真实 GUI 测量：需可交互桌面会话（QT_QPA_PLATFORM=windows）；RDP/无 GPU
@@ -79,7 +78,6 @@ from PyQt5.QtWidgets import QApplication, QWidget
 QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
 QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
 QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
-from PyQt5.QtWebEngineWidgets import QWebEnginePage, QWebEngineSettings, QWebEngineView  # noqa: F401
 
 # ── 用量请求计数探针（运行时 patch，仅本次进程生效）──
 _FETCH_CALLS: list[dict] = []
@@ -372,11 +370,7 @@ def _run_single_shot(args: argparse.Namespace) -> int:
     app.setStyle("Fusion")
     app.setApplicationName("Drifox")
 
-    # 与 main.py _deferred_startup 一致：初始化共享 WebEngine Profile，
-    # 否则懒加载 CodeWebViewer 时 get_shared_web_profile() 抛 RuntimeError → qFatal abort
-    from app.core.infra.webengine_profile import init_shared_web_profile
 
-    init_shared_web_profile(parent=app)
 
     if not args.keep_heapcompact:
         # 规避 HeapCompact access violation（T1 实测在测试环境偶发崩溃）

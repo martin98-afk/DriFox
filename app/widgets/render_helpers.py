@@ -12,8 +12,7 @@ import orjson as json
 from loguru import logger
 
 from app.tools.registry import DEFAULT_FALLBACK_ICON
-from app.utils.design_tokens import Colors, _get_global_font, scale_font_size
-from app.utils.utils import get_font_family_css
+from app.utils.design_tokens import Colors, _get_global_font, chat_font_family, scale_font_size
 
 # 行内 diff 高亮子系统已抽取至 app/utils/diff_highlight（消除 utils→widgets 反向依赖）。
 # 此处 re-export 供内部渲染管线（format_tool_block 等）与存量引用使用，tests 无需改动。
@@ -96,6 +95,66 @@ def _qrc_icon_exists(prefix: str, icon_name: str) -> bool:
     return exists
 
 
+# qrc svg → data URI 缓存。HTML 里不能写 qrc: 路径：
+# - Servo 宿主没有 qrc scheme 的取图通路，实测 naturalWidth/naturalHeight 恒为 0；
+# - QtWebEngine 把 qrc: 当非白名单 scheme，按 CORS 拦截（见 _code_icon_mask_uri）。
+# 两种后端下 <img src="qrc:/..."> 都只剩破图占位，故统一内联成 data URI。
+_QRC_ICON_DATA_URI_CACHE: dict = {}
+_QRC_ICON_DATA_URI_CACHE_MAX = 256
+_QRC_REGISTERED = False
+
+
+def _ensure_qrc_registered() -> None:
+    """幂等注册 icons_rc / icons_light_rc。
+
+    main.py 已导入两者，正常链路这里是 sys.modules 命中（零成本）；
+    测试、插件独立加载等未走 main 的链路靠这里补齐，否则读字节全空。
+    """
+    global _QRC_REGISTERED
+    if _QRC_REGISTERED:
+        return
+    _QRC_REGISTERED = True
+    try:
+        from app.utils import icons_light_rc, icons_rc  # noqa: F401
+    except Exception:
+        logger.debug("[icon] qrc 资源注册失败", exc_info=True)
+
+
+def qrc_icon_data_uri(icon_name: str) -> str:
+    """qrc svg 图标 → ``data:image/svg+xml;base64,...``；读不到返回空串。
+
+    主题感知：前缀走 ``get_tool_qrc_prefix()``（qrc:/icons 或 qrc:/icons_light），
+    缓存键含前缀，主题切换后自动命中另一份字节。
+    """
+    prefix = get_tool_qrc_prefix()
+    key = f"{prefix}/{icon_name}.svg"
+    cached = _QRC_ICON_DATA_URI_CACHE.get(key)
+    if cached is not None:
+        return cached
+    _ensure_qrc_registered()
+    uri = ""
+    try:
+        import base64
+
+        from PyQt5.QtCore import QFile
+
+        qrc_path = ":" + prefix[len("qrc:"):] if prefix.startswith("qrc:") else prefix
+        f = QFile(f"{qrc_path}/{icon_name}.svg")
+        if f.open(QFile.ReadOnly):
+            try:
+                uri = "data:image/svg+xml;base64," + base64.b64encode(
+                    bytes(f.readAll())
+                ).decode("ascii")
+            finally:
+                f.close()
+    except Exception:
+        uri = ""
+    if len(_QRC_ICON_DATA_URI_CACHE) >= _QRC_ICON_DATA_URI_CACHE_MAX:
+        _QRC_ICON_DATA_URI_CACHE.clear()
+    _QRC_ICON_DATA_URI_CACHE[key] = uri
+    return uri
+
+
 # 预编译正则表达式（模块级别缓存，避免重复编译）
 _CODE_BLOCK_PATTERN = re.compile(r"```[\w]*\n")
 _CODE_BLOCK_FINAL_PATTERN = re.compile(r"```")
@@ -118,6 +177,16 @@ def format_tool_block(
     result_str = str(result) if result else ""
 
     return f"<tool>\nname: {tool_name}\nargs: {args_json}\nresult: {result_str}\nsuccess: {success}\n</tool>"
+
+
+def _tool_font_css() -> str:
+    """工具块字体：跟随骨架 :root 变量，与正文同源且切字体即时生效。
+
+    骨架把正文字体挂在 ``--dfx-font-family``（card_viewers.refresh_font 运行时
+    注入），工具块 HTML 若内联写死族名，切字体后已渲染的卡片不会跟随。
+    非骨架环境（测试/离线渲染）无变量，回退到聊天正文字体。
+    """
+    return f"font-family: var(--dfx-font-family, '{chat_font_family()}');"
 
 
 def _escape_text_for_plain(text: str) -> str:
@@ -815,7 +884,12 @@ def _build_tool_icon_html(
             f"[icon] qrc {prefix}/{icon_name}.svg 不存在，回退到 {DEFAULT_FALLBACK_ICON}"
         )
         icon_name = DEFAULT_FALLBACK_ICON
-    return f'<img src="{prefix}/{icon_name}.svg" style="width:{size}px;height:{size}px;pointer-events:none;" />'
+    # HTML 内不能引用 qrc:（Servo 取图失败、QtWebEngine 按 CORS 拦截），内联为 data URI
+    uri = qrc_icon_data_uri(icon_name)
+    if not uri:
+        logger.debug(f"[icon] qrc {prefix}/{icon_name}.svg 读取失败，跳过图标")
+        return ""
+    return f'<img src="{uri}" style="width:{size}px;height:{size}px;pointer-events:none;" />'
 
 
 def _get_tool_icon(tool_name: str, tool_args: dict = None) -> str:
@@ -910,15 +984,15 @@ def _render_inline_tool(
     # 编辑/子智能体/提问类工具标记 data-keep-in-content：JS 正文分区据此保留在正文（registry 派生）
     _keep_attr = ' data-keep-in-content="true"' if tool_name in _keep_in_content_tools() else ""
     _succ_attr = _tool_success_attr(success)
-    return f"""<div class="tool-block" data-tool-name="{escape(tool_name)}"{tc_id_attr}{_keep_attr}{_succ_attr} style="margin: 4px 0; background: transparent; border: none; border-radius: 6px; box-shadow: none; display: flex; align-items: center; padding: 4px 10px; {get_font_family_css()}">
-        <span style="display: inline-flex; align-items: center; flex: 0 0 auto;">
+    return f"""<div class="tool-block" data-tool-name="{escape(tool_name)}"{tc_id_attr}{_keep_attr}{_succ_attr} style="margin: 4px 0; background: transparent; border: none; border-radius: 6px; box-shadow: none; display: flex; align-items: center; padding: 4px 10px; {_tool_font_css()}">
+        <span style="display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto;">
             <span style="position:relative;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex:0 0 auto;">
                 {icon_html}
                 {badge_html}
             </span>
-            <span style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; line-height: 22px; color: {Colors.TOOL_TITLE_MCP if tool_name.startswith('mcp__') else Colors.TOOL_TITLE}; font-size: {scale_font_size(13)}px; font-weight: 500;">{escape(cn_name)}</span>
+            <span class="tool-result-title" style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; line-height: 22px; color: {Colors.TOOL_TITLE_MCP if tool_name.startswith('mcp__') else Colors.TOOL_TITLE}; font-size: {scale_font_size(13)}px; font-weight: 500;">{escape(cn_name)}</span>
         </span>
-        <span style="flex: 1 1 auto; min-width: 0; text-align: left; color: var(--text-secondary); font-size: {scale_font_size(11)}px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: 12px;">
+        <span class="tool-result-preview" style="flex: 1 1 auto; min-width: 0; text-align: left; color: var(--text-secondary); font-size: {scale_font_size(11)}px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: 12px;">
             {preview_html}
         </span>
     </div>"""
@@ -947,7 +1021,7 @@ def _render_text_output(result: str, tool_name: str = "", tool_args: dict = None
     if not raw.strip():
         return ""
     tool_args = tool_args or {}
-    _gf = _get_global_font()  # 用户主题全局字体
+    _gf = chat_font_family()  # 正文中文字形回退（等宽族无中文字形）
 
     # ── 插件自定义渲染闭包优先（工具完成框渲染插件化） ──
     try:
@@ -994,7 +1068,7 @@ def _render_text_output(result: str, tool_name: str = "", tool_args: dict = None
             copy_btn = ""
     return f"""
     <div style="position:relative;">
-    <pre style="margin:0;padding:10px 12px;background:var(--panel-soft);color:var(--text);font-family:'{_gf}',Consolas,monospace;font-size:{scale_font_size(13)}px;line-height:1.5;white-space:pre-wrap;word-break:break-word;max-height:520px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;">{escape(raw)}</pre>{copy_btn}</div>{note}"""
+    <pre style="margin:0;padding:10px 12px;background:var(--panel-soft);color:var(--text);font-family:Consolas,Menlo,var(--dfx-font-family,'{_gf}'),monospace;font-size:{scale_font_size(13)}px;line-height:1.5;white-space:pre-wrap;word-break:break-word;max-height:520px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;">{escape(raw)}</pre>{copy_btn}</div>{note}"""
 
 
 def _keep_in_content_tools() -> frozenset:
@@ -1114,7 +1188,7 @@ def render_tool_block(
             # CSS 类按主题自适应（浅色用 --text-muted，深色用 #6e7681）。
             # 之前写死 rgba(255,255,255,0.3) 在浅色背景下几乎不可见。
             diff_stats_html = f"""
-            <span class="tool-diff-stats" style="font-size: {scale_font_size(11)}px; {get_font_family_css()}">
+            <span class="tool-diff-stats" style="font-size: {scale_font_size(11)}px; {_tool_font_css()}">
                 <span class="tool-diff-stats__add" style="color: #39d353; font-weight: 600;">+{added}</span>
                 <span class="tool-diff-stats__sep">/</span>
                 <span class="tool-diff-stats__del" style="color: #f85149; font-weight: 600;">-{deleted}</span>
@@ -1137,17 +1211,22 @@ def render_tool_block(
         desc_text = str(tool_args.get("description") or "").strip()
     title_text = desc_text or cn_name
     # 标题位不挂 title：文案与可见文字同文，hover 只是把同一句话再弹一遍。
-    # 描述不截断：宁可右侧路径被挤掉，也要把「这一步做什么」完整摆出来
+    # 标题可换行；空间不足时路径和差异统计作为一组排在它下方。
     path_arg = _tool_path_arg(tool_args)
     preview_text = args_preview
     preview_is_path = False
-    if desc_text:
-        # 有描述时右侧专放文件路径（事实信息），整段可点
+    if desc_text or (_native in _DIFF_LINK_TOOLS and path_arg):
+        # 编辑卡直接显示路径，完整地址保留在点击载荷中。
         preview_text = _shorten_path(path_arg)
         preview_is_path = bool(path_arg)
     elif len(preview_text) > 80:
         # 无描述时保持原预览，只对超长串做首尾缩短（尾部通常是文件名）
         preview_text = _shorten_path(preview_text, 80)
+    # 插件声明的点击目标（registry.metadata["preview_target"]）：点击标记打在
+    # 右侧预览文字上——标题说的是「做了什么」，预览才是目标对象本身。
+    preview_target = ""
+    if _sub_reg and success is not False:
+        preview_target = ToolRegistry.get_instance().preview_target(_native, tool_args, result) or ""
     preview_span = ""
     # 只有编辑类工具（edit / multi_edit / write）的路径才带 tool_call_id：宿主据此
     # 反查该次调用的 diff 交给接管方渲染差异。其余工具带 call_id 只会让宿主白查一遍。
@@ -1161,18 +1240,16 @@ def render_tool_block(
             preview_inner = (
                 _linkify_path(preview_text, path_arg, _link_call_id) or escape(preview_text)
             )
-        preview_span = f'''<span style="color: var(--text-secondary); font-size: {scale_font_size(11)}px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+        if preview_target:
+            preview_inner = (
+                f'<span class="tool-path-link" data-preview-tool="{escape(_native)}" '
+                f'data-preview-target="{escape(preview_target)}">{preview_inner}</span>'
+            )
+        preview_span = f'''<span class="tool-result-preview" style="color: var(--text-secondary); font-size: {scale_font_size(11)}px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
                 {preview_inner}
             </span>'''
 
     title_html = escape(title_text)
-    if _sub_reg and success is not False:
-        target = ToolRegistry.get_instance().preview_target(_native, tool_args, result)
-        if target:
-            title_html = (
-                f'<span class="tool-path-link" data-preview-tool="{escape(_native)}" '
-                f'data-preview-target="{escape(target)}" title="打开预览">{title_html}</span>'
-            )
 
     # 生成哈希 key（折叠块懒注入的早返回也要用，故提前到内容构造之前）
     block_seed = "|".join(
@@ -1191,29 +1268,29 @@ def render_tool_block(
     #   无折叠态（render_mode="expand"，body 本应常展开）→ 工具区整体折叠时
     #     用户同样看不到，展开工具区时批量注入（历史卡典型场景）。
     # 无 tool_call_id 的块无法反查源文本，不懒化（否则展开后永久空白）。
+    metadata = (
+        f'<span class="tool-result-meta">{preview_span}{diff_stats_html}</span>'
+        if preview_span or diff_stats_html else ""
+    )
+    head_spans = f"""<span class="tool-result-icon">{icon_html}{badge_html}</span>
+        <span class="tool-result-labels">
+            <span class="tool-result-title">{title_html}</span>
+            {metadata}
+        </span>"""
+
     def _lazy_body_shell() -> str:
         """body 内容不构造的空占位骨架（折叠态 / 不可见态共用一份模板）。"""
         _keep_attr = ' data-keep-in-content="true"' if tool_name in _keep_in_content_tools() else ""
-        _head_spans = f"""<span style="display: inline-flex; align-items: center; gap: 14px; flex: 0 0 auto;">
-            <span style="position:relative;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex:0 0 auto;">
-                {icon_html}
-                {badge_html}
-            </span>
-            <span style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; line-height: 22px; {get_font_family_css()}">{title_html}</span>
-        </span>
-        <span style="display: flex; align-items: center; gap: 8px; margin-left: 10px; min-width: 0; flex: 1 1 auto; justify-content: flex-start; overflow: hidden;">
-            {preview_span}{diff_stats_html}
-        </span>"""
         if no_collapse:
             return f"""<div class="tool-block tool-block--no-collapse" data-block-key="{block_key}" data-lazy-body="1" data-tool-name="{escape(tool_name)}" data-tool-call-id="{escape(tool_call_id or "")}"{_keep_attr}{_succ_attr} style="margin: 4px 0; background: transparent; border-radius: 6px;">
-    <div class="tool-block__header" style="cursor: default; padding: 4px 10px; color: {title_color}; font-size: {scale_font_size(13)}px; font-weight: 500; display: flex; align-items: center; gap: 6px; width: 100%; overflow: hidden; background: transparent; border: none; text-align: left; box-sizing: border-box; {get_font_family_css()}">
-        {_head_spans}
+    <div class="tool-block__header" style="cursor: default; padding: 4px 10px; color: {title_color}; font-size: {scale_font_size(13)}px; font-weight: 500; display: flex; align-items: center; gap: 6px; width: 100%; overflow: hidden; background: transparent; border: none; text-align: left; box-sizing: border-box; {_tool_font_css()}">
+        {head_spans}
     </div>
     <div class="tool-block__body" style="padding: 0 8px 4px;"></div>
 </div>"""
         return f"""<div class="cm-collapsible tool-block" data-block-key="{block_key}" data-expanded="false" data-lazy-body="1" data-tool-name="{escape(tool_name)}" data-tool-call-id="{escape(tool_call_id or "")}"{_keep_attr}{_succ_attr} style="margin: 4px 0; background: transparent; border-radius: 6px;">
-    <button type="button" class="cm-collapsible__summary tool-block__summary" aria-expanded="false" style="cursor: pointer; padding: 4px 10px; color: {title_color}; font-size: {scale_font_size(13)}px; font-weight: 500; display: flex; align-items: center; gap: 6px; width: 100%; overflow: hidden; background: transparent; border: none; text-align: left; box-sizing: border-box; {get_font_family_css()}">
-        {_head_spans}
+    <button type="button" class="cm-collapsible__summary tool-block__summary" aria-expanded="false" style="cursor: pointer; padding: 4px 10px; color: {title_color}; font-size: {scale_font_size(13)}px; font-weight: 500; display: flex; align-items: center; gap: 6px; width: 100%; overflow: hidden; background: transparent; border: none; text-align: left; box-sizing: border-box; {_tool_font_css()}">
+        {head_spans}
         <span class="cm-collapsible__chevron" aria-hidden="true" style="flex: 0 0 auto; margin-left: auto;"></span>
     </button>
     <div class="cm-collapsible__body" style="height:0;opacity:0;overflow:hidden;"></div>
@@ -1346,17 +1423,8 @@ def render_tool_block(
         # 禁用折叠框渲染：无 cm-collapsible 交互，标题栏 + body 直接展示
         _keep_attr = ' data-keep-in-content="true"' if tool_name in _keep_in_content_tools() else ""
         return f"""<div class="tool-block tool-block--no-collapse" data-tool-name="{escape(tool_name)}" data-tool-call-id="{escape(tool_call_id or "")}"{_keep_attr}{_succ_attr} style="margin: 4px 0; background: transparent; border-radius: 6px;">
-    <div class="tool-block__header" style="cursor: default; padding: 4px 10px; color: {title_color}; font-size: {scale_font_size(13)}px; font-weight: 500; display: flex; align-items: center; gap: 6px; width: 100%; overflow: hidden; background: transparent; border: none; text-align: left; box-sizing: border-box; {get_font_family_css()}">
-        <span style="display: inline-flex; align-items: center; gap: 14px; flex: 0 0 auto;">
-            <span style="position:relative;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex:0 0 auto;">
-                {icon_html}
-                {badge_html}
-            </span>
-            <span style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; line-height: 22px; {get_font_family_css()}">{title_html}</span>
-        </span>
-        <span style="display: flex; align-items: center; gap: 8px; margin-left: 10px; min-width: 0; flex: 1 1 auto; justify-content: flex-start; overflow: hidden;">
-            {preview_span}{diff_stats_html}
-        </span>
+    <div class="tool-block__header" style="cursor: default; padding: 4px 10px; color: {title_color}; font-size: {scale_font_size(13)}px; font-weight: 500; display: flex; align-items: center; gap: 6px; width: 100%; overflow: hidden; background: transparent; border: none; text-align: left; box-sizing: border-box; {_tool_font_css()}">
+        {head_spans}
     </div>
     <div class="tool-block__body" style="padding: 0 8px 4px;">
         {expanded_content}
@@ -1365,17 +1433,8 @@ def render_tool_block(
 
     _keep_attr = ' data-keep-in-content="true"' if tool_name in _keep_in_content_tools() else ""
     return f"""<div class="cm-collapsible tool-block" data-block-key="{block_key}" data-expanded="{expanded_attr}" data-tool-name="{escape(tool_name)}" data-tool-call-id="{escape(tool_call_id or "")}"{_keep_attr}{_succ_attr} style="margin: 4px 0; background: transparent; border-radius: 6px;">
-    <button type="button" class="cm-collapsible__summary tool-block__summary" aria-expanded="{expanded_attr}" style="cursor: pointer; padding: 4px 10px; color: {title_color}; font-size: {scale_font_size(13)}px; font-weight: 500; display: flex; align-items: center; gap: 6px; width: 100%; overflow: hidden; background: transparent; border: none; text-align: left; box-sizing: border-box; {get_font_family_css()}">
-        <span style="display: inline-flex; align-items: center; gap: 14px; flex: 0 0 auto;">
-            <span style="position:relative;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex:0 0 auto;">
-                {icon_html}
-                {badge_html}
-            </span>
-            <span style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; line-height: 22px; {get_font_family_css()}">{title_html}</span>
-        </span>
-        <span style="display: flex; align-items: center; gap: 8px; margin-left: 10px; min-width: 0; flex: 1 1 auto; justify-content: flex-start; overflow: hidden;">
-            {preview_span}{diff_stats_html}
-        </span>
+    <button type="button" class="cm-collapsible__summary tool-block__summary" aria-expanded="{expanded_attr}" style="cursor: pointer; padding: 4px 10px; color: {title_color}; font-size: {scale_font_size(13)}px; font-weight: 500; display: flex; align-items: center; gap: 6px; width: 100%; overflow: hidden; background: transparent; border: none; text-align: left; box-sizing: border-box; {_tool_font_css()}">
+        {head_spans}
         <span class="cm-collapsible__chevron" aria-hidden="true" style="flex: 0 0 auto; margin-left: auto;"></span>
     </button>
     <div class="cm-collapsible__body"{body_style}>

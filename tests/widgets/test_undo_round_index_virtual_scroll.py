@@ -272,7 +272,8 @@ def test_round_diff_stats_uses_source_message_not_stale_round_index():
             {"role": "assistant", "content": "a1", "timestamp": "2026-11-06 01:00:30", "ts_ms": 1030},
         ]
     )
-    widget = mw.OpenAIChatToolWindow.__new__(mw.OpenAIChatToolWindow)
     card = _FakeCard(role="assistant", round_index=0)  # 偏小：被虚拟滚动重编号过
     card._source_message = {"ts_ms": 1030}
-    assert widget._find_round_index_from_card_source(session, card) == 1
+    from importlib import import_module
+
+    assert import_module("plugins.system-file-changes.ui.card_diff").find_card_round(session, card) == 1

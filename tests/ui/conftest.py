@@ -2,7 +2,6 @@
 """tests/ui 脚手架（S3b）：A 档全链 UI 测试固定设施。
 
 S2 硬约束（全部融入，见各 fixture/docstring）：
-- QtWebEngineWidgets 先于 QApplication import（本模块顶部即 import）
 - 共享测试引导在导入应用之前启用 Qt offscreen 平台
 - 全程零 runJavaScript（渲染证据用高度回报信号 + grab 像素）
 - DRIFOX_DATA_DIR 指向临时目录（不碰用户 ~/.drifox，也不碰仓库 .drifox）
@@ -31,17 +30,12 @@ if backend := os.environ.get("DRIFOX_UI_RENDER_BACKEND"):
         raise ValueError("DRIFOX_UI_RENDER_BACKEND 仅支持 hardware / software")
     write_text_keep_eol(_UI_DATA_DIR / "app.config", json.dumps({"Render": {"RenderBackend": backend}}))
 
-# 渲染前置链（与 main.py 同源）：QtWebEngine 首次初始化前必须换算好
-# QT_OPENGL / QT_ANGLE_PLATFORM / QTWEBENGINE_CHROMIUM_FLAGS——S2 POC 与
-# S3b 实测：漏掉这步 QWebEngineProfile 构造直接 AV（access violation）
+# 与生产入口使用相同的 Qt 渲染设置。
 from app.utils.render_env import apply_render_env, default_config_path  # noqa: E402
 
 _RENDER_SETTINGS = apply_render_env(default_config_path())
 
-# QtWebEngineWidgets 必须先于 QApplication 创建（S2 注意点 1）；
-# 此处 import 即满足「先于 app 构建链中的 QApplication」时序
 from PyQt5.QtWidgets import QApplication  # noqa: E402
-from PyQt5.QtWebEngineWidgets import QWebEngineView  # noqa: F401,E402
 
 pytest_plugins = ["pytestqt"]
 
@@ -67,18 +61,22 @@ def ui_app(request):
     from PyQt5.QtCore import QCoreApplication, QEvent, Qt
 
     # AA 属性必须在 QApplication 创建前设置（main.py 同款双属性）
-    if _RENDER_SETTINGS.get("use_open_gles", True):
-        QCoreApplication.setAttribute(Qt.AA_UseOpenGLES)
-    if _RENDER_SETTINGS.get("share_gl_contexts", True):
-        QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
-    app = QApplication.instance() or QApplication([])
+    app = QApplication.instance()
+    if app is None:
+        if _RENDER_SETTINGS.get("use_open_gles", True):
+            QCoreApplication.setAttribute(Qt.AA_UseOpenGLES)
+        if _RENDER_SETTINGS.get("share_gl_contexts", True):
+            QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
+        app = QApplication([])
+    else:
+        # 组合运行时先销毁前一组测试遗留的控件，再初始化全窗口主题。
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        app.processEvents()
     assert app is not None
 
     from app.utils.config import Settings
-    from app.core.infra.webengine_profile import init_shared_web_profile
     from qfluentwidgets import setFontFamilies, setTheme, Theme
 
-    init_shared_web_profile(app)  # main.py 启动链同款：卡片渲染前置依赖
     settings = Settings.get_instance()
     try:
         setTheme(Theme.LIGHT if settings.theme_mode.value == "light" else Theme.DARK)

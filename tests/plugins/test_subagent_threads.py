@@ -319,6 +319,128 @@ def test_mail_survives_session_switch_and_restart(store, manager, tmp_path, monk
     assert len(sent) == 1
 
 
+def _prepare_delivery(store, manager, tmp_path, monkeypatch, terminal="error", event_age=None, messages=None):
+    from app.core.store.session_store import SessionStore
+
+    monkeypatch.setattr(SessionStore, "_instance", None)
+    history = SessionStore(str(tmp_path)).session_repo
+    assert history.save({"session_id": "session", "messages": list(messages or [])})
+    start(store)
+    store.finish("first", terminal, "boom")
+    if event_age is not None:
+        store.execute(f"UPDATE {store.inbox} SET created_at=datetime('now', ?)", (event_age,))
+    sent = []
+
+    def send(text, **params):
+        sent.append((text, params))
+        return True
+
+    manager._current_session = lambda: SimpleNamespace(session_id="session", messages=list(messages or []))
+    manager._session_storage = lambda: history
+    manager.set_session_send(send)
+    return sent
+
+
+def _msg_at(hours_ago):
+    from datetime import datetime, timedelta
+
+    ts = (datetime.now() - timedelta(hours=hours_ago)).strftime("%Y-%m-%d %H:%M:%S")
+    return {"role": "user", "content": "probe", "timestamp": ts}
+
+
+def test_failed_final_does_not_start_turn_when_idle(store, manager, tmp_path, monkeypatch):
+    """失败终态在空闲会话不补发：否则打开会话就被旧失败开一轮。"""
+    sent = _prepare_delivery(store, manager, tmp_path, monkeypatch, terminal="error")
+    manager._engine_busy_getter = lambda: False
+    manager.deliver_parent_events()
+    assert not sent
+    assert not store.deliveries("session")
+
+
+def test_interrupted_final_suppressed_when_idle(store, manager, tmp_path, monkeypatch):
+    """崩溃恢复的 interrupted 同样按失败类处理：只进面板，不自动开轮。"""
+    sent = _prepare_delivery(store, manager, tmp_path, monkeypatch, terminal="interrupted")
+    manager._engine_busy_getter = lambda: False
+    manager.deliver_parent_events()
+    assert not sent
+    assert not store.deliveries("session")
+
+
+def test_failed_final_still_injected_while_streaming(store, manager, tmp_path, monkeypatch):
+    """流式中仍按原通道静默注入，不丢失败信息。"""
+    sent = _prepare_delivery(store, manager, tmp_path, monkeypatch, terminal="stalled")
+    manager._engine_busy_getter = lambda: True
+    manager.deliver_parent_events()
+    assert len(sent) == 1
+    assert sent[0][1]["event_id"] == "final-first"
+    assert "[stalled]" in sent[0][0]
+
+
+def test_failed_final_default_busy_still_delivers(store, manager, tmp_path, monkeypatch):
+    """未注入判忙回调时保守按繁忙：维持原补投行为，不静默吞通知。"""
+    sent = _prepare_delivery(store, manager, tmp_path, monkeypatch, terminal="error")
+    manager._engine_busy_getter = None
+    manager.deliver_parent_events()
+    assert len(sent) == 1
+
+
+def test_history_session_final_only_marked_acknowledged(store, manager, tmp_path, monkeypatch):
+    """事件早于会话最后活动：打开历史会话只标记已读，成功类也不补发。"""
+    sent = _prepare_delivery(
+        store,
+        manager,
+        tmp_path,
+        monkeypatch,
+        terminal="finished",
+        event_age="-2 hours",
+        messages=[_msg_at(0)],
+    )
+    manager._engine_busy_getter = lambda: False
+    manager.deliver_parent_events()
+    assert not sent
+    assert not store.deliveries("session")
+
+
+def test_success_final_newer_than_last_activity_delivers(store, manager, tmp_path, monkeypatch):
+    """任务在用户离开后才结束：事件晚于最后活动，回来时照常补投一次。"""
+    sent = _prepare_delivery(
+        store,
+        manager,
+        tmp_path,
+        monkeypatch,
+        terminal="finished",
+        messages=[_msg_at(2)],
+    )
+    manager._engine_busy_getter = lambda: False
+    manager.deliver_parent_events()
+    assert len(sent) == 1
+    assert sent[0][1]["event_id"] == "final-first"
+
+
+def test_fresh_success_final_delivers_once(store, manager, tmp_path, monkeypatch):
+    """没有历史活动时，刚结束的成功结果照常补投一次。"""
+    sent = _prepare_delivery(store, manager, tmp_path, monkeypatch, terminal="finished")
+    manager._engine_busy_getter = lambda: False
+    manager.deliver_parent_events()
+    assert len(sent) == 1
+    assert sent[0][1]["event_id"] == "final-first"
+
+
+def test_legacy_inbox_without_created_at_migrates(store):
+    """旧库（无 created_at 列）自动补列；旧行 NULL 由投递侧按历史处理。"""
+    store.execute(
+        f"CREATE TABLE {store.inbox} (seq INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "event_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL, thread_id TEXT NOT NULL, "
+        "turn_id TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, terminal TEXT NOT NULL DEFAULT '', "
+        "answer TEXT, acknowledged INTEGER NOT NULL DEFAULT 0, lease_until REAL NOT NULL DEFAULT 0, "
+        "lease_owner TEXT NOT NULL DEFAULT '')"
+    )
+    store.ensure()
+    assert store.execute(f"SELECT created_at FROM {store.inbox} LIMIT 1") == []
+    store.ready = False  # 模拟另一窗口启动：重走 ensure 的探测/补列分支
+    store.ensure()  # 已迁移后重复调用必须幂等（多窗口启动路径）
+
+
 def test_multi_wait_report_question_and_targeted_answer(store, manager, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 

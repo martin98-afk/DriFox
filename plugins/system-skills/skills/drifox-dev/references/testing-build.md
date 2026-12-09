@@ -68,7 +68,7 @@ python build.py                   # Windows + Linux
 ## 三、打包要点（`build.py`）
 
 - 模式：**`--onedir --windowed --name=Drifox`**（不是 onefile；`pyproject.toml` 里的 `[tool.pyinstaller]` onefile 标记与 build.py 不一致，以 build.py 为准）。
-- `--add-data`：`plugins`、mermaid vendor（`chromium83-polyfill.js` + `mermaid.min.js`，无 CDN 降级）、KaTeX 整目录（js+css+fonts，相对路径引字体）。
+- `--add-data`：`plugins`、mermaid vendor（`mermaid-svg-metrics.js` + `mermaid.min.js`，无 CDN 降级）、KaTeX 整目录（js+css+fonts，相对路径引字体）。
 - `--hidden-import`：gateway adapter（importlib 动态加载，PyInstaller 扫不到）。
 - `--exclude-module`：插件自包含依赖（由插件 `deps/` 运行时提供）。
 - **绝不能删的 DLL**（删了都是血案）：

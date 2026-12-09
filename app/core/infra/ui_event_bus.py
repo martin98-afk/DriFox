@@ -37,6 +37,9 @@ EV_WORKBENCH_BADGES_CHANGED = "workbench.badges_changed"
 # 工作台页签集合已变化（register_workbench_tab 后发布，WorkbenchPanel 订阅并
 # 重跑 sync_plugin_pages reconcile——热加载新插件页时无需重启即可见）。payload: 无
 EV_WORKBENCH_TABS_CHANGED = "workbench.tabs_changed"
+# 侧栏插件条目集合/分组已变化（refresh_ui_plugins 真正重建后发布）。
+# 消费方：自行渲染插件入口的插件（能力池 plugin.entries）。payload: window_id
+EV_PLUGIN_ENTRIES_CHANGED = "plugin.entries_changed"
 # 宿主判定「该生成标题」后发布，插件据此调 model.complete。
 # payload: window_id, session_id, messages, fallback
 EV_TITLE_REQUEST = "title.request"

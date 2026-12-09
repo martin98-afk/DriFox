@@ -1,6 +1,6 @@
 [project]
 name = "drifox"
-version = "0.7.11"
+version = "0.8.0b0"
 description = "DriFox - AI Chat Desktop Application"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -23,7 +23,6 @@ classifiers = [
 # 核心运行时依赖
 dependencies = [
     "PyQt5>=5.15.0,<5.15.16",
-    "PyQtWebEngine>=5.15.0,<5.15.7",
     "PyQt-Fluent-Widgets",
     "loguru>=0.7.0",
     "openai>=1.0.0",
@@ -52,9 +51,8 @@ dependencies = [
     # LSP 集成 (Language Server Protocol)
     "pygls>=2.0.0",
     "lsprotocol",
-    # Windows 平台上 pyqt5-qt5 / pyqtwebengine-qt5 仅 5.15.2 提供 win_amd64 wheel
+    # Windows 平台上 pyqt5-qt5 仅 5.15.2 提供 win_amd64 wheel
     "pyqt5-qt5>=5.15.2,<5.15.3; sys_platform == 'win32'",
-    "pyqtwebengine-qt5>=5.15.2,<5.15.3; sys_platform == 'win32'",
     "pywinpty>=3.0.5 ; sys_platform == 'win32'",
     "keyring>=25.0.0",
     # keyring 的 Windows 凭证库后端（WinVaultKeyring）需要 win32cred。keyring 会优先
@@ -156,7 +154,7 @@ markers = [
     "perf: 性能基准测试（测量响应时间）",
     "perf_long: 长时间运行时压测（≥30s/场景，需 QApplication）",
     "stress: 压力测试（连续调用验证稳定性）",
-    "ui: A 档全链 UI 测试（完整主窗口 + WebEngine，需显式 pytest tests/ui -m ui）",
+    "ui: A 档全链 UI 测试（完整主窗口 + Servo，需显式 pytest tests/ui -m ui）",
 ]
 
 # 构建系统配置

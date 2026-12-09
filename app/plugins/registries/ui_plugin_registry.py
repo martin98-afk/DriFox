@@ -33,6 +33,23 @@ from app.plugins.contracts.ui_page import WorkspacePageInfo as WorkspacePageInfo
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+def _create_floating_card(widget_class, parent):
+    """构造中止时摘除已挂到容器的半成品卡片，避免旧标签信号继续运行。"""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QWidget
+
+    existing = set(parent.children())
+    try:
+        return widget_class(parent=parent)
+    except Exception:
+        for widget in parent.findChildren(QWidget, options=Qt.FindDirectChildrenOnly):
+            if widget not in existing and isinstance(widget, widget_class):
+                widget.hide()
+                widget.setParent(None)
+                QWidget.deleteLater(widget)
+        raise
+
+
 def _capabilities_for(plugin_name: str, win):
     """按插件名构建能力池；不可用时返回 None。"""
     if win is None:
@@ -578,6 +595,8 @@ class CardInlinePanelInfo:
     order: int = 100
     metadata: Dict[str, Any] = field(default_factory=dict)
     history_loader: Optional[Callable[..., Any]] = None
+    title: str = ""
+    icon: str = ""
 
 @dataclass(frozen=True)
 class TitlebarTabInfo:
@@ -1700,6 +1719,9 @@ class UIPluginRegistry:
         order: int = 100,
         metadata: Optional[Dict[str, Any]] = None,
         history_loader: Optional[Callable[..., Any]] = None,
+        *,
+        title: str = "",
+        icon: str = "",
     ) -> None:
         """注册消息卡片内嵌面板（同 panel_id 后注册覆盖）。
 
@@ -1722,6 +1744,8 @@ class UIPluginRegistry:
             order=order,
             metadata=metadata or {},
             history_loader=history_loader,
+            title=title,
+            icon=icon,
         )
 
     def get_card_inline_panel(self, panel_id: str) -> Optional[CardInlinePanelInfo]:
@@ -1806,7 +1830,7 @@ class UIPluginRegistry:
             ensure = getattr(card, "ensure_inline_panel", None)
             if not callable(ensure):
                 return
-            panel = ensure(info.panel_id)
+            panel = ensure(info.panel_id, collapsed=True) if info.title else ensure(info.panel_id)
             if panel is None:
                 continue
             restore = getattr(panel, "restore_items", None)
@@ -3800,7 +3824,7 @@ class UIPluginRegistry:
             if container is None:
                 return
             # 以容器为父级创建卡片 widget
-            widget = card_info.widget_class(parent=container)
+            widget = _create_floating_card(card_info.widget_class, container)
 
             # Phase G：dock 堆叠声明 — widget 属性优先于注册元数据
             # （容器侧 CardManager.is_card_stackable 按 property 查询）
@@ -3987,7 +4011,7 @@ class UIPluginRegistry:
         win_instances = self._card_widget_instances.setdefault(window_id, {})
         widget = win_instances.get(card_id)
         if widget is None:
-            widget = card_info.widget_class(parent=panel)
+            widget = _create_floating_card(card_info.widget_class, panel)
             if card_info.metadata.get("stack"):
                 try:
                     widget.setProperty("stackInDock", True)
@@ -4336,6 +4360,9 @@ class UIPluginRegistry:
             module = importlib.util.module_from_spec(spec)
             self._plugin_paths[plugin_name] = str(plugin_path)
             sys.modules[module_name] = module
+            from app.plugins.loaders.webview_imports import bind_ui_webview_imports
+
+            bind_ui_webview_imports(module, ui_init.parent)
             spec.loader.exec_module(module)
             register_func = getattr(module, "register_ui", None)
             if register_func is None:

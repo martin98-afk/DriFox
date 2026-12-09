@@ -1,12 +1,19 @@
 """让 WebEngine 消息截图逐帧执行，PNG 压缩与文件写入交给后台线程。"""
 
 from concurrent.futures import Executor, Future
-from typing import Any, Generator
+from enum import Enum, auto
+from typing import TYPE_CHECKING, Any, Generator
 
 from PyQt5 import sip
 from PyQt5.QtCore import QIODevice, QObject, QSaveFile, QTimer, pyqtSignal
 from PyQt5.QtGui import QImage
-from PyQt5.QtWebEngineWidgets import QWebEngineView
+
+if TYPE_CHECKING:
+    from app.widgets.card_viewers import CodeWebViewer
+
+
+class CaptureStep(Enum):
+    FRAME = auto()
 
 
 def _write_png(image: QImage, path: str) -> None:
@@ -23,7 +30,7 @@ def _write_png(image: QImage, path: str) -> None:
 class MessagePngExport(QObject):
     finished = pyqtSignal(str, str)
 
-    def __init__(self, view: QWebEngineView, path: str, capture: Generator[str | None, Any, QImage], pool: Executor):
+    def __init__(self, view: "CodeWebViewer", path: str, capture: Generator[str | CaptureStep | None, Any, QImage], pool: Executor):
         super().__init__(view)
         self.view = view
         self.path = path
@@ -57,7 +64,10 @@ class MessagePngExport(QObject):
                 self.writer = self.pool.submit(_write_png, done.value, self.path)
                 self.resume.start(0)
                 return
-            if script is None:
+            if script is CaptureStep.FRAME:
+                self.timeout.start(5000)
+                self.view.captureFrame(self._on_reply)
+            elif script is None:
                 self.resume.start(16)
             else:
                 self.timeout.start(2500)

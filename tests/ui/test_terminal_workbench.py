@@ -1,4 +1,4 @@
-"""通过真实插件入口、Qt 键盘和 WebEngine 验证终端。"""
+"""通过真实插件入口、Qt 键盘和 Servo 验证终端。"""
 
 import sys
 from pathlib import Path
@@ -19,10 +19,10 @@ pytestmark = pytest.mark.ui
 def terminal_text(view):
     results = []
     loop = QEventLoop()
-    from PyQt5.QtWebEngineWidgets import QWebEngineView
+    from app.widgets.servo_view import ServoView
 
-    web = view if isinstance(view, QWebEngineView) else view.findChild(QWebEngineView)
-    web.page().toPlainText(lambda value: (results.append(value), loop.quit()))
+    web = view if isinstance(view, ServoView) else view.findChild(ServoView)
+    web.runJavaScript("document.body?.innerText || ''", lambda value: (results.append(value or ""), loop.quit()))
     QTimer.singleShot(1000, loop.quit)
     loop.exec()
     return results[0] if results else None
@@ -49,19 +49,19 @@ def test_project_shell_keyboard_appearance_and_close(qtbot, tmp_path):
     # 宿主字体是比例字体时 xterm 必须退回系统等宽字体，否则字符被撑开错位。
     from PyQt5.QtGui import QFontDatabase, QFontInfo
 
-    fixed = QFontInfo(QFontDatabase.systemFont(QFontDatabase.FixedFont)).family()
-    assert group.appearance["monospace"][-1] == fixed
+    fixed = QFontInfo(QFontDatabase.systemFont(QFontDatabase.FixedFont))
+    assert group.appearance["monospace"][-1] == (fixed.family() if fixed.fixedPitch() else "monospace")
     # 文件内容不出现在输入行，只有 shell 确实在目标目录执行命令才会命中。
     (tmp_path / "marker.txt").write_bytes(b"WORKBENCH-READY\n")
     qtbot.waitUntil(lambda: bool(terminal_text(view).strip()), timeout=15000)
     command = "type marker.txt" if sys.platform == "win32" else "cat marker.txt"
-    QTest.keyClicks(view.focusProxy(), command)
-    QTest.keyClick(view.focusProxy(), Qt.Key.Key_Return)
+    QTest.keyClicks(view, command)
+    QTest.keyClick(view, Qt.Key.Key_Return)
     qtbot.waitUntil(lambda: "WORKBENCH-READY" in terminal_text(view), timeout=10000)
 
     # 从底部点轨道中央，再抓住滑块拖到顶端，直接检查实际可见的历史输出。
     (tmp_path / "marker.txt").write_bytes(b"".join(f"log-row-{i:03}\n".encode() for i in range(200)))
-    target = view.focusProxy()
+    target = view.focusProxy() or view
     QTest.keyClicks(target, command)
     QTest.keyClick(target, Qt.Key.Key_Return)
     qtbot.waitUntil(lambda: "log-row-199" in terminal_text(view))
@@ -123,7 +123,7 @@ def test_narrow_terminal_help_and_resize(qtbot, tmp_path):
     page.resize(370, 1100)
     place_offscreen(page)
     view = page._stack.currentWidget().tabs.currentWidget()
-    target = view.focusProxy()
+    target = view.focusProxy() or view
 
     def run(command):
         QTest.keyClicks(target, command)
@@ -287,7 +287,7 @@ def test_background_task_from_tool_to_terminal(qtbot, tmp_path, monkeypatch):
         assert task.status == "running"
         view = open_record()
         qtbot.waitUntil(lambda: "first output" in (terminal_text(view) or ""))
-        target = view.focusProxy().focusProxy()
+        target = view.focusProxy() or view
         QTest.keyClicks(target, "ok")
         QTest.keyClick(target, Qt.Key.Key_Return)
         qtbot.waitUntil(lambda: "answer=ok" in (terminal_text(view) or ""))

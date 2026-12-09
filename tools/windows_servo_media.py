@@ -1,0 +1,40 @@
+"""为 Windows Servo 媒体宿主收集独立运行所需的 GStreamer DLL 和许可证。"""
+
+import json
+from pathlib import Path
+
+
+def collect_media_runtime(host: Path, sdk: Path, servo_source: Path):
+    import pefile
+
+    files = {host}
+    plugins = sdk / "lib" / "gstreamer-1.0"
+    # 使用与本次编译同一版 Servo 的插件清单；上游格式是带行注释和末尾逗号的数组。
+    for platform in ("common", "windows"):
+        manifest = servo_source / "gstreamer_plugin_lists" / f"{platform}.rs.in"
+        lines = (line.partition("//")[0].strip() for line in manifest.read_text(encoding="utf-8").splitlines())
+        names = json.loads("".join(lines).replace(",]", "]"))
+        files.update(plugins / f"{name}.dll" for name in names)
+
+    pending = list(files)
+    imports = [pefile.DIRECTORY_ENTRY[key] for key in ("IMAGE_DIRECTORY_ENTRY_IMPORT", "IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT")]
+    while pending:
+        with pefile.PE(str(pending.pop()), fast_load=True) as pe:
+            pe.parse_data_directories(directories=imports)
+            for group in ("DIRECTORY_ENTRY_IMPORT", "DIRECTORY_ENTRY_DELAY_IMPORT"):
+                for entry in getattr(pe, group, ()):
+                    dependency = sdk / "bin" / entry.dll.decode("ascii")
+                    if dependency.is_file() and dependency not in files:
+                        files.add(dependency)
+                        pending.append(dependency)
+
+    # 同目录部署让 Windows 按宿主自身的位置加载库，避免改变主程序 DLL 搜索路径。
+    runtime = [(f"native/bin/{file.name}", str(file), "DATA") for file in sorted(files)]
+    licenses = sdk / "share" / "licenses"
+    if not licenses.is_dir():
+        raise FileNotFoundError(licenses)
+    runtime.extend(
+        (f"native/bin/licenses/{file.relative_to(licenses).as_posix()}", str(file), "DATA")
+        for file in sorted(licenses.rglob("*")) if file.is_file()
+    )
+    return runtime

@@ -1,18 +1,7 @@
 # -*- coding: utf-8 -*-
 """应用自重启：渲染类配置改完能立刻生效的唯一途径。
 
-为什么需要
-----------
-QtWebEngine 只在进程首次初始化时读取 QT_OPENGL / QT_ANGLE_PLATFORM /
-QTWEBENGINE_CHROMIUM_FLAGS（见 app/utils/render_env.py），运行中改配置无效 ——
-所以「渲染与性能」页所有配置项都标注重启生效，并由本模块提供「拉起新进程 +
-退出当前进程」的一键重启。
-
-三个必须注意的细节
-------------------
-1. **剥离渲染环境变量**：子进程默认继承当前进程的 QTWEBENGINE_CHROMIUM_FLAGS
-   等，而 apply_render_env() 走 setdefault（外部环境变量优先的调试逃生门）——
-   不剥离的话新进程沿用旧值，用户点了重启却什么都没变，这类 bug 极难自查。
+1. Qt 桌面图形设置在 QApplication 创建前读取。重启时移除由应用设置的环境值，保留外部覆盖。
 2. **剥离一次性内部参数**：--configure-auto-start=* / --startup-error-file=*
    是开机自启提权 helper 的开关（main.py 在 Qt 加载前处理完就 sys.exit），
    原样重放会让新进程直接退出，表现为「重启后程序没了」。
@@ -34,16 +23,9 @@ from typing import Sequence
 
 from loguru import logger
 
-__all__ = ["RENDER_ENV_KEYS", "build_restart_command", "restart_application"]
+from app.utils.render_env import restart_render_env
 
-# 重启前必须从子进程环境剥离的键（见模块文档细节 1 / QSG_RHI* 为场景图防御项）
-RENDER_ENV_KEYS = (
-    "QTWEBENGINE_CHROMIUM_FLAGS",
-    "QT_OPENGL",
-    "QT_ANGLE_PLATFORM",
-    "QSG_RHI",
-    "QSG_RHI_BACKEND",
-)
+__all__ = ["build_restart_command", "restart_application"]
 
 # 一次性内部参数前缀（见模块文档细节 2）
 _ONE_SHOT_ARG_PREFIXES = (
@@ -75,7 +57,7 @@ def build_restart_command(
 
     - frozen（PyInstaller）：``[<exe>, *过滤后的原参数]``
     - 源码运行：``[<python>, <入口脚本>, *过滤后的原参数]``
-    - env：当前环境去掉 RENDER_ENV_KEYS，保证新进程重新按 app.config 换算
+    - env：当前环境去掉本进程生成的 Qt 图形参数，保证新进程重新按 app.config 换算
     - extra_args：追加到原参数之后（去重），如安全模式 ``--safe-mode``
     - drop_args：从原参数中移除，如「退出安全模式重启」剥离 ``--safe-mode``
     """
@@ -90,7 +72,7 @@ def build_restart_command(
         argv = [sys.executable, *args]
     else:
         argv = [sys.executable, entry_script(), *args]
-    env = {k: v for k, v in os.environ.items() if k not in RENDER_ENV_KEYS}
+    env = restart_render_env()
     return argv, os.getcwd(), env
 
 

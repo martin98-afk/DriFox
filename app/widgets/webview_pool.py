@@ -1,30 +1,5 @@
-"""CodeWebViewer 复用池（方案 A：WebView 池化）。
-
-为什么需要它
-------------
-既有 B4 层（``MainWidget._recycle_lru_batches`` / ``_unload_batch``）已经能把
-离屏批次的 UI 卸载掉，把并发 WebEngine 页数压在配额内。但它卸载的方式是
-``delete_widgets_from_layout(..., call_cleanup=True)`` —— **销毁**
-``QWebEngineView``。用户上滚回去时，批次要重建卡片并重新创建一个
-``CodeWebViewer``，代价是：
-
-* 一次 Chromium renderer 进程/上下文初始化（项目注释记录的量级 100–500ms 主线程占用）；
-* 骨架 HTML 重新注入 + 全量渲染；
-* 视觉上闪一下（用户描述的「重新加载一下」）。
-
-池化把这步改成「摘下来 → 放池里 → 需要时直接复用实例」，
-**renderer 进程与已初始化的 WebContents 保留，只换父对象与内容**。
-
-设计要点
---------
-* **分桶**：welcome 卡片用 light 骨架（无 echarts CDN），与常规骨架不能混用，
-  按 ``light`` 分成两个桶。
-* **隐藏宿主**：归还的 viewer 挂到一个 ``WA_DontShowOnScreen`` 的宿主上，
-  保持 native 资源存活但绝不映射到屏幕（避免幽灵窗口，这是项目里踩过的坑）。
-* **异常自愈**：任何一步 RuntimeError / C++ 对象已删除，都丢弃该 viewer 并
-  回退到「新建」；连续失败达到阈值则整池停用，绝不因为池化引入崩溃。
-* **与 B4 协同**：池中 viewer 的 renderer 进程仍占用内存且随时会被复用，
-  因此通过 :meth:`pids` 暴露给 ``_pid_still_in_use`` 护栏，避免被强回收误杀。
+"""聊天网页复用池。按聊天面板和骨架种类取回空闲页面，超容或到期后释放。
+Servo 视图的销毁负责释放其页面，共享宿主在最后一页销毁后退出。
 """
 
 import contextlib
@@ -59,7 +34,7 @@ except Exception:  # pragma: no cover
     sip = None
 
 # 每个桶（light / full）保留的空闲 viewer 上限。
-# 这是"常驻但不显示"的 Chromium 实例，直接占用内存，不宜过大；
+# 空闲 Servo 页面仍占用内存，直接占用内存，不宜过大；
 # 2 个足以覆盖上下滚动时的一进一出（顺/逆序各一次）。
 # [MEM] 4 → 2：每桶 4 个 = 两桶共 8 个常驻 renderer（实测每个 renderer 常驻
 # 50MB 起，高分屏上还挂着页面级 JS 堆），而滚动方向的复用需求本来就只有
@@ -168,15 +143,21 @@ class WebViewPool:
 
     # ── 借出 / 归还 ─────────────────────────────────────────────────
 
-    def acquire(self, light: bool = False):
+    def acquire(self, light: bool = False, *, chat_owner=None):
         """从池里取一个可复用的 viewer；没有则返回 None（调用方新建）。"""
         if not self.enabled:
             return None
         self._ensure_stats_timer()
         self._stats["acquire"] += 1
         bucket = self._idle.setdefault(bool(light), [])
-        while bucket:
-            viewer = bucket.pop(0)
+        process = getattr(chat_owner, "_chat_servo_process", None)
+        for viewer in list(bucket):
+            shared = getattr(viewer, "_view_id", 0)
+            if shared and getattr(viewer, "_process", None) is not process:
+                continue
+            if not shared and chat_owner is not None:
+                continue
+            bucket.remove(viewer)
             if not self._is_usable(viewer):
                 self._stats["evicted"] += 1
                 self._safe_delete(viewer)
@@ -200,11 +181,16 @@ class WebViewPool:
         self._stats["miss"] += 1
         return None
 
-    def release(self, viewer, light: bool = False) -> bool:
+    def release(self, viewer, light: bool = False, *, chat_owner=None) -> bool:
         """归还一个 viewer 到池。返回是否成功入池（失败则调用方负责销毁）。"""
         if viewer is None:
             return False
         if not self.enabled or not self._is_usable(viewer):
+            self._stats["rejected"] += 1
+            return False
+        process = getattr(chat_owner, "_chat_servo_process", None)
+        view_id = getattr(viewer, "_view_id", 0)
+        if view_id and chat_owner is not None and getattr(viewer, "_process", None) is not process:
             self._stats["rejected"] += 1
             return False
         bucket = self._idle.setdefault(bool(light), [])
@@ -214,8 +200,7 @@ class WebViewPool:
                 return False
             viewer.setParent(host)
             viewer.setUpdatesEnabled(False)
-            # T31 空闲回收的判据（_idle_pool_pids 读它）。不打点会让兜底把刚
-            # 归还的 viewer 判成「已空闲 421s」→ 池内 renderer 立即被误杀。
+            # 按本页归还时间计算到期时间。
             viewer._pool_idle_since = time.time()
             # 复位为"干净实例"：清空文档与卡片相关状态，避免复用时残留旧内容
             viewer.reset_for_reuse()
@@ -241,17 +226,7 @@ class WebViewPool:
         return True
 
     def clear(self) -> None:
-        """清空并销毁所有池中 viewer（退出 / 主题全局刷新等场景）。
-
-        perf(memory) I2 点位②：销毁前把 viewer 持有的 renderer pid 移交活窗口
-        卸载记账（_register_unloaded_pid，复用其按 pid 去重与背压）。此前 clear
-        只 deleteLater，进程退出依赖 Chromium 内部回收；池内 pid 只在「viewer
-        在池」时被 T31 的 _idle_pool_pids 覆盖，clear 后 pid 离开所有候选域——
-        进程若未随对象销毁退出，~60MB 滞留无兜底。移交后 T31 按记账 ts 兜底
-        （idx=-1 → 批次视为已裁掉=足够远，允许回收），回收窗口 60s~285s → ~65s。
-        复用安全性：移交 pid 若被新卡片共享复用，T31/闸门 kill 前的
-        _pid_still_in_use 卡片护栏命中跳过，不会误杀在用 renderer。
-        """
+        """清空池并销毁视图，每个 ServoView 负责释放自己的进程。"""
         self._cancel_idle_gc()
         viewers = [viewer for bucket in self._idle.values() for viewer in bucket]
         for bucket in self._idle.values():
@@ -259,42 +234,8 @@ class WebViewPool:
         self._dispose_idle(viewers)
 
     def _dispose_idle(self, viewers) -> None:
-        handover = []
         for viewer in viewers:
-            try:
-                pid = int(viewer.__dict__.get("_renderer_pid", 0) or 0)
-            except Exception:
-                pid = 0
-            if pid > 0:
-                handover.append(pid)
             self._safe_delete(viewer)
-        if handover:
-            self._handover_pids_to_ledger(handover)
-
-    @staticmethod
-    def _handover_pids_to_ledger(pids: List[int]) -> None:
-        """把池 clear 后仍存活的 renderer pid 登记进一个活窗口的卸载记账。
-
-        登记一个窗口即够：T31 回收拍（45s）按窗口逐个执行，任一窗口的
-        记账都会被兜底扫描。无活窗口（退出期）静默跳过——进程即将结束，
-        记账无意义。异常全兜底，不得反噬 clear 主流程。
-        """
-        try:
-            from app.core.infra import window_registry
-
-            for win in window_registry.alive_window_instances():
-                register = getattr(win, "_register_unloaded_pid", None)
-                if register is None:
-                    continue
-                now = time.time()
-                for pid in pids:
-                    try:
-                        register(pid, now, -1)
-                    except Exception:
-                        pass
-                return
-        except Exception:
-            pass
 
     # ── [MEM #26] 池内 idle 延迟清池 ────────────────────────────
 
@@ -385,12 +326,7 @@ class WebViewPool:
     # ── 与 B4 强回收护栏的协同 ──────────────────────────────────────
 
     def pids(self) -> Set[int]:
-        """池中 viewer 当前占用的 renderer PID 集合。
-
-        B4 强回收在 kill 离屏 renderer 前会调用 ``_pid_still_in_use``。
-        池中 viewer 虽然不属于任何卡片，但其 renderer 仍在用，
-        必须被视为"在用"，否则会被 kill → 复用时出现白屏。
-        """
+        """返回空闲页面的宿主 PID 集合，供诊断工具读取。"""
         pids: Set[int] = set()
         for bucket in self._idle.values():
             for viewer in bucket:
@@ -400,27 +336,6 @@ class WebViewPool:
                         pids.add(pid)
         return pids
 
-    # ── [MEM] 与 T31/RSS 闸门回收的协同：pid 反查 ─────────────
-
-    def viewer_for_pid(self, pid: int):
-        """按 renderer PID 反查池内 viewer（memory_governor kill 前置抑制用）。
-
-        回收池内候选时需先在 viewer 上置 _heal_suppressed，阻断 renderCrashed
-        自愈链把刚 kill 的 renderer 重建回来（P1-1）。池内无此 pid 返回 None
-        （记账条目的 viewer 可能已被 evict 销毁，属正常）。
-        """
-        for bucket in self._idle.values():
-            for viewer in bucket:
-                try:
-                    # __dict__.get：getattr 读缺失属性会触发 sip 直构实例检查
-                    if int(viewer.__dict__.get("_renderer_pid", 0) or 0) == pid:
-                        return viewer
-                except Exception:
-                    continue
-        return None
-
-    # ── 内部 ────────────────────────────────────────────────────────
-
     def _ensure_host(self):
         """懒创建隐藏宿主：保持 native 资源存活，但绝不显示。"""
         if self._host is not None and self._is_alive(self._host):
@@ -429,12 +344,9 @@ class WebViewPool:
             from PyQt5.QtWidgets import QWidget
 
             host = QWidget()
-            # WA_DontShowOnScreen：窗口资源会被创建（native surface 保留），
-            # 但不会映射到屏幕 —— 既不弹幽灵窗口，也不会因父链不可见
-            # 导致 Chromium 弹出独立原生窗口。
             host.setAttribute(Qt.WA_DontShowOnScreen, True)
             host.setWindowFlags(Qt.Tool)
-            host.resize(600, 400)  # 有效几何：避免 0 尺寸下 Chromium 视口塌陷
+            host.resize(600, 400)
             self._host = host
             return host
         except Exception:
@@ -458,6 +370,8 @@ class WebViewPool:
         if not self._is_alive(viewer):
             return False
         try:
+            if getattr(viewer, "_view_id", 0) and (not self._is_alive(viewer._process) or viewer._process.retiring):
+                return False
             if viewer.page() is None:
                 return False
             if getattr(viewer, "_context_lost", False):

@@ -322,7 +322,7 @@ def test_formalize_patch_matches_live_key(monkeypatch, reasoning):
     monkeypatch.setattr(CodeWebViewer, '_v2_render_ctx', lambda self: RenderCtx(streaming=True, compact=True))
     assert v._perform_update_v2()
     v._page.js_calls.clear()
-    blocks[0][field] += '**重点**' + '续写' * 220
+    blocks[0][field] += '**重点**' + '续写' * 220 + '$x$'
     assert v._perform_update_v2()
     js = ''.join(v._page.js_calls)
     ops = _patch_ops(js, 'content-placeholder') + _patch_ops(js, 'tool-content')
@@ -363,7 +363,7 @@ def test_compact_short_prose_enters_live_path(monkeypatch):
     js = "".join(v._page.js_calls)
     ops = _patch_ops(js, "content-placeholder")
     assert ops and ops[0]["items"][0]["key"] == "live:0"
-    assert v._v2_live_active([{'type': 'text', 'text': '**短文本**'}], 0) is None
+    assert v._v2_live_active([{'type': 'text', 'text': '**短文本**'}], 0) == 0
 
 
 # ── 7. 骨架 JS 防线：新增的两个函数必须真实存在且语法有效 ──────────
@@ -452,6 +452,7 @@ def _build_skeleton_html() -> str:
     v._show_skeleton = lambda document: captured.setdefault("html", document.inline_html)
     v._doc_resize_quiet_timer = None
     v.ensure_transparent_composition = lambda: None
+    v._frames_paused = False
     v._load_skeleton()
     return captured.get("html", "")
 

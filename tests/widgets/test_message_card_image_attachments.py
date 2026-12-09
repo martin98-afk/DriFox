@@ -118,6 +118,14 @@ def test_plan_mixed_existing_and_fallback():
     assert plan == [(None, uri, "D:/gone.png"), (p, None, p)]
 
 
+def test_plan_skips_empty_path_without_shifting_fallback():
+    uri = _data_uri_png()
+    content = [{"type": "image_url", "image_url": {"url": uri}}]
+    assert plan_image_attachment_sources([None, "D:/gone.png"], content) == [
+        (None, uri, "D:/gone.png")
+    ]
+
+
 def tmp_path_d():
     import tempfile
 
@@ -126,6 +134,32 @@ def tmp_path_d():
 
 def test_plan_all_missing_no_fallback():
     assert plan_image_attachment_sources(["D:/missing.png"]) == []
+
+
+def test_plan_without_attachment_paths_uses_persisted_image_ref(monkeypatch, tmp_path):
+    persisted = tmp_path / "screenshots" / "persisted" / "session-1"
+    persisted.mkdir(parents=True)
+    image_path = persisted / "image.png"
+    image_path.write_bytes(b"fake")
+    monkeypatch.setattr("app.utils.app_paths.get_app_data_dir", lambda: tmp_path)
+    content = [
+        {
+            "type": "image_ref",
+            "image_ref": {"file": "image.png", "session_id": "session-1"},
+        }
+    ]
+    assert plan_image_attachment_sources([], content) == [(str(image_path), None, str(image_path))]
+
+
+def test_plan_rejects_persisted_image_ref_path_escape(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.utils.app_paths.get_app_data_dir", lambda: tmp_path)
+    content = [
+        {
+            "type": "image_ref",
+            "image_ref": {"file": "..\\outside.png", "session_id": "session-1"},
+        }
+    ]
+    assert plan_image_attachment_sources([], content) == []
 
 
 def test_plan_invalid_input():

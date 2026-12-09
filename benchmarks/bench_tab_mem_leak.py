@@ -47,7 +47,6 @@ from PyQt5.QtWidgets import QApplication, QWidget  # noqa: E402
 QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
 QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
 QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
-from PyQt5.QtWebEngineWidgets import QWebEnginePage, QWebEngineSettings, QWebEngineView  # noqa: F401
 
 import app.plugins.registries.coding_plan_fetcher as cpf  # noqa: E402
 
@@ -137,9 +136,7 @@ def run(rounds: int, tabs_per_round: int, keep: int, track_objects: bool, object
 
     app.setStyle("Fusion")
     app.setApplicationName("Drifox")
-    from app.core.infra.webengine_profile import init_shared_web_profile
 
-    init_shared_web_profile(parent=app)
     # 规避 HeapCompact access violation（T1 实测在测试环境偶发崩溃）
     import app.main_widget as mw
 

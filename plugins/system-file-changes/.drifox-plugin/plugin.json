@@ -1,0 +1,12 @@
+{
+  "name": "system-file-changes",
+  "display_name": {"zh": "更改栏"},
+  "description": "在助手回复中查看本轮文件更改、还原文件和发起快速审查。",
+  "version": "1.0.0",
+  "author": {"name": "DriFox Team"},
+  "type": "system",
+  "api_version": 2,
+  "license": "GPL-3.0-or-later",
+  "capabilities": ["subagent.run", "ui.events"],
+  "components": {"ui": true}
+}

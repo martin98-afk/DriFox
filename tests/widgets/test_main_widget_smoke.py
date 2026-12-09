@@ -531,11 +531,9 @@ class TestModuleLevel:
         assert callable(mw._cleanup_global_lru_caches)
 
     def test_compact_heap_function_exists(self):
-        """模块级 _compact_process_heap_after_cleanup 函数存在"""
-        import app.main_widget as mw
+        from app.core.infra.memory_governor import _compact_process_heap_after_cleanup
 
-        assert hasattr(mw, "_compact_process_heap_after_cleanup")
-        assert callable(mw._compact_process_heap_after_cleanup)
+        assert callable(_compact_process_heap_after_cleanup)
 
     def test_branch_detect_logic_migrated_to_plugin(self):
         """分支检测辅助类已随工作树插件化迁入 plugins/worktree-manager（smoke 改查新归属）"""

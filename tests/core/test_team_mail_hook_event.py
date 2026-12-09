@@ -37,10 +37,11 @@ def store(tmp_path):
 
 
 @pytest.fixture
-def hm(store, tmp_path):
+def hm(store, tmp_path, monkeypatch):
     """构造 HistoryManager，归档目录重定向到临时目录避免污染真实数据。"""
     from app.utils.history_manager import HistoryManager
 
+    monkeypatch.setattr("app.core.conversation.backend.get_session_storage", lambda: store)
     manager = HistoryManager()
     manager.archive_dir = tmp_path / "archived"
     manager.archive_dir.mkdir(parents=True, exist_ok=True)
@@ -353,32 +354,16 @@ class TestPreSendWorkerHookEventPassthrough:
 
     @staticmethod
     def _make_worker(hook_event):
-        import threading
         from unittest.mock import MagicMock
 
         from app.core.engines.ui.engine import _PreSendWorker
 
-        worker = _PreSendWorker.__new__(_PreSendWorker)
-        worker._hook_mgr = None  # 无 hook 管理器 → 跳过 hook 注入分支
-        worker._session = MagicMock()
-        worker._user_text = "你好"
-        worker._content_to_store = "你好"
-        worker._user_prompt_ctx = None
-        worker._pre_user_ctx = None
-        worker._post_user_ctx = None
-        worker._llm_config = {}
-        worker._window_workdir = "."
-        worker._lock = threading.Lock()
-        worker._hook_event = hook_event
-        worker._adapter = MagicMock()
-        worker._adapter.build_messages.return_value = []
-        worker._current_agent = None
-        worker._agent_manager = MagicMock()
-        worker._tool_executor = MagicMock()
-        worker._messages = []
-        worker._available_tools = []
-        worker._error = None
-        return worker
+        return _PreSendWorker(
+            hook_mgr=None, session=MagicMock(), user_text="你好", content_to_store="你好",
+            user_prompt_ctx=None, pre_user_ctx=None, post_user_ctx=None, llm_config={},
+            adapter=MagicMock(), current_agent=None, window_workdir=".", agent_manager=MagicMock(),
+            tool_executor=MagicMock(), hook_event=hook_event,
+        )
 
     def test_run_passes_hook_event_to_add_user_message(self):
         """hook_event='TeamMail' → add_user_message 收到 _hook_event 字段。"""

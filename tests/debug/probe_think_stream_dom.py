@@ -26,7 +26,6 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 from app.plugins.managers.plugin_config_store import PluginConfigStore  # noqa: E402
 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry  # noqa: E402
 from app.widgets.message_card import MessageCard  # noqa: E402
@@ -83,7 +82,6 @@ JS = r"""
 """
 
 def main() -> None:
-    init_shared_web_profile()
     reg = UIPluginRegistry()
     UIPluginRegistry.get_instance = staticmethod(lambda: reg)  # type: ignore[assignment]
     PluginConfigStore().set_values(PLUGIN, {"mode_id": "compact"})

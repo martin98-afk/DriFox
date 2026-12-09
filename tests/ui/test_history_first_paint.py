@@ -467,6 +467,8 @@ def test_mixed_history_uses_native_text_and_renders_plugin_markup(ui_app, qtbot,
         assert isinstance(native, MarkdownBlockViewer)
         assert any("Native history text" in label.text() for label in native.findChildren(QLabel))
         assert isinstance(fence, CodeWebViewer)
+        mw._recount_rendered_cards()
+        assert mw._rendered_card_count == 1  # 两个原生用户气泡与一张原生回复均不占网页配额。
 
         def has_text(expected):
             result = []
@@ -840,14 +842,13 @@ def test_recycle_during_history_excerpt_handoff(ui_app, qtbot):
 
 
 def test_history_edit_diff_keeps_scrollbar_interactive(ui_app, qtbot, monkeypatch, tmp_path):
-    """大文件差异统计在途时，用户能正常握住滑块；完成后页脚按实际增删行数显示。"""
+    """大文件差异统计在途时，用户能正常握住滑块；完成后更改栏按实际增删行数显示。"""
     from threading import Event, get_ident
 
     from PyQt5.QtCore import QEvent, Qt
 
     from app.core.store.session_store import SessionStore
     from app.tools.registry import ToolRegistry
-    from app.widgets import ui_helpers
     from tools.eol_guard import write_text_keep_eol
 
     mw = ui_app["chat_window"]
@@ -859,7 +860,13 @@ def test_history_edit_diff_keeps_scrollbar_interactive(ui_app, qtbot, monkeypatc
     entered, release = Event(), Event()
     gui_thread = get_ident()
     worker_threads = []
-    compute = ui_helpers.compute_diff_stats
+    import sys
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+    ui_registry = UIPluginRegistry.get_instance()
+    assert ui_registry.load_plugin("system-file-changes", Path(__file__).resolve().parents[2] / "plugins/system-file-changes")
+    controller = sys.modules["ui_plugin_system_file_changes.controller"]
+    compute = controller.compute_file_changes
 
     def hold_diff(operations):
         worker_threads.append(get_ident())
@@ -886,7 +893,7 @@ def test_history_edit_diff_keeps_scrollbar_interactive(ui_app, qtbot, monkeypatc
         sid = _seed_history(mw, messages, "edit-diff")
         assert SessionStore.get_instance().record_file_operation(sid, call_id, name, str(new), str(old))
         mw.history_manager.peek_session_record(sid).pop("messages")
-        monkeypatch.setattr(ui_helpers, "compute_diff_stats", hold_diff)
+        monkeypatch.setattr(controller, "compute_file_changes", hold_diff)
         mw._load_session_from_record({"session_id": sid})
         qtbot.waitUntil(entered.is_set, timeout=10000)
         assert worker_threads and gui_thread not in worker_threads
@@ -904,13 +911,15 @@ def test_history_edit_diff_keeps_scrollbar_interactive(ui_app, qtbot, monkeypatc
             _slider_event(bar, QEvent.MouseButtonRelease, pos, Qt.LeftButton, Qt.NoButton)
         release.set()
         card = mw._batch_cards[-1][0]
-        qtbot.waitUntil(lambda: card._footer_diff_stats_label is not None and bool(card._footer_diff_stats_label.text()))
-        assert card._footer_diff_stats_label.text().strip() == "1 文件"
-        assert card._footer_diff_add_label.text() == f"+{rows}"
-        assert card._footer_diff_del_label.text() == f"-{rows}"
+        qtbot.waitUntil(lambda: card.get_inline_panel("file-changes") is not None)
+        panel = card.get_inline_panel("file-changes")
+        assert panel.parentWidget().header.disclosure.accessibleDescription() == f"1 个文件，新增 {rows} 行，删除 {rows} 行"
+        assert panel.parentWidget().collapsed and panel.isHidden()
+        assert [(row["additions"], row["deletions"]) for row in panel.rows] == [(rows, rows)]
         assert any(block.get("tool_call_id") == call_id for block in card._content_data)
     finally:
         release.set()
+        ui_registry.unload_plugin("system-file-changes")
         registry.unregister(name)
         _reset_to_empty_session(mw)
 

@@ -62,12 +62,13 @@ def test_protect_skips_fence_lines():
     assert "```svg" in out
 
 
-def test_protect_keeps_unclosed_svg_as_is():
-    """流式中间态的未闭合 SVG 保持原样，不包裹不崩。"""
+def test_final_render_reports_unclosed_svg():
+    """输出中断时提示图表不完整，避免挂载一个空的 SVG。"""
     src = '前文\n\n<svg viewBox="0 0 10 10">\n<circle cx="5"'
     out = _protect_inline_svg_blocks(src)
     assert "<div>" not in out
-    assert '<circle cx="5"' in out
+    assert "<circle" not in out and "<svg" not in out
+    assert "前文" in out and "SVG 图表未完整接收。" in out
 
 
 def test_protect_noop_without_svg():
@@ -116,3 +117,19 @@ def test_multiple_svg_blocks():
     html = _render_markdown_to_html_cached_impl(f"一\n\n{SVG_MULTI}\n\n二\n\n{SVG_MULTI}")
     assert html.count("</svg>") == 2
     assert html.count('<circle cx="262"') == 2
+
+
+def test_stream_prefix_waits_for_balanced_svg_and_respects_code_examples():
+    from app.widgets.card_render_core import _svg_stream_prefix
+
+    prefix = "前文\n\n"
+    figure = '<svg viewBox="0 0 80 40"><!-- </svg> --><svg><text>图</text></svg>\n\n</svg>'
+    for end in range(1, len(figure)):
+        assert _svg_stream_prefix(prefix + figure[:end]) == prefix
+    assert _svg_stream_prefix(prefix + figure + "后文") == prefix + figure + "后文"
+    for marker in ("```", "~~~"):
+        assert _svg_stream_prefix(prefix + marker + "svg\n" + figure) == prefix
+        example = prefix + marker + "python\n<svg>\n"
+        assert _svg_stream_prefix(example) == example
+        closed = prefix + marker + "svg\n" + figure + "\n" + marker
+        assert _svg_stream_prefix(closed) == closed

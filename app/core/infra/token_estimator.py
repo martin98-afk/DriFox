@@ -410,11 +410,12 @@ def _get_prefix_cursors() -> dict:
     return c
 
 
-def clear_session_token_caches() -> None:
-    """清理调用线程持有的消息列表和对应游标，以及进程共享的文本估算。"""
+def clear_session_token_caches(*, keep_text_estimates: bool = False) -> None:
+    """释放会话消息引用和游标，可保留跨会话复用的文本估算。"""
     _get_token_cache().clear()
     _get_prefix_cursors().clear()
-    _estimate_tokens_cached.cache_clear()
+    if not keep_text_estimates:
+        _estimate_tokens_cached.cache_clear()
 
 
 def _prefix_cursor_store(messages: list, model: str, tools_sig: int, raw_total: int) -> None:

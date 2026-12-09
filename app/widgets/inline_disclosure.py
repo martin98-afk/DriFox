@@ -1,9 +1,10 @@
 """消息底部面板共用的高度过渡与键盘折叠按钮。"""
 from PyQt5.QtCore import QAbstractAnimation, QEasingCurve, QObject, QPointF, Qt, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter, QPen, QPolygonF
-from PyQt5.QtWidgets import QToolButton
+from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QToolButton, QVBoxLayout
 
-from app.utils.design_tokens import Animations, Colors, qcolor_from_token
+from app.utils.design_tokens import Animations, BorderRadius, Colors, font_size_css, qcolor_from_token
+from app.utils.utils import get_font_family_css, get_icon
 
 
 class DisclosureButton(QToolButton):
@@ -44,6 +45,84 @@ class DisclosureButton(QToolButton):
         painter.rotate(90 * self._progress)
         painter.setPen(QPen(color, 1.65, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         painter.drawPolyline(QPolygonF([QPointF(-2, -4), QPointF(2, 0), QPointF(-2, 4)]))
+
+
+class InlinePanelHeader(QFrame):
+    """回复底部面板共用的标题、摘要与键盘折叠入口。"""
+
+    clicked = pyqtSignal()
+
+    def __init__(self, title, icon, parent=None, *, summary_beside_title=False):
+        super().__init__(parent)
+        self.setObjectName("inlinePanelHeader")
+        self.setCursor(Qt.PointingHandCursor)
+        self._icon = icon
+        self._title = title
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 5, 6, 5)
+        layout.setSpacing(8)
+        self._icon_label = QLabel(self)
+        self._icon_label.setFixedSize(16, 16)
+        layout.addWidget(self._icon_label)
+        self._title_label = QLabel(title, self)
+        self._title_label.setObjectName("sectionTitle")
+        layout.addWidget(self._title_label)
+        if not summary_beside_title:
+            layout.addStretch(1)
+        self._extra_label = QLabel(self)
+        self._extra_label.setObjectName("sectionSummary")
+        layout.addWidget(self._extra_label)
+        if summary_beside_title:
+            self._extra_label.setMinimumWidth(1)
+            layout.addStretch(1)
+        self.disclosure = DisclosureButton(self)
+        self.disclosure.clicked.connect(self.clicked)
+        layout.addWidget(self.disclosure)
+        self.set_expanded(False)
+        self.refresh_style()
+
+    def add_accessory(self, widget):
+        """附加操作或进度放在摘要之前，保留摘要与箭头的对齐。"""
+        self.layout().insertWidget(self.layout().indexOf(self._extra_label), widget)
+
+    def set_extra(self, text, *, description=None):
+        self._extra_label.setText(text)
+        if description is not None:
+            self._extra_label.setToolTip(description)
+            self._extra_label.setAccessibleName(description)
+            self.disclosure.setAccessibleDescription(description)
+
+    def set_expanded(self, expanded):
+        tip = ("折叠" if expanded else "展开") + self._title
+        self.setToolTip(tip)
+        self.disclosure.setAccessibleName(tip)
+        self.disclosure.setToolTip(tip)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(event.pos()):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def refresh_style(self):
+        Colors.refresh()
+        self._icon_label.setVisible(bool(self._icon))
+        if self._icon:
+            self._icon_label.setPixmap(get_icon(self._icon).pixmap(16, 16))
+        rule = qcolor_from_token(Colors.TEXT_SECONDARY)
+        self.setStyleSheet(f"""
+            QFrame#inlinePanelHeader {{ background: transparent; border: none;
+                border-top: 1px solid rgba({rule.red()}, {rule.green()}, {rule.blue()}, 40); }}
+            QFrame#inlinePanelHeader:hover {{ background: {Colors.HOVER_BG}; border-radius: {BorderRadius.SM}; }}
+            QLabel {{ border: none; background: transparent; {get_font_family_css()} }}
+            QLabel#sectionTitle {{ color: {Colors.TEXT_PRIMARY}; {font_size_css(13)}; font-weight: 600; }}
+            QLabel#sectionSummary {{ color: {Colors.TEXT_SECONDARY}; {font_size_css(11)}; }}
+            QPushButton {{ color: {Colors.TEXT_SECONDARY}; {font_size_css(11)};
+                background: transparent; border: 1px solid transparent; border-radius: {BorderRadius.SM}; padding: 2px 6px; }}
+            QPushButton:hover {{ background: {Colors.HOVER_BG}; color: {Colors.TEXT_PRIMARY}; }}
+            QPushButton:focus {{ border-color: {Colors.TEXT_ACCENT}; }}
+        """)
 
 
 class DisclosureMotion(QObject):
@@ -113,3 +192,64 @@ class DisclosureMotion(QObject):
         if self._settled is not None:
             self._settled(self._expanded)
         self._changed()
+
+
+class InlinePanelSection(QFrame):
+    """宿主管理标题与折叠，插件通过内容控件提供数据。"""
+
+    heightChanged = pyqtSignal()
+
+    def __init__(self, content, title, icon, *, collapsed, parent):
+        super().__init__(parent)
+        self.content = content
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        self.header = InlinePanelHeader(title, icon, self)
+        layout.addWidget(self.header)
+        layout.addWidget(content)
+        self.collapsed = collapsed
+        self.motion = DisclosureMotion(content, self._notify_height)
+        self.motion.progressChanged.connect(self.header.disclosure.set_progress)
+        self.header.clicked.connect(self._toggle)
+        self.header.set_expanded(not collapsed)
+        self.motion.set_expanded(not collapsed, animate=False)
+        if hasattr(content, "heightChanged"):
+            content.heightChanged.connect(self._content_resized)
+        if hasattr(content, "summaryChanged"):
+            content.summaryChanged.connect(self._refresh_summary)
+        self._refresh_summary()
+
+    def _refresh_summary(self):
+        getter = getattr(self.content, "panel_summary", None)
+        if getter is None:
+            return
+        summary = getter()
+        if isinstance(summary, dict):
+            self.header._extra_label.setTextFormat(Qt.RichText)
+            self.header.set_extra(summary["html"], description=summary["description"])
+        else:
+            self.header._extra_label.setTextFormat(Qt.PlainText)
+            self.header.set_extra(summary, description=summary)
+
+    def _notify_height(self):
+        self.layout().invalidate()
+        self.updateGeometry()
+        self.heightChanged.emit()
+
+    def _content_resized(self):
+        self.motion.refresh_target()
+        self._notify_height()
+
+    def _toggle(self):
+        self.collapsed = not self.collapsed
+        self.header.set_expanded(not self.collapsed)
+        self.motion.set_expanded(not self.collapsed)
+
+    def refresh_style(self):
+        self.header.refresh_style()
+        refresh = getattr(self.content, "refresh_style", None)
+        if callable(refresh):
+            refresh()
+        self._refresh_summary()

@@ -15,6 +15,7 @@ pipeline 单次投影被放大到 500ms+。实测见 2026-11-18 任务 B 四档 
 """
 
 import time
+import weakref
 
 from app.core.infra.token_estimator import _estimate_tokens_cached, count_messages_tokens
 
@@ -43,3 +44,20 @@ def test_2100_messages_second_pass_hits_cache():
         f"2100 条消息第二遍全量估算耗时 {elapsed_ms:.1f}ms ≥20ms：估算缓存未生效"
         f"（容量墙回归或键设计劣化），cache_info={_estimate_tokens_cached.cache_info()}"
     )
+
+
+def test_session_change_releases_message_references_and_keeps_text_estimates():
+    from app.core.infra import token_estimator as estimator
+
+    class Messages(list):
+        pass
+
+    messages = Messages([{"role": "user", "content": "复用这段文本的估算结果"}])
+    reference = weakref.ref(messages)
+    count_messages_tokens(messages)
+    del messages
+    assert reference() is not None
+    cached = _estimate_tokens_cached.cache_info()
+    estimator.clear_session_token_caches(keep_text_estimates=True)
+    assert reference() is None
+    assert _estimate_tokens_cached.cache_info() == cached

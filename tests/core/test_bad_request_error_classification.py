@@ -72,3 +72,11 @@ def test_genuine_payload_too_large_still_reports_too_long(monkeypatch):
     worker._handle_error(_make_bad_request("Error code: 400 - Request payload too large: 413"))
     message = worker.error_occurred.emitted[0][0]
     assert message.startswith("[参数过长]"), message
+
+
+def test_prompt_token_overflow_reports_context_limit(monkeypatch):
+    worker = _make_worker(monkeypatch)
+    worker._handle_error(_make_bad_request("prompt is too long: 100001 tokens > 100000 maximum"))
+    message = worker.error_occurred.emitted[0][0]
+    assert message.startswith("[上下文超限]"), message
+    assert "工具参数" not in message

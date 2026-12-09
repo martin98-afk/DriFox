@@ -11,10 +11,8 @@ def test_compact_stream_geometry(qapp, qtbot, compact_output_plugin, collapse):
     if os.environ.get('DRIFOX_VISIBLE_CADENCE') != '1' or qapp.platformName() == 'offscreen':
         pytest.skip('需要真实前台窗口')
     from PyQt5.QtWidgets import QWidget, QVBoxLayout, QScrollArea
-    from app.core.infra.webengine_profile import init_shared_web_profile
     from app.widgets.message_card import MessageCard
 
-    init_shared_web_profile()
     view = QScrollArea()
     qtbot.addWidget(view)
     view.setWidgetResizable(True)

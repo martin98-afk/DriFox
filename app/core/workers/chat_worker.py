@@ -169,6 +169,28 @@ _SHARED_TOOL_POOL = concurrent.futures.ThreadPoolExecutor(
 
 # 预编译正则表达式
 _VALID_IDENTIFIER_PATTERN = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+_CONTEXT_OVERFLOW_RE = re.compile(
+    r"(?P<actual>[\d,]+)\s*tokens?\s*(?:>|exceed(?:s|ed)?|over)\s*(?P<limit>[\d,]+)",
+    re.IGNORECASE,
+)
+
+
+def _is_context_overflow_error(error_text: str) -> bool:
+    text = str(error_text or "").lower()
+    return any(
+        marker in text
+        for marker in (
+            "prompt is too long",
+            "prompt exceeds max length",
+            "context length",
+            "context window",
+            "maximum context",
+            "context size",
+            "too many tokens",
+            "exceeds the max_model_len",
+            "input is too long",
+        )
+    ) or _CONTEXT_OVERFLOW_RE.search(text) is not None
 
 
 def _accepts_per_request_client(fn) -> bool:
@@ -1052,9 +1074,14 @@ class OpenAIChatWorker(QThread):
             for m in msgs:
                 is_interject = m.pop("_interject", None) is True
                 m.pop("_interject_text", None)
-                m.pop("_interject_image_paths", None)
+                interject_paths = m.pop("_interject_image_paths", None)
                 if is_interject:
                     interject_count += 1
+                    # 插话绕过 PreSendWorker，engine 侧补标记那一步不会执行。
+                    # 在注入前补回持久化字段，否则历史/动态加载重建卡片时
+                    # 不建缩略图条，图片直接消失。
+                    if isinstance(interject_paths, list) and interject_paths and not m.get("_image_attachments"):
+                        m["_image_attachments"] = [str(p) for p in interject_paths if p]
                     injected.extend(self._trigger_interject_user_hooks(m))
                 else:
                     injected.append(m)
@@ -3895,6 +3922,50 @@ class OpenAIChatWorker(QThread):
 
         return final_messages, modified
 
+    def _trim_messages_for_context(self, messages: List[Dict], error_text: str) -> bool:
+        """在 provider 明确拒绝上下文过长时，保留系统提示和最新消息重试一次。"""
+        match = _CONTEXT_OVERFLOW_RE.search(str(error_text or ""))
+        try:
+            provider_limit = int(match.group("limit").replace(",", "")) if match else 0
+        except (AttributeError, TypeError, ValueError):
+            provider_limit = 0
+        if provider_limit <= 0:
+            return False
+        model = str(self.llm_config.get("模型名称") or self.llm_config.get("model") or "gpt-4")
+        target = max(500, int(provider_limit * 0.92))
+        if count_messages_tokens(messages, model=model, tools=self.tools) <= target:
+            return False
+
+        prefix = [m for m in messages if isinstance(m, dict) and m.get("role") == "system"]
+        used = count_messages_tokens(prefix, model=model) if prefix else 0
+        kept = []
+        for message in reversed(messages):
+            if not isinstance(message, dict) or message.get("role") == "system":
+                continue
+            cost = count_messages_tokens([message], model=model)
+            if kept and used + cost > target:
+                break
+            kept.append(message)
+            used += cost
+        trimmed, _ = self._fix_tool_result_order(prefix + list(reversed(kept)))
+        if len(trimmed) >= len(messages):
+            removable = next(
+                (index for index, message in enumerate(messages) if message.get("role") != "system"),
+                None,
+            )
+            if removable is None or removable == len(messages) - 1:
+                return False
+            trimmed, _ = self._fix_tool_result_order(messages[:removable] + messages[removable + 1 :])
+        messages[:] = trimmed
+        fresh = self._serialize_for_api(trimmed).messages
+        self._set_api_messages_cache(fresh)
+        self._api_messages_built = True
+        logger.warning(
+            f"[Context] provider 拒绝 {provider_limit} tokens 上限，发送上下文已收缩为 "
+            f"{len(trimmed)} 条消息后重试"
+        )
+        return True
+
     def _try_recover_tool_arguments(self, messages: List[Dict]) -> Optional[List[Dict]]:
         """
         尝试从历史消息中恢复 tool_calls 的参数。
@@ -4253,6 +4324,7 @@ class OpenAIChatWorker(QThread):
 
         # 401 自愈只做一次：刷新后仍 401 说明凭据本身不可用，继续重试无意义
         auth_retried = False
+        context_overflow_retried = False
 
         for attempt in range(max_retries):
             # 用户取消时立即退出重试循环
@@ -4323,6 +4395,14 @@ class OpenAIChatWorker(QThread):
                 _OE = _get_openai_errors()
                 if isinstance(e, _OE["bad_request"]):
                     error_str = str(e)
+                    if not context_overflow_retried and _is_context_overflow_error(error_str):
+                        try:
+                            if self._trim_messages_for_context(messages, error_str):
+                                context_overflow_retried = True
+                                api_messages = self._materialize_for_send(self._api_messages_cache)
+                                continue
+                        except Exception as trim_error:
+                            logger.warning(f"[Context] provider 超限后的自动收缩失败: {trim_error}")
                     # 检测 tool call result 错误码 2013
                     is_tool_call_order_error = (
                         "2013" in error_str
@@ -4413,7 +4493,9 @@ class OpenAIChatWorker(QThread):
                 # - TimeoutException: 所有超时（Read/Write/Connect）
                 # - ProtocolError: 协议层错误（RemoteProtocolError, LocalProtocolError）
                 is_retryable_network = isinstance(e, (httpx.NetworkError, httpcore.NetworkError))
-                is_retryable_timeout = isinstance(e, (httpx.TimeoutException, httpcore.TimeoutException))
+                is_retryable_timeout = isinstance(
+                    e, (httpx.TimeoutException, httpcore.TimeoutException, _OE["timeout"])
+                )
                 is_retryable_protocol = isinstance(e, (httpx.ProtocolError, httpcore.ProtocolError))
                 is_rate_limit = isinstance(e, _OE["rate_limit"])
                 # 服务端过载/繁忙（如 MiniMax 的 2064、OpenAI 的 503）应重试。
@@ -4433,10 +4515,17 @@ class OpenAIChatWorker(QThread):
                 is_conn_error = isinstance(e, _OE["api_connection"])
                 # 通用 5xx：服务端临时故障（如 MiniMax 的 999/1000、OpenAI 500）应重试
                 is_internal_server_error = isinstance(e, _OE["internal_server"])
+                # 流内瞬态错误：transport/sink 插件在 StreamInterruptedError 上声明
+                # retryable（HTTP 200 + SSE error 事件，SDK 不抛 APIError，如网关的
+                # upstream_error / server_error）。截断/过滤/空响应默认 False。
+                is_stream_transient = isinstance(e, StreamInterruptedError) and bool(
+                    getattr(e, "retryable", False)
+                )
 
                 should_retry = (
                     is_rate_limit
                     or is_server_overload
+                    or is_stream_transient
                     or is_conn_error
                     or is_retryable_network
                     or is_retryable_timeout
@@ -4472,6 +4561,8 @@ class OpenAIChatWorker(QThread):
                     if is_rate_limit:
                         retry_reason = "RateLimit"
                     elif is_server_overload:
+                        retry_reason = "ServerOverload"
+                    elif is_stream_transient:
                         retry_reason = "ServerOverload"
                     elif is_internal_server_error:
                         retry_reason = "InternalServerError"
@@ -5579,10 +5670,17 @@ class OpenAIChatWorker(QThread):
                     f"  3. 重新发起任务（如开启新会话）",
                 )
                 return
+            if _is_context_overflow_error(error_msg):
+                self._emit_with_callback(
+                    "error_occurred",
+                    self.error_occurred,
+                    f"[上下文超限] 当前对话累计内容超过 provider 的上下文上限，已尝试自动收缩后重试。"
+                    f"详情: {error_msg[:300]}",
+                )
             # 服务端不认请求里的字段（Google protobuf：Unknown name "x": Cannot find field）。
             # 必须排在「参数过长」之前——其文案含 Invalid JSON payload，会被下面的
             # payload 关键词误捕成参数过大，把用户引向「拆工具参数」的错误方向。
-            if any(
+            elif any(
                 kw in error_msg.lower()
                 for kw in ["unknown name", "cannot find field", "unknown field", "unrecognized field"]
             ):
@@ -5597,7 +5695,7 @@ class OpenAIChatWorker(QThread):
                 )
                 return
             # 检测参数过大相关错误（不同 provider 的不同错误信息）
-            if any(
+            elif any(
                 kw in error_msg.lower()
                 for kw in ["too large", "too long", "exceeds", "maximum length", "413", "payload", "request entity"]
             ):

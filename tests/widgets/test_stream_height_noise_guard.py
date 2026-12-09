@@ -271,6 +271,21 @@ class TestResizePreviewCollapseGuard:
             container.deleteLater()
             qapp.processEvents()
 
+
+    def test_preview_exit_applies_confirmed_fold(self, qapp):
+        container, card = _make_streaming_card(qapp, viewer_height=800)
+        try:
+            card.viewer = _PreviewViewer(800)
+            card._resize_preview_mode = True
+            card._pending_viewer_height = 78
+            card.viewer._confirmed_toggle_height = 78
+            card.set_resize_preview_mode(False)
+            assert card.viewer.height() == 78
+        finally:
+            container.deleteLater()
+            qapp.processEvents()
+
+
 class TestNonStreamCollapseGuard:
     """非流式高度通道：单拍异常塌缩读数不得直接落地。"""
 
@@ -414,8 +429,9 @@ class TestNonStreamCollapseGuard:
             card._streaming = False
             card._last_applied_viewer_height = 800
             card._update_height(40)
-            qtbot.wait(700)
-            assert card.viewer.height() == 40
+            qtbot.waitUntil(lambda: card.viewer.height() == 40)
+            card._update_height(45)
+            assert card.viewer.height() == 45
         finally:
             container.deleteLater()
             qapp.processEvents()
@@ -458,9 +474,13 @@ class TestNonStreamCollapseGuard:
             card._streaming = True
             card._land_collapsed_report()
             assert card.viewer.height() == 800
+            card._update_height(900)
+            card._arm_collapse_confirm(40)
+            assert card._collapsed_report_height == 40
         finally:
             container.deleteLater()
             qapp.processEvents()
+
 
 class TestNonStreamDeadzone:
     """非流式 ±2px 测量噪声死区。"""

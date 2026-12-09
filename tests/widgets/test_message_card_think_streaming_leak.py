@@ -243,7 +243,9 @@ def test_second_round_thinking_stays_independent():
     processed = _inject_think_cards(md, False, compact=True)
     assert "<p>第一轮思考</p>" not in processed
     assert "<p>第二轮思考</p>" not in processed
-    assert processed.count("think-compact") == 2  # 两轮均已闭合 → think-compact
+    from bs4 import BeautifulSoup
+
+    assert len(BeautifulSoup(processed, "html.parser").select("div.think-compact")) == 2  # 两轮均已闭合 → think-compact
 
 
 # ── 用例 6：流式态 live 预览区必须可渲染（回归：bd44a773 引入未定义变量）──

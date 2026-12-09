@@ -217,8 +217,41 @@ def test_native_progress_is_visible_and_retains_reading_position(qtbot):
     assert bar.value() == 16
     section.toggle()
     section.toggle()
+    viewer.finish_streaming(keep_dock=True)
+    assert first._preview._active
     viewer.finish_streaming()
+    assert not first._preview._active
     assert not section._collapsed
+
+
+def test_native_tool_preview_sweeps_only_while_visible(qtbot, monkeypatch):
+    from app.utils.design_tokens import Animations
+    from app.widgets.markdown_block_viewer import ToolProgressRow
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    block = dict(name="read", preview="sample.txt", char_count=12, completed=False, add_lines=0, del_lines=0)
+    row = ToolProgressRow(block)
+    qtbot.addWidget(row)
+    row.show()
+    assert row._name.graphicsEffect() is None
+    assert row._name._entry.state() and row._name._entry.duration() >= 227
+    assert not row._name._pause.isActive()
+    label = row._preview
+    assert not label._entry.state() and not row._count._entry.state()
+    row.update_content({**block, "preview": "actual-path.txt", "char_count": 50})
+    assert row._name._entry.state() and not label._entry.state()
+    qtbot.waitUntil(lambda: bool(label._entry.state()))
+    assert not row._name._entry.state() and not row._count._entry.state()
+    qtbot.waitUntil(lambda: bool(row._count._entry.state()))
+    assert not label._entry.state() and row._count.text() == "(50字符)"
+    qtbot.waitUntil(lambda: label._sweep.currentTime() > 100)
+    row.update_content({**block, "completed": True})
+    assert label._sweep.state()
+    row.hide()
+    assert not label._sweep.state()
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    row.show()
+    assert not label._pause.isActive() and not label._sweep.state()
 
 
 def test_collapsed_diff_builds_latest_details_on_first_open(qtbot):

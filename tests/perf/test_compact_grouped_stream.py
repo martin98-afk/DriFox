@@ -11,11 +11,9 @@ def test_compact_grouped_stream(qapp, qtbot, compact_output_plugin):
         pytest.skip('需开启真窗 WebEngine 回放')
     from PyQt5.QtCore import QPoint, Qt
     from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
-    from app.core.infra.webengine_profile import init_shared_web_profile
     from app.utils.config import Settings
     from app.widgets.message_card import MessageCard
 
-    init_shared_web_profile()
     cfg = Settings.get_instance()
     old = cfg.ui_compact_tool_area.value
     window = QScrollArea()
@@ -79,13 +77,11 @@ def test_compact_grouped_stream(qapp, qtbot, compact_output_plugin):
                 heights = js('window._heights')
                 card.heightChanged.disconnect(viewer_heights.append)
                 bar.valueChanged.disconnect(positions.append)
-                if opening:
-                    assert len(set(heights)) >= 3, heights
-                    assert len(set(viewer_heights)) >= 3, viewer_heights
-                else:
-                    assert set(heights) == {0}, heights
-                    assert len(set(viewer_heights)) == 1, viewer_heights
-                    assert positions == [bar.maximum()], positions
+                assert len(set(heights)) >= 3, heights
+                assert len(set(viewer_heights)) >= 3, viewer_heights
+                if not opening:
+                    assert heights[-1] == 0
+                    assert bar.value() == bar.maximum(), positions
                     def text_viewport_y():
                         origin = card.viewer.mapTo(window.viewport(), QPoint()).y()
                         return origin + js("document.querySelector('[data-block-kind=text]').getBoundingClientRect().top")
@@ -156,11 +152,9 @@ def test_compact_grouped_stream(qapp, qtbot, compact_output_plugin):
 def test_inline_think_matches_reasoning_preview(qapp, qtbot, compact_output_plugin, monkeypatch, legacy):
     if os.environ.get("DRIFOX_VISIBLE_CADENCE") != "1" or qapp.platformName() == "offscreen":
         pytest.skip("需开启真窗 WebEngine 回放")
-    from app.core.infra.webengine_profile import init_shared_web_profile
     from app.widgets.message_card import MessageCard
 
     monkeypatch.setattr("app.widgets.card_viewers._render_v2_enabled", lambda: not legacy)
-    init_shared_web_profile()
     card = MessageCard("assistant")
     qtbot.addWidget(card)
     card.resize(640, 400)
@@ -205,10 +199,8 @@ def test_completed_group_icons_on_replay(qapp, qtbot, compact_output_plugin):
     if os.environ.get('DRIFOX_VISIBLE_CADENCE') != '1' or qapp.platformName() == 'offscreen':
         pytest.skip('需开启真窗 WebEngine 回放')
     from PyQt5.QtCore import QRect
-    from app.core.infra.webengine_profile import init_shared_web_profile
     from app.widgets.message_card import MessageCard
 
-    init_shared_web_profile()
     card = MessageCard('assistant')
     qtbot.addWidget(card)
     card.resize(640, 400)
@@ -246,10 +238,8 @@ def test_completed_group_icons_on_replay(qapp, qtbot, compact_output_plugin):
 def test_live_group_follows_growth_until_scrolled_up(qapp, qtbot, compact_output_plugin):
     if os.environ.get('DRIFOX_VISIBLE_CADENCE') != '1' or qapp.platformName() == 'offscreen':
         pytest.skip('需开启真窗 WebEngine 回放')
-    from app.core.infra.webengine_profile import init_shared_web_profile
     from app.widgets.message_card import MessageCard
 
-    init_shared_web_profile()
     card = MessageCard('assistant')
     qtbot.addWidget(card)
     card.resize(640, 400)

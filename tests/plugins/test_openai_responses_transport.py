@@ -105,7 +105,7 @@ def test_incomplete_maps_to_length(transport):
 
 
 def test_failed_event_raises(transport):
-    with pytest.raises(StreamInterruptedError):
+    with pytest.raises(StreamInterruptedError) as exc_info:
         list(
             transport.to_events(
                 [
@@ -116,6 +116,40 @@ def test_failed_event_raises(transport):
                 ]
             )
         )
+    assert exc_info.value.retryable is True
+
+def test_failed_event_upstream_error_is_retryable(transport):
+    """网关流内 upstream_error（HTTP 200）→ 瞬态，标记可重试"""
+    with pytest.raises(StreamInterruptedError) as exc_info:
+        list(
+            transport.to_events(
+                [
+                    _ev(
+                        "error",
+                        error={
+                            "message": "The service is temporarily unavailable. Please retry later.",
+                            "code": "upstream_error",
+                        },
+                    )
+                ]
+            )
+        )
+    assert exc_info.value.retryable is True
+
+def test_failed_event_deterministic_error_not_retryable(transport):
+    """确定性失败（如 invalid_prompt）→ 不重试"""
+    with pytest.raises(StreamInterruptedError) as exc_info:
+        list(
+            transport.to_events(
+                [
+                    _ev(
+                        "response.failed",
+                        response=SimpleNamespace(error={"message": "bad prompt", "code": "invalid_prompt"}),
+                    )
+                ]
+            )
+        )
+    assert exc_info.value.retryable is False
 
 
 def test_dict_events_supported(mod, transport):
@@ -184,3 +218,17 @@ def test_summary_dropped_when_gateway_rejects(transport):
     assert len(calls) == 2
     assert "summary" not in calls[1]["reasoning"]
     assert calls[1]["reasoning"]["effort"] == "low"
+
+def test_create_stream_headers_timeout(transport):
+    """等响应头阶段带 180s 读超时，避免 worker 卡到 client 默认 600s"""
+    calls = []
+
+    class _FakeResponses:
+        def create(self, **kwargs):
+            calls.append(dict(kwargs))
+            return []
+
+    client = SimpleNamespace(responses=_FakeResponses())
+    transport.create_stream(_cfg(), [{"type": "message"}], client=client)
+    assert calls[0]["timeout"].read == 180.0
+    assert calls[0]["timeout"].connect == 60.0

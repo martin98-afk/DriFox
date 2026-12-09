@@ -18,12 +18,7 @@ from PyQt5.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget  # n
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
-from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 
-try:
-    init_shared_web_profile()
-except Exception:  # noqa: BLE001
-    pass
 
 from app.main_widget import OpenAIChatToolWindow  # noqa: E402
 from app.widgets.message_card import MessageCard  # noqa: E402

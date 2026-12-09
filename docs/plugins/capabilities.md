@@ -421,10 +421,12 @@ caps["stream.subscribe"]({
 | ID | level | 说明 |
 |---|---|---|
 | `plugin.read` | low | 已安装插件列表 / 元数据 |
+| `plugin.entries` | low | 侧栏插件条目快照（已按常驻区 / 插件扩展弹窗分组，含 `pinned` 标记）、按条目激活、卡片方位迁移（仅 `card` 类）、读插件主题图标、固定标记读写。分组口径与主程序侧栏同源，插件不得自行重算 `is_system`。接管内置入口：在 `register_sidebar_item` 的 `metadata["replaces_builtin_entry"]="custom_plugins"` 即可替换写死的「插件扩展」行（位置与样式仍由宿主维护，条目不进常驻/自定义分组） |
 | `plugin.config.read` | low | 读本插件自己的配置（env → 存储值 → `config_schema` 默认） |
 | `plugin.config.write` | medium | 写本插件自己的配置（仅 `config_schema` 已声明字段） |
 | `plugin.deps` | low | 查询本插件依赖安装状态（缺失清单 / 环境问题；安装仍由市场流程负责） |
 | `plugin.control` | **high** | 按插件名重载组件、在主线程卸载 UI、停止网关及配对暂停和恢复文件监听 |
+| `plugin.enable` | **high** | 启用 / 禁用其他插件：写启停配置 → 主线程全组件补载或清理 → `plugin_changed` 广播 → 刷新侧栏。返回 `{ok, name, enabled, reason}`，`reason` 区分 `missing` / `self`（拒绝对自身禁用）/ `protected`（核心插件不可禁用）/ `no_change` / `timeout` / `unavailable` / `error`（`detail` 带原始消息） |
 | `command.read` | low | 命令列表、UI 命令名、注册版本和自定义快捷键 |
 | `command.reload` | medium | 命令热重载与 UI 命令快捷键保存 |
 | `sync.register` | **high** | 登记插件同步目录。按插件归属注销，监听随启停更新；重新启用后继续使用已保存的同步基准 |

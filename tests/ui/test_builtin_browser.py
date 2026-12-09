@@ -1,0 +1,178 @@
+"""通过工作台侧栏打开内置浏览器，覆盖旧插件 setPage 崩溃的实际入口。"""
+
+from pathlib import Path
+import sys
+
+import pytest
+
+from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from app.widgets.plugin_webview import WebView
+from app.widgets.servo_view import servo_host_path
+from app.widgets.tab_panel import TabPanel
+
+
+@pytest.mark.ui
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+def test_browser_sidebar_and_navigation(ui_app, qtbot, tmp_path):
+    registry = UIPluginRegistry.get_instance()
+    if "browser" not in registry._floating_cards:
+        plugin_path = Path(__file__).resolve().parents[2] / "plugins" / "browser"
+        assert registry.load_plugin("browser", plugin_path)
+    sidebar = ui_app["tm"].findChild(TabPanel)
+    sidebar._on_ui_plugin_clicked("browser")
+    from ui_plugin_browser.browser_window import _get_current_card
+
+    card = _get_current_card()
+    assert card is not None
+    first = card._current_view()
+    assert isinstance(first, WebView)
+    qtbot.waitUntil(lambda: first.title() == "新标签页", timeout=30000)
+    assert first.url().toString() == "about:blank"
+    example = tmp_path / "example.html"
+    example.write_bytes(b"<title>Browser integration</title><p>local page</p>")
+    card.handle_browser_command(example.as_uri())
+    qtbot.waitUntil(lambda: first.title() == "Browser integration", timeout=30000)
+    card.handle_browser_new("")
+    assert card._current_view() is not first
+    card._close_tab(card._tab_bar.currentIndex())
+    assert card._current_view() is first
+    assert card._stack.currentWidget() is first
+
+
+@pytest.mark.ui
+def test_failed_card_constructor_releases_widget(qtbot):
+    from PyQt5 import sip
+    from PyQt5.QtCore import QCoreApplication, QEvent
+    from PyQt5.QtWidgets import QWidget
+
+    from app.plugins.registries.ui_plugin_registry import _create_floating_card
+
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    attempted = []
+
+    class BrokenCard(QWidget):
+        def __init__(self, parent):
+            super().__init__(parent)
+            attempted.append(self)
+            if len(attempted) > 1:
+                raise RuntimeError("旧版插件初始化失败")
+
+    retained = _create_floating_card(BrokenCard, parent)
+    with pytest.raises(RuntimeError, match="旧版插件初始化失败"):
+        _create_floating_card(BrokenCard, parent)
+    assert parent.findChildren(BrokenCard) == [retained]
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    assert sip.isdeleted(attempted[1])
+
+
+@pytest.mark.ui
+def test_reload_removes_legacy_unregistered_browser(ui_app, qtbot):
+    from PyQt5 import sip
+    from PyQt5.QtWidgets import QWidget
+
+    registry = UIPluginRegistry.get_instance()
+    panel = registry._workbench_panel()
+    assert panel is not None
+    legacy_class = type("BrowserWindowCard", (QWidget,), {
+        "__module__": "ui_plugin_browser.browser_window", "_apply_tab_limits": lambda self: None,
+    })
+    orphan = legacy_class(panel)
+    other = QWidget(panel)
+    registry.reload_plugin("browser", Path(__file__).resolve().parents[2] / "plugins" / "browser")
+    qtbot.waitUntil(lambda: sip.isdeleted(orphan))
+    assert other.parent() is panel
+    other.deleteLater()
+
+
+@pytest.mark.ui
+def test_video_routing_accepts_only_bilibili_playback_pages(ui_app):
+    from PyQt5.QtCore import QUrl
+
+    registry = UIPluginRegistry.get_instance()
+    if "browser" not in registry._floating_cards:
+        assert registry.load_plugin("browser", Path(__file__).resolve().parents[2] / "plugins" / "browser")
+    from ui_plugin_browser.browser_view import is_video_page
+
+    for url in ("https://www.bilibili.com/video/BV1Ntxr6xE7Y/", "https://m.bilibili.com/bangumi/play/ep1"):
+        assert is_video_page(QUrl(url))
+    for url in ("https://www.bilibili.com/", "https://www.youtube.com/watch?v=example",
+                "https://www.bilibili.com.example.org/video/id", "file:///video/index.html"):
+        assert not is_video_page(QUrl(url))
+
+
+@pytest.mark.ui
+def test_history_panel_delivers_results_and_query_errors(qtbot, monkeypatch, tmp_path):
+    from PyQt5 import sip
+
+    registry = UIPluginRegistry.get_instance()
+    if "browser" not in registry._floating_cards:
+        assert registry.load_plugin("browser", Path(__file__).resolve().parents[2] / "plugins" / "browser")
+    from ui_plugin_browser import data
+    from ui_plugin_browser.browser_window import BrowserWindowCard
+
+    monkeypatch.setattr(data, "data_dir", lambda: tmp_path)
+    card = BrowserWindowCard()
+    data.record_history("https://example.org/test-history", "历史面板回归")
+    card._toggle_history()
+    panel = card._history_panel
+    qtbot.waitUntil(lambda: panel._list.count() == 1)
+    assert panel._items_cache[0]["title"] == "历史面板回归"
+
+    def broken_query(**kwargs):
+        raise OSError("测试读取失败")
+
+    monkeypatch.setattr(data, "query_history", broken_query)
+    panel._reload()
+    qtbot.waitUntil(lambda: "失败" in panel._message.text())
+    assert panel._results.currentWidget() is panel._message
+    card.deleteLater()
+    qtbot.waitUntil(lambda: sip.isdeleted(card))
+
+
+@pytest.mark.ui
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS WKWebView 嵌入")
+def test_video_link_keeps_workbench_non_native(ui_app, qtbot, monkeypatch):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtTest import QTest
+
+    registry = UIPluginRegistry.get_instance()
+    if "browser" not in registry._floating_cards:
+        assert registry.load_plugin("browser", Path(__file__).resolve().parents[2] / "plugins" / "browser")
+    from ui_plugin_browser.browser_window import _get_current_card
+    from ui_plugin_browser.native_player import NativePlayerView, _Controller
+
+    # offscreen 的 winId 不能传给 AppKit，保留 Qt 创建、挂载原生子控件的实际路径。
+    handles = []
+    monkeypatch.setattr(_Controller, "open", lambda self, handle, message: handles.append(handle))
+    monkeypatch.setattr(_Controller, "command", lambda self, op, **fields: True)
+    panel = registry._workbench_panel()
+    assert panel is not None
+    registry.reveal_floating_card("browser")
+    card = _get_current_card()
+    start = card._current_view()
+    start.openLinkRequested.emit("https://www.bilibili.com/video/BV1NskvzwE7n/")
+    player = card._current_view()._view
+    assert isinstance(player, NativePlayerView)
+    assert handles == [int(player._surface.winId())]
+    assert not panel.testAttribute(Qt.WA_NativeWindow)
+    assert not start.testAttribute(Qt.WA_NativeWindow)
+    # 经过主窗坐标命中测试，确认视频区域外的工具栏仍能接收点击。
+    window = ui_app["tm"]
+    qtbot.waitUntil(lambda: card._btn_menu.isVisible() and card._btn_menu.width() > 0)
+    qtbot.waitUntil(
+        lambda: window.childAt(card._btn_menu.mapTo(window, card._btn_menu.rect().center())) is card._btn_menu,
+        timeout=3000,
+    )
+    menu_pos = card._btn_menu.mapTo(window, card._btn_menu.rect().center())
+    with qtbot.waitSignal(card._btn_menu.clicked, timeout=1000):
+        QTest.mouseClick(window.windowHandle(), Qt.LeftButton, pos=menu_pos)
+    assert card._menu_panel.isVisible()
+    # 工作台开合期间面板可能先落在视频区外，明确覆盖视频以验证点击区域交接。
+    card._menu_panel.move(player.mapTo(card, player.rect().center()))
+    qtbot.waitUntil(player._container.isHidden)
+    menu_pos = card._btn_menu.mapTo(window, card._btn_menu.rect().center())
+    QTest.mouseClick(window.windowHandle(), Qt.LeftButton, pos=menu_pos)
+    qtbot.waitUntil(player._container.isVisible)
+    card._close_tab(card._tab_bar.currentIndex())
+    qtbot.waitUntil(lambda: card._current_view() is start)

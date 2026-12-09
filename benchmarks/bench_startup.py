@@ -74,12 +74,6 @@ def run_inner() -> dict:
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
 
-    # WebEngine 必须在 QApplication 创建前导入（main.py 同款约束）
-    t_i0 = time.perf_counter()
-    import PyQt5.QtWebEngineWidgets  # noqa: F401
-
-    t_web_import = time.perf_counter() - t_i0
-
     t_q0 = time.perf_counter()
     app = QApplication(sys.argv)
     t_qapp = time.perf_counter() - t_q0
@@ -168,7 +162,6 @@ def run_inner() -> dict:
 
     result.update(
         {
-            "t_web_import_ms": round(t_web_import * 1000, 1),
             "t_qapp_ms": round(t_qapp * 1000, 1),
             "t_window_ms": round(t_window * 1000, 1),
             "t_shell_visible_ms": round((t_shell_visible - t_s0) * 1000, 1),
@@ -236,15 +229,6 @@ def run_inner() -> dict:
             objs = None  # 释放引用（try 内 gc.get_objects 失败时不 del 未绑定名）
         print("[BENCH_RESULT]" + json.dumps(result, ensure_ascii=False))
         app.quit()
-
-    # [PERF] 复刻 main.py DeferredStartup：初始化共享 WebEngine Profile
-    # （懒加载 batch 渲染欢迎卡片 CodeWebViewer 依赖它，缺失会 qFatal）
-    try:
-        from app.core.infra.webengine_profile import init_shared_web_profile
-
-        init_shared_web_profile(parent=app)
-    except Exception:
-        logger.exception("[BENCH] init_shared_web_profile 失败")
 
     QTimer.singleShot(1000, _stage1)
     app.exec_()

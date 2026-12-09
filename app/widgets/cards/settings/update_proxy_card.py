@@ -10,7 +10,7 @@
 - 手动代理：指定 HTTP 代理地址（不支持 SOCKS5）
 
 沿用项目既有折叠卡套路：`DynamicHeightExpandCardMixin` + `ExpandSettingCard`
-（同 `secret_mode_card` / `render_advanced_card`）——基类那套滚动动画在内容
+（同 `secret_mode_card`）——基类那套滚动动画在内容
 动态挂载时会失配，高度由 mixin 接管。
 
 坑位备忘：
@@ -66,7 +66,6 @@ def _hint(text: str, parent) -> _ElidedLabel:
     QLabel，其 C++ sizeHint 按**理想宽度**算换行高度，实测虚高 12px 以上；
     多行累加后卡片底部多出一大块空白。而 PyQt5 里布局对 QWidgetItem 的
     sizeHint 调用不派发 Python override，覆写 sizeHint() 无效。
-    项目内 `render_advanced_card` 已经在用本方案（同源坑）。
     """
     label = _ElidedLabel(text, parent)
     label.setMinimumWidth(40)

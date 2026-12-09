@@ -8,7 +8,6 @@
 """
 
 from datetime import datetime
-import threading
 from typing import Callable, Dict, Optional, Tuple
 
 from PyQt5.QtCore import (
@@ -25,9 +24,11 @@ from PyQt5.QtCore import (
 from PyQt5.QtGui import QBrush, QColor, QConicalGradient, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -43,7 +44,7 @@ from qfluentwidgets import FluentIcon
 from app.plugins.sdk import caps_for
 from loguru import logger
 
-from .cleaner import _CacheItemRow, _on_accent_text, _styled_cleaner_confirm, _styled_cleaner_info
+from .cleaner import _CacheItemRow, _ElidedLabel, _on_accent_text, _styled_cleaner_confirm, _styled_cleaner_info
 from .icons import svg_pixmap
 from .scanner import (
     CACHE_DEFS,
@@ -52,7 +53,6 @@ from .scanner import (
     _drifox_dir,
     _format_size,
     _get_process_memory,
-    _kill_qwebengine_processes,
     _release_memory_deep_core,
     _release_memory_light,
 )
@@ -278,7 +278,6 @@ class SystemCleanerCard(QWidget):
     closed = pyqtSignal()
     # 内存释放收尾信号：拍3 后台线程完成时 emit，跨线程自动 queued 回主线程。
     # 后台线程没有 Qt 事件循环，不能在那里调 QTimer.singleShot（回调永不执行）。
-    _mem_release_finished = pyqtSignal(object, int, int)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -301,7 +300,6 @@ class SystemCleanerCard(QWidget):
         self._ctx_danger = "#e34c4c"
         self._ctx_is_dark = isDarkTheme()
 
-        self._mem_release_finished.connect(self._finish_memory_release)
         self._setup_ui()
         self._apply_fallback_theme()
 
@@ -633,11 +631,10 @@ class SystemCleanerCard(QWidget):
         self._spinner.set_color(self._ctx_accent)
         hly.addWidget(self._spinner)
 
-        self._status_lb = QLabel("", header)
+        self._status_lb = _ElidedLabel("", header)
         self._status_lb.setStyleSheet(f"color: {_tcs}; font-size: 12px; background: transparent;")
-        hly.addWidget(self._status_lb)
-
-        hly.addStretch(1)
+        # 状态文字会跟标题抢宽度（"清理 应用缓存…" 最长），窄卡时省略而不是顶开头部
+        hly.addWidget(self._status_lb, 1)
 
         self._refresh_btn = TransparentToolButton(icons.SYNC, header)
         self._refresh_btn.setToolTip("刷新")
@@ -664,26 +661,31 @@ class SystemCleanerCard(QWidget):
         hero.setObjectName("memHero")
         self._hero = hero
         self._apply_hero_style()
-        hly = QHBoxLayout(hero)
-        hly.setContentsMargins(14, 12, 14, 12)
-        hly.setSpacing(14)
+        # 网格而非水平行：窄宽度（容器可拖到 260px 左右）时环+文字占前两列、
+        # 按钮掉到第二行整行拉伸；宽宽度下按钮仍在第一行右侧。
+        # 用 QGridLayout 自动回流，避免 QHBoxLayout 把宽度需求顶死在 338px。
+        grid = QGridLayout(hero)
+        grid.setContentsMargins(14, 12, 14, 12)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(10)
+        self._hero_grid = grid
+        self._hero_narrow: Optional[bool] = None
 
         self._gauge = _GaugeRing(hero)
         self._gauge.set_color(self._ctx_accent, self._ctx_danger)
-        hly.addWidget(self._gauge)
+        grid.addWidget(self._gauge, 0, 0, 2, 1, Qt.AlignVCenter)
 
-        text_col = QVBoxLayout()
-        text_col.setSpacing(1)
         init_tcs = "rgba(255,255,255,0.55)" if isDarkTheme() else "rgba(0,0,0,0.5)"
-        self._mem_label = QLabel("DriFox 进程内存", hero)
+        self._mem_label = _ElidedLabel("DriFox 进程内存", hero)
         self._mem_label.setStyleSheet(f"color: {init_tcs}; background: transparent; font-size: {max(11, fs - 3)}px;")
-        text_col.addWidget(self._mem_label)
+        # 文字列吸收多余宽度，避免按钮被推离右缘
+        self._mem_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        grid.addWidget(self._mem_label, 0, 1, Qt.AlignLeft | Qt.AlignBottom)
+
         self._mem_value = QLabel("获取中…", hero)
         self._mem_value.setStyleSheet(_MEM_VALUE_QSS.format(accent=self._ctx_accent, font_qss=""))
-        text_col.addWidget(self._mem_value)
-        hly.addLayout(text_col)
-
-        hly.addStretch(1)
+        self._mem_value.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        grid.addWidget(self._mem_value, 1, 1, Qt.AlignLeft | Qt.AlignTop)
 
         self._mem_release_btn = TransparentPushButton("释放内存", hero)
         self._mem_release_btn.setCursor(Qt.PointingHandCursor)
@@ -692,10 +694,63 @@ class SystemCleanerCard(QWidget):
         self._mem_release_btn.setStyleSheet(self._mem_release_btn_style(self._ctx_accent, fs, isDarkTheme()))
         _own_qss(self._mem_release_btn)
         self._mem_release_btn.clicked.connect(self._on_memory_release)
-        hly.addWidget(self._mem_release_btn, 0, Qt.AlignVCenter)
-
+        grid.setColumnStretch(0, 0)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(2, 0)
         wl.addWidget(hero)
         self._content_layout.addWidget(wrap)
+        # 先按单行挂一次：_sync_hero_layout 在宽度未定时会提前返回，
+        # 若不预挂，按钮会脱离布局（浮在 hero 左上角）
+        self._apply_hero_layout(False)
+        self._sync_hero_layout()
+
+    def _sync_hero_layout(self):
+        """按当前文本实宽与可用宽度决定 hero 是否换行。
+
+        阈值不能写死：字号随主题变，内存数值从「获取中…」变成「1.23 GB」
+        宽度也不一样。单行所需 = 环 + 两处间距 + 文本列 + 按钮；不够就换行。
+        """
+        if not hasattr(self, "_hero_grid"):
+            return
+        if self.width() <= 0:
+            return
+        text_w = max(
+            self._mem_label.fontMetrics().horizontalAdvance(self._mem_label.text()),
+            self._mem_value.fontMetrics().horizontalAdvance(self._mem_value.text()),
+        )
+        btn_w = max(112, self._mem_release_btn.sizeHint().width())
+        need = self._gauge.width() + 14 * 2 + text_w + btn_w + 8
+        # 卡片 16+16 外边距 + hero 14+14 内边距
+        avail = self.width() - 32 - 28
+        self._apply_hero_layout(avail < need)
+
+    def _apply_hero_layout(self, narrow: bool):
+        """hero 布局在「单行」与「按钮另起一行」之间切换。
+
+        Qt 没有自动换行布局，需要按实际可用宽度手动重挂（见 _sync_hero_layout）。
+        单行放不下时按钮下移，否则会被裁掉或把文字顶出可视区。
+        """
+        if self._hero_narrow is narrow:
+            return
+        self._hero_narrow = narrow
+        grid = self._hero_grid
+        grid.removeWidget(self._gauge)
+        grid.removeWidget(self._mem_label)
+        grid.removeWidget(self._mem_value)
+        grid.removeWidget(self._mem_release_btn)
+        if narrow:
+            # 按钮右对齐掉到第二行：与下方主按钮拉伸形态区分开，
+            # 避免两个同宽渐变胶囊上下叠在一起
+            grid.addWidget(self._mem_release_btn, 2, 0, 1, 2, Qt.AlignRight | Qt.AlignVCenter)
+            grid.setColumnStretch(1, 1)
+            grid.setColumnStretch(2, 0)
+        else:
+            grid.addWidget(self._mem_release_btn, 0, 2, 2, 1, Qt.AlignRight | Qt.AlignVCenter)
+            grid.setColumnStretch(1, 1)
+            grid.setColumnStretch(2, 0)
+        grid.addWidget(self._gauge, 0, 0, 2, 1, Qt.AlignVCenter)
+        grid.addWidget(self._mem_label, 0, 1, Qt.AlignLeft | Qt.AlignBottom)
+        grid.addWidget(self._mem_value, 1, 1, Qt.AlignLeft | Qt.AlignTop)
 
     def _apply_hero_style(self):
         """英雄卡玻璃质感：半透明底 + 细描边 + 大圆角（跟随主题）"""
@@ -767,11 +822,10 @@ class SystemCleanerCard(QWidget):
         layout = QHBoxLayout(container)
         layout.setContentsMargins(16, 8, 16, 12)
 
-        self._last_clean_lb = QLabel("尚未清理过", container)
+        self._last_clean_lb = _ElidedLabel("尚未清理过", container)
         self._last_clean_lb.setStyleSheet(f"color: {_tcs}; background: transparent; font-size: 11px;")
-        layout.addWidget(self._last_clean_lb)
-
-        layout.addStretch(1)
+        # 时间戳文本较长，窄卡时省略，别把「共 N 项」顶出可视区
+        layout.addWidget(self._last_clean_lb, 1)
 
         self._count_lb = QLabel(f"共 {len(CACHE_DEFS)} 项", container)
         self._count_lb.setStyleSheet(f"color: {_tcs}; background: transparent; font-size: 11px;")
@@ -803,6 +857,14 @@ class SystemCleanerCard(QWidget):
             win.installEventFilter(self)
             self.updateGeometry()
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # 停靠区可拖到 300px 左右，hero 单行摆不下时按钮换行
+        self._sync_hero_layout()
+        # 极窄卡里状态文字只够显示一个省略号，干脆让位：spinner 仍在转，
+        # 行内也各有「扫描中…」，进度信息不丢
+        self._status_lb.setVisible(self.width() >= 270)
+
     def eventFilter(self, obj, event):
         if obj is self.window() and event.type() == QEvent.Resize:
             self.updateGeometry()
@@ -826,65 +888,37 @@ class SystemCleanerCard(QWidget):
     # ── 内存释放 ──
 
     def _on_memory_release(self):
-        """深度释放进程内存并归还给操作系统。
-
-        分拍执行（2026-09-11）：整个释放链含全代 GC、工作集修剪、终止 WebEngine
-        子进程等高危原生操作。原先同步塞在鼠标事件里，「GC 连带析构 QObject」「堆
-        修剪遍历」会与 Chromium 后台线程在途回调（console 上报等）撞在同一拍，是
-        crash_*.log 中 scanner.py:317/328 处 9 次 access violation 闪退的根因
-        （其中一次直接崩在 message_card 的 javaScriptConsoleMessage 回调里）。
-        现拆成两拍：轻清理 → 事件循环排干 120ms（在途回调、deleteLater 落地）→
-        再执行 GC/堆归还/杀进程，既缩小竞态窗口，也避免按钮点击期间 UI 冻结数秒。
-        """
+        """先清缓存，再释放空闲网页并回收 Python 堆。"""
         if self._is_releasing_mem:
             return
 
         self._is_releasing_mem = True
         self._mem_release_btn.setEnabled(False)
         self._mem_release_btn.setText("释放中…")
-        self._set_status("深度清理内存 + WebEngine 进程中…")
+        self._sync_hero_layout()
+        self._set_status("释放内存与空闲网页中…")
 
         mem_before = _get_process_memory()
         _release_memory_light()
 
-        # ── 分三拍（2026-10-31 运行日志驱动）──
-        # 拍1（本帧）：轻清理。
-        # 拍2（+120ms 主线程）：GC 全代 + 工作集修剪。留主线程是因为 gc.collect(2)
-        #   回收期间暂停全部线程，换到后台只是把停顿挪个位置，主线程照样卡；
-        #   而它确实需要「事件循环已排干在途回调」这个前置（既有崩溃修复）。
-        # 拍3（后台线程）：`_kill_qwebengine_processes` 的 psutil.process_iter
-        #   全系统遍历。这是真实的阻塞式 IO（逐个 OpenProcess 取 pid/name/ppid），
-        #   实测主线程阻塞 501ms，栈顶落在 psutil._pswindows.ppid。它只碰 OS
-        #   进程句柄，不碰任何 QObject，放后台是安全的。
-        # 收尾回主线程，所有 UI 写操作 + sip 活性硬判都在那里。
         def _deep_core_on_main():
+            from PyQt5 import sip
+            from app.widgets.webview_pool import WebViewPool
+
+            if sip.isdeleted(self):
+                return
+            pool = WebViewPool.get_instance()
+            pages = pool.size(light=True) + pool.size(light=False)
+            pool.clear()
             try:
                 collected = _release_memory_deep_core()
-            except Exception:  # noqa: BLE001 — 主线程阶段失败不能吞掉按钮复位
+            except Exception:
                 collected = 0
-
-            def _kill_in_background():
-                try:
-                    killed = _kill_qwebengine_processes()
-                except Exception:  # noqa: BLE001
-                    killed = 0
-                try:
-                    # 跨线程回主线程只能走信号（auto queued connection）。
-                    # b47875df 曾在此调 QTimer.singleShot(0, ...)：daemon 线程无
-                    # 事件循环，回调永不执行，按钮永久卡「释放中…」。
-                    self._mem_release_finished.emit(mem_before, collected, killed)
-                except RuntimeError:
-                    pass  # 卡片已销毁，无需收尾
-
-            threading.Thread(
-                target=_kill_in_background,
-                daemon=True,
-                name="cleaner-kill-webengine",
-            ).start()
+            self._finish_memory_release(mem_before, collected, pages)
 
         QTimer.singleShot(120, _deep_core_on_main)
 
-    def _finish_memory_release(self, mem_before, collected, killed_procs):
+    def _finish_memory_release(self, mem_before, collected, released_pages):
         """深度释放完成后的主线程收尾（按钮文案 / 状态 / 刷新）。
 
         单独成方法是为了让 QTimer 回调里只有一个方法调用：卡片在后台线程
@@ -913,9 +947,10 @@ class SystemCleanerCard(QWidget):
                 parts.append(f"释放 {_format_size(freed_mem)}")
             if collected:
                 parts.append(f"回收 {collected} 对象")
-            if killed_procs:
-                parts.append(f"结束 {killed_procs} 个 WebEngine 进程")
+            if released_pages:
+                parts.append(f"释放 {released_pages} 个空闲网页")
             self._mem_release_btn.setText(f"{' · '.join(parts) if parts else '清理完成'}")
+            self._sync_hero_layout()
 
             self._refresh_memory()
             self._mem_release_btn.setEnabled(True)
@@ -929,6 +964,7 @@ class SystemCleanerCard(QWidget):
     def _reset_mem_release_btn(self):
         if not self._is_releasing_mem:
             self._mem_release_btn.setText("释放内存")
+            self._sync_hero_layout()
 
     # ── 内存 ──
 
@@ -940,6 +976,7 @@ class SystemCleanerCard(QWidget):
             self._gauge.set_ratio(0.0 if mem is None else mem / _MEM_GAUGE_CAP)
         if mem is None:
             self._mem_value.setText("N/A")
+            self._sync_hero_layout()
             return
         self._animate_mem_value(mem)
 
@@ -949,6 +986,7 @@ class SystemCleanerCard(QWidget):
         self._mem_display_bytes = target
         if old is None or old == target:
             self._mem_value.setText(_format_size(target))
+            self._sync_hero_layout()
             return
         anim = QVariantAnimation(self)  # parent=self：卡片销毁时动画一并销毁
         anim.setStartValue(float(old))

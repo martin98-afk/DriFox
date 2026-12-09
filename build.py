@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
+import json
 import os
 import platform
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 # 1. 基础路径配置
@@ -60,15 +63,12 @@ to_remove_linux = [
     "PyQt5/Qt5/qml/QtPositioning",
     "PyQt5/Qt5/qml/QtMultimedia",
     "PyQt5/Qt5/qml/QtAudioEngine",
-    "PyQt5/Qt5/resources/qtwebengine_devtools_resources.pak",
-    "PyQt5/Qt5/resources/qtwebengine_resources_200p.pak",
-    "PyQt5/Qt5/resources/qtwebengine_resources_100p.pak",
 ]
 # Windows 专用（.dll 文件）
 to_remove_windows = [
     "numpy",
     "PyQt5/Qt5/bin/Qt5XmlPatterns.dll",
-    # 内置 WebEngine 优先加载 WOFF2，KaTeX 的每个字形系列均随包提供该格式。
+    # KaTeX 样式优先加载 WOFF2，KaTeX 的每个字形系列均随包提供该格式。
     "app/resources/web/vendor/katex/fonts/*.woff",
     "app/resources/web/vendor/katex/fonts/*.ttf",
     # 注意：libEGL.dll/libGLESv2.dll/d3dcompiler_47.dll 是 ANGLE 三件套，必须保留。
@@ -97,9 +97,6 @@ to_remove_windows = [
     "PyQt5/Qt5/qml/QtTest",
     "PyQt5/Qt5/qml/QtWebSockets",
     "PyQt5/Qt5/qml/QtQuick.2",
-    "PyQt5/Qt5/resources/qtwebengine_devtools_resources.pak",
-    "PyQt5/Qt5/resources/qtwebengine_resources_200p.pak",
-    "PyQt5/Qt5/resources/qtwebengine_resources_100p.pak",
 ]
 # macOS 专用（.framework 目录）
 to_remove_macos = [
@@ -123,8 +120,6 @@ to_remove_macos = [
     "PyQt5/Qt5/lib/QtQuickTemplates2.framework",
     "PyQt5/Qt5/lib/QtQuickShapes.framework",
     "PyQt5/Qt5/lib/QtLocation.framework",
-    # QtPositioning 保留 —— QtWebEngineWidgets.abi3.so 依赖 @rpath/QtPositioning
-    # "PyQt5/Qt5/lib/QtPositioning.framework",
     # qml 目录（对应 Windows 的 qml 清理项）
     "PyQt5/Qt5/qml/QtQuick",
     "PyQt5/Qt5/qml/QtQuick3D",
@@ -203,6 +198,9 @@ _hidden_imports = [
 # 打包排除：由插件自包含 deps/ 提供（codegraph-tools / desktop-automation），
 # 不打进主程序，运行时靠插件 sys.path 注入加载
 _exclude_modules = [
+    "PyQt5.QtWebEngine",
+    "PyQt5.QtWebEngineWidgets",
+    "PyQt5.QtWebEngineCore",
     "codegraph",
     "pynput",
     "mss",
@@ -238,12 +236,77 @@ def hidden_imports():
 
 vendor_dir = "app/resources/web/vendor"
 bundle_data = [
+    ("app/resources/web/servo-scrollbars.js", "app/resources/web"),
+    ("app/resources/web/servo-svg-motion.js", "app/resources/web"),
     ("plugins", "plugins"),
     *((f"{vendor_dir}/{name}", vendor_dir) for name in (
-        "chromium83-polyfill.js", "mermaid.min.js", "echarts.min.js", "echarts-wordcloud.min.js",
+        "canvg.min.js", "canvg-notices.txt", "mermaid-svg-metrics.js", "mermaid.min.js", "echarts.min.js", "echarts-wordcloud.min.js",
     )),
     (f"{vendor_dir}/katex", f"{vendor_dir}/katex"),
 ]
+
+
+def build_native_webviews(root: Path):
+    """构建当前平台的 Servo 宿主、媒体依赖及系统视频桥。"""
+    binaries = []
+    # Cargo 的产物消息包含实际可执行文件路径，兼容 CARGO_TARGET_DIR。
+    manifest = root / "native" / "servo-host" / "Cargo.toml"
+    build_env = os.environ.copy()
+    build_env.setdefault("PYTHON3", sys.executable)
+    build_env.setdefault("PYTHON", sys.executable)
+    cargo_args = ["cargo", "build", "--release", "--locked", "--manifest-path", str(manifest),
+                  "--message-format=json-render-diagnostics"]
+    windows_gst = os.environ.get("GSTREAMER_1_0_ROOT_MSVC_X86_64") if sys.platform == "win32" else None
+    media_runtime = []
+    if windows_gst:
+        sdk = Path(windows_gst).resolve()
+        build_env["PATH"] = str(sdk / "bin") + os.pathsep + build_env["PATH"]
+        build_env["PKG_CONFIG"] = str(sdk / "bin" / "pkg-config.exe")
+        build_env["PKG_CONFIG_PATH"] = str(sdk / "lib" / "pkgconfig")
+        cargo_args.extend(["--features", "media-gstreamer"])
+    if sys.platform == "linux":
+        # 带开发库的构建机使用同一个 Servo 宿主渲染聊天和视频。
+        pkg_config = shutil.which("pkg-config")
+        media_modules = ["gstreamer-play-1.0", "gstreamer-webrtc-1.0", "gstreamer-gl-egl-1.0",
+                         "gstreamer-app-1.0", "gstreamer-audio-1.0", "gstreamer-video-1.0"]
+        if pkg_config and subprocess.run([pkg_config, "--exists", *media_modules]).returncode == 0:
+            cargo_args.extend(["--features", "media-gstreamer"])
+            print("Servo 宿主启用系统 GStreamer 媒体后端", flush=True)
+        else:
+            print("未检测到 GStreamer 开发库，Servo 宿主使用无视频解码的构建", flush=True)
+    if sys.platform == "linux":
+        # 只剥离发行宿主的符号表，保留开发构建的符号和 Cargo 依赖缓存。
+        cargo_args[1] = "rustc"
+        cargo_args.extend(["--bin", "drifox-servo-host", "--", "-C", "strip=symbols"])
+    artifacts = subprocess.run(
+        cargo_args,
+        check=True, stdout=subprocess.PIPE, encoding="utf-8", env=build_env,
+    )
+    packages = [json.loads(line) for line in artifacts.stdout.splitlines()]
+    host = next((p["executable"] for p in packages if p.get("executable") and p["target"]["name"] == "drifox-servo-host"), None)
+    if not host:
+        raise RuntimeError("Cargo 未生成 drifox-servo-host")
+    if windows_gst:
+        from tools.windows_servo_media import collect_media_runtime
+
+        servo_source = next(Path(p["manifest_path"]).parent for p in packages if p.get("target", {}).get("name") == "servo")
+        media_runtime = collect_media_runtime(Path(host), sdk, servo_source)
+    else:
+        binaries.append((host, "native/bin"))
+    if sys.platform in ("win32", "darwin"):
+        player_manifest = root / "native" / "browser-webview2" / "Cargo.toml"
+        player_build = subprocess.run(
+            ["cargo", "build", "--release", "--locked", "--manifest-path", str(player_manifest),
+             "--message-format=json-render-diagnostics"],
+            check=True, stdout=subprocess.PIPE, encoding="utf-8", env=build_env,
+        )
+        player_dll = next(
+            name for line in player_build.stdout.splitlines()
+            for name in json.loads(line).get("filenames", [])
+            if Path(name).name in {"drifox_browser_webview2.dll", "libdrifox_browser_webview2.dylib"}
+        )
+        binaries.append((player_dll, "native/bin"))
+    return binaries, media_runtime
 
 
 def _cleanup_targets(dist_path):
@@ -310,6 +373,8 @@ _MAC_INFO_PLIST = {
     # macOS TCC 麦克风权限描述。缺此键时系统不弹授权弹窗、直接拒绝请求，
     # 录音流程能跑通但全程为数字静音（peak=0），表现为「点了没反应」。
     # 插件 voice-input 的 macOS 录音后端（AVFoundation）依赖本声明。
+    "NSLocationUsageDescription": "网页获得您的授权后，可使用系统定位服务获取当前位置。",
+    "NSLocationWhenInUseUsageDescription": "网页获得您的授权后，可使用系统定位服务获取当前位置。",
     "NSMicrophoneUsageDescription": (
         "DriFox 需要使用麦克风录制您的语音，用于语音听写功能"
         "（录音文件仅用于您配置的语音识别服务转文字）。"
@@ -324,7 +389,7 @@ def inject_macos_info_plist(dist_path):
     CLI 参数表没有 info_plist 入口，故此处后置重写 plist 并重签。
 
     重签必须递归处理内层二进制：Contents/Frameworks 下游有 Qt framework、
-    QtWebEngineProcess 等可执行体，只签外层会使签名与内层不一致。
+    Servo 宿主等可执行体，只签外层会使签名与内层不一致。
     不做重签则签名密封（CodeResources）与 Info.plist 实际内容不符，
     启动时 Gatekeeper 可能直接拒绝。
     """

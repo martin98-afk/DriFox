@@ -32,9 +32,7 @@ apply_render_env(default_config_path())
 
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 
-init_shared_web_profile(parent=app)
 
 PARA = (
     "这是第{idx:03d}段流式测试内容，用于验证收尾渲染完整性与耗时。标记[T{idx:04d}]。"

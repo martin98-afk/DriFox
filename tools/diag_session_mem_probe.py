@@ -2,7 +2,7 @@
 """会话数据层内存探针 —— 量化「N 个会话的消息体常驻内存」的真实成本。
 
 用途：判断 SessionManager 缓存多少会话是内存可接受的。与
-``tools/diag_webengine_mem_probe.py``（测 WebEngine 渲染页成本）互补。
+``tools/diag_servo_memory.py``（测共享与独立 Servo 宿主占用）互补。
 
 用法（项目根目录，用项目 .venv）：
 

@@ -2,6 +2,7 @@
 
 import pytest
 from PyQt5 import sip
+from PyQt5.QtCore import Qt
 
 from app.utils.diff_html import DiffHtmlGenerator
 from app.widgets.ui_helpers import show_diff_viewer
@@ -19,7 +20,7 @@ def test_chat_review_tab_lifecycle(ui_app, qtbot):
     panel = host.workbench_panel
     qtbot.waitUntil(lambda: view.isVisible() and owner.input_area.isVisible(), timeout=10000)
     assert panel.current_tab_id() == view.tab_id
-    assert view.page().backgroundColor().alpha() == 0
+    assert view.testAttribute(Qt.WA_TranslucentBackground)
     assert show_diff_viewer(owner, html) is view
     assert view.bridge.appendDraft("审阅 x.py（新版第 2 行）\n> new\n请补充边界检查") == ""
     assert owner.input_area.toPlainText().startswith("已有草稿\n\n审阅 x.py")

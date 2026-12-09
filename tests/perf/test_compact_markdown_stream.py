@@ -45,12 +45,10 @@ def test_compact_markdown_stream(qapp, qtbot, compact_output_plugin, name):
     if os.environ.get("DRIFOX_VISIBLE_CADENCE") != "1" or qapp.platformName() == "offscreen":
         pytest.skip("需开启真窗 WebEngine 回放")
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
-    from app.core.infra.webengine_profile import init_shared_web_profile
     from app.utils.config import Settings
     from app.widgets.message_card import MessageCard
 
     scenario = SCENARIOS[name]
-    init_shared_web_profile()
     cfg = Settings.get_instance()
     old = cfg.ui_compact_tool_area.value
     window = QWidget()

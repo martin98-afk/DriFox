@@ -17,6 +17,8 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, Iterator, List, Optional
 
+import httpx
+
 from app.plugins.contracts.stream_sink import StreamEvent
 from app.plugins.sdk import (
     PARAM_SCHEMA,
@@ -29,6 +31,12 @@ from app.plugins.sdk import (
 )
 
 _VALID_IDENTIFIER_PATTERN = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+
+# 流式请求「等响应头」阶段的读超时。worker 注入的 client 默认 read=600s，
+# 服务端保持连接却不回响应头时，create() 会静默阻塞到 600s——期间重试计数
+# 停在上一次 attempt，UI 看起来像卡死。与 worker 首字空闲阈值（180s）同源：
+# 流开始后由 worker 的空闲看门狗按 90s/180s 兜底，本超时只兜 create() 这段。
+_STREAM_HEADERS_READ_TIMEOUT = 180.0
 
 # =============================================================================
 # OpenAI 系模型的请求参数形态（插件私有实现，不外溢到 sdk）
@@ -399,6 +407,10 @@ class OpenAIChatTransport:
             req_kwargs["extra_headers"] = dict(auth_headers)
         if tools:
             req_kwargs["tools"] = tools
+        if req_kwargs["stream"]:
+            req_kwargs["timeout"] = httpx.Timeout(
+                _STREAM_HEADERS_READ_TIMEOUT, connect=60.0
+            )
         if request_observer is not None:
             request_observer(req_kwargs)
         response = client.chat.completions.create(**req_kwargs)

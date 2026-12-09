@@ -154,10 +154,10 @@ class TestIdleGc:
         now = time.time()
         old._pool_idle_since = now - _IDLE_GC_DELAY_MS / 1000 - 1
         recent._pool_idle_since = now - _IDLE_GC_DELAY_MS / 1000 + 12
-        handed_over = []
-        monkeypatch.setattr(pool, "_handover_pids_to_ledger", handed_over.extend)
+        disposed = []
+        monkeypatch.setattr(pool, "_safe_delete", disposed.append)
         pool._idle_gc()
-        assert pool.size() == 0 and handed_over == [431]
+        assert pool.size() == 0 and disposed == [old]
         assert timer.isActive() and 11_000 <= timer.interval() <= 12_000
         assert pool.acquire(light=True) is recent
         assert not timer.isActive()

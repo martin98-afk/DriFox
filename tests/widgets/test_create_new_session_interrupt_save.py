@@ -228,11 +228,10 @@ def _make_stub(streaming: bool, interrupted_messages=None):
     # 🆕 会话数据变更统一入口 mock 掉：本测试焦点是 streaming 中断保存链路，
     # 历史刷新/欢迎卡片失效由 test_history_panel_refresh_on_save 覆盖
     inst._notify_history_data_changed = MagicMock()
-    # 🆕 历史面板刷新链路的 stub（_create_new_session 末尾会调用
-    # refresh_history_card_if_visible）：设 None 走短路，避免 QWidget
-    # 未初始化访问属性触发 RuntimeError
-    inst._history_card = None
-    inst._refresh_history_page_if_active = MagicMock()
+    inst._schedule_initial_welcome = MagicMock()
+    inst._clear_pending_message_queue = MagicMock()
+    inst._permission_floating_widget = None
+    inst._update_history_questions_badge = MagicMock()
     return inst
 
 
@@ -285,6 +284,111 @@ class TestStreamingInterruptBehavior:
         fake_tm.spawn_tab.assert_not_called()
         stub.backend.stop_streaming.assert_called_once()
         stub.backend.create_session.assert_called_once()
+
+@pytest.mark.parametrize("had_messages", [True, False])
+def test_new_tab_only_releases_history_after_leaving_messages(had_messages):
+    stub = _make_stub(streaming=False)
+    previous = stub.session_manager.get_current_session.return_value
+    previous.messages = [{"role": "user", "content": "hi"}] if had_messages else []
+    with patch("PyQt5.sip.isdeleted", return_value=False):
+        stub._create_new_session()
+    assert stub._release_inactive_session_messages.call_count == int(had_messages)
+    stub._notify_history_data_changed.assert_called_once_with(broadcast=had_messages)
+
+
+def test_finishing_an_earlier_startup_hook_does_not_release_the_new_tab_send(qtbot, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    import app.main_widget as mw
+
+    previous = SimpleNamespace(session_id="old")
+    current = SimpleNamespace(session_id="new")
+    old_ready, ready = threading.Event(), threading.Event()
+    host = SimpleNamespace(
+        _session_start_hook_ready=("new", ready), _reply_token=object(), _is_destroyed=False, backend=MagicMock()
+    )
+    mw.OpenAIChatToolWindow._run_deferred_session_start_hook(host, previous, old_ready)
+    assert old_ready.is_set() and not ready.is_set()
+
+    # 保留 15 秒兜底，用可控单调时钟跨过截止时间。
+    clock = MagicMock()
+    clock.monotonic.side_effect = [10.0, 26.0]
+    monkeypatch.setattr(mw, "time", clock)
+    sent = MagicMock()
+    mw.OpenAIChatToolWindow._schedule_session_send(host, current, None, None, sent)
+    qtbot.waitUntil(lambda: sent.called)
+    sent.assert_called_once_with()
+
+
+def test_empty_tab_cleanup_does_not_schedule_process_wide_gc(qapp, monkeypatch):
+    from types import SimpleNamespace
+
+    from PyQt5.QtWidgets import QVBoxLayout
+
+    import app.main_widget as mw
+
+    host = SimpleNamespace(
+        _cancel_history_first_paint=MagicMock(), _tool_card_map={}, _pending_lazy_cards=[],
+        _clear_pending_diff_stats=MagicMock(), _reset_bottom_follow=MagicMock(),
+        _sync_global_rendered_pages=MagicMock(), chat_layout=QVBoxLayout(), _schedule_gc_hook=MagicMock(),
+    )
+    clear_cache = MagicMock()
+    schedule = MagicMock()
+    monkeypatch.setattr(mw, "clear_global_render_cache", clear_cache)
+    monkeypatch.setattr(mw.QTimer, "singleShot", schedule)
+    mw.OpenAIChatToolWindow._clear_chat_area(host)
+    assert host._deferred_send_pending == 0
+    clear_cache.assert_not_called()
+    host._schedule_gc_hook.assert_not_called()
+    schedule.assert_not_called()
+
+
+@pytest.mark.parametrize("has_card", [False, True])
+def test_replaced_cards_release_resources_on_next_tick(qtbot, monkeypatch, has_card):
+    from PyQt5.QtCore import QTimer
+    from PyQt5.QtWidgets import QWidget
+
+    import app.main_widget as mw
+
+    host = MagicMock()
+    host._take_chat_widgets.return_value = [QWidget()] if has_card else []
+    clean = MagicMock()
+    monkeypatch.setattr(mw, "_cleanup_global_lru_caches", clean)
+    mw.OpenAIChatToolWindow._cache_current_session_cards(host)
+    clean.assert_not_called()
+    completed = []
+    QTimer.singleShot(0, lambda: completed.append(True))
+    qtbot.waitUntil(lambda: bool(completed))
+    clean.assert_not_called()
+    assert host._flush_deleted_chat_widgets.call_count == int(has_card)
+
+
+def test_hidden_welcome_refreshes_when_its_tab_is_visible(qapp):
+    from types import SimpleNamespace
+
+    from PyQt5.QtWidgets import QWidget
+
+    from app.main_widget import OpenAIChatToolWindow
+
+    parent = QWidget()
+    card = QWidget(parent)
+    card.refresh_welcome_data = MagicMock()
+    host = SimpleNamespace(
+        _window_id="hidden", _welcome_card_cache={"hidden": card},
+        isVisible=parent.isVisible, _collect_welcome_sessions=MagicMock(return_value=(["latest"], [])),
+    )
+    assert OpenAIChatToolWindow._refresh_welcome_card_data(host)
+    host._collect_welcome_sessions.assert_not_called()
+    assert card._welcome_history_dirty
+    parent.show()
+    try:
+        assert OpenAIChatToolWindow._refresh_welcome_card_data(host)
+        card.refresh_welcome_data.assert_called_once_with(["latest"], [])
+        assert not card._welcome_history_dirty
+    finally:
+        parent.close()
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

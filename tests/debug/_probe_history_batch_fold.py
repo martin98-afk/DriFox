@@ -33,9 +33,7 @@ from app.utils.render_env import apply_render_env, default_config_path  # noqa: 
 apply_render_env(default_config_path())
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 
-init_shared_web_profile(parent=app)
 
 DB = _ROOT / ".drifox" / "sessions.db"
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 2

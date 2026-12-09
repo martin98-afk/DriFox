@@ -52,6 +52,20 @@ _DIVIDER_BLOCK = 21  # 1px 分隔线 + 上下各 10
 _GAP_INFO = 5
 
 
+def _card_font(size: int, bold: bool = False) -> QFont:
+    """像素口径字体。
+
+    get_unified_font(size) 内部是 QFont(family, size)，size 按**点**解释；
+    常规控件靠 QSS `font-size: Npx` 覆盖回像素，而本卡是纯 QPainter 自绘、
+    没有 QSS，直接吃 pt 会让字号比侧栏大 40%（delta=+7 时 14pt 行高 29px，
+    侧栏行标题仅 19px）。与 square_avatar / tab_panel 头像同一写法。
+    """
+    font = get_unified_font()
+    font.setPixelSize(scale_font_size(size))
+    font.setBold(bold)
+    return font
+
+
 def _branch_icon(painter: QPainter, rect: QRectF, color: QColor) -> None:
     """Lucide git-branch 轮廓（项目没有 branch 图标资源，按同一套线条自绘）"""
     s = rect.width() / 24.0
@@ -153,9 +167,9 @@ class TabHoverCard(QWidget):
         self._c_muted = parse_color(theme.get("text_muted", Colors.TEXT_MUTED))
         self._c_divider = parse_color(theme.get("divider_color", Colors.DIVIDER_COLOR))
 
-        self._f_title = get_unified_font(14, bold=True)
-        self._f_body = get_unified_font(11)
-        self._f_small = get_unified_font(10)
+        self._f_title = _card_font(14, bold=True)
+        self._f_body = _card_font(11)
+        self._f_small = _card_font(10)
         self._fm_title = QFontMetrics(self._f_title)
         self._fm_body = QFontMetrics(self._f_body)
         self._fm_small = QFontMetrics(self._f_small)

@@ -1,0 +1,310 @@
+"""插件 WebView。宿主生成的本地页和 HTTP(S) 网页使用各自的 Servo 进程。"""
+
+from html import escape
+import re
+
+from PyQt5 import sip
+from PyQt5.QtCore import QObject, Qt, QUrl, pyqtSignal
+from PyQt5.QtWidgets import QVBoxLayout, QWidget
+
+from app.widgets.servo_view import ServoView
+
+
+class WebHistory(QObject):
+    def clear(self):
+        self.parent()._servo_request("clear_history")
+
+    def canGoBack(self):
+        return self.parent()._view.can_go_back
+
+    def canGoForward(self):
+        return self.parent()._view.can_go_forward
+
+    def back(self):
+        self.parent().back()
+
+    def forward(self):
+        self.parent().forward()
+
+
+class WebPage(QObject):
+    def __init__(self, view):
+        super().__init__(view)
+        self._channel = None
+        self._transport = None
+
+    def webChannel(self):
+        if self._channel is not None and sip.isdeleted(self._channel):
+            self._channel = None
+        return self._channel
+
+    def setWebChannel(self, channel, worldId=0):
+        if worldId != 0:
+            raise ValueError("Servo WebChannel 仅支持主世界")
+        if self.webChannel() is not channel:
+            self.disconnect_document()
+            self._channel = channel
+
+    def disconnect_document(self):
+        transport, self._transport = self._transport, None
+        if transport is not None and not sip.isdeleted(transport):
+            transport.bind_document(QUrl())
+            if channel := self.webChannel():
+                channel.disconnectFrom(transport)
+            transport.deleteLater()
+
+    def bind_document(self, view):
+        from app.widgets.servo_channel import LocalDocumentTransport
+
+        channel = self.webChannel()
+        if channel is not None:
+            self._transport = LocalDocumentTransport(view, channel, "__drifoxConnectChannel")
+            self._transport.setParent(view)
+            self._transport.bind_document(view.url())
+
+    def runJavaScript(self, source, callback=None):
+        self.parent()._view.runJavaScript(source, callback)
+
+    def history(self):
+        return self.parent().history()
+
+    def setZoomFactor(self, factor):
+        self.parent().setZoomFactor(factor)
+
+    def zoomFactor(self):
+        return self.parent().zoomFactor()
+
+    def toHtml(self, callback):
+        self.runJavaScript("document.documentElement.outerHTML", callback)
+
+    def toPlainText(self, callback):
+        self.runJavaScript("document.body?.innerText ?? ''", callback)
+
+    def setUserContent(self, scripts=(), styles=(), *, remote=False):
+        """替换指定页面类型下次导航时注入的用户脚本和样式。"""
+        if isinstance(scripts, str) or isinstance(styles, str):
+            raise TypeError("scripts 和 styles 需要字符串列表")
+        scripts, styles = list(scripts), list(styles)
+        if not all(isinstance(value, str) for value in scripts + styles):
+            raise TypeError("用户脚本和样式必须为字符串")
+        owner = self.parent()
+        owner._user_content[bool(remote)] = (scripts, styles)
+        if isinstance(owner._view, ServoView) and owner._remote == bool(remote):
+            owner._view.setUserContent(scripts, styles)
+
+    def siteData(self, callback):
+        """列举当前宿主中的 Cookie、本地存储和会话存储站点。"""
+        self.parent()._servo_request("site_data", callback)
+
+    def clearSiteData(self, site, callback=None):
+        self.parent()._servo_request("clear_site_data", callback, site=site)
+
+    def cacheEntries(self, callback):
+        self.parent()._servo_request("cache_entries", callback)
+
+    def clearHttpCache(self):
+        self.parent()._servo_request("clear_cache")
+
+    def setNetworkOnline(self, online):
+        self.parent()._servo_request("set_online", online=bool(online))
+
+    def getCookies(self, url, callback):
+        """读取该地址的 cookie（含 HttpOnly）。回调收到 [{name, value, domain, path}] 或 None。
+
+        仅对 HTTP(S) 页面有意义：本地文档视图使用独立进程，没有 cookie。
+        """
+        self.parent()._view.getCookies(QUrl(url), callback)
+
+
+class WebView(QWidget):
+    supportsLocalHtmlChannel = True
+    loadStarted = pyqtSignal()
+    loadFinished = pyqtSignal(bool)
+    urlChanged = pyqtSignal(QUrl)
+    titleChanged = pyqtSignal(str)
+    renderProcessTerminated = pyqtSignal(int, int)
+    controlWheel = pyqtSignal(float, float, float)
+    popupRequested = pyqtSignal(str)
+    diagnosticMessage = pyqtSignal(str, str)
+    accessibilityTreeUpdated = pyqtSignal(object)
+    mediaSessionChanged = pyqtSignal(object)
+    fullScreenChanged = pyqtSignal(bool)
+    statusTextChanged = pyqtSignal(str)
+
+    def __init__(self, parent=None, *, storage_dir=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._remote = False
+        self._zoom = 1.0
+        self._user_content = {False: ([], []), True: ([], [])}
+        self._inspectors = 0
+        self._accessibility_active = False
+        self._storage_dir = storage_dir
+        self._history = WebHistory(self)
+        self._view = self._create_view(False)
+        self._page = WebPage(self)
+
+    def _create_view(self, remote):
+        view = ServoView(self, remote=remote, storage_dir=self._storage_dir)
+        view.setPageZoom(self._zoom)
+        view.setUserContent(*self._user_content[remote])
+        view.controlWheel.connect(self._on_zoom_gesture)
+        view.popupRequested.connect(self.popupRequested)
+        view.diagnosticMessage.connect(self.diagnosticMessage)
+        view.accessibilityTreeUpdated.connect(self.accessibilityTreeUpdated)
+        view.mediaSessionChanged.connect(self.mediaSessionChanged)
+        view.fullScreenChanged.connect(self.fullScreenChanged)
+        view.statusTextChanged.connect(self.statusTextChanged)
+        view.loadStarted.connect(self.loadStarted)
+        view.loadStarted.connect(self._apply_inspector)
+        view.loadFinished.connect(self.loadFinished)
+        view.urlChanged.connect(self.urlChanged)
+        view.titleChanged.connect(self.titleChanged)
+        view.renderProcessTerminated.connect(self.renderProcessTerminated)
+        self._layout.addWidget(view)
+        self.setFocusProxy(view)
+        return view
+
+    def _on_zoom_gesture(self, factor, x, y):
+        if self.receivers(self.controlWheel):
+            self.controlWheel.emit(factor, x, y)
+        else:
+            self.setZoomFactor(min(5.0, max(0.25, self.zoomFactor() * factor)))
+
+    def _servo_request(self, command, callback=None, **fields):
+        if isinstance(self._view, ServoView):
+            self._view._request(command, callback, **fields)
+        elif callback is not None:
+            callback(None)
+
+    def setAccessibilityActive(self, active):
+        self._accessibility_active = bool(active)
+        self._servo_request("accessibility", active=self._accessibility_active)
+
+    def accessibilityAction(self, action):
+        self._servo_request("accessibility_action", action=action)
+
+    def _apply_inspector(self):
+        if self._accessibility_active:
+            self._servo_request("accessibility", active=True)
+        if self._inspectors:
+            self._servo_request("inspector", enabled=True)
+
+    def attachInspector(self):
+        self._inspectors += 1
+        self._apply_inspector()
+
+    def detachInspector(self):
+        self._inspectors = max(0, self._inspectors - 1)
+        if not self._inspectors:
+            self._servo_request("inspector", enabled=False)
+
+    def exitFullScreen(self):
+        self._servo_request("exit_fullscreen")
+
+    def _select_view(self, remote):
+        if remote != self._remote:
+            self._page.disconnect_document()
+            old = self._view
+            old.loadStarted.disconnect(self.loadStarted)
+            if isinstance(old, ServoView):
+                old.loadStarted.disconnect(self._apply_inspector)
+                old.diagnosticMessage.disconnect(self.diagnosticMessage)
+                old.accessibilityTreeUpdated.disconnect(self.accessibilityTreeUpdated)
+                old.mediaSessionChanged.disconnect(self.mediaSessionChanged)
+                old.fullScreenChanged.disconnect(self.fullScreenChanged)
+                old.statusTextChanged.disconnect(self.statusTextChanged)
+            old.loadFinished.disconnect(self.loadFinished)
+            old.urlChanged.disconnect(self.urlChanged)
+            old.titleChanged.disconnect(self.titleChanged)
+            old.renderProcessTerminated.disconnect(self.renderProcessTerminated)
+            self._layout.removeWidget(old)
+            old.hide()
+            old.deleteLater()
+            self._view = self._create_view(remote)
+            self._remote = remote
+            if old.title():
+                self.titleChanged.emit("")
+        return self._view
+
+    def page(self):
+        return self._page
+
+    def setHtml(self, html, baseUrl=QUrl()):
+        self._page.disconnect_document()
+        channel = self._page.webChannel()
+        prefix = ""
+        if channel is not None:
+            from app.utils.web_channel_client import web_channel_script
+
+            # 页面解析期间 Qt 客户端可立即握手，当前文档加载成功后再送给宿主。
+            prefix = """<script>(() => {
+                const pending = [];
+                const transport = {send: message => pending.push(message)};
+                window.qt = {webChannelTransport: transport};
+                window.__drifoxConnectChannel = host => {
+                    host.onmessage = event => transport.onmessage?.(event);
+                    transport.send = host.send;
+                    pending.splice(0).forEach(host.send);
+                };
+            })();</script>"""
+            # 放在页面首段脚本前，使 head 中先声明的 CSP 同样约束启动脚本。
+            first_script = re.search(r"<script\b", html, flags=re.IGNORECASE)
+            offset = first_script.start() if first_script else len(html)
+            html = html[:offset] + prefix + html[offset:]
+            prefix = ""
+            html = re.sub(
+                r"""<script\s+src=["']qrc:///qtwebchannel/qwebchannel\.js["']\s*>\s*</script>""",
+                lambda _: "<script>" + web_channel_script() + "</script>", html, flags=re.IGNORECASE,
+            )
+        if not baseUrl.isEmpty():
+            base = '<base href="' + escape(bytes(baseUrl.toEncoded()).decode("ascii"), quote=True) + '">'
+            prefix = base + prefix
+        if prefix:
+            head = re.search(r"<head(?:\s[^>]*)?>", html, flags=re.IGNORECASE)
+            if head:
+                html = html[: head.end()] + prefix + html[head.end() :]
+            else:
+                start = re.match(r"\s*(?:<!doctype[^>]*>\s*)?(?:<html(?:\s[^>]*)?>\s*)?", html, flags=re.IGNORECASE)
+                index = start.end() if start else 0
+                html = html[:index] + prefix + html[index:]
+        view = self._select_view(False)
+        view.setHtml(html or "<!doctype html><html></html>")
+        if channel is not None:
+            self._page.bind_document(view)
+
+    def setUrl(self, url):
+        self._page.disconnect_document()
+        remote = url.scheme() in {"http", "https"} or (url.toString() == "about:blank" and self._remote)
+        self._select_view(remote).setUrl(url)
+
+    def load(self, url):
+        self.setUrl(url)
+
+    def history(self):
+        return self._history
+
+    def back(self):
+        self._view.back()
+
+    def forward(self):
+        self._view.forward()
+
+    def setZoomFactor(self, factor):
+        if 0.25 <= factor <= 5.0 and self._zoom != factor:
+            self._zoom = float(factor)
+            self._view.setPageZoom(self._zoom)
+
+    def zoomFactor(self):
+        return self._zoom
+
+    def reload(self):
+        self._view.reload()
+
+    def title(self):
+        return self._view.title()
+
+    def url(self):
+        return self._view.url()

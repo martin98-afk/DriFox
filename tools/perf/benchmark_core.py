@@ -605,18 +605,15 @@ def _dist_stats(vals: list) -> dict:
     }
 
 
-def _make_webengine_app():
+def _make_servo_app():
     """真实 QApplication + 共享 WebEngine Profile；无显示环境在此抛异常。"""
     from PyQt5.QtCore import Qt
     from PyQt5.QtWidgets import QApplication
 
-    import PyQt5.QtWebEngineWidgets  # noqa: F401 - 必须先于 QApplication
 
     QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
     app = QApplication.instance() or QApplication(sys.argv[:1])
-    from app.core.infra.webengine_profile import init_shared_web_profile
 
-    init_shared_web_profile(parent=app)
     return app
 
 
@@ -750,7 +747,7 @@ def _bench_full_render(app, rounds: int = 7) -> dict:
     }
 
 
-def _new_webengine_card(holder, *, streaming: bool):
+def _new_servo_card(holder, *, streaming: bool):
     from app.widgets.message_card import MessageCard
 
     card = MessageCard(role="assistant")
@@ -777,7 +774,7 @@ def _bench_card_build(app, rounds: int = 5) -> dict:
         holder.show()
         _spin_for(0.05)
         t0 = time.perf_counter()
-        card = _new_webengine_card(holder, streaming=False)
+        card = _new_servo_card(holder, streaming=False)
         card.ensure_rendered()
         _spin_until(
             lambda: card.viewer is not None and bool(getattr(card.viewer, "_is_js_ready", False)),
@@ -888,7 +885,7 @@ def _render_child_main(argv: list) -> int:
         _emit(out, {"kind": "render_metric", "name": name, **res})
 
     try:
-        app = _make_webengine_app()
+        app = _make_servo_app()
     except Exception as exc:
         _emit(out, {"kind": "render_metric", "name": "env",
                     "ok": False, "reason": f"QApplication/WebEngine 初始化失败: {exc!r}"})

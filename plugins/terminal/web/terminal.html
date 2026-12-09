@@ -2,9 +2,9 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' qrc:; style-src 'self' 'unsafe-inline'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src {{script_hashes}}; style-src 'unsafe-inline'">
   <title>终端</title>
-  <link rel="stylesheet" href="vendor/xterm.css">
+  <style>{{xterm_css}}</style>
   <style>
     html, body { height: 100%; margin: 0; background: transparent; overflow: hidden; }
     body { --scroll-thumb: rgba(192, 201, 212, .4); --scroll-active: rgba(192, 201, 212, .72); }
@@ -34,9 +34,9 @@
   <div id="terminal-scroll"><div id="terminal"></div></div>
   <div id="history" role="scrollbar" aria-label="终端历史输出" aria-controls="terminal"
        aria-orientation="vertical" aria-valuemin="0" tabindex="0" hidden><div id="thumb"></div></div>
-  <script src="vendor/xterm.js"></script>
-  <script src="vendor/fit.js"></script>
-  <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
-  <script src="terminal.js"></script>
+  <script>{{xterm_js}}</script>
+  <script>{{fit_js}}</script>
+  <script>{{webchannel_js}}</script>
+  <script>{{terminal_js}}</script>
 </body>
 </html>

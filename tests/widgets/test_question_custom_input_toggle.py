@@ -34,14 +34,6 @@ from PyQt5.QtWidgets import QApplication
 
 # 与 tests/widgets 现有用例一致：offscreen 下先声明共享 GL 上下文并预热 QWebEngine。
 Qt.AA_ShareOpenGLContexts = Qt.AA_ShareOpenGLContexts
-try:
-    from PyQt5.QtWebEngineWidgets import (  # noqa: F401
-        QWebEnginePage,
-        QWebEngineSettings,
-        QWebEngineView,
-    )
-except Exception:
-    pass
 
 # 注意：不在模块顶层 import app.* 模块。收集期导入早于 conftest 的
 # AA_ShareOpenGLContexts fixture，会让后续 QApplication 创建 access violation。

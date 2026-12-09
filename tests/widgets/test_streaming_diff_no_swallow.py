@@ -81,6 +81,7 @@ class _Page:
 class _Viewer:
     """最小 viewer 桩：只提供 _push_unrendered_tail_text 所需状态。"""
 
+    _render_v2 = False
     _push_unrendered_tail_text = CodeWebViewer._push_unrendered_tail_text
     _append_text_incremental = CodeWebViewer._append_text_incremental
 

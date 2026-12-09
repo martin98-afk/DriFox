@@ -557,13 +557,19 @@ def test_finish_streaming_force_dock_off_no_tools_still_docks_off():
 # ──────────────────────────────────────────────
 
 
-def test_ensure_rendered_syncs_streaming_false_for_finished_cards():
-    """重建时卡片非流式中必须同步 viewer._streaming=False（Qt/池化两个分支都要）。"""
-    src = inspect.getsource(MessageCard.ensure_rendered)
-    assert src.count("if not self._streaming:") >= 2, (
-        "ensure_rendered 的 Qt 渲染器分支与池化/新建分支都必须同步 viewer._streaming，"
-        "否则新建重建的已结束卡片残留流式态"
-    )
+def test_ensure_rendered_syncs_streaming_false_for_finished_cards(qtbot, monkeypatch):
+    """已结束的卡片在两个渲染通道重建后都保持非流式状态。"""
+    for qt_renderer in (True, False):
+        monkeypatch.setattr(mc, "_should_use_qt_renderer", lambda *args, **kwargs: qt_renderer)
+        card = MessageCard(role="assistant", model_name="test")
+        qtbot.addWidget(card)
+        card._streaming = False
+        card._streaming_finished = True
+        card.show()
+        card.ensure_rendered()
+        assert isinstance(card.viewer, CodeWebViewer) != qt_renderer
+        assert card.viewer._streaming is False
+        card.hide()
 
 
 def test_on_js_ready_dock_sync_uses_python_streaming_flag():

@@ -238,6 +238,91 @@ def register_ui(registry):
 不能（设计约束）。系统卡互斥逻辑零改动是三期强约束（`docs/superpowers/plans/2026-08-23-ui-dock-workspace-phase3.md` Global Constraints 第一条）。如需多卡堆叠在 TOP/BOTTOM，改用 LEFT/RIGHT 容器。
 ## 差异审阅临时标签
 
+插件调用 `register_card_inline_panel` 时传入 `title` 和可选的主题图标名 `icon`，宿主会创建统一标题、右对齐摘要、折叠箭头和高度动画。内容控件可以是普通 Qt 控件，挂载接口返回插件自己的内容控件，历史数据也回填到这个控件。省略 `title` 的已有插件继续使用原布局。
+
+```python
+from PyQt5.QtCore import pyqtSignal
+from PyQt5.QtWidgets import QLabel
+
+
+class ReportPanel(QLabel):
+    summaryChanged = pyqtSignal()
+
+    def panel_summary(self):
+        return f"{len(self.text().splitlines())} 条记录"
+
+    def update_report(self, text):
+        self.setText(text)
+        self.summaryChanged.emit()
+
+registry.register_card_inline_panel("my-plugin", "my-report", ReportPanel, title="报告", icon="Search")
+```
+
+宿主在挂载、主题刷新及收到 `summaryChanged()` 时读取可选的 `panel_summary()`。可返回纯文本，或返回含 `html` 和无障碍纯文本 `description` 的字典。富文本中的动态文本由插件转义。历史加载器首次创建的标准面板默认收起，后续数据刷新保留用户的展开状态。
+
+系统插件 `system-file-changes` 在有文件修改的助手回复末尾显示「更改栏」。当前回复先列出三个文件，更多文件可展开；历史回复先显示汇总，点击标题或用键盘操作箭头可展开。多个底部面板共用一列，由上至下依次是任务看板、成果、更改、子代理，分别展开收起。四栏共用宿主提供的 `InlinePanelHeader`，由组件统一绘制标题行的圆角悬停背景。标题左侧显示图标与名称，最右侧为可键盘操作的折叠箭头。「更改」标题行右端、箭头左侧始终显示本轮全部文件的数量、总新增行数和总删除行数（如 `4 个文件 +83 −19`），展开或收起清单不影响统计。更改清单左侧显示文件名，下一行以次要文字显示目录，工作区根目录下的文件只占一行。每个文件的增删行数在右侧分列对齐，窄栏中文件名按可用宽度省略，悬停可查看完整路径。插件面板按注册的 `order` 升序排列，同序时按 `panel_id` 排列。聊天区域变窄时，更改栏的三个操作切换为带提示的图标。每行显示同一文件从首次编辑前到末次编辑后的净增删行数，重开历史回复也能查看。
+
+- **查看差异** 在工作台打开这张卡片的文件差异。只有前置备份的旧记录使用当前工作区内容作对照。
+- **撤销** 打开还原预览，确认后只还原勾选的文件，保留聊天记录。文件已被后续修改、缺少后置快照，或旧备份无法区分新建与原有空文件时，可跳过该文件。
+- **快速审查** 将这些文件的统一差异交给当前会话的 `code-reviewer` 子代理，最多传入 60,000 个字符。
+
+插件订阅 UI 事件 `assistant_card.tool_result`（`host, card, tool_call_id, tool_name`）和 `assistant_card.restored`（`host, card, messages`），并注册卡片内嵌面板与回复右键菜单。卸载时摘除已显示的更改栏并取消订阅。
+
 输入 `/diff` 可以审阅本会话记录过的文件从首次编辑到当前磁盘内容的改动。从工具卡或回复卡打开「查看差异」，右侧工作台会展开「差异审阅」。在「工作树 → 回合改动」中选好文件后，点「在右侧审阅」可打开所选回合的快照。相同会话重复打开同一份报告会回到原标签，点标签上的 × 可关闭。
 
 审阅正文透出工作区背景。点击页首文件路径可搜索和切换文件，并查看增删统计。上下箭头定位当前文件的改动，右侧按钮可切换单栏或并排、打开文件和复制路径。单栏保留一列行号，并排视图用斜纹标识空侧，长行随面板宽度换行。单栏和并排视图都可以点击行号写评论。「加入对话草稿」会追加文件路径、旧版或新版行号、代码和评论，支持连续评论多行，再从聊天输入框统一发送。关闭审阅标签会丢弃尚未加入草稿的行评论。
+
+工作台终端将 xterm、FitAddon、样式和 WebChannel 客户端打包到单个本地 HTML 文档。CSP 使用脚本内容的 SHA-256 摘要；页面只允许导航到本次创建的文档。关闭终端时随视图释放临时文件。终端页由 ServoView 加载，经本地文档专用的 WebChannel 传输接入 PTY。
+
+差异审阅页也内嵌 WebChannel 客户端。宿主在内部页面加载完成后可调用 `connectDiffReview(transport)` 或 `connectTerminal(transport)` 连接审阅或终端对象。
+
+### Servo 聊天卡片和图表查看页
+
+聊天正文、工具参数与差异预览、图表查看卡片及其弹窗使用 DriFox 的 Rust 宿主嵌入 Servo 0.8。源码开发时，在项目根目录运行 `cargo build --locked --release --manifest-path native/servo-host/Cargo.toml`。需要 Rust、C/C++ 工具链、CMake、Ninja 和 Python。使用自定义 Cargo 输出目录时，`DRIFOX_SERVO_HOST` 可指定可执行文件的绝对路径。PyInstaller 发行配置在打包时构建对应平台的宿主并收集到 `native/bin`。Windows 的「自动」档让 Qt 沿用 WARP，Servo 优先使用驱动提供的 WGL/DX 互操作，缺少扩展，或创建互操作设备、像素格式、OpenGL 上下文或离屏画面失败时，宿主自动改用随应用提供的 ANGLE 库和系统 WARP；同一宿主中新建的卡片沿用备用后端。在设置中选择「软件 (WARP)」并重启，会让 Qt 和 Servo 都使用 WARP。也可在启动 DriFox 前设置 `DRIFOX_SERVO_GRAPHICS=warp` 单独指定网页的软件渲染路径。
+
+在 macOS arm64 的 Servo 0.8 宿主上，插件可直接使用 `structuredClone`、`Object.hasOwn`、`Array.prototype.at`、`String.prototype.replaceAll` 和 `Element.prototype.replaceChildren`。实测 flex 子项的 `gap: 7px` 产生 7 CSS 像素间距，引擎可解析 `:focus-visible`。本地 `setHtml` 以临时文件导航，已验证包含 3 MiB 文本的文档可以完整读回。图表加载器按引擎实际提供的 API 选择兼容脚本。
+
+Windows 宿主使用 GUI 子系统，内置 Surfman 0.14.0 回移了上游 #427 的隐藏 WGL 初始化窗口修复。Windows 帧使用分页文件共享内存传给 Qt，宿主收到绘制回执后复用该内存。隐藏卡片暂停画面回读。整张消息的 PNG 导出分段等待 Servo 合成完毕后再截图。每个视图在系统已知文件夹 LocalAppDataLow 下创建独立的临时存储，视图销毁时回收。中文字体回退采用 DirectWrite 返回的已安装字体本地化名称。
+
+同一聊天面板的本地消息卡共享一个 Servo 宿主，每张卡片有独立的页面编号。独立浏览器和远程网页保持各自的宿主。离屏卡片可暂停帧回读，可复用的页面进入有容量和空闲期限的池。销毁共享页面只关闭对应编号，最后一页关闭后退出宿主。主程序在后台每 45 秒采样进程 RSS，开启内存诊断时为 3 秒。内存承压时优先回收空闲视图和远离视口的卡片，保留当前输出。切换会话保留有界的 Markdown 渲染缓存和 token 估算缓存。
+
+启用 WebGL 后，Servo 的 `mozangle` 依赖使用 bindgen 生成 shader 绑定。若构建机装有多套 LLVM，请把 `CLANG_PATH` 指向 clang 可执行文件，把 `LIBCLANG_PATH` 指向同一套 LLVM 的 libclang 动态库。Linux 发布任务在 Ubuntu 26.04 上使用 `clang-21` 和 `libclang-21-dev`。Windows 发布任务使用 LLVM 22.1.8，以满足 MSVC 14.52 标准库对 Clang 22 及以上版本的要求。
+
+Windows x64 媒体版在构建时读取 `GSTREAMER_1_0_ROOT_MSVC_X86_64`。将它设为 GStreamer MSVC x86_64 的 SDK 根目录（需同时具备 runtime 和 devel），再运行 `python build.py`。发行包在 `native/bin` 随 Servo 一起携带上游插件清单对应的 DLL、运行依赖和许可证。用户可以直接播放由这些编解码器支持的 HTML 音视频。未设置 SDK 路径时构建体积较小的基础版。Servo 0.8 的 MediaSource API 仍未实现，需要它的播放器可能只显示页面。
+
+Linux 发行构建检测到 GStreamer 开发库时会启用媒体后端。手动构建可在 Cargo 命令末尾加 `--features media-gstreamer`。Debian 12 编译环境需要 `pkg-config`、`libgstreamer1.0-dev`、`libgstreamer-plugins-base1.0-dev` 和 `libgstreamer-plugins-bad1.0-dev`。播放 H.264 MP4 需要运行环境提供 GStreamer 的 base、good、bad 插件与 libav 解码器。
+
+历史卡片恢复占位高度时会重测一次正文，即使正文高度与上次相同，也会恢复卡片的自然高度。简洁模式的工具分组标题直接绘制 SVG 图标。工具开始时，先从左向右显示工具名，最后一个字出现后，再显示右侧命令或路径，最后逐字显示字符数。计数入场后，后续数字在原位更新。每步约 23 毫秒，每段用时为 0.227 至 0.68 秒。并行调用分别按调用 ID 记录显示进度，分组搬移和页面重绘会从原进度继续。参数计数期间先显示占位文案，真实预览到达时单独播放一次。工具运行期间，预览保留辅助文字底色，紫色尾迹、青色前沿和一束窄高光在 1 秒内从左向右扫过文字，高光随主题正文色调整，间隔 2 秒再扫一次，扫光仅覆盖预览字形。参数收完后预览继续扫光，结果到达后，图标与同名标题保持原位，新旧预览交叉淡化，状态徽章在 280 毫秒内显现。完成框优先把描述、文件路径与增删行数排在一行；宽度不足时路径与统计整体换到描述下方，折叠箭头保留独立空间。历史加载直接展示结果。减少动态效果时使用静态文字。助手流式正文按帧显示，单个大批次按约 300 毫秒的预算追上，普通行内 Markdown 在格式化后的文本节点中揭示。消息结束或历史恢复时直接显示完整内容。助手消息卡片按完整正文高度布局，由外层聊天列表滚动。Servo 绘制可见区域及其上下预留区，每帧的预算为 1200 万物理像素、单边 16000 物理像素。长图导出按段绘制。
+
+设置中的「渲染」页显示默认网页内核。Windows 的桌面图形后端和共享 Qt 图形上下文开关只影响桌面界面，重启后生效。旧配置中的 Chromium 滚动、内存和进程参数由 Servo 忽略。
+
+消息卡片在高度复核后继续接收正文尺寸变化，支持接着输出文字或再次折叠。
+
+Servo 的普通网页在内容溢出时显示可拖动的横向或纵向滑块。将光标移入支持滚动的代码块或表格时，该区域显示自己的滑块。长消息的纵向滚动由外层聊天列表负责。在 macOS 上，普通 Servo 网页支持双指滑动滚动、两指张开放大、合拢缩小。插件可以监听 `controlWheel(factor, x, y)` 自行处理缩放；没有监听时，插件网页使用 `zoomFactor()` 记录当前倍率。
+
+聊天卡片的过程分组、工具块和普通 HTML 折叠框支持双向高度动画，手动反向点击会从当前高度继续。超长内容和启用减少动态效果时直接采用正文实测高度。连续操作多个折叠框时，各框独立完成动画；流式输出暂停期间，外层卡片也会随正文收缩。点击整组标题时，聊天列表会释放历史消息加载期间用于保持阅读位置的底部占位。仅窗口宽度变化时暂停文档动画并延迟复测；网页恢复原高度会撤销待处理的收缩。消息卡内的双指滑动沿聊天列表滚动，捏合和 Command/Ctrl 加滚轮不会调整卡片倍率。
+
+助手中心的人格卡（MOOD、PLAN、SNAP 和自定义标签）在收到内容时逐批显示键值，标签闭合时再合并空值行。
+
+消息卡片里的 ECharts 使用绘图区的实际边界换算鼠标坐标。长回复滚动后，数据点的悬停提示、轴指示器和点击都使用当前绘图区的逻辑像素。
+
+在图表查看页，SVG 和 Mermaid 的平移与缩放作用在包裹图形的 HTML 容器上，持续拖动时图形和文字随指针移动。鼠标悬停后按 Ctrl 加滚轮即可放大或缩小；macOS 也支持触控板捏合与 Command 加滚轮。直角坐标系 ECharts 放大时收窄可见数据范围，缩小时扩大范围。SVG 和 Mermaid 使用页面内的矢量缩放，HTML 使用 Servo 页面缩放；普通滚轮仍交给页面。HTML 的按钮、链接等元素保留浏览器的鼠标命中行为。
+
+点击聊天卡片的「放大查看」时，SVG 会带上聊天页实际使用的填充色、描边、字体和箭头引用。Mermaid 先用 SVG 文本排版节点和分支标签。聊天内预览由宿主用系统字体将文字转为矢量轮廓，图表工具仍能读取含文本的原始 SVG。普通 SVG 的保存源文件保留原始主题变量。图表查看页用系统字体把 SVG 文字转换成显示用的字形路径，缩放、拖动时保留节点文字；导出继续使用带文本的图源。窗口大小改变时才重新适配图表，SVG 和 Mermaid 的 PNG 由宿主用 resvg 按原图尺寸的三倍绘制，平移和缩放不影响导出范围。
+
+### 插件 WebView
+
+Servo 0.8 的插件视图支持中文输入法、触控笔与多点触摸、网页表单控件以及系统主题。页面可使用 WebGL、WebGPU、WebCrypto 和 Brotli 压缩流。设备相关功能需要运行平台提供对应驱动和系统服务。
+
+- `page().setUserContent(scripts, styles, remote=False)` 替换该视图下次导航时注入的脚本和样式。默认作用于本地页，HTTP(S) 页通过 `remote=True` 单独配置。传入空列表清除注入内容。
+- `page().siteData(callback)` 返回站点名称及 Cookie、本地存储和会话存储标志。用列表返回的名称调用 `clearSiteData(site, callback)` 可清除该站点的数据。`cacheEntries(callback)` 和 `clearHttpCache()` 操作宿主的 HTTP 缓存。`setNetworkOnline(bool)` 更新网页的在线状态及相应 DOM 事件。
+- `attachInspector()` 和 `detachInspector()` 成对订阅调试信息，`diagnosticMessage(level, text)` 提供控制台和网络请求。网页的 `mediaSessionChanged`、`fullScreenChanged` 和 `statusTextChanged` 可供插件处理。
+- `setAccessibilityActive(True)` 后，`accessibilityTreeUpdated` 交付 AccessKit 增量树更新。`accessibilityAction(action)` 转发符合当前 Servo 版本的 AccessKit 动作。停用时传入 `False`。插件负责把树接到其辅助技术界面。
+
+新插件可通过 `from app.plugins.sdk import WebView` 创建 Servo 视图。支持 `setHtml(html, baseUrl)`、`load(QUrl)`、`setUrl(QUrl)`、`url()`、`title()`、`reload()`、`urlChanged(QUrl)`、`titleChanged(str)`、`loadStarted()`、`loadFinished(bool)` 和 `page().runJavaScript / toHtml / toPlainText`。本地生成文档与 HTTP(S) 页面使用不同进程。HTML 的 baseUrl 用于解析相对地址，文档自身的安全源仍是临时文件。对于多文件页面，可直接加载 HTML 文件，或把以斜杠结尾的素材目录 URL 传给 `setHtml`。CSS、普通脚本与图片均按页面的基址解析。鼠标悬停时，Servo 将网页命中的光标形状传给 Qt，包括链接手形、文本插入符、抓手和调整尺寸光标。
+
+插件可在调用 `setHtml` 前通过 `view.page().setWebChannel(channel)` 注册 Qt WebChannel。宿主为生成的文档提供 `qt.webChannelTransport` 和 Qt 自带的 qwebchannel.js 客户端，重新导航会断开旧文档。HTTP(S) 网页与直接打开的文件均在通道之外。大文档可直接传入 `setHtml`，相对资源可通过本地目录基址解析。
+
+HTTP(S) 页面可用 `back()`、`forward()` 以及 `history().canGoBack() / canGoForward()` 实现导航工具栏。导航状态来自 Servo，覆盖页面跳转、重定向和页面内的 History API。切换到本地文档时开始独立的浏览上下文。视图和 `page()` 都支持 `setZoomFactor()` 与 `zoomFactor()`，范围 0.25 到 5；切换页面保留插件设置的比例。
+
+插件 UI 入口和包内子模块的普通 `QWebEngineView` 导入直接返回 SDK 的 `WebView`，支持别名、延迟导入和继承。插件可监听 `renderProcessTerminated(status, exitCode)` 处理宿主退出。加载器按实际导入解析接口，未执行的可选功能可以和已适配的界面共存。如果代码导入尚未适配的 Qt WebEngine 类，异常会指明插件和接口。标准依赖和发行包使用 Servo。通过 importlib 独立加载的外部模块请从 SDK 导入视图。

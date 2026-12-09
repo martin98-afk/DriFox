@@ -37,6 +37,9 @@ from app.core.modelmeta.provider_profile import resolve_token_ratio
 from app.tools import compact_tool_schemas, get_builtin_tools_schema
 
 
+_PRESEND_TIMEOUT_MS = 30_000
+
+
 def _tools_schema_hash(tools: List[Dict]) -> str:
     """工具 schema 内容指纹（日志对账用，方便定位「哪一轮前缀变了」）"""
     try:
@@ -71,6 +74,9 @@ class UIEngine(BaseEngine):
         self._backend = backend
         self._callbacks: Dict[str, Callable] = {}
         self._current_agent: Optional[str] = "build"
+        self._presend = None
+        self._presend_workers: set[QThread] = set()
+        self._callback_token = None
 
         # API 模式专用：直接回调（绕过 Qt 信号-槽，避免跨线程事件循环问题）
         self._worker_callbacks = worker_callbacks or {}
@@ -171,6 +177,31 @@ class UIEngine(BaseEngine):
     def session_manager(self) -> SessionManager:
         return self._session_manager
 
+    @property
+    def is_streaming(self) -> bool:
+        return self._presend is not None or super().is_streaming
+
+    def _invalidate_request(self):
+        self._callback_token = None
+        if self._presend is not None:
+            worker, loop = self._presend
+            self._presend = None
+            if worker in self._presend_workers:
+                worker.requestInterruption()
+            loop.quit()
+
+    def cancel_streaming(self):
+        self._invalidate_request()
+        super().cancel_streaming()
+
+    def stop(self, timeout_ms: Optional[int] = None) -> List[Dict]:
+        self._invalidate_request()
+        return super().stop(timeout_ms)
+
+    def cleanup(self):
+        self._invalidate_request()
+        super().cleanup()
+
     def set_streaming(self, value: bool):
         """设置流式状态（已由 ConversationExecutor 管理，忽略手动设置）"""
         pass
@@ -190,6 +221,11 @@ class UIEngine(BaseEngine):
 
     def set_session_manager(self, session_manager):
         """Update the session manager reference (used when session is archived)."""
+        if self._session_manager is not session_manager:
+            if self.is_streaming:
+                self.stop(timeout_ms=400)
+            else:
+                self._invalidate_request()
         self._session_manager = session_manager
         # 🔧 修复：同步 ConversationCore 的 session_manager 引用
         # 否则 ConversationExecutor.execute() 会通过 ConversationCore 读到旧的 session_manager
@@ -466,7 +502,7 @@ class UIEngine(BaseEngine):
         架构：主线程快速验证 → 启动 PreSendWorker(QThread) → QEventLoop 等待（处理 UI）
         → 主线程继续 executor.execute()。
         """
-        if self._conversation_executor.is_streaming:
+        if self.is_streaming:
             logger.warning("[ChatEngine] Already streaming, ignoring new message")
             return False
 
@@ -475,6 +511,8 @@ class UIEngine(BaseEngine):
             logger.error("[ChatEngine] No current session")
             return False
 
+        # 上一轮的排队信号在本轮预处理的嵌套事件循环中也可能送达。
+        self._callback_token = None
         llm_config = self._get_model_config()
         if not llm_config:
             logger.error("[ChatEngine] No LLM config available")
@@ -567,8 +605,6 @@ class UIEngine(BaseEngine):
             raw_input_text=_raw_input_text,
             ephemeral=_ephemeral,
         )
-        worker.start()
-
         # ---- QEventLoop 等待：主线程不阻塞，可处理 UI 事件 ----
         # [I11] 超时兜底：原实现无任何超时——预处理 worker 卡死（hook 死锁 /
         # 同步 IO 挂起）时 loop.exec() 永不返回，发送路径永久挂起且 worker
@@ -577,8 +613,16 @@ class UIEngine(BaseEngine):
         # （10 倍余量）只兜死挂起，不改正常路径行为。模式对照
         # _wait_futures_ui_safe 的超时保护（QTimer + loop.quit）。
         loop = QEventLoop()
+        pending = (worker, loop)
+        self._presend = pending
+        self._presend_workers.add(worker)
+
+        def release_worker():
+            self._presend_workers.discard(worker)
+            worker.deleteLater()
+
         worker.finished.connect(loop.quit)
-        _PRESEND_TIMEOUT_MS = 30_000
+        worker.finished.connect(release_worker)
         _presend_timeout_hit = False
         _presend_timer = QTimer()
         _presend_timer.setSingleShot(True)
@@ -590,62 +634,31 @@ class UIEngine(BaseEngine):
 
         _presend_timer.timeout.connect(_on_presend_timeout)
         _presend_timer.start(_PRESEND_TIMEOUT_MS)
-        loop.exec()  # 处理 UI 事件直到 worker 完成（或超时）
-        _presend_timer.stop()  # 正常完成路径停表，防同拍定时器误标（超时路径已触发，无害）
-
-        if _presend_timeout_hit and worker.isRunning():
-            # 超时且 worker 仍卡死：请求中断（线程内检查点自行退出，不
-            # terminate——强杀 OS 线程可能损坏解释器状态），上报错误并中止
-            # 本次发送（预处理结果不完整，不得继续对话流程）。
-            # ⚠️ 卡死线程**不可立即 deleteLater**：deleteLater 事件派发时线程
-            # 仍在运行 → "QThread: Destroyed while thread is still running"
-            # qFatal（0xC0000409 fail-fast）。改挂 finished 延迟回收：
-            # requestInterruption 促其自退，退出时由 finished 信号安全析构。
-            try:
-                worker.requestInterruption()
-            except Exception:
-                pass
-            try:
-                worker.finished.connect(worker.deleteLater)
-            except RuntimeError:
-                pass
-            logger.error(f"[ChatEngine] PreSendWorker timeout after {_PRESEND_TIMEOUT_MS}ms, aborting send")
-            self._emit(
-                "error",
-                f"消息预处理超时（{_PRESEND_TIMEOUT_MS // 1000}s），已中止本次发送",
-            )
-            return False
-
-        # T6-A: 释放 _PreSendWorker 的 QThread C++ 对象（走到这里线程必已结束，
-        # 直接 deleteLater 安全；正常路径与 _error 提前 return 分支都覆盖）。
         try:
-            worker.deleteLater()
-        except RuntimeError:
-            pass
+            worker.start()
+            loop.exec()
+            if self._presend is not pending or self.get_current_session() is not session:
+                return False
+            if _presend_timeout_hit and worker.isRunning():
+                worker.requestInterruption()
+                logger.error(f"[ChatEngine] PreSendWorker timeout after {_PRESEND_TIMEOUT_MS}ms, aborting send")
+                self._emit("error", f"消息预处理超时（{_PRESEND_TIMEOUT_MS // 1000}s），已中止本次发送")
+                return False
+            if worker._error:
+                logger.error(f"[ChatEngine] PreSendWorker failed: {worker._error}")
+                self._emit("error", f"消息预处理失败: {worker._error}")
+                return False
 
-        if worker._error:
-            logger.error(f"[ChatEngine] PreSendWorker failed: {worker._error}")
-            self._emit("error", f"消息预处理失败: {worker._error}")
-            return False
-
-        # Worker 已完成，session.messages 已注入 hook 输出（worker 线程安全写入）
-
-        # 通知 UI 刷新（主线程 emit）
-        if self._backend and hook_mgr:
-            self._backend._hook_messages_updated.emit()
-
-        messages = worker._messages
-        available_tools = worker._available_tools
-
-        # ---- 使用 ConversationExecutor 执行（主线程，创建 QThread worker） ----
-        callbacks = self._adapter.get_callbacks()
-        success = self._conversation_executor.execute(
-            messages=messages,
-            llm_config=llm_config,
-            tools=available_tools,
-            callbacks=callbacks,
-        )
-        return success
+            if self._backend and hook_mgr:
+                self._backend._hook_messages_updated.emit()
+            if self._presend is not pending or self.get_current_session() is not session:
+                return False
+            self._presend = None
+            return self._start_worker(worker._messages, llm_config, worker._available_tools)
+        finally:
+            _presend_timer.stop()
+            if self._presend is pending:
+                self._presend = None
 
     # ========== 消息构建 ==========
 
@@ -989,12 +1002,22 @@ class UIEngine(BaseEngine):
         tools: List[Dict],
     ):
         """启动 Worker（委托 ConversationExecutor + UIConversationAdapter）"""
-        callbacks = self._adapter.get_callbacks()
+        token = self._callback_token = object()
+
+        def bind(callback):
+            def deliver(*args):
+                if self._callback_token is token:
+                    callback(*args)
+
+            return deliver
+
+        # Qt 已投递的信号在 disconnect 后仍可能送达；每轮 UI 回调绑定发起它的请求。
+        callbacks = {name: bind(callback) for name, callback in self._adapter.get_callbacks().items()}
         # ⚠️ stream_started 由 executor.execute() 统一发射（执行 callbacks 里的
         # adapter 回调 → 本类 _emit → 各消费者）。这里**不能再补发一次**：
         # 2026-05 重构后两处各发一次 → 双信号 → agent_trace 每轮多出 2 条
         # 「正在生成」尾巴 + 流 timing 表错位（end=0 僵尸流 → 时长异常）。
-        self._conversation_executor.execute(
+        return self._conversation_executor.execute(
             messages=messages,
             llm_config=llm_config,
             tools=tools,
@@ -1008,7 +1031,10 @@ class UIEngine(BaseEngine):
             logger.debug("[UIEngine] Ignoring stale stream_finished (stream already stopped)")
             return
 
+        token = self._callback_token
         self._emit("stream_finished", response)
+        if token is not self._callback_token:
+            return
 
         # ⚠️ 注意：不在此处触发 PostAssistantMessage hook
         # chat_worker 内部已经在 _process_iteration 中通过 _trigger_worker_hook()
@@ -1050,8 +1076,8 @@ class UIEngine(BaseEngine):
         except Exception as e:
             logger.debug(f"[_save_cache_stats] Error: {e}")
 
-    def _trigger_post_assistant_message(self, response_or_error: str, is_error: bool = False):
-        """统一触发 PostAssistantMessage hook"""
+    def _trigger_post_assistant_message(self, error: str):
+        """在错误发起的会话中触发 PostAssistantMessage hook。"""
         # 多窗口隔离：使用当前窗口 Backend 的 HookManager
         hook_mgr = getattr(self._backend, "hook_manager", None) if self._backend else None
         if not hook_mgr:
@@ -1080,44 +1106,23 @@ class UIEngine(BaseEngine):
             # 【新增】让 hook 能识别当前执行角色（与 subagent_worker._build_hook_context 对齐）
             "current_role": "primary",
             "is_subagent_call": False,
+            "error": error,
         }
-        if is_error:
-            context["error"] = response_or_error
-        else:
-            # DriFoxx 自有格式（向后兼容）
-            context["response"] = response_or_error
-            # Claude Code 兼容格式
-            context["assistant_response"] = response_or_error
 
-        hook_mgr.trigger_event(
-            "PostAssistantMessage",
-            context=context,
-            current_message=last_user_msg,
-            trigger_async=False,  # 🛡️ F1(W1-C1)：显式同步，恢复改动前语义。
-            # 异步路径（默认 trigger_async=True）会让 command hook 输出经
-            # on_hook_finished → _hook_message_queue → chat_worker 注入 LLM 对话，
-            # 而旧行为是同步执行、输出仅在返回值中（此处不消费）→ 静默丢弃。
-            # 若走异步，每条 assistant 消息后会多出一条注入消息污染上下文。
-        )
-
-    def _on_error(self, error: str):
-        # 错误路径也触发 PostAssistantMessage（让 hook 能感知失败）
-        # [PERF] 移出主线程：error_occurred 从 worker 经 QueuedConnection 回主线程，
-        # 此处 trigger_async=False 会在主线程同步执行全部匹配 hook——n==1 的
-        # COMMAND hook 是主线程 subprocess（默认超时 30s），PROMPT/PYTHON 注入型
-        # 同样主线程，UI 冻结无上界。保持 trigger_async=False 语义（F1 W1-C1：
-        # 异步会让 command hook 输出注入 LLM 上下文，污染对话），只把执行线程
-        # 挪到 daemon 线程：hook_manager 本就支持多线程 trigger_event
-        # （chat_worker/PreSendWorker 同款先例），hook 输出仍在返回值中、不消费。
-        import threading
-
+        # 启动后台任务之前捕获会话、消息和工作目录，切换窗口后仍属于原请求。
         threading.Thread(
-            target=self._trigger_post_assistant_message,
-            args=(error,),
-            kwargs={"is_error": True},
+            target=hook_mgr.trigger_event,
+            args=("PostAssistantMessage",),
+            kwargs=dict(context=context, current_message=last_user_msg, trigger_async=False),
             daemon=True,
             name="post-assistant-error-hook",
         ).start()
+
+    def _on_error(self, error: str):
+        try:
+            self._trigger_post_assistant_message(error)
+        except Exception:
+            logger.exception("[ChatEngine] 无法调度错误回复 hook")
         self._emit("error", error)
 
     def _on_retry_status(self, error_type: str, attempt: int, max_retries: int, wait_time: float):
@@ -1252,6 +1257,8 @@ class _PreSendWorker(QThread):
                 trigger_async=False,
             )
             with self._lock:
+                if self.isInterruptionRequested():
+                    return
                 for r in results:
                     if r.success and r.output:
                         _inject_hook_to_session(inject_to_session, event_name, r.output, r.status_message)
@@ -1260,10 +1267,14 @@ class _PreSendWorker(QThread):
         _trigger_and_inject("UserPromptSubmit", self._user_prompt_ctx, session)
 
         # ---- 2. PreUserMessage hooks ----
+        if self.isInterruptionRequested():
+            return
         _trigger_and_inject("PreUserMessage", self._pre_user_ctx, session)
 
         # ---- 3. 添加用户消息 ----
         with self._lock:
+            if self.isInterruptionRequested():
+                return
             _add_kwargs = {}
             if self._turn_id:
                 _add_kwargs["_turn_id"] = self._turn_id
@@ -1283,6 +1294,8 @@ class _PreSendWorker(QThread):
         _trigger_and_inject("PostUserMessage", self._post_user_ctx, session)
 
         # ---- 5. build_messages ----
+        if self.isInterruptionRequested():
+            return
         self._messages = self._adapter.build_messages(
             self._session,  # 使用捕获的 session，避免 loop.exec() 期间会话切换导致不一致
             self._llm_config,

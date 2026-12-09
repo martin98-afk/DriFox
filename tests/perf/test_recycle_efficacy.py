@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 """虚拟滚动回收效能验证（判定「回收生效 / 回收未生效 / 无法判定」，供 #5 修复决策）。
 
-背景：#4 实测每会话 UI 层增量 146.6 MB，批增量 26-40 MB/10 张无平台期无回落，
+当前基准在 Qt offscreen 平台运行，卡片持有已落高的 ServoView，但不导航。
+它测量网页配额、批次卸载和占位替换。真实宿主 RSS 另见 docs/perf/perf-ledger.md。
+
+历史背景：#4 实测每会话 UI 层增量 146.6 MB，批增量 26-40 MB/10 张无平台期无回落，
 推断「虚拟滚动回收未生效」。#4 用的是裸 MessageCard（不含容器），属推断。
 本文件在**真实容器**（OpenAIChatToolWindow + `_batch_cards` 批次管理 +
 `_recycle_lru_batches` 淘汰链）里复现，把推断变成实测。
@@ -19,7 +22,7 @@ Qt 原生内存与 Python arena 都可能「已释放但 RSS 不回落」，RSS 
 布局持有）。WeakSet 不阻止 GC，故「存活数」= 真被别处引用着的对象数。
 另在每次采样前 `gc.collect()`，避免年轻代待回收对象虚高计数。
 
-═══ 降级层级（本文件落在第 3 层，如实标注）═══
+═══ 旧版基线的降级层级（本文件落在第 3 层，如实标注）═══
 第 1 层（未达成）`_load_message_batch` / `_switch_to_session` 全链路 ——
     offscreen 下懒渲染队列（`_process_next_lazy_batch`）泵事件时进程崩溃
     （0xC0000409 家族，与 QWebEngineView offscreen 崩溃同源）。
@@ -103,24 +106,12 @@ import pytest
 
 # 必须早于 QApplication 与任何 app.* 导入（pytest 收集期即执行）
 os.environ.setdefault("DRIFOX_DATA_DIR", str(Path(__file__).resolve().parents[2] / ".drifox-test"))
-# [方案 B 2026-11-18] offscreen → 真窗：DRIFOX_QT_RENDERER=1 纯 Qt 渲染器落地后，
-# 真窗已无 WebEngine 崩溃源；而 offscreen 下 OpenAIChatToolWindow 构造实测
-# 0xC0000409（2026-11-18 窗口期复测，主实例已释放仍崩）。默认跟随平台（Windows 真窗），
-# 如需 offscreen 请显式 export QT_QPA_PLATFORM。
-# 纯 Qt 块级渲染器：绕开 QWebEngineView（0xC0000409 家族），同 #4 取舍
-os.environ["DRIFOX_QT_RENDERER"] = "1"
-
 from PyQt5.QtCore import QCoreApplication, Qt  # noqa: E402
 
 # Qt 属性必须在 QApplication 创建前设置
 QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
-# perf_long：本目录为显式运行的基准。
-# qt_no_exception_capture：pytest-qt 会在 teardown 泵一次 Qt 事件循环并把其中
-# 抛出的异常转 ERROR。本文件刻意不初始化 WebEngine Profile（初始化会更糟，见
-# 文件头「已知盲区 d」），teardown 期窗口内延迟渲染定时器必然抛 RuntimeError。
-# 该异常与被测行为无关（数字早已采集完），故禁止 pytest-qt 捕获以免污染结果。
-pytestmark = [pytest.mark.perf_long, pytest.mark.qt_no_exception_capture]
+pytestmark = pytest.mark.perf_long
 
 # ── 场景参数（保持默认才能与基线表对比）────────────────────────────────
 FEED_CARDS = 120  # 场景 1/2/3：灌入卡片数（配额 12 的 10 倍）
@@ -131,48 +122,21 @@ QUOTA_EXPECTED = 12  # _MAX_RENDERED_CARDS（dpr=1 时 effective 值）
 _PROC = psutil.Process()
 
 
-class _FakeSettledViewer:
-    """[E11-#11] 高度落定守卫的最小 viewer 桩。
-
-    与 repro_recycle_guard.py 场景 2 同款：height() 返回非 40 值，配合
-    ``_viewer_async_height=False``（纯 Qt 渲染器语义）使
-    ``is_layout_height_settled()`` 判 True。
-    """
-
-    def __init__(self, h: int = 300):
-        self._h = h
-
-    def height(self) -> int:
-        return self._h
-
-
 # ── 工具函数 ──────────────────────────────────────────────────────────
 def _rss_mb() -> float:
     return _PROC.memory_info().rss / 1048576
 
 
-_CACHED_WIN = None  # [方案 B] 模块级复用：OpenAIChatToolWindow 第二实例构造在
-# 当前 dev（#R5 defer hook 入库后）必触发 0xC0000409 fail-fast（2026-11-18
-# 单实例 PASSED/双实例崩对照实验实锤，真窗与 offscreen 均复现）。业务侧修复前，
-# 场景 2/3/4 复用首实例窗口；断言均为「>0 采集链路有效」软断言不受影响，
-# 跨场景灌卡叠加使绝对口径变大（对比基线时需同口径）。
-
-def _build_window(qapp):
-    """构造真实容器：TabManagerWindow → OpenAIChatToolWindow，出屏放置。"""
-    global _CACHED_WIN
-    if _CACHED_WIN is not None:
-        return _CACHED_WIN
+@pytest.fixture(scope="module")
+def bench_window(qapp):
+    """每个模块使用一个完整的离屏窗口，在 Qt 应用退出前销毁。"""
+    from PyQt5.QtCore import QEvent
     from PyQt5.QtWidgets import QWidget
 
     from app.utils.config import Settings
     from qfluentwidgets import Theme, setTheme
 
     setTheme(Theme.DARK)
-    # ⚠️ 刻意**不**调 init_shared_web_profile：一旦初始化，延迟渲染定时器就会
-    # 真的去建 CodeWebViewer → offscreen 下进程崩溃（比抛错更糟）。不初始化时
-    # 该路径只是抛 RuntimeError（被 Qt 事件循环捕获，不影响采集）。
-    # teardown 期若仍抛错属已知噪声，见文件头「已知盲区 d」。
-
     class _FakePage(QWidget):
         def __init__(self):
             super().__init__()
@@ -187,21 +151,29 @@ def _build_window(qapp):
 
     from app.widgets.tab_manager_window import TabManagerWindow
 
-    # 单例：后续用例直接构造会抛「请使用 get_instance() 获取」，忽略即可
-    try:
-        TabManagerWindow(_FakePage())
-    except RuntimeError:
-        pass
-
     from app.main_widget import OpenAIChatToolWindow
 
-    win = OpenAIChatToolWindow(_FakePage())
-    win.resize(1200, 900)
-    from tools.ui_driver import place_offscreen
+    home = _FakePage()
+    manager = TabManagerWindow.create_instance()
+    manager.complete_construction()
+    win = OpenAIChatToolWindow(home)
+    manager.add_window(win)
+    manager.resize(1200, 900)
+    manager.show()
+    yield win
+    manager.cleanup()
+    manager.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
-    place_offscreen(win)
-    _CACHED_WIN = win
-    return win
+
+@pytest.fixture()
+def window(bench_window, qtbot, monkeypatch):
+    monkeypatch.setenv("DRIFOX_QT_RENDERER", "1")
+    qtbot.waitUntil(lambda: not bench_window._initialization_in_progress, timeout=30000)
+    bench_window._clear_chat_area()
+    bench_window._batch_cards = []
+    bench_window._message_batch = []
+    return bench_window
 
 
 def _feed_cards(win, registry: weakref.WeakSet, n: int, start_index: int = 0) -> int:
@@ -209,15 +181,10 @@ def _feed_cards(win, registry: weakref.WeakSet, n: int, start_index: int = 0) ->
 
     防污染：卡片只经 WeakSet 登记，局部变量用完即 del，测试代码零强引用。
 
-    [E11-#11] 高度落定最小桩：仅置 ``_lazy_rendered`` 不再满足
-    ``_batch_fully_rendered`` → ``is_layout_height_settled`` 守卫
-    （viewer 为 None 必判 False，message_card.py:3670 附近）——淘汰链候选
-    全空、Δ=0 假象（追因 #11 定论）。此处按追因复现脚本
-    ``.drifox-test/repro_recycle_guard.py`` 场景 2 同款构造：最小 viewer 桩
-    （height=300）+ ``_viewer_async_height=False``（纯 Qt 渲染器语义：
-    height() 与内容同步）→ 守卫放行，淘汰链真实可达。
+    每批登记可用于重建的消息，并模拟 300px 的落定高度。
     """
     from app.widgets.message_card import MessageCard
+    from app.widgets.servo_view import ServoView
 
     made = 0
     for i in range(n):
@@ -230,18 +197,19 @@ def _feed_cards(win, registry: weakref.WeakSet, n: int, start_index: int = 0) ->
         # 出屏窗口视口 ~900px 只覆盖前 3 张，远端批次距离判定才可信。
         card.setGeometry(0, (start_index + i) * 300, 900, 300)
         card._message_index = start_index + i
-        # [E11-#11] 满足守卫最小落定状态（offscreen 下 ensure_rendered 会崩，
-        # 见文件头降级说明；桩构造与 repro_recycle_guard.py 场景 2 同款）。
         card._lazy_rendered = True
-        card.viewer = _FakeSettledViewer(300)
+        # 只验证配额和占位，不导航。每卡持有一个真实的网页控件，但不启动宿主。
+        card.viewer = ServoView(card)
+        card.viewer.setFixedHeight(300)
         card._viewer_async_height = False
-        win._rendered_card_count += 1
+        win._message_batch.append([{"role": "assistant", "content": str(start_index + i)}])
+        win._batch_cards.append([card])
         registry.add(card)
         del card  # 不持有强引用
         made += 1
     # 队列排空：已手工置位 _lazy_rendered，无需懒渲染（不改业务代码，只清本实例队列）
     win._pending_lazy_cards.clear()
-    win._batch_cards = [[win.chat_layout.itemAt(i).widget()] for i in range(win.chat_layout.count())]
+    win._recount_rendered_cards()
     win._visible_batch_end = len(win._batch_cards)
     win._visible_batch_start = max(0, win._visible_batch_end - win._initial_visible_batch_count)
     return made
@@ -256,21 +224,14 @@ def _stream_acc_bytes(registry: weakref.WeakSet) -> int:
 
 
 def _settle(times: int = 5) -> None:
-    """沉降：只做 gc，不泵 Qt 事件循环。
-
-    ⚠️ 关键：offscreen 下**绝不能泵事件**。窗口内任一延迟渲染定时器
-    （_process_next_lazy_batch / _flush_batch_immediate_renders / 视口回收器）
-    都会走到 CodeWebViewer → get_shared_web_profile() → 抛
-    「共享 WebEngine Profile 尚未初始化」并让进程崩溃（0xC0000409 家族）。
-    本文件全程不泵事件，_recycle_lru_batches 是同步调用，不依赖事件循环。
-    """
+    """采样期间只收集 Python 对象，以免事件循环重新排布手工设置的几何。"""
     gc.collect()
 
 
 # ── 场景 1 + 2：真实容器累积曲线 + 稳态存活数 vs 配额 ─────────────────
-def test_perf_recycle_accumulation_curve(qapp):
+def test_perf_recycle_accumulation_curve(window):
     """灌入远超配额的卡片，每 SAMPLE_EVERY 张采样 RSS 与存活卡片数。"""
-    win = _build_window(qapp)
+    win = window
     quota = win._effective_max_rendered_cards()
     registry: weakref.WeakSet = weakref.WeakSet()
     print(f"[RECY] 配额 _effective_max_rendered_cards()={quota}", flush=True)
@@ -299,9 +260,9 @@ def test_perf_recycle_accumulation_curve(qapp):
 
 
 # ── 场景 3：淘汰链前后对比 ────────────────────────────────────────────
-def test_perf_recycle_unload_before_after(qapp):
+def test_perf_recycle_unload_before_after(window):
     """手动触发 _recycle_lru_batches，对比淘汰前后 RSS 与存活卡片数。"""
-    win = _build_window(qapp)
+    win = window
     quota = win._effective_max_rendered_cards()
     registry: weakref.WeakSet = weakref.WeakSet()
 
@@ -322,7 +283,15 @@ def test_perf_recycle_unload_before_after(qapp):
     )
 
     # 真实淘汰链：温和层 LRU → 内部调 _unload_batch
-    win._recycle_lru_batches()
+    # 正常窗口按每帧时间预算分批卸载。此基准不泵事件，直接推进后续回收拍。
+    for _ in range(FEED_CARDS):
+        previous = win._rendered_card_count
+        win._recycle_lru_batches()
+        # 基准手工排布卡片，换入的占位也放回对应几何位置。
+        for idx, placeholder in win._batch_placeholders.items():
+            placeholder.setGeometry(0, idx * 300, 900, 300)
+        if win._rendered_card_count <= quota or win._rendered_card_count == previous:
+            break
     _settle(times=10)
 
     after_rss = _rss_mb()
@@ -361,9 +330,9 @@ def test_perf_recycle_unload_before_after(qapp):
 
 
 # ── 场景 4：跨会话复用度 ──────────────────────────────────────────────
-def test_perf_recycle_cross_group_reuse(qapp):
+def test_perf_recycle_cross_group_reuse(window):
     """两批各灌 GROUP_CARDS 张，看总存活数是 ≈2×配额（复用）还是全量常驻。"""
-    win = _build_window(qapp)
+    win = window
     quota = win._effective_max_rendered_cards()
     registry: weakref.WeakSet = weakref.WeakSet()
 

@@ -12,11 +12,9 @@ def test_compact_mixed_stream(qapp, qtbot, long_intro, compact_output_plugin):
     if os.environ.get('DRIFOX_VISIBLE_CADENCE') != '1' or qapp.platformName() == 'offscreen':
         pytest.skip('需显式开启真窗 WebEngine 回放')
     from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
-    from app.core.infra.webengine_profile import init_shared_web_profile
     from app.utils.config import Settings
     from app.widgets.message_card import MessageCard
 
-    init_shared_web_profile()
     cfg = Settings.get_instance()
     old = cfg.ui_compact_tool_area.value
     area = QScrollArea()
@@ -125,7 +123,6 @@ def test_shared_script_keeps_links_and_streaming(qapp, qtbot, compact_output_plu
     if os.environ.get("DRIFOX_VISIBLE_CADENCE") != "1" or qapp.platformName() == "offscreen":
         pytest.skip("需要真实 WebEngine 窗口")
     from PyQt5.QtCore import QUrl
-    from app.core.infra.webengine_profile import init_shared_web_profile
     from app.widgets.card_viewers import CodeWebViewer, _PROJECT_ROOT
     from app.widgets.message_card import MessageCard
     from app.widgets.render.web_skeleton import WebSkeleton
@@ -144,7 +141,6 @@ def test_shared_script_keeps_links_and_streaming(qapp, qtbot, compact_output_plu
             show(viewer, isolated)
 
         monkeypatch.setattr(CodeWebViewer, "_show_skeleton", remove_before_load)
-    init_shared_web_profile()
     card = MessageCard("assistant")
     qtbot.addWidget(card)
     card.resize(640, 400)

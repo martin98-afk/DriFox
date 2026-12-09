@@ -61,8 +61,7 @@ from PyQt5.QtWidgets import QApplication, QFrame, QVBoxLayout, QWidget  # noqa: 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)  # WebEngine/qfluentwidgets 要求，须在创建前
 app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
-from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
-from app.utils.diff_viewer import _load_html_to_webview  # noqa: E402
+from PyQt5.QtCore import QDir, QTemporaryFile, QUrl  # noqa: E402
 from app.widgets.cards.settings.chart_viewer_card import build_chart_viewer_html  # noqa: E402
 
 # ── 常量 ──────────────────────────────────────────────────────────────────────
@@ -191,9 +190,9 @@ class Group:
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
         self.scroll = None
-        from PyQt5.QtWebEngineWidgets import QWebEngineView
+        from app.widgets.plugin_webview import WebView
 
-        self.view = QWebEngineView()
+        self.view = WebView()
         self.view.setMinimumSize(vw, vh)  # 常态满幅；B 滚动阶段缩视口时保住 webview 高度
         if use_scroll:
             from qfluentwidgets import ScrollArea
@@ -219,10 +218,14 @@ class Group:
 
 
 def load_html(view, html: str):
-    """生产同路径加载（diff_viewer._load_html_to_webview：临时文件 + setUrl），返回 (load_ms, ok)"""
-    tmp_files: list = []
+    """在旧 Qt 对照视图中用本地文件加载，避免 setHtml 的尺寸限制。"""
     t0 = time.perf_counter()
-    _load_html_to_webview(view, html, tmp_files)
+    document = QTemporaryFile(QDir.temp().filePath("chart-probe-XXXXXX.html"), view)
+    content = html.encode("utf-8")
+    if not document.open() or document.write(content) != len(content):
+        raise OSError(document.errorString())
+    document.close()
+    view.setUrl(QUrl.fromLocalFile(document.fileName()))
     loop = QEventLoop()
     state = {"ok": None}
 
@@ -388,10 +391,6 @@ def degrade(reason: str, extra: dict | None = None) -> None:
 def core() -> None:
     vendor = os.path.join(PROJECT_ROOT, "app", "resources", "web", "vendor", "echarts.min.js")
     print(f"[1/6] 环境：python {sys.version.split()[0]} / QT_QPA_PLATFORM={os.environ['QT_QPA_PLATFORM']} / vendor echarts {'存在' if os.path.isfile(vendor) else '缺失(将降级CDN)'}")
-    try:
-        init_shared_web_profile()
-    except Exception as e:  # noqa: BLE001
-        print(f"      init_shared_web_profile 失败（继续，用默认 profile）：{type(e).__name__}: {e}")
 
     print("[2/6] 构建三组真窗（A 直挂 1000x700 / B ScrollArea 1000x700 / C 直挂 400x300）+ 生产同路径加载")
     html = build_chart_viewer_html("echarts", PAYLOAD_B64, is_dark=True)

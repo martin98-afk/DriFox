@@ -132,7 +132,7 @@ class TestSidebarSortPriority:
     def test_priority_beats_title_sort(self, fresh_registry):
         """sidebar 条目排序：priority 降序优先于标题字母序
         （regression：tab_panel 曾按 title.lower() 重排导致 priority 失效）"""
-        from app.widgets.tab_panel import _sort_plugin_entries
+        from app.plugins.registries.sidebar_entries import sort_plugin_entries
 
         # (kind, key, title, plugin_name, priority)；b 注册序在前但 priority 低
         entries = [
@@ -141,17 +141,17 @@ class TestSidebarSortPriority:
             ("card", "c", "卡片", "demo", 5),
         ]
         # priority desc: a(10) > c(5) > b(1) → 期望 [a, c, b]
-        assert [e[1] for e in _sort_plugin_entries(entries)] == ["a", "c", "b"]
+        assert [e[1] for e in sort_plugin_entries(entries)] == ["a", "c", "b"]
 
     def test_title_sort_is_stable_within_same_priority(self, fresh_registry):
         """同 priority 内部按 title 字母序兜底（稳定）"""
-        from app.widgets.tab_panel import _sort_plugin_entries
+        from app.plugins.registries.sidebar_entries import sort_plugin_entries
 
         entries = [
             ("sidebar", "x", "zzz", "demo", 5),
             ("sidebar", "y", "aaa", "demo", 5),
         ]
-        assert [e[1] for e in _sort_plugin_entries(entries)] == ["y", "x"]
+        assert [e[1] for e in sort_plugin_entries(entries)] == ["y", "x"]
 
 
 if __name__ == "__main__":

@@ -181,9 +181,9 @@ class AlertManager:
 
         # L1 RSS 斜率（常驻数据源，无 env 依赖）
         try:
-            from app.core.infra.rss_sampler import rss_sampler
+            import psutil
 
-            mb = rss_sampler.rss_mb
+            mb = psutil.Process().memory_info().rss / (1024 * 1024)
             if mb > 0:
                 self._rss_series.append((now, mb))
         except Exception:

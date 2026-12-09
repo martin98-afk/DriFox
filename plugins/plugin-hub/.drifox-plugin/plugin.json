@@ -1,0 +1,28 @@
+{
+    "icon": {
+        "light": "icon.svg",
+        "dark": "icon_dark.svg"
+    },
+    "name": "plugin-hub",
+    "display_name": {
+        "zh": "插件扩展"
+    },
+    "description": "侧栏「插件扩展」入口：集中列出用户安装的插件，点击直接打开，支持固定到常驻区与切换卡片方位",
+    "version": "0.1.0",
+    "author": {
+        "name": "DriFox Contributors"
+    },
+    "homepage": "https://github.com/martin98-afk/DriFox",
+    "license": "GPL-3.0-or-later",
+    "components": {
+        "ui": true
+    },
+    "api_version": 2,
+    "capabilities": [
+        "ui.icons",
+        "ui.events",
+        "ui.card.hide",
+        "plugin.entries",
+        "input.write"
+    ]
+}

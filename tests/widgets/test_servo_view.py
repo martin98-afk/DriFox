@@ -1,0 +1,537 @@
+"""Servo 视图进程边界与导航回归测试。"""
+
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
+from pathlib import Path
+import struct
+import sys
+import threading
+from types import SimpleNamespace
+
+from PyQt5.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QProcess, Qt, QTimer, QUrl
+from PyQt5.QtGui import QColor, QImage, QMouseEvent, QNativeGestureEvent, QTouchDevice, QTouchEvent, QWheelEvent
+import pytest
+
+from app.widgets.servo_view import ServoView, servo_host_path
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Cocoa 单独派发触控板滚动与捏合")
+def test_touchpad_contacts_do_not_reach_servo_or_cancel_a_touchscreen(qtbot, monkeypatch):
+    view = ServoView()
+    qtbot.addWidget(view)
+    pad, screen = QTouchDevice(), QTouchDevice()
+    pad.setType(QTouchDevice.TouchPad)
+    screen.setType(QTouchDevice.TouchScreen)
+    commands = []
+    monkeypatch.setattr(view, "_send_pointer", lambda cmd, pos, **kw: commands.append((cmd, kw["phase"], kw["id"])))
+
+    class Contacts(QTouchEvent):
+        def touchPoints(self):
+            return [SimpleNamespace(id=lambda i=i: i, pos=lambda: QPointF(40, 40), state=lambda: Qt.TouchPointPressed)
+                    for i in (1, 2)]
+
+    view.event(Contacts(QEvent.TouchBegin, screen))
+    view.event(Contacts(QEvent.TouchBegin, pad))
+    view.event(QTouchEvent(QEvent.TouchCancel, pad))
+    assert commands == [("touch", "Down", 1), ("touch", "Down", 2)]
+    view.event(QTouchEvent(QEvent.TouchCancel, screen))
+    assert commands[2:] == [("touch", "Cancel", 1), ("touch", "Cancel", 2)]
+
+
+def test_plugin_page_pinch_can_back_out_of_maximum(qtbot, qapp):
+    from app.widgets.plugin_webview import WebView
+
+    page = WebView()
+    qtbot.addWidget(page)
+    device = QTouchDevice()
+    device.setType(QTouchDevice.TouchPad)
+    point = QPointF(40, 40)
+
+    def pinch(delta):
+        qapp.sendEvent(page._view, QNativeGestureEvent(Qt.ZoomNativeGesture, device, point, point, point, delta, 0, 0))
+
+    page.setZoomFactor(4.8)
+    pinch(0.25)
+    assert page.zoomFactor() == page._view._page_zoom == 5.0
+    pinch(-0.2)
+    assert page.zoomFactor() == page._view._page_zoom == 4.0
+    handled = []
+    page.controlWheel.connect(lambda *args: handled.append(args))
+    pinch(0.25)
+    assert handled == [(1.25, 40, 40)]
+    assert page.zoomFactor() == 4.0
+
+
+def test_local_and_remote_navigation_are_separate(qapp, tmp_path):
+    remote = ServoView(remote=True)
+    with pytest.raises(ValueError):
+        remote.setUrl(QUrl.fromLocalFile(str(tmp_path / "page.html")))
+    with pytest.raises(ValueError):
+        remote.setHtml("<p>local</p>")
+    local = ServoView()
+    with pytest.raises(ValueError):
+        local.setUrl(QUrl("https://example.org/"))
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_hover_uses_the_page_cursor(qtbot, qapp):
+    view = ServoView()
+    qtbot.addWidget(view)
+    view.resize(320, 100)
+    view.show()
+    with qtbot.waitSignal(view.loadFinished, timeout=15000):
+        view.setHtml("""<style>body{margin:0;display:flex}a,div{display:block;width:60px;height:50px}</style>
+            <a href="#test">link</a><div style="cursor:text"></div><div style="cursor:grab"></div>
+            <div style="cursor:default"></div>""")
+    for x, shape in [(15, Qt.PointingHandCursor), (85, Qt.IBeamCursor), (145, Qt.OpenHandCursor),
+                     (205, Qt.ArrowCursor), (15, Qt.PointingHandCursor)]:
+        qapp.sendEvent(view, QMouseEvent(QEvent.MouseMove, QPointF(x, 20), Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+        qtbot.waitUntil(lambda: view.cursor().shape() == shape, timeout=3000)
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+@pytest.mark.parametrize("from_file", [False, True])
+def test_local_page_loads_relative_assets(qtbot, tmp_path, from_file):
+    from app.widgets.plugin_webview import WebView
+    from tools.eol_guard import write_text_keep_eol
+
+    directory = tmp_path / "中文 空格"
+    directory.mkdir()
+    image = QImage(17, 11, QImage.Format_RGB32)
+    image.fill(QColor("#112233"))
+    assert image.save(str(directory / "色块.png"))
+    write_text_keep_eol(directory / "主题.css", "#target{color:rgb(1,2,3)}")
+    write_text_keep_eol(directory / "组件.js", "window.scriptLoaded = true")
+    html = ('<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="主题.css">'
+            '<script src="组件.js"></script><img id="target" src="色块.png">')
+    page = directory / "预览.html"
+    write_text_keep_eol(page, html)
+    view = WebView()
+    qtbot.addWidget(view)
+    with qtbot.waitSignal(view.loadFinished, timeout=15000) as loaded:
+        if from_file:
+            view.load(QUrl.fromLocalFile(str(page)))
+        else:
+            view.setHtml(html, QUrl.fromLocalFile(str(directory) + os.sep))
+    assert loaded.args == [True]
+    result = []
+    view.page().runJavaScript("[window.scriptLoaded, target.naturalWidth, getComputedStyle(target).color]", result.append)
+    qtbot.waitUntil(lambda: bool(result))
+    assert result == [[True, 17, "rgb(1, 2, 3)"]]
+
+
+def test_start_failure_is_reported_and_document_released(qtbot, tmp_path):
+    view = ServoView(executable=tmp_path / "missing-helper")
+    qtbot.addWidget(view)
+    with qtbot.waitSignal(view.renderFailed, timeout=3000):
+        view.setHtml("<p>Servo</p>")
+    document = Path(view._document.fileName())
+    assert document.read_text(encoding="utf-8") == "<p>Servo</p>"
+    view.deleteLater()
+    qtbot.waitUntil(lambda: not document.exists(), timeout=3000)
+
+
+@pytest.mark.parametrize("start_fails", [False, True])
+def test_dispose_during_startup(qtbot, tmp_path, start_fails):
+    view = ServoView()
+    profile = Path(view._profile.path())
+    executable = str(tmp_path / "missing-helper") if start_fails else sys.executable
+    view._process.start(executable, ["-c", "import sys; sys.stdin.read()"])
+    view.shutdownRenderer()
+    view.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    qtbot.waitUntil(lambda: not profile.exists(), timeout=5000)
+
+
+@pytest.mark.parametrize("explicit_cleanup", [False, True])
+def test_destroying_unresponsive_host_keeps_event_loop_responsive(qapp, qtbot, explicit_cleanup):
+    view = ServoView()
+    profile = Path(view._profile.path())
+    process = view._process
+    process.start(sys.executable, ["-c", "import time; time.sleep(30)"])
+    qtbot.waitUntil(lambda: process.state() == QProcess.Running)
+    finished = []
+    process.finished.connect(lambda code, status: finished.append(status))
+    if explicit_cleanup:
+        view.shutdownRenderer()
+        view.shutdownRenderer()
+    view.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    heartbeat = []
+    QTimer.singleShot(0, lambda: heartbeat.append(process.state()))
+    qtbot.waitUntil(lambda: bool(heartbeat))
+    assert heartbeat == [QProcess.Running]
+    qtbot.waitUntil(lambda: bool(finished) and not profile.exists(), timeout=5000)
+    assert finished == [QProcess.CrashExit]
+
+
+def test_application_teardown_reaps_live_host(tmp_path):
+    import subprocess
+    from textwrap import dedent
+
+    # QApplication 销毁会结束整个 Qt 会话，用独立解释器验证宿主和临时目录都收尾。
+    script = dedent("""
+        import sys
+        from pathlib import Path
+        from PyQt5 import sip
+        from PyQt5.QtWidgets import QApplication
+        from app.widgets.servo_view import ServoView
+
+        app = QApplication([])
+        view = ServoView()
+        profile = Path(view._profile.path())
+        view._process.start(sys.executable, ["-c", "import time; time.sleep(30)"])
+        assert view._process.waitForStarted(3000)
+        sip.delete(app)
+        assert not profile.exists()
+    """)
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env={**os.environ, "DRIFOX_DATA_DIR": str(tmp_path)},
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Destroyed while process" not in result.stderr
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_batch_dispose_preserves_live_view(qtbot):
+    views = [ServoView() for _ in range(3)]
+    for view in views:
+        with qtbot.waitSignal(view.loadFinished, timeout=15000) as loaded:
+            view.setHtml("<title>still live</title>")
+        assert loaded.args == [True]
+    live, *closed = views
+    qtbot.addWidget(live)
+    profiles = [Path(view._profile.path()) for view in closed]
+    finished = []
+    for view in closed:
+        view._process.finished.connect(lambda code, status: finished.append(status))
+        view.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    results = []
+    live.runJavaScript("document.title", results.append)
+    qtbot.waitUntil(lambda: bool(results) and len(finished) == 2, timeout=10000)
+    assert results == ["still live"]
+    assert finished == [QProcess.NormalExit, QProcess.NormalExit]
+    assert all(not profile.exists() for profile in profiles)
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_remote_redirect_does_not_forward_console_to_host(qtbot):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "/document")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html;charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"<!doctype html><title>remote page</title><body style='height:1800px'>"
+                             b"<script>console.log('host-action')</script></body>")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    worker = threading.Thread(target=server.serve_forever)
+    worker.start()
+    try:
+        view = ServoView(remote=True)
+        qtbot.addWidget(view)
+        view.resize(320, 180)
+        view.show()
+        messages = []
+        view.consoleMessage.connect(messages.append)
+        with qtbot.waitSignal(view.loadFinished, timeout=30000) as loaded:
+            view.setUrl(QUrl(f"http://127.0.0.1:{server.server_port}/redirect"))
+        assert loaded.args == [True]
+        result = []
+        view.runJavaScript("[location.pathname, document.title]", result.append)
+        qtbot.waitUntil(lambda: bool(result), timeout=5000)
+        assert result == [["/document", "remote page"]]
+        def has_thumb():
+            ratio = view.devicePixelRatioF()
+            return not view._image.isNull() and view._image.pixelColor(round(314*ratio), round(10*ratio)).name() == "#777f8b"
+
+        qtbot.waitUntil(has_thumb)
+        view.runJavaScript("window.scrollTo(0, 1200)")
+        qtbot.waitUntil(lambda: not has_thumb())
+        assert messages == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join()
+
+
+@pytest.mark.skipif(sys.platform != "win32" or servo_host_path() is None, reason="需要 Windows Servo 宿主")
+def test_gui_host_subsystem():
+    with servo_host_path().open("rb") as binary:
+        binary.seek(0x3C)
+        (pe_offset,) = struct.unpack("<I", binary.read(4))
+        binary.seek(pe_offset)
+        assert binary.read(4) == b"PE\0\0"
+        binary.seek(pe_offset + 24 + 68)
+        assert struct.unpack("<H", binary.read(2)) == (2,)  # IMAGE_SUBSYSTEM_WINDOWS_GUI
+
+
+@pytest.mark.skipif(sys.platform != "win32" or servo_host_path() is None, reason="需要 Windows Servo 宿主")
+@pytest.mark.parametrize("graphics", ["auto", "warp"])
+def test_chinese_fallback_renders_distinct_glyphs(qtbot, monkeypatch, graphics):
+    if graphics == "warp":
+        monkeypatch.setenv("DRIFOX_SERVO_GRAPHICS", "warp")
+    else:
+        monkeypatch.delenv("DRIFOX_SERVO_GRAPHICS", raising=False)
+    fonts = Path(os.environ["WINDIR"]) / "Fonts"
+    if not any((fonts / file).exists() for file in ("msyh.ttc", "simsun.ttc", "NotoSansSC-VF.ttf")):
+        pytest.skip("系统未安装测试所需的简体中文字体")
+    chars = "现状按钮撤销图标查看差异快速复制降噪宽度"
+    view = ServoView()
+    qtbot.addWidget(view)
+    view.resize(len(chars) * 32, 96)
+    view.show()
+    css = (
+        "body{margin:0;background:white;color:black}div{height:32px}"
+        "span,button{display:inline-block;width:32px;height:32px;margin:0;padding:0;"
+        "border:0;background:white;color:black;text-align:center;font:24px/32px Arial}"
+        ".bold span{font-weight:bold}"
+    )
+    rows = "".join(
+        f'<div class="{mode}">' + "".join(f"<{tag}>{c}</{tag}>" for c in chars) + "</div>"
+        for tag, mode in (("span", "normal"), ("span", "bold"), ("button", "button"))
+    )
+    with qtbot.waitSignal(view.loadFinished, timeout=10000):
+        view.setHtml(f'<meta charset="utf-8"><style>{css}</style>{rows}')
+
+    def all_glyphs_are_distinct():
+        picture = view.grab().toImage()
+        scale = view.devicePixelRatioF()
+        for row in range(3):
+            glyphs = set()
+            for col in range(len(chars)):
+                image = picture.copy(
+                    round(col * 32 * scale), round(row * 32 * scale), round(32 * scale), round(32 * scale)
+                )
+                glyphs.add(hashlib.sha256(image.constBits().asstring(image.byteCount())).digest())
+            if len(glyphs) < len(chars):
+                return False
+        return True
+
+    qtbot.waitUntil(all_glyphs_are_distinct, timeout=5000)
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+@pytest.mark.parametrize("nested", [False, True])
+def test_scrollbar_draws_and_drags(qtbot, qapp, nested):
+    view = ServoView()
+    qtbot.addWidget(view)
+    view.resize(320, 180)
+    view.show()
+    style = "width:200px;height:120px;overflow:auto" if nested else ""
+    with qtbot.waitSignal(view.loadFinished, timeout=15000):
+        view.setHtml(f'<!doctype html><body style="margin:0;background:white"><section style="{style}">'
+                     '<div style="height:1200px;width:700px;background:#fff"></div></section></body>')
+    x, y = (194, 12) if nested else (314, 12)
+
+    def move(x, y, buttons):
+        qapp.sendEvent(view, QMouseEvent(QEvent.MouseMove, QPointF(x, y), Qt.NoButton, buttons, Qt.NoModifier))
+
+    def color_at(x, y):
+        ratio = view.devicePixelRatioF()
+        return not view._image.isNull() and view._image.pixelColor(round(x*ratio), round(y*ratio)).name() == "#777f8b"
+
+    move(x - 20, y, Qt.NoButton)
+    qtbot.waitUntil(lambda: color_at(x, y), timeout=7000)
+    qtbot.mousePress(view, Qt.LeftButton, pos=QPoint(x, y))
+    move(x, y + 60, Qt.LeftButton)
+    qtbot.mouseRelease(view, Qt.LeftButton, pos=QPoint(x, y + 60))
+    target = "document.querySelector('section')" if nested else "document.scrollingElement"
+    qtbot.waitUntil(lambda: color_at(x, y + 60))
+    result = []
+    view.runJavaScript(f"{target}.scrollTop", result.append)
+    qtbot.waitUntil(lambda: bool(result))
+    assert result[0] > 200
+    assert not color_at(x, y)
+
+    x, y = (12, 114) if nested else (12, 174)
+    qtbot.waitUntil(lambda: color_at(x, y))
+    qtbot.mousePress(view, Qt.LeftButton, pos=QPoint(x, y))
+    move(x + 65, y, Qt.LeftButton)
+    qtbot.mouseRelease(view, Qt.LeftButton, pos=QPoint(x + 65, y))
+    qtbot.waitUntil(lambda: color_at(x + 65, y) and not color_at(x, y))
+    result.clear()
+    view.runJavaScript(f"{target}.scrollLeft", result.append)
+    qtbot.waitUntil(lambda: bool(result))
+    assert result[0] > 100
+
+    view.runJavaScript(f"{target}.scrollTop = 0")
+    x, y = (194, 12) if nested else (314, 12)
+    qtbot.waitUntil(lambda: color_at(x, y))
+    point = QPointF(80, 58)
+    move(point.x(), point.y(), Qt.NoButton)
+    for _ in range(4):
+        qapp.sendEvent(view, QWheelEvent(point, point, QPoint(), QPoint(0, -120),
+                                         Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False))
+    qtbot.waitUntil(lambda: not color_at(x, y))
+    result.clear()
+    view.runJavaScript(f"{target}.scrollTop", result.append)
+    qtbot.waitUntil(lambda: bool(result))
+    assert result[0] > 0
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_welcome_glyph_repaints_in_theme_color(qtbot):
+    from collections import Counter
+    from app.utils.theme_refresh import welcome_icon_css
+
+    view = ServoView()
+    qtbot.addWidget(view)
+    view.resize(80, 60)
+    view.show()
+    with qtbot.waitSignal(view.loadFinished, timeout=15000):
+        view.setHtml("<style>body{margin:0;background:white}span{display:block;width:40px;height:40px}</style>"
+                     "<style id='icons'></style><span class='welcome-session-glyph'></span>")
+    import json
+    for color in ("#112233", "#ddbb99"):
+        done = []
+        css = welcome_icon_css(color, color)
+        view.runJavaScript("document.getElementById('icons').textContent=" + json.dumps(css), done.append)
+        qtbot.waitUntil(lambda: bool(done))
+        def has_stroke():
+            frames = []
+            view.captureFrame(frames.append)
+            qtbot.waitUntil(lambda: bool(frames))
+            image = frames[0]
+            colors = Counter(image.pixelColor(x, y).name() for x in range(40) for y in range(40))
+            return colors[color] > 5
+        qtbot.waitUntil(has_stroke, timeout=8000)
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_shared_chat_host_routes_frames_and_isolates_navigation(qtbot, qapp, tmp_path):
+    from PyQt5.QtWidgets import QWidget
+    from app.widgets.servo_view import chat_servo_owner
+
+    class ChatOwner(QWidget):
+        _shares_chat_servo = True
+
+    owner = ChatOwner()
+    qtbot.addWidget(owner)
+    owner.resize(560, 120)
+    viewers = [
+        ServoView(owner, transparent=True, chat_owner=chat_servo_owner(owner))
+        for _ in range(4)
+    ]
+    for index, viewer in enumerate(viewers):
+        viewer.setGeometry(index * 135, 0, 128, 100)
+        viewer.show()
+    owner.show()
+
+    for index, viewer in enumerate(viewers):
+        with qtbot.waitSignal(viewer.loadFinished, timeout=15000) as loaded:
+            viewer.setHtml(
+                f'<html><body style="margin:0;background:rgb({40 * index},23,41)">'
+                f'<span>shared view {index}</span></body></html>'
+            )
+        assert loaded.args == [True]
+
+    expected_pixels = [(40 * index, 23, 41) for index in range(4)]
+    qtbot.waitUntil(
+        lambda: all(
+            not viewer._image.isNull()
+            and viewer._image.pixelColor(10, 90).getRgb()[:3] == expected
+            for viewer, expected in zip(viewers, expected_pixels)
+        ),
+        timeout=8000,
+    )
+    process_ids = {viewer._process.processId() for viewer in viewers}
+    assert len(process_ids) == 1
+
+    viewers[1].runJavaScript("document.body.style.color = 'red'")
+    result = []
+    viewers[1].runJavaScript("getComputedStyle(document.body).color", result.append)
+    qtbot.waitUntil(lambda: bool(result))
+    assert result == ["rgb(255, 0, 0)"]
+    untouched = []
+    viewers[2].runJavaScript("getComputedStyle(document.body).color", untouched.append)
+    qtbot.waitUntil(lambda: bool(untouched))
+    assert untouched == ["rgb(0, 0, 0)"]
+
+    shared_process = viewers[0]._process
+    viewers[1].deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    remaining = []
+    viewers[2].runJavaScript("document.body.innerText", remaining.append)
+    qtbot.waitUntil(lambda: bool(remaining))
+    assert remaining == ["shared view 2"]
+    assert viewers[0]._process is viewers[2]._process is viewers[3]._process is shared_process
+    assert shared_process.state() == QProcess.Running
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_shared_host_restart_and_window_isolation(qtbot):
+    from PyQt5.QtWidgets import QWidget
+
+    owners = [QWidget(), QWidget()]
+    for owner in owners:
+        qtbot.addWidget(owner)
+    views = [ServoView(owner, transparent=True, chat_owner=owner) for owner in (owners[0], owners[0], owners[1])]
+    loaded = [[] for _ in views]
+    for index, view in enumerate(views):
+        view.loadFinished.connect(loaded[index].append)
+        view.setHtml(f"<title>卡片{index}</title>")
+    qtbot.waitUntil(lambda: all(events == [True] for events in loaded), timeout=15000)
+    shared = views[0]._process
+    assert shared is views[1]._process and shared.processId() != views[2]._process.processId()
+    pid = shared.processId()
+    shared.kill()
+    qtbot.waitUntil(lambda: loaded == [[True, False], [True, False], [True]])
+    views[0].setHtml("<title>重新加载</title>")
+    qtbot.waitUntil(lambda: loaded == [[True, False, True], [True, False, True], [True]], timeout=15000)
+    assert shared.processId() != pid
+    results = {}
+    for index, view in enumerate(views):
+        view.runJavaScript("document.title", lambda value, key=index: results.update({key: value}))
+    qtbot.waitUntil(lambda: len(results) == 3)
+    assert results == {0: "重新加载", 1: "卡片1", 2: "卡片2"}
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_shared_frame_updates_only_changed_rows_and_preserves_pixels(qtbot, monkeypatch):
+    view = ServoView(transparent=True)
+    qtbot.addWidget(view)
+    view.resize(200, 160)
+    view.show()
+    rows = []
+    present = view._present_frame
+
+    def record(pixels, width, height, first=0, end=None, generation=None):
+        present(pixels, width, height, first, end, generation)
+        if generation is not None:
+            rows.append((first, end))
+
+    monkeypatch.setattr(view, "_present_frame", record)
+    view.setHtml('<style>*{margin:0}#stripe{height:12px;background:red}header{height:90px;background:blue}</style>'
+                 '<header></header><div id="stripe"></div>')
+    dpr = view.devicePixelRatioF()
+    x, y = round(50*dpr), round(96*dpr)
+    qtbot.waitUntil(lambda: view._image.height() > y and view._image.pixelColor(x, y).name() == "#ff0000")
+    rows.clear()
+    view.runJavaScript("document.getElementById('stripe').style.background='transparent'")
+    qtbot.waitUntil(lambda: view._image.pixelColor(x, y).alpha() == 0)
+    assert view._image.pixelColor(x, round(40*dpr)).name() == "#0000ff"
+    assert any(round(90*dpr)-1 <= first < end <= round(102*dpr)+1 for first, end in rows)
+    view.setFramesPaused(True)
+    view.setFramesPaused(False)
+    qtbot.waitUntil(lambda: view._image.height() > y and view._image.pixelColor(x, round(40*dpr)).name() == "#0000ff")
+    assert view._image.pixelColor(x, y).alpha() == 0
+
+
+def test_shared_frame_is_acknowledged_after_copy_without_waiting_for_paint(qtbot, monkeypatch):
+    view = ServoView()
+    qtbot.addWidget(view)
+    acknowledgements = []
+    monkeypatch.setattr(view, "_send", lambda command, **fields: acknowledgements.append(command))
+
+    pixels = bytes((255, 0, 0, 255)) * 16
+    view._present_frame(pixels, 4, 4, generation=1)
+
+    assert acknowledgements == ["presented"]
+    assert view._image.pixelColor(1, 1).name() == "#ff0000"

@@ -35,6 +35,8 @@ class El {
     this.style = {};
   }
   setAttribute(k, v) { this._attrs[k] = String(v); }
+  getAttribute(k) { return this._attrs[k] ?? null; }
+  querySelectorAll(tag) { return this.children.filter(c => c.tagName === tag.toUpperCase()); }
   hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k); }
   appendChild(c) { c.parentNode = this; this.children.push(c); return c; }
   querySelector(sel) {
@@ -57,6 +59,7 @@ global.document = {
 global.getComputedStyle = () => ({ position: 'static' });
 global.window = {};
 global.__attached = [];
+global._resolveWidgetSvg = () => {};
 global.window._attachChartToolbar = function (el, type) {
   if (!el || el._toolbarAttached) return;
   el._toolbarAttached = true;

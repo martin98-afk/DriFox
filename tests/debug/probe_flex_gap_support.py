@@ -9,10 +9,10 @@ from PyQt5.QtWidgets import QApplication
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 app = QApplication([*sys.argv, "-platform", "offscreen"])
 
-from PyQt5.QtWebEngineWidgets import QWebEngineView
+from app.widgets.plugin_webview import WebView
 
 out = io.open(__file__.replace(".py", ".txt"), "w", encoding="utf-8")
-v = QWebEngineView()
+v = WebView()
 v.resize(400, 300)
 v.show()
 

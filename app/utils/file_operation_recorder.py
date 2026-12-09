@@ -109,10 +109,10 @@ class FileOperationRecorder:
                 backup_dir.mkdir(parents=True, exist_ok=True)
 
                 # 生成备份文件名
-                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
                 safe_name = self._sanitize_filename(resolved_path.name)
                 call_prefix = call_id[:8] if len(call_id) >= 8 else call_id
-                backup_name = f"{safe_name}_{timestamp}_{call_prefix}.bak"
+                backup_name = f"{safe_name}_{timestamp}_{call_prefix}.created.bak"
                 backup_path = backup_dir / backup_name
 
                 # 创建一个空的备份文件
@@ -135,10 +135,11 @@ class FileOperationRecorder:
             backup_dir.mkdir(parents=True, exist_ok=True)
 
             # 生成备份文件名
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             safe_name = self._sanitize_filename(resolved_path.name)
             call_prefix = call_id[:8] if len(call_id) >= 8 else call_id
-            backup_name = f"{safe_name}_{timestamp}_{call_prefix}.bak"
+            suffix = ".empty.bak" if resolved_path.stat().st_size == 0 else ".bak"
+            backup_name = f"{safe_name}_{timestamp}_{call_prefix}{suffix}"
             backup_path = backup_dir / backup_name
 
             # 复制文件到备份
@@ -303,7 +304,7 @@ class FileOperationRecorder:
                 backup_file = Path(backup_path)
 
                 # 检查是否是新建文件（备份文件为空）
-                is_new_file = backup_file.stat().st_size == 0
+                is_new_file = backup_file.stat().st_size == 0 and not backup_file.name.endswith(".empty.bak")
 
                 if is_new_file:
                     # 新建文件的回滚：删除创建的文件

@@ -115,7 +115,7 @@ def register_ui(registry):
     # 迁卡（旧卡摘除、新卡接管，语义同任务看板）。非独立可触发界面，不联动命令。
     registry.register_card_inline_panel(
         plugin_name, panel_id, widget_class,
-        order=100, metadata=None,
+        order=100, metadata=None, title="报告", icon="Search",
     )  # widget_class(parent)；面板定义 heightChanged 信号即自动接卡片高度锚定
        # 契约：必须上报「实际占高」（max(sizeHint, height) 口径），隐藏态按 0 记账
        # 宿主侧：MessageCard.ensure_inline_panel / get_inline_panel / remove_inline_panel

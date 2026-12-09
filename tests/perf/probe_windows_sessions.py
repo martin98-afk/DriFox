@@ -81,13 +81,12 @@ def run(mode, directory):
 
     apply_render_env(default_config_path())
     from test_new_tab_baseline import QApplication, FakePage, _drain
-    from app.core.infra.webengine_profile import init_shared_web_profile
+    from app.utils.app_paths import get_app_data_dir
 
     app = QApplication(["probe", "-platform", "offscreen"])
     app.setStyle('Fusion')
     app.setQuitOnLastWindowClosed(False)
-    profile = init_shared_web_profile(parent=app)
-    assert Path(profile.persistentStoragePath()).resolve().is_relative_to(Path(directory))
+    assert get_app_data_dir().resolve().is_relative_to(Path(directory))
     from app.main_widget import OpenAIChatToolWindow
     from app.widgets.tab_manager_window import TabManagerWindow
 

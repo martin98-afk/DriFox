@@ -7,12 +7,13 @@
 
 from typing import Optional
 
-from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtGui import QColor
+from PyQt5.QtCore import QSize, Qt, pyqtSignal
+from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWidgets import (
     QCheckBox,
     QHBoxLayout,
     QLabel,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -42,6 +43,39 @@ def _on_accent_text(accent: str) -> str:
 
 
 # ── 单个缓存行 ──────────────────────────────────────────
+
+class _ElidedLabel(QLabel):
+    """超宽时右侧出省略号的单行标签。
+
+    QLabel 压缩到小于文本宽度会直接硬裁（半个字），窄容器（左侧停靠区可拖到
+    240px 左右）里很难看。这里自绘 elidedText，颜色仍取 QSS 写入的 palette，
+    字号/字族沿用自己的 font。完整文本挂 tooltip。
+    """
+
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None, min_chars: int = 0):
+        super().__init__(text, parent)
+        self._full_text = text
+        self._min_chars = min_chars
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+
+    def setText(self, text: str):
+        self._full_text = text
+        super().setText(text)
+        self.setToolTip(text)
+
+    def minimumSizeHint(self) -> QSize:
+        fm = self.fontMetrics()
+        # 完整文本本身就窄时按实际宽度，宽文本最多压到 min_chars 个字符 + 省略号
+        full = fm.horizontalAdvance(self._full_text)
+        floor = fm.horizontalAdvance("中" * self._min_chars + "…") if self._min_chars else fm.horizontalAdvance("…")
+        return QSize(min(full, floor), super().minimumSizeHint().height())
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setPen(self.palette().color(self.foregroundRole()))
+        text = self.fontMetrics().elidedText(self._full_text, Qt.ElideRight, max(0, self.width() - 2))
+        p.drawText(self.rect(), Qt.AlignLeft | Qt.AlignVCenter, text)
+
 
 
 class _CacheItemRow(QWidget):
@@ -110,11 +144,11 @@ class _CacheItemRow(QWidget):
         layout.addWidget(self._icon_chip)
 
         _tc_init = "rgba(255,255,255,0.88)" if self._is_dark else "rgba(0,0,0,0.88)"
-        self._name_label = QLabel(self._label, self)
+        self._name_label = _ElidedLabel(self._label, self, min_chars=0)
         self._name_label.setStyleSheet(f"color: {_tc_init}; background: transparent; font-size: 13px;")
-        layout.addWidget(self._name_label)
-
-        layout.addStretch(1)
+        # 名称列吸收多余宽度；窄宽度下允许压到省略号（右侧大小始终保留）
+        self._name_label.setToolTip(self._label)
+        layout.addWidget(self._name_label, 1)
 
         _tcs_init = "rgba(255,255,255,0.45)" if self._is_dark else "rgba(0,0,0,0.45)"
         self._size_label = QLabel("扫描中…", self)

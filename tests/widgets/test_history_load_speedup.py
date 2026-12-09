@@ -9,15 +9,6 @@
   修复：批次索引反序收集（最新批次先进队），批内卡片顺序保持原样；向上翻
   历史（insert_at_top / 用户已滚离底部）时不反序。
 
-改动 3：diff stats 批量消费（替代每卡一个 QTimer(0)）
-  问题：历史加载时每张 assistant 卡各排一个 `QTimer.singleShot(0)` 去读
-  备份文件 + 当前文件 + difflib，N 卡 = N 个回调在懒渲染节拍之间抢主线程。
-  修复：去重入队 + 懒渲染排空后按时间片批量消费 + 消费前会话/存活校验。
-
-测试策略：
-- 改动 1 走**真实** `_render_message_to_card`（batch 走「已渲染过」cache-hit
-  分支，不触卡片构造），monkeypatch MessageCard 为轻量桩以过 isinstance。
-- 改动 3 直接调用真实入队/消费方法，QTimer.singleShot 隔离。
 """
 
 from unittest.mock import MagicMock
@@ -67,12 +58,6 @@ def _make_window(**overrides):
     win._get_user_round_index_for_batch_index = lambda *a, **k: 0
     # insert_at_top 分支会 insertWidget 到布局（桩掉避免真 Qt 布局依赖）
     win.chat_layout = MagicMock()
-    # diff stats 队列
-    win._pending_diff_stats_queue = []
-    win._pending_diff_stats_ids = set()
-    win._pending_round_diff_cards = {}
-    win._diff_stats_timer_active = False
-    win._update_card_diff_stats = MagicMock()
     for key, value in overrides.items():
         setattr(win, key, value)
     return win
@@ -166,172 +151,6 @@ class TestViewportFirstLazyOrder:
         assert pending[0] is win._batch_cards[2][0]
         assert pending[1] is win._batch_cards[0][0]
 
-
-# ── 改动 3：diff stats 批量消费 ───────────────────────────
-
-
-class TestDiffStatsBatchQueue:
-    def test_enqueue_dedupes_same_card(self, no_qt_timer):
-        win = _make_window()
-        card = MagicMock()
-        win._enqueue_card_diff_stats(card)
-        win._enqueue_card_diff_stats(card)
-        assert len(win._pending_diff_stats_queue) == 1
-
-    def test_enqueue_skips_without_session_id(self, no_qt_timer):
-        win = _make_window(_current_session_id_for_extras=lambda: "")
-        win._enqueue_card_diff_stats(MagicMock())
-        assert win._pending_diff_stats_queue == []
-
-    def test_enqueue_skips_none_card(self, no_qt_timer):
-        win = _make_window()
-        win._enqueue_card_diff_stats(None)
-        assert win._pending_diff_stats_queue == []
-
-    def test_enqueue_schedules_drain_once(self, no_qt_timer):
-        """首次入队调度一次 drain；已在途不重复调度"""
-        win = _make_window()
-        win._enqueue_card_diff_stats(MagicMock())
-        first = len(no_qt_timer)
-        win._enqueue_card_diff_stats(MagicMock())
-        assert len(no_qt_timer) == first, "drain 在途不应重复调度"
-
-    def test_drain_defers_while_lazy_queue_busy(self, no_qt_timer):
-        """懒渲染队列未排空 → 整体推迟，不做统计"""
-        win = _make_window()
-        card = MagicMock()
-        win._enqueue_card_diff_stats(card)
-        no_qt_timer.clear()
-        win._pending_lazy_cards.append(MagicMock())  # 懒渲染忙碌
-        win._drain_pending_diff_stats()
-        win._update_card_diff_stats.assert_not_called()
-        assert len(win._pending_diff_stats_queue) == 1
-        assert no_qt_timer, "应重新调度下一拍"
-
-    def test_drain_runs_when_lazy_queue_empty(self, no_qt_timer):
-        win = _make_window()
-        card = MagicMock()
-        win._enqueue_card_diff_stats(card)
-        win._drain_pending_diff_stats()
-        win._update_card_diff_stats.assert_called_once_with(card, background=True)
-        assert win._pending_diff_stats_queue == []
-        assert win._diff_stats_timer_active is False
-
-    def test_waits_for_worker_before_starting_another_history_card(self, no_qt_timer):
-        win = _make_window()
-        first, second = MagicMock(), MagicMock()
-        win._enqueue_card_diff_stats(first)
-        win._enqueue_card_diff_stats(second)
-
-        def submit(card, background):
-            assert background
-            win._pending_round_diff_cards[id(card)] = "sid-test"
-
-        win._update_card_diff_stats.side_effect = submit
-        no_qt_timer.clear()
-        win._drain_pending_diff_stats()
-        win._update_card_diff_stats.assert_called_once_with(first, background=True)
-        assert not no_qt_timer
-
-        # 等待期间切走：结果不写旧卡，当前队列仍能被唤醒。
-        win._current_session_id_for_extras = lambda: "sid-other"
-        win._on_round_diff_stats_ready(first, {"files": 1, "additions": 2, "deletions": 0})
-        first.set_diff_stats.assert_not_called()
-        assert len(no_qt_timer) == 1
-        win._drain_pending_diff_stats()
-        assert not win._pending_diff_stats_queue
-        assert not win._pending_round_diff_cards
-
-    def test_drain_discards_on_session_mismatch(self, no_qt_timer):
-        """切会话后旧卡片队列项丢弃（不写错数字）"""
-        win = _make_window()
-        card = MagicMock()
-        win._enqueue_card_diff_stats(card)
-        win._current_session_id_for_extras = lambda: "sid-other"
-        win._drain_pending_diff_stats()
-        win._update_card_diff_stats.assert_not_called()
-        assert win._pending_diff_stats_queue == []
-
-    def test_drain_skips_dead_card_but_continues(self, no_qt_timer):
-        """已销毁卡片跳过，后续项照常处理"""
-        win = _make_window()
-        dead, alive = MagicMock(), MagicMock()
-        win._enqueue_card_diff_stats(dead)
-        win._enqueue_card_diff_stats(alive)
-        win._is_widget_alive = lambda c: c is alive
-        win._drain_pending_diff_stats()
-        win._update_card_diff_stats.assert_called_once_with(alive, background=True)
-
-    def test_drain_destroyed_window_clears(self, no_qt_timer):
-        """窗口已销毁 → drain 自清退场"""
-        win = _make_window(_is_destroyed=True)
-        win._enqueue_card_diff_stats(MagicMock())
-        win._drain_pending_diff_stats()
-        win._update_card_diff_stats.assert_not_called()
-        assert win._pending_diff_stats_queue == []
-
-    def test_clear_resets_all_state(self, no_qt_timer):
-        win = _make_window()
-        win._enqueue_card_diff_stats(MagicMock())
-        assert win._pending_diff_stats_queue and win._pending_diff_stats_ids
-        win._clear_pending_diff_stats()
-        assert win._pending_diff_stats_queue == []
-        assert win._pending_diff_stats_ids == set()
-        assert win._diff_stats_timer_active is False
-
-    def test_drain_single_card_failure_does_not_break_rest(self, no_qt_timer):
-        """单卡统计抛异常 → 跳过该卡，后续卡照常"""
-        win = _make_window()
-        bad, good = MagicMock(), MagicMock()
-
-        def _side_effect(card, background):
-            if card is bad:
-                raise RuntimeError("boom")
-
-        win._update_card_diff_stats.side_effect = _side_effect
-        win._enqueue_card_diff_stats(bad)
-        win._enqueue_card_diff_stats(good)
-        win._drain_pending_diff_stats()
-        assert win._update_card_diff_stats.call_count == 2
-        assert win._pending_diff_stats_queue == []
-
-def test_prepared_diff_calls_follow_the_data_round_and_expire_after_edit():
-    from types import SimpleNamespace
-
-    from app.core.conversation.chat_session import ChatSession
-    from app.widgets.ui_helpers import prepare_history_display
-
-    def tool(call_id):
-        return {"role": "tool", "tool_call_id": call_id, "content": "result"}
-
-    session = ChatSession(messages=[
-        {"role": "user", "content": "q"},
-        tool("first"),
-        {"role": "user", "_hook_event": "TeamMail", "content": "<team-mail-hook>mail</team-mail-hook>"},
-        tool("second"),
-        tool("first"),
-        {"role": "user", "content": "new question"},
-        {"role": "assistant", "content": "plain reply"},
-    ])
-    prepared = prepare_history_display(session)
-    assert prepared.calls_by_batch == {1: ["first", "second"], 2: ["first", "second"]}
-    card = SimpleNamespace(role="assistant", _message_index=2, _round_index=99)
-    host = SimpleNamespace(
-        session_manager=SimpleNamespace(get_current_session=lambda: session),
-        backend=SimpleNamespace(tool_executor=True, file_recorder=True),
-        _prepared_history=prepared, _message_batch=prepared.batches,
-        _batch_cards=[None, None, [card], None, None],
-        _apply_round_diff_stats_sync=MagicMock(),
-        _find_round_index_from_card_source=MagicMock(return_value=0),
-        _get_tool_call_ids_in_round=MagicMock(return_value=["changed"]),
-    )
-    OpenAIChatToolWindow._update_card_diff_stats(host, card)
-    host._find_round_index_from_card_source.assert_not_called()
-    host._apply_round_diff_stats_sync.assert_called_with(card, session.session_id, ["first", "second"])
-    session.bump_messages_version()
-    OpenAIChatToolWindow._update_card_diff_stats(host, card)
-    host._get_tool_call_ids_in_round.assert_called_once_with(0)
-    host._apply_round_diff_stats_sync.assert_called_with(card, session.session_id, ["changed"])
 
 def test_restored_bulk_tool_copies_preserve_plugin_types_and_aliases():
     from types import SimpleNamespace

@@ -22,6 +22,40 @@
 
 带环比时在数值右侧加 `<span style="font:400 12px sans-serif;color:var(--success)">▲ 2.1%</span>`（恶化用 `var(--danger)` + ▼）。
 
+### 发光变体（关键指标/告警聚焦）
+
+```html
+<div style="background:color-mix(in srgb, var(--accent) 10%, var(--panel));
+  border:1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  border-radius:12px;padding:1rem;
+  box-shadow:0 0 24px color-mix(in srgb, var(--accent) 18%, transparent)">
+  <div style="font:400 13px sans-serif;color:var(--text-muted)">P95 延迟</div>
+  <div style="font:500 24px sans-serif;color:var(--accent-text);margin-top:4px">128ms</div>
+</div>
+```
+
+发光只给 1–2 张关键卡，全组都发光等于都不发光。
+
+## 环形进度组（conic-gradient，完成度/仪表盘）
+
+```html
+<div style="display:flex;gap:24px;align-items:center">
+  <div style="width:96px;height:96px;border-radius:50%;
+    background:conic-gradient(var(--accent) 0 259deg, var(--border) 259deg 360deg);
+    display:flex;align-items:center;justify-content:center">
+    <div style="width:72px;height:72px;border-radius:50%;background:var(--panel);
+      display:flex;align-items:center;justify-content:center;
+      font:500 17px sans-serif;color:var(--text)">72%</div>
+  </div>
+  <div style="font:400 13px sans-serif;color:var(--text-secondary);line-height:1.7">
+    <div style="font:500 14px sans-serif;color:var(--text)">构建通过率</div>
+    <div>本周 132/183 次成功</div>
+  </div>
+</div>
+```
+
+角度 = 百分比 × 3.6deg。多段饼图用多个色标停点（数据系列用 9-ramp），段间留 1–2deg 间隙。半圆仪表盘用 `from 270deg` + 下方内圆遮罩。
+
 ## 方案对比卡（选型/方案对比首选项）
 
 特色方案加 2px 边框 + 徽章：
@@ -37,6 +71,26 @@
 ```
 
 非特色方案去掉 2px 边框改 `0.5px solid var(--border)`，删徽章行。
+
+### 3D 倾斜变体（推荐方案立体突出）
+
+```html
+<div style="perspective:800px;display:flex;gap:20px;justify-content:center;padding:20px 0">
+  <div style="transform:rotateY(-14deg) rotateX(6deg);transform-style:preserve-3d;
+    background:var(--panel);border:2px solid var(--accent);border-radius:12px;
+    padding:1rem 1.25rem;box-shadow:0 16px 40px rgba(0,0,0,.16)">
+    <span style="background:var(--accent-soft);color:var(--accent-text);font-size:12px;
+      padding:2px 8px;border-radius:4px">推荐</span>
+    <p style="font:500 15px sans-serif;color:var(--text);margin:8px 0 4px">方案 A</p>
+  </div>
+  <div style="background:var(--panel);border:0.5px solid var(--border);border-radius:12px;
+    padding:1rem 1.25rem;align-self:center">
+    <p style="font:500 15px sans-serif;color:var(--text);margin:0">方案 B</p>
+  </div>
+</div>
+```
+
+倾斜角 ≤25°；3D 元素内文字加 `backface-visibility:hidden`；多层用 `translateZ` 时父级必须 `preserve-3d`。
 
 ## 数据记录卡（实体/配置/联系人展示）
 

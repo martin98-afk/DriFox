@@ -45,13 +45,11 @@ def _pump_once():
 
 def _run_console(viewer, message):
     """未绑定调用真实实现（self=替身；ConsoleMonitorPage 为回调入口类）。"""
-    from PyQt5.QtWebEngineWidgets import QWebEnginePage
-
-    from app.widgets.message_card import ConsoleMonitorPage
+    from app.widgets.card_viewers import ConsoleMonitorPage
 
     ConsoleMonitorPage.javaScriptConsoleMessage(
         viewer,
-        QWebEnginePage.JavaScriptConsoleMessageLevel(0),  # InfoLevel
+        0,  # InfoLevel
         message,
         1,
         "js",

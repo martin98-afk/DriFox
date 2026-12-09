@@ -8,7 +8,7 @@ import re
 from app.widgets.render_helpers import render_tool_block, _get_tool_cn_name
 from app.utils.design_tokens import Colors
 
-_TITLE_RE = re.compile(r"white-space: nowrap; flex: 0 0 auto;[^>]*>([^<]*)</span>")
+_TITLE_RE = re.compile(r'<span class="tool-result-title"[^>]*>([^<]*)</span>')
 
 
 def _header(html: str) -> str:
@@ -52,7 +52,7 @@ class TestDescAsTitle:
         assert "a.py" in _header(html)
 
     def test_long_desc_shown_in_full(self):
-        """描述不截断（宁可右侧路径让位），长描述整段出现在头部。"""
+        """描述不截断（换行保留全文），长描述整段出现在头部。"""
         long_desc = "很长" * 40
         head = _header(_render(path="a.py", description=long_desc))
         assert long_desc in head

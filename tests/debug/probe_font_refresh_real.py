@@ -23,13 +23,10 @@ from PyQt5.QtCore import Qt  # noqa: E402
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
-from PyQt5.QtWebEngineWidgets import QWebEnginePage  # noqa: E402,F401
 
-from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 from app.widgets.card_viewers import CodeWebViewer  # noqa: E402
 
 app = QApplication(["probe", "-platform", "offscreen"])
-init_shared_web_profile()
 
 viewer = CodeWebViewer(None, light=False)
 viewer.resize(900, 400)
@@ -53,12 +50,7 @@ def js(code: str, tag: str = "") -> None:
     viewer.page().runJavaScript(code, _cb)
 
 
-# 收集 JS 错误（语法错误在 QWebEngine 里静默，靠 console 捕获）
-class _Page(QWebEnginePage):
-    def javaScriptConsoleMessage(self, level, msg, line, source):  # noqa: N802
-        if level != 0:
-            _state["errors"].append(f"{msg} @{line}")
-
+viewer.diagnosticMessage.connect(lambda level, msg: _state["errors"].append(msg) if level.lower() == "error" else None)
 
 # T1：等骨架就绪
 for _ in range(60):

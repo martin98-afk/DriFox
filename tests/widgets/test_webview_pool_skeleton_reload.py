@@ -63,6 +63,7 @@ class _FakePooledViewer(QWidget):
 
     def __init__(self):
         super().__init__()
+        self._view_id = 0
         self._is_js_ready = True
         self._light_skeleton = False
         self._context_lost = False
@@ -73,9 +74,6 @@ class _FakePooledViewer(QWidget):
     def _load_skeleton(self):
         self.skeleton_reload_count += 1
         self._is_js_ready = False
-
-    def _install_dialog_filter(self):
-        pass
 
     def __getattr__(self, name):
         if name.startswith("__"):
@@ -113,7 +111,7 @@ def test_pooled_viewer_keeps_skeleton_and_clears_content():
     assert fake._markdown_text == "", "旧内容必须清空，否则复用后 _on_js_ready 会多渲染一次"
     assert fake._render_deferred is False
 
-    card = MessageCard(role="assistant")
+    card = MessageCard(role="assistant", animate_entry=False)
     card._pending_content = "你好"
 
     with (
@@ -150,7 +148,7 @@ def test_pooled_viewer_reloads_skeleton_when_missing():
     fake._is_js_ready = False  # 骨架未就绪
     assert pool.release(fake, light=False) is True
 
-    card = MessageCard(role="assistant")
+    card = MessageCard(role="assistant", animate_entry=False)
     card._pending_content = "你好"
 
     with (

@@ -26,7 +26,7 @@ from collections import OrderedDict
 from collections.abc import MutableMapping
 from typing import Any, Dict, List, Optional, Tuple
 
-from PyQt5.QtCore import QEvent, QFile, QEasingCurve, QPoint, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QFile, QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, QVariantAnimation, pyqtSignal
 
 # [X1] 四级派发间隔：常量权威定义在 card_render_core（模块级导出）。
 # 本模块由 message_card 懒导入，彼时 card_render_core 已在 sys.modules，零额外成本。
@@ -39,9 +39,17 @@ from app.widgets.card_render_core import (
     _escape_bare_hash_headers,
     _get_lexer_cached,
     _format_tool_progress_badge,
+    _think_snake_svg,
+    tool_entry_timing,
+    _tool_preview_is_placeholder,
+    TOOL_SWEEP_CYAN,
+    TOOL_SWEEP_DELAY_MS,
+    TOOL_SWEEP_MS,
+    TOOL_SWEEP_PERIOD_MS,
+    TOOL_SWEEP_VIOLET,
     get_markdown_instance,
 )
-from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap, QTextCursor, QTextOption
+from PyQt5.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPen, QPixmap, QTextCursor, QTextOption
 from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
@@ -292,9 +300,7 @@ def _get_spinner_renderer() -> Any:
             _SPINNER_RENDERER = False
         else:
             try:
-                from app.widgets.message_card import _THINK_SNAKE_SVG
-
-                r = QSvgRenderer(_THINK_SNAKE_SVG.encode("utf-8"))
+                r = QSvgRenderer(_think_snake_svg().encode("utf-8"))
                 _SPINNER_RENDERER = r if r.isValid() else False
             except Exception:
                 _SPINNER_RENDERER = False
@@ -313,12 +319,12 @@ def _get_spinner_pixmap(dpr: float) -> Optional[QPixmap]:
         sz = renderer.defaultSize()
         w = int(sz.width()) if sz.width() > 0 else 18
         h = int(sz.height()) if sz.height() > 0 else 18
-        pm = QPixmap(int(w * dpr), int(h * dpr))
+        pm = QPixmap(round(w * dpr), round(h * dpr))
         pm.setDevicePixelRatio(dpr)
         pm.fill(Qt.transparent)
         painter = QPainter(pm)
         painter.setRenderHint(QPainter.Antialiasing)
-        renderer.render(painter)
+        renderer.render(painter, QRectF(0, 0, w, h))
         painter.end()
     except Exception:
         return None
@@ -329,12 +335,13 @@ def _get_spinner_pixmap(dpr: float) -> Optional[QPixmap]:
 
 
 class _ThinkingSpinner(QWidget):
-    """思考流式 spinner：金色 snake 圆环旋转（复刻 WebEngine 版 _THINK_SNAKE_SVG 观感）。"""
+    """原生思考预览的圆环。"""
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._angle = 0
-        self.setFixedSize(18, 18)
+        renderer = _get_spinner_renderer()
+        self.setFixedSize(renderer.defaultSize() if renderer else QSize(18, 18))
         self._timer = QTimer(self)
         self._timer.setInterval(40)
         self._timer.timeout.connect(self._tick)
@@ -349,7 +356,7 @@ class _ThinkingSpinner(QWidget):
         super().hideEvent(event)
 
     def _tick(self) -> None:
-        self._angle = (self._angle + 12) % 360
+        self._angle = 360 * ((time.monotonic() * 1000) % 1500) / 1500
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -362,8 +369,9 @@ class _ThinkingSpinner(QWidget):
                 if pm is not None:
                     p.translate(self.width() / 2, self.height() / 2)
                     p.rotate(self._angle)
-                    p.translate(-self.width() / 2, -self.height() / 2)
-                    p.drawPixmap(0, 0, pm)
+                    p.setRenderHint(QPainter.SmoothPixmapTransform)
+                    dpr = pm.devicePixelRatioF()
+                    p.drawPixmap(QPointF(-pm.width() / (2 * dpr), -pm.height() / (2 * dpr)), pm)
                     drawn = True
             except Exception:
                 drawn = False
@@ -371,7 +379,7 @@ class _ThinkingSpinner(QWidget):
             # 兜底：无 SVG / 渲染失败时画简单圆弧
             rect = QRectF(3, 3, self.width() - 6, self.height() - 6)
             p.setPen(QPen(QColor(255, 200, 50), 2.5, Qt.SolidLine, Qt.RoundCap))
-            p.drawArc(rect, self._angle * 16, 100 * 16)
+            p.drawArc(rect, -round(self._angle * 16), 100 * 16)
         p.end()
 
 
@@ -1950,6 +1958,120 @@ def _format_args_preview_safe(args_raw: str, max_len: int = 80) -> str:
         return ""
 
 
+class _ToolSweepLabel(QLabel):
+    """扫光仅改变预览字形，用一次性定时器跳过两轮之间的静止期。"""
+
+    def __init__(self, parent, *, sweep=True, after=None):
+        super().__init__(parent)
+        self._active = False
+        self._sweep_enabled = sweep
+        self._after = after
+        if after is not None:
+            after._entry.finished.connect(lambda: self.set_active(self._active))
+        self._entered = False
+        self._entry = QVariantAnimation(self)
+        self._entry.setStartValue(0.0)
+        self._entry.setEndValue(1.0)
+        self._entry.valueChanged.connect(lambda _: self.update())
+        self._sweep = QVariantAnimation(self)
+        self._sweep.setDuration(TOOL_SWEEP_MS)
+        self._sweep.setStartValue(0.0)
+        self._sweep.setEndValue(1.0)
+        self._sweep.valueChanged.connect(lambda _phase: self.update())
+        self._pause = QTimer(self)
+        self._pause.setSingleShot(True)
+        self._pause.timeout.connect(self._start_sweep)
+        self._sweep.finished.connect(self._after_sweep)
+
+    def _start_sweep(self):
+        if self._active and self.isVisible() and Animations.motion_enabled():
+            self._sweep.start()
+
+    def _after_sweep(self):
+        self.update()
+        self._pause.start(TOOL_SWEEP_PERIOD_MS - TOOL_SWEEP_MS)
+
+    def _waiting_for_predecessor(self):
+        return self._after is not None and (not self._after._entered or self._after._entry.state())
+
+    def set_active(self, active):
+        self._active = active
+        if active and self.isVisible() and Animations.motion_enabled():
+            if self._waiting_for_predecessor():
+                self.update()
+                return
+            if not self._entered and self.text():
+                self._entered = True
+                self._steps, duration = tool_entry_timing(self.text())
+                self._entry.setDuration(duration)
+                self._entry.start()
+            if self._sweep_enabled and not self._sweep.state() and not self._pause.isActive():
+                self._pause.start(TOOL_SWEEP_DELAY_MS)
+        else:
+            self._entry.stop()
+            self._pause.stop()
+            self._sweep.stop()
+            self.update()
+
+    def restart_entry(self):
+        self._entry.stop()
+        self._entered = False
+        self.set_active(self._active)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.set_active(self._active)
+
+    def hideEvent(self, event):
+        self._entry.stop()
+        self._pause.stop()
+        self._sweep.stop()
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        # 富文本（含点击链接）交给 QLabel 原生绘制：自绘路径会用 self.text()
+        # 当纯文本 drawText，把 <a href="preview"> 源码画到脸上。
+        if self.textFormat() == Qt.RichText:
+            super().paintEvent(event)
+            return
+        if self._active and self._waiting_for_predecessor() and Animations.motion_enabled():
+            return
+        if not self._entry.state() and not self._pause.isActive() and not self._sweep.state():
+            super().paintEvent(event)
+            return
+        rect = self.contentsRect()
+        width = min(rect.width(), self.fontMetrics().horizontalAdvance(self.text()))
+        if width <= 0:
+            return
+        base = self.palette().color(self.foregroundRole())
+        if self._sweep_enabled:
+            base.setAlphaF(base.alphaF() * 0.65)
+        painter = QPainter(self)
+        if self._entry.state():
+            visible = int(self._entry.currentValue() * self._steps) / self._steps
+            painter.setClipRect(rect.left(), rect.top(), round(width * visible), rect.height())
+        painter.setPen(base)
+        if self._sweep.state():
+            left = rect.left() + width * (-0.5 + 1.75 * self._sweep.currentValue())
+            gradient = QLinearGradient(left, 0, left + width / 2, 0)
+            ink = QColor(Colors.TEXT_PRIMARY)
+            if not ink.isValid():
+                ink = self.palette().color(self.foregroundRole())
+
+            def tint(accent, weight):
+                rgb = QColor(accent).getRgbF()[:3]
+                return QColor.fromRgbF(*(a * weight + b * (1 - weight) for a, b in zip(rgb, ink.getRgbF()[:3])))
+
+            violet = tint(TOOL_SWEEP_VIOLET, 0.72)
+            cyan = tint(TOOL_SWEEP_CYAN, 0.72)
+            core = tint(TOOL_SWEEP_CYAN, 0.14)
+            for stop, color in ((0, base), (0.22, violet), (0.48, cyan), (0.60, core), (0.68, cyan), (0.85, base)):
+                gradient.setColorAt(stop, color)
+            gradient.setColorAt(1, base)
+            painter.setPen(QPen(QBrush(gradient), 1))
+        painter.drawText(rect, int(self.alignment()) | int(Qt.TextSingleLine), self.text())
+
+
 class ToolProgressRow(QFrame):
     """与网页共用工具名称、文件预览和进度徽标，参数流期间原位更新。"""
 
@@ -1960,19 +2082,26 @@ class ToolProgressRow(QFrame):
         layout.setSpacing(6)
         self._icon = QLabel(self)
         self._icon.setFixedSize(18, 18)
-        self._name = QLabel(self)
+        self._name = _ToolSweepLabel(self, sweep=False)
         self._name.setTextFormat(Qt.PlainText)
-        self._preview = QLabel(self)
+        self._preview = _ToolSweepLabel(self, after=self._name)
         self._preview.setTextFormat(Qt.PlainText)
         self._preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._count = _ToolSweepLabel(self, sweep=False, after=self._preview)
         self._badge = QLabel(self)
-        self._spinner = _ThinkingSpinner(self)
         layout.addWidget(self._icon)
         layout.addWidget(self._name)
-        layout.addWidget(self._spinner)
         layout.addWidget(self._preview, 1)
+        layout.addWidget(self._count)
         layout.addWidget(self._badge)
+        self._awaiting_args = False
         self.update_content(block)
+        self.set_active(True)
+
+    def set_active(self, active):
+        self._name.set_active(active)
+        self._preview.set_active(active)
+        self._count.set_active(active)
 
     def update_content(self, block: Dict[str, Any]) -> None:
         name = block["name"]
@@ -1990,14 +2119,22 @@ class ToolProgressRow(QFrame):
             self._preview, f"{font} color:{_qt_theme()['text_secondary']}; font-size:{scale_font_size(11)}px;"
         )
         preview = block["preview"] or "准备中..."
+        awaiting_args = _tool_preview_is_placeholder(name, preview, block["char_count"])
+        changed = preview != self._preview.text()
         self._preview.setText(preview)
+        if self._awaiting_args and not awaiting_args and changed:
+            self._preview.restart_entry()
+            self._count.restart_entry()
+        self._awaiting_args = awaiting_args
         self._preview.setToolTip(f"<qt>{_html_mod.escape(preview)}</qt>")
-        badge = "" if block["completed"] else _format_tool_progress_badge(
-            block["char_count"], block["add_lines"], block["del_lines"]
-        )
+        count = block["char_count"] if not block["completed"] and not (block["add_lines"] or block["del_lines"]) else 0
+        set_style_sheet_if_changed(self._count, f"{font} color:{Colors.TEXT_PRIMARY}; font-size:{scale_font_size(10)}px;")
+        self._count.setText(f"({count}字符)" if count else "")
+        self._count.setVisible(bool(count))
+        badge = "" if block["completed"] else _format_tool_progress_badge(0, block["add_lines"], block["del_lines"])
         self._badge.setText(badge)
         self._badge.setVisible(bool(badge))
-        self._spinner.setVisible(not block["completed"])
+
 
 
 class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
@@ -2039,13 +2176,13 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
             f" font-size:{_CODE_FONT_SIZE}px; font-weight:600; background:transparent;"
         )
         # 参数单行预览（对齐 WebEngine 版 _format_args_preview：k=v; k2=v2 截断）
-        self._preview_label = QLabel(header)
+        self._preview_label = _ToolSweepLabel(header)
         self._preview_label.setTextFormat(Qt.PlainText)
         self._preview_label.setStyleSheet(
             f"{get_font_family_css()} color:{Colors.ASSISTANT_CARD_MUTED};"
             f" font-size:{scale_font_size(11)}px; background:transparent;"
         )
-        self._status_label = QLabel("", header)
+        self._status_label = QLabel(header)
         self._status_label.setStyleSheet(f"font-size:{scale_font_size(11)}px; background:transparent;")
         # 差异统计胶囊（+N/-N，对齐 WebEngine 版 tool-diff-stats）
         self._diff_stats_label = QLabel("", header)
@@ -2055,6 +2192,7 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
         )
         self._name_label.setTextFormat(Qt.PlainText)
         self._name_label.linkActivated.connect(self._open_preview)
+        self._preview_label.linkActivated.connect(self._open_preview)
         self._chevron = QLabel(self.CHEVRON_RIGHT, header)
         self._chevron.setStyleSheet(
             f"color:{Colors.ASSISTANT_CARD_MUTED}; font-size:{scale_font_size(12)}px; background:transparent;"
@@ -2143,28 +2281,52 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
     def _apply_title(self, block: Dict[str, Any]) -> None:
         """标题位：有 description 就显它（不截断，宁可右侧路径让位），右侧继续显文件路径；
         无 description 维持「工具名 + 参数预览」。对齐 WebEngine 版 render_tool_block。
+
+        插件声明 metadata["preview_target"] 时点击标记打在右侧**预览文字**上：
+        标题说的是「做了什么」，预览才是目标对象本身（URL / 文件 / 任务号）。
         """
         from app.tools.registry import ToolRegistry
 
         name = block.get("name") or ""
-        target = ToolRegistry.get_instance().preview_target(name, _tool_args_from_block(block), block.get("result"))
+        target = (
+            ToolRegistry.get_instance().preview_target(
+                name, _tool_args_from_block(block), block.get("result")
+            )
+            or ""
+        )
         self._preview_target = target
         title = _tool_desc_from_block(block) or block.get("cn_name") or name or "工具调用"
-        self._name_label.setTextFormat(Qt.RichText if target else Qt.PlainText)
-        self._name_label.setText(f'<a href="preview">{_html_mod.escape(title)}</a>' if target else title)
+        self._name_label.setTextFormat(Qt.PlainText)
+        self._name_label.setText(title)
         desc = _tool_desc_from_block(block)
         if desc:
             # 不截断：宁可右侧路径被挤掉，也要把左侧意图说明完整摆出来
             self._preview_label.setVisible(True)
-            self._preview_label.setText(_tool_path_from_block(block))
+            self._set_preview(_tool_path_from_block(block), target)
             return
         self._preview_label.setVisible(True)
         from app.widgets.render_helpers import _format_natural_preview
 
-        name = block.get("name") or ""
         natural = _format_natural_preview(name, _tool_args_from_block(block))
         preview = natural.removeprefix(title).lstrip() if natural else ""
-        self._preview_label.setText(preview or _format_args_preview_safe(block.get("args_raw") or ""))
+        self._set_preview(
+            preview or _format_args_preview_safe(block.get("args_raw") or ""), target
+        )
+
+    def _set_preview(self, text: str, target: str = "") -> None:
+        """右侧预览文字：插件给了点击目标就整段包成链接（点击 → open_preview）。
+        无目标时退回纯文本交互态，与改动前完全一致。
+        """
+        if target and text.strip():
+            self._preview_label.setTextFormat(Qt.RichText)
+            self._preview_label.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
+            self._preview_label.setText(
+                f'<a href="preview" style="color:{Colors.ASSISTANT_CARD_MUTED};'
+                f'text-decoration:none;">{_html_mod.escape(text)}</a>'
+            )
+            return
+        self._preview_label.setTextFormat(Qt.PlainText)
+        self._preview_label.setText(text)
 
     def _open_preview(self, _link):
         from app.tools.registry import ToolRegistry
@@ -2241,8 +2403,9 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
 
     def _apply_status(self) -> None:
         b = self._block
+        self._preview_label.set_active(not b.get("closed"))
         if not b.get("closed"):
-            self._status_label.setText("<span style='color:#f59e0b;font-weight:600;'>⟳ 运行中</span>")
+            self._status_label.setText("<span style='color:#f59e0b;font-weight:600;'>运行中</span>")
             if not self._expanded:
                 self.toggle()
         elif b.get("success"):
@@ -2264,8 +2427,9 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
         if prev == state:
             return
         self._stream_state = state
+        self._preview_label.set_active(active and not b.get("closed"))
         if active and not b.get("closed"):
-            self._status_label.setText("<span style='color:#f59e0b;font-weight:600;'>⟳ 运行中</span>")
+            self._status_label.setText("<span style='color:#f59e0b;font-weight:600;'>运行中</span>")
             if not self._expanded:
                 self.toggle()
         else:
@@ -2360,6 +2524,7 @@ def reconcile_widgets(
     items: List[Tuple[str, Dict[str, Any]]],
     builder,
     streaming: bool,
+    waiting_for_tools: bool = False,
 ) -> Tuple[List[QWidget], List[Tuple[str, str]]]:
     """差量对齐（slot 双轨版）。返回新的 (widgets, keys)。
 
@@ -2391,14 +2556,24 @@ def reconcile_widgets(
             # 占流式 CPU 大头，2026-11-19 #9 cProfile 实证）。
             keys[common] = (new_slot, new_fp)
         common += 1
+    progress = {}
+    surviving = {slot for slot, _, b in new_pairs[common:] if b["type"] == "tool_streaming"}
     while len(widgets) > common:
+        slot = keys[len(widgets) - 1][0]
         w = widgets.pop()
         layout.removeWidget(w)
-        w.hide()
-        w.deleteLater()
+        if isinstance(w, ToolProgressRow) and slot in surviving:
+            progress[slot] = w
+        else:
+            w.hide()
+            w.deleteLater()
     del keys[common:]
     for slot, fp, b in new_pairs[common:]:
-        w = builder(b)
+        w = progress.pop(slot, None)
+        if w is None:
+            w = builder(b)
+        else:
+            w.update_content(b)
         # 布局末尾可能已有弹性空白。正文插在它前面，避免卡片顶部多出留白。
         layout.insertWidget(len(widgets), w)
         widgets.append(w)
@@ -2409,6 +2584,8 @@ def reconcile_widgets(
         w = widgets[i]
         if isinstance(w, ThinkCard):
             w.apply_streaming(streaming and not b.get("completed", True))
+        elif isinstance(w, ToolProgressRow):
+            w.set_active(streaming or waiting_for_tools)
         elif streaming and isinstance(w, ToolCardWidget):
             w.apply_streaming(not b.get("closed", True))
     return widgets, keys
@@ -2497,7 +2674,9 @@ class ToolSectionWidget(QWidget):
         root.addWidget(self._content_wrap)
         self.hide()
 
-    def reconcile(self, items: List[Tuple[str, Dict[str, Any]]], streaming: bool) -> None:
+    def reconcile(
+        self, items: List[Tuple[str, Dict[str, Any]]], streaming: bool, waiting_for_tools: bool = False
+    ) -> None:
         # [T3-A] 空态短路：纯正文流（无 think/tool）每帧 items 与 widgets 双空，
         # 全流程（对齐+计数+可见性）恒等价于空操作，直接跳过——每帧 reconcile
         # 调用 2 次→1 次（触发次数减半口径）。有块后删除到全空不命中本守卫
@@ -2506,7 +2685,7 @@ class ToolSectionWidget(QWidget):
             return
         self._streaming = streaming
         self._widgets, self._keys = reconcile_widgets(
-            self._cards_layout, self._widgets, self._keys, items, self._build, streaming
+            self._cards_layout, self._widgets, self._keys, items, self._build, streaming, waiting_for_tools
         )
         # 分项计数（对齐 WebEngine 版 .ts-count）：思考 / 操作 / 失败操作
         think_n = sum(1 for _, b in items if b.get("type") == "think")
@@ -2676,7 +2855,7 @@ class CompactActivityGroup(QWidget):
             self._make_panel()
         self._widgets, self._keys = reconcile_widgets(
             self._cards, self._widgets, self._keys, _slot_items(b["members"]),
-            MarkdownBlockViewer._build_block_widget, b["streaming"],
+            MarkdownBlockViewer._build_block_widget, b["streaming"], b.get("waiting_for_tools", False),
         )
         limit = _DOCK_LOG_MAX if b["streaming"] else _QWIDGETSIZE_MAX
         if animate and Animations.motion_enabled():
@@ -2763,6 +2942,7 @@ class MarkdownBlockViewer(QWidget):
         self.setSizePolicy(policy)
         self._md = ""
         self._streaming = True
+        self._waiting_for_tools = False
         # [P0] 顶层段解析缓存：(prev_md, top_segs)，_reconcile 增量复用用
         self._parse_cache = (None, None)
         # ── [X1] 四级渲染派发状态：立即 / 100ms 合并 / 自适应 150-300-500 / 非流式 40ms ──
@@ -2842,6 +3022,7 @@ class MarkdownBlockViewer(QWidget):
         渲染（_reconcile 直接重建块），无 JS 投递可择机，错峰无意义，故忽略。
         """
         self._streaming = False
+        self._waiting_for_tools = keep_dock
         if not keep_dock and self._dock_active:
             self._sync_streaming_dock(False)
         # [X1] 收尾后挂起拍不得再触发（终态由本次 force reconcile 落定）
@@ -2891,10 +3072,6 @@ class MarkdownBlockViewer(QWidget):
         """
         return _NullPage()
 
-    def _install_dialog_filter(self) -> None:
-        """no-op：对话框 HWND 穿透防护是 WebEngine 原生子窗口专属问题，
-        Qt 控件无原生 HWND，无需隐藏/恢复逻辑（ui_helpers 等外部调用点兼容）。"""
-
     def _refresh_viewer_font(self) -> None:
         """no-op：Qt 控件字体由 QSS 统一管理（refresh_theme 时自动生效）。"""
 
@@ -2922,6 +3099,8 @@ class MarkdownBlockViewer(QWidget):
         正文按自然高度在下方生长，全卡只有外层聊天列表一个滚动条。
         """
         # 仅简洁模式启用坞态；欢迎卡片（light 骨架语义）不进坞态
+        if not active:
+            self._waiting_for_tools = False
         on = bool(active) and bool(self._tool_compact_mode) and not self._light
         if on == bool(self._dock_active):
             return
@@ -3085,7 +3264,8 @@ class MarkdownBlockViewer(QWidget):
             if isinstance(source, list):
                 items = self._planned_items(source)
                 self._widgets, self._keys = reconcile_widgets(
-                    self._body_lay, self._widgets, self._keys, items, self._build_block_widget, self._streaming
+                    self._body_lay, self._widgets, self._keys, items, self._build_block_widget,
+                    self._streaming, self._waiting_for_tools,
                 )
                 return
         md = self._md
@@ -3121,7 +3301,8 @@ class MarkdownBlockViewer(QWidget):
         if mode is not None and mode.grouped:
             items = self._grouped_items(blocks)
             self._widgets, self._keys = reconcile_widgets(
-                self._body_lay, self._widgets, self._keys, items, self._build_block_widget, self._streaming
+                self._body_lay, self._widgets, self._keys, items, self._build_block_widget,
+                self._streaming, self._waiting_for_tools,
             )
             return
 
@@ -3138,7 +3319,8 @@ class MarkdownBlockViewer(QWidget):
 
         self._widgets, self._keys = reconcile_widgets(
 
-            self._body_lay, self._widgets, self._keys, body_items, self._build_block_widget, self._streaming
+            self._body_lay, self._widgets, self._keys, body_items, self._build_block_widget,
+            self._streaming, self._waiting_for_tools,
 
         )
 
@@ -3148,7 +3330,7 @@ class MarkdownBlockViewer(QWidget):
             if self._dock_active is not None:
                 self._tool_section.set_dock_active(self._dock_active)
         if self._tool_section is not None:
-            self._tool_section.reconcile(side_items, self._streaming)
+            self._tool_section.reconcile(side_items, self._streaming, self._waiting_for_tools)
 
 
     def _planned_items(self, source):
@@ -3196,9 +3378,12 @@ class MarkdownBlockViewer(QWidget):
                 for slot, block in _slot_items(result)]
 
     def _activity_group(self, members, label, suffix, opened):
-        return {"type": "group", "members": members, "streaming": self._streaming,
-                "label": label, "suffix": suffix, "opened": opened,
-                "_fp": (opened, self._streaming, label, suffix, tuple(_block_key(b) for b in members))}
+        fingerprint = tuple(_block_key(b) for b in members)
+        return {
+            "type": "group", "members": members, "streaming": self._streaming,
+            "label": label, "suffix": suffix, "opened": opened, "waiting_for_tools": self._waiting_for_tools,
+            "_fp": (opened, self._streaming, self._waiting_for_tools, label, suffix, fingerprint),
+        }
 
     def _grouped_items(self, blocks):
         from app.plugins.contracts.message_layout import describe_group

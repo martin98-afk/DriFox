@@ -971,7 +971,35 @@ class PluginSettingsPage(QWidget):
 
     @staticmethod
     def _signature(entries: List[PluginEntry]) -> tuple:
-        return tuple((e.info.name, e.enabled, e.state, len(e.components), e.uses_model) for e in entries)
+        """清单骨架 + 设置内容指纹
+
+        只比 (name, enabled, state, 组件数) 会漏掉热重载最常改的东西：
+        manifest 版本/描述/能力、config_schema 字段、自定义设置卡实现。
+        这些不变时非 force reload 会把「插件设置没刷新」误判成「无变化」。
+        """
+        registry = PluginConfigRegistry.get_instance()
+        signature = []
+        for e in entries:
+            manifest = e.info.manifest or {}
+            signature.append(
+                (
+                    e.info.name,
+                    e.enabled,
+                    e.state,
+                    tuple(e.components),
+                    e.uses_model,
+                    str(manifest.get("version") or ""),
+                    str(manifest.get("description") or ""),
+                    tuple(sorted(str(c) for c in (manifest.get("capabilities") or []))),
+                    registry.get(e.info.name),
+                    # 类对象按身份比较：热重载换了新类 → 不等 → 强制重建
+                    tuple(
+                        (getattr(card, "card_id", ""), getattr(card, "widget_class", None))
+                        for card in e.custom_cards
+                    ),
+                )
+            )
+        return tuple(signature)
 
     def _collect_entries(self) -> List[PluginEntry]:
         try:

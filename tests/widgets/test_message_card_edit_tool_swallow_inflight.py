@@ -35,14 +35,6 @@ QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 # 无 QApplication 时创建会拿到无效 C++ 对象，后续构造 QWidget 直接 RuntimeError）
 _APP = QApplication.instance() or QApplication(sys.argv)
 
-try:
-    from PyQt5.QtWebEngineWidgets import (  # noqa: F401
-        QWebEnginePage,
-        QWebEngineSettings,
-        QWebEngineView,
-    )
-except Exception:
-    pass
 
 from app.widgets import message_card as mc  # noqa: E402
 from app.widgets.message_card import CodeWebViewer, MessageCard  # noqa: E402

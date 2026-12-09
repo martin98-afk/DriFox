@@ -303,6 +303,12 @@ CATALOG: Dict[str, CapabilitySpec] = {
         # ── 插件管理 ──
         _spec("plugin.read", _L, "已安装插件列表/元数据", _UI),
         _spec(
+            "plugin.entries",
+            _L,
+            "侧栏插件条目快照（已分组常驻/插件扩展弹窗）+ 激活 + 方位迁移 + 固定标记读写",
+            _UI,
+        ),
+        _spec(
             "plugin.config.read",
             _L,
             "读本插件自己的配置项（manifest config_schema 声明值；不传 key 返回全部）",
@@ -315,6 +321,12 @@ CATALOG: Dict[str, CapabilitySpec] = {
             _UI,
         ),
         _spec("plugin.control", _H, "重载/启停其他插件", _UI),
+        _spec(
+            "plugin.enable",
+            _H,
+            "启用/禁用其他插件（写配置 + 主线程全组件补载 + plugin_changed；拒绝对自身禁用）",
+            _UI,
+        ),
         _spec(
             "plugin.reload_components",
             _H,

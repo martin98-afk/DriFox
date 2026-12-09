@@ -128,7 +128,7 @@ def classify(rows: list[dict], self_pid: int, assume_user_pids: set[int] | None 
         # shell 包装行（/bin/sh -c "..."）与它的 python 子进程会重复计数，只认子进程
         if cmd.startswith("/bin/sh -c") or cmd.startswith("sh -c"):
             continue
-        if "QtWebEngineProcess" in cmd:
+        if "drifox-servo-host" in cmd:
             renderers += 1
             continue
         if "/Applications/Drifox.app/" in cmd:
@@ -257,7 +257,7 @@ def _print_human(d: dict) -> None:
     print(f"load_avg: {d['load_avg']}  (核数 {d['cpu_cores']}) → 判定 {d['level']}")
     print(f"main_py_instances: {d['main_py_instances']} → 判定 {d['level']}")
     print(f"cpu_idle_pct: {d['cpu_idle_pct'] if d['cpu_idle_pct'] is not None else 'n/a'}")
-    print(f"QtWebEngineProcess: {d['renderers']} 个")
+    print(f"drifox-servo-host: {d['renderers']} 个")
     if d["test_instances"]:
         print("疑似可清理的测量实例（仅列出，不 kill）：")
         for r in d["test_instances"]:
