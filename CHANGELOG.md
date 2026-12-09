@@ -1,10 +1,39 @@
-## [v0.8.0-beta] - 2026-12-09
+## [v0.8.0-beta] - 2026-12-09 (重新发布 #1)
 
 - 聊天、图表和插件网页使用 Servo 0.8。长消息按正文高度布局，按可视区域绘制，流式输出时随窗口宽度调整。
 - 工作台浏览器对 B 站视频页调用系统视频控件。Windows 使用 WebView2，macOS 使用 WKWebView，Linux 使用 WebKitGTK 4.1，需要 X11 或 XWayland 和系统媒体解码器。
 - 插件生成的本地 HTML 支持 Qt WebChannel。文件设计器可在文档中拾取元素和添加标注。
 - Mermaid 在首次绘图时检测原生 JavaScript API，具备这些能力的引擎跳过 Chromium 83 的兼容脚本。
 - 欢迎页的历史、面板和会话信息图标使用当前主题配色。帧数据从管道进入 Qt 图像时减少一次整帧复制。
+
+自 v0.8.0-beta 首发以来的变更 | 提交数：26 · 文件变更：262 · +11616/-8198 | 贡献者：dingma, martin98-afk
+
+### ✨ 新功能 (New Features)
+- **工作台浏览器起始页** (`plugins/browser/ui/start_page.py` · `plugins/browser/ui/browser_window.py`): 新增搜索框、常用站点与最近访问三块。Servo 宿主对非 remote 视图只放行「文档自身 URL」的导航，页内 `<a href>`、`location.assign`、`element.click` 触发的跨页跳转一律被拒，因此所有跳转经 WebChannel 回调 Python 由卡片 `setUrl` 完成；数据用 `runJavaScript` 注入而非重建文档，避免清空用户已输入的搜索词。
+- **macOS 原生文本编辑键** (`app/utils/mac_text_keys.py`): 应用级事件过滤器补齐 NSTextView 语义：⌘⌫ 删到视觉行首、⌘⌦ 删到行尾、⌃K 删到行尾、⌥⌦ 删下个词。有选区时任何删除键只删选区；行边界按 layout fragment 的视觉行而非段落。覆盖 qfluentwidgets 与插件内的 QLineEdit/QTextEdit/QPlainTextEdit 子类，其余按键与平台不拦截。
+- **散点图渲染** (`app/resources/web/scatter.html` · `app/widgets/scatter_plot.py`): 新增 scatter 图表通道，接入 fence 扩展与高度上限约束，补 `test_scatter_draft`、`test_webview_height_cap` 回归。
+- **Servo 触控板手势** (`app/widgets/servo_view.py`): macOS 捏合走 `ZoomNativeGesture`（有 `controlWheel` 接收方则转发，否则直接 `setPageZoom`），并拦截 TouchPad 类型的 QTouchEvent，避免原生捏合与原始触控坐标叠加成双倍缩放。
+
+### 🐛 问题修复 (Bug Fixes)
+- **Servo 长卡片不可见区域卡死** (`app/widgets/servo_view.py`): 原实现等 Qt `paintEvent` 才发 `presented` 释放共享缓冲，父控件裁剪会挡住不可见区域的更新，进而卡住整个 Servo 页面。改为像素复制完成即 `_send("presented")`，并移除 `_frame_pending` 状态。
+- **macOS 原生视频子窗口拦截弹层点击** (`plugins/browser/ui/native_player.py`): Cocoa 的窗口遮罩不能阻止 WKWebView 接收被遮住区域的点击。弹层与视频重叠期间收起子窗口，关闭后恢复同一播放页面；错误态下保持子窗口可见。
+- **等待工具时进度动画停摆** (`app/widgets/markdown_block_viewer.py` · `app/widgets/message_card.py`): `reconcile` 新增 `waiting_for_tools`，正文流式结束但工具尚未归位时进度行保持 active，不再提前收起动画。
+- **子代理失败终态补投打断用户** (`plugins/system-subagent/manager.py`): 引擎空闲时不再为 `error`/`cancelled`/`stalled`/`interrupted` 开新轮，只标记已读；接管历史时按会话最后活动时间判断，用户已继续对话的任务不补发。同时迁移收件箱 schema 补 `created_at`。
+- **系统清理卡片窄宽度挤压** (`plugins/system-cleaner/ui/cards.py` · `plugins/system-cleaner/ui/cleaner.py`): 内存列与状态区改 QGridLayout + `_ElidedLabel`，300px 停靠宽度下按钮不再被推出右缘；状态文字在 <270px 时让位（spinner 与行内「扫描中…」仍在）。
+- **工具块点击目标错位** (`app/widgets/render_helpers.py`): 插件声明的 `preview_target` 从标题移到右侧预览文字。标题讲「做了什么」，预览才是操作对象的实体。
+- **打包浏览器校验的 darwin 回调** (`tools/check_packaged_webview.py`): darwin 在首次导航回调前提交 JS，验证桥接层保留首次求值的回调；其他平台仍延迟 300ms。
+- **发布流水线 checksum 与 tag 解析** (`.github/workflows/release.yml`): SHA256SUMS 用 `utf8NoBOM` + 显式换行写入（Linux 侧 `sha256sum -c` 不再因 CRLF/BOM 失败），正文提取改用 `RELEASE_TAG`，`workflow_dispatch` 手动触发时能取到入参 tag。
+
+### 🎨 样式改进 (Style)
+- **工具块扫光动画** (`app/widgets/card_viewers.py` · `app/widgets/card_render_core.py`): pulse 改为 sweep 扫光，新增入场效果与计数时间线：计数首次出现才定起点，节点重建或新数字到达沿用同一时钟；`_SKELETON_CACHE_VERSION` 150。
+
+### ♻️ 代码重构 (Refactoring)
+- **ServoProcess 生命周期** (`app/widgets/servo_view.py` · `app/main_widget.py` · `app/widgets/card_render_core.py`): WeakSet 改普通 set 管理实例，应用退出时显式清理存活宿主，补配额与回收测试。
+- **工具渲染与动画逻辑** (`app/widgets/card_viewers.py` · `app/widgets/render_helpers.py`): 折叠块懒注入、计数分项与动画时钟统一，散点与工具条共用同一套渲染路径。
+- **探针清理** (`tools/` · `tmp/`): 删除已废弃的 webengine/webmatrix 内存探针与 tmp probe 脚本，保留 `diag_servo_memory`/`mem_snapshot`。
+
+### 📚 文档 (Documentation)
+- **Servo 可视化能力参考** (`plugins/system-skills/skills/visualization/references/servo-visual-capabilities.md`): 新增 162 行，说明 Servo 下 canvas/SVG/WebGL 的可用边界与降级路径，SKILL.md 与 `html-widget.md`/`svg-guide.md`/`templates.md` 同步挂载。
 
 ## [v0.7.11] - 2026-12-08 (重新发布 #4)
 自 v0.7.10 以来的变更 | 提交数：13 · 文件变更：59 · +3946/-657 | 贡献者：dingma, martin98-afk
