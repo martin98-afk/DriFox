@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import struct
 import sys
-from weakref import WeakSet
 
 from PyQt5 import sip
 from PyQt5.QtCore import (
@@ -103,10 +102,11 @@ def _profile_root() -> Path:
 class _ServoProcess(QProcess):
     """持有单个视图的临时文件，允许视图先于子进程销毁。"""
 
-    instances = WeakSet()
+    instances = set()
 
     def __init__(self, profile):
-        super().__init__(QCoreApplication.instance())
+        app = QCoreApplication.instance()
+        super().__init__(app)
         self.profile = profile
         self.retiring = False
         self.timeout = QTimer(self)
@@ -115,6 +115,18 @@ class _ServoProcess(QProcess):
         self.finished.connect(self._retire_if_stopped)
         self.errorOccurred.connect(self._retire_if_stopped)
         self.instances.add(self)
+        app.aboutToQuit.connect(self.finish_at_exit)
+        app.destroyed.connect(self.finish_at_exit)
+
+    @pyqtSlot()
+    def finish_at_exit(self):
+        # Qt 即将销毁应用的子对象，不能再依赖 finished 或超时回调收尾。
+        self.blockSignals(True)
+        self.retiring = True
+        if self.state() != QProcess.NotRunning:
+            self.kill()
+            self.waitForFinished(1000)
+        self._retire_if_stopped()
 
     @pyqtSlot()
     def close_view(self):
@@ -145,12 +157,7 @@ def _finish_servo_processes():
     for process in list(_ServoProcess.instances):
         if sip.isdeleted(process):
             continue
-        process.blockSignals(True)
-        process.close_view()
-        if process.state() != QProcess.NotRunning:
-            process.kill()
-            process.waitForFinished(1000)
-        process._retire_if_stopped()
+        process.finish_at_exit()
 
 
 class ServoView(QWidget):

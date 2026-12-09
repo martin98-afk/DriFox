@@ -280,6 +280,8 @@ registry.register_card_inline_panel("my-plugin", "my-report", ReportPanel, title
 
 聊天正文、工具参数与差异预览、图表查看卡片及其弹窗使用 DriFox 的 Rust 宿主嵌入 Servo 0.8。源码开发时，在项目根目录运行 `cargo build --locked --release --manifest-path native/servo-host/Cargo.toml`。需要 Rust、C/C++ 工具链、CMake、Ninja 和 Python。使用自定义 Cargo 输出目录时，`DRIFOX_SERVO_HOST` 可指定可执行文件的绝对路径。PyInstaller 发行配置在打包时构建对应平台的宿主并收集到 `native/bin`。Windows 优先使用驱动提供的 WGL/DX 互操作，缺少扩展时通过已有的 ANGLE 库和系统 WARP 渲染。设置 `DRIFOX_SERVO_GRAPHICS=warp` 可以验证软件渲染路径。
 
+在 macOS arm64 的 Servo 0.8 宿主上，插件可直接使用 `structuredClone`、`Object.hasOwn`、`Array.prototype.at`、`String.prototype.replaceAll` 和 `Element.prototype.replaceChildren`。实测 flex 子项的 `gap: 7px` 产生 7 CSS 像素间距，引擎可解析 `:focus-visible`。本地 `setHtml` 以临时文件导航，已验证包含 3 MiB 文本的文档可以完整读回。图表加载器按引擎实际提供的 API 选择兼容脚本。
+
 Windows 宿主使用 GUI 子系统，内置 Surfman 0.14.0 回移了上游 #427 的隐藏 WGL 初始化窗口修复。Windows 帧使用分页文件共享内存传给 Qt，宿主收到绘制回执后复用该内存。隐藏卡片暂停画面回读。整张消息的 PNG 导出分段等待 Servo 合成完毕后再截图。每个视图在系统已知文件夹 LocalAppDataLow 下创建独立的临时存储，视图销毁时回收。中文字体回退采用 DirectWrite 返回的已安装字体本地化名称。
 
 滚动和流式输出由可视区渲染配额控制。离屏卡片保留占位高度，可复用的视图进入有容量上限和空闲期限的池。销毁视图时，主线程通过管道请求其专属 Servo 宿主退出，随后继续处理界面事件。若宿主在一秒后仍未退出，仅终止该视图的进程。宿主退出后释放临时文档和存储目录。切换会话时释放旧消息引用，并保留有界的 Markdown 渲染缓存与文本 token 估算缓存，供下次打开时复用。主程序默认关闭用于诊断的进程树周期采样。

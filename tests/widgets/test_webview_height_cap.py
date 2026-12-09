@@ -102,7 +102,8 @@ def test_full_reply_scrolls_with_chat_and_hits_visible_content(qtbot):
     qtbot.waitUntil(lambda: view.height() >= 48000)
     body, client, scroll = js("[document.body.scrollHeight,document.body.clientHeight,document.body.scrollTop]")
     assert body == client and view.height() == body + 2 and scroll == 0
-    assert card.height() >= view.height()
+    # Qt 在子视图更新高度后异步重排外层布局，滚动前等待卡片同步落高。
+    qtbot.waitUntil(lambda: card.height() >= view.height())
     point = QPoint(180, 130)
 
     def pixel():

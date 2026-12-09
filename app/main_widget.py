@@ -196,6 +196,7 @@ from app.widgets.cards.floating.undo_delete_store import (
     UndoDeleteStore,
     UndoEntry,
 )
+from app.widgets.servo_view import ServoView
 from app.widgets.message_card import (
     MessageCard,
     create_welcome_card,
@@ -741,6 +742,18 @@ def resolve_busy_behavior(behavior: str, inverse: bool) -> str:
     if inverse:
         return "queue" if base == "interject" else "interject"
     return base
+
+
+def _rendered_web_pages(card) -> int:
+    """渲染配额只计正文持有的 Servo 视图。插件正文可以嵌入多个网页。"""
+    if not getattr(card, "_lazy_rendered", False):
+        return 0
+    viewer = getattr(card, "viewer", None)
+    if isinstance(viewer, ServoView):
+        return 1
+    if isinstance(viewer, QWidget) and getattr(getattr(card, "_output_mode", None), "view_factory", None):
+        return len(viewer.findChildren(ServoView))
+    return 0
 
 
 def _primary_screen_dpr() -> float:
@@ -14038,9 +14051,8 @@ class OpenAIChatToolWindow(ToolWindow):
                         # _recycle_lru_batches 恒判「未超限」→ 淘汰链一次都不跑
                         # （真机日志：渲染 26 页而计数只有 2）。可见性门控
                         # （_render_deferred）会让 ensure_rendered 空转，
-                        # 故以渲染后的 _lazy_rendered 为准。
-                        if getattr(card, "_lazy_rendered", False):
-                            rendered_delta += 1
+                        # 故按渲染后实际持有的网页数记账。
+                        rendered_delta += _rendered_web_pages(card)
             if rendered_delta > 0:
                 self._sync_global_rendered_pages(self._rendered_card_count + rendered_delta)
 
@@ -14169,7 +14181,7 @@ class OpenAIChatToolWindow(ToolWindow):
                             # _recount_rendered_cards 一致）：detach 会把池化
                             # 成功卡置 False，detach 后统计会漏减。
                             self._decr_rendered_count(
-                                sum(1 for c in batch_cards if getattr(c, "_lazy_rendered", False))
+                                sum(_rendered_web_pages(c) for c in batch_cards)
                             )
                             # [池化] 高度已记录、占位已装好，此时摘 WebView 不影响几何
                             for card in batch_cards:
@@ -14224,7 +14236,7 @@ class OpenAIChatToolWindow(ToolWindow):
                             # 成功卡置 False，detach 后统计会漏减（与
                             # _unload_batch 同款教训）。只减已渲染卡。
                             self._decr_rendered_count(
-                                sum(1 for c in batch_cards if getattr(c, "_lazy_rendered", False))
+                                sum(_rendered_web_pages(c) for c in batch_cards)
                             )
                             # [池化] 同上：几何已固定后再摘 WebView
                             for card in batch_cards:
@@ -14424,9 +14436,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # detach 后再统计，池化成功 = 计 0 = 漏减（实测 8 批 4 池化，记账 8
         # 对实况 4）→ 计数虚高 → 配额过早触发过度回收。
         rendered_in_batch = sum(
-            1
-            for c in cards
-            if getattr(c, "_lazy_rendered", False) and self._is_widget_alive(c)
+            _rendered_web_pages(c) for c in cards if self._is_widget_alive(c)
         )
         # ── 第一步：先按「viewer 仍在」的状态量出真实高度 ──
         # ⚠️ 顺序关键：摘掉 viewer 会让卡片高度立刻塌陷，必须在摘之前量完，
@@ -14800,24 +14810,15 @@ class OpenAIChatToolWindow(ToolWindow):
         self._sync_global_rendered_pages(self._rendered_card_count - n)
 
     def _recount_rendered_cards(self) -> None:
-        """按 `_batch_cards` 实况重算本窗口已渲染卡片数（计数校准）。
-
-        增量记账（渲染时 +1 / 卸载时 -1）容易被漏记的路径带偏：任何绕过记账的
-        渲染入口（如流式首卡的立即渲染、用户气泡 viewer 的补建）都会让计数偏低，
-        而偏低 = 配额判「未超限」= 淘汰链永不运行 = 内存单调增长。
-        这里以实况扫描为准做一次对齐，供加载收口 / 淘汰前校准调用。
-
-        口径与 `_unload_batch` 的递减保持一致（统计 `_batch_cards` 中
-        ``_lazy_rendered`` 为真的卡片，含 user 气泡）。
-        """
+        """按当前批次持有的网页数校准本窗口及全局配额，与卸载前递减口径一致。"""
         actual = 0
         for cards in self._batch_cards:
             if not cards:
                 continue
             for card in cards:
                 try:
-                    if getattr(card, "_lazy_rendered", False) and self._is_widget_alive(card):
-                        actual += 1
+                    if self._is_widget_alive(card):
+                        actual += _rendered_web_pages(card)
                 except RuntimeError:
                     continue
         self._sync_global_rendered_pages(actual)
@@ -14918,9 +14919,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 continue
             try:
                 rendered_n = sum(
-                    1
-                    for c in cards
-                    if getattr(c, "_lazy_rendered", False) and self._is_widget_alive(c)
+                    _rendered_web_pages(c) for c in cards if self._is_widget_alive(c)
                 )
             except (RuntimeError, TypeError):
                 rendered_n = 0
@@ -15071,6 +15070,8 @@ class OpenAIChatToolWindow(ToolWindow):
                 continue
             # 未渲染批次不占渲染配额，淘汰它们计数不回落、纯白装失真占位 ——
             # 候选阶段直接过滤，避免 LRU 空转
+            if not any(_rendered_web_pages(c) for c in cards if self._is_widget_alive(c)):
+                continue
             if not self._batch_fully_rendered(cards):
                 self._quota_waiting_for_height = True
                 continue
@@ -17130,8 +17131,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 if scrolling and self.__dict__.get("_history_drag_full") and not self.__dict__.get("_thumb_dragging"):
                     self._reuse_distant_history_page(card)
                 card.ensure_rendered()
-                if getattr(card, "_lazy_rendered", False):
-                    new_count += 1
+                new_count += _rendered_web_pages(card)
             if time.perf_counter() >= deadline:
                 break
 

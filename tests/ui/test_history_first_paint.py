@@ -467,6 +467,8 @@ def test_mixed_history_uses_native_text_and_renders_plugin_markup(ui_app, qtbot,
         assert isinstance(native, MarkdownBlockViewer)
         assert any("Native history text" in label.text() for label in native.findChildren(QLabel))
         assert isinstance(fence, CodeWebViewer)
+        mw._recount_rendered_cards()
+        assert mw._rendered_card_count == 1  # 两个原生用户气泡与一张原生回复均不占网页配额。
 
         def has_text(expected):
             result = []

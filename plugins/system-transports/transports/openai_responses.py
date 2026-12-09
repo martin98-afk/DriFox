@@ -22,6 +22,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, Iterator, List, Optional
 
+import httpx
+
 from app.plugins.contracts.stream_sink import StreamEvent, StreamInterruptedError
 from app.plugins.sdk import (
     build_openai_client,
@@ -148,6 +150,10 @@ class OpenAIResponsesTransport:
         kwargs = self.build_request_kwargs(
             llm_config, input_items, instructions, tools, auth_headers, cap_max_tokens
         )
+        # 等响应头阶段的读超时：worker 注入的 client 默认 read=600s，服务端
+        # 不回响应头时 create() 会静默卡到 600s（重试计数停在上一 attempt）。
+        # 与 worker 首字空闲阈值（180s）同源，流开始后由看门狗兜底。
+        kwargs["timeout"] = httpx.Timeout(180.0, connect=60.0)
         try:
             if request_observer is not None:
                 request_observer(kwargs)

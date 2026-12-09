@@ -67,13 +67,6 @@ pub struct Player {
     _context: WebContext,
 }
 
-fn video_page(url: &Url) -> bool {
-    matches!(
-        url.host_str(),
-        Some("bilibili.com" | "www.bilibili.com" | "m.bilibili.com")
-    ) && (url.path().starts_with("/video/") || url.path().starts_with("/bangumi/play/"))
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn player_create(
     hwnd: isize,
@@ -93,7 +86,6 @@ pub unsafe extern "C" fn player_create(
         message: _message,
         queue: Default::default(),
     };
-    let nav = events.clone();
     let title = events.clone();
     let loading = events.clone();
     let popup = events.clone();
@@ -107,14 +99,8 @@ pub unsafe extern "C" fn player_create(
             let Ok(url) = Url::parse(&address) else {
                 return false;
             };
-            if !matches!(url.scheme(), "http" | "https") {
-                return false;
-            }
-            if video_page(&url) {
-                return true;
-            }
-            nav.send(json!({"event":"navigate","url":address}));
-            false
+            // 子 frame 也会进入此回调，协议过滤之外一律放行；是否切回 Servo 由 Qt 侧决定。
+            matches!(url.scheme(), "http" | "https")
         })
         .with_new_window_req_handler(move |address, _| {
             if Url::parse(&address).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {

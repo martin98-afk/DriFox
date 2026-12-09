@@ -118,6 +118,35 @@ def test_destroying_unresponsive_host_keeps_event_loop_responsive(qapp, qtbot, e
     assert finished == [QProcess.CrashExit]
 
 
+def test_application_teardown_reaps_live_host(tmp_path):
+    import subprocess
+    from textwrap import dedent
+
+    # QApplication 销毁会结束整个 Qt 会话，用独立解释器验证宿主和临时目录都收尾。
+    script = dedent("""
+        import sys
+        from pathlib import Path
+        from PyQt5 import sip
+        from PyQt5.QtWidgets import QApplication
+        from app.widgets.servo_view import ServoView
+
+        app = QApplication([])
+        view = ServoView()
+        profile = Path(view._profile.path())
+        view._process.start(sys.executable, ["-c", "import time; time.sleep(30)"])
+        assert view._process.waitForStarted(3000)
+        sip.delete(app)
+        assert not profile.exists()
+    """)
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env={**os.environ, "DRIFOX_DATA_DIR": str(tmp_path)},
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Destroyed while process" not in result.stderr
+
+
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_batch_dispose_preserves_live_view(qtbot):
     views = [ServoView() for _ in range(3)]

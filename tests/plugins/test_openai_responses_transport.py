@@ -218,3 +218,17 @@ def test_summary_dropped_when_gateway_rejects(transport):
     assert len(calls) == 2
     assert "summary" not in calls[1]["reasoning"]
     assert calls[1]["reasoning"]["effort"] == "low"
+
+def test_create_stream_headers_timeout(transport):
+    """等响应头阶段带 180s 读超时，避免 worker 卡到 client 默认 600s"""
+    calls = []
+
+    class _FakeResponses:
+        def create(self, **kwargs):
+            calls.append(dict(kwargs))
+            return []
+
+    client = SimpleNamespace(responses=_FakeResponses())
+    transport.create_stream(_cfg(), [{"type": "message"}], client=client)
+    assert calls[0]["timeout"].read == 180.0
+    assert calls[0]["timeout"].connect == 60.0

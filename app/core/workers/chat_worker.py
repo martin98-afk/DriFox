@@ -4493,7 +4493,9 @@ class OpenAIChatWorker(QThread):
                 # - TimeoutException: 所有超时（Read/Write/Connect）
                 # - ProtocolError: 协议层错误（RemoteProtocolError, LocalProtocolError）
                 is_retryable_network = isinstance(e, (httpx.NetworkError, httpcore.NetworkError))
-                is_retryable_timeout = isinstance(e, (httpx.TimeoutException, httpcore.TimeoutException))
+                is_retryable_timeout = isinstance(
+                    e, (httpx.TimeoutException, httpcore.TimeoutException, _OE["timeout"])
+                )
                 is_retryable_protocol = isinstance(e, (httpx.ProtocolError, httpcore.ProtocolError))
                 is_rate_limit = isinstance(e, _OE["rate_limit"])
                 # 服务端过载/繁忙（如 MiniMax 的 2064、OpenAI 的 503）应重试。

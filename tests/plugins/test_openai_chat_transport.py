@@ -518,6 +518,28 @@ def test_create_stream_uses_model_level_streaming_flag(transport, monkeypatch):
     transport.create_stream({"模型名称": "gpt-4o"}, [{"role": "user", "content": "x"}], client=_Client())
     assert captured["stream"] is True
 
+def test_create_stream_headers_timeout_only_for_streaming(transport):
+    """流式请求带等响应头读超时（180s），非流式保持 client 默认 600s"""
+    captured = []
+
+    class _Completions:
+        @staticmethod
+        def create(**kwargs):
+            captured.append(kwargs)
+            return iter(())
+
+    class _Chat:
+        completions = _Completions()
+
+    class _Client:
+        chat = _Chat()
+
+    transport.create_stream({"模型名称": "gpt-4o"}, [{"role": "user", "content": "x"}], client=_Client())
+    transport.create_stream({"模型名称": "o1-preview"}, [{"role": "user", "content": "x"}], client=_Client())
+    assert captured[0]["timeout"].read == 180.0
+    assert captured[0]["timeout"].connect == 60.0
+    assert "timeout" not in captured[1]
+
 
 # ---------- 9. 非流式 ChatCompletion 归一（o1/o3 stream=False） ----------
 

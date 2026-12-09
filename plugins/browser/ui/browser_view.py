@@ -1,5 +1,6 @@
 """工作台浏览器的起始页、链接菜单和地址显示。"""
 
+import re
 import sys
 
 from PyQt5.QtCore import Qt, QTimer, QUrl, pyqtSignal
@@ -9,6 +10,7 @@ from app.plugins.sdk import WebView
 
 
 _PLAYER = {"win32": "webview2", "linux": "webkitgtk", "darwin": "wkwebview"}.get(sys.platform, "system-video")
+_VIDEO_PATH = re.compile(r"^/(?:[a-z]{2}(?:-[A-Za-z]+)?/)?(?:video/|bangumi/play/)")
 
 
 def is_video_page(url):
@@ -16,7 +18,7 @@ def is_video_page(url):
         sys.platform in {"win32", "linux", "darwin"}
         and url.scheme() in ("http", "https")
         and url.host().lower() in {"www.bilibili.com", "bilibili.com", "m.bilibili.com"}
-        and url.path().startswith(("/video/", "/bangumi/play/"))
+        and bool(_VIDEO_PATH.match(url.path()))
     )
 
 
