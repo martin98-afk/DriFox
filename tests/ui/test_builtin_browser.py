@@ -134,6 +134,7 @@ def test_history_panel_delivers_results_and_query_errors(qtbot, monkeypatch, tmp
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS WKWebView 嵌入")
 def test_video_link_keeps_workbench_non_native(ui_app, qtbot, monkeypatch):
     from PyQt5.QtCore import Qt
+    from PyQt5.QtTest import QTest
 
     registry = UIPluginRegistry.get_instance()
     if "browser" not in registry._floating_cards:
@@ -156,5 +157,16 @@ def test_video_link_keeps_workbench_non_native(ui_app, qtbot, monkeypatch):
     assert handles == [int(player._surface.winId())]
     assert not panel.testAttribute(Qt.WA_NativeWindow)
     assert not start.testAttribute(Qt.WA_NativeWindow)
+    # 经过主窗坐标命中测试，确认视频区域外的工具栏仍能接收点击。
+    window = ui_app["tm"]
+    qtbot.waitUntil(lambda: card._btn_menu.isVisible() and card._btn_menu.width() > 0)
+    qtbot.waitUntil(
+        lambda: window.childAt(card._btn_menu.mapTo(window, card._btn_menu.rect().center())) is card._btn_menu,
+        timeout=3000,
+    )
+    menu_pos = card._btn_menu.mapTo(window, card._btn_menu.rect().center())
+    with qtbot.waitSignal(card._btn_menu.clicked, timeout=1000):
+        QTest.mouseClick(window.windowHandle(), Qt.LeftButton, pos=menu_pos)
+    assert card._menu_panel.isVisible()
     card._close_tab(card._tab_bar.currentIndex())
     qtbot.waitUntil(lambda: card._current_view() is start)

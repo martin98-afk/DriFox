@@ -286,7 +286,9 @@ def test_tool_preview_sweep_survives_parameter_updates_and_execution(qtbot):
         reduced = js("matchMedia('(prefers-reduced-motion: reduce)').matches")
         js("window.toolPreview = document.querySelector('.tool-streaming-preview')")
         position = "getComputedStyle(toolPreview.firstElementChild).clipPath"
-        js("window.toolTitle = document.querySelector('.tool-progress-title')")
+        js("window.toolTitle = document.querySelector('.tool-progress-title');"
+           "window.toolCount = document.querySelector('[data-tool-count]');")
+        count_clip = "getComputedStyle(toolCount).clipPath"
         if not reduced:
             assert js("toolTitle.style.getPropertyValue('--enter-duration')") == "227ms"
             qtbot.wait(140)
@@ -294,18 +296,26 @@ def test_tool_preview_sweep_survives_parameter_updates_and_execution(qtbot):
             right = re.search(r" ([\d.]+)%", clip)
             assert right and 0 < float(right[1]) < 100, clip
             assert "100%" in js("getComputedStyle(toolPreview).clipPath")
+            assert "100%" in js(count_clip)
             qtbot.wait(160)
             assert js("getComputedStyle(toolTitle).clipPath") == "none"
             clip = js("getComputedStyle(toolPreview).clipPath")
             right = re.search(r" ([\d.]+)%", clip)
             assert right and 0 < float(right[1]) < 100, clip
+            assert "100%" in js(count_clip)
+            card.update_tool_streaming("cmd", "write", {"_args_len": 19})
+            qtbot.waitUntil(lambda: js("toolCount.textContent") == "(19字符)")
+            qtbot.waitUntil(lambda: js("getComputedStyle(toolPreview).clipPath") == "none" and
+                            js(count_clip) != "none" and "100%" not in js(count_clip))
         samples = []
         for count in range(20, 40):
             card.update_tool_streaming("cmd", "write", {"_args_len": count})
             qtbot.waitUntil(lambda: str(count) in (js("document.querySelector('.tool-streaming-badge')?.textContent") or ""))
             qtbot.wait(85)
             assert js("toolPreview === document.querySelector('.tool-streaming-preview')")
+            assert js("toolCount === document.querySelector('[data-tool-count]')")
             samples.append(js(position))
+        assert js(count_clip) == "none" and js("toolCount.textContent") == "(39字符)"
         if not reduced:
             assert len(set(samples)) >= 4, samples
         path = "src/rendering/commands/example.txt"
@@ -372,11 +382,12 @@ def test_parallel_tool_preview_survives_rebuild(qtbot):
         if js("matchMedia('(prefers-reduced-motion: reduce)').matches"):
             pytest.skip("系统设置静态文字")
         card.update_tool_streaming("left", "write", {"path": "left.txt"})
-        card.update_tool_streaming("right", "write", {"path": "right.txt"})
+        card.update_tool_streaming("right", "write", {"_path": "right.txt", "_args_len": 124})
         js("""window.rightRow = () => document.querySelector('[data-tool-call-id="right"] .tool-streaming-preview');
             window.rightClip = () => rightRow() && getComputedStyle(rightRow()).clipPath;
             window.rightVisible = () => !!rightRow() && rightClip() === 'none';""")
-        qtbot.waitUntil(lambda: bool(js("rightVisible()")))
+        js("""window.rightCount = () => document.querySelector('[data-tool-call-id="right"] [data-tool-count]');""")
+        qtbot.waitUntil(lambda: bool(js("rightVisible() && rightCount() && getComputedStyle(rightCount()).clipPath === 'none'")))
         card.finish_tool_streaming("left", "write", {"path": "left.txt"})
         card.append_tool_result("write", {"path": "left.txt"}, "完成", tool_call_id="left")
         qtbot.waitUntil(lambda: bool(js("""!!document.querySelector('[data-tool-call-id="left"] .tool-status-badge')""")))
@@ -386,6 +397,8 @@ def test_parallel_tool_preview_survives_rebuild(qtbot):
         view._perform_update_v2()
         qtbot.waitUntil(lambda: bool(js("rightRow() && priorRight !== rightRow()")))
         assert js("rightVisible()"), js("rightClip()")
+        assert js("getComputedStyle(rightCount()).clipPath") == "none"
+        assert js("rightCount().textContent") == "(124字符)"
     finally:
         card.cleanup()
 
@@ -906,7 +919,7 @@ def test_message_chart_hover_hits_painted_point_after_scrolling(qtbot, qapp):
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
-def test_edit_header_wraps_path_and_stats_together(qtbot):
+def test_edit_header_wraps_path_and_stats_together(qtbot, request):
     import json
 
     from app.widgets.card_viewers import CodeWebViewer
@@ -914,10 +927,16 @@ def test_edit_header_wraps_path_and_stats_together(qtbot):
 
     view = CodeWebViewer()
     qtbot.addWidget(view)
+    request.addfinalizer(view.cleanup)
     view.resize(920, 240)
     view.show()
     qtbot.waitUntil(lambda: view._is_js_ready, timeout=15000)
-    js = view._run_js_sync
+    def js(script):
+        results = []
+        view.runJavaScript(script, results.append)
+        qtbot.waitUntil(lambda: bool(results))
+        return results[0]
+
     path = "app/widgets/tab_manager_window.py"
     desc = "给工作台外框 layout 恢复 4px 内边距，避免浏览器内容盖住圆角"
     diff = "--- a/demo\n+++ b/demo\n@@ -1 +1,2 @@\n-old\n+new\n+new2"

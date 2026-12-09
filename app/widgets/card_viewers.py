@@ -6194,6 +6194,17 @@ class CodeWebViewer(ServoView):
                         if (!toolEntryFrame) toolEntryFrame = requestAnimationFrame(paintToolEntries);
                     }} else activeToolLabels.delete(label);
                 }}
+                function revealToolCount(count, preview, clock, now) {{
+                    if (!clock || !count?.hasAttribute('data-tool-count')) return;
+                    // 计数首次出现时才定起点；节点重建、新数字到达都沿用同一时间线。
+                    const previewEnd = clock.preview + parseFloat(preview.style.getPropertyValue('--enter-duration'));
+                    clock.countStart = Math.max(clock.countStart ?? now, previewEnd);
+                    clock.countMs ??= count.style.getPropertyValue('--enter-duration');
+                    clock.countSteps ??= count.style.getPropertyValue('--enter-steps');
+                    count.style.setProperty('--enter-duration', clock.countMs);
+                    count.style.setProperty('--enter-steps', clock.countSteps);
+                    revealToolLabel(count, clock.countStart, now);
+                }}
                 window._clearToolEntries = function () {{
                     if (toolEntryFrame) cancelAnimationFrame(toolEntryFrame);
                     toolEntryFrame = 0;
@@ -6210,7 +6221,9 @@ class CodeWebViewer(ServoView):
                             clock.preview = Math.max(performance.now(), clock.titleEnd);
                             preview.style.setProperty('--enter-duration', nextPreview.style.getPropertyValue('--enter-duration'));
                             preview.style.setProperty('--enter-steps', nextPreview.style.getPropertyValue('--enter-steps'));
-                            revealToolLabel(preview, clock.preview, performance.now());
+                            const now = performance.now();
+                            revealToolLabel(preview, clock.preview, now);
+                            revealToolCount(preview.parentElement.querySelector('[data-tool-count]'), preview, clock, now);
                         }}
                     }}
                     if (clock) clock.text = text;
@@ -6262,9 +6275,18 @@ class CodeWebViewer(ServoView):
                                 const preview = row.querySelector('.tool-streaming-preview');
                                 const nextPreview = next.querySelector('.tool-streaming-preview');
                                 updateToolPreview(preview, nextPreview.textContent, nextPreview);
-                                row.querySelector('.tool-streaming-badge')?.remove();
+                                const oldBadge = row.querySelector('.tool-streaming-badge');
                                 const badge = next.querySelector('.tool-streaming-badge');
-                                if (badge) row.appendChild(badge);
+                                const clock = wrapper._toolEntry;
+                                if (oldBadge?.hasAttribute('data-tool-count') && badge?.hasAttribute('data-tool-count')) {{
+                                    oldBadge.firstChild.data = badge.textContent;
+                                }} else {{
+                                    oldBadge?.remove();
+                                    if (badge) {{
+                                        row.appendChild(badge);
+                                        revealToolCount(badge, preview, clock, performance.now());
+                                    }}
+                                }}
                                 _applyBlockMeta(wrapper, items[0], base);
                                 reportHeightDebounced();
                                 return;
@@ -6353,6 +6375,7 @@ class CodeWebViewer(ServoView):
                                 wrap._toolEntry = clock;
                                 revealToolLabel(title, clock.start, now);
                                 revealToolLabel(preview, clock.preview, now);
+                                revealToolCount(wrap.querySelector('[data-tool-count]'), preview, clock, now);
                                 wrap.style.setProperty('--tool-sweep-delay', (clock.start + {TOOL_SWEEP_DELAY_MS} - now) + 'ms');
                             }}
                         }}

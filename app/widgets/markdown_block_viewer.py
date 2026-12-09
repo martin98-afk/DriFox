@@ -1991,13 +1991,13 @@ class _ToolSweepLabel(QLabel):
         self.update()
         self._pause.start(TOOL_SWEEP_PERIOD_MS - TOOL_SWEEP_MS)
 
-    def _waiting_for_title(self):
+    def _waiting_for_predecessor(self):
         return self._after is not None and (not self._after._entered or self._after._entry.state())
 
     def set_active(self, active):
         self._active = active
         if active and self.isVisible() and Animations.motion_enabled():
-            if self._waiting_for_title():
+            if self._waiting_for_predecessor():
                 self.update()
                 return
             if not self._entered and self.text():
@@ -2029,7 +2029,7 @@ class _ToolSweepLabel(QLabel):
         super().hideEvent(event)
 
     def paintEvent(self, event):
-        if self._active and self._waiting_for_title() and Animations.motion_enabled():
+        if self._active and self._waiting_for_predecessor() and Animations.motion_enabled():
             return
         if not self._entry.state() and not self._pause.isActive() and not self._sweep.state():
             super().paintEvent(event)
@@ -2082,10 +2082,12 @@ class ToolProgressRow(QFrame):
         self._preview = _ToolSweepLabel(self, after=self._name)
         self._preview.setTextFormat(Qt.PlainText)
         self._preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._count = _ToolSweepLabel(self, sweep=False, after=self._preview)
         self._badge = QLabel(self)
         layout.addWidget(self._icon)
         layout.addWidget(self._name)
         layout.addWidget(self._preview, 1)
+        layout.addWidget(self._count)
         layout.addWidget(self._badge)
         self._awaiting_args = False
         self.update_content(block)
@@ -2094,6 +2096,7 @@ class ToolProgressRow(QFrame):
     def set_active(self, active):
         self._name.set_active(active)
         self._preview.set_active(active)
+        self._count.set_active(active)
 
     def update_content(self, block: Dict[str, Any]) -> None:
         name = block["name"]
@@ -2116,11 +2119,14 @@ class ToolProgressRow(QFrame):
         self._preview.setText(preview)
         if self._awaiting_args and not awaiting_args and changed:
             self._preview.restart_entry()
+            self._count.restart_entry()
         self._awaiting_args = awaiting_args
         self._preview.setToolTip(f"<qt>{_html_mod.escape(preview)}</qt>")
-        badge = "" if block["completed"] else _format_tool_progress_badge(
-            block["char_count"], block["add_lines"], block["del_lines"]
-        )
+        count = block["char_count"] if not block["completed"] and not (block["add_lines"] or block["del_lines"]) else 0
+        set_style_sheet_if_changed(self._count, f"{font} color:{Colors.TEXT_PRIMARY}; font-size:{scale_font_size(10)}px;")
+        self._count.setText(f"({count}字符)" if count else "")
+        self._count.setVisible(bool(count))
+        badge = "" if block["completed"] else _format_tool_progress_badge(0, block["add_lines"], block["del_lines"])
         self._badge.setText(badge)
         self._badge.setVisible(bool(badge))
 

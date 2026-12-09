@@ -1512,10 +1512,13 @@ def _format_tool_progress_badge(char_count: int, add_lines: int = 0, del_lines: 
             f"</span>"
         )
     if char_count > 0:
+        label = f"({char_count}字符)"
+        steps, duration = tool_entry_timing(label)
         return (
-            f'<span class="tool-streaming-badge" style="color: var(--text); '
+            f'<span class="tool-streaming-badge" data-tool-count="" '
+            f'style="--enter-steps:{steps}; --enter-duration:{duration}ms; color: var(--text); '
             f'font-size: {scale_font_size(10)}px; flex: 0 0 auto; margin-left: 6px;">'
-            f"({char_count}字符)</span>"
+            f"{label}</span>"
         )
     return ""
 
@@ -3990,7 +3993,7 @@ _SKELETON_CACHE_MAX = 48
 #   原生黄框。全部改 :focus + .pointer-focus 排除鼠标来源焦点。
 # 手动开合的最终高度直接同步到外层卡片。
 # 消息卡 ECharts 按绘图区边界换算鼠标坐标。
-_SKELETON_CACHE_VERSION = 149
+_SKELETON_CACHE_VERSION = 150
 
 
 def _js_literal(value) -> str:
