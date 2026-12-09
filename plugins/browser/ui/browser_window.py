@@ -19,6 +19,7 @@ from PyQt5.QtWidgets import (
 from qfluentwidgets import FluentIcon
 
 from .browser_view import BrowserView
+from .redirect_config import config_summary
 from .bookmarks import BookmarkBar
 from .data import (
     AsyncDataLoader,
@@ -227,39 +228,22 @@ class BrowserWindowCard(QWidget):
         )
         root.addWidget(self._stack, 1)
 
-        # ── 底部状态栏 ──
-        status = QWidget(self)
-        sly = QHBoxLayout(status)
-        sly.setContentsMargins(12, 2, 12, 6)
-        sly.setSpacing(4)
-
-        self._status_lb = QLabel("就绪", status)
-        self._status_lb.setStyleSheet(
-            f"{font_css(self._c['ff'], max(10, self._c['fs'] - 1))}"
-            f" color: {self._c['secondary']}; background: transparent;"
-        )
-        sly.addWidget(self._status_lb)
-        sly.addStretch(1)
-
-        # 拦截配置摘要（右侧）：让用户一眼看到拦截开关状态
-        from .redirect_config import config_summary
-
-        self._intercept_status_lb = QLabel(config_summary(), status)
-        self._intercept_status_lb.setStyleSheet(
-            f"{font_css(self._c['ff'], max(10, self._c['fs'] - 2))}"
-            f" color: {self._c['muted']}; background: transparent; padding: 0 4px;"
-        )
-        self._intercept_status_lb.setCursor(Qt.PointingHandCursor)
-        self._intercept_status_lb.setToolTip("点击打开浏览器拦截设置")
-        self._intercept_status_lb.mousePressEvent = lambda _e: self._open_redirect_settings()
-        sly.addWidget(self._intercept_status_lb)
+        # ── 状态提示（底部浮出 toast）──
+        # 原实现把状态栏 plot 进布局并永久 setVisible(False)，
+        # 导致 8 处 _set_status() 的提示（H.264 不支持、收藏失败…）全写进看不见的控件。
+        # 改成浮层：只在有消息时短暂出现，不占布局高度。
+        self._status_lb = QLabel("", self)
+        self._status_lb.setObjectName("browserToast")
+        self._status_lb.setAlignment(Qt.AlignCenter)
+        self._status_lb.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._status_lb.hide()
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.setInterval(2600)
+        self._toast_timer.timeout.connect(self._status_lb.hide)
 
         self._menu_panel = self._build_menu_panel(self)
         self._menu_panel.setVisible(False)
-
-        self._status_widget = status
-        status.setVisible(False)
-        root.addWidget(status)
 
         for panel in self._popup_panels():
             panel.installEventFilter(self)
@@ -602,17 +586,10 @@ class BrowserWindowCard(QWidget):
             f"QStackedWidget {{ background: {c['surface']}; border: none; }}"
         )
         self._status_lb.setStyleSheet(
-            f"{font_css(c['ff'], max(10, c['fs'] - 1))} color: {c['secondary']}; background: transparent;"
+            f"QLabel#browserToast {{ background: {c['card']}; color: {c['text']};"
+            f" border: 1px solid {c['border']}; border-radius: 10px;"
+            f" padding: 6px 14px; {font_css(c['ff'], max(10, c['fs'] - 1))} }}"
         )
-        # 拦截摘要 label 同步主题色 + 刷新文字（配置可能已变更）
-        if hasattr(self, "_intercept_status_lb"):
-            from .redirect_config import config_summary
-
-            self._intercept_status_lb.setStyleSheet(
-                f"{font_css(c['ff'], max(10, c['fs'] - 2))}"
-                f" color: {c['muted']}; background: transparent; padding: 0 4px;"
-            )
-            self._intercept_status_lb.setText(config_summary())
         self._incognito_badge.setStyleSheet(
             f"{font_css(c['ff'], max(10, c['fs'] - 2))} color: {c['tag_purple']}; padding: 0 8px;"
         )
@@ -641,6 +618,8 @@ class BrowserWindowCard(QWidget):
         # 外部打开按钮图标随主题切换（深色主题用浅色线条版本）
         self._btn_external.setIcon(QIcon(_icon_path("external_open", c["is_dark"])))
         self._menu_pick_btn.setIcon(QIcon(_icon_path("picker", c["is_dark"])))
+        # 拦截摘要（原底部状态栏被永久隐藏，改挂在菜单项 tooltip 上）
+        self._menu_intercept_btn.setToolTip(config_summary())
 
         self._menu_panel.setStyleSheet(
             f"QFrame {{ background: {c['surface']}; border: 1px solid {c['border']}; border-radius: 8px; }}"
@@ -710,7 +689,9 @@ class BrowserWindowCard(QWidget):
         btn.setIconSize(QSize(16, 16))
         btn.setText("拦截设置")
         btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        btn.setToolTip(config_summary())
         btn.clicked.connect(self._open_redirect_settings)
+        self._menu_intercept_btn = btn
         ply.addWidget(btn)
 
         # 末项：关闭窗口（工具栏不再常驻关闭按钮）
@@ -840,6 +821,8 @@ class BrowserWindowCard(QWidget):
         if hasattr(self, "_menu_panel") and self._menu_panel.isVisible():
             self._position_menu()
         self._reposition_popup_panels()
+        if getattr(self, "_status_lb", None) is not None and self._status_lb.isVisible():
+            self._position_toast()
 
     def _toggle_bookmarks(self):
         from .bookmarks import show_bookmarks_panel
@@ -1033,9 +1016,24 @@ class BrowserWindowCard(QWidget):
         self._navigate_to_url(url)
 
     def _set_status(self, text: str):
-        self._status_lb.setText(text)
+        self._show_toast(text)
 
-    # ── 快捷键 ──
+    def _show_toast(self, text: str):
+        """底部浮出短提示：不占布局高度，2.6s 后自动消失。"""
+        if not text:
+            return
+        self._status_lb.setText(text)
+        self._status_lb.adjustSize()
+        self._position_toast()
+        self._status_lb.show()
+        self._status_lb.raise_()
+        self._toast_timer.start()
+
+    def _position_toast(self):
+        label = self._status_lb
+        width = min(label.width(), max(1, self.width() - 32))
+        label.resize(width, label.height())
+        label.move((self.width() - width) // 2, self.height() - label.height() - 16)
 
     def _setup_shortcuts(self):
         from .shortcuts import install_shortcuts

@@ -723,3 +723,44 @@ def test_non_chat_models_are_not_text_filtered():
     gen, gen_filtered = filter_fetched_models(all_models, "image_generation")
     assert gen == all_models
     assert gen_filtered == []
+
+class TestMacDeleteShortcut:
+    """mac 习惯删除键：⌘⌫ 与 Delete 等价删除选中行
+
+    背景（用户实测）：Mac 上在「服务商 → 模型列表」按 ⌘⌫ 没有任何反应。
+    根因：``ModelListEditorWidget.keyPressEvent`` 只认 ``Qt.Key_Delete``；
+    Qt/macOS 把 Command 映射为 ControlModifier（关闭交换时 MetaModifier），
+    ⌘⌫ 到达时是 Control/Meta+Backspace，列表不处理、事件冒泡到父控件也
+    不命中 → 静默无反应。修法：⌘⌫ 与 Delete、fn+⌫ 同走 ``_delete_selected``。
+    """
+
+    @staticmethod
+    def _press(qapp, widget, key, mods=Qt.NoModifier):
+        from PyQt5.QtCore import QEvent
+        from PyQt5.QtGui import QKeyEvent
+
+        event = QKeyEvent(QEvent.KeyPress, key, mods)
+        qapp.sendEvent(widget, event)
+        return event
+
+    def test_cmd_backspace_deletes_selected_row(self, qapp, editor):
+        editor.listWidget.setCurrentRow(0)
+        self._press(qapp, editor.listWidget, Qt.Key_Backspace, Qt.ControlModifier)
+        assert editor.get_models() == ["model-b"]
+
+    def test_meta_backspace_also_deletes(self, qapp, editor):
+        """关闭 Ctrl/Meta 交换时 Command 落在 MetaModifier，同样要认。"""
+        editor.listWidget.setCurrentRow(1)
+        self._press(qapp, editor.listWidget, Qt.Key_Backspace, Qt.MetaModifier)
+        assert editor.get_models() == ["model-a"]
+
+    def test_delete_still_works(self, qapp, editor):
+        editor.listWidget.setCurrentRow(0)
+        self._press(qapp, editor.listWidget, Qt.Key_Delete)
+        assert editor.get_models() == ["model-b"]
+
+    def test_plain_backspace_does_not_delete(self, qapp, editor):
+        """裸 ⌫ 不删行，避免误触把模型列表清空。"""
+        editor.listWidget.setCurrentRow(0)
+        self._press(qapp, editor.listWidget, Qt.Key_Backspace)
+        assert editor.get_models() == ["model-a", "model-b"]

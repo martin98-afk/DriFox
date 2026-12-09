@@ -331,6 +331,14 @@ class BookmarksPanel(QFrame, _PanelMixin):
             self._reload()
             self._notify_owner_refresh()
 
+    def keyPressEvent(self, event):
+        # 列表焦点下的 Delete 与底部「删除」按钮同路径；mac 的 ⌘⌫ 由
+        # app/utils/mac_text_keys 守卫转成 Delete 后冒泡到此。
+        if event.key() == Qt.Key_Delete:
+            self._delete_selected()
+            return
+        super().keyPressEvent(event)
+
     def showEvent(self, event):
         super().showEvent(event)
         from .panel_base import apply_panel_theme

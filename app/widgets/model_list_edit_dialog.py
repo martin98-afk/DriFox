@@ -1079,7 +1079,12 @@ class ModelListEditorWidget(QWidget):
             self._on_search_return()
             return
 
-        if key == Qt.Key_Delete:
+        if key == Qt.Key_Delete or (
+            key == Qt.Key_Backspace and mods & (Qt.ControlModifier | Qt.MetaModifier)
+        ):
+            # Delete 是 Windows/Linux 标准键、Mac 的 fn+⌫；⌘⌫ 是 Mac 习惯
+            # （Qt/macOS 默认把 Command 映射为 ControlModifier，关闭交换时
+            # 为 MetaModifier）。Shift+⌫ 等组合不吞，避免误删。
             self._delete_selected()
             return
 

@@ -49,6 +49,27 @@ def _host_of(url: str) -> str:
     return host[4:] if host.startswith("www.") else host
 
 
+# 展示用标题的长度上限：历史里会存进带长 query 的 URL 片段，
+# 不过滤会把一行撑成几百字符（实测出现过整条百度跳转链接）。
+_TITLE_MAX = 80
+
+
+def _title_of(item: dict, url: str) -> str:
+    """取展示标题，异常值（URL 片段、超长串、跳转链接）回退到域名。"""
+    raw = (item.get("title") or "").strip()
+    host = _host_of(url)
+    if not raw:
+        return host or url
+    suspicious = (
+        len(raw) > _TITLE_MAX
+        or "://" in raw
+        or raw.startswith("http")
+        or raw.count("&") > 3
+        or raw.count("=") > 3
+    )
+    return (host or raw) if suspicious else raw
+
+
 def _payload(bookmarks, history) -> str:
     """组装注入脚本的 JSON：站点条目与最近访问。"""
     tiles = []
@@ -58,7 +79,7 @@ def _payload(bookmarks, history) -> str:
         if not url or url in seen or not url.startswith(("http://", "https://")):
             continue
         seen.add(url)
-        tiles.append({"url": url, "title": (item.get("title") or "").strip() or _host_of(url)})
+        tiles.append({"url": url, "title": _title_of(item, url)})
         if len(tiles) >= MAX_TILES:
             break
 
@@ -69,7 +90,7 @@ def _payload(bookmarks, history) -> str:
             if not url or url in seen or not url.startswith(("http://", "https://")):
                 continue
             seen.add(url)
-            tiles.append({"url": url, "title": (item.get("title") or "").strip() or _host_of(url)})
+            tiles.append({"url": url, "title": _title_of(item, url)})
             if len(tiles) >= MAX_TILES:
                 break
 
@@ -81,7 +102,7 @@ def _payload(bookmarks, history) -> str:
         recent.append(
             {
                 "url": url,
-                "title": (item.get("title") or "").strip() or _host_of(url),
+                "title": _title_of(item, url),
                 "host": _host_of(url),
             }
         )
@@ -136,9 +157,9 @@ html, body {{
   font-size: {fs}px;
   -webkit-font-smoothing: antialiased;
 }}
-body {{ display: flex; justify-content: center; overflow-y: auto; }}
+body {{ display: flex; justify-content: center; overflow-y: auto; overflow-x: hidden; }}
 .wb {{
-  width: 100%; max-width: 520px;
+  width: 100%; max-width: 520px; min-width: 0;
   padding: 7vh 32px 40px;
   box-sizing: border-box;
   display: flex; flex-direction: column; gap: 24px;
@@ -170,12 +191,21 @@ body {{ display: flex; justify-content: center; overflow-y: auto; }}
   padding: 2px 7px; background: var(--surface);
 }}
 
-section {{ display: flex; flex-direction: column; gap: 10px; }}
+section {{ display: flex; flex-direction: column; gap: 10px; min-width: 0; }}
 .label {{
   font-size: {max(10, fs - 3)}px; letter-spacing: .8px;
   color: var(--muted); text-transform: uppercase;
 }}
-.tiles {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }}
+/* minmax(0, 1fr)：1fr 的最小尺寸默认是 auto，会被 nowrap 的站点名撑开，
+   进而撑破 .wb 产生横向滚动条。显式设为 0 才能正常收缩。 */
+.tiles {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }}
+/* 卡片拖窄时降列数：4 列在 <460px 会把站点名挤成省略号 */
+@media (max-width: 460px) {{
+  .tiles {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }}
+}}
+@media (max-width: 340px) {{
+  .tiles {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+}}
 .tile {{
   display: flex; flex-direction: column; align-items: center; justify-content: center;
   gap: 8px; height: 74px; padding: 0 6px; box-sizing: border-box;
@@ -194,9 +224,9 @@ section {{ display: flex; flex-direction: column; gap: 10px; }}
   font-size: 12px; font-weight: 700; color: #fff;
 }}
 
-.recent {{ display: flex; flex-direction: column; gap: 2px; }}
+.recent {{ display: flex; flex-direction: column; gap: 2px; min-width: 0; }}
 .row {{
-  display: flex; align-items: center; gap: 10px;
+  display: flex; align-items: center; gap: 10px; min-width: 0;
   height: 32px; padding: 0 9px; border-radius: 8px;
   color: var(--secondary); cursor: pointer;
 }}

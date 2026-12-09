@@ -195,9 +195,9 @@ class _RedirectSettingsDialog(MaskDialogBase):
                 owner.refresh_theme()
             except Exception:
                 pass
-        elif owner is not None and hasattr(owner, "_intercept_status_lb"):
+        elif owner is not None and hasattr(owner, "_menu_intercept_btn"):
             from .redirect_config import config_summary
-            owner._intercept_status_lb.setText(config_summary())
+            owner._menu_intercept_btn.setToolTip(config_summary())
         self.accept()
 
     def _center_widget(self):

@@ -171,3 +171,38 @@ def test_install_guard_idempotent_and_platform_gated(qapp, monkeypatch):
         if original is not None:
             qapp.installEventFilter(original)
             qapp._drifox_mac_text_keys_guard = original
+
+
+def test_list_cmd_backspace_forwards_delete(qapp, guard):
+    """列表/树：⌘⌫ 转成 Delete，复用控件（或其父控件）已有的删除逻辑。"""
+    from PyQt5.QtWidgets import QListWidget, QVBoxLayout, QWidget
+
+    class _Host(QWidget):
+        def __init__(self):
+            super().__init__()
+            self.seen = []
+            layout = QVBoxLayout(self)
+            self.list = QListWidget(self)
+            layout.addWidget(self.list)
+
+        def keyPressEvent(self, event):
+            self.seen.append(event.key())
+            super().keyPressEvent(event)
+
+    host = _Host()
+    host.list.addItems(["a", "b"])
+    host.list.setCurrentRow(0)
+    host.list.setFocus()
+    _press(qapp, host.list, Qt.Key_Backspace, Qt.ControlModifier)
+    assert host.seen == [Qt.Key_Delete]
+
+
+def test_plain_list_backspace_not_forwarded(qapp, guard):
+    from PyQt5.QtWidgets import QListWidget
+
+    widget = QListWidget()
+    widget.addItems(["a"])
+    widget.setCurrentRow(0)
+    _press(qapp, widget, Qt.Key_Backspace, Qt.NoModifier)
+    # 裸 ⌫ 不转发，列表内容不变
+    assert widget.count() == 1

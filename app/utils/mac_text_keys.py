@@ -25,10 +25,16 @@ Ctrl+Backspace（DeleteStartOfWord）只删一个词。这些都是 Qt 跨平台
 import sys
 
 from PyQt5.QtCore import QEvent, QObject, Qt, QTextBoundaryFinder
-from PyQt5.QtGui import QTextCursor
-from PyQt5.QtWidgets import QApplication, QLineEdit, QPlainTextEdit, QTextEdit
+from PyQt5.QtGui import QKeyEvent, QTextCursor
+from PyQt5.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QLineEdit,
+    QPlainTextEdit,
+    QTextEdit,
+)
 
-# 只接管这三类文本控件（含子类）；树/列表等用 ⌘⌫ 做删除项的控件不受影响
+# 文本控件（含子类）：按 NSTextView 语义自行处理
 _TEXT_EDITORS = (QLineEdit, QTextEdit, QPlainTextEdit)
 
 # 判定组合键时忽略小键盘等无关修饰位
@@ -126,12 +132,25 @@ class MacTextKeysGuard(QObject):
     def eventFilter(self, obj, event):
         if event.type() != QEvent.KeyPress:
             return False
+        mods = event.modifiers() & _MODIFIER_MASK
+        key = event.key()
+        if (
+            isinstance(obj, QAbstractItemView)
+            and mods == _command_modifier()
+            and key == Qt.Key_Backspace
+        ):
+            # 列表/树/表格：⌘⌫ 转发成 Delete，复用控件（或其父控件）已有的
+            # 删除逻辑（模型列表、文件树等）。没有 Delete 处理的列表自然
+            # 无变化，不在这里凭空发明删除语义。
+            event.accept()
+            QApplication.sendEvent(
+                obj, QKeyEvent(QEvent.KeyPress, Qt.Key_Delete, Qt.NoModifier)
+            )
+            return True
         if not isinstance(obj, _TEXT_EDITORS):
             return False
         if obj.isReadOnly():
             return False
-        mods = event.modifiers() & _MODIFIER_MASK
-        key = event.key()
         selection = _selection(obj)
         if mods == _command_modifier() and key in (Qt.Key_Backspace, Qt.Key_Delete):
             if selection:
