@@ -859,6 +859,7 @@ class CodeWebViewer(ServoView):
         self._ignore_multi_touch = False
         self._full_card_height = False
         self._band_pending = None
+        self._band_target = 0
         self._band_input = []
         self._console_prefix = ""
         self._zoom = 1.0
@@ -1538,13 +1539,20 @@ class CodeWebViewer(ServoView):
             return
         token = secrets.token_hex(8)
         self._band_pending = token
+        self._band_target = top
 
         def positioned(ok):
-            if sip.isdeleted(self) or self._band_pending != token:
+            if sip.isdeleted(self):
                 return
             if ok:
+                # 无条件同步：页面平移已在 JS 里生效，_paint_y 必须跟上。
+                # 若只在 token 匹配时更新，_band_ready 先到时清掉 pending，
+                # 本回调后到被丢弃 → _paint_y 永远停在旧值，hover 坐标
+                # 整体偏移一个平移量（用户报告 tooltip 与鼠标差 240px）。
                 self._paint_y = top
-            else:
+            if self._band_pending != token:
+                return
+            if not ok:
                 self._band_pending = None
                 self._band_input.clear()
             self.update()
@@ -1559,6 +1567,12 @@ class CodeWebViewer(ServoView):
 
     def _band_ready(self, token):
         if token != self._band_pending:
+            return
+        # evaluate 回执（positioned）可能晚于本 console 消息到达。
+        # _paint_y 未同步时补发鼠标事件会按旧平移换算，坐标整体偏移；
+        # 等 _paint_y 到位再补发（下一轮事件循环重试）。
+        if self._paint_y != self._band_target:
+            QTimer.singleShot(16, lambda: self._band_ready(token))
             return
         self._band_pending = None
         self._sync_visible_band()
@@ -1738,6 +1752,7 @@ class CodeWebViewer(ServoView):
         时不易漏）。
         """
         self._band_pending = None
+        self._band_target = 0
         self._band_input.clear()
         self._paint_y = 0
         self._cancel_pending_export()
@@ -2560,6 +2575,7 @@ class CodeWebViewer(ServoView):
     def _on_js_ready(self):
         self._band_input = []
         self._band_pending = None
+        self._band_target = 0
         self._paint_y = 0
         self._is_js_ready = True
         if self._light_skeleton:
@@ -2918,6 +2934,11 @@ class CodeWebViewer(ServoView):
                     transition: none !important;
                     animation-duration: 0s !important;
                     animation-delay: 0s !important;
+                }}
+                /* 工具文字只裁剪字形，不改变布局；首帧卡片调整宽度时也要保留其入场时钟。 */
+                html.dfx-resizing body[data-tool-activity] [data-tool-enter] :is(.tool-progress-title, .tool-streaming-preview) {{
+                    animation-duration: var(--enter-duration) !important;
+                    animation-delay: var(--enter-delay, calc(var(--tool-sweep-delay) - {TOOL_SWEEP_DELAY_MS}ms)) !important;
                 }}
                 /* 重元素在 resize 期隔离出主文档重排范围（只隔离绘制/布局，不改尺寸语义） */
                 html.dfx-resizing iframe,
@@ -3862,13 +3883,44 @@ class CodeWebViewer(ServoView):
                     --sweep-core: color-mix(in srgb, {TOOL_SWEEP_CYAN} 14%, var(--text));
                     color: color-mix(in srgb, var(--text-secondary) 65%, transparent);
                 }}
-                body[data-tool-activity] .tool-streaming-preview[data-enter] {{
-                    animation: tool-preview-enter 360ms steps(var(--enter-steps, 14), end) both;
-                    animation-delay: calc(var(--tool-sweep-delay) - {TOOL_SWEEP_DELAY_MS}ms);
+                body[data-tool-activity] [data-tool-enter] .tool-progress-title,
+                body[data-tool-activity] [data-tool-enter] .tool-streaming-preview {{
+                    animation: tool-text-enter var(--enter-duration) steps(var(--enter-steps), end) both;
+                    animation-delay: var(--enter-delay, calc(var(--tool-sweep-delay) - {TOOL_SWEEP_DELAY_MS}ms));
                 }}
-                @keyframes tool-preview-enter {{
+                @keyframes tool-text-enter {{
                     from {{ clip-path: inset(0 100% 0 0); }}
                     to {{ clip-path: inset(0 0% 0 0); }}
+                }}
+                .tool-block[data-just-completed] :is(.tool-preview-incoming,.tool-result-title[data-changed],
+                    .tool-diff-stats,.tool-block__body) {{
+                    animation: tool-result-appear 320ms ease-out backwards;
+                }}
+                .tool-block[data-just-completed] .tool-status-badge {{
+                    animation: tool-badge-appear 280ms ease-out backwards;
+                }}
+                .tool-result-preview {{ position: relative; }}
+                .tool-preview-incoming {{ display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: top; }}
+                .tool-preview-outgoing {{
+                    position: absolute; inset: 0; overflow: hidden; text-overflow: ellipsis;
+                    pointer-events: none; user-select: none;
+                    animation: tool-preview-depart 200ms ease-out both;
+                }}
+                .tool-preview-outgoing::after {{ content: attr(data-text); }}
+                @keyframes tool-preview-depart {{
+                    from {{ opacity: 0.65; }}
+                    to {{ opacity: 0; }}
+                }}
+                @media (prefers-reduced-motion: reduce) {{
+                    .tool-block[data-just-completed] * {{ animation: none !important; }}
+                }}
+                @keyframes tool-result-appear {{
+                    from {{ opacity: 0.45; transform: translateY(2px); }}
+                    to {{ opacity: 1; transform: translateY(0); }}
+                }}
+                @keyframes tool-badge-appear {{
+                    from {{ opacity: 0; transform: scale(0.55); }}
+                    to {{ opacity: 1; transform: scale(1); }}
                 }}
                 .tool-sweep-band {{ display: none; }}
                 body[data-tool-activity] .tool-sweep-band {{
@@ -3895,6 +3947,7 @@ class CodeWebViewer(ServoView):
                     }}
                 }}
                 @media (prefers-reduced-motion: reduce) {{
+                    body[data-tool-activity] [data-tool-enter] .tool-progress-title {{ animation: none; }}
                     body[data-tool-activity] .tool-streaming-preview {{ color: var(--text-secondary); }}
                     body[data-tool-activity] .tool-sweep-band {{ display: none; animation: none; }}
                 }}
@@ -5417,6 +5470,21 @@ class CodeWebViewer(ServoView):
                         var chart = el._chartInstance;
                         if (!chart || chart.isDisposed()) {{
                             chart = echarts.init(el, _CHART_IS_DARK ? 'dark' : undefined);
+                            // Servo 0.8 的 offsetX/Y 可能仍是视口坐标。zrender 在冒泡阶段
+                            // 读取它们，在图表自己的绘图区捕获事件并换算为图表逻辑像素。
+                            var plotRoot = chart.getZr().painter.getViewportRoot();
+                            function normalizePlotPointer(event) {{
+                                var rect = plotRoot.getBoundingClientRect();
+                                if (!rect.width || !rect.height) return;
+                                Object.defineProperties(event, {{
+                                    offsetX: {{ configurable: true, value: (event.clientX - rect.left) * chart.getWidth() / rect.width }},
+                                    offsetY: {{ configurable: true, value: (event.clientY - rect.top) * chart.getHeight() / rect.height }}
+                                }});
+                            }}
+                            ['mousemove','mousedown','mouseup','mouseout','pointermove','pointerdown','pointerup',
+                             'pointerout','click','dblclick','contextmenu','wheel','mousewheel'].forEach(function(type) {{
+                                plotRoot.addEventListener(type, normalizePlotPointer, true);
+                            }});
                             el._chartInstance = chart; // setOption 可能失败，先登记供统一回收
                             // 优化点：原行为 RO 每次触发同步 chart.resize()，拖动窗口/
                             // 布局抖动时一帧内多次全量重排（与放大页已修的同源卡顿，
@@ -6075,8 +6143,19 @@ class CodeWebViewer(ServoView):
                 // 每个 block 包一层 <div data-block-*>，包装层是 patch 的锚点，
                 // 因此**不要**把 wrapper 的 display 改成 contents（会让子节点数量
                 // 与 block 数脱钩，splice 立即错位）。
-                function updateToolPreview(preview, text) {{
+                function updateToolPreview(preview, text, nextPreview) {{
                     if (preview.textContent === text) return;
+                    // 参数计数期间先有占位文案。实参首次到达时，为真正的命令单独启动一次入场。
+                    if (nextPreview && preview.hasAttribute('data-awaiting-args') &&
+                        !nextPreview.hasAttribute('data-awaiting-args')) {{
+                        preview.removeAttribute('data-awaiting-args');
+                        preview.style.setProperty('--enter-duration', nextPreview.style.getPropertyValue('--enter-duration'));
+                        preview.style.setProperty('--enter-steps', nextPreview.style.getPropertyValue('--enter-steps'));
+                        preview.style.animationName = 'none';
+                        getComputedStyle(preview).animationName;
+                        preview.style.setProperty('--enter-delay', '0ms');
+                        preview.style.removeProperty('animation-name');
+                    }}
                     preview.firstChild.nodeValue = text;
                     for (const band of preview.children) band.dataset.text = text;
                 }}
@@ -6121,8 +6200,8 @@ class CodeWebViewer(ServoView):
                                 row.firstElementChild.isEqualNode(next.firstElementChild)) {{
                                 row.dataset.streaming = next.dataset.streaming;
                                 const preview = row.querySelector('.tool-streaming-preview');
-                                const text = next.querySelector('.tool-streaming-preview').textContent;
-                                updateToolPreview(preview, text);
+                                const nextPreview = next.querySelector('.tool-streaming-preview');
+                                updateToolPreview(preview, nextPreview.textContent, nextPreview);
                                 row.querySelector('.tool-streaming-badge')?.remove();
                                 const badge = next.querySelector('.tool-streaming-badge');
                                 if (badge) row.appendChild(badge);
@@ -6144,12 +6223,22 @@ class CodeWebViewer(ServoView):
                     var carried = (typeof window._carryCollapseState === 'function'
                         && window._carryCollapseState(_victims)) || {{}};
                     const sweepStarts = new Map();
+                    const runningRows = new Map();
                     var reuse = new Map();
                     for (var i = 0; i < del; i++) {{
                         var victim = nodes[base + i];
                         if (victim && victim.parentNode) {{
                             if (victim._toolSweepStart !== undefined) {{
-                                sweepStarts.set(victim.firstElementChild.dataset.toolCallId, victim._toolSweepStart);
+                                const callId = victim.firstElementChild.dataset.toolCallId;
+                                sweepStarts.set(callId, victim._toolSweepStart);
+                                if (callId) {{
+                                    const preview = victim.querySelector('.tool-streaming-preview');
+                                    runningRows.set(callId, {{
+                                        title: victim.querySelector('.tool-progress-title')?.textContent,
+                                        preview: preview?.textContent,
+                                        clip: preview ? getComputedStyle(preview).clipPath : 'none'
+                                    }});
+                                }}
                             }}
                             if (typeof window._disposeChartNode === 'function') {{
                                 var _olds = victim.querySelectorAll('.echarts-container,.mermaid-block');
@@ -6194,12 +6283,31 @@ class CodeWebViewer(ServoView):
                             const now = performance.now();
                             wrap._toolSweepStart = sweepStarts.get(wrap.firstElementChild.dataset.toolCallId)
                                 ?? (now + {TOOL_SWEEP_DELAY_MS});
-                            const preview = wrap.querySelector('.tool-streaming-preview');
-                            if (preview && document.body.hasAttribute('data-tool-activity')) {{
-                                preview.dataset.enter = '';
-                                preview.style.setProperty('--enter-steps', Math.min(28, Math.max(4, preview.textContent.length)));
-                            }}
+                            if (document.body.hasAttribute('data-tool-activity')) wrap.dataset.toolEnter = '';
                             wrap.style.setProperty('--tool-sweep-delay', (wrap._toolSweepStart - now) + 'ms');
+                        }}
+                        const result = wrap.firstElementChild;
+                        if (item.kind === 'tool' && result?.matches('.tool-block:not(.tool-streaming-block)') &&
+                            runningRows.has(result.dataset.toolCallId) && !matchMedia('(prefers-reduced-motion: reduce)').matches) {{
+                            const prior = runningRows.get(result.dataset.toolCallId);
+                            result.dataset.justCompleted = '';
+                            const title = result.querySelector('.tool-result-title');
+                            if (title && title.textContent !== prior.title) {{
+                                title.dataset.changed = '';
+                            }}
+                            const preview = result.querySelector('.tool-result-preview');
+                            if (preview && prior.preview && prior.preview !== preview.textContent.trim()) {{
+                                const incoming = document.createElement('span');
+                                while (preview.firstChild) incoming.appendChild(preview.firstChild);
+                                incoming.className = 'tool-preview-incoming';
+                                const outgoing = document.createElement('span');
+                                outgoing.className = 'tool-preview-outgoing';
+                                outgoing.setAttribute('aria-hidden', 'true');
+                                outgoing.dataset.text = prior.preview;
+                                outgoing.style.clipPath = prior.clip;
+                                preview.append(incoming, outgoing);
+                                outgoing.addEventListener('animationend', () => outgoing.remove(), {{once: true}});
+                            }}
                         }}
                         if (reuse.size) {{
                             var fresh = wrap.querySelectorAll('.echarts-container,.mermaid-block');

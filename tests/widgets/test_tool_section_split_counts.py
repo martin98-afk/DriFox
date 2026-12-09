@@ -234,6 +234,8 @@ def test_native_tool_preview_sweeps_only_while_visible(qtbot, monkeypatch):
     qtbot.addWidget(row)
     row.show()
     assert row._name.graphicsEffect() is None
+    assert row._name._entry.state() and row._name._entry.duration() >= 800
+    assert not row._name._pause.isActive()
     label = row._preview
     qtbot.waitUntil(lambda: label._sweep.currentTime() > 100)
     row.update_content({**block, "completed": True})

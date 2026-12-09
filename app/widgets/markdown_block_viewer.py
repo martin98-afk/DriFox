@@ -40,6 +40,7 @@ from app.widgets.card_render_core import (
     _get_lexer_cached,
     _format_tool_progress_badge,
     _think_snake_svg,
+    tool_entry_timing,
     TOOL_SWEEP_CYAN,
     TOOL_SWEEP_DELAY_MS,
     TOOL_SWEEP_MS,
@@ -1959,12 +1960,12 @@ def _format_args_preview_safe(args_raw: str, max_len: int = 80) -> str:
 class _ToolSweepLabel(QLabel):
     """扫光仅改变预览字形，用一次性定时器跳过两轮之间的静止期。"""
 
-    def __init__(self, parent):
+    def __init__(self, parent, *, sweep=True):
         super().__init__(parent)
         self._active = False
+        self._sweep_enabled = sweep
         self._entered = False
         self._entry = QVariantAnimation(self)
-        self._entry.setDuration(360)
         self._entry.setStartValue(0.0)
         self._entry.setEndValue(1.0)
         self._entry.valueChanged.connect(lambda _: self.update())
@@ -1991,14 +1992,21 @@ class _ToolSweepLabel(QLabel):
         if active and self.isVisible() and Animations.motion_enabled():
             if not self._entered and self.text():
                 self._entered = True
+                self._steps, duration = tool_entry_timing(self.text())
+                self._entry.setDuration(duration)
                 self._entry.start()
-            if not self._sweep.state() and not self._pause.isActive():
+            if self._sweep_enabled and not self._sweep.state() and not self._pause.isActive():
                 self._pause.start(TOOL_SWEEP_DELAY_MS)
         else:
             self._entry.stop()
             self._pause.stop()
             self._sweep.stop()
             self.update()
+
+    def restart_entry(self):
+        self._entry.stop()
+        self._entered = False
+        self.set_active(self._active)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -2011,7 +2019,7 @@ class _ToolSweepLabel(QLabel):
         super().hideEvent(event)
 
     def paintEvent(self, event):
-        if not self._pause.isActive() and not self._sweep.state():
+        if not self._entry.state() and not self._pause.isActive() and not self._sweep.state():
             super().paintEvent(event)
             return
         rect = self.contentsRect()
@@ -2019,11 +2027,11 @@ class _ToolSweepLabel(QLabel):
         if width <= 0:
             return
         base = self.palette().color(self.foregroundRole())
-        base.setAlphaF(base.alphaF() * 0.65)
+        if self._sweep_enabled:
+            base.setAlphaF(base.alphaF() * 0.65)
         painter = QPainter(self)
         if self._entry.state():
-            steps = max(4, min(28, len(self.text())))
-            visible = int(self._entry.currentValue() * steps) / steps
+            visible = int(self._entry.currentValue() * self._steps) / self._steps
             painter.setClipRect(rect.left(), rect.top(), round(width * visible), rect.height())
         painter.setPen(base)
         if self._sweep.state():
@@ -2057,7 +2065,7 @@ class ToolProgressRow(QFrame):
         layout.setSpacing(6)
         self._icon = QLabel(self)
         self._icon.setFixedSize(18, 18)
-        self._name = QLabel(self)
+        self._name = _ToolSweepLabel(self, sweep=False)
         self._name.setTextFormat(Qt.PlainText)
         self._preview = _ToolSweepLabel(self)
         self._preview.setTextFormat(Qt.PlainText)
@@ -2067,8 +2075,13 @@ class ToolProgressRow(QFrame):
         layout.addWidget(self._name)
         layout.addWidget(self._preview, 1)
         layout.addWidget(self._badge)
-        self._preview.set_active(True)
+        self._awaiting_args = False
         self.update_content(block)
+        self.set_active(True)
+
+    def set_active(self, active):
+        self._name.set_active(active)
+        self._preview.set_active(active)
 
     def update_content(self, block: Dict[str, Any]) -> None:
         name = block["name"]
@@ -2086,7 +2099,12 @@ class ToolProgressRow(QFrame):
             self._preview, f"{font} color:{_qt_theme()['text_secondary']}; font-size:{scale_font_size(11)}px;"
         )
         preview = block["preview"] or "准备中..."
+        awaiting_args = bool(block["char_count"] or preview == "准备中...")
+        changed = preview != self._preview.text()
         self._preview.setText(preview)
+        if self._awaiting_args and not awaiting_args and changed:
+            self._preview.restart_entry()
+        self._awaiting_args = awaiting_args
         self._preview.setToolTip(f"<qt>{_html_mod.escape(preview)}</qt>")
         badge = "" if block["completed"] else _format_tool_progress_badge(
             block["char_count"], block["add_lines"], block["del_lines"]
@@ -2509,7 +2527,7 @@ def reconcile_widgets(
         if isinstance(w, ThinkCard):
             w.apply_streaming(streaming and not b.get("completed", True))
         elif isinstance(w, ToolProgressRow):
-            w._preview.set_active(streaming or waiting_for_tools)
+            w.set_active(streaming or waiting_for_tools)
         elif streaming and isinstance(w, ToolCardWidget):
             w.apply_streaming(not b.get("closed", True))
     return widgets, keys

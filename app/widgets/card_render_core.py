@@ -1441,6 +1441,12 @@ def _get_think_preview(content: str, max_length: int = 160) -> str:
 TOOL_SWEEP_MS = 1000
 TOOL_SWEEP_PERIOD_MS = 3000
 TOOL_SWEEP_DELAY_MS = 600
+def tool_entry_timing(text: str) -> tuple[int, int]:
+    """短工具名留够辨读时间；长命令按组揭示，避免拖延到结果到达后。"""
+    steps = max(1, min(40, len(text)))
+    return steps, max(800, min(2400, steps * 80))
+
+
 TOOL_SWEEP_VIOLET = "#a36cfa"
 TOOL_SWEEP_CYAN = "#00bdda"
 
@@ -1562,7 +1568,11 @@ def _render_tool_streaming_block(
     cn_name = _get_tool_cn_name(tool_name) if not is_mcp else display_name
 
     # 预览文本（右侧徽标是独立兄弟节点，避免长文本 ellipsis 把徽标裁掉）
-    preview_display = escape(preview) if preview else "准备中..."
+    preview_text = preview or "准备中..."
+    preview_display = escape(preview_text)
+    title_steps, title_ms = tool_entry_timing(cn_name)
+    preview_steps, preview_ms = tool_entry_timing(preview_text)
+    pending_params = ' data-awaiting-args=""' if char_count or preview_text == "准备中..." else ""
     # 五层裁剪共用一条时间线。紫色尾迹在后，青色前沿内嵌一束窄高光。
     sweep_layers = "".join(
         f'<span class="tool-sweep-band" aria-hidden="true" data-text="{preview_display}" '
@@ -1602,9 +1612,9 @@ def _render_tool_streaming_block(
             <span style="position:relative;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex:0 0 auto;">
                 {icon_html}
             </span>
-            <span class="tool-progress-title" style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; color: {title_color}; font-size: {scale_font_size(13)}px; font-weight: 500; line-height: 22px;">{escape(cn_name)}</span>
+            <span class="tool-progress-title" style="--enter-steps:{title_steps}; --enter-duration:{title_ms}ms; white-space: nowrap; flex: 0 0 auto; margin-left: 6px; color: {title_color}; font-size: {scale_font_size(13)}px; font-weight: 500; line-height: 22px;">{escape(cn_name)}</span>
         </span>
-        <span class="tool-streaming-preview" style="flex: 0 1 auto; min-width: 0; text-align: left; font-size: {scale_font_size(11)}px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: 12px;">{preview_display}{sweep_layers}</span>{badge_html}
+        <span class="tool-streaming-preview"{pending_params} style="--enter-steps:{preview_steps}; --enter-duration:{preview_ms}ms; flex: 0 1 auto; min-width: 0; text-align: left; font-size: {scale_font_size(11)}px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: 12px;">{preview_display}{sweep_layers}</span>{badge_html}
     </div>"""
 
 
@@ -3968,7 +3978,8 @@ _SKELETON_CACHE_MAX = 48
 #   同组书写 → hover 规则从未生效，引用按钮永远 opacity:0，焦点处退回
 #   原生黄框。全部改 :focus + .pointer-focus 排除鼠标来源焦点。
 # 手动开合的最终高度直接同步到外层卡片。
-_SKELETON_CACHE_VERSION = 143
+# 消息卡 ECharts 按绘图区边界换算鼠标坐标。
+_SKELETON_CACHE_VERSION = 146
 
 
 def _js_literal(value) -> str:

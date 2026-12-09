@@ -254,12 +254,12 @@ def test_tool_preview_highlight_travels_across_glyphs(qtbot):
     # 暂停在入场中点，从实际栅格比较左右字形。运行行的位置在揭示期间保持不动。
     baseline = sample(1600)
     js("""window.preview = document.querySelector('.tool-streaming-preview');
-        preview.dataset.enter = '';
+        preview.parentElement.dataset.toolEnter = '';
         preview.style.animationPlayState = 'paused';
-        preview.style.animationDelay = '-180ms';""")
+        preview.style.animationDelay = '-800ms';""")
     half = sample(1600)
     assert half[0] == baseline[0] and half[1] != baseline[1]
-    js("preview.style.animationDelay = '-450ms'")
+    js("preview.style.animationDelay = '-1800ms'")
     assert sample(1600) == baseline
 
 
@@ -282,9 +282,17 @@ def test_tool_preview_sweep_survives_parameter_updates_and_execution(qtbot):
         assert not js("!!document.querySelector('.tool-streaming-spinner,.dfx-ring-turn')")
         reduced = js("matchMedia('(prefers-reduced-motion: reduce)').matches")
         js("window.toolPreview = document.querySelector('.tool-streaming-preview')")
-        assert js("getComputedStyle(toolPreview).animationName") == ("none" if reduced else "tool-preview-enter")
+        assert js("getComputedStyle(toolPreview).animationName") == ("none" if reduced else "tool-text-enter")
         position = "getComputedStyle(toolPreview.firstElementChild).clipPath"
-        assert js("getComputedStyle(document.querySelector('.tool-progress-title')).animationName") == "none"
+        js("window.toolTitle = document.querySelector('.tool-progress-title')")
+        assert js("getComputedStyle(toolTitle).animationName") == ("none" if reduced else "tool-text-enter")
+        if not reduced:
+            assert js("getComputedStyle(toolTitle).animationDuration") == "0.8s"
+            qtbot.wait(520)
+            for label in ("toolTitle", "toolPreview"):
+                clip = js(f"getComputedStyle({label}).clipPath")
+                right = re.search(r" ([\d.]+)%", clip)
+                assert right and 0 < float(right[1]) < 100, clip
         samples = []
         for count in range(20, 40):
             card.update_tool_streaming("cmd", "write", {"_args_len": count})
@@ -294,15 +302,35 @@ def test_tool_preview_sweep_survives_parameter_updates_and_execution(qtbot):
             samples.append(js(position))
         if not reduced:
             assert len(set(samples)) >= 4, samples
-        card.update_tool_streaming("cmd", "write", {"path": "example.txt"})
+        path = "src/rendering/commands/example.txt"
+        card.update_tool_streaming("cmd", "write", {"path": path})
         qtbot.waitUntil(lambda: bool(js("toolPreview.textContent.includes('example.txt')")))
         assert js("toolPreview === document.querySelector('.tool-streaming-preview')")
-        card.finish_tool_streaming("cmd", "write", {"path": "example.txt"})
+        if not reduced:
+            assert js("getComputedStyle(toolPreview).animationDuration") == "2.4s"
+            qtbot.wait(600)
+            assert js("getComputedStyle(toolPreview).clipPath") != js("getComputedStyle(toolTitle).clipPath")
+        card.finish_tool_streaming("cmd", "write", {"path": path})
         name = "getComputedStyle(document.querySelector('.tool-sweep-band')).animationName"
         qtbot.waitUntil(lambda: js("document.querySelector('.tool-streaming-block')?.dataset.streaming") == "false")
         assert js(name) == ("none" if reduced else "tool-preview-sweep")
-        card.append_tool_result("write", {"path": "example.txt"}, result="完成", tool_call_id="cmd")
+        title_x = js("toolTitle.getBoundingClientRect().x")
+        card.append_tool_result("write", {"path": path}, result="完成", tool_call_id="cmd")
         qtbot.waitUntil(lambda: not js("!!document.querySelector('.tool-streaming-preview')"))
+        js("""window.resultRow = document.querySelector('.tool-block[data-tool-call-id="cmd"]')""")
+        assert bool(js("resultRow.hasAttribute('data-just-completed')")) == (not reduced)
+        assert abs(js("resultRow.querySelector('.tool-result-title').getBoundingClientRect().x") - title_x) <= 1
+        assert js("getComputedStyle(resultRow.querySelector('.tool-result-title')).animationName") == "none"
+        assert js("getComputedStyle(resultRow.querySelector('.tool-status-badge')).animationName") == (
+            "none" if reduced else "tool-badge-appear"
+        )
+        if not reduced:
+            assert js("getComputedStyle(resultRow.querySelector('.tool-preview-outgoing')).animationName") == "tool-preview-depart"
+            qtbot.wait(100)
+            alpha = float(js("getComputedStyle(resultRow.querySelector('.tool-status-badge')).opacity"))
+            assert 0 < alpha < 1
+            qtbot.waitUntil(lambda: js("getComputedStyle(resultRow.querySelector('.tool-status-badge')).opacity") == "1")
+            qtbot.waitUntil(lambda: not js("!!resultRow.querySelector('.tool-preview-outgoing')"))
     finally:
         card.cleanup()
 
@@ -731,5 +759,92 @@ def test_streaming_body_reveals_one_burst_across_frames(qtbot, formatted, record
         final_text = expected + delta + "最终一批。" * 50
         qtbot.waitUntil(lambda: js("document.querySelector('#content-placeholder').textContent.trim()") == final_text)
         assert js("window._v2tw.buf.length === 0")
+    finally:
+        card.cleanup()
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_message_chart_hover_hits_painted_point_after_scrolling(qtbot, qapp):
+    import json
+
+    from PIL import Image, ImageChops
+    from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
+
+    from app.widgets.message_card import MessageCard
+
+    area = QScrollArea()
+    qtbot.addWidget(area)
+    area.resize(640, 460)
+    area.setWidgetResizable(True)
+    area.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+    body = QWidget()
+    layout = QVBoxLayout(body)
+    layout.setAlignment(Qt.AlignTop)
+    area.setWidget(body)
+    card = MessageCard("assistant", animate_entry=False)
+    layout.addWidget(card)
+    area.show()
+    option = {
+        "animation": False, "tooltip": {"trigger": "item", "formatter": "{b}", "transitionDuration": 0},
+        "xAxis": {"min": 0, "max": 10}, "yAxis": {"min": 0, "max": 10},
+        "series": [{"type": "scatter", "symbolSize": 20, "itemStyle": {"color": "#fc09be", "opacity": 1},
+                    "data": [{"name": "marker", "value": [6, 5]}]}],
+    }
+    fence = "\n```echarts\n" + json.dumps(option) + "\n```\n"
+    card.set_content(fence + "\n\n".join(["间隔段落"] * 90) + "\n" + fence)
+    card.ensure_rendered()
+    view = card.viewer
+    js = view._run_js_sync
+
+    def painted_point():
+        image = area.viewport().grab().toImage().convertToFormat(QImage.Format_RGBA8888)
+        rgba = Image.frombytes("RGBA", (image.width(), image.height()), image.bits().asstring(image.sizeInBytes()))
+        # 从 Qt 已经画出的散点独立取得鼠标位置。
+        diff = ImageChops.difference(rgba.convert("RGB"), Image.new("RGB", rgba.size, (252, 9, 190)))
+        red, green, blue = diff.split()
+        box = ImageChops.lighter(ImageChops.lighter(red, green), blue).point(lambda v: 255 if v < 3 else 0).getbbox()
+        if box:
+            ratio = image.devicePixelRatioF()
+            return QPoint(round((box[0] + box[2] - 1) / (2 * ratio)), round((box[1] + box[3] - 1) / (2 * ratio)))
+
+    try:
+        qtbot.waitUntil(lambda: view._is_js_ready and js(
+            "[...document.querySelectorAll('.echarts-container')].filter(el => el._echartInited).length"
+        ) == 2, timeout=20000)
+        js("""window.charts = [...document.querySelectorAll('.echarts-container')].map(el => el._chartInstance);
+            charts.forEach((chart, index) => {
+                chart.getZr().on('mousemove', e => { window.hoverXY = [index, e.offsetX, e.offsetY]; });
+                chart.on('mousemove', e => { window.hoverItem = [index, e.name]; });
+            });""")
+        for index in [0, 1, 0]:
+            area.verticalScrollBar().setValue(area.verticalScrollBar().maximum() if index else 0)
+            qtbot.waitUntil(lambda: view._band_pending is None and bool(view._paint_y) == bool(index)
+                            and painted_point() is not None, timeout=8000)
+            frames = []
+            view.captureFrame(frames.append)
+            qtbot.waitUntil(lambda: bool(frames), timeout=8000)
+            point = view.mapFrom(area.viewport(), painted_point())
+            js("window.hoverXY = null; window.hoverItem = null")
+            qapp.sendEvent(view, QMouseEvent(QEvent.MouseMove, QPointF(point), Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+            qtbot.waitUntil(lambda: bool(js("window.hoverXY != null")), timeout=5000)
+            expected = js(f"charts[{index}].convertToPixel({{seriesIndex: 0}}, [6, 5])")
+            actual = js("window.hoverXY")
+            assert actual[0] == index and actual[1:] == pytest.approx(expected, abs=2), (
+                actual, expected, point, view._paint_y, view.devicePixelRatioF())
+            assert js("window.hoverItem") == [index, "marker"]
+            # tooltip 的显示位置也应贴近图上的散点。
+            def tooltip_near_point():
+                return bool(js(f"""(() => {{
+                    const chart = charts[{index}];
+                    const tip = [...chart.getDom().children].find(el => el.domBelongToZr);
+                    if (!tip || !tip.textContent.includes('marker') || getComputedStyle(tip).visibility !== 'visible')
+                        return false;
+                    const plot = chart.getZr().painter.getViewportRoot().getBoundingClientRect();
+                    const box = tip.getBoundingClientRect();
+                    const x = plot.left + {actual[1]}, y = plot.top + {actual[2]};
+                    return Math.max(box.left - x, x - box.right, box.top - y, y - box.bottom) <= 22;
+                }})()"""))
+
+            qtbot.waitUntil(tooltip_near_point)
     finally:
         card.cleanup()
