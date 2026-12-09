@@ -1,14 +1,6 @@
 # -*- coding: utf-8 -*-
 """renderer 崩溃自愈错峰队列。
 
-背景（2026-09-16 0xC0000409 连锁）
-----------------------------------
-单 renderer 承载全部卡片（``--renderer-process-limit``）时，renderer 崩溃会让
-**所有**卡片同帧收到 ``renderCrashed``。旧实现每张卡即刻 ``_try_restore_context``
-（重载骨架 + 全量补渲），N 张卡的重载请求挤在同一个事件循环批次里齐发，
-把刚重启的 Chromium 线程再次压垮 → renderer 二次自杀 → 进程级死亡
-（STATUS_STACK_BUFFER_OVERRUN）。
-
 本队列把「同帧齐发」改成「错峰串行」：全局单例登记待自愈 viewer，
 QTimer 每 ``_MIN_INTERVAL_MS`` 拍只恢复一张，可见者优先（用户先看到内容）。
 
@@ -37,7 +29,7 @@ from loguru import logger
 from PyQt5.QtCore import QTimer
 from PyQt5.QtWidgets import QApplication
 
-# 每拍最小间隔：500ms 给 Chromium 侧 renderer 重启留出喘息窗口。
+# 每拍最小间隔：500ms 给 Servo 宿主重启留出喘息窗口。
 # 与既有 ``_schedule_context_restore`` 的 500ms 恢复延迟同节奏。
 _MIN_INTERVAL_MS = 500
 

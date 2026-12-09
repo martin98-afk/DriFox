@@ -63,15 +63,12 @@ to_remove_linux = [
     "PyQt5/Qt5/qml/QtPositioning",
     "PyQt5/Qt5/qml/QtMultimedia",
     "PyQt5/Qt5/qml/QtAudioEngine",
-    "PyQt5/Qt5/resources/qtwebengine_devtools_resources.pak",
-    "PyQt5/Qt5/resources/qtwebengine_resources_200p.pak",
-    "PyQt5/Qt5/resources/qtwebengine_resources_100p.pak",
 ]
 # Windows 专用（.dll 文件）
 to_remove_windows = [
     "numpy",
     "PyQt5/Qt5/bin/Qt5XmlPatterns.dll",
-    # 内置 WebEngine 优先加载 WOFF2，KaTeX 的每个字形系列均随包提供该格式。
+    # KaTeX 样式优先加载 WOFF2，KaTeX 的每个字形系列均随包提供该格式。
     "app/resources/web/vendor/katex/fonts/*.woff",
     "app/resources/web/vendor/katex/fonts/*.ttf",
     # 注意：libEGL.dll/libGLESv2.dll/d3dcompiler_47.dll 是 ANGLE 三件套，必须保留。
@@ -100,9 +97,6 @@ to_remove_windows = [
     "PyQt5/Qt5/qml/QtTest",
     "PyQt5/Qt5/qml/QtWebSockets",
     "PyQt5/Qt5/qml/QtQuick.2",
-    "PyQt5/Qt5/resources/qtwebengine_devtools_resources.pak",
-    "PyQt5/Qt5/resources/qtwebengine_resources_200p.pak",
-    "PyQt5/Qt5/resources/qtwebengine_resources_100p.pak",
 ]
 # macOS 专用（.framework 目录）
 to_remove_macos = [
@@ -126,8 +120,6 @@ to_remove_macos = [
     "PyQt5/Qt5/lib/QtQuickTemplates2.framework",
     "PyQt5/Qt5/lib/QtQuickShapes.framework",
     "PyQt5/Qt5/lib/QtLocation.framework",
-    # QtPositioning 保留 —— QtWebEngineWidgets.abi3.so 依赖 @rpath/QtPositioning
-    # "PyQt5/Qt5/lib/QtPositioning.framework",
     # qml 目录（对应 Windows 的 qml 清理项）
     "PyQt5/Qt5/qml/QtQuick",
     "PyQt5/Qt5/qml/QtQuick3D",
@@ -245,9 +237,10 @@ def hidden_imports():
 vendor_dir = "app/resources/web/vendor"
 bundle_data = [
     ("app/resources/web/servo-scrollbars.js", "app/resources/web"),
+    ("app/resources/web/servo-svg-motion.js", "app/resources/web"),
     ("plugins", "plugins"),
     *((f"{vendor_dir}/{name}", vendor_dir) for name in (
-        "chromium83-polyfill.js", "mermaid-svg-metrics.js", "mermaid.min.js", "echarts.min.js", "echarts-wordcloud.min.js",
+        "canvg.min.js", "canvg-notices.txt", "mermaid-svg-metrics.js", "mermaid.min.js", "echarts.min.js", "echarts-wordcloud.min.js",
     )),
     (f"{vendor_dir}/katex", f"{vendor_dir}/katex"),
 ]
@@ -380,6 +373,8 @@ _MAC_INFO_PLIST = {
     # macOS TCC 麦克风权限描述。缺此键时系统不弹授权弹窗、直接拒绝请求，
     # 录音流程能跑通但全程为数字静音（peak=0），表现为「点了没反应」。
     # 插件 voice-input 的 macOS 录音后端（AVFoundation）依赖本声明。
+    "NSLocationUsageDescription": "网页获得您的授权后，可使用系统定位服务获取当前位置。",
+    "NSLocationWhenInUseUsageDescription": "网页获得您的授权后，可使用系统定位服务获取当前位置。",
     "NSMicrophoneUsageDescription": (
         "DriFox 需要使用麦克风录制您的语音，用于语音听写功能"
         "（录音文件仅用于您配置的语音识别服务转文字）。"
@@ -394,7 +389,7 @@ def inject_macos_info_plist(dist_path):
     CLI 参数表没有 info_plist 入口，故此处后置重写 plist 并重签。
 
     重签必须递归处理内层二进制：Contents/Frameworks 下游有 Qt framework、
-    QtWebEngineProcess 等可执行体，只签外层会使签名与内层不一致。
+    Servo 宿主等可执行体，只签外层会使签名与内层不一致。
     不做重签则签名密封（CodeResources）与 Info.plist 实际内容不符，
     启动时 Gatekeeper 可能直接拒绝。
     """

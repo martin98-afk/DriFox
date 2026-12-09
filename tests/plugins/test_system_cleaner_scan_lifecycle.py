@@ -171,7 +171,9 @@ def test_memory_release_finishes_on_main_thread(qapp, monkeypatch):
     _scanner, _cleaner, cards = _load_mods()
     monkeypatch.setattr(cards, "_release_memory_light", lambda: None)
     monkeypatch.setattr(cards, "_release_memory_deep_core", lambda: 3)
-    monkeypatch.setattr(cards, "_kill_qwebengine_processes", lambda: 2)
+    from app.widgets.webview_pool import WebViewPool
+    released = []
+    monkeypatch.setattr(WebViewPool.get_instance(), "clear", lambda: released.append(True))
     monkeypatch.setattr(cards, "_get_process_memory", lambda: 100)
     card = cards.SystemCleanerCard()
     try:
@@ -179,6 +181,7 @@ def test_memory_release_finishes_on_main_thread(qapp, monkeypatch):
         assert card._is_releasing_mem  # 触发后即处于释放中
         # 覆盖拍2 延迟 120ms + 后台线程 + queued 信号回投
         _drain_events(1500)
+        assert released == [True]
         assert not card._is_releasing_mem  # 收尾必须发生
         assert card._mem_release_btn.isEnabled()
         assert card._mem_release_btn.text() != "释放中…"

@@ -478,23 +478,6 @@ class MessageCard(SimpleCardWidget):
     _FOOTER_SLOW_STREAK_LIMIT = 3
     _FOOTER_SLOW_EMA_ALPHA = 0.5
 
-    @property
-    def _renderer_pid(self) -> int:
-        """renderer 进程 PID（转发 viewer；B4 强回收链路读 card._renderer_pid）。
-        历史上 card 层只清零不转发，导致 _unloaded_pids 恒空、强回收从未生效。"""
-        v = self.__dict__.get("viewer")
-        if v is not None:
-            try:
-                return getattr(v, "_renderer_pid", 0) or 0
-            except RuntimeError:
-                return 0
-        return self.__dict__.get("_renderer_pid_cache", 0)
-
-    @_renderer_pid.setter
-    def _renderer_pid(self, value: int) -> None:
-        # cleanup 的「清零」语义改为缓存兜底值：viewer 已摘除后仍需可读
-        self.__dict__["_renderer_pid_cache"] = int(value or 0)
-
     def __init__(
         self,
         role: str,
@@ -4360,19 +4343,7 @@ class MessageCard(SimpleCardWidget):
                         continue
 
     def _is_effectively_visible(self) -> bool:
-        """判断本卡片是否真正显示在屏幕上（有有效父 native window 供 QWebEngineView 附着）。
-
-        仅用 isVisible() 不可靠：批量建标签页时，被 QStackedWidget 挤出 current 的
-        隐藏页在某些时序下 isVisible() 仍返回 True，导致 QWebEngineView（Windows 上
-        创建原生 HWND 子窗口）在缺少有效父句柄时弹出独立原生窗口（幽灵窗口/白窗一闪而过）。
-        故直接检查本卡片是否在其所在 QStackedWidget 的当前页子树中。
-
-        注意：必须遍历**所有**父链上的 QStackedWidget，而不是只检查第一个。
-        Tab 管理器有嵌套两层 QStackedWidget——窗口级 _content_area 与外层覆盖级
-        _content_stack（index 0 对话区 / index 1 系统卡片覆盖层）。若只检查第一层，
-        覆盖层打开时（如项目选择卡片）对话区实际隐藏，但窗口级 currentWidget 仍是
-        当前窗口 → 误判可见 → 创建 QWebEngineView 弹出幽灵窗口。
-        """
+        """只为当前显示的页创建正文，覆盖层或内层标签隐藏时延后加载。"""
         top = self.window()
         if top is None or not top.isVisible():
             return False
@@ -4433,8 +4404,6 @@ class MessageCard(SimpleCardWidget):
         v.contextLost.connect(self._on_webengine_context_lost)
         v.contextRestored.connect(self._on_webengine_context_restored)
         v.needRecreate.connect(self._on_webengine_need_recreate)
-        # 安装对话框过滤
-        v._install_dialog_filter()
 
     def _disconnect_viewer_signals(self):
         """断开 viewer → 卡片的全部信号（池化复用 / 摘除 viewer 前调用）。"""
@@ -4630,10 +4599,6 @@ class MessageCard(SimpleCardWidget):
                     # 直接挂到最终布局宿主，避免 WebEngine 先在卡片上显示，再隐藏换父。
                     pooled.setParent(self._viewer_layout.parentWidget())
                     pooled.setUpdatesEnabled(True)
-                    # [白卡修复] 第二次跨顶层 reparent（隐藏宿主 → 本卡）已完成：
-                    # 重申透明合成，防 Windows 原生 HWND 迁移后 Chromium 透明丢失
-                    # （复用卡 HTML 区白底固化，气泡正常仅内容区变白）。
-                    pooled.ensure_transparent_composition()
                     # 🛡️ 与 detach_viewer 的 hide() 成对：显式隐藏过的 widget 不会
                     # 随父控件 show() 自动恢复可见，复用时必须显式 show()，
                     # 否则卡片区域是一片空白（viewer 存在但不可见）。
@@ -5077,7 +5042,9 @@ class MessageCard(SimpleCardWidget):
             )
             # 思考（含闭合片段）、工具和未闭合插件内容交给对应渲染器，避免闪入正文。
             # v1 的即时纯文本写入绕过 Markdown，遇到 SVG 后让完整块渲染接管。
-            if not self.viewer._render_v2 and ("<svg" in (carry + chunk).lower() or "<style" in (carry + chunk).lower()):
+            if getattr(self.viewer, "_render_v2", True) is False and (
+                "<svg" in (carry + chunk).lower() or "<style" in (carry + chunk).lower()
+            ):
                 self._proto_state["svg_markup"] = True
             if (
                 self._streaming
@@ -6984,7 +6951,6 @@ class MessageCard(SimpleCardWidget):
         except RuntimeError:
             pass
         # [B4-强回收] 防悬挂：MessageCard 清理时同步清零 renderer PID
-        self._renderer_pid = 0
         self.viewer = None  # 释放 viewer 引用，允许 GC
 
         # 清理大数据缓存

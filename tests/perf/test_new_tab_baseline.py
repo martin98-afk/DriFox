@@ -32,11 +32,6 @@ from pathlib import Path
 
 import pytest
 
-# pytest 全局夹具强制使用离屏 Qt。这个基准原本依赖真实 WebEngine 窗口，
-# 在离屏平台创建 QWebEngineView 会触发原生崩溃，也会违反测试不触碰桌面的约束。
-if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
-    pytest.skip("真实 WebEngine 窗口基准不在桌面隔离测试进程中运行", allow_module_level=True)
-
 # ── Qt 属性必须在 QApplication 创建前设置（与 main.py 对齐）──────────────────
 from PyQt5.QtCore import Qt, QEventLoop, QTimer
 from PyQt5.QtWidgets import QApplication, QWidget
@@ -47,7 +42,6 @@ QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
 
 # QtWebEngine 类必须在 QCoreApplication 实例化前导入（main.py 同款约束）
-from PyQt5.QtWebEngineWidgets import QWebEnginePage, QWebEngineSettings, QWebEngineView  # noqa: E402,F401
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 N_ROUNDS = 25  # 基线重复次数（P25/中位数/最大值；25 轮使 P25 运行间偏差 <5%）
@@ -313,7 +307,6 @@ def _spawn_and_measure(tm, source):
 
 @pytest.fixture(scope="module")
 def tab_env():
-    from app.core.infra.webengine_profile import init_shared_web_profile
     from app.utils.render_env import apply_render_env, default_config_path
 
     # 渲染环境 → 环境变量（QT_OPENGL=angle 等，绕开 Intel OpenGL ICD 崩溃路径）
@@ -325,7 +318,6 @@ def tab_env():
 
     app = QApplication.instance() or QApplication([])
     app.setStyle("Fusion")
-    init_shared_web_profile(parent=app)
 
     from app.main_widget import OpenAIChatToolWindow
     from app.widgets.tab_manager_window import TabManagerWindow

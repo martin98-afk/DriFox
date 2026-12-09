@@ -12,9 +12,7 @@ from PyQt5.QtWidgets import QApplication
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 app = QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 
-init_shared_web_profile(app)
 print("profile ok", flush=True)
 
 from app.widgets.message_card import MessageCard  # noqa: E402

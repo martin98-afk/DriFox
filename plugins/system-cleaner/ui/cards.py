@@ -8,7 +8,6 @@
 """
 
 from datetime import datetime
-import threading
 from typing import Callable, Dict, Optional, Tuple
 
 from PyQt5.QtCore import (
@@ -52,7 +51,6 @@ from .scanner import (
     _drifox_dir,
     _format_size,
     _get_process_memory,
-    _kill_qwebengine_processes,
     _release_memory_deep_core,
     _release_memory_light,
 )
@@ -278,7 +276,6 @@ class SystemCleanerCard(QWidget):
     closed = pyqtSignal()
     # 内存释放收尾信号：拍3 后台线程完成时 emit，跨线程自动 queued 回主线程。
     # 后台线程没有 Qt 事件循环，不能在那里调 QTimer.singleShot（回调永不执行）。
-    _mem_release_finished = pyqtSignal(object, int, int)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -301,7 +298,6 @@ class SystemCleanerCard(QWidget):
         self._ctx_danger = "#e34c4c"
         self._ctx_is_dark = isDarkTheme()
 
-        self._mem_release_finished.connect(self._finish_memory_release)
         self._setup_ui()
         self._apply_fallback_theme()
 
@@ -826,65 +822,36 @@ class SystemCleanerCard(QWidget):
     # ── 内存释放 ──
 
     def _on_memory_release(self):
-        """深度释放进程内存并归还给操作系统。
-
-        分拍执行（2026-09-11）：整个释放链含全代 GC、工作集修剪、终止 WebEngine
-        子进程等高危原生操作。原先同步塞在鼠标事件里，「GC 连带析构 QObject」「堆
-        修剪遍历」会与 Chromium 后台线程在途回调（console 上报等）撞在同一拍，是
-        crash_*.log 中 scanner.py:317/328 处 9 次 access violation 闪退的根因
-        （其中一次直接崩在 message_card 的 javaScriptConsoleMessage 回调里）。
-        现拆成两拍：轻清理 → 事件循环排干 120ms（在途回调、deleteLater 落地）→
-        再执行 GC/堆归还/杀进程，既缩小竞态窗口，也避免按钮点击期间 UI 冻结数秒。
-        """
+        """先清缓存，再释放空闲网页并回收 Python 堆。"""
         if self._is_releasing_mem:
             return
 
         self._is_releasing_mem = True
         self._mem_release_btn.setEnabled(False)
         self._mem_release_btn.setText("释放中…")
-        self._set_status("深度清理内存 + WebEngine 进程中…")
+        self._set_status("释放内存与空闲网页中…")
 
         mem_before = _get_process_memory()
         _release_memory_light()
 
-        # ── 分三拍（2026-10-31 运行日志驱动）──
-        # 拍1（本帧）：轻清理。
-        # 拍2（+120ms 主线程）：GC 全代 + 工作集修剪。留主线程是因为 gc.collect(2)
-        #   回收期间暂停全部线程，换到后台只是把停顿挪个位置，主线程照样卡；
-        #   而它确实需要「事件循环已排干在途回调」这个前置（既有崩溃修复）。
-        # 拍3（后台线程）：`_kill_qwebengine_processes` 的 psutil.process_iter
-        #   全系统遍历。这是真实的阻塞式 IO（逐个 OpenProcess 取 pid/name/ppid），
-        #   实测主线程阻塞 501ms，栈顶落在 psutil._pswindows.ppid。它只碰 OS
-        #   进程句柄，不碰任何 QObject，放后台是安全的。
-        # 收尾回主线程，所有 UI 写操作 + sip 活性硬判都在那里。
         def _deep_core_on_main():
+            from PyQt5 import sip
+            from app.widgets.webview_pool import WebViewPool
+
+            if sip.isdeleted(self):
+                return
+            pool = WebViewPool.get_instance()
+            pages = pool.size(light=True) + pool.size(light=False)
+            pool.clear()
             try:
                 collected = _release_memory_deep_core()
-            except Exception:  # noqa: BLE001 — 主线程阶段失败不能吞掉按钮复位
+            except Exception:
                 collected = 0
-
-            def _kill_in_background():
-                try:
-                    killed = _kill_qwebengine_processes()
-                except Exception:  # noqa: BLE001
-                    killed = 0
-                try:
-                    # 跨线程回主线程只能走信号（auto queued connection）。
-                    # b47875df 曾在此调 QTimer.singleShot(0, ...)：daemon 线程无
-                    # 事件循环，回调永不执行，按钮永久卡「释放中…」。
-                    self._mem_release_finished.emit(mem_before, collected, killed)
-                except RuntimeError:
-                    pass  # 卡片已销毁，无需收尾
-
-            threading.Thread(
-                target=_kill_in_background,
-                daemon=True,
-                name="cleaner-kill-webengine",
-            ).start()
+            self._finish_memory_release(mem_before, collected, pages)
 
         QTimer.singleShot(120, _deep_core_on_main)
 
-    def _finish_memory_release(self, mem_before, collected, killed_procs):
+    def _finish_memory_release(self, mem_before, collected, released_pages):
         """深度释放完成后的主线程收尾（按钮文案 / 状态 / 刷新）。
 
         单独成方法是为了让 QTimer 回调里只有一个方法调用：卡片在后台线程
@@ -913,8 +880,8 @@ class SystemCleanerCard(QWidget):
                 parts.append(f"释放 {_format_size(freed_mem)}")
             if collected:
                 parts.append(f"回收 {collected} 对象")
-            if killed_procs:
-                parts.append(f"结束 {killed_procs} 个 WebEngine 进程")
+            if released_pages:
+                parts.append(f"释放 {released_pages} 个空闲网页")
             self._mem_release_btn.setText(f"{' · '.join(parts) if parts else '清理完成'}")
 
             self._refresh_memory()

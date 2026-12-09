@@ -284,13 +284,13 @@ registry.register_card_inline_panel("my-plugin", "my-report", ReportPanel, title
 
 Windows 宿主使用 GUI 子系统，内置 Surfman 0.14.0 回移了上游 #427 的隐藏 WGL 初始化窗口修复。Windows 帧使用分页文件共享内存传给 Qt，宿主收到绘制回执后复用该内存。隐藏卡片暂停画面回读。整张消息的 PNG 导出分段等待 Servo 合成完毕后再截图。每个视图在系统已知文件夹 LocalAppDataLow 下创建独立的临时存储，视图销毁时回收。中文字体回退采用 DirectWrite 返回的已安装字体本地化名称。
 
-滚动和流式输出由可视区渲染配额控制。离屏卡片保留占位高度，可复用的视图进入有容量上限和空闲期限的池。销毁视图时，主线程通过管道请求其专属 Servo 宿主退出，随后继续处理界面事件。若宿主在一秒后仍未退出，仅终止该视图的进程。宿主退出后释放临时文档和存储目录。切换会话时释放旧消息引用，并保留有界的 Markdown 渲染缓存与文本 token 估算缓存，供下次打开时复用。主程序默认关闭用于诊断的进程树周期采样。
+同一聊天面板的本地消息卡共享一个 Servo 宿主，每张卡片有独立的页面编号。独立浏览器和远程网页保持各自的宿主。离屏卡片可暂停帧回读，可复用的页面进入有容量和空闲期限的池。销毁共享页面只关闭对应编号，最后一页关闭后退出宿主。主程序在后台每 45 秒采样进程 RSS，开启内存诊断时为 3 秒。内存承压时优先回收空闲视图和远离视口的卡片，保留当前输出。切换会话保留有界的 Markdown 渲染缓存和 token 估算缓存。
 
 Windows x64 媒体版在构建时读取 `GSTREAMER_1_0_ROOT_MSVC_X86_64`。将它设为 GStreamer MSVC x86_64 的 SDK 根目录（需同时具备 runtime 和 devel），再运行 `python build.py`。发行包在 `native/bin` 随 Servo 一起携带上游插件清单对应的 DLL、运行依赖和许可证。用户可以直接播放由这些编解码器支持的 HTML 音视频。未设置 SDK 路径时构建体积较小的基础版。Servo 0.8 的 MediaSource API 仍未实现，需要它的播放器可能只显示页面。
 
 Linux 发行构建检测到 GStreamer 开发库时会启用媒体后端。手动构建可在 Cargo 命令末尾加 `--features media-gstreamer`。Debian 12 编译环境需要 `pkg-config`、`libgstreamer1.0-dev`、`libgstreamer-plugins-base1.0-dev` 和 `libgstreamer-plugins-bad1.0-dev`。播放 H.264 MP4 需要运行环境提供 GStreamer 的 base、good、bad 插件与 libav 解码器。
 
-历史卡片恢复占位高度时会重测一次正文，即使正文高度与上次相同，也会恢复卡片的自然高度。简洁模式的工具分组标题直接绘制 SVG 图标。运行中的工具圆环使用 CSS 旋转动画，并遵循系统减少动态效果的设置。助手消息卡片按完整正文高度布局，由外层聊天列表滚动。Servo 绘制可见区域及其上下预留区，每帧的预算为 1200 万物理像素、单边 16000 物理像素。长图导出按段绘制。
+历史卡片恢复占位高度时会重测一次正文，即使正文高度与上次相同，也会恢复卡片的自然高度。简洁模式的工具分组标题直接绘制 SVG 图标。运行中的工具圆环与标题垂直居中。参数预览或进度徽标更新时保留正在旋转的图标，整行重建时按页面时间恢复角度。参数接收完成后圆环停止并隐藏，网页端遵循系统减少动态效果的设置。助手消息卡片按完整正文高度布局，由外层聊天列表滚动。Servo 绘制可见区域及其上下预留区，每帧的预算为 1200 万物理像素、单边 16000 物理像素。长图导出按段绘制。
 
 设置中的「渲染」页显示默认网页内核。Windows 的桌面图形后端和共享 Qt 图形上下文开关只影响桌面界面，重启后生效。旧配置中的 Chromium 滚动、内存和进程参数由 Servo 忽略。
 
@@ -305,6 +305,13 @@ Servo 的普通网页在内容溢出时显示可拖动的横向或纵向滑块�
 点击聊天卡片的「放大查看」时，SVG 会带上聊天页实际使用的填充色、描边、字体和箭头引用。Mermaid 先用 SVG 文本排版节点和分支标签。聊天内预览由宿主用系统字体将文字转为矢量轮廓，图表工具仍能读取含文本的原始 SVG。普通 SVG 的保存源文件保留原始主题变量。图表查看页用系统字体把 SVG 文字转换成显示用的字形路径，缩放、拖动时保留节点文字；导出继续使用带文本的图源。窗口大小改变时才重新适配图表，SVG 和 Mermaid 的 PNG 由宿主用 resvg 按原图尺寸的三倍绘制，平移和缩放不影响导出范围。
 
 ### 插件 WebView
+
+Servo 0.8 的插件视图支持中文输入法、触控笔与多点触摸、网页表单控件以及系统主题。页面可使用 WebGL、WebGPU、WebCrypto 和 Brotli 压缩流。设备相关功能需要运行平台提供对应驱动和系统服务。
+
+- `page().setUserContent(scripts, styles, remote=False)` 替换该视图下次导航时注入的脚本和样式。默认作用于本地页，HTTP(S) 页通过 `remote=True` 单独配置。传入空列表清除注入内容。
+- `page().siteData(callback)` 返回站点名称及 Cookie、本地存储和会话存储标志。用列表返回的名称调用 `clearSiteData(site, callback)` 可清除该站点的数据。`cacheEntries(callback)` 和 `clearHttpCache()` 操作宿主的 HTTP 缓存。`setNetworkOnline(bool)` 更新网页的在线状态及相应 DOM 事件。
+- `attachInspector()` 和 `detachInspector()` 成对订阅调试信息，`diagnosticMessage(level, text)` 提供控制台和网络请求。网页的 `mediaSessionChanged`、`fullScreenChanged` 和 `statusTextChanged` 可供插件处理。
+- `setAccessibilityActive(True)` 后，`accessibilityTreeUpdated` 交付 AccessKit 增量树更新。`accessibilityAction(action)` 转发符合当前 Servo 版本的 AccessKit 动作。停用时传入 `False`。插件负责把树接到其辅助技术界面。
 
 新插件可通过 `from app.plugins.sdk import WebView` 创建 Servo 视图。支持 `setHtml(html, baseUrl)`、`load(QUrl)`、`setUrl(QUrl)`、`url()`、`title()`、`reload()`、`urlChanged(QUrl)`、`titleChanged(str)`、`loadStarted()`、`loadFinished(bool)` 和 `page().runJavaScript / toHtml / toPlainText`。本地生成文档与 HTTP(S) 页面使用不同进程。HTML 的 baseUrl 用于解析相对地址，文档自身的安全源仍是临时文件。对于多文件页面，可直接加载 HTML 文件，或把以斜杠结尾的素材目录 URL 传给 `setHtml`。CSS、普通脚本与图片均按页面的基址解析。鼠标悬停时，Servo 将网页命中的光标形状传给 Qt，包括链接手形、文本插入符、抓手和调整尺寸光标。
 

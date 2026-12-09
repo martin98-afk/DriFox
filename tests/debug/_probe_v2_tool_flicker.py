@@ -39,9 +39,7 @@ apply_render_env(default_config_path())
 
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 
-init_shared_web_profile(parent=app)
 
 
 def spin(seconds: float) -> None:

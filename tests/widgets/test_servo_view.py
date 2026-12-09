@@ -438,3 +438,34 @@ def test_shared_host_restart_and_window_isolation(qtbot):
         view.runJavaScript("document.title", lambda value, key=index: results.update({key: value}))
     qtbot.waitUntil(lambda: len(results) == 3)
     assert results == {0: "重新加载", 1: "卡片1", 2: "卡片2"}
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_shared_frame_updates_only_changed_rows_and_preserves_pixels(qtbot, monkeypatch):
+    view = ServoView(transparent=True)
+    qtbot.addWidget(view)
+    view.resize(200, 160)
+    view.show()
+    rows = []
+    present = view._present_frame
+
+    def record(pixels, width, height, first=0, end=None, generation=None):
+        present(pixels, width, height, first, end, generation)
+        if generation is not None:
+            rows.append((first, end))
+
+    monkeypatch.setattr(view, "_present_frame", record)
+    view.setHtml('<style>*{margin:0}#stripe{height:12px;background:red}header{height:90px;background:blue}</style>'
+                 '<header></header><div id="stripe"></div>')
+    dpr = view.devicePixelRatioF()
+    x, y = round(50*dpr), round(96*dpr)
+    qtbot.waitUntil(lambda: view._image.height() > y and view._image.pixelColor(x, y).name() == "#ff0000")
+    rows.clear()
+    view.runJavaScript("document.getElementById('stripe').style.background='transparent'")
+    qtbot.waitUntil(lambda: view._image.pixelColor(x, y).alpha() == 0)
+    assert view._image.pixelColor(x, round(40*dpr)).name() == "#0000ff"
+    assert any(round(90*dpr)-1 <= first < end <= round(102*dpr)+1 for first, end in rows)
+    view.setFramesPaused(True)
+    view.setFramesPaused(False)
+    qtbot.waitUntil(lambda: view._image.height() > y and view._image.pixelColor(x, round(40*dpr)).name() == "#0000ff")
+    assert view._image.pixelColor(x, y).alpha() == 0

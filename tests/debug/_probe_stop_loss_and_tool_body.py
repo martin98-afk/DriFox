@@ -53,10 +53,8 @@ def _tokens_in(text):
 
 
 def main():
-    from app.core.infra.webengine_profile import init_shared_web_profile
     from app.widgets.message_card import MessageCard
 
-    init_shared_web_profile()
 
     card = MessageCard("assistant")
     card.resize(900, 760)

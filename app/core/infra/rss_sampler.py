@@ -1,17 +1,5 @@
 """进程 RSS 后台采样器（主线程零 psutil 调用）。
 
-动机
-----
-``psutil.Process().memory_info()`` 与 ``children(recursive=True)`` 每次调用都要遍历
-系统进程表并对**每个**子进程发起一次系统调用。WebEngine 场景下常驻 10-30 个
-Chromium 子进程，单次全量采样实测 20-80ms。
-
-原实现在流式渲染的**每个 content chunk** 都调用一次：
-``_on_content_received`` → ``_maybe_strong_recycle`` → ``_over_memory_threshold``
-→ ``_web_children_rss_mb``。chat_worker 的批处理阈值是 80ms，即采样周期与
-chunk 周期同量级 —— 主线程有 25%-50% 的时间花在遍历进程表上，这是流式
-输出卡顿的直接原因之一（kill 冷却 60s 只挡住 kill 动作，挡不住采样）。
-
 方案
 ----
 把采样搬到后台 daemon 线程，主线程只读「最近一次采样结果」，永不执行
@@ -142,11 +130,13 @@ class RssSampler:
         self._last_sync_sample_at = 0.0
 
     # ── 生命周期 ──────────────────────────────────────────────
-    def ensure_started(self) -> None:
+    def ensure_started(self, interval_s=None) -> None:
         """启动采样线程（幂等）。可在任意线程调用。"""
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return
+            if interval_s is not None:
+                self._interval_s = interval_s
             self._stop_event.clear()
             t = threading.Thread(
                 target=self._run,
@@ -161,6 +151,12 @@ class RssSampler:
         self._stop_event.set()
 
     # ── 读取接口（主线程调用，零 psutil）────────────────────────
+    def cached_totals(self) -> tuple[float, float]:
+        snapshot = self._sample
+        if snapshot is None or time.monotonic() - snapshot.at > 2 * self._interval_s:
+            return 0.0, 0.0
+        return snapshot.rss_mb, snapshot.web_rss_mb
+
     def rss_mb(self) -> float:
         """主进程 RSS（MB）。不可用时返回 0.0。"""
         s = self._current_sample()
@@ -236,7 +232,7 @@ class RssSampler:
             for child in self_proc.children(recursive=True):
                 try:
                     name = (child.name() or "").lower()
-                    if name.removesuffix(".exe") == "drifox-servo-host" or "webengine" in name or "chrome" in name:
+                    if name.removesuffix(".exe") == "drifox-servo-host":
                         mb = child.memory_info().rss / (1024 * 1024)
                         web_total += mb
                         web_by_pid[child.pid] = mb

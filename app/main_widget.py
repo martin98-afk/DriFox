@@ -106,25 +106,12 @@ from app.core.infra import memory_governor
 from app.core.infra.memory_governor import (
     _MAX_GLOBAL_RENDERED_PAGES,
     _MAX_RENDERED_CARDS,
-    _MEM_THRESHOLD_TOTAL_MB,
-    _MEM_THRESHOLD_TOTAL_MB_ACTIVE,
     _MIN_RENDERED_CARDS_PER_WINDOW,
     _MIN_RENDERED_CARDS_PER_WINDOW_FLOOR,
-    _OFFSCREEN_BATCHES_FOR_KILL,
-    _OFFSCREEN_BATCHES_FOR_KILL_ACTIVE,
-    _UNLOADED_PIDS_MAX,
-    _WEB_MEM_THRESHOLD_MB,
-    _WEB_MEM_THRESHOLD_MB_ACTIVE,
-    _KILL_BATCH_MAX,
-    _KILL_COOLDOWN_S,
-    _LRU_RENDERER_KEEP,
-    _LRU_RENDERER_KEEP_ACTIVE,
-    _MAIN_RSS_GATE_SOFT_MB,
     _cleanup_global_lru_caches,
     _is_sip_deleted,
     effective_render_quota,
 )
-from app.core.infra.rss_sampler import rss_sampler
 from app.core.infra.token_estimator import clear_session_token_caches
 from app.core.tools.tool_permission_controller import ToolPermissionController
 from app.core.infra import window_registry
@@ -875,46 +862,6 @@ def _abort_team_window(win) -> None:
         pass
 
 
-def _reap_renderer_async(pid: int, create_time: float, cmd: str) -> None:
-    """[B4] renderer 后台收敛：terminate 之后的 wait/kill 移出主线程。
-
-    只接收纯值（pid/create_time/cmd），不触碰任何 QWidget/QObject、不 import
-    Qt；异常只记 debug 不冒泡（进程退出本就由 OS 兜底），失败路径必须留痕
-    （孤儿 renderer 不可观测 = 静默回退）。pid 复用防护：create_time 偏差
-    >2s 视为 pid 已被复用，直接放弃。
-    """
-    try:
-        import psutil
-
-        cur = psutil.Process(pid)
-        try:
-            if abs(float(cur.create_time()) - create_time) > 2.0:
-                return
-            name = (cur.name() or "").lower()
-            cur_cmd = " ".join(cur.cmdline() or [])
-            if not name.startswith("qtwebengineprocess") or "--type=renderer" not in cur_cmd:
-                return
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            logger.debug(f"[B4-reap] reap 校验阶段进程消失/无权限: pid={pid}")
-            return
-        try:
-            cur.wait(timeout=1.0)
-        except psutil.TimeoutExpired:
-            # 升级 kill 前再校验一次 create_time（防 wait 期间 pid 被复用误杀）
-            try:
-                if abs(float(cur.create_time()) - create_time) > 2.0:
-                    return
-                cur.kill()
-            except Exception as e:
-                logger.debug(f"[B4-reap] reap kill 阶段失败（进程或仍存活）: pid={pid} err={e!r}")
-                return
-        except Exception as e:
-            logger.debug(f"[B4-reap] reap wait 阶段失败: pid={pid} err={e!r}")
-            return
-    except Exception as e:
-        logger.debug(f"[B4-reap] reap 入口失败（Process 取句柄等）: pid={pid} err={e!r}")
-        return
-
 def _image_path_to_data_uri(img_path: str) -> "str | None":
     """把单个图片路径编码为 data URI，三档分支处理大图。
 
@@ -1589,9 +1536,9 @@ class OpenAIChatToolWindow(ToolWindow):
         self._max_rendered_cards: int = effective_render_quota(base_quota, _primary_screen_dpr())
         self._render_tick: float = 0.0
         self._recycle_lru_call_count: int = 0  # 计数校准（每 20 次重算实际计数）
-        # ★ B4 强回收层：已卸载 renderer 进程登记（LRU 淘汰用）
-        self._unloaded_pids: List[Tuple[int, float, int]] = []  # (pid, unload_ts, batch_idx)
-        self._last_kill_at: float = 0.0
+        self._memory_pressure_timer = QTimer(self)
+        self._memory_pressure_timer.timeout.connect(self._release_pages_under_pressure)
+        self._memory_pressure_timer.start(45_000)
         # ★ 用量聚合（T6）：套餐用量结果由进程级单例 UsageService 广播
         # （全局缓存 + 单例轮询，N tab × 同 provider 只发 1 路请求），
         # 替代旧的 per-window _coding_plan_result_ready 信号桥接。
@@ -14294,55 +14241,6 @@ class OpenAIChatToolWindow(ToolWindow):
 
     # ── B4 温和层：WebEngine 并发页上限（T12 蓝图） ──
 
-    def _register_unloaded_pid(self, pid: int, ts: float, batch_idx: int) -> None:
-        """登记一个已卸载 renderer 的 PID，并对队列施加背压上限。
-
-        🐛 修复「长时间运行内存溢出」第二处泄漏：
-        旧实现直接 append，队列无任何上限，且同一 PID 可能被重复登记
-        （批次反复卸载/重建时）。单窗口场景下强回收被活跃护栏阻断（见
-        `_maybe_strong_recycle`），队列只增不减 → 长期运行后队列自身膨胀，
-        更严重的是其登记的 renderer 进程迟迟得不到释放。
-
-        背压策略（队列长度 > _UNLOADED_PIDS_MAX 时）：
-        直接 kill 最老的超出部分。这些 PID 卸载时间最早、离可视区最远，
-        是最该释放的；此处无视离屏护栏，保证队列长度与 renderer 进程数
-        双双有界，不会因护栏过严而永久堆积。
-        """
-        # 同 PID 去重（批次反复卸载/重建会产生重复登记）
-        for entry in self._unloaded_pids:
-            if entry[0] == pid:
-                return
-        self._unloaded_pids.append((pid, ts, batch_idx))
-
-        overflow = len(self._unloaded_pids) - _UNLOADED_PIDS_MAX
-        if overflow <= 0:
-            return
-        # 按卸载时间升序：最老的先强制回收（越过离屏护栏，保证有界）
-        ordered = sorted(self._unloaded_pids, key=lambda x: x[1])
-        victims = ordered[:overflow]
-        kill_set = set()
-        killed = 0
-        for victim_pid, _, _ in victims:
-            # 🛡️ 进程复用护栏：共享 PID 跳过，避免误杀在用卡片
-            if self._pid_still_in_use(victim_pid):
-                continue
-            kill_set.add(victim_pid)
-            if self._kill_renderer(victim_pid):
-                killed += 1
-        self._unloaded_pids = [e for e in self._unloaded_pids if e[0] not in kill_set]
-        if killed:
-            logger.info(
-                f"[B4-strong] 背压回收 {killed} 个超上限 renderer"
-                f"（队列 {len(self._unloaded_pids)}/{_UNLOADED_PIDS_MAX}）"
-            )
-        # 🛡️ 最终兜底：若超限部分全部因「进程被共享」而跳过，队列仍会膨胀。
-        # 此时丢弃最老的登记项（放弃对其的主动回收，交给
-        # --renderer-process-limit 的进程复用统一兜底），保证队列长度有界。
-        # 注意：这里只丢弃"记账"，不 kill 进程，因此绝不会误杀在用卡片。
-        if len(self._unloaded_pids) > _UNLOADED_PIDS_MAX:
-            ordered = sorted(self._unloaded_pids, key=lambda x: x[1])
-            self._unloaded_pids = ordered[-_UNLOADED_PIDS_MAX:]
-
     @staticmethod
     def _try_detach_card_viewer(card) -> bool:
         """尝试把卡片的 CodeWebViewer 摘下归还复用池（任何异常静默忽略）。
@@ -15020,6 +14918,11 @@ class OpenAIChatToolWindow(ToolWindow):
                 recent.pop(k, None)
         return True
 
+    def _release_pages_under_pressure(self):
+        if self._is_virtual_recycling or self._is_loading_history_batches or self._is_jump_in_flight():
+            return
+        memory_governor.enforce_renderer_rss_gate(self, _is_current_tab_active(self))
+
     def _recycle_lru_batches(self):
         """B4 温和层：并发页超限时按「距可视区最远优先」淘汰批次 UI。
 
@@ -15136,372 +15039,6 @@ class OpenAIChatToolWindow(ToolWindow):
         finally:
             self._is_virtual_recycling = False
 
-
-    # ── B4 强回收层：内存超阈值时 kill 离屏 renderer 进程（T13 蓝图） ──
-
-    def _pid_used_by_cards(self, pid: int) -> bool:
-        """PID 是否被本窗口「卡片」占用（不含池护栏，T31 池候选专用）。
-
-        与 _pid_still_in_use 的差别：后者把 WebViewPool 池内 pid 也视为在用，
-        对池候选会自指恒真。T31 刻意要回收池内进程，故单独提供只查卡片的
-        判据，避免 kill 池 pid 时误伤共享同一 renderer 的可见/流式卡。
-        """
-        if pid <= 0:
-            return False
-        for cards in self._batch_cards:
-            if not cards:
-                continue
-            for card in cards:
-                try:
-                    if getattr(card, "_renderer_pid", 0) == pid and self._is_widget_alive(card):
-                        return True
-                except RuntimeError:
-                    continue
-        # 当前流式输出卡片不在 _batch_cards 常规路径时也要保护
-        cur = getattr(self, "_current_assistant_card", None)
-        if cur is not None:
-            try:
-                if getattr(cur, "_renderer_pid", 0) == pid and self._is_widget_alive(cur):
-                    return True
-            except RuntimeError:
-                pass
-        # [A3-C] 方案 C 保留期内的卡片：widget 已摘出布局、_batch_cards 已被
-        # 新会话重建覆盖，但卡片活着且随时会被切回复用——kill 会让切回白屏。
-        kept = getattr(self, "_kept_session_tab", None)
-        if kept is not None:
-            for card in kept.get("widgets", []):
-                try:
-                    if getattr(card, "_renderer_pid", 0) == pid and self._is_widget_alive(card):
-                        return True
-                except RuntimeError:
-                    continue
-        return False
-
-    def _pid_still_in_use(self, pid: int) -> bool:
-        """检查该 renderer PID 是否仍被任何「未卸载」的卡片占用。
-
-        🛡️ Chromium 进程复用护栏：main.py 现在设置了
-        `--renderer-process-limit=N`，达到上限后 Chromium 会让多张卡片共享
-        同一个 renderer 进程。这意味着卡片卸载时登记的 `_renderer_pid`
-        可能是**其他仍在使用中的卡片**的 PID —— 若直接 kill，会让那些卡片
-        正文瞬间变空白（用户可见的严重故障）。
-
-        因此 kill 前必须确认：没有任何仍挂在布局上的卡片依赖该 PID。
-        """
-        if pid <= 0:
-            return False
-        if self._pid_used_by_cards(pid):
-            return True
-        # [池化] 复用池中 viewer 的 renderer 进程仍存活且随时会被取出复用，
-        # 必须视为「在用」——否则强回收 kill 掉它，复用时卡片直接白屏。
-        try:
-            from app.widgets.webview_pool import WebViewPool
-
-            if pid in WebViewPool.get_instance().pids():
-                return True
-        except Exception:
-            pass
-        return False
-
-    @staticmethod
-    def _kill_renderer(pid: int) -> bool:
-        """终止指定 renderer 进程（PID 复用误杀防护：校验 cmdline 含
-        QtWebEngineProcess 且 --type=renderer 才 kill）。
-
-        Returns:
-            True = 已成功发起终止（terminate 已返回；收敛 wait/kill 由
-            后台线程 _reap_renderer_async 完成，主线程零阻塞）
-            False = 校验未通过 / 进程不存在 / 无权限
-
-        注意：调用方需先用 `_pid_still_in_use()` 排除「进程被其他卡片共享」
-        的情况（Chromium 开启 renderer-process-limit 后会出现）。
-        """
-        if pid <= 0:
-            return False
-        try:
-            import psutil
-
-            p = psutil.Process(pid)
-            cmd = " ".join(p.cmdline() or [])
-            # 进程名：Windows QtWebEngineProcess.exe / mac+linux QtWebEngineProcess。
-            # ⚠️ 用 p.name() 而非 cmd 子串：cmd 可能因路径含同名字样误判，且
-            # name() 平台无关。--type=renderer 是硬判据，gpu-process / utility /
-            # crashpad 同为 QtWebEngineProcess，杀它们会让所有卡片同时黑屏。
-            proc_name = (p.name() or "").lower()
-            if not proc_name.startswith("qtwebengineprocess") or "--type=renderer" not in cmd:
-                logger.debug(f"[B4-strong] kill 拒绝非 renderer 子进程: pid={pid} name={proc_name}")
-                return False
-            # terminate 前采集 create_time：后台 reap 用它做 pid 复用防护
-            create_time = float(p.create_time())
-            p.terminate()
-            # 异步收尸在快速切换场景会使崩溃率上升（A/B: 50%→100%，怀疑 kill
-            # 与卡片共享 renderer 的 TOCTOU），默认关闭；重做需先补共享关系复查
-            if os.environ.get("DRIFOX_KILL_ASYNC", "0") != "1":
-                # 回滚路径：原同步 wait/kill（主线程阻塞至多 1s/个，T31 每拍
-                # 最多 6 个 victim 时极端 ~6s 冻结——仅紧急回退时使用）
-                try:
-                    p.wait(timeout=1.0)
-                except psutil.TimeoutExpired:
-                    p.kill()
-                return True
-            threading.Thread(
-                target=_reap_renderer_async,
-                args=(pid, create_time, cmd),
-                daemon=True,
-                name="renderer-reap",
-            ).start()
-            return True
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            return False
-        except Exception:
-            return False
-
-    def _is_active_window_for_recycle(self) -> bool:
-        """多标签护栏：本窗口处于激活状态时不 kill（用户正在查看/即将滚动回来）。
-
-        🐛 [MEM] 旧实现读 ``self.isActiveWindow()``：所有窗口都是顶层
-        TabManagerWindow 的子 widget，该值恒 False → 强回收对所有窗口一律走
-        非活跃激进分支（阈值/keep/离屏护栏的保守档从未生效），反复 kill 当前
-        窗口造成 RSS 锯齿。改用模块级 ``_is_current_tab_active``：仅当前标签
-        算活跃。外层异常保底返回 True（宁可多保留，kill 是破坏性操作）。
-        """
-        try:
-            return _is_current_tab_active(self)
-        except Exception:
-            return True
-
-    def _web_children_rss_mb(self) -> float:
-        """统计当前进程 WebEngine 相关子进程（qwebengine/QtWebEngineProcess）总 RSS。
-
-        T30 双判据的 WebEngine 侧：renderer/GPU/network 子进程各自数百 MB，
-        累计 RSS 反映 WebEngine 内存压力是否值得强回收（kill 离屏 renderer）。
-        无 psutil 或找不到子进程时返回 0.0（退化：不触发 WebEngine 判据）。
-
-        ⚡ [PERF] 本方法位于流式热路径（每 content chunk 一次）。原实现在此
-        直接执行 ``psutil.Process().children(recursive=True)`` + 逐子进程
-        ``memory_info()``，单次 20-80ms，与 chat_worker 的 80ms 批处理周期
-        同量级 → 主线程 25%-50% 时间用于遍历进程表，是流式卡顿主因之一。
-        现改为读取后台采样器缓存（`app.core.infra.rss_sampler`），主线程零 psutil 调用。
-        """
-        return rss_sampler.web_rss_mb()
-
-    def _over_memory_threshold(self, active: bool = False) -> bool:
-        """内存阈值判定：以 WebEngine 子进程 RSS 为**主判据**。
-
-        [MEM] 旧实现是「主进程 RSS > _MEM_THRESHOLD_TOTAL_MB 且 WebEngine 子进程
-        RSS > _WEB_MEM_THRESHOLD_MB」的双 AND 判据。实测
-        （tools/diag_webengine_mem_probe.py，dpr=2.25）显示：并发 8 个
-        QWebEngineView 时子进程涨 216MB、主进程只涨 4MB —— 并发对话的内存
-        几乎全落在 renderer 子进程上，主进程 RSS 根本涨不到 900/1400MB 门槛，
-        强回收因此永不触发，子进程一路涨到 4GB。
-
-        现改为「子进程单项」OR「主进程 + 子进程合计」双路判据（历史两版各漏
-        一边，见方法体内注释）；主进程 RSS 只在采样完全不可用时兜底。
-
-        Args:
-            active: 本窗口是否处于激活状态。活跃窗口用户正在交互，采用更高的
-                触发阈值（_WEB_MEM_THRESHOLD_MB_ACTIVE）避免频繁 kill 造成
-                滚动回看时的重建抖动；但绝不再完全跳过（旧实现跳过 = 内存泄漏）。
-
-        ⚡ [PERF] 采样值来自后台线程（`app.core.infra.rss_sampler`）。本方法每
-        content chunk 调用一次，绝不能在这里执行 psutil 系统调用。
-
-        子进程采样不可用时退化：并发页 > _MAX_RENDERED_CARDS 且存在
-        距可视区 ≥ _OFFSCREEN_BATCHES_FOR_KILL 的已卸载批次（说明内存压力来自 WebEngine）。
-        """
-        # [MEM] 判据 = 「子进程单项超限」OR「主进程 + 子进程合计超限」。
-        #
-        # 演进脉络（勿再退回单项）：
-        # - 初版：主进程 RSS AND 子进程 RSS（双 AND）→ 主进程涨不到门槛，
-        #   强回收永不触发，子进程一路涨到 4GB（T30 记录）。
-        # - T30：改成**只看子进程** → 反而漏掉另一半：软件档（--disable-gpu）
-        #   下 Chromium 把合成表面留在**主进程**（实测 8 个可见 view：主进程
-        #   +404MB、子进程 +0MB），hardware 档才落 renderer 子进程。
-        #   实测现场：主进程 1968MB + 子进程 854MB，而活跃窗口阈值 800MB 只
-        #   管子进程 → 差 146MB 不到阈值 → 单窗口活跃场景内存单调涨到 2.8GB。
-        # - 现在：两边都看。合计阈值沿用既有常量（活跃 1400 / 非活跃 900），
-        #   子进程单项阈值（800 / 600）保留为更敏感的那一路。
-        # 「不因 Python 堆高就误杀 renderer」的原意仍受保护：强回收只 kill
-        # 距可视区 ≥ N 批的离屏 renderer，且 LRU 保留最近 8/14 个。
-        try:
-            web_mb = rss_sampler.web_rss_mb()
-            rss_mb = rss_sampler.rss_mb()
-        except Exception:
-            return self._over_memory_threshold_fallback()
-        if web_mb <= 0.0 and rss_mb <= 0.0:
-            # 采样不可用（无 psutil / 尚未创建 view）→ 退化判据
-            return self._over_memory_threshold_fallback()
-        web_threshold = _WEB_MEM_THRESHOLD_MB_ACTIVE if active else _WEB_MEM_THRESHOLD_MB
-        if web_mb >= web_threshold:
-            return True
-        # [T22] 主进程单项判据：主进程 RSS 超软阈也触发（T21 发现：主进程从
-        # 417MB 涨到 1.8GB 期间，子进程恒 57-93MB 永不达阈、_unloaded_pids 恒空，
-        # 旧双判据一次都不触发 —— 监控失明）。阈值依据：空实例 ~417MB 正常、
-        # 2202MB 已严重卡顿（用户实感）。与 renderer 判据相互独立。
-        if rss_mb >= _MAIN_RSS_GATE_SOFT_MB:
-            return True
-        total_threshold = _MEM_THRESHOLD_TOTAL_MB_ACTIVE if active else _MEM_THRESHOLD_TOTAL_MB
-        return (rss_mb + web_mb) > total_threshold
-
-    def _over_memory_threshold_fallback(self) -> bool:
-        """psutil 不可用时的退化判定：并发页超限 + 存在远距已卸载批次。
-
-        从 `_over_memory_threshold` 拆出，保证异常路径与「采样不可用」路径
-        共用同一套退化逻辑，避免两处逻辑漂移。
-        """
-        if not self._unloaded_pids:
-            return False
-        offscreen = any(
-            (self._batch_distance(idx) if 0 <= idx < len(self._batch_cards) else 0) >= _OFFSCREEN_BATCHES_FOR_KILL
-            for _, _, idx in self._unloaded_pids
-        )
-        return offscreen and self._rendered_card_count > self._max_rendered_cards
-
-    def _kill_lru_unloaded_renderers(self, keep: int = None, min_offscreen: int = 0) -> int:
-        """按卸载时间升序（最老在前）kill 超 keep 部分，每轮 ≤ _KILL_BATCH_MAX。
-
-        Args:
-            keep: 保留最近活跃 renderer 的数量（超出的按最老优先 kill）。
-            min_offscreen: 离屏护栏 —— 仅回收距可视区 ≥ 该批次数的 renderer。
-                >0 时用于活跃窗口：避免 kill 用户即将滚回的邻近内容
-                （活跃窗口重建会造成可见抖动）。0 = 不启用护栏（原行为）。
-
-        Returns:
-            成功 kill 的数量
-        """
-        if keep is None:
-            keep = _LRU_RENDERER_KEEP  # 默认值运行时解析（类定义时模块常量未就绪）
-        if not self._unloaded_pids:
-            return 0
-        # 按卸载时间升序（最老在前）→ kill 最老的「超出 keep」部分（LRU 语义）
-        sorted_pids = sorted(self._unloaded_pids, key=lambda x: x[1])
-
-        # 离屏护栏：距可视区不足 min_offscreen 批的条目不参与 kill（保留）
-        if min_offscreen > 0:
-            eligible = []
-            ineligible = []
-            for entry in sorted_pids:
-                _, _, idx = entry
-                dist = self._batch_distance(idx) if 0 <= idx < len(self._batch_cards) else 0
-                # _batch_cards 越界（批次已被裁掉）视为足够远，允许回收
-                if 0 <= idx < len(self._batch_cards) and dist < min_offscreen:
-                    ineligible.append(entry)
-                else:
-                    eligible.append(entry)
-        else:
-            eligible = sorted_pids
-            ineligible = []
-
-        kill_count = max(0, len(eligible) - keep)
-        kill_list = eligible[:kill_count]
-        killed = 0
-        kill_set = set()
-        skipped_in_use = 0
-        for entry in kill_list[:_KILL_BATCH_MAX]:
-            pid, ts, idx = entry
-            # 🛡️ 进程复用护栏：PID 被其他在用卡片共享时跳过（kill 会导致内容空白）
-            if self._pid_still_in_use(pid):
-                skipped_in_use += 1
-                continue
-            kill_set.add(pid)
-            if self._kill_renderer(pid):
-                killed += 1
-        # 重写队列：保留 keep 内 + 未达离屏护栏 + 不在本轮 kill 集合的
-        # 被「仍在用」跳过的条目保留在队列（下轮再试），不直接丢弃
-        self._unloaded_pids = [e for e in eligible if e[0] not in kill_set] + ineligible
-        if skipped_in_use:
-            logger.debug(f"[B4-strong] 跳过 {skipped_in_use} 个仍被在用卡片共享的 renderer（进程复用）")
-        if killed:
-            logger.debug(f"[B4-strong] kill {killed} 个离屏 renderer，队列剩余 {len(self._unloaded_pids)}")
-            # [B4-2] 强回收计数日志：warning 级便于观测；带总阈值/WebEngine 阈值上下文
-            try:
-                web_mb = self._web_children_rss_mb()
-                logger.warning(
-                    f"[B4-2] strong-recycle kill {killed} renderer(s) (queue {len(self._unloaded_pids)}), "
-                    f"web_rss={web_mb:.0f}MB threshold={_WEB_MEM_THRESHOLD_MB}MB"
-                )
-            except Exception:
-                logger.warning(f"[B4-2] strong-recycle kill {killed} renderer(s), queue {len(self._unloaded_pids)}")
-        return killed
-
-    def _maybe_strong_recycle(self):
-        """强回收触发入口（T13）：_unloaded_pids 非空 + 冷却就绪 + 超阈值 → kill。
-
-        kill 后更新 _last_kill_at 冷却时间戳。
-
-        🐛 修复「长时间运行内存溢出」根因：
-        旧实现在 `_is_active_window_for_recycle()` 为真时直接 return，即
-        **当前活跃窗口永不执行强回收**。单窗口用户（绝大多数场景）窗口恒为
-        活跃，导致 `_unloaded_pids` 只增不减（唯一减少点是本函数与关闭窗口），
-        离屏 renderer 进程（每个约数十 MB）永不释放，内存单调增长直至溢出。
-
-        现改为「活跃窗口用更保守护栏」而非一刀切跳过：
-        - 非活跃窗口：原策略（LRU 保留 _LRU_RENDERER_KEEP，无离屏护栏）
-        - 活跃窗口：保留更多最近活跃 renderer（_LRU_RENDERER_KEEP_ACTIVE），
-          且仅回收距可视区 ≥ _OFFSCREEN_BATCHES_FOR_KILL_ACTIVE 批的 renderer
-          （避免 kill 用户即将滚回的内容造成可见抖动），阈值也更高
-          （_MEM_THRESHOLD_TOTAL_MB_ACTIVE）。
-        """
-        if not self._unloaded_pids:
-            return
-        now = time.time()
-        if now - self._last_kill_at < _KILL_COOLDOWN_S:
-            return
-        active = self._is_active_window_for_recycle()
-        if not self._over_memory_threshold(active=active):
-            return
-        self._last_kill_at = now
-        if active:
-            self._kill_lru_unloaded_renderers(
-                keep=_LRU_RENDERER_KEEP_ACTIVE,
-                min_offscreen=_OFFSCREEN_BATCHES_FOR_KILL_ACTIVE,
-            )
-        else:
-            self._kill_lru_unloaded_renderers(keep=_LRU_RENDERER_KEEP)
-
-    @staticmethod
-    def _kill_unloaded_pids_deferred(pids) -> int:
-        """关窗延后回收：逐 pid 过全局在用护栏后 kill（T16）。
-
-        与 _kill_lru_unloaded_renderers（实例方法）的差异：
-        - 调用时机在 closeEvent 之后一拍，原窗口实例已销毁，不能再用
-          self._pid_still_in_use（只覆盖本窗口 _batch_cards）；改用
-          window_registry 遍历全部存活窗口的同名护栏，防止 Chromium
-          renderer-process-limit 复用下误杀其他窗口正在显示的 renderer。
-        - 一次性杀完整个入参队列（不受 _KILL_BATCH_MAX 限制）：关窗场景
-          不存在「用户即将滚回」，全部记账都是死账。
-        - _kill_renderer 自带 cmdline 校验（QtWebEngineProcess +
-          --type=renderer），双保险。
-
-        Returns:
-            成功 kill 的数量（仅用于日志）。
-        """
-        killed = 0
-        for pid in pids or []:
-            try:
-                busy = False
-                for w in window_registry.alive_window_instances():
-                    if w is None:
-                        continue
-                    try:
-                        if w._pid_still_in_use(pid):
-                            busy = True
-                            break
-                    except RuntimeError:
-                        # 窗口 C++ 对象已销毁但弱引用未脱落：视为不占用
-                        continue
-                if busy:
-                    continue
-                if OpenAIChatToolWindow._kill_renderer(pid):
-                    killed += 1
-            except Exception:
-                continue
-        if killed:
-            try:
-                logger.info(f"[T16] 关窗延后回收 {killed}/{len(pids)} 个离屏 renderer")
-            except Exception:
-                pass
-        return killed
 
     def open_worktree_diff(self, patch: str, project_root) -> None:
         """在当前会话审阅工作树快照。"""

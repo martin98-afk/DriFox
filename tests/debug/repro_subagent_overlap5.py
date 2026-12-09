@@ -75,9 +75,7 @@ MEASURE_JS = """
 def main() -> None:
     app = QApplication([*sys.argv, "-platform", "offscreen"])
 
-    from app.core.infra.webengine_profile import init_shared_web_profile
 
-    init_shared_web_profile()
 
     from app.widgets.message_card import CodeWebViewer
 

@@ -3,6 +3,7 @@
 import atexit
 from collections.abc import Callable
 from functools import cache, partial
+import math
 import mmap
 import secrets
 import json
@@ -10,14 +11,15 @@ import os
 from pathlib import Path
 import struct
 import sys
+import tempfile
 from weakref import ref
 
 from PyQt5 import sip
 from PyQt5.QtCore import (
-    QCoreApplication, QDir, QLibraryInfo, QPoint, QProcess, QProcessEnvironment, Qt, QTemporaryDir, QTemporaryFile, QTimer, QUrl,
+    QCoreApplication, QDir, QEvent, QLibraryInfo, QPoint, QRectF, QProcess, QProcessEnvironment, Qt, QTemporaryDir, QTemporaryFile, QTimer, QUrl,
     pyqtSignal, pyqtSlot,
 )
-from PyQt5.QtGui import QImage, QPainter
+from PyQt5.QtGui import QGuiApplication, QImage, QPainter, QPalette
 from PyQt5.QtWidgets import QWidget
 
 from app.utils.app_paths import get_app_data_dir
@@ -296,6 +298,11 @@ class ServoView(QWidget):
     renderFailed = pyqtSignal(str)
     renderProcessTerminated = pyqtSignal(int, int)
     popupRequested = pyqtSignal(str)
+    diagnosticMessage = pyqtSignal(str, str)
+    accessibilityTreeUpdated = pyqtSignal(object)
+    mediaSessionChanged = pyqtSignal(object)
+    fullScreenChanged = pyqtSignal(bool)
+    statusTextChanged = pyqtSignal(str)
     _header = struct.Struct("<III")
     _max_bytes = 128 * 1024 * 1024
 
@@ -355,13 +362,24 @@ class ServoView(QWidget):
         self._frame_mapping = None
         self._frame_name = ""
         self._frame_capacity = 0
+        self._frame_file = None
+        self._image_generation = None
+        self._early_ready = False
         self._frame_generation = 0
         self._frame_pending = False
         self._paint_y = 0
         self._image_y = 0
         self._last_resize = None
+        self._last_screen = None
         self._frames_paused = False
         self._ready = False
+        self._dialogs = {}
+        self._ime = None
+        self._composing = False
+        self._user_content = ([], [])
+        self._location_sources = {}
+        self._touch_points = {}
+        self.setAttribute(Qt.WA_AcceptTouchEvents, True)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
 
@@ -404,6 +422,7 @@ class ServoView(QWidget):
             return
         if self._process.state() == QProcess.NotRunning:
             self._ready = False
+            self._early_ready = False
             self._buffer.clear()
             self._stderr = ""
             arguments = ["--remote"] if self._remote else []
@@ -456,6 +475,11 @@ class ServoView(QWidget):
     def runJavaScript(self, script: str, callback: Callable | None = None):
         self._request("evaluate", callback, script=script)
 
+    def setUserContent(self, scripts, styles):
+        self._user_content = (list(scripts), list(styles))
+        if self._ready:
+            self._send("user_content", scripts=self._user_content[0], styles=self._user_content[1])
+
     def captureFrame(self, callback: Callable):
         self._request("screenshot", callback)
 
@@ -492,9 +516,13 @@ class ServoView(QWidget):
 
     def _started(self):
         self._last_resize = None
+        self._last_screen = None
         self._release_frame_mapping()
         self._resize_page()
         self._send("focus", focused=self.hasFocus())
+        if self._early_ready:
+            self._early_ready = False
+            self._dispatch({"event": "ready"})
 
     def _read_error(self):
         self._stderr = (self._stderr + bytes(self._process.readAllStandardError()).decode(errors="replace"))[-2000:]
@@ -511,6 +539,7 @@ class ServoView(QWidget):
             self._fail(self._stderr.strip() or f"Servo 渲染进程退出（{code}）")
 
     def _fail(self, error):
+        self._reset_controls()
         self.can_go_back = self.can_go_forward = False
         self._error = error
         self._image = QImage()
@@ -562,7 +591,15 @@ class ServoView(QWidget):
     def _dispatch(self, event):
         match event["event"]:
             case "ready":
+                # 快速宿主可能先交付标准输出，随后 Qt 才发出 started。
+                if self._process.state() == QProcess.Starting:
+                    self._early_ready = True
+                    return
                 self._ready = True
+                self._send_theme()
+                scripts, styles = self._user_content
+                if scripts or styles:
+                    self._send("user_content", scripts=scripts, styles=styles)
                 if self._frames_paused:
                     self._send("pause_frames", paused=True)
                 self._send("load", url=self._url, zoom=self._page_zoom)
@@ -607,7 +644,36 @@ class ServoView(QWidget):
                             self._send("frame_buffer", name="", capacity=0, generation=self._frame_generation)
                             self._send("presented")
                             return
-                    self._present_frame(self._frame_mapping, width, height)
+                    first, end = event.get("first_row", 0), event.get("end_row", height)
+                    if not 0 <= first <= end <= height:
+                        raise ValueError("共享帧行区间无效")
+                    self._present_frame(self._frame_mapping, width, height, first, end, self._frame_generation)
+            case "devtools_started":
+                self.diagnosticMessage.emit("DevTools", f"127.0.0.1:{event['port']}")
+            case "devtools_connection":
+                self._confirm_debugger(event["id"])
+            case "accessibility":
+                self.accessibilityTreeUpdated.emit(event["update"])
+            case "diagnostic":
+                self.diagnosticMessage.emit(event["level"], event["text"])
+            case "locate":
+                self._locate(event["key"], event["watch"])
+            case "stop_location":
+                self._stop_location(event["key"])
+            case "notification":
+                from app.tray_manager import TrayManager
+
+                TrayManager.get_instance().notify("网页通知 · " + event["title"], event["body"])
+            case "media_session":
+                self.mediaSessionChanged.emit(event["value"])
+            case "fullscreen":
+                self.fullScreenChanged.emit(event["value"])
+            case "status":
+                self.statusTextChanged.emit(event["text"])
+            case "control":
+                self._show_control(event)
+            case "hide_control":
+                self._hide_control(event["id"])
             case "console":
                 self.consoleMessage.emit(event["text"])
             case "popup":
@@ -621,20 +687,180 @@ class ServoView(QWidget):
             case "error":
                 self._fail(event["text"])
 
-    def _present_frame(self, pixels, width, height):
-        # 一帧只做一次格式转换，外层聊天滚动区重绘时可直接按设备像素复制。
-        image = QImage(pixels, width, height, width * 4, QImage.Format_RGBA8888_Premultiplied)
+    def _confirm_debugger(self, key):
+        from PyQt5.QtWidgets import QMessageBox
+
+        if not self.isVisible():
+            self._send("devtools_reply", key=key, allow=False)
+            return
+        dialog = QMessageBox(QMessageBox.Question, "Servo 开发者工具", "允许本机调试客户端读取和控制此标签页？",
+                             QMessageBox.Yes | QMessageBox.No, self)
+        dialog.setDefaultButton(QMessageBox.No)
+
+        def finished(result):
+            self._send("devtools_reply", key=key, allow=result == QMessageBox.Yes)
+            dialog.deleteLater()
+
+        dialog.finished.connect(finished)
+        dialog.open()
+
+    def _show_control(self, event):
+        key = event["id"]
+        if event["kind"] == "ime":
+            self._ime = event
+            self.setAttribute(Qt.WA_InputMethodEnabled, True)
+            hints = {"Password": Qt.ImhHiddenText | Qt.ImhSensitiveData | Qt.ImhNoPredictiveText,
+                     "Email": Qt.ImhEmailCharactersOnly, "Url": Qt.ImhUrlCharactersOnly,
+                     "Number": Qt.ImhFormattedNumbersOnly, "Tel": Qt.ImhDialableCharactersOnly}
+            self.setInputMethodHints(hints.get(event["type"], Qt.ImhNone))
+            QGuiApplication.inputMethod().update(Qt.ImQueryAll)
+            return
+        if not self.isVisible():
+            self._send("control_reply", key=key, value=None)
+            return
+        from app.widgets.servo_controls import page_dialog
+
+        dialog, read = page_dialog(self, event)
+        self._dialogs[key] = dialog
+
+        def finished(result):
+            if self._dialogs.pop(key, None) is dialog:
+                self._send("control_reply", key=key, value=read() if result else None)
+                if not self._dialogs:
+                    self._send("focus", focused=self.hasFocus())
+            dialog.deleteLater()
+
+        dialog.finished.connect(finished)
+        dialog.open()
+
+    def _hide_control(self, key):
+        if self._ime and self._ime["id"] == key:
+            self._ime = None
+            self._composing = False
+            self.setAttribute(Qt.WA_InputMethodEnabled, False)
+            QGuiApplication.inputMethod().update(Qt.ImQueryAll)
+        dialog = self._dialogs.pop(key, None)
+        if dialog is not None:
+            dialog.reject()
+
+    def _locate(self, key, watch):
+        try:
+            from PyQt5.QtPositioning import QGeoPositionInfo, QGeoPositionInfoSource
+
+            source = QGeoPositionInfoSource.createDefaultSource(self)
+        except (ImportError, RuntimeError):
+            source = None
+        if source is None:
+            self._send("position", key=key, position=None)
+            return
+        self._location_sources[key] = source
+
+        def finish(position):
+            if self._location_sources.get(key) is source:
+                self._send("position", key=key, position=position)
+                if not watch:
+                    self._stop_location(key)
+
+        def updated(info):
+            coord = info.coordinate()
+            if not info.isValid() or not info.hasAttribute(QGeoPositionInfo.HorizontalAccuracy):
+                finish(None)
+                return
+            finish({"latitude": coord.latitude(), "longitude": coord.longitude(),
+                    "accuracy": info.attribute(QGeoPositionInfo.HorizontalAccuracy),
+                    "altitude": coord.altitude() if coord.type() == coord.Coordinate3D else None,
+                    "altitude_accuracy": None, "heading": None, "speed": None})
+
+        source.positionUpdated.connect(updated)
+        source.updateTimeout.connect(lambda: finish(None))
+        source.error.connect(lambda _: finish(None))
+        if watch:
+            source.startUpdates()
+        else:
+            source.requestUpdate()
+
+    def _stop_location(self, key):
+        if source := self._location_sources.pop(key, None):
+            source.stopUpdates()
+            source.deleteLater()
+
+    def _reset_controls(self):
+        for key in list(self._location_sources):
+            self._stop_location(key)
+        for key in list(self._dialogs):
+            self._hide_control(key)
+        if self._ime:
+            self._hide_control(self._ime["id"])
+
+    def inputMethodQuery(self, query):
+        if query == Qt.ImCursorRectangle and self._ime:
+            x, y, w, h = self._ime["rect"]
+            scale = self.devicePixelRatioF()
+            return QRectF(x / scale, self._paint_y + y / scale, w / scale, h / scale)
+        return super().inputMethodQuery(query)
+
+    def inputMethodEvent(self, event):
+        if not self._ime:
+            event.ignore()
+            return
+        commit = event.commitString()
+        preedit = event.preeditString()
+        if commit or (self._composing and not preedit):
+            if not self._composing:
+                self._send("composition", state="Start", data="")
+            self._send("composition", state="Update", data=commit)
+            self._send("composition", state="End", data=commit)
+            self._composing = False
+        if preedit:
+            if not self._composing:
+                self._send("composition", state="Start", data="")
+            self._send("composition", state="Update", data=preedit)
+            self._composing = True
+        event.accept()
+
+    def _send_theme(self):
+        dark = self.palette().color(QPalette.Window).lightness() < 128
+        self._send("set_theme", dark=dark)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.PaletteChange and getattr(self, "_ready", False):
+            self._send_theme()
+
+    def _present_frame(self, pixels, width, height, first=0, end=None, generation=None):
+        ratio = self.devicePixelRatioF()
+        stride = width * 4
+        if (end is None or generation != self._image_generation or self._image_y != self._paint_y
+                or self._image.width() != width or self._image.height() != height
+                or self._image.devicePixelRatioF() != ratio):
+            first, end = 0, height
+        if first == end:
+            self._send("presented")
+            return
+        image = QImage(memoryview(pixels)[first * stride:end * stride], width, end - first, stride,
+                       QImage.Format_RGBA8888_Premultiplied)
+        if first == 0 and end == height:
+            self._image = image.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+            self._image.setDevicePixelRatio(ratio)
+            self.update()
+        else:
+            painter = QPainter(self._image)
+            painter.scale(1 / ratio, 1 / ratio)
+            painter.setCompositionMode(QPainter.CompositionMode_Source)
+            painter.drawImage(QPoint(0, first), image)
+            painter.end()
+            top = math.floor(first / ratio)
+            self.update(0, self._paint_y + top, math.ceil(width / ratio), math.ceil(end / ratio) - top)
+        self._image_generation = generation
         self._image_y = self._paint_y
-        self._image = image.convertToFormat(QImage.Format_ARGB32_Premultiplied)
-        self._image.setDevicePixelRatio(self.devicePixelRatioF())
         self._frame_pending = True
-        self.update()
 
     def shutdownRenderer(self):
         process = self._process
         if self._closed:
             return
         self._closed = True
+        self._reset_controls()
         self._callbacks.clear()
         self._release_frame_mapping()
         if self._view_id:
@@ -665,11 +891,14 @@ class ServoView(QWidget):
         if self._frame_mapping is not None:
             self._frame_mapping.close()
             self._frame_mapping = None
+        if self._frame_file is not None:
+            self._frame_file.close()
+            self._frame_file = None
         self._frame_capacity = 0
         self._frame_name = ""
 
     def _resize_frame_mapping(self, size):
-        if sys.platform != "win32" or self._closed or sip.isdeleted(self._process) or self._process.retiring or self._process.state() != QProcess.Running:
+        if self._closed or sip.isdeleted(self._process) or self._process.retiring or self._process.state() != QProcess.Running:
             return
         if self._frames_paused:
             size = 0
@@ -679,9 +908,19 @@ class ServoView(QWidget):
         name = ""
         self._release_frame_mapping()
         if capacity and size <= capacity:
-            name = "DriFox-Servo-" + secrets.token_hex(16)
-            self._frame_name = name
-            self._frame_capacity = capacity
+            if sys.platform == "win32":
+                name = "DriFox-Servo-" + secrets.token_hex(16)
+            else:
+                try:
+                    self._frame_file = tempfile.NamedTemporaryFile(prefix="DriFox-Servo-")
+                    self._frame_file.truncate(capacity)
+                    self._frame_mapping = mmap.mmap(self._frame_file.fileno(), capacity, access=mmap.ACCESS_READ)
+                    name = self._frame_file.name
+                except OSError:
+                    self._release_frame_mapping()
+            if name:
+                self._frame_name = name
+                self._frame_capacity = capacity
         self._frame_generation += 1
         self._send("frame_buffer", name=name, capacity=self._frame_capacity, generation=self._frame_generation)
 
@@ -690,6 +929,16 @@ class ServoView(QWidget):
 
     def _resize_page(self):
         scale = self.devicePixelRatioF()
+        screen = self.screen()
+        if screen:
+            rect = self.window().frameGeometry()
+            dimensions = (screen.size().width(), screen.size().height(),
+                          screen.availableSize().width(), screen.availableSize().height(),
+                          rect.x(), rect.y(), rect.width(), rect.height())
+            pixels = tuple(round(v * scale) for v in dimensions)
+            if pixels != self._last_screen:
+                self._last_screen = pixels
+                self._send("geometry", size=pixels[:2], available=pixels[2:4], rect=pixels[4:])
         width = max(1, round(self.width() * scale))
         height = max(1, round(self._surface_height() * scale))
         self._resize_frame_mapping(width * height * 4)
@@ -722,6 +971,33 @@ class ServoView(QWidget):
     def _send_pointer(self, command, point, **fields):
         scale = self.devicePixelRatioF()
         self._send(command, x=point.x() * scale, y=(point.y() - self._paint_y) * scale, **fields)
+
+    def event(self, event):
+        if event.type() in (QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd):
+            phases = {Qt.TouchPointPressed: "Down", Qt.TouchPointMoved: "Move", Qt.TouchPointReleased: "Up"}
+            for point in event.touchPoints():
+                phase = phases.get(point.state())
+                if phase:
+                    self._send_pointer("touch", point.pos(), phase=phase, id=point.id(), pen=False)
+                    if phase == "Up":
+                        self._touch_points.pop(point.id(), None)
+                    else:
+                        self._touch_points[point.id()] = point.pos()
+            event.accept()
+            return True
+        if event.type() == QEvent.TouchCancel:
+            for key, pos in self._touch_points.items():
+                self._send_pointer("touch", pos, phase="Cancel", id=key, pen=False)
+            self._touch_points.clear()
+            event.accept()
+            return True
+        return super().event(event)
+
+    def tabletEvent(self, event):
+        phases = {QEvent.TabletPress: "Down", QEvent.TabletRelease: "Up", QEvent.TabletMove: "Move"}
+        if phase := phases.get(event.type()):
+            self._send_pointer("touch", event.posF(), phase=phase, id=-1, pen=True)
+            event.accept()
 
     def mouseMoveEvent(self, event):
         self._send_pointer("move", event.localPos())
@@ -764,7 +1040,9 @@ class ServoView(QWidget):
 
     def focusOutEvent(self, event):
         super().focusOutEvent(event)
-        self._send("focus", focused=False)
+        # Qt 表单对话框接管键盘期间，保留网页焦点直到 Servo 收到选择结果。
+        if not self._dialogs:
+            self._send("focus", focused=False)
 
     def _key(self, event, down):
         named = {
@@ -798,7 +1076,12 @@ class ServoView(QWidget):
             )
 
     def keyPressEvent(self, event):
-        self._key(event, True)
+        actions = {Qt.Key_MediaPlay: "Play", Qt.Key_MediaPause: "Pause", Qt.Key_MediaStop: "Stop",
+                   Qt.Key_MediaNext: "NextTrack", Qt.Key_MediaPrevious: "PreviousTrack"}
+        if action := actions.get(event.key()):
+            self._send("media_action", action=action)
+        else:
+            self._key(event, True)
 
     def keyReleaseEvent(self, event):
         self._key(event, False)

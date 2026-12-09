@@ -536,13 +536,11 @@ def main():
             logger.exception("[DeferredStartup] 启动备份清理线程失败")
         _mark("backup_limit_cleanup(dispatch)")
 
-        # 诊断模式按需采样；常规聊天无需周期遍历后台进程。
+        from app.core.infra.rss_sampler import rss_sampler
         from app.core.infra.telemetry.perf_jsonl import env_flag
 
-        if env_flag("DRIFOX_HANDLE_TRACE") or env_flag("DRIFOX_GOVERNOR_TRACE"):
-            from app.core.infra.rss_sampler import rss_sampler
-
-            rss_sampler.ensure_started()
+        diagnostics = env_flag("DRIFOX_HANDLE_TRACE") or env_flag("DRIFOX_GOVERNOR_TRACE")
+        rss_sampler.ensure_started(interval_s=3 if diagnostics else 45)
 
         # 预热纯 Qt 块级渲染器（仅灰度开启时）。
         # [PERF] markdown_block_viewer 已从启动关键路径移除（延迟导入），

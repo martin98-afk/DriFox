@@ -87,7 +87,7 @@ from app.utils.design_tokens import (
 from app.utils.scroll_tuning import install_fast_wheel, scroll_wheel_to
 from app.utils.utils import get_font_family_css, get_icon
 from app.utils._startup_probe import trace_enabled as _diag_trace_enabled
-from app.widgets.chart_svg import CHART_SVG_SCRIPT
+from app.widgets.chart_svg import CHART_SVG_SCRIPT, svg_motion_script
 from app.widgets.render import (
     HOME_CONTENT,
     KIND_TEXT,
@@ -105,6 +105,7 @@ from app.widgets.render.web_skeleton import WebSkeleton
 from app.plugins.contracts.message_layout import ORIGINAL, describe_group, layout_items
 from app.widgets.render_crash_queue import RenderCrashQueue
 from app.widgets.card_render_core import (
+    TOOL_RING_PERIOD_MS,
     ACTION_COLOR_MAP,
     AUTO_SCROLL_THRESHOLD,
     DOCK_COLLAPSE_SETTLE_MS,
@@ -383,9 +384,6 @@ class ConsoleMonitorPage(QObject):
     def selectedText(self):
         return self._selected_text
 
-    def renderProcessPid(self):
-        return self.parent()._process.processId()
-
     def set_geometry_target(self, target) -> None:
         """登记几何/阅读信号的直投对象（CodeWebViewer）。None 取消登记。
 
@@ -443,7 +441,7 @@ class ConsoleMonitorPage(QObject):
             pass
 
     def _on_render_process_terminated(self, status, exit_code):
-        """QWebEnginePage 内建信号转发：renderer 进程终止 → 通知宿主卡片自愈"""
+        """Servo 宿主退出时通知卡片恢复页面。"""
         global _RENDER_TERMINATED_N
 
         logger.warning(f"WebEngine renderer 崩溃: status={status} exit_code={exit_code}")
@@ -736,181 +734,6 @@ class ConsoleMonitorPage(QObject):
         self.contentReady.emit()
 
 
-class _DialogEventFilter(QObject):
-    """全局对话框事件过滤器（模块级单例 + viewer 注册表）。
-
-    原实现：每个 CodeWebViewer 都向 QApplication 安装一个全局事件过滤器，
-    N 个 viewer = N 个过滤器，任意鼠标移动等事件都会触发 O(N) 次 eventFilter
-    转发。本类合并为单实例：同一事件只经过一次 eventFilter，按 event.type()
-    快速短路（仅关心 Show/FocusIn/Hide/Close/Destroy 5 类低频事件），再遍历
-    注册表分发，高频事件路由降为 O(1)。
-    """
-
-    # 关注的事件类型（QEvent 枚举值）：
-    # Show=17, FocusIn=8（弹窗出现）; Hide=18, Close=19, Destroy=52（弹窗关闭/销毁兜底恢复）
-    _WATCHED_EVENT_TYPES = (17, 8, 18, 19, 52)
-    # 弹窗类名关键词（与原每 viewer 独立过滤器的判定一致）
-    # 不含 InfoBar：它是非模态轻量通知，不需要为它下移 WebView；
-    # 命中关键词会走 lower 分支（ viewer/parent 一路 lower），
-    # 而恢复只在 _hidden_dialogs 登记过时才触发，
-    # InfoBar 不登记 → 关闭后消息卡片永久停在背景层下方（实测 z 序 1→0）。
-    _POPUP_KEYWORDS = (
-        "Dialog",
-        "Popup",
-        "Flyout",
-        "Toast",
-        "ComboBox",
-        "Menu",
-        "ToolTip",
-    )
-
-    def __init__(self):
-        super().__init__()
-        self._viewers = set()  # 已注册的 CodeWebViewer 集合（生命周期随 viewer 增删）
-        self._attached = False  # 是否已安装到 QApplication（幂等 attach/detach 标志）
-
-    def register(self, viewer):
-        """注册 viewer：确保全局过滤器已安装（幂等）；销毁时自动注销防引用滞留"""
-        # 每次注册都检查安装：QApplication 尚未创建（服务先行等时序）时
-        # 本次警告跳过，后续 register 会再次尝试，时序问题可自愈
-        self._attach_to_application()
-        self._viewers.add(viewer)
-        try:
-            # 兜底：viewer 未走 cleanup（正常路径 deleteLater → cleanup）就销毁时，
-            # 自动从注册表移除，避免单例过滤器滞留已销毁对象引用
-            viewer.destroyed.connect(self._on_viewer_destroyed)
-        except (RuntimeError, TypeError):
-            pass
-
-    def unregister(self, viewer):
-        """注销 viewer：从注册表移除并断开销毁监听（幂等，销毁后调用亦安全）。
-
-        最后一个 viewer 注销后从 QApplication 卸载过滤器（对称清理）。
-        """
-        self._viewers.discard(viewer)
-        try:
-            viewer.destroyed.disconnect(self._on_viewer_destroyed)
-        except (RuntimeError, TypeError):
-            pass
-        if not self._viewers:
-            self._detach_from_application()
-
-    def _attach_to_application(self):
-        """向 QApplication 安装本过滤器（幂等：已安装则直接返回）。
-
-        QApplication.instance() 为 None（如服务先行创建）时输出警告，
-        由后续 register 再次尝试补装，时序问题可自愈。
-        """
-        if self._attached:
-            return
-        try:
-            from PyQt5.QtWidgets import QApplication
-
-            app = QApplication.instance()
-            if app is None:
-                logger.warning("[MessageCard] 全局事件过滤器未安装：QApplication 尚未创建")
-                return
-            app.installEventFilter(self)
-            self._attached = True
-        except Exception as e:
-            logger.warning(f"[MessageCard] 全局事件过滤器安装异常: {e}")
-
-    def _detach_from_application(self):
-        """从 QApplication 卸载过滤器（最后一个 viewer 注销/销毁时对称清理）"""
-        if not self._attached:
-            return
-        try:
-            from PyQt5.QtWidgets import QApplication
-
-            app = QApplication.instance()
-            if app is not None:
-                app.removeEventFilter(self)
-            self._attached = False
-        except Exception as e:
-            logger.warning(f"[MessageCard] 全局事件过滤器卸载异常: {e}")
-
-    @staticmethod
-    def _is_viewer_alive(viewer) -> bool:
-        """判断 viewer 的 C++ 对象是否仍存活（sip 判活，销毁过程中调用安全）"""
-        try:
-            sip.unwrapinstance(viewer)
-            return True
-        except RuntimeError:
-            return False
-
-    def _on_viewer_destroyed(self, *_args):
-        """任一 viewer 销毁：惰性清理注册表中 C++ 对象已删的条目。
-
-        destroyed 信号在销毁过程中发射，其 QObject 参数可能被 PyQt 包装为
-        新 wrapper（与原对象不等），故不依赖参数匹配，改用 sip 判活清理。
-        """
-        for v in tuple(self._viewers):
-            if not self._is_viewer_alive(v):
-                self._viewers.discard(v)
-        if not self._viewers:
-            self._detach_from_application()
-
-    def eventFilter(self, obj, event):
-        # 快速短路：非关注事件（鼠标移动/绘制/键盘等高频事件）立即返回，
-        # 不再像旧实现那样对每个 viewer 转发一次
-        event_type = event.type()
-        if event_type not in self._WATCHED_EVENT_TYPES:
-            return False
-        # 关注事件为低频事件（弹窗显示/关闭），此时才遍历注册表分发
-        for viewer in tuple(self._viewers):
-            try:
-                self._dispatch(viewer, obj, event_type)
-            except RuntimeError as e:
-                # 区分「viewer 已销毁」与「父链对象已删等瞬时异常」：
-                # 前者惰性剔除防引用滞留；后者 viewer 仍存活，仅记录日志
-                # 不剔除（误剔除会使 MaskDialog 防穿透静默失效且无法恢复）
-                if self._is_viewer_alive(viewer):
-                    logger.debug(f"[MessageCard] 对话框过滤分派异常（viewer 存活）: {e}")
-                else:
-                    self._viewers.discard(viewer)
-        return False
-
-    def _dispatch(self, viewer, obj, event_type):
-        """对单个 viewer 执行过滤逻辑（与原每 viewer 独立过滤器的行为等价）"""
-        if event_type in (17, 8):  # QEvent.Show, QEvent.FocusIn
-            obj_class = obj.__class__.__name__
-            if any(kw in obj_class for kw in self._POPUP_KEYWORDS):
-                # 只对透明遮罩对话框（MaskDialogBase 等）隐藏 WebView 防穿透；
-                # 普通对话框（QFileDialog 等）无需隐藏，仅降低层级即可
-                if "Dialog" in obj_class and hasattr(obj, "winId") and viewer._is_mask_dialog(obj):
-                    # 全屏 MaskDialog → 隐藏 WebView 防止原生 HWND 穿透遮罩
-                    viewer._hide_for_dialog(obj)
-                else:
-                    # 小弹窗（Menu/ComboBox/ToolTip等）→ 降低 Qt 层级
-                    viewer.lower()
-                    parent = viewer.parent()
-                    while parent:
-                        parent.lower()
-                        # 找到 MessageCard 或聊天容器为止
-                        if hasattr(parent, "chat_layout") or parent.__class__.__name__ == "MessageCard":
-                            break
-                        parent = parent.parent()
-                    if hasattr(obj, "raise_"):
-                        obj.raise_()
-        else:  # QEvent.Hide, QEvent.Close, QEvent.Destroy
-            # 兜底恢复：对话框关闭/隐藏/销毁时，若它是导致 WebView 隐藏的对象则恢复
-            hidden = getattr(viewer, "_hidden_dialogs", None)
-            if hidden and obj in hidden:
-                hidden.discard(obj)
-                if not hidden:
-                    viewer.show()
-                    viewer._restore_chat_scroll_pos()
-
-
-# 模块级单例：全局仅此一个 QApplication 级事件过滤器
-_dialog_event_filter = _DialogEventFilter()
-
-# ── 遮罩弹窗滚动位置恢复参数（_restore_chat_scroll_pos 稳定窗轮询）──
-_SCROLL_RESTORE_POLL_MS = 60  # 轮询间隔：高度链收敛在 150~500ms 量级，60ms 足够细
-_SCROLL_RESTORE_SETTLE_TICKS = 2  # maximum 到基线后连续稳定拍数，防「先恢复又塌缩」
-_SCROLL_RESTORE_TIMEOUT_MS = 2000  # 总超时兜底：到期按当前 maximum 强制回设
-_SCROLL_RESTORE_MAX_TOL = 8  # maximum 视为「已回基线」的容差 px
-
 # D3D11/WARP 单纹理物理上限 16384px，留余量取 16000（见 CodeWebViewer.MAX_HEIGHT 注释）
 _PHYSICAL_TEXTURE_LIMIT = 16000
 
@@ -1202,9 +1025,7 @@ class CodeWebViewer(ServoView):
         self._tail_sha_len = 0
         self._needs_full_render: bool = True
         self._light_skeleton = light  # 轻量骨架标志（去掉 echarts CDN 等）
-        # [PERF] 最小渲染间隔 80ms：降低 WebEngine setHtml 调用频率
-        # 每 80ms 合并一次渲染比 50ms 减少 37.5% 的 Chromium 重排版次数，
-        # 对用户感知的流式流畅度影响极小（人眼无法分辨 50ms 与 80ms 的渲染间隔差异）
+        # 完整 Markdown 渲染合并间隔；流式正文另走增量更新。
         self._min_render_interval = 80
         self._height_report_pending = False
         self._context_lost = False  # 上下文丢失标志
@@ -1267,22 +1088,15 @@ class CodeWebViewer(ServoView):
         self._wheel_stuck_streak = 0
         self._wheel_last_scroll_top = -1
         self._wheel_last_ts = 0.0
-        self._wheel_delegated_inner = False
         # [WHEEL-ARM] "卡内滚"激活态：用户点击过卡片正文 → True。
         # 未激活（含纯悬浮）保持既有"外层优先"体感；激活后改为"内部优先"。
-        # ⚠️ 不用 Qt focus 判定：QWebEngineView 的 focusProxy 是 Chromium
-        # delegate，真焦点方案会把键盘焦点从输入框抢走，且 Chromium 内部
-        # 焦点（body/可编辑区）变化不回传 Qt，判据不可靠。点击是唯一显式意图。
+        # 点击正文表示用户要滚动卡片内部，无需改变键盘焦点。
         self._wheel_inner_armed = False
         # 事件驱动几何校准节流：armed 放行前异步拉真实几何（runJavaScript），
         # 150ms 内不重复发（滚轮节拍 ~50ms，连续滚动时逐拍刷新，边界判定跟上
         # 真实 DOM；console 链 finish 后断、DOM 后续收缩无人上报的过期值被
         # 逐拍纠正）。
         self._geom_sync_last_ts = 0.0
-        # delegate 侧 wheel 抢断的安装目标（RenderWidgetHostViewQtDelegateWidget）。
-        # 必须先于 setPage() 初始化：delegate 的 ChildAdded 在 setPage 链内即触发。
-        self._wheel_filter_target = None
-
         # [WHEEL-ARM] 几何轮询兜底：pywebview_height console 回报链在历史渲染
         # （bare 路径）等场景可能整条不达（探针 probe_wheel_trace_chain T1 实测
         # console 计数 0），_body_geom_valid 恒 False → 武装态滚轮被 not-geom
@@ -1333,7 +1147,7 @@ class CodeWebViewer(ServoView):
         self.consoleMessage.connect(self._receive_document_message)
         self.renderFailed.connect(self._renderer_failed)
         self.loadFinished.connect(self._restore_zoom)
-        self.ensure_transparent_composition()
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
         # 使用自定义右键菜单（不是浏览器默认的）
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_context_menu)
@@ -1374,158 +1188,10 @@ class CodeWebViewer(ServoView):
         self._page.renderCrashed.connect(self._on_render_crashed)
 
         self._load_skeleton()
-        # delegate 可能已在 setPage 链内挂好：首装一次（幂等）
-        self._ensure_wheel_filter_installed()
         # 几何轮询兜底：console 回报链不达时由 runJavaScript 直读补齐（详见
         # _geom_poll_timer 初始化处注释）；几何一到即自停，上限 20 次。
         self._geom_poll_count = 0
         self._geom_poll_timer.start()
-
-        # ── 对话框层级管理 ──
-        # _hidden_dialogs: set，记录当前导致 WebView 隐藏的对话框对象
-        self._hidden_dialogs = set()
-        # 遮罩对话框隐藏期间记录的外层滚动位置（-1 = 无记录），恢复显示后回设
-        self._saved_dialog_scroll_pos = -1
-        # 隐藏前外层滚动条 maximum 基线（-1 = 无记录）：恢复回设用它判定
-        # 「塌缩的高度链是否已收敛」，收敛前不落锤（见 _restore_chat_scroll_pos）
-        self._saved_dialog_scroll_max = -1
-
-    # ──────────────────────────────────────────────
-    # 对话框 HWND 穿透防护
-    # ──────────────────────────────────────────────
-    # QWebEngineView 在 Windows 上创建原生 HWND 子窗口，
-    # 遇到 WA_TranslucentBackground 的 MaskDialog 分层窗口时，
-    # Chromium GPU 合成表面可能穿透遮罩渲染在对话框之上。
-    # 策略：检测到透明遮罩对话框显示时隐藏 WebView，
-    #       对话框关闭（finished）或销毁（destroyed）后恢复；
-    #       额外用 eventFilter 监听 Hide/Close/Destroy 事件兜底，
-    #       避免原生对话框（无 Qt 信号）导致永久隐藏。
-
-    def _find_chat_scroll_area(self):
-        """沿 Qt 父链找到外层聊天滚动区（宿主窗口的 chat_scroll_area 属性）"""
-        try:
-            widget = self.parentWidget()
-            while widget is not None:
-                area = getattr(widget, "chat_scroll_area", None)
-                if area is not None:
-                    return area
-                widget = widget.parentWidget()
-        except RuntimeError:
-            pass
-        return None
-
-    def _hide_for_dialog(self, dialog):
-        """对话框显示时隐藏 WebView，防止原生 HWND 穿透遮罩"""
-        hidden = getattr(self, "_hidden_dialogs", None)
-        if hidden is None:
-            hidden = set()
-            self._hidden_dialogs = hidden
-        if dialog in hidden:
-            return  # 同一对话框重复 Show/FocusIn 不叠加计数
-        # 首个 viewer 隐藏前记录外层滚动位置：viewer 隐藏令卡片高度塌缩、
-        # chat_scroll_area 内容总高骤减，滚动条 value 被 Qt 自动 clamp，
-        # 恢复显示后无人回设 → 滚动位置丢失（跳到底部/顶部）。
-        # 同时记 maximum 基线：塌缩与恢复之间隔着异步高度链（reportHeight /
-        # resize 锁 150ms 补报），singleShot(0) 时 maximum 未必已回到基线，
-        # 直接回设会被 clamp 在中间态上 → 漂移（2026-11-02 用户报告）。
-        if not hidden:
-            try:
-                area = self._find_chat_scroll_area()
-                if area is not None:
-                    bar = area.verticalScrollBar()
-                    self._saved_dialog_scroll_pos = bar.value()
-                    self._saved_dialog_scroll_max = bar.maximum()
-                else:
-                    self._saved_dialog_scroll_pos = -1
-            except RuntimeError:
-                self._saved_dialog_scroll_pos = -1
-        hidden.add(dialog)
-        self.hide()
-        # finished + destroyed 双信号：dismiss 即恢复，销毁兜底
-        for sig_name in ("finished", "destroyed"):
-            try:
-                sig = getattr(dialog, sig_name, None)
-                if sig is not None:
-                    sig.connect(self._restore_from_dialog)
-            except (TypeError, RuntimeError, AttributeError):
-                pass
-
-    def _restore_from_dialog(self, _result=None):
-        """对话框关闭后恢复 WebView 显示（_result 为 QDialog.finished 的 result code）"""
-        hidden = getattr(self, "_hidden_dialogs", None)
-        if not hidden:
-            return
-        sender = self.sender()
-        if sender is not None:
-            hidden.discard(sender)
-        if not hidden:
-            self.show()
-            self._restore_chat_scroll_pos()
-
-    def _restore_chat_scroll_pos(self):
-        """恢复 hide 前记录的外层滚动位置。
-
-        不能假设 singleShot(0) 时布局已恢复：卡片高度链是异步的（viewer
-        隐藏 → reportHeight 打掉 fixed 高度 → 显示后 ResizeObserver / resize
-        锁 150ms 补报才把高度长回来），塌缩甚至可能晚于 hide 当拍才发生。
-        回设过早会被 clamp 在未恢复的 maximum 上 → 滚动位置漂移。
-
-        策略：记录 hide 前的 maximum 基线，恢复时轮询等待 maximum 收敛到
-        基线（连续两拍稳定防「先恢复又塌缩」的中间态）再落锤；总超时兜底
-        按当前 maximum clamp 落锤，保证总会回设一次。无基线（老替身/无滚
-        动范围）保持 singleShot(0) 原语义。
-        """
-        pos = getattr(self, "_saved_dialog_scroll_pos", -1)
-        self._saved_dialog_scroll_pos = -1
-        if pos < 0:
-            return
-        max0 = getattr(self, "_saved_dialog_scroll_max", -1)
-        self._saved_dialog_scroll_max = -1
-
-        def _set_now(bar):
-            bar.setValue(max(bar.minimum(), min(pos, bar.maximum())))
-
-        if max0 <= 0:
-
-            def _apply_simple():
-                try:
-                    area = self._find_chat_scroll_area()
-                    if area is None:
-                        return
-                    _set_now(area.verticalScrollBar())
-                except RuntimeError:
-                    pass
-
-            QTimer.singleShot(0, _apply_simple)
-            return
-
-        deadline = time.monotonic() + _SCROLL_RESTORE_TIMEOUT_MS / 1000.0
-        state = {"settle": 0}
-
-        def _apply():
-            try:
-                area = self._find_chat_scroll_area()
-                if area is None:
-                    return
-                bar = area.verticalScrollBar()
-            except RuntimeError:
-                return
-            if time.monotonic() >= deadline:
-                _set_now(bar)  # 超时兜底：按当前 maximum clamp，保证回设一次
-                return
-            # 塌缩的高度链尚未收敛：等下一拍
-            if bar.maximum() < max0 - _SCROLL_RESTORE_MAX_TOL:
-                state["settle"] = 0
-                QTimer.singleShot(_SCROLL_RESTORE_POLL_MS, _apply)
-                return
-            # 已到基线：连续稳定两拍再落锤，防「先恢复又塌缩」的中间态
-            state["settle"] += 1
-            if state["settle"] < _SCROLL_RESTORE_SETTLE_TICKS:
-                QTimer.singleShot(_SCROLL_RESTORE_POLL_MS, _apply)
-                return
-            _set_now(bar)
-
-        QTimer.singleShot(0, _apply)
 
     @property
     def _tool_compact_mode(self) -> bool:
@@ -1749,13 +1415,6 @@ class CodeWebViewer(ServoView):
     def _try_restore_context(self):
         """尝试恢复 WebEngine 上下文"""
         try:
-            # 🛡️ 透明重申必须先于 _load_skeleton 的 setHtml（导航）：
-            # renderer 崩溃会重置 Chromium 合成面，透明属性回退默认白底，而
-            # backgroundColor 重申在「下一次导航」才生效。若重申落在本次导航
-            # 之后（_load_skeleton 内部的保险重申即如此），此后内容渲染全部
-            # 走 JS 注入（无导航）→ 白底固化到 viewer 重建（2026-10-17 实证：
-            # 崩溃自愈后内容恢复但 HTML 区白底，9 分钟后仍白）。
-            self.ensure_transparent_composition()
             # 重新加载骨架 HTML
             self._is_js_ready = False
             self._load_skeleton()
@@ -1986,15 +1645,8 @@ class CodeWebViewer(ServoView):
         safe_w = min(width, self.MAX_WIDTH)
         super().setFixedWidth(safe_w)
 
-    def _install_dialog_filter(self):
-        """注册到全局单例事件过滤器（注册表方式，不再每 viewer 安装一个过滤器）"""
-        _dialog_event_filter.register(self)
-
     def page(self):
         return self._page
-
-    def ensure_transparent_composition(self):
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
 
     def zoomFactor(self):
         return self._zoom
@@ -2061,10 +1713,6 @@ class CodeWebViewer(ServoView):
         只清理 viewer 自身。**与卡片的信号连接不在这里断开** —— 那部分由
         ``MessageCard.detach_viewer()`` 成对维护（连接/断开写在一起，新增信号
         时不易漏）。
-
-        注意 ``_renderer_pid`` **不清零**：复用时 renderer 进程通常被 Chromium
-        保留，池中 viewer 的 PID 要交给 B4 强回收护栏做「在用」判定，
-        清零会让该进程被误杀。
         """
         self._band_pending = None
         self._band_input.clear()
@@ -2178,24 +1826,6 @@ class CodeWebViewer(ServoView):
         if hasattr(self, "_tool_md_cache"):
             with contextlib.suppress(Exception):
                 self._tool_md_cache.clear()
-        # [白卡修复] 归还时 reparent 进隐藏宿主已发生：重申透明合成，防原生窗口
-        # 迁移后 Chromium 透明丢失（复用后 HTML 区白底固化，详见方法 docstring）。
-        self.ensure_transparent_composition()
-
-    def _is_mask_dialog(self, obj) -> bool:
-        """判断是否为透明遮罩对话框（WA_TranslucentBackground，需防穿透）"""
-        try:
-            return bool(obj.testAttribute(Qt.WA_TranslucentBackground))
-        except Exception:
-            return False
-
-    def lower_for_popup(self):
-        """降低控件层级，让弹出窗口可以显示在前面"""
-        self.lower()
-        # 降低父级
-        parent_card = self.parent()
-        if parent_card:
-            parent_card.lower()
 
     # 安全的高度上报函数
     def _safe_report_height(self):
@@ -2289,8 +1919,6 @@ class CodeWebViewer(ServoView):
     def _on_height_reported(self, h, group_motion=False):
         if self.__dict__.get("_exporting_image"):
             return  # 导出样式的临时正文高度不能参与聊天窗口布局
-        # delegate wheel 抢断补装：高频回报时仅一次 is 比较，崩溃重建后自然重装
-        self._ensure_wheel_filter_installed()
         # [render-watchdog] 文档已有高度 = 内容确实落地，清空自愈计数并停表
         # （__dict__ 容错：单测用 __new__ 造的无 init 桩对象，getattr 会被
         #  PyQt 的 __getattr__ 抛 RuntimeError 而不是 AttributeError）
@@ -2809,11 +2437,7 @@ class CodeWebViewer(ServoView):
         """
         self._do_resize_check()
 
-    # [MEM] 离屏页冻结（2026-11-18）：QWebEngineView 隐藏后 Qt 不会回收该页的
-    # 渲染与合成资源——实测长卡片单页综合占用约 107MB（dpr=1.88 下与纹理面积
-    # 成正比）。Frozen 状态让 Chromium 挂起该页渲染并归还资源，DOM 与内容保留，
-    # 重新可见只重绘、不重新导航。流式中的卡片不冻结（会暂停渲染与定时器）。
-    # 延迟 1.2s 才冻结，避免快速滚动时反复冻结/解冻带来的抖动。
+    # 短暂隐藏保持热页，持续离屏时暂停 SVG 播放与帧回读。
     _PAGE_FREEZE_DELAY_MS = 1200
 
     def hideEvent(self, event):
@@ -2835,9 +2459,12 @@ class CodeWebViewer(ServoView):
 
     def _freeze_page_if_hidden(self) -> None:
         if not self.isVisible() and not getattr(self, "_streaming", False):
+            self.runJavaScript("window.pauseSvgPlayback?.(true)")
             self.setFramesPaused(True)
 
     def _thaw_page_if_frozen(self) -> None:
+        if self._frames_paused:
+            self.runJavaScript("window.pauseSvgPlayback?.(false)")
         self.setFramesPaused(False)
 
     def showEvent(self, event):
@@ -2852,15 +2479,8 @@ class CodeWebViewer(ServoView):
         timer = self.__dict__.get("_page_freeze_timer")
         if timer is not None:
             timer.stop()
-        # [MEM] 先解冻再补渲：Frozen 页面上 runJavaScript 会被挂起
+        # 恢复帧回读及页面动画，再补交隐藏期间累积的内容。
         self._thaw_page_if_frozen()
-        # 🛡️ 首帧透明（2026-11-13 白底卡）：池化复用 / tab 切回 / 隐藏期尺寸
-        # 变化后，viewer 重新映射时底层合成面可能以默认白底重建。macOS 实测
-        # 表现为 HTML 区整块白底、文字色正常，滚动或切 tab 触发重绘后消失
-        # ——典型「合成面首帧白 + 无人标脏」。显示事件里补一次透明重申并
-        # 整卡标脏，把白底纠正在首帧合成之前（幂等，仅两条属性写入）。
-        self.ensure_transparent_composition()
-        self.update()
         # [PERF] 主题刷新期间不可见 → 跳过 JS 注入，恢复可见时补注入
         # CSS 变量（updateContent 不重载骨架，旧主题色会残留）
         if getattr(self, "_theme_css_pending", False):
@@ -2882,68 +2502,6 @@ class CodeWebViewer(ServoView):
         # :root CSS 变量，见 refresh_font）
         if getattr(self, "_font_css_pending", False):
             self._apply_font_vars()
-        # delegate wheel 抢断补装（幂等；hide/show 或 tab 切回后 focusProxy 若重建则重挂）
-        self._ensure_wheel_filter_installed()
-        # 隐藏期尺寸变化会让 Chromium 的 render surface 与 widget 失配，
-        # 表现为整卡内容被横向压成竖条（见 _schedule_surface_resync）
-        self._schedule_surface_resync()
-            # 🛡️ F2：JS 未就绪时保留 deferred（不清标志）——先清标志再调
-            # _schedule_render 会因 JS 未就绪直接 return，积压请求被清但永不
-            # 补渲；保留后由 _on_js_ready 统一补渲（可以延迟，不能丢失）。
-
-    def _schedule_surface_resync(self) -> None:
-        """重新可见后抖一次几何，逼 Chromium 重发 view size。
-
-        症状（2026-11-09 用户截图）：整卡内容被压进左侧约 1/6 宽的竖条，
-        文字成 1-3px 竖线而行高正常，拖动窗口 resize 一次即恢复。缩放比
-        恒定、行高不变 → DOM 布局本身是对的，错的是 QtWebEngine 的 render
-        surface 与 widget 尺寸失配（隐藏期尺寸变化后合成面没跟上）。
-        Qt 5.15 没有公开 API 能读到该 surface 尺寸，只能让 view 尺寸真的
-        变化一次来触发重发。宽度不动、高度 -1 再复原：重排代价最小，且
-        两次 resize 必须跨一次事件循环，否则会被 Qt 合并成「尺寸没变」。
-
-        覆盖两条已确认的触发路径：QStackedWidget 隐藏页期间窗口/面板
-        resize、WebViewPool 跨顶层 reparent。DRIFOX_SURFACE_RESYNC=0 可
-        关闭（对照排查用）。
-        """
-        if os.environ.get("DRIFOX_SURFACE_RESYNC", "").strip().lower() in (
-            "0", "false", "no", "off",
-        ):
-            return
-        w, h = self.width(), self.height()
-        if w < 8 or h < 8 or h <= self.minimumHeight():
-            return
-        pending = getattr(self, "_surface_resync_origin", None)
-        if pending is not None and (w, h + 1) == pending:
-            return
-        origin = (w, h)
-        self._surface_resync_origin = origin
-        try:
-            self.resize(w, h - 1)
-            if self.height() != h - 1:
-                # 固定高度的卡片没有产生临时尺寸，无需排入还原回调。
-                self._surface_resync_origin = None
-                return
-        except RuntimeError:
-            return
-        QTimer.singleShot(0, lambda: self._restore_surface_geometry_after_resync(origin))
-
-    def _restore_surface_geometry_after_resync(self, origin: tuple[int, int]) -> None:
-        """只还原本次产生的临时尺寸，期间的新布局优先。"""
-        try:
-            from PyQt5 import sip
-
-            if sip.isdeleted(self):
-                return
-        except Exception:
-            return
-        if self._surface_resync_origin is not origin:
-            return
-        self._surface_resync_origin = None
-        w, h = origin
-        if self.width() == w and self.height() == h - 1:
-            self.resize(w, h)
-
     def _mark_self_heal_success(self) -> None:
         """自愈成功的确认点：骨架重新就绪 = 页面已恢复健康，清零两条计数。
 
@@ -2983,10 +2541,6 @@ class CodeWebViewer(ServoView):
             self._sync_welcome_history_panel()
         # 崩溃/上下文丢失自愈成功的唯一确认点（contentReady 已到）。
         self._mark_self_heal_success()
-        # 🛡️ 导航已落地：白底的另一条入口是「setHtml 时合成的首帧先用了默认
-        # 白底，后续透明属性没再回推」。就绪事件是本次导航的第一个稳定时点，
-        # 在这里补一次重申，覆盖池化补载 / 看门狗重载骨架 / 崩溃自愈。
-        self.ensure_transparent_composition()
         # [render-watchdog] 骨架就绪后必有补渲，从这一刻起盯落地
         self._arm_render_watchdog()
         # 同步简洁模式标志到 JS（统一走 sync_compact_mode_to_js）
@@ -3042,7 +2596,7 @@ class CodeWebViewer(ServoView):
         # [O5] 假死探测：赋值前留旧值，新 pid 非 0 且与旧值不同 → 记一次漂移
         _probe_old_pid = int(getattr(self, "_renderer_pid", 0) or 0) if _RENDER_PROBE else 0
         try:
-            self._renderer_pid = self.page().renderProcessPid()
+            self._renderer_pid = int(self._process.processId())
         except Exception:
             self._renderer_pid = 0
         if _RENDER_PROBE:
@@ -3072,13 +2626,6 @@ class CodeWebViewer(ServoView):
 
     def _load_skeleton(self):
         self._tool_body_pending = {}
-        # 🛡️ 透明合成必须在导航前重申（2026-11-13）：Chromium 合成面一旦丢失
-        # （renderer 崩溃 / 表面重建 / reparent），setHtml 之后再重申的话，
-        # 新的一次导航仍以默认白底初始化，此后内容全部走 JS 注入（无导航）
-        # → HTML 区白底固化到 viewer 重建（2026-10-17 实证，同 _try_restore_context
-        # 的口径）。崩溃自愈、看门狗二级自愈、池化补载都收敛到本方法，
-        # 故统一在此前置一次；末尾那条重申保留作幂等兜底。
-        self.ensure_transparent_composition()
         # [B5] 骨架重载 = DOM 整体重建：v2 落地基线（_v2_last）失效，必须复位。
         # 否则崩溃恢复 / 池化补载后 diff 判"无变化" → 不重灌内容 → 空白卡。
         self._v2_last = None
@@ -3111,7 +2658,7 @@ class CodeWebViewer(ServoView):
 
         theme_fp = json.dumps({k: theme[k] for k in sorted(theme)}, option=json.OPT_SORT_KEYS).decode("utf-8")
         # mermaid vendor URL 进 key：热替换 vendor 文件后能让旧骨架缓存失效
-        _mmd_polyfill_url, _mmd_lib_url = _get_mermaid_vendor_urls()
+        _mmd_metrics_url, _mmd_lib_url = _get_mermaid_vendor_urls()
         # KaTeX vendor URL 进 key：与 mermaid 同策略，热替换后骨架缓存失效
         _katex_css_url, _katex_js_url = _get_katex_urls()
         # ECharts vendor URL 进 key：同策略。echarts 改懒加载后只在真正有图表时才
@@ -3135,10 +2682,12 @@ class CodeWebViewer(ServoView):
             _is_light = theme_manager.is_light_theme()
         except Exception:
             _is_light = False
+        svg_motion_enabled = Animations.motion_enabled()
         cache_key = (
             # 🆕 方案 A（#33）：骨架缓存版本号——骨架 JS/DOM 结构变更时递增，
             # 防止旧版骨架缓存与新代码混合导致 JS 行为不一致（卡片空白根因之一）。
             _SKELETON_CACHE_VERSION,
+            svg_motion_enabled,
             self._light_skeleton,
             # 高亮风格进 key：骨架内嵌的 #hl-css 按构建期主题生成，
             # 不进 key 会让「深色期建好的骨架」在浅色期直接命中复用。
@@ -3150,7 +2699,7 @@ class CodeWebViewer(ServoView):
             tag_font_size,
             small_font_size,
             tiny_font_size,
-            _mmd_polyfill_url,
+            _mmd_metrics_url,
             _mmd_lib_url,
             _katex_css_url,
             _katex_js_url,
@@ -3168,11 +2717,6 @@ class CodeWebViewer(ServoView):
             # [MEM] 池化复用的 view 可能仍处于 Frozen：导航前先恢复 Active
             self._thaw_page_if_frozen()
             self._show_skeleton(cached)
-            # 🛡️ 透明合成重申：page 的 backgroundColor 只在「下一次导航」才生效，
-            # 而白底固化（Chromium 合成属性丢失后回退默认白底）一旦发生，
-            # 仅 setHtml 之外的重申都无法恢复。这里紧跟导航之后重申，覆盖
-            # 新建 / 池化复用 / renderer 崩溃自愈三条路径（详见方法 docstring）。
-            self.ensure_transparent_composition()
             return
 
         tag_css = []
@@ -4174,8 +3718,7 @@ class CodeWebViewer(ServoView):
                     margin: 2px 0;
                     /* 与 .tool-block__summary 同度量：padding 4px 10px + 22px 图标框 +
                        22px 行高 → 行高 30px，图标右缘到文字 6px，文字左缘与工具行同一竖线。
-                       间距不能用 flex gap：Qt WebEngine 5.15(Chromium 83) 布局层不支持，
-                       gap 声明生效但不产生间距（实测盒宽不变）。 */
+                       */
                     padding: 4px 10px;
                     color: var(--text-secondary);
                     font-family: var(--dfx-font-family);
@@ -4293,7 +3836,11 @@ class CodeWebViewer(ServoView):
                     margin-right: 2px;
                 }}
                 /* 旋转 HTML 布局中的 SVG 整体，Servo 可以复用已光栅化的圆弧。 */
-                .dfx-ring-turn {{ display: inline-flex; animation: dfx-ring-turn 1.5s linear infinite; }}
+                .dfx-ring-turn {{
+                    display: flex;
+                    animation: dfx-ring-turn {TOOL_RING_PERIOD_MS}ms linear infinite;
+                    animation-delay: var(--tool-ring-delay, 0ms);
+                }}
                 @keyframes dfx-ring-turn {{ to {{ transform: rotate(360deg); }} }}
                 @media (prefers-reduced-motion: reduce) {{
                     .dfx-ring-turn {{ animation: none; }}
@@ -4308,8 +3855,12 @@ class CodeWebViewer(ServoView):
                 }}
                 /* spinner 和状态文字的平滑过渡 */
                 .tool-streaming-spinner {{
+                    display: flex;
+                    align-items: center;
+                    line-height: 0;
                     transition: opacity 220ms ease, transform 220ms ease;
                 }}
+                .tool-streaming-block[data-streaming="false"] .dfx-ring-turn {{ animation-play-state: paused; }}
                 .tool-streaming-block[data-streaming="false"] .tool-streaming-spinner {{
                     opacity: 0;
                     transform: scale(0.7);
@@ -4798,7 +4349,8 @@ class CodeWebViewer(ServoView):
                 }}
                 .echarts-container:hover .chart-toolbar,
                 .mermaid-block:hover .chart-toolbar,
-                .widget-toolbar-host:hover .chart-toolbar {{
+                .widget-toolbar-host:hover .chart-toolbar,
+                .widget-toolbar-host:focus-within .chart-toolbar {{
                     opacity: 1;
                 }}
                 .chart-toolbar button {{
@@ -5618,7 +5170,7 @@ class CodeWebViewer(ServoView):
                 }}
 
                 // Mermaid 首次使用时只加载当前引擎缺失的 API。
-                var _MMD_POLYFILL = '{_mmd_polyfill_url}';
+                var _MMD_METRICS = '{_mmd_metrics_url}';
                 var _MMD_LIB = '{_mmd_lib_url}';
 
                 // ===== ECharts 懒加载（与 mermaid / KaTeX 同策略）=====
@@ -5688,14 +5240,10 @@ class CodeWebViewer(ServoView):
                         var q = window._mmdQueue || []; window._mmdQueue = [];
                         for (var qi = 0; qi < q.length; qi++) {{ q[qi](); }}
                     }}
-                    const hasNativeApis = typeof structuredClone === "function" && typeof Object.hasOwn === "function"
-                        && typeof String.prototype.replaceAll === "function" && typeof Array.prototype.at === "function";
-                    _mmdLoadScript(hasNativeApis ? "" : _MMD_POLYFILL, function () {{
-                        const loadMermaid = () => _mmdLoadScript(_MMD_LIB, function () {{ window._mmdApplyTheme(); settle(); }}, settle);
-                        if (_MMD_POLYFILL && !document.createElementNS('http://www.w3.org/2000/svg','text').getBBox)
-                            _mmdLoadScript(new URL('mermaid-svg-metrics.js', _MMD_POLYFILL).href, loadMermaid, settle);
-                        else loadMermaid();
-                    }}, settle);
+                    const loadMermaid = () => _mmdLoadScript(_MMD_LIB, function () {{ window._mmdApplyTheme(); settle(); }}, settle);
+                    if (!document.createElementNS('http://www.w3.org/2000/svg','text').getBBox)
+                        _mmdLoadScript(_MMD_METRICS, loadMermaid, settle);
+                    else loadMermaid();
                 }}
 
                 // ===== mermaid 渲染并发限制：同时最多 2 个 render =====
@@ -6602,6 +6150,26 @@ class CodeWebViewer(ServoView):
                     var base = ops.base | 0;
                     var del = ops.delete | 0;
                     var items = ops.items || [];
+                    // 同一运行行收到新参数时只换预览和徽标，持续旋转的标题留在树上。
+                    if (del === 1 && items.length === 1 && items[0].kind === 'tool') {{
+                        const wrapper = nodes[base];
+                        const row = wrapper?.firstElementChild;
+                        if (row?.matches('.tool-streaming-block[data-streaming="true"]')) {{
+                            const template = document.createElement('template');
+                            template.innerHTML = items[0].html;
+                            const next = template.content.firstElementChild;
+                            if (next?.matches('.tool-streaming-block[data-streaming="true"]') &&
+                                row.dataset.toolCallId && row.dataset.toolCallId === next.dataset.toolCallId &&
+                                row.dataset.toolName === next.dataset.toolName &&
+                                row.firstElementChild.isEqualNode(next.firstElementChild)) {{
+                                while (row.childElementCount > 1) row.lastElementChild.remove();
+                                while (next.childElementCount > 1) row.appendChild(next.children[1]);
+                                _applyBlockMeta(wrapper, items[0], base);
+                                reportHeightDebounced();
+                                return;
+                            }}
+                        }}
+                    }}
                     // 删除段：按已存在的 block 节点计（不是 children 下标）。
                     // 删除前 dispose 块内 echarts 实例：节点移除后实例不可达，
                     // ResizeObserver + canvas 常驻 → 流式长会话累积泄漏（OOM 白屏）。
@@ -6655,6 +6223,10 @@ class CodeWebViewer(ServoView):
                         var wrap = document.createElement('div');
                         wrap.setAttribute('data-block-wrapper', '1');
                         wrap.innerHTML = item.html || '';
+                        // 进度补丁会换掉整行，让新圆环从当前文档的旋转相位接着转。
+                        if (item.kind === 'tool' && wrap.firstElementChild?.classList.contains('tool-streaming-block')) {{
+                            wrap.style.setProperty('--tool-ring-delay', -(performance.now() % {TOOL_RING_PERIOD_MS}) + 'ms');
+                        }}
                         if (reuse.size) {{
                             var fresh = wrap.querySelectorAll('.echarts-container,.mermaid-block');
                             for (var ri=0; ri<fresh.length; ri++) {{
@@ -7817,37 +7389,11 @@ class CodeWebViewer(ServoView):
                 }}
                 // SVG 图形节点也要能挂 .context-tag：<g class="context-tag"
                 // data-type="ask" data-content="..."> 与 <span> 走同一条点击链。
-                // Element.closest 在 SVG 子树上并非处处可靠（Chromium 83 的
-                // SVGElement 原型链），故先试 closest，失败或未命中再退化成
-                // 手动向上遍历 + class 属性比对。
-                function _closestTag(el, cls) {{
-                    if (el && typeof el.closest === 'function') {{
-                        try {{
-                            var hit = el.closest('.' + cls);
-                            if (hit) return hit;
-                        }} catch (e) {{}}
-                    }}
-                    var node = el, guard = 0;
-                    while (node && guard++ < 64) {{
-                        if (node.nodeType === 1) {{
-                            var c = node.getAttribute ? node.getAttribute('class') : null;
-                            if (c) {{
-                                var parts = String(c).split(' ');
-                                for (var i = 0; i < parts.length; i++) {{
-                                    if (parts[i] === cls) return node;
-                                }}
-                            }}
-                        }}
-                        node = node.parentNode;
-                    }}
-                    return null;
-                }}
                 // 搜索框可以通过鼠标或键盘聚焦。文本输入框会匹配 :focus-visible，
                 // 用 .pointer-focus 区分鼠标来源。若不处理，鼠标点击
                 // 后会话卡/按钮会残留一圈焦点描边。键盘 Tab 聚焦路径不受影响。
-                // 图标是 SVG，命中判断走 _closestTag（SVGElement.closest 不可靠）。
                 document.addEventListener('mousedown', e => {{
-                    if (_closestTag(e.target, 'welcome-sessions-more')) e.preventDefault();
+                    if (e.target.closest?.('.welcome-sessions-more')) e.preventDefault();
                 }}, true);
                 // 搜索框 / 会话卡 / 排序标签：pointerdown 打 .pointer-focus 标记，
                 // CSS 用 :not(.pointer-focus) 排除鼠标来源焦点。blur 清除后键盘
@@ -7865,7 +7411,7 @@ class CodeWebViewer(ServoView):
                 }}, true);
                 document.addEventListener('keydown', e => {{
                     if (e.key !== 'Enter' && e.key !== ' ') return;
-                    const tag = _closestTag(e.target, 'context-tag');
+                    const tag = e.target.closest?.('.context-tag');
                     if (!tag || !tag.matches('.welcome-session-card, .welcome-hero')) return;
                     e.preventDefault();
                     tag.click();
@@ -7939,7 +7485,7 @@ class CodeWebViewer(ServoView):
                         }}
                         return;
                     }}
-                    const tag = _closestTag(e.target, 'context-tag');
+                    const tag = e.target.closest?.('.context-tag');
                     if (tag) {{
                         var tagType = tag.getAttribute('data-type') || tag.getAttribute('data-action') || '';
                         var sessionId = tag.getAttribute('data-session-id') || '';
@@ -8069,6 +7615,7 @@ class CodeWebViewer(ServoView):
                     if (!b64 || b64.length > 8 * 1024 * 1024) {{ console.error('[chart] png too large or empty'); return; }}
                     console.log('pywebview_action:save_chart_png:' + _b64EncodeUtf8('chart') + ':' + b64);
                 }}
+                {svg_motion_script(svg_motion_enabled)}
                 {CHART_SVG_SCRIPT}
                 window._showWidgetOutline = function(token, data) {{
                     const svg = document.querySelector('svg[data-label-request="' + token + '"]');
@@ -8210,13 +7757,10 @@ class CodeWebViewer(ServoView):
                         }}
                         if (svg.closest('.mermaid-block') || svg.closest('.echarts-container')) continue;
                         if (svg._widgetToolbar) continue;
-                        if (svg.clientWidth < 200 || svg.clientHeight < 100) {{
-                            if (svg.querySelector('text')) {{
-                                svg._widgetToolbar = true;
-                                _resolveWidgetSvg(svg);
-                            }}
-                            continue;
-                        }}
+                        const animated = svg.querySelector('animate, animateTransform, animateColor') ||
+                            Array.from(svg.querySelectorAll('style')).some(node => /@keyframes/i.test(node.textContent));
+                        const diagram = animated || svg.getAttribute('role') === 'img' || svg.querySelector('text');
+                        if (!diagram && (svg.clientWidth < 200 || svg.clientHeight < 100)) continue;
                         svg._widgetToolbar = true;
                         var wrap = document.createElement('div');
                         wrap.className = 'svg-widget-host widget-toolbar-host';
@@ -8625,8 +8169,6 @@ class CodeWebViewer(ServoView):
         # [MEM] 离屏冻结过的页先恢复 Active，否则导航会被挂起
         self._thaw_page_if_frozen()
         self._show_skeleton(document)
-        # 🛡️ 同上（缓存命中分支）：导航后重申透明合成，防 HTML 区白底固化。
-        self.ensure_transparent_composition()
 
     # ========== 差量渲染常量 ==========
     # 安全兜底渲染间隔（ms）：无自然边界到达时强制全量渲染
@@ -9069,7 +8611,7 @@ class CodeWebViewer(ServoView):
                 if since_ms < self._HARD_BOUNDARY_MERGE_MS:
                     interval = max(1, self._HARD_BOUNDARY_MERGE_MS - int(since_ms))
                     # 已挂更早到点的定时器（软窗/自适应）则不动，避免推迟
-                    if (not self._render_timer.isActive()) or (self._render_timer.interval() > interval):
+                    if (not self._render_timer.isActive()) or (self._render_timer.remainingTime() > interval):
                         self._render_timer.start(interval)
                     return
                 self._perform_update()
@@ -9089,10 +8631,9 @@ class CodeWebViewer(ServoView):
                     # ⚠️ 定时器已激活时必须比较间隔再决定是否重启：
                     # _render_timer 是 singleShot，若已被 150~500ms 的兜底定时器
                     # 占用而不重启，句子结束也要干等到兜底间隔才渲染（观感明显变慢）。
-                    if (not self._render_timer.isActive()) or (
-                        self._render_timer.interval() > self._SOFT_BOUNDARY_MERGE_MS
-                    ):
-                        self._render_timer.start(self._SOFT_BOUNDARY_MERGE_MS)
+                    remaining = max(1, self._SOFT_BOUNDARY_MERGE_MS - int(since_last_ms))
+                    if not self._render_timer.isActive() or self._render_timer.remainingTime() > remaining:
+                        self._render_timer.start(remaining)
                 else:
                     self._perform_update()
                 return
@@ -9101,7 +8642,7 @@ class CodeWebViewer(ServoView):
             if not self._render_timer.isActive():
                 interval = self._current_adaptive_interval
                 if self.__dict__.get("_render_v2", False):
-                    interval = min(interval, 80 if self._last_rendered_markdown else 16)
+                    interval = min(interval, 40 if self._last_rendered_markdown else 16)
                 self._render_timer.start(interval)
         else:
             # 非流式模式（历史加载）：40ms 防抖后渲染
@@ -12154,24 +11695,6 @@ class CodeWebViewer(ServoView):
             painter.end()
         return result
 
-    def _grab_render_widget(self) -> "QPixmap":
-        """抓取 WebEngine 渲染内容（GPU 合成环境下 QWebEngineView.grab() 拿不到内容）
-
-        QWebEngineView 的内容由 Chromium 进程远程合成，QWidget::grab 抓自身
-        往往得到空白/纯背景（Qt 已知限制）；实际渲染发生在内部 RenderWidget
-        （focusProxy）上，必须对它 grab。拿不到 focusProxy 或结果为空时回退
-        QWidget 原生 grab（软件渲染环境该路径可用）。
-        """
-        target = self.focusProxy()
-        if target is not None:
-            try:
-                pix = target.grab()
-                if pix is not None and not pix.isNull() and pix.width() > 0 and pix.height() > 0:
-                    return pix
-            except Exception:
-                logger.warning("[export] RenderWidget grab 为空，回退 QWidget grab")
-        return super().grab()
-
     def _capture_looks_healthy(self, pix: "QPixmap") -> bool:
         """粗采样检查抓取结果：整体内容占比过低或出现大面积连续空白块视为合成未完成
 
@@ -12291,7 +11814,7 @@ class CodeWebViewer(ServoView):
 
         dims_raw = self._run_js_sync("JSON.stringify({sh: document.body.scrollHeight})")
         if not dims_raw:
-            return self._compose_with_solid_bg(self._grab_render_widget(), view_w, cur_h)
+            return self._compose_with_solid_bg(self.grab(), view_w, cur_h)
 
         try:
             scroll_h = json_mod.loads(dims_raw).get("sh", 0)
@@ -12299,7 +11822,7 @@ class CodeWebViewer(ServoView):
             scroll_h = 0
 
         if scroll_h <= cur_h or scroll_h <= 0:
-            grabbed = self._grab_render_widget()
+            grabbed = self.grab()
             return self._compose_with_solid_bg(
                 grabbed,
                 view_w,
@@ -12327,7 +11850,7 @@ class CodeWebViewer(ServoView):
         QTimer.singleShot(200, stable_loop.quit)
         stable_loop.exec_()
 
-        full_pix = self._grab_render_widget()
+        full_pix = self.grab()
 
         final_w = full_pix.width() if not full_pix.isNull() else view_w
         final_h = max(target_h, full_pix.height() if not full_pix.isNull() else 0)
@@ -12347,7 +11870,7 @@ class CodeWebViewer(ServoView):
                 self._run_js_sync("window.scrollTo(0, 0);")
 
         if result.isNull() or result.width() <= 0 or result.height() <= 0:
-            return self._grab_render_widget()
+            return self.grab()
         return result
 
     def _capture_full_content(self) -> Generator[str | CaptureStep | None, Any, QImage]:
@@ -12505,7 +12028,7 @@ class CodeWebViewer(ServoView):
         view_w = self.width()
         cur_h = self.height()
         if view_w <= 0:
-            return self._compose_with_solid_bg(self._grab_render_widget(), max(1, view_w), cur_h)
+            return self._compose_with_solid_bg(self.grab(), max(1, view_w), cur_h)
 
         # 1. 获取完整内容高度（CSS 逻辑像素，与 zoom 无关）
         dims_raw = self._run_js_sync("JSON.stringify({sh: document.body.scrollHeight})")
@@ -12550,7 +12073,7 @@ class CodeWebViewer(ServoView):
             self._wait_render_stable(deadline_ms=1200)
 
             # 5. 显式 grab 整个目标区域，按实际物理/逻辑比还原逻辑尺寸
-            full_pix = self._grab_render_widget()
+            full_pix = self.grab()
             if full_pix.isNull() or full_pix.width() <= 0:
                 logger.warning("[export] zoom 3x 抓到空图，回退 1x")
             elif not self._capture_looks_healthy(full_pix):
@@ -12832,68 +12355,6 @@ class CodeWebViewer(ServoView):
             pass
         return False
 
-    def _ensure_wheel_filter_installed(self):
-        """幂等把 self 挂为 WebEngine delegate 的 eventFilter（滚动失效根修）。
-
-        背景：滚轮事件的真实第一接收者是 WebEngine 内部 delegate
-        （RenderWidgetHostViewQtDelegateWidget，即 focusProxy），body 有滚动空间
-        （[MEM] 面积上限截断、高度收敛窗口期的瞬时溢出）时 Chromium 直接消费
-        wheel，本类 wheelEvent() override 永远收不到 → "外层优先"两级规则失效；
-        卡内滚到边界后 Blink 也不向 Qt 宿主 scroll-chaining → 事件黑洞（悬浮
-        卡片滚轮彻底无效）。实测：tests/debug/probe_webview_wheel_sendinput.py
-        （S2 超限卡 8/8 全吞、S3 卡内到边界后仍全吞；修复原型
-        probe_webview_wheel_fix.py）。
-
-        ⚠️ 不能用 QEvent.ChildAdded 安装：delegate 是构造期直接挂 parent 的，
-        不发 ChildAdded（实测 filter_target 恒 None）。改在 focusProxy 就绪后
-        幂等补装：init 尾部 + showEvent + heightReported（高频回报时 is 比较零开销），
-        renderer 崩溃重建 delegate 后由下一次回报自然重装。
-        """
-        try:
-            fp = self.focusProxy()
-        except RuntimeError:
-            return
-        if fp is None or fp is self or fp is getattr(self, "_wheel_filter_target", None):
-            return
-        fp.installEventFilter(self)
-        self._wheel_filter_target = fp
-
-    def eventFilter(self, obj, ev):
-        # delegate 侧 wheel 抢断：与 wheelEvent() 共用同一裁决函数，两路语义一致
-        # （filter 放行后 Chromium 不消费时事件仍会上抛进 wheelEvent，二次裁决
-        # 结果相同，不会双重滚动）。
-        if obj is not getattr(self, "_wheel_filter_target", None) or self._light_skeleton:
-            return super().eventFilter(obj, ev)
-        et = ev.type()
-        # [WHEEL-ARM] 点击正文 = 用户显式表达"我要滚这块内容" → 进入卡内滚态。
-        # 纯悬浮不置位（保持外层优先体感）。
-        if et == QEvent.MouseButtonPress:
-            self._wheel_inner_armed = True
-        # 鼠标移出 delegate（卡片正文区）→ 退出卡内滚态，恢复外层优先。
-        elif et == QEvent.Leave:
-            self._wheel_inner_armed = False
-        elif et == QEvent.Wheel:
-            route = self._route_wheel_armed if self._wheel_inner_armed else self._route_wheel_to_chat_area
-            if route(ev):
-                return True
-            # [WHEEL-ARM] 武装态兜底：放行给 Chromium 后事件被 delegate 终结、
-            # 不上抛 wheelEvent（实测 probe_wheel_trace_chain T2）——凡放行即黑洞，
-            # 必须在首道就决定归属。
-            #   几何有效 → 按 _wheel_belongs_to_outer（内外都确认滚不动才交外层，
-            #   保住折叠框/代码块内部滚轮，2026-10-14 B2 修）；
-            #   几何未回传（_body_geom_valid=False：历史渲染 JS 回报未达 / 渲染初期
-            #   窗口 / renderer 重建）→ belongs_to_outer 恒 False，若同样放行即
-            #   武装态黑洞（2026-10-15 修：探针 probe_wheel_real_host W2、
-            #   probe_wheel_trace_chain T2，外层 0/5）。此窗口兜底转发外层：
-            #   代价是"内层容器恰可滚 + 几何未达"时其滚轮暂被外层接管
-            #   （几何回传后自动恢复内部优先），远好于滚轮彻底失效。
-            if self._wheel_inner_armed and (
-                not self._body_geom_valid or self._wheel_belongs_to_outer(ev.angleDelta().y())
-            ):
-                if self._route_wheel_to_chat_area(ev):
-                    return True
-        return super().eventFilter(obj, ev)
-
     def mousePressEvent(self, event):
         self._wheel_inner_armed = True
         super().mousePressEvent(event)
@@ -12922,10 +12383,7 @@ class CodeWebViewer(ServoView):
         清理 CodeWebViewer 持有的资源，防止内存泄漏。
         应该在删除 viewer 前调用，或者在 deleteLater 中自动调用。
         """
-        # 🔧 内存修复：从全局单例过滤器注销，防止注册表持有对已销毁
-        # CodeWebViewer 实例的引用，导致 GC 无法回收且事件循环误调用已释放对象
         self._cancel_pending_export()
-        _dialog_event_filter.unregister(self)
         self._page_skeleton = None
 
         # [B3] 视口销毁：递增渲染序号使在途线程池任务过期（weakref 判活兜底下，

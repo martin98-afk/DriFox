@@ -1,12 +1,4 @@
 /* 只在上一批输出完成渲染后拉取下一批，避免长日志淹没渲染进程。 */
-// Qt 5.15.2 的 Chromium 83 尚未提供 xterm DOM 渲染器使用的 replaceChildren。
-if (!Element.prototype.replaceChildren) {
-    Element.prototype.replaceChildren = function (...nodes) {
-        this.textContent = "";
-        this.append(...nodes);
-    };
-}
-
 // 滚动条放在 xterm 选区事件范围外，按历史行数定位。
 function attachScrollbar(term) {
     const rail = document.getElementById("history");

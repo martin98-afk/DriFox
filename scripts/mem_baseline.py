@@ -27,7 +27,7 @@ import time
 
 import psutil
 
-WEBENGINE_HINTS = ("qtwebengineprocess", "chrome", "msedge")
+SERVO_HOST = "drifox-servo-host"
 PYTHON_HINTS = ("python", "pythonw")
 
 
@@ -36,7 +36,7 @@ def classify(name: str, cmdline: str, is_root: bool) -> str:
     low_c = cmdline.lower()
     if is_root:
         return "main"
-    if any(h in low_n for h in WEBENGINE_HINTS):
+    if low_n.removesuffix(".exe") == SERVO_HOST:
         return "webengine"
     if low_n.startswith(PYTHON_HINTS):
         # conhost 包装的临时脚本也算 python 子进程

@@ -9,7 +9,6 @@
 import os
 import sys
 
-os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = "--disable-gpu"
 os.environ["DRIFOX_NO_CODEBUDDY_REFRESH"] = "1"
 
 
@@ -21,7 +20,7 @@ from PyQt5.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget  # n
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
-from PyQt5.QtWebEngineWidgets import QWebEngineView  # noqa: E402
+from app.widgets.plugin_webview import WebView  # noqa: E402
 
 
 def p(*a):
@@ -46,7 +45,7 @@ for i in range(30):
     w.setFixedHeight(300)
     inner = QVBoxLayout(w)
     if i == 0:
-        v = QWebEngineView(w)
+        v = WebView(w)
         v.setHtml("<h1>hi</h1>", baseUrl=QUrl("about:blank"))
         inner.addWidget(v)
         viewers.append(v)

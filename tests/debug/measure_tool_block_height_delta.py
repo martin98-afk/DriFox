@@ -136,9 +136,9 @@ CASES = [
 def main() -> None:
     app = QApplication([*sys.argv, "-platform", "offscreen"])
 
-    from PyQt5.QtWebEngineWidgets import QWebEngineView
+    from app.widgets.plugin_webview import WebView
 
-    view = QWebEngineView()
+    view = WebView()
     view.resize(760, 560)
     view.show()
 

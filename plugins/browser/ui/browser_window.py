@@ -668,7 +668,7 @@ class BrowserWindowCard(QWidget):
             (FluentIcon.BOOK_SHELF, "收藏夹", self._toggle_bookmarks),
             (FluentIcon.HISTORY, "历史记录", self._toggle_history),
             (FluentIcon.SAVE, "另存当前网址", lambda: self._save_link(self._current_bookmark_url())),
-            (FluentIcon.CODE, "查看页面源代码", self.open_devtools),
+            (FluentIcon.CODE, "网页开发者工具", self.open_devtools),
             (FluentIcon.DOWNLOAD, "下载管理", self._toggle_downloads),
         ):
             btn = QToolButton(panel)

@@ -18,7 +18,6 @@ from PyQt5.QtWidgets import QApplication
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
-from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 from app.widgets.message_card import CodeWebViewer  # noqa: E402
 
 PROBE = """
@@ -58,7 +57,6 @@ def probe(viewer, label, cb=None):
 
 def main():
     app = QApplication([*sys.argv, "-platform", "offscreen"])
-    init_shared_web_profile()
     viewer = CodeWebViewer(light=True)
     # 模拟 MessageCard：高度上报 → setFixedHeight（真实链路）
     viewer.contentHeightChanged.connect(lambda h: viewer.setFixedHeight(h))

@@ -25,7 +25,6 @@ from PyQt5.QtWidgets import QApplication
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
-from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 from app.widgets.message_card import CodeWebViewer  # noqa: E402
 
 PROBE = """
@@ -82,7 +81,6 @@ def print_row(label, r):
 
 def main():
     app = QApplication([*sys.argv, "-platform", "offscreen"])
-    init_shared_web_profile()
     viewer = CodeWebViewer(light=True)
     viewer.resize(620, 700)
     viewer.show()

@@ -27,9 +27,7 @@ print("step3: QApplication ok", flush=True)
 
 SKIP_WE = os.environ.get("PROBE_SKIP_WEBENGINE") == "1"
 if not SKIP_WE:
-    from app.core.infra.webengine_profile import init_shared_web_profile
 
-    init_shared_web_profile(app)
     print("step4: webengine profile ok", flush=True)
 else:
     print("step4: SKIPPED (PROBE_SKIP_WEBENGINE=1)", flush=True)

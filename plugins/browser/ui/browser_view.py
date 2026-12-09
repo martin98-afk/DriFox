@@ -35,6 +35,34 @@ class BrowserView(WebView):
         self.loadFinished.connect(self._explain_connection_error)
         self.controlWheel.connect(self._zoom_by_wheel)
         self.popupRequested.connect(self.openLinkRequested)
+        self._page_fullscreen = False
+        self._previous_window_state = None
+        self.fullScreenChanged.connect(self._page_fullscreen_changed)
+        self.loadStarted.connect(self._leave_page_fullscreen)
+        self.renderProcessTerminated.connect(self._leave_page_fullscreen)
+
+    def _page_fullscreen_changed(self, enabled):
+        if enabled:
+            if not self.isVisible():
+                self.exitFullScreen()
+            elif not self._page_fullscreen:
+                self._page_fullscreen = True
+                self._previous_window_state = self.window().windowState()
+                self.window().showFullScreen()
+        else:
+            self._leave_page_fullscreen()
+
+    def _leave_page_fullscreen(self, *_):
+        if self._page_fullscreen:
+            self._page_fullscreen = False
+            self.exitFullScreen()
+            self.window().setWindowState(self._previous_window_state)
+            self._previous_window_state = None
+
+    def hideEvent(self, event):
+        self._leave_page_fullscreen()
+        super().hideEvent(event)
+
     def _zoom_by_wheel(self, factor, _x, _y):
         self.setZoomFactor(max(0.25, min(5.0, self.zoomFactor() * factor)))
 

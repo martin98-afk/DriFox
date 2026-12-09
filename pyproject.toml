@@ -154,7 +154,7 @@ markers = [
     "perf: 性能基准测试（测量响应时间）",
     "perf_long: 长时间运行时压测（≥30s/场景，需 QApplication）",
     "stress: 压力测试（连续调用验证稳定性）",
-    "ui: A 档全链 UI 测试（完整主窗口 + WebEngine，需显式 pytest tests/ui -m ui）",
+    "ui: A 档全链 UI 测试（完整主窗口 + Servo，需显式 pytest tests/ui -m ui）",
 ]
 
 # 构建系统配置

@@ -28,7 +28,7 @@ from loguru import logger
 from PyQt5.QtCore import QBuffer, QIODevice, QUrl
 from PyQt5.QtWidgets import QDialog, QVBoxLayout
 
-from app.widgets.chart_svg import SVG_LABEL_SCRIPT
+from app.widgets.chart_svg import SVG_LABEL_SCRIPT, svg_motion_script
 from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
 from app.widgets.servo_view import ServoView
 
@@ -130,6 +130,7 @@ function _svgForExport() {
     var size = _chartSvgSize(svg), w = size[0], h = size[1];
     var exportSvg = svg.cloneNode(true);
     _clearLabelOutlines(exportSvg);
+    if (svg._stopPlayback) exportSvg.style.opacity = svg._motionSourceOpacity || '';
     exportSvg.style.removeProperty('transform');
     exportSvg.style.removeProperty('transform-origin');
     exportSvg.style.removeProperty('max-width');
@@ -270,7 +271,7 @@ def build_chart_viewer_html(chart_type: str, payload_b64: str, is_dark: bool = T
         raise ValueError("图表数据超过 8MB 上限")
 
     bg = _CHART_BG_DARK if is_dark else _CHART_BG_LIGHT
-    js_common = SVG_LABEL_SCRIPT + _EXPORT_JS % {"max_b64": _MAX_PAYLOAD_B64, "bg": bg, "tip_color": "#333" if bg == _CHART_BG_LIGHT else "#aaa"}
+    js_common = svg_motion_script() + SVG_LABEL_SCRIPT + _EXPORT_JS % {"max_b64": _MAX_PAYLOAD_B64, "bg": bg, "tip_color": "#333" if bg == _CHART_BG_LIGHT else "#aaa"}
 
     if chart_type == "echarts":
         echarts_tag = _echarts_script_tag()
@@ -405,7 +406,7 @@ def build_chart_viewer_html(chart_type: str, payload_b64: str, is_dark: bool = T
             + "        if (/<script/i.test(svgHtml)) throw new Error('svg contains script');\n"
             + "        wrap.innerHTML = svgHtml;\n"
             + "        var svg = wrap.querySelector('svg');\n"
-            + "        if (svg) _fitChartSvg(wrap, svg);\n"
+            + "        if (svg) { _fitChartSvg(wrap, svg); playChartSvg(svg); }\n"
             + "        window._enablePanZoom(wrap, wrap.firstElementChild || wrap);\n"
             + "    } catch (e) {\n"
             + "        wrap.innerHTML = '<pre style=\"color:#e06c75;padding:16px;\">图表渲染失败: ' + e + '" + pre_end + "';\n"

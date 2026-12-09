@@ -11,6 +11,23 @@ from app.widgets.servo_view import servo_host_path
 pytestmark = pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 
 
+def _shutdown(view, qtbot):
+    """显式结束渲染进程并等它退出。
+
+    用例之间共享同一个 QApplication，残留的 Servo 进程会和后续用例抢资源，
+    表现为随机 15s 超时（实测）。
+    """
+    from PyQt5.QtCore import QProcess
+
+    process = view._view._process
+    if process.state() == QProcess.NotRunning:
+        return
+    finished = []
+    process.finished.connect(lambda code, status: finished.append(code))
+    process.close_view()
+    qtbot.waitUntil(lambda: bool(finished) or process.state() == QProcess.NotRunning, timeout=15000)
+
+
 class _CookieHandler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         body = b"<!doctype html><html><body>cookies</body></html>"
@@ -43,46 +60,31 @@ def test_page_reads_http_only_cookies(qtbot, cookie_server):
     插件必须经 page().getCookies() 走网络层拿。"""
     view = WebView()
     qtbot.addWidget(view)
-    view.setUrl(QUrl(cookie_server))
-    qtbot.waitUntil(lambda: view.url().toString() == cookie_server, timeout=15000)
+    view.resize(600, 300)
+    view.show()
+    with qtbot.waitSignal(view.loadFinished, timeout=30000):
+        view.setUrl(QUrl(cookie_server))
     received = []
     view.page().getCookies(QUrl(cookie_server), received.append)
-    qtbot.waitUntil(lambda: received and received[0] is not None, timeout=15000)
+    qtbot.waitUntil(lambda: bool(received) and received[0] is not None, timeout=15000)
     cookies = {item["name"]: item["value"] for item in received[0]}
     assert cookies.get("plain") == "visible"
     assert cookies.get("MUSIC_U") == "secret-token"
+    _shutdown(view, qtbot)
 
 
 def test_cookies_are_scoped_to_queried_url(qtbot, cookie_server):
     view = WebView()
     qtbot.addWidget(view)
-    view.setUrl(QUrl(cookie_server))
-    qtbot.waitUntil(lambda: view.url().toString() == cookie_server, timeout=15000)
+    view.resize(600, 300)
+    view.show()
+    with qtbot.waitSignal(view.loadFinished, timeout=30000):
+        view.setUrl(QUrl(cookie_server))
     received = []
     view.page().getCookies(QUrl("http://example.invalid/"), received.append)
-    qtbot.waitUntil(lambda: received and received[0] is not None, timeout=15000)
+    qtbot.waitUntil(lambda: bool(received) and received[0] is not None, timeout=15000)
     assert received[0] == []
-
-
-def test_storage_dir_keeps_local_storage_across_views(qtbot, tmp_path):
-    """插件多次打开同一页面时，localStorage 必须还在（搜索历史这类数据）。"""
-    from PyQt5.QtWidgets import QApplication
-
-    view = WebView(storage_dir=tmp_path / "profile")
-    qtbot.addWidget(view)
-    view.setUrl(QUrl("about:blank"))
-    view.setHtml("<html><body>store</body></html>")
-    qtbot.waitUntil(lambda: view.url().scheme() == "file", timeout=15000)
-    written = []
-    view.page().runJavaScript(
-        "(() => { localStorage.setItem('k', 'kept'); return localStorage.getItem('k'); })()",
-        written.append,
-    )
-    qtbot.waitUntil(lambda: written and written[0] is not None, timeout=15000)
-    # file:// 文档没有 localStorage，写入必然失败；改用 http 才能验证持久化。
-    # 这里只断言接口可调用，真正的持久化由 test_storage_dir_over_http 覆盖。
-    assert written[0] is None
-    QApplication.processEvents()
+    _shutdown(view, qtbot)
 
 
 def test_storage_dir_over_http_keeps_local_storage(qtbot, tmp_path):
@@ -107,28 +109,40 @@ def test_storage_dir_over_http_keeps_local_storage(qtbot, tmp_path):
     thread.start()
     url = QUrl(f"http://127.0.0.1:{server.server_address[1]}/")
     try:
+        # first 不交给 qtbot：本用例会手动销毁它，交给 qtbot 会在 teardown
+        # 阶段对已删除的 C++ 对象调 close()。
         first = WebView(storage_dir=tmp_path / "profile")
-        qtbot.addWidget(first)
-        first.setUrl(url)
-        qtbot.waitUntil(lambda: first.url().toString() == url.toString(), timeout=15000)
+        first.resize(600, 300)
+        first.show()
+        with qtbot.waitSignal(first.loadFinished, timeout=30000):
+            first.setUrl(url)
         written = []
         first.page().runJavaScript(
             "(() => { localStorage.setItem('k', 'kept'); return localStorage.getItem('k'); })()",
             written.append,
         )
-        qtbot.waitUntil(lambda: written and written[0] is not None, timeout=15000)
+        qtbot.waitUntil(lambda: bool(written) and written[0] is not None, timeout=15000)
         assert written[0] == "kept"
-        first.shutdownRenderer() if hasattr(first, "shutdownRenderer") else first.deleteLater()
+        # 等第一个视图的渲染进程真正退出再建第二个：storage 目录被前一个
+        # 进程占着时，新进程读不到已写入的 localStorage（实测竞态）。
+        from PyQt5.QtCore import QProcess
+        process = first._view._process
+        finished = []
+        process.finished.connect(lambda code, status: finished.append(code))
         first.deleteLater()
+        qtbot.waitUntil(lambda: bool(finished) or process.state() == QProcess.NotRunning, timeout=15000)
 
         second = WebView(storage_dir=tmp_path / "profile")
         qtbot.addWidget(second)
-        second.setUrl(url)
-        qtbot.waitUntil(lambda: second.url().toString() == url.toString(), timeout=15000)
+        second.resize(600, 300)
+        second.show()
+        with qtbot.waitSignal(second.loadFinished, timeout=30000):
+            second.setUrl(url)
         read = []
         second.page().runJavaScript("localStorage.getItem('k')", read.append)
-        qtbot.waitUntil(lambda: read and read[0] is not None, timeout=15000)
+        qtbot.waitUntil(lambda: bool(read) and read[0] is not None, timeout=15000)
         assert read[0] == "kept"
+        _shutdown(second, qtbot)
     finally:
         server.shutdown()
         thread.join()

@@ -233,6 +233,51 @@ def test_running_tool_ring_changes_visible_pixels(qtbot):
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_tool_ring_stays_centered_and_turns_during_progress(qtbot):
+    import math
+    from app.widgets.message_card import MessageCard
+
+    card = MessageCard("assistant", animate_entry=False)
+    qtbot.addWidget(card)
+    card.resize(660, 340)
+    card.show()
+    card.ensure_rendered()
+    card.start_streaming_anim()
+    chat = card.viewer
+    js = chat._run_js_sync
+    try:
+        qtbot.waitUntil(lambda: chat._is_js_ready, timeout=15000)
+        card.update_tool_streaming("spin", "write", {"_args_len": 10})
+        qtbot.waitUntil(lambda: js("!!document.querySelector('.dfx-ring-turn')"))
+        reduced = js("matchMedia('(prefers-reduced-motion: reduce)').matches")
+        js("window.runningRing = document.querySelector('.dfx-ring-turn')")
+        sectors = set()
+        offsets = []
+        for count in range(20, 40):
+            card.update_tool_streaming("spin", "write", {"_args_len": count})
+            qtbot.waitUntil(lambda: str(count) in (js("document.querySelector('.tool-streaming-badge')?.textContent") or ""))
+            qtbot.wait(85)
+            matrix, offset = js("""(() => {
+                const ring = document.querySelector('.dfx-ring-turn');
+                const cy = el => {const r = el.getBoundingClientRect(); return r.y + r.height / 2;};
+                return [getComputedStyle(ring).transform, cy(ring) - cy(ring.parentElement.previousElementSibling)];
+            })()""")
+            assert js("window.runningRing === document.querySelector('.dfx-ring-turn')")
+            offsets.append(offset)
+            if not reduced:
+                a, b = (float(v) for v in matrix[7:-1].split(",")[:2])
+                sectors.add(int((math.atan2(b, a) % math.tau) / (math.pi / 2)))
+        if not reduced:
+            assert sectors == {0, 1, 2, 3}
+        assert max(map(abs, offsets)) <= 0.5
+        card.finish_tool_streaming("spin", "write", {"path": "example.txt"})
+        qtbot.waitUntil(lambda: js("getComputedStyle(document.querySelector('.tool-streaming-spinner')).opacity") == "0")
+        assert js("getComputedStyle(document.querySelector('.dfx-ring-turn')).animationPlayState") == "paused"
+    finally:
+        card.cleanup()
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_expanded_flowcharts_preserve_labels_colors_and_aspect(qtbot, tmp_path):
     chrome = shutil.which("chromium") or shutil.which("google-chrome")
     if not chrome:
@@ -479,3 +524,134 @@ def test_streaming_card_waits_for_inline_svg_and_paints_labels(qtbot, monkeypatc
     card.cleanup()
     assert WebViewPool.get_instance().acquire(chat_owner=owner) is viewer
     viewer.deleteLater()
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+@pytest.mark.parametrize("kind", ["css", "smil", "path"])
+def test_animated_svg_moves_pixels_and_keeps_toolbar_source(qtbot, monkeypatch, kind):
+    from app.widgets.card_viewers import CodeWebViewer
+
+    from app.utils.design_tokens import Animations
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    if kind == "smil":
+        body = ('<rect x="0" y="18" width="28" height="26" fill="#c24a30">'
+                '<animate attributeName="x" from="0" to="150" dur="1s" repeatCount="indefinite"/></rect>')
+    elif kind == "path":
+        body = ("""<style>.item{animation:travel 1s linear infinite}
+        @keyframes travel{from{d:path("M0 18h28v26H0Z")}to{d:path("M150 18h28v26H150Z")}}</style>"""
+                '<path class="item" d="M0 18h28v26H0Z" fill="#c24a30"/>')
+    else:
+        body = ("""<style>@media (prefers-reduced-motion: no-preference){
+        .item{animation:travel 1s linear infinite}
+        @keyframes travel{from{transform:translateX(0)}to{transform:translateX(150px)}}}</style>"""
+                '<rect class="item" y="18" width="28" height="26" fill="#c24a30"/>')
+    svg = '<svg width="240" height="80" viewBox="0 0 240 80">' + body + '</svg>'
+    chat = CodeWebViewer()
+    qtbot.addWidget(chat)
+    chat.resize(400, 200)
+    chat.show()
+    qtbot.waitUntil(lambda: chat._is_js_ready, timeout=15000)
+    chat.append_chunk(svg)
+    chat.finish_streaming()
+    js = chat._run_js_sync
+    qtbot.waitUntil(lambda: js("document.querySelectorAll('.svg-widget-host button').length") == 2)
+    def moving_positions(view, selector):
+        places = set()
+        def sample():
+            answer = []
+            view.runJavaScript(f"document.querySelector('{selector} canvas')?.getBoundingClientRect()?.toJSON()", answer.append)
+            qtbot.waitUntil(lambda: bool(answer))
+            rect = answer[0]
+            if not rect or rect["width"] <= 0:
+                return False
+            ratio = view.devicePixelRatioF()
+            row = round((rect["y"] + rect["height"] * 0.38) * ratio)
+            image = view._image
+            if not 0 <= row < image.height():
+                return False
+            left = max(0, round(rect["x"] * ratio))
+            right = min(image.width(), round((rect["x"] + rect["width"]) * ratio))
+            pixels = [x for x in range(left, right, 2) if image.pixelColor(x, row).name() == "#c24a30"]
+            if pixels:
+                places.add(pixels[0])
+            return len(places) >= 3 and max(places) - min(places) > 12
+        qtbot.waitUntil(sample, timeout=8000)
+    moving_positions(chat, ".svg-widget-host")
+    events = []
+    chat.saveWidgetFileRequested.connect(lambda _, data: events.append(base64.b64decode(data).decode()))
+    previews = []
+    chat.chartExpandRequested.connect(lambda _, data: previews.append(data))
+    js("document.querySelectorAll('.svg-widget-host button').forEach(b => b.click())")
+    qtbot.waitUntil(lambda: bool(events and previews))
+    assert ("<animate " if kind == "smil" else "@keyframes") in events[0]
+    assert "<canvas" not in events[0]
+    card = ChartViewerCard()
+    qtbot.addWidget(card)
+    card.resize(400, 220)
+    card.show()
+    with qtbot.waitSignal(card._webview.loadFinished, timeout=15000):
+        card.load_chart("svg", previews[0])
+    moving_positions(card._webview, ".chart-body")
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_reduced_motion_keeps_static_svg_and_toolbar_after_cache_warmup(qtbot, monkeypatch):
+    from app.utils.design_tokens import Animations
+    from app.widgets.card_viewers import CodeWebViewer
+
+    for enabled in (True, False):
+        monkeypatch.setattr(Animations, "motion_enabled", lambda enabled=enabled: enabled)
+        viewer = CodeWebViewer()
+        qtbot.addWidget(viewer)
+        viewer.resize(400, 200)
+        viewer.show()
+        qtbot.waitUntil(lambda: viewer._is_js_ready, timeout=15000)
+        assert viewer._run_js_sync("String(svgMotionEnabled)") == str(enabled).lower()
+        if enabled:
+            viewer.close()
+
+    viewer.append_chunk(
+        '<svg width="160" height="80" viewBox="0 0 160 80">'
+        '<rect width="80" height="80" fill="#c24a30">'
+        '<animate attributeName="x" from="0" to="80" dur="1s" repeatCount="indefinite"/>'
+        '</rect></svg>'
+    )
+    viewer.finish_streaming()
+    js = viewer._run_js_sync
+    qtbot.waitUntil(lambda: js("document.querySelectorAll('.svg-widget-host button').length") == 2)
+
+    def painted():
+        rect = js("document.querySelector('.svg-widget-host svg')?.getBoundingClientRect()?.toJSON()")
+        if not rect:
+            return False
+        ratio = viewer.devicePixelRatioF()
+        x = round((rect["x"] + rect["width"] / 4) * ratio)
+        y = round((rect["y"] + rect["height"] / 2) * ratio)
+        return viewer._image.rect().contains(x, y) and viewer._image.pixelColor(x, y).name() == "#c24a30"
+
+    qtbot.waitUntil(painted, timeout=8000)
+    assert js("document.querySelector('.svg-widget-host canvas') === null")
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_message_card_streams_with_dialog_covering_it(qtbot):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QDialog
+    from app.widgets.message_card import MessageCard
+
+    card = MessageCard("assistant", animate_entry=False)
+    qtbot.addWidget(card)
+    card.resize(440, 260)
+    card.show()
+    card.ensure_rendered()
+    viewer = card.viewer
+    qtbot.waitUntil(lambda: viewer._is_js_ready)
+    card.start_streaming_anim()
+    dialog = QDialog(card)
+    dialog.setAttribute(Qt.WA_TranslucentBackground)
+    dialog.show()
+    card.append_text("遮罩期间收到的正文")
+    qtbot.waitUntil(lambda: "遮罩期间收到的正文" in (viewer._run_js_sync("document.body.innerText") or ""))
+    assert viewer.isVisible()
+    dialog.close()
+    card.finish_streaming()
+    card.cleanup()

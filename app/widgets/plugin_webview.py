@@ -11,6 +11,9 @@ from app.widgets.servo_view import ServoView
 
 
 class WebHistory(QObject):
+    def clear(self):
+        self.parent()._servo_request("clear_history")
+
     def canGoBack(self):
         return self.parent()._view.can_go_back
 
@@ -77,6 +80,34 @@ class WebPage(QObject):
     def toPlainText(self, callback):
         self.runJavaScript("document.body?.innerText ?? ''", callback)
 
+    def setUserContent(self, scripts=(), styles=(), *, remote=False):
+        """替换指定页面类型下次导航时注入的用户脚本和样式。"""
+        if isinstance(scripts, str) or isinstance(styles, str):
+            raise TypeError("scripts 和 styles 需要字符串列表")
+        scripts, styles = list(scripts), list(styles)
+        if not all(isinstance(value, str) for value in scripts + styles):
+            raise TypeError("用户脚本和样式必须为字符串")
+        owner = self.parent()
+        owner._user_content[bool(remote)] = (scripts, styles)
+        if isinstance(owner._view, ServoView) and owner._remote == bool(remote):
+            owner._view.setUserContent(scripts, styles)
+
+    def siteData(self, callback):
+        """列举当前宿主中的 Cookie、本地存储和会话存储站点。"""
+        self.parent()._servo_request("site_data", callback)
+
+    def clearSiteData(self, site, callback=None):
+        self.parent()._servo_request("clear_site_data", callback, site=site)
+
+    def cacheEntries(self, callback):
+        self.parent()._servo_request("cache_entries", callback)
+
+    def clearHttpCache(self):
+        self.parent()._servo_request("clear_cache")
+
+    def setNetworkOnline(self, online):
+        self.parent()._servo_request("set_online", online=bool(online))
+
     def getCookies(self, url, callback):
         """读取该地址的 cookie（含 HttpOnly）。回调收到 [{name, value, domain, path}] 或 None。
 
@@ -94,6 +125,11 @@ class WebView(QWidget):
     renderProcessTerminated = pyqtSignal(int, int)
     controlWheel = pyqtSignal(float, float, float)
     popupRequested = pyqtSignal(str)
+    diagnosticMessage = pyqtSignal(str, str)
+    accessibilityTreeUpdated = pyqtSignal(object)
+    mediaSessionChanged = pyqtSignal(object)
+    fullScreenChanged = pyqtSignal(bool)
+    statusTextChanged = pyqtSignal(str)
 
     def __init__(self, parent=None, *, storage_dir=None):
         super().__init__(parent)
@@ -102,6 +138,9 @@ class WebView(QWidget):
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._remote = False
         self._zoom = 1.0
+        self._user_content = {False: ([], []), True: ([], [])}
+        self._inspectors = 0
+        self._accessibility_active = False
         self._storage_dir = storage_dir
         self._history = WebHistory(self)
         self._view = self._create_view(False)
@@ -110,9 +149,16 @@ class WebView(QWidget):
     def _create_view(self, remote):
         view = ServoView(self, remote=remote, storage_dir=self._storage_dir)
         view.setPageZoom(self._zoom)
+        view.setUserContent(*self._user_content[remote])
         view.controlWheel.connect(self.controlWheel)
         view.popupRequested.connect(self.popupRequested)
+        view.diagnosticMessage.connect(self.diagnosticMessage)
+        view.accessibilityTreeUpdated.connect(self.accessibilityTreeUpdated)
+        view.mediaSessionChanged.connect(self.mediaSessionChanged)
+        view.fullScreenChanged.connect(self.fullScreenChanged)
+        view.statusTextChanged.connect(self.statusTextChanged)
         view.loadStarted.connect(self.loadStarted)
+        view.loadStarted.connect(self._apply_inspector)
         view.loadFinished.connect(self.loadFinished)
         view.urlChanged.connect(self.urlChanged)
         view.titleChanged.connect(self.titleChanged)
@@ -121,11 +167,49 @@ class WebView(QWidget):
         self.setFocusProxy(view)
         return view
 
+    def _servo_request(self, command, callback=None, **fields):
+        if isinstance(self._view, ServoView):
+            self._view._request(command, callback, **fields)
+        elif callback is not None:
+            callback(None)
+
+    def setAccessibilityActive(self, active):
+        self._accessibility_active = bool(active)
+        self._servo_request("accessibility", active=self._accessibility_active)
+
+    def accessibilityAction(self, action):
+        self._servo_request("accessibility_action", action=action)
+
+    def _apply_inspector(self):
+        if self._accessibility_active:
+            self._servo_request("accessibility", active=True)
+        if self._inspectors:
+            self._servo_request("inspector", enabled=True)
+
+    def attachInspector(self):
+        self._inspectors += 1
+        self._apply_inspector()
+
+    def detachInspector(self):
+        self._inspectors = max(0, self._inspectors - 1)
+        if not self._inspectors:
+            self._servo_request("inspector", enabled=False)
+
+    def exitFullScreen(self):
+        self._servo_request("exit_fullscreen")
+
     def _select_view(self, remote):
         if remote != self._remote:
             self._page.disconnect_document()
             old = self._view
             old.loadStarted.disconnect(self.loadStarted)
+            if isinstance(old, ServoView):
+                old.loadStarted.disconnect(self._apply_inspector)
+                old.diagnosticMessage.disconnect(self.diagnosticMessage)
+                old.accessibilityTreeUpdated.disconnect(self.accessibilityTreeUpdated)
+                old.mediaSessionChanged.disconnect(self.mediaSessionChanged)
+                old.fullScreenChanged.disconnect(self.fullScreenChanged)
+                old.statusTextChanged.disconnect(self.statusTextChanged)
             old.loadFinished.disconnect(self.loadFinished)
             old.urlChanged.disconnect(self.urlChanged)
             old.titleChanged.disconnect(self.titleChanged)

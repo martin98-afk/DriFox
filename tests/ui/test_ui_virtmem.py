@@ -63,14 +63,11 @@ os.environ.setdefault("DRIFOX_DATA_DIR", tempfile.mkdtemp(prefix="drifox_pool_pr
 sys.path.insert(0, os.getcwd())
 
 from PyQt5.QtWidgets import QApplication, QVBoxLayout, QWidget
-from PyQt5.QtWebEngineWidgets import QWebEngineView  # noqa: F401 — 先于 QApplication
 
 app = QApplication([])
 # 🛡️ 共享 profile 必须先建：否则第一张卡 ensure_rendered 即抛
 # RuntimeError（get_shared_web_profile 未初始化），6 卡全灭、池恒空
-from app.core.infra.webengine_profile import init_shared_web_profile
 
-init_shared_web_profile(app)
 from app.widgets.message_card import MessageCard
 from tools.ui_driver import place_offscreen
 

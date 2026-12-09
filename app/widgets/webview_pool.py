@@ -1,30 +1,5 @@
-"""CodeWebViewer 复用池（方案 A：WebView 池化）。
-
-为什么需要它
-------------
-既有 B4 层（``MainWidget._recycle_lru_batches`` / ``_unload_batch``）已经能把
-离屏批次的 UI 卸载掉，把并发 WebEngine 页数压在配额内。但它卸载的方式是
-``delete_widgets_from_layout(..., call_cleanup=True)`` —— **销毁**
-``QWebEngineView``。用户上滚回去时，批次要重建卡片并重新创建一个
-``CodeWebViewer``，代价是：
-
-* 一次 Chromium renderer 进程/上下文初始化（项目注释记录的量级 100–500ms 主线程占用）；
-* 骨架 HTML 重新注入 + 全量渲染；
-* 视觉上闪一下（用户描述的「重新加载一下」）。
-
-池化把这步改成「摘下来 → 放池里 → 需要时直接复用实例」，
-**renderer 进程与已初始化的 WebContents 保留，只换父对象与内容**。
-
-设计要点
---------
-* **分桶**：welcome 卡片用 light 骨架（无 echarts CDN），与常规骨架不能混用，
-  按 ``light`` 分成两个桶。
-* **隐藏宿主**：归还的 viewer 挂到一个 ``WA_DontShowOnScreen`` 的宿主上，
-  保持 native 资源存活但绝不映射到屏幕（避免幽灵窗口，这是项目里踩过的坑）。
-* **异常自愈**：任何一步 RuntimeError / C++ 对象已删除，都丢弃该 viewer 并
-  回退到「新建」；连续失败达到阈值则整池停用，绝不因为池化引入崩溃。
-* **与 B4 协同**：池中 viewer 的 renderer 进程仍占用内存且随时会被复用，
-  因此通过 :meth:`pids` 暴露给 ``_pid_still_in_use`` 护栏，避免被强回收误杀。
+"""聊天网页复用池。按聊天面板和骨架种类取回空闲页面，超容或到期后释放。
+Servo 视图的销毁负责释放其页面，共享宿主在最后一页销毁后退出。
 """
 
 import contextlib
@@ -59,7 +34,7 @@ except Exception:  # pragma: no cover
     sip = None
 
 # 每个桶（light / full）保留的空闲 viewer 上限。
-# 这是"常驻但不显示"的 Chromium 实例，直接占用内存，不宜过大；
+# 空闲 Servo 页面仍占用内存，直接占用内存，不宜过大；
 # 2 个足以覆盖上下滚动时的一进一出（顺/逆序各一次）。
 # [MEM] 4 → 2：每桶 4 个 = 两桶共 8 个常驻 renderer（实测每个 renderer 常驻
 # 50MB 起，高分屏上还挂着页面级 JS 堆），而滚动方向的复用需求本来就只有
@@ -225,8 +200,7 @@ class WebViewPool:
                 return False
             viewer.setParent(host)
             viewer.setUpdatesEnabled(False)
-            # T31 空闲回收的判据（_idle_pool_pids 读它）。不打点会让兜底把刚
-            # 归还的 viewer 判成「已空闲 421s」→ 池内 renderer 立即被误杀。
+            # 按本页归还时间计算到期时间。
             viewer._pool_idle_since = time.time()
             # 复位为"干净实例"：清空文档与卡片相关状态，避免复用时残留旧内容
             viewer.reset_for_reuse()
@@ -352,12 +326,7 @@ class WebViewPool:
     # ── 与 B4 强回收护栏的协同 ──────────────────────────────────────
 
     def pids(self) -> Set[int]:
-        """池中 viewer 当前占用的 renderer PID 集合。
-
-        B4 强回收在 kill 离屏 renderer 前会调用 ``_pid_still_in_use``。
-        池中 viewer 虽然不属于任何卡片，但其 renderer 仍在用，
-        必须被视为"在用"，否则会被 kill → 复用时出现白屏。
-        """
+        """返回空闲页面的宿主 PID 集合，供诊断工具读取。"""
         pids: Set[int] = set()
         for bucket in self._idle.values():
             for viewer in bucket:
@@ -367,27 +336,6 @@ class WebViewPool:
                         pids.add(pid)
         return pids
 
-    # ── [MEM] 与 T31/RSS 闸门回收的协同：pid 反查 ─────────────
-
-    def viewer_for_pid(self, pid: int):
-        """按 renderer PID 反查池内 viewer（memory_governor kill 前置抑制用）。
-
-        回收池内候选时需先在 viewer 上置 _heal_suppressed，阻断 renderCrashed
-        自愈链把刚 kill 的 renderer 重建回来（P1-1）。池内无此 pid 返回 None
-        （记账条目的 viewer 可能已被 evict 销毁，属正常）。
-        """
-        for bucket in self._idle.values():
-            for viewer in bucket:
-                try:
-                    # __dict__.get：getattr 读缺失属性会触发 sip 直构实例检查
-                    if int(viewer.__dict__.get("_renderer_pid", 0) or 0) == pid:
-                        return viewer
-                except Exception:
-                    continue
-        return None
-
-    # ── 内部 ────────────────────────────────────────────────────────
-
     def _ensure_host(self):
         """懒创建隐藏宿主：保持 native 资源存活，但绝不显示。"""
         if self._host is not None and self._is_alive(self._host):
@@ -396,12 +344,9 @@ class WebViewPool:
             from PyQt5.QtWidgets import QWidget
 
             host = QWidget()
-            # WA_DontShowOnScreen：窗口资源会被创建（native surface 保留），
-            # 但不会映射到屏幕 —— 既不弹幽灵窗口，也不会因父链不可见
-            # 导致 Chromium 弹出独立原生窗口。
             host.setAttribute(Qt.WA_DontShowOnScreen, True)
             host.setWindowFlags(Qt.Tool)
-            host.resize(600, 400)  # 有效几何：避免 0 尺寸下 Chromium 视口塌陷
+            host.resize(600, 400)
             self._host = host
             return host
         except Exception:

@@ -31,9 +31,7 @@ if _RS.get("share_gl_contexts", True):
 
 app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
-from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 
-init_shared_web_profile(app)
 
 from app.main_widget import OpenAIChatToolWindow  # noqa: E402
 from app.widgets.tab_manager_window import TabManagerWindow  # noqa: E402

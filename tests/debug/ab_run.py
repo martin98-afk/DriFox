@@ -33,11 +33,6 @@ DEFAULT_FILES = [
 ]
 
 ENV_EXTRA = {
-    "QTWEBENGINE_CHROMIUM_FLAGS": (
-        "--disable-gpu --no-sandbox --disable-dev-shm-usage "
-        "--disable-software-rasterizer --disable-smooth-scrolling "
-        "--enable-low-end-device-mode"
-    ),
 }
 
 

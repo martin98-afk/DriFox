@@ -869,8 +869,6 @@ def _render_render_fence(lang: str, code_content_raw: str) -> Optional[str]:
     # ===== Mermaid 代码块：渲染为矢量图表 =====
     # 这里只产出占位容器，真正的 vendor（polyfill + mermaid 10.9.1）
     # 由 JS 侧首次遇到 .mermaid-block 时才动态加载，避免所有卡片都背上 3.3MB。
-    # 背景：Chromium 83 缺 structuredClone，mermaid 10 在模块顶层就炸、
-    #       window.mermaid 直接 undefined，必须先打 polyfill。见 docs/mermaid-chromium83.md。
     if lang == "mermaid":
         try:
             mmd_text = _unescape_html(code_content_raw)
@@ -1439,6 +1437,8 @@ def _get_think_preview(content: str, max_length: int = 160) -> str:
     prefix = best[: max_length - len(suffix)]
     return prefix.rstrip() + suffix
 
+
+TOOL_RING_PERIOD_MS = 1500
 
 # ★ 着色用 #RRGGBB + stroke-opacity：QtSvg（QSvgRenderer）不支持 CSS rgba() 函数——
 # 解析失败后 stroke 无效，整个图标渲染成 0 像素全透明（原生 spinner 全空白）。
@@ -3958,7 +3958,7 @@ _SKELETON_CACHE_MAX = 48
 #   同组书写 → hover 规则从未生效，引用按钮永远 opacity:0，焦点处退回
 #   原生黄框。全部改 :focus + .pointer-focus 排除鼠标来源焦点。
 # 手动开合的最终高度直接同步到外层卡片。
-_SKELETON_CACHE_VERSION = 135
+_SKELETON_CACHE_VERSION = 136
 
 
 def _js_literal(value) -> str:
@@ -5967,20 +5967,7 @@ _mermaid_vendor_urls_cache: Optional[tuple] = None
 
 
 def _get_mermaid_vendor_urls() -> tuple:
-    """返回 (polyfill_url, mermaid_url)，本地优先、缺失时 mermaid 降级 CDN。
-
-    **不并入** `_get_vendor_script_tags()`：那份结果被写进骨架 HTML 并被
-    `_skeleton_cache` 缓存，会让**每条消息**都背上 3.3MB 的 mermaid。
-    mermaid 由 JS 侧在真正遇到 ```mermaid 块时才动态加载，见 `renderMermaidBlocks`。
-
-    polyfill 必须在 mermaid 之前加载：Qt 5.15.2 的 WebEngine 是 Chromium 83
-    （实测 navigator.userAgent 确认），缺 `structuredClone` / `Object.hasOwn` /
-    `String.replaceAll` / `Array.prototype.at`，而 mermaid 10 在**模块顶层**
-    就会用到，缺一个即整体 `undefined`。详见 `docs/mermaid-chromium83.md`。
-
-    polyfill 是项目自带文件，无 CDN 版本；本地缺失时返回空串，
-    JS 侧跳过它（mermaid 大概率仍会失败，但不影响卡片其余部分渲染）。
-    """
+    """返回 Servo 的 SVG 测量脚本和按需加载的 Mermaid 库地址。"""
     global _mermaid_vendor_urls_cache
     if _mermaid_vendor_urls_cache is not None:
         return _mermaid_vendor_urls_cache
@@ -5989,13 +5976,13 @@ def _get_mermaid_vendor_urls() -> tuple:
     if hasattr(sys, "_MEIPASS"):
         base_dirs.append(sys._MEIPASS)
 
-    polyfill_url = ""
+    metrics_url = ""
     mermaid_url = "https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"
 
     for base in base_dirs:
-        candidate = os.path.join(base, "app/resources/web/vendor/chromium83-polyfill.js")
+        candidate = os.path.join(base, "app/resources/web/vendor/mermaid-svg-metrics.js")
         if os.path.isfile(candidate):
-            polyfill_url = QUrl.fromLocalFile(candidate).toString()
+            metrics_url = QUrl.fromLocalFile(candidate).toString()
             break
 
     for base in base_dirs:
@@ -6004,7 +5991,7 @@ def _get_mermaid_vendor_urls() -> tuple:
             mermaid_url = QUrl.fromLocalFile(candidate).toString()
             break
 
-    _mermaid_vendor_urls_cache = (polyfill_url, mermaid_url)
+    _mermaid_vendor_urls_cache = (metrics_url, mermaid_url)
     return _mermaid_vendor_urls_cache
 
 

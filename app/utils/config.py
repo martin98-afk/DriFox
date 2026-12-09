@@ -1131,41 +1131,8 @@ class Settings(QConfig):
         "software",
         OptionsValidator(["software", "hardware", "software_gl", "vulkan", "d3d9"]),
     )
-    # 兼容旧配置的序列化，以下 Chromium 选项不参与启动。
-    render_webgl = OptionsConfigItem(
-        "Render",
-        "WebglEnabled",
-        "auto",
-        OptionsValidator(["auto", "on", "off"]),
-    )
-    # Chromium renderer 进程硬上限（内存治理核心项）。
-    # 默认 12：须 ≥ 单窗口卡片配额（effective_render_quota 最大值 12），低于配额
-    # 时 Chromium 合并 renderer 进程 → kill 粒度失效（配合批 I PID 修复 ce9bb11d）。
-    render_renderer_process_limit = RangeConfigItem("Render", "RendererProcessLimit", 12, RangeValidator(1, 32))
-    # 单 renderer JS 堆上限（MB），防单页膨胀
-    render_js_heap_mb = RangeConfigItem("Render", "JsHeapMb", 128, RangeValidator(64, 1024))
-    # Chromium 低内存模式：压低渲染缓冲/缓存（省 50-150MB，抗锯齿略降）。
-    # 默认开，但 hardware 档未显式设置时默认关（真实 GPU 光栅下降级 tile 策略
-    # 会加剧合成错位，见 render_env.compute_settings）。
-    render_low_end_device_mode = ConfigItem("Render", "LowEndDeviceMode", True, BoolValidator())
-    # 合成器平滑滚动动画（默认关闭：外层滚动由 Qt 承载，卡内滚动只是安全网场景）
-    render_smooth_scrolling = ConfigItem("Render", "SmoothScrolling", False, BoolValidator())
-    # 2D canvas 抗锯齿（默认关闭：echarts 软件光栅下省内存提速，锯齿微增）
-    render_canvas_aa = ConfigItem("Render", "CanvasAA", False, BoolValidator())
-    # 后台渲染节流：关（默认，Chromium 原生节流）/ 开 ——
-    # 追加 --disable-renderer-backgrounding + --disable-backgrounding-occluded-windows。
-    # 长对话里离屏卡片被降优先级导致的流式卡顿可开，代价是离屏卡片回收变慢。
-    render_disable_background_throttling = ConfigItem("Render", "DisableBackgroundThrottling", False, BoolValidator())
     # Qt 桌面界面的上下文共享开关。
     render_share_gl_contexts = ConfigItem("Render", "ShareGLContexts", True, BoolValidator())
-    # 禁用的 Chromium feature 列表（翻译/媒体路由/优化提示/窗口遮挡计算）
-    render_disabled_features = ConfigItem(
-        "Render",
-        "DisabledFeatures",
-        "Translate,MediaRouter,optimizeHints,CalculateNativeWinOcclusion",
-    )
-    # 高级：追加任意 Chromium 开关（置于内置 flags 末尾，同 flag 后者覆盖前者）
-    render_extra_flags = ConfigItem("Render", "ExtraChromiumFlags", "")
 
 
 def update_theme_options():

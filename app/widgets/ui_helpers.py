@@ -2176,8 +2176,6 @@ def create_assistant_card_widget(
     if immediate_render:
         # 流式输出需要立即渲染，否则内容无处写入
         card.ensure_rendered()
-        if card.viewer is not None:
-            card.viewer._install_dialog_filter()
 
     if on_action:
         card.actionRequested.connect(on_action)

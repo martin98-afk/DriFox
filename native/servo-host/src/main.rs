@@ -27,8 +27,13 @@ use servo::{
 };
 use url::Url;
 
+mod controls;
 #[cfg(windows)]
 mod frame_buffer;
+#[cfg(unix)]
+#[path = "unix_frame_buffer.rs"]
+mod frame_buffer;
+mod location;
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -61,6 +66,69 @@ enum Command {
     GetCookies {
         url: Url,
         id: u64,
+    },
+    ControlReply {
+        key: u64,
+        value: Value,
+    },
+    Composition {
+        state: servo::CompositionState,
+        data: String,
+    },
+    SetTheme {
+        dark: bool,
+    },
+    Touch {
+        phase: servo::TouchEventType,
+        id: i32,
+        x: f32,
+        y: f32,
+        pen: bool,
+    },
+    MediaAction {
+        action: servo::MediaSessionActionType,
+    },
+    ExitFullscreen,
+    Accessibility {
+        active: bool,
+    },
+    AccessibilityAction {
+        action: servo::accesskit::ActionRequest,
+    },
+    Geometry {
+        size: [i32; 2],
+        available: [i32; 2],
+        rect: [i32; 4],
+    },
+    Inspector {
+        enabled: bool,
+    },
+    DevtoolsReply {
+        key: u64,
+        allow: bool,
+    },
+    Position {
+        key: u64,
+        position: Option<servo::GeolocationPositionData>,
+    },
+    SiteData {
+        id: u64,
+    },
+    ClearSiteData {
+        site: String,
+        id: u64,
+    },
+    CacheEntries {
+        id: u64,
+    },
+    ClearCache,
+    SetOnline {
+        online: bool,
+    },
+    ClearHistory,
+    UserContent {
+        scripts: Vec<String>,
+        styles: Vec<String>,
     },
     Screenshot {
         id: u64,
@@ -104,7 +172,6 @@ enum Command {
     PauseFrames {
         paused: bool,
     },
-    #[cfg(windows)]
     FrameBuffer {
         name: String,
         capacity: usize,
@@ -145,8 +212,45 @@ impl EventLoopWaker for Waker {
 }
 
 // 长度、像素宽、像素高均为小端 u32。控制消息宽高为零，图像是紧密 RGBA8。
+static OUTPUT: std::sync::OnceLock<std::sync::Mutex<std::fs::File>> = std::sync::OnceLock::new();
+
+fn init_output() -> io::Result<()> {
+    // 引擎及 DevTools 的文本日志不能混入 Qt 的二进制帧协议。
+    #[cfg(unix)]
+    let output = {
+        use std::os::fd::AsFd;
+        let output = io::stdout().as_fd().try_clone_to_owned()?;
+        if unsafe { libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        std::fs::File::from(output)
+    };
+    #[cfg(windows)]
+    let output = {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        let output = io::stdout().as_handle().try_clone_to_owned()?;
+        if unsafe {
+            winapi::um::processenv::SetStdHandle(
+                winapi::um::winbase::STD_OUTPUT_HANDLE,
+                io::stderr().as_raw_handle().cast(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        std::fs::File::from(output)
+    };
+    OUTPUT
+        .set(std::sync::Mutex::new(output))
+        .map_err(|_| io::Error::other("重复初始化输出"))
+}
+
 fn packet(view_id: u32, width: u32, height: u32, bytes: &[u8]) -> io::Result<()> {
-    let mut output = io::stdout().lock();
+    let mut output = OUTPUT
+        .get()
+        .expect("已初始化输出")
+        .lock()
+        .map_err(|_| io::Error::other("输出管道不可用"))?;
     if view_id != 0 {
         output.write_all(&view_id.to_le_bytes())?;
     }
@@ -159,6 +263,36 @@ fn packet(view_id: u32, width: u32, height: u32, bytes: &[u8]) -> io::Result<()>
     output.write_all(&height.to_le_bytes())?;
     output.write_all(bytes)?;
     output.flush()
+}
+
+// 保留完整的共享帧；Qt 可按变化的行更新，也可在切换视口时读取整幅。
+fn publish_rows(
+    view: u32,
+    width: u32,
+    height: u32,
+    generation: u64,
+    target: &mut [u8],
+    pixels: &[u8],
+) {
+    let stride = width as usize * 4;
+    let mut first = 0;
+    let mut end = height as usize;
+    while first < end
+        && target[first * stride..(first + 1) * stride]
+            == pixels[first * stride..(first + 1) * stride]
+    {
+        first += 1;
+    }
+    while end > first
+        && target[(end - 1) * stride..end * stride] == pixels[(end - 1) * stride..end * stride]
+    {
+        end -= 1;
+    }
+    target[first * stride..end * stride].copy_from_slice(&pixels[first * stride..end * stride]);
+    message(
+        view,
+        json!({"event":"frame","width":width,"height":height,"generation":generation,"first_row":first,"end_row":end}),
+    );
 }
 
 fn message(view_id: u32, value: Value) {
@@ -181,6 +315,10 @@ struct Page {
     dirty: Cell<bool>,
     context: RefCell<Option<Rc<SoftwareRenderingContext>>>,
     popups: RefCell<Vec<WebView>>,
+    controls: RefCell<controls::Controls>,
+    inspecting: Cell<bool>,
+    screen: Cell<Option<servo::ScreenGeometry>>,
+    location: Rc<location::Location>,
 }
 struct PopupPage {
     parent: u32,
@@ -224,6 +362,59 @@ impl WebViewDelegate for Page {
         popups.push(view);
     }
 
+    fn show_embedder_control(&self, _: WebView, control: servo::EmbedderControl) {
+        self.controls.borrow_mut().show(self.id, control);
+    }
+    fn hide_embedder_control(&self, _: WebView, id: servo::EmbedderControlId) {
+        self.controls.borrow_mut().hide(self.id, id);
+    }
+
+    fn request_permission(&self, _: WebView, request: servo::PermissionRequest) {
+        if self.remote {
+            self.controls.borrow_mut().permission(self.id, request);
+        } else {
+            request.deny();
+        }
+    }
+    fn request_authentication(&self, _: WebView, request: servo::AuthenticationRequest) {
+        if self.remote {
+            self.controls.borrow_mut().authenticate(self.id, request);
+        }
+    }
+    fn show_notification(&self, _: WebView, note: servo::Notification) {
+        if self.remote {
+            message(
+                self.id,
+                json!({"event":"notification","title":note.title,"body":note.body}),
+            );
+        }
+    }
+    fn notify_accessibility_tree_update(&self, _: WebView, update: servo::accesskit::TreeUpdate) {
+        message(self.id, json!({"event":"accessibility","update":update}));
+    }
+    fn screen_geometry(&self, _: WebView) -> Option<servo::ScreenGeometry> {
+        self.screen.get()
+    }
+    fn notify_media_session_event(&self, _: WebView, event: servo::MediaSessionEvent) {
+        message(self.id, json!({"event":"media_session","value":event}));
+    }
+    fn notify_fullscreen_state_changed(&self, _: WebView, fullscreen: bool) {
+        message(self.id, json!({"event":"fullscreen","value":fullscreen}));
+    }
+    fn notify_status_text_changed(&self, _: WebView, text: Option<String>) {
+        message(
+            self.id,
+            json!({"event":"status","text":text.unwrap_or_default()}),
+        );
+    }
+    fn load_web_resource(&self, _: WebView, load: servo::WebResourceLoad) {
+        if self.inspecting.get() {
+            message(
+                self.id,
+                json!({"event":"diagnostic","level":"network","text":load.request().url.to_string()}),
+            );
+        }
+    }
     fn notify_cursor_changed(&self, _: WebView, cursor: servo::Cursor) {
         message(self.id, json!({"event":"cursor","shape":cursor}));
     }
@@ -266,6 +457,8 @@ impl WebViewDelegate for Page {
             && matches!(status, LoadStatus::Started | LoadStatus::HeadParsed)
             && !self.loading.replace(true)
         {
+            self.controls.borrow_mut().clear(self.id);
+            self.location.clear();
             message(self.id, json!({"event":"load_started"}));
         }
         if matches!(status, LoadStatus::Complete | LoadStatus::Stopped) {
@@ -294,7 +487,13 @@ impl WebViewDelegate for Page {
         }
     }
 
-    fn show_console_message(&self, _: WebView, _: servo::ConsoleLogLevel, text: String) {
+    fn show_console_message(&self, _: WebView, level: servo::ConsoleLogLevel, text: String) {
+        if self.inspecting.get() {
+            message(
+                self.id,
+                json!({"event":"diagnostic","level":format!("{level:?}"),"text":text}),
+            );
+        }
         if !self.remote {
             message(self.id, json!({"event":"console", "text":text}));
         }
@@ -388,9 +587,10 @@ struct HostView {
     page: Rc<Page>,
     context: Rc<SoftwareRenderingContext>,
     engine: servo::Servo,
+    scripts: Vec<Rc<servo::UserScript>>,
+    styles: Vec<Rc<servo::user_contents::UserStyleSheet>>,
     frames_paused: bool,
     awaiting_frame: bool,
-    #[cfg(windows)]
     frame_buffer: Option<frame_buffer::FrameBuffer>,
 }
 
@@ -403,24 +603,32 @@ impl HostView {
         context
             .make_current()
             .map_err(|e| format!("Servo graphics context: {e:?}"))?;
+        let mut location = location::Location::default();
+        location.view = id;
         let page = Rc::new(Page {
+            location: Rc::new(location),
             document: RefCell::new(Some(Url::parse("about:blank")?)),
             remote,
             id,
             context: RefCell::new(Some(context.clone())),
             ..Page::default()
         });
-        let view = WebViewBuilder::new(engine, context.clone())
+        let mut builder = WebViewBuilder::new(engine, context.clone())
             .delegate(page.clone())
-            .build();
+            .user_content_manager(Rc::new(servo::UserContentManager::new(engine)));
+        if remote {
+            builder = builder.geolocation_delegate(page.location.clone());
+        }
+        let view = builder.build();
         Ok(Self {
             view,
             page,
             context,
             engine: engine.clone(),
+            scripts: Vec::new(),
+            styles: Vec::new(),
             frames_paused: false,
             awaiting_frame: false,
-            #[cfg(windows)]
             frame_buffer: None,
         })
     }
@@ -430,14 +638,16 @@ impl HostView {
         let engine = &self.engine;
         let view_id = page.id;
         match command {
-            Command::Close | Command::CreateView | Command::CloseView => {}
+            Command::DevtoolsReply { .. }
+            | Command::Close
+            | Command::CreateView
+            | Command::CloseView => {}
             Command::PauseFrames { paused } => {
                 self.frames_paused = paused;
                 if !paused {
                     page.dirty.set(true);
                 }
             }
-            #[cfg(windows)]
             Command::FrameBuffer {
                 name,
                 capacity,
@@ -462,6 +672,111 @@ impl HostView {
                 view.set_page_zoom(zoom.unwrap_or(1.0).clamp(0.25, 5.0));
                 view.load(url);
             }
+            Command::ControlReply { key, value } => page.controls.borrow_mut().answer(key, value),
+            Command::Composition { state, data } => {
+                view.notify_input_event(InputEvent::Ime(servo::ImeEvent::Composition(
+                    servo::CompositionEvent { state, data },
+                )));
+            }
+            Command::SetTheme { dark } => view.notify_theme_change(if dark {
+                servo::Theme::Dark
+            } else {
+                servo::Theme::Light
+            }),
+            Command::Touch {
+                phase,
+                id,
+                x,
+                y,
+                pen,
+            } => {
+                let pointer = if pen {
+                    servo::TouchPointerType::Pen
+                } else {
+                    servo::TouchPointerType::Touch
+                };
+                let event = servo::TouchEvent::new(
+                    phase,
+                    servo::TouchId(id),
+                    DevicePoint::new(x, y).into(),
+                    pointer,
+                );
+                view.notify_input_event(InputEvent::Touch(event));
+            }
+            Command::Accessibility { active } => {
+                view.set_accessibility_active(active);
+            }
+            Command::AccessibilityAction { action } => {
+                if view.accesskit_tree_id().is_some() {
+                    engine.forward_accessibility_action(action);
+                }
+            }
+            Command::Geometry {
+                size,
+                available,
+                rect,
+            } => {
+                page.screen.set(Some(servo::ScreenGeometry {
+                    size: servo::DeviceIntSize::new(size[0], size[1]),
+                    available_size: servo::DeviceIntSize::new(available[0], available[1]),
+                    window_rect: DeviceIntRect::from_origin_and_size(
+                        DeviceIntPoint::new(rect[0], rect[1]),
+                        servo::DeviceIntSize::new(rect[2], rect[3]),
+                    ),
+                }));
+            }
+            Command::Inspector { enabled } => page.inspecting.set(enabled),
+            Command::ExitFullscreen => view.exit_fullscreen(),
+            Command::MediaAction { action } => view.notify_media_session_action_event(action),
+            Command::UserContent { scripts, styles } => {
+                if let Some(manager) = view.user_content_manager() {
+                    for script in self.scripts.drain(..) {
+                        manager.remove_script(script);
+                    }
+                    for style in self.styles.drain(..) {
+                        manager.remove_stylesheet(style);
+                    }
+                    for source in scripts {
+                        let script = Rc::new(servo::UserScript::from(source));
+                        manager.add_script(script.clone());
+                        self.scripts.push(script);
+                    }
+                    for source in styles {
+                        let style = Rc::new(servo::user_contents::UserStyleSheet::new(
+                            source,
+                            Url::parse("about:blank")?,
+                        ));
+                        manager.add_stylesheet(style.clone());
+                        self.styles.push(style);
+                    }
+                }
+            }
+            Command::ClearHistory => view.clear_session_history(),
+            Command::Position { key, position } => page.location.answer(key, position),
+            Command::SiteData { id } => {
+                let sites: Vec<_> = engine.site_data_manager().site_data(servo::StorageType::all()).iter()
+                    .map(|s| json!({"name": s.name(), "cookies": s.storage_types().contains(servo::StorageType::Cookies),
+                        "local": s.storage_types().contains(servo::StorageType::Local),
+                        "session": s.storage_types().contains(servo::StorageType::Session)})).collect();
+                message(view_id, json!({"event":"result","id":id,"value":sites}));
+            }
+            Command::ClearSiteData { site, id } => {
+                engine
+                    .site_data_manager()
+                    .clear_site_data(&[&site], servo::StorageType::all());
+                message(view_id, json!({"event":"result","id":id,"value":true}));
+            }
+            Command::CacheEntries { id } => {
+                let urls: Vec<_> = engine
+                    .network_manager()
+                    .cache_entries()
+                    .iter()
+                    .map(|e| e.key().to_owned())
+                    .collect();
+                message(view_id, json!({"event":"result","id":id,"value":urls}));
+            }
+            Command::ClearCache => engine.network_manager().clear_cache(),
+            Command::SetOnline { online } => engine.network_manager().set_online_state(online),
             Command::Back => {
                 if page.can_go_back.get() && view.can_go_back() {
                     view.go_back(1);
@@ -639,12 +954,9 @@ impl HostView {
                 DeviceIntPoint::new(size.width as i32, size.height as i32),
             );
             if let Some(image) = context.read_to_image(rect) {
-                #[cfg(windows)]
                 let shared = self.frame_buffer.as_mut().is_some_and(|buf| {
                     buf.publish(self.page.id, image.width(), image.height(), image.as_raw())
                 });
-                #[cfg(not(windows))]
-                let shared = false;
                 if !shared {
                     packet(self.page.id, image.width(), image.height(), image.as_raw())?;
                 }
@@ -656,7 +968,26 @@ impl HostView {
     }
 }
 
+#[derive(Default)]
+struct DebugServer {
+    next: Cell<u64>,
+    connections: RefCell<BTreeMap<u64, servo::AllowOrDenyRequest>>,
+}
+
+impl servo::ServoDelegate for DebugServer {
+    fn notify_devtools_server_started(&self, port: u16, _: String) {
+        message(0, json!({"event":"devtools_started","port":port}));
+    }
+    fn request_devtools_connection(&self, request: servo::AllowOrDenyRequest) {
+        let key = self.next.get() + 1;
+        self.next.set(key);
+        self.connections.borrow_mut().insert(key, request);
+        message(0, json!({"event":"devtools_connection","id":key}));
+    }
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
+    init_output()?;
     let (tx, rx) = mpsc::channel();
     let waker = Waker {
         tx: tx.clone(),
@@ -687,7 +1018,24 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut preferences = font_preferences();
     #[cfg(not(windows))]
     let mut preferences = servo::Preferences::default();
+    preferences.dom_webgl2_enabled = true;
+    preferences.dom_webgpu_enabled = true;
     let remote = std::env::args().nth(1).as_deref() == Some("--remote");
+    preferences.dom_geolocation_enabled = remote;
+    preferences.dom_notification_enabled = remote;
+    preferences.accessibility_enabled = true;
+    let debug_port = if remote {
+        std::env::var("DRIFOX_SERVO_DEVTOOLS_PORT")
+            .ok()
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|p| *p > 0)
+    } else {
+        None
+    };
+    if let Some(port) = debug_port {
+        preferences.devtools_server_enabled = true;
+        preferences.devtools_server_listen_address = format!("127.0.0.1:{port}");
+    }
     if remote {
         // 外部网页沿用启动环境的 HTTP CONNECT 代理；本地消息渲染不经过代理。
         let env_proxy = |key: &str| {
@@ -714,6 +1062,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         .opts(opts)
         .event_loop_waker(Box::new(waker.clone()))
         .build();
+    let debug_server = Rc::new(DebugServer::default());
+    if debug_port.is_some() {
+        engine.set_delegate(debug_server.clone());
+    }
     let shared = std::env::args().any(|arg| arg == "--shared");
     let mut views = BTreeMap::new();
     if !shared {
@@ -736,6 +1088,15 @@ fn run() -> Result<(), Box<dyn Error>> {
             Event::Wake => waker.queued.store(false, Ordering::Release),
             Event::Command(Request { view_id, command }) => match command {
                 Command::Close => break,
+                Command::DevtoolsReply { key, allow } => {
+                    if let Some(request) = debug_server.connections.borrow_mut().remove(&key) {
+                        if allow {
+                            request.allow();
+                        } else {
+                            request.deny();
+                        }
+                    }
+                }
                 Command::CreateView if shared && view_id != 0 => {
                     if let std::collections::btree_map::Entry::Vacant(entry) = views.entry(view_id)
                     {

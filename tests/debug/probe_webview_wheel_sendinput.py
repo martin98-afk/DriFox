@@ -21,12 +21,12 @@ from PyQt5.QtCore import QObject, QEvent, Qt
 from PyQt5.QtWidgets import (QApplication, QLabel, QScrollArea, QVBoxLayout,
                              QWidget)
 
-from PyQt5.QtWebEngineWidgets import QWebEngineView  # noqa: E402
+from app.widgets.plugin_webview import WebView  # noqa: E402
 
 app = QApplication(["probe", "-platform", "offscreen"])
 
 
-class V(QWebEngineView):
+class V(WebView):
     def __init__(self):
         super().__init__()
         self.log = []

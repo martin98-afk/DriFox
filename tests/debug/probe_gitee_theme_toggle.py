@@ -30,9 +30,7 @@ app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"
 
 SKIP_WE = os.environ.get("PROBE_SKIP_WEBENGINE") == "1"
 if not SKIP_WE:
-    from app.core.infra.webengine_profile import init_shared_web_profile
 
-    init_shared_web_profile(app)
     print("webengine profile ok", flush=True)
 
 from app.utils.config import Settings  # noqa: E402

@@ -18,9 +18,7 @@ print("step1: QApplication", flush=True)
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 print("step2: qt ready", flush=True)
 
-from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 
-init_shared_web_profile()
 print("step3: profile init", flush=True)
 
 try:

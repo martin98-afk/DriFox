@@ -28,9 +28,7 @@ if True:
 
 app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
-from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 
-init_shared_web_profile(app)
 
 from app.utils.config import Settings  # noqa: E402
 

@@ -13,7 +13,7 @@
   → MessageCard._perform_update()
       ├─ 流式分支：增量 diff → _inject_tool_blocks / _inject_think_cards → JS 注入
       └─ 非流式分支（历史加载 / 流式结束终渲染）：整页重建 → _cached_streaming_html 复用判定
-  → CodeWebViewer（QWebEngineView，来自 WebViewPool）
+  → CodeWebViewer（ServoView，来自 WebViewPool）
        骨架 HTML（_SKELETON_CACHE_VERSION）
        + typewriter 队列（window._tw）
        + FLIP 动画队列（window._animEnqueue）

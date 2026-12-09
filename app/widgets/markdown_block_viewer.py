@@ -26,7 +26,7 @@ from collections import OrderedDict
 from collections.abc import MutableMapping
 from typing import Any, Dict, List, Optional, Tuple
 
-from PyQt5.QtCore import QEvent, QFile, QEasingCurve, QPoint, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QFile, QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtSignal
 
 # [X1] 四级派发间隔：常量权威定义在 card_render_core（模块级导出）。
 # 本模块由 message_card 懒导入，彼时 card_render_core 已在 sys.modules，零额外成本。
@@ -39,6 +39,8 @@ from app.widgets.card_render_core import (
     _escape_bare_hash_headers,
     _get_lexer_cached,
     _format_tool_progress_badge,
+    _think_snake_svg,
+    TOOL_RING_PERIOD_MS,
     get_markdown_instance,
 )
 from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap, QTextCursor, QTextOption
@@ -292,9 +294,7 @@ def _get_spinner_renderer() -> Any:
             _SPINNER_RENDERER = False
         else:
             try:
-                from app.widgets.message_card import _THINK_SNAKE_SVG
-
-                r = QSvgRenderer(_THINK_SNAKE_SVG.encode("utf-8"))
+                r = QSvgRenderer(_think_snake_svg().encode("utf-8"))
                 _SPINNER_RENDERER = r if r.isValid() else False
             except Exception:
                 _SPINNER_RENDERER = False
@@ -313,12 +313,12 @@ def _get_spinner_pixmap(dpr: float) -> Optional[QPixmap]:
         sz = renderer.defaultSize()
         w = int(sz.width()) if sz.width() > 0 else 18
         h = int(sz.height()) if sz.height() > 0 else 18
-        pm = QPixmap(int(w * dpr), int(h * dpr))
+        pm = QPixmap(round(w * dpr), round(h * dpr))
         pm.setDevicePixelRatio(dpr)
         pm.fill(Qt.transparent)
         painter = QPainter(pm)
         painter.setRenderHint(QPainter.Antialiasing)
-        renderer.render(painter)
+        renderer.render(painter, QRectF(0, 0, w, h))
         painter.end()
     except Exception:
         return None
@@ -329,12 +329,13 @@ def _get_spinner_pixmap(dpr: float) -> Optional[QPixmap]:
 
 
 class _ThinkingSpinner(QWidget):
-    """思考流式 spinner：金色 snake 圆环旋转（复刻 WebEngine 版 _THINK_SNAKE_SVG 观感）。"""
+    """工具与思考进度使用同一金色圆环。"""
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._angle = 0
-        self.setFixedSize(18, 18)
+        renderer = _get_spinner_renderer()
+        self.setFixedSize(renderer.defaultSize() if renderer else QSize(18, 18))
         self._timer = QTimer(self)
         self._timer.setInterval(40)
         self._timer.timeout.connect(self._tick)
@@ -349,7 +350,7 @@ class _ThinkingSpinner(QWidget):
         super().hideEvent(event)
 
     def _tick(self) -> None:
-        self._angle = (self._angle + 12) % 360
+        self._angle = 360 * ((time.monotonic() * 1000) % TOOL_RING_PERIOD_MS) / TOOL_RING_PERIOD_MS
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -362,8 +363,9 @@ class _ThinkingSpinner(QWidget):
                 if pm is not None:
                     p.translate(self.width() / 2, self.height() / 2)
                     p.rotate(self._angle)
-                    p.translate(-self.width() / 2, -self.height() / 2)
-                    p.drawPixmap(0, 0, pm)
+                    p.setRenderHint(QPainter.SmoothPixmapTransform)
+                    dpr = pm.devicePixelRatioF()
+                    p.drawPixmap(QPointF(-pm.width() / (2 * dpr), -pm.height() / (2 * dpr)), pm)
                     drawn = True
             except Exception:
                 drawn = False
@@ -371,7 +373,7 @@ class _ThinkingSpinner(QWidget):
             # 兜底：无 SVG / 渲染失败时画简单圆弧
             rect = QRectF(3, 3, self.width() - 6, self.height() - 6)
             p.setPen(QPen(QColor(255, 200, 50), 2.5, Qt.SolidLine, Qt.RoundCap))
-            p.drawArc(rect, self._angle * 16, 100 * 16)
+            p.drawArc(rect, -round(self._angle * 16), 100 * 16)
         p.end()
 
 
@@ -2890,10 +2892,6 @@ class MarkdownBlockViewer(QWidget):
         reconcile（`<tool>` 块解析）达成同等效果。
         """
         return _NullPage()
-
-    def _install_dialog_filter(self) -> None:
-        """no-op：对话框 HWND 穿透防护是 WebEngine 原生子窗口专属问题，
-        Qt 控件无原生 HWND，无需隐藏/恢复逻辑（ui_helpers 等外部调用点兼容）。"""
 
     def _refresh_viewer_font(self) -> None:
         """no-op：Qt 控件字体由 QSS 统一管理（refresh_theme 时自动生效）。"""

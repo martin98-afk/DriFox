@@ -60,11 +60,9 @@ def main() -> int:
     QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
     app = QApplication.instance() or QApplication([])
 
-    from app.core.infra.webengine_profile import init_shared_web_profile
     from app.utils.config import Settings
     from qfluentwidgets import Theme, setFontFamilies, setTheme
 
-    init_shared_web_profile(app)
     settings = Settings.get_instance()
     try:
         setTheme(Theme.LIGHT if settings.theme_mode.value == "light" else Theme.DARK)

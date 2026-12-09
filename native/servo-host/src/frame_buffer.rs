@@ -50,13 +50,8 @@ impl FrameBuffer {
             return false;
         }
         // 宿主循环收到上一帧 presented 之后才写，此映射与 read_to_image 的源缓冲区独立。
-        unsafe {
-            std::ptr::copy_nonoverlapping(pixels.as_ptr(), self.address.as_ptr(), pixels.len())
-        };
-        super::message(
-            view_id,
-            serde_json::json!({"event":"frame","width":width,"height":height,"generation":self.generation}),
-        );
+        let target = unsafe { std::slice::from_raw_parts_mut(self.address.as_ptr(), pixels.len()) };
+        super::publish_rows(view_id, width, height, self.generation, target, pixels);
         true
     }
 }

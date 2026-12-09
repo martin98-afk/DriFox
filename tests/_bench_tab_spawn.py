@@ -31,7 +31,6 @@ _RENDER_SETTINGS = apply_render_env(default_config_path())
 
 from PyQt5.QtCore import QCoreApplication, Qt  # noqa: E402
 from PyQt5.QtWidgets import QApplication, QWidget  # noqa: E402
-from PyQt5.QtWebEngineWidgets import QWebEngineView  # noqa: F401,E402
 
 PROFILE = "--profile" in sys.argv
 PROFILE_LOAD = "--profile-load" in sys.argv
@@ -85,10 +84,8 @@ def make_app():
         QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
     app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
     from app.utils.config import Settings
-    from app.core.infra.webengine_profile import init_shared_web_profile
     from qfluentwidgets import setFontFamilies, setTheme, Theme
 
-    init_shared_web_profile(app)
     settings = Settings.get_instance()
     try:
         setTheme(Theme.LIGHT if settings.theme_mode.value == "light" else Theme.DARK)

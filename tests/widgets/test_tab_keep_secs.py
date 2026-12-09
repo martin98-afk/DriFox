@@ -161,30 +161,6 @@ def test_single_slot_no_accumulation(monkeypatch, win):
     assert _is_deleted(kept_b[0]), "被挤出的 B 卡未走销毁链"
 
 
-def test_kept_pid_protected_by_guard(win, monkeypatch):
-    """第 2 步-5：保留期内卡片 pid 必须让 _pid_still_in_use 返回 True（防 T22/T31 误杀）"""
-    monkeypatch.setenv("DRIFOX_TAB_KEEP_SECS", "30")
-    cards = _make_cards(win, 2)
-    win._tool_card_map = {}  # 模拟生产 __init__ 已初始化
-    for i, c in enumerate(cards):
-        c._renderer_pid = 1000 + i
-    win._displayed_session_id = "s1"
-    win._keep_previous_session_tab()
-    # 保留期：pid 受保护
-    assert win._pid_still_in_use(1000) is True
-    assert win._pid_still_in_use(1001) is True
-    assert win._pid_still_in_use(9999) is False
-    # 到期销毁后：保护解除（生产时序：到期前新会话已重建 _batch_cards；
-    # 强投 DeferredDelete 让 sip 视作已删）
-    win._batch_cards = [None]
-    win._current_assistant_card = None
-    win._expire_kept_session()
-    from PyQt5.QtCore import QCoreApplication, QEvent
-
-    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-    assert win._pid_still_in_use(1000) is False
-
-
 def test_tool_card_map_cleared_on_switch(win, monkeypatch):
     """[A3-2] 切会话 _clear_chat_area 清空 _tool_card_map；新写入可正常读出"""
     from unittest.mock import MagicMock

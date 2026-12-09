@@ -87,7 +87,6 @@ LOG_ROUTES: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
             "app.tray_manager",
             "app.update_checker",
             "app.core.infra.ui_event_bus",
-            "app.core.infra.webengine_profile",
             "app.core.infra.window_registry",
         ),
         (),

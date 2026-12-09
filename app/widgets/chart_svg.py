@@ -1,5 +1,25 @@
 """在消息卡片中把已布局的图表序列化为可独立显示的 SVG。"""
 
+import json
+from functools import cache
+from pathlib import Path
+
+from app.utils.design_tokens import Animations
+
+
+@cache
+def _svg_motion_assets():
+    web = Path(__file__).resolve().parents[1] / "resources/web"
+    return (web / "servo-svg-motion.js").read_text(encoding="utf-8"), (web / "vendor/canvg.min.js").as_uri()
+
+
+def svg_motion_script(motion_enabled: bool | None = None) -> str:
+    if motion_enabled is None:
+        motion_enabled = Animations.motion_enabled()
+    script, url = _svg_motion_assets()
+    return f"const svgCanvasUrl={json.dumps(url)}, svgMotionEnabled={json.dumps(motion_enabled)};\n" + script
+
+
 SVG_LABEL_SCRIPT = r"""
 // 由宿主用系统字体排版。只替换可见字形，保留原始 SVG 的布局、动画和导出图源。
 function _labelsForOutlining(svg) {
@@ -44,6 +64,7 @@ CHART_SVG_SCRIPT = SVG_LABEL_SCRIPT + r"""
 // 再把具体值写回原图；源文件和主题切换仍使用作者的声明。
 let _svgScopeId = 0;
 function _resolveWidgetSvg(svg) {
+    svg._stopPlayback?.();
     _clearLabelOutlines(svg);
     const nodes = [svg, ...svg.querySelectorAll('*')];
     if (!svg._chartStyles) {
@@ -104,6 +125,7 @@ function _resolveWidgetSvg(svg) {
         svg.setAttribute('data-label-request', String(_svgScopeId));
         console.log('pywebview_action:outline_widget:' + _svgScopeId + ':' + _b64EncodeUtf8(labels));
     }
+    playChartSvg(svg);
 }
 function _chartSvgClone(svg, convertLabels = true) {
     const ns = 'http://www.w3.org/2000/svg';
@@ -271,6 +293,7 @@ function _standaloneChartSvg(svg) {
     const clone = svg._chartStyles && !svg.querySelector('foreignObject') ? svg.cloneNode(true) : _chartSvgClone(svg);
     // Servo 的 HTML 解析器可生成无命名空间的 xmlns 属性。XMLSerializer 会另外生成命名空间。
     _clearLabelOutlines(clone);
+    if (svg._stopPlayback) clone.style.opacity = svg._motionSourceOpacity || '';
     clone.removeAttribute('data-label-request');
     clone.removeAttributeNS('http://www.w3.org/2000/xmlns/', 'xmlns');
     return new XMLSerializer().serializeToString(clone);

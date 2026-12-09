@@ -127,27 +127,18 @@ class TestRenderWatchdog:
         CodeWebViewer._on_live_probe_result(w, -1, "0|0|0|0|47")
         assert w.calls == []
 
-    def test_skeleton_load_reasserts_transparency_before_navigation(self):
-        """骨架导航前必须重申透明合成。
+    def test_card_stays_transparent_across_reparent_and_reload(self, qtbot):
+        from PyQt5.QtCore import Qt
+        from PyQt5.QtWidgets import QWidget
 
-        看门狗二级自愈直接走 `_load_skeleton`：若重申落在 setHtml 之后，
-        对「合成面已丢透明」的半死页面无效（Chromium 以默认白底重新初始化），
-        此后内容全走 JS 注入无导航 → HTML 区白底固化到 viewer 重建。
-        """
-        import inspect
-
-        src = inspect.getsource(CodeWebViewer._load_skeleton)
-        assert src.index("self.ensure_transparent_composition()") < src.index("self._show_skeleton(")
-        assert "self.setHtml(" in inspect.getsource(CodeWebViewer._show_skeleton)
-
-    def test_show_and_js_ready_reassert_transparency(self):
-        """首帧白底两条入口都要补重申。
-
-        用户 2026-11-13 实测：HTML 区整块白底、滚动或切 tab 后自愈。
-        对应「合成面首帧用默认白底 + 没人标脏」，修复点在显示事件与
-        JS 就绪（导航落地）两个时点各补一次透明重申。
-        """
-        import inspect
-
-        assert "ensure_transparent_composition()" in inspect.getsource(CodeWebViewer.showEvent)
-        assert "ensure_transparent_composition()" in inspect.getsource(CodeWebViewer._on_js_ready)
+        first, second = QWidget(), QWidget()
+        qtbot.addWidget(first)
+        qtbot.addWidget(second)
+        view = CodeWebViewer(first, light=True)
+        second.show()
+        view.setParent(second)
+        view.show()
+        view._load_skeleton()
+        qtbot.waitUntil(lambda: view._is_js_ready and not view._image.isNull(), timeout=10000)
+        assert view.testAttribute(Qt.WA_TranslucentBackground)
+        assert view._image.pixelColor(0, 0).alpha() == 0

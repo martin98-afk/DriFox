@@ -49,6 +49,10 @@ def install_shortcuts(card) -> None:
         sc.activated.connect(card._reload)
 
     def _on_escape():
+        view = card._current_view()
+        if getattr(view, "_page_fullscreen", False):
+            view._leave_page_fullscreen()
+            return
         mode = getattr(card, "_design_mode", None)
         if mode is not None and mode.is_active():
             mode.stop()

@@ -27,9 +27,7 @@ import orjson as json  # noqa: E402
 
 from app.widgets.card_viewers import CodeWebViewer  # noqa: E402
 from app.widgets.render_helpers import render_tool_block  # noqa: E402
-from app.core.infra.webengine_profile import init_shared_web_profile  # noqa: E402
 
-init_shared_web_profile()
 
 
 def _pump(ms: int) -> None:
