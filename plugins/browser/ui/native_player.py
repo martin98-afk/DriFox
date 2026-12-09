@@ -101,13 +101,19 @@ class NativePlayerView(QWidget):
             self.setAttribute(Qt.WA_NativeWindow)
 
     def clip_popups(self, panels):
-        if sys.platform != "win32":
+        if self._surface is None:
             return
         region = QRegion(self.rect())
         for panel in panels:
             if panel.isVisible():
                 top_left = self.mapFromGlobal(panel.mapToGlobal(panel.rect().topLeft()))
                 region -= QRegion(panel.rect().translated(top_left))
+        if sys.platform == "darwin":
+            # Cocoa 的窗口遮罩不能阻止 WKWebView 接收被遮住区域的点击。
+            # 弹层与视频重叠期间收起子窗口，关闭后恢复同一播放页面。
+            has_error = self._error_label is not None and not self._error_label.isHidden()
+            self._container.setVisible(region == QRegion(self.rect()) and not has_error)
+            return
         # Qt 的非原生菜单绘在主窗口上，留出这块区域才能显示并接收点击。
         if region.isEmpty():
             region = QRegion(-1, -1, 1, 1)

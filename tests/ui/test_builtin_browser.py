@@ -168,5 +168,11 @@ def test_video_link_keeps_workbench_non_native(ui_app, qtbot, monkeypatch):
     with qtbot.waitSignal(card._btn_menu.clicked, timeout=1000):
         QTest.mouseClick(window.windowHandle(), Qt.LeftButton, pos=menu_pos)
     assert card._menu_panel.isVisible()
+    # 工作台开合期间面板可能先落在视频区外，明确覆盖视频以验证点击区域交接。
+    card._menu_panel.move(player.mapTo(card, player.rect().center()))
+    qtbot.waitUntil(player._container.isHidden)
+    menu_pos = card._btn_menu.mapTo(window, card._btn_menu.rect().center())
+    QTest.mouseClick(window.windowHandle(), Qt.LeftButton, pos=menu_pos)
+    qtbot.waitUntil(player._container.isVisible)
     card._close_tab(card._tab_bar.currentIndex())
     qtbot.waitUntil(lambda: card._current_view() is start)
