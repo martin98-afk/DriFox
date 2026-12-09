@@ -251,6 +251,17 @@ def test_tool_preview_highlight_travels_across_glyphs(qtbot):
     assert any(c.green() > c.red() + 25 and c.blue() > c.red() + 30 for c in colors)
     assert any(c.red() > c.green() + 20 and c.blue() > c.red() + 20 for c in colors)
 
+    # 暂停在入场中点，从实际栅格比较左右字形。运行行的位置在揭示期间保持不动。
+    baseline = sample(1600)
+    js("""window.preview = document.querySelector('.tool-streaming-preview');
+        preview.dataset.enter = '';
+        preview.style.animationPlayState = 'paused';
+        preview.style.animationDelay = '-180ms';""")
+    half = sample(1600)
+    assert half[0] == baseline[0] and half[1] != baseline[1]
+    js("preview.style.animationDelay = '-450ms'")
+    assert sample(1600) == baseline
+
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_tool_preview_sweep_survives_parameter_updates_and_execution(qtbot):
@@ -271,6 +282,7 @@ def test_tool_preview_sweep_survives_parameter_updates_and_execution(qtbot):
         assert not js("!!document.querySelector('.tool-streaming-spinner,.dfx-ring-turn')")
         reduced = js("matchMedia('(prefers-reduced-motion: reduce)').matches")
         js("window.toolPreview = document.querySelector('.tool-streaming-preview')")
+        assert js("getComputedStyle(toolPreview).animationName") == ("none" if reduced else "tool-preview-enter")
         position = "getComputedStyle(toolPreview.firstElementChild).clipPath"
         assert js("getComputedStyle(document.querySelector('.tool-progress-title')).animationName") == "none"
         samples = []
@@ -673,3 +685,51 @@ def test_message_card_streams_with_dialog_covering_it(qtbot):
     dialog.close()
     card.finish_streaming()
     card.cleanup()
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+@pytest.mark.parametrize("formatted", [False, True])
+def test_streaming_body_reveals_one_burst_across_frames(qtbot, formatted, record_property):
+    from app.widgets.message_card import MessageCard
+
+    card = MessageCard("assistant", animate_entry=False)
+    qtbot.addWidget(card)
+    card.resize(660, 340)
+    card.show()
+    card.ensure_rendered()
+    card.start_streaming_anim()
+    view = card.viewer
+    js = view._run_js_sync
+    try:
+        qtbot.waitUntil(lambda: view._is_js_ready, timeout=15000)
+        js("""window.samples = [];
+            new MutationObserver(() => {
+                const el = document.querySelector('#content-placeholder .v2-live-text');
+                if (el) samples.push([Math.round(performance.now()), el.textContent.length]);
+            }).observe(document.querySelector('#content-placeholder'),
+                       {childList:true, characterData:true, subtree:true});""")
+        prefix = "先看**结果**，" if formatted else "先看结果，"
+        body = "这是一次同时抵达的长回复🌱。" * (12 if formatted else 160)
+        expected = prefix.replace("**", "") + body
+        card.append_text(prefix + body, output_phase="final")
+        read = "document.querySelector('#content-placeholder .v2-live-text')?.textContent"
+        qtbot.waitUntil(lambda: js(read) == expected, timeout=8000)
+        if formatted:
+            assert js("document.querySelector('.v2-live-text strong')?.textContent") == "结果"
+        if not js("matchMedia('(prefers-reduced-motion: reduce)').matches"):
+            samples = js("samples")
+            distinct = len({n for _, n in samples})
+            duration = samples[-1][0] - samples[0][0]
+            record_property("distinct_lengths", distinct)
+            record_property("reveal_ms", duration)
+            assert distinct >= 4 and duration >= 80, samples
+        delta = "继续追加🌿。" * (80 if formatted else 1)
+        card.append_text(delta, output_phase="final")
+        qtbot.waitUntil(lambda: js(read) == expected + delta)
+        card.append_text("最终一批。" * 50, output_phase="final")
+        card.finish_streaming()
+        final_text = expected + delta + "最终一批。" * 50
+        qtbot.waitUntil(lambda: js("document.querySelector('#content-placeholder').textContent.trim()") == final_text)
+        assert js("window._v2tw.buf.length === 0")
+    finally:
+        card.cleanup()

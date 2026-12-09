@@ -1962,6 +1962,12 @@ class _ToolSweepLabel(QLabel):
     def __init__(self, parent):
         super().__init__(parent)
         self._active = False
+        self._entered = False
+        self._entry = QVariantAnimation(self)
+        self._entry.setDuration(360)
+        self._entry.setStartValue(0.0)
+        self._entry.setEndValue(1.0)
+        self._entry.valueChanged.connect(lambda _: self.update())
         self._sweep = QVariantAnimation(self)
         self._sweep.setDuration(TOOL_SWEEP_MS)
         self._sweep.setStartValue(0.0)
@@ -1983,9 +1989,13 @@ class _ToolSweepLabel(QLabel):
     def set_active(self, active):
         self._active = active
         if active and self.isVisible() and Animations.motion_enabled():
+            if not self._entered and self.text():
+                self._entered = True
+                self._entry.start()
             if not self._sweep.state() and not self._pause.isActive():
                 self._pause.start(TOOL_SWEEP_DELAY_MS)
         else:
+            self._entry.stop()
             self._pause.stop()
             self._sweep.stop()
             self.update()
@@ -1995,6 +2005,7 @@ class _ToolSweepLabel(QLabel):
         self.set_active(self._active)
 
     def hideEvent(self, event):
+        self._entry.stop()
         self._pause.stop()
         self._sweep.stop()
         super().hideEvent(event)
@@ -2010,6 +2021,10 @@ class _ToolSweepLabel(QLabel):
         base = self.palette().color(self.foregroundRole())
         base.setAlphaF(base.alphaF() * 0.65)
         painter = QPainter(self)
+        if self._entry.state():
+            steps = max(4, min(28, len(self.text())))
+            visible = int(self._entry.currentValue() * steps) / steps
+            painter.setClipRect(rect.left(), rect.top(), round(width * visible), rect.height())
         painter.setPen(base)
         if self._sweep.state():
             left = rect.left() + width * (-0.5 + 1.75 * self._sweep.currentValue())
