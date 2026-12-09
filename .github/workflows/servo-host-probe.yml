@@ -106,6 +106,9 @@ jobs:
 
       # build_servo_host.py 的 preflight 需要 mozjs 预编译归档存在，
       # CI 首次没有 target，先跑一次 cargo 让 build.rs 下载并解压该归档。
+      # 这里刻意不带 --locked：B/C/D 变体改过 Cargo.toml 的 feature 列表，
+      # Cargo.lock 需要随之重算，--locked 会直接报「lock file needs to be updated」。
+      # 脚本内部的 cargo 调用仍是 --locked（此时 lock 已与变体一致）。
       # 注意：不要设全局 AR —— 脚本按需从 LNK1104 报错还原命令用 /OUT: 重建，
       # 全局接管会破坏 glslopt 等 crate 的 C++ 静态库链接。
       - name: Bootstrap build (fetch mozjs archive)
@@ -113,7 +116,7 @@ jobs:
         env:
           CLANG_PATH: 'C:\Program Files\LLVM\bin\clang.exe'
           LIBCLANG_PATH: 'C:\Program Files\LLVM\bin\libclang.dll'
-        run: cargo build --release --locked --manifest-path native/servo-host/Cargo.toml -j 4
+        run: cargo build --release --manifest-path native/servo-host/Cargo.toml -j 4
 
       - name: Build + self-check + smoke
         if: steps.select.outputs.run == 'true'
