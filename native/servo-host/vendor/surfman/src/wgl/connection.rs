@@ -49,10 +49,10 @@ impl Connection {
         Ok(Connection)
     }
 
-    /// Select ANGLE for new connections after opening the selected WGL device failed.
+    /// Select ANGLE for new connections after initialization of the selected WGL backend failed.
     /// Existing contexts retain their original connection and GL API.
     #[cfg(feature = "sm-angle")]
-    pub fn disable_after_device_open_failure() -> bool {
+    pub fn disable_after_initialization_failure() -> bool {
         Self::new().is_ok() && !WGL_DEVICE_UNAVAILABLE.swap(true, Ordering::Relaxed)
     }
 

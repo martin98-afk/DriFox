@@ -394,7 +394,7 @@ impl Device {
                 // Set the pixel format on the hidden window DC.
                 let hidden_window_dc = hidden_window.get_dc();
                 let dc = hidden_window_dc.dc;
-                set_dc_pixel_format(dc, descriptor.pixel_format);
+                set_dc_pixel_format(dc, descriptor.pixel_format)?;
 
                 // Make the context.
                 let profile_mask = if descriptor.compatibility_profile {
@@ -423,7 +423,10 @@ impl Device {
                 // Temporarily make the context current.
                 let _guard = CurrentContextGuard::new();
                 let ok = wglMakeCurrent(dc, glrc);
-                assert_ne!(ok, FALSE);
+                if ok == FALSE {
+                    wglDeleteContext(glrc);
+                    return Err(Error::MakeCurrentFailed(WindowingApiError::Failed));
+                }
 
                 // Load the GL functions.
                 gl = Gl::from_loader_function(get_proc_address);
@@ -676,7 +679,9 @@ impl Device {
 
         let is_current = self.context_is_current(context);
 
-        self.lock_surface(&surface);
+        if let Err(error) = self.lock_surface(&surface) {
+            return Err((error, surface));
+        }
         context.framebuffer = Framebuffer::Surface(surface);
 
         if is_current {
@@ -837,23 +842,30 @@ impl Device {
                 &IDXGIResource::uuidof(),
                 &mut dxgi_resource as *mut *mut IDXGIResource as *mut *mut c_void,
             );
-            assert!(winerror::SUCCEEDED(result));
-            assert!(!dxgi_resource.is_null());
+            if !winerror::SUCCEEDED(result) || dxgi_resource.is_null() {
+                return Err(Error::SurfaceCreationFailed(WindowingApiError::Failed));
+            }
             let dxgi_resource = ComPtr::from_raw(dxgi_resource);
 
             // Get the share handle. We'll need it both to bind to GL and to share the texture
             // across contexts.
             let mut dxgi_share_handle = INVALID_HANDLE_VALUE;
             result = dxgi_resource.GetSharedHandle(&mut dxgi_share_handle);
-            assert!(winerror::SUCCEEDED(result));
-            assert_ne!(dxgi_share_handle, INVALID_HANDLE_VALUE);
+            if !winerror::SUCCEEDED(result)
+                || dxgi_share_handle.is_null()
+                || dxgi_share_handle == INVALID_HANDLE_VALUE
+            {
+                return Err(Error::SurfaceCreationFailed(WindowingApiError::Failed));
+            }
 
             // Tell GL about the share handle.
             let ok = (dx_interop_functions.DXSetResourceShareHandleNV)(
                 d3d11_texture.as_raw() as *mut c_void,
                 dxgi_share_handle,
             );
-            assert_ne!(ok, FALSE);
+            if ok == FALSE {
+                return Err(Error::SurfaceCreationFailed(WindowingApiError::Failed));
+            }
 
             // Make our texture object on the GL side.
             let gl_texture = context.gl.create_texture().unwrap();
@@ -873,6 +885,7 @@ impl Device {
                     "Unable to share surface between OpenGL and DirectX. OS error '{}'.",
                     msg
                 );
+                context.gl.delete_texture(gl_texture);
                 return Err(Error::SurfaceCreationFailed(WindowingApiError::Failed));
             }
 
@@ -932,7 +945,8 @@ impl Device {
                 let context_dc_guard = self.get_context_dc(context);
                 let pixel_format = wingdi::GetPixelFormat(context_dc_guard.dc);
                 let window_dc = winuser::GetDC(native_widget.window_handle);
-                set_dc_pixel_format(window_dc, pixel_format);
+                let guard = DCGuard::new(window_dc, Some(native_widget.window_handle));
+                set_dc_pixel_format(guard.dc, pixel_format)?;
             }
 
             Ok(Surface {
@@ -1166,9 +1180,9 @@ impl Device {
         Ok(surface_texture.surface)
     }
 
-    pub(crate) fn lock_surface(&self, surface: &Surface) {
+    pub(crate) fn lock_surface(&self, surface: &Surface) -> Result<(), Error> {
         let mut gl_dx_interop_object = match surface.win32_objects {
-            Win32Objects::Widget { .. } => return,
+            Win32Objects::Widget { .. } => return Ok(()),
             Win32Objects::Texture {
                 gl_dx_interop_object,
                 ..
@@ -1186,7 +1200,10 @@ impl Device {
                 1,
                 &mut gl_dx_interop_object,
             );
-            assert_ne!(ok, FALSE);
+            if ok == FALSE {
+                return Err(Error::SurfaceLockFailed);
+            }
+            Ok(())
         }
     }
 
@@ -1426,7 +1443,7 @@ fn get_proc_address(symbol_name: &str) -> *const c_void {
     }
 }
 
-pub(crate) fn set_dc_pixel_format(dc: HDC, pixel_format: c_int) {
+pub(crate) fn set_dc_pixel_format(dc: HDC, pixel_format: c_int) -> Result<(), Error> {
     unsafe {
         let mut pixel_format_descriptor = mem::zeroed();
         let pixel_format_count = wingdi::DescribePixelFormat(
@@ -1435,8 +1452,12 @@ pub(crate) fn set_dc_pixel_format(dc: HDC, pixel_format: c_int) {
             mem::size_of::<PIXELFORMATDESCRIPTOR>() as UINT,
             &mut pixel_format_descriptor,
         );
-        assert_ne!(pixel_format_count, 0);
-        let ok = wingdi::SetPixelFormat(dc, pixel_format, &pixel_format_descriptor);
-        assert_ne!(ok, FALSE);
+        if pixel_format_count == 0 {
+            return Err(Error::NoPixelFormatFound);
+        }
+        if wingdi::SetPixelFormat(dc, pixel_format, &pixel_format_descriptor) == FALSE {
+            return Err(Error::PixelFormatSelectionFailed(WindowingApiError::Failed));
+        }
+        Ok(())
     }
 }

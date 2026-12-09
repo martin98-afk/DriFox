@@ -1438,7 +1438,9 @@ def _get_think_preview(content: str, max_length: int = 160) -> str:
     return prefix.rstrip() + suffix
 
 
-TOOL_PULSE_PERIOD_MS = 1500
+TOOL_SWEEP_MS = 1000
+TOOL_SWEEP_PERIOD_MS = 3000
+TOOL_SWEEP_DELAY_MS = 600
 
 # ★ 着色用 #RRGGBB + stroke-opacity：QtSvg（QSvgRenderer）不支持 CSS rgba() 函数——
 # 解析失败后 stroke 无效，整个图标渲染成 0 像素全透明（原生 spinner 全空白）。
@@ -1559,6 +1561,12 @@ def _render_tool_streaming_block(
 
     # 预览文本（右侧徽标是独立兄弟节点，避免长文本 ellipsis 把徽标裁掉）
     preview_display = escape(preview) if preview else "准备中..."
+    # Servo 尚不支持渐变文字蒙版。用五层同位置的字形裁剪逼近软边，原文仍可选择。
+    sweep_layers = "".join(
+        f'<span class="tool-sweep-band" aria-hidden="true" data-text="{preview_display}" '
+        f'style="--radius:{radius}%; opacity:{alpha}"></span>'
+        for radius, alpha in ((23, 0.2), (19, 0.25), (15, 0.33), (11, 0.5), (7, 1))
+    )
     badge_html = "" if completed else _format_tool_progress_badge(char_count, add_lines, del_lines)
 
     streaming_state = "false" if completed else "true"
@@ -1588,9 +1596,7 @@ def _render_tool_streaming_block(
             </span>
             <span class="tool-progress-title" style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; color: {title_color}; font-size: {scale_font_size(13)}px; font-weight: 500; line-height: 22px;">{escape(cn_name)}</span>
         </span>
-        <span class="tool-streaming-preview" style="flex: 0 1 auto; min-width: 0; text-align: left; color: var(--text-secondary); font-size: {scale_font_size(11)}px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: 12px;">
-            {preview_display}
-        </span>{badge_html}
+        <span class="tool-streaming-preview" style="flex: 0 1 auto; min-width: 0; text-align: left; font-size: {scale_font_size(11)}px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: 12px;">{preview_display}{sweep_layers}</span>{badge_html}
     </div>"""
 
 
@@ -3954,7 +3960,7 @@ _SKELETON_CACHE_MAX = 48
 #   同组书写 → hover 规则从未生效，引用按钮永远 opacity:0，焦点处退回
 #   原生黄框。全部改 :focus + .pointer-focus 排除鼠标来源焦点。
 # 手动开合的最终高度直接同步到外层卡片。
-_SKELETON_CACHE_VERSION = 139
+_SKELETON_CACHE_VERSION = 141
 
 
 def _js_literal(value) -> str:

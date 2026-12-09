@@ -105,7 +105,9 @@ from app.widgets.render.web_skeleton import WebSkeleton
 from app.plugins.contracts.message_layout import ORIGINAL, describe_group, layout_items
 from app.widgets.render_crash_queue import RenderCrashQueue
 from app.widgets.card_render_core import (
-    TOOL_PULSE_PERIOD_MS,
+    TOOL_SWEEP_DELAY_MS,
+    TOOL_SWEEP_MS,
+    TOOL_SWEEP_PERIOD_MS,
     ACTION_COLOR_MAP,
     AUTO_SCROLL_THRESHOLD,
     DOCK_COLLAPSE_SETTLE_MS,
@@ -3778,8 +3780,8 @@ class CodeWebViewer(ServoView):
                     color: var(--text-secondary);
                     font-weight: 600;
                 }}
-                /* 运行状态由同行转圈图标提示，参数文字保持可读。 */
-                .tool-streaming-block[data-streaming="true"] .tool-streaming-preview {{
+                /* 静态预览使用主题辅助文字色。 */
+                .tool-streaming-preview {{
                     color: var(--text-secondary);
                 }}
                 .think-content {{
@@ -3848,17 +3850,37 @@ class CodeWebViewer(ServoView):
                 .think-block[data-streaming="true"] .think-block__summary {{
                     background: {"rgba(15, 23, 42, 0.05)" if _is_light_diff else "rgba(255, 255, 255, 0.04)"};
                 }}
-                /* 只让工具名呼吸，文件路径、参数和进度数字保持清晰。 */
-                body[data-tool-activity] .tool-streaming-block .tool-progress-title {{
-                    animation: tool-text-pulse {TOOL_PULSE_PERIOD_MS}ms ease-in-out infinite;
-                    animation-delay: var(--tool-pulse-delay, 0ms);
+                .tool-streaming-preview {{ position: relative; }}
+                body[data-tool-activity] .tool-streaming-preview {{
+                    color: color-mix(in srgb, var(--text-secondary) 55%, transparent);
                 }}
-                @keyframes tool-text-pulse {{
-                    0%, 100% {{ opacity: 1; }}
-                    50% {{ opacity: .55; }}
+                .tool-sweep-band {{ display: none; }}
+                body[data-tool-activity] .tool-sweep-band {{
+                    display: block;
+                    position: absolute;
+                    inset: 0;
+                    pointer-events: none;
+                    user-select: none;
+                    color: var(--text);
+                    overflow: hidden;
+                    text-overflow: inherit;
+                    clip-path: inset(0 100% 0 0);
+                    animation: tool-preview-sweep {TOOL_SWEEP_PERIOD_MS}ms linear infinite;
+                    animation-delay: var(--tool-sweep-delay, {TOOL_SWEEP_DELAY_MS}ms);
+                }}
+                .tool-sweep-band::after {{ content: attr(data-text); }}
+                @keyframes tool-preview-sweep {{
+                    0% {{
+                        clip-path: inset(0 calc(125% - var(--radius)) 0 calc(-25% - var(--radius)));
+                        animation-timing-function: steps(48, end);
+                    }}
+                    {100 * TOOL_SWEEP_MS / TOOL_SWEEP_PERIOD_MS:.4f}%, 100% {{
+                        clip-path: inset(0 calc(-50% - var(--radius)) 0 calc(150% - var(--radius)));
+                    }}
                 }}
                 @media (prefers-reduced-motion: reduce) {{
-                    body[data-tool-activity] .tool-streaming-block .tool-progress-title {{ animation: none; }}
+                    body[data-tool-activity] .tool-streaming-preview {{ color: var(--text-secondary); }}
+                    body[data-tool-activity] .tool-sweep-band {{ display: none; animation: none; }}
                 }}
 
                 .tool-block {{
@@ -4509,7 +4531,7 @@ class CodeWebViewer(ServoView):
                     .dfx-stream-note,
                     .think-content.loading,
                     .think-block[data-streaming="true"] .think-streaming-preview::after,
-                    .tool-streaming-block[data-streaming="true"] .tool-streaming-preview {{ animation: none !important; }}
+                    .tool-streaming-block .tool-streaming-preview {{ animation: none !important; }}
                 }}
                 /* 图表不可用兜底：两类失败共用同一 class —— ① fence 已闭合但 JSON
                    畸形（option 解析失败，流式补齐后重试）；② echarts vendor 加载失败
@@ -5409,6 +5431,21 @@ class CodeWebViewer(ServoView):
                                 if (!label.alignMinLabel) label.alignMinLabel = axis.inverse ? 'right' : 'left';
                             }});
                         }}
+                        // Servo 下 echarts 亮色主题 tooltip 是白底白框浅灰字 + 淡阴影，
+                        // 在白色卡片背景上几乎不可见（用户报告「tooltip 显示不出来」）。
+                        // 模型未显式指定 tooltip 外观时补高对比度默认值：深底白字，
+                        // 深浅主题通用（图表查看器用 dark 主题所以一直正常）。
+                        var _tips = option.tooltip ? [].concat(option.tooltip) : [];
+                        for (var _ti = 0; _ti < _tips.length; _ti++) {{
+                            var _t = _tips[_ti];
+                            if (!_t || _t.show === false) continue;
+                            if (!_t.backgroundColor) _t.backgroundColor = 'rgba(32,32,38,0.92)';
+                            if (!_t.borderColor) _t.borderColor = 'rgba(255,255,255,0.12)';
+                            if (!_t.borderWidth) _t.borderWidth = 1;
+                            if (!_t.textStyle) _t.textStyle = {{}};
+                            if (!_t.textStyle.color) _t.textStyle.color = '#f5f5f7';
+                            if (!_t.extraCssText) _t.extraCssText = 'box-shadow:0 4px 16px rgba(0,0,0,0.3);border-radius:6px;';
+                        }}
                         chart.setOption(option, true);   // notMerge：避免残留上一轮 series
                         el._echartInited = true;
                         el._chartInstance = chart;
@@ -6022,6 +6059,11 @@ class CodeWebViewer(ServoView):
                 // 每个 block 包一层 <div data-block-*>，包装层是 patch 的锚点，
                 // 因此**不要**把 wrapper 的 display 改成 contents（会让子节点数量
                 // 与 block 数脱钩，splice 立即错位）。
+                function updateToolPreview(preview, text) {{
+                    if (preview.textContent === text) return;
+                    preview.firstChild.nodeValue = text;
+                    for (const band of preview.children) band.dataset.text = text;
+                }}
                 function _applyBlockMeta(el, item, index) {{
                     el.setAttribute('data-block-index', String(index));
                     el.setAttribute('data-block-key', item.key || '');
@@ -6049,7 +6091,7 @@ class CodeWebViewer(ServoView):
                     var base = ops.base | 0;
                     var del = ops.delete | 0;
                     var items = ops.items || [];
-                    // 同一运行行收到新参数时只换预览和徽标，持续旋转的标题留在树上。
+                    // 同一运行行只更新预览文字与徽标，保留预览元素上的脉冲动画。
                     if (del === 1 && items.length === 1 && items[0].kind === 'tool') {{
                         const wrapper = nodes[base];
                         const row = wrapper?.firstElementChild;
@@ -6057,12 +6099,17 @@ class CodeWebViewer(ServoView):
                             const template = document.createElement('template');
                             template.innerHTML = items[0].html;
                             const next = template.content.firstElementChild;
-                            if (next?.matches('.tool-streaming-block[data-streaming="true"]') &&
+                            if (next?.matches('.tool-streaming-block') &&
                                 row.dataset.toolCallId && row.dataset.toolCallId === next.dataset.toolCallId &&
                                 row.dataset.toolName === next.dataset.toolName &&
                                 row.firstElementChild.isEqualNode(next.firstElementChild)) {{
-                                while (row.childElementCount > 1) row.lastElementChild.remove();
-                                while (next.childElementCount > 1) row.appendChild(next.children[1]);
+                                row.dataset.streaming = next.dataset.streaming;
+                                const preview = row.querySelector('.tool-streaming-preview');
+                                const text = next.querySelector('.tool-streaming-preview').textContent;
+                                updateToolPreview(preview, text);
+                                row.querySelector('.tool-streaming-badge')?.remove();
+                                const badge = next.querySelector('.tool-streaming-badge');
+                                if (badge) row.appendChild(badge);
                                 _applyBlockMeta(wrapper, items[0], base);
                                 reportHeightDebounced();
                                 return;
@@ -6080,10 +6127,14 @@ class CodeWebViewer(ServoView):
                     }}
                     var carried = (typeof window._carryCollapseState === 'function'
                         && window._carryCollapseState(_victims)) || {{}};
+                    const sweepStarts = new Map();
                     var reuse = new Map();
                     for (var i = 0; i < del; i++) {{
                         var victim = nodes[base + i];
                         if (victim && victim.parentNode) {{
+                            if (victim._toolSweepStart !== undefined) {{
+                                sweepStarts.set(victim.firstElementChild.dataset.toolCallId, victim._toolSweepStart);
+                            }}
                             if (typeof window._disposeChartNode === 'function') {{
                                 var _olds = victim.querySelectorAll('.echarts-container,.mermaid-block');
                                 for (var oi = 0; oi < _olds.length; oi++) {{
@@ -6124,7 +6175,10 @@ class CodeWebViewer(ServoView):
                         wrap.innerHTML = item.html || '';
                         // 重建运行行时延续同一明暗周期，避免密集补丁把文字停在起始亮度。
                         if (item.kind === 'tool' && wrap.firstElementChild?.classList.contains('tool-streaming-block')) {{
-                            wrap.style.setProperty('--tool-pulse-delay', -(performance.now() % {TOOL_PULSE_PERIOD_MS}) + 'ms');
+                            const now = performance.now();
+                            wrap._toolSweepStart = sweepStarts.get(wrap.firstElementChild.dataset.toolCallId)
+                                ?? (now + {TOOL_SWEEP_DELAY_MS});
+                            wrap.style.setProperty('--tool-sweep-delay', (wrap._toolSweepStart - now) + 'ms');
                         }}
                         if (reuse.size) {{
                             var fresh = wrap.querySelectorAll('.echarts-container,.mermaid-block');

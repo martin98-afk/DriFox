@@ -196,7 +196,7 @@ def test_widget_fence_executes_with_theme_bridge_and_reports_height(qtbot):
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
-def test_running_tool_text_changes_visible_pixels(qtbot):
+def test_tool_preview_highlight_travels_across_glyphs(qtbot):
     import json
 
     from app.widgets.card_render_core import _render_tool_streaming_block
@@ -207,33 +207,48 @@ def test_running_tool_text_changes_visible_pixels(qtbot):
     chat.resize(440, 140)
     chat.show()
     qtbot.waitUntil(lambda: chat._is_js_ready, timeout=15000)
-    tool = _render_tool_streaming_block("pending", "read", "example.py")
+    tool = _render_tool_streaming_block("pending", "read", "MMMMMMMMMMMMMMMMMMMM")
     js = chat._run_js_sync
     js(f"_setStreamingDock(true); document.querySelector('#content-placeholder').innerHTML = {json.dumps(tool)}")
     if js("matchMedia('(prefers-reduced-motion: reduce)').matches"):
-        assert js("getComputedStyle(document.querySelector('.tool-progress-title')).animationName") == "none"
+        assert js("getComputedStyle(document.querySelector('.tool-sweep-band')).animationName") == "none"
         return
     x, y, w, h = js("""(() => {
-        const r = document.querySelector('.tool-progress-title').getBoundingClientRect();
+        const r = document.querySelector('.tool-streaming-preview').getBoundingClientRect();
         return [r.x, r.y, r.width, r.height];
     })()""")
     scale = chat.devicePixelRatioF()
     rect = [round(v * scale) for v in (x, y, w, h)]
     assert min(rect[2:]) > 0
 
-    def pixels():
+    # 在同一条真实动画上取四帧，比较左右字形区域与停顿帧的像素差。
+    js("""window.bands = document.querySelectorAll('.tool-sweep-band');
+        for (const band of bands) {
+            band.style.animationName = 'none';
+            getComputedStyle(band).animationName;
+            band.style.animationPlayState = 'paused';
+            band.style.removeProperty('animation-name');
+        }""")
+
+    def sample(elapsed_ms):
+        js(f"bands.forEach(b => b.style.animationDelay = '-{elapsed_ms}ms')")
         frames = []
         chat.captureFrame(frames.append)
         qtbot.waitUntil(lambda: bool(frames))
         image = frames[0].copy(*rect)
-        return image.constBits().asstring(image.byteCount())
+        third = image.width() // 3
+        return [image.copy(x, 0, third, image.height()) for x in (0, image.width() - third)]
 
-    first = pixels()
-    qtbot.waitUntil(lambda: pixels() != first, timeout=2000)
+    resting = sample(1600)
+    assert resting == sample(2600)
+    left = sample(285)
+    right = sample(570)
+    assert left[0] != resting[0] and left[1] == resting[1]
+    assert right[0] == resting[0] and right[1] != resting[1]
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
-def test_tool_title_pulses_through_parameter_updates_and_execution(qtbot):
+def test_tool_preview_sweep_survives_parameter_updates_and_execution(qtbot):
     from app.widgets.message_card import MessageCard
 
     card = MessageCard("assistant", animate_entry=False)
@@ -247,26 +262,30 @@ def test_tool_title_pulses_through_parameter_updates_and_execution(qtbot):
     try:
         qtbot.waitUntil(lambda: chat._is_js_ready, timeout=15000)
         card.update_tool_streaming("cmd", "write", {"_args_len": 10})
-        qtbot.waitUntil(lambda: js("!!document.querySelector('.tool-progress-title')"))
+        qtbot.waitUntil(lambda: js("!!document.querySelector('.tool-streaming-preview')"))
         assert not js("!!document.querySelector('.tool-streaming-spinner,.dfx-ring-turn')")
         reduced = js("matchMedia('(prefers-reduced-motion: reduce)').matches")
-        js("window.toolTitle = document.querySelector('.tool-progress-title')")
-        opacity = "Number(getComputedStyle(toolTitle).opacity)"
+        js("window.toolPreview = document.querySelector('.tool-streaming-preview')")
+        position = "getComputedStyle(toolPreview.firstElementChild).clipPath"
+        assert js("getComputedStyle(document.querySelector('.tool-progress-title')).animationName") == "none"
         samples = []
         for count in range(20, 40):
             card.update_tool_streaming("cmd", "write", {"_args_len": count})
             qtbot.waitUntil(lambda: str(count) in (js("document.querySelector('.tool-streaming-badge')?.textContent") or ""))
             qtbot.wait(85)
-            assert js("toolTitle === document.querySelector('.tool-progress-title')")
-            samples.append(js(opacity))
+            assert js("toolPreview === document.querySelector('.tool-streaming-preview')")
+            samples.append(js(position))
         if not reduced:
-            assert max(samples) - min(samples) > .3
+            assert len(set(samples)) >= 4, samples
+        card.update_tool_streaming("cmd", "write", {"path": "example.txt"})
+        qtbot.waitUntil(lambda: bool(js("toolPreview.textContent.includes('example.txt')")))
+        assert js("toolPreview === document.querySelector('.tool-streaming-preview')")
         card.finish_tool_streaming("cmd", "write", {"path": "example.txt"})
-        name = "getComputedStyle(document.querySelector('.tool-progress-title')).animationName"
+        name = "getComputedStyle(document.querySelector('.tool-sweep-band')).animationName"
         qtbot.waitUntil(lambda: js("document.querySelector('.tool-streaming-block')?.dataset.streaming") == "false")
-        assert js(name) == ("none" if reduced else "tool-text-pulse")
+        assert js(name) == ("none" if reduced else "tool-preview-sweep")
         card.append_tool_result("write", {"path": "example.txt"}, result="完成", tool_call_id="cmd")
-        qtbot.waitUntil(lambda: not js("!!document.querySelector('.tool-progress-title')"))
+        qtbot.waitUntil(lambda: not js("!!document.querySelector('.tool-streaming-preview')"))
     finally:
         card.cleanup()
 

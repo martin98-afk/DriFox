@@ -594,24 +594,61 @@ struct HostView {
     frame_buffer: Option<frame_buffer::FrameBuffer>,
 }
 
+// 只有 WGL 仍在使用时才切换；显式软件档或 WARP 自身的错误直接返回。
+#[cfg(any(windows, test))]
+fn with_graphics_fallback<T, E: std::fmt::Debug>(
+    mut initialize: impl FnMut() -> Result<T, E>,
+    switch_to_warp: impl FnOnce() -> bool,
+) -> Result<T, E> {
+    match initialize() {
+        Err(error) if switch_to_warp() => {
+            eprintln!("Servo: WGL initialization failed ({error:?}); retrying with ANGLE/WARP");
+            initialize()
+        }
+        result => result,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn graphics_backend_retries_only_after_switching() {
+    let success = with_graphics_fallback(|| Ok::<_, &str>(1), || panic!("unexpected switch"));
+    assert_eq!(success, Ok(1));
+
+    let mut attempts = [Err("pixel format"), Ok(2)].into_iter();
+    assert_eq!(
+        with_graphics_fallback(|| attempts.next().unwrap(), || true),
+        Ok(2)
+    );
+    let mut attempts = [Err("WGL"), Err("WARP")].into_iter();
+    assert_eq!(
+        with_graphics_fallback(|| attempts.next().unwrap(), || true),
+        Err::<(), _>("WARP")
+    );
+    let mut attempts = [Err("software initialization")].into_iter();
+    assert_eq!(
+        with_graphics_fallback(|| attempts.next().unwrap(), || false),
+        Err::<(), _>("software initialization")
+    );
+}
+
 impl HostView {
     fn new(id: u32, remote: bool, engine: &servo::Servo) -> Result<Self, Box<dyn Error>> {
         let size = PhysicalSize::new(1, 1);
-        let context = SoftwareRenderingContext::new(size);
-        #[cfg(windows)]
-        let context = match context {
-            Err(surfman::Error::DeviceOpenFailed)
-                if surfman::wgl::connection::Connection::disable_after_device_open_failure() =>
-            {
-                eprintln!("Servo: WGL could not open the Direct3D device; retrying with ANGLE/WARP");
-                SoftwareRenderingContext::new(size)
-            }
-            result => result,
+        let initialize = || {
+            SoftwareRenderingContext::new(size).and_then(|context| {
+                context.make_current()?;
+                Ok(context)
+            })
         };
-        let context = Rc::new(context.map_err(|e| format!("Servo rendering context: {e:?}"))?);
-        context
-            .make_current()
-            .map_err(|e| format!("Servo graphics context: {e:?}"))?;
+        #[cfg(windows)]
+        let context = with_graphics_fallback(
+            initialize,
+            surfman::wgl::connection::Connection::disable_after_initialization_failure,
+        );
+        #[cfg(not(windows))]
+        let context = initialize();
+        let context = Rc::new(context.map_err(|e| format!("Servo graphics initialization: {e:?}"))?);
         let mut location = location::Location::default();
         location.view = id;
         let page = Rc::new(Page {

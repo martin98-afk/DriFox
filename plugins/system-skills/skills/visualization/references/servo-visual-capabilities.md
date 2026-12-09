@@ -149,6 +149,13 @@ gl.drawArrays(gl.TRIANGLES,0,3);
 - 粒子/点云建议上限 2000 点，Servo 软件光栅下超过会掉帧。
 - Canvas2D 文字用 `font: '500 13px sans-serif'`，与宿主正文一致；主题色从 `getComputedStyle(document.body)` 读 `--text` 等变量。
 
+Canvas2D 鼠标交互（粒子牵引）：
+- 在 canvas 上监听 `mousemove`，坐标用 `e.clientX - rect.left` 换算（canvas 内部坐标系）。
+- 牵引力：`vx += (mx - x) * 0.0008`，配 0.98 阻尼防失控；鼠标离开（`mouseleave`）把目标置空，粒子回到自由漂浮。
+- 鼠标与附近粒子加连线（距离 < 120px 时透明度随距离衰减），牵引感更强。
+- 触摸设备用 `touchmove` 兜底；`pointer-events` 保持默认，别在 canvas 上设 `none`。
+- 交互状态写进粒子对象（`p.tx/p.ty`），rAF 帧内统一积分，避免 mousemove 里直接改位置导致抖动。
+
 ## 八、选型决策
 
 | 诉求 | 通道 |

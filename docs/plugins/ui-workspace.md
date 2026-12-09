@@ -278,7 +278,7 @@ registry.register_card_inline_panel("my-plugin", "my-report", ReportPanel, title
 
 ### Servo 聊天卡片和图表查看页
 
-聊天正文、工具参数与差异预览、图表查看卡片及其弹窗使用 DriFox 的 Rust 宿主嵌入 Servo 0.8。源码开发时，在项目根目录运行 `cargo build --locked --release --manifest-path native/servo-host/Cargo.toml`。需要 Rust、C/C++ 工具链、CMake、Ninja 和 Python。使用自定义 Cargo 输出目录时，`DRIFOX_SERVO_HOST` 可指定可执行文件的绝对路径。PyInstaller 发行配置在打包时构建对应平台的宿主并收集到 `native/bin`。Windows 的「自动」档让 Qt 沿用 WARP，Servo 优先使用驱动提供的 WGL/DX 互操作，缺少扩展或驱动实际打开 Direct3D 互操作设备失败时，宿主自动改用随应用提供的 ANGLE 库和系统 WARP；同一宿主中新建的卡片沿用备用后端。在设置中选择「软件 (WARP)」并重启，会让 Qt 和 Servo 都使用 WARP。也可在启动 DriFox 前设置 `DRIFOX_SERVO_GRAPHICS=warp` 单独指定网页的软件渲染路径。
+聊天正文、工具参数与差异预览、图表查看卡片及其弹窗使用 DriFox 的 Rust 宿主嵌入 Servo 0.8。源码开发时，在项目根目录运行 `cargo build --locked --release --manifest-path native/servo-host/Cargo.toml`。需要 Rust、C/C++ 工具链、CMake、Ninja 和 Python。使用自定义 Cargo 输出目录时，`DRIFOX_SERVO_HOST` 可指定可执行文件的绝对路径。PyInstaller 发行配置在打包时构建对应平台的宿主并收集到 `native/bin`。Windows 的「自动」档让 Qt 沿用 WARP，Servo 优先使用驱动提供的 WGL/DX 互操作，缺少扩展，或创建互操作设备、像素格式、OpenGL 上下文或离屏画面失败时，宿主自动改用随应用提供的 ANGLE 库和系统 WARP；同一宿主中新建的卡片沿用备用后端。在设置中选择「软件 (WARP)」并重启，会让 Qt 和 Servo 都使用 WARP。也可在启动 DriFox 前设置 `DRIFOX_SERVO_GRAPHICS=warp` 单独指定网页的软件渲染路径。
 
 在 macOS arm64 的 Servo 0.8 宿主上，插件可直接使用 `structuredClone`、`Object.hasOwn`、`Array.prototype.at`、`String.prototype.replaceAll` 和 `Element.prototype.replaceChildren`。实测 flex 子项的 `gap: 7px` 产生 7 CSS 像素间距，引擎可解析 `:focus-visible`。本地 `setHtml` 以临时文件导航，已验证包含 3 MiB 文本的文档可以完整读回。图表加载器按引擎实际提供的 API 选择兼容脚本。
 
@@ -290,7 +290,7 @@ Windows x64 媒体版在构建时读取 `GSTREAMER_1_0_ROOT_MSVC_X86_64`。将�
 
 Linux 发行构建检测到 GStreamer 开发库时会启用媒体后端。手动构建可在 Cargo 命令末尾加 `--features media-gstreamer`。Debian 12 编译环境需要 `pkg-config`、`libgstreamer1.0-dev`、`libgstreamer-plugins-base1.0-dev` 和 `libgstreamer-plugins-bad1.0-dev`。播放 H.264 MP4 需要运行环境提供 GStreamer 的 base、good、bad 插件与 libav 解码器。
 
-历史卡片恢复占位高度时会重测一次正文，即使正文高度与上次相同，也会恢复卡片的自然高度。简洁模式的工具分组标题直接绘制 SVG 图标。工具运行期间，工具名以 1.5 秒为周期明暗变化。参数预览与进度数字保持清晰，参数收完后标题继续脉冲，结果到达后恢复静态。减少动态效果时使用静态文字。助手消息卡片按完整正文高度布局，由外层聊天列表滚动。Servo 绘制可见区域及其上下预留区，每帧的预算为 1200 万物理像素、单边 16000 物理像素。长图导出按段绘制。
+历史卡片恢复占位高度时会重测一次正文，即使正文高度与上次相同，也会恢复卡片的自然高度。简洁模式的工具分组标题直接绘制 SVG 图标。工具运行期间，命令、路径等参数预览保留辅助文字底色，高光在 1 秒内从左向右扫过文字，间隔 2 秒再扫一次，工具名、正文和进度数字保持静止。参数收完后预览继续扫光，结果到达后停止。减少动态效果时使用静态文字。助手消息卡片按完整正文高度布局，由外层聊天列表滚动。Servo 绘制可见区域及其上下预留区，每帧的预算为 1200 万物理像素、单边 16000 物理像素。长图导出按段绘制。
 
 设置中的「渲染」页显示默认网页内核。Windows 的桌面图形后端和共享 Qt 图形上下文开关只影响桌面界面，重启后生效。旧配置中的 Chromium 滚动、内存和进程参数由 Servo 忽略。
 

@@ -218,13 +218,13 @@ def test_native_progress_is_visible_and_retains_reading_position(qtbot):
     section.toggle()
     section.toggle()
     viewer.finish_streaming(keep_dock=True)
-    assert first._name._active
+    assert first._preview._active
     viewer.finish_streaming()
-    assert not first._name._active
+    assert not first._preview._active
     assert not section._collapsed
 
 
-def test_native_tool_title_pulses_only_while_visible(qtbot, monkeypatch):
+def test_native_tool_preview_sweeps_only_while_visible(qtbot, monkeypatch):
     from app.utils.design_tokens import Animations
     from app.widgets.markdown_block_viewer import ToolProgressRow
 
@@ -233,15 +233,16 @@ def test_native_tool_title_pulses_only_while_visible(qtbot, monkeypatch):
     row = ToolProgressRow(block)
     qtbot.addWidget(row)
     row.show()
-    label = row._name
-    qtbot.waitUntil(lambda: label._opacity.opacity() < 0.85)
+    assert row._name.graphicsEffect() is None
+    label = row._preview
+    qtbot.waitUntil(lambda: label._sweep.currentTime() > 100)
     row.update_content({**block, "completed": True})
-    assert label._pulse.state()
+    assert label._sweep.state()
     row.hide()
-    assert not label._pulse.state()
+    assert not label._sweep.state()
     monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
     row.show()
-    assert not label._opacity.isEnabled()
+    assert not label._pause.isActive() and not label._sweep.state()
 
 
 def test_collapsed_diff_builds_latest_details_on_first_open(qtbot):

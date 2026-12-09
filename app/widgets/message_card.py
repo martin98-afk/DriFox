@@ -5875,7 +5875,7 @@ class MessageCard(SimpleCardWidget):
             _order_value_js = f"{_base + _order * 0.001:.3f}"
 
             safe_html = json.dumps(block_html).decode("utf-8")
-            safe_preview = json.dumps(preview_content).decode("utf-8")
+            safe_preview = json.dumps(preview or "准备中...").decode("utf-8")
             safe_badge = json.dumps(badge_html).decode("utf-8")
             streaming_flag = "true" if not completed else "false"
             _text_only_js = "true" if _text_only else "false"
@@ -5924,14 +5924,14 @@ class MessageCard(SimpleCardWidget):
                     if ('{streaming_flag}' === 'true' && curStreaming === 'false') {{
                         var previewEl2 = el.querySelector('.tool-streaming-preview');
                         if (previewEl2) {{
-                            previewEl2.innerHTML = {safe_preview};
+                            updateToolPreview(previewEl2, {safe_preview});
                         }}
                         _dfxSetBadge(el, {safe_badge});
                     }} else {{
                         el.setAttribute('data-streaming', '{streaming_flag}');
                         var previewEl = el.querySelector('.tool-streaming-preview');
                         if (previewEl) {{
-                            previewEl.innerHTML = {safe_preview};
+                            updateToolPreview(previewEl, {safe_preview});
                         }}
                         _dfxSetBadge(el, {safe_badge});
                     }}
