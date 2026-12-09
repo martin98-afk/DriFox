@@ -217,7 +217,10 @@ def test_native_progress_is_visible_and_retains_reading_position(qtbot):
     assert bar.value() == 16
     section.toggle()
     section.toggle()
+    viewer.finish_streaming(keep_dock=True)
+    assert first._name._active
     viewer.finish_streaming()
+    assert not first._name._active
     assert not section._collapsed
 
 

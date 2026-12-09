@@ -271,6 +271,21 @@ class TestResizePreviewCollapseGuard:
             container.deleteLater()
             qapp.processEvents()
 
+
+    def test_preview_exit_applies_confirmed_fold(self, qapp):
+        container, card = _make_streaming_card(qapp, viewer_height=800)
+        try:
+            card.viewer = _PreviewViewer(800)
+            card._resize_preview_mode = True
+            card._pending_viewer_height = 78
+            card.viewer._confirmed_toggle_height = 78
+            card.set_resize_preview_mode(False)
+            assert card.viewer.height() == 78
+        finally:
+            container.deleteLater()
+            qapp.processEvents()
+
+
 class TestNonStreamCollapseGuard:
     """非流式高度通道：单拍异常塌缩读数不得直接落地。"""
 

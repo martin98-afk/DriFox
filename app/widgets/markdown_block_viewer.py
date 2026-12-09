@@ -2402,6 +2402,7 @@ def reconcile_widgets(
     items: List[Tuple[str, Dict[str, Any]]],
     builder,
     streaming: bool,
+    waiting_for_tools: bool = False,
 ) -> Tuple[List[QWidget], List[Tuple[str, str]]]:
     """差量对齐（slot 双轨版）。返回新的 (widgets, keys)。
 
@@ -2452,7 +2453,7 @@ def reconcile_widgets(
         if isinstance(w, ThinkCard):
             w.apply_streaming(streaming and not b.get("completed", True))
         elif isinstance(w, ToolProgressRow):
-            w._name.set_active(streaming)
+            w._name.set_active(streaming or waiting_for_tools)
         elif streaming and isinstance(w, ToolCardWidget):
             w.apply_streaming(not b.get("closed", True))
     return widgets, keys
@@ -2541,7 +2542,9 @@ class ToolSectionWidget(QWidget):
         root.addWidget(self._content_wrap)
         self.hide()
 
-    def reconcile(self, items: List[Tuple[str, Dict[str, Any]]], streaming: bool) -> None:
+    def reconcile(
+        self, items: List[Tuple[str, Dict[str, Any]]], streaming: bool, waiting_for_tools: bool = False
+    ) -> None:
         # [T3-A] 空态短路：纯正文流（无 think/tool）每帧 items 与 widgets 双空，
         # 全流程（对齐+计数+可见性）恒等价于空操作，直接跳过——每帧 reconcile
         # 调用 2 次→1 次（触发次数减半口径）。有块后删除到全空不命中本守卫
@@ -2550,7 +2553,7 @@ class ToolSectionWidget(QWidget):
             return
         self._streaming = streaming
         self._widgets, self._keys = reconcile_widgets(
-            self._cards_layout, self._widgets, self._keys, items, self._build, streaming
+            self._cards_layout, self._widgets, self._keys, items, self._build, streaming, waiting_for_tools
         )
         # 分项计数（对齐 WebEngine 版 .ts-count）：思考 / 操作 / 失败操作
         think_n = sum(1 for _, b in items if b.get("type") == "think")
@@ -2720,7 +2723,7 @@ class CompactActivityGroup(QWidget):
             self._make_panel()
         self._widgets, self._keys = reconcile_widgets(
             self._cards, self._widgets, self._keys, _slot_items(b["members"]),
-            MarkdownBlockViewer._build_block_widget, b["streaming"],
+            MarkdownBlockViewer._build_block_widget, b["streaming"], b.get("waiting_for_tools", False),
         )
         limit = _DOCK_LOG_MAX if b["streaming"] else _QWIDGETSIZE_MAX
         if animate and Animations.motion_enabled():
@@ -2807,6 +2810,7 @@ class MarkdownBlockViewer(QWidget):
         self.setSizePolicy(policy)
         self._md = ""
         self._streaming = True
+        self._waiting_for_tools = False
         # [P0] 顶层段解析缓存：(prev_md, top_segs)，_reconcile 增量复用用
         self._parse_cache = (None, None)
         # ── [X1] 四级渲染派发状态：立即 / 100ms 合并 / 自适应 150-300-500 / 非流式 40ms ──
@@ -2886,6 +2890,7 @@ class MarkdownBlockViewer(QWidget):
         渲染（_reconcile 直接重建块），无 JS 投递可择机，错峰无意义，故忽略。
         """
         self._streaming = False
+        self._waiting_for_tools = keep_dock
         if not keep_dock and self._dock_active:
             self._sync_streaming_dock(False)
         # [X1] 收尾后挂起拍不得再触发（终态由本次 force reconcile 落定）
@@ -2962,6 +2967,8 @@ class MarkdownBlockViewer(QWidget):
         正文按自然高度在下方生长，全卡只有外层聊天列表一个滚动条。
         """
         # 仅简洁模式启用坞态；欢迎卡片（light 骨架语义）不进坞态
+        if not active:
+            self._waiting_for_tools = False
         on = bool(active) and bool(self._tool_compact_mode) and not self._light
         if on == bool(self._dock_active):
             return
@@ -3125,7 +3132,8 @@ class MarkdownBlockViewer(QWidget):
             if isinstance(source, list):
                 items = self._planned_items(source)
                 self._widgets, self._keys = reconcile_widgets(
-                    self._body_lay, self._widgets, self._keys, items, self._build_block_widget, self._streaming
+                    self._body_lay, self._widgets, self._keys, items, self._build_block_widget,
+                    self._streaming, self._waiting_for_tools,
                 )
                 return
         md = self._md
@@ -3161,7 +3169,8 @@ class MarkdownBlockViewer(QWidget):
         if mode is not None and mode.grouped:
             items = self._grouped_items(blocks)
             self._widgets, self._keys = reconcile_widgets(
-                self._body_lay, self._widgets, self._keys, items, self._build_block_widget, self._streaming
+                self._body_lay, self._widgets, self._keys, items, self._build_block_widget,
+                self._streaming, self._waiting_for_tools,
             )
             return
 
@@ -3178,7 +3187,8 @@ class MarkdownBlockViewer(QWidget):
 
         self._widgets, self._keys = reconcile_widgets(
 
-            self._body_lay, self._widgets, self._keys, body_items, self._build_block_widget, self._streaming
+            self._body_lay, self._widgets, self._keys, body_items, self._build_block_widget,
+            self._streaming, self._waiting_for_tools,
 
         )
 
@@ -3188,7 +3198,7 @@ class MarkdownBlockViewer(QWidget):
             if self._dock_active is not None:
                 self._tool_section.set_dock_active(self._dock_active)
         if self._tool_section is not None:
-            self._tool_section.reconcile(side_items, self._streaming)
+            self._tool_section.reconcile(side_items, self._streaming, self._waiting_for_tools)
 
 
     def _planned_items(self, source):
@@ -3236,9 +3246,12 @@ class MarkdownBlockViewer(QWidget):
                 for slot, block in _slot_items(result)]
 
     def _activity_group(self, members, label, suffix, opened):
-        return {"type": "group", "members": members, "streaming": self._streaming,
-                "label": label, "suffix": suffix, "opened": opened,
-                "_fp": (opened, self._streaming, label, suffix, tuple(_block_key(b) for b in members))}
+        fingerprint = tuple(_block_key(b) for b in members)
+        return {
+            "type": "group", "members": members, "streaming": self._streaming,
+            "label": label, "suffix": suffix, "opened": opened, "waiting_for_tools": self._waiting_for_tools,
+            "_fp": (opened, self._streaming, self._waiting_for_tools, label, suffix, fingerprint),
+        }
 
     def _grouped_items(self, blocks):
         from app.plugins.contracts.message_layout import describe_group

@@ -163,19 +163,105 @@ def test_long_process_group_releases_chat_height(ui_app, qtbot, compact_output_p
     js = viewer._run_js_sync
     bar = mw.chat_scroll_area.verticalScrollBar()
     qtbot.waitUntil(lambda: js("!!document.querySelector('.dfx-group-button')"))
-    qtbot.waitUntil(lambda: viewer.height() < 180 and card.height() == card.sizeHint().height())
+    qtbot.waitUntil(
+        lambda: (
+            40 < viewer.height() == js("document.body.scrollHeight") + 2 and card.height() == card.sizeHint().height()
+        )
+    )
     initial = (viewer.height(), card.height(), bar.maximum())
     js("document.querySelector('.dfx-group-button').click()")
     qtbot.waitUntil(lambda: viewer.height() > 4000 and card.height() == card.sizeHint().height())
     bar.setValue(bar.maximum())
     qtbot.waitUntil(lambda: viewer._paint_y > 0 and viewer._band_pending is None)
+    mw._mark_user_scroll_input()
     bar.setValue(bar.minimum())
     qtbot.waitUntil(lambda: viewer._paint_y == 0 and viewer._band_pending is None)
     js("document.querySelector('.dfx-group-button').click()")
 
     def collapsed():
-        dims = js("[document.body.scrollHeight, document.body.offsetHeight, document.querySelector('.dfx-group-body').offsetHeight]")
+        dims = js(
+            "[document.body.scrollHeight, document.body.offsetHeight, document.querySelector('.dfx-group-body').offsetHeight]"
+        )
         assert dims[-1] == 0
         assert abs(viewer.height() - initial[0]) <= 2, (dims, initial, viewer.height(), card.height(), bar.maximum())
         assert abs(card.height() - initial[1]) <= 2 and abs(bar.maximum() - initial[2]) <= 2
+
     qtbot.waitUntil(collapsed)
+
+
+@pytest.mark.ui
+def test_tool_group_collapse_while_reading_near_bottom(ui_app, qtbot, compact_output_plugin):
+    from tests.ui.test_history_first_paint import _reset_to_empty_session
+
+    settings = compact_output_plugin.get_settings_cards()[0].widget_class()
+    qtbot.addWidget(settings)
+    settings._choices["focus-summary"].click()
+    mw = ui_app["chat_window"]
+    _reset_to_empty_session(mw)
+    previous = mw._append_assistant_message()
+    previous.start_streaming_anim()
+    previous.append_text("已经完成的上一条回复。\n\n" * 60, output_phase="final")
+    previous.finish_streaming()
+    card = mw._append_assistant_message()
+    card.start_streaming_anim()
+    for i in range(10):
+        card.append_tool_result(
+            tool_call_id=f"cmd-{i}", tool_name="shell", arguments={"command": "pwd"}, result="ok", success=True
+        )
+    card.append_text("工作目录已确认。", output_phase="final")
+    card.finish_streaming()
+    qtbot.waitUntil(lambda: bool(card.viewer and card.viewer._is_js_ready))
+    viewer = card.viewer
+    js = viewer._run_js_sync
+    area = mw.chat_scroll_area
+    bar = area.verticalScrollBar()
+    qtbot.waitUntil(lambda: bool(js("!!document.querySelector('.dfx-group-body [data-tool-call-id=cmd-9]')")))
+    qtbot.waitUntil(
+        lambda: (
+            bar.maximum() > 500
+            and viewer.height() == js("document.body.scrollHeight") + 2
+            and card.height() == card.sizeHint().height()
+        )
+    )
+    closed_height = viewer.height()
+    card_closed = card.height()
+    bar.setValue(bar.maximum())
+    group_header = QPoint(60, 16)
+    qtbot.mouseClick(viewer, Qt.LeftButton, pos=group_header)
+    qtbot.waitUntil(
+        lambda: bool(
+            js(
+                "document.querySelector('.dfx-group-button').getAttribute('aria-expanded') === 'true' && !foldFrames.size"
+            )
+        )
+    )
+    qtbot.waitUntil(
+        lambda: viewer.height() > closed_height + 200 and viewer.height() == js("document.body.scrollHeight") + 2
+    )
+    card._update_height(viewer.height())
+    assert card._height_cache[card._last_synced_width] == viewer.height()
+    mw._mark_user_scroll_input()
+    bar.setValue(bar.maximum() - 80)
+    assert not mw._should_follow_bottom()
+    # 历史卡稍后落高时，阅读位置保护会提高聊天容器的 minimumHeight。
+    mw._hold_viewport_on_shrink(150, bar.value())
+    assert mw.chat_container.minimumHeight() > 0
+    assert area.viewport().rect().contains(viewer.mapTo(area.viewport(), group_header))
+    qtbot.mouseClick(viewer, Qt.LeftButton, pos=group_header)
+
+    def closed():
+        assert viewer.height() == closed_height and card.height() == card_closed
+        container = mw.chat_container
+        assert container.height() <= max(container.sizeHint().height(), area.viewport().height()) + 2, (
+            container.minimumHeight(),
+            container.sizeHint().height(),
+            container.height(),
+            bar.value(),
+            bar.maximum(),
+        )
+
+    qtbot.waitUntil(closed)
+    assert js("document.querySelector('.dfx-group-body').offsetHeight === 0")
+    card.set_resize_preview_mode(True)
+    card.set_resize_preview_mode(False)
+    assert viewer.height() == closed_height

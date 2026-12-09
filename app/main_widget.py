@@ -21430,6 +21430,10 @@ class OpenAIChatToolWindow(ToolWindow):
             self._user_intentionally_away_from_bottom = True
             self._scroll_bottom_timer.stop()
             self._pending_scroll_to_bottom = False
+        # 用户主动改变可见内容时，释放历史卡异步落高留下的尾部占位。
+        # setMinimumHeight 可能同步触发 rangeChanged，避免它把刚释放的高度再垫回来。
+        with self._programmatic_scroll():
+            self._release_viewport_hold()
 
     def _on_message_card_height_changed(self, _height: int):
         """卡片高度变化时的滚动处理

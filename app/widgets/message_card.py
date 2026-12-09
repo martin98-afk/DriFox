@@ -3135,7 +3135,8 @@ class MessageCard(SimpleCardWidget):
             self._stop_stream_height_track()
         self._height_anim.stop()
         self._target_viewer_height = min(h, self.viewer.body_max_height_cap())
-        # 缓存写入不在此处：分组插值的中间帧不是稳定高度，等值回传自会补写
+        # 开合改变所有宽度下的排版。废弃旧预测，动画中间帧不写入缓存。
+        self._height_cache.clear()
         self.setProperty("noContainerAnimation", True)
         self._apply_viewer_height(self._target_viewer_height)
         self._release_no_container_animation()
@@ -4128,7 +4129,11 @@ class MessageCard(SimpleCardWidget):
         # （40px/极小值/不到当前 1/4）。直接落地会把卡片缩成一条，随后
         # 异步上报再拉回。优先回填同时段缓存里的稳定高度；无缓存则保持
         # preview 前高度出图，交给随后的 update_height 真实上报校正。
-        if pending_h is not None and _is_abnormal_collapse(pending_h, prev_viewer_h):
+        if (
+            pending_h is not None
+            and pending_h != getattr(self.viewer, "_confirmed_toggle_height", None)
+            and _is_abnormal_collapse(pending_h, prev_viewer_h)
+        ):
             cached = self._height_cache.get(self._last_synced_width)
             pending_h = cached if cached is not None else None
 
