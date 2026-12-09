@@ -154,7 +154,14 @@ jobs:
             native/servo-host
             native/browser-webview2
 
+      # MSVC 14.52 的 STL 要求解析头文件的 libclang 至少为 22。
+      - name: Install LLVM for Servo bindgen
+        run: choco upgrade llvm --version=22.1.8 --allow-downgrade -y --no-progress
+
       - name: PyInstaller build
+        env:
+          CLANG_PATH: 'C:\Program Files\LLVM\bin\clang.exe'
+          LIBCLANG_PATH: 'C:\Program Files\LLVM\bin\libclang.dll'
         run: uv run --no-sync python build.py
 
       - name: Check packaged Servo browser and WebView2 bridge
@@ -363,7 +370,7 @@ jobs:
             libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 \
             libxcb-shape0 libxcb-xfixes0 libxcb-xkb1 \
             libxkbcommon-x11-0 libegl1 libgl1-mesa-dri xvfb xauth \
-            clang cmake ninja-build pkg-config libfontconfig1-dev libudev-dev \
+            clang-21 libclang-21-dev cmake ninja-build pkg-config libfontconfig1-dev libudev-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
             python3-gi gir1.2-webkit2-4.1 gstreamer1.0-libav gstreamer1.0-plugins-good
 
@@ -403,6 +410,10 @@ jobs:
             native/browser-webview2
 
       - name: PyInstaller build
+        env:
+          # bindgen 从 clang 获取内置头文件路径，再用 libclang 解析。
+          CLANG_PATH: /usr/lib/llvm-21/bin/clang
+          LIBCLANG_PATH: /usr/lib/llvm-21/lib/libclang.so
         run: uv run --no-sync python build.py
 
       - name: Check packaged Servo browser and WebKitGTK runtime

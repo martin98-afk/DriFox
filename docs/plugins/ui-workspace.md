@@ -286,6 +286,8 @@ Windows 宿主使用 GUI 子系统，内置 Surfman 0.14.0 回移了上游 #427 
 
 同一聊天面板的本地消息卡共享一个 Servo 宿主，每张卡片有独立的页面编号。独立浏览器和远程网页保持各自的宿主。离屏卡片可暂停帧回读，可复用的页面进入有容量和空闲期限的池。销毁共享页面只关闭对应编号，最后一页关闭后退出宿主。主程序在后台每 45 秒采样进程 RSS，开启内存诊断时为 3 秒。内存承压时优先回收空闲视图和远离视口的卡片，保留当前输出。切换会话保留有界的 Markdown 渲染缓存和 token 估算缓存。
 
+启用 WebGL 后，Servo 的 `mozangle` 依赖使用 bindgen 生成 shader 绑定。若构建机装有多套 LLVM，请把 `CLANG_PATH` 指向 clang 可执行文件，把 `LIBCLANG_PATH` 指向同一套 LLVM 的 libclang 动态库。Linux 发布任务在 Ubuntu 26.04 上使用 `clang-21` 和 `libclang-21-dev`。Windows 发布任务使用 LLVM 22.1.8，以满足 MSVC 14.52 标准库对 Clang 22 及以上版本的要求。
+
 Windows x64 媒体版在构建时读取 `GSTREAMER_1_0_ROOT_MSVC_X86_64`。将它设为 GStreamer MSVC x86_64 的 SDK 根目录（需同时具备 runtime 和 devel），再运行 `python build.py`。发行包在 `native/bin` 随 Servo 一起携带上游插件清单对应的 DLL、运行依赖和许可证。用户可以直接播放由这些编解码器支持的 HTML 音视频。未设置 SDK 路径时构建体积较小的基础版。Servo 0.8 的 MediaSource API 仍未实现，需要它的播放器可能只显示页面。
 
 Linux 发行构建检测到 GStreamer 开发库时会启用媒体后端。手动构建可在 Cargo 命令末尾加 `--features media-gstreamer`。Debian 12 编译环境需要 `pkg-config`、`libgstreamer1.0-dev`、`libgstreamer-plugins-base1.0-dev` 和 `libgstreamer-plugins-bad1.0-dev`。播放 H.264 MP4 需要运行环境提供 GStreamer 的 base、good、bad 插件与 libav 解码器。
