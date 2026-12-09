@@ -289,6 +289,8 @@ class _ChatServoProcess(_ServoProcess):
 
 
 class ServoView(QWidget):
+    _manage_hidden_frame_pause = True
+
     loadStarted = pyqtSignal()
     loadFinished = pyqtSignal(bool)
     urlChanged = pyqtSignal(QUrl)

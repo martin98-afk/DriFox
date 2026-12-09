@@ -823,6 +823,8 @@ def _show_export_info_bar(widget, ok: bool, title: str, msg: str) -> None:
 
 
 class CodeWebViewer(ServoView):
+    _manage_hidden_frame_pause = False
+
     contentHeightChanged = pyqtSignal(int)
     groupHeightChanged = pyqtSignal(int)
     groupToggleRequested = pyqtSignal()
