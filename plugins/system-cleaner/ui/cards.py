@@ -676,7 +676,7 @@ class SystemCleanerCard(QWidget):
         grid.addWidget(self._gauge, 0, 0, 2, 1, Qt.AlignVCenter)
 
         init_tcs = "rgba(255,255,255,0.55)" if isDarkTheme() else "rgba(0,0,0,0.5)"
-        self._mem_label = QLabel("DriFox 进程内存", hero)
+        self._mem_label = _ElidedLabel("DriFox 进程内存", hero)
         self._mem_label.setStyleSheet(f"color: {init_tcs}; background: transparent; font-size: {max(11, fs - 3)}px;")
         # 文字列吸收多余宽度，避免按钮被推离右缘
         self._mem_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -739,9 +739,10 @@ class SystemCleanerCard(QWidget):
         grid.removeWidget(self._mem_value)
         grid.removeWidget(self._mem_release_btn)
         if narrow:
-            # 按钮占满前两列，列伸缩交给它；第三列不再参与
-            grid.addWidget(self._mem_release_btn, 2, 0, 1, 2, Qt.AlignVCenter)
-            grid.setColumnStretch(1, 0)
+            # 按钮右对齐掉到第二行：与下方主按钮拉伸形态区分开，
+            # 避免两个同宽渐变胶囊上下叠在一起
+            grid.addWidget(self._mem_release_btn, 2, 0, 1, 2, Qt.AlignRight | Qt.AlignVCenter)
+            grid.setColumnStretch(1, 1)
             grid.setColumnStretch(2, 0)
         else:
             grid.addWidget(self._mem_release_btn, 0, 2, 2, 1, Qt.AlignRight | Qt.AlignVCenter)
@@ -821,11 +822,10 @@ class SystemCleanerCard(QWidget):
         layout = QHBoxLayout(container)
         layout.setContentsMargins(16, 8, 16, 12)
 
-        self._last_clean_lb = QLabel("尚未清理过", container)
+        self._last_clean_lb = _ElidedLabel("尚未清理过", container)
         self._last_clean_lb.setStyleSheet(f"color: {_tcs}; background: transparent; font-size: 11px;")
-        layout.addWidget(self._last_clean_lb)
-
-        layout.addStretch(1)
+        # 时间戳文本较长，窄卡时省略，别把「共 N 项」顶出可视区
+        layout.addWidget(self._last_clean_lb, 1)
 
         self._count_lb = QLabel(f"共 {len(CACHE_DEFS)} 项", container)
         self._count_lb.setStyleSheet(f"color: {_tcs}; background: transparent; font-size: 11px;")
@@ -861,6 +861,9 @@ class SystemCleanerCard(QWidget):
         super().resizeEvent(event)
         # 停靠区可拖到 300px 左右，hero 单行摆不下时按钮换行
         self._sync_hero_layout()
+        # 极窄卡里状态文字只够显示一个省略号，干脆让位：spinner 仍在转，
+        # 行内也各有「扫描中…」，进度信息不丢
+        self._status_lb.setVisible(self.width() >= 270)
 
     def eventFilter(self, obj, event):
         if obj is self.window() and event.type() == QEvent.Resize:
