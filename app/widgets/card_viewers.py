@@ -2935,11 +2935,6 @@ class CodeWebViewer(ServoView):
                     animation-duration: 0s !important;
                     animation-delay: 0s !important;
                 }}
-                /* 工具文字只裁剪字形，不改变布局；首帧卡片调整宽度时也要保留其入场时钟。 */
-                html.dfx-resizing body[data-tool-activity] [data-tool-enter] :is(.tool-progress-title, .tool-streaming-preview) {{
-                    animation-duration: var(--enter-duration) !important;
-                    animation-delay: var(--enter-delay, calc(var(--tool-sweep-delay) - {TOOL_SWEEP_DELAY_MS}ms)) !important;
-                }}
                 /* 重元素在 resize 期隔离出主文档重排范围（只隔离绘制/布局，不改尺寸语义） */
                 html.dfx-resizing iframe,
                 html.dfx-resizing svg,
@@ -3883,15 +3878,6 @@ class CodeWebViewer(ServoView):
                     --sweep-core: color-mix(in srgb, {TOOL_SWEEP_CYAN} 14%, var(--text));
                     color: color-mix(in srgb, var(--text-secondary) 65%, transparent);
                 }}
-                body[data-tool-activity] [data-tool-enter] .tool-progress-title,
-                body[data-tool-activity] [data-tool-enter] .tool-streaming-preview {{
-                    animation: tool-text-enter var(--enter-duration) steps(var(--enter-steps), end) both;
-                    animation-delay: var(--enter-delay, calc(var(--tool-sweep-delay) - {TOOL_SWEEP_DELAY_MS}ms));
-                }}
-                @keyframes tool-text-enter {{
-                    from {{ clip-path: inset(0 100% 0 0); }}
-                    to {{ clip-path: inset(0 0% 0 0); }}
-                }}
                 .tool-block[data-just-completed] :is(.tool-preview-incoming,.tool-result-title[data-changed],
                     .tool-diff-stats,.tool-block__body) {{
                     animation: tool-result-appear 320ms ease-out backwards;
@@ -3947,7 +3933,6 @@ class CodeWebViewer(ServoView):
                     }}
                 }}
                 @media (prefers-reduced-motion: reduce) {{
-                    body[data-tool-activity] [data-tool-enter] .tool-progress-title {{ animation: none; }}
                     body[data-tool-activity] .tool-streaming-preview {{ color: var(--text-secondary); }}
                     body[data-tool-activity] .tool-sweep-band {{ display: none; animation: none; }}
                 }}
@@ -6143,19 +6128,55 @@ class CodeWebViewer(ServoView):
                 // 每个 block 包一层 <div data-block-*>，包装层是 patch 的锚点，
                 // 因此**不要**把 wrapper 的 display 改成 contents（会让子节点数量
                 // 与 block 数脱钩，splice 立即错位）。
-                function updateToolPreview(preview, text, nextPreview) {{
-                    if (preview.textContent === text) return;
-                    // 参数计数期间先有占位文案。实参首次到达时，为真正的命令单独启动一次入场。
-                    if (nextPreview && preview.hasAttribute('data-awaiting-args') &&
-                        !nextPreview.hasAttribute('data-awaiting-args')) {{
-                        preview.removeAttribute('data-awaiting-args');
-                        preview.style.setProperty('--enter-duration', nextPreview.style.getPropertyValue('--enter-duration'));
-                        preview.style.setProperty('--enter-steps', nextPreview.style.getPropertyValue('--enter-steps'));
-                        preview.style.animationName = 'none';
-                        getComputedStyle(preview).animationName;
-                        preview.style.setProperty('--enter-delay', '0ms');
-                        preview.style.removeProperty('animation-name');
+                // 起点随调用 ID 保存。只裁剪正在揭示的字形，分组搬移不会重启 CSS 动画。
+                const toolEntryClocks = new Map();
+                const activeToolLabels = new Map();
+                let toolEntryFrame = 0;
+                function paintToolLabel(label, entry, now) {{
+                    const step = Math.max(0, Math.min(entry.steps, Math.floor((now - entry.start) * entry.steps / entry.ms)));
+                    if (step !== entry.shown) {{
+                        entry.shown = step;
+                        label.style.clipPath = step === entry.steps ? '' : 'inset(0 ' + (100 - 100 * step / entry.steps) + '% 0 0)';
                     }}
+                    return step < entry.steps;
+                }}
+                function paintToolEntries() {{
+                    toolEntryFrame = 0;
+                    const now = performance.now();
+                    for (const [label, entry] of activeToolLabels) {{
+                        if (!label.isConnected || !paintToolLabel(label, entry, now)) activeToolLabels.delete(label);
+                    }}
+                    if (activeToolLabels.size) toolEntryFrame = requestAnimationFrame(paintToolEntries);
+                }}
+                function revealToolLabel(label, start, now) {{
+                    const entry = {{start, shown: -1, ms: parseFloat(label.style.getPropertyValue('--enter-duration')),
+                        steps: parseInt(label.style.getPropertyValue('--enter-steps'), 10)}};
+                    if (paintToolLabel(label, entry, now)) {{
+                        activeToolLabels.set(label, entry);
+                        if (!toolEntryFrame) toolEntryFrame = requestAnimationFrame(paintToolEntries);
+                    }} else activeToolLabels.delete(label);
+                }}
+                window._clearToolEntries = function () {{
+                    if (toolEntryFrame) cancelAnimationFrame(toolEntryFrame);
+                    toolEntryFrame = 0;
+                    for (const label of activeToolLabels.keys()) label.style.clipPath = '';
+                    activeToolLabels.clear();
+                    toolEntryClocks.clear();
+                }};
+                function updateToolPreview(preview, text, nextPreview) {{
+                    const clock = preview.closest('[data-block-wrapper]')?._toolEntry;
+                    if (nextPreview && clock?.waiting && !nextPreview.hasAttribute('data-awaiting-args')) {{
+                        clock.waiting = false;
+                        preview.removeAttribute('data-awaiting-args');
+                        if (text !== preview.textContent) {{
+                            clock.preview = Math.max(performance.now(), clock.titleEnd);
+                            preview.style.setProperty('--enter-duration', nextPreview.style.getPropertyValue('--enter-duration'));
+                            preview.style.setProperty('--enter-steps', nextPreview.style.getPropertyValue('--enter-steps'));
+                            revealToolLabel(preview, clock.preview, performance.now());
+                        }}
+                    }}
+                    if (clock) clock.text = text;
+                    if (preview.textContent === text) return;
                     preview.firstChild.nodeValue = text;
                     for (const band of preview.children) band.dataset.text = text;
                 }}
@@ -6197,7 +6218,8 @@ class CodeWebViewer(ServoView):
                             if (next?.matches('.tool-streaming-block') &&
                                 row.dataset.toolCallId && row.dataset.toolCallId === next.dataset.toolCallId &&
                                 row.dataset.toolName === next.dataset.toolName &&
-                                row.firstElementChild.isEqualNode(next.firstElementChild)) {{
+                                row.firstElementChild.firstElementChild.isEqualNode(next.firstElementChild.firstElementChild) &&
+                                row.querySelector('.tool-progress-title').textContent === next.querySelector('.tool-progress-title').textContent) {{
                                 row.dataset.streaming = next.dataset.streaming;
                                 const preview = row.querySelector('.tool-streaming-preview');
                                 const nextPreview = next.querySelector('.tool-streaming-preview');
@@ -6222,15 +6244,13 @@ class CodeWebViewer(ServoView):
                     }}
                     var carried = (typeof window._carryCollapseState === 'function'
                         && window._carryCollapseState(_victims)) || {{}};
-                    const sweepStarts = new Map();
                     const runningRows = new Map();
                     var reuse = new Map();
                     for (var i = 0; i < del; i++) {{
                         var victim = nodes[base + i];
                         if (victim && victim.parentNode) {{
-                            if (victim._toolSweepStart !== undefined) {{
+                            if (victim.firstElementChild?.matches('.tool-streaming-block')) {{
                                 const callId = victim.firstElementChild.dataset.toolCallId;
-                                sweepStarts.set(callId, victim._toolSweepStart);
                                 if (callId) {{
                                     const preview = victim.querySelector('.tool-streaming-preview');
                                     runningRows.set(callId, {{
@@ -6281,12 +6301,25 @@ class CodeWebViewer(ServoView):
                         // 重建运行行时延续同一明暗周期，避免密集补丁把文字停在起始亮度。
                         if (item.kind === 'tool' && wrap.firstElementChild?.classList.contains('tool-streaming-block')) {{
                             const now = performance.now();
-                            wrap._toolSweepStart = sweepStarts.get(wrap.firstElementChild.dataset.toolCallId)
-                                ?? (now + {TOOL_SWEEP_DELAY_MS});
-                            if (document.body.hasAttribute('data-tool-activity')) wrap.dataset.toolEnter = '';
-                            wrap.style.setProperty('--tool-sweep-delay', (wrap._toolSweepStart - now) + 'ms');
+                            const callId = wrap.firstElementChild.dataset.toolCallId;
+                            const title = wrap.querySelector('.tool-progress-title');
+                            const preview = wrap.querySelector('.tool-streaming-preview');
+                            if (document.body.hasAttribute('data-tool-activity') && !matchMedia('(prefers-reduced-motion: reduce)').matches) {{
+                                const waiting = preview.hasAttribute('data-awaiting-args');
+                                const titleEnd = now + parseFloat(title.style.getPropertyValue('--enter-duration'));
+                                const clock = toolEntryClocks.get(callId) ?? {{start: now, titleEnd, preview: titleEnd, waiting}};
+                                if (clock.waiting && !waiting && clock.text !== preview.textContent) clock.preview = Math.max(now, clock.titleEnd);
+                                clock.waiting = waiting;
+                                clock.text = preview.textContent;
+                                if (callId) toolEntryClocks.set(callId, clock);
+                                wrap._toolEntry = clock;
+                                revealToolLabel(title, clock.start, now);
+                                revealToolLabel(preview, clock.preview, now);
+                                wrap.style.setProperty('--tool-sweep-delay', (clock.start + {TOOL_SWEEP_DELAY_MS} - now) + 'ms');
+                            }}
                         }}
                         const result = wrap.firstElementChild;
+                        if (result?.matches('.tool-block:not(.tool-streaming-block)')) toolEntryClocks.delete(result.dataset.toolCallId);
                         if (item.kind === 'tool' && result?.matches('.tool-block:not(.tool-streaming-block)') &&
                             runningRows.has(result.dataset.toolCallId) && !matchMedia('(prefers-reduced-motion: reduce)').matches) {{
                             const prior = runningRows.get(result.dataset.toolCallId);

@@ -221,6 +221,8 @@ def test_tool_preview_highlight_travels_across_glyphs(qtbot):
     rect = [round(v * scale) for v in (x, y, w, h)]
     assert min(rect[2:]) > 0
 
+    # 首次布局会短暂冻结装饰动画，等扫光时钟恢复再采样。
+    qtbot.waitUntil(lambda: js("getComputedStyle(document.querySelector('.tool-sweep-band')).animationDuration") == "3s")
     # 在同一条真实动画上取四帧，比较左右字形区域与停顿帧的像素差。
     js("""window.bands = document.querySelectorAll('.tool-sweep-band');
         for (const band of bands) {
@@ -231,7 +233,9 @@ def test_tool_preview_highlight_travels_across_glyphs(qtbot):
         }""")
 
     def sample(elapsed_ms):
-        js(f"bands.forEach(b => b.style.animationDelay = '-{elapsed_ms}ms')")
+        js(f"bands.forEach(b => b.style.animationDelay = '-{elapsed_ms}ms'); window.sampleReady = false;"
+           "requestAnimationFrame(() => requestAnimationFrame(() => { window.sampleReady = true; }))")
+        qtbot.waitUntil(lambda: bool(js("window.sampleReady")))
         frames = []
         chat.captureFrame(frames.append)
         qtbot.waitUntil(lambda: bool(frames))
@@ -254,12 +258,11 @@ def test_tool_preview_highlight_travels_across_glyphs(qtbot):
     # 暂停在入场中点，从实际栅格比较左右字形。运行行的位置在揭示期间保持不动。
     baseline = sample(1600)
     js("""window.preview = document.querySelector('.tool-streaming-preview');
-        preview.parentElement.dataset.toolEnter = '';
-        preview.style.animationPlayState = 'paused';
-        preview.style.animationDelay = '-800ms';""")
+        window.testEntry = {start: 0, shown: -1, steps: 20, ms: 460};
+        paintToolLabel(preview, testEntry, 230);""")
     half = sample(1600)
     assert half[0] == baseline[0] and half[1] != baseline[1]
-    js("preview.style.animationDelay = '-1800ms'")
+    js("paintToolLabel(preview, testEntry, 460)")
     assert sample(1600) == baseline
 
 
@@ -282,17 +285,20 @@ def test_tool_preview_sweep_survives_parameter_updates_and_execution(qtbot):
         assert not js("!!document.querySelector('.tool-streaming-spinner,.dfx-ring-turn')")
         reduced = js("matchMedia('(prefers-reduced-motion: reduce)').matches")
         js("window.toolPreview = document.querySelector('.tool-streaming-preview')")
-        assert js("getComputedStyle(toolPreview).animationName") == ("none" if reduced else "tool-text-enter")
         position = "getComputedStyle(toolPreview.firstElementChild).clipPath"
         js("window.toolTitle = document.querySelector('.tool-progress-title')")
-        assert js("getComputedStyle(toolTitle).animationName") == ("none" if reduced else "tool-text-enter")
         if not reduced:
-            assert js("getComputedStyle(toolTitle).animationDuration") == "0.8s"
-            qtbot.wait(520)
-            for label in ("toolTitle", "toolPreview"):
-                clip = js(f"getComputedStyle({label}).clipPath")
-                right = re.search(r" ([\d.]+)%", clip)
-                assert right and 0 < float(right[1]) < 100, clip
+            assert js("toolTitle.style.getPropertyValue('--enter-duration')") == "227ms"
+            qtbot.wait(140)
+            clip = js("getComputedStyle(toolTitle).clipPath")
+            right = re.search(r" ([\d.]+)%", clip)
+            assert right and 0 < float(right[1]) < 100, clip
+            assert "100%" in js("getComputedStyle(toolPreview).clipPath")
+            qtbot.wait(160)
+            assert js("getComputedStyle(toolTitle).clipPath") == "none"
+            clip = js("getComputedStyle(toolPreview).clipPath")
+            right = re.search(r" ([\d.]+)%", clip)
+            assert right and 0 < float(right[1]) < 100, clip
         samples = []
         for count in range(20, 40):
             card.update_tool_streaming("cmd", "write", {"_args_len": count})
@@ -307,8 +313,8 @@ def test_tool_preview_sweep_survives_parameter_updates_and_execution(qtbot):
         qtbot.waitUntil(lambda: bool(js("toolPreview.textContent.includes('example.txt')")))
         assert js("toolPreview === document.querySelector('.tool-streaming-preview')")
         if not reduced:
-            assert js("getComputedStyle(toolPreview).animationDuration") == "2.4s"
-            qtbot.wait(600)
+            assert js("toolPreview.style.getPropertyValue('--enter-duration')") == "680ms"
+            qtbot.wait(200)
             assert js("getComputedStyle(toolPreview).clipPath") != js("getComputedStyle(toolTitle).clipPath")
         card.finish_tool_streaming("cmd", "write", {"path": path})
         name = "getComputedStyle(document.querySelector('.tool-sweep-band')).animationName"
@@ -331,6 +337,55 @@ def test_tool_preview_sweep_survives_parameter_updates_and_execution(qtbot):
             assert 0 < alpha < 1
             qtbot.waitUntil(lambda: js("getComputedStyle(resultRow.querySelector('.tool-status-badge')).opacity") == "1")
             qtbot.waitUntil(lambda: not js("!!resultRow.querySelector('.tool-preview-outgoing')"))
+
+            # 真实参数若在左侧标题播放时抵达，右侧仍须等到标题结束。
+            card.update_tool_streaming("early", "write", {"_args_len": 5})
+            current = """document.querySelector('.tool-streaming-block[data-tool-call-id="early"]')"""
+            qtbot.waitUntil(lambda: bool(js(current + "?.querySelector('.tool-streaming-preview')?.textContent")))
+            card.update_tool_streaming("early", "write", {"path": path})
+            qtbot.waitUntil(lambda: bool(js(current + "?.textContent.includes('example.txt')")))
+            assert "100%" in js("getComputedStyle(" + current + ".querySelector('.tool-streaming-preview')).clipPath")
+            qtbot.wait(300)
+            clips = js("Array.from(" + current + ".querySelectorAll('.tool-progress-title,.tool-streaming-preview'), "
+                       "el => getComputedStyle(el).clipPath)")
+            assert clips[0] == "none"
+            right = re.search(r" ([\d.]+)%", clips[1])
+            assert right and 0 < float(right[1]) < 100, clips
+    finally:
+        card.cleanup()
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_parallel_tool_preview_survives_rebuild(qtbot):
+    from app.widgets.message_card import MessageCard
+
+    card = MessageCard("assistant", animate_entry=False)
+    qtbot.addWidget(card)
+    card.resize(660, 340)
+    card.show()
+    card.ensure_rendered()
+    card.start_streaming_anim()
+    view = card.viewer
+    js = view._run_js_sync
+    try:
+        qtbot.waitUntil(lambda: view._is_js_ready, timeout=15000)
+        if js("matchMedia('(prefers-reduced-motion: reduce)').matches"):
+            pytest.skip("系统设置静态文字")
+        card.update_tool_streaming("left", "write", {"path": "left.txt"})
+        card.update_tool_streaming("right", "write", {"path": "right.txt"})
+        js("""window.rightRow = () => document.querySelector('[data-tool-call-id="right"] .tool-streaming-preview');
+            window.rightClip = () => rightRow() && getComputedStyle(rightRow()).clipPath;
+            window.rightVisible = () => !!rightRow() && rightClip() === 'none';""")
+        qtbot.waitUntil(lambda: bool(js("rightVisible()")))
+        card.finish_tool_streaming("left", "write", {"path": "left.txt"})
+        card.append_tool_result("write", {"path": "left.txt"}, "完成", tool_call_id="left")
+        qtbot.waitUntil(lambda: bool(js("""!!document.querySelector('[data-tool-call-id="left"] .tool-status-badge')""")))
+        assert js("rightVisible()")
+        js("window.priorRight = rightRow()")
+        view._needs_full_render = True
+        view._perform_update_v2()
+        qtbot.waitUntil(lambda: bool(js("rightRow() && priorRight !== rightRow()")))
+        assert js("rightVisible()"), js("rightClip()")
     finally:
         card.cleanup()
 

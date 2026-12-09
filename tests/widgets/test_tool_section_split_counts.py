@@ -234,9 +234,14 @@ def test_native_tool_preview_sweeps_only_while_visible(qtbot, monkeypatch):
     qtbot.addWidget(row)
     row.show()
     assert row._name.graphicsEffect() is None
-    assert row._name._entry.state() and row._name._entry.duration() >= 800
+    assert row._name._entry.state() and row._name._entry.duration() >= 227
     assert not row._name._pause.isActive()
     label = row._preview
+    assert not label._entry.state()
+    row.update_content({**block, "preview": "actual-path.txt", "char_count": 0})
+    assert row._name._entry.state() and not label._entry.state()
+    qtbot.waitUntil(lambda: bool(label._entry.state()))
+    assert not row._name._entry.state()
     qtbot.waitUntil(lambda: label._sweep.currentTime() > 100)
     row.update_content({**block, "completed": True})
     assert label._sweep.state()

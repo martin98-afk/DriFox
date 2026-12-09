@@ -1444,7 +1444,7 @@ TOOL_SWEEP_DELAY_MS = 600
 def tool_entry_timing(text: str) -> tuple[int, int]:
     """短工具名留够辨读时间；长命令按组揭示，避免拖延到结果到达后。"""
     steps = max(1, min(40, len(text)))
-    return steps, max(800, min(2400, steps * 80))
+    return steps, max(227, min(680, steps * 23))
 
 
 TOOL_SWEEP_VIOLET = "#a36cfa"
@@ -1479,6 +1479,16 @@ _FILE_EDIT_TOOLS_FALLBACK_TEXT = {
     "edit": "编辑文件",
     "multi_edit": "批量编辑文件",
 }
+
+
+def _tool_preview_is_placeholder(tool_name: str, text: str, char_count: int) -> bool:
+    if text == "准备中...":
+        return True
+    if not char_count:
+        return False
+    # _path 和计数可能一起到达。已有实际路径的预览不应被当成占位文案再播一次。
+    generic = _format_natural_preview(tool_name, {}) or _FILE_EDIT_TOOLS_FALLBACK_TEXT.get(tool_name)
+    return bool(generic and text == generic + "中")
 
 
 def _format_tool_progress_badge(char_count: int, add_lines: int = 0, del_lines: int = 0) -> str:
@@ -1572,7 +1582,8 @@ def _render_tool_streaming_block(
     preview_display = escape(preview_text)
     title_steps, title_ms = tool_entry_timing(cn_name)
     preview_steps, preview_ms = tool_entry_timing(preview_text)
-    pending_params = ' data-awaiting-args=""' if char_count or preview_text == "准备中..." else ""
+    waiting = _tool_preview_is_placeholder(tool_name, preview_text, char_count)
+    pending_params = ' data-awaiting-args=""' if waiting else ""
     # 五层裁剪共用一条时间线。紫色尾迹在后，青色前沿内嵌一束窄高光。
     sweep_layers = "".join(
         f'<span class="tool-sweep-band" aria-hidden="true" data-text="{preview_display}" '
@@ -3979,7 +3990,7 @@ _SKELETON_CACHE_MAX = 48
 #   原生黄框。全部改 :focus + .pointer-focus 排除鼠标来源焦点。
 # 手动开合的最终高度直接同步到外层卡片。
 # 消息卡 ECharts 按绘图区边界换算鼠标坐标。
-_SKELETON_CACHE_VERSION = 146
+_SKELETON_CACHE_VERSION = 148
 
 
 def _js_literal(value) -> str:
@@ -4596,6 +4607,7 @@ _RESET_CONTENT_FOR_REUSE_JS = """
                     // 坞态/滚动跟随等易失标志复位（避免沿用上一张卡片的阅读状态）
                     document.body.classList.remove('streaming-dock');
                     document.body.removeAttribute('data-tool-activity');
+                    window._clearToolEntries?.();
                     // [T38] 空正文折叠标志同样复位：上一张卡可能停在 cp-blank，
                     // 不复位会让新卡片一开始就隐藏正文区
                     document.body.classList.remove('cp-blank');

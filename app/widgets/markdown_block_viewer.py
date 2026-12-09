@@ -41,6 +41,7 @@ from app.widgets.card_render_core import (
     _format_tool_progress_badge,
     _think_snake_svg,
     tool_entry_timing,
+    _tool_preview_is_placeholder,
     TOOL_SWEEP_CYAN,
     TOOL_SWEEP_DELAY_MS,
     TOOL_SWEEP_MS,
@@ -1960,10 +1961,13 @@ def _format_args_preview_safe(args_raw: str, max_len: int = 80) -> str:
 class _ToolSweepLabel(QLabel):
     """扫光仅改变预览字形，用一次性定时器跳过两轮之间的静止期。"""
 
-    def __init__(self, parent, *, sweep=True):
+    def __init__(self, parent, *, sweep=True, after=None):
         super().__init__(parent)
         self._active = False
         self._sweep_enabled = sweep
+        self._after = after
+        if after is not None:
+            after._entry.finished.connect(lambda: self.set_active(self._active))
         self._entered = False
         self._entry = QVariantAnimation(self)
         self._entry.setStartValue(0.0)
@@ -1987,9 +1991,15 @@ class _ToolSweepLabel(QLabel):
         self.update()
         self._pause.start(TOOL_SWEEP_PERIOD_MS - TOOL_SWEEP_MS)
 
+    def _waiting_for_title(self):
+        return self._after is not None and (not self._after._entered or self._after._entry.state())
+
     def set_active(self, active):
         self._active = active
         if active and self.isVisible() and Animations.motion_enabled():
+            if self._waiting_for_title():
+                self.update()
+                return
             if not self._entered and self.text():
                 self._entered = True
                 self._steps, duration = tool_entry_timing(self.text())
@@ -2019,6 +2029,8 @@ class _ToolSweepLabel(QLabel):
         super().hideEvent(event)
 
     def paintEvent(self, event):
+        if self._active and self._waiting_for_title() and Animations.motion_enabled():
+            return
         if not self._entry.state() and not self._pause.isActive() and not self._sweep.state():
             super().paintEvent(event)
             return
@@ -2067,7 +2079,7 @@ class ToolProgressRow(QFrame):
         self._icon.setFixedSize(18, 18)
         self._name = _ToolSweepLabel(self, sweep=False)
         self._name.setTextFormat(Qt.PlainText)
-        self._preview = _ToolSweepLabel(self)
+        self._preview = _ToolSweepLabel(self, after=self._name)
         self._preview.setTextFormat(Qt.PlainText)
         self._preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._badge = QLabel(self)
@@ -2099,7 +2111,7 @@ class ToolProgressRow(QFrame):
             self._preview, f"{font} color:{_qt_theme()['text_secondary']}; font-size:{scale_font_size(11)}px;"
         )
         preview = block["preview"] or "准备中..."
-        awaiting_args = bool(block["char_count"] or preview == "准备中...")
+        awaiting_args = _tool_preview_is_placeholder(name, preview, block["char_count"])
         changed = preview != self._preview.text()
         self._preview.setText(preview)
         if self._awaiting_args and not awaiting_args and changed:
@@ -2508,14 +2520,24 @@ def reconcile_widgets(
             # 占流式 CPU 大头，2026-11-19 #9 cProfile 实证）。
             keys[common] = (new_slot, new_fp)
         common += 1
+    progress = {}
+    surviving = {slot for slot, _, b in new_pairs[common:] if b["type"] == "tool_streaming"}
     while len(widgets) > common:
+        slot = keys[len(widgets) - 1][0]
         w = widgets.pop()
         layout.removeWidget(w)
-        w.hide()
-        w.deleteLater()
+        if isinstance(w, ToolProgressRow) and slot in surviving:
+            progress[slot] = w
+        else:
+            w.hide()
+            w.deleteLater()
     del keys[common:]
     for slot, fp, b in new_pairs[common:]:
-        w = builder(b)
+        w = progress.pop(slot, None)
+        if w is None:
+            w = builder(b)
+        else:
+            w.update_content(b)
         # 布局末尾可能已有弹性空白。正文插在它前面，避免卡片顶部多出留白。
         layout.insertWidget(len(widgets), w)
         widgets.append(w)
