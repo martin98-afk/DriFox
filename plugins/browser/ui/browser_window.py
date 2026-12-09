@@ -28,6 +28,7 @@ from .data import (
 )
 from .tab_widget import ChromeTabBar
 from .theme import font_css, theme_colors
+from .start_page import build_start_page_html, render_script
 from .url_bar import UrlBar, is_blank_page, normalize_url
 
 # 图标资源目录（ui/assets/）
@@ -94,6 +95,9 @@ class BrowserWindowCard(QWidget):
         # H2 修复：地址栏补全数据走异步加载，主线程读内存缓存
         self._suggestions_cache: List[Tuple[str, str]] = []
         self._bookmarks_cache: List[dict] = []
+        # 起始页站点数据（收藏/历史），数据就绪后推给当前起始页
+        self._start_tiles: List[dict] = []
+        self._start_recent: List[dict] = []
 
         self._setup_ui()
         self._setup_shortcuts()
@@ -129,12 +133,45 @@ class BrowserWindowCard(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
+        # ── 标签栏（最上层，与主流浏览器一致；选中标签与页面区连体）──
+        tab_row = QFrame(self)
+        tab_row.setObjectName("browserTabRow")
+        self._tab_row = tab_row
+        trly = QHBoxLayout(tab_row)
+        trly.setContentsMargins(12, 8, 12, 0)
+        trly.setSpacing(2)
+
+        self._tab_bar = ChromeTabBar(tab_row)
+        self._tab_bar.currentChanged.connect(self._on_tab_changed)
+        self._tab_bar.tabCloseRequested.connect(self._close_tab)
+        self._tab_bar.new_tab_requested.connect(self._new_tab)
+        self._tab_bar.close_others_requested.connect(self._close_others)
+        self._tab_bar.tabMoved.connect(self._on_tab_moved)
+        trly.addWidget(self._tab_bar, 0, Qt.AlignBottom)
+
+        self._btn_new_tab = self._make_tool_btn(FluentIcon.ADD, "新建标签")
+        self._btn_new_tab.setFixedSize(26, 26)
+        self._btn_new_tab.clicked.connect(self._new_tab)
+        trly.addWidget(self._btn_new_tab, 0, Qt.AlignBottom)
+        trly.addStretch(1)
+
+        # 隐身标识（默认隐藏）
+        self._incognito_badge = QLabel("隐身", tab_row)
+        self._incognito_badge.setVisible(False)
+        self._incognito_badge.setStyleSheet(
+            f"{font_css(self._c['ff'], max(10, self._c['fs'] - 2))}"
+            f" color: {self._c['tag_purple']}; padding: 0 8px;"
+        )
+        trly.addWidget(self._incognito_badge, 0, Qt.AlignBottom)
+
+        root.addWidget(tab_row)
+
         # ── 工具栏 ──
         toolbar = QWidget(self)
         toolbar.setObjectName("browserToolbar")
-        toolbar.setStyleSheet("#browserToolbar { background: transparent; }")
+        self._toolbar = toolbar
         tly = QHBoxLayout(toolbar)
-        tly.setContentsMargins(12, 10, 12, 6)
+        tly.setContentsMargins(12, 6, 12, 6)
         tly.setSpacing(2)
 
         # 左侧导航组：← → ↻（刷新与停止共用同一位置，加载中互换）
@@ -182,42 +219,6 @@ class BrowserWindowCard(QWidget):
         self._bookmark_bar = BookmarkBar(self, self)
         self._bookmark_bar.open_url.connect(self._navigate_to_url)
         root.addWidget(self._bookmark_bar)
-
-        # ── 标签栏（新建按钮紧跟最后一个标签，Chrome 布局）──
-        tab_row = QFrame(self)
-        tab_row.setObjectName("browserTabRow")
-        tab_row.setStyleSheet(
-            f"#browserTabRow {{ border-bottom: 1px solid {self._c['border']}; }}"
-        )
-        self._tab_row = tab_row
-        trly = QHBoxLayout(tab_row)
-        trly.setContentsMargins(12, 0, 12, 0)
-        trly.setSpacing(2)
-
-        self._tab_bar = ChromeTabBar(tab_row)
-        self._tab_bar.currentChanged.connect(self._on_tab_changed)
-        self._tab_bar.tabCloseRequested.connect(self._close_tab)
-        self._tab_bar.new_tab_requested.connect(self._new_tab)
-        self._tab_bar.close_others_requested.connect(self._close_others)
-        self._tab_bar.tabMoved.connect(self._on_tab_moved)
-        trly.addWidget(self._tab_bar, 0, Qt.AlignVCenter)
-
-        self._btn_new_tab = self._make_tool_btn(FluentIcon.ADD, "新建标签")
-        self._btn_new_tab.setFixedSize(26, 26)
-        self._btn_new_tab.clicked.connect(self._new_tab)
-        trly.addWidget(self._btn_new_tab, 0, Qt.AlignVCenter)
-        trly.addStretch(1)
-
-        # 隐身标识（默认隐藏）
-        self._incognito_badge = QLabel("隐身", tab_row)
-        self._incognito_badge.setVisible(False)
-        self._incognito_badge.setStyleSheet(
-            f"{font_css(self._c['ff'], max(10, self._c['fs'] - 2))}"
-            f" color: {self._c['tag_purple']}; padding: 0 8px;"
-        )
-        trly.addWidget(self._incognito_badge)
-
-        root.addWidget(tab_row)
 
         # ── 页面区（QStackedWidget）──
         self._stack = QStackedWidget(self)
@@ -313,6 +314,7 @@ class BrowserWindowCard(QWidget):
         view = BrowserView(self._stack)
         view.openLinkRequested.connect(self._new_tab)
         view.saveLinkRequested.connect(self._save_link)
+        view.startPageRequested.connect(self._on_start_page_requested)
         entry["view"] = view
 
         # 替换占位
@@ -336,7 +338,9 @@ class BrowserWindowCard(QWidget):
             entry["url"] = ""
             view.setUrl(_to_qurl(target))
         else:
-            view.show_start_page(_start_page_html(theme_colors(self)))
+            view.show_start_page(build_start_page_html(theme_colors(self)))
+            view.loadFinished.connect(lambda ok, v=view: self._push_start_data(v))
+            self._push_start_data(view)
         return view
 
     def _save_link(self, url):
@@ -624,8 +628,14 @@ class BrowserWindowCard(QWidget):
             self._btn_external,
         ):
             button.setStyleSheet(button_style)
+        # 头部两条用比页面区更深的底（凹陷层次），
+        # 选中标签用页面色浮起，自然与下方页面连体，不需要画分隔线。
+        chrome_bg = c["header_bg"]
         self._tab_row.setStyleSheet(
-            f"#browserTabRow {{ border-bottom: 1px solid {c['border']}; }}"
+            f"#browserTabRow {{ background: {chrome_bg}; }}"
+        )
+        self._toolbar.setStyleSheet(
+            f"#browserToolbar {{ background: {chrome_bg}; }}"
         )
 
         # 外部打开按钮图标随主题切换（深色主题用浅色线条版本）
@@ -946,6 +956,8 @@ class BrowserWindowCard(QWidget):
             record_history(url_str, title)
             # H2 修复：异步刷新地址栏补全（主线程不阻塞）
             self._async_refresh_suggestions()
+            # 历史变了，其他标签里的起始页要同步（下次打开卡片或切回时推）
+            self._refresh_start_data()
 
     def _refresh_download_panel(self):
         """刷新下载面板（下载完成时调用）"""
@@ -978,6 +990,47 @@ class BrowserWindowCard(QWidget):
         """show_card 时异步刷新补全与收藏数据。"""
         self._async_refresh_suggestions()
         self._refresh_bookmarks()
+        self._refresh_start_data()
+
+    # ── 起始页工作台 ──
+
+    def _refresh_start_data(self):
+        """异步拉取起始页数据（收藏 + 历史），就绪后推给所有起始页视图。"""
+        self._loader.load("bookmarks", self._on_start_data_ready, limit=200)
+        self._loader.load("history", self._on_start_history_ready, limit=40)
+
+    def _on_start_data_ready(self, items):
+        self._start_tiles = list(items)
+        self._push_start_data_to_all()
+
+    def _on_start_history_ready(self, items):
+        self._start_recent = list(items)
+        self._push_start_data_to_all()
+
+    def _push_start_data_to_all(self):
+        for entry in self._views:
+            view = entry.get("view")
+            if view is not None:
+                self._push_start_data(view)
+
+    def _push_start_data(self, view):
+        """把当前缓存推给指定视图；非起始页/页面未就绪时自动忽略。"""
+        push = getattr(view, "send_start_data", None)
+        if push is None:
+            return
+        push(render_script(self._start_tiles, self._start_recent))
+
+    def _on_start_page_requested(self, text: str):
+        """起始页发起的跳转：规范化后走与地址栏相同的导航路径。"""
+        text = (text or "").strip()
+        if not text:
+            return
+        url = normalize_url(text)
+        if not url:
+            from .url_bar import _search_url
+
+            url = _search_url(text)
+        self._navigate_to_url(url)
 
     def _set_status(self, text: str):
         self._status_lb.setText(text)
@@ -1102,41 +1155,3 @@ def _search_url(query: str) -> str:
     from urllib.parse import quote
 
     return f"https://www.bing.com/search?q={quote(query)}"
-
-
-def _start_page_html(c: dict) -> str:
-    """起始页 HTML：双色标题 + hover 提示行 + kbd 键帽 + 双背景防白闪。
-
-    ff 做单引号转义防御（主题字体名可能含 ' ）。
-    """
-    ff = c["ff"].replace("'", "\\'")
-    fs = c["fs"]
-    accent = c["accent"]
-    surface = c["surface"]
-    text = c["text"]
-    secondary = c["secondary"]
-    hover = c["hover"]
-    border = c["border"]
-    raised = c["raised"]
-    return f"""<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>新标签页</title><style>
-html {{ background:{surface}; }}
-body {{ background:{surface}; color:{text};
-       font-family:'{ff}','Microsoft YaHei','Segoe UI',sans-serif;
-       display:flex; align-items:center; justify-content:center;
-       height:100vh; margin:0; }}
-.card {{ text-align:center; }}
-h1 {{ font-size:{fs + 10}px; font-weight:300; color:{text}; margin:0 0 16px 0; }}
-h1 .brand {{ font-weight:600; color:{accent}; }}
-p.hint {{ color:{secondary}; font-size:{fs}px; padding:8px 14px;
-         border:1px solid {border}; background:{hover}; border-radius:8px; }}
-kbd {{ background:{raised}; border:1px solid {border}; color:{text};
-       border-radius:4px; padding:1px 6px;
-       font-family:'{ff}','Microsoft YaHei',sans-serif; font-size:{max(10, fs - 2)}px; }}
-</style></head><body>
-<div class="card">
-  <h1><span class="brand">DriFox</span> 浏览器</h1>
-  <p class="hint"><kbd>Ctrl</kbd>+<kbd>L</kbd> 聚焦地址栏 · <kbd>Ctrl</kbd>+<kbd>T</kbd> 新建标签</p>
-</div>
-</body></html>
-"""

@@ -95,6 +95,9 @@ async function startSvgPlayback(svg) {
     const canvas = document.createElement('canvas');
     canvas.setAttribute('aria-hidden', 'true');
     canvas.style.cssText = 'position:absolute;pointer-events:none;margin:0;';
+    // 查看页的 SVG 与动画画布占同一布局盒，平移和缩放由它们的父元素统一承担。
+    const fillsHost = host.classList.contains('chart-pan-layer');
+    if (fillsHost) canvas.style.cssText += 'left:0;top:0;width:100%;height:100%;';
     const staticPosition = getComputedStyle(host).position === 'static';
     if (staticPosition) host.style.position = 'relative';
     host.appendChild(owner);
@@ -168,7 +171,7 @@ async function startSvgPlayback(svg) {
         if (!svg.isConnected) { stop(); return; }
         if (previous && now - previous < 40) { sync(); return; }
         try {
-            const rect = svg.getBoundingClientRect(), parent = host.getBoundingClientRect();
+            const rect = svg.getBoundingClientRect();
             if (rect.width > 0 && rect.height > 0 && renderer.isReady()) {
                 const ratio = Math.min(devicePixelRatio, 2048 / Math.max(rect.width, rect.height));
                 const width = Math.max(1, Math.round(rect.width * ratio)), height = Math.max(1, Math.round(rect.height * ratio));
@@ -177,10 +180,13 @@ async function startSvgPlayback(svg) {
                     canvas.width = width; canvas.height = height;
                     renderer.resize(width, height);
                 }
-                canvas.style.left = (rect.left - parent.left + host.scrollLeft) + 'px';
-                canvas.style.top = (rect.top - parent.top + host.scrollTop) + 'px';
-                canvas.style.width = rect.width + 'px';
-                canvas.style.height = rect.height + 'px';
+                if (!fillsHost) {
+                    const parent = host.getBoundingClientRect();
+                    canvas.style.left = (rect.left - parent.left + host.scrollLeft) + 'px';
+                    canvas.style.top = (rect.top - parent.top + host.scrollTop) + 'px';
+                    canvas.style.width = rect.width + 'px';
+                    canvas.style.height = rect.height + 'px';
+                }
                 for (const {clock, drawing, props, last} of clocks) {
                     const style = getComputedStyle(clock);
                     for (const key of props) {

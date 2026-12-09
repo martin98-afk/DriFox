@@ -64,10 +64,16 @@ def theme_colors(owner=None) -> dict:
         fs = int(fs)
     except (TypeError, ValueError):
         fs = 14
+    surface = colors.get("card_bg_solid") or ("#161e2d" if is_dark else "#ffffff")
+    # 头部（标签行 + 工具栏）用比页面区更深的凹陷底色：
+    # 主流浏览器都是「深头部 + 浅页面」的层次，选中标签用页面色浮起即可连体。
+    # 没有专用 token 时按表面色微调：深色压暗、浅色压灰。
+    header_bg = colors.get("header_bg") or _adjust_color(surface, -6 if is_dark else -10)
     return {
         "is_dark": is_dark,
         "ff": ff,
         "fs": fs,
+        "header_bg": header_bg,
         "text": colors.get("text_primary")
         or ("rgba(255,255,255,0.90)" if is_dark else "rgba(0,0,0,0.85)"),
         "secondary": colors.get("text_secondary")

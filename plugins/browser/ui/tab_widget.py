@@ -117,6 +117,7 @@ class ChromeTabBar(QTabBar):
 def _tab_bar_style(c: dict) -> str:
     # 选中标签用页面同色 + 顶部 2px accent 指示条，未选中降为 secondary
     # （原来是 selected_bg 铺满整块，彩色块观感廉价）
+    # 选中标签向下多撑 1px 盖住页面区上边框，消除「分隔线切断标签」的断裂感。
     return f"""
     QTabBar {{
         background: transparent;
@@ -128,12 +129,12 @@ def _tab_bar_style(c: dict) -> str:
         padding: 0 10px;
         min-width: 120px;
         max-width: 220px;
-        height: 34px;
+        height: 32px;
         font-family: '{c["ff"]}';
         font-size: {max(11, c["fs"] - 1)}px;
         color: {c["secondary"]};
-        border-top-left-radius: 8px;
-        border-top-right-radius: 8px;
+        border-top-left-radius: 9px;
+        border-top-right-radius: 9px;
     }}
     QTabBar::tab:selected {{
         background: {c["surface"]};

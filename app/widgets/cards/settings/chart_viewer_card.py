@@ -491,10 +491,14 @@ def build_chart_viewer_html(chart_type: str, payload_b64: str, is_dark: bool = T
             + "        var bytes = Uint8Array.from(atob(_PAYLOAD), function (c) { return c.charCodeAt(0); });\n"
             + "        var svgHtml = new TextDecoder('utf-8').decode(bytes);\n"
             + "        if (/<script/i.test(svgHtml)) throw new Error('svg contains script');\n"
-            + "        wrap.innerHTML = svgHtml;\n"
-            + "        var svg = wrap.querySelector('svg');\n"
+            # Servo 会重绘修改了 style 的 SVG。把逐帧变换放在外层 HTML 元素上，图像可持续合成。
+            + "        var layer = document.createElement('div');\n"
+            + "        layer.className = 'chart-pan-layer';\n"
+            + "        layer.innerHTML = svgHtml;\n"
+            + "        wrap.replaceChildren(layer);\n"
+            + "        var svg = layer.querySelector('svg');\n"
             + "        if (svg) { _fitChartSvg(wrap, svg); playChartSvg(svg); }\n"
-            + "        window._enablePanZoom(wrap, wrap.firstElementChild || wrap);\n"
+            + "        window._enablePanZoom(wrap, layer);\n"
             + "    } catch (e) {\n"
             + "        wrap.innerHTML = '<pre style=\"color:#e06c75;padding:16px;\">图表渲染失败: ' + e + '" + pre_end + "';\n"
             + "    }\n"
@@ -511,7 +515,8 @@ def build_chart_viewer_html(chart_type: str, payload_b64: str, is_dark: bool = T
             " .chart-body { display: flex; align-items: center; justify-content: center; width: 100%%; height: 100%%;"
             " padding: 16px; box-sizing: border-box; user-select: none; }"
             " .chart-body svg text[data-dfx-outlined] { display: none !important; }"
-            " .chart-body > svg { max-width: 100%% !important; max-height: 100%% !important; height: auto; }"
+            " .chart-pan-layer { position: relative; }"
+            " .chart-pan-layer > svg { display: block; margin: 0; max-width: 100%% !important; max-height: 100%% !important; height: auto; }"
         )
 
     # 内联 SVG / html widget 样式依赖骨架 :root 变量（var(--text) 等），

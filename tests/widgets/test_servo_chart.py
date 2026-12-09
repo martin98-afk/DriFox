@@ -76,19 +76,19 @@ def test_chart_view_uses_native_servo(qtbot, qapp):
         assert not view.hasFocus()
         scroll(120, Qt.ControlModifier)
         qtbot.waitUntil(
-            lambda: "scale(1.15)" in evaluate("document.querySelector('svg').style.transform"), timeout=5000
+            lambda: "scale(1.15)" in evaluate("document.querySelector('.chart-pan-layer').style.transform"), timeout=5000
         )
         scroll(-120, Qt.ControlModifier)
-        qtbot.waitUntil(lambda: "scale(1)" in evaluate("document.querySelector('svg').style.transform"), timeout=5000)
+        qtbot.waitUntil(lambda: "scale(1)" in evaluate("document.querySelector('.chart-pan-layer').style.transform"), timeout=5000)
 
         # mac 默认把 Command 映射成 ControlModifier；关闭交换时是 MetaModifier，同样要缩放
         scroll(120, Qt.MetaModifier)
         qtbot.waitUntil(
-            lambda: "scale(1.15)" in evaluate("document.querySelector('svg').style.transform"), timeout=5000
+            lambda: "scale(1.15)" in evaluate("document.querySelector('.chart-pan-layer').style.transform"), timeout=5000
         )
 
         # 按住左键拖拽平移：不放大也能拖
-        before = evaluate("document.querySelector('svg').style.transform")
+        before = evaluate("document.querySelector('.chart-pan-layer').style.transform")
         start = view.rect().center()
         end = start + QPoint(60, 40)
         qapp.sendEvent(
@@ -102,7 +102,7 @@ def test_chart_view_uses_native_servo(qtbot, qapp):
             view, QMouseEvent(QEvent.MouseButtonRelease, QPointF(end), Qt.NoButton, Qt.NoButton, Qt.NoModifier)
         )
         qtbot.waitUntil(
-            lambda: evaluate("document.querySelector('svg').style.transform") != before, timeout=5000
+            lambda: evaluate("document.querySelector('.chart-pan-layer').style.transform") != before, timeout=5000
         )
 
         # 双击复位：Servo 不合成 dblclick，页面按两次 mousedown 间隔识别
@@ -116,7 +116,7 @@ def test_chart_view_uses_native_servo(qtbot, qapp):
                 QMouseEvent(QEvent.MouseButtonRelease, QPointF(start), Qt.NoButton, Qt.NoButton, Qt.NoModifier),
             )
         qtbot.waitUntil(
-            lambda: "scale(1)" in evaluate("document.querySelector('svg').style.transform"), timeout=5000
+            lambda: "scale(1)" in evaluate("document.querySelector('.chart-pan-layer').style.transform"), timeout=5000
         )
 
         exported = []
@@ -172,6 +172,51 @@ def test_chart_view_uses_native_servo(qtbot, qapp):
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_svg_pixels_remain_visible_during_zoom_and_held_drag(qtbot, qapp, monkeypatch):
+    card = ChartViewerCard()
+    qtbot.addWidget(card)
+    card.resize(600, 420)
+    card.show()
+    view = card._webview
+    svg = '<svg viewBox="0 0 160 80"><rect width="160" height="80" fill="red"/></svg>'
+    with qtbot.waitSignal(view.loadFinished, timeout=10000):
+        card.load_chart("svg", base64.b64encode(svg.encode()).decode())
+
+    start = view.rect().center()
+    def red_at(point):
+        ratio = view.devicePixelRatioF()
+        return view._image.pixelColor(round(point.x() * ratio), round(point.y() * ratio)) == QColor("red")
+
+    qtbot.waitUntil(lambda: not view._image.isNull() and red_at(start))
+    visible = []
+    present = view._present_frame
+
+    def record(*args):
+        present(*args)
+        visible.append(red_at(start))
+
+    monkeypatch.setattr(view, "_present_frame", record)
+    for _ in range(4):
+        wheel = QWheelEvent(QPointF(start), QPointF(view.mapToGlobal(start)), QPoint(), QPoint(0, 60),
+                            Qt.NoButton, Qt.ControlModifier, Qt.ScrollUpdate, False)
+        qapp.sendEvent(view, wheel)
+        qtbot.wait(20)
+    # 右边缘由中心外 80px 移到约 106px。确保收到了缩放后的像素。
+    qtbot.waitUntil(lambda: red_at(start + QPoint(98, 0)))
+    assert visible and all(visible), "连续缩放期间出现空白帧"
+
+    visible.clear()
+    qapp.sendEvent(view, QMouseEvent(QEvent.MouseButtonPress, QPointF(start), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+    for dx in range(3, 31, 3):
+        end = QPointF(start + QPoint(dx, 0))
+        qapp.sendEvent(view, QMouseEvent(QEvent.MouseMove, end, Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+        qtbot.wait(20)
+    qtbot.waitUntil(lambda: red_at(start + QPoint(128, 0)))
+    assert visible and all(visible), "按住鼠标拖动期间出现空白帧"
+    qapp.sendEvent(view, QMouseEvent(QEvent.MouseButtonRelease, end, Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_expanded_svg_keeps_visible_text_and_stable_frames_when_zoomed(qtbot, qapp):
     import hashlib
 
@@ -196,12 +241,12 @@ def test_expanded_svg_keeps_visible_text_and_stable_frames_when_zoomed(qtbot, qa
     qtbot.waitUntil(lambda: js("!!document.querySelector('[data-dfx-glyphs] path')"))
     for delta in (0, 120, 120, -120):
         if delta:
-            old = js("document.querySelector('svg').style.transform")
+            old = js("document.querySelector('.chart-pan-layer').style.transform")
             center = view.rect().center()
             wheel = QWheelEvent(QPointF(center), QPointF(view.mapToGlobal(center)), QPoint(), QPoint(0, delta),
                                 Qt.NoButton, Qt.ControlModifier, Qt.ScrollUpdate, False)
             qapp.sendEvent(view, wheel)
-            qtbot.waitUntil(lambda: js("document.querySelector('svg').style.transform") != old)
+            qtbot.waitUntil(lambda: js("document.querySelector('.chart-pan-layer').style.transform") != old)
         x, y, w, h = js("""(() => {
             const r = document.querySelector('svg').getBoundingClientRect();
             return [r.x+r.width*0.26, r.y+r.height*0.32, r.width*0.48, r.height*0.28];

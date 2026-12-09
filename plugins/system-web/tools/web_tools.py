@@ -365,8 +365,32 @@ def _preview_websearch(tool_args: dict) -> str:
 
 
 def _preview_webfetch(tool_args: dict) -> str:
-    url = tool_args.get("url", "")
-    return f"获取网页 {url}" if url else "获取网页"
+    # 预览只给 URL：工具名已在卡片标题位，正文再写一遍「获取网页」是重复
+    url = str(tool_args.get("url", "") or "").strip()
+    return url or "网页"
+
+
+def _webfetch_preview_target(tool_args: dict, result) -> str:
+    """标题可点：target 即目标网页地址。
+    只在结果存在且地址是 http/https 时给出，其余返回空保持纯文本标题。
+    """
+    url = str((tool_args or {}).get("url", "") or "").strip()
+    if not url or not re.match(r"^https?://", url, re.IGNORECASE):
+        return ""
+    return url
+
+
+def _webfetch_open_preview(url: str) -> None:
+    """点击标题 → 打开该网页。
+
+    不写死浏览器：走 QDesktopServices.openUrl 标准入口，浏览器插件的外链
+    重定向开着时自动落到内置浏览器，关着时交系统默认浏览器。运行时取模块
+    属性而非顶层 from-import，插件热重载后拿到的仍是当前代理。
+    """
+    from PyQt5.QtCore import QUrl
+    import PyQt5.QtGui as _qtgui
+
+    _qtgui.QDesktopServices.openUrl(QUrl(url))
 
 
 def register(registry):
@@ -396,5 +420,9 @@ def register(registry):
         aliases=["WebFetch", "Fetch", "FetchPage", "FetchUrl"],
         preview=_preview_webfetch,
         summarize=make_summarize_from_preview(_preview_webfetch),
-        metadata={"permission_arg": "url"},
+        metadata={
+            "permission_arg": "url",
+            "preview_target": _webfetch_preview_target,
+            "open_preview": _webfetch_open_preview,
+        },
     )

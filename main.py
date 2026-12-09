@@ -402,6 +402,11 @@ def main():
     from app.utils.click_focus_guard import install_guard as _install_click_focus_guard
 
     _install_click_focus_guard(app)
+    # ⌨️ macOS 原生文本编辑键：Qt5 没有「删到行首/行尾」，QTextEdit/QPlainTextEdit
+    # 对 ⌘⌫ 静默忽略、QLineEdit 只删一个词，输入框里只能逐字退格。应用级过滤器
+    # 补齐 ⌘⌫/⌘⌦/⌃K/⌥⌦（按视觉行，软换行一致）。详见 app/utils/mac_text_keys.py。
+    from app.utils.mac_text_keys import install_guard as _install_mac_text_keys
+    _install_mac_text_keys(app)
     # 🪟 MaskDialog 关闭兜底：qfluentwidgets 的 done() 把真正的关闭推迟到淡出
     # 动画 finished；effect 被替换或 done 被重入打断时该信号永不发射，QDialog.done
     # 不执行 → exec_ 不返回、窗口保持模态，表现为「按钮点不动、遮罩也点不掉」。

@@ -5,8 +5,11 @@ import sys
 
 from PyQt5.QtCore import Qt, QTimer, QUrl, pyqtSignal
 from PyQt5.QtWidgets import QMenu
+from PyQt5.QtWebChannel import QWebChannel
 
 from app.plugins.sdk import WebView
+
+from .start_page import BRIDGE_NAME, StartPageBridge
 
 
 _PLAYER = {"win32": "webview2", "linux": "webkitgtk", "darwin": "wkwebview"}.get(sys.platform, "system-video")
@@ -25,10 +28,14 @@ def is_video_page(url):
 class BrowserView(WebView):
     openLinkRequested = pyqtSignal(str)
     saveLinkRequested = pyqtSignal(str)
+    # 起始页工作台里的点击（常用站点/最近访问/搜索框回车）
+    startPageRequested = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._start_url = QUrl()
+        self._start_channel = None
+        self._start_bridge = None
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._link_menu)
         self.urlChanged.connect(self._route_navigation)
@@ -111,8 +118,25 @@ class BrowserView(WebView):
         return view
 
     def show_start_page(self, html):
+        # 页内导航一律被 Servo 宿主拒绝（只放行文档自身 URL），
+        # 起始页的所有跳转靠 WebChannel 回调 Python 再走 setUrl。
+        if self._start_channel is None:
+            self._start_channel = QWebChannel(self)
+            self._start_bridge = StartPageBridge(self)
+            self._start_bridge.navigate_requested.connect(self.startPageRequested)
+            self._start_channel.registerObject(BRIDGE_NAME, self._start_bridge)
+            self.page().setWebChannel(self._start_channel)
         self.setHtml(html)
         self._start_url = super().url()
+
+    def is_start_page(self) -> bool:
+        """当前文档是否为起始页（用于决定是否推送站点数据）。"""
+        return bool(self._start_url.toString()) and super().url() == self._start_url
+
+    def send_start_data(self, script: str):
+        """向起始页推送站点数据；非起始页或页面未就绪时忽略。"""
+        if self.is_start_page():
+            self.page().runJavaScript(script)
 
     def display_url(self, url):
         return QUrl("about:blank") if url == self._start_url else url
