@@ -1,0 +1,398 @@
+<style>
+  * {
+    box-sizing: border-box;
+  }
+  body {
+    margin: 0;
+    color: var(--text, #314052);
+    font: 14px var(--font-family, system-ui);
+  }
+  header,
+  footer,
+  nav {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    flex-wrap: wrap;
+  }
+  header {
+    justify-content: space-between;
+    margin: 0 0 0.6rem;
+  }
+  h3 {
+    font-size: 1rem;
+    margin: 0;
+  }
+  button {
+    font: inherit;
+    color: inherit;
+    background: transparent;
+    border: 1px solid currentColor;
+    border-radius: 5px;
+    padding: 4px 9px;
+    cursor: pointer;
+  }
+  button:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+  button:focus-visible,
+  canvas:focus-visible {
+    outline: 2px solid #3985bf;
+    outline-offset: 2px;
+  }
+  .plot {
+    position: relative;
+    width: 100%;
+    height: 250px;
+  }
+  canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+  #axes {
+    cursor: crosshair;
+    touch-action: none;
+  }
+  footer {
+    margin: 0.5rem 0;
+    justify-content: space-between;
+  }
+</style>
+<header>
+  <h3 id="heading"></h3>
+  <span id="count"></span>
+</header>
+<div class="plot">
+  <canvas id="dots" aria-hidden="true"></canvas>
+  <canvas id="axes" tabindex="0" role="group" aria-describedby="guide"></canvas>
+</div>
+<div id="guide">拖动框选，点击查看单点。键盘左右键逐点查看，空格选择。</div>
+<footer>
+  <output id="status" aria-live="polite"></output>
+  <nav>
+    <button id="zoom" disabled>放大选区</button>
+    <button id="reset" disabled>重置</button>
+    <button id="draft" disabled>加入提问草稿</button>
+  </nav>
+</footer>
+<script type="application/json" id="dataset">
+  __SCATTER_DATA__
+</script>
+<script>
+  (() => {
+    const spec = JSON.parse(document.getElementById("dataset").textContent);
+    const points = spec.points;
+    const get = (id) => document.getElementById(id);
+    const surface = get("dots"),
+      axes = get("axes"),
+      ctx = axes.getContext("2d");
+    const box = axes.parentElement,
+      status = get("status");
+    get("heading").textContent = spec.title;
+    get("count").textContent = points.length.toLocaleString() + " 个点";
+    axes.setAttribute("aria-label", spec.title + "，" + spec.x + " / " + spec.y);
+    let selected = [],
+      current = -1,
+      anchor = null,
+      drag = null,
+      zoomed = false;
+    const original = bounds(points.keys());
+    let domain = original,
+      width,
+      height,
+      scale,
+      layout,
+      program,
+      buffer;
+    let gl = surface.getContext("webgl", { alpha: true, antialias: false });
+    function bounds(indices) {
+      let xmin = Infinity,
+        ymin = Infinity,
+        xmax = -Infinity,
+        ymax = -Infinity;
+      for (const i of indices) {
+        const [x, y] = points[i];
+        xmin = Math.min(xmin, x);
+        xmax = Math.max(xmax, x);
+        ymin = Math.min(ymin, y);
+        ymax = Math.max(ymax, y);
+      }
+      // 先按最大绝对值归一，避免跨正负极值的跨度溢出。
+      function range(lo, hi) {
+        const unit = Math.max(Math.abs(lo), Math.abs(hi)) || 1;
+        const a = lo / unit,
+          b = hi / unit,
+          pad = (b - a) * 0.04 || 0.05;
+        return { min: a - pad, max: b + pad, unit };
+      }
+      return { x: range(xmin, xmax), y: range(ymin, ymax) };
+    }
+    function ratio(value, axis) {
+      return (value / axis.unit - axis.min) / (axis.max - axis.min);
+    }
+    function position(row) {
+      return [
+        layout.l + ratio(row[0], domain.x) * layout.w,
+        layout.t + (1 - ratio(row[1], domain.y)) * layout.h,
+      ];
+    }
+    function initialiseGL() {
+      if (!gl) return;
+      const shader = (type, source) => {
+        const item = gl.createShader(type);
+        gl.shaderSource(item, source);
+        gl.compileShader(item);
+        if (!gl.getShaderParameter(item, gl.COMPILE_STATUS)) throw Error("shader");
+        return item;
+      };
+      try {
+        program = gl.createProgram();
+        gl.attachShader(
+          program,
+          shader(
+            gl.VERTEX_SHADER,
+            "attribute vec2 pos;uniform float size;void main(){gl_Position=vec4(pos,0.,1.);gl_PointSize=size;}",
+          ),
+        );
+        gl.attachShader(
+          program,
+          shader(
+            gl.FRAGMENT_SHADER,
+            "precision mediump float;void main(){if(distance(gl_PointCoord,vec2(.5))>.5) discard;gl_FragColor=vec4(.16,.53,.65,1.);}",
+          ),
+        );
+        gl.linkProgram(program);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error("link");
+        buffer = gl.createBuffer();
+      } catch (_) {
+        gl = null;
+        surface.hidden = true;
+      }
+    }
+    function within(x, y) {
+      return x >= layout.l && x <= layout.l + layout.w && y >= layout.t && y <= layout.t + layout.h;
+    }
+    let fallback;
+    function drawPoints() {
+      const coords = new Float32Array(points.length * 2);
+      if (!gl) {
+        if (!fallback) {
+          fallback = document.createElement("canvas");
+          box.insertBefore(fallback, axes);
+        }
+        fallback.width = axes.width;
+        fallback.height = axes.height;
+      }
+      const cpu = fallback?.getContext("2d");
+      if (cpu) {
+        cpu.setTransform(scale, 0, 0, scale, 0, 0);
+        cpu.fillStyle = "#308ba5";
+      }
+      let n = 0;
+      for (const point of points) {
+        const [x, y] = position(point);
+        if (!within(x, y)) continue;
+        if (gl) {
+          coords[n++] = (2 * x) / width - 1;
+          coords[n++] = 1 - (2 * y) / height;
+        } else cpu.fillRect(x - 1.5, y - 1.5, 3, 3);
+      }
+      if (gl) {
+        gl.viewport(0, 0, surface.width, surface.height);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.useProgram(program);
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+        gl.bufferData(gl.ARRAY_BUFFER, coords.subarray(0, n), gl.STATIC_DRAW);
+        const loc = gl.getAttribLocation(program, "pos");
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+        gl.uniform1f(gl.getUniformLocation(program, "size"), 4 * scale);
+        gl.drawArrays(gl.POINTS, 0, n / 2);
+      }
+    }
+    function overlay() {
+      ctx.setTransform(scale, 0, 0, scale, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+      const { l, t, w, h } = layout,
+        color = getComputedStyle(document.body).color;
+      ctx.strokeStyle = color;
+      ctx.globalAlpha = 0.4;
+      ctx.beginPath();
+      ctx.moveTo(l, t);
+      ctx.lineTo(l, t + h);
+      ctx.lineTo(l + w, t + h);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = color;
+      ctx.font = "12px system-ui";
+      ctx.textAlign = "left";
+      ctx.fillText(spec.y, l, 14);
+      ctx.textAlign = "center";
+      ctx.fillText(spec.x, l + w / 2, height - 2);
+      for (let k = 0; k <= 4; k++) {
+        const f = k / 4,
+          val = (a) => Number(((a.min + f * (a.max - a.min)) * a.unit).toPrecision(3)).toString();
+        ctx.textAlign = "center";
+        ctx.fillText(val(domain.x), l + f * w, t + h + 15);
+        ctx.textAlign = "right";
+        ctx.fillText(val(domain.y), l - 5, t + (1 - f) * h + 4, l - 5);
+      }
+      ctx.fillStyle = "#e28024";
+      for (const i of selected) {
+        const [x, y] = position(points[i]);
+        if (within(x, y)) ctx.fillRect(x - 2, y - 2, 4, 4);
+      }
+      if (current >= 0) {
+        const [x, y] = position(points[current]);
+        ctx.strokeStyle = color;
+        if (within(x, y)) {
+          ctx.beginPath();
+          ctx.arc(x, y, 7, 0, 2 * Math.PI);
+          ctx.stroke();
+        }
+      }
+      if (anchor && drag) {
+        ctx.strokeStyle = "#df8529";
+        ctx.fillStyle = "rgba(229,139,42,.16)";
+        ctx.fillRect(...anchor, drag[0] - anchor[0], drag[1] - anchor[1]);
+        ctx.strokeRect(...anchor, drag[0] - anchor[0], drag[1] - anchor[1]);
+      }
+    }
+    function description(i) {
+      const p = points[i];
+      return (p[2] || "点 " + (i + 1)) + "（" + spec.x + "=" + p[0] + "，" + spec.y + "=" + p[1] + "）";
+    }
+    function update() {
+      get("zoom").disabled = get("draft").disabled = !selected.length;
+      get("reset").disabled = !selected.length && !zoomed && current < 0;
+      status.textContent =
+        "已选 " + selected.length + " 个点" + (current >= 0 ? " · " + description(current) : "");
+      overlay();
+    }
+    function resize() {
+      width = Math.max(box.clientWidth, 1);
+      height = box.clientHeight;
+      scale = window.devicePixelRatio || 1;
+      for (const canvas of [axes, surface]) {
+        canvas.width = Math.round(width * scale);
+        canvas.height = Math.round(height * scale);
+      }
+      layout = { l: 52, t: 25, w: Math.max(width - 80, 1), h: height - 64 };
+      drawPoints();
+      update();
+    }
+    function point(e) {
+      const r = axes.getBoundingClientRect();
+      return [e.clientX - r.left, e.clientY - r.top];
+    }
+    axes.onpointerdown = (e) => {
+      if (e.button !== 0) return;
+      anchor = point(e);
+      drag = anchor;
+      axes.setPointerCapture(e.pointerId);
+    };
+    axes.onpointermove = (e) => {
+      if (anchor) {
+        drag = point(e);
+        overlay();
+      }
+    };
+    axes.onpointercancel = () => {
+      anchor = drag = null;
+      overlay();
+    };
+    axes.onpointerup = (e) => {
+      if (!anchor) return;
+      const end = point(e),
+        start = anchor;
+      anchor = drag = null;
+      selected = [];
+      current = -1;
+      const click = Math.hypot(end[0] - start[0], end[1] - start[1]) < 4;
+      let nearest = 9;
+      points.forEach((p, i) => {
+        const [x, y] = position(p);
+        if (!within(x, y)) return;
+        if (click) {
+          const dist = Math.hypot(x - end[0], y - end[1]);
+          if (dist < nearest) {
+            nearest = dist;
+            current = i;
+          }
+        } else if (
+          x >= Math.min(start[0], end[0]) &&
+          x <= Math.max(start[0], end[0]) &&
+          y >= Math.min(start[1], end[1]) &&
+          y <= Math.max(start[1], end[1])
+        )
+          selected.push(i);
+      });
+      if (current >= 0) selected = [current];
+      update();
+    };
+    axes.onkeydown = (e) => {
+      if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+        let next = current + (e.key === "ArrowRight" ? 1 : -1);
+        for (let k = 0; k < points.length; k++, next += e.key === "ArrowRight" ? 1 : -1) {
+          const i = ((next % points.length) + points.length) % points.length;
+          if (within(...position(points[i]))) {
+            current = i;
+            break;
+          }
+        }
+      } else if (e.key === " " && current >= 0) {
+        selected = selected.includes(current)
+          ? selected.filter((i) => i !== current)
+          : [...selected, current];
+      } else return;
+      e.preventDefault();
+      update();
+    };
+    get("zoom").onclick = () => {
+      domain = bounds(selected);
+      zoomed = true;
+      drawPoints();
+      update();
+    };
+    get("reset").onclick = () => {
+      domain = original;
+      selected = [];
+      current = -1;
+      zoomed = false;
+      drawPoints();
+      update();
+    };
+    get("draft").onclick = () => {
+      const rows = selected.slice(0, 20).map((i) => description(i).slice(0, 240));
+      const note = selected.length > rows.length ? "，列出前 " + rows.length + " 个" : "";
+      window.__drifoxBridge.appendDraft(
+        "请分析「" +
+          spec.title.slice(0, 160) +
+          "」中选中的 " +
+          selected.length +
+          " 个点" +
+          note +
+          "：\n" +
+          rows.join("\n"),
+      );
+    };
+    surface.addEventListener("webglcontextlost", (e) => {
+      e.preventDefault();
+      gl = null;
+      surface.hidden = true;
+      resize();
+    });
+    initialiseGL();
+    resize();
+    new ResizeObserver(resize).observe(box);
+    new MutationObserver(overlay).observe(document.head, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+  })();
+</script>

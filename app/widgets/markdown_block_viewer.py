@@ -2716,7 +2716,7 @@ class _NullPage:
 # （docs/superpowers/specs/2026-09-04-plugin-fence-renderer-design.md:102）
 # 明确"灰度渲染器不接插件 fence，降级代码块，留 TODO"。这里只把静默降级
 # 变成体面降级：补一张说明卡片，源码照常保留。
-_CHART_FENCE_LANGS = ("echarts", "mermaid", "html", "svg")
+_CHART_FENCE_LANGS = ("scatter", "echarts", "mermaid", "html", "svg")
 
 
 def _chart_fence_notice(lang: str):

@@ -72,12 +72,14 @@ description: 可视化优先输出技能。凡回答涉及以下场景必须先�
 |------|------|
 | 只要展示（指标卡、效果稿、静态 SVG、对比卡） | ` ```html ` / ` ```svg ` |
 | 要滑块、输入联动、实时计算、点节点改状态 | ` ```widget ` |
+| 用户需要在数值散点图里框选样本、放大或继续提问 | ` ```scatter `，格式见 `references/echarts-mermaid.md` |
 | 数据是表格/序列/层级 | ` ```echarts ` |
 
 ` ```widget ` 内容跑在沙箱 iframe 里（独立 opaque origin，资源类型由 CSP 控制）。可用能力只有：
 
 - `window.__drifoxBridge.getTheme()` → Promise，返回 `{isDark, chartBg, textColor, vars}`
 - `window.__drifoxBridge.sendPrompt(text)` → 把文本当追问发出
+- `window.__drifoxBridge.appendDraft(text)` → 把选区摘要追加到当前提问草稿，保留已有输入
 - `window.__drifoxBridge.storage.get(k)` / `.set(k, v)` → 会话级，get 返回 Promise
 - 宿主主题变量（`--panel` `--text` `--accent` `--border` `--r-md` …）由宿主自动注入沙箱 `:root`，照常 `var(--panel)` 使用，深浅主题自动跟随
 - **不用自己上报高度**：宿主已用 ResizeObserver + 轮询自动撑高 iframe

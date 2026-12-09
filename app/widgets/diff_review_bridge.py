@@ -27,6 +27,14 @@ class ClipboardBridge(QObject):
         QApplication.clipboard().setText(text)
 
 
+def append_editor_draft(editor, text):
+    cursor = editor.textCursor()
+    cursor.movePosition(QTextCursor.End)
+    cursor.insertText(("\n\n" if not editor.document().isEmpty() else "") + text, QTextCharFormat())
+    editor.setTextCursor(cursor)
+    editor.setFocus()
+
+
 class ReviewBridge(ClipboardBridge):
     def __init__(self, host, owner, session_id, page):
         super().__init__(page)
@@ -41,10 +49,5 @@ class ReviewBridge(ClipboardBridge):
             return "原会话已关闭"
         if host.get_current_window() is not owner or owner._current_session_id != self.session_id:
             return "请切回打开此差异的会话，再加入评论"
-        editor = owner.input_area
-        cursor = editor.textCursor()
-        cursor.movePosition(QTextCursor.End)
-        cursor.insertText(("\n\n" if not editor.document().isEmpty() else "") + text, QTextCharFormat())
-        editor.setTextCursor(cursor)
-        editor.setFocus()
+        append_editor_draft(owner.input_area, text)
         return ""

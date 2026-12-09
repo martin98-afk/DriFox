@@ -550,6 +550,15 @@ class ConsoleMonitorPage(QObject):
                     pass
             elif "context_lost" in msg:
                 self._handle_context_lost()
+            elif msg.startswith("pywebview_action:widget_draft:"):
+                import base64
+
+                try:
+                    draft = base64.b64decode(msg.split(":", 2)[2], validate=True).decode()
+                except (ValueError, UnicodeError):
+                    return
+                if draft.strip() and len(draft) <= 8192:
+                    _defer_emit(self, lambda: self.contextActionRequested.emit(draft, "append_draft"))
             elif "fence_prompt:" in msg:
                 # 插件 fence 的 sendPrompt 桥 → 复用 <ask> 追问管线
                 # （contextActionRequested + "ask"，与 <ask> 标签同一条链路）
@@ -4858,9 +4867,14 @@ class CodeWebViewer(ServoView):
                     }}
                 }};
 
+                const foldFrames = new Map();
                 function animateCollapsible(block, expand) {{
                     const body = block.querySelector('.cm-collapsible__body');
                     if (!body) return;
+                    if (foldFrames.has(body)) {{
+                        cancelAnimationFrame(foldFrames.get(body));
+                        foldFrames.delete(body);
+                    }}
 
                     // 分组内只提交一次最终高度，让外层 Qt 卡片和组内滚动区同时落位。
                     if (block.classList.contains('tool-block') && block.closest('.dfx-group-body, #tool-content')) {{
@@ -4868,7 +4882,6 @@ class CodeWebViewer(ServoView):
                         body.style.transition = 'none';
                         body.style.height = expand ? 'auto' : '0px';
                         body.style.opacity = expand ? '1' : '0';
-                        _collapsibleHeightReporting = false;
                         reportHeight(true);
                         return;
                     }}
@@ -4901,7 +4914,6 @@ class CodeWebViewer(ServoView):
                         body.style.opacity = expand ? '1' : '0';
                         body.style.overflow = expand ? '' : 'hidden';
                         reportHeight(true);
-                        _collapsibleHeightReporting = false;
                         return;
                     }}
 
@@ -4918,12 +4930,12 @@ class CodeWebViewer(ServoView):
                     // 强制重绘，确保第一帧从正确的 startHeight 开始
                     void body.offsetHeight;
 
-                    // 取消之前的动画
-                    if (window._collapsibleAnimId) {{
-                        cancelAnimationFrame(window._collapsibleAnimId);
-                    }}
-
                     function tick(now) {{
+                        if (!body.isConnected) {{
+                            foldFrames.delete(body);
+                            reportHeightDebounced();
+                            return;
+                        }}
                         const elapsed = now - startTime;
                         const progress = Math.min(elapsed / ANIM_DURATION, 1);
                         // 使用 easeOutQuad 缓动
@@ -4935,7 +4947,7 @@ class CodeWebViewer(ServoView):
                         body.style.height = currentHeight + 'px';
 
                         if (progress < 1) {{
-                            window._collapsibleAnimId = requestAnimationFrame(tick);
+                            foldFrames.set(body, requestAnimationFrame(tick));
                         }} else {{
                             // 动画结束：设置最终状态
                             body.style.height = expand ? 'auto' : '0px';
@@ -4944,15 +4956,13 @@ class CodeWebViewer(ServoView):
                             // 折叠后保持 overflow hidden，防止内容溢出导致文档高度波动
                             if (!expand) body.style.overflow = 'hidden';
                             else body.style.overflow = '';
+                            foldFrames.delete(body);
                             // 折叠已落位，外层卡片同步采用实测高度。
                             reportHeight(true);
-                            // ⚠️ 最后释放高度报告抑制，避免 ResizeObserver 在布局计算期间
-                            // 被 overflow 等属性变化触发二次报告（50ms 后 viewer 再跳一次）
-                            _collapsibleHeightReporting = false;
                         }}
                     }}
 
-                    window._collapsibleAnimId = requestAnimationFrame(tick);
+                    foldFrames.set(body, requestAnimationFrame(tick));
                 }}
 
                 // ===== 工具块 body 懒注入（折叠态 / 工具区整体折叠时的全部块）=====
@@ -5030,7 +5040,6 @@ class CodeWebViewer(ServoView):
                     try {{ if (window._initEchartsIn) window._initEchartsIn([body]); }} catch (err) {{}}
                     try {{ if (typeof renderWidgetToolbars === 'function') renderWidgetToolbars([body]); }} catch (err) {{}}
                     if (isCollapsible && wantExpand) {{
-                        startCollapsibleAnimation();
                         animateCollapsible(block, true);
                     }} else if (!isCollapsible) {{
                         reportHeightDebounced();
@@ -5038,10 +5047,7 @@ class CodeWebViewer(ServoView):
                 }};
 
                 // 折叠动画期间暂停高度报告，避免卡片抖动
-                let _collapsibleHeightReporting = false;
-                function startCollapsibleAnimation() {{
-                    _collapsibleHeightReporting = true;
-                }}
+                let toolSectionTransitionActive = false;
 
                 // ===== tool-section 折叠/展开过渡的高度报告 =====
                 // #tool-content 有 max-height 200ms CSS 过渡：transition 期间逐帧
@@ -5059,10 +5065,10 @@ class CodeWebViewer(ServoView):
                     _tsTransitionDone = true;
                     if (_tsTransitionMidTimer) {{ clearInterval(_tsTransitionMidTimer); _tsTransitionMidTimer = 0; }}
                     reportHeight(userToggle); // 终值直报（不经 debounced，且此时抑制已可释放）
-                    _collapsibleHeightReporting = false;
+                    toolSectionTransitionActive = false;
                 }}
                 function _beginToolSectionTransition(userToggle) {{
-                    _collapsibleHeightReporting = true;   // 抑制 ResizeObserver + reportHeightDebounced
+                    toolSectionTransitionActive = true;   // 抑制 ResizeObserver + reportHeightDebounced
                     _tsTransitionDone = false;
                     var token = ++_tsTransitionToken;     // 轮次令牌：连续切换时旧 timer 失效
                     var _tcEl = document.getElementById('tool-content');
@@ -7003,7 +7009,7 @@ class CodeWebViewer(ServoView):
                 // 请求去重）即可，合并语义不变、延迟砍到 ~16ms。
                 let _heightReportPending = false;
                 function reportHeightDebounced() {{
-                    if (_collapsibleHeightReporting) return;  // 动画期间暂停
+                    if (toolSectionTransitionActive || foldFrames.size) return;  // 动画期间暂停
                     if (_heightReportPending) return;
                     _heightReportPending = true;
                     requestAnimationFrame(function _batchTick() {{
@@ -7479,8 +7485,6 @@ class CodeWebViewer(ServoView):
                                 window._requestToolBodyFor(block, true);
                                 return;
                             }}
-                            // 动画开始前暂停高度报告
-                            startCollapsibleAnimation();
                             animateCollapsible(block, _expand);
                         }}
                         return;
@@ -7556,11 +7560,15 @@ class CodeWebViewer(ServoView):
                     }}
                     syncDockFooter();
                     new MutationObserver(syncDockFooter).observe(dockSection, {{attributes:true, attributeFilter:['data-collapsed']}});
+                    // 原生 details 会改变滚动范围，即使正文外框的尺寸不变。
+                    document.addEventListener('toggle', e => {{
+                        if (e.target.localName === 'details') reportHeight(true);
+                    }}, true);
                     // 使用防抖的 ResizeObserver，避免频繁触发高度更新
                     let resizeTimeout = null;
-                    new ResizeObserver(() => {{
+                    const heightObserver = new ResizeObserver(() => {{
                         // 动画期间跳过高度报告
-                        if (_collapsibleHeightReporting) return;
+                        if (toolSectionTransitionActive || foldFrames.size) return;
                         if (_groupHeightSync || (window._toolCompactMode && window._streamingActive)) {{
                             // RO 在布局后投递；真实换行已发生，不再等 50ms 静默窗和下一帧。
                             if (resizeTimeout) {{ clearTimeout(resizeTimeout); resizeTimeout = null; }}
@@ -7569,7 +7577,10 @@ class CodeWebViewer(ServoView):
                         }}
                         if (resizeTimeout) clearTimeout(resizeTimeout);
                         resizeTimeout = setTimeout(() => requestAnimationFrame(reportHeight), 50);
-                    }}).observe(document.body);
+                    }});
+                    heightObserver.observe(document.body);
+                    heightObserver.observe(document.getElementById('content-placeholder'));
+                    heightObserver.observe(dockSection);
 
                     // 简洁模式：工具区不再设动态 max-height，
                     // 内容完全展开，由父级卡片统一处理滚动。
@@ -7981,7 +7992,9 @@ class CodeWebViewer(ServoView):
                     function _reply(v) {{
                         try {{ f.contentWindow.postMessage({{ __drifoxWidgetHost: 1, t: 'reply', id: msg.id, v: v }}, '*'); }} catch (err) {{}}
                     }}
-                    if (msg.m === 'sendPrompt' && G.sendPrompt) {{
+                    if (msg.m === 'appendDraft' && G.appendDraft && typeof msg.a === 'string' && msg.a.length <= 8192) {{
+                        console.log('pywebview_action:widget_draft:' + _b64EncodeUtf8(msg.a));
+                    }} else if (msg.m === 'sendPrompt' && G.sendPrompt) {{
                         console.log('pywebview_action:fence_prompt:' + _b64EncodeUtf8(String(msg.a || '')));
                         _reply(true);
                         return;
