@@ -77,6 +77,13 @@ class WebPage(QObject):
     def toPlainText(self, callback):
         self.runJavaScript("document.body?.innerText ?? ''", callback)
 
+    def getCookies(self, url, callback):
+        """读取该地址的 cookie（含 HttpOnly）。回调收到 [{name, value, domain, path}] 或 None。
+
+        仅对 HTTP(S) 页面有意义：本地文档视图使用独立进程，没有 cookie。
+        """
+        self.parent()._view.getCookies(QUrl(url), callback)
+
 
 class WebView(QWidget):
     supportsLocalHtmlChannel = True
@@ -85,21 +92,26 @@ class WebView(QWidget):
     urlChanged = pyqtSignal(QUrl)
     titleChanged = pyqtSignal(str)
     renderProcessTerminated = pyqtSignal(int, int)
+    controlWheel = pyqtSignal(float, float, float)
+    popupRequested = pyqtSignal(str)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, storage_dir=None):
         super().__init__(parent)
         self.setFocusPolicy(Qt.StrongFocus)
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._remote = False
         self._zoom = 1.0
+        self._storage_dir = storage_dir
         self._history = WebHistory(self)
         self._view = self._create_view(False)
         self._page = WebPage(self)
 
     def _create_view(self, remote):
-        view = ServoView(self, remote=remote)
+        view = ServoView(self, remote=remote, storage_dir=self._storage_dir)
         view.setPageZoom(self._zoom)
+        view.controlWheel.connect(self.controlWheel)
+        view.popupRequested.connect(self.popupRequested)
         view.loadStarted.connect(self.loadStarted)
         view.loadFinished.connect(self.loadFinished)
         view.urlChanged.connect(self.urlChanged)

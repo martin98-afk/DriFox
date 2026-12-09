@@ -45,7 +45,7 @@ impl FrameBuffer {
         })
     }
 
-    pub fn publish(&mut self, width: u32, height: u32, pixels: &[u8]) -> bool {
+    pub fn publish(&mut self, view_id: u32, width: u32, height: u32, pixels: &[u8]) -> bool {
         if pixels.len() > self.capacity {
             return false;
         }
@@ -54,6 +54,7 @@ impl FrameBuffer {
             std::ptr::copy_nonoverlapping(pixels.as_ptr(), self.address.as_ptr(), pixels.len())
         };
         super::message(
+            view_id,
             serde_json::json!({"event":"frame","width":width,"height":height,"generation":self.generation}),
         );
         true

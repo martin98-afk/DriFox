@@ -2,7 +2,7 @@
 
 import atexit
 from collections.abc import Callable
-from functools import cache
+from functools import cache, partial
 import mmap
 import secrets
 import json
@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import struct
 import sys
+from weakref import ref
 
 from PyQt5 import sip
 from PyQt5.QtCore import (
@@ -99,6 +100,32 @@ def _profile_root() -> Path:
         ctypes.windll.ole32.CoTaskMemFree(pointer)
 
 
+class _PersistentProfile:
+    """不随视图销毁的存储目录。
+
+    默认视图用 QTemporaryDir，视图一销毁整目录就删，localStorage 与 HTTP
+    缓存跟着丢。插件需要跨会话保留数据（如搜索历史）时传 storage_dir，
+    目录由调用方管理，本类只负责提供与 QTemporaryDir 相同的 remove() 接口。
+    """
+
+    def __init__(self, path):
+        self._path = Path(path)
+        self._path.mkdir(parents=True, exist_ok=True)
+
+    def path(self):
+        return str(self._path)
+
+    def isValid(self):
+        return self._path.is_dir()
+
+    def errorString(self):
+        return "" if self.isValid() else f"存储目录不可用：{self._path}"
+
+    def remove(self):
+        # 持久目录由调用方决定何时清理，视图销毁不删。
+        return None
+
+
 class _ServoProcess(QProcess):
     """持有单个视图的临时文件，允许视图先于子进程销毁。"""
 
@@ -160,6 +187,105 @@ def _finish_servo_processes():
         process.finish_at_exit()
 
 
+def chat_servo_owner(parent):
+    """找到本聊天面板，在同一顶层窗的不同会话标签间保持独立。"""
+    if os.environ.get("DRIFOX_SHARED_SERVO") == "0":
+        return None
+    while isinstance(parent, QWidget):
+        if getattr(type(parent), "_shares_chat_servo", False):
+            return parent
+        parent = parent.parentWidget()
+    return None
+
+
+class _ChatServoProcess(_ServoProcess):
+    _header = struct.Struct("<IIII")
+
+    def __init__(self, profile):
+        super().__init__(profile)
+        self.views = {}
+        self.next_id = 0
+        self.buffer = bytearray()
+        self.stderr = ""
+        self.started.connect(self._start_views)
+        self.readyReadStandardOutput.connect(self._route_packets)
+        self.readyReadStandardError.connect(self._read_stderr)
+        self.errorOccurred.connect(self._on_error)
+        self.finished.connect(self._on_finished)
+
+    def attach(self, view):
+        self.next_id += 1
+        view_id = self.next_id
+        self.views[view_id] = ref(view)
+        view.destroyed.connect(partial(self.detach, view_id, view._profile))
+        return view_id
+
+    def detach(self, view_id, profile, *_):
+        if self.views.pop(view_id, None) is None:
+            return
+        profile.remove()
+        if sip.isdeleted(self):
+            return
+        if not self.views:
+            self.close_view()
+        elif not self.retiring and self.state() == QProcess.Running:
+            self.write(json.dumps({"command": "close_view", "view_id": view_id}).encode() + b"\n")
+
+    def _live_views(self):
+        for weak_view in list(self.views.values()):
+            view = weak_view()
+            if view is not None and not sip.isdeleted(view) and not view._closed:
+                yield view
+
+    def _start_views(self):
+        self.buffer.clear()
+        self.stderr = ""
+        for view in self._live_views():
+            if view._url:
+                view._open_shared_page()
+
+    def _read_stderr(self):
+        self.stderr = (self.stderr + bytes(self.readAllStandardError()).decode(errors="replace"))[-2000:]
+
+    def _on_error(self, error):
+        if error == QProcess.FailedToStart:
+            for view in self._live_views():
+                view._process_error(error)
+
+    def _on_finished(self, code, status):
+        for view in self._live_views():
+            view._page_created = view._ready = False
+            view._screenshot_id = None
+            view._stderr = self.stderr
+            view._finished(code, status)
+
+    def _route_packets(self):
+        self.buffer.extend(self.readAllStandardOutput())
+        while len(self.buffer) >= self._header.size:
+            view_id, length, width, height = self._header.unpack_from(self.buffer)
+            if length > ServoView._max_bytes or ((width or height) and
+                    (not width or not height or width * height * 4 != length)):
+                self.stderr = "Servo 返回的画面尺寸无效，请检查宿主版本"
+                self.kill()
+                return
+            end = self._header.size + length
+            if len(self.buffer) < end:
+                return
+            weak_view = self.views.get(view_id)
+            view = weak_view() if weak_view else None
+            payload = self.buffer[self._header.size:end]
+            del self.buffer[:end]
+            if view is None or sip.isdeleted(view) or view._closed:
+                continue
+            try:
+                if width:
+                    view._receive_pixels(payload, width, height)
+                else:
+                    view._dispatch(json.loads(payload))
+            except (ValueError, TypeError, KeyError) as exc:
+                view._fail(f"Servo 渲染协议错误（{exc}）")
+
+
 class ServoView(QWidget):
     loadStarted = pyqtSignal()
     loadFinished = pyqtSignal(bool)
@@ -169,10 +295,11 @@ class ServoView(QWidget):
     controlWheel = pyqtSignal(float, float, float)
     renderFailed = pyqtSignal(str)
     renderProcessTerminated = pyqtSignal(int, int)
+    popupRequested = pyqtSignal(str)
     _header = struct.Struct("<III")
     _max_bytes = 128 * 1024 * 1024
 
-    def __init__(self, parent=None, *, executable: Path | None = None, remote: bool = False, transparent: bool = False):
+    def __init__(self, parent=None, *, executable: Path | None = None, remote: bool = False, transparent: bool = False, chat_owner=None, storage_dir: Path | None = None):
         super().__init__(parent)
         self._executable = executable
         self._remote = remote
@@ -181,22 +308,40 @@ class ServoView(QWidget):
         self.can_go_back = False
         self.can_go_forward = False
         self._document: QTemporaryFile | None = None
-        profile_root = _profile_root()
-        profile_root.mkdir(parents=True, exist_ok=True)
-        self._profile = QTemporaryDir(str(profile_root / "view-XXXXXX"))
-        self._process = _ServoProcess(self._profile)
-        environment = QProcessEnvironment.systemEnvironment()
-        environment.insert("DRIFOX_SERVO_PROFILE", self._profile.path())
-        if sys.platform == "win32":
-            directory = QLibraryInfo.location(QLibraryInfo.BinariesPath)
-            environment.insert("DRIFOX_ANGLE_LIBRARY", str(Path(directory, "libEGL.dll").resolve()))
-        self._process.setProcessEnvironment(environment)
-        self.destroyed.connect(self._process.close_view)
-        self._process.readyReadStandardOutput.connect(self._read)
-        self._process.readyReadStandardError.connect(self._read_error)
-        self._process.started.connect(self._started)
-        self._process.errorOccurred.connect(self._process_error)
-        self._process.finished.connect(self._finished)
+        if storage_dir is None:
+            profile_root = _profile_root()
+            profile_root.mkdir(parents=True, exist_ok=True)
+            self._profile = QTemporaryDir(str(profile_root / "view-XXXXXX"))
+        else:
+            self._profile = _PersistentProfile(storage_dir)
+        self._closed = False
+        self._page_created = False
+        self._view_id = 0
+        if chat_owner is None:
+            self._process = _ServoProcess(self._profile)
+            self.destroyed.connect(self._process.close_view)
+            self._process.readyReadStandardOutput.connect(self._read)
+            self._process.readyReadStandardError.connect(self._read_error)
+            self._process.started.connect(self._started)
+            self._process.errorOccurred.connect(self._process_error)
+            self._process.finished.connect(self._finished)
+        else:
+            if remote or not transparent:
+                raise ValueError("共享宿主仅接受聊天正文的本地透明页面")
+            process = getattr(chat_owner, "_chat_servo_process", None)
+            if process is None or sip.isdeleted(process) or process.retiring:
+                profile = QTemporaryDir(str(profile_root / "chat-XXXXXX"))
+                process = chat_owner._chat_servo_process = _ChatServoProcess(profile)
+                chat_owner.destroyed.connect(process.close_view)
+            self._process = process
+            self._view_id = process.attach(self)
+        if self._process.state() == QProcess.NotRunning:
+            environment = QProcessEnvironment.systemEnvironment()
+            environment.insert("DRIFOX_SERVO_PROFILE", self._process.profile.path())
+            if sys.platform == "win32":
+                directory = QLibraryInfo.location(QLibraryInfo.BinariesPath)
+                environment.insert("DRIFOX_ANGLE_LIBRARY", str(Path(directory, "libEGL.dll").resolve()))
+            self._process.setProcessEnvironment(environment)
         self._buffer = bytearray()
         self._image = QImage()
         self._url = ""
@@ -221,14 +366,14 @@ class ServoView(QWidget):
         self.setFocusPolicy(Qt.StrongFocus)
 
     def setHtml(self, html: str):
-        if self._process.retiring:
+        if self._closed or sip.isdeleted(self._process) or self._process.retiring:
             return
         if self._remote:
             raise ValueError("远程网页视图只接受 HTTP 或 HTTPS 地址")
         if not html:
             self.clear()
             return
-        document = QTemporaryFile(QDir(self._profile.path()).filePath("document-XXXXXX.html"), self._process)
+        document = QTemporaryFile(QDir(self._profile.path()).filePath("document-XXXXXX.html"), self if self._view_id else self._process)
         content = html.encode("utf-8")
         if not document.open() or document.write(content) != len(content) or not document.flush():
             self._fail(document.errorString())
@@ -239,7 +384,7 @@ class ServoView(QWidget):
         self._document = document
 
     def setUrl(self, url: QUrl):
-        if self._process.retiring:
+        if self._closed or sip.isdeleted(self._process) or self._process.retiring:
             return
         encoded = bytes(url.toEncoded()).decode("ascii")
         allowed = url.scheme() in {"http", "https"} if self._remote else url.isLocalFile()
@@ -262,9 +407,13 @@ class ServoView(QWidget):
             self._buffer.clear()
             self._stderr = ""
             arguments = ["--remote"] if self._remote else []
+            if self._view_id:
+                arguments.append("--shared")
             if self._transparent:
                 arguments.append("--transparent")
             self._process.start(str(executable), arguments)
+        elif self._view_id and not self._page_created and self._process.state() == QProcess.Running:
+            self._open_shared_page()
         elif self._ready and self._process.state() == QProcess.Running:
             self._send("load", url=self._url, zoom=self._page_zoom)
 
@@ -316,8 +465,12 @@ class ServoView(QWidget):
     def exportSvg(self, svg: str, background: list[int], callback: Callable):
         self._request("export_svg", callback, svg=svg, background=background)
 
+    def getCookies(self, url: QUrl, callback: Callable):
+        """读取该地址的 cookie（含 HttpOnly）。回调收到 [{name, value, domain, path}] 或 None。"""
+        self._request("get_cookies", callback, url=bytes(url.toEncoded()).decode("ascii"))
+
     def _request(self, command, callback, **fields):
-        if self._process.retiring or self._process.state() != QProcess.Running:
+        if self._closed or sip.isdeleted(self._process) or self._process.retiring or self._process.state() != QProcess.Running:
             if callback is not None:
                 callback(None)
             return
@@ -327,8 +480,15 @@ class ServoView(QWidget):
         self._send(command, id=self._request_id, **fields)
 
     def _send(self, command: str, **fields):
-        if not self._process.retiring and self._process.state() == QProcess.Running:
+        if not self._closed and not sip.isdeleted(self._process) and not self._process.retiring and self._process.state() == QProcess.Running:
+            if self._view_id:
+                fields["view_id"] = self._view_id
             self._process.write(json.dumps({"command": command, **fields}, ensure_ascii=False).encode() + b"\n")
+
+    def _open_shared_page(self):
+        self._page_created = True
+        self._send("create_view")
+        self._started()
 
     def _started(self):
         self._last_resize = None
@@ -365,42 +525,39 @@ class ServoView(QWidget):
         self._buffer.extend(self._process.readAllStandardOutput())
         while len(self._buffer) >= self._header.size:
             length, width, height = self._header.unpack_from(self._buffer)
-            if (
-                length > self._max_bytes
-                or (width or height)
-                and (not width or not height or width * height * 4 != length)
-            ):
+            if length > self._max_bytes or ((width or height) and
+                    (not width or not height or width * height * 4 != length)):
                 self._fail("Servo 返回的画面尺寸无效")
                 self._process.kill()
                 return
             end = self._header.size + length
             if len(self._buffer) < end:
                 return
+            payload = self._buffer[self._header.size:end]
+            del self._buffer[:end]
+            self._consume_packet(payload, width, height)
+
+    def _consume_packet(self, payload, width, height):
+        try:
             if width:
-                # 转换/截图在此作用域内完成深拷贝，随后可直接释放协议缓冲。
-                screenshot = None
-                callback = None
-                with memoryview(self._buffer)[self._header.size:end] as pixels:
-                    if self._screenshot_id is not None:
-                        callback = self._callbacks.pop(self._screenshot_id, None)
-                        self._screenshot_id = None
-                        screenshot = QImage(pixels, width, height, width * 4, QImage.Format_RGBA8888_Premultiplied).copy()
-                    elif not self._frames_paused:
-                        self._present_frame(pixels, width, height)
-                    else:
-                        self._send("presented")
-                del self._buffer[:end]
-                if screenshot is not None and callback is not None:
-                    callback(screenshot)
+                self._receive_pixels(payload, width, height)
             else:
-                payload = self._buffer[self._header.size:end]
-                del self._buffer[:end]
-                try:
-                    self._dispatch(json.loads(payload))
-                except (ValueError, TypeError, KeyError) as exc:
-                    self._fail(f"Servo 渲染协议错误（{exc}）")
-                    self._process.kill()
-                    return
+                self._dispatch(json.loads(payload))
+        except (ValueError, TypeError, KeyError) as exc:
+            self._fail(f"Servo 渲染协议错误（{exc}）")
+            self._process.kill()
+
+    def _receive_pixels(self, pixels, width, height):
+        if self._screenshot_id is not None:
+            callback = self._callbacks.pop(self._screenshot_id, None)
+            self._screenshot_id = None
+            if callback is not None:
+                image = QImage(pixels, width, height, width * 4, QImage.Format_RGBA8888_Premultiplied)
+                callback(image.copy())
+        elif self._frames_paused:
+            self._send("presented")
+        else:
+            self._present_frame(pixels, width, height)
 
     def _dispatch(self, event):
         match event["event"]:
@@ -453,6 +610,8 @@ class ServoView(QWidget):
                     self._present_frame(self._frame_mapping, width, height)
             case "console":
                 self.consoleMessage.emit(event["text"])
+            case "popup":
+                self.popupRequested.emit(event["url"])
             case "screenshot":
                 self._screenshot_id = event["id"]
             case "result":
@@ -473,10 +632,16 @@ class ServoView(QWidget):
 
     def shutdownRenderer(self):
         process = self._process
-        if process.retiring:
+        if self._closed:
             return
+        self._closed = True
         self._callbacks.clear()
         self._release_frame_mapping()
+        if self._view_id:
+            process.detach(self._view_id, self._profile)
+            return
+        if sip.isdeleted(process) or process.retiring:
+            return
         process.readyReadStandardOutput.disconnect(self._read)
         process.readyReadStandardError.disconnect(self._read_error)
         process.started.disconnect(self._started)
@@ -504,7 +669,7 @@ class ServoView(QWidget):
         self._frame_name = ""
 
     def _resize_frame_mapping(self, size):
-        if sys.platform != "win32" or self._process.retiring or self._process.state() != QProcess.Running:
+        if sys.platform != "win32" or self._closed or sip.isdeleted(self._process) or self._process.retiring or self._process.state() != QProcess.Running:
             return
         if self._frames_paused:
             size = 0

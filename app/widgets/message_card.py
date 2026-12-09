@@ -230,6 +230,7 @@ from app.widgets.card_render_core import (
     render_tool_block,
     set_pygments_style,
 )
+from app.widgets.servo_view import chat_servo_owner
 from app.widgets.card_viewers import (
     CodeWebViewer,
     PlainTextViewer,
@@ -4504,7 +4505,9 @@ class MessageCard(SimpleCardWidget):
         # 回到「未渲染」态。消息数据仍留在 _message_batch / _content_data，
         # 批次重建时由上层重新灌入，这里不需要暂存。
         self._lazy_rendered = False
-        if WebViewPool.get_instance().release(viewer, light=light):
+        if WebViewPool.get_instance().release(
+            viewer, light=light, chat_owner=chat_servo_owner(self)
+        ):
             return True
         # 入池失败：照旧销毁，绝不让 viewer 实例泄漏
         try:
@@ -4619,7 +4622,8 @@ class MessageCard(SimpleCardWidget):
             # 取不到（池空 / 池已停用）时回退到新建，行为与改造前一致。
             from app.widgets.webview_pool import WebViewPool
 
-            pooled = WebViewPool.get_instance().acquire(light=is_welcome)
+            owner = chat_servo_owner(self)
+            pooled = WebViewPool.get_instance().acquire(light=is_welcome, chat_owner=owner)
             if pooled is not None:
                 try:
                     pooled._output_mode = self._output_mode
@@ -4673,7 +4677,9 @@ class MessageCard(SimpleCardWidget):
                         pass
                     self.viewer = None
             if self.viewer is None:
-                self.viewer = CodeWebViewer(self, light=is_welcome)
+                self.viewer = CodeWebViewer(
+                    self, light=is_welcome, _shared_chat_owner=owner
+                )
             # 高度去重只对当前 viewer 有效；归还后的视图已复位到起步高度。
             self._last_applied_viewer_height = self.viewer.height()
             # 高度语义标记：QWebEngine 渲染高度靠 JS 异步上报，`_lazy_rendered`
@@ -5070,8 +5076,13 @@ class MessageCard(SimpleCardWidget):
                 self._proto_state, chunk
             )
             # 思考（含闭合片段）、工具和未闭合插件内容交给对应渲染器，避免闪入正文。
+            # v1 的即时纯文本写入绕过 Markdown，遇到 SVG 后让完整块渲染接管。
+            if not self.viewer._render_v2 and ("<svg" in (carry + chunk).lower() or "<style" in (carry + chunk).lower()):
+                self._proto_state["svg_markup"] = True
             if (
                 self._streaming
+                and not self._proto_state.get("svg_markup")
+                and not self._proto_state["carry"]
                 and not was_thinking
                 and not _think_unclosed
                 and not _tag_unclosed

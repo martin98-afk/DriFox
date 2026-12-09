@@ -1247,6 +1247,54 @@ def _sanitize_incomplete_markdown(md_text: str, *, final: bool = False) -> str:
     return md_text
 
 
+# 只扫描可能开始独立图表的行；代码示例内的 SVG 继续交给围栏渲染。
+_SVG_STREAM_MARK = re.compile(r"^ {0,3}(?:`{3,}|~{3,}|<svg(?=[\s/>]|$)|<style(?=[\s>]|$)|<(?:s|sv|st|sty|styl)?\Z)", re.I | re.M)
+_SVG_TAG = re.compile(r"""<!--.*?(?:-->|\Z)|</?svg(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>""", re.I | re.S)
+
+
+def _svg_block_end(text: str, start: int) -> int | None:
+    depth = 0
+    for tag in _SVG_TAG.finditer(text, start):
+        markup = tag.group()
+        if markup.startswith("<!--"):
+            continue
+        depth += -1 if markup.startswith("</") else int(not markup.endswith("/>"))
+        if depth == 0:
+            return tag.end()
+    return None
+
+
+def _svg_stream_prefix(text: str) -> str:
+    """仅返回可排版的前缀。保留完整消息，等待 SVG 或 SVG 围栏闭合。"""
+    if "<" not in text and "```" not in text and "~~~" not in text:
+        return text
+    pos = 0
+    while match := _SVG_STREAM_MARK.search(text, pos):
+        token = match.group().lstrip().lower()
+        start = match.start()
+        if token[0] in "`~":
+            line_end = text.find("\n", match.end())
+            info = text[match.end():line_end if line_end >= 0 else None].strip().lower()
+            close = re.compile(r"^ {0,3}" + token[0] + "{" + str(len(token)) + r",}[ \t]*$", re.M)
+            end = close.search(text, line_end + 1) if line_end >= 0 else None
+            if end is None:
+                return text[:start] if info == "svg" or (line_end < 0 and "svg".startswith(info)) else text
+            pos = end.end()
+        elif token == "<style":
+            end = re.search(r"</style\s*>", text[match.end():], re.I)
+            if end is None:
+                return text[:start]
+            pos = match.end() + end.end()
+        elif token == "<svg":
+            end = _svg_block_end(text, start)
+            if end is None:
+                return text[:start]
+            pos = end
+        else:
+            return text[:start]
+    return text
+
+
 def _protect_inline_svg_blocks(md_text: str) -> str:
     """把独立成段的多行内联 <svg> 包进块级 <div>，防止 markdown 撕碎 SVG 结构。
 
@@ -1258,7 +1306,7 @@ def _protect_inline_svg_blocks(md_text: str) -> str:
     规则：
     - 跳过 ``` 围栏内的行（围栏 SVG 由 _wrap_code_blocks_with_copy_button_web 透传）
     - 行首 <svg 开、</svg> 行闭；单行自闭合的 SVG 不动（无撕碎风险）
-    - 未闭合的 SVG（流式中间态）保持原样，闭合后自然走包裹路径
+    - 输出结束时仍未闭合的图只显示一行提示；原始 SVG 留在消息数据中
     """
     if "<svg" not in md_text.lower():
         return md_text
@@ -1276,14 +1324,14 @@ def _protect_inline_svg_blocks(md_text: str) -> str:
             # 保持既有「行首三连翻转」简化语义，不引入 marker 配对。
             if stripped.startswith("```") or stripped.startswith("~~~"):
                 in_fence = not in_fence
-            if not in_fence and stripped[:4].lower() == "<svg" and "</svg>" not in stripped.lower():
+            if not in_fence and re.match(r"<svg(?=[\s/>]|$)", stripped, re.I) and _svg_block_end(stripped, 0) is None:
                 in_svg = True
                 buf = [line]
                 continue
             out_lines.append(line)
         else:
             buf.append(line)
-            if "</svg>" in stripped.lower():
+            if "</svg" in stripped.lower() and _svg_block_end("\n".join(buf), 0) is not None:
                 in_svg = False
                 out_lines.append("")
                 out_lines.append("<div>")
@@ -1293,8 +1341,7 @@ def _protect_inline_svg_blocks(md_text: str) -> str:
                 buf = []
                 continue
     if in_svg and buf:
-        # 未闭合：原样还回，交给下一次渲染（流式下一轮或全量重渲）
-        out_lines.extend(buf)
+        out_lines.extend(("", "SVG 图表未完整接收。", ""))
     return "\n".join(out_lines)
 
 
@@ -3500,7 +3547,7 @@ def _render_markdown_to_html_worker(snapshot: dict) -> str:
 
     if not streaming:
         # 非流式分支（历史加载 / 流式结束调用方已切非流式）
-        safe_md = _sanitize_incomplete_markdown(raw_md)
+        safe_md = _protect_inline_svg_blocks(_sanitize_incomplete_markdown(raw_md))
         safe_md = _extract_formulas(safe_md)  # KaTeX 公式提取
         safe_md = _unwrap_code_blocks_with_context_links(safe_md)
         safe_md = _inject_context_links(safe_md)
@@ -3530,7 +3577,7 @@ def _render_markdown_to_html_worker(snapshot: dict) -> str:
         # 末尾正好是 reasoning 块的闭合标签，去掉它表示该块尚未完成
         streaming_md = streaming_md[: -len("</think>")].rstrip()
 
-    safe_md = _sanitize_incomplete_markdown(streaming_md)
+    safe_md = _protect_inline_svg_blocks(_sanitize_incomplete_markdown(streaming_md))
     safe_md = _extract_formulas(safe_md)  # KaTeX 公式提取
     safe_md = _unwrap_code_blocks_with_context_links(safe_md)
     safe_md = _inject_context_links(safe_md)

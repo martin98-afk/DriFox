@@ -1,10 +1,50 @@
 """在消息卡片中把已布局的图表序列化为可独立显示的 SVG。"""
 
-CHART_SVG_SCRIPT = r"""
+SVG_LABEL_SCRIPT = r"""
+// 由宿主用系统字体排版。只替换可见字形，保留原始 SVG 的布局、动画和导出图源。
+function _labelsForOutlining(svg) {
+    if (!svg || !svg.querySelector('text')) return null;
+    const copy = svg.cloneNode(true);
+    const labels = [...copy.querySelectorAll('text')];
+    labels.forEach((label, i) => { label.id = 'dfx-outline-label-' + i; });
+    copy.style.removeProperty('width');
+    copy.style.removeProperty('height');
+    copy.style.removeProperty('transform');
+    copy.removeAttribute('xmlns');
+    return new XMLSerializer().serializeToString(copy);
+}
+function _applyLabelOutlines(svg, data) {
+    if (!svg) return;
+    const xml = new TextDecoder().decode(Uint8Array.from(atob(data), c => c.charCodeAt(0)));
+    const outlined = new DOMParser().parseFromString(xml, 'image/svg+xml');
+    [...svg.querySelectorAll('text')].forEach((label, i) => {
+        const glyphs = outlined.getElementById('dfx-outline-label-' + i);
+        if (!glyphs || !glyphs.querySelector('path')) return;
+        const group = document.importNode(glyphs, true);
+        group.removeAttribute('id');
+        group.setAttribute('data-dfx-glyphs', '');
+        for (const key of ['class', 'transform', 'opacity', 'visibility', 'clip-path', 'mask', 'filter']) {
+            if (label.hasAttribute(key)) group.setAttribute(key, label.getAttribute(key));
+        }
+        for (const key of ['transform', 'transform-origin', 'animation', 'opacity', 'visibility']) {
+            if (label.style.getPropertyValue(key)) group.style.setProperty(key, label.style.getPropertyValue(key));
+        }
+        label.after(group);
+        label.setAttribute('data-dfx-outlined', '');
+    });
+}
+function _clearLabelOutlines(svg) {
+    svg.querySelectorAll('[data-dfx-glyphs]').forEach(g => g.remove());
+    svg.querySelectorAll('[data-dfx-outlined]').forEach(t => t.removeAttribute('data-dfx-outlined'));
+}
+"""
+
+CHART_SVG_SCRIPT = SVG_LABEL_SCRIPT + r"""
 // Servo 的 SVG 光栅器与 HTML 样式计算分开。先在该图范围内计算样式，
 // 再把具体值写回原图；源文件和主题切换仍使用作者的声明。
 let _svgScopeId = 0;
 function _resolveWidgetSvg(svg) {
+    _clearLabelOutlines(svg);
     const nodes = [svg, ...svg.querySelectorAll('*')];
     if (!svg._chartStyles) {
         svg._chartSource = svg.outerHTML;
@@ -58,6 +98,11 @@ function _resolveWidgetSvg(svg) {
         css.remove();
         host.removeAttribute('data-svg-scope');
         nodes.forEach(el => el.removeAttribute('data-svg-paint'));
+    }
+    const labels = _labelsForOutlining(svg);
+    if (labels) {
+        svg.setAttribute('data-label-request', String(_svgScopeId));
+        console.log('pywebview_action:outline_widget:' + _svgScopeId + ':' + _b64EncodeUtf8(labels));
     }
 }
 function _chartSvgClone(svg, convertLabels = true) {
@@ -225,6 +270,8 @@ function _chartSvgClone(svg, convertLabels = true) {
 function _standaloneChartSvg(svg) {
     const clone = svg._chartStyles && !svg.querySelector('foreignObject') ? svg.cloneNode(true) : _chartSvgClone(svg);
     // Servo 的 HTML 解析器可生成无命名空间的 xmlns 属性。XMLSerializer 会另外生成命名空间。
+    _clearLabelOutlines(clone);
+    clone.removeAttribute('data-label-request');
     clone.removeAttributeNS('http://www.w3.org/2000/xmlns/', 'xmlns');
     return new XMLSerializer().serializeToString(clone);
 }

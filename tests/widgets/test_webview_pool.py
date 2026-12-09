@@ -269,6 +269,7 @@ class _FakePooledViewerWithPreview(QWidget):
         self._context_lost = False
         self._page_dead = False
         self._renderer_pid = 0
+        self._view_id = 0
         self.skeleton_reload_count = 0
 
     def page(self):

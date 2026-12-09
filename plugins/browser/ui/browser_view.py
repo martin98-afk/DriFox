@@ -33,6 +33,10 @@ class BrowserView(WebView):
         self.customContextMenuRequested.connect(self._link_menu)
         self.urlChanged.connect(self._route_navigation)
         self.loadFinished.connect(self._explain_connection_error)
+        self.controlWheel.connect(self._zoom_by_wheel)
+        self.popupRequested.connect(self.openLinkRequested)
+    def _zoom_by_wheel(self, factor, _x, _y):
+        self.setZoomFactor(max(0.25, min(5.0, self.zoomFactor() * factor)))
 
     def _explain_connection_error(self, _ok):
         if self._remote is not True or self.title() != "Error loading page":

@@ -350,3 +350,91 @@ def test_welcome_glyph_repaints_in_theme_color(qtbot):
             colors = Counter(image.pixelColor(x, y).name() for x in range(40) for y in range(40))
             return colors[color] > 5
         qtbot.waitUntil(has_stroke, timeout=8000)
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_shared_chat_host_routes_frames_and_isolates_navigation(qtbot, qapp, tmp_path):
+    from PyQt5.QtWidgets import QWidget
+    from app.widgets.servo_view import chat_servo_owner
+
+    class ChatOwner(QWidget):
+        _shares_chat_servo = True
+
+    owner = ChatOwner()
+    qtbot.addWidget(owner)
+    owner.resize(560, 120)
+    viewers = [
+        ServoView(owner, transparent=True, chat_owner=chat_servo_owner(owner))
+        for _ in range(4)
+    ]
+    for index, viewer in enumerate(viewers):
+        viewer.setGeometry(index * 135, 0, 128, 100)
+        viewer.show()
+    owner.show()
+
+    for index, viewer in enumerate(viewers):
+        with qtbot.waitSignal(viewer.loadFinished, timeout=15000) as loaded:
+            viewer.setHtml(
+                f'<html><body style="margin:0;background:rgb({40 * index},23,41)">'
+                f'<span>shared view {index}</span></body></html>'
+            )
+        assert loaded.args == [True]
+
+    expected_pixels = [(40 * index, 23, 41) for index in range(4)]
+    qtbot.waitUntil(
+        lambda: all(
+            not viewer._image.isNull()
+            and viewer._image.pixelColor(10, 90).getRgb()[:3] == expected
+            for viewer, expected in zip(viewers, expected_pixels)
+        ),
+        timeout=8000,
+    )
+    process_ids = {viewer._process.processId() for viewer in viewers}
+    assert len(process_ids) == 1
+
+    viewers[1].runJavaScript("document.body.style.color = 'red'")
+    result = []
+    viewers[1].runJavaScript("getComputedStyle(document.body).color", result.append)
+    qtbot.waitUntil(lambda: bool(result))
+    assert result == ["rgb(255, 0, 0)"]
+    untouched = []
+    viewers[2].runJavaScript("getComputedStyle(document.body).color", untouched.append)
+    qtbot.waitUntil(lambda: bool(untouched))
+    assert untouched == ["rgb(0, 0, 0)"]
+
+    shared_process = viewers[0]._process
+    viewers[1].deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    remaining = []
+    viewers[2].runJavaScript("document.body.innerText", remaining.append)
+    qtbot.waitUntil(lambda: bool(remaining))
+    assert remaining == ["shared view 2"]
+    assert viewers[0]._process is viewers[2]._process is viewers[3]._process is shared_process
+    assert shared_process.state() == QProcess.Running
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_shared_host_restart_and_window_isolation(qtbot):
+    from PyQt5.QtWidgets import QWidget
+
+    owners = [QWidget(), QWidget()]
+    for owner in owners:
+        qtbot.addWidget(owner)
+    views = [ServoView(owner, transparent=True, chat_owner=owner) for owner in (owners[0], owners[0], owners[1])]
+    loaded = [[] for _ in views]
+    for index, view in enumerate(views):
+        view.loadFinished.connect(loaded[index].append)
+        view.setHtml(f"<title>卡片{index}</title>")
+    qtbot.waitUntil(lambda: all(events == [True] for events in loaded), timeout=15000)
+    shared = views[0]._process
+    assert shared is views[1]._process and shared.processId() != views[2]._process.processId()
+    pid = shared.processId()
+    shared.kill()
+    qtbot.waitUntil(lambda: loaded == [[True, False], [True, False], [True]])
+    views[0].setHtml("<title>重新加载</title>")
+    qtbot.waitUntil(lambda: loaded == [[True, False, True], [True, False, True], [True]], timeout=15000)
+    assert shared.processId() != pid
+    results = {}
+    for index, view in enumerate(views):
+        view.runJavaScript("document.title", lambda value, key=index: results.update({key: value}))
+    qtbot.waitUntil(lambda: len(results) == 3)
+    assert results == {0: "重新加载", 1: "卡片1", 2: "卡片2"}

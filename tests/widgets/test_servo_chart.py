@@ -417,3 +417,65 @@ B --> C[完成]
     assert {"提问", "检查", "内容有结构吗", "完成"} <= labels
     png = direct_png[0]
     assert png.width() > 100 and png.height() > png.width()
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+@pytest.mark.parametrize("v2", [False, True])
+def test_streaming_card_waits_for_inline_svg_and_paints_labels(qtbot, monkeypatch, v2):
+    from PyQt5.QtWidgets import QWidget
+    from app.widgets.message_card import MessageCard
+    from app.widgets.webview_pool import WebViewPool
+
+    class Chat(QWidget):
+        _shares_chat_servo = True
+
+    owner = Chat()
+    qtbot.addWidget(owner)
+    owner.resize(720, 600)
+    card = MessageCard("assistant", parent=owner)
+    card.resize(700, 580)
+    owner.show()
+    card.show()
+    card.ensure_rendered()
+    viewer = card.viewer
+    qtbot.waitUntil(lambda: viewer._is_js_ready, timeout=15000)
+    monkeypatch.setattr(viewer, "_render_v2", v2)
+    card.start_streaming_anim()
+    prefix = "已收到的正文。" * 40
+    card.append_text(prefix + "\n\n")
+    js = viewer._run_js_sync
+    content = "document.querySelector('#content-placeholder')"
+    qtbot.waitUntil(lambda: prefix in (js(content + ".innerText") or ""))
+    height = js(content + ".offsetHeight")
+    for chunk in ("<sv", 'g width="100%" viewBox="0 0 680 160">\n', '<style>.box{fill:#203040}</style>\n\n',
+                  '<rect class="box" width="680" height="160"/><text x="20" y="56" fill="#ee0033">图中文字</text>'):
+        card.append_text(chunk)
+        qtbot.wait(160)
+        assert js(content + ".innerText").strip() == prefix
+        assert js(content + ".querySelector('svg') === null")
+        assert abs(js(content + ".offsetHeight") - height) < 8
+    card.append_text("</svg>\n\n后文")
+    def painted():
+        rect = js(content + ".querySelector('svg')?.getBoundingClientRect()?.toJSON()")
+        if not rect or viewer._image.isNull():
+            return False
+        scale = viewer.devicePixelRatioF()
+        image = viewer._image
+        x, y = (round(rect[key] * scale) for key in ("x", "y"))
+        if y + 60 * scale >= image.height() or x + 140 * scale >= image.width():
+            return False
+        box = image.pixelColor(x + round(130 * scale), y + round(38 * scale))
+        if box.name() != "#203040":
+            return False
+        for col in range(x, x + round(130 * scale), 2):
+            for row in range(y, y + round(60 * scale), 2):
+                color = image.pixelColor(col, row)
+                if color.red() > 140 and color.green() < 80:
+                    return True
+        return False
+    qtbot.waitUntil(painted, timeout=10000)
+    card.finish_streaming()
+    qtbot.waitUntil(lambda: "后文" in js(content + ".innerText") and painted(), timeout=10000)
+    card.cleanup()
+    assert WebViewPool.get_instance().acquire(chat_owner=owner) is viewer
+    viewer.deleteLater()

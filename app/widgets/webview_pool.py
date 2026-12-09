@@ -168,15 +168,21 @@ class WebViewPool:
 
     # ── 借出 / 归还 ─────────────────────────────────────────────────
 
-    def acquire(self, light: bool = False):
+    def acquire(self, light: bool = False, *, chat_owner=None):
         """从池里取一个可复用的 viewer；没有则返回 None（调用方新建）。"""
         if not self.enabled:
             return None
         self._ensure_stats_timer()
         self._stats["acquire"] += 1
         bucket = self._idle.setdefault(bool(light), [])
-        while bucket:
-            viewer = bucket.pop(0)
+        process = getattr(chat_owner, "_chat_servo_process", None)
+        for viewer in list(bucket):
+            shared = getattr(viewer, "_view_id", 0)
+            if shared and getattr(viewer, "_process", None) is not process:
+                continue
+            if not shared and chat_owner is not None:
+                continue
+            bucket.remove(viewer)
             if not self._is_usable(viewer):
                 self._stats["evicted"] += 1
                 self._safe_delete(viewer)
@@ -200,11 +206,16 @@ class WebViewPool:
         self._stats["miss"] += 1
         return None
 
-    def release(self, viewer, light: bool = False) -> bool:
+    def release(self, viewer, light: bool = False, *, chat_owner=None) -> bool:
         """归还一个 viewer 到池。返回是否成功入池（失败则调用方负责销毁）。"""
         if viewer is None:
             return False
         if not self.enabled or not self._is_usable(viewer):
+            self._stats["rejected"] += 1
+            return False
+        process = getattr(chat_owner, "_chat_servo_process", None)
+        view_id = getattr(viewer, "_view_id", 0)
+        if view_id and chat_owner is not None and getattr(viewer, "_process", None) is not process:
             self._stats["rejected"] += 1
             return False
         bucket = self._idle.setdefault(bool(light), [])
@@ -414,6 +425,8 @@ class WebViewPool:
         if not self._is_alive(viewer):
             return False
         try:
+            if getattr(viewer, "_view_id", 0) and (not self._is_alive(viewer._process) or viewer._process.retiring):
+                return False
             if viewer.page() is None:
                 return False
             if getattr(viewer, "_context_lost", False):

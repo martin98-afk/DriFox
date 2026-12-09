@@ -28,6 +28,7 @@ from loguru import logger
 from PyQt5.QtCore import QBuffer, QIODevice, QUrl
 from PyQt5.QtWidgets import QDialog, QVBoxLayout
 
+from app.widgets.chart_svg import SVG_LABEL_SCRIPT
 from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
 from app.widgets.servo_view import ServoView
 
@@ -123,46 +124,12 @@ function _fitChartSvg(container, svg) {
     fit();
     window.addEventListener('resize', fit);
 }
-// 由宿主用系统字体排版。只替换可见字形，保留原始 SVG 的布局、动画和导出图源。
-function _labelsForOutlining() {
-    const svg = document.querySelector('.chart-body svg');
-    if (!svg || !svg.querySelector('text')) return null;
-    const copy = svg.cloneNode(true);
-    const labels = [...copy.querySelectorAll('text')];
-    labels.forEach((label, i) => { label.id = 'dfx-outline-label-' + i; });
-    copy.style.removeProperty('width');
-    copy.style.removeProperty('height');
-    copy.style.removeProperty('transform');
-    return new XMLSerializer().serializeToString(copy);
-}
-function _applyLabelOutlines(data) {
-    const svg = document.querySelector('.chart-body svg');
-    if (!svg) return;
-    const xml = new TextDecoder().decode(Uint8Array.from(atob(data), c => c.charCodeAt(0)));
-    const outlined = new DOMParser().parseFromString(xml, 'image/svg+xml');
-    [...svg.querySelectorAll('text')].forEach((label, i) => {
-        const glyphs = outlined.getElementById('dfx-outline-label-' + i);
-        if (!glyphs || !glyphs.querySelector('path')) return;
-        const group = document.importNode(glyphs, true);
-        group.removeAttribute('id');
-        group.setAttribute('data-dfx-glyphs', '');
-        for (const key of ['class', 'transform', 'opacity', 'visibility', 'clip-path', 'mask', 'filter']) {
-            if (label.hasAttribute(key)) group.setAttribute(key, label.getAttribute(key));
-        }
-        for (const key of ['transform', 'transform-origin', 'animation', 'opacity', 'visibility']) {
-            if (label.style.getPropertyValue(key)) group.style.setProperty(key, label.style.getPropertyValue(key));
-        }
-        label.after(group);
-        label.setAttribute('data-dfx-outlined', '');
-    });
-}
 function _svgForExport() {
     var svg = document.querySelector('.chart-body svg');
     if (!svg) return;
     var size = _chartSvgSize(svg), w = size[0], h = size[1];
     var exportSvg = svg.cloneNode(true);
-    exportSvg.querySelectorAll('[data-dfx-glyphs]').forEach(g => g.remove());
-    exportSvg.querySelectorAll('[data-dfx-outlined]').forEach(t => t.removeAttribute('data-dfx-outlined'));
+    _clearLabelOutlines(exportSvg);
     exportSvg.style.removeProperty('transform');
     exportSvg.style.removeProperty('transform-origin');
     exportSvg.style.removeProperty('max-width');
@@ -303,7 +270,7 @@ def build_chart_viewer_html(chart_type: str, payload_b64: str, is_dark: bool = T
         raise ValueError("图表数据超过 8MB 上限")
 
     bg = _CHART_BG_DARK if is_dark else _CHART_BG_LIGHT
-    js_common = _EXPORT_JS % {"max_b64": _MAX_PAYLOAD_B64, "bg": bg, "tip_color": "#333" if bg == _CHART_BG_LIGHT else "#aaa"}
+    js_common = SVG_LABEL_SCRIPT + _EXPORT_JS % {"max_b64": _MAX_PAYLOAD_B64, "bg": bg, "tip_color": "#333" if bg == _CHART_BG_LIGHT else "#aaa"}
 
     if chart_type == "echarts":
         echarts_tag = _echarts_script_tag()
@@ -565,13 +532,13 @@ class ChartViewerCard(BaseSettingsCard):
 
         def apply(outline):
             if outline and view.url() == document:
-                view.runJavaScript(f"_applyLabelOutlines({json.dumps(outline)})")
+                view.runJavaScript(f"_applyLabelOutlines(document.querySelector('.chart-body svg'),{json.dumps(outline)})")
 
         def outline_labels(svg):
             if svg and view.url() == document:
                 view.outlineSvg(svg, apply)
 
-        view.runJavaScript("_labelsForOutlining()", outline_labels)
+        view.runJavaScript("_labelsForOutlining(document.querySelector('.chart-body svg'))", outline_labels)
 
     def _on_control_wheel(self, factor, x, y):
         if not self._export_ready:

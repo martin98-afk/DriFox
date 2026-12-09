@@ -58,6 +58,7 @@ def _build_skeleton_html() -> str:
     page = _StubPage()
     captured = {}
     v = CodeWebViewer.__new__(CodeWebViewer)
+    v._frames_paused = False
     v._light_skeleton = True
     v._streaming = False
     v._v2_last = None

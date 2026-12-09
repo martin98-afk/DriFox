@@ -67,7 +67,7 @@ from qfluentwidgets import (
     TransparentToolButton,
 )
 from app.core.infra.telemetry import perf_jsonl
-from app.widgets.servo_view import ServoView
+from app.widgets.servo_view import ServoView, chat_servo_owner
 from app.widgets.message_png_export import CaptureStep
 from app.utils.design_tokens import (
     Animations,
@@ -170,6 +170,8 @@ from app.widgets.card_render_core import (
     _restore_fenced_code,
     _sanitize_incomplete_markdown,
     _skeleton_cache,
+    _svg_stream_prefix,
+    _protect_inline_svg_blocks,
     _tail_before_unclosed_block,
     _text_has_protocol_tag,
     _unwrap_code_blocks_with_context_links,
@@ -643,8 +645,10 @@ class ConsoleMonitorPage(QObject):
                         self.saveFileRequested.emit(code, lang)
                 except Exception:
                     pass
-            elif msg.startswith("pywebview_action:outline_mermaid:"):
-                token, _, data = msg.removeprefix("pywebview_action:outline_mermaid:").partition(":")
+            elif msg.startswith(("pywebview_action:outline_mermaid:", "pywebview_action:outline_widget:")):
+                _, action, payload = msg.split(":", 2)
+                token, _, data = payload.partition(":")
+                receiver = "_showMermaidOutline" if action == "outline_mermaid" else "_showWidgetOutline"
                 if not token.isascii() or not token.isdigit() or len(token) > 12 or len(data) > _MAX_CHART_PAYLOAD_B64:
                     return
                 try:
@@ -657,7 +661,7 @@ class ConsoleMonitorPage(QObject):
                 def outlined(result):
                     if result and not sip.isdeleted(self) and view.url() == url:
                         args = json.dumps([token, result]).decode("utf-8")
-                        view.runJavaScript(f"window._showMermaidOutline?.(...{args})")
+                        view.runJavaScript(f"window.{receiver}?.(...{args})")
 
                 view.outlineSvg(svg, outlined)
             elif msg.startswith("pywebview_action:export_mermaid:"):
@@ -1022,8 +1026,9 @@ class CodeWebViewer(ServoView):
     MAX_HEIGHT = _PHYSICAL_TEXTURE_LIMIT
     MAX_SURFACE_MPX = 12.0
 
-    def __init__(self, parent=None, light=False):
-        super().__init__(parent, transparent=True)
+    def __init__(self, parent=None, light=False, *, _shared_chat_owner=None):
+        owner = chat_servo_owner(parent) if _shared_chat_owner is None else _shared_chat_owner
+        super().__init__(parent, transparent=True, chat_owner=owner)
         self._full_card_height = False
         self._band_pending = None
         self._band_input = []
@@ -4860,6 +4865,7 @@ class CodeWebViewer(ServoView):
                     max-width: 100%;
                     height: auto;
                 }}
+                svg text[data-dfx-outlined] {{ display: none !important; }}
                 .mermaid-block.mermaid-outlined > svg {{ display: none; }}
                 .mermaid-preview {{ height: auto; vertical-align: middle; }}
                 .mermaid-block.mermaid-pending {{
@@ -8049,7 +8055,7 @@ class CodeWebViewer(ServoView):
                     // icon 目录与按钮底色同源（_CHART_IS_DARK），避免主题切换时
                     // prefix 缓存滞后致白底白 icon
                     document.documentElement.classList.toggle('chart-dark', !!isDark);
-                    document.querySelectorAll('.svg-widget-host > svg').forEach(_resolveWidgetSvg);
+                    document.querySelectorAll('.svg-widget-host > svg, svg[data-label-request]').forEach(_resolveWidgetSvg);
                 }};
                 window._applyChartTheme({str(not _is_light).lower()});
                 function _b64EncodeUtf8(str) {{
@@ -8064,6 +8070,10 @@ class CodeWebViewer(ServoView):
                     console.log('pywebview_action:save_chart_png:' + _b64EncodeUtf8('chart') + ':' + b64);
                 }}
                 {CHART_SVG_SCRIPT}
+                window._showWidgetOutline = function(token, data) {{
+                    const svg = document.querySelector('svg[data-label-request="' + token + '"]');
+                    if (svg) _applyLabelOutlines(svg, data);
+                }};
                 function _svgIntrinsicSize(svg) {{
                     // mermaid 输出 svg 带 width="100%"：parseFloat 会得 100 导致导出窄条，必须排除百分比、viewBox 优先
                     var vb = svg.viewBox && svg.viewBox.baseVal;
@@ -8200,7 +8210,13 @@ class CodeWebViewer(ServoView):
                         }}
                         if (svg.closest('.mermaid-block') || svg.closest('.echarts-container')) continue;
                         if (svg._widgetToolbar) continue;
-                        if (svg.clientWidth < 200 || svg.clientHeight < 100) continue;  // 装饰小图标
+                        if (svg.clientWidth < 200 || svg.clientHeight < 100) {{
+                            if (svg.querySelector('text')) {{
+                                svg._widgetToolbar = true;
+                                _resolveWidgetSvg(svg);
+                            }}
+                            continue;
+                        }}
                         svg._widgetToolbar = true;
                         var wrap = document.createElement('div');
                         wrap.className = 'svg-widget-host widget-toolbar-host';
@@ -8960,7 +8976,7 @@ class CodeWebViewer(ServoView):
             # 末尾正好是 reasoning 块的闭合标签，去掉它表示该块尚未完成
             streaming_md = streaming_md[: -len("</think>")].rstrip()
 
-        safe_md = _sanitize_incomplete_markdown(streaming_md)
+        safe_md = _protect_inline_svg_blocks(_sanitize_incomplete_markdown(streaming_md))
         safe_md = _extract_formulas(safe_md)  # KaTeX 公式提取
         safe_md = _unwrap_code_blocks_with_context_links(safe_md)
         safe_md = _inject_context_links(safe_md)
@@ -9625,6 +9641,14 @@ class CodeWebViewer(ServoView):
                 # 覆盖 DOM，避免"闪灭→再现"闪烁和重复工作。
                 return
 
+            # v1 的段落差量可能在 SVG 内部空行切开。图表统一走完整块渲染。
+            visible = _svg_stream_prefix(self._markdown_text)
+            if visible is not self._markdown_text or "<svg" in self._markdown_text.lower():
+                if visible != self._last_rendered_markdown:
+                    self._last_rendered_markdown = visible
+                    self._sequence_render(visible, self._tool_compact_mode)
+                return
+
             # [PERF-opt] 内容变化检测：markdown 未变化时跳过全量渲染
             # 避免定时器空转、回调无变化等场景下的冗余 innerHTML 替换
             if self._markdown_text == self._last_rendered_markdown:
@@ -10097,8 +10121,8 @@ class CodeWebViewer(ServoView):
         # 协议思考须经过标签解析，长文本也不能当作普通正文追加。
         if "<think>" in _text:
             return None
-        if self._tool_compact_mode and (
-            '```' in _text or '~~~' in _text or ('<' in _text and '<svg' in _text.lower())
+        if ("<" in _text and any(tag in _text.lower() for tag in ("<svg", "<style"))) or (
+            self._tool_compact_mode and ("```" in _text or "~~~" in _text)
         ):
             # 此块已经有结构边界；不能再把累计全文或 delta 当 textContent 送进揭示队列。
             # 后续批次仍按块 diff，普通代码继续使用正式的高亮/复制控件。
@@ -10357,6 +10381,12 @@ class CodeWebViewer(ServoView):
         if active is not None and self._v2_active_block_finalized(blocks, active, finalize_requested):
             # 已定型：-1 不被任何 idx 命中 → 全块按完成态渲染（含 markdown 正式化）
             active = -1
+        if active is not None and active >= 0 and blocks[active].get("type") == "text":
+            source = blocks[active].get("text") or ""
+            visible = _svg_stream_prefix(source)
+            if visible is not source:
+                blocks = list(blocks)
+                blocks[active] = {**blocks[active], "text": visible}
         live_index = self._v2_live_active(blocks, active)
         live_key_now = ""
         live_text = ""
@@ -11140,7 +11170,9 @@ class CodeWebViewer(ServoView):
             # （快照可能切在块中间，extra 检不出 open 标签 → 检测用全量 latest）：
             # 回补后会在下一次全量渲染被卡片/图表替换 → "文字闪现后消失"
             if (
-                _has_unclosed_registered_tag(latest)
+                _svg_stream_prefix(latest) is not latest
+                or "<svg" in extra.lower()
+                or _has_unclosed_registered_tag(latest)
                 or _has_unclosed_think(latest)
                 or _has_unclosed_chart_fence(latest)
             ):
@@ -11363,6 +11395,8 @@ class CodeWebViewer(ServoView):
         """
         try:
             md = self._markdown_text or ""
+            if "<svg" in md.lower():
+                return False
             new_html = ""
             tail_html = ""
             if md[self._stable_md_len :].strip():

@@ -196,7 +196,7 @@ from app.widgets.cards.floating.undo_delete_store import (
     UndoDeleteStore,
     UndoEntry,
 )
-from app.widgets.servo_view import ServoView
+from app.widgets.servo_view import ServoView, chat_servo_owner
 from app.widgets.message_card import (
     MessageCard,
     create_welcome_card,
@@ -1213,6 +1213,8 @@ class OpenAIChatToolWindow(ToolWindow):
     # 未就绪挂起的 _load_model_configs 由就绪回调经此信号回主线程补刷
     _providers_ready = pyqtSignal()
 
+    _shares_chat_servo = True
+
     def __init__(self, homepage, source_window=None):
         # 标记是否为复制/分支窗口，必须在 super().__init__() 之前设置：
         # 父类 __init__ 会触发 setup_ui，其中 _update_branch 需根据此标志
@@ -1580,7 +1582,11 @@ class OpenAIChatToolWindow(ToolWindow):
         # [MEM] 配额按本机 dpr 收缩：单卡合成表面成本 ∝ 宽×高×dpr²（实测
         # 9.2MB/百万物理像素），固定 12 页在 225% 缩放的 4K 屏上等于把内存
         # 预算放大 5 倍。dpr=1 的机器行为不变（见 effective_render_quota）。
-        self._max_rendered_cards: int = effective_render_quota(_MAX_RENDERED_CARDS, _primary_screen_dpr())
+        base_quota = _MAX_RENDERED_CARDS
+        if sys.platform == "darwin" and chat_servo_owner(self) is self:
+            # macOS 共享宿主的离屏实测覆盖 24 页，16 页留出图表与图片余量。
+            base_quota = 16
+        self._max_rendered_cards: int = effective_render_quota(base_quota, _primary_screen_dpr())
         self._render_tick: float = 0.0
         self._recycle_lru_call_count: int = 0  # 计数校准（每 20 次重算实际计数）
         # ★ B4 强回收层：已卸载 renderer 进程登记（LRU 淘汰用）

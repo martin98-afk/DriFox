@@ -199,7 +199,8 @@ def test_detach_viewer_is_hidden_before_pool_takes_ownership(qapp, monkeypatch):
     card = MagicMock(viewer=viewer, role="assistant", _streaming=False, _viewer_layout=layout)
     monkeypatch.setattr(message_card, "CodeWebViewer", QWidget)
 
-    def accept_return(widget, light):
+    def accept_return(widget, light, *, chat_owner):
+        assert chat_owner is None
         assert widget is viewer and widget.isHidden()
         assert widget.parentWidget() is container
         return True
