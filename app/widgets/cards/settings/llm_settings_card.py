@@ -716,51 +716,759 @@ class LLMSettingsCard(SystemCardFrame):
         self._sync_common_value("workspaces_dir", str(get_default_workspaces_dir("")))
 
     def _build_render_page(self):
-        """显示网页内核及 Qt 桌面图形配置。"""
+        """渲染与性能页：待生效提示 / 当前生效参数 / 后端与共享上下文"""
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
+        if getattr(self, "renderWebSection", None) is not None:
+            return
         render_layout = self._page_layouts["render"]
-        render_items = [self.cfg.render_share_gl_contexts]
+        render_layout.setContentsMargins(0, 4, 0, 4)
+        render_layout.setSpacing(0)
+
+        self._render_items = [self.cfg.render_share_gl_contexts]
         if sys.platform == "win32":
-            render_items.append(self.cfg.render_backend)
+            self._render_items.append(self.cfg.render_backend)
+        self._render_baseline = [item.value for item in self._render_items]
 
-        self.renderRestartCard = RenderRestartCard(
-            render_items=render_items,
+        self.renderWebSection = SettingsWebPage(
+            self._render_schema(),
+            values_provider=self._render_values,
+            writers=self._render_writers(),
+            actions=self._render_actions(),
             parent=self,
         )
-        render_layout.addWidget(self.renderRestartCard)
-
-        self.renderStatusCard = RenderStatusCard(
-            render_items=render_items,
-            parent=self,
-        )
-        render_layout.addWidget(self.renderStatusCard)
-
-        if sys.platform == "win32":
-            self.renderBackendCard = RenderBackendCard(
-                self.cfg.render_backend,
-                texts=["自动", "软件 (WARP)", "硬件 (D3D11)", "软件 OpenGL", "Vulkan", "D3D9"],
-                parent=self,
-            )
-            render_layout.addWidget(self.renderBackendCard)
-
-        self.renderShareGLCard = SwitchSettingCard(
-            AppIcon.LAYOUT,
-            "共享 Qt 图形上下文",
-            "允许桌面界面的 OpenGL 控件共享资源",
-            configItem=self.cfg.render_share_gl_contexts,
-            parent=self,
-        )
-        render_layout.addWidget(self.renderShareGLCard)
-
+        render_layout.addWidget(self.renderWebSection)
         render_layout.addStretch(1)
 
-    def _build_security_page(self):
-        """安全中心页：沙箱开关 / 文件与命令名单 / 网络黑名单 / 删除保护 / 备份"""
-        security_layout = self._page_layouts["security"]
-        from app.widgets.cards.settings.security_center_card import SecurityCenterCard
+        for item in self._render_items:
+            item.valueChanged.connect(self._refresh_render_pending)
 
-        self.securityCenterCard = SecurityCenterCard()
-        security_layout.addWidget(self.securityCenterCard)
+    def _render_pending_count(self) -> int:
+        return sum(
+            1
+            for item, base in zip(self._render_items, self._render_baseline)
+            if item.value != base
+        )
+
+    def _render_schema(self) -> dict:
+        win = sys.platform == "win32"
+        pending = self._render_pending_count()
+        rows = [
+            {
+                "type": "badge",
+                "key": "render_state",
+                "label": "待生效变更",
+                "text": f"{pending} 项待生效" if pending else "已是最新",
+                "tone": "warn" if pending else "ok",
+            },
+            {
+                "type": "button",
+                "action": "restart_app",
+                "title": "手动重启",
+                "desc": "本页所有变更需重启应用后生效",
+                "label": "立即重启",
+            },
+            {
+                "type": "status",
+                "key": "render_summary",
+                "text": "",
+            },
+            {
+                "type": "status",
+                "key": "render_detail",
+                "text": "",
+                "mono": True,
+            },
+            {
+                "type": "button",
+                "action": "copy_render",
+                "title": "完整参数",
+                "desc": "复制当前生效的渲染参数到剪贴板",
+                "label": "复制",
+            },
+            {
+                "type": "button",
+                "action": "reset_render",
+                "title": "恢复默认",
+                "desc": "把本页配置恢复为默认值，重启后生效",
+                "label": "恢复默认",
+            },
+        ]
+        if win:
+            rows.append(
+                {
+                    "type": "select",
+                    "key": "render_backend",
+                    "title": "Windows 图形后端",
+                    "desc": "桌面界面与网页内核使用的图形驱动，重启后生效",
+                    "options": [
+                        {"value": "auto", "label": "自动"},
+                        {"value": "hardware", "label": "硬件 (D3D11)"},
+                        {"value": "software", "label": "软件 (WARP)"},
+                        {"value": "software_gl", "label": "软件 OpenGL"},
+                        {"value": "vulkan", "label": "Vulkan"},
+                        {"value": "d3d9", "label": "D3D9"},
+                    ],
+                }
+            )
+        rows.append(
+            {
+                "type": "switch",
+                "key": "share_gl",
+                "title": "共享 Qt 图形上下文",
+                "desc": "允许桌面界面的 OpenGL 控件共享资源，重启后生效",
+            }
+        )
+        return {"sections": [{"title": "渲染与性能", "rows": rows}]}
+
+    def _render_values(self) -> dict:
+        from app.utils.render_env import describe_applied
+
+        try:
+            applied = describe_applied()
+        except Exception as e:  # noqa: BLE001 - 取不到就留空，不影响其它设置
+            logger.warning(f"[LLMSettingsCard] 读取渲染环境失败: {e}")
+            applied = {}
+        backend_text = {
+            "hardware": "硬件 D3D11",
+            "software": "软件 WARP",
+            "software_gl": "软件 GL",
+            "vulkan": "Vulkan",
+            "d3d9": "D3D9",
+            "custom": "外部覆盖",
+            "": "系统默认",
+        }.get(applied.get("backend", ""), applied.get("backend") or "系统默认")
+        detail_lines = ["默认网页内核：Servo"]
+        if applied.get("servo_graphics"):
+            detail_lines.append(f"DRIFOX_SERVO_GRAPHICS={applied['servo_graphics']}")
+        if applied.get("opengl"):
+            detail_lines.append(f"QT_OPENGL={applied['opengl']}")
+        if applied.get("angle"):
+            detail_lines.append(f"QT_ANGLE_PLATFORM={applied['angle']}")
+        return {
+            "render_summary": f"默认网页内核 Servo · Qt 桌面图形 {backend_text}",
+            "render_detail": "\n".join(detail_lines),
+            "render_backend": str(self.cfg.render_backend.value or "auto"),
+            "share_gl": bool(self.cfg.render_share_gl_contexts.value),
+        }
+
+    def _render_writers(self) -> dict:
+        return {
+            "render_backend": lambda v: self._write_appearance_option(self.cfg.render_backend, v),
+            "share_gl": lambda v: self._write_render_bool(
+                self.cfg.render_share_gl_contexts, v
+            ),
+        }
+
+    def _render_actions(self) -> dict:
+        return {
+            "restart_app": self._restart_app,
+            "copy_render": self._copy_render_detail,
+            "reset_render": self._reset_render_defaults,
+        }
+
+    def _write_render_bool(self, item, raw: str) -> None:
+        """布尔配置写入：OptionsSettingCard 那套字符串比较对 bool 不成立"""
+        value = str(raw).lower() == "true"
+        if bool(item.value) != value:
+            self.cfg.set(item, value, save=True)
+
+    def _refresh_render_pending(self, *_args) -> None:
+        """任一渲染配置变更 → 刷新待生效徽章"""
+        section = getattr(self, "renderWebSection", None)
+        if section is None:
+            return
+        pending = self._render_pending_count()
+        if pending:
+            section.set_badge("render_state", f"{pending} 项待生效", "warn")
+        else:
+            section.set_badge("render_state", "已是最新", "ok")
+
+    def _restart_app(self) -> None:
+        from app.utils.app_restart import restart_application
+
+        restart_application()
+
+    def _copy_render_detail(self) -> None:
+        from qfluentwidgets import InfoBar, InfoBarPosition
+        from PyQt5.QtWidgets import QApplication
+
+        QApplication.clipboard().setText(str(self._render_values().get("render_detail") or ""))
+        InfoBar.success(
+            title="已复制",
+            content="渲染参数已复制到剪贴板",
+            position=InfoBarPosition.BOTTOM,
+            duration=2500,
+            parent=self.window() or self,
+        )
+
+    def _reset_render_defaults(self) -> None:
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        for item in self._render_items:
+            self.cfg.set(item, item.defaultValue, save=True)
+        self._refresh_render_pending()
+        InfoBar.success(
+            title="已恢复默认",
+            content="重启后生效",
+            position=InfoBarPosition.BOTTOM,
+            duration=2500,
+            parent=self.window() or self,
+        )
+
+    def _build_security_page(self):
+        """安全中心页：状态概览 + 执行限制 + 审批规则 + 备份恢复（Servo 渲染）"""
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
+        if getattr(self, "securityWebSection", None) is not None:
+            return
+        security_layout = self._page_layouts["security"]
+        security_layout.setContentsMargins(0, 4, 0, 4)
+        security_layout.setSpacing(0)
+
+        self.securityWebSection = SettingsWebPage(
+            self._security_schema(),
+            values_provider=self._security_values,
+            writers=self._security_writers(),
+            actions=self._security_actions(),
+            parent=self,
+        )
+        security_layout.addWidget(self.securityWebSection)
         security_layout.addStretch(1)
+
+    # ── 安全中心 ──────────────────────────────────────────
+
+    @staticmethod
+    def _sandbox_cfg():
+        from app.tools.sandbox import SandboxConfig
+
+        return SandboxConfig.get_instance()
+
+    def _security_schema(self) -> dict:
+        cfg = self._sandbox_cfg()
+        win = sys.platform == "win32"
+
+        # 执行限制：权限模式 + 资源配额
+        exec_rows: list = []
+        if win:
+            exec_rows.append(
+                {
+                    "type": "select",
+                    "key": "windows_file_access",
+                    "title": "内置文件工具",
+                    "desc": "控制新建和编辑文件的范围；终端命令在「审批规则」里单独设置",
+                    "options": [
+                        {"value": "read-only", "label": "只读"},
+                        {"value": "write", "label": "仅工作区可写"},
+                        {"value": "off", "label": "当前用户权限"},
+                    ],
+                }
+            )
+        else:
+            modes = [
+                {"value": "read-only", "label": "只读"},
+                {"value": "write", "label": "可写"},
+            ]
+            if sys.platform == "darwin" or cfg.get("os_sandbox.level") == "write+net":
+                modes.append({"value": "write+net", "label": "可写禁网"})
+            modes.append({"value": "off", "label": "完全权限"})
+            exec_rows.append(
+                {
+                    "type": "segmented",
+                    "key": "os_level",
+                    "title": "文件访问权限",
+                    "desc": "作用于内置终端、后台命令和文件编辑；插件与外部 MCP 工具各有执行环境",
+                    "options": modes,
+                }
+            )
+        if win:
+            exec_rows.extend(
+                [
+                    {
+                        "type": "number",
+                        "key": "job_memory_mb",
+                        "title": "单进程内存上限",
+                        "desc": "0 = 不限；按单个进程计，不是进程树总和",
+                        "min": 0,
+                        "max": 65536,
+                        "step": 256,
+                        "unit": "MB",
+                    },
+                    {
+                        "type": "number",
+                        "key": "job_active_process",
+                        "title": "进程数上限",
+                        "desc": "0 = 不限",
+                        "min": 0,
+                        "max": 1024,
+                        "step": 8,
+                        "unit": "个",
+                    },
+                    {
+                        "type": "number",
+                        "key": "job_cpu_time_ms",
+                        "title": "进程树 CPU 时间上限",
+                        "desc": "0 = 不限",
+                        "min": 0,
+                        "max": 3600000,
+                        "step": 1000,
+                        "unit": "毫秒",
+                    },
+                ]
+            )
+
+        # 审批策略置顶：这几项是用户最常改的，不该埋在名单下面
+        approval_rows = [
+            {
+                "type": "select",
+                "key": "approval_mode",
+                "title": "处理方法",
+                "desc": "触发审批时由谁裁决",
+                "options": [
+                    {"value": "manual", "label": "人工审批"},
+                    {"value": "ai", "label": "AI 审批"},
+                ],
+            },
+            {
+                "type": "select",
+                "key": "approval_model",
+                "title": "审核模型",
+                "desc": "AI 审批与超时 AI 审核使用的模型",
+                "options": self._approval_model_options(),
+            },
+            {
+                "type": "select",
+                "key": "approval_action",
+                "title": "超时处理",
+                "desc": "超过等待时间后的默认动作",
+                "options": [
+                    {"value": "deny", "label": "拒绝"},
+                    {"value": "allow", "label": "放行"},
+                    {"value": "ai", "label": "交给 AI 审核"},
+                ],
+            },
+            {
+                "type": "number",
+                "key": "approval_timeout",
+                "title": "超时时间",
+                "desc": "等待审批的最长秒数",
+                "min": 5,
+                "max": 3600,
+                "step": 5,
+                "unit": "秒",
+            },
+        ]
+
+        check_rows = [
+            {
+                "type": "switch",
+                "key": "sandbox_enabled",
+                "title": "工具执行前检查",
+                "desc": "检查文件路径、命令、删除和网络请求；开启后下方规则才生效",
+            },
+            {
+                "type": "switch",
+                "key": "delete_protection",
+                "title": "删除保护",
+                "desc": "删除前检查目标路径与豁免名单",
+            },
+            {
+                "type": "switch",
+                "key": "network_enabled",
+                "title": "网络外传检测",
+                "desc": "联网命令带 URL 或上传参数时审批",
+            },
+            {
+                "type": "switch",
+                "key": "sys_tools_bypass",
+                "title": "系统级工具豁免",
+                "desc": "wsl / wmic / sc / reg 等命令绕过审批，含其删除类操作",
+            },
+        ]
+
+        list_rows = [
+            {
+                "type": "entries",
+                "key": "path_whitelist",
+                "title": "写入白名单",
+                "desc": "放行工作区之外的写入",
+                "placeholder": "如 D:\\other_proj 或 %USERPROFILE%\\docs",
+                "empty": "暂无白名单路径",
+            },
+            {
+                "type": "entries",
+                "key": "path_blacklist",
+                "title": "文件黑名单",
+                "desc": "这些路径的读写一律拦截",
+                "placeholder": "输入路径后回车添加",
+                "empty": "暂无黑名单路径",
+            },
+            {
+                "type": "entries",
+                "key": "allow_prefixes",
+                "title": "命令允许前缀",
+                "desc": "以这些前缀开头的命令直接放行",
+                "placeholder": "如 git status",
+                "empty": "暂无允许前缀",
+            },
+            {
+                "type": "entries",
+                "key": "confirm_prefixes",
+                "title": "命令确认前缀",
+                "desc": "以这些前缀开头的命令需要确认",
+                "placeholder": "如 rm -rf",
+                "empty": "暂无确认前缀",
+            },
+            {
+                "type": "entries",
+                "key": "blacklist_domains",
+                "title": "网络域名黑名单",
+                "desc": "命中这些域名的联网请求一律拦截",
+                "placeholder": "如 example.com",
+                "empty": "暂无黑名单域名",
+            },
+        ]
+
+        recovery_rows = [
+            {
+                "type": "switch",
+                "key": "trash_enabled",
+                "title": "删除前移入垃圾桶",
+                "desc": "运行删除命令前，将可识别的目标移入垃圾桶",
+            },
+            {
+                "type": "entries",
+                "key": "delete_exempt",
+                "title": "删除豁免路径",
+                "desc": "这些目录内的删除不再弹审批，也不进垃圾桶",
+                "placeholder": "如 tests/ 或 D:/other_proj/logs",
+                "empty": "暂无豁免路径",
+            },
+            {
+                "type": "button",
+                "action": "open_backup_dir",
+                "title": "原文件备份",
+                "desc": "每次改文件前自动留一份原文件",
+                "label": "打开目录",
+            },
+            {
+                "type": "number",
+                "key": "backup_limit_mb",
+                "title": "备份容量上限",
+                "desc": "0 = 不限，不自动清理",
+                "min": 0,
+                "max": 102400,
+                "step": 500,
+                "unit": "MB",
+            },
+            {
+                "type": "button",
+                "action": "clean_backups",
+                "title": "清理备份文件",
+                "desc": "按容量上限清理编辑类备份",
+                "label": "立即清理",
+            },
+            {
+                "type": "button",
+                "action": "open_snapshot_dir",
+                "title": "删除类备份（垃圾箱）",
+                "desc": "AI 删除文件前自动移入或快照到此目录",
+                "label": "打开目录",
+            },
+            {
+                "type": "button",
+                "action": "clear_snapshots",
+                "title": "清空快照",
+                "desc": "清空后不可找回，会二次确认",
+                "label": "清空快照",
+                "danger": True,
+            },
+        ]
+
+        enabled = bool(cfg.get("sandbox_enabled"))
+        return {
+            "sections": [
+                {
+                    "title": "",
+                    "rows": [
+                        {
+                            "type": "badge",
+                            "key": "sandbox_state",
+                            "label": "执行前检查",
+                            "text": "已开启" if enabled else "已关闭",
+                            "tone": "ok" if enabled else "off",
+                        }
+                    ],
+                },
+                {"title": "审批策略", "rows": approval_rows},
+                {"title": "检查项", "rows": check_rows},
+                {"title": "执行限制", "rows": exec_rows},
+                {
+                    "title": "名单规则",
+                    "rows": list_rows,
+                    "collapsed": True,
+                    "count": self._security_list_count(),
+                },
+                {"title": "备份与恢复", "rows": recovery_rows},
+            ]
+        }
+
+    def _security_list_count(self) -> int:
+        """名单类规则的总条目数（折叠标题右侧显示）"""
+        cfg = self._sandbox_cfg()
+        total = 0
+        for dotted in (
+            "path.whitelist",
+            "path.blacklist",
+            "command.allow_prefixes",
+            "command.confirm_prefixes",
+            "network.blacklist_domains",
+        ):
+            total += len(cfg.get(dotted) or [])
+        return total
+
+    def _approval_model_options(self) -> list:
+        """审核模型下拉：服务商 × 模型扁平化"""
+        try:
+            from app.widgets.cards.settings.security_center_card import SecurityCenterCard
+
+            tree = SecurityCenterCard._load_approval_model_tree()
+        except Exception as e:  # noqa: BLE001 - 拿不到就只留「跟随主模型」
+            logger.warning(f"[LLMSettingsCard] 审核模型列表读取失败: {e}")
+            tree = []
+        options = [{"value": "", "label": "跟随主模型"}]
+        for provider, models in tree:
+            for model, _is_default in models:
+                options.append(
+                    {"value": f"{provider}|{model}", "label": f"{provider} · {model}"}
+                )
+        return options
+
+    def _security_values(self) -> dict:
+        cfg = self._sandbox_cfg()
+
+        def entries(dotted: str) -> list:
+            return list(cfg.get(dotted) or [])
+
+        approval = cfg.get("approval") or {}
+        return {
+            "windows_file_access": str(cfg.get("windows_file_access") or "off"),
+            "os_level": str(cfg.get("os_sandbox.level") or "off")
+            if cfg.get("os_sandbox.enabled")
+            else "off",
+            "job_memory_mb": int(cfg.get("job_limits.memory_mb") or 0),
+            "job_active_process": int(cfg.get("job_limits.active_process") or 0),
+            "job_cpu_time_ms": int(cfg.get("job_limits.cpu_time_ms") or 0),
+            "sandbox_enabled": bool(cfg.get("sandbox_enabled")),
+            "path_whitelist": entries("path.whitelist"),
+            "path_blacklist": entries("path.blacklist"),
+            "allow_prefixes": entries("command.allow_prefixes"),
+            "confirm_prefixes": entries("command.confirm_prefixes"),
+            "delete_protection": bool(cfg.get("delete_protection")),
+            "network_enabled": bool(cfg.get("network.enabled")),
+            "blacklist_domains": entries("network.blacklist_domains"),
+            "sys_tools_bypass": bool(cfg.get("sys_tools_bypass")),
+            "approval_mode": str(approval.get("mode") or "manual"),
+            "approval_model": str(approval.get("ai_model") or ""),
+            "approval_timeout": int(approval.get("timeout_sec") or 60),
+            "approval_action": str(approval.get("timeout_action") or "deny"),
+            "trash_enabled": bool(cfg.get("delete.trash_enabled")),
+            "delete_exempt": entries("delete.exempt_paths"),
+            "backup_limit_mb": int(cfg.get("backup_limit_mb") or 0),
+        }
+
+    def _security_writers(self) -> dict:
+        cfg = self._sandbox_cfg()
+
+        def entry_writer(dotted: str):
+            def _write(raw: str) -> None:
+                try:
+                    values = json.loads(raw)
+                except ValueError:
+                    return
+                if not isinstance(values, list):
+                    return
+                cfg.set(dotted, [str(v) for v in values])
+                cfg.save()
+
+            return _write
+
+        def bool_writer(dotted: str, on_change=None):
+            def _write(raw: str) -> None:
+                value = str(raw).lower() == "true"
+                if bool(cfg.get(dotted)) != value:
+                    cfg.set(dotted, value)
+                    cfg.save()
+                if on_change is not None:
+                    on_change(value)
+
+            return _write
+
+        def int_writer(dotted: str):
+            def _write(raw: str) -> None:
+                try:
+                    value = int(float(raw))
+                except (TypeError, ValueError):
+                    return
+                if int(cfg.get(dotted) or 0) != value:
+                    cfg.set(dotted, value)
+                    cfg.save()
+
+            return _write
+
+        def approval_writer(field: str, cast=str):
+            def _write(raw: str) -> None:
+                payload = dict(cfg.get("approval") or {})
+                payload[field] = cast(raw)
+                cfg.set("approval", payload)
+                cfg.save()
+
+            return _write
+
+        def str_writer(dotted: str):
+            def _write(raw: str) -> None:
+                if str(cfg.get(dotted) or "") == str(raw):
+                    return
+                cfg.set(dotted, str(raw))
+                cfg.save()
+
+            return _write
+
+        return {
+            "windows_file_access": str_writer("windows_file_access"),
+            "os_level": self._write_os_level,
+            "job_memory_mb": int_writer("job_limits.memory_mb"),
+            "job_active_process": int_writer("job_limits.active_process"),
+            "job_cpu_time_ms": int_writer("job_limits.cpu_time_ms"),
+            "sandbox_enabled": bool_writer("sandbox_enabled", self._on_sandbox_switch),
+            "path_whitelist": entry_writer("path.whitelist"),
+            "path_blacklist": entry_writer("path.blacklist"),
+            "allow_prefixes": entry_writer("command.allow_prefixes"),
+            "confirm_prefixes": entry_writer("command.confirm_prefixes"),
+            "delete_protection": bool_writer("delete_protection"),
+            "network_enabled": bool_writer("network.enabled"),
+            "blacklist_domains": entry_writer("network.blacklist_domains"),
+            "sys_tools_bypass": bool_writer("sys_tools_bypass"),
+            "approval_mode": approval_writer("mode"),
+            "approval_model": approval_writer("ai_model"),
+            "approval_timeout": approval_writer("timeout_sec", int),
+            "approval_action": approval_writer("timeout_action"),
+            "trash_enabled": bool_writer("delete.trash_enabled"),
+            "delete_exempt": entry_writer("delete.exempt_paths"),
+            "backup_limit_mb": int_writer("backup_limit_mb"),
+        }
+
+    def _security_actions(self) -> dict:
+        return {
+            "open_backup_dir": self._open_backup_dir,
+            "clean_backups": self._clean_backups,
+            "open_snapshot_dir": self._open_snapshot_dir,
+            "clear_snapshots": self._clear_snapshots,
+        }
+
+    def _write_os_level(self, raw: str) -> None:
+        cfg = self._sandbox_cfg()
+        mode = str(raw)
+        if mode != "off":
+            cfg.set("os_sandbox.level", mode)
+        cfg.set("os_sandbox.enabled", mode != "off")
+        cfg.save()
+
+    def _on_sandbox_switch(self, enabled: bool) -> None:
+        """沙箱总开关：联动徽章，关闭时同步关掉依赖它的子项"""
+        section = getattr(self, "securityWebSection", None)
+        if section is not None:
+            section.set_badge(
+                "sandbox_state", "已开启" if enabled else "已关闭", "ok" if enabled else "off"
+            )
+        if enabled:
+            return
+        cfg = self._sandbox_cfg()
+        for dotted in ("network.enabled", "delete_protection"):
+            if cfg.get(dotted):
+                cfg.set(dotted, False)
+        cfg.save()
+
+    @staticmethod
+    def _open_in_explorer(path) -> None:
+        """在系统文件管理器中打开目录（三平台都要覆盖，缺分支会静默无反应）"""
+        import subprocess
+
+        path.mkdir(parents=True, exist_ok=True)
+        try:
+            if sys.platform == "win32":
+                subprocess.Popen(["explorer", str(path)])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(path)])
+            else:
+                subprocess.Popen(["xdg-open", str(path)])
+        except Exception as e:  # noqa: BLE001 - 打开失败不该崩设置页
+            logger.warning(f"[LLMSettingsCard] 打开目录失败: {path} ({e})")
+
+    def _open_backup_dir(self) -> None:
+        from app.utils.utils import get_app_data_dir
+
+        self._open_in_explorer(get_app_data_dir() / "backups" / "edits")
+
+    def _clean_backups(self) -> None:
+        """立即清理编辑类备份（不含删除快照）"""
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        from app.utils.utils import get_app_data_dir
+
+        limit = int(self._sandbox_cfg().get("backup_limit_mb") or 0)
+        if limit <= 0:
+            return
+        try:
+            from app.utils.file_operation_recorder import cleanup_backups_partitioned
+
+            result = cleanup_backups_partitioned(get_app_data_dir() / "backups", limit)
+            removed = len(result.get("file_backups_removed") or [])
+            InfoBar.success(
+                title="清理完成",
+                content=f"已清理 {removed} 个备份文件（删除快照不受影响）。",
+                duration=3000,
+                parent=self.window(),
+                position=InfoBarPosition.BOTTOM,
+            )
+        except Exception as e:  # noqa: BLE001 - 清理失败不该崩设置页
+            logger.warning(f"[LLMSettingsCard] 备份清理失败: {e}")
+
+    def _open_snapshot_dir(self) -> None:
+        from app.utils.utils import get_app_data_dir
+
+        self._open_in_explorer(get_app_data_dir() / "backups" / "deletes")
+
+    def _clear_snapshots(self) -> None:
+        """清空删除类备份：破坏性操作，二次确认后才删
+
+        不在这里 rglob 统计数量：2026-10-25 有过主线程遍历大目录把设置面板
+        冻死的先例，确认文案就不带具体条数了。
+        """
+        import shutil
+
+        from app.utils.utils import get_app_data_dir
+        from app.widgets.common_dialogs import ConfirmDialog
+
+        target = get_app_data_dir() / "backups" / "deletes"
+        if not target.exists():
+            return
+        try:
+            dialog = ConfirmDialog(
+                title="清空删除类备份",
+                content="将永久删除全部删除类备份，清空后无法找回。确认继续？",
+                parent=self.window(),
+            )
+            if not dialog.exec_():
+                return
+        except Exception as e:  # noqa: BLE001 - 对话框不可用时保守放弃
+            logger.warning(f"[LLMSettingsCard] 快照清空确认框不可用，已放弃: {e}")
+            return
+        try:
+            shutil.rmtree(target, ignore_errors=True)
+            logger.info("[LLMSettingsCard] 已清空删除类备份")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[LLMSettingsCard] 清空快照失败: {e}")
 
     def _build_appearance_page(self):
         """外观样式页：模式 / 主题 / 排版 / 动效 / 主题音乐，全部 Servo 渲染"""
@@ -1521,19 +2229,238 @@ class LLMSettingsCard(SystemCardFrame):
         self._wrap_list_card_accordion(card)
 
     def _build_lsp_page(self):
-        """LSP 页懒构造：LspListSettingCard 构造 + 首刷（首次进页才付）"""
-        from app.widgets.cards.settings.lsp_setting_card import LspListSettingCard
+        """LSP 语言服务器页：自动诊断开关 + 服务器列表（Servo 渲染）"""
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
 
+        if getattr(self, "lspWebSection", None) is not None:
+            return
         lsp_layout = self._page_layouts["lsp"]
-        self.lspListCard = LspListSettingCard(
-            icon=get_icon("lsp"),
-            title="LSP 语言服务器",
-            content="代码智能与诊断",
+        lsp_layout.setContentsMargins(0, 4, 0, 4)
+        lsp_layout.setSpacing(0)
+
+        self.lspWebSection = SettingsWebPage(
+            self._lsp_schema(),
+            values_provider=self._lsp_values,
+            writers={"lsp_auto_diag": self._write_lsp_auto_diag},
+            actions=self._lsp_actions(),
             parent=self,
         )
-        lsp_layout.addWidget(self.lspListCard)
+        lsp_layout.addWidget(self.lspWebSection)
         lsp_layout.addStretch(1)
-        self._register_list_card(self.lspListCard)
+
+    @staticmethod
+    def _lsp_manager():
+        try:
+            from app.core.lsp.lsp_manager import get_lsp_manager
+
+            return get_lsp_manager()
+        except Exception as e:  # noqa: BLE001 - LSP 子系统不可用不影响设置页
+            logger.debug(f"[LLMSettingsCard] LSP 管理器不可用: {e}")
+            return None
+
+    def _lsp_gate_key(self, client) -> str:
+        """门禁待确认态的 gate key（口径与 mcp_lsp_safety.server_key 一致）"""
+        try:
+            from app.core.tools.mcp_lsp_safety import (
+                config_hash,
+                is_pending_confirm_by_key,
+                is_session_denied,
+                server_key,
+            )
+
+            cfg = getattr(client, "config", None)
+            if cfg is None:
+                return ""
+            cmd = getattr(cfg, "command", None)
+            args = getattr(cfg, "args", None)
+            chash = config_hash(cmd, ([cmd] if cmd else []) + list(args or []))
+            key = server_key(
+                "lsp",
+                getattr(cfg, "plugin_name", "") or "",
+                getattr(cfg, "name", "") or "",
+                chash,
+            )
+            if is_session_denied(key):
+                return ""
+            return key if is_pending_confirm_by_key(key) else ""
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[LLMSettingsCard] LSP 门禁查询失败: {e}")
+            return ""
+
+    def _lsp_items(self) -> list:
+        mgr = self._lsp_manager()
+        clients = getattr(mgr, "_clients", None) if mgr is not None else None
+        if not clients:
+            return []
+        items = []
+        for name, client in clients.items():
+            cfg = getattr(client, "config", None)
+            exts = list(getattr(cfg, "extension_to_language", {}) or {})
+            installed = False
+            try:
+                installed = bool(client.is_command_available())
+            except Exception:  # noqa: BLE001
+                installed = False
+            running = bool(getattr(client, "is_running", False))
+            if running:
+                badge, tone = "运行中", "ok"
+            elif not installed:
+                badge, tone = "未安装", "warn"
+            else:
+                badge, tone = "未启动", "off"
+            actions = []
+            hint = "" if installed else str(getattr(cfg, "install_hint", "") or "")
+            if hint:
+                actions.append({"label": "安装", "action": f"lsp_install:{name}"})
+            gate = self._lsp_gate_key(client)
+            if gate and not running:
+                actions.append({"label": "放行", "action": f"lsp_allow:{gate}"})
+            items.append(
+                {
+                    "key": f"lsp:{name}",
+                    "label": name,
+                    "detail": ", ".join(exts),
+                    "badge": badge,
+                    "tone": tone,
+                    "actions": actions,
+                    "switch": False,
+                }
+            )
+        return items
+
+    def _lsp_schema(self) -> dict:
+        items = self._lsp_items()
+        rows = [
+            {
+                "type": "switch",
+                "key": "lsp_auto_diag",
+                "title": "自动诊断",
+                "desc": "打开文件后自动请求语言服务器做诊断",
+            }
+        ]
+        if items:
+            rows.append(
+                {
+                    "type": "list",
+                    "key": "lsp_servers",
+                    "title": "语言服务器",
+                    "items": items,
+                }
+            )
+        else:
+            rows.append(
+                {
+                    "type": "status",
+                    "key": "lsp_empty",
+                    "text": "暂无 LSP 服务器。安装带 LSP 能力的插件后会自动出现在这里。",
+                }
+            )
+        return {"sections": [{"title": "LSP 语言服务器", "rows": rows}]}
+
+    def _lsp_values(self) -> dict:
+        return {"lsp_auto_diag": bool(self.cfg.lsp_auto_diagnose.value)}
+
+    def _write_lsp_auto_diag(self, raw: str) -> None:
+        value = str(raw).lower() == "true"
+        if bool(self.cfg.lsp_auto_diagnose.value) != value:
+            self.cfg.set(self.cfg.lsp_auto_diagnose, value, save=True)
+
+    def _lsp_actions(self) -> dict:
+        return {
+            "lsp_refresh": self._lsp_refresh,
+            "*": self._lsp_action_dispatch,
+        }
+
+    def _lsp_refresh(self) -> None:
+        section = getattr(self, "lspWebSection", None)
+        if section is not None:
+            section.set_schema(self._lsp_schema())
+
+    def _lsp_action_dispatch(self, action: str) -> None:
+        """``lsp_install:名称`` / ``lsp_allow:gate_key`` 这类带参动作"""
+        if action.startswith("lsp_install:"):
+            self._lsp_install(action.split(":", 1)[1])
+        elif action.startswith("lsp_allow:"):
+            self._lsp_allow(action.split(":", 1)[1])
+
+    def _lsp_install(self, name: str) -> None:
+        """安装 LSP 服务器：复用原卡的 pip→uv 替换与确认框"""
+        from qfluentwidgets import Dialog, InfoBar, InfoBarPosition
+
+        from app.widgets.tab_manager_window import TabManagerWindow
+
+        mgr = self._lsp_manager()
+        client = (getattr(mgr, "_clients", {}) or {}).get(name)
+        hint = str(getattr(getattr(client, "config", None), "install_hint", "") or "")
+        bar_parent = TabManagerWindow.get_instance() or self.window()
+        if not hint:
+            InfoBar.warning(
+                title="安装命令不可用",
+                content=f"LSP 服务器「{name}」未提供安装命令。",
+                orient=Qt.Horizontal,
+                isClosable=True,
+                position=InfoBarPosition.TOP,
+                duration=5000,
+                parent=bar_parent,
+            )
+            return
+        import shutil
+
+        cmd = hint
+        if cmd.startswith("pip "):
+            pkg = cmd[4:]
+            if shutil.which("uv"):
+                cmd = f"uv pip {pkg}"
+            elif not shutil.which("pip"):
+                cmd = f'"{sys.executable}" -m pip {pkg}'
+        dialog = Dialog(
+            f"安装 LSP 服务器 — {name}",
+            f"即将在终端中执行以下安装命令：\n\n    {cmd}\n\n安装完成后请回到本页刷新。\n\n是否继续？",
+            self.window(),
+        )
+        dialog.yesButton.setText("确定")
+        dialog.cancelButton.setText("取消")
+        dialog.setContentCopyable(True)
+        if not dialog.exec_():
+            return
+        try:
+            from app.utils.terminal_launcher import launch_in_terminal
+
+            launch_in_terminal(cmd)
+        except Exception as e:  # noqa: BLE001 - 启动终端失败只提示
+            logger.warning(f"[LLMSettingsCard] 启动安装终端失败: {e}")
+            InfoBar.error(
+                title="无法启动终端",
+                content=str(e),
+                position=InfoBarPosition.BOTTOM,
+                duration=4000,
+                parent=bar_parent,
+            )
+
+    def _lsp_allow(self, gate_key: str) -> None:
+        """门禁放行：写白名单并尝试启动该服务器"""
+        try:
+            from app.core.tools.mcp_lsp_safety import confirm_by_key
+
+            confirm_by_key(gate_key, allow=True)
+            logger.info(f"[LLMSettingsCard] LSP 门禁放行: {gate_key}")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[LLMSettingsCard] LSP 门禁写入失败: {e}")
+            return
+        try:
+            import asyncio
+
+            mgr = self._lsp_manager()
+            loop = getattr(mgr, "_loop", None) if mgr is not None else None
+            if mgr is not None and loop is not None:
+                for client in (getattr(mgr, "_clients", {}) or {}).values():
+                    name = getattr(getattr(client, "config", None), "name", "") or ""
+                    if name and gate_key.endswith(f":{name}"):
+                        asyncio.run_coroutine_threadsafe(client.start(), loop)
+                        break
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[LLMSettingsCard] 放行后启动失败: {e}")
+        self._lsp_refresh()
 
     # 工具/智能体/上下文 三页同构：只差 components 维度与文案/图标
     _PLUGIN_COMPONENT_SPECS = {
@@ -1555,31 +2482,246 @@ class LLMSettingsCard(SystemCardFrame):
     }
 
     def _build_plugin_components_page(self, tab_id: str):
-        """工具/智能体/上下文页懒构造：PluginComponentsCard 构造（首刷由调用方补）"""
-        attr, components, title, content, icon = self._PLUGIN_COMPONENT_SPECS[tab_id]
-        if icon is None:
-            icon = get_icon("智能体" if tab_id == "agents" else "上下文")
+        """工具/智能体/上下文页：插件 → 组件 → 细项的树形列表（Servo 渲染）"""
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
+        attr, components, title, content, _icon = self._PLUGIN_COMPONENT_SPECS[tab_id]
+        section_attr = f"{tab_id}WebSection"
+        if getattr(self, section_attr, None) is not None:
+            return
         layout = self._page_layouts[tab_id]
-        card = PluginComponentsCard(
-            components=components,
-            title=title,
-            content=content,
-            icon=icon,
+        layout.setContentsMargins(0, 4, 0, 4)
+        layout.setSpacing(0)
+
+        section = SettingsWebPage(
+            self._components_schema(tab_id, components, title, content),
+            values_provider=lambda: self._components_values(tab_id, components),
+            writers={"*": lambda key, value: self._write_component_value(tab_id, components, key, value)},
+            actions={"*": lambda action: self._components_action(tab_id, components, action)},
             parent=self,
         )
-        setattr(self, attr, card)
-        layout.addWidget(card)
+        setattr(self, section_attr, section)
+        layout.addWidget(section)
         layout.addStretch(1)
-        self._register_list_card(card)
 
-    def _build_tools_page(self):
-        self._build_plugin_components_page("tools")
+    @staticmethod
+    def _plugin_manager():
+        from app.core.services.plugin_host_service import PluginHostService
 
-    def _build_agents_page(self):
-        self._build_plugin_components_page("agents")
+        return PluginHostService.get_instance().plugin_manager()
 
-    def _build_context_page(self):
-        self._build_plugin_components_page("context")
+    def _component_plugins(self, components: tuple) -> list:
+        """本页负责的插件清单：[(name, is_system, description, [component...])]"""
+        try:
+            pm = self._plugin_manager()
+            plugins = sorted(
+                pm.get_enabled_plugins(), key=lambda p: (not p.is_system, p.name.lower())
+            )
+        except Exception as e:  # noqa: BLE001 - 插件系统不可用不影响设置页
+            logger.warning(f"[LLMSettingsCard] 读取插件清单失败: {e}")
+            return []
+        entries = []
+        for plugin in plugins:
+            comps = [c for c, on in (plugin.components or {}).items() if on and c in components]
+            if not comps:
+                continue
+            entries.append(
+                (plugin.name, bool(plugin.is_system), plugin.description or "", sorted(comps))
+            )
+        return entries
+
+    def _components_schema(self, tab_id: str, components: tuple, title: str, content: str) -> dict:
+        items = []
+        for name, is_system, desc, comps in self._component_plugins(components):
+            children = []
+            for comp in comps:
+                children.append(
+                    {
+                        "key": f"comp:{name}:{comp}",
+                        "label": self._component_label(comp),
+                        "meta": self._component_tokens(name, comp),
+                        "switch": True,
+                        "lazy": True,
+                    }
+                )
+            items.append(
+                {
+                    "key": f"plugin:{name}",
+                    "label": name,
+                    "detail": desc,
+                    "badge": "系统" if is_system else "",
+                    "tone": "off",
+                    "switch": False,
+                    "children": children,
+                }
+            )
+        rows = []
+        if items:
+            rows.append({"type": "tree", "key": "plugins", "items": items})
+        else:
+            rows.append(
+                {
+                    "type": "status",
+                    "key": "empty",
+                    "text": f"暂无{title}。安装带该能力的插件后会自动出现在这里。",
+                }
+            )
+        return {"sections": [{"title": title, "desc": content, "rows": rows}]}
+
+    @staticmethod
+    def _component_label(component: str) -> str:
+        try:
+            from app.widgets.cards.settings.plugin_components_card import _component_display_name
+
+            return _component_display_name(component)
+        except Exception:  # noqa: BLE001
+            return component
+
+    @staticmethod
+    def _component_tokens(plugin: str, component: str) -> str:
+        try:
+            from app.widgets.cards.settings.plugin_components_card import estimate_component_tokens
+
+            tokens, _count = estimate_component_tokens(plugin, component)
+            return f"{tokens:,} tokens" if tokens else ""
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _components_values(self, tab_id: str, components: tuple) -> dict:
+        values: dict = {}
+        try:
+            pm = self._plugin_manager()
+        except Exception:  # noqa: BLE001
+            return values
+        for name, _is_system, _desc, comps in self._component_plugins(components):
+            for comp in comps:
+                try:
+                    values[f"comp:{name}:{comp}"] = bool(pm.is_component_enabled(name, comp))
+                except Exception:  # noqa: BLE001
+                    values[f"comp:{name}:{comp}"] = True
+        return values
+
+    def _component_items(self, plugin: str, component: str) -> list:
+        """某组件下的细项（含被停用的，从禁用集补回）"""
+        from app.plugins.component_items import ComponentItem, list_component_items
+
+        try:
+            items = list(list_component_items(plugin, component))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[LLMSettingsCard] 枚举细项失败 {plugin}:{component}: {e}")
+            return []
+        try:
+            disabled = self._plugin_manager().disabled_items(plugin, component)
+        except Exception:  # noqa: BLE001
+            disabled = []
+        if disabled:
+            have = {it.id for it in items}
+            for name in disabled:
+                if name not in have:
+                    items.append(ComponentItem(id=name))
+            items.sort(key=lambda it: it.id)
+        return items
+
+    def _component_item_children(self, plugin: str, component: str) -> list:
+        try:
+            pm = self._plugin_manager()
+        except Exception:  # noqa: BLE001
+            return []
+        children = []
+        for item in self._component_items(plugin, component):
+            key = f"item:{plugin}:{component}:{item.id}"
+            try:
+                enabled = bool(pm.is_item_enabled(plugin, component, item.id))
+            except Exception:  # noqa: BLE001
+                enabled = True
+            children.append(
+                {
+                    "key": key,
+                    "label": item.display_label,
+                    "detail": item.description,
+                    "switch": True,
+                }
+            )
+        return children
+
+    def _write_component_value(
+        self, tab_id: str, components: tuple, key: str, raw: str
+    ) -> None:
+        """树节点开关回写：comp:插件:组件 / item:插件:组件:细项"""
+        value = str(raw).lower() == "true"
+        try:
+            pm = self._plugin_manager()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[LLMSettingsCard] 插件管理器不可用: {e}")
+            return
+        if key.startswith("comp:"):
+            _, plugin, component = key.split(":", 2)
+            if bool(pm.is_component_enabled(plugin, component)) == value:
+                return
+            pm.set_component_enabled(plugin, component, value)
+        elif key.startswith("item:"):
+            _, plugin, component, item_id = key.split(":", 3)
+            if bool(pm.is_item_enabled(plugin, component, item_id)) == value:
+                return
+            if value and not pm.is_component_enabled(plugin, component):
+                # 组件整类关着时打开细项 → 连带开启组件，否则「开了没反应」
+                pm.set_component_enabled(plugin, component, True)
+                self._push_component_value(f"comp:{plugin}:{component}", True)
+            pm.set_item_enabled(plugin, component, item_id, value)
+        else:
+            return
+        self._defer_plugin_hot_reload(key, value)
+
+    def _push_component_value(self, key: str, value: bool) -> None:
+        section = self._current_components_section()
+        if section is not None:
+            section.push_value(key, value)
+
+    def _current_components_section(self):
+        for tab in ("tools", "agents", "context"):
+            section = getattr(self, f"{tab}WebSection", None)
+            if section is not None:
+                return section
+        return None
+
+    def _defer_plugin_hot_reload(self, key: str, value: bool) -> None:
+        """热重载挪到下一轮事件循环：同步做会卡住开关动画"""
+        from PyQt5.QtCore import QTimer
+
+        QTimer.singleShot(0, lambda: self._run_plugin_hot_reload(key, value))
+
+    def _run_plugin_hot_reload(self, key: str, value: bool) -> None:
+        try:
+            from app.core.services.plugin_host_service import PluginHostService
+
+            service = PluginHostService.get_instance()
+            if key.startswith("comp:"):
+                _, plugin, component = key.split(":", 2)
+                service.on_plugin_component_toggled(plugin, component, value)
+            elif key.startswith("item:"):
+                _, plugin, component, item_id = key.split(":", 3)
+                service.on_plugin_item_toggled(plugin, component, item_id, value)
+        except Exception as e:  # noqa: BLE001 - 热重载失败只记日志
+            logger.warning(f"[LLMSettingsCard] 插件热重载失败 {key}: {e}")
+
+    def _components_action(self, tab_id: str, components: tuple, action: str) -> None:
+        """``tree:comp:插件:组件`` → 懒加载该组件的细项"""
+        if not action.startswith("tree:"):
+            return
+        key = action[5:]
+        if not key.startswith("comp:"):
+            return
+        _, plugin, component = key.split(":", 2)
+        children = self._component_item_children(plugin, component)
+        section = getattr(self, f"{tab_id}WebSection", None)
+        if section is not None:
+            section.set_children(key, children)
+
+    def _refresh_components_page(self, tab_id: str) -> None:
+        _attr, components, title, content, _icon = self._PLUGIN_COMPONENT_SPECS[tab_id]
+        section = getattr(self, f"{tab_id}WebSection", None)
+        if section is not None:
+            section.set_schema(self._components_schema(tab_id, components, title, content))
 
     def _apply_list_accordion(self):
         """为列表形式配置卡片应用手风琴效果

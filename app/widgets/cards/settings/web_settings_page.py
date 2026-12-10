@@ -125,6 +125,38 @@ body {
 
 /* 层级只靠字重、字号、字距与留白，不加渐变与厚阴影 */
 .section + .section { margin-top: 20px; }
+/* 可折叠分组：名单这类长列表默认收起，标题带条数与箭头 */
+.section-toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 0 2px 10px;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+.section-toggle .section-title { margin: 0; padding: 0; flex: 1; }
+.section-count {
+    font-size: .82em;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+.section-chevron {
+    flex: 0 0 auto;
+    width: 7px;
+    height: 7px;
+    border: solid var(--text-muted);
+    border-width: 0 1.6px 1.6px 0;
+    transform: rotate(45deg);
+    transition: transform .18s cubic-bezier(.33, 1, .68, 1);
+    margin-bottom: 3px;
+}
+.section-toggle[aria-expanded="false"] .section-chevron { transform: rotate(-45deg); }
+.section-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 6px; }
 .section-title {
     font-size: .78em;
     font-weight: 700;
@@ -229,6 +261,9 @@ body {
 .action:active { transform: translateY(0) scale(.98); }
 .action:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .action[disabled] { opacity: .45; cursor: default; transform: none; }
+/* 危险动作（清空备份这类不可撤销的操作）单独上色 */
+.action.danger { border-color: rgba(255, 96, 96, .45); color: var(--danger, #ff7b7b); }
+.action.danger:hover { background: rgba(255, 96, 96, .12); border-color: rgba(255, 96, 96, .7); }
 .action.small { min-height: 28px; padding: 0 12px; font-size: .9em; }
 
 /* 下拉：不用原生 select（Servo 里弹的是系统菜单，无法样式化） */
@@ -288,6 +323,146 @@ body {
 /* 字体项用字体自己渲染，选之前就能看出字形 */
 .menu li.font-item { font-size: 1.05em; padding: 7px 10px; }
 
+/* 树形列表：插件 → 组件 → 细项，用缩进和字重分层，不套多层边框 */
+.tree { display: flex; flex-direction: column; gap: 2px; }
+.tree-node {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 6px;
+    transition: background .15s cubic-bezier(.33, 1, .68, 1);
+}
+.tree-node:hover { background: var(--hover); }
+.tree-node.has-children { cursor: pointer; }
+.tree-chevron {
+    flex: 0 0 auto;
+    width: 7px;
+    height: 7px;
+    border: solid var(--text-muted);
+    border-width: 0 1.6px 1.6px 0;
+    transform: rotate(-45deg);
+    transition: transform .16s cubic-bezier(.33, 1, .68, 1);
+}
+.tree-node[aria-expanded="true"] .tree-chevron { transform: rotate(45deg); }
+.tree-spacer { flex: 0 0 auto; width: 7px; }
+.tree-label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: .95em;
+}
+.tree-meta {
+    flex: 0 0 auto;
+    font-size: .8em;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+.tree-children {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-left: 16px;
+    padding-left: 10px;
+    border-left: 1px solid var(--border);
+}
+.tree-children[hidden] { display: none; }
+.tree-node.root .tree-label { font-weight: 600; }
+.tree-node.root { padding-top: 9px; padding-bottom: 9px; }
+
+/* 条目列表：白名单/黑名单这类「可增删的字符串集合」 */
+.entries { display: flex; flex-direction: column; gap: 4px; }
+.entry {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px 6px 10px;
+    border-radius: 6px;
+    background: var(--hover);
+}
+.entry-text {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: .9em;
+}
+.entry-del {
+    flex: 0 0 auto;
+    padding: 2px 8px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-muted);
+    font: inherit;
+    font-size: .84em;
+    cursor: pointer;
+    transition: color .15s, background .15s;
+}
+.entry-del:hover { color: var(--danger, #ff7b7b); background: var(--selected); }
+.entry-empty { padding: 4px 2px; font-size: .88em; color: var(--text-muted); }
+
+/* 数字输入 */
+.number { display: flex; align-items: center; gap: 6px; }
+.number input {
+    width: 96px;
+    height: 30px;
+    padding: 0 8px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: .92em;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+.number input:hover { border-color: var(--border-strong); }
+.number input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.number-unit { font-size: .88em; color: var(--text-secondary); }
+
+/* 状态徽章：一眼看出某项是开还是关 */
+.badge-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+}
+.badge-label { flex: 1; min-width: 0; font-size: .95em; }
+.badge {
+    flex: 0 0 auto;
+    padding: 3px 11px;
+    border-radius: 999px;
+    font-size: .82em;
+    font-weight: 600;
+    letter-spacing: .02em;
+}
+.badge-ok { background: rgba(95, 209, 140, .16); color: #5fd18c; }
+.badge-warn { background: rgba(245, 158, 11, .18); color: #f0a52a; }
+/* 关闭态必须中性灰：用主题色会在绿/蓝主题下被误读成「正常」 */
+.badge-off { background: rgba(128, 128, 128, .2); color: var(--text-secondary); }
+
+/* 只读状态行 */
+.status {
+    font-size: .86em;
+    line-height: 1.5;
+    color: var(--text-secondary);
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+.status.mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: .82em;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--hover);
+}
+
 /* 紧凑列表：播放列表这类「同质多条」不该一首一张卡片 */
 .list {
     border: 1px solid var(--border);
@@ -330,6 +505,17 @@ body {
     opacity: 0;
 }
 .list-item[data-playing="true"] .list-mark { opacity: 1; }
+.list-badge {
+    flex: 0 0 auto;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: .78em;
+    font-weight: 600;
+}
+.list-badge-ok { background: rgba(95, 209, 140, .16); color: #5fd18c; }
+.list-badge-warn { background: rgba(245, 158, 11, .18); color: #f0a52a; }
+.list-badge-off { background: rgba(128, 128, 128, .2); color: var(--text-secondary); }
+.list-actions { flex: 0 0 auto; display: flex; gap: 6px; }
 
 /* 刻度条：连续档位（字号）一眼看到全部可选值，点击直达 */
 .ticks {
@@ -899,6 +1085,144 @@ function makeRange(row, value, labelId) {
     return box;
 }
 
+function makeBadge(row) {
+    const wrap = el('div', 'badge-row');
+    wrap.dataset.row = row.key || '';
+    wrap.appendChild(el('span', 'badge-label', row.label || ''));
+    const badge = el('span', 'badge badge-' + (row.tone || 'off'), row.text || '');
+    badge.dataset.badge = row.key || '';
+    wrap.appendChild(badge);
+    return wrap;
+}
+
+function makeTreeNodes(items, depth) {
+    const frag = document.createDocumentFragment();
+    for (const item of items) {
+        const hasChildren = (item.children && item.children.length) || item.lazy;
+        const node = el('div', 'tree-node' + (hasChildren ? ' has-children' : '') + (depth === 0 ? ' root' : ''));
+        node.dataset.value = item.key;
+        if (hasChildren) node.setAttribute('aria-expanded', 'false');
+        node.appendChild(hasChildren ? el('span', 'tree-chevron') : el('span', 'tree-spacer'));
+        const label = el('span', 'tree-label', item.label || '');
+        label.title = item.detail || item.label || '';
+        node.appendChild(label);
+        if (item.badge) {
+            node.appendChild(el('span', 'list-badge list-badge-' + (item.tone || 'off'), item.badge));
+        }
+        if (item.meta) node.appendChild(el('span', 'tree-meta', item.meta));
+        if (item.switch !== false) {
+            node.appendChild(makeSwitch({ key: item.key }, !!state.values[item.key], ''));
+        }
+
+        const children = el('div', 'tree-children');
+        children.hidden = true;
+        if (item.children && item.children.length) {
+            children.appendChild(makeTreeNodes(item.children, depth + 1));
+        }
+        frag.appendChild(node);
+        frag.appendChild(children);
+
+        if (hasChildren) {
+            node.addEventListener('click', (e) => {
+                if (e.target.closest('.switch')) return;
+                const open = node.getAttribute('aria-expanded') === 'true';
+                node.setAttribute('aria-expanded', open ? 'false' : 'true');
+                children.hidden = open;
+                if (!open && item.lazy && !children.dataset.loaded) {
+                    children.dataset.loaded = '1';
+                    bridge && bridge.invoke('tree:' + item.key);
+                }
+                reportHeight();
+            });
+        }
+    }
+    return frag;
+}
+
+function makeTree(row) {
+    const box = el('div', 'tree');
+    box.dataset.key = row.key;
+    box.appendChild(makeTreeNodes(row.items || [], 0));
+    return box;
+}
+
+function makeEntries(row, labelId) {
+    const box = el('div', 'entries');
+    box.dataset.key = row.key;
+
+    const commit = (list) => {
+        state.values[row.key] = list;
+        bridge && bridge.setValue(row.key, JSON.stringify(list));
+        render();
+    };
+
+    const list = Array.isArray(state.values[row.key]) ? state.values[row.key].slice() : [];
+    if (!list.length) {
+        box.appendChild(el('div', 'entry-empty', row.empty || '暂无条目'));
+    }
+    list.forEach((value, index) => {
+        const line = el('div', 'entry');
+        const text = el('span', 'entry-text', value);
+        text.title = value;
+        line.appendChild(text);
+        const del = el('button', 'entry-del', '删除');
+        del.type = 'button';
+        del.setAttribute('aria-label', '删除 ' + value);
+        del.addEventListener('click', () => {
+            const next = list.slice();
+            next.splice(index, 1);
+            commit(next);
+        });
+        line.appendChild(del);
+        box.appendChild(line);
+    });
+
+    const field = el('div', 'field');
+    const input = el('input', 'input');
+    input.type = 'text';
+    input.spellcheck = false;
+    input.placeholder = row.placeholder || '输入后回车添加';
+    input.setAttribute('aria-labelledby', labelId);
+    const add = () => {
+        const value = input.value.trim();
+        if (!value || list.includes(value)) return;
+        const next = list.slice();
+        next.push(value);
+        commit(next);
+    };
+    input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); add(); }
+    });
+    const btn = el('button', 'action small', '添加');
+    btn.type = 'button';
+    btn.addEventListener('click', add);
+    field.appendChild(input);
+    field.appendChild(btn);
+    box.appendChild(field);
+    return box;
+}
+
+function makeNumber(row, value, labelId) {
+    const box = el('div', 'number');
+    const input = el('input');
+    input.type = 'number';
+    input.dataset.key = row.key;
+    input.min = row.min != null ? row.min : 0;
+    input.max = row.max != null ? row.max : 999999;
+    input.step = row.step || 1;
+    input.value = value != null ? value : (row.min || 0);
+    input.setAttribute('aria-labelledby', labelId);
+    const commit = () => {
+        state.values[row.key] = input.value;
+        bridge && bridge.setValue(row.key, String(input.value));
+    };
+    input.addEventListener('change', commit);
+    input.addEventListener('blur', commit);
+    box.appendChild(input);
+    if (row.unit) box.appendChild(el('span', 'number-unit', row.unit));
+    return box;
+}
+
 function makeList(row, labelId) {
     const box = el('div', 'list');
     box.dataset.key = row.key;
@@ -911,9 +1235,25 @@ function makeList(row, labelId) {
         line.appendChild(el('span', 'list-mark'));
         line.appendChild(el('span', 'list-index', String(index + 1).padStart(2, '0')));
         const name = el('span', 'list-name', item.label || '');
-        name.title = item.label || '';
+        name.title = item.detail || item.label || '';
         line.appendChild(name);
-        line.appendChild(makeSwitch({ key: item.key }, checked, labelId));
+        if (item.badge) {
+            line.appendChild(
+                el('span', 'list-badge list-badge-' + (item.tone || 'off'), item.badge)
+            );
+        }
+        if (item.actions && item.actions.length) {
+            const group = el('div', 'list-actions');
+            for (const act of item.actions) {
+                const btn = el('button', act.danger ? 'action small danger' : 'action small', act.label);
+                btn.type = 'button';
+                btn.addEventListener('click', () => bridge && bridge.invoke(act.action));
+                group.appendChild(btn);
+            }
+            line.appendChild(group);
+        } else if (item.switch !== false) {
+            line.appendChild(makeSwitch({ key: item.key }, checked, labelId));
+        }
         items.push(line);
         box.appendChild(line);
     }
@@ -955,7 +1295,7 @@ function makeTicks(row, value, labelId) {
 }
 
 function makeAction(row) {
-    const btn = el('button', 'action', row.label || '执行');
+    const btn = el('button', row.danger ? 'action danger' : 'action', row.label || '执行');
     btn.type = 'button';
     btn.addEventListener('click', () => {
         btn.disabled = true;
@@ -1006,6 +1346,45 @@ function makeRow(row) {
         wrap.appendChild(head);
         if (row.desc) wrap.appendChild(el('div', 'row-desc', row.desc));
         wrap.appendChild(makeSwatchGroup(row, titleId));
+        return wrap;
+    }
+
+    if (row.type === 'tree') {
+        const wrap = el('div', 'row stacked plain');
+        if (row.title) {
+            const head = el('div', 'row-head');
+            const text = el('div', 'row-text');
+            text.appendChild(title);
+            head.appendChild(text);
+            wrap.appendChild(head);
+        }
+        if (row.desc) wrap.appendChild(el('div', 'row-desc', row.desc));
+        wrap.appendChild(makeTree(row));
+        return wrap;
+    }
+
+    if (row.type === 'entries') {
+        const wrap = el('div', 'row stacked');
+        const head = el('div', 'row-head');
+        const text = el('div', 'row-text');
+        text.appendChild(title);
+        head.appendChild(text);
+        wrap.appendChild(head);
+        if (row.desc) wrap.appendChild(el('div', 'row-desc', row.desc));
+        wrap.appendChild(makeEntries(row, titleId));
+        return wrap;
+    }
+
+    if (row.type === 'badge') {
+        return makeBadge(row);
+    }
+
+    if (row.type === 'status') {
+        const wrap = el('div', 'row stacked plain');
+        const node = el('div', row.mono ? 'status mono' : 'status', state.values[row.key] || row.text || '');
+        node.dataset.status = row.key || '';
+        wrap.appendChild(node);
+        wrap.dataset.row = row.key || '';
         return wrap;
     }
 
@@ -1062,6 +1441,7 @@ function makeRow(row) {
     else if (row.type === 'select') ctrl.appendChild(makeSelect(row, state.values[row.key], titleId));
     else if (row.type === 'button') ctrl.appendChild(makeAction(row));
     else if (row.type === 'range') ctrl.appendChild(makeRange(row, state.values[row.key], titleId));
+    else if (row.type === 'number') ctrl.appendChild(makeNumber(row, state.values[row.key], titleId));
     else if (row.type === 'segmented') ctrl.appendChild(makeSegmented(row, titleId));
     wrap.appendChild(ctrl);
     return wrap;
@@ -1073,8 +1453,32 @@ function render() {
     rowSeq = 0;
     for (const section of state.sections) {
         const sec = el('section', 'section');
-        if (section.title) sec.appendChild(el('h2', 'section-title', section.title));
-        for (const row of section.rows) sec.appendChild(makeRow(row));
+        const body = el('div', 'section-body');
+        for (const row of section.rows) body.appendChild(makeRow(row));
+
+        if (section.collapsed) {
+            // 长名单默认收起：标题就是开关，右侧带条数
+            const toggle = el('button', 'section-toggle');
+            toggle.type = 'button';
+            const expanded = section.expanded === true;
+            toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+            toggle.appendChild(el('h2', 'section-title', section.title || ''));
+            if (section.count != null) {
+                toggle.appendChild(el('span', 'section-count', String(section.count)));
+            }
+            toggle.appendChild(el('span', 'section-chevron'));
+            body.hidden = !expanded;
+            toggle.addEventListener('click', () => {
+                const open = toggle.getAttribute('aria-expanded') === 'true';
+                toggle.setAttribute('aria-expanded', open ? 'false' : 'true');
+                body.hidden = open;
+                reportHeight();
+            });
+            sec.appendChild(toggle);
+        } else if (section.title) {
+            sec.appendChild(el('h2', 'section-title', section.title));
+        }
+        sec.appendChild(body);
         root.appendChild(sec);
     }
     reportHeight();
@@ -1112,6 +1516,29 @@ window.__applyTheme = function (css) {
     reportHeight();
 };
 // 行说明文字：播放中等瞬时状态
+// 树形列表：懒加载的子节点回填
+window.__setChildren = function (key, children) {
+    const node = document.querySelector('.tree-node[data-value="' + key + '"]');
+    if (!node) return;
+    const box = node.nextElementSibling;
+    if (!box || !box.classList.contains('tree-children')) return;
+    box.textContent = '';
+    box.appendChild(makeTreeNodes(children || [], 1));
+    box.dataset.loaded = '1';
+    reportHeight();
+};
+// 状态文本：环境参数这类只读内容刷新
+window.__setStatus = function (key, text) {
+    const node = document.querySelector('[data-status="' + key + '"]');
+    if (node) node.textContent = text;
+};
+// 状态徽章：开关联动时改文案与色调
+window.__setBadge = function (key, text, tone) {
+    const badge = document.querySelector('[data-badge="' + key + '"]');
+    if (!badge) return;
+    badge.textContent = text;
+    badge.className = 'badge badge-' + (tone || 'off');
+};
 // 播放列表：切换「正在播放」高亮（不写配置）
 window.__setListPlaying = function (listKey, index) {
     const list = document.querySelector('[data-key="' + listKey + '"]');
@@ -1164,6 +1591,8 @@ window.__setValue = function (key, value) {
         for (const it of node.querySelectorAll('.swatch')) {
             it.setAttribute('aria-checked', it.dataset.value === value ? 'true' : 'false');
         }
+    } else if (node.tagName === 'INPUT' && node.type === 'number') {
+        node.value = value;
     } else if (node.tagName === 'INPUT' && node.type === 'range') {
         node.value = value;
         node.dispatchEvent(new Event('input'));
@@ -1338,9 +1767,17 @@ class SettingsWebPage(QWidget):
         return {"sections": self._schema.get("sections", []), "values": self._values_provider()}
 
     def apply_value(self, key: str, value: str) -> None:
+        """写入配置；``"*"`` 是通配入口，用于 ``前缀:参数`` 这类动态键"""
         writer = self._writers.get(key)
         if writer is None:
-            logger.warning(f"[WebSettings] 未注册的配置键: {key}")
+            writer = self._writers.get("*")
+            if writer is None:
+                logger.warning(f"[WebSettings] 未注册的配置键: {key}")
+                return
+            try:
+                writer(key, value)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[WebSettings] 写入 {key} 失败: {e}")
             return
         try:
             writer(value)
@@ -1348,9 +1785,17 @@ class SettingsWebPage(QWidget):
             logger.warning(f"[WebSettings] 写入 {key} 失败: {e}")
 
     def run_action(self, action: str) -> None:
+        """执行动作；``"*"`` 是通配入口，用于 ``prefix:参数`` 这类动态动作名"""
         handler = self._actions.get(action)
         if handler is None:
-            logger.warning(f"[WebSettings] 未注册的动作: {action}")
+            handler = self._actions.get("*")
+            if handler is None:
+                logger.warning(f"[WebSettings] 未注册的动作: {action}")
+                return
+            try:
+                handler(action)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[WebSettings] 动作 {action} 失败: {e}")
             return
         try:
             handler()
@@ -1424,6 +1869,26 @@ class SettingsWebPage(QWidget):
         """
         self._view.runJavaScript(
             f"window.__setValue && window.__setValue({json.dumps(key)}, {json.dumps(value)})"
+        )
+
+    def set_children(self, key: str, children: list) -> None:
+        """回填树节点的懒加载子项"""
+        self._view.runJavaScript(
+            "window.__setChildren && window.__setChildren("
+            f"{json.dumps(key)}, {json.dumps(children, ensure_ascii=False)})"
+        )
+
+    def set_status(self, key: str, text: str) -> None:
+        """更新只读状态文本"""
+        self._view.runJavaScript(
+            f"window.__setStatus && window.__setStatus({json.dumps(key)}, {json.dumps(text)})"
+        )
+
+    def set_badge(self, key: str, text: str, tone: str = "off") -> None:
+        """更新状态徽章（开关联动时用）"""
+        self._view.runJavaScript(
+            "window.__setBadge && window.__setBadge("
+            f"{json.dumps(key)}, {json.dumps(text)}, {json.dumps(tone)})"
         )
 
     def set_list_playing(self, list_key: str, index: int) -> None:
