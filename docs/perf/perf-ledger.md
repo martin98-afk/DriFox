@@ -1005,3 +1005,7 @@ macOS Cocoa、2× 缩放。运行 `.venv/bin/python -m tools.bench_servo_desktop
 共享 Servo 宿主仍按 View 保持独立的 `SoftwareRenderingContext`，避免 Servo 0.8 中调整一个 context 会改变同一 Painter 下所有页面的 viewport。页面进入暂停态时，宿主把该 View 的 context 缩到 1 × 1，释放暂停页的 swap-chain backing store。恢复顺序由 Python 侧先发送实际尺寸，再解除暂停，页面仍沿用原有 DOM 和导航状态。
 
 本地聊天宿主不启用 WebGL2/WebGPU 偏好，远程网页宿主继续启用这两项能力。Cargo feature 仍保留，因为当前二进制同时覆盖本地聊天和远程网页两种运行模式。完整 RSS、Windows Private Bytes 和 surface 缩放前后的对照需要在 Windows 原生环境复测，当前代码检查与 Servo 共享宿主回归已通过。
+
+### 2026-12-10 · Servo Qt RGBA 帧缓存
+
+消息卡片完整帧原先把 Servo 提供的 RGBA8888 premultiplied 图像转换成 ARGB32 premultiplied 后缓存。Qt 可直接绘制 RGBA 格式，因此改为复制到 Qt 自有的同格式图像，保留共享帧回执前必须复制的所有权边界，省去通道重排且缓存尺寸、alpha 与画面采样不变。当前 Windows Qt offscreen 环境的 28 次局部微基准（丢弃前三次预热）中，1600 × 900 的复制 P50 为 0.606 ms，原格式转换为 0.716 ms；3840 × 2160 分别为 3.320 ms 和 3.806 ms。该数据只计 QImage 缓存，不包含 Servo 渲染、GPU 读回、共享内存、宿主进程间消息或 QWidget 绘制。

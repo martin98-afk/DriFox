@@ -858,7 +858,9 @@ class ServoView(QWidget):
         image = QImage(memoryview(pixels)[first * stride:end * stride], width, end - first, stride,
                        QImage.Format_RGBA8888_Premultiplied)
         if first == 0 and end == height:
-            self._image = image.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+            # 共享映射会在 presented 回执后立即被宿主覆写。复制进 Qt 自有图像时
+            # 保持 Servo 的 RGBA 格式，避免再做一次整帧通道重排。
+            self._image = image.copy()
             self._image.setDevicePixelRatio(ratio)
             self.update()
         else:
