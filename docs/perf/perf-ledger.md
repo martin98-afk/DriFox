@@ -955,6 +955,8 @@ macOS arm64 上用锁文件构建 Servo 0.8 release 宿主。Qt 使用 offscreen
 
 Servo 折叠分组后可能经普通内容高度通道迟到地回报折叠前的 `scrollHeight`，覆盖分组开合专用信号提交的短高度，使卡片底部留下大片空白。Qt 在完成态保留分组开合提交的高度，直到下一次明确开合或宽度重排。明显大于该高度（大于 4 倍且多出至少 32 px）的迟到测量会被忽略，流式期间仍允许真实内容增长。回归在 `tests/widgets/test_compact_height_commit_path.py::TestGroupHeightAuthority`，与流式高度噪声测试共 44 项通过。macOS UI 回归在窗口初始化时因缺失 `toggle_workbench_fullscreen` 方法而未进入用例，Windows 真窗复测待执行。
 
+完成态插件分组在 DOM 搬移、隐藏过程块后统一等待两帧再提交权威高度。此前只有经过折叠动画的分组会走双帧复测，直接应用最终布局的聚焦总结模式可能只触发普通高度观察，读到 Servo 尚未更新的旧 `scrollHeight`。实现位于 `app/widgets/render/group_dom.py` 的 `_applyMessageGroups`。
+
 | 设备缩放 | 1 张 | 4 张 | 8 张 | 8 张隐藏并暂停帧回读 |
 | --- | ---: | ---: | ---: | ---: |
 | 1× | 71 MiB | 304 MiB | 618 MiB | 625 MiB |

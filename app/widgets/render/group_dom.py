@@ -255,5 +255,11 @@ window._applyMessageGroups = function(groups, streaming, layoutKey) {
     root.querySelectorAll('.dfx-group-body[data-live]').forEach(function(panel) {
         if (panel._followTail && panel.clientHeight) _followGroupTail(panel);
     });
+    // 完成态的插件分组会在这里直接隐藏过程块，不一定经过折叠动画。
+    // 普通 ResizeObserver 可能先读到 Servo 缓存的旧 scrollHeight，因而在
+    // DOM 已收缩后仍让 Qt 卡片保留原高度。等两帧布局后提交最终分组高度。
+    if (streaming === false && groups.length && typeof reportGroupHeightAfterLayout === 'function') {
+        reportGroupHeightAfterLayout();
+    }
 };
 """
