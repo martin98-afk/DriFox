@@ -7128,7 +7128,10 @@ class CodeWebViewer(ServoView):
                     // 返回视口高度而非内容高度，导致卡片无法完全展开。
                     const _b = document.body;
                     if (!_b) return;
-                    const h = _b.scrollHeight;
+                    const h = performance.now() < (window._groupFinalHeightUntil || 0) &&
+                        document.querySelector('.dfx-group-body[data-group-hidden]')
+                        ? Math.max(_b.offsetHeight, _b.clientHeight)
+                        : _b.scrollHeight;
                     // 🐛 滚动判据修复：body 才是真正的滚动容器
                     // （CSS body{{overflow-y:scroll; max-height}}），而 Qt 侧的
                     // page().scrollPosition() 是文档级、恒为 0，无法用于边界判定。

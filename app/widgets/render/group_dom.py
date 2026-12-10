@@ -80,6 +80,10 @@ function reportGroupHeightAfterLayout() {
                 void body.offsetHeight;
                 void document.documentElement.offsetHeight;
             }
+            // Keep the layout-derived value authoritative for a short settling
+            // window. A follow-up ResizeObserver callback can otherwise read
+            // Servo's stale scrollHeight and expand the Qt card again.
+            window._groupFinalHeightUntil = performance.now() + 500;
             reportHeight(true);
         });
     });
