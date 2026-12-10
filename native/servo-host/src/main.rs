@@ -707,6 +707,12 @@ impl HostView {
             | Command::CloseView => {}
             Command::PauseFrames { paused } => {
                 self.frames_paused = paused;
+                if paused {
+                    // 隐藏页面不会再读回像素。把软件 surface 缩到最小，释放暂停页
+                    // 持有的 swap-chain backing store；恢复时 Python 会先发送 resize，
+                    // 再解除暂停，因此不会改变可见页面的最终尺寸。
+                    view.resize(PhysicalSize::new(1, 1));
+                }
                 // 隐藏视图让 Servo 停掉动画、把定时器下限降到 1s、display list 跳过绘制。
                 // 与 frames_paused 是同一处状态切换，不另设标志：两者语义都是「本页不可见」。
                 // 两个分支都置脏：set_hidden 只提交 display list，不碰本宿主的 page.dirty，
@@ -1084,13 +1090,15 @@ fn run() -> Result<(), Box<dyn Error>> {
         config_dir: std::env::var_os("DRIFOX_SERVO_PROFILE").map(Into::into),
         ..servo::Opts::default()
     };
+    let remote = std::env::args().nth(1).as_deref() == Some("--remote");
     #[cfg(windows)]
     let mut preferences = font_preferences();
     #[cfg(not(windows))]
     let mut preferences = servo::Preferences::default();
-    preferences.dom_webgl2_enabled = true;
-    preferences.dom_webgpu_enabled = true;
-    let remote = std::env::args().nth(1).as_deref() == Some("--remote");
+    // 聊天卡片使用 2D canvas/SVG。WebGL2/WebGPU 仅在远程网页宿主中打开，
+    // 避免本地消息页面无条件进入额外的图形能力路径。
+    preferences.dom_webgl2_enabled = remote;
+    preferences.dom_webgpu_enabled = remote;
     preferences.dom_geolocation_enabled = remote;
     preferences.dom_notification_enabled = remote;
     preferences.accessibility_enabled = true;

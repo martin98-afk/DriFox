@@ -11,6 +11,10 @@
 
 ## 一、实施台账（2026-11-19 性能批）
 
+### 2026-12-10 Servo 消息卡片流式更新
+
+原始布局和简洁布局在替换正文块时都按内容复用已渲染的 ECharts 与 Mermaid 节点，并释放已经移除的图表。折叠过渡只在重建区域冻结一帧。工具完成标记在入场动画的时间窗口结束后清除。离屏 Servo 回归通过消息卡片连续追加四段短文本，检查 ECharts 实例、画布身份与工具状态点的动画启动次数，见 `tests/widgets/test_servo_chart.py`。
+
 ### 2026-12-08 空白标签页创建与首次发送
 
 空白页复位聊天区时跳过全局渲染缓存清理、堆回收和历史消息释放。后台标签页收到历史刷新通知时只标记欢迎卡数据过期，重新显示时读取最新数据。首条消息与排队续发在对应会话的 SessionStart hook 完成后交给引擎，等待期间 Qt 继续派发输入、切页与停止事件，保留 15 秒的放行上限。
@@ -991,3 +995,9 @@ macOS Cocoa、2× 缩放。运行 `.venv/bin/python -m tools.bench_servo_desktop
 运行 `.venv/bin/python -m tools.bench_servo_desktop --diff --runs 60`，对 2,000 行、100 个连续改动块的同一份报告交替切换单栏和并排视图。两次预热后测 60 次，每次核对改动数。缓存每个视图的改动起点前，切换脚本的 P50 / P95 为 1.49 / 2.71 ms。缓存后两轮分别为 0.85 / 1.19 ms 和 0.69 / 1.22 ms。计时只涵盖同步 JavaScript 事件处理。Servo 离屏回归另行验证切换后的改动导航和行评论引用。
 
 可选 `--scatter` 在现有图表查看卡中向 ECharts 提交 10,000 个样本，观察首批点绘制与宿主 RSS 变化。该探针位于开发工具目录。
+
+### 2026-12-10 · Servo 隐藏页 surface 回收与本地图形能力
+
+共享 Servo 宿主仍按 View 保持独立的 `SoftwareRenderingContext`，避免 Servo 0.8 中调整一个 context 会改变同一 Painter 下所有页面的 viewport。页面进入暂停态时，宿主把该 View 的 context 缩到 1 × 1，释放暂停页的 swap-chain backing store。恢复顺序由 Python 侧先发送实际尺寸，再解除暂停，页面仍沿用原有 DOM 和导航状态。
+
+本地聊天宿主不启用 WebGL2/WebGPU 偏好，远程网页宿主继续启用这两项能力。Cargo feature 仍保留，因为当前二进制同时覆盖本地聊天和远程网页两种运行模式。完整 RSS、Windows Private Bytes 和 surface 缩放前后的对照需要在 Windows 原生环境复测，当前代码检查与 Servo 共享宿主回归已通过。

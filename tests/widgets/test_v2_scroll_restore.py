@@ -17,7 +17,7 @@
       修复：``_collapseKeyOf`` 优先用 ``data-flip-key`` / ``data-tool-call-id``。
    b) patchBlocks 重建节点后 ``restoreCollapsibleStates`` 把 data-expanded
       改回 true，chevron 旋转 / border-color 的 220ms 过渡从默认态重播。
-      修复：插入前冻结 transition（``_fz``，与 updateContent 同机制）。
+      修复：插入前冻结 transition（与 updateContent 同机制）。
 
 测试分两类：Python 侧断言下发 JS 的顺序，源码级断言骨架接线（不启 Chromium）。
 """
@@ -198,6 +198,6 @@ def test_patch_blocks_freezes_collapsible_transition(src: str):
     """patchBlocks 重建节点时必须冻结 transition，否则展开态重播动画。"""
     i = src.find("window.patchBlocks = function")
     assert i > 0
-    body = src[i : i + 9000]
-    assert "_v2fz" in body, "patchBlocks 必须冻结折叠框 transition"
-    assert "requestAnimationFrame(function () {{ var _e = document.getElementById('_fz'); if (_e) _e.remove(); }})" in body
+    body = src[i : src.index("dest.insertBefore(frag, anchor)", i)]
+    assert "freezeCollapseTransitions(made)" in body
+    assert "freezeCollapseTransitions([container])" in src

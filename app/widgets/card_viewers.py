@@ -107,6 +107,7 @@ from app.plugins.contracts.message_layout import ORIGINAL, describe_group, layou
 from app.widgets.render_crash_queue import RenderCrashQueue
 from app.widgets.card_render_core import (
     TOOL_SWEEP_CYAN,
+    TOOL_RESULT_APPEAR_MS,
     TOOL_SWEEP_DELAY_MS,
     TOOL_SWEEP_MS,
     TOOL_SWEEP_PERIOD_MS,
@@ -3887,10 +3888,14 @@ class CodeWebViewer(ServoView):
                 }}
                 .tool-block[data-just-completed] :is(.tool-preview-incoming,.tool-result-title[data-changed],
                     .tool-diff-stats,.tool-block__body) {{
-                    animation: tool-result-appear 320ms ease-out backwards;
+                    animation: tool-result-appear {TOOL_RESULT_APPEAR_MS}ms ease-out backwards;
                 }}
                 .tool-block[data-just-completed] .tool-status-badge {{
                     animation: tool-badge-appear 280ms ease-out backwards;
+                }}
+                [data-freeze-collapse] :is(.cm-collapsible,.think-block,.tool-block,.think-streaming,.tool-streaming-block,.think-compact),
+                [data-freeze-collapse] :is(.cm-collapsible,.think-block,.tool-block,.think-streaming,.tool-streaming-block,.think-compact) * {{
+                    transition: none !important;
                 }}
                 .tool-result-preview {{ position: relative; }}
                 .tool-preview-incoming {{ display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: top; }}
@@ -5737,6 +5742,14 @@ class CodeWebViewer(ServoView):
                     }});
                 }}
 
+                // 仅冻结被重建区域的折叠过渡。动态增删全局样式表会让 Servo 重播完成动画。
+                function freezeCollapseTransitions(roots) {{
+                    for (const root of roots) root.dataset.freezeCollapse = '';
+                    requestAnimationFrame(() => {{
+                        for (const root of roots) delete root.dataset.freezeCollapse;
+                    }});
+                }}
+
                 function updateContent(newHtml) {{
                     if (window._dfxStreamNote) window._dfxStreamNote.hide();
                     const container = document.getElementById('content-placeholder');
@@ -5769,14 +5782,7 @@ class CodeWebViewer(ServoView):
                         // container.innerHTML = newHtml 会销毁所有已有 DOM 节点，
                         // 重建后 restoreCollapsibleStates 设置 data-expanded 会触发
                         // 220ms 的 border-color transition（灰色→蓝色），导致可见闪烁。
-                        // 用 getElementById 复用已有元素，避免多次 updateContent 时残留重复 <style>
-                        const _freezeEl = document.getElementById('_fz') || (function(){{
-                            var _el = document.createElement('style');
-                            _el.id = '_fz';
-                            document.head.appendChild(_el);
-                            return _el;
-                        }})();
-                        _freezeEl.textContent = '.cm-collapsible,.cm-collapsible *,.think-block,.think-block *,.tool-block,.tool-block *,.think-streaming,.think-streaming *,.tool-streaming-block,.tool-streaming-block *,.think-compact,.think-compact *{{transition:none!important}}';
+                        freezeCollapseTransitions([container]);
 
                         // 🐛 修复：innerHTML 替换会重置 scrollTop=0 并触发 scroll 事件，
                         // 导致"置顶闪烁"和用户滚动后永久卡顶的问题。
@@ -5889,13 +5895,6 @@ class CodeWebViewer(ServoView):
                                 }}
                             }});
                         }}
-
-                        // ── 恢复 CSS transition（requestAnimationFrame 使浏览器在下一次
-                        // 重绘前已发现元素处于 target 状态，不会触发过渡动画） ──
-                        requestAnimationFrame(function() {{
-                            var _fe = document.getElementById('_fz');
-                            if (_fe) _fe.remove();
-                        }});
 
                         // 初始化 ECharts 图表（rAF 排队：每帧 1 个 init，多图不同帧不卡主线程）
                         window._initEchartsIn(container);
@@ -6301,8 +6300,7 @@ class CodeWebViewer(ServoView):
                         }}
                     }}
                     // 删除段：按已存在的 block 节点计（不是 children 下标）。
-                    // 删除前 dispose 块内 echarts 实例：节点移除后实例不可达，
-                    // ResizeObserver + canvas 常驻 → 流式长会话累积泄漏（OOM 白屏）。
+                    // 按内容匹配已渲染图表，插入后释放未匹配的实例与 ResizeObserver。
                     // 🐛 折叠态 + 已加载 body 迁移（见 _carryCollapseState）：原地删除前
                     // 按稳定身份快照，插入后回填，插入 DOM 时即终态。
                     var _victims = [];
@@ -6331,7 +6329,7 @@ class CodeWebViewer(ServoView):
                                 var _olds = victim.querySelectorAll('.echarts-container,.mermaid-block');
                                 for (var oi = 0; oi < _olds.length; oi++) {{
                                     var old = _olds[oi], id = window._chartKeyOf(old);
-                                    if (window._toolCompactMode && id && window._chartReady(old)) {{
+                                    if (id && window._chartReady(old)) {{
                                         if (!reuse.has(id)) reuse.set(id, []);
                                         reuse.get(id).push(old);
                                     }} else window._disposeChartNode(old);
@@ -6392,6 +6390,9 @@ class CodeWebViewer(ServoView):
                             runningRows.has(result.dataset.toolCallId) && !matchMedia('(prefers-reduced-motion: reduce)').matches) {{
                             const prior = runningRows.get(result.dataset.toolCallId);
                             result.dataset.justCompleted = '';
+                            requestAnimationFrame(() => setTimeout(() => {{
+                                delete result.dataset.justCompleted;
+                            }}, {TOOL_RESULT_APPEAR_MS}));
                             const title = result.querySelector('.tool-result-title');
                             if (title && title.textContent !== prior.title) {{
                                 title.dataset.changed = '';
@@ -6422,26 +6423,12 @@ class CodeWebViewer(ServoView):
                         made.push(wrap);
                     }}
                     reuse.forEach(function(rest) {{ rest.forEach(window._disposeChartNode); }});
+                    if (made.length) freezeCollapseTransitions(made);
                     dest.insertBefore(frag, anchor);
                     // 序号重排：删除+插入后整体按 DOM 顺序重编 data-block-index
                     var all = window._blockNodes(container);
                     for (var k = 0; k < all.length; k++) {{
                         all[k].setAttribute('data-block-index', String(k));
-                    }}
-                    // 折叠框 transition 冻结（同 updateContent 的 _fz 机制）：patch 重建的
-                    // 新节点带默认折叠态，随后 restoreCollapsibleStates 把 data-expanded
-                    // 改回 true 时，chevron 旋转与 border-color 的 220ms 过渡会从默认态
-                    // 重播一次——视觉上就是「已展开的折叠框又展开一遍」。rAF 后移除，
-                    // 不影响后续用户交互。
-                    var _v2fz = null;
-                    if (made.length) {{
-                        _v2fz = document.getElementById('_fz');
-                        if (!_v2fz) {{
-                            _v2fz = document.createElement('style');
-                            _v2fz.id = '_fz';
-                            document.head.appendChild(_v2fz);
-                        }}
-                        _v2fz.textContent = '.cm-collapsible,.cm-collapsible *,.think-block,.think-block *,.tool-block,.tool-block *,.think-streaming,.think-streaming *,.tool-streaming-block,.tool-streaming-block *,.think-compact,.think-compact *{{transition:none!important}}';
                     }}
                     // 新节点的后处理：表格包裹 / 图表初始化 / 公式 / 工具块栏 / 折叠态恢复
                     if (made.length && typeof window._wrapTablesIn === 'function') window._wrapTablesIn(made);
@@ -6458,7 +6445,6 @@ class CodeWebViewer(ServoView):
                         window._restoreCarriedCollapse(made, carried);
                     }}
                     if (made.length && typeof restoreCollapsibleStates === 'function') restoreCollapsibleStates(made);
-                    if (_v2fz) requestAnimationFrame(function () {{ var _e = document.getElementById('_fz'); if (_e) _e.remove(); }});
                     if (typeof reportHeightDebounced === 'function') setTimeout(function () {{ reportHeightDebounced(); }}, 30);
                 }};
                 // ===== B5.2 流式纯文本尾态（活动块增量落地） =====

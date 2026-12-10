@@ -64,7 +64,7 @@ def pool(qapp):
 
 class TestEnvSwitch:
     def test_enabled_by_default_releases_schedule_gc(self, pool):
-        """默认开：release 成功入池后挂出单发 timer 且 interval=180s"""
+        """默认开：release 成功入池后挂出单发 timer，间隔使用默认短窗口"""
         assert pool.release(_StubViewer()) is True
         timer = pool._idle_gc_timer
         assert timer is not None
@@ -89,7 +89,7 @@ class TestScheduleAndCancel:
         assert t1.isActive()
 
     def test_acquire_hit_cancels_pending_gc(self, pool):
-        """180s 内重开 tab：acquire 命中 → 取消待执行清池"""
+        """短窗口内重开 tab：acquire 命中 → 取消待执行清池"""
         v = _StubViewer()
         pool.release(v)
         assert pool._idle_gc_timer.isActive()

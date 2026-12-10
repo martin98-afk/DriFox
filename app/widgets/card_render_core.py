@@ -1478,6 +1478,7 @@ def _get_think_preview(content: str, max_length: int = 160) -> str:
 
 TOOL_SWEEP_MS = 1000
 TOOL_SWEEP_PERIOD_MS = 3000
+TOOL_RESULT_APPEAR_MS = 320
 TOOL_SWEEP_DELAY_MS = 600
 def tool_entry_timing(text: str) -> tuple[int, int]:
     """短工具名留够辨读时间；长命令按组揭示，避免拖延到结果到达后。"""
@@ -4035,7 +4036,8 @@ _SKELETON_CACHE_MAX = 48
 # 消息卡 ECharts 按绘图区边界换算鼠标坐标。
 # _SKELETON_CACHE_VERSION +1（v151）：有序列表序号改 data-n + ::before
 # （Servo 0.8 marker 不递增，<ol> 全显示 0.）。
-_SKELETON_CACHE_VERSION = 151
+# v152：原始布局复用图表，局部冻结折叠过渡，工具完成动画仅播放一次。
+_SKELETON_CACHE_VERSION = 152
 
 
 def _js_literal(value) -> str:

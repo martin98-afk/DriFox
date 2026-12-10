@@ -463,6 +463,49 @@ def test_tool_preview_sweep_survives_parameter_updates_and_execution(qtbot):
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_streaming_text_preserves_chart_and_completed_badge(qtbot):
+    from app.widgets.message_card import MessageCard
+
+    card = MessageCard("assistant", animate_entry=False)
+    qtbot.addWidget(card)
+    card.resize(720, 720)
+    card.show()
+    card.ensure_rendered()
+    card.start_streaming_anim()
+    view = card.viewer
+    js = view._run_js_sync
+    try:
+        qtbot.waitUntil(lambda: view._is_js_ready, timeout=15000)
+        js("window._toolCompactMode = false")
+        card.update_tool_streaming("probe", "read", {"path": "example.txt"})
+        qtbot.waitUntil(lambda: bool(js("!!document.querySelector('.tool-streaming-block')")))
+        js("""window.badgeStarts = 0;
+            document.addEventListener('animationstart', event => {
+                if (event.animationName === 'tool-badge-appear') window.badgeStarts++;
+            });""")
+        card.finish_tool_streaming("probe", "read", {"path": "example.txt"})
+        card.append_tool_result("read", {"path": "example.txt"}, result="完成", tool_call_id="probe")
+        qtbot.waitUntil(lambda: bool(js("!!document.querySelector('.tool-status-badge')")))
+        card.append_text('\n\n```echarts\n{"series":[{"type":"pie","data":[4,6]}]}\n```\n\n')
+        qtbot.waitUntil(lambda: bool(js("!!document.querySelector('.echarts-container canvas')")), timeout=15000)
+        js("""window.chartNode = document.querySelector('.echarts-container');
+            window.chartCanvas = chartNode.querySelector('canvas');
+            window.chartInstance = chartNode._chartInstance;""")
+        assert js("!!chartInstance")
+        text_block = "document.querySelector('.echarts-container').closest('[data-block-wrapper]')"
+        for chunk in ("first", "second", "third", "fourth"):
+            card.append_text(chunk + " ")
+            qtbot.waitUntil(lambda: bool(js(f"{text_block}.textContent.includes('{chunk}')")))
+            assert js("""chartNode === document.querySelector('.echarts-container') &&
+                chartCanvas === chartNode.querySelector('canvas') &&
+                chartInstance === chartNode._chartInstance && !chartInstance.isDisposed()""")
+        qtbot.waitUntil(lambda: not js("!!document.querySelector('[data-just-completed]')"))
+        assert js("badgeStarts === (matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 1)")
+    finally:
+        card.cleanup()
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_parallel_tool_preview_survives_rebuild(qtbot):
     from app.widgets.message_card import MessageCard
 
