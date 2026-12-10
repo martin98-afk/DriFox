@@ -261,6 +261,9 @@ body {
     right: 0;
     z-index: 30;
     min-width: 100%;
+    max-height: 280px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
     margin: 0;
     padding: 5px;
     list-style: none;
@@ -282,6 +285,111 @@ body {
 }
 .menu li:hover, .menu li.active { background: var(--hover); }
 .menu li[aria-selected="true"] { color: var(--accent); font-weight: 600; }
+/* 字体项用字体自己渲染，选之前就能看出字形 */
+.menu li.font-item { font-size: 1.05em; padding: 7px 10px; }
+
+/* 紧凑列表：播放列表这类「同质多条」不该一首一张卡片 */
+.list {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+}
+.list-item {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 9px 14px;
+    transition: background .16s cubic-bezier(.33, 1, .68, 1);
+}
+.list-item + .list-item { border-top: 1px solid var(--border); }
+.list-item:hover { background: var(--hover); }
+.list-index {
+    flex: 0 0 auto;
+    width: 22px;
+    font-size: .86em;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+.list-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: .95em;
+}
+.list-item[data-playing="true"] .list-name { color: var(--accent); font-weight: 600; }
+.list-item[data-playing="true"] .list-index { color: var(--accent); }
+.list-mark {
+    flex: 0 0 auto;
+    width: 0;
+    height: 0;
+    border-left: 6px solid var(--accent);
+    border-top: 4px solid transparent;
+    border-bottom: 4px solid transparent;
+    opacity: 0;
+}
+.list-item[data-playing="true"] .list-mark { opacity: 1; }
+
+/* 刻度条：连续档位（字号）一眼看到全部可选值，点击直达 */
+.ticks {
+    position: relative;
+    display: flex;
+    align-items: flex-start;
+    padding: 10px 6px 2px;
+}
+.ticks::before {
+    content: "";
+    position: absolute;
+    left: 14px;
+    right: 14px;
+    top: 16px;
+    height: 1px;
+    background: var(--border-strong);
+}
+.tick {
+    position: relative;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 7px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+}
+.tick::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    transition: background .16s cubic-bezier(.33, 1, .68, 1), transform .16s cubic-bezier(.33, 1, .68, 1);
+}
+.tick:hover::before { background: var(--text-secondary); transform: scale(1.3); }
+.tick:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 6px; }
+.tick[aria-checked="true"]::before {
+    background: var(--accent);
+    box-shadow: 0 0 0 3px var(--surface, var(--panel)), 0 0 0 5px var(--accent);
+    transform: scale(1.2);
+}
+.tick-label {
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    line-height: 1.1;
+    transition:
+        color .16s cubic-bezier(.33, 1, .68, 1),
+        transform .18s cubic-bezier(.34, 1.4, .64, 1);
+}
+.tick:hover .tick-label { color: var(--text-secondary); transform: translateY(-1px); }
+.tick[aria-checked="true"] .tick-label { color: var(--text); font-weight: 700; }
+/* 负档位（更小字号）整体压灰，让「往右变大」有方向感 */
+.tick[data-side="neg"] .tick-label { opacity: .85; }
+.tick[data-side="neg"]:hover .tick-label { opacity: 1; }
+.ticks-hint { margin-top: 8px; font-size: .86em; color: var(--text-muted); }
 
 /* 单选组：整卡可点，选中态用 accent 描边 + 实心圆点 */
 .radio-group { display: flex; flex-direction: column; gap: 6px; }
@@ -298,7 +406,7 @@ body {
         border-color .18s cubic-bezier(.33, 1, .68, 1);
 }
 .radio:hover { background: var(--hover); border-color: var(--border-strong); }
-.radio[aria-checked="true"] { border-color: var(--accent); background: var(--selected); }
+.radio[aria-checked="true"] { border-color: var(--accent); background: transparent; }
 .radio:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .radio-dot {
     position: relative;
@@ -340,6 +448,131 @@ body {
 .input::placeholder { color: var(--text-muted); }
 .input:hover { border-color: var(--border-strong); }
 .input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* 分段控件：三选一这类短选项压成一行，别占三张卡片的纵向空间 */
+.segmented {
+    display: inline-flex;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 9px;
+    background: var(--hover);
+}
+.segmented button {
+    padding: 6px 14px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: .92em;
+    cursor: pointer;
+    white-space: nowrap;
+    transition:
+        background .16s cubic-bezier(.33, 1, .68, 1),
+        color .16s cubic-bezier(.33, 1, .68, 1);
+}
+.segmented button:hover { color: var(--text); }
+.segmented button[aria-checked="true"] {
+    background: var(--panel);
+    color: var(--text);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, .22);
+}
+.segmented button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* 主题色块墙：有预览图就用图，没有才退回渐变底 */
+.swatch-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+    gap: 10px;
+}
+.swatch {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 10px 13px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition:
+        border-color .18s cubic-bezier(.33, 1, .68, 1),
+        background .18s cubic-bezier(.33, 1, .68, 1);
+}
+.swatch:hover { border-color: var(--border-strong); background: var(--hover); }
+.swatch[aria-checked="true"] { border-color: var(--accent); background: transparent; }
+.swatch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.swatch-preview {
+    position: relative;
+    display: flex;
+    align-items: flex-end;
+    gap: 4px;
+    height: 72px;
+    padding: 6px;
+    border-radius: 6px;
+    border: 1px solid rgba(128, 128, 128, .22);
+    background-size: cover;
+    background-position: center;
+}
+.swatch-dot { width: 9px; height: 9px; border-radius: 50%; }
+.swatch-dot + .swatch-dot { margin-left: -3px; }
+.swatch-label { font-size: .9em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 卡片底部主题色条：与原主题卡一致，扫一眼就能区分风格 */
+/* 动态 / 音乐角标：形状区分，不挤占名称 */
+.swatch-mark {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    width: 8px;
+    height: 8px;
+    background: rgba(255, 255, 255, .9);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, .35);
+}
+.swatch-mark + .swatch-mark { right: 18px; }
+.swatch-mark-video { border-radius: 2px; }
+.swatch-mark-music { border-radius: 50%; }
+
+.swatch-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 3px;
+}
+
+/* 滑块：字号这类连续档位 */
+.range-row { display: flex; align-items: center; gap: 12px; }
+.range {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 176px;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--border);
+    cursor: pointer;
+}
+.range::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--accent);
+    border: 2px solid var(--surface, transparent);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, .3);
+}
+.range:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+.range-value {
+    min-width: 46px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+    font-size: .92em;
+}
 
 /* 路径：单行尾省略，全文走 title */
 .path {
@@ -411,13 +644,15 @@ function makeSelect(row, value, labelId) {
     btn.setAttribute('aria-labelledby', labelId);
     const current = options.find(o => o.value === value) || options[0];
     btn.textContent = current ? current.label : '';
+    if (row.font && current && current.value) btn.style.fontFamily = "'" + current.value + "'";
 
     const menu = el('ul', 'menu');
     menu.setAttribute('role', 'listbox');
     menu.hidden = true;
 
     const items = options.map((opt, idx) => {
-        const li = el('li', null, opt.label);
+        const li = el('li', row.font ? 'font-item' : null, opt.label);
+        if (row.font && opt.value) li.style.fontFamily = "'" + opt.value + "'";
         li.setAttribute('role', 'option');
         li.dataset.value = opt.value;
         li.setAttribute('aria-selected', opt.value === value ? 'true' : 'false');
@@ -440,6 +675,7 @@ function makeSelect(row, value, labelId) {
     function pick(opt) {
         state.values[row.key] = opt.value;
         btn.textContent = opt.label;
+        btn.style.fontFamily = row.font && opt.value ? "'" + opt.value + "'" : '';
         for (const li of items) {
             li.setAttribute('aria-selected', li.dataset.value === opt.value ? 'true' : 'false');
         }
@@ -457,6 +693,7 @@ function makeSelect(row, value, labelId) {
         const sel = items.find(li => li.getAttribute('aria-selected') === 'true') || items[0];
         if (sel) sel.focus();
         document.addEventListener('mousedown', onDocDown, true);
+        bridge && bridge.setMenuOpen(true);
     }
 
     function close(refocus) {
@@ -464,11 +701,19 @@ function makeSelect(row, value, labelId) {
         menu.hidden = true;
         btn.setAttribute('aria-expanded', 'false');
         document.removeEventListener('mousedown', onDocDown, true);
+        bridge && bridge.setMenuOpen(false);
         if (refocus) btn.focus();
     }
 
     function onDocDown(e) {
-        if (!wrap.contains(e.target)) close(false);
+        // 原生滚动条不在 DOM 树里，e.target 会落到 document 上；只按 contains
+        // 判断会把「点滚动条」当成点外面，菜单当场关掉。补一层矩形命中。
+        if (wrap.contains(e.target)) return;
+        const rect = menu.getBoundingClientRect();
+        const inside =
+            e.clientX >= rect.left && e.clientX <= rect.right &&
+            e.clientY >= rect.top && e.clientY <= rect.bottom;
+        if (!inside) close(false);
     }
 
     btn.addEventListener('click', () => (menu.hidden ? open() : close(true)));
@@ -555,6 +800,160 @@ function makeRadioGroup(row, labelId) {
     return group;
 }
 
+function makeSegmented(row, labelId) {
+    const box = el('div', 'segmented');
+    box.dataset.key = row.key;
+    box.setAttribute('role', 'radiogroup');
+    box.setAttribute('aria-labelledby', labelId);
+    const current = state.values[row.key];
+    const items = [];
+    for (const opt of row.options || []) {
+        const btn = el('button', null, opt.label);
+        btn.type = 'button';
+        btn.dataset.value = opt.value;
+        btn.setAttribute('role', 'radio');
+        btn.setAttribute('aria-checked', opt.value === current ? 'true' : 'false');
+        btn.addEventListener('click', () => {
+            state.values[row.key] = opt.value;
+            for (const it of items) {
+                it.setAttribute('aria-checked', it.dataset.value === opt.value ? 'true' : 'false');
+            }
+            bridge && bridge.setValue(row.key, opt.value);
+        });
+        items.push(btn);
+        box.appendChild(btn);
+    }
+    return box;
+}
+
+function makeSwatchGroup(row, labelId) {
+    const grid = el('div', 'swatch-grid');
+    grid.dataset.key = row.key;
+    grid.setAttribute('role', 'radiogroup');
+    grid.setAttribute('aria-labelledby', labelId);
+    const current = state.values[row.key];
+    const items = [];
+    const select = (value) => {
+        state.values[row.key] = value;
+        for (const it of items) {
+            it.setAttribute('aria-checked', it.dataset.value === value ? 'true' : 'false');
+        }
+        bridge && bridge.setValue(row.key, value);
+    };
+    for (const opt of row.options || []) {
+        const btn = el('button', 'swatch');
+        btn.type = 'button';
+        btn.dataset.value = opt.value;
+        btn.setAttribute('role', 'radio');
+        btn.setAttribute('aria-checked', opt.value === current ? 'true' : 'false');
+        const preview = el('span', 'swatch-preview');
+        if (opt.image) {
+            preview.style.backgroundImage = 'url(' + JSON.stringify(opt.image) + ')';
+        } else if (opt.bg) {
+            preview.style.background = opt.bg;
+        }
+        for (const color of opt.dots || []) {
+            const dot = el('span', 'swatch-dot');
+            dot.style.background = color;
+            preview.appendChild(dot);
+        }
+        for (const badge of opt.badges || []) {
+            const mark = el('span', 'swatch-mark swatch-mark-' + badge);
+            mark.title = badge === 'video' ? '动态背景' : '自带音乐';
+            preview.appendChild(mark);
+        }
+        btn.appendChild(preview);
+        const label = el('span', 'swatch-label', opt.label || opt.value);
+        label.title = opt.label || opt.value;
+        btn.appendChild(label);
+        const bar = el('span', 'swatch-bar');
+        bar.style.background = (opt.dots && opt.dots[0]) || 'transparent';
+        btn.appendChild(bar);
+        btn.title = opt.label || opt.value;
+        btn.addEventListener('click', () => select(opt.value));
+        items.push(btn);
+        grid.appendChild(btn);
+    }
+    return grid;
+}
+
+function makeRange(row, value, labelId) {
+    const box = el('div', 'range-row');
+    const input = el('input', 'range');
+    input.type = 'range';
+    input.min = row.min;
+    input.max = row.max;
+    input.step = row.step || 1;
+    input.value = value;
+    input.dataset.key = row.key;
+    input.setAttribute('aria-labelledby', labelId);
+    const fmt = (v) => (row.base != null ? row.base + Number(v) + (row.unit || '') : String(v));
+    const out = el('span', 'range-value', fmt(value));
+    input.addEventListener('input', () => { out.textContent = fmt(input.value); });
+    input.addEventListener('change', () => {
+        state.values[row.key] = input.value;
+        bridge && bridge.setValue(row.key, String(input.value));
+    });
+    box.appendChild(input);
+    box.appendChild(out);
+    return box;
+}
+
+function makeList(row, labelId) {
+    const box = el('div', 'list');
+    box.dataset.key = row.key;
+    const items = [];
+    for (const [index, item] of (row.items || []).entries()) {
+        const line = el('div', 'list-item');
+        line.dataset.value = item.key;
+        line.dataset.playing = item.playing ? 'true' : 'false';
+        const checked = !!state.values[item.key];
+        line.appendChild(el('span', 'list-mark'));
+        line.appendChild(el('span', 'list-index', String(index + 1).padStart(2, '0')));
+        const name = el('span', 'list-name', item.label || '');
+        name.title = item.label || '';
+        line.appendChild(name);
+        line.appendChild(makeSwitch({ key: item.key }, checked, labelId));
+        items.push(line);
+        box.appendChild(line);
+    }
+    return box;
+}
+
+function makeTicks(row, value, labelId) {
+    const box = el('div', 'ticks');
+    box.dataset.key = row.key;
+    box.setAttribute('role', 'radiogroup');
+    box.setAttribute('aria-labelledby', labelId);
+    const items = [];
+    for (let v = row.min; v <= row.max; v += (row.step || 1)) {
+        const btn = el('button', 'tick');
+        btn.type = 'button';
+        btn.dataset.value = String(v);
+        btn.setAttribute('role', 'radio');
+        btn.setAttribute('aria-checked', String(v) === String(value) ? 'true' : 'false');
+        btn.setAttribute('aria-label', (row.base != null ? row.base + v : v) + (row.unit || ''));
+        if (v < 0) btn.dataset.side = 'neg';
+        const label = el('span', 'tick-label', v > 0 ? '+' + v : String(v));
+        // 标签直接画出该档位的实际字号：预览即所得，不用挨个点过去看
+        if (row.base != null) {
+            const px = (row.base + v) * 0.82;
+            label.style.fontSize = Math.max(8, Math.min(px, 20)).toFixed(1) + 'px';
+        }
+        btn.appendChild(label);
+        btn.addEventListener('click', () => {
+            state.values[row.key] = String(v);
+            for (const it of items) {
+                it.setAttribute('aria-checked', it.dataset.value === String(v) ? 'true' : 'false');
+            }
+            bridge && bridge.setValue(row.key, String(v));
+        });
+        items.push(btn);
+        box.appendChild(btn);
+    }
+    return box;
+}
+
 function makeAction(row) {
     const btn = el('button', 'action', row.label || '执行');
     btn.type = 'button';
@@ -598,6 +997,46 @@ function makeRow(row) {
         return wrap;
     }
 
+    if (row.type === 'swatch') {
+        const wrap = el('div', 'row stacked plain');
+        const head = el('div', 'row-head');
+        const text = el('div', 'row-text');
+        text.appendChild(title);
+        head.appendChild(text);
+        wrap.appendChild(head);
+        if (row.desc) wrap.appendChild(el('div', 'row-desc', row.desc));
+        wrap.appendChild(makeSwatchGroup(row, titleId));
+        return wrap;
+    }
+
+    if (row.type === 'list') {
+        const wrap = el('div', 'row stacked plain');
+        // 标题为空时不占位：列表紧跟上一个控件，避免多出一段空白
+        if (row.title) {
+            const head = el('div', 'row-head');
+            const text = el('div', 'row-text');
+            text.appendChild(title);
+            head.appendChild(text);
+            wrap.appendChild(head);
+        }
+        if (row.desc) wrap.appendChild(el('div', 'row-desc', row.desc));
+        wrap.appendChild(makeList(row, titleId));
+        return wrap;
+    }
+
+    if (row.type === 'ticks') {
+        const wrap = el('div', 'row stacked plain');
+        const head = el('div', 'row-head');
+        const text = el('div', 'row-text');
+        text.appendChild(title);
+        head.appendChild(text);
+        wrap.appendChild(head);
+        if (row.desc) wrap.appendChild(el('div', 'row-desc', row.desc));
+        wrap.appendChild(makeTicks(row, state.values[row.key], titleId));
+        if (row.hint) wrap.appendChild(el('div', 'ticks-hint', row.hint));
+        return wrap;
+    }
+
     if (row.type === 'radio') {
         // 单选组自带标题与说明，整行垂直排布
         const wrap = el('div', 'row stacked plain');
@@ -612,6 +1051,7 @@ function makeRow(row) {
     }
 
     const wrap = el('div', 'row');
+    if (row.key) wrap.dataset.row = row.key;
     const text = el('div', 'row-text');
     text.appendChild(title);
     if (row.desc) text.appendChild(el('div', 'row-desc', row.desc));
@@ -621,6 +1061,8 @@ function makeRow(row) {
     if (row.type === 'switch') ctrl.appendChild(makeSwitch(row, !!state.values[row.key], titleId));
     else if (row.type === 'select') ctrl.appendChild(makeSelect(row, state.values[row.key], titleId));
     else if (row.type === 'button') ctrl.appendChild(makeAction(row));
+    else if (row.type === 'range') ctrl.appendChild(makeRange(row, state.values[row.key], titleId));
+    else if (row.type === 'segmented') ctrl.appendChild(makeSegmented(row, titleId));
     wrap.appendChild(ctrl);
     return wrap;
 }
@@ -669,6 +1111,22 @@ window.__applyTheme = function (css) {
     document.getElementById('theme').textContent = css;
     reportHeight();
 };
+// 行说明文字：播放中等瞬时状态
+// 播放列表：切换「正在播放」高亮（不写配置）
+window.__setListPlaying = function (listKey, index) {
+    const list = document.querySelector('[data-key="' + listKey + '"]');
+    if (!list) return;
+    const items = list.querySelectorAll('.list-item');
+    for (let i = 0; i < items.length; i += 1) {
+        items[i].dataset.playing = i === index ? 'true' : 'false';
+    }
+};
+window.__setRowDesc = function (key, desc) {
+    const node = document.querySelector('[data-row="' + key + '"] .row-desc');
+    if (node) {
+        node.textContent = desc;
+    }
+};
 // 动作按钮状态：长任务（连通性测试）期间禁用并改文案
 window.__setActionState = function (action, busy, label) {
     const btn = document.querySelector('[data-action="' + action + '"]');
@@ -694,6 +1152,21 @@ window.__setValue = function (key, value) {
         for (const it of node.querySelectorAll('.radio')) {
             it.setAttribute('aria-checked', it.dataset.value === value ? 'true' : 'false');
         }
+    } else if (node.classList.contains('ticks')) {
+        for (const it of node.querySelectorAll('.tick')) {
+            it.setAttribute('aria-checked', it.dataset.value === String(value) ? 'true' : 'false');
+        }
+    } else if (node.classList.contains('segmented')) {
+        for (const it of node.querySelectorAll('button')) {
+            it.setAttribute('aria-checked', it.dataset.value === value ? 'true' : 'false');
+        }
+    } else if (node.classList.contains('swatch-grid')) {
+        for (const it of node.querySelectorAll('.swatch')) {
+            it.setAttribute('aria-checked', it.dataset.value === value ? 'true' : 'false');
+        }
+    } else if (node.tagName === 'INPUT' && node.type === 'range') {
+        node.value = value;
+        node.dispatchEvent(new Event('input'));
     } else if (node.classList.contains('path')) {
         node.textContent = value || '';
         node.title = value || '';
@@ -743,14 +1216,20 @@ class _WheelForwarder(QObject):
     Web 区块高度贴合内容，页面自身永远不可滚；不转发的话 wheel 被
     ServoView accept，外层 ScrollArea 的接管器收不到，整页只剩滚轮能用、
     触摸板滑不动（实测：更新页因为下方还有 QWidget 卡片所以正常）。
+
+    例外：下拉菜单展开时滚轮一律留给页面。转给外层会触发 QScrollArea
+    滚动 + ServoView 重绘，Servo 侧弹出层被重置，菜单直接消失。
     """
 
-    def __init__(self, view: QWidget, parent: QObject | None = None):
-        super().__init__(parent)
+    def __init__(self, view: QWidget, page: "SettingsWebPage"):
+        super().__init__(view)
         self._view = view
+        self._page = page
 
     def eventFilter(self, obj, event):  # noqa: N802 - Qt 回调
         if event.type() != QEvent.Wheel:
+            return False
+        if self._page.menu_open:
             return False
         area = self._outer_area()
         if area is None:
@@ -793,6 +1272,15 @@ class SettingsPageBridge(QObject):
     def reportHeight(self, height: int) -> None:
         self._page.commit_height(height)
 
+    @pyqtSlot(bool)
+    def setMenuOpen(self, opened: bool) -> None:
+        """下拉展开时 wheel 一律留给页面，不转给外层
+
+        转给外层会让 QScrollArea 滚动、ServoView 重绘，Servo 的弹出层随之
+        被重置，表现为「滚一下下拉就没了」。菜单开着时页面不滚是可接受的。
+        """
+        self._page.menu_open = bool(opened)
+
 
 class SettingsWebPage(QWidget):
     """一张设置页的 Servo 渲染区块。
@@ -819,6 +1307,9 @@ class SettingsWebPage(QWidget):
         self._writers = writers
         self._actions = actions or {}
         self._committed_height = 0
+        self.menu_open = False
+        self._loading = False
+        self._pending_load = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -837,6 +1328,7 @@ class SettingsWebPage(QWidget):
         self._bridge = SettingsPageBridge(self)
         self._channel.registerObject(self._CHANNEL_OBJECT, self._bridge)
         self._transport = LocalDocumentTransport(self._view, self._channel, self._CONNECT_FUNCTION)
+        self._view.loadFinished.connect(self._on_load_finished)
 
         self.load()
 
@@ -868,12 +1360,52 @@ class SettingsWebPage(QWidget):
     # ── 渲染 ──────────────────────────────────────────────
 
     def load(self) -> None:
+        """加载文档；加载中再调用则排队，等当前文档落地后再发
+
+        ServoView.setHtml 会先删上一份临时文档再挂新的。同一帧连发两次
+        （切主题时配置信号与显式重建各来一次），第一份文档在 Servo 读完
+        之前就被删掉，页面直接报 "Opening file failed"。
+        """
+        if self._loading:
+            self._pending_load = True
+            return
+        self._loading = True
         self._view.setHtml(_document(self._schema))
         self._transport.bind_document(self._view.url())
+
+    def _on_load_finished(self, ok: bool) -> None:
+        self._loading = False
+        if self._pending_load:
+            self._pending_load = False
+            self.load()
 
     def reload(self) -> None:
         """重载页面（结构变化后由宿主调用；主题刷新走 refresh_style）"""
         self.load()
+
+    def set_writers(self, writers: dict) -> None:
+        """替换写入表（曲目/选项数量随 schema 变化时同步）"""
+        self._writers = writers
+
+    def set_schema(self, schema: dict) -> None:
+        """整体替换 schema 并重载（结构本身变了：分区增减、行数变化）"""
+        self._schema = schema
+        self.load()
+
+    def set_options(self, key: str, options: list) -> None:
+        """替换某个下拉/色块组的选项并重载（主题集随深浅变化时用）
+
+        schema 是构建期快照，选项变了只能重建文档；这条路径低频（切深浅
+        模式、装插件主题），80ms 级的重载成本可以接受。
+        """
+        changed = False
+        for section in self._schema.get("sections", []):
+            for row in section.get("rows", []):
+                if row.get("key") == key:
+                    row["options"] = options
+                    changed = True
+        if changed:
+            self.load()
 
     def refresh_style(self) -> None:
         """主题/字号变更：只推送新的 CSS 变量，不重建文档
@@ -892,6 +1424,18 @@ class SettingsWebPage(QWidget):
         """
         self._view.runJavaScript(
             f"window.__setValue && window.__setValue({json.dumps(key)}, {json.dumps(value)})"
+        )
+
+    def set_list_playing(self, list_key: str, index: int) -> None:
+        """把紧凑列表里第 index 项标成「正在播放」"""
+        self._view.runJavaScript(
+            f"window.__setListPlaying && window.__setListPlaying({json.dumps(list_key)}, {int(index)})"
+        )
+
+    def set_row_desc(self, key: str, desc: str) -> None:
+        """更新某一行的说明文字（播放中等瞬时状态，不写配置）"""
+        self._view.runJavaScript(
+            f"window.__setRowDesc && window.__setRowDesc({json.dumps(key)}, {json.dumps(desc)})"
         )
 
     def set_action_state(self, action: str, busy: bool, label: str = "") -> None:

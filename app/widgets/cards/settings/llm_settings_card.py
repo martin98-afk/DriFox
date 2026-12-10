@@ -22,7 +22,6 @@ from PyQt5.QtCore import (
 )
 from PyQt5.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPen
 from PyQt5.QtWidgets import (
-    QFontComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -47,11 +46,9 @@ from app.utils.design_tokens import (
     FONT_SIZE_OPTIONS,
     _DEFAULT_FONT_SIZE_KEY,
     _get_global_font,
-    system_font_family,
     _LEGACY_FONT_SIZE_KEYS,
     Animations,
     Colors,
-    ComboBoxStyles,
     apply_font_size_to_widget,
     font_size_css,
     get_ui_font_size,
@@ -74,234 +71,10 @@ from app.widgets.cards.settings.plugin_settings_page import PluginSettingsPage
 from app.widgets.cards.settings.provider_setting_card import ProviderListSettingCard
 from app.widgets.cards.settings.secret_mode_card import SecretModeSettingCard
 from app.widgets.cards.settings.render_restart_card import RenderRestartCard
-from app.widgets.cards.settings.theme_mode_card import ThemeModeSettingCard
 from app.widgets.cards.settings.render_backend_card import RenderBackendCard
 from app.widgets.cards.settings.render_status_card import RenderStatusCard
 from app.widgets.cards.settings.system_card_frame import SystemCardFrame
-from app.widgets.cards.settings.theme_style_card import ThemeStyleCard, prepare_theme_entries
 from app.widgets.cards.settings.theme_music_card import ThemeMusicCard
-
-
-class NoWheelFontComboBox(QFontComboBox):
-    """禁用滚轮切换的字体下拉框"""
-
-    def wheelEvent(self, event):
-        event.ignore()
-
-
-
-def _font_step_text(key: str) -> str:
-    """字号档位显示文本："-5".."0".."+10"（正数带 + 前缀）"""
-    d = int(key)
-    return f"+{d}" if d > 0 else str(d)
-
-
-class _FontStepTrack(QWidget):
-    """节点+轨道式字号刻度条
-
-    一条轨道线贯穿 16 个节点（-5..+10），节点下方刻度标签；点击节点直达
-    对应档位。当前档位节点 accent 实心 + 外环，0 为基准刻度（标签加粗 +
-    节点空心大圆）。颜色/字号在 paintEvent 动态读取主题令牌，主题或字号
-    刷新时调用 update() 即可重绘。
-    """
-
-    stepClicked = pyqtSignal(str)
-
-    _NODE_Y = 14  # 节点中心线 y
-    _PAD = 18  # 首末节点距两侧边距
-    _HOVER_R = 4.5  # hover 节点半径
-    _NORMAL_R = 3.0  # 普通节点半径
-    _ZERO_R = 4.0  # 基准(0)节点半径
-    _CUR_INNER_R = 4.0  # 当前节点实心半径
-    _CUR_OUTER_R = 7.0  # 当前节点外环半径
-
-    def __init__(self, steps, parent=None):
-        super().__init__(parent)
-        self._steps = list(steps)
-        self._current: str | None = None
-        self._hover_idx = -1
-        self._label_h = 14  # 刻度标签高度（随字号自适应）
-        self.setMouseTracking(True)
-        self.setCursor(Qt.PointingHandCursor)
-        self._recompute_metrics()
-
-    def _recompute_metrics(self) -> None:
-        """按最大档位实际字号(14+10=24px)预留标签行高与最小高度（防大字号标签被裁切）"""
-        from PyQt5.QtGui import QFontMetrics
-
-        fm = QFontMetrics(QFont(_get_global_font(), 24))
-        self._label_h = max(14, fm.height() + 2)
-        self.setMinimumHeight(self._NODE_Y + self._label_h + 6)
-        self.updateGeometry()
-        self.update()
-
-    def set_current(self, key: str | None) -> None:
-        self._current = key
-        self.update()
-
-    # ── 几何映射 ──
-
-    def _node_x(self, idx: int) -> float:
-        n = len(self._steps)
-        if n <= 1:
-            return self.width() / 2
-        return self._PAD + (self.width() - 2 * self._PAD) * idx / (n - 1)
-
-    def _index_at(self, x: int) -> int:
-        n = len(self._steps)
-        span = self.width() - 2 * self._PAD
-        if n <= 1 or span <= 0:
-            return 0
-        frac = (x - self._PAD) / span
-        return max(0, min(n - 1, int(round(frac * (n - 1)))))
-
-    # ── 交互 ──
-
-    def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton and self._steps:
-            self.stepClicked.emit(self._steps[self._index_at(event.x())])
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event) -> None:
-        idx = self._index_at(event.x())
-        if idx != self._hover_idx:
-            self._hover_idx = idx
-            self.update()
-        super().mouseMoveEvent(event)
-
-    def leaveEvent(self, event) -> None:
-        if self._hover_idx != -1:
-            self._hover_idx = -1
-            self.update()
-        super().leaveEvent(event)
-
-    # ── 绘制 ──
-
-    def paintEvent(self, event) -> None:
-        if not self._steps:
-            return
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        n = len(self._steps)
-        node_y = float(self._NODE_Y)
-        x0, x1 = self._node_x(0), self._node_x(n - 1)
-        cur_idx = self._steps.index(self._current) if self._current in self._steps else -1
-
-        # 轨道底线
-        p.setPen(QPen(QColor(Colors.BORDER), 2))
-        p.drawLine(int(x0), int(node_y), int(x1), int(node_y))
-        # 已选段（起点 → 当前节点）accent
-        if cur_idx > 0:
-            p.setPen(QPen(QColor(Colors.TEXT_ACCENT), 2))
-            p.drawLine(int(x0), int(node_y), int(self._node_x(cur_idx)), int(node_y))
-
-        # 节点 + 刻度标签（标签用对应档位实际字号渲染，直观体现大小差异）
-        family = _get_global_font()
-        for i, key in enumerate(self._steps):
-            x = self._node_x(i)
-            is_cur = i == cur_idx
-            is_hover = i == self._hover_idx
-            is_zero = key == "0"
-
-            # 节点
-            if is_cur:
-                p.setPen(QPen(QColor(Colors.TEXT_ACCENT), 1.5))
-                p.setBrush(Qt.NoBrush)
-                p.drawEllipse(QPointF(x, node_y), self._CUR_OUTER_R, self._CUR_OUTER_R)
-                p.setPen(Qt.NoPen)
-                p.setBrush(QBrush(QColor(Colors.TEXT_ACCENT)))
-                p.drawEllipse(QPointF(x, node_y), self._CUR_INNER_R, self._CUR_INNER_R)
-            elif is_zero:
-                p.setPen(QPen(QColor(Colors.TEXT_ACCENT), 1.5))
-                p.setBrush(QBrush(QColor(Colors.BUTTON_TEXT_ON_ACCENT)))
-                p.drawEllipse(QPointF(x, node_y), self._ZERO_R, self._ZERO_R)
-            else:
-                color = Colors.TEXT_ACCENT if is_hover else Colors.BORDER
-                r = self._HOVER_R if is_hover else self._NORMAL_R
-                p.setPen(Qt.NoPen)
-                p.setBrush(QBrush(QColor(color)))
-                p.drawEllipse(QPointF(x, node_y), r, r)
-
-            # 刻度标签：用对应档位实际字号(14+delta)渲染，数字自身大小随档位变化
-            actual = 14 + int(key)
-            if is_cur or is_zero:
-                fnt = QFont(family, actual)
-                fnt.setBold(True)
-                p.setFont(fnt)
-                p.setPen(QColor(Colors.TEXT_ACCENT if is_cur else Colors.TEXT_PRIMARY))
-            else:
-                fnt = QFont(family, actual)
-                p.setFont(fnt)
-                p.setPen(QColor(Colors.TEXT_PRIMARY if is_hover else Colors.TEXT_SECONDARY))
-            p.drawText(
-                QRectF(x - 32, node_y + 8, 64, self._label_h),
-                Qt.AlignHCenter | Qt.AlignTop,
-                _font_step_text(key),
-            )
-
-
-class FontSizeStepperCard(ExpandSettingCard):
-    """界面字号刻度条卡 — 折叠展开式，展开区为节点+轨道刻度条（-5px..+10px）
-
-    点击节点直达对应档位；当前档位 accent 高亮、0 为基准刻度。
-    header 右侧实时显示当前档位（如 "+2 px"）。
-    """
-
-    def __init__(self, icon, title, content, cfg, parent=None):
-        super().__init__(icon, title, content, parent)
-        self.cfg = cfg
-
-        # header 右侧当前档位值
-        self._value_label = QLabel(self)
-        self._value_label.setObjectName("titleLabel")
-        self.addWidget(self._value_label)
-
-        # 展开区：节点轨道刻度条 + 说明
-        self.viewLayout.setContentsMargins(48, 12, 24, 8)
-        self.viewLayout.setSpacing(4)
-        self._track = _FontStepTrack(list(FONT_SIZE_OPTIONS.keys()), self.view)
-        self._track.stepClicked.connect(self._on_step_clicked)
-        self.viewLayout.addWidget(self._track)
-
-        self._hint_label = QLabel("点击节点直达档位 · 0 为基准（14px）", self.view)
-        self.viewLayout.addWidget(self._hint_label)
-
-        self.cfg.ui_font_size.valueChanged.connect(self._sync_current)
-        self._sync_current()
-
-    def _on_step_clicked(self, key: str) -> None:
-        if key != self.cfg.ui_font_size.value:
-            self.cfg.set(self.cfg.ui_font_size, key, save=True)
-
-    def _sync_current(self, *_args) -> None:
-        """同步节点高亮与 header 当前值（配置变更信号驱动；旧档位键兜底映射）"""
-        key = self.cfg.ui_font_size.value
-        key = _LEGACY_FONT_SIZE_KEYS.get(key, key)
-        if key not in FONT_SIZE_OPTIONS:
-            key = _DEFAULT_FONT_SIZE_KEY
-        self._track.set_current(key)
-        self._set_value_label_size(key)
-
-    def _set_value_label_size(self, key: str) -> None:
-        """header 当前值用对应档位实际字号渲染（数字自身大小随档位变化，直观体现差异）"""
-        actual = 14 + int(key)
-        self._value_label.setText(f"{_font_step_text(key)} px")
-        self._value_label.setStyleSheet(
-            f"color: {Colors.TEXT_SECONDARY}; {get_font_family_css()} font-size: {actual}px;"
-        )
-
-    def refresh_style(self) -> None:
-        """主题/字号变更后重绘刻度条与文字样式（颜色/字号在 paint 动态读取）"""
-        key = self.cfg.ui_font_size.value
-        key = _LEGACY_FONT_SIZE_KEYS.get(key, key)
-        if key not in FONT_SIZE_OPTIONS:
-            key = _DEFAULT_FONT_SIZE_KEY
-        self._set_value_label_size(key)
-        self._hint_label.setStyleSheet(
-            f"color: {Colors.TEXT_MUTED}; background: transparent; {get_font_family_css()} {font_size_css(11)}"
-        )
-        # 字号变化 → 标签行高/最小高度重算（防大字号标签被裁切）+ 重绘
-        self._track._recompute_metrics()
 
 
 class _ContentHeightLock(QObject):
@@ -345,6 +118,50 @@ class _ContentHeightLock(QObject):
         if event.type() == QEvent.Resize:
             self._apply()
         return False
+
+
+# 主题预览图缓存：{路径: (mtime, data URI)}。主题图解码 + 缩放 ~10ms/张，
+# 十来个主题每次重载都重算是白费；按 mtime 失效即可。
+_THEME_PREVIEW_CACHE: dict = {}
+
+
+def _theme_preview_uri(entry: dict) -> str:
+    """主题背景图 -> 内联 data URI（Servo 无 qrc scheme，只能用 data URI）
+
+    路径解析复用主题卡的 ``_resolve_theme_image_source``：qrc 路径直接用、
+    相对路径按主题目录拼接，否则 ``./img.png`` 这类引用整片取不到图。
+    """
+    import base64
+    import os
+
+    from PyQt5.QtCore import QBuffer, QIODevice, Qt
+    from PyQt5.QtGui import QImage
+
+    from app.widgets.cards.settings.theme_style_card import _resolve_theme_image_source
+
+    source = _resolve_theme_image_source(entry)
+    if not source:
+        return ""
+    try:
+        stamp = os.path.getmtime(source)
+    except OSError:
+        stamp = 0  # qrc 资源没有 mtime，固定键即可
+    cached = _THEME_PREVIEW_CACHE.get(source)
+    if cached and cached[0] == stamp:
+        return cached[1]
+    image = QImage(source)
+    if image.isNull():
+        return ""
+    image = image.scaled(
+        320, 150, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
+    )
+    buffer = QBuffer()
+    buffer.open(QIODevice.WriteOnly)
+    if not image.save(buffer, "JPEG", 82):
+        return ""
+    uri = "data:image/jpeg;base64," + base64.b64encode(bytes(buffer.data())).decode("ascii")
+    _THEME_PREVIEW_CACHE[source] = (stamp, uri)
+    return uri
 
 
 class LLMSettingsCard(SystemCardFrame):
@@ -946,40 +763,383 @@ class LLMSettingsCard(SystemCardFrame):
         security_layout.addStretch(1)
 
     def _build_appearance_page(self):
-        """外观样式页：浅色/主题风格/字号/字体/对话区宽度"""
+        """外观样式页：模式 / 主题 / 排版 / 动效 / 主题音乐，全部 Servo 渲染"""
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
+        if getattr(self, "appearanceWebSection", None) is not None:
+            return
         appearance_layout = self._page_layouts["appearance"]
+        appearance_layout.setContentsMargins(0, 4, 0, 4)
+        appearance_layout.setSpacing(0)
 
-        # 浅色模式、主题风格
-        self._setup_appearance_cards()
-        appearance_layout.addWidget(self.uiThemeModeCard)
-        appearance_layout.addWidget(self.uiThemeStyleCard)
-
-        # 主题音乐（无音乐的主题整卡隐藏；展开看歌单/单曲开关/当前播放）
-        self.uiMusicCard = ThemeMusicCard(self.cfg.ui_music_volume, parent=self)
-        # 配置项级监听：卡内滑块与其他入口（配置文件/云同步）都能同步到播放器
-        self.cfg.ui_music_volume.valueChanged.connect(self._on_music_volume_changed)
-        appearance_layout.addWidget(self.uiMusicCard)
-
-        # 系统关闭「动画效果」时的逃生口：全仓动效统一查 Animations.motion_enabled()
-        self.uiMotionCard = SwitchSettingCard(
-            AppIcon.SPEED_HIGH,
-            "始终播放动效",
-            "系统关闭动画效果时仍播放过渡动画",
-            configItem=self.cfg.ui_motion_always_on,
+        self.appearanceWebSection = SettingsWebPage(
+            self._appearance_schema(),
+            values_provider=self._appearance_values,
+            writers=self._appearance_writers(),
             parent=self,
         )
-        self.uiMotionCard.checkedChanged.connect(self._on_motion_override_changed)
-        appearance_layout.addWidget(self.uiMotionCard)
-
-        # 界面字号 + 全局字体
-        appearance_layout.addWidget(self.uiFontSizeCard)
-        self._setup_font_card()
-        appearance_layout.addWidget(self.uiFontCard)
-        appearance_layout.addWidget(self.llmFontCard)
-
-        # 对话区宽度
-        appearance_layout.addWidget(self.uiChatWidthCard)
+        appearance_layout.addWidget(self.appearanceWebSection)
         appearance_layout.addStretch(1)
+
+        # 播放态：曲目切换时更新「播放中」文案（不写配置，不进 schema）
+        player = self._music_player()
+        if player is not None:
+            try:
+                player.trackChanged.connect(self._on_music_track_changed)
+            except Exception as e:  # noqa: BLE001 - 播放器不可用不影响设置页
+                logger.warning(f"[LLMSettingsCard] 主题音乐信号连接失败: {e}")
+
+    def _appearance_schema(self) -> dict:
+        """外观页完整 schema（主题与曲目随当前主题变化，构建期生成）"""
+        sections = [
+            {
+                "title": "界面",
+                "rows": [
+                    {
+                        "type": "segmented",
+                        "key": "theme_mode",
+                        "title": "外观模式",
+                        "desc": "跟随系统，或固定深 / 浅",
+                        "options": [
+                            {"value": "auto", "label": "自动"},
+                            {"value": "dark", "label": "深色"},
+                            {"value": "light", "label": "浅色"},
+                        ],
+                    }
+                ],
+            },
+            {
+                "title": "",
+                "rows": [
+                    {
+                        "type": "swatch",
+                        "key": "theme_style",
+                        "title": "主题风格",
+                        "desc": "决定整体配色与底纹",
+                        "options": self._theme_swatch_options(),
+                    }
+                ],
+            },
+            {
+                "title": "排版",
+                "rows": [
+                    {
+                        "type": "ticks",
+                        "key": "font_size",
+                        "title": "界面字号",
+                        "desc": "统一调整界面与对话内容字号",
+                        "min": -5,
+                        "max": 10,
+                        "step": 1,
+                        "base": 14,
+                        "unit": "px",
+                        "hint": "点击档位直达 · 0 为基准（14px）",
+                    },
+                    {
+                        "type": "select",
+                        "key": "ui_font",
+                        "title": "界面字体",
+                        "desc": "用于导航、菜单和设置控件",
+                        "font": True,
+                        "options": self._font_options(),
+                    },
+                    {
+                        "type": "select",
+                        "key": "llm_font",
+                        "title": "对话字体",
+                        "desc": "用于提问和回答的正文",
+                        "font": True,
+                        "options": self._font_options(),
+                    },
+                    {
+                        "type": "select",
+                        "key": "chat_width",
+                        "title": "对话区宽度",
+                        "desc": "窗口过宽时限制内容宽度并居中",
+                        "options": [
+                            {"value": "narrow", "label": "窄"},
+                            {"value": "standard", "label": "标准"},
+                            {"value": "wide", "label": "宽"},
+                            {"value": "full", "label": "不限宽"},
+                        ],
+                    },
+                ],
+            },
+            {
+                "title": "动效",
+                "rows": [
+                    {
+                        "type": "switch",
+                        "key": "motion",
+                        "title": "始终播放动效",
+                        "desc": "系统关闭动画效果时仍播放过渡动画",
+                    }
+                ],
+            },
+        ]
+        # 音乐紧跟主题：它是主题自带的属性，离得远会让人找不到
+        music = self._music_section()
+        if music is not None:
+            sections.insert(2, music)
+        return {"sections": sections}
+
+    def _music_section(self) -> dict | None:
+        """主题音乐：当前主题没有可用曲目时整块不出现"""
+        tracks = self._music_tracks()
+        if not tracks:
+            return None
+        playing = self._current_music_track()
+        items = [
+            {
+                "key": f"track:{index}",
+                "label": name,
+                "playing": path == playing,
+            }
+            for index, (path, name) in enumerate(tracks)
+        ]
+        return {
+            "title": "主题音乐",
+            "desc": "关闭的曲目不会被播放，选择按插件记在 plugin_data",
+            "rows": [
+                {
+                    "type": "range",
+                    "key": "music_volume",
+                    "title": "音量",
+                    "desc": "背景音乐音量，0 为静音",
+                    "min": 0,
+                    "max": 100,
+                    "step": 1,
+                    "unit": "%",
+                },
+                {
+                    "type": "list",
+                    "key": "music_tracks",
+                    "title": "",
+                    "items": items,
+                },
+            ],
+        }
+
+    def _music_tracks(self) -> tuple:
+        """当前主题的曲目清单 [(path, name), ...]"""
+        from app.utils import theme_music_store
+        from app.utils.theme_manager import theme_manager
+
+        try:
+            theme_id = theme_manager.get_current_theme_id()
+            return tuple(theme_music_store.theme_tracks(theme_id))
+        except Exception as e:  # noqa: BLE001 - 取不到就当作没有音乐
+            logger.warning(f"[LLMSettingsCard] 读取主题曲目失败: {e}")
+            return ()
+
+    def _current_music_track(self) -> str:
+        player = self._music_player()
+        try:
+            return str(player.current_track() or "") if player is not None else ""
+        except Exception:  # noqa: BLE001
+            return ""
+
+    @staticmethod
+    def _music_player():
+        try:
+            from app.widgets.theme_music_player import ThemeMusicPlayer
+
+            return ThemeMusicPlayer.instance()
+        except Exception:  # noqa: BLE001 - 播放器未初始化
+            return None
+
+    def _appearance_writers(self) -> dict:
+        """外观页配置写入表（曲目开关按序号动态展开）"""
+        writers = {
+            "theme_mode": self._write_theme_mode,
+            "theme_style": self._write_theme_style,
+            "font_size": self._write_font_size,
+            "ui_font": lambda v: self._write_font(self.cfg.ui_font_family, v),
+            "llm_font": lambda v: self._write_font(self.cfg.llm_font_family, v),
+            "chat_width": lambda v: self._write_appearance_option(self.cfg.ui_chat_width, v),
+            "motion": self._write_motion,
+            "music_volume": self._write_music_volume,
+        }
+        for index, (path, _name) in enumerate(self._music_tracks()):
+            writers[f"track:{index}"] = lambda v, p=path: self._write_track_enabled(p, v)
+        return writers
+
+    def _write_music_volume(self, raw: str) -> None:
+        try:
+            value = int(float(raw))
+        except (TypeError, ValueError):
+            return
+        if int(self.cfg.ui_music_volume.value) != value:
+            self.cfg.set(self.cfg.ui_music_volume, value, save=True)
+        self._on_music_volume_changed(value)
+
+    def _write_track_enabled(self, path: str, raw: str) -> None:
+        """单曲开关：禁用清单按主题存在 plugin_data"""
+        from app.utils import theme_music_store
+        from app.utils.theme_manager import theme_manager
+
+        enabled = str(raw).lower() == "true"
+        theme_id = theme_manager.get_current_theme_id()
+        disabled = set(theme_music_store.load_disabled(theme_id))
+        if enabled:
+            disabled.discard(path)
+        else:
+            disabled.add(path)
+        theme_music_store.save_disabled(theme_id, disabled)
+        player = self._music_player()
+        if player is not None:
+            try:
+                player.set_disabled_tracks(disabled)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[LLMSettingsCard] 更新禁用曲目失败: {e}")
+
+    def _sync_music_playing(self) -> None:
+        """按播放器当前曲目刷新列表高亮（进页时兜底，不依赖 trackChanged）"""
+        section = getattr(self, "appearanceWebSection", None)
+        if section is None:
+            return
+        playing = self._current_music_track()
+        index = -1
+        for i, (path, _name) in enumerate(self._music_tracks()):
+            if path == playing:
+                index = i
+                break
+        section.set_list_playing("music_tracks", index)
+
+    def _on_music_track_changed(self, path: str) -> None:
+        """播放切曲：只挪「正在播放」高亮，不重建页面"""
+        section = getattr(self, "appearanceWebSection", None)
+        if section is None or not path:
+            return
+        for index, (track_path, _name) in enumerate(self._music_tracks()):
+            if track_path == path:
+                section.set_list_playing("music_tracks", index)
+                return
+        section.set_list_playing("music_tracks", -1)
+
+    def _theme_swatch_options(self) -> list:
+        """当前深浅模式下的主题色块：真实预览图优先，缺图才退回渐变底"""
+        from app.widgets.cards.settings.theme_style_card import collect_theme_entries
+
+        is_light = bool(self.cfg.ui_light_mode.value)
+        options = []
+        for entry in collect_theme_entries(is_light):
+            start = entry.get("grad_start") or entry.get("accent")
+            end = entry.get("grad_end") or entry.get("accent")
+            bg = f"linear-gradient(135deg, {start}, {end})" if start and end else "transparent"
+            dots = [entry.get("accent")] if entry.get("accent") else []
+            label = entry.get("name") or entry.get("id")
+            badges = []
+            if entry.get("has_video"):
+                badges.append("video")
+            if entry.get("has_music"):
+                badges.append("music")
+            options.append(
+                {
+                    "value": entry["id"],
+                    "label": label,
+                    "bg": bg,
+                    "dots": dots,
+                    "badges": badges,
+                    "image": _theme_preview_uri(entry),
+                }
+            )
+        return options
+
+    def _font_options(self) -> list:
+        """系统字体列表；空值 = 跟随系统"""
+        from PyQt5.QtGui import QFontDatabase
+
+        options = [{"value": "", "label": "跟随系统"}]
+        try:
+            families = QFontDatabase().families()
+        except Exception:  # noqa: BLE001 - 取不到字体库时只留「跟随系统」
+            return options
+        options.extend({"value": name, "label": name} for name in families)
+        return options
+
+    def _appearance_values(self) -> dict:
+        """外观页的配置快照"""
+        from app.utils import theme_mode
+        from app.utils.design_tokens import _LEGACY_FONT_SIZE_KEYS
+        from app.utils.design_tokens import _DEFAULT_FONT_SIZE_KEY, FONT_SIZE_OPTIONS
+
+        mode = str(self.cfg.ui_theme_mode.value or theme_mode.MODE_AUTO)
+        if mode not in theme_mode.MODES:
+            mode = theme_mode.MODE_AUTO
+        key = self.cfg.ui_font_size.value
+        key = _LEGACY_FONT_SIZE_KEYS.get(key, key)
+        if key not in FONT_SIZE_OPTIONS:
+            key = _DEFAULT_FONT_SIZE_KEY
+        return {
+            "theme_mode": mode,
+            "theme_style": str(self.cfg.ui_theme_style.value or ""),
+            "font_size": int(key),
+            "ui_font": str(self.cfg.ui_font_family.value or ""),
+            "llm_font": str(self.cfg.llm_font_family.value or ""),
+            "chat_width": str(self.cfg.ui_chat_width.value or "standard"),
+            "motion": bool(self.cfg.ui_motion_always_on.value),
+            "music_volume": int(self.cfg.ui_music_volume.value or 0),
+            **self._track_values(),
+        }
+
+    def _track_values(self) -> dict:
+        """曲目开关的当前状态（True = 启用）"""
+        from app.utils import theme_music_store
+        from app.utils.theme_manager import theme_manager
+
+        try:
+            theme_id = theme_manager.get_current_theme_id()
+            disabled = set(theme_music_store.load_disabled(theme_id))
+        except Exception:  # noqa: BLE001
+            return {}
+        return {
+            f"track:{index}": path not in disabled
+            for index, (path, _name) in enumerate(self._music_tracks())
+        }
+
+    def _write_theme_mode(self, raw: str) -> None:
+        """外观模式：写两个配置项 + 对齐主题 + 广播窗口刷新
+
+        色块墙的重建交给 ui_light_mode 的 valueChanged → _on_light_mode_changed
+        → _rebuild_theme_swatches；这里再 reload 一次会变成同一帧两次 setHtml。
+        """
+        from app.utils import theme_mode
+
+        if str(self.cfg.ui_theme_mode.value) == str(raw):
+            return
+        theme_mode.set_mode(str(raw))
+
+    def _write_theme_style(self, raw: str) -> None:
+        if str(self.cfg.ui_theme_style.value) == str(raw):
+            return
+        self.cfg.set(self.cfg.ui_theme_style, str(raw), save=True)
+
+    def _write_font_size(self, raw: str) -> None:
+        try:
+            value = str(int(float(raw)))
+        except (TypeError, ValueError):
+            return
+        if str(self.cfg.ui_font_size.value) == value:
+            return
+        self.cfg.set(self.cfg.ui_font_size, value, save=True)
+
+    def _write_font(self, item, raw: str) -> None:
+        value = str(raw or "")
+        if str(item.value or "") == value:
+            return
+        self.cfg.set(item, value, save=True)
+
+    def _write_appearance_option(self, item, raw: str) -> None:
+        if str(item.value) == str(raw):
+            return
+        self.cfg.set(item, str(raw), save=True)
+
+    def _write_motion(self, raw: str) -> None:
+        value = str(raw).lower() == "true"
+        if bool(self.cfg.ui_motion_always_on.value) != value:
+            self.cfg.set(self.cfg.ui_motion_always_on, value, save=True)
+        self._on_motion_override_changed(value)
 
     def _build_update_page(self):
         """版本更新页：开关与手动检查走 Servo 渲染，代理配置仍为 QWidget"""
@@ -1701,6 +1861,9 @@ class LLMSettingsCard(SystemCardFrame):
             return
         self._current_tab = tab_id
         self._pages_stack.setCurrentWidget(self._page_widgets[tab_id])
+        if tab_id == "appearance":
+            # 播放器可能在本页构建之后才加载曲目，进页时补一次「正在播放」
+            self._sync_music_playing()
         self._update_nav_styles()
         self._apply_fullwidth_mode(tab_id)
         self._expand_page_cards(tab_id)
@@ -2261,137 +2424,6 @@ class LLMSettingsCard(SystemCardFrame):
             except Exception as e:  # noqa: BLE001 - 视图已销毁/进程重启中
                 logger.warning(f"[LLMSettingsCard] Web 区块刷新失败: {e}")
 
-    def _setup_appearance_cards(self):
-        self.uiFontSizeCard = FontSizeStepperCard(
-            get_icon("字体大小"),
-            "界面字号",
-            "统一调整界面与对话内容字号",
-            self.cfg,
-            self,
-        )
-        self.uiChatWidthCard = OptionsSettingCard(
-            self.cfg.ui_chat_width,
-            AppIcon.LAYOUT,
-            "对话区宽度",
-            "窗口过宽时限制内容宽度并居中",
-            texts=["窄", "标准", "宽", "不限宽"],
-            parent=self,
-        )
-        # 深浅是三态（自动 / 深 / 浅），布尔开关表达不了「跟随系统」，
-        # 换自绘分段控件（见 theme_mode_card 模块）
-        self.uiThemeModeCard = ThemeModeSettingCard(self.cfg.ui_theme_mode, self)
-        self.uiThemeStyleCard = self._make_theme_style_card()
-
-    def _make_theme_style_card(self):
-        """构建主题风格卡（网格预览选择器，见 theme_style_card 模块）
-
-        条目采集与 validator 对齐统一走 prepare_theme_entries；主题源变化时
-        卡片自己监听 theme_manager.on_reload 重建网格。
-        """
-        is_light = bool(self.cfg.ui_light_mode.value)
-        entries = prepare_theme_entries(self.cfg.ui_theme_style, self.cfg, is_light)
-        if not entries:
-            return getattr(self, "uiThemeStyleCard", None)
-        return ThemeStyleCard(
-            self.cfg.ui_theme_style,
-            entries,
-            self.cfg,
-            is_light=is_light,
-            icon=get_icon("主题风格"),
-            parent=self,
-        )
-
-    def _on_motion_override_changed(self, checked: bool) -> None:
-        """动效覆盖切换 → 丢弃系统偏好探测缓存
-
-        配置值本身实时生效，清缓存是为了让「关闭覆盖」时重新读一次系统
-        开关（用户可能在运行期动过系统设置），而不是沿用启动时的旧值。
-        """
-        Animations.refresh_reduce_motion()
-
-    def _on_music_volume_changed(self, value: int) -> None:
-        """主题音乐音量滑块 → 播放器（value 为 0~100）"""
-        try:
-            from app.widgets.theme_music_player import ThemeMusicPlayer
-
-            ThemeMusicPlayer.instance().set_volume(value / 100.0)
-        except Exception:
-            pass
-
-    def _rebuild_theme_style_card(self) -> None:
-        """按当前深浅模式重建主题风格卡（选项动态过滤），保持原布局位置"""
-        if "appearance" not in self._page_ready:
-            # 外观页未构造时无需重建：builder 构建时按当前配置取主题集（响应式）
-            return
-        old = getattr(self, "uiThemeStyleCard", None)
-        new_card = self._make_theme_style_card()
-        if new_card is None or new_card is old:
-            return
-        layout = self._page_layouts["appearance"]
-        idx = layout.indexOf(old) if old is not None else -1
-        if old is not None:
-            layout.removeWidget(old)
-            old.deleteLater()
-        if idx >= 0:
-            layout.insertWidget(idx, new_card)
-        else:
-            layout.addWidget(new_card)
-        self.uiThemeStyleCard = new_card
-
-    def _setup_font_card(self):
-        """创建字体设置卡片"""
-        from qfluentwidgets import SettingCard
-
-        class FontSettingCard(SettingCard):
-            def __init__(self, title, content, item, parent):
-                super().__init__(AppIcon.FONT, title, content, parent)
-                self.cfg = parent.cfg
-                self.item = item
-
-                self.fontCombo = NoWheelFontComboBox()
-                self.fontCombo.setFixedWidth(180)
-                self.fontCombo.setSizeAdjustPolicy(QFontComboBox.SizeAdjustPolicy.AdjustToContents)
-                self._apply_font_combo_style()
-                self.fontCombo.currentFontChanged.connect(self._on_font_changed)
-
-                self.hBoxLayout.addWidget(self.fontCombo)
-                self.hBoxLayout.addSpacing(16)
-                item.valueChanged.connect(self._sync_font)
-                self._sync_font()
-
-            def _sync_font(self):
-                self.fontCombo.blockSignals(True)
-                try:
-                    self.fontCombo.setCurrentFont(QFont(self.item.value or system_font_family()))
-                finally:
-                    self.fontCombo.blockSignals(False)
-
-            def _apply_font_combo_style(self):
-                self.fontCombo.setStyleSheet(ComboBoxStyles.dark_combo().replace("QComboBox", "QFontComboBox"))
-                self.fontCombo.view().setStyleSheet(ComboBoxStyles.dark_combo_dropdown())
-
-                view = self.fontCombo.view()
-                palette = view.palette()
-                palette.setColor(view.backgroundRole(), QColor(42, 42, 46))
-                view.setPalette(palette)
-                view.setAutoFillBackground(True)
-                view.setTextElideMode(Qt.ElideRight)
-
-            def refresh_style(self):
-                """主题变更时刷新字体下拉框样式"""
-                self._apply_font_combo_style()
-
-            def _on_font_changed(self, font):
-                self.cfg.set(self.item, font.family(), save=True)
-
-        self.uiFontCard = FontSettingCard("界面字体", "用于导航、菜单和设置控件。", self.cfg.ui_font_family, self)
-        self.llmFontCard = FontSettingCard(
-            "对话字体",
-            "用于提问和回答的正文。",
-            self.cfg.llm_font_family,
-            self,
-        )
-
     def _on_close(self):
         self.setVisible(False)
         self.closed.emit()
@@ -2411,8 +2443,8 @@ class LLMSettingsCard(SystemCardFrame):
             # 深浅对齐由 _reload_settings_on_main_thread 末尾的统一 apply_light 兜底。
             return
         apply_light(is_light)
-        # 重建主题风格卡（选项按新模式过滤）
-        self._rebuild_theme_style_card()
+        # 主题集按新模式过滤：换一批色块
+        self._rebuild_theme_swatches()
         # 触发全量刷新
         self._on_config_changed()
 
@@ -2509,9 +2541,36 @@ class LLMSettingsCard(SystemCardFrame):
     def refresh_theme_options(self):
         """热更新后刷新主题选项（外部由 _on_plugin_hot_reload 调用）"""
         try:
-            self._rebuild_theme_style_card()
+            self._rebuild_theme_swatches()
         except Exception as e:
             logger.warning(f"[ThemeStyleCard] 主题选项刷新失败: {e}")
+
+    def _on_motion_override_changed(self, checked: bool) -> None:
+        """动效覆盖切换 → 丢弃系统偏好探测缓存
+
+        配置值本身实时生效，清缓存是为了让「关闭覆盖」时重新读一次系统
+        开关（用户可能在运行期动过系统设置），而不是沿用启动时的旧值。
+        """
+        Animations.refresh_reduce_motion()
+
+    def _on_music_volume_changed(self, value: int) -> None:
+        """主题音乐音量滑块 → 播放器（value 为 0~100）"""
+        try:
+            from app.widgets.theme_music_player import ThemeMusicPlayer
+
+            ThemeMusicPlayer.instance().set_volume(value / 100.0)
+        except Exception:
+            pass
+
+    def _rebuild_theme_swatches(self):
+        """深浅模式或主题源变化：整页 schema 重建（色块与曲目都跟着换）"""
+        if "appearance" not in self._page_ready:
+            return
+        section = getattr(self, "appearanceWebSection", None)
+        if section is None:
+            return
+        section.set_schema(self._appearance_schema())
+        section.set_writers(self._appearance_writers())
 
     def _on_toggled(self, enabled: bool):
         """开机自启开关切换时：检查平台支持 + 更新注册表"""

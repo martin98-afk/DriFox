@@ -156,7 +156,7 @@ def make_terminal(shell, cwd, appearance, task=None):
     from .document import terminal_document_url
 
     view = ServoView()
-    document_url = terminal_document_url(view)
+    document_url = terminal_document_url(view, appearance["background"])
     view.setAcceptDrops(False)
     view.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
     channel = QWebChannel(view)
@@ -433,6 +433,7 @@ class TerminalPage(QWidget):
         cwd = str(Path(ctx.get("project_root") or Path.home()))
         key = (ctx.get("window_id"), ctx.get("project_name"), cwd)
         dark = ctx.get("is_dark", True)
+        colors = ctx.get("colors") or {}
         fallback = QFontInfo(QApplication.font())
         font_size = ctx.get("font_size") or fallback.pixelSize()
         appearance = {
@@ -441,8 +442,9 @@ class TerminalPage(QWidget):
             "size": font_size,
             "terminalFontSize": max(10, font_size - 1),
             "dark": dark,
-            "background": "#16191d" if dark else "#ffffff",
-            "foreground": "#e1e5ea" if dark else "#24292f",
+            # 终端画布不透明：取主题内容底色与主文字色，缺省才退回内置深浅色。
+            "background": colors.get("content_bg") or ("#16191d" if dark else "#ffffff"),
+            "foreground": colors.get("text_primary") or ("#e1e5ea" if dark else "#24292f"),
         }
         group = self._groups.get(key)
         if group is None:

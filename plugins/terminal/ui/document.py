@@ -11,8 +11,8 @@ from PyQt5.QtCore import QDir, QTemporaryFile, QUrl
 from app.utils.web_channel_client import web_channel_script
 
 
-@lru_cache(maxsize=1)
-def terminal_document() -> bytes:
+@lru_cache(maxsize=4)
+def terminal_document(background: str = "#16191d") -> bytes:
     web = Path(__file__).resolve().parents[1] / "web"
     scripts = {
         "xterm_js": (web / "vendor/xterm.js").read_text(encoding="utf-8"),
@@ -31,18 +31,19 @@ def terminal_document() -> bytes:
         **scripts,
         "script_hashes": " ".join(hashes),
         "xterm_css": (web / "vendor/xterm.css").read_text(encoding="utf-8"),
+        "background": background,
     }
     template = (web / "terminal.html").read_text(encoding="utf-8")
     return re.sub(r"\{\{(\w+)\}\}", lambda match: values[match[1]], template).encode()
 
 
-def terminal_document_url(parent) -> QUrl:
+def terminal_document_url(parent, background: str = "#16191d") -> QUrl:
     # 临时文档由视图持有，销毁视图时自动回收。避免 data URL 的页面大小上限。
     document = QTemporaryFile(QDir.temp().filePath("drifox-terminal-XXXXXX.html"), parent)
     if not document.open():
         raise OSError(document.errorString())
     try:
-        content = terminal_document()
+        content = terminal_document(background)
         if document.write(content) != len(content) or not document.flush():
             raise OSError(document.errorString())
         return QUrl.fromLocalFile(document.fileName())

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""临时验证：工作台撑满/退出撑满（跑完删除，不留在仓库）"""
+"""工作台撑满/退出撑满（标题栏扩展按钮）：几何与状态复位"""
 from __future__ import annotations
 
 import pytest
