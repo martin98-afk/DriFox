@@ -126,11 +126,11 @@ def test_import_phase_clean_and_construct_semantics():
 
 
 def test_entering_mcp_page_pulls_sdk_and_registers():
-    """进 MCP 页：懒构造拉起 mcp SDK，卡片补入手风琴列表（功能可用口径）"""
+    """进 MCP 页：懒构造拉起 mcp SDK，卡片构建为网页兼容层（功能可用口径）"""
     state = _run_probe()
     assert state["after_page_mcp_tools"] is True, "进 MCP 页必须拉起 mcp SDK（功能可用）"
     assert state["after_page_card_built"] is True, "进页后 mcpListCard 必须构建"
-    assert state["after_page_in_list_cards"] is True, "懒构造卡必须补入手风琴列表"
+    assert state["after_page_in_list_cards"] is False, "MCP 页已网页化，不再加入手风琴列表"
 
 
 def test_mcp_registered_in_lazy_page_builders():

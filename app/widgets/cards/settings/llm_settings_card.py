@@ -195,6 +195,724 @@ class _SkillsCardShim:
         self._card._refresh_skills_page(force=True)
 
 
+class _HookListBridge(QObject):
+    """兼容 controller / 热重载对旧 HookListSettingCard 的调用
+
+    Hooks 页迁 Servo 后不再有 Qt 列表卡，但全局卡控制器与热重载路径仍按旧
+    接口调用（_hook_manager / _hooks_config_file / _refresh / _add_hook /
+    update_toggle_state）并连接四条信号；本垫片把这些调用转给网页区块。
+    """
+
+    showAddHookCard = pyqtSignal()
+    showEditHookCard = pyqtSignal(str, dict)
+    hooksChanged = pyqtSignal()
+    hookToggled = pyqtSignal(str, bool)
+
+    def __init__(self, card, hook_manager) -> None:
+        super().__init__(card)
+        self._card = card
+        self._hook_manager = hook_manager
+        self._hooks_config_file = self._resolve_global_hooks_file()
+
+    @staticmethod
+    def _resolve_global_hooks_file():
+        from pathlib import Path
+
+        try:
+            from app.plugins.managers.plugin_manager import PluginManager
+
+            pm = PluginManager.get_instance()
+            if pm.is_initialized():
+                return pm.get_global_hooks_file()
+        except Exception:  # noqa: BLE001 - 插件系统未就绪时退回默认路径
+            pass
+        from app.utils.utils import get_app_data_dir
+
+        return Path(get_app_data_dir()) / "plugins" / "user-custom" / "hooks" / "hooks.json"
+
+    def _refresh(self, reload: bool = True) -> None:
+        """重建网页列表（reload 参数保留旧签名，schema 始终现读 HookManager）"""
+        section = self._card.__dict__.get("hooksWebSection")
+        if section is not None:
+            section.set_schema(self._card._hooks_schema())
+
+    def update_toggle_state(self, hook_id: str, enabled: bool) -> None:
+        """跨窗口同步单项开关：只回推值，不重建整页"""
+        section = self._card.__dict__.get("hooksWebSection")
+        if section is not None:
+            section.push_values({f"hook:{hook_id}": bool(enabled)})
+
+    def _add_hook(self, **kwargs) -> None:
+        self._card._hook_add(**kwargs)
+
+
+class _McpListBridge(QObject):
+    """MCP 列表迁 Servo 后的逻辑层
+
+    保留原 MCPListSettingCard 对外接口（_get_servers/_refresh/
+    refresh_connections/consume_hot_reload/_get_pm/_refresh_if_visible），
+    全局卡控制器与热重载路径照旧调用；视图操作改为网页增量更新（call_js），
+    编辑仍走 MCPEditCard（showAddCard/showEditCard 信号）。
+    """
+
+    showAddCard = pyqtSignal()
+    showEditCard = pyqtSignal(str, dict)
+    serversChanged = pyqtSignal()
+
+    # 后台线程 → 主线程桥接
+    _hotConnectResult = pyqtSignal(str, bool, str)
+    _tokenCountReady = pyqtSignal(str, dict)
+    _authorizeDone = pyqtSignal(str, bool, str, bool)
+    _unbindDone = pyqtSignal(str, bool, str)
+
+    # token 估算常驻 worker（跨实例复用，卡片重建不重建线程）
+    _token_worker_thread = None
+    _token_calc_queue = None
+
+    def __init__(self, card) -> None:
+        super().__init__(card)
+        self._card = card
+        self.cfg = Settings.get_instance()
+        self._token_calc_running = False
+        # 防抖：同一 server 只保留最后一次目标状态
+        self._switch_debounce_timer = QTimer(self)
+        self._switch_debounce_timer.setSingleShot(True)
+        self._switch_debounce_timer.setInterval(300)
+        self._switch_debounce_timer.timeout.connect(self._do_debounced_switch)
+        self._switch_debounce_timer.timeout.connect(self._do_debounced_global_switch)
+        self._pending_server_switches = {}
+        self._pending_global_switch = True
+        self._global_switch_pending = False
+        # 自触发抑制：本页开关操作不触发 watchfiles 热重载回刷（过期时间戳，自动失效）
+        self._suppress_hot_reload_until = 0.0
+        self._hot_reload_dirty = False
+        # 状态轮询：只在 MCP 页可见时跑
+        self._status_timer = QTimer(self)
+        self._status_timer.setInterval(3000)
+        self._status_timer.timeout.connect(self._refresh_status_dots)
+        self._status_timer.timeout.connect(self._update_mcp_token_count)
+
+        self._hotConnectResult.connect(self._on_hot_connect_result)
+        self._tokenCountReady.connect(self.setCount)
+        self._authorizeDone.connect(self._on_authorize_done)
+        self._unbindDone.connect(self._on_unbind_done)
+        QTimer.singleShot(500, self._refresh_status_dots)
+
+    # ── 数据源 ──────────────────────────────────────
+
+    def _section(self):
+        return self._card.__dict__.get("mcpWebSection")
+
+    def _get_pm(self):
+        from app.plugins.managers.plugin_manager import PluginManager
+
+        return PluginManager.get_instance()
+
+    def _get_servers(self) -> list:
+        pm = self._get_pm()
+        if pm.is_initialized():
+            return pm.get_mcp_servers()
+        return []
+
+    def _get_mcp_manager(self):
+        from app.tools.mcp_tools import MCPClientManager
+
+        return MCPClientManager.get_instance()
+
+    def _credential_plugin(self, name: str) -> str:
+        from pathlib import Path
+
+        server = next((s for s in self._get_servers() if s.get("name") == name), None)
+        source = str((server or {}).get("_source", ""))
+        if source and source.endswith(".json"):
+            return Path(source).parent.name
+        return ""
+
+    # ── 刷新 ────────────────────────────────────────
+
+    def _refresh(self) -> None:
+        """列表内容变化（增删改/热重载）：重建 schema"""
+        section = self._section()
+        if section is not None:
+            section.set_schema(self._card._mcp_schema())
+        self._refresh_status_dots()
+        self._update_mcp_token_count()
+
+    @staticmethod
+    def _state_badge(state: str) -> tuple:
+        from app.tools.mcp_tools import MCPState
+
+        if state == MCPState.CONNECTED:
+            return "已连接", "ok"
+        if state == MCPState.CONNECTING:
+            return "连接中", "warn"
+        if state == MCPState.FAILED:
+            return "连接失败", "danger"
+        if state == MCPState.AUTH_EXPIRED:
+            return "授权失效", "danger"
+        return "已关闭", "off"
+
+    def _refresh_status_dots(self) -> None:
+        """3s 轮询：批量回推每台服务器的连接状态（不重建列表）"""
+        from app.utils.window_drag_state import any_window_dragging
+
+        if any_window_dragging:
+            return
+        section = self._section()
+        if section is None:
+            return
+        try:
+            mgr = self._get_mcp_manager()
+            if not mgr:
+                return
+            status_map = {s["name"]: s for s in mgr.get_status()}
+            cfg_enabled = {s.get("name", ""): s.get("enabled", True) for s in self._get_servers()}
+            global_on = self.cfg.mcp_enabled.value
+            items = []
+            for name, enabled in cfg_enabled.items():
+                st = status_map.get(name)
+                if not global_on or st is None:
+                    text, tone = "已关闭", "off"
+                elif st.get("state") == "auth_expired":
+                    text, tone = "授权失效", "danger"
+                elif not enabled:
+                    text, tone = "已关闭", "off"
+                else:
+                    text, tone = self._state_badge(st.get("state", "disabled"))
+                items.append([name, text, tone])
+            if items:
+                section.call_js("__setMcpStates", items)
+        except Exception:
+            logger.debug("[MCP] 刷新状态徽章异常（卡片初始化时暂无可读状态）")
+
+    def setCount(self, text: str, per_server: dict = None) -> None:
+        """摘要（服务器计数 + token）+ 行内 token 占用"""
+        section = self._section()
+        if section is None:
+            return
+        section.call_js("__setMcpSummary", text)
+        counts = {}
+        for name, count in (per_server or {}).items():
+            counts[name] = f"~{count:,} tokens" if count else ""
+        if counts:
+            section.call_js("__setMcpTokensMap", counts)
+
+    def _set_auth_state(self, name: str, kind: str) -> None:
+        """授权按钮四态：authorize / authorizing / authorized / busy"""
+        section = self._section()
+        if section is None:
+            return
+        if kind == "authorizing":
+            section.call_js("__setMcpAuth", name, "中止", f"mcp:cancel:{name}", True)
+        elif kind == "authorized":
+            section.call_js("__setMcpAuth", name, "解绑", f"mcp:unbind:{name}", True)
+        elif kind == "busy":
+            section.call_js("__setMcpAuth", name, "处理中", "", False)
+        else:
+            section.call_js("__setMcpAuth", name, "授权", f"mcp:authorize:{name}", False)
+
+    # ── 热连接 ──────────────────────────────────────
+
+    def _hot_connect(self, name: str, config: dict, force: bool = False) -> None:
+        mgr = self._get_mcp_manager()
+        if not self.cfg.mcp_enabled.value:
+            return
+        if not force:
+            already = any(st["name"] == name and st["connected"] for st in mgr.get_status())
+            if already:
+                return
+
+        def on_done(n, success, error_msg=""):
+            self._hotConnectResult.emit(n, success, error_msg)
+
+        mgr.connect_server_background(name, config, on_done=on_done)
+
+    def _hot_disconnect(self, name: str) -> None:
+        self._get_mcp_manager().disconnect_server_background(name)
+
+    def _hot_disconnect_all(self) -> None:
+        self._get_mcp_manager().disconnect_all_background()
+
+    def _on_hot_connect_result(self, name: str, success: bool, error_msg: str = "") -> None:
+        self._refresh_status_dots()
+        if success:
+            logger.info(f"[MCP] '{name}' 热连接成功")
+            return
+        from app.widgets.tab_manager_window import TabManagerWindow
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        parent = TabManagerWindow.get_instance() or self._card.window()
+        hint = error_msg or "未知错误"
+        if hint == "服务器正在操作中，请稍后重试":
+            return
+        logger.warning(f"[MCP] '{name}' 热连接失败: {hint}")
+        InfoBar.error(
+            title=f"MCP 连接失败: {name}",
+            content=hint,
+            parent=parent,
+            duration=6000,
+            position=InfoBarPosition.BOTTOM,
+        )
+
+    # ── 授权 / 解绑 ─────────────────────────────────
+
+    def _on_authorize_server(self, name: str) -> None:
+        from pathlib import Path
+
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        server_cfg = next((s for s in self._get_servers() if s.get("name", "") == name), None)
+        if not server_cfg:
+            return
+        auth = server_cfg.get("auth") or {}
+        if auth.get("type") != "oauth":
+            return
+        src = str(server_cfg.get("_source", ""))
+        plugin = Path(src).parent.name if src.endswith(".json") else ""
+        if not plugin:
+            InfoBar.warning(
+                "无法授权",
+                "该服务器不在插件目录内，无法确定 token 存储位置。",
+                parent=self._card.window(),
+                duration=4000,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+
+        self._set_auth_state(name, "authorizing")
+
+        def _work():
+            from app.core.mcp_oauth import McpOAuthManager
+
+            _cancelled = False
+            try:
+                session = McpOAuthManager.get_instance().authorize(
+                    plugin, name, server_cfg.get("url", ""), auth
+                )
+                ok = session.status == "done"
+                msg = session.error or ""
+                _cancelled = session.status == "cancelled"
+            except Exception as e:  # noqa: BLE001 - 授权链路兜底
+                ok, msg = False, str(e)
+            self._authorizeDone.emit(name, ok, msg, _cancelled)
+
+        import threading
+
+        threading.Thread(target=_work, name=f"mcp-oauth-{name}", daemon=True).start()
+
+    def _on_cancel_authorize(self, name: str) -> None:
+        from pathlib import Path
+
+        server_cfg = next((s for s in self._get_servers() if s.get("name", "") == name), None)
+        src = str((server_cfg or {}).get("_source", ""))
+        plugin = Path(src).parent.name if src.endswith(".json") else ""
+        if not plugin:
+            return
+        from app.core.mcp_oauth import McpOAuthManager
+
+        try:
+            McpOAuthManager.get_instance().cancel(plugin, name)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[MCP] 中止授权失败 {name}: {e}")
+
+    def _on_authorize_done(self, name: str, ok: bool, error: str, cancelled: bool = False) -> None:
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        if ok:
+            self._clear_probe(name)
+        self._set_auth_state(name, "authorized" if ok else "authorize")
+        parent = self._card.window()
+        if ok:
+            InfoBar.success(
+                "授权成功",
+                f"「{name}」已授权，正在连接...",
+                parent=parent,
+                duration=3000,
+                position=InfoBarPosition.BOTTOM,
+            )
+            cfg = next((s for s in self._get_servers() if s.get("name", "") == name), None)
+            if cfg:
+                self._hot_connect(name, cfg, force=True)
+        elif cancelled:
+            InfoBar.info(
+                "已中止授权",
+                f"「{name}」的授权已中止，可随时重新发起。",
+                parent=parent,
+                duration=3000,
+                position=InfoBarPosition.BOTTOM,
+            )
+        else:
+            InfoBar.error(
+                "授权失败",
+                error or "授权未完成，请重试。",
+                parent=parent,
+                duration=5000,
+                position=InfoBarPosition.BOTTOM,
+            )
+
+    def _on_unbind_server(self, name: str) -> None:
+        from pathlib import Path
+
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        from app.widgets.common_dialogs import ConfirmDialog
+
+        confirmed = [False]
+        dialog = ConfirmDialog(
+            title="解绑授权",
+            content=f"确定要解除「{name}」的 OAuth 授权吗？\n将断开连接并清除本地保存的凭证，下次连接需重新授权。",
+            confirm_text="解绑",
+            cancel_text="取消",
+            parent=self._card.window(),
+        )
+        dialog.confirmed.connect(lambda: confirmed.__setitem__(0, True))
+        dialog.exec_()
+        if not confirmed[0]:
+            return
+
+        server_cfg = next((s for s in self._get_servers() if s.get("name", "") == name), None)
+        if not server_cfg:
+            return
+        src = str(server_cfg.get("_source", ""))
+        plugin = Path(src).parent.name if src.endswith(".json") else ""
+        if not plugin:
+            InfoBar.warning(
+                "无法解绑",
+                "该服务器不在插件目录内，无法定位已保存的凭证。",
+                parent=self._card.window(),
+                duration=4000,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+
+        self._hot_disconnect(name)
+        self._set_auth_state(name, "busy")
+
+        def _work():
+            from app.core.mcp_oauth import McpOAuthManager
+
+            try:
+                ok = McpOAuthManager.get_instance().revoke(plugin, name)
+                msg = "" if ok else "凭证清除失败，请查看日志"
+            except Exception as e:  # noqa: BLE001
+                ok, msg = False, str(e)
+            self._unbindDone.emit(name, ok, msg)
+
+        import threading
+
+        threading.Thread(target=_work, name=f"mcp-oauth-unbind-{name}", daemon=True).start()
+
+    def _on_unbind_done(self, name: str, ok: bool, error: str) -> None:
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        if ok:
+            self._clear_probe(name)
+        self._set_auth_state(name, "authorize")
+        parent = self._card.window()
+        if ok:
+            InfoBar.success(
+                "已解绑",
+                f"「{name}」的授权凭证已清除，下次连接需重新授权。",
+                parent=parent,
+                duration=3000,
+                position=InfoBarPosition.BOTTOM,
+            )
+        else:
+            InfoBar.error(
+                "解绑失败",
+                error or "凭证清除失败，请查看日志。",
+                parent=parent,
+                duration=5000,
+                position=InfoBarPosition.BOTTOM,
+            )
+
+    # ── 凭证 ────────────────────────────────────────
+
+    def _write_credential(self, name: str, value: str) -> None:
+        from app.tools.mcp_tools import set_credential
+
+        plugin = self._credential_plugin(name)
+        if not plugin:
+            return
+        if set_credential(plugin, name, value.strip()):
+            self._on_credential_saved(name)
+        else:
+            from qfluentwidgets import InfoBar
+
+            InfoBar.error(
+                title="保存失败",
+                content="写入插件配置时出错，详见日志",
+                parent=self._card.window(),
+            )
+
+    def _on_credential_saved(self, name: str) -> None:
+        """Key 保存后重连该服务器（先断开，下一轮事件循环再连）"""
+        servers = {s.get("name"): s for s in self._get_servers()}
+        config = servers.get(name)
+        if config is None or not config.get("enabled", True):
+            return
+        self._hot_disconnect(name)
+        QTimer.singleShot(0, lambda: self._hot_connect(name, config, force=True))
+
+    def _open_get_url(self, name: str) -> None:
+        import webbrowser
+
+        server = next((s for s in self._get_servers() if s.get("name") == name), None)
+        url = str(((server or {}).get("credential") or {}).get("getUrl") or "")
+        if not url:
+            return
+        try:
+            webbrowser.open(url)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[MCP] 打开申请页失败 {url}: {e}")
+
+    # ── 开关（防抖）─────────────────────────────────
+
+    def _on_global_switch(self, enabled: bool) -> None:
+        self._pending_global_switch = enabled
+        self._global_switch_pending = True
+        self._switch_debounce_timer.start()
+
+    def _do_debounced_global_switch(self) -> None:
+        if not self._global_switch_pending:
+            return
+        self._global_switch_pending = False
+        enabled = self._pending_global_switch
+        import time
+
+        self._suppress_hot_reload_until = time.time() + 3.0
+        self.cfg.set(self.cfg.mcp_enabled, enabled, save=True)
+        if enabled:
+            for s in self._get_servers():
+                if s.get("enabled", True):
+                    self._hot_connect(s.get("name", ""), s)
+        else:
+            self._hot_disconnect_all()
+        self._refresh_status_dots()
+        self._update_mcp_token_count()
+
+    def _on_enabled_changed(self, name: str, enabled: bool) -> None:
+        self._pending_server_switches[name] = enabled
+        self._switch_debounce_timer.start()
+
+    def _do_debounced_switch(self) -> None:
+        if not self._pending_server_switches:
+            return
+        tasks = dict(self._pending_server_switches)
+        self._pending_server_switches.clear()
+        import time
+
+        self._suppress_hot_reload_until = time.time() + 3.0
+        servers = self._get_servers()
+        pm = self._get_pm()
+        for name, enabled in tasks.items():
+            server_data = next((s for s in servers if s.get("name") == name), None)
+            if server_data:
+                server_data["enabled"] = enabled
+                pm.update_mcp_server(name, server_data)
+        for name, enabled in tasks.items():
+            if enabled and self.cfg.mcp_enabled.value:
+                server_data = next((s for s in servers if s.get("name") == name), {})
+                self._hot_connect(name, server_data, force=True)
+            else:
+                self._hot_disconnect(name)
+        self._refresh_status_dots()
+        self._update_mcp_token_count()
+
+    # ── 增删改 ──────────────────────────────────────
+
+    def _on_remove_server(self, name: str) -> None:
+        from qfluentwidgets import InfoBar
+
+        from app.widgets.common_dialogs import ConfirmDialog
+
+        server_data = next((s for s in self._get_servers() if s.get("name") == name), None)
+        if server_data and not self._is_user_added(server_data):
+            InfoBar.warning(
+                title="不可删除",
+                content=f"「{name}」由插件提供，无法删除。停用请直接关闭开关，或禁用该插件。",
+                parent=self._card.window(),
+            )
+            return
+        confirmed = [False]
+        dialog = ConfirmDialog(
+            title="删除 MCP 服务器",
+            content=f"确定要删除 MCP 服务器「{name}」吗？\n删除后将不再出现在列表中。",
+            confirm_text="删除",
+            cancel_text="取消",
+            parent=self._card.window(),
+        )
+        dialog.confirmed.connect(lambda: confirmed.__setitem__(0, True))
+        dialog.exec_()
+        if confirmed[0]:
+            self._hot_disconnect(name)
+            self._get_pm().remove_mcp_server(name)
+            self._refresh()
+
+    @staticmethod
+    def _is_user_added(data: dict) -> bool:
+        from pathlib import Path
+
+        source = data.get("_source", "")
+        if not source or not str(source).endswith(".json"):
+            return True
+        return Path(str(source)).parent.name == "user-custom"
+
+    def _show_edit_dialog(self, name: str) -> None:
+        from qfluentwidgets import InfoBar
+
+        server_data = next((s for s in self._get_servers() if s.get("name") == name), None)
+        if not server_data:
+            return
+        if not self._is_user_added(server_data):
+            InfoBar.warning(
+                title="不可编辑",
+                content=f"「{name}」由插件提供，配置随插件更新。如需修改请编辑插件目录下的 .mcp.json。",
+                parent=self._card.window(),
+            )
+            return
+        self.showEditCard.emit(name, server_data)
+
+    # ── 门禁 / 探活 / 补连 ──────────────────────────
+
+    def _mcp_gate_key(self, name: str) -> str:
+        from app.core.tools.mcp_lsp_safety import derive_gate_key
+
+        config = next((s for s in self._get_servers() if s.get("name") == name), {})
+        return derive_gate_key("mcp", name, config)
+
+    def _kick_probe(self) -> None:
+        try:
+            if not self.cfg.mcp_enabled.value:
+                return
+            self._get_mcp_manager().probe_servers_background()
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[MCP] 触发探活失败: {e}")
+
+    def _clear_probe(self, name: str) -> None:
+        try:
+            self._get_mcp_manager().clear_probe(name)
+            self._refresh_status_dots()
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[MCP] 清除探活结果失败 {name}: {e}")
+
+    def refresh_connections(self) -> None:
+        """重新连接所有已启用但未连接的服务器"""
+        from app.core.tools.mcp_lsp_safety import is_pending_confirm_by_key, is_session_denied
+
+        mgr = self._get_mcp_manager()
+        servers = self._get_servers()
+        if not self.cfg.mcp_enabled.value:
+            return
+        status_list = mgr.get_status()
+        for s in servers:
+            if not s.get("enabled", True):
+                continue
+            name = s.get("name", "")
+            key = self._mcp_gate_key(name) if s.get("command") else ""
+            if is_pending_confirm_by_key(key) or is_session_denied(key):
+                continue
+            already = any(st["name"] == name and st["connected"] for st in status_list)
+            if not already:
+                self._hot_connect(name, s, force=True)
+
+    def _refresh_if_visible(self) -> None:
+        if self._card.isVisible() and self._card.__dict__.get("_current_tab") == "mcp":
+            self._refresh()
+        else:
+            self._hot_reload_dirty = True
+
+    def consume_hot_reload(self) -> bool:
+        import time
+
+        now = time.time()
+        if now < self._suppress_hot_reload_until:
+            self._suppress_hot_reload_until = 0.0
+            return True
+        self._suppress_hot_reload_until = 0.0
+        return False
+
+    def _sync_status_timer(self) -> None:
+        """状态轮询只在 MCP 页可见时跑"""
+        visible = self._card.isVisible() and self._card.__dict__.get("_current_tab") == "mcp"
+        if visible:
+            self._status_timer.start()
+            self._kick_probe()
+            if self._hot_reload_dirty:
+                self._hot_reload_dirty = False
+                QTimer.singleShot(0, self._refresh)
+        else:
+            self._status_timer.stop()
+
+    # ── token 估算（常驻 worker）────────────────────
+
+    def _update_mcp_token_count(self) -> None:
+        if getattr(self, "_token_calc_running", False):
+            return
+        self._token_calc_running = True
+        import queue
+        import threading
+
+        cls = _McpListBridge
+        if cls._token_worker_thread is None or not cls._token_worker_thread.is_alive():
+            if cls._token_calc_queue is None:
+                cls._token_calc_queue = queue.Queue(maxsize=1)
+            t = threading.Thread(target=cls._token_worker_loop, name="mcp-token-calc", daemon=True)
+            cls._token_worker_thread = t
+            t.start()
+        import weakref
+
+        try:
+            cls._token_calc_queue.put_nowait(weakref.ref(self))
+        except Exception:  # noqa: BLE001 - 单飞队列满即丢弃本次
+            pass
+
+    @staticmethod
+    def _token_worker_loop() -> None:
+        import queue
+
+        from PyQt5 import sip
+
+        q = _McpListBridge._token_calc_queue
+        while True:
+            ref = q.get()
+            bridge = ref() if ref is not None else None
+            if bridge is None:
+                continue
+            try:
+                if sip.isdeleted(bridge):
+                    continue
+                import json as _json
+
+                from app.core.infra.token_estimator import estimate_tokens
+
+                servers = bridge._get_servers()
+                count = len(servers)
+                enabled_count = sum(1 for s in servers if s.get("enabled", True))
+                base = f"{enabled_count}/{count}"
+                mgr = bridge._get_mcp_manager()
+                token_count = 0
+                per_server = {}
+                if mgr and bridge.cfg.mcp_enabled.value:
+                    for name, schemas in mgr.get_tool_schemas_by_server().items():
+                        if not schemas:
+                            continue
+                        n = estimate_tokens(_json.dumps(schemas, ensure_ascii=False))
+                        per_server[name] = n
+                        token_count += n
+                bridge._tokenCountReady.emit(f"{base} · ~{token_count:,} tokens", per_server)
+            except RuntimeError:
+                pass
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"[MCP] token 估算后台计算失败: {e}")
+            finally:
+                try:
+                    if not sip.isdeleted(bridge):
+                        bridge._token_calc_running = False
+                except (RuntimeError, TypeError):
+                    pass
+
+
 class LLMSettingsCard(SystemCardFrame):
     """大模型设置卡片 - 固定边框 + 垂直列表布局"""
 
@@ -452,8 +1170,9 @@ class LLMSettingsCard(SystemCardFrame):
 
         # ════ Hooks 页 ════
         # [PERF L3/#34] Hooks 页整体下沉懒构造（同 MCP 页模式）：hook_setting_card
-        # 模块首次加载 + HookListSettingCard 构造实测 ~400ms，随主卡构造启动纯属
-        # 浪费（用户可能整场会话不进 Hooks 页）。首次进页时才构建。
+        # 模块首次加载 + 列表构造实测 ~400ms，随主卡构造启动纯属浪费（用户可能
+        # 整场会话不进 Hooks 页）。首次进页时才构建；列表本体已迁 Servo，
+        # hookListCard 仅为旧接口兼容层（_HookListBridge）。
         self.hookListCard = None
 
         # ════ MCP 页 ════
@@ -858,7 +1577,7 @@ class LLMSettingsCard(SystemCardFrame):
                 "desc": "允许桌面界面的 OpenGL 控件共享资源，重启后生效",
             }
         )
-        return {"sections": [{"title": "渲染与性能", "rows": rows}]}
+        return {"sections": [{"title": "", "desc": "网页内核与桌面图形后端；改动需重启生效", "rows": rows}]}
 
     def _render_values(self) -> dict:
         from app.utils.render_env import describe_applied
@@ -1900,7 +2619,9 @@ class LLMSettingsCard(SystemCardFrame):
             {
                 "sections": [
                     {
-                        "title": "版本更新",
+                        # 页面标题已是「更新」，区块不再重复一层标题
+                        "title": "",
+                        "desc": "检查与安装新版本",
                         "rows": [
                             {
                                 "type": "switch",
@@ -1929,7 +2650,7 @@ class LLMSettingsCard(SystemCardFrame):
                             {
                                 "type": "radio",
                                 "key": "update_proxy_mode",
-                                "title": "更新下载代理",
+                                "title": "代理方式",
                                 "desc": "决定安装包下载走哪条网络路径",
                                 "options": [
                                     {
@@ -2180,69 +2901,560 @@ class LLMSettingsCard(SystemCardFrame):
             logger.warning(f"[LLMSettingsCard] 插件设置页刷新失败: {e}")
 
     def _build_mcp_page(self):
-        """MCP 页懒构造（首次进入时才拉 mcp_setting_card 模块 = mcp SDK 全家桶）。
+        """MCP 页：Servo 列表（分组/状态/开关/凭证/授权）+ 原 Qt 编辑卡
 
-        下沉收益：主卡 import/构造不再拉 mcp SDK（cum 598.9ms）与 mcp-eventloop
-        常驻线程——用户可能整场会话不进 MCP 页。构造后补入手风琴列表（单卡增量
-        包装，防 _apply_list_accordion 整表重跑造成 setExpand 套娃）。
+        列表迁网页后保留 mcpListCard 兼容层：全局卡控制器与热重载路径按旧接口
+        调用 _get_servers/_refresh/refresh_connections/consume_hot_reload，
+        编辑仍走 MCPEditCard（showAddCard/showEditCard 信号）。
         """
-        from app.widgets.cards.settings.mcp_setting_card import MCPListSettingCard
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
 
-        mcp_layout = self._page_layouts["mcp"]
-        self.mcpListCard = MCPListSettingCard(
-            icon=get_icon("MCP"),
-            title="MCP 服务器",
-            content="管理 MCP Server 连接",
+        if self.__dict__.get("mcpWebSection") is not None:
+            return
+        layout = self._page_layouts["mcp"]
+        layout.setContentsMargins(0, 4, 0, 4)
+        layout.setSpacing(0)
+
+        bridge = _McpListBridge(self)
+        self.mcpListCard = bridge
+        bridge.showAddCard.connect(self.showAddCard)
+        bridge.showEditCard.connect(self.showEditCard)
+
+        self.mcpWebSection = SettingsWebPage(
+            self._mcp_schema(),
+            values_provider=self._mcp_values,
+            writers={"*": self._write_mcp_value},
+            actions={"*": self._mcp_action_dispatch},
             parent=self,
         )
-        mcp_layout.addWidget(self.mcpListCard)
-        mcp_layout.addStretch(1)
-        self._list_cards.append(self.mcpListCard)
-        self._wrap_list_card_accordion(self.mcpListCard)
-        # 信号链补接（#35）：卡片构建时把自身信号转发到主卡信号——controller 在
-        # ensure_settings_popup 接线期连的是主卡信号（懒态安全），进页后链路接通
-        self.mcpListCard.showAddCard.connect(self.showAddCard)
-        self.mcpListCard.showEditCard.connect(self.showEditCard)
+        layout.addWidget(self.mcpWebSection)
+        layout.addStretch(1)
+        bridge._sync_status_timer()
+
+    # ── MCP 页数据/动作（Servo 列表）─────────────────────────
+
+    def _mcp_bridge(self):
+        bridge = self.__dict__.get("mcpListCard")
+        return bridge if isinstance(bridge, _McpListBridge) else None
+
+    def _mcp_schema(self) -> dict:
+        from app.widgets.cards.settings.mcp_setting_card import (
+            _MCP_TYPE_GROUPS,
+            MCPServerRow,
+        )
+
+        bridge = self._mcp_bridge()
+        servers = bridge._get_servers() if bridge is not None else []
+        global_on = bool(self.cfg.mcp_enabled.value)
+        status_map = {}
+        if bridge is not None:
+            try:
+                status_map = {s["name"]: s for s in bridge._get_mcp_manager().get_status()}
+            except Exception:  # noqa: BLE001 - 管理器未就绪时按未连接渲染
+                status_map = {}
+
+        buckets = {}
+        for data in servers:
+            buckets.setdefault(data.get("type") or "stdio", []).append(data)
+
+        groups = []
+        ordered = list(_MCP_TYPE_GROUPS)
+        known = {key for key, _title in ordered}
+        for type_key in buckets:
+            if type_key not in known:
+                ordered.append((type_key, f"其他 · {type_key}"))
+        for type_key, title in ordered:
+            group_servers = buckets.get(type_key)
+            if not group_servers:
+                continue
+            items = [
+                self._mcp_item(data, global_on, status_map, MCPServerRow)
+                for data in group_servers
+            ]
+            groups.append({"key": type_key, "label": title, "items": items})
+
+        summary = ""
+        if bridge is not None:
+            enabled_count = sum(1 for s in servers if s.get("enabled", True))
+            summary = f"{enabled_count}/{len(servers)}"
+        return {
+            "sections": [
+                {
+                    # 页面标题已是「MCP」，区块不再重复一层标题
+                    "title": "",
+                    "desc": "管理 MCP Server 连接；开关即时生效，添加与编辑沿用原卡片",
+                    "rows": [
+                        {
+                            "type": "mcp",
+                            "key": "mcp_list",
+                            "groups": groups,
+                            "summary": summary,
+                            "global_key": "mcp_global",
+                            "global_label": "总开关",
+                            "search_placeholder": "搜索服务器 / 命令 / URL",
+                            "empty": "暂无 MCP 服务器，点「添加」创建",
+                            "add_label": "添加",
+                            "add_action": "mcp:add",
+                        }
+                    ],
+                }
+            ]
+        }
+
+    def _mcp_item(self, data: dict, global_on: bool, status_map: dict, row_cls) -> dict:
+        name = data.get("name", "")
+        server_type = data.get("type", "stdio")
+        if server_type == "stdio":
+            desc = f"{data.get('command', '')} {' '.join(data.get('args', []))}".strip()
+        else:
+            desc = data.get("url", "")
+        enabled = bool(data.get("enabled", True))
+        st = status_map.get(name)
+        if not global_on or st is None:
+            badge, tone = "已关闭", "off"
+        elif st.get("state") == "auth_expired":
+            badge, tone = "授权失效", "danger"
+        elif not enabled:
+            badge, tone = "已关闭", "off"
+        else:
+            badge, tone = _McpListBridge._state_badge(st.get("state", "disabled"))
+
+        auth_item = None
+        if (data.get("auth") or {}).get("type") == "oauth":
+            authorized = row_cls._has_oauth_token(data)
+            auth_item = {
+                "label": "解绑" if authorized else "授权",
+                "action": f"mcp:unbind:{name}" if authorized else f"mcp:authorize:{name}",
+                "danger": authorized,
+            }
+
+        cred_item = None
+        cred = data.get("credential")
+        if isinstance(cred, dict) and cred:
+            bridge = self._mcp_bridge()
+            plugin = bridge._credential_plugin(name) if bridge is not None else ""
+            value = ""
+            if plugin:
+                try:
+                    from app.tools.mcp_tools import get_credential
+
+                    value = get_credential(plugin, name) or ""
+                except Exception:  # noqa: BLE001
+                    value = ""
+            cred_item = {
+                "label": cred.get("label") or "Key",
+                "placeholder": cred.get("placeholder") or "粘贴 Key 后自动保存",
+                "value": value,
+                "get_url": cred.get("getUrl") or "",
+            }
+
+        return {
+            "key": f"mcp:{name}",
+            "name": name,
+            "icon": self._mcp_icon_uri(data),
+            "desc": desc,
+            "badge": badge,
+            "tone": tone,
+            "tokens": "",
+            "checked": enabled,
+            "editable": row_cls._is_user_added(data),
+            "auth": auth_item,
+            "cred": cred_item,
+            "search": f"{name} {desc} {server_type}",
+        }
+
+    _MCP_ICON_CACHE: dict = {}
+
+    @classmethod
+    def _mcp_icon_uri(cls, data: dict) -> str:
+        """插件图标 → PNG data URI（网页 <img> 用），按名称+主题缓存"""
+        from app.widgets.cards.settings.mcp_setting_card import _resolve_mcp_server_icon
+
+        name = data.get("name", "")
+        try:
+            from qfluentwidgets import isDarkTheme
+
+            key = (name, bool(isDarkTheme()))
+        except Exception:  # noqa: BLE001
+            key = (name, False)
+        if key in cls._MCP_ICON_CACHE:
+            return cls._MCP_ICON_CACHE[key]
+        uri = ""
+        try:
+            icon = _resolve_mcp_server_icon(data)
+            if icon is not None:
+                import base64
+
+                from PyQt5.QtCore import QBuffer, QIODevice
+
+                pix = icon.pixmap(26, 26)
+                if not pix.isNull():
+                    buf = QBuffer()
+                    buf.open(QIODevice.WriteOnly)
+                    if pix.save(buf, "PNG"):
+                        uri = "data:image/png;base64," + base64.b64encode(
+                            bytes(buf.data())
+                        ).decode("ascii")
+                    buf.close()
+        except Exception:  # noqa: BLE001 - 图标失败不影响列表
+            uri = ""
+        cls._MCP_ICON_CACHE[key] = uri
+        return uri
+
+    def _mcp_values(self) -> dict:
+        bridge = self._mcp_bridge()
+        values = {"mcp_global": bool(self.cfg.mcp_enabled.value)}
+        if bridge is not None:
+            for s in bridge._get_servers():
+                name = s.get("name", "")
+                if name:
+                    values[f"mcp_on:{name}"] = bool(s.get("enabled", True))
+        return values
+
+    def _write_mcp_value(self, key: str, value: str) -> None:
+        bridge = self._mcp_bridge()
+        if bridge is None:
+            return
+        if key == "mcp_global":
+            bridge._on_global_switch(str(value).lower() == "true")
+            return
+        if key.startswith("mcp_on:"):
+            bridge._on_enabled_changed(key.split(":", 1)[1], str(value).lower() == "true")
+            return
+        if key.startswith("mcp_cred:"):
+            bridge._write_credential(key.split(":", 1)[1], value)
+
+    def _mcp_action_dispatch(self, action: str) -> None:
+        bridge = self._mcp_bridge()
+        if bridge is None:
+            return
+        if action == "mcp:add":
+            self.showAddCard.emit()
+            return
+        if action.startswith("mcp:edit:"):
+            bridge._show_edit_dialog(action.split(":", 2)[2])
+        elif action.startswith("mcp:delete:"):
+            bridge._on_remove_server(action.split(":", 2)[2])
+        elif action.startswith("mcp:authorize:"):
+            bridge._on_authorize_server(action.split(":", 2)[2])
+        elif action.startswith("mcp:cancel:"):
+            bridge._on_cancel_authorize(action.split(":", 2)[2])
+        elif action.startswith("mcp:unbind:"):
+            bridge._on_unbind_server(action.split(":", 2)[2])
+        elif action.startswith("mcp:getkey:"):
+            bridge._open_get_url(action.split(":", 2)[2])
 
     def _build_hooks_page(self):
-        """Hooks 页懒构造（首次进入时才拉 hook_setting_card 模块 + HookListSettingCard）。
+        """Hooks 页：Servo 列表（分组/搜索/开关）+ 原 Qt 编辑卡（添加/编辑沿用）
 
-        [PERF L3/#34] 原构造期建卡（模块加载 + 实例化实测 ~400ms）。
-        含原 hooks 分支的 HookManager 注入与首刷（原 _ensure_page_ready elif
-        hooks 逻辑并入）：构造期 parent 无 backend 时注入空 HookManager。
+        列表迁网页后仍保留 hookListCard 兼容层：全局卡控制器与热重载路径
+        按旧接口调用 _hook_manager/_hooks_config_file/_refresh/_add_hook，
+        编辑仍走 HookEditCard（showAddHookCard/showEditHookCard 信号）。
         """
-        from app.widgets.cards.settings.hook_setting_card import HookListSettingCard
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
 
-        hooks_layout = self._page_layouts["hooks"]
+        if self.__dict__.get("hooksWebSection") is not None:
+            return
+        layout = self._page_layouts["hooks"]
+        layout.setContentsMargins(0, 4, 0, 4)
+        layout.setSpacing(0)
 
         hook_manager = getattr(self.parent(), "backend", None)
         if hook_manager:
             hook_manager = hook_manager.hook_manager
+        if hook_manager is None:
+            from app.core.hooks.hook_manager import HookManager
 
-        self.hookListCard = HookListSettingCard(
-            icon=get_icon("hooks"),
-            title="Hooks 管理",
-            content="管理全局 Hooks",
-            parent=self,
-            home=self,
-            hook_manager=hook_manager,
-        )
-        hooks_layout.addWidget(self.hookListCard)
-        hooks_layout.addStretch(1)
-        self._list_cards.append(self.hookListCard)
-        self._wrap_list_card_accordion(self.hookListCard)
-        # 信号链补接（#39b）：构建时把卡片四条信号转发到主卡信号（controller
-        # 接线期连主卡信号永存在，进 Hooks 页后链路接通——同 #35 MCP 模式）
+            hook_manager = HookManager()
+        self.hookListCard = _HookListBridge(self, hook_manager)
+        # 信号链补接（#39b）：controller 连主卡信号永存在；bridge 四条信号
+        # 转发到主卡，测试与旧调用点 emit bridge 信号时链路仍通
         self.hookListCard.showAddHookCard.connect(self.showAddHookCard)
         self.hookListCard.showEditHookCard.connect(self.showEditHookCard)
         self.hookListCard.hooksChanged.connect(self.hooksChanged)
         self.hookListCard.hookToggled.connect(self.hookToggled)
-        # 原 hooks 懒分支：构造期 hook_manager 为 None 时注入空 HookManager + 首刷
-        if getattr(self.hookListCard, "_hook_manager", None) is None:
-            from app.core.hooks.hook_manager import HookManager
 
-            self.hookListCard._hook_manager = HookManager()
-        self.hookListCard._refresh(reload=True)
+        self.hooksWebSection = SettingsWebPage(
+            self._hooks_schema(),
+            values_provider=self._hooks_values,
+            writers={"*": self._write_hook_value},
+            actions={"*": self._hook_action_dispatch},
+            parent=self,
+        )
+        layout.addWidget(self.hooksWebSection)
+        layout.addStretch(1)
+
+    # ── Hooks 页数据/动作（Servo 列表）───────────────────────
+
+    def _hook_manager_of(self):
+        bridge = self.__dict__.get("hookListCard")
+        return getattr(bridge, "_hook_manager", None)
+
+    def _hooks_schema(self) -> dict:
+        from app.widgets.cards.settings.hook_setting_card import (
+            HOOK_EVENT_DISPLAY_NAMES,
+            HOOK_EVENT_ORDER,
+            hook_effective_command,
+        )
+
+        hm = self._hook_manager_of()
+        grouped = hm.get_all_hooks_grouped() if hm is not None else {"plugin": {}, "skill": {}, "user": {}}
+
+        source_tone = {"plugin": "plugin", "skill": "skill", "user": "user"}
+        type_label = {"command": "CMD", "http": "HTTP", "python": "PY", "prompt": "PROMPT"}
+        groups = []
+        data_by_id = {}
+        for event in HOOK_EVENT_ORDER:
+            items = []
+            for source in ("plugin", "skill", "user"):
+                for hook in grouped.get(source, {}).get(event, []) or []:
+                    hook = dict(hook)
+                    hook_id = hook.get("id", "")
+                    if not hook_id:
+                        continue
+                    hook["_event"] = event
+                    hook["_source_type"] = source
+                    data_by_id[hook_id] = hook
+                    command = hook_effective_command(hook)
+                    source_name = hook.get("_display_name") or ("自定义" if source == "user" else source)
+                    if source == "user":
+                        source_name = "自定义"
+                    tags = [
+                        {
+                            "text": source_name[:14] + ("…" if len(source_name) > 14 else ""),
+                            "tone": source_tone.get(source, "off"),
+                            "title": source_name,
+                            "wide": True,
+                        },
+                        {
+                            "text": type_label.get(hook.get("type", "command"), str(hook.get("type", "")).upper()),
+                            "tone": hook.get("type", "command"),
+                        },
+                    ]
+                    matcher = hook.get("matcher", "") or ""
+                    if matcher:
+                        tags.append(
+                            {
+                                "text": matcher[:18] + ("…" if len(matcher) > 18 else ""),
+                                "tone": "matcher",
+                                "title": matcher,
+                            }
+                        )
+                    if hook.get("commandWindows"):
+                        tags.append({"text": "Win", "tone": "win"})
+                    is_system = bool(hook.get("_is_system_plugin"))
+                    actions = [
+                        {"label": "编辑", "action": f"hook:edit:{hook_id}"},
+                        {
+                            "label": "删除",
+                            "action": f"hook:delete:{hook_id}",
+                            "danger": True,
+                            "disabled": is_system,
+                            "hint": "系统级 Hook 不可删除" if is_system else "",
+                        },
+                    ]
+                    items.append(
+                        {
+                            "key": f"hook:{hook_id}",
+                            "label": command,
+                            "checked": bool(hook.get("enabled", True)),
+                            "tags": tags,
+                            "actions": actions,
+                            "search": " ".join(
+                                [
+                                    event,
+                                    HOOK_EVENT_DISPLAY_NAMES.get(event, ""),
+                                    command,
+                                    matcher,
+                                    source_name,
+                                    str(hook.get("type", "")),
+                                ]
+                            ),
+                        }
+                    )
+            if items:
+                groups.append(
+                    {
+                        "key": event,
+                        "label": f"Event: {event}",
+                        "badge": HOOK_EVENT_DISPLAY_NAMES.get(event, ""),
+                        "items": items,
+                    }
+                )
+        self._hook_data_by_id = data_by_id
+
+        total = sum(len(g["items"]) for g in groups)
+        off = sum(1 for g in groups for it in g["items"] if not it["checked"])
+        return {
+            "sections": [
+                {
+                    # 页面标题已是「Hooks」，区块不再重复一层标题
+                    "title": "",
+                    "desc": "按触发事件分组；开关即时生效，添加与编辑沿用原卡片",
+                    "rows": [
+                        {
+                            "type": "hooks",
+                            "key": "hooks_list",
+                            "groups": groups,
+                            "search_placeholder": "搜索事件 / 命令 / matcher / 来源",
+                            "empty": "暂无 Hooks，点「添加」创建",
+                            "add_label": "添加",
+                            "add_action": "hook:add",
+                            "total_text": f"共 {total} 个 · 停用 {off} 个",
+                        }
+                    ],
+                }
+            ]
+        }
+
+    def _hooks_values(self) -> dict:
+        hm = self._hook_manager_of()
+        if hm is None:
+            return {}
+        values = {}
+        grouped = hm.get_all_hooks_grouped()
+        for source in ("plugin", "skill", "user"):
+            for hooks in (grouped.get(source) or {}).values():
+                for hook in hooks or []:
+                    hook_id = hook.get("id", "")
+                    if hook_id:
+                        values[f"hook:{hook_id}"] = bool(hook.get("enabled", True))
+        return values
+
+    def _write_hook_value(self, key: str, value: str) -> None:
+        if not key.startswith("hook:"):
+            return
+        hook_id = key.split(":", 1)[1]
+        enabled = str(value).lower() == "true"
+        hm = self._hook_manager_of()
+        if hm is None:
+            return
+        hm.toggle_hook_by_id(hook_id, enabled)
+        self.hookToggled.emit(hook_id, enabled)
+
+    def _hook_action_dispatch(self, action: str) -> None:
+        if action == "hook:add":
+            self.showAddHookCard.emit()
+            return
+        if action.startswith("hook:edit:"):
+            self._hook_edit(action.split(":", 2)[2])
+            return
+        if action.startswith("hook:delete:"):
+            self._hook_delete(action.split(":", 2)[2])
+
+    def _hook_edit(self, hook_id: str) -> None:
+        hook = (self.__dict__.get("_hook_data_by_id") or {}).get(hook_id)
+        if hook is None:
+            return
+        self.showEditHookCard.emit(hook_id, dict(hook))
+
+    def _hook_delete(self, hook_id: str) -> None:
+        from PyQt5.QtGui import QCursor
+
+        from app.widgets.common_dialogs import ConfirmDialog
+        from app.widgets.simple_hover_tooltip import show_immediate_tooltip
+
+        hm = self._hook_manager_of()
+        if hm is None:
+            return
+        hook = (self.__dict__.get("_hook_data_by_id") or {}).get(hook_id) or {}
+        if hook.get("_is_system_plugin"):
+            show_immediate_tooltip(self, "系统级 Hook 不可删除", QCursor.pos(), duration_ms=1800)
+            return
+
+        from app.widgets.cards.settings.hook_setting_card import (
+            HOOK_EVENT_DISPLAY_NAMES,
+            hook_effective_command,
+        )
+
+        event = hook.get("_event", "")
+        command = hook_effective_command(hook)
+        content = "确定要删除此 Hook 吗？"
+        if event:
+            content += f"\n触发事件: {HOOK_EVENT_DISPLAY_NAMES.get(event, event)}"
+        if command:
+            content += f"\n命令: {command[:60] + ('…' if len(command) > 60 else '')}"
+
+        confirmed = [False]
+        dialog = ConfirmDialog(
+            title="删除 Hook",
+            content=content,
+            confirm_text="删除",
+            cancel_text="取消",
+            parent=self.window(),
+        )
+        dialog.confirmed.connect(lambda: confirmed.__setitem__(0, True))
+        dialog.exec_()
+        if not confirmed[0]:
+            return
+
+        if not hm.delete_hook_by_id(hook_id):
+            show_immediate_tooltip(self, "删除失败", QCursor.pos(), duration_ms=1800)
+            return
+        self._refresh_hooks_page()
+        self.hooksChanged.emit()
+
+    def _refresh_hooks_page(self) -> None:
+        bridge = self.__dict__.get("hookListCard")
+        if bridge is not None:
+            bridge._refresh(reload=True)
+
+    def _hook_add(
+        self,
+        event: str,
+        command: str,
+        matcher: str = "",
+        hook_type: str = "command",
+        enabled: bool = True,
+        commandWindows: str = "",
+        statusMessage: str = "",
+    ) -> None:
+        """添加新 hook（写入 user-custom hooks 文件；编辑卡保存路径复用）"""
+        import json
+        from uuid import uuid4
+
+        hook_id = uuid4().hex
+        hook_entry = {
+            "id": hook_id,
+            "type": hook_type,
+            "command": command,
+            "matcher": matcher or "",
+            "enabled": enabled,
+        }
+        if commandWindows:
+            hook_entry["commandWindows"] = commandWindows
+        if statusMessage:
+            hook_entry["statusMessage"] = statusMessage
+        if hook_type == "python":
+            hook_entry["function"] = command
+        elif hook_type == "http":
+            hook_entry["url"] = command
+        elif hook_type == "prompt":
+            hook_entry["prompt"] = command
+
+        bridge = self.__dict__.get("hookListCard")
+        config_file = getattr(bridge, "_hooks_config_file", None)
+        if config_file is None:
+            return
+        config_file.parent.mkdir(parents=True, exist_ok=True)
+        if config_file.exists():
+            try:
+                with open(config_file, "r", encoding="utf-8") as f:
+                    config = json.load(f)
+            except Exception:  # noqa: BLE001 - 损坏配置按空重建
+                config = {}
+        else:
+            config = {"hooks": {}}
+        raw_hooks = config.get("hooks", config)
+        raw_hooks.setdefault(event, []).append({"matcher": matcher or "", "hooks": [hook_entry]})
+        with open(config_file, "w", encoding="utf-8") as f:
+            json.dump(config, f, indent=2, ensure_ascii=False)
+
+        hm = self._hook_manager_of()
+        if hm is not None:
+            hm.reload_global_hooks(str(config_file))
+        self._refresh_hooks_page()
+        self.hooksChanged.emit()
 
     def _ensure_plugins_page(self):
         """插件设置页容器懒建（幂等）：首次进插件页时才建列表及筛选控件
@@ -2394,7 +3606,8 @@ class LLMSettingsCard(SystemCardFrame):
                     "text": "暂无 LSP 服务器。安装带 LSP 能力的插件后会自动出现在这里。",
                 }
             )
-        return {"sections": [{"title": "LSP 语言服务器", "rows": rows}]}
+        # 页面标题已显示「LSP」，区块标题不再重复
+        return {"sections": [{"title": "", "desc": "语言服务器状态、安装与门禁放行", "rows": rows}]}
 
     def _lsp_values(self) -> dict:
         return {"lsp_auto_diag": bool(self.cfg.lsp_auto_diagnose.value)}
@@ -2646,7 +3859,8 @@ class LLMSettingsCard(SystemCardFrame):
                     "items": items,
                 }
             ]
-        return {"sections": [{"title": title, "desc": content, "rows": rows}]}
+        # 页面标题已显示「工具/智能体/上下文」，区块标题不再重复
+        return {"sections": [{"title": "", "desc": content, "rows": rows}]}
 
     def _components_signature(self, tab_id: str) -> tuple:
         """插件清单 + 组件集合 + 禁用集：未变化时跳过网页整页重建"""
@@ -3047,7 +4261,8 @@ class LLMSettingsCard(SystemCardFrame):
                     "groups": items,
                 },
             ]
-        return {"sections": [{"title": "技能启用", "desc": "选择要注入的技能", "rows": rows}]}
+        # 页面标题已显示「技能」，区块标题不再重复
+        return {"sections": [{"title": "", "desc": "选择要注入的技能", "rows": rows}]}
 
     def _skills_summary_text(self, on: int, total: int) -> str:
         enabled = list(self.cfg.llm_enabled_skills.value or [])
@@ -3526,6 +4741,9 @@ class LLMSettingsCard(SystemCardFrame):
         self._update_nav_styles()
         self._apply_fullwidth_mode(tab_id)
         self._expand_page_cards(tab_id)
+        bridge = self.__dict__.get("mcpListCard")
+        if isinstance(bridge, _McpListBridge):
+            bridge._sync_status_timer()
         self.tabChanged.emit(tab_id)
 
     @staticmethod
@@ -3815,6 +5033,7 @@ class LLMSettingsCard(SystemCardFrame):
 
     def _expand_page_cards(self, tab_id: str):
         """进入分页时展开页内可展开卡片：进页即见列表，无需再点一次标题栏"""
+        first_visit = tab_id not in self._page_ready
         self._ensure_page_ready(tab_id)
         page_widget = self.__dict__.get("_plugin_tab_pages", {}).get(tab_id)
         if page_widget is not None:
@@ -3850,7 +5069,8 @@ class LLMSettingsCard(SystemCardFrame):
             except Exception as e:
                 logger.warning(f"[LLMSettingsCard] {tab_id} 页卡片展开失败: {e}")
         page = self._page_widgets.get(tab_id)
-        if isinstance(page, ScrollArea):
+        if isinstance(page, ScrollArea) and first_visit:
+            # 仅首次进页归零；切回保留原滚动位置（网页区块 resume 时自己恢复）
             page.verticalScrollBar().setValue(0)
 
     def _update_nav_styles(self):
@@ -4379,7 +5599,17 @@ class LLMSettingsCard(SystemCardFrame):
             skills_force = getattr(self, "_skills_dirty", False)
             self._skills_dirty = False
             self._refresh_skills_page(force=skills_force)
+        bridge = self.__dict__.get("mcpListCard")
+        if isinstance(bridge, _McpListBridge):
+            bridge._sync_status_timer()
         super().showEvent(event)
+
+    def hideEvent(self, event):
+        # 面板关闭：MCP 状态轮询停表（下次打开 showEvent 再启）
+        bridge = self.__dict__.get("mcpListCard")
+        if isinstance(bridge, _McpListBridge):
+            bridge._status_timer.stop()
+        super().hideEvent(event)
 
     # 停留多久才预热相邻页：低于此值说明用户只是扫一眼首屏就关，预热是纯浪费
     _IDLE_PREFETCH_MS = 1500

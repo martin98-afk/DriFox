@@ -27,6 +27,7 @@ WebRender 创建超大表面直接 panic。
 from __future__ import annotations
 
 import json
+import time
 from typing import Any, Callable
 
 from PyQt5.QtCore import QEvent, QObject, QPoint, Qt, pyqtSlot
@@ -528,6 +529,86 @@ body {
 .plugin-more[hidden] { display: none; }
 .plugins-empty { padding: 30px 0; text-align: center; font-size: .9em; color: var(--text-muted); }
 .plugins-empty[hidden] { display: none; }
+
+/* Hooks 列表：事件分组 + 行内来源/类型标签、等宽命令、行尾开关与动作 */
+.hook-add { flex: 0 0 auto; }
+.hook-row { gap: 8px; }
+.hook-tag {
+    flex: 0 0 auto;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: .72em;
+    font-weight: 600;
+    line-height: 1.5;
+    color: #fff;
+    white-space: nowrap;
+}
+.hook-tag-user { background: #2ecc71; }
+.hook-tag-plugin { background: #e74c3c; }
+.hook-tag-skill { background: #3498db; }
+.hook-tag-command { background: #4CAF50; }
+.hook-tag-python { background: #2196F3; }
+.hook-tag-http { background: #FF9800; }
+.hook-tag-prompt { background: #9C27B0; }
+.hook-tag-matcher { background: #8E44AD; }
+.hook-tag-win { background: #FF8C00; }
+.hook-source { max-width: 104px; overflow: hidden; white-space: nowrap; }
+.hook-cmd {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+    font-size: .86em;
+    color: var(--text);
+}
+.hook-actions { flex: 0 0 auto; display: flex; gap: 6px; }
+.hook-actions .action.small { min-height: 26px; padding: 0 10px; }
+.hook-actions .action.danger[disabled] {
+    color: var(--text-muted);
+    border-color: var(--border);
+    background: transparent;
+}
+
+/* MCP 列表：两行结构（名称/状态/动作 + 描述），凭证行按需追加 */
+.mcp-global-label { flex: 0 0 auto; font-size: .82em; color: var(--text-muted); }
+.mcp-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px 14px;
+    transition: background .15s cubic-bezier(.33, 1, .68, 1);
+}
+.mcp-row + .mcp-row { border-top: 1px solid var(--border); }
+.mcp-row:hover { background: var(--hover); }
+.mcp-main { display: flex; align-items: center; gap: 8px; min-height: 30px; }
+.mcp-icon { flex: 0 0 auto; width: 22px; height: 22px; border-radius: 4px; }
+.mcp-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.mcp-title-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.mcp-name {
+    overflow: hidden;
+    white-space: nowrap;
+    font-size: .93em;
+    font-weight: 600;
+    color: var(--text);
+}
+.mcp-badge { flex: 0 0 auto; }
+.mcp-desc {
+    overflow: hidden;
+    white-space: nowrap;
+    font-size: .8em;
+    color: var(--text-muted);
+}
+.mcp-tokens {
+    flex: 0 0 auto;
+    font-size: .78em;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+.mcp-auth { min-height: 26px; padding: 0 10px; }
+.mcp-cred { display: flex; align-items: center; gap: 8px; padding-left: 30px; }
+.mcp-cred-label { flex: 0 0 auto; font-size: .8em; color: var(--text-secondary); }
+.mcp-cred-input { flex: 1; height: 28px; font-size: .84em; }
 mark.hl {
     padding: 0 1px;
     border-radius: 2px;
@@ -2270,6 +2351,401 @@ function makeGroups(row) {
     return box;
 }
 
+function makeHooks(row) {
+    const box = el('div', 'plugins');
+    box.dataset.key = row.key;
+
+    const toolbar = el('div', 'plugins-toolbar');
+    const search = el('div', 'plugins-search');
+    search.innerHTML = SEARCH_ICON;
+    const input = el('input', 'input');
+    input.type = 'text';
+    input.spellcheck = false;
+    input.placeholder = row.search_placeholder || '搜索';
+    input.setAttribute('aria-label', row.search_placeholder || '搜索');
+    search.appendChild(input);
+    const clear = el('button', 'plugins-clear', '×');
+    clear.type = 'button';
+    clear.setAttribute('aria-label', '清空搜索');
+    clear.hidden = true;
+    search.appendChild(clear);
+    toolbar.appendChild(search);
+    const summary = el('div', 'plugins-summary');
+    toolbar.appendChild(summary);
+    if (row.add_action) {
+        const add = el('button', 'action small hook-add', row.add_label || '添加');
+        add.type = 'button';
+        add.addEventListener('click', () => bridge && bridge.invoke(row.add_action));
+        toolbar.appendChild(add);
+    }
+    box.appendChild(toolbar);
+
+    const list = el('div', 'plugins-list');
+    box.appendChild(list);
+    const empty = el('div', 'plugins-empty', row.empty || '暂无 Hooks');
+    empty.hidden = true;
+    box.appendChild(empty);
+
+    const groups = row.groups || [];
+    let keyword = '';
+    let timer = null;
+
+    const matches = (text, q) => (text || '').toLowerCase().includes(q);
+
+    const filter = () => {
+        const q = keyword.trim().toLowerCase();
+        if (!q) return groups.map(group => ({ group, items: group.items || [] }));
+        const out = [];
+        for (const group of groups) {
+            const hitGroup =
+                matches(group.label, q) || matches(group.badge, q) || matches(group.key, q);
+            const items = hitGroup
+                ? group.items || []
+                : (group.items || []).filter(it => matches(it.search, q));
+            if (items.length) out.push({ group, items });
+        }
+        return out;
+    };
+
+    const isOff = (item) =>
+        state.values[item.key] !== undefined ? !state.values[item.key] : item.checked === false;
+
+    const render = () => {
+        const visible = filter();
+        list.textContent = '';
+        let count = 0;
+        for (const entry of visible) {
+            const group = entry.group;
+            const section = el('section', 'plugin-group');
+            section.dataset.key = group.key;
+
+            const head = el('div', 'plugin-head');
+            const headMain = el('div', 'plugin-head-main');
+            const name = el('span', 'plugin-name', group.label || '');
+            name.title = group.label || '';
+            headMain.appendChild(name);
+            if (group.badge) {
+                headMain.appendChild(el('span', 'list-badge list-badge-off', group.badge));
+            }
+            headMain.appendChild(el('span', 'plugin-count', entry.items.length + ' 个'));
+            head.appendChild(headMain);
+            section.appendChild(head);
+
+            const rows = el('div', 'plugin-rows');
+            for (const item of entry.items) {
+                count += 1;
+                const line = el('div', 'plugin-row hook-row');
+                line.dataset.key = item.key;
+                for (const tag of item.tags || []) {
+                    const node = el('span', 'hook-tag hook-tag-' + (tag.tone || 'off'), tag.text);
+                    node.title = tag.title || tag.text;
+                    if (tag.wide) node.classList.add('hook-source');
+                    line.appendChild(node);
+                }
+                const cmd = el('span', 'hook-cmd');
+                cmd.setAttribute('data-fit', '');
+                cmd.setAttribute('data-full', item.label || '');
+                cmd.setAttribute('data-query', keyword);
+                cmd.title = item.label || '';
+                line.appendChild(cmd);
+                if (item.switch !== false) {
+                    const checked =
+                        state.values[item.key] !== undefined
+                            ? !!state.values[item.key]
+                            : item.checked !== false;
+                    line.appendChild(makeSwitch({ key: item.key }, checked, ''));
+                }
+                if (item.actions && item.actions.length) {
+                    const actions = el('div', 'hook-actions');
+                    for (const act of item.actions) {
+                        const btn = el(
+                            'button',
+                            act.danger ? 'action small danger' : 'action small',
+                            act.label
+                        );
+                        btn.type = 'button';
+                        if (act.disabled) {
+                            btn.disabled = true;
+                            btn.title = act.hint || '';
+                        } else {
+                            btn.addEventListener('click', () => bridge && bridge.invoke(act.action));
+                        }
+                        actions.appendChild(btn);
+                    }
+                    line.appendChild(actions);
+                }
+                rows.appendChild(line);
+            }
+            section.appendChild(rows);
+            list.appendChild(section);
+        }
+        empty.hidden = visible.length !== 0;
+        if (!visible.length) {
+            empty.textContent = keyword.trim()
+                ? '未找到匹配「' + keyword.trim() + '」的 Hook'
+                : row.empty || '暂无 Hooks';
+        }
+        let total = 0;
+        let off = 0;
+        for (const group of groups) {
+            for (const item of group.items || []) {
+                total += 1;
+                if (isOff(item)) off += 1;
+            }
+        }
+        summary.textContent = keyword.trim()
+            ? '匹配 ' + count + ' 个'
+            : row.total_text || ('共 ' + total + ' 个 · 停用 ' + off + ' 个');
+        fitAll(list);
+        reportHeight();
+    };
+
+    input.addEventListener('input', () => {
+        clear.hidden = !input.value;
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+            keyword = input.value;
+            render();
+        }, 150);
+    });
+    const reset = () => {
+        input.value = '';
+        clear.hidden = true;
+        keyword = '';
+        render();
+    };
+    input.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape' || !input.value) return;
+        e.preventDefault();
+        reset();
+    });
+    clear.addEventListener('click', () => {
+        reset();
+        input.focus();
+    });
+
+    render();
+    return box;
+}
+
+function makeMcp(row) {
+    const box = el('div', 'plugins');
+    box.dataset.key = row.key;
+
+    const toolbar = el('div', 'plugins-toolbar');
+    const search = el('div', 'plugins-search');
+    search.innerHTML = SEARCH_ICON;
+    const input = el('input', 'input');
+    input.type = 'text';
+    input.spellcheck = false;
+    input.placeholder = row.search_placeholder || '搜索';
+    input.setAttribute('aria-label', row.search_placeholder || '搜索');
+    search.appendChild(input);
+    const clear = el('button', 'plugins-clear', '×');
+    clear.type = 'button';
+    clear.setAttribute('aria-label', '清空搜索');
+    clear.hidden = true;
+    search.appendChild(clear);
+    toolbar.appendChild(search);
+    const summary = el('div', 'plugins-summary', row.summary || '');
+    summary.setAttribute('data-mcp-summary', '');
+    toolbar.appendChild(summary);
+    if (row.global_key) {
+        toolbar.appendChild(el('span', 'mcp-global-label', row.global_label || 'MCP 总开关'));
+        toolbar.appendChild(
+            makeSwitch({ key: row.global_key }, !!state.values[row.global_key], '')
+        );
+    }
+    if (row.add_action) {
+        const add = el('button', 'action small', row.add_label || '添加');
+        add.type = 'button';
+        add.addEventListener('click', () => bridge && bridge.invoke(row.add_action));
+        toolbar.appendChild(add);
+    }
+    box.appendChild(toolbar);
+
+    const list = el('div', 'plugins-list');
+    box.appendChild(list);
+    const empty = el('div', 'plugins-empty', row.empty || '暂无 MCP 服务器');
+    empty.hidden = true;
+    box.appendChild(empty);
+
+    const groups = row.groups || [];
+    let keyword = '';
+    let timer = null;
+
+    const matches = (text, q) => (text || '').toLowerCase().includes(q);
+
+    const filter = () => {
+        const q = keyword.trim().toLowerCase();
+        if (!q) return groups.map(group => ({ group, items: group.items || [] }));
+        const out = [];
+        for (const group of groups) {
+            const hitGroup = matches(group.label, q);
+            const items = hitGroup
+                ? group.items || []
+                : (group.items || []).filter(it => matches(it.search, q));
+            if (items.length) out.push({ group, items });
+        }
+        return out;
+    };
+
+    const render = () => {
+        const visible = filter();
+        list.textContent = '';
+        let count = 0;
+        for (const entry of visible) {
+            const group = entry.group;
+            const section = el('section', 'plugin-group');
+            section.dataset.key = group.key;
+
+            const head = el('div', 'plugin-head');
+            const headMain = el('div', 'plugin-head-main');
+            const name = el('span', 'plugin-name', group.label || '');
+            headMain.appendChild(name);
+            headMain.appendChild(el('span', 'plugin-count', entry.items.length + ' 个'));
+            head.appendChild(headMain);
+            section.appendChild(head);
+
+            const rows = el('div', 'plugin-rows');
+            for (const item of entry.items) {
+                count += 1;
+                const line = el('div', 'mcp-row');
+                line.dataset.key = item.key;
+
+                const main = el('div', 'mcp-main');
+                if (item.icon) {
+                    const img = el('img', 'mcp-icon');
+                    img.src = item.icon;
+                    img.alt = '';
+                    main.appendChild(img);
+                }
+                const text = el('div', 'mcp-text');
+                const titleLine = el('div', 'mcp-title-line');
+                const nameEl = el('span', 'mcp-name');
+                nameEl.setAttribute('data-fit', '');
+                nameEl.setAttribute('data-full', item.name || '');
+                nameEl.setAttribute('data-query', keyword);
+                nameEl.title = item.name || '';
+                titleLine.appendChild(nameEl);
+                const badge = el(
+                    'span',
+                    'list-badge list-badge-' + (item.tone || 'off') + ' mcp-badge',
+                    item.badge || ''
+                );
+                badge.setAttribute('data-mcp-state', item.name || '');
+                titleLine.appendChild(badge);
+                text.appendChild(titleLine);
+                const desc = el('div', 'mcp-desc');
+                desc.setAttribute('data-fit', '');
+                desc.setAttribute('data-full', item.desc || '');
+                desc.setAttribute('data-query', keyword);
+                desc.title = item.desc || '';
+                text.appendChild(desc);
+                main.appendChild(text);
+
+                const tokens = el('span', 'mcp-tokens', item.tokens || '');
+                tokens.setAttribute('data-mcp-tokens', item.name || '');
+                main.appendChild(tokens);
+
+                if (item.auth) {
+                    const auth = el('button', 'action small mcp-auth', item.auth.label || '授权');
+                    auth.type = 'button';
+                    auth.dataset.action = item.auth.action || '';
+                    auth.dataset.mcpAuth = item.name || '';
+                    if (item.auth.danger) auth.classList.add('danger');
+                    auth.addEventListener('click', () => {
+                        if (auth.dataset.action) bridge && bridge.invoke(auth.dataset.action);
+                    });
+                    main.appendChild(auth);
+                }
+
+                if (item.switch !== false) {
+                    const checked =
+                        state.values[item.key] !== undefined
+                            ? !!state.values[item.key]
+                            : item.checked !== false;
+                    main.appendChild(makeSwitch({ key: item.key }, checked, ''));
+                }
+
+                if (item.editable) {
+                    const edit = el('button', 'action small', '编辑');
+                    edit.type = 'button';
+                    edit.addEventListener('click', () => bridge && bridge.invoke('mcp:edit:' + item.name));
+                    main.appendChild(edit);
+                    const del = el('button', 'action small danger', '删除');
+                    del.type = 'button';
+                    del.addEventListener('click', () => bridge && bridge.invoke('mcp:delete:' + item.name));
+                    main.appendChild(del);
+                }
+                line.appendChild(main);
+
+                if (item.cred) {
+                    const cred = el('div', 'mcp-cred');
+                    cred.appendChild(el('span', 'mcp-cred-label', item.cred.label || 'Key'));
+                    const field = el('input', 'input mcp-cred-input');
+                    field.type = 'password';
+                    field.placeholder = item.cred.placeholder || '粘贴 Key 后自动保存';
+                    field.value = item.cred.value || '';
+                    field.dataset.key = 'mcp_cred:' + item.name;
+                    const commit = () => bridge && bridge.setValue(field.dataset.key, field.value);
+                    field.addEventListener('change', commit);
+                    field.addEventListener('blur', commit);
+                    cred.appendChild(field);
+                    if (item.cred.get_url) {
+                        const get = el('button', 'action small', '获取 Key');
+                        get.type = 'button';
+                        get.title = item.cred.get_url;
+                        get.addEventListener('click', () =>
+                            bridge && bridge.invoke('mcp:getkey:' + item.name)
+                        );
+                        cred.appendChild(get);
+                    }
+                    line.appendChild(cred);
+                }
+                rows.appendChild(line);
+            }
+            section.appendChild(rows);
+            list.appendChild(section);
+        }
+        empty.hidden = visible.length !== 0;
+        if (!visible.length) {
+            empty.textContent = keyword.trim()
+                ? '未找到匹配「' + keyword.trim() + '」的服务器'
+                : row.empty || '暂无 MCP 服务器';
+        }
+        fitAll(list);
+        reportHeight();
+    };
+
+    input.addEventListener('input', () => {
+        clear.hidden = !input.value;
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+            keyword = input.value;
+            render();
+        }, 150);
+    });
+    const reset = () => {
+        input.value = '';
+        clear.hidden = true;
+        keyword = '';
+        render();
+    };
+    input.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape' || !input.value) return;
+        e.preventDefault();
+        reset();
+    });
+    clear.addEventListener('click', () => {
+        reset();
+        input.focus();
+    });
+
+    render();
+    return box;
+}
+
 function makeEntries(row, labelId) {
     const box = el('div', 'entries');
     box.dataset.key = row.key;
@@ -2485,6 +2961,18 @@ function makeRow(row) {
         return wrap;
     }
 
+    if (row.type === 'hooks') {
+        const wrap = el('div', 'row stacked plain');
+        wrap.appendChild(makeHooks(row));
+        return wrap;
+    }
+
+    if (row.type === 'mcp') {
+        const wrap = el('div', 'row stacked plain');
+        wrap.appendChild(makeMcp(row));
+        return wrap;
+    }
+
     if (row.type === 'entries') {
         const wrap = el('div', 'row stacked');
         const head = el('div', 'row-head');
@@ -2656,6 +3144,51 @@ window.__setBadge = function (key, text, tone) {
     if (!badge) return;
     badge.textContent = text;
     badge.className = 'badge badge-' + (tone || 'off');
+};
+// MCP 连接状态：按服务器名就地改徽章（3s 轮询，不重建列表）
+window.__setMcpState = function (name, text, tone) {
+    const node = document.querySelector('[data-mcp-state="' + name + '"]');
+    if (!node) return;
+    node.textContent = text || '';
+    node.className = 'list-badge list-badge-' + (tone || 'off') + ' mcp-badge';
+    reportHeight();
+};
+// 批量版：[[name, text, tone], ...] 一次调用更新所有行
+window.__setMcpStates = function (items) {
+    for (const it of items || []) window.__setMcpState(it[0], it[1], it[2]);
+};
+// MCP 行内 token 占用
+window.__setMcpTokens = function (name, text) {
+    const node = document.querySelector('[data-mcp-tokens="' + name + '"]');
+    if (node) node.textContent = text || '';
+};
+window.__setMcpTokensMap = function (counts) {
+    for (const name of Object.keys(counts || {})) window.__setMcpTokens(name, counts[name]);
+};
+// MCP 授权按钮：文案/动作/配色三态切换（授权 → 中止 → 解绑）
+window.__setMcpAuth = function (name, label, action, danger) {
+    const btn = document.querySelector('[data-mcp-auth="' + name + '"]');
+    if (!btn) return;
+    btn.textContent = label || '';
+    btn.dataset.action = action || '';
+    btn.classList.toggle('danger', !!danger);
+};
+// MCP 摘要（服务器计数 + token 占用）
+window.__setMcpSummary = function (text) {
+    const node = document.querySelector('[data-mcp-summary]');
+    if (node) node.textContent = text || '';
+};
+// 内滚位置：scroll 时上报（切走重建后恢复），resume 时按记录回滚
+let scrollReportTimer = null;
+window.addEventListener('scroll', () => {
+    if (scrollReportTimer) return;
+    scrollReportTimer = setTimeout(() => {
+        scrollReportTimer = null;
+        bridge && bridge.setScrollTop(Math.round(window.scrollY || 0));
+    }, 200);
+}, { passive: true });
+window.__restoreScroll = function (y) {
+    window.scrollTo(0, y || 0);
 };
 // 播放列表：切换「正在播放」高亮（不写配置）
 window.__setListPlaying = function (listKey, index) {
@@ -2872,6 +3405,11 @@ class SettingsPageBridge(QObject):
     def reportHeight(self, height: int) -> None:
         self._page.commit_height(height)
 
+    @pyqtSlot(int)
+    def setScrollTop(self, y: int) -> None:
+        """内滚页面持续上报 scrollTop（切走重建后据此恢复）"""
+        self._page._inner_scroll_top = max(0, int(y))
+
     @pyqtSlot(bool)
     def setMenuOpen(self, opened: bool) -> None:
         """下拉展开时 wheel 一律留给页面，不转给外层
@@ -2920,17 +3458,33 @@ class SettingsWebPage(QWidget):
         self.menu_open = False
         self._loading = False
         self._pending_load = False
+        # 切走即销毁 view（省内存）：schema/回调保留，showEvent 时重建
+        self._suspended = False
+        # resume 占位：切回时先保持上次高度，避免首帧（空文档）把布局抽扁
+        self._placeholder_height = 0
+        self._resume_until = 0.0
+        # 滚动位置：切走时记住，切回重建后恢复（外层滚动条 + 内滚 scrollTop）
+        self._saved_scroll = 0
+        self._saved_inner_scroll = 0
+        self._inner_scroll_top = 0
+        self._scroll_restore = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
+        self._layout = layout
 
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._create_view()
+        self.load()
+
+    def _create_view(self) -> None:
+        """建 Servo view + 通道（首次构造与 resume 共用）"""
         # 复用全应用共享的 Servo 宿主（与聊天正文同一个进程），不再为设置页
         # 单开进程。chat_servo_owner 在 DRIFOX_SHARED_SERVO=0 时返回 None，
         # 此时 ServoView 自动退回独立进程。
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
         self._view = ServoView(self, transparent=True, chat_owner=chat_servo_owner(self))
-        layout.addWidget(self._view, 1)
+        self._layout.addWidget(self._view, 1)
         self._wheel_forwarder = _WheelForwarder(self._view, self)
         self._view.installEventFilter(self._wheel_forwarder)
 
@@ -2940,7 +3494,61 @@ class SettingsWebPage(QWidget):
         self._transport = LocalDocumentTransport(self._view, self._channel, self._CONNECT_FUNCTION)
         self._view.loadFinished.connect(self._on_load_finished)
 
+    def _suspend_view(self) -> None:
+        """切走：销毁 Servo view，只留 schema 与回调
+
+        实测每个网页子页常驻 20~100MB（servo 宿主专用工作集），切走不回收；
+        设置页有 12 个子页，全逛一遍可吃掉 500MB+。切页时卸掉 view，
+        回来 resume 重建（约 300ms）。
+        """
+        if self._suspended or self._view is None:
+            return
+        self._suspended = True
+        self._loading = False
+        self._pending_load = False
+        self._placeholder_height = self._committed_height
+        self._committed_height = 0
+        self._content_height = 0
+        # 记住滚动位置：外层滚动条现取；内滚 scrollTop 由 JS scroll 事件持续上报
+        area = self._outer_area()
+        if area is not None:
+            self._saved_scroll = area.verticalScrollBar().value()
+        self._saved_inner_scroll = self._inner_scroll_top
+        view = self._view
+        self._view = None
+        self._transport = None
+        self._bridge = None
+        self._channel = None
+        self._wheel_forwarder = None
+        try:
+            view.setParent(None)
+            view.deleteLater()
+        except RuntimeError:
+            pass
+        self.setFixedHeight(0)
+
+    def _resume_view(self) -> None:
+        """切回：重建 view 并重载当前 schema"""
+        if not self._suspended:
+            return
+        self._suspended = False
+        self._resume_until = time.monotonic() + 1.0
+        self._inner_scroll_top = 0
+        self._scroll_restore = self._saved_scroll
+        if self._placeholder_height:
+            self.setFixedHeight(self._placeholder_height)
+        self._create_view()
         self.load()
+
+    def _run_js(self, script: str) -> None:
+        """执行页面脚本（view 已销毁时静默跳过）"""
+        view = self._view
+        if view is None:
+            return
+        try:
+            view.runJavaScript(script)
+        except RuntimeError:
+            pass
 
     # ── 数据 ──────────────────────────────────────────────
 
@@ -2995,12 +3603,18 @@ class SettingsWebPage(QWidget):
         if self._loading:
             self._pending_load = True
             return
+        if self._view is None:
+            return
         self._loading = True
         self._view.setHtml(_document(self._schema))
         self._transport.bind_document(self._view.url())
 
     def _on_load_finished(self, ok: bool) -> None:
         self._loading = False
+        if self._saved_inner_scroll and self._view is not None:
+            # 内滚页面：重建后恢复到切走时的 scrollTop
+            self._run_js(f"window.__restoreScroll && window.__restoreScroll({int(self._saved_inner_scroll)})")
+            self._saved_inner_scroll = 0
         if self._pending_load:
             self._pending_load = False
             self.load()
@@ -3040,7 +3654,7 @@ class SettingsWebPage(QWidget):
         runJavaScript，视觉上与 QWidget 卡片的刷新同时完成。
         """
         css = json.dumps(_theme_css() + "\n" + _font_css())
-        self._view.runJavaScript(f"window.__applyTheme && window.__applyTheme({css})")
+        self._run_js(f"window.__applyTheme && window.__applyTheme({css})")
 
     def push_value(self, key: str, value: Any) -> None:
         """把某个键的权威值推回页面（写配置失败或开关被回滚时用）
@@ -3048,13 +3662,13 @@ class SettingsWebPage(QWidget):
         界面上的开关在点击瞬间就翻过去了，配置侧若拒绝（平台不支持、UAC
         取消），必须把它拉回来，否则用户以为改成功了。
         """
-        self._view.runJavaScript(
+        self._run_js(
             f"window.__setValue && window.__setValue({json.dumps(key)}, {json.dumps(value)})"
         )
 
     def push_values(self, values: dict) -> None:
         """批量回推权威值（云同步/多窗口状态对齐）"""
-        self._view.runJavaScript(
+        self._run_js(
             f"window.__setValues && window.__setValues({json.dumps(values, ensure_ascii=False)})"
         )
 
@@ -3075,39 +3689,44 @@ class SettingsWebPage(QWidget):
 
     def set_children(self, key: str, children: list) -> None:
         """回填插件组件列表的懒加载细项"""
-        self._view.runJavaScript(
+        self._run_js(
             "window.__setPluginChildren && window.__setPluginChildren("
             f"{json.dumps(key)}, {json.dumps(children, ensure_ascii=False)})"
         )
 
     def set_status(self, key: str, text: str) -> None:
         """更新只读状态文本"""
-        self._view.runJavaScript(
+        self._run_js(
             f"window.__setStatus && window.__setStatus({json.dumps(key)}, {json.dumps(text)})"
         )
 
     def set_badge(self, key: str, text: str, tone: str = "off") -> None:
         """更新状态徽章（开关联动时用）"""
-        self._view.runJavaScript(
+        self._run_js(
             "window.__setBadge && window.__setBadge("
             f"{json.dumps(key)}, {json.dumps(text)}, {json.dumps(tone)})"
         )
 
+    def call_js(self, function: str, *args: Any) -> None:
+        """调用页面上的全局函数（增量更新专用，参数按 JSON 序列化）"""
+        payload = json.dumps(list(args), ensure_ascii=False)
+        self._run_js(f"window.{function} && window.{function}.apply(null, {payload})")
+
     def set_list_playing(self, list_key: str, index: int) -> None:
         """把紧凑列表里第 index 项标成「正在播放」"""
-        self._view.runJavaScript(
+        self._run_js(
             f"window.__setListPlaying && window.__setListPlaying({json.dumps(list_key)}, {int(index)})"
         )
 
     def set_row_desc(self, key: str, desc: str) -> None:
         """更新某一行的说明文字（播放中等瞬时状态，不写配置）"""
-        self._view.runJavaScript(
+        self._run_js(
             f"window.__setRowDesc && window.__setRowDesc({json.dumps(key)}, {json.dumps(desc)})"
         )
 
     def set_action_state(self, action: str, busy: bool, label: str = "") -> None:
         """切换某个动作按钮的忙碌态（长任务期间禁用并改文案）"""
-        self._view.runJavaScript(
+        self._run_js(
             "window.__setActionState && window.__setActionState("
             f"{json.dumps(action)}, {'true' if busy else 'false'}, {json.dumps(label)})"
         )
@@ -3119,6 +3738,13 @@ class SettingsWebPage(QWidget):
         16384px 的物理纹理上限会直接把宿主 panic 成错误页。
         """
         content = max(0, int(height))
+        if (
+            self._placeholder_height
+            and content < self._placeholder_height
+            and time.monotonic() < self._resume_until
+        ):
+            # resume 首帧（空文档）报小高度：保持占位，等完整内容高度
+            return
         if content == self._content_height:
             return
         self._content_height = content
@@ -3163,7 +3789,8 @@ class SettingsWebPage(QWidget):
                 viewport = 640
         target, inner = _committed_height_for(self._content_height, cap, viewport)
         self._inner_scroll = inner
-        self._wheel_forwarder.enabled = not inner
+        if self._wheel_forwarder is not None:
+            self._wheel_forwarder.enabled = not inner
         if target == self._committed_height:
             return
         self._applying_height = True
@@ -3172,6 +3799,12 @@ class SettingsWebPage(QWidget):
             self.setFixedHeight(target)
         finally:
             self._applying_height = False
+        if self._scroll_restore is not None:
+            # 高度已恢复：把外层滚动条拉回切走时的位置
+            area = self._outer_area()
+            if area is not None:
+                area.verticalScrollBar().setValue(self._scroll_restore)
+            self._scroll_restore = None
 
     def _hook_viewport(self) -> None:
         """盯住外层滚动区视口高度：内滚模式下区块要跟着视口变高"""
@@ -3193,7 +3826,12 @@ class SettingsWebPage(QWidget):
 
     def showEvent(self, event):  # noqa: N802 - Qt 回调
         super().showEvent(event)
+        self._resume_view()
         self._hook_viewport()
+
+    def hideEvent(self, event):  # noqa: N802 - Qt 回调
+        super().hideEvent(event)
+        self._suspend_view()
 
     def resizeEvent(self, event):  # noqa: N802 - Qt 回调
         super().resizeEvent(event)

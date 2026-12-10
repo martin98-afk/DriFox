@@ -217,6 +217,18 @@ def _hook_group_header_style() -> str:
     )
 
 
+def hook_effective_command(hook_data: dict) -> str:
+    """按 type 取用于预览的字段（Qt 行与网页列表共用同一口径）"""
+    t = hook_data.get("type", "command")
+    if t == "python":
+        return hook_data.get("function", "") or hook_data.get("command", "") or ""
+    if t == "http":
+        return hook_data.get("url", "") or hook_data.get("command", "") or ""
+    if t == "prompt":
+        return hook_data.get("prompt", "") or hook_data.get("command", "") or ""
+    return hook_data.get("command", "") or ""
+
+
 class HookItem(QWidget):
     """单个 Hook 条目"""
 
@@ -343,16 +355,7 @@ class HookItem(QWidget):
 
     def _get_effective_command(self) -> str:
         """根据 type 取正确字段用于预览"""
-        t = self._hook_data.get("type", "command")
-        if t == "python":
-            raw = self._hook_data.get("function", "") or self._hook_data.get("command", "") or ""
-        elif t == "http":
-            raw = self._hook_data.get("url", "") or self._hook_data.get("command", "") or ""
-        elif t == "prompt":
-            raw = self._hook_data.get("prompt", "") or self._hook_data.get("command", "") or ""
-        else:
-            raw = self._hook_data.get("command", "") or ""
-        return raw
+        return hook_effective_command(self._hook_data)
 
 
 # ── 为 inject_agent_identity hook 准备的智能体下拉框 ──
