@@ -43,6 +43,7 @@ from PyQt5.QtGui import (
     QFontMetrics,
     QImage,
     QLinearGradient,
+    QKeySequence,
     QPainter,
     QPainterPath,
     QPen,
@@ -1471,6 +1472,14 @@ class CodeWebViewer(ServoView):
 
     def event(self, event):
         kind = event.type()
+        if kind in (QEvent.ShortcutOverride, QEvent.KeyPress) and event.matches(QKeySequence.Copy):
+            page = self.page()
+            selected = page.selectedText() if page else ""
+            if selected:
+                if kind == QEvent.KeyPress:
+                    self._copy_to_clipboard(selection_snapshot=selected)
+                event.accept()
+                return True
         if kind == QEvent.NativeGesture and event.gestureType() in (Qt.ZoomNativeGesture, Qt.SmartZoomNativeGesture):
             event.accept()
             return True

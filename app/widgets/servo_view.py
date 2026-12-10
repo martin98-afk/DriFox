@@ -1117,8 +1117,12 @@ class ServoView(QWidget):
             Qt.Key_Meta: "Meta",
         }
         key = named.get(event.key(), event.text())
+        modifiers = event.modifiers()
+        # Ctrl+C 的 text() 可能是控制码或空串；可打印文本仍采用当前键盘布局。
+        if (modifiers & (Qt.ControlModifier | Qt.MetaModifier) and Qt.Key_A <= event.key() <= Qt.Key_Z
+                and not key.isprintable()):
+            key = chr(event.key()) if modifiers & Qt.ShiftModifier else chr(event.key()).lower()
         if key:
-            modifiers = event.modifiers()
             self._send(
                 "key",
                 key=key,

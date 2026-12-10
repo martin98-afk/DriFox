@@ -9,7 +9,7 @@ import subprocess
 
 from PyQt5 import sip
 from PyQt5.QtCore import QCoreApplication, QEvent, QPoint, QPointF, Qt
-from PyQt5.QtGui import QColor, QImage, QMouseEvent, QWheelEvent
+from PyQt5.QtGui import QColor, QImage, QKeyEvent, QMouseEvent, QWheelEvent
 import psutil
 import pytest
 
@@ -1284,3 +1284,29 @@ def test_streamed_chart_fences_keep_running_while_text_grows(qtbot):
         assert js("saved.every(el=>el.isConnected) && loads === 1")
     finally:
         card.cleanup()
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_card_copies_only_selected_text(qtbot, qapp):
+    from app.widgets.card_viewers import CodeWebViewer
+
+    view = CodeWebViewer()
+    qtbot.addWidget(view)
+    view.show()
+    qtbot.waitUntil(lambda: view._is_js_ready, timeout=15000)
+    view._run_js_sync("""(() => {
+        const node = document.body.appendChild(document.createTextNode("前缀复制片段后缀"));
+        const range = document.createRange();
+        range.setStart(node, 2);
+        range.setEnd(node, 6);
+        getSelection().removeAllRanges();
+        getSelection().addRange(range);
+    })()""")
+    qtbot.waitUntil(lambda: view.page().selectedText() == "复制片段")
+    clipboard = qapp.clipboard()
+    clipboard.setText("原内容")
+    for kind in (QEvent.ShortcutOverride, QEvent.KeyPress):
+        event = QKeyEvent(kind, Qt.Key_C, Qt.ControlModifier, "\x03")
+        qapp.sendEvent(view, event)
+        assert event.isAccepted()
+    assert clipboard.text() == "复制片段"

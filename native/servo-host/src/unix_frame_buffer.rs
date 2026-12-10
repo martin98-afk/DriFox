@@ -31,11 +31,7 @@ impl FrameBuffer {
         Some(Self { pixels, generation })
     }
 
-    pub fn publish(&mut self, view: u32, width: u32, height: u32, pixels: &[u8]) -> bool {
-        let Some(target) = self.pixels.get_mut(..pixels.len()) else {
-            return false;
-        };
-        super::publish_rows(view, width, height, self.generation, target, pixels);
-        true
+    pub fn target(&mut self, len: usize) -> Option<(u64, &mut [u8])> {
+        Some((self.generation, self.pixels.get_mut(..len)?))
     }
 }

@@ -17,6 +17,7 @@ surfman::declare_surfman!();
 
 use base64::Engine as _;
 use dpi::PhysicalSize;
+use gleam::gl;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use servo::{
@@ -275,24 +276,54 @@ fn publish_rows(
     pixels: &[u8],
 ) {
     let stride = width as usize * 4;
-    let mut first = 0;
-    let mut end = height as usize;
-    while first < end
-        && target[first * stride..(first + 1) * stride]
-            == pixels[first * stride..(first + 1) * stride]
-    {
-        first += 1;
-    }
-    while end > first
-        && target[(end - 1) * stride..end * stride] == pixels[(end - 1) * stride..end * stride]
-    {
-        end -= 1;
-    }
-    target[first * stride..end * stride].copy_from_slice(&pixels[first * stride..end * stride]);
+    let (first, end) = copy_gl_rows(target, pixels, stride);
     message(
         view,
         json!({"event":"frame","width":width,"height":height,"generation":generation,"first_row":first,"end_row":end}),
     );
+}
+
+// GL 首行对应显示底行。比较与复制均按显示顺序，避免就地翻转整张读回图。
+fn copy_gl_rows(target: &mut [u8], pixels: &[u8], stride: usize) -> (usize, usize) {
+    let height = pixels.len() / stride;
+    let rows = target
+        .chunks_exact(stride)
+        .zip(pixels.rchunks_exact(stride));
+    let mut rows = rows.enumerate();
+    let Some((first, _)) = rows.find(|(_, (old, new))| old != new) else {
+        return (height, height);
+    };
+    let end = rows
+        .rfind(|(_, (old, new))| old != new)
+        .map_or(first + 1, |(y, _)| y + 1);
+    let changed = &mut target[first * stride..end * stride];
+    let source = &pixels[(height - end) * stride..(height - first) * stride];
+    for (dst, src) in changed
+        .chunks_exact_mut(stride)
+        .zip(source.rchunks_exact(stride))
+    {
+        dst.copy_from_slice(src);
+    }
+    (first, end)
+}
+
+#[cfg(test)]
+#[test]
+fn bottom_up_damage_preserves_all_rgba_bytes() {
+    let pixels = [2, 4, 7, 128, 1, 3, 6, 64, 0, 0, 0, 0];
+    let top_down = [0, 0, 0, 0, 1, 3, 6, 64, 2, 4, 7, 128];
+    for mask in 0u8..8 {
+        let mut target = top_down;
+        for y in 0..3 {
+            if mask & (1 << y) != 0 {
+                target[y * 4 + 3] ^= 1;
+            }
+        }
+        let first = (0..3).find(|y| mask & (1 << y) != 0).unwrap_or(3);
+        let end = (0..3).rfind(|y| mask & (1 << y) != 0).map_or(3, |y| y + 1);
+        assert_eq!(copy_gl_rows(&mut target, &pixels, 4), (first, end));
+        assert_eq!(target, top_down);
+    }
 }
 
 fn message(view_id: u32, value: Value) {
@@ -665,7 +696,8 @@ impl HostView {
         );
         #[cfg(not(windows))]
         let context = initialize();
-        let context = Rc::new(context.map_err(|e| format!("Servo graphics initialization: {e:?}"))?);
+        let context =
+            Rc::new(context.map_err(|e| format!("Servo graphics initialization: {e:?}"))?);
         let mut location = location::Location::default();
         location.view = id;
         let page = Rc::new(Page {
@@ -1016,7 +1048,7 @@ impl HostView {
         }
         Ok(())
     }
-    fn paint(&mut self) -> Result<(), Box<dyn Error>> {
+    fn paint(&mut self, readback: &mut Vec<u8>) -> Result<(), Box<dyn Error>> {
         if !self.frames_paused && !self.awaiting_frame && self.page.dirty.replace(false) {
             let context = &self.context;
             context
@@ -1025,18 +1057,57 @@ impl HostView {
             context.prepare_for_rendering();
             self.view.paint();
             let size = context.size();
-            let rect = DeviceIntRect::new(
-                DeviceIntPoint::zero(),
-                DeviceIntPoint::new(size.width as i32, size.height as i32),
-            );
-            if let Some(image) = context.read_to_image(rect) {
-                let shared = self.frame_buffer.as_mut().is_some_and(|buf| {
-                    buf.publish(self.page.id, image.width(), image.height(), image.as_raw())
-                });
-                if !shared {
-                    packet(self.page.id, image.width(), image.height(), image.as_raw())?;
+            let stride = size.width as usize * 4;
+            let len = stride
+                .checked_mul(size.height as usize)
+                .ok_or("Servo frame too large")?;
+            // 映射不可用时沿用 Servo 的正序读回，避免管道回退期间同时保留两张临时图。
+            let shared = if let Some(buffer) = self.frame_buffer.as_mut()
+                && let Some((buffer_generation, target)) = buffer.target(len)
+            {
+                if readback.capacity() != len {
+                    *readback = vec![0; len];
                 }
+                context.prepare_for_rendering();
+                let gl = context.gleam_gl_api();
+                gl.bind_vertex_array(0);
+                gl.read_pixels_into_buffer(
+                    0,
+                    0,
+                    size.width as i32,
+                    size.height as i32,
+                    gl::RGBA,
+                    gl::UNSIGNED_BYTE,
+                    readback,
+                );
+                if gl.get_error() == gl::NO_ERROR {
+                    publish_rows(
+                        self.page.id,
+                        size.width,
+                        size.height,
+                        buffer_generation,
+                        target,
+                        readback,
+                    );
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if shared {
                 self.awaiting_frame = true;
+            } else {
+                *readback = Vec::new();
+                let rect = DeviceIntRect::new(
+                    DeviceIntPoint::zero(),
+                    DeviceIntPoint::new(size.width as i32, size.height as i32),
+                );
+                if let Some(image) = context.read_to_image(rect) {
+                    packet(self.page.id, size.width, size.height, image.as_raw())?;
+                    self.awaiting_frame = true;
+                }
             }
             context.present();
         }
@@ -1146,20 +1217,22 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     let shared = std::env::args().any(|arg| arg == "--shared");
     let mut views = BTreeMap::new();
+    let mut readback = Vec::new();
     if !shared {
         views.insert(0, HostView::new(0, remote, &engine)?);
     }
     loop {
-        let event = if views
+        let animating = views
             .values()
-            .any(|v| !v.frames_paused && v.view.animating())
-        {
+            .any(|v| !v.frames_paused && v.view.animating());
+        let event = if animating {
             match rx.recv_timeout(Duration::from_millis(16)) {
                 Ok(ev) => ev,
                 Err(mpsc::RecvTimeoutError::Timeout) => Event::Wake,
                 Err(_) => break,
             }
         } else {
+            readback = Vec::new();
             rx.recv()?
         };
         match event {
@@ -1202,7 +1275,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         engine.spin_event_loop();
         for view in views.values_mut() {
-            view.paint()?;
+            view.paint(&mut readback)?;
         }
     }
     Ok(())
