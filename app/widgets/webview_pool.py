@@ -50,7 +50,7 @@ def _load_idle_gc_enabled() -> bool:
 
     背景：关 tab 后 viewer 入池保活，池内 renderer 进程（单个 65~217MB）
     原本只有关闭最后一个 tab 才清池 → 「关闭对话后内存不回落」。开时，
-    release 入池后挂 180s 延迟单发 QTimer，到点仍无复用则 clear() 清池。
+    release 入池后挂延迟单发 QTimer，到点仍无复用则 clear() 清池。
 
     默认开；设 0/false/no（不分大小写）关闭 → 完全回现状（不清池）。
     import 期读取固化，进程内不热变（实验按进程设 env 启动），
@@ -65,12 +65,27 @@ _IDLE_GC_ENABLED = _load_idle_gc_enabled()
 def _idle_gc_enabled() -> bool:
     return _IDLE_GC_ENABLED
 
-# 页面复用窗口：每个 viewer 自归还起可等待 180s。
-# [#R3/#11c] 30s → 180s：池心跳实测 94% 采样两桶皆空，命中率 9% 不是取不到
-# 而是没货——30s 比实测 acquire 间隔（60~120s）还短，归还的 viewer 在下次
-# 取用前就被 _idle_gc → clear() 清掉（67 次归还中 22 次如此）。180s 覆盖
-# 该间隔；代价=关 tab 后最长 180s 才回收 renderer，容量仍 2 不新增实例。
-_IDLE_GC_DELAY_MS = 180_000
+def _load_idle_gc_delay_ms() -> int:
+    """Return the short default lifetime for an unused Servo page.
+
+    A pooled page still owns a Servo WebView and its DOM/JS/rendering state.  A
+    long cache lifetime therefore keeps the shared host's working set high even
+    after the message card has left the UI.  Keep a small reuse window for fast
+    scroll-back, while making reclamation prompt by default.
+    """
+    raw = os.environ.get("DRIFOX_WEBVIEW_POOL_IDLE_SECONDS", "5")
+    try:
+        seconds = float(raw)
+        if not math.isfinite(seconds):
+            raise ValueError
+    except (OverflowError, ValueError):
+        seconds = 5.0
+    return max(0, min(300, int(seconds * 1000)))
+
+
+# The old value was 180s.  That made a hidden tab retain renderer pages for
+# minutes and was the main reason Windows working set appeared to only grow.
+_IDLE_GC_DELAY_MS = _load_idle_gc_delay_ms()
 _IDLE_GC_DELAY_S = _IDLE_GC_DELAY_MS / 1000.0
 
 # [O4] 池命中率周期日志：60s 一行 INFO（字段与 stats() 一致 + hit_rate 派生值）。
@@ -173,7 +188,7 @@ class WebViewPool:
             # （memory_governor 等）惰性引用，顶层引 card_viewers 会连带重模块。
             from app.widgets.card_viewers import _render_v2_enabled
             viewer._render_v2 = _render_v2_enabled()
-            # perf: #26 180s 窗口内重开 tab 取走 viewer → 取消清池，保留复用收益
+            # 空闲窗口内重开 tab 取走 viewer → 取消清池，保留复用收益
             # 仅全池取空才取消；其他桶或本桶剩余页面仍需到期释放。
             if not any(self._idle.values()):
                 self._cancel_idle_gc()
@@ -256,7 +271,7 @@ class WebViewPool:
             timer.start(delay_ms)
 
     def _cancel_idle_gc(self) -> None:
-        """acquire 命中池时取消待执行的清池（180s 内重开 tab 的场景）。"""
+        """acquire 命中池时取消待执行的清池。"""
         timer = self._idle_gc_timer
         if timer is not None and self._is_alive(timer):
             timer.stop()
@@ -280,7 +295,10 @@ class WebViewPool:
             bucket[:] = keep
         self._dispose_idle(expired)
         if next_delay is not None:
-            self._schedule_idle_gc(max(1, min(_IDLE_GC_DELAY_MS, math.ceil(next_delay * 1000))))
+            # A test or a restored object can carry a timestamp slightly beyond
+            # the current policy window.  Do not clamp that remaining interval
+            # back to the policy value, or the page would be swept too early.
+            self._schedule_idle_gc(max(1, math.ceil(next_delay * 1000)))
 
     # ── [O4] 池命中率周期日志 ──────────────────────────────────
 

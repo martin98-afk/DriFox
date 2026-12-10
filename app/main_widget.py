@@ -1466,14 +1466,11 @@ class OpenAIChatToolWindow(ToolWindow):
         # 增加缓冲区：保留 1 倍可视区域批次数量的额外卡片，减少 WebEngine 重建
         # 值越大回收越保守（减少 WebEngine 重建），值越小内存越低
         #
-        # 🐛 1 → 2：真机日志显示相邻卡片频繁「丢了要重新加载」。保留圈 = inc×buffer
-        # = 8×1 = 8 批，而卡片高度差一个数量级（一行 60px / 带工具输出 3000px+），
-        # 8 批对高卡片不足两屏，滚一格就穿过整个保留区 → 立刻卸载 → 用户看到空白
-        # 占位等重建。改 2（±16 批）后，配合 `_restore_window_batches` 的
-        # 「1.5 视口高」像素口径，滚轮邻域始终有已渲染内容。
-        # 内存代价由渲染配额（`_MAX_RENDERED_CARDS`）兜底，保留圈只是「允许保留多
-        # 少批 UI」，不等于渲染多少页 —— 未渲染的保留批次不含 WebEngine。
-        self._virtual_scroll_buffer = 2
+        # 保留圈只覆盖紧邻视口的一屏批次。更大的圈会让不可见消息继续持有
+        # Servo WebView，尤其在高 DPI Windows 上会明显抬高宿主工作集。
+        # `_restore_batch_margins` 仍按像素高度给视口附近留出恢复空间，滚回时
+        # 不会依赖这里额外保留大量页面。
+        self._virtual_scroll_buffer = 1
         self._message_batch: List[List[Dict[str, Any]]] = []
         # [T5-5] 节点→batch 映射缓存：(指纹, mapping)。指纹变化自动失效，
         # 无需在各 _message_batch 变更点手动清理
@@ -2801,7 +2798,9 @@ class OpenAIChatToolWindow(ToolWindow):
         if self.isVisible():
             return
         if self._is_virtual_recycling or self._is_loading_history_batches or self._is_jump_in_flight():
+            self._schedule_hidden_release_retry()
             return
+        self._hidden_release_retry_pending = False
         if self._batch_cards:
             self._is_virtual_recycling = True
             try:
@@ -2813,12 +2812,24 @@ class OpenAIChatToolWindow(ToolWindow):
                 self._is_virtual_recycling = False
         self._release_idle_pool_if_all_hidden()
 
+    def _schedule_hidden_release_retry(self) -> None:
+        """在隐藏窗口的加载/跳转状态结束后补做一次离屏回收。"""
+        if getattr(self, "_hidden_release_retry_pending", False):
+            return
+        self._hidden_release_retry_pending = True
+
+        def retry() -> None:
+            self._hidden_release_retry_pending = False
+            self._safe_timer_call(self._release_hidden_batches)
+
+        QTimer.singleShot(500, retry)
+
     @staticmethod
     def _release_idle_pool_if_all_hidden():
         """全部聊天窗口不可见时清空复用池：空闲页是宿主进程退出的最后阻碍。
 
         只在没有任何可见窗口时执行，用户看不到重建成本；有窗口可见时保留
-        180s 复用窗口，命中率不受影响。
+        短时复用窗口，命中率不受影响。
         """
         try:
             for window in window_registry.alive_window_instances():
