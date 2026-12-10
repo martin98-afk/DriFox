@@ -30,7 +30,7 @@ import json
 import time
 from typing import Any, Callable
 
-from PyQt5.QtCore import QEvent, QObject, QPoint, Qt, pyqtSlot
+from PyQt5.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, pyqtSlot
 from PyQt5.QtWebChannel import QWebChannel
 from PyQt5.QtWidgets import QAbstractScrollArea, QVBoxLayout, QWidget
 from loguru import logger
@@ -609,6 +609,145 @@ body {
 .mcp-cred { display: flex; align-items: center; gap: 8px; padding-left: 30px; }
 .mcp-cred-label { flex: 0 0 auto; font-size: .8em; color: var(--text-secondary); }
 .mcp-cred-input { flex: 1; height: 28px; font-size: .84em; }
+
+/* 供应商列表：图标/首字母块 + 名称/模型数 + 状态点 + 默认选中左边条 */
+.provider-group-head { padding: 8px 14px 4px; }
+.provider-group-anchor {
+    flex: 0 0 auto;
+    width: 3px;
+    height: 12px;
+    border-radius: 1px;
+}
+.provider-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 52px;
+    padding: 7px 14px;
+    border-left: 3px solid transparent;
+    cursor: pointer;
+    transition: background .15s cubic-bezier(.33, 1, .68, 1);
+}
+.provider-row + .provider-row { border-top: 1px solid var(--border); }
+.provider-row:hover { background: var(--hover); }
+.provider-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 6px; }
+.provider-row[data-default="true"] { border-left-color: var(--accent); }
+.provider-avatar,
+.provider-avatar-img {
+    flex: 0 0 auto;
+    width: 30px;
+    height: 30px;
+    border-radius: 6px;
+}
+.provider-avatar {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #fff;
+    font-size: .78em;
+    font-weight: 700;
+}
+.provider-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.provider-title-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.provider-name {
+    overflow: hidden;
+    white-space: nowrap;
+    font-size: .93em;
+    font-weight: 500;
+    color: var(--text);
+}
+.provider-desc {
+    overflow: hidden;
+    white-space: nowrap;
+    font-size: .8em;
+    color: var(--text-muted);
+}
+.provider-dot { flex: 0 0 auto; width: 8px; height: 8px; border-radius: 50%; }
+.provider-actions { flex: 0 0 auto; display: flex; gap: 6px; }
+.provider-actions .action.small { min-height: 26px; padding: 0 10px; }
+
+/* 表单输入行：标题固定、输入框吃剩余宽度 */
+.input-control { flex: 1; min-width: 0; }
+.input-control .input { width: 100%; height: 32px; }
+.input-control .input.mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: .86em; }
+
+/* 模型列表：工具条 + 批量操作 + 行（名称/元信息/能力/删除/开关）+ 候选区 */
+.models { display: flex; flex-direction: column; gap: 10px; }
+.models-toolbar { display: flex; align-items: center; gap: 10px; }
+.models-toggle[data-active="true"] { border-color: var(--accent); color: var(--accent); }
+.models-sort { flex: 0 0 auto; height: 32px; }
+.models-batch { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.models-add-input { flex: 1; min-width: 180px; height: 32px; }
+.models-list {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+}
+.model-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 44px;
+    padding: 6px 12px;
+    transition: background .15s cubic-bezier(.33, 1, .68, 1);
+}
+.model-row + .model-row { border-top: 1px solid var(--border); }
+.model-row:hover { background: var(--hover); }
+.model-row[data-selected="true"] { background: var(--selected); }
+.model-row[data-enabled="false"] .model-name { color: var(--text-muted); }
+.model-check {
+    flex: 0 0 auto;
+    width: 14px;
+    height: 14px;
+    border: 1.5px solid var(--border-strong);
+    border-radius: 4px;
+    cursor: pointer;
+}
+.model-row[data-selected="true"] .model-check {
+    background: var(--accent);
+    border-color: var(--accent);
+}
+.model-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.model-name {
+    overflow: hidden;
+    white-space: nowrap;
+    font-size: .9em;
+    font-weight: 600;
+    color: var(--text);
+}
+.model-meta {
+    overflow: hidden;
+    white-space: nowrap;
+    font-size: .78em;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+.models-candidates { border-top: 1px dashed var(--border); padding-top: 8px; }
+.models-cand-head {
+    width: 100%;
+    min-height: 30px;
+    border: 0;
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: .84em;
+    text-align: left;
+    cursor: pointer;
+}
+.models-cand-head:hover { color: var(--text); }
+.models-cand-body { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 0; }
+.models-cand-body[hidden] { display: none; }
+.models-cand-chip {
+    padding: 3px 9px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: .8em;
+    cursor: pointer;
+}
+.models-cand-chip:hover { border-color: var(--accent); color: var(--accent); }
 mark.hl {
     padding: 0 1px;
     border-radius: 2px;
@@ -2746,6 +2885,473 @@ function makeMcp(row) {
     return box;
 }
 
+function makeProviders(row) {
+    const box = el('div', 'plugins');
+    box.dataset.key = row.key;
+
+    const toolbar = el('div', 'plugins-toolbar');
+    const search = el('div', 'plugins-search');
+    search.innerHTML = SEARCH_ICON;
+    const input = el('input', 'input');
+    input.type = 'text';
+    input.spellcheck = false;
+    input.placeholder = row.search_placeholder || '搜索供应商 / 模型';
+    input.setAttribute('aria-label', row.search_placeholder || '搜索');
+    search.appendChild(input);
+    const clear = el('button', 'plugins-clear', '×');
+    clear.type = 'button';
+    clear.setAttribute('aria-label', '清空搜索');
+    clear.hidden = true;
+    search.appendChild(clear);
+    toolbar.appendChild(search);
+    const summary = el('div', 'plugins-summary', row.summary || '');
+    toolbar.appendChild(summary);
+    if (row.add_action) {
+        const add = el('button', 'action small', row.add_label || '添加');
+        add.type = 'button';
+        add.addEventListener('click', () => bridge && bridge.invoke(row.add_action));
+        toolbar.appendChild(add);
+    }
+    box.appendChild(toolbar);
+
+    const list = el('div', 'plugins-list');
+    box.appendChild(list);
+    const empty = el('div', 'plugins-empty', row.empty || '暂无供应商');
+    empty.hidden = true;
+    box.appendChild(empty);
+
+    const groups = row.groups || [];
+    let keyword = '';
+    let timer = null;
+
+    const matches = (text, q) => (text || '').toLowerCase().includes(q);
+
+    const filter = () => {
+        const q = keyword.trim().toLowerCase();
+        if (!q) return groups.map(group => ({ group, items: group.items || [] }));
+        const out = [];
+        for (const group of groups) {
+            const items = (group.items || []).filter(it => matches(it.search, q));
+            if (items.length) out.push({ group, items });
+        }
+        return out;
+    };
+
+    const render = () => {
+        const visible = filter();
+        list.textContent = '';
+        let count = 0;
+        for (const entry of visible) {
+            const group = entry.group;
+            const section = el('section', 'plugin-group');
+            section.dataset.key = group.key;
+
+            const head = el('div', 'plugin-head provider-group-head');
+            const headMain = el('div', 'plugin-head-main');
+            const anchor = el('span', 'provider-group-anchor');
+            anchor.style.background = group.color || 'var(--text-muted)';
+            headMain.appendChild(anchor);
+            headMain.appendChild(el('span', 'plugin-name', group.label || ''));
+            head.appendChild(headMain);
+            section.appendChild(head);
+
+            const rows = el('div', 'plugin-rows');
+            for (const item of entry.items) {
+                count += 1;
+                const line = el('div', 'provider-row');
+                line.dataset.key = item.key;
+                line.dataset.provider = item.id || '';
+                line.dataset.default = item.default ? 'true' : 'false';
+                line.tabIndex = 0;
+
+                if (item.icon) {
+                    const img = el('img', 'provider-avatar-img');
+                    img.src = item.icon;
+                    img.alt = '';
+                    line.appendChild(img);
+                } else {
+                    const avatar = el('span', 'provider-avatar', item.letter || '?');
+                    avatar.style.background = item.color || '#0078d4';
+                    line.appendChild(avatar);
+                }
+
+                const text = el('div', 'provider-text');
+                const titleLine = el('div', 'provider-title-line');
+                const name = el('span', 'provider-name');
+                name.setAttribute('data-fit', '');
+                name.setAttribute('data-full', item.name || '');
+                name.setAttribute('data-query', keyword);
+                name.title = item.name || '';
+                titleLine.appendChild(name);
+                if (item.default) {
+                    titleLine.appendChild(el('span', 'list-badge list-badge-ok', '默认'));
+                }
+                text.appendChild(titleLine);
+                if (item.desc) {
+                    const desc = el('div', 'provider-desc', item.desc);
+                    desc.title = item.desc;
+                    text.appendChild(desc);
+                }
+                line.appendChild(text);
+
+                if (item.dot) {
+                    const dot = el('span', 'provider-dot');
+                    dot.style.background = item.dot;
+                    dot.title = item.dot_title || '';
+                    line.appendChild(dot);
+                }
+
+                const actions = el('div', 'provider-actions');
+                const edit = el('button', 'action small', '编辑');
+                edit.type = 'button';
+                edit.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    bridge && bridge.invoke('provider:edit:' + item.id);
+                });
+                actions.appendChild(edit);
+                const del = el('button', 'action small danger', '删除');
+                del.type = 'button';
+                del.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    bridge && bridge.invoke('provider:delete:' + item.id);
+                });
+                actions.appendChild(del);
+                line.appendChild(actions);
+
+                const select = () => bridge && bridge.invoke('provider:select:' + item.id);
+                line.addEventListener('click', select);
+                line.addEventListener('keydown', (e) => {
+                    if (e.key !== 'Enter' && e.key !== ' ') return;
+                    e.preventDefault();
+                    select();
+                });
+                rows.appendChild(line);
+            }
+            section.appendChild(rows);
+            list.appendChild(section);
+        }
+        empty.hidden = visible.length !== 0;
+        if (!visible.length) {
+            empty.textContent = keyword.trim()
+                ? '未找到匹配「' + keyword.trim() + '」的供应商'
+                : row.empty || '暂无供应商';
+        }
+        if (row.total_text) summary.textContent = row.total_text;
+        fitAll(list);
+        reportHeight();
+    };
+
+    input.addEventListener('input', () => {
+        clear.hidden = !input.value;
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+            keyword = input.value;
+            render();
+        }, 150);
+    });
+    const reset = () => {
+        input.value = '';
+        clear.hidden = true;
+        keyword = '';
+        render();
+    };
+    input.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape' || !input.value) return;
+        e.preventDefault();
+        reset();
+    });
+    clear.addEventListener('click', () => {
+        reset();
+        input.focus();
+    });
+
+    render();
+    return box;
+}
+
+function makeInput(row) {
+    const wrap = el('div', 'row');
+    const text = el('div', 'row-text');
+    text.appendChild(el('div', 'row-title', row.title || ''));
+    if (row.desc) text.appendChild(el('div', 'row-desc', row.desc));
+    wrap.appendChild(text);
+
+    const ctrl = el('div', 'row-control input-control');
+    const input = el('input', 'input');
+    input.type = row.password ? 'password' : 'text';
+    input.placeholder = row.placeholder || '';
+    input.value = state.values[row.key] != null ? state.values[row.key] : '';
+    input.dataset.key = row.key;
+    if (row.readonly) input.disabled = true;
+    if (row.mono) input.classList.add('mono');
+    const commit = () => bridge && bridge.setValue(row.key, input.value);
+    input.addEventListener('change', commit);
+    input.addEventListener('blur', commit);
+    ctrl.appendChild(input);
+    for (const btn of row.buttons || []) {
+        const b = el('button', btn.danger ? 'action small danger' : 'action small', btn.label);
+        b.type = 'button';
+        b.addEventListener('click', () => bridge && bridge.invoke(btn.action));
+        ctrl.appendChild(b);
+    }
+    wrap.appendChild(ctrl);
+    return wrap;
+}
+
+function makeModels(row) {
+    const box = el('div', 'models');
+    box.dataset.key = row.key;
+
+    let items = (row.items || []).slice();
+    let keyword = '';
+    let onlyEnabled = false;
+    let sortKey = '';
+    let sortDesc = false;
+    let timer = null;
+
+    const toolbar = el('div', 'models-toolbar');
+    const search = el('div', 'plugins-search');
+    search.innerHTML = SEARCH_ICON;
+    const input = el('input', 'input');
+    input.type = 'text';
+    input.spellcheck = false;
+    input.placeholder = row.search_placeholder || '搜索模型';
+    input.setAttribute('aria-label', row.search_placeholder || '搜索');
+    search.appendChild(input);
+    const clear = el('button', 'plugins-clear', '×');
+    clear.type = 'button';
+    clear.setAttribute('aria-label', '清空搜索');
+    clear.hidden = true;
+    search.appendChild(clear);
+    toolbar.appendChild(search);
+
+    const only = el('button', 'action small models-toggle', '仅启用');
+    only.type = 'button';
+    only.dataset.active = 'false';
+    only.addEventListener('click', () => {
+        onlyEnabled = !onlyEnabled;
+        only.dataset.active = onlyEnabled ? 'true' : 'false';
+        render();
+    });
+    toolbar.appendChild(only);
+
+    const sortSel = el('select', 'select models-sort');
+    for (const opt of row.sort_options || []) {
+        const o = el('option', null, opt.label || opt.value);
+        o.value = opt.value;
+        sortSel.appendChild(o);
+    }
+    sortSel.addEventListener('change', () => {
+        if (sortKey === sortSel.value) sortDesc = !sortDesc;
+        else {
+            sortKey = sortSel.value;
+            sortDesc = false;
+        }
+        render();
+    });
+    toolbar.appendChild(sortSel);
+
+    const summary = el('div', 'plugins-summary');
+    toolbar.appendChild(summary);
+    box.appendChild(toolbar);
+
+    const batch = el('div', 'models-batch');
+    for (const b of row.batch_actions || []) {
+        const btn = el('button', b.danger ? 'action small danger' : 'action small', b.label);
+        btn.type = 'button';
+        btn.addEventListener('click', () => {
+            const names = [...box.querySelectorAll('.model-row[data-selected="true"]')].map(
+                r => r.dataset.model
+            );
+            if (!names.length) return;
+            bridge && bridge.invoke(b.action + ':' + JSON.stringify(names));
+        });
+        batch.appendChild(btn);
+    }
+    if (row.add_action) {
+        const addInput = el('input', 'input models-add-input');
+        addInput.type = 'text';
+        addInput.placeholder = row.add_placeholder || '输入模型名，回车添加';
+        const doAdd = () => {
+            const value = addInput.value.trim();
+            if (!value) return;
+            addInput.value = '';
+            bridge && bridge.invoke(row.add_action + ':' + value);
+        };
+        addInput.addEventListener('keydown', (e) => {
+            if (e.key !== 'Enter') return;
+            e.preventDefault();
+            doAdd();
+        });
+        batch.appendChild(addInput);
+        const addBtn = el('button', 'action small', '添加');
+        addBtn.type = 'button';
+        addBtn.addEventListener('click', doAdd);
+        batch.appendChild(addBtn);
+    }
+    box.appendChild(batch);
+
+    const list = el('div', 'models-list');
+    box.appendChild(list);
+    const empty = el('div', 'plugins-empty', row.empty || '暂无模型');
+    empty.hidden = true;
+    box.appendChild(empty);
+
+    const candidates = el('div', 'models-candidates');
+    const candHead = el('button', 'models-cand-head', '候选模型（' + (row.candidates || []).length + '）');
+    candHead.type = 'button';
+    candHead.setAttribute('aria-expanded', 'false');
+    const candBody = el('div', 'models-cand-body');
+    candBody.hidden = true;
+    candHead.addEventListener('click', () => {
+        const open = candHead.getAttribute('aria-expanded') === 'true';
+        candHead.setAttribute('aria-expanded', open ? 'false' : 'true');
+        candBody.hidden = open;
+        reportHeight();
+    });
+    for (const cand of row.candidates || []) {
+        const chip = el('button', 'models-cand-chip', cand.name);
+        chip.type = 'button';
+        chip.title = cand.reason || '';
+        chip.addEventListener('click', () =>
+            bridge && bridge.invoke('pe:model:restore:' + cand.name)
+        );
+        candBody.appendChild(chip);
+    }
+    candidates.appendChild(candHead);
+    candidates.appendChild(candBody);
+    box.appendChild(candidates);
+
+    const matches = (text, q) => (text || '').toLowerCase().includes(q);
+
+    const visible = () => {
+        const q = keyword.trim().toLowerCase();
+        let out = items;
+        if (q) out = out.filter(it => matches(it.name, q));
+        if (onlyEnabled) out = out.filter(it => it.enabled);
+        if (sortKey === 'name') {
+            out = out.slice().sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+        } else if (sortKey) {
+            const price = (it) => {
+                const v = it.cost && it.cost[sortKey];
+                return typeof v === 'number' && v >= 0 ? v : null;
+            };
+            out = out.slice().sort((a, b) => {
+                const pa = price(a);
+                const pb = price(b);
+                if (pa == null && pb == null) return 0;
+                if (pa == null) return 1;
+                if (pb == null) return -1;
+                return pa - pb;
+            });
+        }
+        if (sortDesc) out = out.slice().reverse();
+        return out;
+    };
+
+    const render = () => {
+        const rows = visible();
+        list.textContent = '';
+        for (const item of rows) {
+            const line = el('div', 'model-row');
+            line.dataset.model = item.name;
+            line.dataset.enabled = item.enabled ? 'true' : 'false';
+            line.dataset.selected = 'false';
+
+            const check = el('span', 'model-check');
+            check.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const next = line.dataset.selected !== 'true';
+                line.dataset.selected = next ? 'true' : 'false';
+            });
+            line.appendChild(check);
+
+            const text = el('div', 'model-text');
+            const name = el('div', 'model-name');
+            name.setAttribute('data-fit', '');
+            name.setAttribute('data-full', item.name);
+            name.setAttribute('data-query', keyword);
+            name.title = item.name;
+            text.appendChild(name);
+            if (item.meta) text.appendChild(el('div', 'model-meta', item.meta));
+            line.appendChild(text);
+
+            if (item.dup) line.appendChild(el('span', 'list-badge list-badge-warn', '重复'));
+
+            if (item.caps_action) {
+                const caps = el('button', 'action small', '能力');
+                caps.type = 'button';
+                caps.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    bridge && bridge.invoke(item.caps_action);
+                });
+                line.appendChild(caps);
+            }
+
+            const del = el('button', 'action small danger', '删除');
+            del.type = 'button';
+            del.addEventListener('click', (e) => {
+                e.stopPropagation();
+                bridge && bridge.invoke('pe:model:delete:' + item.name);
+            });
+            line.appendChild(del);
+
+            line.appendChild(
+                makeSwitch({ key: 'pe:model_on:' + item.name }, item.enabled, '')
+            );
+            list.appendChild(line);
+        }
+        empty.hidden = rows.length !== 0;
+        if (!rows.length) {
+            empty.textContent = keyword.trim()
+                ? '未找到匹配「' + keyword.trim() + '」的模型'
+                : row.empty || '暂无模型';
+        }
+        const off = items.filter(it => !it.enabled).length;
+        summary.textContent =
+            (row.total_text_prefix || '共 ') +
+            items.length +
+            ' 个 · 停用 ' +
+            off +
+            ' 个' +
+            (keyword.trim() || onlyEnabled ? ' · 显示 ' + rows.length + ' 个' : '');
+        fitAll(list);
+        reportHeight();
+    };
+
+    box.__setItems = (next) => {
+        items = (next || []).slice();
+        render();
+    };
+
+    input.addEventListener('input', () => {
+        clear.hidden = !input.value;
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+            keyword = input.value;
+            render();
+        }, 150);
+    });
+    const reset = () => {
+        input.value = '';
+        clear.hidden = true;
+        keyword = '';
+        render();
+    };
+    input.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape' || !input.value) return;
+        e.preventDefault();
+        reset();
+    });
+    clear.addEventListener('click', () => {
+        reset();
+        input.focus();
+    });
+
+    render();
+    return box;
+}
+
 function makeEntries(row, labelId) {
     const box = el('div', 'entries');
     box.dataset.key = row.key;
@@ -2973,6 +3579,22 @@ function makeRow(row) {
         return wrap;
     }
 
+    if (row.type === 'providers') {
+        const wrap = el('div', 'row stacked plain');
+        wrap.appendChild(makeProviders(row));
+        return wrap;
+    }
+
+    if (row.type === 'input') {
+        return makeInput(row);
+    }
+
+    if (row.type === 'models') {
+        const wrap = el('div', 'row stacked plain');
+        wrap.appendChild(makeModels(row));
+        return wrap;
+    }
+
     if (row.type === 'entries') {
         const wrap = el('div', 'row stacked');
         const head = el('div', 'row-head');
@@ -3189,6 +3811,27 @@ window.addEventListener('scroll', () => {
 }, { passive: true });
 window.__restoreScroll = function (y) {
     window.scrollTo(0, y || 0);
+};
+// 供应商默认项切换：只改行高亮与「默认」徽章，不重建列表
+window.__setProviderDefault = function (configId) {
+    for (const row of document.querySelectorAll('.provider-row')) {
+        const isDefault = row.dataset.provider === configId;
+        row.dataset.default = isDefault ? 'true' : 'false';
+        const titleLine = row.querySelector('.provider-title-line');
+        if (!titleLine) continue;
+        const badge = titleLine.querySelector('.list-badge');
+        if (isDefault && !badge) {
+            titleLine.appendChild(el('span', 'list-badge list-badge-ok', '默认'));
+        } else if (!isDefault && badge) {
+            badge.remove();
+        }
+    }
+    reportHeight();
+};
+// 模型列表：Python 侧状态变更后回推完整列表（不重建文档）
+window.__setModels = function (items) {
+    const box = document.querySelector('.models');
+    if (box && box.__setItems) box.__setItems(items || []);
 };
 // 播放列表：切换「正在播放」高亮（不写配置）
 window.__setListPlaying = function (listKey, index) {
@@ -3429,6 +4072,7 @@ class SettingsWebPage(QWidget):
 
     _CHANNEL_OBJECT = "settings"
     _CONNECT_FUNCTION = "connectSettings"
+    _VIEW_RETENTION_MS = 8000
 
     def __init__(
         self,
@@ -3458,11 +4102,16 @@ class SettingsWebPage(QWidget):
         self.menu_open = False
         self._loading = False
         self._pending_load = False
-        # 切走即销毁 view（省内存）：schema/回调保留，showEvent 时重建
+        # 切走后短暂保留 view：快速返回可复用，超时后销毁以回收资源
         self._suspended = False
         # resume 占位：切回时先保持上次高度，避免首帧（空文档）把布局抽扁
         self._placeholder_height = 0
         self._resume_until = 0.0
+        self._watched_scroll_area: QAbstractScrollArea | None = None
+        self._suspend_timer = QTimer(self)
+        self._suspend_timer.setSingleShot(True)
+        self._suspend_timer.setInterval(self._VIEW_RETENTION_MS)
+        self._suspend_timer.timeout.connect(self._suspend_view)
         # 滚动位置：切走时记住，切回重建后恢复（外层滚动条 + 内滚 scrollTop）
         self._saved_scroll = 0
         self._saved_inner_scroll = 0
@@ -3495,7 +4144,7 @@ class SettingsWebPage(QWidget):
         self._view.loadFinished.connect(self._on_load_finished)
 
     def _suspend_view(self) -> None:
-        """切走：销毁 Servo view，只留 schema 与回调
+        """保留期结束后销毁 Servo view，只留 schema 与回调
 
         实测每个网页子页常驻 20~100MB（servo 宿主专用工作集），切走不回收；
         设置页有 12 个子页，全逛一遍可吃掉 500MB+。切页时卸掉 view，
@@ -3503,6 +4152,7 @@ class SettingsWebPage(QWidget):
         """
         if self._suspended or self._view is None:
             return
+        self._suspend_timer.stop()
         self._suspended = True
         self._loading = False
         self._pending_load = False
@@ -3529,7 +4179,9 @@ class SettingsWebPage(QWidget):
 
     def _resume_view(self) -> None:
         """切回：重建 view 并重载当前 schema"""
+        self._suspend_timer.stop()
         if not self._suspended:
+            self._sync_render_visibility()
             return
         self._suspended = False
         self._resume_until = time.monotonic() + 1.0
@@ -3539,6 +4191,31 @@ class SettingsWebPage(QWidget):
             self.setFixedHeight(self._placeholder_height)
         self._create_view()
         self.load()
+        self._sync_render_visibility()
+
+    def _watch_scroll_area(self) -> None:
+        area = self._outer_area()
+        if area is self._watched_scroll_area:
+            return
+        previous = self._watched_scroll_area
+        if previous is not None:
+            previous.verticalScrollBar().valueChanged.disconnect(self._sync_render_visibility)
+        self._watched_scroll_area = area
+        if area is not None:
+            area.verticalScrollBar().valueChanged.connect(self._sync_render_visibility)
+
+    def _sync_render_visibility(self, *_args) -> None:
+        """暂停视口外设置页的帧更新，进入视口后恢复。"""
+        view = self._view
+        if view is None or self._suspended:
+            return
+        area = self._watched_scroll_area
+        visible = self.isVisible()
+        if visible and area is not None:
+            viewport = area.viewport()
+            page_rect = QRect(self.mapTo(viewport, QPoint(0, 0)), self.size())
+            visible = page_rect.intersects(viewport.rect())
+        view.setFramesPaused(not visible)
 
     def _run_js(self, script: str) -> None:
         """执行页面脚本（view 已销毁时静默跳过）"""
@@ -3799,6 +4476,7 @@ class SettingsWebPage(QWidget):
             self.setFixedHeight(target)
         finally:
             self._applying_height = False
+        QTimer.singleShot(0, self._sync_render_visibility)
         if self._scroll_restore is not None:
             # 高度已恢复：把外层滚动条拉回切走时的位置
             area = self._outer_area()
@@ -3826,12 +4504,15 @@ class SettingsWebPage(QWidget):
 
     def showEvent(self, event):  # noqa: N802 - Qt 回调
         super().showEvent(event)
+        self._watch_scroll_area()
         self._resume_view()
         self._hook_viewport()
 
     def hideEvent(self, event):  # noqa: N802 - Qt 回调
         super().hideEvent(event)
-        self._suspend_view()
+        self._sync_render_visibility()
+        if not self._suspended:
+            self._suspend_timer.start()
 
     def resizeEvent(self, event):  # noqa: N802 - Qt 回调
         super().resizeEvent(event)
@@ -3840,4 +4521,7 @@ class SettingsWebPage(QWidget):
     def eventFilter(self, obj, event):  # noqa: N802 - Qt 回调
         if obj is self._hooked_viewport and event.type() == QEvent.Resize:
             self._apply_height()
+            self._sync_render_visibility()
+        elif obj is self._hooked_viewport and event.type() in (QEvent.Show, QEvent.Hide):
+            self._sync_render_visibility()
         return super().eventFilter(obj, event)

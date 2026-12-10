@@ -78,7 +78,6 @@ from app.widgets.cards.settings.plugin_components_card import (
 )
 from app.plugins.component_items import supports_items
 from app.widgets.cards.settings.plugin_settings_page import PluginSettingsPage
-from app.widgets.cards.settings.provider_setting_card import ProviderListSettingCard
 from app.widgets.cards.settings.secret_mode_card import SecretModeSettingCard
 from app.widgets.cards.settings.render_restart_card import RenderRestartCard
 from app.widgets.cards.settings.render_backend_card import RenderBackendCard
@@ -913,6 +912,119 @@ class _McpListBridge(QObject):
                     pass
 
 
+class _ProviderListBridge(QObject):
+    """供应商列表迁 Servo 后的逻辑层
+
+    保留原 ProviderListSettingCard 对外接口（_refresh_items 与四条信号），
+    main_widget 的云同步刷新与全局卡控制器的添加/编辑接线照旧可用；
+    视图操作改为网页增量更新，编辑仍走服务商编辑卡。
+    """
+
+    providerChanged = pyqtSignal(dict)
+    defaultProviderChanged = pyqtSignal(str)
+    showAddProviderCard = pyqtSignal()
+    showEditProviderCard = pyqtSignal(str, dict)
+
+    def __init__(self, card) -> None:
+        super().__init__(card)
+        self._card = card
+        self.cfg = Settings.get_instance()
+        self._is_deleting = False
+
+    def _section(self):
+        return self._card.__dict__.get("providerWebSection")
+
+    def _providers(self) -> dict:
+        value = self.cfg.llm_saved_providers.value
+        return dict(value) if isinstance(value, dict) else {}
+
+    def _default_provider(self) -> str:
+        return str(self.cfg.llm_selected_model.value or "")
+
+    def _refresh_items(self) -> None:
+        """列表内容变化：重建 schema（main_widget 云同步/热重载路径调用）"""
+        if self._is_deleting:
+            return
+        section = self._section()
+        if section is not None:
+            section.set_schema(self._card._provider_schema())
+
+    def _select_provider(self, config_id: str) -> None:
+        """点击行：设为默认服务商（写 llm_selected_model）"""
+        providers = self._providers()
+        info = providers.get(config_id)
+        if info is None:
+            return
+        if self._default_provider() == config_id:
+            return
+        from qfluentwidgets import qconfig
+
+        qconfig.set(self.cfg.llm_selected_model, config_id, save=True)
+        section = self._section()
+        if section is not None:
+            section.call_js("__setProviderDefault", config_id)
+        self.defaultProviderChanged.emit(config_id)
+
+    def _show_add_dialog(self) -> None:
+        self.showAddProviderCard.emit()
+
+    def _show_edit_dialog(self, config_id: str) -> None:
+        info = self._providers().get(config_id)
+        if info is None:
+            return
+        self.showEditProviderCard.emit(config_id, info)
+
+    def _remove_provider(self, config_id: str) -> None:
+        from app.widgets.common_dialogs import ConfirmDialog
+
+        providers = self._providers()
+        info = providers.get(config_id)
+        if info is None:
+            return
+        name = info.get("name", "") or info.get("provider_name", config_id)
+        confirmed = [False]
+        dialog = ConfirmDialog(
+            title="删除供应商",
+            content=f"确定要删除供应商「{name}」吗？\n删除后将不再出现在列表中。",
+            confirm_text="删除",
+            cancel_text="取消",
+            parent=self._card.window(),
+        )
+        dialog.confirmed.connect(lambda: confirmed.__setitem__(0, True))
+        dialog.exec_()
+        if not confirmed[0]:
+            return
+
+        self._is_deleting = True
+        try:
+            from qfluentwidgets import qconfig
+
+            del providers[config_id]
+            qconfig.set(self.cfg.llm_saved_providers, providers, save=True)
+            # 清理凭证库残留
+            try:
+                from app.utils.secret_store import SecretStore, provider_account
+
+                SecretStore().delete(provider_account(config_id))
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[ProviderList] 清理凭证库失败 config_id={config_id}: {e}")
+            # 已删配置退出用量轮询
+            try:
+                from app.core.infra.usage_service import UsageService
+
+                UsageService.get_instance().invalidate(config_id)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[ProviderList] UsageService 失效失败 config_id={config_id}: {e}")
+            self.providerChanged.emit(providers)
+            if self._default_provider() in (config_id, info.get("provider_name")):
+                keys = list(providers.keys())
+                qconfig.set(self.cfg.llm_selected_model, keys[0] if keys else "", save=True)
+                self.defaultProviderChanged.emit(self.cfg.llm_selected_model.value)
+        finally:
+            self._is_deleting = False
+            QTimer.singleShot(0, self._refresh_items)
+
+
 class LLMSettingsCard(SystemCardFrame):
     """大模型设置卡片 - 固定边框 + 垂直列表布局"""
 
@@ -1141,6 +1253,8 @@ class LLMSettingsCard(SystemCardFrame):
         self._update_nav_styles()
 
         # ════ 服务商页 ════
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
         provider_layout = self._page_layouts["provider"]
 
         # Gitee 账号绑定（保持原默认页顶部位置）
@@ -1156,16 +1270,16 @@ class LLMSettingsCard(SystemCardFrame):
         self.secretModeCard = SecretModeSettingCard(self)
         provider_layout.addWidget(self.secretModeCard)
 
-        self.llmProviderCard = ProviderListSettingCard(
-            icon=get_icon("大模型"),
-            configItem=self.cfg.llm_saved_providers,
-            defaultProviderItem=self.cfg.llm_selected_model,
-            title="已保存的供应商",
-            content="管理已配置的大模型供应商",
+        # 供应商列表：Servo 渲染（Gitee 卡与加密方式卡仍为 Qt）
+        self.llmProviderCard = _ProviderListBridge(self)
+        self.providerWebSection = SettingsWebPage(
+            self._provider_schema(),
+            values_provider=lambda: {},
+            writers={},
+            actions={"*": self._provider_action_dispatch},
             parent=self,
-            home=self,
         )
-        provider_layout.addWidget(self.llmProviderCard)
+        provider_layout.addWidget(self.providerWebSection)
         provider_layout.addStretch(1)
 
         # ════ Hooks 页 ════
@@ -1223,8 +1337,219 @@ class LLMSettingsCard(SystemCardFrame):
 
         # 列表形式配置卡片手风琴：展开一个时自动收起其他
         # 懒构造页的卡片在各自 builder 里经 _register_list_card 增量补入
-        self._list_cards = [c for c in (self.llmProviderCard,) if c is not None]
+        # 供应商/MCP/Hooks 列表均已迁 Servo，当前没有 Qt 手风琴卡
+        self._list_cards = []
         self._apply_list_accordion()
+
+    # ── 供应商页数据/动作（Servo 列表）───────────────────────
+
+    _PROVIDER_ICON_CACHE: dict = {}
+
+    def _provider_bridge(self):
+        bridge = self.__dict__.get("llmProviderCard")
+        return bridge if isinstance(bridge, _ProviderListBridge) else None
+
+    def _provider_schema(self) -> dict:
+        from app.core.modelmeta.provider_profile import resolve_capability_type
+        from app.core.modelmeta.provider_save_plan import filter_disabled_models
+        from app.widgets.cards.settings.provider_setting_card import (
+            _GROUP_COLORS,
+            _GROUP_ORDER,
+            _group_of,
+            capability_sections_for_wall,
+        )
+
+        bridge = self._provider_bridge()
+        providers = bridge._providers() if bridge is not None else {}
+        default_provider = bridge._default_provider() if bridge is not None else ""
+
+        # 同名配置后缀（#2/#3），与 Qt 版同一口径
+        name_groups: dict = {}
+        for cid, info in providers.items():
+            name_groups.setdefault(info.get("provider_name", cid), []).append(cid)
+        suffix_map: dict = {}
+        for cids in name_groups.values():
+            if len(cids) == 1:
+                suffix_map[cids[0]] = 0
+            else:
+                for idx, cid in enumerate(cids):
+                    suffix_map[cid] = idx
+
+        grouped: dict = {}
+        capability_rows: dict = {}
+        for config_id, info in providers.items():
+            cap = resolve_capability_type(info)
+            if cap != "chat":
+                capability_rows.setdefault(cap, []).append((config_id, info))
+                continue
+            group = _group_of(info.get("provider_name", config_id), info)
+            grouped.setdefault(group, []).append((config_id, info))
+
+        def _item(config_id: str, info: dict) -> dict:
+            provider_name = info.get("provider_name", config_id)
+            display_name = info.get("name", "") or provider_name
+            suffix = suffix_map.get(config_id, 0)
+            if suffix >= 1:
+                display_name = f"{display_name} #{suffix + 1}"
+            is_default = (config_id == default_provider) or (
+                provider_name == default_provider
+            )
+            desc = ""
+            models = info.get("模型列表")
+            if isinstance(models, list):
+                enabled = len(filter_disabled_models(models, info))
+                desc = f"{len(models)} 个模型 · {enabled} 启用"
+            dot, dot_title = self._provider_dot(info)
+            return {
+                "key": f"provider:{config_id}",
+                "id": config_id,
+                "name": display_name,
+                "icon": self._provider_icon_uri(provider_name),
+                "letter": self._provider_letter(provider_name),
+                "color": self._provider_color(provider_name),
+                "desc": desc,
+                "dot": dot,
+                "dot_title": dot_title,
+                "default": is_default,
+                "search": f"{display_name} {provider_name} {info.get('模型名称', '')}",
+            }
+
+        groups = []
+        for group in _GROUP_ORDER:
+            rows = grouped.get(group)
+            if not rows:
+                continue
+            groups.append(
+                {
+                    "key": group,
+                    "label": f"{group}（{len(rows)}）",
+                    "color": _GROUP_COLORS.get(group, ""),
+                    "items": [_item(cid, info) for cid, info in rows],
+                }
+            )
+        for cap_type, label in capability_sections_for_wall():
+            rows = capability_rows.get(cap_type)
+            if not rows:
+                continue
+            groups.append(
+                {
+                    "key": cap_type,
+                    "label": f"{label}（{len(rows)}）",
+                    "color": "",
+                    "items": [_item(cid, info) for cid, info in rows],
+                }
+            )
+
+        return {
+            "sections": [
+                {
+                    # 页面标题已是「供应商」，区块不再重复一层标题
+                    "title": "",
+                    "desc": "点击列表项设为默认服务商；添加与编辑沿用原卡片",
+                    "rows": [
+                        {
+                            "type": "providers",
+                            "key": "provider_list",
+                            "groups": groups,
+                            "search_placeholder": "搜索供应商 / 模型",
+                            "empty": "暂无供应商，点「添加」创建",
+                            "add_label": "添加",
+                            "add_action": "provider:add",
+                            "total_text": f"共 {len(providers)} 个",
+                        }
+                    ],
+                }
+            ]
+        }
+
+    def _provider_dot(self, info: dict) -> tuple:
+        """状态点颜色 + 提示（无刷新状态/无刷新能力时不画）"""
+        status = str(info.get("模型刷新状态", "") or "")
+        if not status:
+            return "", ""
+        has_cap = bool(str(info.get("API_URL", "") or "").strip())
+        if not has_cap:
+            try:
+                from app.plugins.registries.provider_registry import ProviderRegistry
+
+                p = ProviderRegistry.get_instance().get(info.get("provider_name", ""))
+                if p is not None and callable((p.capabilities or {}).get("models_hook")):
+                    has_cap = True
+            except Exception:  # noqa: BLE001 - 注册表不可用时按无能力处理
+                pass
+        if not has_cap:
+            return "", ""
+        colors = {"ok": "#2ecc71", "auth_failed": "#e74c3c", "unreachable": "#e74c3c"}
+        texts = {"ok": "可用", "auth_failed": "鉴权失败", "unreachable": "网络不通", "empty": "无模型"}
+        return colors.get(status, "#95a5a6"), texts.get(status, status)
+
+    @classmethod
+    def _provider_icon_uri(cls, provider_name: str) -> str:
+        """服务商图标 → PNG data URI（插件图标体系，取不到返回空走字母回退）"""
+        try:
+            from qfluentwidgets import isDarkTheme
+
+            key = (provider_name, bool(isDarkTheme()))
+        except Exception:  # noqa: BLE001
+            key = (provider_name, False)
+        if key in cls._PROVIDER_ICON_CACHE:
+            return cls._PROVIDER_ICON_CACHE[key]
+        uri = ""
+        try:
+            from app.utils.provider_icons import get_provider_icon
+
+            icon = get_provider_icon(provider_name)
+            if icon is not None and not icon.isNull():
+                import base64
+
+                from PyQt5.QtCore import QBuffer, QIODevice
+
+                pix = icon.pixmap(30, 30)
+                if not pix.isNull():
+                    buf = QBuffer()
+                    buf.open(QIODevice.WriteOnly)
+                    if pix.save(buf, "PNG"):
+                        uri = "data:image/png;base64," + base64.b64encode(
+                            bytes(buf.data())
+                        ).decode("ascii")
+                    buf.close()
+        except Exception:  # noqa: BLE001 - 图标失败不影响列表
+            uri = ""
+        cls._PROVIDER_ICON_CACHE[key] = uri
+        return uri
+
+    @staticmethod
+    def _provider_letter(provider_name: str) -> str:
+        letters = ""
+        for part in provider_name.split():
+            if not part or part in ("(", ")", "（", "）"):
+                continue
+            for ch in part:
+                if ch.isalpha():
+                    letters += ch
+                    break
+            if len(letters) >= 2:
+                break
+        return letters
+
+    @staticmethod
+    def _provider_color(provider_name: str) -> str:
+        colors = ["#0078d4", "#e74c3c", "#2ecc71", "#9b59b6", "#f39c12", "#1abc9c", "#34495e"]
+        hash_val = sum(ord(c) for c in provider_name)
+        return colors[hash_val % len(colors)]
+
+    def _provider_action_dispatch(self, action: str) -> None:
+        bridge = self._provider_bridge()
+        if bridge is None:
+            return
+        if action == "provider:add":
+            bridge._show_add_dialog()
+        elif action.startswith("provider:edit:"):
+            bridge._show_edit_dialog(action.split(":", 2)[2])
+        elif action.startswith("provider:delete:"):
+            bridge._remove_provider(action.split(":", 2)[2])
+        elif action.startswith("provider:select:"):
+            bridge._select_provider(action.split(":", 2)[2])
 
     # ── 懒构造分页（首次进页/空闲帧预热时才构建，见 _ensure_page_ready）───
 
