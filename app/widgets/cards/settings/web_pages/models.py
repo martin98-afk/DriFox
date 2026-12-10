@@ -27,12 +27,14 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .pe-field .pe-readonly { font-size: .9em; color: var(--text); }
 .pe-field .action.small { min-height: 30px; padding: 0 12px; }
 .pe-field .switch { flex: 0 0 auto; }
+.pe-field .dropdown { flex: 0 1 260px; min-width: 0; }
+.pe-field .dropdown .select { width: 100%; }
 .pe-field-toggle .pe-value { justify-content: flex-end; }
 .pe-field-toolbar .pe-toggle-group:first-child { margin-left: auto; }
 .pe-toggle-group { display: flex; align-items: center; gap: 6px; }
 .pe-toggle-label { font-size: .84em; color: var(--text-secondary); white-space: nowrap; }
 .pe-field .pe-toggle-group + .pe-toggle-group { margin-left: 8px; }
-.pe-field .action.small { margin-left: auto; }
+.pe-field-toolbar .pe-toggle-group:last-of-type { margin-right: 8px; }
 .pe-select { flex: 0 1 260px; height: 32px; }
 .pe-section-head {
     font-size: .8em;
@@ -58,9 +60,13 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .models { display: flex; flex-direction: column; gap: 10px; }
 .models-toolbar { display: flex; align-items: center; gap: 10px; }
 .models-toggle[data-active="true"] { border-color: var(--accent); color: var(--accent); }
-.models-sort { flex: 0 0 auto; height: 32px; }
-.models-batch { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.models-sort { flex: 0 0 auto; }
+.models-add-row { display: flex; align-items: center; gap: 8px; }
+.models-add-row[hidden] { display: none; }
 .models-add-input { flex: 1; min-width: 180px; height: 32px; }
+.models-batch-bar { display: flex; align-items: center; gap: 8px; }
+.models-batch-bar[hidden] { display: none; }
+.models-batch-count { font-size: .82em; color: var(--text-muted); }
 .models-list {
     border: 1px solid var(--border);
     border-radius: 10px;
@@ -76,7 +82,19 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     font-size: .76em;
     color: var(--text-muted);
 }
-.model-head .model-head-name { flex: 1; min-width: 0; padding-left: 22px; }
+.model-head .model-head-name { flex: 1; min-width: 0; }
+.model-head-check {
+    flex: 0 0 auto;
+    width: 14px;
+    height: 14px;
+    border: 1.5px solid var(--border-strong);
+    border-radius: 4px;
+    cursor: pointer;
+}
+.model-head-check[data-checked="true"] {
+    background: var(--accent);
+    border-color: var(--accent);
+}
 .model-head-tail { flex: 0 0 auto; width: 108px; }
 .model-row {
     display: flex;
@@ -210,15 +228,9 @@ function makeInput(row) {
     }
     const value = el('div', 'pe-value');
     if (row.options) {
-        const sel = el('select', 'select pe-select');
-        for (const opt of row.options) {
-            const o = el('option', null, opt.label || opt.value);
-            o.value = opt.value;
-            sel.appendChild(o);
-        }
-        sel.value = state.values[row.key] != null ? state.values[row.key] : '';
-        sel.addEventListener('change', () => bridge && bridge.setValue(row.key, sel.value));
-        value.appendChild(sel);
+        value.appendChild(
+            makeSelect({ key: row.key, options: row.options }, state.values[row.key], '')
+        );
     } else if (row.toggles) {
         for (const t of row.toggles) {
             const group = el('span', 'pe-toggle-group');
@@ -246,6 +258,7 @@ function makeInput(row) {
     for (const btn of row.buttons || []) {
         const b = el('button', btn.danger ? 'action small danger' : 'action small', btn.label);
         b.type = 'button';
+        b.dataset.action = btn.action || '';
         b.addEventListener('click', () => bridge && bridge.invoke(btn.action));
         value.appendChild(b);
     }
@@ -290,16 +303,16 @@ function makeModels(row) {
     });
     toolbar.appendChild(only);
 
-    const sortSel = el('select', 'select models-sort');
-    for (const opt of row.sort_options || []) {
-        const o = el('option', null, opt.label || opt.value);
-        o.value = opt.value;
-        sortSel.appendChild(o);
-    }
-    sortSel.addEventListener('change', () => {
-        if (sortKey === sortSel.value) sortDesc = !sortDesc;
+    const sortSel = makeSelect(
+        { key: 'model_sort', options: row.sort_options || [], local: true },
+        sortKey,
+        ''
+    );
+    sortSel.classList.add('models-sort');
+    sortSel.addEventListener('pick', (e) => {
+        if (sortKey === e.detail) sortDesc = !sortDesc;
         else {
-            sortKey = sortSel.value;
+            sortKey = e.detail;
             sortDesc = false;
         }
         render();
@@ -308,22 +321,23 @@ function makeModels(row) {
 
     const summary = el('div', 'plugins-summary');
     toolbar.appendChild(summary);
+    let addRow = null;
+    if (row.add_action) {
+        const addToggle = el('button', 'action small', '+ 添加');
+        addToggle.type = 'button';
+        addToggle.addEventListener('click', () => {
+            if (!addRow) return;
+            addRow.hidden = !addRow.hidden;
+            if (!addRow.hidden) addRow.querySelector('input').focus();
+            reportHeight();
+        });
+        toolbar.appendChild(addToggle);
+    }
     box.appendChild(toolbar);
 
-    const batch = el('div', 'models-batch');
-    for (const b of row.batch_actions || []) {
-        const btn = el('button', b.danger ? 'action small danger' : 'action small', b.label);
-        btn.type = 'button';
-        btn.addEventListener('click', () => {
-            const names = [...box.querySelectorAll('.model-row[data-selected="true"]')].map(
-                r => r.dataset.model
-            );
-            if (!names.length) return;
-            bridge && bridge.invoke(b.action + ':' + JSON.stringify(names));
-        });
-        batch.appendChild(btn);
-    }
     if (row.add_action) {
+        addRow = el('div', 'models-add-row');
+        addRow.hidden = true;
         const addInput = el('input', 'input models-add-input');
         addInput.type = 'text';
         addInput.placeholder = row.add_placeholder || '输入模型名，回车添加';
@@ -338,13 +352,50 @@ function makeModels(row) {
             e.preventDefault();
             doAdd();
         });
-        batch.appendChild(addInput);
+        addRow.appendChild(addInput);
         const addBtn = el('button', 'action small', '添加');
         addBtn.type = 'button';
         addBtn.addEventListener('click', doAdd);
-        batch.appendChild(addBtn);
+        addRow.appendChild(addBtn);
+        box.appendChild(addRow);
     }
-    box.appendChild(batch);
+
+    const batchBar = el('div', 'models-batch-bar');
+    batchBar.hidden = true;
+    const batchCount = el('span', 'models-batch-count', '');
+    batchBar.appendChild(batchCount);
+    for (const b of row.batch_actions || []) {
+        const btn = el('button', b.danger ? 'action small danger' : 'action small', b.label);
+        btn.type = 'button';
+        btn.addEventListener('click', () => {
+            const names = [...box.querySelectorAll('.model-row[data-selected="true"]')].map(
+                r => r.dataset.model
+            );
+            if (!names.length) return;
+            bridge && bridge.invoke(b.action + ':' + JSON.stringify(names));
+        });
+        batchBar.appendChild(btn);
+    }
+    const clearSel = el('button', 'action small', '清除');
+    clearSel.type = 'button';
+    clearSel.addEventListener('click', () => {
+        for (const r of box.querySelectorAll('.model-row')) r.dataset.selected = 'false';
+        updateBatchBar();
+    });
+    batchBar.appendChild(clearSel);
+    box.appendChild(batchBar);
+
+    const updateBatchBar = () => {
+        const selected = box.querySelectorAll('.model-row[data-selected="true"]').length;
+        const total = box.querySelectorAll('.model-row').length;
+        batchBar.hidden = selected === 0;
+        batchCount.textContent = selected ? '已选 ' + selected + ' 项' : '';
+        const headCheck = list.querySelector('.model-head-check');
+        if (headCheck) {
+            headCheck.dataset.checked = selected > 0 && selected === total ? 'true' : 'false';
+        }
+        reportHeight();
+    };
 
     const list = el('div', 'models-list');
     box.appendChild(list);
@@ -409,6 +460,16 @@ function makeModels(row) {
         list.textContent = '';
         if (rows.length) {
             const head = el('div', 'model-head');
+            const headCheck = el('span', 'model-head-check');
+            headCheck.dataset.checked = 'false';
+            headCheck.addEventListener('click', () => {
+                const next = headCheck.dataset.checked !== 'true';
+                for (const r of box.querySelectorAll('.model-row')) {
+                    r.dataset.selected = next ? 'true' : 'false';
+                }
+                updateBatchBar();
+            });
+            head.appendChild(headCheck);
             head.appendChild(el('span', 'model-head-name', '模型'));
             for (const label of ['输入', '输出', '缓存读', '缓存写']) {
                 head.appendChild(el('span', 'model-price', label));
@@ -427,6 +488,7 @@ function makeModels(row) {
                 e.stopPropagation();
                 const next = line.dataset.selected !== 'true';
                 line.dataset.selected = next ? 'true' : 'false';
+                updateBatchBar();
             });
             line.appendChild(check);
 

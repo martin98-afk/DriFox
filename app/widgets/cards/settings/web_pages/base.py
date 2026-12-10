@@ -1002,7 +1002,12 @@ function makeSelect(row, value, labelId) {
             li.setAttribute('aria-selected', li.dataset.value === opt.value ? 'true' : 'false');
         }
         close(true);
-        bridge && bridge.setValue(row.key, opt.value);
+        if (row.local) {
+            // 本地状态（排序这类不落配置的选项）：派发事件由调用方消费
+            wrap.dispatchEvent(new CustomEvent('pick', { detail: opt.value }));
+        } else {
+            bridge && bridge.setValue(row.key, opt.value);
+        }
     }
 
     function open() {
