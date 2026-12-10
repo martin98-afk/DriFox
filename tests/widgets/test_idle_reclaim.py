@@ -4,8 +4,8 @@ def test_pool_clear_disposes_idle_views_in_both_buckets(monkeypatch):
     pool = WebViewPool.get_instance()
     pool.clear()
     first, second = object(), object()
-    pool._idle[False].append(first)
-    pool._idle[True].append(second)
+    pool._bucket("chat", False).append(first)
+    pool._bucket("chat", True).append(second)
     disposed = []
     monkeypatch.setattr(pool, "_safe_delete", disposed.append)
     pool.clear()

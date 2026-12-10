@@ -133,10 +133,11 @@ class _ServoProcess(QProcess):
 
     instances = set()
 
-    def __init__(self, profile):
+    def __init__(self, profile, remote=False):
         app = QCoreApplication.instance()
         super().__init__(app)
         self.profile = profile
+        self.remote = bool(remote)
         self.retiring = False
         self.timeout = QTimer(self)
         self.timeout.setSingleShot(True)
@@ -218,15 +219,41 @@ def chat_servo_owner(parent):
     return _chat_servo_global_owner()
 
 
+_global_plugin_servo_owner: "_GlobalChatServoOwner | None" = None
+
+
+def plugin_servo_owner():
+    """插件网页共用的 Servo 宿主属主，与聊天宿主进程相互独立。
+
+    插件视图加载的是 HTTP(S) 页面，聊天宿主只收本地透明页；两者页面类型
+    不同，必须分进程。共享粒度是「全部插件视图」，进程随最后一个视图销毁
+    退出，与聊天宿主同一套回收语义。
+    """
+    global _global_plugin_servo_owner
+    if os.environ.get("DRIFOX_SHARED_PLUGIN_SERVO") == "0":
+        return None
+    owner = _global_plugin_servo_owner
+    if owner is None or sip.isdeleted(owner):
+        owner = _GlobalChatServoOwner(QCoreApplication.instance())
+        _global_plugin_servo_owner = owner
+    return owner
+
+
 class _ChatServoProcess(_ServoProcess):
     _header = struct.Struct("<IIII")
+    # 插件网页常开开关关：最后一个视图卸下后留一段复用窗口，避免每次重开都
+    # 重启宿主进程（实测启动 100~500ms）。聊天宿主仍即时关闭。
+    _IDLE_CLOSE_MS = 5000
 
-    def __init__(self, profile):
-        super().__init__(profile)
+    def __init__(self, profile, remote=False):
+        super().__init__(profile, remote)
         self.views = {}
         self.next_id = 0
         self.buffer = bytearray()
         self.stderr = ""
+        self._idle_close = QTimer(self)
+        self._idle_close.setSingleShot(True)
+        self._idle_close.timeout.connect(self.close_view)
         self.started.connect(self._start_views)
         self.readyReadStandardOutput.connect(self._route_packets)
         self.readyReadStandardError.connect(self._read_stderr)
@@ -234,6 +261,7 @@ class _ChatServoProcess(_ServoProcess):
         self.finished.connect(self._on_finished)
 
     def attach(self, view):
+        self._idle_close.stop()
         self.next_id += 1
         view_id = self.next_id
         self.views[view_id] = ref(view)
@@ -247,7 +275,10 @@ class _ChatServoProcess(_ServoProcess):
         if sip.isdeleted(self):
             return
         if not self.views:
-            self.close_view()
+            if self.remote:
+                self._idle_close.start(self._IDLE_CLOSE_MS)
+            else:
+                self.close_view()
         elif not self.retiring and self.state() == QProcess.Running:
             self.write(json.dumps({"command": "close_view", "view_id": view_id}).encode() + b"\n")
 
@@ -345,7 +376,7 @@ class ServoView(QWidget):
         self._page_created = False
         self._view_id = 0
         if chat_owner is None:
-            self._process = _ServoProcess(self._profile)
+            self._process = _ServoProcess(self._profile, remote=remote)
             self.destroyed.connect(self._process.close_view)
             self._process.readyReadStandardOutput.connect(self._read)
             self._process.readyReadStandardError.connect(self._read_error)
@@ -353,13 +384,17 @@ class ServoView(QWidget):
             self._process.errorOccurred.connect(self._process_error)
             self._process.finished.connect(self._finished)
         else:
-            if remote or not transparent:
-                raise ValueError("共享宿主仅接受聊天正文的本地透明页面")
+            if not remote and not transparent:
+                raise ValueError("共享宿主仅接受本地透明页面或远程页面")
             process = getattr(chat_owner, "_chat_servo_process", None)
             if process is None or sip.isdeleted(process) or process.retiring:
-                profile = QTemporaryDir(str(profile_root / "chat-XXXXXX"))
-                process = chat_owner._chat_servo_process = _ChatServoProcess(profile)
+                root = _profile_root()
+                root.mkdir(parents=True, exist_ok=True)
+                profile = QTemporaryDir(str(root / "chat-XXXXXX"))
+                process = chat_owner._chat_servo_process = _ChatServoProcess(profile, remote=remote)
                 chat_owner.destroyed.connect(process.close_view)
+            elif process.remote != remote:
+                raise ValueError("共享宿主不接受与已建进程不同类型的页面")
             self._process = process
             self._view_id = process.attach(self)
         if self._process.state() == QProcess.NotRunning:
@@ -444,7 +479,7 @@ class ServoView(QWidget):
             self._early_ready = False
             self._buffer.clear()
             self._stderr = ""
-            arguments = ["--remote"] if self._remote else []
+            arguments = ["--remote"] if self._process.remote else []
             if self._view_id:
                 arguments.append("--shared")
             if self._transparent:

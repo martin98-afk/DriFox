@@ -65,7 +65,11 @@ from app.utils.startup_manager import (
 from app.utils.theme_mode import apply_light
 from app.utils.scroll_tuning import install_fast_wheel
 from app.utils.utils import get_font_family_css, get_icon, invalidate_font_family_css_cache
-from app.widgets.cards.settings.list_setting_card import SkillListSettingCard
+from app.widgets.cards.settings.list_setting_card import (
+    build_skill_groups,
+    discover_skills,
+    estimate_enabled_skills_tokens,
+)
 from app.widgets.cards.settings.plugin_components_card import (
     _SIDE_EFFECT_ONLY_TEXT,
     _SIDE_EFFECT_ONLY_TIP,
@@ -170,6 +174,27 @@ def _theme_preview_uri(entry: dict) -> str:
     return uri
 
 
+class _SkillsCardShim:
+    """兼容 main_widget 对旧 Qt 技能卡的调用（同步/刷新委托给网页区块）
+
+    技能页迁 Servo 后不再有 SkillListSettingCard 实例，但主窗口的云同步与
+    技能热重载仍按旧接口调用；垫片保证这些链路继续生效。
+    """
+
+    def __init__(self, card) -> None:
+        self._card = card
+
+    def _sync_skill_states(self) -> None:
+        self._card._sync_skill_states()
+
+    def _update_skill_token_count(self) -> None:
+        self._card._refresh_skills_summary()
+
+    def _refresh_skills(self) -> None:
+        self._card._ensure_skills(force=True)
+        self._card._refresh_skills_page(force=True)
+
+
 class LLMSettingsCard(SystemCardFrame):
     """大模型设置卡片 - 固定边框 + 垂直列表布局"""
 
@@ -249,6 +274,8 @@ class LLMSettingsCard(SystemCardFrame):
     _plugin_refresh_pending: bool = False
     # 隐藏期插件热重载同样会让工具/智能体/上下文页过期（见 showEvent 强制刷新）
     _components_dirty: bool = False
+    # 技能清单/启用集在隐藏期变化：下次显示强制重建技能页
+    _skills_dirty: bool = False
     # 组件开关自身会广播 plugin_changed；已就地更新细项，不能再排一轮整页重建
     _suppress_plugin_changed: bool = False
     # 懒构造分页 → 构造方法：首开不同步构建（~340ms 主体），见 _setup_content 注释
@@ -260,6 +287,7 @@ class LLMSettingsCard(SystemCardFrame):
         "update": "_build_update_page",
         "mcp": "_build_mcp_page",
         "hooks": "_build_hooks_page",
+        "skills": "_build_skills_page",
         # 非首屏轻卡下沉（各 2~6ms + 数十控件）：用户可能整场不进这些页
         "lsp": "_build_lsp_page",
         "tools": "_build_tools_page",
@@ -307,6 +335,13 @@ class LLMSettingsCard(SystemCardFrame):
         self._page_ready: set[str] = set()
         # 工具/智能体/上下文页的插件清单指纹：未变化时跳过网页整页重建
         self._components_sig: dict = {}
+        # 技能页：发现缓存 + 指纹（启用集 + 技能清单），未变化不重建网页
+        self._skills_cache: list | None = None
+        self._skills_sig: tuple | None = None
+        self._skills_dirty: bool = False
+        self._skills_save_timer_obj = None
+        # 旧接口兼容：main_widget 的云同步/技能热重载仍调用 llmSkillsCard
+        self.llmSkillsCard = _SkillsCardShim(self)
 
         self._setup_content()
 
@@ -436,18 +471,10 @@ class LLMSettingsCard(SystemCardFrame):
         self.pluginAgentCard = None
         self.pluginContextCard = None
 
-        # 技能启用（按插件/内置/用户分组，行在展开后分批构建）
+        # 技能启用（按插件/内置/用户分组）
         skills_layout = self._page_layouts["skills"]
-        self.llmSkillsCard = SkillListSettingCard(
-            icon=get_icon("智能体"),
-            configItem=self.cfg.llm_enabled_skills,
-            title="技能启用",
-            content="选择要注入的技能",
-            parent=self,
-            home=self,
-        )
-        skills_layout.addWidget(self.llmSkillsCard)
-        skills_layout.addStretch(1)
+        skills_layout.setContentsMargins(0, 4, 0, 4)
+        skills_layout.setSpacing(0)
 
         # ════ 通用/渲染/安全中心/外观/更新 五页懒构造 ════
         # 首开设置卡只同步构建 provider + 插件类轻页（首屏必需或骨架轻量）；
@@ -477,7 +504,7 @@ class LLMSettingsCard(SystemCardFrame):
 
         # 列表形式配置卡片手风琴：展开一个时自动收起其他
         # 懒构造页的卡片在各自 builder 里经 _register_list_card 增量补入
-        self._list_cards = [c for c in (self.llmProviderCard, self.llmSkillsCard) if c is not None]
+        self._list_cards = [c for c in (self.llmProviderCard,) if c is not None]
         self._apply_list_accordion()
 
     # ── 懒构造分页（首次进页/空闲帧预热时才构建，见 _ensure_page_ready）───
@@ -2924,25 +2951,299 @@ class LLMSettingsCard(SystemCardFrame):
         if not self.isVisible():
             self._plugin_refresh_pending = True
             self._components_dirty = True
+            self._skills_dirty = True
             return
         self._hot_reload_timer.start()
 
-    def _prefetch_skills(self):
-        """技能发现预热：只在进技能页时跑（原 showEvent 的 300ms 定时预热已下线）"""
+    # ── 技能页（Servo 渲染）─────────────────────────────────
+
+    def _ensure_skills(self, force: bool = False) -> list:
+        """技能发现缓存：扫盘约 90ms，只在首次/强制刷新时付"""
+        if force or self._skills_cache is None:
+            try:
+                self._skills_cache = discover_skills()
+            except Exception as e:  # noqa: BLE001 - 扫盘失败按空列表兜底
+                logger.warning(f"[LLMSettingsCard] 技能发现失败: {e}")
+                self._skills_cache = []
+        return self._skills_cache
+
+    def _build_skills_page(self):
+        """技能启用页：按来源分组的技能开关列表（Servo 渲染）"""
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
+        if self.__dict__.get("skillsWebSection") is not None:
+            return
+        layout = self._page_layouts["skills"]
+        layout.setContentsMargins(0, 4, 0, 4)
+        layout.setSpacing(0)
+
+        section = SettingsWebPage(
+            self._skills_schema(),
+            values_provider=self._skills_values,
+            writers={"*": self._write_skill_value},
+            detail_providers={"skills": self._skill_detail},
+            file_providers={"skills": self._skill_file},
+            parent=self,
+        )
+        self.skillsWebSection = section
+        layout.addWidget(section)
+        layout.addStretch(1)
+        self._skills_sig = self._skills_signature()
+
+    def _skills_schema(self) -> dict:
+        groups = build_skill_groups(self._ensure_skills())
+        enabled = set(self.cfg.llm_enabled_skills.value or [])
+        items = []
+        total = 0
+        on = 0
+        for name, is_system, skills in groups:
+            rows = []
+            for skill in skills:
+                checked = skill["name"] in enabled
+                total += 1
+                on += int(checked)
+                rows.append(
+                    {
+                        "key": f"skill:{skill['name']}",
+                        "label": skill["name"],
+                        "detail": skill.get("description", ""),
+                        "checked": checked,
+                    }
+                )
+            items.append(
+                {
+                    "key": f"group:{name}",
+                    "label": name,
+                    "badge": "系统" if is_system else "用户",
+                    "tone": "off" if is_system else "ok",
+                    "items": rows,
+                }
+            )
+
+        if not items:
+            rows = [
+                {
+                    "type": "status",
+                    "key": "empty",
+                    "text": "暂无技能。安装带技能的插件后会自动出现在这里。",
+                }
+            ]
+        else:
+            rows = [
+                {
+                    "type": "badge",
+                    "key": "skills_summary",
+                    "label": "已启用",
+                    "text": self._skills_summary_text(on, total),
+                    "tone": "ok",
+                },
+                {
+                    "type": "groups",
+                    "key": "skills",
+                    "search_placeholder": "搜索技能名 / 描述 / 来源",
+                    "total_text": f"{total} 个技能 · {len(items)} 个来源",
+                    "empty": "没有匹配的技能",
+                    "groups": items,
+                },
+            ]
+        return {"sections": [{"title": "技能启用", "desc": "选择要注入的技能", "rows": rows}]}
+
+    def _skills_summary_text(self, on: int, total: int) -> str:
+        enabled = list(self.cfg.llm_enabled_skills.value or [])
+        tokens = estimate_enabled_skills_tokens(enabled) if enabled else 0
+        return f"{on}/{total} · ~{tokens:,} tokens"
+
+    def _skills_values(self) -> dict:
+        enabled = set(self.cfg.llm_enabled_skills.value or [])
+        return {f"skill:{s['name']}": s["name"] in enabled for s in self._ensure_skills()}
+
+    def _skill_detail(self, name: str) -> dict:
+        """技能详情：SKILL.md 渲染后的 HTML + 目录内配套文件清单"""
+        from pathlib import Path
+
+        entry = next((s for s in self._ensure_skills() if s["name"] == name), None)
+        if entry is None:
+            return {"error": "技能不存在"}
+        root = Path(entry.get("path") or "")
+        if not root.is_dir():
+            return {"error": "技能目录不存在", "path": str(root)}
+        md_file = root / "SKILL.md"
+        if not md_file.is_file():
+            md_file = root / "skill.md"
+        content = ""
+        if md_file.is_file():
+            try:
+                content = md_file.read_text(encoding="utf-8")
+            except Exception as e:  # noqa: BLE001
+                content = f"读取技能内容失败：{e}"
+        return {
+            "name": name,
+            "description": entry.get("description", ""),
+            "path": str(root),
+            "html": self._render_skill_markdown(content),
+            "files": self._skill_files(root),
+        }
+
+    def _skill_file(self, name: str, rel: str) -> dict:
+        """读取技能目录内单个文件（文本预览，256KB 上限，二进制不返回内容）"""
+        from pathlib import Path
+
+        entry = next((s for s in self._ensure_skills() if s["name"] == name), None)
+        if entry is None:
+            return {"error": "技能不存在"}
+        root = Path(entry.get("path") or "").resolve()
+        target = (root / rel).resolve()
         try:
-            card = getattr(self, "llmSkillsCard", None)
-            if card is None or getattr(card, "_discovered", True):
-                return
-            card._discover_skills()
-            card._update_skill_token_count()
-        except Exception as e:
-            logger.debug(f"[LLMSettingsCard] 技能发现预热失败: {e}")
+            target.relative_to(root)
+        except ValueError:
+            return {"error": "非法路径"}
+        if not target.is_file():
+            return {"error": "文件不存在"}
+        try:
+            size = target.stat().st_size
+        except OSError:
+            size = 0
+        if size > 256 * 1024:
+            return {"size": size, "truncated": True, "text": ""}
+        data = target.read_bytes()
+        if b"\x00" in data[:4096]:
+            return {"size": size, "binary": True}
+        return {"size": size, "text": data.decode("utf-8", errors="replace")}
+
+    @staticmethod
+    def _render_skill_markdown(text: str) -> str:
+        """SKILL.md → 净化后的 HTML（去掉 frontmatter 与 style/script）"""
+        import re
+        from html import escape
+
+        body = text or ""
+        if body.startswith("---"):
+            parts = body.split("---", 2)
+            if len(parts) >= 3:
+                body = parts[2].lstrip("\n")
+        try:
+            import markdown
+
+            html = markdown.Markdown(
+                extensions=["fenced_code", "nl2br", "tables"], output_format="html5"
+            ).convert(body)
+        except Exception:  # noqa: BLE001 - 渲染失败退回纯文本
+            return f"<pre>{escape(body)}</pre>"
+        html = re.sub(r"<\s*style\b[^>]*>.*?<\s*/\s*style\s*>", "", html, flags=re.I | re.S)
+        try:
+            from app.widgets.card_render_core import _sanitize_widget_html
+
+            return _sanitize_widget_html(html) or f"<pre>{escape(body)}</pre>"
+        except Exception:  # noqa: BLE001 - 净化器不可用时只给纯文本
+            return f"<pre>{escape(body)}</pre>"
+
+    @staticmethod
+    def _skill_files(root) -> list:
+        """技能目录内文件清单（相对路径 + 字节数，最多 200 个）"""
+        files = []
+        try:
+            for path in sorted(root.rglob("*")):
+                if not path.is_file():
+                    continue
+                rel = path.relative_to(root)
+                if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
+                    continue
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    size = 0
+                files.append({"path": rel.as_posix(), "size": size})
+                if len(files) >= 200:
+                    break
+        except Exception:  # noqa: BLE001 - 目录不可读时返回空清单
+            pass
+        return files
+
+    def _skills_signature(self) -> tuple:
+        enabled = tuple(sorted(self.cfg.llm_enabled_skills.value or []))
+        names = tuple(sorted(s["name"] for s in self._ensure_skills()))
+        return (enabled, names)
+
+    def _refresh_skills_page(self, force: bool = False) -> None:
+        section = self.__dict__.get("skillsWebSection")
+        if section is None:
+            return
+        sig = self._skills_signature()
+        if not force and sig == self._skills_sig:
+            return
+        self._skills_sig = sig
+        section.set_schema(self._skills_schema())
+
+    def _sync_skill_states(self) -> None:
+        """轻量同步：只推开关状态与摘要，不重建列表（多窗口/云同步用）"""
+        section = self.__dict__.get("skillsWebSection")
+        if section is None:
+            return
+        section.push_values(self._skills_values())
+        self._refresh_skills_summary()
+
+    def _refresh_skills_summary(self) -> None:
+        section = self.__dict__.get("skillsWebSection")
+        if section is None:
+            return
+        enabled = set(self.cfg.llm_enabled_skills.value or [])
+        skills = self._ensure_skills()
+        on = sum(1 for s in skills if s["name"] in enabled)
+        section.set_badge("skills_summary", self._skills_summary_text(on, len(skills)), "ok")
+
+    def _write_skill_value(self, key: str, raw: str) -> None:
+        """技能开关回写：skill:<name> → LLM.EnabledSkills 列表"""
+        if not key.startswith("skill:"):
+            return
+        name = key.split(":", 1)[1]
+        enabled = str(raw).lower() == "true"
+        values = list(self.cfg.llm_enabled_skills.value or [])
+        if enabled and name not in values:
+            values.append(name)
+        elif not enabled and name in values:
+            values.remove(name)
+        else:
+            return
+        try:
+            self.cfg.set(self.cfg.llm_enabled_skills, values, save=False)
+        except Exception as e:  # noqa: BLE001 - 写失败把开关拉回去
+            logger.warning(f"[LLMSettingsCard] 写入技能开关失败 {name}: {e}")
+            section = self.__dict__.get("skillsWebSection")
+            if section is not None:
+                section.push_value(key, not enabled)
+            return
+        self._skills_save_timer().start()
+        self._refresh_skills_summary()
+
+    def _skills_save_timer(self):
+        """技能开关落盘防抖：连续切换只全量写一次配置"""
+        timer = self._skills_save_timer_obj
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(500)
+            timer.timeout.connect(self._save_skills_config)
+            self._skills_save_timer_obj = timer
+        return timer
+
+    @staticmethod
+    def _save_skills_config() -> None:
+        try:
+            Settings.get_instance().save()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[LLMSettingsCard] 保存技能配置失败: {e}")
+
+    def _prefetch_skills(self):
+        """技能发现预热：只在进技能页时跑"""
+        self._ensure_skills()
+        self._refresh_skills_page()
 
     def _refresh_after_hot_reload(self):
         if not self.isVisible():
             # 去抖窗口内面板被关掉：事件同样不能丢，转成下次打开时的强制重建
             self._plugin_refresh_pending = True
             self._components_dirty = True
+            self._skills_dirty = True
             return
         try:
             # force=True：热重载后插件设置卡必须重建，避免卡片实例仍持有旧类；
@@ -2954,6 +3255,8 @@ class LLMSettingsCard(SystemCardFrame):
             for tab_id in ("tools", "agents", "context"):
                 if tab_id in self._page_ready:
                     self._refresh_components_page(tab_id, force=True)
+            if "skills" in self._page_ready:
+                self._refresh_skills_page(force=True)
             logger.info("[LLMSettingsCard] 插件热重载后已刷新设置面板")
             self._plugin_refresh_pending = False
         except Exception as e:
@@ -3988,6 +4291,10 @@ class LLMSettingsCard(SystemCardFrame):
             if tab_id not in self._page_ready:
                 continue
             self._refresh_components_page(tab_id, force=force)
+        if "skills" in self._page_ready:
+            skills_force = getattr(self, "_skills_dirty", False)
+            self._skills_dirty = False
+            self._refresh_skills_page(force=skills_force)
         super().showEvent(event)
 
     # 停留多久才预热相邻页：低于此值说明用户只是扫一眼首屏就关，预热是纯浪费

@@ -142,6 +142,10 @@ jobs:
           rm -f app/utils/config.py.bak
           grep -n "build_variant = " app/utils/config.py || echo "  (本分支无 build_variant 字段，更新器按 pyqt5 兜底)"
 
+      # ── Servo 宿主：取 DriFox-Servo 的发行产物，跳过本地 servo 编译 ──
+      - name: Fetch prebuilt Servo host
+        run: uv run --no-sync python tools/fetch_servo_host.py
+
       # ── PyInstaller ──
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -151,17 +155,13 @@ jobs:
         with:
           cache-on-failure: true
           workspaces: |
-            native/servo-host
             native/browser-webview2
-
-      # MSVC 14.52 的 STL 要求解析头文件的 libclang 至少为 22。
-      - name: Install LLVM for Servo bindgen
-        run: choco upgrade llvm --version=22.1.8 --allow-downgrade -y --no-progress
 
       - name: PyInstaller build
         env:
           CLANG_PATH: 'C:\Program Files\LLVM\bin\clang.exe'
           LIBCLANG_PATH: 'C:\Program Files\LLVM\bin\libclang.dll'
+          DRIFOX_SERVO_HOST_PREBUILT: native/bin/drifox-servo-host.exe
         run: uv run --no-sync python build.py
 
       - name: Check packaged Servo browser and WebView2 bridge
@@ -272,6 +272,10 @@ jobs:
           rm -f app/utils/config.py.bak
           grep -n "build_variant = " app/utils/config.py || echo "  (无 build_variant 字段，按 pyqt5 兜底)"
 
+      # ── Servo 宿主：取 DriFox-Servo 的发行产物，跳过本地 servo 编译 ──
+      - name: Fetch prebuilt Servo host
+        run: uv run --no-sync python tools/fetch_servo_host.py
+
       # ── PyInstaller ──
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -281,13 +285,13 @@ jobs:
         with:
           cache-on-failure: true
           workspaces: |
-            native/servo-host
             native/browser-webview2
 
       - name: PyInstaller build
         run: uv run --no-sync python build.py
         env:
           PYINSTALLER_ARCH: arm64
+          DRIFOX_SERVO_HOST_PREBUILT: native/bin/drifox-servo-host
 
       - name: Check packaged Servo browser and WKWebView bridge
         run: uv run --no-sync python tools/check_packaged_webview.py dist/Drifox.app/Contents/MacOS/Drifox --video tests/fixtures/webview-h264.mp4
@@ -397,6 +401,10 @@ jobs:
           rm -f app/utils/config.py.bak
           grep -n "build_variant = " app/utils/config.py || echo "  (无 build_variant 字段，按 pyqt5 兜底)"
 
+      # ── Servo 宿主：取 DriFox-Servo 的发行产物，跳过本地 servo 编译 ──
+      - name: Fetch prebuilt Servo host
+        run: uv run --no-sync python tools/fetch_servo_host.py
+
       # ── PyInstaller ──
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -406,7 +414,6 @@ jobs:
         with:
           cache-on-failure: true
           workspaces: |
-            native/servo-host
             native/browser-webview2
 
       - name: PyInstaller build
@@ -414,6 +421,7 @@ jobs:
           # bindgen 从 clang 获取内置头文件路径，再用 libclang 解析。
           CLANG_PATH: /usr/lib/llvm-21/bin/clang
           LIBCLANG_PATH: /usr/lib/llvm-21/lib/libclang.so
+          DRIFOX_SERVO_HOST_PREBUILT: native/bin/drifox-servo-host
         run: uv run --no-sync python build.py
 
       - name: Check packaged Servo browser and WebKitGTK runtime

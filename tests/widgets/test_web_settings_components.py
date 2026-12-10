@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""工具/智能体/上下文页（Servo 版）的 schema 与回写逻辑回归。
+"""工具/智能体/上下文/技能页（Servo 版）的 schema 与回写逻辑回归。
 
 这些页 2026-12-10 首次改网页时把 PluginManager 取错（
 PluginHostService.plugin_manager() 不存在），列表恒为空；本套用例锁住：
@@ -7,7 +7,8 @@ PluginHostService.plugin_manager() 不存在），列表恒为空；本套用例
 2. 组件行 meta 与 Qt 版同口径，零工具插件只标注不给开关；
 3. 细项搜索索引只包含本页负责的组件；
 4. 写开关失败时把界面状态拉回去；
-5. _plugin_manager 指向 PluginManager 单例。
+5. _plugin_manager 指向 PluginManager 单例；
+6. 技能页分组、开关回写、详情与配套文件读取。
 """
 
 import os
@@ -59,10 +60,7 @@ def _stub_card(plugins, enabled=None, items_enabled=None):
 
 @pytest.fixture
 def fake_pm(monkeypatch):
-    holder = {}
-
     def _install(pm):
-        holder["pm"] = pm
         monkeypatch.setattr(
             "app.plugins.managers.plugin_manager.PluginManager.get_instance",
             staticmethod(lambda: pm),
@@ -146,7 +144,7 @@ def test_component_search_index_only_managed_components(fake_pm, monkeypatch):
     assert payload == {"p1": {"tools": [{"id": "tool_a", "label": "工具 A", "desc": "d"}]}}
 
 
-def test_write_failure_rolls_switch_back(fake_pm, monkeypatch):
+def test_write_failure_rolls_switch_back(fake_pm):
     plugins = [_Plugin("p1", True, "", {"tools": True})]
     card, pm = _stub_card(plugins, enabled={"p1:tools": False})
     pm.set_component_enabled.side_effect = RuntimeError("write failed")
@@ -200,3 +198,76 @@ def test_item_toggle_enables_component_first(fake_pm):
     pm.set_component_enabled.assert_any_call("p1", "tools", True)
     pm.set_item_enabled.assert_called_once_with("p1", "tools", "tool_a", True)
     section.push_value.assert_called_once_with("comp:p1:tools", True)
+
+
+class _SkillCfg:
+    class _Item:
+        value = ["brainstorming"]
+
+    llm_enabled_skills = _Item()
+
+
+class TestSkillsPage:
+    """技能页：分组 schema、开关回写、详情与配套文件。"""
+
+    def _card(self, skills):
+        card = LLMSettingsCard.__new__(LLMSettingsCard)
+        card.cfg = _SkillCfg()
+        card.__dict__["_skills_cache"] = skills
+        card.__dict__["_skills_sig"] = None
+        return card
+
+    def test_schema_groups_and_checked(self, monkeypatch):
+        card = self._card([{"name": "brainstorming", "description": "d"}])
+        monkeypatch.setattr(
+            mod,
+            "build_skill_groups",
+            lambda skills: [
+                ("system-skills", True, [{"name": "brainstorming", "description": "d"}])
+            ],
+        )
+        monkeypatch.setattr(mod, "estimate_enabled_skills_tokens", lambda enabled: 123)
+        schema = card._skills_schema()
+        rows = schema["sections"][0]["rows"]
+        assert rows[0]["type"] == "badge"
+        assert rows[0]["text"] == "1/1 · ~123 tokens"
+        groups = rows[1]
+        assert groups["type"] == "groups"
+        assert groups["groups"][0]["badge"] == "系统"
+        assert groups["groups"][0]["items"][0]["checked"] is True
+
+    def test_write_skill_value_updates_list_and_summary(self, monkeypatch):
+        card = self._card([{"name": "a", "description": ""}, {"name": "b", "description": ""}])
+        card.cfg = MagicMock()
+        card.cfg.llm_enabled_skills.value = ["a"]
+        section = MagicMock()
+        card.__dict__["skillsWebSection"] = section
+        monkeypatch.setattr(card, "_skills_save_timer", lambda: MagicMock())
+        monkeypatch.setattr(
+            card,
+            "_refresh_skills_summary",
+            lambda: section.set_badge("skills_summary", "x", "ok"),
+        )
+        card._write_skill_value("skill:b", "true")
+        card.cfg.set.assert_called_once()
+        assert card.cfg.set.call_args[0][1] == ["a", "b"]
+        card._write_skill_value("skill:a", "false")
+        assert card.cfg.set.call_args[0][1] == ["b"]
+
+    def test_detail_renders_markdown_and_lists_files(self, tmp_path):
+        (tmp_path / "SKILL.md").write_text(
+            "---\nname: demo\n---\n# 标题\n\n正文", encoding="utf-8"
+        )
+        (tmp_path / "notes.txt").write_text("hello", encoding="utf-8")
+        card = self._card([{"name": "demo", "description": "D", "path": str(tmp_path)}])
+        detail = card._skill_detail("demo")
+        assert detail["name"] == "demo"
+        assert "<h1>" in detail["html"] and "标题" in detail["html"]
+        assert "name: demo" not in detail["html"]
+        assert any(f["path"] == "notes.txt" for f in detail["files"])
+        assert card._skill_file("demo", "notes.txt")["text"] == "hello"
+
+    def test_detail_rejects_path_traversal(self, tmp_path):
+        (tmp_path / "SKILL.md").write_text("# x", encoding="utf-8")
+        card = self._card([{"name": "demo", "description": "", "path": str(tmp_path)}])
+        assert "error" in card._skill_file("demo", "../outside.txt")

@@ -246,14 +246,10 @@ bundle_data = [
 ]
 
 
-def build_native_webviews(root: Path):
-    """构建当前平台的 Servo 宿主、媒体依赖及系统视频桥。"""
-    binaries = []
+def _build_servo_host(root: Path, build_env: dict):
+    """编译 Servo 宿主，返回 (可执行文件路径, Windows 媒体运行时条目)。"""
     # Cargo 的产物消息包含实际可执行文件路径，兼容 CARGO_TARGET_DIR。
     manifest = root / "native" / "servo-host" / "Cargo.toml"
-    build_env = os.environ.copy()
-    build_env.setdefault("PYTHON3", sys.executable)
-    build_env.setdefault("PYTHON", sys.executable)
     cargo_args = ["cargo", "build", "--release", "--locked", "--manifest-path", str(manifest),
                   "--message-format=json-render-diagnostics"]
     windows_gst = os.environ.get("GSTREAMER_1_0_ROOT_MSVC_X86_64") if sys.platform == "win32" else None
@@ -291,8 +287,30 @@ def build_native_webviews(root: Path):
 
         servo_source = next(Path(p["manifest_path"]).parent for p in packages if p.get("target", {}).get("name") == "servo")
         media_runtime = collect_media_runtime(Path(host), sdk, servo_source)
+    return host, media_runtime
+
+
+def build_native_webviews(root: Path):
+    """构建当前平台的 Servo 宿主、媒体依赖及系统视频桥。"""
+    binaries = []
+    build_env = os.environ.copy()
+    build_env.setdefault("PYTHON3", sys.executable)
+    build_env.setdefault("PYTHON", sys.executable)
+    prebuilt = os.environ.get("DRIFOX_SERVO_HOST_PREBUILT")
+    if prebuilt:
+        # CI 直接取 DriFox-Servo 的发行产物，跳过 servo 编译（单平台 30 分钟以上）。
+        # 媒体运行时的 DLL 收集依赖 cargo 输出的 servo 源码路径，预编译模式不可用。
+        if os.environ.get("GSTREAMER_1_0_ROOT_MSVC_X86_64"):
+            raise RuntimeError(
+                "DRIFOX_SERVO_HOST_PREBUILT 不能与 GStreamer 媒体运行时收集同时使用；"
+                "本地开发需要视频解码时请取消该变量走完整编译"
+            )
+        binaries.append((str(Path(prebuilt).resolve()), "native/bin"))
+        media_runtime = []
     else:
-        binaries.append((host, "native/bin"))
+        host, media_runtime = _build_servo_host(root, build_env)
+        if not media_runtime:
+            binaries.append((host, "native/bin"))
     if sys.platform in ("win32", "darwin"):
         player_manifest = root / "native" / "browser-webview2" / "Cargo.toml"
         player_build = subprocess.run(

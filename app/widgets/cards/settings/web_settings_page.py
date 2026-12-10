@@ -492,6 +492,15 @@ body {
     font-size: .9em;
     color: var(--text);
 }
+/* 技能行：名称固定列宽，描述吃剩余宽度（对齐 Qt 版的表格式列表） */
+.skill-name {
+    flex: 0 0 200px;
+    min-width: 120px;
+    overflow: hidden;
+    white-space: nowrap;
+    font-size: .9em;
+    color: var(--text);
+}
 .plugin-item-desc {
     flex: 1;
     min-width: 0;
@@ -519,6 +528,101 @@ body {
 .plugin-more[hidden] { display: none; }
 .plugins-empty { padding: 30px 0; text-align: center; font-size: .9em; color: var(--text-muted); }
 .plugins-empty[hidden] { display: none; }
+mark.hl {
+    padding: 0 1px;
+    border-radius: 2px;
+    background: var(--selected);
+    color: var(--text);
+}
+
+/* 技能详情：行内展开，避免弹层在长网页里定位 */
+.skill-detail {
+    padding: 12px 16px 14px 40px;
+    border-top: 1px solid var(--border);
+    background: var(--sunken);
+}
+.skill-detail[hidden] { display: none; }
+.skill-detail-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.skill-detail-path {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: .78em;
+    color: var(--text-muted);
+}
+.skill-md { font-size: .9em; line-height: 1.7; color: var(--text); }
+.skill-md h1, .skill-md h2, .skill-md h3, .skill-md h4 {
+    margin: 14px 0 6px;
+    font-weight: 600;
+    line-height: 1.3;
+}
+.skill-md h1 { font-size: 1.15em; }
+.skill-md h2 { font-size: 1.05em; }
+.skill-md h3 { font-size: .98em; }
+.skill-md h4 { font-size: .94em; }
+.skill-md p { margin: 6px 0; }
+.skill-md ul, .skill-md ol { margin: 6px 0; padding-left: 20px; }
+.skill-md li { margin: 2px 0; }
+.skill-md code {
+    padding: 1px 4px;
+    border-radius: 3px;
+    background: var(--hover);
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: .85em;
+}
+.skill-md pre {
+    margin: 8px 0;
+    padding: 8px 10px;
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--hover);
+}
+.skill-md pre code { padding: 0; background: none; }
+.skill-md table { width: 100%; border-collapse: collapse; font-size: .85em; }
+.skill-md th, .skill-md td { padding: 4px 8px; border: 1px solid var(--border); text-align: left; }
+.skill-md blockquote {
+    margin: 8px 0;
+    padding: 2px 10px;
+    border-left: 2px solid var(--accent);
+    color: var(--text-secondary);
+}
+.skill-md a { color: var(--accent); text-decoration: underline; }
+.skill-files { margin-top: 12px; }
+.skill-files-title { margin-bottom: 6px; font-size: .8em; font-weight: 600; color: var(--text-muted); }
+.skill-file-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.skill-file {
+    padding: 4px 9px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: .8em;
+    cursor: pointer;
+    transition: background .15s, color .15s, border-color .15s;
+}
+.skill-file:hover { background: var(--hover); color: var(--text); border-color: var(--border-strong); }
+.skill-file[aria-selected="true"] { border-color: var(--accent); color: var(--text); }
+.skill-file-body {
+    max-height: 320px;
+    margin-top: 8px;
+    padding: 8px 10px;
+    overflow: auto;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--hover);
+    color: var(--text-secondary);
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: .78em;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+.skill-file-body[hidden] { display: none; }
+.skill-detail-loading { padding: 4px 0; font-size: .84em; color: var(--text-muted); }
 @media (max-width: 720px) {
     .plugins-summary { display: none; }
     .plugin-item-name { flex-basis: 120px; }
@@ -954,27 +1058,76 @@ function el(tag, cls, text) {
     return node;
 }
 
-// Servo 不实现 text-overflow/line-clamp：按实际宽度二分截断，尾部补省略号
-function fitText(node, suffix) {
-    const full = node.getAttribute('data-full') || node.textContent || '';
-    if (!node.hasAttribute('data-full')) node.setAttribute('data-full', full);
-    if (!full) return;
-    node.textContent = full;
-    if (node.clientWidth <= 0 || node.scrollWidth <= node.clientWidth + 1) return;
-    let lo = 0;
-    let hi = Math.min(full.length, 240);
-    while (lo < hi) {
-        const mid = Math.ceil((lo + hi) / 2);
-        node.textContent = full.slice(0, mid).trimEnd() + suffix;
-        if (node.scrollWidth <= node.clientWidth + 1) lo = mid;
-        else hi = mid - 1;
+// 搜索词高亮：把命中片段包进 <mark>，其余保持纯文本
+function highlightInto(node, text, query) {
+    node.textContent = '';
+    const q = (query || '').trim();
+    if (!q) {
+        node.textContent = text;
+        return;
     }
-    node.textContent = full.slice(0, lo).trimEnd() + suffix;
+    const lower = text.toLowerCase();
+    const lq = q.toLowerCase();
+    let pos = 0;
+    let found = false;
+    while (pos <= text.length) {
+        const idx = lower.indexOf(lq, pos);
+        if (idx < 0) {
+            if (pos < text.length) node.appendChild(document.createTextNode(text.slice(pos)));
+            break;
+        }
+        if (idx > pos) node.appendChild(document.createTextNode(text.slice(pos, idx)));
+        const mark = document.createElement('mark');
+        mark.className = 'hl';
+        mark.textContent = text.slice(idx, idx + q.length);
+        node.appendChild(mark);
+        pos = idx + q.length;
+        found = true;
+    }
+    if (!found) node.textContent = text;
+}
+
+// Servo 不实现 text-overflow/line-clamp：按实际宽度二分截断，尾部补省略号。
+// 搜索态下若命中位置太靠后，把窗口挪到命中处附近，保证高亮可见。
+function fitTextWithQuery(node, full, query, suffix) {
+    const q = (query || '').trim();
+    node.setAttribute('data-full', full || '');
+    node.setAttribute('data-query', q);
+    let text = full || '';
+    let lead = '';
+    if (q) {
+        const idx = text.toLowerCase().indexOf(q.toLowerCase());
+        if (idx > 36) {
+            text = text.slice(idx - 12);
+            lead = '…';
+        }
+    }
+    const shown = lead + text;
+    node.textContent = shown;
+    if (node.clientWidth > 0 && node.scrollWidth > node.clientWidth + 1) {
+        let lo = 0;
+        let hi = Math.min(shown.length, 240);
+        while (lo < hi) {
+            const mid = Math.ceil((lo + hi) / 2);
+            node.textContent = shown.slice(0, mid).trimEnd() + suffix;
+            if (node.scrollWidth <= node.clientWidth + 1) lo = mid;
+            else hi = mid - 1;
+        }
+        node.textContent = shown.slice(0, lo).trimEnd() + suffix;
+    }
+    highlightInto(node, node.textContent, q);
 }
 
 function fitAll(root) {
     if (!root) return;
-    for (const node of root.querySelectorAll('[data-fit]')) fitText(node, '…');
+    for (const node of root.querySelectorAll('[data-fit]')) {
+        fitTextWithQuery(
+            node,
+            node.getAttribute('data-full') || node.textContent || '',
+            node.getAttribute('data-query') || '',
+            '…'
+        );
+    }
 }
 
 function makeSwitch(row, value, labelId) {
@@ -1419,10 +1572,14 @@ function makePlugins(row) {
             const name = el('span', 'plugin-item-name', item.label || '');
             name.title = item.label || '';
             name.setAttribute('data-fit', '');
+            name.setAttribute('data-full', item.label || '');
+            name.setAttribute('data-query', keyword);
             line.appendChild(name);
             const desc = el('span', 'plugin-item-desc', item.detail || '');
             desc.title = item.detail || '';
             desc.setAttribute('data-fit', '');
+            desc.setAttribute('data-full', item.detail || '');
+            desc.setAttribute('data-query', keyword);
             line.appendChild(desc);
             const sw = makeSwitch({ key: item.key }, !!item.checked, '');
             // 组件整类关着时打开细项 → 连带开启组件，否则「开了没反应」
@@ -1452,6 +1609,8 @@ function makePlugins(row) {
         const name = el('span', 'plugin-name', group.label || '');
         name.title = group.label || '';
         name.setAttribute('data-fit', '');
+        name.setAttribute('data-full', group.label || '');
+        name.setAttribute('data-query', keyword);
         headMain.appendChild(name);
         if (group.badge) {
             headMain.appendChild(
@@ -1466,6 +1625,8 @@ function makePlugins(row) {
             const desc = el('div', 'plugin-desc', group.detail);
             desc.title = group.detail;
             desc.setAttribute('data-fit', '');
+            desc.setAttribute('data-full', group.detail);
+            desc.setAttribute('data-query', keyword);
             head.appendChild(desc);
         }
         section.appendChild(head);
@@ -1492,10 +1653,14 @@ function makePlugins(row) {
             const text = el('div', 'plugin-row-text');
             const rowName = el('span', 'plugin-row-name', comp.label || '');
             rowName.setAttribute('data-fit', '');
+            rowName.setAttribute('data-full', comp.label || '');
+            rowName.setAttribute('data-query', keyword);
             text.appendChild(rowName);
             if (comp.meta) {
                 const meta = el('div', 'plugin-row-meta', comp.meta);
                 meta.setAttribute('data-fit', '');
+                meta.setAttribute('data-full', comp.meta);
+                meta.setAttribute('data-query', keyword);
                 text.appendChild(meta);
             }
             row.appendChild(text);
@@ -1620,6 +1785,283 @@ function makePlugins(row) {
             reportHeight();
         }
     };
+
+    render();
+    return box;
+}
+
+function makeGroups(row) {
+    const box = el('div', 'plugins');
+    box.dataset.key = row.key;
+
+    const toolbar = el('div', 'plugins-toolbar');
+    const search = el('div', 'plugins-search');
+    search.innerHTML = SEARCH_ICON;
+    const input = el('input', 'input');
+    input.type = 'text';
+    input.spellcheck = false;
+    input.placeholder = row.search_placeholder || '搜索';
+    input.setAttribute('aria-label', row.search_placeholder || '搜索');
+    search.appendChild(input);
+    const clear = el('button', 'plugins-clear', '×');
+    clear.type = 'button';
+    clear.setAttribute('aria-label', '清空搜索');
+    clear.hidden = true;
+    search.appendChild(clear);
+    toolbar.appendChild(search);
+    const summary = el('div', 'plugins-summary');
+    toolbar.appendChild(summary);
+    box.appendChild(toolbar);
+
+    const list = el('div', 'plugins-list');
+    box.appendChild(list);
+    const empty = el('div', 'plugins-empty', row.empty || '没有匹配的技能');
+    empty.hidden = true;
+    box.appendChild(empty);
+
+    const groups = row.groups || [];
+    const detailEnabled = row.detail !== false;
+    let keyword = '';
+    let timer = null;
+    let openDetail = null;
+
+    const matches = (text, q) => (text || '').toLowerCase().includes(q);
+
+    const formatSize = (n) => {
+        if (!n) return '0 B';
+        if (n < 1024) return n + ' B';
+        if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+        return (n / 1024 / 1024).toFixed(1) + ' MB';
+    };
+
+    const closeDetail = () => {
+        if (!openDetail) return;
+        openDetail.host.hidden = true;
+        openDetail.line.setAttribute('aria-expanded', 'false');
+        openDetail = null;
+    };
+
+    const renderDetail = (host, item, data) => {
+        host.textContent = '';
+        if (!data || data.error) {
+            host.appendChild(el('div', 'skill-detail-loading', (data && data.error) || '读取失败'));
+            reportHeight();
+            return;
+        }
+        const head = el('div', 'skill-detail-head');
+        head.appendChild(el('span', 'skill-files-title', '技能详情'));
+        const path = el('span', 'skill-detail-path', data.path || '');
+        path.title = data.path || '';
+        head.appendChild(path);
+        host.appendChild(head);
+
+        const md = el('div', 'skill-md');
+        md.innerHTML = data.html || '<p>（没有 SKILL.md 内容）</p>';
+        host.appendChild(md);
+
+        const files = data.files || [];
+        const filesBox = el('div', 'skill-files');
+        filesBox.appendChild(el('div', 'skill-files-title', '配套文件 (' + files.length + ')'));
+        const fileList = el('div', 'skill-file-list');
+        const body = el('pre', 'skill-file-body');
+        body.hidden = true;
+        for (const file of files) {
+            const btn = el('button', 'skill-file', file.path + ' · ' + formatSize(file.size));
+            btn.type = 'button';
+            btn.title = file.path;
+            btn.addEventListener('click', () => {
+                for (const other of fileList.querySelectorAll('.skill-file')) {
+                    other.setAttribute('aria-selected', 'false');
+                }
+                btn.setAttribute('aria-selected', 'true');
+                body.hidden = false;
+                body.textContent = '正在读取…';
+                if (!bridge) return;
+                bridge.detailFile(row.key, item.label, file.path, function (raw) {
+                    let payload = {};
+                    try {
+                        payload = JSON.parse(raw) || {};
+                    } catch (e) {
+                        payload = { error: '读取失败' };
+                    }
+                    if (payload.error) body.textContent = payload.error;
+                    else if (payload.binary) body.textContent = '二进制文件，不在设置页预览';
+                    else if (payload.truncated) body.textContent = '文件超过 256KB，不在设置页预览';
+                    else body.textContent = payload.text || '（空文件）';
+                    reportHeight();
+                });
+                reportHeight();
+            });
+            fileList.appendChild(btn);
+        }
+        filesBox.appendChild(fileList);
+        filesBox.appendChild(body);
+        host.appendChild(filesBox);
+        reportHeight();
+    };
+
+    const toggleDetail = (item, line, host) => {
+        if (openDetail && openDetail.line === line) {
+            closeDetail();
+            reportHeight();
+            return;
+        }
+        closeDetail();
+        line.setAttribute('aria-expanded', 'true');
+        host.hidden = false;
+        openDetail = { line, host };
+        if (!host.dataset.loaded) {
+            host.dataset.loaded = '1';
+            host.appendChild(el('div', 'skill-detail-loading', '正在读取技能详情…'));
+            if (bridge) {
+                bridge.detail(row.key, item.label, function (raw) {
+                    let data = {};
+                    try {
+                        data = JSON.parse(raw) || {};
+                    } catch (e) {
+                        data = { error: '读取失败' };
+                    }
+                    renderDetail(host, item, data);
+                });
+            } else {
+                renderDetail(host, item, { error: '详情不可用' });
+            }
+        }
+        reportHeight();
+    };
+
+    const filter = () => {
+        const q = keyword.trim().toLowerCase();
+        if (!q) return groups.map(group => ({ group, items: group.items || [] }));
+        const out = [];
+        for (const group of groups) {
+            const hitGroup = matches(group.label, q);
+            const items = hitGroup
+                ? group.items || []
+                : (group.items || []).filter(it => matches(it.label + ' ' + (it.detail || ''), q));
+            if (items.length) out.push({ group, items });
+        }
+        return out;
+    };
+
+    const render = () => {
+        openDetail = null;
+        const visible = filter();
+        list.textContent = '';
+        let count = 0;
+        for (const entry of visible) {
+            const group = entry.group;
+            const section = el('section', 'plugin-group');
+            section.dataset.key = group.key;
+
+            const head = el('div', 'plugin-head');
+            const headMain = el('div', 'plugin-head-main');
+            const name = el('span', 'plugin-name', group.label || '');
+            name.title = group.label || '';
+            name.setAttribute('data-fit', '');
+            name.setAttribute('data-full', group.label || '');
+            name.setAttribute('data-query', keyword);
+            headMain.appendChild(name);
+            if (group.badge) {
+                headMain.appendChild(
+                    el('span', 'list-badge list-badge-' + (group.tone || 'off'), group.badge)
+                );
+            }
+            headMain.appendChild(
+                el('span', 'plugin-count', entry.items.length + ' 个技能')
+            );
+            head.appendChild(headMain);
+            section.appendChild(head);
+
+            const rows = el('div', 'plugin-rows');
+            for (const item of entry.items) {
+                count += 1;
+                const line = el(
+                    'div',
+                    'plugin-row' + (detailEnabled ? ' has-items' : '')
+                );
+                line.dataset.key = item.key;
+                if (detailEnabled) {
+                    line.setAttribute('aria-expanded', 'false');
+                    line.tabIndex = 0;
+                }
+                line.appendChild(
+                    detailEnabled ? el('span', 'plugin-chevron') : el('span', 'plugin-spacer')
+                );
+                const nameEl = el('span', 'skill-name', item.label || '');
+                nameEl.title = item.label || '';
+                nameEl.setAttribute('data-fit', '');
+                nameEl.setAttribute('data-full', item.label || '');
+                nameEl.setAttribute('data-query', keyword);
+                line.appendChild(nameEl);
+                const desc = el('span', 'plugin-item-desc', item.detail || '');
+                desc.title = item.detail || '';
+                desc.setAttribute('data-fit', '');
+                desc.setAttribute('data-full', item.detail || '');
+                desc.setAttribute('data-query', keyword);
+                line.appendChild(desc);
+                const checked =
+                    state.values[item.key] !== undefined
+                        ? !!state.values[item.key]
+                        : !!item.checked;
+                line.appendChild(makeSwitch({ key: item.key }, checked, ''));
+                rows.appendChild(line);
+
+                if (detailEnabled) {
+                    const host = el('div', 'skill-detail');
+                    host.hidden = true;
+                    rows.appendChild(host);
+                    const toggle = () => toggleDetail(item, line, host);
+                    line.addEventListener('click', (e) => {
+                        if (e.target.closest('.switch')) return;
+                        toggle();
+                    });
+                    line.addEventListener('keydown', (e) => {
+                        if (e.key !== 'Enter' && e.key !== ' ') return;
+                        e.preventDefault();
+                        toggle();
+                    });
+                }
+            }
+            section.appendChild(rows);
+            list.appendChild(section);
+        }
+        empty.hidden = visible.length !== 0;
+        if (!visible.length) {
+            empty.textContent = keyword.trim()
+                ? '未找到匹配「' + keyword.trim() + '」的技能'
+                : row.empty || '没有匹配的技能';
+        }
+        summary.textContent = keyword.trim()
+            ? '匹配 ' + count + ' 个技能'
+            : row.total_text || '';
+        fitAll(list);
+        reportHeight();
+    };
+
+    input.addEventListener('input', () => {
+        clear.hidden = !input.value;
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+            keyword = input.value;
+            render();
+        }, 150);
+    });
+    const reset = () => {
+        input.value = '';
+        clear.hidden = true;
+        keyword = '';
+        render();
+    };
+    input.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape' || !input.value) return;
+        e.preventDefault();
+        reset();
+    });
+    clear.addEventListener('click', () => {
+        reset();
+        input.focus();
+    });
 
     render();
     return box;
@@ -1834,6 +2276,12 @@ function makeRow(row) {
         return wrap;
     }
 
+    if (row.type === 'groups') {
+        const wrap = el('div', 'row stacked plain');
+        wrap.appendChild(makeGroups(row));
+        return wrap;
+    }
+
     if (row.type === 'entries') {
         const wrap = el('div', 'row stacked');
         const head = el('div', 'row-head');
@@ -2028,6 +2476,9 @@ window.__setActionState = function (action, busy, label) {
     btn.disabled = !!busy;
     if (label) btn.textContent = label;
 };
+window.__setValues = function (values) {
+    for (const key of Object.keys(values || {})) window.__setValue(key, values[key]);
+};
 // 权威值回推：配置写入失败/被回滚时，让界面跟着回到真实状态
 window.__setValue = function (key, value) {
     state.values[key] = value;
@@ -2195,6 +2646,25 @@ class SettingsPageBridge(QObject):
             logger.warning(f"[WebSettings] 搜索索引构建失败: {e}")
             return "{}"
 
+    @pyqtSlot(str, str, result=str)
+    def detail(self, key: str, name: str) -> str:
+        """技能等条目的详情（HTML + 文件清单）"""
+        try:
+            return json.dumps(self._page.detail_payload(key, name), ensure_ascii=False)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[WebSettings] 读取详情失败 {key}:{name}: {e}")
+            return json.dumps({"error": "读取失败"}, ensure_ascii=False)
+
+    @pyqtSlot(str, str, str, result=str)
+    def detailFile(self, key: str, name: str, rel: str) -> str:
+        """详情内单个文件内容"""
+        try:
+            return json.dumps(self._page.file_payload(key, name, rel), ensure_ascii=False)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[WebSettings] 读取文件失败 {key}:{name}:{rel}: {e}")
+            return json.dumps({"error": "读取失败"}, ensure_ascii=False)
+
+
     @pyqtSlot(int)
     def reportHeight(self, height: int) -> None:
         self._page.commit_height(height)
@@ -2227,6 +2697,8 @@ class SettingsWebPage(QWidget):
         writers: dict[str, Callable[[str], None]],
         actions: dict[str, Callable[[], None]] | None = None,
         index_providers: dict[str, Callable[[], Any]] | None = None,
+        detail_providers: dict[str, Callable[[str], Any]] | None = None,
+        file_providers: dict[str, Callable[[str, str], Any]] | None = None,
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
@@ -2235,6 +2707,8 @@ class SettingsWebPage(QWidget):
         self._writers = writers
         self._actions = actions or {}
         self._index_providers = index_providers or {}
+        self._detail_providers = detail_providers or {}
+        self._file_providers = file_providers or {}
         self._committed_height = 0
         self._content_height = 0
         self._inner_scroll = False
@@ -2375,10 +2849,26 @@ class SettingsWebPage(QWidget):
             f"window.__setValue && window.__setValue({json.dumps(key)}, {json.dumps(value)})"
         )
 
+    def push_values(self, values: dict) -> None:
+        """批量回推权威值（云同步/多窗口状态对齐）"""
+        self._view.runJavaScript(
+            f"window.__setValues && window.__setValues({json.dumps(values, ensure_ascii=False)})"
+        )
+
     def index_payload(self, key: str) -> Any:
         """按行键构建搜索索引（懒调用，结果由 JS 侧缓存）"""
         provider = self._index_providers.get(key)
         return provider() if provider is not None else {}
+
+    def detail_payload(self, key: str, name: str) -> Any:
+        """按行键取条目详情（技能内容 + 文件清单）"""
+        provider = self._detail_providers.get(key)
+        return provider(name) if provider is not None else {}
+
+    def file_payload(self, key: str, name: str, rel: str) -> Any:
+        """按行键取详情内单个文件内容"""
+        provider = self._file_providers.get(key)
+        return provider(name, rel) if provider is not None else {}
 
     def set_children(self, key: str, children: list) -> None:
         """回填插件组件列表的懒加载细项"""

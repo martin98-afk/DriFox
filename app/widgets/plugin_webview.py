@@ -2,6 +2,7 @@
 
 from html import escape
 import re
+import time
 
 from PyQt5 import sip
 from PyQt5.QtCore import QObject, Qt, QUrl, pyqtSignal
@@ -131,7 +132,7 @@ class WebView(QWidget):
     fullScreenChanged = pyqtSignal(bool)
     statusTextChanged = pyqtSignal(str)
 
-    def __init__(self, parent=None, *, storage_dir=None):
+    def __init__(self, parent=None, *, storage_dir=None, isolated=False):
         super().__init__(parent)
         self.setFocusPolicy(Qt.StrongFocus)
         self._layout = QVBoxLayout(self)
@@ -142,12 +143,19 @@ class WebView(QWidget):
         self._inspectors = 0
         self._accessibility_active = False
         self._storage_dir = storage_dir
+        self._isolated = bool(isolated)
+        self._pool_idle_since = 0.0
         self._history = WebHistory(self)
         self._view = self._create_view(False)
         self._page = WebPage(self)
 
     def _create_view(self, remote):
-        view = ServoView(self, remote=remote, storage_dir=self._storage_dir)
+        owner = None
+        if remote and not self._isolated and self._storage_dir is None:
+            from app.widgets.servo_view import plugin_servo_owner
+
+            owner = plugin_servo_owner()
+        view = ServoView(self, remote=remote, storage_dir=self._storage_dir, chat_owner=owner)
         view.setPageZoom(self._zoom)
         view.setUserContent(*self._user_content[remote])
         view.controlWheel.connect(self._on_zoom_gesture)
@@ -231,6 +239,26 @@ class WebView(QWidget):
 
     def page(self):
         return self._page
+
+    def reset_for_reuse(self):
+        """归还插件池前清空页面状态。
+
+        与聊天卡片的 ``reset_for_reuse`` 不同：插件页面是远程网页，没有可
+        保留的骨架，只能导航到 about:blank；同时清掉上一插件注入的用户脚本，
+        避免串到下一个页面。视图类型（local/remote）保持不变，同类型复用
+        无需重建进程。
+        """
+        self._page.disconnect_document()
+        self._inspectors = 0
+        self._accessibility_active = False
+        self._user_content = {False: ([], []), True: ([], [])}
+        self._zoom = 1.0
+        try:
+            self._view.setUserContent([], [])
+            self._view.setUrl(QUrl("about:blank"))
+        except (RuntimeError, ValueError):
+            pass
+        self._pool_idle_since = time.time()
 
     def setHtml(self, html, baseUrl=QUrl()):
         self._page.disconnect_document()
