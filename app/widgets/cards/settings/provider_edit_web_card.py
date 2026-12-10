@@ -561,7 +561,7 @@ class ProviderEditWebCard(QWidget):
     # ── 获取模型 ────────────────────────────────────
 
     def _on_fetch_models(self) -> None:
-        from qfluentwidgets import InfoBar
+        from qfluentwidgets import InfoBar, InfoBarPosition
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -646,7 +646,7 @@ class ProviderEditWebCard(QWidget):
                 self._models.insert(0, name)
                 added += 1
         self._refresh_models_js()
-        from qfluentwidgets import InfoBar
+        from qfluentwidgets import InfoBar, InfoBarPosition
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -664,7 +664,7 @@ class ProviderEditWebCard(QWidget):
         from app.core.modelmeta.model_refresh_service import STATUS_UNREACHABLE, now_ts_str
 
         self._fetch_meta = {"ts": now_ts_str(), "status": STATUS_UNREACHABLE}
-        from qfluentwidgets import InfoBar
+        from qfluentwidgets import InfoBar, InfoBarPosition
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -693,14 +693,18 @@ class ProviderEditWebCard(QWidget):
         p = ProviderRegistry.get_instance().get(self._provider_type)
         hook = p.capabilities.get("login_hook") if p else None
         if hook is None:
+            logger.warning(
+                f"[ProviderEditWeb] provider={self._provider_type!r} 无 login_hook，登录不可用"
+            )
             return
+        logger.info(f"[ProviderEditWeb] 发起登录 provider={self._provider_type}")
         self._login_generation += 1
         gen = self._login_generation
         self._login_running = True
         cancel_event = threading.Event()
         self._login_cancel = cancel_event
-        self._section.call_js("__setActionState", "pe:login", True, "中止")
-        from qfluentwidgets import InfoBar
+        self._section.call_js("__setLoginState", True)
+        from qfluentwidgets import InfoBar, InfoBarPosition
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -722,7 +726,7 @@ class ProviderEditWebCard(QWidget):
             self._login_cancel.set()
             self._login_cancel = None
         self._reset_login_btn()
-        from qfluentwidgets import InfoBar
+        from qfluentwidgets import InfoBar, InfoBarPosition
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -734,7 +738,7 @@ class ProviderEditWebCard(QWidget):
     def _reset_login_btn(self) -> None:
         self._login_running = False
         self._login_cancel = None
-        self._section.call_js("__setActionState", "pe:login", False, "登录")
+        self._section.call_js("__setLoginState", False)
 
     @staticmethod
     def _hook_accepts_cancel(hook) -> bool:
@@ -749,20 +753,27 @@ class ProviderEditWebCard(QWidget):
         return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
     def _do_login_thread(self, hook, gen: int = 0, cancel_event=None) -> None:
+        logger.info(
+            f"[ProviderEditWeb] 登录钩子开始 provider={self._provider_type} "
+            f"accepts_cancel={self._hook_accepts_cancel(hook)}"
+        )
         try:
             if self._hook_accepts_cancel(hook):
                 result = hook(cancel_event=cancel_event)
             else:
                 result = hook()
         except Exception as e:  # noqa: BLE001
+            logger.warning(f"[ProviderEditWeb] 登录钩子失败: {e}")
             if gen == self._login_generation:
                 self._emit_if_alive("loginFailed", str(e))
             return
         if gen != self._login_generation:
             return
         if not result or not result.get("api_key"):
+            logger.warning(f"[ProviderEditWeb] 登录结果为空: {result!r}")
             self._emit_if_alive("loginFailed", "登录结果为空")
             return
+        logger.info("[ProviderEditWeb] 登录成功，回填 API Key")
         self._emit_if_alive("loginSuccess", result["api_key"], result.get("info", ""))
 
     def _on_login_success(self, api_key: str, info: str) -> None:
@@ -771,7 +782,7 @@ class ProviderEditWebCard(QWidget):
         self._reset_login_btn()
         self._form["api_key"] = api_key
         self._section.push_value("pe:field:api_key", api_key)
-        from qfluentwidgets import InfoBar
+        from qfluentwidgets import InfoBar, InfoBarPosition
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -784,7 +795,7 @@ class ProviderEditWebCard(QWidget):
         if self._disposed:
             return
         self._reset_login_btn()
-        from qfluentwidgets import InfoBar
+        from qfluentwidgets import InfoBar, InfoBarPosition
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()

@@ -605,6 +605,14 @@ window.__setModels = function (items) {
     const box = document.querySelector('.models');
     if (box && box.__setItems) box.__setItems(items || []);
 };
+// 登录按钮：忙时改「中止」但保持可点（用户可随时退出，不等超时）
+window.__setLoginState = function (busy) {
+    const btn = document.querySelector('[data-action="pe:login"], [data-action="pe:abort"]');
+    if (!btn) return;
+    btn.textContent = busy ? '中止' : '登录';
+    btn.dataset.action = busy ? 'pe:abort' : 'pe:login';
+    btn.disabled = false;
+};
 
 registerPage('input', function (row) {
     return makeInput(row);
