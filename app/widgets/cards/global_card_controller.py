@@ -346,12 +346,12 @@ class GlobalCardController:
         if self._provider_edit_card is not None:
             return
         from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
-        from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
+        from app.widgets.cards.settings.provider_edit_web_card import ProviderEditWebCard
 
         self._provider_edit_card = BaseSettingsCard("供应商配置", icon_svg="大模型", parent=self._tab_manager)
         self._provider_edit_card.setMinimumHeight(300)
         self._provider_edit_card.set_height_mode("content")
-        self._provider_edit_popup = ProviderEditCard(parent=self._provider_edit_card)
+        self._provider_edit_popup = ProviderEditWebCard(parent=self._provider_edit_card)
         # P0 回退：760 限宽系美化批自拟参数，用户否决——表单恢复铺满容器
         self._provider_edit_popup.saved.connect(
             lambda name, info: self._on_provider_edit_saved(name, info, is_new=True)
@@ -502,12 +502,12 @@ class GlobalCardController:
             origin: 回退来源，"picker"=卡片墙 / "settings"=设置卡服务商页
             title: 面包屑当前项文本（「添加: xxx」/「编辑: xxx」）
         """
-        from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
+        from app.widgets.cards.settings.provider_edit_web_card import ProviderEditWebCard
 
         self._ensure_provider_picker_card()
         # 旧表单销毁（每次进入都重建——现状语义，表单状态不跨次保留）
         self._release_provider_edit_form()
-        self._provider_edit_popup = ProviderEditCard(
+        self._provider_edit_popup = ProviderEditWebCard(
             provider_name=provider_name,
             provider_info=provider_info,
             is_new=is_new,

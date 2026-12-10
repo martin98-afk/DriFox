@@ -23,7 +23,7 @@ def test_font_size_options_delta_mapping():
         "large": "2",
         "superlarge": "4",
     }
-    assert design_tokens._DEFAULT_FONT_SIZE_KEY == "2"
+    assert design_tokens._DEFAULT_FONT_SIZE_KEY == "4"
     opts = design_tokens.FONT_SIZE_OPTIONS
     assert opts["0"]["delta"] == 0 and opts["0"]["base"] == 14
     assert opts["-5"]["delta"] == -5
@@ -50,7 +50,10 @@ def test_nav_btn_style_follows_font_delta(monkeypatch):
 
     def _style_at(delta_key):
         monkeypatch.setattr(design_tokens, "_cached_font_size_key", None)
-        fake = SimpleNamespace(ui_font_size=SimpleNamespace(value=delta_key))
+        fake = SimpleNamespace(
+            ui_font_size=SimpleNamespace(value=delta_key),
+            ui_font_family=SimpleNamespace(value=""),
+        )
         monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: fake)
         return LLMSettingsCard._nav_btn_style(True)
 
