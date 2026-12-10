@@ -901,6 +901,10 @@ class ServoView(QWidget):
         if paused == self._frames_paused:
             return
         self._frames_paused = paused
+        if not paused:
+            # 宿主暂停时把 Servo surface 缩到了 1×1。即使 QWidget 尺寸未变，
+            # 恢复前也必须重发 viewport 尺寸，再解除暂停。
+            self._last_resize = None
         self._resize_page()
         self._send("pause_frames", paused=paused)
         if paused:

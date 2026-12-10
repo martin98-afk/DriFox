@@ -538,6 +538,30 @@ def test_shared_frame_is_acknowledged_after_copy_without_waiting_for_paint(qtbot
     assert view._image.format() == QImage.Format_RGBA8888_Premultiplied
 
 
+def test_resume_resends_unchanged_viewport_before_unpausing(qtbot, monkeypatch):
+    view = ServoView()
+    qtbot.addWidget(view)
+    view.resize(320, 180)
+    scale = view.devicePixelRatioF()
+    width, height = round(view.width() * scale), round(view.height() * scale)
+    view._frames_paused = True
+    view._last_resize = (width, height, scale)
+    commands = []
+    monkeypatch.setattr(view, "_send", lambda command, **fields: commands.append((command, fields)))
+    monkeypatch.setattr(view, "_resize_frame_mapping", lambda size: None)
+
+    view.setFramesPaused(False)
+
+    resize_index = next(index for index, (command, _) in enumerate(commands) if command == "resize")
+    unpause_index = next(
+        index
+        for index, (command, fields) in enumerate(commands)
+        if command == "pause_frames" and fields["paused"] is False
+    )
+    assert commands[resize_index][1] == {"width": width, "height": height, "scale": scale}
+    assert resize_index < unpause_index
+
+
 def test_full_frame_copy_keeps_rgba_format_and_owns_pixels(qtbot, monkeypatch):
     view = ServoView()
     qtbot.addWidget(view)
