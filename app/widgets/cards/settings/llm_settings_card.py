@@ -66,7 +66,13 @@ from app.utils.theme_mode import apply_light
 from app.utils.scroll_tuning import install_fast_wheel
 from app.utils.utils import get_font_family_css, get_icon, invalidate_font_family_css_cache
 from app.widgets.cards.settings.list_setting_card import SkillListSettingCard
-from app.widgets.cards.settings.plugin_components_card import PluginComponentsCard
+from app.widgets.cards.settings.plugin_components_card import (
+    _SIDE_EFFECT_ONLY_TEXT,
+    _SIDE_EFFECT_ONLY_TIP,
+    _order_key,
+    estimate_component_tokens,
+)
+from app.plugins.component_items import supports_items
 from app.widgets.cards.settings.plugin_settings_page import PluginSettingsPage
 from app.widgets.cards.settings.provider_setting_card import ProviderListSettingCard
 from app.widgets.cards.settings.secret_mode_card import SecretModeSettingCard
@@ -241,6 +247,10 @@ class LLMSettingsCard(SystemCardFrame):
     # config_schema，清单签名不变，下次打开设置的非 force reload 会判定
     # 「无变化」跳过重建。置脏后由 rebuild_plugin_cards 消费为强制重建。
     _plugin_refresh_pending: bool = False
+    # 隐藏期插件热重载同样会让工具/智能体/上下文页过期（见 showEvent 强制刷新）
+    _components_dirty: bool = False
+    # 组件开关自身会广播 plugin_changed；已就地更新细项，不能再排一轮整页重建
+    _suppress_plugin_changed: bool = False
     # 懒构造分页 → 构造方法：首开不同步构建（~340ms 主体），见 _setup_content 注释
     _LAZY_PAGE_BUILDERS = {
         "common": "_build_common_page",
@@ -295,6 +305,8 @@ class LLMSettingsCard(SystemCardFrame):
         self._plugin_tab_pages: dict = {}
         # 已"就绪"的分页（首次进入时付一次性准备成本，见 _ensure_page_ready）
         self._page_ready: set[str] = set()
+        # 工具/智能体/上下文页的插件清单指纹：未变化时跳过网页整页重建
+        self._components_sig: dict = {}
 
         self._setup_content()
 
@@ -2482,12 +2494,12 @@ class LLMSettingsCard(SystemCardFrame):
     }
 
     def _build_plugin_components_page(self, tab_id: str):
-        """工具/智能体/上下文页：插件 → 组件 → 细项的树形列表（Servo 渲染）"""
+        """工具/智能体/上下文页：插件 → 组件 → 细项（Servo 渲染）"""
         from app.widgets.cards.settings.web_settings_page import SettingsWebPage
 
-        attr, components, title, content, _icon = self._PLUGIN_COMPONENT_SPECS[tab_id]
+        _attr, components, title, content, _icon = self._PLUGIN_COMPONENT_SPECS[tab_id]
         section_attr = f"{tab_id}WebSection"
-        if getattr(self, section_attr, None) is not None:
+        if self.__dict__.get(section_attr) is not None:
             return
         layout = self._page_layouts[tab_id]
         layout.setContentsMargins(0, 4, 0, 4)
@@ -2498,17 +2510,28 @@ class LLMSettingsCard(SystemCardFrame):
             values_provider=lambda: self._components_values(tab_id, components),
             writers={"*": lambda key, value: self._write_component_value(tab_id, components, key, value)},
             actions={"*": lambda action: self._components_action(tab_id, components, action)},
+            index_providers={"plugins": lambda: self._component_search_index(components)},
             parent=self,
         )
         setattr(self, section_attr, section)
         layout.addWidget(section)
         layout.addStretch(1)
+        self._components_sig[tab_id] = self._components_signature(tab_id)
+
+    def _build_tools_page(self):
+        self._build_plugin_components_page("tools")
+
+    def _build_agents_page(self):
+        self._build_plugin_components_page("agents")
+
+    def _build_context_page(self):
+        self._build_plugin_components_page("context")
 
     @staticmethod
     def _plugin_manager():
-        from app.core.services.plugin_host_service import PluginHostService
+        from app.plugins.managers.plugin_manager import PluginManager
 
-        return PluginHostService.get_instance().plugin_manager()
+        return PluginManager.get_instance()
 
     def _component_plugins(self, components: tuple) -> list:
         """本页负责的插件清单：[(name, is_system, description, [component...])]"""
@@ -2526,22 +2549,42 @@ class LLMSettingsCard(SystemCardFrame):
             if not comps:
                 continue
             entries.append(
-                (plugin.name, bool(plugin.is_system), plugin.description or "", sorted(comps))
+                (plugin.name, bool(plugin.is_system), plugin.description or "", sorted(comps, key=_order_key))
             )
         return entries
 
     def _components_schema(self, tab_id: str, components: tuple, title: str, content: str) -> dict:
+        """插件组件页结构：插件分组 + 组件行（细项懒加载）"""
+        pm = None
+        try:
+            pm = self._plugin_manager()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[LLMSettingsCard] 插件管理器不可用: {e}")
+
         items = []
         for name, is_system, desc, comps in self._component_plugins(components):
-            children = []
+            rows = []
             for comp in comps:
-                children.append(
+                try:
+                    enabled = bool(pm.is_component_enabled(name, comp)) if pm is not None else True
+                except Exception:  # noqa: BLE001
+                    enabled = True
+                token_count, count, visible_count = self._component_estimate(name, comp)
+                note = ""
+                if comp == "tools" and enabled and count == 0:
+                    note = _SIDE_EFFECT_ONLY_TEXT
+                rows.append(
                     {
                         "key": f"comp:{name}:{comp}",
+                        "component": comp,
                         "label": self._component_label(comp),
-                        "meta": self._component_tokens(name, comp),
-                        "switch": True,
-                        "lazy": True,
+                        "meta": self._component_meta(count, visible_count, token_count),
+                        "tokens": token_count,
+                        "count": count,
+                        "items_supported": supports_items(comp),
+                        "search": f"{comp} {self._component_label(comp)}",
+                        "note": note,
+                        "note_tip": _SIDE_EFFECT_ONLY_TIP if note else "",
                     }
                 )
             items.append(
@@ -2549,24 +2592,85 @@ class LLMSettingsCard(SystemCardFrame):
                     "key": f"plugin:{name}",
                     "label": name,
                     "detail": desc,
-                    "badge": "系统" if is_system else "",
-                    "tone": "off",
-                    "switch": False,
-                    "children": children,
+                    "badge": "系统" if is_system else "用户",
+                    "tone": "off" if is_system else "ok",
+                    "components": rows,
                 }
             )
-        rows = []
-        if items:
-            rows.append({"type": "tree", "key": "plugins", "items": items})
-        else:
-            rows.append(
+
+        if not items:
+            rows = [
                 {
                     "type": "status",
                     "key": "empty",
                     "text": f"暂无{title}。安装带该能力的插件后会自动出现在这里。",
                 }
-            )
+            ]
+        else:
+            kinds = "/".join(self._component_label(c) for c in components)
+            rows = [
+                {
+                    "type": "plugins",
+                    "key": "plugins",
+                    "search_placeholder": f"搜索插件名 / {kinds}名",
+                    "page_size": 40,
+                    "search_page_size": 120,
+                    "empty": "没有匹配的插件或组件",
+                    "items": items,
+                }
+            ]
         return {"sections": [{"title": title, "desc": content, "rows": rows}]}
+
+    def _components_signature(self, tab_id: str) -> tuple:
+        """插件清单 + 组件集合 + 禁用集：未变化时跳过网页整页重建"""
+        _attr, components, _title, _content, _icon = self._PLUGIN_COMPONENT_SPECS[tab_id]
+        try:
+            pm = self._plugin_manager()
+            entries = tuple(
+                (name, tuple(comps))
+                for name, _is, _desc, comps in self._component_plugins(components)
+            )
+            return (entries, tuple(sorted(pm.disabled_keys())))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[LLMSettingsCard] 组件页指纹计算失败: {e}")
+            return ()
+
+    @staticmethod
+    def _component_estimate(plugin: str, component: str) -> tuple:
+        try:
+            return estimate_component_tokens(plugin, component)
+        except Exception:  # noqa: BLE001
+            return (0, 0, 0)
+
+    @staticmethod
+    def _component_meta(count: int, visible_count: int, tokens: int) -> str:
+        """与 Qt 组件行同口径：注册数 / 默认主对话数 / token 占用"""
+        if visible_count != count:
+            return f"已注册 {count} 项 · 默认主对话 {visible_count} 项 · ≈{tokens:,} tokens"
+        if tokens <= 0:
+            return ""
+        return f"{count} 项 · ≈{tokens:,} tokens"
+
+    def _component_search_index(self, components: tuple) -> dict:
+        """细项搜索索引：{插件: {组件: [{id,label,desc}]}}（首次搜索时构建）"""
+        from app.plugins.component_items import build_item_index
+
+        try:
+            index = build_item_index()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[LLMSettingsCard] 构建细项索引失败: {e}")
+            return {}
+        out: dict = {}
+        for name, _is_system, _desc, comps in self._component_plugins(components):
+            for comp in comps:
+                items = index.get(name, {}).get(comp) or []
+                if not items:
+                    continue
+                out.setdefault(name, {})[comp] = [
+                    {"id": it.id, "label": it.display_label, "desc": it.description}
+                    for it in items
+                ]
+        return out
 
     @staticmethod
     def _component_label(component: str) -> str:
@@ -2576,16 +2680,6 @@ class LLMSettingsCard(SystemCardFrame):
             return _component_display_name(component)
         except Exception:  # noqa: BLE001
             return component
-
-    @staticmethod
-    def _component_tokens(plugin: str, component: str) -> str:
-        try:
-            from app.widgets.cards.settings.plugin_components_card import estimate_component_tokens
-
-            tokens, _count = estimate_component_tokens(plugin, component)
-            return f"{tokens:,} tokens" if tokens else ""
-        except Exception:  # noqa: BLE001
-            return ""
 
     def _components_values(self, tab_id: str, components: tuple) -> dict:
         values: dict = {}
@@ -2637,9 +2731,11 @@ class LLMSettingsCard(SystemCardFrame):
             children.append(
                 {
                     "key": key,
+                    "id": item.id,
                     "label": item.display_label,
                     "detail": item.description,
                     "switch": True,
+                    "checked": enabled,
                 }
             )
         return children
@@ -2647,42 +2743,45 @@ class LLMSettingsCard(SystemCardFrame):
     def _write_component_value(
         self, tab_id: str, components: tuple, key: str, raw: str
     ) -> None:
-        """树节点开关回写：comp:插件:组件 / item:插件:组件:细项"""
+        """开关回写：comp:插件:组件 / item:插件:组件:细项"""
         value = str(raw).lower() == "true"
+        section = self.__dict__.get(f"{tab_id}WebSection")
         try:
             pm = self._plugin_manager()
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[LLMSettingsCard] 插件管理器不可用: {e}")
-            return
-        if key.startswith("comp:"):
-            _, plugin, component = key.split(":", 2)
-            if bool(pm.is_component_enabled(plugin, component)) == value:
+            if key.startswith("comp:"):
+                _, plugin, component = key.split(":", 2)
+                if bool(pm.is_component_enabled(plugin, component)) == value:
+                    return
+                pm.set_component_enabled(plugin, component, value)
+            elif key.startswith("item:"):
+                _, plugin, component, item_id = key.split(":", 3)
+                if bool(pm.is_item_enabled(plugin, component, item_id)) == value:
+                    return
+                if value and not pm.is_component_enabled(plugin, component):
+                    # 组件整类关着时打开细项 → 连带开启组件，否则「开了没反应」
+                    pm.set_component_enabled(plugin, component, True)
+                    self._push_component_value(f"comp:{plugin}:{component}", True)
+                pm.set_item_enabled(plugin, component, item_id, value)
+            else:
                 return
-            pm.set_component_enabled(plugin, component, value)
-        elif key.startswith("item:"):
-            _, plugin, component, item_id = key.split(":", 3)
-            if bool(pm.is_item_enabled(plugin, component, item_id)) == value:
-                return
-            if value and not pm.is_component_enabled(plugin, component):
-                # 组件整类关着时打开细项 → 连带开启组件，否则「开了没反应」
-                pm.set_component_enabled(plugin, component, True)
-                self._push_component_value(f"comp:{plugin}:{component}", True)
-            pm.set_item_enabled(plugin, component, item_id, value)
-        else:
+        except Exception as e:  # noqa: BLE001 - 写失败必须把开关拉回去
+            logger.warning(f"[LLMSettingsCard] 写入组件开关失败 {key}: {e}")
+            if section is not None:
+                section.push_value(key, not value)
             return
         self._defer_plugin_hot_reload(key, value)
 
     def _push_component_value(self, key: str, value: bool) -> None:
-        section = self._current_components_section()
+        section = self._components_section_for(key)
         if section is not None:
             section.push_value(key, value)
 
-    def _current_components_section(self):
-        for tab in ("tools", "agents", "context"):
-            section = getattr(self, f"{tab}WebSection", None)
-            if section is not None:
-                return section
-        return None
+    def _components_section_for(self, key: str):
+        """按 comp:/item: 键里的组件名找到归属分页的网页区块"""
+        parts = key.split(":")
+        component = parts[2] if len(parts) > 2 else ""
+        tab = "context" if component in ("context_tiers", "budget_resolvers") else component
+        return self.__dict__.get(f"{tab}WebSection")
 
     def _defer_plugin_hot_reload(self, key: str, value: bool) -> None:
         """热重载挪到下一轮事件循环：同步做会卡住开关动画"""
@@ -2691,6 +2790,7 @@ class LLMSettingsCard(SystemCardFrame):
         QTimer.singleShot(0, lambda: self._run_plugin_hot_reload(key, value))
 
     def _run_plugin_hot_reload(self, key: str, value: bool) -> None:
+        self._suppress_plugin_changed = True
         try:
             from app.core.services.plugin_host_service import PluginHostService
 
@@ -2698,11 +2798,32 @@ class LLMSettingsCard(SystemCardFrame):
             if key.startswith("comp:"):
                 _, plugin, component = key.split(":", 2)
                 service.on_plugin_component_toggled(plugin, component, value)
+                # 开启方向热重载后工具注册才回来：重新枚举该组件细项
+                if value:
+                    self._push_component_items(plugin, component)
             elif key.startswith("item:"):
                 _, plugin, component, item_id = key.split(":", 3)
                 service.on_plugin_item_toggled(plugin, component, item_id, value)
+                self._push_component_items(plugin, component)
         except Exception as e:  # noqa: BLE001 - 热重载失败只记日志
             logger.warning(f"[LLMSettingsCard] 插件热重载失败 {key}: {e}")
+        finally:
+            self._suppress_plugin_changed = False
+
+    def _push_component_items(self, plugin: str, component: str) -> None:
+        """热重载后就地刷新该组件的细项（不整页重建，避免开关后页面闪一帧）"""
+        section = self._components_section_for(f"comp:{plugin}:{component}")
+        if section is None:
+            return
+        try:
+            pm = self._plugin_manager()
+            if not pm.is_component_enabled(plugin, component):
+                return  # 关闭后工具已注销，枚举必为空，保留原列表
+        except Exception:  # noqa: BLE001
+            return
+        section.set_children(
+            f"comp:{plugin}:{component}", self._component_item_children(plugin, component)
+        )
 
     def _components_action(self, tab_id: str, components: tuple, action: str) -> None:
         """``tree:comp:插件:组件`` → 懒加载该组件的细项"""
@@ -2713,15 +2834,21 @@ class LLMSettingsCard(SystemCardFrame):
             return
         _, plugin, component = key.split(":", 2)
         children = self._component_item_children(plugin, component)
-        section = getattr(self, f"{tab_id}WebSection", None)
+        section = self.__dict__.get(f"{tab_id}WebSection")
         if section is not None:
             section.set_children(key, children)
 
-    def _refresh_components_page(self, tab_id: str) -> None:
+    def _refresh_components_page(self, tab_id: str, force: bool = False) -> None:
+        """插件清单变化时重建网页；未变化直接跳过（避免打开设置就闪一帧）"""
         _attr, components, title, content, _icon = self._PLUGIN_COMPONENT_SPECS[tab_id]
-        section = getattr(self, f"{tab_id}WebSection", None)
-        if section is not None:
-            section.set_schema(self._components_schema(tab_id, components, title, content))
+        section = self.__dict__.get(f"{tab_id}WebSection")
+        if section is None:
+            return
+        sig = self._components_signature(tab_id)
+        if not force and sig == self._components_sig.get(tab_id):
+            return
+        self._components_sig[tab_id] = sig
+        section.set_schema(self._components_schema(tab_id, components, title, content))
 
     def _apply_list_accordion(self):
         """为列表形式配置卡片应用手风琴效果
@@ -2792,8 +2919,11 @@ class LLMSettingsCard(SystemCardFrame):
         清单签名不变，下次打开设置的非 force reload 会判定「无变化」跳过重建。
         置脏标记，由 rebuild_plugin_cards 消费为强制重建。
         """
+        if getattr(self, "_suppress_plugin_changed", False):
+            return
         if not self.isVisible():
             self._plugin_refresh_pending = True
+            self._components_dirty = True
             return
         self._hot_reload_timer.start()
 
@@ -2812,6 +2942,7 @@ class LLMSettingsCard(SystemCardFrame):
         if not self.isVisible():
             # 去抖窗口内面板被关掉：事件同样不能丢，转成下次打开时的强制重建
             self._plugin_refresh_pending = True
+            self._components_dirty = True
             return
         try:
             # force=True：热重载后插件设置卡必须重建，避免卡片实例仍持有旧类；
@@ -2819,11 +2950,10 @@ class LLMSettingsCard(SystemCardFrame):
             self.rebuild_plugin_cards(force=True)
             # force=True：热重载可能只改了组件内部的细项（工具/智能体增删），
             # 插件清单未变 → 签名相同 → 非 force 的脏检查会跳过，必须强制重建
-            # 懒构造：卡片未建的页跳过（首次进页时 refresh_components 自己会付）
-            for card_name in ("pluginToolCard", "pluginAgentCard"):
-                card = getattr(self, card_name, None)
-                if card is not None:
-                    card.refresh_components(force=True)
+            # 只重建已访问过的页（未建页首次进页时自己会付）
+            for tab_id in ("tools", "agents", "context"):
+                if tab_id in self._page_ready:
+                    self._refresh_components_page(tab_id, force=True)
             logger.info("[LLMSettingsCard] 插件热重载后已刷新设置面板")
             self._plugin_refresh_pending = False
         except Exception as e:
@@ -3281,17 +3411,8 @@ class LLMSettingsCard(SystemCardFrame):
             builder = self._LAZY_PAGE_BUILDERS.get(tab_id)
             if builder is not None:
                 getattr(self, builder)()
-            # 内容刷新：懒建卡在该卡存在后才能同步（tools/agents/context 首刷较重，
-            # 不能放在 builder 里连同构造一超付——与既有页保持同一节奏）
-            if tab_id in ("tools", "agents", "context"):
-                card = getattr(
-                    self,
-                    {"tools": "pluginToolCard", "agents": "pluginAgentCard", "context": "pluginContextCard"}[tab_id],
-                    None,
-                )
-                if card is not None:
-                    card.refresh_components()
-            elif tab_id == "plugins":
+            # 内容刷新：懒建卡在该卡存在后才能同步
+            if tab_id == "plugins":
                 self.rebuild_plugin_cards(force=True)
             elif tab_id == "skills":
                 self._prefetch_skills()
@@ -3859,16 +3980,14 @@ class LLMSettingsCard(SystemCardFrame):
         # 构建），且无取消机制——用户关掉设置后 singleShot 照建不误。改为
         # 「停留够久才预热当前页 + 相邻页」，其余页首次进页才付（_ensure_page_ready）。
         self._schedule_idle_prefetch()
-        # 打开设置时刷新工具/智能体列表（插件热重载/启停后保持最新）。
-        # ★ 仅限「已访问过的页」：未访问页的第一次 refresh_components 会走全量
-        # 构建（数百毫秒），那笔由 _ensure_page_ready 在该页首次进入时付，
-        # 不在这里替用户垫付。
-        for tab_id, card_name in (("tools", "pluginToolCard"), ("agents", "pluginAgentCard")):
+        # 打开设置时刷新工具/智能体/上下文列表（插件热重载/启停后保持最新）。
+        # ★ 仅限「已访问过的页」：未访问页的首次构建由 _ensure_page_ready 付。
+        force = getattr(self, "_components_dirty", False)
+        self._components_dirty = False
+        for tab_id in ("tools", "agents", "context"):
             if tab_id not in self._page_ready:
                 continue
-            card = getattr(self, card_name, None)
-            if card is not None:
-                card.refresh_components()
+            self._refresh_components_page(tab_id, force=force)
         super().showEvent(event)
 
     # 停留多久才预热相邻页：低于此值说明用户只是扫一眼首屏就关，预热是纯浪费

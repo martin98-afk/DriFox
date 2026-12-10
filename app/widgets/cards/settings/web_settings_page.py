@@ -18,8 +18,10 @@ schema 形状::
         ]
     }
 
-宿主约定：区块自身高度跟随内容（JS 回报 -> setFixedHeight），
-外层滚动交给 SystemCardFrame 的 ScrollArea。
+宿主约定：区块自身高度跟随内容（JS 回报 -> setFixedHeight），外层滚动交给
+SystemCardFrame 的 ScrollArea。内容高度超过 Servo 单帧纹理/面积上限时
+（外观页主题墙实测 17019px），区块压回一屏并改为区块内滚动，避免
+WebRender 创建超大表面直接 panic。
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ from __future__ import annotations
 import json
 from typing import Any, Callable
 
-from PyQt5.QtCore import QEvent, QObject, Qt, pyqtSlot
+from PyQt5.QtCore import QEvent, QObject, QPoint, Qt, pyqtSlot
 from PyQt5.QtWebChannel import QWebChannel
 from PyQt5.QtWidgets import QAbstractScrollArea, QVBoxLayout, QWidget
 from loguru import logger
@@ -80,6 +82,8 @@ def _theme_css() -> str:
         ("--chevron", _CHEVRON),
         ("--hover", theme.get("hover_bg", "rgba(255,255,255,.08)")),
         ("--selected", theme.get("selected_bg", "rgba(255,255,255,.14)")),
+        # 细项区底色：深色主题用微亮、浅色主题用微暗，都是「下沉一层」的语义
+        ("--sunken", "rgba(255, 255, 255, .035)" if _is_dark() else "rgba(0, 0, 0, .03)"),
     )
     body = "; ".join(f"{k}: {v}" for k, v in pairs)
     return f":root {{ {body}; {BorderRadius.CSS_VARS} }}"
@@ -167,6 +171,23 @@ body {
     padding: 0 2px;
     text-wrap: balance;
 }
+.section-desc {
+    margin: -4px 0 12px;
+    padding: 0 2px;
+    font-size: .86em;
+    line-height: 1.4;
+    color: var(--text-muted);
+}
+/* 整页主区块（工具/智能体/上下文）：标题承担 Qt 卡片头的层级 */
+.section-hero .section-title {
+    font-size: .92em;
+    font-weight: 600;
+    letter-spacing: .02em;
+    text-transform: none;
+    color: var(--text);
+    margin-bottom: 4px;
+}
+.section-hero .section-desc { margin: 0 0 14px; font-size: .9em; }
 
 .row {
     display: flex;
@@ -323,19 +344,105 @@ body {
 /* 字体项用字体自己渲染，选之前就能看出字形 */
 .menu li.font-item { font-size: 1.05em; padding: 7px 10px; }
 
-/* 树形列表：插件 → 组件 → 细项，用缩进和字重分层，不套多层边框 */
-.tree { display: flex; flex-direction: column; gap: 2px; }
-.tree-node {
+/* 插件组件列表：工具 / 智能体 / 上下文。分组卡片 + 行内开关，层级靠留白与细线 */
+.plugins { display: flex; flex-direction: column; gap: 12px; }
+.plugins-toolbar { display: flex; align-items: center; gap: 12px; }
+.plugins-search {
+    position: relative;
+    flex: 1;
+    min-width: 220px;
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 7px 10px;
-    border-radius: 6px;
+}
+.plugins-search svg {
+    position: absolute;
+    left: 11px;
+    top: 50%;
+    width: 14px;
+    height: 14px;
+    margin-top: -7px;
+    color: var(--text-muted);
+    pointer-events: none;
+}
+.plugins-search .input { flex: 1; width: 100%; height: 34px; padding-left: 32px; padding-right: 30px; }
+.plugins-clear {
+    position: absolute;
+    right: 7px;
+    top: 50%;
+    width: 18px;
+    height: 18px;
+    margin-top: -9px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--text-muted);
+    font: inherit;
+    font-size: .95em;
+    line-height: 1;
+    cursor: pointer;
+}
+.plugins-clear:hover { color: var(--text); background: var(--selected); }
+.plugins-clear:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.plugins-clear[hidden] { display: none; }
+.plugins-summary {
+    flex: 0 0 auto;
+    font-size: .82em;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+.plugins-list { display: flex; flex-direction: column; gap: 10px; }
+.plugin-group {
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+}
+.plugin-head {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 11px 14px 10px;
+}
+.plugin-head-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.plugin-name {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: .96em;
+    font-weight: 600;
+    color: var(--text);
+}
+.plugin-count {
+    flex: 0 0 auto;
+    font-size: .78em;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+.plugin-desc {
+    width: 100%;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    font-size: .82em;
+    color: var(--text-muted);
+}
+.plugin-rows { border-top: 1px solid var(--border); }
+.plugin-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 46px;
+    padding: 8px 14px;
     transition: background .15s cubic-bezier(.33, 1, .68, 1);
 }
-.tree-node:hover { background: var(--hover); }
-.tree-node.has-children { cursor: pointer; }
-.tree-chevron {
+.plugin-row + .plugin-row { border-top: 1px solid var(--border); }
+.plugin-row.has-items { cursor: pointer; }
+.plugin-row:hover { background: var(--hover); }
+.plugin-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 6px; }
+.plugin-chevron {
     flex: 0 0 auto;
     width: 7px;
     height: 7px;
@@ -344,33 +451,78 @@ body {
     transform: rotate(-45deg);
     transition: transform .16s cubic-bezier(.33, 1, .68, 1);
 }
-.tree-node[aria-expanded="true"] .tree-chevron { transform: rotate(45deg); }
-.tree-spacer { flex: 0 0 auto; width: 7px; }
-.tree-label {
+.plugin-row[aria-expanded="true"] .plugin-chevron { transform: rotate(45deg); }
+.plugin-spacer { flex: 0 0 auto; width: 7px; }
+.plugin-row-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.plugin-row-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: .93em;
+    color: var(--text);
+}
+.plugin-row-meta {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: .8em;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+.plugin-note { font-size: .8em; color: var(--text-muted); }
+.plugin-items {
+    border-top: 1px solid var(--border);
+    background: var(--sunken, rgba(0, 0, 0, .035));
+}
+.plugin-items[hidden] { display: none; }
+.plugin-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 38px;
+    padding: 6px 14px 6px 40px;
+}
+.plugin-item + .plugin-item { border-top: 1px solid var(--border); }
+.plugin-item-name {
+    flex: 0 1 180px;
+    min-width: 90px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: .9em;
+    color: var(--text);
+}
+.plugin-item-desc {
     flex: 1;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: .95em;
-}
-.tree-meta {
-    flex: 0 0 auto;
-    font-size: .8em;
+    font-size: .82em;
     color: var(--text-muted);
-    font-variant-numeric: tabular-nums;
 }
-.tree-children {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    margin-left: 16px;
-    padding-left: 10px;
-    border-left: 1px solid var(--border);
+.plugin-loading { padding: 9px 14px 9px 40px; font-size: .82em; color: var(--text-muted); }
+.plugin-more {
+    width: 100%;
+    min-height: 34px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: .88em;
+    cursor: pointer;
+    transition: background .16s cubic-bezier(.33, 1, .68, 1), color .16s cubic-bezier(.33, 1, .68, 1);
 }
-.tree-children[hidden] { display: none; }
-.tree-node.root .tree-label { font-weight: 600; }
-.tree-node.root { padding-top: 9px; padding-bottom: 9px; }
+.plugin-more:hover { background: var(--hover); color: var(--text); }
+.plugin-more:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.plugin-more[hidden] { display: none; }
+.plugins-empty { padding: 30px 0; text-align: center; font-size: .9em; color: var(--text-muted); }
+.plugins-empty[hidden] { display: none; }
+@media (max-width: 720px) {
+    .plugins-summary { display: none; }
+    .plugin-item-name { flex-basis: 120px; }
+}
 
 /* 条目列表：白名单/黑名单这类「可增删的字符串集合」 */
 .entries { display: flex; flex-direction: column; gap: 4px; }
@@ -802,6 +954,29 @@ function el(tag, cls, text) {
     return node;
 }
 
+// Servo 不实现 text-overflow/line-clamp：按实际宽度二分截断，尾部补省略号
+function fitText(node, suffix) {
+    const full = node.getAttribute('data-full') || node.textContent || '';
+    if (!node.hasAttribute('data-full')) node.setAttribute('data-full', full);
+    if (!full) return;
+    node.textContent = full;
+    if (node.clientWidth <= 0 || node.scrollWidth <= node.clientWidth + 1) return;
+    let lo = 0;
+    let hi = Math.min(full.length, 240);
+    while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        node.textContent = full.slice(0, mid).trimEnd() + suffix;
+        if (node.scrollWidth <= node.clientWidth + 1) lo = mid;
+        else hi = mid - 1;
+    }
+    node.textContent = full.slice(0, lo).trimEnd() + suffix;
+}
+
+function fitAll(root) {
+    if (!root) return;
+    for (const node of root.querySelectorAll('[data-fit]')) fitText(node, '…');
+}
+
 function makeSwitch(row, value, labelId) {
     const box = el('button', 'switch');
     box.type = 'button';
@@ -1095,54 +1270,358 @@ function makeBadge(row) {
     return wrap;
 }
 
-function makeTreeNodes(items, depth) {
-    const frag = document.createDocumentFragment();
-    for (const item of items) {
-        const hasChildren = (item.children && item.children.length) || item.lazy;
-        const node = el('div', 'tree-node' + (hasChildren ? ' has-children' : '') + (depth === 0 ? ' root' : ''));
-        node.dataset.value = item.key;
-        if (hasChildren) node.setAttribute('aria-expanded', 'false');
-        node.appendChild(hasChildren ? el('span', 'tree-chevron') : el('span', 'tree-spacer'));
-        const label = el('span', 'tree-label', item.label || '');
-        label.title = item.detail || item.label || '';
-        node.appendChild(label);
-        if (item.badge) {
-            node.appendChild(el('span', 'list-badge list-badge-' + (item.tone || 'off'), item.badge));
-        }
-        if (item.meta) node.appendChild(el('span', 'tree-meta', item.meta));
-        if (item.switch !== false) {
-            node.appendChild(makeSwitch({ key: item.key }, !!state.values[item.key], ''));
-        }
+const SEARCH_ICON =
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" ' +
+    'stroke-linecap="round"><circle cx="7" cy="7" r="4.2"/><path d="M10.2 10.2L14 14"/></svg>';
 
-        const children = el('div', 'tree-children');
-        children.hidden = true;
-        if (item.children && item.children.length) {
-            children.appendChild(makeTreeNodes(item.children, depth + 1));
-        }
-        frag.appendChild(node);
-        frag.appendChild(children);
-
-        if (hasChildren) {
-            node.addEventListener('click', (e) => {
-                if (e.target.closest('.switch')) return;
-                const open = node.getAttribute('aria-expanded') === 'true';
-                node.setAttribute('aria-expanded', open ? 'false' : 'true');
-                children.hidden = open;
-                if (!open && item.lazy && !children.dataset.loaded) {
-                    children.dataset.loaded = '1';
-                    bridge && bridge.invoke('tree:' + item.key);
-                }
-                reportHeight();
-            });
-        }
-    }
-    return frag;
-}
-
-function makeTree(row) {
-    const box = el('div', 'tree');
+function makePlugins(row) {
+    const box = el('div', 'plugins');
     box.dataset.key = row.key;
-    box.appendChild(makeTreeNodes(row.items || [], 0));
+
+    const toolbar = el('div', 'plugins-toolbar');
+    const search = el('div', 'plugins-search');
+    search.innerHTML = SEARCH_ICON;
+    const input = el('input', 'input');
+    input.type = 'text';
+    input.spellcheck = false;
+    input.placeholder = row.search_placeholder || '搜索';
+    input.setAttribute('aria-label', row.search_placeholder || '搜索');
+    search.appendChild(input);
+    const clear = el('button', 'plugins-clear', '×');
+    clear.type = 'button';
+    clear.setAttribute('aria-label', '清空搜索');
+    clear.hidden = true;
+    search.appendChild(clear);
+    toolbar.appendChild(search);
+    const summary = el('div', 'plugins-summary');
+    toolbar.appendChild(summary);
+    box.appendChild(toolbar);
+
+    const list = el('div', 'plugins-list');
+    box.appendChild(list);
+    const more = el('button', 'plugin-more');
+    more.type = 'button';
+    more.hidden = true;
+    box.appendChild(more);
+    const empty = el('div', 'plugins-empty', row.empty || '没有匹配的插件或组件');
+    empty.hidden = true;
+    box.appendChild(empty);
+
+    const groups = row.items || [];
+    const pageSize = row.page_size || 40;
+    const searchPageSize = row.search_page_size || 120;
+    const expanded = {};   // compKey -> bool（用户或搜索展开）
+    const loaded = {};     // compKey -> 细项数组
+    const loading = {};    // compKey -> 请求中
+    const compByKey = {};  // compKey -> 组件定义
+    const activeHits = {}; // compKey -> 搜索命中的细项 id 数组
+    let keyword = '';
+    let limit = pageSize;
+    let index = null;      // 细项搜索索引（首次搜索时按需构建）
+    let indexPending = false;
+    let searchTimer = null;
+
+    const matches = (text, q) => (text || '').toLowerCase().includes(q);
+
+    const stats = () => {
+        let total = 0;
+        let off = 0;
+        let tokens = 0;
+        for (const group of groups) {
+            for (const comp of group.components || []) {
+                total += 1;
+                if (state.values[comp.key] === false) off += 1;
+                else tokens += comp.tokens || 0;
+            }
+        }
+        return { total, off, tokens };
+    };
+
+    const updateSummary = (matched) => {
+        const s = stats();
+        if (!s.total) {
+            summary.textContent = '暂无组件';
+            return;
+        }
+        let text = '共 ' + s.total + ' 个 · 停用 ' + s.off + ' 个';
+        if (s.tokens) text += ' · 启用中 ≈' + s.tokens.toLocaleString() + ' tokens';
+        if (keyword.trim()) text += ' · 匹配 ' + matched + ' 个插件';
+        summary.textContent = text;
+    };
+
+    const filter = () => {
+        const q = keyword.trim().toLowerCase();
+        if (!q) return groups.map(group => ({ group, comps: group.components || [], hits: null }));
+        const out = [];
+        for (const group of groups) {
+            if (matches(group.label, q) || matches(group.detail, q)) {
+                out.push({ group, comps: group.components || [], hits: null });
+                continue;
+            }
+            const comps = [];
+            const hits = {};
+            for (const comp of group.components || []) {
+                if (matches(comp.label, q) || matches(comp.search, q)) {
+                    comps.push(comp);
+                    continue;
+                }
+                const source =
+                    (index && index[group.label] && index[group.label][comp.component]) || null;
+                if (!source) continue;
+                const ids = source
+                    .filter(it => matches(it.id + ' ' + it.label, q))
+                    .map(it => it.id);
+                if (ids.length) {
+                    comps.push(comp);
+                    hits[comp.key] = ids;
+                }
+            }
+            if (comps.length) out.push({ group, comps, hits });
+        }
+        return out;
+    };
+
+    const ensureItems = (comp) => {
+        if (loaded[comp.key] || loading[comp.key]) return;
+        loading[comp.key] = true;
+        if (!bridge) {
+            loading[comp.key] = false;
+            loaded[comp.key] = [];
+            return;
+        }
+        bridge.invoke('tree:' + comp.key);
+        setTimeout(() => {
+            if (!loading[comp.key]) return;
+            loading[comp.key] = false;
+            const row = list.querySelector('.plugin-row[data-key="' + comp.key + '"]');
+            const host = row ? row.nextElementSibling : null;
+            if (host && !host.hidden) host.textContent = '加载失败，收起后重试';
+        }, 4000);
+    };
+
+    const renderItems = (comp, host, hits) => {
+        host.textContent = '';
+        const items = loaded[comp.key];
+        if (!items) {
+            host.appendChild(el('div', 'plugin-loading', '正在加载…'));
+            return;
+        }
+        const shown = hits ? items.filter(it => hits.includes(it.id)) : items;
+        if (!shown.length) {
+            host.appendChild(
+                el('div', 'plugin-loading', hits ? '没有匹配的条目' : '该组件没有可单独配置的条目')
+            );
+            return;
+        }
+        for (const item of shown) {
+            const line = el('div', 'plugin-item');
+            line.dataset.key = item.key;
+            const name = el('span', 'plugin-item-name', item.label || '');
+            name.title = item.label || '';
+            name.setAttribute('data-fit', '');
+            line.appendChild(name);
+            const desc = el('span', 'plugin-item-desc', item.detail || '');
+            desc.title = item.detail || '';
+            desc.setAttribute('data-fit', '');
+            line.appendChild(desc);
+            const sw = makeSwitch({ key: item.key }, !!item.checked, '');
+            // 组件整类关着时打开细项 → 连带开启组件，否则「开了没反应」
+            sw.addEventListener('click', () => {
+                if (sw.getAttribute('aria-checked') !== 'true') return;
+                if (state.values[comp.key] !== false) return;
+                state.values[comp.key] = true;
+                const compSwitch = list.querySelector(
+                    '.plugin-row[data-key="' + comp.key + '"] .switch'
+                );
+                if (compSwitch) compSwitch.setAttribute('aria-checked', 'true');
+                updateSummary(filter().length);
+            });
+            line.appendChild(sw);
+            host.appendChild(line);
+        }
+        fitAll(host);
+    };
+
+    const makeGroup = (entry) => {
+        const group = entry.group;
+        const section = el('section', 'plugin-group');
+        section.dataset.key = group.key;
+
+        const head = el('div', 'plugin-head');
+        const headMain = el('div', 'plugin-head-main');
+        const name = el('span', 'plugin-name', group.label || '');
+        name.title = group.label || '';
+        name.setAttribute('data-fit', '');
+        headMain.appendChild(name);
+        if (group.badge) {
+            headMain.appendChild(
+                el('span', 'list-badge list-badge-' + (group.tone || 'off'), group.badge)
+            );
+        }
+        headMain.appendChild(
+            el('span', 'plugin-count', (group.components || []).length + ' 个组件')
+        );
+        head.appendChild(headMain);
+        if (group.detail) {
+            const desc = el('div', 'plugin-desc', group.detail);
+            desc.title = group.detail;
+            desc.setAttribute('data-fit', '');
+            head.appendChild(desc);
+        }
+        section.appendChild(head);
+
+        const rows = el('div', 'plugin-rows');
+        for (const comp of entry.comps) {
+            const hits = entry.hits && entry.hits[comp.key];
+            compByKey[comp.key] = comp;
+            if (hits) activeHits[comp.key] = hits;
+            else delete activeHits[comp.key];
+            const host = el('div', 'plugin-items');
+            const open = !!expanded[comp.key] || !!hits;
+            if (open) expanded[comp.key] = true;
+            host.hidden = !open;
+
+            const row = el('div', 'plugin-row' + (comp.items_supported ? ' has-items' : ''));
+            row.dataset.key = comp.key;
+            row.setAttribute('aria-expanded', open ? 'true' : 'false');
+            if (comp.items_supported) row.tabIndex = 0;
+            row.appendChild(
+                comp.items_supported ? el('span', 'plugin-chevron') : el('span', 'plugin-spacer')
+            );
+
+            const text = el('div', 'plugin-row-text');
+            const rowName = el('span', 'plugin-row-name', comp.label || '');
+            rowName.setAttribute('data-fit', '');
+            text.appendChild(rowName);
+            if (comp.meta) {
+                const meta = el('div', 'plugin-row-meta', comp.meta);
+                meta.setAttribute('data-fit', '');
+                text.appendChild(meta);
+            }
+            row.appendChild(text);
+
+            if (comp.note) {
+                const note = el('span', 'plugin-note', comp.note);
+                note.title = comp.note_tip || comp.note;
+                row.appendChild(note);
+            } else {
+                const sw = makeSwitch({ key: comp.key }, state.values[comp.key] !== false, '');
+                sw.addEventListener('click', () => updateSummary(filter().length));
+                row.appendChild(sw);
+            }
+
+            rows.appendChild(row);
+            rows.appendChild(host);
+
+            if (comp.items_supported) {
+                const toggle = () => {
+                    const next = row.getAttribute('aria-expanded') !== 'true';
+                    row.setAttribute('aria-expanded', next ? 'true' : 'false');
+                    expanded[comp.key] = next;
+                    host.hidden = !next;
+                    if (next) {
+                        ensureItems(comp);
+                        renderItems(comp, host, hits);
+                    }
+                    reportHeight();
+                };
+                row.addEventListener('click', (e) => {
+                    if (e.target.closest('.switch')) return;
+                    toggle();
+                });
+                row.addEventListener('keydown', (e) => {
+                    if (e.key !== 'Enter' && e.key !== ' ') return;
+                    e.preventDefault();
+                    toggle();
+                });
+                if (open) {
+                    ensureItems(comp);
+                    renderItems(comp, host, hits);
+                }
+            }
+        }
+        section.appendChild(rows);
+        return section;
+    };
+
+    const render = () => {
+        const visible = filter();
+        list.textContent = '';
+        for (const key of Object.keys(activeHits)) delete activeHits[key];
+        for (const entry of visible.slice(0, limit)) list.appendChild(makeGroup(entry));
+        fitAll(list);
+        empty.hidden = visible.length !== 0;
+        more.hidden = visible.length <= limit;
+        if (!more.hidden) {
+            more.textContent = '显示更多（还有 ' + (visible.length - limit) + ' 个插件）';
+        }
+        updateSummary(visible.length);
+        reportHeight();
+    };
+
+    more.addEventListener('click', () => {
+        limit += pageSize;
+        render();
+    });
+
+    input.addEventListener('input', () => {
+        clear.hidden = !input.value;
+        if (searchTimer) clearTimeout(searchTimer);
+        searchTimer = setTimeout(() => {
+            keyword = input.value;
+            limit = keyword.trim() ? searchPageSize : pageSize;
+            if (keyword.trim().length >= 2 && !index && !indexPending) {
+                indexPending = true;
+                if (bridge) {
+                    bridge.pluginIndex(row.key, function (raw) {
+                        try {
+                            index = JSON.parse(raw) || {};
+                        } catch (e) {
+                            index = {};
+                        }
+                        indexPending = false;
+                        render();
+                    });
+                } else {
+                    indexPending = false;
+                    index = {};
+                }
+            }
+            render();
+        }, 220);
+    });
+    input.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape' || !input.value) return;
+        e.preventDefault();
+        resetSearch();
+    });
+    const resetSearch = () => {
+        input.value = '';
+        clear.hidden = true;
+        keyword = '';
+        limit = pageSize;
+        render();
+    };
+    clear.addEventListener('click', () => {
+        resetSearch();
+        input.focus();
+    });
+
+    box.__refreshSummary = () => updateSummary(filter().length);
+
+    box.__setChildren = (compKey, items) => {
+        loaded[compKey] = items || [];
+        loading[compKey] = false;
+        const comp = compByKey[compKey];
+        const row = list.querySelector('.plugin-row[data-key="' + compKey + '"]');
+        const host = row ? row.nextElementSibling : null;
+        if (comp && host && host.classList.contains('plugin-items') && !host.hidden) {
+            renderItems(comp, host, activeHits[compKey] || null);
+            reportHeight();
+        }
+    };
+
+    render();
     return box;
 }
 
@@ -1349,17 +1828,9 @@ function makeRow(row) {
         return wrap;
     }
 
-    if (row.type === 'tree') {
+    if (row.type === 'plugins') {
         const wrap = el('div', 'row stacked plain');
-        if (row.title) {
-            const head = el('div', 'row-head');
-            const text = el('div', 'row-text');
-            text.appendChild(title);
-            head.appendChild(text);
-            wrap.appendChild(head);
-        }
-        if (row.desc) wrap.appendChild(el('div', 'row-desc', row.desc));
-        wrap.appendChild(makeTree(row));
+        wrap.appendChild(makePlugins(row));
         return wrap;
     }
 
@@ -1453,6 +1924,7 @@ function render() {
     rowSeq = 0;
     for (const section of state.sections) {
         const sec = el('section', 'section');
+        if ((section.rows || []).some(r => r.type === 'plugins')) sec.classList.add('section-hero');
         const body = el('div', 'section-body');
         for (const row of section.rows) body.appendChild(makeRow(row));
 
@@ -1478,6 +1950,7 @@ function render() {
         } else if (section.title) {
             sec.appendChild(el('h2', 'section-title', section.title));
         }
+        if (section.desc) sec.appendChild(el('div', 'section-desc', section.desc));
         sec.appendChild(body);
         root.appendChild(sec);
     }
@@ -1513,19 +1986,13 @@ if (window.qt && qt.webChannelTransport) window.connectSettings(qt.webChannelTra
 // 主题/字号变更：只改写变量，不重建文档（不闪、不重启管道）
 window.__applyTheme = function (css) {
     document.getElementById('theme').textContent = css;
+    fitAll(document.getElementById('root'));
     reportHeight();
 };
-// 行说明文字：播放中等瞬时状态
-// 树形列表：懒加载的子节点回填
-window.__setChildren = function (key, children) {
-    const node = document.querySelector('.tree-node[data-value="' + key + '"]');
-    if (!node) return;
-    const box = node.nextElementSibling;
-    if (!box || !box.classList.contains('tree-children')) return;
-    box.textContent = '';
-    box.appendChild(makeTreeNodes(children || [], 1));
-    box.dataset.loaded = '1';
-    reportHeight();
+// 插件组件列表：懒加载的细项回填
+window.__setPluginChildren = function (compKey, items) {
+    const box = document.querySelector('.plugins');
+    if (box && box.__setChildren) box.__setChildren(compKey, items || []);
 };
 // 状态文本：环境参数这类只读内容刷新
 window.__setStatus = function (key, text) {
@@ -1568,6 +2035,9 @@ window.__setValue = function (key, value) {
     if (!node) return;
     if (node.classList.contains('switch')) {
         node.setAttribute('aria-checked', value ? 'true' : 'false');
+        let parent = node.parentElement;
+        while (parent && !parent.classList.contains('plugins')) parent = parent.parentElement;
+        if (parent && parent.__refreshSummary) parent.__refreshSummary();
     } else if (node.classList.contains('dropdown')) {
         const btn = node.querySelector('.select');
         const target = Array.from(node.querySelectorAll('.menu li')).find(li => li.dataset.value === value);
@@ -1604,7 +2074,13 @@ window.__setValue = function (key, value) {
     }
     reportHeight();
 };
-new ResizeObserver(reportHeight).observe(document.body);
+// 宽度变化后重新做文本省略（Servo 无 text-overflow，需按新宽度重算）
+let refitTimer = null;
+new ResizeObserver(() => {
+    reportHeight();
+    if (refitTimer) clearTimeout(refitTimer);
+    refitTimer = setTimeout(() => fitAll(document.getElementById('root')), 120);
+}).observe(document.body);
 """
     + "</script>"
 )
@@ -1639,6 +2115,17 @@ def _document(schema: dict) -> str:
     )
 
 
+def _committed_height_for(content: int, cap: int, viewport: int) -> tuple[int, bool]:
+    """内容高度 → (提交高度, 是否改为区块内滚动)
+
+    超过 Servo 单帧纹理上限时必须把视图压回一屏，让网页自己滚；
+    否则 WebRender 创建超大表面会直接 panic。
+    """
+    if content > cap:
+        return max(320, int(viewport) - 4), True
+    return int(content), False
+
+
 class _WheelForwarder(QObject):
     """把 ServoView 上的滚轮/触摸板事件转给外层滚动区。
 
@@ -1654,9 +2141,11 @@ class _WheelForwarder(QObject):
         super().__init__(view)
         self._view = view
         self._page = page
+        # 超长页面改为区块内滚动时置 False：wheel 留给 Servo 自己滚文档
+        self.enabled = True
 
     def eventFilter(self, obj, event):  # noqa: N802 - Qt 回调
-        if event.type() != QEvent.Wheel:
+        if not self.enabled or event.type() != QEvent.Wheel:
             return False
         if self._page.menu_open:
             return False
@@ -1697,6 +2186,15 @@ class SettingsPageBridge(QObject):
     def invoke(self, action: str) -> None:
         self._page.run_action(action)
 
+    @pyqtSlot(str, result=str)
+    def pluginIndex(self, key: str) -> str:
+        """细项搜索索引：首次搜索时按需构建（全量枚举约 400ms，不能进首屏）"""
+        try:
+            return json.dumps(self._page.index_payload(key), ensure_ascii=False)
+        except Exception as e:  # noqa: BLE001 - 索引失败退化为只搜插件/组件名
+            logger.warning(f"[WebSettings] 搜索索引构建失败: {e}")
+            return "{}"
+
     @pyqtSlot(int)
     def reportHeight(self, height: int) -> None:
         self._page.commit_height(height)
@@ -1728,6 +2226,7 @@ class SettingsWebPage(QWidget):
         values_provider: Callable[[], dict[str, Any]],
         writers: dict[str, Callable[[str], None]],
         actions: dict[str, Callable[[], None]] | None = None,
+        index_providers: dict[str, Callable[[], Any]] | None = None,
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
@@ -1735,7 +2234,12 @@ class SettingsWebPage(QWidget):
         self._values_provider = values_provider
         self._writers = writers
         self._actions = actions or {}
+        self._index_providers = index_providers or {}
         self._committed_height = 0
+        self._content_height = 0
+        self._inner_scroll = False
+        self._applying_height = False
+        self._hooked_viewport = None
         self.menu_open = False
         self._loading = False
         self._pending_load = False
@@ -1871,10 +2375,15 @@ class SettingsWebPage(QWidget):
             f"window.__setValue && window.__setValue({json.dumps(key)}, {json.dumps(value)})"
         )
 
+    def index_payload(self, key: str) -> Any:
+        """按行键构建搜索索引（懒调用，结果由 JS 侧缓存）"""
+        provider = self._index_providers.get(key)
+        return provider() if provider is not None else {}
+
     def set_children(self, key: str, children: list) -> None:
-        """回填树节点的懒加载子项"""
+        """回填插件组件列表的懒加载细项"""
         self._view.runJavaScript(
-            "window.__setChildren && window.__setChildren("
+            "window.__setPluginChildren && window.__setPluginChildren("
             f"{json.dumps(key)}, {json.dumps(children, ensure_ascii=False)})"
         )
 
@@ -1911,8 +2420,93 @@ class SettingsWebPage(QWidget):
         )
 
     def commit_height(self, height: int) -> None:
-        height = max(0, int(height))
-        if height == self._committed_height:
+        """内容高度回报：不超 Servo 单帧纹理上限，超出则改为区块内滚动
+
+        外观页这类超长页面（主题墙）实测可达 17019px，超过 WebRender
+        16384px 的物理纹理上限会直接把宿主 panic 成错误页。
+        """
+        content = max(0, int(height))
+        if content == self._content_height:
             return
-        self._committed_height = height
-        self.setFixedHeight(height)
+        self._content_height = content
+        self._apply_height()
+
+    def _outer_area(self) -> QAbstractScrollArea | None:
+        widget = self.parentWidget()
+        while widget is not None:
+            if isinstance(widget, QAbstractScrollArea):
+                return widget
+            widget = widget.parentWidget()
+        return None
+
+    def _height_cap(self) -> int:
+        """当前宽度/缩放下的逻辑高度上限（物理纹理 + 单帧面积）"""
+        try:
+            from app.widgets.card_viewers import CodeWebViewer
+
+            try:
+                dpr = float(self.devicePixelRatioF()) or 1.0
+            except Exception:  # noqa: BLE001
+                dpr = 1.0
+            return CodeWebViewer.surface_height_limit(max(1, self.width()), dpr)
+        except Exception:  # noqa: BLE001 - 取不到上限时给个保守值
+            return 12000
+
+    def _apply_height(self) -> None:
+        if self._content_height <= 0 or self._applying_height:
+            return
+        cap = self._height_cap()
+        inner = self._content_height > cap
+        viewport = 0
+        if inner:
+            area = self._outer_area()
+            if area is not None:
+                # 扣掉网页区块在页内的顶部偏移（页标题/边距）：让区块正好填满
+                # 剩余视口，外层不必再为它多出一段滚动条
+                container = area.widget()
+                top = self.mapTo(container, QPoint(0, 0)).y() if container is not None else 0
+                viewport = max(320, area.viewport().height() - max(0, top))
+            else:
+                viewport = 640
+        target, inner = _committed_height_for(self._content_height, cap, viewport)
+        self._inner_scroll = inner
+        self._wheel_forwarder.enabled = not inner
+        if target == self._committed_height:
+            return
+        self._applying_height = True
+        try:
+            self._committed_height = target
+            self.setFixedHeight(target)
+        finally:
+            self._applying_height = False
+
+    def _hook_viewport(self) -> None:
+        """盯住外层滚动区视口高度：内滚模式下区块要跟着视口变高"""
+        area = self._outer_area()
+        if area is None:
+            return
+        viewport = area.viewport()
+        if viewport is self._hooked_viewport:
+            self._apply_height()
+            return
+        if self._hooked_viewport is not None:
+            try:
+                self._hooked_viewport.removeEventFilter(self)
+            except Exception:  # noqa: BLE001
+                pass
+        self._hooked_viewport = viewport
+        viewport.installEventFilter(self)
+        self._apply_height()
+
+    def showEvent(self, event):  # noqa: N802 - Qt 回调
+        super().showEvent(event)
+        self._hook_viewport()
+
+    def resizeEvent(self, event):  # noqa: N802 - Qt 回调
+        super().resizeEvent(event)
+        self._apply_height()
+
+    def eventFilter(self, obj, event):  # noqa: N802 - Qt 回调
+        if obj is self._hooked_viewport and event.type() == QEvent.Resize:
+            self._apply_height()
+        return super().eventFilter(obj, event)

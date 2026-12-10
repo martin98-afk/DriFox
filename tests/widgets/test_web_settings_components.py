@@ -1,0 +1,202 @@
+# -*- coding: utf-8 -*-
+"""工具/智能体/上下文页（Servo 版）的 schema 与回写逻辑回归。
+
+这些页 2026-12-10 首次改网页时把 PluginManager 取错（
+PluginHostService.plugin_manager() 不存在），列表恒为空；本套用例锁住：
+1. 插件清单能读到、按系统/用户分组；
+2. 组件行 meta 与 Qt 版同口径，零工具插件只标注不给开关；
+3. 细项搜索索引只包含本页负责的组件；
+4. 写开关失败时把界面状态拉回去；
+5. _plugin_manager 指向 PluginManager 单例。
+"""
+
+import os
+from unittest.mock import MagicMock
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from app.widgets.cards.settings import llm_settings_card as mod  # noqa: E402
+from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard  # noqa: E402
+from app.widgets.cards.settings.web_settings_page import _committed_height_for  # noqa: E402
+
+
+class TestWebHeightCap:
+    """超长网页（外观主题墙实测 17019px）不得撑爆 Servo 表面。"""
+
+    def test_normal_page_keeps_content_height(self):
+        assert _committed_height_for(1475, 9288, 700) == (1475, False)
+
+    def test_tall_page_falls_back_to_inner_scroll(self):
+        assert _committed_height_for(17019, 16000, 700) == (696, True)
+
+    def test_inner_scroll_floors_at_320(self):
+        assert _committed_height_for(20000, 16000, 120) == (320, True)
+
+
+class _Plugin:
+    def __init__(self, name, is_system, description, components):
+        self.name = name
+        self.is_system = is_system
+        self.description = description
+        self.components = components
+
+
+def _stub_card(plugins, enabled=None, items_enabled=None):
+    card = LLMSettingsCard.__new__(LLMSettingsCard)
+    card.__dict__["_components_sig"] = {}
+    pm = MagicMock()
+    pm.get_enabled_plugins.return_value = plugins
+    pm.is_component_enabled.side_effect = lambda p, c: (enabled or {}).get(f"{p}:{c}", True)
+    pm.is_item_enabled.side_effect = lambda p, c, i: (items_enabled or {}).get(
+        f"{p}:{c}:{i}", True
+    )
+    pm.disabled_keys.return_value = frozenset()
+    pm.disabled_items.return_value = []
+    return card, pm
+
+
+@pytest.fixture
+def fake_pm(monkeypatch):
+    holder = {}
+
+    def _install(pm):
+        holder["pm"] = pm
+        monkeypatch.setattr(
+            "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+            staticmethod(lambda: pm),
+        )
+        return pm
+
+    return _install
+
+
+def test_plugin_manager_points_to_singleton(monkeypatch):
+    sentinel = object()
+    monkeypatch.setattr(
+        "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+        staticmethod(lambda: sentinel),
+    )
+    assert LLMSettingsCard._plugin_manager() is sentinel
+
+
+def test_schema_groups_plugins_and_component_meta(fake_pm, monkeypatch):
+    plugins = [
+        _Plugin("sys-tools", True, "系统工具插件", {"tools": True}),
+        _Plugin("user-tools", False, "用户工具插件", {"tools": True}),
+    ]
+    card, pm = _stub_card(plugins)
+    fake_pm(pm)
+    monkeypatch.setattr(
+        mod,
+        "estimate_component_tokens",
+        lambda p, c: (1234, 5, 4) if p == "sys-tools" else (0, 0, 0),
+    )
+    monkeypatch.setattr(mod, "supports_items", lambda c: True)
+
+    schema = card._components_schema("tools", ("tools",), "工具启用", "按插件控制其工具的启停")
+    row = schema["sections"][0]["rows"][0]
+    assert row["type"] == "plugins"
+    assert row["search_placeholder"] == "搜索插件名 / 工具名"
+    groups = {item["label"]: item for item in row["items"]}
+    assert groups["sys-tools"]["badge"] == "系统"
+    assert groups["user-tools"]["badge"] == "用户"
+
+    sys_comp = groups["sys-tools"]["components"][0]
+    assert sys_comp["key"] == "comp:sys-tools:tools"
+    assert sys_comp["meta"] == "已注册 5 项 · 默认主对话 4 项 · ≈1,234 tokens"
+    assert sys_comp["tokens"] == 1234
+    assert sys_comp["items_supported"] is True
+    # 零工具插件（启用中）只标注、不给开关
+    user_comp = groups["user-tools"]["components"][0]
+    assert user_comp["note"]
+    assert user_comp["meta"] == ""
+
+
+def test_zero_tool_component_keeps_switch_when_disabled(fake_pm, monkeypatch):
+    plugins = [_Plugin("zero-tools", True, "", {"tools": True})]
+    card, pm = _stub_card(plugins, enabled={"zero-tools:tools": False})
+    fake_pm(pm)
+    monkeypatch.setattr(mod, "estimate_component_tokens", lambda p, c: (0, 0, 0))
+    monkeypatch.setattr(mod, "supports_items", lambda c: True)
+
+    schema = card._components_schema("tools", ("tools",), "工具启用", "")
+    comp = schema["sections"][0]["rows"][0]["items"][0]["components"][0]
+    assert comp["note"] == ""
+
+
+def test_component_search_index_only_managed_components(fake_pm, monkeypatch):
+    plugins = [_Plugin("p1", True, "", {"tools": True, "hooks": True})]
+    card, pm = _stub_card(plugins)
+    fake_pm(pm)
+
+    from app.plugins.component_items import ComponentItem
+
+    index = {
+        "p1": {
+            "tools": [ComponentItem(id="tool_a", label="工具 A", description="d")],
+            "hooks": [ComponentItem(id="hook_a", label="钩子 A")],
+            "agents": [ComponentItem(id="agent_a", label="智能体 A")],
+        }
+    }
+    monkeypatch.setattr("app.plugins.component_items.build_item_index", lambda: index)
+
+    payload = card._component_search_index(("tools",))
+    assert payload == {"p1": {"tools": [{"id": "tool_a", "label": "工具 A", "desc": "d"}]}}
+
+
+def test_write_failure_rolls_switch_back(fake_pm, monkeypatch):
+    plugins = [_Plugin("p1", True, "", {"tools": True})]
+    card, pm = _stub_card(plugins, enabled={"p1:tools": False})
+    pm.set_component_enabled.side_effect = RuntimeError("write failed")
+    fake_pm(pm)
+    section = MagicMock()
+    card.__dict__["toolsWebSection"] = section
+
+    card._write_component_value("tools", ("tools",), "comp:p1:tools", "true")
+    section.push_value.assert_called_once_with("comp:p1:tools", False)
+
+
+def test_refresh_page_skips_reload_when_signature_unchanged(fake_pm, monkeypatch):
+    plugins = [_Plugin("p1", True, "", {"tools": True})]
+    card, pm = _stub_card(plugins)
+    fake_pm(pm)
+    section = MagicMock()
+    card.__dict__["toolsWebSection"] = section
+    card.__dict__["_components_sig"] = {"tools": ("same",)}
+    monkeypatch.setattr(card, "_components_schema", lambda *a: {"sections": []})
+
+    monkeypatch.setattr(card, "_components_signature", lambda tab: ("same",))
+    card._refresh_components_page("tools")
+    section.set_schema.assert_not_called()
+
+    monkeypatch.setattr(card, "_components_signature", lambda tab: ("changed",))
+    card._refresh_components_page("tools")
+    section.set_schema.assert_called_once()
+
+    section.set_schema.reset_mock()
+    monkeypatch.setattr(card, "_components_signature", lambda tab: ("changed",))
+    card._refresh_components_page("tools", force=True)
+    section.set_schema.assert_called_once()
+
+
+def test_item_toggle_enables_component_first(fake_pm):
+    plugins = [_Plugin("p1", True, "", {"tools": True})]
+    card, pm = _stub_card(
+        plugins,
+        enabled={"p1:tools": False},
+        items_enabled={"p1:tools:tool_a": False},
+    )
+    fake_pm(pm)
+    section = MagicMock()
+    card.__dict__["toolsWebSection"] = section
+    monkeypatch = pytest.MonkeyPatch()
+    try:
+        monkeypatch.setattr(card, "_defer_plugin_hot_reload", lambda key, value: None)
+        card._write_component_value("tools", ("tools",), "item:p1:tools:tool_a", "true")
+    finally:
+        monkeypatch.undo()
+    pm.set_component_enabled.assert_any_call("p1", "tools", True)
+    pm.set_item_enabled.assert_called_once_with("p1", "tools", "tool_a", True)
+    section.push_value.assert_called_once_with("comp:p1:tools", True)

@@ -1574,6 +1574,47 @@ def _hydrate_inline_panels(assistant_card, batch: list) -> None:
     registry.hydrate_inline_panels(assistant_card, batch, main_widget=host)
 
 
+def _infer_history_phases(batch: list) -> dict:
+    """为缺 ``_output_phase`` 的旧会话消息按轮内位置还原阶段。
+
+    只用于展示，不写回消息。v0.8.0 之前落库的会话没有阶段字段，若一律按
+    ``unknown`` 处理，聚焦总结会把过程说明与最终答复一起展开（历史会话
+    「过滤不出最终消息」）。仅当整批 assistant 都缺阶段时推断；同批已有
+    阶段说明是新会话，缺阶段的个别消息保持 ``unknown``（不猜测）。规则
+    （正常一轮只有一条最终答复）：
+    - 带 ``tool_calls`` 的 assistant 是过程说明；
+    - 尾部连续、彼此之间没有工具结果的无 ``tool_calls`` assistant 段：
+      第一条是最终答复，其余是 Stop hook 续轮正文；
+    - 其余无 ``tool_calls`` 的 assistant（后面还有工具调用）是过程说明。
+    """
+    assistant_idx = [i for i, m in enumerate(batch) if m.get("role") == "assistant"]
+    # 同批已有阶段 = 新会话，缺阶段的是新旧版本夹缝里的消息，保持 unknown
+    # （不猜测）；只有整批都缺阶段才按位置还原，避免改写已定型的数据。
+    if not assistant_idx or any(batch[i].get("_output_phase") for i in assistant_idx):
+        return {}
+    tail = []
+    for i in reversed(assistant_idx):
+        if batch[i].get("tool_calls"):
+            break
+        if tail and any(m.get("role") == "tool" for m in batch[i + 1:tail[-1]]):
+            break
+        tail.append(i)
+    tail.reverse()
+    tail_set = set(tail)
+    phases = {}
+    for i in assistant_idx:
+        msg = batch[i]
+        if msg.get("_output_phase"):
+            phases[i] = msg["_output_phase"]
+        elif msg.get("tool_calls"):
+            phases[i] = "process"
+        elif i in tail_set:
+            phases[i] = "final" if i == tail[0] else "stop_continuation"
+        else:
+            phases[i] = "process"
+    return phases
+
+
 def render_batch_to_assistant_card(assistant_card, batch: list, immediate_render: bool = True) -> None:
     """
     将消息批次渲染到 assistant 卡片
@@ -1585,7 +1626,8 @@ def render_batch_to_assistant_card(assistant_card, batch: list, immediate_render
             全量重渲；交互路径保持默认 True。
     """
     phase_aware = getattr(getattr(assistant_card, "_output_mode", None), "uses_phases", False)
-    for msg in batch:
+    phases = _infer_history_phases(batch) if phase_aware else {}
+    for index, msg in enumerate(batch):
         if msg.get("role") == "assistant":
             # 跳过 hook 消息（内部通知不显示到 UI，仅用于 LLM 上下文）
             if _is_hook_message_ui(msg):
@@ -1603,15 +1645,15 @@ def render_batch_to_assistant_card(assistant_card, batch: list, immediate_render
                 assistant_card.append_reasoning(
                     reasoning_content, defer_render=True, force_new_block=True
                 )
+            phase = phases.get(index) or msg.get("_output_phase")
             if isinstance(content, list):
                 # 历史消息可直接存储结构化块，保留自定义类型供插件渲染。
-                phase = msg.get("_output_phase")
-                if phase_aware and phase:
+                if phase:
                     content = [dict(b, _output_phase=phase) if isinstance(b, dict) and b.get("type") == "text" else b
                                for b in content]
                 assistant_card.append_history_blocks(content)
-            elif phase_aware and content and msg.get("_output_phase"):
-                assistant_card.append_text(content, immediate_render=immediate_render, output_phase=msg["_output_phase"])
+            elif content and phase:
+                assistant_card.append_text(content, immediate_render=immediate_render, output_phase=phase)
             elif content:
                 assistant_card.append_text(content, immediate_render=immediate_render)
         elif msg.get("role") == "tool":
