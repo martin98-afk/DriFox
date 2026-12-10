@@ -146,6 +146,7 @@ from app.widgets.card_render_core import (
     _accent_rgba,
     _chart_ids_in,
     _compute_stream_stable_len,
+    _contains_render_fence,
     _defer_emit,
     _dispatch_render_done,
     _dispatch_final_render_done,
@@ -5850,7 +5851,31 @@ class CodeWebViewer(ServoView):
                         }}
                         window._suppressScrollEvent = true;
                         try {{
-                            container.innerHTML = newHtml;
+                            // 骨架相位保全：常驻骨架节点不参与重建 —— 元素一旦脱离文档，
+                            // CSS 动画会被取消并从 0 重播（每轮全量渲染都重置一次，观感
+                            // 就是「播一段被重置」）。这里改为「清空其余子节点 + 新内容
+                            // 插到骨架之前」，骨架全程留在文档中。
+                            var _skelKeep = window._takeSkeleton(container);
+                            if (_skelKeep) {{
+                                // 本轮新内容是否仍需要骨架（未闭合围栏才会渲染骨架）
+                                var _needSkel = newHtml.indexOf('chart-skeleton') >= 0;
+                                var _n = container.firstChild;
+                                while (_n) {{
+                                    var _nx = _n.nextSibling;
+                                    if (_n !== _skelKeep) container.removeChild(_n);
+                                    _n = _nx;
+                                }}
+                                _skelKeep.insertAdjacentHTML('beforebegin', newHtml);
+                                // 新 html 自带的骨架丢弃（保留常驻节点，动画连续）
+                                var _skAll = container.querySelectorAll('.chart-skeleton');
+                                for (var _si = 0; _si < _skAll.length; _si++) {{
+                                    if (_skAll[_si] !== _skelKeep) _skAll[_si].remove();
+                                }}
+                                // 围栏已闭合（真图 / 降级代码块）：常驻骨架退场
+                                if (!_needSkel && _skelKeep.parentNode) _skelKeep.remove();
+                            }} else {{
+                                container.innerHTML = newHtml;
+                            }}
                         }} catch(e) {{
                             // 🆕 方案 C（#33）：innerHTML 替换异常时**不再 throw**——
                             // 原实现 re-throw 会导致调用方 JS 中断（后续渲染逻辑不执行），
@@ -6027,23 +6052,46 @@ class CodeWebViewer(ServoView):
                 // CSS 动画每 150~500ms 重启一次，用户看到"骨架抖动"而非平滑的生成反馈。
                 // 对策：移除增量节点前先把已有骨架摘出，重建后再挂回末尾——流式期间
                 // 始终是同一个 DOM 节点，动画相位连续。
+                // 取 container **直属**的常驻骨架（不移动节点）。元素一旦被
+                // removeChild/appendChild 移出文档，CSS 动画会被取消并从 0 重播——
+                // 旧实现每轮「摘出→挂回」正是「骨架播一段被重置」的根因。
+                // 首轮骨架随 tailDiv 渲染，由 _reattachSkeleton 提升到直属位置，
+                // 之后各轮原位不动 → 动画相位连续。
                 window._takeSkeleton = function (container) {{
-                    var sk = container.querySelector('.chart-skeleton');
-                    if (!sk) return null;
-                    if (sk.parentNode) sk.parentNode.removeChild(sk);
-                    return sk;
+                    var kids = container.children;
+                    for (var i = 0; i < kids.length; i++) {{
+                        var el = kids[i];
+                        if (el.classList && el.classList.contains('chart-skeleton')) return el;
+                    }}
+                    return null;
                 }};
                 // 本轮 HTML 是否已产出真图（fence 闭合）→ 骨架该退场了
+                // ```widget 也走异步装配（base64 → 沙箱 iframe），骨架同样必须退场：
+                // 只认 echarts/mermaid 时 widget 容器被判成「还没图」，骨架被
+                // _reattachSkeleton 挂回末尾常驻，表现为「图表生成中…」永不消失。
                 window._hasRealChartIn = function (html) {{
-                    return !!html && (html.indexOf('echarts-container') >= 0 || html.indexOf('mermaid-block') >= 0);
+                    return !!html && (html.indexOf('echarts-container') >= 0 || html.indexOf('mermaid-block') >= 0 || html.indexOf('drifox-widget') >= 0 || html.indexOf('html-widget') >= 0);
                 }};
-                // 复用骨架：清掉新渲染出的同款骨架（避免双骨架），把旧节点挂到末尾
+                // 骨架落位：常驻节点原位不动（动画连续）；首轮从 tailDiv 提升一次；
+                // 真图已出则退场。新内容一律插在骨架**之前**（见 updateContentAppend /
+                // updateTailHtml），所以骨架始终是正文末尾那一个。
                 window._reattachSkeleton = function (container, sk, newHtml, tailHtml, tailDiv) {{
-                    if (!sk) return;
-                    if (window._hasRealChartIn(newHtml) || window._hasRealChartIn(tailHtml)) return;  // 图表已闭合，骨架自然丢弃
                     var _inner = (tailDiv || container).querySelector('.chart-skeleton');
-                    if (_inner && _inner.parentNode) _inner.parentNode.removeChild(_inner);
-                    container.appendChild(sk);
+                    if (window._hasRealChartIn(newHtml) || window._hasRealChartIn(tailHtml)) {{
+                        // 图表已闭合：常驻骨架与本轮新渲染的骨架都退场
+                        if (sk && sk.parentNode) sk.parentNode.removeChild(sk);
+                        if (_inner && _inner !== sk && _inner.parentNode) _inner.parentNode.removeChild(_inner);
+                        return;
+                    }}
+                    if (sk) {{
+                        // 已有常驻骨架：丢弃本轮新渲染的骨架，常驻节点不动
+                        if (_inner && _inner !== sk && _inner.parentNode) _inner.parentNode.removeChild(_inner);
+                        return;
+                    }}
+                    if (!_inner) return;
+                    // 首轮：骨架随 tailDiv 渲染，提升到 container 直属位置（仅此一次移动）
+                    if (_inner.parentNode) _inner.parentNode.removeChild(_inner);
+                    container.appendChild(_inner);
                 }};
 
                 function updateContentAppend(newHtml, tailHtml) {{
@@ -6058,15 +6106,19 @@ class CodeWebViewer(ServoView):
                     // 打字机：增量节点即将被移除并以格式化 HTML 重建（含未揭示文本），
                     // 丢弃揭示缓冲防重复追加。
                     if (typeof window._twReset === 'function') window._twReset();
-                    // 骨架复用：必须在移除增量节点之前摘出（否则随 tail 一起被删）
+                    // 常驻骨架（不移动）：新内容一律插在它**之前**，骨架始终是正文末尾那一个
                     var _skel = window._takeSkeleton(container);
-                    // [T28] 差量基线：_from = 旧增量节点仍在场时的顶层节点数；
-                    // 本轮新内容（新段 + tailDiv）只会落在 children[_from..] 区间
+                    // [T28] 差量基线：_from = 本轮新内容（新段 + tailDiv）的起始下标
                     var _from = container.children.length;
+                    if (_skel) {{
+                        var _si = Array.prototype.indexOf.call(container.children, _skel);
+                        if (_si >= 0) _from = _si;
+                    }}
                     // 段落分隔已由本次渲染的 HTML 表达，清掉挂起分段标记
                     container.removeAttribute('data-pending-break');
                     // 追加格式化 HTML（含 table 包裹等后续处理）
-                    container.insertAdjacentHTML('beforeend', newHtml);
+                    if (_skel) _skel.insertAdjacentHTML('beforebegin', newHtml);
+                    else container.insertAdjacentHTML('beforeend', newHtml);
                     // 🐛 修复（正文尾部丢失）：未闭合尾部重建为增量渲染节点。
                     // ⚠️ 用 <div> 而非 <p> 包裹：tailHtml 是 md.convert 产物
                     // （含 <p>/<h1>/<ul>/<pre> 等块级元素），<p> 内嵌块级会触发
@@ -6079,7 +6131,8 @@ class CodeWebViewer(ServoView):
                         // 改为新建纯文本增量节点。
                         tailDiv.setAttribute('data-rendered', 'true');
                         tailDiv.innerHTML = tailHtml;
-                        container.appendChild(tailDiv);
+                        if (_skel) container.insertBefore(tailDiv, _skel);
+                        else container.appendChild(tailDiv);
                     }}
                     // [T28] 在删除旧增量节点**之前**取 roots：旧增量都在 _from 之前
                     // 不在区间内，roots = 本轮新增的顶层节点（新段 + tailDiv），
@@ -7069,7 +7122,7 @@ class CodeWebViewer(ServoView):
                         && window._twGate(function () {{ updateTailHtml(html); }})) return;
                     // 打字机：尾部将被整体行内重渲染（含未揭示文本），丢弃揭示缓冲。
                     if (typeof window._twReset === 'function') window._twReset();
-                    // 骨架复用：必须在移除增量节点之前摘出（否则随 tail 一起被删）
+                    // 常驻骨架（不移动）：新内容插在它之前
                     var _skel = window._takeSkeleton(container);
                     // 段落分隔已由本次尾部 HTML 表达，清掉挂起分段标记
                     container.removeAttribute('data-pending-break');
@@ -7079,7 +7132,8 @@ class CodeWebViewer(ServoView):
                     tailDiv.setAttribute('data-incremental', 'true');
                     tailDiv.setAttribute('data-rendered', 'true');
                     tailDiv.innerHTML = html;
-                    container.appendChild(tailDiv);
+                    if (_skel) container.insertBefore(tailDiv, _skel);
+                    else container.appendChild(tailDiv);
                     // [T28] 本路径新增内容恰为 tailDiv 一个顶层节点
                     var roots = [tailDiv];
                     // 🐛 修复（阅读位置被钳制）：同 updateContentAppend，先加后删。
@@ -10976,6 +11030,12 @@ class CodeWebViewer(ServoView):
                 or _has_unclosed_registered_tag(latest)
                 or _has_unclosed_think(latest)
                 or _has_unclosed_chart_fence(latest)
+                # 快照停在渲染型围栏内 / extra 自带围栏开栏行：围栏源码不得以纯
+                # 文本回补。_has_unclosed_chart_fence(latest) 在围栏已闭合时为
+                # False，单靠它会把「快照切在围栏中间」的剩余源码放行到正文
+                # （骨架下方持续冒出代码）。
+                or _has_unclosed_chart_fence(snapshot)
+                or _contains_render_fence(extra)
             ):
                 return
             self._append_text_incremental(extra)

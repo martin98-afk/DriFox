@@ -2176,6 +2176,18 @@ def _has_unclosed_chart_fence(text: str) -> bool:
             chart = False
     return inside and chart
 
+def _contains_render_fence(text: str) -> bool:
+    """文本里是否出现渲染型 fence 开栏行（```echarts / ```widget …）。
+
+    用途：流式「全量渲染落地后回补新增文本」的守卫（见
+    CodeWebViewer._push_unrendered_tail_text）——快照停在围栏之前时，extra
+    可能整段是围栏源码，以纯文本回补会把源码裸露到正文。闭合行不带 lang，
+    不会被 _CHART_FENCE_OPEN_RE 命中。
+    """
+    if not text or ("```" not in text and "~~~" not in text):
+        return False
+    return any(_is_render_fence_lang(m.group(2)) for m in _CHART_FENCE_OPEN_RE.finditer(text))
+
 
 def _first_unclosed_chart_fence_pos(md: str) -> int:
     """第一个未闭合渲染型 fence 的开标记起始偏移（无 → -1）。
@@ -5034,7 +5046,10 @@ _STREAM_APPEND_HELPERS_JS = f"""
                     // [B1] 标记为增量纯文本节点：差量渲染追加格式化 HTML 时会先移除
                     _p.setAttribute('data-incremental', 'true');
                     _p.textContent = txt;
-                    c.appendChild(_p);
+                    // 常驻图表骨架固定在正文末尾：新段落插在它之前，否则骨架被挤到中间
+                    var _sk = c.lastElementChild;
+                    if (_sk && _sk.classList && _sk.classList.contains('chart-skeleton')) c.insertBefore(_p, _sk);
+                    else c.appendChild(_p);
                     return _p;
                 }}
                 // ── 智能段落处理 ──
@@ -5050,6 +5065,9 @@ _STREAM_APPEND_HELPERS_JS = f"""
                 // 兜底分支 → 源文同段文字被拆成独立行先蹦在最底部，下一轮渲染才
                 // 合并回正文（用户感知"文字先换行出现在最下面，再跳回正确位置"）。
                 if (last && last.id === 'char-count') last = last.previousElementSibling;
+                // 常驻图表骨架固定在正文末尾（动画相位连续），文本必须接在它之前的
+                // 正文块上，否则会钻进骨架内部
+                if (last && last.classList && last.classList.contains('chart-skeleton')) last = last.previousElementSibling;
                 if (newlines >= 2) {{
                     // 段落分隔：去掉前导换行，创建独立 <p>
                     var clean = text.replace(/^[\\n\\r]+/, '');
