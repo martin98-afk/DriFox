@@ -1154,6 +1154,7 @@ class CustomTitleBar(TitleBarBase):
     tab_close_clicked = pyqtSignal(str)
     sidebar_toggle_requested = pyqtSignal()
     workbench_toggle_requested = pyqtSignal()  # 右侧工作台浮层开关（按钮在最小化左侧）
+    workbench_fullscreen_toggle_requested = pyqtSignal()  # 工作台撑满/退出撑满（撑满按钮在工作台开关左侧）
     sidebar_hover_changed = pyqtSignal(bool)  # 左按钮：True=进入 False=离开
     workbench_hover_changed = pyqtSignal(bool)  # 右按钮：True=进入 False=离开
 
@@ -1220,6 +1221,24 @@ class CustomTitleBar(TitleBarBase):
         self._workbench_btn.setAttribute(Qt.WA_Hover, True)
         self._workbench_btn.setMouseTracking(True)
         self._workbench_btn.installEventFilter(self)
+
+        # ── 右区：工作台「撑满/退出撑满」按钮（位于工作台开关左侧）──
+        # 仅工作台展开时出现：一键把工作台撑到占满对话区（左栏宽度不动），
+        # 撑满后按钮切成「图标 + 退出全屏」文字态（见 set_workbench_fullscreen）。
+        self._wb_full_btn = QPushButton(self)
+        self._wb_full_btn.setIcon(get_icon("撑满"))
+        self._wb_full_btn.setFixedSize(30, 28)
+        self._wb_full_btn.setIconSize(QSize(17, 17))
+        self._wb_full_btn.setCursor(Qt.PointingHandCursor)
+        self._wb_full_btn.setToolTip("撑满对话区")
+        self._wb_full_btn.setAccessibleName("撑满对话区")
+        self._wb_full_btn.clicked.connect(self.workbench_fullscreen_toggle_requested.emit)
+        self._wb_full_btn.setFocusPolicy(Qt.NoFocus)
+        self._wb_full_btn.setAttribute(Qt.WA_Hover, True)
+        self._wb_full_btn.setMouseTracking(True)
+        self._wb_full_btn.hide()
+        self._wb_fullscreen = False
+
         self.setMouseTracking(True)
         self._sidebar_hovered = False
         self._workbench_hovered = False
@@ -1320,6 +1339,7 @@ class CustomTitleBar(TitleBarBase):
             controls_layout.setSpacing(0)
             layout.addWidget(self.window_controls, 0, Qt.AlignBottom)
         if not (self._is_mac and self.sidebar_pages):
+            controls_layout.addWidget(self._wb_full_btn, 0, Qt.AlignVCenter)
             controls_layout.addWidget(self._workbench_btn, 0, Qt.AlignVCenter)
         elif hasattr(self, "window_controls"):
             self.window_controls.hide()
@@ -1382,6 +1402,40 @@ class CustomTitleBar(TitleBarBase):
         action = "收起当前会话的工作台" if expanded else "展开当前会话的工作台"
         self._workbench_btn.setAccessibleName(action)
         self._workbench_btn.setToolTip(action if expanded else f"{action}（悬停可预览）")
+        # 撑满按钮只在工作台展开时有意义；收起态隐藏（撑满态随收起一起复位）
+        full_btn = getattr(self, "_wb_full_btn", None)
+        if full_btn is not None:
+            full_btn.setVisible(bool(expanded) and not self._minimal)
+
+    def set_workbench_fullscreen(self, full: bool) -> None:
+        """切换撑满按钮形态：图标态（撑满）↔ 图标+文字态（退出全屏）"""
+        full = bool(full)
+        if full == getattr(self, "_wb_fullscreen", False):
+            return
+        self._wb_fullscreen = full
+        btn = getattr(self, "_wb_full_btn", None)
+        if btn is None:
+            return
+        if full:
+            btn.setText("退出全屏")
+            btn.setIcon(get_icon("退出撑满"))
+            btn.setToolTip("退出全屏，恢复对话区")
+            btn.setAccessibleName("退出全屏")
+            # 图标 17 + 间距 6 + 文字 + 左右留白 20：按钮宽度随文案自适应
+            text_w = btn.fontMetrics().horizontalAdvance("退出全屏")
+            btn.setFixedSize(17 + 6 + text_w + 20, 28)
+        else:
+            btn.setText("")
+            btn.setIcon(get_icon("撑满"))
+            btn.setToolTip("撑满对话区")
+            btn.setAccessibleName("撑满对话区")
+            btn.setFixedSize(30, 28)
+        # mac 上按钮浮在主窗口右上角（不在布局里），宽度变了必须重算位置
+        if self._is_mac:
+            try:
+                self.window()._sync_window_controls_geometry()
+            except Exception:
+                pass
 
     def _emit_workbench_hover(self, on: bool) -> None:
         """工作台开关按钮 hover 状态变化：True=进入 False=离开"""
@@ -2229,6 +2283,10 @@ class CustomTitleBar(TitleBarBase):
             else icon_button_style
         )
         self._workbench_btn.setStyleSheet(icon_button_style)
+        self._wb_full_btn.setStyleSheet(
+            icon_button_style
+            + f"QPushButton {{ color: {Colors.TEXT_PRIMARY}; font-size: 12px; }}"
+        )
         self._apply_brand_style()
         if self.sidebar_pages:
             self._page_menu_btn.setStyleSheet(icon_button_style)

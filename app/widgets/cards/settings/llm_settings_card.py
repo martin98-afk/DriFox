@@ -7,7 +7,19 @@
 import sys
 
 from loguru import logger
-from PyQt5.QtCore import QEvent, QObject, QPointF, QPropertyAnimation, QRectF, QPoint, QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import (
+    QEvent,
+    QObject,
+    QPoint,
+    QPointF,
+    QPropertyAnimation,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    pyqtSignal,
+    pyqtSlot,
+)
 from PyQt5.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPen
 from PyQt5.QtWidgets import (
     QFontComboBox,
@@ -21,15 +33,12 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 from qfluentwidgets import (
-    ComboBoxSettingCard,
     ExpandSettingCard,
     SearchLineEdit,
     OptionsSettingCard,
-    PrimaryPushButton,
     ScrollArea,
     SettingCard,
     SwitchSettingCard,
-    setCustomStyleSheet,
 )
 from app.utils.app_icon import AppIcon
 
@@ -41,7 +50,6 @@ from app.utils.design_tokens import (
     system_font_family,
     _LEGACY_FONT_SIZE_KEYS,
     Animations,
-    ButtonStyles,
     Colors,
     ComboBoxStyles,
     apply_font_size_to_widget,
@@ -67,8 +75,6 @@ from app.widgets.cards.settings.provider_setting_card import ProviderListSetting
 from app.widgets.cards.settings.secret_mode_card import SecretModeSettingCard
 from app.widgets.cards.settings.render_restart_card import RenderRestartCard
 from app.widgets.cards.settings.theme_mode_card import ThemeModeSettingCard
-from app.widgets.cards.settings.update_proxy_card import UpdateProxyCard
-from app.widgets.cards.settings.workspaces_dir_card import WorkspacesDirCard
 from app.widgets.cards.settings.render_backend_card import RenderBackendCard
 from app.widgets.cards.settings.render_status_card import RenderStatusCard
 from app.widgets.cards.settings.system_card_frame import SystemCardFrame
@@ -82,45 +88,6 @@ class NoWheelFontComboBox(QFontComboBox):
     def wheelEvent(self, event):
         event.ignore()
 
-
-class _PreferenceRow:
-    """通用偏好用分隔线组织，控件继续使用 Fluent 的配置绑定。"""
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.hBoxLayout.setContentsMargins(0, 0, 0, 0)
-        # 布局整体垂直居中会按单行 sizeHint 截短文字列，换行时改由弹性留白居中。
-        self.hBoxLayout.setAlignment(Qt.Alignment())
-        self.vBoxLayout.setAlignment(Qt.Alignment())
-        self.vBoxLayout.insertStretch(0)
-        self.vBoxLayout.addStretch()
-        self.vBoxLayout.setSpacing(4)
-        self.hBoxLayout.setStretchFactor(self.vBoxLayout, 8)
-        self.vBoxLayout.setAlignment(self.contentLabel, Qt.Alignment())
-        self.contentLabel.setWordWrap(True)
-        self.setMinimumHeight(72)
-        self.setMaximumHeight(16777215)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        self.setObjectName("settingsPreferenceRow")
-        self.refresh_style()
-
-    def refresh_style(self):
-        qss = f"QFrame#settingsPreferenceRow {{ border-bottom: 1px solid {Colors.DIVIDER_COLOR}; }}"
-        setCustomStyleSheet(self, qss, qss)
-
-    def paintEvent(self, event):
-        QFrame.paintEvent(self, event)
-
-
-class _PreferenceSwitch(_PreferenceRow, SwitchSettingCard):
-    def setValue(self, value):
-        super().setValue(value)
-        self.switchButton.setText("")
-        self.switchButton.setAccessibleName(self.titleLabel.text())
-
-
-class _PreferenceChoice(_PreferenceRow, ComboBoxSettingCard):
-    pass
 
 
 def _font_step_text(key: str) -> str:
@@ -335,54 +302,6 @@ class FontSizeStepperCard(ExpandSettingCard):
         )
         # 字号变化 → 标签行高/最小高度重算（防大字号标签被裁切）+ 重绘
         self._track._recompute_metrics()
-
-
-class ManualUpdateCard(SettingCard):
-    def __init__(self, title, content, parent_widget, parent=None):
-        super().__init__(AppIcon.SYNC, title, content, parent)
-        self.parent_widget = parent_widget
-
-        self.updateBtn = PrimaryPushButton("检查更新", self)
-        self.updateBtn.setFixedWidth(100)
-        self.updateBtn.setStyleSheet(ButtonStyles.primary_action())
-        self.updateBtn.setFocusPolicy(Qt.NoFocus)  # 不参与焦点链，防止禁用时焦点转移导致滚动跳转
-        self.updateBtn.clicked.connect(self._on_check_update)
-        self.hBoxLayout.addWidget(self.updateBtn, 0, Qt.AlignRight)
-
-    def _on_check_update(self):
-        from app.update_checker import UpdateChecker
-
-        self.updateBtn.setText("检查中...")
-        self.updateBtn.setEnabled(False)
-
-        checker = UpdateChecker(self.parent_widget)
-        checker.finished.connect(self._on_check_finished)
-        checker.finished.connect(self._on_check_finished_final)
-        checker.error.connect(self._on_error)
-        checker.check_update()
-
-    def _on_check_finished(self, latest_release):
-        pass
-
-    def _on_check_finished_final(self, latest_release):
-        self.updateBtn.setText("检查更新")
-        self.updateBtn.setEnabled(True)
-
-    def _on_error(self, msg):
-        try:
-            self.updateBtn.setText("检查更新")
-            self.updateBtn.setEnabled(True)
-            from qfluentwidgets import InfoBar, InfoBarPosition
-
-            InfoBar.error(
-                title="检查更新失败",
-                content=msg,
-                position=InfoBarPosition.BOTTOM,
-                duration=3000,
-                parent=self.parent_widget,
-            ).show()
-        except Exception as e:
-            logger.error(f"_on_error error: {e}")
 
 
 class _ContentHeightLock(QObject):
@@ -735,122 +654,249 @@ class LLMSettingsCard(SystemCardFrame):
     # ── 懒构造分页（首次进页/空闲帧预热时才构建，见 _ensure_page_ready）───
 
     def _build_common_page(self):
-        """通用设置页：开关与通知卡"""
+        """通用设置页：项目目录 / 启动 / 消息输入 / 通知（Servo 渲染）"""
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
         common_layout = self._page_layouts["common"]
-        common_layout.setContentsMargins(16, 4, 16, 12)
+        common_layout.setContentsMargins(0, 4, 0, 4)
         common_layout.setSpacing(0)
+        # 分区标题改由 HTML 渲染，这里保留空列表兼容 refresh_style 的遍历
         self._common_sections = []
 
-        def add_section(text):
-            label = QLabel(text, self)
-            label.setStyleSheet(self._nav_group_style())
-            common_layout.addWidget(label)
-            self._common_sections.append(label)
-
-        add_section("项目与工作区")
-        # 默认项目目录：未绑定根目录的项目在此自动建目录（可更改/恢复默认）
-        self.workspacesDirCard = WorkspacesDirCard(self.cfg, parent=self)
-        common_layout.addWidget(self.workspacesDirCard)
-
-        add_section("启动与运行")
-        # 锁屏远程
-        self.lockRemoteCard = _PreferenceSwitch(
-            AppIcon.SYNC,
-            "锁屏远程",
-            "保持系统唤醒、屏幕常亮。",
-            configItem=self.cfg.lock_screen_remote_enabled,
+        self.commonWebSection = SettingsWebPage(
+            {
+                "sections": [
+                    {
+                        "title": "项目与工作区",
+                        "rows": [
+                            {
+                                "type": "path",
+                                "key": "workspaces_dir",
+                                "title": "默认项目目录",
+                                "desc": "未绑定根目录的项目会在此目录下自动建文件夹；只影响之后新建的项目",
+                                "buttons": [
+                                    {"label": "更改", "action": "pick_workspaces_dir"},
+                                    {"label": "恢复默认", "action": "reset_workspaces_dir"},
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "title": "启动与运行",
+                        "rows": [
+                            {
+                                "type": "switch",
+                                "key": "lock_screen_remote",
+                                "title": "锁屏远程",
+                                "desc": "保持系统唤醒、屏幕常亮",
+                            },
+                            {
+                                "type": "switch",
+                                "key": "auto_start",
+                                "title": "开机自启",
+                                "desc": "系统启动时自动运行 DriFox",
+                            },
+                            {
+                                "type": "switch",
+                                "key": "single_instance",
+                                "title": "单实例限制",
+                                "desc": "开启后只允许一个 DriFox 实例，重启生效",
+                            },
+                        ],
+                    },
+                    {
+                        "title": "消息与输入",
+                        "rows": [
+                            {
+                                "type": "switch",
+                                "key": "message_identity",
+                                "title": "消息身份行",
+                                "desc": "每条消息显示发送者头像与名称",
+                            },
+                            {
+                                "type": "switch",
+                                "key": "qt_renderer",
+                                "title": "纯 Qt 消息渲染（实验）",
+                                "desc": "消息正文改用原生控件渲染，显著降低内存占用",
+                            },
+                            {
+                                "type": "select",
+                                "key": "busy_enter",
+                                "title": "繁忙时 Enter 键行为",
+                                "desc": "仅在智能体运行时生效；Ctrl+Enter 使用另一行为",
+                                "options": [
+                                    {"value": "interject", "label": "插话发送"},
+                                    {"value": "queue", "label": "排队发送"},
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "title": "通知",
+                        "rows": [
+                            {
+                                "type": "switch",
+                                "key": "notify_enabled",
+                                "title": "智能体完成通知",
+                                "desc": "窗口不在前台时发送通知",
+                            },
+                            {
+                                "type": "select",
+                                "key": "notify_sound",
+                                "title": "通知提示音",
+                                "desc": "选择提示音",
+                                "options": [
+                                    {"value": "beep", "label": "默认"},
+                                    {"value": "short", "label": "短提示音"},
+                                    {"value": "none", "label": "无"},
+                                ],
+                            },
+                            {
+                                "type": "switch",
+                                "key": "crash_notify",
+                                "title": "崩溃通知",
+                                "desc": "检测到上次异常退出时弹出提示横幅",
+                            },
+                        ],
+                    },
+                ]
+            },
+            values_provider=self._common_values,
+            writers={
+                "lock_screen_remote": lambda v: self._write_common_switch(
+                    self.cfg.lock_screen_remote_enabled, v, self._on_lock_remote_toggled
+                ),
+                "auto_start": lambda v: self._write_common_switch(
+                    self.cfg.auto_start, v, self._on_toggled
+                ),
+                "single_instance": lambda v: self._write_common_switch(
+                    self.cfg.enable_single_instance, v
+                ),
+                "message_identity": lambda v: self._write_common_switch(
+                    self.cfg.ui_message_identity, v
+                ),
+                "qt_renderer": lambda v: self._write_common_switch(
+                    self.cfg.qt_message_renderer, v
+                ),
+                "notify_enabled": lambda v: self._write_common_switch(
+                    self.cfg.llm_notify_enabled, v
+                ),
+                "crash_notify": lambda v: self._write_common_switch(
+                    self.cfg.crash_notify_on_startup, v
+                ),
+                "busy_enter": lambda v: self._write_common_option(
+                    self.cfg.busy_enter_behavior, v
+                ),
+                "notify_sound": lambda v: self._write_common_option(
+                    self.cfg.llm_notify_sound, v
+                ),
+            },
+            actions={
+                "pick_workspaces_dir": self._pick_workspaces_dir,
+                "reset_workspaces_dir": self._reset_workspaces_dir,
+            },
             parent=self,
         )
-        self.lockRemoteCard.checkedChanged.connect(self._on_lock_remote_toggled)
-        common_layout.addWidget(self.lockRemoteCard)
-
-        # 开机自启
-        self.autoStartCard = _PreferenceSwitch(
-            get_icon("开机自动启动"),
-            "开机自启",
-            "系统启动时自动运行 Drifox",
-            self.cfg.auto_start,
-            self,
-        )
-        self.autoStartCard.checkedChanged.connect(self._on_toggled)
-        common_layout.addWidget(self.autoStartCard)
-
-        # 单实例限制：同时只允许运行一个实例
-        self.singleInstanceCard = _PreferenceSwitch(
-            AppIcon.LAYOUT,
-            "单实例限制",
-            "开启后限制一个 Drifox 实例，重启生效",
-            configItem=self.cfg.enable_single_instance,
-            parent=self,
-        )
-        common_layout.addWidget(self.singleInstanceCard)
-
-        add_section("消息与输入")
-
-        # 消息身份行：每条消息顶部显示发送者头像 + 名称（插件可覆盖身份）
-        self.messageIdentityCard = _PreferenceSwitch(
-            AppIcon.PEOPLE,
-            "消息身份行",
-            "每条消息显示发送者头像与名称",
-            configItem=self.cfg.ui_message_identity,
-            parent=self,
-        )
-        common_layout.addWidget(self.messageIdentityCard)
-
-        # 灰度开关：纯 Qt 消息渲染器（MarkdownBlockViewer 替代 QWebEngineView）
-        self.qtRendererCard = _PreferenceSwitch(
-            AppIcon.CODE,
-            "纯 Qt 消息渲染（实验）",
-            "消息正文改用原生控件渲染，显著降低内存占用",
-            configItem=self.cfg.qt_message_renderer,
-            parent=self,
-        )
-        common_layout.addWidget(self.qtRendererCard)
-
-        # 繁忙时 Enter 键行为：智能体运行时按 Enter 的动作（Ctrl+Enter 恒为另一行为）
-        self.busyEnterCard = _PreferenceChoice(
-            self.cfg.busy_enter_behavior,
-            AppIcon.SEND,
-            "繁忙时 Enter 键行为",
-            "仅在智能体运行时生效；Ctrl+Enter 使用另一行为",
-            texts=["插话发送", "排队发送"],
-            parent=self,
-        )
-        common_layout.addWidget(self.busyEnterCard)
-
-        # ── 通知设置（并入通用页）──
-        add_section("通知")
-        # 智能体完成通知
-        self.llmNotifyCard = _PreferenceSwitch(
-            get_icon("提示"),
-            "智能体完成通知",
-            "窗口不在前台时发送通知",
-            configItem=self.cfg.llm_notify_enabled,
-            parent=self,
-        )
-        common_layout.addWidget(self.llmNotifyCard)
-
-        # 通知提示音
-        self.llmSoundCard = _PreferenceChoice(
-            self.cfg.llm_notify_sound,
-            get_icon("提示"),
-            "通知提示音",
-            "选择提示音",
-            texts=["默认", "短提示音", "无"],
-            parent=self,
-        )
-        common_layout.addWidget(self.llmSoundCard)
-
-        # 进入时崩溃通知
-        self.crashNotifyCard = _PreferenceSwitch(
-            get_icon("提示"),
-            "崩溃通知",
-            "检测到上次异常退出时弹出提示横幅",
-            configItem=self.cfg.crash_notify_on_startup,
-            parent=self,
-        )
-        common_layout.addWidget(self.crashNotifyCard)
+        common_layout.addWidget(self.commonWebSection)
         common_layout.addStretch(1)
+
+    def _common_values(self) -> dict:
+        """通用页的配置快照"""
+        from app.utils.app_paths import get_default_workspaces_dir
+
+        override = str(self.cfg.default_workspaces_dir.value or "").strip()
+        return {
+            "workspaces_dir": str(get_default_workspaces_dir(override)),
+            "lock_screen_remote": bool(self.cfg.lock_screen_remote_enabled.value),
+            "auto_start": bool(self.cfg.auto_start.value),
+            "single_instance": bool(self.cfg.enable_single_instance.value),
+            "message_identity": bool(self.cfg.ui_message_identity.value),
+            "qt_renderer": bool(self.cfg.qt_message_renderer.value),
+            "busy_enter": str(self.cfg.busy_enter_behavior.value),
+            "notify_enabled": bool(self.cfg.llm_notify_enabled.value),
+            "notify_sound": str(self.cfg.llm_notify_sound.value),
+            "crash_notify": bool(self.cfg.crash_notify_on_startup.value),
+        }
+
+    def _write_common_switch(self, item, raw: str, on_change=None) -> None:
+        """开关回写：先落配置，再跑副作用（副作用可能回滚配置）"""
+        value = str(raw).lower() == "true"
+        if bool(item.value) != value:
+            self.cfg.set(item, value, save=True)
+        if on_change is not None:
+            on_change(value)
+
+    def _write_common_option(self, item, raw: str) -> None:
+        """下拉回写（OptionsConfigItem 的值是选项字符串本身）"""
+        if str(item.value) == str(raw):
+            return
+        self.cfg.set(item, str(raw), save=True)
+
+    def _sync_common_value(self, key: str, value) -> None:
+        """把权威值推回 Web 页（副作用回滚配置时用）"""
+        section = getattr(self, "commonWebSection", None)
+        if section is not None:
+            section.push_value(key, value)
+
+    def _pick_workspaces_dir(self) -> None:
+        """选择默认项目目录"""
+        import os
+        from pathlib import Path
+
+        from PyQt5.QtWidgets import QFileDialog
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        from app.utils.app_paths import get_default_workspaces_dir
+
+        override = str(self.cfg.default_workspaces_dir.value or "").strip()
+        start = str(get_default_workspaces_dir(override))
+        if not os.path.isdir(start):
+            start = str(Path.home())
+        folder = QFileDialog.getExistingDirectory(
+            self.window(),
+            "选择默认项目目录",
+            start,
+            QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks,
+        )
+        if not folder:
+            return
+        try:
+            self.cfg.default_workspaces_dir.value = folder
+            self.cfg.save()
+        except Exception as e:  # noqa: BLE001 - 配置写失败不崩设置页
+            logger.warning(f"[LLMSettingsCard] 保存默认项目目录失败: {e}")
+            InfoBar.error(
+                title="保存失败",
+                content=f"无法保存默认项目目录: {e}",
+                orient=Qt.Horizontal,
+                isClosable=True,
+                position=InfoBarPosition.BOTTOM,
+                duration=4000,
+                parent=self.window() or self,
+            )
+            return
+        self._sync_common_value("workspaces_dir", str(get_default_workspaces_dir(folder)))
+        InfoBar.success(
+            title="已更新默认项目目录",
+            content="之后自动创建的项目文件夹将放在此目录下",
+            orient=Qt.Horizontal,
+            isClosable=True,
+            position=InfoBarPosition.BOTTOM,
+            duration=3000,
+            parent=self.window() or self,
+        )
+
+    def _reset_workspaces_dir(self) -> None:
+        """恢复内置默认目录"""
+        from app.utils.app_paths import get_default_workspaces_dir
+
+        try:
+            self.cfg.default_workspaces_dir.value = ""
+            self.cfg.save()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[LLMSettingsCard] 恢复默认目录失败: {e}")
+            return
+        self._sync_common_value("workspaces_dir", str(get_default_workspaces_dir("")))
 
     def _build_render_page(self):
         """显示网页内核及 Qt 桌面图形配置。"""
@@ -936,42 +982,250 @@ class LLMSettingsCard(SystemCardFrame):
         appearance_layout.addStretch(1)
 
     def _build_update_page(self):
-        """版本更新页：自动检查 / Beta / 手动检查 / 下载代理"""
+        """版本更新页：开关与手动检查走 Servo 渲染，代理配置仍为 QWidget"""
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
         update_layout = self._page_layouts["update"]
+        update_layout.setSpacing(8)
 
-        # 自动检查更新
-        self.autoUpdateCard = SwitchSettingCard(
-            get_icon("提示"),
-            "自动检查更新",
-            "启动时自动检测新版本",
-            configItem=self.cfg.auto_check_update,
+        # ── Servo 区块：自动检查 / Beta / 手动检查 ──
+        self.updateWebSection = SettingsWebPage(
+            {
+                "sections": [
+                    {
+                        "title": "版本更新",
+                        "rows": [
+                            {
+                                "type": "switch",
+                                "key": "auto_check_update",
+                                "title": "自动检查更新",
+                                "desc": "启动时自动检测新版本",
+                            },
+                            {
+                                "type": "switch",
+                                "key": "allow_beta_update",
+                                "title": "接收 Beta 版更新",
+                                "desc": "检查更新时包含 Beta 预览版",
+                            },
+                            {
+                                "type": "button",
+                                "action": "check_update",
+                                "title": "手动检查更新",
+                                "desc": "点击按钮检查是否有新版本",
+                                "label": "检查更新",
+                            },
+                        ],
+                    },
+                    {
+                        "title": "下载代理",
+                        "rows": [
+                            {
+                                "type": "radio",
+                                "key": "update_proxy_mode",
+                                "title": "更新下载代理",
+                                "desc": "决定安装包下载走哪条网络路径",
+                                "options": [
+                                    {
+                                        "value": "direct",
+                                        "title": "直连",
+                                        "desc": "不使用代理，直接访问 GitHub",
+                                    },
+                                    {
+                                        "value": "system",
+                                        "title": "跟随系统",
+                                        "desc": "读取系统代理设置",
+                                    },
+                                    {
+                                        "value": "prefix",
+                                        "title": "加速前缀",
+                                        "desc": "经第三方镜像加速下载，适用于国内网络",
+                                        "input": {
+                                            "key": "update_proxy_prefix",
+                                            "placeholder": "https://ghfast.top/",
+                                            "button": {"label": "测试", "action": "test_proxy_prefix"},
+                                        },
+                                    },
+                                    {
+                                        "value": "http",
+                                        "title": "手动代理",
+                                        "desc": "指定 HTTP 代理地址（不支持 SOCKS5）",
+                                        "input": {
+                                            "key": "update_proxy_url",
+                                            "placeholder": "http://127.0.0.1:7890",
+                                            "button": {"label": "测试", "action": "test_proxy_http"},
+                                        },
+                                    },
+                                ],
+                            }
+                        ],
+                    },
+                ]
+            },
+            values_provider=self._update_values,
+            writers={
+                "auto_check_update": lambda v: self._write_update_flag(
+                    self.cfg.auto_check_update, v
+                ),
+                "allow_beta_update": lambda v: self._write_update_flag(
+                    self.cfg.allow_beta_update, v
+                ),
+                "update_proxy_mode": self._write_proxy_mode,
+                "update_proxy_prefix": lambda v: self._write_proxy_addr(
+                    self.cfg.update_proxy_prefix, "prefix", v
+                ),
+                "update_proxy_url": lambda v: self._write_proxy_addr(
+                    self.cfg.update_proxy_url, "http", v
+                ),
+            },
+            actions={
+                "check_update": self._on_check_update_clicked,
+                "test_proxy_prefix": lambda: self._test_proxy("test_proxy_prefix", "prefix"),
+                "test_proxy_http": lambda: self._test_proxy("test_proxy_http", "http"),
+            },
             parent=self,
         )
-        update_layout.addWidget(self.autoUpdateCard)
-
-        # 接收 Beta 版更新（含 prerelease）
-        self.betaUpdateCard = SwitchSettingCard(
-            AppIcon.UPDATE,
-            "接收 Beta 版更新",
-            "检查更新时包含 Beta 预览版",
-            configItem=self.cfg.allow_beta_update,
-            parent=self,
-        )
-        update_layout.addWidget(self.betaUpdateCard)
-
-        self.manualUpdateCard = ManualUpdateCard(
-            "手动检查更新",
-            "点击按钮检查是否有新版本",
-            self.parent(),
-            self.parent(),
-        )
-        update_layout.addWidget(self.manualUpdateCard)
-
-        # 下载代理配置（四选一：直连 / 跟随系统 / 加速前缀 / 手动代理）
-        self.updateProxyCard = UpdateProxyCard(self)
-        update_layout.addWidget(self.updateProxyCard)
-
+        update_layout.addWidget(self.updateWebSection)
         update_layout.addStretch(1)
+
+    def _update_values(self) -> dict:
+        """Web 区块的配置快照"""
+        from app.utils import update_proxy
+
+        mode = str(self.cfg.update_proxy_mode.value or update_proxy.MODE_DIRECT)
+        if mode not in ("direct", "system", "prefix", "http"):
+            mode = update_proxy.MODE_DIRECT
+        return {
+            "auto_check_update": bool(self.cfg.auto_check_update.value),
+            "allow_beta_update": bool(self.cfg.allow_beta_update.value),
+            "update_proxy_mode": mode,
+            "update_proxy_prefix": str(self.cfg.update_proxy_prefix.value or ""),
+            "update_proxy_url": str(self.cfg.update_proxy_url.value or ""),
+        }
+
+    def _write_proxy_mode(self, raw: str) -> None:
+        """代理方式单选：必须 save=True，赋值只改内存不落盘"""
+        if str(self.cfg.update_proxy_mode.value) == str(raw):
+            return
+        self.cfg.set(self.cfg.update_proxy_mode, str(raw), save=True)
+
+    def _write_proxy_addr(self, item, mode: str, raw: str) -> None:
+        """代理地址提交：空值允许（运行时退化为直连），非空必须过校验"""
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        from app.utils import update_proxy
+
+        addr = str(raw or "").strip()
+        if not addr:
+            self.cfg.set(item, "", save=True)
+            return
+        ok, msg = update_proxy.validate(mode, addr)
+        if not ok:
+            InfoBar.error(
+                title="地址无效",
+                content=msg,
+                position=InfoBarPosition.BOTTOM,
+                duration=3000,
+                parent=self.window() or self,
+            ).show()
+            return
+        self.cfg.set(item, addr, save=True)
+
+    def _test_proxy(self, action: str, mode: str) -> None:
+        """连通性测试：后台线程发起真实请求，结果回主线程弹提示"""
+        import threading
+
+        from PyQt5.QtCore import QMetaObject, Qt
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        from app.utils import update_proxy
+
+        item = (
+            self.cfg.update_proxy_prefix
+            if mode == update_proxy.MODE_PREFIX
+            else self.cfg.update_proxy_url
+        )
+        addr = str(item.value or "").strip()
+        ok, msg = update_proxy.validate(mode, addr)
+        if not ok:
+            InfoBar.error(
+                title="无法测试",
+                content=msg,
+                position=InfoBarPosition.BOTTOM,
+                duration=3000,
+                parent=self.window() or self,
+            ).show()
+            return
+
+        section = getattr(self, "updateWebSection", None)
+        if section is not None:
+            section.set_action_state(action, True, "测试中")
+
+        label = "加速前缀" if mode == update_proxy.MODE_PREFIX else "手动代理"
+
+        def _worker():
+            try:
+                passed, message = update_proxy.test_connection(mode, addr)
+            except Exception as e:  # noqa: BLE001 - 探测失败不该打死线程
+                logger.warning(f"[UpdateProxy] 连通性测试异常: {e}")
+                passed, message = False, f"失败: {e}"
+            # 跨线程回主线程（工作线程不能直接碰 widget）
+            self._proxy_test_result = (action, label, passed, message)
+            QMetaObject.invokeMethod(self, "_on_proxy_test_done", Qt.QueuedConnection)
+
+        threading.Thread(target=_worker, daemon=True, name="update-proxy-test").start()
+
+    @pyqtSlot()
+    def _on_proxy_test_done(self) -> None:
+        """测试线程回到主线程：恢复按钮并提示结果"""
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        action, label, passed, message = getattr(self, "_proxy_test_result", ("", "", False, ""))
+        section = getattr(self, "updateWebSection", None)
+        if section is not None:
+            section.set_action_state(action, False, "测试")
+        if passed:
+            InfoBar.success(
+                title="连通性正常",
+                content=f"{label}：{message}",
+                position=InfoBarPosition.BOTTOM,
+                duration=3000,
+                parent=self.window() or self,
+            ).show()
+        else:
+            InfoBar.error(
+                title="连通性测试失败",
+                content=f"{label}：{message}",
+                position=InfoBarPosition.BOTTOM,
+                duration=3000,
+                parent=self.window() or self,
+            ).show()
+
+    def _write_update_flag(self, item, raw: str) -> None:
+        """JS 开关回写配置（'true'/'false'）"""
+        value = str(raw).lower() == "true"
+        if bool(item.value) == value:
+            return
+        self.cfg.set(item, value, save=True)
+
+    def _on_check_update_clicked(self) -> None:
+        """手动检查更新；结果提示由 UpdateChecker 自己弹 InfoBar"""
+        from app.update_checker import UpdateChecker
+
+        checker = UpdateChecker(self.parent())
+        checker.error.connect(self._on_update_error)
+        checker.check_update()
+
+    def _on_update_error(self, msg: str) -> None:
+        """检查失败的用户提示（UpdateChecker 只发信号，不自弹）"""
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        InfoBar.error(
+            title="检查更新失败",
+            content=msg,
+            position=InfoBarPosition.BOTTOM,
+            duration=3000,
+            parent=self.parent() or self,
+        ).show()
 
     def _apply_appearance_to_page(self, tab_id: str):
         """懒构造页建好后立即对齐当前全局外观（字号/主题刷新只覆盖已存在的控件）"""
@@ -1999,6 +2253,13 @@ class LLMSettingsCard(SystemCardFrame):
                 page.refresh_style()
         except Exception:
             pass
+        # Servo 渲染的设置区块不吃 Qt 样式级联，显式推一次主题变量
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+        for web_page in self.findChildren(SettingsWebPage):
+            try:
+                web_page.refresh_style()
+            except Exception as e:  # noqa: BLE001 - 视图已销毁/进程重启中
+                logger.warning(f"[LLMSettingsCard] Web 区块刷新失败: {e}")
 
     def _setup_appearance_cards(self):
         self.uiFontSizeCard = FontSizeStepperCard(
@@ -2264,7 +2525,7 @@ class LLMSettingsCard(SystemCardFrame):
                 import os
 
                 if os.name != "nt":
-                    self.autoStartCard.switchButton.setChecked(False)
+                    self._sync_common_value("auto_start", False)
                     from qfluentwidgets import InfoBar, InfoBarPosition
                     from app.widgets.tab_manager_window import TabManagerWindow
 
@@ -2294,12 +2555,12 @@ class LLMSettingsCard(SystemCardFrame):
                 request_auto_start_update(enabled)
             except AutoStartCancelled:
                 # 用户在 UAC 弹窗点"否"：静默回退开关，不打扰
-                self.autoStartCard.switchButton.setChecked(not enabled)
+                self._sync_common_value("auto_start", not enabled)
                 self.cfg.set(self.cfg.auto_start, not enabled, save=True)
                 return
             except Exception as exc:
                 # 注册表写入失败 → 回退 UI 和配置
-                self.autoStartCard.switchButton.setChecked(not enabled)
+                self._sync_common_value("auto_start", not enabled)
                 self.cfg.set(self.cfg.auto_start, not enabled, save=True)
                 from qfluentwidgets import InfoBar, InfoBarPosition
                 from app.widgets.tab_manager_window import TabManagerWindow

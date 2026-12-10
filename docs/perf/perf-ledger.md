@@ -951,6 +951,10 @@ Servo 帧确认移到 QImage 完成像素复制之后。Qt 可能裁掉长卡片
 
 macOS arm64 上用锁文件构建 Servo 0.8 release 宿主。Qt 使用 offscreen 平台，依次新建 1、4、8 个 700×550 逻辑像素的 CodeWebViewer。各视图加载聊天骨架，结束流式态，再注入 90 段短文本。表中数值是一次测量的宿主 RSS 合计，包含进程间共享页的重复记账。主进程、独占内存、桌面合成帧率和滚动延迟需另行测量。
 
+### 2026-12-10 · 分组折叠后的迟到高度
+
+Servo 折叠分组后可能经普通内容高度通道迟到地回报折叠前的 `scrollHeight`，覆盖分组开合专用信号提交的短高度，使卡片底部留下大片空白。Qt 在完成态保留分组开合提交的高度，直到下一次明确开合或宽度重排。明显大于该高度（大于 4 倍且多出至少 32 px）的迟到测量会被忽略，流式期间仍允许真实内容增长。回归在 `tests/widgets/test_compact_height_commit_path.py::TestGroupHeightAuthority`，与流式高度噪声测试共 44 项通过。macOS UI 回归在窗口初始化时因缺失 `toggle_workbench_fullscreen` 方法而未进入用例，Windows 真窗复测待执行。
+
 | 设备缩放 | 1 张 | 4 张 | 8 张 | 8 张隐藏并暂停帧回读 |
 | --- | ---: | ---: | ---: | ---: |
 | 1× | 71 MiB | 304 MiB | 618 MiB | 625 MiB |

@@ -159,6 +159,10 @@ _AUTO_EXPAND_GROWTH = 80  # 自动展开的窗口增长门槛（原 200 过苛�
 # 「常规展开宽度 + 该值」就不算挤压，侧边栏必须保持展开。
 _MIN_CHAT_WIDTH = 400
 
+# ── 工作台撑满态宽度上限（px）──
+# 撑满 = 吃掉除左栏外的全部宽度，820px 的拖拽上限（PANEL_WIDTH_MAX）不适用。
+_WB_FULL_MAX_WIDTH = 16777215  # QWIDGETSIZE_MAX
+
 # ── 侧边栏收起态宽度（px，content 宽；frame = 该值 + _FRAME_PADDING_X）──
 # 仅容纳图标条的宽度（TabPanel._collapsed_min_width 同源引用）。
 # macOS 图标栏与 4px 外框合计 84px。
@@ -1531,6 +1535,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 页面请求切换工作目录 → 转发给当前活跃窗口（实例缓存/分支标签/团队广播）
         self.workbench_panel.workingDirChanged.connect(self._on_workbench_working_dir_changed)
         self.titleBar.workbench_toggle_requested.connect(self.toggle_workbench)
+        self.titleBar.workbench_fullscreen_toggle_requested.connect(self.toggle_workbench_fullscreen)
 
         # 圆角矩形容器（与 #tabFrame / #chatFrame 同款），作为 splitter 第三窗格。
         # 直接给 #workbenchPanel 设 border 会被 splitter handle 绘制顺序吞掉，
@@ -1596,6 +1601,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         )
         self.titleBar.workbench_hover_changed.connect(self._wb_preview_ctrl.on_button_hover)
         self._wb_collapsed_by_squeeze = False
+        # 工作台撑满态（标题栏扩展按钮）：True 时对话区让位、工作台占满右侧
+        self._wb_fullscreen = False
+        self._wb_width_before_full = 0
         self._tab_switch_seq = 0
         self._wb_in_preview = False
         _probe("p5.complete_setup.end")
@@ -1893,6 +1901,102 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         frame = getattr(self, "_workbench_frame", None)
         return bool(frame is not None and frame.isVisible())
 
+    # ── 工作台撑满（标题栏扩展按钮）──
+
+    def is_workbench_fullscreen(self) -> bool:
+        return bool(getattr(self, "_wb_fullscreen", False))
+
+    def toggle_workbench_fullscreen(self) -> None:
+        """扩展按钮：工作台撑满对话区 ↔ 退出撑满（左栏宽度不动）"""
+        if not self.is_workbench_visible():
+            # 未展开时点扩展：先展开再直接撑满，不跑宽度动画
+            self.set_workbench_visible(True, animate=False)
+            self.set_workbench_fullscreen(True)
+            return
+        self.set_workbench_fullscreen(not self.is_workbench_fullscreen())
+
+    def set_workbench_fullscreen(self, full: bool) -> None:
+        """撑满 = 对话区让位，工作台吃掉除左栏外的全部宽度
+
+        撑满期临时放开 frame / panel 的 820px 上限（PANEL_WIDTH_MAX 是拖拽
+        上限，不是撑满上限），退出时恢复并回到进入前的宽度。
+        """
+        frame = getattr(self, "_workbench_frame", None)
+        panel = getattr(self, "workbench_panel", None)
+        if frame is None or panel is None:
+            return
+        from app.widgets.workbench_panel import PANEL_WIDTH_MAX, PANEL_WIDTH_MIN
+
+        full = bool(full)
+        if full == self.is_workbench_fullscreen():
+            return
+        self._wb_fullscreen = full
+        title_bar = getattr(self, "titleBar", None)
+        if title_bar is not None:
+            title_bar.set_workbench_fullscreen(full)
+        if full:
+            # 展开/收起动画在途时直接撑满：先收敛动画。stop 不跑 finished，
+            # 冻结的 panel 重绘与 resize 预览抑制必须在此手动恢复。
+            self._stop_wb_anim()
+            panel.setUpdatesEnabled(True)
+            frame.setMinimumWidth(PANEL_WIDTH_MIN + 14)
+            panel.setMinimumWidth(PANEL_WIDTH_MIN)
+            self._set_windows_resize_preview_suppressed(False)
+            try:
+                sizes = self._splitter.sizes()
+                if len(sizes) >= 3 and sizes[2] > 0:
+                    self._wb_width_before_full = sizes[2]
+            except Exception:
+                pass
+            frame.setMaximumWidth(_WB_FULL_MAX_WIDTH)
+            panel.setMaximumWidth(_WB_FULL_MAX_WIDTH)
+            self._apply_wb_fullscreen_geometry()
+        else:
+            frame.setMaximumWidth(PANEL_WIDTH_MAX + 14)
+            panel.setMaximumWidth(PANEL_WIDTH_MAX)
+            target = self._workbench_target_width()
+            prev = int(getattr(self, "_wb_width_before_full", 0) or 0)
+            if prev > 0:
+                target = max(target, min(prev, frame.maximumWidth()))
+            self._set_wb_width_now(target)
+
+    def _apply_wb_fullscreen_geometry(self) -> None:
+        """把工作台窗格推到「总宽 - 左栏宽」，对话区收为 0（左栏尺寸原样保留）"""
+        frame = getattr(self, "_workbench_frame", None)
+        if frame is None or not self.is_workbench_fullscreen():
+            return
+        try:
+            sizes = self._splitter.sizes()
+        except Exception:
+            return
+        if len(sizes) < 3:
+            return
+        total = sum(sizes)
+        left = sizes[0]
+        if total <= left:
+            return
+        wb = total - left
+        if sizes[1] == 0 and sizes[2] == wb:
+            return
+        self._splitter.setSizes([left, 0, wb])
+
+    def _reset_workbench_fullscreen(self) -> None:
+        """退出撑满态但不改窗格宽度（收起工作台 / 用户拖把手时用）"""
+        if not self.is_workbench_fullscreen():
+            return
+        from app.widgets.workbench_panel import PANEL_WIDTH_MAX
+
+        self._wb_fullscreen = False
+        frame = getattr(self, "_workbench_frame", None)
+        panel = getattr(self, "workbench_panel", None)
+        if frame is not None:
+            frame.setMaximumWidth(PANEL_WIDTH_MAX + 14)
+        if panel is not None:
+            panel.setMaximumWidth(PANEL_WIDTH_MAX)
+        title_bar = getattr(self, "titleBar", None)
+        if title_bar is not None:
+            title_bar.set_workbench_fullscreen(False)
+
     # ── 工作台显隐动画 ──
 
     def _set_animated_splitter_sizes(self, sizes: List[int]) -> None:
@@ -2185,6 +2289,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             sizes = []
             start_w = 0
         if visible:
+            # 展开流程会重新分配宽度：旧撑满态先复位，避免按钮与几何不一致
+            self._reset_workbench_fullscreen()
             frame.show()
             # ★ 必须显式 show panel：panel 构造后调过 hide()，
             #   Qt 中被显式 hide 的子 widget 不会因 parent.show() 自动恢复。
@@ -2233,6 +2339,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 self._set_wb_width_now(target_w)
                 self.refresh_workbench()
         else:
+            # 收起即退出撑满态：下次展开回到常规宽度，不残留放开的宽度上限。
+            # 撑满态直接瞬切：宽度上限刚收回 820，动画首帧会把大宽度钳到上限
+            # 再收，观感是「先跳一下再收」。
+            if self.is_workbench_fullscreen():
+                self._reset_workbench_fullscreen()
+                animate = False
             frame.setMinimumWidth(0)
             if animate:
                 # ★ 收起同样冻结内容渲染：面板显示最后一帧静态内容被逐渐裁剪，
@@ -5255,6 +5367,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return
         if _IS_MAC:
             self._sync_window_controls_geometry()
+        # 手动拖任何把手 = 用户接管宽度，撑满态退出（只复位上限与按钮）
+        self._reset_workbench_fullscreen()
         if index > 0 and self._splitter.widget(index) is getattr(self, "_workbench_frame", None):
             # Qt 仅在移动把手时发 splitterMoved，动画及布局 setSizes 不写记忆。
             cur = self.get_current_window()
@@ -7087,6 +7201,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             button.setParent(self)
             button.move(self.width() - button.width() - 10, 5)
             button.raise_()
+            full_btn = getattr(tb, "_wb_full_btn", None)
+            if full_btn is not None:
+                full_btn.setParent(self)
+                full_btn.move(button.x() - full_btn.width() - 4, 5)
+                full_btn.raise_()
             tb.raise_()
             # 窗口/侧栏尺寸变化会改卡片与按钮的相对位置，重新判定让位
             self._sync_mac_sidebar_toggle_visibility()
@@ -7697,10 +7816,16 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if hasattr(self, "_tab_panel"):
             self._tab_panel.set_auto_collapse_suppressed(False)
         if self.is_workbench_visible():
-            if not self._workbench_fits():
+            if self.is_workbench_fullscreen():
+                # 撑满态：窗口尺寸变化后重新吃掉对话区（左栏宽度保持）
+                self._apply_wb_fullscreen_geometry()
+            elif not self._workbench_fits():
                 self._collapse_workbench_by_squeeze()
             elif self._wb_anim is None or self._wb_anim.state() != QVariantAnimation.Running:
                 self._set_wb_width_now(self._workbench_target_width())
+        # 撑满态下对话区为 0 是用户意图，不是挤压：跳过左栏折叠判定
+        if self.is_workbench_fullscreen():
+            return
         if not self._evaluate_squeeze_collapse():
             # 窗口 resize 结束：若左面板因挤压已自动折叠且空间已恢复，自动展开
             self._maybe_auto_expand_after_squeeze()

@@ -199,6 +199,25 @@ class TestSelfWriteGuard:
         assert card.viewer.fixed == [300]
 
 
+class TestGroupHeightAuthority:
+    def test_late_large_measurement_cannot_restore_pre_fold_height_after_settle(self):
+        card = _make_card(streaming=False, height=78, applied=78)
+        card._group_height_authoritative_target = 78
+
+        card._update_height(6417)
+
+        assert card.viewer.height() == 78
+        assert card.viewer.fixed == []
+
+    def test_streaming_growth_is_not_limited_by_group_height_authority(self):
+        card = _make_card(streaming=True, height=78, applied=78)
+        card._group_height_authoritative_target = 78
+
+        card._update_height(6417)
+
+        assert card.viewer.height() == 6417
+
+
 class TestSyncFirstOnLargeGap:
     """小步增长走插值追踪，落后超过一行余隙直接对齐（消除裁剪窗口）。"""
 

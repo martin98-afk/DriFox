@@ -3132,6 +3132,10 @@ class MessageCard(SimpleCardWidget):
             self._stop_stream_height_track()
         self._height_anim.stop()
         self._target_viewer_height = min(h, self.viewer.body_max_height_cap())
+        # Servo 仍可能在后续布局周期通过普通 contentHeightChanged 通道回报
+        # 折叠前缓存的 scrollHeight。完成态卡片的内容不再增长，因此保留显式
+        # 开合终值，直到下一次明确开合或宽度重排重新测量。
+        self._group_height_authoritative_target = self._target_viewer_height
         # 开合改变所有宽度下的排版。废弃旧预测，动画中间帧不写入缓存。
         self._height_cache.clear()
         self.setProperty("noContainerAnimation", True)
@@ -3160,6 +3164,13 @@ class MessageCard(SimpleCardWidget):
         except Exception:
             pass
         current_height = self.viewer.height() or self.viewer.minimumHeight() or 40
+        authoritative_target = self.__dict__.get("_group_height_authoritative_target")
+        if (
+            not self._streaming
+            and authoritative_target is not None
+            and target_height > max(authoritative_target + 32, authoritative_target * 4)
+        ):
+            return
         # 同拍内正文恢复到控件现高，撤销尚未落地的旧测量，再进入等值过滤。
         queued = self.__dict__.get("_queued_height_batch")
         if queued is not None and abs(target_height - current_height) <= 2 and not self._layout_height_pinned:
@@ -4004,6 +4015,9 @@ class MessageCard(SimpleCardWidget):
         # 性能优化：只有宽度真正变化时才更新（user/非 user 统一守卫）
         if not force and target_width == self._last_synced_width:
             return
+        if target_width != self._last_synced_width:
+            # 宽度变化会触发新的完整排版，重新允许采用 DOM 的自然高度测量。
+            self.__dict__.pop("_group_height_authoritative_target", None)
         self._last_synced_width = target_width
 
         if self.role == "user":
