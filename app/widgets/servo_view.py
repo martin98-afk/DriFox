@@ -16,7 +16,7 @@ from weakref import ref
 
 from PyQt5 import sip
 from PyQt5.QtCore import (
-    QCoreApplication, QDir, QEvent, QLibraryInfo, QObject, QPoint, QRectF, QProcess, QProcessEnvironment, Qt, QTemporaryDir, QTemporaryFile, QTimer, QUrl,
+    QCoreApplication, QDir, QEvent, QLibraryInfo, QObject, QPoint, QPointF, QRectF, QProcess, QProcessEnvironment, Qt, QTemporaryDir, QTemporaryFile, QTimer, QUrl,
     pyqtSignal, pyqtSlot,
 )
 from PyQt5.QtGui import QGuiApplication, QImage, QPainter, QPalette, QTouchDevice, QTouchEvent
@@ -1086,14 +1086,28 @@ class ServoView(QWidget):
             self._send_pointer("touch", event.posF(), phase=phase, id=-1, pen=True)
             event.accept()
 
+    def _left_drag_point(self, point):
+        # Qt 在按下期间继续投递控件外的事件。Servo 会丢弃视口外的移动和松键，
+        # 将越界的轴限制到画面边缘，另一轴仍能驱动滑块。长卡片只绘制当前分段。
+        return QPointF(
+            min(max(0.0, point.x()), max(0, self.width() - 1)),
+            self._paint_y + min(max(0.0, point.y() - self._paint_y), max(0, self._surface_height() - 1)),
+        )
+
     def mouseMoveEvent(self, event):
-        self._send_pointer("move", event.localPos())
+        point = event.localPos()
+        if event.buttons() & Qt.LeftButton:
+            point = self._left_drag_point(point)
+        self._send_pointer("move", point)
         event.accept()
 
     def _mouse_button(self, event, down):
         buttons = {Qt.LeftButton: 0, Qt.MiddleButton: 1, Qt.RightButton: 2}
         if event.button() in buttons:
-            self._send_pointer("button", event.localPos(), button=buttons[event.button()], down=down)
+            point = event.localPos()
+            if not down and event.button() == Qt.LeftButton:
+                point = self._left_drag_point(point)
+            self._send_pointer("button", point, button=buttons[event.button()], down=down)
         event.accept()
 
     def mousePressEvent(self, event):

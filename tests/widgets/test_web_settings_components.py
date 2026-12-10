@@ -240,6 +240,7 @@ class TestSkillsPage:
         card = self._card([{"name": "a", "description": ""}, {"name": "b", "description": ""}])
         card.cfg = MagicMock()
         card.cfg.llm_enabled_skills.value = ["a"]
+        card.cfg.set.side_effect = lambda item, value, save=False: setattr(item, "value", value)
         section = MagicMock()
         card.__dict__["skillsWebSection"] = section
         monkeypatch.setattr(card, "_skills_save_timer", lambda: MagicMock())
@@ -259,15 +260,30 @@ class TestSkillsPage:
             "---\nname: demo\n---\n# 标题\n\n正文", encoding="utf-8"
         )
         (tmp_path / "notes.txt").write_text("hello", encoding="utf-8")
+        (tmp_path / "notes.md").write_text("# 子文件", encoding="utf-8")
         card = self._card([{"name": "demo", "description": "D", "path": str(tmp_path)}])
         detail = card._skill_detail("demo")
         assert detail["name"] == "demo"
+        assert detail["skill_md"] == "SKILL.md"
         assert "<h1>" in detail["html"] and "标题" in detail["html"]
         assert "name: demo" not in detail["html"]
         assert any(f["path"] == "notes.txt" for f in detail["files"])
         assert card._skill_file("demo", "notes.txt")["text"] == "hello"
+        md_preview = card._skill_file("demo", "notes.md")
+        assert md_preview["text"].startswith("# 子文件")
+        assert "<h1>" in md_preview["html"]
 
     def test_detail_rejects_path_traversal(self, tmp_path):
         (tmp_path / "SKILL.md").write_text("# x", encoding="utf-8")
         card = self._card([{"name": "demo", "description": "", "path": str(tmp_path)}])
         assert "error" in card._skill_file("demo", "../outside.txt")
+
+    def test_sync_skill_states_pushes_values(self, monkeypatch):
+        card = self._card([{"name": "a", "description": ""}, {"name": "b", "description": ""}])
+        card.cfg = MagicMock()
+        card.cfg.llm_enabled_skills.value = ["a"]
+        section = MagicMock()
+        card.__dict__["skillsWebSection"] = section
+        monkeypatch.setattr(card, "_refresh_skills_summary", lambda: None)
+        card._sync_skill_states()
+        section.push_values.assert_called_once_with({"skill:a": True, "skill:b": False})

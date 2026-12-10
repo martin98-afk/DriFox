@@ -543,6 +543,7 @@ mark.hl {
 }
 .skill-detail[hidden] { display: none; }
 .skill-detail-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.skill-detail-label { font-size: .8em; font-weight: 600; color: var(--text-muted); }
 .skill-detail-path {
     flex: 1;
     min-width: 0;
@@ -590,39 +591,100 @@ mark.hl {
     color: var(--text-secondary);
 }
 .skill-md a { color: var(--accent); text-decoration: underline; }
-.skill-files { margin-top: 12px; }
-.skill-files-title { margin-bottom: 6px; font-size: .8em; font-weight: 600; color: var(--text-muted); }
-.skill-file-list { display: flex; flex-wrap: wrap; gap: 6px; }
-.skill-file {
-    padding: 4px 9px;
+.skill-detail-body {
+    display: flex;
+    gap: 12px;
+    height: 520px;
+    margin-top: 8px;
+}
+.skill-tree {
+    flex: 0 0 220px;
+    min-width: 0;
+    overflow: auto;
+    padding: 6px;
     border: 1px solid var(--border);
-    border-radius: 6px;
+    border-radius: 8px;
+    background: var(--hover);
+}
+.skill-tree-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 6px;
+    border-radius: 5px;
+    color: var(--text-secondary);
+    font-size: .82em;
+    white-space: nowrap;
+    cursor: pointer;
+}
+.skill-tree-row:hover { background: var(--selected); color: var(--text); }
+.skill-tree-row[aria-selected="true"] { background: var(--selected); color: var(--text); }
+.skill-tree-row.dir { color: var(--text); font-weight: 600; }
+.skill-tree-chevron {
+    flex: 0 0 auto;
+    width: 6px;
+    height: 6px;
+    border: solid var(--text-muted);
+    border-width: 0 1.4px 1.4px 0;
+    transform: rotate(-45deg);
+    transition: transform .15s;
+}
+.skill-tree-row[aria-expanded="true"] .skill-tree-chevron { transform: rotate(45deg); }
+.skill-tree-spacer { flex: 0 0 auto; width: 6px; }
+.skill-tree-name { overflow: hidden; text-overflow: ellipsis; }
+.skill-tree-children[hidden] { display: none; }
+.skill-preview {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+}
+.skill-preview-head {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    color: var(--text-muted);
+    font-size: .8em;
+}
+.skill-preview-path {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+}
+.skill-preview-body { flex: 1; overflow: auto; padding: 10px 12px; }
+.skill-preview-text {
+    margin: 0;
+    padding: 0;
+    border: 0;
     background: transparent;
     color: var(--text-secondary);
-    font: inherit;
-    font-size: .8em;
-    cursor: pointer;
-    transition: background .15s, color .15s, border-color .15s;
-}
-.skill-file:hover { background: var(--hover); color: var(--text); border-color: var(--border-strong); }
-.skill-file[aria-selected="true"] { border-color: var(--accent); color: var(--text); }
-.skill-file-body {
-    max-height: 320px;
-    margin-top: 8px;
-    padding: 8px 10px;
-    overflow: auto;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    background: var(--hover);
-    color: var(--text-secondary);
     font-family: 'JetBrains Mono', ui-monospace, monospace;
-    font-size: .78em;
+    font-size: .82em;
     line-height: 1.55;
     white-space: pre-wrap;
     word-break: break-word;
 }
-.skill-file-body[hidden] { display: none; }
+.skill-preview-image {
+    display: block;
+    max-width: 100%;
+    max-height: 100%;
+    margin: auto;
+    object-fit: contain;
+}
 .skill-detail-loading { padding: 4px 0; font-size: .84em; color: var(--text-muted); }
+@media (max-width: 760px) {
+    .skill-detail-body { flex-direction: column; height: auto; }
+    .skill-tree { flex: 0 0 auto; max-height: 200px; }
+    .skill-preview { height: 360px; }
+}
 @media (max-width: 720px) {
     .plugins-summary { display: none; }
     .plugin-item-name { flex-basis: 120px; }
@@ -1085,6 +1147,35 @@ function highlightInto(node, text, query) {
         found = true;
     }
     if (!found) node.textContent = text;
+}
+
+// 对已渲染的 HTML（技能详情）做文本节点级高亮，不破坏标签结构
+function highlightTextNodes(root, query) {
+    const q = (query || '').trim();
+    if (!q) return;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    const lq = q.toLowerCase();
+    for (const node of nodes) {
+        const text = node.nodeValue || '';
+        const lower = text.toLowerCase();
+        let idx = lower.indexOf(lq);
+        if (idx < 0) continue;
+        const frag = document.createDocumentFragment();
+        let pos = 0;
+        while (idx >= 0) {
+            if (idx > pos) frag.appendChild(document.createTextNode(text.slice(pos, idx)));
+            const mark = document.createElement('mark');
+            mark.className = 'hl';
+            mark.textContent = text.slice(idx, idx + q.length);
+            frag.appendChild(mark);
+            pos = idx + q.length;
+            idx = lower.indexOf(lq, pos);
+        }
+        if (pos < text.length) frag.appendChild(document.createTextNode(text.slice(pos)));
+        node.parentNode.replaceChild(frag, node);
+    }
 }
 
 // Servo 不实现 text-overflow/line-clamp：按实际宽度二分截断，尾部补省略号。
@@ -1849,54 +1940,166 @@ function makeGroups(row) {
             return;
         }
         const head = el('div', 'skill-detail-head');
-        head.appendChild(el('span', 'skill-files-title', '技能详情'));
+        head.appendChild(el('span', 'skill-detail-label', '技能详情'));
         const path = el('span', 'skill-detail-path', data.path || '');
         path.title = data.path || '';
         head.appendChild(path);
         host.appendChild(head);
 
-        const md = el('div', 'skill-md');
-        md.innerHTML = data.html || '<p>（没有 SKILL.md 内容）</p>';
-        host.appendChild(md);
+        const body = el('div', 'skill-detail-body');
+        const tree = el('div', 'skill-tree');
+        const preview = el('div', 'skill-preview');
+        const previewHead = el('div', 'skill-preview-head');
+        const previewPath = el('span', 'skill-preview-path', '');
+        const previewSize = el('span', null, '');
+        previewHead.appendChild(previewPath);
+        previewHead.appendChild(previewSize);
+        const previewBody = el('div', 'skill-preview-body');
+        preview.appendChild(previewHead);
+        preview.appendChild(previewBody);
+        body.appendChild(tree);
+        body.appendChild(preview);
+        host.appendChild(body);
 
         const files = data.files || [];
-        const filesBox = el('div', 'skill-files');
-        filesBox.appendChild(el('div', 'skill-files-title', '配套文件 (' + files.length + ')'));
-        const fileList = el('div', 'skill-file-list');
-        const body = el('pre', 'skill-file-body');
-        body.hidden = true;
-        for (const file of files) {
-            const btn = el('button', 'skill-file', file.path + ' · ' + formatSize(file.size));
-            btn.type = 'button';
-            btn.title = file.path;
-            btn.addEventListener('click', () => {
-                for (const other of fileList.querySelectorAll('.skill-file')) {
-                    other.setAttribute('aria-selected', 'false');
-                }
-                btn.setAttribute('aria-selected', 'true');
-                body.hidden = false;
-                body.textContent = '正在读取…';
-                if (!bridge) return;
-                bridge.detailFile(row.key, item.label, file.path, function (raw) {
-                    let payload = {};
-                    try {
-                        payload = JSON.parse(raw) || {};
-                    } catch (e) {
-                        payload = { error: '读取失败' };
+        const skillMd = data.skill_md || 'SKILL.md';
+        const skillFile = files.find(f => f.path === skillMd);
+        let selectedRow = null;
+
+        const bindLinks = (root) => {
+            for (const a of root.querySelectorAll('a')) {
+                const href = a.getAttribute('href') || '';
+                a.addEventListener('click', (e) => {
+                    e.preventDefault();
+                    if (!href || href.startsWith('#')) return;
+                    if (/^(https?:|mailto:)/i.test(href)) {
+                        if (bridge) bridge.invoke('skill:open:' + href);
+                        return;
                     }
-                    if (payload.error) body.textContent = payload.error;
-                    else if (payload.binary) body.textContent = '二进制文件，不在设置页预览';
-                    else if (payload.truncated) body.textContent = '文件超过 256KB，不在设置页预览';
-                    else body.textContent = payload.text || '（空文件）';
+                    const rel = href.replace(/^\\.\\//, '');
+                    const target = [...tree.querySelectorAll('.skill-tree-row[title]')].find(
+                        r => r.title === rel || r.title.endsWith('/' + rel)
+                    );
+                    if (target) target.click();
+                });
+            }
+        };
+
+        const showPreview = (rel, payload) => {
+            previewPath.textContent = rel;
+            previewPath.title = rel;
+            previewSize.textContent =
+                payload && payload.size != null ? formatSize(payload.size) : '';
+            previewBody.textContent = '';
+            if (!payload) {
+                previewBody.appendChild(el('div', 'skill-detail-loading', '读取失败'));
+            } else if (payload.error) {
+                previewBody.appendChild(el('div', 'skill-detail-loading', payload.error));
+            } else if (payload.image) {
+                const img = el('img', 'skill-preview-image');
+                img.src = payload.image;
+                img.alt = rel;
+                previewBody.appendChild(img);
+            } else if (payload.html) {
+                const md = el('div', 'skill-md');
+                md.innerHTML = payload.html;
+                previewBody.appendChild(md);
+                bindLinks(md);
+                highlightTextNodes(md, keyword);
+            } else if (payload.binary) {
+                previewBody.appendChild(
+                    el('div', 'skill-detail-loading', '二进制文件，不在设置页预览')
+                );
+            } else if (payload.truncated) {
+                previewBody.appendChild(
+                    el('div', 'skill-detail-loading', '文件超过 256KB，不在设置页预览')
+                );
+            } else {
+                previewBody.appendChild(
+                    el('pre', 'skill-preview-text', payload.text || '（空文件）')
+                );
+                highlightTextNodes(previewBody, keyword);
+            }
+            reportHeight();
+        };
+
+        const selectFile = (rel, rowEl) => {
+            if (selectedRow) selectedRow.setAttribute('aria-selected', 'false');
+            selectedRow = rowEl;
+            if (rowEl) rowEl.setAttribute('aria-selected', 'true');
+            if (rel === skillMd) {
+                showPreview(rel, { html: data.html, size: skillFile ? skillFile.size : 0 });
+                return;
+            }
+            showPreview(rel, null);
+            if (!bridge) return;
+            bridge.detailFile(row.key, item.label, rel, function (raw) {
+                let payload = {};
+                try {
+                    payload = JSON.parse(raw) || {};
+                } catch (e) {
+                    payload = { error: '读取失败' };
+                }
+                showPreview(rel, payload);
+            });
+        };
+
+        const root = { dirs: new Map(), files: [] };
+        for (const file of files) {
+            const parts = (file.path || '').split('/');
+            let node = root;
+            for (let i = 0; i < parts.length - 1; i += 1) {
+                if (!node.dirs.has(parts[i])) {
+                    node.dirs.set(parts[i], { dirs: new Map(), files: [] });
+                }
+                node = node.dirs.get(parts[i]);
+            }
+            node.files.push({ name: parts[parts.length - 1], path: file.path, size: file.size });
+        }
+
+        let defaultRow = null;
+        const renderTree = (node, container, depth) => {
+            const dirNames = [...node.dirs.keys()].sort((a, b) => a.localeCompare(b));
+            for (const name of dirNames) {
+                const row = el('div', 'skill-tree-row dir');
+                row.style.paddingLeft = 6 + depth * 12 + 'px';
+                row.setAttribute('aria-expanded', 'true');
+                row.appendChild(el('span', 'skill-tree-chevron'));
+                row.appendChild(el('span', 'skill-tree-name', name));
+                const children = el('div', 'skill-tree-children');
+                container.appendChild(row);
+                container.appendChild(children);
+                renderTree(node.dirs.get(name), children, depth + 1);
+                row.addEventListener('click', () => {
+                    const open = row.getAttribute('aria-expanded') === 'true';
+                    row.setAttribute('aria-expanded', open ? 'false' : 'true');
+                    children.hidden = open;
                     reportHeight();
                 });
-                reportHeight();
-            });
-            fileList.appendChild(btn);
+            }
+            const fileNodes = node.files.slice().sort((a, b) => a.name.localeCompare(b.name));
+            for (const file of fileNodes) {
+                const row = el('div', 'skill-tree-row');
+                row.style.paddingLeft = 6 + depth * 12 + 'px';
+                row.appendChild(el('span', 'skill-tree-spacer'));
+                row.appendChild(el('span', 'skill-tree-name', file.name));
+                row.title = file.path;
+                container.appendChild(row);
+                row.addEventListener('click', () => selectFile(file.path, row));
+                if (file.path === skillMd) defaultRow = row;
+            }
+        };
+        renderTree(root, tree, 0);
+        if (defaultRow) {
+            selectFile(skillMd, defaultRow);
+            const top =
+                defaultRow.getBoundingClientRect().top -
+                tree.getBoundingClientRect().top +
+                tree.scrollTop;
+            tree.scrollTop = Math.max(0, top - 6);
+        } else {
+            showPreview(skillMd, { html: data.html, size: 0 });
         }
-        filesBox.appendChild(fileList);
-        filesBox.appendChild(body);
-        host.appendChild(filesBox);
         reportHeight();
     };
 

@@ -2981,6 +2981,7 @@ class LLMSettingsCard(SystemCardFrame):
             self._skills_schema(),
             values_provider=self._skills_values,
             writers={"*": self._write_skill_value},
+            actions={"*": self._skill_action},
             detail_providers={"skills": self._skill_detail},
             file_providers={"skills": self._skill_file},
             parent=self,
@@ -3080,9 +3081,24 @@ class LLMSettingsCard(SystemCardFrame):
             "name": name,
             "description": entry.get("description", ""),
             "path": str(root),
-            "html": self._render_skill_markdown(content),
+            "skill_md": md_file.name if md_file.is_file() else "SKILL.md",
+            "html": self._render_skill_markdown(content, root),
             "files": self._skill_files(root),
         }
+
+    def _skill_action(self, action: str) -> None:
+        """技能详情里的外链：交给系统浏览器，不在设置页内导航"""
+        if not action.startswith("skill:open:"):
+            return
+        url = action[len("skill:open:") :]
+        if not url.lower().startswith(("http://", "https://", "mailto:")):
+            return
+        try:
+            import webbrowser
+
+            webbrowser.open(url)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[LLMSettingsCard] 打开链接失败 {url}: {e}")
 
     def _skill_file(self, name: str, rel: str) -> dict:
         """读取技能目录内单个文件（文本预览，256KB 上限，二进制不返回内容）"""
@@ -3105,14 +3121,37 @@ class LLMSettingsCard(SystemCardFrame):
             size = 0
         if size > 256 * 1024:
             return {"size": size, "truncated": True, "text": ""}
+        suffix = target.suffix.lower()
+        if suffix in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp"}:
+            import base64
+
+            mimes = {
+                ".png": "image/png",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".gif": "image/gif",
+                ".webp": "image/webp",
+                ".svg": "image/svg+xml",
+                ".bmp": "image/bmp",
+            }
+            data = target.read_bytes()
+            mime = mimes.get(suffix, "application/octet-stream")
+            return {
+                "size": size,
+                "image": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}",
+            }
         data = target.read_bytes()
         if b"\x00" in data[:4096]:
             return {"size": size, "binary": True}
-        return {"size": size, "text": data.decode("utf-8", errors="replace")}
+        text = data.decode("utf-8", errors="replace")
+        result = {"size": size, "text": text}
+        if suffix in {".md", ".markdown"}:
+            result["html"] = LLMSettingsCard._render_skill_markdown(text, root)
+        return result
 
     @staticmethod
-    def _render_skill_markdown(text: str) -> str:
-        """SKILL.md → 净化后的 HTML（去掉 frontmatter 与 style/script）"""
+    def _render_skill_markdown(text: str, root=None) -> str:
+        """SKILL.md → 净化后的 HTML（去掉 frontmatter 与 style/script，内联本地图片）"""
         import re
         from html import escape
 
@@ -3133,9 +3172,54 @@ class LLMSettingsCard(SystemCardFrame):
         try:
             from app.widgets.card_render_core import _sanitize_widget_html
 
-            return _sanitize_widget_html(html) or f"<pre>{escape(body)}</pre>"
+            html = _sanitize_widget_html(html) or f"<pre>{escape(body)}</pre>"
         except Exception:  # noqa: BLE001 - 净化器不可用时只给纯文本
             return f"<pre>{escape(body)}</pre>"
+        if root is not None:
+            html = LLMSettingsCard._inline_skill_images(html, root)
+        return html
+
+    @staticmethod
+    def _inline_skill_images(html: str, root) -> str:
+        """把技能目录内的相对图片改成 data URI（Servo 文档在临时目录，相对路径取不到）"""
+        import base64
+        import re
+        from pathlib import Path
+        from urllib.parse import unquote
+
+        try:
+            base = Path(root).resolve()
+        except Exception:  # noqa: BLE001
+            return html
+        mimes = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".gif": "image/gif",
+            ".webp": "image/webp",
+            ".svg": "image/svg+xml",
+            ".bmp": "image/bmp",
+        }
+        pattern = re.compile(r'(<img\b[^>]*\bsrc=["\'])([^"\']+)(["\'])', re.I)
+
+        def repl(match):
+            src = unquote(match.group(2))
+            if src.startswith(("data:", "http://", "https://", "file:", "//")):
+                return match.group(0)
+            try:
+                path = (base / src).resolve()
+                path.relative_to(base)
+                if not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
+                    return match.group(0)
+                mime = mimes.get(path.suffix.lower())
+                if not mime:
+                    return match.group(0)
+                data = base64.b64encode(path.read_bytes()).decode("ascii")
+                return f"{match.group(1)}data:{mime};base64,{data}{match.group(3)}"
+            except Exception:  # noqa: BLE001 - 单张图失败不影响正文
+                return match.group(0)
+
+        return pattern.sub(repl, html)
 
     @staticmethod
     def _skill_files(root) -> list:
@@ -3153,7 +3237,7 @@ class LLMSettingsCard(SystemCardFrame):
                 except OSError:
                     size = 0
                 files.append({"path": rel.as_posix(), "size": size})
-                if len(files) >= 200:
+                if len(files) >= 1000:
                     break
         except Exception:  # noqa: BLE001 - 目录不可读时返回空清单
             pass

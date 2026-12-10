@@ -15,6 +15,7 @@
 - **Servo 触控板手势** (`app/widgets/servo_view.py`): macOS 捏合走 `ZoomNativeGesture`（有 `controlWheel` 接收方则转发，否则直接 `setPageZoom`），并拦截 TouchPad 类型的 QTouchEvent，避免原生捏合与原始触控坐标叠加成双倍缩放。
 
 ### 🐛 问题修复 (Bug Fixes)
+- 修复 Servo 网页滚动条的左键拖动。移出网页后仍可沿滑轨方向调整位置，在外部松开即可结束拖动。
 - **Servo 消息卡折叠错位与延迟** (`app/widgets/render/group_dom.py` · `app/widgets/card_viewers.py`): 长卡片固定定位正文绘制基准，避免焦点滚动叠加 Qt 分段偏移；折叠期间按 50ms 合并高度测量并将动画从 180ms 缩短到 120ms，减少整页布局读取和重复高度报告。
 - **Servo 标签页切回空白** (`app/widgets/servo_view.py`): 暂停帧会将宿主 viewport 缩至 1×1；恢复时即使 Qt 控件尺寸没变，也强制先重发 viewport 尺寸再解除暂停，避免画面留在 1×1 直到窗口 resize。
 - **Servo 长卡片不可见区域卡死** (`app/widgets/servo_view.py`): 原实现等 Qt `paintEvent` 才发 `presented` 释放共享缓冲，父控件裁剪会挡住不可见区域的更新，进而卡住整个 Servo 页面。改为像素复制完成即 `_send("presented")`，并移除 `_frame_pending` 状态。

@@ -342,21 +342,40 @@ def test_scrollbar_draws_and_drags(qtbot, qapp, nested):
     move(x - 20, y, Qt.NoButton)
     qtbot.waitUntil(lambda: color_at(x, y), timeout=7000)
     qtbot.mousePress(view, Qt.LeftButton, pos=QPoint(x, y))
-    move(x, y + 60, Qt.LeftButton)
-    qtbot.mouseRelease(view, Qt.LeftButton, pos=QPoint(x, y + 60))
+    # Qt 会把拖动期间的视口外事件送回按下时的控件。
+    outside_x = view.width() + 30
+    move(outside_x, y + 30, Qt.LeftButton)
+    qtbot.waitUntil(lambda: color_at(x, y + 30) and not color_at(x, y))
+    move(outside_x, y + 60, Qt.LeftButton)
+    qtbot.waitUntil(lambda: color_at(x, y + 60) and not color_at(x, y + 30))
+    qtbot.mouseRelease(view, Qt.LeftButton, pos=QPoint(outside_x, y + 60))
     target = "document.querySelector('section')" if nested else "document.scrollingElement"
-    qtbot.waitUntil(lambda: color_at(x, y + 60))
     result = []
     view.runJavaScript(f"{target}.scrollTop", result.append)
     qtbot.waitUntil(lambda: bool(result))
     assert result[0] > 200
-    assert not color_at(x, y)
+
+    # 回到页面后，等 DOM 实际收到移动，再检查按键和滚动位置。
+    view.runJavaScript("window.addEventListener('mousemove', e => window.returnButtons = e.buttons, {once:true})")
+    move(x, y, Qt.NoButton)
+    returned = []
+
+    def read_return():
+        view.runJavaScript(f"[window.returnButtons, {target}.scrollTop]", returned.append)
+        qtbot.waitUntil(lambda: bool(returned))
+        buttons, offset = returned.pop()
+        if buttons is None:
+            return False
+        assert (buttons, offset) == (0, result[0])
+        return True
+
+    qtbot.waitUntil(read_return)
 
     x, y = (12, 114) if nested else (12, 174)
     qtbot.waitUntil(lambda: color_at(x, y))
     qtbot.mousePress(view, Qt.LeftButton, pos=QPoint(x, y))
-    move(x + 65, y, Qt.LeftButton)
-    qtbot.mouseRelease(view, Qt.LeftButton, pos=QPoint(x + 65, y))
+    move(x + 65, -20, Qt.LeftButton)
+    qtbot.mouseRelease(view, Qt.LeftButton, pos=QPoint(x + 65, -20))
     qtbot.waitUntil(lambda: color_at(x + 65, y) and not color_at(x, y))
     result.clear()
     view.runJavaScript(f"{target}.scrollLeft", result.append)
