@@ -131,6 +131,12 @@ def test_full_reply_scrolls_with_chat_and_hits_visible_content(qtbot):
         reportHeight();
     })()""")
     qtbot.waitUntil(lambda: view.height() > 48070)
+    # Qt 定位整卡阅读位置后，网页焦点滚动不应再叠加根文档偏移。
+    js("document.querySelector('summary').focus()")
+    assert js("[window.scrollY, document.body.scrollTop]") == [0, 0]
+    # 页尾标题获取焦点时，Qt 外层负责阅读位置，网页不能再叠加一层根滚动。
+    js("document.querySelector('summary').focus()")
+    assert js("[window.scrollY, document.body.scrollTop]") == [0, 0]
     area.verticalScrollBar().setValue(area.verticalScrollBar().maximum())
     qtbot.waitUntil(lambda: view._paint_y > 46000 and view._band_pending is None)
     # summary 在 Qt 整卡中的位置固定，展开会改变可见分段的起点。

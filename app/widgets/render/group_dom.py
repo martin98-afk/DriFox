@@ -75,11 +75,7 @@ function reportGroupHeightAfterLayout() {
     groupReportFrame = requestAnimationFrame(function() {
         groupReportFrame = requestAnimationFrame(function() {
             groupReportFrame = 0;
-            var body = document.body;
-            if (body) {
-                void body.offsetHeight;
-                void document.documentElement.offsetHeight;
-            }
+            if (foldFrames.size) return;  // 新点击已启动动画，由最后完成的折叠复测。
             // Keep the layout-derived value authoritative for a short settling
             // window. A follow-up ResizeObserver callback can otherwise read
             // Servo's stale scrollHeight and expand the Qt card again.
@@ -97,7 +93,7 @@ function stepFolds(now) {
     foldFrame = 0;
     let finished = false;
     for (const [node, motion] of foldFrames) {
-        const t = Math.min(1, Math.max(0, (now - motion.start) / 180));
+        const t = Math.min(1, Math.max(0, (now - motion.start) / 120));
         if (!node.isConnected || t === 1) {
             cancelFold(node);
             motion.finish();
@@ -107,19 +103,17 @@ function stepFolds(now) {
             node.style.setProperty('--dfx-fold-height', height + 'px');
         }
     }
-    const height = document.body.scrollHeight;
-    // Qt applies each group_height report to the viewer's fixed height and relayouts
-    // the chat list. Reporting every animation frame makes all visible message text
-    // shift with the 60 Hz height changes. Match the tool-section transition cadence,
-    // while always sending the exact final height when the fold completes.
-    if (finished) {
+    // 只在向 Qt 提交的节拍读取几何，避免每次写动画样式后强制整页排版。
+    if (finished && !foldFrames.size) {
         reportGroupHeightAfterLayout();
+    } else if (now - lastFoldReportAt >= 50) {
         lastFoldReportAt = now;
-    } else if (height !== lastFoldHeight && now - lastFoldReportAt >= 50) {
-        reportHeight(true);
-        lastFoldReportAt = now;
+        const height = document.body.scrollHeight;
+        if (height !== lastFoldHeight) {
+            lastFoldHeight = height;
+            reportHeight(true);
+        }
     }
-    lastFoldHeight = height;
     if (foldFrames.size) foldFrame = requestAnimationFrame(stepFolds);
 }
 let lastFoldHeight = -1;
@@ -131,6 +125,10 @@ function startFold(node, from, to, opened, finish) {
         finish();
         reportGroupHeightAfterLayout();
         return;
+    }
+    if (!foldFrames.size) {
+        lastFoldHeight = -1;
+        lastFoldReportAt = -Infinity;
     }
     node.style.setProperty('--dfx-fold-height', from + 'px');
     node.setAttribute('data-fold-motion', '');
@@ -182,7 +180,6 @@ window._applyMessageGroups = function(groups, streaming, layoutKey) {
                 if (opened && panel.hasAttribute('data-live') && panel._followTail && panel.clientHeight) {
                     _followGroupTail(panel);
                 }
-                reportHeight();
             };
         }
         buttons.delete(key);

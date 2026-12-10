@@ -2991,7 +2991,10 @@ class CodeWebViewer(ServoView):
                 html.dfx-full-card body {{
                     max-height: none;
                     overflow: hidden;
-                    position: relative;
+                    /* 限定整卡的绘制起点。聚焦折叠标题时，根滚动不能叠加到 Qt 分段偏移上。 */
+                    position: fixed;
+                    left: 0;
+                    right: 0;
                     top: var(--dfx-page-top, 0px);
                     padding-right: 14px;
                 }}
@@ -7190,7 +7193,7 @@ class CodeWebViewer(ServoView):
                     // getBoundingClientRect 在 html{{overflow:hidden}} 下
                     // 返回视口高度而非内容高度，导致卡片无法完全展开。
                     const _b = document.body;
-                    if (!_b) return;
+                    if (!_b || (explicitToggle !== true && (foldFrames.size || groupReportFrame))) return;
                     const h = performance.now() < (window._groupFinalHeightUntil || 0) &&
                         document.querySelector('.dfx-group-body[data-group-hidden]')
                         ? Math.max(_b.offsetHeight, _b.clientHeight)
@@ -7219,9 +7222,13 @@ class CodeWebViewer(ServoView):
                     // （池化误清 / 渲染链路停摆 / JS 注入失败等各类根因）并自动补渲。
                     // 查询失败发 -1：Python 侧视作"未知"，哨兵不动作（旧骨架无此字段同效）。
                     var _cl = -1;
+                    var _cpText = '';
                     try {{
                         var _cpL = document.getElementById('content-placeholder');
-                        if (_cpL) _cl = (_cpL.textContent || '').length;
+                        if (_cpL) {{
+                            _cpText = _cpL.textContent || '';
+                            _cl = _cpText.length;
+                        }}
                     }} catch (_e2) {{}}
                     // [T38] 空正文折叠：长工具循环期间正文无内容却仍占一块空白，
                     // 被误读为"白屏"。无可见文本且无实体内容（图片/公式/表格/图表/
@@ -7230,10 +7237,9 @@ class CodeWebViewer(ServoView):
                     try {{
                         var _cpE = document.getElementById('content-placeholder');
                         if (_cpE) {{
-                            var _hasText = ((_cpE.textContent || '').trim().length > 0);
-                            var _hasSolid = _hasText || _cpE.querySelectorAll(
+                            var _hasSolid = /\\S/.test(_cpText) || !!_cpE.querySelector(
                                 'img,video,canvas,table,pre,svg,.katex,.code-block,[data-fence],iframe'
-                            ).length > 0;
+                            );
                             var _blank = !_hasSolid;
                             if (_blank !== _cpE._blankState) {{
                                 _cpE._blankState = _blank;
@@ -7642,7 +7648,11 @@ class CodeWebViewer(ServoView):
                 function _toggleToolSection(sep, evt) {{
                     var toolSection = document.getElementById('tool-section');
                     if (!sep || !toolSection) return;
-                    if (evt) {{ evt.stopPropagation(); evt.preventDefault(); }}
+                    if (evt) {{
+                        evt.stopPropagation();
+                        evt.preventDefault();
+                        console.log('pywebview_action:group_toggle');
+                    }}
                     var collapsed = toolSection.getAttribute('data-collapsed') === 'true';
                     var toolContent = document.getElementById('tool-content');
                     const from = toolContent.getBoundingClientRect().height;
@@ -7698,6 +7708,10 @@ class CodeWebViewer(ServoView):
                     // 保留 summary 内链接和按钮的原生行为。带 name 的互斥组由浏览器处理。
                     const detailSummary = e.target.closest?.('summary');
                     const detail = detailSummary?.parentElement;
+                    if (detail?.localName === 'details' && !e.defaultPrevented &&
+                        !e.target.closest('a,button,input,select,textarea,[contenteditable]')) {{
+                        console.log('pywebview_action:group_toggle');
+                    }}
                     if (!e.defaultPrevented && detail?.localName === 'details' && !detail.hasAttribute('name') &&
                         detail.querySelector(':scope > summary') === detailSummary &&
                         !e.target.closest('a,button,input,select,textarea,[contenteditable]') &&
@@ -7756,6 +7770,7 @@ class CodeWebViewer(ServoView):
                     if (summary) {{
                         const block = summary.closest('.cm-collapsible');
                         if (block) {{
+                            console.log('pywebview_action:group_toggle');
                             const _expand = block.dataset.expanded !== 'true';
                             // 懒注入块：body 内容还没构造，先向 Python 请求，注入后再展开
                             // （展开动画读 body.scrollHeight，DOM 必须先有内容）。

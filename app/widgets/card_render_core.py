@@ -4053,7 +4053,9 @@ _SKELETON_CACHE_MAX = 48
 # v153：替换流式正文时保留 HTML 动画和交互 iframe。
 # v154：分组折叠终值高度延迟两个布局帧再报告，避免 Servo 在大幅收起后
 # 仍返回旧 scrollHeight，导致 Qt 外层卡片暂时保留大片空白。
-_SKELETON_CACHE_VERSION = 154
+# v155：整卡绘制起点固定到 Servo 视口，折叠标题获取焦点时保持 Qt 分段坐标。
+# v156：高度通道与折叠动画共用的 DOM 骨架协议。
+_SKELETON_CACHE_VERSION = 156
 
 
 def _js_literal(value) -> str:
