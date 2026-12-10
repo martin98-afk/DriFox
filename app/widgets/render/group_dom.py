@@ -66,6 +66,24 @@ document.addEventListener('mousedown', function() { document.body.classList.remo
 // 同一页上的折叠框共享一拍。所有高度写完才读取页面高度并通知 Qt。
 const foldFrames = new Map();
 let foldFrame = 0;
+let groupReportFrame = 0;
+function reportGroupHeightAfterLayout() {
+    // Servo may deliver the DOM mutation and the scrollHeight cache on adjacent
+    // layout ticks. Wait for two frames so a large fold cannot report its old
+    // document height to the Qt host.
+    if (groupReportFrame) cancelAnimationFrame(groupReportFrame);
+    groupReportFrame = requestAnimationFrame(function() {
+        groupReportFrame = requestAnimationFrame(function() {
+            groupReportFrame = 0;
+            var body = document.body;
+            if (body) {
+                void body.offsetHeight;
+                void document.documentElement.offsetHeight;
+            }
+            reportHeight(true);
+        });
+    });
+}
 function cancelFold(node) {
     foldFrames.delete(node);
     node.removeAttribute('data-fold-motion');
@@ -90,7 +108,10 @@ function stepFolds(now) {
     // the chat list. Reporting every animation frame makes all visible message text
     // shift with the 60 Hz height changes. Match the tool-section transition cadence,
     // while always sending the exact final height when the fold completes.
-    if (finished || (height !== lastFoldHeight && now - lastFoldReportAt >= 50)) {
+    if (finished) {
+        reportGroupHeightAfterLayout();
+        lastFoldReportAt = now;
+    } else if (height !== lastFoldHeight && now - lastFoldReportAt >= 50) {
         reportHeight(true);
         lastFoldReportAt = now;
     }
@@ -104,7 +125,7 @@ function startFold(node, from, to, opened, finish) {
     if (Math.abs(from - to) < 1 || Math.max(from, to) > 4000 ||
         matchMedia('(prefers-reduced-motion: reduce)').matches) {
         finish();
-        reportHeight(true);
+        reportGroupHeightAfterLayout();
         return;
     }
     node.style.setProperty('--dfx-fold-height', from + 'px');

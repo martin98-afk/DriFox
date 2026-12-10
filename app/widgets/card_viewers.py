@@ -1541,44 +1541,53 @@ class CodeWebViewer(ServoView):
         top = max(0, min(limit, visible.top() - max(0, surface - visible.height()) // 2))
         if top == current:
             return
-        token = secrets.token_hex(8)
-        self._band_pending = token
+        # Servo 0.8 的普通帧没有布局序号，evaluate 和 rAF 回执均可能领先于合成。
+        # 同一次样式更新在视口角上画一个临时标记。收到带标记的帧后撤下，
+        # 接下来的干净帧才属于新位置。切换期间 Qt 继续在原位显示上次的图像。
+        marker = secrets.token_bytes(3) + b"\xff"
+        self._band_pending = marker
         self._band_target = top
+        self._band_marker_seen = False
 
         def positioned(ok):
-            if sip.isdeleted(self):
-                return
-            if ok:
-                # 无条件同步：页面平移已在 JS 里生效，_paint_y 必须跟上。
-                # 若只在 token 匹配时更新，_band_ready 先到时清掉 pending，
-                # 本回调后到被丢弃 → _paint_y 永远停在旧值，hover 坐标
-                # 整体偏移一个平移量（用户报告 tooltip 与鼠标差 240px）。
-                self._paint_y = top
-            if self._band_pending != token:
-                return
-            if not ok:
+            if not sip.isdeleted(self) and not ok and self._band_pending == marker:
                 self._band_pending = None
                 self._band_input.clear()
-            self.update()
+                self.update()
 
-        # 普通帧继续绘制。等页面走过一次渲染周期后，才对新位置发鼠标事件。
-        # take_screenshot 会等所有字体、图片等资源就绪，不能用它同步流式页。
         self.runJavaScript(
-            f"document.documentElement.style.setProperty('--dfx-page-top', '-{top / self._zoom}px'); "
-            f"requestAnimationFrame(() => requestAnimationFrame(() => console.log('pywebview_band:{token}'))); true",
+            f"""(() => {{
+                const root = document.documentElement;
+                const marker = document.createElement('div');
+                marker.setAttribute('aria-hidden', 'true');
+                marker.style.cssText = 'all:initial!important;position:fixed!important;left:0!important;'
+                    + 'top:0!important;width:8px!important;height:8px!important;pointer-events:none!important;'
+                    + 'z-index:2147483647!important;background:#{marker[:3].hex()}!important;';
+                root.appendChild(marker);
+                window._dfxBandMarker = marker;
+                root.style.setProperty('--dfx-page-top', '-{top / self._zoom}px');
+                return true;
+            }})()""",
             positioned,
         )
 
-    def _band_ready(self, token):
-        if token != self._band_pending:
+    def _present_frame(self, pixels, width, height, first=0, end=None, generation=None):
+        marker = self._band_pending
+        if marker is None:
+            return super()._present_frame(pixels, width, height, first, end, generation)
+        # 共享映射始终保留完整 RGBA，pipe 回退也提供完整帧。
+        marked = pixels[:4] == marker
+        if marked or not self._band_marker_seen:
+            self._send("presented")
+            if marked and not self._band_marker_seen:
+                self._band_marker_seen = True
+                self.runJavaScript("window._dfxBandMarker?.remove(); delete window._dfxBandMarker")
             return
-        # evaluate 回执（positioned）可能晚于本 console 消息到达。
-        # _paint_y 未同步时补发鼠标事件会按旧平移换算，坐标整体偏移；
-        # 等 _paint_y 到位再补发（下一轮事件循环重试）。
-        if self._paint_y != self._band_target:
-            QTimer.singleShot(16, lambda: self._band_ready(token))
-            return
+
+        self._paint_y = self._band_target
         self._band_pending = None
+        # 中间帧已经确认并丢弃，共享映射的脏行相对上一张宿主帧，必须完整复制。
+        super()._present_frame(pixels, width, height, generation=generation)
         self._sync_visible_band()
         if self._band_pending is None:
             for command, point, fields in self._band_input:
@@ -1712,9 +1721,7 @@ class CodeWebViewer(ServoView):
         if not self._console_prefix or not text.startswith(self._console_prefix) or self._page is None:
             return
         message = text[len(self._console_prefix):]
-        if message.startswith("pywebview_band:"):
-            self._band_ready(message.removeprefix("pywebview_band:"))
-        elif message.startswith("selection:"):
+        if message.startswith("selection:"):
             self._page._selected_text = message[len("selection:"):]
         else:
             self._page.javaScriptConsoleMessage(0, message, 0, self._url)
@@ -1757,6 +1764,7 @@ class CodeWebViewer(ServoView):
         """
         self._band_pending = None
         self._band_target = 0
+        self._band_marker_seen = False
         self._band_input.clear()
         self._paint_y = 0
         self._cancel_pending_export()
@@ -2580,6 +2588,7 @@ class CodeWebViewer(ServoView):
         self._band_input = []
         self._band_pending = None
         self._band_target = 0
+        self._band_marker_seen = False
         self._paint_y = 0
         self._is_js_ready = True
         if self._light_skeleton:
@@ -6310,6 +6319,11 @@ class CodeWebViewer(ServoView):
                     var carried = (typeof window._carryCollapseState === 'function'
                         && window._carryCollapseState(_victims)) || {{}};
                     const runningRows = new Map();
+                    // iframe 即使回插同一节点也会在 detach 时重载。保留旧树到新壳
+                    // 接入文档，按围栏内容逐个 moveBefore，以延续子页面和 CSS 动画。
+                    const widgetSelector = '.html-widget[data-html-key],.drifox-widget[data-widget-src]';
+                    const widgetKey = el => el.dataset.htmlKey || el.dataset.widgetSrc;
+                    const widgets = new Map();
                     var reuse = new Map();
                     for (var i = 0; i < del; i++) {{
                         var victim = nodes[base + i];
@@ -6335,7 +6349,11 @@ class CodeWebViewer(ServoView):
                                     }} else window._disposeChartNode(old);
                                 }}
                             }}
-                            victim.parentNode.removeChild(victim);
+                            for (const widget of victim.querySelectorAll(widgetSelector)) {{
+                                const key = widgetKey(widget);
+                                if (!widgets.has(key)) widgets.set(key, []);
+                                widgets.get(key).push(widget);
+                            }}
                         }}
                     }}
                     // 插入段：锚点必须是「删除后仍存活的 wrapper」。
@@ -6425,6 +6443,18 @@ class CodeWebViewer(ServoView):
                     reuse.forEach(function(rest) {{ rest.forEach(window._disposeChartNode); }});
                     if (made.length) freezeCollapseTransitions(made);
                     dest.insertBefore(frag, anchor);
+                    if (widgets.size && typeof dest.moveBefore === 'function') {{
+                        for (const wrap of made) {{
+                            for (const slot of wrap.querySelectorAll(widgetSelector)) {{
+                                const saved = widgets.get(widgetKey(slot))?.shift();
+                                if (saved) {{
+                                    slot.parentNode.moveBefore(saved, slot);
+                                    slot.remove();
+                                }}
+                            }}
+                        }}
+                    }}
+                    for (const victim of _victims) victim.remove();
                     // 序号重排：删除+插入后整体按 DOM 顺序重编 data-block-index
                     var all = window._blockNodes(container);
                     for (var k = 0; k < all.length; k++) {{
@@ -8135,7 +8165,7 @@ class CodeWebViewer(ServoView):
                     f.setAttribute('sandbox', 'allow-scripts');
                     f.setAttribute('scrolling', 'no');
                     f.setAttribute('frameborder', '0');
-                    f.style.cssText = 'width:100%;height:120px;border:0;display:block;overflow:hidden;background:transparent;';
+                    f.style.cssText = 'width:100%;height:120px;border:0;display:block;overflow:hidden;background:transparent;user-select:none;-webkit-user-select:none;';
                     f.onload = function () {{ _widgetPushVars(f.contentWindow); }};
                     f.srcdoc = _widgetBuildDoc(src);
                     node.appendChild(f);

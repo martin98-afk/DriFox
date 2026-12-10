@@ -911,6 +911,7 @@ def _render_render_fence(lang: str, code_content_raw: str) -> Optional[str]:
             if widget_html:
                 return (
                     f'<div class="html-widget" data-fence-renderer="html" '
+                    f'data-html-key="{hashlib.sha256(widget_html.encode()).hexdigest()}" '
                     f'style="margin: 12px 0;">{widget_html}</div>'
                 )
         return None
@@ -4037,7 +4038,10 @@ _SKELETON_CACHE_MAX = 48
 # _SKELETON_CACHE_VERSION +1（v151）：有序列表序号改 data-n + ::before
 # （Servo 0.8 marker 不递增，<ol> 全显示 0.）。
 # v152：原始布局复用图表，局部冻结折叠过渡，工具完成动画仅播放一次。
-_SKELETON_CACHE_VERSION = 152
+# v153：替换流式正文时保留 HTML 动画和交互 iframe。
+# v154：分组折叠终值高度延迟两个布局帧再报告，避免 Servo 在大幅收起后
+# 仍返回旧 scrollHeight，导致 Qt 外层卡片暂时保留大片空白。
+_SKELETON_CACHE_VERSION = 154
 
 
 def _js_literal(value) -> str:
@@ -4073,7 +4077,10 @@ _WIDGET_CSP = (
 )
 _WIDGET_CSP_JS = '"' + _WIDGET_CSP + '"'
 _WIDGET_BASE_CSS = (
-    "html,body{margin:0;padding:0;background:transparent;color:var(--text);font-size:13px;}*{box-sizing:border-box;}"
+    "html,body{margin:0;padding:0;background:transparent;color:var(--text);font-size:13px;"
+    "-webkit-user-select:none;user-select:none;}"
+    "*{box-sizing:border-box;}"
+    "input,textarea,select,button,a,[contenteditable]{-webkit-user-select:text;user-select:text;}"
 )
 _WIDGET_BASE_CSS_JS = '"' + _WIDGET_BASE_CSS + '"'
 
@@ -4127,6 +4134,17 @@ _WIDGET_PRELUDE = """(function () {
   if (window.ResizeObserver) { try { new ResizeObserver(_report).observe(document.documentElement); } catch (e) {} }
   setInterval(_report, 400);
   _report();
+  // 图表/画布类 widget 常需按住拖动交互：mousedown 默认会开启文本选区，
+  // 松开后整块 iframe 被选区灰覆盖。表单控件与可编辑区保持原生行为。
+  document.addEventListener('mousedown', function (e) {
+    if (e.button !== 0) return;
+    var t = e.target, tag = (t && t.tagName ? t.tagName : '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+    if (t && t.isContentEditable) return;
+    e.preventDefault();
+    var s = window.getSelection && window.getSelection();
+    if (s && s.removeAllRanges) s.removeAllRanges();
+  }, true);
 })();"""
 _WIDGET_PRELUDE_JS = _js_literal(_WIDGET_PRELUDE)
 
@@ -4636,6 +4654,8 @@ _STREAMING_DOCK_JS = """
 # 内存与 CPU 成本显著下降。
 _RESET_CONTENT_FOR_REUSE_JS = """
                 (function () {
+                    window._dfxBandMarker?.remove();
+                    delete window._dfxBandMarker;
                     document.documentElement.style.removeProperty('--dfx-page-top');
                     // 摘录控件可能先于复用页面销毁，清掉随正文提交的交接底色。
                     document.head.querySelector('style[id^="dfx-history-backdrop-"]')?.remove();
