@@ -535,3 +535,21 @@ def test_shared_frame_is_acknowledged_after_copy_without_waiting_for_paint(qtbot
 
     assert acknowledgements == ["presented"]
     assert view._image.pixelColor(1, 1).name() == "#ff0000"
+
+def test_chat_servo_owner_is_shared_across_windows(qapp, monkeypatch):
+    """全局消息共用同一个 Servo 宿主属主：跨窗口返回同一实例。"""
+    from PyQt5.QtWidgets import QWidget
+    from app.widgets import servo_view
+
+    monkeypatch.delenv("DRIFOX_SHARED_SERVO", raising=False)
+    monkeypatch.setattr(servo_view, "_global_chat_servo_owner", None)
+
+    class ChatOwner(QWidget):
+        _shares_chat_servo = True
+
+    first, second = ChatOwner(), ChatOwner()
+    owner = servo_view.chat_servo_owner(first)
+    assert owner is not None
+    assert servo_view.chat_servo_owner(second) is owner
+    monkeypatch.setenv("DRIFOX_SHARED_SERVO", "0")
+    assert servo_view.chat_servo_owner(first) is None

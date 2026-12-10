@@ -3067,6 +3067,10 @@ class CodeWebViewer(ServoView):
                 a:hover {{ text-decoration: underline; }}
                 ul, ol {{ margin: 8px 0; padding-left: 24px; line-height: 1.75; }}
                 li {{ margin: 4px 0; color: var(--text); }}
+                /* Servo 0.8 的列表 marker 不递增（<ol> 全显示 0.，counter() 也不支持）：
+                   序号由 Python number_ordered_lists 写进 data-n，这里画出来。 */
+                ol {{ list-style: none; }}
+                ol > li::before {{ content: attr(data-n) ". "; display: inline-block; width: 20px; margin-left: -20px; color: var(--text-muted); }}
                 strong {{ color: var(--text) !important; font-weight: 600; }}
                 em {{ color: var(--text-secondary) !important; font-style: italic; }}
                 code:not(.code-content *):not(pre code) {{ 

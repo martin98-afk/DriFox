@@ -957,6 +957,44 @@ def _promote_render_fences_html(html: str) -> str:
     return _CODE_BLOCK_WITH_LANG_PATTERN.sub(_sub, html)
 
 
+# 列表标签扫描：属性里可能带引号包裹的 '>'，逐个字符吃属性避免截断。
+_LIST_TAG_RE = re.compile(r"<(/?)(ol|ul|li)((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>", re.IGNORECASE)
+_LI_TAG_RE = re.compile(r"<li\b", re.IGNORECASE)
+
+def number_ordered_lists(html: str) -> str:
+    """给有序列表的直接子项补 ``data-n``，供 CSS 画序号。
+
+    Servo 0.8 的列表 marker 不递增：``<ol>`` 三项实测全显示「0.」，嵌套层
+    也从 0 开始（``counter()`` 同样不支持）。原生 marker 在应用层无法修好，
+    改为 ``list-style:none`` + ``::before{content:attr(data-n)}``，编号在这里
+    生成。``<ul>`` 不受影响；``<li value>`` 按 HTML 语义重置后续编号。
+    """
+    if not _LI_TAG_RE.search(html):
+        return html
+    pieces: list[str] = []
+    position = 0
+    stack: list[list] = []  # [tag, 当前序号]
+    for match in _LIST_TAG_RE.finditer(html):
+        pieces.append(html[position:match.start()])
+        closing, tag, attrs = match.group(1), match.group(2).lower(), match.group(3)
+        if closing:
+            if tag in ("ol", "ul") and stack:
+                stack.pop()
+            pieces.append(match.group(0))
+        elif tag in ("ol", "ul"):
+            stack.append([tag, 0])
+            pieces.append(match.group(0))
+        elif tag == "li" and stack and stack[-1][0] == "ol":
+            explicit = re.search(r"\bvalue\s*=\s*[\"']?(\d+)", attrs, re.IGNORECASE)
+            item = stack[-1]
+            item[1] = int(explicit.group(1)) if explicit else item[1] + 1
+            pieces.append(f'<li data-n="{item[1]}"{attrs}>')
+        else:
+            pieces.append(match.group(0))
+        position = match.end()
+    pieces.append(html[position:])
+    return "".join(pieces)
+
 # ======== 核心逻辑：保留你的原始代码块样式 ========
 def _wrap_code_blocks_with_copy_button_web(
     html: str,
@@ -3467,7 +3505,7 @@ def _render_markdown_to_html_cached_impl(
         md = get_markdown_instance()
         md.reset()
         html_content = md.convert(processed_md)
-        html_content = _wrap_code_blocks_with_copy_button_web(html_content)
+        html_content = number_ordered_lists(_wrap_code_blocks_with_copy_button_web(html_content))
         return html_content
     except Exception:
         return f"<pre>{escape(raw_md)}</pre>"
@@ -3602,6 +3640,7 @@ def _render_markdown_to_html_worker(snapshot: dict) -> str:
             font_size=font_size,
             formatter=formatter,
         )
+        html_content = number_ordered_lists(html_content)
         html_content = _resolve_image_src(html_content)
         return html_content
 
@@ -3637,6 +3676,7 @@ def _render_markdown_to_html_worker(snapshot: dict) -> str:
         font_size=font_size,
         formatter=formatter,
     )
+    html_content = number_ordered_lists(html_content)
     html_content = _resolve_image_src(html_content)
     html_content = html_content + _CHAR_COUNT_HTML
     return html_content
@@ -3993,7 +4033,9 @@ _SKELETON_CACHE_MAX = 48
 #   原生黄框。全部改 :focus + .pointer-focus 排除鼠标来源焦点。
 # 手动开合的最终高度直接同步到外层卡片。
 # 消息卡 ECharts 按绘图区边界换算鼠标坐标。
-_SKELETON_CACHE_VERSION = 150
+# _SKELETON_CACHE_VERSION +1（v151）：有序列表序号改 data-n + ::before
+# （Servo 0.8 marker 不递增，<ol> 全显示 0.）。
+_SKELETON_CACHE_VERSION = 151
 
 
 def _js_literal(value) -> str:
@@ -4351,7 +4393,7 @@ def _render_stable_segment(md_seg: str, compact: bool = False, lazy_body: bool =
     # 无语言标签），流式结束全量渲染才补全 → 用户感知"代码块结束后才变样"。
     # 与全量渲染管线对齐补包装（主线程同步渲染，全局 formatter 缓存安全）。
     html = _wrap_code_blocks_with_copy_button_web(html)
-    html = _resolve_image_src(html)
+    html = number_ordered_lists(_resolve_image_src(html))
     return html
 
 
@@ -4498,7 +4540,7 @@ def _render_inline_tail_uncached(md_text: str, compact: bool = False) -> str:
             html = _promote_render_fences_html(html)
         except Exception:  # 同上：降级失败保留原 HTML
             pass
-    html = _resolve_image_src(html)
+    html = number_ordered_lists(_resolve_image_src(html))
     return html
 
 

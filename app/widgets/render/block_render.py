@@ -41,6 +41,7 @@ from app.widgets.card_render_core import (
     _text_has_protocol_tag,
     _unwrap_code_blocks_with_context_links,
     _wrap_code_blocks_with_copy_button_web,
+    number_ordered_lists,
 )
 from app.widgets.render.blocks import (
     HOME_CONTENT,
@@ -105,7 +106,7 @@ def _convert(md_text: str, ctx: RenderCtx) -> str:
         font_size=ctx.code_font_size,
         formatter=_thread_formatter(ctx.pygments_style, ctx.code_font_size),
     )
-    return _resolve_image_src(html)
+    return number_ordered_lists(_resolve_image_src(html))
 
 
 def _prepare_text(md_text: str, ctx: RenderCtx, completed: bool, flip_offset: int = 0) -> tuple[str, int]:
