@@ -1466,14 +1466,11 @@ class OpenAIChatToolWindow(ToolWindow):
         # 增加缓冲区：保留 1 倍可视区域批次数量的额外卡片，减少 WebEngine 重建
         # 值越大回收越保守（减少 WebEngine 重建），值越小内存越低
         #
-        # 🐛 1 → 2：真机日志显示相邻卡片频繁「丢了要重新加载」。保留圈 = inc×buffer
-        # = 8×1 = 8 批，而卡片高度差一个数量级（一行 60px / 带工具输出 3000px+），
-        # 8 批对高卡片不足两屏，滚一格就穿过整个保留区 → 立刻卸载 → 用户看到空白
-        # 占位等重建。改 2（±16 批）后，配合 `_restore_window_batches` 的
-        # 「1.5 视口高」像素口径，滚轮邻域始终有已渲染内容。
-        # 内存代价由渲染配额（`_MAX_RENDERED_CARDS`）兜底，保留圈只是「允许保留多
-        # 少批 UI」，不等于渲染多少页 —— 未渲染的保留批次不含 WebEngine。
-        self._virtual_scroll_buffer = 2
+        # 保留圈只覆盖紧邻视口的一屏批次。更大的圈会让不可见消息继续持有
+        # Servo WebView，尤其在高 DPI Windows 上会明显抬高宿主工作集。
+        # `_restore_batch_margins` 仍按像素高度给视口附近留出恢复空间，滚回时
+        # 不会依赖这里额外保留大量页面。
+        self._virtual_scroll_buffer = 1
         self._message_batch: List[List[Dict[str, Any]]] = []
         # [T5-5] 节点→batch 映射缓存：(指纹, mapping)。指纹变化自动失效，
         # 无需在各 _message_batch 变更点手动清理
@@ -1530,7 +1527,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # 9.2MB/百万物理像素），固定 12 页在 225% 缩放的 4K 屏上等于把内存
         # 预算放大 5 倍。dpr=1 的机器行为不变（见 effective_render_quota）。
         base_quota = _MAX_RENDERED_CARDS
-        if sys.platform == "darwin" and chat_servo_owner(self) is self:
+        if sys.platform == "darwin" and chat_servo_owner(self) is not None:
             # macOS 共享宿主的离屏实测覆盖 24 页，16 页留出图表与图片余量。
             base_quota = 16
         self._max_rendered_cards: int = effective_render_quota(base_quota, _primary_screen_dpr())
@@ -2787,6 +2784,63 @@ class OpenAIChatToolWindow(ToolWindow):
             self._settings_popup_pending = False
             QTimer.singleShot(0, lambda: self._safe_timer_call(self._build_settings_popup))
 
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if getattr(self, "_session_initialized", False) and not getattr(self, "_is_destroyed", False):
+            # 标签页不可见：把已渲染页面归还复用池。共享宿主的 RSS 高水位
+            # 不随页面销毁回落（实测 6 页 131.4 MiB，摘掉一半只降 8 MiB），
+            # 只有进程退出才真正归还；页面全部离场后宿主空闲退出。
+            # 数据保留在 _message_batch，切回由 _recycle_out_of_view_batches 重建。
+            QTimer.singleShot(0, lambda: self._safe_timer_call(self._release_hidden_batches))
+
+    def _release_hidden_batches(self):
+        """隐藏窗口时卸载可卸载批次（保数据），让 Servo 宿主空闲退出。"""
+        if self.isVisible():
+            return
+        if self._is_virtual_recycling or self._is_loading_history_batches or self._is_jump_in_flight():
+            self._schedule_hidden_release_retry()
+            return
+        self._hidden_release_retry_pending = False
+        if self._batch_cards:
+            self._is_virtual_recycling = True
+            try:
+                for batch_idx, cards in enumerate(self._batch_cards):
+                    if not cards or self._batch_must_stay_loaded(batch_idx):
+                        continue
+                    self._unload_batch(batch_idx)
+            finally:
+                self._is_virtual_recycling = False
+        self._release_idle_pool_if_all_hidden()
+
+    def _schedule_hidden_release_retry(self) -> None:
+        """在隐藏窗口的加载/跳转状态结束后补做一次离屏回收。"""
+        if getattr(self, "_hidden_release_retry_pending", False):
+            return
+        self._hidden_release_retry_pending = True
+
+        def retry() -> None:
+            self._hidden_release_retry_pending = False
+            self._safe_timer_call(self._release_hidden_batches)
+
+        QTimer.singleShot(500, retry)
+
+    @staticmethod
+    def _release_idle_pool_if_all_hidden():
+        """全部聊天窗口不可见时清空复用池：空闲页是宿主进程退出的最后阻碍。
+
+        只在没有任何可见窗口时执行，用户看不到重建成本；有窗口可见时保留
+        短时复用窗口，命中率不受影响。
+        """
+        try:
+            for window in window_registry.alive_window_instances():
+                if window.isVisible():
+                    return
+            from app.widgets.webview_pool import WebViewPool
+
+            WebViewPool.get_instance().clear()
+        except Exception:
+            pass
+
     def showEvent(self, event):
         # P2 懒加载：窗口变为可见（Tab 模式被选中 / 独立窗口显示）时，
         # 已构建的窗口此方法为空操作，不影响现有首次初始化流程。
@@ -2794,6 +2848,8 @@ class OpenAIChatToolWindow(ToolWindow):
         if getattr(self, "_session_initialized", False):
             super().showEvent(event)
             self._connect_opacity_signal()
+            # 切回标签页：先按视口重建隐藏时卸载的批次，再校准滚动位置
+            QTimer.singleShot(0, lambda: self._safe_timer_call(self._recycle_out_of_view_batches))
             # 切回标签页补置底（延迟一拍：Qt 在切回瞬间尚未重算滚动条上界）
             QTimer.singleShot(0, lambda: self._safe_timer_call(self._calibrate_scroll_on_reshow))
             return

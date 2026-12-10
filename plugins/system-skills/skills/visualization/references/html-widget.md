@@ -4,9 +4,9 @@
 
 ## UI 设计专项（效果图即回答）
 
-用户问「这个界面怎么设计」「样式怎么改」「给个布局方案」时，**效果图即回答**：内联 HTML widget 直接产出可见效果稿，文字只解释设计决策。多方案并排渲染（现状 vs 建议两稿并排），用 `context-tag[data-type="ask"]` 让用户点选继续。组件模板见 templates.md。
+在对话里预览界面时，直接展示用户需要判断的部分。要比较两个方案时保持相同的数据与视角，窄列上下排列。需要试点控件、观察状态转换时升级为 `widget`。用户要实现项目页面时，在项目内完成实现。
 
-## Host API（交互桥）
+## 正文 HTML / SVG 的宿主动作
 
 消息卡片通过 document 级**事件委托**识别以下标记。Servo 宿主把骨架发出的动作交给 Python，替换正文后事件委托仍然有效。
 
@@ -18,11 +18,23 @@
 | `<a href="file:///...">打开</a>` | 用户点击后由宿主调用系统关联程序打开 |
 
 - `data-copy` 必须 Base64（JS 侧 `atob` 解码）。
-- 没有 `sendPrompt` 函数调用；SVG 里的 `onclick="sendPrompt(...)"` 在 DriFox 不可用，追问入口一律 `context-tag[data-type="ask"]`。
-- `context-tag` 不只作用于文字：**SVG 图形节点（`<g>` / `<rect>` / `<circle>`）同样可挂**，见 SKILL.md「SVG 图节点可点」。
+- 在正文中用 `context-tag[data-type="ask"]` 标记用户主动点击的追问入口。
+- `context-tag` 不只作用于文字：**SVG 图形节点（`<g>` / `<rect>` / `<circle>`）同样可挂**，见 `svg-guide.md` 的节点示例。
 - 纯 CSS 交互可用：`<input type="checkbox"> + <label>` 可做无 JS 的步进器/折叠。
 - `<script>` 永不执行（innerHTML 注入后是死代码），任何逻辑走上述通道。
-- **要执行脚本就换 ` ```widget ` 围栏**（沙箱 iframe + `__drifoxBridge` 白名单），别在 ` ```html ` 里写脚本凑 —— 会被静默剥离。
+- 需要脚本时，把片段放入 `widget` 围栏。
+
+## widget 沙箱与交互桥
+
+用原生 `label`、`input`、`select` 或 `button`，把监听器绑在片段自身的节点上。首屏先呈现默认状态。输入改变时就地更新图和数值，只有清楚标为「追问…」的操作才把所选对象、数值及具体问题一起发给模型。
+
+| `window.__drifoxBridge` 方法 | 使用时机 |
+|---|---|
+| `await bridge.getTheme()`（`bridge = window.__drifoxBridge`） | CSS 直接引用宿主变量；Canvas 绘图需要具体颜色时读取返回的 `textColor`、`chartBg`、`vars` 等字段。桥超时可能返回 `null` |
+| `await bridge.storage.get(key)` / `bridge.storage.set(key, value)` | 确需恢复选择时用。键带上组件和数据集标识，值用小型 JSON；读回时检查类型、范围，缺失时保留默认值。只在用户更改后写入 |
+| `bridge.sendPrompt(text)` | 点击追问后发送；普通筛选和拖动只更新本地图形 |
+
+存储落在宿主页的 `sessionStorage`，跨会话持久化和向模型传递上下文都需另行实现。iframe 里没有正文的点击委托；示例见 [参数解释器](templates.md)。脚本和样式内联，需要计算的数据随片段提供。宿主自动测量高度并限制在 48–1600px，长列表可分页或按选择显示明细。
 
 ## 宿主 CSS 变量（明暗自适应）
 
@@ -58,7 +70,7 @@
 | 发光/景深 | `filter: drop-shadow()` / `blur()`、多层 `text-shadow` | 发光层 ≤3 层；亮色主题减半透明度 |
 | 光效叠加 | `mix-blend-mode: multiply/screen` | 容器加 `isolation:isolate` 防串色 |
 | 圆形/椭圆裁剪 | `clip-path: circle()/ellipse()/inset()` | **polygon/path 不渲染**，异形用 SVG `<clipPath>` |
-| 动效 | CSS `@keyframes` + `animation` | 包 `@media (prefers-reduced-motion: no-preference)`；`element.animate()` 不可用 |
+| 动效 | CSS `@keyframes` + `animation` | 首帧能独立传达含义；持续运动的 widget 提供暂停。宿主 SVG 播放器单独读取减少动效偏好 |
 
 完整能力矩阵（含 WebGL/Canvas2D 与禁止清单）见 `servo-visual-capabilities.md`。
 

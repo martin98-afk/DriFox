@@ -911,6 +911,7 @@ def _render_render_fence(lang: str, code_content_raw: str) -> Optional[str]:
             if widget_html:
                 return (
                     f'<div class="html-widget" data-fence-renderer="html" '
+                    f'data-html-key="{hashlib.sha256(widget_html.encode()).hexdigest()}" '
                     f'style="margin: 12px 0;">{widget_html}</div>'
                 )
         return None
@@ -956,6 +957,44 @@ def _promote_render_fences_html(html: str) -> str:
 
     return _CODE_BLOCK_WITH_LANG_PATTERN.sub(_sub, html)
 
+
+# 列表标签扫描：属性里可能带引号包裹的 '>'，逐个字符吃属性避免截断。
+_LIST_TAG_RE = re.compile(r"<(/?)(ol|ul|li)((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>", re.IGNORECASE)
+_LI_TAG_RE = re.compile(r"<li\b", re.IGNORECASE)
+
+def number_ordered_lists(html: str) -> str:
+    """给有序列表的直接子项补 ``data-n``，供 CSS 画序号。
+
+    Servo 0.8 的列表 marker 不递增：``<ol>`` 三项实测全显示「0.」，嵌套层
+    也从 0 开始（``counter()`` 同样不支持）。原生 marker 在应用层无法修好，
+    改为 ``list-style:none`` + ``::before{content:attr(data-n)}``，编号在这里
+    生成。``<ul>`` 不受影响；``<li value>`` 按 HTML 语义重置后续编号。
+    """
+    if not _LI_TAG_RE.search(html):
+        return html
+    pieces: list[str] = []
+    position = 0
+    stack: list[list] = []  # [tag, 当前序号]
+    for match in _LIST_TAG_RE.finditer(html):
+        pieces.append(html[position:match.start()])
+        closing, tag, attrs = match.group(1), match.group(2).lower(), match.group(3)
+        if closing:
+            if tag in ("ol", "ul") and stack:
+                stack.pop()
+            pieces.append(match.group(0))
+        elif tag in ("ol", "ul"):
+            stack.append([tag, 0])
+            pieces.append(match.group(0))
+        elif tag == "li" and stack and stack[-1][0] == "ol":
+            explicit = re.search(r"\bvalue\s*=\s*[\"']?(\d+)", attrs, re.IGNORECASE)
+            item = stack[-1]
+            item[1] = int(explicit.group(1)) if explicit else item[1] + 1
+            pieces.append(f'<li data-n="{item[1]}"{attrs}>')
+        else:
+            pieces.append(match.group(0))
+        position = match.end()
+    pieces.append(html[position:])
+    return "".join(pieces)
 
 # ======== 核心逻辑：保留你的原始代码块样式 ========
 def _wrap_code_blocks_with_copy_button_web(
@@ -1440,6 +1479,7 @@ def _get_think_preview(content: str, max_length: int = 160) -> str:
 
 TOOL_SWEEP_MS = 1000
 TOOL_SWEEP_PERIOD_MS = 3000
+TOOL_RESULT_APPEAR_MS = 320
 TOOL_SWEEP_DELAY_MS = 600
 def tool_entry_timing(text: str) -> tuple[int, int]:
     """短工具名留够辨读时间；长命令按组揭示，避免拖延到结果到达后。"""
@@ -2135,6 +2175,18 @@ def _has_unclosed_chart_fence(text: str) -> bool:
             inside = False
             chart = False
     return inside and chart
+
+def _contains_render_fence(text: str) -> bool:
+    """文本里是否出现渲染型 fence 开栏行（```echarts / ```widget …）。
+
+    用途：流式「全量渲染落地后回补新增文本」的守卫（见
+    CodeWebViewer._push_unrendered_tail_text）——快照停在围栏之前时，extra
+    可能整段是围栏源码，以纯文本回补会把源码裸露到正文。闭合行不带 lang，
+    不会被 _CHART_FENCE_OPEN_RE 命中。
+    """
+    if not text or ("```" not in text and "~~~" not in text):
+        return False
+    return any(_is_render_fence_lang(m.group(2)) for m in _CHART_FENCE_OPEN_RE.finditer(text))
 
 
 def _first_unclosed_chart_fence_pos(md: str) -> int:
@@ -3467,7 +3519,7 @@ def _render_markdown_to_html_cached_impl(
         md = get_markdown_instance()
         md.reset()
         html_content = md.convert(processed_md)
-        html_content = _wrap_code_blocks_with_copy_button_web(html_content)
+        html_content = number_ordered_lists(_wrap_code_blocks_with_copy_button_web(html_content))
         return html_content
     except Exception:
         return f"<pre>{escape(raw_md)}</pre>"
@@ -3602,6 +3654,7 @@ def _render_markdown_to_html_worker(snapshot: dict) -> str:
             font_size=font_size,
             formatter=formatter,
         )
+        html_content = number_ordered_lists(html_content)
         html_content = _resolve_image_src(html_content)
         return html_content
 
@@ -3637,6 +3690,7 @@ def _render_markdown_to_html_worker(snapshot: dict) -> str:
         font_size=font_size,
         formatter=formatter,
     )
+    html_content = number_ordered_lists(html_content)
     html_content = _resolve_image_src(html_content)
     html_content = html_content + _CHAR_COUNT_HTML
     return html_content
@@ -3993,7 +4047,13 @@ _SKELETON_CACHE_MAX = 48
 #   原生黄框。全部改 :focus + .pointer-focus 排除鼠标来源焦点。
 # 手动开合的最终高度直接同步到外层卡片。
 # 消息卡 ECharts 按绘图区边界换算鼠标坐标。
-_SKELETON_CACHE_VERSION = 150
+# _SKELETON_CACHE_VERSION +1（v151）：有序列表序号改 data-n + ::before
+# （Servo 0.8 marker 不递增，<ol> 全显示 0.）。
+# v152：原始布局复用图表，局部冻结折叠过渡，工具完成动画仅播放一次。
+# v153：替换流式正文时保留 HTML 动画和交互 iframe。
+# v154：分组折叠终值高度延迟两个布局帧再报告，避免 Servo 在大幅收起后
+# 仍返回旧 scrollHeight，导致 Qt 外层卡片暂时保留大片空白。
+_SKELETON_CACHE_VERSION = 154
 
 
 def _js_literal(value) -> str:
@@ -4029,7 +4089,10 @@ _WIDGET_CSP = (
 )
 _WIDGET_CSP_JS = '"' + _WIDGET_CSP + '"'
 _WIDGET_BASE_CSS = (
-    "html,body{margin:0;padding:0;background:transparent;color:var(--text);font-size:13px;}*{box-sizing:border-box;}"
+    "html,body{margin:0;padding:0;background:transparent;color:var(--text);font-size:13px;"
+    "-webkit-user-select:none;user-select:none;}"
+    "*{box-sizing:border-box;}"
+    "input,textarea,select,button,a,[contenteditable]{-webkit-user-select:text;user-select:text;}"
 )
 _WIDGET_BASE_CSS_JS = '"' + _WIDGET_BASE_CSS + '"'
 
@@ -4083,6 +4146,17 @@ _WIDGET_PRELUDE = """(function () {
   if (window.ResizeObserver) { try { new ResizeObserver(_report).observe(document.documentElement); } catch (e) {} }
   setInterval(_report, 400);
   _report();
+  // 图表/画布类 widget 常需按住拖动交互：mousedown 默认会开启文本选区，
+  // 松开后整块 iframe 被选区灰覆盖。表单控件与可编辑区保持原生行为。
+  document.addEventListener('mousedown', function (e) {
+    if (e.button !== 0) return;
+    var t = e.target, tag = (t && t.tagName ? t.tagName : '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+    if (t && t.isContentEditable) return;
+    e.preventDefault();
+    var s = window.getSelection && window.getSelection();
+    if (s && s.removeAllRanges) s.removeAllRanges();
+  }, true);
 })();"""
 _WIDGET_PRELUDE_JS = _js_literal(_WIDGET_PRELUDE)
 
@@ -4351,7 +4425,7 @@ def _render_stable_segment(md_seg: str, compact: bool = False, lazy_body: bool =
     # 无语言标签），流式结束全量渲染才补全 → 用户感知"代码块结束后才变样"。
     # 与全量渲染管线对齐补包装（主线程同步渲染，全局 formatter 缓存安全）。
     html = _wrap_code_blocks_with_copy_button_web(html)
-    html = _resolve_image_src(html)
+    html = number_ordered_lists(_resolve_image_src(html))
     return html
 
 
@@ -4498,7 +4572,7 @@ def _render_inline_tail_uncached(md_text: str, compact: bool = False) -> str:
             html = _promote_render_fences_html(html)
         except Exception:  # 同上：降级失败保留原 HTML
             pass
-    html = _resolve_image_src(html)
+    html = number_ordered_lists(_resolve_image_src(html))
     return html
 
 
@@ -4592,6 +4666,8 @@ _STREAMING_DOCK_JS = """
 # 内存与 CPU 成本显著下降。
 _RESET_CONTENT_FOR_REUSE_JS = """
                 (function () {
+                    window._dfxBandMarker?.remove();
+                    delete window._dfxBandMarker;
                     document.documentElement.style.removeProperty('--dfx-page-top');
                     // 摘录控件可能先于复用页面销毁，清掉随正文提交的交接底色。
                     document.head.querySelector('style[id^="dfx-history-backdrop-"]')?.remove();
@@ -4970,7 +5046,10 @@ _STREAM_APPEND_HELPERS_JS = f"""
                     // [B1] 标记为增量纯文本节点：差量渲染追加格式化 HTML 时会先移除
                     _p.setAttribute('data-incremental', 'true');
                     _p.textContent = txt;
-                    c.appendChild(_p);
+                    // 常驻图表骨架固定在正文末尾：新段落插在它之前，否则骨架被挤到中间
+                    var _sk = c.lastElementChild;
+                    if (_sk && _sk.classList && _sk.classList.contains('chart-skeleton')) c.insertBefore(_p, _sk);
+                    else c.appendChild(_p);
                     return _p;
                 }}
                 // ── 智能段落处理 ──
@@ -4986,6 +5065,9 @@ _STREAM_APPEND_HELPERS_JS = f"""
                 // 兜底分支 → 源文同段文字被拆成独立行先蹦在最底部，下一轮渲染才
                 // 合并回正文（用户感知"文字先换行出现在最下面，再跳回正确位置"）。
                 if (last && last.id === 'char-count') last = last.previousElementSibling;
+                // 常驻图表骨架固定在正文末尾（动画相位连续），文本必须接在它之前的
+                // 正文块上，否则会钻进骨架内部
+                if (last && last.classList && last.classList.contains('chart-skeleton')) last = last.previousElementSibling;
                 if (newlines >= 2) {{
                     // 段落分隔：去掉前导换行，创建独立 <p>
                     var clean = text.replace(/^[\\n\\r]+/, '');

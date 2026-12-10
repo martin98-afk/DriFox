@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Sequence
 from app.widgets.card_render_core import (
     _CHAR_COUNT_HTML,
     _extract_fenced_code,
+    _extract_closed_segments,
     _extract_formulas,
     _inject_context_links,
     _inject_hook_blocks,
@@ -37,8 +38,10 @@ from app.widgets.card_render_core import (
     _resolve_image_src,
     _restore_fenced_code,
     _sanitize_incomplete_markdown,
+    _text_has_protocol_tag,
     _unwrap_code_blocks_with_context_links,
     _wrap_code_blocks_with_copy_button_web,
+    number_ordered_lists,
 )
 from app.widgets.render.blocks import (
     HOME_CONTENT,
@@ -103,7 +106,7 @@ def _convert(md_text: str, ctx: RenderCtx) -> str:
         font_size=ctx.code_font_size,
         formatter=_thread_formatter(ctx.pygments_style, ctx.code_font_size),
     )
-    return _resolve_image_src(html)
+    return number_ordered_lists(_resolve_image_src(html))
 
 
 def _prepare_text(md_text: str, ctx: RenderCtx, completed: bool, flip_offset: int = 0) -> tuple[str, int]:
@@ -410,6 +413,72 @@ def render_block(block: Dict[str, Any], ctx: RenderCtx, completed: bool, flip_of
     return BlockRender(kind=kind, key=key, html=html, home=HOME_CONTENT, think_count=count)
 
 
+def _split_protocol_text(
+    text: str,
+    ctx: RenderCtx,
+    flip_offset: int,
+    cache=None,
+) -> List[BlockRender]:
+    """把含 think/tool 协议标签的活动 text 块拆成「稳定段 + 活动尾」。
+
+    不这么做的代价：该块只能整块渲染，key 含全文指纹 → 每个 chunk 批次
+    ``patchBlocks(base=0, delete=1)`` 删掉整块重建，上方早已输出完的正文跟着
+    重排/重绘（用户可见「消息已经输出到下面，上面的内容还在刷新」）。
+
+    拆分口径复用 ``_extract_closed_segments``（只按空行切、fence/协议配对
+    校验），已闭合段各自成稳定块；剩余尾部（可能含未闭合协议）单独成块，
+    key 随内容变、只替换这一个尾部节点。上方段在后续批次 identity 不变。
+
+    Returns:
+        拆分后的 BlockRender 列表；无闭合段时返回空列表（调用方退回整块）。
+    """
+    stable_len, segs = _extract_closed_segments(text)
+    if not segs:
+        return []
+    out: List[BlockRender] = []
+    cursor = 0
+    for seg in segs:
+        # 段内容可能重复（同类句子成段），key 必须带绝对起点：
+        # 同内容不同位置是不同 DOM 节点，key 相同会让 diff 的前后缀匹配错位、
+        # data-block-key 重复 → 后续 patch 定位到错误的节点。
+        start = text.find(seg, cursor)
+        if start < 0:
+            start = cursor
+        cursor = start + len(seg)
+        key = fingerprint("text-seg", start, seg, ctx.compact)
+        # flip 序号不同时产物不同（data-flip-key），缓存必须带上 offset
+        cache_key = f"{key}@{flip_offset}" if flip_offset else key
+        cached = cache.get(cache_key) if cache is not None else None
+        if cached is not None:
+            item = cached
+        else:
+            html, count = _render_text_block(seg, ctx, True, flip_offset)
+            item = BlockRender(
+                kind=KIND_TEXT,
+                key=key,
+                html=html,
+                home=HOME_CONTENT,
+                think_count=count,
+            )
+            if cache is not None:
+                cache.put(cache_key, item)
+        out.append(item)
+        flip_offset += item.think_count
+    tail = text[stable_len:]
+    if tail:
+        html, count = _render_text_block(tail, ctx, False, flip_offset)
+        out.append(
+            BlockRender(
+                kind=KIND_TEXT,
+                key=fingerprint("text-tail", tail, ctx.compact),
+                html=html,
+                home=HOME_CONTENT,
+                think_count=count,
+            )
+        )
+    return out
+
+
 def render_blocks(
     blocks: Sequence[Dict[str, Any]],
     ctx: RenderCtx,
@@ -453,6 +522,21 @@ def render_blocks(
                 out.append(BlockRender(kind=KIND_TEXT, key=live_key(idx), html=live_html, home=HOME_CONTENT))
             continue
         completed = not (ctx.streaming and active_index == idx)
+        # 含 think/tool 协议标签的活动块不能进纯文本尾态（会泄漏协议源码），
+        # 但整块渲染会让上方已定型正文每批重建。先按闭合段拆成稳定块，
+        # 未闭合尾部单独一块（key 随内容变，只替换尾部节点）。
+        if (
+            ctx.streaming
+            and not ctx.inline_groups
+            and idx == active_index
+            and block.get("type") == "text"
+            and _text_has_protocol_tag(str(block.get("text") or ""))
+        ):
+            pieces = _split_protocol_text(str(block.get("text") or ""), ctx, flip_offset, cache)
+            if pieces:
+                out.extend(pieces)
+                flip_offset += sum(p.think_count for p in pieces)
+                continue
         kind, key = block_key(block, ctx, completed)
         # 已挂载的块仍在上一批快照中，即使其 HTML 已从 LRU 淘汰也可以直接复用。
         if completed and idx < len(previous):

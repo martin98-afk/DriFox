@@ -22,8 +22,10 @@ from typing import Any, Dict, List, Sequence
 
 from app.widgets.render.block_render import CHAR_COUNT_HTML, render_blocks
 from app.widgets.render.blocks import (
+    CHAR_COUNT_KEY,
     HOME_CONTENT,
     HOME_TOOL,
+    KIND_TEXT,
     BlockRender,
     PatchOps,
     RenderCtx,
@@ -40,7 +42,7 @@ class MessageRender:
 
     @property
     def total_blocks(self) -> int:
-        return len(self.content) + len(self.tool)
+        return sum(1 for it in (*self.content, *self.tool) if it.key != CHAR_COUNT_KEY)
 
 
 def active_block_index(blocks: Sequence[Dict[str, Any]], streaming: bool) -> int | None:
@@ -76,7 +78,9 @@ def render_message(
         blocks: 标准内容块列表。
         ctx: 渲染上下文。
         active_index: 仍在增长的块下标；None 时按 ``ctx.streaming`` 自动推断。
-        char_count: 是否在正文末尾附字符统计节点（流式期间用）。
+        char_count: 是否追加字符统计块。独立成块（key = ``CHAR_COUNT_KEY``）、
+            位置固定在正文末尾，不参与内容块指纹（否则新块插入时旧末块的
+            ``:cc`` 后缀被摘除，会整块删除重建）。
         cache: 可选的 ``BlockCache``（按 viewer 独享）。
         live_index: 流式纯文本尾态的活动块下标（见 ``render_blocks``）。
         live_html: 活动块首帧纯文本 HTML。
@@ -94,18 +98,16 @@ def render_message(
     content = rendered if ctx.inline_groups else [it for it in rendered if it.home == HOME_CONTENT]
     tool = [] if ctx.inline_groups else [it for it in rendered if it.home == HOME_TOOL]
 
-    if char_count and content:
-        last = content[-1]
-        # key 必须带上统计节点维度：diff 按 identity 判「节点是否要重建」，
-        # 若沿用原 key，流式→非流式切换时统计节点不会被移除（html 变了但
-        # identity 没变 → patch 跳过）。加 ":cc" 后缀使两种形态互异。
-        content[-1] = BlockRender(
-            kind=last.kind,
-            key=last.key + ":cc",
-            html=last.html + CHAR_COUNT_HTML,
-            home=last.home,
-            think_count=last.think_count,
-        )
+    if char_count and content and not ctx.inline_groups:
+        # 统计节点独立成块：位置固定在容器末尾，key 与内容无关。
+        # 内容块 key 因此完全不受「自己是不是末块」影响，新块插入时上方
+        # 已定型块 identity 不变、不产生 patch。
+        # inline_groups 下不追加：分组排版按渲染块下标回查源块元数据，
+        # 多一个无源块会让下标错位/越界（统计节点本身是空占位，无视觉损失）。
+        content = [
+            *content,
+            BlockRender(kind=KIND_TEXT, key=CHAR_COUNT_KEY, html=CHAR_COUNT_HTML, home=HOME_CONTENT),
+        ]
     return MessageRender(content=tuple(content), tool=tuple(tool))
 
 

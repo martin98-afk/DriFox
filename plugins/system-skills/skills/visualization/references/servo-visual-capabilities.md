@@ -1,6 +1,6 @@
 # Servo 0.8 视觉能力实测矩阵
 
-本文件是可视化通道的**能力事实来源**。所有结论来自真实 ServoView 截图采样与像素校验（Servo 0.8.0，UA `Servo/0.8.0 Firefox/153.0`），不是 CSS.supports 猜测。CSS.supports 返回 true 但渲染被忽略的特性单独标注。
+下表记录 Servo 0.8 的绘制表现。消息卡片还提供 SVG 动画播放器、ECharts 交互及 widget 沙箱；选择写法时要区分浏览器原生支持和宿主补充的能力。
 
 ## 一、真渲染可用（放心用）
 
@@ -19,7 +19,7 @@
 | 选择器 | `:is()` / `:where()` / `:not()` / `:focus-visible` / `:hover` | querySelector 与样式生效实测；`:focus-visible` 聚焦后 outline 正确应用 |
 | 组件 | `<dialog>` + `showModal()` / `<details>` | widget 内模态、折叠 |
 | 观察器 | `ResizeObserver` / `MutationObserver` / `requestAnimationFrame` | 自适应动画、尺寸联动 |
-| 媒体查询 | `prefers-color-scheme` / `prefers-reduced-motion` / `(hover: hover)` | 动效包 `@media (prefers-reduced-motion: no-preference)` |
+| 媒体查询 | `(hover: hover)` | 悬停仅作辅助，重要信息放在静止视图或可聚焦控件中 |
 | Canvas | Canvas 2D 全量（渐变/阴影/路径/文字/getImageData） | widget 通道内手绘图表、粒子 |
 | WebGL | **WebGL 1 + WebGL 2 真绘制**（着色器/buffer/drawArrays 实测通过） | widget 沙箱内可用，CSP 不拦 WebGL |
 
@@ -29,7 +29,7 @@
 |------|------|---------|
 | `clip-path: polygon()` / `path()` | 计算值保留但**不裁剪**（实测三角形外仍是实色） | 用 SVG `<clipPath>` 或 circle/ellipse/inset |
 | SVG 滤镜 `feGaussianBlur` / `feTurbulence` / `feDisplacementMap` | computed `filter` 为 `none`，完全不渲染 | CSS `filter: blur()` 作用于 HTML 元素；SVG 内用多层半透明图形模拟 |
-| SMIL `<animate>` | `SVGAnimateElement` 不存在，`beginElement` 不可用 | CSS `@keyframes` |
+| 原生 SMIL DOM API | `SVGAnimateElement` / `beginElement()` 不可依赖 | 消息 SVG 和放大页可用宿主播放声明式 `<animate>` 或 CSS 关键帧，见 `svg-guide.md`；widget 里可用 JS 更新属性 |
 | `getBBox()` | 抛异常 | 用 CJK 字宽公式手算（svg-guide.md） |
 | `:has()` | querySelector 抛 `invalid selector`，样式不生效 | 显式类名或 JS 加类；`:is()`/`:where()`/`:focus-visible` 是支持的，别误伤 |
 | container queries / `subgrid` | 不支持 | 固定断点 + 显式 grid 列 |
@@ -112,32 +112,49 @@ Servo 的 3D 是真透视投影，不是 2D 仿射伪造。适用：3D 柱状图
 
 ## 七、widget 通道的 WebGL / Canvas2D
 
-widget 沙箱（`sandbox="allow-scripts"` + CSP `connect-src 'none'`）内 WebGL 与 Canvas2D 均可用。CSP 只禁网络请求，不拦 GPU。
+widget 沙箱可使用本机支持的 WebGL 或 Canvas 2D。下面的 WebGL 1 示例把图中横纵坐标映射为颜色；缺少绘图上下文时显示 CSS 渐变，调整消息宽度时重新绘制。
 
-WebGL 最小骨架（着色器渐变背景）：
-
-```html
-<canvas id="gl" style="width:100%;height:180px;display:block"></canvas>
+```widget
+<canvas id="gl" role="img" aria-label="横坐标控制红色分量，纵坐标控制绿色分量"
+  style="width:100%;height:180px;display:block;background:linear-gradient(45deg,var(--panel),var(--accent))"></canvas>
 <script>
-var cv = document.getElementById('gl');
-cv.width = cv.clientWidth * devicePixelRatio;
-cv.height = cv.clientHeight * devicePixelRatio;
-var gl = cv.getContext('webgl2') || cv.getContext('webgl');
-var vs = 'attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}';
-var fs = 'precision mediump float;uniform vec2 r;void main(){'
-  + 'vec2 uv=gl_FragCoord.xy/r;'
-  + 'gl_FragColor=vec4(uv.x,uv.y,0.6,1.);}';
-function sh(t,s){var x=gl.createShader(t);gl.shaderSource(x,s);gl.compileShader(x);return x;}
-var pr=gl.createProgram();
-gl.attachShader(pr,sh(gl.VERTEX_SHADER,vs));
-gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,fs));
-gl.linkProgram(pr);gl.useProgram(pr);
-var b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
-gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
-var loc=gl.getAttribLocation(pr,'p');
-gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
-gl.uniform2f(gl.getUniformLocation(pr,'r'),cv.width,cv.height);
-gl.drawArrays(gl.TRIANGLES,0,3);
+function drawGradient(canvas) {
+  const gl = canvas.getContext("webgl");
+  if (!gl) return;
+  function shader(type, source) {
+    const compiled = gl.createShader(type);
+    gl.shaderSource(compiled, source);
+    gl.compileShader(compiled);
+    return compiled;
+  }
+  const program = gl.createProgram();
+  gl.attachShader(program, shader(gl.VERTEX_SHADER,
+    "attribute vec2 p; void main() { gl_Position = vec4(p, 0., 1.); }"));
+  gl.attachShader(program, shader(gl.FRAGMENT_SHADER,
+    "precision mediump float; uniform vec2 size; void main() { gl_FragColor = vec4(gl_FragCoord.xy / size, .6, 1.); }"));
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return;
+  gl.useProgram(program);
+
+  const buffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const position = gl.getAttribLocation(program, "p");
+  gl.enableVertexAttribArray(position);
+  gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
+  const size = gl.getUniformLocation(program, "size");
+  function paint() {
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.round(canvas.clientWidth * dpr));
+    canvas.height = Math.max(1, Math.round(canvas.clientHeight * dpr));
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.uniform2f(size, canvas.width, canvas.height);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  paint();
+  new ResizeObserver(paint).observe(canvas);
+}
+drawGradient(document.getElementById("gl"));
 </script>
 ```
 
@@ -145,7 +162,7 @@ gl.drawArrays(gl.TRIANGLES,0,3);
 - 脚本必须内联；`fetch`/`XHR`/外链 script 全禁，数据写死。
 - `devicePixelRatio` 实测为 1，但按 dpr 缩放仍写，兼容未来宿主。
 - 动画用 `requestAnimationFrame`；页面不可见时宿主会暂停帧，不用自己处理。
-- WebGL 上下文创建失败时降级：`if (!gl) { 用 CSS 渐变背景 }`。
+- 数据图在 GPU 降级时保留相应数值或说明。
 - 粒子/点云建议上限 2000 点，Servo 软件光栅下超过会掉帧。
 - Canvas2D 文字用 `font: '500 13px sans-serif'`，与宿主正文一致；主题色从 `getComputedStyle(document.body)` 读 `--text` 等变量。
 
@@ -160,7 +177,7 @@ Canvas2D 鼠标交互（粒子牵引）：
 
 | 诉求 | 通道 |
 |------|------|
-| 静态结构/流程/示意图 | 内联 SVG（最快、最稳） |
+| 静态结构/流程/示意图 | 节点与边用 Mermaid，空间布局或剖面用 SVG |
 | 数据图表（轴/图例/交互 tooltip） | echarts |
 | 环形进度/仪表盘/饼图（无交互） | conic-gradient HTML |
 | 3D 立体结构/卡片倾斜/空间层级 | HTML + perspective |

@@ -1,0 +1,160 @@
+name: Servo Host Probe
+
+# 只构建 Servo 宿主并输出体积数字，不打包、不发布。
+#
+# 触发方式说明（T-008）：
+# 仓库默认分支是 master，本 workflow 提交在 dev 上。
+# `workflow_dispatch` 只认默认分支上的 workflow 文件，因此这里以 `push` 为主
+# 触发方式（push 事件用的是被推送分支上的 workflow 文件，dev 上推即可跑）。
+# 合并到 master 后即可从 UI 手动触发。
+on:
+  workflow_dispatch:
+    inputs:
+      variants:
+        description: "变体（逗号分隔：A,B,C,D 或 all）"
+        required: false
+        default: "all"
+      upload_exe:
+        description: "上传 exe 产物"
+        type: boolean
+        default: false
+  push:
+    branches: [dev, master]
+    paths:
+      - ".github/workflows/servo-host-probe.yml"
+      - "native/servo-host/**"
+      - "tools/build_servo_host.py"
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Host ${{ matrix.variant }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # A=现状；B=去 webgpu；C=再去 devtools；D=C + fat LTO + cgu=1 + strip
+        variant: ["A", "B", "C", "D"]
+    steps:
+      - name: Select variants
+        id: select
+        shell: pwsh
+        run: |
+          $want = "${{ inputs.variants }}"
+          if ([string]::IsNullOrWhiteSpace($want)) { $want = "all" }
+          if ($want -eq "all") { "run=true" >> $env:GITHUB_OUTPUT; exit 0 }
+          $list = $want.Split(',') | ForEach-Object { $_.Trim().ToUpper() }
+          if ($list -contains "${{ matrix.variant }}") { "run=true" >> $env:GITHUB_OUTPUT }
+          else { "run=false" >> $env:GITHUB_OUTPUT }
+
+      - uses: actions/checkout@v4
+        if: steps.select.outputs.run == 'true'
+        with:
+          fetch-depth: 1
+
+      - uses: astral-sh/setup-uv@v6
+        if: steps.select.outputs.run == 'true'
+        with:
+          version: latest
+          python-version: "3.14"
+          enable-cache: true
+          cache-suffix: "uv-win-servo-probe"
+
+      - name: Sync dependencies
+        if: steps.select.outputs.run == 'true'
+        run: uv sync --locked --all-groups
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.select.outputs.run == 'true'
+
+      # 只缓存 registry：四组 target 各 3.4 GB，全缓存会超 Actions 10 GB 上限，
+      # 且 rust-cache 的 key 不感知 feature，B/C/D 命中后仍要重编 servo。
+      - name: Cache cargo registry
+        if: steps.select.outputs.run == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-reg-${{ runner.os }}-${{ hashFiles('native/servo-host/Cargo.lock') }}
+
+      - name: Install LLVM for Servo bindgen
+        if: steps.select.outputs.run == 'true'
+        run: choco upgrade llvm --version=22.1.8 --allow-downgrade -y --no-progress
+
+      - name: Apply variant to Cargo.toml
+        if: steps.select.outputs.run == 'true'
+        shell: bash
+        run: |
+          python - "${{ matrix.variant }}" <<'PY'
+          import sys, pathlib
+          variant = sys.argv[1]
+          p = pathlib.Path("native/servo-host/Cargo.toml")
+          text = p.read_text(encoding="utf-8")
+          if variant in ("B", "C", "D"):
+              text = text.replace('"webgl", "webgpu"', '"webgl"')
+          if variant in ("C", "D"):
+              text = text.replace(', "devtools"', "")
+          if variant == "D":
+              text += '\n[profile.release]\nlto = "fat"\ncodegen-units = 1\nstrip = "symbols"\n'
+          p.write_text(text, encoding="utf-8")
+          print(f"variant {variant} applied")
+          PY
+
+      # build_servo_host.py 的 preflight 需要 mozjs 预编译归档存在，
+      # CI 首次没有 target，先跑一次 cargo 让 build.rs 下载并解压该归档。
+      # 这里刻意不带 --locked：B/C/D 变体改过 Cargo.toml 的 feature 列表，
+      # Cargo.lock 需要随之重算，--locked 会直接报「lock file needs to be updated」。
+      # 脚本内部的 cargo 调用仍是 --locked（此时 lock 已与变体一致）。
+      # 注意：不要设全局 AR —— 脚本按需从 LNK1104 报错还原命令用 /OUT: 重建，
+      # 全局接管会破坏 glslopt 等 crate 的 C++ 静态库链接。
+      - name: Bootstrap build (fetch mozjs archive)
+        if: steps.select.outputs.run == 'true'
+        env:
+          CLANG_PATH: 'C:\Program Files\LLVM\bin\clang.exe'
+          LIBCLANG_PATH: 'C:\Program Files\LLVM\bin\libclang.dll'
+        run: cargo build --release --manifest-path native/servo-host/Cargo.toml -j 4
+
+      - name: Build + self-check + smoke
+        if: steps.select.outputs.run == 'true'
+        env:
+          CLANG_PATH: 'C:\Program Files\LLVM\bin\clang.exe'
+          LIBCLANG_PATH: 'C:\Program Files\LLVM\bin\libclang.dll'
+        run: uv run --no-sync python tools/build_servo_host.py --jobs 4
+
+      - name: Record size
+        if: steps.select.outputs.run == 'true'
+        shell: pwsh
+        run: |
+          $exe = "native/bin/drifox-servo-host.exe"
+          $len = (Get-Item $exe).Length
+          $ratio = uv run --no-sync python -c @"
+          import lzma, sys
+          data = open(sys.argv[1], 'rb').read()
+          packed = lzma.compress(data, preset=6)
+          print(f'{len(packed)} {len(packed) / len(data):.4f}')
+          "@ $exe
+          $parts = $ratio.Trim() -split '\s+'
+          $sha = (git rev-parse HEAD).Trim()
+          @"
+
+          ### Variant ${{ matrix.variant }}
+          | 指标 | 值 |
+          |---|---|
+          | exe 字节 | $len |
+          | exe MB | $([math]::Round($len / 1MB, 2)) |
+          | LZMA2 字节 | $($parts[0]) |
+          | 压缩比 | $($parts[1]) |
+          | commit | $sha |
+          "@ | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload exe
+        if: steps.select.outputs.run == 'true' && inputs.upload_exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: servo-host-${{ matrix.variant }}
+          path: native/bin/drifox-servo-host.exe
+          retention-days: 7

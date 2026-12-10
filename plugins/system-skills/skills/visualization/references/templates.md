@@ -98,7 +98,38 @@
 
 ## 交互解释器（参数调节/行为演示）
 
-HTML 控件（slider/toggle）+ 实时数值显示；追问入口用 `context-tag[data-type="ask"]`。逻辑用纯 CSS（checkbox hack）或静态展示，无 script。控件细节见 html-widget.md 的 Host API 节。
+示例使用假设值：缓存命中耗时 20 ms，未命中耗时 100 ms。拖动命中率即可看见加权平均延迟，条长以 100 ms 为满刻度。把整个片段放在 `widget` 围栏内。
+
+```widget
+<section id="cache-latency" aria-label="缓存命中率与平均延迟" style="padding:0 10px">
+  <label for="cache-hit-rate">命中率 <span class="rate">80%</span></label>
+  <input id="cache-hit-rate" type="range" min="0" max="100" value="80"
+         style="display:block;width:100%;margin:8px 0">
+  <div>平均延迟 <output for="cache-hit-rate" aria-live="polite">36 ms</output></div>
+  <div aria-hidden="true" style="background:var(--panel-soft);margin:6px 0;height:10px">
+    <div class="bar" style="width:36%;height:100%;background:var(--accent)"></div>
+  </div>
+  <small>示例假设：命中 20 ms，未命中 100 ms。条形满刻度为 100 ms。</small>
+</section>
+<script>
+  const root = document.getElementById("cache-latency");
+  const rate = root.querySelector("input");
+  const label = root.querySelector(".rate");
+  const result = root.querySelector("output");
+  const bar = root.querySelector(".bar");
+  function render() {
+    const hit = Number(rate.value) / 100;
+    const mean = 20 * hit + 100 * (1 - hit);
+    label.textContent = rate.value + "%";
+    result.textContent = Number(mean.toFixed(1)) + " ms";
+    bar.style.width = mean + "%";
+  }
+  rate.addEventListener("input", render);
+  render();
+</script>
+```
+
+把命中率调到 0% 和 100%，延迟应分别是 100 ms 和 20 ms。用自己的数据替换示例时一起更新图的刻度、默认读数和单位。
 
 ## 2×2 决策矩阵（SVG，选型定位/需求排期）
 

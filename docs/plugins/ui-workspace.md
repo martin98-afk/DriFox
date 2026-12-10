@@ -282,7 +282,7 @@ registry.register_card_inline_panel("my-plugin", "my-report", ReportPanel, title
 
 在 macOS arm64 的 Servo 0.8 宿主上，插件可直接使用 `structuredClone`、`Object.hasOwn`、`Array.prototype.at`、`String.prototype.replaceAll` 和 `Element.prototype.replaceChildren`。实测 flex 子项的 `gap: 7px` 产生 7 CSS 像素间距，引擎可解析 `:focus-visible`。本地 `setHtml` 以临时文件导航，已验证包含 3 MiB 文本的文档可以完整读回。图表加载器按引擎实际提供的 API 选择兼容脚本。
 
-Windows 宿主使用 GUI 子系统，内置 Surfman 0.14.0 回移了上游 #427 的隐藏 WGL 初始化窗口修复。Windows 帧使用分页文件共享内存传给 Qt，宿主收到绘制回执后复用该内存。隐藏卡片暂停画面回读。整张消息的 PNG 导出分段等待 Servo 合成完毕后再截图。每个视图在系统已知文件夹 LocalAppDataLow 下创建独立的临时存储，视图销毁时回收。中文字体回退采用 DirectWrite 返回的已安装字体本地化名称。
+Windows 宿主使用 GUI 子系统，内置 Surfman 0.14.0 回移了上游 #427 的隐藏 WGL 初始化窗口修复。Windows 帧使用分页文件共享内存传给 Qt，宿主收到绘制回执后复用该内存。独立 Servo 视图隐藏时暂停帧回读，重新显示时恢复；聊天卡片仍使用延迟冻结，以免短暂离屏闪断动画。整张消息的 PNG 导出分段等待 Servo 合成完毕后再截图。每个视图在系统已知文件夹 LocalAppDataLow 下创建独立的临时存储，视图销毁时回收。中文字体回退采用 DirectWrite 返回的已安装字体本地化名称。
 
 同一聊天面板的本地消息卡共享一个 Servo 宿主，每张卡片有独立的页面编号。独立浏览器和远程网页保持各自的宿主。离屏卡片可暂停帧回读，可复用的页面进入有容量和空闲期限的池。销毁共享页面只关闭对应编号，最后一页关闭后退出宿主。主程序在后台每 45 秒采样进程 RSS，开启内存诊断时为 3 秒。内存承压时优先回收空闲视图和远离视口的卡片，保留当前输出。切换会话保留有界的 Markdown 渲染缓存和 token 估算缓存。
 

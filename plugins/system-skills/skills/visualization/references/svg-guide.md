@@ -1,6 +1,6 @@
 # SVG 通道技术规范
 
-画内联 SVG 前必读。viewBox 680 是一切坐标计算的基础，不遵守必翻车。
+以下间距示例按 680 宽的画布计算。先按标签和内容选取比例；窄消息列优先让结构纵排，确保缩放后的字号可读。
 
 ## 示意图三分法（决定画什么）
 
@@ -12,17 +12,17 @@
 
 ## 基本规范
 
-- `viewBox="0 0 680 H"`，680 不变，根元素 `width="100%"`。
+- 根元素设 `viewBox` 和 `width="100%"`，按实际图宽计算坐标。
 - `H = 最底部元素 y + 高度 + 20`，不猜。
 - 安全区 x∈[40,640]，y∈[40,H-40]，背景透明。
 - 连接线 `<path>/<polyline>` 必须 `fill="none"`；框线 0.5px；文字 `dominant-baseline="central"`；禁旋转文字。
 - 单图一 SVG。
 - `<script>` 死代码；`<style>` 标签经 innerHTML 注入有效，可定义图内 class。
-- 不引用外部资源（无 sanitizer，但加载会失败）。
+- 不引用外部资源，图形和样式随图提供。
 - **SVG 滤镜（`feGaussianBlur`/`feTurbulence`/`feDisplacementMap`）不渲染**，computed filter 为 `none`。需要模糊/发光时用 CSS `filter` 作用在 HTML 元素上，或在 SVG 里叠半透明图形模拟。
 - **`getBBox()` 抛异常**，SVG 文字宽度一律用下方 CJK 公式手算。
 - **`clip-path: polygon()/path()` 不渲染**（CSS 与 SVG 属性均不可靠），SVG 裁剪用 `<clipPath>` 包 circle/ellipse/rect。
-- **SMIL `<animate>` 不可用**，SVG 动效一律 CSS `@keyframes`（见「CSS 动画」节）。
+- 消息正文及放大查看器的 SVG 动画由宿主播放器绘制，支持声明式属性变化和 CSS 关键帧，见下方示例。
 
 ## CJK 字宽公式（核心差异，不遵守中文必溢出）
 
@@ -50,13 +50,13 @@ rect_height = 单行 44 / 双行 56
 
 ## 图内字体（宿主无预置 class，需自带 style）
 
-SVG 前放一段标准 style：
+在 SVG 内放 `<style>`，选择器作用域限定到当前图；下例假设根元素有 `class="cache-diagram"`。
 
 ```html
 <style>
-.t{font:400 13px sans-serif;fill:var(--text-secondary)}
-.ts{font:400 12px sans-serif;fill:var(--text-muted)}
-.th{font:500 14px sans-serif;fill:var(--text)}
+.cache-diagram .t{font:400 13px sans-serif;fill:var(--text-secondary)}
+.cache-diagram .ts{font:400 12px sans-serif;fill:var(--text-muted)}
+.cache-diagram .th{font:500 14px sans-serif;fill:var(--text)}
 </style>
 ```
 
@@ -86,9 +86,26 @@ SVG 前放一段标准 style：
 
 亮底速查：50 填充 + 600 描边 + 800 标题；暗底速查：800 填充 + 200 描边 + 100 标题。完整色板见 `html-widget.md`。
 
-## CSS 动画（动效场景必读，实战踩坑沉淀）
+## 消息图中的 SVG 动画
 
-`<script>` 死代码，SMIL 无法响应 reduced-motion，动效一律 CSS：动画写在图内 `<style>`，全部 keyframes 与 animation 包进 `@media (prefers-reduced-motion: no-preference)`。
+单个属性随时间变化可用 `<animate>`。下例用一个脉冲的位置表示传递方向；静止时仍有起点、终点和文字说明。运动要依赖输入、暂停或逐步控制时，用 `widget`。
+
+```svg
+<svg viewBox="0 0 300 68" width="100%" role="img" aria-label="信号从发送端向接收端传播">
+  <title>信号传播方向</title>
+  <desc>圆点沿水平线从左侧发送端移向右侧接收端。</desc>
+  <path d="M30 24H270" fill="none" style="stroke:var(--border-strong)" stroke-width="2"/>
+  <circle cx="30" cy="24" r="6" style="fill:var(--accent)">
+    <animate attributeName="cx" from="30" to="270" dur="2s" fill="freeze"/>
+  </circle>
+  <g style="fill:var(--text);font:13px sans-serif">
+    <text x="12" y="55">发送端</text>
+    <text x="288" y="55" text-anchor="end">接收端</text>
+  </g>
+</svg>
+```
+
+多部件同步可把 CSS `@keyframes` 放在图内 `<style>`，用 `@media (prefers-reduced-motion: no-preference)` 包住动画规则。宿主在减少动态效果时保留静态 SVG；给每个活动图元写有意义的初始坐标。这里依赖消息卡片和放大页的播放器，普通网页或 widget 内另行选择 CSS / JS 动画。
 
 **能力边界**：SVG 内 CSS 动画实测可用（transform/opacity/keyframes）；`transform-box` 与 `getBBox` 不可用，旋转中心写显式坐标；SVG 滤镜不可用，发光用多层半透明图形叠。
 

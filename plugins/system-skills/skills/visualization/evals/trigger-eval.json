@@ -1,12 +1,12 @@
 {
   "skill": "visualization",
-  "version": "3.1",
-  "note": "触发评测用例。expect_visualization=true 表示应产出可视化；channel_hint 为期望通道；type ∈ positive/negative/near-miss/edge/katex。v3.1 新增：正文 LaTeX 公式（宿主 KaTeX）通道用例。",
+  "version": "3.2",
+  "note": "expect_visualization 指是否在消息中生成图、组件或渲染公式。channel_hint 表示交付形式；markdown-table、project 和 file 表示用户要求的其他交付。",
   "trigger_cases": [
     {
       "id": "explicit-chart",
       "type": "positive",
-      "input": "画个最近 7 天的内存占用曲线",
+      "input": "用上面的 7 天采样值画一张内存占用曲线",
       "expect_visualization": true,
       "channel_hint": "echarts",
       "reason": "显式触发：用户点名「曲线」"
@@ -24,15 +24,16 @@
       "type": "positive",
       "input": "讲解一下 FOPDT 一阶惯性加纯滞后模型",
       "expect_visualization": true,
-      "reason": "教学请求必出图（主动触发）"
+      "reason": "响应曲线能同时标出纯滞后、时间常数和稳态值",
+      "channel_hint": "echarts"
     },
     {
       "id": "proactive-compare",
       "type": "positive",
       "input": "微服务和单体架构怎么选",
-      "expect_visualization": true,
-      "channel_hint": "html-widget",
-      "reason": "方案选型对比命中选型报告配方：对比卡 + radar + 决策矩阵"
+      "expect_visualization": false,
+      "channel_hint": "markdown-table",
+      "reason": "可按部署、扩展和维护成本列出定性差异，给出选型条件"
     },
     {
       "id": "spec-state-machine",
@@ -48,20 +49,20 @@
       "input": "总结一下刚才压测的各项指标结果",
       "expect_visualization": true,
       "channel_hint": "html-widget",
-      "reason": "指标展示命中监控总览配方（指标卡组先行）"
+      "reason": "用已有压测数据展示关键读数及采样范围"
     },
     {
       "id": "new-radar",
       "type": "positive",
-      "input": "Redis、Memcached 和 KeyDB 从吞吐、延迟、持久化、集群、内存模型五个维度对比一下",
+      "input": "按刚才给的五维同尺度评分，把 Redis、Memcached 和 KeyDB 画在一张雷达图上",
       "expect_visualization": true,
       "channel_hint": "echarts",
-      "reason": "多维评分对比 → radar（v3 图型路由）"
+      "reason": "已有可比评分与明确图型"
     },
     {
       "id": "new-sankey",
       "type": "positive",
-      "input": "画一下明年预算从公司到各事业部的分配流向",
+      "input": "按上面这份预算表，画一下明年预算从公司到各事业部的分配流向",
       "expect_visualization": true,
       "channel_hint": "echarts",
       "reason": "资金/流量分配 → sankey（v3 图型路由）"
@@ -69,7 +70,7 @@
     {
       "id": "new-candlestick",
       "type": "positive",
-      "input": "画个这只股票本月的日 K 线",
+      "input": "用这张 OHLC 表画个本月的日 K 线",
       "expect_visualization": true,
       "channel_hint": "echarts",
       "reason": "金融 OHLC → candlestick，涨红跌绿（v3 图型路由）"
@@ -101,10 +102,10 @@
     {
       "id": "new-playbook",
       "type": "positive",
-      "input": "昨晚压测整体情况总结一下：核心指标、哪段耗时异常、结论",
+      "input": "这是昨晚每段请求的开始和结束时间，帮我找出重叠和耗时异常的环节",
       "expect_visualization": true,
-      "channel_hint": "html-widget",
-      "reason": "复合场景命中性能排查配方：指标卡 → 瀑布分解 → 因果流程图 → checklist"
+      "channel_hint": "echarts",
+      "reason": "保留实际起点和持续时间，用瀑布图显示重叠"
     },
     {
       "id": "katex-formula",
@@ -154,9 +155,9 @@
       "id": "nearmiss-compare-table",
       "type": "near-miss",
       "input": "给我一份这三个版本的对比表",
-      "expect_visualization": true,
-      "channel_hint": "html-widget",
-      "reason": "near-miss：点名「对比表」要的是视觉组件，markdown 表不是等价物"
+      "expect_visualization": false,
+      "channel_hint": "markdown-table",
+      "reason": "用户点名要表格，直接给 Markdown 对比表"
     },
     {
       "id": "edge-css-task",
@@ -170,7 +171,8 @@
       "type": "edge",
       "input": "随便讲讲 TCP 握手",
       "expect_visualization": true,
-      "reason": "边界：泛泛讲解仍属教学场景，主动触发命中，应出时序示意"
+      "reason": "参与方和消息往返顺序适合时序图",
+      "channel_hint": "mermaid"
     },
     {
       "id": "edge-no-context",
@@ -178,6 +180,54 @@
       "input": "这数据有点意思，你看着画点什么",
       "expect_visualization": false,
       "reason": "边界：无数据上下文，先澄清数据来源与口径再决定通道，不凭空造数"
+    },
+    {
+      "id": "interactive-cache",
+      "type": "positive",
+      "input": "让我拖动缓存命中率，看看假设命中 20 ms、未命中 100 ms 时的平均延迟",
+      "expect_visualization": true,
+      "channel_hint": "widget",
+      "reason": "输入要联动更新图形和计算值，使用带内联脚本的 widget"
+    },
+    {
+      "id": "svg-motion",
+      "type": "positive",
+      "input": "画出一个信号从发送端移到接收端的动画，关掉动效也要能看懂方向",
+      "expect_visualization": true,
+      "channel_hint": "svg",
+      "reason": "单个图元沿路径移动，可使用宿主 SVG 播放器，静止帧保留两端标注"
+    },
+    {
+      "id": "shader-preview",
+      "type": "positive",
+      "input": "在这条消息里做一个能随指针改变波纹的着色器",
+      "expect_visualization": true,
+      "channel_hint": "widget",
+      "reason": "实时绘图走 WebGL 或 Canvas，缺少上下文时保留可读视图"
+    },
+    {
+      "id": "preview-vs-implement",
+      "type": "near-miss",
+      "input": "把这个有筛选器的图表实现到仓库里的报表页",
+      "expect_visualization": false,
+      "channel_hint": "project",
+      "reason": "交付的是项目里的修改"
+    },
+    {
+      "id": "scientific-export",
+      "type": "near-miss",
+      "input": "把这组观测数据画成可以直接投稿的矢量 PDF",
+      "expect_visualization": false,
+      "channel_hint": "file",
+      "reason": "按指定格式生成科研图文件"
+    },
+    {
+      "id": "text-only-process",
+      "type": "negative",
+      "input": "只用两句话解释三次握手，不要画图",
+      "expect_visualization": false,
+      "channel_hint": "text",
+      "reason": "遵守用户要求的文字格式"
     }
   ]
 }

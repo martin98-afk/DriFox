@@ -66,6 +66,28 @@ document.addEventListener('mousedown', function() { document.body.classList.remo
 // 同一页上的折叠框共享一拍。所有高度写完才读取页面高度并通知 Qt。
 const foldFrames = new Map();
 let foldFrame = 0;
+let groupReportFrame = 0;
+function reportGroupHeightAfterLayout() {
+    // Servo may deliver the DOM mutation and the scrollHeight cache on adjacent
+    // layout ticks. Wait for two frames so a large fold cannot report its old
+    // document height to the Qt host.
+    if (groupReportFrame) cancelAnimationFrame(groupReportFrame);
+    groupReportFrame = requestAnimationFrame(function() {
+        groupReportFrame = requestAnimationFrame(function() {
+            groupReportFrame = 0;
+            var body = document.body;
+            if (body) {
+                void body.offsetHeight;
+                void document.documentElement.offsetHeight;
+            }
+            // Keep the layout-derived value authoritative for a short settling
+            // window. A follow-up ResizeObserver callback can otherwise read
+            // Servo's stale scrollHeight and expand the Qt card again.
+            window._groupFinalHeightUntil = performance.now() + 500;
+            reportHeight(true);
+        });
+    });
+}
 function cancelFold(node) {
     foldFrames.delete(node);
     node.removeAttribute('data-fold-motion');
@@ -86,17 +108,28 @@ function stepFolds(now) {
         }
     }
     const height = document.body.scrollHeight;
-    if (finished || height !== lastFoldHeight) reportHeight(true);
+    // Qt applies each group_height report to the viewer's fixed height and relayouts
+    // the chat list. Reporting every animation frame makes all visible message text
+    // shift with the 60 Hz height changes. Match the tool-section transition cadence,
+    // while always sending the exact final height when the fold completes.
+    if (finished) {
+        reportGroupHeightAfterLayout();
+        lastFoldReportAt = now;
+    } else if (height !== lastFoldHeight && now - lastFoldReportAt >= 50) {
+        reportHeight(true);
+        lastFoldReportAt = now;
+    }
     lastFoldHeight = height;
     if (foldFrames.size) foldFrame = requestAnimationFrame(stepFolds);
 }
 let lastFoldHeight = -1;
+let lastFoldReportAt = 0;
 function startFold(node, from, to, opened, finish) {
     // 超长卡片避免连续移动数屏内容。减少动态效果时直接应用自然高度。
     if (Math.abs(from - to) < 1 || Math.max(from, to) > 4000 ||
         matchMedia('(prefers-reduced-motion: reduce)').matches) {
         finish();
-        reportHeight(true);
+        reportGroupHeightAfterLayout();
         return;
     }
     node.style.setProperty('--dfx-fold-height', from + 'px');

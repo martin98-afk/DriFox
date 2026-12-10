@@ -16,7 +16,7 @@ from weakref import ref
 
 from PyQt5 import sip
 from PyQt5.QtCore import (
-    QCoreApplication, QDir, QEvent, QLibraryInfo, QPoint, QRectF, QProcess, QProcessEnvironment, Qt, QTemporaryDir, QTemporaryFile, QTimer, QUrl,
+    QCoreApplication, QDir, QEvent, QLibraryInfo, QObject, QPoint, QRectF, QProcess, QProcessEnvironment, Qt, QTemporaryDir, QTemporaryFile, QTimer, QUrl,
     pyqtSignal, pyqtSlot,
 )
 from PyQt5.QtGui import QGuiApplication, QImage, QPainter, QPalette, QTouchDevice, QTouchEvent
@@ -189,15 +189,33 @@ def _finish_servo_processes():
         process.finish_at_exit()
 
 
+class _GlobalChatServoOwner(QObject):
+    """进程级 Servo 宿主属主：全应用的会话标签共用同一个渲染进程。"""
+
+
+_global_chat_servo_owner: "_GlobalChatServoOwner | None" = None
+
+
+def _chat_servo_global_owner() -> "_GlobalChatServoOwner":
+    global _global_chat_servo_owner
+    owner = _global_chat_servo_owner
+    if owner is None or sip.isdeleted(owner):
+        owner = _GlobalChatServoOwner(QCoreApplication.instance())
+        _global_chat_servo_owner = owner
+    return owner
+
+
 def chat_servo_owner(parent):
-    """找到本聊天面板，在同一顶层窗的不同会话标签间保持独立。"""
+    """返回全应用共用的 Servo 宿主属主。
+
+    原先按聊天面板返回，每个会话标签一个宿主进程。实测 4 页时独立宿主
+    4 进程 296.7 MiB、共享宿主 1 进程 108.2 MiB；共享宿主的 RSS 高水位
+    也不随页面销毁回落（6 页 131.4 MiB，摘掉一半只降 8 MiB），只有进程
+    退出才真正归还，所以进程越少、空闲时越容易整体退出。
+    """
     if os.environ.get("DRIFOX_SHARED_SERVO") == "0":
         return None
-    while isinstance(parent, QWidget):
-        if getattr(type(parent), "_shares_chat_servo", False):
-            return parent
-        parent = parent.parentWidget()
-    return None
+    return _chat_servo_global_owner()
 
 
 class _ChatServoProcess(_ServoProcess):
@@ -289,6 +307,8 @@ class _ChatServoProcess(_ServoProcess):
 
 
 class ServoView(QWidget):
+    _manage_hidden_frame_pause = True
+
     loadStarted = pyqtSignal()
     loadFinished = pyqtSignal(bool)
     urlChanged = pyqtSignal(QUrl)
@@ -884,6 +904,17 @@ class ServoView(QWidget):
         if paused:
             self._image = QImage()
 
+    def hideEvent(self, event):
+        """隐藏即暂停帧。子类自带延迟冻结策略时用 ``_manage_hidden_frame_pause=False`` 接管。"""
+        super().hideEvent(event)
+        if self._manage_hidden_frame_pause:
+            self.setFramesPaused(True)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._manage_hidden_frame_pause:
+            self.setFramesPaused(False)
+
     def _release_frame_mapping(self):
         if self._frame_mapping is not None:
             self._frame_mapping.close()
@@ -925,6 +956,12 @@ class ServoView(QWidget):
         return self.height()
 
     def _resize_page(self):
+        # 暂停期（离屏/隐藏）不下发尺寸：宿主的 hide() 会跳过绘制，而 resize 会
+        # 重新唤醒 viewport 更新，等于把刚停下的页面又拉起来。帧映射仍要在这里
+        # 释放（capacity=0），否则共享内存会一直挂在暂停的页面上。
+        if self._frames_paused:
+            self._resize_frame_mapping(0)
+            return
         scale = self.devicePixelRatioF()
         screen = self.screen()
         if screen:

@@ -463,6 +463,49 @@ def test_tool_preview_sweep_survives_parameter_updates_and_execution(qtbot):
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_streaming_text_preserves_chart_and_completed_badge(qtbot):
+    from app.widgets.message_card import MessageCard
+
+    card = MessageCard("assistant", animate_entry=False)
+    qtbot.addWidget(card)
+    card.resize(720, 720)
+    card.show()
+    card.ensure_rendered()
+    card.start_streaming_anim()
+    view = card.viewer
+    js = view._run_js_sync
+    try:
+        qtbot.waitUntil(lambda: view._is_js_ready, timeout=15000)
+        js("window._toolCompactMode = false")
+        card.update_tool_streaming("probe", "read", {"path": "example.txt"})
+        qtbot.waitUntil(lambda: bool(js("!!document.querySelector('.tool-streaming-block')")))
+        js("""window.badgeStarts = 0;
+            document.addEventListener('animationstart', event => {
+                if (event.animationName === 'tool-badge-appear') window.badgeStarts++;
+            });""")
+        card.finish_tool_streaming("probe", "read", {"path": "example.txt"})
+        card.append_tool_result("read", {"path": "example.txt"}, result="完成", tool_call_id="probe")
+        qtbot.waitUntil(lambda: bool(js("!!document.querySelector('.tool-status-badge')")))
+        card.append_text('\n\n```echarts\n{"series":[{"type":"pie","data":[4,6]}]}\n```\n\n')
+        qtbot.waitUntil(lambda: bool(js("!!document.querySelector('.echarts-container canvas')")), timeout=15000)
+        js("""window.chartNode = document.querySelector('.echarts-container');
+            window.chartCanvas = chartNode.querySelector('canvas');
+            window.chartInstance = chartNode._chartInstance;""")
+        assert js("!!chartInstance")
+        text_block = "document.querySelector('.echarts-container').closest('[data-block-wrapper]')"
+        for chunk in ("first", "second", "third", "fourth"):
+            card.append_text(chunk + " ")
+            qtbot.waitUntil(lambda: bool(js(f"{text_block}.textContent.includes('{chunk}')")))
+            assert js("""chartNode === document.querySelector('.echarts-container') &&
+                chartCanvas === chartNode.querySelector('canvas') &&
+                chartInstance === chartNode._chartInstance && !chartInstance.isDisposed()""")
+        qtbot.waitUntil(lambda: not js("!!document.querySelector('[data-just-completed]')"))
+        assert js("badgeStarts === (matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 1)")
+    finally:
+        card.cleanup()
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_parallel_tool_preview_survives_rebuild(qtbot):
     from app.widgets.message_card import MessageCard
 
@@ -1120,3 +1163,124 @@ def test_echarts_chart_drag_pans_datazoom_and_double_click_resets(qtbot, qapp):
             view, QMouseEvent(QEvent.MouseButtonRelease, QPointF(center), Qt.NoButton, Qt.NoButton, Qt.NoModifier)
         )
     qtbot.waitUntil(lambda: abs(span()[1] - span()[0] - 100) < 0.01, timeout=5000)
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_animated_chart_scroll_keeps_heading_pixels_at_document_position(qtbot, monkeypatch):
+    from PIL import Image
+    from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
+
+    from app.widgets.message_card import MessageCard
+
+    area = QScrollArea()
+    qtbot.addWidget(area)
+    area.resize(620, 300)
+    area.setWidgetResizable(True)
+    body = QWidget()
+    layout = QVBoxLayout(body)
+    area.setWidget(body)
+    card = MessageCard("assistant", animate_entry=False)
+    layout.addWidget(card)
+    area.show()
+    sample = Path(__file__).resolve().parents[1] / "fixtures/servo-animated-charts.md"
+    card.set_content(sample.read_text(encoding="utf-8"))
+    card.ensure_rendered()
+    view = card.viewer
+    js = view._run_js_sync
+    try:
+        qtbot.waitUntil(lambda: view._is_js_ready and bool(js("""!!document.querySelector('.echarts-container canvas')
+            && parseInt(document.querySelector('iframe')?.style.height) >= 260""")), timeout=20000)
+        assert js("document.querySelector('.echarts-container')._chartInstance.getOption().series[0].layout") == "force"
+        # 给三段图注正文加不同颜色的左边框，用真实像素读出文字行所在的位置。
+        colors = [(248, 19, 71), (19, 177, 81), (27, 89, 249)]
+        geometry = js("""window.labels = [...document.querySelectorAll('#content-placeholder strong')]
+            .filter(el => /^第[一二三]层/.test(el.textContent)).map(el => el.closest('p'));
+            labels.forEach((el,i) => el.style.borderLeft = '4px solid ' + ['#f81347','#13b151','#1b59f9'][i]);
+            window.labelGeometry = () => labels.map(el => {
+                const r = el.getBoundingClientRect();
+                return [r.x, r.top - document.body.getBoundingClientRect().top, r.height];
+            });
+            labelGeometry()""")
+        assert len(geometry) == 3
+        qtbot.wait(250)
+        bar = area.verticalScrollBar()
+        initial_height = view.height()
+        observations = set()
+        errors = []
+        present = view._present_frame
+
+        def sample_frame(*args):
+            present(*args)
+            image = view._image
+            if image.isNull():
+                return
+            dpr = image.devicePixelRatioF()
+            x = round((geometry[0][0] + 2) * dpr)
+            stripe = image.copy(x, 0, 1, image.height()).convertToFormat(QImage.Format_RGBA8888)
+            raw = stripe.constBits().asstring(stripe.sizeInBytes())
+            column = Image.frombytes("RGBA", (1, stripe.height()), raw).convert("RGB")
+            for index, color in enumerate(colors):
+                top, height = geometry[index][1:]
+                for row, pixel in enumerate(column.getdata()):
+                    if pixel == color:
+                        y = view._image_y + row / dpr
+                        observations.add((view._image_y, index))
+                        if not top - 2 <= y <= top + height + 2:
+                            errors.append((index, round(y), round(top), view._image_y))
+                        break
+
+        monkeypatch.setattr(view, "_present_frame", sample_frame)
+        for _ in range(5):
+            for frac in (0, 0.2, 0.4, 0.6, 0.8, 1, 0.7, 0.5, 0.3):
+                bar.setValue(round(frac * bar.maximum()))
+                qtbot.wait(22)
+        bar.setValue(0)
+        qtbot.waitUntil(lambda: view._image_y == 0 and view._band_pending is None)
+        assert view.height() == initial_height and bar.value() == 0
+        assert js("labelGeometry()") == geometry
+        assert {index for _, index in observations} == {0, 1, 2}
+        assert len({offset for offset, _ in observations}) >= 3
+        assert not errors, errors[:6]
+    finally:
+        card.cleanup()
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_streamed_chart_fences_keep_running_while_text_grows(qtbot):
+    from app.widgets.message_card import MessageCard
+
+    card = MessageCard("assistant", animate_entry=False)
+    qtbot.addWidget(card)
+    card.resize(680, 600)
+    card.show()
+    card.ensure_rendered()
+    card.start_streaming_anim()
+    view = card.viewer
+    js = view._run_js_sync
+    sample = Path(__file__).resolve().parents[1] / "fixtures/servo-animated-charts.md"
+    segments = sample.read_text(encoding="utf-8").split("\n```\n")
+    selectors = [".html-widget .dfx-ring", ".drifox-widget iframe", ".echarts-container canvas"]
+    try:
+        qtbot.waitUntil(lambda: view._is_js_ready, timeout=15000)
+        js("window.saved = []; window.loads = 0; document.addEventListener('load', e => {"
+           "if (e.target.matches?.('.drifox-widget iframe')) loads++ }, true)")
+        for index, selector in enumerate(selectors):
+            segment = segments[index]
+            split = segment.rindex("\n")
+            card.append_text(segment[:split])
+            qtbot.wait(130)
+            assert not js(f"!!document.querySelector('{selector}')")
+            card.append_text(segment[split:] + "\n```\n\n")
+            qtbot.waitUntil(lambda: bool(js(f"!!document.querySelector('{selector}')")), timeout=10000)
+            js(f"saved.push(document.querySelector('{selector}'))")
+        qtbot.waitUntil(lambda: js("parseInt(saved[1].style.height)") == 260)
+        assert bool(js("saved.every(el=>el.isConnected) && saved[0] === document.querySelector('.dfx-ring')"))
+        for chunk in (segments[-1], "测试继续。", "流式末尾。"):
+            card.append_text(chunk)
+            qtbot.waitUntil(lambda: chunk.strip() in (js("document.querySelector('#content-placeholder').innerText") or ""))
+            assert js("saved.every(el=>el.isConnected) && loads === 1")
+        card.finish_streaming()
+        qtbot.waitUntil(lambda: bool(js("document.querySelector('#content-placeholder').innerText.includes('流式末尾')")))
+        assert js("saved.every(el=>el.isConnected) && loads === 1")
+    finally:
+        card.cleanup()

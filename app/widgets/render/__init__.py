@@ -12,6 +12,7 @@
 """
 
 from app.widgets.render.blocks import (
+    CHAR_COUNT_KEY,
     HOME_CONTENT,
     HOME_TOOL,
     KIND_CUSTOM,
@@ -40,6 +41,7 @@ from app.widgets.render.message_render import (
 
 __all__ = [
     "CHAR_COUNT_HTML",
+    "CHAR_COUNT_KEY",
     "HOME_CONTENT",
     "HOME_TOOL",
     "KIND_CUSTOM",
