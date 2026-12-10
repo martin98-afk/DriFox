@@ -369,6 +369,8 @@ plugins/<功能插件>/        # 11 个内置功能插件
 
 **21 个内置技能**：brainstorming / diagnose / tdd / writing-plans / executing-plans / to-prd / to-issues / plugin-creator / ui-plugin-creator / skill-creator / drifox-dev / github-ops / find-skills / grill-me / visualization 等
 
+在聊天中可以直接问「假设缓存命中耗时 20 ms、未命中耗时 100 ms，让我拖动命中率看看平均延迟」。可视化技能会据此选择交互组件；查看趋势或追踪流程时也可以使用 ECharts 或 Mermaid。[可视化技能与示例](plugins/system-skills/skills/visualization/SKILL.md)
+
 **33 个内置命令**：`/team`、`/theme`、`/compact`、`/branch`、`/worktree`、`/subagent_dag`、`/wordcloud`、`/webresearch`、`/release`、`/verify`、`/remember`、`/todos`、`/share`、`/lsp-install`、`/receive-review` 等
 
 ---
