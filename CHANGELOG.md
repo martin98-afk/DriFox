@@ -1,4 +1,4 @@
-## [v0.8.0-beta] - 2026-12-10 (重新发布 #3)
+## [v0.8.0-beta] - 2026-12-10 (重新发布 #4)
 
 - 聊天、图表和插件网页使用 Servo 0.8。长消息按正文高度布局，按可视区域绘制，流式输出时随窗口宽度调整。
 - 工作台浏览器对 B 站视频页调用系统视频控件。Windows 使用 WebView2，macOS 使用 WKWebView，Linux 使用 WebKitGTK 4.1，需要 X11 或 XWayland 和系统媒体解码器。
@@ -6,7 +6,7 @@
 - Mermaid 在首次绘图时检测原生 JavaScript API，具备这些能力的引擎跳过 Chromium 83 的兼容脚本。
 - 欢迎页的历史、面板和会话信息图标使用当前主题配色。帧数据从管道进入 Qt 图像时减少一次整帧复制。
 
-自 v0.8.0-beta 首发以来的变更 | 提交数：34 · 文件变更：279 · +13127/-8235 | 贡献者：dingma, martin98-afk, DriFox
+自 v0.8.0-beta 首发以来的变更 | 提交数：41 · 文件变更：304 · +14266/-8638 | 贡献者：dingma, martin98-afk, DriFox
 
 ### ✨ 新功能 (New Features)
 - **工作台浏览器起始页** (`plugins/browser/ui/start_page.py` · `plugins/browser/ui/browser_window.py`): 新增搜索框、常用站点与最近访问三块。Servo 宿主对非 remote 视图只放行「文档自身 URL」的导航，页内 `<a href>`、`location.assign`、`element.click` 触发的跨页跳转一律被拒，因此所有跳转经 WebChannel 回调 Python 由卡片 `setUrl` 完成；数据用 `runJavaScript` 注入而非重建文档，避免清空用户已输入的搜索词。
@@ -50,6 +50,27 @@
 
 ### 🔧 其他 (Chores & Build) · 重新发布 #3 追加
 - **Servo 变体体积探针** (`.github/workflows/servo-host-probe.yml`): 新增 workflow 测量各 feature 变体的宿主体积；bootstrap 步骤不带 `--locked`，让变体改过的 feature 列表能重算 lock（脚本内部 cargo 仍用 `--locked`）。
+
+### ✨ 新功能 (New Features) · 重新发布 #4 追加
+- **隐藏标签页批量卸载与共享宿主** (`app/main_widget.py` · `app/widgets/servo_view.py`): 聊天宿主由「每个会话标签一个进程」改为进程级共享属主，实测 4 页独立宿主 4 进程 296.7 MiB、共享宿主 1 进程 108.2 MiB。`hideEvent` 卸载可卸载批次并清空空闲池，`showEvent` 先按视口重建再校准滚动；正在加载或跳转时挂一次补做回收，不丢回收时机。
+- **常驻图表骨架** (`app/widgets/card_viewers.py` · `app/widgets/card_render_core.py`): 骨架节点不再参与整块重建，全量渲染只清其余子节点、新内容插到骨架之前，元素不脱离文档，CSS 动画相位连续。`_hasRealChartIn` 补认 `drifox-widget`/`html-widget`，widget 容器不再被判成「还没图」而让「图表生成中…」常驻。
+- **widget iframe 跨重建保活** (`app/widgets/card_viewers.py` · `app/widgets/card_render_core.py`): 围栏内容哈希写进 `data-html-key`，替换正文时按 key 用 `moveBefore` 把旧 iframe 搬进新壳，子页面与 CSS 动画不因 detach 重载；widget 基础样式与 mousedown 拦截让图表拖动交互不再触发整块文本选区。
+- **有序列表编号自绘** (`app/widgets/card_render_core.py`): Servo 0.8 的 `<ol>` marker 不递增（三项实测全显示「0.」，`counter()` 同样不支持），改为 `data-n` + `::before{content:attr(data-n)}` 生成编号，支持嵌套层级与 `<li value>` 重置。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #4 追加
+- **流式围栏源码漏进正文** (`app/widgets/card_viewers.py` · `app/widgets/card_render_core.py`): `_push_unrendered_tail_text` 补两道守卫 `_has_unclosed_chart_fence(snapshot)` 与 `_contains_render_fence(extra)`，快照切在围栏中间时剩余源码不再以纯文本回补到骨架下方。
+- **折叠后卡片留白** (`app/widgets/render/group_dom.py` · `app/widgets/card_viewers.py`): 折叠终值高度延迟两个布局帧再上报，并在 500ms 沉降窗口内以 `offsetHeight`/`clientHeight` 为准，避免 Servo 返回旧 `scrollHeight` 让 Qt 外层卡片保留大片空白。
+- **图表 tooltip 与鼠标错位** (`app/widgets/card_viewers.py`): 页面平移后不再靠 `console.log` 回执对齐，改在视口角画临时色块标记，收到带标记的帧再撤下、干净帧才属于新位置；`_paint_y` 无条件跟随，hover 坐标不再差一个平移量。
+
+### ⚡ 性能优化 (Performance) · 重新发布 #4 追加
+- **空闲页回收窗口 180s → 5s** (`app/widgets/webview_pool.py`): 池内页面仍持有 Servo WebView 与 DOM/JS 状态，长缓存让宿主工作集在卡片离场后居高不下；新增 `DRIFOX_WEBVIEW_POOL_IDLE_SECONDS`（默认 5，上限 300）可调。
+- **暂停页 surface 缩到 1×1** (`native/servo-host/src/main.rs`): `PauseFrames` 时释放暂停页的 swap-chain backing store，恢复前 Python 先下发实际尺寸再解除暂停，可见页最终尺寸不变。
+- **本地聊天宿主关闭 WebGL2/WebGPU** (`native/servo-host/src/main.rs`): 这两项偏好只对 `--remote` 远程网页宿主开启，聊天卡片走 2D canvas/SVG，不再无条件进入额外图形路径。
+- **重建区域局部冻结折叠过渡** (`app/widgets/card_viewers.py`): 原实现动态增删全局 `<style>` 会让 Servo 重播完成动画，改为给重建根节点打一帧 `data-freeze-collapse`。
+
+### 📚 文档 (Documentation) · 重新发布 #4 追加
+- **可视化技能参考重整** (`plugins/system-skills/skills/visualization/`): `SKILL.md` 精简 153 行，`playbooks.md` 去掉旧配方表改为复合场景选择，`trigger-eval.json` 升到 3.2 并新增交互缓存与 SVG 动效用例，`html-widget.md`/`svg-guide.md`/`templates.md`/`servo-visual-capabilities.md` 同步补充交互桥接与 WebGL 边界。
+- **性能台账** (`docs/perf/perf-ledger.md`): 补 2026-12-10 两条记录（消息卡片流式更新、隐藏页 surface 回收与本地图形能力），附 `tests/widgets/test_servo_chart.py` 的离屏回归口径。
 
 ## [v0.7.11] - 2026-12-08 (重新发布 #4)
 自 v0.7.10 以来的变更 | 提交数：13 · 文件变更：59 · +3946/-657 | 贡献者：dingma, martin98-afk
