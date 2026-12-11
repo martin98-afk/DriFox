@@ -19,6 +19,8 @@
 | `bench_chat_pipeline.py` | 对话管线一轮（MessageCard 流式渲染 + messages_to_api 序列化 + 历史持久化 + 释放）| `uv run python benchmarks/bench_chat_pipeline.py --rounds 30 --chunks 40` |
 | | 同上对照组：只建卡不走渲染 | `uv run python benchmarks/bench_chat_pipeline.py --rounds 30 --chunks 40 --no-render`（注意会覆盖 chat_pipeline.json，跑完手动另存） |
 | `bench_longrun.py` | Phase A 渲染累积 M 卡线性度；Phase B K 会话 × N 次切换泄漏 | `uv run python benchmarks/bench_longrun.py --cards 60 --sessions 8 --switches 40` |
+| `bench_block_render_stream.py` | 活动 text 块流式渲染每批成本曲线（纯段落 / 含列表代码块），末批成本决定收尾是否掉帧 | `uv run python benchmarks/bench_block_render_stream.py --chars 96000 --mode both` |
+| `bench_scene_fluency.py` | 真实主窗全场景流畅性：主线程 8ms 心跳 + 后台抓阻塞栈，输出每场景长任务/卡顿计数、帧间隔分位、阻塞来源栈 | `uv run python benchmarks/bench_scene_fluency.py --live --repeat 3`（`--live` 可省略则走 offscreen） |
 | `bench_report.py` | 汇总 results/*.json → summary.txt | `uv run python benchmarks/bench_report.py` |
 
 ## 一键全量复跑

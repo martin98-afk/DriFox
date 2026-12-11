@@ -11,6 +11,30 @@
 
 ## 一、实施台账（2026-11-19 性能批）
 
+### 2026-12-12 活动文本块拆段渲染去 O(n²)
+
+流式期间活动 `text` 块每批整块重渲：文本逐 chunk 增长 → 块 key 每批变化 → 已定型前缀跟着重跑一遍 markdown 解析，成本随全文线性上升（累计 O(n²)）。`render_blocks` 原本只对「含 think/tool 协议标签」的活动块拆段（稳定段 + 活动尾），普通长正文完全走整块路径。
+
+改法（`app/widgets/render/block_render.py`、`app/widgets/render/cache.py`）：
+
+- `_safe_to_split`：长度 ≥1500 字符的普通正文也走拆段；插件 tag / inline SVG / 渲染型 fence（echarts/mermaid/html/widget/svg + 插件 fence）依赖整段上下文（多 tag 合并、fence 骨架、vault key），一律退回整块。判据用固定行内白名单（`_INLINE_SAFE_TAGS`），不查运行期插件注册表——注册表在插件未加载时为空，会让同一段文本时而拆时而整块。
+- `_locate_segments`：段起点用顺序游标而不是全文 `find`，长文本几百段的定位从 O(段数×全文) 降为 O(n)。段内容重复时 `find` 会命中文中另一处同文段，实测出现过同一段渲染两次。
+- `_merge_adjacent_spans`：相邻列表/引用段先合并区间再取原文连续切片，保住单个 `<ul>/<ol>/<blockquote>`（`- a\n\n- b` 整串是一个 loose list，拆开成两个会间距翻倍、有序编号重置）。合并必须取原文切片，用 `\n\n` 重新拼接后不再是原文子串，回查必然错位。
+- `BlockCache._MAX_ENTRIES` 128 → 1024：96k 纯段落拆出约 820 个稳定段，容量不足时早期段被 LRU 淘汰，O(n²) 原样回来（实测容量 128 时仍是 128ms/批）。
+
+同机测量（`benchmarks/bench_block_render_stream.py`，每批 40 字符）：
+
+| 场景（96k 字符 / 2400 批） | 改动前 | 改动后 |
+|---|---:|---:|
+| 纯段落累计耗时 | 61,223 ms | 5,353 ms（11.4×） |
+| 纯段落末批耗时 | 127.96 ms | 4.20 ms（30×） |
+| 含列表+代码块累计 | 82,528 ms | 6,016 ms（13.7×） |
+| 含列表+代码块末批 | 70.74 ms | 4.43 ms（16×） |
+
+正确性口径：真实会话库 157 条纯 markdown 长消息（≥1500 字符，累计 2M 字符预算）逐条比对「流式拆段 vs 全量渲染」的可见文本，0 差异；另 472 条含 tag/SVG 的长消息按生产口径走整块，不参与拆段。合成语料覆盖段落/列表/有序列表/引用/代码块/混合七种形态。回归锁在 `tests/widgets/test_block_render_stream_split.py`（等价、缓存命中、特殊内容回退、短文本不拆）。
+
+真实 GUI 复测（新增 `benchmarks/bench_scene_fluency.py`，主线程 8ms 心跳 + 后台 5ms 抓阻塞栈，96k 流式三段文本）：改动前 1 次长任务 62.1 ms（栈落在 `block_render.render_block`），改动后 3 轮均为 0 长任务、0 卡顿，最大帧间隔 45.5 ms 且来自 attrs 首次生成类的 52 ms 一次性开销（不在场景采样窗内）。
+
 ### 2026-12-11 Servo 正文逐帧续写
 
 活动正文把新增字符写入当前段落、标题或列表项。闭合段切片、尾部 Markdown 更新和流式收尾沿用已经显示的进度。工具组自动收起时先落实其高度，再排版紧随其后的正文。消息卡上的 ECharts 和 Mermaid 节点在尾部刷新时按内容复用。

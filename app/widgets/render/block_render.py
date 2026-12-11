@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 from typing import Any, Dict, List, Sequence
 
@@ -32,9 +33,11 @@ from app.widgets.card_render_core import (
     _inject_numbered_think_cards,
     _inject_tag_cards,
     _inject_tool_blocks,
+    _is_render_fence_lang,
     _protect_inline_svg_blocks,
     _render_think_block,
     _render_tool_block_content,
+    _registered_tag_names_safe,
     _resolve_image_src,
     _restore_fenced_code,
     _sanitize_incomplete_markdown,
@@ -413,13 +416,141 @@ def render_block(block: Dict[str, Any], ctx: RenderCtx, completed: bool, flip_of
     return BlockRender(kind=kind, key=key, html=html, home=HOME_CONTENT, think_count=count)
 
 
+# 长纯段落活动块的拆分门槛：低于此长度整块渲染只要 1~2ms，拆了反而增加
+# 节点数与 patch 数量。
+_SPLIT_MIN_CHARS = 1500
+# 相邻同类块级元素必须合并后再渲染：``- a\n\n- b`` 整串渲染是同一个 loose
+# list（还是一个 <ul>），拆成两段各自渲染会变成两个 <ul>（间距翻倍、有序编号
+# 重置）。只在相邻且同类时合并，其余按段独立渲染与整串等价。
+_MERGEABLE_KINDS = ("list", "quote")
+_LIST_LINE_RE = re.compile(r"^[ \t]{0,3}(?:[-*+]|\d{1,9}[.)])[ \t]", re.MULTILINE)
+_QUOTE_LINE_RE = re.compile(r"^[ \t]{0,3}>", re.MULTILINE)
+
+
+def _block_kind(seg: str) -> str:
+    """段首块级元素类别（仅用于判断相邻段是否必须合并）。"""
+    if _LIST_LINE_RE.search(seg):
+        return "list"
+    if _QUOTE_LINE_RE.search(seg):
+        return "quote"
+    return ""
+
+
+def _locate_segments(text: str, segs: Sequence[str]) -> List[tuple[int, int]]:
+    """把切出的段映射回原文区间（顺序扫描，O(n)）。
+
+    起点必须来自游标而不是全文 ``find``：段内容可能重复（长回答里常见同句
+    成段），回查会命中文中另一处同文段 → key 与 DOM 位置错位，实测出现过
+    同一段落被渲染两次。
+    """
+    spans: List[tuple[int, int]] = []
+    cursor = 0
+    for seg in segs:
+        if text.startswith(seg, cursor):
+            start = cursor
+        else:
+            start = text.find(seg, cursor)
+            if start < 0:
+                start = cursor
+        spans.append((start, start + len(seg)))
+        cursor = start + len(seg)
+    return spans
+
+
+def _merge_adjacent_spans(text: str, spans: Sequence[tuple[int, int]]) -> List[tuple[int, int]]:
+    """合并相邻同类（列表 / 引用）段区间，保住单个 <ul>/<ol>/<blockquote>。
+
+    合并后取原文连续切片，不用 ``\\n\\n`` 重新拼接：段间可能是多个空行，
+    拼接产物不再是原文子串，后续回查必然错位。
+    """
+    out: List[tuple[int, int]] = []
+    prev_kind = ""
+    for start, end in spans:
+        kind = _block_kind(text[start:end])
+        if out and kind and kind == prev_kind and kind in _MERGEABLE_KINDS:
+            out[-1] = (out[-1][0], end)
+        else:
+            out.append((start, end))
+        prev_kind = kind
+    return out
+
+
+_CHART_FENCE_LANG_RE = re.compile(r"^[ \t]*(?:`{3,}|~{3,})[ \t]*([\w+.-]+)", re.MULTILINE)
+
+
+# 拆段安全判据用固定白名单，不查插件注册表：注册表在插件未加载/卸载后为空，
+# 同一段文本会时而拆时而整块，行为不可预测。非行内白名单标签（<ask> / <mood> /
+# <svg> / <div> 等）一律视为依赖整段上下文，退回整块渲染。
+_TAG_NAME_RE = re.compile(r"</?([a-zA-Z][a-zA-Z0-9_-]{0,15})")
+_INLINE_SAFE_TAGS = frozenset(
+    {
+        "br",
+        "sub",
+        "sup",
+        "span",
+        "u",
+        "b",
+        "i",
+        "em",
+        "strong",
+        "code",
+        "kbd",
+        "mark",
+        "small",
+        "del",
+        "ins",
+        "a",
+    }
+)
+
+
+def _has_block_level_tag(text: str) -> bool:
+    """文本是否含行内白名单以外的标签（插件 tag / inline SVG / 裸 HTML 块）。"""
+    for match in _TAG_NAME_RE.finditer(text):
+        if match.group(1).lower() not in _INLINE_SAFE_TAGS:
+            return True
+    return False
+
+
+def _has_render_fence(text: str) -> bool:
+    """文本是否含渲染型 fence（图表/卡片）。
+
+    这类 fence 的产物依赖围栏闭合与整串上下文（骨架占位、vault key、插件
+    render_func）；拆段后同一围栏可能被拆到两个块里各渲染一次，实测会丢掉
+    围栏标记（图表回退成生肉文本）。
+    """
+    for match in _CHART_FENCE_LANG_RE.finditer(text):
+        if _is_render_fence_lang(match.group(1)):
+            return True
+    return False
+
+
+def _safe_to_split(text: str) -> bool:
+    """长文本能否按空行安全拆段。
+
+    fence / 协议标签的配对由 ``_extract_closed_segments`` 保证（未闭合的留在
+    尾部）；列表与引用跨空行拆碎的风险由 ``_merge_adjacent_spans`` 处理。
+
+    插件注册 tag（``<ask>`` / ``<mood>`` 等）与 inline SVG 例外：它们的注入
+    依赖整段上下文（同串多 tag 合并、SVG 整块保护），拆段后每个段各自注入
+    一次 → 用户可见内容重复（真实语料实测过）。这类长文本退回整块渲染。
+    """
+    if len(text) < _SPLIT_MIN_CHARS:
+        return False
+    if _has_render_fence(text):
+        return False
+    if _has_block_level_tag(text):
+        return False
+    return True
+
+
 def _split_protocol_text(
     text: str,
     ctx: RenderCtx,
     flip_offset: int,
     cache=None,
 ) -> List[BlockRender]:
-    """把含 think/tool 协议标签的活动 text 块拆成「稳定段 + 活动尾」。
+    """把活动 text 块拆成「稳定段 + 活动尾」。
 
     不这么做的代价：该块只能整块渲染，key 含全文指纹 → 每个 chunk 批次
     ``patchBlocks(base=0, delete=1)`` 删掉整块重建，上方早已输出完的正文跟着
@@ -429,22 +560,24 @@ def _split_protocol_text(
     校验），已闭合段各自成稳定块；剩余尾部（可能含未闭合协议）单独成块，
     key 随内容变、只替换这一个尾部节点。上方段在后续批次 identity 不变。
 
+    两条触发路径共用本函数：
+    - 含 think/tool 协议标签（协议泄漏与整块重建两重风险）；
+    - 长纯段落文本（见 ``_safe_to_split``）：不拆则每批把已定型前缀重跑一遍
+      markdown 全量解析，实测 96k 文本末批 128ms、2400 批累计 61s（O(n²)）。
+
     Returns:
         拆分后的 BlockRender 列表；无闭合段时返回空列表（调用方退回整块）。
     """
     stable_len, segs = _extract_closed_segments(text)
     if not segs:
         return []
+    spans = _merge_adjacent_spans(text, _locate_segments(text, segs))
     out: List[BlockRender] = []
-    cursor = 0
-    for seg in segs:
+    for start, end in spans:
+        seg = text[start:end]
         # 段内容可能重复（同类句子成段），key 必须带绝对起点：
         # 同内容不同位置是不同 DOM 节点，key 相同会让 diff 的前后缀匹配错位、
         # data-block-key 重复 → 后续 patch 定位到错误的节点。
-        start = text.find(seg, cursor)
-        if start < 0:
-            start = cursor
-        cursor = start + len(seg)
         key = fingerprint("text-seg", start, seg, ctx.compact)
         # flip 序号不同时产物不同（data-flip-key），缓存必须带上 offset
         cache_key = f"{key}@{flip_offset}" if flip_offset else key
@@ -525,14 +658,13 @@ def render_blocks(
         # 含 think/tool 协议标签的活动块不能进纯文本尾态（会泄漏协议源码），
         # 但整块渲染会让上方已定型正文每批重建。先按闭合段拆成稳定块，
         # 未闭合尾部单独一块（key 随内容变，只替换尾部节点）。
-        if (
-            ctx.streaming
-            and not ctx.inline_groups
-            and idx == active_index
-            and block.get("type") == "text"
-            and _text_has_protocol_tag(str(block.get("text") or ""))
+        # 长纯段落同理：不拆则每批重跑全量 markdown（实测 96k 文本末批 128ms）。
+        _active_text = str(block.get("text") or "")
+        _wants_split = ctx.streaming and block.get("type") == "text" and idx == active_index
+        if _wants_split and not ctx.inline_groups and (
+            _text_has_protocol_tag(_active_text) or _safe_to_split(_active_text)
         ):
-            pieces = _split_protocol_text(str(block.get("text") or ""), ctx, flip_offset, cache)
+            pieces = _split_protocol_text(_active_text, ctx, flip_offset, cache)
             if pieces:
                 out.extend(pieces)
                 flip_offset += sum(p.think_count for p in pieces)

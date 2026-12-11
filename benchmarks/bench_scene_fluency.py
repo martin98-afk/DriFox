@@ -1,0 +1,543 @@
+# -*- coding: utf-8 -*-
+"""全场景流畅性探针：真实主窗 + 主线程心跳 + 阻塞栈抓取。
+
+运行：
+    .venv\\Scripts\\python.exe benchmarks/bench_scene_fluency.py
+    .venv\\Scripts\\python.exe benchmarks/bench_scene_fluency.py --scenes switch,scroll --rounds 1
+    .venv\\Scripts\\python.exe benchmarks/bench_scene_fluency.py --offscreen
+
+口径
+----
+* 主线程心跳：QTimer(8ms, PreciseTimer) 每跳记录一次与上一跳的间隔（帧节奏，
+  含事件循环空闲期）。间隔 ≥ 50ms 记「长任务」，≥ 100ms 记「卡顿」。
+* 后台线程每 5ms 检查心跳时间戳：主线程被占期间心跳不跳，此时用
+  ``sys._current_frames()`` 抓主线程栈并聚合指纹 —— 阻塞期间栈还在，能直接
+  指认占用者（同 MainThreadWatchdog 手法，不靠事后推断）。
+* 场景 = 用户动作 + 必要落地等待：用户感知的卡顿发生在内容落地时，故动作
+  内部的泵事件等待计入该场景。
+* 内存用 ``memory_info().private``（Windows = PrivateUsage），不用 psutil.rss
+  （共享 DLL 每进程重复计入，会虚高）。
+
+数据隔离：chdir 到临时目录并预置 .drifox，绝不读写用户真实数据。
+"""
+
+from __future__ import annotations
+
+import argparse
+import inspect
+import json
+import os
+import statistics
+import sys
+import threading
+import time
+import traceback
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from benchmarks.bench_common import save_result, set_result_tag, setup_isolation  # noqa: E402
+
+LONG_TASK_MS = 50.0  # 长任务阈值（用户可感知）
+JANK_MS = 100.0  # 卡顿阈值
+TICK_MS = 8
+CHECK_S = 0.005
+
+
+def _pct(values: list[float], q: float) -> float:
+    if not values:
+        return 0.0
+    s = sorted(values)
+    idx = min(len(s) - 1, int(round((len(s) - 1) * q)))
+    return round(s[idx], 1)
+
+
+class JankMonitor:
+    """主线程心跳 + 阻塞栈抓取。"""
+
+    def __init__(self) -> None:
+        from PyQt5.QtCore import QObject, Qt, QTimer
+
+        self._beat = time.perf_counter()
+        self._main_ident = threading.main_thread().ident
+        self._gaps: list[float] = []
+        self._blocks: dict[str, dict] = {}  # 指纹 -> {count, max_ms, stack}
+        self._reported = False
+        self._stop = False
+        self._pending_scene = "(setup)"
+
+        self._timer = QTimer()
+        self._timer.setTimerType(Qt.PreciseTimer)
+        self._timer.setInterval(TICK_MS)
+        self._timer.timeout.connect(self._tick)
+
+        self._thread = threading.Thread(target=self._monitor, daemon=True, name="SceneJankMonitor")
+
+    # ── 生命周期 ──
+    def start(self) -> None:
+        self._timer.start()
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop = True
+        self._timer.stop()
+
+    def mark(self, scene: str) -> None:
+        """切换场景：清空本场采样。"""
+        self._pending_scene = scene
+        self._gaps.clear()
+        self._blocks.clear()
+        self._reported = False
+
+    # ── 采样 ──
+    def _tick(self) -> None:
+        now = time.perf_counter()
+        gap_ms = (now - self._beat) * 1000.0
+        self._gaps.append(gap_ms)
+        self._beat = now
+        self._reported = False
+
+    def _stack_key(self) -> tuple[str, str]:
+        frame = sys._current_frames().get(self._main_ident)
+        if frame is None:
+            return "(无主线栈)", "#0"
+        chain = []
+        while frame is not None and len(chain) < 12:
+            code = frame.f_code
+            chain.append(f"{Path(code.co_filename).name}:{frame.f_lineno} {code.co_name}")
+            frame = frame.f_back
+        tail = chain[:6]
+        return " <- ".join(tail), "#" + "|".join(chain[:3])
+
+    def _monitor(self) -> None:
+        while not self._stop:
+            time.sleep(CHECK_S)
+            gap_ms = (time.perf_counter() - self._beat) * 1000.0
+            if gap_ms < LONG_TASK_MS or self._reported:
+                continue
+            self._reported = True
+            scene = self._pending_scene
+            text, key = self._stack_key()
+            slot = self._blocks.get(key)
+            if slot is None:
+                self._blocks[key] = {"count": 1, "max_ms": round(gap_ms, 1), "stack": text, "scene": scene}
+            else:
+                slot["count"] += 1
+                slot["max_ms"] = max(slot["max_ms"], round(gap_ms, 1))
+
+    # ── 结果 ──
+    def result(self, extra: dict | None = None) -> dict:
+        gaps = [g for g in self._gaps if g > 0]
+        # 首跳间隔含上一个场景尾巴，丢弃
+        samples = gaps[1:] if len(gaps) > 2 else gaps
+        out = {
+            "samples": len(samples),
+            "frame_p50_ms": _pct(samples, 0.50),
+            "frame_p95_ms": _pct(samples, 0.95),
+            "frame_max_ms": round(max(samples), 1) if samples else 0.0,
+            "long_tasks": sum(1 for g in samples if g >= LONG_TASK_MS),
+            "janks": sum(1 for g in samples if g >= JANK_MS),
+            "blocked_total_ms": round(sum(g for g in samples if g >= LONG_TASK_MS), 1),
+            "block_sources": sorted(
+                self._blocks.values(), key=lambda v: v["max_ms"], reverse=True
+            )[:5],
+        }
+        if extra:
+            out.update(extra)
+        return out
+
+
+def _mem_private_mb() -> float:
+    try:
+        import psutil
+
+        mem = psutil.Process().memory_info()
+        private = getattr(mem, "private", None) or mem.rss
+        return round(private / 1048576, 1)
+    except Exception:  # noqa: BLE001 — 采样失败不影响场景
+        return -1.0
+
+
+# ── 数据种子 ──
+_LONG_MD_UNIT = (
+    "这是一段用于模拟大语言模型输出的中文正文，句子以句号分隔，段落之间留有空行以触发自然边界全量渲染。"
+    "流式渲染管线会在软边界处合并派发渲染任务，在自然边界处立即刷新。\n\n"
+    "- 列表项一：块级 reconcile 只重建尾部变化块，key 指纹命中直接复用\n"
+    "- 列表项二：增量注入经节流合并，避免每 chunk 都打穿渲染层\n\n"
+    "```python\n"
+    "def bench_point(cards: list[str]) -> int:\n"
+    "    return sum(len(c) for c in cards)\n"
+    "```\n\n"
+)
+
+
+def _long_md(chars: int) -> str:
+    n, rem = divmod(chars, len(_LONG_MD_UNIT))
+    return _LONG_MD_UNIT * n + _LONG_MD_UNIT[:rem]
+
+
+def _make_messages(rounds: int, answer_chars: int, tag: str) -> list[dict]:
+    answer = _long_md(answer_chars) if answer_chars else "短回复，用于构造首屏一屏可容纳的历史层。"
+    messages: list[dict] = []
+    for i in range(rounds):
+        messages.append({"role": "user", "content": f"第 {i + 1} 个问题（{tag}）：请说明当前实现。", "timestamp": "2026-12-12 10:00:00"})
+        messages.append(
+            {
+                "role": "assistant",
+                "content": f"第 {i + 1} 个回答：\n\n{answer}",
+                "model_name": "scene-probe",
+                "timestamp": "2026-12-12 10:00:05",
+            }
+        )
+    return messages
+
+
+def _seed(mw, title: str, rounds: int, answer_chars: int) -> str:
+    sid = f"scene-{title}"
+    mw.history_manager.save_session(
+        messages=_make_messages(rounds, answer_chars, title),
+        title=title,
+        session_id=sid,
+        project="场景探针",
+    )
+    mw.history_manager.flush()
+    return sid
+
+
+# ── 场景实现（每个返回 extra dict）──
+def scene_first_paint(ctx: dict) -> dict:
+    """主窗口（含标签宿主）首次 show 到首帧（进程内口径，不含解释器冷启动）。"""
+    from PyQt5.QtCore import QEventLoop, QTimer
+
+    mw = ctx["mw"]
+    tm = ctx.get("tm")
+    t0 = time.perf_counter()
+    if tm is not None:
+        tm.show()
+    mw.show()
+    loop = QEventLoop()
+    QTimer.singleShot(120, loop.quit)
+    loop.exec_()
+    return {"action_ms": round((time.perf_counter() - t0) * 1000, 1)}
+
+
+def _pump(mw, ms: int) -> None:
+    from PyQt5.QtCore import QEventLoop, QTimer
+
+    loop = QEventLoop()
+    QTimer.singleShot(ms, loop.quit)
+    loop.exec_()
+
+
+def scene_switch(ctx: dict) -> dict:
+    """会话切换：在 3 个会话间来回切（含长历史重建）。"""
+    mw = ctx["mw"]
+    ids = ctx["session_ids"]
+    per: list[float] = []
+    for i in range(ctx["rounds"]):
+        sid = ids[i % len(ids)]
+        t0 = time.perf_counter()
+        mw._switch_to_session_by_id(sid)
+        _pump(mw, 180)
+        per.append(round((time.perf_counter() - t0) * 1000, 1))
+    return {"action_ms": round(statistics.median(per), 1), "action_max_ms": max(per), "switches": len(per)}
+
+
+def scene_scroll(ctx: dict) -> dict:
+    """长会话滚动：滚到底再回顶，逐步推进（模拟滚轮连续输入）。"""
+    mw = ctx["mw"]
+    mw._switch_to_session_by_id(ctx["session_ids"][0])
+    _pump(mw, 300)
+    bar = mw.chat_scroll_area.verticalScrollBar()
+    t0 = time.perf_counter()
+    span = bar.maximum() - bar.minimum()
+    for step in range(0, 21):
+        bar.setValue(bar.minimum() + int(span * step / 20))
+        _pump(mw, 16)
+    for step in range(20, -1, -2):
+        bar.setValue(bar.minimum() + int(span * step / 20))
+        _pump(mw, 16)
+    return {"action_ms": round((time.perf_counter() - t0) * 1000, 1), "scroll_span_px": span}
+
+
+def _wait_landed(card, timeout_ms: int = 8000) -> float:
+    """等卡片内容高度稳定，返回从调用起的耗时（ms）。无 viewer 返回 -1。
+
+    两条通道分开测：Web（有 _is_js_ready）走文档 scrollHeight；Qt 渲染器无 JS，
+    读 viewer 自身高度（contentHeightChanged 已把它落到 widget 上）。
+    """
+    viewer = getattr(card, "viewer", None)
+    if viewer is None:
+        return -1.0
+    from PyQt5.QtCore import QEventLoop, QTimer
+
+    use_js = hasattr(viewer, "_is_js_ready")
+    t0 = time.perf_counter()
+    deadline = t0 + timeout_ms / 1000.0
+    last = -1
+    probe: list[int] = []
+    while time.perf_counter() < deadline:
+        probe.clear()
+        try:
+            if use_js:
+                viewer.runJavaScript("document.body.scrollHeight", lambda v: probe.append(int(v or 0)))
+            else:
+                probe.append(int(viewer.height()))
+        except Exception:  # noqa: BLE001 — 页面已死则视为不可测
+            return -1.0
+        if use_js:
+            loop = QEventLoop()
+            QTimer.singleShot(60, loop.quit)
+            loop.exec_()
+        cur = probe[0] if probe else -1
+        if cur > 0 and cur == last:
+            return round((time.perf_counter() - t0) * 1000, 1)
+        last = cur
+        return_pump = QEventLoop()
+        QTimer.singleShot(40, return_pump.quit)
+        return_pump.exec_()
+    return round((time.perf_counter() - t0) * 1000, 1)
+
+
+def _ensure_visible(mw, tm=None, ms: int = 200) -> None:
+    """确保主窗可见：卡片懒渲染要求顶层窗口可见且在 QStackedWidget 当前页。"""
+    if tm is not None and not tm.isVisible():
+        tm.show()
+    if not mw.isVisible():
+        mw.show()
+    _pump(mw, ms)
+
+
+def scene_stream(ctx: dict) -> dict:
+    """流式输出：新卡逐 chunk 投递（40 字符/chunk，贴近真实吞字粒度）。"""
+    from PyQt5.QtCore import QEventLoop, QTimer
+
+    mw = ctx["mw"]
+    # 流式场景可能单独跑：不可见窗口会把渲染推成 deferred，测不到任何渲染成本。
+    _ensure_visible(mw, ctx.get("tm"))
+    card = mw._append_assistant_message(timestamp="2026-12-12 10:10:00", model_name="scene-probe")
+    card.start_streaming_anim()
+    _pump(mw, 100)
+    if hasattr(card, "ensure_rendered"):
+        card.ensure_rendered()
+    t_ready = time.perf_counter()
+    viewer_ready_ms = -1.0
+    for _ in range(200):  # 最多 20s：Web 通道要等 Servo 骨架注入（含进程冷启动）
+        viewer = getattr(card, "viewer", None)
+        if viewer is not None and (
+            (not hasattr(viewer, "_is_js_ready")) or getattr(viewer, "_is_js_ready", False)
+        ):
+            viewer_ready_ms = round((time.perf_counter() - t_ready) * 1000, 1)
+            break
+        _pump(mw, 100)
+    _pump(mw, 200)
+    viewer_kind = type(getattr(card, "viewer", None)).__name__
+    diag = {
+        "lazy_rendered": bool(getattr(card, "_lazy_rendered", False)),
+        "render_deferred": bool(getattr(card, "_render_deferred", False)),
+        "visible": bool(card.isVisible()),
+        "effectively_visible": bool(card._is_effectively_visible())
+        if hasattr(card, "_is_effectively_visible")
+        else None,
+    }
+    payload = _long_md(ctx["stream_chars"])
+    chunk = 40
+    t0 = time.perf_counter()
+    for off in range(0, len(payload), chunk):
+        card.append_text(payload[off : off + chunk])
+        loop = QEventLoop()
+        QTimer.singleShot(8, loop.quit)
+        loop.exec_()
+    feed_ms = round((time.perf_counter() - t0) * 1000, 1)
+    t_finish = time.perf_counter()
+    card.finish_streaming()
+    finish_ms = round((time.perf_counter() - t_finish) * 1000, 1)
+    land_ms = _wait_landed(card)
+    total_ms = round((time.perf_counter() - t0) * 1000, 1)
+    return {
+        "action_ms": total_ms,
+        "feed_ms": feed_ms,
+        "finish_ms": finish_ms,
+        "land_ms": land_ms,
+        "viewer_ready_ms": viewer_ready_ms,
+        "viewer_kind": viewer_kind,
+        "diag": diag,
+        "chars": len(payload),
+    }
+
+
+SCENES = {
+    "first_paint": scene_first_paint,
+    "switch": scene_switch,
+    "scroll": scene_scroll,
+    "stream": scene_stream,
+}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="全场景流畅性探针")
+    ap.add_argument("--scenes", default="first_paint,switch,scroll,stream")
+    ap.add_argument("--rounds", type=int, default=2, help="切换场景轮数（其他场景 1 轮）")
+    ap.add_argument("--stream-chars", type=int, default=96000, help="流式场景总字符数")
+    ap.add_argument("--live", action="store_true", help="真窗口模式（默认 offscreen，无桌面环境可跑）")
+    ap.add_argument("--repeat", type=int, default=1, help="每个场景重复次数（区分首次/稳态成本）")
+    ap.add_argument("--tag", default="")
+    args = ap.parse_args()
+
+    tmp = setup_isolation("scene_fluency")
+    # DRIFOX_DATA_DIR 必须显式指向隔离目录：只 chdir 不够，工作区/会话会把
+    # Path.home()/.drifox 当默认落点（实测误写用户目录）。
+    os.environ["DRIFOX_DATA_DIR"] = str(tmp / ".drifox")
+    if not args.live:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
+    from app.utils.render_env import apply_render_env, default_config_path
+
+    render_settings = apply_render_env(default_config_path())
+
+    from PyQt5.QtCore import QCoreApplication, Qt
+    from PyQt5.QtWidgets import QApplication, QWidget
+
+    if render_settings.get("use_open_gles", True):
+        QCoreApplication.setAttribute(Qt.AA_UseOpenGLES)
+    if render_settings.get("share_gl_contexts", True):
+        QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
+    app = QApplication.instance() or QApplication(["scene-probe"])
+
+    from qfluentwidgets import Theme, setFontFamilies, setTheme
+    from app.utils.config import Settings
+    from app.widgets.tab_manager_window import TabManagerWindow
+    from app.main_widget import OpenAIChatToolWindow
+
+    settings = Settings.get_instance()
+    try:
+        setTheme(Theme.LIGHT if settings.theme_mode.value == "light" else Theme.DARK)
+    except Exception:  # noqa: BLE001 — 主题取值失败不阻断探针
+        setTheme(Theme.DARK)
+    setFontFamilies([settings.llm_font_family.value])
+
+    class _FakePage(QWidget):
+        def __init__(self):
+            super().__init__()
+            self.cfg = settings
+
+        def isActiveWindow(self):
+            return True
+
+        @property
+        def workflow_name(self):
+            return "scene_probe"
+
+        @property
+        def global_variables_changed(self):
+            class _FakeSignal:
+                def connect(self, *a, **kw):
+                    pass
+
+            return _FakeSignal()
+
+        def setUpdatesEnabled(self, enabled):
+            pass
+
+        def update(self):
+            pass
+
+        def show_splitter(self):
+            pass
+
+        def hide_splitter(self):
+            pass
+
+    stage: list[tuple[str, float]] = []
+    t_boot = time.perf_counter()
+
+    def _mark(name: str) -> None:
+        stage.append((name, round((time.perf_counter() - t_boot) * 1000, 1)))
+
+    page = _FakePage()
+    tm = TabManagerWindow.create_instance()
+    _mark("tab_manager")
+    tm.complete_construction()
+    _mark("tab_manager_done")
+    win = OpenAIChatToolWindow(page)
+    _mark("chat_window_ctor")
+    if args.live:
+        # 真窗口模式：必须真可见才有真实绘制/合成，屏幕外窗口会被跳过渲染。
+        # 用小尺寸窗口降低干扰，测完即 cleanup。
+        win.resize(1000, 700)
+    tm.add_window(win)
+    _mark("add_window")
+
+    monitor = JankMonitor()
+    monitor.start()
+
+    # 数据种子：长会话（24 轮 × 6k 字符）/ 中会话 / 短会话
+    session_ids = [
+        _seed(win, "长历史", 24, 6000),
+        _seed(win, "多轮", 12, 1200),
+        _seed(win, "短", 4, 0),
+    ]
+
+    ctx = {
+        "mw": win,
+        "tm": tm,
+        "session_ids": session_ids,
+        "rounds": args.rounds,
+        "stream_chars": args.stream_chars,
+    }
+    report: dict = {
+        "metric": "scene_fluency",
+        "boot_stages_ms": stage,
+        "boot_total_ms": round((time.perf_counter() - t_boot) * 1000, 1),
+        "settings": {"rounds": args.rounds, "stream_chars": args.stream_chars, "live": args.live},
+        "scenes": {},
+        "env": {"python": sys.version.split()[0], "platform": sys.platform},
+    }
+
+    try:
+        for name in [s.strip() for s in args.scenes.split(",") if s.strip()]:
+            fn = SCENES.get(name)
+            if fn is None:
+                print(f"[skip] 未知场景 {name}", flush=True)
+                continue
+            for rep in range(1, max(1, args.repeat) + 1):
+                scene_key = name if args.repeat <= 1 else f"{name}#{rep}"
+                monitor.mark(scene_key)
+                mem_before = _mem_private_mb()
+                err = ""
+                extra: dict = {}
+                try:
+                    extra = fn(ctx) or {}
+                except Exception as exc:  # noqa: BLE001 — 单场景失败不终止全量
+                    err = f"{type(exc).__name__}: {exc}"
+                    traceback.print_exc()
+                _pump(win, 250)
+                res = monitor.result(extra)
+                res["mem_private_mb"] = [_mem_private_mb(), mem_before]
+                if err:
+                    res["error"] = err
+                report["scenes"][scene_key] = res
+                print(
+                    f"\n=== {scene_key} ===  p50={res['frame_p50_ms']}ms p95={res['frame_p95_ms']}ms "
+                    f"max={res['frame_max_ms']}ms  long={res['long_tasks']} jank={res['janks']} "
+                    f"blocked={res['blocked_total_ms']}ms mem={res['mem_private_mb'][0]}MB {err}",
+                    flush=True,
+                )
+                for src in res["block_sources"]:
+                    print(f"    [{src['max_ms']}ms x{src['count']}] {src['stack'][:220]}", flush=True)
+    finally:
+        monitor.stop()
+        try:
+            tm.cleanup()
+        except Exception:  # noqa: BLE001 — 清理失败不掩盖测量结果
+            traceback.print_exc()
+
+    set_result_tag(args.tag or None)
+    path = save_result("scene_fluency", report)
+    print(f"\n结果已写入 {path}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
