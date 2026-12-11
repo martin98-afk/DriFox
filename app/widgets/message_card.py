@@ -3760,7 +3760,12 @@ class MessageCard(SimpleCardWidget):
             if viewer is None:
                 return False
             if not getattr(self, "_viewer_async_height", True):
-                # 纯 Qt 渲染器：height() 与内容同步
+                # 纯 Qt 渲染器：height() 与内容同步；但首帧分片渲染期间高度还在
+                # 长，回收器此时取到的是偏小的中间高度（占位偏矮 → 滚轮跳动），
+                # 必须等分片落定再判。
+                pending = getattr(viewer, "paged_render_pending", None)
+                if pending is not None and pending():
+                    return False
                 return int(viewer.height()) > 40 or int(self.height()) > 40
             if getattr(self, "_resize_preview_mode", False):
                 return False

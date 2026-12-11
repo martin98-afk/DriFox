@@ -213,6 +213,14 @@ def _install_layout_probes(stack_for: str = "") -> dict:
     return stats
 
 
+def _install_page_toggle(enabled: bool) -> None:
+    """实验：关掉首帧分片渲染，对比同步一次性建块（仅诊断用）。"""
+    from app.widgets.markdown_block_viewer import MarkdownBlockViewer
+
+    if not enabled:
+        MarkdownBlockViewer._should_page_body = lambda self, items: False
+    print(f"[probe] paged render = {enabled}", flush=True)
+
 def _install_height_throttle(interval_ms: int) -> None:
     """实验：把卡片高度上报改为按间隔提交（setFixedHeight），定位「同帧连锁重排」。"""
     from PyQt5.QtCore import QTimer
@@ -628,7 +636,30 @@ def scene_layout(ctx: dict) -> dict:
     viewer = getattr(card, "viewer", None)
     if viewer is None:
         return {"error": "no viewer"}
+    _reset_block_probes()
+    t_first = time.perf_counter()
     viewer.set_markdown(_long_md(ctx["stream_chars"]))
+    first_ms = (time.perf_counter() - t_first) * 1000.0
+    first_snap = _snapshot_block_probes()
+    first_rows = sorted(
+        (
+            {
+                "label": label,
+                "count": s["count"],
+                "total_ms": round(s["total_ms"], 1),
+                "avg_ms": round(s["total_ms"] / max(1, s["count"]), 3),
+            }
+            for label, s in first_snap.items()
+        ),
+        key=lambda r: r["total_ms"],
+        reverse=True,
+    )
+    print(f"[probe] first render: {round(first_ms, 1)}ms", flush=True)
+    for row in first_rows[:10]:
+        print(
+            f"    {row['label']}: {row['total_ms']}ms / {row['count']} 次 = {row['avg_ms']}ms",
+            flush=True,
+        )
     _pump(mw, 500)
     # 布局只在几何真变化时才算：invalidate()+activate() 对未被 resize 的
     # 容器是空操作（实测块回调 0 次），必须交替改宽 1px 触发布局链。
@@ -688,6 +719,12 @@ def scene_layout(ctx: dict) -> dict:
         mw.chat_layout.activate()
         dt_full = (time.perf_counter() - t0) * 1000.0
         snap_full = _snapshot_block_probes()
+        if i < 6:
+            print(
+                f"[probe] tick#{i} body={dt_body:.1f} tail={dt_tail:.1f} "
+                f"full={dt_full:.1f}",
+                flush=True,
+            )
         if sample:
             body_times.append(dt_body)
             full_times.append(dt_full)
@@ -799,6 +836,8 @@ def scene_layout(ctx: dict) -> dict:
     return {
         "action_ms": round(sum(full_times), 1),
         "chars": ctx["stream_chars"],
+        "first_render_ms": round(first_ms, 1),
+        "first_rows": first_rows,
         "block_count": len(widgets),
         "block_types": block_types,
         "body_p50_ms": _pct(body_times, 0.5),
@@ -814,12 +853,49 @@ def scene_layout(ctx: dict) -> dict:
         "full_rows": full_rows,
     }
 
+def scene_history(ctx: dict) -> dict:
+    """历史会话加载：在短会话与「巨型单卡」会话间切换，测到内容落定。
+
+    这条路径与流式不同：整段内容一次性 set_content → 全量 reconcile + 建块，
+    是「打开含超长单卡的旧会话」的真实成本（vs 流式逐批增量）。
+    """
+    from app.widgets.message_card import MessageCard
+
+    mw = ctx["mw"]
+    heavy = ctx.get("heavy_session_id")
+    if not heavy:
+        return {"error": "no heavy session"}
+    _ensure_visible(mw, ctx.get("tm"))
+    per: list[float] = []
+    switch_ms: list[float] = []
+    lands: list[float] = []
+    for _ in range(max(1, int(ctx["rounds"]))):
+        mw._switch_to_session_by_id(ctx["session_ids"][-1])
+        _pump(mw, 350)
+        t0 = time.perf_counter()
+        mw._switch_to_session_by_id(heavy)
+        switch_ms.append(round((time.perf_counter() - t0) * 1000, 1))
+        cards = [
+            c for c in mw.chat_container.findChildren(MessageCard) if getattr(c, "role", "") == "assistant"
+        ]
+        land = _wait_landed(cards[-1]) if cards else -1.0
+        lands.append(round(land, 1))
+        per.append(round((time.perf_counter() - t0) * 1000, 1))
+    return {
+        "action_ms": round(statistics.median(per), 1),
+        "action_max_ms": max(per),
+        "switch_median_ms": round(statistics.median(switch_ms), 1),
+        "land_median_ms": round(statistics.median(lands), 1),
+        "rounds": len(per),
+    }
+
 SCENES = {
     "first_paint": scene_first_paint,
     "switch": scene_switch,
     "scroll": scene_scroll,
     "stream": scene_stream,
     "layout": scene_layout,
+    "history": scene_history,
 }
 
 
@@ -839,6 +915,7 @@ def main() -> int:
     ap.add_argument("--session-rounds", type=int, default=24, help="种子长会话轮数（测布局成本与卡片数的关系）")
     ap.add_argument("--instrument-blocks", action="store_true", help="插桩正文块控件（sizeHint/heightForWidth/resizeEvent/update_content）")
     ap.add_argument("--layout-iters", type=int, default=30, help="layout 场景采样拍数")
+    ap.add_argument("--no-paged-render", action="store_true", help="实验：关掉首帧分片渲染（同步一次性建块）")
     ap.add_argument("--tag", default="")
     args = ap.parse_args()
 
@@ -930,6 +1007,8 @@ def main() -> int:
     monitor.start()
     layout_stats = _install_layout_probes(args.stack_for) if args.instrument_layout else {}
     block_stats = _install_block_probes() if args.instrument_blocks else {}
+    if args.no_paged_render:
+        _install_page_toggle(False)
     if args.no_height_report:
         from app.widgets.message_card import MessageCard as _MC
 
@@ -945,17 +1024,19 @@ def main() -> int:
         _orig_h = _MC2._on_qt_viewer_height
         print(f"[probe] height throttle = {args.throttle_height_ms}ms", flush=True)
 
-    # 数据种子：长会话（24 轮 × 6k 字符）/ 中会话 / 短会话
+    # 数据种子：长会话（24 轮 × 6k 字符）/ 中会话 / 短会话 / 巨型单卡（历史加载用）
     session_ids = [
         _seed(win, "长历史", args.session_rounds, 6000),
         _seed(win, "多轮", 12, 1200),
         _seed(win, "短", 4, 0),
     ]
+    heavy_sid = _seed(win, "巨型单卡", 1, args.stream_chars)
 
     ctx = {
         "mw": win,
         "tm": tm,
         "session_ids": session_ids,
+        "heavy_session_id": heavy_sid,
         "rounds": args.rounds,
         "stream_chars": args.stream_chars,
         "chunk_interval_ms": args.chunk_interval_ms,

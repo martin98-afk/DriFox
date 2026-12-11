@@ -11,6 +11,38 @@
 
 ## 一、实施台账（2026-11-19 性能批）
 
+### 2026-12-12 超长单卡历史加载：首帧建块分片，1.35s 阻塞降到 79ms（残留为冷导入）
+
+**现象**（`benchmarks/bench_scene_fluency.py --scenes history --live`，48k 单卡会话）：切到该会话时同步 `_reconcile` 一次建 377 块，long task 2 次 / 累计阻塞 **1350.6ms** / 单次 max 1242.6ms。
+
+**首帧拆解**（`--instrument-blocks`，`layout` 场景新增 `first render` 打点）：
+| 项 | 次数 | 累计 | 平均 |
+|---|---:|---:|---:|
+| 首帧 `set_markdown` 总计 | 1 | 385~434ms | — |
+| `reconcile_widgets` | 1 | 369ms | — |
+| └ `_build_block_widget` | 377 | 209ms | 0.55ms/块 |
+| `parse_blocks` | 1 | 15.3ms | — |
+| `_md_to_html` | 3 | 14.4ms | — |
+| `_block_key` | 754 | 0.6ms | 0.001ms |
+
+**优化**（`MarkdownBlockViewer`）：非流式首帧且正文 ≥12000 字符、≥120 块时，按每拍 **12 块** 分片建块（`_PAGED_BATCH_BLOCKS`），`reconcile_widgets(items[:cursor])` 逐拍推进；`refresh_theme`/`_perform_update` 等任何整段 `_reconcile` 会先取消分片。`MessageCard.is_layout_height_settled` 对分片未完成的 Qt viewer 判 False，避免回收器取到偏矮的中间高度（滚轮跳动）。
+
+**A/B（同命令、live、rounds 2）**：
+| 场景 | 同步建块 | 分片建块 |
+|---|---:|---:|
+| history long / 阻塞 | 2 次 / 1350.6ms（max 1242.6） | **1 次 / 79.1ms（max 79.1）** |
+| history p95 | 19.2ms | 34.4ms（分片期每拍有布局尾随） |
+| switch / scroll long | 0 / 0 | **0 / 0** |
+
+分片后残留的 1 次 79ms 阻塞栈为 `_make.py` attrs 类生成与 `importlib.metadata.entry_points`——进程内首次触发的模块冷导入，非渲染成本。
+
+**正确性**：
+- 48k 卡离屏实拍（独立脚本，dev 同步版 vs 分片版）：viewer 高度 39333、377 块、PNG **MD5 相同**。
+- `tests/perf/test_paged_first_render.py`：分片最终块序列与每块文本内容与同步版严格一致（高度不比绝对值：pytest 缺字体目录，且代码块 6px 滚动条高度受建块时序影响）。
+- 回归：分片 + 高度缓存 + 回收 + 流式几何共 7 passed / 5 skipped。
+
+**已知边界**：分片只覆盖「非流式首帧 + 走 body/side 分流路径」；`mode.plan` / `mode.grouped` 分支与主题切换重建仍同步一次性建块（低频，未处理）。
+
 ### 2026-12-12 正文块控件拆解：QLabel heightForWidth 全量重排是单次布局主成本
 
 **拆解手段**（`benchmarks/bench_scene_fluency.py` 新增 `--instrument-blocks`、`--layout-iters`、`layout` 场景与消融）：

@@ -2962,6 +2962,13 @@ class MarkdownBlockViewer(QWidget):
     contentHeightChanged = pyqtSignal(int)
     saveFileRequested = pyqtSignal(str, str)  # (code, lang) — 兼容 MessageCard 工厂连接
 
+    # 首帧大块量分片渲染：单卡一次建 377 块实测 405ms 同步阻塞（打开含超长
+    # 单卡的历史会话）。按每拍 24 块（~26ms/拍）建块并让出事件循环，长任务归零。
+    # 仅用于非流式首帧（_widgets 为空）；流式与增量更新仍走整段 reconcile。
+    _PAGED_MIN_BLOCKS = 120
+    _PAGED_MIN_CHARS = 12000
+    _PAGED_BATCH_BLOCKS = 12
+
     def __init__(self, parent: Optional[QWidget] = None, light: bool = False):
         super().__init__(parent)
         self._light = light
@@ -2982,6 +2989,14 @@ class MarkdownBlockViewer(QWidget):
         self._last_chunk_ns = 0
         self._keys: List[Tuple[str, str]] = []
         self._widgets: List[QWidget] = []
+        # ── 首帧分片渲染状态（见 _start_paged_body）──
+        self._page_items: Optional[list] = None
+        self._page_cursor = 0
+        self._page_md = ""
+        self._page_timer = QTimer(self)
+        self._page_timer.setSingleShot(True)
+        self._page_timer.setInterval(0)
+        self._page_timer.timeout.connect(self._page_body_step)
         # ── 坞态（Streaming Dock）状态 ──
         # None 表示尚未进入过活动坞，迟到的首个工具块需区分初始状态与已收起状态。
         self._dock_active: Optional[bool] = None
@@ -3282,6 +3297,7 @@ class MarkdownBlockViewer(QWidget):
     # ── 内部 ──
 
     def _reconcile(self, force: bool = False) -> None:
+        self._cancel_paged_body()
 
         mode = self._output_mode.layout_for(self._streaming) if self._output_mode is not None else None
         if mode is not None and mode.plan is not None:
@@ -3345,6 +3361,14 @@ class MarkdownBlockViewer(QWidget):
         side_items = _slot_items(side)
         body_items = _slot_items(body)
 
+        if self._should_page_body(body_items):
+            # 工具区块数少，一次性落定；正文按拍分片，避免一次 400ms 级阻塞。
+            self._ensure_tool_section()
+            if self._tool_section is not None:
+                self._tool_section.reconcile(side_items, self._streaming, self._waiting_for_tools)
+            self._start_paged_body(body_items)
+            return
+
         self._widgets, self._keys = reconcile_widgets(
 
             self._body_lay, self._widgets, self._keys, body_items, self._build_block_widget,
@@ -3359,6 +3383,53 @@ class MarkdownBlockViewer(QWidget):
                 self._tool_section.set_dock_active(self._dock_active)
         if self._tool_section is not None:
             self._tool_section.reconcile(side_items, self._streaming, self._waiting_for_tools)
+
+    def _ensure_tool_section(self) -> None:
+        if self._tool_section is None:
+            self._tool_section = ToolSectionWidget(self)
+            self._vbox.insertWidget(0, self._tool_section)
+            if self._dock_active is not None:
+                self._tool_section.set_dock_active(self._dock_active)
+
+    def _should_page_body(self, body_items) -> bool:
+        """首帧大块量才分片：非流式、尚无块控件、正文够长够多。"""
+        return (
+            not self._streaming
+            and not self._widgets
+            and len(self._md) >= self._PAGED_MIN_CHARS
+            and len(body_items) >= self._PAGED_MIN_BLOCKS
+        )
+
+    def paged_render_pending(self) -> bool:
+        """首帧分片是否未完成。回收器用它推迟取高（中间高度偏小会抖滚动）。"""
+        return self._page_items is not None
+
+    def _cancel_paged_body(self) -> None:
+        self._page_items = None
+        if self._page_timer.isActive():
+            self._page_timer.stop()
+
+    def _start_paged_body(self, items) -> None:
+        self._page_items = items
+        self._page_md = self._md
+        self._page_cursor = 0
+        self._page_timer.start(0)
+
+    def _page_body_step(self) -> None:
+        items = self._page_items
+        if items is None or self._page_md != self._md:
+            self._page_items = None
+            return
+        cursor = min(len(items), self._page_cursor + self._PAGED_BATCH_BLOCKS)
+        self._widgets, self._keys = reconcile_widgets(
+            self._body_lay, self._widgets, self._keys, items[:cursor], self._build_block_widget,
+            self._streaming, self._waiting_for_tools,
+        )
+        self._page_cursor = cursor
+        if cursor < len(items):
+            self._page_timer.start(0)
+        else:
+            self._page_items = None
 
 
     def _planned_items(self, source):
