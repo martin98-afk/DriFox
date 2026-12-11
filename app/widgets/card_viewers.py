@@ -6737,6 +6737,20 @@ class CodeWebViewer(ServoView):
                     live.innerHTML = html;
                     live.classList.add('v2-live-html');
                     st.node = node;
+                    // 🐛 2026-12-11 流式期间首个 widget 永不初始化：_render_inline_tail
+                    // 会把已闭合的 ```widget 围栏升级成 .drifox-widget 容器（
+                    // _promote_render_fences_html），但本函数此前只做 innerHTML 注入，
+                    // 不跑任何初始化器 → 容器插进 DOM 却没人装配 iframe，直到流式结束
+                    // 走全量渲染才出现。用户可见「第一个图表一直空白，回答结束才冒出来」。
+                    // 与 _v2LiveSplit / patchBlocks 保持同一套后处理：任一初始化器缺失
+                    // 或抛错都不得中断后续（异常域隔离）。
+                    try {{
+                        if (typeof window._initEchartsIn === 'function') window._initEchartsIn([live]);
+                        if (typeof renderMermaidBlocks === 'function') renderMermaidBlocks([live]);
+                        if (typeof renderKatexBlocks === 'function') renderKatexBlocks([live]);
+                        if (typeof window._runFenceAssets === 'function') window._runFenceAssets([live]);
+                        if (typeof window._initWidgets === 'function') window._initWidgets([live]);
+                    }} catch (err) {{}}
                     // 只揭示普通 Markdown 的字形；图表、公式及插件组件整体挂载。
                     if (reveal && !live.querySelector(':not(p,strong,b,em,i,a,code,br,del,h1,h2,h3,h4,h5,h6,ul,ol,li,blockquote)')) {{
                         const walker = document.createTreeWalker(live, NodeFilter.SHOW_TEXT);
@@ -6773,11 +6787,51 @@ class CodeWebViewer(ServoView):
                     var node = window._v2LiveNode(containerId, key);
                     if (!node) return false;
                     var live = node.querySelector(':scope > .v2-live-text');
+                    // 🐛 2026-12-11 切片偶尔把已渲染的 widget 闪一下：上次
+                    // _v2LiveTailHtml 把 ```widget 容器装进了 live（并已初始化出
+                    // iframe），本次切片覆盖 live.innerHTML 会销毁那个 iframe，
+                    // 再由 _initWidgets([part]) 在 part 里重建 → 同一帧内先拆后建，
+                    // 新 iframe 从 120px 起始高度等 srcdoc 加载，肉眼就是闪一下。
+                    // 与 patchBlocks 同策略：先把 live 里已装好的 widget 节点收集起来，
+                    // part 建好后再按内容键 moveBefore 迁入，子页面与 CSS 动画一并延续。
+                    var _liveWidgets = null;
+                    if (html && live) {{
+                        try {{
+                            var _sel = '.drifox-widget[data-widget-src],.html-widget[data-html-key]';
+                            var _found = live.querySelectorAll(_sel);
+                            if (_found.length) {{
+                                _liveWidgets = new Map();
+                                for (var _wi = 0; _wi < _found.length; _wi++) {{
+                                    var _w = _found[_wi];
+                                    var _k = _w.getAttribute('data-widget-src') || _w.getAttribute('data-html-key');
+                                    if (!_k) continue;
+                                    if (!_liveWidgets.has(_k)) _liveWidgets.set(_k, []);
+                                    _liveWidgets.get(_k).push(_w);
+                                }}
+                            }}
+                        }} catch (_we) {{ _liveWidgets = null; }}
+                    }}
                     if (html) {{
                         var part = document.createElement('div');
                         part.className = 'v2-live-part';
                         part.innerHTML = html;
                         if (live) node.insertBefore(part, live); else node.appendChild(part);
+                        // 迁移必须先做：_initWidgets 见 data-widget-ready 会跳过，
+                        // 先迁入才能让旧 iframe 直接沿用，避免重建。
+                        if (_liveWidgets && _liveWidgets.size && typeof part.moveBefore === 'function') {{
+                            try {{
+                                var _slots = part.querySelectorAll('.drifox-widget[data-widget-src],.html-widget[data-html-key]');
+                                for (var _si = 0; _si < _slots.length; _si++) {{
+                                    var _slot = _slots[_si];
+                                    var _sk = _slot.getAttribute('data-widget-src') || _slot.getAttribute('data-html-key');
+                                    var _saved = _liveWidgets.get(_sk) && _liveWidgets.get(_sk).shift();
+                                    if (_saved) {{
+                                        _slot.parentNode.moveBefore(_saved, _slot);
+                                        _slot.remove();
+                                    }}
+                                }}
+                            }} catch (_me) {{}}
+                        }}
                         // 切片段内的图表/公式/插件 fence 就地初始化：
                         // patchBlocks 与 updateTailHtml 都有这四连，切片路径此前
                         // 缺失 → 容器插进 DOM 却没人 init，一直空白到下一次整块
@@ -7189,6 +7243,17 @@ class CodeWebViewer(ServoView):
                 }}
                 {_CONTENT_AUTOSCROLL_JS}
                 function reportHeight(explicitToggle) {{
+                    // 正文「实体内容」选择器：本身承载信息但没有可见文本的节点。
+                    // 纯图表正文（```widget / echarts / mermaid / 图片 / 公式）的
+                    // textContent 近乎 0，只按字符数判定会把它当成白屏（见第 5 字段
+                    // 的注释）。cp-blank 折叠与内容哨兵共用这一份口径，避免两处
+                    // 白名单漂移（历史上 cp-blank 已加过 iframe，哨兵却没加）。
+                    var _CP_SOLID_SEL = 'img,video,canvas,table,pre,svg,.katex,.code-block,'
+                        + '[data-fence],iframe,.drifox-widget,.echarts-container,.mermaid-block';
+                    // 单个实体节点的等效字符权重：只需越过哨兵 200 字符的「正文健康」
+                    // 门槛，一个图表就足以证明正文不空。
+                    var _CP_SOLID_WEIGHT = 400;
+                    var _CP_SOLID_MAX = 8;
                     // 用 body.scrollHeight 获取完整内容高度。
                     // getBoundingClientRect 在 html{{overflow:hidden}} 下
                     // 返回视口高度而非内容高度，导致卡片无法完全展开。
@@ -7221,6 +7286,15 @@ class CodeWebViewer(ServoView):
                     // Python 侧用它对照 _markdown_text 积压量，检测"DOM 内容丢失"
                     // （池化误清 / 渲染链路停摆 / JS 注入失败等各类根因）并自动补渲。
                     // 查询失败发 -1：Python 侧视作"未知"，哨兵不动作（旧骨架无此字段同效）。
+                    // 🐛 2026-12-11 纯图表正文被误判空白：原口径只数 textContent 字符，
+                    // 而 ```widget / echarts 围栏的正文全在 iframe/canvas 里，textContent
+                    // 近乎 0 → 哨兵每次巡检都判"正文近乎空"→ 强制全量补渲 → force_full
+                    // 清空容器销毁 iframe → 重建。一条消息里画第二个图表时，上面已渲染好的
+                    // 图表就「出现→消失→再出现」疯狂闪烁（实测日志
+                    // "[content-sentinel] 正文近乎空(dom=15)但 markdown 积压 1279 字符"，
+                    // 探针 _probe_widget_killer.py 抓到凶手栈为 innerHTML 清空）。
+                    // 口径修正：每个实体内容节点按等效字符折算计重，纯图表正文不再判空。
+                    // 该字段只用于「是否近乎空」的判据，折算值不影响真实文本语义。
                     var _cl = -1;
                     var _cpText = '';
                     try {{
@@ -7228,6 +7302,12 @@ class CodeWebViewer(ServoView):
                         if (_cpL) {{
                             _cpText = _cpL.textContent || '';
                             _cl = _cpText.length;
+                            // 实体内容（图/表/码/公式/插件组件）本身承载信息但没有文本，
+                            // 按 SOLID_WEIGHT 折算；上限避免巨型表格把哨兵永久压制。
+                            var _solid = _cpL.querySelectorAll(_CP_SOLID_SEL);
+                            if (_solid.length) {{
+                                _cl += Math.min(_solid.length, _CP_SOLID_MAX) * _CP_SOLID_WEIGHT;
+                            }}
                         }}
                     }} catch (_e2) {{}}
                     // [T38] 空正文折叠：长工具循环期间正文无内容却仍占一块空白，
@@ -7237,9 +7317,7 @@ class CodeWebViewer(ServoView):
                     try {{
                         var _cpE = document.getElementById('content-placeholder');
                         if (_cpE) {{
-                            var _hasSolid = /\\S/.test(_cpText) || !!_cpE.querySelector(
-                                'img,video,canvas,table,pre,svg,.katex,.code-block,[data-fence],iframe'
-                            );
+                            var _hasSolid = /\\S/.test(_cpText) || !!_cpE.querySelector(_CP_SOLID_SEL);
                             var _blank = !_hasSolid;
                             if (_blank !== _cpE._blankState) {{
                                 _cpE._blankState = _blank;
