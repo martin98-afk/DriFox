@@ -167,12 +167,19 @@ def _install_layout_probes(stack_for: str = "") -> dict:
 
     stats: dict[str, dict] = {}
     stacks: dict[str, int] = {}
+    geom_gaps: list[float] = []
+    last_geom = {"t": None}
 
     def wrap(cls, name: str) -> None:
         orig = getattr(cls, name)
         label = f"{cls.__name__}.{name}"
 
         def inner(*args, **kwargs):
+            if label == "ChatMessageLayout.setGeometry":
+                _now = time.perf_counter()
+                if last_geom["t"] is not None:
+                    geom_gaps.append((_now - last_geom["t"]) * 1000.0)
+                last_geom["t"] = _now
             if label == stack_for:
                 frame = sys._getframe(1)
                 chain = []
@@ -202,7 +209,41 @@ def _install_layout_probes(stack_for: str = "") -> dict:
     wrap(MarkdownBlockViewer, "_perform_update")
     wrap(SplitterCornerController, "eventFilter")
     stats["__stacks__"] = stacks  # dict 引用：report 时再排序（构造时还为空）
+    stats["__gaps__"] = geom_gaps
     return stats
+
+
+def _install_height_throttle(interval_ms: int) -> None:
+    """实验：把卡片高度上报改为按间隔提交（setFixedHeight），定位「同帧连锁重排」。"""
+    from PyQt5.QtCore import QTimer
+
+    from app.widgets.message_card import MessageCard
+
+    def _throttled(self, h):
+        self._unpin_layout_height()
+        self._last_height_delta = 0
+        pend = self.__dict__.setdefault("_pending_qt_h", {"v": None})
+        pend["v"] = max(40, int(h))
+        timer = self.__dict__.get("_qt_h_timer")
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(lambda: _flush(self))
+            self.__dict__["_qt_h_timer"] = timer
+        if not timer.isActive():
+            timer.start(interval_ms)
+
+    def _flush(self):
+        pend = self.__dict__.get("_pending_qt_h")
+        value = pend.get("v") if pend else None
+        if value is None:
+            return
+        viewer = getattr(self, "viewer", None)
+        if viewer is not None and hasattr(viewer, "setFixedHeight"):
+            viewer.setFixedHeight(int(value))
+        self.heightChanged.emit(max(40, int(value)))
+
+    MessageCard._on_qt_viewer_height = _throttled
 
 
 def _report_layout_probes(stats: dict) -> list[dict]:
@@ -211,12 +252,27 @@ def _report_layout_probes(stats: dict) -> list[dict]:
     print("\n=== layout probes（累计 ms / 次数 / 平均 / 最大）===", flush=True)
     rows = []
     stack_info = stats.pop("__stacks__", None)
+    gaps = stats.pop("__gaps__", None)
     for label, s in sorted(stats.items(), key=lambda kv: kv[1]["total_ms"], reverse=True):
         avg = s["total_ms"] / s["count"] if s["count"] else 0.0
         row = {"label": label, "total_ms": round(s["total_ms"], 1), "count": s["count"],
                "avg_ms": round(avg, 2), "max_ms": round(s["max_ms"], 1)}
         rows.append(row)
         print(f"  {label}: {row['total_ms']} / {row['count']} = {row['avg_ms']} avg, max {row['max_ms']}", flush=True)
+    if gaps:
+        buckets = {"<5ms（同帧连锁）": 0, "5~20ms": 0, "20~60ms": 0, ">60ms": 0}
+        for gap in gaps:
+            if gap < 5:
+                buckets["<5ms（同帧连锁）"] += 1
+            elif gap < 20:
+                buckets["5~20ms"] += 1
+            elif gap < 60:
+                buckets["20~60ms"] += 1
+            else:
+                buckets[">60ms"] += 1
+        print(f"\n=== setGeometry 间隔分布（共 {len(gaps)}）===", flush=True)
+        for bname, cnt in buckets.items():
+            print(f"  {bname}: {cnt}", flush=True)
     if stack_info and stack_info:
         print("\n=== stack fingerprints（top 8）===", flush=True)
         for chain, cnt in sorted(stack_info.items(), key=lambda kv: kv[1], reverse=True)[:8]:
@@ -464,6 +520,8 @@ def main() -> int:
     ap.add_argument("--stream-no-append", action="store_true", help="流式场景不投递文本（测布局基线噪声，仅诊断用）")
     ap.add_argument("--no-height-report", action="store_true", help="重掉卡片高度上报（定位布局自激源，仅诊断用）")
     ap.add_argument("--stack-for", default="", help="采样该插桩标签的调用栈指纹（如 ChatMessageLayout.setGeometry）")
+    ap.add_argument("--throttle-height-ms", type=int, default=0, help="实验：卡片高度改为按该间隔提交（0=关）")
+    ap.add_argument("--session-rounds", type=int, default=24, help="种子长会话轮数（测布局成本与卡片数的关系）")
     ap.add_argument("--tag", default="")
     args = ap.parse_args()
 
@@ -562,10 +620,16 @@ def main() -> int:
             self._last_height_delta = 0
 
         _MC._on_qt_viewer_height = _skip_height
+    elif args.throttle_height_ms > 0:
+        _install_height_throttle(args.throttle_height_ms)
+        from app.widgets.message_card import MessageCard as _MC2
+
+        _orig_h = _MC2._on_qt_viewer_height
+        print(f"[probe] height throttle = {args.throttle_height_ms}ms", flush=True)
 
     # 数据种子：长会话（24 轮 × 6k 字符）/ 中会话 / 短会话
     session_ids = [
-        _seed(win, "长历史", 24, 6000),
+        _seed(win, "长历史", args.session_rounds, 6000),
         _seed(win, "多轮", 12, 1200),
         _seed(win, "短", 4, 0),
     ]
@@ -583,7 +647,13 @@ def main() -> int:
         "metric": "scene_fluency",
         "boot_stages_ms": stage,
         "boot_total_ms": round((time.perf_counter() - t_boot) * 1000, 1),
-        "settings": {"rounds": args.rounds, "stream_chars": args.stream_chars, "live": args.live},
+        "settings": {
+            "rounds": args.rounds,
+            "stream_chars": args.stream_chars,
+            "live": args.live,
+            "chunk_interval_ms": args.chunk_interval_ms,
+            "session_rounds": args.session_rounds,
+        },
         "scenes": {},
         "env": {"python": sys.version.split()[0], "platform": sys.platform},
     }
