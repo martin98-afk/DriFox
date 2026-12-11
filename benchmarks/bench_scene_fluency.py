@@ -246,6 +246,114 @@ def _install_height_throttle(interval_ms: int) -> None:
     MessageCard._on_qt_viewer_height = _throttled
 
 
+# ── 块控件插桩（仅 --instrument-blocks）──
+_BLOCK_PROBES: dict[str, dict] = {}
+
+
+def _reset_block_probes() -> None:
+    for slot in _BLOCK_PROBES.values():
+        slot["count"] = 0
+        slot["total_ms"] = 0.0
+        slot["max_ms"] = 0.0
+
+
+def _snapshot_block_probes() -> dict:
+    """取走当前累计值并清零（供单次布局采样）。"""
+    snap = {label: dict(slot) for label, slot in _BLOCK_PROBES.items() if slot["count"]}
+    _reset_block_probes()
+    return snap
+
+
+def _install_block_probes() -> dict:
+    """把正文块控件替换为带计时的子类，按「类名.方法」聚合布局回调成本。
+
+    为什么必须子类替换：Qt 的 sizeHint / heightForWidth / resizeEvent 由 C++
+    布局引擎虚调用，运行时给类 setattr 进不了 sip 的虚分派表（C++ 侧仍调原
+    实现）；只有类定义期存在的方法才被调到。替换的是模块级类符号——
+    `_build_block_widget` 调用时按模块全局名取类，且仓库内无对这些类的
+    isinstance 反向依赖（grep 验证）。
+
+    注意：插桩本身给每次回调加 ~0.5µs Python 开销，块多时累计可达百 µs 级；
+    看占比可以，看绝对值要和无插桩基线对照。
+    """
+    import app.widgets.markdown_block_viewer as mbv
+
+    def make_probe(base, methods):
+        ns = {}
+        for name in methods:
+            orig = getattr(base, name)
+            label = f"{base.__name__}.{name}"
+
+            def inner(self, *a, __orig=orig, __label=label, **kw):
+                t0 = time.perf_counter()
+                try:
+                    return __orig(self, *a, **kw)
+                finally:
+                    dt = (time.perf_counter() - t0) * 1000.0
+                    slot = _BLOCK_PROBES.setdefault(
+                        __label, {"count": 0, "total_ms": 0.0, "max_ms": 0.0}
+                    )
+                    slot["count"] += 1
+                    slot["total_ms"] += dt
+                    if dt > slot["max_ms"]:
+                        slot["max_ms"] = dt
+
+            ns[name] = inner
+        return type(f"_Probe{base.__name__}", (base,), ns)
+
+    spec = {
+        "RichTextLabel": ("sizeHint", "heightForWidth", "resizeEvent", "update_content"),
+        "CodeBlockWidget": ("sizeHint", "resizeEvent", "update_content", "_update_height"),
+        "TableBlockWidget": ("sizeHint", "heightForWidth", "resizeEvent", "update_content"),
+        "QuoteCard": ("sizeHint", "heightForWidth", "resizeEvent", "update_content"),
+        "HRSeparator": ("sizeHint", "resizeEvent"),
+    }
+    replaced = []
+    for cls_name, methods in spec.items():
+        base = getattr(mbv, cls_name, None)
+        if base is None:
+            continue
+        methods = tuple(m for m in methods if hasattr(base, m))
+        if not methods:
+            continue
+        setattr(mbv, cls_name, make_probe(base, methods))
+        replaced.append(f"{cls_name}({','.join(methods)})")
+
+    # ── 函数/方法级插桩：拆 _perform_update 内部（解析/槽映射/协调/建块）──
+    def wrap_fn(owner, name, label, static=False):
+        orig = getattr(owner, name)
+
+        def inner(*a, **kw):
+            t0 = time.perf_counter()
+            try:
+                return orig(*a, **kw)
+            finally:
+                dt = (time.perf_counter() - t0) * 1000.0
+                slot = _BLOCK_PROBES.setdefault(label, {"count": 0, "total_ms": 0.0, "max_ms": 0.0})
+                slot["count"] += 1
+                slot["total_ms"] += dt
+                if dt > slot["max_ms"]:
+                    slot["max_ms"] = dt
+
+        setattr(owner, name, staticmethod(inner) if static else inner)
+
+    for fname in (
+        "parse_blocks",
+        "_parse_blocks_incremental",
+        "_slot_items",
+        "reconcile_widgets",
+        "_block_key",
+        "_md_to_html",
+    ):
+        if hasattr(mbv, fname):
+            wrap_fn(mbv, fname, f"fn.{fname}")
+            replaced.append(f"fn.{fname}")
+    wrap_fn(mbv.MarkdownBlockViewer, "_grouped_items", "m._grouped_items")
+    wrap_fn(mbv.MarkdownBlockViewer, "_build_block_widget", "m._build_block_widget", static=True)
+    replaced.append("m._grouped_items; m._build_block_widget")
+    print(f"[probe] block widgets instrumented: {'; '.join(replaced)}", flush=True)
+    return _BLOCK_PROBES
+
 def _report_layout_probes(stats: dict) -> list[dict]:
     if not stats:
         return []
@@ -500,11 +608,218 @@ def scene_stream(ctx: dict) -> dict:
     }
 
 
+def scene_layout(ctx: dict) -> dict:
+    """单张长卡布局成本拆解（需 --instrument-blocks 才有块内构成）。
+
+    两个度量层：
+    - body：只让正文布局失效再 activate，测「一张卡正文重排」的独立成本；
+    - full：正文 + 聊天容器同时失效，activate 容器，走真实级联
+      （容器 setGeometry → 卡片 resize → viewer resize → 正文布局 → 高度上报）。
+
+    每拍前清零块控件计时，拍后快照累计，预热 3 拍后开始采样。
+    """
+    from collections import Counter
+
+    mw = ctx["mw"]
+    _ensure_visible(mw, ctx.get("tm"))
+    card = mw._append_assistant_message(timestamp="2026-12-12 10:20:00", model_name="scene-probe")
+    if hasattr(card, "ensure_rendered"):
+        card.ensure_rendered()
+    viewer = getattr(card, "viewer", None)
+    if viewer is None:
+        return {"error": "no viewer"}
+    viewer.set_markdown(_long_md(ctx["stream_chars"]))
+    _pump(mw, 500)
+    # 布局只在几何真变化时才算：invalidate()+activate() 对未被 resize 的
+    # 容器是空操作（实测块回调 0 次），必须交替改宽 1px 触发布局链。
+    base_w = max(200, viewer._body_box.width())
+    probe_diag = {
+        "viewer_size": [viewer.width(), viewer.height()],
+        "body_size": [viewer._body_box.width(), viewer._body_box.height()],
+        "layout_count": viewer._body_lay.count(),
+        "visible": bool(viewer.isVisible()),
+        "activate_ret": bool(viewer._body_lay.activate()),
+    }
+    print(f"[probe] layout diag: {probe_diag}", flush=True)
+    body_times: list[float] = []
+    full_times: list[float] = []
+    tail_times: list[float] = []
+    engine_times: dict[str, list[float]] = {"sizeHint": [], "totalHeightForWidth": []}
+    body_snaps: list[dict] = []
+    full_snaps: list[dict] = []
+    tail_snaps: list[dict] = []
+    iters = max(3, int(ctx.get("layout_iters", 30)))
+    chat_w = max(200, mw.chat_container.width())
+    from PyQt5.QtCore import QCoreApplication
+
+    for i in range(iters + 3):
+        sample = i >= 3
+        w = base_w + (1 if i % 2 == 0 else 0)
+        _reset_block_probes()
+        t0 = time.perf_counter()
+        viewer._body_box.resize(w, viewer._body_box.height())
+        dt_body = (time.perf_counter() - t0) * 1000.0
+        snap_body = _snapshot_block_probes()
+        # 0ms 高度定时器尾随：CodeBlockWidget.resizeEvent 里 start() 的那批
+        # _height_timer 会在本拍事件循环里跑（document().size()+setFixedHeight），
+        # 是「同帧连锁重排」的候选来源。
+        _reset_block_probes()
+        t0 = time.perf_counter()
+        QCoreApplication.processEvents()
+        dt_tail = (time.perf_counter() - t0) * 1000.0
+        snap_tail = _snapshot_block_probes()
+        # 布局引擎算术：C++ QLayout 内部实现，只能整体计时（同时会触发块回调）
+        for name, fn in (
+            ("sizeHint", lambda: viewer._body_lay.sizeHint()),
+            ("totalHeightForWidth", lambda: viewer._body_lay.totalHeightForWidth(w)),
+        ):
+            _reset_block_probes()
+            t0 = time.perf_counter()
+            fn()
+            engine_times[name].append((time.perf_counter() - t0) * 1000.0)
+            _snapshot_block_probes()
+        # 容器级：resize 后立即 activate（widgetResizable 滚动区会在事件循环里
+        # 把尺寸改回，必须同步强制布局落定）
+        _reset_block_probes()
+        t0 = time.perf_counter()
+        mw.chat_container.resize(
+            chat_w + (1 if i % 2 == 0 else 0), mw.chat_container.height()
+        )
+        mw.chat_layout.activate()
+        dt_full = (time.perf_counter() - t0) * 1000.0
+        snap_full = _snapshot_block_probes()
+        if sample:
+            body_times.append(dt_body)
+            full_times.append(dt_full)
+            tail_times.append(dt_tail)
+            body_snaps.append(snap_body)
+            full_snaps.append(snap_full)
+            tail_snaps.append(snap_tail)
+
+    def _merge(snaps):
+        out: dict[str, dict] = {}
+        for snap in snaps:
+            for label, s in snap.items():
+                slot = out.setdefault(label, {"count": 0, "total_ms": 0.0, "max_ms": 0.0})
+                slot["count"] += s["count"]
+                slot["total_ms"] += s["total_ms"]
+                slot["max_ms"] = max(slot["max_ms"], s["max_ms"])
+        return out
+
+    def _rows(merged):
+        return [
+            {
+                "label": label,
+                "count": s["count"],
+                "per_layout": round(s["count"] / max(1, len(body_times)), 1),
+                "total_ms": round(s["total_ms"], 1),
+                "per_layout_ms": round(s["total_ms"] / max(1, len(body_times)), 3),
+                "avg_us": round(s["total_ms"] * 1000 / max(1, s["count"]), 1),
+                "max_ms": round(s["max_ms"], 2),
+            }
+            for label, s in sorted(merged.items(), key=lambda kv: kv[1]["total_ms"], reverse=True)
+        ]
+
+    widgets = list(getattr(viewer, "_widgets", []))
+    # ── 消融：逐类摘除/缩短块控件，定位正文布局成本落在哪类控件 ──
+    import app.widgets.markdown_block_viewer as _mbv
+
+    def _measure_body(rounds: int = 8) -> float:
+        times = []
+        for k in range(rounds):
+            wid = base_w + (1 if k % 2 == 0 else 0)
+            t0 = time.perf_counter()
+            viewer._body_box.resize(wid, viewer._body_box.height())
+            times.append((time.perf_counter() - t0) * 1000.0)
+            QCoreApplication.processEvents()
+        return _pct(times, 0.5)
+
+    rich = [w for w in widgets if isinstance(w, _mbv.RichTextLabel)]
+    codes = [w for w in widgets if isinstance(w, _mbv.CodeBlockWidget)]
+    ablate: dict = {"rich": len(rich), "code": len(codes)}
+    ablate["baseline"] = _measure_body()
+    saved = [(w, w.text()) for w in rich]
+    for w, _ in saved:
+        w.setText("短文本")
+    ablate["rich_short"] = _measure_body()
+    for w, html in saved:
+        w.setText(html)
+    _measure_body(2)
+    for w in codes:
+        w.hide()
+    ablate["code_hidden"] = _measure_body()
+    for w in codes:
+        w.show()
+    _measure_body(2)
+    for w in rich:
+        w.hide()
+    ablate["rich_hidden"] = _measure_body()
+    for w in rich:
+        w.show()
+    _measure_body(2)
+    for w in rich + codes:
+        w.hide()
+    ablate["all_hidden"] = _measure_body()
+    for w in rich + codes:
+        w.show()
+    _measure_body(2)
+    print(f"[probe] ablation: {ablate}", flush=True)
+
+    body_rows = _rows(_merge(body_snaps))
+    full_rows = _rows(_merge(full_snaps))
+    tail_rows = _rows(_merge(tail_snaps))
+    block_types = dict(Counter(type(w).__name__ for w in widgets))
+    print(f"\n=== layout breakdown（{iters} 拍，{len(widgets)} 块 {block_types}）===", flush=True)
+    print(f"  body: {_pct(body_times, 0.5)}ms p50 / {_pct(body_times, 0.95)}ms p95", flush=True)
+    for row in body_rows:
+        print(
+            f"    {row['label']}: {row['count']} 次/拍 {row['per_layout']}，"
+            f"{row['per_layout_ms']}ms/拍，avg {row['avg_us']}µs，max {row['max_ms']}ms",
+            flush=True,
+        )
+    print(
+        f"  engine: sizeHint {_pct(engine_times['sizeHint'], 0.5)}ms p50，"
+        f"totalHeightForWidth {_pct(engine_times['totalHeightForWidth'], 0.5)}ms p50",
+        flush=True,
+    )
+    print(f"  tail(processEvents): {_pct(tail_times, 0.5)}ms p50 / {_pct(tail_times, 0.95)}ms p95", flush=True)
+    for row in tail_rows:
+        print(
+            f"    {row['label']}: {row['count']} 次/拍 {row['per_layout']}，"
+            f"{row['per_layout_ms']}ms/拍，avg {row['avg_us']}µs，max {row['max_ms']}ms",
+            flush=True,
+        )
+    print(f"  full: {_pct(full_times, 0.5)}ms p50 / {_pct(full_times, 0.95)}ms p95", flush=True)
+    for row in full_rows:
+        print(
+            f"    {row['label']}: {row['count']} 次/拍 {row['per_layout']}，"
+            f"{row['per_layout_ms']}ms/拍，avg {row['avg_us']}µs，max {row['max_ms']}ms",
+            flush=True,
+        )
+    return {
+        "action_ms": round(sum(full_times), 1),
+        "chars": ctx["stream_chars"],
+        "block_count": len(widgets),
+        "block_types": block_types,
+        "body_p50_ms": _pct(body_times, 0.5),
+        "body_p95_ms": _pct(body_times, 0.95),
+        "engine_sizehint_p50_ms": _pct(engine_times["sizeHint"], 0.5),
+        "engine_hfw_p50_ms": _pct(engine_times["totalHeightForWidth"], 0.5),
+        "tail_p50_ms": _pct(tail_times, 0.5),
+        "tail_p95_ms": _pct(tail_times, 0.95),
+        "full_p50_ms": _pct(full_times, 0.5),
+        "full_p95_ms": _pct(full_times, 0.95),
+        "body_rows": body_rows,
+        "tail_rows": tail_rows,
+        "full_rows": full_rows,
+    }
+
 SCENES = {
     "first_paint": scene_first_paint,
     "switch": scene_switch,
     "scroll": scene_scroll,
     "stream": scene_stream,
+    "layout": scene_layout,
 }
 
 
@@ -522,6 +837,8 @@ def main() -> int:
     ap.add_argument("--stack-for", default="", help="采样该插桩标签的调用栈指纹（如 ChatMessageLayout.setGeometry）")
     ap.add_argument("--throttle-height-ms", type=int, default=0, help="实验：卡片高度改为按该间隔提交（0=关）")
     ap.add_argument("--session-rounds", type=int, default=24, help="种子长会话轮数（测布局成本与卡片数的关系）")
+    ap.add_argument("--instrument-blocks", action="store_true", help="插桩正文块控件（sizeHint/heightForWidth/resizeEvent/update_content）")
+    ap.add_argument("--layout-iters", type=int, default=30, help="layout 场景采样拍数")
     ap.add_argument("--tag", default="")
     args = ap.parse_args()
 
@@ -612,6 +929,7 @@ def main() -> int:
     monitor = JankMonitor()
     monitor.start()
     layout_stats = _install_layout_probes(args.stack_for) if args.instrument_layout else {}
+    block_stats = _install_block_probes() if args.instrument_blocks else {}
     if args.no_height_report:
         from app.widgets.message_card import MessageCard as _MC
 
@@ -642,6 +960,7 @@ def main() -> int:
         "stream_chars": args.stream_chars,
         "chunk_interval_ms": args.chunk_interval_ms,
         "no_append": args.stream_no_append,
+        "layout_iters": args.layout_iters,
     }
     report: dict = {
         "metric": "scene_fluency",
@@ -699,6 +1018,13 @@ def main() -> int:
     set_result_tag(args.tag or None)
     if args.instrument_layout:
         report["layout_probes"] = _report_layout_probes(layout_stats)
+    if args.instrument_blocks:
+        # 场景外（建卡/落定）的累计值，仅用于判断采样边界是否干净
+        report["block_probes_leftover"] = {
+            k: {"count": v["count"], "total_ms": round(v["total_ms"], 1)}
+            for k, v in block_stats.items()
+            if v["count"]
+        }
     path = save_result("scene_fluency", report)
     print(f"\n结果已写入 {path}", flush=True)
     return 0
