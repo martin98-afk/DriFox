@@ -405,15 +405,47 @@ def _resolve_tab_manager():
     except Exception:
         return None
 
+def _find_window_by_id(window_id: str):
+    """按 window_id 定位窗口（首选）：窗口生命周期内稳定，跨重启也一致。
+
+    ★ 实测缺陷：按 session_id 查 ``_current_session_id`` 会在「建树后用户又切了
+    会话」时查不到窗口——建树工具异步投递到主线程时，窗口当前会话已换成新建的
+    空白会话，而发起工具调用的旧会话已不在任何窗口上。
+    """
+    if not window_id:
+        return None
+    tm = _resolve_tab_manager()
+    if tm is not None:
+        for win in getattr(tm, "_windows", []) or []:
+            if getattr(win, "_window_id", "") == window_id and not getattr(win, "_is_destroyed", False):
+                return win
+    # Tab 模式未开启 / 窗口不在 Tab 管理器里：扫全局窗口注册表
+    try:
+        from app.core.infra import window_registry
+
+        for win in window_registry.alive_window_instances():
+            if getattr(win, "_window_id", "") == window_id and not getattr(win, "_is_destroyed", False):
+                return win
+    except Exception as e:  # noqa: BLE001 - 注册表不可用则按未找到处理
+        logger.debug(f"[WorktreeService] 窗口注册表查询失败: {e}")
+    return None
+
+
 def _find_window_by_session(session_id: str):
-    """按会话 id 在打开的窗口中定位宿主窗口；找不到返回 None（调用方放弃切换）。"""
+    """按会话 id 在打开的窗口中定位宿主窗口（window_id 缺失时的回退通道）。"""
     if not session_id:
         return None
     tm = _resolve_tab_manager()
-    if tm is None:
-        return None
-    for win in getattr(tm, "_windows", []) or []:
-        if getattr(win, "_current_session_id", "") == session_id:
+    candidates = list(getattr(tm, "_windows", []) or []) if tm is not None else []
+    if not candidates:
+        try:
+            from app.core.infra import window_registry
+
+            candidates = list(window_registry.alive_window_instances())
+        except Exception:
+            candidates = []
+    for win in candidates:
+        if getattr(win, "_current_session_id", "") == session_id and not getattr(win, "_is_destroyed", False):
             return win
     return None
 
@@ -451,16 +483,18 @@ class _SwitchReceiver(QObject):
         super().__init__()
         self._service = service
 
-    @pyqtSlot(str, str, str)
-    def on_switch_requested(self, path: str, session_id: str, scope: str = "project") -> None:
+    @pyqtSlot(str, str, str, str)
+    def on_switch_requested(self, path: str, session_id: str, scope: str = "project", window_id: str = "") -> None:
         try:
-            win = _find_window_by_session(session_id)
+            # 定位优先级：window_id（稳定）→ session_id（回退）→ 放弃
+            win = _find_window_by_id(window_id) or _find_window_by_session(session_id)
             if win is None:
                 logger.warning(
-                    f"[WorktreeService] 工具请求切换 {path} 失败: 无法定位会话 "
-                    f"{session_id or '(空)'} 所在窗口，已放弃切换（避免污染当前活跃窗口）"
+                    f"[WorktreeService] 工具请求切换 {path} 失败: 无法定位发起窗口 "
+                    f"（window_id={window_id or '(空)'} session_id={session_id or '(空)'}），"
+                    "已放弃切换（避免污染当前活跃窗口）"
                 )
-                _notify_switch_failed(path, "无法定位发起会话所在窗口")
+                _notify_switch_failed(path, "无法定位发起窗口")
                 return
             if not self._service.switch_to_worktree(win, path, scope=scope or "project"):
                 _notify_switch_failed(path, "目标路径不可用或已被 git 移除")

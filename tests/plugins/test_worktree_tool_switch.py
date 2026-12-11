@@ -43,23 +43,29 @@ def tools(monkeypatch):
 
 
 class TestRequestSwitchCarriesSession:
-    def test_emit_has_session_id_and_scope(self, tools):
-        """_request_switch 必须把 session_id 与 scope 一起 emit（信号三参）。"""
+    def test_emit_has_full_locator(self, tools):
+        """_request_switch 必须把 session_id / scope / window_id 一起 emit（四参）。"""
         mod, fake = tools
         mod._request_switch("D:/wt", "s-abc")
-        fake.switchRequested.emit.assert_called_once_with(os.path.abspath("D:/wt"), "s-abc", "project")
+        fake.switchRequested.emit.assert_called_once_with(os.path.abspath("D:/wt"), "s-abc", "project", "")
 
     def test_emit_session_scope(self, tools):
         """独立工作树模式传 scope=session：接收端据此不写项目库、不广播。"""
         mod, fake = tools
         mod._request_switch("D:/wt", "s-abc", scope="session")
-        fake.switchRequested.emit.assert_called_once_with(os.path.abspath("D:/wt"), "s-abc", "session")
+        fake.switchRequested.emit.assert_called_once_with(os.path.abspath("D:/wt"), "s-abc", "session", "")
 
     def test_emit_rejects_unknown_scope(self, tools):
         """非法 scope 白名单回退 project（不让插件传穿透到能力层）。"""
         mod, fake = tools
         mod._request_switch("D:/wt", "s-abc", scope="global")
-        fake.switchRequested.emit.assert_called_once_with(os.path.abspath("D:/wt"), "s-abc", "project")
+        fake.switchRequested.emit.assert_called_once_with(os.path.abspath("D:/wt"), "s-abc", "project", "")
+
+    def test_emit_carries_window_id(self, tools):
+        """window_id 必须透传：会话切过后 session_id 已定位不到窗口（实测缺陷）。"""
+        mod, fake = tools
+        mod._request_switch("D:/wt", "s-abc", window_id="w-9")
+        fake.switchRequested.emit.assert_called_once_with(os.path.abspath("D:/wt"), "s-abc", "project", "w-9")
 
 
 class TestActionSwitchCarriesCtxSession:
@@ -87,7 +93,7 @@ class TestActionSwitchCarriesCtxSession:
         result = mod._worktree_manage_impl(ctx, action="switch", path=str(wt))
         assert result.success, getattr(result, "error", "")
         args = fake.switchRequested.emit.call_args[0]
-        assert args == (os.path.abspath(str(wt)), "s-42", "project")
+        assert args == (os.path.abspath(str(wt)), "s-42", "project", "")
 
     def test_create_passes_session_id(self, tools, repo_with_worktree):
         mod, fake = tools
@@ -97,7 +103,7 @@ class TestActionSwitchCarriesCtxSession:
         assert result.success, getattr(result, "error", "")
         args = fake.switchRequested.emit.call_args[0]
         created = root / ".worktrees" / "t-br"
-        assert args == (os.path.abspath(str(created)), "s-7", "project")
+        assert args == (os.path.abspath(str(created)), "s-7", "project", "")
 
     def test_switch_noop_emits_changed(self, tools, repo_with_worktree):
         """已在该工作树时也要通知变更：主线程靠这个时机清分支缓存、校准 chip。
@@ -113,8 +119,8 @@ class TestActionSwitchCarriesCtxSession:
         fake.switchRequested.emit.assert_not_called()
 
 
-class TestReceiverRoutesBySession:
-    """主线程接收端：按 session_id 定位窗口，禁止回落活跃窗口。"""
+class TestReceiverRoutesByWindow:
+    """主线程接收端：优先按 window_id 定位，回退 session_id，禁止回落活跃窗口。"""
 
     @pytest.fixture()
     def ui_module(self):
@@ -130,43 +136,60 @@ class TestReceiverRoutesBySession:
         # __init__ 只是转发导入：patch 必须打在 service 模块本体上
         return sys.modules["ui_plugin_worktree_manager.service"]
 
-    def test_routes_to_session_window(self, ui_module, monkeypatch):
-        win1 = SimpleNamespace(_window_id="w1", _current_session_id="s1")
-        win2 = SimpleNamespace(_window_id="w2", _current_session_id="s2")
+    def test_window_id_wins_over_session(self, ui_module, monkeypatch):
+        """window_id 命中时即使 session 已变也能切对窗口（实测缺陷根因）。"""
+        win1 = SimpleNamespace(_window_id="w1", _current_session_id="s1", _is_destroyed=False)
+        win2 = SimpleNamespace(_window_id="w2", _current_session_id="s-new", _is_destroyed=False)
         tm = SimpleNamespace(_windows=[win1, win2])
         monkeypatch.setattr(ui_module, "_resolve_tab_manager", lambda: tm)
         svc = Mock()
-        ui_module._SwitchReceiver(svc).on_switch_requested("D:/wt", "s2", "session")
+        ui_module._SwitchReceiver(svc).on_switch_requested("D:/wt", "s-gone", "session", "w1")
+        svc.switch_to_worktree.assert_called_once_with(win1, "D:/wt", scope="session")
+
+    def test_falls_back_to_session(self, ui_module, monkeypatch):
+        """无 window_id 时回退会话查找（旧调用方兼容）。"""
+        win2 = SimpleNamespace(_window_id="w2", _current_session_id="s2", _is_destroyed=False)
+        tm = SimpleNamespace(_windows=[SimpleNamespace(_window_id="w1", _current_session_id="s1", _is_destroyed=False), win2])
+        monkeypatch.setattr(ui_module, "_resolve_tab_manager", lambda: tm)
+        svc = Mock()
+        ui_module._SwitchReceiver(svc).on_switch_requested("D:/wt", "s2", "session", "")
         svc.switch_to_worktree.assert_called_once_with(win2, "D:/wt", scope="session")
 
-    def test_unknown_session_aborts(self, ui_module, monkeypatch):
-        """会话定位不到窗口（如用户已切走/子智能体）→ 放弃切换，不碰活跃窗口。"""
-        tm = SimpleNamespace(_windows=[SimpleNamespace(_window_id="w1", _current_session_id="s1")])
+    def test_unknown_locator_aborts(self, ui_module, monkeypatch):
+        """两者都定位不到 → 放弃切换，不碰活跃窗口。"""
+        tm = SimpleNamespace(_windows=[SimpleNamespace(_window_id="w1", _current_session_id="s1", _is_destroyed=False)])
         monkeypatch.setattr(ui_module, "_resolve_tab_manager", lambda: tm)
         svc = Mock()
-        ui_module._SwitchReceiver(svc).on_switch_requested("D:/wt", "s-other")
+        ui_module._SwitchReceiver(svc).on_switch_requested("D:/wt", "s-other", "project", "w-other")
         svc.switch_to_worktree.assert_not_called()
 
-    def test_empty_session_aborts(self, ui_module, monkeypatch):
-        tm = SimpleNamespace(_windows=[SimpleNamespace(_window_id="w1", _current_session_id="s1")])
+    def test_destroyed_window_skipped(self, ui_module, monkeypatch):
+        """已销毁窗口不当目标（关窗后残留引用）。"""
+        tm = SimpleNamespace(_windows=[SimpleNamespace(_window_id="w1", _current_session_id="s1", _is_destroyed=True)])
         monkeypatch.setattr(ui_module, "_resolve_tab_manager", lambda: tm)
         svc = Mock()
-        ui_module._SwitchReceiver(svc).on_switch_requested("D:/wt", "")
+        ui_module._SwitchReceiver(svc).on_switch_requested("D:/wt", "s1", "project", "w1")
         svc.switch_to_worktree.assert_not_called()
 
-    def test_bridge_signal_requires_three_params(self):
-        """行为断言：信号为 (path, session_id, scope) 三参，缺参必须失败。"""
+    def test_empty_locator_aborts(self, ui_module, monkeypatch):
+        tm = SimpleNamespace(_windows=[SimpleNamespace(_window_id="w1", _current_session_id="s1", _is_destroyed=False)])
+        monkeypatch.setattr(ui_module, "_resolve_tab_manager", lambda: tm)
+        svc = Mock()
+        ui_module._SwitchReceiver(svc).on_switch_requested("D:/wt", "", "project", "")
+        svc.switch_to_worktree.assert_not_called()
+
+    def test_bridge_signal_requires_four_params(self):
+        """行为断言：信号为 (path, session_id, scope, window_id) 四参，缺参必须失败。"""
         import importlib.util as _imp
         p = _UI / "change_bridge.py"
         spec = _imp.spec_from_file_location("_wt_bridge_t", p)
         mod = _imp.module_from_spec(spec)
         spec.loader.exec_module(mod)
         bridge = mod.WorktreeChangeBridge()
-        with pytest.raises(TypeError):
-            bridge.switchRequested.emit("only-path")
-        with pytest.raises(TypeError):
-            bridge.switchRequested.emit("path", "session")
-        bridge.switchRequested.emit("path", "session", "project")  # 不抛即通过
+        for args in (("only-path",), ("path", "session"), ("path", "session", "project")):
+            with pytest.raises(TypeError):
+                bridge.switchRequested.emit(*args)
+        bridge.switchRequested.emit("path", "session", "project", "w1")  # 不抛即通过
 
 class TestListCurrentWorktree:
     """回归：worktree 建在主仓库 .worktrees/ 下，list 的前缀判定会误标主仓库。"""

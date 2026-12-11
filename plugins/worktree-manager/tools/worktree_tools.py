@@ -198,20 +198,25 @@ def _notify_changed(summary: str) -> None:
     except Exception as e:  # UI 未加载（纯后端调用等）：刷新通知可缺省
         logger.debug(f"[worktree_tools] UI 刷新通知未送达: {e}")
 
-def _request_switch(path: str, session_id: str = "", scope: str = "project") -> None:
+def _request_switch(path: str, session_id: str = "", scope: str = "project", window_id: str = "") -> None:
     """请求把发起会话的工作目录切到 path（emit → 主线程异步执行）。
 
     工具面没有 workdir.write / project.workdir 能力（catalog 标 _UI），切换
-    只能投递回主线程，由 WorktreeService 接收端按 session_id 定位发起会话
-    所在窗口后执行。session_id 必须透传：只带路径会让主线程拿「当时活跃
-    窗口」当目标，排队延迟期间用户浏览到别的项目页面就把路径写进错误项目。
+    只能投递回主线程，由 WorktreeService 接收端定位窗口后执行。
+
+    定位优先用 window_id：窗口生命周期内稳定；session_id 会随用户切会话而变
+    （实测建树后模型下一轮调用时窗口已换会话，按 session 查不到窗口，切换
+    静默失败、后续工具仍写主仓库）。两者都缺才放弃。
 
     scope="session" 时只切该窗口 cwd（不写 project_workdir 表、不团队广播），
     独立工作树模式据此实现会话级隔离。
     """
     try:
         _load_get_bridge()().switchRequested.emit(
-            os.path.abspath(path), session_id or "", scope if scope in ("project", "session") else "project"
+            os.path.abspath(path),
+            session_id or "",
+            scope if scope in ("project", "session") else "project",
+            window_id or "",
         )
     except Exception as e:  # UI 未加载：无主线程可投递
         logger.debug(f"[worktree_tools] 切换请求未送达（无 UI 事件循环）: {e}")
@@ -349,6 +354,7 @@ def _action_create(tool_ctx: dict, kwargs: dict) -> ToolResult:
             worktree_dir,
             (tool_ctx or {}).get("session_id") or "",
             str(kwargs.get("scope") or "project"),
+            (tool_ctx or {}).get("window_id") or "",
         )
     except Exception as e:  # noqa: BLE001 - UI 未就绪时切换请求可缺省
         logger.warning(f"[worktree_tools] 自动切换请求未送达: {e}")
@@ -564,6 +570,7 @@ def _action_switch(tool_ctx: dict, kwargs: dict) -> ToolResult:
             target_path,
             (tool_ctx or {}).get("session_id") or "",
             str(kwargs.get("scope") or "project"),
+            (tool_ctx or {}).get("window_id") or "",
         )
     except Exception as e:
         return ToolResult(False, error=f"切换请求投递失败（宿主 UI 未就绪）: {e}")
