@@ -1033,6 +1033,11 @@ class UIPluginRegistry:
         for rid, kind, desc in [
             ("sidebar", LIST_ITEM, "左侧边栏插件项"),
             ("toolbar:input", TOOLBAR_BUTTON, "输入区工具栏按钮"),
+            (
+                "toolbar:composer_tray",
+                TOOLBAR_BUTTON,
+                "欢迎页输入框上沿托盘条目（payload=QWidget 或 (host)->QWidget）",
+            ),
             ("menu:message_card", MENU, "消息卡片右键菜单"),
             ("menu:tab", MENU, "Tab 标签右键菜单"),
             ("menu:input_area", MENU, "输入框右键菜单"),

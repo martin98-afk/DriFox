@@ -569,10 +569,14 @@ def _workdir_read(host: Any):
 
 
 def _workdir_write(host: Any):
-    def set_workdir(path: str) -> None:
+    def set_workdir(path: str, broadcast: bool = True) -> None:
         """一次语义动作：实例缓存 + tool_executor 同步 + 团队广播 + UI 同步。
 
         插件不需要知道这三个内部字段存在（worktree-manager 曾自己拼这三步）。
+
+        Args:
+            broadcast: False = 不向团队窗口广播。会话级临时工作目录（独立工作树
+                模式）用 False：单个会话的 worktree 不应把同团队其他窗口带走。
         """
         project = getattr(host, "_current_project", "")
         path = str(path or "")
@@ -582,7 +586,7 @@ def _workdir_write(host: Any):
         executor = getattr(backend, "tool_executor", None) if backend else None
         if executor is not None and path:
             executor.set_workdir(path)
-        if path:
+        if path and broadcast:
             try:
                 host._broadcast_team_workdir(path)
             except Exception:

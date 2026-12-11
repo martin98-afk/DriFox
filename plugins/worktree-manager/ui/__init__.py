@@ -57,3 +57,17 @@ def register_ui(registry) -> None:
         logger.info("[worktree-manager] 已注册 WorktreeService + 标题栏分支标签")
     except Exception as e:
         logger.warning(f"[worktree-manager] 注册服务/分支标签失败（降级为无分支标签）: {e}")
+    try:
+        # 欢迎页托盘条目：勾选后由 UserPromptSubmit hook 驱动模型建树/合并
+        from .independent_worktree_chip import IndependentWorktreeChip
+
+        registry.register_slot_entry(
+            region_id="toolbar:composer_tray",
+            entry_id="independent_worktree",
+            plugin_name=_PLUGIN_NAME,
+            priority=10,
+            payload=lambda host: IndependentWorktreeChip(host),
+        )
+        logger.info("[worktree-manager] 已注册欢迎页独立工作树复选框")
+    except Exception as e:
+        logger.warning(f"[worktree-manager] 注册独立工作树复选框失败: {e}")

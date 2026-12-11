@@ -99,15 +99,23 @@ class WorktreeService:
         worktree_path = (session_record or {}).get("worktree_path", "") or ""
         current_wt = self.get_current_worktree_path(mw)
         if worktree_path and os.path.isdir(worktree_path) and worktree_path != current_wt:
-            self.switch_to_worktree(mw, worktree_path)
+            # 会话级：只把该窗口 cwd 切回它关联的工作树，不写 project_workdir 表。
+            # 否则重开一个独立工作树会话会把整项目目录钉在工作树上（新窗口/
+            # 其他会话跟着进树），与「会话级隔离」语义冲突。
+            self.switch_to_worktree(mw, worktree_path, scope="session")
         elif not worktree_path and current_wt:
             self.restore_main_repo(mw)
 
-    def switch_to_worktree(self, mw: Any, worktree_path: str) -> bool:
+    def switch_to_worktree(self, mw: Any, worktree_path: str, scope: str = "project") -> bool:
         """切换到指定 worktree 或主仓库，幂等——已在目标目录则跳过。
 
         加载会话时自动调用：会话关联了哪个 worktree，就切到哪个 worktree。
         迁移自 main_widget._switch_to_worktree。
+
+        Args:
+            scope: "project"（默认）= 写 project_workdir 表 + 会话内同步（新窗口/
+                重启后仍在该目录）；"session" = 只切本窗口 cwd，不写表不广播，
+                供独立工作树模式实现会话级隔离。
 
         Returns:
             是否已切到目标（已在目标也算 True）。工具侧请求是异步投递，
@@ -144,12 +152,20 @@ class WorktreeService:
         #      + 实例缓存 + tool_executor 同步 + 团队广播 + UI 同步。
         # 这几步原先在本插件里手拼，并直接摸 backend.memory_manager /
         # backend.tool_executor / _broadcast_team_workdir，属于宿主内部实现。
-        pwd = _cap("project.workdir", mw)
-        if pwd is not None:
-            pwd["switch"](project, worktree_path)
+        session_scope = str(scope or "project").lower() == "session"
+        if not session_scope:
+            # session 作用域不得动项目库：否则新窗口/重启会跟着进工作树，
+            # 「会话级隔离」失效。
+            pwd = _cap("project.workdir", mw)
+            if pwd is not None:
+                pwd["switch"](project, worktree_path)
         wd = _cap("workdir.write", mw)
         if wd is not None:
-            wd(worktree_path)
+            if session_scope:
+                # 不广播：团队窗口的 workdir 不应被单个会话的临时工作树带走
+                wd(worktree_path, broadcast=False)
+            else:
+                wd(worktree_path)
         self.update_branch(mw)
 
         # 3. 刷新右侧工作台工作树 UI
@@ -160,7 +176,10 @@ class WorktreeService:
         except Exception:
             pass
 
-        logger.info(f"[WorktreeService] 已自动切换到 worktree: {worktree_path}（项目: {project}）")
+        logger.info(
+            f"[WorktreeService] 已自动切换到 worktree: {worktree_path}"
+            f"（项目: {project}，作用域: {scope}）"
+        )
         # 团队广播已由 workdir.write 能力内部承担，此处不再重复调用
         return True
 
@@ -432,8 +451,8 @@ class _SwitchReceiver(QObject):
         super().__init__()
         self._service = service
 
-    @pyqtSlot(str, str)
-    def on_switch_requested(self, path: str, session_id: str) -> None:
+    @pyqtSlot(str, str, str)
+    def on_switch_requested(self, path: str, session_id: str, scope: str = "project") -> None:
         try:
             win = _find_window_by_session(session_id)
             if win is None:
@@ -443,7 +462,7 @@ class _SwitchReceiver(QObject):
                 )
                 _notify_switch_failed(path, "无法定位发起会话所在窗口")
                 return
-            if not self._service.switch_to_worktree(win, path):
+            if not self._service.switch_to_worktree(win, path, scope=scope or "project"):
                 _notify_switch_failed(path, "目标路径不可用或已被 git 移除")
         except Exception as e:  # noqa: BLE001 - 切换失败不能炸主线程
             logger.warning(f"[WorktreeService] 工具请求切换失败: {e}")

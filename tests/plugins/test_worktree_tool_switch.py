@@ -43,11 +43,23 @@ def tools(monkeypatch):
 
 
 class TestRequestSwitchCarriesSession:
-    def test_emit_has_session_id(self, tools):
-        """_request_switch 必须把 session_id 一起 emit（信号两参）。"""
+    def test_emit_has_session_id_and_scope(self, tools):
+        """_request_switch 必须把 session_id 与 scope 一起 emit（信号三参）。"""
         mod, fake = tools
         mod._request_switch("D:/wt", "s-abc")
-        fake.switchRequested.emit.assert_called_once_with(os.path.abspath("D:/wt"), "s-abc")
+        fake.switchRequested.emit.assert_called_once_with(os.path.abspath("D:/wt"), "s-abc", "project")
+
+    def test_emit_session_scope(self, tools):
+        """独立工作树模式传 scope=session：接收端据此不写项目库、不广播。"""
+        mod, fake = tools
+        mod._request_switch("D:/wt", "s-abc", scope="session")
+        fake.switchRequested.emit.assert_called_once_with(os.path.abspath("D:/wt"), "s-abc", "session")
+
+    def test_emit_rejects_unknown_scope(self, tools):
+        """非法 scope 白名单回退 project（不让插件传穿透到能力层）。"""
+        mod, fake = tools
+        mod._request_switch("D:/wt", "s-abc", scope="global")
+        fake.switchRequested.emit.assert_called_once_with(os.path.abspath("D:/wt"), "s-abc", "project")
 
 
 class TestActionSwitchCarriesCtxSession:
@@ -75,7 +87,7 @@ class TestActionSwitchCarriesCtxSession:
         result = mod._worktree_manage_impl(ctx, action="switch", path=str(wt))
         assert result.success, getattr(result, "error", "")
         args = fake.switchRequested.emit.call_args[0]
-        assert args == (os.path.abspath(str(wt)), "s-42")
+        assert args == (os.path.abspath(str(wt)), "s-42", "project")
 
     def test_create_passes_session_id(self, tools, repo_with_worktree):
         mod, fake = tools
@@ -85,7 +97,7 @@ class TestActionSwitchCarriesCtxSession:
         assert result.success, getattr(result, "error", "")
         args = fake.switchRequested.emit.call_args[0]
         created = root / ".worktrees" / "t-br"
-        assert args == (os.path.abspath(str(created)), "s-7")
+        assert args == (os.path.abspath(str(created)), "s-7", "project")
 
     def test_switch_noop_emits_changed(self, tools, repo_with_worktree):
         """已在该工作树时也要通知变更：主线程靠这个时机清分支缓存、校准 chip。
@@ -124,8 +136,8 @@ class TestReceiverRoutesBySession:
         tm = SimpleNamespace(_windows=[win1, win2])
         monkeypatch.setattr(ui_module, "_resolve_tab_manager", lambda: tm)
         svc = Mock()
-        ui_module._SwitchReceiver(svc).on_switch_requested("D:/wt", "s2")
-        svc.switch_to_worktree.assert_called_once_with(win2, "D:/wt")
+        ui_module._SwitchReceiver(svc).on_switch_requested("D:/wt", "s2", "session")
+        svc.switch_to_worktree.assert_called_once_with(win2, "D:/wt", scope="session")
 
     def test_unknown_session_aborts(self, ui_module, monkeypatch):
         """会话定位不到窗口（如用户已切走/子智能体）→ 放弃切换，不碰活跃窗口。"""
@@ -142,8 +154,8 @@ class TestReceiverRoutesBySession:
         ui_module._SwitchReceiver(svc).on_switch_requested("D:/wt", "")
         svc.switch_to_worktree.assert_not_called()
 
-    def test_bridge_signal_two_params(self):
-        """行为断言：单参 emit 必须失败，双参通过——单参信号是本次缺陷根因之一。"""
+    def test_bridge_signal_requires_three_params(self):
+        """行为断言：信号为 (path, session_id, scope) 三参，缺参必须失败。"""
         import importlib.util as _imp
         p = _UI / "change_bridge.py"
         spec = _imp.spec_from_file_location("_wt_bridge_t", p)
@@ -152,7 +164,9 @@ class TestReceiverRoutesBySession:
         bridge = mod.WorktreeChangeBridge()
         with pytest.raises(TypeError):
             bridge.switchRequested.emit("only-path")
-        bridge.switchRequested.emit("path", "session")  # 不抛即通过
+        with pytest.raises(TypeError):
+            bridge.switchRequested.emit("path", "session")
+        bridge.switchRequested.emit("path", "session", "project")  # 不抛即通过
 
 class TestListCurrentWorktree:
     """回归：worktree 建在主仓库 .worktrees/ 下，list 的前缀判定会误标主仓库。"""

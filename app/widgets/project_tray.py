@@ -1,5 +1,6 @@
 """空会话输入框上沿的项目 / 分支栏。"""
 
+from loguru import logger
 from PyQt5.QtCore import QEvent, QPoint, QRect, QSize, Qt, pyqtSignal
 from PyQt5.QtWidgets import (
     QAbstractItemView,
@@ -264,13 +265,17 @@ class ProjectTray(QFrame):
     manageRequested = pyqtSignal()
     createRequested = pyqtSignal()
 
-    def __init__(self, project, list_projects, parent):
+    def __init__(self, project, list_projects, parent, host=None):
         super().__init__(parent)
         self.list_projects = list_projects
+        self._host = host
+        self._mounted_entries = set()
+        self._entry_widgets = []
         self.setObjectName("projectTray")
         self.setMinimumWidth(1)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         row = QHBoxLayout(self)
+        self._row = row
         row.setContentsMargins(8, 3, 8, 3)
         row.setSpacing(4)
         self.handle = QPushButton(self)
@@ -280,7 +285,68 @@ class ProjectTray(QFrame):
         self.handle.clicked.connect(self._open_menu)
         row.addWidget(self.handle)
         row.addStretch()
+        # stretch 引用：分支标签会往 index 1 插（main_widget._place_branch_widget），
+        # 插件条目以它为锚点插入，不依赖「stretch 恒为最后一项」
+        self._stretch = row.itemAt(row.count() - 1).spacerItem()
         self.refresh(project)
+
+    def mount_plugin_entries(self):
+        """把 ``toolbar:composer_tray`` 区域的插件条目挂进来（幂等）
+
+        条目 payload 约定：``(host) -> QWidget`` 工厂。只接受工厂：每个窗口
+        一个 ProjectTray，直接传 QWidget 实例会在第二个窗口 reparent 时把控件
+        从第一个窗口抢走。
+        首次调用发生在构造末尾；插件晚于窗口加载时由 refresh() 补挂。
+        """
+        try:
+            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+            entries = UIPluginRegistry.get_instance().get_region_entries("toolbar:composer_tray")
+        except Exception as e:
+            logger.warning(f"[ProjectTray] 读取托盘插件条目失败: {e}")
+            return
+        for entry in entries:
+            if entry.entry_id in self._mounted_entries:
+                continue
+            if not callable(entry.payload):
+                logger.warning(
+                    f"[ProjectTray] 托盘条目 {entry.entry_id} payload 必须是 (host)->QWidget 工厂，已跳过"
+                )
+                continue
+            try:
+                widget = entry.payload(self._host)
+            except Exception as e:
+                logger.warning(f"[ProjectTray] 托盘条目 {entry.entry_id} 构造失败: {e}")
+                continue
+            if widget is None:
+                continue
+            anchor = self._row.indexOf(self._stretch)
+            self._row.insertWidget(anchor if anchor >= 0 else self._row.count() - 1, widget)
+            self._mounted_entries.add(entry.entry_id)
+            self._entry_widgets.append(widget)
+
+    def rebuild_plugin_entries(self):
+        """插件热重载后重建已挂条目（旧实例持有旧插件的类，不重建就跑旧代码）"""
+        for widget in list(self._entry_widgets):
+            try:
+                self._row.removeWidget(widget)
+                widget.setParent(None)
+                widget.deleteLater()
+            except (RuntimeError, AttributeError):
+                pass
+        self._entry_widgets.clear()
+        self._mounted_entries.clear()
+        self.mount_plugin_entries()
+
+    def notify_entries_refresh(self):
+        """通知已挂载条目与项目/会话状态同步（条目可选实现 on_tray_refresh）"""
+        for widget in list(self._entry_widgets):
+            hook = getattr(widget, "on_tray_refresh", None)
+            if callable(hook):
+                try:
+                    hook()
+                except Exception as e:
+                    logger.warning(f"[ProjectTray] 托盘条目刷新失败: {e}")
 
     def refresh(self, project, temporary=False):
         self.project = project
@@ -299,6 +365,9 @@ class ProjectTray(QFrame):
         self.handle.ensurePolished()
         text = self.handle.fontMetrics().elidedText(label, Qt.ElideMiddle, 170)
         self.handle.setText(text.replace("&", "&&"))
+        # 插件条目：晚于窗口加载时补挂；已挂条目跟随项目/会话切换刷新
+        self.mount_plugin_entries()
+        self.notify_entries_refresh()
 
     def _open_menu(self):
         menu = _ProjectMenu(self)

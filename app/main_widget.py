@@ -3707,7 +3707,10 @@ class OpenAIChatToolWindow(ToolWindow):
         from app.widgets.project_tray import ComposerTray, ProjectTray
 
         self._project_tray = ProjectTray(
-            self._current_project, lambda: self.history_manager.get_projects(), self._bottom_input_container
+            self._current_project,
+            lambda: self.history_manager.get_projects(),
+            self._bottom_input_container,
+            host=self,
         )
         self._project_tray.projectSelected.connect(self._select_welcome_project)
         self._project_tray.temporarySelected.connect(self._select_welcome_temporary)
@@ -4046,6 +4049,10 @@ class OpenAIChatToolWindow(ToolWindow):
                 # 标题栏 slot 补装：首窗 build 早于 UI 插件注册（首帧后延迟加载），
                 # build 时 slot 查空 → 无分支标签；此处注册表已就绪，补装一次
                 self._install_titlebar_widgets()
+                # 托盘条目补挂：首窗 build 时区域尚无条目（插件延迟加载）
+                tray = self.__dict__.get("_project_tray")
+                if tray is not None:
+                    tray.mount_plugin_entries()
                 # 确保 UI 插件命令在 CommandManager 中（覆盖 register_all_commands 的清理）
                 ui_registry.re_register_all_commands()
                 # 多窗口隔离：为每个 UI 插件浮动卡片注册当前窗口的实例级处理器
@@ -4382,8 +4389,11 @@ class OpenAIChatToolWindow(ToolWindow):
                 finally:
                     self._branch_widget = None
             self._install_titlebar_widgets()
+            tray = self.__dict__.get("_project_tray")
+            if tray is not None:
+                tray.rebuild_plugin_entries()
         except Exception as e:
-            logger.warning(f"[MainWidget] 标题栏插件 widget 重建失败: {e}")
+            logger.warning(f"[MainWidget] 标题栏/托盘插件 widget 重建失败: {e}")
 
     # 单帧 UI 插件装载预算：本帧累计装载耗时达到预算即让出事件循环一帧。
     # 快插件（几十 ms）打包在同一帧连续装载，避免逐个让帧引入的调度间隙
@@ -12651,6 +12661,12 @@ class OpenAIChatToolWindow(ToolWindow):
         # 💡 内存优化：释放旧会话在 HistoryManager 中的消息数据（可被 SQLite 恢复）
         # 在 create_session 之后执行，确保 _evict_if_needed 已淘汰旧会话
         self._current_session_id = session.session_id
+        # 新会话无工作树关联：显式回主仓库。否则会继承上一会话的 cwd
+        # （session scope 只改窗口缓存 + executor），新会话直接落在别人的
+        # 独立工作树里。不在工作树中时本调用零开销直接返回。
+        _wt_svc = self._worktree_service()
+        if _wt_svc is not None:
+            _wt_svc.on_session_loaded(self, {})
         self._history_preview_messages = None
         self._clear_chat_area()
         self.title_edit.setText("新对话")
@@ -25729,6 +25745,10 @@ class OpenAIChatToolWindow(ToolWindow):
         由其自身 _apply_style() 统一管样式；主程序只需转发调用。
         """
         bw = getattr(self, "_branch_widget", None)
+        # 托盘插件条目（独立工作树开关等）跟随主题重刷：不依赖分支标签是否装配
+        tray = self.__dict__.get("_project_tray")
+        if tray is not None:
+            tray.notify_entries_refresh()
         if bw is None:
             return
         if hasattr(bw, "refresh_style"):
