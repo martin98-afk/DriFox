@@ -256,3 +256,40 @@ class TestOpenWith:
         p = tmp_path / "g.zzzunknown"
         p.write_text("x\n", encoding="utf-8")
         assert openwith_mod.list_openers(str(p)) == []
+
+
+class TestWebMediaPreview:
+    def test_video_document_uses_local_media_url(self, tmp_path):
+        path = tmp_path / "demo clip.mp4"
+        path.write_bytes(b"video")
+
+        document, kind = preview_mod.build_media_document(str(path))
+
+        assert kind == "video"
+        assert "<video controls preload=\"metadata\"" in document
+        assert "file:///" in document
+        assert "此视频格式无法由当前运行环境播放" in document
+
+    def test_obj_document_embeds_model_and_webgl_controls(self, tmp_path):
+        path = tmp_path / "triangle.obj"
+        path.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", encoding="utf-8")
+
+        document, kind = preview_mod.build_media_document(str(path))
+
+        assert kind == "model"
+        assert "<canvas>" in document
+        assert "data-model" in document
+        assert "拖动旋转 · 滚轮缩放" in document
+
+    def test_media_extensions_are_detected(self, tmp_path):
+        video = tmp_path / "clip.webm"
+        model = tmp_path / "mesh.stl"
+        glb = tmp_path / "scene.glb"
+        video.write_bytes(b"video")
+        model.write_bytes(b"solid empty\nendsolid empty\n")
+        glb.write_bytes(b"glTF")
+
+        assert preview_mod.detect_kind(str(video)) == "video"
+        assert preview_mod.detect_kind(str(model)) == "model"
+        assert preview_mod.detect_kind(str(glb)) == "model"
+

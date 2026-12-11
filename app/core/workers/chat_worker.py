@@ -153,6 +153,7 @@ from app.core.modelmeta.model_refresh_service import (
 )
 from app.core.modelmeta.provider_profile import get_provider_profile, resolve_extra_headers
 from app.core.tools.tool_call_parser import smart_parse_arguments
+from app.core.infra.telemetry.perf_jsonl import env_flag
 from app.core.infra.token_estimator import count_messages_tokens
 from app.core.workers.cache_tracker import CacheHitRateTracker
 from app.core.workers.chat_worker_state import ChatWorkerState
@@ -509,10 +510,11 @@ class OpenAIChatWorker(QThread):
         self._mem_diag_iter_count = 0  # 诊断计数器（工具迭代轮次）
         self._mem_last_rss = 0.0  # 上一步 RSS 基线（MB）
         self._mem_total_chunks_logged = 0  # 累计记录的流式 chunk 数
-        # 环境变量控制：MEM_DIAG=1 启用内存诊断（默认关闭）
-        self._mem_diag_enabled = os.environ.get("MEM_DIAG") == "1"
-        # tracemalloc 深度追踪（MEM_TRACE=1 时启用，用于定位单步大分配）
-        self._mem_trace_enabled = os.environ.get("MEM_TRACE") == "1"
+        # 环境变量控制：DRIFOX_MEM_DIAG=1 启用内存诊断（默认关闭）
+        # env_flag 自带打包版门卫：sys.frozen/_MEIPASS 为真时恒 False，不随发布版流出。
+        self._mem_diag_enabled = env_flag("DRIFOX_MEM_DIAG")
+        # tracemalloc 深度追踪（DRIFOX_MEM_TRACE=1 时启用，用于定位单步大分配）
+        self._mem_trace_enabled = env_flag("DRIFOX_MEM_TRACE")
         self._mem_trace_snapshot = None
 
         # ========== Stop hook 强制续命（Claude Code 兼容）==========

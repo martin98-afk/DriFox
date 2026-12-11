@@ -13,6 +13,7 @@ location.assign、element.click 触发的跨页导航一律被 deny。
 """
 
 import json
+import sys
 
 from PyQt5.QtCore import QObject, pyqtSignal, pyqtSlot
 
@@ -53,6 +54,9 @@ def _host_of(url: str) -> str:
 # 不过滤会把一行撑成几百字符（实测出现过整条百度跳转链接）。
 _TITLE_MAX = 80
 
+# 内核错误页/空白页的通用标题：当作没有标题，回退到域名
+_GENERIC_TITLES = ("error loading page", "网页加载失败", "about:blank")
+
 
 def _title_of(item: dict, url: str) -> str:
     """取展示标题，异常值（URL 片段、超长串、跳转链接）回退到域名。"""
@@ -66,6 +70,7 @@ def _title_of(item: dict, url: str) -> str:
         or raw.startswith("http")
         or raw.count("&") > 3
         or raw.count("=") > 3
+        or raw.lower() in _GENERIC_TITLES
     )
     return (host or raw) if suspicious else raw
 
@@ -95,10 +100,16 @@ def _payload(bookmarks, history) -> str:
                 break
 
     recent = []
+    seen_hosts = set()
     for item in history or []:
         url = (item.get("url") or "").strip()
         if not url or not url.startswith(("http://", "https://")):
             continue
+        # 同一站点的不同页面标题往往相同，重复五行一模一样很吵；按站点只留最新一条
+        host_key = _host_of(url) or url
+        if host_key in seen_hosts:
+            continue
+        seen_hosts.add(host_key)
         recent.append(
             {
                 "url": url,
@@ -132,6 +143,9 @@ def build_start_page_html(c: dict) -> str:
     focus = c["focus_border"]
     accent_soft = _hex_to_rgba(accent, 0.16)
     accent_line = _hex_to_rgba(accent, 0.38)
+    # 快捷键提示按平台显示：mac 是 ⌘，其他是 Ctrl
+    mod_key = "⌘" if sys.platform == "darwin" else "Ctrl"
+    mod_sep = "" if sys.platform == "darwin" else "+"
 
     return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>新标签页</title>
@@ -208,15 +222,21 @@ section {{ display: flex; flex-direction: column; gap: 10px; min-width: 0; }}
 }}
 .tile {{
   display: flex; flex-direction: column; align-items: center; justify-content: center;
-  gap: 8px; height: 74px; padding: 0 6px; box-sizing: border-box;
+  gap: 8px; height: 84px; padding: 8px 6px; box-sizing: border-box;
   border-radius: 10px; border: 1px solid var(--border);
   background: var(--raised); color: var(--secondary);
   font-size: {max(10, fs - 2)}px; cursor: pointer;
   transition: border-color .14s ease, color .14s ease, background .14s ease;
 }}
 .tile:hover {{ border-color: var(--accent-line); color: var(--text); background: var(--hover); }}
+.tile:focus-visible, .row:focus-visible {{
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}}
 .tile .name {{
-  max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  width: 100%; text-align: center; line-height: 1.35;
+  overflow: hidden; display: -webkit-box;
+  -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  word-break: break-word;
 }}
 .avatar {{
   width: 24px; height: 24px; border-radius: 7px; flex: none;
@@ -254,6 +274,9 @@ kbd {{
   border: 1px solid var(--border); border-radius: 5px;
   padding: 2px 6px; background: var(--raised); color: var(--secondary);
 }}
+@media (prefers-reduced-motion: reduce) {{
+  * {{ transition: none !important; }}
+}}
 </style></head>
 <body>
 <div class="wb">
@@ -278,8 +301,8 @@ kbd {{
   </section>
 
   <div class="hints">
-    <span class="hint-group"><kbd>Ctrl</kbd>+<kbd>L</kbd> 聚焦地址栏</span>
-    <span class="hint-group"><kbd>Ctrl</kbd>+<kbd>T</kbd> 新建标签</span>
+    <span class="hint-group"><kbd>{mod_key}</kbd>{mod_sep}<kbd>L</kbd> 聚焦地址栏</span>
+    <span class="hint-group"><kbd>{mod_key}</kbd>{mod_sep}<kbd>T</kbd> 新建标签</span>
   </div>
 </div>
 <script>
@@ -317,18 +340,25 @@ function avatar(url, title, size) {{
 function makeTile(item) {{
   var el = document.createElement('div');
   el.className = 'tile';
+  el.tabIndex = 0;
+  el.setAttribute('role', 'button');
   el.appendChild(avatar(item.url, item.title));
   var name = document.createElement('span');
   name.className = 'name';
   name.textContent = item.title;
   el.appendChild(name);
   el.addEventListener('click', function () {{ go(item.url); }});
+  el.addEventListener('keydown', function (e) {{
+    if (e.key === 'Enter' || e.key === ' ') {{ e.preventDefault(); go(item.url); }}
+  }});
   return el;
 }}
 
 function makeRow(item) {{
   var el = document.createElement('div');
   el.className = 'row';
+  el.tabIndex = 0;
+  el.setAttribute('role', 'button');
   el.appendChild(avatar(item.url, item.title));
   var title = document.createElement('span');
   title.className = 'title';
@@ -339,6 +369,9 @@ function makeRow(item) {{
   host.textContent = item.host || '';
   el.appendChild(host);
   el.addEventListener('click', function () {{ go(item.url); }});
+  el.addEventListener('keydown', function (e) {{
+    if (e.key === 'Enter' || e.key === ' ') {{ e.preventDefault(); go(item.url); }}
+  }});
   return el;
 }}
 

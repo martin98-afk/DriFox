@@ -3377,7 +3377,9 @@ class LLMSettingsCard(SystemCardFrame):
             }
 
         return {
-            "key": f"mcp:{name}",
+            # 前缀须与 _mcp_values / _write_mcp_value 的 ``mcp_on:`` 对齐，
+            # 否则开关点击的写入会被分发器忽略（点了没反应）
+            "key": f"mcp_on:{name}",
             "name": name,
             "icon": self._mcp_icon_uri(data),
             "desc": desc,

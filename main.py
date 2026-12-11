@@ -188,25 +188,20 @@ _startup_mark_stderr("shell_patches_and_hooks")
 
 
 # ========== 内存诊断开关 ==========
-# 设为 False 可禁用所有 [MEM] 诊断日志和 mem_diag.log 文件
-# 关闭后 Worker 内也不再执行内存快照和自适应 GC 日志
+# 设为 True 可强制开启所有 [MEM] 诊断日志和 mem_diag.log 文件
+# 源码运行也可用环境变量临时开启：DRIFOX_MEM_DIAG=1 python main.py
+# 打包版由 perf_jsonl.env_flag 统一门卫恒关，环境变量撬不开
 MEM_DIAG_ENABLED = False
-
-# 同步给 Worker（Worker 读取 MEM_DIAG 环境变量）
 if MEM_DIAG_ENABLED:
-    os.environ["MEM_DIAG"] = "1"
-else:
-    os.environ.pop("MEM_DIAG", None)  # 不设任何值，Worker 默认启用
+    os.environ["DRIFOX_MEM_DIAG"] = "1"
 
 # ========== tracemalloc 深度追踪 ==========
-# 当 MEM_DIAG_ENABLED=True 且需要定位具体内存分配热点时，设为 True
+# 当内存诊断开启且需要定位具体内存分配热点时，设为 True
 # 会增加运行时开销，仅在排查时开启
-# 可通过命令行 MEM_TRACE=1 python main.py 临时覆盖
+# 也可用命令行临时覆盖：DRIFOX_MEM_TRACE=1 python main.py
 MEM_TRACE_ENABLED = False
 if MEM_TRACE_ENABLED:
-    os.environ["MEM_TRACE"] = "1"
-else:
-    os.environ.pop("MEM_TRACE", None)
+    os.environ["DRIFOX_MEM_TRACE"] = "1"
 
 # 添加项目根目录到 Python 路径
 project_root = os.path.dirname(os.path.abspath(__file__))
@@ -869,23 +864,9 @@ def main():
         tm.remove_boot_placeholder()
         tm._mark_first_window_ready()
         _probe_dump()
-        # [T24] openai 资源预导入推迟到此处（原在 QApp 就绪处）：预热线程的
-        # 串行 import 与主线程 main_widget 级联 import 争 Python import 锁，
-        # 实测拖慢主线程 26%。singleShot(0) 保证不阻塞首帧后的第一次交互；
-        # 预热失败不得阻塞启动。
-        def _preload_openai_resources():
-            try:
-                from app.utils.http_client import preload_openai_resources_async
-
-                preload_openai_resources_async()
-                logger.debug("[Startup] openai resources 子模块预导入已转后台线程（首窗就绪后）")
-            except Exception:
-                logger.exception("[Startup] openai resources 预导入失败（非致命）")
-
-        # 已配置模型的窗口保留首条消息预热。空配置时由首次构造客户端的
-        # worker 通过同一把锁加载 SDK，浏览历史无需常驻端点模型。
-        if Settings.get_instance().llm_saved_providers.value:
-            QTimer.singleShot(0, _preload_openai_resources)
+        # openai SDK 不在启动期预导入：build_openai_client 首次构造客户端时
+        # 在同一把锁下按固定顺序加载 resources（防多线程首导死锁），
+        # 未发起对话前不占常驻内存。
 
         # 首窗就绪后在后台准备插件和技能索引，首次展示直接复用结果。
         # MCP 传输 SDK 由连接线程按需加载，未启用服务器时无需预热。

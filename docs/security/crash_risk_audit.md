@@ -43,7 +43,7 @@ kernel32.HeapCompact(heap, 0)
 
 叠加因素：这段代码跑在 worker 线程，与主线程 / Qt 的并发堆操作同时进行。
 
-**触发条件**：`MEM_DIAG=1` 环境变量 + 流式期间 RSS 增量 > 200MB（默认不开，但排查内存问题时常会开）。
+**触发条件**：`DRIFOX_MEM_DIAG=1` 环境变量 + 流式期间 RSS 增量 > 200MB（默认不开，但排查内存问题时常会开；打包版恒关）。
 
 **已修复**：删除 `_heapmin()` 与 `HeapCompact()`，只保留 `gc.collect()`，并就地写明原因注释。
 回归测试 44 passed。

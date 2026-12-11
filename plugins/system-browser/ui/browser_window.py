@@ -450,6 +450,15 @@ class BrowserWindowCard(QWidget):
         display = f"● {title}" if loading else title
         self._tab_bar.setTabText(idx, display)
         self._tab_bar.setTabToolTip(idx, self._views[idx].get("url", ""))
+        # favicon 槽：内核提供站点 icon 时装到标签上，没有就留空
+        icon = getattr(view, "icon", None)
+        if callable(icon):
+            try:
+                qicon = icon()
+            except Exception:
+                qicon = None
+            if qicon is not None and not qicon.isNull():
+                self._tab_bar.setTabIcon(idx, qicon)
 
     def _sync_url_bar(self, idx: int):
         if 0 <= idx < len(self._views):
@@ -641,14 +650,14 @@ class BrowserWindowCard(QWidget):
             self._btn_external,
         ):
             button.setStyleSheet(button_style)
-        # 头部两条用比页面区更深的底（凹陷层次），
-        # 选中标签用页面色浮起，自然与下方页面连体，不需要画分隔线。
+        # 层次：标签行凹陷（header_bg），工具栏跟页面同色（surface），
+        # 选中标签用 surface 浮起时自然与工具栏连体，不需要画分隔线。
         chrome_bg = c["header_bg"]
         self._tab_row.setStyleSheet(
             f"#browserTabRow {{ background: {chrome_bg}; }}"
         )
         self._toolbar.setStyleSheet(
-            f"#browserToolbar {{ background: {chrome_bg}; }}"
+            f"#browserToolbar {{ background: {c['surface']}; }}"
         )
 
         # 外部打开按钮图标随主题切换（深色主题用浅色线条版本）
@@ -661,7 +670,7 @@ class BrowserWindowCard(QWidget):
             f"QFrame {{ background: {c['surface']}; border: 1px solid {c['border']}; border-radius: 8px; }}"
             f"QLabel {{ color: {c['text']}; {font_css(c['ff'], max(10, c['fs'] - 1))} padding: 4px 8px; }}"
             f"QToolButton {{ border: none; color: {c['text']}; {font_css(c['ff'], max(10, c['fs'] - 1))}"
-            " padding: 4px 10px; border-radius: 6px; text-align: left; }"
+            " padding: 7px 10px; border-radius: 6px; text-align: left; }"
             f"QToolButton:hover {{ background: {c['hover']}; }}"
         )
         self._url_bar.apply_theme(c)
@@ -684,7 +693,7 @@ class BrowserWindowCard(QWidget):
 
     def _build_menu_panel(self, parent) -> QWidget:
         panel = QFrame(parent)
-        panel.setFixedWidth(168)
+        panel.setFixedWidth(200)
         ply = QVBoxLayout(panel)
         ply.setContentsMargins(6, 6, 6, 6)
         ply.setSpacing(2)

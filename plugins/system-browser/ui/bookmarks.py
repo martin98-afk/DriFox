@@ -32,6 +32,23 @@ from .theme import font_css, scrollbar_style, theme_colors
 _ICON_PX = 32
 
 
+def _elide_title(title: str, budget: int = 18) -> str:
+    """按显示宽度估算截断：中文算 2、其余算 1，超预算末尾加省略号。
+
+    QToolButton 默认是中省略（“北京还是…bili”），读不出站点名；
+    这里自己截成尾部省略，全文仍放在 tooltip。
+    """
+    width = 0
+    out = []
+    for ch in title or "":
+        w = 2 if ord(ch) > 0x2E80 else 1
+        if width + w > budget:
+            return "".join(out).rstrip() + "…"
+        width += w
+        out.append(ch)
+    return title or ""
+
+
 def icon_to_base64(icon) -> str:
     """QIcon → base64 PNG（收藏时持久化 favicon）"""
     if icon is None or icon.isNull():
@@ -81,6 +98,7 @@ class BookmarkBar(QWidget):
         self._more_btn.clicked.connect(self._toggle_overflow)
         self._overflow = self._build_overflow(owner)
         self.setFixedHeight(34)
+        self.setAttribute(Qt.WA_StyledBackground, True)
         self.hide()
 
     def _build_overflow(self, parent):
@@ -116,7 +134,11 @@ class BookmarkBar(QWidget):
             " background: transparent; text-align: left; }"
             f"QToolButton:hover {{ background: {c['hover']}; }}"
         )
-        self.setStyleSheet(button)
+        self.setStyleSheet(
+            f"BookmarkBar {{ background: {c['surface']};"
+            f" border-bottom: 1px solid {c['border']}; }}"
+            + button
+        )
         self._overflow.setStyleSheet(
             f"QFrame#bookmarkOverflow {{ background: {c['surface']}; border: 1px solid {c['border']}; border-radius: 8px; }}"
             + button
@@ -134,13 +156,13 @@ class BookmarkBar(QWidget):
     def _make_button(self, item, parent):
         title = item.get("title") or item.get("url") or "收藏"
         btn = QToolButton(parent)
-        btn.setText(title)
+        btn.setText(_elide_title(title))
         icon = icon_from_base64(item.get("icon", ""))
         if not icon.isNull():
             btn.setIcon(icon)
             btn.setIconSize(QSize(16, 16))
         btn.setToolTip(f"{title}\n{item.get('url', '')}")
-        btn.setMaximumWidth(160)
+        btn.setMaximumWidth(200)
         btn.clicked.connect(
             lambda checked=False, url=item.get("url", ""): self._open(url)
         )

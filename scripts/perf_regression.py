@@ -65,8 +65,8 @@ import warnings
 
 warnings.filterwarnings("ignore")
 os.environ["PYTHONIOENCODING"] = "utf-8"
-os.environ.pop("MEM_DIAG", None)
-os.environ.pop("MEM_TRACE", None)
+os.environ.pop("DRIFOX_MEM_DIAG", None)
+os.environ.pop("DRIFOX_MEM_TRACE", None)
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)

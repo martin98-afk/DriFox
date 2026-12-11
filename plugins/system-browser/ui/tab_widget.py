@@ -20,6 +20,10 @@ _ICON_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 def _close_icon(is_dark: bool) -> QIcon:
     return QIcon(os.path.join(_ICON_DIR, "close_dark.svg" if is_dark else "close.svg"))
 
+# 标签宽度区间：等宽分配时 clamp 到此范围
+_TAB_MIN = 108
+_TAB_MAX = 220
+
 # 后台标签冻结阈值：超过此数量的标签，非活跃标签冻结释放内存
 
 
@@ -45,6 +49,20 @@ class ChromeTabBar(QTabBar):
 
         # 拖到空白处新建标签（Chrome 行为）
         self._drag_start_pos = None
+
+    def tabSizeHint(self, index):
+        """等宽标签：按可用宽度均分，clamp 到 [_TAB_MIN, _TAB_MAX]。
+
+        QTabBar 默认按每个标题的 sizeHint 给宽度，长标题标签会明显更宽，
+        整排参差不齐；Chrome 是等宽再随数量压缩。
+        """
+        size = super().tabSizeHint(index)
+        count = max(1, self.count())
+        width = self.width() // count if self.width() else 0
+        if width:
+            width = max(_TAB_MIN, min(_TAB_MAX, width))
+            return QSize(width, size.height())
+        return size
 
     def mouseDoubleClickEvent(self, event):
         """双击空白区域新建标签"""
@@ -126,10 +144,10 @@ def _tab_bar_style(c: dict) -> str:
         background: transparent;
         border: none;
         border-top: 2px solid transparent;
-        padding: 0 10px;
-        min-width: 120px;
+        padding: 0 8px 0 10px;
+        min-width: 108px;
         max-width: 220px;
-        height: 32px;
+        height: 34px;
         font-family: '{c["ff"]}';
         font-size: {max(11, c["fs"] - 1)}px;
         color: {c["secondary"]};

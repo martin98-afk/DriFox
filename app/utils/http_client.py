@@ -97,8 +97,8 @@ def preload_openai_resources() -> None:
     内部加锁保证即使被并发调用也只会执行一次。
 
     ⚠️ 冷导入实测 4-5s（`import openai` 3.5s + `openai.resources` 1.9s），
-    同步调用会实打实阻塞调用方线程。启动期请改用
-    `preload_openai_resources_async()` 放到后台线程，别挡主线程。
+    同步调用会实打实阻塞调用方线程；因此只在首次构造 client 时调用，
+    不在启动期预导入（启动稳态不常驻 openai）。
     """
     global _OPENAI_RESOURCES_LOADED
     if _OPENAI_RESOURCES_LOADED:
@@ -115,27 +115,6 @@ def preload_openai_resources() -> None:
                 # 单个子模块导入失败不影响其它模块（如 realtime 依赖额外包）
                 continue
         _OPENAI_RESOURCES_LOADED = True
-
-
-def preload_openai_resources_async() -> None:
-    """后台线程版预导入（启动期专用：省掉 4s 主线程阻塞）
-
-    单线程顺序导入不会触发死锁——死锁只发生在多线程并发导入不同模块形成
-    循环等待；本线程按固定顺序串行走完，主线程/其他线程此时若也要 import
-    openai 会在 import 锁上等待而非互相持有。副作用是导入窗口内（约 4s）
-    首次 LLM 调用会稍慢，仍远好于主线程整段冻结。
-    """
-    global _OPENAI_RESOURCES_LOADED
-    if _OPENAI_RESOURCES_LOADED:
-        return
-
-    def _worker():
-        try:
-            preload_openai_resources()
-        except Exception:
-            pass
-
-    threading.Thread(target=_worker, daemon=True, name="openai-resources-preload").start()
 
 
 class _StripAuthTransport(httpx.HTTPTransport):

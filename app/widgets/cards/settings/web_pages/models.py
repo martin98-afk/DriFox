@@ -181,6 +181,31 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     white-space: nowrap;
 }
 .model-row[data-enabled="false"] .model-price { color: var(--text-muted); }
+@media (max-width: 620px) {
+    .model-head .model-prices, .model-head-tail { display: none; }
+    .model-row { align-items: flex-start; flex-wrap: wrap; }
+    .model-row > .switch { margin-top: 4px; }
+    .model-row .model-text { flex: 1 1 calc(100% - 30px); }
+    .model-line:first-child { flex-wrap: wrap; }
+    .model-line:first-child .model-name { flex: 1 1 100%; }
+    .model-row .model-prices {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        width: 100%;
+        gap: 4px;
+        margin-top: 3px;
+    }
+    .model-row .model-price {
+        width: auto;
+        text-align: left;
+        font-size: .72em;
+        white-space: normal;
+    }
+    .model-row .model-price::before {
+        content: attr(data-label) ' ';
+        color: var(--text-muted);
+    }
+}
 .model-head .model-price { color: var(--text-muted); }
 .model-caps {
     flex: 0 0 auto;
@@ -530,8 +555,13 @@ function makeModels(row) {
             name.title = item.name;
             line1.appendChild(name);
             const prices = el('div', 'model-prices');
+            const priceLabels = {
+                input: '输入', output: '输出', cache_read: '缓存读', cache_write: '缓存写',
+            };
             for (const key of ['input', 'output', 'cache_read', 'cache_write']) {
-                prices.appendChild(el('span', 'model-price', (item.prices && item.prices[key]) || '-'));
+                const price = el('span', 'model-price', (item.prices && item.prices[key]) || '-');
+                price.dataset.label = priceLabels[key];
+                prices.appendChild(price);
             }
             line1.appendChild(prices);
             text.appendChild(line1);

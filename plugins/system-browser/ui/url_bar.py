@@ -113,7 +113,7 @@ class UrlBar(QWidget):
         self._edit = _UrlLineEdit(self)
         self._edit.setPlaceholderText("搜索或输入网址")
         self._edit.textChanged.connect(self._sync_placeholder)
-        self._edit.setClearButtonEnabled(True)
+        self._edit.setClearButtonEnabled(False)
         self._edit.returnPressed.connect(self._on_return_pressed)
         self._edit.setMinimumHeight(32)
         self._edit.setStyleSheet(self._edit_style(self._c))
@@ -128,6 +128,19 @@ class UrlBar(QWidget):
             lambda _checked=False: self.bookmark_toggled.emit()
         )
         self._bookmark_action.setVisible(False)
+
+        # 清除按钮：不用原生实心圆图标（深色下是很重的一团），
+        # 换成与标签关闭按钮同一套细线 close 图标。
+        self._clear_action = self._edit.addAction(
+            QIcon(os.path.join(_ICON_DIR, "close.svg")),
+            QLineEdit.TrailingPosition,
+        )
+        self._clear_action.setToolTip("清除")
+        self._clear_action.triggered.connect(lambda _checked=False: self._edit.clear())
+        self._clear_action.setVisible(False)
+        self._edit.textChanged.connect(
+            lambda text: self._clear_action.setVisible(bool(text))
+        )
 
         layout.addWidget(self._edit, 1)
 
@@ -182,6 +195,9 @@ class UrlBar(QWidget):
         self._progress_bar.setStyleSheet(self._progress_style(c))
         self._bookmark_action.setIcon(
             QIcon(_bookmark_icon_path(self._bookmark_saved, c["is_dark"]))
+        )
+        self._clear_action.setIcon(
+            QIcon(os.path.join(_ICON_DIR, "close_dark.svg" if c["is_dark"] else "close.svg"))
         )
         completer = self._edit.completer()
         if completer is not None:
@@ -243,6 +259,10 @@ class UrlBar(QWidget):
         if self._edit.text() != url:
             self._edit.setPlaceholderText("")
             self._edit.setText(url)
+        # setText 后光标在末尾，长 URL 会只剩 query 尾巴可见；
+        # 未聚焦时把光标归位，优先显示域名。
+        if not self._edit.hasFocus():
+            self._edit.setCursorPosition(0)
 
     def url_text(self) -> str:
         return self._edit.text()
@@ -275,7 +295,11 @@ class UrlBar(QWidget):
         completer = QCompleter(entries, self._edit)
         completer.setCaseSensitivity(Qt.CaseInsensitive)
         completer.setFilterMode(Qt.MatchContains)
-        completer.popup().setStyleSheet(self._completer_style(self._c))
+        popup = completer.popup()
+        # 弹窗默认按内容 sizeHint 收缩，长条目会被裁成只剩 URL 尾巴；
+        # 至少跟地址栏同宽，标题与域名都能读全。
+        popup.setMinimumWidth(max(320, self._edit.width()))
+        popup.setStyleSheet(self._completer_style(self._c))
         self._edit.setCompleter(completer)
 
 

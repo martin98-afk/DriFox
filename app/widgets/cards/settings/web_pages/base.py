@@ -91,6 +91,12 @@ body {
         transform .18s cubic-bezier(.33, 1, .68, 1);
 }
 .row + .row { margin-top: 8px; }
+.row.row-compact {
+    min-height: 44px;
+    padding-top: 7px;
+    padding-bottom: 7px;
+    border-radius: 8px;
+}
 .row:hover {
     background: var(--hover);
     border-color: var(--border-strong);
@@ -1569,7 +1575,8 @@ function makeRow(row) {
         return wrap;
     }
 
-    const wrap = el('div', 'row');
+    const compact = row.type === 'switch' && !row.desc;
+    const wrap = el('div', compact ? 'row row-compact' : 'row');
     if (row.key) wrap.dataset.row = row.key;
     const text = el('div', 'row-text');
     text.appendChild(title);

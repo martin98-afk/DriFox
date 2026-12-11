@@ -79,7 +79,7 @@ class TestDetectKind:
         p.write_text("x", encoding="utf-8")
         assert detect_kind(str(p)) == "text"
 
-    @pytest.mark.parametrize("name", ["a.exe", "b.pdf", "c.mp4", "d.bin"])
+    @pytest.mark.parametrize("name", ["a.exe", "b.pdf", "d.bin"])
     def test_unsupported(self, tmp_path, name):
         p = tmp_path / name
         p.write_bytes(b"x")
