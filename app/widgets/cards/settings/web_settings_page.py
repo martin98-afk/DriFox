@@ -313,6 +313,7 @@ class SettingsWebPage(QWidget):
         self._committed_height = 0
         self._content_height = 0
         self._deferred_height = None
+        self._deferred_normal = False
         self._inner_scroll = False
         self._applying_height = False
         self._hooked_viewport = None
@@ -377,6 +378,7 @@ class SettingsWebPage(QWidget):
         self._committed_height = 0
         self._content_height = 0
         self._deferred_height = None
+        self._deferred_normal = False
         # 记住滚动位置：外层滚动条现取；内滚 scrollTop 由 JS scroll 事件持续上报
         area = self._outer_area()
         if area is not None:
@@ -637,6 +639,9 @@ class SettingsWebPage(QWidget):
         16384px 的物理纹理上限会直接把宿主 panic 成错误页。
         """
         content = max(0, int(height))
+        if content >= 80:
+            # 收到正常高度：排队中的小高度已过期（即使它恰好等于旧值被去重）
+            self._deferred_normal = True
         if (
             self._placeholder_height
             and content < self._placeholder_height
@@ -654,6 +659,7 @@ class SettingsWebPage(QWidget):
             # 空文档/半渲染高度：先不落地，给完整内容一个覆盖它的机会。
             # JS 侧去重会让同一个高度不再上报，直接应用就把页面永久压扁了。
             self._deferred_height = content
+            self._deferred_normal = False
             QTimer.singleShot(300, self._flush_deferred_height)
             return
         # 更新的权威高度到达：作废还在排队的延迟小高度
@@ -664,7 +670,7 @@ class SettingsWebPage(QWidget):
     def _flush_deferred_height(self) -> None:
         """resume 占位窗口结束后补应用被推迟的更小高度（只修占位，不压新内容）"""
         content, self._deferred_height = self._deferred_height, None
-        if content is None:
+        if content is None or self._deferred_normal:
             return
         if self._content_height <= content:
             return

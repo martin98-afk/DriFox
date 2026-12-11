@@ -22,7 +22,7 @@ from typing import Any, Dict, Tuple
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor
-from PyQt5.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QHBoxLayout, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 from qfluentwidgets import BodyLabel, ComboBox, LineEdit, MaskDialogBase, PrimaryPushButton, PushButton
 
 from app.utils.design_tokens import Colors, font_size_css
@@ -30,6 +30,9 @@ from app.utils.utils import get_font_family_css
 
 # 三态字段选项：(显示文案, 落盘值)；None = 不声明
 _TRI_STATE = (("自动", None), ("是", True), ("否", False))
+# 思考参数字段选项（与 MODEL_CAPABILITIES.thinking_param 取值一致）
+# 思考档位的标准顺序（自定义值排在后面）；用于标签自动排序
+_EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 # 思考参数字段选项（与 MODEL_CAPABILITIES.thinking_param 取值一致）
 _THINKING_PARAM = (
     ("自动", None),
@@ -89,7 +92,7 @@ class ModelCapabilityEditDialog(MaskDialogBase):
             declared = dialog.declared   # 只含已声明键；空 dict = 全部自动
     """
 
-    DEFAULT_WIDTH = 640
+    DEFAULT_WIDTH = 560
     MIN_HEIGHT = 320
 
     def __init__(self, model_name: str, provider_name: str = "", parent=None):
@@ -208,7 +211,7 @@ class ModelCapabilityEditDialog(MaskDialogBase):
         layout.addWidget(title)
 
         hint = BodyLabel(self.widget)
-        hint.setText(f"供应商: {self.provider_name or '未指定'} · 留空 = 跟随自动识别，右侧显示当前自动值与来源")
+        hint.setText(f"供应商: {self.provider_name or '未指定'} · 留空 = 跟随自动识别，括号内为当前自动值")
         hint.setWordWrap(True)
         hint.setStyleSheet(
             f"color: {Colors.TEXT_MUTED}; background: transparent; {get_font_family_css()} {font_size_css(11)};"
@@ -218,12 +221,12 @@ class ModelCapabilityEditDialog(MaskDialogBase):
 
         declared = self._load_declared()
 
-        self._add_section_title(layout, "接口")
         # 接口入口：模型级协议路由（自动 / Responses API / 已注册协议插件）。
         # 与六键同表落盘，chat_worker._resolve_use_responses 单点消费。
         _saved_protocol = self._load_protocol_entry()
+        sec = layout
         self.protocol_combo = self._add_choice_row(
-            layout,
+            sec,
             "接口入口",
             "protocol_entry",
             self._protocol_options(),
@@ -237,26 +240,28 @@ class ModelCapabilityEditDialog(MaskDialogBase):
             self.protocol_combo.setCurrentIndex(self.protocol_combo.count() - 1)
         layout.addSpacing(2)
 
-        self._add_section_title(layout, "容量")
+        layout.addSpacing(6)
+        sec = layout
         # 上下文长度 / 最大输出：整数输入，空 = 自动
         self.context_edit = self._add_int_row(
-            layout,
+            sec,
             "上下文长度",
             "context",
             declared.get(_DECL_KEYS["context"]),
             _fmt_limit(self._auto.get("context_limit")),
         )
         self.max_output_edit = self._add_int_row(
-            layout,
+            sec,
             "最大输出",
             "max_output_tokens",
             declared.get(_DECL_KEYS["max_output"]),
             _fmt_limit(self._auto.get("max_output_tokens")),
         )
         # 支持多模态 / 支持思考：三态
-        self._add_section_title(layout, "能力")
+        layout.addSpacing(6)
+        sec = layout
         self.vision_combo = self._add_choice_row(
-            layout,
+            sec,
             "支持多模态",
             "supports_vision",
             _TRI_STATE,
@@ -264,7 +269,7 @@ class ModelCapabilityEditDialog(MaskDialogBase):
             _fmt_bool(self._auto.get("supports_vision")),
         )
         self.thinking_combo = self._add_choice_row(
-            layout,
+            sec,
             "支持思考",
             "supports_thinking",
             _TRI_STATE,
@@ -272,21 +277,19 @@ class ModelCapabilityEditDialog(MaskDialogBase):
             _fmt_bool(self._auto.get("supports_thinking")),
         )
         # 思考参数字段：决定请求体带哪个字段
-        self._add_section_title(layout, "思考")
+        layout.addSpacing(6)
+        sec = layout
         self.param_combo = self._add_choice_row(
-            layout,
+            sec,
             "思考参数字段",
             "thinking_param",
             _THINKING_PARAM,
             declared.get(_DECL_KEYS["thinking_param"]),
             str(self._auto.get("thinking_param") or "未知"),
         )
-        # 思考强度等级：逗号分隔文本
-        self.effort_edit = self._add_text_row(
-            layout,
-            "思考强度等级",
-            "reasoning_effort_values",
-            declared.get(_DECL_KEYS["effort"]),
+        # 思考强度等级：逗号分隔文本，可一键填入自动值
+        self.effort_edit = self._add_effort_row(
+            sec,
             _fmt_effort(self._auto.get("reasoning_effort_values")),
         )
 
@@ -368,16 +371,6 @@ class ModelCapabilityEditDialog(MaskDialogBase):
         self.widget.adjustSize()
         self._center_widget()
 
-    def _add_section_title(self, layout, text: str) -> None:
-        """分组标题：把接口/容量/能力/思考分开，扫读有层次"""
-        label = BodyLabel(self.widget)
-        label.setText(text)
-        label.setStyleSheet(
-            f"color: {Colors.TEXT_PRIMARY}; background: transparent; margin-top: 6px; "
-            f"{get_font_family_css()} {font_size_css(12)}; font-weight: 600;"
-        )
-        layout.addWidget(label)
-
     def _add_int_row(self, layout, label: str, field: str, current, auto_text: str):
         """整数输入行（上下文长度 / 最大输出）；返回输入框"""
         return self._add_row(layout, label, field, LineEdit(self.widget), current, auto_text)
@@ -385,6 +378,62 @@ class ModelCapabilityEditDialog(MaskDialogBase):
     def _add_text_row(self, layout, label: str, field: str, current, auto_text: str):
         """自由文本输入行（思考强度等级）；返回输入框"""
         return self._add_row(layout, label, field, LineEdit(self.widget), current, auto_text, is_text=True)
+
+    def _add_effort_row(self, layout, auto_text: str):
+        """思考强度：逗号分隔文本 + 一键填入自动值（不许手敲也不强推 chip）"""
+        row = QWidget(self.widget)
+        lay = QHBoxLayout(row)
+        lay.setContentsMargins(0, 4, 0, 4)
+        lay.setSpacing(10)
+
+        name = BodyLabel(row)
+        name.setText("思考强度等级")
+        name.setFixedWidth(128)
+        name.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        name.setStyleSheet(
+            f"color: {Colors.TEXT_SECONDARY}; background: transparent; "
+            f"{get_font_family_css()} {font_size_css(12)};"
+        )
+        lay.addWidget(name)
+
+        edit = LineEdit(row)
+        edit.setPlaceholderText(f"自动（当前 {auto_text}）")
+        edit.setToolTip(f"当前自动值：{auto_text}；留空 = 自动")
+        edit.setFixedHeight(30)
+        edit.setStyleSheet(f"""
+            LineEdit {{
+                background-color: {Colors.INPUT_BG_START};
+                border: 1px solid {Colors.INPUT_BORDER};
+                color: {Colors.INPUT_TEXT};
+                padding: 4px 10px;
+                border-radius: 6px;
+                {get_font_family_css()} {font_size_css(12)}
+            }}
+            LineEdit:focus {{ border-color: {Colors.INFO}; }}
+        """)
+        lay.addWidget(edit, 1)
+
+        fill = PushButton("填入自动", row)
+        fill.setFixedHeight(30)
+        fill.setCursor(Qt.PointingHandCursor)
+        fill.setEnabled(bool(auto_text) and auto_text != "未知")
+        fill.setStyleSheet(f"""
+            PushButton {{
+                background-color: transparent;
+                color: {Colors.TEXT_SECONDARY};
+                border: 1px solid {Colors.BORDER};
+                border-radius: 6px;
+                padding: 2px 10px;
+                {font_size_css(11)}
+            }}
+            PushButton:hover {{ background-color: {Colors.HOVER_BG}; color: {Colors.TEXT_PRIMARY}; }}
+            PushButton:disabled {{ color: {Colors.TEXT_MUTED}; }}
+        """)
+        fill.clicked.connect(lambda: edit.setText(str(auto_text).replace("/", ", ")))
+        lay.addWidget(fill)
+
+        layout.addWidget(row)
+        return edit
 
     def _add_choice_row(self, layout, label: str, field: str, options: Tuple, current, auto_text: str):
         """下拉选项行；返回下拉框"""
@@ -403,22 +452,25 @@ class ModelCapabilityEditDialog(MaskDialogBase):
     def _add_row(
         self, layout, label: str, field: str, control: QWidget, current, auto_text: str, is_text: bool = False
     ):
-        """一行：标签 + 控件 + 自动值提示"""
+        """一行：右对齐标签 + 控件 + 来源提示"""
         row = QWidget(self.widget)
         lay = QHBoxLayout(row)
-        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setContentsMargins(0, 4, 0, 4)
         lay.setSpacing(10)
 
         name = BodyLabel(row)
         name.setText(label)
-        name.setMinimumWidth(96)
+        name.setFixedWidth(128)
+        name.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         name.setStyleSheet(
-            f"color: {Colors.TEXT_SECONDARY}; background: transparent; {get_font_family_css()} {font_size_css(12)};"
+            f"color: {Colors.TEXT_SECONDARY}; background: transparent; border: none; "
+            f"{get_font_family_css()} {font_size_css(12)};"
         )
         lay.addWidget(name)
 
         if isinstance(control, LineEdit):
-            control.setPlaceholderText(f"自动（当前 {auto_text}）；留空跟随自动")
+            # 顶部说明已讲「留空 = 自动」，这里只给当前自动值
+            control.setPlaceholderText(f"自动（当前 {auto_text}）")
             control.setFixedHeight(32)
             control.setStyleSheet(f"""
                 LineEdit {{
@@ -434,20 +486,9 @@ class ModelCapabilityEditDialog(MaskDialogBase):
             if current is not None:
                 text = _fmt_effort(current) if is_text else str(current)
                 control.setText(text)
-        # 值很短也占满整行会拉远标签：限宽，长值靠 tooltip 看全
-        control.setMaximumWidth(360)
+        control.setMaximumWidth(320)
         lay.addWidget(control, 1)
 
-        src = BodyLabel(row)
-        src.setStyleSheet(
-            f"color: {Colors.TEXT_MUTED}; background: transparent; {get_font_family_css()} {font_size_css(10)};"
-        )
-        full = self._source_text(field)
-        src.setToolTip(full)
-        # 固定窄列曾把「自动: 模型能力��」全部截成「自动: 模型能...」；
-        # 省略号 + tooltip 至少能看全，也不再挤压控件
-        src.setText(src.fontMetrics().elidedText(full, Qt.ElideRight, 150))
-        lay.addWidget(src)
         layout.addWidget(row)
         return control
 
@@ -506,19 +547,13 @@ class ModelCapabilityEditDialog(MaskDialogBase):
 
         effort_text = self.effort_edit.text().strip()
         if effort_text:
-            # 分隔符集与 _parse_declared_value 一致：回显用 / 连接（_fmt_effort），
-            # 用户原样保存必须能拆回多档，否则塌成单元素 ["low/ultra/max"]
             levels = [
-                p.strip()
-                for p in effort_text.replace("，", ",").replace("、", ",").replace("；", ";").replace(";", ",").replace(
-                    "/", ","
-                ).split(",")
+                part.strip()
+                for part in effort_text.replace("，", ",").replace("/", ",").split(",")
+                if part.strip()
             ]
-            levels = [p for p in levels if p]
-            if not levels:
-                self._show_error("思考强度等级请用逗号分隔，如 low,medium,high")
-                return
-            declared[_DECL_KEYS["effort"]] = levels
+            if levels:
+                declared[_DECL_KEYS["effort"]] = levels
 
         self.declared = declared
         # 接口入口与六键分开返回：语义不同（路由 vs 能力），调用方分别落盘
@@ -537,9 +572,3 @@ class ModelCapabilityEditDialog(MaskDialogBase):
         self.effort_edit.clear()
         self._show_error("")
 
-    def keyPressEvent(self, event):
-        """Enter 保存、Esc 取消（弹窗内不留键盘死角）"""
-        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
-            self._on_save()
-            return
-        super().keyPressEvent(event)

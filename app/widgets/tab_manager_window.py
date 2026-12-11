@@ -2243,7 +2243,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._sync_window_controls_geometry()
         # 只给右上窗口按钮下方的窗格留空，悬停预览沿用自己的定位。
         self._sync_chat_top_margin()
-        self._workbench_frame.layout().setContentsMargins(0, 0 if _IS_MAC or hidden else self.titleBar.height(), 0, 0)
+        # 左右/底部保留 NORMAL_INSET：不透明页（浏览器等）直角铺满会盖住外框
+        # 圆角与描边，这里若归零，前面 _wb_frame_layout 设的间隙会被抹掉。
+        inset = _WorkbenchFrame.NORMAL_INSET
+        self._workbench_frame.layout().setContentsMargins(
+            inset, 0 if _IS_MAC or hidden else self.titleBar.height(), inset, inset
+        )
         st = cf.style()
         st.unpolish(cf)
         st.polish(cf)
