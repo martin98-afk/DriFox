@@ -148,6 +148,82 @@ class JankMonitor:
         return out
 
 
+# ── 布局链插桩（仅 --instrument-layout）──
+def _install_layout_probes(stack_for: str = "") -> dict:
+    """包装布局相关 Python 回调，统计次数 / 累计 / 最大耗时。
+
+    Qt 的布局全量重排发生在 C++ 层（cProfile 抓不到），所以按「容器
+    setGeometry / 卡片 resizeEvent / 高度上报 / 全局 eventFilter」分层计时：
+    回答「一次 70ms 重排花在多少次回调、平均每次多少」。计时有嵌套（外层
+    包含内层），看的是分布而非求和。
+
+    stack_for: 指定标签时额外采样其 Python 调用栈指纹（前 800 次），
+        用于回答「同一渲染后为何会连锁多次重排」。
+    """
+    from app.widgets.markdown_block_viewer import MarkdownBlockViewer
+    from app.widgets.message_card import MessageCard
+    from app.widgets.modules.chat_area_module import ChatMessageLayout
+    from app.widgets.splitter_corners import SplitterCornerController
+
+    stats: dict[str, dict] = {}
+    stacks: dict[str, int] = {}
+
+    def wrap(cls, name: str) -> None:
+        orig = getattr(cls, name)
+        label = f"{cls.__name__}.{name}"
+
+        def inner(*args, **kwargs):
+            if label == stack_for:
+                frame = sys._getframe(1)
+                chain = []
+                while frame is not None and len(chain) < 7:
+                    chain.append(f"{Path(frame.f_code.co_filename).name}:{frame.f_lineno}")
+                    frame = frame.f_back
+                key = " <- ".join(chain)
+                stacks[key] = stacks.get(key, 0) + 1
+            t0 = time.perf_counter()
+            try:
+                return orig(*args, **kwargs)
+            finally:
+                dt = (time.perf_counter() - t0) * 1000.0
+                slot = stats.setdefault(label, {"count": 0, "total_ms": 0.0, "max_ms": 0.0})
+                slot["count"] += 1
+                slot["total_ms"] += dt
+                slot["max_ms"] = max(slot["max_ms"], dt)
+
+        setattr(cls, name, inner)
+
+    wrap(ChatMessageLayout, "setGeometry")
+    wrap(MessageCard, "resizeEvent")
+    wrap(MessageCard, "_on_qt_viewer_height")
+    wrap(MessageCard, "append_text")
+    wrap(MarkdownBlockViewer, "resizeEvent")
+    wrap(MarkdownBlockViewer, "_reconcile")
+    wrap(MarkdownBlockViewer, "_perform_update")
+    wrap(SplitterCornerController, "eventFilter")
+    stats["__stacks__"] = stacks  # dict 引用：report 时再排序（构造时还为空）
+    return stats
+
+
+def _report_layout_probes(stats: dict) -> list[dict]:
+    if not stats:
+        return []
+    print("\n=== layout probes（累计 ms / 次数 / 平均 / 最大）===", flush=True)
+    rows = []
+    stack_info = stats.pop("__stacks__", None)
+    for label, s in sorted(stats.items(), key=lambda kv: kv[1]["total_ms"], reverse=True):
+        avg = s["total_ms"] / s["count"] if s["count"] else 0.0
+        row = {"label": label, "total_ms": round(s["total_ms"], 1), "count": s["count"],
+               "avg_ms": round(avg, 2), "max_ms": round(s["max_ms"], 1)}
+        rows.append(row)
+        print(f"  {label}: {row['total_ms']} / {row['count']} = {row['avg_ms']} avg, max {row['max_ms']}", flush=True)
+    if stack_info and stack_info:
+        print("\n=== stack fingerprints（top 8）===", flush=True)
+        for chain, cnt in sorted(stack_info.items(), key=lambda kv: kv[1], reverse=True)[:8]:
+            print(f"  x{cnt}: {chain}", flush=True)
+    return rows
+
+
 def _mem_private_mb() -> float:
     try:
         import psutil
@@ -345,9 +421,10 @@ def scene_stream(ctx: dict) -> dict:
     chunk = 40
     t0 = time.perf_counter()
     for off in range(0, len(payload), chunk):
-        card.append_text(payload[off : off + chunk])
+        if not ctx.get("no_append"):
+            card.append_text(payload[off : off + chunk])
         loop = QEventLoop()
-        QTimer.singleShot(8, loop.quit)
+        QTimer.singleShot(ctx.get("chunk_interval_ms", 8), loop.quit)
         loop.exec_()
     feed_ms = round((time.perf_counter() - t0) * 1000, 1)
     t_finish = time.perf_counter()
@@ -380,8 +457,13 @@ def main() -> int:
     ap.add_argument("--scenes", default="first_paint,switch,scroll,stream")
     ap.add_argument("--rounds", type=int, default=2, help="切换场景轮数（其他场景 1 轮）")
     ap.add_argument("--stream-chars", type=int, default=96000, help="流式场景总字符数")
+    ap.add_argument("--chunk-interval-ms", type=int, default=8, help="流式每批间隔（真实模型 20~60ms）")
     ap.add_argument("--live", action="store_true", help="真窗口模式（默认 offscreen，无桌面环境可跑）")
     ap.add_argument("--repeat", type=int, default=1, help="每个场景重复次数（区分首次/稳态成本）")
+    ap.add_argument("--instrument-layout", action="store_true", help="插桩布局链（容器 setGeometry / 卡片 resizeEvent / 高度上报）")
+    ap.add_argument("--stream-no-append", action="store_true", help="流式场景不投递文本（测布局基线噪声，仅诊断用）")
+    ap.add_argument("--no-height-report", action="store_true", help="重掉卡片高度上报（定位布局自激源，仅诊断用）")
+    ap.add_argument("--stack-for", default="", help="采样该插桩标签的调用栈指纹（如 ChatMessageLayout.setGeometry）")
     ap.add_argument("--tag", default="")
     args = ap.parse_args()
 
@@ -471,6 +553,15 @@ def main() -> int:
 
     monitor = JankMonitor()
     monitor.start()
+    layout_stats = _install_layout_probes(args.stack_for) if args.instrument_layout else {}
+    if args.no_height_report:
+        from app.widgets.message_card import MessageCard as _MC
+
+        def _skip_height(self, h):
+            self._unpin_layout_height()
+            self._last_height_delta = 0
+
+        _MC._on_qt_viewer_height = _skip_height
 
     # 数据种子：长会话（24 轮 × 6k 字符）/ 中会话 / 短会话
     session_ids = [
@@ -485,6 +576,8 @@ def main() -> int:
         "session_ids": session_ids,
         "rounds": args.rounds,
         "stream_chars": args.stream_chars,
+        "chunk_interval_ms": args.chunk_interval_ms,
+        "no_append": args.stream_no_append,
     }
     report: dict = {
         "metric": "scene_fluency",
@@ -534,6 +627,8 @@ def main() -> int:
             traceback.print_exc()
 
     set_result_tag(args.tag or None)
+    if args.instrument_layout:
+        report["layout_probes"] = _report_layout_probes(layout_stats)
     path = save_result("scene_fluency", report)
     print(f"\n结果已写入 {path}", flush=True)
     return 0
