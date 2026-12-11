@@ -4,8 +4,8 @@
 源 main_widget.py L2878-L3013（setup_ui 段，搬运时基线）。
 属性契约（host.setattr，全量搬运原 self.* 赋值）：
 - _project_branch_container  QFrame（项目+分支组合容器）
-- _project_avatar           TransparentToolButton（项目文件夹 icon，点击切项目）
-- _project_label            _ElidedLabel（项目名，可见，右端省略）
+- _project_avatar           _ProjectChip（文件夹 icon + 项目名，点击切项目）
+- _project_label            _ProjectChip（与 _project_avatar 同一枚，兼容旧属性名）
 - _branch_widget            插件 BranchChip（slot="branch" 装配；worktree-manager 缺失时为 None）
 - title_edit                TitleEditWidget（行内标题编辑；显示态即会话下拉按钮）
 - balance_display           BalanceDisplay（余额/用量，稍后入底部工具栏）
@@ -30,13 +30,78 @@ import sys
 
 from PyQt5.QtCore import QEvent, QPoint, QSize, QTimer, Qt
 from PyQt5.QtGui import QColor, QPainter
-from PyQt5.QtWidgets import QApplication, QMenu, QSizePolicy, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QApplication, QFrame, QHBoxLayout, QMenu, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from app.plugins.contracts.ui_module import UIModule
 from app.utils.app_icon import AppIcon
 from app.utils.design_tokens import Colors, font_size_css, opaque_surface_color
 from app.utils.scroll_tuning import scroll_wheel_to
 from app.utils.utils import get_font_family_css, get_icon, get_unified_font
+
+
+class _ProjectChip(QPushButton):
+    """标题栏项目胶囊：与空会话托盘 ProjectTray.handle 完全同款渲染。
+
+    复用同一套 ``QPushButton#projectTrayHandle`` 外观：folder 15px 图标 +
+    12px 主色文字 + padding 3px 8px + hover HOVER_BG 圆角 9px。分支胶囊
+    （BranchChip）本就由托盘与标题栏共用，所以托盘、标题栏两处的项目/分支
+    观感一致。
+
+    点击 = 展开/收起项目选择面板。
+    """
+
+    _MAX_TEXT_W = 220
+
+    def __init__(self, project: str, parent=None):
+        super().__init__(parent)
+        self.setObjectName("projectTrayHandle")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setIconSize(QSize(15, 15))
+        self.setIcon(get_icon("folder"))
+        self._project = ""
+        self._apply_style()
+        self.setText(project)
+
+    def setText(self, project: str) -> None:
+        self._project = project or ""
+        self._sync_text()
+
+    def setStyleSheet(self, sheet: str) -> None:
+        """宿主旧刷新链会给 _project_label 塞一份项目名 QSS（13px 主色）。
+
+        那套样式会毁掉与托盘一致的按钮外观，这里只把它当主题刷新信号。
+        """
+        if "QLabel {" in sheet:
+            self._apply_style()
+            return
+        super().setStyleSheet(sheet)
+
+    def _sync_text(self) -> None:
+        self.ensurePolished()
+        fm = self.fontMetrics()
+        elided = fm.elidedText(self._project, Qt.ElideRight, self._MAX_TEXT_W)
+        super().setText(elided.replace("&", "&&"))
+        self.adjustSize()
+
+    def _apply_style(self) -> None:
+        Colors.refresh()
+        sheet = f"""
+            QPushButton#projectTrayHandle {{
+                {get_font_family_css()} {font_size_css(12)}
+                color: {Colors.TEXT_PRIMARY};
+                background: transparent;
+                border: 1px solid transparent;
+                border-radius: 9px;
+                padding: 3px 8px;
+            }}
+            QPushButton#projectTrayHandle:hover, QPushButton#projectTrayHandle:pressed {{
+                background: {Colors.HOVER_BG};
+            }}
+        """
+        if getattr(self, "_last_sheet", None) != sheet:
+            self._last_sheet = sheet
+            QPushButton.setStyleSheet(self, sheet)
+        self._sync_text()
 
 
 class SessionBar(QWidget):
@@ -386,11 +451,7 @@ class TitleBarModule(UIModule):
     def build(self, host) -> None:
         from PyQt5.QtCore import Qt
         from PyQt5.QtWidgets import QFrame, QHBoxLayout
-        from qfluentwidgets import (
-            TransparentToolButton,
-        )
         from app.utils.utils import get_font_family_css
-        from app.widgets.elided_label import _ElidedLabel
         from app.widgets.ui_helpers import TitleEditWidget, font_size_css
         from app.widgets.balance_display import BalanceDisplay
         from app.widgets.coding_plan_ring import CodingPlanRing
@@ -398,7 +459,6 @@ class TitleBarModule(UIModule):
 
         # host 弱耦合回调/属性（主程序路径解析为真实方法，测试 stub 缺失则兜底）
         _current_project = getattr(host, "_current_project", "")
-        on_project_label_clicked = getattr(host, "_on_project_label_clicked", None)
         on_project_toggle = getattr(host, "_toggle_project_selector_panel", None)
         refresh_branch_widget_style = getattr(host, "_refresh_branch_widget_style", lambda: None)
         refresh_project_branch_style = getattr(host, "_refresh_project_branch_style", lambda: None)
@@ -435,24 +495,17 @@ class TitleBarModule(UIModule):
         pb_layout.setContentsMargins(4, 0, 8, 0)  # 左侧贴近标题编辑区，间距由 spacing 提供
         pb_layout.setSpacing(8)  # avatar ↔ 分支的连接：纯留白
 
-        # 项目文件夹 icon（Codex 式线稿图标；项目身份色留给列表/标签页，标题栏走中性色）
-        host._project_avatar = TransparentToolButton(get_icon("folder"), host)
-        host._project_avatar.setFixedSize(24, 24)
-        host._project_avatar.setIconSize(QSize(16, 16))
-        host._project_avatar.setCursor(Qt.PointingHandCursor)
+        # 项目胶囊（文件夹 icon + 项目名）：与空会话托盘 ProjectTray.handle
+        # 完全同款（QPushButton#projectTrayHandle：15px folder + 12px 文字 +
+        # hover HOVER_BG 圆角 9px），点击切项目。
+        host._project_avatar = _ProjectChip(_current_project, host)
         host._project_avatar.setToolTip("点击切换项目")  # tooltip 在 _update_branch() 中动态更新（含项目名/路径/分支）
         if on_project_toggle is not None:
             host._project_avatar.clicked.connect(on_project_toggle)
+        # 兼容旧属性契约：_project_label 与 _project_avatar 是同一枚按钮
+        # （外部只用到 setText / setStyleSheet / mapTo）
+        host._project_label = host._project_avatar
         pb_layout.addWidget(host._project_avatar)
-
-        # 项目名（可见；过长右端省略，不把分支 chip 挤出行外）
-        host._project_label = _ElidedLabel(_current_project, host, elide_mode=Qt.ElideRight)
-        host._project_label.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
-        host._project_label.setMaximumWidth(220)
-        host._project_label.setCursor(Qt.PointingHandCursor)
-        if on_project_label_clicked is not None:
-            host._project_label.mousePressEvent = on_project_label_clicked
-        pb_layout.addWidget(host._project_label)
 
         # Git 分支 chip：插件 slot 装配（worktree-manager 缺失时 slot 空置，无分支标签）
         # 分支点击 = 打开工作树页，avatar 点击 = 切项目，语义各自独立。
