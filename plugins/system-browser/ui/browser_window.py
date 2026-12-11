@@ -584,8 +584,8 @@ class BrowserWindowCard(QWidget):
         try:
             from app.plugins.sdk import caps_for
 
-            read = caps_for("input.read", plugin="browser", surface="ui")
-            write = caps_for("input.write", plugin="browser", surface="ui")
+            read = caps_for("input.read", plugin="system-browser", surface="ui")
+            write = caps_for("input.write", plugin="system-browser", surface="ui")
             if read is None or write is None:
                 return
             text = (read() or {}).get("text", "") or ""

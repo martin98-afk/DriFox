@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """浏览器拦截配置 — 控制系统软件打开浏览器/URL/HTML 的拦截行为
 
-配置存储：<app_data>/plugin_data/browser/browser-redirect.json
+配置存储：<app_data>/plugin_data/system-browser/browser-redirect.json
 （与收藏/历史/下载 browser.db 同数据目录；旧版在插件安装目录，升级即丢）
 
 配置项（DEFAULT_CONFIG 说明）：
@@ -47,7 +47,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 _LEGACY_WEB_KEYS = ("intercept_system", "intercept_shell")
 
 def _get_config_path() -> Path:
-    """定位配置文件（<app_data>/plugin_data/browser/；旧版数据由 paths 统一迁移）"""
+    """定位配置文件（<app_data>/plugin_data/system-browser/；旧版数据由 paths 统一迁移）"""
     from .paths import redirect_config_path
 
     return redirect_config_path()

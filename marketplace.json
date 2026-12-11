@@ -91,7 +91,7 @@
             }
         },
         {
-            "name": "browser",
+            "name": "system-browser",
             "description": "内置浏览器 — Servo 多标签浏览 + 外部链接接管 + AI 智能体浏览控制（MCP）。",
             "version": "1.10.0",
             "author": "DriFox Contributors",
@@ -103,7 +103,7 @@
             "source": {
                 "type": "git-subdir",
                 "url": "https://github.com/martin98-afk/DriFox",
-                "path": "plugins/browser",
+                "path": "plugins/system-browser",
                 "ref": "master"
             },
             "components": {

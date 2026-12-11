@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """redirect_config pdf 拦截判定单测（无 Qt 依赖分支）。
 
-Run: python -m pytest plugins/browser/tests/test_redirect_pdf.py -v
+Run: python -m pytest plugins/system-browser/tests/test_redirect_pdf.py -v
 """
 import importlib.util
 import sys

@@ -35,7 +35,7 @@ def register_ui(registry):
         if value != ["Servo", "已渲染"] or not clip:
             report(json.dumps(value))
             return
-        from ui_plugin_browser.browser_view import _PLAYER
+        from ui_plugin_system_browser.browser_view import _PLAYER
 
         card.show()
         player = view._select_view(_PLAYER)
@@ -89,7 +89,7 @@ def register_ui(registry):
 
     def open_browser():
         try:
-            from ui_plugin_browser.browser_window import BrowserWindowCard
+            from ui_plugin_system_browser.browser_window import BrowserWindowCard
             from app.widgets.servo_view import servo_host_path
 
             root = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent / "lib"))
@@ -102,7 +102,7 @@ def register_ui(registry):
                 for symbol in ("player_create", "player_command", "player_events", "player_destroy", "player_free_string"):
                     getattr(bridge, symbol)
             else:
-                assert (root / "plugins/browser/ui/gtk_video_host.py").is_file()
+                assert (root / "plugins/system-browser/ui/gtk_video_host.py").is_file()
             assert (root / "app/resources/web/servo-scrollbars.js").is_file()
             assert not any(root.rglob("*Qt5WebEngineCore*"))
             assert not any(root.rglob("QtWebEngineCore.framework"))

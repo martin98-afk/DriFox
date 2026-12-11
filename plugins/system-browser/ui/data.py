@@ -6,7 +6,7 @@
 - history(url, title, visited_at, visit_count)
 - downloads(id, url, path, state, bytes_received, bytes_total, created_at)
 
-数据目录：<app_data>/plugin_data/browser/browser.db（v1.5.3 起；旧版在插件安装目录）
+数据目录：<app_data>/plugin_data/system-browser/browser.db（v1.5.3 起；旧版在插件安装目录）
 
 设计约束（闭包）：
 - 不导入 app.core 或 app.widgets 内部的任何模块

@@ -38,9 +38,9 @@ def register_ui(registry):
         ("browser-devtools", "打开网页开发者工具", BrowserWindowCard.handle_browser_devtools),
         ("browser-incognito", "打开隐身窗口", BrowserWindowCard.handle_browser_incognito),
     ):
-        registry.register_ui_command(name, description, handler, owner="browser")
+        registry.register_ui_command(name, description, handler, owner="system-browser")
     registry.register_floating_card(
-        plugin_name="browser", card_id="browser", widget_class=BrowserWindowCard,
+        plugin_name="system-browser", card_id="browser", widget_class=BrowserWindowCard,
         container="right", title="浏览器", default_visible=False,
         metadata={"primary_entry": {"kind": "sidebar", "icon_path": str(Path(__file__).parents[1] / "icon.svg")}},
     )

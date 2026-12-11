@@ -16,11 +16,11 @@ from app.widgets.tab_panel import TabPanel
 def test_browser_sidebar_and_navigation(ui_app, qtbot, tmp_path):
     registry = UIPluginRegistry.get_instance()
     if "browser" not in registry._floating_cards:
-        plugin_path = Path(__file__).resolve().parents[2] / "plugins" / "browser"
-        assert registry.load_plugin("browser", plugin_path)
+        plugin_path = Path(__file__).resolve().parents[2] / "plugins" / "system-browser"
+        assert registry.load_plugin("system-browser", plugin_path)
     sidebar = ui_app["tm"].findChild(TabPanel)
     sidebar._on_ui_plugin_clicked("browser")
-    from ui_plugin_browser.browser_window import _get_current_card
+    from ui_plugin_system_browser.browser_window import _get_current_card
 
     card = _get_current_card()
     assert card is not None
@@ -75,11 +75,11 @@ def test_reload_removes_legacy_unregistered_browser(ui_app, qtbot):
     panel = registry._workbench_panel()
     assert panel is not None
     legacy_class = type("BrowserWindowCard", (QWidget,), {
-        "__module__": "ui_plugin_browser.browser_window", "_apply_tab_limits": lambda self: None,
+        "__module__": "ui_plugin_system_browser.browser_window", "_apply_tab_limits": lambda self: None,
     })
     orphan = legacy_class(panel)
     other = QWidget(panel)
-    registry.reload_plugin("browser", Path(__file__).resolve().parents[2] / "plugins" / "browser")
+    registry.reload_plugin("system-browser", Path(__file__).resolve().parents[2] / "plugins" / "system-browser")
     qtbot.waitUntil(lambda: sip.isdeleted(orphan))
     assert other.parent() is panel
     other.deleteLater()
@@ -91,8 +91,8 @@ def test_video_routing_accepts_only_bilibili_playback_pages(ui_app):
 
     registry = UIPluginRegistry.get_instance()
     if "browser" not in registry._floating_cards:
-        assert registry.load_plugin("browser", Path(__file__).resolve().parents[2] / "plugins" / "browser")
-    from ui_plugin_browser.browser_view import is_video_page
+        assert registry.load_plugin("system-browser", Path(__file__).resolve().parents[2] / "plugins" / "system-browser")
+    from ui_plugin_system_browser.browser_view import is_video_page
 
     for url in ("https://www.bilibili.com/video/BV1Ntxr6xE7Y/", "https://m.bilibili.com/bangumi/play/ep1"):
         assert is_video_page(QUrl(url))
@@ -107,9 +107,9 @@ def test_history_panel_delivers_results_and_query_errors(qtbot, monkeypatch, tmp
 
     registry = UIPluginRegistry.get_instance()
     if "browser" not in registry._floating_cards:
-        assert registry.load_plugin("browser", Path(__file__).resolve().parents[2] / "plugins" / "browser")
-    from ui_plugin_browser import data
-    from ui_plugin_browser.browser_window import BrowserWindowCard
+        assert registry.load_plugin("system-browser", Path(__file__).resolve().parents[2] / "plugins" / "system-browser")
+    from ui_plugin_system_browser import data
+    from ui_plugin_system_browser.browser_window import BrowserWindowCard
 
     monkeypatch.setattr(data, "data_dir", lambda: tmp_path)
     card = BrowserWindowCard()
@@ -138,9 +138,9 @@ def test_video_link_keeps_workbench_non_native(ui_app, qtbot, monkeypatch):
 
     registry = UIPluginRegistry.get_instance()
     if "browser" not in registry._floating_cards:
-        assert registry.load_plugin("browser", Path(__file__).resolve().parents[2] / "plugins" / "browser")
-    from ui_plugin_browser.browser_window import _get_current_card
-    from ui_plugin_browser.native_player import NativePlayerView, _Controller
+        assert registry.load_plugin("system-browser", Path(__file__).resolve().parents[2] / "plugins" / "system-browser")
+    from ui_plugin_system_browser.browser_window import _get_current_card
+    from ui_plugin_system_browser.native_player import NativePlayerView, _Controller
 
     # offscreen 的 winId 不能传给 AppKit，保留 Qt 创建、挂载原生子控件的实际路径。
     handles = []

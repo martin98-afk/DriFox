@@ -1139,7 +1139,6 @@ class _GiteeMorePopup(QWidget):
         layout = QVBoxLayout(self._container)
         layout.setContentsMargins(scale_font_size(6), scale_font_size(6), scale_font_size(6), scale_font_size(6))
         layout.setSpacing(0)
-        self._container.setFixedWidth(scale_font_size(252))
 
         # ── 账号信息区域（可点击跳转仓库） ──
         self._info_widget = QWidget(self._container)
@@ -1247,6 +1246,16 @@ class _GiteeMorePopup(QWidget):
         )
         self._open_settings_btn.clicked.connect(self._on_open_settings)
         layout.addWidget(self._open_settings_btn)
+
+        # 容器宽度：252 为视觉基准；「检查更新」行右侧是完整版本号，必须给足宽度，
+        # 否则尾部被裁（显示成 v0.8.0-b…）。QPushButton.sizeHint 只看自身样式、
+        # 不含内部布局，所以取行布局的 sizeHint。
+        layout.activate()
+        margins = layout.contentsMargins()
+        version_width = self._update_row.layout().sizeHint().width()
+        self._container.setFixedWidth(
+            max(scale_font_size(252), version_width + margins.left() + margins.right())
+        )
 
         # 阴影透明边距：投影画在容器外（popup 自身为透明层）；收紧边距让卡片贴近窗口边角
         main_layout = QVBoxLayout(self)

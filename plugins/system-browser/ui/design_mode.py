@@ -257,7 +257,7 @@ class DesignMode(QObject):
         try:
             from app.plugins.sdk import caps_for
 
-            write = caps_for("input.write", plugin="browser", surface="ui")
+            write = caps_for("input.write", plugin="system-browser", surface="ui")
         except Exception:
             write = None
         if write is None:
