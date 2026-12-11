@@ -1,4 +1,4 @@
-## [v0.8.0-beta] - 2026-12-10 (重新发布 #4)
+## [v0.8.0-beta] - 2026-12-10 (重新发布 #5)
 
 - 聊天、图表和插件网页使用 Servo 0.8。长消息按正文高度布局，按可视区域绘制，流式输出时随窗口宽度调整。
 - 工作台浏览器对 B 站视频页调用系统视频控件。Windows 使用 WebView2，macOS 使用 WKWebView，Linux 使用 WebKitGTK 4.1，需要 X11 或 XWayland 和系统媒体解码器。
@@ -6,7 +6,7 @@
 - Mermaid 在首次绘图时检测原生 JavaScript API，具备这些能力的引擎跳过 Chromium 83 的兼容脚本。
 - 欢迎页的历史、面板和会话信息图标使用当前主题配色。帧数据从管道进入 Qt 图像时减少一次整帧复制。
 
-自 v0.8.0-beta 首发以来的变更 | 提交数：41 · 文件变更：304 · +14266/-8638 | 贡献者：dingma, martin98-afk, DriFox
+自 v0.8.0-beta 首发以来的变更 | 提交数：63 · 文件变更：441 · +27524/-10606 | 贡献者：dingma, martin98-afk, DriFox
 
 ### ✨ 新功能 (New Features)
 - **工作台浏览器起始页** (`plugins/browser/ui/start_page.py` · `plugins/browser/ui/browser_window.py`): 新增搜索框、常用站点与最近访问三块。Servo 宿主对非 remote 视图只放行「文档自身 URL」的导航，页内 `<a href>`、`location.assign`、`element.click` 触发的跨页跳转一律被拒，因此所有跳转经 WebChannel 回调 Python 由卡片 `setUrl` 完成；数据用 `runJavaScript` 注入而非重建文档，避免清空用户已输入的搜索词。
@@ -75,6 +75,37 @@
 - **可视化技能参考重整** (`plugins/system-skills/skills/visualization/`): `SKILL.md` 精简 153 行，`playbooks.md` 去掉旧配方表改为复合场景选择，`trigger-eval.json` 升到 3.2 并新增交互缓存与 SVG 动效用例，`html-widget.md`/`svg-guide.md`/`templates.md`/`servo-visual-capabilities.md` 同步补充交互桥接与 WebGL 边界。
 - **性能台账** (`docs/perf/perf-ledger.md`): 补 2026-12-10 两条记录（消息卡片流式更新、隐藏页 surface 回收与本地图形能力），附 `tests/widgets/test_servo_chart.py` 的离屏回归口径。
 
+### ✨ 新功能 (New Features) · 重新发布 #5 追加
+- **系统浏览器 Chrome 风格外壳** (`plugins/system-browser/ui/tab_widget.py` · `plugins/system-browser/ui/url_bar.py` · `plugins/system-browser/ui/theme.py`): 新增带关闭按钮、右键菜单与主题适配的标签栏，地址栏支持 URL 规范化、加载指示与自动补全，并补 Windows 专用播放视图；测试同步到新的插件路径。
+- **设置页 Web 化：服务商与模型管理** (`app/widgets/cards/settings/web_pages/providers.py` · `models.py` · `base.py`): 服务商区支持搜索与操作，模型区支持排序、过滤与批量动作，滚动时按可见性挂起/恢复视图。服务商编辑页改为 Servo 卡片，紧凑表单配模型表。
+- **设置页 Web 化：MCP 与 Hooks** (`app/widgets/cards/settings/web_pages/mcp.py` · `hooks.py` · `app/widgets/cards/settings/hook_setting_card.py`): 新增两类条目组件与操作按钮，MCP SDK 改懒加载，补懒加载与页面行为测试。
+- **设置页结构组件** (`app/widgets/cards/settings/web_settings_page.py`): 可折叠分区（计数与 chevron）、带懒加载的树结构、状态徽章、条目增删与数字输入处理，动态操作按钮与配置写入错误提示。
+- **插件 WebView 与聊天视图隔离** (`app/widgets/webview_pool.py` · `app/widgets/plugin_webview.py` · `app/widgets/servo_view.py`): `_ServoProcess`/`_ChatServoProcess` 增加 `remote` 参数，插件视图由独立的全局宿主属主管理，池按聊天/插件分桶，插件页面与聊天页面不再互相挤占；补隔离测试。
+- **Servo 帧处理与恢复** (`app/widgets/servo_view.py` · `native/servo-host/src/main.rs`): RGBA 帧直接拷入 QImage，省掉一次格式转换；解除暂停前即使控件尺寸未变也先重发 viewport 尺寸，避免画面停在 1×1。
+- **代码块文本复制** (`app/widgets/card_viewers.py` · `app/widgets/servo_view.py`): `CodeWebViewer` 支持复制正文，`ServoView` 补齐键事件处理。
+- **旧消息阶段推断** (`app/widgets/ui_helpers.py`): `_infer_history_phases` 按消息在批次内的位置，为缺少 `_output_phase` 的旧会话消息还原阶段，历史过程描述重新折叠、最终回答保留。
+- **插件组高度统一提交** (`app/widgets/render/group_dom.py`): 插件组完成后在 DOM 更新后统一提交高度，避免测量早于布局。
+- **工作台全屏切换** (`app/widgets/custom_title_bar.py` · `app/widgets/tab_manager_window.py`): 自绘标题栏新增全屏按钮，按状态调整工作台与对话区尺寸，补明暗图标与回归测试。
+- **LLM 设置卡技能动作与行内图片** (`app/widgets/cards/settings/llm_settings_card.py`): 技能动作可点，正文支持行内图片。
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #5 追加
+- **插话新卡与保留会话恢复错序** (`app/main_widget.py`): 插话消费新卡时立即同步批次账本并登记批次归属，隐藏标签页或切回重建时流式卡与问题卡不再错位；恢复保留会话改为按序前置插入并先隐藏欢迎卡；批次恢复定位跳过无归属的实时尾部卡。
+- **设置页高度塌陷与内滚动丢失** (`app/widgets/cards/settings/web_pages/base.py` · `app/widgets/cards/settings/provider_edit_web_card.py`): 空文档或半渲染高度先延迟再应用，resume 占位到期后强制补报；`set_schema` 前保存内滚动位置，提交高度与控件实际高度不一致时仍重新应用。
+- **模型列表排序与主题角标** (`app/widgets/cards/settings/web_pages/models.py` · `app/widgets/bottom_input_area.py`): 表头列可点切换升降序（空值始终靠后），表头复选框三态全选，移除排序下拉与行内删除按钮；动态/音乐角标改为黑底白色 SVG 并补 `aria-label`，切换主题风格时重建外观页同步音乐区块；输入框最小高度 44 并按字体度量兜底。
+- **登录流程与批量栏** (`app/widgets/cards/settings/provider_edit_web_card.py` · `app/widgets/cards/settings/web_pages/models.py`): 修掉 login hook 的 `NameError` 与中止后仍可点击的按钮，登录按钮状态随流程更新，模型工具栏改紧凑、批量栏按上下文出现。
+- **模型能力弹窗** (`app/widgets/model_capability_edit_dialog.py`): 新增接口/容量/能力/思考分组标题，宽度增至 640，重置只清空表单需保存生效，支持 Enter 保存，来源文本改省略号加 tooltip。
+- **Web 设置页输入提示** (`app/widgets/cards/settings/web_pages/base.py`): 用叠层提示替代原生 placeholder，规避 Servo 聚焦时整行选中盖住 caret；模型表头价格列收进同一容器对齐。
+- **标签管理器边距** (`app/widgets/tab_manager_window.py`): 调整布局边距，标签不再压到窗口边框。
+- **崩溃处理限制磁盘占用** (`app/core/infra/crash_handler.py`): 新增 `_prune_dumps`，按 512MB 总预算从旧到新清理 `dumps/*.dmp` 且最新一份始终保留；WER `DumpCount` 由 50 降至 3，避免全内存 dump 累积到数十 GB。
+### ♻️ 代码重构 (Refactoring) · 重新发布 #5 追加
+- **MCP OAuth provider 与内存诊断** (`app/core/mcp_oauth/provider.py` · `app/core/workers/chat_worker.py` · `app/utils/http_client.py`): `PluginMcpTokenStore` 改为延迟导入，避免无谓加载 MCP SDK；token store 获取收进辅助函数；内存诊断改用 `DRIFOX_MEM_DIAG`/`DRIFOX_MEM_TRACE` 环境变量，并同步基准脚本与审计文档；删除废弃的 OpenAI 资源异步预加载。
+- **终端外观跟随主题** (`plugins/terminal/ui/document.py` · `plugins/terminal/web/terminal.html`): 终端文档生成接收背景色参数，HTML/JS 动态应用主题色。
+### 🎨 样式改进 (Style) · 重新发布 #5 追加
+- **Web 设置页组件与样式** (`app/widgets/cards/settings/web_settings_page.py`): 新增紧凑列表、分段控件、带预览的主题色板与范围滑杆，body 加 max-height 与滚动，补可访问性与交互反馈。
+### 📚 文档 (Documentation) · 重新发布 #5 追加
+- **MCP 配置格式** (`plugins/system-skills/skills/plugin-creator/references/components/mcp.md` · `plugins/system-skills/skills/plugin-creator/references/troubleshooting.md`): 按新的 MCP server 配置结构更新示例与排障说明。
+- **性能台账** (`docs/perf/perf-ledger.md`): 补插件组高度提交与工作台全屏切换两条记录。
+### 🔧 其他 (Chores & Build) · 重新发布 #5 追加
+- **Servo host 预编译二进制** (`build.py` · `.github/workflows/release.yml` · `native/servo-host/VERSION`): 构建支持拉取预编译二进制，发布工作流同步调整。
 ## [v0.7.11] - 2026-12-08 (重新发布 #4)
 自 v0.7.10 以来的变更 | 提交数：13 · 文件变更：59 · +3946/-657 | 贡献者：dingma, martin98-afk
 ### ✨ 新功能 (New Features)
