@@ -11,6 +11,24 @@
 
 ## 一、实施台账（2026-11-19 性能批）
 
+### 2026-12-12 Qt 渲染器通道流式布局卡顿基线（待优化）
+
+`DRIFOX_QT_RENDERER=1` 下 96k 字符流式（每批 40 字符、8ms 节拍，`benchmarks/bench_scene_fluency.py --live --scenes stream --stream-chars 96000 --repeat 2`）：
+
+| 指标 | 轮 1 | 轮 2 |
+|---|---:|---:|
+| 长任务（>50ms） | 265 | 319 |
+| 卡顿（>100ms） | 77 | 86 |
+| 累计阻塞 | 22,485 ms | 28,115 ms |
+| 单次最长 | 173.1 ms | 197.4 ms |
+
+阻塞栈集中在 `ChatMessageLayout.setGeometry`（70.3ms × 114 次）→ 其内部穿透到 `splitter_corners.SplitterCornerController.eventFilter`（全局 app eventFilter，64.0ms × 17 次）与 `MarkdownBlockViewer.resizeEvent → MessageCard._on_qt_viewer_height → _on_message_card_height_changed`。即每次聊天容器重排都要遍历容器内全部卡片（48 卡实测 70ms/次，约 1.45ms/卡），纯 Qt 富文本卡（6k 字符）的重排是主成本。
+
+已有否证实验（不要重复走）：
+
+- 去掉 `setGeometry` 里的同步 `QApplication.sendEvent(area, LayoutRequest)`：长任务 265→247、319→317，无改善。说明成本在 `super().setGeometry()` 内的全量布局，不在那次同步事件。
+- 收尾帧（`ctx.streaming=False`）也走拆段：`_v2_finalize_incremental` 帧实测 finish_ms 从 57.7~63.8ms 涨到 114~242ms。原因是流式期间 v2 走 `_emit_v2_live_slice` 行内尾通道，稳定段根本不进 `BlockCache`，收尾拆段只是把一次整块渲染拆成上百次小渲染（每次重复 markdown 实例 reset 与段解析）。已回退。
+
 ### 2026-12-12 活动文本块拆段渲染去 O(n²)
 
 流式期间活动 `text` 块每批整块重渲：文本逐 chunk 增长 → 块 key 每批变化 → 已定型前缀跟着重跑一遍 markdown 解析，成本随全文线性上升（累计 O(n²)）。`render_blocks` 原本只对「含 think/tool 协议标签」的活动块拆段（稳定段 + 活动尾），普通长正文完全走整块路径。
