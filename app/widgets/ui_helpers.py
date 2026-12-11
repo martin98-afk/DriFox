@@ -22,10 +22,11 @@ from datetime import datetime
 from typing import Any, Callable, List, Optional, Tuple
 
 from loguru import logger
-from PyQt5.QtCore import QEvent, Qt, pyqtSignal
+from PyQt5.QtCore import QEvent, QRect, Qt, pyqtSignal
 from PyQt5.QtGui import QFontMetrics, QPainter, QPixmap
-from PyQt5.QtWidgets import QApplication, QHBoxLayout, QLabel, QLineEdit, QWidget
+from PyQt5.QtWidgets import QApplication, QHBoxLayout, QLabel, QLineEdit, QSizePolicy, QWidget
 
+from app.utils.color_parse import parse_color as _parse_color_shared
 from app.utils.design_tokens import Colors, font_size_css
 from app.utils.utils import get_icon
 from app.widgets import MessageCard
@@ -2264,15 +2265,90 @@ def add_message_to_layout(widget, chat_layout, is_alive_func=None) -> None:
 # ==================== 标题编辑控件 ====================
 
 
+class _TitleMenuChevron(QWidget):
+    """标题右侧的下拉箭头（会话标题作下拉按钮的把手）。
+
+    自绘而非放 QToolButton：18px 的小命中区用 QSS 做 hover 底容易在
+    Windows 上出锯齿，图标也只需要跟着主题换色。图标走 get_icon（
+    _ThemeIconEngine 主题感知），故换主题后下一次 paint 即换色，无需刷新。
+    """
+
+    clicked = pyqtSignal()
+
+    #: 命中区边长。标题行 28px 时 18px 够用，又不把标题文字挤走
+    SIZE = 18
+    #: 图标绘制尺寸（比命中区小一圈，视觉上不顶到上下边）
+    ICON_SIZE = 12
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._icon = get_icon("展开")
+        self._hover = False
+        self._pressed = False
+        self.setFixedSize(self.SIZE, self.SIZE)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def click(self) -> None:
+        """程序化触发（与 QAbstractButton.click 同义，供菜单入口/测试复用）。"""
+        self.clicked.emit()
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self._pressed = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._pressed = True
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._pressed:
+            self._pressed = False
+            if self.rect().contains(event.pos()):
+                self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        if self._hover:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(_parse_color_shared(Colors.HOVER_BG))
+            painter.drawRoundedRect(self.rect(), 4, 4)
+        painter.setOpacity(0.85 if self._hover else 0.55)
+        side = self.ICON_SIZE
+        target = QRect(0, 0, side, side)
+        target.moveCenter(self.rect().center())
+        self._icon.paint(painter, target)
+        painter.end()
+
+
 class TitleEditWidget(QWidget):
     """标题编辑控件：显示时用 _ElidedLabel（中间省略），由会话菜单开启 QLineEdit 行内编辑
 
     对外暴露 text() / setText() / setStyleSheet() 等兼容 QLineEdit 的 API，
     使得 main_widget.py 中 self.title_edit 的引用几乎无需修改。
+
+    2026-12-12：显示态整体是「会话下拉按钮」——点标题文字或右侧箭头都发
+    :attr:`menuRequested`，由 title_bar 模块弹出会话操作菜单（原右上角
+    三点「更多」按钮退场）。行尾空白区不发菜单，留给窗口拖动。
     """
 
     returnPressed = pyqtSignal()
     editingFinished = pyqtSignal()
+    #: 显示态下点击标题（文字或箭头）时发出，宿主据此弹出会话菜单
+    menuRequested = pyqtSignal()
 
     #: 高度下限。28px = 窗口按钮图标中线所在带（标题栏 38 高时按钮图标
     #: 中线在 18~19），Windows 上标题行中线要与按钮组同带（2026-12-03）。
@@ -2289,6 +2365,7 @@ class TitleEditWidget(QWidget):
         self._full_text = text
         self._label_style_cache = ""  # 存 QSS 中 QLabel 部分
         self._edit_style_cache = ""  # 存 QSS 中 QLineEdit 部分
+        self._press_pos = None  # 标题文字按下点（判点击 vs 拖窗口）
 
         self._layout = QHBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
@@ -2297,7 +2374,18 @@ class TitleEditWidget(QWidget):
         # 显示标签 — 使用 _ElidedLabel 实现中间省略，与 TabItem 风格一致
         self._label = _ElidedLabel(text, self)
         self._label.setMinimumWidth(0)  # 允许缩窄以触发省略
+        # Maximum：宽度止步于全文宽，下拉箭头才紧跟标题文字。Ignored 会让
+        # 标签吃满整行，短标题的箭头被推到行尾（Codex 的箭头贴字）。行尾
+        # 空出的区域仍归本控件，靠 _attach_owner 装的拖动过滤器接管。
+        self._label.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+        self._label.setCursor(Qt.PointingHandCursor)
         self._layout.addWidget(self._label)
+
+        # 会话下拉箭头（显示态可见，行内编辑时收起）
+        self._menu_btn = _TitleMenuChevron(self)
+        self._menu_btn.setToolTip("对话操作")
+        self._menu_btn.clicked.connect(self.menuRequested.emit)
+        self._layout.addWidget(self._menu_btn)
 
         # 编辑输入框 — 编辑模式使用
         self._edit = QLineEdit(text, self)
@@ -2306,6 +2394,13 @@ class TitleEditWidget(QWidget):
         self._edit.editingFinished.connect(self._on_edit_finished)
         self._edit.setVisible(False)
         self._layout.addWidget(self._edit)
+
+        # 行尾弹性占位：显示态把剩余宽度全收进来，标题与箭头才贴在一起。
+        # 没有它时 Qt 会把多余宽度均分到每个 item 之前（箭头被推到约 2/3 处）。
+        # 编辑态则把弹性让给输入框（见 setReadOnly），否则输入框只剩 sizeHint 宽。
+        self._edit_index = self._layout.count() - 1
+        self._tail_index = self._layout.count()
+        self._layout.addStretch(1)
 
         self.setReadOnly(True)  # 默认显示模式
         self._label.installEventFilter(self)
@@ -2340,10 +2435,15 @@ class TitleEditWidget(QWidget):
         self._edit.setText(text)
 
     def setReadOnly(self, readonly: bool):
-        """True = 显示模式（QLabel），False = 编辑模式（QLineEdit）"""
+        """True = 显示模式（QLabel + 下拉箭头），False = 编辑模式（QLineEdit）"""
         self._label.setVisible(readonly)
+        self._menu_btn.setVisible(readonly)
         self._edit.setVisible(not readonly)
+        # 弹性归谁：显示态归行尾占位（标题贴箭头），编辑态归输入框（铺满整行）
+        self._layout.setStretch(self._tail_index, 1 if readonly else 0)
+        self._layout.setStretch(self._edit_index, 0 if readonly else 1)
         if not readonly:
+            self._press_pos = None
             self._edit.setFocus()
             self._edit.selectAll()
 
@@ -2392,6 +2492,27 @@ class TitleEditWidget(QWidget):
         self._sync_height()
 
     # ── 事件处理 ──
+
+    def _hit_title_text(self, pos) -> bool:
+        """点是否落在标题文字上（行尾空白不算：那里留给拖动窗口）。"""
+        return self._label.isVisible() and self._label.geometry().contains(pos)
+
+    def mousePressEvent(self, event):
+        # 不 accept：窗口拖动过滤器（_TopRowDragFilter）要靠事件继续流动接住
+        # 拖动；本控件只在 release 时判定「原地松开 = 点开菜单」。
+        if event.button() == Qt.LeftButton and self._hit_title_text(event.pos()):
+            self._press_pos = event.globalPos()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        press = self._press_pos
+        self._press_pos = None
+        if press is not None and event.button() == Qt.LeftButton:
+            if (event.globalPos() - press).manhattanLength() < QApplication.startDragDistance():
+                self.menuRequested.emit()
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
 
     def _on_edit_return(self):
         changed = self._apply_edit()

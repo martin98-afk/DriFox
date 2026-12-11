@@ -3,10 +3,12 @@
 
 契约属性集（源 main_widget.setup_ui L2878-L3013 全量 self.* → host.setattr）：
 - _project_branch_container _project_avatar _branch_widget
-- _project_label title_edit _share_btn diff_btn
-（共 7 项；其余 balance_display / coding_plan_ring / _coding_plan_hidden /
+- _project_label title_edit diff_btn
+（共 6 项；其余 balance_display / coding_plan_ring / _coding_plan_hidden /
 context_usage_ring 亦由 build 设置，此处聚焦会话栏契约）
-注：极简化后 _pb_separator（三角连接符）已移除。
+注：极简化后 _pb_separator（三角连接符）已移除；2026-12-12 Codex 式标题栏后
+_proj_avatar 是文件夹 icon 按钮、_project_label 可见（项目名），右上三点
+「更多」按钮（_share_btn）退场，会话菜单改由标题自身弹出。
 """
 
 import pytest
@@ -21,7 +23,6 @@ _CONTRACT_ATTRS = (
     "_branch_widget",
     "_project_label",
     "title_edit",
-    "_share_btn",
     "diff_btn",
 )
 
@@ -54,8 +55,12 @@ def test_compose_builds_title_bar(fresh_registry, qapp):
 
     assert report["title_bar"] == "system"
     assert not hasattr(host, "_history_questions_btn")
+    # 右上三点「更多」按钮退场：会话菜单挂在标题下拉上
+    assert not hasattr(host, "_share_btn")
     for attr in _CONTRACT_ATTRS:
         assert hasattr(host, attr), f"missing host attribute: {attr}"
+    assert hasattr(host.title_edit, "menuRequested"), "标题必须能发会话菜单请求"
+    assert host._project_label.isVisibleTo(host), "项目名必须可见（文件夹 icon + 项目名）"
 
 
 def test_current_chat_menu_dispatch(qapp, monkeypatch):
@@ -87,7 +92,8 @@ def test_current_chat_menu_dispatch(qapp, monkeypatch):
             return action if action.isEnabled() else None
 
         monkeypatch.setattr(QMenu, "exec_", select)
-        host._share_btn.click()
+        # 用户路径：点标题右侧箭头 → menuRequested → 弹菜单
+        host.title_edit._menu_btn.click()
 
     click("置顶聊天")
     host.history_manager.set_session_pinned.assert_called_with("current", True)

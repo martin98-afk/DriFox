@@ -170,7 +170,6 @@ from app.widgets.cards.floating.share_card import ShareCardContent
 from app.widgets.cards.settings.base_settings_card import (
     BaseSettingsCard,
 )
-from app.utils.project_meta import get_project_color
 from app.widgets.conversation_node_preview import (
     ConversationNodePreview,
 )
@@ -25703,12 +25702,17 @@ class OpenAIChatToolWindow(ToolWindow):
         )
 
     def _on_project_label_clicked(self, event):
-        """项目 icon 点击 — 打开/关闭历史会话插件卡（与 branch chip 同一 toggle 语义）
+        """项目名文字点击 — 展开/收起历史会话插件卡里的项目选择面板
 
-        卡片已可见时再点 = 收起项目面板并关闭整卡；不可见时打开并展开项目选择。
-        旧实现恒定走 ``_open_project_selector_panel``，重复点击没有任何反应。
+        文件夹 icon 是 TransparentToolButton（clicked 直接接
+        ``_toggle_project_selector_panel``），文字仍是 _ElidedLabel、只能靠
+        事件拦住鼠标按下，故拆出同一个语义核心供两条入口共用。
         """
         event.accept()
+        self._toggle_project_selector_panel()
+
+    def _toggle_project_selector_panel(self):
+        """项目卡可见时再点 = 收起并关整卡；不可见时打开并展开项目选择。"""
         svc = self._history_service()
         page = svc.page if svc is not None else None
         if page is not None and page.isVisible():
@@ -25768,7 +25772,7 @@ class OpenAIChatToolWindow(ToolWindow):
             self._last_pb_container_sheet = container_sheet
             self._project_branch_container.setStyleSheet(container_sheet)
         # 项目标签 — 面包屑第一级（粗体 + 项目专属色）
-        # 临时对话页：隐藏整个「项目 avatar + 分支 chip」容器（tmp 目录无项目语义，
+        # 临时对话页：隐藏整个「项目 icon + 项目名 + 分支 chip」容器（tmp 目录无项目语义，
         # 后续任何刷新路径进入本函数都不得重显）
         if tray := self.__dict__.get("_project_tray"):
             tray.refresh(self._current_project, self._is_temp_scope)
@@ -25777,10 +25781,6 @@ class OpenAIChatToolWindow(ToolWindow):
             if container is not None:
                 container.setVisible(False)
             return
-        project_color = get_project_color(self._current_project)
-        # 同步更新方形 avatar
-        if hasattr(self, "_project_avatar"):
-            self._project_avatar.set_project(self._current_project, project_color)
         label_sheet = f"""
             QLabel {{
                 color: {Colors.TEXT_PRIMARY};

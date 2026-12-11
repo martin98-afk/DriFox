@@ -6,7 +6,7 @@
 surface 必须铺 alpha=1 的底才能让按钮命中；新版不存在逐像素穿透，但必须锁住：
 
 1. 它占据滚动区上方一行，不与消息视口重叠（标题不再盖住内容）；
-2. 「更多」按钮完整落在标题条内，且是可点击的实体控件；
+2. 会话下拉（标题文字 + 箭头）完整落在标题条内，且可点击；
 3. 背景铺满整条且不透明（实心，不是旧版的 1/255 占位底）。
 
 paintEvent 的断言沿用旧做法：QWidget.grab()/render() 会先铺 palette 底，
@@ -79,14 +79,17 @@ def test_session_bar_sits_above_scroll_area(host_widget):
     assert bar.geometry().bottom() < scroll.geometry().top(), "标题条与滚动区不得重叠"
 
 
-def test_more_button_inside_session_bar(host_widget):
+def test_session_title_dropdown_inside_session_bar(host_widget):
+    """会话操作菜单的入口（标题 + 下拉箭头）必须落在标题条内。"""
     bar = host_widget._session_bar
-    button = host_widget._share_btn
     bar_rect = QRect(bar.mapToGlobal(QPoint(0, 0)), bar.size())
-    btn_rect = QRect(button.mapToGlobal(QPoint(0, 0)), button.size())
-    assert bar_rect.contains(btn_rect), "更多按钮越出标题条"
-    assert button.isVisible() and button.isVisibleTo(host_widget)
-    assert button.isEnabled()
+    for name, widget in (("标题", host_widget.title_edit), ("箭头", host_widget.title_edit._menu_btn)):
+        widget_rect = QRect(widget.mapToGlobal(QPoint(0, 0)), widget.size())
+        assert bar_rect.contains(widget_rect), f"{name}越出标题条"
+        assert widget.isVisible() and widget.isVisibleTo(host_widget), name
+        assert widget.isEnabled(), name
+    # 右上三点「更多」按钮已退场
+    assert not hasattr(host_widget, "_share_btn")
 
 
 def test_paint_matches_message_container_surface(host_widget, monkeypatch):

@@ -111,7 +111,7 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
         session = window.session_manager.get_current_session()
         session.set_messages([{"role": "user", "content": "第一条消息"}])
         window._display_current_session()
-        assert window.title_edit.isVisible() and window._share_btn.isVisible()
+        assert window.title_edit.isVisible() and window.title_edit._menu_btn.isVisible()
         frame = ui_app["tm"]._chat_frame
         header = window._session_bar
         bar = ui_app["tm"].titleBar
@@ -123,7 +123,8 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
             qtbot.waitUntil(lambda: header.isVisible() and header.isAncestorOf(window.title_edit))
         assert window._project_branch_container.isVisible() and tray.isHidden()
         assert branch.parentWidget() is window._project_branch_container
-        assert not window._project_label.isVisible()
+        # 会话页项目标识 = 文件夹 icon + 项目名（2026-12-12 起项目名常显）
+        assert window._project_avatar.isVisible() and window._project_label.isVisible()
 
         window._create_new_session()
         qtbot.waitUntil(

@@ -10,7 +10,9 @@
 行压到 28px 并让 chatFrame 顶边距归零，标题行图标中线落到 18~19，与按钮
 （min/max/close 18、工作台开关 19）同带。
 
-契约：四只按钮图标中线彼此一致（≤1px），且与标题行图标中线一致（≤2px）。
+契约：四只按钮图标中线彼此一致（≤1px），且与标题行内容中线一致（≤2px）。
+2026-12-12 后标题行不再有「更多」按钮与彩色缩写块：对齐样本改成
+「项目名文字 + 标题文字」（两者都是文字基线，可靠可测）。
 """
 
 import pytest
@@ -56,9 +58,8 @@ def test_window_buttons_share_band_with_session_title_row(ui_session, qtbot):
 
     centers = {}
     for name, widget in (
-        ("more", window._share_btn),
-        ("avatar", window._project_avatar),
         ("title", window.title_edit),
+        ("project", window._project_label),
         ("workbench", bar._workbench_btn),
         ("min", bar.minBtn),
         ("max", bar.maxBtn),
@@ -66,10 +67,10 @@ def test_window_buttons_share_band_with_session_title_row(ui_session, qtbot):
     ):
         assert widget.isVisible(), name
         center = _icon_center_y(widget, tm)
-        assert center is not None, f"{name} 图标未绘制出来"
+        assert center is not None, f"{name} 未绘制出来"
         centers[name] = center
 
-    row = [centers[k] for k in ("more", "avatar", "title")]
+    row = [centers[k] for k in ("title", "project")]
     buttons = [centers[k] for k in ("workbench", "min", "max", "close")]
 
     assert max(row) - min(row) <= 1, f"标题行内部未对齐: {centers}"
