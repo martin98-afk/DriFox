@@ -28,6 +28,29 @@
 
 - 去掉 `setGeometry` 里的同步 `QApplication.sendEvent(area, LayoutRequest)`：长任务 265→247、319→317，无改善。说明成本在 `super().setGeometry()` 内的全量布局，不在那次同步事件。
 - 收尾帧（`ctx.streaming=False`）也走拆段：`_v2_finalize_incremental` 帧实测 finish_ms 从 57.7~63.8ms 涨到 114~242ms。原因是流式期间 v2 走 `_emit_v2_live_slice` 行内尾通道，稳定段根本不进 `BlockCache`，收尾拆段只是把一次整块渲染拆成上百次小渲染（每次重复 markdown 实例 reset 与段解析）。已回退。
+- 硬边界（`\n\n` / ``` / `</think>`）渲染加 50ms 最小间隔：setGeometry 1269→1301 次、阻塞 3835→3903ms，无改善。段落边界不是主要放大源。
+- `_perform_update` 内 `_body_lay.setEnabled(False)` 冻结正文布局再统一重算：setGeometry 1269→1279 次，无改善。失效点不在正文布局层，而在「卡片 sizeHint 变化 → 容器布局」这条父链。
+- 关掉卡片高度上报（`_on_qt_viewer_height` 不 emit、不 updateGeometry）：setGeometry 1269→1016 次（-22%）、阻塞 3835→3756ms（-4%）。高度上报只是链条一环，不是主体。
+
+### 2026-12-12 Qt 通道布局链分解（插桩，`--instrument-layout`）
+
+48k 字符流式、每批 40 字符、30ms 节拍（贴近真实模型 20~60ms/chunk），窗口 1000×700，会话 24 轮 × 6k：
+
+| 插桩项 | 次数 | 累计 ms | 平均 | 最大 |
+|---|---:|---:|---:|---:|
+| `ChatMessageLayout.setGeometry` | 2262 | 4882 | 2.16 | 17.7 |
+| `MarkdownBlockViewer._perform_update` / `_reconcile` | 553 | 1125 | 2.03 | 18.3 |
+| `MessageCard.append_text` | 1600 | — | 0.1 | 2.7 |
+| `SplitterCornerController.eventFilter` | 521,967 | 370 | ~0 | 0.2 |
+| `MarkdownBlockViewer.resizeEvent` | 481 | 20 | 0.04 | 0.3 |
+
+关键比例：**一次正文渲染 → 4.3 次容器重排**（2262 / 553）。空转对照（`--stream-no-append`，同样泵 1200 批事件）只有 8 次 setGeometry / 0.1ms，重排完全由内容投递驱动，不是事件循环底噪。
+
+调用栈指纹（`--stack-for ChatMessageLayout.setGeometry`，12k/30ms）：559 次采样中 544 次栈顶是 `card.append_text` 行，其余零星来自 tab 切换与懒加载——重排由「追加文本 → 卡片 sizeHint 失效 → 容器布局」直接触发，没有第三方定时器参与。
+
+投递速率的影响：同一 48k 文本，8ms 节拍长任务 51 次 / 阻塞 3835ms，30ms 节拍 13 次 / 阻塞 851ms（场景时长同时拉长约 4 倍）。探针人为高频会放大次数；按真实速率仍是「每 2~3 秒一次 >50ms 阻塞」，未达卡顿归零。
+
+下一步方向（按证据优先级）：减少一次渲染引发的重排轮次，而非减少渲染次数——`_reconcile` 内 `reconcile_widgets` 造成多次 sizeHint 失效，需要把「内容变化」与「容器布局提交」解耦（例如流式期间用提交高度代替自适应高度）。
 
 ### 2026-12-12 活动文本块拆段渲染去 O(n²)
 
