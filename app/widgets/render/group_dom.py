@@ -238,7 +238,8 @@ window._applyMessageGroups = function(groups, streaming, layoutKey) {
         _setGroupVisibility(panel, !opened, last !== null && last !== String(opened));
     });
     // 从尾向前仅校正变动项。已稳定的正文/图表保持挂载。
-    var next = null;
+    // 流式提示挂在正文末尾；将它作为锚点，避免把含 iframe 的正文移到提示后面。
+    var next = root.querySelector(':scope > #dfx-stream-note');
     for (var i=nodes.length-1; i>=0; i--) {
         var row = slots[i] || (assigned.has(i) ? [] : [nodes[i]]);
         for (var j=row.length-1; j>=0; j--) {

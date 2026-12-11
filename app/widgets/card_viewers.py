@@ -154,6 +154,7 @@ from app.widgets.card_render_core import (
     _extract_closed_segments,
     _extract_fenced_code,
     _extract_formulas,
+    _first_unclosed_chart_fence_pos,
     _get_echarts_vendor_urls,
     _get_katex_urls,
     _get_mermaid_vendor_urls,
@@ -6331,6 +6332,82 @@ class CodeWebViewer(ServoView):
                     }}
                     return out;
                 }};
+                const widgetSelector = '.html-widget[data-html-key],.drifox-widget[data-widget-src]';
+                const widgetKey = el => el.dataset.htmlKey || el.dataset.widgetSrc;
+                // Servo 移动已连接的 iframe 祖先也会重载子页面。流式追加时把已完成的
+                // 围栏留在原父节点，只在它们之间更新文字、占位和新图表。
+                function updateAroundWidgets(parent, next) {{
+                    const mounted = Array.from(parent.querySelectorAll(widgetSelector));
+                    if (!mounted.length || mounted.some(el => el.parentNode !== parent)) return false;
+                    const slots = Array.from(next.querySelectorAll(widgetSelector));
+                    if (!mounted.every((el, i) => slots[i]?.parentNode === next && widgetKey(el) === widgetKey(slots[i]))) {{
+                        return false;
+                    }}
+                    const anchors = new Set(mounted);
+                    const matches = new Map(mounted.map((el, i) => [slots[i], el]));
+                    let cursor = parent.firstChild;
+                    for (const child of Array.from(next.childNodes)) {{
+                        const anchor = matches.get(child);
+                        if (anchor) {{
+                            while (cursor !== anchor) {{
+                                const stale = cursor;
+                                cursor = cursor.nextSibling;
+                                stale.remove();
+                            }}
+                            cursor = anchor.nextSibling;
+                        }} else if (cursor && !anchors.has(cursor)) {{
+                            const old = cursor;
+                            cursor = cursor.nextSibling;
+                            if (!old.isEqualNode(child)) old.replaceWith(child);
+                        }} else {{
+                            parent.insertBefore(child, cursor);
+                        }}
+                    }}
+                    while (cursor) {{
+                        const stale = cursor;
+                        cursor = cursor.nextSibling;
+                        stale.remove();
+                    }}
+                    return true;
+                }}
+                window._v2WidgetCarry = null;
+                window._v2PrepareWidgetCarry = function () {{
+                    const roots = [document.getElementById('content-placeholder'), document.getElementById('tool-content')];
+                    const nodes = [];
+                    for (const root of roots) {{
+                        if (!root) continue;
+                        for (const widget of root.querySelectorAll('.drifox-widget[data-widget-src],.html-widget[data-html-key]')) {{
+                            nodes.push(widget);
+                        }}
+                    }}
+                    if (!nodes.length || typeof document.body.moveBefore !== 'function') return;
+                    const content = document.getElementById('content-placeholder');
+                    const holder = document.createElement('div');
+                    holder.setAttribute('aria-hidden', 'true');
+                    holder.style.cssText = 'position:fixed;left:-100000px;top:0;width:'
+                        + Math.max(1, content ? content.clientWidth : 1) + 'px;visibility:hidden;pointer-events:none;';
+                    document.body.appendChild(holder);
+                    const widgets = new Map();
+                    for (const widget of nodes) {{
+                        const key = widget.dataset.htmlKey || widget.dataset.widgetSrc;
+                        if (!key) continue;
+                        if (!widgets.has(key)) widgets.set(key, []);
+                        widgets.get(key).push(widget);
+                        holder.moveBefore(widget, null);
+                    }}
+                    window._v2WidgetCarry = {{ holder, widgets }};
+                }};
+                window._v2FinishWidgetCarry = function () {{
+                    const carry = window._v2WidgetCarry;
+                    if (!carry) return;
+                    for (const widgets of carry.widgets.values()) {{
+                        for (const widget of widgets) {{
+                            if (widget.parentNode === carry.holder) widget.remove();
+                        }}
+                    }}
+                    carry.holder.remove();
+                    window._v2WidgetCarry = null;
+                }};
                 window.patchBlocks = function (containerId, ops) {{
                     var container = document.getElementById(containerId);
                     if (!container || !ops) return;
@@ -6386,9 +6463,7 @@ class CodeWebViewer(ServoView):
                     const runningRows = new Map();
                     // iframe 即使回插同一节点也会在 detach 时重载。保留旧树到新壳
                     // 接入文档，按围栏内容逐个 moveBefore，以延续子页面和 CSS 动画。
-                    const widgetSelector = '.html-widget[data-html-key],.drifox-widget[data-widget-src]';
-                    const widgetKey = el => el.dataset.htmlKey || el.dataset.widgetSrc;
-                    const widgets = new Map();
+                    const widgets = window._v2WidgetCarry?.widgets || new Map();
                     var reuse = new Map();
                     for (var i = 0; i < del; i++) {{
                         var victim = nodes[base + i];
@@ -6507,12 +6582,20 @@ class CodeWebViewer(ServoView):
                     }}
                     reuse.forEach(function(rest) {{ rest.forEach(window._disposeChartNode); }});
                     if (made.length) freezeCollapseTransitions(made);
-                    dest.insertBefore(frag, anchor);
+                    const prior = _victims[0];
+                    if (_victims.length === 1 && made.length === 1 && items[0].kind === 'text' &&
+                        prior.dataset.blockKind === 'text' && updateAroundWidgets(prior, made[0])) {{
+                        _applyBlockMeta(prior, items[0], base);
+                        made[0] = prior;
+                        _victims.length = 0;
+                    }} else {{
+                        dest.insertBefore(frag, anchor);
+                    }}
                     if (widgets.size && typeof dest.moveBefore === 'function') {{
                         for (const wrap of made) {{
                             for (const slot of wrap.querySelectorAll(widgetSelector)) {{
                                 const saved = widgets.get(widgetKey(slot))?.shift();
-                                if (saved) {{
+                                if (saved && saved !== slot) {{
                                     slot.parentNode.moveBefore(saved, slot);
                                     slot.remove();
                                 }}
@@ -6720,6 +6803,51 @@ class CodeWebViewer(ServoView):
                 // 尾部整体替换为行内渲染 HTML：让 `**加粗**`、`# 标题`、`[链接](url)`
                 // 在段落闭合之前就变成格式（v1 的 _render_tail_inline 承担这件事，
                 // v2 此前完全没有）。只替换 .v2-live-text 的内容，前缀 part 不动。
+                window._replaceLiveTailHtml = function (live, html) {{
+                    // 尾部每次降载重渲都会生成一棵新树。先把已经装配好的 widget
+                    // 节点迁入新树，再清理旧文本，避免 live.innerHTML 直接销毁 iframe
+                    // 后由 _initWidgets 重建，造成前一个图表闪烁、消失再出现。
+                    var saved = window._v2WidgetCarry?.widgets || new Map();
+                    try {{
+                        var oldWidgets = live.querySelectorAll('.drifox-widget[data-widget-src],.html-widget[data-html-key]');
+                        for (var i = 0; i < oldWidgets.length; i++) {{
+                            var old = oldWidgets[i];
+                            var key = old.getAttribute('data-widget-src') || old.getAttribute('data-html-key');
+                            if (!key) continue;
+                            if (!saved.has(key)) saved.set(key, []);
+                            saved.get(key).push(old);
+                        }}
+                    }} catch (e) {{ saved.clear(); }}
+                    var next = document.createElement('div');
+                    next.innerHTML = html;
+                    if (updateAroundWidgets(live, next)) return;
+                    live.appendChild(next);
+                    if (saved.size && typeof next.moveBefore === 'function') {{
+                        try {{
+                            var slots = next.querySelectorAll('.drifox-widget[data-widget-src],.html-widget[data-html-key]');
+                            for (var j = 0; j < slots.length; j++) {{
+                                var slot = slots[j];
+                                var key = slot.getAttribute('data-widget-src') || slot.getAttribute('data-html-key');
+                                var old = saved.get(key) && saved.get(key).shift();
+                                if (old) {{
+                                    slot.parentNode.moveBefore(old, slot);
+                                    slot.remove();
+                                }}
+                            }}
+                        }} catch (e) {{}}
+                    }}
+                    for (var child = live.firstChild; child;) {{
+                        var following = child.nextSibling;
+                        if (child !== next) live.removeChild(child);
+                        child = following;
+                    }}
+                    if (typeof live.moveBefore === 'function') {{
+                        while (next.firstChild) live.moveBefore(next.firstChild, next);
+                    }} else {{
+                        while (next.firstChild) live.appendChild(next.firstChild);
+                    }}
+                    next.remove();
+                }};
                 window._v2LiveTailHtml = function (containerId, key, html, reveal) {{
                     var node = window._v2LiveNode(containerId, key);
                     if (!node) return false;
@@ -6734,7 +6862,7 @@ class CodeWebViewer(ServoView):
                     const st = window._v2tw;
                     if (st.key === key && st.cid === containerId) window._v2LiveDrop();
                     else window._v2LiveFlush();
-                    live.innerHTML = html;
+                    window._replaceLiveTailHtml(live, html);
                     live.classList.add('v2-live-html');
                     st.node = node;
                     // 🐛 2026-12-11 流式期间首个 widget 永不初始化：_render_inline_tail
@@ -6815,7 +6943,12 @@ class CodeWebViewer(ServoView):
                         var part = document.createElement('div');
                         part.className = 'v2-live-part';
                         part.innerHTML = html;
-                        if (live) node.insertBefore(part, live); else node.appendChild(part);
+                        if (live && updateAroundWidgets(live, part)) {{
+                            part = live;
+                            part.className = 'v2-live-part';
+                            live = null;
+                            _liveWidgets = null;
+                        }} else if (live) node.insertBefore(part, live); else node.appendChild(part);
                         // 迁移必须先做：_initWidgets 见 data-widget-ready 会跳过，
                         // 先迁入才能让旧 iframe 直接沿用，避免重建。
                         if (_liveWidgets && _liveWidgets.size && typeof part.moveBefore === 'function') {{
@@ -6858,8 +6991,9 @@ class CodeWebViewer(ServoView):
                     if (tailIsHtml === true) {{
                         // 行内渲染产物：关掉 pre-wrap 的空白保留（HTML 结构自带
                         // 段落语义），避免模板缩进把文本撑出多余空白。
-                        live.innerHTML = tailText;
+                        window._replaceLiveTailHtml(live, tailText);
                         live.classList.add('v2-live-html');
+                        window._initWidgets([live]);
                     }} else {{
                         live.textContent = tailText;
                         live.classList.remove('v2-live-html');
@@ -9948,7 +10082,8 @@ class CodeWebViewer(ServoView):
                 logger.exception("[render-v2] 前缀切片渲染失败，本批保持纯文本")
                 return False
         self._v2_live_key = live_key_now
-        self._v2_live_sent = live_text
+        visible_live_text = _tail_before_unclosed_block(live_text)
+        self._v2_live_sent = visible_live_text
         self._v2_live_formalized_len = slice_to
         self._last_rendered_markdown = self._markdown_text
         self._height_report_pending = True
@@ -9957,6 +10092,7 @@ class CodeWebViewer(ServoView):
             return True
         tail = live_text[slice_to:]
         tail_html = self._v2_live_tail_html(tail, reasoning=live_reasoning)
+        tail_payload = tail if live_reasoning else tail_html
         if not self.__dict__.get("_has_charts", False):
             self._mark_has_charts(seg_html)
             if tail_html:
@@ -9966,6 +10102,7 @@ class CodeWebViewer(ServoView):
         # 尾部格式化会白白多等一个时间窗口。
         self._v2_live_tail_done_len = len(tail)
         self._v2_live_tail_done_ts = time.monotonic()
+        self._v2_live_fence_pos = -1 if live_reasoning else _first_unclosed_chart_fence_pos(tail)
         # 容器必须按归属选：思考块（简洁模式 home=tool-content）切到正文容器会
         # 让限高/样式选择器全部命不中（2026-11-02 思考预览无限高根因之一）。
         _container = "tool-content" if (live_reasoning and ctx.compact and not ctx.inline_groups) else "content-placeholder"
@@ -9978,7 +10115,7 @@ class CodeWebViewer(ServoView):
                 + ","
                 + json.dumps(seg_html).decode("utf-8")
                 + ","
-                + json.dumps(tail_html or tail).decode("utf-8")
+                + json.dumps(tail_payload).decode("utf-8")
                 + ","
                 + ("true" if tail_html else "false")
                 + ","
@@ -10005,6 +10142,7 @@ class CodeWebViewer(ServoView):
         self._v2_live_whole_done_len = 0
         self._v2_live_tail_done_len = 0
         self._v2_live_tail_done_ts = 0.0
+        self._v2_live_fence_pos = -1
         self._v2_live_tail_html_pending = None
         self._v2_live_finalize_requested = False
 
@@ -10086,7 +10224,8 @@ class CodeWebViewer(ServoView):
         内嵌时它随活动块整体替换/正式化一起消失重建，独立块 key 恒定、位置稳定。
         """
         cls = "v2-live-text think-compact" if reasoning else "v2-live-text"
-        return f'<div class="{cls}">{escape(text)}</div>'
+        visible_text = text if reasoning else _tail_before_unclosed_block(text)
+        return f'<div class="{cls}">{escape(visible_text)}</div>'
 
     def _v2_live_tail_html(self, text: str, reasoning: bool) -> str:
         """未闭合尾部的行内渲染 HTML（``.v2-live-text`` 的内容部分）。
@@ -10121,11 +10260,28 @@ class CodeWebViewer(ServoView):
             需要重渲时返回新的行内 HTML；否则 None（本批保持既有 DOM）。
         """
         now = time.monotonic()
+        fence_pos = _first_unclosed_chart_fence_pos(text)
+        prior_pos = self.__dict__.get("_v2_live_fence_pos", -1)
+        if fence_pos >= 0:
+            timer = self.__dict__.get("_v2_tail_settle_timer")
+            if timer is not None:
+                timer.stop()
+            self._v2_tail_settle_key = None
+            if fence_pos == prior_pos:
+                return None
+            html = self._v2_live_tail_html(text, reasoning=False)
+            if html:
+                self._v2_live_fence_pos = fence_pos
+                self._v2_live_tail_done_len = len(text)
+                self._v2_live_tail_done_ts = now
+                return html
+            return None
+        self._v2_live_fence_pos = -1
         # 用 __dict__.get 而非 getattr(..., 默认)：PyQt5 未初始化 wrapper（测试
         # 桩用 __new__ 构造）上 getattr 缺属性会抛 RuntimeError 而不是走默认值。
         grown = len(text) - self.__dict__.get("_v2_live_tail_done_len", 0)
         since = now - self.__dict__.get("_v2_live_tail_done_ts", 0.0)
-        if grown < self._TAIL_INLINE_MIN_DELTA and since < self._TAIL_INLINE_MIN_INTERVAL_S:
+        if prior_pos < 0 and grown < self._TAIL_INLINE_MIN_DELTA and since < self._TAIL_INLINE_MIN_INTERVAL_S:
             # 段尾暂停（无后续 chunk）时降载门限会让含 markdown 标记的尾部源码
             # 永久滞留，直到 finish 才格式化（用户可见「部分正文没渲染」）。
             # 安排一次性兜底：降载窗口到期后补渲一次，等价于 v1 的安全定时器。
@@ -10164,6 +10320,8 @@ class CodeWebViewer(ServoView):
     def _on_v2_tail_settle(self):
         """段尾兜底回调：绕过降载门限，把当前尾部 markdown 强制渲染一次。"""
         key = self.__dict__.pop('_v2_tail_settle_key', None)
+        if self.__dict__.get("_v2_live_fence_pos", -1) >= 0:
+            return
         if not key or key != self._v2_live_key or not self._streaming or not self._render_v2:
             return
         tail = self._v2_live_sent[self._v2_live_formalized_len:]
@@ -10411,18 +10569,22 @@ class CodeWebViewer(ServoView):
                 base = tool_ops.base
                 tool_ops = PatchOps(base, tool_ops.delete, self._v2_last.tool[base:base + len(tool_ops.items)])
             self._v2_live_key = live_key_now
-            self._v2_live_sent = live_text
+            self._v2_live_sent = _tail_before_unclosed_block(live_text)
             self._v2_live_formalized_len = len(live_text)
             self._v2_live_whole_done_len = len(live_text)
             self._v2_live_formalize_ts = time.monotonic()
         elif live_index is not None:
             # 纯文本尾态：活动块不跑 markdown，其余块照常（缓存命中）
             # 新消息或分组末尾首次追加正文才拆首批；已有节点重建时恢复全文。
+            # 未闭合的 widget / 图表 fence 内是实现源码。只把 fence 起点之前的
+            # 前缀交给 live DOM，闭合后再由切片或尾部 Markdown 一次性渲染成组件。
+            visible_live_text = live_text if live_reasoning else _tail_before_unclosed_block(live_text)
             new_prose = (first_render and len(blocks) == 1) or (
                 not force_full and self._v2_last is not None and live_index >= self._v2_last.total_blocks
             )
             first_burst = new_prose and not live_reasoning and len(live_text) > 8
             initial_text = live_text[:8] if first_burst else live_text
+            visible_initial_text = initial_text if live_reasoning else _tail_before_unclosed_block(initial_text)
             mr = render_message(
                 blocks,
                 ctx,
@@ -10430,19 +10592,19 @@ class CodeWebViewer(ServoView):
                 char_count=True,
                 cache=self._block_cache,
                 live_index=live_index,
-                live_html=self._v2_live_html(initial_text, reasoning=live_reasoning),
+                live_html=self._v2_live_html(visible_initial_text, reasoning=live_reasoning),
                 previous=None if force_full else self._v2_last,
             )
             content_ops, tool_ops = diff_message(None if force_full else self._v2_last, mr)
             self._v2_last = mr
             if first_burst:
                 self._v2_first_reveal_until = time.monotonic() + 0.6
-                live_delta = live_text[len(initial_text):]
+                live_delta = visible_live_text[len(visible_initial_text):]
                 self._v2_live_whole_done_len = len(live_text)
             elif self._v2_live_key == live_key_now:
                 # 同块续写：只下发新增文本（首帧 / force_full 时 html 已含全量）
-                if live_text.startswith(self._v2_live_sent):
-                    live_delta = live_text[len(self._v2_live_sent) :]
+                if visible_live_text.startswith(self._v2_live_sent):
+                    live_delta = visible_live_text[len(self._v2_live_sent) :]
             else:
                 # 首帧 / 重置：节点里已灌入全量纯文本，整块 formalize 的增量基准
                 # 从当前长度起算（否则下一批立刻被判「新增 ≥256」→ 白跑一次 O(n)
@@ -10451,7 +10613,7 @@ class CodeWebViewer(ServoView):
                 self._v2_live_whole_done_len = len(live_text)
             reveal_tail = new_prose or (not force_full and self._v2_live_key == live_key_now)
             self._v2_live_key = live_key_now
-            self._v2_live_sent = live_text
+            self._v2_live_sent = visible_live_text
             # [B6] 尾部行内格式化：_extract_closed_segments 对无空行的中文长段落
             # 切不出任何闭合段（stable=0），光靠前缀切片救不了 —— 这类文本占大
             # 模型输出的大头，必须在尾态通道里直接升级成行内 HTML。
@@ -10573,6 +10735,7 @@ class CodeWebViewer(ServoView):
                 "document.querySelectorAll('.echarts-container').forEach(function(el){"
                 "window._disposeChartNode(el);el._chartStashed=false;});}"
                 "}catch(e){}"
+                "if(typeof window._v2PrepareWidgetCarry==='function')window._v2PrepareWidgetCarry();"
                 # force_full 会整页清空两个容器：清空后 patchBlocks 重建的新节点
                 # 带默认折叠态与空 lazy body → 展开的思考/工具卡又抹平，且 body
                 # 要走一次 Python 往返重灌（可见的塌陷-回弹）。清空前按稳定身份
@@ -10627,6 +10790,7 @@ class CodeWebViewer(ServoView):
                 + (",true);" if reveal_tail else ",false);")
             )
         if force_full:
+            js.append("if(typeof window._v2FinishWidgetCarry==='function')window._v2FinishWidgetCarry();")
             # 清空后：先回填折叠态/body（插入时即终态），再还原滚动位置。
             # 两者都必须在 _v2AfterPatch 之前（它里面的搬移还会再动一次高度）。
             js.append(

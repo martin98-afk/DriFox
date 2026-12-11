@@ -35,6 +35,7 @@ def test_has_unclosed_chart_fence_basic():
     assert not _has_unclosed_chart_fence("正文没有 fence"), "无 fence 应为 False"
     assert _has_unclosed_chart_fence("```echarts\n{\"x\":1}"), "未闭合 echarts 应为 True"
     assert not _has_unclosed_chart_fence("```echarts\n{\"x\":1}\n```\n正文"), "已闭合应为 False"
+    assert not _has_unclosed_chart_fence("```widget\n<div>ok</div>\n```"), "末尾闭合围栏应为 False"
     assert _has_unclosed_chart_fence("```echarts\noption = 1\n\nseries = 2"), "含空行未闭合应为 True"
 
 

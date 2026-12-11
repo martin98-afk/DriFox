@@ -265,6 +265,69 @@ def test_tail_refresh_emits_js(monkeypatch):
     assert v._perform_update_v2() is True
     assert "_v2LiveTailHtml" in _all_js(v)
 
+
+def test_tail_html_reuses_interactive_fence_nodes():
+    """尾部重渲不得通过 innerHTML 销毁已装配的 widget iframe。"""
+    root = __import__("pathlib").Path(__file__).resolve().parents[2]
+    src = root / "app" / "widgets" / "card_viewers.py"
+    code = src.read_text(encoding="utf-8")
+    i = code.find("window._replaceLiveTailHtml = function")
+    j = code.find("window._v2LiveSplit = function", i)
+    assert i > 0 and j > i
+    seg = code[i:j]
+    assert "data-widget-src" in seg
+    assert "moveBefore" in seg
+    assert "live.innerHTML = html" not in seg
+
+    core = (root / "app/widgets/card_render_core.py").read_text(encoding="utf-8")
+    version_line = next(line for line in core.splitlines() if line.startswith("_SKELETON_CACHE_VERSION = "))
+    assert int(version_line.split("=", 1)[1].strip()) >= 157, "骨架函数变化必须使旧缓存失效"
+
+
+def test_open_widget_fence_source_is_not_revealed(monkeypatch):
+    """widget 围栏未闭合时，源码不得经 live HTML 或切片回退路径泄漏。"""
+    from app.widgets.card_render_core import _tail_before_unclosed_block
+
+    source = "图表说明。\n\n```widget\n<div>SECRET_WIDGET_SOURCE</div>"
+    visible = _tail_before_unclosed_block(source)
+    assert visible == "图表说明。\n\n"
+    assert "SECRET_WIDGET_SOURCE" not in CodeWebViewer._v2_live_html(source)
+
+    viewer = _make_viewer(monkeypatch, [])
+    rendered_tail = viewer._v2_live_tail_html(source, reasoning=False)
+    assert "图表说明" in rendered_tail
+    assert "chart-streaming" in rendered_tail, "占位应保留到围栏闭合"
+    assert "SECRET_WIDGET_SOURCE" not in rendered_tail
+
+    closed = source + "\n```"
+    assert "data-widget-src" in viewer._v2_live_tail_html(closed, reasoning=False)
+
+
+def test_open_widget_placeholder_stays_until_fence_closes(monkeypatch):
+    viewer = _make_viewer(monkeypatch, [])
+    class _SettleTimer:
+        stopped = False
+
+        def stop(self):
+            self.stopped = True
+
+    timer = _SettleTimer()
+    viewer._v2_tail_settle_timer = timer
+    viewer._v2_tail_settle_key = "live:0"
+    opening = "```widget\n<div>SECRET_WIDGET_SOURCE"
+    placeholder = viewer._v2_live_tail_refresh(opening)
+    assert placeholder and "chart-streaming" in placeholder
+    assert timer.stopped
+    assert viewer._v2_tail_settle_key is None
+    assert viewer._v2_live_tail_refresh(opening + " more source") is None
+
+    viewer._v2_tail_settle_key = "live:0"
+    viewer._on_v2_tail_settle()
+    assert viewer.__dict__.get("_v2_tail_settle_key") is None
+
+    completed = viewer._v2_live_tail_refresh(opening + "</div>\n```")
+    assert completed and "data-widget-src" in completed
+
 # ── C. 高度上报：揭示期间逐帧报高 ────────────────────────────────────
 
 def test_reveal_js_declares_report_throttle():
@@ -367,16 +430,15 @@ def test_tail_refresh_renders_only_unsliced_tail(monkeypatch):
     assert v._perform_update_v2() is True
     assert v._v2_live_formalized_len > 0, "闭合段必须切片推进"
 
-    # 第三轮：尾部增长超过降载阈值，触发 _v2LiveTailHtml
+    # 第三轮：未闭合 fence 继续增长，源码仍留在 Python 侧，不下发到 live DOM。
     v._page.js_calls.clear()
     v._needs_full_render = False
     blocks[0]["text"] = head + unclosed + "0123456789" * 440
     assert v._perform_update_v2() is True
     js = _all_js(v)
-    assert "_v2LiveTailHtml" in js
-    tail_arg = js[js.index("_v2LiveTailHtml") :]
-    assert "第一段标记内容" not in tail_arg, "已切片前缀不得进入 live 尾"
-    assert "echart-" not in tail_arg, "已渲染图表不得在 live 尾重复"
+    assert "_v2LiveTailHtml" not in js
+    assert "language-echarts" not in js, "未闭合图表源码不得回退成代码块"
+    assert unclosed not in v._v2_live_sent, "未闭合围栏源码不得记为已发送文本"
 
 
 def test_tool_completion_and_live_slice_arrive_together(monkeypatch):

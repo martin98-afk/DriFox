@@ -2152,7 +2152,8 @@ def _has_unclosed_chart_fence(text: str) -> bool:
     # [PERF] 只搜尾部窗口（见 _PARTIAL_FENCE_TAIL_WINDOW 注释）：该正则尾锚定，
     # 命中位置必在串尾，全量 search 与窗口 search 语义严格等价，但前者是 O(n)
     # 逐位回溯（390KB 7.4ms/次），后者 O(1)。
-    if _PARTIAL_FENCE_TAIL_RE.search(text[-_PARTIAL_FENCE_TAIL_WINDOW:]):
+    partial_tail = _PARTIAL_FENCE_TAIL_RE.search(text[-_PARTIAL_FENCE_TAIL_WINDOW:])
+    if partial_tail and partial_tail.group().strip() not in ("```", "~~~"):
         return True
     if "```" not in text and "~~~" not in text:
         return False
@@ -2174,7 +2175,9 @@ def _has_unclosed_chart_fence(text: str) -> bool:
         elif marker and stripped.startswith(marker):
             inside = False
             chart = False
-    return inside and chart
+    # 单独三个围栏符也可能是新开栏。只有已经配对的闭合行才能立刻撤占位。
+    return inside and (chart or partial_tail is not None)
+
 
 def _contains_render_fence(text: str) -> bool:
     """文本里是否出现渲染型 fence 开栏行（```echarts / ```widget …）。
@@ -4055,7 +4058,14 @@ _SKELETON_CACHE_MAX = 48
 # 仍返回旧 scrollHeight，导致 Qt 外层卡片暂时保留大片空白。
 # v155：整卡绘制起点固定到 Servo 视口，折叠标题获取焦点时保持 Qt 分段坐标。
 # v156：高度通道与折叠动画共用的 DOM 骨架协议。
-_SKELETON_CACHE_VERSION = 156
+# v157：尾部行内重渲改 _replaceLiveTailHtml —— 替换前把已装配的
+#   ```widget / html 围栏节点迁入新树，不再由 live.innerHTML 直接销毁
+#   iframe（图表变白、动画从头播放的物理来源）。旧骨架无此函数，
+#   card_viewers 调它会静默 no-op，必须失效缓存。
+# v158：force_full 清容器前暂存已装配的 widget iframe，patchBlocks 按内容键迁回，
+#   避免全量补渲 / ctx 切换重载仍在消息里的 iframe。
+# v159：流式补丁在已挂载的 iframe 两侧更新 DOM，保留其父节点和绘制状态。
+_SKELETON_CACHE_VERSION = 159
 
 
 def _js_literal(value) -> str:
