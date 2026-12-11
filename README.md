@@ -381,7 +381,7 @@ plugins/<功能插件>/        # 11 个内置功能插件
 |------|------|
 | **文件** | read, write, edit, multi_edit, grep, list, glob, scan_repo, stage_files |
 | **终端** | bash, background_task |
-| **交互 / 技能 / MCP** | question, skill, manage_skill, mcp_manage, upload_file |
+| **交互 / 技能 / MCP** | question, skill, manage_skill, mcp_manage |
 | **子智能体 / 团队** | subagent_para, subagent_status, subagent_thread, team_send_message, team_manage, team_task |
 | **诊断** | get_diagnostics, lsp |
 | **任务与计划** | todowrite, todoread, update_handoff |

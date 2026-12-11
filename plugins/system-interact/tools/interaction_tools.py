@@ -2,8 +2,8 @@
 """
 系统工具插件 — 交互与系统（平台服务）
 
-skill / manage_skill / mcp_manage / upload_file：
-技能库、MCP 客户端、Gitee 上传是平台能力，
+skill / manage_skill / mcp_manage：
+技能库、MCP 客户端是平台能力，
 impl 通过 tool_ctx["services"] / tool_ctx["capabilities"] 调用，工具层逻辑在插件内。
 """
 import re
@@ -13,7 +13,6 @@ from app.plugins.sdk import ToolResult
 from app.plugins.sdk import make_summarize_from_preview
 
 GROUP_INTERACTION = "交互与技能"
-GROUP_SYSTEM = "系统与上传"
 
 
 _SKILL_SCHEMA = {
@@ -406,29 +405,6 @@ def _mcp_manage_impl(tool_ctx, **kwargs):
     return ToolResult(True, content=f"MCP 服务器 '{name}' 的临时开启已关闭，子进程已回收。")
 
 
-_UPLOAD_FILE_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "upload_file",
-        "description": "上传文件到 Gitee 仓库，返回下载链接。用于 gateway 远程调用；勿滥用，注意敏感信息。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "local_path": {"type": "string", "description": "文件路径(绝对/相对workdir)"},
-            },
-            "required": ["local_path"],
-        },
-    },
-}
-
-
-def _upload_file_impl(tool_ctx, **kwargs):
-    # 经能力池取上传能力（manifest 声明裁剪 + 审计），不走 services 旧键
-    upload = (tool_ctx or {}).get("capabilities", {}).get("net.upload")
-    if upload is None:
-        return ToolResult(False, error="上传服务不可用（net.upload 能力未授权或未注册）")
-    return upload(local_path=kwargs.get("local_path", ""))
-
 
 # ========== preview 闭包（inline 卡/折叠头自然语言预览，随插件定义） ==========
 
@@ -494,9 +470,4 @@ def register(registry):
         preview=_preview_mcp_manage,
         summarize=make_summarize_from_preview(_preview_mcp_manage),
         metadata={"no_offload": True},  # 服务器列表小且结构化，落盘无收益
-    )
-    registry.register(
-        "upload_file", _UPLOAD_FILE_SCHEMA, impl=_upload_file_impl,
-        danger="dangerous", icon="upload-file", cn_name="上传文件",
-        group=GROUP_SYSTEM, description="上传本地文件到Gitee",
     )
