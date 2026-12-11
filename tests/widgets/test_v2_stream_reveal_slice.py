@@ -369,7 +369,7 @@ def test_live_split_initializes_embedded_fences():
     src = __import__("pathlib").Path(__file__).resolve().parents[2] / "app" / "widgets" / "card_viewers.py"
     code = src.read_text(encoding="utf-8")
     i = code.find("window._v2LiveSplit = function")
-    j = code.find("正式化换 key", i)
+    j = code.find("window._v2ScrollSnap", i)
     assert i > 0 and j > i
     seg = code[i:j]
     for fn in ("_initEchartsIn", "renderMermaidBlocks", "renderKatexBlocks", "_runFenceAssets", "_initWidgets"):

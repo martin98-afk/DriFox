@@ -90,12 +90,9 @@ from app.utils.utils import get_font_family_css, get_icon
 from app.utils._startup_probe import trace_enabled as _diag_trace_enabled
 from app.widgets.chart_svg import CHART_SVG_SCRIPT, svg_motion_script
 from app.widgets.render import (
-    CHAR_COUNT_KEY,
     HOME_CONTENT,
     KIND_TEXT,
     BlockCache,
-    BlockRender,
-    MessageRender,
     RenderCtx,
     active_block_index,
     diff_message,
@@ -933,14 +930,12 @@ class CodeWebViewer(ServoView):
         # ── [B5.2] 流式活动块纯文本尾态 ──
         # 活动 text 块流式期间不走 markdown 全量重渲（那是 O(n²)：每批渲染
         # + 传输全量 HTML，实测 30KB 回答累计 7.9~14.6MB / 4.5~5.1s），改为
-        # 「live 纯文本节点 + 增量 append」，安全边界处整块正式化一次。
+        # 「live 纯文本节点 + 增量 append」，只在空行边界结算已闭合前缀。
         # _v2_live_sent: 已下发到 JS 的文本（增量 = text[len(sent):]）
-        # _v2_live_formalize_ts: 上次正式化时刻（monotonic，节流用）
         self._v2_first_reveal_until = 0.0
         self._v2_live_key = ""
         self._v2_live_sent = ""
         self._v2_live_formalized_len = 0
-        self._v2_live_formalize_ts = 0.0
         # 活动块已定型标记：工具调用开始时由 MessageCard 置位，下一帧把
         # 纯文本尾态整块正式化（见 mark_live_tail_finalized）
         self._v2_live_finalize_requested = False
@@ -954,8 +949,6 @@ class CodeWebViewer(ServoView):
         self._v2_tail_settle_timer = QTimer(self)
         self._v2_tail_settle_timer.setSingleShot(True)
         self._v2_tail_settle_timer.timeout.connect(self._on_v2_tail_settle)
-        # 上次「整块 formalize」时的文本长度（与 formalized_len 语义不同）
-        self._v2_live_whole_done_len = 0
         # [PERF] 工具结果 markdown 缓存：tool_call_id → <tool>...</tool> markdown 字符串
         # 已完成的工具块的 markdown 只計算一次，後續增量渲染跳過昂貴的
         # _sanitize_result + sorted() + JSON 序列化，直接拼接緩存結果。
@@ -6336,11 +6329,13 @@ class CodeWebViewer(ServoView):
                 const widgetKey = el => el.dataset.htmlKey || el.dataset.widgetSrc;
                 // Servo 移动已连接的 iframe 祖先也会重载子页面。流式追加时把已完成的
                 // 围栏留在原父节点，只在它们之间更新文字、占位和新图表。
-                function updateAroundWidgets(parent, next) {{
-                    const mounted = Array.from(parent.querySelectorAll(widgetSelector));
+                function updateAroundWidgets(parent, next, includeCharts = false) {{
+                    const selector = includeCharts ? widgetSelector + ',.echarts-container,.mermaid-block' : widgetSelector;
+                    const keyOf = el => widgetKey(el) || window._chartKeyOf(el);
+                    const mounted = Array.from(parent.querySelectorAll(selector));
                     if (!mounted.length || mounted.some(el => el.parentNode !== parent)) return false;
-                    const slots = Array.from(next.querySelectorAll(widgetSelector));
-                    if (!mounted.every((el, i) => slots[i]?.parentNode === next && widgetKey(el) === widgetKey(slots[i]))) {{
+                    const slots = Array.from(next.querySelectorAll(selector));
+                    if (!mounted.every((el, i) => slots[i]?.parentNode === next && keyOf(el) === keyOf(slots[i]))) {{
                         return false;
                     }}
                     const anchors = new Set(mounted);
@@ -6684,16 +6679,6 @@ class CodeWebViewer(ServoView):
                     if (!text) return false;
                     var node = window._v2LiveNode(containerId, key);
                     if (!node) return false;
-                    var live = node.querySelector(':scope > .v2-live-text');
-                    if (!live) {{
-                        // 正式化后的节点只有 markdown 产物：新建 live 尾接在其后，
-                        // 后续增量继续追加（视觉上等同段落续写）。字符统计占位
-                        // 必须留在末尾（#char-count），live 插在它前面。
-                        live = document.createElement('div');
-                        live.className = 'v2-live-text' + (reasoning ? ' think-compact' : '');
-                        var cnt = node.querySelector(':scope > #char-count');
-                        if (cnt) node.insertBefore(live, cnt); else node.appendChild(live);
-                    }}
                     const targets = window._v2tw.richTargets;
                     while (targets.length && text.length) {{
                         const target = targets[targets.length - 1];
@@ -6704,12 +6689,31 @@ class CodeWebViewer(ServoView):
                         if (!target.remaining) targets.pop();
                     }}
                     if (!text) return true;
-                    // 增量挂到同一个文本节点上（复用其尾部文本节点）
-                    var tailNode = live.lastChild;
+                    var live = node.querySelector(':scope > .v2-live-text');
+                    if (!live) {{
+                        // 正式化后的节点只有 markdown 产物：新建 live 尾接在其后，
+                        // 后续增量继续追加（视觉上等同段落续写）。字符统计占位
+                        // 必须留在末尾（#char-count），live 插在它前面。
+                        live = document.createElement('div');
+                        live.className = 'v2-live-text' + (reasoning ? ' think-compact' : '');
+                        var cnt = node.querySelector(':scope > #char-count');
+                        if (cnt) node.insertBefore(live, cnt); else node.appendChild(live);
+                    }}
+                    // 续写落在最后一个正文段内。strong / a 等行内格式在原边界结束。
+                    let dest = live;
+                    if (live.classList.contains('v2-live-html')) {{
+                        let block = live.lastElementChild;
+                        while (block && block.matches('blockquote,ul,ol,li') && block.lastElementChild
+                               && block.lastElementChild.matches('blockquote,ul,ol,li,p')) {{
+                            block = block.lastElementChild;
+                        }}
+                        if (block && block.matches('p,li,h1,h2,h3,h4,h5,h6')) dest = block;
+                    }}
+                    var tailNode = dest.lastChild;
                     if (tailNode && tailNode.nodeType === 3) {{
                         tailNode.appendData(text);
                     }} else {{
-                        live.appendChild(document.createTextNode(text));
+                        dest.appendChild(document.createTextNode(text));
                     }}
                     // 思考尾态是限高窗口（CSS: .v2-live-text.think-compact）：
                     // 追加后必须滚到底，窗口内始终是最新文字（与 .think-streaming-live 同语义）
@@ -6722,7 +6726,7 @@ class CodeWebViewer(ServoView):
                     st.raf = 0;
                     if (!st.buf) return;
                     var now = (typeof ts === 'number' && ts > 0) ? ts : performance.now();
-                    st.credit += Math.min(64, Math.max(0, now - st.last)) * st.charsPerMs;
+                    st.credit += Math.min(32, Math.max(0, now - st.last)) * st.charsPerMs;
                     st.last = now;
                     var n = Math.min(st.buf.length, Math.floor(st.credit));
                     if (!n) {{
@@ -6738,11 +6742,13 @@ class CodeWebViewer(ServoView):
                     // 逐帧追加必须跟上滚底与高度上报：v2 的 body 滚底原本只在
                     // _v2AfterPatch 里做（每批一次），帧级揭示下漏掉就会看到文字
                     // 被 body 上限裁掉、卡片高度憋到下一批才追。
-                    window._suppressScrollEvent = true;
-                    try {{ if (typeof _autoScrollStreamingBody === 'function') _autoScrollStreamingBody(); }} catch (e) {{}}
-                    window._prevScrollTop = document.body.scrollTop;
-                    window._autoScrollTime = performance.now();
-                    window._suppressScrollEvent = false;
+                    if (!document.documentElement.classList.contains('dfx-full-card')) {{
+                        window._suppressScrollEvent = true;
+                        try {{ if (typeof _autoScrollStreamingBody === 'function') _autoScrollStreamingBody(); }} catch (e) {{}}
+                        window._prevScrollTop = document.body.scrollTop;
+                        window._autoScrollTime = performance.now();
+                        window._suppressScrollEvent = false;
+                    }}
                     if (!st.buf || now - (st.reportedAt || 0) >= st.REPORT_MS) {{
                         st.reportedAt = now;
                         if (typeof reportHeightDebounced === 'function') reportHeightDebounced();
@@ -6791,8 +6797,8 @@ class CodeWebViewer(ServoView):
                         reportHeightDebounced();
                         return true;
                     }}
-                    // 零星 token 迅速跟上，大包约 300ms 消化；密集小帧共享小数字符预算。
-                    st.charsPerMs = Math.max(0.10, st.buf.length / 300);
+                    // 短批及时显示；较大的积压分摊到更多帧，慢帧也限制单次补写量。
+                    st.charsPerMs = Math.max(0.10, st.buf.length / 650);
                     if (!st.raf) {{
                         st.credit = 0;
                         st.last = performance.now();
@@ -6820,7 +6826,7 @@ class CodeWebViewer(ServoView):
                     }} catch (e) {{ saved.clear(); }}
                     var next = document.createElement('div');
                     next.innerHTML = html;
-                    if (updateAroundWidgets(live, next)) return;
+                    if (updateAroundWidgets(live, next, true)) return;
                     live.appendChild(next);
                     if (saved.size && typeof next.moveBefore === 'function') {{
                         try {{
@@ -6848,6 +6854,50 @@ class CodeWebViewer(ServoView):
                     }}
                     next.remove();
                 }};
+                // 替换当前尾段时只撤回它尚未显示的字，已切片段仍按原顺序逐帧写入。
+                function beginTailReveal(containerId, key, live) {{
+                    const st = window._v2tw;
+                    if (st.key !== key || st.cid !== containerId) {{
+                        window._v2LiveFlush();
+                        st.key = key;
+                        st.cid = containerId;
+                        st.node = null;
+                    }}
+                    st.richTargets = st.richTargets.filter(t => t.node.isConnected && !live?.contains(t.node));
+                    const retained = st.richTargets.reduce((n, t) => n + t.remaining, 0);
+                    st.buf = st.buf.slice(0, retained);
+                    return live?.textContent.length || 0;
+                }}
+                // 消费旧尾段已显示的字数；格式节点保存原位，组件子树完整交给各自的初始化器。
+                function revealProse(root, shown, containerId, key) {{
+                    const allowed = 'p,strong,b,em,i,a,code,br,del,h1,h2,h3,h4,h5,h6,ul,ol,li,blockquote';
+                    const targets = [];
+                    const pending = [];
+                    function visit(node) {{
+                        if (node.nodeType === 3) {{
+                            const keep = Math.min(shown, node.length);
+                            shown -= keep;
+                            if (keep < node.length) {{
+                                const rest = node.substringData(keep, node.length - keep);
+                                node.deleteData(keep, rest.length);
+                                targets.push({{node, remaining: rest.length}});
+                                pending.push(rest);
+                            }}
+                        }} else if (node.nodeType === 1 && node.matches(allowed)
+                                   && !node.hasAttribute('class')) {{
+                            for (const child of node.childNodes) visit(child);
+                        }} else {{
+                            shown = Math.max(0, shown - (node.textContent || '').length);
+                        }}
+                    }}
+                    for (const child of root.childNodes) visit(child);
+                    if (pending.length) {{
+                        const st = window._v2tw;
+                        st.richTargets = targets.reverse().concat(st.richTargets);
+                        window._v2LiveAppend(containerId, key, pending.join(''), false);
+                    }}
+                    return shown;
+                }}
                 window._v2LiveTailHtml = function (containerId, key, html, reveal) {{
                     var node = window._v2LiveNode(containerId, key);
                     if (!node) return false;
@@ -6858,13 +6908,10 @@ class CodeWebViewer(ServoView):
                         var cnt = node.querySelector(':scope > #char-count');
                         if (cnt) node.insertBefore(live, cnt); else node.appendChild(live);
                     }}
-                    const shown = live.textContent.length;
-                    const st = window._v2tw;
-                    if (st.key === key && st.cid === containerId) window._v2LiveDrop();
-                    else window._v2LiveFlush();
+                    const shown = beginTailReveal(containerId, key, live);
                     window._replaceLiveTailHtml(live, html);
                     live.classList.add('v2-live-html');
-                    st.node = node;
+                    window._v2tw.node = node;
                     // 🐛 2026-12-11 流式期间首个 widget 永不初始化：_render_inline_tail
                     // 会把已闭合的 ```widget 围栏升级成 .drifox-widget 容器（
                     // _promote_render_fences_html），但本函数此前只做 innerHTML 注入，
@@ -6879,42 +6926,20 @@ class CodeWebViewer(ServoView):
                         if (typeof window._runFenceAssets === 'function') window._runFenceAssets([live]);
                         if (typeof window._initWidgets === 'function') window._initWidgets([live]);
                     }} catch (err) {{}}
-                    // 只揭示普通 Markdown 的字形；图表、公式及插件组件整体挂载。
-                    if (reveal && !live.querySelector(':not(p,strong,b,em,i,a,code,br,del,h1,h2,h3,h4,h5,h6,ul,ol,li,blockquote)')) {{
-                        const walker = document.createTreeWalker(live, NodeFilter.SHOW_TEXT);
-                        const pending = [];
-                        let keep = shown;
-                        while (walker.nextNode()) {{
-                            const t = walker.currentNode;
-                            const visible = Math.min(keep, t.length);
-                            keep -= visible;
-                            if (visible === t.length) continue;
-                            const rest = t.substringData(visible, t.length - visible);
-                            t.deleteData(visible, rest.length);
-                            pending.push(rest);
-                            st.richTargets.push({{node: t, remaining: rest.length}});
-                        }}
-                        st.richTargets.reverse();
-                        window._v2LiveAppend(containerId, key, pending.join(''), false);
-                    }}
+                    if (reveal) revealProse(live, shown, containerId, key);
                     return true;
                 }};
                 // 前缀切片结算：把「刚闭合的段」按 markdown 落成节点内的一个
                 // .v2-live-part，并把纯文本尾重置为「尚未正式化的部分」。
-                // 为什么由 Python 下发 tail 全文而不是「剥掉前 N 个字符」：切片后
-                // tail 只剩下几百字（前缀已被吃掉），全量下发是 O(tail) 而非
-                // O(n)；而按字符数记账会与揭示缓冲里未上屏的文本错位（buf 里的
-                // 字符在 Python 侧已计入 live_text，但 DOM 上还没有），记账一旦
-                // 算错就是可见的丢字/重复。语义直给：先 flush 让 DOM 与 Python
-                // 对齐，再按 Python 认定的内容重置。
+                // Python 给出闭合段与剩余尾部，Servo 把当前可见进度映射到新节点。
                 // tailIsHtml：尾部已由 Python 侧行内渲染（_render_inline_tail），
                 // 此时用 innerHTML 注入让 `**加粗**` / `# 标题` 立刻变成格式，
                 // 而不是等段落闭合。false 时按纯文本处理（保留换行）。
                 window._v2LiveSplit = function (containerId, key, html, tailText, tailIsHtml, reasoning) {{
-                    window._v2LiveFlush();
                     var node = window._v2LiveNode(containerId, key);
                     if (!node) return false;
                     var live = node.querySelector(':scope > .v2-live-text');
+                    let shown = beginTailReveal(containerId, key, live);
                     // 🐛 2026-12-11 切片偶尔把已渲染的 widget 闪一下：上次
                     // _v2LiveTailHtml 把 ```widget 容器装进了 live（并已初始化出
                     // iframe），本次切片覆盖 live.innerHTML 会销毁那个 iframe，
@@ -6943,7 +6968,7 @@ class CodeWebViewer(ServoView):
                         var part = document.createElement('div');
                         part.className = 'v2-live-part';
                         part.innerHTML = html;
-                        if (live && updateAroundWidgets(live, part)) {{
+                        if (live && updateAroundWidgets(live, part, true)) {{
                             part = live;
                             part.className = 'v2-live-part';
                             live = null;
@@ -6965,6 +6990,7 @@ class CodeWebViewer(ServoView):
                                 }}
                             }} catch (_me) {{}}
                         }}
+                        shown = revealProse(part, shown, containerId, key);
                         // 切片段内的图表/公式/插件 fence 就地初始化：
                         // patchBlocks 与 updateTailHtml 都有这四连，切片路径此前
                         // 缺失 → 容器插进 DOM 却没人 init，一直空白到下一次整块
@@ -6993,6 +7019,7 @@ class CodeWebViewer(ServoView):
                         // 段落语义），避免模板缩进把文本撑出多余空白。
                         window._replaceLiveTailHtml(live, tailText);
                         live.classList.add('v2-live-html');
+                        revealProse(live, shown, containerId, key);
                         window._initWidgets([live]);
                     }} else {{
                         live.textContent = tailText;
@@ -7003,12 +7030,6 @@ class CodeWebViewer(ServoView):
                     if (st) st.node = node;
                     return true;
                 }};
-                // 正式化换 key：patchBlocks 按正式化指纹 key 建节点，而 Python 侧
-                // 落库基线要保有恒定 live key（否则下一批判定块被替换，O(n²) 又回来）。
-                // 两个 key 对不上会让 _v2LiveNode 查不到节点 → _v2LiveAppend 静默
-                // 返回 false → 文本卡在「已下发未上屏」，直到下次整块重灌才冒出来
-                // （用户可见「大批未渲染文本」）。解法不在 JS 侧改名，而是 Python
-                // 侧下发前就把 ops 的 key 换成 live key（见 _v2_live_rewrite_ops）。
                 // ===== B5.1.5 v2 整页清空时的滚动位置保全 =====
                 // force_full（首次接管 / ctx 维度变化 / 工具完成指纹变化）会执行
                 // `_c1.innerHTML=''` 整页清空：清空瞬间 scrollHeight 归零，浏览器把
@@ -7299,7 +7320,9 @@ class CodeWebViewer(ServoView):
                         }}
                         if (streaming === true && typeof _scrollToolContentToBottom === 'function') _scrollToolContentToBottom();
                         // 图表替换占位块也会撑高正文，即使本批没有逐帧追加的文字。
-                        if (!window._userScrolledWithin) document.body.scrollTop = document.body.scrollHeight;
+                        if (!document.documentElement.classList.contains('dfx-full-card') && !window._userScrolledWithin) {{
+                            document.body.scrollTop = document.body.scrollHeight;
+                        }}
                         if (typeof reportHeightDebounced === 'function') setTimeout(function () {{ reportHeightDebounced(); }}, 0);
                     }} catch (e) {{
                         if (window.console) console.log('v2-after-patch-failed:' + e);
@@ -9978,20 +10001,10 @@ class CodeWebViewer(ServoView):
     # ── [B5.2] 流式活动块纯文本尾态 ─────────────────────────────────────
     # 活动 text 块流式期间不跑 markdown（每批全量重渲 + 整块重传 = O(n²)）：
     # 节点内维护「已正式化段 + live 纯文本尾」，每批只 append 新增文本，
-    # 安全边界处整块正式化一次（节流 1s）。live 块 key 与内容无关（恒定），
+    # 空行边界处只结算已闭合前缀。live 块 key 与内容无关（恒定），
     # diff 永远不产生它的替换 op，DOM 由本通道显式驱动。
     _LIVE_MIN_CHARS = 512  # 结构化内容沿用整块渲染的门槛，普通正文直接进入逐帧队列。
-    # [B6] 整块正式化：整块重渲是 O(n)，只在「前缀切片推不动」时才需要它
-    # （无空行的中文长段落由尾部行内渲染负责，也不走这里）。因此保持保守值，
-    # 避免每批重渲退化成 O(n²)。
-    _LIVE_FORMALIZE_MIN_INTERVAL_S = 1.0  # 两次正式化的最小间隔
-    _LIVE_FORMALIZE_MIN_DELTA = 256  # 两次正式化的最小新增字符
-    # [B6] 前缀切片正式化：把活动块按「已闭合前缀 + 未闭合尾部」切开，前缀
-    # 立刻走 markdown，尾部保持纯文本。旧实现整块等 1s 节流，期间用户看到的
-    # 是 markdown 源码（`**加粗**`、`# 标题`）；代码块未闭合时 _v2_live_should_
-    # formalize 直接 return False，整段正文一直是源码形态直到 fence 闭合。
-    # 切片只吃「已闭合」边界（空行 + fence 配对 + think/tool/tag 配对），
-    # 未闭合部分一个字都不切。
+    # 前缀只在段落及围栏均闭合后单独排版，尾部继续流式揭示。
     _LIVE_SLICE_MIN_CHARS = 64  # 单次切片短于此不单独正式化（省一次渲染）
 
     def _v2_live_slice(self, text: str) -> int:
@@ -10136,10 +10149,6 @@ class CodeWebViewer(ServoView):
         self._v2_live_key = ""
         self._v2_live_sent = ""
         self._v2_live_formalized_len = 0
-        self._v2_live_formalize_ts = 0.0
-        # 上次「整块 formalize」时的文本长度（与 formalized_len 语义不同：
-        # 后者是前缀切片的推进基准）
-        self._v2_live_whole_done_len = 0
         self._v2_live_tail_done_len = 0
         self._v2_live_tail_done_ts = 0.0
         self._v2_live_fence_pos = -1
@@ -10196,7 +10205,9 @@ class CodeWebViewer(ServoView):
         if btype == "reasoning":
             return active if str(blk.get("content") or "").strip() else None
         _text = str(blk.get("text") or "")
-        structured = self._has_structured_content(_text)
+        # 图表由尾部渲染器装配，图后的短正文也沿用同一条逐帧队列。
+        chart_fence = any(mark in _text for mark in ("```echarts", "```mermaid", "~~~echarts", "~~~mermaid"))
+        structured = self._has_structured_content(_text) and not chart_fence
         if structured and blk.get("_output_phase") and self.__dict__.get("_output_mode", ORIGINAL).layout_for(True).plan:
             return None
         # 人格卡与思考等协议块须经过渲染器，长文本也不能降级成普通正文。
@@ -10248,7 +10259,7 @@ class CodeWebViewer(ServoView):
             logger.exception("[render-v2] 尾部行内渲染失败，退回纯文本")
             return ""
 
-    def _v2_live_tail_refresh(self, text: str) -> Optional[str]:
+    def _v2_live_tail_refresh(self, text: str, *, layout_changed: bool = False) -> Optional[str]:
         """按降载门限决定本批是否重渲尾部行内 HTML。
 
         门限与 v1 ``_render_tail_inline`` 同口径（``_TAIL_INLINE_MIN_DELTA`` /
@@ -10281,7 +10292,10 @@ class CodeWebViewer(ServoView):
         # 桩用 __new__ 构造）上 getattr 缺属性会抛 RuntimeError 而不是走默认值。
         grown = len(text) - self.__dict__.get("_v2_live_tail_done_len", 0)
         since = now - self.__dict__.get("_v2_live_tail_done_ts", 0.0)
-        if prior_pos < 0 and grown < self._TAIL_INLINE_MIN_DELTA and since < self._TAIL_INLINE_MIN_INTERVAL_S:
+        if (
+            not layout_changed and prior_pos < 0
+            and grown < self._TAIL_INLINE_MIN_DELTA and since < self._TAIL_INLINE_MIN_INTERVAL_S
+        ):
             # 段尾暂停（无后续 chunk）时降载门限会让含 markdown 标记的尾部源码
             # 永久滞留，直到 finish 才格式化（用户可见「部分正文没渲染」）。
             # 安排一次性兜底：降载窗口到期后补渲一次，等价于 v1 的安全定时器。
@@ -10356,48 +10370,6 @@ class CodeWebViewer(ServoView):
             isinstance(b, dict) and b.get("type") not in ("text", "reasoning") for b in blocks[active + 1 :]
         )
 
-    def _v2_live_should_formalize(self, text: str) -> bool:
-        """是否值得整块正式化（重渲全文 + 替换节点）。
-
-        ⚠️ 基准是「上次整块正式化时的文本长度」（``_v2_live_whole_done_len``），
-        不是 ``_v2_live_formalized_len`` —— 后者是**前缀切片**的推进基准，两者
-        语义不同。混用会让 formalize 要么永不触发、要么每批都触发。
-
-        ⚠️ 未闭合 fence / 协议块必须否决：整块重渲会把半截代码块渲染成
-        ``<pre>``、把未闭合 think 内容泄漏成正文。这类情形交给前缀切片推进。
-        """
-        if time.monotonic() - self._v2_live_formalize_ts < self._LIVE_FORMALIZE_MIN_INTERVAL_S:
-            return False
-        if len(text) - self.__dict__.get("_v2_live_whole_done_len", 0) < self._LIVE_FORMALIZE_MIN_DELTA:
-            return False
-        if text.count("```") % 2:
-            return False
-        if _has_unclosed_think_or_tool(text):
-            return False
-        return True
-
-    def _v2_live_stabilize(self, mr: MessageRender, lk: str, formal_key: str) -> MessageRender:
-        """正式化落库版本：活动块换回恒定 live key（html 保留正式产物）。
-
-        否则下一批 live 渲染 key 又变化 → diff 判定块被替换 → 每批重新整块
-        重传纯文本，O(n²) 又回来了。
-        """
-        # 活动块是该容器的最后一个内容块；字符统计是独立末块（CHAR_COUNT_KEY），
-        # 先剥离再改名，最后原样拼回。历史上可能有文本完全相同的块，不能从头改名。
-        def stable(items):
-            if not items:
-                return items
-            tail = ()
-            if items[-1].key == CHAR_COUNT_KEY:
-                tail = (items[-1],)
-                items = items[:-1]
-            if not items or items[-1].key.partition("@")[0] != formal_key:
-                return (*items, *tail)
-            it = items[-1]
-            return (*items[:-1], BlockRender(kind=it.kind, key=lk, html=it.html, home=it.home), *tail)
-
-        return MessageRender(content=stable(mr.content), tool=stable(mr.tool))
-
     def _perform_update_v2(self) -> bool:
         """block 级渲染：``render_message`` → ``diff_message`` → ``patchBlocks``。
 
@@ -10405,7 +10377,7 @@ class CodeWebViewer(ServoView):
         p99 9.5ms，线程池往返（seq 校验 + 信号投递）反而是主要开销。
 
         活动 text 块流式期间走纯文本尾态（见 ``_v2_live_active``）：每批只
-        append 新增文本，安全边界处整块正式化一次。原先每批对活动块跑全量
+        append 新增文本，只在空行边界结算已闭合前缀。原先每批对活动块跑全量
         markdown 并整块重传，30KB 回答实测累计 7.9~14.6MB / 4.5~5.1s（O(n²)）。
 
         Returns:
@@ -10474,7 +10446,10 @@ class CodeWebViewer(ServoView):
         # v2 终渲染增量（finish_streaming 置位）：结束态变化均由块级 diff 表达，
         # 不清容器 → 免掉 Chromium 整卡重排（实测 450~490ms）。
         # 单次消费；_v2_last 为空（首帧 / ctx 清缓存）时仍走全量。
+        finishing_key = ""
         if self.__dict__.get("_v2_finalize_incremental", False):
+            if blocks[-1].get("type") == "text" and self._v2_live_key == live_key(len(blocks) - 1):
+                finishing_key = self._v2_live_key
             self._v2_finalize_incremental = False
             if self._v2_last is not None:
                 force_full = False
@@ -10514,10 +10489,6 @@ class CodeWebViewer(ServoView):
                 self._v2_reset_live()
 
         # [B6] 前缀切片：已闭合的部分立刻按 markdown 落地，未闭合尾部保持纯文本。
-        # **优先于整块 formalize**：切片只插入新的 .v2-live-part（增量），而整块
-        # formalize 是 O(n) 重渲 + 整块替换。能切片就没必要整块重渲。
-        # 本批切片成功后直接返回 —— 两种路径互斥，同批都跑会把刚插进去的
-        # part 又整块替换掉（用户可见闪烁 + O(n) 白跑）。
         # ⚠️ reasoning 不得切片：切片产物 .v2-live-part 是不限高的正式块，
         # 思考内容会被逐段永久铺开（预览限高窗口形同虚设）；思考也不该跑
         # markdown（与 _v2_live_tail_html 的 reasoning 保守口径一致）。
@@ -10526,7 +10497,6 @@ class CodeWebViewer(ServoView):
                        and (ctx.compact or "\n\n" not in live_text) and not self._has_prose_markup(live_text))
         if (
             not plain_prose and live_index is not None
-            and not (ctx.inline_groups and blocks[live_index].get("_output_phase"))
             and not force_full
             and self._v2_live_key == live_key_now
             and not live_reasoning
@@ -10538,42 +10508,7 @@ class CodeWebViewer(ServoView):
                 ):
                     return True
 
-        formalize = (
-            not plain_prose and not live_reasoning and live_index is not None
-            and not force_full
-            and self._v2_live_key == live_key_now
-            and ("\n\n" in live_text or self._has_structured_content(live_text))
-            and self._v2_live_should_formalize(live_text)
-        )
-
-        if formalize:
-            # 正式化：整块走正常 markdown（活动块 key 变化 → diff 自然生成替换 op）。
-            # active_index=-1：活动块按「已完成」渲染（与 _v2_live_stabilize 的
-            # formal_key 口径一致；未定型语义只影响流式守卫，正式化就是要定型产物）。
-            mr = render_message(
-                blocks, ctx, active_index=-1, char_count=True, cache=self._block_cache, previous=self._v2_last
-            )
-            content_ops, tool_ops = diff_message(self._v2_last, mr)
-            from app.widgets.render.block_render import block_key
-
-            _, formal_key = block_key(blocks[live_index], ctx, True)
-            self._v2_last = self._v2_live_stabilize(mr, live_key_now, formal_key)
-            # 必须先用正式 key 算 diff（强制替换旧 HTML），再用与落库基线
-            # 一致的 key 发补丁；否则后续 rAF 追加找不到 DOM 节点。
-            from app.widgets.render.blocks import PatchOps
-
-            if content_ops.items:
-                base = content_ops.base
-                content_ops = PatchOps(base, content_ops.delete, self._v2_last.content[base:base + len(content_ops.items)])
-            if tool_ops.items:
-                base = tool_ops.base
-                tool_ops = PatchOps(base, tool_ops.delete, self._v2_last.tool[base:base + len(tool_ops.items)])
-            self._v2_live_key = live_key_now
-            self._v2_live_sent = _tail_before_unclosed_block(live_text)
-            self._v2_live_formalized_len = len(live_text)
-            self._v2_live_whole_done_len = len(live_text)
-            self._v2_live_formalize_ts = time.monotonic()
-        elif live_index is not None:
+        if live_index is not None:
             # 纯文本尾态：活动块不跑 markdown，其余块照常（缓存命中）
             # 新消息或分组末尾首次追加正文才拆首批；已有节点重建时恢复全文。
             # 未闭合的 widget / 图表 fence 内是实现源码。只把 fence 起点之前的
@@ -10583,8 +10518,7 @@ class CodeWebViewer(ServoView):
                 not force_full and self._v2_last is not None and live_index >= self._v2_last.total_blocks
             )
             first_burst = new_prose and not live_reasoning and len(live_text) > 8
-            initial_text = live_text[:8] if first_burst else live_text
-            visible_initial_text = initial_text if live_reasoning else _tail_before_unclosed_block(initial_text)
+            visible_initial_text = visible_live_text[:8] if first_burst else visible_live_text
             mr = render_message(
                 blocks,
                 ctx,
@@ -10600,17 +10534,10 @@ class CodeWebViewer(ServoView):
             if first_burst:
                 self._v2_first_reveal_until = time.monotonic() + 0.6
                 live_delta = visible_live_text[len(visible_initial_text):]
-                self._v2_live_whole_done_len = len(live_text)
             elif self._v2_live_key == live_key_now:
                 # 同块续写：只下发新增文本（首帧 / force_full 时 html 已含全量）
                 if visible_live_text.startswith(self._v2_live_sent):
                     live_delta = visible_live_text[len(self._v2_live_sent) :]
-            else:
-                # 首帧 / 重置：节点里已灌入全量纯文本，整块 formalize 的增量基准
-                # 从当前长度起算（否则下一批立刻被判「新增 ≥256」→ 白跑一次 O(n)
-                # 整块重渲）。注意 _v2_live_formalized_len（切片基准）**不设**：
-                # 首帧内容是纯文本，还没有任何前缀走过 markdown。
-                self._v2_live_whole_done_len = len(live_text)
             reveal_tail = new_prose or (not force_full and self._v2_live_key == live_key_now)
             self._v2_live_key = live_key_now
             self._v2_live_sent = visible_live_text
@@ -10628,7 +10555,14 @@ class CodeWebViewer(ServoView):
             if not live_reasoning and not plain_prose:
                 _tail_from = self._v2_live_formalized_len
                 _tail_text = live_text[_tail_from:] if _tail_from > 0 else live_text
-                _tail_html = self._v2_live_tail_refresh(_tail_text)
+                # 切片后首次出现的段落立即建好排版。换行或短尾部的行内标记闭合时同步格式。
+                before_delta = len(_tail_text) - len(live_delta)
+                layout_changed = bool(live_delta) and (
+                    before_delta <= 0
+                    or "\n" in _tail_text[max(0, before_delta - 1):]
+                    or (len(_tail_text) < self._TAIL_INLINE_MIN_DELTA and self._has_prose_markup(live_delta))
+                )
+                _tail_html = self._v2_live_tail_refresh(_tail_text, layout_changed=layout_changed)
                 if _tail_html is not None:
                     # 尾部整体替换成行内 HTML，因此本批的纯文本增量不再追加
                     # （否则会先追加纯文本再被 innerHTML 覆盖，白跑一次 IPC）。
@@ -10699,13 +10633,23 @@ class CodeWebViewer(ServoView):
                 len(it.html or "") for it in (*content_ops.items, *tool_ops.items)
             )
         # 帧级揭示缓冲结算：必须早于本批任何 DOM 操作。
-        # - force_full / 正式化：本批 html 已含全量文本，且会替换/清空 live 节点
+        # - force_full：本批 html 已含全量文本，且会替换/清空 live 节点
         #   → 丢弃缓冲（补回去就是重复文本）。
-        # - 局部 patch：live 节点 key 恒定不换，未上屏的增量必须先落地 ——
-        #   Python 侧已把它计入 _v2_live_sent，不会再下发，丢掉就真丢了。
-        if force_full or formalize:
+        # - 工具等旁支 patch 保留正文队列；切换活动块时才结算上一块。
+        if finishing_key and mr.content and mr.content[-1].kind == KIND_TEXT:
+            # 最后一批可能和完成信号同时抵达。用当前可见字数接续到完成态的节点。
+            js.append(
+                "var _finishedLive=window._v2LiveNode('content-placeholder',"
+                + json.dumps(finishing_key).decode("utf-8")
+                + ");var _shownAtFinish=_finishedLive?.textContent.length;"
+            )
+        else:
+            finishing_key = ""
+        if force_full or finishing_key:
             js.append("if(typeof window._v2LiveDrop==='function')window._v2LiveDrop();")
-        elif _has_patch_ops:
+        elif _has_patch_ops and (
+            not live_key_now or any(item.key == live_key_now for item in (*content_ops.items, *tool_ops.items))
+        ):
             js.append("if(typeof window._v2LiveFlush==='function')window._v2LiveFlush();")
         if force_full:
             # 整页清空前快照滚动位置（body / 正文容器 / 工具区）：清空瞬间
@@ -10780,8 +10724,7 @@ class CodeWebViewer(ServoView):
         _pending_tail = self.__dict__.get("_v2_live_tail_html_pending")
         if _pending_tail is not None:
             self._v2_live_tail_html_pending = None
-            # 尾部整体替换为行内渲染 HTML。必须先 flush 揭示缓冲：缓冲内容是
-            # 「已计入 live_text 但尚未上屏」的纯文本，innerHTML 覆盖会把它抹掉。
+            # Servo 把已经显示的进度映射到新尾段，其余文字继续按帧追加。
             js.append(
                 "if(typeof window._v2LiveTailHtml==='function')window._v2LiveTailHtml('content-placeholder',"
                 + json.dumps(live_key_now).decode("utf-8")
@@ -10813,6 +10756,15 @@ class CodeWebViewer(ServoView):
         # 纯文字追加由逐帧揭示负责滚动和高度上报，结构补丁及富文本替换才需要整卡收尾。
         if _has_patch_ops or force_full or groups_js is not None or _pending_tail is not None:
             js.append(f"if(typeof window._v2AfterPatch==='function')window._v2AfterPatch({str(self._streaming).lower()},{str(ctx.inline_groups).lower()});")
+        if finishing_key:
+            final_key = json.dumps(mr.content[-1].key).decode("utf-8")
+            js.append(
+                f"var _finished=window._v2LiveNode('content-placeholder',{final_key});"
+                "if (_finished && _shownAtFinish !== undefined && _finished.textContent.length > _shownAtFinish) {"
+                f"beginTailReveal('content-placeholder',{final_key},_finished);"
+                f"revealProse(_finished,_shownAtFinish,'content-placeholder',{final_key});"
+                "}"
+            )
         script = "".join(js)
         page.runJavaScript(self._history_content_script(script) if not self._streaming else script)
         return True

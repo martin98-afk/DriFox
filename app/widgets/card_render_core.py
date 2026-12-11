@@ -4065,7 +4065,8 @@ _SKELETON_CACHE_MAX = 48
 # v158：force_full 清容器前暂存已装配的 widget iframe，patchBlocks 按内容键迁回，
 #   避免全量补渲 / ctx 切换重载仍在消息里的 iframe。
 # v159：流式补丁在已挂载的 iframe 两侧更新 DOM，保留其父节点和绘制状态。
-_SKELETON_CACHE_VERSION = 159
+# v160：正文切片和完成态共用逐帧揭示，续写沿用段落或列表项的行内位置。
+_SKELETON_CACHE_VERSION = 160
 
 
 def _js_literal(value) -> str:

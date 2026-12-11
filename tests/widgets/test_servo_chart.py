@@ -962,11 +962,56 @@ def test_streaming_body_reveals_one_burst_across_frames(qtbot, formatted, record
         delta = "继续追加🌿。" * (80 if formatted else 1)
         card.append_text(delta, output_phase="final")
         qtbot.waitUntil(lambda: js(read) == expected + delta)
+        js("""window.finalLengths = []; new MutationObserver(() => {
+            finalLengths.push(document.querySelector('#content-placeholder').textContent.trim().length)
+        }).observe(document.querySelector('#content-placeholder'), {subtree:true,childList:true,characterData:true})""")
         card.append_text("最终一批。" * 50, output_phase="final")
         card.finish_streaming()
         final_text = expected + delta + "最终一批。" * 50
         qtbot.waitUntil(lambda: js("document.querySelector('#content-placeholder').textContent.trim()") == final_text)
         assert js("window._v2tw.buf.length === 0")
+        if not js("matchMedia('(prefers-reduced-motion: reduce)').matches"):
+            assert js("new Set(finalLengths).size") >= 4
+    finally:
+        card.cleanup()
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_streaming_prose_continues_in_place_across_markdown_slices(qtbot):
+    from app.widgets.message_card import MessageCard
+
+    card = MessageCard("assistant", animate_entry=False)
+    qtbot.addWidget(card)
+    card.resize(660, 340)
+    card.show()
+    card.ensure_rendered()
+    card.start_streaming_anim()
+    view = card.viewer
+    js = view._run_js_sync
+    try:
+        qtbot.waitUntil(lambda: view._is_js_ready, timeout=15000)
+        js("""window.wrap = () => document.querySelector('[data-block-key="live:0"]');
+            window.samples = [];
+            new MutationObserver(() => {
+                const root = wrap();
+                if (root) samples.push(root.textContent);
+            }).observe(document.querySelector('#content-placeholder'),
+                       {childList:true, characterData:true, subtree:true});""")
+        card.append_text("先看**结论**")
+        qtbot.waitUntil(lambda: js("wrap()?.querySelector('strong')?.textContent") == "结论")
+        card.append_text("，再看依据。")
+        qtbot.waitUntil(lambda: "，再看依据。" in (js("wrap()?.textContent") or ""))
+        assert js("wrap().querySelector('p').textContent") == "先看结论，再看依据。"
+        assert js("wrap().querySelector('strong').textContent") == "结论"
+
+        first = "这是前一段的依据。" * 14
+        second = "逐帧出现的后续内容。" * 36
+        card.append_text(first + "\n\n**第二段**" + second)
+        qtbot.waitUntil(lambda: bool(js("!!wrap()?.querySelector('.v2-live-part')")))
+        qtbot.waitUntil(lambda: js("wrap()?.querySelector('.v2-live-text p')?.textContent") == "第二段" + second)
+        if not js("matchMedia('(prefers-reduced-motion: reduce)').matches"):
+            assert js("samples.filter(s => s.includes('第二段') && !s.endsWith(" + repr(second) + ")).length") >= 2
+        assert js("wrap().textContent") == "先看结论，再看依据。" + first + "第二段" + second
     finally:
         card.cleanup()
 
