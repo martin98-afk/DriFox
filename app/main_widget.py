@@ -13994,6 +13994,11 @@ class OpenAIChatToolWindow(ToolWindow):
             owner = placeholder_owners.get(widget, getattr(widget, "_message_index", None))
             if isinstance(owner, int) and owner > batch_index:
                 return layout_index
+            if owner is None and getattr(widget, "role", None) not in (None, "welcome"):
+                # 无批次归属的存活卡只可能来自实时追加（新消息卡尚未登记批次），
+                # 它们恒在尾部：任何批次都不得插到它们之后，否则流式卡会跑到
+                # 对应问题卡之上。
+                return layout_index
         return self.chat_layout.count()
 
     def _recycle_out_of_view_batches(self):
@@ -15379,8 +15384,22 @@ class OpenAIChatToolWindow(ToolWindow):
         if not widgets:
             self._expire_kept_session()
             return False
-        for w in widgets:
-            self.chat_layout.addWidget(w)
+        # 保留的是有内容的会话：先摘掉可能挂在布局里的欢迎卡（它属于空会话
+        # 展示），否则前置插入后欢迎卡会被压到消息下方。
+        if any(
+            getattr(
+                self.chat_layout.itemAt(i).widget() if self.chat_layout.itemAt(i) else None,
+                "_is_welcome",
+                False,
+            )
+            for i in range(self.chat_layout.count())
+        ):
+            self._hide_welcome_cards()
+        for i, w in enumerate(widgets):
+            # 前置恢复：保留的是切走时的完整历史，它恒早于切走期间新产生的
+            # 布局项（如插话消费新开的回复卡）。直接 addWidget 会把历史追加到
+            # 这些新卡之后，消息顺序错乱（流式卡跑到对应问题卡之上）。
+            self.chat_layout.insertWidget(i, w)
             w.show()
         _batch_cards, _message_batch, prefix, node_cache = kept["snap"]
         self._batch_cards = _batch_cards
@@ -23354,6 +23373,12 @@ class OpenAIChatToolWindow(ToolWindow):
         )
         self._current_assistant_card = card
         card.start_elapsed_tracking()
+        # 新卡立即纳入批次账本（与 _do_deferred_send 同口径）。否则它在下一次
+        # 正常发送前没有 _message_index：隐藏标签页时既不受流式保护、切回重建
+        # 时也不会按批次归位，表现为流式卡与对应问题卡顺序错乱。
+        self._sync_batch_structures()
+        self._fix_new_card_message_index()
+        self._register_new_cards_into_batches()
         if self._should_follow_bottom():
             self._scroll_to_bottom()
 

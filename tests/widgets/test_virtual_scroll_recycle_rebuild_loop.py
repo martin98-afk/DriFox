@@ -307,6 +307,30 @@ def test_restore_without_placeholder_uses_batch_order_not_stale_layout_index(qap
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
+def test_restore_never_lands_after_live_tail_card(qapp):
+    """无归属的实时卡（流式新回复尚未登记批次）恒在尾部：
+    旧批次恢复不得插到它之后，否则流式卡会跑到对应问题卡之上。"""
+    container = QWidget()
+    layout = QVBoxLayout(container)
+    win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    win.chat_layout = layout
+    win._batch_placeholders = {}
+    win._message_batch = [[{"role": "user", "content": "q"}], [{"role": "assistant", "content": "a"}]]
+    win._recount_rendered_cards = lambda: None
+
+    old = QWidget(container)
+    old._message_index = 0
+    layout.addWidget(old)
+    live = QWidget(container)
+    live.role = "assistant"  # 实时追加卡：尚未登记批次
+    layout.addWidget(live)
+
+    # 旧批次 1（占位已失效，只剩过期 anchor）恢复时不得越过实时卡。
+    assert win._layout_index_for_batch(1) == 1
+    container.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
 # ─── 断言 5：不得残留基于瞬态几何的锚点补偿（源码断言） ─────────────
 
 

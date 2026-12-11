@@ -119,6 +119,21 @@ def test_keep_then_restore_same_widgets(monkeypatch, win):
         assert not _is_deleted(c)
 
 
+def test_restore_prepends_before_cards_created_while_away(monkeypatch, win):
+    """切回时保留历史必须前置：切走期间新产生的实时卡（如插话消费新开的
+    回复卡）是更新的内容，不能被历史反超。"""
+    monkeypatch.setenv("DRIFOX_TAB_KEEP_SECS", "30")
+    kept_cards = _make_cards(win, 2)
+    win._displayed_session_id = "s1"
+    assert win._keep_previous_session_tab() is True
+    # 切走期间：新回复卡追加进已清空的布局
+    live = QWidget()
+    win.chat_layout.addWidget(live)
+    assert win._restore_kept_session("s1") is True
+    order = [win.chat_layout.itemAt(i).widget() for i in range(win.chat_layout.count())]
+    assert order == [kept_cards[0], kept_cards[1], live], "保留历史未前置，实时卡被反超"
+
+
 def test_expire_runs_destroy_chain(monkeypatch, win):
     """3. 到期：原销毁链（cleanup + 脱父 + deleteLater）执行、槽清空、定时器停"""
     win._tool_card_map = {}  # 模拟生产 __init__ 已初始化

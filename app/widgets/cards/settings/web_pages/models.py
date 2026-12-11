@@ -114,7 +114,8 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     border-radius: 1px;
     background: var(--switch-knob);
 }
-.model-head-tail { flex: 0 0 auto; width: 108px; }
+/* 与行尾开关同宽，表头「状态」才能真正压在开关上方 */
+.model-head-tail { flex: 0 0 auto; width: 44px; text-align: center; font-size: .78em; }
 .model-row {
     display: flex;
     align-items: center;
@@ -492,14 +493,17 @@ function makeModels(row) {
                     }
                     render();
                 });
-                head.appendChild(node);
+                return node;
             };
-            headCell('模型', 'name', 'model-head-name');
-            headCell('输入', 'input', 'model-price');
-            headCell('输出', 'output', 'model-price');
-            headCell('缓存读', 'cache_read', 'model-price');
-            headCell('缓存写', 'cache_write', 'model-price');
-            headCell('状态', 'enabled', 'model-head-tail');
+            head.appendChild(headCell('模型', 'name', 'model-head-name'));
+            // 价格列包进 .model-prices：与行内同一容器（无 gap），否则列宽逐列偏移
+            const headPrices = el('div', 'model-prices');
+            headPrices.appendChild(headCell('输入', 'input', 'model-price'));
+            headPrices.appendChild(headCell('输出', 'output', 'model-price'));
+            headPrices.appendChild(headCell('缓存读', 'cache_read', 'model-price'));
+            headPrices.appendChild(headCell('缓存写', 'cache_write', 'model-price'));
+            head.appendChild(headPrices);
+            head.appendChild(headCell('状态', 'enabled', 'model-head-tail'));
             list.appendChild(head);
         }
         for (const item of rows) {
@@ -580,6 +584,8 @@ function makeModels(row) {
             ' 个' +
             (keyword.trim() || onlyEnabled ? ' · 显示 ' + rows.length + ' 个' : '');
         fitAll(list);
+        // 行重建后选中数已清零：表头三态与批量栏必须同步重算，否则删完还显示旧状态
+        updateBatchBar();
         reportHeight();
     };
 

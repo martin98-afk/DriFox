@@ -89,7 +89,7 @@ class ModelCapabilityEditDialog(MaskDialogBase):
             declared = dialog.declared   # 只含已声明键；空 dict = 全部自动
     """
 
-    DEFAULT_WIDTH = 560
+    DEFAULT_WIDTH = 640
     MIN_HEIGHT = 320
 
     def __init__(self, model_name: str, provider_name: str = "", parent=None):
@@ -218,6 +218,7 @@ class ModelCapabilityEditDialog(MaskDialogBase):
 
         declared = self._load_declared()
 
+        self._add_section_title(layout, "接口")
         # 接口入口：模型级协议路由（自动 / Responses API / 已注册协议插件）。
         # 与六键同表落盘，chat_worker._resolve_use_responses 单点消费。
         _saved_protocol = self._load_protocol_entry()
@@ -236,6 +237,7 @@ class ModelCapabilityEditDialog(MaskDialogBase):
             self.protocol_combo.setCurrentIndex(self.protocol_combo.count() - 1)
         layout.addSpacing(2)
 
+        self._add_section_title(layout, "容量")
         # 上下文长度 / 最大输出：整数输入，空 = 自动
         self.context_edit = self._add_int_row(
             layout,
@@ -252,6 +254,7 @@ class ModelCapabilityEditDialog(MaskDialogBase):
             _fmt_limit(self._auto.get("max_output_tokens")),
         )
         # 支持多模态 / 支持思考：三态
+        self._add_section_title(layout, "能力")
         self.vision_combo = self._add_choice_row(
             layout,
             "支持多模态",
@@ -269,6 +272,7 @@ class ModelCapabilityEditDialog(MaskDialogBase):
             _fmt_bool(self._auto.get("supports_thinking")),
         )
         # 思考参数字段：决定请求体带哪个字段
+        self._add_section_title(layout, "思考")
         self.param_combo = self._add_choice_row(
             layout,
             "思考参数字段",
@@ -351,6 +355,7 @@ class ModelCapabilityEditDialog(MaskDialogBase):
             }}
         """)
         save_btn.clicked.connect(self._on_save)
+        self.save_btn = save_btn
         btn_row.addWidget(save_btn)
         layout.addLayout(btn_row)
 
@@ -362,6 +367,16 @@ class ModelCapabilityEditDialog(MaskDialogBase):
         self.widget.setMinimumHeight(self.MIN_HEIGHT)
         self.widget.adjustSize()
         self._center_widget()
+
+    def _add_section_title(self, layout, text: str) -> None:
+        """分组标题：把接口/容量/能力/思考分开，扫读有层次"""
+        label = BodyLabel(self.widget)
+        label.setText(text)
+        label.setStyleSheet(
+            f"color: {Colors.TEXT_PRIMARY}; background: transparent; margin-top: 6px; "
+            f"{get_font_family_css()} {font_size_css(12)}; font-weight: 600;"
+        )
+        layout.addWidget(label)
 
     def _add_int_row(self, layout, label: str, field: str, current, auto_text: str):
         """整数输入行（上下文长度 / 最大输出）；返回输入框"""
@@ -396,7 +411,7 @@ class ModelCapabilityEditDialog(MaskDialogBase):
 
         name = BodyLabel(row)
         name.setText(label)
-        name.setFixedWidth(96)
+        name.setMinimumWidth(96)
         name.setStyleSheet(
             f"color: {Colors.TEXT_SECONDARY}; background: transparent; {get_font_family_css()} {font_size_css(12)};"
         )
@@ -419,14 +434,19 @@ class ModelCapabilityEditDialog(MaskDialogBase):
             if current is not None:
                 text = _fmt_effort(current) if is_text else str(current)
                 control.setText(text)
+        # 值很短也占满整行会拉远标签：限宽，长值靠 tooltip 看全
+        control.setMaximumWidth(360)
         lay.addWidget(control, 1)
 
         src = BodyLabel(row)
-        src.setText(self._source_text(field))
-        src.setFixedWidth(96)
         src.setStyleSheet(
             f"color: {Colors.TEXT_MUTED}; background: transparent; {get_font_family_css()} {font_size_css(10)};"
         )
+        full = self._source_text(field)
+        src.setToolTip(full)
+        # 固定窄列曾把「自动: 模型能力��」全部截成「自动: 模型能...」；
+        # 省略号 + tooltip 至少能看全，也不再挤压控件
+        src.setText(src.fontMetrics().elidedText(full, Qt.ElideRight, 150))
         lay.addWidget(src)
         layout.addWidget(row)
         return control
@@ -507,8 +527,19 @@ class ModelCapabilityEditDialog(MaskDialogBase):
         self.accept()
 
     def _on_reset(self):
-        """清空全部声明（回到自动链），作为一次保存生效"""
-        self.declared = {}
-        self.protocol_entry = ""
-        self.saved = True
-        self.accept()
+        """清空全部声明（回到自动链），可继续修改；点保存才生效"""
+        self.protocol_combo.setCurrentIndex(0)
+        self.context_edit.clear()
+        self.max_output_edit.clear()
+        self.vision_combo.setCurrentIndex(0)
+        self.thinking_combo.setCurrentIndex(0)
+        self.param_combo.setCurrentIndex(0)
+        self.effort_edit.clear()
+        self._show_error("")
+
+    def keyPressEvent(self, event):
+        """Enter 保存、Esc 取消（弹窗内不留键盘死角）"""
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self._on_save()
+            return
+        super().keyPressEvent(event)

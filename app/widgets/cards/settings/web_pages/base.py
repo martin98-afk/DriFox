@@ -677,6 +677,25 @@ body {
     transition: border-color .16s cubic-bezier(.33, 1, .68, 1);
 }
 .input::placeholder { color: var(--text-muted); }
+/* Servo 在 input 聚焦时把 placeholder 当选中文本绘制（整行选中底色并盖住 caret），
+   因此输入框不再使用原生 placeholder，改为同层提示。 */
+.hint-wrap { position: relative; display: flex; flex: 1; min-width: 0; }
+.hint-wrap > .input { flex: 1; }
+.field-hint {
+    position: absolute;
+    left: 11px;
+    right: 11px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--text-muted);
+    font-size: .92em;
+    line-height: 1.2;
+    white-space: nowrap;
+    overflow: hidden;
+    pointer-events: none;
+}
+.field-hint.mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: .84em; }
+.plugins-search .field-hint { left: 32px; right: 30px; }
 .input:hover { border-color: var(--border-strong); }
 .input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
@@ -838,6 +857,24 @@ function el(tag, cls, text) {
     if (cls) node.className = cls;
     if (text != null) node.textContent = text;
     return node;
+}
+// 原生 placeholder 在 Servo 聚焦时会变成整行选中态并盖住 caret，换成叠层提示。
+function enhanceHint(input) {
+    const text = input.getAttribute('placeholder');
+    if (!text || input.dataset.hintReady === '1') return;
+    input.dataset.hintReady = '1';
+    const wrap = el('span', 'hint-wrap');
+    input.parentNode.insertBefore(wrap, input);
+    wrap.appendChild(input);
+    const hint = el('span', 'field-hint' + (input.classList.contains('mono') ? ' mono' : ''), text);
+    input.removeAttribute('placeholder');
+    wrap.appendChild(hint);
+    input.__syncHint = () => { hint.style.display = input.value ? 'none' : ''; };
+    for (const evt of ['input', 'change', 'blur', 'focus']) input.addEventListener(evt, input.__syncHint);
+    input.__syncHint();
+}
+function enhanceHints(root) {
+    for (const input of (root || document).querySelectorAll('input[placeholder]')) enhanceHint(input);
 }
 
 // 搜索词高亮：把命中片段包进 <mark>，其余保持纯文本
@@ -1587,6 +1624,7 @@ function render() {
         sec.appendChild(body);
         root.appendChild(sec);
     }
+    enhanceHints(root);
     reportHeight();
 }
 
@@ -1710,9 +1748,28 @@ window.__setValue = function (key, value) {
         node.title = value || '';
     } else if (node.classList.contains('input')) {
         node.value = value || '';
+        if (node.__syncHint) node.__syncHint();
     }
     reportHeight();
 };
+// 提示的显隐跟随 value，但有些分支直接改 value 不发事件（清空按钮等）：
+// 点击落定后统一同步一次，避免提示与内容不一致。
+document.addEventListener('click', () => {
+    setTimeout(() => {
+        for (const input of document.querySelectorAll('input')) {
+            if (input.__syncHint) input.__syncHint();
+        }
+    }, 0);
+}, true);
+new MutationObserver((records) => {
+    for (const record of records) {
+        for (const node of record.addedNodes) {
+            if (node.nodeType !== 1) continue;
+            if (node.matches && node.matches('input[placeholder]')) enhanceHint(node);
+            if (node.querySelectorAll) enhanceHints(node);
+        }
+    }
+}).observe(document.getElementById('root'), { childList: true, subtree: true });
 // 宽度变化后重新做文本省略（Servo 无 text-overflow，需按新宽度重算）
 let refitTimer = null;
 new ResizeObserver(() => {
