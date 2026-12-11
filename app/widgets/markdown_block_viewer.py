@@ -1277,6 +1277,9 @@ class RichTextLabel(QLabel):
 
     def __init__(self, html: str, parent: Optional[QWidget] = None):
         super().__init__(parent)
+        # 布局引擎一次重排会对同一块重复查 heightForWidth，而 QLabel 的每次
+        # 查询都重排整篇 QTextDocument（同宽重复也一样，见 heightForWidth）。
+        self._hfw_cache: Dict[int, int] = {}
         self.setWordWrap(True)
         self.setTextFormat(Qt.RichText)
         self.setOpenExternalLinks(True)
@@ -1293,7 +1296,32 @@ class RichTextLabel(QLabel):
             f"QLabel {{ font-size:{scale_font_size(14)}px;"
             f" color:{t['text_secondary']}; background:transparent; }}",
         )
+        self._hfw_cache.clear()
         self.setText(html)
+
+    def heightForWidth(self, w: int) -> int:  # noqa: N802
+        """[PERF] 按宽度缓存高度。
+
+        QLabel 的 C++ 实现不按宽度缓存：heightForWidth 每次都
+        doc->setTextWidth + documentSize 全量排版（实测 84µs/次，同宽重复
+        同样重排），而布局链在一次重排里会对同一块查询 2~3 次。否定实验见
+        docs/perf/perf-ledger.md。失效点：内容（set_html）/字体/样式变更。
+        """
+        key = int(w)
+        cache = self._hfw_cache
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        height = super().heightForWidth(w)
+        if len(cache) > 16:  # 窗口拖宽会产生很多宽度；超限整体清空即可
+            cache.clear()
+        cache[key] = height
+        return height
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._hfw_cache.clear()
 
     def update_content(self, b: Dict[str, Any]) -> None:
         """流式原地更新（reconcile slot 复用约定）。"""

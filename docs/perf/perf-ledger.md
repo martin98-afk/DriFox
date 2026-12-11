@@ -11,6 +11,46 @@
 
 ## 一、实施台账（2026-11-19 性能批）
 
+### 2026-12-12 正文块控件拆解：QLabel heightForWidth 全量重排是单次布局主成本
+
+**拆解手段**（`benchmarks/bench_scene_fluency.py` 新增 `--instrument-blocks`、`--layout-iters`、`layout` 场景与消融）：
+- 块控件虚方法插桩必须**子类替换模块级类符号**：Qt 的 `sizeHint/heightForWidth/resizeEvent` 由 C++ 虚分派，运行时 `setattr` 进不了 vtable；替换 `markdown_block_viewer` 内类名后 `_build_block_widget` 按全局名取到探针子类（已验证 `{'sizeHint':1,'heightForWidth':2,'resizeEvent':1}`）。
+- 函数级插桩（`parse_blocks` / `_parse_blocks_incremental` / `_slot_items` / `reconcile_widgets` / `_block_key` / `_build_block_widget`）+ `layout` 场景消融（逐类 hide/缩短）。
+
+**48k 纯 Qt 卡（377 块 = 189 RichTextLabel + 188 CodeBlockWidget）单次正文布局拆解**：
+| 项 | 次数/拍 | 累计/拍 | 说明 |
+|---|---:|---:|---|
+| 正文布局总耗时（宽 ±1px） | 1 | 6.1ms | 全部块都收到 resize |
+| `RichTextLabel.heightForWidth` | 9.4 | 0.35ms | 平均 37µs/次 |
+| `CodeBlockWidget.resizeEvent` | 188 | 0.16ms | 平均 0.9µs/次 |
+| 0ms 高度定时器尾随（`_update_height`） | 188 | 0.71ms | `document().size()`，代码块内容小 |
+| 消融：全部块 hide | — | 0.0ms | 布局成本 = 块数驱动 |
+| 消融：正文改短文本 | — | 8.0ms（≈基线） | **文本长度不是布局成本来源**；成本在「每块几何处理」 |
+
+**流式真实路径（48k、30ms/chunk、会话 12 轮）块控件累计**：
+- `RichTextLabel.heightForWidth`：**271,358 次 / 14,272ms**（52.6µs/次）——流式期第一大单项。
+- 微基准证实根因：QLabel 的 C++ `heightForWidth` **同宽重复调用也每次全量重排 QTextDocument**（98.5µs/次 vs 换宽 83.6µs/次，n=1/189 一致），不按宽度缓存；布局链一次重排会对同一块查 2~3 次。
+
+**优化**（`markdown_block_viewer.RichTextLabel`）：按宽度缓存 `heightForWidth`，`set_html` 与 `changeEvent(FontChange/StyleChange)` 清空，宽度种类 >16 整体清空。
+
+**A/B（48k、30ms/chunk、会话 12 轮、同命令）**：
+| 指标 | 优化前 | 优化后 |
+|---|---:|---:|
+| `heightForWidth` 累计 / 平均 | 14,272ms / 52.6µs | **179ms / 0.73µs（-98.7%）** |
+| `ChatMessageLayout.setGeometry` 平均 / max | 2.30ms / 21.0ms | **0.23ms / 2.1ms（-90%）** |
+| 流式 p95 / max | 19.6 / 74.6ms | **9.6 / 30.1ms** |
+| 长任务（>50ms） / 累计阻塞 | 10 次 / 627.6ms | **0 次 / 0ms** |
+
+96k、30ms/chunk、会话 12 轮：p95 10.1ms、max 32.3ms、**长任务 0**（目标 <5 达成）。`switch`（中位 231ms，含 180ms 等待）与 `scroll`（523ms/42 步）场景长任务均为 0。
+
+**正确性验证**：
+- 缓存值与 `QLabel.heightForWidth` C++ 真实值逐宽度一致：360 组 0 偏差（含 795/794/700/320 交替）。
+- 失效路径：`set_html` 变长/变短、字号 24px→10px 后均与真实值一致。
+- 离屏实拍（同脚本在 dev 与工作树各跑一次 48k 卡，`viewer.grab()`）：PNG **MD5 完全相同**，377 块高度/位置 0 差异。
+- 回归用例：`tests/perf/test_richtext_height_cache.py`（3 passed）。
+
+**剩余**（下一步靶点）：`_perform_update` 2.3ms/次（492 次 / 1.15s）：`parse_blocks+_parse_blocks_incremental` ≈0.57ms、`reconcile_widgets` 1.26ms（其中 `_block_key` 全量扫描 378 次/拍 0.34ms、`_build_block_widget` 一次性 287ms）。长任务已归零，此项只影响每批渲染延迟。
+
 ### 2026-12-12 Qt 渲染器通道流式布局卡顿基线（待优化）
 
 `DRIFOX_QT_RENDERER=1` 下 96k 字符流式（每批 40 字符、8ms 节拍，`benchmarks/bench_scene_fluency.py --live --scenes stream --stream-chars 96000 --repeat 2`）：
