@@ -22,7 +22,7 @@ from datetime import datetime
 from typing import Any, Callable, List, Optional, Tuple
 
 from loguru import logger
-from PyQt5.QtCore import QEvent, QRect, Qt, pyqtSignal
+from PyQt5.QtCore import QEvent, QRect, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QFontMetrics, QPainter, QPixmap
 from PyQt5.QtWidgets import QApplication, QHBoxLayout, QLabel, QLineEdit, QSizePolicy, QWidget
 
@@ -2357,6 +2357,11 @@ class TitleEditWidget(QWidget):
     #: 有超出可视区的小边缘」——高 28 减 QSS 垂直 padding 12 后只剩 16px
     #: 可用，21px 字的行高 24 必然溢出）。实际高度按行高 + 上下呼吸算。
     MIN_HEIGHT = 28
+    #: 单击标题文字到弹菜单的延迟（ms）。不能为 0：第二击的 MouseButtonDblClick
+    #: 在第二击 release 之后才送达，立即弹菜单会把这一击吃掉，双击最大化失效。
+    #: 取小于系统双击间隔的值：常见快速双击（<200ms）可被识别并取消菜单；
+    #: 更慢的双击仍会先出菜单，只能靠行尾空白双击最大化。
+    MENU_CLICK_DELAY_MS = 220
     #: 文字上下呼吸（QSS 垂直 padding 已归 0，由控件高度承担）
     TITLE_VPAD = 4
 
@@ -2366,6 +2371,11 @@ class TitleEditWidget(QWidget):
         self._label_style_cache = ""  # 存 QSS 中 QLabel 部分
         self._edit_style_cache = ""  # 存 QSS 中 QLineEdit 部分
         self._press_pos = None  # 标题文字按下点（判点击 vs 拖窗口）
+        self._suppress_release_click = False  # 双击已处理：跳过其 release 的弹菜单
+        self._menu_click_timer = QTimer(self)
+        self._menu_click_timer.setSingleShot(True)
+        self._menu_click_timer.setInterval(self.MENU_CLICK_DELAY_MS)
+        self._menu_click_timer.timeout.connect(self.menuRequested.emit)
         self._hover = False  # 显示态鼠标悬停在标题文字/箭头上（绘胶囊底）
 
         self._layout = QHBoxLayout(self)
@@ -2432,6 +2442,10 @@ class TitleEditWidget(QWidget):
             if hover != self._hover:
                 self._hover = hover
                 self.update()
+        elif etype == QEvent.MouseButtonDblClick and obj is self._label:
+            # 双击标题文字 = 窗口最大化（拖动过滤器接管），取消待发的单击菜单。
+            self._menu_click_timer.stop()
+            self._suppress_release_click = True
         return super().eventFilter(obj, event)
 
     def paintEvent(self, event):
@@ -2475,6 +2489,7 @@ class TitleEditWidget(QWidget):
         self._layout.setStretch(self._edit_index, 0 if readonly else 1)
         if not readonly:
             self._press_pos = None
+            self._menu_click_timer.stop()
             self._edit.setFocus()
             self._edit.selectAll()
 
@@ -2538,9 +2553,14 @@ class TitleEditWidget(QWidget):
     def mouseReleaseEvent(self, event):
         press = self._press_pos
         self._press_pos = None
-        if press is not None and event.button() == Qt.LeftButton:
-            if (event.globalPos() - press).manhattanLength() < QApplication.startDragDistance():
-                self.menuRequested.emit()
+        if event.button() == Qt.LeftButton:
+            if self._suppress_release_click:
+                self._suppress_release_click = False
+                super().mouseReleaseEvent(event)
+                return
+            if press is not None and (event.globalPos() - press).manhattanLength() < QApplication.startDragDistance():
+                # 延后弹菜单：给双击（窗口最大化）留判定窗口
+                self._menu_click_timer.start()
                 event.accept()
                 return
         super().mouseReleaseEvent(event)

@@ -543,7 +543,8 @@ class TitleBarModule(UIModule):
         """弹会话操作菜单（锚在标题下拉按钮下方，Codex 式）。
 
         2026-12-12 起入口是标题本身（``title_edit.menuRequested``），不再是右上
-        三点按钮；菜单项集合与旧「更多」菜单一致。
+        三点按钮；菜单项集合与旧「更多」菜单一致。外观走 RoundedMenu 圆角卡片
+        （透明底 + 10px 遮罩），项高/字号按 Codex 菜单放宽，并给出单键快捷键提示。
         """
         manager = getattr(host, "session_manager", None)
         session = manager.get_current_session() if manager else None
@@ -553,16 +554,27 @@ class TitleBarModule(UIModule):
         pinned = history.get_pin_state(session.session_id) if history else None
         anchor = getattr(host, "title_edit", None) or getattr(host, "_session_bar", None)
         menu = QMenu(anchor)
-        menu.setMinimumWidth(200)
+        # 不用 RoundedMenu：它的圆角遮罩会把投影一起裁掉。这里用透明顶层窗 +
+        # QSS 圆角（四角透明）叠 QGraphicsDropShadowEffect，菜单才有浮起的阴影。
+        menu.setWindowFlags(menu.windowFlags() | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+        menu.setAttribute(Qt.WA_TranslucentBackground)
+        menu.setMinimumWidth(236)
         menu.setFont(get_unified_font(10))
         Colors.refresh()
         menu.setStyleSheet(f"""
-            QMenu {{ {get_font_family_css()} {font_size_css(13)} background: {Colors.CONTENT_BG}; color: {Colors.TEXT_PRIMARY};
-                    border: 1px solid {Colors.BORDER}; border-radius: 8px; padding: 5px; }}
-            QMenu::item {{ padding: 7px 24px 7px 30px; border-radius: 4px; }}
-            QMenu::item:selected {{ background: {Colors.HOVER_BG}; }}
+            QMenu {{
+                {get_font_family_css()} {font_size_css(14)}
+                background: {Colors.CARD_BG_SOLID};
+                color: {Colors.TEXT_PRIMARY};
+                border: 1px solid {Colors.DIVIDER_COLOR};
+                border-radius: 10px;
+                padding: 6px;
+            }}
+            QMenu::item {{ padding: 9px 20px 9px 36px; border-radius: 7px; }}
+            QMenu::icon {{ left: 12px; width: 16px; height: 16px; }}
+            QMenu::item:selected {{ background: {Colors.HOVER_BG_STRONG}; }}
             QMenu::item:disabled {{ color: {Colors.TEXT_MUTED}; }}
-            QMenu::separator {{ height: 1px; background: {Colors.BORDER}; margin: 4px 6px; }}
+            QMenu::separator {{ height: 1px; background: {Colors.DIVIDER_COLOR}; margin: 6px 10px; }}
         """)
         rename = menu.addAction(AppIcon.EDIT.icon(), "重命名会话")
         pin = menu.addAction(get_icon("取消置顶" if pinned else "置顶"), "取消置顶" if pinned else "置顶聊天")

@@ -184,6 +184,35 @@ def test_drag_from_across_top_row(ui_session, ui_app, qtbot, monkeypatch):
     drag(toggle, toggle.rect().center())
     assert not moves
 
+@pytest.mark.ui
+def test_title_click_menu_delay_and_double_click_maximizes(ui_session, qtbot, monkeypatch):
+    """标题文字＝下拉按钮，但不能吃掉双击最大化。
+
+    单击菜单延后 MENU_CLICK_DELAY_MS 才弹，给双击（MouseButtonDblClick）留判定窗；
+    双击必须恢复窗口最大化且不弹菜单（2026-12-12 用户反馈「双击没法最大化」）。
+    """
+    window = ui_session
+    tm = window.window()
+    opened = []
+    monkeypatch.setattr(QMenu, "exec_", lambda menu, pos: opened.append(menu))
+    label = window.title_edit._label
+    assert label.isVisible()
+
+    assert not tm.isMaximized()
+    qtbot.mouseDClick(label, Qt.LeftButton, pos=label.rect().center())
+    qtbot.waitUntil(tm.isMaximized, timeout=3000)
+    qtbot.wait(300)  # 越过单击菜单延迟窗：双击必须把待发菜单取消掉
+    assert not opened
+
+    qtbot.mouseDClick(label, Qt.LeftButton, pos=label.rect().center())
+    qtbot.waitUntil(lambda: not tm.isMaximized(), timeout=3000)
+
+    opened.clear()
+    qtbot.mouseClick(label, Qt.LeftButton, pos=label.rect().center())
+    assert not opened  # 延迟窗内不应立即弹
+    qtbot.waitUntil(lambda: len(opened) == 1, timeout=3000)
+
+
 
 @pytest.mark.ui
 def test_window_buttons_receive_hits_at_edges(ui_app, ui_session, qtbot):
