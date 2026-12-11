@@ -965,6 +965,19 @@ def _get_gen_thread_pool() -> QThreadPool:
         _gen_thread_pool_shared.setMaxThreadCount(2)
     return _gen_thread_pool_shared
 
+def _warmup_qt_renderer_if_enabled() -> None:
+    """仅纯 Qt 渲染器通道预热（WebEngine 通道不建这些控件）。"""
+    try:
+        from app.widgets.card_render_core import _qt_renderer_enabled
+
+        if not _qt_renderer_enabled():
+            return
+        from app.widgets.markdown_block_viewer import warmup_qt_renderer
+
+        warmup_qt_renderer()
+    except Exception:  # noqa: BLE001 - 预热失败不影响功能
+        logger.debug("[MainWidget] Qt 渲染器预热失败", exc_info=True)
+
 class _CtxUsageSnapshotTask(QRunnable):
     """上下文占用快照后台任务（A 优化）：快照计算移出主线程。
 
@@ -2958,6 +2971,14 @@ class OpenAIChatToolWindow(ToolWindow):
         q.add_order_constraint("sync_working_directory", "create_new_session")  # O1
         q.add_order_constraint("init_ui_plugins_deferred", "deferred_build_cards")  # O4
         q.add_order_constraint("models_dev_sync", "load_model_configs")  # O5
+        # Qt 渲染器冷启动预热：首个代码块/正文标签的 pygments/QTextEdit/图标
+        # 首次构造 ~53ms（实测），放启动空闲期做，避免首帧计入长任务。
+        q.register(
+            "qt_renderer_warmup",
+            lambda: self._safe_timer_call(_warmup_qt_renderer_if_enabled),
+            priority="idle",
+            delay_ms=1500,
+        )
         q.set_barrier("initialization_complete")  # O7
         q.start()
 

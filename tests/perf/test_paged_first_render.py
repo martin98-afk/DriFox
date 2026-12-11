@@ -51,6 +51,14 @@ def _render_in_host(viewer, md, qapp, wait=400):
     return host
 
 
+def test_warmup_is_idempotent(qapp):
+    from app.widgets import markdown_block_viewer as mbv
+
+    mbv.warmup_qt_renderer()
+    assert mbv._WARMUP_DONE
+    mbv.warmup_qt_renderer()  # 二次调用早退，不重复建控件
+
+
 def test_paged_first_render_matches_sync(qapp):
     from app.widgets.markdown_block_viewer import MarkdownBlockViewer
 

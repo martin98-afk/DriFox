@@ -2952,6 +2952,32 @@ def _chart_fence_notice(lang: str):
     )
 
 
+_WARMUP_DONE = False
+
+
+def warmup_qt_renderer() -> None:
+    """预建一块代码块与正文标签，把 pygments/QTextEdit/图标/字体的首次冷启动
+    从首帧挪到启动空闲期。
+
+    实测：首个 CodeBlockWidget 构造 53ms（含 pygments 高亮编译、QTextEdit
+    首次创建、SVG 图标渲染），不预热时会在首帧计入一次 >50ms 长任务；预热
+    （238ms，idle 执行不阻塞可见首屏）后同一流式场景长任务 0。失败静默：
+    预热只是性能优化，不能影响功能。
+    """
+    global _WARMUP_DONE
+    if _WARMUP_DONE:
+        return
+    _WARMUP_DONE = True
+    try:
+        code = CodeBlockWidget("def warm(x):\n    return x + 1\n", "python")
+        text = RichTextLabel("<p>预热正文标签</p>")
+        QApplication.processEvents()
+        code.deleteLater()
+        text.deleteLater()
+    except Exception:  # noqa: BLE001 — 预热失败不影响渲染
+        pass
+
+
 class MarkdownBlockViewer(QWidget):
     """纯 Qt 块级消息正文渲染器（CodeWebViewer 替换原型）。
 
@@ -2965,9 +2991,9 @@ class MarkdownBlockViewer(QWidget):
     # 首帧大块量分片渲染：单卡一次建 377 块实测 405ms 同步阻塞（打开含超长
     # 单卡的历史会话）。按每拍 24 块（~26ms/拍）建块并让出事件循环，长任务归零。
     # 仅用于非流式首帧（_widgets 为空）；流式与增量更新仍走整段 reconcile。
-    _PAGED_MIN_BLOCKS = 120
-    _PAGED_MIN_CHARS = 12000
-    _PAGED_BATCH_BLOCKS = 12
+    _PAGED_MIN_BLOCKS = 40
+    _PAGED_MIN_CHARS = 4000
+    _PAGED_BUDGET_MS = 16.0
 
     def __init__(self, parent: Optional[QWidget] = None, light: bool = False):
         super().__init__(parent)
@@ -3416,15 +3442,28 @@ class MarkdownBlockViewer(QWidget):
         self._page_timer.start(0)
 
     def _page_body_step(self) -> None:
+        """按时间预算建块（非固定块数）：块大时少建、块小时多建，每拍 ≤16ms。
+
+        首帧分片前提是 _widgets 为空，追加语义与 reconcile_widgets 的空表
+        分支完全一致（slot/fp 直接 append）；不走 reconcile 避免每拍 O(n)
+        重扫前缀。
+        """
         items = self._page_items
         if items is None or self._page_md != self._md:
             self._page_items = None
             return
-        cursor = min(len(items), self._page_cursor + self._PAGED_BATCH_BLOCKS)
-        self._widgets, self._keys = reconcile_widgets(
-            self._body_lay, self._widgets, self._keys, items[:cursor], self._build_block_widget,
-            self._streaming, self._waiting_for_tools,
-        )
+        t0 = time.perf_counter()
+        widgets, keys, lay = self._widgets, self._keys, self._body_lay
+        cursor = self._page_cursor
+        while cursor < len(items):
+            slot, block = items[cursor]
+            w = self._build_block_widget(block)
+            lay.insertWidget(len(widgets), w)
+            widgets.append(w)
+            keys.append((slot, _block_key(block)))
+            cursor += 1
+            if (time.perf_counter() - t0) * 1000.0 >= self._PAGED_BUDGET_MS:
+                break
         self._page_cursor = cursor
         if cursor < len(items):
             self._page_timer.start(0)

@@ -213,6 +213,21 @@ def _install_layout_probes(stack_for: str = "") -> dict:
     return stats
 
 
+def _install_warmup() -> None:
+    """实验：进程启动后预建一块代码块/正文标签，把 pygments/字体/QTextEdit
+    的首次冷启动成本从首帧挪到启动期（仅诊断用）。"""
+    from PyQt5.QtWidgets import QApplication
+
+    from app.widgets.markdown_block_viewer import CodeBlockWidget, RichTextLabel
+
+    t0 = time.perf_counter()
+    warm_code = CodeBlockWidget("def warm(x):\n    return x + 1\n", "python")
+    warm_text = RichTextLabel("<p>预热正文标签</p>")
+    QApplication.processEvents()
+    warm_code.deleteLater()
+    warm_text.deleteLater()
+    print(f"[probe] warmup = {round((time.perf_counter() - t0) * 1000, 1)}ms", flush=True)
+
 def _install_page_toggle(enabled: bool) -> None:
     """实验：关掉首帧分片渲染，对比同步一次性建块（仅诊断用）。"""
     from app.widgets.markdown_block_viewer import MarkdownBlockViewer
@@ -916,6 +931,7 @@ def main() -> int:
     ap.add_argument("--instrument-blocks", action="store_true", help="插桩正文块控件（sizeHint/heightForWidth/resizeEvent/update_content）")
     ap.add_argument("--layout-iters", type=int, default=30, help="layout 场景采样拍数")
     ap.add_argument("--no-paged-render", action="store_true", help="实验：关掉首帧分片渲染（同步一次性建块）")
+    ap.add_argument("--warmup", action="store_true", help="实验：预建代码块/正文标签，把冷启动从首帧挪到启动期")
     ap.add_argument("--tag", default="")
     args = ap.parse_args()
 
@@ -1009,6 +1025,8 @@ def main() -> int:
     block_stats = _install_block_probes() if args.instrument_blocks else {}
     if args.no_paged_render:
         _install_page_toggle(False)
+    if args.warmup:
+        _install_warmup()
     if args.no_height_report:
         from app.widgets.message_card import MessageCard as _MC
 

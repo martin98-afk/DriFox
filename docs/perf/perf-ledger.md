@@ -25,7 +25,9 @@
 | `_md_to_html` | 3 | 14.4ms | — |
 | `_block_key` | 754 | 0.6ms | 0.001ms |
 
-**优化**（`MarkdownBlockViewer`）：非流式首帧且正文 ≥12000 字符、≥120 块时，按每拍 **12 块** 分片建块（`_PAGED_BATCH_BLOCKS`），`reconcile_widgets(items[:cursor])` 逐拍推进；`refresh_theme`/`_perform_update` 等任何整段 `_reconcile` 会先取消分片。`MessageCard.is_layout_height_settled` 对分片未完成的 Qt viewer 判 False，避免回收器取到偏矮的中间高度（滚轮跳动）。
+**优化**（`MarkdownBlockViewer`）：非流式首帧且正文 ≥4000 字符、≥40 块时进入分片建块——**按时间预算而非固定块数**：每拍构建到累计 16ms（`_PAGED_BUDGET_MS`）即让出事件循环，块大少建、块小多建（固定 12 块/拍时，代码块密集批仍会冲到 53ms）。追加语义与 `reconcile_widgets` 空表分支一致（slot/fp 直接 append），不走 reconcile 避免每拍 O(n) 重扫。`refresh_theme`/`_perform_update` 等任何整段 `_reconcile` 会先取消分片。`MessageCard.is_layout_height_settled` 对分片未完成的 Qt viewer 判 False，避免回收器取到偏矮的中间高度（滚轮跳动）。
+
+**冷启动预热**（`markdown_block_viewer.warmup_qt_renderer`）：首个 `CodeBlockWidget` 构造 53ms（pygments 高亮编译 + QTextEdit 首次创建 + SVG 图标渲染 + 字体发现），不预热会在首帧计一次长任务。`main_widget` 在 deferred queue 注册 idle 任务（1500ms）预热，预热本身 238ms（不阻塞可见首屏）；`_qt_renderer_enabled()` 关闭时不执行。实测预热后 48k 流式场景 **long=0 / blocked=0ms**（未预热时 1 次 87ms）。验证：主窗 show 后 pump 3s 检查 `_WARMUP_DONE=True`、`qt_renderer_warmup` 已入队。
 
 **A/B（同命令、live、rounds 2）**：
 | 场景 | 同步建块 | 分片建块 |
