@@ -58,7 +58,7 @@ def test_window_buttons_share_band_with_session_title_row(ui_session, qtbot):
 
     centers = {}
     for name, widget in (
-        ("title", window.title_edit),
+        ("title", window.title_edit._label),
         ("project", window._project_label),
         ("workbench", bar._workbench_btn),
         ("min", bar.minBtn),

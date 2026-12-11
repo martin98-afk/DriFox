@@ -2366,6 +2366,7 @@ class TitleEditWidget(QWidget):
         self._label_style_cache = ""  # 存 QSS 中 QLabel 部分
         self._edit_style_cache = ""  # 存 QSS 中 QLineEdit 部分
         self._press_pos = None  # 标题文字按下点（判点击 vs 拖窗口）
+        self._hover = False  # 显示态鼠标悬停在标题文字/箭头上（绘胶囊底）
 
         self._layout = QHBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
@@ -2404,6 +2405,7 @@ class TitleEditWidget(QWidget):
 
         self.setReadOnly(True)  # 默认显示模式
         self._label.installEventFilter(self)
+        self._menu_btn.installEventFilter(self)
         self._edit.installEventFilter(self)
         self._sync_height()
 
@@ -2420,9 +2422,38 @@ class TitleEditWidget(QWidget):
             self.setFixedHeight(height)
 
     def eventFilter(self, obj, event):
-        if event.type() == QEvent.FontChange and obj in (self._label, self._edit):
+        etype = event.type()
+        if etype == QEvent.FontChange and obj in (self._label, self._edit):
             self._sync_height()
+        elif etype in (QEvent.Enter, QEvent.Leave) and obj in (self._label, self._menu_btn):
+            # 文字与箭头都是下拉按钮的命中区：任一悬停就给整枚胶囊上 hover 底。
+            # 两者之间移动会先发 Leave 再发 Enter，同轮合并后不会闪烁。
+            hover = etype == QEvent.Enter
+            if hover != self._hover:
+                self._hover = hover
+                self.update()
         return super().eventFilter(obj, event)
+
+    def paintEvent(self, event):
+        """显示态：在「标题文字 + 下拉箭头」外画圆角胶囊底（Codex 式下拉按钮）。
+
+        只画到箭头右缘，行尾空白（拖动窗口区）不跟着变色，避免整行都像按钮。
+        常态用主题 capsule 底，悬停再叠一层 hover 底。
+        """
+        if self._label.isVisible():
+            rect = self._label.geometry().united(self._menu_btn.geometry())
+            rect.adjust(-2, 2, 2, -2)
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.setPen(Qt.NoPen)
+            radius = rect.height() / 2
+            painter.setBrush(_parse_color_shared(Colors.CAPSULE_BG, fallback="#f2f2f2"))
+            painter.drawRoundedRect(rect, radius, radius)
+            if self._hover:
+                painter.setBrush(_parse_color_shared(Colors.HOVER_BG, fallback="#00000010"))
+                painter.drawRoundedRect(rect, radius, radius)
+            painter.end()
+        super().paintEvent(event)
 
     # ── 对外兼容 API ──
 

@@ -132,6 +132,11 @@ def test_drag_from_across_top_row(ui_session, ui_app, qtbot, monkeypatch):
     def drag_background(x):
         point = QPoint(x, bar.height() // 2)
         target = tm.childAt(point) or tm
+        if chat.isAncestorOf(target):
+            # 测试窗口里会话页盖到顶行（无边框布局未让出标题栏）时，该点不再是
+            # 标题栏背景；直接对宿主窗口验证顶行拖动，别把会话栏里的项目名/
+            # 标题按钮当成背景（点击它们是各自的菜单/面板语义）。
+            target = tm
         drag(target, target.mapFromGlobal(tm.mapToGlobal(point)))
         assert len(moves) == 1, (x, target)
 
