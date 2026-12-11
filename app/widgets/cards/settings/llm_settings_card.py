@@ -2905,6 +2905,9 @@ class LLMSettingsCard(SystemCardFrame):
         if str(self.cfg.ui_theme_style.value) == str(raw):
             return
         self.cfg.set(self.cfg.ui_theme_style, str(raw), save=True)
+        # 音乐区块挂在主题上（有无曲目、曲目清单都随主题变），必须重建外观页
+        # 才能同步；深浅模式切换已由 _on_light_mode_changed 重建，这里补同模式内切换
+        self._rebuild_theme_swatches()
 
     def _write_font_size(self, raw: str) -> None:
         try:

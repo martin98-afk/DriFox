@@ -262,9 +262,9 @@ class SendableTextEdit(TextEdit):
         self.setAcceptRichText(False)
         self.setLineWrapMode(TextEdit.WidgetWidth)
         self.setAcceptDrops(True)
-        self.setMinimumHeight(42)
+        self.setMinimumHeight(44)
         self.setMaximumHeight(300)
-        self.setFixedHeight(42)
+        self.setFixedHeight(44)
 
         self._agent_combo = ComboBox(self)
         self._agent_combo.setFixedSize(75, 28)
@@ -2061,7 +2061,13 @@ class SendableTextEdit(TextEdit):
         ):
             content_height = 300
         else:
-            content_height = int(doc.size().height()) + 14
+            # 空文档 / 布局尚未按最终字体刷新时 doc.size() 偏小（构造函数里的
+            # 0ms 初始化时就是如此），只按它算会把高度钉在一行都放不下的值，
+            # placeholder 下半截被视口裁掉，点击后光标滚动才"恢复"。
+            # 用字体度量给一行完整文字兜底：行高 + 文档上下边距 + padding/余量 14。
+            doc_margin = int(doc.documentMargin())
+            one_line = self.fontMetrics().lineSpacing() + 2 * doc_margin + 14
+            content_height = max(int(doc.size().height()) + 14, one_line)
         new_height = max(44, min(300, content_height))
 
         if self.height() != new_height:

@@ -309,11 +309,6 @@ class ProviderEditWebCard(QWidget):
                         "add_action": "pe:model:add",
                         "add_placeholder": "输入模型名，回车添加（支持逗号/换行分隔）",
                         "empty": "暂无模型",
-                        "sort_options": [
-                            {"value": "name", "label": "按名称"},
-                            {"value": "input", "label": "按输入价"},
-                            {"value": "output", "label": "按输出价"},
-                        ],
                         "batch_actions": [
                             {"label": "启用所选", "action": "pe:model:batch:enable"},
                             {"label": "停用所选", "action": "pe:model:batch:disable"},
@@ -345,6 +340,8 @@ class ProviderEditWebCard(QWidget):
                         k: fmt(cost.get(k))
                         for k in ("input", "output", "cache_read", "cache_write")
                     },
+                    # 排序用数值（prices 是格式化字符串，拿它比大小永远是 null）
+                    "cost": cost,
                     "badges": self._model_badges(caps),
                     "dup": False,
                     "caps_action": f"pe:model:caps:{name}",
@@ -515,13 +512,14 @@ class ProviderEditWebCard(QWidget):
     def _batch_models(self, action: str) -> None:
         import json
 
+        # JS 发的是 pe:model:batch:<op>:<names JSON>（如 enable:["a","b"]）
+        tail = action.split(":", 3)[3] if action.count(":") >= 3 else ""
+        op, _, raw_names = tail.partition(":")
         try:
-            payload = json.loads(action.split(":", 3)[3])
+            names = [str(n) for n in json.loads(raw_names)] if raw_names else []
         except Exception:  # noqa: BLE001
             return
-        op = str(payload.get("op") or "")
-        names = [str(n) for n in (payload.get("names") or [])]
-        if not names:
+        if not op or not names:
             return
         if op == "enable":
             for n in names:

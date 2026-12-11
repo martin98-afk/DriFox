@@ -312,6 +312,7 @@ class SettingsWebPage(QWidget):
         self._file_providers = file_providers or {}
         self._committed_height = 0
         self._content_height = 0
+        self._deferred_height = None
         self._inner_scroll = False
         self._applying_height = False
         self._hooked_viewport = None
@@ -375,6 +376,7 @@ class SettingsWebPage(QWidget):
         self._placeholder_height = self._committed_height
         self._committed_height = 0
         self._content_height = 0
+        self._deferred_height = None
         # 记住滚动位置：外层滚动条现取；内滚 scrollTop 由 JS scroll 事件持续上报
         area = self._outer_area()
         if area is not None:
@@ -523,6 +525,10 @@ class SettingsWebPage(QWidget):
     def set_schema(self, schema: dict) -> None:
         """整体替换 schema 并重载（结构本身变了：分区增减、行数变化）"""
         self._schema = schema
+        # 重载会丢内滚位置：把当前 scrollTop 交给加载完成后的恢复逻辑，
+        # 用户在色块墙中点主题时不会被弹回页首
+        if self._inner_scroll_top:
+            self._saved_inner_scroll = self._inner_scroll_top
         self.load()
 
     def set_options(self, key: str, options: list) -> None:
@@ -636,9 +642,31 @@ class SettingsWebPage(QWidget):
             and content < self._placeholder_height
             and time.monotonic() < self._resume_until
         ):
-            # resume 首帧（空文档）报小高度：保持占位，等完整内容高度
+            # resume 首帧（空文档）报小高度：保持占位，等完整内容高度。
+            # 不能只丢：JS 侧 lastHeight 去重，同一个高度不会再报，占位会永久留下。
+            self._deferred_height = content
+            delay = int(max(0.0, self._resume_until - time.monotonic()) * 1000) + 30
+            QTimer.singleShot(delay, self._flush_deferred_height)
             return
         if content == self._content_height:
+            return
+        if content < 80 and self._content_height >= 80:
+            # 空文档/半渲染高度：先不落地，给完整内容一个覆盖它的机会。
+            # JS 侧去重会让同一个高度不再上报，直接应用就把页面永久压扁了。
+            self._deferred_height = content
+            QTimer.singleShot(300, self._flush_deferred_height)
+            return
+        # 更新的权威高度到达：作废还在排队的延迟小高度
+        self._deferred_height = None
+        self._content_height = content
+        self._apply_height()
+
+    def _flush_deferred_height(self) -> None:
+        """resume 占位窗口结束后补应用被推迟的更小高度（只修占位，不压新内容）"""
+        content, self._deferred_height = self._deferred_height, None
+        if content is None:
+            return
+        if self._content_height <= content:
             return
         self._content_height = content
         self._apply_height()
@@ -684,7 +712,7 @@ class SettingsWebPage(QWidget):
         self._inner_scroll = inner
         if self._wheel_forwarder is not None:
             self._wheel_forwarder.enabled = not inner
-        if target == self._committed_height:
+        if target == self._committed_height and self.height() == target:
             return
         self._applying_height = True
         try:

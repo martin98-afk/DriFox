@@ -60,7 +60,9 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .models { display: flex; flex-direction: column; gap: 10px; }
 .models-toolbar { display: flex; align-items: center; gap: 10px; }
 .models-toggle[data-active="true"] { border-color: var(--accent); color: var(--accent); }
-.models-sort { flex: 0 0 auto; }
+.model-head .sortable { cursor: pointer; user-select: none; }
+.model-head .sortable:hover { color: var(--text-secondary); }
+.model-head .sortable[data-sort-active="true"] { color: var(--accent); }
 .models-add-row { display: flex; align-items: center; gap: 8px; }
 .models-add-row[hidden] { display: none; }
 .models-add-input { flex: 1; min-width: 180px; height: 32px; }
@@ -84,6 +86,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 }
 .model-head .model-head-name { flex: 1; min-width: 0; }
 .model-head-check {
+    position: relative;
     flex: 0 0 auto;
     width: 14px;
     height: 14px;
@@ -94,6 +97,22 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .model-head-check[data-checked="true"] {
     background: var(--accent);
     border-color: var(--accent);
+}
+/* 半选：部分行已选，点一下变全选 */
+.model-head-check[data-checked="mixed"] {
+    background: var(--accent);
+    border-color: var(--accent);
+}
+.model-head-check[data-checked="mixed"]::after {
+    content: "";
+    position: absolute;
+    left: 2px;
+    right: 2px;
+    top: 50%;
+    height: 2px;
+    margin-top: -1px;
+    border-radius: 1px;
+    background: var(--switch-knob);
 }
 .model-head-tail { flex: 0 0 auto; width: 108px; }
 .model-row {
@@ -303,22 +322,6 @@ function makeModels(row) {
     });
     toolbar.appendChild(only);
 
-    const sortSel = makeSelect(
-        { key: 'model_sort', options: row.sort_options || [], local: true },
-        sortKey,
-        ''
-    );
-    sortSel.classList.add('models-sort');
-    sortSel.addEventListener('pick', (e) => {
-        if (sortKey === e.detail) sortDesc = !sortDesc;
-        else {
-            sortKey = e.detail;
-            sortDesc = false;
-        }
-        render();
-    });
-    toolbar.appendChild(sortSel);
-
     const summary = el('div', 'plugins-summary');
     toolbar.appendChild(summary);
     let addRow = null;
@@ -392,7 +395,9 @@ function makeModels(row) {
         batchCount.textContent = selected ? '已选 ' + selected + ' 项' : '';
         const headCheck = list.querySelector('.model-head-check');
         if (headCheck) {
-            headCheck.dataset.checked = selected > 0 && selected === total ? 'true' : 'false';
+            // 三态：全选 / 半选 / 未选。点一下全选或全清（反选）
+            headCheck.dataset.checked =
+                total > 0 && selected === total ? 'true' : (selected > 0 ? 'mixed' : 'false');
         }
         reportHeight();
     };
@@ -435,23 +440,24 @@ function makeModels(row) {
         let out = items;
         if (q) out = out.filter(it => matches(it.name, q));
         if (onlyEnabled) out = out.filter(it => it.enabled);
-        if (sortKey === 'name') {
-            out = out.slice().sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
-        } else if (sortKey) {
-            const price = (it) => {
+        if (sortKey) {
+            const value = (it) => {
+                if (sortKey === 'name') return it.name.toLowerCase();
+                if (sortKey === 'enabled') return it.enabled ? 1 : 0;
                 const v = it.cost && it.cost[sortKey];
                 return typeof v === 'number' && v >= 0 ? v : null;
             };
             out = out.slice().sort((a, b) => {
-                const pa = price(a);
-                const pb = price(b);
-                if (pa == null && pb == null) return 0;
-                if (pa == null) return 1;
-                if (pb == null) return -1;
-                return pa - pb;
+                const va = value(a);
+                const vb = value(b);
+                // 空值始终排最后，不随升降序翻转
+                if (va == null && vb == null) return 0;
+                if (va == null) return 1;
+                if (vb == null) return -1;
+                const r = typeof va === 'string' ? va.localeCompare(vb) : va - vb;
+                return sortDesc ? -r : r;
             });
         }
-        if (sortDesc) out = out.slice().reverse();
         return out;
     };
 
@@ -463,6 +469,7 @@ function makeModels(row) {
             const headCheck = el('span', 'model-head-check');
             headCheck.dataset.checked = 'false';
             headCheck.addEventListener('click', () => {
+                // 已全选则全部取消（反选）；半选或未选则全选
                 const next = headCheck.dataset.checked !== 'true';
                 for (const r of box.querySelectorAll('.model-row')) {
                     r.dataset.selected = next ? 'true' : 'false';
@@ -470,11 +477,29 @@ function makeModels(row) {
                 updateBatchBar();
             });
             head.appendChild(headCheck);
-            head.appendChild(el('span', 'model-head-name', '模型'));
-            for (const label of ['输入', '输出', '缓存读', '缓存写']) {
-                head.appendChild(el('span', 'model-price', label));
-            }
-            head.appendChild(el('span', 'model-head-tail'));
+            // 点表头列排序（升序 ↔ 降序），不再另开排序下拉
+            const headCell = (label, key, cls) => {
+                const node = el('span', cls, label);
+                node.classList.add('sortable');
+                node.dataset.sortActive = sortKey === key ? 'true' : 'false';
+                node.title = '点击排序';
+                if (sortKey === key) node.textContent = label + (sortDesc ? ' ↓' : ' ↑');
+                node.addEventListener('click', () => {
+                    if (sortKey === key) sortDesc = !sortDesc;
+                    else {
+                        sortKey = key;
+                        sortDesc = false;
+                    }
+                    render();
+                });
+                head.appendChild(node);
+            };
+            headCell('模型', 'name', 'model-head-name');
+            headCell('输入', 'input', 'model-price');
+            headCell('输出', 'output', 'model-price');
+            headCell('缓存读', 'cache_read', 'model-price');
+            headCell('缓存写', 'cache_write', 'model-price');
+            headCell('状态', 'enabled', 'model-head-tail');
             list.appendChild(head);
         }
         for (const item of rows) {
@@ -520,11 +545,6 @@ function makeModels(row) {
                 }
                 line2.appendChild(badges);
             }
-            if (line2.childNodes.length) text.appendChild(line2);
-            line.appendChild(text);
-
-            if (item.dup) line.appendChild(el('span', 'list-badge list-badge-warn', '重复'));
-
             if (item.caps_action) {
                 const caps = el('button', 'model-caps', '✎');
                 caps.type = 'button';
@@ -533,17 +553,12 @@ function makeModels(row) {
                     e.stopPropagation();
                     bridge && bridge.invoke(item.caps_action);
                 });
-                line.appendChild(caps);
+                line2.appendChild(caps);
             }
+            if (line2.childNodes.length) text.appendChild(line2);
+            line.appendChild(text);
 
-            const del = el('button', 'model-caps', '✕');
-            del.type = 'button';
-            del.title = '删除模型';
-            del.addEventListener('click', (e) => {
-                e.stopPropagation();
-                bridge && bridge.invoke('pe:model:delete:' + item.name);
-            });
-            line.appendChild(del);
+            if (item.dup) line.appendChild(el('span', 'list-badge list-badge-warn', '重复'));
 
             line.appendChild(
                 makeSwitch({ key: 'pe:model_on:' + item.name }, item.enabled, '')

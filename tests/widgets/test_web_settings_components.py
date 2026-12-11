@@ -36,6 +36,40 @@ class TestWebHeightCap:
         assert _committed_height_for(20000, 16000, 120) == (320, True)
 
 
+class TestThemeSwitchSync:
+    """切主题必须同步外观页：音乐区块挂在主题上，曲目清单随主题变。"""
+
+    def test_write_theme_style_rebuilds_appearance(self):
+        card = LLMSettingsCard.__new__(LLMSettingsCard)
+        cfg = MagicMock()
+        cfg.ui_theme_style.value = "midnight"
+        card.cfg = cfg
+        rebuilt = []
+        card.__dict__["_rebuild_theme_swatches"] = lambda: rebuilt.append(True)
+
+        card._write_theme_style("midnight")
+        cfg.set.assert_not_called()
+        assert not rebuilt
+
+        card._write_theme_style("forest")
+        cfg.set.assert_called_once_with(cfg.ui_theme_style, "forest", save=True)
+        assert rebuilt
+
+    def test_set_schema_keeps_inner_scroll(self):
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
+        page = SettingsWebPage.__new__(SettingsWebPage)
+        page.__dict__["_schema"] = {}
+        page.__dict__["_inner_scroll_top"] = 420
+        page.__dict__["_saved_inner_scroll"] = 0
+        loaded = []
+        page.__dict__["load"] = lambda: loaded.append(True)
+
+        page.set_schema({"sections": []})
+        assert page._saved_inner_scroll == 420
+        assert loaded
+
+
 class _Plugin:
     def __init__(self, name, is_system, description, components):
         self.name = name

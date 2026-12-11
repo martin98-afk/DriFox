@@ -420,7 +420,9 @@ class GlobalCardController:
             # 每次进入卡片墙视图都按当前注册表重建：provider 插件热装/卸载
             # 后注册表已变，懒构建的旧快照必须丢弃（装完插件再打开必是新内容）
             wall.rebuild()
-            layout.addWidget(wall)
+            # 顶对齐：内容区 QVBoxLayout 在唯一子项不可扩展时会把它垂直居中，
+            # 短页面（筛选后的列表/精简表单）就出现上下大留白
+            layout.addWidget(wall, 0, Qt.AlignTop)
             wall.show()
             card.clear_save_button()
             # 卡片墙是唯一层级：标题即可，无需面包屑
@@ -428,7 +430,7 @@ class GlobalCardController:
         else:
             form = self._provider_edit_popup
             if form is not None:
-                layout.addWidget(form)
+                layout.addWidget(form, 0, Qt.AlignTop)
                 form.show()
                 card.set_save_button_handler(form._on_save)
                 card.set_breadcrumb(

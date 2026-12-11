@@ -753,19 +753,22 @@ body {
 .swatch-dot + .swatch-dot { margin-left: -3px; }
 .swatch-label { font-size: .9em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 卡片底部主题色条：与原主题卡一致，扫一眼就能区分风格 */
-/* 动态 / 音乐角标：形状区分，不挤占名称 */
+/* 动态 / 音乐角标：黑底白图标，形状之外还能一眼读出含义 */
 .swatch-mark {
     position: absolute;
-    top: 6px;
-    right: 6px;
-    width: 8px;
-    height: 8px;
-    background: rgba(255, 255, 255, .9);
+    top: 5px;
+    right: 5px;
+    display: grid;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    background: rgba(0, 0, 0, .55);
+    color: #fff;
     box-shadow: 0 1px 2px rgba(0, 0, 0, .35);
 }
-.swatch-mark + .swatch-mark { right: 18px; }
-.swatch-mark-video { border-radius: 2px; }
-.swatch-mark-music { border-radius: 50%; }
+.swatch-mark + .swatch-mark { right: 27px; }
+.swatch-mark svg { width: 12px; height: 12px; fill: currentColor; display: block; }
 
 .swatch-bar {
     position: absolute;
@@ -1153,6 +1156,11 @@ function makeSegmented(row, labelId) {
     return box;
 }
 
+const SWATCH_MARKS = {
+    video: { label: '动态背景', icon: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>' },
+    music: { label: '自带音乐', icon: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>' },
+};
+
 function makeSwatchGroup(row, labelId) {
     const grid = el('div', 'swatch-grid');
     grid.dataset.key = row.key;
@@ -1185,8 +1193,11 @@ function makeSwatchGroup(row, labelId) {
             preview.appendChild(dot);
         }
         for (const badge of opt.badges || []) {
+            const meta = SWATCH_MARKS[badge] || { label: badge, icon: '' };
             const mark = el('span', 'swatch-mark swatch-mark-' + badge);
-            mark.title = badge === 'video' ? '动态背景' : '自带音乐';
+            mark.title = meta.label;
+            mark.setAttribute('aria-label', meta.label);
+            mark.innerHTML = meta.icon;
             preview.appendChild(mark);
         }
         btn.appendChild(preview);
@@ -1601,6 +1612,10 @@ window.connectSettings = function (transport) {
                 state.values = parsed.values || {};
             } catch (e) { return; }
             render();
+            // render 末尾的 reportHeight 可能与 lastHeight 相同而被去重；
+            // 宿主侧高度若已被空文档压低，就再也不会恢复。这里强制补报一次。
+            lastHeight = 0;
+            reportHeight();
         });
     });
 };
