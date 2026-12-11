@@ -8,6 +8,7 @@ import threading
 import time
 import weakref
 
+from loguru import logger
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QApplication, QHBoxLayout, QProgressDialog, QWidget
 from qfluentwidgets import (
@@ -26,6 +27,9 @@ class UpdateChecker(QWidget):
     """优化后的更新检查器：保留 InfoBar 交互，适配 Inno Setup EXE"""
     finished = pyqtSignal(object)  # 供外部监听检查结果
     error = pyqtSignal(str)  # 供外部监听错误
+    # 自动检查路径的「更新已下载就绪」广播：dict(version/installer_path/release)，
+    # 清空时为 None。侧栏底部据此显示/隐藏更新入口（不弹任何 InfoBar）。
+    ready_state_changed = pyqtSignal(object)
     # 安装线程 → 主线程信号（N2 后台安装链）：安装线程禁碰任何 Qt UI API
     _install_finished = pyqtSignal()  # 安装完成，请求主线程退出
     _install_failed = pyqtSignal(str)  # 安装失败，回主线程弹错误条
@@ -59,6 +63,12 @@ class UpdateChecker(QWidget):
         self.progress_dialog = None
         self.download_thread = None
         self.installer_path = None
+        # 自动检查（silent）路径：后台静默下载状态，不占用交互路径的
+        # download_thread / progress_dialog，两条链互不干扰
+        self._silent_download_thread = None
+        self._silent_release = None
+        self._silent_target = ""
+        self._ready_state = None  # {"version", "installer_path", "release"}
         # N2 后台安装链状态（macOS 安装线程句柄与「已启动」标志）
         self._install_thread = None
         self._installer_started = False
@@ -123,7 +133,12 @@ class UpdateChecker(QWidget):
         if latest_release:
             latest_version = latest_release.get("tag_name", "").lstrip("v")
             if self._compare_versions(latest_version, self.current_version) > 0:
-                self._show_update_infobar(latest_release)
+                if self._silent_check:
+                    # 自动检查：不打扰用户，后台静默下载；完成后侧栏底部出现
+                    # 「可更新」行（icon + 版本号），点击即安装
+                    self._start_silent_download(latest_release)
+                else:
+                    self._show_update_infobar(latest_release)
             elif not self._silent_check:
                 # 手动触发且已是最新 → 弹 InfoBar 告知用户
                 parent = self.parent_widget() or self
@@ -192,6 +207,100 @@ class UpdateChecker(QWidget):
         """用户点击 InfoBar 上的按钮后触发"""
         info_bar.close()
         self._start_download(latest_release)
+
+    # ── 自动检查路径：静默后台下载 ──────────────────────────────
+    def _start_silent_download(self, latest_release):
+        """自动检查发现新版本：后台静默下载，全程不弹任何提示
+
+        完成后安装包路径与版本号经 ready_state_changed 广播，侧栏底部
+        据此显示「可更新」行，点击即安装。
+        """
+        if self._silent_download_thread is not None and self._silent_download_thread.isRunning():
+            return
+        if self.download_thread is not None and self.download_thread.isRunning():
+            # 用户已手动点了「立即更新」，交互路径优先，静默链让位
+            return
+        asset = self._pick_asset(
+            latest_release.get("assets", []) or [], platform.system().lower()
+        )
+        if not asset:
+            logger.warning("[UpdateChecker] 自动更新：未找到匹配当前平台的安装包，跳过静默下载")
+            return
+        version = str(latest_release.get("tag_name", "")).lstrip("v")
+        target = os.path.join(tempfile.gettempdir(), asset["name"])
+        # 上次运行已下完（.part → 正式名 rename 保证完整）：直接标记就绪，省一次下载
+        if os.path.exists(target) and os.path.getsize(target) > 0:
+            logger.info(f"[UpdateChecker] 自动更新：复用已下载安装包 {target}")
+            self._set_ready_state(version, target, latest_release)
+            return
+        part = target + ".part"
+        try:
+            if os.path.exists(part):
+                os.remove(part)
+        except OSError:
+            pass
+        self._silent_release = latest_release
+        self._silent_target = target
+        self._silent_download_thread = DownloadThread(
+            update_proxy.rewrite_url(asset["browser_download_url"]), part, self.token
+        )
+        self._silent_download_thread.finished_signal.connect(self._on_silent_download_finished)
+        self._silent_download_thread.error_signal.connect(self._on_silent_download_error)
+        logger.info(f"[UpdateChecker] 自动更新：后台下载 {asset['name']}")
+        self._silent_download_thread.start()
+
+    def _on_silent_download_finished(self, part_path):
+        """静默下载完成（主线程）：.part 落成正式名，标记就绪并广播"""
+        target = self._silent_target or part_path
+        try:
+            if part_path != target:
+                os.replace(part_path, target)
+        except OSError as e:
+            logger.warning(f"[UpdateChecker] 自动更新：安装包落盘失败 {e}")
+            self._on_silent_download_error(str(e))
+            return
+        release = self._silent_release or {}
+        self._silent_download_thread = None
+        logger.info(f"[UpdateChecker] 自动更新：下载完成 {target}")
+        self._set_ready_state(str(release.get("tag_name", "")).lstrip("v"), target, release)
+
+    def _on_silent_download_error(self, msg):
+        """静默下载失败：只记日志，不打扰用户（下次启动会重试）"""
+        logger.warning(f"[UpdateChecker] 自动更新：后台下载失败 {msg}")
+        self._silent_download_thread = None
+
+    def _set_ready_state(self, version, installer_path, release):
+        self._ready_state = {
+            "version": version,
+            "installer_path": installer_path,
+            "release": release or {},
+        }
+        self.ready_state_changed.emit(self.get_ready_state())
+
+    def get_ready_state(self):
+        """当前已静默下载待安装的更新（None 表示没有）"""
+        return dict(self._ready_state) if self._ready_state else None
+
+    def install_ready_update(self) -> bool:
+        """安装已静默下载好的更新（侧栏「可更新」行点击入口）
+
+        Returns:
+            True 表示已启动安装流程（进程即将退出，调用方不要再做 UI 操作）
+        """
+        state = self._ready_state
+        if not state:
+            return False
+        path = state.get("installer_path") or ""
+        if not path or not os.path.exists(path):
+            logger.warning(f"[UpdateChecker] 自动更新：安装包已不存在，重置状态 {path}")
+            self._ready_state = None
+            self.ready_state_changed.emit(None)
+            self.create_errorbar("更新包已失效", "请重新检查更新下载")
+            return False
+        self.installer_path = path
+        # 复用交互路径的安装链：progress_dialog 为 None 时内部自动跳过 UI
+        self._handle_download_finished()
+        return True
 
     # Release 资产命名约定（见 .github/workflows/release.yml 的 variant matrix）：
     #   PyQt5 版 → 无后缀 Drifox-Windows-Setup-v0.6.0.exe（历史文件名，存量旧版靠它更新）

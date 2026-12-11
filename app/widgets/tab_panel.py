@@ -557,6 +557,88 @@ class _SidebarRow(QFrame):
             painter.setPen(Qt.NoPen)
             painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 7, 7)
 
+class _UpdateReadyRow(_SidebarRow):
+    """侧栏底部「更新已就绪」行：icon + 版本号文案，点击立即安装已下载的更新。
+
+    只在自动检查（静默后台下载）完成后出现，位于分隔线与账户栏之间；
+    发现新版本时不弹任何 InfoBar，就绪才提示。
+    """
+
+    clicked = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("updateReadyRow")
+        self._version = ""
+        self._compact = False
+        layout = QHBoxLayout(self)
+        # 边距/间距比其它侧栏行紧 2px：字号档位较大时「v0.8.0 已就绪」才放得下
+        layout.setContentsMargins(4, 1 if _IS_MAC else 3, 4, 1 if _IS_MAC else 3)
+        layout.setSpacing(6)
+        self.setMinimumHeight(26 if _IS_MAC else 30)
+        self._icon_label = QLabel(self)
+        self._icon_label.setStyleSheet("background: transparent;")
+        layout.addWidget(self._icon_label)
+        self._version_label = QLabel("", self)
+        self._version_label.setStyleSheet("background: transparent;")
+        layout.addWidget(self._version_label)
+        # 状态文案独立一段：字号档位较大时只允许尾部省略，版本号始终完整
+        self._state_label = _ElidedLabel("已就绪", self, elide_mode=Qt.ElideRight)
+        # 行级 tooltip 已覆盖整行几何；标签再挂一份会双弹（同 UIPluginRow 约定）
+        self._state_label.setToolTip("")
+        layout.addWidget(self._state_label, 1)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setVisible(False)
+        self.refresh_style()
+
+    def set_update(self, version: str) -> None:
+        """设置待安装版本号（空串 = 隐藏整行）"""
+        self._version = str(version or "")
+        if not self._version:
+            self.setVisible(False)
+            return
+        text = self._version if self._version.lower().startswith("v") else f"v{self._version}"
+        self._version_label.setText(text)
+        self.setToolTip(f"点击立即安装 {text}")
+        self.setAccessibleName(f"安装新版本 {text}")
+        self.setVisible(True)
+
+    def set_compact(self, compact: bool) -> None:
+        """侧栏收起态：只留 icon 并居中（46px 窄条放不下文案）"""
+        self._compact = compact
+        self._version_label.setVisible(not compact)
+        self._state_label.setVisible(not compact)
+        layout = self.layout()
+        if compact:
+            layout.setContentsMargins(0, 4, 0, 4)
+            layout.setAlignment(self._icon_label, Qt.AlignHCenter)
+        else:
+            layout.setContentsMargins(4, 1 if _IS_MAC else 3, 4, 1 if _IS_MAC else 3)
+            layout.setAlignment(self._icon_label, Qt.Alignment())
+
+    def refresh_style(self) -> None:
+        """主题/字号变化后重刷图标与文案色"""
+        Colors.refresh()
+        size = scale_icon_size(16)
+        self._icon_label.setFixedSize(size, size)
+        self._icon_label.setPixmap(get_icon(FIF.UPDATE.value).pixmap(size, size))
+        self._version_label.setFont(get_unified_font(11))
+        set_style_sheet_if_changed(
+            self._version_label,
+            f"color: {Colors.TEXT_ACCENT}; background: transparent; "
+            f"{get_font_family_css()} {font_size_css(11)}",
+        )
+        self._state_label.setFont(get_unified_font(11))
+        set_style_sheet_if_changed(
+            self._state_label,
+            f"color: {Colors.TEXT_SECONDARY_HOVER}; background: transparent; "
+            f"{get_font_family_css()} {font_size_css(11)}",
+        )
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
 
 class _PluginGridMenu(RoundedMenu):
     """自定义插件弹窗：网格（图标 + 名称）+ 底部「创建自己的插件」。
@@ -2537,9 +2619,18 @@ class TabPanel(QWidget):
         self._separator.setStyleSheet(self._divider_qss())
         layout.addWidget(self._separator)
 
+        # ── 底部：更新就绪行（自动检查静默下载完成后出现，位于账户栏上方） ──
+        self._update_ready_row = _UpdateReadyRow(self)
+        self._update_ready_row.clicked.connect(self._on_update_ready_clicked)
+        layout.addWidget(self._update_ready_row)
+
         # ── 底部：Gitee 账户（头像/名称右侧为 ⚙ 设置按钮） ──
         self._gitee_account_row = GiteeAccountRow(self)
         layout.addWidget(self._gitee_account_row)
+
+        # 订阅更新检查器的「已下载就绪」广播（自动检查路径不弹 InfoBar）
+        self._update_checker = None
+        self._connect_update_ready()
 
         if _IS_MAC:
             self._apply_platform_compact_style(False)
@@ -2563,6 +2654,48 @@ class TabPanel(QWidget):
         # self._tab_panel.active_index）→ 直接 AttributeError 崩在启动路径上。
         self._apply_mode_visibility(rebuild=False)
         QTimer.singleShot(0, self._rebuild_layout)
+
+    # ── 更新就绪入口（自动检查静默下载 → 侧栏底部一行） ──
+    def _connect_update_ready(self):
+        """订阅 UpdateChecker 的「已下载就绪」状态
+
+        自动检查发现新版本时后台静默下载，完成后才广播；本行随之出现。
+        手动「检查更新」仍走原 InfoBar 交互，不经过这里。
+        """
+        try:
+            from app.update_checker import UpdateChecker
+
+            checker = UpdateChecker.get_instance()
+            checker.ready_state_changed.connect(self._on_update_ready_changed)
+            self._update_checker = checker
+            self._on_update_ready_changed(checker.get_ready_state())
+            self.destroyed.connect(self._disconnect_update_ready)
+        except Exception:
+            logger.exception("[TabPanel] 订阅更新就绪状态失败")
+
+    def _disconnect_update_ready(self, *_args):
+        """面板销毁时断开单例信号，避免槽指向已释放控件"""
+        checker = self._update_checker
+        self._update_checker = None
+        if checker is None:
+            return
+        try:
+            checker.ready_state_changed.disconnect(self._on_update_ready_changed)
+        except (TypeError, RuntimeError):
+            pass
+
+    def _on_update_ready_changed(self, state):
+        row = getattr(self, "_update_ready_row", None)
+        if row is None:
+            return
+        row.set_update(str((state or {}).get("version") or ""))
+        row.set_compact(self._collapsed)
+
+    def _on_update_ready_clicked(self):
+        checker = self._update_checker
+        if checker is None:
+            return
+        checker.install_ready_update()
 
     def resizeEvent(self, event):
         """手动拖拽 splitter 把手时自动折叠/展开
@@ -2932,6 +3065,8 @@ class TabPanel(QWidget):
                 self._new_chat_row.layout().setAlignment(self._new_chat_icon, Qt.AlignHCenter)
             # 收起时 Gitee 仅显示头像
             self._gitee_account_row.set_show_only_avatar(True)
+            if getattr(self, "_update_ready_row", None) is not None:
+                self._update_ready_row.set_compact(True)
         else:
             # 展开时恢复新建行完整形态
             if getattr(self, "_new_chat_row", None) is not None:
@@ -2941,6 +3076,8 @@ class TabPanel(QWidget):
                 self._new_chat_row.layout().setContentsMargins(6, 1 if _IS_MAC else 3, 6, 1 if _IS_MAC else 3)
             # 展开时恢复 Gitee 完整显示
             self._gitee_account_row.set_show_only_avatar(False)
+            if getattr(self, "_update_ready_row", None) is not None:
+                self._update_ready_row.set_compact(False)
 
         # ── 紧凑模式统一收口（矩阵 A2/A3）：折叠/展开影响所有 TabItem 与团队框 ──
         # 三入口（_toggle_sidebar / set_collapsed / resizeEvent 拖拽展开）最终都
@@ -5335,6 +5472,8 @@ class TabPanel(QWidget):
         self._refresh_plugin_style()
         if self._gitee_account_row is not None:
             self._gitee_account_row.refresh_style()
+        if getattr(self, "_update_ready_row", None) is not None:
+            self._update_ready_row.refresh_style()
         _TRC.timer_end("tab_plugin")
 
     def _apply_custom_card_style(self, compact: bool = False):
