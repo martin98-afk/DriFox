@@ -18,9 +18,15 @@ import httpx
 
 API = {"Gitee": "https://gitee.com/api/v5", "GitHub": "https://api.github.com"}
 REPO = "DriFox_settings"
-FILE = "drifox/preferences-v1.json"
+FILE = "app.config"
 LIMIT = 128 * 1024
 CALLBACK = "http://localhost:18923/callback"
+# OAuth 公用客户端配置。按发行版现有登录方案内置 Gitee/GitHub OAuth 应用配置。
+_BUILTIN_OAUTH = {
+    "GITEE_CLIENT_ID": "ca694ad3df9cc4e3d091719beb3cae5dfa33dfec66a361e9f3d7b4149cf967fb",
+    "GITEE_CLIENT_SECRET": "a701c1ec1393f12204eaab67a59f4a7795b6b6041a11a599b4de4a4f6c671a37",
+    "GITHUB_CLIENT_ID": "Ov23li9f4Hfs1AgILDb9",
+}
 
 
 class SyncError(RuntimeError):
@@ -57,15 +63,17 @@ def setting(key):
         value = os.getenv("DRIFOX_" + key, "").strip()
         if value:
             return value
+    if key == "GITEE_CLIENT_SECRET":
+        return os.getenv("DRIFOX_GITEE_CLIENT_SECRET", "").strip() or _BUILTIN_OAUTH[key]
     if key not in ("GITEE_CLIENT_ID", "GITEE_EXCHANGE_URL", "GITHUB_CLIENT_ID"):
         return ""
     path = Path(__file__).with_name("sync_oauth.json")
     try:
         data = json.loads(path.read_bytes())
         value = data.get(key) if isinstance(data, dict) else None
-        return value.strip() if isinstance(value, str) else ""
+        return value.strip() if isinstance(value, str) and value.strip() else _BUILTIN_OAUTH.get(key, "")
     except (OSError, ValueError):
-        return ""
+        return _BUILTIN_OAUTH.get(key, "")
 
 
 def login_available(provider):
@@ -75,7 +83,7 @@ def login_available(provider):
         return True
     endpoint = setting("GITEE_EXCHANGE_URL")
     if not endpoint:
-        return not getattr(sys, "frozen", False) and bool(setting("GITEE_CLIENT_SECRET"))
+        return bool(setting("GITEE_CLIENT_SECRET"))
     try:
         url = urlsplit(endpoint)
         return bool(url.scheme == "https" and url.hostname and url.username is None and not url.fragment
@@ -98,7 +106,7 @@ def _github(client, identifier, cancel, progress):
     data = response.json()
     _check(cancel)
     progress(f"在 github.com/login/device 输入一次性验证码：{data['user_code']}")
-    webbrowser.open("https://github.com/login/device")
+    webbrowser.open("https://github.com/login/device?" + urlencode({"user_code": data["user_code"]}))
     interval = max(5, int(data.get("interval", 5)))
     end = time.monotonic() + min(int(data["expires_in"]), 900)
     while time.monotonic() < end and not cancel.wait(interval):
@@ -120,7 +128,7 @@ def _exchange(client, grant):
     endpoint = setting("GITEE_EXCHANGE_URL")
     if endpoint and urlsplit(endpoint).scheme == "https":
         response = client.post(endpoint, json=grant, follow_redirects=False)
-    elif not getattr(sys, "frozen", False) and setting("GITEE_CLIENT_SECRET"):
+    elif setting("GITEE_CLIENT_SECRET"):
         response = client.post("https://gitee.com/oauth/token", data={
             **grant, "client_id": setting("GITEE_CLIENT_ID"), "client_secret": setting("GITEE_CLIENT_SECRET"),
         })
@@ -132,7 +140,7 @@ def _exchange(client, grant):
 
 
 def _gitee(client, identifier, cancel, progress):
-    if not setting("GITEE_EXCHANGE_URL") and (getattr(sys, "frozen", False) or not setting("GITEE_CLIENT_SECRET")):
+    if not setting("GITEE_EXCHANGE_URL") and not setting("GITEE_CLIENT_SECRET"):
         raise SyncError("此版本尚未配置 Gitee 授权服务。")
     state = secrets.token_urlsafe(32)
     result = {}
@@ -238,6 +246,7 @@ class Repository:
         self.account = account
         self.persist = persist
         self.closed = False
+        self._retry_after = 0.0
 
     @property
     def root(self):
@@ -247,6 +256,8 @@ class Repository:
         if self.closed:
             raise SyncError("已断开同步。")
         a = self.account
+        if time.monotonic() < self._retry_after:
+            raise SyncError(f"{a.provider} 限流中，稍后再试。")
         if a.provider == "Gitee" and a.expires and time.time() >= a.expires - 120:
             if not a.refresh:
                 raise SyncError("Gitee 授权已过期，请重新登录。")
@@ -256,13 +267,42 @@ class Repository:
             a.expires = time.time() + int(data.get("expires_in", 86400))
             if not self.persist or not self.persist(a):
                 raise SyncError("无法更新系统凭据，请重新登录。")
-        scheme = "Bearer" if a.provider == "GitHub" else "token"
+        if a.provider == "Gitee":
+            if method == "GET":
+                headers = {"Authorization": f"Bearer {a.token}", "Accept": "application/json"}
+            else:
+                # Gitee 写操作采用表单，不把凭据放在写请求 URL 中。
+                kwargs["data"] = {**kwargs.pop("json", {}), "access_token": a.token}
+                headers = {"Accept": "application/json"}
+        else:
+            headers = {
+                "Authorization": f"Bearer {a.token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            }
         response = self.client.request(method, API[a.provider] + path, follow_redirects=False,
-                                       headers={"Authorization": f"{scheme} {a.token}", "Accept": "application/json"}, **kwargs)
+                                       headers=headers, **kwargs)
+        if response.status_code == 429:
+            try:
+                delay = max(1, int(response.headers.get("Retry-After", "300")))
+            except ValueError:
+                delay = 300
+            self._retry_after = time.monotonic() + delay
+            raise SyncError(f"{a.provider} 限流（HTTP 429），请在 {delay} 秒后重试。")
         if response.status_code not in statuses:
             if response.status_code == 401:
                 raise SyncError(f"{a.provider} 凭据无效或已过期，请重新连接。")
-            raise SyncError(f"{a.provider} 请求失败（HTTP {response.status_code}），请检查仓库权限或稍后重试。")
+            detail = ""
+            if a.provider == "GitHub":
+                try:
+                    detail = str(response.json().get("message") or "").strip()
+                except (ValueError, TypeError):
+                    pass
+            suffix = f"：{detail}" if detail else ""
+            if a.provider == "GitHub" and method == "POST" and path == "/user/repos" and response.status_code == 403:
+                raise SyncError(f"GitHub 拒绝创建私有仓库（HTTP 403，POST /user/repos）{suffix}。"
+                                f"请确认当前账号能创建私库，且应用获准访问 {REPO}。")
+            raise SyncError(f"{a.provider} 请求失败（HTTP {response.status_code}，{method} {path}）{suffix}，请检查仓库权限或稍后重试。")
         return response
 
     def ensure_private(self, create=False):
@@ -274,6 +314,7 @@ class Repository:
         repo = result.json()
         if repo.get("private") is not True or repo.get("full_name", "").lower() != self.root[7:].lower():
             raise SyncError("配置仓库非本人私有仓库，已停止同步。")
+        return repo.get("default_branch")
 
     def read(self):
         self.ensure_private()
@@ -291,8 +332,10 @@ class Repository:
     def write(self, payload, expected):
         if len(payload) > LIMIT:
             raise SyncError("偏好设置超过 128 KiB，已保留在本机。")
-        self.ensure_private()
+        branch = self.ensure_private()
         body = {"message": "更新 DriFox 个人偏好", "content": base64.b64encode(payload).decode()}
+        if self.account.provider == "Gitee" and branch:
+            body["branch"] = branch
         if expected:
             body["sha"] = expected
         method = "POST" if self.account.provider == "Gitee" and not expected else "PUT"
@@ -302,12 +345,14 @@ class Repository:
         return response.json()["content"]["sha"]
 
 
-# 双向使用同一白名单，不传账号、密钥、插件、文件路径或授权策略。
-PREFS = {
-    "General": "AutoCheckUpdate AllowBetaUpdate CrashNotifyOnStartup BusyEnterBehavior",
-    "UI": "FontFamily FontSize ThemeStyle ThemeMode CompactToolArea MusicVolume ChatWidth MessageIdentity MotionAlwaysOn TabPanelMode WelcomeMode SidebarCollapsed WorkbenchVisible EnableTabManager WindowAlwaysOnTop",
-    "LLM": "NotifyEnabled NotifySound FontFamily SubagentDefaultModel PrimaryAgent",
-    "LSP": "AutoDiagnose",
+LOCAL_GROUPS = {"System"}
+LOCAL_KEYS = {
+    ("General", "DefaultWorkspacesDir"),
+    ("General", "SecretKdfSalt"),
+    ("Patch", "GitHub/Token"),
+    ("MCP", "Servers"),
+    ("PersonalInfo", "RepoConnected"),
+    ("PersonalInfo", "RepoAuto"),
 }
 
 
@@ -337,11 +382,11 @@ def _portable_url(url):
 
 
 def portable_providers(records):
-    """从 SavedProviders 提取可迁移字段，云端标识不依赖 API Key 或本机 config_id。"""
+    """从 SavedProviders 提取可迁移字段，保留配置项自身的 config_id。"""
     result = {}
     if not isinstance(records, dict):
         return result
-    for info in records.values():
+    for config_id, info in records.items():
         if not isinstance(info, dict) or not _portable_url(info.get("API_URL")):
             continue
         row = {k: info[k] for k in ("API_URL", "provider_name", "name", "模型名称", "capability_type")
@@ -354,10 +399,12 @@ def portable_providers(records):
         for key in ("自动刷新模型", "健康检查"):
             if type(info.get(key)) is bool:
                 row[key] = info[key]
-        identity = [row.get(k, "") for k in ("provider_name", "name", "API_URL")]
-        uid = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()[:24]
+        uid = str(info.get("config_id") or config_id).strip()
+        if not uid:
+            raise SyncError("供应商缺少 config_id，无法安全同步。")
+        row["config_id"] = uid
         if uid in result and result[uid] != row:
-            raise SyncError("同地址的供应商重名，请先为它们设置不同名称。")
+            raise SyncError("供应商 config_id 冲突，请先修复本机配置。")
         result[uid] = row
     return result
 
@@ -383,16 +430,23 @@ def restore_providers(existing, incoming):
 
 
 def preferences(data):
+    """返回 app.config 的业务副本，保留原分组和字段，不传本地敏感项。"""
     if not isinstance(data, dict):
         raise SyncError("偏好配置无效。")
     result = {}
-    for group, names in PREFS.items():
-        section = data.get(group, {})
-        if not isinstance(section, dict):
-            raise SyncError("偏好配置格式无效。")
-        for key in names.split():
-            if type(section.get(key)) in (str, int, float, bool):
-                result.setdefault(group, {})[key] = section[key]
+    for group, section in data.items():
+        if group in LOCAL_GROUPS or not isinstance(section, dict):
+            continue
+        clean = {}
+        for key, value in section.items():
+            if (group, key) in LOCAL_KEYS or key == "SyncMeta":
+                continue
+            if isinstance(value, (str, int, float, bool, list, dict)):
+                clean[key] = value
+        if group == "LLM":
+            clean.pop("SavedProviders", None)
+        if clean:
+            result[group] = clean
     providers = portable_providers(data.get("LLM", {}).get("SavedProviders"))
     if providers:
         result.setdefault("LLM", {})["SavedProviders"] = providers

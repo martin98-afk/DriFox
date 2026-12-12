@@ -1,5 +1,6 @@
 import base64
 import json
+from urllib.parse import parse_qs
 from unittest.mock import Mock
 
 import httpx
@@ -16,18 +17,69 @@ def test_private_preferences_only(provider, tmp_path):
         assert req.url.host in ("gitee.com", "api.github.com")
         if req.url.path.endswith("/DriFox_settings"):
             return httpx.Response(200, json={"full_name": "user/DriFox_settings", "private": True})
-        assert req.url.path.endswith("/drifox/preferences-v1.json")
+        assert req.url.path.endswith("/app.config")
         if req.method == "GET":
             return httpx.Response(404)
         assert req.method == ("POST" if provider == "Gitee" else "PUT")
-        writes.append(json.loads(base64.b64decode(json.loads(req.content)["content"])))
+        if provider == "Gitee":
+            form = parse_qs(req.content.decode())
+            assert form["access_token"] == ["fake"] and not req.url.query
+            content = form["content"][0]
+        else:
+            content = json.loads(req.content)["content"]
+        writes.append(json.loads(base64.b64decode(content)))
         return httpx.Response(201, json={"content": {"sha": "new"}})
 
     with httpx.Client(transport=httpx.MockTransport(handle)) as client:
         repo = Repository(client, Account(provider, "user", "fake"))
         transfer(repo, {"UI": {"FontSize": 2}, "Patch": {"GitHub/Token": "private"},
                         "LLM": {"SavedProviders": {"secret": "never"}}, "PersonalInfo": {"Nickname": "local"}}, tmp_path / "base")
-    assert writes == [{"UI": {"FontSize": 2}}]
+    assert writes == [{"UI": {"FontSize": 2}, "PersonalInfo": {"Nickname": "local"}}]
+
+
+def test_github_create_private_after_missing():
+    client = Mock()
+    client.request.side_effect = [httpx.Response(404), httpx.Response(201, json={
+        "private": True, "full_name": "demo/DriFox_settings"})]
+    Repository(client, Account("GitHub", "demo", "fake")).ensure_private(create=True)
+    call = client.request.call_args
+    assert call.args == ("POST", "https://api.github.com/user/repos")
+    assert call.kwargs["json"]["private"] is True
+
+
+def test_github_create_denied():
+    client = Mock()
+    client.request.side_effect = [httpx.Response(404), httpx.Response(403, json={
+        "message": "Resource not accessible by integration"})]
+    with pytest.raises(SyncError, match="403.*POST /user/repos.*Resource not accessible by integration.*DriFox_settings"):
+        Repository(client, Account("GitHub", "demo", "fake")).ensure_private(create=True)
+    assert client.request.call_count == 2
+
+
+def test_gitee_existing_revision_uses_default_branch():
+    def respond(req):
+        if req.method == "GET":
+            return httpx.Response(200, json={"private": True, "full_name": "demo/DriFox_settings",
+                                             "default_branch": "main"})
+        assert req.method == "PUT" and not req.url.query
+        form = parse_qs(req.content.decode())
+        assert form["branch"] == ["main"] and form["sha"] == ["old"]
+        assert form["access_token"] == ["fake"]
+        assert base64.b64decode(form["content"][0]) == b"{}"
+        return httpx.Response(200, json={"content": {"sha": "updated"}})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        assert Repository(client, Account("Gitee", "demo", "fake")).write(b"{}", "old") == "updated"
+
+
+def test_gitee_rate_limit_stops_requests():
+    client = Mock()
+    client.request.return_value = httpx.Response(429, headers={"Retry-After": "180"})
+    repo = Repository(client, Account("Gitee", "demo", "fake"))
+    for _ in range(2):
+        with pytest.raises(SyncError, match="限流"):
+            repo.read()
+    client.request.assert_called_once()
 
 
 def test_noop_and_conflict(tmp_path):
@@ -90,12 +142,14 @@ def test_github_device_flow(monkeypatch):
     cancel = Mock()
     cancel.is_set.return_value = cancel.wait.return_value = False
     messages = []
-    monkeypatch.setattr(repo.webbrowser, "open", lambda url: True)
+    opened = []
+    monkeypatch.setattr(repo.webbrowser, "open", lambda url: opened.append(url) or True)
     responses = iter([{"device_code": "dummy", "user_code": "ABC", "expires_in": 90},
                       {"error": "authorization_pending"}, {"error": "slow_down"}, {"access_token": "test"}])
     with httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=next(responses)))) as client:
         assert repo._github(client, "app", cancel, messages.append)["access_token"] == "test"
     assert "ABC" in messages[0] and cancel.wait.call_args.args == (10,)
+    assert opened == ["https://github.com/login/device?user_code=ABC"]
 
 
 def test_gitee_loopback_state(monkeypatch):
@@ -129,12 +183,13 @@ def test_provider_move_and_relaunch(tmp_path):
     info = {"provider_name": "demo", "name": "A", "API_URL": "https://api.example.org/v1",
             "模型名称": "x", "模型列表": ["x", "y"], "模型关闭列表": ["y"], "API_KEY": "local-test-only",
             "extra_headers": {"Authorization": "not-for-cloud"}, "config_id": "local-id"}
-    source = {"LLM": {"SavedProviders": {"a": info, "b": {**info, "name": "B"}}},
+    source = {"LLM": {"SavedProviders": {"a": info, "b": {**info, "name": "B", "config_id": "remote-id"}}},
               "General": {"DefaultWorkspacesDir": "D:/local", "SecretMode": "none"},
               "MCP": {"Servers": ["private"]}, "PersonalInfo": {"Nickname": "here"}}
     payload = encode(source)
-    assert b"local-test-only" not in payload and b"not-for-cloud" not in payload and b"local-id" not in payload
-    assert set(json.loads(payload)) == {"LLM"}
+    assert b"local-test-only" not in payload and b"not-for-cloud" not in payload
+    assert b'"local-id"' in payload and b'"remote-id"' in payload
+    assert set(json.loads(payload)) == {"General", "LLM", "PersonalInfo"}
     repo = Mock()
     repo.read.return_value = payload, "v1"
     result = transfer(repo, {}, tmp_path / "base")
@@ -142,10 +197,11 @@ def test_provider_move_and_relaunch(tmp_path):
     assert len(incoming) == 2
     restored = restore_providers({}, incoming)
     assert all(not item["API_KEY"] and item["模型关闭列表"] == ["y"] for item in restored.values())
-    cfg = SimpleNamespace(llm_saved_providers=SimpleNamespace(value=restored), save=Mock())
-    assert not Settings._migrate_saved_providers(cfg)
+    cfg = SimpleNamespace(llm_saved_providers=SimpleNamespace(value=restored),
+                          llm_selected_model=SimpleNamespace(value=""), save=Mock())
+    assert Settings._migrate_saved_providers(cfg) is True
     assert len(cfg.llm_saved_providers.value) == 2
-    assert preferences({"LLM": {"SavedProviders": restored}}) == result
+    assert preferences(source) == result
     updated = restore_providers({"local-id": {**info, "API_KEY": "other-local"}}, incoming)
     assert updated["local-id"]["API_KEY"] == "other-local" and len(updated) == 2
     repo.write.assert_not_called()
@@ -286,13 +342,20 @@ def test_publisher_oauth_readiness(tmp_path, monkeypatch):
 
     monkeypatch.setattr(repo, "__file__", str(tmp_path / "repository.py"))
     monkeypatch.setattr(repo, "sys", SimpleNamespace(frozen=True))
-    monkeypatch.setenv("DRIFOX_GITEE_CLIENT_SECRET", "dummy")
+    monkeypatch.setattr(repo, "_BUILTIN_OAUTH", {
+        "GITEE_CLIENT_ID": "built-in-gitee",
+        "GITEE_CLIENT_SECRET": "built-in-secret",
+        "GITHUB_CLIENT_ID": "built-in-github",
+    })
+    monkeypatch.setenv("DRIFOX_GITEE_CLIENT_SECRET", "built-in-secret")
     resource = tmp_path / "sync_oauth.json"
-    assert not repo.login_available("Gitee")
-    public = {"GITEE_CLIENT_ID": "app", "GITHUB_CLIENT_ID": "app", "GITEE_CLIENT_SECRET": "invalid"}
+    assert repo.login_available("Gitee") and repo.login_available("GitHub")
+    assert repo.setting("GITEE_CLIENT_ID") == "built-in-gitee"
+    assert repo.setting("GITHUB_CLIENT_ID") == "built-in-github"
+    public = {"GITEE_CLIENT_ID": "app", "GITHUB_CLIENT_ID": "app"}
     resource.write_bytes(json.dumps(public).encode())
-    assert repo.login_available("GitHub") and not repo.login_available("Gitee")
-    assert not repo.setting("GITEE_CLIENT_SECRET")
+    assert repo.login_available("GitHub") and repo.login_available("Gitee")
+    assert repo.setting("GITEE_CLIENT_SECRET") == "built-in-secret"
     for endpoint in ["http://example.org", "https://", "https://user@example.org", "https://[bad"]:
         public["GITEE_EXCHANGE_URL"] = endpoint
         resource.write_bytes(json.dumps(public).encode())
@@ -301,7 +364,7 @@ def test_publisher_oauth_readiness(tmp_path, monkeypatch):
     resource.write_bytes(json.dumps(public).encode())
     assert repo.login_available("Gitee")
     resource.write_bytes(b"not-json")
-    assert not repo.login_available("GitHub")
+    assert repo.login_available("GitHub")
 
 
 @pytest.mark.parametrize("name", ["Gitee", "GitHub"])
@@ -312,12 +375,19 @@ def test_oauth_connection_uses_provider_grant(monkeypatch, name):
     calls = []
     def respond(req):
         calls.append(req.method)
-        assert req.url.scheme == "https" and not req.url.query
-        assert req.headers["authorization"] == ("token demo-test" if name == "Gitee" else "Bearer demo-test")
+        assert req.url.scheme == "https"
+        if name == "GitHub":
+            assert not req.url.query
+        if name == "Gitee" and req.method == "GET":
+            assert req.headers["authorization"] == "Bearer demo-test" and not req.url.query
+        elif name == "Gitee":
+            assert parse_qs(req.content.decode())["access_token"] == ["demo-test"] and not req.url.query
+        else:
+            assert req.headers["authorization"] == "Bearer demo-test"
         if req.url.path.endswith("/user"):
             return httpx.Response(200, json={"login": "demo", "avatar_url": "https://example.org/avatar"})
         if req.method == "POST":
-            assert json.loads(req.content)["private"] is True
+            assert parse_qs(req.content.decode())["private"] == ["true"]
         elif name == "Gitee":
             return httpx.Response(404)
         return httpx.Response(200, json={"private": True, "full_name": "demo/DriFox_settings"})
@@ -334,3 +404,17 @@ def test_oauth_connection_uses_provider_grant(monkeypatch, name):
     assert account.avatar.endswith("/avatar") and "demo-test" not in repr(account)
     assert repo.Account.load(account.dump()) == account
     assert calls == (["GET", "GET", "POST"] if name == "Gitee" else ["GET", "GET"])
+
+
+@pytest.mark.parametrize("private,owner,ok", [(True, "demo", True), (False, "demo", False), (True, "other", False)])
+def test_github_existing_repo_no_creation(private, owner, ok):
+    client = Mock()
+    client.request.return_value = httpx.Response(200, json={"private": private, "full_name": f"{owner}/DriFox_settings"})
+    repo = Repository(client, Account("GitHub", "demo", "fake"))
+    if ok:
+        repo.ensure_private(create=True)
+    else:
+        with pytest.raises(SyncError, match="私有仓库"):
+            repo.ensure_private(create=True)
+    client.request.assert_called_once()
+    assert client.request.call_args.args[0] == "GET"

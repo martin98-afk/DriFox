@@ -43,7 +43,7 @@ STYLE = """
 .pi-toggle:before {content:'';position:absolute;left:4px;top:4px;width:13px;height:13px;background:var(--text-secondary);border-radius:50%;transition:transform .2s}
 .pi .pi-toggle[aria-checked=true] {background:var(--accent);border-color:transparent}
 .pi-toggle[aria-checked=true]:before {transform:translateX(18px);background:var(--switch-knob)}
-.pi-count {font-size:.9em;color:var(--text-secondary);margin-bottom:12px}
+.pi-encryption {border-top:1px solid var(--border);padding:14px 0 2px}.pi-encryption-head,.pi-secret-actions {display:flex;align-items:center;gap:9px}.pi-encryption-head strong {flex:1}.pi-secret-status {margin:8px 0}.pi-secret-actions {flex-wrap:wrap}.pi-secret-actions button {min-height:31px;padding:6px 10px}.pi-secret-actions button[data-selected=true] {border-color:var(--accent);color:var(--accent)}
 .pi-scope {padding:15px 2px;display:flex;gap:10px;align-items:flex-start}
 .pi-scope svg {width:18px;height:18px;flex-shrink:0;color:var(--text-secondary);margin-top:2px}
 .pi-star {animation:piPulse 3.4s ease-in-out infinite alternate}
@@ -82,10 +82,11 @@ registerPage('personal', function(row) {
         <button class="pi-main" data-do="sync">立即同步</button><button data-do="disconnect">断开连接</button><button data-do="cancel">取消登录</button>
       </div>
       <div class="pi-line pi-auto"><div><strong>自动同步</strong><div class="pi-desc"></div></div><button class="pi-toggle" role="switch" aria-label="自动同步"></button></div>
+      <div class="pi-encryption"><div class="pi-encryption-head"><strong>API Key 加密方式</strong><button class="pi-toggle pi-secret-toggle" role="switch" aria-label="API Key 加密"></button></div><div class="pi-desc pi-secret-status"></div><div class="pi-secret-actions"><button data-do="secretKeyring" data-mode="keyring">系统钥匙串</button><button data-do="secretPasswordMode" data-mode="password">密码加密</button><button data-do="secretPassword">设置密码</button></div></div>
     </div>
     <div class="pi-scope"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 2l9 4v6q-1 7-9 10-8-3-9-10V6ZM8 12l3 3 5-6"/></svg><span class="pi-desc">同步供应商地址、模型列表及常用偏好，单份上限 128 KiB。选择「密码加密」后，API Key 以密文同步。换机使用相同密码恢复，OAuth 账号需重新授权。</span></div>`;
     const find = selector => box.querySelector(selector);
-    const input = find('#piNick'), toggle = find('.pi-toggle');
+    const input = find('#piNick'), toggle = find('.pi-toggle'), secretToggle = find('.pi-secret-toggle');
     const action = key => find('[data-do="' + key + '"]');
     let draft = false;
     input.addEventListener('input', () => { draft = true; });
@@ -102,6 +103,7 @@ registerPage('personal', function(row) {
         });
     }
     toggle.addEventListener('click', () => bridge && bridge.setValue('auto', toggle.getAttribute('aria-checked') === 'true' ? 'false' : 'true'));
+    secretToggle.addEventListener('click', () => bridge && bridge.setValue('secretToggle', secretToggle.getAttribute('aria-checked') !== 'true' ? 'true' : 'false'));
     window.updatePersonal = function (p) {
         state.values.profile = p;
         const busy = p.connected && p.status === 'syncing';
@@ -138,7 +140,11 @@ registerPage('personal', function(row) {
         find('.pi-count').textContent = '可同步供应商  ·  ' + p.providerCount + ' 个';
         action('cancel').hidden = !p.authorizing;
         action('cancel').disabled = p.cancelling;
-        toggle.setAttribute('aria-checked', String(p.auto));
+        secretToggle.setAttribute('aria-checked', String(p.secretMode !== 'none'));
+        find('.pi-secret-status').textContent = p.encryption.status + ' · 已配置 ' + p.encryption.keyCount + ' 个 API Key';
+        for (const button of box.querySelectorAll('[data-mode]')) {
+            button.dataset.selected = String(button.dataset.mode === p.secretMode);
+        }
         find('.pi-auto .pi-desc').textContent = p.auto ? '每小时检查一次，有变化才提交。' : '仅在点击「立即同步」时同步。';
         reportHeight();
     };

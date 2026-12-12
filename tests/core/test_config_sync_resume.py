@@ -24,3 +24,56 @@ def test_disconnect_during_resume_ignores_stale_result(monkeypatch, tmp_path):
     with patch.object(svc, "enable") as enable:
         svc._finish_resume(Mock(), generation)
         enable.assert_not_called()
+
+
+@pytest.mark.parametrize("provider", ["Gitee", "GitHub"])
+def test_binding_survives_stale_save(qtbot, monkeypatch, tmp_path, provider):
+    """旧窗口的整份配置写入，不能改变绑定或重新激活已断开的账号。"""
+    import json
+    from app.core.sync.repository import Account
+    from app.utils import secret_store
+
+    cfg = cs.Settings.get_instance()
+    monkeypatch.setattr(cfg, "file", tmp_path / "app.config")
+    monkeypatch.setattr(cfg.personal_cloud_connected, "value", False)
+    monkeypatch.setattr(cfg.personal_cloud_auto, "value", False)
+    monkeypatch.setattr(cfg.llm_saved_providers, "value", {})
+    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
+    monkeypatch.setattr(cs.ConfigSyncService, "_load_avatar", Mock())
+    store = Mock(available=True)
+    records = {}
+    store.set.side_effect = lambda name, data: records.update({name: data}) or True
+    store.get.side_effect = lambda name: records.get(name, "")
+    store.delete.side_effect = lambda name: records.pop(name, None)
+    monkeypatch.setattr(secret_store, "SecretStore", lambda: store)
+    first = cs.ConfigSyncService()
+    try:
+        assert first.connect_account(Account(provider, "demo", "fake-local-only"))
+        cfg.personal_cloud_connected.value = False
+        cfg.save()
+        disk = json.loads(cfg.file.read_bytes())
+        assert disk["PersonalInfo"]["RepoConnected"] is True
+        assert b"fake-local-only" not in cfg.file.read_bytes()
+    finally:
+        first.disable(clear_state=False)
+    # 旧版本写入的整份配置连镜像也会覆盖，仍须从独立的本机标志恢复。
+    disk["PersonalInfo"]["RepoConnected"] = False
+    cfg.file.write_bytes(json.dumps(disk).encode())
+    cfg.load()
+    assert cfg.personal_cloud_connected.value is True
+    second = cs.ConfigSyncService()
+    try:
+        assert second.resume_if_bound()
+        qtbot.waitUntil(lambda: second.profile is not None, timeout=3000)
+        assert (second.profile.provider, second.profile.login) == (provider, "demo")
+        second.disconnect_account()
+        assert second._credential_name() not in records
+        cfg.personal_cloud_connected.value = True
+        cfg.save()
+        assert json.loads(cfg.file.read_bytes())["PersonalInfo"]["RepoConnected"] is False
+        cfg.load()
+        assert not cfg.personal_cloud_connected.value
+        assert not second.resume_if_bound()
+    finally:
+        second.disable(clear_state=False)

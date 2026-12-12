@@ -31,7 +31,8 @@ class PersonalInfoPage(SettingsWebPage):
             writers={"nickname": self._save_nickname, "auto": self._toggle_auto},
             actions={"gitee": lambda: self._login("Gitee"), "github": lambda: self._login("GitHub"),
                      "disconnect": self._disconnect, "sync": self._sync, "cancel": self._abort,
-                     "secretMode": self._on_secret_mode, "secretToggle": self._on_secret_toggle,
+                     "secretMode": lambda: self._on_secret_mode("password"), "secretKeyring": lambda: self._on_secret_mode("keyring"),
+                     "secretPasswordMode": lambda: self._on_secret_mode("password"), "secretToggle": self._on_secret_toggle,
                      "secretPassword": self._on_secret_password, "secretForget": self._on_forget_secret_password},
             parent=parent,
         )

@@ -343,8 +343,14 @@ class Settings(QConfig):
                 new_saved_providers[old_key] = dict(info)
                 old_to_new[old_key] = old_key
                 continue
+            existing_id = str(info.get("config_id") or old_key).strip()
+            if existing_id and info.get("config_id"):
+                new_saved_providers[existing_id] = {**info, "config_id": existing_id}
+                old_to_new[old_key] = existing_id
+                continue
+            # 旧数据没有 config_id 时，才按兼容规则生成稳定 ID。
             tmp_info = dict(info)
-            tmp_info.pop("config_id", None)  # 强制按 hash 重算
+            tmp_info.pop("config_id", None)
             new_key = apply_provider_save(new_saved_providers, tmp_info, info.get("provider_name", old_key))
             old_to_new[old_key] = new_key
 
@@ -472,6 +478,17 @@ class Settings(QConfig):
         if item is self._cfg.themeColor:
             self._cfg.themeColorChanged.emit(value)
 
+    def local_cloud_binding(self) -> bool | None:
+        """只由绑定/断开流程写入。旧版无独立标志，沿用 app.config。"""
+        try:
+            raw = self.file.with_name(".repo-connected").read_bytes()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            logger.warning("[Settings] 无法读取本机云同步绑定标志，暂停自动恢复")
+            return False
+        return raw == b"1"
+
     def save(self):
         """save config - 关闭时不写入磁盘，防止覆盖用户粘贴的配置"""
         # 三层防护：类级别关闭标志 | 实例级别关闭标志 | app 正在退出
@@ -499,6 +516,10 @@ class Settings(QConfig):
             # toDict() 内层值与 item.value 共享引用，必须深拷贝后剥钥，
             # 否则会污染内存态导致 UI 回显 / API 请求丢 key
             data = deepcopy(self.toDict())
+            # 旧进程可覆盖整份配置，但不能决定另一进程的绑定状态。
+            bound = self.local_cloud_binding()
+            if bound is not None:
+                data.setdefault("PersonalInfo", {})["RepoConnected"] = bound
             # 本机模型选择不进 app.config：真源在 cache/app_state.json
             # （LLM.SelectedModel 只表示本机上次选的服务商，不该随云同步跨设备）
             try:
@@ -557,6 +578,9 @@ class Settings(QConfig):
         完成：config_id 是 (API_URL, API_KEY) 的 hash，回填晚了会算错 hash。
         """
         super().load()
+        bound = self.local_cloud_binding()
+        if bound is not None:
+            self.personal_cloud_connected.value = bound
         try:
             self._migrate_secret_mode()
             self._apply_secret_mode()

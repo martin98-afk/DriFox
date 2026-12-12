@@ -462,15 +462,34 @@ class ConfigSyncService(QObject):
         data = account.dump()
         return store.available and store.set(self._credential_name(), data)
 
+    def _write_binding(self, connected: bool) -> None:
+        # 调用方持有同步所有权锁。只存一个本机布尔值，不保存账号或凭据。
+        _replace_bytes(self._config_path.with_name(".repo-connected"), b"1" if connected else b"0")
+        cfg = Settings.get_instance()
+        cfg.set(cfg.personal_cloud_connected, connected, save=False)
+        try:
+            cfg.save()
+        except OSError:
+            logger.warning("[ConfigSync] 本机绑定已保存，app.config 镜像更新失败")
+
     def connect_account(self, account):
         if self._state != "disabled" or self._resume_pending or not self._owner_lock.acquire():
             return False
         try:
+            cfg = Settings.get_instance()
+            bound = cfg.local_cloud_binding()
+            if bound is True or (bound is None and cfg.personal_cloud_connected.value):
+                self._owner_lock.release()
+                return False
             if not self._persist_account(account):
                 self._owner_lock.release()
                 return False
-            cfg = Settings.get_instance()
-            cfg.set(cfg.personal_cloud_connected, True, save=True)
+            try:
+                self._write_binding(True)
+            except OSError:
+                from app.utils.secret_store import SecretStore
+                SecretStore().delete(self._credential_name())
+                raise
             self.enable(account)
             if cfg.personal_cloud_auto.value:
                 self.request_sync()
@@ -488,8 +507,13 @@ class ConfigSyncService(QObject):
         if not self._owner_lock.acquire():
             self.syncDone.emit(False, "请在正在同步的窗口中断开连接。")
             return
-        cfg = Settings.get_instance()
-        cfg.set(cfg.personal_cloud_connected, False, save=True)
+        try:
+            self._write_binding(False)
+        except OSError:
+            if self._drive is None and not self._resume_pending:
+                self._owner_lock.release()
+            self.syncDone.emit(False, "无法保存断开状态，请检查本机数据目录的写入权限。")
+            return
         SecretStore().delete(self._credential_name())
         self.disable()
 
@@ -500,6 +524,12 @@ class ConfigSyncService(QObject):
             return False
         if not self._owner_lock.acquire():
             self._schedule_enable_retry()
+            return False
+        # 等待其他进程释放锁期间，用户可能已经主动断开。
+        cfg = Settings.get_instance()
+        if cfg.local_cloud_binding() is False:
+            cfg.set(cfg.personal_cloud_connected, False, save=False)
+            self._owner_lock.release()
             return False
         self._resume_pending = True
         generation = self._generation
@@ -527,6 +557,12 @@ class ConfigSyncService(QObject):
             self._owner_lock.release()
             self.syncDone.emit(False, "本机凭据不可用，请断开后重新登录。")
             return
+        # 兼容旧版：仅在原绑定标志有效且凭据成功恢复后迁移。
+        if Settings.get_instance().local_cloud_binding() is None:
+            try:
+                _replace_bytes(self._config_path.with_name(".repo-connected"), b"1")
+            except OSError:
+                logger.warning("[ConfigSync] 无法迁移本机绑定标志，继续沿用 app.config")
         self.enable(account)
 
         if self._manual_pending:
