@@ -284,7 +284,7 @@ class ChatSession:
         if isinstance(input_atts, list) and input_atts:
             msg["_input_attachments"] = [str(p) for p in input_atts if p]
         raw_text = kwargs.get("_raw_input_text")
-        if isinstance(raw_text, str) and raw_text:
+        if isinstance(raw_text, str) and (raw_text or msg.get("_input_attachments")):
             msg["_raw_input_text"] = raw_text
         self.messages.append(msg)
         # 追加操作不走全量 consolidate，由持久化层在 save 时统一做

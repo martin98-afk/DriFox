@@ -1284,7 +1284,7 @@ class _PreSendWorker(QThread):
                 _add_kwargs["_image_attachments"] = self._image_attachments
             if self._input_attachments:
                 _add_kwargs["_input_attachments"] = self._input_attachments
-            if self._raw_input_text:
+            if self._raw_input_text is not None:
                 _add_kwargs["_raw_input_text"] = self._raw_input_text
             if not self._ephemeral:
                 # 交接自动继续等系统触发：消息只进本轮请求，不写 session（不渲染、不进历史）

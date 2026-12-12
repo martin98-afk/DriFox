@@ -3913,6 +3913,13 @@ class CodeWebViewer(ServoView):
                 [data-freeze-collapse] :is(.cm-collapsible,.think-block,.tool-block,.think-streaming,.tool-streaming-block,.think-compact) * {{
                     transition: none !important;
                 }}
+                .tool-image-preview {{
+                    display: block; max-width: min(178px, 100%); padding: 0; background: transparent;
+                    border: 1px solid var(--border); border-radius: 8px; cursor: zoom-in;
+                }}
+                .tool-image-preview:hover, .tool-image-preview:focus-visible {{
+                    outline: 2px solid var(--accent); outline-offset: 1px;
+                }}
                 .tool-result-preview {{ position: relative; }}
                 .tool-preview-incoming {{ display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: top; }}
                 .tool-preview-outgoing {{
@@ -8037,7 +8044,8 @@ class CodeWebViewer(ServoView):
                     // 原为 'pywebview_action:open_url:' 直接交给系统默认程序打开：
                     // 跳出应用、体验割裂；且 data:/qrc: 的 src 交给 openUrl 后
                     // 实际无响应。改为内置预览，无法预览时由宿主回退 openUrl。
-                    const img = e.target.closest('#content-placeholder img');
+                    const thumb = e.target.closest('.tool-image-preview');
+                    const img = thumb ? thumb.querySelector('img') : e.target.closest('#content-placeholder img');
                     if (img) {{
                         e.stopPropagation();
                         e.preventDefault();
@@ -13628,7 +13636,7 @@ class PlainTextViewer(QWidget):
             if selected:
                 clipboard.setText(selected)
                 return
-        clipboard.setText(self._text)
+        clipboard.setText(getattr(self, "attachment_copy_text", self._text))
 
     def _convert_text_to_html(self, text: str) -> str:
         """将纯文本转换为独立 HTML 页面"""

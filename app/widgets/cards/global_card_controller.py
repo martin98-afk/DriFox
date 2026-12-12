@@ -172,6 +172,19 @@ class GlobalCardController:
                 result.append(w)
         return result
 
+    def bind_ability_owner(self, page):
+        """每个窗口的能力页各自持有桥，编辑结果应回到发起页。"""
+        import weakref
+
+        self._ability_page = weakref.ref(page)
+
+    def _ability_owner(self):
+        from PyQt5 import sip
+
+        ref = getattr(self, "_ability_page", None)
+        page = ref() if ref else None
+        return page if page is not None and not sip.isdeleted(page) else self._settings_popup
+
     def _close_edit_card(self, card_id: str) -> None:
         """关闭编辑卡：移除对话窗口顶部 replace tab + 隐藏卡片 + 显示设置面板
 
@@ -188,6 +201,11 @@ class GlobalCardController:
         self._card_manager.hide_card(card_id, GLOBAL_WINDOW_ID)
         if card_id in ("provider_picker", "provider_edit"):
             self._release_provider_edit_form()
+        if card_id in ("mcp_edit", "hook_edit") and getattr(self, "_ability_page", None):
+            owner = self._ability_owner()
+            if owner is not None and owner is not self._settings_popup:
+                owner.reveal()
+                return
         if card_id != "provider_picker" or self._return_to_settings_after_picker:
             self._card_manager.show_card("settings", GLOBAL_WINDOW_ID)
 
@@ -661,10 +679,10 @@ class GlobalCardController:
         self._card_manager.hide_card("settings", GLOBAL_WINDOW_ID)
         self._hook_edit_card.set_title("添加 Hook", icon_svg="hooks")
         hm = None
-        if self._settings_popup is not None:
+        if self._ability_owner() is not None:
             # [懒态守卫 #39b] hooks 页未进入时 hookListCard=None，此时编辑卡无
             # hook_manager 可用（HookEditCard 自带空管理器降级）
-            hook_card = self._settings_popup.hookListCard
+            hook_card = self._ability_owner().hookListCard
             if hook_card is not None:
                 hm = hook_card._hook_manager
         self._hook_edit_popup = HookEditCard(parent=self._hook_edit_card, hook_manager=hm)
@@ -687,9 +705,9 @@ class GlobalCardController:
         self._card_manager.hide_card("settings", GLOBAL_WINDOW_ID)
         self._hook_edit_card.set_title("编辑 Hook", icon_svg="hooks")
         hm = None
-        if self._settings_popup is not None:
+        if self._ability_owner() is not None:
             # [懒态守卫 #39b] 同添加编辑路径
-            hook_card = self._settings_popup.hookListCard
+            hook_card = self._ability_owner().hookListCard
             if hook_card is not None:
                 hm = hook_card._hook_manager
         self._hook_edit_popup = HookEditCard(hook_data=hook_data, parent=self._hook_edit_card, hook_manager=hm)
@@ -708,9 +726,9 @@ class GlobalCardController:
         """Hook 保存回调（全局生效 + 广播所有窗口后端重载）"""
         self._close_edit_card("hook_edit")
 
-        if self._settings_popup is None:
+        if self._ability_owner() is None:
             return
-        hook_card = self._settings_popup.hookListCard
+        hook_card = self._ability_owner().hookListCard
         if hook_card is None:
             # [懒态守卫 #39b] hooks 页未进入 → 编辑卡无从打开 → 残留回调安全早退
             self._close_edit_card("hook_edit")
@@ -866,9 +884,9 @@ class GlobalCardController:
     def _on_mcp_edit_saved(self, server_data: dict):
         """MCP 编辑保存回调（全局 PluginManager 落盘 + 刷新全局列表）"""
         self._close_edit_card("mcp_edit")
-        if self._settings_popup is None:
+        if self._ability_owner() is None:
             return
-        mcp_card = self._settings_popup.mcpListCard
+        mcp_card = self._ability_owner().mcpListCard
         if mcp_card is None:
             # MCP 页懒态守卫（#35）：编辑卡只能从 MCP 页打开，懒态下本回调
             # 无从触发；防御时序（进页前收到残留回调）不炸
@@ -893,9 +911,9 @@ class GlobalCardController:
     def _on_mcp_edit_closed(self):
         """MCP 编辑关闭回调"""
         self._close_edit_card("mcp_edit")
-        if self._settings_popup is None:
+        if self._ability_owner() is None:
             return
-        mcp_card = self._settings_popup.mcpListCard
+        mcp_card = self._ability_owner().mcpListCard
         if mcp_card is None:
             # MCP 页懒态守卫（#35）：同 _on_mcp_edit_saved
             return
@@ -1004,9 +1022,9 @@ class GlobalCardController:
 
     def _on_hook_toggled(self):
         """Hook 开关/增删 → 刷新全局列表 + 各窗口后端重载"""
-        if self._settings_popup is None:
+        if self._ability_owner() is None:
             return
-        hook_card = self._settings_popup.hookListCard
+        hook_card = self._ability_owner().hookListCard
         if hook_card is None:
             # [懒态守卫 #39b] hooks 页未进入 → 无列表可刷新，安全早退
             return
@@ -1024,9 +1042,9 @@ class GlobalCardController:
 
     def _on_hook_toggled_light(self, hook_id: str, enabled: bool):
         """Hook 单项开关同步 → 仅更新全局列表 Switch 状态"""
-        if self._settings_popup is None:
+        if self._ability_owner() is None:
             return
-        hook_card = self._settings_popup.hookListCard
+        hook_card = self._ability_owner().hookListCard
         if hook_card is None:
             # [懒态守卫 #39b] hooks 页未进入 → 无 Switch 可同步，安全早退
             return

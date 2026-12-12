@@ -25,6 +25,7 @@ def register_ui(registry) -> None:
             title="工作树",
             widget_class=SystemWorktreePage,
             container="left",
+            metadata={"sidebar_group": "custom"},
         )
         from app.plugins.sdk import caps_for
 

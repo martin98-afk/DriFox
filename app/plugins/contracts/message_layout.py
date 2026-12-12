@@ -26,7 +26,9 @@ def layout_items(kinds, blocks):
     """仅公开排版所需的元数据，包括原本在正文区显示的编辑工具。"""
     items = []
     for kind, block in zip(kinds, blocks, strict=True):
-        if block.get("type") in ("tool_result", "tool_streaming"):
+        if block.get("_inline_image"):
+            items.append(LayoutItem("body", "final", "", ""))
+        elif block.get("type") in ("tool_result", "tool_streaming"):
             items.append(LayoutItem("tool", "process", str(block.get("name") or ""), _tool_state(block)))
         else:
             phase = "process" if kind == "reasoning" else block.get("_output_phase", "unknown")

@@ -22,8 +22,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
-from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard  # noqa: E402
+from importlib import import_module  # noqa: E402
 
+Page = import_module("plugins.capability-manager.ui.page").CapabilityPage
 
 @pytest.fixture(scope="module")
 def qapp():
@@ -32,17 +33,17 @@ def qapp():
 
 
 @pytest.fixture()
-def card(qapp):
-    c = LLMSettingsCard()
-    yield c
-    c.deleteLater()
+def settings_card(qapp, monkeypatch):
+    monkeypatch.setattr(Page, "_create_view", lambda self: None)
+    monkeypatch.setattr(Page, "load", lambda self: None)
+    monkeypatch.setattr(Page, "controller_action", lambda *args: None)
+    from unittest.mock import patch
 
-
-@pytest.fixture()
-def settings_card(qapp):
-    c = LLMSettingsCard()
-    yield c
-    c.deleteLater()
+    with patch("app.core.services.plugin_host_service.PluginHostService.get_instance"):
+        c = Page()
+        c._view = None
+        yield c
+        c.deleteLater()
 
 
 def test_lazy_state_wiring_does_not_crash(qapp, settings_card):
@@ -68,7 +69,7 @@ def test_signal_chain_reaches_after_page_build(qapp, settings_card):
 
     assert settings_card.mcpListCard is None, "前置：进页前保持懒态"
 
-    settings_card._ensure_page_ready("mcp")
+    settings_card.payload("mcp")
     assert settings_card.mcpListCard is not None, "进页后卡片必须已构建"
 
     # 模拟用户点击「添加」按钮（卡片内 addButton.clicked → showAddCard.emit）
@@ -103,7 +104,7 @@ def test_hooks_signal_chain_reaches_after_page_build(qapp, settings_card):
     settings_card.hooksChanged.connect(lambda: received.__setitem__("changed", received["changed"] + 1))
     settings_card.hookToggled.connect(lambda i, e: received["toggled"].append((i, e)))
 
-    settings_card._ensure_page_ready("hooks")
+    settings_card.payload("hooks")
     assert settings_card.hookListCard is not None, "进页后 hookListCard 必须已构建"
 
     settings_card.hookListCard.showAddHookCard.emit()

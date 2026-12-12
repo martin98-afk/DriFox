@@ -134,7 +134,7 @@ def _is_dark() -> bool:
         return True
 
 
-def _document(schema: dict) -> str:
+def _document(schema: dict, *, extra_style: str = "", extra_script: str = "") -> str:
     """按 schema 里出现的行类型拼装样式与脚本（各页模块自注册渲染器）"""
     from app.widgets.cards.settings.web_pages import build_document_parts
 
@@ -150,12 +150,12 @@ def _document(schema: dict) -> str:
         + _font_css()
         + "</style>"
         + "<style>"
-        + style
+        + style + "\n" + extra_style
         + "</style></head><body>"
         + '<main id="root"></main>'
         + "<script>" + web_channel_script() + "</script>"
         + "<script>"
-        + script
+        + script + "\n" + extra_script
         + "</script>"
         + "</body></html>"
     )
@@ -503,8 +503,11 @@ class SettingsWebPage(QWidget):
         if self._view is None:
             return
         self._loading = True
-        self._view.setHtml(_document(self._schema))
+        self._view.setHtml(self.document())
         self._transport.bind_document(self._view.url())
+
+    def document(self) -> str:
+        return _document(self._schema)
 
     def _on_load_finished(self, ok: bool) -> None:
         self._loading = False

@@ -948,11 +948,40 @@ def _tool_success_attr(success) -> str:
     """
     return ' data-tool-success="false"' if success is False else ""
 
+def prepare_inline_image(block, host):
+    """仅在卡片接收结果、恢复历史时投影；路径由插件按当前会话解析，不改调用参数。"""
+    if block.get("type") != "tool_result" or not block.get("success"):
+        return
+    from app.tools.registry import ToolRegistry
+
+    entry = ToolRegistry.get_instance().get(block["name"])
+    resolve = entry.metadata.get("inline_image") if entry and entry.render_mode == "inline" else None
+    if not callable(resolve):
+        return
+    try:
+        workdir = getattr(host, "_get_current_workdir", lambda: "")()
+        path = resolve(block["arguments"], block["result"], workdir)
+        if not path:
+            return
+        from PyQt5.QtGui import QImageReader
+
+        reader = QImageReader(str(path))
+        size = reader.size()
+        if size.isEmpty():
+            return
+        stat = path.stat()
+        label = f"{size.width()} × {size.height()} · {stat.st_size / 1024:.1f} KB · {path.suffix[1:].upper()}"
+        block["_inline_image"] = (str(path), label, stat.st_mtime_ns)
+    except Exception as exc:
+        logger.debug("工具缩略图不可用：{}", exc)
+
+
 def _render_inline_tool(
     tool_name: str,
     tool_args: dict,
     success: bool = None,
     tool_call_id: str = None,
+    image=None,
 ) -> str:
     """渲染紧凑单行卡片（无折叠、无 body、无工具结果内容）
 
@@ -984,7 +1013,22 @@ def _render_inline_tool(
     # 编辑/子智能体/提问类工具标记 data-keep-in-content：JS 正文分区据此保留在正文（registry 派生）
     _keep_attr = ' data-keep-in-content="true"' if tool_name in _keep_in_content_tools() else ""
     _succ_attr = _tool_success_attr(success)
-    return f"""<div class="tool-block" data-tool-name="{escape(tool_name)}"{tc_id_attr}{_keep_attr}{_succ_attr} style="margin: 4px 0; background: transparent; border: none; border-radius: 6px; box-shadow: none; display: flex; align-items: center; padding: 4px 10px; {_tool_font_css()}">
+    extra = wrap = ""
+    if image:
+        from pathlib import Path
+
+        path, label, _ = image
+        url = escape(Path(path).as_uri())
+        _keep_attr = ' data-keep-in-content="true"'
+        wrap = "flex-wrap:wrap;"
+        extra = f'''<div style="flex:0 0 100%;box-sizing:border-box;padding:5px 0 1px 34px;">
+            <button type="button" class="tool-image-preview" aria-label="预览原图" title="预览原图">
+                <img src="{url}" alt="图片不可用" decoding="async" loading="lazy"
+                     style="display:block;max-width:100%;max-height:120px;width:auto;height:auto;cursor:zoom-in;border-radius:7px;">
+            </button>
+            <div style="font-size:{scale_font_size(11)}px;color:var(--text-muted);margin-top:4px;">{escape(label)}</div>
+        </div>'''
+    return f"""<div class="tool-block" data-tool-name="{escape(tool_name)}"{tc_id_attr}{_keep_attr}{_succ_attr} style="margin: 4px 0; background: transparent; border: none; border-radius: 6px; box-shadow: none; display: flex; {wrap}align-items: center; padding: 4px 10px; {_tool_font_css()}">
         <span style="display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto;">
             <span style="position:relative;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex:0 0 auto;">
                 {icon_html}
@@ -994,7 +1038,7 @@ def _render_inline_tool(
         </span>
         <span class="tool-result-preview" style="flex: 1 1 auto; min-width: 0; text-align: left; color: var(--text-secondary); font-size: {scale_font_size(11)}px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: 12px;">
             {preview_html}
-        </span>
+        </span>{extra}
     </div>"""
 
 

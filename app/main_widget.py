@@ -17879,6 +17879,7 @@ class OpenAIChatToolWindow(ToolWindow):
         image_attachments: Optional[list] = None,
         identity=None,
         source_message: Optional[dict] = None,
+        input_meta: Optional[dict] = None,
     ):
         session = self.session_manager.get_current_session()
         if session:
@@ -17906,12 +17907,16 @@ class OpenAIChatToolWindow(ToolWindow):
         card._round_index = user_round_index
         if live:
             card._question_live_round = user_round_index
-        # 图片附件预览：正文上方缩略图条（恢复会话时 content 为 multimodal list，
+        # 图片附件预览：正文下方缩略图条（恢复会话时 content 为 multimodal list，
         # 传入作路径失效兑底；发送当下 content 是纯文本，路径必然有效）
         # 不再以 image_attachments 非空为前提：修复前落库的历史消息（插话等）
         # 缺 _image_attachments 标记，但 content 里有 image_ref 块，仍应出图。
-        card.set_image_attachments(image_attachments, fallback_content=content)
-        card.update_content(content)
+        meta = input_meta or source_message or {}
+        if meta.get("_input_attachments") and isinstance(meta.get("_raw_input_text"), str):
+            card.set_input_attachments(meta["_raw_input_text"], meta["_input_attachments"], image_attachments, content)
+        else:
+            card.set_image_attachments(image_attachments, fallback_content=content)
+            card.update_content(content)
         card.finish_streaming()
 
         # 设置卡片信号
@@ -22610,8 +22615,7 @@ class OpenAIChatToolWindow(ToolWindow):
         if attachments:
             _raw_input_text = user_text
             _input_attachments = list(attachments)
-            # 先统一处理附件文本替换（含图片 [[basename]] → 路径）— UI 显示和
-            # LLM 看到的文本必须一致，所以这一步仍在主线程做（轻量字符串操作）。
+            # 卡片按输入快照展示附件；模型、复制与历史原文仍保留完整路径。
             # 用户决策 2026-09-17：图片路径必须保留在正文文本里（视觉模型下
             # multimodal 图片块与路径文本并存，不得剔除路径）。
             user_text = self._build_user_text_with_attachments(user_text, attachments)
@@ -22628,6 +22632,9 @@ class OpenAIChatToolWindow(ToolWindow):
                         f"图片附件仅作为文件路径文本发送，模型将调用 read 读取"
                     )
 
+        input_meta = (
+            {"_input_attachments": _input_attachments, "_raw_input_text": _raw_input_text} if _input_attachments else {}
+        )
         # 非函数命令：繁忙时按设置项路由（插话/排队），Ctrl+Enter 恒为另一行为。
         # 命令/技能拦截在本分支之前，行为不变（永不排队）。
         # 在途 send 也算繁忙：_is_streaming=False 但前一条已登记 defer 未启动时，
@@ -22640,7 +22647,10 @@ class OpenAIChatToolWindow(ToolWindow):
             # 收尾阶段领先于 worker（worker 已退出、finished_with_content 尚未派发），
             # 此时按「繁忙」入队即孤儿——插话进 hook 队列无人消费、排队等不到
             # _on_stream_finished 的续发调度，表现为「发了消息 AI 无响应」。
-            self._schedule_busy_send(user_text, _image_paths, behavior, preserve_input, hook_event)
+            self._schedule_busy_send(
+                user_text, _image_paths, behavior, preserve_input, hook_event,
+                **({"input_meta": input_meta} if input_meta else {}),
+            )
             return
 
         # 🛡️ 不清除截断哨兵！若此前发生过截断（撤销/删除），哨兵仍然有效，
@@ -22665,6 +22675,7 @@ class OpenAIChatToolWindow(ToolWindow):
             user_text,
             scroll=not ephemeral,
             image_attachments=_image_paths or None,
+            input_meta=input_meta,
             source_message={"role": "user", "content": user_text, "_hook_event": hook_event} if hook_event else None,
         )
         user_card._turn_id = turn_id
@@ -22861,7 +22872,11 @@ class OpenAIChatToolWindow(ToolWindow):
 
             _behavior = resolve_busy_behavior(Settings.get_instance().busy_enter_behavior.value, False)
             logger.info(f"[Session] 发送撞上繁忙 worker，按 {_behavior} 重投（避免 Already streaming 半死态）")
-            self._schedule_busy_send(user_text, list(image_paths or []), _behavior, True, hook_event)
+            retry_meta = {"_input_attachments": input_attachments, "_raw_input_text": raw_input_text}
+            self._schedule_busy_send(
+                user_text, list(image_paths or []), _behavior, True, hook_event,
+                **({"input_meta": retry_meta} if input_attachments else {}),
+            )
             return
 
         if session and self.backend.tool_executor:
@@ -22885,7 +22900,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # 撤回（撤销到这里）时依此保真回填附件 chips 与占位符正文
         if input_attachments:
             engine_kwargs["_input_attachments"] = list(input_attachments)
-        if raw_input_text:
+        if raw_input_text is not None:
             engine_kwargs["_raw_input_text"] = raw_input_text
         # 系统驱动的 ephemeral 消息：不进排队、不渲染气泡、只进本轮请求
         if ephemeral:
@@ -22960,14 +22975,18 @@ class OpenAIChatToolWindow(ToolWindow):
             return self._is_streaming
 
     def _schedule_busy_send(
-        self, user_text: str, image_paths: list, behavior: str, preserve_input: bool, hook_event: Optional[str] = None
+        self, user_text: str, image_paths: list, behavior: str, preserve_input: bool,
+        hook_event: Optional[str] = None, input_meta: Optional[dict] = None,
     ) -> None:
         """下一拍派发时验证发起消息的会话。"""
         session = self.session_manager.get_current_session()
 
         def dispatch():
             if not self._is_destroyed and self.session_manager.get_current_session() is session:
-                self._dispatch_busy_send(user_text, image_paths, behavior, preserve_input, hook_event)
+                self._dispatch_busy_send(
+                    user_text, image_paths, behavior, preserve_input, hook_event,
+                    **({"input_meta": input_meta} if input_meta else {}),
+                )
 
         QTimer.singleShot(0, dispatch)
 
@@ -22978,6 +22997,7 @@ class OpenAIChatToolWindow(ToolWindow):
         behavior: str,
         preserve_input: bool,
         hook_event: Optional[str] = None,
+        input_meta: Optional[dict] = None,
     ):
         """繁忙发送的延迟派发：复核 worker 真实状态后决定入队还是立即开新一轮
 
@@ -22989,10 +23009,11 @@ class OpenAIChatToolWindow(ToolWindow):
         # 在途 send（已登记 defer、engine 尚未启动）同样必须按繁忙处理：此时
         # engine.is_streaming=False 只说明前一条还没轮到执行，不是「worker 已退出」。
         if self._worker_actually_busy() or self._deferred_send_pending > 0:
+            extra = {"input_meta": input_meta} if input_meta else {}
             if behavior == "queue":
-                self._enqueue_pending_message(user_text, image_paths, hook_event)
+                self._enqueue_pending_message(user_text, image_paths, hook_event, **extra)
             else:
-                self._interject_message(user_text, image_paths)
+                self._interject_message(user_text, image_paths, **extra)
             if not preserve_input:
                 self._clear_input_area()
                 self._clear_attachments()
@@ -23001,9 +23022,13 @@ class OpenAIChatToolWindow(ToolWindow):
         logger.info("[BusySend] worker 已结束（UI 流式标志滞后），改走新一轮发送")
         self._is_streaming = False
         self._toggle_send_stop(False)
-        self._continue_from_entry({"text": user_text, "image_paths": list(image_paths), "hook_event": hook_event})
+        self._continue_from_entry({
+            "text": user_text, "image_paths": list(image_paths), "hook_event": hook_event, "input_meta": input_meta,
+        })
 
-    def _enqueue_pending_message(self, user_text: str, image_paths: list, hook_event: Optional[str] = None):
+    def _enqueue_pending_message(
+        self, user_text: str, image_paths: list, hook_event: Optional[str] = None, input_meta: Optional[dict] = None,
+    ):
         """繁忙时排队发送：消息进 UI 队列 + 排队卡片；worker 自然结束后自动续发。
 
         🚫 不提前创建用户气泡：消息尚未进入对话流，用户卡片在实际发送时
@@ -23013,6 +23038,7 @@ class OpenAIChatToolWindow(ToolWindow):
         self._pending_message_queue.append(
             {
                 "id": f"q{self._pending_message_seq}",
+                "input_meta": input_meta,
                 "text": user_text,
                 "image_paths": list(image_paths),
                 "hook_event": hook_event,
@@ -23027,12 +23053,23 @@ class OpenAIChatToolWindow(ToolWindow):
             return
         entry = next((e for e in self._pending_message_queue if e["id"] == msg_id), None)
         if entry is not None:
+            meta = entry.get("input_meta")
+            if meta and new_text != entry["text"]:
+                # 只认发送器实际追加的完整后缀；内联引用或路径被改动时保留编辑原文。
+                paths = meta["_input_attachments"]
+                suffix = "\n" + "\n".join(paths)
+                if new_text.endswith(suffix) and "[[" not in meta["_raw_input_text"]:
+                    meta["_raw_input_text"] = new_text[:-len(suffix)]
+                else:
+                    entry.pop("input_meta", None)
             entry["text"] = new_text
         self._refresh_queue_card()
 
-    def _interject_message(self, user_text: str, image_paths: list):
+    def _interject_message(self, user_text: str, image_paths: list, input_meta: Optional[dict] = None):
         """繁忙时插话发送：hook 队列注入当前 worker 对话流，不停 worker"""
-        self._interject_entry({"text": user_text, "image_paths": list(image_paths)}, show_user_card=True)
+        self._interject_entry(
+            {"text": user_text, "image_paths": list(image_paths), "input_meta": input_meta}, show_user_card=True,
+        )
 
     def _interject_entry(self, entry: dict, show_user_card: bool = False):
         """把一条消息 put 进 hook 队列
@@ -23063,6 +23100,7 @@ class OpenAIChatToolWindow(ToolWindow):
             "_interject_text": user_text,
             "_turn_id": uuid.uuid4().hex,
             "_interject_image_paths": list(image_paths),
+            **(entry.get("input_meta") or {}),
         }
         _pending_ctx: dict = {}
         try:
@@ -23088,7 +23126,9 @@ class OpenAIChatToolWindow(ToolWindow):
             f"backend={id(self.backend)} text={user_text[:40]!r}"
         )
         if show_user_card:
-            card = self._append_user_message(user_text, image_attachments=image_paths or None)
+            card = self._append_user_message(
+                user_text, image_attachments=image_paths or None, input_meta=entry.get("input_meta"),
+            )
             if card is not None:
                 # 🛡️ 标记插话卡片：此刻消息仅在 hook 队列，尚未落库。若 worker
                 # 取消时回收该插话（_cancel_with_stop_hook 排空队列），finalize
@@ -23278,6 +23318,7 @@ class OpenAIChatToolWindow(ToolWindow):
         user_card = self._append_user_message(
             user_text,
             image_attachments=image_paths or None,
+            input_meta=entry.get("input_meta"),
             source_message={"role": "user", "content": user_text, "_hook_event": hook_event} if hook_event else None,
         )
         user_card._turn_id = turn_id
@@ -23327,7 +23368,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 return
             if session and self.backend.tool_executor:
                 self.backend.set_session_context(session.session_id)
-            engine_kwargs = {"_turn_id": turn_id}
+            engine_kwargs = {"_turn_id": turn_id, **(entry.get("input_meta") or {})}
             if _user_content is not None:
                 engine_kwargs["_user_content"] = _user_content
             if image_paths:

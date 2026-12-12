@@ -345,6 +345,19 @@ _READ_SCHEMA = {
 }
 
 
+def _read_inline_image(args, result, workdir):
+    """只接受 read 校验过的图片结果。普通文本、伪图及错误不触发文件访问。"""
+    if not result.startswith("[图片: "):
+        return None
+    raw = args.get("path") or args.get("file_path")
+    if not raw:
+        return None
+    path = _resolve(Path(workdir) if workdir else None, raw)
+    if path.suffix.lower() not in IMAGE_EXTENSIONS or not path.is_file():
+        return None
+    return path.absolute()
+
+
 def _read_impl(tool_ctx, **kwargs):
     workdir = Path(tool_ctx["workdir"]) if tool_ctx.get("workdir") else None
     path = kwargs.get("path", "")
@@ -1335,7 +1348,7 @@ def register(registry):
         preview=_make_file_preview("read"),
         summarize=_make_file_summarize("read"),
         # provides_image：读取图片时返回 image_data（协议 B），供 chat_worker 视觉模型注入
-        metadata={"permission_arg": "filePath", "provides_image": True},
+        metadata={"permission_arg": "filePath", "provides_image": True, "inline_image": _read_inline_image},
     )
     registry.register(
         "write", _WRITE_SCHEMA, impl=_write_impl,

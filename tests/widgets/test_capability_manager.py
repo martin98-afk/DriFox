@@ -1,0 +1,78 @@
+"""能力管理：静态目录、重启、组开关与真实智能体目录。"""
+
+from importlib import import_module
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+page = import_module("plugins.capability-manager.ui.page")
+ROOT = Path(__file__).resolve().parents[2] / "plugins"
+
+
+def test_catalog_never_executes_disabled_module(tmp_path):
+    folder = tmp_path / "tools"
+    folder.mkdir()
+    (folder / "sample.py").write_text(
+        'raise RuntimeError("不要执行")\n'
+        "def register(registry):\n"
+        '    registry.register("example", {"description":"查文档"}, cn_name="示例")\n',
+        encoding="utf8",
+    )
+    tool = SimpleNamespace(path=tmp_path, version="1")
+    items = page.ToolCatalog(tmp_path / "cache").items(tool, [], False, set())
+    assert items[0]["label"] == "示例"
+    assert items[0]["detail"] == "查文档"
+
+
+def test_catalog_after_restart(tmp_path):
+    plugin = SimpleNamespace(path=tmp_path, version="1")
+    params = {"properties": {"path": {"type": "string", "description": "文件名"}}, "required": ["path"]}
+    reg = SimpleNamespace(
+        name="read", display_cn_name="读取", description="读取文件", schema={"function": {"parameters": params}}
+    )
+    cache = tmp_path / "cache"
+    page.ToolCatalog(cache).items(plugin, [reg], True, set())
+    result = page.ToolCatalog(cache).items(plugin, [], False, set())
+    assert result[0]["params"][0]["required"] is True
+    assert result[0]["detail"] == "读取文件"
+    plugin.version = "2"
+    assert page.ToolCatalog(cache).items(plugin, [], False, set()) == []
+
+
+@pytest.mark.parametrize("tab,folder", [("agents", "system-agents"), ("tools", "system-web")])
+def test_group_keeps_item_preferences(qapp, tmp_path, tab, folder):
+    pm = MagicMock()
+    pm.list_plugins.return_value = [
+        SimpleNamespace(
+            name=folder, path=ROOT / folder, version="1", is_system=True, description="说明", components={tab: True}
+        )
+    ]
+    pm.is_enabled.return_value = True
+    pm.is_component_enabled.return_value = False
+    pm.disabled_items.return_value = ["websearch"] if tab == "tools" else ["build"]
+    with (
+        patch.object(page.CapabilityPage, "_create_view"),
+        patch.object(page.CapabilityPage, "load"),
+        patch.object(page.CapabilityPage, "_plugin_manager", return_value=pm),
+        patch("app.core.services.plugin_host_service.PluginHostService.get_instance"),
+        patch("app.tools._ensure_plugin_tools_loaded"),
+    ):
+        panel = page.CapabilityPage()
+        panel._view = None
+        panel.catalog = page.ToolCatalog(tmp_path)
+        group = panel.payload(tab)["groups"][0]
+        assert not group["checked"]
+        entries = {item["id"]: item for item in group["items"]}
+        assert any(x["checked"] for x in entries.values())
+        assert not entries[pm.disabled_items.return_value[0]]["checked"]
+        if tab == "agents":
+            assert entries["build"]["help"]
+        else:
+            assert entries["websearch"]["params"]
+        panel.write_value(group["items"][0]["key"], "true")
+        pm.set_component_enabled.assert_not_called()
+        pm.set_item_enabled.assert_not_called()
+        panel._reload.stop()
+        panel.deleteLater()

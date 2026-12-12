@@ -4066,7 +4066,8 @@ _SKELETON_CACHE_MAX = 48
 #   避免全量补渲 / ctx 切换重载仍在消息里的 iframe。
 # v159：流式补丁在已挂载的 iframe 两侧更新 DOM，保留其父节点和绘制状态。
 # v160：正文切片和完成态共用逐帧揭示，续写沿用段落或列表项的行内位置。
-_SKELETON_CACHE_VERSION = 160
+# v161：工具图片按钮的预览事件和焦点样式。
+_SKELETON_CACHE_VERSION = 161
 
 
 def _js_literal(value) -> str:

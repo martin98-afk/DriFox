@@ -1025,7 +1025,1194 @@ class _ProviderListBridge(QObject):
             QTimer.singleShot(0, self._refresh_items)
 
 
-class LLMSettingsCard(SystemCardFrame):
+class CapabilityActions:
+    """能力管理 Web 面板与上下文设置共用的配置读写和详情接口。"""
+
+    # ── MCP 页数据/动作（Servo 列表）─────────────────────────
+
+    def _mcp_bridge(self):
+        bridge = self.__dict__.get("mcpListCard")
+        return bridge if isinstance(bridge, _McpListBridge) else None
+
+    def _mcp_schema(self) -> dict:
+        from app.widgets.cards.settings.mcp_setting_card import (
+            _MCP_TYPE_GROUPS,
+            MCPServerRow,
+        )
+
+        bridge = self._mcp_bridge()
+        servers = bridge._get_servers() if bridge is not None else []
+        global_on = bool(self.cfg.mcp_enabled.value)
+        status_map = {}
+        if bridge is not None:
+            try:
+                status_map = {s["name"]: s for s in bridge._get_mcp_manager().get_status()}
+            except Exception:  # noqa: BLE001 - 管理器未就绪时按未连接渲染
+                status_map = {}
+
+        buckets = {}
+        for data in servers:
+            buckets.setdefault(data.get("type") or "stdio", []).append(data)
+
+        groups = []
+        ordered = list(_MCP_TYPE_GROUPS)
+        known = {key for key, _title in ordered}
+        for type_key in buckets:
+            if type_key not in known:
+                ordered.append((type_key, f"其他 · {type_key}"))
+        for type_key, title in ordered:
+            group_servers = buckets.get(type_key)
+            if not group_servers:
+                continue
+            items = [
+                self._mcp_item(data, global_on, status_map, MCPServerRow)
+                for data in group_servers
+            ]
+            groups.append({"key": type_key, "label": title, "items": items})
+
+        summary = ""
+        if bridge is not None:
+            enabled_count = sum(1 for s in servers if s.get("enabled", True))
+            summary = f"{enabled_count}/{len(servers)}"
+        return {
+            "sections": [
+                {
+                    # 页面标题已是「MCP」，区块不再重复一层标题
+                    "title": "",
+                    "desc": "管理 MCP Server 连接；开关即时生效，添加与编辑沿用原卡片",
+                    "rows": [
+                        {
+                            "type": "mcp",
+                            "key": "mcp_list",
+                            "groups": groups,
+                            "summary": summary,
+                            "global_key": "mcp_global",
+                            "global_label": "总开关",
+                            "search_placeholder": "搜索服务器 / 命令 / URL",
+                            "empty": "暂无 MCP 服务器，点「添加」创建",
+                            "add_label": "添加",
+                            "add_action": "mcp:add",
+                        }
+                    ],
+                }
+            ]
+        }
+
+    def _mcp_item(self, data: dict, global_on: bool, status_map: dict, row_cls) -> dict:
+        name = data.get("name", "")
+        server_type = data.get("type", "stdio")
+        if server_type == "stdio":
+            desc = f"{data.get('command', '')} {' '.join(data.get('args', []))}".strip()
+        else:
+            desc = data.get("url", "")
+        enabled = bool(data.get("enabled", True))
+        st = status_map.get(name)
+        if not global_on or st is None:
+            badge, tone = "已关闭", "off"
+        elif st.get("state") == "auth_expired":
+            badge, tone = "授权失效", "danger"
+        elif not enabled:
+            badge, tone = "已关闭", "off"
+        else:
+            badge, tone = _McpListBridge._state_badge(st.get("state", "disabled"))
+
+        auth_item = None
+        if (data.get("auth") or {}).get("type") == "oauth":
+            authorized = row_cls._has_oauth_token(data)
+            auth_item = {
+                "label": "解绑" if authorized else "授权",
+                "action": f"mcp:unbind:{name}" if authorized else f"mcp:authorize:{name}",
+                "danger": authorized,
+            }
+
+        cred_item = None
+        cred = data.get("credential")
+        if isinstance(cred, dict) and cred:
+            bridge = self._mcp_bridge()
+            plugin = bridge._credential_plugin(name) if bridge is not None else ""
+            value = ""
+            if plugin:
+                try:
+                    from app.tools.mcp_tools import get_credential
+
+                    value = get_credential(plugin, name) or ""
+                except Exception:  # noqa: BLE001
+                    value = ""
+            cred_item = {
+                "label": cred.get("label") or "Key",
+                "placeholder": cred.get("placeholder") or "粘贴 Key 后自动保存",
+                "value": value,
+                "get_url": cred.get("getUrl") or "",
+            }
+
+        return {
+            # 前缀须与 _mcp_values / _write_mcp_value 的 ``mcp_on:`` 对齐，
+            # 否则开关点击的写入会被分发器忽略（点了没反应）
+            "key": f"mcp_on:{name}",
+            "name": name,
+            "icon": self._mcp_icon_uri(data),
+            "desc": desc,
+            "badge": badge,
+            "tone": tone,
+            "tokens": "",
+            "checked": enabled,
+            "editable": row_cls._is_user_added(data),
+            "auth": auth_item,
+            "cred": cred_item,
+            "search": f"{name} {desc} {server_type}",
+        }
+
+    _MCP_ICON_CACHE: dict = {}
+
+    @classmethod
+    def _mcp_icon_uri(cls, data: dict) -> str:
+        """插件图标 → PNG data URI（网页 <img> 用），按名称+主题缓存"""
+        from app.widgets.cards.settings.mcp_setting_card import _resolve_mcp_server_icon
+
+        name = data.get("name", "")
+        try:
+            from qfluentwidgets import isDarkTheme
+
+            key = (name, bool(isDarkTheme()))
+        except Exception:  # noqa: BLE001
+            key = (name, False)
+        if key in cls._MCP_ICON_CACHE:
+            return cls._MCP_ICON_CACHE[key]
+        uri = ""
+        try:
+            icon = _resolve_mcp_server_icon(data)
+            if icon is not None:
+                import base64
+
+                from PyQt5.QtCore import QBuffer, QIODevice
+
+                pix = icon.pixmap(26, 26)
+                if not pix.isNull():
+                    buf = QBuffer()
+                    buf.open(QIODevice.WriteOnly)
+                    if pix.save(buf, "PNG"):
+                        uri = "data:image/png;base64," + base64.b64encode(
+                            bytes(buf.data())
+                        ).decode("ascii")
+                    buf.close()
+        except Exception:  # noqa: BLE001 - 图标失败不影响列表
+            uri = ""
+        cls._MCP_ICON_CACHE[key] = uri
+        return uri
+
+    def _mcp_values(self) -> dict:
+        bridge = self._mcp_bridge()
+        values = {"mcp_global": bool(self.cfg.mcp_enabled.value)}
+        if bridge is not None:
+            for s in bridge._get_servers():
+                name = s.get("name", "")
+                if name:
+                    values[f"mcp_on:{name}"] = bool(s.get("enabled", True))
+        return values
+
+    def _write_mcp_value(self, key: str, value: str) -> None:
+        bridge = self._mcp_bridge()
+        if bridge is None:
+            return
+        if key == "mcp_global":
+            bridge._on_global_switch(str(value).lower() == "true")
+            return
+        if key.startswith("mcp_on:"):
+            bridge._on_enabled_changed(key.split(":", 1)[1], str(value).lower() == "true")
+            return
+        if key.startswith("mcp_cred:"):
+            bridge._write_credential(key.split(":", 1)[1], value)
+
+    def _mcp_action_dispatch(self, action: str) -> None:
+        bridge = self._mcp_bridge()
+        if bridge is None:
+            return
+        if action == "mcp:add":
+            self.showAddCard.emit()
+            return
+        if action.startswith("mcp:edit:"):
+            bridge._show_edit_dialog(action.split(":", 2)[2])
+        elif action.startswith("mcp:delete:"):
+            bridge._on_remove_server(action.split(":", 2)[2])
+        elif action.startswith("mcp:authorize:"):
+            bridge._on_authorize_server(action.split(":", 2)[2])
+        elif action.startswith("mcp:cancel:"):
+            bridge._on_cancel_authorize(action.split(":", 2)[2])
+        elif action.startswith("mcp:unbind:"):
+            bridge._on_unbind_server(action.split(":", 2)[2])
+        elif action.startswith("mcp:getkey:"):
+            bridge._open_get_url(action.split(":", 2)[2])
+
+    # ── Hooks 页数据/动作（Servo 列表）───────────────────────
+
+    def _hook_manager_of(self):
+        bridge = self.__dict__.get("hookListCard")
+        return getattr(bridge, "_hook_manager", None)
+
+    def _hooks_schema(self) -> dict:
+        from app.widgets.cards.settings.hook_setting_card import (
+            HOOK_EVENT_DISPLAY_NAMES,
+            HOOK_EVENT_ORDER,
+            hook_effective_command,
+        )
+
+        hm = self._hook_manager_of()
+        grouped = hm.get_all_hooks_grouped() if hm is not None else {"plugin": {}, "skill": {}, "user": {}}
+
+        source_tone = {"plugin": "plugin", "skill": "skill", "user": "user"}
+        type_label = {"command": "CMD", "http": "HTTP", "python": "PY", "prompt": "PROMPT"}
+        groups = []
+        data_by_id = {}
+        for event in HOOK_EVENT_ORDER:
+            items = []
+            for source in ("plugin", "skill", "user"):
+                for hook in grouped.get(source, {}).get(event, []) or []:
+                    hook = dict(hook)
+                    hook_id = hook.get("id", "")
+                    if not hook_id:
+                        continue
+                    hook["_event"] = event
+                    hook["_source_type"] = source
+                    data_by_id[hook_id] = hook
+                    command = hook_effective_command(hook)
+                    source_name = hook.get("_display_name") or ("自定义" if source == "user" else source)
+                    if source == "user":
+                        source_name = "自定义"
+                    tags = [
+                        {
+                            "text": source_name[:14] + ("…" if len(source_name) > 14 else ""),
+                            "tone": source_tone.get(source, "off"),
+                            "title": source_name,
+                            "wide": True,
+                        },
+                        {
+                            "text": type_label.get(hook.get("type", "command"), str(hook.get("type", "")).upper()),
+                            "tone": hook.get("type", "command"),
+                        },
+                    ]
+                    matcher = hook.get("matcher", "") or ""
+                    if matcher:
+                        tags.append(
+                            {
+                                "text": matcher[:18] + ("…" if len(matcher) > 18 else ""),
+                                "tone": "matcher",
+                                "title": matcher,
+                            }
+                        )
+                    if hook.get("commandWindows"):
+                        tags.append({"text": "Win", "tone": "win"})
+                    is_system = bool(hook.get("_is_system_plugin"))
+                    actions = [
+                        {"label": "编辑", "action": f"hook:edit:{hook_id}"},
+                        {
+                            "label": "删除",
+                            "action": f"hook:delete:{hook_id}",
+                            "danger": True,
+                            "disabled": is_system,
+                            "hint": "系统级 Hook 不可删除" if is_system else "",
+                        },
+                    ]
+                    items.append(
+                        {
+                            "key": f"hook:{hook_id}",
+                            "label": command,
+                            "checked": bool(hook.get("enabled", True)),
+                            "tags": tags,
+                            "actions": actions,
+                            "search": " ".join(
+                                [
+                                    event,
+                                    HOOK_EVENT_DISPLAY_NAMES.get(event, ""),
+                                    command,
+                                    matcher,
+                                    source_name,
+                                    str(hook.get("type", "")),
+                                ]
+                            ),
+                        }
+                    )
+            if items:
+                groups.append(
+                    {
+                        "key": event,
+                        "label": f"Event: {event}",
+                        "badge": HOOK_EVENT_DISPLAY_NAMES.get(event, ""),
+                        "items": items,
+                    }
+                )
+        self._hook_data_by_id = data_by_id
+
+        total = sum(len(g["items"]) for g in groups)
+        off = sum(1 for g in groups for it in g["items"] if not it["checked"])
+        return {
+            "sections": [
+                {
+                    # 页面标题已是「Hooks」，区块不再重复一层标题
+                    "title": "",
+                    "desc": "按触发事件分组；开关即时生效，添加与编辑沿用原卡片",
+                    "rows": [
+                        {
+                            "type": "hooks",
+                            "key": "hooks_list",
+                            "groups": groups,
+                            "search_placeholder": "搜索事件 / 命令 / matcher / 来源",
+                            "empty": "暂无 Hooks，点「添加」创建",
+                            "add_label": "添加",
+                            "add_action": "hook:add",
+                            "total_text": f"共 {total} 个 · 停用 {off} 个",
+                        }
+                    ],
+                }
+            ]
+        }
+
+    def _hooks_values(self) -> dict:
+        hm = self._hook_manager_of()
+        if hm is None:
+            return {}
+        values = {}
+        grouped = hm.get_all_hooks_grouped()
+        for source in ("plugin", "skill", "user"):
+            for hooks in (grouped.get(source) or {}).values():
+                for hook in hooks or []:
+                    hook_id = hook.get("id", "")
+                    if hook_id:
+                        values[f"hook:{hook_id}"] = bool(hook.get("enabled", True))
+        return values
+
+    def _write_hook_value(self, key: str, value: str) -> None:
+        if not key.startswith("hook:"):
+            return
+        hook_id = key.split(":", 1)[1]
+        enabled = str(value).lower() == "true"
+        hm = self._hook_manager_of()
+        if hm is None:
+            return
+        hm.toggle_hook_by_id(hook_id, enabled)
+        self.hookToggled.emit(hook_id, enabled)
+
+    def _hook_action_dispatch(self, action: str) -> None:
+        if action == "hook:add":
+            self.showAddHookCard.emit()
+            return
+        if action.startswith("hook:edit:"):
+            self._hook_edit(action.split(":", 2)[2])
+            return
+        if action.startswith("hook:delete:"):
+            self._hook_delete(action.split(":", 2)[2])
+
+    def _hook_edit(self, hook_id: str) -> None:
+        hook = (self.__dict__.get("_hook_data_by_id") or {}).get(hook_id)
+        if hook is None:
+            return
+        self.showEditHookCard.emit(hook_id, dict(hook))
+
+    def _hook_delete(self, hook_id: str) -> None:
+        from PyQt5.QtGui import QCursor
+
+        from app.widgets.common_dialogs import ConfirmDialog
+        from app.widgets.simple_hover_tooltip import show_immediate_tooltip
+
+        hm = self._hook_manager_of()
+        if hm is None:
+            return
+        hook = (self.__dict__.get("_hook_data_by_id") or {}).get(hook_id) or {}
+        if hook.get("_is_system_plugin"):
+            show_immediate_tooltip(self, "系统级 Hook 不可删除", QCursor.pos(), duration_ms=1800)
+            return
+
+        from app.widgets.cards.settings.hook_setting_card import (
+            HOOK_EVENT_DISPLAY_NAMES,
+            hook_effective_command,
+        )
+
+        event = hook.get("_event", "")
+        command = hook_effective_command(hook)
+        content = "确定要删除此 Hook 吗？"
+        if event:
+            content += f"\n触发事件: {HOOK_EVENT_DISPLAY_NAMES.get(event, event)}"
+        if command:
+            content += f"\n命令: {command[:60] + ('…' if len(command) > 60 else '')}"
+
+        confirmed = [False]
+        dialog = ConfirmDialog(
+            title="删除 Hook",
+            content=content,
+            confirm_text="删除",
+            cancel_text="取消",
+            parent=self.window(),
+        )
+        dialog.confirmed.connect(lambda: confirmed.__setitem__(0, True))
+        dialog.exec_()
+        if not confirmed[0]:
+            return
+
+        if not hm.delete_hook_by_id(hook_id):
+            show_immediate_tooltip(self, "删除失败", QCursor.pos(), duration_ms=1800)
+            return
+        self._refresh_hooks_page()
+        self.hooksChanged.emit()
+
+    def _refresh_hooks_page(self) -> None:
+        bridge = self.__dict__.get("hookListCard")
+        if bridge is not None:
+            bridge._refresh(reload=True)
+
+    def _hook_add(
+        self,
+        event: str,
+        command: str,
+        matcher: str = "",
+        hook_type: str = "command",
+        enabled: bool = True,
+        commandWindows: str = "",
+        statusMessage: str = "",
+    ) -> None:
+        """添加新 hook（写入 user-custom hooks 文件；编辑卡保存路径复用）"""
+        import json
+        from uuid import uuid4
+
+        hook_id = uuid4().hex
+        hook_entry = {
+            "id": hook_id,
+            "type": hook_type,
+            "command": command,
+            "matcher": matcher or "",
+            "enabled": enabled,
+        }
+        if commandWindows:
+            hook_entry["commandWindows"] = commandWindows
+        if statusMessage:
+            hook_entry["statusMessage"] = statusMessage
+        if hook_type == "python":
+            hook_entry["function"] = command
+        elif hook_type == "http":
+            hook_entry["url"] = command
+        elif hook_type == "prompt":
+            hook_entry["prompt"] = command
+
+        bridge = self.__dict__.get("hookListCard")
+        config_file = getattr(bridge, "_hooks_config_file", None)
+        if config_file is None:
+            return
+        config_file.parent.mkdir(parents=True, exist_ok=True)
+        if config_file.exists():
+            try:
+                with open(config_file, "r", encoding="utf-8") as f:
+                    config = json.load(f)
+            except Exception:  # noqa: BLE001 - 损坏配置按空重建
+                config = {}
+        else:
+            config = {"hooks": {}}
+        raw_hooks = config.get("hooks", config)
+        raw_hooks.setdefault(event, []).append({"matcher": matcher or "", "hooks": [hook_entry]})
+        with open(config_file, "w", encoding="utf-8") as f:
+            json.dump(config, f, indent=2, ensure_ascii=False)
+
+        hm = self._hook_manager_of()
+        if hm is not None:
+            hm.reload_global_hooks(str(config_file))
+        self._refresh_hooks_page()
+        self.hooksChanged.emit()
+
+    @staticmethod
+    def _lsp_manager():
+        try:
+            from app.core.lsp.lsp_manager import get_lsp_manager
+
+            return get_lsp_manager()
+        except Exception as e:  # noqa: BLE001 - LSP 子系统不可用不影响设置页
+            logger.debug(f"[LLMSettingsCard] LSP 管理器不可用: {e}")
+            return None
+
+    def _lsp_gate_key(self, client) -> str:
+        """门禁待确认态的 gate key（口径与 mcp_lsp_safety.server_key 一致）"""
+        try:
+            from app.core.tools.mcp_lsp_safety import (
+                config_hash,
+                is_pending_confirm_by_key,
+                is_session_denied,
+                server_key,
+            )
+
+            cfg = getattr(client, "config", None)
+            if cfg is None:
+                return ""
+            cmd = getattr(cfg, "command", None)
+            args = getattr(cfg, "args", None)
+            chash = config_hash(cmd, ([cmd] if cmd else []) + list(args or []))
+            key = server_key(
+                "lsp",
+                getattr(cfg, "plugin_name", "") or "",
+                getattr(cfg, "name", "") or "",
+                chash,
+            )
+            if is_session_denied(key):
+                return ""
+            return key if is_pending_confirm_by_key(key) else ""
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[LLMSettingsCard] LSP 门禁查询失败: {e}")
+            return ""
+
+    def _lsp_items(self) -> list:
+        mgr = self._lsp_manager()
+        clients = getattr(mgr, "_clients", None) if mgr is not None else None
+        if not clients:
+            return []
+        items = []
+        for name, client in clients.items():
+            cfg = getattr(client, "config", None)
+            exts = list(getattr(cfg, "extension_to_language", {}) or {})
+            installed = False
+            try:
+                installed = bool(client.is_command_available())
+            except Exception:  # noqa: BLE001
+                installed = False
+            running = bool(getattr(client, "is_running", False))
+            if running:
+                badge, tone = "运行中", "ok"
+            elif not installed:
+                badge, tone = "未安装", "warn"
+            else:
+                badge, tone = "未启动", "off"
+            actions = []
+            hint = "" if installed else str(getattr(cfg, "install_hint", "") or "")
+            if hint:
+                actions.append({"label": "安装", "action": f"lsp_install:{name}"})
+            gate = self._lsp_gate_key(client)
+            if gate and not running:
+                actions.append({"label": "放行", "action": f"lsp_allow:{gate}"})
+            items.append(
+                {
+                    "key": f"lsp:{name}",
+                    "label": name,
+                    "detail": ", ".join(exts),
+                    "badge": badge,
+                    "tone": tone,
+                    "actions": actions,
+                    "switch": False,
+                }
+            )
+        return items
+
+    def _lsp_schema(self) -> dict:
+        items = self._lsp_items()
+        rows = [
+            {
+                "type": "switch",
+                "key": "lsp_auto_diag",
+                "title": "自动诊断",
+                "desc": "打开文件后自动请求语言服务器做诊断",
+            }
+        ]
+        if items:
+            rows.append(
+                {
+                    "type": "list",
+                    "key": "lsp_servers",
+                    "title": "语言服务器",
+                    "items": items,
+                }
+            )
+        else:
+            rows.append(
+                {
+                    "type": "status",
+                    "key": "lsp_empty",
+                    "text": "暂无 LSP 服务器。安装带 LSP 能力的插件后会自动出现在这里。",
+                }
+            )
+        # 页面标题已显示「LSP」，区块标题不再重复
+        return {"sections": [{"title": "", "desc": "语言服务器状态、安装与门禁放行", "rows": rows}]}
+
+    def _lsp_values(self) -> dict:
+        return {"lsp_auto_diag": bool(self.cfg.lsp_auto_diagnose.value)}
+
+    def _write_lsp_auto_diag(self, raw: str) -> None:
+        value = str(raw).lower() == "true"
+        if bool(self.cfg.lsp_auto_diagnose.value) != value:
+            self.cfg.set(self.cfg.lsp_auto_diagnose, value, save=True)
+
+    def _lsp_actions(self) -> dict:
+        return {
+            "lsp_refresh": self._lsp_refresh,
+            "*": self._lsp_action_dispatch,
+        }
+
+    def _lsp_refresh(self) -> None:
+        section = getattr(self, "lspWebSection", None)
+        if section is not None:
+            section.set_schema(self._lsp_schema())
+
+    def _lsp_action_dispatch(self, action: str) -> None:
+        """``lsp_install:名称`` / ``lsp_allow:gate_key`` 这类带参动作"""
+        if action.startswith("lsp_install:"):
+            self._lsp_install(action.split(":", 1)[1])
+        elif action.startswith("lsp_allow:"):
+            self._lsp_allow(action.split(":", 1)[1])
+
+    def _lsp_install(self, name: str) -> None:
+        """安装 LSP 服务器：复用原卡的 pip→uv 替换与确认框"""
+        from qfluentwidgets import Dialog, InfoBar, InfoBarPosition
+
+        from app.widgets.tab_manager_window import TabManagerWindow
+
+        mgr = self._lsp_manager()
+        client = (getattr(mgr, "_clients", {}) or {}).get(name)
+        hint = str(getattr(getattr(client, "config", None), "install_hint", "") or "")
+        bar_parent = TabManagerWindow.get_instance() or self.window()
+        if not hint:
+            InfoBar.warning(
+                title="安装命令不可用",
+                content=f"LSP 服务器「{name}」未提供安装命令。",
+                orient=Qt.Horizontal,
+                isClosable=True,
+                position=InfoBarPosition.TOP,
+                duration=5000,
+                parent=bar_parent,
+            )
+            return
+        import shutil
+
+        cmd = hint
+        if cmd.startswith("pip "):
+            pkg = cmd[4:]
+            if shutil.which("uv"):
+                cmd = f"uv pip {pkg}"
+            elif not shutil.which("pip"):
+                cmd = f'"{sys.executable}" -m pip {pkg}'
+        dialog = Dialog(
+            f"安装 LSP 服务器 — {name}",
+            f"即将在终端中执行以下安装命令：\n\n    {cmd}\n\n安装完成后请回到本页刷新。\n\n是否继续？",
+            self.window(),
+        )
+        dialog.yesButton.setText("确定")
+        dialog.cancelButton.setText("取消")
+        dialog.setContentCopyable(True)
+        if not dialog.exec_():
+            return
+        try:
+            from app.utils.terminal_launcher import launch_in_terminal
+
+            launch_in_terminal(cmd)
+        except Exception as e:  # noqa: BLE001 - 启动终端失败只提示
+            logger.warning(f"[LLMSettingsCard] 启动安装终端失败: {e}")
+            InfoBar.error(
+                title="无法启动终端",
+                content=str(e),
+                position=InfoBarPosition.BOTTOM,
+                duration=4000,
+                parent=bar_parent,
+            )
+
+    def _lsp_allow(self, gate_key: str) -> None:
+        """门禁放行：写白名单并尝试启动该服务器"""
+        try:
+            from app.core.tools.mcp_lsp_safety import confirm_by_key
+
+            confirm_by_key(gate_key, allow=True)
+            logger.info(f"[LLMSettingsCard] LSP 门禁放行: {gate_key}")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[LLMSettingsCard] LSP 门禁写入失败: {e}")
+            return
+        try:
+            import asyncio
+
+            mgr = self._lsp_manager()
+            loop = getattr(mgr, "_loop", None) if mgr is not None else None
+            if mgr is not None and loop is not None:
+                for client in (getattr(mgr, "_clients", {}) or {}).values():
+                    name = getattr(getattr(client, "config", None), "name", "") or ""
+                    if name and gate_key.endswith(f":{name}"):
+                        asyncio.run_coroutine_threadsafe(client.start(), loop)
+                        break
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[LLMSettingsCard] 放行后启动失败: {e}")
+        self._lsp_refresh()
+
+    @staticmethod
+    def _plugin_manager():
+        from app.plugins.managers.plugin_manager import PluginManager
+
+        return PluginManager.get_instance()
+
+    def _component_items(self, plugin: str, component: str) -> list:
+        """某组件下的细项（含被停用的，从禁用集补回）"""
+        from app.plugins.component_items import ComponentItem, list_component_items
+
+        try:
+            items = list(list_component_items(plugin, component))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[LLMSettingsCard] 枚举细项失败 {plugin}:{component}: {e}")
+            return []
+        try:
+            disabled = self._plugin_manager().disabled_items(plugin, component)
+        except Exception:  # noqa: BLE001
+            disabled = []
+        if disabled:
+            have = {it.id for it in items}
+            for name in disabled:
+                if name not in have:
+                    items.append(ComponentItem(id=name))
+            items.sort(key=lambda it: it.id)
+        return items
+
+    def _component_item_children(self, plugin: str, component: str) -> list:
+        try:
+            pm = self._plugin_manager()
+        except Exception:  # noqa: BLE001
+            return []
+        children = []
+        for item in self._component_items(plugin, component):
+            key = f"item:{plugin}:{component}:{item.id}"
+            try:
+                enabled = bool(pm.is_item_enabled(plugin, component, item.id))
+            except Exception:  # noqa: BLE001
+                enabled = True
+            children.append(
+                {
+                    "key": key,
+                    "id": item.id,
+                    "label": item.display_label,
+                    "detail": item.description,
+                    "switch": True,
+                    "checked": enabled,
+                }
+            )
+        return children
+
+    def _write_component_value(
+        self, tab_id: str, components: tuple, key: str, raw: str
+    ) -> None:
+        """开关回写：comp:插件:组件 / item:插件:组件:细项"""
+        value = str(raw).lower() == "true"
+        section = self.__dict__.get(f"{tab_id}WebSection")
+        try:
+            pm = self._plugin_manager()
+            if key.startswith("comp:"):
+                _, plugin, component = key.split(":", 2)
+                if bool(pm.is_component_enabled(plugin, component)) == value:
+                    return
+                pm.set_component_enabled(plugin, component, value)
+            elif key.startswith("item:"):
+                _, plugin, component, item_id = key.split(":", 3)
+                if bool(pm.is_item_enabled(plugin, component, item_id)) == value:
+                    return
+                if value and not pm.is_component_enabled(plugin, component):
+                    # 组件整类关着时打开细项 → 连带开启组件，否则「开了没反应」
+                    pm.set_component_enabled(plugin, component, True)
+                    self._push_component_value(f"comp:{plugin}:{component}", True)
+                pm.set_item_enabled(plugin, component, item_id, value)
+            else:
+                return
+        except Exception as e:  # noqa: BLE001 - 写失败必须把开关拉回去
+            logger.warning(f"[LLMSettingsCard] 写入组件开关失败 {key}: {e}")
+            if section is not None:
+                section.push_value(key, not value)
+            return
+        self._defer_plugin_hot_reload(key, value)
+
+    def _push_component_value(self, key: str, value: bool) -> None:
+        section = self._components_section_for(key)
+        if section is not None:
+            section.push_value(key, value)
+
+    def _components_section_for(self, key: str):
+        """按 comp:/item: 键里的组件名找到归属分页的网页区块"""
+        parts = key.split(":")
+        component = parts[2] if len(parts) > 2 else ""
+        tab = "context" if component in ("context_tiers", "budget_resolvers") else component
+        return self.__dict__.get(f"{tab}WebSection")
+
+    def _defer_plugin_hot_reload(self, key: str, value: bool) -> None:
+        """热重载挪到下一轮事件循环：同步做会卡住开关动画"""
+        from PyQt5.QtCore import QTimer
+
+        QTimer.singleShot(0, lambda: self._run_plugin_hot_reload(key, value))
+
+    def _run_plugin_hot_reload(self, key: str, value: bool) -> None:
+        self._suppress_plugin_changed = True
+        try:
+            from app.core.services.plugin_host_service import PluginHostService
+
+            service = PluginHostService.get_instance()
+            if key.startswith("comp:"):
+                _, plugin, component = key.split(":", 2)
+                service.on_plugin_component_toggled(plugin, component, value)
+                # 开启方向热重载后工具注册才回来：重新枚举该组件细项
+                if value:
+                    self._push_component_items(plugin, component)
+            elif key.startswith("item:"):
+                _, plugin, component, item_id = key.split(":", 3)
+                service.on_plugin_item_toggled(plugin, component, item_id, value)
+                self._push_component_items(plugin, component)
+        except Exception as e:  # noqa: BLE001 - 热重载失败只记日志
+            logger.warning(f"[LLMSettingsCard] 插件热重载失败 {key}: {e}")
+        finally:
+            self._suppress_plugin_changed = False
+
+    def _push_component_items(self, plugin: str, component: str) -> None:
+        """热重载后就地刷新该组件的细项（不整页重建，避免开关后页面闪一帧）"""
+        section = self._components_section_for(f"comp:{plugin}:{component}")
+        if section is None:
+            return
+        try:
+            pm = self._plugin_manager()
+            if not pm.is_component_enabled(plugin, component):
+                return  # 关闭后工具已注销，枚举必为空，保留原列表
+        except Exception:  # noqa: BLE001
+            return
+        section.set_children(
+            f"comp:{plugin}:{component}", self._component_item_children(plugin, component)
+        )
+
+    # ── 技能页（Servo 渲染）─────────────────────────────────
+
+    def _ensure_skills(self, force: bool = False) -> list:
+        """技能发现缓存：扫盘约 90ms，只在首次/强制刷新时付"""
+        if force or self._skills_cache is None:
+            try:
+                self._skills_cache = discover_skills()
+            except Exception as e:  # noqa: BLE001 - 扫盘失败按空列表兜底
+                logger.warning(f"[LLMSettingsCard] 技能发现失败: {e}")
+                self._skills_cache = []
+        return self._skills_cache
+
+    def _skills_schema(self) -> dict:
+        groups = build_skill_groups(self._ensure_skills())
+        enabled = set(self.cfg.llm_enabled_skills.value or [])
+        items = []
+        total = 0
+        on = 0
+        for name, is_system, skills in groups:
+            rows = []
+            for skill in skills:
+                checked = skill["name"] in enabled
+                total += 1
+                on += int(checked)
+                rows.append(
+                    {
+                        "key": f"skill:{skill['name']}",
+                        "label": skill["name"],
+                        "detail": skill.get("description", ""),
+                        "checked": checked,
+                    }
+                )
+            items.append(
+                {
+                    "key": f"group:{name}",
+                    "label": name,
+                    "badge": "系统" if is_system else "用户",
+                    "tone": "off" if is_system else "ok",
+                    "items": rows,
+                }
+            )
+
+        if not items:
+            rows = [
+                {
+                    "type": "status",
+                    "key": "empty",
+                    "text": "暂无技能。安装带技能的插件后会自动出现在这里。",
+                }
+            ]
+        else:
+            rows = [
+                {
+                    "type": "badge",
+                    "key": "skills_summary",
+                    "label": "已启用",
+                    "text": self._skills_summary_text(on, total),
+                    "tone": "ok",
+                },
+                {
+                    "type": "groups",
+                    "key": "skills",
+                    "search_placeholder": "搜索技能名 / 描述 / 来源",
+                    "total_text": f"{total} 个技能 · {len(items)} 个来源",
+                    "empty": "没有匹配的技能",
+                    "groups": items,
+                },
+            ]
+        # 页面标题已显示「技能」，区块标题不再重复
+        return {"sections": [{"title": "", "desc": "选择要注入的技能", "rows": rows}]}
+
+    def _skills_summary_text(self, on: int, total: int) -> str:
+        enabled = list(self.cfg.llm_enabled_skills.value or [])
+        tokens = estimate_enabled_skills_tokens(enabled) if enabled else 0
+        return f"{on}/{total} · ~{tokens:,} tokens"
+
+    def _skills_values(self) -> dict:
+        enabled = set(self.cfg.llm_enabled_skills.value or [])
+        return {f"skill:{s['name']}": s["name"] in enabled for s in self._ensure_skills()}
+
+    def _skill_detail(self, name: str) -> dict:
+        """技能详情：SKILL.md 渲染后的 HTML + 目录内配套文件清单"""
+        from pathlib import Path
+
+        entry = next((s for s in self._ensure_skills() if s["name"] == name), None)
+        if entry is None:
+            return {"error": "技能不存在"}
+        if not entry.get("path"):
+            return {"error": "技能目录不存在"}
+        root = Path(entry["path"])
+        if not root.is_dir():
+            return {"error": "技能目录不存在", "path": str(root)}
+        md_file = root / "SKILL.md"
+        if not md_file.is_file():
+            md_file = root / "skill.md"
+        content = ""
+        if md_file.is_file():
+            try:
+                content = md_file.read_text(encoding="utf-8")
+            except Exception as e:  # noqa: BLE001
+                content = f"读取技能内容失败：{e}"
+        return {
+            "name": name,
+            "description": entry.get("description", ""),
+            "path": str(root),
+            "skill_md": md_file.name if md_file.is_file() else "SKILL.md",
+            "text": content,
+            "html": self._render_skill_markdown(content, root),
+            "files": self._skill_files(root),
+        }
+
+    def _skill_action(self, action: str) -> None:
+        """技能详情里的外链：交给系统浏览器，不在设置页内导航"""
+        if not action.startswith("skill:open:"):
+            return
+        url = action[len("skill:open:") :]
+        if not url.lower().startswith(("http://", "https://", "mailto:")):
+            return
+        try:
+            import webbrowser
+
+            webbrowser.open(url)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[LLMSettingsCard] 打开链接失败 {url}: {e}")
+
+    def _skill_file(self, name: str, rel: str) -> dict:
+        """读取技能目录内单个文件（文本预览，256KB 上限，二进制不返回内容）"""
+        from pathlib import Path
+
+        entry = next((s for s in self._ensure_skills() if s["name"] == name), None)
+        if entry is None:
+            return {"error": "技能不存在"}
+        if not entry.get("path"):
+            return {"error": "技能目录不存在"}
+        root = Path(entry["path"]).resolve()
+        target = (root / rel).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError:
+            return {"error": "非法路径"}
+        if not target.is_file():
+            return {"error": "文件不存在"}
+        try:
+            size = target.stat().st_size
+        except OSError:
+            size = 0
+        if size > 256 * 1024:
+            return {"size": size, "truncated": True, "text": ""}
+        suffix = target.suffix.lower()
+        if suffix in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp"}:
+            import base64
+
+            mimes = {
+                ".png": "image/png",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".gif": "image/gif",
+                ".webp": "image/webp",
+                ".svg": "image/svg+xml",
+                ".bmp": "image/bmp",
+            }
+            data = target.read_bytes()
+            mime = mimes.get(suffix, "application/octet-stream")
+            return {
+                "size": size,
+                "image": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}",
+            }
+        data = target.read_bytes()
+        if b"\x00" in data[:4096]:
+            return {"size": size, "binary": True}
+        text = data.decode("utf-8", errors="replace")
+        result = {"size": size, "text": text}
+        if suffix in {".md", ".markdown"}:
+            result["html"] = CapabilityActions._render_skill_markdown(text, root)
+        return result
+
+    @staticmethod
+    def _render_skill_markdown(text: str, root=None) -> str:
+        """SKILL.md → 净化后的 HTML（去掉 frontmatter 与 style/script，内联本地图片）"""
+        import re
+        from html import escape
+
+        body = text or ""
+        if body.startswith("---"):
+            parts = body.split("---", 2)
+            if len(parts) >= 3:
+                body = parts[2].lstrip("\n")
+        try:
+            import markdown
+
+            html = markdown.Markdown(
+                extensions=["fenced_code", "nl2br", "tables"], output_format="html5"
+            ).convert(body)
+        except Exception:  # noqa: BLE001 - 渲染失败退回纯文本
+            return f"<pre>{escape(body)}</pre>"
+        html = re.sub(r"<\s*style\b[^>]*>.*?<\s*/\s*style\s*>", "", html, flags=re.I | re.S)
+        try:
+            from app.widgets.card_render_core import _sanitize_widget_html
+
+            html = _sanitize_widget_html(html) or f"<pre>{escape(body)}</pre>"
+        except Exception:  # noqa: BLE001 - 净化器不可用时只给纯文本
+            return f"<pre>{escape(body)}</pre>"
+        if root is not None:
+            html = CapabilityActions._inline_skill_images(html, root)
+        return html
+
+    @staticmethod
+    def _inline_skill_images(html: str, root) -> str:
+        """把技能目录内的相对图片改成 data URI（Servo 文档在临时目录，相对路径取不到）"""
+        import base64
+        import re
+        from pathlib import Path
+        from urllib.parse import unquote
+
+        try:
+            base = Path(root).resolve()
+        except Exception:  # noqa: BLE001
+            return html
+        mimes = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".gif": "image/gif",
+            ".webp": "image/webp",
+            ".svg": "image/svg+xml",
+            ".bmp": "image/bmp",
+        }
+        pattern = re.compile(r'(<img\b[^>]*\bsrc=["\'])([^"\']+)(["\'])', re.I)
+
+        def repl(match):
+            src = unquote(match.group(2))
+            if src.startswith(("data:", "http://", "https://", "file:", "//")):
+                return match.group(0)
+            try:
+                path = (base / src).resolve()
+                path.relative_to(base)
+                if not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
+                    return match.group(0)
+                mime = mimes.get(path.suffix.lower())
+                if not mime:
+                    return match.group(0)
+                data = base64.b64encode(path.read_bytes()).decode("ascii")
+                return f"{match.group(1)}data:{mime};base64,{data}{match.group(3)}"
+            except Exception:  # noqa: BLE001 - 单张图失败不影响正文
+                return match.group(0)
+
+        return pattern.sub(repl, html)
+
+    @staticmethod
+    def _skill_files(root) -> list:
+        """技能目录内文件清单（相对路径 + 字节数，最多 200 个）"""
+        files = []
+        try:
+            for path in sorted(root.rglob("*")):
+                if not path.is_file():
+                    continue
+                rel = path.relative_to(root)
+                if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
+                    continue
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    size = 0
+                files.append({"path": rel.as_posix(), "size": size})
+                if len(files) >= 1000:
+                    break
+        except Exception:  # noqa: BLE001 - 目录不可读时返回空清单
+            pass
+        return files
+
+    def _skills_signature(self) -> tuple:
+        enabled = tuple(sorted(self.cfg.llm_enabled_skills.value or []))
+        names = tuple(sorted(s["name"] for s in self._ensure_skills()))
+        return (enabled, names)
+
+    def _refresh_skills_page(self, force: bool = False) -> None:
+        section = self.__dict__.get("skillsWebSection")
+        if section is None:
+            return
+        sig = self._skills_signature()
+        if not force and sig == self._skills_sig:
+            return
+        self._skills_sig = sig
+        section.set_schema(self._skills_schema())
+
+    def _sync_skill_states(self) -> None:
+        """轻量同步：只推开关状态与摘要，不重建列表（多窗口/云同步用）"""
+        section = self.__dict__.get("skillsWebSection")
+        if section is None:
+            return
+        section.push_values(self._skills_values())
+        self._refresh_skills_summary()
+
+    def _refresh_skills_summary(self) -> None:
+        section = self.__dict__.get("skillsWebSection")
+        if section is None:
+            return
+        enabled = set(self.cfg.llm_enabled_skills.value or [])
+        skills = self._ensure_skills()
+        on = sum(1 for s in skills if s["name"] in enabled)
+        section.set_badge("skills_summary", self._skills_summary_text(on, len(skills)), "ok")
+
+    def _write_skill_value(self, key: str, raw: str) -> None:
+        """技能开关回写：skill:<name> → LLM.EnabledSkills 列表"""
+        if not key.startswith("skill:"):
+            return
+        name = key.split(":", 1)[1]
+        enabled = str(raw).lower() == "true"
+        values = list(self.cfg.llm_enabled_skills.value or [])
+        if enabled and name not in values:
+            values.append(name)
+        elif not enabled and name in values:
+            values.remove(name)
+        else:
+            return
+        try:
+            self.cfg.set(self.cfg.llm_enabled_skills, values, save=False)
+        except Exception as e:  # noqa: BLE001 - 写失败把开关拉回去
+            logger.warning(f"[LLMSettingsCard] 写入技能开关失败 {name}: {e}")
+            section = self.__dict__.get("skillsWebSection")
+            if section is not None:
+                section.push_value(key, not enabled)
+            return
+        self._skills_save_timer().start()
+        self._refresh_skills_summary()
+
+    def _skills_save_timer(self):
+        """技能开关落盘防抖：连续切换只全量写一次配置"""
+        timer = self._skills_save_timer_obj
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(500)
+            timer.timeout.connect(self._save_skills_config)
+            self._skills_save_timer_obj = timer
+        return timer
+
+    @staticmethod
+    def _save_skills_config() -> None:
+        try:
+            Settings.get_instance().save()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[LLMSettingsCard] 保存技能配置失败: {e}")
+
+
+
+class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     """大模型设置卡片 - 固定边框 + 垂直列表布局"""
 
     # 左侧导航分组：(分组标题, ((tab_id, 显示名, 图标源), ...))
@@ -1037,19 +2224,13 @@ class LLMSettingsCard(SystemCardFrame):
             "模型与对话",
             (
                 ("provider", "供应商", "大模型"),
-                ("agents", "智能体", "智能体"),
                 ("context", "上下文", "上下文"),
-                ("skills", "技能", "技能"),
             ),
         ),
         (
             "插件与集成",
             (
                 ("plugins", "插件设置", AppIcon.APPLICATION),
-                ("tools", "工具", "工具"),
-                ("hooks", "Hooks", "hooks"),
-                ("mcp", "MCP", "MCP"),
-                ("lsp", "LSP", "lsp"),
             ),
         ),
         (
@@ -1072,14 +2253,8 @@ class LLMSettingsCard(SystemCardFrame):
     # 搜索常用设置词无需提前构造各页的卡片。
     _NAV_KEYWORDS = {
         "provider": "模型 API Key 密钥 加密 Gitee 账号 OAuth",
-        "agents": "agent 启用",
         "context": "预算 截断 压缩 落盘",
-        "skills": "skill 启用",
         "plugins": "plugin 配置 权限",
-        "tools": "tool 启用",
-        "hooks": "钩子",
-        "mcp": "服务器",
-        "lsp": "语言服务器 代码诊断",
         "appearance": "主题 深色 浅色 字体 字号 音乐 动效",
         "render": "Servo 网页内核 桌面图形 OpenGL",
         "common": "开机自启 单实例 通知 提示音 锁屏远程 消息身份 Enter 纯 Qt 默认项目目录 工作区",
@@ -1115,13 +2290,6 @@ class LLMSettingsCard(SystemCardFrame):
         "security": "_build_security_page",
         "appearance": "_build_appearance_page",
         "update": "_build_update_page",
-        "mcp": "_build_mcp_page",
-        "hooks": "_build_hooks_page",
-        "skills": "_build_skills_page",
-        # 非首屏轻卡下沉（各 2~6ms + 数十控件）：用户可能整场不进这些页
-        "lsp": "_build_lsp_page",
-        "tools": "_build_tools_page",
-        "agents": "_build_agents_page",
         "context": "_build_context_page",
     }
     closed = pyqtSignal()
@@ -1303,11 +2471,6 @@ class LLMSettingsCard(SystemCardFrame):
         self.pluginToolCard = None
         self.pluginAgentCard = None
         self.pluginContextCard = None
-
-        # 技能启用（按插件/内置/用户分组）
-        skills_layout = self._page_layouts["skills"]
-        skills_layout.setContentsMargins(0, 4, 0, 4)
-        skills_layout.setSpacing(0)
 
         # ════ 通用/渲染/安全中心/外观/更新 五页懒构造 ════
         # 首开设置卡只同步构建 provider + 插件类轻页（首屏必需或骨架轻量）；
@@ -3228,563 +4391,7 @@ class LLMSettingsCard(SystemCardFrame):
         except Exception as e:
             logger.warning(f"[LLMSettingsCard] 插件设置页刷新失败: {e}")
 
-    def _build_mcp_page(self):
-        """MCP 页：Servo 列表（分组/状态/开关/凭证/授权）+ 原 Qt 编辑卡
 
-        列表迁网页后保留 mcpListCard 兼容层：全局卡控制器与热重载路径按旧接口
-        调用 _get_servers/_refresh/refresh_connections/consume_hot_reload，
-        编辑仍走 MCPEditCard（showAddCard/showEditCard 信号）。
-        """
-        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
-
-        if self.__dict__.get("mcpWebSection") is not None:
-            return
-        layout = self._page_layouts["mcp"]
-        layout.setContentsMargins(0, 4, 0, 4)
-        layout.setSpacing(0)
-
-        bridge = _McpListBridge(self)
-        self.mcpListCard = bridge
-        bridge.showAddCard.connect(self.showAddCard)
-        bridge.showEditCard.connect(self.showEditCard)
-
-        self.mcpWebSection = SettingsWebPage(
-            self._mcp_schema(),
-            values_provider=self._mcp_values,
-            writers={"*": self._write_mcp_value},
-            actions={"*": self._mcp_action_dispatch},
-            parent=self,
-        )
-        layout.addWidget(self.mcpWebSection)
-        layout.addStretch(1)
-        bridge._sync_status_timer()
-
-    # ── MCP 页数据/动作（Servo 列表）─────────────────────────
-
-    def _mcp_bridge(self):
-        bridge = self.__dict__.get("mcpListCard")
-        return bridge if isinstance(bridge, _McpListBridge) else None
-
-    def _mcp_schema(self) -> dict:
-        from app.widgets.cards.settings.mcp_setting_card import (
-            _MCP_TYPE_GROUPS,
-            MCPServerRow,
-        )
-
-        bridge = self._mcp_bridge()
-        servers = bridge._get_servers() if bridge is not None else []
-        global_on = bool(self.cfg.mcp_enabled.value)
-        status_map = {}
-        if bridge is not None:
-            try:
-                status_map = {s["name"]: s for s in bridge._get_mcp_manager().get_status()}
-            except Exception:  # noqa: BLE001 - 管理器未就绪时按未连接渲染
-                status_map = {}
-
-        buckets = {}
-        for data in servers:
-            buckets.setdefault(data.get("type") or "stdio", []).append(data)
-
-        groups = []
-        ordered = list(_MCP_TYPE_GROUPS)
-        known = {key for key, _title in ordered}
-        for type_key in buckets:
-            if type_key not in known:
-                ordered.append((type_key, f"其他 · {type_key}"))
-        for type_key, title in ordered:
-            group_servers = buckets.get(type_key)
-            if not group_servers:
-                continue
-            items = [
-                self._mcp_item(data, global_on, status_map, MCPServerRow)
-                for data in group_servers
-            ]
-            groups.append({"key": type_key, "label": title, "items": items})
-
-        summary = ""
-        if bridge is not None:
-            enabled_count = sum(1 for s in servers if s.get("enabled", True))
-            summary = f"{enabled_count}/{len(servers)}"
-        return {
-            "sections": [
-                {
-                    # 页面标题已是「MCP」，区块不再重复一层标题
-                    "title": "",
-                    "desc": "管理 MCP Server 连接；开关即时生效，添加与编辑沿用原卡片",
-                    "rows": [
-                        {
-                            "type": "mcp",
-                            "key": "mcp_list",
-                            "groups": groups,
-                            "summary": summary,
-                            "global_key": "mcp_global",
-                            "global_label": "总开关",
-                            "search_placeholder": "搜索服务器 / 命令 / URL",
-                            "empty": "暂无 MCP 服务器，点「添加」创建",
-                            "add_label": "添加",
-                            "add_action": "mcp:add",
-                        }
-                    ],
-                }
-            ]
-        }
-
-    def _mcp_item(self, data: dict, global_on: bool, status_map: dict, row_cls) -> dict:
-        name = data.get("name", "")
-        server_type = data.get("type", "stdio")
-        if server_type == "stdio":
-            desc = f"{data.get('command', '')} {' '.join(data.get('args', []))}".strip()
-        else:
-            desc = data.get("url", "")
-        enabled = bool(data.get("enabled", True))
-        st = status_map.get(name)
-        if not global_on or st is None:
-            badge, tone = "已关闭", "off"
-        elif st.get("state") == "auth_expired":
-            badge, tone = "授权失效", "danger"
-        elif not enabled:
-            badge, tone = "已关闭", "off"
-        else:
-            badge, tone = _McpListBridge._state_badge(st.get("state", "disabled"))
-
-        auth_item = None
-        if (data.get("auth") or {}).get("type") == "oauth":
-            authorized = row_cls._has_oauth_token(data)
-            auth_item = {
-                "label": "解绑" if authorized else "授权",
-                "action": f"mcp:unbind:{name}" if authorized else f"mcp:authorize:{name}",
-                "danger": authorized,
-            }
-
-        cred_item = None
-        cred = data.get("credential")
-        if isinstance(cred, dict) and cred:
-            bridge = self._mcp_bridge()
-            plugin = bridge._credential_plugin(name) if bridge is not None else ""
-            value = ""
-            if plugin:
-                try:
-                    from app.tools.mcp_tools import get_credential
-
-                    value = get_credential(plugin, name) or ""
-                except Exception:  # noqa: BLE001
-                    value = ""
-            cred_item = {
-                "label": cred.get("label") or "Key",
-                "placeholder": cred.get("placeholder") or "粘贴 Key 后自动保存",
-                "value": value,
-                "get_url": cred.get("getUrl") or "",
-            }
-
-        return {
-            # 前缀须与 _mcp_values / _write_mcp_value 的 ``mcp_on:`` 对齐，
-            # 否则开关点击的写入会被分发器忽略（点了没反应）
-            "key": f"mcp_on:{name}",
-            "name": name,
-            "icon": self._mcp_icon_uri(data),
-            "desc": desc,
-            "badge": badge,
-            "tone": tone,
-            "tokens": "",
-            "checked": enabled,
-            "editable": row_cls._is_user_added(data),
-            "auth": auth_item,
-            "cred": cred_item,
-            "search": f"{name} {desc} {server_type}",
-        }
-
-    _MCP_ICON_CACHE: dict = {}
-
-    @classmethod
-    def _mcp_icon_uri(cls, data: dict) -> str:
-        """插件图标 → PNG data URI（网页 <img> 用），按名称+主题缓存"""
-        from app.widgets.cards.settings.mcp_setting_card import _resolve_mcp_server_icon
-
-        name = data.get("name", "")
-        try:
-            from qfluentwidgets import isDarkTheme
-
-            key = (name, bool(isDarkTheme()))
-        except Exception:  # noqa: BLE001
-            key = (name, False)
-        if key in cls._MCP_ICON_CACHE:
-            return cls._MCP_ICON_CACHE[key]
-        uri = ""
-        try:
-            icon = _resolve_mcp_server_icon(data)
-            if icon is not None:
-                import base64
-
-                from PyQt5.QtCore import QBuffer, QIODevice
-
-                pix = icon.pixmap(26, 26)
-                if not pix.isNull():
-                    buf = QBuffer()
-                    buf.open(QIODevice.WriteOnly)
-                    if pix.save(buf, "PNG"):
-                        uri = "data:image/png;base64," + base64.b64encode(
-                            bytes(buf.data())
-                        ).decode("ascii")
-                    buf.close()
-        except Exception:  # noqa: BLE001 - 图标失败不影响列表
-            uri = ""
-        cls._MCP_ICON_CACHE[key] = uri
-        return uri
-
-    def _mcp_values(self) -> dict:
-        bridge = self._mcp_bridge()
-        values = {"mcp_global": bool(self.cfg.mcp_enabled.value)}
-        if bridge is not None:
-            for s in bridge._get_servers():
-                name = s.get("name", "")
-                if name:
-                    values[f"mcp_on:{name}"] = bool(s.get("enabled", True))
-        return values
-
-    def _write_mcp_value(self, key: str, value: str) -> None:
-        bridge = self._mcp_bridge()
-        if bridge is None:
-            return
-        if key == "mcp_global":
-            bridge._on_global_switch(str(value).lower() == "true")
-            return
-        if key.startswith("mcp_on:"):
-            bridge._on_enabled_changed(key.split(":", 1)[1], str(value).lower() == "true")
-            return
-        if key.startswith("mcp_cred:"):
-            bridge._write_credential(key.split(":", 1)[1], value)
-
-    def _mcp_action_dispatch(self, action: str) -> None:
-        bridge = self._mcp_bridge()
-        if bridge is None:
-            return
-        if action == "mcp:add":
-            self.showAddCard.emit()
-            return
-        if action.startswith("mcp:edit:"):
-            bridge._show_edit_dialog(action.split(":", 2)[2])
-        elif action.startswith("mcp:delete:"):
-            bridge._on_remove_server(action.split(":", 2)[2])
-        elif action.startswith("mcp:authorize:"):
-            bridge._on_authorize_server(action.split(":", 2)[2])
-        elif action.startswith("mcp:cancel:"):
-            bridge._on_cancel_authorize(action.split(":", 2)[2])
-        elif action.startswith("mcp:unbind:"):
-            bridge._on_unbind_server(action.split(":", 2)[2])
-        elif action.startswith("mcp:getkey:"):
-            bridge._open_get_url(action.split(":", 2)[2])
-
-    def _build_hooks_page(self):
-        """Hooks 页：Servo 列表（分组/搜索/开关）+ 原 Qt 编辑卡（添加/编辑沿用）
-
-        列表迁网页后仍保留 hookListCard 兼容层：全局卡控制器与热重载路径
-        按旧接口调用 _hook_manager/_hooks_config_file/_refresh/_add_hook，
-        编辑仍走 HookEditCard（showAddHookCard/showEditHookCard 信号）。
-        """
-        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
-
-        if self.__dict__.get("hooksWebSection") is not None:
-            return
-        layout = self._page_layouts["hooks"]
-        layout.setContentsMargins(0, 4, 0, 4)
-        layout.setSpacing(0)
-
-        hook_manager = getattr(self.parent(), "backend", None)
-        if hook_manager:
-            hook_manager = hook_manager.hook_manager
-        if hook_manager is None:
-            from app.core.hooks.hook_manager import HookManager
-
-            hook_manager = HookManager()
-        self.hookListCard = _HookListBridge(self, hook_manager)
-        # 信号链补接（#39b）：controller 连主卡信号永存在；bridge 四条信号
-        # 转发到主卡，测试与旧调用点 emit bridge 信号时链路仍通
-        self.hookListCard.showAddHookCard.connect(self.showAddHookCard)
-        self.hookListCard.showEditHookCard.connect(self.showEditHookCard)
-        self.hookListCard.hooksChanged.connect(self.hooksChanged)
-        self.hookListCard.hookToggled.connect(self.hookToggled)
-
-        self.hooksWebSection = SettingsWebPage(
-            self._hooks_schema(),
-            values_provider=self._hooks_values,
-            writers={"*": self._write_hook_value},
-            actions={"*": self._hook_action_dispatch},
-            parent=self,
-        )
-        layout.addWidget(self.hooksWebSection)
-        layout.addStretch(1)
-
-    # ── Hooks 页数据/动作（Servo 列表）───────────────────────
-
-    def _hook_manager_of(self):
-        bridge = self.__dict__.get("hookListCard")
-        return getattr(bridge, "_hook_manager", None)
-
-    def _hooks_schema(self) -> dict:
-        from app.widgets.cards.settings.hook_setting_card import (
-            HOOK_EVENT_DISPLAY_NAMES,
-            HOOK_EVENT_ORDER,
-            hook_effective_command,
-        )
-
-        hm = self._hook_manager_of()
-        grouped = hm.get_all_hooks_grouped() if hm is not None else {"plugin": {}, "skill": {}, "user": {}}
-
-        source_tone = {"plugin": "plugin", "skill": "skill", "user": "user"}
-        type_label = {"command": "CMD", "http": "HTTP", "python": "PY", "prompt": "PROMPT"}
-        groups = []
-        data_by_id = {}
-        for event in HOOK_EVENT_ORDER:
-            items = []
-            for source in ("plugin", "skill", "user"):
-                for hook in grouped.get(source, {}).get(event, []) or []:
-                    hook = dict(hook)
-                    hook_id = hook.get("id", "")
-                    if not hook_id:
-                        continue
-                    hook["_event"] = event
-                    hook["_source_type"] = source
-                    data_by_id[hook_id] = hook
-                    command = hook_effective_command(hook)
-                    source_name = hook.get("_display_name") or ("自定义" if source == "user" else source)
-                    if source == "user":
-                        source_name = "自定义"
-                    tags = [
-                        {
-                            "text": source_name[:14] + ("…" if len(source_name) > 14 else ""),
-                            "tone": source_tone.get(source, "off"),
-                            "title": source_name,
-                            "wide": True,
-                        },
-                        {
-                            "text": type_label.get(hook.get("type", "command"), str(hook.get("type", "")).upper()),
-                            "tone": hook.get("type", "command"),
-                        },
-                    ]
-                    matcher = hook.get("matcher", "") or ""
-                    if matcher:
-                        tags.append(
-                            {
-                                "text": matcher[:18] + ("…" if len(matcher) > 18 else ""),
-                                "tone": "matcher",
-                                "title": matcher,
-                            }
-                        )
-                    if hook.get("commandWindows"):
-                        tags.append({"text": "Win", "tone": "win"})
-                    is_system = bool(hook.get("_is_system_plugin"))
-                    actions = [
-                        {"label": "编辑", "action": f"hook:edit:{hook_id}"},
-                        {
-                            "label": "删除",
-                            "action": f"hook:delete:{hook_id}",
-                            "danger": True,
-                            "disabled": is_system,
-                            "hint": "系统级 Hook 不可删除" if is_system else "",
-                        },
-                    ]
-                    items.append(
-                        {
-                            "key": f"hook:{hook_id}",
-                            "label": command,
-                            "checked": bool(hook.get("enabled", True)),
-                            "tags": tags,
-                            "actions": actions,
-                            "search": " ".join(
-                                [
-                                    event,
-                                    HOOK_EVENT_DISPLAY_NAMES.get(event, ""),
-                                    command,
-                                    matcher,
-                                    source_name,
-                                    str(hook.get("type", "")),
-                                ]
-                            ),
-                        }
-                    )
-            if items:
-                groups.append(
-                    {
-                        "key": event,
-                        "label": f"Event: {event}",
-                        "badge": HOOK_EVENT_DISPLAY_NAMES.get(event, ""),
-                        "items": items,
-                    }
-                )
-        self._hook_data_by_id = data_by_id
-
-        total = sum(len(g["items"]) for g in groups)
-        off = sum(1 for g in groups for it in g["items"] if not it["checked"])
-        return {
-            "sections": [
-                {
-                    # 页面标题已是「Hooks」，区块不再重复一层标题
-                    "title": "",
-                    "desc": "按触发事件分组；开关即时生效，添加与编辑沿用原卡片",
-                    "rows": [
-                        {
-                            "type": "hooks",
-                            "key": "hooks_list",
-                            "groups": groups,
-                            "search_placeholder": "搜索事件 / 命令 / matcher / 来源",
-                            "empty": "暂无 Hooks，点「添加」创建",
-                            "add_label": "添加",
-                            "add_action": "hook:add",
-                            "total_text": f"共 {total} 个 · 停用 {off} 个",
-                        }
-                    ],
-                }
-            ]
-        }
-
-    def _hooks_values(self) -> dict:
-        hm = self._hook_manager_of()
-        if hm is None:
-            return {}
-        values = {}
-        grouped = hm.get_all_hooks_grouped()
-        for source in ("plugin", "skill", "user"):
-            for hooks in (grouped.get(source) or {}).values():
-                for hook in hooks or []:
-                    hook_id = hook.get("id", "")
-                    if hook_id:
-                        values[f"hook:{hook_id}"] = bool(hook.get("enabled", True))
-        return values
-
-    def _write_hook_value(self, key: str, value: str) -> None:
-        if not key.startswith("hook:"):
-            return
-        hook_id = key.split(":", 1)[1]
-        enabled = str(value).lower() == "true"
-        hm = self._hook_manager_of()
-        if hm is None:
-            return
-        hm.toggle_hook_by_id(hook_id, enabled)
-        self.hookToggled.emit(hook_id, enabled)
-
-    def _hook_action_dispatch(self, action: str) -> None:
-        if action == "hook:add":
-            self.showAddHookCard.emit()
-            return
-        if action.startswith("hook:edit:"):
-            self._hook_edit(action.split(":", 2)[2])
-            return
-        if action.startswith("hook:delete:"):
-            self._hook_delete(action.split(":", 2)[2])
-
-    def _hook_edit(self, hook_id: str) -> None:
-        hook = (self.__dict__.get("_hook_data_by_id") or {}).get(hook_id)
-        if hook is None:
-            return
-        self.showEditHookCard.emit(hook_id, dict(hook))
-
-    def _hook_delete(self, hook_id: str) -> None:
-        from PyQt5.QtGui import QCursor
-
-        from app.widgets.common_dialogs import ConfirmDialog
-        from app.widgets.simple_hover_tooltip import show_immediate_tooltip
-
-        hm = self._hook_manager_of()
-        if hm is None:
-            return
-        hook = (self.__dict__.get("_hook_data_by_id") or {}).get(hook_id) or {}
-        if hook.get("_is_system_plugin"):
-            show_immediate_tooltip(self, "系统级 Hook 不可删除", QCursor.pos(), duration_ms=1800)
-            return
-
-        from app.widgets.cards.settings.hook_setting_card import (
-            HOOK_EVENT_DISPLAY_NAMES,
-            hook_effective_command,
-        )
-
-        event = hook.get("_event", "")
-        command = hook_effective_command(hook)
-        content = "确定要删除此 Hook 吗？"
-        if event:
-            content += f"\n触发事件: {HOOK_EVENT_DISPLAY_NAMES.get(event, event)}"
-        if command:
-            content += f"\n命令: {command[:60] + ('…' if len(command) > 60 else '')}"
-
-        confirmed = [False]
-        dialog = ConfirmDialog(
-            title="删除 Hook",
-            content=content,
-            confirm_text="删除",
-            cancel_text="取消",
-            parent=self.window(),
-        )
-        dialog.confirmed.connect(lambda: confirmed.__setitem__(0, True))
-        dialog.exec_()
-        if not confirmed[0]:
-            return
-
-        if not hm.delete_hook_by_id(hook_id):
-            show_immediate_tooltip(self, "删除失败", QCursor.pos(), duration_ms=1800)
-            return
-        self._refresh_hooks_page()
-        self.hooksChanged.emit()
-
-    def _refresh_hooks_page(self) -> None:
-        bridge = self.__dict__.get("hookListCard")
-        if bridge is not None:
-            bridge._refresh(reload=True)
-
-    def _hook_add(
-        self,
-        event: str,
-        command: str,
-        matcher: str = "",
-        hook_type: str = "command",
-        enabled: bool = True,
-        commandWindows: str = "",
-        statusMessage: str = "",
-    ) -> None:
-        """添加新 hook（写入 user-custom hooks 文件；编辑卡保存路径复用）"""
-        import json
-        from uuid import uuid4
-
-        hook_id = uuid4().hex
-        hook_entry = {
-            "id": hook_id,
-            "type": hook_type,
-            "command": command,
-            "matcher": matcher or "",
-            "enabled": enabled,
-        }
-        if commandWindows:
-            hook_entry["commandWindows"] = commandWindows
-        if statusMessage:
-            hook_entry["statusMessage"] = statusMessage
-        if hook_type == "python":
-            hook_entry["function"] = command
-        elif hook_type == "http":
-            hook_entry["url"] = command
-        elif hook_type == "prompt":
-            hook_entry["prompt"] = command
-
-        bridge = self.__dict__.get("hookListCard")
-        config_file = getattr(bridge, "_hooks_config_file", None)
-        if config_file is None:
-            return
-        config_file.parent.mkdir(parents=True, exist_ok=True)
-        if config_file.exists():
-            try:
-                with open(config_file, "r", encoding="utf-8") as f:
-                    config = json.load(f)
-            except Exception:  # noqa: BLE001 - 损坏配置按空重建
-                config = {}
-        else:
-            config = {"hooks": {}}
-        raw_hooks = config.get("hooks", config)
-        raw_hooks.setdefault(event, []).append({"matcher": matcher or "", "hooks": [hook_entry]})
-        with open(config_file, "w", encoding="utf-8") as f:
-            json.dump(config, f, indent=2, ensure_ascii=False)
-
-        hm = self._hook_manager_of()
-        if hm is not None:
-            hm.reload_global_hooks(str(config_file))
-        self._refresh_hooks_page()
-        self.hooksChanged.emit()
 
     def _ensure_plugins_page(self):
         """插件设置页容器懒建（幂等）：首次进插件页时才建列表及筛选控件
@@ -3809,240 +4416,6 @@ class LLMSettingsCard(SystemCardFrame):
         self._list_cards.append(card)
         self._wrap_list_card_accordion(card)
 
-    def _build_lsp_page(self):
-        """LSP 语言服务器页：自动诊断开关 + 服务器列表（Servo 渲染）"""
-        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
-
-        if getattr(self, "lspWebSection", None) is not None:
-            return
-        lsp_layout = self._page_layouts["lsp"]
-        lsp_layout.setContentsMargins(0, 4, 0, 4)
-        lsp_layout.setSpacing(0)
-
-        self.lspWebSection = SettingsWebPage(
-            self._lsp_schema(),
-            values_provider=self._lsp_values,
-            writers={"lsp_auto_diag": self._write_lsp_auto_diag},
-            actions=self._lsp_actions(),
-            parent=self,
-        )
-        lsp_layout.addWidget(self.lspWebSection)
-        lsp_layout.addStretch(1)
-
-    @staticmethod
-    def _lsp_manager():
-        try:
-            from app.core.lsp.lsp_manager import get_lsp_manager
-
-            return get_lsp_manager()
-        except Exception as e:  # noqa: BLE001 - LSP 子系统不可用不影响设置页
-            logger.debug(f"[LLMSettingsCard] LSP 管理器不可用: {e}")
-            return None
-
-    def _lsp_gate_key(self, client) -> str:
-        """门禁待确认态的 gate key（口径与 mcp_lsp_safety.server_key 一致）"""
-        try:
-            from app.core.tools.mcp_lsp_safety import (
-                config_hash,
-                is_pending_confirm_by_key,
-                is_session_denied,
-                server_key,
-            )
-
-            cfg = getattr(client, "config", None)
-            if cfg is None:
-                return ""
-            cmd = getattr(cfg, "command", None)
-            args = getattr(cfg, "args", None)
-            chash = config_hash(cmd, ([cmd] if cmd else []) + list(args or []))
-            key = server_key(
-                "lsp",
-                getattr(cfg, "plugin_name", "") or "",
-                getattr(cfg, "name", "") or "",
-                chash,
-            )
-            if is_session_denied(key):
-                return ""
-            return key if is_pending_confirm_by_key(key) else ""
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"[LLMSettingsCard] LSP 门禁查询失败: {e}")
-            return ""
-
-    def _lsp_items(self) -> list:
-        mgr = self._lsp_manager()
-        clients = getattr(mgr, "_clients", None) if mgr is not None else None
-        if not clients:
-            return []
-        items = []
-        for name, client in clients.items():
-            cfg = getattr(client, "config", None)
-            exts = list(getattr(cfg, "extension_to_language", {}) or {})
-            installed = False
-            try:
-                installed = bool(client.is_command_available())
-            except Exception:  # noqa: BLE001
-                installed = False
-            running = bool(getattr(client, "is_running", False))
-            if running:
-                badge, tone = "运行中", "ok"
-            elif not installed:
-                badge, tone = "未安装", "warn"
-            else:
-                badge, tone = "未启动", "off"
-            actions = []
-            hint = "" if installed else str(getattr(cfg, "install_hint", "") or "")
-            if hint:
-                actions.append({"label": "安装", "action": f"lsp_install:{name}"})
-            gate = self._lsp_gate_key(client)
-            if gate and not running:
-                actions.append({"label": "放行", "action": f"lsp_allow:{gate}"})
-            items.append(
-                {
-                    "key": f"lsp:{name}",
-                    "label": name,
-                    "detail": ", ".join(exts),
-                    "badge": badge,
-                    "tone": tone,
-                    "actions": actions,
-                    "switch": False,
-                }
-            )
-        return items
-
-    def _lsp_schema(self) -> dict:
-        items = self._lsp_items()
-        rows = [
-            {
-                "type": "switch",
-                "key": "lsp_auto_diag",
-                "title": "自动诊断",
-                "desc": "打开文件后自动请求语言服务器做诊断",
-            }
-        ]
-        if items:
-            rows.append(
-                {
-                    "type": "list",
-                    "key": "lsp_servers",
-                    "title": "语言服务器",
-                    "items": items,
-                }
-            )
-        else:
-            rows.append(
-                {
-                    "type": "status",
-                    "key": "lsp_empty",
-                    "text": "暂无 LSP 服务器。安装带 LSP 能力的插件后会自动出现在这里。",
-                }
-            )
-        # 页面标题已显示「LSP」，区块标题不再重复
-        return {"sections": [{"title": "", "desc": "语言服务器状态、安装与门禁放行", "rows": rows}]}
-
-    def _lsp_values(self) -> dict:
-        return {"lsp_auto_diag": bool(self.cfg.lsp_auto_diagnose.value)}
-
-    def _write_lsp_auto_diag(self, raw: str) -> None:
-        value = str(raw).lower() == "true"
-        if bool(self.cfg.lsp_auto_diagnose.value) != value:
-            self.cfg.set(self.cfg.lsp_auto_diagnose, value, save=True)
-
-    def _lsp_actions(self) -> dict:
-        return {
-            "lsp_refresh": self._lsp_refresh,
-            "*": self._lsp_action_dispatch,
-        }
-
-    def _lsp_refresh(self) -> None:
-        section = getattr(self, "lspWebSection", None)
-        if section is not None:
-            section.set_schema(self._lsp_schema())
-
-    def _lsp_action_dispatch(self, action: str) -> None:
-        """``lsp_install:名称`` / ``lsp_allow:gate_key`` 这类带参动作"""
-        if action.startswith("lsp_install:"):
-            self._lsp_install(action.split(":", 1)[1])
-        elif action.startswith("lsp_allow:"):
-            self._lsp_allow(action.split(":", 1)[1])
-
-    def _lsp_install(self, name: str) -> None:
-        """安装 LSP 服务器：复用原卡的 pip→uv 替换与确认框"""
-        from qfluentwidgets import Dialog, InfoBar, InfoBarPosition
-
-        from app.widgets.tab_manager_window import TabManagerWindow
-
-        mgr = self._lsp_manager()
-        client = (getattr(mgr, "_clients", {}) or {}).get(name)
-        hint = str(getattr(getattr(client, "config", None), "install_hint", "") or "")
-        bar_parent = TabManagerWindow.get_instance() or self.window()
-        if not hint:
-            InfoBar.warning(
-                title="安装命令不可用",
-                content=f"LSP 服务器「{name}」未提供安装命令。",
-                orient=Qt.Horizontal,
-                isClosable=True,
-                position=InfoBarPosition.TOP,
-                duration=5000,
-                parent=bar_parent,
-            )
-            return
-        import shutil
-
-        cmd = hint
-        if cmd.startswith("pip "):
-            pkg = cmd[4:]
-            if shutil.which("uv"):
-                cmd = f"uv pip {pkg}"
-            elif not shutil.which("pip"):
-                cmd = f'"{sys.executable}" -m pip {pkg}'
-        dialog = Dialog(
-            f"安装 LSP 服务器 — {name}",
-            f"即将在终端中执行以下安装命令：\n\n    {cmd}\n\n安装完成后请回到本页刷新。\n\n是否继续？",
-            self.window(),
-        )
-        dialog.yesButton.setText("确定")
-        dialog.cancelButton.setText("取消")
-        dialog.setContentCopyable(True)
-        if not dialog.exec_():
-            return
-        try:
-            from app.utils.terminal_launcher import launch_in_terminal
-
-            launch_in_terminal(cmd)
-        except Exception as e:  # noqa: BLE001 - 启动终端失败只提示
-            logger.warning(f"[LLMSettingsCard] 启动安装终端失败: {e}")
-            InfoBar.error(
-                title="无法启动终端",
-                content=str(e),
-                position=InfoBarPosition.BOTTOM,
-                duration=4000,
-                parent=bar_parent,
-            )
-
-    def _lsp_allow(self, gate_key: str) -> None:
-        """门禁放行：写白名单并尝试启动该服务器"""
-        try:
-            from app.core.tools.mcp_lsp_safety import confirm_by_key
-
-            confirm_by_key(gate_key, allow=True)
-            logger.info(f"[LLMSettingsCard] LSP 门禁放行: {gate_key}")
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[LLMSettingsCard] LSP 门禁写入失败: {e}")
-            return
-        try:
-            import asyncio
-
-            mgr = self._lsp_manager()
-            loop = getattr(mgr, "_loop", None) if mgr is not None else None
-            if mgr is not None and loop is not None:
-                for client in (getattr(mgr, "_clients", {}) or {}).values():
-                    name = getattr(getattr(client, "config", None), "name", "") or ""
-                    if name and gate_key.endswith(f":{name}"):
-                        asyncio.run_coroutine_threadsafe(client.start(), loop)
-                        break
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"[LLMSettingsCard] 放行后启动失败: {e}")
-        self._lsp_refresh()
 
     # 工具/智能体/上下文 三页同构：只差 components 维度与文案/图标
     _PLUGIN_COMPONENT_SPECS = {
@@ -4088,20 +4461,10 @@ class LLMSettingsCard(SystemCardFrame):
         layout.addStretch(1)
         self._components_sig[tab_id] = self._components_signature(tab_id)
 
-    def _build_tools_page(self):
-        self._build_plugin_components_page("tools")
 
-    def _build_agents_page(self):
-        self._build_plugin_components_page("agents")
 
     def _build_context_page(self):
         self._build_plugin_components_page("context")
-
-    @staticmethod
-    def _plugin_manager():
-        from app.plugins.managers.plugin_manager import PluginManager
-
-        return PluginManager.get_instance()
 
     def _component_plugins(self, components: tuple) -> list:
         """本页负责的插件清单：[(name, is_system, description, [component...])]"""
@@ -4266,136 +4629,6 @@ class LLMSettingsCard(SystemCardFrame):
                     values[f"comp:{name}:{comp}"] = True
         return values
 
-    def _component_items(self, plugin: str, component: str) -> list:
-        """某组件下的细项（含被停用的，从禁用集补回）"""
-        from app.plugins.component_items import ComponentItem, list_component_items
-
-        try:
-            items = list(list_component_items(plugin, component))
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[LLMSettingsCard] 枚举细项失败 {plugin}:{component}: {e}")
-            return []
-        try:
-            disabled = self._plugin_manager().disabled_items(plugin, component)
-        except Exception:  # noqa: BLE001
-            disabled = []
-        if disabled:
-            have = {it.id for it in items}
-            for name in disabled:
-                if name not in have:
-                    items.append(ComponentItem(id=name))
-            items.sort(key=lambda it: it.id)
-        return items
-
-    def _component_item_children(self, plugin: str, component: str) -> list:
-        try:
-            pm = self._plugin_manager()
-        except Exception:  # noqa: BLE001
-            return []
-        children = []
-        for item in self._component_items(plugin, component):
-            key = f"item:{plugin}:{component}:{item.id}"
-            try:
-                enabled = bool(pm.is_item_enabled(plugin, component, item.id))
-            except Exception:  # noqa: BLE001
-                enabled = True
-            children.append(
-                {
-                    "key": key,
-                    "id": item.id,
-                    "label": item.display_label,
-                    "detail": item.description,
-                    "switch": True,
-                    "checked": enabled,
-                }
-            )
-        return children
-
-    def _write_component_value(
-        self, tab_id: str, components: tuple, key: str, raw: str
-    ) -> None:
-        """开关回写：comp:插件:组件 / item:插件:组件:细项"""
-        value = str(raw).lower() == "true"
-        section = self.__dict__.get(f"{tab_id}WebSection")
-        try:
-            pm = self._plugin_manager()
-            if key.startswith("comp:"):
-                _, plugin, component = key.split(":", 2)
-                if bool(pm.is_component_enabled(plugin, component)) == value:
-                    return
-                pm.set_component_enabled(plugin, component, value)
-            elif key.startswith("item:"):
-                _, plugin, component, item_id = key.split(":", 3)
-                if bool(pm.is_item_enabled(plugin, component, item_id)) == value:
-                    return
-                if value and not pm.is_component_enabled(plugin, component):
-                    # 组件整类关着时打开细项 → 连带开启组件，否则「开了没反应」
-                    pm.set_component_enabled(plugin, component, True)
-                    self._push_component_value(f"comp:{plugin}:{component}", True)
-                pm.set_item_enabled(plugin, component, item_id, value)
-            else:
-                return
-        except Exception as e:  # noqa: BLE001 - 写失败必须把开关拉回去
-            logger.warning(f"[LLMSettingsCard] 写入组件开关失败 {key}: {e}")
-            if section is not None:
-                section.push_value(key, not value)
-            return
-        self._defer_plugin_hot_reload(key, value)
-
-    def _push_component_value(self, key: str, value: bool) -> None:
-        section = self._components_section_for(key)
-        if section is not None:
-            section.push_value(key, value)
-
-    def _components_section_for(self, key: str):
-        """按 comp:/item: 键里的组件名找到归属分页的网页区块"""
-        parts = key.split(":")
-        component = parts[2] if len(parts) > 2 else ""
-        tab = "context" if component in ("context_tiers", "budget_resolvers") else component
-        return self.__dict__.get(f"{tab}WebSection")
-
-    def _defer_plugin_hot_reload(self, key: str, value: bool) -> None:
-        """热重载挪到下一轮事件循环：同步做会卡住开关动画"""
-        from PyQt5.QtCore import QTimer
-
-        QTimer.singleShot(0, lambda: self._run_plugin_hot_reload(key, value))
-
-    def _run_plugin_hot_reload(self, key: str, value: bool) -> None:
-        self._suppress_plugin_changed = True
-        try:
-            from app.core.services.plugin_host_service import PluginHostService
-
-            service = PluginHostService.get_instance()
-            if key.startswith("comp:"):
-                _, plugin, component = key.split(":", 2)
-                service.on_plugin_component_toggled(plugin, component, value)
-                # 开启方向热重载后工具注册才回来：重新枚举该组件细项
-                if value:
-                    self._push_component_items(plugin, component)
-            elif key.startswith("item:"):
-                _, plugin, component, item_id = key.split(":", 3)
-                service.on_plugin_item_toggled(plugin, component, item_id, value)
-                self._push_component_items(plugin, component)
-        except Exception as e:  # noqa: BLE001 - 热重载失败只记日志
-            logger.warning(f"[LLMSettingsCard] 插件热重载失败 {key}: {e}")
-        finally:
-            self._suppress_plugin_changed = False
-
-    def _push_component_items(self, plugin: str, component: str) -> None:
-        """热重载后就地刷新该组件的细项（不整页重建，避免开关后页面闪一帧）"""
-        section = self._components_section_for(f"comp:{plugin}:{component}")
-        if section is None:
-            return
-        try:
-            pm = self._plugin_manager()
-            if not pm.is_component_enabled(plugin, component):
-                return  # 关闭后工具已注销，枚举必为空，保留原列表
-        except Exception:  # noqa: BLE001
-            return
-        section.set_children(
-            f"comp:{plugin}:{component}", self._component_item_children(plugin, component)
-        )
-
     def _components_action(self, tab_id: str, components: tuple, action: str) -> None:
         """``tree:comp:插件:组件`` → 懒加载该组件的细项"""
         if not action.startswith("tree:"):
@@ -4499,373 +4732,7 @@ class LLMSettingsCard(SystemCardFrame):
             return
         self._hot_reload_timer.start()
 
-    # ── 技能页（Servo 渲染）─────────────────────────────────
 
-    def _ensure_skills(self, force: bool = False) -> list:
-        """技能发现缓存：扫盘约 90ms，只在首次/强制刷新时付"""
-        if force or self._skills_cache is None:
-            try:
-                self._skills_cache = discover_skills()
-            except Exception as e:  # noqa: BLE001 - 扫盘失败按空列表兜底
-                logger.warning(f"[LLMSettingsCard] 技能发现失败: {e}")
-                self._skills_cache = []
-        return self._skills_cache
-
-    def _build_skills_page(self):
-        """技能启用页：按来源分组的技能开关列表（Servo 渲染）"""
-        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
-
-        if self.__dict__.get("skillsWebSection") is not None:
-            return
-        layout = self._page_layouts["skills"]
-        layout.setContentsMargins(0, 4, 0, 4)
-        layout.setSpacing(0)
-
-        section = SettingsWebPage(
-            self._skills_schema(),
-            values_provider=self._skills_values,
-            writers={"*": self._write_skill_value},
-            actions={"*": self._skill_action},
-            detail_providers={"skills": self._skill_detail},
-            file_providers={"skills": self._skill_file},
-            parent=self,
-        )
-        self.skillsWebSection = section
-        layout.addWidget(section)
-        layout.addStretch(1)
-        self._skills_sig = self._skills_signature()
-
-    def _skills_schema(self) -> dict:
-        groups = build_skill_groups(self._ensure_skills())
-        enabled = set(self.cfg.llm_enabled_skills.value or [])
-        items = []
-        total = 0
-        on = 0
-        for name, is_system, skills in groups:
-            rows = []
-            for skill in skills:
-                checked = skill["name"] in enabled
-                total += 1
-                on += int(checked)
-                rows.append(
-                    {
-                        "key": f"skill:{skill['name']}",
-                        "label": skill["name"],
-                        "detail": skill.get("description", ""),
-                        "checked": checked,
-                    }
-                )
-            items.append(
-                {
-                    "key": f"group:{name}",
-                    "label": name,
-                    "badge": "系统" if is_system else "用户",
-                    "tone": "off" if is_system else "ok",
-                    "items": rows,
-                }
-            )
-
-        if not items:
-            rows = [
-                {
-                    "type": "status",
-                    "key": "empty",
-                    "text": "暂无技能。安装带技能的插件后会自动出现在这里。",
-                }
-            ]
-        else:
-            rows = [
-                {
-                    "type": "badge",
-                    "key": "skills_summary",
-                    "label": "已启用",
-                    "text": self._skills_summary_text(on, total),
-                    "tone": "ok",
-                },
-                {
-                    "type": "groups",
-                    "key": "skills",
-                    "search_placeholder": "搜索技能名 / 描述 / 来源",
-                    "total_text": f"{total} 个技能 · {len(items)} 个来源",
-                    "empty": "没有匹配的技能",
-                    "groups": items,
-                },
-            ]
-        # 页面标题已显示「技能」，区块标题不再重复
-        return {"sections": [{"title": "", "desc": "选择要注入的技能", "rows": rows}]}
-
-    def _skills_summary_text(self, on: int, total: int) -> str:
-        enabled = list(self.cfg.llm_enabled_skills.value or [])
-        tokens = estimate_enabled_skills_tokens(enabled) if enabled else 0
-        return f"{on}/{total} · ~{tokens:,} tokens"
-
-    def _skills_values(self) -> dict:
-        enabled = set(self.cfg.llm_enabled_skills.value or [])
-        return {f"skill:{s['name']}": s["name"] in enabled for s in self._ensure_skills()}
-
-    def _skill_detail(self, name: str) -> dict:
-        """技能详情：SKILL.md 渲染后的 HTML + 目录内配套文件清单"""
-        from pathlib import Path
-
-        entry = next((s for s in self._ensure_skills() if s["name"] == name), None)
-        if entry is None:
-            return {"error": "技能不存在"}
-        root = Path(entry.get("path") or "")
-        if not root.is_dir():
-            return {"error": "技能目录不存在", "path": str(root)}
-        md_file = root / "SKILL.md"
-        if not md_file.is_file():
-            md_file = root / "skill.md"
-        content = ""
-        if md_file.is_file():
-            try:
-                content = md_file.read_text(encoding="utf-8")
-            except Exception as e:  # noqa: BLE001
-                content = f"读取技能内容失败：{e}"
-        return {
-            "name": name,
-            "description": entry.get("description", ""),
-            "path": str(root),
-            "skill_md": md_file.name if md_file.is_file() else "SKILL.md",
-            "html": self._render_skill_markdown(content, root),
-            "files": self._skill_files(root),
-        }
-
-    def _skill_action(self, action: str) -> None:
-        """技能详情里的外链：交给系统浏览器，不在设置页内导航"""
-        if not action.startswith("skill:open:"):
-            return
-        url = action[len("skill:open:") :]
-        if not url.lower().startswith(("http://", "https://", "mailto:")):
-            return
-        try:
-            import webbrowser
-
-            webbrowser.open(url)
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[LLMSettingsCard] 打开链接失败 {url}: {e}")
-
-    def _skill_file(self, name: str, rel: str) -> dict:
-        """读取技能目录内单个文件（文本预览，256KB 上限，二进制不返回内容）"""
-        from pathlib import Path
-
-        entry = next((s for s in self._ensure_skills() if s["name"] == name), None)
-        if entry is None:
-            return {"error": "技能不存在"}
-        root = Path(entry.get("path") or "").resolve()
-        target = (root / rel).resolve()
-        try:
-            target.relative_to(root)
-        except ValueError:
-            return {"error": "非法路径"}
-        if not target.is_file():
-            return {"error": "文件不存在"}
-        try:
-            size = target.stat().st_size
-        except OSError:
-            size = 0
-        if size > 256 * 1024:
-            return {"size": size, "truncated": True, "text": ""}
-        suffix = target.suffix.lower()
-        if suffix in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp"}:
-            import base64
-
-            mimes = {
-                ".png": "image/png",
-                ".jpg": "image/jpeg",
-                ".jpeg": "image/jpeg",
-                ".gif": "image/gif",
-                ".webp": "image/webp",
-                ".svg": "image/svg+xml",
-                ".bmp": "image/bmp",
-            }
-            data = target.read_bytes()
-            mime = mimes.get(suffix, "application/octet-stream")
-            return {
-                "size": size,
-                "image": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}",
-            }
-        data = target.read_bytes()
-        if b"\x00" in data[:4096]:
-            return {"size": size, "binary": True}
-        text = data.decode("utf-8", errors="replace")
-        result = {"size": size, "text": text}
-        if suffix in {".md", ".markdown"}:
-            result["html"] = LLMSettingsCard._render_skill_markdown(text, root)
-        return result
-
-    @staticmethod
-    def _render_skill_markdown(text: str, root=None) -> str:
-        """SKILL.md → 净化后的 HTML（去掉 frontmatter 与 style/script，内联本地图片）"""
-        import re
-        from html import escape
-
-        body = text or ""
-        if body.startswith("---"):
-            parts = body.split("---", 2)
-            if len(parts) >= 3:
-                body = parts[2].lstrip("\n")
-        try:
-            import markdown
-
-            html = markdown.Markdown(
-                extensions=["fenced_code", "nl2br", "tables"], output_format="html5"
-            ).convert(body)
-        except Exception:  # noqa: BLE001 - 渲染失败退回纯文本
-            return f"<pre>{escape(body)}</pre>"
-        html = re.sub(r"<\s*style\b[^>]*>.*?<\s*/\s*style\s*>", "", html, flags=re.I | re.S)
-        try:
-            from app.widgets.card_render_core import _sanitize_widget_html
-
-            html = _sanitize_widget_html(html) or f"<pre>{escape(body)}</pre>"
-        except Exception:  # noqa: BLE001 - 净化器不可用时只给纯文本
-            return f"<pre>{escape(body)}</pre>"
-        if root is not None:
-            html = LLMSettingsCard._inline_skill_images(html, root)
-        return html
-
-    @staticmethod
-    def _inline_skill_images(html: str, root) -> str:
-        """把技能目录内的相对图片改成 data URI（Servo 文档在临时目录，相对路径取不到）"""
-        import base64
-        import re
-        from pathlib import Path
-        from urllib.parse import unquote
-
-        try:
-            base = Path(root).resolve()
-        except Exception:  # noqa: BLE001
-            return html
-        mimes = {
-            ".png": "image/png",
-            ".jpg": "image/jpeg",
-            ".jpeg": "image/jpeg",
-            ".gif": "image/gif",
-            ".webp": "image/webp",
-            ".svg": "image/svg+xml",
-            ".bmp": "image/bmp",
-        }
-        pattern = re.compile(r'(<img\b[^>]*\bsrc=["\'])([^"\']+)(["\'])', re.I)
-
-        def repl(match):
-            src = unquote(match.group(2))
-            if src.startswith(("data:", "http://", "https://", "file:", "//")):
-                return match.group(0)
-            try:
-                path = (base / src).resolve()
-                path.relative_to(base)
-                if not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
-                    return match.group(0)
-                mime = mimes.get(path.suffix.lower())
-                if not mime:
-                    return match.group(0)
-                data = base64.b64encode(path.read_bytes()).decode("ascii")
-                return f"{match.group(1)}data:{mime};base64,{data}{match.group(3)}"
-            except Exception:  # noqa: BLE001 - 单张图失败不影响正文
-                return match.group(0)
-
-        return pattern.sub(repl, html)
-
-    @staticmethod
-    def _skill_files(root) -> list:
-        """技能目录内文件清单（相对路径 + 字节数，最多 200 个）"""
-        files = []
-        try:
-            for path in sorted(root.rglob("*")):
-                if not path.is_file():
-                    continue
-                rel = path.relative_to(root)
-                if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
-                    continue
-                try:
-                    size = path.stat().st_size
-                except OSError:
-                    size = 0
-                files.append({"path": rel.as_posix(), "size": size})
-                if len(files) >= 1000:
-                    break
-        except Exception:  # noqa: BLE001 - 目录不可读时返回空清单
-            pass
-        return files
-
-    def _skills_signature(self) -> tuple:
-        enabled = tuple(sorted(self.cfg.llm_enabled_skills.value or []))
-        names = tuple(sorted(s["name"] for s in self._ensure_skills()))
-        return (enabled, names)
-
-    def _refresh_skills_page(self, force: bool = False) -> None:
-        section = self.__dict__.get("skillsWebSection")
-        if section is None:
-            return
-        sig = self._skills_signature()
-        if not force and sig == self._skills_sig:
-            return
-        self._skills_sig = sig
-        section.set_schema(self._skills_schema())
-
-    def _sync_skill_states(self) -> None:
-        """轻量同步：只推开关状态与摘要，不重建列表（多窗口/云同步用）"""
-        section = self.__dict__.get("skillsWebSection")
-        if section is None:
-            return
-        section.push_values(self._skills_values())
-        self._refresh_skills_summary()
-
-    def _refresh_skills_summary(self) -> None:
-        section = self.__dict__.get("skillsWebSection")
-        if section is None:
-            return
-        enabled = set(self.cfg.llm_enabled_skills.value or [])
-        skills = self._ensure_skills()
-        on = sum(1 for s in skills if s["name"] in enabled)
-        section.set_badge("skills_summary", self._skills_summary_text(on, len(skills)), "ok")
-
-    def _write_skill_value(self, key: str, raw: str) -> None:
-        """技能开关回写：skill:<name> → LLM.EnabledSkills 列表"""
-        if not key.startswith("skill:"):
-            return
-        name = key.split(":", 1)[1]
-        enabled = str(raw).lower() == "true"
-        values = list(self.cfg.llm_enabled_skills.value or [])
-        if enabled and name not in values:
-            values.append(name)
-        elif not enabled and name in values:
-            values.remove(name)
-        else:
-            return
-        try:
-            self.cfg.set(self.cfg.llm_enabled_skills, values, save=False)
-        except Exception as e:  # noqa: BLE001 - 写失败把开关拉回去
-            logger.warning(f"[LLMSettingsCard] 写入技能开关失败 {name}: {e}")
-            section = self.__dict__.get("skillsWebSection")
-            if section is not None:
-                section.push_value(key, not enabled)
-            return
-        self._skills_save_timer().start()
-        self._refresh_skills_summary()
-
-    def _skills_save_timer(self):
-        """技能开关落盘防抖：连续切换只全量写一次配置"""
-        timer = self._skills_save_timer_obj
-        if timer is None:
-            timer = QTimer(self)
-            timer.setSingleShot(True)
-            timer.setInterval(500)
-            timer.timeout.connect(self._save_skills_config)
-            self._skills_save_timer_obj = timer
-        return timer
-
-    @staticmethod
-    def _save_skills_config() -> None:
-        try:
-            Settings.get_instance().save()
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[LLMSettingsCard] 保存技能配置失败: {e}")
-
-    def _prefetch_skills(self):
-        """技能发现预热：只在进技能页时跑"""
-        self._ensure_skills()
-        self._refresh_skills_page()
 
     def _refresh_after_hot_reload(self):
         if not self.isVisible():
@@ -4881,11 +4748,8 @@ class LLMSettingsCard(SystemCardFrame):
             # force=True：热重载可能只改了组件内部的细项（工具/智能体增删），
             # 插件清单未变 → 签名相同 → 非 force 的脏检查会跳过，必须强制重建
             # 只重建已访问过的页（未建页首次进页时自己会付）
-            for tab_id in ("tools", "agents", "context"):
-                if tab_id in self._page_ready:
-                    self._refresh_components_page(tab_id, force=True)
-            if "skills" in self._page_ready:
-                self._refresh_skills_page(force=True)
+            if "context" in self._page_ready:
+                self._refresh_components_page("context", force=True)
             logger.info("[LLMSettingsCard] 插件热重载后已刷新设置面板")
             self._plugin_refresh_pending = False
         except Exception as e:
@@ -5071,9 +4935,6 @@ class LLMSettingsCard(SystemCardFrame):
         self._update_nav_styles()
         self._apply_fullwidth_mode(tab_id)
         self._expand_page_cards(tab_id)
-        bridge = self.__dict__.get("mcpListCard")
-        if isinstance(bridge, _McpListBridge):
-            bridge._sync_status_timer()
         self.tabChanged.emit(tab_id)
 
     @staticmethod
@@ -5349,8 +5210,6 @@ class LLMSettingsCard(SystemCardFrame):
             # 内容刷新：懒建卡在该卡存在后才能同步
             if tab_id == "plugins":
                 self.rebuild_plugin_cards(force=True)
-            elif tab_id == "skills":
-                self._prefetch_skills()
             elif tab_id.startswith("tab:"):
                 self._build_plugin_tab_page(tab_id)
             # 建完后统一对齐当前全局外观（字号/主题刷新只覆盖已存在控件）
@@ -5917,87 +5776,19 @@ class LLMSettingsCard(SystemCardFrame):
         # 构建），且无取消机制——用户关掉设置后 singleShot 照建不误。改为
         # 「停留够久才预热当前页 + 相邻页」，其余页首次进页才付（_ensure_page_ready）。
         self._schedule_idle_prefetch()
-        # 打开设置时刷新工具/智能体/上下文列表（插件热重载/启停后保持最新）。
+        # 打开设置时刷新上下文列表（插件热重载/启停后保持最新）。
         # ★ 仅限「已访问过的页」：未访问页的首次构建由 _ensure_page_ready 付。
         force = getattr(self, "_components_dirty", False)
         self._components_dirty = False
-        for tab_id in ("tools", "agents", "context"):
-            if tab_id not in self._page_ready:
-                continue
-            self._refresh_components_page(tab_id, force=force)
-        if "skills" in self._page_ready:
-            skills_force = getattr(self, "_skills_dirty", False)
-            self._skills_dirty = False
-            self._refresh_skills_page(force=skills_force)
-        bridge = self.__dict__.get("mcpListCard")
-        if isinstance(bridge, _McpListBridge):
-            bridge._sync_status_timer()
+        if "context" in self._page_ready:
+            self._refresh_components_page("context", force=force)
         super().showEvent(event)
 
-    def hideEvent(self, event):
-        # 面板关闭：MCP 状态轮询停表（下次打开 showEvent 再启）
-        bridge = self.__dict__.get("mcpListCard")
-        if isinstance(bridge, _McpListBridge):
-            bridge._status_timer.stop()
-        super().hideEvent(event)
 
     # 停留多久才预热相邻页：低于此值说明用户只是扫一眼首屏就关，预热是纯浪费
     _IDLE_PREFETCH_MS = 1500
     # 相邻页之间的错峰间隔：单帧只付一页的钱（冷缓存单页可达 60ms）
     _PREFETCH_STEP_MS = 150
-
-    # 重模块预 import 清单（#41）：两页首进成本的 95%+ 是 Python 首次 import，
-    # 实测冷热差 mcp 137ms / lsp 141ms（mcp_setting_card 单独 146.8ms，其中 mcp
-    # SDK 本体 64.9ms；lsp_manager 单独 141.8ms）。import 阶段实测新增线程 0，
-    # 无 event loop / 子进程副作用，故可安全地挪到空闲线程。
-    _HEAVY_PREWARM_MODULES = (
-        "app.widgets.cards.settings.mcp_setting_card",
-        "app.core.lsp.lsp_manager",
-    )
-    _heavy_prewarm_started: bool = False  # __new__ 桩兜底
-
-    def _prewarm_heavy_modules(self):
-        """空闲时在后台线程预 import mcp / lsp 两页的重模块（幂等，失败静默）
-
-        为什么放线程：单模块 import 141~147ms 且持 GIL，放主线程等于把懒建的
-        收益吐回去（设置卡构造 41ms 会涨到 ~180ms）。线程里做只影响 GIL 争用，
-        且此时用户已停留 1.5s、正在看首屏，交互密度低。
-
-        只 import 不初始化：不建 Qt 对象、不调 get_lsp_manager()、不探测服务器，
-        所以不涉及 Qt 线程亲和性。失败静默（DEBUG）：用户点进该页时按正常路径
-        再 import 一次，行为与未预热的现状完全一致——退化安全。
-        """
-        if self.__dict__.get("_heavy_prewarm_started", False):
-            return
-        try:
-            self._heavy_prewarm_started = True
-        except RuntimeError:
-            return  # __new__ 桩：无 QObject，也就不需要预热
-
-        def _run():
-            import importlib
-
-            # 本线程会 import mcp_setting_card（连带 mcp SDK）：先等串行预热完成，
-            # 否则与插件加载/MCP 连接线程并发首导会死锁（services/mcp_sdk_bootstrap）。
-            try:
-                from app.core.services.mcp_sdk_bootstrap import ensure_warmup
-
-                ensure_warmup()
-            except Exception:
-                pass
-
-            for mod in self._HEAVY_PREWARM_MODULES:
-                try:
-                    importlib.import_module(mod)
-                except Exception as e:  # noqa: BLE001 - 预热失败绝不能影响使用
-                    logger.debug(f"[LLMSettingsCard] 预 import {mod} 失败（退化为按需加载）: {e}")
-
-        try:
-            import threading
-
-            threading.Thread(target=_run, name="settings-prewarm", daemon=True).start()
-        except Exception as e:  # noqa: BLE001 - 起线程失败同样只降级
-            logger.debug(f"[LLMSettingsCard] 预 import 线程启动失败（退化为按需加载）: {e}")
 
     def _schedule_idle_prefetch(self):
         """启动空闲预热定时器（停留 1.5s 且窗口仍可见才触发，见 _prefetch_pages）"""
@@ -6025,11 +5816,6 @@ class LLMSettingsCard(SystemCardFrame):
         """
         if not self.isVisible():
             return
-        # [PERF #41] 重模块空闲预 import：mcp/lsp 两页首进成本 95%+ 是 Python 首次
-        # import（冷热差 137/141ms）。用户在设置页停留超 1.5s 后才走到这里，正是
-        # 把这两笔挪去后台线程的窗口；放本方法而非 _schedule_idle_prefetch，是因为
-        # 已有 isVisible 守卫（不可见时不起线程）。
-        self._prewarm_heavy_modules()
         order = self.__dict__.get("_nav_order") or ()
         cur = self.__dict__.get("_current_tab")
         if cur not in order:

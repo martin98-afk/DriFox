@@ -1033,7 +1033,7 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         if isinstance(input_atts, list) and input_atts:
             normalized["_input_attachments"] = [str(p) for p in input_atts if p]
         raw_input = message.get("_raw_input_text")
-        if isinstance(raw_input, str) and raw_input:
+        if isinstance(raw_input, str) and (raw_input or normalized.get("_input_attachments")):
             normalized["_raw_input_text"] = raw_input
     else:
         normalized["content"] = content_to_text(raw_content)

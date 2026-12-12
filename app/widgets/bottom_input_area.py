@@ -3249,8 +3249,9 @@ class AttachmentChip(QFrame):
         (".csv", ".tsv"): AppIcon.DOCUMENT,
     }
 
-    def __init__(self, filepath: str, parent=None):
+    def __init__(self, filepath: str, parent=None, *, readonly_name: str | None = None):
         super().__init__(parent)
+        self._readonly_name = readonly_name
         self.filepath = filepath
         self._missing = not os.path.exists(filepath)
         self._press_pos = None
@@ -3261,7 +3262,7 @@ class AttachmentChip(QFrame):
         return os.path.splitext(path)[1].lower() in cls._IMAGE_PREVIEW_EXTS
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton and self.supports_image_preview(self.filepath):
+        if event.button() == Qt.LeftButton and self._readonly_name is None and self.supports_image_preview(self.filepath):
             self._press_pos = event.pos()
             event.accept()
             return
@@ -3281,7 +3282,7 @@ class AttachmentChip(QFrame):
 
     def mouseDoubleClickEvent(self, event):
         # 单击已在 mouseReleaseEvent 里打开预览；双击的第二次按下不再重复触发。
-        if event.button() == Qt.LeftButton and self.supports_image_preview(self.filepath):
+        if event.button() == Qt.LeftButton and self._readonly_name is None and self.supports_image_preview(self.filepath):
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
@@ -3320,7 +3321,7 @@ class AttachmentChip(QFrame):
 
         # 图片附件用内容缩略图，其余（含读取失败）回退文件类型图标
         thumb = None
-        if not self._missing and self.supports_image_preview(self.filepath):
+        if not self._missing and self._readonly_name is None and self.supports_image_preview(self.filepath):
             thumb = _chip_image_thumbnail(self.filepath, self._THUMB_SIZE, self._THUMB_RADIUS)
         if thumb is not None:
             self._icon_widget = QLabel(self)
@@ -3337,26 +3338,35 @@ class AttachmentChip(QFrame):
         # 文件名：中间省略（原实现是硬编码截断 22 字符，长名一律 "xxx..."）
         name = os.path.basename(self.filepath.rstrip(os.sep)) or self.filepath
         self._label = QLabel(self)
+        self._label.setTextFormat(Qt.PlainText)
+        if self._readonly_name is not None:
+            name = self._readonly_name
         self._apply_name_color()
         fm = QFontMetrics(self._label.font())
         self._label.setText(fm.elidedText(name, Qt.ElideMiddle, self._MAX_NAME_WIDTH))
         layout.addWidget(self._label)
 
-        # 删除按钮：16x16 命中区，图标 9x9 保持视觉轻盈
-        # （原实现是 10x10 按钮，图标几乎看不见且难点中）
-        self._close_btn = TransparentToolButton(AppIcon.CLOSE, self)
-        self._close_btn.setFixedSize(16, 16)
-        self._close_btn.setIconSize(QSize(9, 9))
-        self._close_btn.clicked.connect(lambda: self.removed.emit(self.filepath))
-        layout.addWidget(self._close_btn)
+        if self._readonly_name is None:
+            # 删除按钮：16x16 命中区，图标 9x9 保持视觉轻盈
+            # （原实现是 10x10 按钮，图标几乎看不见且难点中）
+            self._close_btn = TransparentToolButton(AppIcon.CLOSE, self)
+            self._close_btn.setFixedSize(16, 16)
+            self._close_btn.setIconSize(QSize(9, 9))
+            self._close_btn.clicked.connect(lambda: self.removed.emit(self.filepath))
+            layout.addWidget(self._close_btn)
 
-        # 整体样式：QFrame 的 border-radius 渲染更可靠，:hover 伪态支持更好
+            # 整体样式：QFrame 的 border-radius 渲染更可靠，:hover 伪态支持更好
         self.setFixedHeight(self._CHIP_HEIGHT)
         self.setMaximumWidth(self._MAX_CHIP_WIDTH)
         self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
         self._apply_style()
 
         # tooltip 与 hover 预览：图像附件悬停时在气泡内出大图，读取失败自动回退纯文本
+        if self._readonly_name is not None:
+            self.setToolTip(self.filepath)
+            self.setAccessibleName(self.filepath)
+            self.setFocusPolicy(Qt.TabFocus)
+            return
         self._update_tooltip()
         if self.supports_image_preview(self.filepath):
             self._label.setAttribute(Qt.WA_TransparentForMouseEvents)
@@ -3445,6 +3455,8 @@ class AttachmentChip(QFrame):
 
     def refresh_theme(self):
         """主题切换后刷新配色（由 main_widget 统一调用）"""
+        if self._readonly_name is not None:
+            self._apply_name_color()
         self._apply_style()
 
 

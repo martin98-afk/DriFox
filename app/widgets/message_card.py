@@ -829,6 +829,8 @@ class MessageCard(SimpleCardWidget):
         self._theme = self._build_theme(self.role, self.error)
         self._base_bg = self._theme["bg"]
         self._base_border = self._theme["border"]
+        for chip in getattr(self, "_file_chips", ()):
+            chip.refresh_theme()
         self._apply_card_style()
         if self._footer_bar is not None:
             self._apply_footer_style()
@@ -2322,6 +2324,9 @@ class MessageCard(SimpleCardWidget):
         bubble_lay.addWidget(self._viewer_container)
         self._lazy_rendered = True
 
+        self._attachment_text = None
+        self._file_chips = []
+        self._pending_previews = []
         self._image_strip = None
         self._thumbnail_jobs = set()
 
@@ -2403,6 +2408,53 @@ class MessageCard(SimpleCardWidget):
         footer.addWidget(btns)
         self._user_footer_actions = ()
 
+    def set_input_attachments(self, raw_text, paths, image_paths, content):
+        """只在用户卡片创建时调用；模型、撤销和全文复制仍使用展开后的原文。"""
+        from collections import Counter
+
+        from app.constants import IMAGE_EXTENSIONS
+
+        paths = [str(p) for p in paths if p]
+        names = Counter(os.path.basename(p) for p in paths)
+        self._attachment_names = {}
+        for path in paths:
+            name = os.path.basename(path) or path
+            parent = os.path.basename(os.path.dirname(path))
+            self._attachment_names[path] = f"{parent}/{name}" if names[name] > 1 and parent else name
+
+        def inline_name(match):
+            name = match.group(1)
+            if names[name] <= 0:
+                return ""
+            names[name] -= 1
+            return name
+
+        self._attachment_text = re.sub(r"\[\[([^\]]+)\]\]", inline_name, raw_text).strip()
+        self._user_bubble.setHidden(not self._attachment_text)
+        # 非视觉模型也可预览本地图片，不能因此改变模型收到的图片块。
+        previews = image_paths or [p for p in paths if os.path.splitext(p)[1].lower() in IMAGE_EXTENSIONS]
+        self._pending_previews = list(previews)
+        self.set_image_attachments(previews, fallback_content=content)
+        if self._image_strip is None:
+            self._pending_previews.clear()
+        for path in paths:
+            if path not in self._pending_previews:
+                self._add_file_chip(path)
+        self.set_content(content)
+
+    def _add_file_chip(self, path):
+        from app.widgets.bottom_input_area import AttachmentChip
+        from app.widgets.flow_layout import FlowLayout
+
+        if not self._file_chips:
+            self._file_strip = QWidget(self)
+            FlowLayout(self._file_strip, spacing=6, alignment=Qt.AlignRight, margins=2)
+            main = self.layout()
+            main.insertWidget(main.indexOf(self._footer_wrap), self._file_strip)
+        chip = AttachmentChip(path, self._file_strip, readonly_name=self._attachment_names[path])
+        self._file_strip.layout().addWidget(chip)
+        self._file_chips.append(chip)
+
     def set_image_attachments(self, paths, fallback_content=None):
         """设置图片附件预览（用户气泡下方、底部按钮行上方缩略图条）
 
@@ -2437,16 +2489,24 @@ class MessageCard(SimpleCardWidget):
 
     def _finish_thumbnails(self, job):
         self._thumbnail_jobs.discard(job)
+        if not self._thumbnail_jobs:
+            # 解码失败或路径失效且无历史副本，至少保留文件名。
+            for path in self._pending_previews:
+                if path in self._attachment_names:
+                    self._add_file_chip(path)
+            self._pending_previews.clear()
         if not self._thumbnail_jobs and self._image_strip_lay.count() == 1:
             self._image_strip.hide()
 
     def _append_thumbnail(self, image, source, data_uri, path):
         if self.sender() not in self._thumbnail_jobs:
             return
+        if path in self._pending_previews:
+            self._pending_previews.remove(path)
         thumb = QLabel(self._image_strip)
         thumb.setPixmap(QPixmap.fromImage(image))
         thumb.setFixedHeight(80)
-        thumb.setToolTip(os.path.basename(path))
+        thumb.setToolTip(path if self._attachment_text is not None else os.path.basename(path))
         thumb.setCursor(Qt.PointingHandCursor)
         # [方案 2] 闭包只捕获 (source, data_uri) 源引用，点击时现解码全尺寸图——
         # 原始 pixmap 随本函数返回出作用域释放，不再被闭包长期持有
@@ -4739,6 +4799,10 @@ class MessageCard(SimpleCardWidget):
             owns_pending = isinstance(content, list) and content is self._content_data and content is self._pending_content
             if not owns_pending:
                 self._content_data = ensure_content_blocks(content)
+                from app.widgets.render_helpers import prepare_inline_image
+
+                for block in self._content_data:
+                    prepare_inline_image(block, getattr(self, "_parent", None))
             # [PERF] 內容已整體替換，失效舊工具塊 markdown 緩存
             if self.viewer and hasattr(self.viewer, "_tool_md_cache"):
                 self.viewer._tool_md_cache.clear()
@@ -4782,8 +4846,12 @@ class MessageCard(SimpleCardWidget):
             return
 
         # 修 #2：用户气泡 viewer 懒加载，首次 set_content 时创建（set_text 前确保存在）
-        if self.role == "user" and self.viewer is None:
-            self._ensure_user_viewer()
+        if self.role == "user":
+            if self.viewer is None:
+                self._ensure_user_viewer()
+            if self._attachment_text is not None:
+                self.viewer.attachment_copy_text = rendered
+                rendered = self._attachment_text
         if hasattr(self.viewer, "set_tool_progress_blocks"):
             self.viewer.set_tool_progress_blocks(self._content_data)
         if hasattr(self.viewer, "_markdown_text"):
@@ -5207,6 +5275,9 @@ class MessageCard(SimpleCardWidget):
         # int 索引在"其他工具结果插入 + 思考/正文追加"后偏移，导致工具结果插到
         # 错误位置 → _content_data 顺序错 → finish 完整重渲染时思考/工具错乱。
         # v2：运行框块在这里被换成 tool_result 块（一次 diff 替换，同帧完成）。
+        from app.widgets.render_helpers import prepare_inline_image
+
+        prepare_inline_image(block, getattr(self, "_parent", None))
         uses_blocks = self._uses_tool_progress_blocks()
         running = self._find_tool_progress(tool_call_id) if uses_blocks else None
         if running is not None:

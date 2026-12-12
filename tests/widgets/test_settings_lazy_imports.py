@@ -59,11 +59,17 @@ after_construct = {
 }
 
 # 进 MCP 页：懒构造拉 SDK
-card._ensure_page_ready("mcp")
+from importlib import import_module
+from unittest.mock import patch
+Page = import_module('plugins.capability-manager.ui.page').CapabilityPage
+with patch.object(Page, '_create_view'), patch.object(Page, 'load'), patch('app.core.services.plugin_host_service.PluginHostService.get_instance'):
+    panel = Page()
+    assert panel.mcpListCard is None
+    panel.payload('mcp')
 after_page = {
     "mcp_tools": "app.tools.mcp_tools" in sys.modules,
-    "mcp_list_card_built": card.mcpListCard is not None,
-    "in_list_cards": card.mcpListCard in card._list_cards,
+    "mcp_list_card_built": panel.mcpListCard is not None,
+    "in_list_cards": panel.mcpListCard in card._list_cards,
 }
 
 import json
@@ -133,18 +139,11 @@ def test_entering_mcp_page_pulls_sdk_and_registers():
     assert state["after_page_in_list_cards"] is False, "MCP 页已网页化，不再加入手风琴列表"
 
 
-def test_mcp_registered_in_lazy_page_builders():
-    """守卫：mcp 页必须登记在 _LAZY_PAGE_BUILDERS（懒构造机制接线）"""
-    tree = ast.parse(_SRC.read_text(encoding="utf-8"), filename=str(_SRC))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "_LAZY_PAGE_BUILDERS" for t in node.targets
-        ):
-            src_text = ast.unparse(node)
-            assert "'mcp'" in src_text and "_build_mcp_page" in src_text, "mcp 页懒构造登记缺失"
-            return
-    raise AssertionError("未找到 _LAZY_PAGE_BUILDERS")
+def test_capabilities_are_not_system_settings():
+    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
-
-if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v"]))
+    migrated = {"agents", "skills", "mcp", "tools", "lsp", "hooks"}
+    nav = {name for _, entries in LLMSettingsCard.NAV_GROUPS for name, _, _ in entries}
+    assert not migrated.intersection(nav)
+    assert not migrated.intersection(LLMSettingsCard._LAZY_PAGE_BUILDERS)
+    assert "context" in nav
