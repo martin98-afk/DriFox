@@ -1,4 +1,4 @@
-## [v0.8.0-beta] - 2026-12-10 (重新发布 #5)
+## [v0.8.0-beta] - 2026-12-10 (重新发布 #6)
 
 - 聊天、图表和插件网页使用 Servo 0.8。长消息按正文高度布局，按可视区域绘制，流式输出时随窗口宽度调整。
 - 工作台浏览器对 B 站视频页调用系统视频控件。Windows 使用 WebView2，macOS 使用 WKWebView，Linux 使用 WebKitGTK 4.1，需要 X11 或 XWayland 和系统媒体解码器。
@@ -6,7 +6,7 @@
 - Mermaid 在首次绘图时检测原生 JavaScript API，具备这些能力的引擎跳过 Chromium 83 的兼容脚本。
 - 欢迎页的历史、面板和会话信息图标使用当前主题配色。帧数据从管道进入 Qt 图像时减少一次整帧复制。
 
-自 v0.8.0-beta 首发以来的变更 | 提交数：63 · 文件变更：441 · +27524/-10606 | 贡献者：dingma, martin98-afk, DriFox
+自 v0.8.0-beta 首发以来的变更 | 提交数：121 · 文件变更：709 · +45197/-26554 | 贡献者：dingma, martin98-afk, DriFox, drifox-bot
 
 ### ✨ 新功能 (New Features)
 - **工作台浏览器起始页** (`plugins/browser/ui/start_page.py` · `plugins/browser/ui/browser_window.py`): 新增搜索框、常用站点与最近访问三块。Servo 宿主对非 remote 视图只放行「文档自身 URL」的导航，页内 `<a href>`、`location.assign`、`element.click` 触发的跨页跳转一律被拒，因此所有跳转经 WebChannel 回调 Python 由卡片 `setUrl` 完成；数据用 `runJavaScript` 注入而非重建文档，避免清空用户已输入的搜索词。
@@ -107,6 +107,38 @@
 - **性能台账** (`docs/perf/perf-ledger.md`): 补插件组高度提交与工作台全屏切换两条记录。
 ### 🔧 其他 (Chores & Build) · 重新发布 #5 追加
 - **Servo host 预编译二进制** (`build.py` · `.github/workflows/release.yml` · `native/servo-host/VERSION`): 构建支持拉取预编译二进制，发布工作流同步调整。
+### ✨ 新功能 (New Features) · 重新发布 #6 追加
+- **OneDrive 云同步替换 Gitee** (`app/core/sync/onedrive.py` · `app/core/sync/config_sync.py` · `app/widgets/cards/settings/personal_info_page.py` · `app/widgets/cards/settings/personal_account_row.py`): 下线 Gitee 账号与上传体系（删除 `app/core/auth/gitee.py`、`app/core/net/gitee_uploader.py`、`gitee_card.py`），改用 OneDrive 同步；新增个人信息页与账号行，展示最后同步时间，支持连接/断开与 API Key 加密选项。
+- **工具插件会话生命周期扩展** (`app/plugins/session_events.py` · `app/main_widget.py` · `app/core/workers/chat_worker.py`): 插件在工具 metadata 声明 `session_event` 回调即可订阅会话 start/emit 事件，声明 `session.read` 才被派发，`session.interrupt` 能力可返回 stop 中断；窗口、线程与派发权保留在宿主。
+- **能力管理器页** (`plugins/capability-manager/`): 新增能力管理页，按 tabs 分组、支持搜索、token 估算、详情视图可调宽度与关闭。
+- **独立 worktree 模式** (`plugins/worktree-manager/hooks/independent_worktree.py` · `plugins/worktree-manager/ui/independent_worktree_chip.py`): 会话级隔离，hook 在每条用户消息前按会话标记注入「先建树」/「完成后合并并切回」提示，阶段状态自愈推进；switch 请求带 window_id。
+- **标题栏会话下拉菜单** (`app/widgets/modules/title_bar_module.py` · `app/widgets/ui_helpers.py`): 会话标题改下拉菜单，项目标识改文件夹图标 + 项目名；项目 chip 复用 composer tray 句柄渲染，双击标题最大化修复。
+- **静默更新下载** (`app/update_checker.py` · `app/widgets/tab_panel.py`): 自动检查发现新版本后后台静默下载，不弹提示；完成后侧栏底部出现「可更新」胶囊（icon + 版本号），点击即安装。手动更新与静默链互不干扰。
+- **IME 事件追踪** (`app/widgets/bottom_input_area.py`): 新增输入法事件追踪，用于排查输入中断。
+- **滚动条动态属性防护** (`app/utils/scrollbar_guard.py` · `main.py`): 处理动态属性变化事件，避免崩溃。
+- **流式期间 iframe 保护** (`app/widgets/card_viewers.py` · `app/widgets/card_render_core.py` · `app/widgets/render/group_dom.py`): 实时更新期间不再销毁 iframe，补探针测试。
+- **聊天占位符与高度估算** (`app/main_widget.py`): 流式回复期间保留用户问题占位符；批量消息高度估算改进并补边界用例。
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #6 追加
+- **撑满切页签与退出后的对话区宽度** (`app/widgets/tab_manager_window.py`): 退出撑满前先抑制卡片 resize 预览，`_restore_splitter_after_fullscreen` 重建三窗格后由 `_finish_wb_fullscreen_restore` 收尾恢复，避免正文被换成占位框；补 `test_workbench_fullscreen` 断言。
+- **插件市场精选分组整页空白** (`plugins/plugin-marketplace/ui/cards.py`): 精选分组同步建首帧。
+- **subagent 会话卡左侧导览点击不跳转** (`plugins/system-subagent/ui/session_card.py`): 修正导览点击命中。
+- **标题胶囊 hover 背景** (`app/widgets/ui_helpers.py`): 补 hover 背景绘制与测试采样。
+- **主容器 padding 适配自定义滚动条** (`plugins/capability-manager/ui/view.css`)。
+### ♻️ 代码重构 (Refactoring) · 重新发布 #6 追加
+- **移除 upload_file 工具** (`plugins/system-interact/tools/interaction_tools.py`): 删除 AI 工具 upload_file。
+- **侧栏集成** (`app/widgets/` · `plugins/agent_trace/` · `plugins/assistant_hub/`): SessionBar 与侧栏布局调整，插件 metadata 更新。
+- **插件工具 schema** (`app/plugins/loaders/plugin_tool_loader.py` · `app/core/lsp/lsp_client.py` · `plugins/*/tools/*.py`): 工具 schema 与测试重构。
+- **实时文本渲染** (`app/widgets/card_render_core.py` · `app/widgets/card_viewers.py` · `app/widgets/render/group_dom.py`): live text 渲染路径重构与性能优化。
+### ⚡ 性能优化 (Performance) · 重新发布 #6 追加
+- **插件市场打开** (`plugins/plugin-marketplace/`): 预热离屏渲染、递归 polish、分组标题、来源 chip 与覆盖行高亮分支，超大图标后台渲染；打开市场首帧阻塞 150ms→42ms，打开阻塞 279ms→41ms。
+- **Qt 渲染通道** (`app/widgets/` · `benchmarks/bench_scene_fluency.py`): 活动文本块拆段渲染去 O(n²)；超长单卡首帧建块分片，历史加载阻塞 1350ms→79ms；正文标签高度按宽度缓存；分片改时间预算。
+- **基准设施** (`benchmarks/bench_scene_fluency.py`): 块控件与函数级插桩、布局链插桩、重排间隔分布与会话体量开关。
+### 📚 文档 (Documentation) · 重新发布 #6 追加
+- **性能台账** (`docs/perf/perf-ledger.md`): 插件市场卡顿台账（279ms→60.8ms）、Qt 通道流畅性优化报告、Qt 重排归因、布局链分解数据与四条否证实验。
+- **对话页插件化评估** (`docs/plugins/`): 前提核实 + 四阶段路径 + 缺口清单。
+- **可视化技能** (`plugins/system-skills/skills/visualization/`): SVG 渲染指南与动画约束更新。
+### 🔧 其他 (Chores & Build) · 重新发布 #6 追加
+- **插件市场自动重生成** (`marketplace.json`): 从 plugin.json 自动重生成 [skip ci]。
 ## [v0.7.11] - 2026-12-08 (重新发布 #4)
 自 v0.7.10 以来的变更 | 提交数：13 · 文件变更：59 · +3946/-657 | 贡献者：dingma, martin98-afk
 ### ✨ 新功能 (New Features)
