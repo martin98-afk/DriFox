@@ -1747,6 +1747,12 @@ class OpenAIChatWorker(QThread):
         try:
             if signal_name in ("finished_with_content", "error_occurred"):
                 self._finish_turn_snapshot()
+                events = getattr(self, "_session_events", None)
+                if events and not getattr(self, "_is_cancelled", False):
+                    events.emit(
+                        "finish", error=str(args[0]) if args and signal_name == "error_occurred" else None,
+                        empty=not (args and str(args[0] or "").strip()) and not events.had_tools,
+                    )
             # 映射 signal_name 到 WorkerEvent
             event = self._signal_name_to_event(signal_name)
             if event:
@@ -2624,7 +2630,9 @@ class OpenAIChatWorker(QThread):
 
     def run(self):
         from app.core.tools.turn_snapshot import TurnSnapshots
+        from app.plugins.session_events import TurnEvents
 
+        self._session_events = TurnEvents(getattr(self, "session_id", None))
         get_workdir = getattr(getattr(self, "tool_executor", None), "get_workdir", None)
         self._turn_snapshot = TurnSnapshots.start(get_workdir()) if callable(get_workdir) else None
         try:
@@ -2780,7 +2788,16 @@ class OpenAIChatWorker(QThread):
                 # 请求进行期间用户可能插话。当前响应即便返回了工具调用，也不再
                 # 启动新一轮工具执行，而是补齐取消结果后由下一轮请求响应插话。
                 interject_tool_results = None
-                if tool_calls_found and self._has_pending_interject():
+                events = self._session_events
+                events.had_tools |= bool(tool_calls_found)
+                reason = ""
+                if events.state:
+                    reason = events.emit("usage", usage=self._last_usage, stats=self._cache_tracker.get_last_stats())
+                if tool_calls_found and reason:
+                    interject_tool_results = self._skip_tool_calls_for_interject(reason)
+                    self._end_turn_requested = True
+                    tool_args_pending = False
+                elif tool_calls_found and self._has_pending_interject():
                     logger.info("[Interject] 收到用户插话，跳过当前响应请求的工具执行")
                     interject_tool_results = self._skip_tool_calls_for_interject()
                     tool_args_pending = False
@@ -4762,10 +4779,9 @@ class OpenAIChatWorker(QThread):
         results = self._execute_tools_sequential(tool_calls) if serial else self._execute_tools_parallel(tool_calls)
         return denied + results if denied and results is not None else results
 
-    def _skip_tool_calls_for_interject(self) -> List[Dict]:
+    def _skip_tool_calls_for_interject(self, reason="用户插话，已跳过本次工具调用") -> List[Dict]:
         """为插话到达后尚未执行的工具调用生成配对结果，保证 API 轨迹合法。"""
         results = []
-        reason = "用户插话，已跳过本次工具调用"
         for tool_call in (self._current_tool_calls or {}).values():
             tool_call_id = tool_call.get("id")
             function = tool_call.get("function") or {}
@@ -5418,6 +5434,7 @@ class OpenAIChatWorker(QThread):
                 # Hook 参与级别（hook policy 插件）：判定 PreToolUse/PostToolUse 是否触发
                 trigger_hooks=trigger_hooks,
                 hook_context={
+                    "_session_events": getattr(self, "_session_events", None),
                     "current_role": "primary",
                     "is_subagent_call": False,
                     "is_team_member": is_team,

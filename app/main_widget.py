@@ -5034,6 +5034,10 @@ class OpenAIChatToolWindow(ToolWindow):
                 return True
 
             # 回退到内置处理器（用于兼容旧命令或未注册的 function 命令）
+            from app.plugins.session_events import dispatch_command
+
+            if dispatch_command(self, command_name, args):
+                return True
             if command_name == "new":
                 self._create_new_session(close_history=True)
                 return True
@@ -17787,6 +17791,9 @@ class OpenAIChatToolWindow(ToolWindow):
 
         self._display_current_session(history_first_paint=True, prepared_history=prepared_history)
         self._release_inactive_session_messages()
+        from app.plugins.session_events import schedule
+
+        schedule(self)
 
         # 会话数据变更统一通知：加载历史会话后当前会话高亮/最近列表变化
         # （P0-1：卡片懒创建，需判空；notify 内部已判空）
@@ -22427,6 +22434,7 @@ class OpenAIChatToolWindow(ToolWindow):
         inverse: bool = False,
         ephemeral: bool = False,
         attachment_paths=None,
+        session_ticket=None,
     ):
         """发送消息（用户主动发送 / 系统自动发送共用）。
 
@@ -22700,6 +22708,8 @@ class OpenAIChatToolWindow(ToolWindow):
         )
 
         assistant_card._turn_id = turn_id
+        if session_ticket:
+            assistant_card._session_ticket = session_ticket
 
         # 先设置当前卡片（必须在 send_message 之前，否则回调触发时 _current_assistant_card 为 None）
         self._reply_token = object()
@@ -22837,6 +22847,15 @@ class OpenAIChatToolWindow(ToolWindow):
             return
         self._deferred_send_pending = max(0, self._deferred_send_pending - 1)
 
+        if hook_event == "SessionIdle":
+            from app.plugins.session_events import sid_of, valid
+
+            ticket = getattr(assistant_card, "_session_ticket", None)
+            if not ticket or not valid(ticket, sid_of(self)):
+                self._is_streaming = False
+                self._toggle_send_stop(False)
+                self._discard_deferred_cards(assistant_card, user_card)
+                return
         if expect_session_id is not None:
             session = self.session_manager.get_current_session() if self.session_manager else None
             cur_sid = session.session_id if session else None
@@ -24008,6 +24027,9 @@ class OpenAIChatToolWindow(ToolWindow):
         # 插件登记的动作（停流/新建/发消息）：本轮真正结束，主线程按序执行。
         # 放最后：drain 里新建会话会清空待发队列，避免旧会话的消息续发到新会话。
         self._drain_action_queue()
+        from app.plugins.session_events import schedule
+
+        schedule(self)
 
     def _drain_action_queue(self):
         """执行插件登记的动作队列（停流 → 新建 → 发消息）

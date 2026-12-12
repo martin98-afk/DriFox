@@ -505,6 +505,9 @@ class SubAgentExecutor(QThread):
     def run(self):
         import time
 
+        from app.plugins.session_events import TurnEvents
+
+        self._session_events = TurnEvents(getattr(self, "_task_session_id", ""), child=True)
         self._start_time = time.time()
 
         # [T15/M6] 退出期中断检查：atexit 收敛时尽快返回，不拖 wait(500)
@@ -1561,6 +1564,7 @@ class SubAgentExecutor(QThread):
         tool_calls: List[Dict] = []
         by_id: Dict[str, Dict] = {}
         index_to_id: Dict[Any, str] = {}
+        last_usage = None
 
         def _ensure(tc_id: str, name: str = "") -> Dict:
             tc = by_id.get(tc_id)
@@ -1609,6 +1613,11 @@ class SubAgentExecutor(QThread):
             elif etype == "usage":
                 if ev.usage:
                     self._record_usage(ev.usage)
+                    last_usage = ev.usage
+
+        events = getattr(self, "_session_events", None)
+        if events and (reason := events.emit("usage", usage=last_usage, stats=None)):
+            return reason, [], ""
 
         for tc in tool_calls:
             if not tc["function"]["arguments"]:

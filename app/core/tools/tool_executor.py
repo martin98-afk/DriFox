@@ -1146,6 +1146,10 @@ class ToolExecutor:
             "denied_tools": self._denied_tools_for_call(hook_context),
         }
 
+        events = (hook_context or {}).get("_session_events")
+        if events and events.sid == session_id and plugin_name in events.state:
+            ctx["turn_local"] = events.state[plugin_name][1]
+
         if (hook_context or {}).get("is_subagent_call") and reg.name == "send_parent":
             ctx["parent_messenger"] = hook_context.get("parent_messenger")
 
