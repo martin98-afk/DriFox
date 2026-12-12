@@ -51,7 +51,7 @@ def _warm_plugin_ui_do() -> None:
         icon = Path(__file__).resolve().parent.parent / "icon.svg"
         if icon.is_file():
             _scaled_icon_pixmap(icon, 32, 1.0)
-        from .cards import _ExploreCard, _PluginRow
+        from .cards import _ExploreCard, _PluginRow, _filter_chip_qss
 
         meta = {
             "name": "warmup",
@@ -63,8 +63,15 @@ def _warm_plugin_ui_do() -> None:
         }
         warm_card = _ExploreCard(meta, False, font_size=13)
         warm_row = _PluginRow(meta, False, font_size=13)
+        # 来源筛选栏首个 chip（qfluentwidgets 按钮 + 筛选 QSS 首次解析，实测 ~50ms）
+        from qfluentwidgets import TransparentPushButton
+
+        warm_chip = TransparentPushButton("预热", None)
+        warm_chip.setCheckable(True)
+        warm_chip.setStyleSheet(_filter_chip_qss("#888888"))
         warm_card.deleteLater()
         warm_row.deleteLater()
+        warm_chip.deleteLater()
     except Exception:  # noqa: BLE001 — 预热失败不影响打开市场
         logger.debug("[plugin-marketplace] UI 预热失败", exc_info=True)
 
