@@ -50,6 +50,7 @@ b) 跳过设计稿直接实现，但动手前必须用 question 确认三要素�
 | "聊天里显示 HTML""渲染自定义内容""消息卡片样式" | **内容块渲染器** | `templates-renderers.md` |
 | "欢迎卡片加 tab""会话初始卡片" | **欢迎卡片 tab** | `templates-welcome-tab.md` |
 | "欢迎卡片加 echarts/统计趋势 tab" | **欢迎 tab + echarts** | `templates-welcome-tab.md`（§8.5） |
+| "欢迎 tab 数据不刷新""后台采集完不更新" | **欢迎 tab 异步回填** | `templates-welcome-tab.md`（§8.6） |
 | "折叠工具执行过程" "只展开最终答复" | **消息输出分组** | `templates-renderers.md` §四 |
 | "自定义消息卡片正文""接管整块渲染""按文件汇总工具调用" | **输出方式 view_factory** | `templates-renderers.md` §4.5 |
 | "替换消息气泡""自定义消息控件" | **消息元素工厂** | `templates-renderers.md` |
@@ -85,7 +86,7 @@ b) 跳过设计稿直接实现，但动手前必须用 question 确认三要素�
 | 3 图表快起 | assets/charts_refined.py | 柱/折线开箱即用（实测轴留白/自绘 tooltip/空态），可直接复制或 `python charts_refined.py` 看效果 |
 | 3 核心模式 | patterns.md | 上下文/比例高度/异步/热重载/信号链/_vendor/全屏覆盖窗 |
 | 3 渲染器 | templates-renderers.md | 内容渲染器/消息工厂/输出分组 |
-| 3 欢迎 tab | templates-welcome-tab.md | 欢迎 tab/echarts |
+| 3 欢迎 tab | templates-welcome-tab.md | 欢迎 tab/echarts/异步回填（§8.6） |
 | 3 入口动作 | `templates-entries.md` | 输入框按钮/标题栏 tab/标题栏配套列表 |
 | 3 声明式配置 | plugin-config.md | 设置项/config_schema/API Key 存储（服务商/模型选择统一范式见 pitfalls.md §39） |
 | 3 工作台页 | templates-workbench.md | 右侧工作台页 |

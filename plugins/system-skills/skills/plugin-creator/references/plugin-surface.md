@@ -115,7 +115,7 @@ DriFox/
 
 `theme_manager` `alive_window_instances` `UIEventBus` `EV_WELCOME_TAB_REFRESHED` `EV_PROJECT_CHANGED` `EV_THEME_CHANGED` `TabManagerWindow`
 
-`theme_manager` 是单例，常用方法：`is_light_theme()` / `get_current_theme_id()` / `register_refresh_target()` / `unregister_refresh_target()`。订阅主题变化、取 Dialog 父窗口、遍历存活窗口都走这里。
+`theme_manager` 是单例，常用方法：`is_light_theme()` / `get_current_theme_id()` / `register_refresh_target()` / `unregister_refresh_target()`。订阅主题变化、取 Dialog 父窗口、遍历存活窗口都走这里。`UIEventBus.publish` 是**同步直调**（订阅回调在调用线程执行），只能在 GUI 线程调用；worker 线程先经 queued signal 回主线程。
 
 ### 团队与命令
 

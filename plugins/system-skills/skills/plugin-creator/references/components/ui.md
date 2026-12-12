@@ -51,7 +51,7 @@ def register_ui(registry):
 | 独立弹窗 | `register_window(plugin_name, window_id, widget_class, title, icon_path, width, height, min_width, min_height, context_provider, metadata, register_command, group)` | 顶级窗口，可脱离主窗摆放；自动进左侧插件栏（点击开/关，右键「弹出」）；卸载/退出时销毁。`register_command=False` 关掉 `/<window_id>` 命令噪音（popout 合成窗即如此） |
 | 内容块渲染器 | `register_content_renderer(plugin_name, type_name, render_func, priority)` | 消息流中自定义类型内容的 HTML 渲染；render_func(data, context) -> HTML |
 | 消息元素工厂 | `register_message_factory(plugin_name, name, condition_func, factory_func, priority)` | 高级：condition 命中时接管整条消息的构造 |
-| 欢迎 tab | `register_welcome_tab(plugin_name, mode_key, label, render_func, priority)` | 欢迎卡片新增 tab；render_func(ctx) -> 完整 HTML |
+| 欢迎 tab | `register_welcome_tab(plugin_name, mode_key, label, render_func, priority)` | 欢迎卡片新增 tab；render_func(ctx) -> 完整 HTML；耗时采集必须回 GUI 线程单次通知（worker 禁 publish / 禁碰 QWidget，见 `ui-plugin-creator/references/templates-welcome-tab.md` §8.6） |
 | 侧边栏项 | `register_sidebar_item(plugin_name, item_id, label, icon_path, group, default_visible, priority, on_click, card_id)` | 左侧导航自定义入口；on_click(ctx)；`card_id` 声明式绑定浮动卡（框架生成 toggle 回调，开关语义） |
 | 输入框按钮 | `register_input_button(plugin_name, button_id, icon_path, icon_light_path, tooltip, group, priority, on_click, on_right_click)` | 输入区旁自定义按钮 |
 | 右键菜单 | `register_context_menu_action(plugin_name, action_id, target, label, action_func, enabled_func, separator_before, priority)` | 定制上下文菜单；action_func(ctx)->bool |

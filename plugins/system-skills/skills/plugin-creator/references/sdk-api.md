@@ -117,7 +117,7 @@ description: SDK 稳定符号 API 参考——106 个可导入符号的签名与
 | `theme_manager` | — | ThemeManager 常量/单例。主题管理器 - 单例，纯文件驱动 |
 | `TabManagerWindow` | `(parent=None)` | Tab 管理器宿主窗口（单例） |
 | `alive_window_instances` | `() -> "List['OpenAIChatToolWindow']"` | 返回当前存活窗口实例列表（剔除并压实已回收的弱引用）。 |
-| `UIEventBus` | `()` | UI 事件总线（单例） |
+| `UIEventBus` | `()` | UI 事件总线（单例）。**publish 同步直调**：订阅回调在调用线程执行，只能在 GUI 线程 publish；worker 线程经 queued signal 回主线程再发 |
 | `EV_WELCOME_TAB_REFRESHED` | — | str 常量/单例。str(object='') -> str |
 | `EV_PROJECT_CHANGED` | — | str 常量/单例。str(object='') -> str |
 | `EV_THEME_CHANGED` | — | str 常量/单例。str(object='') -> str |

@@ -9,6 +9,8 @@
   （可含 <style> / 列表 / <script>），由主程序 markdown 管线拼进 viewer
 - 禁用插件后 tab 自动消失（unload_plugin 清注册项），无需额外处理
 - 渲染逻辑放独立模块（_render.py）是 welcome_changelog 的分层惯例
+- 耗时采集放 _fetcher.py：worker 线程只做 IO，结果经 GUI 线程 QObject
+  桥接器单次通知回填（线程模型见 references/templates-welcome-tab.md §8.6）
 """
 from loguru import logger
 

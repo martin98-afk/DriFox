@@ -1052,5 +1052,25 @@ class MyPage(QWidget):
 **验证**：页显示后横向取一条像素行 —— 页签条区域最外侧那列是描边色，进入页面内容区后同一列**必须仍是同一描边色**；若变成页面底色即被覆盖。用宿主截图逐列比对颜色，比肉眼可靠。
 
 ---
+## 41. 欢迎 tab 异步回填：worker 直接 publish / QObject 归属错 / 极速回填被覆盖
+
+**症状**：后台采集完成后 tab 不刷新；偶发崩溃或 `QObject: wrapped C/C++ object has been deleted`；首次进入显示「加载中」后永远不更新；或数据到了却闪一下又回到占位。
+
+**原因**（四个独立缺陷，常叠加）：
+1. **worker 线程直接 `UIEventBus.publish`**：publish 是**同步直调**，订阅回调就在 worker 线程执行。`MessageCard._on_refresh` 会碰 QWidget / QWebEngineView，轻则刷新丢失，重则崩溃。
+2. **`_Bridge(QObject)` 归属错**：在 worker 线程构造，或连接用默认 `AutoConnection` 但接收者线程无事件循环 → slot 不在 GUI 线程。必须显式 `Qt.QueuedConnection`，且 bridge 在主线程（render_func 内）首次构造。
+3. **极速回填被旧 body 覆盖**：采集在 `render_func` 返回前完成，当场 publish → 新 body 写进 `_pending_welcome_md`，随后 `set_welcome_content` 外层又用旧 body 覆盖。占位 DOM 还没挂载，事件也可能被 `mode_key != _welcome_mode` 丢弃。
+4. **自激循环双刷**：`render_func` 每次都 `start_fetch`，缓存命中又投递 → `render_func → start_fetch → deliver → render_func`，同一 tab 反复重渲。
+
+**修法**：
+- worker 只做 IO；结果经 `done/failed` 信号交给 **GUI 线程** `_Bridge`（显式 `Qt.QueuedConnection`）。
+- 缓存写与投递都在 GUI 线程；投递用 `QTimer.singleShot(0, ...)` 排到下一轮事件循环，出当前渲染栈。
+- **单次通知**：`_pending` 按 window_id 去重；缓存签名不变不刷新；`start_fetch` 命中缓存只渲染不投递。
+- **优先直投卡片**：判断 `card._welcome_mode == mode_key` 后调 `card.set_welcome_mode(mode_key)`，走卡片自身 `_pending_welcome_md` 队列；`getattr` 守卫，拿不到再回退 `EV_WELCOME_TAB_REFRESHED`（旧宿主兼容）。
+- 验收四条：快采集（0ms）回填、慢采集回填、新建标签页、隐藏后切回。
+
+完整线程模型与可运行代码见 `templates-welcome-tab.md` §8.6、`examples/welcome-tab/ui/_fetcher.py`。
+
+---
 
 > 新坑写回格式：`## N. 标题` + **症状/原因/修法** 三段 + 可运行代码片段。
