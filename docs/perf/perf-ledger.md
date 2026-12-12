@@ -11,6 +11,36 @@
 
 ## 一、实施台账（2026-11-19 性能批）
 
+### 2026-12-12 插件市场打开卡顿：首帧阻塞 279ms → 60.8ms（主仓库实测）
+
+**现象**：点击侧栏打开插件市场（`plugin-marketplace` 浮动卡，full 覆盖层）时主线程一次性阻塞。稳态数据（主仓库 `.drifox` + 用户插件环境，8ms 心跳口径）：
+| 项 | 优化前 | 优化后 |
+|---|---:|---:|
+| 首次打开 max 阻塞 | 279.1ms | **60.8ms** |
+| long task（>50ms） | 2 次 | 1 次 |
+| 同步段 toggle | 28~36ms | 26.5ms |
+| 干净数据环境（工作树） | 49.4ms / 0 次 | **33.9~43.5ms / 0 次** |
+
+**根因（按贡献）**：
+1. **超大位图图标主线程解码 258ms**：用户插件 `ponytail/assets/logo.png` 5422×6201 / 567KB，PNG 解码不支持按目标尺寸抽稀，`QImageReader.setScaledSize` 无效。
+2. **图标渲染重复**：原 SVG 每次 `QSvgWidget.load` 3.6ms/个（26 个 93ms）；位图每次解码+缩放 2.4ms/个。
+3. **一次性建卡**：探索页 18 张 `_ExploreCard` × 2.3ms = 88ms、首批 16 行同步建 43ms；行渲染帧预算原为 60ms（本身就允许一次 60ms 阻塞）。
+4. **首次性 C++/QSS 成本**：qfluentwidgets `StyleSheetManager` 首次 `getStyleSheetFromFile` 53ms（polish 时才读）、`StrongBodyLabel` 首建 51ms、首个 `TransparentPushButton`+筛选 QSS 50ms、`QNetworkAccessManager` 首建 55ms。
+5. **调试日志**：`[DEBUG-mp]` 每次渲染写盘实测 52.9ms。
+
+**改动**（`plugins/plugin-marketplace/ui/`）：
+- `_squircle_avatar.py`：图标渲染统一走 `_render_icon_image`（纯 QImage，可跨线程）+ `_scaled_icon_pixmap` 按 (路径, mtime, 尺寸, dpr) 缓存；SVG 用 QSvgRenderer 一次渲好；>300KB 位图走 `QThreadPool` 后台渲染，先显示缩写头像、完成后 signal 回主线程回填并写缓存。
+- `cards.py`：`_RENDER_FRAME_BUDGET_MS` 60→12、新增 `_EXPLORE_FRAME_BUDGET_MS=12`；探索卡填充改**全局队列**（跨分组共享帧预算，原来按分组各自分帧会在同一帧叠加 3×16ms）。
+- `ui/__init__.py`：`register_ui` 时挂 1.5s 空闲预热 `_warm_plugin_ui_do`——NAM、QtSvg 图标渲染、`_ExploreCard`/`_PluginRow`（含已安装/更新/搜索高亮三种分支）/`_ExploreGridSection`/`TransparentPushButton+筛选 QSS`，并对全部子控件 `ensurePolished()`（StyleSheetManager 首次读 QSS 在 polish 路径）。
+- 删除 `_render_plugins`/ctor/show_card/`_start_load` 的 `[DEBUG-mp]` 计时日志（merge-diff 三条保留）。
+
+**验证**：
+- 首次打开（主仓库）：279.1 → 60.8ms；工作树干净数据：49.4 → 33.9/43.5ms、long 0。
+- 图标视觉：改动前后 48k 图标渲染 PNG 像素差异 1.37%（仅抗锯齿，形状/尺寸/位置一致）；异步回填验证 303 个可见图标 = 162 真实图标 + 141 头像兜底、pending 0。
+- 回归：`tests/perf/test_marketplace_scroll_blit.py`、`tests/core/test_ui_plugin_registry.py`（13 failed 为存量基线，主仓库同数）。
+
+**剩余**：主仓库单次 ~52ms 落在首批行首个 `QProgressBar` 创建（C++ 样式引擎首次，预热构造同一控件未消除，疑为 QSS chunk 首次解析）。下一步可把首批行渲染再延后一拍或把进度条 QSS 改为对象名选择器（走已预热的全局样式）。
+
 ### 2026-12-12 超长单卡历史加载：首帧建块分片，1.35s 阻塞降到 79ms（残留为冷导入）
 
 **现象**（`benchmarks/bench_scene_fluency.py --scenes history --live`，48k 单卡会话）：切到该会话时同步 `_reconcile` 一次建 377 块，long task 2 次 / 累计阻塞 **1350.6ms** / 单次 max 1242.6ms。
