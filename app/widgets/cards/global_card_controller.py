@@ -328,14 +328,12 @@ class GlobalCardController:
 
     def open_personal_settings(self):
         self.open_settings("personal")
-        self._settings_popup.personalInfoPage.action.setFocus()
+        self._settings_popup.personalInfoPage.setFocus()
 
     def open_secret_settings(self):
-        self.open_settings("provider")
-        popup = self._settings_popup
-        card = popup.secretModeCard
-        card.setExpand(True)
-        popup._page_widgets["provider"].ensureWidgetVisible(card.card)
+        self.open_settings("personal")
+        page = self._settings_popup.personalInfoPage
+        page.call_js("openEncryption")
 
     def on_settings_config_changed(self):
         """外观设置变更 → 刷新所有窗口的模型列表 + 批量主题刷新"""

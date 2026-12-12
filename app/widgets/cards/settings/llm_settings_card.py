@@ -2256,8 +2256,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     # 搜索常用设置词无需提前构造各页的卡片。
     _NAV_KEYWORDS = {
-        "personal": "个人 昵称 账户 云同步 账号 Microsoft OneDrive 登录 OAuth",
-        "provider": "模型 API Key 密钥 加密",
+        "personal": "个人 昵称 账户 云同步 账号 Gitee GitHub 登录 OAuth 头像 手动同步 API Key 密钥 加密",
+        "provider": "模型 API Key 供应商",
         "context": "预算 截断 压缩 落盘",
         "plugins": "plugin 配置 权限",
         "appearance": "主题 深色 浅色 字体 字号 音乐 动效",
@@ -2430,6 +2430,11 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
         self.personalInfoPage = PersonalInfoPage(self)
         self._page_layouts["personal"].addWidget(self.personalInfoPage)
+        # 与供应商页相同的原生加密控制器仅驻留本页，表面由同一云同步面板绘制。
+        self.secretModeCard = SecretModeSettingCard(self)
+        self.secretModeCard.setObjectName("personalCloudEncryptionController")
+        self.secretModeCard.hide()
+        self.personalInfoPage.bind_secret_mode_card(self.secretModeCard)
         self._page_layouts["personal"].addStretch(1)
 
         # ════ 服务商页 ════
@@ -2437,11 +2442,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
         provider_layout = self._page_layouts["provider"]
 
-        # API Key 加密方式（系统钥匙串 / 密码加密 / 不加密）
-        self.secretModeCard = SecretModeSettingCard(self)
-        provider_layout.addWidget(self.secretModeCard)
-
-        # 供应商列表：Servo 渲染（加密方式卡仍为 Qt）
+        # 供应商列表：Servo 渲染
         self.llmProviderCard = _ProviderListBridge(self)
         self.providerWebSection = SettingsWebPage(
             self._provider_schema(),
@@ -5469,6 +5470,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         from app.utils.theme_style import refresh_page_theme
 
         self.personalInfoPage.refresh_style()
+        self.secretModeCard.refresh_style()
         for widget in self.__dict__.get("_plugin_tab_pages", {}).values():
             refresh_page_theme(widget)
         # 插件页是自定义行控件（非 SettingCard/SystemCardFrame），不在上面两条

@@ -5,10 +5,11 @@
 自己的行渲染器；base 必须最先加载（el/registerPage/通用控件都在这里）。
 """
 
-from app.widgets.cards.settings.web_pages import base, hooks, mcp, models, plugins, providers
+from app.widgets.cards.settings.web_pages import base, hooks, mcp, models, personal, plugins, providers
 
 # 行类型 → 模块（同模块的多个类型只加载一次）
 PAGES = {
+    "personal": personal,
     "plugins": plugins,
     "groups": plugins,
     "hooks": hooks,

@@ -337,6 +337,12 @@ class Settings(QConfig):
                 info = {}
             # 构造临时表项走 apply_provider_save：
             #   1) 计算新 hash；2) 合并同 apikey 重复条目；3) 写入 config_id 字段
+            # 来自云端、尚未填写本机密钥的同 URL 供应商不能按空密钥合并。
+            if (str(old_key).startswith("pending-") and info.get("config_id") == old_key
+                    and not info.get("API_KEY")):
+                new_saved_providers[old_key] = dict(info)
+                old_to_new[old_key] = old_key
+                continue
             tmp_info = dict(info)
             tmp_info.pop("config_id", None)  # 强制按 hash 重算
             new_key = apply_provider_save(new_saved_providers, tmp_info, info.get("provider_name", old_key))
@@ -1065,7 +1071,8 @@ class Settings(QConfig):
 
     # ========== 个人信息（设备本地） ==========
     personal_nickname = ConfigItem("PersonalInfo", "Nickname", "")
-    personal_cloud_connected = ConfigItem("PersonalInfo", "CloudConnected", False, BoolValidator())
+    personal_cloud_connected = ConfigItem("PersonalInfo", "RepoConnected", False, BoolValidator())
+    personal_cloud_auto = ConfigItem("PersonalInfo", "RepoAuto", True, BoolValidator())
 
     # ========== LSP 配置 ==========
     lsp_auto_diagnose = ConfigItem("LSP", "AutoDiagnose", False, BoolValidator())

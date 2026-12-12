@@ -245,19 +245,17 @@ bundle_data = [
     (f"{vendor_dir}/katex", f"{vendor_dir}/katex"),
 ]
 
-
-# 只打包公开客户端标识，应用密钥和用户凭据不得进入安装包。
-if _oauth_app_id := os.environ.get("DRIFOX_ONEDRIVE_CLIENT_ID", "").strip():
+# 安装包中只能包含 OAuth 公开标识和发布方 HTTPS 地址。
+_oauth_public = {key: os.environ.get("DRIFOX_" + key, "").strip()
+                 for key in ("GITEE_CLIENT_ID", "GITEE_EXCHANGE_URL", "GITHUB_CLIENT_ID")}
+if any(_oauth_public.values()):
+    import json
     import tempfile
-    import uuid
 
-    _app_uuid = uuid.UUID(_oauth_app_id)
-    if not _app_uuid.int:
-        raise ValueError("Microsoft 登录应用标识无效")
-    _oauth_build_dir = tempfile.TemporaryDirectory(prefix="drifox-oauth-")
-    _oauth_id_file = Path(_oauth_build_dir.name) / "onedrive_client_id.txt"
-    _oauth_id_file.write_bytes(str(_app_uuid).encode("ascii"))
-    bundle_data.append((str(_oauth_id_file), "app/core/sync"))
+    _oauth_dir = tempfile.TemporaryDirectory(prefix="drifox-oauth-")
+    _oauth_file = Path(_oauth_dir.name) / "sync_oauth.json"
+    _oauth_file.write_bytes(json.dumps(_oauth_public).encode())
+    bundle_data.append((str(_oauth_file), "app/core/sync"))
 
 
 def _build_servo_host(root: Path, build_env: dict):

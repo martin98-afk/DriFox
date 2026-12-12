@@ -39,6 +39,8 @@ META_ITEM_PATHS = frozenset(
         "LLM.SelectedModel",
         "PersonalInfo.Nickname",
         "PersonalInfo.CloudConnected",
+        "PersonalInfo.RepoConnected",
+        "PersonalInfo.RepoAuto",
     }
 )
 

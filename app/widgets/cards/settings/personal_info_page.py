@@ -1,193 +1,226 @@
-"""个人信息与账户云同步的统一设置入口。"""
+"""个人信息：与其他配置页共用 Servo，账号凭据仅由桌面端持有。"""
+
 import threading
 
 from PyQt5 import sip
-from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtWidgets import QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QVBoxLayout, QWidget
-from qfluentwidgets import LineEdit, PrimaryPushButton, PushButton
+from PyQt5.QtCore import QBuffer, QIODevice, Qt, pyqtSignal
 
+from app.core.sync.config_sync import ConfigSyncService
+from app.core.sync.repository import login_available
 from app.utils.config import Settings
-from app.utils.design_tokens import Colors, font_size_css
+from app.widgets.cards.settings.secret_mode_card import SecretModeSettingCard
+from app.widgets.cards.settings.web_settings_page import SettingsWebPage
 
 
-class PersonalInfoPage(QWidget):
-    _connection_done = pyqtSignal(object, str, bool)
-    _sync_requested = pyqtSignal()
+class PersonalInfoPage(SettingsWebPage):
+    _connection_done = pyqtSignal(object, str)
+    _progress = pyqtSignal(str)
 
     def __init__(self, parent=None):
-        super().__init__(parent)
-        from app.core.sync.config_sync import ConfigSyncService
-        from app.core.sync.onedrive import default_client_id
-
         self.cfg = Settings.get_instance()
         self.service = ConfigSyncService.get_instance()
-        self._default_id = default_client_id()
         self._cancel = None
-        self._preparing = False
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
-        profile = self._section(layout)
-        profile.addWidget(self._label("本机昵称", "heading"))
-        profile.addWidget(self._label("独立于云账户，只用于本机显示。", "hint"))
-        name_row = QHBoxLayout()
-        self.nickname = LineEdit(self)
-        self.nickname.setAccessibleName("本机昵称")
-        self.nickname.setMaxLength(40)
-        self.nickname.setPlaceholderText("DriFox 用户")
-        self.nickname.setText(str(self.cfg.personal_nickname.value or ""))
-        self.nickname.returnPressed.connect(self._save_nickname)
-        name_row.addWidget(self.nickname, 1)
-        save = PushButton("保存昵称", self)
-        save.clicked.connect(self._save_nickname)
-        name_row.addWidget(save)
-        profile.addLayout(name_row)
-        sync = self._section(layout)
-        heading = QHBoxLayout()
-        heading.addWidget(self._label("账户云同步", "heading"), 1)
-        self.status = self._label("", "badge")
-        heading.addWidget(self.status)
-        sync.addLayout(heading)
-        sync.addWidget(self._label("OneDrive 个人账户（Microsoft 个人账号）", "heading"))
-        sync.addWidget(self._label("仅访问 DriFox 专属文件夹。同步数据在本机加密；不连接也能正常使用。", "hint"))
-        self.message = self._label("", "hint")
-        sync.addWidget(self.message)
-        buttons = QHBoxLayout()
-        buttons.addStretch()
-        self.retry = PushButton("立即同步", self)
-        self.retry.clicked.connect(self._sync_requested)
-        buttons.addWidget(self.retry)
-        self.action = PrimaryPushButton(self)
-        self.action.clicked.connect(self._on_action)
-        buttons.addWidget(self.action)
-        sync.addLayout(buttons)
+        self._message = ""
+        self.secret_mode_card = None
+        self._logins = {name: login_available(name) for name in ("Gitee", "GitHub")}
+        self._avatar_key = None
+        self._avatar_url = ""
+        super().__init__(
+            {"sections": [{"rows": [{"type": "personal", "key": "profile"}]}]},
+            values_provider=self._values,
+            writers={"nickname": self._save_nickname, "auto": self._toggle_auto},
+            actions={"gitee": lambda: self._login("Gitee"), "github": lambda: self._login("GitHub"),
+                     "disconnect": self._disconnect, "sync": self._sync, "cancel": self._abort,
+                     "secretMode": self._on_secret_mode, "secretToggle": self._on_secret_toggle,
+                     "secretPassword": self._on_secret_password, "secretForget": self._on_forget_secret_password},
+            parent=parent,
+        )
         self._connection_done.connect(self._finish_connect)
-        self._sync_requested.connect(self.service.request_sync)
+        self._progress.connect(self._notify)
+        self.cfg.secret_mode.valueChanged.connect(self._refresh)
+        self.cfg.secret_kdf_salt.valueChanged.connect(self._refresh)
+        if self.cfg.secrets_locked:
+            from PyQt5.QtCore import QTimer
+            QTimer.singleShot(0, self._unlock_secret_key)
+        if self.cfg.secrets_locked:
+            from PyQt5.QtCore import QTimer
+            QTimer.singleShot(0, self._prompt_unlock)
+        self.cfg.llm_saved_providers.valueChanged.connect(self._refresh)
+        if bool(getattr(self.cfg, "secrets_locked", False)):
+            QTimer.singleShot(0, self._prompt_unlock)
         self.service.stateChanged.connect(self._refresh)
+        self.service.profileChanged.connect(self._refresh)
         self.service.syncDone.connect(self._show_result)
-        self.cfg.personal_cloud_connected.valueChanged.connect(self._refresh)
+        for item in (self.cfg.llm_saved_providers,
+                     self.cfg.personal_cloud_connected, self.cfg.personal_nickname, self.cfg.personal_cloud_auto):
+            item.valueChanged.connect(self._refresh)
+
+    def bind_secret_mode_card(self, card):
+        self.secret_mode_card = card
         self._refresh()
-        self.refresh_style()
 
-    def _section(self, outer):
-        frame = QFrame(self)
-        frame.setObjectName("personalSection")
-        outer.addWidget(frame)
-        layout = QVBoxLayout(frame)
-        layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(8)
-        return layout
+    def _secret_key_status(self):
+        mode = str(self.cfg.secret_mode.value or "keyring")
+        locked = bool(self.cfg.secrets_locked)
+        has_password = bool(self.cfg._secret_password or self.cfg._cipher_backup)
+        local_keys = self._provider_key_count()
+        ciphertexts = len(getattr(self.cfg, "_cipher_backup", {}))
+        status = "受设备保护，不同步密钥" if mode == "keyring" else "尚未启用加密" if mode == "none" else (
+            "密钥已同步，输入同步密码解锁" if locked else "等待首次同步" if self.cfg.personal_cloud_connected.value else "等待云同步")
+        return {"mode": mode, "locked": locked, "hasPassword": has_password,
+                "keyCount": local_keys, "cipherCount": ciphertexts, "status": status}
 
-    def _label(self, text, role):
-        label = QLabel(text, self)
-        label.setProperty("personalRole", role)
-        label.setTextFormat(Qt.PlainText)
-        label.setWordWrap(role == "hint")
-        return label
+    def _unlock_secret_key(self):
+        card = self.secret_mode_card
+        if card is None and self.parentWidget() is not None:
+            card = self.parentWidget().findChild(SecretModeSettingCard, "personalCloudEncryptionCard")
+        if card is not None and self.cfg.secrets_locked:
+            card._ensure_unlocked()
+            self._refresh()
 
-    def _save_nickname(self):
-        self.cfg.set(self.cfg.personal_nickname, self.nickname.text().strip(), save=True)
+    def _on_secret_mode(self, mode):
+        card = self.secret_mode_card
+        if card is not None:
+            card._on_row_selected(mode)
+            self._refresh()
+
+    def _on_secret_toggle(self, enabled):
+        card = self.secret_mode_card
+        if card is not None:
+            card._on_switch_changed(enabled)
+            self._refresh()
+
+    def _on_secret_password(self):
+        card = self.secret_mode_card
+        if card is not None:
+            card._on_set_password()
+            self._refresh()
+
+    def _on_forget_secret_password(self):
+        card = self.secret_mode_card
+        if card is not None:
+            card._on_forget_remembered()
+            self._refresh()
+
+    def _provider_key_count(self):
+        try:
+            return sum(bool(info.get("API_KEY")) for info in self.cfg.llm_saved_providers.value.values()
+                       if isinstance(info, dict))
+        except Exception:
+            return 0
+
+    def _values(self):
+        connected = bool(self.cfg.personal_cloud_connected.value)
+        account = self.service.profile if connected else None
+        pixmap = self.service.avatar if account else None
+        key = pixmap.cacheKey() if pixmap and not pixmap.isNull() else None
+        if key != self._avatar_key:
+            self._avatar_key = key
+            self._avatar_url = ""
+            if key:
+                buf = QBuffer()
+                buf.open(QIODevice.WriteOnly)
+                thumb = pixmap.scaled(192, 192, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+                if thumb.save(buf, "PNG"):
+                    self._avatar_url = "data:image/png;base64," + bytes(buf.data().toBase64()).decode("ascii")
+        from app.core.sync.repository import portable_providers, SyncError
+
+        try:
+            count = len(portable_providers(self.cfg.llm_saved_providers.value))
+        except SyncError:
+            count = "重名，请检查"
+
+        return {"profile": {
+            "logins": self._logins,
+            "secretMode": self.cfg.secret_mode.value,
+            "secretsLocked": bool(self.cfg.secrets_locked),
+            "hasSecretPassword": bool(self.cfg._secret_password or self.cfg._cipher_backup),
+            "secretKeyCount": self._provider_key_count(),
+            "providerCount": count,
+            "encryption": self._secret_key_status(),
+            "nickname": str(self.cfg.personal_nickname.value or ""), "avatar": self._avatar_url,
+            "login": account.login if account else "", "provider": account.provider if account else "",
+            "connected": connected, "auto": bool(self.cfg.personal_cloud_auto.value),
+            "authorizing": self._cancel is not None, "cancelling": bool(self._cancel and self._cancel.is_set()),
+            "status": self.service._state, "message": self._message,
+            "secretMode": self.cfg.secret_mode.value,
+            "secretsLocked": bool(self.cfg.secrets_locked),
+            "hasSecretPassword": bool(self.cfg._secret_password or self.cfg._cipher_backup),
+            "secretKeyCount": self._provider_key_count(),
+        }}
 
     def _refresh(self, _value=None):
-        connected = bool(self.cfg.personal_cloud_connected.value)
-        state = self.service._state
-        self.retry.setVisible(connected)
-        self.retry.setEnabled(connected and state != "syncing")
-        self.action.setEnabled(connected or bool(self._default_id))
-        if self._cancel is not None:
-            self.action.setText("取消连接" if self._preparing else "取消授权")
-            self.status.setText("检查中" if self._preparing else "授权中")
-        elif connected:
-            labels = {"idle": "已连接", "syncing": "同步中", "error": "同步失败", "disabled": "等待同步"}
-            self.status.setText(labels.get(state, "已连接"))
-            self.action.setText("断开连接")
-        elif self._default_id:
-            self.status.setText("未连接")
-            self.action.setText("使用 Microsoft 登录")
-            self.message.setText("将在系统浏览器中登录 Microsoft 个人账户。")
+        self.call_js("updatePersonal", self._values()["profile"])
+
+    def _notify(self, message):
+        self._message = message
+        self._refresh()
+
+    def _show_result(self, ok, message):
+        if self.cfg.personal_cloud_connected.value:
+            self._notify(message)
+
+    def _save_nickname(self, text):
+        self.cfg.set(self.cfg.personal_nickname, text.strip()[:40], save=True)
+        self._notify("本机昵称已保存。")
+
+    def _toggle_auto(self, value):
+        enabled = value == "true"
+        self.cfg.set(self.cfg.personal_cloud_auto, enabled, save=True)
+        self.service.set_auto(enabled)
+        self._refresh()
+
+    def _sync(self):
+        if self.cfg.personal_cloud_connected.value:
+            self.service.request_sync()
         else:
-            self.status.setText("暂不可用")
-            self.action.setText("Microsoft 登录暂未开放")
-            self.message.setText("此版本尚未启用 Microsoft 登录。你可以继续使用本地功能。")
+            names = " 或 ".join(name for name, ready in self._logins.items() if ready)
+            self._notify(f"请先选择 {names} 登录，再点击立即同步。" if names else "当前版本尚未启用浏览器授权。")
 
-    def _show_result(self, _ok, text):
-        if self.cfg.personal_cloud_connected.value:
-            self.message.setText(text)
-
-    def _on_action(self):
-        if self._cancel is not None:
+    def _abort(self):
+        if self._cancel:
             self._cancel.set()
-            self.action.setEnabled(False)
-            self.message.setText("正在取消…")
-            return
+            self._notify("正在取消登录…")
+
+    def _disconnect(self):
         if self.cfg.personal_cloud_connected.value:
-            self.service.disconnect_onedrive()
-            return
-        if not self._default_id:
-            return
-        from app.core.sync.onedrive import authorize_account
+            self.service.disconnect_account()
+            if not self.cfg.personal_cloud_connected.value:
+                self._notify("已断开，本地和远端配置均保留。")
+
+    def _login(self, provider):
+        from app.core.sync.repository import SyncError, authorize
         from app.utils.secret_store import SecretStore
 
-        if not SecretStore().available:
-            self.message.setText("系统凭据库不可用，请先启用系统钥匙串或凭据服务。")
+        if self._cancel or self.cfg.personal_cloud_connected.value:
             return
-        self._cancel = threading.Event()
-        self._run_step(authorize_account, self._default_id)
+        if not self._logins.get(provider):
+            self._notify(f"当前版本尚未启用 {provider} 浏览器授权。")
+            return
+        if not SecretStore().available:
+            self._notify("系统凭据库不可用，未开始授权。")
+            return
+        self._cancel = cancel = threading.Event()
+        self._notify(f"正在准备 {provider} 登录…")
 
-    def _run_step(self, operation, *args, preparing=False):
-        from app.core.sync.onedrive import OneDriveError
-
-        cancel = self._cancel
-        self._preparing = preparing
-        self._refresh()
-        self.message.setText("正在检查 OneDrive 同步目录…" if preparing else "请在浏览器中完成 Microsoft 授权。")
-
-        def worker():
+        def work():
             account, error = None, ""
             try:
-                account = operation(*args, cancel)
-            except OneDriveError as exc:
+                account = authorize(provider, cancel, self._progress.emit)
+            except SyncError as exc:
                 error = str(exc)
             except Exception:
-                error = "无法连接 OneDrive，请检查网络后重试。"
+                error = f"{provider} 授权未完成，请检查网络和仓库权限。"
             if not sip.isdeleted(self):
-                self._connection_done.emit(account, error, preparing)
+                self._connection_done.emit(account, error)
 
-        threading.Thread(target=worker, name="OneDriveConnect", daemon=True).start()
+        threading.Thread(target=work, name="AccountOAuth", daemon=True).start()
 
-    def _finish_connect(self, account, error, preparing):
-        from app.core.sync.onedrive import prepare_sync
-
-        cancelled = self._cancel is None or self._cancel.is_set()
-        if not cancelled and account is not None and not preparing:
-            password, ok = QInputDialog.getText(
-                self, "同步密码", "设置或输入同步密码（至少 12 个字符）。跨设备使用同一密码，请勿输入 Microsoft 账户密码。",
-                QLineEdit.Password,
-            )
-            if not ok:
-                cancelled = True
-            elif len(password) < 12:
-                error = "同步密码至少需要 12 个字符。未启用云同步。"
-            else:
-                self._run_step(prepare_sync, account, password, preparing=True)
-                return
+    def _finish_connect(self, account, error):
+        cancelled = not self._cancel or self._cancel.is_set()
         self._cancel = None
-        self._preparing = False
-        if preparing and account is not None and not cancelled and not error:
-            if not self.service.connect_onedrive(account):
-                error = "无法保存系统凭据或其他窗口正在同步，未启用云同步。"
-        self._refresh()
         if cancelled:
-            self.message.setText("已取消授权。")
-        elif error:
-            self.message.setText(error)
-        elif self.cfg.personal_cloud_connected.value:
-            self.message.setText("已连接 OneDrive，正在准备首次同步。")
-
-    def refresh_style(self):
-        self.setStyleSheet(f"""
-            QFrame#personalSection {{background: {Colors.CARD_BG_SOLID}; border: 1px solid {Colors.BORDER}; border-radius: 12px;}}
-            QLabel[personalRole="heading"] {{color: {Colors.TEXT_PRIMARY}; {font_size_css(15)} font-weight: 600; background: transparent;}}
-            QLabel[personalRole="hint"] {{color: {Colors.TEXT_SECONDARY}; {font_size_css(13)} background: transparent;}}
-            QLabel[personalRole="badge"] {{color: {Colors.TEXT_PRIMARY}; background: {Colors.HOVER_BG}; border-radius: 8px; padding: 3px 8px; {font_size_css(12)}}}
-        """)
+            error = "已取消登录。"
+        elif account and not self.service.connect_account(account):
+            error = "无法保存凭据或其他窗口正在同步。"
+        self._notify(error or "已登录。")

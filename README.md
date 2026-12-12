@@ -82,7 +82,7 @@ DriFox 是一个桌面 AI 智能体工作台。它把「一支 AI 团队」装�
 
 **多平台网关** — 企业微信 / 钉钉 / Telegram / Discord / 飞书 / Slack / WhatsApp 平台框架，QQ 与微信机器人适配器见社区插件仓 [`drifox-plugins2`](https://github.com/martin98-afk/drifox-plugins2)，让 AI 团队在你常用的 IM 上随时响应。
 
-**账户云同步**：在系统配置 → 个人信息中选择 Microsoft 登录。服务使用 OneDrive 个人版专属应用目录；同步前在本机加密。未开放登录的版本仍可使用本地功能。
+**账户云同步**：系统配置 → 个人信息，选择 Gitee 或 GitHub，通过浏览器 OAuth 登录。未启用授权的平台不要求用户填写令牌。可手动同步或每小时自动同步。
 
 ## 与 Claude Code / DeepSeek Harness 的核心差异
 
@@ -294,9 +294,9 @@ python main.py
 引导页的「账户与安全」可以按需配置：
 
 - **API Key 保存方式**可选系统钥匙串、密码加密或明文。使用密码加密后，可在另一台设备上用同一密码解锁同步的密钥。
-- **账户云同步** 可选。点「使用 Microsoft 登录」后在系统浏览器授权。返回应用后设置或输入独立的同步密码，换设备时使用同一密码。请妥善保存，切勿输入 Microsoft 账户密码。
+- **账户云同步**：登录时首次合并，之后每小时检查一次，可关闭定时或点击「立即同步」。仅在有变化时提交本人私有 DriFox_settings 仓库的 drifox/preferences-v1.json（至多 128 KiB）。同步 app.config 中的 HTTPS 供应商配置（名称、地址、模型列表和关闭列表等）及界面、通知偏好，明文保存在私有仓库中；不读取旧版全量 app.config，仅「密码加密」模式同步供应商 API Key 的认证密文；新机选择相同密码后点击「立即同步」。钥匙串及明文模式保留云端已有密文，不上传或恢复密钥。不传 OAuth 凭据、设备路径、本机密钥保护方式、插件和会话。自动同步关闭时请点「立即同步」。首次同步以云端已有偏好为准。
 
-  发行维护者：在 Microsoft Entra 注册支持个人账户的桌面公用客户端，选择「移动和桌面应用程序」，注册 `http://localhost`，授予 Microsoft Graph 委托权限 `Files.ReadWrite.AppFolder`。构建前设置 `DRIFOX_ONEDRIVE_CLIENT_ID` 为该应用的公开标识，`build.py` 会将它随发行包提供；源码运行时读取同一环境变量。无需客户端密钥，终端用户无需注册应用。
+  发布方：GitHub OAuth App 启用设备流，构建时提供 `DRIFOX_GITHUB_CLIENT_ID`（私有仓库需要 repo 权限）。Gitee 回调 `http://localhost:18923/callback`，提供 `DRIFOX_GITEE_CLIENT_ID` 和 `DRIFOX_GITEE_EXCHANGE_URL`（发布方 HTTPS 服务接收授权码或刷新令牌 JSON，向 Gitee 换取令牌，返回 OAuth JSON）。仅源码开发可在本地设置 `DRIFOX_GITEE_CLIENT_SECRET`，禁止打入发行包。终端用户不填写开发者参数。
 - **安全中心**分为「执行限制」「审批规则」「备份与恢复」。审批规则内可以启用执行前检查，并选择人工或 AI 审批。
 - **macOS 系统沙箱**使用系统自带的 Seatbelt。在「执行限制」中可选只读、工作区可写，或工作区可写并禁网。命令沙箱开启期间，删除交由受限进程处理。
 - **Windows 执行限制**可将内置文件工具设为只读、仅工作区可写或当前用户权限（默认），即时应用于新建、编辑和批量编辑。终端命令按当前账户权限运行，可在「审批规则」中启用执行前检查。「执行限制」还可设置受管进程的内存、进程数和 CPU 时间上限。

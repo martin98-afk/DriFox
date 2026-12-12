@@ -2,7 +2,7 @@
 """
 云端配置同步服务 (ConfigSyncService)
 
-OneDrive 个人账户同步：先检查远端，按版本合并配置、用户插件及注册的内容。
+个人账户只同步用户偏好。
 """
 
 import contextlib
@@ -41,7 +41,7 @@ from app.utils.utils import get_app_data_dir
 # ── 常量 ──────────────────────────────────────────────────
 REMOTE_PATH = "drifox/app.config"
 USER_CUSTOM_REMOTE_PATH = "drifox/user-custom.zip"
-SHA_CACHE_FILE = ".onedrive_versions.json"
+SHA_CACHE_FILE = ".preferences_versions.json"
 # 双开互斥锁文件（OS 级文件锁，进程退出自动释放）
 SYNC_OWNER_LOCK_FILE = ".sync_owner.lock"
 # 被其他实例占着时多久重试一次接管（主实例退场后自动接棒）
@@ -338,6 +338,9 @@ class ConfigSyncService(QObject):
     # valueChanged（llm_selected_model 无监听器）而错过更新。
     settingsRestored = pyqtSignal()
     _resumeReady = pyqtSignal(object, int)
+    _preferencesReady = pyqtSignal(int, object, object, str)
+    _avatarReady = pyqtSignal(int, object)
+    profileChanged = pyqtSignal()
     # 上传/初始同步重试调度（后台线程 → 主线程；_do_upload 在后台线程失败时
     # 不能直接 QTimer，经信号桥回主线程定时）
     _uploadRetryTick = pyqtSignal()
@@ -388,7 +391,7 @@ class ConfigSyncService(QObject):
         # 只有远端动了值的条目直接采纳远端——网页带外编辑（改值不 bump t/h、
         # clock 倒退）在纯 LWW 下必败，2026-11-16 网页改主题被启动合并覆盖。
         # 三方合并基准：单文件存内容副本，目录存 {相对路径: 文件 sha256} 清单
-        self._sync_base_dir: Path = get_app_data_dir().resolve() / "cache" / "onedrive_base"
+        self._sync_base_dir: Path = get_app_data_dir().resolve() / "cache" / "preferences_unbound"
         self._device_tag: str = ""  # 冲突副本命名用设备标识（首次生成后持久化）
         # 待归档到远端的冲突文件 [(本地路径, 远端路径)]：冲突时对方版本既留本地
         # conflicts/，也推到远端独立目录，两台机器都能找回，且不混入业务 zip。
@@ -431,6 +434,13 @@ class ConfigSyncService(QObject):
         self._reloadSettings.connect(self._reload_settings_on_main_thread)
         # 跨线程桥：启动恢复取 token（后台线程）→ 主线程 enable
         self._resumeReady.connect(self._finish_resume)
+        self._preferencesReady.connect(self._finish_preferences)
+        self._avatarReady.connect(self._set_avatar)
+        self.avatar = None
+        self._manual_pending = False
+        self._auto_timer = QTimer(self)
+        self._auto_timer.setInterval(3600000)
+        self._auto_timer.timeout.connect(self.request_sync)
 
     # ── 单例 ──────────────────────────────────────────────
 
@@ -443,17 +453,17 @@ class ConfigSyncService(QObject):
     # ── 公开 API ──────────────────────────────────────────
 
     def _credential_name(self):
-        return "onedrive/" + fp.sha256_bytes(str(self._config_path).encode())[:24]
+        return "preferences/" + fp.sha256_bytes(str(self._config_path).encode())[:24]
 
-    def _persist_account(self, account, replacement=None):
+    def _persist_account(self, account):
         from app.utils.secret_store import SecretStore
 
         store = SecretStore()
-        data = json.dumps([account.client_id, account.root, account.password, replacement or account.refresh_token])
+        data = account.dump()
         return store.available and store.set(self._credential_name(), data)
 
-    def connect_onedrive(self, account):
-        if self._state != "disabled" or not self._owner_lock.acquire():
+    def connect_account(self, account):
+        if self._state != "disabled" or self._resume_pending or not self._owner_lock.acquire():
             return False
         try:
             if not self._persist_account(account):
@@ -462,15 +472,17 @@ class ConfigSyncService(QObject):
             cfg = Settings.get_instance()
             cfg.set(cfg.personal_cloud_connected, True, save=True)
             self.enable(account)
+            if cfg.personal_cloud_auto.value:
+                self.request_sync()
             return True
         except Exception:
             self._owner_lock.release()
             return False
 
-    def disconnect_onedrive(self):
+    def disconnect_account(self):
         from app.utils.secret_store import SecretStore
 
-        if self._upload_lock.locked() or self._initial_lock.locked() or self._poll_busy or self._pending_sync_message:
+        if self._state == "syncing" or self._upload_lock.locked() or self._initial_lock.locked() or self._poll_busy or self._pending_sync_message:
             self.syncDone.emit(False, "同步正在进行，请稍后再断开。")
             return
         if not self._owner_lock.acquire():
@@ -493,16 +505,16 @@ class ConfigSyncService(QObject):
         generation = self._generation
 
         def load():
-            from app.core.sync.onedrive import Account
+            from app.core.sync.repository import Account
             from app.utils.secret_store import SecretStore
 
             try:
-                account = Account(*json.loads(SecretStore().get(self._credential_name())))
+                account = Account.load(SecretStore().get(self._credential_name()))
             except Exception:
                 account = None
             self._resumeReady.emit(account, generation)
 
-        threading.Thread(target=load, name="OneDriveResume", daemon=True).start()
+        threading.Thread(target=load, name="PreferencesResume", daemon=True).start()
         return True
 
     def _finish_resume(self, account, generation):
@@ -517,15 +529,134 @@ class ConfigSyncService(QObject):
             return
         self.enable(account)
 
+        if self._manual_pending:
+            self._manual_pending = False
+            self.request_sync()
+
+    @property
+    def profile(self):
+        return self._drive.account if self._drive else None
+
+    def _set_avatar(self, generation, raw):
+        from PyQt5.QtGui import QPixmap
+
+        if generation == self._generation and raw:
+            image = QPixmap()
+            if image.loadFromData(raw):
+                self.avatar = image
+                self.profileChanged.emit()
+
+    def _load_avatar(self, account):
+        from app.core.sync.repository import avatar_bytes
+
+        generation = self._generation
+        path = self._sync_base_dir / "avatar"
+
+        def load():
+            try:
+                if path.is_file() and path.stat().st_size <= 2**20:
+                    self._avatarReady.emit(generation, path.read_bytes())
+                url = account.avatar
+                if not url and generation == self._generation:
+                    if account.provider == "GitHub":
+                        url = f"https://github.com/{account.login}.png"
+                    else:
+                        with httpx.Client(timeout=8) as client:
+                            response = client.get(f"https://gitee.com/api/v5/users/{account.login}")
+                            if response.status_code == 200:
+                                url = response.json().get("avatar_url")
+                data = avatar_bytes(url) if url else None
+                if data and generation == self._generation:
+                    self._avatarReady.emit(generation, data)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    _replace_bytes(path, data)
+            except Exception:
+                logger.debug("[ConfigSync] 头像暂不可用")
+
+        threading.Thread(target=load, daemon=True).start()
+
+    def set_auto(self, enabled):
+        if enabled and self._drive:
+            self._auto_timer.start()
+        else:
+            self._auto_timer.stop()
+
     def request_sync(self):
+        from app.core.sync.repository import SyncError, preferences, transfer
+        from app.core.sync.provider_vault import ProviderVault
+
         if self._state == "disabled":
-            self.resume_if_bound()
+            self._manual_pending = True
+            if not self.resume_if_bound() and not self._resume_pending:
+                self.syncDone.emit(False, "请在已登录的同步窗口中操作。")
             return
-        if self._state == "syncing" or self._upload_lock.locked() or self._poll_busy:
+        if self._state == "syncing" or not self._drive:
             return
-        if self._initial_sync_timer:
-            self._initial_sync_timer.stop()
-        self._start_initial_sync()
+        generation = self._generation
+        drive = self._drive
+        try:
+            local = preferences(Settings.get_instance().toDict())
+            vault = ProviderVault(Settings.get_instance())
+        except SyncError as exc:
+            self.syncDone.emit(False, str(exc))
+            return
+        path = self._sync_base_dir / "base.json"
+        self._set_state("syncing")
+        if self._auto_timer.isActive():
+            self._auto_timer.start()
+
+        def work():
+            result, error = None, ""
+            try:
+                result = transfer(drive, local, path, vault)
+            except SyncError as exc:
+                error = str(exc)
+            except Exception:
+                error = "同步未完成，请检查网络和私有仓库权限。"
+            self._preferencesReady.emit(generation, (local, vault), result, error)
+
+        threading.Thread(target=work, name="PreferencesSync", daemon=True).start()
+
+    def _finish_preferences(self, generation, snapshot, result, error):
+        if generation != self._generation or not self._drive:
+            return
+        local, vault = snapshot
+        if result is not None:
+            from app.core.sync.repository import SyncError, encode, preferences, restore_providers
+            from qfluentwidgets.common.config import ConfigItem
+
+            try:
+                cfg = Settings.get_instance()
+                now = preferences(cfg.toDict())
+                changes = []
+                for cls in Settings.__mro__:
+                    for item in vars(cls).values():
+                        if not isinstance(item, ConfigItem) or item.name not in result.get(item.group, {}):
+                            continue
+                        old = local.get(item.group, {}).get(item.name)
+                        value = result[item.group][item.name]
+                        if item is cfg.llm_saved_providers:
+                            if now.get(item.group, {}).get(item.name) != old:
+                                raise SyncError("同步期间供应商配置已更改，请重新同步。")
+                            records = vault.apply(cfg, restore_providers(item.value, value))
+                            if records != item.value:
+                                changes.append((item, records))
+                        elif value != old and now.get(item.group, {}).get(item.name) == old:
+                            changes.append((item, item.serializer.deserialize(value)))
+                for item, value in changes:
+                    cfg.set(item, value, save=False)
+                if changes:
+                    cfg.save()
+                    self.settingsRestored.emit()
+                self._sync_base_dir.mkdir(parents=True, exist_ok=True)
+                _replace_bytes(self._sync_base_dir / "base.json", encode(result, vault.blob))
+            except SyncError as exc:
+                error = str(exc)
+            except Exception:
+                error = "配置应用失败，未确认同步，请重试。"
+        self._initial_sync_completed = not error
+        self._set_state("error" if error else "idle")
+        self.syncDone.emit(not error, error or time.strftime("用户配置已同步 · %H:%M") + vault.status())
 
     def backup_local(self) -> bool:
         """绑定前：备份本地 app.config → app.config.pre_bind，备份 user-custom → user-custom.pre_bind"""
@@ -606,7 +737,7 @@ class ConfigSyncService(QObject):
         return ok
 
     def enable(self, account):
-        from app.core.sync.onedrive import OneDrive
+        from app.core.sync.repository import Repository
 
         if self._state != "disabled":
             logger.warning("[ConfigSync] 已在运行中，忽略重复 enable")
@@ -625,43 +756,13 @@ class ConfigSyncService(QObject):
         if self._enable_retry_timer is not None:
             self._enable_retry_timer.stop()
 
-        # 残留清理由 _start_watching 内部的 _stop_watching 处理
-        self._drive = OneDrive(self._get_http_client(), account, lambda value: self._persist_account(account, value))
         self._initial_sync_completed = False
-        self._initial_sync_retry_count = 0
-        self._upload_retry_failures = 0
-        self._debounce_timer = QTimer(self)
-        self._debounce_timer.setSingleShot(True)
-        self._debounce_timer.timeout.connect(self._on_debounce_timeout)
-
+        self._drive = Repository(self._get_http_client(), account, self._persist_account)
+        self._sync_base_dir = get_app_data_dir().resolve() / "cache" / "preferences_base" / account.key
         self._set_state("idle")
-        # 同步元数据记账器：采集 ConfigItem 变更，生成 LWW 条目表（含墓碑）。
-        # 正常启动路径下 Settings 已在 get_instance() 里绑好（见
-        # Settings._bind_sync_recorder），此处只补设备标识；单例未绑定
-        # （测试桩 / 早期异常）时才现绑。失败不阻塞同步（退化成 union 合并）。
-        try:
-            from app.core.sync.meta_recorder import bind_settings
-
-            rec = bind_settings(Settings.get_instance(), device=self._device_tag)
-            rec.set_device(self._device_tag)
-            self._meta_recorder = rec
-        except Exception as e:
-            logger.warning(f"[ConfigSync] 同步元数据接线失败: {e}")
-            self._meta_recorder = None
-        # 先设抑制窗口再启动 watch，防止 initial_sync 过程中的文件事件触发防抖上传
-        self._suppress_until = time.time() + 30.0
-        self._start_watching()
-        self._start_polling()
-
-        # 启动延迟：把初始同步的网络流量移到启动空闲窗口之后（启动阶段 tab 创建/
-        # 首次会话会争抢 I/O，实测 8.8s 网络链拖慢启动）。QTimer 在主线程事件循环
-        # 触发；延迟窗口内 disable 会停止计时器，杜绝解绑后仍发起网络同步。
-        # 初始同步仍在 30s 抑制窗口内执行，与立即启动语义一致。
-        self._initial_sync_timer = QTimer(self)
-        self._initial_sync_timer.setSingleShot(True)
-        self._initial_sync_timer.setInterval(INITIAL_SYNC_DELAY_MS)
-        self._initial_sync_timer.timeout.connect(self._start_initial_sync)
-        self._initial_sync_timer.start()
+        self._load_avatar(account)
+        self.profileChanged.emit()
+        self.set_auto(Settings.get_instance().personal_cloud_auto.value)
 
     def disable(self, clear_state: bool = True):
         """停止同步。
@@ -672,6 +773,9 @@ class ConfigSyncService(QObject):
                 保留磁盘上的 SHA 缓存与合并基准，否则下次启动会误判成
                 「新机首次同步」，把本地配置整份交给云端裁决。
         """
+        self._auto_timer.stop()
+        self._manual_pending = False
+        self.avatar = None
         self._stop_watching()
         self._stop_polling()
         self._generation += 1
@@ -679,6 +783,7 @@ class ConfigSyncService(QObject):
         if self._drive:
             self._drive.closed = True
         self._drive = None
+        self.profileChanged.emit()
         self._close_http_client()
         if self._enable_retry_timer is not None:
             self._enable_retry_timer.stop()
@@ -1471,12 +1576,12 @@ class ConfigSyncService(QObject):
                 self._schedule_upload_retry()
             if not self._pending_sync_message:
                 self._set_state("idle")
-                self.syncDone.emit(True, "OneDrive 同步完成。")
+                self.syncDone.emit(True, "用户配置同步完成。")
         except Exception as exc:
-            from app.core.sync.onedrive import OneDriveError
+            from app.core.sync.repository import SyncError
 
             self._set_state("error")
-            self.syncDone.emit(False, str(exc) if isinstance(exc, OneDriveError) else "同步未完成，已保留本机数据，请稍后重试。")
+            self.syncDone.emit(False, str(exc) if isinstance(exc, SyncError) else "同步未完成，已保留本机数据，请稍后重试。")
             self._schedule_initial_sync_retry()
         finally:
             self._initial_lock.release()
@@ -1963,7 +2068,7 @@ class ConfigSyncService(QObject):
         )
         from app.core.sync.meta_recorder import load_state
 
-        tmp = get_app_data_dir() / "cache" / "onedrive_base" / f"_merge_{unit.replace(':', '_')}"
+        tmp = get_app_data_dir() / "cache" / "preferences_base" / f"_merge_{unit.replace(':', '_')}"
         if tmp.exists():
             shutil.rmtree(str(tmp), ignore_errors=True)
         tmp.mkdir(parents=True, exist_ok=True)
