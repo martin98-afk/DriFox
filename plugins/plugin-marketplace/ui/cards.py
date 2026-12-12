@@ -2628,10 +2628,8 @@ class MarketplaceCard(QWidget):
         self._ever_shown: bool = False  # 是否已显示过：首次显示重置到精选，之后保留浏览位置
         self._pending_scroll: int = 0  # 行重建待恢复的滚动位置（0=无）
         self._scroll_guard: int = 0  # 滚动恢复补批链次数上限防死循环
-        _t0 = time.perf_counter()
         self._diagnosticsReady.connect(self._on_diagnostics_ready)
         self._setup_ui()
-        logger.debug(f"[DEBUG-mp] ctor _setup_ui {(time.perf_counter() - _t0) * 1000:.0f}ms")
         # 宽度上限：比对话气泡区（约 1000px）宽一点点（1080）即可，不铺满覆盖层全宽。
         # 容器（CardContainer overlay）已设 AlignHCenter，卡片在此宽度内水平居中。
         # 覆盖层圆角面板由主程序容器绘制且铺满，此处仅约束卡片自身内容宽度。
@@ -2653,7 +2651,6 @@ class MarketplaceCard(QWidget):
         2. 再后台逐市场拉取远程，每到一个市场增量刷新
         """
         self.setVisible(True)
-        _t_show = time.perf_counter()
         self._apply_latest_theme()
         # 首次打开进精选探索页（商店首页语义）；之后保留上次浏览的 tab 与位置
         if not self._ever_shown:
@@ -2666,7 +2663,6 @@ class MarketplaceCard(QWidget):
         # 渲染路径现读 _search_edit.text()，旧词自动套在新数据上。
         self._search_debounce.stop()
         # 延迟 50ms 启动加载，避免阻塞 show 过程（self 子 timer，销毁自动取消）
-        logger.debug(f"[DEBUG-mp] show_card sync {(time.perf_counter() - _t_show) * 1000:.0f}ms")
         if self._load_timer is None:
             from PyQt5.QtCore import QTimer
 
@@ -2692,7 +2688,6 @@ class MarketplaceCard(QWidget):
         """
         if not self._alive():
             return  # 卡片已销毁
-        _t0 = time.perf_counter()
         self._async_refresh()
         if self._initial_render_timer is None:
             from PyQt5.QtCore import QTimer
@@ -2701,7 +2696,6 @@ class MarketplaceCard(QWidget):
             self._initial_render_timer.setSingleShot(True)
             self._initial_render_timer.timeout.connect(self._render_initial_view)
         self._initial_render_timer.start(300)
-        logger.debug(f"[DEBUG-mp] _start_load total {(time.perf_counter() - _t0) * 1000:.0f}ms")
 
     def _render_initial_view(self):
         """首屏渲染（仅首次执行一次）：有市场数据渲染合并结果，否则渲染本地"""
@@ -3574,7 +3568,6 @@ class MarketplaceCard(QWidget):
         """
         query = self._search_edit.text().strip().lower()
         filter_mode = self._current_filter
-        _dbg_t0 = time.perf_counter()
 
         # 缓存 tags（避免重复计算）
         for p in plugins:
@@ -3586,30 +3579,20 @@ class MarketplaceCard(QWidget):
         self._installed_set = set(inst_map)
         self._version_map = inst_map
         self._status_map = get_installer().get_status_map()
-        _dbg_scan_ms = (time.perf_counter() - _dbg_t0) * 1000
 
         # 数据内容变化 → 更新全量数据 + 重建 tag 栏 / 来源栏 / 精选探索页
         data_changed = not self._all_plugins or not self._plugins_same(self._all_plugins, plugins)
         if data_changed:
             self._all_plugins = plugins
-            _t_tag = time.perf_counter()
             self._rebuild_tag_bar()
             self._rebuild_source_bar()
-            _t_src = time.perf_counter()
             self._rebuild_explore()
-            _t_exp = time.perf_counter()
             # 重建 tag/source 栏会重新 setVisible(True)，精选模式下需按模式校正
             self._apply_browse_mode(self._current_filter)
-            logger.debug(
-                f"[DEBUG-mp] rebuild tag+src={(_t_src - _t_tag) * 1000:.0f}ms"
-                f" explore={(_t_exp - _t_src) * 1000:.0f}ms"
-            )
-        _dbg_rebuild_ms = (time.perf_counter() - _dbg_t0) * 1000
 
         # 「已安装」视图：并入市场列表外的本地插件（系统/禁用/手动安装）
         # 任何筛选下都并入，由 _plugin_matches 按 filter_mode 过滤（uninstalled 会剔除已装）
         view_plugins = list(self._all_plugins) + self._build_local_extra_plugins()
-        _dbg_extras_ms = (time.perf_counter() - _dbg_t0) * 1000
 
         # 社区插件（无 downloads 字段）→ 后台实时查询下载量（缓存 + 防抖）
         self._schedule_downloads_fetch(view_plugins)
@@ -3617,11 +3600,6 @@ class MarketplaceCard(QWidget):
         # 计算匹配列表（搜索 + tag + 筛选）并排序
         matched = [p for p in view_plugins if self._plugin_matches(p, query, filter_mode)]
         self._apply_sort(matched)
-        logger.debug(
-            f"[DEBUG-mp] render_plugins scan={_dbg_scan_ms:.0f} rebuild={_dbg_rebuild_ms - _dbg_scan_ms:.0f}"
-            f" extras={_dbg_extras_ms - _dbg_rebuild_ms:.0f} match={((time.perf_counter() - _dbg_t0) * 1000 - _dbg_extras_ms):.0f}"
-            f" rows_cached={len(self._row_map)}"
-        )
 
         # 数据未变化且匹配顺序未变化（排序/数据顺序没变）→ 复用已有行，
         # 不重建不闪烁：仅刷新安装状态、匹配与计数（_reconcile_rows 与渲染同范式）
