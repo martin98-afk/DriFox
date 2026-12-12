@@ -16492,6 +16492,10 @@ class OpenAIChatToolWindow(ToolWindow):
             ph = self._take_batch_placeholder(global_batch_index)
             if ph is not None:
                 insert_index, ph_height = ph
+                if role == "user" and insert_index > 0:
+                    # 切页时流式回复留在布局里。即使提问占位仍有效，也不能把
+                    # 提问恢复到后续批次（含尚未登记的实时卡）之后。
+                    insert_index = min(insert_index, self._layout_index_for_batch(global_batch_index))
                 # K（卡片固定开销）与占位高度配套：缺了它，新卡的首次高度上报只能
                 # 按「viewer 从 40 起步」记账 → 锚定补偿把视口拽走数百 px。
                 ph_overhead = self._pop_batch_overhead(global_batch_index)
