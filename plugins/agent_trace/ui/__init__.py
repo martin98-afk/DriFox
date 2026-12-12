@@ -8,10 +8,9 @@
    - container = ``full``
    - default_visible = False
    - 自动注册 ``/agent_trace`` 命令
-   - metadata.primary_entry = titlebar tab「轨迹」（一处注册、多处分发：
-     框架自动派生常驻 tab + 卡绑定回调，无需手写 on_click 样板；
-     懒创建 / 可见性检查 / 宿主解析由 ``_make_card_tab_callback`` 单点处理，
-     **不能**用 ``card_manager.show_card``：它不创建实例，首次点击会静默失败）
+   - metadata.sidebar_group = "custom"：入口在左侧栏「插件扩展」区，
+     不派生标题栏常驻 tab；点开卡片时由 full 卡显隐事件挂可关闭的
+     临时 tab（宿主事件同步，插件无需注册 tab）
 
 2. **消息卡片页脚信息项** (`register_footer_stat`)：会话平均吞吐量
 
@@ -312,7 +311,7 @@ def register_ui(registry) -> None:
     icon_dark = str(Path(icons_dir) / "icon.svg")
     icon_light = str(Path(icons_dir) / "icon_light.svg")
 
-    # ── full 容器浮动卡（primary_entry 派生标题栏「轨迹」常驻 tab）──
+    # ── full 容器浮动卡（入口在左侧栏「插件扩展」区）──
     registry.register_floating_card(
         plugin_name="agent_trace",
         card_id=CARD_ID,
@@ -323,15 +322,11 @@ def register_ui(registry) -> None:
         metadata={
             "icon_dark": icon_dark,
             "icon_light": icon_light,
-            # 全窗口卡（与已有设置卡同款：可被标题栏 full tab 接管；
-            # 「常驻 tab」由 primary_entry 派生，见 _derive_primary_entry）。
+            # 全窗口卡（与已有设置卡同款：可被标题栏 full tab 接管）。
             "full_card": True,
-            # 不进 Tab 侧边栏插件列表：入口只有标题栏「轨迹」常驻 tab，
-            # 侧边栏再列一份是冗余（tab_panel.py 按此键过滤）。
-            "hide_sidebar": True,
-            # 一处注册、多处分发：声明主入口为标题栏 tab，框架自动注册
-            # tab（card_id 绑定回调：已可见忽略、否则唤出本卡）。
-            "primary_entry": {"kind": "titlebar", "label": "轨迹"},
+            # 入口收进左侧栏「插件扩展（custom）」区：内置插件默认归 system
+            # 常驻区，必须显式声明；打开时不挂常驻 tab，只出可关闭的临时 tab。
+            "sidebar_group": "custom",
         },
     )
 
@@ -345,5 +340,5 @@ def register_ui(registry) -> None:
     )
 
     logger.info(
-        "[agent_trace] UI 组件已注册：floating_card(agent_trace/full+primary_entry=titlebar) + footer_stat(avg_tps)"
+        "[agent_trace] UI 组件已注册：floating_card(agent_trace/full+sidebar_group=custom) + footer_stat(avg_tps)"
     )

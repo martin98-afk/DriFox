@@ -60,7 +60,7 @@
 | 列表实现 | `QListWidget` + `QStyledItemDelegate` 自绘；过滤/搜索走「可见索引映射」（`Qt.UserRole+1` 存 record 索引） |
 | 选中态 | record 索引制：过滤、追加、回填都不丢选中 |
 | 心跳 | 1s QTimer，仅存在 in-flight 记录时重绘（时长走动） |
-| 侧边栏 | `metadata.hide_sidebar=True`，入口只有标题栏常驻 tab |
+| 侧边栏 | `metadata.sidebar_group="custom"`，入口在左侧栏「插件扩展」区，不派生标题栏常驻 tab |
 
 ## 数据范围
 
@@ -68,13 +68,13 @@
 
 ## 已知约束
 
-- 入口用 `metadata.primary_entry = {"kind": "titlebar", "label": "轨迹"}` 声明式派生；
-  若手写回调，必须用 `UIPluginRegistry.toggle_floating_card(card_id)`，
-  **不能**用 `card_manager.show_card` —— 后者不创建实例，首次点击会静默失败
-  （框架生成的回调已内置懒创建 + 宿主解析 + 可见性检查）。
+- 入口用 `metadata.sidebar_group = "custom"` 收进左侧栏「插件扩展」区；
+  点开卡片时由 full 卡显隐事件挂可关闭的临时 tab，不注册常驻 tab。
+  若要直接从代码唤出，必须用 `UIPluginRegistry.toggle_floating_card(card_id)`，
+  **不能**用 `card_manager.show_card` —— 后者不创建实例，首次点击会静默失败。
 - `TraceCardWidget.closed` 必须是 `pyqtSignal`（registry 会对它 `connect`）；
   v1 写成 `None` 导致首次创建中断、点击 tab 无反应。
-- `register_titlebar_tab` 的 `icon_path` 无主题感知，故 tab 只显示纯文字。
+- 标题栏 tab 图标无主题感知（`CustomTabButton` 单一路径），若以后再加带图标的 tab，浅色主题需自查。
 
 ## 依赖
 

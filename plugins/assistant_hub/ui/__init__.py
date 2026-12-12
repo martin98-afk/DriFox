@@ -7,8 +7,8 @@
    - card_id = ``assistant_hub``
    - container = ``full``
    - widget_class = ``AssistantCardWidget``（左列表 + 右 Tab 编辑器）
-   - metadata.primary_entry = {"kind": "titlebar", "label": "助手", "priority": 10}
-     → 框架自动派生标题栏 tab（已可见忽略、否则唤出，一处注册多处分发）
+   - metadata.sidebar_group = "custom"：入口在左侧栏「插件扩展」区，
+     不派生标题栏常驻 tab；点开卡片时由 full 卡显隐事件挂可关闭的临时 tab
 
 2. **Gitee 同步内容注册**（``register_sync_content_provider``）
    - provider_id = ``assistant_hub``
@@ -758,10 +758,10 @@ def register_ui(registry) -> None:
             "icon_dark": icon_dark,
             "icon_light": icon_light,
             "full_card": True,
-            "hide_sidebar": True,
-            # 主入口声明：框架自动派生「助手」标题栏 tab（已可见忽略、否则唤出），
-            # 无需手写 on_click 绑定样板（旧版手写实现已由框架单点承载）
-            "primary_entry": {"kind": "titlebar", "label": "助手", "priority": 10},
+            # 入口收进左侧栏「插件扩展（custom）」区：内置插件默认归 system
+            # 常驻区，必须显式声明；不派生标题栏常驻 tab，点开时由显隐事件
+            # 挂可关闭的临时 tab。
+            "sidebar_group": "custom",
         },
     )
 
