@@ -63,6 +63,15 @@ def _warm_plugin_ui_do() -> None:
         }
         warm_card = _ExploreCard(meta, False, font_size=13)
         warm_row = _PluginRow(meta, False, font_size=13)
+        # 行还有已安装/有更新/搜索高亮三种渲染分支，一次性都走一遍
+        warm_rows = [
+            warm_row,
+            _PluginRow(meta, True, status="enabled", font_size=13),
+            _PluginRow(
+                meta, True, has_update=True, local_version="9.9.9", status="enabled", font_size=13
+            ),
+            _PluginRow(meta, False, font_size=13, search_query="预"),
+        ]
         # 分组标题栏（StrongBodyLabel/BodyLabel 首次构造 + overload 类型注册，实测 ~51ms）
         warm_section = _ExploreGridSection("预热", "0 个")
         # 来源筛选栏首个 chip（qfluentwidgets 按钮 + 筛选 QSS 首次解析，实测 ~50ms）
@@ -71,22 +80,23 @@ def _warm_plugin_ui_do() -> None:
         warm_chip = TransparentPushButton("预热", None)
         warm_chip.setCheckable(True)
         warm_chip.setStyleSheet(_filter_chip_qss("#888888"))
-        warm_card.deleteLater()
-        warm_row.deleteLater()
-        warm_section.deleteLater()
-        warm_chip.deleteLater()
         # qfluentwidgets 的 StyleSheetManager 在 polish 时才读 QSS 资源
         # （首次 getStyleSheetFromFile 实测 53ms），预热控件不 polish 等于没热；
         # ensurePolished 不递归，子控件（按钮/进度条/标签）要逐个触发。
         from PyQt5.QtWidgets import QWidget as _QW
 
-        for _w in (warm_card, warm_row, warm_section, warm_chip):
+        for _w in (warm_card, warm_section, warm_chip, *warm_rows):
             try:
                 _w.ensurePolished()
                 for _c in _w.findChildren(_QW):
                     _c.ensurePolished()
             except Exception:  # noqa: BLE001
                 pass
+        warm_card.deleteLater()
+        for _r in warm_rows:
+            _r.deleteLater()
+        warm_section.deleteLater()
+        warm_chip.deleteLater()
     except Exception:  # noqa: BLE001 — 预热失败不影响打开市场
         logger.debug("[plugin-marketplace] UI 预热失败", exc_info=True)
 
