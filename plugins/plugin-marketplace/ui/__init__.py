@@ -66,7 +66,7 @@ def _warm_plugin_ui_do() -> None:
         warm_card.deleteLater()
         warm_row.deleteLater()
     except Exception:  # noqa: BLE001 — 预热失败不影响打开市场
-        pass
+        logger.debug("[plugin-marketplace] UI 预热失败", exc_info=True)
 
 
 # ── 后台更新检查（应用启动后低频执行；侧栏计数依赖本检查） ──

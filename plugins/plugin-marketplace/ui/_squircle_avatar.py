@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
-from PyQt5.QtCore import Qt, QUrl, QRectF, pyqtSignal
+from PyQt5.QtCore import QObject, QRunnable, Qt, QUrl, QRectF, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QImageReader, QPainter, QPixmap
 from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
 from PyQt5.QtSvg import QSvgRenderer, QSvgWidget
@@ -49,22 +49,25 @@ _AVATAR_MIN_SIZE = 20
 _SCALED_ICON_CACHE: dict = {}
 _SCALED_ICON_CACHE_MAX = 256
 
+# 超过该体积的图标走后台线程渲染：用户插件里实测有 5422x6201 / 567KB 的
+# logo.png，PNG 解码不支持按目标尺寸抽稀，主线程同步解码 258ms。
+_LARGE_ICON_BYTES = 300_000
 
-def _scaled_icon_pixmap(path: Path, size: int, dpr: float):
-    """按 (路径, mtime, 尺寸, dpr) 缓存缩放后的图标 pixmap；无效图返回 None。
 
-    SVG 用 QSvgRenderer 一次性渲染到 pixmap（QSvgWidget.load 每次 3.6ms，
-    插件市场首屏 26 个 SVG 93ms）；位图用 QImageReader 按目标尺寸解码，
-    避免大图全解码后再缩放。重复打开市场时全部命中缓存。
-    """
+def _icon_cache_key(path: Path, size: int, dpr: float) -> tuple:
     try:
         st = path.stat()
-        key = (str(path), st.st_mtime_ns, st.st_size, int(size), round(float(dpr), 2))
+        return (str(path), st.st_mtime_ns, st.st_size, int(size), round(float(dpr), 2))
     except OSError:
-        key = (str(path), 0, 0, int(size), round(float(dpr), 2))
-    cached = _SCALED_ICON_CACHE.get(key)
-    if cached is not None:
-        return cached
+        return (str(path), 0, 0, int(size), round(float(dpr), 2))
+
+
+def _render_icon_image(path: Path, size: int, dpr: float):
+    """把图标渲染成 QImage（纯渲染、不碰 QPixmap，可在工作线程调用）。
+
+    SVG 用 QSvgRenderer 一次性渲好（QSvgWidget.load 每次 3.6ms）；位图用
+    QImageReader 按目标尺寸解码（JPEG 走抽稀；PNG 全解码，超大图走异步）。
+    """
     dpr = max(1.0, float(dpr))
     target = max(1, int(round(size * dpr)))
     if path.suffix.lower() == ".svg":
@@ -79,22 +82,84 @@ def _scaled_icon_pixmap(path: Path, size: int, dpr: float):
             renderer.render(painter)
         finally:
             painter.end()
-        pixmap = QPixmap.fromImage(image)
-    else:
-        reader = QImageReader(str(path))
-        reader.setAutoTransform(True)
-        src = reader.size()
-        if src.isValid():
-            reader.setScaledSize(src.scaled(target, target, Qt.KeepAspectRatio))
-        image = reader.read()
-        if image.isNull():
-            return None
-        pixmap = QPixmap.fromImage(image)
-    pixmap.setDevicePixelRatio(dpr)
+        return image
+    reader = QImageReader(str(path))
+    reader.setAutoTransform(True)
+    src = reader.size()
+    if src.isValid():
+        reader.setScaledSize(src.scaled(target, target, Qt.KeepAspectRatio))
+    image = reader.read()
+    return None if image.isNull() else image
+
+
+def _scaled_icon_pixmap(path: Path, size: int, dpr: float):
+    """按 (路径, mtime, 尺寸, dpr) 缓存缩放后的图标 pixmap；无效图返回 None。"""
+    key = _icon_cache_key(path, size, dpr)
+    cached = _SCALED_ICON_CACHE.get(key)
+    if cached is not None:
+        return cached
+    image = _render_icon_image(path, size, dpr)
+    if image is None:
+        return None
+    pixmap = QPixmap.fromImage(image)
+    pixmap.setDevicePixelRatio(max(1.0, float(dpr)))
     if len(_SCALED_ICON_CACHE) >= _SCALED_ICON_CACHE_MAX:
         _SCALED_ICON_CACHE.clear()
     _SCALED_ICON_CACHE[key] = pixmap
     return pixmap
+
+
+def _is_large_icon(path: Path) -> bool:
+    """体积超阈值的位图图标走后台渲染（大 PNG 解码实测可达 258ms）。"""
+    try:
+        return path.suffix.lower() != ".svg" and path.stat().st_size > _LARGE_ICON_BYTES
+    except OSError:
+        return False
+
+
+class _IconRenderBridge(QObject):
+    """工作线程到主线程的图标渲染完成通知（跨线程只能走 signal）。"""
+
+    done = pyqtSignal(str, object)  # (path_str, QImage)
+
+
+_icon_bridge = None
+_icon_pool = None
+
+
+def _get_icon_bridge() -> "_IconRenderBridge":
+    global _icon_bridge
+    if _icon_bridge is None:
+        _icon_bridge = _IconRenderBridge()
+    return _icon_bridge
+
+
+def _get_icon_pool():
+    global _icon_pool
+    if _icon_pool is None:
+        from PyQt5.QtCore import QThreadPool
+
+        _icon_pool = QThreadPool()
+        _icon_pool.setMaxThreadCount(2)
+    return _icon_pool
+
+
+class _IconRenderTask(QRunnable):
+    """后台渲染单个大图标，完成后 signal 回主线程回填。"""
+
+    def __init__(self, path: Path, size: int, dpr: float):
+        super().__init__()
+        self._path = path
+        self._size = size
+        self._dpr = dpr
+
+    def run(self):
+        try:
+            image = _render_icon_image(self._path, self._size, self._dpr)
+        except Exception:  # noqa: BLE001 - 后台渲染失败回退头像
+            image = None
+        if image is not None:
+            _get_icon_bridge().done.emit(str(self._path), image)
 
 
 def _compute_avatar_size(font_size: int) -> int:
@@ -567,6 +632,7 @@ class PluginIconWidget(QWidget):
         self._avatar: Optional[SquircleAvatar] = None
         # 异步下载相关
         self._inflight: dict[str, QNetworkReply] = {}
+        self._pending_icon_path = ""  # 异步大图渲染的当前目标（回填时校验）
         # 每主题候选下载进度（theme → 当前候选索引，失败推进）
         self._pending_idx: dict[str, int] = {}
         # 每主题整轮重试次数（theme → 已重试轮数）
@@ -737,18 +803,61 @@ class PluginIconWidget(QWidget):
         # 优先级 1：本地 SVG
         local = self._resolve_local_icon()
         if local is not None:
+            if _is_large_icon(local):
+                self._show_avatar()
+                self._render_icon_async(local)
+                return
             self._show_svg(local)
             return
 
         # 优先级 2：远程缓存命中
         cached = self._resolve_cached_remote()
         if cached is not None:
+            if _is_large_icon(cached):
+                self._show_avatar()
+                self._render_icon_async(cached)
+                return
             self._show_svg(cached)
             return
 
         # 优先级 3：远程但缓存未命中 → 先显示 avatar，启动异步下载
         self._show_avatar()
         self._kick_off_remote_download()
+
+    def _render_icon_async(self, path: Path) -> None:
+        """超大位图图标后台渲染：先显示缩写头像，完成后回填。
+
+        用户插件里实测有 5422×6201 / 567KB 的 logo.png，PNG 解码不支持按目标
+        尺寸抽稀，主线程同步解码 258ms（打开市场一次 250ms+ 阻塞的直接来源）。
+        """
+        size = self._icon_size()
+        dpr = self.devicePixelRatioF()
+        self._pending_icon_path = str(path)
+        bridge = _get_icon_bridge()
+        try:
+            bridge.done.disconnect(self._on_async_icon)
+        except TypeError:
+            pass
+        bridge.done.connect(self._on_async_icon)
+        _get_icon_pool().start(_IconRenderTask(path, size, dpr))
+
+    def _on_async_icon(self, path_str: str, image) -> None:
+        """后台渲染完成：路径仍是当前图标才回填（防止翻滚动重建串图）。"""
+        try:
+            if path_str != getattr(self, "_pending_icon_path", ""):
+                return
+            if image is None:
+                return
+            dpr = max(1.0, float(self.devicePixelRatioF()))
+            pixmap = QPixmap.fromImage(image)
+            pixmap.setDevicePixelRatio(dpr)
+            key = _icon_cache_key(Path(path_str), self._icon_size(), dpr)
+            if len(_SCALED_ICON_CACHE) >= _SCALED_ICON_CACHE_MAX:
+                _SCALED_ICON_CACHE.clear()
+            _SCALED_ICON_CACHE[key] = pixmap
+            self._show_pixmap(pixmap, self._icon_size())
+        except RuntimeError:
+            pass  # widget 已销毁
 
     def _kick_off_remote_download(self):
         """按当前主题发起一次远程下载（候选列表逐项尝试）
