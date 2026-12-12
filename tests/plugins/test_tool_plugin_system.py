@@ -159,7 +159,6 @@ class TestSystemPluginTools:
             "list",
             "glob",
             "scan_repo",
-            "stage_files",
             "websearch",
             "webfetch",
             "bash",
@@ -1915,7 +1914,7 @@ class TestSelfContained:
         load_plugin_tools()
         reg = ToolRegistry.get_instance()
         assert reg.get_danger("team_send_message") == "safe"
-        assert reg.get_danger("stage_files") == "safe"
+        assert not reg.has("stage_files")
         # team_manage / team_send_message 设计上允许非团队窗口使用（发起组队/向成员派单），
         # 故 team_only=False；team_task 才是仅团队成员可见的 team_only 工具。
         assert reg.is_team_only("team_task")

@@ -1286,6 +1286,9 @@ def _sanitize_incomplete_markdown(md_text: str, *, final: bool = False) -> str:
 
 # 只扫描可能开始独立图表的行；代码示例内的 SVG 继续交给围栏渲染。
 _SVG_STREAM_MARK = re.compile(r"^ {0,3}(?:`{3,}|~{3,}|<svg(?=[\s/>]|$)|<style(?=[\s>]|$)|<(?:s|sv|st|sty|styl)?\Z)", re.I | re.M)
+# 只作早退过滤；用短字面量捕获 SVG 语言，仍由完整扫描判断围栏配对。
+_SVG_WORD_RE = re.compile(r"[sS][vV][gG]")
+_PARTIAL_SVG_FENCE_RE = re.compile(r" {0,3}(?:`{3,}+|~{3,}+)[^\S\n]*+(?:sv?[^\S\n]*)?\Z", re.I)
 _SVG_TAG = re.compile(r"""<!--.*?(?:-->|\Z)|</?svg(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>""", re.I | re.S)
 
 
@@ -1303,8 +1306,11 @@ def _svg_block_end(text: str, start: int) -> int | None:
 
 def _svg_stream_prefix(text: str) -> str:
     """仅返回可排版的前缀。保留完整消息，等待 SVG 或 SVG 围栏闭合。"""
-    if "<" not in text and "```" not in text and "~~~" not in text:
-        return text
+    if "<" not in text:
+        if "```" not in text and "~~~" not in text:
+            return text
+        if not _SVG_WORD_RE.search(text) and not _PARTIAL_SVG_FENCE_RE.match(text, text.rfind("\n") + 1):
+            return text  # 普通代码不需要再次配对全部围栏。
     pos = 0
     while match := _SVG_STREAM_MARK.search(text, pos):
         token = match.group().lstrip().lower()
@@ -1852,8 +1858,8 @@ def _has_unclosed_registered_tag(text: str) -> bool:
 # 观感是"代码流式打出来、fence 闭合后被替换消失"（与 think/mood 泄漏同族）。
 # 未闭合期间静默累积，闭合后由全量渲染落地（chart-streaming 骨架/真图）。
 _CHART_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*([\w+.-]+)", re.MULTILINE)
-# 只枚举行首围栏；正文行交给 C 层跳过，不再逐行切片、strip 和匹配。
-_CHART_FENCE_LINE_RE = re.compile(r"^[^\S\n]*(?:`{3}|~{3})[^\n]*", re.MULTILINE)
+# 先找围栏字面量，再校验它前面是否只有行首缩进，避免正则逐字符尝试行首锚点。
+_CHART_FENCE_MARK_RE = re.compile(r"```|~~~")
 _CHART_FENCE_LANGS = frozenset({"echarts", "mermaid", "html", "widget", "svg"})
 # chunk 边界切开标记的半截尾巴：行尾 1-3 个反引号/波浪（可能正在写 fence 开标记）
 # ⚠️ 本正则**禁止**直接对全文 search：`(?:^|\n)...$` 这类前缀分支 + 尾锚定，
@@ -2157,26 +2163,41 @@ def _has_unclosed_chart_fence(text: str) -> bool:
         return True
     if "```" not in text and "~~~" not in text:
         return False
-    inside = False
-    chart = False
+    chart_pos, inside = _scan_chart_fences(text)
+    # 单独三个围栏符也可能是新开栏。已经配对的闭合行则立即撤掉占位。
+    return chart_pos >= 0 or (inside and partial_tail is not None)
+
+
+def _scan_chart_fences(text: str) -> tuple[int, bool]:
+    """返回未闭合渲染围栏的起点，以及是否仍在任意围栏内。"""
     marker = ""
-    for fence_line in _CHART_FENCE_LINE_RE.finditer(text):
-        stripped = fence_line.group().strip()
-        if not inside:
-            m = _CHART_FENCE_OPEN_RE.match(stripped)
-            if m:
-                inside = True
-                marker = m.group(1)
-                chart = _is_render_fence_lang(m.group(2))
-            else:
-                inside = True
-                marker = stripped[:3]
-                chart = False
-        elif marker and stripped.startswith(marker):
-            inside = False
-            chart = False
-    # 单独三个围栏符也可能是新开栏。只有已经配对的闭合行才能立刻撤占位。
-    return inside and (chart or partial_tail is not None)
+    chart_pos = -1
+    consumed = 0
+    render_langs: dict[str, bool] = {}
+    for match in _CHART_FENCE_MARK_RE.finditer(text):
+        start = match.start()
+        if start < consumed:
+            continue  # 一行只处理首个围栏标记。
+        line_start = text.rfind("\n", 0, start) + 1
+        end = text.find("\n", start)
+        consumed = end if end >= 0 else len(text)
+        if line_start != start and not text[line_start:start].isspace():
+            continue
+        stripped = text[start:consumed].strip()
+        if not marker:
+            opening = _CHART_FENCE_OPEN_RE.match(stripped)
+            marker = opening.group(1) if opening else stripped[:3]
+            if opening:
+                lang = opening.group(2)
+                # 只在本次扫描内复用，下一批可立即看到插件注册表的变化。
+                if lang not in render_langs:
+                    render_langs[lang] = _is_render_fence_lang(lang)
+                if render_langs[lang]:
+                    chart_pos = start
+        elif stripped.startswith(marker):
+            marker = ""
+            chart_pos = -1
+    return chart_pos, bool(marker)
 
 
 def _contains_render_fence(text: str) -> bool:
@@ -2201,30 +2222,7 @@ def _first_unclosed_chart_fence_pos(md: str) -> int:
     """
     if "```" not in md and "~~~" not in md:
         return -1
-    inside = False
-    chart = False
-    marker = ""
-    open_pos = -1
-    offset = 0
-    for line in md.split("\n"):
-        stripped = line.strip()
-        if not inside:
-            m = _CHART_FENCE_OPEN_RE.match(stripped)
-            if m:
-                inside = True
-                marker = m.group(1)
-                chart = _is_render_fence_lang(m.group(2))
-                if chart:
-                    open_pos = offset + line.find(marker)
-            elif stripped.startswith("```") or stripped.startswith("~~~"):
-                inside = True
-                marker = stripped[:3]
-        elif marker and stripped.startswith(marker):
-            inside = False
-            chart = False
-            open_pos = -1
-        offset += len(line) + 1
-    return open_pos if (inside and chart) else -1
+    return _scan_chart_fences(md)[0]
 
 
 def _last_para_break_outside_fence(md: str) -> int:
@@ -4206,7 +4204,7 @@ def _has_unclosed_think_or_tool(md: str) -> bool:
     残段被当普通正文渲染 → 思考内容泄漏到正文。
     含未闭合块时返回 True（基线保持旧值，等完整闭合后再推进）。
     """
-    if not md:
+    if "<" not in md:
         return False
     if md.count("<think>") > md.count("</think>") or md.count("<tool>") > md.count("</tool>"):
         return True

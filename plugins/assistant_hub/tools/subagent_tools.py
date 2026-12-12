@@ -11,34 +11,31 @@ _CREATE_SCHEMA = {
     "function": {
         "name": "subagent_create",
         "description": (
-            "创建一个可复用的子代理。会落盘保存，之后可以反复派发、续聊，"
-            "也会出现在助手中心的「子代理」页里供用户管理。\n"
-            "只有当一个任务值得长期复用（固定职责、稳定人格或模型）时才建实体；"
-            "一次性的调查直接用 subagent 派给已有子代理即可。"
+            "创建并保存可复用子代理。一次性任务直接用 subagent。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "子代理名字，用户可见，如「代码审查员」。"},
+                "name": {"type": "string", "description": "显示名"},
                 "description": {
                     "type": "string",
-                    "description": "对外描述：说明它擅长什么、什么时候该找它。模型据此挑选。",
+                    "description": "职责及适用场景",
                 },
                 "persona": {
                     "type": "string",
-                    "description": "人格 id（personas/<id>）。可用 none/butter/hanako/ming/viper/build，留空等于 none。",
+                    "description": "人格 ID，默认 none",
                 },
                 "model_profile": model_profile_parameter(),
                 "model": {
                     "type": "string",
-                    "description": "模型名或 供应商:模型（如 dashscope:qwen-max）。留空跟随插件设定的「子代理默认模型」。",
+                    "description": "模型名或供应商:模型，缺省沿用插件设置",
                 },
                 "permission": {
                     "type": "string",
-                    "description": "预置权限档：full / coding / readonly / minimal / search / none。默认 readonly。",
+                    "description": "权限，默认 readonly",
                     "enum": ["full", "coding", "readonly", "minimal", "search", "none"],
                 },
-                "steps": {"type": "integer", "description": "最大轮数，留空用默认策略。"},
+                "steps": {"type": "integer", "description": "最大轮数，缺省沿用策略"},
             },
             "required": ["name", "description"],
         },

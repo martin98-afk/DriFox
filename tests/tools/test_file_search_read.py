@@ -103,3 +103,22 @@ def test_grep_file_list_drops_partial_path_at_character_limit(tmp_path, monkeypa
     result = ft._grep_impl({"workdir": str(tmp_path)}, pattern="hit", files_only=True)
     header, *paths, marker = result.content.splitlines()
     assert header == "搜索到 3 个文件:" and paths == ["a.py"] and "结果未全部展示" in marker
+
+
+@pytest.mark.parametrize("pattern", [r"def register\(", "中文", "\ufffd", r"a\\b", "missing"])
+@pytest.mark.parametrize("options", [{}, {"files_only": True}, {"max_matches": 1}, {"context": 1}])
+def test_literal_grep_matches_line_scan(tmp_path, monkeypatch, pattern, options):
+    monkeypatch.setattr(ft, "_GREP_CHUNK", 8)
+    ctx = {"workdir": str(tmp_path)}
+    data = "1234567def register(\r\n中文\u2028a\\b\r中文\n".encode() + b"\xff\n\ndef register("
+    (tmp_path / "a.py").write_bytes(data)
+    assert ft._grep_literal(ft._compile_grep_pattern(pattern))
+    fast = ft._grep_impl(ctx, pattern=pattern, **options)
+    monkeypatch.setattr(ft, "_grep_literal", lambda _: None)
+    baseline = ft._grep_impl(ctx, pattern=pattern, **options)
+    assert fast.success and baseline.success and fast.content == baseline.content
+
+
+@pytest.mark.parametrize("pattern", ["", "(?i)abc", r"\bword", r"x\d", "\n", "a|b", "a.b", "^abc$", "[ab]", "a+"])
+def test_regex_is_not_a_literal(pattern):
+    assert ft._grep_literal(ft._compile_grep_pattern(pattern)) is None

@@ -837,7 +837,6 @@ def _classify_fallback(tool_name: str) -> str:
         "keyboard",
         "subagent",
         "todowrite",
-        "stage_files",
         "background_task",
     )
     base = tool_name

@@ -21,17 +21,22 @@ import shutil
 import subprocess
 import sys
 import time
+from functools import cache
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
 
-try:
-    from lsprotocol import types as lsp
-    from pygls.client import JsonRPCClient
-except ImportError:
-    JsonRPCClient = None  # type: ignore[assignment]
-    lsp = None  # type: ignore[assignment]
+
+@cache
+def _protocol():
+    """仅在首次启动或使用已连接客户端时加载协议，配置枚举不需要协议类型。"""
+    try:
+        from lsprotocol import types as lsp
+        from pygls.client import JsonRPCClient
+    except ImportError:
+        return None, None
+    return lsp, JsonRPCClient
 
 
 # ─── Helper: 安全访问 dict/object 嵌套属性 ─────────────────────────
@@ -100,6 +105,7 @@ class LspClient:
         if self.is_running:
             return True
 
+        lsp, JsonRPCClient = _protocol()
         if JsonRPCClient is None:
             logger.error(f"[LspClient:{self.config.name}] pygls 未安装")
             return False
@@ -213,7 +219,7 @@ class LspClient:
             return
 
         try:
-            if lsp:
+            if (lsp := _protocol()[0]):
                 await self._client.protocol.send_request_async(lsp.SHUTDOWN, None)
                 self._client.protocol.notify(lsp.EXIT, None)
         except Exception:
@@ -246,7 +252,7 @@ class LspClient:
 
     async def go_to_definition(self, file_path: str, line: int, column: int) -> Optional[list]:
         """跳转到定义位置"""
-        if not self.is_running or not lsp:
+        if not self.is_running or not (lsp := _protocol()[0]):
             return None
         try:
             uri = Path(file_path).resolve().as_uri()
@@ -264,7 +270,7 @@ class LspClient:
 
     async def find_references(self, file_path: str, line: int, column: int) -> Optional[list]:
         """查找所有引用"""
-        if not self.is_running or not lsp:
+        if not self.is_running or not (lsp := _protocol()[0]):
             return None
         try:
             uri = Path(file_path).resolve().as_uri()
@@ -283,7 +289,7 @@ class LspClient:
 
     async def hover(self, file_path: str, line: int, column: int) -> Optional[str]:
         """获取悬停文档信息"""
-        if not self.is_running or not lsp:
+        if not self.is_running or not (lsp := _protocol()[0]):
             return None
         try:
             uri = Path(file_path).resolve().as_uri()
@@ -312,7 +318,7 @@ class LspClient:
 
     async def document_symbols(self, file_path: str) -> Optional[list]:
         """获取文件符号列表"""
-        if not self.is_running or not lsp:
+        if not self.is_running or not (lsp := _protocol()[0]):
             return None
         try:
             uri = Path(file_path).resolve().as_uri()
@@ -355,7 +361,7 @@ class LspClient:
 
     async def did_open(self, file_path: str, language: Optional[str] = None) -> None:
         """通知 LSP 服务器文件已打开"""
-        if not self.is_running or not lsp:
+        if not self.is_running or not (lsp := _protocol()[0]):
             return
 
         try:
@@ -384,7 +390,7 @@ class LspClient:
 
     async def did_change(self, file_path: str) -> None:
         """通知 LSP 服务器文件已变更"""
-        if not self.is_running or not lsp:
+        if not self.is_running or not (lsp := _protocol()[0]):
             return
 
         try:
@@ -408,7 +414,7 @@ class LspClient:
 
     async def did_close(self, file_path: str) -> None:
         """通知 LSP 服务器文件已关闭"""
-        if not self.is_running or not lsp:
+        if not self.is_running or not (lsp := _protocol()[0]):
             return
         try:
             uri = Path(file_path).resolve().as_uri()
@@ -504,7 +510,7 @@ class LspClient:
         ``"${file}"`` 占位符会被替换为 ``file_path`` 绝对路径。
         未配置 ``triggerDiagnostics`` 的 server 直接 no-op。
         """
-        if not self.is_running or not lsp:
+        if not self.is_running or not (lsp := _protocol()[0]):
             return
         trigger = getattr(self.config, "trigger_diagnostics", None)
         if not trigger:

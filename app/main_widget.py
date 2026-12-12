@@ -17744,7 +17744,7 @@ class OpenAIChatToolWindow(ToolWindow):
         self.backend._current_project = session_project
         self._project_label.setText(session_project)
         self._refresh_project_branch_style()
-        # 同步到 tool_executor，确保 stage_files 等工具写入正确的项目
+        # 同步当前项目到 tool_executor
         if self.backend and self.backend.tool_executor:
             self.backend.tool_executor.set_current_project(session_project)
         # 🐛 修复（跨项目会话加载后 workdir 不跟随）：按会话所属项目同步工作
@@ -21908,7 +21908,7 @@ class OpenAIChatToolWindow(ToolWindow):
             self.backend._current_project = session_project
             self._project_label.setText(session_project)
             self._refresh_project_branch_style()
-            # 同步到 tool_executor，确保 stage_files 等工具写入正确的项目
+            # 同步当前项目到 tool_executor
             if self.backend and self.backend.tool_executor:
                 self.backend.tool_executor.set_current_project(session_project)
             self._refresh_project_branch_style()
@@ -26336,7 +26336,7 @@ class OpenAIChatToolWindow(ToolWindow):
         self._project_label.setText(project)
         self._refresh_project_branch_style()
         self._update_branch()
-        # 同步到 tool_executor，确保 stage_files 等工具写入正确的项目
+        # 同步当前项目到 tool_executor
         if self.backend and self.backend.tool_executor:
             self.backend.tool_executor.set_current_project(project)
         # 保存上次状态
@@ -26404,7 +26404,7 @@ class OpenAIChatToolWindow(ToolWindow):
             self._refresh_project_branch_style()
             self._update_branch()
             _state_set("current_project", default_project)
-            # 同步到 tool_executor，确保 stage_files 等工具写入正确的项目
+            # 同步当前项目到 tool_executor
             if self.backend and self.backend.tool_executor:
                 self.backend.tool_executor.set_current_project(default_project)
             # 归档后项目卡片保持展开（用户常在卡片内连续归档/切换）：只切

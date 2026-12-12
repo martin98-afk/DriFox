@@ -611,15 +611,8 @@ _WORKTREE_MANAGE_SCHEMA = {
     "function": {
         "name": "manage_worktree",
         "description": (
-            "项目 git 工作树管理(action 分发)。"
-            "list=列全部工作树(路径/分支/领先落后/说明/冲突预判，标注主仓库、当前会话与 AI 创建)。"
-            "create=建工作树(必填 description 一句话说明用途)：默认基于 HEAD 新建 branch_name，已存在则挂载(base_branch 忽略)；"
-            "目录在主仓库 .worktrees/(dir_name 缺省用分支名，/ 转 -)；建完自动切会话工作目录。"
-            "scope=切换作用域：project(默认，写库持久化，新窗口也进该目录) / session(只切本窗口，不写库不广播，独立工作树模式用)。"
-            "remove=删工作树(prune→删分支，keep_branch=true 留分支)；有未提交改动默认拒绝(force=true 强删)；"
-            "不能删主仓库与当前会话所在工作树(先 switch 切走)。"
-            "merge=把工作树分支合回主仓库当前分支(双向 dirty 预检)：冲突时返回冲突文件与冲突块并保留现场(不 abort)，解决后提交。"
-            "switch=切换当前会话工作目录到指定工作树或主仓库根(异步生效)。"
+            "管理 Git 工作树。list 含状态和冲突预判。create 新建或挂载已有分支并切换；switch 异步切换。remove "
+            "禁删主树或当前树。merge 合入主仓库当前分支，两侧先查未提交改动；冲突保留现场，解决后提交。"
         ),
         "parameters": {
             "type": "object",
@@ -627,45 +620,44 @@ _WORKTREE_MANAGE_SCHEMA = {
                 "action": {
                     "type": "string",
                     "enum": ["list", "create", "remove", "merge", "switch"],
-                    "description": "list=列出；create=创建；remove=删除；merge=合并回主仓库；switch=切换会话工作目录",
+                    "description": "工作树操作",
                 },
                 "path": {
                     "type": "string",
-                    "description": "工作树路径或主仓库路径；remove/merge/switch 必填，list 在会话工作目录失效时用它兜底定位仓库",
+                    "description": "remove/merge/switch 必填；list 可用于工作目录失效时定位",
                 },
-                "branch_name": {"type": "string", "description": "create 必填：分支名(已存在则挂载)"},
+                "branch_name": {"type": "string", "description": "create 必填，已存在则挂载"},
                 "description": {
                     "type": "string",
-                    "description": "create 必填：一句话说明用途(≤60 字)，显示在工作树页",
+                    "description": "create 必填，用途 ≤60 字",
                 },
                 "base_branch": {
                     "type": "string",
-                    "description": "create 可选：新分支起点(分支名/提交/标签)，缺省 HEAD",
+                    "description": "新分支起点，默认 HEAD",
                 },
-                "dir_name": {"type": "string", "description": "create 可选：目录名，缺省用分支名(/ 转 -)"},
+                "dir_name": {"type": "string", "description": "目录名，默认分支名，/ 转 -"},
                 "scope": {
                     "type": "string",
                     "enum": ["project", "session"],
                     "description": (
-                        "create/switch 可选：project(默认，持久化到项目库，重启/新窗口跟随)；"
-                        "session(只切当前会话窗口，不写库不广播，独立工作树模式必须用这个)"
+                        "创建或切换：project 持久化并同步窗口（默认）；session 仅本窗口，独立模式必选"
                     ),
                 },
                 "keep_branch": {
                     "type": "boolean",
-                    "description": "remove 可选：true=留分支只删目录",
+                    "description": "移除时保留分支，默认删分支",
                 },
                 "force": {
                     "type": "boolean",
-                    "description": "remove 可选：true=强删(含未提交改动与未合分支)",
+                    "description": "强删含未提交改动的工作树，默认拒绝",
                 },
                 "target_branch": {
                     "type": "string",
-                    "description": "merge 可选：目标分支，须为主仓库当前分支",
+                    "description": "须为主仓库当前分支",
                 },
                 "message": {
                     "type": "string",
-                    "description": "merge 可选：合并提交信息，缺省 git 默认",
+                    "description": "合并提交说明，默认由 Git 生成",
                 },
             },
             "required": ["action"],

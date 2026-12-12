@@ -107,7 +107,8 @@ def test_qt_preview_original(image_result, qtbot, monkeypatch):
 
 
 
-def test_servo_image_card(image_result, qtbot):
+@pytest.mark.parametrize("grouped", [False, True])
+def test_servo_image_card(image_result, qtbot, grouped, request):
     from PyQt5.QtWidgets import QWidget
     from app.widgets.card_viewers import CodeWebViewer
     from app.widgets.servo_view import servo_host_path
@@ -119,16 +120,32 @@ def test_servo_image_card(image_result, qtbot):
     owner = QWidget()
     qtbot.addWidget(owner)
     owner._content_data = [block]
+    if grouped:
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        registry = UIPluginRegistry()
+        plugin = "system-message-output"
+        assert registry.load_plugin(plugin, Path(__file__).parents[2] / "plugins" / plugin)
+        request.addfinalizer(lambda: registry.unload_plugin(plugin))
+        owner._output_mode = registry.get_ui_module("message_output:focus-summary")
+        owner._content_data.append({"type": "text", "text": "最后总结", "_output_phase": "final"})
     owner.resize(540, 300)
     chat = CodeWebViewer(owner)
     chat.resize(520, 280)
     owner.show()
     qtbot.waitUntil(lambda: chat._is_js_ready, timeout=15000)
-    chat._markdown_text = content_to_markdown([block])
+    chat._streaming = False
+    assert chat._tool_compact_mode == grouped
+    chat._markdown_text = content_to_markdown(owner._content_data)
     chat._schedule_render(immediate=True)
     js = chat._run_js_sync
     query = "document.querySelector('#content-placeholder .tool-image-preview img')"
     qtbot.waitUntil(lambda: bool(js(f"!!({query})")), timeout=5000)
+    if grouped:
+        assert js(f"!!{query}.closest('.dfx-group-body[data-group-hidden]')")
+        assert js("document.querySelectorAll('.dfx-group-button').length") == 1
+        js("document.querySelector('.dfx-group-button').click()")
+        qtbot.waitUntil(lambda: bool(js(f"{query}.closest('.dfx-group-body').clientHeight > 130")))
     qtbot.waitUntil(lambda: bool(js(f"{query}.naturalWidth && {query}.width === 176")))
     size = js(f"(() => {{ const i = {query}; return [i.naturalWidth,i.width,i.height,i.src] }})()")
     assert size[:3] == [640, 176, 99], size
@@ -144,6 +161,8 @@ def test_servo_image_card(image_result, qtbot):
     qtbot.waitUntil(lambda: bool(hits))
     from PyQt5.QtCore import QUrl
     assert Path(QUrl(hits[0]).toLocalFile()) == path
+    chat.cleanup()
+    owner.close()
 
 
 def test_focus_result_and_history(image_result, qtbot):
@@ -169,6 +188,20 @@ def test_focus_result_and_history(image_result, qtbot):
             blocks = [*card._content_data, {"type": "text", "text": "总结", "_output_phase": "final"}]
             items = layout_items(("body", "body"), blocks)
             assert focus.layout(tuple(x.kind for x in items), items=items, streaming=False) == ((0, 1, False),)
+            from app.widgets.markdown_block_viewer import MarkdownBlockViewer, ToolResultWidget
+
+            viewer = MarkdownBlockViewer()
+            qtbot.addWidget(viewer)
+            viewer._output_mode = focus
+            viewer._streaming = False
+            group = viewer._build_block_widget(viewer._planned_items(blocks)[0][1])
+            qtbot.addWidget(group)
+            assert not group.opened
+            group.header.click()
+            assert group.opened and isinstance(group._widgets[0], ToolResultWidget)
+            assert group._widgets[0].findChild(QPushButton).iconSize().width() == 176
+            group.header.click()
+            card.cleanup()
     finally:
         registry.unload_plugin(plugin)
 
@@ -219,6 +252,7 @@ def test_plugin_change_only_reprojects_affected_tool(qtbot, monkeypatch):
     qtbot.waitUntil(lambda: "_result_view" not in block)
     assert "_view_key" not in block and block["result"] == "原文"
     assert "tool-result-view" not in render_block(block, RenderCtx(), True).html
+    card.cleanup()
 
 
 def test_invalid_view_and_missing_capability_fall_back(image_result, monkeypatch):

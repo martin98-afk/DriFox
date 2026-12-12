@@ -749,49 +749,45 @@ _READ_SCHEMA = {
     "function": {
         "name": "memory_read",
         "description": (
-            "读长期记忆。scope=global/project：返回 MEMORY.md 全文(超上限截断并附整理原则)；"
-            "scope=daily 带 date 读某天日志(长日志分页，翻页加 page)，不带 date 列近期索引(limit 控条数)；"
-            "scope=daily 还可按 level/from_date/to_date/search/summary_only 查询"
-            "(summary_only 只出「时刻|等级|摘要」；date 与 from_date/to_date 互斥)；"
-            "scope=sections 返回全局记忆分区定义(收什么/基调/配额/超限区)，写入或整理全局记忆前必读；"
-            "不传 scope 给概览。已蒸馏日志仍可读。用户提到过去工作/旧决策/项目约定而上下文没有时先查这里。"
+            "上下文缺少旧决策、项目约定或历史工作时先查。默认概览；global/project 读长期记忆，daily "
+            "查日志。写或整理全局记忆前先读 sections。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "scope": {"type": "string", "description": "global / project / daily / sections；缺省返回概览"},
-                "id": {"type": "string", "description": "scope=global 时按条目 id 读取完整正文"},
+                "scope": {"type": "string", "description": "global/project/daily/sections"},
+                "id": {"type": "string", "description": "global 条目全文"},
                 "date": {
                     "type": "string",
-                    "description": "scope=daily 的日期 YYYY-MM-DD；缺省列近期索引；与 from_date/to_date 互斥",
+                    "description": "daily 日期 YYYY-MM-DD，与日期范围互斥；缺省列近期索引",
                 },
                 "page": {
                     "type": "integer",
-                    "description": "带 date 时分页页码(每页 20 条)，缺省 1",
+                    "description": "单日日志页码，默认 1，每页 20 条",
                 },
                 "level": {
                     "type": "string",
-                    "description": "按等级过滤，逗号分隔，如 WARNING 或 info,error",
+                    "description": "等级，逗号分隔",
                 },
                 "from_date": {
                     "type": "string",
-                    "description": "起始日期 YYYY-MM-DD（含），缺省不限",
+                    "description": "起日 YYYY-MM-DD（含）",
                 },
                 "to_date": {
                     "type": "string",
-                    "description": "结束日期 YYYY-MM-DD（含），缺省今天",
+                    "description": "止日 YYYY-MM-DD（含）",
                 },
                 "search": {
                     "type": "string",
-                    "description": "按正则过滤(忽略大小写，编译失败回退子串)",
+                    "description": "忽略大小写正则，无效则按子串",
                 },
                 "summary_only": {
                     "type": "boolean",
-                    "description": "true 只输出「时刻 | 等级 | 摘要」一行，不含正文",
+                    "description": "仅时刻、等级、摘要",
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "不带 date 时索引条数上限(默认 7，最大 90)",
+                    "description": "索引条数，默认 7，最多 90",
                 },
             },
         },
@@ -803,50 +799,43 @@ _WRITE_SCHEMA = {
     "function": {
         "name": "memory_write",
         "description": (
-            "写长期记忆。一条一行，只写结论/关键数字/坑与修法，不写过程。\n"
-            "scope=daily：追加当日日志。只记跨会话有用的结论(定案、坑与修法、量化基线、用户明确要求)，"
-            "同一任务只记最终结论一次；探路/试错/中途状态/待办不记。正文 ≤400 字符，超限拒写；"
-            "禁过程叙述、复述需求、推理链、代码/日志粘贴、小标题。summary=一句话结论(≤30 字)，level=INFO/WARNING/ERROR。"
-            "新一天首条若存在未蒸馏旧日志会被拒，按返回指令蒸馏打标后重试。\n"
-            "scope=project：项目 MEMORY.md。append 记一条；replace 整体替换，先读后写，带 base 校验，缩水超 60% 需 consolidate=true。"
-            "只记 AGENTS.md 没有的动态沉淀(坑/决策理由/易错点/偏好)，一条一碎片；超上限拒写(默认 3000 字符)。\n"
-            "scope=global：全局 MEMORY.md。准入极严：仅用户显式要求的跨项目规则、与项目无关的经验；超上限拒写(默认 4000 字符)。不存密钥。"
-            "append 必带 section(有分区时)，replace 按 ## 分区名 组织，不确定先 dry_run=true。超上限优先 mode=delete 删一条腾空间，再追加。"
+            "写长期记忆，每行一条结论，不记过程。daily "
+            "仅追加跨会话有用的定案、坑与修法、基线或明确要求，同任务只记最终结果一次；遇蒸馏提示先整理打标。project 仅记 "
+            "AGENTS.md 未覆盖的项目经验。global 仅存用户明确的跨项目规则或通用经验，禁存密钥；超限先清旧条目。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "scope": {
                     "type": "string",
-                    "description": "daily(日志追加)/project(项目 MEMORY.md)/global(全局 MEMORY.md)",
+                    "description": "daily/project/global",
                 },
                 "content": {
                     "type": "string",
-                    "description": "daily=正文(≤400 字符)；project/global=完整新内容(replace)或单条(append)",
+                    "description": "daily ≤400 字；其余为单条或 replace 全文，global 全文按 ## 分区",
                 },
                 "mode": {
                     "type": "string",
                     "description": (
-                        "project 仅 append/replace；global 另支持 update(按 id 改)"
-                        "/delete(按 id 软删，或 section+index)/merge(多 id 合并)/plan(批量补丁)/replace(整篇)。"
-                        "daily 不需要 mode；mark_distilled=true 打标。"
+                        "project/global：append（默认）或 replace；global 另有 "
+                        "update/delete（软删）/merge/plan"
                     ),
                 },
                 "index": {
                     "type": "integer",
-                    "description": "mode=delete 且不带 id 时用：分区内条目序号(从 1 起)",
+                    "description": "global 删除：分区内序号，从 1 起，可替代 id",
                 },
                 "section": {
                     "type": "string",
-                    "description": "scope=global 且 append 必填(有分区时)：分区名，照抄系统提示清单",
+                    "description": "global 追加或按序号删除必填，照抄分区名",
                 },
                 "dry_run": {
                     "type": "boolean",
-                    "description": "只校验不落盘：global 且 replace 时预检分区合规",
+                    "description": "global replace 仅校验分区",
                 },
                 "base": {
                     "type": "string",
-                    "description": "乐观锁：memory_read 末尾 (base: ...) 值，不一致拒写",
+                    "description": "project/global 替换必传上次读取的 base",
                 },
                 "consolidate": {
                     "type": "boolean",
@@ -854,37 +843,37 @@ _WRITE_SCHEMA = {
                 },
                 "level": {
                     "type": "string",
-                    "description": "daily 日志等级 INFO/WARNING/ERROR，缺省 INFO",
+                    "description": "daily：INFO（默认）/WARNING/ERROR",
                 },
                 "summary": {
                     "type": "string",
-                    "description": "daily 一句话摘要(≤30 字)",
+                    "description": "daily 结论，≤30 字",
                 },
                 "mark_distilled": {
                     "type": "boolean",
-                    "description": "给 date 指定日志打 .distilled 标(保留可查，蒸馏/门禁忽略)，content 可空",
+                    "description": "daily 标记指定日期已蒸馏，保留原文，可省 content",
                 },
                 "id": {
                     "type": "string",
-                    "description": "条目 id（update/delete 必填，形如 m7k2a9，从 memory_read(scope=global) 取）",
+                    "description": "global 更新或删除的条目 ID",
                 },
                 "ids": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "mode=merge 的源条目 id，至少两个",
+                    "description": "global 合并，至少两个 ID",
                 },
                 "reason": {
                     "type": "string",
-                    "description": "mode=delete/plan 的原因，写入变更记录",
+                    "description": "删除、合并或补丁原因",
                 },
                 "confirm": {
                     "type": "boolean",
-                    "description": "一次删除超过 active 条目 30% 时需 true",
+                    "description": "一次删除超 30% 活跃条目须为 true",
                 },
                 "plan": {
                     "type": "array",
                     "items": {"type": "object"},
-                    "description": "批量提交 update/delete/move/pin：各项带 id，update 带 content，move 带 section，pin 带 pinned",
+                    "description": "global 批量 update/delete/move/pin；各带 id，分别附 content/无/section/pinned",
                 },
             },
             "required": ["scope"],

@@ -330,14 +330,14 @@ _READ_SCHEMA = {
     "type": "function",
     "function": {
         "name": "read",
-        "description": "读文件原文，可选行号。默认读 500 行，按 next_startline 续读。支持文本与图片(png/jpg/jpeg/gif/webp/bmp，转 base64 供视觉模型看)。只读文件，列目录用 list。改文件前必先 read 取原文；多个独立文件同轮并行读。",
+        "description": "读文本或图片。默认 500 行，用 next_startline 续读。改前先读，独立文件并行读。",
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "文件路径"},
                 "startline": {"type": "integer", "description": "起始行号 (从1开始)", "default": 1},
-                "endline": {"type": "integer", "description": "结束行号(从1起,含)。默认读取从 startline 起的 500 行"},
-                "show_line_numbers": {"type": "boolean", "description": "是否显示行号，默认 False", "default": False},
+                "endline": {"type": "integer", "description": "末行（含）"},
+                "show_line_numbers": {"type": "boolean", "description": "显示行号", "default": False},
             },
             "required": ["path"],
         },
@@ -427,7 +427,7 @@ _WRITE_SCHEMA = {
     "type": "function",
     "function": {
         "name": "write",
-        "description": "创建/覆盖文件，自动建目录。整文件覆盖：已有文件先 read 再决定，小改优先 edit。超大文件先 write 骨架再多次 edit。必须给完整内容，禁占位符。",
+        "description": "创建或覆盖完整文件，自动建目录。已有文件先 read，小改用 edit，禁占位符。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -506,14 +506,14 @@ _EDIT_SCHEMA = {
     "type": "function",
     "function": {
         "name": "edit",
-        "description": "精确替换文本。oldString 须与原文逐字符一致(含空白)，不唯一则失败：扩大上下文或 replaceAll。oldString 与 newString 相同属无操作，禁止。改前先 read 取原文，勿带行号前缀。同文件多处改用 multi_edit。",
+        "description": "先 read。精确替换唯一原文（含空白，不含行号）；重复时扩大上下文或用 replaceAll。多处用 multi_edit。",
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "文件路径"},
-                "oldString": {"type": "string", "description": "旧文本(精确匹配，含空白)"},
-                "newString": {"type": "string", "description": "替换后的新文本"},
-                "replaceAll": {"type": "boolean", "description": "替换全部匹配(默认 False)。oldString 重复时用", "default": False},
+                "oldString": {"type": "string", "description": "原文"},
+                "newString": {"type": "string", "description": "新文本"},
+                "replaceAll": {"type": "boolean", "description": "替换全部匹配", "default": False},
                 **_desc_param("修掉空列表导致的崩溃"),
             },
             "required": _desc_required(["path", "oldString", "newString"]),
@@ -574,19 +574,19 @@ _MULTI_EDIT_SCHEMA = {
     "type": "function",
     "function": {
         "name": "multi_edit",
-        "description": "同文件多处编辑。按序替换各 oldString 首个匹配；不唯一或不存在即失败，每项扩大上下文保唯一。成功后出 unified diff。同文件多处改用它，勿拆多次 edit。",
+        "description": "先 read。同文件按序精确替换，每项须唯一匹配；返回差异。",
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "文件路径"},
                 "edits": {
                     "type": "array",
-                    "description": "编辑列表 {oldString,newString}，按序替换首个匹配",
+                    "description": "按执行顺序排列",
                     "items": {
                         "type": "object",
                         "properties": {
                             "oldString": {"type": "string", "description": "要替换的旧文本"},
-                            "newString": {"type": "string", "description": "替换后的新文本"},
+                            "newString": {"type": "string", "description": "新文本"},
                         },
                         "required": ["oldString", "newString"],
                     },
@@ -767,7 +767,7 @@ _GREP_SCHEMA = {
     "type": "function",
     "function": {
         "name": "grep",
-        "description": "正则搜索文件内容。看实现用 context，找引用文件用 files_only，宽泛搜索用 max_matches 提前结束。默认跳过 .drifox*/logs 等目录，需要时显式指定 path。",
+        "description": "正则搜内容，默认跳过 .drifox*/logs 等目录，可显式指定 path。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -784,7 +784,30 @@ _GREP_SCHEMA = {
 }
 
 
-def _grep_file(file_path: Path, display: str, pattern: re.Pattern, context: int, files_only: bool, limit: int | None):
+_GREP_CHUNK = 64 * 1024
+
+
+def _grep_literal(pattern: re.Pattern) -> str | None:
+    """仅加速普通文本及转义标点；内联标志、字符类、零宽匹配等走原正则。"""
+    if pattern.flags != re.UNICODE or not re.fullmatch(r"(?:[^\\.^$*+?{}\[\]|()\r\n]|\\[^\w\r\n])+", pattern.pattern):
+        return None
+    return re.sub(r"\\([^\w])", r"\1", pattern.pattern)
+
+
+def _literal_rows(stream, needle: str):
+    """按完整行分块，未命中块只在 C 层计行。文本流统一处理 CRLF、CR 和无效字节。"""
+    offset = 0
+    while block := stream.read(_GREP_CHUNK):
+        if not block.endswith("\n"):
+            block += stream.readline()
+        if needle in block:
+            for number, line in enumerate(block.removesuffix("\n").split("\n"), offset + 1):
+                if needle in line:
+                    yield number, line
+        offset += block.count("\n")
+
+
+def _grep_file(file_path: Path, display: str, pattern: re.Pattern, context: int, files_only: bool, limit: int | None, needle=None):
     """逐行扫描，返回已取命中数、文本和是否还有未展示的结果。"""
     if _is_binary(file_path):
         return 0, "", False
@@ -796,9 +819,10 @@ def _grep_file(file_path: Path, display: str, pattern: re.Pattern, context: int,
     omitted = False
     try:
         with file_path.open(encoding="utf-8", errors="replace") as stream:
-            for number, raw in enumerate(stream, 1):
+            rows = _literal_rows(stream, needle) if needle else enumerate(stream, 1)
+            for number, raw in rows:
                 line = raw.rstrip("\n")
-                match = pattern.search(line) is not None
+                match = needle is not None or pattern.search(line) is not None
                 if match and files_only:
                     return (0, "", True) if limit == 0 else (1, display, False)
                 if match and limit is not None and hits >= limit:
@@ -848,6 +872,7 @@ def _grep_impl(tool_ctx, **kwargs):
         if not search_root.exists():
             return ToolResult(False, error=f"Path not found: {path}")
         pattern = _compile_grep_pattern(pattern_str)
+        needle = None if context else _grep_literal(pattern)
         single_file = search_root.is_file()
 
         def candidates():
@@ -862,7 +887,7 @@ def _grep_impl(tool_ctx, **kwargs):
 
         def search_file(fp, remaining=None):
             display = _display_path(workdir, fp, path if single_file else str(fp))
-            return _grep_file(fp, display, pattern, context, files_only, remaining)
+            return _grep_file(fp, display, pattern, context, files_only, remaining, needle)
 
         def results():
             if limit is None and not single_file and _GREP_PARALLEL:
@@ -1115,44 +1140,6 @@ def _scan_repo_impl(tool_ctx, **kwargs):
         return ToolResult(False, error=f"ScanRepo error: {str(e)}")
 
 
-# ========== stage_files ==========
-
-_STAGE_FILES_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "stage_files",
-        "description": "标记任务相关文件，聚焦后续编辑/验证。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "files": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "文件路径列表",
-                },
-            },
-            "required": ["files"],
-        },
-    },
-}
-
-
-def _stage_files_impl(tool_ctx, **kwargs):
-    workdir = Path(tool_ctx["workdir"]) if tool_ctx.get("workdir") else None
-    files = kwargs.get("files", [])
-    staged = []
-    for file_path in files or []:
-        if not file_path:
-            continue
-        resolved = _resolve(workdir, file_path)
-        if not resolved.exists():
-            continue
-        staged.append(_display_path(workdir, resolved, file_path))
-    if not staged:
-        return ToolResult(False, error="未找到有效文件（均不存在或路径为空）")
-    return ToolResult(True, content=f"已标记 {len(staged)} 个文件:\n" + "\n".join(staged))
-
-
 _FAILURE_WORD_RE = re.compile(r"失败|failed|error", re.IGNORECASE)
 
 
@@ -1276,18 +1263,6 @@ def _make_file_preview(tool_name: str):
             max_depth = tool_args.get("max_depth")
             if max_depth is not None:
                 desc += f" (深度 {max_depth})"
-        elif tool_name == "stage_files":
-            files = tool_args.get("files", [])
-            if files and isinstance(files, (list, tuple)):
-                names = [to_rel_path(f) if os.path.isabs(f) else f for f in files[:3]]
-                names = [os.path.basename(n) if "/" in n or "\\" in n else n for n in names]
-                names = [n[:30] for n in names]
-                if len(files) > 3:
-                    desc = "标记 " + ", ".join(names) + f" 等 {len(files)} 个"
-                else:
-                    desc = "标记 " + ", ".join(names)
-            else:
-                desc = "标记文件"
         elif tool_name == "get_diagnostics":
             path = to_rel_path(tool_args.get("path", ""))
             language = tool_args.get("language", "")
@@ -1338,7 +1313,7 @@ def _make_file_summarize(tool_name: str):
             match_count = _re.search(r'"total_count"\s*:\s*(\d+)', content)
             count = match_count.group(1) if match_count else "?"
             return f"[{name}] content search for '{pattern}' in {path} -> {count} matches"
-        # glob/list/scan_repo/stage_files：预览 + 长度
+        # glob/list/scan_repo：预览 + 长度
         preview_fn = _make_file_preview(name)
         label = preview_fn(args) if preview_fn else ""
         return f"[{name}] {label} ({content_len:,} chars)"
@@ -1429,13 +1404,4 @@ def register(registry):
         render_mode="inline",
         preview=_make_file_preview("scan_repo"),
         summarize=_make_file_summarize("scan_repo"),
-    )
-    registry.register(
-        "stage_files", _STAGE_FILES_SCHEMA, impl=_stage_files_impl,
-        danger="safe", icon="Search", cn_name="标记文件",
-        group=GROUP_READ, description="标记相关文件",
-        aliases=["StageFiles", "stage_files"],
-        render_mode="inline",
-        preview=_make_file_preview("stage_files"),
-        summarize=_make_file_summarize("stage_files"),
     )

@@ -61,7 +61,8 @@ def test_lsp_client_passes_source_from_config(monkeypatch):
 
     calls = []
 
-    def _fake_gate(kind, plugin, server, args, source=None):
+    def _fake_gate(kind, plugin, server, args, source=None, *, command=None):
+        assert command == "pyright-langserver"
         calls.append({"kind": kind, "plugin": plugin, "server": server, "source": source})
         return "need_confirm"  # 立刻返回，避免真启动
 
@@ -96,7 +97,7 @@ def test_lsp_client_source_is_empty_when_not_provided(monkeypatch):
     monkeypatch.setattr(
         safety_mod,
         "gate_server_launch",
-        lambda kind, plugin, server, args, source=None: calls.append(source) or "need_confirm",
+        lambda kind, plugin, server, args, source=None, *, command=None: calls.append((source, command)) or "need_confirm",
     )
 
     from app.core.lsp.lsp_config import LspServerConfig
@@ -107,7 +108,7 @@ def test_lsp_client_source_is_empty_when_not_provided(monkeypatch):
     import asyncio
 
     asyncio.run(client.start())
-    assert calls == [""]
+    assert calls == [("", "x")]
 
 
 # ── 三、配置结构确实带 source_path ──

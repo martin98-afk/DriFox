@@ -693,7 +693,6 @@ class PluginManager:
         "list": "system-core",
         "glob": "system-core",
         "scan_repo": "system-core",
-        "stage_files": "system-core",
         "bash": "system-core",
         "background_task": "terminal",
         "todowrite": "system-core",

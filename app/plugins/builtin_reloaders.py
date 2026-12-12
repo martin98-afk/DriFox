@@ -160,7 +160,8 @@ def _reload_tools(ctx: ReloadContext) -> Any:
     if ctx.plugin is None:
         watcher.unload_plugin(ctx.plugin_name)
     else:
-        watcher.reload_plugin(ctx.plugin_name)
+        if watcher.reload_plugin(ctx.plugin_name) is False:
+            return False
         watcher._notify_reloaded()
     return True
 

@@ -67,7 +67,9 @@ registerPage('capabilities', function (row) {
         if(!keep){data=null; main.textContent='正在读取…';}
         bridge.detail('page',name,result=>{
             if(id!==request)return;
-            data=read(result); state.values=data.values||{}; draw();
+            data=read(result); state.values=data.values||{};
+            if(data.rows)prepareGroups();
+            draw();
         });
     }
     window.refreshCapabilities=()=>load(tab,true);
@@ -75,7 +77,7 @@ registerPage('capabilities', function (row) {
     function toggle(item, disabled, after){
         const box=makeSwitch(item,!!item.checked,''); box.removeAttribute('aria-labelledby');
         box.setAttribute('aria-label',item.label);box.disabled=!!disabled;
-        box.addEventListener('click',()=>{item.checked=state.values[item.key]; if(after)after()});
+        box.addEventListener('click',()=>{item.checked=state.values[item.key]; if(after)after();updateMeter()});
         return box;
     }
     const originalSet=window.__setValue;
@@ -98,16 +100,22 @@ registerPage('capabilities', function (row) {
     function accepts(it,g){
         return filter==='全部'||(filter==='已启用')===active(it,g);
     }
-    function groups(){
-        if(data.groups)return data.groups;
-        const list=data.rows?.find(r=>r.groups||r.type==='list');
-        return list?.groups||[{items:list?.items||[]}];
+    // 只在收到新快照时归一化，筛选、启停和详情共享同一个条目对象。
+    function prepareGroups(){
+        const row=data.rows.find(r=>r.groups||r.type==='list');
+        data.groups=row?.groups||[{label:row?.title||tabs[tab],items:row?.items||[]}];
+        for(const g of data.groups)for(const it of g.items){
+            it.label=it.label||it.name;
+            it.detail=it.detail||it.desc||'';
+            it.checked=state.values[it.key]??it.checked;
+            if(tab==='lsp')it.switch=false;
+        }
     }
     function updateMeter(){
         const meter=main.querySelector('.ca-meter');
         if(!meter||!data)return;
         let total=0,on=0;
-        for(const g of groups())for(const it of g.items){total++;if(active(it,g))on++}
+        for(const g of data.groups||[])for(const it of g.items){total++;if(active(it,g))on++}
         const tokens=tokenText(data);
         meter.textContent=`${tab==='lsp'?'运行中':'已启用'} ${on}/${total}`+(tokens?' · '+tokens:'');
         meter.title=({tools:'默认主对话工具定义估算',skills:'已启用技能简介的提示词估算',mcp:'按服务开关筛选，连接状态见各行；用量按已发现的工具定义估算',lsp:'按语言服务器运行状态筛选，未安装的服务归入未运行'})[tab]||'当前分类总数';
@@ -121,7 +129,17 @@ registerPage('capabilities', function (row) {
             choices.append(b);
         }
         bar.append(choices);
-        if(narrow&&data.groups)bar.append(el('span','ca-note ca-tip','双击收放详情'));
+        for(const row of data.rows||[]){
+            const key=row.global_key||(row.type==='switch'?row.key:null);
+            if(key){
+                const label=row.global_label||row.title;
+                const option=el('div','ca-option');option.title=row.desc||label;
+                option.append(el('span','ca-note',label),toggle({key,label,checked:state.values[key]}));
+                bar.append(option);
+            }
+            if(row.add_action)bar.append(button(row.add_label||'添加',()=>bridge.invoke(row.add_action)));
+        }
+        if(narrow&&tab!=='mcp'&&tab!=='lsp')bar.append(el('span','ca-note ca-tip','双击收放详情'));
         bar.append(el('span','ca-meter'));main.append(bar);updateMeter();
     }
     const oldBadge=window.__setBadge,oldMcp=window.__setMcpSummary;
@@ -133,23 +151,79 @@ registerPage('capabilities', function (row) {
         oldMcp(text);
         if(tab==='mcp'&&data){data.summary=text;updateMeter()}
     };
-    main.addEventListener('click',e=>{
-        const sw=e.target.closest('button.switch');
-        if(!sw||!data)return;
-        if(data.rows&&filter!=='全部'&&/^(mcp_on:|hook:)/.test(sw.dataset.key))draw();
-        else updateMeter();
-    });
-    function renderRows(keyword){
-        for(const row of data.rows){
-            if(row.type==='list'){
-                const items=row.items.filter(it=>accepts(it,{})&&match(it,keyword));
-                main.append(items.length?makeRow({...row,items}):el('p','ca-note','没有匹配的条目'));
-            }else if(row.groups){
-                const visible=row.groups.map(g=>({...g,items:g.items.filter(it=>accepts(it,g)&&
-                    (match(g,keyword)||match(it,keyword)))})).filter(g=>g.items.length);
-                main.append(makeRow({...row,groups:visible,empty:keyword||filter!=='全部'?'没有匹配的条目':row.empty}));
-            }else main.append(makeRow(row));
+    // 实时推送也写回快照，切换选中项或筛选后不回退到加载时的状态。
+    function server(name){
+        if(tab!=='mcp'||!data?.groups)return;
+        for(const group of data.groups){
+            const item=group.items.find(it=>it.name===name);
+            if(item)return item;
         }
+    }
+    window.__setMcpState=(name,text,tone)=>{
+        const it=server(name);if(!it)return;
+        it.badge=text;it.tone=tone;
+        if(it.statusNode){it.statusNode.textContent=text;it.statusNode.dataset.tone=tone}
+    };
+    window.__setMcpTokens=(name,text)=>{
+        const it=server(name);if(!it)return;
+        it.tokens=text;if(it.tokenNode)it.tokenNode.textContent=text;
+    };
+    window.__setMcpAuth=(name,label,action,danger)=>{
+        const it=server(name);if(!it?.auth)return;
+        Object.assign(it.auth,{label,action,danger});
+        if(it.authNode){it.authNode.title=label;it.authNode.textContent=label;it.authNode.disabled=!action;it.authNode.classList.toggle('danger',!!danger)}
+    };
+    function actionButton(a){
+        const btn=button(a.label,()=>{if(a.action)bridge.invoke(a.action)});
+        btn.title=a.hint||a.label;btn.disabled=!!a.disabled||!a.action;
+        btn.classList.toggle('danger',!!a.danger);return btn;
+    }
+    function showActions(detail,it){
+        const actions=el('div','ca-line ca-actions');
+        for(const action of it.actions||[])actions.append(actionButton(action));
+        if(actions.childElementCount)detail.append(actions);
+    }
+    function appendSwitch(parent,it,off=false){
+        if(it.switch!==false)parent.append(toggle(it,off,()=>{if(filter!=='全部')draw()}));
+    }
+    // 服务器的配置、鉴权和连接状态必须同时可见，不依赖选中或展开。
+    function serverRow(it){
+        const row=el('div','ca-server'),head=el('div','ca-server-head');
+        if(it.icon){const img=el('img','mcp-icon');img.src=it.icon;img.alt='';head.append(img)}
+        const title=el('div','ca-grow');title.append(el('strong','',it.name));
+        it.statusNode=el('span','ca-status',it.badge);it.statusNode.dataset.tone=it.tone;
+        it.tokenNode=el('span','ca-note',it.tokens);
+        title.append(it.statusNode);head.append(title);appendSwitch(head,it);row.append(head);
+        if(it.desc){const desc=el('div','ca-note ca-endpoint',it.desc);desc.title=it.desc;row.append(desc)}
+        const actions=el('div','ca-line ca-actions');actions.append(it.tokenNode);
+        if(it.auth){it.authNode=actionButton(it.auth);actions.append(it.authNode)}
+        if(it.editable){
+            actions.append(actionButton({label:'编辑',action:'mcp:edit:'+it.name}),
+                actionButton({label:'删除',action:'mcp:delete:'+it.name,danger:true}));
+        }
+        if(it.cred){
+            const line=el('div','ca-key'),field=el('input','input ca-secret');
+            field.type='password';field.autocomplete='off';field.value=it.cred.value||'';
+            field.dataset.key='mcp_cred:'+it.name;
+            const caption=it.cred.label||'Key';field.setAttribute('aria-label',caption);
+            field.placeholder=it.cred.placeholder||'粘贴后自动保存';
+            const commit=()=>{
+                if(field.value===(it.cred.value||''))return;
+                it.cred.value=field.value;bridge.setValue(field.dataset.key,field.value);
+            };
+            field.onchange=commit;field.onblur=commit;
+            line.append(el('span','ca-note',caption),field);
+            if(it.cred.get_url)line.append(actionButton({label:'获取 Key',action:'mcp:getkey:'+it.name,hint:it.cred.get_url}));
+            row.append(line);
+        }
+        row.append(actions);return row;
+    }
+    function hookMeta(it){
+        const tags=el('div','ca-hook-tags');
+        for(const tag of it.tags||[]){
+            const chip=el('span','ca-note',tag.title||tag.text);chip.title=chip.textContent;chip.dataset.tone=tag.tone;tags.append(chip);
+        }
+        return tags;
     }
     function overview(keyword){
         const wall=el('div','ca-wall'); main.append(wall);
@@ -230,18 +304,25 @@ registerPage('capabilities', function (row) {
     }
     function listing(keyword){
         const split=el('div',tab==='skills'?'ca-split ca-skills':'ca-split'),list=el('div','ca-list'),detail=el('div','ca-detail');
-        split.append(list,splitter(split),detail);main.append(split);
+        const servers=tab==='mcp',hooks=tab==='hooks';
+        split.classList.toggle('ca-servers',servers);split.classList.toggle('ca-hooks',hooks);
+        split.append(list);if(!servers)split.append(splitter(split),detail);main.append(split);
         let first,chosen;
         for(const g of data.groups||[]){
             const off=g.available===false||g.checked===false;
             const items=g.items.filter(it=>(match(it,keyword)||match(g,keyword))&&accepts(it,g));
-            if(!items.length&&(g.items.length||!match(g,keyword)||filter!=='全部'))continue;
+            if(!items.length&&(data.rows||g.items.length||!match(g,keyword)||filter!=='全部'))continue;
             const head=el('div','ca-line ca-group'),caption=el('div','ca-grow');
             caption.append(el('strong','',g.label),el('div','ca-note',g.available===false?'插件不可用':off?'组已停用 · 保留单项设置':`${items.length} 项`));head.append(caption);
             if(g.checked!==undefined)head.append(toggle(g,g.available===false,draw));
             list.append(head);
+            if(hooks&&g.badge){
+                caption.firstChild.textContent=g.badge;
+                caption.lastChild.textContent=g.key+' · '+items.length+' 项';
+            }else if(g.badge)caption.append(el('span','ca-note',g.badge));
             if(!items.length)list.append(el('p','ca-note','暂无可展示的明细'));
             for(const it of items){
+                if(servers){list.append(serverRow(it));continue}
                 const line=el('div','ca-line ca-entry');
                 function activate(){
                     const close=narrow&&opened&&selected===it.key;
@@ -260,7 +341,17 @@ registerPage('capabilities', function (row) {
                 b.append(el('strong','',it.label));
                 if(it.id&&it.id!==it.label)b.append(el('div','ca-note',it.id));
                 b.title=it.detail||it.label;
-                line.append(b,toggle(it,off,()=>{if(filter!=='全部')draw()}));list.append(line);
+                if(tab==='lsp'){
+                    it.statusNode=el('span','ca-status',it.badge);it.statusNode.dataset.tone=it.tone;
+                    const meta=el('div','ca-line ca-meta');meta.append(it.statusNode);
+                    b.append(meta);
+                }
+                line.append(b);
+                appendSwitch(line,it,off);
+                if(hooks){
+                    const card=el('div','ca-hook'),foot=el('div','ca-hook-foot');
+                    foot.append(hookMeta(it));showActions(foot,it);card.append(line,foot);list.append(card);
+                }else list.append(line);
                 if(!first)first=b;if(selected===it.key)chosen=b;
             }
         }
@@ -268,15 +359,21 @@ registerPage('capabilities', function (row) {
             ++docRequest;detail.textContent='';detail.scrollTop=0;
             if(tab==='skills'){docs(detail,it);return}
             detail.append(el('div','ca-note',g.label),el('h2','',it.label));
-            if(it.id!==it.label)detail.append(el('code','',it.id));
-            if(!g.available||!g.checked)detail.append(el('p','ca-warning',g.available?'整组已停用，当前不可调用。':'插件未启用或不可用。'));
+            if(hooks){
+                detail.append(hookMeta(it),el('h3','','执行内容'),el('pre','ca-hook-body',it.detail||'未提供执行内容'));
+                return;
+            }
+            if(it.id&&it.id!==it.label)detail.append(el('code','',it.id));
+            if(g.available===false||g.checked===false)detail.append(el('p','ca-warning',g.available?'整组已停用，当前不可调用。':'插件未启用或不可用。'));
             if(it.detail)detail.append(el('p','',it.detail));
+            if(data.rows)showActions(detail,it);
             if(it.help&&it.help!==it.detail)detail.append(el('div','ca-help',it.help));
             if(it.params?.length){detail.append(el('h3','','参数说明'));
                 for(const p of it.params){const field=el('div','ca-param');field.append(el('code','',p.name),el('small','ca-note',`  ${p.type} · ${p.required?'必填':'可选'}`),el('div','',p.detail));detail.append(field)}
             }
-            if(!it.help&&!it.detail)detail.append(el('p','ca-note','暂无说明'));
+            if(!data.rows&&!it.help&&!it.detail)detail.append(el('p','ca-note','暂无说明'));
         }
+        if(servers&&list.childElementCount)return;
         if(!first){
             opened=false;root.classList.remove('reading');
             if(!list.childElementCount)list.append(el('p','ca-note','没有匹配的条目'));
@@ -292,7 +389,6 @@ registerPage('capabilities', function (row) {
         const keyword=q.value.trim().toLowerCase();
         if(tab!=='overview')filters();
         if(tab==='overview')overview(keyword);
-        else if(data.rows)renderRows(keyword);
         else listing(keyword);
         main.scrollTop=pos;const list=main.querySelector('.ca-list');if(list)list.scrollTop=old;
     }

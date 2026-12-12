@@ -22,27 +22,27 @@ class _TrackedText(str):
 
 def _reference(text, languages):
     """优化前的逐行状态机，独立保留为等价性参照。"""
-    if re.search(r"(?:^|\n)[ \t]{0,3}[`~]{1,3}[a-zA-Z0-9]{0,15}$", text[-32:]):
-        return True
-    inside = False
-    chart = False
+    partial = re.search(r"(?:^|\n)[ \t]{0,3}[`~]{1,3}[a-zA-Z0-9]{0,15}$", text[-32:])
     marker = ""
+    chart_pos = -1
+    offset = 0
     for line in text.split("\n"):
         stripped = line.strip()
-        if not inside:
-            match = re.match(r"^\s*(```|~~~)\s*(\w+)", stripped)
+        if not marker:
+            match = re.match(r"^(`{3,}|~{3,})[ \t]*([\w+.-]+)", stripped)
             if match:
-                inside = True
                 marker = match.group(1)
-                chart = match.group(2).lower() in languages
+                if match.group(2).lower() in languages:
+                    chart_pos = offset + line.find(marker)
             elif stripped.startswith(("```", "~~~")):
-                inside = True
                 marker = stripped[:3]
-                chart = False
         elif stripped.startswith(marker):
-            inside = False
-            chart = False
-    return inside and chart
+            marker = ""
+            chart_pos = -1
+        offset += len(line) + 1
+    # 半截开栏仍拦截，但已经配对的闭合行不能当成新开栏。
+    pending = bool(partial and (partial.group().strip() not in ("```", "~~~") or marker))
+    return chart_pos, chart_pos != -1 or pending
 
 
 def test_prose_lines_do_not_create_per_line_slices(monkeypatch):
@@ -50,7 +50,8 @@ def test_prose_lines_do_not_create_per_line_slices(monkeypatch):
     monkeypatch.setattr(core, "_is_render_fence_lang", lambda lang: lang == "echarts")
     text = _TrackedText(
         "普通正文与行内 `代码`，这里没有围栏。\n" * 3000
-        + "```python\nx = 1\n```\n\n```echarts\n{}\n"
+        + "普通正文含多个行内示例：" + " ```widget " * 1000
+        + "\n```python\nx = 1\n```\n\n```echarts\n{}\n"
     )
     assert core._has_unclosed_chart_fence(text)
     assert text.slices <= 8, f"一次检测切片 {text.slices} 次，仍在逐行扫描旧正文"
@@ -66,11 +67,33 @@ def test_prose_lines_do_not_create_per_line_slices(monkeypatch):
         "正文中```echarts不是行首\n\n```\n普通代码\n```\n",
         "\n\n\r\t\n~~~html\n<div>内容</div>\n\n~~~\n尾部``",
         "```python\n\n```\n\n```widget\n{\"type\": \"html\"}",
+        "~~~~plugin.chart+v2\n~~~\n内文\n~~~~\n\v\t````widget\nx\n```\n````\n",
     ],
 )
 def test_all_stream_prefixes_match_original_state_machine(monkeypatch, text, chunk_size):
-    languages = {"echarts", "mermaid", "html", "widget", "svg", "plugin_chart"}
+    languages = {"echarts", "mermaid", "html", "widget", "svg", "plugin_chart", "plugin.chart+v2"}
     monkeypatch.setattr(core, "_is_render_fence_lang", lambda lang: lang.lower() in languages)
     for end in [*range(0, len(text), chunk_size), len(text)]:
         prefix = text[:end]
-        assert core._has_unclosed_chart_fence(prefix) == _reference(prefix, languages), repr(prefix)
+        pos, pending = _reference(prefix, languages)
+        assert core._first_unclosed_chart_fence_pos(prefix) == pos, repr(prefix)
+        assert core._has_unclosed_chart_fence(prefix) == pending, repr(prefix)
+
+
+@pytest.mark.parametrize("lookup", [core._first_unclosed_chart_fence_pos, core._has_unclosed_chart_fence])
+def test_repeated_fences_resolve_each_language_once_per_scan(monkeypatch, lookup):
+    languages = {"Widget-Test"}
+    queried = []
+
+    def is_render_language(lang):
+        queried.append(lang)
+        return lang in languages
+
+    monkeypatch.setattr(core, "_is_render_fence_lang", is_render_language)
+    prose = ("正文 ```widget 只是行内示例\n\n```python\nx = 1\n```\n\n" * 100) + "```Widget-Test\n内容"
+    result = lookup(prose)
+    assert result is True or result == prose.rindex("```Widget-Test")
+    assert queried == ["python", "Widget-Test"]
+    languages.clear()  # 下一次扫描必须看见插件卸载，不缓存跨批结果。
+    result = lookup(prose)
+    assert result is False or result == -1

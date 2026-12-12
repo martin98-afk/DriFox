@@ -263,6 +263,19 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                 self.hookListCard.hooksChanged.connect(self.hooksChanged)
                 self.hookListCard.hookToggled.connect(self.hookToggled)
             row = self._hooks_schema()["sections"][0]["rows"][0]
+            for group in row["groups"]:
+                for item in group["items"]:
+                    hook_id = item["key"].split(":", 1)[1]
+                    hook = self._hook_data_by_id.get(hook_id, {})
+                    command = item["label"] or hook.get("prompt") or hook.get("command") or ""
+                    title = hook.get("statusMessage") or hook.get("name") or hook.get("description") or ""
+                    title = str(title).strip().rstrip(":：")
+                    if not title:
+                        title = next((line.strip() for line in command.splitlines() if line.strip()), hook_id)
+                    item["label"] = title.splitlines()[0] or hook_id
+                    item["detail"] = command
+                    item["search"] += f" {title} {hook_id}"
+
             if overview:
                 return {"groups": row["groups"]}
             return {"rows": [row], "values": self._hooks_values()}

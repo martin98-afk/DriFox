@@ -1017,17 +1017,17 @@ _TEAM_SEND_SCHEMA = {
     "type": "function",
     "function": {
         "name": "team_send_message",
-        "description": "向团队智能体发任务邮件(成员与非成员均可；对方串行执行并自动开始)。非成员发送标识为 user；团队外消息一律经 leader：非成员发给成员自动改投 leader 转交(发给 leader 直投)，群发整体改投。成员无法回复外部窗口，状态用 team_manage(action=list) 查。",
+        "description": "派发团队任务，对方自动串行执行。非成员以 user 身份发送，由队长转交；成员不能回复外部窗口，用 team_manage 查看状态。",
         "parameters": {
             "type": "object",
             "properties": {
                 "to_agent": {
                     "type": ["string", "array"],
                     "items": {"type": "string"},
-                    "description": "目标成员。单个=私聊(非成员发出自动经 leader 转交)；数组或 [\"*\"]=群发(* 仅本团队并跳过自己，跨团队写 角色@窗口ID；非成员群发改投目标团队 leader)。支持 agent_name 或 agent_name@window_id，用 team_manage(list) 查",
+                    "description": "角色名或角色@窗口ID；数组群发，* 仅本队且跳过自己",
                 },
                 "message": {"type": "string", "description": "消息内容"},
-                "task_id": {"type": "string", "description": "可选，关联本团队已有任务编号。普通沟通省略。"},
+                "task_id": {"type": "string", "description": "关联本队已有任务，普通沟通省略"},
             },
             "required": ["to_agent", "message"],
         },
@@ -1040,12 +1040,9 @@ _TEAM_MANAGE_SCHEMA = {
     "function": {
         "name": "team_manage",
         "description": (
-            "团队管理(action 分发)。"
-            "list=查成员(任何窗口可只读，返回 agent_name@window_id)；"
-            "create=建团队(team_name/team_role 必填，members 可选；leader 与成员全新建窗口，当前窗口不切标签)；"
-            "add=拉成员入队(异步开窗；默认本团队，非成员须写 team_name；agent_name/role 必填；queued/pending_window=已提交)；"
-            "remove=移出成员(agent_name 必填，同名全移除，不能移自己；非成员须写 team_name)；"
-            "leave=退出(leader 退出自动移交；指定团队须写 team_name)。用 list 确认登记后再派单。"
+            "管理团队。list 跨窗口只读，返回 agent_name@window_id。create "
+            "为队长和成员新开窗口，不切标签。add 异步开窗，待 list 确认登记再派单。remove 同名全移除，不能移自己。leave"
+            " 时队长自动移交。"
         ),
         "parameters": {
             "type": "object",
@@ -1055,11 +1052,11 @@ _TEAM_MANAGE_SCHEMA = {
                     "enum": ["list", "create", "add", "remove", "leave"],
                     "description": "操作类型",
                 },
-                "team_name": {"type": "string", "description": "create 必填：团队名(对外展示)。add/remove/leave 可选：目标团队名(非成员必写)"},
-                "team_role": {"type": "string", "description": "create 必填：团队定位(一句话职责与目标)"},
+                "team_name": {"type": "string", "description": "create/leave 必填；增删默认本团队，非成员须指定"},
+                "team_role": {"type": "string", "description": "创建必填，职责与目标"},
                 "members": {
                     "type": "array",
-                    "description": "action=create 可选：初始成员角色清单 [{agent_name, description}]",
+                    "description": "创建时的初始成员",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -1070,9 +1067,9 @@ _TEAM_MANAGE_SCHEMA = {
                         "required": ["agent_name"],
                     },
                 },
-                "agent_name": {"type": "string", "description": "action=add/remove 必填：角色名（系统中存在的子代理名）"},
-                "role": {"type": "string", "description": "action=add 必填：本次分工，用于权限推导与上下文注入"},
-                "model_profile": {"type": "string", "description": "action=add 可选：新成员使用的模型档案 ID"},
+                "agent_name": {"type": "string", "description": "增删必填，使用已有子代理名"},
+                "role": {"type": "string", "description": "添加必填，用于权限推导和上下文注入"},
+                "model_profile": {"type": "string", "description": "添加成员的模型档案 ID"},
             },
             "required": ["action"],
         },

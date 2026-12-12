@@ -707,7 +707,6 @@ class ToolExecutor:
         """设置当前项目"""
         if self._builtin_tools:
             self._builtin_tools.set_current_project(project)
-            # 工具插件化：stage_files 已自包含，无需注入项目状态
             logger.info(f"[ToolExecutor] set_current_project({project})")
 
     def get_workdir(self) -> Optional[str]:

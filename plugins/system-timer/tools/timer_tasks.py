@@ -30,9 +30,8 @@ _TIMER_SCHEMA = {
     "function": {
         "name": "timer",
         "description": (
-            "定时/事件任务：到期或命中事件后自动向当前会话发消息(开启新一轮对话)。"
-            "时间触发用 delay_seconds/fire_at/interval_minutes；事件触发用 trigger=event + event + watch。"
-            "任务仅存内存，重启失效；仅当前会话生效，切换会话即取消。"
+            "定时或事件触发当前会话新一轮对话。仅存内存，重启或切会话失效。定时三选一：delay_seconds、fire_at、inter"
+            "val_minutes。事件用 trigger=event 和 event，可指定 watch。"
         ),
         "parameters": {
             "type": "object",
@@ -40,34 +39,33 @@ _TIMER_SCHEMA = {
                 "action": {
                     "type": "string",
                     "enum": ["create", "list", "cancel"],
-                    "description": "create=创建任务；list=列出当前会话的任务；cancel=取消任务",
+                    "description": "创建、列出或取消",
                 },
-                "prompt": {"type": "string", "description": "create 必填：到期后发给会话的消息"},
+                "prompt": {"type": "string", "description": "创建必填，触发时发送"},
                 "delay_seconds": {
                     "type": "integer",
-                    "description": "create 一次性：延迟秒数",
+                    "description": "延迟秒数",
                 },
                 "fire_at": {
                     "type": "string",
                     "description": (
-                        "create 一次性：'YYYY-MM-DD HH:MM[:SS]'(已过去报错)"
-                        "或 'HH:MM[:SS]'(今天已过转明天)"
+                        "YYYY-MM-DD HH:MM[:SS]（过去则拒绝）或 HH:MM[:SS]（过去则明天）"
                     ),
                 },
-                "interval_minutes": {"type": "integer", "description": "create 循环：间隔分钟数"},
+                "interval_minutes": {"type": "integer", "description": "循环间隔（分钟）"},
                 "mode": {
                     "type": "string",
                     "enum": ["queue", "skip", "hook"],
                     "description": (
-                        "create 可选：queue=流式中排队(默认)；skip=忽略；hook=静默注入上下文"
+                        "queue 排队（默认）/skip 跳过/hook 静默注入"
                     ),
                 },
-                "task_id": {"type": "string", "description": "cancel：任务 ID(创建时返回)"},
-                "all": {"type": "boolean", "description": "cancel：true=取消当前会话全部任务"},
+                "task_id": {"type": "string", "description": "取消目标 ID"},
+                "all": {"type": "boolean", "description": "取消当前会话全部任务"},
                 "trigger": {
                     "type": "string",
                     "enum": ["time", "event"],
-                    "description": "create 可选：time(默认)/event",
+                    "description": "time（默认）或 event",
                 },
                 "event": {
                     "type": "string",
@@ -79,28 +77,26 @@ _TIMER_SCHEMA = {
                         "session_changed",
                     ],
                     "description": (
-                        "create(trigger=event 必填)：stream_finished=回答结束；stream_started=开始回答；"
-                        "messages_updated=消息落盘；error_occurred=出错；session_changed=切会话"
+                        "事件触发必填"
                     ),
                 },
                 "watch": {
                     "type": "string",
                     "description": (
-                        "create(trigger=event 可选)：留空=当前会话；"
-                        "session:<id> / window:<id> / agent:<角色名>[@窗口ID] / *"
+                        "默认当前会话；session:<id>/window:<id>/agent:<角色名>[@窗口ID]/*"
                     ),
                 },
                 "repeat": {
                     "type": "boolean",
-                    "description": "create(trigger=event 可选)：true=每次命中都触发，默认一次",
+                    "description": "事件重复触发，默认仅一次",
                 },
                 "cooldown_seconds": {
                     "type": "integer",
-                    "description": "repeat=true 时最小触发间隔，默认 5 秒",
+                    "description": "重复事件最短间隔，默认 5 秒",
                 },
                 "max_fires": {
                     "type": "integer",
-                    "description": "repeat=true 时最大触发次数，默认 100，上限 1000",
+                    "description": "重复事件次数上限，默认 100，最多 1000",
                 },
             },
             "required": ["action"],
