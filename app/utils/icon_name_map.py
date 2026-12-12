@@ -26,7 +26,6 @@ ICON_NAME_TO_FILE = {
     "folder": "folder.svg",
     "fox_bg": "fox_bg.png",
     "gauge": "gauge.svg",
-    "gitee": "gitee.svg",
     "hammer": "hammer.svg",
     "hooks": "hooks.svg",
     "house": "house.svg",

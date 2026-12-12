@@ -25,7 +25,7 @@ class _Item(QObject):
 
 @pytest.fixture
 def guide(qtbot, monkeypatch):
-    cfg = SimpleNamespace(secret_mode=_Item("none"), gitee_bound=_Item(False), gitee_user_owner=_Item(""))
+    cfg = SimpleNamespace(secret_mode=_Item("none"), personal_cloud_connected=_Item(False))
     # 仅替代引导页读取的配置，保留全局主题与字体所用的 Settings。
     monkeypatch.setattr(onboarding, "Settings", SimpleNamespace(get_instance=lambda: cfg))
     widget = onboarding.FirstRunGuide()
@@ -52,13 +52,15 @@ def test_preferences_follow_changes(guide):
     assert "明文" in guide.key_status.text()
     guide.cfg.secret_mode.change("password")
     assert "密码加密" in guide.key_status.text()
-    guide.cfg.gitee_bound.change(True)
-    guide.cfg.gitee_user_owner.change("test-owner")
-    assert "test-owner" in guide.account_status.text()
-    assert guide.account_button.text() == "管理账户"
-    guide.cfg.gitee_bound.change(False)
-    assert guide.account_button.text() == "绑定账户"
-    assert "test-owner" not in guide.account_status.text()
+    opened = QSignalSpy(guide.openAccount)
+    assert "OneDrive" in guide.account_status.text()
+    guide.account_button.click()
+    assert len(opened) == 1
+    guide.cfg.personal_cloud_connected.change(True)
+    assert "已连接" in guide.account_status.text()
+    assert guide.account_button.text() == "管理同步"
+    guide.cfg.personal_cloud_connected.change(False)
+    assert guide.account_button.text() == "配置同步"
 
 
 @pytest.mark.parametrize("safe", [False, True])

@@ -6,7 +6,7 @@ ToolExecutor），因此与 ui_core 的同名能力**不能直接复用 provider
 host 形状不同，数据源解析路径也不同。本模块按 ToolExecutor / BuiltinTools
 实际持有的引用逐条实现，语义与 ui_core 对齐。
 
-已覆盖：窗口级 KV、LSP、MCP、Gitee、子智能体、团队读写、工具读写与注入、
+已覆盖：窗口级 KV、LSP、MCP、子智能体、团队读写、工具读写与注入、
 模型元数据 / schema / 配置、会话读写、agent 读取、工作目录、上下文压缩、
 插件 logger。
 """
@@ -55,10 +55,6 @@ def register(registry) -> None:
             return MCPClientManager.get_instance()
         except Exception:
             return None
-
-    def _gitee(host: Any):
-        bt = getattr(host, "_builtin_tools", None)
-        return getattr(bt, "gitee_upload", None) if bt is not None else None
 
     def _subagent(host: Any):
         """子智能体窗口服务（按 ToolExecutor 所属窗口查插件注册的门面）。"""
@@ -672,8 +668,6 @@ def register(registry) -> None:
     registry.register("action.queue", _action_queue, surface="tool", owner="core:tool")
     registry.register("lsp.query", _lsp, surface="tool", owner="core:tool")
     registry.register("mcp.call", _mcp, surface="tool", owner="core:tool")
-    registry.register("net.upload", _gitee, surface="tool", owner="core:tool")
-    registry.register("net.download", net_sync.net_download, surface="tool", owner="core:net")
     registry.register("subagent.run", _subagent, surface="tool", owner="core:tool")
     registry.register("process.policy", process_core.process_policy, surface="tool", owner="core:tool")
     registry.register("process.start", process_core.process_start, surface="tool", owner="core:tool")

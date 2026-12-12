@@ -21,7 +21,6 @@
 
 | 项 | 结论 | 依据 | 重做注意 |
 |---|---|---|---|
-| **gitee 卡片惰性 import** | 已回退 | 惰性化只是把 import 从模块加载期挪到首次使用期，净省 10ms 而非 37.5ms | 惰性化必须**同时**改调用点与定义。半成品的典型特征是 `QTimer.singleShot(0, self._xxx)` 里的方法未定义——用 `grep -nE "singleShot\([0-9]+, *self\._"` 批量扫 |
 | **迁移函数下沉** | 已回退 | 净省 8ms 且不可靠 | 只对源码运行有效；打包版（frozen）路径不同，收益不可移植。跨运行方式不同的优化要分别验证 |
 | **TrayManager 延后创建** | 已回退 | 挪出关键路径，不是消除 | 静态 `QTimer.singleShot` + 局部闭包持 `self`：窗口在 next-tick 前销毁则闭包访问已删对象。用 `QTimer(self)` 或 `singleShot(msec, receiver, slot)` 重载 |
 

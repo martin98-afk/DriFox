@@ -89,7 +89,7 @@ def _three_way_pick(local_value: object, remote_value: object, base_value: objec
 
     返回 "local"/"remote" 或 None（需 t 裁决）。基于实际值比较而非条目 h：
     网页带外编辑改值不 bump h/t，h 判据对它失明（真实事故：2026-11-16
-    用户在 Gitee 网页改主题被本机启动合并覆盖回推）。缺值哨兵 _MISSING
+    用户在 云端改主题被本机启动合并覆盖回推）。缺值哨兵 _MISSING
     参与比较：新增/删除语义天然覆盖。调用方需先排除墓碑条目（两侧任一为墓碑
     时不做值三方，墓碑语义由专门特判与 t 裁决处理）；种子同理由前置特判消化。
     """

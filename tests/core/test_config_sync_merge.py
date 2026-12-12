@@ -112,7 +112,8 @@ def svc(tmp_path, monkeypatch):
     monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
     service = cs.ConfigSyncService.get_instance()
     service._state = "idle"
-    service._token = "token"
+    service._drive = MagicMock()
+    service._drive.put.return_value = True, "new_sha"
     service._owner = "owner"
     service._initial_sync_completed = True
     service._config_remote_sha = None
@@ -166,21 +167,12 @@ class TestUploadUnit:
         assert client.post.call_count == 0
         assert client.get.call_count == 0
 
-    def test_remote_already_has_content_skips_write(self, svc):
-        """待上传字节的 blob sha 与 base 相同 → 远端已是这份内容，不写"""
-        (svc._user_custom_path / "x.txt").write_text("v1", encoding="utf-8")
-        payload = fp.build_stable_zip(
-            svc._user_custom_path,
-            sync_meta=svc._dir_sync_meta("user-custom", fp.dir_manifest(svc._user_custom_path)),
-        )
-        svc._custom_remote_sha = fp.git_blob_sha(payload)
-        client = MagicMock()
-
-        ok = svc._upload_unit("user-custom", "drifox/user-custom.zip", svc._user_custom_path, client)
-
-        assert ok is True
-        assert client.put.call_count == 0
-        assert client.post.call_count == 0
+    def test_clean_version_skips_write(self, svc):
+        svc._config_path.write_text('{"UI": {}}', encoding="utf-8")
+        svc._config_remote_sha = "opaque-etag"
+        svc._content_hashes["app.config"] = svc._unit_content_hash("app.config", svc._config_path)
+        assert svc._upload_unit("app.config", "remote", svc._config_path, MagicMock())
+        svc._drive.put.assert_not_called()
 
     def test_dir_without_meta_forces_migration_upload(self, svc):
         """目录还没有条目表（旧版本升级上来）→ 即使内容指纹未变也要传一次带元数据的包
@@ -193,13 +185,10 @@ class TestUploadUnit:
         assert not svc._dir_meta_path("user-custom").exists()
 
         client = MagicMock()
-        client.get.side_effect = [
-            _resp(200, {"sha": "old_sha"}),  # _get_remote_file_sha
-        ]
-        client.put.return_value = _resp(200, {"content": {"sha": "new_sha"}})
+        svc._drive.stat.return_value = "old_sha"
 
         assert svc._upload_unit("user-custom", "drifox/user-custom.zip", svc._user_custom_path, client) is True
-        assert client.put.call_count == 1
+        assert len([c for c in svc._drive.put.call_args_list if "/conflicts/" not in c.args[0]]) == 1
         assert svc._dir_meta_path("user-custom").exists()
 
     def test_diverged_remote_is_merged_not_overwritten(self, svc, tmp_path):
@@ -217,11 +206,8 @@ class TestUploadUnit:
         remote_b64 = _zip_b64(remote_dir)
 
         client = MagicMock()
-        client.get.side_effect = [
-            _resp(200, {"sha": "live_sha"}),  # _get_remote_file_sha
-            _resp(200, {"content": remote_b64, "sha": "live_sha"}),  # _read_remote_bytes
-        ]
-        client.put.return_value = _resp(200, {"content": {"sha": "new_sha"}})
+        svc._drive.stat.return_value = "live_sha"
+        svc._drive.read.return_value = base64.b64decode(remote_b64), "live_sha"
 
         ok = svc._upload_unit("user-custom", "drifox/user-custom.zip", svc._user_custom_path, client)
 
@@ -236,7 +222,7 @@ class TestUploadUnit:
         assert len(archived) == 1
         assert archived[0].read_text(encoding="utf-8") == "remote"
         # 合并后确实发起了写入（把合并结果推回云端）
-        assert client.put.call_count == 1
+        assert len([c for c in svc._drive.put.call_args_list if "/conflicts/" not in c.args[0]]) == 1
 
     def test_conflict_archived_outside_business_dir(self, svc, tmp_path):
         """冲突副本不落业务目录（插件会误读），改落 conflicts/ 并推到远端独立目录"""
@@ -247,12 +233,8 @@ class TestUploadUnit:
         remote_dir.mkdir()
         (remote_dir / "a.txt").write_text("remote", encoding="utf-8")
         client = MagicMock()
-        client.get.side_effect = [
-            _resp(200, {"sha": "live_sha"}),
-            _resp(200, {"content": _zip_b64(remote_dir), "sha": "live_sha"}),
-        ]
-        client.put.return_value = _resp(200, {"content": {"sha": "new_sha"}})
-        client.post.return_value = _resp(201, {"content": {"sha": "conflict_sha"}})
+        svc._drive.stat.return_value = "live_sha"
+        svc._drive.read.return_value = base64.b64decode(_zip_b64(remote_dir)), "live_sha"
 
         assert svc._upload_unit("user-custom", "drifox/user-custom.zip", svc._user_custom_path, client) is True
 
@@ -261,8 +243,8 @@ class TestUploadUnit:
         # 本地留档在 conflicts/
         assert list((tmp_path / "conflicts").rglob("a.txt"))
         # 远端也收到一份归档，路径在业务 zip 之外（新路径走 POST 新建）
-        urls = [c.args[0] for c in client.post.call_args_list if c.args]
-        assert any("/contents/drifox/conflicts/" in u for u in urls)
+        urls = [c.args[0] for c in svc._drive.put.call_args_list if c.args]
+        assert any("drifox/conflicts/" in u for u in urls)
 
     def test_no_base_still_merges_instead_of_overwrite(self, svc, tmp_path):
         """没有 base（新机器 / sha 缓存被清）且远端已有内容 → 必须合并，不能直接覆盖"""
@@ -271,11 +253,8 @@ class TestUploadUnit:
         remote_dir.mkdir()
         (remote_dir / "theirs.txt").write_text("cloud-only", encoding="utf-8")
         client = MagicMock()
-        client.get.side_effect = [
-            _resp(200, {"sha": "live_sha"}),
-            _resp(200, {"content": _zip_b64(remote_dir), "sha": "live_sha"}),
-        ]
-        client.put.return_value = _resp(200, {"content": {"sha": "new_sha"}})
+        svc._drive.stat.return_value = "live_sha"
+        svc._drive.read.return_value = base64.b64decode(_zip_b64(remote_dir)), "live_sha"
 
         ok = svc._upload_unit("user-custom", "drifox/user-custom.zip", svc._user_custom_path, client)
 
@@ -305,17 +284,14 @@ class TestUploadUnit:
         remote_b64 = base64.b64encode(json.dumps(remote).encode("utf-8")).decode("utf-8")
 
         client = MagicMock()
-        client.get.side_effect = [
-            _resp(200, {"sha": "live_sha"}),  # _get_remote_file_sha
-            _resp(200, {"content": remote_b64, "sha": "live_sha"}),  # _read_remote_bytes
-        ]
-        client.put.return_value = _resp(200, {"content": {"sha": "new_sha"}})
+        svc._drive.stat.return_value = "live_sha"
+        svc._drive.read.return_value = base64.b64decode(remote_b64), "live_sha"
 
         assert svc._upload_unit("app.config", "drifox/app.config", svc._config_path, client) is True
 
         data = json.loads(svc._config_path.read_text(encoding="utf-8"))
         assert data["UI"]["FontSize"] == "18"
-        assert client.put.call_count == 1
+        assert len([c for c in svc._drive.put.call_args_list if "/conflicts/" not in c.args[0]]) == 1
 
     def test_put_conflict_does_not_retry_overwrite(self, svc, share_file_provider):
         """PUT 报 sha 冲突时不重试覆盖：必须放弃本次写入，等下一轮合并"""
@@ -324,14 +300,14 @@ class TestUploadUnit:
         path.write_text("[]", encoding="utf-8")
         svc._ext_remote_sha["file:share_records"] = "base_sha"
         client = MagicMock()
-        client.get.return_value = _resp(200, {"sha": "base_sha"})
-        client.put.return_value = _resp(409, {"message": "sha does not match"})
+        svc._drive.stat.return_value = "base_sha"
+        svc._drive.put.return_value = False, None
 
         ok = svc._upload_unit("ext:file:share_records", "drifox/share_records.json", path, client)
 
         assert ok is False
         # 只发了一次 PUT，没有「拉最新 sha 再覆盖」的第二次写
-        assert client.put.call_count == 1
+        assert len([c for c in svc._drive.put.call_args_list if "/conflicts/" not in c.args[0]]) == 1
 
     def test_provider_not_pushed_with_config_change(self, svc):
         """app.config 变脏不再搭车推送 provider（1.6MB 空转的根因）"""
@@ -351,7 +327,7 @@ class TestUploadUnit:
             svc._config_path.write_text(json.dumps({"UI": {}}), encoding="utf-8")
             svc._config_dirty = True
             svc._ext_dirty = {}
-            with patch.object(svc, "_sync_token", return_value=True):
+            with patch.object(svc, "_drive", MagicMock()):
                 with patch.object(svc, "_upload_unit", return_value=True) as mock_unit:
                     svc._do_upload()
             called_units = [c[0][0] for c in mock_unit.call_args_list]
@@ -745,7 +721,7 @@ class TestDownloadMerge:
 class TestOutOfBandEdit:
     """带外编辑值三方判定（2026-11-16 网页改主题被启动合并覆盖回推）。
 
-    用户在 Gitee 网页改 app.config：只改值、不 bump t/h、clock 甚至倒退
+    用户在 云端改 app.config：只改值、不 bump t/h、clock 甚至倒退
     （网页底稿是旧版本）。纯 LWW 下这种改动必败；值三方判定（base 业务
     配置副本）让「只有远端动了值」的条目直接采纳远端。
     """
@@ -968,7 +944,7 @@ def devices(tmp_path, monkeypatch):
         root.mkdir(exist_ok=True)
         monkeypatch.setattr(cs, "get_app_data_dir", lambda: root)
         service = cs.ConfigSyncService()
-        service._owner = service._token = "test"
+        service._drive = MagicMock()
         service._get_remote_file_sha = lambda path, client=None: fp.git_blob_sha(cloud[path]) if path in cloud else None
         service._read_remote_bytes = lambda path, client=None: (cloud[path], fp.git_blob_sha(cloud[path]))
 
@@ -1073,7 +1049,6 @@ def test_offline_change_is_scheduled_after_restart(devices, share_file_provider)
     path.write_bytes(b'[{"id": 1, "title": "offline"}]')
     service = open_device("b")
     service._config_remote_sha = "cfg"
-    service._prepare_read_token = lambda: True
     get_sha = service._get_remote_file_sha
     service._get_remote_file_sha = lambda path, client=None: "cfg" if path == cs.REMOTE_PATH else get_sha(path)
     service._check_remote_file = lambda path: path in cloud
@@ -1082,7 +1057,7 @@ def test_offline_change_is_scheduled_after_restart(devices, share_file_provider)
         retry.assert_called()
     assert service._ext_dirty["file:share_records"]
     service._initial_sync_completed = True
-    with patch.object(service, "_sync_token", return_value=True):
+    with patch.object(service, "_drive", MagicMock()):
         assert service._do_upload()
     assert json.loads(cloud[share_file_provider.remote_path]) == [{"id": 1, "title": "offline"}]
     assert not service._ext_dirty["file:share_records"]
@@ -1094,7 +1069,6 @@ def test_failed_assistant_download_marks_round_incomplete(svc):
     provider = cs.SyncContentProvider("assistant_hub", "助手", str(svc._user_custom_path), "assistant.zip")
     svc._config_remote_sha = "unchanged"
     with (
-        patch.object(svc, "_prepare_read_token", return_value=True),
         patch.object(cs, "list_sync_content_providers", return_value=[provider]),
         patch.object(svc, "_get_remote_file_sha", return_value="unchanged"),
         patch.object(svc, "_check_remote_file", side_effect=lambda path: path == provider.remote_path),
@@ -1136,7 +1110,7 @@ def test_records_disk_failure_can_retry_same_remote_version(svc, share_file_prov
 
 
 def test_invalid_local_config_is_not_uploaded(svc):
-    svc._config_path.write_bytes(b'{"Gitee":')
+    svc._config_path.write_bytes(b'{"UI":')
     client = MagicMock()
     assert not svc._upload_unit("app.config", "drifox/app.config", svc._config_path, client)
     client.post.assert_not_called()

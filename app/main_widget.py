@@ -417,172 +417,6 @@ class _ProjectExportThread(QThread):
             self.exportDone.emit("", str(e))
 
 
-class _ProjectUploadThread(QThread):
-    """后台线程：上传 .drifox_project 文件到 Gitee，避免 UI 冻结。
-
-    finished 信号携带 (url, error)，二者有且仅有一个非空。
-    """
-
-    finished = pyqtSignal(str, str)
-
-    def __init__(self, zip_path: str):
-        super().__init__()
-        self._zip_path = zip_path
-
-    def run(self):
-        try:
-            from app.core.net.gitee_uploader import GiteeUploader
-
-            uploader = GiteeUploader.get_instance()
-            if not uploader.is_configured():
-                self.finished.emit("", "Gitee 未配置（缺少 token/owner/repo）")
-                return
-
-            url, err = uploader.upload_file(self._zip_path)
-            if err:
-                self.finished.emit("", err)
-            else:
-                self.finished.emit(url, "")
-        except Exception as e:
-            self.finished.emit("", str(e))
-
-
-class _ProjectExportChoiceDialog(MaskDialogBase):
-    """项目导出方式选择弹框 — 导出前选择方式，而非导出后展示选项
-
-    提供：💾 导出到本地 / 🔗 导出为URL链接
-    """
-
-    EXPORT_LOCAL = 1
-    EXPORT_UPLOAD = 2
-
-    exportChosen = pyqtSignal(int)  # 携带 EXPORT_LOCAL 或 EXPORT_UPLOAD
-
-    def __init__(self, project_name: str, parent=None):
-        super().__init__(parent)
-        self._project_name = project_name
-        self._init_ui()
-
-    def _init_ui(self):
-        Colors.refresh()
-        self.setShadowEffect(60, (0, 10), QColor(0, 0, 0, 100))
-        self.setClosableOnMaskClicked(True)
-        self.setDraggable(True)
-        self.setMaskColor(QColor(0, 0, 0, 76))
-
-        self.widget.setObjectName("projectExportChoiceDialog")
-        self.widget.setStyleSheet(f"""
-            #projectExportChoiceDialog {{
-                background-color: {Colors.CONTENT_BG};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 8px;
-            }}
-        """)
-
-        layout = QVBoxLayout(self.widget)
-        layout.setContentsMargins(24, 24, 24, 20)
-        layout.setSpacing(12)
-
-        # 标题
-        title_label = BodyLabel(f"📦 导出项目「{self._project_name}」", self.widget)
-        title_label.setStyleSheet(
-            f"color: {Colors.TEXT_PRIMARY}; background: transparent; {get_font_family_css()} {font_size_css(16)}"
-        )
-        layout.addWidget(title_label)
-
-        hint_label = CaptionLabel("选择导出方式：", self.widget)
-        hint_label.setStyleSheet(
-            f"color: {Colors.TEXT_MUTED}; background: transparent; "
-            f"{get_font_family_css()} {font_size_css(11)}; padding-left: 2px;"
-        )
-        layout.addWidget(hint_label)
-
-        layout.addSpacing(4)
-
-        # 统一按钮样式
-        btn_style = f"""
-            QPushButton {{
-                background-color: {Colors.CARD_BG.format(alpha=180)};
-                color: {Colors.TEXT_PRIMARY};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 8px;
-                padding: 8px 16px;
-                text-align: left;
-                {get_font_family_css()} {font_size_css(14)}
-            }}
-            QPushButton:hover {{
-                background-color: {Colors.HOVER_BG};
-                border-color: {Colors.INFO};
-            }}
-        """
-
-        # 导出到本地
-        local_btn = QPushButton(get_icon("save"), "导出到本地", self.widget)
-        local_btn.setCursor(Qt.PointingHandCursor)
-        local_btn.setFixedHeight(56)
-        local_btn.setStyleSheet(btn_style)
-        local_btn.clicked.connect(lambda: (self.close(), self.exportChosen.emit(self.EXPORT_LOCAL)))
-        layout.addWidget(local_btn)
-
-        local_hint = CaptionLabel("直接导出到默认路径，自动打开文件夹", self.widget)
-        local_hint.setStyleSheet(
-            f"color: {Colors.TEXT_MUTED}; background: transparent; "
-            f"{get_font_family_css()} {font_size_css(10)}; padding-left: 4px;"
-        )
-        layout.addWidget(local_hint)
-
-        # 导出为URL链接
-        url_btn = QPushButton(get_icon("link"), "导出为URL链接", self.widget)
-        url_btn.setCursor(Qt.PointingHandCursor)
-        url_btn.setFixedHeight(56)
-        url_btn.setStyleSheet(btn_style)
-        url_btn.clicked.connect(lambda: (self.close(), self.exportChosen.emit(self.EXPORT_UPLOAD)))
-        layout.addWidget(url_btn)
-
-        url_hint = CaptionLabel("导出后自动上传到 Gitee 并复制分享链接", self.widget)
-        url_hint.setStyleSheet(
-            f"color: {Colors.TEXT_MUTED}; background: transparent; "
-            f"{get_font_family_css()} {font_size_css(10)}; padding-left: 4px;"
-        )
-        layout.addWidget(url_hint)
-
-        layout.addStretch()
-
-        # 取消按钮
-        cancel_btn = PushButton("取消", self.widget)
-        cancel_btn.setStyleSheet(f"""
-            PushButton {{
-                background-color: {Colors.CARD_BG.format(alpha=180)};
-                color: {Colors.TEXT_PRIMARY};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 6px;
-                padding: 4px 20px;
-                {font_size_css(12)}
-            }}
-            PushButton:hover {{
-                background-color: {Colors.HOVER_BG};
-                border-color: {Colors.BORDER_ACCENT};
-            }}
-        """)
-        cancel_btn.clicked.connect(self.close)
-        btn_layout = QHBoxLayout()
-        btn_layout.addStretch()
-        btn_layout.addWidget(cancel_btn)
-        layout.addLayout(btn_layout)
-
-        self.widget.setFixedSize(400, 320)
-        self._center_widget()
-
-    def _center_widget(self):
-        x = max(0, (self.width() - self.widget.width()) // 2)
-        y = max(0, (self.height() - self.widget.height()) // 2)
-        self.widget.move(x, y)
-
-    def resizeEvent(self, e):
-        super().resizeEvent(e)
-        self._center_widget()
-
-
 class _ProjectImportOptionDialog(MaskDialogBase):
     """项目导入选项弹框 — 与 ImportOptionDialog 一致的 MaskDialogBase 风格
 
@@ -3038,13 +2872,6 @@ class OpenAIChatToolWindow(ToolWindow):
         # 复制/分支窗口的 _valid_configs（含模型列表）已在 _duplicate_window 中
         # 从源窗口直接复制，不需要再重新拉取模型列表，避免冗余网络请求和日志
         if not getattr(self, "_is_duplicate_window", False):
-            # 设置弹窗在 3500ms 构建，提醒在 5s 后弹（确保弹窗已就绪）
-            self._deferred_queue.register(
-                "gitee_sync_reminder",
-                lambda: self._safe_timer_call(self._check_gitee_sync_reminder),
-                priority="idle",
-                delay_ms=5000,
-            )
             # 密码加密模式：本机无记住的密码 → 弹窗解锁（早于模型列表刷新）
             self._deferred_queue.register(
                 "secret_unlock",
@@ -3536,7 +3363,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # 监听技能配置变更（启用/禁用），确保多窗口同步
         self._reg_sig(self.cfg.llm_enabled_skills.valueChanged, self._on_skills_config_changed)
 
-        # Gitee 配置同步完成后刷新服务商配置，尚无选择的窗口可取得同步后的默认模型。
+        # 云同步完成后刷新服务商配置，尚无选择的窗口可取得同步后的默认模型。
         # 不用 valueChanged 监听（llm_selected_model 全项目无监听器，且直接监听会破坏
         # 多窗口各自选择独立模型），改为同步服务在配置全部写回内存后一次性通知。
         # ★ 关键：PyQt 不会自动断开 singleton → window 的跨对象连接（widget 销毁
@@ -3548,11 +3375,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 ConfigSyncService.get_instance().settingsRestored,
                 self._apply_synced_model_selection,
             )
-            # Gitee token 真失效（syncDone 含"已失效"）→ 触发全局「重新绑定」提醒
-            self._reg_sig(
-                ConfigSyncService.get_instance().syncDone,
-                self._on_gitee_sync_done,
-            )
+            self._reg_sig(ConfigSyncService.get_instance().syncDone, self._on_cloud_sync_done)
             # 启动恢复：设置大卡懒构建（3500ms 预热已移除），云同步不能等
             # 用户打开设置卡片；延迟 1.5s 后台取 token 后自动 enable
             _sync_svc = ConfigSyncService.get_instance()
@@ -4965,6 +4788,9 @@ class OpenAIChatToolWindow(ToolWindow):
         # 全局注册的处理器
         if FunctionCommandHandlers.has(name):
             return True
+        from app.plugins.session_events import command_listener
+        if command_listener(name):
+            return True
         # 硬编码内置命令
         if name in ("new", "new-window", "branch"):
             return True
@@ -5027,6 +4853,11 @@ class OpenAIChatToolWindow(ToolWindow):
                     method(args)
                     return True
 
+            from app.plugins.session_events import dispatch_command
+
+            if dispatch_command(self, command_name, args):
+                return True
+
             # 回退到全局注册的处理器（兼容旧代码路径）
             handler = FunctionCommandHandlers.get(command_name)
             if handler:
@@ -5034,10 +4865,6 @@ class OpenAIChatToolWindow(ToolWindow):
                 return True
 
             # 回退到内置处理器（用于兼容旧命令或未注册的 function 命令）
-            from app.plugins.session_events import dispatch_command
-
-            if dispatch_command(self, command_name, args):
-                return True
             if command_name == "new":
                 self._create_new_session(close_history=True)
                 return True
@@ -8810,44 +8637,9 @@ class OpenAIChatToolWindow(ToolWindow):
         except Exception:
             logger.exception("[SecretUnlock] 重置后刷新模型配置失败")
 
-    def _check_gitee_sync_reminder(self):
-        """（委托全局卡片控制器 GlobalCardController）"""
-        from app.widgets.cards.global_card_controller import get_global_card_controller
-
-        if _state_get("first_run_guide") == "active":
-            return
-        cc = get_global_card_controller()
-        if cc is not None:
-            cc.check_gitee_sync_reminder()
-
-    def _on_gitee_sync_done(self, success: bool, message: str):
-        """Gitee 同步完成：token 真失效（含"已失效"）时延迟弹出「重新绑定」提醒
-
-        仅 ConfigSyncService.syncDone(False, "…已失效…") 触发；网络异常
-        （"刷新失败（网络异常）"）等其他失败不算失效，不弹。
-        延迟 5s 确保设置弹窗已构建（与 _check_gitee_sync_reminder 同一节奏）。
-        """
-        if success:
-            # 同步过来的配置可能是密码加密的：本机没密码就提示解锁
-            if getattr(self.cfg, "secrets_locked", False):
-                QTimer.singleShot(500, lambda: self._safe_timer_call(self._check_secret_unlock))
-            return
-        if "已失效" not in message:
-            return  # 网络异常/未授权等其他失败不触发失效提醒
-        QTimer.singleShot(5000, lambda: self._safe_timer_call(self._check_gitee_token_invalid_reminder))
-
-    def _check_gitee_token_invalid_reminder(self):
-        """（委托全局卡片控制器 GlobalCardController）"""
-        from app.widgets.cards.global_card_controller import get_global_card_controller
-
-        cc = get_global_card_controller()
-        if cc is not None:
-            cc.check_gitee_token_invalid_reminder()
-
-    def _dismiss_gitee_reminder(self, infobar):
-        """提醒中点击「不再提醒」：持久化设置并关闭"""
-        self.cfg.set(self.cfg.gitee_sync_remind, False, save=True)
-        infobar.close()
+    def _on_cloud_sync_done(self, success: bool, message: str):
+        if success and getattr(self.cfg, "secrets_locked", False):
+            QTimer.singleShot(500, lambda: self._safe_timer_call(self._check_secret_unlock))
 
     def _on_provider_edit_saved(self, provider_name: str, provider_info: dict, is_new: bool = False):
         """（委托全局卡片控制器 GlobalCardController）"""
@@ -10861,7 +10653,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # 合并 scope：同一批次（30ms debounce 窗口）出现多种变更类型时合并为
         # 全量（哨兵 _BATCH_SCOPE_FULL）。不得折叠为 "theme"——
         # _apply_runtime_ui_settings(scope="theme") 只刷颜色块、跳过字体块，
-        # 折叠会把同批的字体/字号刷新吞掉（Gitee 同步一次写回主题+字体+字号
+        # 折叠会把同批的字体/字号刷新吞掉（云同步一次写回主题+字体+字号
         # 多项的经典场景）。哨兵存在原因：None 双义（无待刷/全量），
         # 已合并全量后若继续用 None 表示，会被后续 scope 当成「本批第一个」覆盖。
         cls = type(self)
@@ -11689,7 +11481,7 @@ class OpenAIChatToolWindow(ToolWindow):
             is_color = False
 
         # ── 幂等跳过：字体族/字号未变则跳过对应块 ──
-        # 与颜色缓存同理。Gitee 同步场景下 LLMSettingsCard 监听链
+        # 与颜色缓存同理。云同步场景下 LLMSettingsCard 监听链
         # （30ms debounce）与同步服务兜底（150ms 分片）会对同一次字体变更各刷一遍；
         # 字体块含 findChildren 全树 + MessageCard 重渲，无哨兵即双跑（多窗口 ×2）。
         _not_seen = object()  # 哨兵默认值：属性未设时保证与任何配置值不等
@@ -13079,7 +12871,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
             controller = get_global_card_controller()
             if controller is not None:
-                guide.openAccount.connect(controller.open_gitee_settings)
+                guide.openAccount.connect(controller.open_personal_settings)
                 guide.openSecrets.connect(controller.open_secret_settings)
                 guide.openSecurity.connect(lambda: controller.open_settings("security"))
             guide.finished.connect(self._finish_first_run_guide)
@@ -22435,6 +22227,7 @@ class OpenAIChatToolWindow(ToolWindow):
         ephemeral: bool = False,
         attachment_paths=None,
         session_ticket=None,
+        session_input=None,
     ):
         """发送消息（用户主动发送 / 系统自动发送共用）。
 
@@ -22710,6 +22503,7 @@ class OpenAIChatToolWindow(ToolWindow):
         assistant_card._turn_id = turn_id
         if session_ticket:
             assistant_card._session_ticket = session_ticket
+            assistant_card._session_input = session_input
 
         # 先设置当前卡片（必须在 send_message 之前，否则回调触发时 _current_assistant_card 为 None）
         self._reply_token = object()
@@ -22851,7 +22645,7 @@ class OpenAIChatToolWindow(ToolWindow):
             from app.plugins.session_events import sid_of, valid
 
             ticket = getattr(assistant_card, "_session_ticket", None)
-            if not ticket or not valid(ticket, sid_of(self)):
+            if not ticket or not valid(ticket, sid_of(self)) or self._pending_message_queue:
                 self._is_streaming = False
                 self._toggle_send_stop(False)
                 self._discard_deferred_cards(assistant_card, user_card)
@@ -22934,6 +22728,8 @@ class OpenAIChatToolWindow(ToolWindow):
         # 系统驱动的 ephemeral 消息：不进排队、不渲染气泡、只进本轮请求
         if ephemeral:
             engine_kwargs["_ephemeral"] = True
+            if hook_event == "SessionIdle":
+                engine_kwargs["_session_input"] = (ticket, assistant_card._session_input)
             # 只有 ephemeral 消息的会话也允许落库（否则切走再回来对话消失）
             cur = self.session_manager.get_current_session() if self.session_manager else None
             if cur is not None:
@@ -26529,30 +26325,16 @@ class OpenAIChatToolWindow(ToolWindow):
                 # C++ 对象已被 deleteLater 销毁，清理 Python 引用后继续
                 self._export_thread = None
 
-        # 先弹出选择对话框，再根据选择执行导出
-        dialog = _ProjectExportChoiceDialog(project_name, parent=self.window())
+        root_dir = ""
+        if self.backend and self.backend.session_store:
+            root_dir = self._build_project_root_dir_map([project_name]).get(project_name, "")
+        self._export_thread = _ProjectExportThread(self.history_manager, project_name, root_dir)
+        self._export_thread.exportDone.connect(lambda zp, err: self._on_project_export_done(zp, err, project_name))
+        self._export_thread.finished.connect(self._export_thread.deleteLater)
+        self._export_thread.finished.connect(lambda: setattr(self, "_export_thread", None))
+        self._export_thread.start()
 
-        def _on_choice(mode: int):
-            # 获取项目根目录
-            root_dir = ""
-            if self.backend and self.backend.session_store:
-                root_dir_map = self._build_project_root_dir_map([project_name])
-                root_dir = root_dir_map.get(project_name, "")
-
-
-            # 后台线程导出 ZIP，避免大项目阻塞 UI
-            self._export_thread = _ProjectExportThread(self.history_manager, project_name, root_dir)
-            self._export_thread.exportDone.connect(
-                lambda zp, err, m=mode, pn=project_name: self._on_project_export_done(zp, err, pn, m)
-            )
-            self._export_thread.finished.connect(self._export_thread.deleteLater)
-            self._export_thread.finished.connect(lambda: setattr(self, "_export_thread", None))
-            self._export_thread.start()
-
-        dialog.exportChosen.connect(_on_choice)
-        dialog.exec_()
-
-    def _on_project_export_done(self, zip_path: str, error: str, project_name: str, mode: int):
+    def _on_project_export_done(self, zip_path: str, error: str, project_name: str):
         """后台导出完成回调（主线程）"""
 
         if error:
@@ -26564,10 +26346,7 @@ class OpenAIChatToolWindow(ToolWindow):
             )
             return
 
-        if mode == _ProjectExportChoiceDialog.EXPORT_LOCAL:
-            self._on_export_local(zip_path, project_name)
-        elif mode == _ProjectExportChoiceDialog.EXPORT_UPLOAD:
-            self._on_export_upload(zip_path, project_name)
+        self._on_export_local(zip_path, project_name)
 
     def _on_export_local(self, zip_path: str, project_name: str):
         """导出到本地：保存到默认路径，自动打开文件夹"""
@@ -26596,61 +26375,6 @@ class OpenAIChatToolWindow(ToolWindow):
                 duration=3000,
                 parent=TabManagerWindow.get_instance() or self.window(),
             )
-
-    def _on_export_upload(self, zip_path: str, project_name: str):
-        """导出并上传到 Gitee，复制分享链接（异步，不卡 UI）"""
-        # 先检查 Gitee 是否配置（快速检查，不涉及网络请求）
-        from app.core.net.gitee_uploader import GiteeUploader
-
-        uploader = GiteeUploader.get_instance()
-        if not uploader.is_configured():
-            InfoBar.warning(
-                title="",
-                content="Gitee 未配置（缺少 token/owner/repo），文件已保存到本地",
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-            )
-            self._on_export_local(zip_path, project_name)
-            return
-
-        # 启动后台上传线程
-        self._upload_thread = _ProjectUploadThread(zip_path)
-        self._upload_thread.finished.connect(
-            lambda url, err: self._on_upload_finished(url, err, zip_path, project_name)
-        )
-        self._upload_thread.finished.connect(self._upload_thread.deleteLater)
-        self._upload_thread.start()
-
-        InfoBar.info(
-            title="",
-            content="正在上传项目压缩包...（异步上传，不阻塞界面）",
-            duration=8000,
-            parent=TabManagerWindow.get_instance() or self.window(),
-        )
-
-    def _on_upload_finished(self, url: str, err: str, zip_path: str, project_name: str):
-        """上传线程完成后的回调（主线程执行）"""
-        if err:
-            InfoBar.warning(
-                title="",
-                content=f"上传失败: {err}（文件已保存到本地）",
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-            )
-            self._on_export_local(zip_path, project_name)
-            return
-
-        # 复制链接到剪贴板
-        from PyQt5.QtWidgets import QApplication
-
-        QApplication.clipboard().setText(url)
-        InfoBar.success(
-            title="",
-            content=f"✅ 上传成功！链接已复制到剪贴板\n{url}",
-            duration=5000,
-            parent=TabManagerWindow.get_instance() or self.window(),
-        )
-        UIEventBus.get_instance().publish(EV_PROJECT_EXPORTED, project=project_name, path=zip_path, url=url)
 
     def _on_import_project(self):
         """从 .drifox_project 压缩包导入项目 — 与 ImportOptionDialog 一致风格"""
@@ -26704,7 +26428,7 @@ class OpenAIChatToolWindow(ToolWindow):
         dialog = SingleInputDialog(
             title="🔗 从URL导入项目",
             hint="请输入 .drifox_project 项目压缩包的分享链接",
-            placeholder="https://gitee.com/.../xxx.drifox_project",
+            placeholder="https://example.com/xxx.drifox_project",
             default_text="https://",
             confirm_text="导入",
             cancel_text="取消",

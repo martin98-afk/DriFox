@@ -21,7 +21,7 @@ from app.widgets.workspace_tree import _SCROLLBAR_RESERVE, KIND_PROJECT, KIND_WI
 
 @pytest.fixture
 def panel(qtbot):
-    with patch("app.widgets.cards.settings.gitee_card.GiteeAccountRow._auto_enable_sync"):
+    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     # 固定列表模式：TabPanel 会恢复上次持久化模式（本地存了 tree 会误判）
     p.set_mode(PANEL_MODE_LIST, persist=False)

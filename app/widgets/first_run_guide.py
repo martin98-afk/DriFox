@@ -84,7 +84,7 @@ class FirstRunGuide(ScrollArea):
         self._icons = []
         self.key_status, key_button = self._row(rows, "锁定", "API Key 保存方式", "选择方式")
         key_button.clicked.connect(self.openSecrets)
-        self.account_status, self.account_button = self._row(rows, "gitee", "Gitee 账户", "绑定账户")
+        self.account_status, self.account_button = self._row(rows, "network", "账户云同步", "配置同步")
         self.account_button.clicked.connect(self.openAccount)
         security_hint, security_button = self._row(rows, "shield-check", "工具安全", "安全中心")
         security_hint.setText("设置文件与命令的沙箱检查，选择人工或 AI 审批。")
@@ -97,7 +97,7 @@ class FirstRunGuide(ScrollArea):
         layout.addWidget(panel)
         layout.addStretch()
 
-        for item in (self.cfg.secret_mode, self.cfg.gitee_bound, self.cfg.gitee_user_owner):
+        for item in (self.cfg.secret_mode, self.cfg.personal_cloud_connected):
             item.valueChanged.connect(self._refresh_preferences)
         self._refresh_preferences()
         self.refresh_style()
@@ -163,13 +163,13 @@ class FirstRunGuide(ScrollArea):
         if mode == MODE_KEYRING and not SecretStore().available:
             hint = "本机钥匙串不可用，密钥将以明文保存。可改用密码加密。"
         self.key_status.setText(hint)
-        bound = self.cfg.gitee_bound.value
-        owner = self.cfg.gitee_user_owner.value
-        prefix = f"已绑定 {owner}。" if bound and owner else ""
-        self.account_status.setText(f"{prefix}绑定后可跨设备同步配置，用自己的仓库存放分享的图片。")
-        action = "管理账户" if bound else "绑定账户"
+        connected = self.cfg.personal_cloud_connected.value
+        self.account_status.setText(
+            "已连接 OneDrive，可在个人信息中管理同步。" if connected else "可选 · 连接 OneDrive，在设备间加密同步配置。"
+        )
+        action = "管理同步" if connected else "配置同步"
         self.account_button.setText(action)
-        self.account_button.setAccessibleName(f"Gitee {action}")
+        self.account_button.setAccessibleName(f"账户云同步，{action}")
 
     def update_progress(self, has_provider: bool, model: str):
         self.has_provider = has_provider

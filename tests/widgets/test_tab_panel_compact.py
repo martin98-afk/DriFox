@@ -15,7 +15,7 @@ from app.widgets.tab_panel import TabItem, TabPanel
 def panel(qtbot):
     from unittest.mock import patch
 
-    with patch("app.widgets.cards.settings.gitee_card.GiteeAccountRow._auto_enable_sync"):
+    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     # 固定为列表模式：本文件断言的是列表布局 + 折叠态（_list_layout /
     # 紧凑图标）。TabPanel 会恢复上次持久化的模式（Settings.tab_panel_mode），

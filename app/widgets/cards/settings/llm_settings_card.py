@@ -2221,6 +2221,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     # 插件注册的独立配置大 tab（register_settings_tab）动态插到「插件」项之后
     NAV_GROUPS = (
         (
+            "账户",
+            (("personal", "个人信息", AppIcon.SETTING),),
+        ),
+        (
             "模型与对话",
             (
                 ("provider", "供应商", "大模型"),
@@ -2252,7 +2256,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     # 搜索常用设置词无需提前构造各页的卡片。
     _NAV_KEYWORDS = {
-        "provider": "模型 API Key 密钥 加密 Gitee 账号 OAuth",
+        "personal": "个人 昵称 账户 云同步 账号 Microsoft OneDrive 登录 OAuth",
+        "provider": "模型 API Key 密钥 加密",
         "context": "预算 截断 压缩 落盘",
         "plugins": "plugin 配置 权限",
         "appearance": "主题 深色 浅色 字体 字号 音乐 动效",
@@ -2316,7 +2321,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self.cfg = Settings.get_instance()
 
         # 左侧导航 + 右侧分页：分区归属见 _setup_content
-        self._current_tab = "provider"
+        self._current_tab = "personal"
         self._nav_frame = None  # _build_side_nav 中创建
         # 插件设置分区指纹：清单未变时跳过「销毁 + 重建」整片插件卡
         # （历史上每次打开设置面板都无条件重建，见 rebuild_plugin_cards）
@@ -2345,15 +2350,15 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
         # 初始化时应用配置中的字体大小和主题样式
         QTimer.singleShot(0, self._refresh_appearance_from_config)
-        # 首屏（服务商页）默认展开已配置的服务商列表
+        # 首屏默认展开个人信息
         # ★ 守卫：测试/快速销毁场景下回调泵出时 popup C++ 对象可能已删
         # （构造越快回调越晚于销毁，2026-10-30 实测 QVBoxLayout deleted）
-        QTimer.singleShot(0, self._expand_provider_page_on_ready)
+        QTimer.singleShot(0, self._expand_personal_page_on_ready)
 
-    def _expand_provider_page_on_ready(self):
-        """singleShot 兜底：展开服务商页（对象已销毁时静默跳过）"""
+    def _expand_personal_page_on_ready(self):
+        """singleShot 兜底：展开个人信息页（对象已销毁时静默跳过）"""
         try:
-            self._expand_page_cards("provider")
+            self._expand_page_cards("personal")
         except RuntimeError:
             return  # C++ 对象已销毁（deleteLater 后事件泵送触发）
 
@@ -2420,25 +2425,23 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._content_height_lock = _ContentHeightLock(self.scroll_area, self)
         self._update_nav_styles()
 
+        # ════ 个人信息页 ════
+        from app.widgets.cards.settings.personal_info_page import PersonalInfoPage
+
+        self.personalInfoPage = PersonalInfoPage(self)
+        self._page_layouts["personal"].addWidget(self.personalInfoPage)
+        self._page_layouts["personal"].addStretch(1)
+
         # ════ 服务商页 ════
         from app.widgets.cards.settings.web_settings_page import SettingsWebPage
 
         provider_layout = self._page_layouts["provider"]
 
-        # Gitee 账号绑定（保持原默认页顶部位置）
-        # [PERF L3] GiteeCard 链（gateway.auth + requests ~155ms）下沉到构造期局部
-        # import：顶层 import 曾在「点设置同步 import 主卡」时拉链（plan #29 实测
-        # import 909ms 大头之一）。构造时才拉，点开设置的 import 段变快。
-        from app.widgets.cards.settings.gitee_card import GiteeCard
-
-        self.giteeCard = GiteeCard(self)
-        provider_layout.addWidget(self.giteeCard)
-
         # API Key 加密方式（系统钥匙串 / 密码加密 / 不加密）
         self.secretModeCard = SecretModeSettingCard(self)
         provider_layout.addWidget(self.secretModeCard)
 
-        # 供应商列表：Servo 渲染（Gitee 卡与加密方式卡仍为 Qt）
+        # 供应商列表：Servo 渲染（加密方式卡仍为 Qt）
         self.llmProviderCard = _ProviderListBridge(self)
         self.providerWebSection = SettingsWebPage(
             self._provider_schema(),
@@ -5465,6 +5468,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         _TRC.timer_end("llm_sb")
         from app.utils.theme_style import refresh_page_theme
 
+        self.personalInfoPage.refresh_style()
         for widget in self.__dict__.get("_plugin_tab_pages", {}).values():
             refresh_page_theme(widget)
         # 插件页是自定义行控件（非 SettingCard/SystemCardFrame），不在上面两条

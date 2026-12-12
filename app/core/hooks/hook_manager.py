@@ -1543,7 +1543,7 @@ class HookManager:
             # 遍历文件中的 hook，按 event 内顺序逐个分配 id
             # 🛡️ 防重复：分配前检查候选 id 是否已被文件其他 hook 占用。
             # 正常注册（文件顺序=内存顺序）下 idx 天然对齐；文件被外部改动
-            # （gitee 同步/手动编辑）导致顺序不一致时，跳过已占用 id 而非
+            # （云同步/手动编辑）导致顺序不一致时，跳过已占用 id 而非
             # 错配成重复 id（重复 id 会导致开关状态串台）。
             existing_ids = set()
             for _rules in raw_hooks.values():

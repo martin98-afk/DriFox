@@ -25,7 +25,6 @@
         "engine.session.resume",
         "session.persist",
         "model.config",
-        "net.upload",
         "ui.notify"
     ],
     "module_prefixes": [

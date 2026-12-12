@@ -2632,10 +2632,14 @@ class OpenAIChatWorker(QThread):
         from app.core.tools.turn_snapshot import TurnSnapshots
         from app.plugins.session_events import TurnEvents
 
-        self._session_events = TurnEvents(getattr(self, "session_id", None))
+        ticket = getattr(self, "_session_ticket", None)
+        self._session_events = TurnEvents(getattr(self, "session_id", None), ticket=ticket)
         get_workdir = getattr(getattr(self, "tool_executor", None), "get_workdir", None)
         self._turn_snapshot = TurnSnapshots.start(get_workdir()) if callable(get_workdir) else None
         try:
+            if self._session_events.rejected:
+                self._emit_with_callback("finished_with_content", self.finished_with_content, "")
+                return
             current_messages = self.messages.copy()
             current_session_messages = list(self.session_messages)
             self._current_session_messages = list(current_session_messages)
@@ -2772,6 +2776,9 @@ class OpenAIChatWorker(QThread):
 
                 # 使用 API 消息缓存（首次会重建，后续复用）
                 # usage 必须按 API 调用隔离，避免当前轮缺失 usage 时误用上一轮结果。
+                if self._session_events.before_request(self, current_messages):
+                    self._emit_with_callback("finished_with_content", self.finished_with_content, self.full_response)
+                    return
                 self._last_usage = None
                 self._state.session.last_usage = None
                 self._last_context_token_count = 0
@@ -2792,8 +2799,17 @@ class OpenAIChatWorker(QThread):
                 events.had_tools |= bool(tool_calls_found)
                 reason = ""
                 if events.state:
-                    reason = events.emit("usage", usage=self._last_usage, stats=self._cache_tracker.get_last_stats())
-                if tool_calls_found and reason:
+                    reason = events.emit("usage", usage=self._last_usage, stats=self._cache_tracker.get_last_stats(),
+                                         has_tools=bool(tool_calls_found))
+                if tool_calls_found and events.allowed_tools is not None and not events.steering:
+                    if all(tc["function"]["name"] in events.allowed_tools for tc in self._current_tool_calls.values()):
+                        reason = ""
+                    else:
+                        reason = "会话扩展已限制可用工具"
+                if tool_calls_found and events.steering:
+                    interject_tool_results = self._skip_tool_calls_for_interject("会话上下文已更新")
+                    tool_args_pending = False
+                elif tool_calls_found and reason:
                     interject_tool_results = self._skip_tool_calls_for_interject(reason)
                     self._end_turn_requested = True
                     tool_args_pending = False
@@ -3257,6 +3273,7 @@ class OpenAIChatWorker(QThread):
         finally:
             # HTTP 客户端在本线程关闭（放最前：后面步骤若抛异常，finally 中断
             # 就再没有机会把连接池交给本线程释放，只能等主线程 gc 析构）
+            self._session_events.emit("abort", reason="interrupted" if self._is_cancelled else "replaced")
             self._close_http_client()
             self._finish_turn_snapshot()
             # 工具执行完成后，清理 round 缓存（为下一轮 API 调用做准备）
@@ -5457,6 +5474,10 @@ class OpenAIChatWorker(QThread):
 
         result_content = str(result) if result else ""
         success = bool(getattr(result, "success", True)) if result else False
+        events = getattr(self, "_session_events", None)
+        if events:
+            events.emit("tool", name=tool_name, success=success,
+                        handler_failed=result is None)
         # 工具显式要求本轮收尾（插件通用契约 ToolResult.end_turn）：模型常会在此类
         # 工具返回后继续调工具/继续输出，本轮不结束 → 需要本轮结束才生效的后续动作
         # （交接的动作队列：停流→新建→发继续指令）永远等不到 drain。

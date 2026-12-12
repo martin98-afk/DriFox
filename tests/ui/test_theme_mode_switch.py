@@ -50,7 +50,7 @@ def test_open_widgets_follow_mode_in_both_directions(ui_app, qtbot):
             assert plugin._content._search.text() == "保留筛选"
             assert Colors.CONTENT_BG in plugin.styleSheet()
             assert plugin._content.palette().window().color() == card_container_surface_color(246)
-            assert Colors.BORDER_ACCENT in settings.giteeCard._bind_btn.styleSheet()
+            assert Colors.TEXT_PRIMARY in settings.personalInfoPage.styleSheet()
             assert Colors.TEXT_MUTED in tm.workbench_panel._empty_page._hint.styleSheet()
             assert Colors.TEXT_PRIMARY in host._file_mention_card._crumb_labels[-1].styleSheet()
 

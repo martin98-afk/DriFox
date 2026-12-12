@@ -29,7 +29,6 @@
     "capabilities": [
         "mcp.call",
         "input.write",
-        "net.avatar",
         "session.invalidate",
         "storage.data_dir",
         "sync.register",

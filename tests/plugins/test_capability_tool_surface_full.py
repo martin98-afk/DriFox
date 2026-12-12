@@ -21,8 +21,6 @@ class _FakeBT:
     _team_window_id = "win-1"
     _team_agent_name = "agent-1"
 
-    def gitee_upload(self, *a, **k):
-        return "gitee"
 
 
 class _FakeAgent:

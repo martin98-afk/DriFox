@@ -22,7 +22,7 @@ python -c "from app.utils.utils import get_app_data_dir; p=get_app_data_dir()/'a
 
 在 DriFox 项目根执行（bash 工作目录已是项目根时直接跑）。Windows 打包版通常对应 `~/.drifox/assistant_hub/personas`，开发环境对应 `<项目根>/.drifox/assistant_hub/personas`；但只有命令打印的或消息里给的那个才算准，别套模板。拿到后即 `<基目录>`，下文所有写盘都以它为准。
 
-同一目录已在 Gitee 云同步 provider（`drifox/ext/assistant_hub.zip`）覆盖范围内，换设备自动带过去。
+同一目录已在 云同步 provider（`drifox/ext/assistant_hub.zip`）覆盖范围内，换设备自动带过去。
 
 ## 总原则
 

@@ -119,38 +119,6 @@ class BasePlatformAdapter(ABC):
     # 最大消息长度（子平台可覆盖）
     MAX_MESSAGE_LENGTH: int = 4096
 
-    async def _try_gitee_upload(self, file_path: str) -> str:
-        """
-        尝试将文件上传到 Gitee，返回下载链接。
-
-        如果未配置或上传失败，返回原始路径。
-
-        适配器子类可在 send_image/send_file 中调用此方法，
-        将本地路径转换为公开 URL 后嵌入消息中。
-
-        Args:
-            file_path: 本地文件路径
-
-        Returns:
-            下载链接（成功时）或原始路径（失败/未配置时）
-        """
-        try:
-            from app.core.net.gitee_uploader import GiteeUploader
-
-            uploader = GiteeUploader.get_instance()
-            if not uploader.is_configured():
-                return file_path
-
-            url, err = await uploader.upload_file_async(file_path)
-            if url:
-                logger.info(f"[{self.name}] Gitee 上传成功: {url}")
-                return url
-            logger.debug(f"[{self.name}] Gitee 上传跳过: {err}")
-        except Exception as e:
-            logger.debug(f"[{self.name}] Gitee 上传异常: {e}")
-
-        return file_path
-
     async def send_voice(self, chat_id: str, audio_path: str, **kwargs) -> SendResult:
         """
         发送语音

@@ -277,7 +277,6 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `platform.send` / `platform.read` | 通讯平台收发 | ui |
 | `platform.control` | 启停 IM 网关服务或单个平台连接（含重连、启用状态切换） | ui |
 | `mcp.call` / `mcp.register` / `lsp.query` | MCP 调用 / 注册进程内 MCP server（gateway，接入方式见 components/mcp.md）/ LSP 查询 | tool / **ui** |
-| `net.upload` / `net.download` / `net.avatar` | Gitee 上传 / 下载文件到本地路径 / 账户头像（avatar 须后台线程） | tool / ui, tool / **ui** |
 | `net.http` | 通用 HTTP(S) 请求（数据外发）：宿主统一超时 / 重定向 / 系统证书链，仅 `http(s)`，响应体限 10MB；自带代理或镜像重试的请求不要用它 | ui, tool |
 | `ui.notify` `ui.card.show` `ui.card.hide` | 弹 InfoBar / 显示浮动卡 / 隐藏浮动卡 | ui |
 | `ui.artifacts.show` | 向消息卡片成果栏推成果条目（image/video/html/text/file）；工具侧常规通道是 `ToolResult.artifacts` 免声明字段 | ui, tool |

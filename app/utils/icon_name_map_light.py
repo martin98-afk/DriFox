@@ -22,7 +22,6 @@ ICON_NAME_TO_FILE_LIGHT = {
     "folder-plus": "folder-plus.svg",
     "folder": "folder.svg",
     "gauge": "gauge.svg",
-    "gitee": "gitee.svg",
     "hammer": "hammer.svg",
     "hooks": "hooks.svg",
     "house": "house.svg",

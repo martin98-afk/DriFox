@@ -10,7 +10,7 @@
    - metadata.sidebar_group = "custom"：入口在左侧栏「插件扩展」区，
      不派生标题栏常驻 tab；点开卡片时由 full 卡显隐事件挂可关闭的临时 tab
 
-2. **Gitee 同步内容注册**（``register_sync_content_provider``）
+2. **云同步内容注册**（``register_sync_content_provider``）
    - provider_id = ``assistant_hub``
    - 同步整个 <app_data>/assistant_hub/ 目录（助手信息 + 记忆），跨设备同步。
 
@@ -193,7 +193,7 @@ def _identity_avatar(ctx: dict) -> str:
         if not aid:
             return ""
         if str((ctx or {}).get("role") or "") == "user":
-            # 显示链：自设头像 → gitee 账户头像回落（只读本地缓存，不触发网络）
+            # 显示链：仅使用自设头像
             user_avatar = mgr.display_user_avatar_path(aid)
             return str(user_avatar) if user_avatar else ""
         path = mgr.assistant_avatar_path(aid)
@@ -493,13 +493,13 @@ def _register_welcome_tab(reg) -> None:
 
 
 def _register_sync_provider() -> None:
-    """注册 Gitee 同步内容：助手信息 + 记忆跨设备同步。
+    """注册 云同步内容：助手信息 + 记忆跨设备同步。
 
     经能力池 ``sync.register`` 能力注册（按 manifest 声明授权裁剪），
     不再直接 import app.core.sync.config_sync：
     - 本地目录 = AssistantManager.root（<app_data>/assistant_hub）
     - 远端路径 = drifox/ext/assistant_hub.zip
-    - 绑定 Gitee 后自动上传/下载；目录变更 watch 到自动上传。
+    - 开启云同步后自动上传/下载；目录变更 watch 到自动上传。
     """
     try:
         from app.plugins.sdk import caps_for
@@ -519,11 +519,11 @@ def _register_sync_provider() -> None:
             enabled=True,
         )
         if ok:
-            logger.info(f"[assistant_hub] 已注册 Gitee 同步内容: {mgr.root}")
+            logger.info(f"[assistant_hub] 已注册 云同步内容: {mgr.root}")
         else:
-            logger.warning("[assistant_hub] 注册 Gitee 同步内容失败（能力调用返回 False）")
+            logger.warning("[assistant_hub] 注册 云同步内容失败（能力调用返回 False）")
     except Exception as e:
-        logger.warning(f"[assistant_hub] 注册 Gitee 同步内容失败: {e}")
+        logger.warning(f"[assistant_hub] 注册 云同步内容失败: {e}")
 
 
 
@@ -771,23 +771,9 @@ def register_ui(registry) -> None:
     # ── 人格块标签卡（mood/plan/snap 等，按 persona frontmatter tag 动态注册）──
     refresh_persona_tag_renderers()
 
-    # ── Gitee 同步内容：助手信息 + 记忆 ──
+    # ── 云同步内容：助手信息 + 记忆 ──
     _register_sync_provider()
 
-    # ── gitee 头像预热：后台拉缓存（默认用户头像回落用，经 net.avatar 能力）──
-    def _preheat_gitee_avatar() -> None:
-        try:
-            from app.plugins.sdk import caps_for
-
-            avatar = caps_for("net.avatar", surface="ui")
-            if avatar and callable(avatar.get("fetch")):
-                avatar["fetch"]()
-        except Exception as e:
-            logger.debug(f"[assistant_hub] gitee 头像预热失败: {e}")
-
-    import threading as _threading
-
-    _threading.Thread(target=_preheat_gitee_avatar, daemon=True, name="ah-gitee-avatar-preheat").start()
 
     # ── @ 卡片智能体区（mention provider，选中后会话级临时切换）──
     _register_mention_provider(registry)
@@ -800,6 +786,6 @@ def register_ui(registry) -> None:
 
     logger.info(
         f"[assistant_hub] UI 组件已注册：floating_card(assistant_hub/full"
-        f"+sidebar_group=custom) + tag_renderer({_persona_block_tags()}) + gitee sync"
+        f"+sidebar_group=custom) + tag_renderer({_persona_block_tags()}) + cloud sync"
         f" + mention_provider + identity_provider + welcome_tab(助手)"
     )

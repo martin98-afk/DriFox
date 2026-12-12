@@ -30,7 +30,7 @@ def isolated_app_state(tmp_path, monkeypatch):
 
 @pytest.fixture
 def panel(qtbot):
-    with patch("app.widgets.cards.settings.gitee_card.GiteeAccountRow._auto_enable_sync"):
+    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     # 团队框只在列表模式创建，显式 pin（避免本机树模式残留导致 KeyError）
     p.set_mode("list", persist=False)

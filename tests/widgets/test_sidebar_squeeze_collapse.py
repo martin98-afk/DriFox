@@ -104,7 +104,7 @@ def panel(qtbot):
 
     from app.widgets.tab_panel import TabPanel
 
-    with patch("app.widgets.cards.settings.gitee_card.GiteeAccountRow._auto_enable_sync"):
+    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     qtbot.addWidget(p)
     return p

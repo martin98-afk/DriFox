@@ -6,7 +6,7 @@
 
 1. ``dir_fingerprint`` / ``file_fingerprint``：纯本地清单摘要，用于「内容没变
    就不要打包」的快速短路（watchfiles 会因 touch、编辑器临时文件误报变更）。
-2. ``git_blob_sha``：与 Gitee / GitHub 返回的 ``sha`` 同一算法。配合
+2. ``git_blob_sha``：与 GitHub 返回的 ``sha`` 同一算法。配合
    ``build_stable_zip`` 的确定性打包，可在零网络请求的情况下判断「远端已经是
    这份内容」，从而彻底消除无变更上传。
 
@@ -128,7 +128,7 @@ def dir_fingerprint(root: Path) -> str:
 
 
 def git_blob_sha(data: bytes) -> str:
-    """git blob sha1（与 Gitee/GitHub contents API 的 sha 字段同算法）"""
+    """git blob sha1（与 GitHub contents API 的 sha 字段同算法）"""
     h = hashlib.sha1()
     h.update(b"blob %d\0" % len(data))
     h.update(data)

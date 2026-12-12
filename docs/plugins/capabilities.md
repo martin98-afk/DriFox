@@ -61,7 +61,7 @@
 
 ### 扁平名兼容
 
-历史 manifest 可能写 `["lsp", "mcp", "gitee", "subagent", "window_state"]`，这些会被映射到命名空间 ID（`lsp.query` / `mcp.call` / `net.upload` / `subagent.run` / `state.kv`）。
+历史 manifest 可能写 `["lsp", "mcp", "subagent", "window_state"]`，这些会被映射到命名空间 ID（`lsp.query` / `mcp.call` / `net.upload` / `subagent.run` / `state.kv`）。
 
 ---
 
@@ -289,7 +289,6 @@ cfg = caps.legacy("get_provider_config", "model.config")(
 | `mcp.call` | **high** | MCP 工具调用 |
 | `mcp.register` | medium | 注册进程内 MCP server 工具处理器（见下） |
 | `lsp.query` | medium | LSP 查询 |
-| `net.upload` | **high** | Gitee 上传（数据外发） |
 | `net.http` | **high** | 通用 HTTP(S) 请求（数据外发）。宿主统一超时 / 重定向 / 系统证书链，仅 `http(s)`，响应体上限 10MB |
 | `task.background` | medium | 在宿主线程池跑插件后台任务，返回 handle（`cancelled()` / `progress()`），`on_done`/`on_error` 词回主线程 |
 
@@ -313,6 +312,7 @@ register_mcp("browser", mcp_handle, tools=MCP_TOOLS)
 | `ui.artifacts.show` | medium | 向消息卡片成果栏推送成果条目（image/video/html/text/file 五类分控件；`show(items, target="latest", call_id="")`，返回投递条目数；多次调用按 `path` 累积不覆盖；`ToolResult.artifacts` 字段是工具插件的免声明通道，随消息落库可在重开会话后恢复） |
 | `ui.exclusive` | medium | 独占 UI 模式 |
 | `ui.widgets.edge_navigator` | low | 在插件自己的 QWidget 视口左侧创建带预览、滚轮导航和书签的历史刻度 |
+| `ui.diff.review` | medium | UI 线程 `prepare = pool["ui.diff.review"]()` 绑定窗口、会话和主题；后台 `present = prepare(diff_text, title=标题, project_root=仓库根, details=可选纯文本)`；UI 线程 `present()` 显示，原会话失效返回 False。每插件、会话、项目复用一个工作台页，无独立弹窗。 |
 | `ui.dialog` | low | 文件 / 目录选择、确认框、单行输入（跟随主题） |
 | `ui.events` | low | 订阅 / 发布 UI 事件总线（主题切换 / 欢迎页刷新 / 全局对话报错 `conversation_error` 等） |
 

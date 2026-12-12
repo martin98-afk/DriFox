@@ -1058,7 +1058,7 @@ class ToolExecutor:
         - session_id / call_id: 会话上下文
         - env: 环境配置（app_data_dir / desktop_automation_enabled）
         - services: 平台能力接口（todo/terminal/subagent/team/lsp/codegraph/
-          mcp/ask_user/skills/gitee/diagnostics）— 主程序基础设施按能力注入，
+          mcp/ask_user/skills/diagnostics）— 主程序基础设施按能力注入，
           不暴露 BuiltinTools 内部结构
         """
         impl = reg.impl
@@ -1117,7 +1117,7 @@ class ToolExecutor:
                 services[_old] = pool.legacy(_old, _cap)
 
         # 高权限旧键保持 [ServiceAudit] 语义（历史测试与日志口径不变）
-        for _svc_key in ("lsp", "mcp", "gitee"):
+        for _svc_key in ("lsp", "mcp"):
             if services.get(_svc_key) is not None:
                 services[_svc_key] = _AuditedService(plugin_name, _svc_key, services[_svc_key])
 

@@ -535,6 +535,7 @@ class UIEngine(BaseEngine):
 
         # ---- 提取 ephemeral 标记（交接自动继续等系统触发：不写 session、不渲染气泡）----
         _ephemeral = bool(kwargs.pop("_ephemeral", False))
+        internal = kwargs.pop("_session_input", None) if _ephemeral else None
 
         # ---- 主线程准备 context（无 I/O，纯数据组装） ----
         _window_workdir = (
@@ -547,6 +548,8 @@ class UIEngine(BaseEngine):
         hook_mgr = getattr(self._backend, "hook_manager", None) if self._backend else None
 
         # 预构建 hook context dicts（主线程，快速；实际 hook 执行在 worker 线程）
+        if internal:
+            hook_mgr = None
         user_prompt_ctx = {"message": user_text, "session_id": _session_id} if hook_mgr else None
 
         pre_user_ctx = None
@@ -586,7 +589,7 @@ class UIEngine(BaseEngine):
         worker = _PreSendWorker(
             hook_mgr=hook_mgr,
             session=session,
-            user_text=user_text,
+            user_text="" if internal else user_text,
             content_to_store=content_to_store,
             user_prompt_ctx=user_prompt_ctx,
             pre_user_ctx=pre_user_ctx,
@@ -654,6 +657,14 @@ class UIEngine(BaseEngine):
             if self._presend is not pending or self.get_current_session() is not session:
                 return False
             self._presend = None
+            if internal:
+                from app.plugins.session_events import valid
+
+                ticket, fragments = internal
+                if not valid(ticket, _session_id):
+                    return False
+                worker._messages.extend(fragments)
+                return self._start_worker(worker._messages, llm_config, worker._available_tools, ticket=ticket)
             return self._start_worker(worker._messages, llm_config, worker._available_tools)
         finally:
             _presend_timer.stop()
@@ -1000,6 +1011,7 @@ class UIEngine(BaseEngine):
         messages: List[Dict],
         llm_config: Dict,
         tools: List[Dict],
+        ticket=None,
     ):
         """启动 Worker（委托 ConversationExecutor + UIConversationAdapter）"""
         token = self._callback_token = object()
@@ -1022,6 +1034,7 @@ class UIEngine(BaseEngine):
             llm_config=llm_config,
             tools=tools,
             callbacks=callbacks,
+            **({"session_ticket": ticket} if ticket else {}),
         )
 
     def _on_worker_finished(self, response: str):

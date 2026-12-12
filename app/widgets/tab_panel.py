@@ -77,7 +77,7 @@ from app.utils.design_tokens import (
 from app.utils.motion import retarget
 from app.utils.scroll_tuning import install_fast_wheel
 from app.utils.utils import get_font_family_css, get_icon, get_unified_font
-from app.widgets.cards.settings.gitee_card import GiteeAccountRow
+from app.widgets.cards.settings.personal_account_row import PersonalAccountRow
 from app.widgets.elided_label import _ElidedLabel
 from app.widgets.rounded_menu import RoundedMenu
 from app.widgets.simple_hover_tooltip import install_hover_tooltip
@@ -2313,7 +2313,7 @@ class TabPanel(QWidget):
         # 接管内置「插件扩展」入口的 sidebar 项（None/无 on_click = 走内置弹窗）
         self._custom_entry_takeover = None
         self._sidebar_items_snapshot: list = []
-        self._gitee_account_row: Optional[GiteeAccountRow] = None
+        self._personal_account_row: Optional[PersonalAccountRow] = None
         self._anim_phase: float = 0.0  # 彩虹动画相位
         self._question_phase: float = 0.0  # question 脉动相位（独立，避免与彩虹冲突）
         self._anim_timer: Optional[QTimer] = None  # 有 tab 流式/question 时启动
@@ -2624,9 +2624,9 @@ class TabPanel(QWidget):
         self._update_ready_row.clicked.connect(self._on_update_ready_clicked)
         layout.addWidget(self._update_ready_row)
 
-        # ── 底部：Gitee 账户（头像/名称右侧为 ⚙ 设置按钮） ──
-        self._gitee_account_row = GiteeAccountRow(self)
-        layout.addWidget(self._gitee_account_row)
+        # ── 底部：个人 账户（头像/名称右侧为 ⚙ 设置按钮） ──
+        self._personal_account_row = PersonalAccountRow(self)
+        layout.addWidget(self._personal_account_row)
 
         # 订阅更新检查器的「已下载就绪」广播（自动检查路径不弹 InfoBar）
         self._update_checker = None
@@ -3063,8 +3063,8 @@ class TabPanel(QWidget):
                 # 图标居中（与插件行同一图标轴），内边距归零让行宽 = rail 宽
                 self._new_chat_row.layout().setContentsMargins(0, 4, 0, 4)
                 self._new_chat_row.layout().setAlignment(self._new_chat_icon, Qt.AlignHCenter)
-            # 收起时 Gitee 仅显示头像
-            self._gitee_account_row.set_show_only_avatar(True)
+            # 收起时 个人 仅显示头像
+            self._personal_account_row.set_show_only_avatar(True)
             if getattr(self, "_update_ready_row", None) is not None:
                 self._update_ready_row.set_compact(True)
         else:
@@ -3074,8 +3074,8 @@ class TabPanel(QWidget):
                 self._new_more_btn.setVisible(True)
                 self._new_chat_row.layout().setAlignment(self._new_chat_icon, Qt.Alignment())
                 self._new_chat_row.layout().setContentsMargins(6, 1 if _IS_MAC else 3, 6, 1 if _IS_MAC else 3)
-            # 展开时恢复 Gitee 完整显示
-            self._gitee_account_row.set_show_only_avatar(False)
+            # 展开时恢复 个人 完整显示
+            self._personal_account_row.set_show_only_avatar(False)
             if getattr(self, "_update_ready_row", None) is not None:
                 self._update_ready_row.set_compact(False)
 
@@ -3111,7 +3111,7 @@ class TabPanel(QWidget):
            （用户反馈「左边 pad 比右边多，是不是软件边框」——就是这 4px）。
            主布局补同宽右内边距后，图标中心在可视区域内左右等距。
         2. 列表内容边距清零：展开态右侧留 6px 让位滚动条，窄条里这 6px 会把
-           会话图标整体推左 3px，与新建行/页签胶囊/Gitee 头像不同轴。
+           会话图标整体推左 3px，与新建行/页签胶囊/个人 头像不同轴。
         3. 垂直滚动条改为隐藏：AsNeeded 出现时 viewport 少 8px，会话图标
            偏移 4px（实测 56 宽：图标中心 23，面板中线 27.5）。收起态只剩
            图标，滚轮/触控板照常滚动，8px 滚动条在窄条里也没有拖拽价值。
@@ -5470,8 +5470,8 @@ class TabPanel(QWidget):
         _TRC.timer_end("tab_tree")
         _TRC.timer_start("tab_plugin")
         self._refresh_plugin_style()
-        if self._gitee_account_row is not None:
-            self._gitee_account_row.refresh_style()
+        if self._personal_account_row is not None:
+            self._personal_account_row.refresh_style()
         if getattr(self, "_update_ready_row", None) is not None:
             self._update_ready_row.refresh_style()
         _TRC.timer_end("tab_plugin")

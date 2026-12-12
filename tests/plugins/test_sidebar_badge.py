@@ -15,7 +15,7 @@ from app.plugins.contracts.ui_slots import SidebarBadge, parse_sidebar_badge
 
 @pytest.fixture()
 def panel(qtbot):
-    with patch("app.widgets.cards.settings.gitee_card.GiteeAccountRow._auto_enable_sync"):
+    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
         from app.widgets.tab_panel import TabPanel
 
         p = TabPanel()

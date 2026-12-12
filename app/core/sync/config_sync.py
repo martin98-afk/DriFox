@@ -2,13 +2,9 @@
 """
 云端配置同步服务 (ConfigSyncService)
 
-单例模式。基于已有 Gitee OAuth 绑定机制，实现 app.config 与 user-custom 插件的云端自动备份与恢复：
-- 绑定前备份本地配置和 user-custom 插件 → 解绑时恢复
-- 运行时监听配置和 user-custom 变更，10s 防抖自动上传
-- 绑定后自动检查远端，有则下载覆盖
+OneDrive 个人账户同步：先检查远端，按版本合并配置、用户插件及注册的内容。
 """
 
-import base64
 import contextlib
 import io
 import json
@@ -43,16 +39,15 @@ from app.utils.config import Settings
 from app.utils.utils import get_app_data_dir
 
 # ── 常量 ──────────────────────────────────────────────────
-SETTINGS_REPO_NAME = "DriFox_settings"
 REMOTE_PATH = "drifox/app.config"
 USER_CUSTOM_REMOTE_PATH = "drifox/user-custom.zip"
-SHA_CACHE_FILE = ".sync_shas.json"
+SHA_CACHE_FILE = ".onedrive_versions.json"
 # 双开互斥锁文件（OS 级文件锁，进程退出自动释放）
 SYNC_OWNER_LOCK_FILE = ".sync_owner.lock"
 # 被其他实例占着时多久重试一次接管（主实例退场后自动接棒）
 SYNC_OWNER_RETRY_MS = 60 * 1000
 DEBOUNCE_MS = 10000
-# 远端变更轮询间隔（毫秒）。单轮只发 1 个目录列表请求，48 次/小时，远低于 Gitee 限流。
+# 远端变更轮询间隔（毫秒）
 POLL_INTERVAL_MS = 5 * 60 * 1000
 # 初始同步启动延迟（毫秒）：把 enable() 后立即发起的网络链（实测 ~8.8s）
 # 移到启动空闲窗口之后，避免与 tab 创建/首次会话争抢 I/O。
@@ -66,7 +61,26 @@ INITIAL_SYNC_DELAY_MS = 8000
 # 不会造成"旧线程还在跑导致重复 watch"（stop_event 已置位）。
 _WATCH_JOIN_TIMEOUT = 1.0
 
-GITEE_FILE_API = "https://gitee.com/api/v5/repos/{owner}/{repo}/contents/{path}"
+LOCAL_GROUPS = ("PersonalInfo",)
+
+
+def _clean_config(data, *, outbound=False):
+    # 仅上传当前版本已声明的配置组；不因版本差异删除本机未知配置。
+    from qfluentwidgets.common.config import ConfigItem
+
+    allowed = {
+        field.group for cls in Settings.__mro__ for field in vars(cls).values()
+        if isinstance(field, ConfigItem) and field.group not in LOCAL_GROUPS
+    }
+    for name in (data.keys() - allowed if outbound else LOCAL_GROUPS):
+        data.pop(name, None)
+    system = data.get("System")
+    if isinstance(system, dict) and system.get("SyncMeta"):
+        meta = json.loads(system["SyncMeta"])
+        entries = meta.get("entries", {})
+        meta["entries"] = {key: value for key, value in entries.items() if key.partition(".")[0] in allowed}
+        system["SyncMeta"] = json.dumps(meta, ensure_ascii=False, sort_keys=True)
+    return data
 
 
 def _get_config_path() -> Path:
@@ -299,26 +313,13 @@ def _replace_bytes(path: Path, payload: bytes) -> None:
         Path(stream.name).replace(path)
 
 
-class TokenAuthError(Exception):
-    """远端访问返回 401（access_token 失效/过期）。
-
-    与"网络异常"（_check_remote_file 返回 None）区分：401 意味着 token
-    本身失效，调用方应尝试刷新重试；刷新失败则走"已失效"分支（清绑提示
-    重新绑定），而不是静默当网络异常（T2a/T2b 的"已失效"关键词过滤会
-    拦截提示导致 UI 静默无反馈）。
-    """
-
-
-# ── ConfigSyncService ─────────────────────────────────────
-
-
 class ConfigSyncService(QObject):
     """
     云端配置同步服务（单例）
 
     用法:
         svc = ConfigSyncService.get_instance()
-        svc.enable(token, owner)   # 启动同步
+        svc.resume_if_bound()      # 恢复已连接的账户
         svc.disable()              # 停止同步
     """
 
@@ -336,8 +337,7 @@ class ConfigSyncService(QObject):
     # 供窗口级 UI（如模型选择按钮）按云端值做一次性刷新，避免依赖
     # valueChanged（llm_selected_model 无监听器）而错过更新。
     settingsRestored = pyqtSignal()
-    # 启动恢复：后台线程取到有效 token → 主线程 enable（见 resume_if_bound）
-    _resumeTokenReady = pyqtSignal(str, str)
+    _resumeReady = pyqtSignal(object, int)
     # 上传/初始同步重试调度（后台线程 → 主线程；_do_upload 在后台线程失败时
     # 不能直接 QTimer，经信号桥回主线程定时）
     _uploadRetryTick = pyqtSignal()
@@ -348,8 +348,9 @@ class ConfigSyncService(QObject):
             raise RuntimeError("ConfigSyncService 是单例，请使用 get_instance()")
         super().__init__()
         self._state: str = "disabled"
-        self._token: str = ""
-        self._owner: str = ""
+        self._drive = None
+        self._generation = 0
+        self._initial_lock = threading.Lock()
         self._config_path: Path = _get_config_path().resolve()
         self._backup_path: Path = _get_backup_path().resolve()
         self._user_custom_path: Path = _get_user_custom_path().resolve()
@@ -387,7 +388,7 @@ class ConfigSyncService(QObject):
         # 只有远端动了值的条目直接采纳远端——网页带外编辑（改值不 bump t/h、
         # clock 倒退）在纯 LWW 下必败，2026-11-16 网页改主题被启动合并覆盖。
         # 三方合并基准：单文件存内容副本，目录存 {相对路径: 文件 sha256} 清单
-        self._sync_base_dir: Path = get_app_data_dir().resolve() / "cache" / "sync_base"
+        self._sync_base_dir: Path = get_app_data_dir().resolve() / "cache" / "onedrive_base"
         self._device_tag: str = ""  # 冲突副本命名用设备标识（首次生成后持久化）
         # 待归档到远端的冲突文件 [(本地路径, 远端路径)]：冲突时对方版本既留本地
         # conflicts/，也推到远端独立目录，两台机器都能找回，且不混入业务 zip。
@@ -429,7 +430,7 @@ class ConfigSyncService(QObject):
         # 跨线程桥：后台线程请求重新加载 Settings → 主线程执行
         self._reloadSettings.connect(self._reload_settings_on_main_thread)
         # 跨线程桥：启动恢复取 token（后台线程）→ 主线程 enable
-        self._resumeTokenReady.connect(self._on_resume_token_ready)
+        self._resumeReady.connect(self._finish_resume)
 
     # ── 单例 ──────────────────────────────────────────────
 
@@ -441,58 +442,90 @@ class ConfigSyncService(QObject):
 
     # ── 公开 API ──────────────────────────────────────────
 
-    def resume_if_bound(self):
-        """启动恢复：已绑定 Gitee 时自动 enable（不依赖设置卡片构建）。
+    def _credential_name(self):
+        return "onedrive/" + fp.sha256_bytes(str(self._config_path).encode())[:24]
 
-        设置大卡是懒构建（原 3500ms 预热已为性能移除），云同步不能等用户
-        打开设置卡片才启动，否则重启后这段时间完全不同步。取 token 可能
-        触发 OAuth 刷新（网络），必须后台线程；结果经信号回主线程 enable
-        （enable 内部要建 QTimer，只能在主线程）。
-        """
-        if self._state != "disabled" or self._resume_pending:
-            return
+    def _persist_account(self, account, replacement=None):
+        from app.utils.secret_store import SecretStore
+
+        store = SecretStore()
+        data = json.dumps([account.client_id, account.root, account.password, replacement or account.refresh_token])
+        return store.available and store.set(self._credential_name(), data)
+
+    def connect_onedrive(self, account):
+        if self._state != "disabled" or not self._owner_lock.acquire():
+            return False
         try:
+            if not self._persist_account(account):
+                self._owner_lock.release()
+                return False
             cfg = Settings.get_instance()
-            if not bool(cfg.gitee_bound.value) or not str(cfg.gitee_user_owner.value or ""):
-                return
-        except Exception as e:
-            logger.debug(f"[ConfigSync] 启动恢复读绑定状态失败: {e}")
-            return
-        self._resume_pending = True
-        threading.Thread(
-            target=self._resume_fetch_token, name="ConfigSyncResume", daemon=True
-        ).start()
-
-    def _resume_fetch_token(self):
-        """后台线程：取有效 token（可能刷新 OAuth），结果经信号回主线程"""
-        token = ""
-        owner = ""
-        try:
-            from app.core.auth import get_oauth_backend
-
-            info = get_oauth_backend("gitee").get_bound_info() or {}
-            token = str(info.get("token") or "")
-            owner = str(info.get("owner") or "")
-        except Exception as e:
-            logger.warning(f"[ConfigSync] 启动恢复取 token 异常: {e}")
-        self._resumeTokenReady.emit(token, owner)
-
-    def _on_resume_token_ready(self, token: str, owner: str):
-        """主线程：取 token 完成 → enable；期间被解绑则放弃"""
-        self._resume_pending = False
-        if not token or not owner:
-            logger.info("[ConfigSync] 启动恢复：无有效 token，跳过自动同步")
-            return
-        # 防「取 token 期间用户解绑」：以当前绑定态为准
-        try:
-            if not bool(Settings.get_instance().gitee_bound.value):
-                return
+            cfg.set(cfg.personal_cloud_connected, True, save=True)
+            self.enable(account)
+            return True
         except Exception:
+            self._owner_lock.release()
+            return False
+
+    def disconnect_onedrive(self):
+        from app.utils.secret_store import SecretStore
+
+        if self._upload_lock.locked() or self._initial_lock.locked() or self._poll_busy or self._pending_sync_message:
+            self.syncDone.emit(False, "同步正在进行，请稍后再断开。")
             return
+        if not self._owner_lock.acquire():
+            self.syncDone.emit(False, "请在正在同步的窗口中断开连接。")
+            return
+        cfg = Settings.get_instance()
+        cfg.set(cfg.personal_cloud_connected, False, save=True)
+        SecretStore().delete(self._credential_name())
+        self.disable()
+
+    def resume_if_bound(self):
+        if self._state != "disabled" or self._resume_pending:
+            return False
+        if not Settings.get_instance().personal_cloud_connected.value:
+            return False
+        if not self._owner_lock.acquire():
+            self._schedule_enable_retry()
+            return False
+        self._resume_pending = True
+        generation = self._generation
+
+        def load():
+            from app.core.sync.onedrive import Account
+            from app.utils.secret_store import SecretStore
+
+            try:
+                account = Account(*json.loads(SecretStore().get(self._credential_name())))
+            except Exception:
+                account = None
+            self._resumeReady.emit(account, generation)
+
+        threading.Thread(target=load, name="OneDriveResume", daemon=True).start()
+        return True
+
+    def _finish_resume(self, account, generation):
+        if self._generation != generation:
+            return
+        self._resume_pending = False
         if self._state != "disabled":
             return
-        logger.info("[ConfigSync] 启动恢复：检测到已绑定，自动启动配置同步")
-        self.enable(token, owner)
+        if not account or not Settings.get_instance().personal_cloud_connected.value:
+            self._owner_lock.release()
+            self.syncDone.emit(False, "本机凭据不可用，请断开后重新登录。")
+            return
+        self.enable(account)
+
+    def request_sync(self):
+        if self._state == "disabled":
+            self.resume_if_bound()
+            return
+        if self._state == "syncing" or self._upload_lock.locked() or self._poll_busy:
+            return
+        if self._initial_sync_timer:
+            self._initial_sync_timer.stop()
+        self._start_initial_sync()
 
     def backup_local(self) -> bool:
         """绑定前：备份本地 app.config → app.config.pre_bind，备份 user-custom → user-custom.pre_bind"""
@@ -572,13 +605,8 @@ class ConfigSyncService(QObject):
 
         return ok
 
-    def enable(self, token: str, owner: str):
-        """绑定成功后启动同步：启动文件监听 → 检查远端 → 自动恢复或上传"""
-        logger.info(f"[ConfigSync] enable token={token[:8]}... owner={owner}")
-        logger.info(f"[ConfigSync] config_path={self._config_path}")
-        logger.info(f"[ConfigSync] cfg_dir={self._config_path.parent}")
-        logger.info(f"[ConfigSync] cfg_name={self._config_path.name}")
-        logger.info(f"[ConfigSync] user_custom_path={self._user_custom_path}")
+    def enable(self, account):
+        from app.core.sync.onedrive import OneDrive
 
         if self._state != "disabled":
             logger.warning("[ConfigSync] 已在运行中，忽略重复 enable")
@@ -598,8 +626,7 @@ class ConfigSyncService(QObject):
             self._enable_retry_timer.stop()
 
         # 残留清理由 _start_watching 内部的 _stop_watching 处理
-        self._token = token
-        self._owner = owner
+        self._drive = OneDrive(self._get_http_client(), account, lambda value: self._persist_account(account, value))
         self._initial_sync_completed = False
         self._initial_sync_retry_count = 0
         self._upload_retry_failures = 0
@@ -647,6 +674,11 @@ class ConfigSyncService(QObject):
         """
         self._stop_watching()
         self._stop_polling()
+        self._generation += 1
+        self._resume_pending = False
+        if self._drive:
+            self._drive.closed = True
+        self._drive = None
         self._close_http_client()
         if self._enable_retry_timer is not None:
             self._enable_retry_timer.stop()
@@ -662,8 +694,9 @@ class ConfigSyncService(QObject):
         for _rt in (self._upload_retry_timer, self._initial_sync_retry_timer):
             if _rt is not None:
                 _rt.stop()
-        self._token = ""
-        self._owner = ""
+        self._config_dirty = self._custom_dirty = False
+        self._ext_dirty.clear()
+        self._conflict_archive.clear()
         if not clear_state:
             self._set_state("disabled")
             return
@@ -752,7 +785,7 @@ class ConfigSyncService(QObject):
         """
         临时抑制上传触发（公开方法，供其他模块在「即将写 app.config」前调用）。
 
-        使用场景：例如 Gitee token 刷新会写 app.config，但写盘本身不应该触发
+        使用场景：例如 本机凭据 刷新会写 app.config，但写盘本身不应该触发
         一次新的云端上传。调用此方法在指定秒数内忽略 watcher 触发的上传。
 
         抑制窗口结束后，仍会通过 _flush_suppressed_changes 兜底检查是否有
@@ -1023,7 +1056,7 @@ class ConfigSyncService(QObject):
         由 _reloadSettings（后台线程发射）桥接到主线程执行，
         避免大量 valueChanged 信号从非主线程发射导致 UI 卡顿。
 
-        云端 single source of truth：下载后信任云端 app.config（含 Gitee 业务段），
+        云端 single source of truth：下载后信任云端 app.config（含 本机字段），
         token 三字段为设备本地独立凭证，不会被云端覆盖（见 _download_file 合并）。
 
         本方法不使用 cfg.load() —— QConfig.load() 被 @exceptionHandler() 装饰，
@@ -1068,7 +1101,7 @@ class ConfigSyncService(QObject):
                 logger.warning(f"[ConfigSync] 下载后主题注册失败: {_te}")
 
             # ── 全量手动从磁盘同步（绕过 @exceptionHandler 的静默吞异常问题） ──
-            # Gitee 业务段（Bound/UserOwner/UserRepo）随云端同步；token 三字段为
+            # 本机字段（Bound/UserOwner/UserRepo）随云端同步；token 三字段为
             # 设备本地独立凭证（云端不含，上传剔除/下载合并保留本地），此处写回
             # 内存的是本地 token 值，不被云端覆盖。
             try:
@@ -1198,7 +1231,7 @@ class ConfigSyncService(QObject):
                     cfg._secrets_locked = cfg._has_locked_cipher()
                     if not cfg._secrets_locked and _secret_pwd:
                         cfg._cipher_backup = {}
-                logger.debug("[ConfigSync] 全量配置已从文件同步到内存（含本地 Gitee token）")
+                logger.debug("[ConfigSync] 全量配置已从文件同步到内存（含本地 本机凭据）")
             except Exception as _e:
                 if self._meta_recorder is not None:
                     self._meta_recorder.reset_suppress()
@@ -1384,55 +1417,6 @@ class ConfigSyncService(QObject):
 
     # ── Token 同步 ──────────────────────────────────────────
 
-    def _sync_token(self) -> bool:
-        """
-        从中央 token 管理器同步有效 access_token（自动检测过期并刷新）。
-
-        ConfigSyncService 在 enable() 时收到的 token 是一次性快照，
-        token 过期后不会自动更新。本方法每次 API 调用前调用，确保
-        self._token 持有最新有效值。
-
-        收敛到 backend._ensure_valid_token() 这一个刷新入口，
-        避免与 GiteeUploader / gitee_card 等调用方双轨刷新导致
-        Gitee refresh_token rotation 漂移（内存新、磁盘旧 →
-        下次冷启动必报"refresh_token 无效或已被撤销"）。
-
-        Returns:
-            True: token 有效
-            False: token 无效（未绑定/刷新失败）
-
-        注意：刷新失败时不会回退到旧 token，而是清空 self._token 并返回 False，
-        防止下游流程使用过期 token 导致误判远端状态。
-        """
-        try:
-            from app.core.auth.gitee import GiteeOAuthBackend
-
-            backend = GiteeOAuthBackend()
-            if not backend.is_bound():
-                self._token = ""
-                return False
-
-            # 抑制 watcher：_ensure_valid_token 刷新成功后会写 app.config，
-            # 写盘本身不应触发一次云端上传（5s 抑制窗口足以覆盖 watcher
-            # 触发 + 防抖窗口的开头，窗口结束后 _flush_suppressed_changes
-            # 仍会兜底检查真实用户配置变更）。
-            self.pause_upload(5.0)
-
-            token, err = backend._ensure_valid_token()
-            if not token:
-                self._token = ""
-                logger.warning(f"[ConfigSync] token 同步失败: {err}")
-                return False
-
-            self._token = token
-            return True
-        except Exception as e:
-            logger.warning(f"[ConfigSync] token 同步异常: {e}")
-            self._token = ""
-            return False
-
-    # ── 下载后 token 本地恢复 ──
-
     def _mark_dir_meta_migration(self) -> bool:
         """升级迁移：目录单元还没有条目表时标记待上传，返回是否标记了任何单元。
 
@@ -1456,158 +1440,6 @@ class ConfigSyncService(QObject):
             logger.info(f"[ConfigSync] {unit} 缺同步元数据，安排一次迁移上传")
         return marked
 
-    def _refresh_and_upload_after_download(self):
-        """下载云端配置后：从本地磁盘恢复 Gitee token 段到内存。
-
-        历史版本用云端 token 刷新并回传（云端 single source of truth），多设备
-        共享同一份 refresh_token 导致 rotation 互踩、误清绑。现改为 token 为
-        设备本地独立凭证：云端 app.config 不含 token 段（上传剔除 / 下载合并
-        保留本地），下载后只需确保内存 token 与本地磁盘一致（防御内存被异常
-        清空的边缘场景），不再触碰云端 token。
-        """
-        from app.utils.config import Settings
-
-        cfg = Settings.get_instance()
-        if not cfg.gitee_bound.value:
-            return
-        # 内存 token = 本地磁盘值（本地独立凭证，非云端）
-        self._load_gitee_token_from_disk(cfg)
-
-    def _load_gitee_token_from_disk(self, cfg):
-        """同步把磁盘文件里的 Gitee token 段读入内存（token 为设备本地独立凭证）"""
-        try:
-            import json as _json
-
-            with open(cfg.file, encoding="utf-8") as _f:
-                _data = _json.load(_f)
-            _g = _data.get("Gitee", {})
-            cfg.gitee_bound.value = bool(_g.get("Bound", False))
-            cfg.gitee_user_token.value = _g.get("UserToken", "") or ""
-            cfg.gitee_user_refresh_token.value = _g.get("UserRefreshToken", "") or ""
-            cfg.gitee_token_expires_at.value = float(_g.get("TokenExpiresAt", 0) or 0)
-            cfg.gitee_user_owner.value = _g.get("UserOwner", "") or ""
-            cfg.gitee_user_repo.value = _g.get("UserRepo", "") or ""
-        except Exception as _e:
-            logger.warning(f"[ConfigSync] 从磁盘加载 Gitee token 失败: {_e}")
-
-    # ── 读取/效期辅助 ─────────────────────────────────────
-
-    def _prepare_read_token(self) -> bool:
-        """仅把当前 access_token / owner 载入 self._token（**不刷新**）。
-
-        下载/检查远端只需读权限，刷新会旋转 refresh_token 使本地旧 RT 作废，
-        因此读取路径严禁调用 _sync_token()。返回是否有可用 token。
-        """
-        from app.utils.config import Settings
-
-        cfg = Settings.get_instance()
-        self._token = cfg.gitee_user_token.value
-        self._owner = cfg.gitee_user_owner.value
-        return bool(self._token) and bool(self._owner)
-
-    def _is_access_token_valid(self) -> bool:
-        """当前 access_token 是否仍在有效期内（无需刷新即可读取云端）"""
-        from app.utils.config import Settings
-
-        cfg = Settings.get_instance()
-        access_token = cfg.gitee_user_token.value
-        expires_at = cfg.gitee_token_expires_at.value
-        if not access_token:
-            return False
-        if not expires_at:
-            return False
-        return time.time() < expires_at - 60
-
-    def _token_revoked(self, err: str) -> bool:
-        """判断刷新失败是否因 refresh_token 真被吊销（invalid_grant）。
-
-        传输层错误（超时/5xx）不应清除绑定。err 由 gitee.refresh_access_token
-        在 invalid_grant 时前缀 'TOKEN_REVOKED::' 标记。
-        """
-        if not err:
-            return False
-        return "TOKEN_REVOKED::" in err
-
-    # ── token 本地恢复（兼容旧调用方） ──
-
-    def recover_token_from_cloud(self) -> bool:
-        """本地刷新失败时从本地磁盘重载 token 并重试刷新（兼容旧调用方）。
-
-        历史版本：从云端拉取最新 refresh_token 恢复（多设备共享 RT 互踩的
-        补救）。现 token 为设备本地独立凭证，云端不再存储 token 段，不存在
-        跨设备轮换互踩；本地 RT 失效只可能因用户在 Gitee 官网撤销授权，
-        重载本地 token 重试一次后仍失败即返回 False（调用方据此提示重新绑定）。
-
-        Returns:
-            True: 已从本地重载 token 并刷新成功
-            False: 未绑定 / 重载后刷新仍失败
-        """
-        from app.core.auth.gitee import GiteeOAuthBackend
-        from app.utils.config import Settings
-
-        backend = GiteeOAuthBackend()
-        if not backend.is_bound():
-            return False
-
-        # 从本地磁盘重载 token 段（防御内存异常丢失/漂移）
-        self._load_gitee_token_from_disk(Settings.get_instance())
-        token, err = backend._ensure_valid_token()
-        if token:
-            logger.info("[ConfigSync] 已从本地恢复 token")
-            return True
-        logger.warning(f"[ConfigSync] 本地恢复 token 失败: {err}")
-        return False
-
-    def _refresh_for_initial_sync(self):
-        """刷新本地凭证后重新检查云端，以完整同步结果更新状态。
-
-        token 为设备本地独立凭证：刷新旋转的是本地 RT（单设备自刷，不影响
-        其他设备）。
-        - invalid_grant（RT 真被吊销）：本地重载重试，仍失败才清除绑定；
-        - 传输错误（网络）：保留绑定，提示稍后重试，不清绑。
-        """
-        from app.core.auth.gitee import GiteeOAuthBackend
-        from app.utils.config import Settings
-
-        backend = GiteeOAuthBackend()
-        token, err = backend._ensure_valid_token()
-        if token:
-            self._schedule_initial_sync_retry()
-            return
-
-        # 刷新失败
-        # 直接 emit：清除 _pending_sync_message，避免主线程重载时再次 emit 覆盖结果
-        self._pending_sync_message = None
-        if self._token_revoked(err):
-            # token 为设备本地独立凭证，云端不再存储 RT；本地 RT 失效只可能
-            # 因用户在 Gitee 官网撤销授权。重载本地 token 重试一次，仍失败才清绑。
-            logger.warning("[ConfigSync] 本地刷新失败（RT 已失效），尝试本地重载恢复")
-            if self.recover_token_from_cloud():
-                self._schedule_initial_sync_retry()
-                return
-            logger.error("[ConfigSync] 本地重载后刷新仍失败：refresh_token 已失效，清除绑定")
-            # 先停同步服务：清绑后 watcher 若继续运行，每次文件变更都会走
-            # 「防抖 → _sync_token → is_bound=False → 上传失败」的静默失败循环，
-            # 且 UI 无法从 stateChanged 感知同步已停止
-            self.disable()
-            try:
-                cfg = Settings.get_instance()
-                cfg.gitee_bound.value = False
-                cfg.gitee_user_token.value = ""
-                cfg.gitee_user_refresh_token.value = ""
-                cfg.gitee_token_expires_at.value = 0.0
-                cfg.save()
-            except Exception as _e:
-                logger.warning(f"[ConfigSync] 清除绑定失败: {_e}")
-            self.syncDone.emit(False, "Gitee token 已失效，请重新绑定")
-        else:
-            logger.error(f"[ConfigSync] 本地刷新失败（网络异常）：{err}")
-            self._set_state("error")
-            self.syncDone.emit(False, "Gitee token 刷新失败（网络异常），请稍后重试")
-            self._schedule_initial_sync_retry()
-
-    # ── 远端同步 ──────────────────────────────────────────
-
     def _start_initial_sync(self):
         """延迟窗口结束（主线程回调）：启动初始同步线程"""
         self._initial_sync_timer = None
@@ -1618,174 +1450,39 @@ class ConfigSyncService(QObject):
         t.start()
 
     def _initial_sync(self):
-        """绑定后首次同步：业务配置云端同步，token 设备本地独立。
-
-        关键约束（根治"误清绑"）：token 三字段为设备本地独立凭证，云端
-        app.config 不含 token（上传剔除 / 下载合并保留本地）。下载/读取
-        路径**严禁刷新** refresh_token——刷新会旋转 RT 使本地旧 RT 作废，
-        但每台设备持有独立 RT，互不影响。旋转 RT 只发生在显式刷新入口
-        _ensure_valid_token（access_token 过期时）。
-        """
-        from app.utils.config import Settings
-
-        cfg = Settings.get_instance()
+        if not self._drive or not self._initial_lock.acquire(blocking=False):
+            return
         self._set_state("syncing")
-        self._pending_sync_message = None  # 确保无残留
-
-        if not cfg.gitee_bound.value:
-            self._set_state("idle")
-            self.syncDone.emit(True, "未绑定 Gitee，跳过同步")
-            return
-
-        # 读取用 token（不刷新，避免旋转本地 RT）
-        if not self._prepare_read_token():
-            logger.warning("[ConfigSync] 本地无 token，无法同步")
-            self._set_state("error")
-            self.syncDone.emit(False, "Gitee 未授权，请重新绑定")
-            return
-
-        token_valid = self._is_access_token_valid()
-        remote_status: bool | None = None
         try:
-            try:
-                remote_status = self._check_remote()  # 内部不刷新
-            except TokenAuthError:
-                # ★ T8A 修复：401 = token 失效（区别于网络异常）→ 先刷新重试。
-                # access_token 过期场景：刷新成功则继续正常同步（不误报失效）；
-                # 刷新失败（TOKEN_REVOKED→清绑 / 网络→保留）→ 走既有失效分支，
-                # 确保 T2a 红标 + T2b 弹窗的"已失效"提示链路生效。
-                logger.warning("[ConfigSync] 远端访问返回 401（token 失效），尝试刷新后重试")
-                if self._sync_token():
-                    # 刷新成功（_ensure_valid_token 已更新 Settings 内存 + 落盘）：
-                    # 用新 token 重试检查远端
-                    token_valid = True
-                    try:
-                        remote_status = self._check_remote()
-                    except TokenAuthError:
-                        # 刷新后仍 401（罕见）：按网络异常保守处理，不清绑
-                        logger.warning("[ConfigSync] token 刷新后仍返回 401，按网络异常保守处理")
-                        remote_status = None
-                else:
-                    # 刷新失败：_refresh_for_initial_sync 内部区分
-                    # TOKEN_REVOKED（清绑 + syncDone(False,"已失效")）与网络异常（保留绑定）
-                    logger.warning("[ConfigSync] token 刷新失败，转入失效处理")
-                    self._refresh_for_initial_sync()
-                    return
-            if remote_status is True:
-                if token_valid:
-                    # 路径 A：下载云端业务配置（token 本地保留）
-                    logger.info("[ConfigSync] 远端有配置，开始恢复…")
-                    ok = self._do_download()  # 内部不刷新
-                    if ok:
-                        self._initial_sync_completed = True
-                        # token 为设备本地独立凭证，云端 app.config 不含 token 段，
-                        # 下载不会覆盖本地 token（_download_file 已合并保留）。
-                        # 无需再用云端 token 刷新回传——多端 refresh_token 互踩已根治。
-                        self._refresh_and_upload_after_download()
-                        if self._mark_dir_meta_migration():
-                            # 迁移上传：只推被标记脏的目录单元（带 initial_sync=True
-                            # 会把所有 ext 单元无差别重传一遍，白白重打包）。
-                            # 与本轮发现的其它离线改动共用上传队列。
-                            self._schedule_upload_retry()
-                        if self._pending_sync_message:
-                            # Settings 重载已延迟到主线程执行，syncDone 会在
-                            # _reload_settings_on_main_thread 中自动发射
-                            logger.debug("[ConfigSync] 等待 Settings 在主线程重载后发射 syncDone")
-                        else:
-                            self._set_state("idle")
-                            self.syncDone.emit(True, "配置与用户插件已从云端恢复")
-                    else:
-                        self._set_state("error")
-                        self.syncDone.emit(False, "云同步下载未完成，将重试")
-                        self._schedule_initial_sync_retry()
-                else:
-                    logger.info("[ConfigSync] access_token 过期，刷新后重试完整同步")
-                    self._refresh_for_initial_sync()
-            elif remote_status is False:
-                # 远端确定无配置 → 上传当前（必要时先刷新本地 token，使本地权威）
-                logger.info("[ConfigSync] 远端无配置，开始上传…")
-                if not token_valid:
-                    self._sync_token()  # 上传前确保 token 有效（此处刷新OK：即将上传，本地权威）
-                self._config_dirty = True
-                self._custom_dirty = True
-                for p in list_sync_content_providers():
-                    self._ext_dirty[p.provider_id] = True
-                ok = self._do_upload(initial_sync=True)
-                if ok:
-                    self._initial_sync_completed = True
-                    self._set_state("idle")
-                    self.syncDone.emit(True, "配置与用户插件已备份到云端")
-                else:
-                    self._set_state("error")
-                    self.syncDone.emit(False, "配置与用户插件备份失败")
+            exists = self._check_remote_file(REMOTE_PATH)
+            if exists is None:
+                raise RuntimeError("无法确定云端状态")
+            if exists:
+                ok = self._do_download()
             else:
-                # 网络异常无法确定远端状态 → 保守处理，不上传避免覆盖云端好配置
-                logger.warning("[ConfigSync] 无法确认远端配置状态（网络异常），跳过本次同步")
-                self._set_state("error")
-                self.syncDone.emit(False, "网络异常，无法同步")
-                self._schedule_initial_sync_retry()
+                self._config_dirty = self._custom_dirty = True
+                for provider in list_sync_content_providers():
+                    self._ext_dirty[provider.provider_id] = True
+                ok = self._do_upload(initial_sync=True)
+            if not ok:
+                raise RuntimeError("同步未完成")
+            self._initial_sync_completed = True
+            if self._mark_dir_meta_migration() or self._mark_pending_uploads():
+                self._schedule_upload_retry()
+            if not self._pending_sync_message:
+                self._set_state("idle")
+                self.syncDone.emit(True, "OneDrive 同步完成。")
+        except Exception as exc:
+            from app.core.sync.onedrive import OneDriveError
+
+            self._set_state("error")
+            self.syncDone.emit(False, str(exc) if isinstance(exc, OneDriveError) else "同步未完成，已保留本机数据，请稍后重试。")
+            self._schedule_initial_sync_retry()
         finally:
-            # 上传路径（远端无配置/初次上传）：短抑制 5s
-            # 下载路径（远端有配置）：_do_download 已设 30s 长抑制，保留不动
-            if remote_status is False:
-                self._suppress_until = time.time() + 5.0
-
-    def _check_remote(self) -> bool | None:
-        """检查远端是否存在 app.config。
-
-        Returns:
-            True: 文件存在
-            False: 文件不存在（404）
-            None: 无法确定（网络异常），调用方应保守处理不上传
-
-        Raises:
-            TokenAuthError: 远端返回 401（token 失效），调用方应刷新重试
-        """
-        return self._check_remote_file(REMOTE_PATH)
+            self._initial_lock.release()
 
     def _check_remote_file(self, remote_path: str) -> bool | None:
-        """检查远端特定文件是否存在。
-
-        Returns:
-            True: 文件存在
-            False: 文件不存在（404）
-            None: 无法确定（网络异常），调用方应保守处理
-
-        Raises:
-            TokenAuthError: 远端返回 401（access_token 失效/过期）。
-                与 None（网络异常）区分——401 表示 token 本身失效，
-                调用方应刷新重试；刷新失败走"已失效"分支而非静默当网络异常。
-        """
-        # 准备读取用 token（不刷新，避免旋转本地 RT）
-        self._prepare_read_token()
-
-        if not self._token or not self._owner:
-            return None
-        try:
-            url = GITEE_FILE_API.format(owner=self._owner, repo=SETTINGS_REPO_NAME, path=remote_path)
-            resp = self._get_http_client().get(url, params={"access_token": self._token}, timeout=10.0)
-            if resp.status_code == 404:
-                return False  # 文件确定不存在
-            if resp.status_code != 200:
-                # 非 200：区分 401（token 失效）与网络/服务端错误
-                # Gitee 401 响应体含 message: "invalid_token"/"Access token is expired"；
-                # 个别网关可能返回 403/其他状态码但携带同样的失效语义，一并识别。
-                try:
-                    _body = resp.json()
-                    _msg = str(_body.get("message", "")) if isinstance(_body, dict) else ""
-                except Exception:
-                    _msg = resp.text or ""
-                if resp.status_code == 401 or "invalid_token" in _msg or "access token is expired" in _msg.lower():
-                    logger.warning(f"[ConfigSync] 远端返回 {resp.status_code}（token 失效）: {_msg[:120]}")
-                    raise TokenAuthError(f"HTTP {resp.status_code}: {_msg[:120]}")
-                logger.warning(f"[ConfigSync] 检查远端文件失败: HTTP {resp.status_code}")
-                return None  # 其他错误 → 不确定状态，保守处理不上传
-            body = resp.json()
-            return isinstance(body, dict) and "content" in body
-        except TokenAuthError:
-            raise
-        except Exception:
-            return None
+        return self._drive.stat(remote_path) is not None
 
     def _do_upload(self, initial_sync: bool = False) -> bool:
         """上传有变更的项到远端（基于 _config_dirty / _custom_dirty 脏标记）。
@@ -1797,13 +1494,7 @@ class ConfigSyncService(QObject):
             initial_sync: 是否由 _initial_sync 调用。为 True 时跳过
                          _initial_sync_completed 检查（初始同步本身就是建立首次同步状态）。
         """
-        # 先同步有效 token（自动刷新），防止使用过期 token 导致 401
-        if not self._sync_token():
-            logger.warning("[ConfigSync] 无法上传：token 无效")
-            return False
-
-        if not self._token or not self._owner:
-            logger.warning("[ConfigSync] 无法上传：缺少 token/owner")
+        if not self._drive:
             return False
 
         # 初始同步未完成时禁止上传，防止未确认远端状态就覆盖云端配置
@@ -1942,7 +1633,7 @@ class ConfigSyncService(QObject):
 
     @staticmethod
     def _business_view(data: object) -> Optional[dict]:
-        """app.config 业务视图：剔除 System.SyncMeta 与 Gitee token 段的深拷贝。
+        """app.config 业务视图：剔除 System.SyncMeta 与 设备本地字段的深拷贝。
 
         SyncMeta 是同步自身写入的记账元数据（每轮上传 clock 递增），把它算进
         指纹会让「上传前 flush → watch 报变更 → 再上传」形成自激循环；
@@ -1955,11 +1646,7 @@ class ConfigSyncService(QObject):
             system = trimmed.get("System")
             if isinstance(system, dict):
                 system.pop("SyncMeta", None)
-            gitee = trimmed.get("Gitee")
-            if isinstance(gitee, dict):
-                gitee.pop("UserToken", None)
-                gitee.pop("UserRefreshToken", None)
-                gitee.pop("TokenExpiresAt", None)
+            _clean_config(trimmed, outbound=True)
             return trimmed
         except Exception:
             return None
@@ -2013,20 +1700,6 @@ class ConfigSyncService(QObject):
         except Exception as e:
             logger.debug(f"[ConfigSync] 从上传 payload 更新基准失败: {e}")
 
-    @staticmethod
-    def _strip_gitee_token(local_path: Path) -> str:
-        """读取 app.config 并剔除 Gitee token 段，返回 base64 内容。
-
-        token 三字段（UserToken/UserRefreshToken/TokenExpiresAt）为设备本地
-        独立凭证，严禁上传云端——多设备共享同一份 refresh_token 会因 Gitee
-        轮换机制（用一次即作废）互相踩踏导致误清绑。Bound/UserOwner/UserRepo
-        等业务字段正常同步。
-        """
-        _raw = ConfigSyncService._strip_gitee_token_bytes(local_path)
-        return base64.b64encode(_raw or b"").decode("utf-8")
-
-    # ── 单单元上传（内容短路 + 冲突合并） ────────────────────
-
     def _upload_unit(
         self,
         unit: str,
@@ -2062,13 +1735,7 @@ class ConfigSyncService(QObject):
             logger.warning(f"[ConfigSync] {unit} 内容构建失败，跳过")
             return False
 
-        blob_sha = fp.git_blob_sha(payload)
         base_sha = self._get_cached_remote_sha(unit)
-        if blob_sha == base_sha:
-            logger.debug(f"[ConfigSync] {unit} 远端已是该内容，跳过上传")
-            self._commit_uploaded_payload(unit, base_sha, h_local, payload)
-            return True
-
         live_sha = self._get_remote_file_sha(remote_path, client)
         # 注意 base_sha 为 None 也必须走合并：新机器首次绑定、sha 缓存被清、
         # 解绑重绑都会让本机没有基准，而远端可能有别的设备写入的内容。
@@ -2087,15 +1754,6 @@ class ConfigSyncService(QObject):
             payload = self._build_unit_payload(unit, local_path)
             if payload is None:
                 return False
-            blob_sha = fp.git_blob_sha(payload)
-            if blob_sha == live_sha:
-                logger.info(f"[ConfigSync] {unit} 合并后与远端一致，无需上传")
-                self._commit_uploaded_payload(unit, live_sha, h_local, payload)
-                return True
-
-        # live_sha 为 None 可能是「远端文件不存在」或「查询失败」。
-        # 有 base_sha 时用它做 PUT（远端被改过则 Gitee 拒绝，我们不会覆盖），
-        # 远端确实不存在则 _put_file 内部回退 POST。
         put_sha = live_sha if live_sha is not None else base_sha
         ok, new_sha = self._put_file(payload, remote_path, put_sha, client, label=unit)
         if not ok:
@@ -2179,89 +1837,10 @@ class ConfigSyncService(QObject):
         known_sha 必须是「远端当前 sha」。sha 不匹配时**不做**重试覆盖：
         那是别的设备刚写进去的内容，覆盖即丢失。冲突交由上层合并处理。
         """
-        tag = label or remote_path
-        url = GITEE_FILE_API.format(owner=self._owner, repo=SETTINGS_REPO_NAME, path=remote_path)
-        payload = {
-            "access_token": self._token,
-            "content": base64.b64encode(content).decode("utf-8"),
-            "message": f"DriFox sync {tag} ({time.strftime('%Y-%m-%d %H:%M:%S')})",
-            "branch": "master",
-        }
-        try:
-            if known_sha:
-                payload["sha"] = known_sha
-                resp = client.put(url, data=payload)
-                method = "PUT"
-                if resp.status_code == 404:
-                    # base 已失效（远端文件被删）→ 回退为新建
-                    payload.pop("sha", None)
-                    resp = client.post(url, data=payload)
-                    method = "POST"
-            else:
-                resp = client.post(url, data=payload)
-                method = "POST"
+        return self._drive.put(remote_path, content, known_sha)
 
-            if resp.status_code in (200, 201):
-                new_sha = self._extract_sha(resp)
-                # 上传结果自校验：Gitee 返回的 content.sha 是文件内容的 git blob sha，
-                # 应当等于本地待上传字节的 blob sha。不等说明远端落地内容不是我们
-                # 发的内容（并发覆盖 / 服务端异常），留证据但不判失败，避免误判导致
-                # 脏标记回滚后无限重传。
-                expected = fp.git_blob_sha(content)
-                if new_sha and new_sha != expected:
-                    logger.error(
-                        f"[ConfigSync] {tag} 上传后远端 sha 与本地内容不一致 "
-                        f"({new_sha[:8]} != {expected[:8]})，请检查是否有并发写入"
-                    )
-                logger.info(f"[ConfigSync] {tag} 上传成功 ({method})")
-                return True, new_sha
-
-            err_msg = self._parse_error(resp)
-            if resp.status_code in (401, 403):
-                logger.error(f"[ConfigSync] {tag} 上传失败 (token 无效) [{resp.status_code}]: {err_msg}")
-                return False, None
-            if known_sha and ("sha" in err_msg.lower() or resp.status_code in (409, 422)):
-                logger.warning(f"[ConfigSync] {tag} 上传冲突（远端已被改写），放弃本次覆盖: {err_msg[:120]}")
-                return False, None
-            logger.error(f"[ConfigSync] {tag} 上传最终失败 [{resp.status_code}]: {err_msg}")
-            return False, None
-        except Exception as e:
-            logger.error(f"[ConfigSync] {tag} 上传异常: {e}")
-            return False, None
-
-    @staticmethod
-    def _extract_sha(resp) -> Optional[str]:
-        try:
-            body = resp.json()
-            content = body.get("content") if isinstance(body, dict) else None
-            if isinstance(content, dict):
-                return content.get("sha") or None
-        except Exception:
-            pass
-        return None
-
-    def _read_remote_bytes(
-        self, remote_path: str, client: Optional[httpx.Client] = None
-    ) -> Tuple[Optional[bytes], Optional[str]]:
-        """读取远端文件内容，返回 (bytes, sha)；失败返回 (None, None)"""
-        url = GITEE_FILE_API.format(owner=self._owner, repo=SETTINGS_REPO_NAME, path=remote_path)
-        try:
-            if client is None:
-                client = self._get_http_client()
-            resp = client.get(url, params={"access_token": self._token}, timeout=15.0)
-            if resp.status_code != 200:
-                return None, None
-            body = resp.json()
-            if not isinstance(body, dict):
-                return None, None
-            b64 = body.get("content")
-            sha = body.get("sha") or None
-            if not b64:
-                return None, sha
-            return base64.b64decode(b64), sha
-        except Exception as e:
-            logger.warning(f"[ConfigSync] 读取远端 {remote_path} 失败: {e}")
-            return None, None
+    def _read_remote_bytes(self, remote_path: str, client=None):
+        return self._drive.read(remote_path)
 
     def _resolve_unit_divergence(
         self,
@@ -2324,7 +1903,10 @@ class ConfigSyncService(QObject):
                 content = local_path.read_bytes()
             except Exception:
                 continue
-            ok, _ = self._put_file(content, remote_path, None, client, label=f"冲突归档 {remote_path}")
+            try:
+                ok, _ = self._put_file(content, remote_path, None, client, label=f"冲突归档 {remote_path}")
+            except Exception:
+                ok = False
             if not ok:
                 logger.warning(f"[ConfigSync] 冲突归档上传失败（本地已留档）: {remote_path}")
 
@@ -2381,7 +1963,7 @@ class ConfigSyncService(QObject):
         )
         from app.core.sync.meta_recorder import load_state
 
-        tmp = get_app_data_dir() / "cache" / "sync_base" / f"_merge_{unit.replace(':', '_')}"
+        tmp = get_app_data_dir() / "cache" / "onedrive_base" / f"_merge_{unit.replace(':', '_')}"
         if tmp.exists():
             shutil.rmtree(str(tmp), ignore_errors=True)
         tmp.mkdir(parents=True, exist_ok=True)
@@ -2485,6 +2067,9 @@ class ConfigSyncService(QObject):
         if not isinstance(local_data, dict):
             raise ValueError("本地配置不是 JSON 对象")
 
+        local_only = {k: local_data[k] for k in LOCAL_GROUPS if k in local_data}
+        _clean_config(local_data)
+        _clean_config(remote_data, outbound=True)
         local_meta = (local_data.get("System") or {}).get("SyncMeta") or "{}"
         remote_meta = (remote_data.get("System") or {}).get("SyncMeta") or "{}"
         remote_clock = int(load_state(remote_meta).get("clock") or 0)
@@ -2554,6 +2139,7 @@ class ConfigSyncService(QObject):
         _llm = merged_cfg.get("LLM")
         if isinstance(_llm, dict):
             _llm.pop("SelectedModel", None)
+        merged_cfg.update(local_only)
         system = merged_cfg.setdefault("System", {})
         if not isinstance(system, dict):
             raise ValueError("System 配置格式无效")
@@ -2688,44 +2274,6 @@ class ConfigSyncService(QObject):
         """本地被合并改写后，抑制一次 watcher 触发的回传（合并结果已由上传侧接管）"""
         self._suppress_until = max(self._suppress_until, time.time() + 20.0)
 
-    @staticmethod
-    def _merge_local_gitee_token(local_path: Path, remote_raw: bytes) -> bytes:
-        """下载 app.config 时合并保留本地 Gitee token 段。
-
-        云端配置不含 token（上传时已剔除）；若直接用云端内容覆盖本地，会清掉
-        本地 token 导致绑定失效。此处从本地旧文件取出 token 三字段，合入云端
-        内容后再写盘。
-        """
-        import json as _json
-
-        try:
-            remote_data = _json.loads(remote_raw.decode("utf-8"))
-            if not isinstance(remote_data, dict):
-                return remote_raw
-            local_tokens = {}
-            if local_path.exists():
-                try:
-                    with open(local_path, encoding="utf-8") as _f:
-                        _ld = _json.load(_f)
-                    _lg = _ld.get("Gitee", {}) if isinstance(_ld, dict) else {}
-                    for _k in ("UserToken", "UserRefreshToken", "TokenExpiresAt"):
-                        if _k in _lg:
-                            local_tokens[_k] = _lg[_k]
-                except Exception:
-                    pass
-            _g = remote_data.get("Gitee", {})
-            if not isinstance(_g, dict):
-                _g = {}
-                remote_data["Gitee"] = _g
-            # 云端残留 token（旧版本云端数据）一律剔除，本地 token 合入
-            for _k in ("UserToken", "UserRefreshToken", "TokenExpiresAt"):
-                _g.pop(_k, None)
-            _g.update(local_tokens)
-            return _json.dumps(remote_data, ensure_ascii=False, indent=2).encode("utf-8")
-        except Exception as _e:
-            logger.warning(f"[ConfigSync] 合并本地 Gitee token 失败，按云端原样写入: {_e}")
-            return remote_raw
-
     def _upload_file(
         self,
         local_path: Path,
@@ -2743,7 +2291,7 @@ class ConfigSyncService(QObject):
 
         tag = label or remote_path
         try:
-            content = self._strip_gitee_token_bytes(local_path) if label == "app.config" else local_path.read_bytes()
+            content = self._sync_config_bytes(local_path) if label == "app.config" else local_path.read_bytes()
             if content is None:
                 return False
             existing_sha = self._get_cached_remote_sha(label) or self._get_remote_file_sha(remote_path, client)
@@ -2825,18 +2373,14 @@ class ConfigSyncService(QObject):
         self._save_sha_cache()
 
     @staticmethod
-    def _strip_gitee_token_bytes(local_path: Path) -> Optional[bytes]:
-        """读取 app.config 并剔除 Gitee token 段，返回规范化 JSON 字节（上传/比对共用）"""
+    def _sync_config_bytes(local_path: Path) -> Optional[bytes]:
+        """读取 app.config 并剔除 设备本地字段，返回规范化 JSON 字节（上传/比对共用）"""
         try:
             with open(local_path, encoding="utf-8") as _f:
                 _data = json.load(_f)
             if not isinstance(_data, dict):
                 raise ValueError("配置不是 JSON 对象")
-            _g = _data.get("Gitee", {})
-            if isinstance(_g, dict):
-                _g.pop("UserToken", None)
-                _g.pop("UserRefreshToken", None)
-                _g.pop("TokenExpiresAt", None)
+            _clean_config(_data, outbound=True)
             return json.dumps(_data, ensure_ascii=False, indent=2).encode("utf-8")
         except Exception as _e:
             logger.warning(f"[ConfigSync] 配置无法解析，跳过上传: {_e}")
@@ -2846,7 +2390,7 @@ class ConfigSyncService(QObject):
         """构建 unit 待上传字节（确定性：同内容 → 同字节 → 同 git blob sha）"""
         try:
             if unit == "app.config":
-                return self._strip_gitee_token_bytes(local_path)
+                return self._sync_config_bytes(local_path)
             if unit.startswith("ext:file:"):
                 data = local_path.read_bytes()
                 _file_adapter(unit).digest(data)
@@ -2883,7 +2427,7 @@ class ConfigSyncService(QObject):
                         return biz
                 except Exception:
                     pass
-                payload = self._strip_gitee_token_bytes(local_path)
+                payload = self._sync_config_bytes(local_path)
                 return fp.sha256_bytes(payload) if payload is not None else None
             return fp.file_fingerprint(local_path) or None
         except Exception:
@@ -2931,19 +2475,7 @@ class ConfigSyncService(QObject):
         self._ext_remote_sha[provider_id] = sha
 
     def _get_remote_file_sha(self, remote_path: str, client: Optional[httpx.Client] = None) -> Optional[str]:
-        """查询远端特定文件的 sha，不存在返回 None。可复用已打开的 httpx.Client。"""
-        try:
-            url = GITEE_FILE_API.format(owner=self._owner, repo=SETTINGS_REPO_NAME, path=remote_path)
-            if client is None:
-                client = self._get_http_client()
-            resp = client.get(url, params={"access_token": self._token}, timeout=10.0)
-            if resp.status_code == 200:
-                body = resp.json()
-                if isinstance(body, dict) and "sha" in body:
-                    return body["sha"]
-            return None
-        except Exception:
-            return None
+        return self._drive.stat(remote_path)
 
     # ── 运行期远端轮询 ────────────────────────────────────
     #
@@ -3095,32 +2627,7 @@ class ConfigSyncService(QObject):
             logger.debug(f"[ConfigSync] 关闭 HTTP 客户端失败: {e}")
 
     def _list_remote_dir_shas(self) -> Dict[str, str]:
-        """按已启用同步项的远端父目录查询 SHA，同目录共用一次请求。"""
-        remote_dirs = sorted({path.rpartition("/")[0] for path in self._unit_remote_paths().values()})
-        out: Dict[str, str] = {}
-        try:
-            client = self._get_http_client()
-            for dir_path in remote_dirs:
-                url = GITEE_FILE_API.format(owner=self._owner, repo=SETTINGS_REPO_NAME, path=dir_path)
-                try:
-                    resp = client.get(url, params={"access_token": self._token}, timeout=15.0)
-                except Exception as e:
-                    logger.debug(f"[ConfigSync] 目录列表请求失败（{dir_path}）: {e}")
-                    continue
-                if resp.status_code != 200:
-                    continue
-                body = resp.json()
-                if not isinstance(body, list):
-                    continue
-                for item in body:
-                    if isinstance(item, dict) and item.get("type") == "file":
-                        path = str(item.get("path") or "")
-                        sha = str(item.get("sha") or "")
-                        if path and sha:
-                            out[path] = sha
-        except Exception as e:
-            logger.debug(f"[ConfigSync] 远端目录列表获取失败: {e}")
-        return out
+        return {p: version for p in self._unit_remote_paths().values() if (version := self._drive.stat(p))}
 
     def _do_download(self) -> bool:
         if not self._upload_lock.acquire(blocking=False):
@@ -3132,12 +2639,7 @@ class ConfigSyncService(QObject):
 
     def _download_units(self) -> bool:
         """从远端下载配置和 user-custom 插件，覆盖本地（SHA 未变则跳过）"""
-        # 准备读取用 token（不刷新，避免旋转本地 RT）
-        if not self._prepare_read_token():
-            logger.warning("[ConfigSync] 无法下载：本地无 token")
-            return False
-
-        if not self._token or not self._owner:
+        if not self._drive:
             return False
 
         results: list[bool] = []
@@ -3280,33 +2782,17 @@ class ConfigSyncService(QObject):
         """通用下载：从远端下载文件到本地"""
         tag = label or remote_path
         try:
-            url = GITEE_FILE_API.format(owner=self._owner, repo=SETTINGS_REPO_NAME, path=remote_path)
-            resp = self._get_http_client().get(url, params={"access_token": self._token}, timeout=15.0)
-            if resp.status_code != 200:
-                err = self._parse_error(resp)
-                logger.error(f"[ConfigSync] {tag} 下载失败 [{resp.status_code}]: {err}")
+            decoded, remote_sha = self._read_remote_bytes(remote_path)
+            if decoded is None:
                 return False
-
-            body = resp.json()
-            if not isinstance(body, dict):
-                logger.error(f"[ConfigSync] {tag} 远端路径是目录而非文件")
-                return False
-            content_b64 = body.get("content", "")
-            if not content_b64:
-                logger.error(f"[ConfigSync] {tag} 下载内容为空")
-                return False
-
-            decoded = base64.b64decode(content_b64)
             if label == "app.config":
-                # token 为设备本地独立凭证：合并保留本地 Gitee token 段，
-                # 云端 app.config 不含 token，下载覆盖不得清掉本地 token。
-                decoded = self._merge_local_gitee_token(local_path, decoded)
+                self._apply_config_merge(decoded)
+                return True
             local_path.parent.mkdir(parents=True, exist_ok=True)
             local_path.write_bytes(decoded)
             logger.info(f"[ConfigSync] {tag} 已下载到本地")
 
             # 缓存远端 SHA，避免下次重复下载
-            remote_sha = body.get("sha", "")
             if remote_sha:
                 if label == "app.config":
                     self._config_remote_sha = remote_sha
@@ -3531,49 +3017,6 @@ class ConfigSyncService(QObject):
 
     # ── 辅助 ──────────────────────────────────────────────
 
-    @staticmethod
-    def _parse_error(resp) -> str:
-        """解析 API 错误响应（兼容 httpx.Response）"""
-        try:
-            body = resp.json()
-            return body.get("message", resp.text[:200])
-        except Exception:
-            return resp.text[:200]
-
-
-# ── 模块级辅助 ────────────────────────────────────────
-
-
-# ── 应用启动自动同步（#37 条 3 分支 B）─────────────────────────
 
 def auto_enable_if_bound(svc=None) -> bool:
-    """已配置 Gitee 同步则自动启动 ConfigSyncService（幂等，全路径共用）。
-
-    Args:
-        svc: 可选服务实例（卡片路径传 self._sync_svc 以兼容桩/多实例测试）；
-             缺省取进程单例。两路在运行时是同一对象。
-
-    [分支 B 背景] 全仓核实：enable() 唯一调用方曾只有 GiteeCard/GiteeAccountRow
-    的 _auto_enable_sync，而卡片只在点设置时构造 → 已配置用户冷启动后不点设置
-    就永不自动同步（与用户预期相反）。本函数由 main.py 首帧后 8s singleShot
-    挂点调用：未绑定立即返回（零网络），已绑定才拉 token 并 enable；重复
-    调用（点设置触发的 _auto_enable_sync）由 `_state != disabled` 幂等挡掉。
-
-    Returns:
-        True = 本次实际调用了 enable；False = 未绑定 / 已启用 / token 失效 / 异常
-    """
-    try:
-        svc = svc or ConfigSyncService.get_instance()
-        if svc._state != "disabled":
-            return False  # 幂等：已启动不重复拉线程
-        from app.core.auth import get_oauth_backend
-
-        bound = get_oauth_backend("gitee").get_bound_info()
-        if not bound or not bound.get("token") or not bound.get("owner"):
-            return False  # 未绑定（get_bound_info 首行守卫，零网络）
-        logger.info("[ConfigSync] 启动链自动启用（已配置同步）")
-        svc.enable(bound["token"], bound["owner"])
-        return True
-    except Exception as e:  # noqa: BLE001 — 同步启用失败绝不阻塞启动
-        logger.warning(f"[ConfigSync] 启动链自动启用失败（非致命）: {e}")
-        return False
+    return bool((svc or ConfigSyncService.get_instance()).resume_if_bound())

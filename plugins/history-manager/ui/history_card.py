@@ -2365,7 +2365,7 @@ class HistoryCard(QWidget):
         dialog = SingleInputDialog(
             title="🔗 从URL导入会话",
             hint="请输入会话 JSON 文件的分享链接",
-            placeholder="https://gitee.com/.../xxx.json",
+            placeholder="https://example.com/xxx.json",
             default_text="https://",
             confirm_text="导入",
             cancel_text="取消",

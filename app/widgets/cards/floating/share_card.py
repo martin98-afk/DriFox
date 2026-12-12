@@ -928,6 +928,7 @@ class ShareCardContent(QWidget):
         self._format_btns[fmt_id].setChecked(True)
 
         # HTML 走 EdgeOne 在线渲染，按钮语义与其它格式不同
+        self._upload_btn.setVisible(fmt_id == "html")
         if self._upload_btn.isEnabled():
             self._upload_btn.setIcon(get_icon("websearch" if fmt_id == "html" else "link"))
             self._upload_btn.setText("发布网页" if fmt_id == "html" else "生成链接")
@@ -1054,18 +1055,12 @@ class ShareCardContent(QWidget):
 
         notify = _session_export_notice(self._record, len(self._messages), title, fmt)
         html = fmt == "html"
+        if not html:
+            notify(path=str(save_path), url="")
+            self._show_info("文件已保存到本地。")
+            return
         try:
-            if html:
-                worker = _EdgeOneDeployThread(text, title)
-            else:
-                from app.core.net.gitee_uploader import GiteeUploader
-
-                uploader = GiteeUploader.get_instance()
-                if not uploader.is_configured():
-                    notify(path=str(save_path), url="")
-                    self._show_info("Gitee 未配置（缺少 token/owner/repo）", "warning")
-                    return
-                worker = _ShareUploadThread(uploader, str(save_path))
+            worker = _EdgeOneDeployThread(text, title)
 
             self._upload_btn.setEnabled(False)
             self._upload_btn.setIcon(get_icon("执行中"))
@@ -1109,27 +1104,6 @@ class ShareCardContent(QWidget):
             InfoBar.error(**kwargs)
         else:
             InfoBar.info(**kwargs)
-
-
-class _ShareUploadThread(QThread):
-    """后台线程：上传分享文件到 Gitee，避免点击"生成链接"后 UI 冻结。
-
-    finished_signal 携带 upload_file 返回值 (url, err)，二者有且仅有一个非空。
-    """
-
-    finished_signal = pyqtSignal(object)
-
-    def __init__(self, uploader, file_path, parent=None):
-        super().__init__(parent)
-        self._uploader = uploader
-        self._file_path = file_path
-
-    def run(self):
-        try:
-            self._result = self._uploader.upload_file(self._file_path)
-        except Exception as e:
-            self._result = ("", str(e))
-        self.finished_signal.emit(self._result)
 
 
 class _EdgeOneDeployThread(QThread):

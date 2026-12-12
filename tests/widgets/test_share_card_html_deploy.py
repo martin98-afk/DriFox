@@ -55,13 +55,9 @@ def test_success_message_mentions_expiry(share_src: str):
     assert "30 分钟内有效" in share_src
 
 
-def test_gitee_branch_untouched(share_src: str):
-    """Gitee 上传链路对非 HTML 格式保持原样"""
-    assert "_ShareUploadThread(uploader, str(save_path))" in share_src
-    assert "uploader.is_configured()" in share_src
-
-
-# ── 主题适配（深浅主题都要能看清）────────────────────────────────
+def test_non_html_is_local_only(share_src: str):
+    assert 'self._upload_btn.setVisible(fmt_id == "html")' in share_src
+    assert 'notify(path=str(save_path), url="")' in share_src
 
 
 def test_theme_tokens_cover_role_and_code_colors(share_src: str):

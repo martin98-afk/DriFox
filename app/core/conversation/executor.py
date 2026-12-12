@@ -59,6 +59,7 @@ class ConversationExecutor:
         tools: List[Dict],
         callbacks: Optional[Dict[str, Callable]] = None,
         direct_signals: bool = False,
+        session_ticket=None,
     ) -> bool:
         """创建 Worker 并启动
 
@@ -118,6 +119,8 @@ class ConversationExecutor:
             "loop_policy_id": getattr(self._config, "loop_policy_id", None),
         }
         self._current_worker = self._worker_factory(**worker_kwargs)
+        if session_ticket:
+            self._current_worker._session_ticket = session_ticket
 
         # 连接回调
         self._connect_callbacks(callbacks, direct_signals=direct_signals)

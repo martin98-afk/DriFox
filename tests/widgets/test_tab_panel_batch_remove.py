@@ -18,7 +18,7 @@ from app.widgets.tab_panel import TabPanel
 
 @pytest.fixture
 def panel(qtbot):
-    with patch("app.widgets.cards.settings.gitee_card.GiteeAccountRow._auto_enable_sync"):
+    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     # 固定为列表模式：本文件断言的是列表布局（_list_layout / 团队框顺序）。
     # TabPanel 会恢复上次持久化的显示模式（Settings.tab_panel_mode），本地存了

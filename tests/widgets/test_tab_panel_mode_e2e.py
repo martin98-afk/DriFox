@@ -36,7 +36,7 @@ def _make_host(projects, workdirs_per_project):
 
 @pytest.fixture
 def panel_with_host(qtbot):
-    with patch("app.widgets.cards.settings.gitee_card.GiteeAccountRow._auto_enable_sync"):
+    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     p.set_mode(PANEL_MODE_LIST, persist=False)
     # 注入 host（模拟 TabManagerWindow 已挂上去）

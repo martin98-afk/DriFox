@@ -7969,7 +7969,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except Exception:
             pass
         # ★ 关闭清理缺口（审计 #3 P1-1）：LSP 子进程 / gateway 事件循环 /
-        #   LLM API 服务 / Gitee 同步线程原先全凭 daemon 兜底，退出瞬间端口与
+        #   LLM API 服务 / 云同步线程原先全凭 daemon 兜底，退出瞬间端口与
         #   线程未有序关闭。四者均幂等，未启动时为 no-op。
         try:
             from app.core.lsp.lsp_manager import get_lsp_manager

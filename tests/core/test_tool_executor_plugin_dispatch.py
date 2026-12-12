@@ -51,7 +51,6 @@ class _FakeBuiltinTools:
         self.workdir = workdir
         self._mcp_manager = _FakeMcpManager(connected=False)
         self._lsp_tools = None
-        self.gitee_upload = None
         self._team_window_id = ""
         self._team_agent_name = ""
 

@@ -3,8 +3,7 @@
 
 - 预置库：plugins/assistant_hub/icons/avatars/avatar-*.png（点选后复制落盘，
   不引用插件源路径，避免插件目录变动导致头像失效）
-- 首格：gitee 账户头像（后台拉取，经能力池 net.avatar；未绑定/失败退化为
-  「默认」虚线格，点击 = cleared）；点选 gitee 头像走 picked 落盘
+- 首格为默认头像；点击清除自设头像。
 - 本地上传：png/jpg/jpeg/webp/svg，读 bytes 走同一保存链
 - 风格对齐 assistant_card._confirm_dialog 的 MaskDialogBase 用法
   （parent 传 _host_window()，勿对手动 setGeometry）
@@ -12,7 +11,6 @@
 
 from __future__ import annotations
 
-import threading
 from pathlib import Path
 
 from PyQt5.QtCore import QRectF, Qt, pyqtSignal
@@ -39,88 +37,34 @@ _IMAGE_FILTER = "图片 (*.png *.jpg *.jpeg *.webp *.svg)"
 _TILE = 56  # 头像格内容尺寸
 
 
-class _GiteeTile(QWidget):
-    """首格：gitee 账户头像（后台拉取，经能力池 net.avatar）。
-
-    拉到 → 显示 gitee 头像，点击 = picked（bytes 落盘，与预置库同一保存链）；
-    未绑定 / 拉取失败 / 加载中 → 退化为「默认」虚线格，点击 = cleared。
-    缓存与宿主设置卡共用（<app_data>/cache/gitee_avatar_<owner>.png）。
-    """
-
-    picked = pyqtSignal(bytes, str)
+class _DefaultTile(QWidget):
     cleared = pyqtSignal()
-    _ready = pyqtSignal(str)  # 后台拉取结果（缓存路径；空串 = 不可用）；Qt 信号必须类属性
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedSize(_TILE + 8, _TILE + 8)
         self.setCursor(Qt.PointingHandCursor)
-        self.setToolTip("默认头像（色块 + 首字母）")
-        self._hover = False
-        self._gitee_path = ""
-        self._avatar = None
-        self._ready.connect(self._on_ready)
-        threading.Thread(target=self._fetch, daemon=True, name="ah-avatar-picker-gitee").start()
+        self.setToolTip("恢复默认头像")
+        self.setFocusPolicy(Qt.StrongFocus)
 
-    def _fetch(self) -> None:
-        """后台线程：经 net.avatar 能力确保 gitee 头像已缓存（未命中走网络）。"""
-        path = ""
-        try:
-            from app.plugins.sdk import caps_for
-
-            avatar = caps_for("net.avatar", surface="ui")
-            p = avatar["fetch"]() if avatar else None
-            path = str(p) if p else ""
-        except Exception:  # noqa: BLE001 - 拉取失败退化为默认格
-            path = ""
-        self._ready.emit(path)
-
-    def _on_ready(self, path: str) -> None:
-        if not path:
-            return
-        self._gitee_path = path
-        self.setToolTip("使用 Gitee 账户头像")
-        self._avatar = RoundAvatar(size=_TILE, text="", color="#7C3AED", image_path=path, parent=self)
-        self._avatar.move(4, 4)
-        self._avatar.show()
-        self.update()
-
-    def enterEvent(self, e):  # noqa: N802
-        self._hover = True
-        self.update()
-
-    def leaveEvent(self, e):  # noqa: N802
-        self._hover = False
-        self.update()
-
-    def mousePressEvent(self, e):  # noqa: N802
-        if self._gitee_path:
-            try:
-                data = Path(self._gitee_path).read_bytes()
-            except OSError:
-                return
-            self.picked.emit(data, "png")
-        else:
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
             self.cleared.emit()
 
-    def paintEvent(self, _e) -> None:  # noqa: N802
-        if self._avatar is not None and not self._hover:
-            return
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self.cleared.emit()
+        else:
+            super().keyPressEvent(event)
+
+    def paintEvent(self, _event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         rect = QRectF(4, 4, _TILE, _TILE)
-        pen = QPen(QColor(Colors.TEXT_ACCENT if self._hover else Colors.BORDER), 1.5, Qt.DashLine)
-        pen.setDashPattern([4, 3])
-        p.setPen(pen)
-        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(Colors.BORDER), 1.5, Qt.DashLine))
         p.drawEllipse(rect)
-        if self._avatar is None:
-            p.setPen(QColor(Colors.TEXT_MUTED))
-            font = self.font()
-            font.setPixelSize(11)
-            p.setFont(font)
-            p.drawText(rect, Qt.AlignCenter, "默认")
-        p.end()
+        p.setPen(QColor(Colors.TEXT_MUTED))
+        p.drawText(rect, Qt.AlignCenter, "默认")
 
 
 class _AvatarTile(QWidget):
@@ -197,7 +141,7 @@ class UserAvatarDialog(MaskDialogBase):
         )
         v.addWidget(title)
 
-        # 预置网格（滚动区：预置增多时不撑爆弹窗；首格 gitee 头像，未绑定退化默认格）
+        # 预置网格（滚动区：预置增多时不撑爆弹窗；首格用于恢复默认）
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.NoFrame)
@@ -209,14 +153,13 @@ class UserAvatarDialog(MaskDialogBase):
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(10)
 
-        first = _GiteeTile()
+        first = _DefaultTile()
         tiles: list[QWidget] = [first]
         tiles.extend(_AvatarTile(str(p)) for p in sorted(_PRESET_DIR.glob("avatar-*.png")))
         for i, tile in enumerate(tiles):
             row, col = divmod(i, self._COLS)
             grid.addWidget(tile, row, col, Qt.AlignLeft | Qt.AlignTop)
-            if isinstance(tile, _GiteeTile):
-                tile.picked.connect(self._emit_picked_bytes)
+            if isinstance(tile, _DefaultTile):
                 tile.cleared.connect(self._emit_cleared)
             else:
                 tile.clicked.connect(lambda path=tile.path: self._emit_picked(Path(path)))
@@ -259,11 +202,6 @@ class UserAvatarDialog(MaskDialogBase):
         except OSError:
             return
         self.picked.emit(data, path.suffix.lstrip("."))
-        self.accept()
-
-    def _emit_picked_bytes(self, data: bytes, ext: str) -> None:
-        """gitee 首格点选：bytes 直入保存链（无源文件路径）。"""
-        self.picked.emit(data, ext)
         self.accept()
 
     def _emit_cleared(self) -> None:

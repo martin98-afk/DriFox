@@ -660,7 +660,7 @@ class ThemeManager:
         # 此前 setTheme 只存在于 OpenAIChatToolWindow._apply_runtime_ui_settings
         # 的 is_color 块内，而本方法按注册顺序分发 target：TabPanel /
         # TabManagerWindow / WorkbenchPanel 排在 main_widget 之前，刷新时全局
-        # 主题还是旧值，其中的 FluentIcon 按旧主题渲染后无人补刷 → gitee 弹窗
+        # 主题还是旧值，其中的 FluentIcon 按旧主题渲染后无人补刷 → 侧栏弹窗
         # 兜底切换后侧栏/标题区 icon 反色。
         # 清缓存必须在 setTheme 之前：reload() 热改主题 mode 时 theme_id 未变，
         # is_light_theme() 会命中旧缓存。
@@ -741,7 +741,7 @@ class ThemeManager:
         🚀 P5c：mtime 指纹缓存——重扫 4 来源（内置/插件直扫/PluginManager/
         用户主题）前先计算目录指纹（主题文件路径+mtime_ns 哈希），与上次
         重载结果比对：
-        - 指纹未变（gitee 同步等场景触发 reload，但主题文件未被改动）
+        - 指纹未变（云同步等场景触发 reload，但主题文件未被改动）
           → 直接短路返回，复用已有 _themes，跳过重扫与 UI 全量刷新
           （reload 100-300ms → ~1ms）
         - 指纹变化（主题文件新增/修改/删除）→ 正常重扫 + 刷新

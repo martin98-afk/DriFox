@@ -12,14 +12,13 @@ class _FakeBT:
     _team_window_id = "win-1"
     _team_agent_name = "agent-1"
 
-    def gitee_upload(self, *a, **k):
-        return "gitee"
 
 
 def _make_executor(tmp_path):
     from app.core.tools.tool_executor import ToolExecutor
 
     ex = ToolExecutor.__new__(ToolExecutor)
+    ex._backend = SimpleNamespace(_window_id="test-capability")
     ex._builtin_tools = _FakeBT()
     ex._workdir = str(tmp_path)
     ex._call_id = "call-1"
@@ -79,7 +78,7 @@ def test_undeclared_full_grant(tmp_path, monkeypatch, log_capture):
     captured = []
     _run(ex, "plugin:cap-plug", captured)
     caps = captured[0]["capabilities"]
-    assert {"lsp.query", "mcp.call", "net.upload", "subagent.run"} <= set(caps.names())
+    assert {"lsp.query", "mcp.call", "subagent.run"} <= set(caps.names())
     assert any("按旧语义全量注入" in r for r in log_capture)
 
 
@@ -101,12 +100,12 @@ def test_empty_declared_keeps_state_kv_only(tmp_path, monkeypatch):
     assert set(captured[0]["services"].keys()) == {"window_state"}
 
 
-def test_gitee_audit_log_name_unchanged(tmp_path, log_capture):
+def test_lsp_audit_log_name_unchanged(tmp_path, log_capture):
     ex = _make_executor(tmp_path)
     captured = []
     _run(ex, "plugin:audit-plug", captured)
-    captured[0]["services"]["gitee"]()
-    assert any("[ServiceAudit]" in r and "service=gitee" in r for r in log_capture)
+    captured[0]["services"]["lsp"].ping()
+    assert any("[ServiceAudit]" in r and "service=lsp" in r for r in log_capture)
 
 
 def test_app_data_dir_always_present(tmp_path, monkeypatch):

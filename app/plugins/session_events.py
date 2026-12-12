@@ -32,28 +32,86 @@ def invoke(callback, event, **ctx):
         return {}
 
 
+def context_messages(source, text, untrusted=None):
+    from html import escape
+    import json
+
+    # 结构化数据独立于控制片段，不提升插件或用户文本的权限。
+    messages = [
+        {"role": "user", "content": f'<internal_context source="{escape(source)}">\n{text}\n</internal_context>'}
+    ]
+    if untrusted:
+        data = escape(json.dumps(untrusted, ensure_ascii=False), quote=False)
+        messages.append(
+            {"role": "user", "content": f'<additional_context kind="untrusted">\n{data}\n</additional_context>'}
+        )
+    return messages
+
+
 class TurnEvents:
-    def __init__(self, sid, child=False):
+    def __init__(self, sid, child=False, ticket=None):
+        from uuid import uuid4
+
         self.sid = sid
         self.child = child
+        self.turn_id = uuid4().hex
         self.state = {}
         self.had_tools = False
+        self.sequence = 0
+        self.closed = False
+        self.steering = []
+        self.allowed_tools = None
+        self.rejected = bool(ticket)
         if sid:
             for name, cb, _ in listeners():
                 local = {}
+                own = ticket and ticket[0] == name and ticket[1] is cb and ticket[2] == sid
+                out = invoke(
+                    cb,
+                    "start",
+                    session_id=sid,
+                    child=child,
+                    local=local,
+                    turn_id=self.turn_id,
+                    key=ticket[3] if own else None,
+                )
+                if own:
+                    self.rejected = bool(out.get("stop")) or not local
                 self.state[name] = (cb, local)
-                invoke(cb, "start", session_id=sid, child=child, local=local)
 
     def emit(self, event, **data):
+        if not self.state or self.closed:
+            return ""
+        if event in ("finish", "abort"):
+            self.closed = True
+        if event == "usage":
+            self.sequence += 1
+            data.setdefault("sequence", self.sequence)
         stop = ""
-        if self.state:
-            for name, cb, caps in listeners():
-                slot = self.state.get(name)
-                if slot and slot[0] is cb:
-                    out = invoke(cb, event, session_id=self.sid, child=self.child, local=slot[1], **data)
-                    if "session.interrupt" in caps and out.get("stop"):
-                        stop = str(out["stop"])
+        for name, cb, caps in listeners():
+            slot = self.state.get(name)
+            if not slot or slot[0] is not cb:
+                continue
+            out = invoke(cb, event, session_id=self.sid, child=self.child, local=slot[1], turn_id=self.turn_id, **data)
+            if "session.interrupt" in caps and out.get("stop"):
+                stop = str(out["stop"])
+            if "session.send" in caps and out.get("steer"):
+                self.steering.extend(context_messages(name, out["steer"], out.get("untrusted")))
+                if "session.interrupt" in caps and "allowed_tools" in out:
+                    allowed = set(out["allowed_tools"])
+                    self.allowed_tools = allowed if self.allowed_tools is None else self.allowed_tools & allowed
         return stop
+
+    def before_request(self, worker, messages):
+        if not self.steering and (reason := self.emit("before_request")):
+            return reason
+        if self.steering:
+            messages.extend(self.steering)
+            worker._append_to_api_cache(self.steering)
+            self.steering = []
+            if self.allowed_tools is not None:
+                worker.tools = [t for t in worker.tools if t.get("function", {}).get("name") in self.allowed_tools]
+        return ""
 
 
 def sid_of(window):
@@ -68,17 +126,31 @@ def notice(window, text):
         InfoBar.info("会话", str(text), parent=window.window(), duration=6500, position=InfoBarPosition.BOTTOM)
 
 
-def dispatch_command(window, command, args):
+def command_listener(command):
+    from app.core.commands.command_manager import CommandManager, CommandType
+    from app.tools.registry import ToolRegistry
+
+    definition = CommandManager.get_instance().get_command(command)
+    if not definition or definition.type != CommandType.FUNCTION or not definition.source.startswith("plugin:"):
+        return None
     for name, cb, _ in listeners():
-        if command != name:
-            continue
-        out = invoke(cb, "command", session_id=sid_of(window), args=args)
-        if out.get("handled"):
-            notice(window, out.get("notice"))
-            if out.get("wake"):
-                schedule(window)
-            return True
-    return False
+        if definition.source == "plugin:" + name and any(
+            entry.source == definition.source and command in (entry.metadata or {}).get("session_commands", ())
+            for entry in ToolRegistry.get_instance().list()
+        ):
+            return cb
+    return None
+
+
+def dispatch_command(window, command, args):
+    cb = command_listener(command)
+    if not cb:
+        return False
+    out = invoke(cb, "command", command=command, session_id=sid_of(window), args=args)
+    notice(window, out.get("notice"))
+    if out.get("wake"):
+        schedule(window)
+    return bool(out.get("handled"))
 
 
 def valid(ticket, sid):
@@ -133,7 +205,12 @@ def schedule(window):
                 continue
             try:
                 window._on_send_clicked(
-                    out["text"], hook_event="SessionIdle", preserve_input=True, ephemeral=True, session_ticket=ticket
+                    "SessionIdle",
+                    hook_event="SessionIdle",
+                    preserve_input=True,
+                    ephemeral=True,
+                    session_ticket=ticket,
+                    session_input=context_messages(name, out["text"], out.get("untrusted")),
                 )
             except Exception:
                 log.exception("空闲会话动作启动失败: %s", name)

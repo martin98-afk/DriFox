@@ -24,7 +24,7 @@ from PyQt5.QtCore import QRectF, Qt  # noqa: E402
 from PyQt5.QtGui import QColor, QImage, QPixmap  # noqa: E402
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
-from app.widgets.cards.settings.gitee_card import _AvatarCircleWidget  # noqa: E402
+from app.widgets.cards.settings.personal_account_row import _AvatarCircleWidget  # noqa: E402
 
 _QCOLORS = {
     "TL": QColor(255, 0, 0),

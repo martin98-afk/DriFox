@@ -51,7 +51,7 @@ system-im/
 ## 能力与服务面
 
 manifest 声明的宿主能力：`engine.session`、`engine.session.resume`、
-`session.persist`、`model.config`、`net.upload`、`ui.notify`。
+`session.persist`、`model.config`、`ui.notify`。
 
 插件向宿主与其他插件暴露的服务经 `WindowServiceRegistry` 全局槽（key =
 `im_gateway`）：宿主侧统一走 `app/core/services/gateway_access.py`，
@@ -65,7 +65,7 @@ manifest 声明的宿主能力：`engine.session`、`engine.session.resume`、
 | 类别 | 例子 | 说明 |
 |------|------|------|
 | 契约层（合规） | `app.gateway.base`、`group_history`、`plugins/contracts/*`、`plugins/registries/*`、`plugins/managers/plugin_config_store` | 宿主为插件刻意稳定的公开面，跨版本保证兼容 |
-| 能力池（合规） | `session.persist`（会话落库）、`net.upload`（待接）、`platform.control`（对外提供） | 有副作用/宿主运行时状态的动作用能力，不 import 实现 |
+| 能力池（合规） | `session.persist`（会话落库）（待接）、`platform.control`（对外提供） | 有副作用/宿主运行时状态的动作用能力，不 import 实现 |
 | 宿主内部实现（欠债） | `app.core.conversation.*`、`app.core.tools.tool_executor`、`app.tools`、`app.utils.config.Settings`、`app.core.modelmeta`、`app.core.context.budget` | 见下 |
 
 已知欠债与去向：

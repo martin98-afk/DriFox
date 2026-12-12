@@ -39,7 +39,6 @@ from qfluentwidgets import (
 
 class PatchPlatform(Enum):
     GITHUB = "github"
-    GITEE = "gitee"
     GITCODE = "gitcode"
 
 
@@ -189,7 +188,6 @@ class Settings(QConfig):
     _closing_down = False
     # 进程内写盘互斥：token 刷新（同步后台线程）与主线程 UI 可能并发 save，
     # 整文件覆盖非原子，交错写会丢一方变更甚至写坏 JSON；
-    # gitee.py _persist_tokens 的直写兜底也共用此锁
     _save_lock = threading.Lock()
     # 配置是否成功从文件加载（用于外部判断默认值与实际值的区别）
     _config_loaded = False
@@ -584,11 +582,7 @@ class Settings(QConfig):
     def _recover_flat_secrets_from_keyring(self):
         """一次性回迁：v0.5.11 keyring 化误剥的扁平 token 从凭证库迁回 app.config。
 
-        背景：扁平 ConfigItem（Gitee OAuth token / GitHub token）的 value 是
-        不可变 str，toDict 外壳上的回填写不回 item.value，导致 Gitee 绑定
-        token 丢失、被迫重新绑定；且用户决策 Gitee token 不参与 keyring 加密
-        （其云同步面由 config_sync 上传剔除/下载合并覆盖）。本方法把凭证库
-        残留条目取回内存并落盘，然后删除凭证库条目，彻底退出 keyring 范围。
+        恢复旧版曾迁入系统凭据库的 GitHub Token。
         """
         from app.utils.secret_store import LEGACY_FLAT_ACCOUNTS, SecretStore
 
@@ -599,8 +593,6 @@ class Settings(QConfig):
             if not back:
                 continue
             item = {
-                "gitee/user_token": self.gitee_user_token,
-                "gitee/user_refresh_token": self.gitee_user_refresh_token,
                 "github/patch_token": self.github_token,
             }.get(account)
             if item is not None and not str(item.value or ""):
@@ -1036,7 +1028,7 @@ class Settings(QConfig):
     # ========== 云同步元数据 ==========
     # 存 JSON 字符串：{"version": 1, "clock": <lamport>, "entries": {路径: {h,t,d}}}
     # 由 app/core/sync/meta_recorder.py 维护，UI 不展示、不提供编辑入口。
-    # 放在 System 分组是为了随 app.config 一次 PUT 原子上云（Gitee 文件 API
+    # 放在 System 分组是为了随 app.config 一次 PUT 原子上云（云端文件 API
     # 一次只能写一个文件，独立元数据文件会引入两文件不一致的窗口）。
     sync_meta = ConfigItem("System", "SyncMeta", "{}")
 
@@ -1058,7 +1050,7 @@ class Settings(QConfig):
     hook_allow_private_network = ConfigItem("Hooks", "AllowPrivateNetwork", False, BoolValidator())
 
     # ========== 插件市场安全配置（C1） ==========
-    # 市场源 url 类型允许的 git host 扩展（叠加在内置 github/gitlab/gitee/bitbucket/gitcode 之上，
+    # 市场源 url 类型允许的 git host 扩展（叠加在内置 github/gitlab/bitbucket/gitcode 之上，
     # 内网 git 源显式加白用）
     marketplace_allowed_git_hosts = ConfigItem("Marketplace", "AllowedGitHosts", [])
 
@@ -1071,30 +1063,9 @@ class Settings(QConfig):
     # 用户对非内置源 server 首次启动点「允许」后写入；拒绝仅本会话生效不落盘
     confirmed_plugin_servers = ConfigItem("Plugin", "ConfirmedPluginServers", [])
 
-    # ========== Gitee 图床配置 ==========
-    gitee_enabled = ConfigItem("Gitee", "Enabled", True, BoolValidator())
-    gitee_token = ConfigItem("Gitee", "Token", "a5dcb6e2e7776143b7a7e7685a1f33a3")
-    gitee_owner = ConfigItem("Gitee", "Owner", "dingmama123141")
-    gitee_repo = ConfigItem("Gitee", "Repo", "DriFox_share")
-    gitee_path = ConfigItem("Gitee", "Path", uuid.uuid4().hex)
-    gitee_branch = ConfigItem("Gitee", "Branch", "master")
-
-    # --- 用户 OAuth 绑定 ---
-    gitee_bound = ConfigItem("Gitee", "Bound", False, BoolValidator())
-    gitee_user_token = ConfigItem("Gitee", "UserToken", "")
-    gitee_user_refresh_token = ConfigItem("Gitee", "UserRefreshToken", "")
-    gitee_token_expires_at = ConfigItem("Gitee", "TokenExpiresAt", 0.0)
-    gitee_user_owner = ConfigItem("Gitee", "UserOwner", "")
-    gitee_user_repo = ConfigItem("Gitee", "UserRepo", "DriFox_uploads")
-    gitee_sync_remind = ConfigItem("Gitee", "SyncRemind", True, BoolValidator())
-
-    # OAuth 应用凭证（内置）
-    gitee_oauth_client_id = ConfigItem(
-        "Gitee", "OAuthClientID", "3efedde73e3c9e698b84a5f9ef781ad771059a01dd8fc839752cf0aed70037c2"
-    )
-    gitee_oauth_client_secret = ConfigItem(
-        "Gitee", "OAuthClientSecret", "73236836a816f2d2de6826b86e36bf9cddf8ff551290be2c4977b620a98c74c6"
-    )
+    # ========== 个人信息（设备本地） ==========
+    personal_nickname = ConfigItem("PersonalInfo", "Nickname", "")
+    personal_cloud_connected = ConfigItem("PersonalInfo", "CloudConnected", False, BoolValidator())
 
     # ========== LSP 配置 ==========
     lsp_auto_diagnose = ConfigItem("LSP", "AutoDiagnose", False, BoolValidator())

@@ -904,23 +904,6 @@ class AsyncUpdateChecker(QThread):
                     return item
         return None
 
-    async def fetch_gitee(self):
-        headers = {"Authorization": self.token} if self.token else {}
-        # Beta 模式拉列表取最新（含 prerelease）；latest 接口恒不返回预发布版
-        if self.allow_beta:
-            url = f"https://gitee.com/api/v5/repos/{self.repo}/releases?per_page=10"
-        else:
-            url = f"https://gitee.com/api/v5/repos/{self.repo}/releases/latest"
-        import httpx  # [PERF] 延迟导入
-
-        async with httpx.AsyncClient(timeout=10.0, **update_proxy.httpx_kwargs()) as client:
-            resp = await client.get(url, headers=headers)
-            if resp.status_code == 200:
-                return self._pick_release(resp.json())
-            else:
-                self.error.emit(f"Gitee API 请求失败：{resp.status_code}")
-                return None
-
     async def fetch_gitcode(self):
         headers = {"Authorization": self.token} if self.token else {}
         # Beta 模式拉列表取最新（含 prerelease）；latest 接口恒不返回预发布版
@@ -947,8 +930,6 @@ class AsyncUpdateChecker(QThread):
         try:
             if self.platform == "github":
                 result = loop.run_until_complete(self.fetch_github())
-            elif self.platform == "gitee":
-                result = loop.run_until_complete(self.fetch_gitee())
             elif self.platform == "gitcode":
                 result = loop.run_until_complete(self.fetch_gitcode())
             else:

@@ -91,7 +91,7 @@ def panel_collapsible(qtbot):
 
     from app.widgets.tab_panel import TabPanel
 
-    with patch("app.widgets.cards.settings.gitee_card.GiteeAccountRow._auto_enable_sync"):
+    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     qtbot.addWidget(p)
     return p
@@ -116,7 +116,7 @@ def test_auto_collapse_width_aligns_expanded_min(qapp):
     )
     from app.widgets.tab_panel import TabPanel
 
-    with patch("app.widgets.cards.settings.gitee_card.GiteeAccountRow._auto_enable_sync"):
+    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     assert p._auto_collapse_width == _EXPANDED_MIN_CONTENT_WIDTH
     # 与 frame 域常量的换算关系必须成立
@@ -130,7 +130,7 @@ def test_auto_expand_width_is_hysteresis_offset(qapp):
     from app.widgets.tab_manager_window import _EXPANDED_MIN_CONTENT_WIDTH, _HYSTERESIS_WIDTH
     from app.widgets.tab_panel import TabPanel
 
-    with patch("app.widgets.cards.settings.gitee_card.GiteeAccountRow._auto_enable_sync"):
+    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     assert p._auto_expand_width == _EXPANDED_MIN_CONTENT_WIDTH + _HYSTERESIS_WIDTH
     assert p._auto_expand_width > p._auto_collapse_width
@@ -146,7 +146,7 @@ def test_default_expanded_width_is_readable(qapp):
     from app.widgets.tab_manager_window import _DEFAULT_PANEL_WIDTH, _EXPANDED_MIN_CONTENT_WIDTH
     from app.widgets.tab_panel import TabPanel
 
-    with patch("app.widgets.cards.settings.gitee_card.GiteeAccountRow._auto_enable_sync"):
+    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     assert _DEFAULT_PANEL_WIDTH >= p._auto_collapse_width
 
@@ -165,7 +165,7 @@ def test_width_constants_ordering_invariant(qapp):
     from app.widgets.tab_manager_window import _DEFAULT_PANEL_WIDTH
     from app.widgets.tab_panel import TabPanel
 
-    with patch("app.widgets.cards.settings.gitee_card.GiteeAccountRow._auto_enable_sync"):
+    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     assert p._collapsed_min_width < p._auto_collapse_width, "收起宽必须小于折叠线"
     assert p._auto_collapse_width < _DEFAULT_PANEL_WIDTH, "折叠线必须小于默认展开宽度"
@@ -206,7 +206,7 @@ def test_drag_just_past_expand_line_expands(panel_collapsible, qtbot):
     from app.widgets.tab_manager_window import _HYSTERESIS_WIDTH
     from app.widgets.tab_panel import TabPanel
 
-    with patch("app.widgets.cards.settings.gitee_card.GiteeAccountRow._auto_enable_sync"):
+    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
         ref = TabPanel()
     expand_w = ref._auto_expand_width
     assert _HYSTERESIS_WIDTH <= 8  # 滞回区必须窄，保证"拉到就好"
@@ -246,7 +246,7 @@ def test_hysteresis_zone_holds_state(panel_collapsible, qtbot):
     from app.widgets.tab_manager_window import _HYSTERESIS_WIDTH
     from app.widgets.tab_panel import TabPanel
 
-    with patch("app.widgets.cards.settings.gitee_card.GiteeAccountRow._auto_enable_sync"):
+    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
         _p = TabPanel()
     collapse_w = _p._auto_collapse_width
     expand_w = _p._auto_expand_width

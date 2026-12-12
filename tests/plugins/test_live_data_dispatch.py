@@ -105,7 +105,6 @@ class _FakeBuiltinTools:
         self.workdir = "/wd"
         self._mcp_manager = _FakeMcpManager()
         self._lsp_tools = None
-        self.gitee_upload = None
         self._team_window_id = ""
         self._team_agent_name = ""
 

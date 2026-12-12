@@ -35,11 +35,7 @@ from loguru import logger
 # keyring service 名：Windows 凭据管理器显示为「普通凭据 DriFox:provider/<id>」
 SERVICE = "DriFox"
 
-# 仅服务商 API_KEY 进 keyring。扁平 ConfigItem（Gitee OAuth token / GitHub token）
-# 已退出 keyring 范围：它们的 value 是不可变 str，toDict(serialize=False) 外壳上的
-# 回填写不回 item.value（v0.5.11 曾因此丢失 Gitee 绑定 token），且用户决策 Gitee
-# token 不参与加密（config_sync 上传剔除/下载合并已覆盖其云同步面）。
-
+# 服务商 API Key 使用独立凭据条目。
 _PROVIDER_ACCOUNT_PREFIX = "provider/"
 
 # ── 加密模式 ──
@@ -71,8 +67,6 @@ _KDF_CACHE_MAX = 8
 
 # v0.5.11 keyring 化误剥的扁平项：(keyring account, 说明)，供一次性回迁使用
 LEGACY_FLAT_ACCOUNTS = (
-    "gitee/user_token",
-    "gitee/user_refresh_token",
     "github/patch_token",
 )
 

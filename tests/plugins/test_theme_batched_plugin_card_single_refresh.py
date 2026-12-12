@@ -93,7 +93,7 @@ def test_font_scope_plugin_card_single_refresh(monkeypatch):
 
 
 def test_batched_scope_merge_mixed_types_becomes_full(monkeypatch, qapp):
-    """回归（2026-10-31）：Gitee 同步一次写回主题+字体+字号，同批多类型 scope
+    """回归（2026-10-31）：云同步一次写回主题+字体+字号，同批多类型 scope
     不得折叠成 "theme"——_apply_runtime_ui_settings(scope="theme") 只刷颜色块、
     跳过字体块，折叠会吞掉字体/字号刷新。合并规则：同类型保持，异类型合并为
     None（全量）。
@@ -121,7 +121,7 @@ def test_batched_scope_merge_mixed_types_becomes_full(monkeypatch, qapp):
     win_self = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     win_self._load_model_configs = lambda: None
 
-    # 模拟 Gitee 同步写回顺序：theme → font_family → font_size（30ms debounce 窗口内连发）
+    # 模拟 云同步写回顺序：theme → font_family → font_size（30ms debounce 窗口内连发）
     for scope in ("theme", "font_family", "font_size"):
         LLMSettingsCard._last_change_type = scope
         OpenAIChatToolWindow._on_settings_config_changed(win_self)

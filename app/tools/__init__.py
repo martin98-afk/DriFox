@@ -145,27 +145,6 @@ class BuiltinTools(QObject):
         if self._mcp_manager is not None:
             self._mcp_manager.release()
 
-    def gitee_upload(self, local_path: str) -> ToolResult:
-        """将本地文件上传至 Gitee 仓库，返回公开下载链接（平台能力，供 upload_file 工具服务调用）"""
-        from app.core.net.gitee_uploader import GiteeUploader
-        from app.utils.utils import resolve_path
-
-        full_path = resolve_path(self.workdir, local_path)
-        uploader = GiteeUploader.get_instance()
-        if not uploader.is_configured():
-            return ToolResult(False, error="Gitee 未配置。请在设置中填写 Gitee Token、Owner、Repo。")
-        url, err = uploader.upload_file(str(full_path))
-        if err:
-            return ToolResult(False, error=f"Gitee 上传失败: {err}")
-        return ToolResult(
-            True,
-            content={
-                "url": url,
-                "filename": full_path.name,
-                "local_path": str(full_path),
-            },
-        )
-
     def set_memory_manager(self, memory_manager):
         self._memory_manager = memory_manager
 

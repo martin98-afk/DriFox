@@ -604,7 +604,7 @@
         },
         {
             "name": "system-interact",
-            "description": "DriFox 内置交互工具：技能加载/管理、MCP 服务器管理、Gitee 文件上传（文件/终端/搜索/诊断/团队/提问已拆分为独立插件）",
+            "description": "DriFox 内置交互工具：技能加载/管理、MCP 服务器管理（文件/终端/搜索/诊断/团队/提问已拆分为独立插件）",
             "version": "2.1.0",
             "author": "DriFoxx Team",
             "license": "GPL-3.0-or-later",

@@ -3,7 +3,7 @@
 
 覆盖三处 OAuth 入口的中止能力（用户痛点：关掉授权页后只能干等超时）：
 1. 服务商编辑卡：登录中按钮变「中止」可点；中止后陈旧结果被丢弃
-2. Gitee 绑定：cancel_event 透传到 run_authorization_code_flow，置位即退出等待
+2. 授权：cancel_event 透传到 run_authorization_code_flow，置位即退出等待
 3. 认证模块：buddy_auth / copilot_auth 的轮询在 cancel_event 置位后抛 LoginCancelled
 
 关键约束：这些等待都在后台线程，中止必须是「置标记 + 唤醒」而非 UI 线程阻塞关闭。

@@ -10,7 +10,7 @@
 核心断言：
 1. `_create_fresh_window` 与 `_duplicate_window` 不再实例化 `ToolPopupDialog`，
    而是统一路由到 `TabManagerWindow.add_window`（多窗口模式已下线）。
-2. gitee 卡片与 LLM 设置卡片中用于切换至多窗口模式的开关回调已被移除，
+2. 个人信息卡片与 LLM 设置卡片中用于切换至多窗口模式的开关回调已被移除，
    从源头消除状态不一致。
 """
 
@@ -77,13 +77,13 @@ def test_duplicate_window_routes_to_tab_manager():
     assert "add_window" in body
 
 
-def test_gitee_card_tab_toggle_removed():
-    """gitee 卡片中切换多窗口模式的回调应已移除（多窗口模式已下线）。"""
-    src = (REPO_ROOT / "app" / "widgets" / "cards" / "settings" / "gitee_card.py").read_text(
+def test_personal_account_row_tab_toggle_removed():
+    """个人信息卡片中切换多窗口模式的回调应已移除（多窗口模式已下线）。"""
+    src = (REPO_ROOT / "app" / "widgets" / "cards" / "settings" / "personal_account_row.py").read_text(
         encoding="utf-8"
     )
-    assert "def _on_tab_toggled" not in src, "gitee 卡片仍存在 _on_tab_toggled，多窗口切换未被下线"
-    assert "def _do_tab_toggle" not in src, "gitee 卡片仍存在 _do_tab_toggle，多窗口切换未被下线"
+    assert "def _on_tab_toggled" not in src, "个人信息卡片仍存在 _on_tab_toggled，多窗口切换未被下线"
+    assert "def _do_tab_toggle" not in src, "个人信息卡片仍存在 _do_tab_toggle，多窗口切换未被下线"
 
 
 def test_llm_settings_card_tab_toggle_removed():

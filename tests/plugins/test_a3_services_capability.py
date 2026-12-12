@@ -24,8 +24,6 @@ class _FakeBT:
     _team_window_id = "win-1"
     _team_agent_name = "agent-1"
 
-    def gitee_upload(self, *args, **kwargs):
-        return "gitee"
 
 
 class _FakeSubAgentManager:
@@ -92,15 +90,15 @@ def test_default_injects_all_services_and_audits(tmp_path, log_capture):
     captured = []
     ctx, result = _run_tool(executor, "plugin:cap-plug", captured)
     assert result.success
-    assert set(ctx["services"].keys()) >= {"lsp", "mcp", "gitee", "window_state"}
+    assert set(ctx["services"].keys()) >= {"lsp", "mcp", "window_state"}
     assert ctx["sub_agent_manager"] is not None
     # 未触达前不产生审计
     assert not any("[ServiceAudit]" in r for r in log_capture)
-    # 触达 gitee → 一行审计
-    ctx["services"]["gitee"]()
+    # 触达 lsp → 一行审计
+    ctx["services"]["lsp"].ping()
     audits = [r for r in log_capture if "[ServiceAudit]" in r]
     assert len(audits) == 1
-    assert "plugin=cap-plug" in audits[0] and "service=gitee" in audits[0]
+    assert "plugin=cap-plug" in audits[0] and "service=lsp" in audits[0]
 
 
 def test_declared_capabilities_trim_services(tmp_path, log_capture, monkeypatch):
