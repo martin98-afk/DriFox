@@ -13643,12 +13643,22 @@ class OpenAIChatToolWindow(ToolWindow):
                     overhead += MessageCard.IMAGE_STRIP_MIN_HEIGHT
 
             # 同一批的助手回复与工具结果只渲染一张卡，共用正文上限和页脚。
+            line_height = int(px * 1.65)
             body = 0
             for msg in batch or []:
                 content = msg.get("content", "") if isinstance(msg, dict) else ""
                 text = content if isinstance(content, str) else content_to_text(content)
-                lines = sum(max(1, -(-len(seg) // cols)) for seg in text.split("\n"))
-                body += lines * int(px * 1.65)
+                # 每个显示行至多容纳 cols 个字符和一个换行。超过上限时无需拆分全文。
+                remaining = (body_cap - body + line_height - 1) // line_height
+                if len(text) >= remaining * (cols + 1):
+                    return overhead + body_cap
+                if len(text) <= cols:
+                    lines = 1 + text.count("\n")
+                else:
+                    segments = text.split("\n")
+                    # 空行也占一行，仅对超宽行补算折行数。
+                    lines = len(segments) + sum((len(seg) - 1) // cols for seg in segments if len(seg) > cols)
+                body += lines * line_height
                 if body >= body_cap:
                     break
             return min(int((overhead + body) * 1.15), overhead + body_cap)
