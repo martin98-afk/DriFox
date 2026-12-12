@@ -22,6 +22,8 @@ html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;mi
 .caps .ca-btn:hover,.caps .ca-name:hover,.caps .ca-tab:hover,.caps .ca-tile:hover{background:var(--hover)}
 .caps .selected{color:var(--accent);background:var(--selected)}
 .ca-main{flex:1;min-height:0;overflow:auto;padding:14px 2px 16px}
+/* 自绘滚动条是 10px 覆盖式轨道，贴容器右缘不占布局；总览卡片必须让出这段宽度。 */
+.ca-main:not(.panes){padding-right:12px}
 .ca-wall{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(290px,100%),1fr));gap:12px}
 .caps .ca-tile{border:1px solid var(--border);border-radius:11px;padding:17px 16px;min-width:0;background:var(--sunken)}
 .caps .ca-tile:hover{border-color:var(--accent)}
@@ -106,7 +108,7 @@ html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;mi
  .ca-top{gap:7px;padding:9px 0 6px}.ca-top>strong{font-size:16px}
  .ca-nav{display:grid;grid-template-columns:repeat(6,minmax(0,1fr)) minmax(48px,1.2fr);gap:0}
  .caps .ca-tab{font-size:13px;text-align:center;padding:8px 0;white-space:nowrap}
- .ca-main{padding:9px 0} .ca-split{flex:1;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);height:auto;min-height:110px}
+ .ca-main{padding:9px 0} .ca-main:not(.panes){padding-right:12px} .ca-split{flex:1;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);height:auto;min-height:110px}
  .ca-list{border:0;padding:0 7px 8px}
  .ca-name .ca-note{display:inline;margin-left:8px}
  .ca-filter{gap:4px;margin-bottom:7px;flex-shrink:0}
