@@ -26,7 +26,7 @@ from typing import Dict, List
 
 from loguru import logger
 
-# 卡片 ID：titlebar tab（primary_entry 派生）与浮动卡共用同一命名空间
+# 卡片 ID：侧栏「插件扩展」条目、full 卡临时 tab 与浮动卡共用同一命名空间
 CARD_ID = "agent_trace"
 
 

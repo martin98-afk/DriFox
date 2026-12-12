@@ -800,6 +800,6 @@ def register_ui(registry) -> None:
 
     logger.info(
         f"[assistant_hub] UI 组件已注册：floating_card(assistant_hub/full"
-        f"+primary_entry=titlebar) + tag_renderer({_persona_block_tags()}) + gitee sync"
+        f"+sidebar_group=custom) + tag_renderer({_persona_block_tags()}) + gitee sync"
         f" + mention_provider + identity_provider + welcome_tab(助手)"
     )

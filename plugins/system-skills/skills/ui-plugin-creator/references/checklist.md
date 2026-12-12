@@ -446,7 +446,7 @@ git commit -m "feat(<plugin-name>): <功能描述>"
 
 ## 14. 标题栏常驻 tab / 右侧工作台页验证（如果用了 `register_titlebar_tab` / `register_workbench_tab`）
 
-### 14.1 标题栏常驻 tab（参考：agent_trace / assistant_hub）
+### 14.1 标题栏常驻 tab（参考：team-board）
 
 - [ ] tab 出现在标题栏，label 正确，点击唤出对应卡片
 - [ ] **推荐 `primary_entry` 声明式**：`register_floating_card(metadata={"primary_entry":
@@ -457,6 +457,11 @@ git commit -m "feat(<plugin-name>): <功能描述>"
       不可见，**纯文字更安全**
 - [ ] full 卡：`container="full"` + `hide_sidebar=True`（入口只有标题栏 tab，
       侧边栏不重复列出）。⚠️ `full_card=True` 是全仓零消费方的遗留键，写了不生效
+- [ ] 如果不想要常驻 tab：删 `primary_entry` 和 `hide_sidebar`，改
+      `metadata={"sidebar_group": "custom"}`——入口进左侧栏「插件扩展」区，点开时由
+      full 卡显隐事件挂可关闭的临时 tab（`agent_trace` / `assistant_hub` 即此形态）。
+      内置插件默认归 system 常驻区，`sidebar_group="custom"` 必须显式写，漏写就跑到
+      侧栏常驻区
 - [ ] 已可见时点 tab 不闪（框架回调已内置「已可见忽略」；手写时先查 `is_card_visible`，
       语义"切到该 tab"）
 - [ ] Tab 模式宿主是 TabManagerWindow：框架回调已做宿主解析；手写时直接用

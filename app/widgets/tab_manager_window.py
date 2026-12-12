@@ -4811,7 +4811,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             if owners:
                 # 常驻插件 tab（register_titlebar_tab，tab_id 与 full 卡共用）只清
                 # open/active，不删 tab：它是插件固定入口，删了无人恢复（回归：
-                # assistant_hub 点「新建人格」后标题栏「助手」tab 消失）
+                # 插件在卡内按钮里隐藏卡片后，常驻 tab 被误删且无人恢复）
                 if card_id not in self._plugin_titlebar_tab_ids:
                     # 关的是激活卡时不自动激活第一个：高亮由补位激活接管
                     self.titleBar.remove_tab(card_id, reactivate=not was_active_current)
@@ -4823,7 +4823,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         """当前对话 open 集合非空时，自动激活（互斥显示）最近一个 full 卡片，避免关掉
         当前后剩余卡片停在隐藏态（无论关闭来自 tab × 还是卡片自身按钮）。
 
-        🛡️ 常驻 titlebar tab（插件 register_titlebar_tab 注册，如轨迹卡：常驻 tab
+        🛡️ 常驻 titlebar tab（插件 register_titlebar_tab 注册，如团队看板：常驻 tab
         与 full 浮动卡共用同一 card_id）不属于「临时可关闭 tab」：从剩余集合中
         排除，不自动激活——关闭最后一个临时 tab 后回到聊天，而不是自动弹出
         常驻插件的页面（用户需要时手动点击其常驻 tab）。
