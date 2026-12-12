@@ -76,10 +76,15 @@ def _warm_plugin_ui_do() -> None:
         warm_section.deleteLater()
         warm_chip.deleteLater()
         # qfluentwidgets 的 StyleSheetManager 在 polish 时才读 QSS 资源
-        # （首次 getStyleSheetFromFile 实测 53ms），预热控件不 polish 等于没热。
+        # （首次 getStyleSheetFromFile 实测 53ms），预热控件不 polish 等于没热；
+        # ensurePolished 不递归，子控件（按钮/进度条/标签）要逐个触发。
+        from PyQt5.QtWidgets import QWidget as _QW
+
         for _w in (warm_card, warm_row, warm_section, warm_chip):
             try:
                 _w.ensurePolished()
+                for _c in _w.findChildren(_QW):
+                    _c.ensurePolished()
             except Exception:  # noqa: BLE001
                 pass
     except Exception:  # noqa: BLE001 — 预热失败不影响打开市场
