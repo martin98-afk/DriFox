@@ -75,6 +75,38 @@ from app.widgets.simple_hover_tooltip import (
 
 logger = logging.getLogger(__name__)
 
+# ── IME 事件追踪探针（排查「拼音组字被打断、字母直落成英文」）──────────
+# 默认关闭，仅 DRIFOX_IME_TRACE=1 时写 <app_data>/logs/ime_trace.log。
+# 记录：inputMethodEvent 的 preedit/commit、焦点在谁身上、组字期间是否改高度、
+# 哪些同步逻辑没被 _ime_composing 挡住。用来证明打断点到底在 IME 层还是业务层。
+_IME_TRACE_ENABLED = os.environ.get("DRIFOX_IME_TRACE", "0") not in ("", "0", "false", "False")
+_ime_trace_path: Optional[str] = None
+
+
+def _ime_trace(tag: str, detail: str = "") -> None:
+    """追加一行输入法追踪日志（开关关闭时立即返回，无副作用）"""
+    global _ime_trace_path
+    if not _IME_TRACE_ENABLED:
+        return
+    try:
+        if _ime_trace_path is None:
+            log_dir = get_app_data_dir() / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            _ime_trace_path = str(log_dir / "ime_trace.log")
+        stamp = time.strftime("%H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d}"
+        with open(_ime_trace_path, "a", encoding="utf-8") as fh:
+            fh.write(f"{stamp} {tag} {detail}\n")
+    except Exception:
+        pass
+
+
+def _widget_desc(widget) -> str:
+    """焦点追踪用：类名 + objectName，区分同名类"""
+    if widget is None:
+        return "None"
+    return f"{type(widget).__name__}({widget.objectName() or '-'})"
+
+
 # 正文中的附件引用占位符：[[basename]]
 # 这是附件的 **文本表示**，服务于所有纯文本通道（toPlainText、输入历史、
 # 发送文本构建、反向同步扫描）。屏幕上的呈现由下面的 inline object 胶囊负责，
@@ -229,6 +261,12 @@ class SendableTextEdit(TextEdit):
         # 卡片引用前置：_on_slash_trigger_check → _get_card() 会读 _command_card_ref
         self._command_card_ref = None
         self._file_mention_card_ref = None
+
+        if _IME_TRACE_ENABLED:
+            # 焦点抖动是「输入法被反复重置成英文」的头号来源：全应用监听一次
+            app = QApplication.instance()
+            if app is not None:
+                app.focusChanged.connect(self._trace_focus_changed)
 
         self._setup_glow_effect()
         self._apply_input_style()
@@ -2011,6 +2049,7 @@ class SendableTextEdit(TextEdit):
 
     def _on_detail_sync_timeout(self):
         """detail 参数同步防抖超时：执行真正的同步"""
+        _ime_trace("DETAIL_SYNC", f"composing={self._ime_composing}")
         # 防抖窗口内若进入 IME 组合（如拼音刚敲下），跳过本次同步，
         # 等提交后的 textChanged 再触发一轮防抖。
         if self._ime_composing:
@@ -2034,6 +2073,12 @@ class SendableTextEdit(TextEdit):
             return
         if getattr(self, "_adjusting_height", False):
             return  # 防重入：级联 resize 不要再进入
+        # IME 组字期间不动几何：拼音 preedit 变长/换行会改高，每敲一键就
+        # setFixedHeight+resize 会让部分 Windows 输入法重置组字上下文
+        # （候选框消失，字母直接落成英文）。提交后的 textChanged 会再跑一次
+        # 本方法，高度自然补齐。
+        if self._ime_composing:
+            return
 
         # 窗口拖拽过程中跳过高度调整，防止布局重算干扰窗口管理
         try:
@@ -2071,6 +2116,7 @@ class SendableTextEdit(TextEdit):
         new_height = max(44, min(300, content_height))
 
         if self.height() != new_height:
+            _ime_trace("HEIGHT", f"{self.height()}->{new_height} composing={self._ime_composing}")
             self._adjusting_height = True
             try:
                 self.setFixedHeight(new_height)
@@ -2350,7 +2396,14 @@ class SendableTextEdit(TextEdit):
         同时追踪 IME 组合状态（preedit），组合进行中时跳过 @ 检测，
         避免每次按键触发卡片刷新打断输入法。
         """
-        # 追踪 IME 组合状态
+        _ime_trace(
+            "IME",
+            f"preedit={event.preeditString()!r} commit={event.commitString()!r} "
+            f"pos={self.textCursor().position()} focus={_widget_desc(QApplication.focusWidget())}",
+        )
+        # 追踪 IME 组合状态。判据保持「preedit 非空即组字中」：不用「空事件
+        # 保持旧状态」的写法，因为输入法取消组字（Esc）发的同样是一枚全空
+        # 事件，那样会让 _ime_composing 永久卡在 True，高度从此不再更新。
         if event.preeditString():
             self._ime_composing = True
         else:
@@ -2707,6 +2760,7 @@ class SendableTextEdit(TextEdit):
     def focusInEvent(self, event):
         try:
             super().focusInEvent(event)
+            _ime_trace("FOCUS_IN", _widget_desc(self))
             self._animate_glow(25, 180, 250)
             self._ime_composing = False  # 重新获得焦点时重置 IME 组合状态
             QTimer.singleShot(0, self._ensure_cursor_visible)
@@ -2716,6 +2770,7 @@ class SendableTextEdit(TextEdit):
     def focusOutEvent(self, event):
         try:
             super().focusOutEvent(event)
+            _ime_trace("FOCUS_OUT", f"next={_widget_desc(QApplication.focusWidget())}")
             self._animate_glow(0, 0, 200)
             # 延迟检查失焦后的焦点去向：点击 CommandCard 项时焦点可能短暂转移，
             # 这里用 0ms 延迟等焦点稳定后再判断焦点是否在命令卡片子树中。
@@ -2753,6 +2808,10 @@ class SendableTextEdit(TextEdit):
                     p = p.parent()
             file_card.dismiss()
             self.atDismissed.emit()
+
+    def _trace_focus_changed(self, old, new):
+        """全应用焦点变化：谁在打字时把焦点从输入框抢走"""
+        _ime_trace("FOCUS", f"{_widget_desc(old)} -> {_widget_desc(new)}")
 
     def _ensure_cursor_visible(self):
         cursor = self.textCursor()

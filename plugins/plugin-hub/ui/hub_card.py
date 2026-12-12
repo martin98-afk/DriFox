@@ -57,6 +57,27 @@ _CREATE_PROMPT = (
 )
 _POSITIONS = (("下", "bottom"), ("左", "left"), ("右", "right"), ("替换", "full"))
 
+# 条目图标缓存：同一条目在多次重载里复用 QIcon，省掉重复读 SVG/位图
+# （键含主题解析出的真实路径，深浅色切换天然分桶）
+_ICON_CACHE: Dict[str, QIcon] = {}
+_ICON_CACHE_MAX = 64
+
+
+def _cached_icon(path: str) -> Optional[QIcon]:
+    """按路径取缓存的 QIcon；空路径/加载失败返回 None（调用方回退默认图标）"""
+    if not path:
+        return None
+    cached = _ICON_CACHE.get(path)
+    if cached is not None:
+        return cached
+    icon = QIcon(path)
+    if icon.isNull():
+        return None
+    if len(_ICON_CACHE) >= _ICON_CACHE_MAX:
+        _ICON_CACHE.clear()
+    _ICON_CACHE[path] = icon
+    return icon
+
 
 class PluginHubCard(QWidget):
     """用户插件入口卡（container="left"）"""
@@ -71,10 +92,18 @@ class PluginHubCard(QWidget):
         self._grid_items: List[QWidget] = []
         self._subscribed = False
         self._cell_qss = ""
+        # 重载短路：条目签名 / 样式签名未变时直接跳过整树重建。
+        # 首次显示前只铺骨架样式，格子留给 showEvent 那一轮建（原来
+        # 构造时建一遍、showEvent 再全量重建一遍，首次点开白付一次）。
+        self._dirty = True
+        self._entry_sig: Optional[tuple] = None
+        self._style_sig: Optional[tuple] = None
         self.setAttribute(Qt.WA_TranslucentBackground)
         self._setup_ui()
         self._subscribe_events()
-        self.reload()
+        self._apply_styles()
+        # 骨架样式已铺好：记下签名，首次 reload 只建格子，不重复铺样式
+        self._style_sig = self._style_sig_now()
 
     def _close_self(self) -> None:
         """收起本卡
@@ -97,7 +126,7 @@ class PluginHubCard(QWidget):
             logger.debug(f"[plugin-hub] 隐藏自身失败: {e}")
 
     # ── 能力面 ──
-    def _entries_api(self):
+    def _entries_api(self) -> Any:
         """plugin.entries 能力入口（provider 返回 facade 工厂，调一次拿 dict）"""
         if self._api is None:
             self._api = caps_for("plugin.entries", plugin=_PLUGIN, surface="ui")
@@ -107,16 +136,54 @@ class PluginHubCard(QWidget):
             logger.debug(f"[plugin-hub] 取 plugin.entries 失败: {e}")
             return None
 
-    def _custom_entries(self) -> List[Dict[str, Any]]:
-        api = self._entries_api()
-        grouped = (api or {}).get("grouped")
+    def _snapshot(self) -> tuple:
+        """一次取齐能力面与当前 custom 条目（后续建格子复用同一份 api）"""
+        api: Dict[str, Any] = self._entries_api() or {}
+        grouped = api.get("grouped")
         if not callable(grouped):
-            return []
+            return api, []
         try:
-            return list((grouped() or {}).get("custom") or [])
+            snap = grouped()
+            custom = snap.get("custom") if isinstance(snap, dict) else None
+            return api, list(custom or [])
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[plugin-hub] 取 custom 分组失败: {e}")
-            return []
+            return api, []
+
+    @staticmethod
+    def _entries_sig(entries: List[Dict[str, Any]]) -> tuple:
+        """条目签名：驱动重建的全部可变字段（顺序敏感，pin 会改排序）"""
+        return tuple(
+            (
+                str(e.get("kind") or ""),
+                str(e.get("key") or ""),
+                str(e.get("title") or ""),
+                str(e.get("icon_path") or ""),
+                str(e.get("badge") or ""),
+                bool(e.get("pinned")),
+            )
+            for e in entries
+        )
+
+    @staticmethod
+    def _style_sig_now() -> tuple:
+        """样式签名：主题色 + 字体 + 字号（Colors.refresh 幂等，便宜）"""
+        Colors.refresh()
+        return (
+            Colors.DIVIDER_COLOR,
+            Colors.BORDER,
+            Colors.HOVER_BG,
+            Colors.HOVER_BG_STRONG,
+            Colors.TAB_ACTIVE_BG,
+            Colors.TEXT_PRIMARY,
+            Colors.TEXT_SECONDARY,
+            Colors.TEXT_MUTED,
+            Colors.CARD_BG,
+            get_font_family_css(),
+            font_size_css(11),
+            font_size_css(12),
+            font_size_css(13),
+        )
 
     # ── 界面 ──
     def _setup_ui(self):
@@ -209,14 +276,6 @@ class PluginHubCard(QWidget):
             f" border-color: {Colors.BORDER}; }}"
         )
         self._cell_qss = cell_qss
-        for item in self._grid_items:
-            if isinstance(item, QToolButton):
-                item.setStyleSheet(cell_qss)
-            elif isinstance(item, QLabel):
-                item.setStyleSheet(
-                    f"QLabel#hubEmpty {{ color: {Colors.TEXT_MUTED}; background: transparent;"
-                    f" {ff} {fs}; padding: 24px 8px; }}"
-                )
 
     def _clear_items(self):
         while self._grid.count():
@@ -228,39 +287,62 @@ class PluginHubCard(QWidget):
         self._grid_items = []
 
     def reload(self):
-        """按当前 custom 条目重建网格（条目增删/主题切换/卡片显示时调用）"""
-        entries = self._custom_entries()
+        """按当前 custom 条目重建网格（条目增删/主题切换/卡片显示时调用）
+
+        短路：条目签名与样式签名都没变时整树不动。开着关着反复点时，
+        原来每次都要清空重建全部格子并逐个重设 QSS，是首开之后最主要的
+        残余开销（条目越多越明显）。
+        """
+        style_sig = self._style_sig_now()
+        api, entries = self._snapshot()
+        entry_sig = self._entries_sig(entries)
+        if (
+            not self._dirty
+            and entry_sig == self._entry_sig
+            and style_sig == self._style_sig
+        ):
+            return
+        self._dirty = False
+        self._entry_sig = entry_sig
+        style_changed = style_sig != self._style_sig
+        self._style_sig = style_sig
+
         self._clear_items()
-        self._apply_styles()
+        if style_changed:
+            self._apply_styles()
         self._count_label.setText(str(len(entries)) if entries else "")
         self._count_label.setVisible(bool(entries))
         if not entries:
-            hint = QLabel("还没有安装额外插件\n点上方按钮可以让 AI 帮你创建一个", self._grid_host)
-            hint.setObjectName("hubEmpty")
-            hint.setAlignment(Qt.AlignCenter)
-            hint.setWordWrap(True)
-            hint.setStyleSheet(
-                f"QLabel#hubEmpty {{ color: {Colors.TEXT_MUTED}; background: transparent;"
-                f" {get_font_family_css()} {font_size_css(12)}; padding: 24px 8px; }}"
-            )
-            self._grid.addWidget(hint, 0, 0, 1, _COLS)
-            self._grid_items.append(hint)
+            self._add_empty_hint()
             return
+        icons = caps_for("ui.icons", plugin=_PLUGIN, surface="ui")
         for idx, entry in enumerate(entries):
-            cell = self._make_cell(entry)
+            cell = self._make_cell(entry, api, icons)
             self._grid.addWidget(cell, idx // _COLS, idx % _COLS)
             self._grid_items.append(cell)
         # 行高收口：条目少时不留空白拉伸行
         self._grid.setRowStretch((len(entries) + _COLS - 1) // _COLS, 1)
 
-    def _make_cell(self, entry: Dict[str, Any]) -> QToolButton:
+    def _add_empty_hint(self) -> None:
+        hint = QLabel("还没有安装额外插件\n点上方按钮可以让 AI 帮你创建一个", self._grid_host)
+        hint.setObjectName("hubEmpty")
+        hint.setAlignment(Qt.AlignCenter)
+        hint.setWordWrap(True)
+        hint.setStyleSheet(
+            f"QLabel#hubEmpty {{ color: {Colors.TEXT_MUTED}; background: transparent;"
+            f" {get_font_family_css()} {font_size_css(12)}; padding: 24px 8px; }}"
+        )
+        self._grid.addWidget(hint, 0, 0, 1, _COLS)
+        self._grid_items.append(hint)
+
+    def _make_cell(self, entry: Dict[str, Any], api: Dict[str, Any], icons) -> QToolButton:
         cell = QToolButton(self._grid_host)
         cell.setObjectName("hubCell")
         cell.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
         title = str(entry.get("title") or entry.get("key") or "")
         cell.setText(title)
         cell.setToolTip(title)
-        cell.setIcon(self._entry_icon(entry))
+        cell.setIcon(self._entry_icon(entry, api, icons))
         cell.setIconSize(QSize(24, 24))
         cell.setMinimumHeight(_CELL_MIN_H)
         cell.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -275,8 +357,7 @@ class PluginHubCard(QWidget):
         cell.clicked.connect(lambda _checked=False, e=entry: self._activate_entry(e))
         return cell
 
-    def _entry_icon(self, entry: Dict[str, Any]) -> QIcon:
-        api = self._entries_api() or {}
+    def _entry_icon(self, entry: Dict[str, Any], api: Dict[str, Any], icons) -> QIcon:
         path = ""
         try:
             resolve = api.get("icon_path")
@@ -284,11 +365,9 @@ class PluginHubCard(QWidget):
                 path = str(resolve(entry.get("plugin_name") or "") or "")
         except Exception:  # noqa: BLE001
             path = ""
-        if path:
-            icon = QIcon(path)
-            if not icon.isNull():
-                return icon
-        icons = caps_for("ui.icons", plugin=_PLUGIN, surface="ui")
+        icon = _cached_icon(path)
+        if icon is not None:
+            return icon
         try:
             return icons.APPLICATION.icon()
         except Exception:  # noqa: BLE001
@@ -381,6 +460,7 @@ class PluginHubCard(QWidget):
 
     def refresh_style(self) -> None:
         """主题/字号刷新（宿主 ensure_theme_fresh 与 theme_changed 双入口）"""
+        self._dirty = True
         self.reload()
 
     def _subscribe_events(self) -> None:
@@ -399,9 +479,11 @@ class PluginHubCard(QWidget):
             logger.debug(f"[plugin-hub] 订阅 UI 事件失败: {e}")
 
     def _on_entries_changed(self, **_payload) -> None:
+        self._dirty = True
         self.reload()
 
     def _on_theme_changed(self, **_payload) -> None:
+        self._dirty = True
         self.reload()
 
     def showEvent(self, event):
