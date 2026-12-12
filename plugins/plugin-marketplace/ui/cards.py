@@ -5952,7 +5952,10 @@ class MarketplaceCard(QWidget):
             self._explore_fill_queue = queue
         for p in plugins:
             queue.append((gen, section, p))
-        self._pump_explore_fill()
+        # 立即同步建第一帧（≤帧预算）：调用方 _add_explore_section 紧接着用
+        # section.cards() 判断是否入布局，全异步会让空 section 被跳过 →
+        # 精选页整页空白（2026-12-12 回归）。
+        self._explore_fill_step()
 
     def _pump_explore_fill(self) -> None:
         timer = getattr(self, "_explore_fill_timer", None)
