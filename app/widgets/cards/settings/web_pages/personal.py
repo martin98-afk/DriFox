@@ -5,7 +5,7 @@ NAME = "personal"
 STYLE = """
 .pi {line-height:1.5;color:var(--text);min-width:0}
 .pi [hidden] {display:none!important}
-.pi-cover {position:relative;overflow:hidden;border-radius:17px;background:radial-gradient(ellipse at 85% 128%,#fe9665 0%,#be545c 23%,transparent 58%),linear-gradient(117deg,#161729,#35305a 68%,#765071);color:white;padding:26px 24px;min-height:154px;display:flex;align-items:center;gap:20px}
+.pi-cover {position:relative;overflow:hidden;border-radius:var(--r-xl,18px);background:radial-gradient(ellipse at 85% 128%,#fe9665 0%,#be545c 23%,transparent 58%),linear-gradient(117deg,#161729,#35305a 68%,#765071);color:white;padding:26px 24px;min-height:154px;display:flex;align-items:center;gap:20px}
 .pi-land {position:absolute;right:0;bottom:0;height:100%;width:47%;pointer-events:none}
 .pi-photo,.pi-id {position:relative;z-index:1}
 .pi-photo {width:84px;height:84px;flex-shrink:0;border-radius:50%;border:3px solid #ffffffdc;background:#29263e;box-shadow:0 0 0 6px #ffffff17;overflow:hidden}
@@ -14,58 +14,95 @@ STYLE = """
 .pi-kicker {font:600 11px/1.6 Arial;letter-spacing:2.2px;color:#ffd2af}
 .pi-name {font-size:1.65em;line-height:1.35;font-weight:700;margin:4px 0 7px;overflow-wrap:anywhere}
 .pi-caption {font-size:.88em;color:#e3dfef}
-.pi-line,.pi-buttons,.pi-form {display:flex;align-items:center;gap:10px}
-.pi-line {justify-content:space-between;padding:15px 0}
-.pi-form {flex:1;min-width:0}
-.pi input {border:1px solid var(--border);border-radius:9px;min-width:0;width:100%;padding:8px 12px;font:inherit;background:var(--sunken);color:var(--text)}
-.pi button {border-radius:9px;cursor:pointer;padding:8px 15px;border:1px solid var(--border);background:var(--panel);color:var(--text);font:inherit;white-space:nowrap;font-weight:500;transition:background .15s,transform .15s}
+
+/* 分区卡片：账户、指标、开关各自成块 */
+.pi-card {border:1px solid var(--border);border-radius:var(--r-lg,14px);background:var(--panel);padding:16px 20px}
+.pi-card + .pi-card {margin-top:12px}
+/* 封面属于另一层级，间距必须大于卡间，否则粘连 */
+.pi-cover + .pi-card {margin-top:16px}
+.pi-head,.pi-line {display:flex;align-items:center;gap:14px}
+.pi-head {gap:10px}
+.pi-title {font-weight:600;font-size:1.06em;display:flex;align-items:center;gap:9px;flex:1;min-width:0}
+.pi-title svg {width:21px;height:21px;flex-shrink:0;color:var(--accent)}
+.pi-text {flex:1;min-width:0}
+.pi-label {display:block;font-weight:600}
+.pi-desc {font-size:.9em;color:var(--text-secondary);line-height:1.55;margin-top:2px;overflow-wrap:anywhere}
+.pi-form {display:flex;align-items:center;gap:10px;flex:1;min-width:0}
+.pi input {border:1px solid var(--border);border-radius:var(--r-sm,6px);min-width:0;flex:1;padding:8px 12px;font:inherit;background:var(--sunken);color:var(--text)}
+.pi button {border-radius:var(--r-sm,6px);cursor:pointer;padding:8px 15px;border:1px solid var(--border);background:transparent;color:var(--text);font:inherit;white-space:nowrap;font-weight:500;transition:background .16s cubic-bezier(.33,1,.68,1),transform .16s cubic-bezier(.33,1,.68,1),color .16s cubic-bezier(.33,1,.68,1)}
 .pi button:hover {background:var(--hover);transform:translateY(-1px)}
 .pi button:disabled {cursor:default;opacity:.55;transform:none}
 .pi button:focus-visible,.pi input:focus {outline:2px solid var(--accent);outline-offset:2px}
-.pi .pi-main {background:var(--accent);color:var(--switch-knob);border-color:transparent}
+.pi .pi-main {display:flex;align-items:center;gap:7px;background:var(--accent);color:var(--switch-knob);border-color:transparent}
 .pi .pi-main:hover {background:var(--accent);opacity:.9}
-.pi-card {border-radius:15px;border:1px solid var(--border);padding:0 19px;background:var(--sunken)}
-.pi-title {font-weight:600;font-size:1.08em;display:flex;align-items:center;gap:9px}
-.pi-title svg {width:22px;height:22px;color:var(--accent)}
-.pi-badge {display:flex;align-items:center;gap:7px;font-size:.86em;color:var(--text-secondary);white-space:nowrap}
+.pi .pi-main svg {width:16px;height:16px;flex-shrink:0}
+/* 危险操作降级为文字按钮，不和主操作抢视觉 */
+.pi .pi-ghost {border-color:transparent;background:transparent;color:var(--text-secondary);padding:8px 10px}
+.pi .pi-ghost:hover {background:transparent;color:var(--danger,#ff7b7b)}
+
+/* 状态徽章：圆点表达状态（图形需 ≥3:1），文字走主题主色保证可读 */
+.pi-badge {display:flex;align-items:center;gap:7px;padding:3px 11px 3px 9px;border-radius:var(--r-pill,999px);font-size:.82em;font-weight:600;background:var(--sunken);color:var(--text);white-space:nowrap;flex-shrink:0}
 .pi-badge:before {content:'';width:7px;height:7px;border-radius:50%;background:var(--text-muted)}
-.pi-badge[data-mode=idle]:before {background:#24bd8a}
-.pi-badge[data-mode=error]:before {background:#ff715c}
+.pi-badge[data-mode=idle] {background:rgba(14,159,110,.14)}
+.pi-badge[data-mode=idle]:before {background:#0e9f6e}
+.pi-badge[data-mode=error] {background:rgba(229,72,77,.13)}
+.pi-badge[data-mode=error]:before {background:#e5484d}
 .pi-badge[data-mode=syncing]:before {background:var(--accent);animation:piPulse 1.3s infinite alternate}
-.pi-note,.pi-desc {font-size:.88em;color:var(--text-secondary);line-height:1.65;overflow-wrap:anywhere}
-.pi-note {margin:0 0 14px}.pi-message {font-size:.94em;margin:10px 0;overflow-wrap:anywhere;user-select:text}
-.pi-buttons {flex-wrap:wrap;margin-bottom:16px}
+
+/* 已连接：账号身份条 + 右侧操作 */
+.pi-account {display:flex;align-items:center;gap:13px;margin-top:12px;padding:12px 16px;border-radius:var(--r-md,10px);background:var(--sunken)}
+.pi-mark {width:40px;height:40px;flex-shrink:0;display:flex;align-items:center;justify-content:center}
+.pi-mark svg {width:26px;height:26px}
+.pi-account-text {flex:1;min-width:0}
+.pi-account-name {font-weight:600;font-size:1.02em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pi-account-sub {display:flex;align-items:center;gap:6px;margin-top:2px;font-size:.9em;color:var(--text-secondary);min-width:0}
+.pi-account-sub svg {width:14px;height:14px;flex-shrink:0;color:var(--text-muted)}
+.pi-account-sub span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pi-account-actions {display:flex;align-items:center;gap:6px;flex-shrink:0}
+
+/* 指标块：把埋在灰字里的数字提到视觉层 */
+.pi-stats {display:flex;gap:10px;margin-top:12px}
+.pi-stat {flex:1;min-width:0;padding:12px;border-radius:var(--r-md,10px);border:1px solid var(--border);background:var(--surface)}
+.pi-stat b {display:block;font-size:1.32em;line-height:1.25;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pi-stat span {display:block;margin-top:2px;font-size:.82em;color:var(--text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+.pi-note {margin-top:12px;font-size:.9em;color:var(--text-secondary);line-height:1.6;overflow-wrap:anywhere}
+.pi-message {display:flex;align-items:flex-start;gap:8px;margin-top:12px;font-size:.92em;color:var(--text-secondary);overflow-wrap:anywhere;user-select:text}
+.pi-message svg {width:16px;height:16px;flex-shrink:0;margin-top:3px;color:var(--text-muted)}
+.pi-message[data-tone=error] svg {color:#e5484d}
+.pi-buttons {display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}
 .pi-buttons button {display:flex;align-items:center;gap:8px;justify-content:center;min-height:39px}
 .pi-buttons button.pi-provider {flex:1;min-width:142px}
 .pi-buttons svg {height:19px;width:19px;flex-shrink:0}
-.pi-auto {border-top:1px solid var(--border)}
-.pi .pi-toggle {padding:0;width:41px;min-width:41px;height:23px;border-radius:16px;background:var(--border);position:relative}
-.pi-toggle:before {content:'';position:absolute;left:4px;top:4px;width:13px;height:13px;background:var(--text-secondary);border-radius:50%;transition:transform .2s}
+
+/* 开关 */
+.pi .pi-toggle {padding:0;width:42px;min-width:42px;height:24px;border-radius:var(--r-pill,999px);background:var(--border);position:relative;flex-shrink:0}
+.pi-toggle:before {content:'';position:absolute;left:4px;top:4px;width:16px;height:16px;background:var(--text-secondary);border-radius:50%;transition:transform .24s cubic-bezier(.34,1.4,.64,1)}
 .pi .pi-toggle[aria-checked=true] {background:var(--accent);border-color:transparent}
 .pi-toggle[aria-checked=true]:before {transform:translateX(18px);background:var(--switch-knob)}
-.pi-count {font-size:.9em;color:var(--text-secondary);margin-bottom:12px}
-.pi-encryption {border-top:1px solid var(--border);padding:16px 0 18px}
-.pi-encryption-head,.pi-secret-footer {display:flex;align-items:center;justify-content:space-between;gap:12px}
-.pi-secret-choices {display:flex;flex-wrap:wrap;gap:10px;margin-top:13px}
-.pi .pi-choice {display:flex;flex:1 1 205px;min-width:0;white-space:normal;text-align:left;align-items:center;gap:11px;padding:13px;border-radius:11px}
+
+/* API Key 加密方式 */
+.pi-secret-choices {display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}
+.pi .pi-choice {display:flex;flex:1 1 205px;min-width:0;white-space:normal;text-align:left;align-items:center;gap:11px;padding:12px;border-radius:var(--r-md,10px)}
 .pi-choice svg {width:21px;height:21px;flex-shrink:0;color:var(--text-secondary)}
 .pi-choice span {display:block;flex:1;min-width:0}
 .pi-choice strong {display:block;font-weight:600;margin-bottom:3px}
+.pi-choice em {display:block;font-style:normal;font-size:.9em;color:var(--text-secondary)}
 .pi-choice::after {content:'';width:15px;height:15px;box-sizing:border-box;border-radius:50%;border:1px solid var(--text-muted);flex-shrink:0}
 .pi .pi-choice[aria-pressed=true] {border-color:var(--accent);background:var(--hover)}
 .pi-choice[aria-pressed=true] svg {color:var(--accent)}
 .pi-choice[aria-pressed=true]::after {border:5px solid var(--accent);background:var(--switch-knob)}
-.pi-secret-footer {flex-wrap:wrap;gap:6px 12px;margin-top:12px}
-.pi-secret-status {flex:1 1 175px}
+.pi-secret-footer {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 12px;margin-top:12px}
 .pi-secret-actions {display:flex;gap:8px;flex-wrap:wrap}
 .pi .pi-secret-actions button {padding:5px 10px;font-size:.9em}
 .pi .pi-secret-actions button[data-do=secretForget] {background:transparent;border-color:transparent;color:var(--text-secondary)}
-@media(max-width:520px){.pi .pi-choice {flex-basis:100%}}
-.pi-scope {padding:15px 2px;display:flex;gap:10px;align-items:flex-start}
+
+.pi-scope {padding:14px 4px 4px;display:flex;gap:10px;align-items:flex-start}
 .pi-scope svg {width:18px;height:18px;flex-shrink:0;color:var(--text-secondary);margin-top:2px}
 .pi-star {animation:piPulse 3.4s ease-in-out infinite alternate}
 @keyframes piPulse {from{opacity:.32}to{opacity:1}}
-@media(max-width:480px){.pi-cover{padding:19px 16px;gap:14px;min-height:124px}.pi-photo{width:62px;height:62px}.pi-name{font-size:1.35em}.pi-card{padding:0 13px}.pi-form{flex-wrap:wrap}.pi-form input{width:100px;flex:1}.pi-land{opacity:.55}.pi-id{max-width:69%}.pi button{padding:8px 10px}}
+@media(max-width:520px){.pi .pi-choice {flex-basis:100%}.pi-stats {flex-wrap:wrap}.pi-stat {flex:1 1 calc(50% - 5px)}.pi-account {flex-wrap:wrap}.pi-account-actions {width:100%;justify-content:flex-end}}
+@media(max-width:480px){.pi-cover{padding:20px 16px;gap:14px;min-height:124px}.pi-photo{width:62px;height:62px}.pi-name{font-size:1.35em}.pi-card{padding:14px 16px}.pi-form{flex-wrap:wrap}.pi-form input{width:100px;flex:1}.pi-land{opacity:.55}.pi-id{max-width:69%}.pi button{padding:8px 10px}.pi-line{flex-wrap:wrap}}
 @media(prefers-reduced-motion:reduce){.pi *{animation:none!important;transition:none!important}}
 """
 
@@ -89,38 +126,74 @@ registerPage('personal', function(row) {
       <div class="pi-photo"><svg viewBox="0 0 80 80" aria-hidden="true"><circle cx="40" cy="40" r="40" fill="#44365f"/><path fill="#ff9851" d="M9 13l22 11h18l22-11-5 35-26 21L14 48Z"/><path fill="#ffe2b7" d="M14 48l11-7 12 10 3 9 3-9 12-10 11 7-26 21Z"/><path fill="#28223b" d="M21 35l12 6 2 6-9-3ZM59 35l-12 6-2 6 9-3ZM34 55h12l-6 7Z"/></svg><img hidden alt="账户头像"></div>
       <div class="pi-id"><div class="pi-kicker">DRIFOX</div><div class="pi-name"></div><div class="pi-caption"></div></div>
     </div>
-    <div class="pi-line"><label for="piNick">本机昵称</label><div class="pi-form"><input id="piNick" maxlength="40" aria-label="本机昵称"><button data-do="save">保存</button></div></div>
     <div class="pi-card">
-      <div class="pi-line"><div class="pi-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 18a5 5 0 0 1-1-10 7 7 0 0 1 13.4 1 4.5 4.5 0 0 1 .1 9M12 21V11m-4 4 4-4 4 4"/></svg>账户云同步</div><span class="pi-badge"></span></div>
-      <div class="pi-count"></div><div class="pi-note"></div><div class="pi-message" role="status" aria-live="polite"></div>
+      <div class="pi-line">
+        <div class="pi-text"><label class="pi-label" for="piNick">本机昵称</label><div class="pi-desc">独立于云账户，只用于本机显示。</div></div>
+        <div class="pi-form"><input id="piNick" maxlength="40" aria-label="本机昵称"><button data-do="save">保存</button></div>
+      </div>
+    </div>
+    <div class="pi-card">
+      <div class="pi-head">
+        <div class="pi-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 18a5 5 0 0 1-1-10 7 7 0 0 1 13.4 1 4.5 4.5 0 0 1 .1 9M12 21V11m-4 4 4-4 4 4"/></svg>账户云同步</div>
+        <span class="pi-badge"></span>
+      </div>
+      <div class="pi-account">
+        <span class="pi-mark" data-provider="Gitee"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="12" fill="#d93241"/><path d="M18 6H9q-3 0-3 3v6q0 3 3 3h6q3 0 3-3v-4h-7v2h5v2q0 1-1 1H9q-1 0-1-1V9q0-1 1-1h9Z" fill="white"/></svg></span>
+        <span class="pi-mark" data-provider="GitHub"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 1a11 11 0 0 0-3.5 21.4v-2.8c-3 .6-3.6-1.3-3.6-1.3-.5-1.3-1.3-1.6-1.3-1.6-1-.7.1-.7.1-.7 1.1.1 1.7 1.2 1.7 1.2 1 1.7 2.7 1.2 3.3.9.1-.7.4-1.2.7-1.5-2.5-.3-5-1.2-5-5.5 0-1.2.4-2.2 1.1-3-.1-.3-.5-1.4.1-3 0 0 .9-.3 3.1 1.1a11 11 0 0 1 5.7 0c2.1-1.4 3.1-1.1 3.1-1.1.6 1.6.2 2.7.1 3 .7.8 1.1 1.8 1.1 3 0 4.3-2.5 5.2-5 5.5.4.4.8 1.1.8 2.2v3.6A11 11 0 0 0 12 1Z"/></svg></span>
+        <div class="pi-account-text">
+          <div class="pi-account-name"></div>
+          <div class="pi-account-sub"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3"/></svg><span></span></div>
+        </div>
+        <div class="pi-account-actions">
+          <button class="pi-main" data-do="sync"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.6 5.9M20 5v6h-6"/></svg><span>立即同步</span></button>
+          <button class="pi-ghost" data-do="disconnect">断开连接</button>
+        </div>
+      </div>
+      <div class="pi-note" hidden></div>
       <div class="pi-buttons">
         <button class="pi-provider" data-do="gitee"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="12" fill="#d93241"/><path d="M18 6H9q-3 0-3 3v6q0 3 3 3h6q3 0 3-3v-4h-7v2h5v2q0 1-1 1H9q-1 0-1-1V9q0-1 1-1h9Z" fill="white"/></svg>使用 Gitee 登录</button>
         <button class="pi-provider" data-do="github"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 1a11 11 0 0 0-3.5 21.4v-2.8c-3 .6-3.6-1.3-3.6-1.3-.5-1.3-1.3-1.6-1.3-1.6-1-.7.1-.7.1-.7 1.1.1 1.7 1.2 1.7 1.2 1 1.7 2.7 1.2 3.3.9.1-.7.4-1.2.7-1.5-2.5-.3-5-1.2-5-5.5 0-1.2.4-2.2 1.1-3-.1-.3-.5-1.4.1-3 0 0 .9-.3 3.1 1.1a11 11 0 0 1 5.7 0c2.1-1.4 3.1-1.1 3.1-1.1.6 1.6.2 2.7.1 3 .7.8 1.1 1.8 1.1 3 0 4.3-2.5 5.2-5 5.5.4.4.8 1.1.8 2.2v3.6A11 11 0 0 0 12 1Z"/></svg>使用 GitHub 登录</button>
-        <button class="pi-main" data-do="sync">立即同步</button><button data-do="disconnect">断开连接</button><button data-do="cancel">取消登录</button>
+        <button data-do="sync"><span>立即同步</span></button><button data-do="cancel">取消登录</button>
       </div>
-      <div class="pi-line pi-auto"><div><strong>自动同步</strong><div class="pi-desc"></div></div><button class="pi-toggle" role="switch" aria-label="自动同步"></button></div>
-      <section class="pi-encryption" aria-label="API Key 加密方式">
-        <div class="pi-encryption-head"><strong>API Key 加密方式</strong>
-          <button class="pi-toggle pi-secret-toggle" role="switch" aria-label="API Key 加密"></button>
-        </div>
-        <div class="pi-secret-choices" role="group" aria-label="选择加密方式">
-          <button class="pi-choice" data-do="secretKeyring" data-mode="keyring">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v3m-4 0h8m-12-7h16"/></svg>
-            <span><strong>系统钥匙串</strong><span class="pi-desc">仅限本机，换机需重新填写</span></span>
-          </button>
-          <button class="pi-choice" data-do="secretPasswordMode" data-mode="password">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/></svg>
-            <span><strong>密码加密</strong><span class="pi-desc">加密同步，换机用密码恢复</span></span>
-          </button>
-        </div>
-        <div class="pi-secret-footer"><span class="pi-desc pi-secret-status" role="status"></span>
-          <div class="pi-secret-actions"><button data-do="secretPassword">设置密码</button><button data-do="secretForget">清除记住的密码</button></div>
-        </div>
-      </section>
+      <div class="pi-stats" hidden>
+        <div class="pi-stat"><b class="pi-stat-providers"></b><span>可同步供应商</span></div>
+        <div class="pi-stat"><b class="pi-stat-time"></b><span>最近同步</span></div>
+        <div class="pi-stat"><b class="pi-stat-keys"></b><span>本机 API Key</span></div>
+      </div>
+      <div class="pi-message" role="status" aria-live="polite">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8v.5"/></svg>
+        <span></span>
+      </div>
+    </div>
+    <div class="pi-card">
+      <div class="pi-line">
+        <div class="pi-text"><div class="pi-label">自动同步</div><div class="pi-desc pi-auto-desc"></div></div>
+        <button class="pi-toggle pi-auto-toggle" role="switch" aria-label="自动同步"></button>
+      </div>
+    </div>
+    <div class="pi-card">
+      <div class="pi-line">
+        <div class="pi-text"><div class="pi-label">API Key 加密方式</div><div class="pi-desc pi-secret-status" role="status"></div></div>
+        <button class="pi-toggle pi-secret-toggle" role="switch" aria-label="API Key 加密"></button>
+      </div>
+      <div class="pi-secret-choices" role="group" aria-label="选择加密方式">
+        <button class="pi-choice" data-do="secretKeyring" data-mode="keyring">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v3m-4 0h8m-12-7h16"/></svg>
+          <span><strong>系统钥匙串</strong><em>仅限本机，换机需重新填写</em></span>
+        </button>
+        <button class="pi-choice" data-do="secretPasswordMode" data-mode="password">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/></svg>
+          <span><strong>密码加密</strong><em>加密同步，换机用密码恢复</em></span>
+        </button>
+      </div>
+      <div class="pi-secret-footer" hidden><span class="pi-desc">换机时用同一密码即可解出已同步的密钥。</span>
+        <div class="pi-secret-actions"><button data-do="secretPassword">设置密码</button><button data-do="secretForget">清除记住的密码</button></div>
+      </div>
     </div>
     <div class="pi-scope"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 2l9 4v6q-1 7-9 10-8-3-9-10V6ZM8 12l3 3 5-6"/></svg><span class="pi-desc">同步供应商地址、模型列表及常用偏好，单份上限 128 KiB。OAuth 账号需在新设备上重新授权。</span></div>`;
     const find = selector => box.querySelector(selector);
-    const input = find('#piNick'), toggle = find('.pi-auto .pi-toggle'), secretToggle = find('.pi-secret-toggle');
+    const input = find('#piNick'), toggle = find('.pi-auto-toggle'), secretToggle = find('.pi-secret-toggle');
+    const buttons = find('.pi-buttons');
     const action = key => find('[data-do="' + key + '"]');
     let draft = false;
     input.addEventListener('input', () => { draft = true; });
@@ -155,25 +228,39 @@ registerPage('personal', function(row) {
         badge.dataset.mode = p.authorizing ? 'syncing' : p.connected ? p.status : 'off';
         badge.textContent = p.authorizing ? '授权中' : !p.connected ? '未连接' : ({idle:'已连接',syncing:'同步中',error:'同步失败'}[p.status] || '等待恢复');
         const available = p.logins.Gitee || p.logins.GitHub;
-        find('.pi-note').textContent = p.connected ? '私有仓库  /  DriFox_settings' : available ?
+        // 已连接：账号条承载身份与操作；未连接：说明 + 登录入口
+        const account = find('.pi-account'), note = find('.pi-note');
+        account.hidden = !p.connected;
+        note.hidden = p.connected;
+        note.textContent = available ?
             '在浏览器完成授权。首次同步以个人私有仓库中已有偏好为准。' :
             '当前版本尚未启用浏览器授权。你仍可管理本机设置。';
+        find('.pi-account-name').textContent = '@' + (p.login || '');
+        find('.pi-account-sub span').textContent = p.provider + '  ·  私有仓库 DriFox_settings';
+        for (const mark of box.querySelectorAll('.pi-mark')) mark.hidden = mark.dataset.provider !== p.provider;
+        find('.pi-stats').hidden = !p.connected;
+        find('.pi-stat-providers').textContent = String(p.providerCount);
+        find('.pi-stat-time').textContent = p.lastSync || '—';
+        find('.pi-stat-keys').textContent = String(p.encryption.keyCount);
         const message = find('.pi-message');
-        message.textContent = busy ? '正在同步用户配置…' : p.message;
-        message.hidden = !message.textContent;
+        message.lastElementChild.textContent = busy ? '正在同步用户配置…' : p.message;
+        message.hidden = !message.lastElementChild.textContent;
+        message.dataset.tone = p.status === 'error' ? 'error' : 'info';
         for (const name of ['Gitee','GitHub']) {
             const btn = action(name.toLowerCase());
             btn.hidden = p.authorizing || p.connected;
             btn.disabled = !p.logins[name];
             if (!p.logins[name]) btn.lastChild.textContent = name + ' 暂不可用';
         }
-        action('sync').disabled = busy || p.authorizing || (!p.connected && !available);
-        action('sync').textContent = busy ? '同步中…' : '立即同步';
-        action('disconnect').hidden = !p.connected;
+        // 立即同步有两个落点：已连接在账号条内，未连接在按钮行
+        for (const btn of box.querySelectorAll('[data-do="sync"]')) {
+            btn.disabled = busy || p.authorizing || (!p.connected && !available);
+            btn.lastElementChild.textContent = busy ? '同步中…' : '立即同步';
+        }
         action('disconnect').disabled = busy;
-        find('.pi-count').textContent = '可同步供应商  ·  ' + p.providerCount + ' 个';
         action('cancel').hidden = !p.authorizing;
         action('cancel').disabled = p.cancelling;
+        buttons.hidden = p.connected || !Array.from(buttons.children).some(button => !button.hidden);
         toggle.setAttribute('aria-checked', String(p.auto));
         const enc = p.encryption;
         secretToggle.setAttribute('aria-checked', String(enc.mode !== 'none'));
@@ -181,10 +268,10 @@ registerPage('personal', function(row) {
         for (const button of box.querySelectorAll('.pi-choice')) {
             button.setAttribute('aria-pressed', String(button.dataset.mode === enc.mode));
         }
-        find('.pi-secret-actions').hidden = enc.mode !== 'password';
+        find('.pi-secret-footer').hidden = enc.mode !== 'password';
         action('secretPassword').textContent = enc.locked ? '输入密码解锁' : enc.hasPassword ? '修改密码' : '设置密码';
         action('secretForget').hidden = enc.locked || !enc.hasPassword;
-        find('.pi-auto .pi-desc').textContent = p.auto ? '每小时检查一次，有变化才提交。' : '仅在点击「立即同步」时同步。';
+        find('.pi-auto-desc').textContent = p.auto ? '每小时检查一次，有变化才提交。' : '仅在点击「立即同步」时同步。';
         reportHeight();
     };
     window.updatePersonal(state.values[row.key]);

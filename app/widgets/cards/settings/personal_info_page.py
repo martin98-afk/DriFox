@@ -1,6 +1,7 @@
 """个人信息：与其他配置页共用 Servo，账号凭据仅由桌面端持有。"""
 
 import threading
+import time
 
 from PyQt5 import sip
 from PyQt5.QtCore import QBuffer, QIODevice, Qt, pyqtSignal
@@ -20,6 +21,7 @@ class PersonalInfoPage(SettingsWebPage):
         self.service = ConfigSyncService.get_instance()
         self._cancel = None
         self._message = ""
+        self._last_sync = ""
         self.secret_mode_card = None
         self._logins = {name: login_available(name) for name in ("Gitee", "GitHub")}
         self._avatar_key = None
@@ -135,6 +137,7 @@ class PersonalInfoPage(SettingsWebPage):
             "connected": connected, "auto": bool(self.cfg.personal_cloud_auto.value),
             "authorizing": self._cancel is not None, "cancelling": bool(self._cancel and self._cancel.is_set()),
             "status": self.service._state, "message": self._message,
+            "lastSync": self._last_sync,
         }}
 
     def _refresh(self, _value=None):
@@ -146,6 +149,8 @@ class PersonalInfoPage(SettingsWebPage):
 
     def _show_result(self, ok, message):
         if self.cfg.personal_cloud_connected.value:
+            if ok:
+                self._last_sync = time.strftime("%H:%M")
             self._notify(message)
 
     def _save_nickname(self, text):
@@ -174,6 +179,7 @@ class PersonalInfoPage(SettingsWebPage):
         if self.cfg.personal_cloud_connected.value:
             self.service.disconnect_account()
             if not self.cfg.personal_cloud_connected.value:
+                self._last_sync = ""
                 self._notify("已断开，本地和远端配置均保留。")
 
     def _login(self, provider):
