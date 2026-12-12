@@ -3554,8 +3554,12 @@ class MarketplaceCard(QWidget):
     _RENDER_BATCH = 16  # 双列每批八行；单帧构建仍受时间预算限制。
     # [PERF] 单帧渲染时间预算（毫秒）。实测「加载更多」一次 15 行同步建完主线程
     # 阻塞 502ms（单行 ~33ms，比 _RENDER_BATCH 注释估计的 13ms 高一倍多）。
-    # 取 60ms ≈ 4 帧预算内的可接受停顿；超预算立即让出事件循环续帧。
-    _RENDER_FRAME_BUDGET_MS = 60
+    # 2026-12-12 实测行情 2.3~2.7ms/行（图标已缓存），12ms ≈ 每帧 4~5 行，
+    # 单帧不再越过 50ms 长任务线；原来 60ms 预算本身就允许一次 60ms 阻塞。
+    _RENDER_FRAME_BUDGET_MS = 12
+    # 精选探索卡单帧预算：18 张卡 × 2.3ms（含图标）一次性建完实测 88ms，
+    # 是数据到达/首次打开时的主要阻塞（12ms 实测首开最大阻塞 48.5~49.5ms）。
+    _EXPLORE_FRAME_BUDGET_MS = 12
     _MAX_CONCURRENT_TASKS = 3  # 任务并发上限：不同插件任务并行，超过则 FIFO 等待
 
     def _render_plugins(self, plugins: list, auto_fill: bool = True):
@@ -5894,6 +5898,8 @@ class MarketplaceCard(QWidget):
           远端未到达时把"全部"本地插件塞进精选框。该回归已修复。
         """
         # 清空旧分组
+        self._explore_fill_gen = getattr(self, "_explore_fill_gen", 0) + 1
+        self._explore_fill_queue = []
         self._explore_sections.clear()
         while self._explore_layout.count():
             item = self._explore_layout.takeAt(0)
@@ -5951,30 +5957,80 @@ class MarketplaceCard(QWidget):
             self._explore_sections.append(section)
 
     def _fill_explore_section(self, section: _ExploreGridSection, plugins: list):
-        """向分组填充卡片（信号连接与 _create_row 一致）"""
+        """把分组卡片推进全局填充队列（跨分组共享同一帧预算）
+
+        18 张 _ExploreCard × 2.3ms（图标占大头）一次性建完实测 88ms，是
+        「打开市场 / 市场数据到达」时的主要阻塞。按分组各自分帧会在同一帧
+        叠加 3 个分组的第一帧（实测 3×16ms），故用单一队列 + 单一泵，整帧
+        预算 12ms。generation 由 _rebuild_explore 自增，旧队列写已清空的
+        section 时直接作废。
+        """
+        if not plugins:
+            return
+        gen = getattr(self, "_explore_fill_gen", 0)
+        queue = getattr(self, "_explore_fill_queue", None)
+        if queue is None:
+            queue = []
+            self._explore_fill_queue = queue
         for p in plugins:
-            try:
-                installed, has_update, local_ver, status = self._row_state(p)
-                card = _ExploreCard(
-                    p,
-                    installed,
-                    has_update=has_update,
-                    local_version=local_ver,
-                    status=status,
-                    parent=section,
-                    font_size=getattr(self, "_cached_font_size", 0),
-                    tc=getattr(self, "_cached_tc", None),
-                    tcs=getattr(self, "_cached_tcs", None),
-                    font_family=getattr(self, "_cached_font_family", "") or "",
-                )
-            except Exception as e:
-                logger.warning(f"[Marketplace] 探索卡片渲染失败: {e}")
-                continue
-            card.installRequested.connect(self._async_install)
-            card.updateRequested.connect(self._async_update)
-            card.cancelRequested.connect(self._cancel_task)
-            card.detailRequested.connect(self._on_plugin_detail)
-            section.add_card(p.get("name", ""), card)
+            queue.append((gen, section, p))
+        self._pump_explore_fill()
+
+    def _pump_explore_fill(self) -> None:
+        timer = getattr(self, "_explore_fill_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(0)
+            timer.timeout.connect(self._explore_fill_step)
+            self._explore_fill_timer = timer
+        if not timer.isActive():
+            timer.start(0)
+
+    def _explore_fill_step(self) -> None:
+        queue = getattr(self, "_explore_fill_queue", None) or []
+        gen = getattr(self, "_explore_fill_gen", 0)
+        if not queue:
+            return
+        import time as _time
+
+        deadline = _time.perf_counter() + self._EXPLORE_FRAME_BUDGET_MS / 1000.0
+        while queue:
+            g, section, p = queue[0]
+            if g != gen or not self._alive():
+                self._explore_fill_queue = []
+                return
+            queue.pop(0)
+            self._add_explore_card(section, p)
+            if _time.perf_counter() >= deadline and queue:
+                break
+        if queue:
+            self._pump_explore_fill()
+
+    def _add_explore_card(self, section: _ExploreGridSection, p: dict):
+        """建一张探索卡并连接信号（分帧填充的单卡单元）"""
+        try:
+            installed, has_update, local_ver, status = self._row_state(p)
+            card = _ExploreCard(
+                p,
+                installed,
+                has_update=has_update,
+                local_version=local_ver,
+                status=status,
+                parent=section,
+                font_size=getattr(self, "_cached_font_size", 0),
+                tc=getattr(self, "_cached_tc", None),
+                tcs=getattr(self, "_cached_tcs", None),
+                font_family=getattr(self, "_cached_font_family", "") or "",
+            )
+        except Exception as e:
+            logger.warning(f"[Marketplace] 探索卡片渲染失败: {e}")
+            return
+        card.installRequested.connect(self._async_install)
+        card.updateRequested.connect(self._async_update)
+        card.cancelRequested.connect(self._cancel_task)
+        card.detailRequested.connect(self._on_plugin_detail)
+        section.add_card(p.get("name", ""), card)
 
     def _on_explore_more(self, tag: str):
         """精选分组「查看更多」→ 切到「全部」列表并激活对应分类过滤

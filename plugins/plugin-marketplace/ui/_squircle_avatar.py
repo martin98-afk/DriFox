@@ -26,9 +26,9 @@ from typing import Optional
 from urllib.parse import urlparse
 
 from PyQt5.QtCore import Qt, QUrl, QRectF, pyqtSignal
-from PyQt5.QtGui import QColor, QPainter, QPixmap
+from PyQt5.QtGui import QColor, QImage, QImageReader, QPainter, QPixmap
 from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
-from PyQt5.QtSvg import QSvgWidget
+from PyQt5.QtSvg import QSvgRenderer, QSvgWidget
 from PyQt5.QtWidgets import QLabel, QVBoxLayout, QWidget
 from qfluentwidgets import isDarkTheme
 
@@ -41,6 +41,60 @@ from qfluentwidgets import isDarkTheme
 # 18px 字体 → 30px 图标
 _AVATAR_SIZE_RATIO = 1.7
 _AVATAR_MIN_SIZE = 20
+
+# ── 位图图标缩放缓存 ──
+# QPixmap 解码 + SmoothTransformation 缩放实测 2.4ms/个（19 个已装图标
+# 45.7ms，是插件市场首次打开的主要单项），而同一图标会在探索卡/列表行/
+# 详情弹窗里重复出现。key 带 mtime/size，插件更新图标自动失效。
+_SCALED_ICON_CACHE: dict = {}
+_SCALED_ICON_CACHE_MAX = 256
+
+
+def _scaled_icon_pixmap(path: Path, size: int, dpr: float):
+    """按 (路径, mtime, 尺寸, dpr) 缓存缩放后的图标 pixmap；无效图返回 None。
+
+    SVG 用 QSvgRenderer 一次性渲染到 pixmap（QSvgWidget.load 每次 3.6ms，
+    插件市场首屏 26 个 SVG 93ms）；位图用 QImageReader 按目标尺寸解码，
+    避免大图全解码后再缩放。重复打开市场时全部命中缓存。
+    """
+    try:
+        st = path.stat()
+        key = (str(path), st.st_mtime_ns, st.st_size, int(size), round(float(dpr), 2))
+    except OSError:
+        key = (str(path), 0, 0, int(size), round(float(dpr), 2))
+    cached = _SCALED_ICON_CACHE.get(key)
+    if cached is not None:
+        return cached
+    dpr = max(1.0, float(dpr))
+    target = max(1, int(round(size * dpr)))
+    if path.suffix.lower() == ".svg":
+        renderer = QSvgRenderer(str(path))
+        if not renderer.isValid():
+            return None
+        image = QImage(target, target, QImage.Format_ARGB32_Premultiplied)
+        image.fill(Qt.transparent)
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        try:
+            renderer.render(painter)
+        finally:
+            painter.end()
+        pixmap = QPixmap.fromImage(image)
+    else:
+        reader = QImageReader(str(path))
+        reader.setAutoTransform(True)
+        src = reader.size()
+        if src.isValid():
+            reader.setScaledSize(src.scaled(target, target, Qt.KeepAspectRatio))
+        image = reader.read()
+        if image.isNull():
+            return None
+        pixmap = QPixmap.fromImage(image)
+    pixmap.setDevicePixelRatio(dpr)
+    if len(_SCALED_ICON_CACHE) >= _SCALED_ICON_CACHE_MAX:
+        _SCALED_ICON_CACHE.clear()
+    _SCALED_ICON_CACHE[key] = pixmap
+    return pixmap
 
 
 def _compute_avatar_size(font_size: int) -> int:
@@ -597,59 +651,48 @@ class PluginIconWidget(QWidget):
         return size
 
     def _show_svg(self, svg_path: Path):
-        """在容器中渲染图片（SVG 用 QSvgWidget，位图用 QLabel+QPixmap）
+        """在容器中渲染图标（SVG/位图统一走缩放后的 QPixmap 缓存）。
 
-        性能说明：原实现每次都 clear + 重建 widget，会触发父 layout 重算。
-        现在优先复用现有 widget：仅当尺寸变化或首次创建时才重建。
+        [PERF] 原 SVG 路径每次 QSvgWidget.load 重新解析渲染（实测 3.6ms/个，
+        插件市场首屏 26 个 SVG 累计 93ms）；改为 QSvgRenderer 一次性渲到
+        pixmap 并按 (路径, mtime, 尺寸, dpr) 缓存，重复打开命中缓存 ≈0ms。
         """
         size = self._icon_size()
-        # ── 位图（png/jpg 等，claudecode assets/ 下 logo.png 场景）──
-        if svg_path.suffix.lower() not in (".svg",):
-            self._show_bitmap(svg_path)
-            return
-        if self._svg_widget is None:
-            self._clear_children()
-            self._svg_widget = QSvgWidget(str(svg_path), self)
-            self._svg_widget.setFixedSize(size, size)
-            self.layout().addWidget(self._svg_widget)
-            return
-        # 复用现有 widget：仅在尺寸变化时调整
-        if self._svg_widget.size().width() != size or self._svg_widget.size().height() != size:
-            self._svg_widget.setFixedSize(size, size)
-        self._svg_widget.load(str(svg_path))
-        # 若之前显示的是 avatar 或位图，重新显示 SVG
-        if self._avatar is not None:
-            self._avatar.hide()
-        if self._bitmap_label is not None:
-            self._bitmap_label.hide()
-        self._svg_widget.show()
-
-    def _show_bitmap(self, img_path: Path):
-        """渲染位图图标（PNG/JPG，claudecode assets/ 下 logo.png 等）
-
-        保持与 SVG 一致的尺寸表现：按 icon_size 等比缩放，居中显示。
-        """
-        from PyQt5.QtCore import Qt as _Qt
-
-        size = self._icon_size()
-        pixmap = QPixmap(str(img_path))
-        if pixmap.isNull():
-            # 无效图片 → 回退 avatar
+        pixmap = _scaled_icon_pixmap(svg_path, size, self.devicePixelRatioF())
+        if pixmap is None:
             self._show_avatar()
             return
+        self._show_pixmap(pixmap, size)
+
+    def _show_pixmap(self, pixmap: QPixmap, size: int):
+        """在容器中显示已缩放好的图标 pixmap（SVG 与位图共用）。"""
+        from PyQt5.QtCore import Qt as _Qt
+
         if self._bitmap_label is None:
             self._clear_children()
             self._bitmap_label = QLabel(self)
             self._bitmap_label.setAlignment(_Qt.AlignCenter)
             self.layout().addWidget(self._bitmap_label)
-        scaled = pixmap.scaled(size, size, _Qt.KeepAspectRatio, _Qt.SmoothTransformation)
-        self._bitmap_label.setPixmap(scaled)
+        self._bitmap_label.setPixmap(pixmap)
         self._bitmap_label.setFixedSize(size, size)
         if self._avatar is not None:
             self._avatar.hide()
         if self._svg_widget is not None:
             self._svg_widget.hide()
         self._bitmap_label.show()
+
+    def _show_bitmap(self, img_path: Path):
+        """渲染位图图标（PNG/JPG，claudecode assets/ 下 logo.png 等）
+
+        保持与 SVG 一致的尺寸表现：按 icon_size 等比缩放，居中显示。
+        """
+        size = self._icon_size()
+        pixmap = _scaled_icon_pixmap(img_path, size, self.devicePixelRatioF())
+        if pixmap is None:
+            # 无效图片 → 回退 avatar
+            self._show_avatar()
+            return
+        self._show_pixmap(pixmap, size)
 
     def _show_avatar(self):
         """在容器中渲染缩写头像（兜底）

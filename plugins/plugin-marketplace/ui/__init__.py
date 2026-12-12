@@ -24,7 +24,49 @@ def register_ui(registry):
         default_visible=False,
     )
     _ensure_auto_update_timer()
+    _warm_icon_network()
     logger.info("[plugin-marketplace] UI components registered")
+
+
+def _warm_icon_network() -> None:
+    """启动空闲期调度图标/卡片预热（见 `_warm_plugin_ui_do`）。"""
+    QTimer.singleShot(1500, _warm_plugin_ui_do)
+
+
+def _warm_plugin_ui_do() -> None:
+    """启动空闲期预建图标渲染与卡片一次性成本。
+
+    这些首次性成本实测各占几十 ms，正好叠在「打开插件市场」的最长阻塞上：
+    - QNetworkAccessManager 首次创建 ~55ms（`_get_icon_nam`）
+    - QtSvg/Qt 图像后端首次渲染 ~55ms
+    - 首张 _ExploreCard/_PluginRow 的 QSS 解析 + 文档布局
+    失败静默：预热只是性能优化，绝不能影响功能。
+    """
+    try:
+        from pathlib import Path
+
+        from ._squircle_avatar import _get_icon_nam, _scaled_icon_pixmap
+
+        _get_icon_nam()
+        icon = Path(__file__).resolve().parent.parent / "icon.svg"
+        if icon.is_file():
+            _scaled_icon_pixmap(icon, 32, 1.0)
+        from .cards import _ExploreCard, _PluginRow
+
+        meta = {
+            "name": "warmup",
+            "display_name": "预热",
+            "description": "预热卡片",
+            "version": "0.0.0",
+            "downloads": 0,
+            "categories": [],
+        }
+        warm_card = _ExploreCard(meta, False, font_size=13)
+        warm_row = _PluginRow(meta, False, font_size=13)
+        warm_card.deleteLater()
+        warm_row.deleteLater()
+    except Exception:  # noqa: BLE001 — 预热失败不影响打开市场
+        pass
 
 
 # ── 后台更新检查（应用启动后低频执行；侧栏计数依赖本检查） ──
