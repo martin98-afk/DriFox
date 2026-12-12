@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 
+import pytest
 from PyQt5.QtWidgets import QLabel
 
 
@@ -20,7 +21,7 @@ def test_personal_page_and_guide(qtbot, monkeypatch):
     page = settings.personalInfoPage
     from app.widgets.cards.settings.web_settings_page import SettingsWebPage
     assert isinstance(page, SettingsWebPage)
-    assert page.parentWidget() is settings
+    assert settings.isAncestorOf(page)
     doc = page.document()
     assert "使用 Gitee 登录" in doc and "使用 GitHub 登录" in doc
     assert "registerPage('personal'" in doc and "pi-cover" in doc
@@ -31,20 +32,21 @@ def test_personal_page_and_guide(qtbot, monkeypatch):
     assert settings.findChildren(SecretModeSettingCard) == [settings.secretModeCard]
     personal = settings._page_layouts["personal"]
     assert personal.indexOf(settings.secretModeCard) == -1
-    assert settings.secretModeCard.isVisible()
-    assert "模式随云同步" in doc and "密钥同步已加密" in doc
-    assert page.snapshot()["values"]["profile"]["encryptionKeyCount"] == 0
+    assert settings.secretModeCard.isHidden()  # 仅用作原生控制器，显示由个人页负责
+    assert "API Key 加密方式" in doc and "系统钥匙串" in doc and "密码加密" in doc
+    assert page.snapshot()["values"]["profile"]["encryption"]["keyCount"] == 0
     page.run_action("sync")
     assert "请先选择" in page.snapshot()["values"]["profile"]["message"]
     page._notify("")
     settings._set_active_page("provider")
-    assert settings.secretModeCard.isVisible()
+    assert settings.secretModeCard.isHidden()  # 仅用作原生控制器，显示由个人页负责
     assert settings._page_layouts["provider"].indexOf(settings.secretModeCard) == -1
     settings._set_active_page("common")
     assert "workspaces_dir" in settings.commonWebSection.snapshot()["values"]
     settings._set_active_page("personal")
     assert page.isVisible() and settings.personalInfoPage is page
-    assert settings.secretModeCard.isVisible()
+    assert "pi-secret-choices" in page.document() and "secretToggle" in page._writers
+    assert settings.secretModeCard.isHidden()  # 仅用作原生控制器，显示由个人页负责
     qtbot.wait(900)
     guide = FirstRunGuide()
     qtbot.addWidget(guide)
@@ -123,3 +125,31 @@ def test_no_oauth_never_prompts_for_token(qtbot, monkeypatch):
     assert "个人令牌" not in page.document()
     auth.assert_not_called()
     dialog.assert_not_called()
+
+@pytest.mark.parametrize("mode,requested,expected", [("keyring", "false", False), ("none", "true", True)])
+def test_personal_secret_toggle_bridge(qtbot, monkeypatch, mode, requested, expected):
+    from unittest.mock import Mock
+    from app.utils.config import Settings
+    from app.widgets.cards.settings.personal_info_page import PersonalInfoPage
+
+    cfg = Settings.get_instance()
+    monkeypatch.setattr(cfg.secret_mode, "value", mode)
+    monkeypatch.setattr(cfg, "_secrets_locked", False)
+    monkeypatch.setattr(cfg.personal_cloud_connected, "value", False)
+    page = PersonalInfoPage()
+    qtbot.addWidget(page)
+    card = Mock()
+    refresh = Mock()
+    monkeypatch.setattr(page, "call_js", refresh)
+    page.bind_secret_mode_card(card)
+    refresh.reset_mock()
+    page.apply_value("secretToggle", requested)
+    card._on_switch_changed.assert_called_once_with(expected)
+    # 控制器未修改配置（例如取消解锁）时必须回推原状态。
+    assert refresh.call_args.args[1]["secretMode"] == mode
+    page.apply_value("secretToggle", "invalid")
+    card._on_switch_changed.assert_called_once_with(expected)
+    for action, target in (("secretKeyring", "keyring"), ("secretPasswordMode", "password")):
+        page.run_action(action)
+        card._on_row_selected.assert_called_with(target)
+    assert "API Key 加密方式" in page.document()

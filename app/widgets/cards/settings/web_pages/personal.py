@@ -43,7 +43,24 @@ STYLE = """
 .pi-toggle:before {content:'';position:absolute;left:4px;top:4px;width:13px;height:13px;background:var(--text-secondary);border-radius:50%;transition:transform .2s}
 .pi .pi-toggle[aria-checked=true] {background:var(--accent);border-color:transparent}
 .pi-toggle[aria-checked=true]:before {transform:translateX(18px);background:var(--switch-knob)}
-.pi-encryption {border-top:1px solid var(--border);padding:14px 0 2px}.pi-encryption-head,.pi-secret-actions {display:flex;align-items:center;gap:9px}.pi-encryption-head strong {flex:1}.pi-secret-status {margin:8px 0}.pi-secret-actions {flex-wrap:wrap}.pi-secret-actions button {min-height:31px;padding:6px 10px}.pi-secret-actions button[data-selected=true] {border-color:var(--accent);color:var(--accent)}
+.pi-count {font-size:.9em;color:var(--text-secondary);margin-bottom:12px}
+.pi-encryption {border-top:1px solid var(--border);padding:16px 0 18px}
+.pi-encryption-head,.pi-secret-footer {display:flex;align-items:center;justify-content:space-between;gap:12px}
+.pi-secret-choices {display:flex;flex-wrap:wrap;gap:10px;margin-top:13px}
+.pi .pi-choice {display:flex;flex:1 1 205px;min-width:0;white-space:normal;text-align:left;align-items:center;gap:11px;padding:13px;border-radius:11px}
+.pi-choice svg {width:21px;height:21px;flex-shrink:0;color:var(--text-secondary)}
+.pi-choice span {display:block;flex:1;min-width:0}
+.pi-choice strong {display:block;font-weight:600;margin-bottom:3px}
+.pi-choice::after {content:'';width:15px;height:15px;box-sizing:border-box;border-radius:50%;border:1px solid var(--text-muted);flex-shrink:0}
+.pi .pi-choice[aria-pressed=true] {border-color:var(--accent);background:var(--hover)}
+.pi-choice[aria-pressed=true] svg {color:var(--accent)}
+.pi-choice[aria-pressed=true]::after {border:5px solid var(--accent);background:var(--switch-knob)}
+.pi-secret-footer {flex-wrap:wrap;gap:6px 12px;margin-top:12px}
+.pi-secret-status {flex:1 1 175px}
+.pi-secret-actions {display:flex;gap:8px;flex-wrap:wrap}
+.pi .pi-secret-actions button {padding:5px 10px;font-size:.9em}
+.pi .pi-secret-actions button[data-do=secretForget] {background:transparent;border-color:transparent;color:var(--text-secondary)}
+@media(max-width:520px){.pi .pi-choice {flex-basis:100%}}
 .pi-scope {padding:15px 2px;display:flex;gap:10px;align-items:flex-start}
 .pi-scope svg {width:18px;height:18px;flex-shrink:0;color:var(--text-secondary);margin-top:2px}
 .pi-star {animation:piPulse 3.4s ease-in-out infinite alternate}
@@ -82,11 +99,28 @@ registerPage('personal', function(row) {
         <button class="pi-main" data-do="sync">立即同步</button><button data-do="disconnect">断开连接</button><button data-do="cancel">取消登录</button>
       </div>
       <div class="pi-line pi-auto"><div><strong>自动同步</strong><div class="pi-desc"></div></div><button class="pi-toggle" role="switch" aria-label="自动同步"></button></div>
-      <div class="pi-encryption"><div class="pi-encryption-head"><strong>API Key 加密方式</strong><button class="pi-toggle pi-secret-toggle" role="switch" aria-label="API Key 加密"></button></div><div class="pi-desc pi-secret-status"></div><div class="pi-secret-actions"><button data-do="secretKeyring" data-mode="keyring">系统钥匙串</button><button data-do="secretPasswordMode" data-mode="password">密码加密</button><button data-do="secretPassword">设置密码</button></div></div>
+      <section class="pi-encryption" aria-label="API Key 加密方式">
+        <div class="pi-encryption-head"><strong>API Key 加密方式</strong>
+          <button class="pi-toggle pi-secret-toggle" role="switch" aria-label="API Key 加密"></button>
+        </div>
+        <div class="pi-secret-choices" role="group" aria-label="选择加密方式">
+          <button class="pi-choice" data-do="secretKeyring" data-mode="keyring">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v3m-4 0h8m-12-7h16"/></svg>
+            <span><strong>系统钥匙串</strong><span class="pi-desc">仅限本机，换机需重新填写</span></span>
+          </button>
+          <button class="pi-choice" data-do="secretPasswordMode" data-mode="password">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/></svg>
+            <span><strong>密码加密</strong><span class="pi-desc">加密同步，换机用密码恢复</span></span>
+          </button>
+        </div>
+        <div class="pi-secret-footer"><span class="pi-desc pi-secret-status" role="status"></span>
+          <div class="pi-secret-actions"><button data-do="secretPassword">设置密码</button><button data-do="secretForget">清除记住的密码</button></div>
+        </div>
+      </section>
     </div>
-    <div class="pi-scope"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 2l9 4v6q-1 7-9 10-8-3-9-10V6ZM8 12l3 3 5-6"/></svg><span class="pi-desc">同步供应商地址、模型列表及常用偏好，单份上限 128 KiB。选择「密码加密」后，API Key 以密文同步。换机使用相同密码恢复，OAuth 账号需重新授权。</span></div>`;
+    <div class="pi-scope"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 2l9 4v6q-1 7-9 10-8-3-9-10V6ZM8 12l3 3 5-6"/></svg><span class="pi-desc">同步供应商地址、模型列表及常用偏好，单份上限 128 KiB。OAuth 账号需在新设备上重新授权。</span></div>`;
     const find = selector => box.querySelector(selector);
-    const input = find('#piNick'), toggle = find('.pi-toggle'), secretToggle = find('.pi-secret-toggle');
+    const input = find('#piNick'), toggle = find('.pi-auto .pi-toggle'), secretToggle = find('.pi-secret-toggle');
     const action = key => find('[data-do="' + key + '"]');
     let draft = false;
     input.addEventListener('input', () => { draft = true; });
@@ -140,11 +174,16 @@ registerPage('personal', function(row) {
         find('.pi-count').textContent = '可同步供应商  ·  ' + p.providerCount + ' 个';
         action('cancel').hidden = !p.authorizing;
         action('cancel').disabled = p.cancelling;
-        secretToggle.setAttribute('aria-checked', String(p.secretMode !== 'none'));
-        find('.pi-secret-status').textContent = p.encryption.status + ' · 已配置 ' + p.encryption.keyCount + ' 个 API Key';
-        for (const button of box.querySelectorAll('[data-mode]')) {
-            button.dataset.selected = String(button.dataset.mode === p.secretMode);
+        toggle.setAttribute('aria-checked', String(p.auto));
+        const enc = p.encryption;
+        secretToggle.setAttribute('aria-checked', String(enc.mode !== 'none'));
+        find('.pi-secret-status').textContent = enc.status;
+        for (const button of box.querySelectorAll('.pi-choice')) {
+            button.setAttribute('aria-pressed', String(button.dataset.mode === enc.mode));
         }
+        find('.pi-secret-actions').hidden = enc.mode !== 'password';
+        action('secretPassword').textContent = enc.locked ? '输入密码解锁' : enc.hasPassword ? '修改密码' : '设置密码';
+        action('secretForget').hidden = enc.locked || !enc.hasPassword;
         find('.pi-auto .pi-desc').textContent = p.auto ? '每小时检查一次，有变化才提交。' : '仅在点击「立即同步」时同步。';
         reportHeight();
     };

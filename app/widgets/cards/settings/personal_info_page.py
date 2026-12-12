@@ -8,7 +8,6 @@ from PyQt5.QtCore import QBuffer, QIODevice, Qt, pyqtSignal
 from app.core.sync.config_sync import ConfigSyncService
 from app.core.sync.repository import login_available
 from app.utils.config import Settings
-from app.widgets.cards.settings.secret_mode_card import SecretModeSettingCard
 from app.widgets.cards.settings.web_settings_page import SettingsWebPage
 
 
@@ -28,11 +27,12 @@ class PersonalInfoPage(SettingsWebPage):
         super().__init__(
             {"sections": [{"rows": [{"type": "personal", "key": "profile"}]}]},
             values_provider=self._values,
-            writers={"nickname": self._save_nickname, "auto": self._toggle_auto},
+            writers={"nickname": self._save_nickname, "auto": self._toggle_auto,
+                     "secretToggle": self._on_secret_toggle},
             actions={"gitee": lambda: self._login("Gitee"), "github": lambda: self._login("GitHub"),
                      "disconnect": self._disconnect, "sync": self._sync, "cancel": self._abort,
-                     "secretMode": lambda: self._on_secret_mode("password"), "secretKeyring": lambda: self._on_secret_mode("keyring"),
-                     "secretPasswordMode": lambda: self._on_secret_mode("password"), "secretToggle": self._on_secret_toggle,
+                     "secretKeyring": lambda: self._on_secret_mode("keyring"),
+                     "secretPasswordMode": lambda: self._on_secret_mode("password"),
                      "secretPassword": self._on_secret_password, "secretForget": self._on_forget_secret_password},
             parent=parent,
         )
@@ -40,15 +40,6 @@ class PersonalInfoPage(SettingsWebPage):
         self._progress.connect(self._notify)
         self.cfg.secret_mode.valueChanged.connect(self._refresh)
         self.cfg.secret_kdf_salt.valueChanged.connect(self._refresh)
-        if self.cfg.secrets_locked:
-            from PyQt5.QtCore import QTimer
-            QTimer.singleShot(0, self._unlock_secret_key)
-        if self.cfg.secrets_locked:
-            from PyQt5.QtCore import QTimer
-            QTimer.singleShot(0, self._prompt_unlock)
-        self.cfg.llm_saved_providers.valueChanged.connect(self._refresh)
-        if bool(getattr(self.cfg, "secrets_locked", False)):
-            QTimer.singleShot(0, self._prompt_unlock)
         self.service.stateChanged.connect(self._refresh)
         self.service.profileChanged.connect(self._refresh)
         self.service.syncDone.connect(self._show_result)
@@ -66,18 +57,18 @@ class PersonalInfoPage(SettingsWebPage):
         has_password = bool(self.cfg._secret_password or self.cfg._cipher_backup)
         local_keys = self._provider_key_count()
         ciphertexts = len(getattr(self.cfg, "_cipher_backup", {}))
-        status = "受设备保护，不同步密钥" if mode == "keyring" else "尚未启用加密" if mode == "none" else (
-            "密钥已同步，输入同步密码解锁" if locked else "等待首次同步" if self.cfg.personal_cloud_connected.value else "等待云同步")
+        if mode == "none":
+            status = "加密已关闭，密钥保存在本机，不参与云同步"
+        elif mode == "keyring":
+            status = "密钥仅保存在本机系统凭据库"
+        elif locked:
+            status = "密钥已锁定，请输入密码解锁"
+        elif has_password:
+            status = "密码已设置，密钥可加密同步"
+        else:
+            status = "请先设置加密密码"
         return {"mode": mode, "locked": locked, "hasPassword": has_password,
                 "keyCount": local_keys, "cipherCount": ciphertexts, "status": status}
-
-    def _unlock_secret_key(self):
-        card = self.secret_mode_card
-        if card is None and self.parentWidget() is not None:
-            card = self.parentWidget().findChild(SecretModeSettingCard, "personalCloudEncryptionCard")
-        if card is not None and self.cfg.secrets_locked:
-            card._ensure_unlocked()
-            self._refresh()
 
     def _on_secret_mode(self, mode):
         card = self.secret_mode_card
@@ -85,11 +76,11 @@ class PersonalInfoPage(SettingsWebPage):
             card._on_row_selected(mode)
             self._refresh()
 
-    def _on_secret_toggle(self, enabled):
-        card = self.secret_mode_card
-        if card is not None:
-            card._on_switch_changed(enabled)
-            self._refresh()
+    def _on_secret_toggle(self, value: str):
+        # setValue 传字符串。取消弹窗不会触发 valueChanged，仍要回显实际状态。
+        if self.secret_mode_card is not None and value in ("true", "false"):
+            self.secret_mode_card._on_switch_changed(value == "true")
+        self._refresh()
 
     def _on_secret_password(self):
         card = self.secret_mode_card
@@ -144,10 +135,6 @@ class PersonalInfoPage(SettingsWebPage):
             "connected": connected, "auto": bool(self.cfg.personal_cloud_auto.value),
             "authorizing": self._cancel is not None, "cancelling": bool(self._cancel and self._cancel.is_set()),
             "status": self.service._state, "message": self._message,
-            "secretMode": self.cfg.secret_mode.value,
-            "secretsLocked": bool(self.cfg.secrets_locked),
-            "hasSecretPassword": bool(self.cfg._secret_password or self.cfg._cipher_backup),
-            "secretKeyCount": self._provider_key_count(),
         }}
 
     def _refresh(self, _value=None):
