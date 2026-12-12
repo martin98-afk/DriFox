@@ -52,15 +52,21 @@ rect_height = 单行 44 / 双行 56
 
 在 SVG 内放 `<style>`，选择器作用域限定到当前图；下例假设根元素有 `class="cache-diagram"`。
 
+**两条实测硬约束**：
+
+1. SVG 里的 `var(--x)` 全部失效（style 属性、图内 `<style>`、文档 `<style>`、父级定义变量均无效，写变量就是黑块）。颜色必须写具体色值。
+2. 中文字族只能写 `微软雅黑`（Windows 本地化名）。`sans-serif` 会让简体字变方块，`Microsoft YaHei` 会让整段文字消失。
+
 ```html
+<svg class="cache-diagram" width="680" height="220">
 <style>
-.cache-diagram .t{font:400 13px sans-serif;fill:var(--text-secondary)}
-.cache-diagram .ts{font:400 12px sans-serif;fill:var(--text-muted)}
-.cache-diagram .th{font:500 14px sans-serif;fill:var(--text)}
+.cache-diagram .t{font:400 13px 微软雅黑;fill:#c8d6ea}
+.cache-diagram .ts{font:400 12px 微软雅黑;fill:#8ea6c4}
+.cache-diagram .th{font:500 14px 微软雅黑;fill:#e8f1ff}
 </style>
 ```
 
-字重只用 400/500 两档。字号下限 11px。sentence case。
+字重只用 400/500 两档。字号下限 11px。sentence case。深浅主题各用一套硬编码色值，靠消息背景判断用哪套。
 
 ## Arrow marker（每个有箭头的 SVG 必须包含）
 
@@ -68,13 +74,13 @@ rect_height = 单行 44 / 双行 56
 <defs>
   <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5"
     markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-    <path d="M2 1L8 5L2 9" fill="none" style="stroke:var(--text-secondary)"
+    <path d="M2 1L8 5L2 9" fill="none" stroke="#8ea6c4"
       stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
   </marker>
 </defs>
 ```
 
-箭头颜色用显式主题变量，便于聊天预览、放大查看和 PNG 导出使用同一填充色。
+箭头颜色用具体色值（SVG 不认主题变量），箭头路径必须 `fill="none"`，带箭头的线未指定 marker 时会丢箭头。
 
 ## 结构嵌套（结构图）
 
@@ -88,28 +94,32 @@ rect_height = 单行 44 / 双行 56
 
 ## 消息图中的 SVG 动画
 
-单个属性随时间变化可用 `<animate>`。下例用一个脉冲的位置表示传递方向；静止时仍有起点、终点和文字说明。运动要依赖输入、暂停或逐步控制时，用 `widget`。
+> 实测：Servo 0.8 不推进 SMIL `<animate>`，也不推进 `@keyframes`（150ms 与 750ms 采样相同）。SVG 内的动画只能靠 `transition`（属性变化时插值）或 JS `requestAnimationFrame` 改属性。关键信息必须写在静止帧里。
+
+单属性变化若必须动，用 JS rAF 改属性名；声明式 `<animate>` 在当前宿主不生效：
 
 ```svg
 <svg viewBox="0 0 300 68" width="100%" role="img" aria-label="信号从发送端向接收端传播">
   <title>信号传播方向</title>
   <desc>圆点沿水平线从左侧发送端移向右侧接收端。</desc>
-  <path d="M30 24H270" fill="none" style="stroke:var(--border-strong)" stroke-width="2"/>
-  <circle cx="30" cy="24" r="6" style="fill:var(--accent)">
-    <animate attributeName="cx" from="30" to="270" dur="2s" fill="freeze"/>
-  </circle>
-  <g style="fill:var(--text);font:13px sans-serif">
+  <path d="M30 24H270" fill="none" stroke="#3a4f6d" stroke-width="2"/>
+  <circle cx="30" cy="24" r="6" fill="#8fc7ff" id="dot"/>
+  <g fill="#c8d6ea" font-family="微软雅黑" font-size="13">
     <text x="12" y="55">发送端</text>
     <text x="288" y="55" text-anchor="end">接收端</text>
   </g>
+  <script>
+    var dot=document.getElementById('dot'),t=0;
+    (function step(){t=(t+0.6)%100;dot.setAttribute('cx',30+t*2.4);requestAnimationFrame(step);})();
+  </script>
 </svg>
 ```
 
-多部件同步可把 CSS `@keyframes` 放在图内 `<style>`，用 `@media (prefers-reduced-motion: no-preference)` 包住动画规则。宿主在减少动态效果时保留静态 SVG；给每个活动图元写有意义的初始坐标。这里依赖消息卡片和放大页的播放器，普通网页或 widget 内另行选择 CSS / JS 动画。
-
-**能力边界**：SVG 内 CSS 动画实测可用（transform/opacity/keyframes）；`transform-box` 与 `getBBox` 不可用，旋转中心写显式坐标；SVG 滤镜不可用，发光用多层半透明图形叠。
+注意：JS 只对一组连续的 rAF 属性写入有效（改了立刻重绘）；改 `fill` 这类绘制属性在实测中不生效，颜色必须静态写死。
 
 **旋转中心**：当前 Servo 宿主未识别 `transform-box: fill-box`。使用 viewBox 内的显式坐标，每个元素按需覆盖自己的 origin。
+
+> **以下骨骼/循环配方当前不可用**：它们依赖 CSS `@keyframes`，而实测消息通道里 keyframes 不推进（停在 from 帧）。保留作 host 升级后的参考；现在要动效，只能用 rAF 逐帧改属性，或改成静态多帧图。
 
 ```html
 <path class="wing" style="transform-origin:264px 79px" d="..."/>

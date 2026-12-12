@@ -2,6 +2,8 @@
 
 下表记录 Servo 0.8 的绘制表现。消息卡片还提供 SVG 动画播放器、ECharts 交互及 widget 沙箱；选择写法时要区分浏览器原生支持和宿主补充的能力。
 
+> 本表由 12 批探针（约 200 项）在 `ServoView.setHtml` 通道实测补齐，与旧版描述冲突处以实测为准。探针脚本见仓库 `tmp/servo-probe/`。
+
 ## 一、真渲染可用（放心用）
 
 | 类别 | 特性 | 用法要点 |
@@ -11,16 +13,17 @@
 | 滤镜 | `filter: blur()` / `drop-shadow()` | 发光、景深、霓虹；drop-shadow 沿 alpha 轮廓，比 box-shadow 贴合异形 |
 | 阴影 | `box-shadow`（多层、外圈） | 发光卡片、悬浮层 |
 | 混合 | `mix-blend-mode` | 红×蓝=黑实测；做光效叠加、纹理混合 |
-| 裁剪 | `clip-path: circle()` / `ellipse()` / `inset()` | 圆形头像、椭圆遮罩、内缩裁切 |
+| 裁剪 | `clip-path: circle()` / `ellipse()` / `inset()` | `circle()` 实测按 8 边多边形离散，小图标可接受；做大圆头像优先 `border-radius:50%` |
+| SVG 滤镜 | `feGaussianBlur` | `stdDeviation=5` 实测出模糊，SVG 内画发光/景深可用 |
 | 3D | `perspective` + `rotateX/rotateY/rotate3d` + `transform-style: preserve-3d` | **真透视投影**：40px 块 rotateY 70° 实测渲染宽 13px（cos70°≈0.34 吻合） |
-| 动画 | `@keyframes` + `animation` | 帧间位移实测生效；SVG 内同样可用 |
-| 布局 | flex `gap` / grid（`grid-template-columns/areas`、`auto-flow: dense`） / `aspect-ratio` / `position: sticky` / `clamp()` / `dvh` `svh` / `inset` / `object-fit` / `isolation` | grid 列宽实测 328px 328px 正确 |
+| 动画 | `transition` 真插值 / JS `requestAnimationFrame` | 实测 transition 在 650ms 时宽度 60→188.4px 平滑推进；`@keyframes` 停在 from 值不推进（150ms 与 750ms 采样均为初始红），SMIL `<animate>` 同样不动 |
+| 布局 | flex `gap` / grid（`grid-template-columns/areas`、`grid-area` 跨列、`auto-flow: dense`） / `position: sticky` / `fixed` / `clamp()` / `dvh` `svh` / `inset` / `object-fit` / `isolation` / **`aspect-ratio`（仅给 height 时生效，只给 width 高度为 0）** | grid 列宽实测 328px 328px 正确；sticky 内滚 60px 仍贴顶 |
 | 规则 | `@layer` / `@supports` / `CSS.registerProperty` | @property 注册可用，可做 CSS 变量过渡 |
 | 选择器 | `:is()` / `:where()` / `:not()` / `:focus-visible` / `:hover` | querySelector 与样式生效实测；`:focus-visible` 聚焦后 outline 正确应用 |
 | 组件 | `<dialog>` + `showModal()` / `<details>` | widget 内模态、折叠 |
 | 观察器 | `ResizeObserver` / `MutationObserver` / `requestAnimationFrame` | 自适应动画、尺寸联动 |
 | 媒体查询 | `(hover: hover)` | 悬停仅作辅助，重要信息放在静止视图或可聚焦控件中 |
-| Canvas | Canvas 2D 全量（渐变/阴影/路径/文字/getImageData） | widget 通道内手绘图表、粒子 |
+| Canvas | Canvas 2D（渐变/路径/文字/getImageData/save-restore/clip/setLineDash/measureText） | **禁用 `shadowColor`/`shadowBlur`/`shadowOffset`**：只要给 ctx 设了 shadowColor，整块 canvas 就不再绘制（blur=0、offset=0 也一样）。发光用 CSS `filter: drop-shadow` 作用在 canvas 元素上 |
 | WebGL | **WebGL 1 + WebGL 2 真绘制**（着色器/buffer/drawArrays 实测通过） | widget 沙箱内可用，CSP 不拦 WebGL |
 
 ## 二、不可用（写了也不渲染，必须避开）
@@ -28,22 +31,68 @@
 | 特性 | 症状 | 替代方案 |
 |------|------|---------|
 | `clip-path: polygon()` / `path()` | 计算值保留但**不裁剪**（实测三角形外仍是实色） | 用 SVG `<clipPath>` 或 circle/ellipse/inset |
-| SVG 滤镜 `feGaussianBlur` / `feTurbulence` / `feDisplacementMap` | computed `filter` 为 `none`，完全不渲染 | CSS `filter: blur()` 作用于 HTML 元素；SVG 内用多层半透明图形模拟 |
-| 原生 SMIL DOM API | `SVGAnimateElement` / `beginElement()` 不可依赖 | 消息 SVG 和放大页可用宿主播放声明式 `<animate>` 或 CSS 关键帧，见 `svg-guide.md`；widget 里可用 JS 更新属性 |
+| SVG 滤镜 `feGaussianBlur` / `feTurbulence` / `feDisplacementMap` | ~~完全不渲染~~ **feGaussianBlur 实测可用**；feTurbulence / feDisplacementMap 未验证 | 模糊可直接用；湍流/位移暂避开 |
+| 原生 SMIL DOM API | `SVGAnimateElement` / `beginElement()` 不可依赖；声明式 `<animate>` 实测也不推进 | 用 JS `requestAnimationFrame` 改属性（实测生效） |
 | `getBBox()` | 抛异常 | 用 CJK 字宽公式手算（svg-guide.md） |
 | `:has()` | querySelector 抛 `invalid selector`，样式不生效 | 显式类名或 JS 加类；`:is()`/`:where()`/`:focus-visible` 是支持的，别误伤 |
 | container queries / `subgrid` | 不支持 | 固定断点 + 显式 grid 列 |
 | `mask-image` / `backdrop-filter` | 不支持 | 半透明渐变叠加模拟毛玻璃 |
 | `offset-path` / `scroll-snap` / `scroll-behavior: smooth` | 不支持 | rAF + transform 手动动画 |
-| `text-wrap: balance` / `writing-mode` / `shape-outside` | 不支持 | 手动换行 |
+| `text-wrap: balance` / `shape-outside` | 不支持 | 手动换行（`writing-mode: vertical-rl` 实测可用，竖排文字正常） |
 | `scrollbar-width` / `accent-color` / `paint-order` / `vector-effect` | 不支持 | 自绘 |
 | `contain` / `content-visibility` | 不支持 | 无替代，性能靠控制节点数 |
+| `<iframe>` / `srcdoc` | 边框画出但内部一片空白 | 用 div 模拟嵌入区域，或改用独立页面 |
+| `overflow-wrap: anywhere` | 长串不折行、直接溢出 | `word-break: break-all` 可用；或用 `<wbr>` 手动断点 |
+| 彩色 emoji | 回退到单色符号字体，😀🎉 只出黑白轮廓 | 用单色符号（☀☂☁）或 SVG 图标；不要依赖彩色 emoji 传达信息 |
+| SVG `foreignObject` | 整块空白，内嵌 HTML 不渲染 | HTML 与 SVG 并列排布，不要互相嵌套 |
+| 文档级 `<style>` 给 SVG 子元素设 `fill`/`stroke`/`font-family` | 全部无效，fill 退回黑色 | 写在元素属性上；或用 **SVG 内部** `<style>`（见下节） |
 | `font-variation-settings` | 不支持 | 用字重 400/500 两档 |
 | `prefers-color-scheme` / `prefers-reduced-motion` | 恒为 light / no-preference：Servo 0.8 未暴露 color_scheme 设置入口，reduced-motion 在 Servo 侧 stylo 未实现 | 主题靠宿主 CSS 变量注入，不依赖媒体查询；动效降级需宿主侧控制 |
 | `position-anchor` / `view-transition` / `popover` 属性 | 不支持 | 绝对定位 / dialog |
-| Web Animations API `element.animate()` | `undefined` | CSS `@keyframes` |
+| Web Animations API `element.animate()` | `undefined`（实测抛 `TypeError: e.animate is not a function`） | `transition` 或 rAF（`@keyframes` 不推进，不要用） |
 | `IntersectionObserver` | `undefined` | 滚动位置用 rAF 轮询 |
 | `transform-box: fill-box` | 不识别 | SVG 内写显式 `transform-origin` 坐标（svg-guide.md 已有） |
+
+## 二·五、SVG 三条硬规则（血泪实测，违反就是黑块或空白）
+
+**规则 1：呈现属性一律内联，文档级 `<style>` 对 SVG 子元素完全无效。**
+
+```html
+<!-- ✗ 全黑：文档 style 里的 .k{fill:#4070ff} 进不了 SVG 绘制 -->
+<svg><rect class="k" .../></svg>
+
+<!-- ✓ 写在元素属性上 -->
+<svg><rect fill="#4070ff" .../></svg>
+
+<!-- ✓ 也可以把 <style> 放进 <svg> 内部，类选择器可用 -->
+<svg><style>.k{fill:#4070ff;stroke:#fff;stroke-width:2}</style>
+     <rect class="k" .../></svg>
+```
+
+SVG 内部 `<style>` 支持类选择器和 `:hover`，但不支持 `var()`：写了 `fill:var(--c)` 仍是黑块。颜色必须写死或用具体色值。
+
+**规则 2：SVG 里的中文必须带 `font-family="微软雅黑"`，本地化名才认。**
+
+| 写法 | 结果 |
+|------|------|
+| 不写 font-family | 「中文」两个字有字形，其余简体专有字变 □（默认落到日文字体） |
+| `font-family="Microsoft YaHei"`（英文名） | **整段文字消失** |
+| `font-family="SimSun"` / `"sans-serif"` | 豆腐或消失 |
+| `font-family="微软雅黑"` | 正常渲染，12px 刻度、700 字重、tspan 多行、letter-spacing 全部可用 |
+
+数字与拉丁文本可以不写 font-family（默认衬线），要无衬线可写 `font-family="Arial"`。
+
+**规则 3：`textPath` 不要和 `font-family` 同时出现，也不要用中文。**
+
+- `textPath` + 无 `font-family` + 拉丁 → 沿曲线正常。
+- `textPath` + 任意 `font-family` → 整段空白。
+- `textPath` + 中文 → 空白。
+
+其余 SVG 结论：
+- `fill="var(--c)"` 写在内联属性上无效（黑块），SVG 内 style 用 var 也无效。
+- `foreignObject` 内嵌 HTML 完全不渲染。
+- `mask` + `pattern` + `clipPath` + `marker` + `stroke-dasharray` + `filter: feGaussianBlur` 都可用，全部用属性引用。
+- `transform` 用属性形式（`transform="rotate(25 100 55)"`），`transform-box: fill-box` 不识别，需要显式中心点。
 
 ## 三、3D 场景配方（新增能力，优先用于「炫酷」诉求）
 

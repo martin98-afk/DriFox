@@ -13,8 +13,9 @@ description: 在 DriFox 对话里画图、预览界面或制作可调参数的�
 |---|---|---|
 | 精确查值、要一份对比表 | Markdown 表格。简短事实、命令和明确要求纯文字时直接回答 | |
 | 比较趋势、占比、分布、K 线、流向或多维指标 | `echarts` 围栏，内容为纯 JSON；可用图例和 tooltip 探查数据 | [图表选型](references/echarts-mermaid.md) |
+| 需要动效 | 只用 `transition` 或 JS `requestAnimationFrame`；`@keyframes`、SMIL `<animate>`、`element.animate()` 实测都不推进 | [Servo 能力与配方](references/servo-visual-capabilities.md) |
 | 追踪步骤、时序、状态转换、ER 或里程碑 | `mermaid` 围栏；方向、节点和边足以解释时用静态图 | [Mermaid 语法](references/echarts-mermaid.md) |
-| 看部件位置、剖面、运动轨迹或形变 | 内联 SVG 或 `svg` 围栏；轻量运动可直接声明在 SVG 中 | [SVG 布局与动画](references/svg-guide.md) |
+| 看部件位置、剖面、运动轨迹或形变 | 内联 SVG 或 `svg` 围栏。**呈现属性必须内联（文档级 CSS 对 SVG 无效），中文必须 `font-family="微软雅黑"`，不用 `foreignObject`** | [SVG 布局与动画](references/svg-guide.md)、[SVG 三条硬规则](references/servo-visual-capabilities.md) |
 | 预览界面、指标或 CSS 立体布局 | `html` 围栏，写静态片段。按实际内容选择 grid、flex、透视或渐变 | [HTML 与主题](references/html-widget.md) |
 | 调参数、逐步演示、筛选、联动计算 | `widget` 围栏，使用有标签的原生控件与内联 JS。首屏就显示默认输入和结果 | [交互桥](references/html-widget.md)、[可运行示例](references/templates.md) |
 | 探索粒子、着色器或连续仿真 | `widget` 内用 Canvas 2D 或 WebGL，准备缺少绘图上下文时的可读结果 | [Servo 能力与配方](references/servo-visual-capabilities.md) |
@@ -25,9 +26,9 @@ description: 在 DriFox 对话里画图、预览界面或制作可调参数的�
 ## 消息卡片约定
 
 - 图放在读者需要对照的位置。完整闭合一个围栏或 `</svg>` 后再继续正文；流式追加后文时，已挂载的图表和控件可以继续工作。
-- `html` 适合样式和静态内容，正文 SVG 可使用宿主动效播放器。自定义脚本放入 `widget`，以 `<div>`、`<section>` 或 `<canvas>` 等可识别元素开头，脚本写在内容之后。每个 `html` / `widget` 片段上限为 200,000 个字符；大数据先按问题聚合并注明口径。
+- `html` 适合样式和静态内容。SVG 里的 `@keyframes`、SMIL `<animate>`、`element.animate()` 实测都不推进，`var(--x)` 在 SVG 内也不生效（黑块），所以 SVG 图一律静态写死色值；要动效只能在 `widget` 里用 rAF。自定义脚本放入 `widget`，以 `<div>`、`<section>` 或 `<canvas>` 等可识别元素开头，脚本写在内容之后。每个 `html` / `widget` 片段上限为 200,000 个字符；大数据先按问题聚合并注明口径。
 - widget 的数据、脚本、样式就地提供。用 `window.__drifoxBridge` 获取主题、保存选择或响应用户点击追问；脚本资源和数据请求受到沙箱限制。只有用户主动点了含义明确的追问按钮才发消息，筛选和拖动在当前图里完成。
-- 外层透明，界面用 `--text`、`--panel`、`--accent` 等宿主变量。多图共存时给正文 HTML / SVG 的样式、ID 和动画名加各图专用前缀。
+- 外层透明，界面用 `--text`、`--panel`、`--accent` 等宿主变量；**SVG 子元素例外，颜色必须写死**。多图共存时给正文 HTML / SVG 的样式、ID 和动画名加各图专用前缀。
 - 多个组件拼成一张卡时，先贴 [模板库](references/templates.md) 的内联基座，结构只写 `data-df-*` 属性；内容超过一屏按页形原则切页，不拉成长条。
 
 ## 设计与核对
