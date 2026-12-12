@@ -383,9 +383,10 @@ def main():
 
     _install_wheel_guard(app)
 
-    # 🧯 qfluentwidgets ScrollBar 事件类型混淆守卫：底层合成事件可能出现
-    # 「动态类型 QWheelEvent + type=Resize」的错位对象，库内 eventFilter
-    # 直接 e.size() 会崩（2026-11-02 两连发）。详见 app/utils/scrollbar_guard.py。
+    # 🧯 qfluentwidgets 事件类型混淆守卫：底层事件可能出现「包装类型与
+    # type() 错位」的对象——Resize/Wheel 取错接口、DynamicPropertyChange
+    # 取 propertyName() 均会崩（2026-11-02、2026-12-13 复发）。详见
+    # app/utils/scrollbar_guard.py。
     from app.utils.scrollbar_guard import install_guard as _install_scrollbar_guard
 
     _install_scrollbar_guard()
