@@ -14,11 +14,17 @@ from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
 from app.tools.registry import ToolRegistry
 from app.widgets.render.block_render import render_block
 from app.widgets.render.blocks import RenderCtx
-from app.widgets.render_helpers import prepare_inline_image
+from app.plugins.contracts.tool_result_view import prepare_result_view
 
 
 @pytest.fixture
 def image_result(tmp_path, qapp, monkeypatch):
+    from app.plugins.capabilities.registry import CapabilityRegistry
+    import json
+
+    manifest = Path(__file__).parents[2] / "plugins/system-core/.drifox-plugin/plugin.json"
+    caps = json.loads(manifest.read_text("utf8"))["capabilities"]
+    monkeypatch.setattr(CapabilityRegistry.get_instance(), "resolve_declared", lambda owner: frozenset(caps))
     registry = ToolRegistry()
     src = Path(__file__).parents[2] / "plugins/system-core/tools/file_tools.py"
     spec = importlib.util.spec_from_file_location("test_image_files", src)
@@ -44,16 +50,18 @@ def test_render_live_and_reopen(image_result):
     original = content_to_markdown([block])
     for streaming in (True, False):
         block = ensure_content_blocks([block])[0]
-        prepare_inline_image(block, host)
+        prepare_result_view(block, host)
         assert content_to_markdown([block]) == original
         result = render_block(block, RenderCtx(compact=True, streaming=streaming, lazy_body=True), True)
-        assert result.home == "content"
+        assert result.home == "tool"
         assert path.as_uri() in result.html
         assert "640 × 360" in result.html
         assert "tool-image-preview" in result.html and "cm-collapsible" not in result.html
-        assert 'data-keep-in-content="true"' in result.html
+        assert "data-keep-in-content" not in result.html
         assert "data-open-path" in result.html
-        assert layout_items(["tool"], [block])[0].kind == "body"
+        item = layout_items(["tool"], [block])[0]
+        assert (item.kind, item.phase, item.name) == ("tool", "process", "read")
+        assert render_block(block, RenderCtx(), True).home == "content"
 
 
 @pytest.mark.parametrize("case", ["text", "failed", "missing", "invalid"])
@@ -67,20 +75,24 @@ def test_non_images_stay_inline(image_result, case):
         path.unlink()
     else:
         path.write_bytes(b"invalid")
-    prepare_inline_image(block, host)
+    prepare_result_view(block, host)
     result = render_block(block, RenderCtx(compact=True), True)
     assert result.home == "tool" and "tool-image-preview" not in result.html
 
 
 def test_qt_preview_original(image_result, qtbot, monkeypatch):
     from app.widgets import card_viewers
-    from app.widgets.markdown_block_viewer import ToolImageWidget, _image_block, parse_blocks
+    from app.widgets.markdown_block_viewer import ToolResultWidget, _view_block, parse_blocks
 
     block, host, _ = image_result
-    prepare_inline_image(block, host)
+    prepare_result_view(block, host)
     parsed = parse_blocks(content_to_markdown([block]))[0]
     assert parsed["tool_call_id"] == "call_img"
-    widget = ToolImageWidget(_image_block(parsed, block["_inline_image"]))
+    from app.widgets.markdown_block_viewer import ToolSectionWidget
+    projected = _view_block(parsed, block["_result_view"])
+    assert projected["type"] == "tool"
+    widget = ToolSectionWidget._build(projected)
+    assert isinstance(widget, ToolResultWidget)
     qtbot.addWidget(widget)
     widget.show()
     button = widget.findChild(QPushButton)
@@ -103,7 +115,7 @@ def test_servo_image_card(image_result, qtbot):
     if servo_host_path() is None:
         pytest.skip("需要 drifox-servo-host")
     block, host, path = image_result
-    prepare_inline_image(block, host)
+    prepare_result_view(block, host)
     owner = QWidget()
     qtbot.addWidget(owner)
     owner._content_data = [block]
@@ -132,3 +144,96 @@ def test_servo_image_card(image_result, qtbot):
     qtbot.waitUntil(lambda: bool(hits))
     from PyQt5.QtCore import QUrl
     assert Path(QUrl(hits[0]).toLocalFile()) == path
+
+
+def test_focus_result_and_history(image_result, qtbot):
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from app.widgets.message_card import MessageCard
+
+    block, host, _ = image_result
+    registry = UIPluginRegistry()
+    plugin = "system-message-output"
+    assert registry.load_plugin(plugin, Path(__file__).parents[2] / "plugins" / plugin)
+    try:
+        focus = registry.get_ui_module("message_output:focus-summary")
+        for replay in (False, True):
+            card = MessageCard(role="assistant")
+            qtbot.addWidget(card)
+            card._parent = host
+            card._output_mode = focus
+            if replay:
+                card.set_content([block])
+            else:
+                card.append_tool_result("read", block["arguments"], block["result"], True, tool_call_id="call_img")
+            assert card._content_data[0]["_result_view"]
+            blocks = [*card._content_data, {"type": "text", "text": "总结", "_output_phase": "final"}]
+            items = layout_items(("body", "body"), blocks)
+            assert focus.layout(tuple(x.kind for x in items), items=items, streaming=False) == ((0, 1, False),)
+    finally:
+        registry.unload_plugin(plugin)
+
+
+def test_plugin_change_only_reprojects_affected_tool(qtbot, monkeypatch):
+    from PyQt5.QtCore import QObject, pyqtSignal
+    from app.widgets.message_card import MessageCard
+    from app.widgets.markdown_block_viewer import ToolResultWidget, _view_block, parse_blocks
+    from PyQt5.QtWidgets import QLabel
+
+    class Host(QObject):
+        _tool_registry_changed = pyqtSignal(int)
+
+    host = Host()
+    card = MessageCard(role="assistant")
+    qtbot.addWidget(card)
+    card._parent = host
+    registry = ToolRegistry()
+    monkeypatch.setattr(ToolRegistry, "get_instance", lambda: registry)
+    calls = []
+
+    def install(value):
+        def view(ctx):
+            calls.append(value)
+            ctx["arguments"]["name"] = "已改"
+            return {"version": 1, "header": False, "items": [{"kind": "text", "text": value}]}
+
+        registry.register("demo_view", {}, source="plugin:demo", danger="safe", result_view=view)
+        host._tool_registry_changed.emit(registry.version)
+
+    install("一")
+    card.append_tool_result("demo_view", {"name": "原值"}, "原文", True, tool_call_id="demo")
+    block = card._content_data[0]
+    assert block["arguments"]["name"] == "原值"
+    registry.register("other", {}, source="plugin:other", danger="safe")
+    host._tool_registry_changed.emit(registry.version)
+    qtbot.wait(15)
+    assert calls == ["一"]
+    install("<b>二</b>")
+    qtbot.waitUntil(lambda: len(calls) == 2)
+    assert "&lt;b&gt;二&lt;/b&gt;" in render_block(block, RenderCtx(), True).html
+    parsed = parse_blocks(content_to_markdown([block]))[0]
+    native = ToolResultWidget(_view_block(parsed, block["_result_view"]))
+    qtbot.addWidget(native)
+    assert native.findChild(QLabel).textFormat() == Qt.PlainText
+    registry.unregister("demo_view")
+    host._tool_registry_changed.emit(registry.version)
+    qtbot.waitUntil(lambda: "_result_view" not in block)
+    assert "_view_key" not in block and block["result"] == "原文"
+    assert "tool-result-view" not in render_block(block, RenderCtx(), True).html
+
+
+def test_invalid_view_and_missing_capability_fall_back(image_result, monkeypatch):
+    from app.plugins.capabilities.registry import CapabilityRegistry
+
+    block, host, _ = image_result
+    prepare_result_view(block, host)
+    assert "_result_view" in block
+    monkeypatch.setattr(CapabilityRegistry.get_instance(), "resolve_declared", lambda _: frozenset())
+    prepare_result_view(block, host)
+    assert "_result_view" not in block
+    entry = ToolRegistry.get_instance().get("read")
+    for data in [{"version": 2}, {"version": 1, "items": [{"kind": "html"}]},
+                 {"version": 1, "items": [{"kind": "image", "arg": "path", "width": 50,
+                                             "height": 50, "action": "preview_image"}]}]:
+        monkeypatch.setattr(entry, "result_view", lambda _, value=data: value)
+        prepare_result_view(block, host)
+        assert "_result_view" not in block

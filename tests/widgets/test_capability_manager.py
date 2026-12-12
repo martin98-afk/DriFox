@@ -76,3 +76,31 @@ def test_group_keeps_item_preferences(qapp, tmp_path, tab, folder):
         pm.set_item_enabled.assert_not_called()
         panel._reload.stop()
         panel.deleteLater()
+
+
+def test_close_and_reload(qtbot, monkeypatch):
+    from PyQt5.QtCore import QObject, pyqtSignal
+
+    class Host(QObject):
+        plugin_changed = pyqtSignal(dict)
+
+    host = Host()
+    monkeypatch.setattr(page.CapabilityPage, "_create_view", lambda self: setattr(self, "_view", None))
+    monkeypatch.setattr(page.CapabilityPage, "load", lambda self: None)
+    with patch("app.core.services.plugin_host_service.PluginHostService.get_instance", return_value=host):
+        panel = page.CapabilityPage()
+    qtbot.addWidget(panel)
+    with qtbot.waitSignal(panel.closed, timeout=500):
+        panel.run_action("capability:close")
+    notify = MagicMock()
+    monkeypatch.setattr(panel, "call_js", notify)
+    monkeypatch.setattr(panel, "isVisible", lambda: True)
+    for _ in range(3):
+        host.plugin_changed.emit({})
+    qtbot.waitUntil(lambda: notify.called, timeout=1200)
+    notify.assert_called_once_with("refreshCapabilities")
+    monkeypatch.setattr(panel, "isVisible", lambda: False)
+    panel._skills_cache = [1]
+    host.plugin_changed.emit({})
+    assert panel._skills_cache is None
+    assert not panel._reload.isActive()

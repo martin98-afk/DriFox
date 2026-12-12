@@ -4790,6 +4790,57 @@ class MessageCard(SimpleCardWidget):
         else:
             _do_ensure_rendered()
 
+    def _watch_result_views(self, block):
+        """用宿主已有的排队信号；只保留注册项弱引用，跨线程不碰控件。"""
+        if block.get("type") != "tool_result":
+            return
+        import weakref
+        from app.tools.registry import ToolRegistry
+
+        signal = getattr(getattr(self, "_parent", None), "_tool_registry_changed", None)
+        if signal is None:
+            return
+        if not hasattr(self, "_view_entries"):
+            self._view_entries = {}
+            signal.connect(self._refresh_result_views, Qt.QueuedConnection)
+        name = block["name"]
+        if name not in self._view_entries:
+            entry = ToolRegistry.get_instance().get(name)
+            self._view_entries[name] = weakref.ref(entry) if entry else None
+
+    def _refresh_result_views(self, _version):
+        import weakref
+        from app.plugins.contracts.tool_result_view import prepare_result_view
+        from app.tools.registry import ToolRegistry
+
+        entries = getattr(self, "_view_entries", None)
+        if not entries or not self._content_data:
+            return
+        changed = set()
+        registry = ToolRegistry.get_instance()
+        for name, ref in entries.items():
+            current = registry.get(name)
+            if (ref is None and current is None) or (ref is not None and current is not None and ref() is current):
+                continue
+            entries[name] = weakref.ref(current) if current else None
+            changed.add(name)
+        if not changed:
+            return
+        dirty = False
+        for block in self._content_data:
+            if block.get("type") != "tool_result" or block.get("name") not in changed:
+                continue
+            had_view = "_result_view" in block
+            prepare_result_view(block, self._parent)
+            if had_view or "_result_view" in block:
+                dirty = True
+                block.pop("_bk", None)
+                if self.viewer and hasattr(self.viewer, "_tool_md_cache"):
+                    self.viewer._tool_md_cache.pop(block.get("tool_call_id"), None)
+        if dirty and self._lazy_rendered and self.viewer and self._uses_tool_progress_blocks():
+            self._height_cache.clear()
+            self._render_tool_progress(immediate=True)
+
     def set_content(self, content: Any):
         # [L3] 内容整体替换：此前的「宽度→高度」预测全部失效
         self._height_cache.clear()
@@ -4799,10 +4850,13 @@ class MessageCard(SimpleCardWidget):
             owns_pending = isinstance(content, list) and content is self._content_data and content is self._pending_content
             if not owns_pending:
                 self._content_data = ensure_content_blocks(content)
-                from app.widgets.render_helpers import prepare_inline_image
+                from app.plugins.contracts.tool_result_view import prepare_result_view
 
+                if hasattr(self, "_view_entries"):
+                    self._view_entries.clear()
                 for block in self._content_data:
-                    prepare_inline_image(block, getattr(self, "_parent", None))
+                    prepare_result_view(block, getattr(self, "_parent", None))
+                    MessageCard._watch_result_views(self, block)
             # [PERF] 內容已整體替換，失效舊工具塊 markdown 緩存
             if self.viewer and hasattr(self.viewer, "_tool_md_cache"):
                 self.viewer._tool_md_cache.clear()
@@ -5275,9 +5329,10 @@ class MessageCard(SimpleCardWidget):
         # int 索引在"其他工具结果插入 + 思考/正文追加"后偏移，导致工具结果插到
         # 错误位置 → _content_data 顺序错 → finish 完整重渲染时思考/工具错乱。
         # v2：运行框块在这里被换成 tool_result 块（一次 diff 替换，同帧完成）。
-        from app.widgets.render_helpers import prepare_inline_image
+        from app.plugins.contracts.tool_result_view import prepare_result_view
 
-        prepare_inline_image(block, getattr(self, "_parent", None))
+        prepare_result_view(block, getattr(self, "_parent", None))
+        MessageCard._watch_result_views(self, block)
         uses_blocks = self._uses_tool_progress_blocks()
         running = self._find_tool_progress(tool_call_id) if uses_blocks else None
         if running is not None:
@@ -7002,6 +7057,13 @@ class MessageCard(SimpleCardWidget):
         应该在删除卡片前调用，或者在 closeEvent 中自动调用。
         """
         # N8：footer provider 健康状态随会话结束/卡片销毁清零
+        if hasattr(self, "_view_entries"):
+            self._view_entries.clear()
+            try:
+                self._parent._tool_registry_changed.disconnect(self._refresh_result_views)
+            except (AttributeError, RuntimeError, TypeError):
+                pass
+            del self._view_entries
         if self.role == "user":
             for job in self._thumbnail_jobs:
                 job.cancel()

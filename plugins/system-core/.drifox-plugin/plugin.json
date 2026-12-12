@@ -21,6 +21,7 @@
   },
   "capabilities": [
     "lsp.query",
-    "process.start"
+    "process.start",
+    "workdir.read"
   ]
 }

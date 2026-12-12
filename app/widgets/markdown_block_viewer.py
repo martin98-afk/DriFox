@@ -2167,41 +2167,56 @@ class ToolProgressRow(QFrame):
 
 
 
-def _image_block(block, image):
-    if not image or block["type"] != "tool":
+def _view_block(block, view):
+    if not view or block["type"] != "tool":
         return block
-    return dict(block, type="tool_image", image=image, _fp=(_block_key(block), image))
+    return dict(block, view=view, _fp=(_block_key(block), view))
 
 
-class ToolImageWidget(QFrame):
-    """普通标题下固定缩略图，不使用折叠卡。"""
-
+class ToolResultWidget(QFrame):
     def __init__(self, block):
         super().__init__()
-        from PyQt5.QtGui import QIcon, QImageReader
-        from PyQt5.QtWidgets import QShortcut
+        from app.plugins.contracts.tool_result_view import Image
 
-        path, label, _ = block["image"]
+        view = block["view"]
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 4, 8, 4)
         layout.setSpacing(5)
-        row = QHBoxLayout()
-        icon = QLabel()
-        pm = _tool_icon_pixmap(block["name"], block["args_raw"])
-        if pm is not None:
-            icon.setPixmap(pm)
-        row.addWidget(icon)
-        title = QLabel()
-        title.setTextFormat(Qt.PlainText)
-        title.setText(block["cn_name"] + "  ✓  " + _tool_path_from_block(block))
-        title.setWordWrap(True)
-        row.addWidget(title, 1)
-        layout.addLayout(row)
+        if view.header:
+            row = QHBoxLayout()
+            icon = QLabel()
+            pm = _tool_icon_pixmap(block["name"], block["args_raw"])
+            if pm is not None:
+                icon.setPixmap(pm)
+            row.addWidget(icon)
+            title = QLabel()
+            title.setTextFormat(Qt.PlainText)
+            title.setText(block["cn_name"] + ("  ✓  " if block["success"] else "  ✗  ") + _tool_path_from_block(block))
+            title.setWordWrap(True)
+            row.addWidget(title, 1)
+            layout.addLayout(row)
+        for item in view.items:
+            if isinstance(item, Image):
+                self._add_image(layout, item)
+            else:
+                label = QLabel()
+                label.setTextFormat(Qt.PlainText)
+                label.setText(item.text)
+                label.setWordWrap(True)
+                if item.muted:
+                    label.setStyleSheet(f"font-size:{scale_font_size(11)}px;color:{Colors.ASSISTANT_CARD_MUTED};")
+                layout.addWidget(label)
+
+    def _add_image(self, layout, item):
+        from PyQt5.QtGui import QIcon, QImageReader
+        from PyQt5.QtWidgets import QShortcut
+
+        path = item.path
         reader = QImageReader(path)
         size = reader.size()
         if size.isEmpty():
             return
-        reader.setScaledSize(size.scaled(size.boundedTo(QSize(176, 120)), Qt.KeepAspectRatio))
+        reader.setScaledSize(size.scaled(size.boundedTo(QSize(item.width, item.height)), Qt.KeepAspectRatio))
         pixmap = QPixmap.fromImage(reader.read())
         if pixmap.isNull():
             return
@@ -2217,9 +2232,6 @@ class ToolImageWidget(QFrame):
         button.clicked.connect(lambda: self._preview(path))
         QShortcut(Qt.Key_Return, button, button.click, context=Qt.WidgetShortcut)
         layout.addWidget(button, 0, Qt.AlignLeft)
-        meta = QLabel(label)
-        meta.setStyleSheet(f"font-size:{scale_font_size(11)}px;color:{Colors.ASSISTANT_CARD_MUTED};")
-        layout.addWidget(meta)
 
     def _preview(self, path):
         from app.widgets.card_viewers import _show_image_preview
@@ -2636,7 +2648,7 @@ def reconcile_widgets(
         if old_fp != new_fp:
             w = widgets[common] if common < len(widgets) else None
             upd = getattr(w, "update_content", None)
-            if upd is None:
+            if upd is None or (b_new.get("view") and isinstance(w, ToolCardWidget)):
                 break  # 无原位更新能力：退回重建路径
             try:
                 upd(b_new)
@@ -2808,7 +2820,7 @@ class ToolSectionWidget(QWidget):
             return ThinkCard(b["content"], b["completed"])
         if b["type"] == "tool_streaming":
             return ToolProgressRow(b)
-        return ToolCardWidget(b)
+        return ToolResultWidget(b) if b.get("view") else ToolCardWidget(b)
 
     # ── 坞态接口（对齐 WebEngine 版 body.streaming-dock） ──
     def set_dock_active(self, active: bool) -> None:
@@ -3211,8 +3223,8 @@ class MarkdownBlockViewer(QWidget):
     def set_tool_progress_blocks(self, blocks) -> None:
         source = blocks if isinstance(blocks, list) else ()
         self._progress_runs = ()
-        self._tool_images = {b["tool_call_id"]: b["_inline_image"] for b in source
-                             if isinstance(b, dict) and b.get("_inline_image") and b.get("tool_call_id")}
+        self._tool_views = {b["tool_call_id"]: b["_result_view"] for b in source
+                             if isinstance(b, dict) and b.get("_result_view") and b.get("tool_call_id")}
         self._tool_progress = tuple(b for b in source if isinstance(b, dict) and b.get("type") == "tool_streaming")
 
     def set_tool_progress_positions(self, parts, positions):
@@ -3429,9 +3441,9 @@ class MarkdownBlockViewer(QWidget):
                     blocks.append(preview)
         elif self._tool_progress:
             blocks.extend(self._tool_progress)
-        images = getattr(self, "_tool_images", {})
-        if images:
-            blocks = [_image_block(b, images.get(b.get("tool_call_id"))) for b in blocks]
+        views = getattr(self, "_tool_views", {})
+        if views:
+            blocks = [_view_block(b, views.get(b.get("tool_call_id"))) for b in blocks]
         # 指纹驻留：复用块引用稳定，首帧算过 "_fp" 后直读（见 _block_key）
         for b in blocks:
             if "_fp" not in b and b["type"] != "tool_streaming":
@@ -3561,8 +3573,8 @@ class MarkdownBlockViewer(QWidget):
                 if kind == "reasoning" and block is source[-1] and self._streaming and not self._thinking_finalized:
                     md = md.removesuffix("</think>")
                 parsed = parse_blocks(md)
-                if block.get("_inline_image"):
-                    parsed = [_image_block(b, block["_inline_image"]) for b in parsed]
+                if block.get("_result_view"):
+                    parsed = [_view_block(b, block["_result_view"]) for b in parsed]
             kinds.append("reasoning" if kind == "reasoning" else "body" if parsed else "blank")
             rendered.append(parsed)
 
@@ -3667,8 +3679,8 @@ class MarkdownBlockViewer(QWidget):
 
             return CodeBlockWidget(b["code"], b["lang"])
 
-        if b["type"] == "tool_image":
-            return ToolImageWidget(b)
+        if b["type"] == "tool" and b.get("view"):
+            return ToolResultWidget(b)
         if b["type"] == "tool":
 
             return ToolCardWidget(b)  # 编辑类工具：结果展示在正文之中

@@ -70,6 +70,7 @@ class ToolRegistration:
     aliases: List[str] = field(default_factory=list)  # Claude Code 风格别名
     keep_in_content: bool = False  # 工具完成卡常驻消息正文（不迁入「工具与思考」折叠区）
     metadata: Dict[str, Any] = field(default_factory=dict)
+    result_view: Optional[Callable] = None  # 工具完成框 v1，None 表示保持原行为
 
     @property
     def is_plugin(self) -> bool:
@@ -159,6 +160,7 @@ class ToolRegistry:
         # schema 过滤器（owner → fn）：对话前按 owner 裁剪发给 LLM 的工具 schema。
         # fn(schemas, ctx) -> list；ctx 含 session_id。插件禁用/卸载时按 owner 清理。
         self._schema_filters: Dict[str, Callable] = {}
+        self._stage = threading.local()
         # 聚合缓存（PERF T32）：六个聚合查询此前每次调用都 O(N) 全表扫描，
         # 权限链/渲染链/视觉注入链在同一次流式循环里反复调用 → O(N²)。
         # 用 _version 比对做惰性重建：register/unregister/clear 已自增 version，
@@ -213,6 +215,7 @@ class ToolRegistry:
         metadata: Optional[Dict[str, Any]] = None,
         keep_in_content: bool = False,
         trusted: bool = False,
+        result_view: Optional[Callable] = None,
     ) -> bool:
         """注册工具。返回是否发生了变更（覆盖已存在视为变更）。
 
@@ -279,6 +282,7 @@ class ToolRegistry:
             render=render,
             render_mode=render_mode,
             preview=preview,
+            result_view=result_view,
             summarize=summarize,
             aliases=list(aliases or []),
             keep_in_content=bool(keep_in_content),
@@ -289,6 +293,38 @@ class ToolRegistry:
             self._version += 1
         self._notify_change()
         return True
+
+    def replace_plugin_tools(self, owner, previous, incoming, schema_filter):
+        """只提交已校验的注册项；并发修改过目标时不覆盖。插件代码和通知均在锁外。"""
+        source = f"plugin:{owner}"
+        with self.notify_batch(), self._lock:
+            old = {name: reg for name, reg in self._tools.items() if reg.source == source}
+            if any(self._tools.get(name) is not previous.get(name) for name in old.keys() | incoming.keys()):
+                raise RuntimeError("重载期间注册项已改变")
+            if any(entry.source != source for entry in incoming.values()):
+                raise ValueError("工具来源与插件不一致")
+            for name in old:
+                self.unregister(name)
+            if incoming:
+                self._tools.update(incoming)
+                self._version += 1
+                self._notify_change()
+            if schema_filter is None:
+                self._schema_filters.pop(owner, None)
+            else:
+                self._schema_filters[owner] = schema_filter
+        return old
+
+    @contextmanager
+    def stage_filter(self, owner):
+        """能力池拿到的是正式表的绑定方法，重载线程的过滤器先写暂存区。"""
+        pending = {}
+        last = getattr(self._stage, "filters", None)
+        self._stage.filters = (owner, pending)
+        try:
+            yield pending
+        finally:
+            self._stage.filters = last
 
     def unregister(self, name: str) -> bool:
         """注销工具。返回是否发生了变更。"""
@@ -659,11 +695,19 @@ class ToolRegistry:
         """
         if not callable(fn):
             raise TypeError("schema filter 必须可调用")
+        stage = getattr(self._stage, "filters", None)
+        if stage is not None and owner == stage[0]:
+            stage[1][owner] = fn
+            return
         with self._lock:
             self._schema_filters[owner] = fn
 
     def unregister_schema_filter(self, owner: str) -> None:
         """注销指定 owner 的过滤器（幂等；插件禁用/卸载时调用）。"""
+        stage = getattr(self._stage, "filters", None)
+        if stage is not None and owner == stage[0]:
+            stage[1].pop(owner, None)
+            return
         with self._lock:
             self._schema_filters.pop(owner, None)
 

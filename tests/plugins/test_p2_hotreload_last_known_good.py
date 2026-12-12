@@ -100,3 +100,53 @@ def test_silent_write_signature_poll(tmp_path, monkeypatch, log_capture):
     assert reloaded_calls == ["sig-plug"]
     # 无变化再轮询：不重复触发
     assert reg_ui.poll_silent_ui_changes() == []
+
+
+@pytest.mark.parametrize("bad", ["def register(:", GOOD_V2 + "    raise RuntimeError('no')\n", GOOD_V2.replace("'safe'", "'bad'")])
+def test_tool_reload_transaction(env, bad):
+    import sys
+    from tools.eol_guard import write_text_keep_eol
+
+    root, watcher, reg = env
+    watcher.reload_plugin("lg-plug")
+    old = reg.get("lg_tool")
+    module = sys.modules[old.impl.__module__]
+    calls = []
+    old.metadata["on_plugin_unload"] = lambda: calls.append(1)
+    version = reg.version
+    write_text_keep_eol(root / "lg-plug/tools/t.py", bad)
+    watcher.reload_plugin("lg-plug")
+    assert reg.get("lg_tool") is old and sys.modules[old.impl.__module__] is module
+    assert reg.version == version and not calls
+    watcher.unload_plugin("lg-plug")
+    assert calls == [1]
+
+
+def test_reload_and_dispose_once(env, monkeypatch):
+    import sys
+    from types import ModuleType
+    from app.plugins.loaders import plugin_tool_loader as loader
+    from tools.eol_guard import write_text_keep_eol
+
+    root, watcher, reg = env
+    watcher.reload_plugin("lg-plug")
+    calls = []
+    old = reg.get("lg_tool")
+    old.metadata["on_plugin_unload"] = lambda: calls.append("old")
+    other = ModuleType("_plugin_tool_lg-plug_more_example")
+    other.__drifox_tool_owner__ = "lg-plug_more"
+    monkeypatch.setitem(sys.modules, other.__name__, other)
+    monkeypatch.setattr(loader, "_ordered_plugin_dirs", lambda *_: pytest.fail("不应遍历其他插件"))
+    write_text_keep_eol(root / "lg-plug/tools/t.py", GOOD_V2)
+    watcher.reload_plugin("lg-plug")
+    assert calls == ["old"] and reg.get("lg_tool").impl() == "v2"
+    def close():
+        calls.append("new")
+
+    reg.get("lg_tool").metadata["on_plugin_unload"] = close
+    reg.register("lg_extra", {}, danger="safe", source="plugin:lg-plug", metadata={"on_plugin_unload": close})
+    watcher.unload_plugin("lg-plug")
+    watcher.unload_plugin("lg-plug")
+    assert calls == ["old", "new"] and reg.get("lg_extra") is None
+    assert sys.modules[other.__name__] is other
+    assert old.impl.__module__ not in sys.modules

@@ -19,6 +19,7 @@ TABS = ("tools", "skills", "mcp", "hooks", "lsp", "agents")
 
 
 class CapabilityPage(SettingsWebPage, CapabilityActions):
+    closed = pyqtSignal()
     showAddHookCard = pyqtSignal()
     showEditHookCard = pyqtSignal(str, dict)
     hooksChanged = pyqtSignal()
@@ -145,7 +146,9 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             self._write_lsp_auto_diag(raw)
 
     def dispatch(self, action):
-        if action.startswith("mcp:"):
+        if action == "capability:close":
+            self.closed.emit()
+        elif action.startswith("mcp:"):
             self._mcp_action_dispatch(action)
         elif action.startswith("hook:"):
             self._hook_action_dispatch(action)
@@ -157,13 +160,27 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
     def _components(self, tab, overview=False):
         pm = self._plugin_manager()
         live = defaultdict(list)
+        token_cost = {}
         if tab == "tools":
-            from app.tools import _ensure_plugin_tools_loaded
+            import json
+
+            from app.tools import _ensure_plugin_tools_loaded, compact_tool_schemas
+            from app.core.infra.token_estimator import estimate_tokens
             from app.tools.registry import ToolRegistry
 
             _ensure_plugin_tools_loaded()
-            for reg in ToolRegistry.get_instance().list():
+            entries = ToolRegistry.get_instance().list()
+            for reg in entries:
                 live[reg.source].append(reg)
+            # 按默认主对话实际可见的精简定义计量，每次只遍历一次注册表。
+            try:
+                token_cost = {
+                    schema["function"]["name"]: estimate_tokens(json.dumps(schema, ensure_ascii=False, sort_keys=True))
+                    for schema in compact_tool_schemas([reg.schema for reg in entries])
+                }
+            except Exception as exc:
+                logger.debug(f"工具定义估算不可用：{exc}")
+                token_cost = None
         groups = []
         for plugin in sorted(pm.list_plugins(), key=lambda p: (not p.is_system, p.name)):
             if not plugin.components.get(tab):
@@ -173,7 +190,13 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             enabled = pm.is_component_enabled(name, tab)
             disabled = set(pm.disabled_items(name, tab))
             if tab == "tools":
-                items = self.catalog.items(plugin, live["plugin:" + name], available and enabled, disabled)
+                registered = live["plugin:" + name]
+                items = self.catalog.items(plugin, registered, available and enabled, disabled)
+                if token_cost is not None:
+                    names = {reg.name for reg in registered}
+                    for tool in items:
+                        key = tool["id"]
+                        tool["tokens"] = token_cost.get(key, 0) if key in names else 0
             else:
                 items = []
                 from app.plugins.component_items import list_component_items
@@ -199,14 +222,20 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                     "items": items,
                 }
             )
-        return {"groups": groups}
+        result = {"groups": groups}
+        if tab == "tools" and token_cost is not None:
+            result["tokens"] = sum(
+                item["tokens"] for group in groups if group["available"] and group["checked"]
+                for item in group["items"] if item["checked"]
+            )
+        return result
 
     def _data(self, tab, overview=False):
         if tab in ("tools", "agents"):
             return self._components(tab, overview)
         if tab == "skills":
             rows = self._skills_schema()["sections"][0]["rows"]
-            return {"groups": rows[-1].get("groups", []), "summary": rows[0].get("text", "")}
+            return {"groups": rows[-1].get("groups", []), "summary": rows[0]["text"] if rows[0]["type"] == "badge" else "0/0 · ~0 tokens"}
         if tab == "mcp":
             if overview:
                 pm = self._plugin_manager()
@@ -256,6 +285,7 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             result = self._data(tab)
             if tab == "mcp":
                 self.mcpListCard._sync_status_timer()
+                self.mcpListCard._update_mcp_token_count()
             return result
         overview = {}
         for name in TABS:
@@ -284,7 +314,8 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                                 "active": active,
                             }
                         )
-                overview[name] = {"items": records, "unknown": unknown}
+                overview[name] = {"items": records, "unknown": unknown, "tokens": data.get("tokens"),
+                                  "summary": data.get("summary", "")}
             except Exception:
                 logger.exception(f"读取能力目录失败：{name}")
                 overview[name] = {"error": "读取失败"}

@@ -163,10 +163,12 @@ def _render_tool_block(block: Dict[str, Any], ctx: RenderCtx) -> str:
     """
     from app.core.conversation.message_content import content_to_markdown
 
-    if image := block.get("_inline_image"):
+    view = block.get("_result_view")
+    if view is not None:
         from app.widgets.render_helpers import _render_inline_tool
 
-        return _render_inline_tool(block["name"], block["arguments"], True, block.get("tool_call_id"), image)
+        return _render_inline_tool(block["name"], block["arguments"], block["success"],
+                                  block.get("tool_call_id"), view)
     proto = content_to_markdown([block])
     if not proto.strip():
         return ""
@@ -209,7 +211,7 @@ def _tool_home(block: Dict[str, Any], ctx: RenderCtx) -> str:
     简洁模式下工具/思考块进「工具与思考」折叠区；编辑类等
     ``keep_in_content`` 工具始终留在正文（与 ``_keep_in_content_tools`` 同源）。
     """
-    if not ctx.compact or block.get("_inline_image"):
+    if not ctx.compact:
         return HOME_CONTENT
     from app.widgets.render_helpers import _keep_in_content_tools
 
@@ -238,8 +240,13 @@ def block_key(block: Dict[str, Any], ctx: RenderCtx, completed: bool) -> tuple[s
     if block.get("type") == "custom":
         return _block_key_uncached(block, ctx, completed)
 
-    if image := block.get("_inline_image"):
-        return KIND_TOOL, fingerprint("inline_image", block.get("tool_call_id"), str(image), ctx.compact)
+    if view := block.get("_result_view"):
+        sig = (id(view), ctx.compact, block.get("tool_call_id"), block.get("success"))
+        cached = block.get("_view_key")
+        if cached is None or cached[0] != sig or cached[1] is not view:
+            key = fingerprint("result_view", *sig[1:], block["name"], str(block.get("arguments")), str(view))
+            block["_view_key"] = (sig, view, key)
+        return KIND_TOOL, block["_view_key"][2]
     if block.get("type") == "tool_result" and not block.get("tool_call_id"):
         # 旧会话可能缺调用 ID。以实际显示的协议内容区分结果，也识别就地编辑的参数。
         from app.core.conversation.message_content import content_to_markdown
