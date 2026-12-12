@@ -9,14 +9,54 @@ registerPage('capabilities', function (row) {
     };
     const q = el('input','ca-query'); q.type='search'; q.setAttribute('aria-label','搜索能力');
     const title = el('strong','','能力管理');
-    top.append(title,q,button('刷新',()=>load(tab,true)));
+    const search=el('div','ca-search'), hint=el('span','ca-hint');
+    hint.setAttribute('aria-hidden','true');search.append(q,hint);
+    top.append(title,search,button('刷新',()=>load(tab,true)));
+    let narrow=innerWidth<=610, opened=false, share=45;
+    window.addEventListener('resize',()=>{
+        if(narrow===(innerWidth<=610))return;
+        narrow=!narrow;opened=false;root.classList.remove('reading');
+        if(data?.groups)draw();
+    });
+    function splitter(split){
+        const grip=el('div','ca-grip');grip.tabIndex=0;
+        grip.setAttribute('role','separator');
+        grip.setAttribute('aria-label','调整列表与详情高度');
+        grip.setAttribute('aria-orientation','horizontal');
+        grip.setAttribute('aria-valuemin','25');grip.setAttribute('aria-valuemax','75');
+        function adjust(v){
+            share=Math.max(25,Math.min(75,Math.round(v)));
+            split.style.setProperty('--share',share+'%');grip.setAttribute('aria-valuenow',share);
+        }
+        adjust(share);
+        grip.onkeydown=e=>{
+            const v={ArrowUp:share-5,ArrowDown:share+5,Home:25,End:75};
+            if(e.key in v){e.preventDefault();adjust(v[e.key])}
+        };
+        const kind=window.PointerEvent?'pointer':'mouse';
+        grip.addEventListener(kind+'down',e=>{
+            if(e.button!==0)return;
+            e.preventDefault();grip.focus();
+            const start=e.clientY,initial=share,height=split.clientHeight;
+            const move=ev=>adjust(initial+100*(ev.clientY-start)/height);
+            const end=()=>{
+                window.removeEventListener(kind+'move',move);
+                for(const evt of [kind+'up','pointercancel','blur'])window.removeEventListener(evt,end);
+                split.classList.remove('dragging');
+            };
+            split.classList.add('dragging');window.addEventListener(kind+'move',move);
+            for(const evt of [kind+'up','pointercancel','blur'])window.addEventListener(evt,end);
+        });
+        return grip;
+    }
     root.append(top,nav,main);
     function read(result){try{return JSON.parse(result)}catch(e){return {error:'读取失败，请刷新'}}}
     function load(name, keep=false, keyword='') {
         const id=++request; ++docRequest;
         if (!keep) {q.value=keyword; filter='全部'; selected=''; docPath=''; raw=false; main.scrollTop=0; root.classList.remove('reading');}
-        tab=name; const hint=tab==='overview'?'搜索全部能力  /':'搜索'+tabs[tab]+'  /';
-        if(q.parentElement?.classList.contains('hint-wrap'))q.parentElement.lastElementChild.textContent=hint;else q.placeholder=hint;
+        if(!keep)opened=false;
+        tab=name;hint.textContent=tab==='overview'?'搜索全部能力  /':'搜索'+tabs[tab]+'  /';
+        hint.hidden=!!q.value;
         nav.textContent='';
         for(const [key,label] of Object.entries(tabs)){
             const b=button(label,()=>load(key),'ca-tab'); b.setAttribute('aria-pressed',String(key===name)); nav.append(b);
@@ -112,7 +152,8 @@ registerPage('capabilities', function (row) {
         }
         if(tab==='skills'){const badge=el('span','ca-note',data.summary);badge.dataset.badge='skills_summary';controls.append(badge)}
         const split=el('div','ca-split'),list=el('div','ca-list'),detail=el('div','ca-detail');
-        split.append(list,detail);main.append(controls,split);
+        if(narrow)controls.append(el('span','ca-note','双击收放详情'));
+        split.append(list,splitter(split),detail);main.append(controls,split);
         let first,chosen;
         for(const g of data.groups||[]){
             const off=g.available===false||g.checked===false;
@@ -125,11 +166,20 @@ registerPage('capabilities', function (row) {
             if(!items.length)list.append(el('p','ca-note','暂无可展示的明细'));
             for(const it of items){
                 const line=el('div','ca-line ca-entry');
-                const b=button('',()=>{
+                function activate(){
+                    const close=narrow&&opened&&selected===it.key;
+                    const prev=list.querySelector('.selected');
+                    if(prev){prev.classList.remove('selected');prev.setAttribute('aria-expanded','false')}
+                    opened=!close;split.classList.toggle('opened',opened);
+                    if(close){++docRequest;detail.textContent='';root.classList.remove('reading');return}
                     if(selected!==it.key){docPath='';raw=false}
-                    selected=it.key; list.querySelectorAll('.selected').forEach(n=>n.classList.remove('selected'));
-                    b.classList.add('selected');show(it,g);
-                },'ca-name ca-grow');
+                    selected=it.key;b.classList.add('selected');b.setAttribute('aria-expanded','true');
+                    show(it,g);
+                    if(narrow)b.scrollIntoView({block:'nearest'});
+                }
+                const b=button('',e=>{if(!narrow||e.detail===0)activate()},'ca-name ca-grow');
+                b.setAttribute('aria-expanded','false');
+                b.ondblclick=()=>{if(narrow)activate()};
                 b.append(el('strong','',it.label));
                 if(it.id&&it.id!==it.label)b.append(el('div','ca-note',it.id));
                 b.title=it.detail||it.label;
@@ -150,11 +200,17 @@ registerPage('capabilities', function (row) {
             }
             if(!it.help&&!it.detail)detail.append(el('p','ca-note','暂无说明'));
         }
-        if(chosen||first)(chosen||first).click();else{root.classList.remove('reading');detail.textContent='没有匹配的条目'}
+        if(!first){
+            opened=false;root.classList.remove('reading');
+            if(!list.childElementCount)list.append(el('p','ca-note','没有匹配的条目'));
+            detail.textContent='没有匹配的条目';
+        }else if(!narrow)(chosen||first).click();
+        else if(opened&&chosen){opened=false;chosen.click()}
+        else{opened=false;root.classList.remove('reading')}
     }
     function draw(){
         const pos=main.scrollTop, old=main.querySelector('.ca-list')?.scrollTop||0;
-        ++docRequest;main.textContent='';if(!data)return;
+        ++docRequest;main.textContent='';main.classList.toggle('panes',!!data?.groups);if(!data)return;
         if(data.error){main.textContent=data.error;return}
         const keyword=q.value.trim().toLowerCase();
         if(tab==='overview')overview(keyword);
@@ -168,10 +224,10 @@ registerPage('capabilities', function (row) {
         }else listing(keyword);
         main.scrollTop=pos;const list=main.querySelector('.ca-list');if(list)list.scrollTop=old;
     }
-    q.oninput=()=>{root.classList.remove('reading');draw()};
+    q.oninput=()=>{hint.hidden=!!q.value;opened=false;root.classList.remove('reading');draw()};
     document.addEventListener('keydown',e=>{
         if(e.key==='/'&&!e.target.matches('input,textarea')){e.preventDefault();q.focus()}
-        if(e.key==='Escape'){if(root.classList.contains('reading')){root.querySelector('.ca-doctools button:last-child').click()}else if(q.value){q.value='';draw()}}
+        if(e.key==='Escape'){if(root.classList.contains('reading')){root.querySelector('.ca-doctools button:last-child').click()}else if(narrow&&opened){main.querySelector('.ca-name.selected')?.click()}else if(q.value){q.value='';q.oninput()}}
     });
     load(tab);return root;
 });
