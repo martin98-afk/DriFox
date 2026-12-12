@@ -1944,7 +1944,7 @@ class _PluginRow(QFrame):
     @staticmethod
     def _find_local_plugin_path(name: str) -> Optional[Path]:
         """在本地插件目录查找指定名称的插件"""
-        dev = Path(__file__).resolve().parent.parent.parent.parent / "plugins" / name
+        dev = _DEV_PLUGINS_DIR / name
         if dev.is_dir():
             return dev
         drifox = _drifox_dir()
@@ -2058,6 +2058,10 @@ _EXPLORE_CATEGORY_LABELS = {
 _EXPLORE_CATEGORY_ORDER = ["agent", "lsp", "language", "mcp", "stats", "theme", "tool", "ui", "workflow"]
 _EXPLORE_GROUP_SIZE = 6
 _CARD_GAP = 16
+
+# 仓库根/plugins 目录的绝对路径：Path.resolve 在 Windows 上走 realpath
+# （首次实测 50ms），每次构造行都算一遍且结果恒定，提前算一次。
+_DEV_PLUGINS_DIR = Path(__file__).resolve().parent.parent.parent.parent / "plugins"
 
 
 def _catalog_columns(available_width: int) -> int:

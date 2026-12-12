@@ -92,6 +92,16 @@ def _warm_plugin_ui_do() -> None:
                     _c.ensurePolished()
             except Exception:  # noqa: BLE001
                 pass
+        # 首次绘制（字体栅格化/QSS 绘制路径）也要预热：ensurePolished 只做样式，
+        # 不跑 paintEvent。离屏 render 一次即可，不显示不闪烁。
+        try:
+            from PyQt5.QtGui import QPixmap as _QPix
+
+            for _w in (warm_card, warm_section, *warm_rows):
+                _w.resize(420, 180)
+                _w.render(_QPix(_w.size()))
+        except Exception:  # noqa: BLE001
+            pass
         warm_card.deleteLater()
         for _r in warm_rows:
             _r.deleteLater()
