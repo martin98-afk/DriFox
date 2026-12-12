@@ -276,6 +276,15 @@ class PluginHubCard(QWidget):
             f" border-color: {Colors.BORDER}; }}"
         )
         self._cell_qss = cell_qss
+        # QScrollArea 的两根滚动条在宿主 polish 前不参与样式计算：构造期设好
+        # 的 QSS 到首次显示时不会自动补到滚动条上，表现为系统原生 14px 宽条
+        # + 上下箭头按钮（QSS 里的 6px 宽度与 add-line 高度 0 都没生效）。
+        # 这里每次铺样式后显式重抛光，保证任何调用时机都落到最终形态。
+        for _bar in (self._scroll.verticalScrollBar(), self._scroll.horizontalScrollBar()):
+            if _bar is not None:
+                _bar.style().unpolish(_bar)
+                _bar.style().polish(_bar)
+                _bar.updateGeometry()
 
     def _clear_items(self):
         while self._grid.count():

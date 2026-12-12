@@ -486,14 +486,18 @@ class TitleBarModule(UIModule):
         host._session_bar = SessionBar(host)
         session_bar_layout = QHBoxLayout(host._session_bar.title_row)
         session_bar_layout.setContentsMargins(0, 0, 0, 0)
+        # 显式收紧三块（项目 / 分支 / 标题）之间的间距：默认 style spacing（6~9px）
+        # 叠上 chip 自身 padding 后视觉留白过大（2026-12-12 截图反馈）。
+        session_bar_layout.setSpacing(2)
 
         # ===== 项目+分支组合控件（一体感布局） =====
-        # 极简风格：项目文件夹 icon 与分支文字之间靠 8px 留白分组，不再画三角连接符。
+        # 项目 chip 与分支 chip 直接相邻（2px），分组感由各自的图标 + hover 底提供，
+        # 不再画三角连接符。
         host._project_branch_container = QFrame(host)
         host._project_branch_container.setObjectName("projectBranchContainer")
         pb_layout = QHBoxLayout(host._project_branch_container)
-        pb_layout.setContentsMargins(4, 0, 8, 0)  # 左侧贴近标题编辑区，间距由 spacing 提供
-        pb_layout.setSpacing(8)  # avatar ↔ 分支的连接：纯留白
+        pb_layout.setContentsMargins(0, 0, 2, 0)  # 外缘留白交给 session_bar_layout.spacing
+        pb_layout.setSpacing(2)  # avatar ↔ 分支的连接：纯留白（chip 内 padding 已自带视觉分组）
 
         # 项目胶囊（文件夹 icon + 项目名）：与空会话托盘 ProjectTray.handle
         # 完全同款（QPushButton#projectTrayHandle：15px folder + 12px 文字 +

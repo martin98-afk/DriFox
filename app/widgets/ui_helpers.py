@@ -2449,23 +2449,21 @@ class TitleEditWidget(QWidget):
         return super().eventFilter(obj, event)
 
     def paintEvent(self, event):
-        """显示态：在「标题文字 + 下拉箭头」外画圆角胶囊底（Codex 式下拉按钮）。
+        """显示态：只在悬停时给「标题文字 + 下拉箭头」画圆角底。
 
-        只画到箭头右缘，行尾空白（拖动窗口区）不跟着变色，避免整行都像按钮。
-        常态用主题 capsule 底，悬停再叠一层 hover 底。
+        常态不再铺 capsule 底（2026-12-12 截图反馈：标题行上一块浅色椭圆不好看，
+        且与左侧透明底的项目/分支不齐）。悬停底保留，点击区的可发现性不丢。
+        只画到箭头右缘，行尾空白（拖动窗口区）不跟着变色。
         """
-        if self._label.isVisible():
+        if self._hover and self._label.isVisible():
             rect = self._label.geometry().united(self._menu_btn.geometry())
             rect.adjust(-2, 2, 2, -2)
             painter = QPainter(self)
             painter.setRenderHint(QPainter.Antialiasing, True)
             painter.setPen(Qt.NoPen)
             radius = rect.height() / 2
-            painter.setBrush(_parse_color_shared(Colors.CAPSULE_BG, fallback="#f2f2f2"))
+            painter.setBrush(_parse_color_shared(Colors.HOVER_BG, fallback="#00000010"))
             painter.drawRoundedRect(rect, radius, radius)
-            if self._hover:
-                painter.setBrush(_parse_color_shared(Colors.HOVER_BG, fallback="#00000010"))
-                painter.drawRoundedRect(rect, radius, radius)
             painter.end()
         super().paintEvent(event)
 
