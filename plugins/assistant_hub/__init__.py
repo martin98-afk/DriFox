@@ -31,8 +31,9 @@ persona / pinned）"数据模型，并把 WorkBuddy 的双层记忆体系（全�
 
 3. **UI 入口**
    full 容器浮动卡 ``assistant_hub``（上方助手弧形卡片堆叠，下方单列分区：
-   基本信息 / 人格切换 / 记忆（全局+项目+日志））通过 ``metadata.primary_entry``
-   声明式派生标题栏常驻 tab「助手」（无 ×，点开唤出卡片，已可见忽略）。
+   基本信息 / 人格切换 / 记忆（全局+项目+日志））以 ``metadata.sidebar_group
+   = "custom"`` 收进左侧栏「插件扩展」区，不派生标题栏常驻 tab；点开卡片时
+   由 full 卡显隐事件挂可关闭的临时 tab。
 
 4. **运行时**
    主助手即不 @ 时的默认身份（``AssistantManager.active_id()`` 恒等于

@@ -168,12 +168,15 @@ class SessionBar(QWidget):
         self._message_top_margin = message_layout.contentsMargins().top()
         host = area.parentWidget()
         layout = host.layout() if host is not None else None
-        if layout is not None and layout.indexOf(area) >= 0:
-            if layout.indexOf(self) != layout.indexOf(area) - 1:
-                layout.removeWidget(self)
-                # removeWidget 之后 area 的索引会前移，必须重新取一次。
-                layout.insertWidget(max(0, layout.indexOf(area)), self)
         top_cards = getattr(host, "_top_card_container", None)
+        if layout is not None and layout.indexOf(area) >= 0:
+            # 标题行钉在对话页最顶：TOP 卡片容器（分享对话等系统卡）排在它下方，
+            # 卡片展开时出现在标题行下面，而不是把标题行顶上去。
+            anchor = top_cards if isinstance(top_cards, QWidget) and layout.indexOf(top_cards) >= 0 else area
+            if layout.indexOf(self) != layout.indexOf(anchor) - 1:
+                layout.removeWidget(self)
+                # removeWidget 之后锚点索引可能前移，必须重新取一次。
+                layout.insertWidget(max(0, layout.indexOf(anchor)), self)
         if isinstance(top_cards, QWidget) and top_cards is not self._top_cards:
             if self._top_cards is not None:
                 self._top_cards.removeEventFilter(self)
@@ -219,7 +222,6 @@ class SessionBar(QWidget):
         layout = self.title_row.layout()
         if layout is None:
             return
-        top_cards = self._top_cards
         pad_right = 0
         owner = self.window()
         title_bar = getattr(owner, "titleBar", None)
@@ -227,7 +229,8 @@ class SessionBar(QWidget):
         if mac_main_header:
             workbench_visible = bool(getattr(owner, "is_workbench_visible", lambda: False)())
             pad_right = 0 if workbench_visible else 42
-        elif top_cards is None or not top_cards.isVisible() or top_cards.height() == 0:
+        else:
+            # 标题行恒在 TOP 卡片容器之上，始终与右上窗口按钮同带，恒需右侧让位。
             pad_right = self._window_controls_pad()
         pad_left = 0
         safe_right = self._mac_sidebar_button_right()

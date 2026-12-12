@@ -85,7 +85,11 @@ def test_session_bar_mounts_above_viewport_and_forwards_wheel(qapp):
 
     assert isinstance(header, SessionBar)
     assert header.parentWidget() is host
-    assert root_layout.indexOf(header) == root_layout.indexOf(area) - 1
+    # 标题行钉在最顶，卡片容器与滚动区都在它下方
+    assert root_layout.indexOf(header) == 0
+    assert root_layout.indexOf(host._top_card_container) == root_layout.indexOf(header) + 1
+    assert root_layout.indexOf(area) == root_layout.indexOf(host._top_card_container) + 1
+    assert header.geometry().bottom() <= host._top_card_container.geometry().top()
     assert header.geometry().bottom() < area.geometry().top()
     assert not header.geometry().intersects(area.viewport().geometry().translated(area.pos()))
     # 顶部 2px 视口留白已并入 chat_layout（6+2），首条消息位置不变。
@@ -94,7 +98,9 @@ def test_session_bar_mounts_above_viewport_and_forwards_wheel(qapp):
     assert header.message_overlap == 0
 
     def assert_stack_order():
-        assert root_layout.indexOf(header) == root_layout.indexOf(area) - 1
+        assert root_layout.indexOf(header) == 0
+        assert root_layout.indexOf(host._top_card_container) == 1
+        assert root_layout.indexOf(area) == 2
         assert header.geometry().bottom() < area.geometry().top()
 
     frame.resize(800, 560)
@@ -104,7 +110,9 @@ def test_session_bar_mounts_above_viewport_and_forwards_wheel(qapp):
     host._top_card_container.setFixedHeight(56)
     qapp.processEvents()
     assert_stack_order()
-    assert header.geometry().top() > host._top_card_container.geometry().top()
+    # 卡片展开后出现在标题行下方，不把标题行顶上去
+    assert header.geometry().top() < host._top_card_container.geometry().top()
+    assert host._top_card_container.geometry().bottom() <= area.geometry().top()
     host._top_card_container.setFixedHeight(0)
     qapp.processEvents()
     assert_stack_order()
