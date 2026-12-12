@@ -246,6 +246,20 @@ bundle_data = [
 ]
 
 
+# 只打包公开客户端标识，应用密钥和用户凭据不得进入安装包。
+if _oauth_app_id := os.environ.get("DRIFOX_ONEDRIVE_CLIENT_ID", "").strip():
+    import tempfile
+    import uuid
+
+    _app_uuid = uuid.UUID(_oauth_app_id)
+    if not _app_uuid.int:
+        raise ValueError("Microsoft 登录应用标识无效")
+    _oauth_build_dir = tempfile.TemporaryDirectory(prefix="drifox-oauth-")
+    _oauth_id_file = Path(_oauth_build_dir.name) / "onedrive_client_id.txt"
+    _oauth_id_file.write_bytes(str(_app_uuid).encode("ascii"))
+    bundle_data.append((str(_oauth_id_file), "app/core/sync"))
+
+
 def _build_servo_host(root: Path, build_env: dict):
     """编译 Servo 宿主，返回 (可执行文件路径, Windows 媒体运行时条目)。"""
     # Cargo 的产物消息包含实际可执行文件路径，兼容 CARGO_TARGET_DIR。

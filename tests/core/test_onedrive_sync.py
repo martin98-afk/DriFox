@@ -71,6 +71,61 @@ def test_unknown_remote_is_not_empty():
             drive(client).put("a", b"private", None)
 
 
+def test_callback_uses_localhost_desktop_redirect(monkeypatch):
+    import base64
+    import hashlib
+    from concurrent.futures import ThreadPoolExecutor
+    from urllib.parse import parse_qs, urlsplit
+
+    cancel = threading.Event()
+    captured = {}
+
+    def exchange(client, client_id, **params):
+        captured.update(params)
+        return {"access_token": "access"}
+
+    def redirect_browser(redirect, state):
+        try:
+            with httpx.Client(trust_env=False, timeout=3) as browser:
+                assert browser.get(redirect, params={"code": "wrong", "state": "bad"}).status_code == 400
+                assert browser.get(redirect, params={"code": "valid", "state": state}).status_code == 200
+        except Exception:
+            cancel.set()
+            raise
+
+    def open_browser(url):
+        q = parse_qs(urlsplit(url).query)
+        redirect = q["redirect_uri"][0]
+        assert urlsplit(redirect).hostname == "localhost"
+        assert q["code_challenge_method"] == ["S256"]
+        captured["redirect"] = redirect
+        captured["challenge"] = q["code_challenge"][0]
+        captured["response"] = pool.submit(redirect_browser, redirect, q["state"][0])
+        return True
+
+    monkeypatch.setattr(od.webbrowser, "open", open_browser)
+    monkeypatch.setattr(od, "_request_token", exchange)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        assert od._authorize(Mock(), "app-id", cancel)["access_token"] == "access"
+        captured["response"].result(timeout=5)
+    assert captured["code"] == "valid"
+    assert captured["redirect_uri"] == captured["redirect"]
+    digest = hashlib.sha256(captured["code_verifier"].encode()).digest()
+    assert base64.urlsafe_b64encode(digest).rstrip(b"=").decode() == captured["challenge"]
+
+
+def test_frozen_reads_publisher_resource_only(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(od, "sys", SimpleNamespace(frozen=True))
+    monkeypatch.setattr(od, "__file__", str(tmp_path / "onedrive.py"))
+    monkeypatch.setenv("DRIFOX_ONEDRIVE_CLIENT_ID", "00000000-0000-4000-8000-000000000001")
+    assert not od.default_client_id()
+    app_id = "00000000-0000-4000-8000-000000000002"
+    (tmp_path / "onedrive_client_id.txt").write_bytes(app_id.encode())
+    assert od.default_client_id() == app_id
+
+
 def test_cancel_does_not_exchange_code(monkeypatch):
     cancel = threading.Event()
     cancel.set()

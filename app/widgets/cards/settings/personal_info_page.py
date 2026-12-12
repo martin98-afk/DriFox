@@ -1,6 +1,7 @@
 """个人信息与账户云同步的统一设置入口。"""
 import threading
 
+from PyQt5 import sip
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QVBoxLayout, QWidget
 from qfluentwidgets import LineEdit, PrimaryPushButton, PushButton
@@ -10,7 +11,7 @@ from app.utils.design_tokens import Colors, font_size_css
 
 
 class PersonalInfoPage(QWidget):
-    _connection_done = pyqtSignal(object, str)
+    _connection_done = pyqtSignal(object, str, bool)
     _sync_requested = pyqtSignal()
 
     def __init__(self, parent=None):
@@ -22,6 +23,7 @@ class PersonalInfoPage(QWidget):
         self.service = ConfigSyncService.get_instance()
         self._default_id = default_client_id()
         self._cancel = None
+        self._preparing = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
@@ -46,15 +48,8 @@ class PersonalInfoPage(QWidget):
         self.status = self._label("", "badge")
         heading.addWidget(self.status)
         sync.addLayout(heading)
-        sync.addWidget(self._label("Microsoft OneDrive", "heading"))
+        sync.addWidget(self._label("OneDrive 个人账户（Microsoft 个人账号）", "heading"))
         sync.addWidget(self._label("仅访问 DriFox 专属文件夹。同步数据在本机加密；不连接也能正常使用。", "hint"))
-        self.client_id = LineEdit(self)
-        self.client_id.setPlaceholderText("Microsoft 应用的客户端 ID")
-        self.client_id.setAccessibleName("Microsoft 应用的客户端 ID")
-        self.client_id.setMaxLength(36)
-        self.client_id.setVisible(not self._default_id)
-        self.client_id.textChanged.connect(self._refresh)
-        sync.addWidget(self.client_id)
         self.message = self._label("", "hint")
         sync.addWidget(self.message)
         buttons = QHBoxLayout()
@@ -96,98 +91,98 @@ class PersonalInfoPage(QWidget):
     def _refresh(self, _value=None):
         connected = bool(self.cfg.personal_cloud_connected.value)
         state = self.service._state
-        name = {"idle": "已连接", "syncing": "同步中", "error": "同步失败", "disabled": "等待同步"}
-        status = "授权中" if self._cancel else name.get(state, "已连接") if connected else "未连接"
-        self.status.setText(status)
-        if self._cancel is not None:
-            self.action.setText("取消授权")
-        elif connected:
-            self.action.setText("断开连接")
-        else:
-            client_id = self._default_id or self.client_id.text().strip()
-            try:
-                validate_client_id(client_id)
-                valid_id = True
-            except ValueError:
-                valid_id = False
-            self.action.setText("使用 Microsoft 登录" if valid_id else "填写客户端 ID")
-        self.client_id.setVisible(not self._default_id and not connected)
-        self.client_id.setEnabled(self._cancel is None)
         self.retry.setVisible(connected)
         self.retry.setEnabled(connected and state != "syncing")
-        if not connected and not self._cancel:
-            self.message.setText(
-                "会打开系统浏览器。" if self._default_id else
-                "请先在 Microsoft Entra 注册桌面应用并填写客户端 ID；不填也可以跳过同步。"
-            )
+        self.action.setEnabled(connected or bool(self._default_id))
+        if self._cancel is not None:
+            self.action.setText("取消连接" if self._preparing else "取消授权")
+            self.status.setText("检查中" if self._preparing else "授权中")
+        elif connected:
+            labels = {"idle": "已连接", "syncing": "同步中", "error": "同步失败", "disabled": "等待同步"}
+            self.status.setText(labels.get(state, "已连接"))
+            self.action.setText("断开连接")
+        elif self._default_id:
+            self.status.setText("未连接")
+            self.action.setText("使用 Microsoft 登录")
+            self.message.setText("将在系统浏览器中登录 Microsoft 个人账户。")
+        else:
+            self.status.setText("暂不可用")
+            self.action.setText("Microsoft 登录暂未开放")
+            self.message.setText("此版本尚未启用 Microsoft 登录。你可以继续使用本地功能。")
 
     def _show_result(self, _ok, text):
         if self.cfg.personal_cloud_connected.value:
             self.message.setText(text)
 
     def _on_action(self):
-        from app.core.sync.onedrive import connect_account, validate_client_id
-
         if self._cancel is not None:
             self._cancel.set()
-            self.message.setText("正在取消授权…")
+            self.action.setEnabled(False)
+            self.message.setText("正在取消…")
             return
-        if not self.cfg.personal_cloud_connected.value:
-            from app.core.sync.onedrive import validate_client_id
-
-            client_id = self._default_id or self.client_id.text().strip()
-            try:
-                validate_client_id(client_id)
-            except ValueError:
-                self.client_id.setFocus(Qt.OtherFocusReason)
-                self.message.setText("请先填写 Microsoft 应用客户端 ID，再开始 OAuth 登录。")
-                return
-        self._begin_login()
-
-    def _begin_login(self):
-        from app.core.sync.onedrive import connect_account, validate_client_id
-
         if self.cfg.personal_cloud_connected.value:
             self.service.disconnect_onedrive()
             return
-        try:
-            client_id = validate_client_id(self._default_id or self.client_id.text().strip())
-        except ValueError as exc:
-            self.client_id.setFocus(Qt.OtherFocusReason)
-            self.message.setText(str(exc))
+        if not self._default_id:
             return
-        password, ok = QInputDialog.getText(
-            self, "同步密码", "输入至少 12 个字符。其他设备连接时请使用同一密码。", QLineEdit.Password
-        )
-        if not ok:
-            return
-        if len(password) < 12:
-            self.message.setText("同步密码至少需要 12 个字符。")
-            return
-        cancel = self._cancel = threading.Event()
-        done = self._connection_done
-        self._refresh()
-        self.message.setText("请在浏览器中授权。授权后会检查网盘是否支持安全的多设备同步。")
+        from app.core.sync.onedrive import authorize_account
+        from app.utils.secret_store import SecretStore
 
-        def connect():
+        if not SecretStore().available:
+            self.message.setText("系统凭据库不可用，请先启用系统钥匙串或凭据服务。")
+            return
+        self._cancel = threading.Event()
+        self._run_step(authorize_account, self._default_id)
+
+    def _run_step(self, operation, *args, preparing=False):
+        from app.core.sync.onedrive import OneDriveError
+
+        cancel = self._cancel
+        self._preparing = preparing
+        self._refresh()
+        self.message.setText("正在检查 OneDrive 同步目录…" if preparing else "请在浏览器中完成 Microsoft 授权。")
+
+        def worker():
+            account, error = None, ""
             try:
-                account = connect_account(client_id, password, cancel)
-                done.emit(account, "")
-            except Exception as exc:
-                from app.core.sync.onedrive import OneDriveError
+                account = operation(*args, cancel)
+            except OneDriveError as exc:
+                error = str(exc)
+            except Exception:
+                error = "无法连接 OneDrive，请检查网络后重试。"
+            if not sip.isdeleted(self):
+                self._connection_done.emit(account, error, preparing)
 
-                done.emit(None, str(exc) if isinstance(exc, OneDriveError) else "无法连接 OneDrive，请检查网络后重试。")
+        threading.Thread(target=worker, name="OneDriveConnect", daemon=True).start()
 
-        threading.Thread(target=connect, name="OneDriveConnect", daemon=True).start()
+    def _finish_connect(self, account, error, preparing):
+        from app.core.sync.onedrive import prepare_sync
 
-    def _finish_connect(self, account, error):
-        cancelled = self._cancel is not None and self._cancel.is_set()
+        cancelled = self._cancel is None or self._cancel.is_set()
+        if not cancelled and account is not None and not preparing:
+            password, ok = QInputDialog.getText(
+                self, "同步密码", "设置或输入同步密码（至少 12 个字符）。跨设备使用同一密码，请勿输入 Microsoft 账户密码。",
+                QLineEdit.Password,
+            )
+            if not ok:
+                cancelled = True
+            elif len(password) < 12:
+                error = "同步密码至少需要 12 个字符。未启用云同步。"
+            else:
+                self._run_step(prepare_sync, account, password, preparing=True)
+                return
         self._cancel = None
-        if account is not None and not cancelled and not self.service.connect_onedrive(account):
-            error = "无法保存系统凭据，未启用云同步。"
+        self._preparing = False
+        if preparing and account is not None and not cancelled and not error:
+            if not self.service.connect_onedrive(account):
+                error = "无法保存系统凭据或其他窗口正在同步，未启用云同步。"
         self._refresh()
-        if error or cancelled:
-            self.message.setText("已取消授权。" if cancelled else error)
+        if cancelled:
+            self.message.setText("已取消授权。")
+        elif error:
+            self.message.setText(error)
+        elif self.cfg.personal_cloud_connected.value:
+            self.message.setText("已连接 OneDrive，正在准备首次同步。")
 
     def refresh_style(self):
         self.setStyleSheet(f"""

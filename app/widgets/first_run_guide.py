@@ -163,11 +163,16 @@ class FirstRunGuide(ScrollArea):
         if mode == MODE_KEYRING and not SecretStore().available:
             hint = "本机钥匙串不可用，密钥将以明文保存。可改用密码加密。"
         self.key_status.setText(hint)
+        from app.core.sync.onedrive import default_client_id
+
         connected = self.cfg.personal_cloud_connected.value
-        self.account_status.setText(
-            "已连接 OneDrive，可在个人信息中管理同步。" if connected else "可选 · 连接 OneDrive，在设备间加密同步配置。"
-        )
-        action = "管理同步" if connected else "配置同步"
+        if connected:
+            hint, action = "已连接 OneDrive，可在个人信息中管理同步。", "管理同步"
+        elif default_client_id():
+            hint, action = "可选 · 使用 Microsoft 个人账户登录 OneDrive，加密同步配置。", "配置同步"
+        else:
+            hint, action = "此版本尚未启用 OneDrive 登录，可直接跳过。", "个人信息"
+        self.account_status.setText(hint)
         self.account_button.setText(action)
         self.account_button.setAccessibleName(f"账户云同步，{action}")
 

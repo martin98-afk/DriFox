@@ -4,6 +4,8 @@ import base64
 import hashlib
 import hmac
 import os
+import sys
+from pathlib import Path
 import secrets
 import threading
 import re
@@ -32,14 +34,25 @@ class OneDriveAuthError(OneDriveError):
 
 
 def default_client_id():
-    return os.environ.get("DRIFOX_ONEDRIVE_CLIENT_ID", "").strip()
+    """发行版只信任随包提供的公开应用标识；源码开发时读取环境变量。"""
+    try:
+        if getattr(sys, "frozen", False):
+            value = Path(__file__).with_name("onedrive_client_id.txt").read_text(encoding="ascii")
+        else:
+            value = os.environ.get("DRIFOX_ONEDRIVE_CLIENT_ID", "")
+        return validate_client_id(value)
+    except (OSError, ValueError):
+        return ""
 
 
 def validate_client_id(value):
     try:
-        return str(uuid.UUID(value.strip()))
+        identifier = uuid.UUID(value.strip())
+        if not identifier.int:
+            raise ValueError
+        return str(identifier)
     except (ValueError, AttributeError):
-        raise ValueError("请填写有效的 Microsoft 应用客户端 ID。") from None
+        raise ValueError("Microsoft 登录应用配置无效。") from None
 
 
 @dataclass
@@ -65,6 +78,8 @@ def _request_token(client, client_id, **params):
 
 
 def _authorize(client, client_id, cancel):
+    if cancel.is_set():
+        raise OneDriveError("已取消授权。")
     state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(64)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
     result = {}
@@ -80,9 +95,9 @@ def _authorize(client, client_id, cancel):
         def do_GET(self):
             url = urlsplit(self.path)
             query = parse_qs(url.query)
-            valid = url.path == "/callback" and hmac.compare_digest(
+            valid = url.path == "/" and hmac.compare_digest(
                 query.get("state", [""])[0].encode(), state.encode()
-            ) and self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
+            ) and self.headers.get("Host") == f"localhost:{self.server.server_port}"
             if valid:
                 result["code"] = query.get("code", [""])[0]
             self.send_response(200 if valid else 400)
@@ -91,9 +106,13 @@ def _authorize(client, client_id, cancel):
             self.end_headers()
             self.wfile.write(("可以关闭此页，返回 DriFox。" if valid else "无效的授权回调。").encode())
 
-    with HTTPServer(("127.0.0.1", 0), Callback) as server:
+    try:
+        server = HTTPServer(("127.0.0.1", 0), Callback)
+    except OSError as exc:
+        raise OneDriveError("无法启动本机 OAuth 回调服务器；请检查本机回环端口或防火墙设置。") from exc
+    with server:
         server.timeout = 0.25
-        redirect = f"http://127.0.0.1:{server.server_port}/callback"
+        redirect = f"http://localhost:{server.server_port}"
         url = f"{LOGIN}/authorize?" + urlencode({
             "client_id": client_id, "response_type": "code", "redirect_uri": redirect, "scope": SCOPE,
             "state": state, "code_challenge": challenge, "code_challenge_method": "S256", "prompt": "select_account",
@@ -296,7 +315,7 @@ class OneDrive:
         return True, current["eTag"]
 
 
-def connect_account(client_id, password, cancel):
+def authorize_account(client_id, cancel):
     with httpx.Client(timeout=20) as client:
         token = _authorize(client, client_id, cancel)
         if cancel.is_set():
@@ -304,7 +323,15 @@ def connect_account(client_id, password, cancel):
         refresh = token.get("refresh_token")
         if not refresh:
             raise OneDriveError("Microsoft 未授予离线访问，未启用同步。")
-        account = Account(client_id, "", password, refresh, token["access_token"], time.time() + int(token.get("expires_in", 3600)))
+        return Account(client_id, "", "", refresh, token["access_token"], time.time() + int(token.get("expires_in", 3600)))
+
+
+def prepare_sync(account, password, cancel):
+    """仅在用户确认同步密码之后访问应用目录。"""
+    if cancel.is_set():
+        raise OneDriveError("已取消授权。")
+    account.password = password
+    with httpx.Client(timeout=20) as client:
         backend = OneDrive(client, account)
         account.root = backend._call("GET", "/me/drive/special/approot").json()["id"]
         backend.probe()

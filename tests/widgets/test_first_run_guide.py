@@ -48,7 +48,8 @@ def test_model_actions_and_skip(guide):
     assert len(done) == 2
 
 
-def test_preferences_follow_changes(guide):
+def test_preferences_follow_changes(guide, monkeypatch):
+    monkeypatch.setenv("DRIFOX_ONEDRIVE_CLIENT_ID", "00000000-0000-4000-8000-000000000001")
     assert "明文" in guide.key_status.text()
     guide.cfg.secret_mode.change("password")
     assert "密码加密" in guide.key_status.text()

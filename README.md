@@ -82,7 +82,7 @@ DriFox 是一个桌面 AI 智能体工作台。它把「一支 AI 团队」装�
 
 **多平台网关** — 企业微信 / 钉钉 / Telegram / Discord / 飞书 / Slack / WhatsApp 平台框架，QQ 与微信机器人适配器见社区插件仓 [`drifox-plugins2`](https://github.com/martin98-afk/drifox-plugins2)，让 AI 团队在你常用的 IM 上随时响应。
 
-**账户云同步**：在系统配置 → 个人信息中选择 Microsoft 登录。服务使用 OneDrive 个人版专属应用目录；同步前在本机加密。未配置应用 ID 时可跳过。
+**账户云同步**：在系统配置 → 个人信息中选择 Microsoft 登录。服务使用 OneDrive 个人版专属应用目录；同步前在本机加密。未开放登录的版本仍可使用本地功能。
 
 ## 与 Claude Code / DeepSeek Harness 的核心差异
 
@@ -294,7 +294,9 @@ python main.py
 引导页的「账户与安全」可以按需配置：
 
 - **API Key 保存方式**可选系统钥匙串、密码加密或明文。使用密码加密后，可在另一台设备上用同一密码解锁同步的密钥。
-- **账户云同步** 可选。发行方需注册支持个人 Microsoft 账户的桌面公用客户端，配置本机回调和 Files.ReadWrite.AppFolder 权限；设置 DRIFOX_ONEDRIVE_CLIENT_ID 或在页面填写应用 ID。请妥善保存同步密码。
+- **账户云同步** 可选。点「使用 Microsoft 登录」后在系统浏览器授权。返回应用后设置或输入独立的同步密码，换设备时使用同一密码。请妥善保存，切勿输入 Microsoft 账户密码。
+
+  发行维护者：在 Microsoft Entra 注册支持个人账户的桌面公用客户端，选择「移动和桌面应用程序」，注册 `http://localhost`，授予 Microsoft Graph 委托权限 `Files.ReadWrite.AppFolder`。构建前设置 `DRIFOX_ONEDRIVE_CLIENT_ID` 为该应用的公开标识，`build.py` 会将它随发行包提供；源码运行时读取同一环境变量。无需客户端密钥，终端用户无需注册应用。
 - **安全中心**分为「执行限制」「审批规则」「备份与恢复」。审批规则内可以启用执行前检查，并选择人工或 AI 审批。
 - **macOS 系统沙箱**使用系统自带的 Seatbelt。在「执行限制」中可选只读、工作区可写，或工作区可写并禁网。命令沙箱开启期间，删除交由受限进程处理。
 - **Windows 执行限制**可将内置文件工具设为只读、仅工作区可写或当前用户权限（默认），即时应用于新建、编辑和批量编辑。终端命令按当前账户权限运行，可在「审批规则」中启用执行前检查。「执行限制」还可设置受管进程的内存、进程数和 CPU 时间上限。
