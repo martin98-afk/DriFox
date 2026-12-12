@@ -1952,13 +1952,54 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             panel.setMaximumWidth(_WB_FULL_MAX_WIDTH)
             self._apply_wb_fullscreen_geometry()
         else:
-            frame.setMaximumWidth(PANEL_WIDTH_MAX + 14)
-            panel.setMaximumWidth(PANEL_WIDTH_MAX)
-            target = self._workbench_target_width()
-            prev = int(getattr(self, "_wb_width_before_full", 0) or 0)
-            if prev > 0:
-                target = max(target, min(prev, frame.maximumWidth()))
-            self._set_wb_width_now(target)
+            # 对话区即将从 0 拉回常规宽度：先抑制卡片 resize 预览。否则
+            # setMaximumWidth / setSizes 引发的 resizeEvent 会把正文换成
+            # 占位框，观感就是「退出后对话区还是空的」，要等下一次窗口
+            # resize 才恢复。恢复动作与动画路径保持一致（见 finally）。
+            self._set_windows_resize_preview_suppressed(True)
+            try:
+                frame.setMaximumWidth(PANEL_WIDTH_MAX + 14)
+                panel.setMaximumWidth(PANEL_WIDTH_MAX)
+                target = self._workbench_target_width()
+                prev = int(getattr(self, "_wb_width_before_full", 0) or 0)
+                if prev > 0:
+                    target = max(target, min(prev, frame.maximumWidth()))
+                self._restore_splitter_after_fullscreen(target)
+            finally:
+                self._finish_wb_fullscreen_restore()
+
+    def _finish_wb_fullscreen_restore(self) -> None:
+        """退出撑满的收尾：挡住异步布局，恢复卡片预览（幂等）"""
+        cur = self.get_current_window()
+        if cur is not None and hasattr(cur, "_guard_workbench_relayout"):
+            cur._guard_workbench_relayout()
+        self._set_windows_resize_preview_suppressed(False)
+        if cur is not None and hasattr(cur, "_set_cards_resize_preview_mode"):
+            cur._set_cards_resize_preview_mode(False)
+
+    def _restore_splitter_after_fullscreen(self, wb_width: int) -> None:
+        """退出撑满：无条件重建三窗格尺寸，保证对话区宽度回来
+
+        不能复用 _set_wb_width_now：撑满期间窗格可能已被切页签等路径改成
+        目标宽度，它的「当前宽度等于目标」早退会保留对话区为 0 的旧布局，
+        要等下一次窗口 resize 才恢复。
+        """
+        frame = getattr(self, "_workbench_frame", None)
+        try:
+            sizes = self._splitter.sizes()
+        except Exception:
+            return
+        if len(sizes) < 3 or sum(sizes) <= 0:
+            return
+        avail = sum(sizes) - sizes[0]
+        wb = max(0, int(wb_width))
+        if frame is not None:
+            wb = min(wb, frame.maximumWidth())
+        if avail > _MIN_CHAT_WIDTH:
+            wb = min(wb, avail - _MIN_CHAT_WIDTH)
+        else:
+            wb = min(wb, avail)
+        self._set_animated_splitter_sizes([sizes[0], max(0, avail - wb), wb])
 
     def _apply_wb_fullscreen_geometry(self) -> None:
         """把工作台窗格推到「总宽 - 左栏宽」，对话区收为 0（左栏尺寸原样保留）"""
@@ -6137,7 +6178,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 ):
                     self._apply_workbench_visible(visible, animate=False)
                 elif visible:
-                    self._set_wb_width_now(self._workbench_target_width())
+                    if self.is_workbench_fullscreen():
+                        # 撑满态下切页签：保持撑满，否则会按常规宽度把工作台
+                        # 落位（对话区回来），按钮仍显示「退出全屏」但状态已错位
+                        self._apply_wb_fullscreen_geometry()
+                    else:
+                        self._set_wb_width_now(self._workbench_target_width())
                     QTimer.singleShot(0, lambda: self.refresh_workbench() if seq == self._tab_switch_seq else None)
             # 切页完成：下一事件循环恢复切前左栏宽度并解除折叠抑制（等
             # QSplitter 重分配与工作台瞬切落位稳定后统一还原）

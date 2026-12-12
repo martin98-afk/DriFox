@@ -69,6 +69,7 @@ def test_fullscreen_toggle(tm_window, add_chat, qtbot):
     tm_window.toggle_workbench_fullscreen()
     sizes = tm_window._splitter.sizes()
     assert sizes[2] <= 834, f"退出后回到常规宽度，实际 {sizes}"
+    assert sizes[1] > 1, f"退出后对话区必须恢复宽度，实际 {sizes}"
     assert btn.text() == ""
     assert not tm_window.is_workbench_fullscreen()
 
@@ -83,4 +84,29 @@ def test_fullscreen_resets_on_hide(tm_window, add_chat, qtbot):
     assert not tm_window.is_workbench_fullscreen()
     assert tm_window._workbench_frame.maximumWidth() == 834
     tm_window.set_workbench_visible(True, animate=False)
+
+
+def test_fullscreen_survives_tab_switch(tm_window, add_chat, qtbot):
+    """撑满期间切页签不得把工作台落位回常规宽度，退出后对话区必须回来"""
+    a = add_chat("A")
+    b = add_chat("B")
+    a._workbench_visible_memory = True
+    b._workbench_visible_memory = True
+    tm_window._tab_panel.set_active_index(0)
+    qtbot.waitUntil(tm_window.is_workbench_visible)
+    tm_window.set_workbench_fullscreen(True)
+    assert tm_window._splitter.sizes()[1] <= 1
+
+    tm_window._tab_panel.set_active_index(1)
+    qtbot.wait(50)
+    tm_window._tab_panel.set_active_index(0)
+    qtbot.wait(50)
+    sizes = tm_window._splitter.sizes()
+    assert tm_window.is_workbench_fullscreen(), "切页签不应退出撑满"
+    assert sizes[1] <= 1, f"切页签后应保持撑满，实际 {sizes}"
+
+    tm_window.set_workbench_fullscreen(False)
+    sizes = tm_window._splitter.sizes()
+    assert sizes[1] > 1, f"退出撑满后对话区必须恢复宽度，实际 {sizes}"
+    assert sizes[2] <= 834, f"退出后工作台回到常规宽度，实际 {sizes}"
     assert tm_window._splitter.sizes()[2] <= 834

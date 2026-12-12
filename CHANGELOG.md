@@ -15,6 +15,7 @@
 - **Servo 触控板手势** (`app/widgets/servo_view.py`): macOS 捏合走 `ZoomNativeGesture`（有 `controlWheel` 接收方则转发，否则直接 `setPageZoom`），并拦截 TouchPad 类型的 QTouchEvent，避免原生捏合与原始触控坐标叠加成双倍缩放。
 
 ### 🐛 问题修复 (Bug Fixes)
+- **工作台退出撑满后对话区不恢复** (`app/widgets/tab_manager_window.py`): 退出撑满改走 `_restore_splitter_after_fullscreen` 无条件重建三窗格尺寸，不再复用 `_set_wb_width_now`（它的「工作台宽度已等于目标」早退，在撑满期间被切页签等路径改写过宽度时会把对话区 0 宽的旧布局原样留下，要等下一次窗口 resize 才恢复）；撑满期间切页签保持撑满几何，不再按常规宽度落位；退出时按动画路径同样抑制卡片 resize 预览并在收尾恢复，避免正文被换成占位框。补 `test_fullscreen_survives_tab_switch` 与退出后对话区宽度断言。
 - 修复 Servo 网页滚动条的左键拖动。移出网页后仍可沿滑轨方向调整位置，在外部松开即可结束拖动。
 - **Servo 消息卡折叠错位与延迟** (`app/widgets/render/group_dom.py` · `app/widgets/card_viewers.py`): 长卡片固定定位正文绘制基准，避免焦点滚动叠加 Qt 分段偏移；折叠期间按 50ms 合并高度测量并将动画从 180ms 缩短到 120ms，减少整页布局读取和重复高度报告。
 - **Servo 标签页切回空白** (`app/widgets/servo_view.py`): 暂停帧会将宿主 viewport 缩至 1×1；恢复时即使 Qt 控件尺寸没变，也强制先重发 viewport 尺寸再解除暂停，避免画面留在 1×1 直到窗口 resize。
