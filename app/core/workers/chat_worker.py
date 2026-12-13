@@ -2025,8 +2025,9 @@ class OpenAIChatWorker(QThread):
     def _guarded_stream_iter(self, response: Any):
         """包裹流式迭代：暴露「是否处在底层 read」状态，并吸收取消引发的读异常。"""
         # 取证用：崩溃 dump 里的线程名常与代码直觉不符（见 crash_handler），
-        # 记录真实执行线程便于核对「哪个线程在做流式读取」。
-        logger.debug(f"[Stream] 开始流式读取 thread={threading.current_thread().name} cancelled={self._is_cancelled}")
+        # 记录真实执行线程便于核对「哪个线程在做流式读取」。每次请求都会打，
+        # 正常路径无诊断价值，降到 TRACE（崩溃 dump 自带线程名）。
+        logger.trace(f"[Stream] 开始流式读取 thread={threading.current_thread().name} cancelled={self._is_cancelled}")
         # 看门狗需要能从 response 里挖出底层 socket；这里重置每轮计时基准。
         self._stream_last_chunk_ts = time.monotonic()
         self._stream_idle_aborted = False
@@ -4352,7 +4353,7 @@ class OpenAIChatWorker(QThread):
             self.stream = False
         # sink 配对校验：transport 声明的 sink_id 缺失时提前报错（否则静默用错 sink 解析响应）
         self._verify_sink_pairing(active_transport)
-        logger.debug(
+        logger.trace(
             f"[Transport] model={model} transport={getattr(active_transport, 'id', None) or 'default'}"
         )
 

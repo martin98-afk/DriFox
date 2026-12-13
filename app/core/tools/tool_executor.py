@@ -26,6 +26,31 @@ _FILE_PREFIX_PATTERN = re.compile(r"^file:/{1,3}")
 # 插件工具在主线程执行超过此毫秒数即告警（见 _execute_registered_tool 的 _run）
 _MAIN_THREAD_TOOL_WARN_MS = 50.0
 
+# 单参数值写入日志的上限（字符）：write/edit 的 content 可达数十 KB，
+# 全量 repr 会让单条日志膨胀到 22KB（实测 all.log 最大一条），既占磁盘
+# 也拖慢 loguru 入队（enqueue 的 put 会阻塞调用线程）。
+_LOG_ARG_VALUE_LIMIT = 200
+
+
+def _brief_args(args: Any, limit: int = _LOG_ARG_VALUE_LIMIT) -> str:
+    """日志用参数摘要：保留键名，长值截断并标注省略长度。
+
+    字符串走快速路径，先判长度再截，避免为一条 DEBUG 日志先构造完整 repr。
+    """
+    if not isinstance(args, dict):
+        s = repr(args)
+        return s if len(s) <= limit else f"{s[:limit]}…(+{len(s) - limit} chars)"
+    parts = []
+    for k, v in args.items():
+        if isinstance(v, str) and len(v) > limit:
+            parts.append(f"{k}={v[:limit]!r}…(+{len(v) - limit} chars)")
+        else:
+            s = repr(v)
+            if len(s) > limit:
+                s = f"{s[:limit]}…(+{len(s) - limit} chars)"
+            parts.append(f"{k}={s}")
+    return "{" + ", ".join(parts) + "}"
+
 from app.core.lsp.lsp_manager import get_lsp_manager
 from app.tools import BuiltinTools, ToolResult
 from app.utils.utils import resolve_path
@@ -810,7 +835,7 @@ class ToolExecutor:
             local_session_id = self._session_id
             local_call_id = call_id or self._call_id
 
-        logger.debug(f"[ToolExecutor] Executing tool: {tool_name}, args: {args}")
+        logger.debug(f"[ToolExecutor] Executing tool: {tool_name}, args: {_brief_args(args)}")
 
         # 🛡️ 自杀守卫（宿主统一闸门，永久开启，先于 hook 与参数校验）
         # 任何带 command 参数的工具都在这里过一遍，与工具来自哪个插件无关；

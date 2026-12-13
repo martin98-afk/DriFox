@@ -4020,7 +4020,19 @@ class MessageCard(SimpleCardWidget):
             self._stream_height_tick.isActive()
             and abs(getattr(self, "_target_viewer_height", 0) - value) > STREAM_HEIGHT_TRACK_EPSILON
         )
-        if self._streaming and hasattr(self.viewer, "page") and self.viewer.page() and not _tick_intermediate:
+        if (
+            self._streaming
+            and hasattr(self.viewer, "page")
+            and self.viewer.page()
+            and not _tick_intermediate
+            # [T-055] 跟随态门控：用户正在卡内上滚阅读时不发 auto-scroll IPC
+            # （JS 侧 _userScrolledWithin 本就不会滚，逐拍 runJavaScript 是纯测量
+            # 放大器）。贴底跟随（reading=False）才发；用户滚回底部后 JS 侧
+            # _userScrolledWithin 复位，下一次 reportHeight 的 reading=False
+            # 让本门控自动恢复跟随。旧骨架无第 4 字段时 reading 恒 False，
+            # 门控不生效（行为与改前一致）。
+            and not self.is_user_reading_inside()
+        ):
             try:
                 # 🐛 修复：同步 auto-scroll 取代 setTimeout(0)，避免渲染间隙置顶闪烁
                 # 🐛 修复：auto-scroll 成功后复位 _userScrolledWithin，
@@ -4232,9 +4244,23 @@ class MessageCard(SimpleCardWidget):
                 # 零补偿 → 视口被 N 张卡逐张推走（「一 resize 画面就很乱」）。
                 self._unpin_layout_height()
                 self._last_height_delta = pending_h - prev_viewer_h
+                # [T-071 非阻断 2] card-first：先撑卡片再设 viewer，避免恢复期
+                # 单帧溢出（viewer 先变高、卡片下一拍才跟上）。
+                try:
+                    _overhead = max(0, self.height() - prev_viewer_h)
+                    _target = pending_h + _overhead
+                    self.setMinimumHeight(_target)
+                    if _target > self.height():
+                        self.resize(self.width(), _target)
+                except (RuntimeError, AttributeError):
+                    pass
                 self.viewer.setFixedHeight(pending_h)
                 self._last_applied_viewer_height = pending_h
                 self.heightChanged.emit(pending_h)
+                try:
+                    self.setMinimumHeight(0)
+                except (RuntimeError, AttributeError):
+                    pass
             self.viewer.show()
             if options_were_visible:
                 self.options_widget.show()
@@ -7013,6 +7039,96 @@ class MessageCard(SimpleCardWidget):
         # 读到未拼全文），协议状态机一并复位。
         self._solidify_text_blocks()
         self._proto_state = None
+        # [T-067/Y] 恢复卡片可缩小：流式期 setMinimumHeight 撑住了下限，
+        # 不清理的话卡片永远不能缩回（发短消息/折叠时留大片空白）。
+        # pinned（T42 占位）期间跳过：那套自己管 min/max。
+        try:
+            if not getattr(self, "_layout_height_pinned", False):
+                self.setMinimumHeight(0)
+        except (RuntimeError, AttributeError):
+            pass
+        # [T-067/S + T-070 + Y + T-071] 终态追平：流式期 viewer 被有界步进钳制，
+        # 结束后必须回到真实内容高度，否则尾部文字永久被裁。
+        # 走 **card-first 直写**（先撑卡片再设 viewer），不复用 FINISH 缓动：
+        # 缓动 tick 是 viewer-first，实测单拍 +2320px 远超 STEP=200（T-071 阻断 C）。
+        def _t067_card_first_tail_fix(real_h: int) -> None:
+            """card-first 追平：先撑卡片再设 viewer，delta 按实际增量。"""
+            try:
+                viewer = self.viewer
+                if viewer is None or real_h <= 0:
+                    return
+                # [T-071 阻断 A] 先停 FINISH 缓动/追踪 tick：否则缓动会把 viewer
+                # 拉回旧 target（实测 target=6417 时写 7000，下一拍拉回 6779）。
+                try:
+                    if self._stream_height_anim_active or self._stream_height_tick.isActive():
+                        self._stop_stream_height_track()
+                    self._finish_height_anim_until = 0.0
+                    self._finish_height_anim_left = 0
+                except (RuntimeError, AttributeError):
+                    pass
+                old_viewer_h = viewer.height()
+                overhead = max(0, self.height() - old_viewer_h)
+                target = real_h + overhead
+                self.setMinimumHeight(target)
+                if target > self.height():
+                    self.resize(self.width(), target)
+                write_viewer_height(self, real_h)
+                # [T-071 阻断 B] 直调 write_viewer_height 绕过了
+                # `_apply_viewer_height` 的 delta 记账，非跟随态会按旧 delta 漂移。
+                self._last_height_delta = real_h - old_viewer_h
+            except (RuntimeError, AttributeError):
+                pass
+            finally:
+                # [T-071 非阻断 4] pinned 期间不清：T42 占位自己管 min/max。
+                try:
+                    if not getattr(self, "_layout_height_pinned", False):
+                        self.setMinimumHeight(0)
+                except (RuntimeError, AttributeError):
+                    pass
+
+        try:
+            if self.viewer is not None:
+                doc_h = int(getattr(self.viewer, "_document_height", 0) or 0)
+                target_h = int(getattr(self, "_target_viewer_height", 0) or 0)
+                real_h = max(doc_h, target_h)
+                if real_h > 0:
+                    _t067_card_first_tail_fix(real_h)
+                # [T-067/Y] 无论 real_h 是否有效，都触发一次 JS 回报：finish 后
+                # 内容可能重排（折叠/工具区归位），只有非流式路径的新回报才能
+                # 把 viewer 收敛到最终真实高度（实测停在 94%）。
+                if hasattr(self.viewer, "update_height"):
+                    self.viewer.update_height()
+        except (RuntimeError, AttributeError):
+            pass
+        # [T-067/Y-A] 延迟追平（只一次）：finish 后工具区折叠/归位会让内容高度
+        # 再变一次，上面那次追平拿不到最终值（实测 0.93~0.99）。300ms 后按
+        # **card-first** 顺序补一次。
+        # ⚠️ 追平取的是「那一刻」的 `_document_height`。该值本身会因 WebEngine
+        # 布局抖动而变（T-067 实测 6 次 25442~33086），追平后内容再重排，viewer
+        # 就停在旧值 → 终态 0.92~1.00。**不循环追平**：doc_h 抖动时循环会引入
+        # 高度风暴风险；差 0~8% 由后续非流式上报自然收敛兑底。
+        # [T-071 非阻断 3] history 加载不注册：历史卡无流式钳制，追平只多一次布局。
+        if not history:
+
+            def _t067_deferred_tail_fix():
+                try:
+                    import sip
+
+                    if sip.isdeleted(self):
+                        return
+                except Exception:
+                    pass
+                try:
+                    viewer = self.viewer
+                    if viewer is None:
+                        return
+                    real_h = int(getattr(viewer, "_document_height", 0) or 0)
+                    if real_h > 0:
+                        _t067_card_first_tail_fix(real_h)
+                except (RuntimeError, AttributeError):
+                    pass
+
+            QTimer.singleShot(300, _t067_deferred_tail_fix)
 
     def _has_active_tools(self) -> bool:
         """是否有仍在执行中的工具（已登记但未完成）。

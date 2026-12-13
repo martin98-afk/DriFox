@@ -2112,7 +2112,7 @@ class HookManager:
             return [self._execute_hook(hook, dict(context), trigger_async=False,
                                        skip_finished_callback=skip_finished_callback)]
 
-        logger.debug(f"[HookManager] Executing {n} hooks in parallel")
+        logger.trace(f"[HookManager] Executing {n} hooks in parallel")
         results: List[Optional[HookExecutionResult]] = [None] * n
 
         executor = _get_parallel_executor()
@@ -2454,7 +2454,9 @@ class HookManager:
                         callback_event = f"__prompt__:{callback_event}"
                     self._on_finished_callback(callback_event, output, success, status_message, context.get("diff"))
 
-                logger.debug(f"[HookManager] Hook executed: {context.get('event_name')}")
+                # 每次工具调用都会命中 Pre/PostToolUse，事件名本身无诊断信息；
+                # 需要逐条轨迹时用 DRIFOX_LOG_LEVEL=TRACE。
+                logger.trace(f"[HookManager] Hook executed: {context.get('event_name')}")
 
                 return HookExecutionResult(
                     success=success,
@@ -2513,7 +2515,7 @@ class HookManager:
         command = hook.command
         if not command:
             self._cwd_resolve_cache[cache_key] = (None, time.monotonic())
-            logger.debug("[HookManager] No command, returning None for cwd")
+            logger.trace("[HookManager] No command, returning None for cwd")
             return None
 
         # 匹配常见的脚本调用模式（扩展名常量定义在模块顶部）：
@@ -2528,7 +2530,7 @@ class HookManager:
             match = re.search(pattern, command, re.IGNORECASE)
             if match:
                 script_path = match.group(1)
-                logger.debug(f"[HookManager] Script detected: {script_path}")
+                logger.trace(f"[HookManager] Script detected: {script_path}")
 
                 # 搜索目录列表（支持 hooks 子目录）
                 search_dirs = []
@@ -2543,18 +2545,17 @@ class HookManager:
                 for base_dir in search_dirs:
                     full_path = os.path.join(base_dir, script_path)
                     full_path = os.path.normpath(full_path)
-                    logger.debug(f"[HookManager] Checking: {full_path}")
+                    logger.trace(f"[HookManager] Checking: {full_path}")
                     if os.path.isfile(full_path):
                         resolved_cwd = os.path.dirname(full_path)
-                        logger.debug(f"[HookManager] Found script, resolved cwd: {resolved_cwd}")
+                        logger.trace(f"[HookManager] Found script, resolved cwd: {resolved_cwd}")
                         self._cwd_resolve_cache[cache_key] = (resolved_cwd, time.monotonic())
                         return resolved_cwd
 
-                logger.debug("[HookManager] Script file not found in any search dir")
+                logger.trace("[HookManager] Script file not found in any search dir")
                 self._cwd_resolve_cache[cache_key] = (None, time.monotonic())
                 return None
 
-        logger.debug("[HookManager] No script in command, returning None for cwd")
         # 3. 无脚本：回退窗口工作目录（context.project_root 由各触发点注入，
         #    即 tool_executor.get_workdir()：临时对话页为 tmp-sessions/{window_id}，
         #    普通窗口为项目根目录）——对齐本函数 docstring「默认项目根目录」语义。
@@ -2563,7 +2564,10 @@ class HookManager:
         #    不可按 hook 静态配置缓存（类级共享缓存会跨窗口串台）。
         fallback_cwd = (context.get("project_root") or "") or None
         self._cwd_resolve_cache[cache_key] = (None, time.monotonic())
-        logger.debug(f"[HookManager] No script in command, fallback cwd: {fallback_cwd}")
+        # 原来这里连续打两条（returning None + fallback cwd），每次无脚本 hook
+        # 都写两行；合并成一条，信息量不减。
+        logger.trace(f"[HookManager] No script in command, fallback cwd: {fallback_cwd}")
+        return fallback_cwd
         return fallback_cwd
 
     def _maybe_sweep_cwd_cache(self, now: float) -> None:

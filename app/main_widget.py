@@ -3290,7 +3290,8 @@ class OpenAIChatToolWindow(ToolWindow):
             cache_hits = stats_dict.get("cache_hits", 0)
             cache_misses = stats_dict.get("cache_misses", 0)
 
-            logger.debug(
+            # 每次 UI 刷新都会打一条，面板本身已展示同样的数字，降到 TRACE。
+            logger.trace(
                 f"[CacheStats] hit_rate={hit_rate:.1%}"
                 f" per_req={per_request_hit_rate:.1%}"
                 f" total_input={total_input_hit_rate:.1%}"
@@ -8578,7 +8579,7 @@ class OpenAIChatToolWindow(ToolWindow):
             )
             self._coding_plan_hidden = False
             return
-        logger.debug(f"[CodingPlan] 收到数据: rolling={rolling}, weekly={weekly}, monthly={monthly}")
+        logger.trace(f"[CodingPlan] 收到数据: rolling={rolling}, weekly={weekly}, monthly={monthly}")
         ring.set_usage(
             rolling=rolling,
             weekly=weekly,
@@ -16546,7 +16547,9 @@ class OpenAIChatToolWindow(ToolWindow):
         try:
             batches = getattr(self, "_batch_cards", None) or []
             non_empty = sum(1 for b in batches if b)
-            logger.info(
+            # 滚动/懒渲染/回收都会触发（2s 节流），INFO 下打包版也会持续落盘；
+            # 这是开发期内存观测点，降到 DEBUG。
+            logger.debug(
                 f"[render-quota] {reason} rendered={self._rendered_card_count} "
                 f"quota={self._effective_max_rendered_cards()} "
                 f"global={memory_governor._global_rendered_pages}/{_MAX_GLOBAL_RENDERED_PAGES} "

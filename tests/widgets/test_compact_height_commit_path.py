@@ -215,7 +215,11 @@ class TestGroupHeightAuthority:
 
         card._update_height(6417)
 
-        assert card.viewer.height() == 6417
+        # [T-067/S] 流式期有界步进：单拍最多涨 STREAM_STEP_PX（防溢出），
+        # 不再一次跳到 6417；剩余增长由后续拍次阶梯追上。
+        from app.widgets.height_commit_batch import STREAM_STEP_PX
+
+        assert card.viewer.height() == 78 + STREAM_STEP_PX
 
 
 class TestSyncFirstOnLargeGap:

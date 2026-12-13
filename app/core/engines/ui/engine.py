@@ -307,7 +307,11 @@ class UIEngine(BaseEngine):
 
             perm_resolver = PermissionResolver(agent.permission, {}, agent.tools)
             result = perm_resolver.resolve(tool_name)
-            logger.info(f"[_check_tool_permission] agent={self._current_agent}, tool={tool_name}, result={result}")
+            # 每次工具调用都会走这里：allow 是常态，降 DEBUG；deny/ask 才留 INFO。
+            _perm_log = logger.debug if result == "allow" else logger.info
+            _perm_log(
+                f"[_check_tool_permission] agent={self._current_agent}, tool={tool_name}, result={result}"
+            )
 
             # 权限参数提取由工具插件声明（metadata）驱动，主程序不写死工具名；
             # 统一走 registry.permission_resolve_args（与子智能体/CLI 同口径）

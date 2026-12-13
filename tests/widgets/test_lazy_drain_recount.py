@@ -136,7 +136,7 @@ class TestLazyDrainRecount:
         win._log_render_quota = OpenAIChatToolWindow._log_render_quota.__get__(win)
 
         logs = []
-        sink_id = _logger.add(lambda m: logs.append(str(m)), level="INFO")
+        sink_id = _logger.add(lambda m: logs.append(str(m)), level="DEBUG")
         try:
             win._process_next_lazy_batch()
         finally:
