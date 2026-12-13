@@ -605,7 +605,7 @@ _EDIT_SCHEMA = {
     "type": "function",
     "function": {
         "name": "edit",
-        "description": "按 read 返回的 ref 做行区间编辑（action/start_line/end_line/line/text），外部无关改动自动合并；也兼容 oldString 精确替换。",
+        "description": "编辑文件：先 read 拿 ref，再用行区间（action/start_line/end_line/line/text，可选 anchor）提交；外部无关改动自动合并，冲突返回事务号。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -616,9 +616,6 @@ _EDIT_SCHEMA = {
                 "resume": {"type": "string", "description": "失败事务号"},
                 "corrections": {"type": "array", "items": {"type": "object"},
                                 "description": "仅修正失败项，需带原序号 id"},
-                "oldString": {"type": "string", "description": "原文"},
-                "newString": {"type": "string", "description": "新文本"},
-                "replaceAll": {"type": "boolean", "description": "替换全部匹配", "default": False},
                 **_desc_param("修掉空列表导致的崩溃"),
             },
             "required": _desc_required(["path"]),
@@ -716,8 +713,6 @@ _MULTI_EDIT_SCHEMA = {
                             "line": {"type": "integer", "description": "插入位置行号"},
                             "text": {"type": "string", "description": "新内容"},
                             "anchor": {"type": "string", "description": "可选：目标行原文片段，行号漂移时据此重定位"},
-                            "oldString": {"type": "string", "description": "兼容旧调用：原文"},
-                            "newString": {"type": "string", "description": "兼容旧调用：新文本"},
                         },
                     },
                 },
