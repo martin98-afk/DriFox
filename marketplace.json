@@ -759,8 +759,8 @@
         },
         {
             "name": "system-ptc",
-            "description": "用独立 QuickJS 进程编排只读文件工具，仅将程序的最终输出返回模型。",
-            "version": "0.1.0",
+            "description": "用独立 QuickJS 进程按会话权限编排内置、插件与 MCP 工具，仅将程序的最终输出返回模型。",
+            "version": "0.3.0",
             "author": "DriFox Team",
             "license": "GPL-3.0-or-later",
             "categories": [
@@ -777,6 +777,10 @@
             },
             "display_name": {
                 "zh": "本地程序化工具调用"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
             }
         },
         {
