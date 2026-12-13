@@ -16,6 +16,7 @@ import base64
 import difflib
 import fnmatch
 import importlib.util
+import json
 import threading
 import os
 import re
@@ -28,6 +29,27 @@ from pathlib import Path
 from typing import Dict, Optional
 
 from app.plugins.sdk import ToolResult, check_restricted_write
+
+def _normalize_edits(raw):
+    """兼容宿主参数规范化：edits 可能是 JSON 文本，元素也可能是文本。"""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return []
+    if not isinstance(raw, list):
+        return []
+    items = []
+    for entry in raw:
+        if isinstance(entry, str):
+            try:
+                entry = json.loads(entry)
+            except ValueError:
+                continue
+        if isinstance(entry, dict):
+            items.append(entry)
+    return items
+
 
 _V2_CACHE = {}
 
@@ -371,7 +393,7 @@ _READ_SCHEMA = {
     "type": "function",
     "function": {
         "name": "read",
-        "description": "读文本或图片。默认 500 行，用 next_startline 续读。改前先读，独立文件并行读。",
+        "description": "读取文件；返回 [ref=] 快照引用供 edit 使用。默认 500 行，mode=outline/symbols 可按结构读取。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -583,7 +605,7 @@ _EDIT_SCHEMA = {
     "type": "function",
     "function": {
         "name": "edit",
-        "description": "先 read。精确替换唯一原文（含空白，不含行号）；重复时扩大上下文或用 replaceAll。多处用 multi_edit。",
+        "description": "按 read 返回的 ref 做行区间编辑（action/start_line/end_line/line/text），外部无关改动自动合并；也兼容 oldString 精确替换。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -618,13 +640,14 @@ def _edit_impl(tool_ctx, **kwargs):
         ref = kwargs.get("ref") or kwargs.get("correction_ref") or ""
         if ref:
             ok, result, note, token, details = _edit_engine.execute(
-                tool_ctx, full_path, [(ref, item) for item in kwargs.get("edits") or []],
+                tool_ctx, full_path, [(ref, item) for item in _normalize_edits(kwargs.get("edits"))],
                 resume=kwargs.get("resume", ""), correction_ref=ref,
-                corrections=kwargs.get("corrections") or [],
+                corrections=_normalize_edits(kwargs.get("corrections")),
             )
             if not ok:
                 return ToolResult(False, content=f"未提交，事务号 {token}；只需修正列出的失败项",
-                                  error=note, data={"transaction": token})
+                                  error=f"{note}\n事务号 {token}：用 resume 加 corrections（带原序号 id）只重提失败项",
+                                  data={"transaction": token})
             diff = details[0][1] if details else ""
             new_ref = details[1][1] if len(details) > 1 else None
             message = f"已提交引用编辑 → {new_ref}" + (f"（{note}）" if note else "")
@@ -672,7 +695,7 @@ _MULTI_EDIT_SCHEMA = {
     "type": "function",
     "function": {
         "name": "multi_edit",
-        "description": "先 read。同文件按序精确替换，每项须唯一匹配；返回差异。",
+        "description": "按同一 ref 批量编辑，全有或全无；冲突时返回事务号，只需用 resume+corrections 修正失败项。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -687,10 +710,14 @@ _MULTI_EDIT_SCHEMA = {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "oldString": {"type": "string", "description": "要替换的旧文本"},
-                            "newString": {"type": "string", "description": "新文本"},
+                            "action": {"type": "string", "enum": ["replace", "insert_before", "insert_after", "delete"]},
+                            "start_line": {"type": "integer", "description": "替换/删除起始行"},
+                            "end_line": {"type": "integer", "description": "替换/删除末行"},
+                            "line": {"type": "integer", "description": "插入位置行号"},
+                            "text": {"type": "string", "description": "新内容"},
+                            "oldString": {"type": "string", "description": "兼容旧调用：原文"},
+                            "newString": {"type": "string", "description": "兼容旧调用：新文本"},
                         },
-                        "required": ["oldString", "newString"],
                     },
                 },
                 **_desc_param("把 token 估算抽成独立函数并加缓存"),
@@ -731,7 +758,7 @@ def _multi_edit_impl(tool_ctx, **kwargs):
             return ToolResult(False, error=f"File not found: {path}")
         ref = kwargs.get("ref") or kwargs.get("correction_ref") or ""
         if ref:
-            edits = kwargs.get("edits") or []
+            edits = _normalize_edits(kwargs.get("edits"))
             if any("oldString" in item or "old_string" in item for item in edits):
                 snap = _edit_engine.state(tool_ctx)[0].find(
                     _edit_engine.state(tool_ctx)[1], full_path, ref)
@@ -749,15 +776,16 @@ def _multi_edit_impl(tool_ctx, **kwargs):
             ok, _result, note, token, details = _edit_engine.execute(
                 tool_ctx, full_path, [(ref, item) for item in edits],
                 resume=kwargs.get("resume", ""), correction_ref=ref,
-                corrections=kwargs.get("corrections") or [],
+                corrections=_normalize_edits(kwargs.get("corrections")),
             )
             if not ok:
                 failed = [number for number, _ in details if number]
                 return ToolResult(False, content=f"未写入任何修改；失败项 {failed}，事务号 {token}",
-                                  error=note, data={"transaction": token, "failed_edits": failed})
+                                  error=f"{note}\n失败项 {failed}，事务号 {token}：用 resume 加 corrections（带原序号 id）只重提失败项",
+                                  data={"transaction": token, "failed_edits": failed})
             diff = details[0][1] if details else ""
             new_ref = details[1][1] if len(details) > 1 else None
-            message = f"已原子提交 {len(edits)} 项 → {new_ref}" + (f"（{note}）" if note else "")
+            message = f"已原子提交 {len(edits) or len(_normalize_edits(kwargs.get('corrections')))} 项 → {new_ref}" + (f"（{note}）" if note else "")
             return ToolResult(True, content=message, diff=diff,
                               data={"ref": new_ref, "path": str(full_path)})
         check = _check_modified(tool_ctx, workdir, full_path, path)
