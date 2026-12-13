@@ -949,7 +949,11 @@ class ToolExecutor:
         required = self._get_required_args(tool_name)
         missing = [p for p in required if not args.get(p)]
         if missing:
-            return ToolResult(False, error=f"Missing required arguments: {missing}")
+            from app.tools.usage_hint import build_usage_hint
+
+            message = f"Missing required arguments: {missing}"
+            hint = build_usage_hint(tool_name, missing)
+            return ToolResult(False, error=f"{message}\n\n{hint}" if hint else message)
 
         # 文件操作前记录（用于撤销）
         file_path_before = self._record_file_operation_before(tool_name, args, local_session_id, local_call_id)

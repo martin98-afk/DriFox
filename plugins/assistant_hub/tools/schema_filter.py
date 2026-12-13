@@ -66,19 +66,37 @@ def filter_tools_schema(schemas: List[Dict[str, Any]], ctx: Dict[str, Any]) -> L
             if (name := schema.get("function", {}).get("name", "")).startswith("mcp__")
         })
         kept = []
+        catalog = []
         for schema in schemas:
             fn = schema.get("function", {})
             name = fn.get("name")
             if name == "tool_execute" or (mode == "coding" and name in _CODING_TOOLS):
                 kept.append(schema)
             elif name == "tool_search":
-                if servers:
-                    summary = "、".join(servers[:16])
-                    if len(servers) > 16:
-                        summary += f" 等 {len(servers)} 个"
-                    desc = fn.get("description", "") + f"\n当前工具快照的 MCP 服务：{summary}。"
-                    schema = {**schema, "function": {**fn, "description": desc}}
                 kept.append(schema)
+            elif not name or name.startswith("mcp__"):
+                continue
+            else:
+                brief = (fn.get("description") or "").strip().split("\n")[0][:32]
+                catalog.append(f"{name}: {brief}" if brief else name)
+        search = next((s for s in kept if s.get("function", {}).get("name") == "tool_search"), None)
+        if search is not None:
+            fn = search["function"]
+            extra = []
+            if servers:
+                summary = "、".join(servers[:16])
+                if len(servers) > 16:
+                    summary += f" 等 {len(servers)} 个"
+                extra.append(f"当前工具快照的 MCP 服务：{summary}。")
+            if catalog:
+                shown = catalog[:20]
+                line = "；".join(shown)
+                if len(catalog) > len(shown):
+                    line += f"；另 {len(catalog) - len(shown)} 个"
+                extra.append(f"可搜索的工具：{line}。")
+            if extra:
+                desc = fn.get("description", "") + "\n" + "\n".join(extra)
+                kept[kept.index(search)] = {**search, "function": {**fn, "description": desc}}
         return kept
     if mode == "none":
         return []

@@ -377,7 +377,7 @@ plugins/<功能插件>/        # 11 个内置功能插件
 
 ---
 
-## 工具系统（29 个内置）
+## 工具系统（28 个内置）
 
 | 类别 | 工具 |
 |------|------|
@@ -385,7 +385,7 @@ plugins/<功能插件>/        # 11 个内置功能插件
 | **终端** | bash, background_task |
 | **交互 / 技能 / MCP** | question, skill, manage_skill, mcp_manage |
 | **子智能体 / 团队** | subagent_para, subagent_status, subagent_thread, team_send_message, team_manage, team_task |
-| **诊断** | get_diagnostics, lsp |
+| **诊断** | lsp |
 | **任务与计划** | todowrite, todoread, update_handoff |
 | **定时** | timer |
 | **网络** | websearch, webfetch |

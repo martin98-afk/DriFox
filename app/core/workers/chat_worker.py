@@ -5057,11 +5057,19 @@ class OpenAIChatWorker(QThread):
         )
         preview_args = {"_raw_args": raw_args[:500], "_status": "parse_failed"}
         self._emit_tool_started(tool_call_id, tool_name, preview_args, round_id)
+        from app.tools.usage_hint import build_usage_hint
+
+        message = (
+            f"[参数错误] JSON 格式无效: {error_msg}\n"
+            f"工具: {tool_name}\n原始内容(前500字): {raw_args[:500]}..."
+        )
+        hint = build_usage_hint(tool_name)
+        if hint:
+            message = f"{message}\n\n{hint}"
         error_result = {
             "success": False,
             "content": None,
-            "error": f"[参数错误] JSON 格式无效: {error_msg}\n"
-            f"工具: {tool_name}\n原始内容(前500字): {raw_args[:500]}...",
+            "error": message,
         }
         self._emit_with_callback(
             "tool_result_received", self.tool_result_received, tool_call_id, tool_name, preview_args, error_result
@@ -5082,10 +5090,16 @@ class OpenAIChatWorker(QThread):
         missing_args = [p for p in required_args if p not in arguments]
         if missing_args:
             logger.warning(f"[ToolCall] ⚠️ 缺少必需参数: tool={tool_name}, missing={missing_args}")
+            from app.tools.usage_hint import build_usage_hint
+
+            hint = build_usage_hint(tool_name, missing_args)
+            content = f"Error: Missing required arguments: {missing_args}"
+            if hint:
+                content = f"{content}\n\n{hint}"
             error_result = {
                 "success": False,
                 "content": None,
-                "error": f"[参数缺失] 缺少必需参数: {missing_args}\n工具: {tool_name}",
+                "error": content,
             }
             self._emit_with_callback(
                 "tool_result_received", self.tool_result_received, tool_call_id, tool_name, arguments, error_result
@@ -5093,7 +5107,7 @@ class OpenAIChatWorker(QThread):
             return {
                 "role": "tool",
                 "tool_call_id": tool_call_id,
-                "content": f"Error: Missing required arguments: {missing_args}",
+                "content": content,
                 "round_id": round_id,
             }
         return None

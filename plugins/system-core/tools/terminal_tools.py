@@ -545,7 +545,7 @@ _BASH_SCHEMA = {
             "执行构建、测试、git 和环境探测命令。"
             + (_WINDOWS_TOOL_GUIDANCE if sys.platform == "win32" else "")
             + "文件读写与检索优先用 read/write/edit/multi_edit/list/glob/grep，"
-            "诊断用 get_diagnostics/lsp，持续服务用 background_task，联网用 websearch/webfetch。"
+            "诊断用 lsp，持续服务用 background_task，联网用 websearch/webfetch。"
             "失败先看错误输出，勿换写法反复重试，三次仍败说明并求助。"
         ),
         "parameters": {

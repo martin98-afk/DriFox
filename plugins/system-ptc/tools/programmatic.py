@@ -2,6 +2,7 @@
 
 import json
 import multiprocessing
+import re
 import runpy
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -127,6 +128,24 @@ def _parallel(jobs, lookup, run):
         yield from pool.map(execute, planned, buffersize=_PARALLELISM)
 
 
+_UNKNOWN_NAME = re.compile(r"([A-Za-z_$][\w$]*) is not defined")
+_NOT_FUNCTION = re.compile(r"not a function")
+_UNDEFINED_ACCESS = re.compile(r"[Cc]annot read propert|undefined is not an object|null is not an object|of undefined|of null")
+
+def _with_hint(message, lookup):
+    """把常见脚本错误翻译成下一步动作，原错误保留在后。"""
+    match = _UNKNOWN_NAME.search(message)
+    if match:
+        name = match.group(1)
+        if lookup and lookup(name):
+            return f"提示：调用工具写成 tools.{name}(args)，工具名里的 - 用 _ 代替。\n{message}"
+        return f"提示：{name} 未定义；用 tools.search('{name}') 确认工具名，或 tools.names() 列全部。\n{message}"
+    if _NOT_FUNCTION.search(message):
+        return f"提示：检查函数名和返回值结构；tools.schema(name) 查参数。\n{message}"
+    if _UNDEFINED_ACCESS.search(message):
+        return f"提示：对象为 undefined，先判空再取属性；tools.call 的结果先看 ok 字段。\n{message}"
+    return message
+
 def _run_batch(jobs, lookup, run):
     """defer 批量：并行安全工具并发，其余按序串行，结果顺序与入参一致。"""
     results = [None] * len(jobs)
@@ -191,7 +210,7 @@ def _serve(pipe, dispatch, cancelled, deadline, describe=None, lookup=None):
         frame = pipe.recv_bytes(2 * 1024 * 1024 + 1)
         payload = frame[1:].decode()
         if frame.startswith(b"!"):
-            raise ValueError(payload)
+            raise ValueError(_with_hint(payload, lookup))
         if frame.startswith(b"#"):
             images.append(json.loads(payload))
             continue
@@ -265,7 +284,7 @@ def _impl(tool_ctx, code, description, timeout=20):
     except EOFError:
         return ToolResult(False, error="本地 PTC 进程异常退出")
     except Exception as exc:
-        return ToolResult(False, error=f"本地 PTC：{str(exc)[:500]}")
+        return ToolResult(False, error=f"本地 PTC：{str(exc)[:800]}")
     finally:
         child.close()
         parent.close()

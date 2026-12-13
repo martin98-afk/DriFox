@@ -71,7 +71,7 @@ def _safe_id(name: str) -> str:
 PERMISSION_PRESETS: Dict[str, Dict[str, Any]] = {
     "full": {},
     "coding": {k: "allow" for k in ("read", "glob", "grep", "bash", "write", "edit", "multi_edit")} | {"*": "deny"},
-    "readonly": {k: "allow" for k in ("read", "glob", "grep", "get_diagnostics")} | {"*": "deny"},
+    "readonly": {k: "allow" for k in ("read", "glob", "grep", "lsp")} | {"*": "deny"},
     "minimal": {"*": "deny", "bash": "allow", "write": "allow", "edit": "allow"},
     "search": {"*": "deny", "websearch": "allow", "webfetch": "allow"},
     "none": {"*": "deny"},

@@ -1453,12 +1453,6 @@ def _make_file_preview(tool_name: str):
             max_depth = tool_args.get("max_depth")
             if max_depth is not None:
                 desc += f" (深度 {max_depth})"
-        elif tool_name == "get_diagnostics":
-            path = to_rel_path(tool_args.get("path", ""))
-            language = tool_args.get("language", "")
-            desc = f"诊断 {path}" if path else "代码诊断"
-            if language:
-                desc += f" ({language})"
         elif tool_name in ("write", "edit", "multi_edit"):
             raw = tool_args.get("path") or tool_args.get("file_path") or ""
             path = to_rel_path(raw) if raw else ""

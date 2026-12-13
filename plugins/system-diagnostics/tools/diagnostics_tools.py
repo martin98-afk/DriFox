@@ -283,22 +283,6 @@ def _get_diagnostics_tools(workdir):
 
 GROUP_DIAG = "诊断与代码智能"
 
-_GET_DIAGNOSTICS_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "get_diagnostics",
-        "description": "取文件语法检查结果(错误/警告/提示)。支持 python(pyright/mypy/flake8)、js/ts(tsc/eslint)、shell(shellcheck)。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "文件路径"},
-                "language": {"type": "string", "description": "语言: python/javascript/typescript/shellscript"},
-            },
-            "required": ["path"],
-        },
-    },
-}
-
 
 def _get_diagnostics_impl(tool_ctx, **kwargs):
     diag = _get_diagnostics_tools(tool_ctx.get("workdir") or Path.cwd())
@@ -312,6 +296,7 @@ _LSP_SCHEMA = {
         "description": (
             "LSP 代码智能。diagnostics=文件诊断；documentSymbols=符号列表；goToDefinition=跳定义；"
             "findReferences=找引用；hover=光标处文档/类型；listServers=服务器状态。"
+            "diagnostics 在无 LSP 服务器时自动回退 pyright/mypy/flake8/tsc/eslint/shellcheck 命令行检查。"
             "line/column 从 1 起，diagnostics/listServers 不需要。"
         ),
         "parameters": {
@@ -336,24 +321,24 @@ def _lsp_impl(tool_ctx, **kwargs):
     service = tool_ctx.get("services", {}).get("lsp")
     if service is None:
         return ToolResult(False, error="LSP 服务不可用")
-    return service.lsp(
+    result = service.lsp(
         path=kwargs.get("path", ""),
         operation=kwargs.get("operation", "diagnostics"),
         line=int(kwargs.get("line") or 0),
         column=int(kwargs.get("column") or 0),
         language=kwargs.get("language"),
     )
+    # 未配置 LSP 服务器时回退命令行检查，行为与已删除的 get_diagnostics 一致
+    if (
+        not result.success
+        and kwargs.get("operation", "diagnostics") == "diagnostics"
+        and "无 LSP 服务器" in (result.error or "")
+    ):
+        return _get_diagnostics_impl(
+            tool_ctx, path=kwargs.get("path", ""), language=kwargs.get("language")
+        )
+    return result
 
-
-def _preview_get_diagnostics(tool_args: dict) -> str:
-    to_rel_path = _to_rel_path_loader()
-
-    path = to_rel_path(tool_args.get("path", ""))
-    language = tool_args.get("language", "")
-    desc = f"诊断 {path}" if path else "代码诊断"
-    if language:
-        desc += f" ({language})"
-    return desc
 
 
 def _preview_lsp(tool_args: dict) -> str:
@@ -378,14 +363,6 @@ def _preview_lsp(tool_args: dict) -> str:
 
 
 def register(registry):
-    registry.register(
-        "get_diagnostics", _GET_DIAGNOSTICS_SCHEMA, impl=_get_diagnostics_impl,
-        danger="safe", icon="工具", cn_name="诊断",
-        group=GROUP_DIAG, description="获取代码诊断信息",
-        render_mode="inline",
-        preview=_preview_get_diagnostics,
-        summarize=make_summarize_from_preview(_preview_get_diagnostics),
-    )
     registry.register(
         "lsp", _LSP_SCHEMA, impl=_lsp_impl,
         danger="safe", icon="工具", cn_name="LSP",
