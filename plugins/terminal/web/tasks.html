@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src {{script_hashes}}; style-src 'unsafe-inline'">
+  <title>后台任务</title>
+  <style>
+    :root {
+      --bg: #181d22; --panel: #1b2025; --fg: #e1e5ea;
+      --muted: #a0a7af; --dim: #6f7880; --edge: #2c333a;
+      --hover: #262d33; --accent: #91d6ba; --danger: #e06c6c;
+      --warn: #e0b252; --tail: #12161a; --danger-edge: #5a3434;
+    }
+    body.light {
+      --bg: #ffffff; --panel: #f6f7f9; --fg: #24292f;
+      --muted: #616a74; --dim: #8b949d; --edge: #dce0e5;
+      --hover: #eef0f3; --accent: #28735b; --danger: #b23b3b;
+      --warn: #8a6414; --tail: #f0f2f5; --danger-edge: #d8b4b4;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; overflow: hidden; }
+    body { background: var(--bg); color: var(--fg); font-family: sans-serif; font-size: 13px; }
+    #panel { height: 100%; display: flex; flex-direction: column; }
+    #head { display: flex; align-items: center; gap: 10px; padding: 10px 14px 6px; flex-wrap: wrap; flex: none; }
+    #head .title { font-size: 13px; font-weight: 600; color: var(--fg); }
+    #filters { display: inline-flex; gap: 2px; }
+    #filters button { border: 0; padding: 2px 8px; border-radius: 5px; }
+    #filters button.active { background: var(--hover); color: var(--fg); }
+    #actions { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+    #collapse { border: 0; }
+    button { font: inherit; color: var(--muted); background: transparent; border: 1px solid var(--edge); border-radius: 5px; padding: 2px 8px; font-size: 11px; cursor: pointer; }
+    button:hover { background: var(--hover); color: var(--fg); }
+    button.danger { color: var(--danger); border-color: var(--danger-edge); }
+    #grid { flex: 1; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; padding: 6px 14px 12px; align-content: start; }
+    #grid::-webkit-scrollbar { width: 8px; }
+    #grid::-webkit-scrollbar-thumb { background: rgba(192, 201, 212, .4); border-radius: 4px; }
+    body.light #grid::-webkit-scrollbar-thumb { background: rgba(67, 80, 95, .35); }
+    .card { background: var(--panel); border: 1px solid var(--edge); border-left: 3px solid #4a525a; border-radius: 8px; padding: 9px 11px; min-width: 0; }
+    .card.running { border-left-color: var(--accent); }
+    .card.failed { border-left-color: var(--danger); }
+    .card.stopped { border-left-color: var(--warn); }
+    .card[hidden] { display: none; }
+    .row { display: flex; align-items: center; gap: 8px; }
+    .cmd { flex: 1; min-width: 0; font-family: var(--mono); font-size: 12px; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .time { flex: none; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .time.danger { color: var(--danger); }
+    .meta { color: var(--dim); font-size: 11px; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .tail { background: var(--tail); border-radius: 6px; padding: 6px 8px; margin-top: 7px; font-family: var(--mono); font-size: 11px; color: var(--muted); line-height: 1.5; white-space: pre; overflow: hidden; max-height: 34px; }
+    .card.failed .tail { color: #c98a8a; }
+    body.light .card.failed .tail { color: #a04545; }
+    .tail[hidden] { display: none; }
+    .ops { display: flex; gap: 6px; margin-top: 7px; justify-content: flex-end; }
+    #empty { padding: 28px 14px; text-align: center; color: var(--dim); font-size: 12px; }
+    #empty[hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <div id="panel">
+    <div id="head">
+      <span class="title">后台任务</span>
+      <div id="filters">
+        <button data-filter="all" class="active">全部</button>
+        <button data-filter="running">运行中</button>
+        <button data-filter="done">已结束</button>
+      </div>
+      <div id="actions">
+        <button id="clear">清理已完成</button>
+        <button id="collapse">收起 ⌃</button>
+      </div>
+    </div>
+    <div id="grid"></div>
+    <div id="empty" hidden>暂无后台任务</div>
+  </div>
+  <script>{{webchannel_js}}</script>
+  <script>{{tasks_js}}</script>
+</body>
+</html>

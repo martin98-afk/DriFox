@@ -482,6 +482,22 @@ def scene_first_paint(ctx: dict) -> dict:
     loop = QEventLoop()
     QTimer.singleShot(120, loop.quit)
     loop.exec_()
+    if ctx.get("live"):
+        # 硬断言：顶层窗口未暴露（被遮挡/最小化/平台非真实桌面）时绘制被跳过，
+        # 采到的帧节奏不代表真实体验。QWidget 无 isExposed，走顶层 QWindow。
+        from PyQt5.QtWidgets import QApplication
+
+        top = mw.window()
+        handle = top.windowHandle()
+        deadline = time.perf_counter() + 2.0
+        while (handle is None or not handle.isExposed()) and time.perf_counter() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+            handle = top.windowHandle()
+        if handle is None or not handle.isExposed():
+            raise RuntimeError(
+                "--live 主窗口未暴露（QWindow.isExposed()=False）：请确认窗口在屏内且未被遮挡"
+            )
     return {"action_ms": round((time.perf_counter() - t0) * 1000, 1)}
 
 
@@ -957,14 +973,13 @@ def main() -> int:
     if render_settings.get("share_gl_contexts", True):
         QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
     app = QApplication.instance() or QApplication(["scene-probe"])
-    if args.live:
+    platform_name = QApplication.platformName()
+    print(f"[platform] platformName={platform_name}", flush=True)
+    if args.live and platform_name != "windows":
         # 硬断言：--live 必须拿到真实 Windows 平台，否则数据仍是离屏假数据
-        platform_name = QApplication.platformName()
-        print(f"[live] platformName={platform_name}", flush=True)
-        if platform_name != "windows":
-            raise RuntimeError(
-                f"--live 需要真实 Windows 平台，当前 platformName={platform_name!r}"
-            )
+        raise RuntimeError(
+            f"--live 需要真实 Windows 平台，当前 platformName={platform_name!r}"
+        )
 
     from qfluentwidgets import Theme, setFontFamilies, setTheme
     from app.utils.config import Settings
@@ -1071,6 +1086,7 @@ def main() -> int:
         "chunk_interval_ms": args.chunk_interval_ms,
         "no_append": args.stream_no_append,
         "layout_iters": args.layout_iters,
+        "live": args.live,
     }
     report: dict = {
         "metric": "scene_fluency",

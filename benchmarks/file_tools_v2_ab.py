@@ -29,6 +29,17 @@ def _old_source():
     )
 
 
+def _old_kernel(name):
+    """HEAD 版 `file_tools` 的 `_load_v2` 从 `Path(__file__).parent` 找同目录内核：
+
+    只拷 `file_tools.py` 会在 import 阶段 `FileNotFoundError`（T-019）。
+    内核与 `file_tools.py` 同取 HEAD，保证两版对照只差一个变量。
+    """
+    return subprocess.check_output(
+        ["git", "show", f"HEAD:plugins/system-core/tools/_{name}.py"], cwd=ROOT
+    )
+
+
 def _fixture():
     blocks = []
     for i in range(40):
@@ -119,6 +130,10 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         old_path = Path(tmp) / "old_file_tools.py"
         old_path.write_bytes(old_bytes)
+        # `_load_v2` 用 `Path(__file__).resolve().parent` 找同目录内核模块
+        # （`_file_edit_v2.py` / `_file_read_v2.py`）：临时目录必须一并带上。
+        for _name in ("file_edit_v2", "file_read_v2"):
+            (Path(tmp) / f"_{_name}.py").write_bytes(_old_kernel(_name))
         OLD = _load("ft_old_ab", old_path)
     NEW = _load("ft_new_ab", ROOT / "plugins/system-core/tools/file_tools.py")
     text = _fixture()

@@ -5,10 +5,24 @@ import re
 from html import escape
 from pathlib import Path
 import queue
+import threading
 import sys
 from typing import Any
 
-from PyQt5.QtCore import QObject, QSize, Qt, QTimer, pyqtSignal, pyqtSlot
+from PyQt5.QtCore import (
+    QAbstractAnimation,
+    QEasingCurve,
+    QEvent,
+    QObject,
+    QPoint,
+    QPropertyAnimation,
+    QRect,
+    QSize,
+    Qt,
+    QTimer,
+    pyqtSignal,
+    pyqtSlot,
+)
 from PyQt5.QtCore import pyqtProperty  # pyright: ignore[reportAttributeAccessIssue]
 from PyQt5.QtGui import QColor, QFont, QFontDatabase, QFontInfo, QKeySequence
 from PyQt5.QtWidgets import (
@@ -200,6 +214,82 @@ def make_terminal(shell, cwd, appearance, task=None):
     return panel
 
 
+class TaskCenterBridge(QObject):
+    appearanceChanged = pyqtSignal()
+    activeChanged = pyqtSignal(bool)
+    stopDone = pyqtSignal(str)
+    closeRequested = pyqtSignal()
+    replayRequested = pyqtSignal(str)
+
+    def __init__(self, parent, group, appearance):
+        super().__init__(parent)
+        self.group = group
+        self._appearance = appearance
+
+    @pyqtProperty("QVariantMap", notify=appearanceChanged)
+    def appearance(self):
+        return self._appearance
+
+    def set_appearance(self, appearance):
+        self._appearance = appearance
+        self.appearanceChanged.emit()
+
+    @pyqtSlot(result=bool)
+    def active(self):
+        return self.group.task_panel is not None and self.group.task_panel.isVisible()
+
+    @pyqtSlot(result="QVariantMap")
+    def snapshot(self):
+        return {"tasks": manager.snapshot(self.group.window_id)}
+
+    @pyqtSlot(str)
+    def stop_task(self, task_id):
+        # 终止要等 PTY 线程退出，放后台避免卡住界面。
+        threading.Thread(target=self._stop_worker, args=(task_id,), daemon=True).start()
+
+    def _stop_worker(self, task_id):
+        manager.stop(task_id, self.group.window_id)
+        self.stopDone.emit(task_id)
+
+    @pyqtSlot(str)
+    def forget_task(self, task_id):
+        if manager.forget_finished(task_id, self.group.window_id):
+            self.group.taskForgotten.emit(task_id)
+
+    @pyqtSlot()
+    def clear_finished(self):
+        for task in manager.tasks_for_window(self.group.window_id):
+            if task.status != "running" and manager.forget_finished(task.task_id, self.group.window_id):
+                self.group.taskForgotten.emit(task.task_id)
+
+    @pyqtSlot(str)
+    def replay(self, task_id):
+        self.replayRequested.emit(task_id)
+
+    @pyqtSlot()
+    def close(self):
+        self.closeRequested.emit()
+
+
+def make_task_center(group, appearance):
+    from PyQt5.QtWebChannel import QWebChannel
+
+    from app.widgets.servo_channel import LocalDocumentTransport
+    from app.widgets.servo_view import ServoView
+
+    from .document import tasks_document_url
+
+    view = ServoView()
+    channel = QWebChannel(view)
+    bridge = TaskCenterBridge(channel, group, appearance)
+    channel.registerObject("tasks", bridge)
+    transport = LocalDocumentTransport(view, channel, "connectTasks")
+    document_url = tasks_document_url(view, appearance["background"])
+    transport.bind_document(document_url)
+    view.setUrl(document_url)
+    return view, bridge
+
+
 class TerminalGroup(QWidget):
     taskForgotten = pyqtSignal(str)
 
@@ -218,6 +308,7 @@ class TerminalGroup(QWidget):
         layout.setSpacing(0)
 
         header = QFrame()
+        self.header = header
         header.setObjectName("terminalHeader")
         bar = QHBoxLayout(header)
         bar.setContentsMargins(8, 6, 8, 6)
@@ -243,6 +334,13 @@ class TerminalGroup(QWidget):
         directory.setToolTip(f"启动目录：{cwd}")
         bar.addSpacing(4)
         bar.addWidget(directory, 1)
+        self.tasks_button = QToolButton()
+        self.tasks_button.setObjectName("taskChip")
+        self.tasks_button.setToolTip("后台任务")
+        self.tasks_button.setAccessibleName("后台任务")
+        self.tasks_button.hide()
+        self.tasks_button.clicked.connect(self.toggle_task_panel)
+        bar.addWidget(self.tasks_button)
         self.add_button = QToolButton()
         self.close_button = QToolButton()
         for button, name in ((self.add_button, "新建终端"), (self.close_button, "关闭当前终端")):
@@ -255,6 +353,15 @@ class TerminalGroup(QWidget):
         self.tabs = QStackedWidget()
         self.tabs.currentChanged.connect(self._selection_changed)
         layout.addWidget(self.tabs)
+        self.task_panel = None
+        self.task_overlay = None
+        self.task_bridge = None
+        self._panel_anim = None
+        self._chip_key = None
+        self._task_timer = QTimer(self)
+        self._task_timer.setInterval(1000)
+        self._task_timer.timeout.connect(self._update_task_chip)
+        self._task_timer.start()
 
     def apply_appearance(self, appearance):
         from qfluentwidgets import FluentIcon
@@ -308,6 +415,158 @@ class TerminalGroup(QWidget):
         """)
         for bridge in self.findChildren(_ViewBridge):
             bridge.set_appearance(appearance)
+        self._chip_key = None
+        self._update_task_chip()
+        if self.task_bridge is not None:
+            self.task_bridge.set_appearance(appearance)
+
+    def _update_task_chip(self):
+        tasks = manager.tasks_for_window(self.window_id) if self.window_id else []
+        running = 0
+        failed = 0
+        for task in tasks:
+            if task.status == "running":
+                running += 1
+            elif task.status == "completed" and task.returncode not in (0, None):
+                failed += 1
+        done = len(tasks) - running - failed
+        if running:
+            text = f"● {running} 运行中"
+            if failed:
+                text += f" · {failed} 失败"
+        elif failed:
+            text = f"● {failed} 失败"
+        elif done:
+            text = f"{done} 已完成"
+        else:
+            text = ""
+        kind = "failed" if failed else "running" if running else "done"
+        if self._chip_key == (text, kind):
+            return
+        self._chip_key = (text, kind)
+        if not text:
+            self.tasks_button.hide()
+            self.hide_task_panel()
+            return
+        self.tasks_button.setText(text)
+        self.tasks_button.show()
+        self._style_chip(kind)
+
+    def _style_chip(self, kind):
+        dark = self.appearance["dark"] if getattr(self, "appearance", None) else True
+        if kind == "failed":
+            color, edge, fill = ("#e06c6c", "#5a3434", "#2a1d1d") if dark else ("#b23b3b", "#d8b4b4", "#f9eeee")
+        elif kind == "running":
+            color, edge, fill = ("#91d6ba", "#2f4a40", "#1b2a24") if dark else ("#28735b", "#b7d8cb", "#eaf4f0")
+        else:
+            color, edge, fill = ("#a0a7af", "#33393f", "transparent") if dark else ("#616a74", "#dce0e5", "transparent")
+        self.tasks_button.setStyleSheet(
+            f"QToolButton#taskChip {{ color: {color}; border: 1px solid {edge}; background: {fill};"
+            f" border-radius: 6px; padding: 3px 9px; }}"
+            f"QToolButton#taskChip:hover {{ border-color: {color}; }}"
+        )
+
+    def toggle_task_panel(self):
+        if self.task_panel is not None and self.task_panel.isVisible():
+            self.hide_task_panel()
+        else:
+            self.show_task_panel()
+
+    def show_task_panel(self):
+        if self.task_panel is None:
+            self._build_task_panel()
+        self._layout_task_panel()
+        self.task_overlay.show()
+        self.task_overlay.raise_()
+        self.task_panel.show()
+        self.task_panel.raise_()
+        self.task_bridge.activeChanged.emit(True)
+        self.task_view.setFocus()
+        self._animate_panel(True)
+
+    def hide_task_panel(self):
+        if self.task_panel is None or not self.task_panel.isVisible():
+            return
+        self.task_bridge.activeChanged.emit(False)
+        self._animate_panel(False)
+        view = self.tabs.currentWidget()
+        if view is not None:
+            view.setFocus()
+
+    def _build_task_panel(self):
+        view, bridge = make_task_center(self, self.appearance)
+        self.task_bridge = bridge
+        self.task_view = view
+        self.task_panel = QWidget(self)
+        self.task_panel.setObjectName("taskPanel")
+        self.task_panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        layout = QVBoxLayout(self.task_panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(view)
+        self.task_panel.hide()
+        self.task_overlay = QWidget(self)
+        self.task_overlay.setObjectName("taskOverlay")
+        self.task_overlay.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.task_overlay.setStyleSheet("QWidget#taskOverlay { background: transparent; }")
+        self.task_overlay.installEventFilter(self)
+        self.task_overlay.hide()
+        bridge.closeRequested.connect(self.hide_task_panel)
+        bridge.replayRequested.connect(self._replay_task)
+
+    def _panel_geometry(self):
+        top = self.header.geometry().bottom() + 1
+        height = min(440, max(200, self.height() - top - 12))
+        return QRect(0, top, self.width(), height)
+
+    def _layout_task_panel(self):
+        if self.task_panel is None:
+            return
+        top = self.header.geometry().bottom() + 1
+        self.task_overlay.setGeometry(0, top, self.width(), self.height() - top)
+        if self._panel_anim is None or self._panel_anim.state() != QAbstractAnimation.Running:
+            self.task_panel.setGeometry(self._panel_geometry())
+
+    def _animate_panel(self, opening):
+        if self._panel_anim is not None:
+            self._panel_anim.stop()
+        end = self._panel_geometry()
+        if opening:
+            chip = self.tasks_button
+            start = QRect(chip.mapTo(self, QPoint(0, 0)), chip.size())
+            self.task_panel.setGeometry(start)
+        else:
+            start = self.task_panel.geometry()
+        anim = QPropertyAnimation(self.task_panel, b"geometry", self)
+        anim.setDuration(320 if opening else 240)
+        anim.setEasingCurve(QEasingCurve.OutExpo if opening else QEasingCurve.InCubic)
+        anim.setStartValue(start)
+        anim.setEndValue(end)
+        if not opening:
+            anim.finished.connect(self._panel_hidden)
+        self._panel_anim = anim
+        anim.start()
+
+    def _panel_hidden(self):
+        if self._panel_anim is not None and self._panel_anim.state() == QAbstractAnimation.Running:
+            return
+        self.task_panel.hide()
+        self.task_overlay.hide()
+
+    def _replay_task(self, task_id):
+        self.hide_task_panel()
+        self.open_task(task_id)
+
+    def eventFilter(self, obj, event):
+        if obj is self.task_overlay and event.type() == QEvent.MouseButtonPress:
+            self.hide_task_panel()
+            return True
+        return super().eventFilter(obj, event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.task_panel is not None and self.task_panel.isVisible():
+            self._layout_task_panel()
 
     def _populate_menu(self):
         self.menu.clear()

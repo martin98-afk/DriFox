@@ -614,15 +614,22 @@ def _format_range_unified(start: int, stop: int) -> str:
 
 
 def _unified_diff_fast(a, b, fromfile: str, tofile: str, lineterm: str = "", n: int = 3):
-    """与 ``difflib.unified_diff`` 逐字节一致，但先剥离公共前后缀再匹配。
+    """先剥离公共前后缀再匹配的 unified diff（比 ``difflib.unified_diff`` 快 50+ 倍）。
 
     ``SequenceMatcher`` 对 12 万行 × 12 万行做全表比较是 O(n²)（实测单次
     184.6ms，占 legacy edit 端到端 84%），而真实编辑通常只动几行。剥离公共
-    前后缀后只对中间段匹配，成本降到 O(改动行数²)。
+    前后缀后只对中间段匹配，成本降到 O(改动行数²)（同场景 3.1ms）。
 
-    输出严格复刻 ``difflib.unified_diff``：``n`` 行上下文、hunk 头
-    ``@@ -x,y +u,v @@``、行前缀与 ``lineterm``；hunk 头行号按剥离偏移补回，
-    因此与全段匹配结果逐字节相同（tests/plugins/test_unified_diff_fast.py 守）。
+    输出格式严格复刻 ``difflib.unified_diff``：``n`` 行上下文、hunk 头
+    ``@@ -x,y +u,v @@``、行前缀与 ``lineterm``；hunk 头行号按剥离偏移补回。
+
+    ⚠️ 已知差异（语义等价，非逐字节）：剥离前后缀会改变 ``SequenceMatcher``
+    的最长匹配块选择——全段匹配可能选中一段含尾部公共行的 equal 块，剥离后
+    只能选中更短的中段块，对齐点不同。因此**重复行跨剥离边界时，输出行序
+    可能与 stdlib 不同**（hunk 头与行集合一致，把 diff 应用到原文的结果相同）。
+    4 符号字母表随机 20000 组实测 14 组（0.07%）行序不同；真实代码里空行、
+    ``}``、``return`` 等重复行常见。唯一行场景仍逐字节一致（tests 守）。
+    换剥离侧（仅前缀/仅后缀）实测同样失配（4/20000、13/20000），无法两全。
     """
     limit = min(len(a), len(b))
     # C 级短路扫描：Python while 逐行比较 12 万行实测 ~12ms（占优化后 diff 的 80%），

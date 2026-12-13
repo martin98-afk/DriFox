@@ -24,6 +24,7 @@ class TerminalTask:
         self.task_id = f"bg_{uuid.uuid4().hex[:8]}"
         self.command = command
         self.window_id = window_id
+        self.started_at = time.monotonic()
         self.workspace = workspace
         self.cwd = cwd
         self.finished_at = 0.0
@@ -219,6 +220,29 @@ class BackgroundTaskManager:
         if not tasks:
             return "📭 暂无后台任务"
         return "\n".join(f"{t.task_id}  {t.status}  PID {t.pid}  {t.command}" for t in tasks)
+
+    def snapshot(self, window_id=""):
+        """运行中在前、其余按结束时间倒序；带时长与输出尾部预览。"""
+        now = time.monotonic()
+        tasks = self.tasks_for_window(window_id)
+        running = sorted((t for t in tasks if t.status == "running"), key=lambda t: t.started_at, reverse=True)
+        finished = sorted((t for t in tasks if t.status != "running"), key=lambda t: t.finished_at, reverse=True)
+        summary = []
+        for task in running + finished:
+            end = task.finished_at or now
+            summary.append({
+                "id": task.task_id,
+                "command": task.command,
+                "dir": task.cwd.name or str(task.cwd),
+                "cwd": str(task.cwd),
+                "pid": task.pid,
+                "status": task.status,
+                "failed": task.status == "completed" and task.returncode not in (0, None),
+                "returncode": task.returncode,
+                "elapsed": max(0.0, end - task.started_at),
+                "tail": task.tail(2),
+            })
+        return summary
 
     def get_logs(self, task_id, lines=100, window_id=""):
         task = self.get(task_id, window_id)

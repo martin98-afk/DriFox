@@ -2588,7 +2588,9 @@ class CodeWebViewer(ServoView):
         super().hideEvent(event)
         # [T-022] 几何轮询是独立定时器，渲染路径的 isVisible 早退管不到它：
         # 隐藏后必须立即停，否则离屏卡片每 300ms 继续 runJavaScript 空转
-        # （T-013 实测 20 view 里 12 个 timer 仍 active，30s 才到上限归零）。
+        # （T-013 实测 20 view 里 12 个 timer 仍 active，约 6.3s 才到上限归零：
+        #   20 次 × 300ms；30s 是观测窗口，不是停止时延。review 实测改前 7s 时
+        #   active=0、count_sum=420，即每 view 派 20 次 JS）。
         self._geom_poll_timer.stop()
         self._band_input.clear()
         thaw_timer = self.__dict__.get("_thaw_measure_timer")
