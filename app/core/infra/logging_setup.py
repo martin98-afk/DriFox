@@ -272,6 +272,19 @@ def setup_logging(log_dir: Path, mem_diag_enabled: bool = False) -> None:
     """
     log_dir.mkdir(parents=True, exist_ok=True)
 
+    # 移除 loguru 默认 stderr sink（id=0）。
+    # 它是**同步** StreamSink：每条日志都直接 write 到 stderr，而源码版从
+    # 终端启动时 stderr 是 tty（实测 lsof 指向 /dev/ttys00x）。终端输出缓冲
+    # 满/被用户暂停滚动时 write 会阻塞，卡的就是主线程。
+    # 真实日志证据（2026-12-11 15:45:49，542ms）：
+    #   main_widget.py:21415 _on_scroll_range_changed → logger.debug
+    #   → loguru/_handler.py:206 emit → _simple_sinks.py:16 write
+    #   → self._stream.write(message)     ← 栈顶就是这里
+    # 我们已用 11 个文件 sink 全量接管（all.log 兜底 + 分系统），控制台这份
+    # 纯属重复；移除后主线程不再有同步 tty 写。幂等：remove() 无参清空全部
+    # 既有 handler，重复调用不会残留（此前重复 setup 会累积 11→21→31 个）。
+    logger.remove()
+
     # 每个 sink 会新建 ExceptionFormatter（各自重算 sysconfig 路径展开），
     # 记忆化后再装 sink，省 ~20ms（见 _memoize_exception_formatter_lib_dirs）。
     _memoize_exception_formatter_lib_dirs()
@@ -291,10 +304,17 @@ def setup_logging(log_dir: Path, mem_diag_enabled: bool = False) -> None:
     # 每个都要一个 POSIX semaphore；enqueue=False 只用线程锁，不受该配额影响
     # （同一耗尽环境下实测：前者 Errno 28，后者正常写入）。所以失败时退回同步
     # 写盘 —— 牺牲吞吐换「日志永远有」，这类环境本就是排查期，日志比性能重要。
+    #
+    # ⚠️ 但降级只给 all.log 开：分系统日志是 all.log 的**子集**（同一批记录
+    # 再按模块名分流），全部同步化会让每条日志在主线程做 10 次文件写。实测
+    # semaphore 耗尽环境（本机 kern.posix.sem.max=10000 被打满，仅剩 6 个）
+    # 下 10 个 sink 全降级，主线程每条 DEBUG 都要同步落 10 个文件。all.log
+    # 已全量兜底，分系统日志在降级期缺失不影响事后排查（grep all.log 等价）。
     _failed: list[str] = []
     _degraded: list[str] = []
+    _skipped: list[str] = []
 
-    def _add_sink(name: str, **kwargs: Any) -> None:
+    def _add_sink(name: str, allow_sync: bool = True, **kwargs: Any) -> None:
         kwargs["diagnose"] = False  # 保留调用栈，不展开可能含凭据的局部变量。
         try:
             logger.add(**kwargs)
@@ -304,6 +324,10 @@ def setup_logging(log_dir: Path, mem_diag_enabled: bool = False) -> None:
                 _failed.append(name)
                 sys.stderr.write(f"[logging_setup] sink 安装失败 {name}: {exc}\n")
                 return
+        if not allow_sync:
+            # 分系统日志：enqueue 不可用时直接跳过，避免每条日志多一次同步写盘
+            _skipped.append(name)
+            return
         # 走到这里说明 enqueue=True 不可用，退回同步 sink
         kwargs["enqueue"] = False
         try:
@@ -331,9 +355,11 @@ def setup_logging(log_dir: Path, mem_diag_enabled: bool = False) -> None:
     )
 
     # 分系统日志（enqueue=True 同 all.log：主线程高频写不再同步落盘）
+    # allow_sync=False：enqueue 不可用时跳过，不让每条日志多摊 9 次同步写盘
     for file_name, include, exclude in LOG_ROUTES:
         _add_sink(
             file_name,
+            allow_sync=False,
             sink=log_dir / file_name,
             rotation="00:00",
             retention="7 days",
@@ -349,6 +375,7 @@ def setup_logging(log_dir: Path, mem_diag_enabled: bool = False) -> None:
     if mem_diag_enabled:
         _add_sink(
             "mem_diag.log",
+            allow_sync=False,
             sink=log_dir / "mem_diag.log",
             rotation="10 MB",
             retention="7 days",
@@ -360,5 +387,10 @@ def setup_logging(log_dir: Path, mem_diag_enabled: bool = False) -> None:
 
     if _degraded:
         sys.stderr.write(f"[logging_setup] {len(_degraded)} 个 sink 降级为同步: {', '.join(_degraded)}\n")
+    if _skipped:
+        sys.stderr.write(
+            f"[logging_setup] {len(_skipped)} 个分系统 sink 跳过（enqueue 不可用，"
+            f"all.log 已全量兜底）: {', '.join(_skipped)}\n"
+        )
     if _failed:
         sys.stderr.write(f"[logging_setup] {len(_failed)} 个 sink 未安装: {', '.join(_failed)}\n")

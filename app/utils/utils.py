@@ -881,14 +881,17 @@ class AsyncUpdateChecker(QThread):
             resp = await client.get(url, headers=headers)
             if resp.status_code == 200:
                 release = self._pick_release(resp.json())
-                logger.debug(f"GitHub API 响应: {release}")
+                # 惰性格式化：release 是完整 release 对象（含 body 全文，实测单条
+                # repr 16KB+），f-string 会在调用前就把它整个展开成字符串，
+                # 即使 DEBUG 未开启也照付这份成本。
+                logger.debug("GitHub API 响应: {}", release)
                 return release
             if resp.status_code in (403, 429) and "rate limit" in resp.text.lower():
                 # 限流与一般失败区分提示：匿名配额 60 次/小时/IP，易被共享出口耗尽
-                logger.debug(f"GitHub API 响应: {resp.text}")
+                logger.debug("GitHub API 响应: {}", resp.text)
                 self.error.emit("GitHub API 限流（未配置 token 时 60 次/小时），请稍后重试或配置 GitHub token")
                 return None
-            logger.debug(f"GitHub API 响应: {resp.text}")
+            logger.debug("GitHub API 响应: {}", resp.text)
             self.error.emit(f"GitHub API 请求失败：{resp.status_code}")
             return None
 

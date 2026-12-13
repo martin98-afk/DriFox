@@ -114,9 +114,26 @@ for _env_key in ("QSG_RHI", "QSG_RHI_BACKEND"):
 # AttributeError（menu.py:764 item 为 None）。必须早于任何菜单实例化，
 # 机理与调用时机见 app/core/infra/qfluentwidgets_compat.py。
 try:
-    from app.core.infra.qfluentwidgets_compat import patch_qfluentwidgets_menu
+    from app.core.infra.qfluentwidgets_compat import (
+        patch_qfluentwidgets_icon_cache,
+        patch_qfluentwidgets_menu,
+    )
 
     patch_qfluentwidgets_menu()
+    # 图标缓存：上游 icon(color=) 每次都 QDomDocument 解析 SVG 并新建
+    # SvgIconEngine，主题切换时每个彩色图标重走一遍（实测单次 52.6ms）。
+    patch_qfluentwidgets_icon_cache()
+except Exception:
+    pass
+
+# ========== qframelesswindow macOS 标题栏缺陷补丁 ==========
+# 上游 paintEvent 每帧都重跑 7 次 AppKit 调用设置幂等窗口属性；用户点最大化
+# /还原时窗口重绘多帧，实测主线程阻塞 513~537ms。补丁加幂等缓存，机制见
+# app/core/infra/qframelesswindow_compat.py。非 macOS 平台为空操作。
+try:
+    from app.core.infra.qframelesswindow_compat import patch_qframelesswindow_mac
+
+    patch_qframelesswindow_mac()
 except Exception:
     pass
 
@@ -1013,6 +1030,46 @@ def main():
     # 调度：主窗口先创建 → 再弹窗 → 最后执行延迟启动
     QTimer.singleShot(0, _show_popup)
     QTimer.singleShot(0, _deferred_startup)
+
+    # 启动期常驻对象移入永久代（gc.freeze）：全代 GC 的成本与扫描对象数
+    # 成正比，本仓启动后 13 万对象全代 10.8ms，用户长时间使用后对象图上
+    # 百万级，实测主线程阻塞 524ms（2026-12-13 03:00:15 watchdog，栈顶
+    # gc.collect()）。freeze 后同样规模的运行期对象全代 10.8ms → 0.8ms。
+    # 延迟 8s 是安全边界：必须晚于首帧与一次全代回收，否则启动期临时对象
+    # 会被冻进永久代变成真泄漏。见 app/core/infra/memory_governor.py。
+    def _freeze_startup_objects() -> None:
+        try:
+            from app.core.infra.memory_governor import freeze_startup_objects
+
+            frozen = freeze_startup_objects()
+            logger.debug(f"[GC] 启动期常驻对象已 freeze: {frozen} 个")
+        except Exception:
+            logger.warning("[GC] freeze_startup_objects 失败", exc_info=True)
+
+    QTimer.singleShot(8000, _freeze_startup_objects)
+
+    # SVG 图标预热：首次 AppIcon.paint 实测 50.8ms（QtSvg 首次加载 +
+    # QSvgRenderer 首次解析 SVG），发生在用户第一次点发送/停止按钮时，
+    # 表现为「第一次点发送卡一下」。提前渲染一次把成本移到启动后空闲期。
+    # ⚠️ 不能放后台线程：QPixmap/QPainter 只能在 GUI 线程使用。
+    def _preheat_svg_icons() -> None:
+        try:
+            from PyQt5.QtCore import Qt
+            from PyQt5.QtGui import QColor, QPainter, QPixmap
+            from app.utils.app_icon import AppIcon
+
+            icon = AppIcon.SEND.icon(color=QColor("#ffffff"))
+            pm = QPixmap(23, 23)
+            pm.fill(Qt.transparent)
+            painter = QPainter(pm)
+            try:
+                icon.paint(painter, 0, 0, 23, 23)
+            finally:
+                painter.end()
+        except Exception:
+            logger.debug("[Startup] SVG 图标预热失败（非致命）", exc_info=True)
+
+    QTimer.singleShot(1500, _preheat_svg_icons)
     # 首帧后恢复已连接的个人账户，和主窗口恢复路径共用幂等守卫。
     def _auto_start_config_sync():
         try:

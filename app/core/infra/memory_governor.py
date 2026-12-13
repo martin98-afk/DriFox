@@ -156,6 +156,34 @@ _GC_FULL_MIN_INTERVAL_S = 120.0
 _gc_partial_count = 0
 _last_gc_full_at = 0.0
 
+
+def freeze_startup_objects() -> int:
+    """把启动期常驻对象移入永久代，缩短后续全代 GC 的扫描量。
+
+    动机（benchmarks/bench_gc_cost.py 实测）：全代 ``gc.collect()`` 的成本
+    与**扫描对象数**成正比。本仓启动完成后对象图 13 万级，全代 10.8ms；
+    用户长时间使用后对象图到百万级，实测主线程阻塞 524ms
+    （2026-12-13 03:00:15 watchdog，栈顶 ``gc.collect()``）。
+
+    ``gc.freeze()`` 把**当前所有对象**移入永久代，之后的全代回收不再遍历
+    它们。启动期对象（模块、类、单例、常量表）本就活到进程结束，把它们
+    排除出扫描范围是纯收益：探针实测 13 万常驻对象移出后，同样规模运行期
+    对象的全代成本 10.8ms → 0.8ms（13.5×）。
+
+    时机约束：必须**晚于**主窗首帧 + 一次全代回收。太早会把启动期临时对象
+    （配置解析中间结果、一次性 dict）也冻进永久代，变成真泄漏。调用方用
+    延迟定时器（见 main.py）保证这一点。
+
+    返回移出的对象数（0 表示 gc.freeze 不可用）。
+    """
+    if not hasattr(gc, "freeze"):
+        return 0
+    gc.collect()  # 先回收启动期临时对象，剩下的才是真正常驻的
+    before = len(gc.get_objects())
+    gc.freeze()
+    after = len(gc.get_objects())
+    return max(0, before - after)
+
 # 主进程或网页宿主承压时按页释放，受保护的批次由聊天窗口判断。
 _MAIN_RSS_GATE_SOFT_MB = 1200
 RENDERER_RSS_GATE_SOFT_MB = 800
